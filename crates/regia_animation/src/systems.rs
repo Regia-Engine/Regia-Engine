@@ -51,7 +51,7 @@ type EvaluateRig = (
     ),
 );
 
-pub use crate::foot_ik::component::prepare_foot_placement;
+pub use crate::foot_ik::component::{prepare_foot_placement, prepare_pose_foot_placement};
 
 /// Per-rig effects staged by parallel evaluation, published in query order afterwards.
 #[derive(Clone, Debug, Default)]
@@ -552,6 +552,8 @@ pub struct FootApply<'w, 's> {
             Option<&'static crate::gait::GaitState>,
         ),
     >,
+    /// Per-rig secondary-motion dynamics layers (ADR-14316), applied right after the ragdoll blend.
+    dynamics: Query<'w, 's, &'static mut crate::dynamics_layer::DynamicsLayers>,
 }
 
 /// Write the evaluated pose to joint entities, then publish the skin palette, joint globals,
@@ -609,9 +611,14 @@ pub fn apply_animation(
             .get(entity)
             .is_ok_and(|(placement, _, _)| crate::foot_ik::component::graph_turns_feet(placement));
         let ragdolled = physics.filter(|p| p.max_weight() > 0.0);
+        let has_dynamics = feet
+            .dynamics
+            .get(entity)
+            .is_ok_and(crate::dynamics_layer::DynamicsLayers::has_enabled);
         let springy = springs.filter(|s| s.enabled);
         let walker = feet.gait_rigs.contains(entity);
         let pose = if ragdolled.is_some()
+            || has_dynamics
             || springy.is_some()
             || rig_drivers.is_some()
             || gaze.is_some()
@@ -629,6 +636,12 @@ pub fn apply_animation(
                     &mut feet.physics_blended,
                 );
             }
+            // Animation dynamics layers run immediately after the ragdoll blend and before foot
+            // placement, gaze, rig drivers and spring bones (ADR-14316). Disabled layers own no
+            // world and are skipped above.
+            if has_dynamics && let Ok(mut dynamics) = feet.dynamics.get_mut(entity) {
+                dynamics.apply(&binding.skeleton, &mut blended, animator.last_eval_delta);
+            }
             // Foot placement after the ragdoll blend and before eye gaze (ADR-8388), so gaze,
             // drivers and springs see the planted legs. Graph output was written before
             // evaluation; only its foot tilt and toe bend are applied here (ADR-10130).
@@ -637,53 +650,64 @@ pub fn apply_animation(
             }
             if pose_feet && let Ok((mut placement, montage, respawn)) = feet.placements.get_mut(entity) {
                 let rig = rig_transform.copied().unwrap_or_default();
-                let ignore = placement.character.unwrap_or(entity);
-                let probe = feet.probe.as_deref();
-                let mut staged = FootPlantReport::default();
-                let status = if let Ok(mut report) = feet.reports.get_mut(entity) {
-                    crate::foot_ik::component::plant_pose(
-                        &mut placement,
-                        crate::foot_ik::component::PosePlant {
-                            skeleton: &binding.skeleton,
-                            pose: &mut blended,
-                            transform: &rig,
-                            animator: &animator,
-                            montage,
-                            probe,
-                            ignore,
-                            respawn,
-                            report: &mut report,
-                            camera: lod_camera.as_ref().map(|c| c.position),
-                            phase: entity.index_u32(),
-                        },
-                    )
+                if let Some(planned) = placement.take_pose_planned() {
+                    if planned {
+                        crate::foot_ik::component::apply_prepared_pose_plan(
+                            &mut placement,
+                            &binding.skeleton,
+                            &mut blended,
+                            rig.scale,
+                        );
+                    }
                 } else {
-                    let status = crate::foot_ik::component::plant_pose(
-                        &mut placement,
-                        crate::foot_ik::component::PosePlant {
-                            skeleton: &binding.skeleton,
-                            pose: &mut blended,
-                            transform: &rig,
-                            animator: &animator,
-                            montage,
-                            probe,
-                            ignore,
-                            respawn,
-                            report: &mut staged,
-                            camera: lod_camera.as_ref().map(|c| c.position),
-                            phase: entity.index_u32(),
-                        },
-                    );
-                    commands.entity(entity).insert(staged);
-                    status
-                };
-                if let Ok(mut slot) = feet.statuses.get_mut(entity) {
-                    *slot = status;
-                } else {
-                    commands.entity(entity).insert(status);
-                }
-                if respawn {
-                    commands.entity(entity).remove::<FootPlacementRespawn>();
+                    let ignore = placement.character.unwrap_or(entity);
+                    let probe = feet.probe.as_deref();
+                    let mut staged = FootPlantReport::default();
+                    let status = if let Ok(mut report) = feet.reports.get_mut(entity) {
+                        crate::foot_ik::component::plant_pose(
+                            &mut placement,
+                            crate::foot_ik::component::PosePlant {
+                                skeleton: &binding.skeleton,
+                                pose: &mut blended,
+                                transform: &rig,
+                                animator: &animator,
+                                montage,
+                                probe,
+                                ignore,
+                                respawn,
+                                report: &mut report,
+                                camera: lod_camera.as_ref().map(|c| c.position),
+                                phase: entity.index_u32(),
+                            },
+                        )
+                    } else {
+                        let status = crate::foot_ik::component::plant_pose(
+                            &mut placement,
+                            crate::foot_ik::component::PosePlant {
+                                skeleton: &binding.skeleton,
+                                pose: &mut blended,
+                                transform: &rig,
+                                animator: &animator,
+                                montage,
+                                probe,
+                                ignore,
+                                respawn,
+                                report: &mut staged,
+                                camera: lod_camera.as_ref().map(|c| c.position),
+                                phase: entity.index_u32(),
+                            },
+                        );
+                        commands.entity(entity).insert(staged);
+                        status
+                    };
+                    if let Ok(mut slot) = feet.statuses.get_mut(entity) {
+                        *slot = status;
+                    } else {
+                        commands.entity(entity).insert(status);
+                    }
+                    if respawn {
+                        commands.entity(entity).remove::<FootPlacementRespawn>();
+                    }
                 }
             }
             // Gait rig (ADR-8707) in the same slot, after foot placement and before gaze: the
@@ -1065,6 +1089,7 @@ pub(crate) fn register(app: &mut regia_app::App) {
             PostUpdate,
             (
                 crate::live::apply_feed_pose_targets,
+                prepare_pose_foot_placement,
                 apply_animation,
                 resolve_sockets,
             )

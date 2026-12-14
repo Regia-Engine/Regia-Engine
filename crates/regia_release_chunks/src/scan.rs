@@ -469,7 +469,8 @@ fn link_text(target: &Path) -> Result<String, ChunkError> {
     Ok(text)
 }
 
-fn file_mode(meta: &Metadata, preserve_exec: bool) -> u32 {
+/// Normalized tar mode, retaining execute permission when requested.
+pub(crate) fn file_mode(meta: &Metadata, preserve_exec: bool) -> u32 {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

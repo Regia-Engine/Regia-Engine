@@ -108,12 +108,9 @@ impl Rig {
                 server_key: Some(self.key),
                 resume,
                 // A raw connection is a scripted or hostile client: it sends at once, with no
-                // rate controller and no per-stream message caps of its own (ADR-8407). With them
-                // on, the flood test's flooder held itself back: its first second was nearly idle,
-                // the app-limited bound (ADR-8592) set its target near 29 kbit/s, on this test
-                // clock (RTT 0) no filled round ever grew it, and the reliable stream's message cap
-                // spread the rest, so its own reliable queue reached `max_reliable_in_flight`
-                // before the hub saw the flood.
+                // rate controller and no per-stream message caps of its own (ADR-8407). An idle
+                // first second no longer clamps the target: the app-limited bound applies only
+                // once delivery is at the essential floor (ADR-8301, ADR-10889).
                 link: LinkConfig {
                     rate: RateConfig {
                         enabled: false,

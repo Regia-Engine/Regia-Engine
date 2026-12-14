@@ -150,7 +150,10 @@ impl RealRunSetup {
                 })?)),
             };
         let commit = commit.map(str::trim).unwrap_or_default();
-        if commit.is_empty() || !commit.chars().all(|c| c.is_ascii_alphanumeric()) {
+        if commit.is_empty()
+            || commit.eq_ignore_ascii_case("unknown")
+            || !commit.chars().all(|c| c.is_ascii_alphanumeric())
+        {
             return Err(not_run(
                 "missing_commit",
                 format!("set {COMMIT_ENV}=$(git rev-parse HEAD) on both machines"),
@@ -972,7 +975,11 @@ pub fn verify_real_run(host: Option<&str>, guest: Option<&str>) -> RealRunVerdic
             ),
         );
     }
-    if !same("endpoint", "commit") {
+    let (host_commit, guest_commit) = (h.field("endpoint", "commit"), g.field("endpoint", "commit"));
+    if host_commit.is_none()
+        || host_commit != guest_commit
+        || host_commit.is_some_and(|c| c.eq_ignore_ascii_case("unknown"))
+    {
         return fail("commit_mismatch", "the machines ran different builds".into());
     }
     let (host_me, guest_me) = (h.field("endpoint", "me"), g.field("endpoint", "me"));

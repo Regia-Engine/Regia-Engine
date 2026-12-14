@@ -38,7 +38,8 @@ pub struct RuntimeScatter {
     pub last_stream: ScatterStreamStats,
     /// Frames extracted so far.
     pub frames: u64,
-    /// What [`resit_runtime_scatter`] did on the last frame that carried height edits (ADR-7585).
+    /// What [`resit_runtime_scatter`] did on the last frame that carried height edits (ADR-7585)
+    /// or placed queued tiles under a re-sit budget (ADR-12625).
     pub last_resit: ScatterResitStats,
     /// Re-sits since the field was made, summed (`tiles_resident` is the latest).
     pub total_resit: ScatterResitStats,
@@ -181,7 +182,10 @@ pub fn extract_runtime_scatter(
 /// [`crate::TerrainHeightsChanged`] of the frame, in order, to the [`RuntimeScatter`] field
 /// ([`ScatterField::heights_changed`]) with the edited `Terrain`'s map, so the instances under a
 /// crater sit on the new ground and the rest keep their matrices (ADR-7585). A message with no
-/// `Terrain` (only a draw linked) is skipped: the field has no edited map to read.
+/// `Terrain` (only a draw linked) is skipped: the field has no edited map to read. Under a
+/// re-sit budget ([`ScatterField::set_resit_budget`], ADR-12625) it then runs one
+/// [`ScatterField::resit_step`] per frame while tiles are queued, so an edit's tiles are placed
+/// again over the following frames; [`RuntimeScatter::last_resit`] is that frame's work.
 pub fn resit_runtime_scatter(
     scatter: Option<ResMut<RuntimeScatter>>,
     mut changed: MessageReader<crate::TerrainHeightsChanged>,
@@ -198,6 +202,19 @@ pub fn resit_runtime_scatter(
             continue;
         };
         let stats = scatter.field_mut().heights_changed(&terrain.map, &message.rect);
+        frame.accumulate(&stats);
+        any = true;
+    }
+    // Under a re-sit budget the edits only queue their tiles; one step a frame places them
+    // again (ADR-12625), edit frames or not, until the queue is empty. The queue is read through
+    // the shared lock so an idle frame does not mark the resource changed.
+    let queued = scatter
+        .field
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .resit_queued();
+    if queued > 0 {
+        let stats = scatter.field_mut().resit_step();
         frame.accumulate(&stats);
         any = true;
     }
@@ -268,11 +285,10 @@ mod tests {
         assert!((scatter_lod_scale(&native, 540) - 0.5).abs() < 1e-6);
     }
 
-    /// ADR-7585: a patch applied by `apply_terrain_height_patches` reaches the runtime field
-    /// through `resit_runtime_scatter` in the same frame: instances on the crater move, the
-    /// counters say how many tiles were visited out of how many are resident.
-    #[test]
-    fn a_patch_re_sits_the_runtime_field_in_the_same_frame() {
+    /// A 65 × 65, 1024 m flat terrain with one boulder class drawn by a [`RuntimeScatter`]
+    /// field (re-sit budget `budget` tiles a step) and a 5 × 5 crater patch queued, ready for
+    /// one schedule run; plus the instances before the patch.
+    fn crater_runtime(budget: usize) -> (World, Schedule, Vec<[[f32; 4]; 4]>) {
         let n = 65u32;
         let hf = regia_asset::Heightfield {
             width: n,
@@ -306,6 +322,7 @@ mod tests {
         let mut field =
             ScatterField::new(&set, ScatterSource::new(Arc::clone(&map)), &library, 1).expect("field");
         field.set_background_streaming(false);
+        field.set_resit_budget(budget);
         field.update([0.0, 12.0, 0.0]);
         let before = field.instance_models();
         let terrain = crate::Terrain::new(
@@ -336,6 +353,15 @@ mod tests {
                 heights: vec![4.0; 25],
             })
             .expect("patch");
+        (world, schedule, before)
+    }
+
+    /// ADR-7585: a patch applied by `apply_terrain_height_patches` reaches the runtime field
+    /// through `resit_runtime_scatter` in the same frame: instances on the crater move, the
+    /// counters say how many tiles were visited out of how many are resident.
+    #[test]
+    fn a_patch_re_sits_the_runtime_field_in_the_same_frame() {
+        let (mut world, mut schedule, before) = crater_runtime(usize::MAX);
         schedule.run(&mut world);
         let stats = {
             let mut scatter = world.resource_mut::<RuntimeScatter>();
@@ -357,5 +383,52 @@ mod tests {
             world.resource::<RuntimeScatter>().total_resit.instances_resat,
             stats.instances_resat
         );
+    }
+
+    /// ADR-12625: under a budget of 1 tile a step the same patch is placed again over the
+    /// following frames, one tile a frame (the edit frame included), in T
+    /// frames, and lands on the instances of the unbudgeted frame bit for bit.
+    #[test]
+    fn a_budgeted_patch_re_sits_over_the_following_frames() {
+        let bits = |world: &mut World| -> Vec<u32> {
+            let mut scatter = world.resource_mut::<RuntimeScatter>();
+            let models = scatter.field_mut().instance_models();
+            models.iter().flatten().flatten().map(|v| v.to_bits()).collect()
+        };
+        let (mut world, mut schedule, _) = crater_runtime(usize::MAX);
+        schedule.run(&mut world);
+        let all = world.resource::<RuntimeScatter>().last_resit;
+        let expected = bits(&mut world);
+        let (mut world, mut schedule, before) = crater_runtime(1);
+        let mut frames = 0usize;
+        loop {
+            schedule.run(&mut world);
+            frames += 1;
+            let mut scatter = world.resource_mut::<RuntimeScatter>();
+            let stats = scatter.last_resit;
+            assert!(stats.tiles_touched == 1, "frame {frames}: {stats:?}");
+            if frames == 1 {
+                assert_ne!(
+                    scatter.field_mut().instance_models(),
+                    before,
+                    "the edit frame places some"
+                );
+            }
+            if scatter.field_mut().resit_queued() == 0 {
+                break;
+            }
+            assert!(frames < 1000, "the queue drains");
+        }
+        assert!(all.tiles_touched > 1, "{all:?}");
+        assert_eq!(frames, all.tiles_touched as usize);
+        let total = world.resource::<RuntimeScatter>().total_resit;
+        assert_eq!(
+            (total.tiles_touched, total.tiles_rebuilt, total.instances_resat),
+            (all.tiles_touched, all.tiles_rebuilt, all.instances_resat)
+        );
+        assert_eq!(bits(&mut world), expected, "the final instances, bit for bit");
+        // A frame with nothing queued does no work and keeps the last frame's counters.
+        schedule.run(&mut world);
+        assert_eq!(world.resource::<RuntimeScatter>().total_resit, total);
     }
 }

@@ -1,0 +1,11 @@
+(
+    format: "ragdoll-v2",
+    entries: [
+        (
+            version: 1,
+            file: "v1.ron",
+            origin: "the fuzz-target registry fixture (crates/regia_agent/src/fuzz_targets/ragdoll_v2.rs), written out field for field: a sphere root and a capsule child with default limits",
+            exercises: "the current version: what the loader reads and writes today must stay readable",
+        ),
+    ],
+)

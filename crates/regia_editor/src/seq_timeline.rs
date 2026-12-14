@@ -23,8 +23,18 @@
 //!   no text field has focus. The edit world runs no sequencer schedule, so the panel drives the
 //!   player's clock itself ([`tick`]).
 //!
+//! - **Filter** ([`filter`], ADR-13620): a search box in the ruler's corner over track and
+//!   binding names, and a menu beside it with kind toggles and **Selected** and **Keyed** switches,
+//!   narrow the rows (and the authoring track list) without changing the sequence; view state, no
+//!   undo entry.
+//! - **Waveforms** ([`waveform`], ADR-13620): audio and spatial audio sections draw their sound's
+//!   waveform from a min/max pyramid decoded once per sound, so it follows the zoom.
+//! - **Drop to bind** (ADR-13620): an Outliner entity or a Content Browser prefab dropped on the
+//!   timeline becomes a binding keyed at the drop time ([`crate::seq_tracks::bind_dropped`]).
+//!
 //! The agent methods `editor.seq_keys`, `editor.seq_marker_edit`, `editor.seq_cut_edit`,
-//! `editor.seq_transport` and `editor.seq_timeline_state` run the same code.
+//! `editor.seq_transport`, `editor.seq_timeline_state`, `editor.seq_track_filter` and
+//! `editor.seq_waveform` run the same code (`editor.seq_drop` is the drop's).
 
 use std::collections::BTreeSet;
 
@@ -34,9 +44,9 @@ use regia_ecs::prelude::*;
 use regia_framework::sequencer::edit::EditError;
 use regia_framework::sequencer::edit::timeline::{
     CutEdit, CutPose, KeyBatch, KeyClip, KeyRef, MarkRef, apply_cut_edit, apply_key_batch, apply_mark_move,
-    apply_mark_scale, apply_mark_scale_stretch, copy_marks, cut_times, fade_curve, import_marker_csv,
-    key_time, key_times, mark_time, marks_in_box, new_shot_list, ripple_shift, ripple_shift_dropping,
-    ripple_span, set_marker, snap_to_frame,
+    apply_mark_scale, apply_mark_scale_stretch, apply_mark_time, copy_marks, cut_times, fade_curve,
+    import_marker_csv, key_time, key_times, mark_time, marks_in_box, new_shot_list, ripple_shift,
+    ripple_shift_dropping, ripple_span, set_marker, snap_to_frame,
 };
 use regia_framework::sequencer::edit::tracks::{MarkerEdit, apply_marker_edit};
 use regia_framework::sequencer::marker_sheet::markers_to_csv;
@@ -49,6 +59,13 @@ use serde_json::{Value, json};
 use crate::command::{EditorCommand, UndoStack, downcast_to};
 use crate::seq_curve_panel::{SeqCurvePanel, player_of};
 use crate::viewport_agent::Handler;
+
+// Track list search, kind toggles and the selected/keyed switches (ADR-13620).
+pub mod filter;
+// Audio section waveforms: decoded peaks cached per sound, drawn at any zoom (ADR-13620).
+pub mod waveform;
+
+pub use filter::{TrackFilter, track_kind, visible_tracks};
 
 /// Height of one dope-sheet row, points.
 pub const ROW_HEIGHT: f32 = 18.0;
@@ -165,6 +182,10 @@ enum Drag {
     Cut { cut: usize, origin: Option<CutBase> },
     /// The end of a shot being dragged (with the same ripple origin as a cut).
     Trim { shot: usize, origin: Option<CutBase> },
+    /// The sequence's end being dragged on the ruler: a crop or extension (its `length`), or with
+    /// Alt a stretch of everything in it. Every frame applies to `origin` (the sequence at the
+    /// press).
+    SeqEnd { origin: Box<Sequence> },
     /// Scrubbing on the ruler.
     Scrub,
     /// Panning with the middle button.
@@ -220,6 +241,13 @@ pub struct SeqTimeline {
     /// The mark the keyboard list had focused last frame (the dope sheet rings it).
     marks_focus: Option<MarkRef>,
     drag: Option<Drag>,
+    /// The track list's filter (view state: no undo entry, never saved).
+    pub filter: TrackFilter,
+    /// Audio waveforms already decoded for drawing, by sound name.
+    pub waveforms: waveform::WaveCache,
+    /// Where an item dragged over the timeline would drop, seconds, and the refusal (if any)
+    /// shown with it; drawn as a line and cleared when the drag ends.
+    pub(crate) drop_hover: Option<(f32, Option<String>)>,
 }
 
 impl Default for SeqTimeline {
@@ -246,6 +274,9 @@ impl Default for SeqTimeline {
             marks_list: crate::canvas_keys::ListKeys::default(),
             marks_focus: None,
             drag: None,
+            filter: TrackFilter::default(),
+            waveforms: waveform::WaveCache::default(),
+            drop_hover: None,
         }
     }
 }
@@ -302,7 +333,10 @@ impl EditorCommand for SeqTimelineEdit {
     }
 
     fn description(&self) -> String {
-        self.label.to_string()
+        match self.label {
+            "Set sequence time" => tr!("ed-seq-timeline-undo", "Set sequence time"),
+            _ => self.label.to_string(),
+        }
     }
 }
 
@@ -518,6 +552,81 @@ pub fn edit_marks_scale(
     Ok(selected)
 }
 
+/// `origin` with its end moved to `end` seconds (P-213, `.seq.ron` v7 `length`). A crop
+/// (`stretch` false) sets the explicit length: shorter than the content cuts the rest off,
+/// longer holds the last values. A stretch scales every time in the sequence about 0 by
+/// `end / duration` (keys, section starts and ends with their content's rate, markers and
+/// spawnable ranges) and keeps an explicit length at `end`. Code `seq_length_bad` for an end that
+/// is not finite and positive, or a stretch of an empty sequence.
+///
+/// # Errors
+/// `seq_length_bad`, and those of the stretch's mark scaling (`seq_keys_*`, `seq_section_*`).
+pub fn resize_sequence(origin: &Sequence, end: f32, stretch: bool) -> Result<Sequence, EditError> {
+    if !end.is_finite() || end <= 0.0 {
+        return refuse(
+            "seq_length_bad",
+            format!("the end must be a positive number of seconds, not {end}"),
+        );
+    }
+    let mut next = origin.clone();
+    if !stretch {
+        next.length = Some(end);
+        return Ok(next);
+    }
+    let duration = origin.duration() as f32;
+    if duration <= 0.0 {
+        return refuse("seq_length_bad", "an empty sequence has nothing to stretch");
+    }
+    let factor = end / duration;
+    let marks = mark_list(&next, &rows(&next, &BTreeSet::new()));
+    if !marks.is_empty() {
+        apply_mark_scale_stretch(&mut next, &marks, 0.0, factor)?;
+    }
+    for marker in &mut next.markers {
+        marker.time *= factor;
+    }
+    for spawnable in &mut next.spawnables {
+        spawnable.start *= factor;
+        if let Some(stop) = spawnable.end.as_mut() {
+            *stop *= factor;
+        }
+    }
+    if next.length.is_some() {
+        next.length = Some(end);
+    }
+    Ok(next)
+}
+
+/// Moves the end of the panel's sequence to `end` seconds ([`resize_sequence`] from `origin`,
+/// default the current sequence) as one undo entry (or part of the running gesture's); `end`
+/// `None` clears the explicit length (the derived length of the content again). Answers the new
+/// duration.
+///
+/// # Errors
+/// `seq_curve_no_player`, and those of [`resize_sequence`].
+pub fn edit_sequence_length(
+    world: &mut World,
+    panel: &mut SeqCurvePanel,
+    timeline: &SeqTimeline,
+    origin: Option<&Sequence>,
+    end: Option<f32>,
+    stretch: bool,
+) -> Result<f32, EditError> {
+    let label = match (end, stretch) {
+        (None, _) => "Clear sequence length",
+        (Some(_), false) => "Resize sequence",
+        (Some(_), true) => "Stretch sequence",
+    };
+    edit_sequence(world, panel, timeline, label, |s| {
+        let base = origin.cloned().unwrap_or_else(|| s.clone());
+        *s = match end {
+            Some(end) => resize_sequence(&base, end, stretch)?,
+            None => Sequence { length: None, ..base },
+        };
+        Ok(s.duration() as f32)
+    })
+}
+
 /// The panel's player, its clock and its sequence.
 fn player_state(world: &mut World, panel: &SeqCurvePanel) -> Option<(Entity, f32, Sequence, f32)> {
     let entity = player_of(world, panel)?;
@@ -598,6 +707,236 @@ pub enum MarkerOp {
         /// The sheet.
         csv: String,
     },
+}
+
+/// Parses exact timeline input: seconds (`s`), whole frames (`f`) or `hh:mm:ss:ff`.
+/// Bare values use `display`; frame conversion uses `fps`. Invalid, negative and
+/// non-finite input returns `seq_time_bad_text`.
+pub fn parse_time_text(text: &str, fps: f32, display: TimeDisplay) -> Result<f32, EditError> {
+    let bad = || EditError {
+        code: "seq_time_bad_text",
+        message: tr!(
+            "ed-seq-timeline-invalid",
+            "Enter nonnegative seconds, whole frames with f, or hh:mm:ss:ff at the sequence frame rate"
+        ),
+    };
+    if !fps.is_finite() || fps <= 0.0 {
+        return Err(bad());
+    }
+    let text = text.trim();
+    let seconds = if text.contains(':') {
+        let parts: Vec<_> = text.split(':').collect();
+        if parts.len() != 4
+            || parts
+                .iter()
+                .any(|p| p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()))
+        {
+            return Err(bad());
+        }
+        let mut values = [0u64; 4];
+        for (out, part) in values.iter_mut().zip(parts) {
+            *out = part.parse().map_err(|_| bad())?;
+        }
+        let [h, m, s, f] = values;
+        let nominal = f64::from(fps).round().max(1.0);
+        if m >= 60 || s >= 60 || f as f64 >= nominal {
+            return Err(bad());
+        }
+        (((h as f64 * 60.0 + m as f64) * 60.0 + s as f64) * nominal + f as f64) / f64::from(fps)
+    } else {
+        let (value, frames) = if let Some(value) = text.strip_suffix('f') {
+            (value.trim(), true)
+        } else if let Some(value) = text.strip_suffix('s') {
+            (value.trim(), false)
+        } else {
+            (text, display == TimeDisplay::Frames)
+        };
+        if frames && (value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit())) {
+            return Err(bad());
+        }
+        let value: f64 = value.parse().map_err(|_| bad())?;
+        if frames { value / f64::from(fps) } else { value }
+    };
+    if !(0.0..=f64::from(f32::MAX)).contains(&seconds) {
+        return Err(bad());
+    }
+    Ok(seconds as f32)
+}
+
+/// Sets exactly one selected key or section endpoint's time without frame snapping.
+/// A refused edit leaves both the document and undo stack unchanged. Codes:
+/// `seq_time_selection`, `seq_keys_bad_key`, and the existing key/section edit codes.
+pub fn edit_mark_time(
+    world: &mut World,
+    panel: &mut SeqCurvePanel,
+    timeline: &mut SeqTimeline,
+    marks: &[MarkRef],
+    time: f32,
+) -> Result<(), EditError> {
+    let [mark] = marks else {
+        return refuse(
+            "seq_time_selection",
+            tr!(
+                "ed-seq-timeline-selection",
+                "Select one key or section endpoint for an exact time edit"
+            ),
+        );
+    };
+    let gesture = timeline.gesture.take();
+    let selected = edit_sequence(world, panel, timeline, "Set sequence time", |sequence| {
+        apply_mark_time(sequence, *mark, time)
+    });
+    timeline.gesture = gesture;
+    timeline.selection = selected?;
+    Ok(())
+}
+
+#[derive(Clone)]
+struct TimeDraft {
+    text: String,
+    dirty: bool,
+    invalid: bool,
+    last_frame: u64,
+}
+
+/// One draft per player, selection and display mode, committed once on Enter or focus loss.
+fn exact_time_field(
+    ui: &mut egui::Ui,
+    id: egui::Id,
+    label: &str,
+    time: f32,
+    fps: f32,
+    display: TimeDisplay,
+) -> Option<Result<f32, EditError>> {
+    let id = id.with(display == TimeDisplay::Frames);
+    let frame = ui.ctx().cumulative_frame_nr();
+    let mut draft = ui
+        .data(|d| d.get_temp::<TimeDraft>(id))
+        .filter(|draft| draft.last_frame.saturating_add(1) >= frame)
+        .unwrap_or_else(|| TimeDraft {
+            text: {
+                let shown = show_time(time, fps, display);
+                if parse_time_text(&shown, fps, display).is_ok_and(|parsed| parsed == time) {
+                    shown
+                } else {
+                    format!("{time}s")
+                }
+            },
+            dirty: false,
+            invalid: false,
+            last_frame: frame,
+        });
+    draft.last_frame = frame;
+    ui.label(label);
+    let widget_id = id.with("widget");
+    let cancel = ui.memory(|memory| memory.has_focus(widget_id))
+        && ui.input(|input| input.key_pressed(egui::Key::Escape));
+    let response = ui.add(
+        egui::TextEdit::singleline(&mut draft.text)
+            .id(widget_id)
+            .desired_width(ui.spacing().interact_size.x * 8.0),
+    );
+    let response = crate::a11y_audit::name(response, egui::WidgetType::TextEdit, label).on_hover_text(tr!(
+        "ed-seq-timeline-help",
+        "Seconds (s), whole frames (f), or hh:mm:ss:ff. Enter or leave the field to apply; Escape cancels"
+    ));
+    draft.dirty |= response.changed();
+    if cancel
+        || ((response.has_focus() || response.lost_focus()) && ui.input(|i| i.key_pressed(egui::Key::Escape)))
+    {
+        response.surrender_focus();
+        ui.data_mut(|d| d.remove::<TimeDraft>(id));
+        return None;
+    }
+    let commit = draft.dirty
+        && (response.lost_focus() || (response.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))));
+    let out = commit.then(|| parse_time_text(&draft.text, fps, display));
+    if let Some(result) = &out {
+        draft.dirty = false;
+        draft.invalid = result.is_err();
+    }
+    if response.has_focus() || draft.dirty || draft.invalid || out.is_some() {
+        ui.data_mut(|d| d.insert_temp(id, draft));
+    } else {
+        ui.data_mut(|d| d.remove::<TimeDraft>(id));
+    }
+    out
+}
+
+fn finish_time_field(ui: &egui::Ui, id: egui::Id, timeline: &mut SeqTimeline, result: Result<(), EditError>) {
+    let id = id.with(timeline.transport.display == TimeDisplay::Frames);
+    if result.is_err() {
+        if let Some(mut draft) = ui.data(|d| d.get_temp::<TimeDraft>(id)) {
+            draft.invalid = true;
+            ui.data_mut(|d| d.insert_temp(id, draft));
+        }
+    } else {
+        ui.data_mut(|d| d.remove::<TimeDraft>(id));
+    }
+    keep(timeline, result);
+}
+
+fn exact_time_properties(
+    ui: &mut egui::Ui,
+    world: &mut World,
+    panel: &mut SeqCurvePanel,
+    timeline: &mut SeqTimeline,
+    sequence: &Sequence,
+    fps: f32,
+) {
+    let Some(player) = player_of(world, panel) else {
+        return;
+    };
+    let Some(&mark) = timeline.selection.first() else {
+        return;
+    };
+    if timeline.selection.len() > 1
+        && !timeline.selection.iter().all(|other| match (mark, *other) {
+            (
+                MarkRef::SectionEnd {
+                    track: a, index: i, ..
+                },
+                MarkRef::SectionEnd {
+                    track: b, index: j, ..
+                },
+            ) => a == b && i == j,
+            _ => false,
+        })
+    {
+        return;
+    }
+    let marks = match mark {
+        MarkRef::Key(_) => vec![mark],
+        MarkRef::SectionEnd { track, index, .. } => vec![
+            MarkRef::SectionEnd {
+                track,
+                index,
+                end: false,
+            },
+            MarkRef::SectionEnd {
+                track,
+                index,
+                end: true,
+            },
+        ],
+    };
+    ui.horizontal_wrapped(|ui| {
+        for mark in marks {
+            let Some(time) = mark_time(sequence, mark) else {
+                continue;
+            };
+            let label = match mark {
+                MarkRef::Key(_) => tr!("ed-seq-timeline-key", "Key time"),
+                MarkRef::SectionEnd { end: false, .. } => tr!("ed-seq-timeline-start", "Section start"),
+                MarkRef::SectionEnd { end: true, .. } => tr!("ed-seq-timeline-end", "Section end"),
+            };
+            let id = egui::Id::new(("seq_exact_mark", player, mark));
+            if let Some(time) = exact_time_field(ui, id, &label, time, fps, timeline.transport.display) {
+                let result = time.and_then(|time| edit_mark_time(world, panel, timeline, &[mark], time));
+                finish_time_field(ui, id, timeline, result);
+            }
+        }
+    });
 }
 
 fn free_marker_name(sequence: &Sequence) -> String {
@@ -1268,6 +1607,94 @@ fn keep(timeline: &mut SeqTimeline, result: Result<impl Sized, EditError>) {
     }
 }
 
+/// The item a drag in flight carries: an Outliner entity or a Content Browser asset (any asset:
+/// the drop check refuses all but prefabs).
+fn dragged_item(ctx: &egui::Context) -> Option<crate::seq_tracks::DroppedItem> {
+    use crate::seq_tracks::DroppedItem;
+    if let Some(drag) = egui::DragAndDrop::payload::<crate::dnd::EntityDrag>(ctx) {
+        return drag.entity().map(DroppedItem::Entity);
+    }
+    egui::DragAndDrop::payload::<crate::dnd::ContentDrag>(ctx)
+        .map(|drag| DroppedItem::Prefab(drag.path.clone()))
+}
+
+/// Takes the drag's payload so no other drop target also handles it (egui may run the UI twice
+/// in one frame); `true` when there was one.
+fn take_dragged(ctx: &egui::Context, item: &crate::seq_tracks::DroppedItem) -> bool {
+    match item {
+        crate::seq_tracks::DroppedItem::Entity(_) => {
+            egui::DragAndDrop::take_payload::<crate::dnd::EntityDrag>(ctx).is_some()
+        }
+        crate::seq_tracks::DroppedItem::Prefab(_) => {
+            egui::DragAndDrop::take_payload::<crate::dnd::ContentDrag>(ctx).is_some()
+        }
+    }
+}
+
+/// The time a drop at screen `x` keys: the time under the pointer (the name column drops at the
+/// left edge of the view), never negative, on a frame unless **Snap** is off.
+#[must_use]
+pub fn drop_time(timeline: &SeqTimeline, left: f32, x: f32, fps: f32) -> f32 {
+    snapped(timeline, timeline.view.time(left, x.max(left)).max(0.0), fps).max(0.0)
+}
+
+/// The drop target over the rows and the header: while an Outliner entity or a Content Browser
+/// prefab is dragged over `area` it outlines the area and draws a line at the drop time (in the
+/// error tone, with the reason as a tooltip, when the item cannot bind); a release there binds
+/// the item with [`crate::seq_tracks::bind_dropped`], one undo entry.
+fn drop_zone(
+    ui: &egui::Ui,
+    panel: &mut SeqCurvePanel,
+    timeline: &mut SeqTimeline,
+    world: &mut World,
+    area: egui::Rect,
+    left: f32,
+    fps: f32,
+) {
+    let ctx = ui.ctx().clone();
+    let pointer = ctx.pointer_hover_pos().filter(|p| area.contains(*p));
+    let (Some(item), Some(pointer)) = (dragged_item(&ctx), pointer) else {
+        timeline.drop_hover = None;
+        return;
+    };
+    let time = drop_time(timeline, left, pointer.x, fps);
+    let refusal = crate::seq_tracks::check_drop(world, &item)
+        .err()
+        .map(|e| e.message);
+    let stroke = match refusal {
+        None => ui.visuals().selection.stroke,
+        Some(_) => egui::Stroke::new(
+            1.5,
+            crate::theme::tone(ui.ctx(), crate::theme::Tone::Error, egui::Color32::LIGHT_RED),
+        ),
+    };
+    let painter = ui.painter_at(area);
+    painter.rect_stroke(area, 0.0, stroke, egui::StrokeKind::Inside);
+    let x = timeline.view.x(left, time);
+    painter.line_segment([egui::pos2(x, area.top()), egui::pos2(x, area.bottom())], stroke);
+    if let Some(message) = &refusal {
+        egui::Tooltip::always_open(
+            ctx.clone(),
+            ui.layer_id(),
+            ui.id().with("seq-drop-refusal"),
+            egui::PopupAnchor::Pointer,
+        )
+        .show(|ui| {
+            ui.label(message);
+        });
+    }
+    timeline.drop_hover = Some((time, refusal));
+    if ui.input(|i| i.pointer.primary_released()) && take_dragged(&ctx, &item) {
+        let result = crate::seq_tracks::bind_dropped(world, panel, item, time);
+        if result.is_ok() {
+            timeline.selection.clear();
+        }
+        keep(timeline, result);
+        timeline.drop_hover = None;
+        ctx.request_repaint();
+    }
+}
+
 fn draw(ui: &mut egui::Ui, panel: &mut SeqCurvePanel, timeline: &mut SeqTimeline, world: &mut World) {
     let _span = tracing::info_span!(target: "regia_editor", "seq_timeline").entered();
     // The panel drives the clock while playing (the edit world runs no sequencer schedule).
@@ -1276,7 +1703,7 @@ fn draw(ui: &mut egui::Ui, panel: &mut SeqCurvePanel, timeline: &mut SeqTimeline
         tick(world, panel, timeline, dt);
         ui.ctx().request_repaint();
     }
-    let Some((_, playhead, sequence, duration)) = player_state(world, panel) else {
+    let Some((player, playhead, sequence, duration)) = player_state(world, panel) else {
         ui.label(tr!(
             "ed-seq-timeline-no-sequence-player-open-or",
             "No sequence player: open or create a sequence above."
@@ -1288,9 +1715,41 @@ fn draw(ui: &mut egui::Ui, panel: &mut SeqCurvePanel, timeline: &mut SeqTimeline
     marker_fields(ui, panel, timeline, world);
     let host = cut_host(world, panel);
     let shots = host.and_then(|h| shots_of(world, h));
-    let rows = rows(&sequence, &timeline.expanded);
     timeline.selection.retain(|m| mark_time(&sequence, *m).is_some());
+    // The filter narrows the rows only; hidden tracks keep their keys and selection.
+    let selected_tracks = if timeline.filter.selected_only {
+        filter::selected_tracks(world, player, &timeline.selection)
+    } else {
+        filter::SelectedTracks::default()
+    };
+    let visible = visible_tracks(&sequence, &timeline.filter, &selected_tracks);
+    let all_rows = rows(&sequence, &timeline.expanded);
+    let total = all_rows.iter().filter(|r| r.component.is_none()).count();
+    let rows: Vec<Row> = all_rows
+        .into_iter()
+        .filter(|r| visible.get(r.track).copied().unwrap_or(true))
+        .collect();
+    let order: Vec<usize> = rows
+        .iter()
+        .filter(|r| r.component.is_none())
+        .map(|r| r.track)
+        .collect();
 
+    let text_height = ui
+        .text_style_height(&egui::TextStyle::Body)
+        .max(ui.text_style_height(&egui::TextStyle::Button));
+    let row_height = ROW_HEIGHT
+        .max(ui.spacing().interact_size.y)
+        .max(text_height + ui.spacing().button_padding.y * 2.0);
+    let row_stride = row_height + ui.spacing().item_spacing.y;
+    let name_gap = ui
+        .spacing()
+        .item_spacing
+        .x
+        .max(ui.ctx().pixels_per_point().recip());
+    let min_rows_height = (row_height * 4.0).min(600.0);
+    let solo = crate::seq_tracks::soloed(world, player);
+    let mut track_actions = Vec::new();
     let width = ui.available_width().max(NAME_WIDTH + 50.0);
     let header_height = RULER_HEIGHT + MARKER_ROW + CUT_ROW;
     let (header, header_response) =
@@ -1328,6 +1787,15 @@ fn draw(ui: &mut egui::Ui, panel: &mut SeqCurvePanel, timeline: &mut SeqTimeline
         fps,
         timeline.transport.range,
     );
+    // The sequence's end handle (drag: crop or extend; Alt+drag: stretch).
+    let end_x = timeline.view.x(left, sequence.duration() as f32);
+    if end_x >= left {
+        painter.rect_filled(
+            egui::Rect::from_x_y_ranges(end_x - 3.0..=end_x + 3.0, ruler.y_range()),
+            1.0,
+            crate::theme::ui_tokens(ui.ctx()).accents.select,
+        );
+    }
     painter.text(
         egui::pos2(marker_rect.left() + 4.0, marker_rect.center().y),
         egui::Align2::LEFT_CENTER,
@@ -1356,6 +1824,12 @@ fn draw(ui: &mut egui::Ui, panel: &mut SeqCurvePanel, timeline: &mut SeqTimeline
         shots: shots.as_ref(),
     };
     header_gesture(ui, &header_response, panel, timeline, world, &layout);
+    // The filter sits in the ruler's corner above the track names (no extra row), drawn after
+    // the ruler so it paints over the ruler's fill and takes the pointer before the header.
+    let corner = egui::Rect::from_min_max(header.min, egui::pos2(left - name_gap, ruler.bottom()));
+    if filter::filter_bar(ui, corner, &mut timeline.filter, order.len(), total) {
+        ui.ctx().request_repaint();
+    }
 
     // The key rows, virtualized: only rows in view are laid out and painted.
     let mut hits: Vec<(MarkRef, egui::Pos2)> = Vec::new();
@@ -1363,19 +1837,29 @@ fn draw(ui: &mut egui::Ui, panel: &mut SeqCurvePanel, timeline: &mut SeqTimeline
     let mut toggled: Option<String> = None;
     let mut row_responses: Vec<egui::Response> = Vec::new();
     let mut row_rects: Vec<(usize, egui::Rect)> = Vec::new();
-    egui::ScrollArea::vertical()
+    let focus_id = egui::Id::new(("seq_timeline_track_focus", player));
+    let focus_track = ui.data(|d| d.get_temp::<usize>(focus_id));
+    let mut scroll = egui::ScrollArea::vertical();
+    if let Some(track) = focus_track
+        && let Some(row) = rows
+            .iter()
+            .position(|row| row.track == track && row.component.is_none())
+    {
+        scroll = scroll.vertical_scroll_offset(row as f32 * row_stride);
+    }
+    scroll
         .id_salt("seq_timeline_rows")
-        .max_height(ui.available_height().clamp(ROW_HEIGHT * 4.0, 600.0))
+        .max_height(ui.available_height().clamp(min_rows_height, 600.0))
         .auto_shrink([false, true])
         .scroll_source(egui::scroll_area::ScrollSource {
             drag: egui::scroll_area::DragScroll::Never,
             ..Default::default()
         })
-        .show_rows(ui, ROW_HEIGHT, rows.len(), |ui, range| {
+        .show_rows(ui, row_height, rows.len(), |ui, range| {
             for row in &rows[range] {
                 drawn += 1;
                 let (rect, response) =
-                    ui.allocate_exact_size(egui::vec2(width, ROW_HEIGHT), egui::Sense::click_and_drag());
+                    ui.allocate_exact_size(egui::vec2(width, row_height), egui::Sense::click_and_drag());
                 crate::canvas_keys::name_canvas(
                     ui.ctx(),
                     response.id,
@@ -1385,29 +1869,103 @@ fn draw(ui: &mut egui::Ui, panel: &mut SeqCurvePanel, timeline: &mut SeqTimeline
                 if row.track.is_multiple_of(2) {
                     painter.rect_filled(rect, 0.0, ui.visuals().faint_bg_color);
                 }
-                let name_rect = egui::Rect::from_min_max(rect.min, egui::pos2(left, rect.max.y));
-                let mut label = row.label.clone();
-                if row.opens {
-                    let open = sequence
-                        .tracks
-                        .get(row.track)
-                        .is_some_and(|t| timeline.expanded.contains(&t.name));
-                    label = format!("{} {label}", if open { "v" } else { ">" });
-                    if response.clicked()
-                        && response
-                            .interact_pointer_pos()
-                            .is_some_and(|p| name_rect.contains(p))
-                    {
-                        toggled = sequence.tracks.get(row.track).map(|t| t.name.clone());
+                let name_rect = egui::Rect::from_min_max(rect.min, egui::pos2(left - name_gap, rect.max.y));
+                let track = &sequence.tracks[row.track];
+                if row.component.is_none() {
+                    let label = crate::seq_tracks::track_row_name(track, solo.contains(&track.name));
+                    let caption = if row.opens {
+                        format!(
+                            "{} {label}",
+                            if timeline.expanded.contains(&track.name) {
+                                "▾"
+                            } else {
+                                "▸"
+                            }
+                        )
+                    } else {
+                        label.clone()
+                    };
+                    let name = ui
+                        .scope_builder(
+                            egui::UiBuilder::new().id(egui::Id::new((
+                                "seq_timeline_track",
+                                player,
+                                row.track,
+                            ))),
+                            |ui| {
+                                ui.put(
+                                    name_rect,
+                                    egui::Button::selectable(panel.track == row.track, caption).truncate(),
+                                )
+                            },
+                        )
+                        .inner;
+                    let name =
+                        crate::a11y_audit::name(name, egui::WidgetType::Button, &label).on_hover_text(tr!(
+                            "ed-seq-timeline-track-name-help",
+                            "Up/Down or Home/End moves between tracks. Shift+F10 opens commands"
+                        ));
+                    if focus_track == Some(row.track) {
+                        name.request_focus();
+                        ui.data_mut(|d| d.remove::<usize>(focus_id));
+                        track_actions.push(crate::seq_tracks::TrackRowAction::Select(row.track));
                     }
+                    if name.has_focus() {
+                        // Moves between the tracks the filter shows.
+                        let at = order.iter().position(|t| *t == row.track).unwrap_or(0);
+                        let target = ui.input_mut(|input| {
+                            if input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown) {
+                                order.get(at + 1).or(order.last()).copied()
+                            } else if input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp) {
+                                order.get(at.saturating_sub(1)).copied()
+                            } else if input.consume_key(egui::Modifiers::NONE, egui::Key::Home) {
+                                order.first().copied()
+                            } else if input.consume_key(egui::Modifiers::NONE, egui::Key::End) {
+                                order.last().copied()
+                            } else {
+                                None
+                            }
+                        });
+                        if let Some(target) = target {
+                            ui.data_mut(|d| d.insert_temp(focus_id, target));
+                            ui.ctx().request_repaint();
+                        }
+                    }
+                    if name.clicked() {
+                        track_actions.push(crate::seq_tracks::TrackRowAction::Select(row.track));
+                        if row.opens {
+                            toggled = Some(track.name.clone());
+                        }
+                    }
+                    track_actions.extend(crate::seq_tracks::track_menu(
+                        &name,
+                        player,
+                        row.track,
+                        track,
+                        solo.contains(&track.name),
+                        sequence.tracks.len(),
+                    ));
+                } else {
+                    painter.text(
+                        name_rect.left_center() + egui::vec2(ui.spacing().item_spacing.x, 0.0),
+                        egui::Align2::LEFT_CENTER,
+                        &row.label,
+                        egui::TextStyle::Body.resolve(ui.style()),
+                        ui.visuals().text_color(),
+                    );
                 }
-                painter.text(
-                    egui::pos2(name_rect.left() + 4.0, name_rect.center().y),
-                    egui::Align2::LEFT_CENTER,
-                    label,
-                    egui::FontId::proportional(12.0),
-                    ui.visuals().text_color(),
-                );
+                if row.component.is_none() && matches!(track.keys, Channel::Audio(_)) {
+                    let key_rect = egui::Rect::from_min_max(egui::pos2(left, rect.top()), rect.max);
+                    waveform::draw_track(
+                        &painter.with_clip_rect(key_rect),
+                        key_rect,
+                        left,
+                        &timeline.view,
+                        track,
+                        &mut timeline.waveforms,
+                        ui.visuals().weak_text_color().gamma_multiply(0.7),
+                    );
+                }
                 let times = key_times(&sequence, row.track).unwrap_or_default();
                 let visible_end = timeline.view.time(left, rect.right());
                 for (index, time) in times.iter().enumerate() {
@@ -1468,6 +2026,12 @@ fn draw(ui: &mut egui::Ui, panel: &mut SeqCurvePanel, timeline: &mut SeqTimeline
         });
     timeline.rows_drawn = drawn;
     timeline.key_points.clone_from(&hits);
+    // After the rows: take a finished waveform or start the next queued sound on the worker, and
+    // look again shortly while one is still decoding (the frame after it lands draws it).
+    if timeline.waveforms.decode_next(world) {
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(30));
+    }
     if let Some(name) = toggled
         && !timeline.expanded.remove(&name)
     {
@@ -1492,6 +2056,7 @@ fn draw(ui: &mut egui::Ui, panel: &mut SeqCurvePanel, timeline: &mut SeqTimeline
             egui::StrokeKind::Inside,
         );
     }
+    drop_zone(ui, panel, timeline, world, all.union(header), left, fps);
     let frame = KeyFrame {
         hits: &hits,
         rows: &row_rects,
@@ -1504,6 +2069,7 @@ fn draw(ui: &mut egui::Ui, panel: &mut SeqCurvePanel, timeline: &mut SeqTimeline
     }
     let hovered = ui.rect_contains_pointer(all.union(header));
     keyboard(ui, panel, timeline, world, hovered, playhead);
+    exact_time_properties(ui, world, panel, timeline, &sequence, fps);
     draw_marks_list(ui, panel, timeline, world, &sequence, &rows, fps);
     ui.label(tr!(
         "ed-seq-timeline-key-s-selected",
@@ -1521,6 +2087,28 @@ fn draw(ui: &mut egui::Ui, panel: &mut SeqCurvePanel, timeline: &mut SeqTimeline
             crate::theme::tone(ui.ctx(), crate::theme::Tone::Error, egui::Color32::LIGHT_RED),
             error,
         );
+    }
+    for action in track_actions {
+        use crate::seq_tracks::TrackRowAction;
+        if let TrackRowAction::SelectKeys(index) = action {
+            timeline.selection = marks_in_box(&sequence, &[index], 0.0, f32::MAX);
+            panel.track = index;
+            panel.selected = None;
+            continue;
+        }
+        let structural = matches!(
+            action,
+            TrackRowAction::Delete(_)
+                | TrackRowAction::MoveUp(_)
+                | TrackRowAction::MoveDown(_)
+                | TrackRowAction::Duplicate(_)
+        );
+        let result = crate::seq_tracks::run_track_row_action(world, panel, action);
+        if structural && result.is_ok() {
+            timeline.selection.clear();
+        }
+        keep(timeline, result);
+        ui.ctx().request_repaint();
     }
 }
 
@@ -1946,7 +2534,13 @@ fn header_gesture(
         let pos = ui.input(|i| i.pointer.press_origin()).unwrap_or(pos);
         let time = timeline.view.time(left, pos.x).max(0.0);
         timeline.drag = None;
-        if ruler.contains(pos) {
+        let end_x = timeline.view.x(left, sequence.duration() as f32);
+        if ruler.contains(pos) && (end_x - pos.x).abs() <= 5.0 {
+            timeline.begin_gesture();
+            timeline.drag = Some(Drag::SeqEnd {
+                origin: Box::new(sequence.clone()),
+            });
+        } else if ruler.contains(pos) {
             timeline.drag = Some(Drag::Scrub);
         } else if markers.contains(pos) {
             let hit = sequence
@@ -1993,6 +2587,12 @@ fn header_gesture(
             Some(Drag::Marker(i)) if response.dragged() => {
                 let at = snapped(timeline, time, fps);
                 let r = edit_marker(world, panel, timeline, MarkerOp::Move { index: i, time: at });
+                keep(timeline, r);
+            }
+            Some(Drag::SeqEnd { origin }) if response.dragged() => {
+                let at = snapped(timeline, time, fps).max(1.0 / fps.max(1.0));
+                let stretch = ui.input(|i| i.modifiers.alt);
+                let r = edit_sequence_length(world, panel, timeline, Some(&origin), Some(at), stretch);
                 keep(timeline, r);
             }
             Some(Drag::Cut { cut, origin }) if response.dragged() => {
@@ -2364,6 +2964,24 @@ fn toolbar(
     fps: f32,
 ) {
     ui.horizontal_wrapped(|ui| {
+        if let Some(player) = player_of(world, panel)
+            && let Some(time) = exact_time_field(
+                ui,
+                egui::Id::new(("seq_exact_playhead", player)),
+                &tr!("ed-seq-timeline-playhead", "Playhead time"),
+                playhead,
+                fps,
+                timeline.transport.display,
+            )
+        {
+            let result = time.and_then(|time| transport(world, panel, timeline, TransportOp::Seek(time)));
+            finish_time_field(
+                ui,
+                egui::Id::new(("seq_exact_playhead", player)),
+                timeline,
+                result.map(|_| ()),
+            );
+        }
         let mut op = None;
         // Transport glyphs from the editor's symbol set, each with a spoken name (ADR-8586).
         if crate::a11y_audit::name(
@@ -2715,6 +3333,10 @@ fn rpc(e: EditError) -> RpcError {
         "seq_keys_bad_track" | "seq_keys_bad_key" | "seq_keys_not_keyed" => {
             "editor.seq_timeline_state lists the keyed tracks and their key times"
         }
+        "seq_time_bad_text" => {
+            "use seconds with s, whole frames with f, or hh:mm:ss:ff at the sequence frame rate"
+        }
+        "seq_time_selection" => "pass exactly one key or section endpoint, or select one in the timeline",
         "seq_keys_time_taken" => "move the keys by another delta, or move the key in the way too",
         "seq_keys_last_key" => "keep one key per track, or remove the track with editor.seq_track_edit",
         "seq_keys_no_track" => "add a track with the same name, or the same binding and property, first",
@@ -2728,6 +3350,7 @@ fn rpc(e: EditError) -> RpcError {
             "edit without ripple, or delete the track: a track keeps at least one key or section"
         }
         "seq_marker_bad_path" => "use a project-relative path ending in .csv, without `..`",
+        "seq_length_bad" => "pass `end` as a positive number of seconds; a stretch needs keys or sections",
         _ => return crate::seq_curve_panel::rpc(e),
     };
     let class = match e.code {
@@ -2763,6 +3386,18 @@ fn number(params: &Value, field: &str) -> Result<Option<f32>, RpcError> {
             .as_f64()
             .map(|v| Some(v as f32))
             .ok_or_else(|| RpcError::invalid_params(format!("`{field}` must be a number"))),
+    }
+}
+
+fn exact_time_param(params: &Value, fps: f32, display: TimeDisplay) -> Result<f32, RpcError> {
+    match (params.get("text"), params.get("time")) {
+        (Some(Value::String(text)), None | Some(Value::Null)) => {
+            parse_time_text(text, fps, display).map_err(rpc)
+        }
+        (None | Some(Value::Null), Some(_)) => need_number(params, "time", "exact time"),
+        _ => Err(RpcError::invalid_params(
+            "provide either text or numeric time for an exact time edit",
+        )),
     }
 }
 
@@ -3019,6 +3654,10 @@ fn seq_keys(world: &mut World, params: &Value) -> Result<Value, RpcError> {
                 timeline.selection.sort_unstable();
                 timeline.selection.dedup();
             }
+            "set_time" => {
+                let time = exact_time_param(params, fps_of(&sequence), timeline.transport.display)?;
+                edit_mark_time(world, panel, timeline, &keys, time).map_err(rpc)?;
+            }
             "move" => {
                 let mut delta = need_number(params, "delta", "move")?;
                 let snap = params.get("snap").and_then(Value::as_bool).unwrap_or(false);
@@ -3035,7 +3674,9 @@ fn seq_keys(world: &mut World, params: &Value) -> Result<Value, RpcError> {
                 // `stretch` is this call's choice (the toolbar's Stretch is not touched).
                 let toolbar_stretch = timeline.scale_stretch;
                 match params.get("stretch") {
-                    None | Some(Value::Null) => {}
+                    None | Some(Value::Null) => {
+                        timeline.scale_stretch = false;
+                    }
                     Some(v) => {
                         timeline.scale_stretch = v
                             .as_bool()
@@ -3109,6 +3750,26 @@ fn marker_index(sequence: &Sequence, params: &Value) -> Result<usize, RpcError> 
             "this op needs `marker` (an index or a name)",
         )),
     }
+}
+
+/// `editor.seq_length { end?, stretch?, player? }`.
+fn seq_length(world: &mut World, params: &Value) -> Result<Value, RpcError> {
+    let end = number(params, "end")?;
+    let stretch = params.get("stretch").and_then(Value::as_bool).unwrap_or(false);
+    if stretch && end.is_none() {
+        return Err(RpcError::invalid_params("`stretch` needs `end`"));
+    }
+    with_timeline(world, params, |world, panel, timeline| {
+        let duration = edit_sequence_length(world, panel, timeline, None, end, stretch).map_err(rpc)?;
+        let length = player_of(world, panel)
+            .and_then(|e| world.get::<SequencePlayer>(e))
+            .and_then(|p| p.sequence().length);
+        Ok(json!({
+            "player": player_of(world, panel).map(Entity::to_bits),
+            "duration": duration,
+            "length": length,
+        }))
+    })
 }
 
 fn seq_marker_edit(world: &mut World, params: &Value) -> Result<Value, RpcError> {
@@ -3275,7 +3936,9 @@ fn seq_cut_edit(world: &mut World, params: &Value) -> Result<Value, RpcError> {
         // `drop_removed` is this call's choice (the toolbar's Drop is not touched).
         let toolbar_drop = timeline.ripple_drop;
         match params.get("drop_removed") {
-            None | Some(Value::Null) => {}
+            None | Some(Value::Null) => {
+                timeline.ripple_drop = false;
+            }
             Some(v) => {
                 timeline.ripple_drop = v
                     .as_bool()
@@ -3299,7 +3962,19 @@ fn seq_transport(world: &mut World, params: &Value) -> Result<Value, RpcError> {
             "pause" => TransportOp::Pause,
             "toggle" => TransportOp::Toggle,
             "stop" => TransportOp::Stop,
-            "seek" => TransportOp::Seek(need_number(params, "time", "seek")?),
+            "seek" => {
+                let Some((_, _, sequence, _)) = player_state(world, panel) else {
+                    return Err(rpc(EditError {
+                        code: "seq_curve_no_player",
+                        message: "no sequence player exists".into(),
+                    }));
+                };
+                TransportOp::Seek(exact_time_param(
+                    params,
+                    fps_of(&sequence),
+                    timeline.transport.display,
+                )?)
+            }
             "step" => TransportOp::Step(
                 params
                     .get("frames")
@@ -3393,7 +4068,7 @@ const KEYS_PARAMS: &[ParamSchema] = &[
         "op",
         "string",
         true,
-        "select, move, scale, delete, copy, paste or open_curve.",
+        "select, move, set_time, scale, delete, copy, paste or open_curve.",
     ),
     param(
         "keys",
@@ -3420,13 +4095,13 @@ const KEYS_PARAMS: &[ParamSchema] = &[
         false,
         "select with range: the track indices the box covers.",
     ),
-    param("delta", "number", true, "move: seconds."),
+    param("delta", "number", false, "move: seconds (required for move)."),
     param("snap", "boolean", false, "move: round the delta to whole frames."),
     param(
         "factor",
         "number",
-        true,
-        "scale: greater than zero (keys and section ends; a section with both ends given stretches).",
+        false,
+        "scale: required, greater than zero (keys and section ends; a section with both ends given stretches).",
     ),
     param(
         "pivot",
@@ -3443,7 +4118,34 @@ const KEYS_PARAMS: &[ParamSchema] = &[
          of it (default false; the toolbar's Stretch is not changed). A rate out of range refuses \
          (seq_section_out_of_range).",
     ),
-    param("time", "number", false, "paste: seconds (default: the playhead)."),
+    param(
+        "time",
+        "number",
+        false,
+        "paste: seconds (default: the playhead); set_time: exact seconds, instead of text.",
+    ),
+    param(
+        "text",
+        "string",
+        false,
+        "set_time: exact time text (s, f, hh:mm:ss:ff); exactly one key or section endpoint.",
+    ),
+];
+
+const LENGTH_PARAMS: &[ParamSchema] = &[
+    PLAYER,
+    param(
+        "end",
+        "number",
+        false,
+        "The sequence's new end, seconds (omit or null: clear the explicit length).",
+    ),
+    param(
+        "stretch",
+        "boolean",
+        false,
+        "Scale every time in the sequence to end at `end` instead of cropping or extending it (the Alt-drag).",
+    ),
 ];
 
 const MARKER_PARAMS: &[ParamSchema] = &[
@@ -3530,7 +4232,13 @@ const TRANSPORT_PARAMS: &[ParamSchema] = &[
         true,
         "play, reverse, pause, toggle, stop, seek, step, home, end, loop, range, display, snap, follow or tick.",
     ),
-    param("time", "number", false, "seek: seconds."),
+    param("time", "number", false, "seek: seconds, instead of text."),
+    param(
+        "text",
+        "string",
+        false,
+        "seek: exact seconds (s), whole frames (f) or hh:mm:ss:ff; bare values use the display mode.",
+    ),
     param(
         "frames",
         "integer",
@@ -3578,7 +4286,7 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                 name: "editor.seq_keys",
                 tool: "seq_keys",
                 description: "Dope-sheet edits across tracks: select (keys, or a time range over tracks), move by a \
-                    delta, scale about a pivot, delete, copy, paste at a time (also into another player), \
+                    delta, set_time on one key or section endpoint, scale about a pivot, delete, copy, paste at a time (also into another player), \
                     open_curve (show the first selected track in the curve editor). A key reference is \
                     { track, index }; a section track's start or end is { track, index, end: \"start\"|\"end\" } and \
                     moves, scales, copies (the whole section) and pastes with the keys. Each edit is validated on \
@@ -3590,6 +4298,21 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                 permission: Permission::EditScene,
             },
             seq_keys as Handler,
+        ),
+        (
+            MethodSchema {
+                name: "editor.seq_length",
+                tool: "seq_length",
+                description: "Move the end of the sequence (the ruler's end handle): `end` sets the saved length \
+                    (shorter crops what plays, longer holds the last values); with `stretch` every key, section, \
+                    marker and spawnable time scales so the sequence ends at `end` (the Alt-drag); no `end` clears \
+                    the length (the content's end again). One undo entry; Save writes `length` (.seq.ron v7).",
+                params: LENGTH_PARAMS,
+                result: "{ player, duration, length }",
+                mutating: true,
+                permission: Permission::EditScene,
+            },
+            seq_length as Handler,
         ),
         (
             MethodSchema {
@@ -3635,8 +4358,97 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
             },
             seq_transport as Handler,
         ),
+        (
+            MethodSchema {
+                name: "editor.seq_track_filter",
+                tool: "seq_track_filter",
+                description: "The track list's filter on the timeline: text matched against track and binding \
+                    names (case-insensitive), the kinds shown, and the selected-only and keyed-only switches. \
+                    Sets the fields given (`clear` resets first) and lists the tracks it shows. View state: the \
+                    sequence and the undo stack do not change.",
+                params: FILTER_PARAMS,
+                result: "{ filter: { text, kinds, selected_only, keyed_only }, shown, total, tracks: [{ track, \
+                    name, kind }] }",
+                mutating: true,
+                permission: Permission::EditScene,
+            },
+            filter::seq_track_filter as Handler,
+        ),
+        (
+            MethodSchema {
+                name: "editor.seq_waveform",
+                tool: "seq_waveform",
+                description: "The waveform an audio or spatial audio section draws on the timeline at the current \
+                    zoom: one [min, max] pair per column (a point wide), decoded once per sound and cached. \
+                    `columns` is the section's width in points at this zoom; `peaks` holds the first \
+                    `max_columns` of them.",
+                params: WAVEFORM_PARAMS,
+                result: "{ sound, cached, duration, sample_rate, levels, pixels_per_second, columns, truncated, \
+                    peaks: [[min, max]] }",
+                mutating: false,
+                permission: Permission::Read,
+            },
+            waveform::seq_waveform as Handler,
+        ),
     ]
 }
+
+const FILTER_PARAMS: &[ParamSchema] = &[
+    PLAYER,
+    param(
+        "text",
+        "string",
+        false,
+        "Text a track's name or binding must contain (empty: any).",
+    ),
+    param(
+        "kinds",
+        "array",
+        false,
+        "Kind names to show (empty: all): transform, float, vec3, bool, clip, audio, spatial_audio, sub, \
+         video, event.",
+    ),
+    param(
+        "selected_only",
+        "boolean",
+        false,
+        "Show only tracks bound to selected entities or holding selected keys.",
+    ),
+    param(
+        "keyed_only",
+        "boolean",
+        false,
+        "Show only tracks with at least one key or section.",
+    ),
+    param(
+        "clear",
+        "boolean",
+        false,
+        "Reset the filter before applying the other fields.",
+    ),
+];
+
+const WAVEFORM_PARAMS: &[ParamSchema] = &[
+    PLAYER,
+    param(
+        "track",
+        "string",
+        false,
+        "The audio track, by name or index (default: the panel's track).",
+    ),
+    param(
+        "section",
+        "integer",
+        false,
+        "Section index on the track (default 0).",
+    ),
+    param(
+        "max_columns",
+        "integer",
+        false,
+        "Most [min, max] pairs to return, 1 to 4096 (default 256).",
+    ),
+];
 
 #[cfg(test)]
 mod tests;

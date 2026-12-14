@@ -1,0 +1,12 @@
+# Issues are for confirmed bugs and agreed features; questions and early ideas go to Discussions.
+blank_issues_enabled: false
+contact_links:
+  - name: Ask a question
+    url: https://github.com/Regia-Engine/Regia-Engine/discussions/categories/q-a
+    about: Questions about using Regia Engine go to Discussions → Q&A.
+  - name: Suggest an idea
+    url: https://github.com/Regia-Engine/Regia-Engine/discussions/categories/ideas
+    about: Early feature ideas start in Discussions → Ideas. Open a feature request once the maintainers agree.
+  - name: Report a security vulnerability
+    url: https://github.com/Regia-Engine/Regia-Engine/security/policy
+    about: Never in a public issue. Report it privately as the security policy describes.

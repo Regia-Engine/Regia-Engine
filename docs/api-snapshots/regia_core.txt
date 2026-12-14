@@ -49,6 +49,9 @@ brand::resolve_env_with	pub fn resolve_env_with<T>(_: &str, _: &str, _: &str, _:
 brand::resolve_user_app_dir	pub fn resolve_user_app_dir(_: &Path, _: &str, _: &str, _: &str) -> (PathBuf, UserDirSource)
 brand::user_app_dir	pub fn user_app_dir(_: &Path, _: &str) -> PathBuf
 brand::warn_legacy_once	pub fn warn_legacy_once(_: &str, _: &str, _: &str) -> bool
+clock	pub mod clock
+clock::Instant	#[cfg(not(target_arch = "wasm32"))] pub use std::time::Instant
+clock::Instant	#[cfg(target_arch = "wasm32")] pub use web_time::Instant
 editor_formats	pub mod editor_formats
 editor_formats::EDITOR_FORMATS	pub const EDITOR_FORMATS: &[EditorFormat]
 editor_formats::EditorFormat	pub struct EditorFormat { pub name: &'static str, pub files: &'static[&'static str], pub version: u32, pub migration_sources: &'static[u32], pub fingerprint: &'static str }
@@ -307,6 +310,25 @@ load_switch::SwitchEvent impl Debug	derive(Debug)
 load_switch::SwitchEvent impl Eq	derive(Eq)
 load_switch::SwitchEvent impl PartialEq	derive(PartialEq)
 log	pub mod log
+log::AsyncFileOptions	pub struct AsyncFileOptions { pub queue_records: usize, pub max_event_bytes: usize, pub max_file_bytes: u64, pub jsonl: Option<PathBuf>, pub zstd: Option<PathBuf> }
+log::AsyncFileOptions impl Clone	derive(Clone)
+log::AsyncFileOptions impl Debug	derive(Debug)
+log::AsyncFileOptions impl Default	impl Default for AsyncFileOptions
+log::AsyncFileSink	pub struct AsyncFileSink { .. }
+log::AsyncFileSink impl Clone	derive(Clone)
+log::AsyncFileSink impl Debug	impl Debug for AsyncFileSink
+log::AsyncFileSink impl MakeWriter	impl<'a> MakeWriter<'a> for AsyncFileSink
+log::AsyncFileSink::create	pub fn create(_: &Path, _: usize, _: AsyncFileOptions) -> io::Result<Self>
+log::AsyncFileSink::flush	pub fn flush(&self)
+log::AsyncFileSink::flush_within	pub fn flush_within(&self, _: Duration) -> bool
+log::AsyncFileSink::path	pub fn path(&self) -> &Path
+log::AsyncFileSink::stats	pub fn stats(&self) -> AsyncFileStats
+log::AsyncFileStats	pub struct AsyncFileStats { pub offered: u64, pub dropped: u64, pub oversize: u64, pub processed: u64, pub repeated: u64, pub capped: u64, pub failures: u64, pub archived: u64, pub archive_failures: u64 }
+log::AsyncFileStats impl Clone	derive(Clone)
+log::AsyncFileStats impl Copy	derive(Copy)
+log::AsyncFileStats impl Debug	derive(Debug)
+log::AsyncFileStats impl Default	derive(Default)
+log::AsyncFileStats impl Serialize	derive(Serialize)
 log::CONSOLE_FLUSH_TIMEOUT	pub const CONSOLE_FLUSH_TIMEOUT: Duration
 log::DEFAULT_FILTER	pub const DEFAULT_FILTER: &str
 log::EXIT_FLUSH_TIMEOUT	pub const EXIT_FLUSH_TIMEOUT: Duration
@@ -351,6 +373,13 @@ log::TickFormat impl Clone	derive(Clone)
 log::TickFormat impl Debug	derive(Debug)
 log::TickFormat impl Default	derive(Default)
 log::TickFormat impl FormatEvent	impl<S, N, F> FormatEvent<S, N> for TickFormat<F> where S: Subscriber + for<'a> LookupSpan<'a>, N: for<'a> FormatFields<'a> + 'static, F: FormatEvent<S, N>
+log::async_file	pub mod async_file
+log::async_file::AsyncFileLine	pub struct AsyncFileLine<'a> { .. }
+log::async_file::AsyncFileLine impl Drop	impl Drop for AsyncFileLine<'_>
+log::async_file::AsyncFileLine impl Write	impl Write for AsyncFileLine<'_>
+log::async_file::AsyncFileOptions	pub use log::AsyncFileOptions
+log::async_file::AsyncFileSink	pub use log::AsyncFileSink
+log::async_file::AsyncFileStats	pub use log::AsyncFileStats
 log::box_extra_layer	pub fn box_extra_layer<L>(_: L) -> ExtraLogLayer where L: Layer<Registry> + Send + Sync + 'static
 log::civil_date_time	pub fn civil_date_time(_: u64) -> (i64, u32, u32, u32, u32, u32)
 log::console	pub mod console
@@ -371,10 +400,12 @@ log::export::export_json	pub fn export_json(_: &[LogRecord]) -> String
 log::export::observed_time_unix_nano	pub fn observed_time_unix_nano(_: u64) -> u64
 log::export::severity_number	pub fn severity_number(_: &str) -> u32
 log::export::write_export	pub fn write_export(_: &Path, _: &[LogRecord]) -> io::Result<()>
+log::file_stats	pub fn file_stats() -> Option<AsyncFileStats>
 log::flush	pub fn flush() -> bool
 log::flush_installed	pub fn flush_installed()
 log::flush_within	pub fn flush_within(_: Duration) -> bool
 log::init	pub fn init(_: LogConfig) -> Result<LogGuard, LogError>
+log::init_with_file_options	pub fn init_with_file_options(_: LogConfig, _: AsyncFileOptions) -> Result<LogGuard, LogError>
 log::init_with_layer	pub fn init_with_layer(_: LogConfig, _: Option<ExtraLogLayer>) -> Result<LogGuard, LogError>
 log::keeps_callsite	pub fn keeps_callsite(_: &tracing::Metadata<'_>) -> bool
 log::retention	pub mod retention
@@ -471,8 +502,11 @@ log::session::PeerLog::create_observed	pub fn create_observed(_: &Path, _: &str,
 log::session::PeerLog::create_with_log_sink	pub fn create_with_log_sink(_: &Path, _: &str, _: u32, _: SessionOptions, _: Box<dyn Write + Send>) -> io::Result<Self>
 log::session::PeerLog::diagnostics	pub fn diagnostics(&self) -> PeerLogDiagnostics
 log::session::PeerLog::directory	pub fn directory(&self) -> &Path
+log::session::PeerLog::drain_bound	pub fn drain_bound(&self) -> usize
 log::session::PeerLog::finish	pub fn finish(&self) -> io::Result<()>
+log::session::PeerLog::finish_bounded	pub fn finish_bounded(&self, _: usize) -> io::Result<()>
 log::session::PeerLog::flush	pub fn flush(&self) -> io::Result<()>
+log::session::PeerLog::flush_bounded	pub fn flush_bounded(&self, _: usize) -> io::Result<()>
 log::session::PeerLog::hash_trace	pub fn hash_trace(&self, _: &str, _: u64, _: u64) -> io::Result<()>
 log::session::PeerLog::last_enqueue	pub fn last_enqueue(&self) -> Option<PeerEnqueue>
 log::session::PeerLog::line	pub fn line(&self, _: tracing::Level, _: &str, _: Arguments<'_>) -> io::Result<()>
@@ -480,6 +514,7 @@ log::session::PeerLog::line_at	pub fn line_at(&self, _: u64, _: tracing::Level, 
 log::session::PeerLog::publish_diagnostics	pub fn publish_diagnostics(&self) -> PeerLogDiagnostics
 log::session::PeerLog::recovered	pub fn recovered(&self) -> Option<&UncleanSession>
 log::session::PeerLog::retention_counters	pub fn retention_counters(&self) -> retention::RetentionCounters
+log::session::PeerLog::set_drain_bound	pub fn set_drain_bound(&self, _: usize)
 log::session::PeerLog::set_tick	pub fn set_tick(&self, _: u64)
 log::session::PeerLogDiagnostics	pub struct PeerLogDiagnostics { pub queued_records: u64, pub queued_bytes: u64, pub written_records: u64, pub written_bytes: u64, pub dropped_lines: u64, pub dropped_bytes: u64, pub oversize_lines: u64, pub errors: u64, pub incomplete: bool, pub complete: bool, pub tick: u64, pub next_sequence: u64 }
 log::session::PeerLogDiagnostics impl Clone	derive(Clone)
@@ -787,12 +822,14 @@ math::Rng::f32	pub fn f32(&mut self) -> f32
 math::Rng::f64	pub fn f64(&mut self) -> f64
 math::Rng::fork	pub fn fork(&mut self) -> Self
 math::Rng::from_entropy	pub fn from_entropy() -> Self
+math::Rng::from_parts	pub const fn from_parts(_: u64, _: u64) -> Self
 math::Rng::in_sphere	pub fn in_sphere(&mut self) -> Vec3
 math::Rng::new	pub fn new(_: u64) -> Self
 math::Rng::next_u32	pub fn next_u32(&mut self) -> u32
 math::Rng::next_u64	pub fn next_u64(&mut self) -> u64
 math::Rng::range	pub fn range<T, R: SampleRange<T>>(&mut self, _: R) -> T
 math::Rng::shuffle	pub fn shuffle<T>(&mut self, _: &mut[T])
+math::Rng::to_parts	pub const fn to_parts(&self) -> (u64, u64)
 math::Rng::unit_vector	pub fn unit_vector(&mut self) -> Vec3
 math::Rng::with_stream	pub fn with_stream(_: u64, _: u64) -> Self
 math::SampleRange	pub trait SampleRange<T> { fn sample(self, _: &mut Rng) -> T; .. }
@@ -1572,6 +1609,31 @@ memory::AllocFailureStats impl Debug	derive(Debug)
 memory::AllocFailureStats impl Default	derive(Default)
 memory::AllocFailureStats impl Eq	derive(Eq)
 memory::AllocFailureStats impl PartialEq	derive(PartialEq)
+memory::AllocationTrace	pub struct AllocationTrace { pub armed: bool, pub mark: u64, pub dropped: u64, pub records: Vec<TracedAllocation> }
+memory::AllocationTrace impl Clone	derive(Clone)
+memory::AllocationTrace impl Debug	derive(Debug)
+memory::AllocationTrace impl Default	derive(Default)
+memory::AllocationTrace impl Eq	derive(Eq)
+memory::AllocationTrace impl PartialEq	derive(PartialEq)
+memory::CallFrame	pub struct CallFrame { .. }
+memory::CallFrame impl Debug	derive(Debug)
+memory::CallFrame::name	pub fn name(&self) -> &'static str
+memory::CallFrame::new	pub const fn new(_: &'static str) -> Self
+memory::CallPath	pub struct CallPath { .. }
+memory::CallPath impl Clone	derive(Clone)
+memory::CallPath impl Copy	derive(Copy)
+memory::CallPath impl Debug	derive(Debug)
+memory::CallPath impl Default	derive(Default)
+memory::CallPath impl Eq	derive(Eq)
+memory::CallPath impl Hash	derive(Hash)
+memory::CallPath impl PartialEq	derive(PartialEq)
+memory::CallPath::current	pub fn current() -> Self
+memory::CallPath::depth	pub fn depth(&self) -> usize
+memory::CallPath::is_empty	pub fn is_empty(&self) -> bool
+memory::CallPath::names	pub fn names(&self) -> impl Iterator<Item = &'static str> + '_
+memory::CallPath::truncated	pub fn truncated(&self) -> bool
+memory::FrameScope	pub struct FrameScope { .. }
+memory::FrameScope impl Drop	impl Drop for FrameScope
 memory::LeakCheck	pub struct LeakCheck { .. }
 memory::LeakCheck impl Clone	derive(Clone)
 memory::LeakCheck impl Debug	derive(Debug)
@@ -1586,7 +1648,10 @@ memory::LeakVerdict impl Debug	derive(Debug)
 memory::LeakVerdict impl Default	derive(Default)
 memory::LeakVerdict impl Eq	derive(Eq)
 memory::LeakVerdict impl PartialEq	derive(PartialEq)
+memory::MAX_FRAMES	pub const MAX_FRAMES: usize
 memory::MAX_OWNERS	pub const MAX_OWNERS: usize
+memory::MAX_PATH_DEPTH	pub const MAX_PATH_DEPTH: usize
+memory::MAX_TRACE_CAPACITY	pub const MAX_TRACE_CAPACITY: usize
 memory::MemoryGrowth	pub struct MemoryGrowth { pub live_bytes: i64, pub subsystems: [(Subsystem, i64, i64); Subsystem::COUNT] }
 memory::MemoryGrowth impl Clone	derive(Clone)
 memory::MemoryGrowth impl Copy	derive(Copy)
@@ -1672,24 +1737,52 @@ memory::TaggingAllocator impl Default	derive(Default)
 memory::TaggingAllocator impl GlobalAlloc	impl<A: GlobalAlloc> GlobalAlloc for TaggingAllocator<A>
 memory::TaggingAllocator::new	impl<A> TaggingAllocator<A>: pub const fn new(_: A) -> Self
 memory::TaggingAllocator::system	pub const fn system() -> Self
+memory::TraceConfig	pub struct TraceConfig { pub capacity: usize, pub min_bytes: u64, pub sample_every: u64 }
+memory::TraceConfig impl Clone	derive(Clone)
+memory::TraceConfig impl Copy	derive(Copy)
+memory::TraceConfig impl Debug	derive(Debug)
+memory::TraceConfig impl Default	impl Default for TraceConfig
+memory::TraceConfig impl Eq	derive(Eq)
+memory::TraceConfig impl PartialEq	derive(PartialEq)
+memory::TraceConfig::clamped	pub fn clamped(self) -> Self
+memory::TraceStatus	pub struct TraceStatus { pub armed: bool, pub config: TraceConfig, pub records: usize, pub dropped: u64, pub mark: u64 }
+memory::TraceStatus impl Clone	derive(Clone)
+memory::TraceStatus impl Copy	derive(Copy)
+memory::TraceStatus impl Debug	derive(Debug)
+memory::TraceStatus impl Eq	derive(Eq)
+memory::TraceStatus impl PartialEq	derive(PartialEq)
+memory::TracedAllocation	pub struct TracedAllocation { pub seq: u64, pub bytes: u64, pub subsystem: Subsystem, pub owner: Option<&'static str>, pub path: CallPath }
+memory::TracedAllocation impl Clone	derive(Clone)
+memory::TracedAllocation impl Copy	derive(Copy)
+memory::TracedAllocation impl Debug	derive(Debug)
+memory::TracedAllocation impl Eq	derive(Eq)
+memory::TracedAllocation impl PartialEq	derive(PartialEq)
 memory::alloc_failure_hook_set	pub fn alloc_failure_hook_set() -> bool
 memory::alloc_failures	pub fn alloc_failures() -> AllocFailureStats
+memory::arm_trace	pub fn arm_trace(_: TraceConfig) -> TraceConfig
 memory::capturing_backtrace	pub fn capturing_backtrace<R>(_: impl FnOnce() -> R) -> R
 memory::capturing_backtrace_now	pub fn capturing_backtrace_now() -> bool
 memory::current	pub fn current() -> Subsystem
 memory::current_owner	pub fn current_owner() -> Option<&'static str>
+memory::disarm_trace	pub fn disarm_trace()
 memory::enter	pub fn enter(_: Subsystem) -> MemoryScope
 memory::enter_owner	pub fn enter_owner(_: &'static MemoryOwner) -> super::MemoryScope
 memory::fallible	pub fn fallible<R>(_: impl FnOnce() -> R) -> R
+memory::frame	pub fn frame(_: &'static CallFrame) -> FrameScope
 memory::live_heap_bytes	pub fn live_heap_bytes() -> Option<u64>
 memory::owner_snapshot	pub fn owner_snapshot() -> OwnerSnapshot
 memory::scoped	pub fn scoped<R>(_: Subsystem, _: impl FnOnce() -> R) -> R
+memory::scoped_frame	pub fn scoped_frame<R>(_: &'static CallFrame, _: impl FnOnce() -> R) -> R
 memory::scoped_owner	pub fn scoped_owner<R>(_: &'static MemoryOwner, _: impl FnOnce() -> R) -> R
 memory::set_alloc_failure_hook	pub fn set_alloc_failure_hook(_: AllocFailureHook) -> Option<AllocFailureHook>
 memory::set_alloc_failure_hook_if_unset	pub fn set_alloc_failure_hook_if_unset(_: AllocFailureHook) -> bool
 memory::snapshot	pub fn snapshot() -> MemorySnapshot
 memory::take_alloc_failure_hook	pub fn take_alloc_failure_hook() -> Option<AllocFailureHook>
+memory::trace_mark	pub fn trace_mark() -> u64
+memory::trace_snapshot	pub fn trace_snapshot() -> AllocationTrace
+memory::trace_status	pub fn trace_status() -> TraceStatus
 memory::tracking_installed	pub fn tracking_installed() -> bool
+memory::untraced	pub fn untraced<R>(_: impl FnOnce() -> R) -> R
 mesh_query	pub mod mesh_query
 mesh_query::ClosestPoint	pub struct ClosestPoint { pub triangle: u32, pub point: Vec3, pub distance: f32, pub barycentric: Vec3 }
 mesh_query::ClosestPoint impl Clone	derive(Clone)
@@ -1820,16 +1913,30 @@ package_dir::package_dir_of	pub fn package_dir_of(_: &Path, _: impl Fn(&Path) ->
 privacy	pub mod privacy
 privacy::home_spellings	pub fn home_spellings(_: &str) -> Vec<String>
 privacy::redact_emails	pub fn redact_emails(_: &str) -> Cow<'_, str>
+privacy::redact_local_network	pub fn redact_local_network(_: &str) -> String
+privacy::redact_local_network_field	pub fn redact_local_network_field(_: &str, _: &str) -> String
+privacy::redact_local_network_value	pub fn redact_local_network_value(_: &mut serde_json::Value) -> bool
+privacy::redact_network	pub fn redact_network(_: &str, _: &[&str]) -> String
+privacy::redact_network_value	pub fn redact_network_value(_: &mut serde_json::Value, _: &[&str]) -> bool
 privacy::redact_secrets	pub fn redact_secrets(_: &str) -> Cow<'_, str>
 privacy::scrub_home	pub fn scrub_home(_: &str) -> Cow<'_, str>
 privacy::scrub_report	pub fn scrub_report(_: &str) -> String
 privacy::scrub_report_with	pub fn scrub_report_with(_: &str, _: &[String]) -> String
 privacy::scrub_with	pub fn scrub_with<'a>(_: &'a str, _: &[String]) -> Cow<'a, str>
 profiling	pub mod profiling
+profiling::AtomicFlameContext	pub struct AtomicFlameContext { .. }
+profiling::AtomicFlameContext impl Debug	derive(Debug)
+profiling::AtomicFlameContext impl Default	derive(Default)
+profiling::AtomicFlameContext::enter	pub fn enter(&self) -> Option<TaskFlameContextGuard>
+profiling::AtomicFlameContext::load	pub fn load(&self) -> Option<TaskFlameContext>
+profiling::AtomicFlameContext::new	pub const fn new() -> Self
+profiling::AtomicFlameContext::store	pub fn store(&self, _: Option<TaskFlameContext>)
 profiling::DEFAULT_HOST_SPAN_PREFIXES	pub const DEFAULT_HOST_SPAN_PREFIXES: &[&str]
 profiling::DEFAULT_REPORT_ROWS	pub const DEFAULT_REPORT_ROWS: usize
 profiling::FlameContextGuard	pub struct FlameContextGuard { .. }
 profiling::FlameContextGuard impl Drop	impl Drop for FlameContextGuard
+profiling::FlameContextGuard::id	pub fn id(&self) -> u64
+profiling::FlameContextGuard::name	pub fn name(&self) -> &'static str
 profiling::FlameGraph	pub struct FlameGraph { pub roots: Vec<FlameNode>, pub frames: usize, pub frame_time: Duration }
 profiling::FlameGraph impl Clone	derive(Clone)
 profiling::FlameGraph impl Debug	derive(Debug)
@@ -1899,6 +2006,20 @@ profiling::SpanRow impl Clone	derive(Clone)
 profiling::SpanRow impl Debug	derive(Debug)
 profiling::SpanRow impl PartialEq	derive(PartialEq)
 profiling::SpanTimes	pub type SpanTimes = Vec<(&'static str, Duration)>
+profiling::TaskFlameContext	pub struct TaskFlameContext { .. }
+profiling::TaskFlameContext impl Clone	derive(Clone)
+profiling::TaskFlameContext impl Copy	derive(Copy)
+profiling::TaskFlameContext impl Debug	derive(Debug)
+profiling::TaskFlameContext impl Eq	derive(Eq)
+profiling::TaskFlameContext impl Hash	derive(Hash)
+profiling::TaskFlameContext impl PartialEq	derive(PartialEq)
+profiling::TaskFlameContext::capture_current	pub fn capture_current() -> Option<Self>
+profiling::TaskFlameContext::capture_for_compute	pub fn capture_for_compute(_: &'static str) -> Self
+profiling::TaskFlameContext::enter	pub fn enter(self) -> TaskFlameContextGuard
+profiling::TaskFlameContext::id	pub fn id(self) -> u64
+profiling::TaskFlameContext::name	pub fn name(self) -> &'static str
+profiling::TaskFlameContextGuard	pub struct TaskFlameContextGuard { .. }
+profiling::TaskFlameContextGuard impl Drop	impl Drop for TaskFlameContextGuard
 profiling::TimelineFrame	pub struct TimelineFrame { pub number: u64, pub duration_ns: u64, pub threads: Vec<TimelineThread>, pub dropped: u64 }
 profiling::TimelineFrame impl Clone	derive(Clone)
 profiling::TimelineFrame impl Debug	derive(Debug)
@@ -1915,6 +2036,7 @@ profiling::TimelineThread impl Clone	derive(Clone)
 profiling::TimelineThread impl Debug	derive(Debug)
 profiling::TimelineThread impl Eq	derive(Eq)
 profiling::TimelineThread impl PartialEq	derive(PartialEq)
+profiling::active_flame_context	pub fn active_flame_context() -> Option<(u64, &'static str)>
 profiling::default_host_span_prefix	pub fn default_host_span_prefix() -> Option<&'static str>
 profiling::flame_context	pub fn flame_context(_: &'static str) -> FlameContextGuard
 profiling::host_span_count	pub fn host_span_count() -> usize
@@ -2003,6 +2125,11 @@ tasks::ComputePool impl Clone	derive(Clone)
 tasks::ComputePool impl Copy	derive(Copy)
 tasks::ComputePool impl Debug	derive(Debug)
 tasks::ComputePool::get	pub fn get() -> &'static TaskPool
+tasks::FlameScope	pub struct FlameScope<'scope, 'env: 'scope, T> { .. }
+tasks::FlameScope impl Clone	impl<T> Clone for FlameScope<'_, '_, T>
+tasks::FlameScope impl Copy	impl<T> Copy for FlameScope<'_, '_, T>
+tasks::FlameScope::flame_context	impl<'scope, T: Send + 'scope> FlameScope<'scope, '_, T>: pub fn flame_context(&self) -> crate::profiling::TaskFlameContext
+tasks::FlameScope::spawn	impl<'scope, T: Send + 'scope> FlameScope<'scope, '_, T>: pub fn spawn<Fut: Future<Output = T> + 'scope + Send>(&self, _: Fut)
 tasks::IoPool	pub struct IoPool;
 tasks::IoPool impl Clone	derive(Clone)
 tasks::IoPool impl Copy	derive(Copy)
@@ -2028,9 +2155,10 @@ tasks::block_on	pub use bevy_tasks::block_on
 tasks::init	pub fn init(_: TaskPoolOptions) -> TaskPoolSizes
 tasks::par_chunks	pub fn par_chunks<T, R, F>(_: &[T], _: usize, _: F) -> Vec<R> where T: Sync, R: Send + 'static, F: Fn(usize, &[T]) -> R + Send + Sync
 tasks::par_chunks_mut	pub fn par_chunks_mut<T, R, F>(_: &mut[T], _: usize, _: F) -> Vec<R> where T: Send, R: Send + 'static, F: Fn(usize, &mut[T]) -> R + Send + Sync
-tasks::scope	pub fn scope<'env, F, T>(_: F) -> Vec<T> where F: for<'scope> FnOnce(&'scope Scope<'scope, 'env, T>), T: Send + 'static
+tasks::scope	pub fn scope<'env, F, T>(_: F) -> Vec<T> where F: for<'scope> FnOnce(FlameScope<'scope, 'env, T>), T: Send + 'static
 tasks::sizes	pub fn sizes() -> Option<TaskPoolSizes>
 tasks::spawn	pub fn spawn<T: Send + 'static>(_: impl Future<Output = T> + Send + 'static) -> Task<T>
+tasks::spawn_compute	pub fn spawn_compute<T: Send + 'static>(_: impl Future<Output = T> + Send + 'static) -> Task<T>
 tasks::spawn_io	pub fn spawn_io<T: Send + 'static>(_: impl Future<Output = T> + Send + 'static) -> Task<T>
 telemetry	pub mod telemetry
 telemetry::Counter	pub enum Counter { SurfaceOutdated, SurfaceLost, SurfaceTimeout, SurfaceOther, TextureEvictions, AssetLoads, GpuErrors, Panics, DeviceLost, AudioSuspends, AudioThrottleSuspends }

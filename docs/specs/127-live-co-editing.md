@@ -590,7 +590,7 @@ by code, bytes, resyncs) readable via `editor.collab_participants` for the soak 
 
 ## 15. Platform
 
-The editor is desktop-only (Linux, Windows; macOS testing-only as ever), so co-editing is
+The editor is desktop-only (Linux, Windows; macOS a shipping platform, ADR-8821; `crates/regia_editor/src/os_input_macos.rs`), so co-editing is
 desktop-only. Nothing in this spec touches runtime crates' behavior, cooked output, Android, the web
 player or the viewer. The build changes compile the editor for the three targets as usual (Android
 check included, as for any editor change) and add no platform seam: the channel and crypto are
@@ -668,3 +668,60 @@ specs README row):
    Should `edit` be the default for single-team studios instead? Recommendation: keep `observe`.
 5. **Asset caps.** 2 GiB per file, 64 MiB in flight, 65,536 manifest rows (§ 9.4). Fine for the
    project's asset sizes? The numbers are in one table and move in one place.
+
+## 21. Session archive and restore (P-336)
+
+The 12-02 O-PARITY ruling includes this workflow in v1, including NICE rows.
+This section supersedes § 16's exclusion of recording beyond the log export
+for archive/restore only. Implementation follows the full § 17 chain: presence
+alone cannot produce an edit-session archive. At the 0330bce2cf base only presence
+is built, so this section is a contract, not a claim of a shipped restore method.
+
+An archive is an explicit host action at a committed sequence boundary, after
+in-flight requests and asset transfers drain. It captures an ordinary converged
+level snapshot and source-asset manifest, the bounded committed log through that
+sequence, engine/protocol/schema versions and content hashes. It excludes tokens,
+private host keys, pins, sockets, pending requests, cached responses, leases,
+claims and participant admission state. Asset bytes are opt-in; otherwise every
+referenced source must already exist with the recorded hash at restore time.
+The archive names its source epoch and sequence for review, never for resuming
+network identity. No credentials or absolute machine paths enter the archive.
+
+`editor.collab_archive { path, include_assets: false }` (host, assets permission)
+requires a project-relative destination beneath `.regia/collab/archives/` and
+publishes a new directory by temporary-directory rename. It never overwrites an
+archive. A versioned manifest is written last inside staging; it records relative
+paths, byte counts and BLAKE3 digests. Bounds: 65,536 files, 2 GiB per file, 8 GiB
+in total and 4,096 log entries. Reject traversal, symlinks, duplicate or
+case-colliding paths, unknown versions and resource-limit violations before
+publication. Cancellation removes only its own staging directory.
+
+`editor.collab_restore { path, confirm: false }` (local host, edit_scene plus
+assets permission) first validates the entire manifest, hashes, source availability,
+engine/schema compatibility and all bounds without changing the current world.
+The default returns a preview (epoch/sequence, entity and asset counts, missing
+sources, incompatibilities). `confirm: true` requires no active session and no
+unsaved local document. Restore constructs a replacement world in staging and
+publishes only after every dependency and ordinary level load succeeds. Failure
+leaves the current world and project files intact. Success clears undo and opens
+the converged level offline, retaining the archive as immutable evidence. Hosting
+again creates a fresh epoch and token, empty leases/claims/dedup and fresh explicit
+participant admission; it does not replay archived commands into a live world.
+
+Errors: `collab_archive_not_host`, `collab_archive_busy`,
+`collab_archive_bad_path`, `collab_archive_exists`, `collab_archive_limit`,
+`collab_archive_io`, `collab_restore_active_session`, `collab_restore_dirty`,
+`collab_restore_version`, `collab_restore_schema`, `collab_restore_corrupt`,
+`collab_restore_missing_asset`. No method is registered until implemented.
+The build adds its versioned format page, migrator/upgrade-project registration,
+agent guide and per-method coverage together, never a frozen level or `.meta`
+shape change.
+
+Acceptance after the co-editing chain: archive two converged worlds after mixed
+edits and asset commits; restore offline and compare entity/component and asset
+digests; start a new session and prove no participant, lease or credential carries
+over. Tampered hashes, missing external assets, unsupported versions, symlinks,
+traversal, case collisions, active-session and dirty-document restore all refuse
+without mutation. Inject IO failure at each publication boundary and cancellation
+during staging; no partial archive or project write becomes visible. Drive the
+whole workflow through the new agent methods with fixed-step loopback transport.

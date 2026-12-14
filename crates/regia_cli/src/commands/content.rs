@@ -18,9 +18,9 @@ use regia_asset_pipeline::chunk_budgets::{
     BudgetEvaluation, BudgetOverrides, BudgetPolicy, check_budget, size_map,
 };
 use regia_asset_pipeline::chunks::{
-    Assignment, ChunkProblem, ChunkRules, ChunkWriteOptions, Reason, Severity, assign_with_roots,
-    check_android_pack_limits, check_assignment_integrity, check_references_with, optional_references,
-    summarize_chunks, why_table, write_chunks, write_dlc,
+    Assignment, ChunkError, ChunkProblem, ChunkRules, ChunkWriteOptions, Reason, Severity, assign_with_roots,
+    check_android_pack_limits, check_assignment_integrity, check_references_with, fold_published_dlc_entries,
+    optional_references, summarize_chunks, why_table, write_chunks, write_dlc,
 };
 use regia_asset_pipeline::closure_roots::{RootError, RootEvidence};
 use serde_json::{Value, json};
@@ -418,6 +418,15 @@ pub fn pack_project_chunks(
     pack_project_chunks_with_ratio(project, cache_dir, pak_dir, platform, (compress, 0.0), gpu_meshes)
 }
 
+fn map_android_pack_error(error: ChunkError) -> anyhow::Error {
+    match error {
+        ChunkError::PackNameCollision(..) | ChunkError::PackLimit { .. } | ChunkError::PackSize { .. } => {
+            anyhow::anyhow!("{}: {error}", error.reason())
+        }
+        other => other.into(),
+    }
+}
+
 /// [`pack_project_chunks`] with a `PakWriteOptions::min_ratio` for the compressed chunks: an entry
 /// lz4 saves less than that fraction of is stored raw (`regia cook --ship`, ADR-7971).
 ///
@@ -475,7 +484,8 @@ pub fn pack_project_chunks_with_ratio(
         platform: platform.to_owned(),
         compatible_with: Vec::new(),
     };
-    let (manifest, report) = write_chunks(cache_dir, pak_dir, &assignment, &rules, &opts)?;
+    let (manifest, report) =
+        write_chunks(cache_dir, pak_dir, &assignment, &rules, &opts).map_err(map_android_pack_error)?;
     if !assignment.unshipped.is_empty() {
         // `content = "closure"` (ADR-8092): say how much the entry points left out, so a missing
         // entry shows at the cook, not as a NotFound in the game.
@@ -1166,8 +1176,14 @@ pub fn why_report(args: &AssetsWhyArgs) -> Result<String> {
 
 /// `regia content dlc`: cooks `args.name` against the base in `args.against`.
 ///
+/// On Android the store caps also count every `<chunk>.chunk.ron` already in `--against` and in
+/// the output directory, except the chunk being published. A published entry whose chunk the
+/// frozen manifest (or the other directory) already lists counts with the larger size and the
+/// stricter delivery (`fold_published_dlc_entries`).
+///
 /// # Errors
-/// The base manifest or registry is missing, a collision, or a write failure.
+/// The base manifest or registry is missing, a collision, Android store caps are exceeded, or a
+/// write failure.
 pub fn dlc(args: &ContentDlcArgs) -> Result<PathBuf> {
     let platform = platform_of(args.platform.as_ref());
     let cache_dir = cooked_cache_dir(&args.project, &platform);
@@ -1193,15 +1209,20 @@ pub fn dlc(args: &ContentDlcArgs) -> Result<PathBuf> {
         platform,
         compatible_with: Vec::new(),
     };
+    let mut measured = base_manifest.clone();
+    if opts.platform == "android" {
+        fold_published_dlc_entries(&mut measured, &args.against);
+    }
     write_dlc(
         &cache_dir,
         &out,
         &registry,
         &rules,
         &args.name,
-        (&base_manifest, &base_registry),
+        (&measured, &base_registry),
         &opts,
-    )?;
+    )
+    .map_err(map_android_pack_error)?;
     Ok(out.join(format!("{}.fpak", args.name)))
 }
 
@@ -1810,5 +1831,208 @@ mod tests {
             "--against is required"
         );
         assert!(Cli::try_parse_from(["t", "serve", "dist/linux/chunks", "--port", "0"]).is_ok());
+    }
+
+    /// `regia content dlc --platform android` threads the project's `[content]` Android pack caps
+    /// against the frozen base manifest and preserves the `pack_limit:` error prefix without
+    /// writing a pak when a cap is exceeded.
+    #[test]
+    fn android_dlc_respects_caps_and_prefixes_pack_limit() {
+        let (root, _, _) = project("cli-content-android-dlc", "");
+        let cache = cooked_cache_dir(&root, "android");
+        std::fs::create_dir_all(&cache).expect("cache");
+        for entry in std::fs::read_dir(cooked_cache_dir(&root, "linux")).expect("linux cache") {
+            let entry = entry.expect("entry");
+            std::fs::copy(entry.path(), cache.join(entry.file_name())).expect("copy");
+        }
+        let base_dir = root.join("frozen_base");
+        pack_project_chunks(&root, &cache, &base_dir, "android", true, false).expect("frozen base");
+        let base_manifest = ContentManifest::read_from_dir(&base_dir)
+            .expect("read base manifest")
+            .expect("base manifest");
+        let base_size = base_manifest.chunk("base").expect("base chunk").size;
+
+        // Add a new DLC asset to the Android cooked cache.
+        let dlc_id = AssetId::new_random();
+        std::fs::write(
+            cache.join(regia_asset::cooked_file_name(dlc_id)),
+            vec![0x5a; 1024],
+        )
+        .expect("dlc cooked");
+        let mut cooked = AssetManifest::read_from_cache(&cache)
+            .expect("read cache manifest")
+            .expect("cache manifest");
+        cooked.entries.push(ManifestEntry {
+            path: "assets/dlc/island.bin".into(),
+            id: dlc_id,
+            type_path: "regia_asset::CookedData".into(),
+        });
+        cooked.write_to_cache(&cache).expect("write cache manifest");
+
+        let write_manifest = |extra: &str| {
+            std::fs::write(
+                root.join(crate::manifest::MANIFEST_FILE),
+                format!(
+                    "[project]\nname = \"T\"\nid = \"com.example.t\"\nversion = \"1.2.0\"\nbuild_number = 7\n\
+                     [cook.chunks.island]\ninclude = [\"dlc/**\"]\ndelivery = \"on_demand\"\n{extra}"
+                ),
+            )
+            .expect("write Regia.toml");
+        };
+
+        // Under project defaults, an Android on-demand DLC succeeds and writes `island.fpak`.
+        write_manifest("");
+        let out_ok = root.join("dlc_ok");
+        let pak_path = dlc(&ContentDlcArgs {
+            name: "island".into(),
+            against: base_dir.clone(),
+            project: root.clone(),
+            platform: Some("android".into()),
+            out: Some(out_ok.clone()),
+        })
+        .expect("Android on-demand DLC under caps must succeed");
+        assert_eq!(pak_path, out_ok.join("island.fpak"));
+        assert!(pak_path.is_file());
+        let dlc_size = std::fs::metadata(&pak_path).expect("dlc pak").len();
+
+        // One byte over `android_pack_max_size` fails with `pack_limit:` and creates no pak.
+        write_manifest(&format!("[content]\nandroid_pack_max_size = {}\n", dlc_size - 1));
+        let out_pack_over = root.join("dlc_pack_over");
+        let err = dlc(&ContentDlcArgs {
+            name: "island".into(),
+            against: base_dir.clone(),
+            project: root.clone(),
+            platform: Some("android".into()),
+            out: Some(out_pack_over.clone()),
+        })
+        .expect_err("per-pack cap");
+        let text = err.to_string();
+        assert!(text.starts_with("pack_limit:"), "missing prefix: {text}");
+        assert!(text.contains("island") && text.contains("pack size"), "{text}");
+        assert!(!out_pack_over.exists(), "no pak or dir on per-pack rejection");
+
+        // One byte over `android_total_max_size` (base + DLC) fails with `pack_limit:` and creates no pak.
+        write_manifest(&format!(
+            "[content]\nandroid_total_max_size = {}\n",
+            base_size + dlc_size - 1
+        ));
+        let out_total_over = root.join("dlc_total_over");
+        let err = dlc(&ContentDlcArgs {
+            name: "island".into(),
+            against: base_dir.clone(),
+            project: root.clone(),
+            platform: Some("android".into()),
+            out: Some(out_total_over.clone()),
+        })
+        .expect_err("total cap");
+        let text = err.to_string();
+        assert!(text.starts_with("pack_limit:"), "missing prefix: {text}");
+        assert!(text.contains("total size"), "{text}");
+        assert!(!out_total_over.exists(), "no pak or dir on total rejection");
+
+        // Pack count limit 0 fails with `pack_limit:` and creates no pak.
+        write_manifest("[content]\nandroid_pack_limit = 0\n");
+        let out_count_over = root.join("dlc_count_over");
+        let err = dlc(&ContentDlcArgs {
+            name: "island".into(),
+            against: base_dir,
+            project: root.clone(),
+            platform: Some("android".into()),
+            out: Some(out_count_over.clone()),
+        })
+        .expect_err("pack count limit");
+        let text = err.to_string();
+        assert!(text.starts_with("pack_limit:"), "missing prefix: {text}");
+        assert!(!out_count_over.exists(), "no pak or dir on pack-count rejection");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A second `regia content dlc --platform android` counts `<chunk>.chunk.ron` packs already
+    /// in `--out` and in `--against`. The second fast-follow fails with `pack_limit:` and writes
+    /// nothing.
+    #[test]
+    fn android_dlc_counts_published_sibling_and_against_packs() {
+        let (root, _, _) = project("cli-content-android-dlc-sibling", "");
+        let cache = cooked_cache_dir(&root, "android");
+        std::fs::create_dir_all(&cache).expect("cache");
+        for entry in std::fs::read_dir(cooked_cache_dir(&root, "linux")).expect("linux cache") {
+            let entry = entry.expect("entry");
+            std::fs::copy(entry.path(), cache.join(entry.file_name())).expect("copy");
+        }
+        let base_dir = root.join("frozen_base");
+        pack_project_chunks(&root, &cache, &base_dir, "android", true, false).expect("frozen base");
+
+        for (name, byte) in [("island", 0x11u8), ("beach", 0x22)] {
+            let id = AssetId::new_random();
+            std::fs::write(cache.join(regia_asset::cooked_file_name(id)), vec![byte; 512]).expect("cooked");
+            let mut cooked = AssetManifest::read_from_cache(&cache)
+                .expect("read cache")
+                .expect("cache manifest");
+            cooked.entries.push(ManifestEntry {
+                path: format!("assets/dlc/{name}.bin"),
+                id,
+                type_path: "regia_asset::CookedData".into(),
+            });
+            cooked.write_to_cache(&cache).expect("write cache");
+        }
+        std::fs::write(
+            root.join(crate::manifest::MANIFEST_FILE),
+            "[project]\nname = \"T\"\nid = \"com.example.t\"\nversion = \"1.2.0\"\nbuild_number = 7\n\
+             [cook.chunks.island]\ninclude = [\"dlc/island.bin\"]\ndelivery = \"fast_follow\"\n\
+             [cook.chunks.beach]\ninclude = [\"dlc/beach.bin\"]\ndelivery = \"fast_follow\"\n",
+        )
+        .expect("rules");
+
+        let out_shared = root.join("dlc_shared");
+        dlc(&ContentDlcArgs {
+            name: "island".into(),
+            against: base_dir.clone(),
+            project: root.clone(),
+            platform: Some("android".into()),
+            out: Some(out_shared.clone()),
+        })
+        .expect("first fast_follow");
+        let island_bytes = std::fs::read(out_shared.join("island.fpak")).expect("island pak");
+        let err = dlc(&ContentDlcArgs {
+            name: "beach".into(),
+            against: base_dir.clone(),
+            project: root.clone(),
+            platform: Some("android".into()),
+            out: Some(out_shared.clone()),
+        })
+        .expect_err("second fast_follow in the same out");
+        let text = err.to_string();
+        assert!(text.starts_with("pack_limit:"), "missing prefix: {text}");
+        assert!(!out_shared.join("beach.fpak").exists());
+        assert_eq!(
+            std::fs::read(out_shared.join("island.fpak")).expect("island still there"),
+            island_bytes,
+            "the published fast_follow pack is unchanged"
+        );
+
+        dlc(&ContentDlcArgs {
+            name: "island".into(),
+            against: base_dir.clone(),
+            project: root.clone(),
+            platform: Some("android".into()),
+            out: Some(base_dir.clone()),
+        })
+        .expect("fast_follow published next to the frozen base");
+        let out_fresh = root.join("dlc_fresh");
+        let err = dlc(&ContentDlcArgs {
+            name: "beach".into(),
+            against: base_dir.clone(),
+            project: root.clone(),
+            platform: Some("android".into()),
+            out: Some(out_fresh.clone()),
+        })
+        .expect_err("second fast_follow sees the pack in --against");
+        let text = err.to_string();
+        assert!(text.starts_with("pack_limit:"), "missing prefix: {text}");
+        assert!(!out_fresh.exists(), "rejected DLC creates no output");
+        assert!(base_dir.join("island.chunk.ron").is_file());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

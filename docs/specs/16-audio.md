@@ -404,6 +404,70 @@ including seeded/event variants) add the per-play emitter's `volume_db` and mult
 `pitch`. A subsequent `set_voice_volume_db` changes the source level of both paths while
 keeping attenuation. Existing agent methods set and report emitter pitch; see `book/agents/audio.md`.
 
+### Positional cue routing overrides (ADR-11403)
+
+`Audio::play_cue_seeded_at_with_bus` supplies a bus for one positional play. It uses
+the existing cue preparation, filtered/spatial playback, concurrency/cooldown and
+failure rollback path, changing only the prepared play's bus. The registered cue's
+bus is unchanged. Existing cue methods supply no override and keep their behavior.
+Notify binding Sound rows use this method when a row overrides a cue's bus; this
+requires no change to the frozen cue format.
+
+## 3g. Spatial acoustics from the world (ADR-11235)
+
+`regia_audio::acoustics`, opt-in through `AcousticsPlugin` (the default mix is unchanged without it). The geometry is
+any `AcousticGeometry` (`raycast`, `segment`) installed on `AudioAcoustics`; `AcousticPrimitives` (ground, boxes,
+spheres, caves, tunnels, twelve materials) ships for tests, the demo and hand-placed occluders.
+
+- **Extended sources**: `AudioExtendedSource(ExtendedSource)` beside an `AudioEmitter` makes it a line (creek, shore,
+  road; world-space polyline, optionally closed) or an area (grass field, tree line; world-space polygon). The voice
+  plays at the nearest point; level = the `1/r²` line integral relative to a point there (a long line at
+  `reference_m`, default 2 m, matches the authored level; 3 dB per doubling near a long line, 6 dB far; clamped
+  −12..=+18 dB); spread = the subtended angle of the part within twice the nearest distance, narrowing the spatial
+  blend by up to 60 %; seeded per-8 m level (±3 dB) and pitch (±2 %) variation, smooth along the shape; decorrelated
+  taps on different cells. Evaluation culls 16-segment chunks; areas keep at most 256 samples. A `WaterBody` with the
+  `regia_framework::water_audio::WaterSound` marker (opt-in `WaterAudioPlugin`) plays along its ribbon centreline or
+  around its plane's edge, rebuilt when the body changes.
+- **Editor**: the audio mixer dock's "Acoustics" section sets the tier, switches and budgets and shows the room,
+  occlusion and query readout of the play (or edit) world.
+- **Partial, frequency-dependent occlusion and diffraction**: a fan of rays per occluding emitter (golden-angle disk
+  at a point or area source; for a line, points along it that carry equal shares of its energy within ±60°, so a
+  boulder hides only the stretch it covers); blocked rays transmit the mass law per material plus the
+  energy diffracted along the edge paths found over the top and around the sides (Maekawa / Kurze–Anderson, capped
+  25 dB per edge; an edge adds energy to a fan ray only when the edge → that ray's target leg is clear, rechecked once either end moves 0.1 m, ADR-11825, ADR-12331);
+  band energies (250 Hz, 1 kHz, 4 kHz) average over the fan. The emitter's gain is the low band and
+  its low-pass the 2-pole cutoff matching the high band's excess; while any fan ray is blocked this replaces the
+  one-ray obstacle amount for that emitter (rock thickness and portal routes still apply); a clear fan keeps the
+  provider's obstacle amount, since the acoustics geometry may not contain every solid physics sees (ADR-11825). Smoothed per band (0.15 s, ≤ 60 dB/s); no zipper noise.
+- **Geometry-derived room**: a Fibonacci-sphere probe around player 0 gives enclosure, volume, surface, absorption per
+  band, Eyring (and Sabine) RT60 per band, damping, echo density and reflector planes; `reverb_drive` sets the reverb
+  bus (weight = enclosure, feedback from RT60, damping, level from `T/V`, width from the mean free path), blended under
+  authored zones (`blend_reverb`: a zone's weight wins its share). Tiers that convolve also render the room as an
+  impulse response (`__regia_room`: listener-centred first-order image-source reflections and a seeded tail) for the
+  zone convolver while no authored zone names an IR. First-order image-source reflections per source:
+  `early_reflections`. Smoothed (0.6 s, rate-limited), so a walk from a cave mouth to its back morphs.
+- **Budgets per tier** (`AcousticsTier`, `platform_default`: phone on Android/iOS, desktop elsewhere):
+
+  | Tier | Fan rays | Edges | Occlusion queries/frame | Emitters | Probe dirs (rays/frame) | Reflections | Room IR | Taps |
+  |---|---|---|---|---|---|---|---|---|
+  | off | – | – | 0 | 0 | – | – | no | – |
+  | phone | 4 | 2 (sides) | 96 | 16 | 32 (8) | 2 | no | 1 |
+  | deck | 6 | 3 | 256 | 32 | 64 (16) | 4 | yes | 2 |
+  | desktop | 8 | 3 | 512 | 64 | 96 (24) | 6 | yes | 3 |
+
+- **Threading**: `acoustics_update` runs on the game thread in `PostUpdate` after transform propagation and before
+  `AudioSync`, within the budget; results reach the mixer a frame late and are interpolated (kira tweens). The audio
+  thread never queries geometry.
+- **Agent**: `audio.acoustics_info`, `audio.acoustics_set`, `audio.acoustics_probe`, `audio.set_extended_source`
+  (book/agents/audio-acoustics.md).
+- **Listening demo**: `cargo run --release -p regia_audio --example acoustics_demo -- <dir>` renders a creek past a
+  boulder into a cave mouth (and four focused scenarios) before/after to WAV with metrics.
+- Acceptance (`cargo test -p regia_audio --lib acoustics`, `--test acoustics`): a 3.2 m boulder leaves the creek's
+  low band above −10 dB while the 4 kHz band drops 10–30 dB; wood leaks lows, rock does not; a bigger obstacle costs
+  more and a partial one less; a closed concrete room's RT60 is within 30 % of Eyring with its true V and S; deep in a
+  cave rings longer than its mouth; walking in changes log-RT60 by under 3 % per frame; image sources land on the
+  wall's delay within 1.5 ms; budgets are never exceeded; renders are deterministic.
+
 ### Host timing and speech priority (ADR-11063, partner request R63/R64/R65/R73)
 
 Zero-fade `set_bus_volume` submits the composed level immediately; snapshot volume/mute and
@@ -427,3 +491,7 @@ Layout replacement removes snapshots deleted from the saved layout and their sta
 entries, retains independent host registrations, and retargets bus levels when an
 active snapshot changes. A surviving lower snapshot becomes active after deletion.
 The previous snapshot state is restored if the bus rebuild fails (ADR-11063).
+
+### Announcer pacing (ADR-11295)
+
+Per logical line/bank cooldown starts on successful playback, with current/queued duplicate rejection. Configurable silence after completion retains queued low-priority lines until due; active-line priority pre-emption remains immediate. Both timers use engine time, default to zero and require no format changes. `audio.announce` configures and reports pacing; see `book/agents/announcer-pacing.md`.

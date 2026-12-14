@@ -12,8 +12,10 @@
 //!   client. A worker thread connects, turns flame capture on (`profiler.set_capture`) and polls
 //!   `profiler.frame` (the 60-frame tree, and for the history every frame that ended since the
 //!   last poll through its `since_frame` cursor, with the ranked entity counts) and
-//!   every fourth poll `memory.report`. The panel reads the worker's latest snapshot without
-//!   waiting; a dropped connection shows as `disconnected` with the error, the worker retries
+//!   every fourth poll `memory.report` and `profiler.counters` (ADR-10212 § 7, ADR-12505: the
+//!   process's counter listing, the series of the counters the Monitors tab shows, its marks since
+//!   the last read and one sample of every subsystem module, kept as [`ProcessCounters`]). The panel
+//!   reads the worker's latest snapshot without waiting; a dropped connection shows as `disconnected` with the error, the worker retries
 //!   every second, and the editor frame never blocks on the network. A separate-process PIE child
 //!   advertises its endpoint in its own agent directory (`PieProcesses::agent_dir`).
 //!
@@ -28,12 +30,14 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
+use regia::telemetry::counters::{CounterSeries, MarkEntry};
 use regia::telemetry::profile_capture::{
     CaptureStripFrame, CaptureTimelineFrame, DEFAULT_MAX_DEPTH, DEFAULT_MAX_NODES, GpuPassTime,
     ProfileCapture,
 };
 use regia::telemetry::profile_compare::{CaptureDiff, compare};
 use regia_agent::client::{Client, ClientError};
+use regia_agent::profiler_modules::{Module, ModuleSample, sample_from_json};
 use regia_agent::protocol::{INVALID_PARAMS, RpcError};
 use regia_agent::schema::{MethodSchema, ParamSchema, Permission};
 use regia_ecs::prelude::*;
@@ -51,8 +55,10 @@ pub const POLL_INTERVAL: Duration = Duration::from_millis(250);
 pub const RETRY_INTERVAL: Duration = Duration::from_secs(1);
 /// Longest wait for one answer before the poll counts as failed (the connection is then redone).
 pub const CALL_TIMEOUT: Duration = Duration::from_secs(2);
-/// Polls between two `memory.report` reads.
+/// Polls between two `memory.report` reads (and two `profiler.counters` reads).
 pub const MEMORY_EVERY_POLLS: u64 = 4;
+/// Most marks a process source keeps (the newest).
+pub const PROCESS_MARKS: usize = 256;
 /// Frames the panel's tree averages.
 pub const TREE_FRAMES: usize = crate::profiler_panel::PANEL_FRAMES;
 /// Spans in the top list.
@@ -195,6 +201,89 @@ pub struct RemoteSnapshot {
     /// Why the last `profiler.timeline` call was refused (`timeline_off`, a frame that left the
     /// history), when it was.
     pub timeline_error: Option<String>,
+    /// The process's frame number of each [`Self::history`] sample, oldest first; empty for a
+    /// history from a build older than the `since_frame` cursor (marks then have no place on it).
+    pub history_frames: Vec<u64>,
+    /// What the process's `profiler.counters` answered, accumulated over the connection; `None`
+    /// before the first read, after a reconnect, and from a build without the method.
+    pub counters: Option<Arc<ProcessCounters>>,
+    /// Why `profiler.counters` was refused (a build older than it answers `unknown_method`).
+    pub counters_error: Option<String>,
+}
+
+/// A process's counters, marks and module samples (`profiler.counters`, ADR-12505), as the
+/// Monitors and module tabs and the History marks read them for a process source.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ProcessCounters {
+    /// `profiler.counters` answers read on this connection.
+    pub reads: u64,
+    /// Every counter name the process lists, sorted.
+    pub names: Vec<String>,
+    /// Samples the process dropped because its listing was full.
+    pub dropped_names: u64,
+    /// The series of the counters asked for ([`RemoteWorker::set_counter_names`]).
+    pub series: Vec<CounterSeries>,
+    /// The process's marks, oldest first (at most [`PROCESS_MARKS`]), on its own frame numbers.
+    pub marks: Vec<MarkEntry>,
+    /// The mark number the next read asks from.
+    pub next_mark: u64,
+    /// The process's newest ended frame.
+    pub newest_frame: Option<u64>,
+    /// One sample of each module ([`Module::ALL`] order) from the last read.
+    pub modules: Option<[ModuleSample; 4]>,
+}
+
+impl ProcessCounters {
+    /// The series of `name`, when the last read carried it.
+    #[must_use]
+    pub fn series(&self, name: &str) -> Option<&CounterSeries> {
+        self.series.iter().find(|s| s.name == name)
+    }
+}
+
+/// Folds one `profiler.counters` answer: the listing and series replace the last ones, marks past
+/// the cursor are appended (the newest [`PROCESS_MARKS`] kept) and the module samples are read by
+/// metric key (a build with other metrics leaves the missing ones `None`).
+fn fold_counters(counters: &mut ProcessCounters, answer: &Value) {
+    counters.reads += 1;
+    counters.names = answer["names"]
+        .as_array()
+        .map(|names| {
+            names
+                .iter()
+                .filter_map(|n| n.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    counters.dropped_names = answer["dropped_names"].as_u64().unwrap_or(0);
+    counters.series = answer
+        .get("series")
+        .cloned()
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default();
+    let marks: Vec<MarkEntry> = answer
+        .get("marks")
+        .cloned()
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default();
+    for mark in marks {
+        if mark.seq >= counters.next_mark {
+            counters.next_mark = mark.seq + 1;
+            counters.marks.push(mark);
+        }
+    }
+    if let Some(next) = answer["next_mark"].as_u64() {
+        counters.next_mark = counters.next_mark.max(next);
+    }
+    if counters.marks.len() > PROCESS_MARKS {
+        let extra = counters.marks.len() - PROCESS_MARKS;
+        counters.marks.drain(..extra);
+    }
+    counters.newest_frame = answer["newest_frame"].as_u64();
+    counters.modules = answer
+        .get("modules")
+        .filter(|m| m.is_object())
+        .map(|m| Module::ALL.map(|module| sample_from_json(m, module)));
 }
 
 impl Default for RemoteSnapshot {
@@ -210,6 +299,9 @@ impl Default for RemoteSnapshot {
             timeline: None,
             timeline_frames: Vec::new(),
             timeline_error: None,
+            history_frames: Vec::new(),
+            counters: None,
+            counters_error: None,
         }
     }
 }
@@ -238,6 +330,8 @@ struct Shared {
     timeline_frame: AtomicU64,
     /// Consecutive frames the tab lays out as a strip (1 to [`MAX_TIMELINE_FRAMES`]).
     timeline_frames: AtomicUsize,
+    /// The counters whose series `profiler.counters` asks for (the Monitors tab's).
+    counter_names: Mutex<Vec<String>>,
 }
 
 impl Default for Shared {
@@ -248,6 +342,7 @@ impl Default for Shared {
             want_timeline: AtomicBool::new(false),
             timeline_frame: AtomicU64::new(LIVE_FRAME),
             timeline_frames: AtomicUsize::new(1),
+            counter_names: Mutex::default(),
         }
     }
 }
@@ -327,6 +422,30 @@ impl RemoteWorker {
         self.shared
             .timeline_frames
             .store(frames.clamp(1, MAX_TIMELINE_FRAMES), Ordering::Relaxed);
+    }
+
+    /// Sets the counters whose series the next `profiler.counters` read asks for (at most
+    /// [`regia_agent::PROFILER_COUNTER_NAMES`]; the rest are left out).
+    pub fn set_counter_names(&self, names: &[String]) {
+        let names = &names[..names.len().min(regia_agent::PROFILER_COUNTER_NAMES)];
+        if let Ok(mut held) = self.shared.counter_names.lock()
+            && held.as_slice() != names
+        {
+            *held = names.to_vec();
+        }
+    }
+
+    /// The process's counters as last read, and why `profiler.counters` was refused (when it was),
+    /// without copying the rest of the snapshot.
+    #[must_use]
+    pub fn counters(&self) -> (Option<Arc<ProcessCounters>>, Option<String>) {
+        match self.shared.snapshot.lock() {
+            Ok(s) => (s.counters.clone(), s.counters_error.clone()),
+            Err(poisoned) => {
+                let s = poisoned.into_inner();
+                (s.counters.clone(), s.counters_error.clone())
+            }
+        }
     }
 
     /// Blocks until at least `polls` polls were answered or `timeout` passed; returns the snapshot
@@ -513,8 +632,14 @@ fn sample_from_row(row: &Value) -> Option<(u64, FrameSample)> {
 /// appended and the cursor moves past the newest; a process whose newest frame is behind the
 /// cursor restarted, so the cursor goes back to 0 (its whole history comes next poll). Without
 /// `frame_times` (an older build) the answer's one-frame time is one sample. The history keeps the
-/// newest [`HISTORY_FRAMES`].
-fn fold_history(history: &mut Vec<FrameSample>, cursor: &mut HistoryCursor, answer: &Value) {
+/// newest [`HISTORY_FRAMES`]. `frames` holds each sample's frame number while every sample has one
+/// (the cursor's answers) and is empty otherwise; a history that mixes both starts again.
+fn fold_history(
+    history: &mut Vec<FrameSample>,
+    frames: &mut Vec<u64>,
+    cursor: &mut HistoryCursor,
+    answer: &Value,
+) {
     match (
         answer.get("frame_times").and_then(Value::as_array),
         cursor.0.as_mut(),
@@ -526,14 +651,20 @@ fn fold_history(history: &mut Vec<FrameSample>, cursor: &mut HistoryCursor, answ
                 *next = 0;
                 return;
             }
+            if frames.len() != history.len() {
+                history.clear();
+                frames.clear();
+            }
             for (number, sample) in rows.iter().filter_map(sample_from_row) {
                 if number >= *next {
                     history.push(sample);
+                    frames.push(number);
                     *next = number + 1;
                 }
             }
         }
         _ => {
+            frames.clear();
             if let Some(ms) = answer["frame_ms"].as_f64() {
                 history.push(FrameSample {
                     ms,
@@ -549,12 +680,53 @@ fn fold_history(history: &mut Vec<FrameSample>, cursor: &mut HistoryCursor, answ
         let extra = history.len() - HISTORY_FRAMES;
         history.drain(..extra);
     }
+    if frames.len() > history.len() {
+        let extra = frames.len() - history.len();
+        frames.drain(..extra);
+    }
+}
+
+/// One `profiler.counters` read (made with `memory.report`): the listing, the series of the
+/// counters the Monitors tab shows, the marks since the last read and the module samples. A build
+/// without the method refuses it once (`*counters_on` turns off until the next connection) and the
+/// refusal is kept in the snapshot; it is not a connection failure.
+fn poll_counters(
+    client: &mut Client,
+    shared: &Shared,
+    counters_on: &mut bool,
+    snapshot: &mut RemoteSnapshot,
+) -> Result<(), ClientError> {
+    if !*counters_on {
+        return Ok(());
+    }
+    let names = shared.counter_names.lock().map(|n| n.clone()).unwrap_or_default();
+    let since = snapshot.counters.as_ref().map_or(0, |c| c.next_mark);
+    match client.call(
+        "profiler.counters",
+        json!({ "names": names, "since_mark": since, "modules": true }),
+    ) {
+        Ok(answer) => {
+            let mut next = snapshot.counters.as_deref().cloned().unwrap_or_default();
+            fold_counters(&mut next, &answer);
+            snapshot.counters = Some(Arc::new(next));
+            snapshot.counters_error = None;
+            Ok(())
+        }
+        Err(ClientError::Rpc(e)) => {
+            *counters_on = false;
+            snapshot.counters_error = Some(refusal_text(e.data.as_ref(), &e.message));
+            Ok(())
+        }
+        Err(e) => Err(e),
+    }
 }
 
 fn poll(
     client: &mut Client,
+    shared: &Shared,
     polls: u64,
     cursor: &mut HistoryCursor,
+    counters_on: &mut bool,
     snapshot: &mut RemoteSnapshot,
 ) -> Result<(), ClientError> {
     let tree = client.call(
@@ -587,7 +759,7 @@ fn poll(
     };
     snapshot.capture = capture_from_frame(&tree);
     snapshot.top = top_from_frame(&tree);
-    fold_history(&mut snapshot.history, cursor, &one);
+    fold_history(&mut snapshot.history, &mut snapshot.history_frames, cursor, &one);
     if let Some(entities) = one
         .get("entities")
         .and_then(profiler_model::entity_counts_from_answer)
@@ -596,6 +768,7 @@ fn poll(
     }
     if memory.is_some() {
         snapshot.memory = memory;
+        poll_counters(client, shared, counters_on, snapshot)?;
     }
     Ok(())
 }
@@ -603,6 +776,8 @@ fn poll(
 fn run(target: &RemoteTarget, shared: &Shared, stop: &AtomicBool, woken: &Receiver<()>) {
     let mut client: Option<Client> = None;
     let mut timeline_on = false;
+    // `profiler.counters` is asked for until a build refuses it (`poll_counters`).
+    let mut counters_on = true;
     // The held strip the snapshot's timeline already shows (`poll_timeline`).
     let mut held_strip: Option<(u64, usize)> = None;
     let mut polls = 0_u64;
@@ -620,6 +795,10 @@ fn run(target: &RemoteTarget, shared: &Shared, stop: &AtomicBool, woken: &Receiv
                 Ok(c) => {
                     client = Some(c);
                     timeline_on = false;
+                    // A restarted process numbers its marks from 0 again: read them all anew.
+                    counters_on = true;
+                    working.counters = None;
+                    working.counters_error = None;
                     // A new connection may reach a restarted process whose frame numbers start
                     // again: read a held strip once more.
                     held_strip = None;
@@ -637,13 +816,14 @@ fn run(target: &RemoteTarget, shared: &Shared, stop: &AtomicBool, woken: &Receiv
             },
             Some(c) => {
                 let _span = tracing::trace_span!("profiler_remote_poll").entered();
-                let polled = poll(c, polls, &mut cursor, &mut working).and_then(|()| {
-                    if shared.want_timeline.load(Ordering::Relaxed) {
-                        poll_timeline(c, shared, &mut timeline_on, &mut held_strip, &mut working)
-                    } else {
-                        Ok(())
-                    }
-                });
+                let polled =
+                    poll(c, shared, polls, &mut cursor, &mut counters_on, &mut working).and_then(|()| {
+                        if shared.want_timeline.load(Ordering::Relaxed) {
+                            poll_timeline(c, shared, &mut timeline_on, &mut held_strip, &mut working)
+                        } else {
+                            Ok(())
+                        }
+                    });
                 match polled {
                     Ok(()) => {
                         polls += 1;
@@ -880,6 +1060,23 @@ pub fn freeze_history(world: &mut World, index: Option<usize>, history: &[FrameS
     }
 }
 
+/// The counters of the shown process source ([`ProcessCounters`]; `None` for an in-process
+/// source and before the first read) and why `profiler.counters` was refused, if it was. The
+/// Monitors tab's counters become the ones the worker asks series for.
+#[must_use]
+pub fn shown_process_counters(world: &World) -> (Option<Arc<ProcessCounters>>, Option<String>) {
+    let Some(view) = world.get_resource::<ProfilerView>() else {
+        return (None, None);
+    };
+    let Some(worker) = view.worker.as_ref() else {
+        return (None, None);
+    };
+    if let Some(modules) = world.get_resource::<crate::profiler_modules::ProfilerModulesView>() {
+        worker.set_counter_names(&modules.monitors);
+    }
+    worker.counters()
+}
+
 /// Follows a restarted PIE process session: a process source whose child's agent directory moved
 /// gets a new worker. Called by the panel and `editor.profiler_state`.
 pub fn sync(world: &mut World) {
@@ -1044,6 +1241,17 @@ fn read_live_source(world: &mut World, frame: u64, memory: bool, memory_every: u
                 .get_resource::<ProfilerView>()
                 .and_then(|v| v.worker.as_ref().map(RemoteWorker::snapshot))
                 .unwrap_or_default();
+            // Marks map onto the history by the process's frame numbers; a frozen history keeps
+            // the numbers it had when it froze (`freeze_history`).
+            if world
+                .get_resource::<ProfilerView>()
+                .is_none_or(|v| v.frozen_history.is_none())
+            {
+                world
+                    .get_resource_or_insert_with(crate::profiler_modules::ProfilerModulesView::default)
+                    .history_frames
+                    .clone_from(&snapshot.history_frames);
+            }
             // The ranked counts of `profiler.frame { entities }`; an older build's totals from
             // `memory.report` otherwise.
             let entities = snapshot.entities.clone().or_else(|| {
@@ -2425,7 +2633,7 @@ mod tests {
     /// first call (the `TREE_FRAMES` tree, which every worker version sends once per poll) first
     /// ends `frames_per_poll` frames, so exactly that many frames end between two polls (the app
     /// itself ends none). The counts an in-process source shows for that world are published
-    /// after every answer.
+    /// after every answer. [`FakeExtras`] adds what only this process has.
     struct FakeProcess {
         url: String,
         token: String,
@@ -2434,8 +2642,23 @@ mod tests {
         thread: Option<std::thread::JoinHandle<()>>,
     }
 
+    /// What a [`FakeProcess`] has that the editor's world does not.
+    #[derive(Clone, Copy, Default)]
+    struct FakeExtras {
+        /// A `UiLayoutStats` resource whose last layout walked this many nodes.
+        ui_nodes: Option<u64>,
+        /// A game counter reported at 5 on every poll.
+        counter: Option<&'static str>,
+        /// A `trace` mark noted on its own profiler's frame in progress at the first poll.
+        mark: Option<&'static str>,
+    }
+
     impl FakeProcess {
         fn start(frames_per_poll: usize, entities: usize) -> Self {
+            Self::start_with(frames_per_poll, entities, FakeExtras::default())
+        }
+
+        fn start_with(frames_per_poll: usize, entities: usize, extras: FakeExtras) -> Self {
             #[derive(Component)]
             struct Unit;
             #[derive(Component)]
@@ -2461,6 +2684,13 @@ mod tests {
                     app.insert_resource(regia_agent::AgentInbox(inbox));
                     let profiler = regia_core::profiling::FrameProfiler::new();
                     app.insert_resource(regia::telemetry::SpanProfiler(profiler.clone()));
+                    if let Some(nodes) = extras.ui_nodes {
+                        app.insert_resource(regia_ui::UiLayoutStats {
+                            nodes_walked: nodes,
+                            ..Default::default()
+                        });
+                    }
+                    let mut mark = extras.mark;
                     for i in 0..entities {
                         if i % 3 == 0 {
                             app.world_mut().spawn((Unit, Tagged));
@@ -2487,6 +2717,12 @@ mod tests {
                                     profiler.end_frame();
                                 }
                             });
+                            if let Some(name) = extras.counter {
+                                regia::telemetry::counters::counter(name, 5.0);
+                            }
+                            if let Some(name) = mark.take() {
+                                regia::telemetry::counters::note_mark_on(&profiler, name, "trace");
+                            }
                         }
                         if forward.send(inbound).is_err() {
                             break;
@@ -2673,34 +2909,111 @@ mod tests {
         let row = |n: u64| json!({ "number": n, "ms": n as f64, "spans": [{ "name": "w", "ms": 1.0 }] });
         let answer = |rows: Vec<Value>, newest: u64| json!({ "frame_times": rows, "newest_frame": newest });
         let mut history = Vec::new();
+        let mut frames = Vec::new();
         let mut cursor = HistoryCursor::default();
-        fold_history(&mut history, &mut cursor, &answer((0..5).map(row).collect(), 4));
+        fold_history(
+            &mut history,
+            &mut frames,
+            &mut cursor,
+            &answer((0..5).map(row).collect(), 4),
+        );
         assert_eq!(history.len(), 5);
         assert_eq!(cursor, HistoryCursor(Some(5)));
         // An overlapping answer adds only the new frames.
-        fold_history(&mut history, &mut cursor, &answer((3..8).map(row).collect(), 7));
+        fold_history(
+            &mut history,
+            &mut frames,
+            &mut cursor,
+            &answer((3..8).map(row).collect(), 7),
+        );
         let ms: Vec<f64> = history.iter().map(|s| s.ms).collect();
         assert_eq!(ms, [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]);
         assert_eq!(history[7].spans, [("w".to_owned(), 1.0)]);
+        assert_eq!(frames, [0, 1, 2, 3, 4, 5, 6, 7], "each sample's frame number");
         // The process restarted: its newest frame is behind the cursor.
-        fold_history(&mut history, &mut cursor, &answer(Vec::new(), 2));
+        fold_history(&mut history, &mut frames, &mut cursor, &answer(Vec::new(), 2));
         assert_eq!(cursor, HistoryCursor(Some(0)));
         assert_eq!(history.len(), 8);
-        // An older build: one sample from the answer's frame time.
+        // An older build: one sample from the answer's frame time, and no frame numbers.
         let mut legacy = HistoryCursor(None);
         fold_history(
             &mut history,
+            &mut frames,
             &mut legacy,
             &json!({ "frame_ms": 9.5, "top": [{ "name": "t", "ms": 9.0 }] }),
         );
         assert_eq!(history.last().map(|s| s.ms), Some(9.5));
+        assert!(frames.is_empty(), "a history without numbers has none");
+        // The cursor again (a newer build): the unnumbered samples go, the numbers line up.
+        fold_history(
+            &mut history,
+            &mut frames,
+            &mut cursor,
+            &answer((0..3).map(row).collect(), 2),
+        );
+        assert_eq!((history.len(), frames.as_slice()), (3, &[0, 1, 2][..]));
         // The newest HISTORY_FRAMES are kept.
         let mut long = Vec::new();
+        let mut long_frames = Vec::new();
         let mut c = HistoryCursor::default();
         let n = HISTORY_FRAMES as u64 + 40;
-        fold_history(&mut long, &mut c, &answer((0..n).map(row).collect(), n - 1));
+        fold_history(
+            &mut long,
+            &mut long_frames,
+            &mut c,
+            &answer((0..n).map(row).collect(), n - 1),
+        );
         assert_eq!(long.len(), HISTORY_FRAMES);
         assert_eq!(long[0].ms, 40.0);
+        assert_eq!((long_frames.len(), long_frames[0]), (HISTORY_FRAMES, 40));
+    }
+
+    /// `profiler.counters` answers fold into the process's counters: the listing and series are
+    /// the newest answer's, marks past the cursor are appended once and capped, and the module
+    /// samples are read by metric key.
+    #[test]
+    fn counters_answers_fold_into_the_process_counters() {
+        let mark = |seq: u64| json!({ "seq": seq, "name": format!("m{seq}"), "kind": "trace", "frame": seq * 2, "at_ns": 0 });
+        let mut counters = ProcessCounters::default();
+        fold_counters(
+            &mut counters,
+            &json!({
+                "names": ["game.enemies", "physics.step_ms"],
+                "dropped_names": 0,
+                "series": [{ "name": "game.enemies", "samples": [{ "frame": 3, "value": 4.0 }], "total": 1 }],
+                "unknown": [],
+                "marks": [mark(0), mark(1)],
+                "next_mark": 2,
+                "newest_frame": 9,
+                "modules": { "ui": { "nodes": 7.0, "layout_ms": 0.0, "draw_batches": null }, "audio": {} },
+            }),
+        );
+        assert_eq!(counters.names, ["game.enemies", "physics.step_ms"]);
+        assert_eq!(
+            counters.series("game.enemies").map(|s| s.samples[0].value),
+            Some(4.0)
+        );
+        assert_eq!((counters.next_mark, counters.newest_frame), (2, Some(9)));
+        let modules = counters.modules.clone().expect("modules");
+        assert_eq!(modules[Module::Ui.index()], [Some(7.0), Some(0.0), None]);
+        assert!(modules[Module::Audio.index()].iter().all(Option::is_none));
+        // A repeated mark is not appended twice; a read without modules clears them.
+        fold_counters(
+            &mut counters,
+            &json!({ "names": [], "series": [], "marks": [mark(1), mark(2)], "next_mark": 3 }),
+        );
+        let seqs: Vec<u64> = counters.marks.iter().map(|m| m.seq).collect();
+        assert_eq!(seqs, [0, 1, 2]);
+        assert_eq!((counters.reads, counters.modules.is_none()), (2, true));
+        // The newest PROCESS_MARKS are kept.
+        let many: Vec<Value> = (3..3 + PROCESS_MARKS as u64 + 5).map(mark).collect();
+        fold_counters(&mut counters, &json!({ "marks": many }));
+        assert_eq!(counters.marks.len(), PROCESS_MARKS);
+        assert_eq!(
+            counters.marks.last().map(|m| m.seq),
+            Some(PROCESS_MARKS as u64 + 7)
+        );
+        assert_eq!(counters.next_mark, PROCESS_MARKS as u64 + 8);
     }
 
     /// The strip's freeze: freezing a history frame stops the
@@ -2834,6 +3147,196 @@ mod tests {
         assert_eq!(held(&world), Some(1), "the earlier hold stays");
         let still = timeline(&mut world, &json!({ "width": 400.0 })).expect("still held");
         assert_eq!(still["frame"], 1, "{still:#}");
+    }
+
+    fn modules_method(name: &str) -> crate::viewport_agent::Handler {
+        crate::profiler_modules::methods()
+            .into_iter()
+            .find(|(schema, _)| schema.name == name)
+            .map(|(_, h)| h)
+            .unwrap_or_else(|| panic!("{name} is registered"))
+    }
+
+    /// Waits for the worker's next poll (the counters are read on every fourth).
+    fn next_poll(world: &World, polls: u64) -> u64 {
+        world
+            .resource::<ProfilerView>()
+            .worker()
+            .expect("worker")
+            .wait_for_polls(polls + 1, Duration::from_secs(60))
+            .polls
+    }
+
+    /// P-307 (ADR-10212 § 7): a process source's module tabs chart that process's subsystems. The
+    /// fake process's UI layout walked 7 nodes; the editor's world has no UI, so `nodes` 7 can only
+    /// come from the process's `profiler.counters` answer. The tab's metric picker is reached with
+    /// Tab for that source too.
+    #[test]
+    fn a_process_source_charts_the_process_modules() {
+        let fake = FakeProcess::start_with(
+            2,
+            0,
+            FakeExtras {
+                ui_nodes: Some(7),
+                ..FakeExtras::default()
+            },
+        );
+        let mut world = World::new();
+        set_source(
+            &mut world,
+            ProfilerSource::Remote {
+                address: fake.url.clone(),
+                token: fake.token.clone(),
+            },
+        )
+        .expect("remote source");
+        let modules = modules_method("editor.profiler_modules");
+        let (mut polls, mut out) = (0, Value::Null);
+        for _ in 0..12 {
+            polls = next_poll(&world, polls);
+            out = modules(&mut world, &json!({ "module": "ui" })).expect("ui module");
+            if out["metrics"][0]["summary"]["last"] == 7.0 {
+                break;
+            }
+        }
+        assert_eq!(out["source"], "remote", "{out:#}");
+        assert_eq!(out["metrics"][0]["key"], "nodes");
+        assert_eq!(
+            out["metrics"][0]["summary"]["last"], 7.0,
+            "the process's UI nodes: {out:#}"
+        );
+        assert_eq!(out["counters_error"], Value::Null);
+        let ctx = egui::Context::default();
+        let size = [900.0, 500.0];
+        let mut draw = |ui: &mut egui::Ui| {
+            crate::profiler_modules::module_tab(ui, &mut world, crate::profiler_modules::Module::Ui)
+        };
+        use crate::canvas_keys::test_input::{frame, tab_to};
+        frame(&ctx, size, vec![], &mut draw);
+        let update = frame(&ctx, size, vec![], &mut draw);
+        assert_eq!(crate::a11y_audit::unnamed_widgets(&update), Vec::<String>::new());
+        tab_to(&ctx, size, "Layout time (ms)", false, 10, &mut draw);
+        set_source(&mut world, ProfilerSource::Edit).expect("back to edit");
+        drop(fake);
+    }
+
+    /// P-312: a game counter a process reports is listed and charted by the Monitors tab of that
+    /// process's source, its series read from the process's `profiler.counters` answers.
+    #[test]
+    fn a_process_source_monitors_a_game_counter() {
+        const NAME: &str = "fake_process.enemies_alive";
+        let fake = FakeProcess::start_with(
+            2,
+            0,
+            FakeExtras {
+                counter: Some(NAME),
+                ..FakeExtras::default()
+            },
+        );
+        let mut world = World::new();
+        set_source(
+            &mut world,
+            ProfilerSource::Remote {
+                address: fake.url.clone(),
+                token: fake.token.clone(),
+            },
+        )
+        .expect("remote source");
+        let monitors = modules_method("editor.profiler_monitors");
+        let (mut polls, mut out) = (0, Value::Null);
+        for _ in 0..16 {
+            polls = next_poll(&world, polls);
+            // Refused until the process's listing has the counter; charted from the next answer.
+            if let Ok(answer) = monitors(&mut world, &json!({ "add": NAME, "filter": "fake_process." })) {
+                out = answer;
+                if out["shown"][0]["summary"]["last"] == 5.0 {
+                    break;
+                }
+            }
+        }
+        assert_eq!(out["source"], "remote", "{out:#}");
+        assert_eq!(out["counters"], json!([NAME]), "{out:#}");
+        assert_eq!(out["shown"][0]["name"], NAME, "{out:#}");
+        assert_eq!(out["shown"][0]["summary"]["last"], 5.0, "{out:#}");
+        assert_eq!(out["counters_error"], Value::Null);
+        // The panel lists the process's counter: Tab reaches its row and Space takes it off the chart.
+        use crate::canvas_keys::test_input::{focused_name, frame, key, tab_to};
+        let ctx = egui::Context::default();
+        let size = [900.0, 600.0];
+        let mut draw = |ui: &mut egui::Ui| crate::profiler_modules::monitors_tab(ui, &mut world);
+        frame(&ctx, size, vec![], &mut draw);
+        let update = frame(&ctx, size, vec![], &mut draw);
+        assert_eq!(crate::a11y_audit::unnamed_widgets(&update), Vec::<String>::new());
+        tab_to(&ctx, size, &format!("{NAME}, shown"), false, 10, &mut draw);
+        frame(
+            &ctx,
+            size,
+            vec![key(egui::Key::Space, egui::Modifiers::NONE)],
+            &mut draw,
+        );
+        let after = frame(&ctx, size, vec![], &mut draw);
+        assert_eq!(
+            focused_name(&after).as_deref(),
+            Some(format!("{NAME}, not shown").as_str())
+        );
+        let out = monitors(&mut world, &json!({})).expect("monitors");
+        assert_eq!(out["shown"], json!([]), "{out:#}");
+        set_source(&mut world, ProfilerSource::Edit).expect("back to edit");
+        drop(fake);
+    }
+
+    /// P-318: a mark a process notes on its own frame is drawn on that process's History graph, at
+    /// the index of its frame in the process's history.
+    #[test]
+    fn a_process_source_maps_its_marks_onto_its_history() {
+        const NAME: &str = "fake_process.wave_started";
+        let fake = FakeProcess::start_with(
+            3,
+            0,
+            FakeExtras {
+                mark: Some(NAME),
+                ..FakeExtras::default()
+            },
+        );
+        let mut world = World::new();
+        set_source(
+            &mut world,
+            ProfilerSource::Remote {
+                address: fake.url.clone(),
+                token: fake.token.clone(),
+            },
+        )
+        .expect("remote source");
+        let marks = modules_method("editor.profiler_marks");
+        let (mut polls, mut out) = (0, Value::Null);
+        let find = |out: &Value| {
+            out["marks"].as_array().and_then(|m| {
+                m.iter()
+                    .find(|m| m["label"].as_str().is_some_and(|l| l.starts_with(NAME)))
+                    .cloned()
+            })
+        };
+        for _ in 0..12 {
+            polls = next_poll(&world, polls);
+            out = marks(&mut world, &json!({})).expect("marks");
+            if find(&out).is_some() {
+                break;
+            }
+        }
+        let mark = find(&out).unwrap_or_else(|| panic!("the process's mark on its history: {out:#}"));
+        assert_eq!(out["source"], "remote", "{out:#}");
+        assert_eq!(mark["kind"], "trace");
+        let index = mark["index"].as_u64().expect("index") as usize;
+        let frames = &world
+            .resource::<crate::profiler_modules::ProfilerModulesView>()
+            .history_frames;
+        assert_eq!(
+            frames.get(index).copied(),
+            mark["frame"].as_u64(),
+            "the mark sits on its frame's history slot: {out:#}"
+        );
+        set_source(&mut world, ProfilerSource::Edit).expect("back to edit");
+        drop(fake);
     }
 }
 

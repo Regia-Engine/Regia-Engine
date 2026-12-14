@@ -28,6 +28,10 @@ allocation-tests = []
 # The lockstep math kit (ADR-8012 A-4): `sqrt_f64` for the cook's strip measure (ADR-8112), tick-path trig
 # (`math::{sin, cos, atan2}`, libm 0.2.16) and the portable `det_*` min/max/clamp (ADR-8166).
 regia_detsim = { workspace = true }
+# The shared terrain-height trait the lattice ground implements (`regia_phys_core::geom::TerrainHeight`), and the
+# floor query and triangle index traits the column floor implements (`query::floor::FloorQuery`,
+# `geom::tri_index::TriIndex`).
+regia_phys_core = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tracing = { workspace = true }

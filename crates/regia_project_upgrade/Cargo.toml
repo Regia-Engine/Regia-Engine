@@ -1,0 +1,62 @@
+[package]
+name = "regia_project_upgrade"
+description = "Shared project upgrade, engine pin, and source backup services for desktop tools."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow = { workspace = true }
+blake3 = { workspace = true }
+clap = { workspace = true }
+regex = { workspace = true }
+regia = { workspace = true }
+regia_agent = { workspace = true }
+regia_ai = { workspace = true }
+regia_animation = { workspace = true }
+regia_asset = { workspace = true }
+regia_asset_pipeline = { workspace = true }
+regia_audio = { workspace = true }
+regia_configurator = { workspace = true }
+regia_core = { workspace = true }
+regia_ecs = { workspace = true }
+regia_fluid = { workspace = true }
+regia_framework = { workspace = true, features = ["functional-tests"] }
+regia_input = { workspace = true }
+regia_matgraph = { workspace = true }
+regia_media = { workspace = true }
+regia_nav = { workspace = true }
+regia_net = { workspace = true }
+regia_physics = { workspace = true }
+regia_procgen = { workspace = true, features = ["pipeline"] }
+regia_pt = { workspace = true }
+regia_release_chunks = { workspace = true }
+regia_render = { workspace = true }
+regia_scene = { workspace = true }
+regia_script_lua = { workspace = true }
+regia_telemetry = { workspace = true }
+regia_templates = { workspace = true }
+regia_terrain = { workspace = true }
+regia_ui = { workspace = true }
+regia_vfx = { workspace = true }
+regia_viewer = { workspace = true }
+regia_viewer_pack = { workspace = true, features = ["cook"] }
+regia_world = { workspace = true }
+regia_world_geom = { workspace = true, features = ["stage_b"] }
+regia_xr = { workspace = true }
+ron = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+toml = { workspace = true }
+tracing = { workspace = true }
+walkdir = { workspace = true }
+
+[dev-dependencies]
+regia_test_utils = { workspace = true }
+uuid = { workspace = true }

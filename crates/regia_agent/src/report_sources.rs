@@ -1,41 +1,184 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Read-only local artifact inventory (`diagnostics.report_sources`, ADR-8058).
+//! Local artifact inventory with pipeline-cache payload validation and upload authorization
+//! (`diagnostics.report_sources`, ADR-8058, ADR-11556).
 
 use regia_ecs::prelude::World;
-use regia_framework::report_sources::{ReportSourceDirs, ReportSourceOptions};
+use regia_framework::report_sources::{
+    ReportSourceDirs, ReportSourceKind, ReportSourceOptions, validate_pipeline_cache,
+};
 use serde_json::{Value, json};
 
-use crate::protocol::RpcError;
+use crate::protocol::{INVALID_PARAMS, PERMISSION_DENIED, RpcError};
+use crate::schema::Permission;
 
-/// Lists the configured artifact inventory without accepting caller-supplied paths.
+fn key_json(key: &regia_render::pipeline_cache::PipelineCacheKey) -> Value {
+    json!({
+        "backend": key.backend,
+        "vendor": key.vendor,
+        "device": key.device,
+        "driver": key.driver,
+        "driver_info": key.driver_info,
+        "wgpu_version": key.wgpu_version,
+        "shader_hash": key.shader_hash,
+    })
+}
+
+/// Fail-closed upload authorization: requires a non-read-only agent profile with `tools`
+/// permission AND a `CrashReporter` resource with explicit user consent and a valid endpoint
+/// (`CrashReporter::enabled()`).
+fn is_upload_authorized(world: &World) -> bool {
+    let agent_ok = world
+        .get_resource::<crate::AgentPermissions>()
+        .is_some_and(|perms| !perms.config.read_only && perms.allows(Permission::Tools));
+    let host_ok = world
+        .get_resource::<regia_crash::CrashReporter>()
+        .is_some_and(regia_crash::CrashReporter::enabled);
+    agent_ok && host_ok
+}
+
+fn is_safe_cache_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.starts_with("pipelines-")
+        && name.ends_with(".fpc")
+        && !name.contains(['/', '\\', ':', '\0'])
+        && !name.contains("..")
+        && !name.chars().any(char::is_control)
+}
+
+fn unauthorized_error() -> RpcError {
+    RpcError::new(
+        PERMISSION_DENIED,
+        "report_sources_unauthorized",
+        "caller is not authorized to accept or upload pipeline-cache sources",
+        "grant `tools` in .regia/agent.toml (read_only = false) and enable CrashReporter consent/endpoint",
+    )
+}
+
+fn invalid_payload_error(message: impl Into<String>) -> RpcError {
+    RpcError::new(
+        INVALID_PARAMS,
+        "report_sources_invalid_payload",
+        message,
+        "ensure the pipeline cache file is a regular FPCH file with a matching length and blake3 checksum",
+    )
+}
+
+/// Lists the configured artifact inventory without accepting caller-supplied paths, validates
+/// pipeline-cache payloads, and enforces upload authorization before accepting cache keys
+/// (ADR-8058, ADR-11556).
 pub(crate) fn report_sources(world: &World, params: &Value) -> Result<Value, RpcError> {
     crate::params::check_known_and_types("diagnostics.report_sources", params, &[])?;
-    let report = ReportSourceDirs::from_world(world).list(&ReportSourceOptions::default());
-    let artifacts: Vec<_> = report
-        .artifacts
-        .iter()
-        .map(|artifact| {
-            let key = artifact.pipeline_key.as_ref().map(|key| {
-                json!({
-                    "backend": key.backend,
-                    "vendor": key.vendor,
-                    "device": key.device,
-                    "driver": key.driver,
-                    "driver_info": key.driver_info,
-                    "wgpu_version": key.wgpu_version,
-                    "shader_hash": key.shader_hash,
-                })
-            });
-            json!({
+    let authorize_upload = crate::params::opt_bool(params, "authorize_upload")?.unwrap_or(false);
+    let cache_name = crate::params::opt_str(params, "cache_name")?;
+    let dirs = ReportSourceDirs::from_world(world);
+    let options = ReportSourceOptions::default();
+    let caller_authorized = is_upload_authorized(world);
+
+    if authorize_upload || cache_name.is_some() {
+        if !caller_authorized {
+            return Err(unauthorized_error());
+        }
+        let Some(cache_dir) = &dirs.pipeline_cache else {
+            return Err(invalid_payload_error("no pipeline_cache directory is configured"));
+        };
+        let targets: Vec<std::path::PathBuf> = if let Some(name) = cache_name {
+            if !is_safe_cache_name(name) {
+                return Err(invalid_payload_error(
+                    "cache_name must be a single pipelines-*.fpc file name",
+                ));
+            }
+            vec![cache_dir.join(name)]
+        } else {
+            let scan = ReportSourceDirs {
+                pipeline_cache: Some(cache_dir.clone()),
+                ..ReportSourceDirs::default()
+            }
+            .list(&options);
+            scan.artifacts
+                .into_iter()
+                .filter(|a| a.kind == ReportSourceKind::PipelineCache)
+                .map(|a| a.path)
+                .collect()
+        };
+        if targets.is_empty() {
+            return Err(invalid_payload_error("no pipeline cache files to validate"));
+        }
+        let mut accepted = Vec::with_capacity(targets.len());
+        for path in &targets {
+            let validated =
+                validate_pipeline_cache(path, &options).map_err(|err| invalid_payload_error(err.message))?;
+            accepted.push(json!({
+                "path": path.to_string_lossy(),
+                "payload_bytes": validated.payload_bytes,
+                "blake3": validated.blake3_hex,
+                "pipeline_key": key_json(&validated.key),
+            }));
+        }
+        let report = dirs.list(&options);
+        let path_str = |p: &Option<std::path::PathBuf>| p.as_ref().map(|p| p.to_string_lossy().into_owned());
+        return Ok(json!({
+            "directories": {
+                "logs": path_str(&report.directories.logs),
+                "crashes": path_str(&report.directories.crashes),
+                "feedback": path_str(&report.directories.feedback),
+                "pipeline_cache": path_str(&report.directories.pipeline_cache),
+            },
+            "upload_authorized": true,
+            "uploaded": false,
+            "accepted_cache_keys": accepted,
+            "count": report.artifacts.len(),
+            "truncated": report.truncated,
+        }));
+    }
+
+    let report = dirs.list(&options);
+    let mut extra_issues: Vec<Value> = Vec::new();
+    let mut artifacts = Vec::with_capacity(report.artifacts.len());
+    for artifact in &report.artifacts {
+        if artifact.kind == ReportSourceKind::PipelineCache {
+            let validation = validate_pipeline_cache(&artifact.path, &options);
+            let (payload_valid, key_value) = match validation {
+                Ok(validated) => {
+                    if caller_authorized {
+                        (true, key_json(&validated.key))
+                    } else {
+                        extra_issues.push(json!({
+                            "path": artifact.path.to_string_lossy(),
+                            "code": "report_sources_unauthorized",
+                            "message": "caller is not authorized to accept or upload pipeline-cache keys",
+                        }));
+                        (true, Value::Null)
+                    }
+                }
+                Err(err) => {
+                    extra_issues.push(json!({
+                        "path": artifact.path.to_string_lossy(),
+                        "code": err.code,
+                        "message": err.message,
+                    }));
+                    (false, Value::Null)
+                }
+            };
+            artifacts.push(json!({
                 "kind": artifact.kind.as_str(),
                 "path": artifact.path.to_string_lossy(),
                 "bytes": artifact.bytes,
                 "modified_unix_ms": artifact.modified_unix_ms,
-                "pipeline_key": key,
-            })
-        })
-        .collect();
-    let issues: Vec<_> = report
+                "pipeline_key": key_value,
+                "payload_valid": payload_valid,
+                "upload_authorized": payload_valid && caller_authorized,
+            }));
+        } else {
+            artifacts.push(json!({
+                "kind": artifact.kind.as_str(),
+                "path": artifact.path.to_string_lossy(),
+                "bytes": artifact.bytes,
+                "modified_unix_ms": artifact.modified_unix_ms,
+                "pipeline_key": Value::Null,
+            }));
+        }
+    }
+    let mut issues: Vec<Value> = report
         .issues
         .iter()
         .map(|issue| {
@@ -44,6 +187,7 @@ pub(crate) fn report_sources(world: &World, params: &Value) -> Result<Value, Rpc
             })
         })
         .collect();
+    issues.extend(extra_issues);
     let path = |p: &Option<std::path::PathBuf>| p.as_ref().map(|p| p.to_string_lossy().into_owned());
     Ok(json!({
         "directories": {
@@ -52,6 +196,7 @@ pub(crate) fn report_sources(world: &World, params: &Value) -> Result<Value, Rpc
             "feedback": path(&report.directories.feedback),
             "pipeline_cache": path(&report.directories.pipeline_cache),
         },
+        "upload_authorized": caller_authorized,
         "count": artifacts.len(),
         "artifacts": artifacts,
         "issues": issues,

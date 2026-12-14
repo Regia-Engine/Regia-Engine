@@ -103,3 +103,15 @@ STEAM_SDK_LOCATION=$HOME/sdk/steamworks REGIA_WORKSHOP_ITEM=<item id> \
 In a game, the same through the agent: `SteamWorkshopPlugin::default().allow_agent_upload()` and the `tools`
 permission, `steam.workshop_upload`, then `steam.workshop_subscribe` from a second account, `mods.list` shows
 `workshop.<item>` and `mods.read` returns its files.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+Host methods outside the runtime schema (the `agent-examples` check does not read this block):
+
+```text
+steam.workshop_unsubscribe {"item": "<item>"}
+steam.workshop_upload {"title": "<title>", "content_dir": "<content_dir>"}
+```

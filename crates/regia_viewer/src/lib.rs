@@ -15,7 +15,7 @@
 //! # fn demo(device: wgpu::Device, queue: wgpu::Queue, target: wgpu::Texture) -> Result<(), ViewerError> {
 //! let mut viewer = ViewerRenderer::new(device, queue, ViewerConfig::new(target.format()))?;
 //! let mesh = viewer.upload_mesh(&standin::ball(3.0, 32))?;
-//! let metal = viewer.create_material(&ViewerMaterial::default());
+//! let metal = viewer.create_material(&ViewerMaterial::default())?;
 //! viewer.add_draw(mesh, metal, &[glam::Affine3A::IDENTITY])?;
 //! viewer.render_if_needed(&target)?; // Draws.
 //! viewer.render_if_needed(&target)?; // Nothing changed: no draw.
@@ -37,7 +37,7 @@ pub mod standin;
 pub mod still;
 
 pub use camera::ViewerCamera;
-pub use env::{BakedEnv, ENV_FORMAT_VERSION, EnvError};
+pub use env::{BakedEnv, ENV_FORMAT_VERSION, EnvError, STUDIO_BUDGET_BYTES};
 pub use hooks::ShaderHooks;
 pub use material::{
     AnodizeFilm, AnodizedParams, CabochonParams, FrostedParams, GemParams, LutHandle, MaterialBlock,
@@ -46,7 +46,8 @@ pub use material::{
 pub use mesh::{ViewerBounds, ViewerMeshData, ViewerVertex};
 pub use renderer::{
     ContactShadow, DEFAULT_KEY_LIGHTS, DFG_SIZE, DFG_TABLE, DrawHandle, KeyLight, LUT_ROWS, LUT_WIDTH,
-    MaterialHandle, MeshHandle, ViewerConfig, ViewerRenderer, ViewerStats, ViewerStyle,
+    MAX_UNIFORM_BUFFER_BYTES, MaterialHandle, MeshHandle, ViewerConfig, ViewerRenderer, ViewerStats,
+    ViewerStyle,
 };
 pub use still::{Still, capture_still_async};
 
@@ -74,6 +75,18 @@ pub enum ViewerError {
     /// The lookup atlas is full.
     #[error("the lookup atlas is full ({0} rows)")]
     LutFull(u32),
+    /// The material uniform buffer reached the 16 KiB WebGL2 cap (`MAX_UNIFORM_BUFFER_BYTES`).
+    #[error(
+        "material uniform buffer cap exceeded: {bytes} bytes needed exceeds {cap} byte cap ({slots} slots fit)"
+    )]
+    MaterialBufferFull {
+        /// Maximum material slots that fit within the 16 KiB uniform buffer cap.
+        slots: u32,
+        /// Bytes the requested slot count would require.
+        bytes: u64,
+        /// The uniform buffer byte cap (`MAX_UNIFORM_BUFFER_BYTES`).
+        cap: u64,
+    },
     /// A lookup has too few entries.
     #[error("a lookup needs at least 2 entries, got {0}")]
     BadLut(usize),

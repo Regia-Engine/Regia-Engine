@@ -240,7 +240,7 @@ assets.handles { "kind": "Note", "limit": 100 }
     "groups": [{ "name": "load_group:0", "loaded": 1, "failed": 0, "total": 1, "fraction": 1.0,
                  "complete": true, "failures": [] }],
     "cycles": [["…uuid a…", "…uuid b…"]],
-    "warnings": ["reference cycle: …uuid a…, …uuid b… hold each other and never unload by count"] }
+    "warnings": ["reference cycle: …uuid a…, …uuid b… hold each other; unreachable cycles unload after the grace period"] }
 ```
 
 - `kind` matches a loader's kind name (its asset type without the module path), case-insensitively;
@@ -259,9 +259,11 @@ assets.handles { "kind": "Note", "limit": 100 }
 - `groups` lists every live load group (not filtered by `kind`); `complete` is set once, when every
   member loaded or failed, and the app gets one `LoadGroupCompleted` message for it.
 - `cycles` lists reference cycles among loaded assets (A loads B through its context, B loads A), each
-  as its member ids in order, with one `warnings` line each. A cycle keeps its members loaded after
-  every outside handle drops; break it in the loader (a weak handle, or no edge back). Not filtered by
-  `kind`.
+  as its member ids in order, with one `warnings` line each. Once no outside strong handle, pinned
+  built-in, or live parent reaches a cycle, its members enter the unload grace and unload to zero
+  strong handles (or unload immediately via `AssetServer::unload_cycles`, ADR-11555). Break cycles in
+  the loader (a weak handle, or no edge back) to avoid holding unused memory during grace. Not
+  filtered by `kind`.
 - Budgets (`AssetServer::set_memory_budget`) hold CPU plus GPU bytes per kind, so a texture whose CPU
   copy went after its upload still counts by its GPU estimate. `assets.texture_memory` stays the
   renderer's own report of the textures it uploaded itself; a texture is counted in one of the two.
@@ -354,3 +356,12 @@ Not drawn from a counted upload: a counted LOD or cross-fade variant on the comp
 keeps the vertex-shader path) and a lightmap unwrap that splits vertices. Load those meshes with
 `keep_cpu_data`.
 
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+assets.status {"asset": "assets/khronos/helmet.glb"}
+```

@@ -94,3 +94,12 @@ baked nor a capsule (a dynamic prop without capsules) keeps only its low SSAO un
 
 `crates/regia_render/src/baked_gi.rs` checks that the lookup reports its brick and terrain shares,
 and that the shared WGSL ramp is the same text in `ssao.wgsl` and `baked_gi_screen.wgsl`.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+render.set_baked_gi_ao {"probe_relative": true}
+```

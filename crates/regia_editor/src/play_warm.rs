@@ -24,7 +24,7 @@
 use std::sync::{Condvar, Mutex};
 use std::time::Instant;
 
-use regia_ecs::prelude::World;
+use regia_ecs::prelude::*;
 use regia_render::{ExtractedFrame, PostSettings, RenderDevice, RuntimeRenderer};
 
 use crate::views::{ViewCamera, ViewKind, ViewportLayout};
@@ -76,12 +76,22 @@ pub struct PlayWarmStatus {
     pub last_error: Option<String>,
 }
 
+/// Per-world record of which render device and VFX context have already started background decal
+/// pipeline warming (ADR-13683).
+#[derive(Resource, Default)]
+struct DecalWarmState {
+    device: Option<u64>,
+    vfx_warmed: bool,
+}
+
 /// The process's warm: the ready renderer (with its device id) and the counters.
 #[derive(Default)]
 struct Slot {
     /// The device id the running or ready warm belongs to.
     device: Option<u64>,
     running: bool,
+    /// Active background decal-and-VFX warm workers (waited for by [`wait_idle`]).
+    decal_running: usize,
     ready: Option<RuntimeRenderer>,
     /// The last warm for [`Self::device`] was used up (a session took or missed it) or failed
     /// before a session asked: a failed warm is not retried until the next session start.
@@ -115,6 +125,7 @@ pub fn tick(world: &mut World) {
     {
         return;
     }
+    tick_decals(world, &device);
     let id = device.device_id();
     {
         let mut slot = lock();
@@ -204,6 +215,7 @@ fn warm_views(
         })
         .collect();
     let [width, height] = WARM_SIZE;
+    renderer.prewarm_decals(device)?;
     for _ in 0..2 {
         let scene = frame.frame_scene(0, width, height);
         renderer.begin_offscreen_live(device, &scene, WARM_FORMAT)?;
@@ -281,11 +293,68 @@ pub fn status() -> PlayWarmStatus {
     lock().status.clone()
 }
 
+/// Starts a short background warm for the edit viewport's decal-receiver and VFX pipelines so
+/// creating the first decal in a level compiles nothing on the UI thread (ADR-13683).
+fn tick_decals(world: &mut World, device: &RenderDevice) {
+    let id = device.device_id();
+    let has_vfx = world.contains_resource::<regia_vfx::runtime::VfxGpuHandle>();
+    let (need_receiver, need_vfx) = match world.get_resource::<DecalWarmState>() {
+        Some(state) if state.device == Some(id) => (false, has_vfx && !state.vfx_warmed),
+        _ => (true, has_vfx),
+    };
+    if !need_receiver && !need_vfx {
+        return;
+    }
+    let vfx_job = if need_vfx {
+        world
+            .get_resource::<regia_vfx::runtime::VfxGpuHandle>()
+            .map(|handle| handle.warm_job(regia_vfx::VfxGpu::warm_formats(WARM_FORMAT)))
+    } else {
+        None
+    };
+    world.insert_resource(DecalWarmState {
+        device: Some(id),
+        vfx_warmed: has_vfx,
+    });
+    {
+        let mut slot = lock();
+        slot.decal_running += 1;
+    }
+    let device = device.clone();
+    let spawned = regia_platform::GpuWorkerBuilder::new("regia-decal-warm").spawn(move |_| {
+        let _span = tracing::info_span!(target: "regia_editor", "decal_warm").entered();
+        if need_receiver {
+            let mut renderer = regia_render::FrameRenderer::default();
+            if let Err(err) = renderer.prewarm_decals(&device) {
+                tracing::warn!(target: "regia_editor", "decal receiver warm failed: {err}");
+            }
+        }
+        if let Some(job) = vfx_job
+            && let Err(err) = job(&device)
+        {
+            tracing::warn!(target: "regia_editor", "vfx decal warm failed: {err}");
+        }
+        let (mutex, changed) = slot();
+        let mut slot = mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        slot.decal_running = slot.decal_running.saturating_sub(1);
+        drop(slot);
+        changed.notify_all();
+    });
+    if let Err(err) = spawned {
+        tracing::warn!(target: "regia_editor", "the decal warm worker did not start: {err}");
+        let (mutex, changed) = slot();
+        let mut slot = mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        slot.decal_running = slot.decal_running.saturating_sub(1);
+        drop(slot);
+        changed.notify_all();
+    }
+}
+
 /// Blocks until no warm runs (for the agent's waits and tests; never call it from a UI frame).
 pub fn wait_idle() {
     let (mutex, changed) = slot();
     let mut slot = mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    while slot.running {
+    while slot.running || slot.decal_running > 0 {
         slot = changed
             .wait(slot)
             .unwrap_or_else(std::sync::PoisonError::into_inner);

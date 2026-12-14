@@ -10,7 +10,7 @@
 
 Linux is a development host and a shipping target. The editor, the command-line tool, games, and dedicated servers build and run here. The game renderer uses Vulkan. Install steps, package names, and the first `cargo build` live on [Installing Regia Engine](../start/install.md). This page is what the engine does on Linux after that install.
 
-The [Steam Deck](steam-deck.md) runs the same native Linux package inside Steam Linux Runtime. [Windows](windows.md), [macOS (testing only)](macos.md), and [Android](android.md) are separate targets. [Packaging](packaging.md) and [Package a game](../how-to/platforms/package-a-game.md) cover the archives.
+The [Steam Deck](steam-deck.md) runs the same native Linux package inside Steam Linux Runtime. [Windows](windows.md), [macOS](macos.md), and [Android](android.md) are separate targets. [Packaging](packaging.md) and [Package a game](../how-to/platforms/package-a-game.md) cover the archives.
 
 ## Graphics
 
@@ -73,7 +73,8 @@ Doctor exit codes, the Android and Deck checks, and `--verify-paks` are on [Chec
 
 - No OpenGL renderer, and no general web game. The browser program is the [product viewer](../agents/web-player.md) (WebGPU and WebGL2), which is a different target.
 - No OpenXR loader. The simulator runs; `OpenXr` and `Auto` stay off with `xr_no_loader`. See [XR](../agents/xr.md).
-- No macOS or iOS package from this host. macOS is a testing build. An iOS release is parked.
+- No macOS or iOS package from this host. Both are built on a Mac: [macOS](macos.md) (a shipping platform) and
+  [iOS](ios.md) (a supported game platform; App Store and TestFlight upload are not part of Regia Engine yet).
 - No console package.
 
 Licenses written into every package are on [Licensing](licensing.md).

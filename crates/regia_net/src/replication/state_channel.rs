@@ -239,7 +239,7 @@ impl OutRecord {
     }
 
     /// Bits of the whole record.
-    fn bits(&self) -> usize {
+    pub(super) fn bits(&self) -> usize {
         let body = self.body_bits();
         varint_bits(u64::from(self.sent.id.0)) + varint_bits(body as u64) + body
     }

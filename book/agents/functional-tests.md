@@ -207,3 +207,17 @@ Cargo builds must identify one distinct binary executable of the exact package. 
 A nonzero session `limit_frames` is forwarded as `REGIA_SESSION_LIMIT_FRAMES` for local roles and as the string parameter `regia_session_limit_frames` in `functest.run` for local and remote roles. This is an informational hint, not an enforced cap; an explicit role environment entry or functional-test parameter can override its copy.
 
 With `keep.screenshots_on_failure: true`, the harness asks live roles with `render: true` for `seeing.screenshot` before stopping them and atomically writes `<artifacts>/<session>/<role>-<index>/failure.png`. Remote roles are captured without being stopped. A capture failure logs `session_screenshot_failed` and preserves the original verdict and exit code.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+editor.tests_panel_open {"test": "<test>"}
+editor.tests_panel_run
+editor.tests_panel_state
+functest.abort
+functest.bless {"test": "door_opens"}
+functest.list
+```

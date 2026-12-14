@@ -66,6 +66,30 @@ impl Default for JsonLayerOptions {
     }
 }
 
+impl JsonLayerOptions {
+    /// Applies `REGIA_TELEMETRY` (`normal`, `verbose`, `ship`) to [`Self::level`] so the JSON
+    /// log file filters with the same level as [`crate::TelemetryOptions::with_env`] (ADR-11557).
+    #[must_use]
+    pub fn with_env(mut self) -> Self {
+        if let Some(level) = TelemetryLevel::from_env() {
+            self.level = level;
+        }
+        self
+    }
+}
+
+/// Whether `s` is a safe diagnostic code for Ship warnings and errors (ASCII identifier/list
+/// characters only; never whitespace, slashes or file paths).
+fn is_ship_code(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b','))
+}
+
+/// String field names permitted on a Ship warning or error when their value is a safe code.
+const SHIP_CODE_FIELDS: [&str; 6] = ["code", "codes", "kind", "reason", "phase", "pass"];
+
 /// Targets a `Ship` JSON layer never writes (ADR-8417): the boot stream and hitch records.
 const SHIP_DROPPED_TARGETS: [&str; 2] = [crate::target::BOOT, crate::target::HITCH];
 
@@ -396,15 +420,41 @@ where
             wall_clock(SystemTime::now()),
             level.as_str()
         );
-        escape_into(&mut line, target);
+        escape_into(&mut line, &regia_core::privacy::redact_local_network(target));
+        let ship_severe = self.opts.level == TelemetryLevel::Ship && severe;
         let mut visitor = JsonVisitor {
             fields: String::with_capacity(128),
             message: String::new(),
             // The large periodic engine events carry `data` as an object only: nothing legacy
             // reads their string, and writing both would double the log's growth.
-            keep_data_json: target != crate::target::FRAME_SUMMARY && target != crate::target::HITCH,
+            keep_data_json: !ship_severe
+                && target != crate::target::FRAME_SUMMARY
+                && target != crate::target::HITCH,
+            ship_severe,
+            allow_ship_data: target == crate::target::PROBLEMS,
+            ship_code: None,
+            has_code_field: false,
         };
         event.record(&mut visitor);
+        if ship_severe {
+            let code = visitor
+                .ship_code
+                .take()
+                .or_else(|| is_ship_code(&visitor.message).then(|| visitor.message.clone()))
+                .unwrap_or_else(|| {
+                    if level == Level::ERROR {
+                        "error_redacted".to_owned()
+                    } else {
+                        "warning_redacted".to_owned()
+                    }
+                });
+            if !visitor.has_code_field {
+                visitor.sep();
+                visitor.fields.push_str("\"code\":");
+                escape_into(&mut visitor.fields, &code);
+            }
+            visitor.message = code;
+        }
         if !self.opts.repeat_window.is_zero() {
             let k = repeat_key(target, &visitor.message, &visitor.fields);
             let mut repeats = self.repeats.lock().unwrap_or_else(PoisonError::into_inner);
@@ -427,7 +477,7 @@ where
                 if i > 0 {
                     line.push(',');
                 }
-                escape_into(&mut line, span.name());
+                escape_into(&mut line, &regia_core::privacy::redact_local_network(span.name()));
             }
         }
         line.push_str("]}");
@@ -445,6 +495,14 @@ struct JsonVisitor {
     message: String,
     /// Also write a nested `data` object's text as `data_json` (v0.1.9 compatibility).
     keep_data_json: bool,
+    /// Ship warning/error mode: emit only codes and scalar fields, never free text or paths.
+    ship_severe: bool,
+    /// Whether `data` on a Ship warning is already code-only (`regia::problems`).
+    allow_ship_data: bool,
+    /// First safe code seen in a Ship warning/error field.
+    ship_code: Option<String>,
+    /// Whether a `"code"` field was already emitted into `fields`.
+    has_code_field: bool,
 }
 
 impl JsonVisitor {
@@ -464,13 +522,41 @@ impl JsonVisitor {
 impl Visit for JsonVisitor {
     fn record_str(&mut self, field: &Field, value: &str) {
         // The user's home directory never reaches the log (spec 28 § 5.8).
-        let value = regia_core::privacy::scrub_home(value);
+        let home = regia_core::privacy::scrub_home(value);
+        let document = (field.name() == "data")
+            .then(|| network_json_document(&home))
+            .flatten();
+        let is_document = document.is_some();
+        let value =
+            document.unwrap_or_else(|| regia_core::privacy::redact_local_network_field(field.name(), &home));
         if field.name() == "message" {
-            value.into_owned().clone_into(&mut self.message);
+            value.clone_into(&mut self.message);
+            return;
+        }
+        if self.ship_severe {
+            let name = field.name();
+            if SHIP_CODE_FIELDS.contains(&name) && is_ship_code(&value) {
+                if self.ship_code.is_none() && matches!(name, "code" | "codes" | "kind" | "reason") {
+                    self.ship_code = Some(value.to_string());
+                }
+                if name == "code" {
+                    self.has_code_field = true;
+                }
+                self.name(field);
+                escape_into(&mut self.fields, &value);
+            } else if self.allow_ship_data
+                && name == "data"
+                && is_document
+                && !value.contains('/')
+                && !value.contains('\\')
+            {
+                self.name(field);
+                self.fields.push_str(&value);
+            }
             return;
         }
         self.name(field);
-        if field.name() == "data" && is_json_document(&value) {
+        if is_document {
             // `data` is a nested object; the text it came from stays as `data_json` for one
             // release (v0.1.9) for parsers that still read the string.
             self.fields.push_str(&value);
@@ -516,10 +602,17 @@ impl Visit for JsonVisitor {
 /// A `data` value that is a JSON object or array (telemetry builds it with `serde_json`; a host
 /// may use any serializer) is embedded as is; anything else, including text that only looks like
 /// JSON, is written as a string.
-fn is_json_document(value: &str) -> bool {
+fn network_json_document(value: &str) -> Option<String> {
     let v = value.trim();
-    ((v.starts_with('{') && v.ends_with('}')) || (v.starts_with('[') && v.ends_with(']')))
-        && serde_json::from_str::<serde::de::IgnoredAny>(v).is_ok()
+    if !((v.starts_with('{') && v.ends_with('}')) || (v.starts_with('[') && v.ends_with(']'))) {
+        return None;
+    }
+    let mut document = serde_json::from_str::<serde_json::Value>(value).ok()?;
+    if regia_core::privacy::redact_local_network_value(&mut document) {
+        serde_json::to_string(&document).ok()
+    } else {
+        Some(value.to_owned())
+    }
 }
 
 /// Appends `s` as a JSON string literal.

@@ -88,6 +88,35 @@ fn drain(app: &mut App, session: &mut Option<PieSession>) {
     regia_editor::pie::sync_status(app.world_mut(), session.as_ref());
 }
 
+#[test]
+fn successful_session_start_records_the_mode_the_button_repeats() {
+    use regia_editor::pie::{PlayKind, PlayOptions, apply_request};
+    use regia_editor::play_memory::{PlayLaunch, button_request};
+    let mut app = edit_app();
+    let mut session = None;
+    let simulate = PieRequest::PlayWith(PlayOptions {
+        kind: PlayKind::Simulate,
+        ..PlayOptions::default()
+    });
+    let status = apply_request(app.world_mut(), &mut session, simulate.clone(), None);
+    assert!(session.is_some(), "{status}");
+    assert_eq!(
+        regia_editor::play_memory::button_mode(app.world()),
+        PlayLaunch::Simulate
+    );
+    apply_request(app.world_mut(), &mut session, PieRequest::Stop, None);
+    assert!(session.is_none());
+    let request = button_request(app.world());
+    assert_eq!(request, simulate);
+    let status = apply_request(app.world_mut(), &mut session, request, None);
+    assert_eq!(
+        session.as_ref().map(|s| s.options.kind),
+        Some(PlayKind::Simulate),
+        "{status}"
+    );
+    apply_request(app.world_mut(), &mut session, PieRequest::Stop, None);
+}
+
 /// The names in the session's play world.
 fn play_names(session: &mut PieSession) -> Vec<String> {
     let world = session.app.world_mut();

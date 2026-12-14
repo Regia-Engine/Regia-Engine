@@ -10,6 +10,47 @@ use regia_agent::schema::{MethodSchema, Permission};
 use regia_ecs::prelude::*;
 use serde_json::{Value, json};
 
+/// First unclean-exit startup bookkeeping marker inside the user config directory.
+pub const STARTUP_MARKER_1: &str = "editor-startup-1";
+/// Second unclean-exit startup bookkeeping marker inside the user config directory.
+pub const STARTUP_MARKER_2: &str = "editor-startup-2";
+
+/// Resolves whether repeated unclean-exit markers trigger safe mode on this startup and logs
+/// the recovery startup state, naming the marker files and `--normal-mode` so automated
+/// harnesses can see why no agent listener starts (ADR-13707).
+#[must_use]
+pub fn resolve_startup_safe_mode(
+    directory: &Path,
+    explicit_safe_mode: bool,
+    normal_mode: bool,
+    repeated_markers: bool,
+) -> bool {
+    let repeated_failure = repeated_markers && !normal_mode;
+    if repeated_failure {
+        let marker_1 = directory.join(STARTUP_MARKER_1);
+        let marker_2 = directory.join(STARTUP_MARKER_2);
+        tracing::warn!(
+            target: "regia_editor",
+            dir = %directory.display(),
+            marker_1 = %marker_1.display(),
+            marker_2 = %marker_2.display(),
+            "starting in safe mode after repeated unclean exits (agent listener disabled); pass --normal-mode or remove editor-startup-1 and editor-startup-2 to start normally"
+        );
+    } else if repeated_markers && normal_mode {
+        tracing::info!(
+            target: "regia_editor",
+            dir = %directory.display(),
+            "bypassing repeated-failure safe mode because --normal-mode was passed"
+        );
+    } else if explicit_safe_mode {
+        tracing::info!(
+            target: "regia_editor",
+            "starting in safe mode (--safe-mode; agent listener disabled)"
+        );
+    }
+    repeated_failure
+}
+
 /// Recovery startup state shared by the host, shell and agent.
 #[derive(Resource, Clone, Debug, Default)]
 pub struct SafeMode {
@@ -65,8 +106,8 @@ impl StartupAttempt {
             .truncate(false)
             .open(directory.join("editor-startup.lock"))?;
         lock.try_lock().map_err(std::io::Error::other)?;
-        let first = directory.join("editor-startup-1");
-        let second = directory.join("editor-startup-2");
+        let first = directory.join(STARTUP_MARKER_1);
+        let second = directory.join(STARTUP_MARKER_2);
         let repeated = first.exists() && second.exists();
         let previous_unclean = first.exists();
         let next = if first.exists() { &second } else { &first };
@@ -98,7 +139,7 @@ impl StartupAttempt {
     /// # Errors
     /// A marker cannot be removed. Missing markers are harmless.
     pub fn finish_cleanly(self) -> std::io::Result<()> {
-        for name in ["editor-startup-1", "editor-startup-2"] {
+        for name in [STARTUP_MARKER_1, STARTUP_MARKER_2] {
             match std::fs::remove_file(self.directory.join(name)) {
                 Ok(()) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -271,6 +312,15 @@ mod tests {
             args,
             ["--project", "project with spaces", "--normal-mode"].map(std::ffi::OsString::from)
         );
+    }
+
+    #[test]
+    fn resolve_startup_safe_mode_honors_markers_and_normal_mode_override() {
+        let dir = Path::new("/tmp/regia-safe-mode-check");
+        assert!(resolve_startup_safe_mode(dir, false, false, true));
+        assert!(!resolve_startup_safe_mode(dir, false, true, true));
+        assert!(!resolve_startup_safe_mode(dir, true, false, false));
+        assert!(!resolve_startup_safe_mode(dir, false, false, false));
     }
 }
 

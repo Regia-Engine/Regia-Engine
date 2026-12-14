@@ -670,7 +670,7 @@ with a headless `App`, `MinimalPlugins` and `enable_fixed_step(&mut app, 60.0)`.
 
 ## 9. Platform notes
 
-Pure CPU, no platform code: Linux, Windows and Android aarch64 build the same source; macOS is testing-only and
+Pure CPU, no platform code: Linux, Windows and Android aarch64 build the same source; macOS is a shipping platform (ADR-8821; `crates/regia_platform/src/platform/macos.rs`) and
 needs nothing new. Avoid `f32::mul_add` and libm in evaluation paths (§ 7). Android: keep per-step scratch in
 preallocated `Vec`s held in `Local` state (no per-step allocation after warm-up); the cue ring and message queues
 are bounded (§ 10).
@@ -707,7 +707,10 @@ by the lead on min-spec hardware, not asserted in tests.
 
 ## 11. Out of scope and follow-ups
 
-- Network replication, rollback and prediction (`regia_net`; § 2.8 reserves the hooks).
+Each row below is parked under O-SPECOUT (ADR-10625) unless it names a lane or says it is built:
+
+- Built since: network replication (`regia_net`, the § 2.8 hooks; ADR-10452 and ADR-10460 record its rollback,
+  snapshot and replay review).
 - An async helper layer for ability logic (wait for a montage end, a delay, a tag, an input); v1 drivers are
   ordinary systems using `timers` and messages.
 - A cue router (tag -> VFX/sound/shake table), which needs request messages in `regia_vfx` and `regia_audio`.

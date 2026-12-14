@@ -110,6 +110,19 @@ pub(crate) fn inspect_events(world: &mut World, params: &Value) -> Result<Value,
     Ok(ui_inspect::inspect_events(world, entity))
 }
 
+/// `ui.last_click {}`: the most recent click and the clicked control's path, root first.
+pub(crate) fn last_click(world: &mut World, _params: &Value) -> Result<Value, RpcError> {
+    Ok(ui_inspect::last_click(world))
+}
+
+/// `ui.layout_invalidations {record?, frames?}`: starts or stops the layout invalidation log and
+/// returns its newest frames with the full-relayout causes and per-node reasons.
+pub(crate) fn layout_invalidations(world: &mut World, params: &Value) -> Result<Value, RpcError> {
+    let record = crate::params::opt_bool(params, "record")?;
+    let frames = crate::params::opt_u64(params, "frames")?.map(|n| usize::try_from(n).unwrap_or(usize::MAX));
+    Ok(regia_ui::layout_log::layout_invalidations(world, record, frames))
+}
+
 /// `ui.set_live_style {node | name, field, value}`: transient component edits only.
 pub(crate) fn set_live_style(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     let entity = target(world, params).map_err(live_error)?;

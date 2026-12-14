@@ -1,0 +1,15 @@
+(
+    format_version: 1,
+    asset: "textures/fabric_canvas_normal.png",
+    origin: Generated(
+        generator: "regia_templates:texgen/fabric_canvas",
+        seed: 24078,
+        params_hash: "b3:152558a73f1630af85635fc557a4a72496807e64c53ec8a2adc5a8772d08ecba",
+    ),
+    license: "CC0-1.0",
+    attribution_required: false,
+    attribution_text: None,
+    copyright_holder: Some("Sphenisca Regia LLC"),
+    created: "2026-12-02",
+    content_hash: "b3:dd3302eccfbd541502881eb5b1faa455e5da15814f161d787cdb68e40e95e80f",
+)

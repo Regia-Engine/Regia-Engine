@@ -54,9 +54,12 @@ pub fn layer_of(name: &str) -> Option<Layer> {
             Layer::Foundation
         }
         "regia_rules" => Layer::Foundation,
+        // ADR-14144: the deterministic physics core (lockstep math, FP guard, state codec, word mix,
+        // DetMath providers) that regia_detsim re-exports.
+        "regia_phys_core" => Layer::Foundation,
         // ADR-8877: the deterministic navigation, out of regia_nav (which re-exports it as `det`).
         "regia_nav_det" => Layer::Foundation,
-        "regia_platform" | "regia_dlss" | "regia_xess" => Layer::Platform,
+        "regia_platform" | "regia_dlss" | "regia_xess" | "regia_web_jobs" => Layer::Platform,
         "regia_scene" | "regia_asset" | "regia_input" => Layer::World,
         "regia_render" | "regia_physics" | "regia_audio" | "regia_animation" | "regia_ui"
         | "regia_terrain" | "regia_pick" | "regia_vfx" | "regia_nav" | "regia_matgraph" | "regia_pt"
@@ -64,10 +67,11 @@ pub fn layer_of(name: &str) -> Option<Layer> {
         | "regia_looks" | "regia_viewer_view" | "regia_viewer_pack" | "regia_gen" => Layer::Systems,
         "regia_framework" | "regia_agent" | "regia_steam" | "regia_ai" | "regia_crash" | "regia_quick"
         | "regia_telemetry" | "regia_procgen" | "regia_media" | "regia_script_lua" | "regia_configurator"
-        | "regia_web" => Layer::Gameplay,
+        | "regia_web" | "regia_web_game" => Layer::Gameplay,
         "regia" | "regia_dylib" => Layer::Umbrella,
         "regia_asset_pipeline" | "regia_templates" | "regia_release_chunks" | "render_lab" => Layer::Pipeline,
         "regia_cli" | "regia_editor" => Layer::Tools,
+        "regia_project_upgrade" => Layer::Pipeline,
         "regia_test_utils" | "regia_net_soak" => Layer::TestOnly,
         "xtask" => Layer::Automation,
         "hello_window"
@@ -199,8 +203,14 @@ const SAME_LAYER_ALLOWED: &[(&str, &str)] = &[
     // The particle liquid's `physics` feature turns rigid bodies into moving solids and applies the
     // liquid's pressure impulses back through `ExternalImpulse` (ADR-2577).
     ("regia_fluid", "regia_physics"),
+    // Physics v2 ragdoll bridge maps `regia_animation::Skeleton` and `Pose` to core ragdolls (ADR-14307).
+    ("regia_physics", "regia_animation"),
     // The lockstep world geometry calls the lockstep kit's libm trig and `det_*` min/max/clamp (ADR-8166).
     ("regia_world_geom", "regia_detsim"),
+    // The lattice ground answers the physics core's shared terrain trait (`geom::TerrainHeight`, ADR-14207).
+    ("regia_world_geom", "regia_phys_core"),
+    // The lockstep kit re-exports the physics core's math, FP guard, state codec and word mix (ADR-14144).
+    ("regia_detsim", "regia_phys_core"),
     // ECS-free match rules use the lockstep tick constants (ADR-8239).
     ("regia_rules", "regia_detsim"),
     // The deterministic navigation takes the lockstep kit's math, `det_*` extrema and golden harness, and the
@@ -209,6 +219,10 @@ const SAME_LAYER_ALLOWED: &[(&str, &str)] = &[
     ("regia_nav_det", "regia_world_geom"),
     // The agent server reports the report outbox's ledger (`report.outbox_status`, ADR-8402).
     ("regia_agent", "regia_crash"),
+    // Shared desktop project migrators and source archives (ADR-11497).
+    ("regia_project_upgrade", "regia_asset_pipeline"),
+    ("regia_project_upgrade", "regia_templates"),
+    ("regia_project_upgrade", "regia_release_chunks"),
 ];
 
 /// External crates that must never be compiled into a runtime crate (06 § 7), plus tokio/rmcp (no async
@@ -712,6 +726,12 @@ mod tests {
     #[test]
     fn showcase_is_a_sample() {
         assert_eq!(layer_of("showcase"), Some(Layer::Sample));
+    }
+
+    #[test]
+    fn web_game_is_gameplay_layer() {
+        assert_eq!(layer_of("regia_web_game"), Some(Layer::Gameplay));
+        assert!(Layer::Gameplay.ships_in_games());
     }
 
     #[test]

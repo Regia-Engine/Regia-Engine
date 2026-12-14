@@ -130,8 +130,9 @@ fn a_mid_frame_quit_runs_the_clean_exit_and_exits_within_budget_in_a_panic_abort
         "main returned {} ms after the quit, the process exited {quit_to_exit} ms after it",
         returned.saturating_sub(quit)
     );
-    // The budgets add up to about 6 s at worst (a warm compile in flight, the 1 s idle and
-    // device timeouts); generous for a loaded CPU running lavapipe.
+    // The budgets add up to about 12.5 s at worst (the child's 8 s wait for the warm compile in
+    // flight, the 1 s idle and device timeouts); the bar leaves room for a loaded CPU running
+    // lavapipe.
     assert!(
         quit_to_exit < 15_000,
         "the process exited {quit_to_exit} ms after the quit"

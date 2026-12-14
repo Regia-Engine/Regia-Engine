@@ -545,8 +545,13 @@ fn run_pinned() -> u64 {
 }
 
 /// Digest pin for the 500-body run (Linux x86_64 only, like the other pins).
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+///
+/// The rapier backend and `phys_v2` solve the same scene with different integrators, so each
+/// has its own known answer (ADR-15069). The rapier pin is the previous constant.
+#[cfg(all(not(feature = "phys_v2"), target_os = "linux", target_arch = "x86_64"))]
 const PINNED_DIGEST: u64 = 0xaaaf_0cf8_c367_d65f;
+#[cfg(all(feature = "phys_v2", target_os = "linux", target_arch = "x86_64"))]
+const PINNED_DIGEST: u64 = 0x3302_9648_428e_3de2;
 
 #[test]
 fn five_hundred_bodies_four_fields_give_a_fixed_digest() {

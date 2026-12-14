@@ -304,7 +304,10 @@ fn floating_windows_survive_a_restart_and_a_smaller_screen() {
     call(app.world_mut(), "editor.layout_save", json!({})).unwrap();
     let text = std::fs::read_to_string(editor_layout::project_layout_path(&dir)).unwrap();
     assert!(
-        text.contains("format_version: 3") && text.contains("floating"),
+        text.contains(&format!(
+            "format_version: {}",
+            editor_layout::EDITOR_LAYOUT_FORMAT_VERSION
+        )) && text.contains("floating"),
         "{text}"
     );
     let mut next = EditorShell::new(None, Some(dir.clone()));
@@ -316,7 +319,7 @@ fn floating_windows_survive_a_restart_and_a_smaller_screen() {
     assert_eq!(restored.floating[1].tabs, ["layers"]);
     // `editor.layout_get` reports them.
     let got = call(app.world_mut(), "editor.layout_get", json!({})).unwrap();
-    assert_eq!(got["format_version"], 3);
+    assert_eq!(got["format_version"], editor_layout::EDITOR_LAYOUT_FORMAT_VERSION);
     assert!(
         got["layout"]["floating"].as_array().is_some_and(|w| w.len() == 2),
         "{got}"

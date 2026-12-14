@@ -31,7 +31,7 @@
 use std::ops::ControlFlow;
 
 use crate::broadphase::{
-    BroadBody, BroadphaseConfig, Contact, DetBroadphase, FloorRule, bodies_on_different_floors,
+    BroadBody, BroadphaseConfig, DetBroadphase, DiscContact, FloorRule, bodies_on_different_floors,
 };
 use crate::float::{det_clamp, det_min};
 use crate::golden::scenarios::SplitMix64;
@@ -1111,7 +1111,7 @@ fn spawn_point(config: AiSoakConfig, team: u8, rng: &mut SplitMix64) -> [f32; 2]
     [math::cos(angle) * distance, math::sin(angle) * distance]
 }
 
-fn separate(bodies: &mut [BroadBody], c: Contact) {
+fn separate(bodies: &mut [BroadBody], c: DiscContact) {
     let distance = math::sqrt(c.dist_sq);
     let (nx, nz) = if distance > 0.0001 {
         (c.dx / distance, c.dz / distance)

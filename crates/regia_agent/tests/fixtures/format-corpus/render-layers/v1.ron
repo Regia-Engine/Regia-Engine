@@ -1,0 +1,8 @@
+(
+    format_version: 1,
+    layers: [
+        (bit: 0, name: "World"),
+        (bit: 3, name: "Interior"),
+        (bit: 7, name: "Minimap"),
+    ],
+)

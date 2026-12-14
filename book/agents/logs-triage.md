@@ -42,6 +42,9 @@ object: `{ok:true,schema:1,sessions,files}` or `{ok:false,error:{code,message}}`
 
 Result: `{schema:1,sessions:[...],files:[...]}`. `files` includes session, path, stored byte count,
 source bundles/ranges, duplicate count and gaps. `include_stitched:true` adds scrubbed `text`.
+For offline crash classification and grouping, set `mode` to `"crashes"` and optionally pass
+`project_markers` (up to 64 project symbol substrings); see [Crash triage](crash-triage.md) and
+`regia logs crash-triage`.
 The handler never opens filesystem paths. Existing transport and request-size limits still apply;
 use the offline CLI for large drops. Permission: Read; rate class: heavy.
 
@@ -49,7 +52,12 @@ A manifest has `session: ID`, `seq: N` headers and a tab-separated table beginni
 Its third column is the half-open **original source** range `START..END`. A `.from-OFFSET` filename
 provides a fallback start; absent a manifest range, its end is offset plus stored UTF-8 bytes.
 Scrubbing can change stored length: source offsets are never used to slice scrubbed data.
-Exact repeated pieces are counted once. Conflicting or partial overlaps fail. Missing ranges are
+Exact repeated pieces are counted once. Partial or conflicting source-range overlaps follow
+`settings.overlap_policy` (`--overlap-policy` in the CLI, ADR-11556): `"reject"` (default) fails
+with `logs_triage_overlap`; `"split"` preserves both fragments in deterministic `(start, end, seq,
+bundle)` order separated by a newline boundary without guessing a byte trim, records each overlap
+in `files[].overlaps` (`start`, `end`, `prev_end`, `bundle`, `seq`, `output_offset`, `policy`),
+and counts them in `sessions[].source_overlaps`. Missing ranges are
 listed with their output offset; if needed a newline separates fragments across a gap. Whole
 `.summary.json`, `-summary.json`, `-system.json`, and the canonical names `summary.json` and
 `summary.partial.json`, use the newest `(seq,bundle name)` copy.
@@ -76,6 +84,7 @@ Each agent setting has the corresponding hyphenated CLI flag.
 | `slow_frame_ms` | 50 | Match frame-summary median p50 threshold |
 | `slow_rtt_ms` | 200 | Network RTT p95 threshold |
 | `loss_percent` | 5 | Network loss p95 threshold, in (0,100] |
+| `overlap_policy` | `"reject"` | `"reject"` (fail with `logs_triage_overlap`) or `"split"` (preserve both pieces separated by newline and record `overlaps` / `source_overlaps`, ADR-11556) |
 
 Times accept `t_ms`, legacy `t` seconds, `unix_ms`, then `wall`/`timestamp`/`time`/`ts` numeric or
 ISO timestamps (UTC when no offset is given). Numeric wall magnitudes below 1e11 are seconds;
@@ -100,8 +109,17 @@ Final summary `exit.clean` overrides exit events. Canonical `summary.json` /
 `summary.partial.json` and stemmed `.summary.json` / `.summary.partial.json` / `-summary.json`
 names all count. Only partial summaries means unclean. An invalid
 final is unknown. The summary reports warning/error counts, hitches, stalls, phase durations,
-frame-summary median p50 and maximum p99, RTT/loss p95, desyncs, late inputs, match count and rates.
-Only frame summaries during a match, excluding `tick:0`, affect the frame-rate verdict.
+frame-summary median p50 and maximum p99, `frame_percentiles`, RTT/loss p95, desyncs, late inputs,
+match count and rates. `frame_percentiles` explicitly labels what the math describes (ADR-11556):
+when raw individual frame samples (`frames: [{frame_ms}]`) are present, `basis` is `"frames"`,
+`definition` is `"nearest_rank"`, and `p50_ms` / `p95_ms` / `p99_ms` use the shared nearest-rank
+definition; when only periodic `frame_summary` rollups are present, `basis` is
+`"summary_percentiles"`, `definition` is `"summary_record_linear"` (linear interpolation over the
+periodic summary records' `p50_ms` / `p99_ms` fields, where each input `p50_ms` / `p99_ms` is a
+telemetry histogram bin upper edge rather than an exact frame-sample percentile), per-frame
+`p50_ms` / `p95_ms` / `p99_ms` stay `null`, and `summary_p50_median_ms` / `summary_p99_max_ms` /
+`match_summary_p50_median_ms` describe the summaries themselves; when neither is present, `basis`
+is `"none"`. Only frame summaries during a match, excluding `tick:0`, affect the frame-rate verdict.
 Verdicts in priority order: `crash_or_unclean`, `network`, `frame_rate`, `insufficient_data`,
 `no_issue_detected`. They are evidence from the supplied logs, not proof of absence of a fault.
 

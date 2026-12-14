@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, VecDeque};
 use super::host::{HASH_RING_TICKS, held_input, put_ring_hash};
 use super::loss::{LossRuns, SeqClass};
 use super::migration::{self, MigrationRoster, RttMatrix};
+use super::pause::{self as lpause, LockstepPause, PauseRecord};
 use super::quorum::Voter;
 use super::save::{START_RECORD_ROUND, StartTaken};
 use super::stamp::{Stamp, Stamper};
@@ -20,6 +21,7 @@ use super::{
 use crate::desync::{DesyncHash, ProbeRows, SubsystemRing};
 use crate::feedback::{LEAD_CALM_MS, LinkFeedback, TARGET_MARGIN_TICKS};
 use crate::payload::{NetCodec, NetGame};
+use regia_rules::pause::{IssuedCtl, PauseCtl, PauseEvent, PauseLedger, PausePolicy, PauseRoles};
 
 /// Checkpoint votes kept until the host acknowledges them.
 const MAX_PENDING_VOTES: usize = 16;
@@ -185,8 +187,20 @@ pub struct LockstepSeat<G: NetGame> {
     state_ready: Option<(u64, Vec<u8>)>,
     /// The engine sections of the newest complete catch-up (wire 7, spec 124 § 8.3).
     engine_sections: Vec<ControlRecord>,
-    /// `KIND_PAUSE_CTL` payloads read from the host (wire 7; reserved, spec 124 § 8).
+    /// `KIND_PAUSE_CTL` payloads read from the host (wire 7, spec 124 § 8).
     pause_ctl_received: u64,
+    /// The pause ledger after the last frame handed out, while a policy is set (spec 124 § 8.1).
+    pause: Option<LockstepPause>,
+    /// The pause ledger at the migration cache's base (a new host resumes from it, § 8.5).
+    pause_cache: Option<LockstepPause>,
+    /// The ledger after each of the last [`PAUSE_CHECKPOINTS`] vote checkpoints, as engine
+    /// sections: the quorum repair's state transfer carries one (spec 124 § 8.3).
+    pause_checkpoints: VecDeque<(u64, ControlRecord)>,
+    /// This seat's control-input sequence.
+    pause_seq: u64,
+    /// Refusals of this seat's own inputs (the host's, or refused before sending), and the phase a
+    /// repair restated (`Self::load_resync_sections`).
+    pause_local_events: Vec<PauseEvent>,
     /// The application took the catch-up state: frames may be handed out.
     state_taken: bool,
     /// Frames handed out since the last `outgoing` (the catch-up budget).
@@ -291,6 +305,11 @@ impl<G: NetGame> LockstepSeat<G> {
             state_ready: None,
             engine_sections: Vec::new(),
             pause_ctl_received: 0,
+            pause: None,
+            pause_cache: None,
+            pause_checkpoints: VecDeque::new(),
+            pause_seq: 0,
+            pause_local_events: Vec::new(),
             state_taken: true,
             handed: 0,
             leave_requested: false,
@@ -448,10 +467,189 @@ impl<G: NetGame> LockstepSeat<G> {
         std::mem::take(&mut self.engine_sections)
     }
 
-    /// `KIND_PAUSE_CTL` payloads read from the host (wire 7, spec 124 § 17). The envelope is
-    /// reserved: a well-formed one is counted and not acted on yet.
+    /// `KIND_PAUSE_CTL` payloads read from the host (wire 7, spec 124 § 17): refusals of this
+    /// seat's control inputs.
     pub fn pause_ctl_received(&self) -> u64 {
         self.pause_ctl_received
+    }
+
+    /// Sets the multiplayer pause policy (spec 124 § 8; `None`, the default, turns it off): the
+    /// same policy and role table the host set ([`super::LockstepHost::set_pause_policy`]),
+    /// before the match starts. The ledger is resolved at [`LockstepConfig::tick_rate_hz`]; the
+    /// policy hash goes to the host, which refuses a seat whose hash is not its own
+    /// (`pause_policy_mismatch`).
+    pub fn set_pause_policy(&mut self, policy: Option<&PausePolicy>, roles: PauseRoles) {
+        self.pause = policy.map(|p| LockstepPause::new(p, self.config.tick_rate_hz, roles));
+        self.pause_cache = self.pause.clone();
+        self.pause_checkpoints.clear();
+        if let Some(pause) = &self.pause
+            && let Some(record) = lpause::encode_record(&PauseRecord::Policy(pause.policy_hash()))
+        {
+            self.stream_out
+                .push(wire::encode_seat_stream(&SeatStream::PauseCtl(record)));
+        }
+    }
+
+    /// Sends a control input to the host (spec 124 § 6.2), which stamps it into a frame: every
+    /// peer applies it on that frame's step. Returns its sequence; `None` without a policy or for
+    /// an input a frame cannot carry (`SetRoles`, `Load`), refused with a [`PauseEvent::Refused`]
+    /// in [`Self::drain_pause_events`].
+    pub fn send_pause_ctl(&mut self, ctl: PauseCtl) -> Option<u64> {
+        self.pause_seq += 1;
+        let sequence = self.pause_seq;
+        let record = if self.pause.is_some() {
+            lpause::encode_record(&PauseRecord::Ctl(IssuedCtl::seat(self.seat.0, sequence, ctl)))
+        } else {
+            None
+        };
+        let Some(record) = record else {
+            let code = if self.pause.is_none() {
+                "pause_policy_off"
+            } else {
+                "pause_no_right"
+            };
+            self.pause_local_events.push(PauseEvent::Refused {
+                seat: Some(self.seat.0),
+                code,
+            });
+            return None;
+        };
+        self.stream_out
+            .push(wire::encode_seat_stream(&SeatStream::PauseCtl(record)));
+        Some(sequence)
+    }
+
+    /// The pause ledger after the last frame handed out, while a policy is set.
+    pub fn pause_ledger(&self) -> Option<&PauseLedger> {
+        self.pause.as_ref().map(LockstepPause::ledger)
+    }
+
+    /// Whether the world steps on the last frame [`Self::next_frame`] handed out (spec 124 § 8.1:
+    /// only while the ledger runs); always `true` without a policy. Step the simulation on a frame
+    /// only when this is `true`, and hash it either way.
+    pub fn world_ran(&self) -> bool {
+        self.pause.as_ref().is_none_or(LockstepPause::last_ran)
+    }
+
+    /// Whether the world stepped on `tick` (a replay's question); `None` for a tick the pause
+    /// driver no longer holds. Always `Some(true)` without a policy.
+    pub fn world_ran_on(&self, tick: u64) -> Option<bool> {
+        match &self.pause {
+            None => Some(true),
+            Some(pause) => pause.ran_on(tick),
+        }
+    }
+
+    /// The pause events since the last drain: the ledger's (the same on every peer) and the
+    /// refusals of this seat's own inputs.
+    pub fn drain_pause_events(&mut self) -> Vec<PauseEvent> {
+        let mut out = std::mem::take(&mut self.pause_local_events);
+        if let Some(pause) = &mut self.pause {
+            out.extend(pause.drain_events());
+        }
+        out
+    }
+
+    /// Test hook: this seat's ledger, for a test that makes it diverge in a chosen way.
+    #[cfg(test)]
+    pub(crate) fn pause_ledger_mut(&mut self) -> Option<&mut PauseLedger> {
+        self.pause.as_mut().map(LockstepPause::ledger_mut)
+    }
+
+    /// Test hook: corrupts this seat's ledger (its pause counters), as a divergent ledger would.
+    #[cfg(test)]
+    pub(crate) fn corrupt_pause_ledger(&mut self) {
+        if let Some(pause) = &mut self.pause {
+            pause.ledger_mut().next_pause_id ^= 1;
+        }
+    }
+
+    /// The pause ledger after the vote checkpoint `tick` as an engine section (wire 7, spec 124
+    /// § 8.3), for the quorum repair's state transfer: a seat answering
+    /// [`SeatEvent::ProvideState`] sends it after its state, and the repaired seat loads it with
+    /// [`Self::load_resync_sections`]. `None` without a policy, or for a checkpoint this seat no
+    /// longer holds (it keeps the last 32).
+    pub fn pause_section_at(&self, tick: u64) -> Option<ControlRecord> {
+        self.pause.as_ref()?;
+        self.pause_checkpoints
+            .iter()
+            .find(|(t, _)| *t == tick)
+            .map(|(_, section)| section.clone())
+    }
+
+    /// Loads the engine sections a quorum repair's state transfer carried after the state of the
+    /// checkpoint `tick` (spec 124 § 8.3): a pause ledger section (kind
+    /// [`super::CONTROL_KIND_PAUSE`]) replaces this seat's ledger, rolled through the frames
+    /// this seat handed out after `tick`. Call it after taking the state the
+    /// [`SeatEvent::Resync`] named and before replaying the frames after it. The replay steps the
+    /// world on a frame only where [`Self::world_ran_on`] says so (it answers from the loaded
+    /// ledger; [`Self::world_ran`] is the live edge's, not a replayed frame's), and the replayed
+    /// hashes and [`Self::resynced`] vote with its digests.
+    ///
+    /// Events: the frames after `tick` were handed out already, so the events the loaded ledger
+    /// raises on them are not repeated. When the loaded ledger ends in another phase than this
+    /// seat's did (its ledger had diverged), [`Self::drain_pause_events`] then tells the game the
+    /// phase it now holds: `Paused`, `CountdownStarted` (the ticks left) or `Resumed`. Events of
+    /// the replaced ledger the game had not drained yet are kept, before those. Other kinds are
+    /// ignored, and so is everything without a policy. A section under another policy or for
+    /// another tick, or a checkpoint older than this seat's frame log, is an error and changes
+    /// nothing.
+    pub fn load_resync_sections(
+        &mut self,
+        tick: u64,
+        sections: &[ControlRecord],
+    ) -> Result<(), LockstepError> {
+        let Some(own) = &self.pause else {
+            return Ok(());
+        };
+        let Some(section) = sections.iter().find(|s| s.kind == wire::CONTROL_KIND_PAUSE) else {
+            return Ok(());
+        };
+        let mut loaded = LockstepPause::from_section(&section.bytes, own.policy_hash())?;
+        if loaded.last_tick() != Some(tick) {
+            return Err(LockstepError::Malformed("pause section is not at the checkpoint"));
+        }
+        if self.log.back().is_some_and(|last| last.tick > tick)
+            && self
+                .log
+                .front()
+                .is_none_or(|first| first.tick > tick.saturating_add(1))
+        {
+            return Err(LockstepError::Malformed(
+                "the frames after the checkpoint are gone",
+            ));
+        }
+        let _ = loaded.drain_events();
+        self.pause_checkpoints.retain(|(t, _)| *t < tick);
+        note_pause_checkpoint(&mut self.pause_checkpoints, self.config.hash_every, tick, &loaded);
+        for frame in self.log.iter().filter(|f| f.tick > tick) {
+            loaded.on_frame(frame.tick, &frame.membership, &frame.control);
+            note_pause_checkpoint(
+                &mut self.pause_checkpoints,
+                self.config.hash_every,
+                frame.tick,
+                &loaded,
+            );
+        }
+        let _ = loaded.drain_events();
+        if let Some(mut old) = self.pause.replace(loaded) {
+            self.pause_local_events.extend(old.drain_events());
+            if let Some(new) = &self.pause {
+                self.pause_local_events
+                    .extend(lpause::restate_phase(old.ledger(), new.ledger()));
+            }
+        }
+        Ok(())
+    }
+
+    /// The ledger at the migration cache's base, for a host that resumes the match from this seat.
+    pub(crate) fn pause_cache_clone(&self) -> Option<LockstepPause> {
+        self.pause_cache.clone()
+    }
+
+    /// The vote hash of the seat's world hash at `tick` (spec 124 § 8.3).
+    fn vote_hash(&self, tick: u64, world: u64) -> u64 {
+        self.pause.as_ref().map_or(world, |p| p.mix(tick, world))
     }
 
     /// Starts a catch-up from its head: the frame chain restarts after `state_tick`.
@@ -506,6 +704,22 @@ impl<G: NetGame> LockstepSeat<G> {
             let at = done.state.len() - done.engine_len;
             self.engine_sections = wire::decode_engine_sections(&done.state[at..])?;
             done.state.truncate(at);
+            // The pause ledger rides as an engine section (spec 124 § 8.3): this seat steps on
+            // from it, and so does its migration cache.
+            if let Some(own) = &self.pause {
+                let hash = own.policy_hash();
+                if let Some(at) = self
+                    .engine_sections
+                    .iter()
+                    .position(|s| s.kind == wire::CONTROL_KIND_PAUSE)
+                {
+                    let section = self.engine_sections.remove(at);
+                    let loaded = LockstepPause::from_section(&section.bytes, hash)?;
+                    self.pause = Some(loaded.clone());
+                    self.pause_cache = Some(loaded);
+                    self.pause_checkpoints.clear();
+                }
+            }
             self.events.push_back(SeatEvent::StateReady {
                 tick: done.state_tick,
             });
@@ -667,9 +881,16 @@ impl<G: NetGame> LockstepSeat<G> {
                 self.finish_state()
             }
             (Lane::Stream, Some(KIND_PAUSE_CTL)) => {
-                // Reserved in wire 7 (spec 124 § 17): read and counted; the pause work items act on it.
-                wire::decode_pause_ctl(bytes)?;
+                let record = wire::decode_pause_ctl(bytes)?;
                 self.pause_ctl_received += 1;
+                // The envelope is wire 7's; a body the pause layer cannot read is dropped (the
+                // host does the same with a seat's), it does not fail the stream.
+                if let Ok(PauseRecord::Refusal { code, .. }) = lpause::decode_record(&record) {
+                    self.pause_local_events.push(PauseEvent::Refused {
+                        seat: Some(self.seat.0),
+                        code,
+                    });
+                }
                 Ok(())
             }
             _ => Err(LockstepError::Malformed("unexpected payload kind for the lane")),
@@ -744,6 +965,7 @@ impl<G: NetGame> LockstepSeat<G> {
                 delay_from: state.delay_from,
                 membership: raw.membership,
                 match_end: raw.match_end,
+                control: raw.control,
             });
         }
         self.state = state;
@@ -887,6 +1109,15 @@ impl<G: NetGame> LockstepSeat<G> {
             self.ended_at = Some(frame.tick);
             self.events.push_back(SeatEvent::MatchEnded { tick: frame.tick });
         }
+        if let Some(pause) = &mut self.pause {
+            pause.on_frame(frame.tick, &frame.membership, &frame.control);
+            note_pause_checkpoint(
+                &mut self.pause_checkpoints,
+                self.config.hash_every,
+                frame.tick,
+                pause,
+            );
+        }
         if self.log.len() >= self.config.frame_log_ticks {
             self.log.pop_front();
         }
@@ -997,6 +1228,12 @@ impl<G: NetGame> LockstepSeat<G> {
     /// checkpoint ticks are votes, the rest answer the host's probe for the first diverged tick.
     /// A tick reported again replaces its hash in the probe's ring.
     pub fn report_hash(&mut self, tick: u64, hash: u64) {
+        let hash = self.vote_hash(tick, hash);
+        self.cast_hash(tick, hash);
+    }
+
+    /// Puts a vote hash (already mixed) in the ring and votes it at a checkpoint.
+    fn cast_hash(&mut self, tick: u64, hash: u64) {
         put_ring_hash(&mut self.hash_ring, tick, hash);
         if self.config.hash_every > 0 && tick.is_multiple_of(u64::from(self.config.hash_every)) {
             if self.votes.len() >= MAX_PENDING_VOTES {
@@ -1010,9 +1247,19 @@ impl<G: NetGame> LockstepSeat<G> {
     /// into the seat's ring (they travel only when the host probes), and the world hash is reported
     /// as by [`Self::report_hash`]. Returns the world hash. Use it instead of `report_hash`.
     pub fn record_state<H: DesyncHash + ?Sized>(&mut self, tick: u64, state: &H) -> u64 {
-        let world = self.rows.record(tick, state);
-        self.report_hash(tick, world);
-        world
+        let Some(pause) = &self.pause else {
+            let world = self.rows.record(tick, state);
+            self.report_hash(tick, world);
+            return world;
+        };
+        let mixed = lpause::Mixed {
+            inner: state,
+            digest: pause.digest_at(tick),
+            plain: std::cell::Cell::new(0),
+        };
+        let vote = self.rows.record(tick, &mixed);
+        self.cast_hash(tick, vote);
+        mixed.plain.get()
     }
 
     /// Hashes the simulation after it stepped `tick` again in a replay (a self-check or after a
@@ -1020,9 +1267,19 @@ impl<G: NetGame> LockstepSeat<G> {
     /// `tick`'s in the probe's hash ring, no vote is cast. Returns the world hash, the value for
     /// [`Self::revote`] or [`Self::resynced`] at a checkpoint.
     pub fn record_replayed<H: DesyncHash + ?Sized>(&mut self, tick: u64, state: &H) -> u64 {
-        let world = self.rows.record(tick, state);
-        put_ring_hash(&mut self.hash_ring, tick, world);
-        world
+        let Some(pause) = &self.pause else {
+            let world = self.rows.record(tick, state);
+            put_ring_hash(&mut self.hash_ring, tick, world);
+            return world;
+        };
+        let mixed = lpause::Mixed {
+            inner: state,
+            digest: pause.digest_at(tick),
+            plain: std::cell::Cell::new(0),
+        };
+        let vote = self.rows.record(tick, &mixed);
+        put_ring_hash(&mut self.hash_ring, tick, vote);
+        mixed.plain.get()
     }
 
     /// The hash of the simulation after it stepped `tick` again in a replay (a
@@ -1031,6 +1288,7 @@ impl<G: NetGame> LockstepSeat<G> {
     /// replaces `tick`'s hash in the probe's ring and casts no vote. Report every replayed tick, so
     /// the host's next probe gets the history the simulation has now (ADR-10147).
     pub fn report_replayed_hash(&mut self, tick: u64, hash: u64) {
+        let hash = self.vote_hash(tick, hash);
         put_ring_hash(&mut self.hash_ring, tick, hash);
     }
 
@@ -1042,6 +1300,7 @@ impl<G: NetGame> LockstepSeat<G> {
     /// This seat's vote on `tick` again, after the replay a [`SeatEvent::SelfCheck`] asked for.
     /// The hash also replaces `tick`'s in the probe's ring.
     pub fn revote(&mut self, tick: u64, hash: u64) {
+        let hash = self.vote_hash(tick, hash);
         put_ring_hash(&mut self.hash_ring, tick, hash);
         self.stream_out
             .push(wire::encode_seat_stream(&SeatStream::Revote {
@@ -1055,6 +1314,7 @@ impl<G: NetGame> LockstepSeat<G> {
     /// the checkpoint `tick`. The hash also replaces `tick`'s in the probe's ring; the replayed
     /// ticks after it go in with [`Self::record_replayed`] or [`Self::report_replayed_hash`].
     pub fn resynced(&mut self, tick: u64, hash: u64) {
+        let hash = self.vote_hash(tick, hash);
         put_ring_hash(&mut self.hash_ring, tick, hash);
         self.stream_out
             .push(wire::encode_seat_stream(&SeatStream::Revote {
@@ -1173,6 +1433,7 @@ impl<G: NetGame> LockstepSeat<G> {
             ahead_ticks: self.rollback.ahead_ticks,
             local_input_lag_ticks: self.rollback.local_input_lag_ticks,
             clock_lead_ticks: self.rollback.clock_lead_ticks,
+            pause: self.pause.as_ref().map(LockstepPause::status),
             ..LockstepStatus::default()
         }
     }
@@ -1206,12 +1467,23 @@ impl<G: NetGame> LockstepSeat<G> {
             let Some(old) = self.cache.pop_front() else {
                 break;
             };
-            if wire::decode_frame_body(&old, self.cache_front, &mut self.cache_base, max_input).is_err() {
+            let Ok(raw) = wire::decode_frame_body(&old, self.cache_front, &mut self.cache_base, max_input)
+            else {
                 // Cannot happen for a body that decoded once; start the cache again from here.
                 self.cache.clear();
                 self.cache_base = self.state.clone();
                 self.cache_front = self.next_expected;
+                // The ledger after every frame received: the stepped one rolled through the rest.
+                self.pause_cache = self.pause.clone().map(|mut pause| {
+                    for frame in &self.ready {
+                        pause.on_frame(frame.tick, &frame.membership, &frame.control);
+                    }
+                    pause
+                });
                 return;
+            };
+            if let Some(pause) = &mut self.pause_cache {
+                pause.on_frame(raw.tick, &raw.membership, &raw.control);
             }
             self.cache_front += 1;
         }
@@ -1286,4 +1558,29 @@ impl<G: NetGame> LockstepSeat<G> {
     pub fn stream_stats(&self) -> (u64, u64) {
         (self.stream_frames, self.undecodable)
     }
+}
+
+/// Vote checkpoints whose pause ledger a seat keeps for the quorum repair (spec 124 § 8.3): past
+/// the vote deadline's 24 checkpoint intervals.
+pub(crate) const PAUSE_CHECKPOINTS: usize = 32;
+
+/// Keeps `pause`'s section when `tick` is a vote checkpoint (every `hash_every` ticks), replacing
+/// any at or after it and dropping the oldest past [`PAUSE_CHECKPOINTS`].
+fn note_pause_checkpoint(
+    checkpoints: &mut VecDeque<(u64, ControlRecord)>,
+    hash_every: u32,
+    tick: u64,
+    pause: &LockstepPause,
+) {
+    if hash_every == 0 || !tick.is_multiple_of(u64::from(hash_every)) {
+        return;
+    }
+    let Some(section) = pause.to_section() else {
+        return;
+    };
+    checkpoints.retain(|(t, _)| *t < tick);
+    if checkpoints.len() >= PAUSE_CHECKPOINTS {
+        checkpoints.pop_front();
+    }
+    checkpoints.push_back((tick, section));
 }

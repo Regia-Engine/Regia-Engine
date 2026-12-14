@@ -389,3 +389,56 @@ fn an_unavailable_backend_cannot_start_an_endpoint() {
         RealRunEndpoint::start(setup("host", None, None, COMMIT), backend.as_ref()).expect_err("not ready");
     assert_eq!(err, "steam_not_ready");
 }
+
+#[test]
+fn unknown_commit_placeholder_is_rejected_in_setup_and_verdicts() {
+    use regia_steam::real_run_net::{net_leg_setup, verify_net_leg};
+
+    for bad in ["unknown", "UNKNOWN", "Unknown"] {
+        let err = RealRunSetup::from_values(Some("host"), None, None, Some(bad))
+            .expect_err("placeholder commit must be rejected");
+        assert_eq!(err.code, "missing_commit", "{bad}: {err}");
+        let err = net_leg_setup(Some("host"), None, None, Some(bad))
+            .expect_err("net leg setup must reject placeholder commit");
+        assert_eq!(err.code, "missing_commit", "{bad}: {err}");
+    }
+
+    // Two otherwise-valid echo logs carrying `commit=unknown` must not compare equal as a pass.
+    let (host, guest) = full_run();
+    let host_unknown = host.replace(&format!("commit={COMMIT}"), "commit=unknown");
+    let guest_unknown = guest.replace(&format!("commit={COMMIT}"), "commit=unknown");
+    let verdict = verify_real_run(Some(&host_unknown), Some(&guest_unknown));
+    assert_eq!(
+        verdict.code(),
+        "commit_mismatch",
+        "echo logs with placeholder commit `unknown` must fail: {verdict}"
+    );
+
+    // Two otherwise-valid net-leg logs carrying `commit=unknown` must also fail.
+    let net_host_unknown = "\
+regia_steam_net_leg version=1
+endpoint role=host app_id=480 commit=unknown me=acct-0000000000000001
+agent method=lobby.create lobby=8001
+member_joined member=acct-0000000000000002
+launch server=acct-0000000000000001
+net_status endpoint=server peers=1
+netstats role=server datagrams_in=600
+result status=complete
+";
+    let net_guest_unknown = "\
+regia_steam_net_leg version=1
+endpoint role=guest app_id=480 commit=unknown me=acct-0000000000000002
+agent method=lobby.join lobby=8001
+lobby_entered lobby=8001 owner=acct-0000000000000001
+content_checked status=match
+net_status endpoint=client state=connected server=acct-0000000000000001
+netstats role=client state=connected corrections=0 resyncs=0 verify_failures=0
+result status=complete
+";
+    let net_verdict = verify_net_leg(Some(net_host_unknown), Some(net_guest_unknown));
+    assert_eq!(
+        net_verdict.code(),
+        "commit_mismatch",
+        "net-leg logs with placeholder commit `unknown` must fail: {net_verdict}"
+    );
+}

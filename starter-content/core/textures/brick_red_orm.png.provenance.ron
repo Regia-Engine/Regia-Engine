@@ -1,0 +1,15 @@
+(
+    format_version: 1,
+    asset: "textures/brick_red_orm.png",
+    origin: Generated(
+        generator: "regia_templates:texgen/brick_red",
+        seed: 24068,
+        params_hash: "b3:84a9eb4ceb2f63edab10259348c7a1a8b33632442813d7cf21c9e462ebc7606c",
+    ),
+    license: "CC0-1.0",
+    attribution_required: false,
+    attribution_text: None,
+    copyright_holder: Some("Sphenisca Regia LLC"),
+    created: "2026-12-02",
+    content_hash: "b3:58760c8c8f2aa4e42472f855ae7fe6ef722df6d08019b2e24c249353d573ac38",
+)

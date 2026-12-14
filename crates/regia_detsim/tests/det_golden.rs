@@ -145,6 +145,56 @@ fn every_engine_scenario_names_its_flipped_field() {
     }
 }
 
+/// Engine scenarios that predate restore-and-continue and have no `restore_state` yet. A new
+/// scenario ships with one (docs/06-testing-and-ci.md § 29a step 2). When a listed scenario gains
+/// it, the test below fails until the name leaves this list, so the list only shrinks.
+const RESTORE_PENDING: &[&str] = &[
+    "slope_follow",
+    "disc_collide",
+    "hover_libm_1000",
+    "hover_bad_input",
+    "math_rng_fixed_vectors",
+    "hover_mixed",
+    "lowg_ballistic_mixed",
+    "hover_fleet_terrain",
+    "projectile_mix",
+    "input_log_arena",
+    "ground_vehicle_mix",
+    "walker_mix",
+    "ground_vehicle_dynamic_mix",
+];
+
+/// Restore-and-continue over the default run of every engine scenario that supports it: the hashed
+/// fields plus the reset are all the state a later tick reads.
+#[test]
+fn engine_scenarios_restore_and_continue_on_their_hashed_state() {
+    let registry = DetRegistry::with_engine_scenarios();
+    for name in RESTORE_PENDING {
+        assert!(registry.get(name).is_some(), "`{name}` is not an engine scenario");
+    }
+    let mut checked = Vec::new();
+    for entry in registry.entries() {
+        let make = || entry.create();
+        let run = entry.create().default_run();
+        if RESTORE_PENDING.contains(&entry.name()) {
+            match golden::check_restore(&make, &run, &[0]) {
+                Err(golden::RestoreError::Unsupported(_)) => {}
+                other => panic!(
+                    "`{}` now has restore_state ({other:?}): remove it from RESTORE_PENDING",
+                    entry.name()
+                ),
+            }
+            continue;
+        }
+        golden::check_restore(&make, &run, &golden::restore_ticks(&run)).unwrap_or_else(|e| panic!("{e}"));
+        checked.push(entry.name().to_string());
+    }
+    assert!(
+        checked.iter().any(|n| n == "steer_slalom") && checked.iter().any(|n| n == "contact_pile"),
+        "{checked:?}"
+    );
+}
+
 #[test]
 fn identical_runs_never_diverge_and_another_seed_diverges_at_tick_zero() {
     let mut a = CollideScenario::new();

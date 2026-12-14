@@ -1,0 +1,15 @@
+(
+    format_version: 1,
+    asset: "textures/concrete_normal.png",
+    origin: Generated(
+        generator: "regia_templates:texgen/concrete",
+        seed: 24077,
+        params_hash: "b3:f67b815a3f7af3e4359e5d2e82e91931fa45d80168e22c44643a8a39c91c0a3d",
+    ),
+    license: "CC0-1.0",
+    attribution_required: false,
+    attribution_text: None,
+    copyright_holder: Some("Sphenisca Regia LLC"),
+    created: "2026-12-02",
+    content_hash: "b3:6d5bd5c365992ae5279d9b632a483ab535fd3bf76505e362aa0f1bcd374b3ee2",
+)

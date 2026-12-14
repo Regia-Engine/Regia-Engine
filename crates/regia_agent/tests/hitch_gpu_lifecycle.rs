@@ -21,10 +21,22 @@ fn a_capture_reasserts_gpu_timing_after_replacement_and_restores_the_original_se
     for initially_on in [false, true] {
         let project = regia_test_utils::TempDir::new("hitch-gpu-lifecycle");
         let device = RenderDevice::shared_headless().expect("headless timestamp adapter");
-        assert!(
-            device.capabilities.timestamp_query,
-            "timestamp coverage requires a capable adapter"
-        );
+        // Apple GPUs run no frame timer (ADR-10943): `set_gpu_timing(true)` leaves timing off
+        // there. Every other backend must time, so the lifecycle below is checked in full.
+        let timed = device.capabilities.timestamp_mode.is_timed();
+        if !timed {
+            assert_eq!(
+                device.capabilities.backend,
+                wgpu::Backend::Metal,
+                "timestamp coverage requires a capable adapter"
+            );
+            eprintln!(
+                "SKIPPED, NOT CHECKED: {} ({:?}) runs no frame timer (ADR-10943); the request \
+                 lifecycle is not checked here, only that the capture finishes and leaves timing \
+                 off. Run this test on a timestamp adapter (lavapipe, a desktop card).",
+                device.capabilities.adapter_name, device.capabilities.backend
+            );
+        }
         let mut app = App::new();
         app.add_plugins(MinimalPlugins)
             .insert_resource(AgentSettings {
@@ -45,13 +57,17 @@ fn a_capture_reasserts_gpu_timing_after_replacement_and_restores_the_original_se
         ) else {
             panic!("capture did not start");
         };
-        assert!(app.world().resource::<RuntimeRenderer>().0.gpu_timing_enabled());
+        assert_eq!(
+            app.world().resource::<RuntimeRenderer>().0.gpu_timing_enabled(),
+            timed
+        );
 
         app.insert_resource(RuntimeRenderer(FrameRenderer::new()));
         assert!(!app.world().resource::<RuntimeRenderer>().0.gpu_timing_enabled());
         app.update();
-        assert!(
+        assert_eq!(
             app.world().resource::<RuntimeRenderer>().0.gpu_timing_enabled(),
+            timed,
             "the active capture lost its request after renderer replacement"
         );
         let mut finished = false;
@@ -66,7 +82,7 @@ fn a_capture_reasserts_gpu_timing_after_replacement_and_restores_the_original_se
         assert!(finished, "capture did not finish within fixed steps");
         assert_eq!(
             app.world().resource::<RuntimeRenderer>().0.gpu_timing_enabled(),
-            initially_on
+            initially_on && timed
         );
     }
 }

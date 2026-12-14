@@ -16,6 +16,7 @@
 
 use regia_ecs::prelude::*;
 use regia_scene::weather::{SceneWind, SurfaceWeather};
+use regia_scene::wind_field::WindField;
 use serde::{Deserialize, Serialize};
 
 use crate::bus::MUTE_DB;
@@ -35,6 +36,11 @@ pub struct AmbienceInputs {
     pub snow_mm_per_h: f32,
     /// The water film on exposed surfaces, `0..1`.
     pub wetness: f32,
+    /// The canopy wind at the listener from the wind field's CPU mirror (m/s, spec 141 § 6.6),
+    /// when a `WindField` exists: the rustle layer follows it instead of the scene wind, so a
+    /// gust front is heard arriving through the trees. `None`: the scene wind.
+    #[serde(default)]
+    pub canopy_wind_m_per_s: Option<f32>,
 }
 
 fn finite_non_negative(x: f32) -> f32 {
@@ -56,7 +62,28 @@ impl AmbienceInputs {
             rain_mm_per_h: finite_non_negative(surface.rain_mm_per_h),
             snow_mm_per_h: finite_non_negative(surface.snow_we_mm_per_h),
             wetness: finite_non_negative(surface.wetness).min(1.0),
+            canopy_wind_m_per_s: None,
         }
+    }
+
+    /// These inputs with the canopy wind at `listener` from `field`'s CPU mirror (spec 141 § 6.6):
+    /// the field's speed at the canopy height there (at least [`RUSTLE_SAMPLE_MIN_M`] above the
+    /// ground) on the field's current tick. No field leaves the inputs as they are; a field that is
+    /// off reads calm.
+    #[must_use]
+    pub fn with_canopy_wind(mut self, field: Option<&WindField>, listener: [f32; 3]) -> Self {
+        if let Some(field) = field {
+            self.canopy_wind_m_per_s = Some(finite_non_negative(canopy_wind_at(field, listener)));
+        }
+        self
+    }
+
+    /// The wind the rustle layer follows: the canopy wind when there is one, the scene wind
+    /// otherwise (m/s).
+    #[must_use]
+    pub fn rustle_wind_m_per_s(&self) -> f32 {
+        self.canopy_wind_m_per_s
+            .map_or(self.wind_m_per_s, finite_non_negative)
     }
 
     /// The gust part of the wind: how much faster the wind is now than its mean (m/s, ≥ 0).
@@ -64,6 +91,22 @@ impl AmbienceInputs {
     pub fn gust_m_per_s(&self) -> f32 {
         (self.wind_m_per_s - self.mean_wind_m_per_s).max(0.0)
     }
+}
+
+/// The lowest height above the ground the rustle layer samples the wind field at, metres (the
+/// crowns of shrubs; under trees it samples at the canopy height).
+pub const RUSTLE_SAMPLE_MIN_M: f32 = 4.0;
+
+/// The canopy wind speed at `listener` (world, metres) from `field`'s CPU mirror on its current
+/// tick: sampled at the local canopy height, at least [`RUSTLE_SAMPLE_MIN_M`] above the ground.
+#[must_use]
+pub fn canopy_wind_at(field: &WindField, listener: [f32; 3]) -> f32 {
+    let _span = tracing::trace_span!("ambience_canopy_wind").entered();
+    let (x, z) = (listener[0], listener[2]);
+    let (canopy_h, _) = field.canopy_at(x, z);
+    let height = field.ground_at(x, z) + canopy_h.max(RUSTLE_SAMPLE_MIN_M);
+    let v = field.sample([x, height, z], field.tick).velocity;
+    (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt()
 }
 
 /// The leaf-flutter factor of the foliage sway stage at `speed` m/s: `speed / (speed + 5)`
@@ -137,14 +180,19 @@ impl BedDrive {
     /// `calm_m_per_s`.
     #[must_use]
     pub fn value(self, inputs: &AmbienceInputs, calm_m_per_s: f32) -> f32 {
-        if self.is_wind() && inputs.wind_m_per_s < calm_m_per_s.max(0.0) {
+        let heard = if self == Self::Rustle {
+            inputs.rustle_wind_m_per_s()
+        } else {
+            inputs.wind_m_per_s
+        };
+        if self.is_wind() && heard < calm_m_per_s.max(0.0) {
             return 0.0;
         }
         match self {
             Self::Constant => 1.0,
             Self::Wind => inputs.mean_wind_m_per_s,
             Self::Gust => inputs.gust_m_per_s(),
-            Self::Rustle => foliage_flutter(inputs.wind_m_per_s),
+            Self::Rustle => foliage_flutter(inputs.rustle_wind_m_per_s()),
             Self::Rain => inputs.rain_mm_per_h,
             Self::Drips if inputs.rain_mm_per_h <= 0.0 => inputs.wetness,
             Self::Drips => 0.0,

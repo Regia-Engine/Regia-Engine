@@ -59,6 +59,24 @@ pub struct Args {
     /// Print the `[[hashed]]` entries for a term that must never be printed (one for the spaced words, one joined).
     #[arg(long)]
     pub hash_term: Option<String>,
+    /// Make the `--out` export a local git repository holding one commit with no parent, after a
+    /// credential scan and the manifest's checks find nothing (needs `--author`). Nothing is pushed.
+    #[arg(long, requires = "out", requires = "author")]
+    pub commit: bool,
+    /// Author and committer of the snapshot commit, `Name <email>`.
+    #[arg(long, requires = "commit")]
+    pub author: Option<String>,
+    /// Message of the snapshot commit (default: `Regia Engine source snapshot`).
+    #[arg(long, requires = "commit")]
+    pub message: Option<String>,
+    /// Branch of the snapshot commit (default: `main`).
+    #[arg(long, requires = "commit")]
+    pub branch: Option<String>,
+    /// Make the `--commit` snapshot the alpha handout (ADR-12456): the start page
+    /// `ALPHA-HANDOUT.md` at the root, which must link both alpha intake pages, and every relative
+    /// link on it must name a file of the snapshot.
+    #[arg(long, requires = "commit")]
+    pub handout: bool,
 }
 
 /// The reviewed export manifest (`xtask/public-export.toml`).
@@ -949,7 +967,7 @@ fn write_file(out: &Path, rel: &str, data: &[u8], mode: &str) -> Result<()> {
 /// One working-tree file as git would record it: a symlink as mode `120000` with its target as
 /// the data (never followed), a file with any executable bit as `100755`, any other file as
 /// `100644`. Hosts without unix modes record every regular file as `100644`.
-fn worktree_file(path: &Path) -> Result<(Vec<u8>, &'static str)> {
+pub(crate) fn worktree_file(path: &Path) -> Result<(Vec<u8>, &'static str)> {
     let meta = fs::symlink_metadata(path).with_context(|| format!("stat {}", path.display()))?;
     if meta.file_type().is_symlink() {
         let target = fs::read_link(path).with_context(|| format!("read link {}", path.display()))?;
@@ -1112,6 +1130,13 @@ pub fn export(repo: &Path, rev: &str, out: &Path, manifest: &Manifest) -> Result
     }
     summary.overlay_from_worktree = overlay_from_worktree;
     repin_provenance(&mut written, &scrubbed_from);
+    // The public docs job runs `mdbook build`, which refuses a summary that links a page twice.
+    if let Some((data, _)) = written.get("book/SUMMARY.md") {
+        let duplicates = crate::book::summary_duplicate_errors(&String::from_utf8_lossy(data));
+        if !duplicates.is_empty() {
+            bail!("the exported book/SUMMARY.md: {}", duplicates.join("; "));
+        }
+    }
     for (rel, (data, mode)) in &written {
         write_file(out, rel, data, mode)?;
         summary.files += 1;
@@ -1722,7 +1747,24 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     if args.out.is_none() && args.check.is_none() {
         bail!("pass --rev REV --out DIR to export, and/or --check DIR to scan an export");
     }
-    let manifest = load_manifest(root, args)?;
+    // The author is checked before anything is written, so a bad `--author` leaves no export.
+    let author = if args.commit {
+        if args.out.is_none() {
+            bail!("--commit needs --out");
+        }
+        Some(crate::public_snapshot::parse_author(
+            args.author.as_deref().context("--commit needs --author")?,
+        )?)
+    } else {
+        None
+    };
+    let mut manifest = load_manifest(root, args)?;
+    if args.handout {
+        if !args.commit {
+            bail!("--handout needs --commit");
+        }
+        manifest = crate::alpha_handout::handout_manifest(manifest);
+    }
     if let Some(out) = &args.out {
         let rev = args.rev.as_deref().context("--out needs --rev")?;
         let commit = String::from_utf8(git(root, &["rev-parse", &format!("{rev}^{{commit}}")])?)?;
@@ -1754,9 +1796,61 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
                 s.formatted
             );
         }
+        if let Some((name, email)) = author {
+            // Fail closed: one hit from the built-in credential rules or the manifest's rules
+            // and no repository is made.
+            let mut hits = crate::public_snapshot::credential_hits(out)?;
+            hits.extend(Checker::new(&manifest)?.check_dir(out)?);
+            if args.handout {
+                hits.extend(crate::alpha_handout::handout_hits(out)?);
+            }
+            hits.sort();
+            if !hits.is_empty() {
+                for h in &hits {
+                    println!("{h}");
+                }
+                println!(
+                    "public-export --commit: {} hits in {}: no commit made",
+                    hits.len(),
+                    out.display()
+                );
+                return Ok(ExitCode::FAILURE);
+            }
+            let snapshot = crate::public_snapshot::SnapshotCommit {
+                name,
+                email,
+                time: crate::public_snapshot::source_time(root, commit.trim())?,
+                message: args
+                    .message
+                    .clone()
+                    .unwrap_or_else(|| crate::public_snapshot::DEFAULT_MESSAGE.to_string()),
+                branch: args
+                    .branch
+                    .clone()
+                    .unwrap_or_else(|| crate::public_snapshot::DEFAULT_BRANCH.to_string()),
+            };
+            let c = crate::public_snapshot::commit_snapshot(out, &snapshot)?;
+            println!(
+                "public-export --commit: {} is a local repository with one commit {} on {} (no parent, no remote): {} files, tree {}",
+                out.display(),
+                c.commit,
+                snapshot.branch,
+                c.files,
+                c.tree
+            );
+            if args.handout {
+                println!(
+                    "  alpha handout: {} at the root links {}",
+                    crate::alpha_handout::HANDOUT_PAGE,
+                    crate::alpha_handout::INTAKE_PAGES.join(" and ")
+                );
+            }
+        }
     }
     if let Some(dir) = &args.check {
-        let hits = Checker::new(&manifest)?.check_dir(dir)?;
+        let mut hits = Checker::new(&manifest)?.check_dir(dir)?;
+        hits.extend(crate::public_snapshot::credential_hits(dir)?);
+        hits.sort();
         let mut per_rule: BTreeMap<&str, usize> = BTreeMap::new();
         for h in &hits {
             println!("{h}");
@@ -2895,6 +2989,32 @@ replace = "the build host"
                 "{full}"
             );
         }
+        let _ = fs::remove_dir_all(&repo);
+        let _ = fs::remove_dir_all(&out);
+    }
+
+    /// An exported summary that links a page twice stops the export (mdBook refuses it in the
+    /// public docs job).
+    #[test]
+    fn the_export_refuses_a_summary_that_links_a_page_twice() {
+        let repo = fixture_repo(
+            "public-export-summary-dup",
+            &[
+                (
+                    "book/SUMMARY.md",
+                    "# Summary\n\n- [Ops](agents/ops.md)\n- [Ops, longer title](agents/ops.md)\n",
+                ),
+                ("book/agents/ops.md", "# Ops\n"),
+            ],
+        );
+        let m = parse_manifest("").expect("test fixture");
+        let out = regia_test_utils::unique_temp_dir("public-export-summary-dup-out");
+        let _ = fs::remove_dir_all(&out);
+        let err = export(&repo, "HEAD", &out, &m).expect_err("a repeated summary page must stop the export");
+        assert!(
+            format!("{err:#}").contains("agents/ops.md is linked 2 times from SUMMARY.md"),
+            "{err:#}"
+        );
         let _ = fs::remove_dir_all(&repo);
         let _ = fs::remove_dir_all(&out);
     }

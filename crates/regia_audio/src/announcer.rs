@@ -129,6 +129,11 @@ pub struct Announcer {
     playing_index: Option<u32>,
     /// True while a line is playing (cleared by `note_finished`).
     active: bool,
+    now: f64,
+    gap_until: f64,
+    minimum_gap: std::time::Duration,
+    cooldowns: HashMap<String, std::time::Duration>,
+    last_started: HashMap<String, f64>,
 }
 
 impl Announcer {
@@ -141,7 +146,63 @@ impl Announcer {
             queued_low: None,
             playing_index: None,
             active: false,
+            now: 0.0,
+            gap_until: 0.0,
+            minimum_gap: std::time::Duration::ZERO,
+            cooldowns: HashMap::new(),
+            last_started: HashMap::new(),
         }
+    }
+
+    /// Advances pacing by engine time. Invalid or nonpositive steps have no effect.
+    pub fn advance(&mut self, dt: f64) {
+        if dt.is_finite() && dt > 0.0 {
+            self.now = (self.now + dt).min(f64::MAX);
+        }
+    }
+
+    /// Sets the cooldown of a logical line (bank); interchangeable variations share it.
+    /// Measured from successful playback start; zero disables it.
+    pub fn set_line_cooldown(&mut self, id: &str, cooldown: std::time::Duration) {
+        self.cooldowns.insert(id.to_owned(), cooldown);
+    }
+
+    /// The cooldown configured for a logical line, zero by default.
+    pub fn line_cooldown(&self, id: &str) -> std::time::Duration {
+        self.cooldowns.get(id).copied().unwrap_or_default()
+    }
+
+    /// Sets the silence after a line finishes. Priority pre-emption of an active line remains
+    /// immediate. Queued lines wait for this gap and are rechecked against cooldowns.
+    pub fn set_minimum_gap(&mut self, gap: std::time::Duration) {
+        self.minimum_gap = gap;
+    }
+
+    /// The configured silence between completed lines, zero by default.
+    pub fn minimum_gap(&self) -> std::time::Duration {
+        self.minimum_gap
+    }
+
+    /// Seconds until the current inter-line silence ends.
+    pub fn gap_remaining(&self) -> f64 {
+        (self.gap_until - self.now).max(0.0)
+    }
+
+    fn cooling(&self, id: &str) -> bool {
+        self.last_started
+            .get(id)
+            .is_some_and(|last| self.now - last < self.line_cooldown(id).as_secs_f64())
+    }
+
+    /// Releases a queued line only while idle, after the gap and its cooldown have elapsed.
+    pub fn take_ready_queued(&mut self) -> Option<QueuedLine> {
+        if self.active
+            || self.now < self.gap_until
+            || self.queued_low.as_ref().is_some_and(|q| self.cooling(&q.bank))
+        {
+            return None;
+        }
+        self.queued_low.take()
     }
 
     /// Records the priority of a bank (called when the bank is registered).
@@ -161,6 +222,13 @@ impl Announcer {
         let Some(&priority) = self.priorities.get(id) else {
             return AnnounceOutcome::Rejected;
         };
+        if self.current.as_deref() == Some(id)
+            || self.queued() == Some(id)
+            || self.cooling(id)
+            || (!self.active && (self.now < self.gap_until || self.queued_low.is_some()))
+        {
+            return AnnounceOutcome::Rejected;
+        }
         match self.current.as_deref() {
             None => AnnounceOutcome::Started,
             Some(current_id) => {
@@ -190,6 +258,7 @@ impl Announcer {
     /// `line_id` is the variation that started: the caller's index, or the index rotation
     /// drew. `None` when the caller did not record one.
     pub fn note_started_line(&mut self, id: &str, line_id: Option<u32>) {
+        self.last_started.insert(id.to_owned(), self.now);
         self.current = Some(id.to_string());
         self.active = true;
         self.playing_index = line_id;
@@ -198,13 +267,17 @@ impl Announcer {
         }
     }
 
-    /// The current line finished (or was pre-empted away). Returns the queued low-priority line
-    /// to start next, if any. The queued [`QueuedLine::line_id`] is kept.
+    /// The current line finished (or was pre-empted away). Returns a queued low-priority line
+    /// only when its gap and cooldown have elapsed. Otherwise it stays queued; advance time and
+    /// call [`Self::take_ready_queued`]. The queued [`QueuedLine::line_id`] is kept.
     pub fn note_finished(&mut self) -> Option<QueuedLine> {
+        if self.active {
+            self.gap_until = self.now + self.minimum_gap.as_secs_f64();
+        }
         self.current = None;
         self.active = false;
         self.playing_index = None;
-        self.queued_low.take()
+        self.take_ready_queued()
     }
 
     /// True while a line is playing (drives the `"Announcer"` ducking activity).

@@ -178,3 +178,73 @@ fn stream_carries_a_floater_downstream() {
     assert!(at.z.abs() < 0.5, "{at}");
     assert!(at.y.abs() < 0.2, "{at}");
 }
+
+#[test]
+fn outline_lake_buoyancy_and_raycast_match_concave_outline_and_hole() {
+    // Concave L-shaped lake at y = 2.0 with an island hole in its lower-left quadrant.
+    let outer = vec![
+        [0.0, 0.0],
+        [20.0, 0.0],
+        [20.0, 10.0],
+        [10.0, 10.0],
+        [10.0, 20.0],
+        [0.0, 20.0],
+    ];
+    let island = vec![[2.0, 2.0], [8.0, 2.0], [8.0, 8.0], [2.0, 8.0]];
+    let lake = WaterBody::outline_with_holes(2.0, outer, vec![island], WaterLook::lake());
+
+    let mut app = app();
+    app.world_mut().spawn(lake.clone());
+
+    // Wet arm floats; concave bay (inside AABB, outside outline) and island hole fall dry.
+    let wet_ball = spawn_ball(&mut app, Vec3::new(15.0, 3.0, 5.0), 1500.0);
+    let bay_ball = spawn_ball(&mut app, Vec3::new(15.0, 3.0, 15.0), 1500.0);
+    let island_ball = spawn_ball(&mut app, Vec3::new(5.0, 3.0, 5.0), 1500.0);
+
+    for _ in 0..360 {
+        app.update();
+    }
+
+    let wet_pos = pose(&app, wet_ball);
+    let wet_state = *app
+        .world()
+        .get::<FloaterState>(wet_ball)
+        .expect("wet floater state");
+    assert!(
+        (wet_pos.y - 2.0).abs() < 0.05,
+        "wet ball should float at y=2: {wet_pos}"
+    );
+    assert_eq!(wet_state.forces.wet_points, 1);
+    assert!(
+        (wet_state.forces.submerged_fraction - 0.5).abs() < 0.05,
+        "{wet_state:?}"
+    );
+
+    let bay_pos = pose(&app, bay_ball);
+    let bay_state = *app
+        .world()
+        .get::<FloaterState>(bay_ball)
+        .expect("bay floater state");
+    assert_eq!(
+        bay_state.forces.wet_points, 0,
+        "concave bay must stay dry: {bay_state:?}"
+    );
+    assert!(
+        bay_pos.y < -20.0,
+        "bay ball must fall freely without buoyancy: {bay_pos}"
+    );
+
+    let island_pos = pose(&app, island_ball);
+    let island_state = *app
+        .world()
+        .get::<FloaterState>(island_ball)
+        .expect("island floater state");
+    assert_eq!(
+        island_state.forces.wet_points, 0,
+        "island hole must stay dry: {island_state:?}"
+    );
+    assert!(
+        island_pos.y < -20.0,
+        "island ball must fall freely without buoyancy: {island_pos}"
+    );
+}

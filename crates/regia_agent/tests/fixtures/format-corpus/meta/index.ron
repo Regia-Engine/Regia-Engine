@@ -25,5 +25,23 @@
             origin: "written for ADR-10569 from the v2 fixture; folded into the one v3 step beside v3.ron by integ-v08c (ADR-10705), v3.ron stays byte-identical",
             exercises: "the current version: a fracture block with a box support rule (support_box) and an impact site choice (sites)",
         ),
+        (
+            version: 2,
+            file: "v2-georeference.ron",
+            origin: "original terrain anchor fixture for spec 137",
+            exercises: "the released v2 to v3 step leaves a terrain anchor in the settings text unchanged",
+        ),
+        (
+            version: 3,
+            file: "v3-georeference.ron",
+            origin: "original terrain anchor fixture for spec 137",
+            exercises: "the released v3 settings preserve a WGS84 terrain anchor and migrate cleanly to v4",
+        ),
+        (
+            version: 4,
+            file: "v4.ron",
+            origin: "written for ADR-13933 / ADR-13956 from the v3 fixture",
+            exercises: "the current v4 sidecar carries per-clip lossless_clip_names; v3 files migrate by dropping the key",
+        ),
     ],
 )

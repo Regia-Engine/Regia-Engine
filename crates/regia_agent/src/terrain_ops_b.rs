@@ -25,7 +25,7 @@ use crate::protocol::{self, RpcError};
 use crate::terrain_runtime::{first_terrain, no_terrain};
 
 /// The `terrain.analyze` kinds.
-pub(crate) const KINDS: &[&str] = &["components", "curvature", "max_slope", "path", "slope"];
+pub(crate) const KINDS: &[&str] = &["components", "curvature", "max_slope", "path", "slope", "pads"];
 
 /// The most path points `terrain.analyze` returns.
 const MAX_PATH_POINTS: usize = 4096;
@@ -162,6 +162,14 @@ pub fn analyze(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     let _span = tracing::info_span!(target: "regia_agent", "terrain.analyze", kind).entered();
     let mut out = json!({ "kind": kind, "rect": rect });
     match kind {
+        "pads" => {
+            let settings: regia_terrain::ops::tools::PadSearch =
+                settings(params.get("params").unwrap_or(&Value::Null))?;
+            out["pads"] = json!(
+                regia_terrain::ops::tools::rank_pads(&frame, &heights, &settings)
+                    .map_err(|e| crate::terrain_ops::op_error(&e))?
+            );
+        }
         "slope" => {
             let limit = f64_param(params, "max_slope_deg", 30.0)?;
             let s = slope_map(&grid, &heights, true).map_err(|e| op_error(&e))?;

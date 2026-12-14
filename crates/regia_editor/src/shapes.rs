@@ -89,7 +89,7 @@ pub fn create_shape_at(world: &mut World, kind: &str, at: Option<Vec3>) -> Resul
 
 /// The Create menu's actor entries, in menu order. Each action's id is `create.<kind>`, the
 /// `kind` of `editor.create_entity` ([`actor_kind`]).
-pub const ACTOR_ENTRIES: [&EditorAction; 15] = [
+pub const ACTOR_ENTRIES: [&EditorAction; 17] = [
     &crate::agent_parity::CREATE_PLAYER_START,
     &crate::agent_parity::CREATE_TRIGGER_VOLUME,
     &crate::agent_parity::CREATE_POINT_LIGHT,
@@ -105,6 +105,8 @@ pub const ACTOR_ENTRIES: [&EditorAction; 15] = [
     &crate::agent_parity::CREATE_SPLINE,
     &crate::agent_parity::CREATE_NAV_LINK,
     &crate::agent_parity::CREATE_SMART_OBJECT,
+    &crate::agent_parity::CREATE_WATER_PLANE,
+    &crate::agent_parity::CREATE_FOG_VOLUME,
 ];
 
 /// The `editor.create_entity` kind of an actor entry (`create.player_start` → `player_start`).
@@ -295,6 +297,7 @@ pub fn renumber_instance_captures(world: &mut World, root: Entity) -> Vec<(u64, 
                     component: key.to_string(),
                     path: CAPTURE_ID_PATH.to_string(),
                     value: new.to_string(),
+                    via: Vec::new(),
                 });
             }
         }
@@ -423,6 +426,7 @@ impl Renumber<'_> {
                     component: self.key.to_string(),
                     path: CAPTURE_ID_PATH.to_string(),
                     value,
+                    via: Vec::new(),
                 }),
             }
             self.used.insert(new);
@@ -464,10 +468,12 @@ impl Renumber<'_> {
     }
 }
 
-/// The reflected component a new `kind` actor carries, and its rotation.
+/// The reflected component a new `kind` actor carries at `translation` (the file translation the
+/// entity is spawned at), and its rotation.
 fn actor_component(
     world: &World,
     kind: &str,
+    translation: Vec3,
 ) -> Result<(Box<dyn PartialReflect>, regia_core::math::Quat), String> {
     use regia_core::math::Quat;
     let capture_id = next_capture_id(world);
@@ -562,6 +568,19 @@ fn actor_component(
             registry.register::<regia_ai::SmartObject>();
             Box::new(regia_ai::SmartObject::default())
         }
+        "water_plane" => {
+            registry.register::<regia_terrain::water_body::WaterBody>();
+            // The body's shape is in world space: center the plane on the entity.
+            Box::new(regia_terrain::water_body::WaterBody::plane(
+                translation.to_array(),
+                [regia_terrain::water_body::DEFAULT_WATER_HALF_EXTENT; 2],
+                regia_terrain::water_body::WaterLook::default(),
+            ))
+        }
+        "fog_volume" => {
+            registry.register::<regia_render::FogVolumeComponent>();
+            Box::new(regia_render::FogVolumeComponent::default())
+        }
         other => return Err(format!("unknown actor kind `{other}`")),
     };
     // A spot light points down its local -Z: aim a new one (and a rect light, which emits toward
@@ -577,7 +596,7 @@ fn actor_component(
 /// Spawns a default `kind` actor (one of [`ACTOR_ENTRIES`]: `player_start`, `trigger_volume`,
 /// `point_light`, `spot_light`, `directional_light`, `camera`, `reflection_capture`,
 /// `audio_emitter`, `rect_light`, `tube_light`, `decal`, `post_process_volume`, `spline`,
-/// `nav_link` or `smart_object`) at `at` (default: the editor camera's target), pushes the undo
+/// `nav_link`, `smart_object`, `water_plane` or `fog_volume`) at `at` (default: the editor camera's target), pushes the undo
 /// entry and selects the new entity. The point is stored the same way as [`create_shape_at`].
 ///
 /// # Errors
@@ -587,8 +606,8 @@ pub fn create_actor(world: &mut World, kind: &str, at: Option<Vec3>) -> Result<E
         .iter()
         .find(|action| actor_kind(action) == kind)
         .ok_or_else(|| format!("unknown actor kind `{kind}`"))?;
-    let (component, rotation) = actor_component(world, kind)?;
     let translation = viewport_file_translation(world, at);
+    let (component, rotation) = actor_component(world, kind, translation)?;
     let guid = Guid::new_random();
     let command = SpawnEntities::new_entity(
         world,
@@ -754,13 +773,13 @@ pub fn methods() -> Vec<(MethodSchema, crate::viewport_agent::Handler)> {
         MethodSchema {
             name: "editor.create_entity",
             tool: "create_entity",
-            description: "Create one entry of the Create menu, as the menu does: an actor (player_start, trigger_volume = a 2 m sensor box collider, point_light, spot_light aimed down, directional_light, camera, reflection_capture = a LocalCapture with an unused id and a 4 m box, audio_emitter, rect_light aimed down, tube_light, decal = a StaticDecal of the built-in scorch prefab, post_process_volume = a default PostVolume, spline = two points 4 m apart, nav_link = a default NavLinkAnchor, smart_object = a SmartObject with no definition; each carries its runtime component's default) or a primitive shape (cuboid, sphere, ...), named after the entry, at the viewport's focus point (or `translation`), selected, one undo step. An unknown kind is refused with data.reason create_unknown_kind.",
+            description: "Create one entry of the Create menu, as the menu does: an actor (player_start, trigger_volume = a 2 m sensor box collider, point_light, spot_light aimed down, directional_light, camera, reflection_capture = a LocalCapture with an unused id and a 4 m box, audio_emitter, rect_light aimed down, tube_light, decal = a StaticDecal of the built-in scorch prefab, post_process_volume = a default PostVolume, spline = two points 4 m apart, nav_link = a default NavLinkAnchor, smart_object = a SmartObject with no definition, water_plane = a still 10 x 10 m WaterBody plane centered on the point, fog_volume = a 4 m FogVolumeComponent box of density 0.05; each carries its runtime component's default) or a primitive shape (cuboid, sphere, ...), named after the entry, at the viewport's focus point (or `translation`), selected, one undo step. An unknown kind is refused with data.reason create_unknown_kind.",
             params: &[
                 ParamSchema {
                     name: "kind",
                     kind: "string",
                     required: true,
-                    description: "player_start, trigger_volume, point_light, spot_light, directional_light, camera, reflection_capture, audio_emitter, rect_light, tube_light, decal, post_process_volume, spline, nav_link, smart_object, or a shape kind (cuboid, sphere, capsule, cylinder, cone, conical_frustum, plane, torus, tetrahedron, ramp, prism).",
+                    description: "player_start, trigger_volume, point_light, spot_light, directional_light, camera, reflection_capture, audio_emitter, rect_light, tube_light, decal, post_process_volume, spline, nav_link, smart_object, water_plane, fog_volume, or a shape kind (cuboid, sphere, capsule, cylinder, cone, conical_frustum, plane, torus, tetrahedron, ramp, prism).",
                 },
                 ParamSchema {
                     name: "translation",
@@ -1033,6 +1052,8 @@ mod tests {
             row!("spline", regia_scene::spline::Spline),
             row!("nav_link", regia_nav::NavLinkAnchor),
             row!("smart_object", regia_ai::SmartObject),
+            row!("water_plane", regia_terrain::water_body::WaterBody),
+            row!("fog_volume", regia_render::FogVolumeComponent),
         ]
     }
 
@@ -1096,9 +1117,9 @@ mod tests {
             assert_eq!(at, Some(Vec3::new(1.5, 0.0, -2.5)), "{kind}: at the drop point");
             std::fs::remove_dir_all(&dir).ok();
         }
-        // An unknown kind (including the two the editor cannot make yet) keeps its error.
+        // An unknown kind keeps its error.
         let mut app = app();
-        for kind in ["water_plane", "fog_volume", "decals"] {
+        for kind in ["water", "fog", "decals"] {
             let err = handler(app.world_mut(), &json!({ "kind": kind })).expect_err(kind);
             let data = err.data.as_ref().expect("data");
             assert_eq!(data["reason"], "create_unknown_kind", "{kind}");
@@ -1109,11 +1130,42 @@ mod tests {
         }
     }
 
-    /// The seven entries that exist since ADR-7468/7592 and the eight of ADR-7741 each have one
-    /// registry action `create.<kind>` that routes to `editor.create_entity`.
+    /// Create ▸ Water plane centers the body's world-space plane on the drop point, and Create ▸
+    /// Fog volume makes the default box there (ADR-12507).
+    #[test]
+    fn water_plane_and_fog_volume_are_made_at_the_drop_point() {
+        let mut app = app();
+        let world = app.world_mut();
+        let at = Vec3::new(4.0, 1.0, -3.0);
+        let water = create_actor(world, "water_plane", Some(at)).expect("water");
+        let body = world
+            .get::<regia_terrain::water_body::WaterBody>(water)
+            .expect("body");
+        let regia_terrain::water_body::WaterShape::Plane {
+            center, half_extent, ..
+        } = body.shape
+        else {
+            panic!("a plane: {:?}", body.shape);
+        };
+        let placed = world.get::<Transform>(water).expect("transform").translation;
+        assert_eq!(center, placed.to_array(), "the plane sits on the entity");
+        assert_eq!(
+            half_extent,
+            [regia_terrain::water_body::DEFAULT_WATER_HALF_EXTENT; 2]
+        );
+        let fog = create_actor(world, "fog_volume", Some(at)).expect("fog");
+        assert_eq!(
+            world.get::<regia_render::FogVolumeComponent>(fog),
+            Some(&regia_render::FogVolumeComponent::default())
+        );
+    }
+
+    /// The seven entries that exist since ADR-7468/7592, the eight of ADR-7741 and the two of
+    /// ADR-12507 each have one registry action `create.<kind>` that routes to
+    /// `editor.create_entity`.
     #[test]
     fn every_actor_entry_is_a_registered_create_action() {
-        assert_eq!(ACTOR_ENTRIES.len(), 15);
+        assert_eq!(ACTOR_ENTRIES.len(), 17);
         for action in ACTOR_ENTRIES {
             assert_eq!(action.panel, "shell.create", "{}", action.id);
             assert!(create_kinds().contains(&actor_kind(action)));

@@ -236,9 +236,12 @@ pub fn import_rules_schema_fingerprint() -> String {
 /// earlier ones and an explicit field wins over every rule. `explicit` is an importer settings
 /// object exactly as stored in a `.meta` `settings` string.
 ///
-/// Returns `None` when nothing sets any field (the importer's defaults apply unchanged). A
-/// malformed `explicit` string is logged and ignored (rules still apply); a malformed rule
-/// settings string cannot occur — [`ImportRulesFile::from_ron`] validated it.
+/// Returns `None` when nothing sets any field (the importer's defaults apply unchanged). An
+/// `explicit` string that is valid RON but that [`SettingsObject::parse`] cannot split is returned
+/// unchanged with a warning: its fields are never dropped for a rule's (KI-TL-016), and the rules
+/// skip that source. A malformed `explicit` string (not RON at all) is logged and ignored, and the
+/// rules still apply. A malformed rule settings string cannot occur — [`ImportRulesFile::from_ron`]
+/// validated it.
 #[must_use]
 pub fn resolve_settings(explicit: Option<&str>, matched: &[(usize, &ImportRule)]) -> Option<String> {
     let mut merged = SettingsObject::default();
@@ -250,6 +253,17 @@ pub fn resolve_settings(explicit: Option<&str>, matched: &[(usize, &ImportRule)]
     if let Some(text) = explicit.filter(|s| !s.trim().is_empty()) {
         match SettingsObject::parse(text) {
             Ok(explicit_obj) => merged.merge(&explicit_obj),
+            // Explicit fields always win (KI-TL-016): valid RON the merge cannot split goes to the
+            // importer as written, and the rules skip this source, loudly.
+            Err(e) if ron::from_str::<ron::Value>(text).is_ok() => {
+                tracing::warn!(
+                    target: "regia_asset",
+                    ".meta settings {text:?} cannot be merged with the import rules ({e}); \
+                     the explicit settings are used as written and the rules do not apply"
+                );
+                return Some(text.to_owned());
+            }
+            // Not RON at all: the importer could not read it either, so the rules apply.
             Err(e) => tracing::warn!(
                 target: "regia_asset",
                 ".meta settings {text:?} ignored: {e}; import rules still apply"
@@ -398,10 +412,17 @@ pub struct SettingsObjectError {
 pub struct SettingsObject {
     /// The fields in first-write order (the object's own order; overwritten fields keep it).
     pub fields: Vec<(String, String)>,
+    /// Leading RON attributes (`#![enable(implicit_some)]`), each as written, in first-seen
+    /// order. [`Self::to_ron`] writes them back first, so the importer reads the values the way
+    /// their author wrote them (KI-TL-016).
+    pub attributes: Vec<String>,
 }
 
 impl SettingsObject {
-    /// Parse a RON object text (the shape of an importer's `.meta` `settings`).
+    /// Parse a RON object text (the shape of an importer's `.meta` `settings`). Leading
+    /// `#![…]` attributes are kept in [`Self::attributes`], a struct name (`Settings(…)`) is
+    /// accepted and dropped, and string, raw string (`r"…"`, `r#"…"#`) and char literals are
+    /// values, not structure.
     ///
     /// # Errors
     ///
@@ -410,7 +431,11 @@ impl SettingsObject {
     pub fn parse(text: &str) -> Result<Self, SettingsObjectError> {
         let mut obj = Self::default();
         let blanked = blank_comments(text.trim())?;
-        let trimmed = blanked.trim();
+        let (attributes, body) = split_attributes(blanked.trim())
+            .map_err(|offset| position_error(blanked.trim(), offset, "unterminated `#![…]` attribute"))?;
+        obj.attributes = attributes;
+        // Offsets below are of `trimmed`; the attributes and a struct name sit before it.
+        let trimmed = strip_struct_name(body.trim());
         if trimmed.is_empty() || trimmed == "()" {
             return Ok(obj);
         }
@@ -458,6 +483,11 @@ impl SettingsObject {
     /// Overlay `other`: each of its fields replaces this one's field of the same name, or is
     /// appended. `self` loses.
     pub fn merge(&mut self, other: &Self) {
+        for attribute in &other.attributes {
+            if !self.attributes.contains(attribute) {
+                self.attributes.push(attribute.clone());
+            }
+        }
         for (name, value) in &other.fields {
             match self.fields.iter_mut().find(|(existing, _)| existing == name) {
                 Some(slot) => slot.1 = value.clone(),
@@ -469,16 +499,20 @@ impl SettingsObject {
     /// The fields as one RON object text.
     #[must_use]
     pub fn to_ron(&self) -> String {
-        if self.fields.is_empty() {
-            return "()".to_string();
-        }
         let body = self
             .fields
             .iter()
             .map(|(name, value)| format!("{name}: {value}"))
             .collect::<Vec<_>>()
             .join(", ");
-        format!("({body})")
+        let object = format!("({body})");
+        if self.attributes.is_empty() {
+            return object;
+        }
+        let mut out = self.attributes.join("\n");
+        out.push('\n');
+        out.push_str(&object);
+        out
     }
 
     /// The raw value text of one field.
@@ -491,90 +525,106 @@ impl SettingsObject {
     }
 }
 
-/// Blank every `//` and `/* */` comment to spaces (one per comment character), keeping newlines,
-/// so the blanked text reads the same as the original without the comments. Strings and char
-/// literals are left alone (a `//` inside one is not a comment). An unterminated comment or string
-/// is an error at its start.
+/// Where the string, raw string or char literal that starts at byte `start` of `bytes` ends:
+/// `None` when no literal starts there, `Some(None)` when it is unterminated, else
+/// `Some(Some(end))` with `end` the byte just past its closing quote. Raw strings (`r"…"`,
+/// `r#"…"#`, also after `b`) have no escapes and end at the quote followed by as many `#` as they
+/// opened with (KI-TL-016).
+fn literal_end(bytes: &[u8], start: usize) -> Option<Option<usize>> {
+    let ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    match bytes[start] {
+        b'"' | b'\'' => {
+            let quote = bytes[start];
+            let mut escaped = false;
+            for (offset, &b) in bytes[start + 1..].iter().enumerate() {
+                if escaped {
+                    escaped = false;
+                } else if b == b'\\' {
+                    escaped = true;
+                } else if b == quote {
+                    return Some(Some(start + 1 + offset + 1));
+                }
+            }
+            Some(None)
+        }
+        b'r' => {
+            // `r` opens a raw string only as its own token: not the end of an identifier (`bar"`
+            // is not RON), though `br"…"` is a raw byte string.
+            let prefix_ok = match start.checked_sub(1).map(|i| bytes[i]) {
+                None => true,
+                Some(b'b') => start < 2 || !ident(bytes[start - 2]),
+                Some(prev) => !ident(prev),
+            };
+            if !prefix_ok {
+                return None;
+            }
+            let hashes = bytes[start + 1..].iter().take_while(|&&b| b == b'#').count();
+            let quote = start + 1 + hashes;
+            if bytes.get(quote) != Some(&b'"') {
+                return None;
+            }
+            let body = quote + 1;
+            let mut i = body;
+            while i < bytes.len() {
+                if bytes[i] == b'"'
+                    && bytes.len() - (i + 1) >= hashes
+                    && bytes[i + 1..i + 1 + hashes].iter().all(|&b| b == b'#')
+                {
+                    return Some(Some(i + 1 + hashes));
+                }
+                i += 1;
+            }
+            Some(None)
+        }
+        _ => None,
+    }
+}
+
+/// Blank every `//` and `/* */` comment to spaces (one per comment byte), keeping newlines, so
+/// the blanked text reads the same as the original without the comments. Strings, raw strings and
+/// char literals are left alone (a `//` inside one is not a comment). An unterminated comment or
+/// string is an error at its start.
 fn blank_comments(text: &str) -> Result<String, SettingsObjectError> {
-    let chars: Vec<(usize, char)> = text.char_indices().collect();
-    let mut out: Vec<char> = text.chars().collect();
+    let bytes = text.as_bytes();
+    let mut out = bytes.to_vec();
     let mut i = 0usize;
-    while i < chars.len() {
-        let (byte, c) = chars[i];
-        match c {
-            '"' | '\'' => {
-                let mut j = i + 1;
-                let mut closed = false;
-                let mut escaped = false;
-                while j < chars.len() {
-                    let (_, d) = chars[j];
-                    if escaped {
-                        escaped = false;
-                    } else if d == '\\' {
-                        escaped = true;
-                    } else if d == c {
-                        closed = true;
-                        break;
-                    }
-                    j += 1;
-                }
-                if !closed {
-                    return Err(position_error(text, byte + 1, "unterminated string literal"));
-                }
-                i = j + 1;
+    while i < bytes.len() {
+        if let Some(end) = literal_end(bytes, i) {
+            match end {
+                Some(end) => i = end,
+                None => return Err(position_error(text, i + 1, "unterminated string literal")),
             }
-            '/' if chars.get(i + 1).is_some_and(|&(_, d)| d == '/') => {
-                let mut j = i;
-                while j < chars.len() && chars[j].1 != '\n' {
-                    out[j] = ' ';
-                    j += 1;
+            continue;
+        }
+        match (bytes[i], bytes.get(i + 1)) {
+            (b'/', Some(b'/')) => {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    out[i] = b' ';
+                    i += 1;
                 }
-                i = j;
             }
-            '/' if chars.get(i + 1).is_some_and(|&(_, d)| d == '*') => {
-                let mut j = i;
-                let mut closed = false;
-                while j + 1 < chars.len() {
-                    if chars[j].1 == '*' && chars[j + 1].1 == '/' {
-                        closed = true;
-                        break;
-                    }
-                    j += 1;
-                }
-                if !closed {
-                    return Err(position_error(text, byte + 1, "unterminated block comment"));
-                }
-                // `j` is the `*` of the closer. Blank through the `/` as well (`j + 1`).
-                for slot in out.iter_mut().take(j + 2).skip(i) {
-                    if *slot != '\n' {
-                        *slot = ' ';
+            (b'/', Some(b'*')) => {
+                let Some(close) = text[i + 2..].find("*/") else {
+                    return Err(position_error(text, i + 1, "unterminated block comment"));
+                };
+                let end = i + 2 + close + 2;
+                for slot in &mut out[i..end] {
+                    if *slot != b'\n' {
+                        *slot = b' ';
                     }
                 }
-                i = j + 2;
+                i = end;
             }
             _ => i += 1,
         }
     }
-    Ok(out.into_iter().collect())
-}
-
-/// Skip a string or char literal body after its opening quote; `false` when unterminated.
-fn skip_quoted(chars: &mut impl Iterator<Item = char>, quote: char) -> bool {
-    let mut escaped = false;
-    for c in chars.by_ref() {
-        if escaped {
-            escaped = false;
-        } else if c == '\\' {
-            escaped = true;
-        } else if c == quote {
-            return true;
-        }
-    }
-    false
+    // Only whole comments (ASCII delimiters, every byte inside) were blanked: still UTF-8.
+    Ok(String::from_utf8_lossy(&out).into_owned())
 }
 
 /// Split an object's inner text into raw top-level fields, tracking bracket depth and skipping
-/// string/char literals (comments were blanked to spaces by [`blank_comments`] already).
+/// string, raw string and char literals (comments were blanked to spaces by [`blank_comments`]
+/// already).
 fn split_fields(inner: &str) -> Vec<&str> {
     let bytes = inner.as_bytes();
     let mut depth = 0usize;
@@ -582,21 +632,17 @@ fn split_fields(inner: &str) -> Vec<&str> {
     let mut fields = Vec::new();
     let mut i = 0usize;
     while i < bytes.len() {
+        if let Some(end) = literal_end(bytes, i) {
+            // Unterminated literals were rejected by blank_comments.
+            i = end.unwrap_or(bytes.len());
+            continue;
+        }
         match bytes[i] {
             b'(' | b'[' | b'{' => depth += 1,
             b')' | b']' | b'}' => depth = depth.saturating_sub(1),
             b',' if depth == 0 => {
                 fields.push(&inner[start..i]);
                 start = i + 1;
-            }
-            b'"' | b'\'' => {
-                let quote = bytes[i] as char;
-                let mut rest = inner[i + 1..].chars();
-                // Unterminated literals were rejected by blank_comments.
-                let _ = skip_quoted(&mut rest, quote);
-                // `rest` begins right after the closing quote: step back onto the quote so the
-                // loop's `i += 1` lands just past it.
-                i = inner.len() - rest.as_str().len() - 1;
             }
             _ => {}
         }
@@ -609,23 +655,26 @@ fn split_fields(inner: &str) -> Vec<&str> {
 }
 
 /// `text` is bracket-balanced when every opener has its closer. Comments are already blanked.
-/// Brackets inside a string or char literal are not structure (an unterminated literal, which
-/// [`blank_comments`] already rejects, counts as unbalanced).
+/// Brackets inside a string, raw string or char literal are not structure (an unterminated
+/// literal, which [`blank_comments`] already rejects, counts as unbalanced).
 fn balanced(text: &str) -> bool {
-    let mut chars = text.chars();
-    let mut stack: Vec<char> = Vec::new();
-    while let Some(c) = chars.next() {
-        match c {
-            '"' | '\'' => {
-                if !skip_quoted(&mut chars, c) {
-                    return false;
-                }
+    let bytes = text.as_bytes();
+    let mut stack: Vec<u8> = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(end) = literal_end(bytes, i) {
+            match end {
+                Some(end) => i = end,
+                None => return false,
             }
-            '(' | '[' | '{' => stack.push(c),
-            ')' | ']' | '}' => {
+            continue;
+        }
+        match bytes[i] {
+            c @ (b'(' | b'[' | b'{') => stack.push(c),
+            c @ (b')' | b']' | b'}') => {
                 let ok = matches!(
                     (stack.pop(), c),
-                    (Some('('), ')') | (Some('['), ']') | (Some('{'), '}')
+                    (Some(b'('), b')') | (Some(b'['), b']') | (Some(b'{'), b'}')
                 );
                 if !ok {
                     return false;
@@ -633,8 +682,59 @@ fn balanced(text: &str) -> bool {
             }
             _ => {}
         }
+        i += 1;
     }
     stack.is_empty()
+}
+
+/// Leading `#![…]` attributes of a RON document (`#![enable(implicit_some)]`), each as its
+/// trimmed text, and the rest of `text`. `Err` with the byte offset of an attribute whose
+/// brackets do not close.
+fn split_attributes(text: &str) -> Result<(Vec<String>, &str), usize> {
+    let mut attributes = Vec::new();
+    let mut rest = text.trim_start();
+    while rest.starts_with("#![") {
+        let bytes = rest.as_bytes();
+        let mut depth = 0usize;
+        let mut end = None;
+        let mut i = 2usize;
+        while i < bytes.len() {
+            if let Some(lit) = literal_end(bytes, i) {
+                i = lit.ok_or(text.len() - rest.len())?;
+                continue;
+            }
+            match bytes[i] {
+                b'(' | b'[' | b'{' => depth += 1,
+                b')' | b']' | b'}' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        end = Some(i + 1);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        let end = end.ok_or(text.len() - rest.len())?;
+        attributes.push(rest[..end].trim().to_owned());
+        rest = rest[end..].trim_start();
+    }
+    Ok((attributes, rest))
+}
+
+/// `text` without a leading struct name (`TextureSettings(…)` reads as `(…)`): RON lets a
+/// struct carry its name, and an importer's settings type ignores it (KI-TL-016).
+fn strip_struct_name(text: &str) -> &str {
+    let name_len = text
+        .bytes()
+        .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
+        .count();
+    if name_len == 0 || text.as_bytes()[0].is_ascii_digit() {
+        return text;
+    }
+    let rest = text[name_len..].trim_start();
+    if rest.starts_with('(') { rest } else { text }
 }
 
 /// The byte offset of `slice` inside `full` (both are slices of the same text).
@@ -856,5 +956,57 @@ mod tests {
         assert!(err.message.contains("unbalanced"), "{err}");
         let err = SettingsObject::parse("(a: (1)").expect_err("real missing closer");
         assert!(err.message.contains("unbalanced"), "{err}");
+    }
+
+    /// KI-TL-016 (ADR-11421): a `.meta` settings string that uses RON features the scanner did not
+    /// read (a named struct, a raw string, an `#![enable(..)]` header) keeps its explicit fields
+    /// when a rule matches: they used to be dropped with a warning and the rule's value won.
+    #[test]
+    fn ki_tl_016_settings_ron_features() {
+        let named = SettingsObject::parse("TextureSettings(compress: false, quality: \"high\")")
+            .expect("named struct");
+        assert_eq!(named.get("compress"), Some("false"));
+        assert_eq!(named.get("quality"), Some("\"high\""));
+        let raw = SettingsObject::parse(r###"(dir: r"C:\dir\", label: r#"a "b", c)"#, n: 2)"###)
+            .expect("raw strings");
+        assert_eq!(raw.fields.len(), 3, "{raw:?}");
+        assert_eq!(raw.get("dir"), Some(r#"r"C:\dir\""#));
+        assert_eq!(raw.get("label"), Some(r###"r#"a "b", c)"#"###));
+        assert_eq!(raw.get("n"), Some("2"));
+        let err = SettingsObject::parse("(dir: r#\"open\")").expect_err("unterminated raw string");
+        assert!(err.message.contains("unterminated"), "{err}");
+
+        let rule = ImportRule {
+            glob: "assets/**".into(),
+            importer: None,
+            settings: "(compress: true, quality: \"low\")".into(),
+        };
+        let matched = [(0usize, &rule)];
+        for explicit in [
+            "TextureSettings(compress: false)",
+            r#"(compress: false, note: r"C:\x\")"#,
+            "#![enable(implicit_some)]\n(compress: false)",
+        ] {
+            let merged = resolve_settings(Some(explicit), &matched).expect("merged");
+            assert!(merged.contains("compress: false"), "{explicit:?} -> {merged}");
+            assert!(!merged.contains("compress: true"), "{explicit:?} -> {merged}");
+        }
+        // A header is kept, so the importer reads the values the way the author wrote them.
+        let merged =
+            resolve_settings(Some("#![enable(implicit_some)]\n(compress: false)"), &matched).expect("merged");
+        assert!(merged.starts_with("#![enable(implicit_some)]"), "{merged}");
+        assert!(
+            merged.contains("quality: \"low\""),
+            "the rule still fills the rest: {merged}"
+        );
+        // Valid RON the merge cannot split is never replaced by the rules' values: it reaches the
+        // importer as written. (Text that is not RON at all is ignored and the rules apply, as
+        // `a_malformed_explicit_string_is_ignored_with_rules_kept` pins.)
+        let unsplittable = "[1, 2]";
+        assert!(SettingsObject::parse(unsplittable).is_err());
+        assert_eq!(
+            resolve_settings(Some(unsplittable), &matched).as_deref(),
+            Some(unsplittable)
+        );
     }
 }

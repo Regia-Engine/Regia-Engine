@@ -267,8 +267,21 @@ pub(crate) fn write_pak_with(
     manifest: &AssetManifest,
     options: &PakWriteOptions,
     gpu_meshes: bool,
-    mut read: impl FnMut(AssetId) -> Result<Vec<u8>, PakWriteError>,
+    read: impl FnMut(AssetId) -> Result<Vec<u8>, PakWriteError>,
 ) -> Result<(), PakWriteError> {
+    let data = encode_pak_with(entries, manifest, options, gpu_meshes, read)?;
+    write_replacing(out_path, &data)?;
+    Ok(())
+}
+
+/// Encode exactly the bytes published by `write_pak_with`, without touching the output directory.
+pub(crate) fn encode_pak_with(
+    entries: &[(AssetId, TypePathHash)],
+    manifest: &AssetManifest,
+    options: &PakWriteOptions,
+    gpu_meshes: bool,
+    mut read: impl FnMut(AssetId) -> Result<Vec<u8>, PakWriteError>,
+) -> Result<Vec<u8>, PakWriteError> {
     let mut data: Vec<u8> = Vec::new();
     let mut toc_entries: Vec<PakEntry> = Vec::new();
 
@@ -417,8 +430,7 @@ pub(crate) fn write_pak_with(
     let header = encode_pak_header(FPAK_VERSION, flags, toc_offset, toc_len, &content_hash);
     data[..60].copy_from_slice(&header);
 
-    write_replacing(out_path, &data)?;
-    Ok(())
+    Ok(data)
 }
 
 /// The start of each compressed block in an entry's `u32` block table, from the blocks' lengths;

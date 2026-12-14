@@ -131,3 +131,12 @@ lists the device identities, the hooks that ran and the surface create/drop coun
 the launch intent carries the frame instead:
 `adb shell am start -n <package>/<activity> --es regia_device_loss_probe 300`, then read the
 verdict with `adb logcat`.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One minimal call per method on this page that is not already shown in a fence above:
+
+```json
+render.device_recovery
+```

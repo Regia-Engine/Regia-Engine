@@ -1,0 +1,15 @@
+(
+    format_version: 1,
+    asset: "textures/fabric_velvet_albedo.png",
+    origin: Generated(
+        generator: "regia_templates:texgen/fabric_velvet",
+        seed: 24079,
+        params_hash: "b3:8c0f2a9a0924d62c97956ad778b5a28eb4df557cb0b4b3d65f7c5a792ea9317e",
+    ),
+    license: "CC0-1.0",
+    attribution_required: false,
+    attribution_text: None,
+    copyright_holder: Some("Sphenisca Regia LLC"),
+    created: "2026-12-02",
+    content_hash: "b3:ec635e2110f90e576e7b68dfb4a5eafcb88792755579d0c0af5f4ae7d30238da",
+)

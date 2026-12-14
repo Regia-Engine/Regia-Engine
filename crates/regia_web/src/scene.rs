@@ -150,6 +150,16 @@ struct LoadedDraw {
     handle: DrawHandle,
     mesh: String,
     zone: String,
+    morphed_handle: Option<MeshHandle>,
+    morph_key: Vec<(String, u32)>,
+}
+
+fn morph_key(weights: &BTreeMap<String, f32>) -> Vec<(String, u32)> {
+    weights
+        .iter()
+        .filter(|(_, w)| w.is_finite() && w.abs() > 1e-6)
+        .map(|(k, w)| (k.clone(), w.to_bits()))
+        .collect()
 }
 
 /// The renderer plus what it holds for the open product.
@@ -158,6 +168,9 @@ pub struct ViewerScene<T: FrameTarget> {
     target: T,
     serial: Option<u64>,
     meshes: BTreeMap<String, MeshHandle>,
+    /// CPU-side base meshes that carry morph targets so picks can blend on the CPU once per pick
+    /// (spec 42 § 5.3, never per frame).
+    morphable_meshes: BTreeMap<String, MeshData>,
     materials: BTreeMap<String, (MaterialHandle, String)>,
     /// Anodize lookups of the open product by their entries (bit patterns), not by material key: two
     /// products may use one material id with different tables.
@@ -189,6 +202,7 @@ impl<T: FrameTarget> ViewerScene<T> {
             target,
             serial: None,
             meshes: BTreeMap::new(),
+            morphable_meshes: BTreeMap::new(),
             materials: BTreeMap::new(),
             luts: BTreeMap::new(),
             draws: Vec::new(),
@@ -209,10 +223,14 @@ impl<T: FrameTarget> ViewerScene<T> {
     fn unload(&mut self) -> Result<(), WebError> {
         for draw in self.draws.drain(..) {
             self.renderer.remove_draw(draw.handle).map_err(render_error)?;
+            if let Some(morphed) = draw.morphed_handle {
+                self.renderer.remove_mesh(morphed).map_err(render_error)?;
+            }
         }
         for (_, mesh) in std::mem::take(&mut self.meshes) {
             self.renderer.remove_mesh(mesh).map_err(render_error)?;
         }
+        self.morphable_meshes.clear();
         for (_, (material, _)) in std::mem::take(&mut self.materials) {
             self.renderer.remove_material(material).map_err(render_error)?;
         }
@@ -256,7 +274,7 @@ impl<T: FrameTarget> ViewerScene<T> {
                     key.clone_from(&planned.key);
                 }
                 None => {
-                    let handle = self.renderer.create_material(&material);
+                    let handle = self.renderer.create_material(&material).map_err(render_error)?;
                     self.materials.insert(zone.clone(), (handle, planned.key.clone()));
                 }
             }
@@ -264,22 +282,58 @@ impl<T: FrameTarget> ViewerScene<T> {
         Ok(())
     }
 
+    fn resolve_draw_mesh(
+        &mut self,
+        mesh_name: &str,
+        weights: &BTreeMap<String, f32>,
+        key: &[(String, u32)],
+    ) -> Result<(MeshHandle, Option<MeshHandle>), WebError> {
+        if !key.is_empty()
+            && let Some(base) = self.morphable_meshes.get(mesh_name)
+        {
+            let pairs: Vec<(&str, f32)> = weights.iter().map(|(k, &v)| (k.as_str(), v)).collect();
+            let blended = base.apply_morphs(&pairs);
+            let handle = self
+                .renderer
+                .upload_mesh(&viewer_mesh(&blended))
+                .map_err(render_error)?;
+            return Ok((handle, Some(handle)));
+        }
+        let base = *self
+            .meshes
+            .get(mesh_name)
+            .ok_or_else(|| WebError::new("package_invalid", format!("no mesh {mesh_name}")))?;
+        Ok((base, None))
+    }
+
     fn sync_draws(&mut self, plan: &crate::seams::ScenePlan) -> Result<(), WebError> {
         for (i, wanted) in plan.draws.iter().enumerate() {
-            let mesh = *self
-                .meshes
-                .get(&wanted.mesh)
-                .ok_or_else(|| WebError::new("package_invalid", format!("no mesh {}", wanted.mesh)))?;
             let material = self.materials.get(&wanted.zone).map(|(h, _)| *h).ok_or_else(|| {
                 WebError::new("package_invalid", format!("no material for {}", wanted.zone))
             })?;
-            if let Some(loaded) = self.draws.get_mut(i) {
-                if loaded.mesh != wanted.mesh {
-                    self.renderer
-                        .set_draw_mesh(loaded.handle, mesh)
-                        .map_err(render_error)?;
-                    loaded.mesh.clone_from(&wanted.mesh);
+            let key = morph_key(&wanted.morph_weights);
+            if i < self.draws.len() {
+                let needs_mesh = self.draws[i].mesh != wanted.mesh || self.draws[i].morph_key != key;
+                if needs_mesh {
+                    let (new_mesh, new_morphed) =
+                        self.resolve_draw_mesh(&wanted.mesh, &wanted.morph_weights, &key)?;
+                    let handle = self.draws[i].handle;
+                    let old_morphed = self.draws[i].morphed_handle.take();
+                    if let Err(e) = self.renderer.set_draw_mesh(handle, new_mesh) {
+                        if let Some(m) = new_morphed {
+                            let _ = self.renderer.remove_mesh(m);
+                        }
+                        self.draws[i].morphed_handle = old_morphed;
+                        return Err(render_error(e));
+                    }
+                    if let Some(old) = old_morphed {
+                        self.renderer.remove_mesh(old).map_err(render_error)?;
+                    }
+                    self.draws[i].mesh.clone_from(&wanted.mesh);
+                    self.draws[i].morph_key = key;
+                    self.draws[i].morphed_handle = new_morphed;
                 }
+                let loaded = &mut self.draws[i];
                 if loaded.zone != wanted.zone {
                     self.renderer
                         .set_draw_material(loaded.handle, material)
@@ -290,19 +344,31 @@ impl<T: FrameTarget> ViewerScene<T> {
                     .set_draw_transforms(loaded.handle, &wanted.transforms)
                     .map_err(render_error)?;
             } else {
-                let handle = self
-                    .renderer
-                    .add_draw(mesh, material, &wanted.transforms)
-                    .map_err(render_error)?;
+                let (mesh, morphed_handle) =
+                    self.resolve_draw_mesh(&wanted.mesh, &wanted.morph_weights, &key)?;
+                let handle = match self.renderer.add_draw(mesh, material, &wanted.transforms) {
+                    Ok(h) => h,
+                    Err(e) => {
+                        if let Some(m) = morphed_handle {
+                            let _ = self.renderer.remove_mesh(m);
+                        }
+                        return Err(render_error(e));
+                    }
+                };
                 self.draws.push(LoadedDraw {
                     handle,
                     mesh: wanted.mesh.clone(),
                     zone: wanted.zone.clone(),
+                    morphed_handle,
+                    morph_key: key,
                 });
             }
         }
         for extra in self.draws.split_off(plan.draws.len()) {
             self.renderer.remove_draw(extra.handle).map_err(render_error)?;
+            if let Some(morphed) = extra.morphed_handle {
+                self.renderer.remove_mesh(morphed).map_err(render_error)?;
+            }
         }
         let shadow = self
             .renderer
@@ -325,6 +391,7 @@ impl<T: FrameTarget> SceneBackend for ViewerScene<T> {
         let plan = product.plan()?;
         if fresh {
             let mut uploaded: BTreeMap<String, MeshHandle> = BTreeMap::new();
+            let mut morphable: BTreeMap<String, MeshData> = BTreeMap::new();
             for mesh in product.meshes() {
                 // A repeated name: the first mesh wins, as the product's own lookup finds it (a second upload
                 // under the name would also orphan the first handle).
@@ -334,6 +401,9 @@ impl<T: FrameTarget> SceneBackend for ViewerScene<T> {
                 match self.renderer.upload_mesh(&viewer_mesh(mesh)) {
                     Ok(handle) => {
                         uploaded.insert(mesh.name.clone(), handle);
+                        if !mesh.morph_targets.is_empty() {
+                            morphable.insert(mesh.name.clone(), mesh.clone());
+                        }
                     }
                     Err(e) => {
                         for (_, handle) in uploaded {
@@ -346,6 +416,7 @@ impl<T: FrameTarget> SceneBackend for ViewerScene<T> {
             }
             let unloaded = self.unload();
             self.meshes = uploaded;
+            self.morphable_meshes = morphable;
             self.serial = Some(product.serial());
             unloaded?;
         }
@@ -426,6 +497,7 @@ mod tests {
             normals,
             uvs: None,
             indices: Vec::new(),
+            morph_targets: Vec::new(),
         }
     }
 

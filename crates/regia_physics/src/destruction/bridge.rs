@@ -1236,6 +1236,32 @@ fn world_bounds(inst: &DestructibleInstance, c: usize) -> ([f32; 3], [f32; 3]) {
 /// collected (the plugin's step does that).
 #[tracing::instrument(skip_all, target = "regia_physics", name = "destruction_step_standalone")]
 pub fn step_standalone(physics: &mut PhysicsWorld, dt: f32, gravity: [f32; 3]) {
+    // The phys_v2 backend steps its core world (rapier's pipeline would leave the core's bodies
+    // and contacts behind). Its step buffers collision events; they are dropped here, as the
+    // rapier step below collects none, and events buffered before the call are kept.
+    #[cfg(feature = "phys_v2")]
+    {
+        let kept = physics.event_buffer.drain();
+        physics.removed_awaiting_step.clear();
+        let params = crate::backend::StepParams {
+            dt,
+            solver_iterations: rapier3d::dynamics::IntegrationParameters::default().num_solver_iterations,
+            ccd_substeps: 1,
+        };
+        crate::backend::phys_v2::step_world(physics, Vec3::from_array(gravity), params);
+        physics.event_buffer.drain();
+        for event in kept {
+            physics.event_buffer.push(event);
+        }
+        physics.step_count += 1;
+    }
+    #[cfg(not(feature = "phys_v2"))]
+    step_standalone_rapier(physics, dt, gravity);
+}
+
+/// The rapier pipeline's step for [`step_standalone`].
+#[cfg(not(feature = "phys_v2"))]
+fn step_standalone_rapier(physics: &mut PhysicsWorld, dt: f32, gravity: [f32; 3]) {
     let integration = rapier3d::dynamics::IntegrationParameters {
         dt,
         ..Default::default()

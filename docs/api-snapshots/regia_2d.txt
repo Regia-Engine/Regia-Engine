@@ -83,6 +83,18 @@ Camera2dView::from_display_rect	pub fn from_display_rect(_: Rect2) -> Self
 Camera2dView::matrix	pub fn matrix(&self) -> Mat4
 Camera2dView::screen_to_world	pub fn screen_to_world(&self, _: Vec2, _: Rect2) -> Vec2
 Camera2dView::world_to_screen	pub fn world_to_screen(&self, _: Vec2, _: Rect2) -> Vec2
+ClipFrame	pub struct ClipFrame { pub column: u32, pub row: u32, pub duration_ms: u32 }
+ClipFrame impl Clone	derive(Clone)
+ClipFrame impl Copy	derive(Copy)
+ClipFrame impl Debug	derive(Debug)
+ClipFrame impl Default	impl Default for ClipFrame
+ClipFrame impl Deserialize	derive(Deserialize)
+ClipFrame impl Eq	derive(Eq)
+ClipFrame impl PartialEq	derive(PartialEq)
+ClipFrame impl Reflect	derive(Reflect)
+ClipFrame impl Serialize	derive(Serialize)
+ClipFrame::duration_ns	pub const fn duration_ns(&self) -> u64
+ClipFrame::new	pub const fn new(_: u32, _: u32, _: u32) -> Self
 CookedAutoTileSet	pub struct CookedAutoTileSet { pub version: u32, pub set: AutoTileSet }
 CookedAutoTileSet impl Clone	derive(Clone)
 CookedAutoTileSet impl Debug	derive(Debug)
@@ -198,6 +210,51 @@ SpriteAtlas::single	pub fn single(_: &str, _: RgbaImage) -> Self
 SpriteAtlas::sprite	pub fn sprite(&self, _: &str) -> Option<&AtlasSprite>
 SpriteAtlas::to_postcard	pub fn to_postcard(&self) -> Result<Vec<u8>, AtlasError>
 SpriteAtlas::validate	pub fn validate(&self) -> Result<(), AtlasError>
+SpriteClip	pub struct SpriteClip { pub sheet: String, pub cell_width: u32, pub cell_height: u32, pub sheet_offset: [u32; 2], pub spacing: [u32; 2], pub frames: Vec<ClipFrame>, pub looping: bool }
+SpriteClip impl Asset	impl Asset for SpriteClip
+SpriteClip impl Clone	derive(Clone)
+SpriteClip impl Debug	derive(Debug)
+SpriteClip impl Default	impl Default for SpriteClip
+SpriteClip impl Deserialize	derive(Deserialize)
+SpriteClip impl Eq	derive(Eq)
+SpriteClip impl PartialEq	derive(PartialEq)
+SpriteClip impl Reflect	derive(Reflect)
+SpriteClip impl Serialize	derive(Serialize)
+SpriteClip::cell_rect	pub fn cell_rect(&self, _: u32, _: u32) -> [u32; 4]
+SpriteClip::cycle_ms	pub fn cycle_ms(&self) -> u64
+SpriteClip::cycle_ns	pub fn cycle_ns(&self) -> u64
+SpriteClip::frame_at_ns	pub fn frame_at_ns(&self, _: u64) -> Option<usize>
+SpriteClip::frame_rect	pub fn frame_rect(&self, _: usize) -> Option<[u32; 4]>
+SpriteClip::frame_start_ns	pub fn frame_start_ns(&self, _: usize) -> Option<u64>
+SpriteClip::validate	pub fn validate(&self) -> Result<(), SpriteClipError>
+SpriteClipError	pub enum SpriteClipError { EmptyCell(u32, u32), TooManyFrames(usize), BadDuration(usize, u32) }
+SpriteClipError impl Clone	derive(Clone)
+SpriteClipError impl Debug	derive(Debug)
+SpriteClipError impl Eq	derive(Eq)
+SpriteClipError impl Error	derive(Error)
+SpriteClipError impl PartialEq	derive(PartialEq)
+SpriteClipError::code	pub const fn code(&self) -> &'static str
+SpriteClipPlayer	pub struct SpriteClipPlayer { .. }
+SpriteClipPlayer impl Clone	derive(Clone)
+SpriteClipPlayer impl Component	derive(Component)
+SpriteClipPlayer impl Debug	derive(Debug)
+SpriteClipPlayer impl Default	impl Default for SpriteClipPlayer
+SpriteClipPlayer impl PartialEq	derive(PartialEq)
+SpriteClipPlayer impl Reflect	derive(Reflect)
+SpriteClipPlayer.clip	pub clip: SpriteClip
+SpriteClipPlayer.clip_path	pub clip_path: String
+SpriteClipPlayer.playing	pub playing: bool
+SpriteClipPlayer::advance_ns	pub fn advance_ns(&mut self, _: u64)
+SpriteClipPlayer::finished	pub fn finished(&self) -> bool
+SpriteClipPlayer::frame_index	pub fn frame_index(&self) -> Option<usize>
+SpriteClipPlayer::from_path	pub fn from_path(_: impl Into<String>) -> Self
+SpriteClipPlayer::new	pub fn new(_: SpriteClip) -> Self
+SpriteClipPlayer::restart	pub fn restart(&mut self)
+SpriteClipPlayer::seek_frame	pub fn seek_frame(&mut self, _: usize)
+SpriteClipPlayer::seek_ns	pub fn seek_ns(&mut self, _: u64)
+SpriteClipPlayer::source_rect	pub fn source_rect(&self) -> Option<[u32; 4]>
+SpriteClipPlayer::time_ns	pub const fn time_ns(&self) -> u64
+SpriteClipPlayer::update	pub fn update(&mut self, _: f32)
 SpritePass	pub struct SpritePass(pub Arc<Mutex<SpritePassState>>);
 SpritePass impl Clone	derive(Clone)
 SpritePass impl Default	derive(Default)
@@ -256,6 +313,7 @@ TileMapAsset::object_world_position	pub fn object_world_position(&self, _: &MapO
 TileMapAsset::pixel_size	pub fn pixel_size(&self) -> [u32; 2]
 TileMapAsset::remove_object	pub fn remove_object(&mut self, _: usize, _: u32) -> Result<(usize, MapObject), LayerEditError>
 TileMapAsset::replace_object	pub fn replace_object(&mut self, _: usize, _: u32, _: MapObject) -> Result<MapObject, LayerEditError>
+TileMapAsset::scene_tiles	pub fn scene_tiles(&self) -> Vec<SceneTilePlacement>
 TileMapAsset::set_tile	pub fn set_tile(&mut self, _: usize, _: u32, _: u32, _: u32) -> bool
 TileMapAsset::tile_at	pub fn tile_at(&self, _: usize, _: u32, _: u32) -> Option<TileRef<'_>>
 TileMapAsset::tile_layer	pub fn tile_layer(&self, _: usize) -> Option<&TileLayer>
@@ -433,7 +491,17 @@ camera::PixelPerfect	pub use PixelPerfect
 camera::Rect2	pub use Rect2
 decode_atlas	pub fn decode_atlas(_: &[u8]) -> Result<SpriteAtlas, String>
 decode_tilemap	pub fn decode_tilemap(_: &[u8]) -> Result<CookedTileMap, String>
-extract_2d_frame	pub fn extract_2d_frame(_: Res<Time>, _: Res<View2d>, _: Res<SpriteAssets>, _: Res<SpritePass>, _: Query<(Entity, &Sprite, &GlobalTransform)>, _: Query<(Entity, &TileMap, &GlobalTransform)>, _: Res<regia_ecs::spawn_order::SpawnOrder<Sprite>>, _: Res<regia_ecs::spawn_order::SpawnOrder<TileMap>>)
+extract_2d_frame	pub fn extract_2d_frame(_: Res<Time>, _: Res<View2d>, _: Res<SpriteAssets>, _: Res<SpritePass>, _: Query<(Entity, &Sprite, &GlobalTransform)>, _: Query<(Entity, &TileMap, &GlobalTransform)>, _: Res<regia_ecs::spawn_order::SpawnOrder<Sprite>>, _: Res<regia_ecs::spawn_order::SpawnOrder<TileMap>>, _: Query<&ChildOf>, _: Query<&Children>)
+frame_clip	pub mod frame_clip
+frame_clip::ClipFrame	pub use ClipFrame
+frame_clip::MAX_CLIP_FRAMES	pub const MAX_CLIP_FRAMES: usize
+frame_clip::MAX_FRAME_DURATION_MS	pub const MAX_FRAME_DURATION_MS: u32
+frame_clip::SpriteClip	pub use SpriteClip
+frame_clip::SpriteClipError	pub use SpriteClipError
+frame_clip::SpriteClipPlayer	pub use SpriteClipPlayer
+frame_clip::apply_to_sprite	pub fn apply_to_sprite(_: &SpriteClipPlayer, _: &mut Mut<'_, Sprite>)
+frame_clip::play_sprite_clips	pub use play_sprite_clips
+frame_clip::resolve_sprite_clips	pub use resolve_sprite_clips
 grid	pub mod grid
 grid::CellOutline	pub struct CellOutline { pub points: [[f64; 2]; 6], pub len: usize }
 grid::CellOutline impl Clone	derive(Clone)
@@ -447,6 +515,7 @@ grid::GridSize impl Debug	derive(Debug)
 grid::GridSize impl Eq	derive(Eq)
 grid::GridSize impl PartialEq	derive(PartialEq)
 load_2d_assets	pub fn load_2d_assets(_: Query<&Sprite>, _: Query<&TileMap>, _: Option<ResMut<AssetServer>>, _: ResMut<SpriteAssets>)
+play_sprite_clips	pub fn play_sprite_clips(_: Res<Time>, _: Query<(&mut SpriteClipPlayer, &mut Sprite)>)
 render	pub mod render
 render::DrawSettings	pub struct DrawSettings { pub camera: OrthoCamera, pub pixel_perfect: Option<PixelPerfect>, pub snap: bool, pub clear: Option<[f32; 4]> }
 render::DrawSettings impl Clone	derive(Clone)
@@ -463,6 +532,7 @@ render::SpriteRenderer::new	pub fn new(_: &RenderDevice) -> Self
 render::SpriteRenderer::resident_textures	pub fn resident_textures(&self) -> usize
 render::SpriteRenderer::view_bind_creates	pub fn view_bind_creates(&self) -> u64
 render::render_offscreen	pub fn render_offscreen(_: &RenderDevice, _: PreparedFrame, _: DrawSettings, _: u32, _: u32, _: wgpu::TextureFormat, _: [f64; 4]) -> Result<Vec<u8>, regia_render::RenderError>
+resolve_sprite_clips	pub fn resolve_sprite_clips(_: Option<ResMut<AssetServer>>, _: Option<Res<AppTypeRegistry>>, _: Option<ResMut<DataAssets>>, _: Query<&mut SpriteClipPlayer>)
 sprite	pub mod sprite
 sprite::AssetOrigin	pub struct AssetOrigin { pub id: Option<regia_asset::AssetId>, pub generation: u64 }
 sprite::AssetOrigin impl Clone	derive(Clone)
@@ -518,8 +588,60 @@ stamp::StampOp impl Deserialize	derive(Deserialize)
 stamp::StampOp impl Eq	derive(Eq)
 stamp::StampOp impl PartialEq	derive(PartialEq)
 stamp::StampOp impl Serialize	derive(Serialize)
+stamp::StampOp::apply_to_gid	pub fn apply_to_gid(self, _: u32) -> u32
 stamp::StampOp::name	pub fn name(self) -> &'static str
 stamp::StampOp::parse	pub fn parse(_: &str) -> Option<Self>
+tile_data	pub mod tile_data
+tile_data::ALTERNATIVES_KEY	pub const ALTERNATIVES_KEY: &str
+tile_data::COLLISION_POLYGONS_KEY	pub const COLLISION_POLYGONS_KEY: &str
+tile_data::MAX_ENCODED_BYTES	pub const MAX_ENCODED_BYTES: usize
+tile_data::MAX_POLYGON_POINTS	pub const MAX_POLYGON_POINTS: usize
+tile_data::MAX_SHAPE_COORD	pub const MAX_SHAPE_COORD: f32
+tile_data::MAX_TILE_POLYGONS	pub const MAX_TILE_POLYGONS: usize
+tile_data::NAVIGATION_POLYGONS_KEY	pub const NAVIGATION_POLYGONS_KEY: &str
+tile_data::OCCLUSION_POLYGONS_KEY	pub const OCCLUSION_POLYGONS_KEY: &str
+tile_data::RESERVED_PREFIX	pub const RESERVED_PREFIX: &str
+tile_data::TileAlternative	pub struct TileAlternative { pub flip_x: bool, pub flip_y: bool, pub diagonal: bool }
+tile_data::TileAlternative impl Clone	derive(Clone)
+tile_data::TileAlternative impl Copy	derive(Copy)
+tile_data::TileAlternative impl Debug	derive(Debug)
+tile_data::TileAlternative impl Default	derive(Default)
+tile_data::TileAlternative impl Eq	derive(Eq)
+tile_data::TileAlternative impl Hash	derive(Hash)
+tile_data::TileAlternative impl Ord	derive(Ord)
+tile_data::TileAlternative impl PartialEq	derive(PartialEq)
+tile_data::TileAlternative impl PartialOrd	derive(PartialOrd)
+tile_data::TileAlternative::apply	pub const fn apply(self, _: u32) -> u32
+tile_data::TileAlternative::is_identity	pub const fn is_identity(self) -> bool
+tile_data::TileAlternative::parse	pub fn parse(_: &str) -> Option<Self>
+tile_data::TileAlternative::token	pub fn token(self) -> String
+tile_data::TileDataError	pub enum TileDataError { NotAString(&'static str), BadCoordinate(String), BadPoint(String), TooFewPoints(usize), TooManyPoints(usize), TooManyPolygons(usize), TooLong(usize), BadAlternative(String), DuplicateAlternative(String) }
+tile_data::TileDataError impl Clone	derive(Clone)
+tile_data::TileDataError impl Debug	derive(Debug)
+tile_data::TileDataError impl Eq	derive(Eq)
+tile_data::TileDataError impl Error	derive(Error)
+tile_data::TileDataError impl PartialEq	derive(PartialEq)
+tile_data::TilePolygon	pub type TilePolygon = Vec<[f32; 2]>
+tile_data::TileShapeKind	pub enum TileShapeKind { Collision, Navigation, Occlusion }
+tile_data::TileShapeKind impl Clone	derive(Clone)
+tile_data::TileShapeKind impl Copy	derive(Copy)
+tile_data::TileShapeKind impl Debug	derive(Debug)
+tile_data::TileShapeKind impl Eq	derive(Eq)
+tile_data::TileShapeKind impl Hash	derive(Hash)
+tile_data::TileShapeKind impl PartialEq	derive(PartialEq)
+tile_data::TileShapeKind::ALL	pub const ALL: [Self; 3]
+tile_data::TileShapeKind::key	pub const fn key(self) -> &'static str
+tile_data::TileShapeKind::name	pub const fn name(self) -> &'static str
+tile_data::TileShapeKind::parse	pub fn parse(_: &str) -> Option<Self>
+tile_data::decode_alternatives	pub fn decode_alternatives(_: &str) -> Result<Vec<TileAlternative>, TileDataError>
+tile_data::decode_polygons	pub fn decode_polygons(_: &str) -> Result<Vec<TilePolygon>, TileDataError>
+tile_data::encode_alternatives	pub fn encode_alternatives(_: &[TileAlternative]) -> Result<String, TileDataError>
+tile_data::encode_polygons	pub fn encode_polygons(_: &[TilePolygon]) -> Result<String, TileDataError>
+tile_data::is_reserved_key	pub fn is_reserved_key(_: &str) -> bool
+tile_data::set_tile_alternatives	pub fn set_tile_alternatives(_: &mut TileDef, _: &[TileAlternative]) -> Result<(), TileDataError>
+tile_data::set_tile_polygons	pub fn set_tile_polygons(_: &mut TileDef, _: TileShapeKind, _: &[TilePolygon]) -> Result<(), TileDataError>
+tile_data::tile_alternatives	pub fn tile_alternatives(_: &TileDef) -> Result<Vec<TileAlternative>, TileDataError>
+tile_data::tile_polygons	pub fn tile_polygons(_: &TileDef, _: TileShapeKind) -> Result<Vec<TilePolygon>, TileDataError>
 tilemap	pub mod tilemap
 tilemap::COOKED_TILEMAP_VERSION	pub const COOKED_TILEMAP_VERSION: u32
 tilemap::CookedTileMap	pub use CookedTileMap
@@ -587,6 +709,10 @@ tilemap::PropertyValue impl Deserialize	derive(Deserialize)
 tilemap::PropertyValue impl PartialEq	derive(PartialEq)
 tilemap::PropertyValue impl Serialize	derive(Serialize)
 tilemap::ROTATE_HEX_BIT	pub const ROTATE_HEX_BIT: u32
+tilemap::SceneTilePlacement	pub struct SceneTilePlacement { pub layer: usize, pub x: u32, pub y: u32, pub raw_gid: u32, pub scene: String, pub orientation: TileOrientation, pub center: [f32; 2] }
+tilemap::SceneTilePlacement impl Clone	derive(Clone)
+tilemap::SceneTilePlacement impl Debug	derive(Debug)
+tilemap::SceneTilePlacement impl PartialEq	derive(PartialEq)
 tilemap::StaggerAxis	pub enum StaggerAxis { X, Y }
 tilemap::StaggerAxis impl Clone	derive(Clone)
 tilemap::StaggerAxis impl Copy	derive(Copy)
@@ -608,13 +734,13 @@ tilemap::StaggerIndex impl Serialize	derive(Serialize)
 tilemap::TILEMAP_FORMAT_VERSION	pub use TILEMAP_FORMAT_VERSION
 tilemap::TILEMAP_TYPE_PATH	pub const TILEMAP_TYPE_PATH: &str
 tilemap::TileCollision	pub use TileCollision
-tilemap::TileDef	pub struct TileDef { pub id: u32, pub class: String, pub collision: TileCollision, pub animation: Vec<TileFrame>, pub properties: BTreeMap<String, PropertyValue> }
+tilemap::TileDef	pub struct TileDef { pub id: u32, pub class: String, pub collision: TileCollision, pub animation: Vec<TileFrame>, pub properties: BTreeMap<String, PropertyValue>, pub scene: Option<String> }
 tilemap::TileDef impl Clone	derive(Clone)
 tilemap::TileDef impl Debug	derive(Debug)
 tilemap::TileDef impl Default	derive(Default)
 tilemap::TileDef impl Deserialize	derive(Deserialize)
 tilemap::TileDef impl PartialEq	derive(PartialEq)
-tilemap::TileDef impl Serialize	derive(Serialize)
+tilemap::TileDef impl Serialize	impl Serialize for TileDef
 tilemap::TileFlags	pub struct TileFlags { pub flip_x: bool, pub flip_y: bool, pub diagonal: bool }
 tilemap::TileFlags impl Clone	derive(Clone)
 tilemap::TileFlags impl Copy	derive(Copy)
@@ -622,6 +748,9 @@ tilemap::TileFlags impl Debug	derive(Debug)
 tilemap::TileFlags impl Default	derive(Default)
 tilemap::TileFlags impl Eq	derive(Eq)
 tilemap::TileFlags impl PartialEq	derive(PartialEq)
+tilemap::TileFlags::bits	pub const fn bits(self) -> u32
+tilemap::TileFlags::from_orientation	pub const fn from_orientation(_: TileOrientation) -> Self
+tilemap::TileFlags::orientation	pub const fn orientation(self) -> TileOrientation
 tilemap::TileFrame	pub struct TileFrame { pub tile: u32, pub duration_ms: u32 }
 tilemap::TileFrame impl Clone	derive(Clone)
 tilemap::TileFrame impl Copy	derive(Copy)
@@ -640,6 +769,14 @@ tilemap::TileMapAsset	pub use TileMapAsset
 tilemap::TileMapError	pub enum TileMapError { Version { found: u32, expected: u32 }, Parse(String), Invalid(String), Migration(String), Decode(String) }
 tilemap::TileMapError impl Debug	derive(Debug)
 tilemap::TileMapError impl Error	derive(Error)
+tilemap::TileOrientation	pub struct TileOrientation { pub quarter_turns: u8, pub mirrored: bool }
+tilemap::TileOrientation impl Clone	derive(Clone)
+tilemap::TileOrientation impl Copy	derive(Copy)
+tilemap::TileOrientation impl Debug	derive(Debug)
+tilemap::TileOrientation impl Default	derive(Default)
+tilemap::TileOrientation impl Eq	derive(Eq)
+tilemap::TileOrientation impl PartialEq	derive(PartialEq)
+tilemap::TileOrientation::world_rotation	pub fn world_rotation(self) -> f32
 tilemap::TileRef	pub struct TileRef<'a> { pub gid: u32, pub flags: TileFlags, pub tileset: usize, pub local_id: u32, pub set: &'a TilesetDef }
 tilemap::TileRef impl Clone	derive(Clone)
 tilemap::TileRef impl Copy	derive(Copy)

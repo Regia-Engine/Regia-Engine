@@ -49,6 +49,7 @@ pub mod handles;
 pub mod hierarchy_dnd;
 mod hot_reload;
 pub mod inspector;
+pub mod instance_brush;
 pub mod kit;
 pub mod kit_view;
 pub mod layers_panel;
@@ -88,6 +89,7 @@ pub mod shapes;
 pub mod shell;
 pub mod shot_panel;
 pub mod static_moves;
+pub mod system_info;
 pub mod terrain_tool;
 pub mod tests_panel;
 pub mod theme;
@@ -578,6 +580,9 @@ pub mod pick_stack;
 pub mod measure_tool;
 // The viewport pane badges: realtime off, non-default pane settings with reset (ADR-7770).
 pub mod viewport_badges;
+// Level audio in edit mode: a pane's camera is the listener of the level's emitters, with
+// Doppler and occlusion (ADR-12904).
+pub mod viewport_audio;
 // Window ▸ Rendering Debug: view modes, render overrides, pass timings, legend (ADR-7770).
 pub mod render_debug_panel;
 // The shared preview scene of the asset editors: lighting presets, environment intensity, floor and
@@ -617,6 +622,8 @@ mod debug_colors;
 pub mod kit_paint;
 /// Terrain rectangle selection, clipboard and heightmap interchange.
 pub mod terrain_region;
+// Terrain splines: roads that flatten the terrain under a spline (module docs in the file).
+pub mod terrain_spline;
 
 // Polygon BSP blockout evaluation (ADR-7809).
 pub mod csg;
@@ -633,6 +640,8 @@ pub mod theme_gallery;
 pub mod content_actions;
 // The Save all dialog: every dirty document with checkboxes, used by File ▸ Save all and the close (ADR-7822).
 pub mod save_all_dialog;
+// The missing-references dialog on opening a level or prefab: Fix, Fix all, Open anyway (ADR-13301).
+pub mod missing_refs;
 // The Outliner and Inspector on a launched or separate-process game (ADR-7833).
 pub mod remote_world;
 // Live link: edit-world edits mirrored into a running session by entity guid (ADR-7833).
@@ -711,6 +720,8 @@ pub mod audio_lint_agent;
 pub mod clip_lint_agent;
 /// Read-only source-lint policy and rule catalog (ADR-8248).
 pub mod content_lint_agent;
+/// The starter content pack's verify and list methods (ADR-12508).
+pub mod starter_agent;
 
 /// Cross-project user asset library.
 pub mod content_library;
@@ -749,8 +760,6 @@ pub mod hygiene_policy;
 pub mod graph_kit;
 // Content-chunk closure settings: content mode and entry roots, previews, unshipped pages (CT-26, ADR-8543).
 pub mod closure_settings;
-#[cfg(test)]
-mod first_use_tests;
 /// Preview renders off the UI thread: the Material Graph and rig previews, the camera preview warm-up (ADR-8584).
 pub mod preview_worker;
 // Default positions of the floating tool windows: a cascade inside the dock area (ADR-8589).
@@ -816,3 +825,148 @@ pub mod pane_stamps;
 pub mod modeling;
 // The play session's runtime renderer warmed for a game camera off the UI thread (PO-323).
 pub mod play_warm;
+
+/// Project upgrade confirmation and archive backups (ADR-11497).
+pub mod project_upgrade;
+// The acoustics section of the audio mixer dock (ADR-11235).
+pub mod audio_acoustics_panel;
+// Large-project editor soak: generated project, fixed command list, crash counter (ADR-11220).
+pub mod large_project_soak;
+// Navigation placement tools: links, anchors and per-triangle area paint (`editor.nav_place_link`, ADR-11424).
+pub mod nav_link_tools;
+// The viewport pane context menu: Play from here (ADR-13225).
+pub mod viewport_context_menu;
+// The launch bar's debug overlays: what a launched or separate-process game draws (ADR-13225).
+pub mod launch_overlays_ui;
+// Theme recipes: a whole UI theme from base color, accent, contrast, border width and corner radius (ADR-13113).
+pub mod theme_recipe;
+// The notification center: toasts, history, status-bar button, `editor.notifications*` (LAY-03, ADR-13107).
+pub mod notifications;
+
+mod curve_widget;
+
+pub mod mesh_brush;
+// The keyboard-only focus ring on every focusable widget (`editor.focus_ring`, ADR-12734).
+pub mod focus_visible;
+// The adaptive viewport grid: snap-step levels, distance fade, plane and major interval (VPD-01,
+// ADR-13190).
+pub mod grid_display;
+// The menu bar's Prefab menu: the prefab actions on the selection (ADR-13419).
+pub mod prefab_menu;
+
+/// Window titles, startup display preferences and crash-safe session restore.
+pub mod window_session;
+// The Play button repeats the last play mode; Quick settings chooses the default (ADR-13366).
+pub mod play_memory;
+// The Console Variables panel: the console variable registry in list order, park and value source (ADR-13366).
+pub mod console_vars_panel;
+// The 2D pane zoom readout, steps, presets and selection framing (ADR-12771).
+pub mod zoom2d;
+// Go to a typed world position in the active viewport pane (ADR-12771).
+pub mod go_to_position;
+// Reset the selection's position, rotation or scale from the keyboard (ADR-12771).
+pub mod transform_reset;
+// Content Browser Unused and Recently opened filters, Delete unused (`editor.content_unused`, ADR-12785).
+pub mod content_unused;
+// Content Browser user filter chips kept in the preferences (`editor.content_chips`, ADR-12785).
+pub mod content_chips;
+// VFX emission-shape handles in the level viewport (`editor.vfx_shape_handles`, ADR-13331).
+pub mod vfx_shape_handles;
+// Collision from mesh: fitted colliders with a viewport preview, applied in one undo step (`editor.mesh_collision`, ADR-13310).
+pub mod mesh_collision;
+// Navigation that rebuilds itself while editing: dirty nav tiles, debounced preview rebuild (`editor.nav_auto_rebuild`, ADR-13247).
+pub mod nav_auto_rebuild;
+// Bake cost estimates and budgets before lightmap and GI bakes (`editor.bake_estimate`, ADR-13247).
+pub mod bake_estimate;
+// Dock tab appearance: tint by asset kind, close-button policy, label style (`editor.tab_appearance`, ADR-13317).
+pub mod tab_appearance;
+// Viewport UI preview: theme and language for runtime UI without project changes (`editor.preview_theme`, ADR-13377).
+pub mod ui_theme_preview;
+// Sprite sheet cutting: grid or island cuts into sprite images, a frame strip and an atlas (`editor.sprite_cut`, ADR-13237).
+pub mod sprite_cut;
+// Polygon-modeling agent surface and GLB export (`editor.model_new`, `editor.model_export`, ADR-13239).
+pub mod modeling_export;
+// Play-in-editor per-instance settings, per-instance output and console broadcast (`editor.pie_instances`, ADR-13432).
+pub mod pie_instances;
+// The Net tab's packet view: journaled play-world frames as bit trees, per-entity traffic (ADR-13396).
+pub mod pie_packets;
+// Scene statistics: textures, meshes, lights and entities of a scope, with costs and an agent twin (ADR-13396).
+pub mod scene_stats;
+// Audio session analysis in the mixer dock: event timeline, filter mute/solo, scope, spectrum, loudness (ADR-13425).
+pub mod audio_debug_panel;
+// Find usages for animation, procedural, state tree and behavior tree graphs (`editor.graph_find_usages`, ADR-13196).
+pub mod graph_usages;
+// The API reference viewer's model: agent methods, reflected types and the Lua mod API, searched
+// and paged offline (`editor.api_reference*`, ADR-13556).
+pub mod api_reference;
+// Meaning-based asset search: the opt-in universal-search provider and `editor.meaning_search` (ADR-13135).
+pub mod meaning_search;
+// The level a play session starts from: open, default or picked, and the default-level dialog (ADR-13224).
+pub mod play_target;
+// Allocation queries with callstacks over memory snapshots (`editor.memory_allocations`, ADR-13385).
+pub mod memory_callstacks;
+
+// The guided first-hour walk-through: steps, checks and `editor.first_hour` (ADR-13133).
+pub mod first_hour_guide;
+// Sprite frame clips: sheet cells, per-frame durations, preview (`editor.sprite_clip_edit`, ADR-13636).
+pub mod sprite_clip_editor;
+// Content Browser Duplicate and drag onto folders: move, copy, name clashes (`editor.duplicate_assets`, ADR-12736).
+pub mod content_copy;
+// The backdrop blur behind overlays: markers, the paint-list split and the GPU blur (ADR-12879).
+pub mod overlay_backdrop;
+// What a screen reader says at each focus stop (`editor.a11y_speech`, ADR-13109).
+pub mod a11y_reader;
+// The Terrain panel's paint layer list: thumbnails, missing badges, Fill (`editor.terrain_paint_layers`, ADR-13278).
+pub mod terrain_paint_layers;
+// Delete warns about entity-field referrers and can clear them in the same undo step (`editor.delete_referrers`, ADR-13300).
+pub mod delete_refs;
+// Outliner batch rename: search and replace, tokens, counter, case (`editor.outliner_rename_many`, ADR-13300).
+pub mod rename_many;
+// Remote world branch actions: copy a live entity's path, save a live branch as a prefab (ADR-13624).
+pub mod remote_branch;
+// Pick in a separate-process game view, and the editor free camera over the game camera (ADR-13624).
+pub mod remote_pick;
+// The API Reference panel: search, pages, in-page find and example copy over the offline index (HLP-05, ADR-13621).
+pub mod api_reference_panel;
+// Outliner sibling reorder (between-row drops, Alt+Up/Down) and hover-open during drags (ADR-13586).
+pub mod outliner_reorder;
+// Box select modes, the keyboard box select, invert and descendants selection (`editor.select_invert`, ADR-13223).
+pub mod region_select;
+// The Outliner's Prefab source cell (the prefab file by its .meta id) and Revision hover (ADR-13580).
+pub mod outliner_prefab_source;
+// Named render layers, config/render_layers.ron (format render-layers v1, ADR-13580).
+pub mod render_layers;
+
+/// Opt-in bounded loopback HTTP access for external extensions.
+pub mod extension_http;
+
+/// WGS84 anchor inspection for georeferenced terrain generation.
+pub mod terrain_georeference;
+
+/// Model-provider texture review staging and explicit asset publication.
+pub mod generative_asset;
+
+// Explicit source geometry repair (ADR-12145), editor-owned pipeline surface.
+pub mod geometry_fix_agent;
+// Build-profile pak encryption and the per-user content key (`editor.content_encryption`, ADR-13430).
+pub mod content_encryption;
+// Vertex painting on placed meshes: per-instance MeshPaint, one undo step per stroke (`editor.mesh_paint_stroke`).
+pub mod mesh_paint;
+// The editor icon set: vector icons in color families by domain, light-theme recolor and the
+// icon saturation preference (`editor.icon_set`, ADR-13114).
+pub mod icon_set;
+// Icon color rules of the icon set: light-theme partners, saturation, readability floor.
+pub mod icon_colors;
+// Curve clean-up tools (bake, reduce, smooth, fix flips, remove redundant) and the retime box (`editor.curve_cleanup`, ADR-13589).
+mod curve_cleanup;
+// The curve editor's layouts (overlay, stacked, normalized), ghost, retime box and Clean up / View menus (ADR-13589).
+mod curve_views;
+// Quick settings on the project browser: language, theme, UI scale, default layout (ADR-13622).
+pub mod quick_settings;
+
+/// Editor radial context menu (spec 19 § 10.23).
+pub mod radial_menu;
+// Model-generated read-only prefabs and Create prefab from (`editor.prefab_from_model`, P-166, ADR-12509 (5)).
+pub mod model_prefab;
+// The input-method candidate window sits on the text caret (ADR-13934).
+pub mod ime_place;

@@ -1178,3 +1178,401 @@ fn a_lying_length_is_refused() {
         );
     }
 }
+
+// ---- own-stream recording and demo sets (spec 103 § 15, ADR-11212) --------------------------------
+
+/// Spec 103 § 15.1: an own stream starts before the join frame (its keyframe), names this client's own peer, and runs
+/// on the stream wire only.
+#[test]
+fn an_own_stream_refuses_a_late_start_another_peer_and_the_state_channel() {
+    let mut hub = LoopbackHub::new(NetMode::DedicatedServer, 5, setup);
+    let me = hub.add_client();
+    let peer = hub.clients[me].peer;
+    spawn_health(&mut hub, 1);
+    let other = start_recording(
+        &mut hub.clients[me].world,
+        &temp("recorder_own_other"),
+        RecorderConfig {
+            view: RecorderView::Own(PeerId(peer.0 + 7)),
+            ..RecorderConfig::default()
+        },
+    );
+    assert_eq!(
+        other.expect_err("not this client").code(),
+        "recorder_view_invalid"
+    );
+    hub.run(3);
+    let late = start_recording(
+        &mut hub.clients[me].world,
+        &temp("recorder_own_late"),
+        RecorderConfig {
+            view: RecorderView::Own(peer),
+            ..RecorderConfig::default()
+        },
+    );
+    let err = late.expect_err("after the join frame");
+    assert_eq!(err.code(), "recorder_config_invalid");
+    assert!(err.to_string().contains("join frame"), "{err}");
+    assert_eq!(
+        recorder_status(&hub.clients[me].world).view,
+        None,
+        "nothing started"
+    );
+
+    // A connection on the state channel: the first state frame ends the recording.
+    let mut hub = LoopbackHub::new(NetMode::DedicatedServer, 5, setup_state_channel);
+    let me = hub.add_client();
+    let peer = hub.clients[me].peer;
+    hub.server
+        .world
+        .resource_mut::<regia_net::replication::ServerReplication>()
+        .set_wire(peer, regia_net::replication::ConnWire::Acked);
+    spawn_health(&mut hub, 1);
+    let path = temp("recorder_own_state_channel");
+    start_recording(
+        &mut hub.clients[me].world,
+        &path,
+        RecorderConfig {
+            view: RecorderView::Own(peer),
+            ..RecorderConfig::default()
+        },
+    )
+    .expect("starts before the join");
+    hub.run(5);
+    let status = recorder_status(&hub.clients[me].world);
+    let error = status.file.and_then(|f| f.error).unwrap_or_default();
+    assert!(error.contains("stream wire"), "{error}");
+    let err = stop_recording(&mut hub.clients[me].world).expect_err("ended by the state channel");
+    assert_eq!(err.code(), "recorder_config_invalid");
+    assert!(!path.exists(), "no file at the path");
+}
+
+/// Spec 103 § 15.2: two travels make three segments, each closed by the travel but the last; the manifest lists them
+/// with each file's header CRC and ticks; `stop_recording` sums the set. A set path and a level name are required.
+#[test]
+fn two_travels_make_a_set_of_three_segments() {
+    use regia_net::recorder::demo_set::NetDemoSet;
+    use regia_net::recorder::{start_recording_set, stop_recording_set};
+    let dir = unique_dir("recorder_set");
+    let mut hub = LoopbackHub::new(NetMode::DedicatedServer, 5, setup);
+    hub.add_client();
+    let plain = start_recording_set(
+        &mut hub.server.world,
+        &dir.join("a.netdemo"),
+        RecorderConfig::default(),
+    );
+    assert_eq!(
+        plain.expect_err("not a set path").code(),
+        "recorder_config_invalid"
+    );
+    let unnamed = start_recording_set(
+        &mut hub.server.world,
+        &dir.join("a.netdemoset.ron"),
+        RecorderConfig::default(),
+    );
+    let err = unnamed.expect_err("no level name");
+    assert_eq!(err.code(), "recorder_config_invalid");
+    assert!(err.to_string().contains("level"), "{err}");
+    hosted(&mut hub, "map1");
+    let manifest = dir.join("finals.netdemoset.ron");
+    start_recording_set(&mut hub.server.world, &manifest, RecorderConfig::default()).expect("starts");
+    assert_eq!(
+        start_recording(
+            &mut hub.server.world,
+            &temp("recorder_set_busy"),
+            RecorderConfig::default()
+        )
+        .expect_err("a set runs")
+        .code(),
+        "recorder_busy"
+    );
+    spawn_health(&mut hub, 1);
+    hub.run(6);
+    travel(&mut hub, "map2");
+    hub.run(6);
+    travel(&mut hub, "map3");
+    hub.run(6);
+    let status = recorder_status(&hub.server.world);
+    assert!(
+        status
+            .file
+            .as_ref()
+            .is_some_and(|f| f.path.ends_with("finals/003.netdemo")),
+        "{status:?}"
+    );
+    let summary = stop_recording(&mut hub.server.world).expect("stops the set");
+    assert_eq!(summary.path, manifest);
+    let set =
+        NetDemoSet::from_ron_str(&std::fs::read_to_string(&manifest).expect("reads")).expect("a valid set");
+    let files: Vec<&str> = set.segments.iter().map(|s| s.file.as_str()).collect();
+    assert_eq!(
+        files,
+        ["finals/001.netdemo", "finals/002.netdemo", "finals/003.netdemo"]
+    );
+    let levels: Vec<&str> = set.segments.iter().map(|s| s.level.as_str()).collect();
+    assert_eq!(levels, ["map1", "map2", "map3"]);
+    let mut ticks = 0;
+    for (i, row) in set.segments.iter().enumerate() {
+        let bytes = std::fs::read(dir.join(&row.file)).expect("a segment");
+        let reader = NetDemoReader::open(Cursor::new(bytes)).expect("a valid segment");
+        assert_eq!(reader.header().level, row.level);
+        assert_eq!(reader.header_crc(), row.header_crc);
+        assert_eq!(
+            (reader.first_tick().0, reader.last_tick().0),
+            (row.first_tick, row.last_tick)
+        );
+        let want = if i < 2 {
+            EndReason::LevelChanged
+        } else {
+            EndReason::Stopped
+        };
+        assert_eq!(reader.end().reason, want, "segment {i}");
+        ticks += reader.end().tick_chunks;
+        if i > 0 {
+            assert!(row.first_tick > set.segments[i - 1].last_tick, "ticks rise");
+        }
+    }
+    assert_eq!(summary.ticks, ticks, "the summary sums the segments");
+    assert_eq!(summary.first_tick.0, set.segments[0].first_tick);
+    assert_eq!(summary.last_tick.0, set.segments[2].last_tick);
+    assert_eq!(
+        stop_recording_set(&mut hub.server.world)
+            .expect_err("stopped")
+            .code(),
+        "recorder_idle"
+    );
+}
+
+/// Spec 103 § 12 item 10, § 15.2: dropping the world with an active demo set closes the current
+/// segment, waits for every earlier segment, and writes `<name>.netdemoset.ron`.
+#[test]
+fn dropping_the_world_keeps_the_demo_set_manifest() {
+    use regia_net::recorder::demo_set::NetDemoSet;
+    use regia_net::recorder::start_recording_set;
+    let dir = unique_dir("recorder_set_drop");
+    let manifest = dir.join("drop_set.netdemoset.ron");
+    let mut hub = LoopbackHub::new(NetMode::DedicatedServer, 5, setup);
+    hub.add_client();
+    hosted(&mut hub, "map1");
+    start_recording_set(&mut hub.server.world, &manifest, RecorderConfig::default()).expect("starts");
+    spawn_health(&mut hub, 1);
+    hub.run(6);
+    travel(&mut hub, "map2");
+    hub.run(6);
+    assert!(!manifest.exists(), "manifest appears only at close");
+    drop(hub);
+
+    assert!(
+        manifest.is_file(),
+        "dropping the world must write the demo-set manifest at {}",
+        manifest.display()
+    );
+    let set =
+        NetDemoSet::from_ron_str(&std::fs::read_to_string(&manifest).expect("reads")).expect("a valid set");
+    let files: Vec<&str> = set.segments.iter().map(|s| s.file.as_str()).collect();
+    assert_eq!(files, ["drop_set/001.netdemo", "drop_set/002.netdemo"]);
+    let levels: Vec<&str> = set.segments.iter().map(|s| s.level.as_str()).collect();
+    assert_eq!(levels, ["map1", "map2"]);
+    for (i, row) in set.segments.iter().enumerate() {
+        let bytes = std::fs::read(dir.join(&row.file)).expect("segment file exists");
+        let reader = NetDemoReader::open(Cursor::new(bytes)).expect("valid segment");
+        assert_eq!(reader.header().level, row.level);
+        assert_eq!(reader.header_crc(), row.header_crc);
+        assert_eq!(
+            (reader.first_tick().0, reader.last_tick().0),
+            (row.first_tick, row.last_tick)
+        );
+        let want = if i == 0 {
+            EndReason::LevelChanged
+        } else {
+            EndReason::Stopped
+        };
+        assert_eq!(reader.end().reason, want, "segment {i}");
+    }
+    let leftover_tmps: Vec<_> = std::fs::read_dir(dir.join("drop_set"))
+        .expect("segment dir")
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+        .collect();
+    assert!(leftover_tmps.is_empty(), "no tmp files left: {leftover_tmps:?}");
+}
+
+/// When a later segment of a demo set fails (at rename during stop, or when opening after travel),
+/// `stop_recording_set` still writes the manifest for every segment that committed before returning the error.
+#[test]
+fn partial_demo_set_stop_writes_manifest_for_committed_segments() {
+    use regia_net::recorder::demo_set::NetDemoSet;
+    use regia_net::recorder::{start_recording_set, stop_recording_set};
+
+    // Case A: segment 2 fails to commit at stop (a file appeared at `002.netdemo` while `overwrite` is off).
+    let dir = unique_dir("recorder_set_partial_rename");
+    let manifest = dir.join("partial_a.netdemoset.ron");
+    let mut hub = LoopbackHub::new(NetMode::DedicatedServer, 5, setup);
+    hub.add_client();
+    hosted(&mut hub, "map1");
+    start_recording_set(&mut hub.server.world, &manifest, RecorderConfig::default()).expect("starts");
+    spawn_health(&mut hub, 1);
+    hub.run(6);
+    travel(&mut hub, "map2");
+    hub.run(6);
+    std::fs::write(dir.join("partial_a/002.netdemo"), b"blocker").expect("blocker");
+    let err = stop_recording_set(&mut hub.server.world).expect_err("segment 2 commit fails");
+    assert_eq!(err.code(), "netdemo_exists");
+    assert!(
+        manifest.is_file(),
+        "manifest must still be written for committed segment 1"
+    );
+    let set =
+        NetDemoSet::from_ron_str(&std::fs::read_to_string(&manifest).expect("reads")).expect("a valid set");
+    assert_eq!(set.segments.len(), 1, "{set:?}");
+    assert_eq!(set.segments[0].file, "partial_a/001.netdemo");
+    assert_eq!(set.segments[0].level, "map1");
+    let reader =
+        NetDemoReader::open(std::fs::File::open(dir.join(&set.segments[0].file)).expect("segment 1 exists"))
+            .expect("valid segment 1");
+    assert_eq!(reader.header_crc(), set.segments[0].header_crc);
+    assert_eq!(
+        stop_recording_set(&mut hub.server.world)
+            .expect_err("already stopped")
+            .code(),
+        "recorder_idle"
+    );
+
+    // Case B: segment 2 fails to open at travel (`open_next_segment` stores `Finished::Failed`).
+    let dir = unique_dir("recorder_set_partial_open");
+    let manifest = dir.join("partial_b.netdemoset.ron");
+    let mut hub = LoopbackHub::new(NetMode::DedicatedServer, 5, setup);
+    hub.add_client();
+    hosted(&mut hub, "map1");
+    start_recording_set(&mut hub.server.world, &manifest, RecorderConfig::default()).expect("starts");
+    spawn_health(&mut hub, 1);
+    hub.run(6);
+    std::fs::write(dir.join("partial_b/002.netdemo"), b"blocker").expect("blocker");
+    travel(&mut hub, "map2");
+    hub.run(3);
+    let err = stop_recording_set(&mut hub.server.world).expect_err("segment 2 open failed");
+    assert_eq!(err.code(), "netdemo_exists");
+    assert!(
+        manifest.is_file(),
+        "manifest must still be written for committed segment 1 after open_next_segment failure"
+    );
+    let set =
+        NetDemoSet::from_ron_str(&std::fs::read_to_string(&manifest).expect("reads")).expect("a valid set");
+    assert_eq!(set.segments.len(), 1, "{set:?}");
+    assert_eq!(set.segments[0].file, "partial_b/001.netdemo");
+    assert_eq!(set.segments[0].level, "map1");
+}
+
+/// A level change observed on a non-send tick (no recorder frames emitted on that tick) splits the
+/// demo set right away instead of delaying the split until after the next send tick is written into the old segment.
+#[test]
+fn travel_on_a_non_send_tick_splits_before_the_next_send_tick() {
+    use regia_net::recorder::demo_set::NetDemoSet;
+    use regia_net::recorder::{start_recording_set, stop_recording_set};
+    let dir = unique_dir("recorder_set_nonsend_travel");
+    let manifest = dir.join("cadence.netdemoset.ron");
+    let mut hub = LoopbackHub::new(NetMode::DedicatedServer, 5, setup);
+    hub.server
+        .world
+        .resource_mut::<NetSettings>()
+        .replication
+        .send_every_ticks = 4;
+    hub.add_client();
+    hosted(&mut hub, "map1");
+    start_recording_set(&mut hub.server.world, &manifest, RecorderConfig::default()).expect("starts");
+    spawn_health(&mut hub, 1);
+    // Run ticks 0..=4: send ticks are 0 and 4. Next server tick is 5 (not a send tick).
+    hub.run(5);
+    travel(&mut hub, "map2");
+    let travelled_at = hub.server_tick().0;
+    assert_eq!(travelled_at, 5);
+    // Tick 5 has no recorder frames; the split must still happen on tick 5, not wait for tick 8.
+    hub.step();
+    let status = recorder_status(&hub.server.world);
+    assert!(
+        status
+            .file
+            .as_ref()
+            .is_some_and(|f| f.path.ends_with("cadence/002.netdemo")),
+        "travel on a non-send tick must split immediately: {status:?}"
+    );
+    hub.run(8);
+    let _summary = stop_recording_set(&mut hub.server.world).expect("stops");
+    let set =
+        NetDemoSet::from_ron_str(&std::fs::read_to_string(&manifest).expect("reads")).expect("a valid set");
+    assert_eq!(set.segments.len(), 2, "{set:?}");
+    assert_eq!(set.segments[0].last_tick, 4, "old segment ends before travel");
+    assert_eq!(
+        set.segments[1].first_tick, 8,
+        "next send tick starts segment 2 on map2"
+    );
+}
+
+/// Frames delivered to a client own-stream recorder before the join frame (`TAG_TICK`) are capped at
+/// `MAX_CHUNK_BYTES` in `take`, failing with `recorder_config_invalid` immediately rather than buffering without bound.
+#[test]
+fn own_stream_caps_pre_join_frames_at_chunk_limit() {
+    use regia_net::bits::BitWriter;
+    use regia_net::message::{Channel, MAX_MESSAGE_BYTES};
+    use regia_net::model::{LocalPeer, NetTick};
+    use regia_net::recorder::format::MAX_CHUNK_BYTES;
+    use regia_net::runtime::{Datagram, ensure_resources, net_receive};
+
+    let mut world = World::new();
+    world.insert_resource(NetMode::Client);
+    let peer = PeerId(1);
+    world.insert_resource(LocalPeer(Some(peer)));
+    let mut settings = NetSettings::default();
+    settings.replication.state_channel = StateChannel::Reliable;
+    world.insert_resource(settings);
+    setup(&mut world);
+    ensure_resources(&mut world);
+
+    let path = temp("recorder_own_early_cap");
+    start_recording(
+        &mut world,
+        &path,
+        RecorderConfig {
+            view: RecorderView::Own(peer),
+            ..RecorderConfig::default()
+        },
+    )
+    .expect("starts before join");
+
+    // One valid `TAG_RUMSG` (tag 9) frame holding 16 x 64 KiB messages (~1 MiB).
+    let mut w = BitWriter::with_capacity(16 * MAX_MESSAGE_BYTES + 256);
+    w.write_bits(9, 8); // TAG_RUMSG
+    w.write_varint(u64::from(NetTick(0).0));
+    let count = 16usize;
+    w.write_varint(count as u64);
+    let payload = vec![0x5Au8; MAX_MESSAGE_BYTES];
+    for _ in 0..count {
+        w.write_varint(0); // type_index
+        w.write_bool(false); // no target
+        w.write_varint(payload.len() as u64);
+        w.write_bytes(&payload);
+    }
+    let big_frame = w.finish();
+    assert!(big_frame.len() >= 1024 * 1024);
+
+    // Feed frames past MAX_CHUNK_BYTES without ever delivering a join `TAG_TICK`.
+    let frames_needed = MAX_CHUNK_BYTES / big_frame.len() + 2;
+    for _ in 0..frames_needed {
+        world.resource_mut::<NetNode>().inbox.push(Datagram {
+            peer: PeerId::SERVER,
+            channel: Channel::ReliableUnordered,
+            bytes: big_frame.clone(),
+        });
+        net_receive(&mut world);
+    }
+
+    let status = recorder_status(&world);
+    let error = status.file.and_then(|f| f.error);
+    assert!(
+        error.is_some(),
+        "pre-join buffer overflow must fail the recording in `take`, before any join or stop"
+    );
+    let err = stop_recording(&mut world).expect_err("failed with recorder_config_invalid");
+    assert_eq!(err.code(), "recorder_config_invalid", "{err}");
+    assert!(!path.exists(), "no file written on failure");
+}

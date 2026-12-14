@@ -844,7 +844,8 @@ fn engine_extra_dir_shadow(code: f32, p: vec3<f32>, n_geo: vec3<f32>, l: vec3<f3
 @group(1) @binding(15) var layer_orm: texture_2d_array<f32>;
 // Splat weight packs over the whole map (`TerrainGpu::set_splat_weights`, ADR-1402): layer 0 holds the
 // weights of material layers 0–3 in RGBA, layer 1 those of 4–7. `layers.count.w` is a pack texel in map
-// UV, 0 when the map has no packs (then a 1×1 zero texture is bound and never read).
+// UV: positive for cooked band multipliers, negative for authored coverage (ADR-11347),
+// 0 when no packs are bound. The magnitude is the texel size.
 @group(1) @binding(23) var splat_weights: texture_2d_array<f32>;
 // The map's own per-tile surface (`TerrainGpu::set_tile_atlas`, `tile_atlas.rs`, ADR-11442): a
 // header, the per-tile index and one albedo (+ normal, + parameter) layer per distinct atlas
@@ -852,7 +853,7 @@ fn engine_extra_dir_shadow(code: f32, p: vec3<f32>, n_geo: vec3<f32>, l: vec3<f3
 @group(1) @binding(24) var tile_maps: texture_2d_array<f32>;
 
 // The two splat packs at world `xz`, filtered at the pixel footprint `footprint_m` (metres). Both are
-// all ones without packs, and where the packs hold no weight (the slope and altitude bands decide there).
+// all ones without packs and for blank cooked packs (bands decide); blank authored packs stay zero.
 // A struct, not an array: naga gives a function-local array a stride SPIR-V 1.6 rejects (ADR-026).
 struct SplatPacks {
     a: vec4<f32>,
@@ -860,21 +861,32 @@ struct SplatPacks {
 };
 
 fn splat_packs(xz: vec2<f32>, footprint_m: f32) -> SplatPacks {
-    let t = layers.count.w;
+    let t = abs(layers.count.w);
     if (t <= 0.0) {
         return SplatPacks(vec4<f32>(1.0), vec4<f32>(1.0));
     }
-    let uv = clamp(
-        (xz + vec2<f32>(terrain.half_width)) / terrain.world_width,
-        vec2<f32>(0.5 * t),
-        vec2<f32>(1.0 - 0.5 * t),
-    );
+    var map_uv = (xz + vec2<f32>(terrain.half_width)) / terrain.world_width;
+    if (layers.count.w < 0.0) {
+        // Authored samples, like height samples, include both map endpoints.
+        let dims = vec2<f32>(textureDimensions(splat_weights, 0));
+        map_uv = (map_uv * (dims - vec2<f32>(1.0)) + vec2<f32>(0.5)) / dims;
+    }
     let k = far_splat_fade(terrain.world_width * t);
     // Far field: half a level coarser with the B-spline (`FAR_SPLAT_LOD_BIAS`); `k` = 0 adds nothing.
     let lod = min(
         clamp(log2(max(footprint_m, 1e-6) / max(terrain.world_width * t, 1e-6)), 0.0, 12.0) + FAR_SPLAT_LOD_BIAS * k,
         12.0,
     );
+    var clamp_texel = vec2<f32>(t);
+    if (layers.count.w < 0.0) {
+        // The layer sampler repeats. Clamp authored taps inside both dimensions
+        // of the coarser trilinear level so an edge cannot read the opposite side.
+        let clamp_level = min(u32(ceil(lod)), textureNumLevels(splat_weights) - 1u);
+        clamp_texel = vec2<f32>(1.0) / vec2<f32>(textureDimensions(splat_weights, clamp_level));
+    }
+    let lo = 0.5 * clamp_texel;
+    let hi = vec2<f32>(1.0) - lo;
+    let uv = clamp(map_uv, lo, hi);
     var p0 = vec4<f32>(0.0);
     var p1 = vec4<f32>(0.0);
     if (k > 0.0) {
@@ -885,8 +897,6 @@ fn splat_packs(xz: vec2<f32>, footprint_m: f32) -> SplatPacks {
         let x = uv * dims - vec2<f32>(0.5);
         let base = floor(x) + vec2<f32>(0.5);
         let ax = far_splat_axis(x - floor(x), k);
-        let lo = vec2<f32>(0.5 * t);
-        let hi = vec2<f32>(1.0 - 0.5 * t);
         let uv00 = clamp((base + ax.h0) / dims, lo, hi);
         let uv11 = clamp((base + ax.h1) / dims, lo, hi);
         let uv10 = vec2<f32>(uv11.x, uv00.y);
@@ -907,10 +917,22 @@ fn splat_packs(xz: vec2<f32>, footprint_m: f32) -> SplatPacks {
         p0 = textureSampleLevel(splat_weights, material_samp, uv, 0, lod);
         p1 = textureSampleLevel(splat_weights, material_samp, uv, 1, lod);
     }
-    if (dot(p0, vec4<f32>(1.0)) + dot(p1, vec4<f32>(1.0)) < 1e-3) {
+    if (layers.count.w > 0.0 && dot(p0, vec4<f32>(1.0)) + dot(p1, vec4<f32>(1.0)) < 1e-3) {
         return SplatPacks(vec4<f32>(1.0), vec4<f32>(1.0));
     }
     return SplatPacks(p0, p1);
+}
+
+// Authored coverage over normalized procedural weights (ADR-11347).
+// This differs from the cooked pack path, which multiplies slope/altitude bands.
+fn compose_painted_weights(a: vec4<f32>, b: vec4<f32>, pa: vec4<f32>, pb: vec4<f32>) -> SplatPacks {
+    let total = dot(pa, vec4<f32>(1.0)) + dot(pb, vec4<f32>(1.0));
+    if (total <= 0.0) {
+        return SplatPacks(a, b);
+    }
+    let coverage = min(total, 1.0);
+    return SplatPacks(a * (1.0 - coverage) + pa * (coverage / total),
+                      b * (1.0 - coverage) + pb * (coverage / total));
 }
 
 // Far-field splat reconstruction (ADR-1456; CPU mirror `regia_terrain::far_splat`). Bilinear
@@ -3844,7 +3866,7 @@ fn surface_layers(in_world: vec3<f32>, footprint: f32, dist: f32, geo_mip: f32, 
         let slot = layers.slots[i];
         let ws = slope_band(slope, slot.slope_alt.x, slot.slope_alt.y, slot.params.y);
         let wl = altitude_band(altitude, slot.slope_alt.z, slot.slope_alt.w, slot.params.y);
-        let wi = max(ws * wl, 0.0) * pick_weight(splat_a, splat_b, i);
+        let wi = max(ws * wl, 0.0) * select(pick_weight(splat_a, splat_b, i), 1.0, layers.count.w < 0.0);
         max_hb = max(max_hb, clamp(slot.params2.y, 0.0, 1.0));
         if (i < 4) {
             wa = with_lane(wa, i, wi);
@@ -3865,6 +3887,11 @@ fn surface_layers(in_world: vec3<f32>, footprint: f32, dist: f32, geo_mip: f32, 
     wa = wa / total_w;
     wb = wb / total_w;
     total_w = 1.0;
+    if (layers.count.w < 0.0) {
+        let composed = compose_painted_weights(wa, wb, splat_a, splat_b);
+        wa = composed.a;
+        wb = composed.b;
+    }
     // A layer's height-blend key is its weight + hb·(h − ½) with h in 0..1, so a layer whose
     // highest possible key is under every other covering layer's lowest key by the blend
     // depth ends at weight 0 whatever its height: its height taps are skipped (exact; the
@@ -5388,6 +5415,7 @@ fn shade(in: VOut, shadow: f32, ssao: f32, ground_sun: f32, cached: Surf, use_ca
     var macro_ao = 1.0;
     var sparkle = 0.0;
     var footprint_px = 1.0;
+    var weather_footprint_px = 1.0;
     // Near-field detail outputs: micro self-shadow toward the sun, frost (glint density).
     var micro_shadow = 1.0;
     var frost = 0.0;
@@ -5405,6 +5433,7 @@ fn shade(in: VOut, shadow: f32, ssao: f32, ground_sun: f32, cached: Surf, use_ca
         // distance (vertical streaks on far walls).
         let footprint = pixel_footprint(in_world);
         footprint_px = footprint;
+        weather_footprint_px = footprint;
         // Under the cascade's full shadow the relief march is moot (`relief_sun_hidden`).
         relief_sun_hidden = shadow <= 0.0 && frame.ambient_debug.a < 0.5;
         // Debug 98: the surface-cost probe. A flat grey surface in place of
@@ -5451,19 +5480,47 @@ fn shade(in: VOut, shadow: f32, ssao: f32, ground_sun: f32, cached: Surf, use_ca
         // @ground-look-end
     } else {
         // =====================================================================
-        // Legacy path (M13 look, unchanged)
+        // Band-color path (M13 look; authored coverage before shading)
         // =====================================================================
         // Splat weights: slope/altitude bands, mottled by per-layer noise (height-blend look).
         // The mottle factor stays strictly positive so weights blend smoothly; the normalised
         // albedo is always a convex blend of the layer albedos.
         var total_w = 0.0;
         var trip_w = 0.0;
+        var weights_a = vec4<f32>(0.0);
+        var weights_b = vec4<f32>(0.0);
         for (var i = 0; i < count; i++) {
             let slot = layers.slots[i];
             let ws = band(slope, slot.slope_alt.x, slot.slope_alt.y, slot.params.y);
             let wa = band(altitude, slot.slope_alt.z, slot.slope_alt.w, slot.params.y);
             let mottle = fbm(in_world.xz * 0.35 + vec2<f32>(f32(i) * 17.13, f32(i) * -9.71));
             let w = max(ws * wa, 0.0) * (0.55 + 0.9 * mottle);
+            if (i < 4) {
+                weights_a = with_lane(weights_a, i, w);
+            } else {
+                weights_b = with_lane(weights_b, i - 4, w);
+            }
+            total_w += w;
+        }
+        if (layers.count.w < 0.0) {
+            weather_footprint_px = pixel_footprint(in_world);
+            let packs = splat_packs(in_world.xz, weather_footprint_px);
+            let painted_total = dot(packs.a, vec4<f32>(1.0)) + dot(packs.b, vec4<f32>(1.0));
+            if (painted_total > 0.0) {
+                if (total_w <= 1e-5) {
+                    weights_a = vec4<f32>(1.0, 0.0, 0.0, 0.0);
+                    weights_b = vec4<f32>(0.0);
+                    total_w = 1.0;
+                }
+                let composed = compose_painted_weights(weights_a / total_w, weights_b / total_w, packs.a, packs.b);
+                weights_a = composed.a;
+                weights_b = composed.b;
+            }
+        }
+        total_w = 0.0;
+        for (var i = 0; i < count; i++) {
+            let slot = layers.slots[i];
+            let w = pick_weight(weights_a, weights_b, i);
             albedo += slot.albedo_roughness.rgb * w;
             roughness += slot.albedo_roughness.a * w;
             trip_w += w * clamp(slot.params.z, 0.0, 1.0);
@@ -5544,7 +5601,7 @@ fn shade(in: VOut, shadow: f32, ssao: f32, ground_sun: f32, cached: Surf, use_ca
     // The surface weather (spec 99 § 6.4), after the surface stage and before lighting. The
     // ground look's static snow and wet mud are already in `colour`: this goes over them.
     if (material.weather.x + material.weather.y + material.weather.z > 0.0) {
-        let response = terrain_weather_response(in_world, slope, roughness, footprint_px, material.params0.x >= 0.5);
+        let response = terrain_weather_response(in_world, slope, roughness, weather_footprint_px, material.params0.x >= 0.5);
         var hollow = 0.0;
         if (material.weather.y > 0.0 && n_geo.y > 0.97 && response.w > 0.5) {
             hollow = terrain_weather_hollow(in_world.xz);
@@ -6402,6 +6459,35 @@ fn terrain_weather_response(world: vec3<f32>, slope: f32, roughness: f32, footpr
         pack_a = packs.a;
         pack_b = packs.b;
     }
+    var authored_a = vec4<f32>(0.0);
+    var authored_b = vec4<f32>(0.0);
+    if (layers.count.w < 0.0) {
+        var procedural_total = 0.0;
+        for (var i = 0; i < count; i++) {
+            let slot = layers.slots[i];
+            var w = max(band(slope, slot.slope_alt.x, slot.slope_alt.y, slot.params.y)
+                * band(world.y, slot.slope_alt.z, slot.slope_alt.w, slot.params.y), 0.0);
+            if (photoreal) {
+                w = max(slope_band(slope, slot.slope_alt.x, slot.slope_alt.y, slot.params.y)
+                    * altitude_band(world.y, slot.slope_alt.z, slot.slope_alt.w, slot.params.y), 0.0);
+            }
+            if (i < 4) {
+                authored_a = with_lane(authored_a, i, w);
+            } else {
+                authored_b = with_lane(authored_b, i - 4, w);
+            }
+            procedural_total += w;
+        }
+        if (procedural_total <= 1e-5) {
+            authored_a = vec4<f32>(1.0, 0.0, 0.0, 0.0);
+            authored_b = vec4<f32>(0.0);
+            procedural_total = 1.0;
+        }
+        let packs = splat_packs(world.xz, footprint);
+        let composed = compose_painted_weights(authored_a / procedural_total, authored_b / procedural_total, packs.a, packs.b);
+        authored_a = composed.a;
+        authored_b = composed.b;
+    }
     var total = 0.0;
     // Σ w over the layers that name a porosity, Σ w · that porosity, Σ w · (1 − snow scale).
     var named = 0.0;
@@ -6418,6 +6504,9 @@ fn terrain_weather_response(world: vec3<f32>, slope: f32, roughness: f32, footpr
             let ws = band(slope, slot.slope_alt.x, slot.slope_alt.y, slot.params.y);
             let wa = band(world.y, slot.slope_alt.z, slot.slope_alt.w, slot.params.y);
             w = max(ws * wa, 0.0);
+        }
+        if (layers.count.w < 0.0) {
+            w = pick_weight(authored_a, authored_b, i);
         }
         var has = select(0.0, 1.0, slot.params3.y > 0.5);
         var porosity_i = clamp(slot.params3.y - 1.0, 0.0, 1.0);

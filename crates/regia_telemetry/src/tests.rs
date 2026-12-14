@@ -2185,11 +2185,7 @@ fn stale_render_reasons_and_runner_waits_reach_live_and_summary() {
         }),
         ..Default::default()
     };
-    let runner = regia_app::RunnerState {
-        stalled: true,
-        throttle_ms: 100.0,
-        ..Default::default()
-    };
+    let runner = regia_app::RunnerState::new(false, false, true, false, 100.0);
     let cap = with_capture(|| {
         frame_step(&mut t, Some(first), None, None, 4.21853, FrameInputs::default());
         for tick in 2..=9 {
@@ -2857,25 +2853,41 @@ fn window_moves_come_from_the_running_count() {
 
 #[test]
 fn gpu_timestamp_absence_names_the_missing_capability() {
+    use regia_render::GpuTimestampMode as Mode;
     let query = wgpu::Features::TIMESTAMP_QUERY;
+    let timed = Mode::PassBoundaries;
     assert_eq!(
-        gpu_timing_unavailable(true, false, query, query),
+        gpu_timing_unavailable(true, false, query, query, timed),
         Some("no_renderer")
     );
     assert_eq!(
-        gpu_timing_unavailable(false, true, query, query),
+        gpu_timing_unavailable(false, true, query, query, timed),
         Some("timing_disabled")
     );
     assert_eq!(
-        gpu_timing_unavailable(true, true, wgpu::Features::empty(), wgpu::Features::empty()),
+        gpu_timing_unavailable(
+            true,
+            true,
+            wgpu::Features::empty(),
+            wgpu::Features::empty(),
+            Mode::None
+        ),
         Some("timestamp_query_unsupported")
     );
     assert_eq!(
-        gpu_timing_unavailable(true, true, query, wgpu::Features::empty()),
+        gpu_timing_unavailable(true, true, query, wgpu::Features::empty(), Mode::None),
         Some("timestamp_query_not_enabled")
     );
     // Encoder timestamps are optional: pass-boundary timestamps still time the frame.
-    assert_eq!(gpu_timing_unavailable(true, true, query, query), None);
+    assert_eq!(gpu_timing_unavailable(true, true, query, query, timed), None);
+    // The feature without a timer mode (Metal on Apple GPUs, ADR-10943) cannot be turned on,
+    // requested or not.
+    for requested in [true, false] {
+        assert_eq!(
+            gpu_timing_unavailable(requested, true, query, query, Mode::None),
+            Some("timestamp_query_unsupported")
+        );
+    }
 }
 
 #[test]
@@ -3037,4 +3049,26 @@ fn gpu_absence_held_live_uses_resolution_instead_of_scene_freshness() {
             }
         }
     });
+}
+
+#[test]
+fn water_pass_appears_in_telemetry_gpu_pass_ms() {
+    let idx = PASS_NAMES
+        .iter()
+        .position(|&name| name == "water")
+        .expect("water pass name in PASS_NAMES");
+    let timings = GpuTimings {
+        water_ms: 0.75,
+        post_ms: 1.5,
+        scene_ms: 4.0,
+        frame_ms: 5.5,
+        ..GpuTimings::default()
+    };
+    let values = pass_values(&timings);
+    assert_eq!(values[idx], 0.75);
+    let top = top_gpu_passes(&values);
+    assert!(
+        top.iter().any(|entry| entry["pass"] == "water"),
+        "top_gpu_passes should include water: {top:?}"
+    );
 }

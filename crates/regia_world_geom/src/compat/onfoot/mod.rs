@@ -1,16 +1,4 @@
 // SPDX-License-Identifier: MPL-2.0
-// Portions copied from Direct Order 27 (ir-sim/src/pilot_collide.rs, commit e6c84ba6d, tag regia-absorb-2), ADR-8012.
-// Lines 1-930, mark: adapt (Stage A: unchanged); tests 931-1347 (asserts unchanged). `pilot_floor_y` is
-// ir-sim/src/state.rs 14246-14305 at the same tag (as-is over the seams).
-// Edits: module paths, doc comments (DO27 file, plan, faction and engine names dropped, missing docs added); the
-// spec 121 § 4.2 seams: `OnFootParams` for the source's human-scale constants, `OnFootSolids` for its building
-// table, scrap, training-stage blockers and rocks (`building_key` takes an opaque `variant`, `door_local` takes the
-// host's socket, `scrap_blocker` is the host's); `regia_detsim::math`; float min/max/clamp through
-// `regia_detsim::float::det_*` (ADR-8166); `PILOT_STEP_M` is `compat::state`'s; the span-cap report
-// (`PilotCell::add_wall` returns the cap hit, `PilotGrid::span_cap_hits`, plan row W-03 acceptance 1);
-// `add_wall_capped` / `stamp_wall_capped` and `PilotGrid::wall_span_cap` (plan row W-05, ADR-8432: the
-// shipped cap stays `MAX_WALL_SPANS`; a test may set 1). A dead `let _ = ground;` dropped; let-chains
-// for nested `if let` (clippy); one integer `max` on its own line (det-scan float hint).
 
 //! On-foot collision for a walker capsule (spec 121 § 4.1 row `compat::onfoot`).
 //!
@@ -30,10 +18,15 @@ use std::collections::BTreeMap;
 
 use regia_detsim::float::{det_clamp, det_max, det_min};
 use regia_detsim::math;
+use regia_phys_core::query::floor::{
+    FloorHitId, FloorKind, FloorQuery, FloorRule, FloorSample as PhysFloorSample, GroundRule,
+};
 
+use crate::compat::ground::CompatFloorQuery;
+use crate::compat::mesh::TunnelCollisionMesh;
 use crate::compat::sampler::TerrainSampler;
 pub use crate::compat::state::PILOT_STEP_M;
-use crate::compat::state::floor_with_skylight_prop;
+use crate::compat::state::{BODY_REACH_M, HullSizeErrorKind, floor_with_skylight_prop};
 
 /// The host's human-scale sizes the on-foot rules read (spec 121 § 4.2 seam for the source's
 /// human-scale constants). There is no default: the host passes its values.
@@ -795,6 +788,138 @@ pub fn local_to_world(local_x: f32, local_z: f32, center: [f32; 3], yaw: f32) ->
     ]
 }
 
+/// The box and capsule [`push_out_of_hull_box`] reads, checked when a hull's shape is loaded instead
+/// of per tick: every argument finite, `half` non-negative, `radius` finite and positive (the
+/// contract of [`push_out_of_hull_box`]). `Err` names the first kind the box breaks, in the order
+/// of [`HullSizeErrorKind::ALL`].
+pub fn validate_hull_box(
+    center: [f32; 3],
+    yaw: f32,
+    half: [f32; 2],
+    radius: f32,
+) -> Result<(), HullSizeErrorKind> {
+    if !center.iter().all(|v| v.is_finite())
+        || !yaw.is_finite()
+        || !half.iter().all(|h| h.is_finite())
+        || !radius.is_finite()
+    {
+        return Err(HullSizeErrorKind::NotFinite);
+    }
+    if radius <= 0.0 {
+        return Err(HullSizeErrorKind::RadiusNotPositive);
+    }
+    if half[0] < 0.0 || half[1] < 0.0 {
+        return Err(HullSizeErrorKind::NegativeSize);
+    }
+    Ok(())
+}
+
+/// Push a walker's feet out of an upright box in a hull's own frame: `half[0]` is the half width
+/// across, `half[1]` the half length nose to tail, `+Z` local forward ([`world_to_local`]). A capsule
+/// of `radius` that overlaps the box stops [`PILOT_SKIN_M`] past `radius` off the nearest face or
+/// corner; feet inside the box leave through the nearest face (`+X` or `+Z` on a centre line). Feet
+/// already clear come back unchanged. For a hull much longer than wide, a disc around it would hold
+/// the walker far out past its flanks; the box keeps the stand-off at the hull's real sides.
+///
+/// The stand-off is the whole of the radius plus [`PILOT_SKIN_M`], however close the feet are to
+/// the box: the offset from the box's closest point is the push direction at its full length,
+/// never scaled down by a small distance. An offset too small to measure (its squared length
+/// underflows to 0) leaves through the nearest face, as feet inside the box do.
+///
+/// If the squared offset is nonzero and subnormal, it is measured after scaling by its largest
+/// absolute component (ADR-14466). In `f32`, compute `s = (dx * dx) + (dz * dz)`, rounding each
+/// product before the sum. For `0 < s < f32::MIN_POSITIVE`, first refuse if
+/// `(radius + PILOT_SKIN_M) / sqrt(s)` is non-finite; otherwise compute `m = max(abs(dx), abs(dz))`,
+/// followed by
+/// `ux = dx / m`, `uz = dz / m`, and `q = sqrt((ux * ux) + (uz * uz))`. Compare `m * q`
+/// with `radius`; a capsule already clear returns unchanged. Otherwise compute
+/// `scale = (radius + PILOT_SKIN_M) / q`, then add `ux * scale` and `uz * scale` separately to
+/// the closest point's components. Each arithmetic operation rounds to `f32`; the deterministic
+/// square root is [`regia_detsim::math::sqrt`]. Normal squared offsets keep the direct division.
+///
+/// Contract (ADR-14351): every argument finite, `half` non-negative, `radius` finite and positive
+/// ([`validate_hull_box`]). Anything else refuses the push, and so does a push whose arithmetic
+/// leaves the `f32` range: the feet come back as they are, a non-finite component of the feet
+/// replaced by the hull centre's, and by `0.0` when that is not finite either. The result is always
+/// finite.
+pub fn push_out_of_hull_box(
+    feet_xz: [f32; 2],
+    center: [f32; 3],
+    yaw: f32,
+    half: [f32; 2],
+    radius: f32,
+) -> [f32; 2] {
+    let refused = || {
+        let or = |v: f32, fallback: f32| if v.is_finite() { v } else { fallback };
+        [
+            or(feet_xz[0], or(center[0], 0.0)),
+            or(feet_xz[1], or(center[2], 0.0)),
+        ]
+    };
+    if !feet_xz[0].is_finite()
+        || !feet_xz[1].is_finite()
+        || validate_hull_box(center, yaw, half, radius).is_err()
+    {
+        return refused();
+    }
+    let local = world_to_local(feet_xz[0], feet_xz[1], center, yaw);
+    let clamped = [
+        det_clamp(local[0], -half[0], half[0]),
+        det_clamp(local[1], -half[1], half[1]),
+    ];
+    let (dx, dz) = (local[0] - clamped[0], local[1] - clamped[1]);
+    let reach = radius + PILOT_SKIN_M;
+    let dist_squared = dx * dx + dz * dz;
+    let dist = math::sqrt(dist_squared);
+    let out = if dist > 0.0 {
+        if dist_squared < f32::MIN_POSITIVE {
+            // Preserve the refusal when direct normalization leaves the f32 range.
+            if !(reach / dist).is_finite() {
+                return feet_xz;
+            }
+            // Scaling the largest component to one avoids a rounded subnormal squared length.
+            let max_offset = det_max(dx.abs(), dz.abs());
+            let unit_dx = dx / max_offset;
+            let unit_dz = dz / max_offset;
+            let unit_dist = math::sqrt(unit_dx * unit_dx + unit_dz * unit_dz);
+            if max_offset * unit_dist >= radius {
+                return feet_xz;
+            }
+            let scale = reach / unit_dist;
+            [clamped[0] + unit_dx * scale, clamped[1] + unit_dz * scale]
+        } else {
+            if dist >= radius {
+                return feet_xz;
+            }
+            // The offset is the push direction, taken to the whole stand-off.
+            let scale = reach / dist;
+            [clamped[0] + dx * scale, clamped[1] + dz * scale]
+        }
+    } else {
+        // Feet inside the box, or an offset whose squared length underflowed to 0: out through
+        // the nearest face.
+        let to_x = half[0] - local[0].abs();
+        let to_z = half[1] - local[1].abs();
+        if to_x <= to_z {
+            [
+                (half[0] + reach).copysign(if local[0] == 0.0 { 1.0 } else { local[0] }),
+                local[1],
+            ]
+        } else {
+            [
+                local[0],
+                (half[1] + reach).copysign(if local[1] == 0.0 { 1.0 } else { local[1] }),
+            ]
+        }
+    };
+    let world = local_to_world(out[0], out[1], center, yaw);
+    if world[0].is_finite() && world[1].is_finite() {
+        world
+    } else {
+        feet_xz
+    }
+}
+
 /// Personnel door in building-local metres: the host's door socket for the art (`socket`), or the
 /// fallback notch on `-Z` at the building's rim ([`OnFootParams::building_radius_m`]) when the art
 /// has none. The host keeps its socket table (spec 121 § 4.2 seam).
@@ -1051,9 +1176,256 @@ pub fn resolve_feet(
     [x, y, z]
 }
 
+/// [`FloorQuery`] combining a base ground floor (`base_override` or [`CompatFloorQuery`]) with
+/// on-foot set-piece grids, skylight rubble prop, building grids, and loose/fixed support boxes
+/// ([`OnFootSolids`]).
+///
+/// Evaluates the exact same support order as [`pilot_floor_y`] so Stage A on-foot goldens stay
+/// bit-identical while answering through the unified `regia_phys_core` [`FloorQuery`] contract.
+pub struct OnFootFloorQuery<'a> {
+    /// On-foot solids (set-piece grid, buildings, loose and fixed boxes).
+    pub solids: &'a dyn OnFootSolids,
+    /// Optional terrain heightfield sampler (used for skylight rubble prop and raw ground).
+    pub terrain: Option<&'a TerrainSampler>,
+    /// Optional armed tunnel collision mesh (used when `base_override` is `None`).
+    pub mesh: Option<&'a TunnelCollisionMesh>,
+    /// Caller-supplied on-foot capsule parameters.
+    pub params: &'a OnFootParams,
+    /// Optional precomputed base floor elevation (when the caller already sampled base ground).
+    pub base_override: Option<f32>,
+}
+
+impl<'a> OnFootFloorQuery<'a> {
+    /// Construct an on-foot [`FloorQuery`] backed by `terrain`, optional `mesh`, `solids`, and
+    /// `params`.
+    #[inline]
+    #[must_use]
+    pub fn new(
+        solids: &'a dyn OnFootSolids,
+        terrain: Option<&'a TerrainSampler>,
+        mesh: Option<&'a TunnelCollisionMesh>,
+        params: &'a OnFootParams,
+    ) -> Self {
+        Self {
+            solids,
+            terrain,
+            mesh,
+            params,
+            base_override: None,
+        }
+    }
+
+    /// Construct an on-foot [`FloorQuery`] over an explicit precomputed `base` floor height.
+    #[inline]
+    #[must_use]
+    pub fn with_base(
+        solids: &'a dyn OnFootSolids,
+        terrain: Option<&'a TerrainSampler>,
+        params: &'a OnFootParams,
+        base: f32,
+    ) -> Self {
+        Self {
+            solids,
+            terrain,
+            mesh: None,
+            params,
+            base_override: Some(base),
+        }
+    }
+
+    #[inline]
+    fn compat(&self) -> CompatFloorQuery<'a> {
+        CompatFloorQuery::new(self.terrain, self.mesh)
+    }
+
+    fn eval_with_base(&self, x: f32, z: f32, feet_y: f32, base: PhysFloorSample) -> PhysFloorSample {
+        let radius = self.params.capsule_radius_m;
+        let grids = self.solids.pilot_solids();
+        let mut support = grids.world_floor_y(self.params, x, z, feet_y, base.y);
+        let accept = |support: &mut f32, top: f32| accept_support(support, top, feet_y);
+        // The drawn rubble under a skylight is a prop for a walker (not part of hull support).
+        support = floor_with_skylight_prop(self.terrain, x, z, feet_y, support);
+        self.solids.for_each_building(&mut |key, center, yaw| {
+            let Some(grid) = grids.buildings.get(key) else {
+                return;
+            };
+            let local = world_to_local(x, z, center, yaw);
+            if let Some(top) = grid.support(local[0], local[1], feet_y - center[1], radius) {
+                accept(&mut support, top + center[1]);
+            }
+        });
+        self.solids.for_each_loose_blocker(&mut |box_| {
+            if box_.force_block {
+                return;
+            }
+            if x < box_.min[0] - radius
+                || x > box_.max[0] + radius
+                || z < box_.min[2] - radius
+                || z > box_.max[2] + radius
+            {
+                return;
+            }
+            accept(&mut support, box_.max[1]);
+        });
+        self.solids.for_each_fixed_blocker(&mut |box_| {
+            if x < box_.min[0] - radius
+                || x > box_.max[0] + radius
+                || z < box_.min[2] - radius
+                || z > box_.max[2] + radius
+            {
+                return;
+            }
+            accept(&mut support, box_.max[1]);
+        });
+        if support.to_bits() != base.y.to_bits() {
+            PhysFloorSample {
+                y: support,
+                normal: [0.0, 1.0, 0.0],
+                kind: FloorKind::Support,
+                layer: base.layer,
+                hit_id: FloorHitId::Support(0),
+                rule: FloorRule::SupportShape,
+            }
+        } else {
+            base
+        }
+    }
+}
+
+impl FloorQuery for OnFootFloorQuery<'_> {
+    fn floor_under(&self, xz: [f32; 2], y: f32) -> Option<PhysFloorSample> {
+        let base = match self.base_override {
+            Some(base_y) => PhysFloorSample {
+                y: base_y,
+                normal: [0.0, 1.0, 0.0],
+                kind: FloorKind::Terrain,
+                layer: 0,
+                hit_id: FloorHitId::Terrain,
+                rule: FloorRule::TerrainInReach,
+            },
+            None => self.compat().floor_under(xz, y + BODY_REACH_M)?,
+        };
+        Some(self.eval_with_base(xz[0], xz[1], y, base))
+    }
+
+    fn raw_ground(&self, xz: [f32; 2]) -> Option<PhysFloorSample> {
+        match self.base_override {
+            Some(base_y) if self.terrain.is_none() => Some(PhysFloorSample {
+                y: base_y,
+                normal: [0.0, 1.0, 0.0],
+                kind: FloorKind::Terrain,
+                layer: 0,
+                hit_id: FloorHitId::Terrain,
+                rule: FloorRule::RawGrid,
+            }),
+            _ => self.compat().raw_ground(xz),
+        }
+    }
+
+    fn nearest_floor(&self, xz: [f32; 2], y: f32) -> Option<PhysFloorSample> {
+        let base = self.compat().nearest_floor(xz, y)?;
+        let onfoot = self.floor_under(xz, y)?;
+        if (onfoot.y - y).abs() < (base.y - y).abs() {
+            Some(PhysFloorSample {
+                rule: FloorRule::NearestBand,
+                ..onfoot
+            })
+        } else {
+            Some(base)
+        }
+    }
+
+    fn rest_floor(&self, xz: [f32; 2], y: f32, hull_clearance: f32) -> Option<PhysFloorSample> {
+        self.compat().rest_floor(xz, y, hull_clearance)
+    }
+
+    fn ceiling_over(&self, xz: [f32; 2], y: f32) -> Option<f32> {
+        self.compat().ceiling_over(xz, y)
+    }
+
+    fn layer_of_point(&self, pos: [f32; 3]) -> u32 {
+        self.compat().layer_of_point(pos)
+    }
+}
+
+/// [`FloorQuery`] adapter for queries that expect the walker's waist height rather than its feet.
+///
+/// [`FloorQuery::floor_under`] (and so [`FloorQuery::floor_with_rule`] under
+/// [`GroundRule::Layered`]) asks `inner` at `y + BODY_REACH_M`; every other method forwards its
+/// arguments unchanged. Wrap a waist-convention query such as [`CompatFloorQuery`] in this before
+/// handing it to [`resolve_feet_on_floor`], which always passes the feet height. Feet-convention
+/// queries such as [`OnFootFloorQuery`] apply their own reach offset and must not be wrapped.
+#[derive(Clone, Copy)]
+pub struct WaistReachFloorQuery<'a>(pub &'a dyn FloorQuery);
+
+impl FloorQuery for WaistReachFloorQuery<'_> {
+    #[inline]
+    fn floor_under(&self, xz: [f32; 2], y: f32) -> Option<PhysFloorSample> {
+        self.0.floor_under(xz, y + BODY_REACH_M)
+    }
+
+    #[inline]
+    fn raw_ground(&self, xz: [f32; 2]) -> Option<PhysFloorSample> {
+        self.0.raw_ground(xz)
+    }
+
+    #[inline]
+    fn nearest_floor(&self, xz: [f32; 2], y: f32) -> Option<PhysFloorSample> {
+        self.0.nearest_floor(xz, y)
+    }
+
+    #[inline]
+    fn rest_floor(&self, xz: [f32; 2], y: f32, hull_clearance: f32) -> Option<PhysFloorSample> {
+        self.0.rest_floor(xz, y, hull_clearance)
+    }
+
+    #[inline]
+    fn ceiling_over(&self, xz: [f32; 2], y: f32) -> Option<f32> {
+        self.0.ceiling_over(xz, y)
+    }
+
+    #[inline]
+    fn layer_of_point(&self, pos: [f32; 3]) -> u32 {
+        self.0.layer_of_point(pos)
+    }
+}
+
+/// [`resolve_feet`] driven directly by any unified [`FloorQuery`] and [`GroundRule`].
+///
+/// The query is asked at the feet height `feet[1]` from before the move, the same height
+/// [`resolve_feet`] uses for its own step and drop limits, so a support's eligibility band is
+/// identical on both paths. A query whose convention is the waist height goes through
+/// [`WaistReachFloorQuery`]. A `None` answer holds the feet at their previous height.
+pub fn resolve_feet_on_floor(
+    params: &OnFootParams,
+    feet: [f32; 3],
+    delta_xz: [f32; 2],
+    floor: (&dyn FloorQuery, GroundRule),
+    grid: &PilotGrid,
+    boxes: &[Blocker],
+    stick: bool,
+) -> [f32; 3] {
+    let prev_y = feet[1];
+    let (query, rule) = floor;
+    resolve_feet(
+        params,
+        feet,
+        delta_xz,
+        |x, z| {
+            query
+                .floor_with_rule([x, z], prev_y, rule)
+                .map_or(prev_y, |s| s.y)
+        },
+        grid,
+        boxes,
+        stick,
+    )
+}
+
 /// Floor a walker should stand on: the heightfield (`base`), or a set-piece deck, the skylight
 /// rubble prop ([`floor_with_skylight_prop`]), a building floor, or a loose or fixed box top within
-/// one step of `feet_y` (the source's `pilot_floor_y`, over the [`OnFootSolids`] seam).
+/// one step of `feet_y`. Routed through [`OnFootFloorQuery`] ([`FloorQuery::floor_under`]) with
+/// every bit unchanged.
 pub fn pilot_floor_y(
     solids: &dyn OnFootSolids,
     terrain: Option<&TerrainSampler>,
@@ -1063,45 +1435,9 @@ pub fn pilot_floor_y(
     feet_y: f32,
     base: f32,
 ) -> f32 {
-    let radius = params.capsule_radius_m;
-    let grids = solids.pilot_solids();
-    let mut support = grids.world_floor_y(params, x, z, feet_y, base);
-    let accept = |support: &mut f32, top: f32| accept_support(support, top, feet_y);
-    // The drawn rubble under a skylight is a prop for a walker (T3: it is not in the surface query).
-    support = floor_with_skylight_prop(terrain, x, z, feet_y, support);
-    solids.for_each_building(&mut |key, center, yaw| {
-        let Some(grid) = grids.buildings.get(key) else {
-            return;
-        };
-        let local = world_to_local(x, z, center, yaw);
-        if let Some(top) = grid.support(local[0], local[1], feet_y - center[1], radius) {
-            accept(&mut support, top + center[1]);
-        }
-    });
-    solids.for_each_loose_blocker(&mut |box_| {
-        if box_.force_block {
-            return;
-        }
-        if x < box_.min[0] - radius
-            || x > box_.max[0] + radius
-            || z < box_.min[2] - radius
-            || z > box_.max[2] + radius
-        {
-            return;
-        }
-        accept(&mut support, box_.max[1]);
-    });
-    solids.for_each_fixed_blocker(&mut |box_| {
-        if x < box_.min[0] - radius
-            || x > box_.max[0] + radius
-            || z < box_.min[2] - radius
-            || z > box_.max[2] + radius
-        {
-            return;
-        }
-        accept(&mut support, box_.max[1]);
-    });
-    support
+    OnFootFloorQuery::with_base(solids, terrain, params, base)
+        .floor_under([x, z], feet_y)
+        .map_or(base, |s| s.y)
 }
 
 #[cfg(test)]

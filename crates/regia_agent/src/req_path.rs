@@ -279,7 +279,7 @@ pub fn read_file_capped(file: &Path, max: u64) -> std::io::Result<Vec<u8>> {
 /// # Errors
 ///
 /// An I/O error from the unlink (other than not found), the exclusive create or the write.
-pub(crate) fn write_new_temp(tmp: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub fn write_new_temp(tmp: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write as _;
     match std::fs::remove_file(tmp) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
@@ -289,7 +289,12 @@ pub(crate) fn write_new_temp(tmp: &Path, bytes: &[u8]) -> std::io::Result<()> {
         .write(true)
         .create_new(true)
         .open(tmp)?;
-    file.write_all(bytes)
+    if let Err(error) = file.write_all(bytes) {
+        drop(file);
+        let _ = std::fs::remove_file(tmp);
+        return Err(error);
+    }
+    Ok(())
 }
 
 #[cfg(test)]

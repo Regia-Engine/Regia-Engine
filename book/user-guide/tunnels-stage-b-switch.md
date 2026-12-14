@@ -38,9 +38,11 @@ turnaround from Regia.
   `compat` never reads `cfg(feature = "stage_b")` and `det-scan` refuses one there. Until DO27 makes the bump it keeps
   matching Stage A bit for bit, with no checksum change.
 - **`QUERY_BITS_VERSION` is 8** on this line. None of the W-11 speed work moved a query answer (each change pins its
-  fast path equal to the per-call form). `MATH_BITS_VERSION` is 1: the `atan2` canonicalization (plan section B)
-  already moved it — DO27 sends 1 today and re-records the pins that call `math::atan2` once; if it moves again
-  before DO27's bump, DO27 sends the new value. It does not change the tunnel query, which reads no trigonometry.
+  fast path equal to the per-call form). `MATH_BITS_VERSION` is 2: the `atan2` canonicalization (plan section B)
+  moved it to 1, and `math::sqrt`'s canonical NaN for the square root of a negative number or of a NaN input
+  (ADR-11128) moved it to 2 — DO27 sends 2 today and re-records the pins that call `math::atan2` once (no hash
+  moved for `sqrt`); if it moves again before DO27's bump, DO27 sends the new value. It does not change the tunnel
+  query, which reads no trigonometry.
 
 ## What DO27 re-cooks
 

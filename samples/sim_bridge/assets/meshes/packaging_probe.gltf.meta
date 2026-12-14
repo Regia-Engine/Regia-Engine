@@ -14,6 +14,11 @@
             type_path: "regia_asset::CookedModel",
         ),
         (
+            path: "prefab/model",
+            id: "6e1179ac-6ab4-7093-714b-3b648881020b",
+            type_path: "regia_asset::ModelPrefab",
+        ),
+        (
             path: "prefab/sockets",
             id: "b5a2d35a-c317-f393-a948-b43dd4521a86",
             type_path: "regia_asset::PrefabSocketSet",

@@ -166,3 +166,13 @@ fields with `editor.set_property`, like any other component.
   off the path tracer in energy and 11 % in the highlight (the representative point: 49 % and 50 %), against 3.1 % and
   1.4 % for the CPU mirror of the same scene. The dielectric floors match the tracer within 3 %. The glossy frame test
   is ignored until the gap is found (`an_ltc_sphere_on_glossy_metal_matches_the_traced_sphere`).
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+render.area_light_fallback
+render.sized_light_ltc
+```

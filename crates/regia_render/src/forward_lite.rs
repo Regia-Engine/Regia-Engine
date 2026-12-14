@@ -159,6 +159,33 @@ pub fn set_recorded_env(env: Option<ForwardLite>) -> Option<ForwardLite> {
     previous
 }
 
+/// Whether the adapter `note_adapter` last recorded takes the lite forward path.
+#[must_use]
+pub fn recorded_adapter_takes_lite() -> bool {
+    ADAPTER.load(Ordering::Relaxed) & 1 != 0
+}
+
+fn swap_adapter_bit(slot: &AtomicU8, takes_lite: bool) -> bool {
+    let mut prev = slot.load(Ordering::Relaxed);
+    loop {
+        let next = (prev & !1) | u8::from(takes_lite);
+        match slot.compare_exchange_weak(prev, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return prev & 1 != 0,
+            Err(actual) => prev = actual,
+        }
+    }
+}
+
+/// Replaces whether the process's adapter takes the lite forward path and returns the previous
+/// value.
+///
+/// The recorded environment override is left as it is. A test simulates a tile GPU without a
+/// device; a real device records the adapter in `note_adapter`. The value is process-global.
+#[must_use]
+pub fn set_recorded_adapter(takes_lite: bool) -> bool {
+    swap_adapter_bit(&ADAPTER, takes_lite)
+}
+
 /// Parses a [`FORWARD_LITE_ENV`] value: a tier name, or `None` for `auto`, empty and garbage.
 #[must_use]
 pub fn parse_env(value: Option<&str>) -> Option<ForwardLite> {
@@ -184,6 +211,40 @@ pub fn frame_tier(asked: ForwardLite, renderer: Option<ForwardLite>) -> ForwardL
 /// the precipitation's extinction. Composed only for a frame that is wet, snowy or has an
 /// extinction, so a dry frame draws with the pipelines it always had (ADR-2032).
 pub const LITE_SURFACE_WEATHER_DEF: &str = "LITE_SURFACE_WEATHER";
+
+/// The lite shader's shadow debug views 11-15 (`lite_shadow_view_color`, ADR-12168). Composed
+/// only for a frame that draws one of them ([`lite_shadow_views`]), so the Lit pipelines never
+/// contain that code: an Adreno compiler that cannot take it then fails only the debug view.
+pub(crate) const LITE_SHADOW_VIEWS_DEF: &str = "LITE_SHADOW_VIEWS";
+
+/// Whether a frame whose forward view code is `view_code` (`view_mode.x` of the frame uniform,
+/// `crate::lights_views::shading_view_code`) draws one of the shadow views and so composes
+/// [`LITE_SHADOW_VIEWS_DEF`].
+#[must_use]
+pub(crate) fn lite_shadow_views(view_code: f32) -> bool {
+    (10.5..15.5).contains(&view_code)
+}
+
+/// The lite shader's extra directional light shadow lookup (`lite_extra_dir_shadow`, ADR-12692):
+/// each extra light's atlas cascades (ADR-10214) read with one hardware compare tap. Mobile High
+/// only (the Low tier binds no atlas). Composed only where [`lite_extra_dir_shadows`] says so,
+/// which no shipped tier does.
+pub(crate) const LITE_EXTRA_DIR_SHADOW_DEF: &str = "LITE_EXTRA_DIR_SHADOW";
+
+/// Whether the lite frame path may compose [`LITE_EXTRA_DIR_SHADOW_DEF`] at all. Off: every
+/// Mobile preset's `extra_directional_shadows` cap is 0, and turning the lookup on waits for a
+/// Mobile cap, its atlas budget and a device measurement (ADR-12692).
+pub(crate) const LITE_EXTRA_DIR_SHADOW_LOOKUP: bool = false;
+
+/// Whether a lite frame composes [`LITE_EXTRA_DIR_SHADOW_DEF`]: `lookup` (the frame path passes
+/// [`LITE_EXTRA_DIR_SHADOW_LOOKUP`]) is on, the tier is [`ForwardLite::High`] (the one lite tier
+/// with the atlas bound) and the frame shadows at least one extra directional light (`cap`,
+/// `FrameQuality::extra_directional_shadows`). Otherwise the extra lights stay unshadowed, as the
+/// shader always drew them.
+#[must_use]
+pub(crate) fn lite_extra_dir_shadows(lookup: bool, tier: ForwardLite, cap: u32) -> bool {
+    lookup && tier == ForwardLite::High && cap > 0
+}
 
 /// The defines of one lite composition: the tier, `alpha_test` (a `discard` for masks and LOD
 /// cross-fades; opaque draws go without, which keeps a tile GPU's hidden-surface removal),
@@ -358,6 +419,23 @@ mod tests {
     }
 
     #[test]
+    fn set_recorded_adapter_updates_only_the_adapter_bit() {
+        let slot = AtomicU8::new(env_code(Some(ForwardLite::High)) << 1);
+        assert!(!swap_adapter_bit(&slot, true));
+        assert_eq!(slot.load(Ordering::Relaxed) & 1, 1);
+        assert_eq!(
+            env_from_bits(slot.load(Ordering::Relaxed)),
+            Some(ForwardLite::High)
+        );
+        assert!(swap_adapter_bit(&slot, false));
+        assert_eq!(slot.load(Ordering::Relaxed) & 1, 0);
+        assert_eq!(
+            env_from_bits(slot.load(Ordering::Relaxed)),
+            Some(ForwardLite::High)
+        );
+    }
+
+    #[test]
     fn only_the_low_tier_shortens_the_sun_range() {
         assert_eq!(sun_range_m(ForwardLite::Low), LOW_SUN_RANGE_M);
         assert!(
@@ -414,5 +492,165 @@ mod tests {
             3,
             "tier, alpha test, skip_srgb_encode"
         );
+    }
+
+    #[test]
+    fn only_the_shadow_view_codes_compose_the_lite_views() {
+        use crate::DebugViewMode;
+        let shadow = [
+            DebugViewMode::ShadowTexelDensity,
+            DebugViewMode::ShadowCascadeSeams,
+            DebugViewMode::ShadowBiasCheck,
+            DebugViewMode::ShadowPages,
+            DebugViewMode::ShadowDepth,
+        ];
+        for mode in shadow {
+            let code = crate::lights_views::shading_view_code(mode) as f32;
+            assert!(lite_shadow_views(code), "{mode:?} ({code})");
+        }
+        let others = [
+            DebugViewMode::Lit,
+            DebugViewMode::Unlit,
+            DebugViewMode::BaseColor,
+            DebugViewMode::ShadowCascades,
+            DebugViewMode::MipLevel,
+        ];
+        for mode in others {
+            let code = crate::lights_views::shading_view_code(mode) as f32;
+            assert!(!lite_shadow_views(code), "{mode:?} ({code})");
+        }
+        assert!(!lite_shadow_views(16.0) && !lite_shadow_views(-1.0));
+    }
+
+    /// The Lit compositions carry none of the shadow view code (ADR-12168: an Adreno compiler that
+    /// cannot take it must fail only the debug view), and the views composition validates.
+    #[test]
+    fn the_lit_lite_compositions_leave_the_shadow_views_out() {
+        let has = |module: &naga::Module, name: &str| {
+            module
+                .functions
+                .iter()
+                .any(|(_, f)| f.name.as_deref() == Some(name))
+        };
+        let views_fns = [
+            "lite_shadow_view_color",
+            "lite_shadow_cascade",
+            "lite_cascade_load",
+            "lite_cascade_dims",
+        ];
+        for tier in [ForwardLite::Low, ForwardLite::High] {
+            for alpha_test in [false, true] {
+                for weather in [false, true] {
+                    let defs = lite_defs(tier, alpha_test, true, weather);
+                    let lit = crate::shader_lib::compose_source(LITE, FORWARD_LITE_SHADER_FILE, defs.clone())
+                        .unwrap_or_else(|err| panic!("{tier:?} lit: {err}"));
+                    for name in views_fns {
+                        assert!(
+                            !has(&lit, name),
+                            "{tier:?} alpha {alpha_test} weather {weather}: {name}"
+                        );
+                    }
+                    let mut views = defs;
+                    views.insert(LITE_SHADOW_VIEWS_DEF.to_string(), ShaderDefValue::Bool(true));
+                    let module = crate::shader_lib::compose_source(LITE, FORWARD_LITE_SHADER_FILE, views)
+                        .unwrap_or_else(|err| panic!("{tier:?} views: {err}"));
+                    for name in views_fns {
+                        assert!(has(&module, name), "{tier:?} views: {name}");
+                    }
+                    naga::valid::Validator::new(
+                        naga::valid::ValidationFlags::all(),
+                        naga::valid::Capabilities::all(),
+                    )
+                    .validate(&module)
+                    .unwrap_or_else(|err| panic!("{tier:?} views: {err:?}"));
+                }
+            }
+        }
+    }
+
+    /// The extra directional light shadow lookup (ADR-12692) sits behind a flag that is off: no
+    /// shipped profile, on any tier, composes it, and with the Mobile cap at 0 nothing would even
+    /// with the flag on. Every lite composition a frame asks for today validates and carries none
+    /// of the lookup; the High composition with the define validates and carries it.
+    #[test]
+    fn the_lite_extra_dir_shadow_lookup_is_off_and_cap_zero_compositions_compile() {
+        use crate::{FrameQuality, RenderProfile, RenderProfilePreset};
+        let presets = [
+            RenderProfilePreset::MobileLow,
+            RenderProfilePreset::MobileHigh,
+            RenderProfilePreset::DesktopLow,
+            RenderProfilePreset::Deck,
+            RenderProfilePreset::DesktopHigh,
+            RenderProfilePreset::DesktopUltra,
+            RenderProfilePreset::Cinematic,
+        ];
+        for preset in presets {
+            let cap =
+                FrameQuality::from_profile(&RenderProfile::from_preset(preset)).extra_directional_shadows;
+            for tier in [ForwardLite::Off, ForwardLite::Low, ForwardLite::High] {
+                assert!(
+                    !lite_extra_dir_shadows(LITE_EXTRA_DIR_SHADOW_LOOKUP, tier, cap),
+                    "{preset:?} at {tier:?} composes the lookup"
+                );
+            }
+        }
+        for preset in [RenderProfilePreset::MobileLow, RenderProfilePreset::MobileHigh] {
+            let cap =
+                FrameQuality::from_profile(&RenderProfile::from_preset(preset)).extra_directional_shadows;
+            assert_eq!(cap, 0, "{preset:?}: the Mobile cap stays 0 (ADR-12692)");
+            for tier in [ForwardLite::Low, ForwardLite::High] {
+                assert!(!lite_extra_dir_shadows(true, tier, cap), "{preset:?} at {tier:?}");
+            }
+        }
+        // The gate itself: High with a cap and the flag on, nothing else.
+        assert!(lite_extra_dir_shadows(true, ForwardLite::High, 1));
+        assert!(!lite_extra_dir_shadows(true, ForwardLite::Low, 1));
+        assert!(!lite_extra_dir_shadows(true, ForwardLite::Off, 1));
+        assert!(!lite_extra_dir_shadows(false, ForwardLite::High, 1));
+
+        let has = |module: &naga::Module| {
+            module
+                .functions
+                .iter()
+                .any(|(_, f)| f.name.as_deref() == Some("lite_extra_dir_shadow"))
+        };
+        let validate = |module: &naga::Module, what: &str| {
+            naga::valid::Validator::new(
+                naga::valid::ValidationFlags::all(),
+                naga::valid::Capabilities::all(),
+            )
+            .validate(module)
+            .unwrap_or_else(|err| panic!("{what}: {err:?}"));
+        };
+        for tier in [ForwardLite::Low, ForwardLite::High] {
+            for alpha_test in [false, true] {
+                for encode in [false, true] {
+                    for weather in [false, true] {
+                        let what = format!("{tier:?} alpha {alpha_test} encode {encode} weather {weather}");
+                        let defs = lite_defs(tier, alpha_test, encode, weather);
+                        let module =
+                            crate::shader_lib::compose_source(LITE, FORWARD_LITE_SHADER_FILE, defs.clone())
+                                .unwrap_or_else(|err| panic!("{what}: {err}"));
+                        assert!(!has(&module), "{what}: the cap-0 composition carries the lookup");
+                        validate(&module, &what);
+                        if tier == ForwardLite::High {
+                            for shadow_views in [false, true] {
+                                let mut on = defs.clone();
+                                on.insert(LITE_EXTRA_DIR_SHADOW_DEF.to_string(), ShaderDefValue::Bool(true));
+                                if shadow_views {
+                                    on.insert(LITE_SHADOW_VIEWS_DEF.to_string(), ShaderDefValue::Bool(true));
+                                }
+                                let what = format!("{what} lookup shadow_views {shadow_views}");
+                                let module =
+                                    crate::shader_lib::compose_source(LITE, FORWARD_LITE_SHADER_FILE, on)
+                                        .unwrap_or_else(|err| panic!("{what}: {err}"));
+                                assert!(has(&module), "{what}: the lookup composition lacks it");
+                                validate(&module, &what);
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }

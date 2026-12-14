@@ -106,3 +106,19 @@ Errors: `F0003` when the save plugin is missing or the slot does not exist, `F00
    empty.
 3. `save.load { "slot": "T" }`, then `play.expect` on the pawn's component: the target is the entity
    that now carries the target's other components.
+
+## Colliding component names
+
+`save.save` keeps a unique short component identifier as before. When two registered types share
+a short name, it records their full type paths so neither component replaces the other in the
+saved map. `save.load`, save inspection and component migration hooks resolve those qualified
+identifiers as well as existing unique short identifiers (ADR-13106).
+
+Consequently, `save.inspect` may list `regia_scene::components::Name` rather than `Name`. Treat
+component identifiers in that result as strings, rather than assuming that they never contain
+`::`. This keeps the current save container and payload layout. An old ambiguous short key has
+no recoverable type identity: the loader warns and skips it rather than choosing a type.
+
+The regression tests preserve both the platform and scene names on the same saved entity and
+the exact authored Transform across fresh apps. Qualified entity-reference keys also retain
+inspection, migration-hook and legacy-reference conversion behavior.

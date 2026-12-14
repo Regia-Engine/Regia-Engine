@@ -299,3 +299,34 @@ environment authority is `Studio` (see above).
 
 `F0002`: a missing or malformed parameter (an unknown `kind` or `mode`, a bad value). `F0003`: no
 `RuntimeRenderer`, `RenderDevice` or `DebugView` in this app.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+render.get_debug_view
+render.get_studio_environment
+render.set_debug_view {"mode": "image_light"}
+render.set_environment_ground {"albedo": [0.18, 0.18, 0.18], "height": 0.0}
+render.set_studio_background {"color": [40.0, 40.0, 40.0], "kind": "solid"}
+render.set_studio_environment {
+                                "ground": [
+                                  600.0,
+                                  600.0,
+                                  600.0
+                                ],
+                                "horizon": [
+                                  2600.0,
+                                  2800.0,
+                                  3000.0
+                                ],
+                                "kind": "gradient",
+                                "zenith": [
+                                  2400.0,
+                                  4200.0,
+                                  8000.0
+                                ]
+                              }
+```

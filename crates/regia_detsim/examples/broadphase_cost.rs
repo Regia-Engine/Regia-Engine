@@ -35,7 +35,7 @@ fn crowd(n: usize) -> Vec<BroadBody> {
         .collect()
 }
 
-fn push(bodies: &mut [BroadBody], c: regia_detsim::broadphase::Contact) {
+fn push(bodies: &mut [BroadBody], c: regia_detsim::broadphase::DiscContact) {
     let dist = regia_detsim::math::sqrt(c.dist_sq);
     let (nx, nz) = if dist > 1e-4 {
         (c.dx / dist, c.dz / dist)

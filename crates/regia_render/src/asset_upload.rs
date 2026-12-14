@@ -345,6 +345,9 @@ impl PrepareAsset for AssetMeshUploads {
                 | wgpu::BufferUsages::COPY_SRC
                 | blas,
         });
+        for (label, buffer) in [("asset_mesh_vertex", &vertex), ("asset_mesh_index", &index)] {
+            crate::resource_inspector::track_buffer(label, buffer.usage(), buffer.size());
+        }
         let buffers = AssetMeshBuffers {
             vertex,
             index,

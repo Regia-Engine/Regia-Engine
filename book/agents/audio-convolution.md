@@ -150,3 +150,13 @@ id).
 3. Play an ambience twice with the same `seed` through `audio.render_check`: the same samples.
 4. `audio.time_stretch_probe` at 0.5, 0.75, 1.5 and 2: `pitch_error` under 0.01 and
    `duration_ratio` within 1 % of `expected_ratio`.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+audio.ambience_list
+audio.ambience_stop {"name": "glade"}
+```

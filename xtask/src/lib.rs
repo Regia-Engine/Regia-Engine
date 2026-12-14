@@ -169,5 +169,17 @@ pub mod ios_test_runner;
 pub mod manual_nav;
 /// `cargo xtask test-shard`: one shard of the workspace tests for a GitHub-hosted runner (ADR-11227).
 pub mod test_shard;
+// `cargo xtask editor-soak`: the M18 editor soak and monkey run as two reported blocks (ADR-11339).
+pub mod editor_soak;
 // `cargo xtask comment-lint`: comments say what the code does and why, no process narrative (ADR-12214).
 pub mod comment_lint;
+// `cargo xtask public-export --commit`: the export as a one-commit, parentless git repository (ADR-12412).
+pub mod public_snapshot;
+// `cargo xtask tree-guard`: the source-tree file-list check around a test pass (ADR-12442).
+pub mod tree_guard;
+// `book-check` reads the feature inventory: `built`, `parked`, or `partial` in a row the alpha table names (ADR-11187).
+pub mod feature_inventory;
+// `cargo xtask public-export --commit --handout`: the alpha handout snapshot and its link checks (ADR-12456).
+pub mod alpha_handout;
+// `cargo xtask phys-conformance`: the physics backend conformance list and its N-of-M runner (ADR-14239).
+pub mod phys_conformance;

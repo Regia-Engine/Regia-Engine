@@ -104,11 +104,19 @@ line longer than `max_message_bytes`, or one that does not fit the queued-record
 cap, is dropped. The call returns `Ok`. `dropped_lines`, `dropped_bytes` and `oversize_lines`
 count those drops. A checkpoint that does not fit the queue, or whose file or log write fails, sets
 `incomplete` and `errors`. Hitting `max_hash_traces` rejects only the new name; traces already
-opened can still be appended, and `finish` can still publish `clean`. `flush` and `finish` drain records accepted before the call and sync.
+opened can still be appended, and `finish` can still publish `clean`. `flush` and `finish` bound
+their wait by the queued-record counter and return `WouldBlock` without waiting on the sink when
+more records are queued than the drain bound (ADR-11557, ADR-12306). The default bound is
+`max_records - 1`, so a saturated queue (where a stalled sink leaves it) is refused; set another
+with `set_drain_bound`, or pass one to `flush_bounded` / `finish_bounded` (`usize::MAX` drains a
+full queue of a healthy sink). Below the bound, `flush` waits for the records already queued.
 `finish` publishes `clean` only when that drain succeeds and the session is not incomplete.
-Dropped human lines do not by themselves refuse `clean`. Drop joins the worker and still does not
-publish `clean`. A stuck sink stalls `flush`, `finish` and drop; it does not stall `line` or
-`hash_trace`. There is no detached writer: evidence is the bytes the worker has finished.
+Dropped human lines do not by themselves refuse `clean`. Drop never waits on a write or sync in
+progress: it drops unstarted queued records, accounts for an in-flight record, publishes the
+dropped count to `regia_core::log::peer_async`, and still does not publish `clean`. A worker left
+inside a write or sync keeps the session's `active.lock` until it exits, so recovery does not
+report a log that is still being written. Recovery file IO stays synchronous and the host owns
+retention.
 
 `create_with_log_sink` sends session-log bytes to a caller-supplied `Write` on the worker.
 Checkpoint files stay in the session directory. Production hosts use `create` and the files.

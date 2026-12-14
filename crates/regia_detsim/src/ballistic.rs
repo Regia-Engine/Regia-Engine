@@ -1,10 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
-// Portions copied from Direct Order 27 (ir-sim/src/ballistic.rs, commit d6ed37677), ADR-8012.
-// Mark: as-is (every function, constant and test body). Named changes in the tests only: the Earth suit apex
-// is `lowg::EARTH_JUMP_APEX_M` (DO27 multiplied two of its on-foot constants to the same 2.25 m), and the check
-// that DO27's game state uses the same mortar gravity stays in DO27. ADR-8349: the `_in` wrappers over
-// `WorldPhysics` are Regia's (the functions they call are unchanged). ADR-8509: `ArcLauncher` is Regia's; the
-// mortar constants and functions are deprecated wrappers over `ArcLauncher::LEGACY_MORTAR`, same arithmetic.
+// ADR-8349: the `_in` wrappers over `WorldPhysics`. ADR-8509: `ArcLauncher`; the mortar constants and
+// functions are deprecated wrappers over `ArcLauncher::LEGACY_MORTAR`, same arithmetic. ADR-14919: the
+// ground-rule arc queries in `arc`.
 
 //! One ballistic step for jumps, falls, debris, mortars, grenades and pods (ADR-8079).
 //!
@@ -12,9 +9,17 @@
 //! launched. Mode A ([`LowG::Governor`], the default) keeps a suit jump and the mortar inside their
 //! Earth envelope. Mode B ([`LowG::Physical`]) does not.
 
-use crate::float::{det_max, det_min};
+use crate::float::det_max;
 use crate::math;
 use crate::site_physics::{EARTH_G, WorldPhysics};
+use regia_phys_core::debris::{QuadraticDragParams, step_ballistic_velocity};
+
+mod arc;
+
+pub use arc::{
+    ArcBody, ArcImpact, ArcParams, ArcPlan, Landing, LandingParams, ballistic_landing, clamp_sink,
+    ground_burst, ground_y, predict_arc_impact, predict_arc_impact_over, step_arc, step_arc_over,
+};
 
 /// 0: the suit governor and variable charges. 1: true arcs, fixed charges.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -138,13 +143,16 @@ pub fn mortar_range_m(mode: LowG, g: f32) -> f32 {
 }
 
 /// Semi-implicit step. `vel` is m/s, +Y up. Debris, grenades, pods, and jumps use this.
-pub fn step_debris(mut vel: [f32; 3], g: f32, air: f32, dt: f32) -> [f32; 3] {
-    if !(dt.is_finite() && dt > 0.0) {
-        return vel;
-    }
-    vel[1] -= map_g(g) * dt;
-    apply_drag(&mut vel, air, dt);
-    vel
+///
+/// Delegates to [`regia_phys_core::debris::step_ballistic_velocity`] with this module's quadratic
+/// drag parameter set so every existing golden keeps its exact bits.
+pub fn step_debris(vel: [f32; 3], g: f32, air: f32, dt: f32) -> [f32; 3] {
+    const DRAG: QuadraticDragParams = QuadraticDragParams {
+        drag_per_m: DRAG_PER_M,
+        ref_air: DRAG_REF_AIR,
+        min_speed: 1.0e-6,
+    };
+    step_ballistic_velocity(vel, map_g(g), air, DRAG, dt)
 }
 
 /// Mortar velocity is displacement per tick. Same gravity and drag as [`step_debris`].
@@ -155,21 +163,6 @@ pub fn step_per_tick(vel: [f32; 3], g: f32, air: f32, dt: f32) -> [f32; 3] {
     let m_s = [vel[0] / dt, vel[1] / dt, vel[2] / dt];
     let next = step_debris(m_s, g, air, dt);
     [next[0] * dt, next[1] * dt, next[2] * dt]
-}
-
-fn apply_drag(vel: &mut [f32; 3], air: f32, dt: f32) {
-    if !air.is_finite() || air <= 0.0 {
-        return;
-    }
-    let speed = math::sqrt(vel[0] * vel[0] + vel[1] * vel[1] + vel[2] * vel[2]);
-    if speed < 1.0e-6 {
-        return;
-    }
-    let drop = det_min(DRAG_PER_M * (air / DRAG_REF_AIR) * speed * dt, 1.0);
-    let keep = 1.0 - drop;
-    vel[0] *= keep;
-    vel[1] *= keep;
-    vel[2] *= keep;
 }
 
 /// Integrate a vertical toss until it returns to `y0` on flat ground.
@@ -269,7 +262,7 @@ mod tests {
     #[test]
     #[expect(
         deprecated,
-        reason = "DO27's mortar test keeps calling the deprecated wrappers on purpose: they must keep their bits (ADR-8509)"
+        reason = "The mortar test keeps calling the deprecated wrappers on purpose: they must keep their bits (ADR-8509)"
     )]
     fn mortar_per_tick_matches_the_metre_step_and_mode_a_holds_the_earth_range() {
         let dt = tick_dt();

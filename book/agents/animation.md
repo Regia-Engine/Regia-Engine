@@ -144,3 +144,13 @@ counter-clockwise). To check a warp: set the ground-speed or heading parameter w
 | warning (log) | when |
 |---|---|
 | `animgraph_warp_no_root_motion` | a warp node's inner graph has no root motion while the warp should act (the node passes the pose); once per node and parameter |
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+anim.list
+anim.ragdoll_hit {"entity": 4294967310, "impulse": [0.0, 0.0, -8.0], "joint": "spine"}
+```

@@ -89,3 +89,13 @@ event time, so this is the receipt time in the event loop). `InputTiming.max_lat
 oldest input of the frame to frame start, and input recordings store each step's stamps for
 analysis; replays are indexed by step and never use them. Game code reads
 `regia_platform::InputTiming`; there is no protocol method for it.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+loop.get
+quit.request
+```

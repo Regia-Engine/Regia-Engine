@@ -14,6 +14,10 @@ workspace = true
 # `cdylib` is the wasm module; `rlib` lets the tests and the native core link it.
 crate-type = ["cdylib", "rlib"]
 
+[features]
+# Deterministic allocation refusal for acceptance harnesses; never enable in shipping output.
+test-hooks = []
+
 [dependencies]
 glam = { workspace = true }
 # A path, not the workspace entry: a member cannot turn off defaults the workspace entry leaves on. The player
@@ -56,6 +60,9 @@ web-sys = { workspace = true, features = [
     "HtmlCanvasElement",
     "HtmlElement",
     "ImageData",
+    "Location",
+    "Node",
+    "Navigator",
     "Performance",
     "PointerEvent",
     "Request",

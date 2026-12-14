@@ -16,8 +16,10 @@ The mode id is `modeling`. Switch to it with the mode strip, or from an agent:
 `editor.workspace_list` then reports `"mode": "modeling"`. Leaving the mode cancels a running drag. With the mode off,
 or with no modeling document open, the mode does no work per frame.
 
-The `editor.model_*` methods (open a document, select, edit, export) come with the agent change (spec 127 § 11). Until
-then a host opens a document with `regia_editor::modeling::open_document` and `ModelingDocument::open` (a
+`editor.model_new`, `editor.model_status`, `editor.model_select`, `editor.model_edit`, `editor.model_close` and
+`editor.model_export` open, report, select, edit, close and export a document
+([Polygon-modeling documents and GLB export](polygon-modeling.md)).
+A host can also open a document with `regia_editor::modeling::open_document` and `ModelingDocument::open` (a
 `.model.ron` path) or `ModelingDocument::seed` (a primitive), and drives the mode with the same keys a user presses
 (`regia_editor::modeling::handle_key`).
 

@@ -12,7 +12,8 @@ mod macos;
     target_os = "android",
     target_os = "macos",
     target_os = "ios",
-    windows
+    windows,
+    target_arch = "wasm32"
 )))]
 mod other;
 #[cfg(windows)]
@@ -40,7 +41,8 @@ pub(crate) use macos::{
     target_os = "android",
     target_os = "macos",
     target_os = "ios",
-    windows
+    windows,
+    target_arch = "wasm32"
 )))]
 pub(crate) use other::{
     at_exit, device_allocated_bytes, keeps_vulkan_drivers_loaded, lower_current_thread_priority,
@@ -69,7 +71,6 @@ pub(crate) fn release_stale_metal_layers(_window: &regia_platform::OsWindow) -> 
 pub(crate) fn dynamic_dxc_loaded() -> bool {
     false
 }
-
 #[cfg(target_os = "macos")]
 pub(crate) use macos::CALLS_PRE_PRESENT_NOTIFY;
 
@@ -104,3 +105,12 @@ pub(crate) fn submit_splash(
 ) -> Result<NativeSubmission, Box<dyn std::error::Error>> {
     Err("native window has no pre-device software presenter".into())
 }
+
+// Browser seams (ADR-11302): no native priority, process-age, device-memory or driver calls.
+#[cfg(target_arch = "wasm32")]
+pub(crate) mod web;
+#[cfg(target_arch = "wasm32")]
+pub(crate) use web::{
+    at_exit, browser_backends, device_allocated_bytes, keeps_vulkan_drivers_loaded,
+    lower_current_thread_priority, macos_system_version_plist, process_age,
+};

@@ -85,3 +85,13 @@ on its shadow side, gets brighter. A trench floor away from the hulls keeps its 
 (`crates/regia_terrain/tests/fill_canyon_scope.rs`).
 
 The legacy (no material) terrain path ignores the look.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+terrain.get_ground_look
+terrain.set_ground_look {"preset": "late_winter"}
+```

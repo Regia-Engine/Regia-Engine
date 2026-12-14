@@ -6,6 +6,8 @@
 use regia_agent::protocol::{Request, RpcError};
 use regia_agent::server::Inbound;
 use regia_app::prelude::*;
+use regia_core::math::Vec3;
+use regia_ecs::attrs::{Advanced, Category, DisplayName, EditorStatus, Hidden, VectorHandle};
 use regia_editor::agent_ext;
 use regia_editor::command::UndoStack;
 use regia_editor::editor_prefs::EditorConfigPaths;
@@ -145,6 +147,113 @@ fn inspect_selection_search_and_modified_only_filter_fields() {
         )
         .expect_err("search must be a string");
     assert!(bad.message.contains("search"), "{bad:?}");
+}
+
+#[derive(Component, Reflect, Default)]
+#[reflect(Component, Default)]
+#[reflect(@EditorStatus::Experimental)]
+struct MotorTuning {
+    enabled: bool,
+    #[reflect(@Category("Motion"), @Advanced, @DisplayName("Drive gain"), @EditorStatus::Deprecated)]
+    damping: f32,
+    #[reflect(@Advanced, @VectorHandle)]
+    offset: Vec3,
+    #[reflect(@Advanced, @Hidden)]
+    private_limit: f32,
+}
+
+#[test]
+fn ins_03_agent_inspects_advanced_fields_and_types_describe_exposes_f7() {
+    let config = regia_test_utils::unique_temp_dir("inspector-advanced-agent");
+    let mut rig = Rig::new(&config);
+    rig.app.register_type::<MotorTuning>();
+    let entity = rig
+        .app
+        .world_mut()
+        .spawn(MotorTuning {
+            damping: 2.0,
+            ..Default::default()
+        })
+        .id();
+    let ids = json!([entity.to_bits()]);
+
+    let inspect = |rig: &mut Rig, params| rig.call("editor.inspect_selection", params);
+    let folded = inspect(&mut rig, json!({ "entities": ids }));
+    assert_eq!(field_paths(&folded, "MotorTuning"), ["enabled"]);
+    let searched = inspect(
+        &mut rig,
+        json!({ "entities": ids, "search": "gain", "show_advanced": false }),
+    );
+    let row = &searched["components"][0]["fields"][0];
+    assert_eq!(field_paths(&searched, "MotorTuning"), ["damping"]);
+    assert_eq!(row["advanced"], true);
+    assert_eq!(row["advanced_category"], "Motion");
+    let modified = inspect(&mut rig, json!({ "entities": ids, "modified_only": true }));
+    assert_eq!(field_paths(&modified, "MotorTuning"), ["damping"]);
+    let raw = inspect(&mut rig, json!({ "entities": ids, "raw": true }));
+    assert!(field_paths(&raw, "MotorTuning").contains(&"private_limit".into()));
+
+    let changed = rig.call(
+        "editor.prefs_set",
+        json!({ "values": { "inspector.show_advanced": true } }),
+    );
+    assert_eq!(changed["changed"], json!(["inspector.show_advanced"]));
+    assert!(regia_editor::editor_prefs::persist_prefs(rig.app.world_mut()));
+    let saved = config.join(regia_editor::editor_prefs::PREFS_FILE);
+    let (prefs, diagnostics) = regia_editor::editor_prefs::read_prefs_file(&saved)
+        .expect("read preferences")
+        .expect("saved preferences");
+    assert!(diagnostics.is_empty() && prefs.bool("inspector.show_advanced"));
+    let visible = inspect(&mut rig, json!({ "entities": ids }));
+    assert_eq!(
+        field_paths(&visible, "MotorTuning"),
+        ["enabled", "damping", "offset"]
+    );
+    let folded = inspect(&mut rig, json!({ "entities": ids, "show_advanced": false }));
+    assert_eq!(field_paths(&folded, "MotorTuning"), ["enabled"]);
+    assert_eq!(rig.app.world().resource::<UndoStack>().undo_depth(), 0);
+
+    rig.call(
+        "editor.set_property",
+        json!({ "entity": entity.to_bits(), "component": "MotorTuning", "path": "damping", "value": 4.0 }),
+    );
+    assert_eq!(
+        rig.app
+            .world()
+            .get::<MotorTuning>(entity)
+            .expect("tuning")
+            .damping,
+        4.0
+    );
+    assert_eq!(rig.app.world().resource::<UndoStack>().undo_depth(), 1);
+    rig.call("editor.undo", json!({}));
+    assert_eq!(
+        rig.app
+            .world()
+            .get::<MotorTuning>(entity)
+            .expect("tuning")
+            .damping,
+        2.0
+    );
+
+    let error = rig
+        .send("editor.inspect_selection", json!({ "show_advanced": "true" }))
+        .expect_err("show_advanced must be a boolean");
+    assert_eq!(error.code, regia_agent::protocol::INVALID_PARAMS);
+    assert!(error.message.contains("show_advanced"));
+    let schema = rig.call("agent.schema", json!({ "method": "editor.inspect_selection" }));
+    assert_eq!(
+        schema["methods"][0]["params"]["properties"]["show_advanced"]["type"],
+        "boolean"
+    );
+    let described = rig.call("types.describe", json!({ "type": "MotorTuning" }));
+    assert_eq!(described["attrs"]["editor_status"], "experimental");
+    let fields = &described["schema"]["properties"];
+    assert_eq!(fields["damping"]["x-advanced"], true);
+    assert_eq!(fields["damping"]["x-editor-status"], "deprecated");
+    assert_eq!(fields["offset"]["x-vector-handle"], true);
+    assert!(fields["enabled"].get("x-advanced").is_none());
+    std::fs::remove_dir_all(config).expect("remove test preferences");
 }
 
 #[test]

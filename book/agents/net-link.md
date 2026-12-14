@@ -217,7 +217,7 @@ fill them inside wire 7.
 
 | Reservation | Where | Today |
 |---|---|---|
-| Pause frame, tag 10 (`regia_net::pause_wire`), records `state`, `ctl`, `refused`, `policy`, `roles` | replication runtime, both directions | read and dropped; a malformed one is a malformed frame |
+| Pause frame, tag 10 (`regia_net::pause_wire`), records `state`, `ctl`, `refused`, `policy`, `roles` | replication runtime, both directions | routed into the `NetPause` resource (`regia_net::pause`, spec 124 § 7, ADR-11572): the server's authority reads `ctl` records, a client's mirror reads the rest; without `NetPause` it is read and dropped; a malformed one is a malformed frame |
 | Control section of a lockstep frame body (kind 1 the pause) | host to seats | read and ignored |
 | `KIND_PAUSE_CTL` (0x16) | lockstep stream, both directions | read and counted (`pause_ctl_received`) |
 | Engine sections after the game's state in a catch-up | host to a joining or repaired seat | handed out by `LockstepSeat::take_engine_sections` |
@@ -228,3 +228,21 @@ Error codes of the pause frame writer (`PauseFrameError::code`): `pause_frame_co
 `pause_frame_kind` (a kind byte outside 0x01-0x0F), `pause_frame_record_too_long` (a body past its kind's cap),
 `pause_frame_too_long` (more than one 16 KiB bridge part). `fuzz.run { target: "net.pause_frames" }` mutates every
 reservation ([fuzzing](fuzzing.md)).
+
+The server-run pause (`regia_net::pause::NetPause`, spec 124 § 7, ADR-11572, ADR-11890) fills the pause frame. The
+server seats each connection at its match seat (`NetPause::bind_seat(peer, seat)`, `team << 8 | slot` in rules games;
+it may run before the connection appears or move a seated one, its budget row and charge following it); without a
+binding a connection takes the lowest free seat unless `NetPause::set_auto_seat(false)`. While frozen, the paused pump
+delivers and sends only messages whose `WHILE_PAUSED` is `Deliver` (chat); the rest wait, on either end, for the first
+fixed step after the resume, and a client's `NetNode::tick` and `local_ticks` do not move. Error codes:
+`pause_seat_taken` (another connection holds the seat), `pause_policy_off` (a server-only call on a client),
+`pause_policy_locked` (a policy change while frozen).
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+net.resume
+```

@@ -2,9 +2,10 @@
 //! Window and raw input messages (`docs/specs/11-platform-and-input.md` § 1). The action-mapping layer
 //! in `regia_input` (M7) consumes the raw input messages; M1 only delivers them.
 
+use regia_core::clock::Instant;
 use std::path::PathBuf;
 use std::sync::OnceLock;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use regia_app::prelude::*;
 
@@ -202,6 +203,9 @@ pub fn request_quit(world: &mut World) -> QuitRequest {
             .next()
     });
     let will_exit = policy.exit_on_primary_close && (primary.is_some() || window.is_none());
+    if will_exit && let Some(watch) = world.get_resource::<crate::lifeline::Lifeline>() {
+        watch.handle().request_quit();
+    }
     match window {
         Some(window) => {
             world.write_message(WindowCloseRequested { window });
@@ -448,6 +452,7 @@ pub(crate) fn handle_close_requests(
     )>,
     primary: Query<Entity, With<crate::PrimaryWindow>>,
     mut exit: MessageWriter<AppExit>,
+    lifeline: Option<Res<crate::lifeline::Lifeline>>,
 ) {
     let primary = primary.iter().next();
     // Read Back every frame, whatever the policy. A Back written after `First` (an agent's
@@ -463,6 +468,9 @@ pub(crate) fn handle_close_requests(
         close.p0().write(WindowCloseRequested { window });
     }
     if policy.exit_on_primary_close && close.p1().read().any(|r| Some(r.window) == primary) {
+        if let Some(watch) = lifeline {
+            watch.handle().request_quit();
+        }
         tracing::info!(target: "regia_platform", "primary window close requested; exiting");
         exit.write(AppExit::Success);
     }

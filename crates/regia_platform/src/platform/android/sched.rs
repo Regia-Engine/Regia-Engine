@@ -13,6 +13,13 @@ const RUSAGE_THREAD: libc::c_int = 1;
 
 thread_local! {
     /// `/proc/thread-self/schedstat` of this thread, opened once (`Some(None)`: it cannot be opened).
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static SCHEDSTAT: RefCell<Option<Option<File>>> = const { RefCell::new(None) };
 }
 

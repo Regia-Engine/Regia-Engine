@@ -228,3 +228,24 @@ does not throw away an effects replica for an earlier intent.
 - `abilities.stats.modifier_evaluations` stays at or below the number of live modifiers; an idle
   world reads 0, and so does a settled world of fixed modifiers (two steps after the last change).
 - `abilities.validate` on every asset before a commit; an `error` severity refuses the asset at load.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+abilities.add_attributes {"entity": 4294967300, "asset": "attributes/hero.attrs.ron"}
+abilities.cancel {"entity": 4294967300, "grant": 1}
+abilities.charge {"entity": 4294967300, "grant": 1}
+abilities.end {"entity": 4294967300, "grant": 1}
+abilities.list
+abilities.net_status
+abilities.remove_effect {"entity": 4294967300, "query": "Has(\"Status.Burning\")"}
+abilities.revoke {"entity": 4294967300, "grant": 1}
+abilities.set_base {"entity": 4294967300, "attribute": "health", "base": 40.0}
+abilities.signal {"entity": 4294967300, "tag": "Event.Hit", "amount": 12.0}
+abilities.state_hash
+abilities.stats
+abilities.validate {"path": "abilities/fire_bolt.ability.ron"}
+```

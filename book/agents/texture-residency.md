@@ -110,3 +110,12 @@ to add `regia_render::RenderPlugin`; a `limit` outside 1-64 fails with invalid p
 
 Rust hosts read the same through `FrameRenderer::texture_table_stats` and
 `FrameRenderer::residency_feedback_stats`.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+render.texture_residency
+```

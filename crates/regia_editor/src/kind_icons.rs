@@ -10,6 +10,8 @@ use regia_ecs::prelude::*;
 use regia_scene::kind::roles::{Role, classify_entity};
 use regia_scene::kind::{UNCATEGORIZED, kind_of};
 
+use crate::icon_set::IconId;
+
 /// The category unkinded entities are grouped under.
 pub const NO_KIND: &str = "No kind";
 
@@ -64,11 +66,65 @@ pub fn glyph(icon: &str) -> &'static str {
         .map_or("\u{25c6}", |(_, glyph)| glyph)
 }
 
+/// The icon of each name in [`ICONS`] in the editor icon set (`crate::icon_set`).
+pub const ICON_IDS: &[(&str, IconId)] = &[
+    ("crate", IconId::Cube),
+    ("box", IconId::Cube),
+    ("enemy", IconId::Character),
+    ("person", IconId::Character),
+    ("door", IconId::Door),
+    ("key", IconId::Key),
+    ("coin", IconId::Coin),
+    ("chest", IconId::Chest),
+    ("flag", IconId::Flag),
+    ("spawn", IconId::Spawn),
+    ("pickup", IconId::Pickup),
+    ("weapon", IconId::Weapon),
+    ("vehicle", IconId::Vehicle),
+    ("trigger", IconId::Trigger),
+    ("light", IconId::Light),
+    ("camera", IconId::Camera),
+    ("sound", IconId::Sound),
+    ("tree", IconId::Tree),
+    ("rock", IconId::Rock),
+    ("water", IconId::Water),
+    ("fire", IconId::Fire),
+    ("star", IconId::Star),
+    ("gear", IconId::Gear),
+    ("kind", IconId::Kind),
+    ("sun", IconId::Sun),
+    ("spot", IconId::Spot),
+    ("point", IconId::Light),
+    ("decal", IconId::Decal),
+    ("audio", IconId::Sound),
+    ("character", IconId::Character),
+    ("body", IconId::Body),
+    ("mesh", IconId::Cube),
+    ("collider", IconId::Collider),
+    ("terrain", IconId::Terrain),
+    ("probe", IconId::Probe),
+    ("spline", IconId::Spline),
+    ("volume", IconId::Volume),
+    ("ui", IconId::UiLayout),
+];
+
+/// The icon-set icon of an icon name; an unknown name gets [`IconId::Kind`] (as [`glyph`] does).
+#[must_use]
+pub fn icon_id(icon: &str) -> IconId {
+    ICON_IDS
+        .iter()
+        .find(|(name, _)| *name == icon)
+        .map_or(IconId::Kind, |(_, id)| *id)
+}
+
 /// What an outliner row shows before the name.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct RowIcon {
     /// The glyph, or empty for an entity with no kind and no role (a group node).
     pub glyph: &'static str,
+    /// The same icon in the editor icon set ([`icon_id`]); [`IconId::Kind`] for a row with no
+    /// glyph.
+    pub icon: IconId,
     /// The kind's color (`None`: neutral text color).
     pub color: Option<[u8; 3]>,
     /// The kind's name.
@@ -89,9 +145,10 @@ pub fn row_icon(world: &World, entity: Entity) -> RowIcon {
     let classification = classify_entity(world, entity);
     let families: Vec<&str> = classification.families.iter().map(|f| f.name()).collect();
     if let Some(kind) = kind_of(world, entity) {
-        let (glyph, color, category, mut tooltip) = match &kind.info {
+        let (glyph, icon, color, category, mut tooltip) = match &kind.info {
             Some(info) => (
                 self::glyph(&info.icon),
+                icon_id(&info.icon),
                 Some(info.color),
                 info.category_name().to_string(),
                 if info.description.is_empty() {
@@ -102,6 +159,7 @@ pub fn row_icon(world: &World, entity: Entity) -> RowIcon {
             ),
             None => (
                 self::glyph("kind"),
+                IconId::Kind,
                 None,
                 UNCATEGORIZED.to_string(),
                 format!(
@@ -118,6 +176,7 @@ pub fn row_icon(world: &World, entity: Entity) -> RowIcon {
         }
         return RowIcon {
             glyph,
+            icon,
             color,
             kind: Some(kind.name),
             role: classification.role,
@@ -127,20 +186,26 @@ pub fn row_icon(world: &World, entity: Entity) -> RowIcon {
         };
     }
     let unclassified = classification.is_multi_family();
-    let (glyph, tooltip) = match classification.role {
+    let (glyph, icon, tooltip) = match classification.role {
         Some(role) if unclassified => (
             self::glyph(role.name()),
+            icon_id(role.name()),
             format!(
                 "unclassified: {} ({})\ntwo roles on one entity, consider a child",
                 role.name(),
                 families.join(" + ")
             ),
         ),
-        Some(role) => (self::glyph(role.name()), role.name().to_string()),
-        None => ("", String::new()),
+        Some(role) => (
+            self::glyph(role.name()),
+            icon_id(role.name()),
+            role.name().to_string(),
+        ),
+        None => ("", IconId::Kind, String::new()),
     };
     RowIcon {
         glyph,
+        icon,
         color: None,
         kind: None,
         role: classification.role,
@@ -281,6 +346,25 @@ mod tests {
             assert!(ICONS.iter().any(|(n, _)| *n == name), "{name}");
         }
         assert_eq!(glyph("no-such-icon"), glyph("kind"));
+    }
+
+    #[test]
+    fn every_kind_icon_name_maps_to_the_icon_set() {
+        for (name, _) in ICONS {
+            assert!(
+                ICON_IDS.iter().any(|(n, _)| n == name),
+                "{name} has no icon-set icon"
+            );
+        }
+        for (name, _) in ICON_IDS {
+            assert!(ICONS.iter().any(|(n, _)| n == name), "{name} is not an icon name");
+        }
+        for role in Role::PRIORITY {
+            assert!(ICON_IDS.iter().any(|(n, _)| *n == role.name()), "{}", role.name());
+        }
+        assert_eq!(icon_id("light"), IconId::Light);
+        assert_eq!(icon_id("mesh"), IconId::Cube);
+        assert_eq!(icon_id("no-such-icon"), IconId::Kind);
     }
 
     #[test]

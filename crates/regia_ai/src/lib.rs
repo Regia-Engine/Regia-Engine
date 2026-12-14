@@ -161,7 +161,6 @@ impl Plugin for AiPlugin {
     fn build(&self, app: &mut App) {
         #[cfg(debug_assertions)]
         app.register_type::<StateTreeDebug>();
-        #[cfg(debug_assertions)]
         app.register_type::<logic::LogicGraphDebug>();
         // Tick order is the order the trees arrived (ADR-2396). Tracking only starts while no
         // entity holds the component yet, which is the case when the plugin builds; a re-insert

@@ -24,11 +24,18 @@
   `LogConfig::file_dir` defaults to none and the `regia` entry points pass
   `regia_platform::paths::default_log_dir()`, ADR-5608), logcat on Android.
 - `LogConfig` also installs a panic hook that logs the panic + backtrace and flushes sinks.
-- The file sink writes each event through to the OS when the event ends, so every exit path keeps the
-  session log (`std::process::exit`, `_exit` / `TerminateProcess`, crashes). `regia_core::log::flush()`
-  (bounded) drains the console queue too: hosts call it before `process::exit`, and the engine's fast,
-  deliberate and watchdog exits call it themselves. A process that already has a global `tracing`
-  subscriber keeps it; its session log then starts with `FOREIGN_SUBSCRIBER_NOTE` (ADR-10961).
+- Standard init queues file events onto `AsyncFileSink` (ADR-11291). Producers never perform file IO;
+  its bounded queue drops/counts full or oversized events. A worker collapses identical events within
+  five seconds (256-key cache), caps low-severity output at 64 MiB per file, retains warnings/errors,
+  and syncs dirty files at most once per second. IO failure disables only that file and reports once
+  to the ring. `AsyncFileOptions` permits a separate JSONL sink and optional zstd of inactive older
+  sessions; compression is off by default and needs an installed executable. Archived sessions count
+  toward retention. Live leased files are preserved even above the retention cap.
+- `regia_core::log::flush()` drains accepted queued output within a bound before process exit.
+  Abrupt termination may lose queued events. The standalone synchronous `FileSink` keeps its explicit
+  immediate-write-through contract. A process with another global subscriber keeps it and its new
+  file starts with `FOREIGN_SUBSCRIBER_NOTE` (ADR-10961). `logs.read` exposes `file_writer` counters;
+  the ring stays independent of file drops, caps and collapse. See [the agent guide](../../book/agents/log-file-worker.md).
 - `profiling` module: `scope!("name")` macro (wraps `tracing::info_span!`), and a lightweight
   in-process frame profiler (`FrameProfiler`; `regia_core` has no ECS, so the world holds it as the
   `regia::Profiler` and `regia_telemetry::SpanProfiler` resources, ADR-5608) collecting per-span CPU time
@@ -238,3 +245,15 @@ During panic unwind, renderer process cleanup also invokes the existing register
 finish gate with panic code 101. A worker still outstanding at the shared deadline ends the
 process with 101 without driver exit handlers; completed cleanup resumes the original unwind.
 Ordinary explicit calls after a caught panic retain the host's final exit control.
+
+Privacy refinement (ADR-11296, v09-do27-net-cache): standard text output, the agent ring and
+sync/async peer human lines redact private/LAN IP literals and recognized hostname fields
+before retention/queue byte accounting. Crash/feedback/recovery report fields use the same
+network redaction through `privacy::scrub_report`; JSON telemetry redacts string/debug fields
+and nested data. This supersedes the older raw-human-message promise for network identifiers.
+Exact `.hash` checkpoint bytes and typed correlation stay unchanged; no format/version change.
+
+The ADR-11296 local `log::export` boundary redacts text fields, including a session identifier
+that itself contains a private address. Stable field order, schema, and numeric correlation
+remain intact; the in-memory correlation/filtering identifiers are not rewritten. Peer human
+lines include target/trace-label redaction before fitting budgets; exact checkpoint rows bypass it.

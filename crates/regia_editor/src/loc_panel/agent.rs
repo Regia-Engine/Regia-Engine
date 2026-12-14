@@ -2,7 +2,9 @@
 //! The Localization panel's agent methods (`book/agents/editor-localization.md`, ADR-3260):
 //! `editor.loc_table`, `editor.loc_set`, `editor.loc_gather`, `editor.loc_usages`, `editor.loc_pseudo`,
 //! `editor.loc_export` and `editor.loc_import` (ADR-7677), `editor.loc_compile`, `editor.loc_set_comment` and
-//! `editor.preview_locale` (ADR-7855). Each calls the function the panel's buttons call.
+//! `editor.preview_locale` (ADR-7855), `editor.loc_variants`, `editor.loc_variant_create`, `editor.loc_keys`,
+//! `editor.loc_key_new` and `editor.loc_key_pick` (ADR-13389), and `editor.loc_text_pick` (ADR-13377). Each calls
+//! the function the panel's buttons or the Inspector's key tools call.
 
 use regia_agent::protocol::RpcError;
 use regia_agent::schema::{MethodSchema, ParamSchema, Permission};
@@ -555,6 +557,324 @@ const PREVIEW_PARAMS: &[ParamSchema] = &[param(
     "The locale to preview in the edit viewport and play; `source` (or empty) resets; omitted: report.",
 )];
 
+/// `editor.loc_variants`.
+fn loc_variants(world: &mut World, params: &Value) -> Result<Value, RpcError> {
+    let search = match params.get("search") {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(s)) => s.to_lowercase(),
+        Some(_) => return Err(RpcError::invalid_params("`search` must be a string")),
+    };
+    let only_missing = opt_bool(params, "only_missing")?.unwrap_or(false);
+    let page = opt_usize(params, "page")?.unwrap_or(0);
+    let page_size = opt_usize(params, "page_size")?.unwrap_or(model::DEFAULT_PAGE_SIZE);
+    if page_size == 0 || page_size > model::MAX_PAGE_SIZE {
+        return Err(rpc(&err(
+            "bad_page",
+            format!("`page_size` must be 1..={}", model::MAX_PAGE_SIZE),
+        )));
+    }
+    let report = super::variants::scan_variants(world).map_err(|e| rpc(&e))?;
+    let rows: Vec<&super::variants::VariantRow> = report
+        .rows
+        .iter()
+        .filter(|r| search.is_empty() || r.base.to_lowercase().contains(&search))
+        .filter(|r| !only_missing || !r.missing.is_empty())
+        .collect();
+    let pages = rows.len().div_ceil(page_size).max(1);
+    let shown: Vec<Value> = rows
+        .iter()
+        .skip(page.saturating_mul(page_size))
+        .take(page_size)
+        .map(|r| {
+            json!({
+                "base": format!("assets/{}", r.base),
+                "base_exists": r.base_exists,
+                "present": r.present,
+                "missing": r.missing,
+            })
+        })
+        .collect();
+    let coverage: Vec<Value> = report
+        .coverage
+        .iter()
+        .map(|c| {
+            json!({
+                "locale": c.locale,
+                "variants": c.variants,
+                "bases": c.bases,
+                "percent": c.percent,
+            })
+        })
+        .collect();
+    Ok(json!({
+        "source": report.source,
+        "locales": report.locales,
+        "total": rows.len(),
+        "page": page,
+        "pages": pages,
+        "page_size": page_size,
+        "rows": shown,
+        "coverage": coverage,
+    }))
+}
+
+/// `editor.loc_variant_create`.
+fn loc_variant_create(world: &mut World, params: &Value) -> Result<Value, RpcError> {
+    let path = str_param(params, "path")?.to_owned();
+    let locale = str_param(params, "locale")?.to_owned();
+    let out = super::variants::create_variant(world, &path, &locale).map_err(|e| rpc(&e))?;
+    let undo_depth = world.get_resource::<UndoStack>().map_or(0, UndoStack::undo_depth);
+    Ok(json!({
+        "variant": out.variant,
+        "base": out.base,
+        "locale": out.locale,
+        "meta": out.meta,
+        "undo_depth": undo_depth,
+    }))
+}
+
+const VARIANTS_PARAMS: &[ParamSchema] = &[
+    param(
+        "search",
+        "string",
+        false,
+        "Only bases whose path contains this text (case-insensitive).",
+    ),
+    param(
+        "only_missing",
+        "boolean",
+        false,
+        "Only bases that lack a variant in some target locale.",
+    ),
+    param("page", "integer", false, "0-based page (default 0)."),
+    param(
+        "page_size",
+        "integer",
+        false,
+        "Rows per page (default 50, at most 500).",
+    ),
+];
+
+const VARIANT_CREATE_PARAMS: &[ParamSchema] = &[
+    param(
+        "path",
+        "string",
+        true,
+        "The base asset, under assets/ (the assets/ prefix is optional); not itself a variant.",
+    ),
+    param(
+        "locale",
+        "string",
+        true,
+        "A target locale of the project (not the source locale).",
+    ),
+];
+
+/// `editor.loc_keys`.
+fn loc_keys(world: &mut World, params: &Value) -> Result<Value, RpcError> {
+    let search = match params.get("search") {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(s)) => s.clone(),
+        Some(_) => return Err(RpcError::invalid_params("`search` must be a string")),
+    };
+    let limit = opt_usize(params, "limit")?.unwrap_or(super::keys::PICKER_LIMIT);
+    if limit == 0 || limit > model::MAX_PAGE_SIZE {
+        return Err(rpc(&err(
+            "bad_page",
+            format!("`limit` must be 1..={}", model::MAX_PAGE_SIZE),
+        )));
+    }
+    let catalog = super::keys::catalog(world).map_err(|e| rpc(&e))?;
+    let (hits, total) = catalog.search(&search, limit);
+    let keys: Vec<Value> = hits
+        .iter()
+        .map(|e| {
+            json!({
+                "key": e.key,
+                "value": super::keys::field_value(&e.key),
+                "source_text": e.source_text,
+                "text": e.text,
+            })
+        })
+        .collect();
+    Ok(json!({
+        "source": catalog.source,
+        "locale": catalog.locale,
+        "total": total,
+        "truncated": total > keys.len(),
+        "keys": keys,
+    }))
+}
+
+/// `editor.loc_key_new`.
+fn loc_key_new(world: &mut World, params: &Value) -> Result<Value, RpcError> {
+    let text = str_param(params, "text")?.to_owned();
+    let key = match params.get("key") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.clone()),
+        Some(_) => return Err(RpcError::invalid_params("`key` must be a string")),
+    };
+    let out = super::keys::create_key(world, &text, key.as_deref()).map_err(|e| rpc(&e))?;
+    let undo_depth = world.get_resource::<UndoStack>().map_or(0, UndoStack::undo_depth);
+    Ok(json!({
+        "key": out.key,
+        "value": out.value,
+        "file": out.file,
+        "locale": out.locale,
+        "created": out.created,
+        "viewport": out.viewport,
+        "undo_depth": undo_depth,
+    }))
+}
+
+/// `editor.loc_key_pick`.
+fn loc_key_pick(world: &mut World, params: &Value) -> Result<Value, RpcError> {
+    let entity = crate::undo_agent::live_entity(world, params, "entity")?;
+    regia_agent::require_not_feed_owned(world, entity)?;
+    let component = str_param(params, "component")?.to_owned();
+    let path = params
+        .get("path")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let key = str_param(params, "key")?.trim().to_owned();
+    let current = crate::command::read_property(world, entity, &component, &path).map_err(|e| {
+        RpcError::not_found(
+            e.to_string(),
+            "see editor/scene get_entity for component and field names; list elements are `name[i]`",
+        )
+    })?;
+    let Some(before) = current.try_downcast_ref::<String>().cloned() else {
+        return Err(rpc(&err(
+            "not_text",
+            format!("`{component}.{path}` is not a text (String) field"),
+        )));
+    };
+    let catalog = super::keys::catalog(world).map_err(|e| rpc(&e))?;
+    let Some(entry) = catalog.get(&key) else {
+        return Err(rpc(&err(
+            "key_not_found",
+            format!(
+                "the project defines no key `{key}`; editor.loc_keys lists them, editor.loc_key_new adds one"
+            ),
+        )));
+    };
+    let text = entry.shown().map(str::to_owned);
+    let value = super::keys::field_value(&key);
+    let mut command =
+        crate::command::SetProperty::capture(world, entity, &component, &path, Box::new(value.clone()))
+            .map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    // Agent edits are discrete steps: never merged into a neighboring edit.
+    command.coalesce = false;
+    crate::command::EditorCommand::apply(&mut command, world);
+    let undo_depth = crate::undo_agent::push_discrete(world, Box::new(command));
+    let viewport_text = world
+        .get_resource::<regia_ui::localization::Localization>()
+        .map(|loc| loc.resolve(&key, &[]));
+    Ok(json!({
+        "entity": entity.to_bits(),
+        "component": component,
+        "path": path,
+        "before": before,
+        "value": value,
+        "key": key,
+        "locale": catalog.locale,
+        "text": text,
+        "viewport_text": viewport_text,
+        "undo_depth": undo_depth,
+    }))
+}
+
+const KEYS_PARAMS: &[ParamSchema] = &[
+    param(
+        "search",
+        "string",
+        false,
+        "Case-insensitive text in the key, its source text or its text in the preview locale.",
+    ),
+    param(
+        "limit",
+        "integer",
+        false,
+        "Most keys returned (default 200, at most 500).",
+    ),
+];
+
+const KEY_NEW_PARAMS: &[ParamSchema] = &[
+    param(
+        "text",
+        "string",
+        true,
+        "The source-locale text of the new message (a Fluent pattern).",
+    ),
+    param(
+        "key",
+        "string",
+        false,
+        "The message id; default one made from the text (lowercase words joined by `-`, made unique).",
+    ),
+];
+
+const KEY_PICK_PARAMS: &[ParamSchema] = &[
+    param(
+        "entity",
+        "integer",
+        true,
+        "The entity (bits, as scene.query_entities returns).",
+    ),
+    param(
+        "component",
+        "string",
+        true,
+        "The component type name, e.g. \"WorldMarker\".",
+    ),
+    param(
+        "path",
+        "string",
+        false,
+        "The text field's path in the component (empty: the component itself is the text).",
+    ),
+    param(
+        "key",
+        "string",
+        true,
+        "A key the project defines (editor.loc_keys).",
+    ),
+];
+
+const TEXT_PICK_PARAMS: &[ParamSchema] = &[
+    param(
+        "x",
+        "number",
+        false,
+        "The point's x in the world's UI window pixels (with `y`).",
+    ),
+    param(
+        "y",
+        "number",
+        false,
+        "The point's y in the world's UI window pixels (with `x`).",
+    ),
+    param(
+        "world",
+        "string",
+        false,
+        "`edit` or `play`; default: `play` while a session runs, else `edit`.",
+    ),
+    param(
+        "jump",
+        "boolean",
+        false,
+        "Select the picked text's first key in the Localization panel and bring it forward.",
+    ),
+    param(
+        "enabled",
+        "boolean",
+        false,
+        "Turn the viewport hover picker and its floating panel on or off.",
+    ),
+];
+
 /// The Localization panel's agent surface.
 #[must_use]
 pub fn methods() -> Vec<(MethodSchema, Handler)> {
@@ -697,6 +1017,92 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                 permission: Permission::EditScene,
             },
             preview_locale as Handler,
+        ),
+        (
+            MethodSchema {
+                name: "editor.loc_variants",
+                tool: "loc_variants",
+                description: "Localized asset variants: the assets with a per-locale replacement under \
+                    assets/localized/<locale>/ (the path the runtime resolves), which target locales each one has and \
+                    lacks, and per-locale coverage. Scans assets/localized/ only.",
+                params: VARIANTS_PARAMS,
+                result: "{ source, locales, total, page, pages, page_size, rows: [{ base, base_exists, present, \
+                    missing }], coverage: [{ locale, variants, bases, percent }] }",
+                mutating: false,
+                permission: Permission::Read,
+            },
+            loc_variants as Handler,
+        ),
+        (
+            MethodSchema {
+                name: "editor.loc_variant_create",
+                tool: "loc_variant_create",
+                description: "Make a localized variant: copy the asset to assets/localized/<locale>/<path> with a new \
+                    .meta id (same importer and settings); one editor undo step (editor.undo removes the copy). Moving \
+                    or renaming the base later carries its variants along.",
+                params: VARIANT_CREATE_PARAMS,
+                result: "{ variant, base, locale, meta, undo_depth }",
+                mutating: true,
+                permission: Permission::Assets,
+            },
+            loc_variant_create as Handler,
+        ),
+        (
+            MethodSchema {
+                name: "editor.loc_keys",
+                tool: "loc_keys",
+                description: "The project's localization keys for text fields: each key with its source text and its \
+                    text in the preview locale, and the field value that shows it (`loc:<key>`); search and a limit.",
+                params: KEYS_PARAMS,
+                result: "{ source, locale, total, truncated, keys: [{ key, value, source_text, text }] }",
+                mutating: false,
+                permission: Permission::Read,
+            },
+            loc_keys as Handler,
+        ),
+        (
+            MethodSchema {
+                name: "editor.loc_key_new",
+                tool: "loc_key_new",
+                description: "Make a new localization key from a text: `key = text` is appended to the source locale's \
+                    file (main.ftl, else its first file), atomically; one editor undo step. The edit viewport's \
+                    Localization takes the message at once.",
+                params: KEY_NEW_PARAMS,
+                result: "{ key, value, file, locale, created, viewport, undo_depth }",
+                mutating: true,
+                permission: Permission::Assets,
+            },
+            loc_key_new as Handler,
+        ),
+        (
+            MethodSchema {
+                name: "editor.loc_key_pick",
+                tool: "loc_key_pick",
+                description: "Point a text field at a localization key: the field (a String) is set to `loc:<key>` as \
+                    the Inspector's key picker does; one editor undo step. Returns the key's text in the preview \
+                    locale and what the viewport's Localization resolves it to.",
+                params: KEY_PICK_PARAMS,
+                result: "{ entity, component, path, before, value, key, locale, text, viewport_text, undo_depth }",
+                mutating: true,
+                permission: Permission::EditScene,
+            },
+            loc_key_pick as Handler,
+        ),
+        (
+            MethodSchema {
+                name: "editor.loc_text_pick",
+                tool: "loc_text_pick",
+                description: "The text picker: read the runtime UI text at a point (UI window pixels) of the edit or the \
+                    play world: its localization keys, source text and shown translation; `jump` selects the first \
+                    key's row in the Localization panel; `enabled` turns the viewport hover picker on or off. A play \
+                    pick is read on the next frame (`pending`); call again without a point to read it. View state only.",
+                params: TEXT_PICK_PARAMS,
+                result: "{ enabled, pending, pick: { world, entity, name, x, y, text, localized, locale, source_locale, \
+                    keys: [{ key, args: [[name, value]], source, translation }] } | null, jumped: { key, locale, page } | null }",
+                mutating: true,
+                permission: Permission::EditScene,
+            },
+            super::text_pick::loc_text_pick as Handler,
         ),
     ]
 }

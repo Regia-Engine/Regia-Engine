@@ -453,26 +453,22 @@ pub fn project_points(
     rect: egui::Rect,
     points: &[Vec3],
 ) -> Vec<egui::Pos2> {
-    let (eye, target, _) = super::preview::orbit_camera(globals, orbit);
-    let view = regia_core::glam::camera::rh::view::look_at_mat4(eye, target, Vec3::Y);
-    let aspect = rect.width() / rect.height().max(1.0);
-    let proj = regia_core::glam::camera::rh::proj::directx::perspective(
-        std::f32::consts::FRAC_PI_4,
-        aspect.max(0.01),
-        0.01,
-        1000.0,
-    );
-    let vp = proj * view;
+    let vp = overlay_projection(globals, orbit, rect);
     points
         .iter()
-        .map(|p| {
-            let p = vp.project_point3(*p);
-            egui::pos2(
-                rect.center().x + p.x * rect.width() * 0.5,
-                rect.center().y - p.y * rect.height() * 0.5,
-            )
-        })
+        .map(|&point| super::preview::screen_point(vp, rect, point))
         .collect()
+}
+
+fn overlay_projection(globals: &[Mat4], orbit: [f32; 3], rect: egui::Rect) -> Mat4 {
+    let (eye, target, _) = super::preview::orbit_camera(globals, orbit);
+    let view = regia_core::glam::camera::rh::view::look_at_mat4(eye, target, Vec3::Y);
+    regia_core::glam::camera::rh::proj::directx::perspective(
+        std::f32::consts::FRAC_PI_4,
+        rect.aspect_ratio().max(0.01),
+        0.01,
+        1000.0,
+    ) * view
 }
 
 /// The ghost poses' object-space joint matrices, `(offset, globals)` per ghost.
@@ -494,6 +490,50 @@ pub fn ghost_globals(
         .collect()
 }
 
+/// The theme color and coverage of the ghost `offset` steps from the playhead: before it from
+/// the z-axis gizmo token, after it from the ok accent, with coverage falling off with distance
+/// from the onion opacity.
+pub(crate) fn ghost_tint(
+    tokens: &crate::theme::ThemeTokens,
+    options: &ClipPreviewOptions,
+    offset: i32,
+) -> (egui::Color32, f32) {
+    let base = if offset < 0 {
+        tokens.overlay.gizmo_z
+    } else {
+        tokens.accents.ok
+    };
+    (base, ghost_alpha(options, offset))
+}
+
+/// The coverage of the ghost `offset` steps from the playhead: the onion opacity, falling off
+/// linearly with distance and never below 0.05.
+pub(crate) fn ghost_alpha(options: &ClipPreviewOptions, offset: i32) -> f32 {
+    let nearest = f32::from(options.onion.before.max(options.onion.after).max(1));
+    let fade = 1.0 - (offset.unsigned_abs() as f32 - 1.0) / nearest;
+    (options.onion.opacity * fade).clamp(0.05, 1.0)
+}
+
+/// The onion ghosts as translucent mesh poses for the skinned preview.
+#[must_use]
+pub(crate) fn ghost_meshes(
+    tokens: &crate::theme::ThemeTokens,
+    options: &ClipPreviewOptions,
+    ghosts: &[(i32, Vec<Mat4>)],
+) -> Vec<super::preview_mesh::Ghost> {
+    ghosts
+        .iter()
+        .map(|(offset, globals)| {
+            let (color, alpha) = ghost_tint(tokens, options, *offset);
+            super::preview_mesh::Ghost {
+                globals: globals.as_slice().into(),
+                color,
+                alpha,
+            }
+        })
+        .collect()
+}
+
 /// Paints the floor (grid and root path) and the ghost skeletons over the clip preview in
 /// `rect`. Colors come from the theme: the grid from the overlay grid tokens, the path from the
 /// active accent, ghosts before the playhead from the z-axis gizmo token and after it from the
@@ -509,7 +549,33 @@ pub fn paint_overlays(
     floor: Option<&(Vec<[Vec3; 2]>, Vec<Vec3>)>,
     ghosts: &[(i32, Vec<Mat4>)],
 ) {
+    paint_overlays_projected(
+        painter,
+        (rect, overlay_projection(globals, orbit, rect)),
+        skeleton,
+        globals,
+        options,
+        floor,
+        ghosts,
+    );
+}
+
+pub(crate) fn paint_overlays_projected(
+    painter: &egui::Painter,
+    (rect, projection): (egui::Rect, Mat4),
+    skeleton: &Skeleton,
+    globals: &[Mat4],
+    options: &ClipPreviewOptions,
+    floor: Option<&(Vec<[Vec3; 2]>, Vec<Vec3>)>,
+    ghosts: &[(i32, Vec<Mat4>)],
+) {
     let _span = tracing::info_span!(target: "regia_editor", "anim_clip_overlays").entered();
+    let project = |points: &[Vec3]| {
+        points
+            .iter()
+            .map(|&point| super::preview::screen_point(projection, rect, point))
+            .collect::<Vec<_>>()
+    };
     let tokens = crate::theme::ui_tokens(painter.ctx());
     let ground = globals
         .iter()
@@ -519,33 +585,22 @@ pub fn paint_overlays(
     if let Some((grid, path)) = floor {
         let lift = |p: Vec3| Vec3::new(p.x, ground, p.z);
         let ends: Vec<Vec3> = grid.iter().flat_map(|[a, b]| [lift(*a), lift(*b)]).collect();
-        let screen = project_points(globals, orbit, rect, &ends);
+        let screen = project(&ends);
         for [a, b] in screen.as_chunks::<2>().0 {
             painter.line_segment([*a, *b], egui::Stroke::new(1.0, tokens.overlay.grid_minor));
         }
         if path.len() > 1 {
             let lifted: Vec<Vec3> = path.iter().map(|p| lift(*p)).collect();
             painter.add(egui::Shape::line(
-                project_points(globals, orbit, rect, &lifted),
+                project(&lifted),
                 egui::Stroke::new(2.0, tokens.accents.active),
             ));
         }
     }
-    let nearest = f32::from(options.onion.before.max(options.onion.after).max(1));
     for (offset, ghost) in ghosts {
-        let base = if *offset < 0 {
-            tokens.overlay.gizmo_z
-        } else {
-            tokens.accents.ok
-        };
-        let fade = 1.0 - (offset.unsigned_abs() as f32 - 1.0) / nearest;
-        let color = base.gamma_multiply((options.onion.opacity * fade).clamp(0.05, 1.0));
-        let points = project_points(
-            globals,
-            orbit,
-            rect,
-            &ghost.iter().map(|m| m.w_axis.truncate()).collect::<Vec<_>>(),
-        );
+        let (base, alpha) = ghost_tint(&tokens, options, *offset);
+        let color = base.gamma_multiply(alpha);
+        let points = project(&ghost.iter().map(|m| m.w_axis.truncate()).collect::<Vec<_>>());
         for (i, parent) in skeleton.parents.iter().enumerate() {
             if let (Some(a), Some(b)) = (points.get(i), parent.and_then(|p| points.get(p as usize))) {
                 painter.line_segment([*a, *b], egui::Stroke::new(2.0, color));
@@ -633,6 +688,42 @@ mod tests {
         assert_eq!(times, vec![(1, 0.35)]);
         o.onion.before = 200;
         assert!(o.onion_times(0.99, 100.0).len() <= usize::from(MAX_GHOSTS) + 1);
+    }
+
+    #[test]
+    fn ani_15_ghost_meshes_use_before_and_after_tokens_and_fade() {
+        let rig = PreviewRig::demo();
+        let walk = rig.clip("Walk").expect("walk");
+        let tokens = crate::theme::ThemeTokens::default();
+        let o = ClipPreviewOptions {
+            onion: OnionSkin {
+                enabled: true,
+                before: 2,
+                after: 2,
+                step: 0.1,
+                opacity: 0.8,
+            },
+            ..ClipPreviewOptions::default()
+        };
+        let ghosts = ghost_globals(&o, walk, &rig.skeleton, walk.duration * 0.5);
+        let meshes = ghost_meshes(&tokens, &o, &ghosts);
+        assert_eq!(meshes.len(), 4);
+        for ((offset, globals), mesh) in ghosts.iter().zip(&meshes) {
+            let expected = if *offset < 0 {
+                tokens.overlay.gizmo_z
+            } else {
+                tokens.accents.ok
+            };
+            assert_eq!(mesh.color, expected, "ghost {offset}");
+            assert_eq!(&mesh.globals[..], &globals[..], "ghost {offset} keeps its pose");
+            assert!(
+                mesh.alpha > 0.0 && mesh.alpha < 1.0,
+                "ghost {offset} is translucent"
+            );
+        }
+        let alpha = |offset| ghost_tint(&tokens, &o, offset).1;
+        assert!(alpha(-1) > alpha(-2), "farther ghosts fade");
+        assert!(alpha(1) > alpha(2), "farther ghosts fade");
     }
 
     #[test]

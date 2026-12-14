@@ -156,6 +156,14 @@ impl PackageStore {
                     continue;
                 }
                 let manifest = read_limited(&dir.join(MANIFEST_FILE), MAX_MANIFEST_BYTES)
+                    .or_else(|_| {
+                        read_limited(&dir.join(format!("{MANIFEST_FILE}.br")), MAX_MANIFEST_BYTES).and_then(
+                            |br| {
+                                regia_viewer_pack::brotli::decompress(&br, MAX_MANIFEST_BYTES)
+                                    .map_err(StoreError::from)
+                            },
+                        )
+                    })
                     .and_then(|bytes| Manifest::parse(&bytes).map_err(StoreError::from));
                 let (package_id, problem) = match manifest {
                     Ok(manifest) => (package_id(&manifest).to_owned(), None),
@@ -270,6 +278,15 @@ pub struct DirSource(pub PathBuf);
 
 impl PackageSource for DirSource {
     fn get(&mut self, path: &str, limit: u64) -> Result<Vec<u8>, StoreError> {
-        read_limited(&self.0.join(path), limit)
+        let plain = self.0.join(path);
+        if plain.is_file() {
+            return read_limited(&plain, limit);
+        }
+        let br = self.0.join(format!("{path}.br"));
+        if br.is_file() {
+            let compressed = read_limited(&br, limit.saturating_add(64))?;
+            return regia_viewer_pack::brotli::decompress(&compressed, limit).map_err(StoreError::from);
+        }
+        read_limited(&plain, limit)
     }
 }

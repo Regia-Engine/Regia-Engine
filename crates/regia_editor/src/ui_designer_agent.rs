@@ -972,6 +972,23 @@ fn frame_json(frame: &PreviewFrame, only_visible: bool) -> Value {
 
 /// `editor.ui_designer_preview`.
 fn ui_designer_preview(world: &mut World, params: &Value) -> Result<Value, RpcError> {
+    let themed_param = match params.get("themed") {
+        None => None,
+        Some(Value::Bool(b)) => Some(*b),
+        Some(_) => {
+            return Err(rpc(DesignerError::new("bad_value", "themed is a boolean")));
+        }
+    };
+    let themed = if let Some(on) = themed_param {
+        let mut state =
+            world.get_resource_or_insert_with(crate::ui_designer_panel::UiDesignerPanelState::default);
+        state.set_themed(on);
+        state.themed()
+    } else {
+        world
+            .get_resource::<crate::ui_designer_panel::UiDesignerPanelState>()
+            .is_some_and(crate::ui_designer_panel::UiDesignerPanelState::themed)
+    };
     let root = project_root(world);
     let choice = runtime_theme_choice(world);
     let mut runtime = world
@@ -1029,6 +1046,7 @@ fn ui_designer_preview(world: &mut World, params: &Value) -> Result<Value, RpcEr
         out["locale"] = json!(doc.preview.locale);
         out["pseudo"] = json!(doc.preview.pseudo);
         out["theme"] = json!(doc.preview.theme);
+        out["themed"] = json!(themed);
         out["revision"] = json!(doc.revision());
         out["interactive"] = json!(runtime.interactive);
         out["commands"] = json!(commands);
@@ -1593,8 +1611,14 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                         required: false,
                         description: "Theme editor.ui_designer_render (and the panel's themed preview) draws with; sticks to the document; null: the active theme.",
                     },
+                    ParamSchema {
+                        name: "themed",
+                        kind: "boolean",
+                        required: false,
+                        description: "Toggle the UI Designer panel's Themed (GPU runtime) preview mode (ADR-13681).",
+                    },
                 ],
-                result: "{ size, safe_area, scale, outside_safe_area: [path], truncated, nodes: [{ path, item, name, kind, rect, clip, visible, layout_dir, text, box_model_bands, outside_safe_area }], lists: [{ path, items, row_height, materialized, first_visible_key }], scale_override, scale_mode, dpi, box_model, locale, pseudo, theme, revision }",
+                result: "{ size, safe_area, scale, outside_safe_area: [path], truncated, nodes: [{ path, item, name, kind, rect, clip, visible, layout_dir, text, box_model_bands, outside_safe_area }], lists: [{ path, items, row_height, materialized, first_visible_key }], scale_override, scale_mode, dpi, box_model, locale, pseudo, theme, themed, revision }",
                 mutating: false,
                 permission: Permission::Read,
             },

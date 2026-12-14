@@ -96,7 +96,8 @@ fn drive(app: &mut App, body: Entity, kp: f32, kd: f32, max_torque: Vec3) {
 
 /// The load of the arm about its joint is `m g L/2`. The drive is an implicit spring that rapier solves once per substep
 /// without warm starting, so it holds the load with some fraction of `kp` (ADR-2564): the sag is at least `load / kp`
-/// and within a small factor of it. The torque read-back reports the load itself.
+/// and within a small factor of it. The torque read-back reports the load itself. On phys_v2 the same
+/// spring keeps its warm start across per-frame limit writes (ADR-15067), so the read-back is the load.
 #[test]
 fn the_drive_holds_a_load_near_the_authored_stiffness() {
     let mut app = app();

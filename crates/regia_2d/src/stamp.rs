@@ -148,6 +148,16 @@ fn transform_gid(raw: u32, op: StampOp) -> u32 {
     raw
 }
 
+impl StampOp {
+    /// One tile `raw` (a GID with its flip bits) turned or mirrored by this op: its flip bits are
+    /// replaced by those that act as this op applied after the old ones, so a scene tile's
+    /// orientation (`TileFlags::orientation`) turns with it. 0 (no tile) stays 0.
+    #[must_use]
+    pub fn apply_to_gid(self, raw: u32) -> u32 {
+        transform_gid(raw, self)
+    }
+}
+
 /// A rectangle of raw GIDs (flip bits included), row 0 on top; 0 is an empty cell.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Stamp {

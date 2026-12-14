@@ -12,9 +12,10 @@
 use std::collections::HashMap;
 
 use regia_animation::events::AnimNotify;
-use regia_app::{App, Plugin, Update};
+use regia_app::{App, Plugin, PostUpdate, PostUpdateSet};
 use regia_audio::{Audio, FootstepBank, FootstepEvent, SoundAssets};
 use regia_core::math::Vec3;
+use regia_ecs::ecs::message::{MessageCursor, Messages};
 use regia_ecs::prelude::*;
 use regia_scene::GlobalTransform;
 use regia_terrain::Terrain;
@@ -87,6 +88,11 @@ pub struct FootstepTracker {
     pub steps: u64,
     /// Foot notifies ignored (no `FootstepWalker` on the entity, or no bank set for any surface).
     pub ignored: u64,
+    /// Terrain lookup kept across steps: a step that falls through to the terrain layer reuses
+    /// it instead of building and matching a new query per foot.
+    terrains: Option<QueryState<&'static Terrain>>,
+    /// Times `terrains` was built.
+    terrain_query_builds: u64,
 }
 
 /// The ground speed between two steps: distance over time, `None` for the first step, a gap
@@ -105,75 +111,114 @@ pub fn stride_speed(previous: Option<(Vec3, f64)>, position: Vec3, now: f64) -> 
     speed.is_finite().then_some(speed)
 }
 
-/// What [`play_footsteps`] plays through: the bank, the mixer and the registered sounds.
-type FootstepOutput<'w> = (
-    Option<ResMut<'w, FootstepBank>>,
-    Option<ResMut<'w, Audio>>,
-    Option<Res<'w, SoundAssets>>,
-);
-
-/// `Update` system: turns foot notifies into footsteps (inert without a [`FootstepBank`]).
-pub fn play_footsteps(
-    mut notifies: MessageReader<AnimNotify>,
-    time: Res<regia_app::Time>,
-    (bank, audio, sounds): FootstepOutput<'_>,
-    probe: Option<Res<FootstepSurfaceProbe>>,
-    mut tracker: ResMut<FootstepTracker>,
-    walkers: Query<(&FootstepWalker, Option<&GlobalTransform>)>,
-    terrains: Query<&Terrain>,
-) {
-    let (Some(mut bank), Some(mut audio)) = (bank, audio) else {
-        notifies.clear();
+/// `PostUpdate` system: turns foot notifies into footsteps (inert without a [`FootstepBank`]).
+pub fn play_footsteps(world: &mut World, mut cursor: Local<MessageCursor<AnimNotify>>) {
+    let active = world.contains_resource::<FootstepBank>() && world.contains_resource::<Audio>();
+    if !world.contains_resource::<Messages<AnimNotify>>() {
         return;
-    };
-    let _span = tracing::trace_span!("play_footsteps").entered();
-    let now = time.elapsed().as_secs_f64();
-    for notify in notifies.read() {
-        if !notify.name.starts_with(bank.notify_prefix.as_str()) {
-            continue;
-        }
-        let Ok((walker, global)) = walkers.get(notify.entity) else {
-            tracker.ignored += 1;
-            continue;
-        };
-        let origin = global.map(GlobalTransform::translation).unwrap_or_default();
-        let position = origin - Vec3::new(0.0, walker.foot_offset_m, 0.0);
-        let surface = walker
-            .surface
-            .clone()
-            .or_else(|| probe.as_ref().and_then(|p| (p.0)(position)))
-            .or_else(|| {
-                terrain_layer_at(terrains.iter(), position.x, position.z)
-                    .map(|layer| bank.surface_for_layer(layer).to_string())
-            });
-        let measured = stride_speed(tracker.last.get(&notify.entity).copied(), position, now);
-        tracker.last.insert(notify.entity, (position, now));
-        let event = FootstepEvent {
-            walker: notify.entity.to_bits(),
-            position,
-            surface,
-            speed_m_per_s: walker
-                .speed_m_per_s
-                .or(measured)
-                .unwrap_or(bank.walk_speed_m_per_s),
-            weight_kg: walker.weight_kg,
-        };
-        match bank.play(&mut audio, sounds.as_deref(), &event) {
-            Ok(Some(_)) => tracker.steps += 1,
-            Ok(None) => tracker.ignored += 1,
-            Err(error) => {
-                tracker.ignored += 1;
-                tracing::warn!(target: "regia_framework", "footstep not played: {error}");
-            }
-        }
     }
-    let alive: Vec<Entity> = tracker
-        .last
-        .keys()
-        .copied()
-        .filter(|e| walkers.contains(*e))
-        .collect();
-    tracker.last.retain(|e, _| alive.contains(e));
+    world.resource_scope(|world, messages: Mut<Messages<AnimNotify>>| {
+        if !active {
+            cursor.clear(&messages);
+            return;
+        }
+        for notify in cursor.read(&messages) {
+            let matches = world
+                .get_resource::<FootstepBank>()
+                .is_some_and(|bank| notify.name.starts_with(&bank.notify_prefix));
+            if !matches || crate::notify_bindings::owns_footstep(world, notify) {
+                continue;
+            }
+            let offset = world
+                .get::<FootstepWalker>(notify.entity)
+                .map_or(0.0, |w| w.foot_offset_m);
+            let at = world
+                .get::<GlobalTransform>(notify.entity)
+                .map(GlobalTransform::translation)
+                .unwrap_or_default()
+                - Vec3::Y * offset;
+            play_bound_footstep(world, notify, at);
+        }
+    });
+    if active {
+        prune_footstep_tracker(world);
+    }
+}
+
+/// Release stride history for despawned characters even on frames without foot notifies.
+pub(crate) fn prune_footstep_tracker(world: &mut World) {
+    if world.contains_resource::<FootstepTracker>() {
+        world.resource_scope(|world, mut tracker: Mut<FootstepTracker>| {
+            tracker
+                .last
+                .retain(|entity, _| world.get::<FootstepWalker>(*entity).is_some());
+        });
+    }
+}
+
+/// Shared consumer for legacy notifies and bound bank events; same surface, speed and RNG path.
+pub(crate) fn play_bound_footstep(world: &mut World, notify: &AnimNotify, position: Vec3) -> bool {
+    let _span = tracing::trace_span!("play_footsteps").entered();
+    if !world.contains_resource::<FootstepBank>() || !world.contains_resource::<Audio>() {
+        return false;
+    }
+    let Some(walker) = world.get::<FootstepWalker>(notify.entity).cloned() else {
+        if let Some(mut tracker) = world.get_resource_mut::<FootstepTracker>() {
+            tracker.ignored += 1;
+        }
+        return false;
+    };
+    let now = world.resource::<regia_app::Time>().elapsed().as_secs_f64();
+    world.resource_scope(|world, mut tracker: Mut<FootstepTracker>| {
+        world.resource_scope(|world, mut bank: Mut<FootstepBank>| {
+            let surface = walker
+                .surface
+                .clone()
+                .or_else(|| {
+                    world
+                        .get_resource::<FootstepSurfaceProbe>()
+                        .and_then(|p| (p.0)(position))
+                })
+                .or_else(|| {
+                    if tracker.terrains.is_none() {
+                        tracker.terrain_query_builds += 1;
+                        tracker.terrains = Some(world.query::<&Terrain>());
+                    }
+                    let terrains = tracker.terrains.as_mut()?;
+                    terrain_layer_at(terrains.iter(world), position.x, position.z)
+                        .map(|layer| bank.surface_for_layer(layer).to_string())
+                });
+            let measured = stride_speed(tracker.last.get(&notify.entity).copied(), position, now);
+            tracker.last.insert(notify.entity, (position, now));
+            let event = FootstepEvent {
+                walker: notify.entity.to_bits(),
+                position,
+                surface,
+                speed_m_per_s: walker
+                    .speed_m_per_s
+                    .or(measured)
+                    .unwrap_or(bank.walk_speed_m_per_s),
+                weight_kg: walker.weight_kg,
+            };
+            world.resource_scope(|world, mut audio: Mut<Audio>| {
+                match bank.play(&mut audio, world.get_resource::<SoundAssets>(), &event) {
+                    Ok(Some(_)) => {
+                        tracker.steps += 1;
+                        true
+                    }
+                    Ok(None) => {
+                        tracker.ignored += 1;
+                        false
+                    }
+                    Err(error) => {
+                        tracker.ignored += 1;
+                        tracing::warn!(target: "regia_framework", "footstep not played: {error}");
+                        false
+                    }
+                }
+            })
+        })
+    })
 }
 
 /// Adds [`play_footsteps`] and the [`FootstepTracker`]. `regia::DefaultPlugins` includes it;
@@ -184,7 +229,12 @@ impl Plugin for FootstepPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<FootstepTracker>()
             .add_message::<AnimNotify>()
-            .add_systems(Update, play_footsteps);
+            .add_systems(
+                PostUpdate,
+                play_footsteps
+                    .after(PostUpdateSet::TransformPropagate)
+                    .after(PostUpdateSet::AudioSync),
+            );
     }
 }
 
@@ -258,6 +308,40 @@ mod tests {
         let tracker = app.world().resource::<FootstepTracker>();
         assert_eq!(tracker.steps, 40, "only the foot notifies are steps");
         assert_eq!(app.world().resource::<FootstepBank>().played(), 40);
+    }
+
+    #[test]
+    fn terrain_resolved_steps_reuse_one_terrain_query() {
+        let mut app = app_with_bank();
+        let walkers: Vec<Entity> = (0..3)
+            .map(|i| {
+                app.world_mut()
+                    .spawn((
+                        FootstepWalker::default(),
+                        GlobalTransform(Transform::from_translation(Vec3::X * i as f32).compute_affine()),
+                    ))
+                    .id()
+            })
+            .collect();
+        for frame in 0..4 {
+            for &walker in &walkers {
+                notify(
+                    &mut app,
+                    walker,
+                    if frame % 2 == 0 {
+                        "Footstep_L"
+                    } else {
+                        "Footstep_R"
+                    },
+                );
+            }
+            app.update();
+        }
+        let tracker = app.world().resource::<FootstepTracker>();
+        assert_eq!(tracker.steps, 12);
+        assert_eq!(tracker.terrain_query_builds, 1);
+        let bank = app.world().resource::<FootstepBank>();
+        assert!(bank.recent().all(|play| play.surface == "gravel"));
     }
 
     #[test]

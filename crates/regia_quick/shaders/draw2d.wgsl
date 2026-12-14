@@ -116,14 +116,18 @@ fn cross2(a: vec2<f32>, b: vec2<f32>) -> f32 {
 
 // Signed distance from `p` to the triangle `a b c` of either winding (negative inside): the
 // nearest edge's distance, negative when `p` lies on the inner side of all three edges. A
-// degenerate triangle is never inside.
+// degenerate triangle (`!(abs(area) > 1e-6)`) returns a positive distance outside the
+// anti-aliasing band so coverage clamps to zero.
 fn triangle_distance(p: vec2<f32>, a: vec2<f32>, b: vec2<f32>, c: vec2<f32>) -> f32 {
-    let d = min(min(segment_distance(p, a, b), segment_distance(p, b, c)), segment_distance(p, c, a));
     let area = cross2(b - a, c - a);
+    if (!(abs(area) > 1.0e-6)) {
+        return 1.0;
+    }
+    let d = min(min(segment_distance(p, a, b), segment_distance(p, b, c)), segment_distance(p, c, a));
     let s0 = cross2(b - a, p - a) * area;
     let s1 = cross2(c - b, p - b) * area;
     let s2 = cross2(a - c, p - c) * area;
-    let inside = abs(area) > 1.0e-6 && s0 >= 0.0 && s1 >= 0.0 && s2 >= 0.0;
+    let inside = s0 >= 0.0 && s1 >= 0.0 && s2 >= 0.0;
     return select(d, -d, inside);
 }
 

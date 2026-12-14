@@ -365,7 +365,9 @@ pub(super) fn record_shadow_passes(
                 timestamp_writes: None,
                 ..Default::default()
             });
-            let mut tally = crate::frame_stats::DrawTally::with_texture_table(texture_table_group.as_ref());
+            let (shadow_target_name, shadow_targets) = shadow_target(kind, static_view.is_some());
+            let mut tally = crate::frame_stats::DrawTally::with_texture_table(texture_table_group.as_ref())
+                .recording_targets("shadows", "shadow", shadow_target_name, shadow_targets);
             let instanced_shadow = instanced.as_ref().and_then(|inst| {
                 inst.3
                     .as_ref()
@@ -374,6 +376,8 @@ pub(super) fn record_shadow_passes(
             let instanced_jobs = instanced_shadow.map(|(pipe, obj_bg, job_lists, mask_pipe)| InstancedJobs {
                 batch: &batch,
                 job_lists,
+                draws,
+                job_casters,
                 meshes: &*meshes,
                 materials: &*materials,
                 graph_sets,
@@ -386,6 +390,7 @@ pub(super) fn record_shadow_passes(
                 kind,
                 trims,
                 vis_shadow_drawn,
+                alpha_tested_shadows,
             });
             // A kind culled in two phases (`shadow_two_phase`) draws phase 1's survivors here.
             let culled_kind = instanced_jobs.is_some() && occlusion.kind_active(usize::from(kind));
@@ -401,7 +406,8 @@ pub(super) fn record_shadow_passes(
                 let mut mesh_binds = crate::submission::PassBinds::new(trims);
                 for &(job_index, job) in &batch {
                     if job.page_clear {
-                        tally.set_pipeline(&mut pass, &page_clear_pipe);
+                        tally.set_pipeline_named(&mut pass, &page_clear_pipe, "shadow_page_clear");
+                        tally.identify(crate::frame_stats::DrawIdentity::default);
                         pass.set_viewport(
                             job.rect[0] as f32,
                             job.rect[1] as f32,
@@ -413,7 +419,7 @@ pub(super) fn record_shadow_passes(
                         pass.set_scissor_rect(job.rect[0], job.rect[1], job.rect[2], job.rect[3]);
                         tally.draw(&mut pass, 0..3, 0..1);
                     }
-                    tally.set_pipeline(&mut pass, &set.shadow);
+                    tally.set_pipeline_named(&mut pass, &set.shadow, "shadow");
                     tally.set_bind_group(&mut pass, 0, &tile_vp_bgs[job.slot], &[]);
                     if kind == 4 {
                         pass.set_viewport(
@@ -521,7 +527,8 @@ pub(super) fn record_shadow_passes(
                         ..Default::default()
                     });
                     let mut tally =
-                        crate::frame_stats::DrawTally::with_texture_table(texture_table_group.as_ref());
+                        crate::frame_stats::DrawTally::with_texture_table(texture_table_group.as_ref())
+                            .recording_targets("shadows", "shadow", shadow_target_name, shadow_targets);
                     let mut mesh_binds = crate::submission::PassBinds::new(trims);
                     draw_instanced_jobs(
                         &mut pass,
@@ -565,11 +572,14 @@ pub(super) fn record_shadow_passes(
                     timestamp_writes: None,
                     ..Default::default()
                 });
+                let (overlay_target_name, overlay_targets) = shadow_target(kind, false);
                 let mut tally =
-                    crate::frame_stats::DrawTally::with_texture_table(texture_table_group.as_ref());
+                    crate::frame_stats::DrawTally::with_texture_table(texture_table_group.as_ref())
+                        .recording_targets("shadows", "shadow", overlay_target_name, overlay_targets);
                 let mut mesh_binds = crate::submission::PassBinds::new(trims);
                 for &(job_index, job) in &jobs {
-                    tally.set_pipeline(&mut pass, blit);
+                    tally.set_pipeline_named(&mut pass, blit, "shadow_overlay_blit");
+                    tally.identify(crate::frame_stats::DrawIdentity::default);
                     tally.set_bind_group(&mut pass, 0, from_static, &[]);
                     pass.set_viewport(0.0, 0.0, csm_size as f32, csm_size as f32, 0.0, 1.0);
                     pass.set_scissor_rect(job.rect[0], job.rect[1], job.rect[2], job.rect[3]);
@@ -579,6 +589,8 @@ pub(super) fn record_shadow_passes(
                         inst.3.as_ref().map(|pipe| InstancedJobs {
                             batch: &single,
                             job_lists: &inst.1,
+                            draws,
+                            job_casters,
                             meshes: &*meshes,
                             materials: &*materials,
                             graph_sets,
@@ -591,6 +603,7 @@ pub(super) fn record_shadow_passes(
                             kind,
                             trims,
                             vis_shadow_drawn: false,
+                            alpha_tested_shadows,
                         })
                     });
                     match instanced_overlay.as_ref() {
@@ -604,7 +617,7 @@ pub(super) fn record_shadow_passes(
                             BatchDraw::Direct,
                         ),
                         None => {
-                            tally.set_pipeline(&mut pass, &set.shadow);
+                            tally.set_pipeline_named(&mut pass, &set.shadow, "shadow");
                             tally.set_bind_group(&mut pass, 0, &tile_vp_bgs[job.slot], &[]);
                             draw_direct_casters(
                                 &mut pass,
@@ -681,7 +694,7 @@ fn draw_direct_casters(
                 let Some(graph_pipe) = graph_set.shadow.as_ref().map(|pipe| pipe.get()) else {
                     continue;
                 };
-                tally.set_pipeline(pass, graph_pipe);
+                tally.set_pipeline_named(pass, graph_pipe, "material_graph_shadow");
                 tally.set_bind_group(pass, 2, &material.bg, material.offsets());
                 if graph_set.uv1 {
                     let Some(uv1) = mesh.uv1.as_ref() else {
@@ -693,12 +706,17 @@ fn draw_direct_casters(
             }
             // Double-sided casters use the cull-none pipeline.
             None if graph_bound || draw.cull_off != bound_cull_off => {
-                tally.set_pipeline(
+                tally.set_pipeline_named(
                     pass,
                     if draw.cull_off {
                         &set_ds.shadow
                     } else {
                         &set.shadow
+                    },
+                    if draw.cull_off {
+                        "shadow_double_sided"
+                    } else {
+                        "shadow"
                     },
                 );
                 graph_bound = false;
@@ -708,6 +726,7 @@ fn draw_direct_casters(
         }
         tally.set_bind_group(pass, 1, &object.bg, &[]);
         mesh_binds.mesh(pass, &mesh.vb, &mesh.ib);
+        tally.identify(|| super::forward_pass::draw_identity(draw));
         tally.draw_indexed(pass, mesh.indices(), mesh.base_vertex, 0..1);
     }
 }
@@ -982,6 +1001,28 @@ pub(super) fn record_translucent_shadows(
     }
 }
 
+/// Intermediate shadow target name(s) for frame-debugger draw records (ADR-11559).
+fn shadow_target(kind: u8, static_layer: bool) -> (&'static str, &'static [&'static str]) {
+    if kind == 4 {
+        return ("shadow_atlas", &["shadow_atlas"]);
+    }
+    if static_layer {
+        match kind {
+            0 => ("shadow_cascade_0_static", &["shadow_cascade_0_static"]),
+            1 => ("shadow_cascade_1_static", &["shadow_cascade_1_static"]),
+            2 => ("shadow_cascade_2_static", &["shadow_cascade_2_static"]),
+            _ => ("shadow_cascade_3_static", &["shadow_cascade_3_static"]),
+        }
+    } else {
+        match kind {
+            0 => ("shadow_cascade_0", &["shadow_cascade_0"]),
+            1 => ("shadow_cascade_1", &["shadow_cascade_1"]),
+            2 => ("shadow_cascade_2", &["shadow_cascade_2"]),
+            _ => ("shadow_cascade_3", &["shadow_cascade_3"]),
+        }
+    }
+}
+
 /// How [`draw_instanced_jobs`] draws each instanced batch.
 #[derive(Clone, Copy)]
 enum BatchDraw<'b> {
@@ -999,6 +1040,8 @@ enum BatchDraw<'b> {
 struct InstancedJobs<'a> {
     batch: &'a [(usize, &'a ShadowJob)],
     job_lists: &'a [Vec<crate::gpu_driven::InstanceBatch>],
+    draws: &'a [Draw],
+    job_casters: &'a [std::sync::Arc<[usize]>],
     meshes: &'a crate::key_hash::KeyMap<u64, MeshEntry>,
     materials: &'a crate::key_hash::KeyMap<u64, MaterialEntry>,
     graph_sets: &'a GraphSets,
@@ -1011,6 +1054,24 @@ struct InstancedJobs<'a> {
     kind: u8,
     trims: bool,
     vis_shadow_drawn: bool,
+    alpha_tested_shadows: bool,
+}
+
+/// The material key a shadow caster packs into its instanced shadow batch (`instance_lists.rs` /
+/// `shadow_two_phase.rs`): the real material for vertex-stage graphs and alpha-tested masked
+/// non-hair casters, `0` for every other caster.
+fn shadow_packed_material(
+    material: u64,
+    graph_vertex: bool,
+    alpha_mode: u32,
+    hair: bool,
+    alpha_tested_shadows: bool,
+) -> u64 {
+    if graph_vertex || shadow_batches_by_material(alpha_tested_shadows, alpha_mode, hair) {
+        material
+    } else {
+        0
+    }
 }
 
 /// One kind's jobs on the instanced path: per job its page clear, viewport and scissor, then its
@@ -1027,6 +1088,8 @@ fn draw_instanced_jobs(
     let InstancedJobs {
         batch,
         job_lists,
+        draws,
+        job_casters,
         meshes,
         materials,
         graph_sets,
@@ -1039,6 +1102,7 @@ fn draw_instanced_jobs(
         kind,
         trims,
         vis_shadow_drawn,
+        alpha_tested_shadows,
     } = *jobs;
     let phase2 = matches!(mode, BatchDraw::Phase2(_));
     // Vertex and index buffers stay bound across draws and pipelines in
@@ -1049,7 +1113,8 @@ fn draw_instanced_jobs(
         let batches: &[crate::gpu_driven::InstanceBatch] =
             job_lists.get(job_index).map_or(&[], Vec::as_slice);
         if job.page_clear && !phase2 {
-            tally.set_pipeline(pass, page_clear_pipe);
+            tally.set_pipeline_named(pass, page_clear_pipe, "shadow_page_clear");
+            tally.identify(crate::frame_stats::DrawIdentity::default);
             pass.set_viewport(
                 job.rect[0] as f32,
                 job.rect[1] as f32,
@@ -1061,7 +1126,7 @@ fn draw_instanced_jobs(
             pass.set_scissor_rect(job.rect[0], job.rect[1], job.rect[2], job.rect[3]);
             tally.draw(pass, 0..3, 0..1);
         }
-        tally.set_pipeline(pass, &pipe[0]);
+        tally.set_pipeline_named(pass, &pipe[0], "shadow_instanced");
         tally.set_bind_group(pass, 0, &tile_vp_bgs[job.slot], &[]);
         tally.set_bind_group(pass, 1, obj_bg, &[]);
         if kind == 4 {
@@ -1109,7 +1174,15 @@ fn draw_instanced_jobs(
                 _ => None,
             };
             if let Some((material, mask_pipe)) = masked {
-                tally.set_pipeline(pass, mask_pipe);
+                tally.set_pipeline_named(
+                    pass,
+                    mask_pipe,
+                    if group.double_sided {
+                        "shadow_mask_double_sided_instanced"
+                    } else {
+                        "shadow_mask_instanced"
+                    },
+                );
                 tally.set_bind_group(pass, 2, &material.bg, material.offsets());
                 // The next standard batch rebinds the opaque pipeline.
                 graph_bound = true;
@@ -1117,7 +1190,7 @@ fn draw_instanced_jobs(
             match graph {
                 _ if masked.is_some() => {}
                 Some((material, graph_pipe, uv1)) => {
-                    tally.set_pipeline(pass, graph_pipe);
+                    tally.set_pipeline_named(pass, graph_pipe, "material_graph_shadow_instanced");
                     tally.set_bind_group(pass, 2, &material.bg, material.offsets());
                     if uv1 {
                         let Some(uv1) = mesh.uv1.as_ref() else {
@@ -1128,7 +1201,15 @@ fn draw_instanced_jobs(
                     graph_bound = true;
                 }
                 None if graph_bound || group.double_sided != bound_ds => {
-                    tally.set_pipeline(pass, &pipe[usize::from(group.double_sided)]);
+                    tally.set_pipeline_named(
+                        pass,
+                        &pipe[usize::from(group.double_sided)],
+                        if group.double_sided {
+                            "shadow_double_sided_instanced"
+                        } else {
+                            "shadow_instanced"
+                        },
+                    );
                     graph_bound = false;
                     bound_ds = group.double_sided;
                 }
@@ -1138,6 +1219,35 @@ fn draw_instanced_jobs(
                 mesh_binds.mesh(pass, &mesh.vb, &mesh.ib);
                 bound_mesh = Some(group.mesh);
             }
+            tally.identify(|| {
+                let objects = job_casters
+                    .get(job_index)
+                    .map(|list| {
+                        list.iter()
+                            .filter_map(|&idx| draws.get(idx))
+                            .filter(|d| {
+                                let packed_material = shadow_packed_material(
+                                    d.material,
+                                    d.graph_vertex,
+                                    d.alpha_mode,
+                                    d.hair,
+                                    alpha_tested_shadows,
+                                );
+                                d.mesh == group.mesh
+                                    && d.cull_off == group.double_sided
+                                    && packed_material == group.material
+                            })
+                            .map(|d| d.object)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                crate::frame_stats::DrawIdentity {
+                    mesh: Some(group.mesh),
+                    material: (group.material != 0).then_some(group.material),
+                    objects,
+                    instances: Some(group.count),
+                }
+            });
             match mode {
                 BatchDraw::Direct => tally.draw_indexed(
                     pass,
@@ -1161,5 +1271,47 @@ fn draw_instanced_jobs(
             tally.forget_state();
             mesh_binds.forget();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::shadow_packed_material;
+
+    #[test]
+    fn shadow_packed_material_matches_instance_list_pack_key() {
+        let mat = 0x1234_5678_u64;
+        // Opaque caster always packs as material 0 unless it uses a vertex-stage graph.
+        assert_eq!(
+            shadow_packed_material(mat, false, crate::ALPHA_OPAQUE, false, false),
+            0
+        );
+        assert_eq!(
+            shadow_packed_material(mat, false, crate::ALPHA_OPAQUE, false, true),
+            0
+        );
+        assert_eq!(
+            shadow_packed_material(mat, true, crate::ALPHA_OPAQUE, false, false),
+            mat
+        );
+        // Masked non-hair caster packs its real material only when alpha-tested shadows are on.
+        assert_eq!(
+            shadow_packed_material(mat, false, crate::ALPHA_MASK, false, false),
+            0
+        );
+        assert_eq!(
+            shadow_packed_material(mat, false, crate::ALPHA_MASK, false, true),
+            mat
+        );
+        // Hair keeps its translucency-map shadow and packs as material 0 even when masked.
+        assert_eq!(
+            shadow_packed_material(mat, false, crate::ALPHA_MASK, true, true),
+            0
+        );
+        // Vertex-stage graph always packs its real material.
+        assert_eq!(
+            shadow_packed_material(mat, true, crate::ALPHA_MASK, true, true),
+            mat
+        );
     }
 }

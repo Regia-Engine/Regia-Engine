@@ -88,3 +88,23 @@ fallback, existing-client isolation, forwarding, invalid overlay input, shutdown
 identity edge cases, dispatcher status, and extension book coverage. No account,
 SDK, GPU, or golden image is required for the default-feature tests. Actual Steam
 account/overlay proofs remain the owner-run [Steam real run](../user-guide/steam-real-run.md).
+
+## GOG status
+
+GOG is not linked: no Galaxy SDK is vendored or built, and none will be until the owner supplies the SDK and a GOG
+developer account (O-GOG, ADR-11314). `GogPlatform` is a stub on purpose. `account_id` is `None`,
+`unlock_achievement` returns false, and `set_presence`, `open_overlay` and `cloud_save_written` are hooks that do
+nothing on GOG. A host can call them unconditionally, and they start doing work only in a later change that links
+the SDK. `tools/store-proofs/store-proofs.sh gog` runs the `store_neutral` test and records
+`NOT RUN (o_gog_absent)`; it never reports a GOG pass.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+Host methods outside the runtime schema (the `agent-examples` check does not read this block):
+
+```text
+store.status
+```

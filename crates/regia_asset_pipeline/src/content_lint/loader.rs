@@ -106,6 +106,15 @@ pub(crate) fn open(
     path: &Path,
     budget: &mut ContentBudget<'_>,
 ) -> Result<(gltf::Document, Vec<gltf::buffer::Data>), ContentError> {
+    open_with_raw(path, budget).map(|(document, buffers, _)| (document, buffers))
+}
+
+/// [`open`], also answering the checked document's raw JSON, so a lint can read extension
+/// objects the typed `gltf` document does not keep (`KHR_texture_transform`, `KHR_materials_*`).
+pub(crate) fn open_with_raw(
+    path: &Path,
+    budget: &mut ContentBudget<'_>,
+) -> Result<(gltf::Document, Vec<gltf::buffer::Data>, Value), ContentError> {
     let mut input = metadata(path, budget)?;
     budget.checkpoint()?;
     super::json::admit(&input.json, budget)?;
@@ -187,6 +196,7 @@ pub(crate) fn open(
     Ok((
         normalized.document,
         normalized.buffers.into_iter().map(gltf::buffer::Data).collect(),
+        raw,
     ))
 }
 

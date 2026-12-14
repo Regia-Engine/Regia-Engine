@@ -97,20 +97,47 @@ fn queries(world: &mut World) -> Result<regia_physics::WorldQueries<'_>, RpcErro
     })
 }
 
-/// One ray hit as JSON (entity bits, point, normal, distance).
-fn ray_hit_json(hit: regia_physics::RaycastHit) -> Value {
+/// The optional `geometry` param: `"simple"` (the default) tests each collider's own shape,
+/// `"complex"` its query shape where it has one (ADR-14719).
+fn geometry_param(params: &Value) -> Result<regia_physics::QueryGeometry, RpcError> {
+    match params.get("geometry") {
+        None | Some(Value::Null) => Ok(regia_physics::QueryGeometry::Simple),
+        Some(value) => match value.as_str() {
+            Some("simple") => Ok(regia_physics::QueryGeometry::Simple),
+            Some("complex") => Ok(regia_physics::QueryGeometry::Complex),
+            _ => Err(RpcError::invalid_params(
+                "`geometry` must be \"simple\" or \"complex\"",
+            )),
+        },
+    }
+}
+
+/// Whether a hit on `entity` under `geometry` was tested against a complex query shape.
+fn used_complex(
+    q: &regia_physics::WorldQueries<'_>,
+    geometry: regia_physics::QueryGeometry,
+    entity: Entity,
+) -> bool {
+    geometry == regia_physics::QueryGeometry::Complex && q.world.has_query_shape(entity)
+}
+
+/// One ray hit as JSON (entity bits, point, normal, distance, whether the complex query shape
+/// answered).
+fn ray_hit_json(hit: regia_physics::RaycastHit, used_complex: bool) -> Value {
     json!({
         "entity": hit.entity.to_bits(),
         "point": [hit.point.x, hit.point.y, hit.point.z],
         "normal": [hit.normal.x, hit.normal.y, hit.normal.z],
         "distance": hit.distance,
+        "used_complex": used_complex,
     })
 }
 
 /// `physics.raycast`: cast a ray through the physics world.
 ///
 /// Returns the closest hit, or every hit sorted by distance with `all: true`. Sensors are
-/// skipped with `exclude_sensors: true` (the default).
+/// skipped with `exclude_sensors: true` (the default). `geometry: "complex"` tests query shapes
+/// where colliders have them; each hit reports `used_complex`.
 pub fn raycast(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     let origin = vec3_param(params, "origin")?;
     let direction = vec3_param(params, "direction")?;
@@ -120,17 +147,19 @@ pub fn raycast(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     let max_distance = distance_param(params, "max_distance", 100.0)?;
     let all = crate::params::opt_bool(params, "all")?.unwrap_or(false);
     let exclude_sensors = crate::params::opt_bool(params, "exclude_sensors")?.unwrap_or(true);
-    let mut filter = regia_physics::QueryFilter::new();
+    let geometry = geometry_param(params)?;
+    let mut filter = regia_physics::QueryFilter::new().geometry(geometry);
     if exclude_sensors {
         filter = filter.exclude_sensors();
     }
 
     let q = queries(world)?;
+    let hit_json = |hit: regia_physics::RaycastHit| ray_hit_json(hit, used_complex(&q, geometry, hit.entity));
     if all {
         let hits: Vec<Value> = q
             .raycast_all(origin, direction, max_distance, filter)
             .into_iter()
-            .map(ray_hit_json)
+            .map(hit_json)
             .collect();
         let count = hits.len();
         return Ok(json!({ "hits": hits, "count": count }));
@@ -138,7 +167,7 @@ pub fn raycast(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     let hit = q.raycast(origin, direction, max_distance, filter);
     let count = usize::from(hit.is_some());
     Ok(json!({
-        "hit": hit.map(ray_hit_json),
+        "hit": hit.map(hit_json),
         "count": count,
     }))
 }
@@ -179,6 +208,8 @@ fn shape_from_params(value: &Value) -> Result<regia_physics::ColliderShape, RpcE
 }
 
 /// `physics.overlap`: every entity whose collider intersects a query shape at `position`.
+/// `geometry: "complex"` tests query shapes where colliders have them; `used_complex` lists
+/// the entities whose query shape answered.
 pub fn overlap(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     let shape_value = params.get("shape").ok_or_else(|| {
         RpcError::invalid_params("`shape` ({kind: \"box\"|\"sphere\"|\"capsule\", ...}) is required")
@@ -186,28 +217,40 @@ pub fn overlap(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     let shape = shape_from_params(shape_value)?;
     let position = vec3_param(params, "position")?;
     let exclude_sensors = crate::params::opt_bool(params, "exclude_sensors")?.unwrap_or(false);
-    let mut filter = regia_physics::QueryFilter::new();
+    let geometry = geometry_param(params)?;
+    let mut filter = regia_physics::QueryFilter::new().geometry(geometry);
     if exclude_sensors {
         filter = filter.exclude_sensors();
     }
     let pose = regia_scene::Transform::from_translation(position);
 
-    let mut entities: Vec<u64> = queries(world)?
-        .overlap(&shape, pose, filter)
-        .into_iter()
+    let q = queries(world)?;
+    let found = q.overlap(&shape, pose, filter);
+    let mut entities: Vec<u64> = found.iter().map(|e| e.to_bits()).collect();
+    let mut complex: Vec<u64> = found
+        .iter()
+        .filter(|&&e| used_complex(&q, geometry, e))
         .map(|e| e.to_bits())
         .collect();
     // Broadphase order shifts when bodies are added; ids are stable.
     entities.sort_unstable();
+    complex.sort_unstable();
     let count = entities.len();
-    Ok(json!({ "entities": entities, "count": count }))
+    Ok(json!({ "entities": entities, "count": count, "used_complex": complex }))
 }
 
 /// `physics.closest_point`: the collider nearest to `point` within `max_distance`.
+/// `geometry: "complex"` tests query shapes where colliders have them.
 pub fn closest_point(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     let point = vec3_param(params, "point")?;
     let max_distance = distance_param(params, "max_distance", f32::INFINITY)?;
-    let result = queries(world)?.closest_point(point, max_distance, regia_physics::QueryFilter::new());
+    let geometry = geometry_param(params)?;
+    let q = queries(world)?;
+    let result = q.closest_point(
+        point,
+        max_distance,
+        regia_physics::QueryFilter::new().geometry(geometry),
+    );
     let Some(hit) = result else {
         return Ok(json!({ "hit": null }));
     };
@@ -218,6 +261,7 @@ pub fn closest_point(world: &mut World, params: &Value) -> Result<Value, RpcErro
             "is_inside": hit.is_inside,
             "normal": [hit.normal.x, hit.normal.y, hit.normal.z],
             "distance": hit.distance,
+            "used_complex": used_complex(&q, geometry, hit.entity),
         }
     }))
 }
@@ -290,7 +334,8 @@ pub fn teleport(world: &mut World, params: &Value) -> Result<Value, RpcError> {
 
 /// `physics.stats`: body/collider/joint counts, sleep state, contacts, the last step's
 /// cost, the solver settings, non-finite inputs dropped at the rapier seam (ADR-1507) and
-/// a 64-bit state digest (16 hex digits).
+/// a 64-bit state digest (16 hex digits), plus whether a capture observer is attached through
+/// `regia_physics::capture::PhysicsCapture` and the channels it captures.
 ///
 /// Two runs with the same inputs have the same `digest` at the same `steps`; a different
 /// digest means the simulations diverged (ADR-870).
@@ -308,6 +353,22 @@ pub fn stats(world: &mut World, _params: &Value) -> Result<Value, RpcError> {
         .map_or((None, None), |settings| {
             (Some(settings.solver_iterations), Some(settings.ccd_substeps))
         });
+    // The last frame's step schedule (ADR-14717): `FixedTime` keeps it until the next frame
+    // schedules its own.
+    let (steps_last_frame, step_lengths_ms, dropped_ms) = world
+        .get_resource::<regia_app::FixedTime>()
+        .map_or((0, Vec::new(), 0.0), |fixed| {
+            let lengths: Vec<f64> = fixed.step_lengths().iter().map(duration_ms).collect();
+            (lengths.len(), lengths, duration_ms(&fixed.dropped_time_total()))
+        });
+    let (capture_attached, capture_channels) = world
+        .get_resource::<regia_physics::capture::PhysicsCapture>()
+        .map_or((false, Vec::new()), |capture| {
+            (
+                capture.is_attached(),
+                capture.channels().names().collect::<Vec<_>>(),
+            )
+        });
     Ok(json!({
         "bodies": s.bodies,
         "dynamic": s.dynamic,
@@ -315,17 +376,287 @@ pub fn stats(world: &mut World, _params: &Value) -> Result<Value, RpcError> {
         "fixed": s.fixed,
         "awake": s.awake_dynamic,
         "sleeping": s.sleeping_dynamic,
+        "bodies_awake": s.awake_dynamic,
+        "bodies_asleep": s.sleeping_dynamic,
         "ccd_bodies": s.ccd_bodies,
         "colliders": s.colliders,
         "sensors": s.sensors,
+        "query_only_shapes": s.query_only_shapes,
+        "complex_query_shapes": s.complex_query_shapes,
         "joints": s.joints,
         "contact_pairs": s.contact_pairs,
         "steps": s.steps,
         "last_step_ms": s.last_step_ms,
         "non_finite_inputs": s.non_finite_inputs,
+        "events_last_frame": s.events_last_frame,
         "solver_iterations": solver_iterations,
         "ccd_substeps": ccd_substeps,
         "digest": digest,
+        "steps_last_frame": steps_last_frame,
+        "step_lengths_ms_last_frame": step_lengths_ms,
+        "dropped_time_ms_total": dropped_ms,
+        "capture_attached": capture_attached,
+        "capture_channels": capture_channels,
+    }))
+}
+
+/// A duration in milliseconds, for JSON.
+fn duration_ms(duration: &std::time::Duration) -> f64 {
+    duration.as_secs_f64() * 1000.0
+}
+
+/// A [`StepPolicy`](regia_app::StepPolicy) as JSON: `"fixed"` or `{ "even_split": { "max_step_ms" } }`.
+fn step_policy_json(policy: regia_app::StepPolicy) -> Value {
+    match policy {
+        regia_app::StepPolicy::Fixed => json!("fixed"),
+        regia_app::StepPolicy::EvenSplit { max_step } => {
+            json!({ "even_split": { "max_step_ms": duration_ms(&max_step) } })
+        }
+    }
+}
+
+/// Parses `params.step_policy`: `"fixed"` or `{ "even_split": { "max_step_ms": f } }` with a
+/// finite, positive step of at most one second.
+fn step_policy_param(value: &Value) -> Result<regia_app::StepPolicy, RpcError> {
+    const SHAPE: &str = "\"fixed\" or { \"even_split\": { \"max_step_ms\": number } }";
+    if value.as_str() == Some("fixed") {
+        return Ok(regia_app::StepPolicy::Fixed);
+    }
+    let max_step_ms = value
+        .get("even_split")
+        .and_then(|split| split.get("max_step_ms"))
+        .and_then(Value::as_f64)
+        .ok_or_else(|| RpcError::wrong_type("step_policy", SHAPE))?;
+    if !(max_step_ms.is_finite() && max_step_ms > 0.0 && max_step_ms <= 1000.0) {
+        return Err(RpcError::invalid_params(format!(
+            "`step_policy.even_split.max_step_ms` must be in (0, 1000], got {max_step_ms}"
+        )));
+    }
+    Ok(regia_app::StepPolicy::EvenSplit {
+        max_step: std::time::Duration::from_secs_f64(max_step_ms / 1000.0),
+    })
+}
+
+/// `physics.settings`: reads, and optionally sets, how frames become fixed steps (ADR-14717):
+/// `step_policy` (`"fixed"` or `{ "even_split": { "max_step_ms" } }`) and `max_substeps`, the
+/// most steps one frame runs. Lockstep builds refuse `even_split` (`UNSUPPORTED`, reason
+/// `lockstep_requires_fixed`). Returns the settings in force after the call.
+pub fn settings(world: &mut World, params: &Value) -> Result<Value, RpcError> {
+    if world.get_resource::<regia_physics::PhysicsWorld>().is_none() {
+        return Err(RpcError::not_found(
+            "no PhysicsWorld in this app",
+            "add regia_physics::PhysicsPlugin so there are physics settings to read",
+        ));
+    }
+    let policy = match params.get("step_policy") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(step_policy_param(value)?),
+    };
+    let max_substeps = match params.get("max_substeps") {
+        None | Some(Value::Null) => None,
+        Some(value) => {
+            let n = value
+                .as_u64()
+                .ok_or_else(|| RpcError::wrong_type("max_substeps", "an integer from 0 to 64"))?;
+            let n = u32::try_from(n)
+                .ok()
+                .filter(|n| *n <= regia_app::MAX_SUBSTEPS_LIMIT)
+                .ok_or_else(|| {
+                    RpcError::invalid_params(format!(
+                        "`max_substeps` must be at most {}, got {n}",
+                        regia_app::MAX_SUBSTEPS_LIMIT
+                    ))
+                })?;
+            Some(n)
+        }
+    };
+    if let Some(requested) = policy {
+        let (resolved, refused) = regia_physics::world::resolve_step_policy(requested);
+        if refused {
+            let mut error = RpcError::new(
+                crate::protocol::UNSUPPORTED,
+                "F0011",
+                "even_split is refused in lockstep builds",
+                "lockstep peers must cut every frame into the same fixed steps; keep step_policy \"fixed\"",
+            );
+            if let Some(Value::Object(data)) = error.data.as_mut() {
+                data.insert("reason".into(), json!("lockstep_requires_fixed"));
+            }
+            return Err(error);
+        }
+        if let Some(mut settings) = world.get_resource_mut::<regia_physics::PhysicsSettings>() {
+            settings.step_policy = Some(resolved);
+        }
+        world
+            .get_resource_or_insert_with(regia_app::FixedTime::default)
+            .policy = resolved;
+    }
+    if let Some(n) = max_substeps {
+        world
+            .get_resource_or_insert_with(regia_app::FixedTime::default)
+            .max_substeps = n;
+    }
+    let (policy, max_substeps, hz) = world
+        .get_resource::<regia_app::FixedTime>()
+        .map_or((regia_app::StepPolicy::Fixed, 0, 0.0), |fixed| {
+            (fixed.policy, fixed.max_substeps, fixed.hz)
+        });
+    Ok(json!({
+        "step_policy": step_policy_json(policy),
+        "max_substeps": max_substeps,
+        "fixed_hz": hz,
+        "lockstep": regia_physics::world::LOCKSTEP_REFUSES_EVEN_SPLIT,
+    }))
+}
+
+/// `physics.events`: the most recent physics events in delivery order (`(step, seq)`), from
+/// the world's bounded event log ([`regia_physics::RECENT_EVENT_CAPACITY`] events).
+///
+/// `since_step` (default 0) keeps events whose step is greater, so an agent polls with the
+/// `latest_step` of its previous call; `kinds` keeps only the named kinds. `truncated` is true
+/// when the log has dropped events of steps after `since_step`. `point` and `normal` are null
+/// where the backend does not report them for the event (the rapier backend's pair events);
+/// `impulse` is the contact force times the fixed step, null for kinds without a force.
+pub fn events(world: &mut World, params: &Value) -> Result<Value, RpcError> {
+    crate::params::check_known_and_types("physics.events", params, &[])?;
+    let since_step = crate::params::opt_u64(params, "since_step")?.unwrap_or(0);
+    let kinds = match crate::params::opt_array(params, "kinds")? {
+        None => None,
+        Some(items) => {
+            let mut wanted = Vec::with_capacity(items.len());
+            for item in items {
+                let name = item
+                    .as_str()
+                    .filter(|n| regia_physics::PhysicsEvent::KIND_NAMES.contains(n));
+                let Some(name) = name else {
+                    return Err(RpcError::invalid_params(format!(
+                        "`kinds` entries must be one of {}; got {item}",
+                        regia_physics::PhysicsEvent::KIND_NAMES.join(", ")
+                    )));
+                };
+                wanted.push(name);
+            }
+            Some(wanted)
+        }
+    };
+    let Some(physics) = world.get_resource::<regia_physics::PhysicsWorld>() else {
+        return Err(RpcError::not_found(
+            "no PhysicsWorld in this app",
+            "add regia_physics::PhysicsPlugin so there is a physics world to report on",
+        ));
+    };
+    let log = physics.event_log();
+    let events: Vec<Value> = log
+        .recent()
+        .filter(|logged| logged.event.step() > since_step)
+        .filter(|logged| {
+            kinds
+                .as_ref()
+                .is_none_or(|wanted| wanted.contains(&logged.event.kind_name()))
+        })
+        .map(|logged| {
+            let (a, b) = logged.event.entities();
+            json!({
+                "step": logged.event.step(),
+                "seq": logged.event.seq(),
+                "kind": logged.event.kind_name(),
+                "entity_a": a.to_bits(),
+                "entity_b": b.to_bits(),
+                "point": Value::Null,
+                "normal": Value::Null,
+                "impulse": logged.impulse,
+            })
+        })
+        .collect();
+    Ok(json!({
+        "events": events,
+        "latest_step": physics.step_count(),
+        "truncated": log.dropped_through_step() > since_step,
+    }))
+}
+
+/// The entity named by a required `entity` parameter.
+fn entity_param(params: &Value) -> Result<(u64, Entity), RpcError> {
+    let bits = params
+        .get("entity")
+        .ok_or_else(|| {
+            RpcError::invalid_params("`entity` (a body's id from scene.query_entities) is required")
+        })?
+        .as_u64()
+        .ok_or_else(|| RpcError::invalid_params("`entity` must be an entity id"))?;
+    let entity = Entity::try_from_bits(bits)
+        .ok_or_else(|| RpcError::invalid_params(format!("{bits} is not an entity id")))?;
+    Ok((bits, entity))
+}
+
+/// `physics.sleep_events`: the sleep and wake transitions logged after step `since_step`
+/// (default 0: everything still in the log), oldest first, plus the current step count to pass
+/// as the next `since_step` (ADR-14785).
+pub fn sleep_events(world: &mut World, params: &Value) -> Result<Value, RpcError> {
+    let since_step = match params.get("since_step") {
+        None | Some(Value::Null) => 0,
+        Some(value) => value
+            .as_u64()
+            .ok_or_else(|| RpcError::invalid_params("`since_step` must be a non-negative integer"))?,
+    };
+    let Some(physics) = world.get_resource::<regia_physics::PhysicsWorld>() else {
+        return Err(RpcError::not_found(
+            "no PhysicsWorld in this app",
+            "add regia_physics::PhysicsPlugin so there is a physics world to report on",
+        ));
+    };
+    let steps = physics.stats().steps;
+    let (events, dropped) =
+        world
+            .get_resource::<regia_physics::SleepEventLog>()
+            .map_or((Vec::new(), 0), |log| {
+                let events = log
+                    .since(since_step)
+                    .map(|e| {
+                        json!({
+                            "entity": e.entity.to_bits(),
+                            "step": e.step,
+                            "kind": if e.slept { "sleep" } else { "wake" },
+                        })
+                    })
+                    .collect();
+                (events, log.dropped())
+            });
+    Ok(json!({ "events": events, "steps": steps, "dropped": dropped }))
+}
+
+/// `physics.body_mass`: where a body's mass comes from and the solver's resulting values
+/// (ADR-14785). `source` is `"derived"` (from the colliders' shapes and density) or
+/// `"override"` (a `Mass::Explicit`).
+pub fn body_mass(world: &mut World, params: &Value) -> Result<Value, RpcError> {
+    let (bits, entity) = entity_param(params)?;
+    let Some(physics) = world.get_resource::<regia_physics::PhysicsWorld>() else {
+        return Err(RpcError::not_found(
+            "no PhysicsWorld in this app",
+            "add regia_physics::PhysicsPlugin so there is a physics world to report on",
+        ));
+    };
+    let Some(info) = physics.body_mass_info(entity) else {
+        return Err(RpcError::not_found(
+            format!("entity {bits} has no rigid body in the physics world"),
+            "list bodies with scene.query_entities { with: [\"RigidBody\"] }",
+        ));
+    };
+    let source = match world.get::<regia_physics::Mass>(entity) {
+        Some(regia_physics::Mass::Explicit { .. }) => "override",
+        _ => "derived",
+    };
+    let scale = world
+        .get::<regia_scene::Transform>(entity)
+        .map_or(regia_core::math::Vec3::ONE, |t| t.scale);
+    Ok(json!({
+        "entity": bits,
+        "source": source,
+        "rescale": false,
+        "mass": info.mass,
+        "center_of_mass": [info.center_of_mass.x, info.center_of_mass.y, info.center_of_mass.z],
+        "inertia": [info.principal_inertia.x, info.principal_inertia.y, info.principal_inertia.z],
+        "scale": [scale.x, scale.y, scale.z],
     }))
 }
 
@@ -624,6 +955,118 @@ mod tests {
     }
 
     #[test]
+    fn geometry_param_selects_query_shapes() {
+        // A slab whose query shape is a frame around a 0.6 m opening, and a plain slab behind it.
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, regia_physics::PhysicsPlugin))
+            .insert_resource(TimeUpdateStrategy::ManualDuration(
+                std::time::Duration::from_millis(16),
+            ));
+        let slab = || ColliderShape::Box {
+            half_extents: Vec3::new(1.0, 1.0, 0.1),
+        };
+        let bar = |x: f32, y: f32, hx: f32, hy: f32| {
+            (
+                Transform::from_translation(Vec3::new(x, y, 0.0)),
+                ColliderShape::Box {
+                    half_extents: Vec3::new(hx, hy, 0.1),
+                },
+            )
+        };
+        let wall = app
+            .world_mut()
+            .spawn((
+                Transform::IDENTITY,
+                RigidBody::static_body(),
+                Collider {
+                    shape: slab(),
+                    query_shape: Some(ColliderShape::Compound {
+                        shapes: vec![
+                            bar(0.0, 0.65, 1.0, 0.35),
+                            bar(0.0, -0.65, 1.0, 0.35),
+                            bar(0.65, 0.0, 0.35, 0.3),
+                            bar(-0.65, 0.0, 0.35, 0.3),
+                        ],
+                    }),
+                    ..Collider::default()
+                },
+            ))
+            .id();
+        let back = app
+            .world_mut()
+            .spawn((
+                Transform::from_translation(Vec3::new(0.0, 0.0, 3.0)),
+                RigidBody::static_body(),
+                Collider {
+                    shape: slab(),
+                    ..Collider::default()
+                },
+            ))
+            .id();
+        let ghost = app
+            .world_mut()
+            .spawn((
+                Transform::from_translation(Vec3::new(5.0, 0.0, 0.0)),
+                RigidBody::static_body(),
+                Collider {
+                    shape: ColliderShape::Sphere { radius: 0.5 },
+                    role: regia_physics::ColliderRole::QueryOnly,
+                    ..Collider::default()
+                },
+            ))
+            .id();
+        for _ in 0..3 {
+            app.update();
+        }
+
+        let ray = |app: &mut App, x: f32, geometry: Option<&str>| {
+            let mut params = json!({ "origin": [x, 0.0, -5.0], "direction": [0.0, 0.0, 1.0] });
+            if let Some(g) = geometry {
+                params["geometry"] = json!(g);
+            }
+            raycast(app.world_mut(), &params).expect("raycast")
+        };
+        let simple = ray(&mut app, 0.0, None);
+        assert_eq!(simple["hit"]["entity"], wall.to_bits(), "{simple}");
+        assert_eq!(simple["hit"]["used_complex"], false);
+        let explicit = ray(&mut app, 0.0, Some("simple"));
+        assert_eq!(explicit, simple);
+        let complex = ray(&mut app, 0.0, Some("complex"));
+        assert_eq!(complex["hit"]["entity"], back.to_bits(), "{complex}");
+        assert_eq!(
+            complex["hit"]["used_complex"], false,
+            "the back slab has no query shape"
+        );
+        let frame = ray(&mut app, 0.8, Some("complex"));
+        assert_eq!(frame["hit"]["entity"], wall.to_bits(), "{frame}");
+        assert_eq!(frame["hit"]["used_complex"], true);
+
+        // The query-only sphere is found by queries.
+        let on_ghost = ray(&mut app, 5.0, None);
+        assert_eq!(on_ghost["hit"]["entity"], ghost.to_bits(), "{on_ghost}");
+
+        let over = overlap(
+            app.world_mut(),
+            &json!({ "shape": { "kind": "sphere", "radius": 0.2 }, "position": [0.8, 0.0, 0.0], "geometry": "complex" }),
+        )
+        .expect("overlap");
+        assert_eq!(over["entities"], json!([wall.to_bits()]), "{over}");
+        assert_eq!(over["used_complex"], json!([wall.to_bits()]));
+
+        assert!(
+            raycast(
+                app.world_mut(),
+                &json!({ "origin": [0.0, 0.0, -5.0], "direction": [0.0, 0.0, 1.0], "geometry": "fancy" })
+            )
+            .is_err()
+        );
+
+        let s = stats(app.world_mut(), &json!({})).expect("stats");
+        assert_eq!(s["query_only_shapes"], 1, "{s}");
+        assert_eq!(s["complex_query_shapes"], 1, "{s}");
+    }
+
+    #[test]
     fn audit_overlap_requires_positive_sphere_and_capsule_dimensions() {
         let mut app = app_with_ground();
         for shape in [
@@ -812,6 +1255,82 @@ mod tests {
         app.update();
         let again = stats_digest(&mut app);
         assert_eq!(again, digest);
+    }
+
+    #[test]
+    fn events_report_landing_in_step_order_and_filter() {
+        let mut app = app_with_ground();
+        let ball = app
+            .world_mut()
+            .spawn((
+                Transform::from_translation(Vec3::new(0.0, 0.5, 0.0)),
+                RigidBody::dynamic(),
+                Collider {
+                    shape: ColliderShape::Sphere { radius: 0.25 },
+                    active_events: regia_physics::ActiveEvents {
+                        collision: true,
+                        contact_force: false,
+                    },
+                    ..Collider::default()
+                },
+            ))
+            .id();
+        for _ in 0..60 {
+            app.update();
+        }
+
+        let out = events(app.world_mut(), &json!({})).expect("events");
+        let list = out["events"].as_array().expect("events array");
+        let landing = list
+            .iter()
+            .find(|e| e["kind"] == "collision_started")
+            .unwrap_or_else(|| panic!("the ball lands: {out}"));
+        assert!(
+            landing["entity_a"] == ball.to_bits() || landing["entity_b"] == ball.to_bits(),
+            "{out}"
+        );
+        assert!(landing["step"].as_u64().is_some_and(|s| s >= 1), "{out}");
+        assert!(
+            landing["impulse"].is_null(),
+            "pair events carry no impulse: {out}"
+        );
+        let keys: Vec<(u64, u64)> = list
+            .iter()
+            .map(|e| (e["step"].as_u64().unwrap_or(0), e["seq"].as_u64().unwrap_or(0)))
+            .collect();
+        assert!(
+            keys.windows(2).all(|w| w[0] < w[1]),
+            "(step, seq) order: {keys:?}"
+        );
+        let latest = out["latest_step"].as_u64().expect("latest_step");
+        assert!(latest >= keys.last().map_or(0, |k| k.0), "{out}");
+        assert_eq!(out["truncated"], false, "{out}");
+
+        let after = events(app.world_mut(), &json!({ "since_step": latest })).expect("events");
+        assert_eq!(
+            after["events"],
+            json!([]),
+            "nothing after the latest step: {after}"
+        );
+        let ended_only = events(app.world_mut(), &json!({ "kinds": ["collision_ended"] })).expect("events");
+        assert!(
+            ended_only["events"]
+                .as_array()
+                .is_some_and(|l| l.iter().all(|e| e["kind"] == "collision_ended")),
+            "{ended_only}"
+        );
+        let bad = events(app.world_mut(), &json!({ "kinds": ["landed"] })).expect_err("unknown kind");
+        assert!(format!("{bad:?}").contains("collision_started"), "{bad:?}");
+
+        let stats = stats(app.world_mut(), &json!({})).expect("stats");
+        assert!(stats["events_last_frame"].is_u64(), "{stats}");
+    }
+
+    #[test]
+    fn events_without_physics_is_not_found() {
+        let mut app = App::new();
+        let error = events(app.world_mut(), &json!({})).expect_err("no physics world");
+        assert!(format!("{error:?}").contains("PhysicsPlugin"), "{error:?}");
     }
 
     fn stats_digest(app: &mut App) -> String {
@@ -1066,5 +1585,66 @@ mod tests {
         }
         let at = app.world().get::<Transform>(ball).map(|t| t.translation);
         assert_eq!(at, Some(Vec3::new(-4.0, 6.0, 1.0)));
+    }
+
+    #[test]
+    fn settings_switch_the_step_policy_and_stats_report_the_frame() {
+        let mut app = app_with_ground();
+        let read = settings(app.world_mut(), &json!({})).expect("read");
+        assert_eq!(read["step_policy"], "fixed", "{read}");
+        let set = settings(
+            app.world_mut(),
+            &json!({ "step_policy": { "even_split": { "max_step_ms": 20 } }, "max_substeps": 4 }),
+        );
+        if regia_physics::world::LOCKSTEP_REFUSES_EVEN_SPLIT {
+            let error = set.expect_err("lockstep refuses even_split");
+            assert!(
+                format!("{error:?}").contains("lockstep_requires_fixed"),
+                "{error:?}"
+            );
+            return;
+        }
+        let set = set.expect("set");
+        assert_eq!(set["step_policy"]["even_split"]["max_step_ms"], 20.0, "{set}");
+        assert_eq!(set["max_substeps"], 4, "{set}");
+        // A 50 ms frame runs three even steps; a 200 ms frame hits the 4-step ceiling (80 ms).
+        app.insert_resource(TimeUpdateStrategy::ManualDuration(
+            std::time::Duration::from_millis(50),
+        ));
+        app.update();
+        let frame = stats(app.world_mut(), &json!({})).expect("stats");
+        assert_eq!(frame["steps_last_frame"], 3, "{frame}");
+        let lengths = frame["step_lengths_ms_last_frame"].as_array().expect("lengths");
+        let sum: f64 = lengths.iter().filter_map(Value::as_f64).sum();
+        assert!((sum - 50.0).abs() < 1e-6, "{frame}");
+        let before = frame["dropped_time_ms_total"].as_f64().expect("dropped");
+        app.insert_resource(TimeUpdateStrategy::ManualDuration(
+            std::time::Duration::from_millis(200),
+        ));
+        app.update();
+        let slow = stats(app.world_mut(), &json!({})).expect("stats");
+        assert_eq!(slow["steps_last_frame"], 4, "{slow}");
+        let dropped = slow["dropped_time_ms_total"].as_f64().expect("dropped") - before;
+        assert!((dropped - 120.0).abs() < 1e-6, "{slow}");
+        // Back to fixed.
+        let back = settings(app.world_mut(), &json!({ "step_policy": "fixed" })).expect("fixed");
+        assert_eq!(back["step_policy"], "fixed", "{back}");
+    }
+
+    #[test]
+    fn settings_refuse_bad_params() {
+        let mut app = app_with_ground();
+        for bad in [
+            json!({ "step_policy": "even" }),
+            json!({ "step_policy": { "even_split": { "max_step_ms": 0 } } }),
+            json!({ "step_policy": { "even_split": { "max_step_ms": -5 } } }),
+            json!({ "max_substeps": 65 }),
+            json!({ "max_substeps": -1 }),
+        ] {
+            assert!(settings(app.world_mut(), &bad).is_err(), "{bad}");
+        }
+        let mut bare = App::new();
+        let error = settings(bare.world_mut(), &json!({})).expect_err("no physics world");
+        assert!(format!("{error:?}").contains("PhysicsPlugin"), "{error:?}");
     }
 }

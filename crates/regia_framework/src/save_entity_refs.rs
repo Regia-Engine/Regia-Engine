@@ -48,13 +48,25 @@ use regia_app::prelude::*;
 use regia_ecs::ecs::entity::EntityGeneration;
 use regia_ecs::ecs::hierarchy::{ChildOf, Children};
 use regia_ecs::reflect::enums::{DynamicEnum, DynamicVariant, VariantInfo};
-use regia_ecs::reflect::{ReflectFromReflect, ReflectMapEntities, ReflectMut, TypeInfo, TypeRegistry};
+use regia_ecs::reflect::{
+    ReflectFromReflect, ReflectMapEntities, ReflectMut, TypeInfo, TypeRegistration, TypeRegistry,
+};
 use regia_ecs::serialize::ReflectCodec;
 use regia_scene::components::EntityGuid;
 use regia_scene::level::LevelMember;
 use serde::{Deserialize, Serialize};
 
 use crate::save_game::{SAVE_MAGIC, SaveError, SaveFileRaw, SaveSpec, Saveable, SavedEntity, SavedResource};
+
+/// Resolves qualified component identifiers and existing unique short identifiers.
+pub(crate) fn component_registration<'a>(
+    registry: &'a TypeRegistry,
+    path: &str,
+) -> Option<&'a TypeRegistration> {
+    registry
+        .get_with_type_path(path)
+        .or_else(|| registry.get_with_short_type_path(path))
+}
 
 /// A saved component points at an entity that is not saved and is not a level entity; the
 /// component is not saved (a plain `Entity` field). Warning.
@@ -126,7 +138,7 @@ pub struct SaveEntityRefNote {
     pub code: &'static str,
     /// The save id of the entity whose component it concerns.
     pub entity: u32,
-    /// The component's short type path.
+    /// The component's type identifier (qualified when its short name is ambiguous).
     pub component: String,
     /// The field path inside the component (`target`, `riders[1]`, `0`); empty for the whole value.
     pub field: String,
@@ -144,7 +156,7 @@ pub struct SaveEntityRefReport {
 /// One reference found by [`inspect_refs`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SavedEntityRef {
-    /// The component's short type path.
+    /// The component's type identifier (qualified when its short name is ambiguous).
     pub component: String,
     /// The field path inside the component.
     pub field: String,
@@ -159,7 +171,7 @@ pub struct SavedEntityRefs {
     pub id: u32,
     /// Its table entry (`None` in a file without a table).
     pub key: Option<SaveEntityId>,
-    /// Its component short type paths.
+    /// Its stored component type identifiers, qualified when short names collide.
     pub components: Vec<String>,
     /// Every reference its components hold.
     pub refs: Vec<SavedEntityRef>,
@@ -543,7 +555,12 @@ pub(crate) fn serialize_entities(
             {
                 continue;
             }
-            types.push((type_id, short_path));
+            let stored_path = if registry.get_with_short_type_path(&short_path).is_some() {
+                short_path
+            } else {
+                reg.type_info().type_path().to_string()
+            };
+            types.push((type_id, stored_path));
         }
         if types.is_empty() {
             continue;
@@ -983,7 +1000,7 @@ pub(crate) fn convert_legacy_refs(raw: &mut SaveFileRaw, registry: &TypeRegistry
     let mut converted = 0usize;
     for entity in &mut raw.entities {
         for (short_path, bytes) in &mut entity.components {
-            let Some(reg) = registry.get_with_short_type_path(short_path) else {
+            let Some(reg) = component_registration(registry, short_path) else {
                 continue;
             };
             if !scans.get(registry, reg.type_id()).refs {
@@ -1101,7 +1118,7 @@ pub fn inspect_refs(raw: &SaveFileRaw, registry: &TypeRegistry) -> Vec<SavedEnti
         .map(|(i, saved)| {
             let mut refs = Vec::new();
             for (short_path, bytes) in &saved.components {
-                let Some(reg) = registry.get_with_short_type_path(short_path) else {
+                let Some(reg) = component_registration(registry, short_path) else {
                     continue;
                 };
                 if !scans.get(registry, reg.type_id()).refs {

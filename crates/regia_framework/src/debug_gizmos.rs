@@ -51,6 +51,8 @@ impl Plugin for DebugGizmosPlugin {
         app.add_plugins(crate::det_debug::DetDebugDrawPlugin);
         // The `locomotion` overlay: gait, foot placement and leg IK (ADR-8729).
         app.add_plugins(crate::locomotion_gizmos::LocomotionGizmosPlugin);
+        // The avoidance overlay and the `--debug-overlays` launch list (ADR-13225).
+        app.add_plugins(crate::launch_overlays::LaunchOverlaysPlugin);
         app.add_systems(
             PostUpdate,
             (

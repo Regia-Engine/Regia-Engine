@@ -121,8 +121,10 @@ fn math_bits_match_the_pinned_hashes_on_every_arch() {
 }
 
 /// The `regia_detsim::MATH_BITS_VERSION` the [`PINNED`] hashes belong to (ADR-8876): a hash that moves
-/// needs a version bump, and the bump re-pins here.
-const PINNED_MATH_BITS_VERSION: u32 = 1;
+/// needs a version bump, and the bump re-pins here. ADR-11128 bumped it to 2 for `sqrt`'s canonical
+/// NaN result; [`hashes`] feeds `sqrt` non-negative inputs only, so no hash moved and none was
+/// re-pinned (the NaN result is pinned by `ki_gp_002_negative_sqrt_bits` instead).
+const PINNED_MATH_BITS_VERSION: u32 = 2;
 
 /// The `atan2` hash of [`hashes`] at `MATH_BITS_VERSION` 0 (the bare libm `atan2f`):
 /// `math::atan2_libm` must keep it.
@@ -177,6 +179,7 @@ fn spot_values_are_libm_0_2_16() {
     assert_eq!(math::cos(0.0), 1.0);
     assert_eq!(math::atan2(0.0, 1.0), 0.0);
     assert_eq!(math::atan2(1.0, 0.0), core::f32::consts::FRAC_PI_2);
+    // ADR-11128: the NaN of a negative input is the canonical one (the bits are pinned below).
     assert!(math::sqrt(-1.0).is_nan());
 }
 
@@ -491,3 +494,112 @@ const PINNED_STREAM_HASHES: [u64; 5] = [
     0x33e1_4cc7_51f2_82ca,
     0x286e_e7eb_9814_2a10,
 ];
+
+// ---- KI-GP-002 (ADR-11128): `math::sqrt` never returns the host's NaN ----
+
+/// ADR-11128 (KI-GP-002, `MATH_BITS_VERSION` 2): before this bump `math::sqrt` was the bare libm call,
+/// so the square root of a negative number was the NaN the *host* makes (`0xffc0_0000` on x86-64,
+/// `0x7fc0_0000` on aarch64), and a sign-sensitive step after it desynced the peers. A NaN result is
+/// now the canonical NaN on every host, and a NaN input gives the canonical NaN whatever its sign or
+/// payload (the rule of [`math::atan2`], ADR-8876). Everything inside the domain keeps IEEE `sqrt` bits,
+/// and `sqrt(-0.0)` stays `-0` (IEEE 754 squareRoot, the same on every host).
+#[test]
+fn ki_gp_002_negative_sqrt_bits() {
+    use regia_detsim::float::{CANONICAL_NAN_BITS, CANONICAL_NAN_BITS_F64};
+    use std::hint::black_box;
+
+    // The documented value: the same bit pattern on every host, whatever the host's NaN is.
+    assert_eq!(
+        math::sqrt(black_box(-1.0)).to_bits(),
+        CANONICAL_NAN_BITS,
+        "sqrt(-1.0) must be the canonical NaN"
+    );
+    assert_eq!(math::sqrt(black_box(-1.0e-30)).to_bits(), CANONICAL_NAN_BITS);
+    assert_eq!(math::sqrt(black_box(-f32::MAX)).to_bits(), CANONICAL_NAN_BITS);
+    assert_eq!(
+        math::sqrt(black_box(f32::NEG_INFINITY)).to_bits(),
+        CANONICAL_NAN_BITS,
+        "sqrt(-inf) is a domain error too"
+    );
+    assert_eq!(
+        math::sqrt_f64(black_box(-1.0)).to_bits(),
+        CANONICAL_NAN_BITS_F64,
+        "sqrt_f64(-1.0) must be the canonical NaN"
+    );
+    assert_eq!(
+        math::sqrt_f64(black_box(f64::NEG_INFINITY)).to_bits(),
+        CANONICAL_NAN_BITS_F64
+    );
+
+    // A NaN input: any sign, quiet or signaling, any payload.
+    for bits in [
+        0x7fc0_0000_u32, // f32::NAN
+        0xffc0_0000,     // the NaN x86-64 makes for 0.0 / 0.0
+        0x7fc0_0001,     // a payload
+        0xffa0_0001,     // negative and signaling
+        0x7f80_0001,     // signaling, minimal payload
+    ] {
+        let x = f32::from_bits(bits);
+        assert!(x.is_nan(), "{bits:#010x} is a NaN");
+        assert_eq!(
+            math::sqrt(black_box(x)).to_bits(),
+            CANONICAL_NAN_BITS,
+            "sqrt(NaN {bits:#010x})"
+        );
+    }
+    for bits in [
+        0x7ff8_0000_0000_0000_u64,
+        0xfff8_0000_0000_0000,
+        0x7ff4_0000_0000_0001,
+        0x7ff0_0000_0000_0001,
+    ] {
+        let x = f64::from_bits(bits);
+        assert!(x.is_nan(), "{bits:#018x} is a NaN");
+        assert_eq!(
+            math::sqrt_f64(black_box(x)).to_bits(),
+            CANONICAL_NAN_BITS_F64,
+            "sqrt_f64(NaN {bits:#018x})"
+        );
+    }
+
+    // Inside the domain nothing moved: every non-negative input (zeros, subnormals, the whole
+    // normal range, +inf) gives the bits of the pinned libm call.
+    let mut probes: Vec<f32> = vec![0.0, -0.0, f32::from_bits(1), f32::MIN_POSITIVE, 1.0, 2.0, 4.0];
+    // Every binary32 exponent (0 to 254; 255 is infinity or a NaN) with a nonzero mantissa.
+    probes.extend((0u32..=0xfe).map(|e| f32::from_bits((e << 23) | 0x3f_1234)));
+    probes.extend((0..=200).map(|i| f32::from_bits(0x3f80_0000 + i * 79_019 % 0x0100_0000)));
+    probes.push(f32::INFINITY);
+    for x in probes {
+        assert!(
+            x.is_sign_negative() == (x.to_bits() == 0x8000_0000),
+            "the probe list holds no negative number"
+        );
+        let ours = math::sqrt(black_box(x));
+        let reference = libm::sqrtf(black_box(x));
+        assert_eq!(ours.to_bits(), reference.to_bits(), "sqrt({x:e})");
+        assert!(!ours.is_nan(), "sqrt({x:e}) is not a NaN");
+    }
+    for x in [
+        0.0_f64,
+        -0.0,
+        f64::from_bits(1),
+        1.0,
+        2.25,
+        1.0e300,
+        f64::INFINITY,
+    ] {
+        assert_eq!(
+            math::sqrt_f64(black_box(x)).to_bits(),
+            libm::sqrt(black_box(x)).to_bits(),
+            "sqrt_f64({x:e})"
+        );
+    }
+
+    // Signed zero: IEEE `sqrt(-0) = -0`, portable, and not a NaN result.
+    assert_eq!(math::sqrt(black_box(-0.0)).to_bits(), 0x8000_0000);
+    assert_eq!(math::sqrt(black_box(0.0)).to_bits(), 0);
+    assert_eq!(math::sqrt_f64(black_box(-0.0)).to_bits(), 0x8000_0000_0000_0000);
+
+    // The bump names the change: peers built against version 1 must not match these bits.
+    assert_eq!(regia_detsim::MATH_BITS_VERSION, 2);
+}

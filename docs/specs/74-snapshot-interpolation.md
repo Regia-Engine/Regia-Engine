@@ -220,6 +220,7 @@ is needed before the freeze; after it, any shape change needs a version bump, a 
 
 Interpolating authority entities across fixed steps (existing render interpolation); spline paths through more than two states; per-bone
 replication of animation poses (proxies animate locally from parameters); client-side prediction of proxies beyond the extrapolation limit.
+Parked (O-SPECOUT, ADR-10625).
 
 ## 16. Provenance
 

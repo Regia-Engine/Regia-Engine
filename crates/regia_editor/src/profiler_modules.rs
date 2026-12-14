@@ -11,14 +11,18 @@
 //!   counters each subsystem already keeps ([`Module::metrics`] names the source of each);
 //!   [`collect`] samples them once per repaint from the edit world (the play world through
 //!   [`note_play_world`] while the play source is shown) and also lists them as telemetry counters
-//!   (`physics.step_ms`, ...), so the Monitors tab graphs them too.
+//!   (`physics.step_ms`, ...), so the Monitors tab graphs them too. A process or remote source's
+//!   samples come once a second from its `profiler.counters` answer (the same tables,
+//!   `regia_agent::profiler_modules`).
 //! - **Monitors** (P-312): any named counter from the telemetry counter listing
 //!   ([`regia::telemetry::counters`]: built-in engine counters and a game's own through
-//!   `counters::counter`), several on one chart, with min, max and average.
+//!   `counters::counter`), several on one chart, with min, max and average; a process or remote
+//!   source's listing and series come from its `profiler.counters` answer ([`monitor_source`]).
 //! - **Loads** (P-314): the asset server's per-asset load times (read, decode, upload), bytes and
 //!   live reference counts, sortable by any column ([`load_rows`], [`sort_loads`]).
 //! - **Marks** (P-318): trace marks, level loads and hitches on the History graph and the thread
-//!   timeline, labelled on hover and listed for the keyboard ([`history_marks`]).
+//!   timeline, labelled on hover and listed for the keyboard ([`history_marks`]); a process or
+//!   remote source's marks come from its `profiler.counters` answer ([`shown_marks`]).
 //!
 //! Everything shown is computed by pure functions here, so it is tested without a GPU; the window
 //! only paints it. Agent twins: `editor.profiler_units`, `editor.profiler_modules`,
@@ -147,267 +151,18 @@ pub fn percent_toggle(ui: &mut egui::Ui, world: &mut World) -> bool {
 // ---------------------------------------------------------------------------------------------
 // Modules (P-307)
 
-/// A subsystem module tab.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Module {
-    /// Voices, streaming.
-    Audio,
-    /// Bodies, contacts, step time, islands.
-    Physics,
-    /// Runtime UI nodes, layout time, draw batches.
-    Ui,
-    /// GPU passes, draws, pipelines.
-    Rendering,
-}
+pub use regia_agent::profiler_modules::{Metric, Module, ModuleSample};
 
-/// One metric of a module.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Metric {
-    /// Key (`step_ms`); the telemetry counter is `<module>.<key>`.
-    pub key: &'static str,
-    /// Label in the details table.
-    pub label: &'static str,
-    /// Where the value comes from.
-    pub source: &'static str,
-}
-
-const fn metric(key: &'static str, label: &'static str, source: &'static str) -> Metric {
-    Metric { key, label, source }
-}
-
-const AUDIO: &[Metric] = &[
-    metric("voices", "Voices playing", "regia_audio::Audio::real_voice_count"),
-    metric(
-        "virtual_voices",
-        "Virtual voices",
-        "regia_audio::Audio::virtual_voice_count",
-    ),
-    metric(
-        "streaming",
-        "Streaming voices",
-        "regia_audio::Audio::stream_stats().streaming_voices",
-    ),
-    metric(
-        "starved",
-        "Starved streams",
-        "regia_audio::Audio::stream_stats().starved_voices",
-    ),
-    metric(
-        "underruns",
-        "Stream underruns",
-        "regia_audio::Audio::stream_stats().underruns",
-    ),
-    // ADR-10217 (5): the mixer's render time per block over the block's play time, in percent.
-    metric(
-        "mix_load",
-        "Mix time (% of the block)",
-        "regia_audio::Audio::mix_load().fraction",
-    ),
-];
-
-const PHYSICS: &[Metric] = &[
-    metric(
-        "step_ms",
-        "Step time (ms)",
-        "regia_physics::PhysicsWorld::stats().last_step_ms",
-    ),
-    metric("bodies", "Bodies", "regia_physics::PhysicsWorld::bodies"),
-    metric(
-        "contacts",
-        "Contact pairs",
-        "regia_physics::PhysicsWorld::stats().contact_pairs",
-    ),
-    metric(
-        "islands",
-        "Islands",
-        "distinct IslandManager::persistent_island_of over the dynamic bodies",
-    ),
-    metric(
-        "active_bodies",
-        "Awake bodies",
-        "regia_physics::PhysicsWorld::islands.num_active_bodies()",
-    ),
-];
-
-const UI: &[Metric] = &[
-    metric("nodes", "Nodes laid out", "regia_ui::UiLayoutStats::nodes_walked"),
-    metric(
-        "layout_ms",
-        "Layout time (ms)",
-        "the frame profiler's ui_layout span",
-    ),
-    metric(
-        "draw_batches",
-        "Draw batches",
-        "regia_ui::SharedUiRenderer::batch_count",
-    ),
-];
-
-const RENDERING: &[Metric] = &[
-    metric("gpu_ms", "GPU frame (ms)", "regia_render::GpuTimings::frame_ms"),
-    metric(
-        "passes",
-        "GPU passes",
-        "regia_render::GpuTimings::passes (timed, > 0 ms)",
-    ),
-    metric(
-        "draws",
-        "Draw calls",
-        "regia_render::FrameDrawCounts::total().draws",
-    ),
-    metric(
-        "pipeline_switches",
-        "Pipeline switches",
-        "regia_render::FrameDrawCounts::total().pipeline_switches",
-    ),
-    metric("meshes_drawn", "Meshes drawn", "regia_render::DrawStats::drawn"),
-    metric(
-        "meshes_culled",
-        "Meshes culled",
-        "regia_render::DrawStats::culled",
-    ),
-    metric(
-        "graph_pipelines",
-        "Material pipelines ready",
-        "regia_render::GraphPipelineStats::ready",
-    ),
-    metric(
-        "pipelines_created",
-        "Pipelines created (total)",
-        "regia_render::frame_path_counters_all_threads().pipelines",
-    ),
-];
-
-impl Module {
-    /// Every module, in tab order.
-    pub const ALL: [Self; 4] = [Self::Audio, Self::Physics, Self::Ui, Self::Rendering];
-
-    /// The tab label.
-    #[must_use]
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Audio => "Audio",
-            Self::Physics => "Physics",
-            Self::Ui => "UI",
-            Self::Rendering => "Rendering",
-        }
-    }
-
-    /// The key agents name it by (`audio`, `physics`, `ui`, `rendering`).
-    #[must_use]
-    pub fn key(self) -> &'static str {
-        match self {
-            Self::Audio => "audio",
-            Self::Physics => "physics",
-            Self::Ui => "ui",
-            Self::Rendering => "rendering",
-        }
-    }
-
-    /// The module for `key`.
-    #[must_use]
-    pub fn from_key(key: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|m| m.key() == key)
-    }
-
-    /// Its metrics, the charted one by default first.
-    #[must_use]
-    pub fn metrics(self) -> &'static [Metric] {
-        match self {
-            Self::Audio => AUDIO,
-            Self::Physics => PHYSICS,
-            Self::Ui => UI,
-            Self::Rendering => RENDERING,
-        }
-    }
-
-    fn index(self) -> usize {
-        match self {
-            Self::Audio => 0,
-            Self::Physics => 1,
-            Self::Ui => 2,
-            Self::Rendering => 3,
-        }
-    }
-}
-
-/// One sample of a module: a value per metric (`None` when the subsystem is not in the world).
-pub type ModuleSample = Vec<Option<f64>>;
-
-/// Samples `module`'s metrics from `world` (in [`Module::metrics`] order). Reads only counters the
-/// subsystems keep; a missing subsystem reads `None`.
+/// Samples `module`'s metrics from `world` (in [`Module::metrics`] order) through the same tables
+/// a launched game's `profiler.counters { modules: true }` answers with
+/// ([`regia_agent::profiler_modules::sample`]); a missing subsystem reads `None`.
 #[must_use]
 pub fn sample(world: &World, module: Module) -> ModuleSample {
-    let n = |v: usize| Some(v as f64);
-    match module {
-        Module::Audio => match world.get_resource::<regia_audio::Audio>() {
-            Some(audio) => {
-                let streams = audio.stream_stats();
-                vec![
-                    n(audio.real_voice_count()),
-                    n(audio.virtual_voice_count()),
-                    n(streams.streaming_voices),
-                    n(streams.starved_voices),
-                    Some(streams.underruns as f64),
-                    audio.mix_load().map(regia_audio::MixLoad::percent),
-                ]
-            }
-            None => vec![None; AUDIO.len()],
-        },
-        Module::Physics => match world.get_resource::<regia::physics::PhysicsWorld>() {
-            Some(physics) => {
-                let stats = physics.stats();
-                let islands: std::collections::HashSet<u32> = physics
-                    .bodies
-                    .iter()
-                    .filter(|(_, body)| body.is_dynamic())
-                    .filter_map(|(handle, _)| physics.islands.persistent_island_of(&physics.bodies, handle))
-                    .collect();
-                vec![
-                    Some(stats.last_step_ms),
-                    n(stats.bodies),
-                    n(stats.contact_pairs),
-                    n(islands.len()),
-                    n(physics.islands.num_active_bodies()),
-                ]
-            }
-            None => vec![None; PHYSICS.len()],
-        },
-        Module::Ui => {
-            let nodes = world
-                .get_resource::<regia_ui::UiLayoutStats>()
-                .map(|s| s.nodes_walked as f64);
-            let layout_ms = world.get_resource::<regia::Profiler>().and_then(|p| {
-                p.0.last_frame()
-                    .into_iter()
-                    .find(|(name, _)| *name == "ui_layout")
-                    .map(|(_, d)| d.as_secs_f64() * 1000.0)
-            });
-            let batches = world
-                .get_resource::<regia_ui::SharedUiRenderer>()
-                .map(|r| r.lock().batch_count() as f64);
-            vec![nodes, layout_ms.or(nodes.map(|_| 0.0)), batches]
-        }
-        Module::Rendering => match world.get_resource::<regia_render::RuntimeRenderer>() {
-            Some(renderer) => {
-                let timings = renderer.0.gpu_timings();
-                let passes = timings.passes().iter().filter(|(_, ms)| *ms > 0.0).count();
-                let draws = renderer.0.draw_counts().total();
-                let stats = renderer.0.draw_stats();
-                vec![
-                    Some(f64::from(timings.frame_ms)),
-                    n(passes),
-                    Some(draws.draws as f64),
-                    Some(draws.pipeline_switches as f64),
-                    n(stats.drawn),
-                    n(stats.culled),
-                    n(renderer.0.material_graph_stats().ready),
-                    Some(regia_render::frame_path_counters_all_threads().pipelines as f64),
-                ]
-            }
-            None => vec![None; RENDERING.len()],
-        },
-    }
+    regia_agent::profiler_modules::sample(
+        world,
+        module,
+        world.get_resource::<regia::Profiler>().map(|p| &p.0),
+    )
 }
 
 /// The per-metric summary of a module's history (in [`Module::metrics`] order).
@@ -562,8 +317,14 @@ pub struct ProfilerModulesView {
     pub chart_metric: [usize; 4],
     /// Each module's samples, oldest first (at most [`MODULE_HISTORY`]).
     pub history: [VecDeque<ModuleSample>; 4],
-    /// The source the module history was sampled from (`edit` or `pie`); a change clears it.
+    /// The source the module history was sampled from (`edit`, `pie`, `process` or `remote`); a
+    /// change clears it.
     pub history_source: &'static str,
+    /// The process source's last `profiler.counters` answer (`None` for the in-process sources and
+    /// before the first answer): its module samples, counter series and marks.
+    pub process: Option<std::sync::Arc<crate::profiler_source::ProcessCounters>>,
+    /// Why the process source refused `profiler.counters` (an older build), when it did.
+    pub process_error: Option<String>,
     /// The egui frame [`collect`] last sampled at (a second window pass in one frame reuses it).
     pub sampled_at: Option<u64>,
     /// Samples taken (tests count them).
@@ -574,6 +335,8 @@ pub struct ProfilerModulesView {
     pub monitor_filter: String,
     /// The Loads tab's sort column and direction.
     pub load_sort: (LoadColumn, bool),
+    /// Whether the Loads tab shows the timeline (true) or the table (false).
+    pub load_timeline: bool,
     /// The history's frame numbers while it was last live (marks map onto a frozen history by them).
     pub history_frames: Vec<u64>,
     /// The level-load messages read so far.
@@ -600,8 +363,11 @@ impl ProfilerModulesView {
 
 /// Samples the modules once per egui frame `frame` (a second window pass reuses the sample):
 /// from the edit world for the edit source; the play source's samples come from
-/// [`note_play_world`]. Also attaches the frame profiler to the counter listing, notes the
-/// built-in engine counters and new level loads, and keeps the live history's frame numbers.
+/// [`note_play_world`]; a process or remote source's from its last `profiler.counters` answer
+/// ([`crate::profiler_source::shown_process_counters`], one sample per new answer). Also attaches
+/// the frame profiler to the counter listing, notes the built-in engine counters and new level
+/// loads, and keeps the live in-process history's frame numbers (a process source's numbers come
+/// with its history, [`crate::profiler_source::read_source`]).
 pub fn collect(world: &mut World, frame: u64) {
     let _span = tracing::info_span!("profiler_modules_collect").entered();
     if world
@@ -622,14 +388,51 @@ pub fn collect(world: &mut World, frame: u64) {
     let frozen = world
         .get_resource::<crate::profiler_source::ProfilerView>()
         .is_some_and(|v| v.frozen.is_some());
+    let local = is_local(source);
     let samples = (source == "edit").then(|| Module::ALL.map(|m| sample(world, m)));
+    let (process, process_error) = if local {
+        (None, None)
+    } else {
+        crate::profiler_source::shown_process_counters(world)
+    };
     let mut view = world.get_resource_or_insert_with(ProfilerModulesView::default);
     view.sampled_at = Some(frame);
-    if !frozen && let Some(profiler) = &profiler {
+    if local
+        && !frozen
+        && let Some(profiler) = &profiler
+    {
         view.history_frames = profiler.frame_numbers();
     }
     if let Some(samples) = samples {
-        push_samples(&mut view, "edit", samples);
+        push_samples(&mut view, "edit", samples, true);
+    }
+    if !local {
+        switch_history(&mut view, source);
+        let fresh = match (&process, &view.process) {
+            (Some(new), Some(old)) => !std::sync::Arc::ptr_eq(new, old),
+            (new, _) => new.is_some(),
+        };
+        if fresh && let Some(modules) = process.as_ref().and_then(|c| c.modules.clone()) {
+            push_samples(&mut view, source, modules, false);
+        }
+    }
+    view.process = process;
+    view.process_error = process_error;
+}
+
+/// Whether `source` (a [`crate::profiler_source::ProfilerSource::kind`]) is an in-process source
+/// (the edit world or play in the editor), whose counters and marks are this process's.
+fn is_local(source: &str) -> bool {
+    matches!(source, "edit" | "pie")
+}
+
+/// Clears the module history when it was sampled from another source than `source`.
+fn switch_history(view: &mut ProfilerModulesView, source: &'static str) {
+    if view.history_source != source {
+        view.history_source = source;
+        for h in &mut view.history {
+            h.clear();
+        }
     }
 }
 
@@ -638,19 +441,22 @@ pub fn collect(world: &mut World, frame: u64) {
 pub fn note_play_world(world: &mut World, play: &World) {
     let samples = Module::ALL.map(|m| sample(play, m));
     let mut view = world.get_resource_or_insert_with(ProfilerModulesView::default);
-    push_samples(&mut view, "pie", samples);
+    push_samples(&mut view, "pie", samples, true);
 }
 
-fn push_samples(view: &mut ProfilerModulesView, source: &'static str, samples: [ModuleSample; 4]) {
-    if view.history_source != source {
-        view.history_source = source;
-        for h in &mut view.history {
-            h.clear();
-        }
-    }
+/// Appends one sample of every module to the history of `source`; `note` also lists the values as
+/// this process's `<module>.<metric>` telemetry counters (the in-process sources only: a process
+/// source's values are that process's, not the editor's).
+fn push_samples(
+    view: &mut ProfilerModulesView,
+    source: &'static str,
+    samples: [ModuleSample; 4],
+    note: bool,
+) {
+    switch_history(view, source);
     for (module, values) in Module::ALL.into_iter().zip(samples) {
         for (metric, value) in module.metrics().iter().zip(&values) {
-            if let Some(v) = value {
+            if note && let Some(v) = value {
                 counters::note_counter(&format!("{}.{}", module.key(), metric.key), *v);
             }
         }
@@ -730,19 +536,84 @@ pub struct MonitorRow {
     pub total: u64,
 }
 
-/// The rows of the counters `names` (unknown names are left out).
+/// The rows of the counters `names` in this process's counter listing (unknown names are left out).
 #[must_use]
 pub fn monitor_rows(names: &[String]) -> Vec<MonitorRow> {
     names
         .iter()
         .filter_map(|name| counters::series(name))
-        .map(|series| MonitorRow {
-            summary: series.summary(),
-            values: series.samples.iter().map(|s| s.value).collect(),
-            name: series.name,
-            total: series.total,
-        })
+        .map(monitor_row)
         .collect()
+}
+
+/// The rows of the counters `names` in a process source's last `profiler.counters` answer (names
+/// it has no series for are left out).
+#[must_use]
+pub fn process_monitor_rows(
+    names: &[String],
+    process: &crate::profiler_source::ProcessCounters,
+) -> Vec<MonitorRow> {
+    names
+        .iter()
+        .filter_map(|name| process.series(name).cloned())
+        .map(monitor_row)
+        .collect()
+}
+
+fn monitor_row(series: counters::CounterSeries) -> MonitorRow {
+    MonitorRow {
+        summary: series.summary(),
+        values: series.samples.iter().map(|s| s.value).collect(),
+        name: series.name,
+        total: series.total,
+    }
+}
+
+/// The counters the Monitors tab lists and charts for the shown source.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MonitorSource {
+    /// The source kind (`edit`, `pie`, `process`, `remote`).
+    pub source: &'static str,
+    /// Every counter name that has reported, sorted.
+    pub names: Vec<String>,
+    /// Names the listing dropped at its cap.
+    pub dropped_names: u64,
+    /// The charted counters' rows.
+    pub rows: Vec<MonitorRow>,
+    /// Why a process source lists nothing (an older build refused `profiler.counters`).
+    pub error: Option<String>,
+}
+
+/// The shown source's counters: this process's listing for the in-process sources (edit, play),
+/// the last `profiler.counters` answer for a process or remote source (refreshed once a second;
+/// empty before the first answer). The panel tab and `editor.profiler_monitors` both read it.
+#[must_use]
+pub fn monitor_source(world: &World) -> MonitorSource {
+    let source = world
+        .get_resource::<crate::profiler_source::ProfilerView>()
+        .map_or("edit", |v| v.source().kind());
+    let view = world.get_resource::<ProfilerModulesView>();
+    let monitors = view.map(|v| v.monitors.as_slice()).unwrap_or_default();
+    if is_local(source) {
+        let listing = counters::listing();
+        return MonitorSource {
+            source,
+            names: listing.names,
+            dropped_names: listing.dropped_names,
+            rows: monitor_rows(monitors),
+            error: None,
+        };
+    }
+    let process = view.and_then(|v| v.process.as_deref());
+    MonitorSource {
+        source,
+        names: process.map(|p| p.names.clone()).unwrap_or_default(),
+        dropped_names: process.map_or(0, |p| p.dropped_names),
+        rows: process
+            .map(|p| process_monitor_rows(monitors, p))
+            .unwrap_or_default(),
+        error: view.and_then(|v| v.process_error.clone()),
+    }
 }
 
 /// The accessible name and text of a monitor's table row.
@@ -797,6 +668,14 @@ pub struct LoadRow {
     pub source: &'static str,
     /// Whether the load succeeded.
     pub ok: bool,
+    /// When the load started, ms after the earliest start among the rows (the timeline's origin).
+    pub start_ms: f64,
+    /// When the server finished it (read, decode and any prepare step), ms after the origin.
+    pub end_ms: f64,
+    /// The part of `upload_ms` the renderer reported for the asset, ms.
+    pub renderer_upload_ms: f64,
+    /// When the newest renderer upload of the asset ended, ms after the origin (`None`: none yet).
+    pub uploaded_at_ms: Option<f64>,
 }
 
 impl LoadRow {
@@ -814,10 +693,10 @@ pub fn load_rows(world: &World) -> Vec<LoadRow> {
         return Vec::new();
     };
     let ms = |ns: u64| ns as f64 / 1e6;
-    server
-        .load_times()
-        .rows()
-        .into_iter()
+    let rows = server.load_times().rows();
+    let origin = rows.iter().map(|r| r.start_ns).min().unwrap_or(0);
+    let at = |ns: u64| ms(ns.saturating_sub(origin));
+    rows.into_iter()
         .map(|r| LoadRow {
             id: r.id.to_string(),
             path: server.path_for_id(r.id).map(str::to_owned),
@@ -830,8 +709,65 @@ pub fn load_rows(world: &World) -> Vec<LoadRow> {
             refs: server.strong_count(r.id),
             source: r.source,
             ok: r.ok,
+            start_ms: at(r.start_ns),
+            end_ms: at(r.end_ns),
+            renderer_upload_ms: ms(r.renderer_upload_ns),
+            uploaded_at_ms: (r.uploaded_at_ns != 0).then(|| at(r.uploaded_at_ns)),
         })
         .collect()
+}
+
+/// The Loads timeline's span, ms: the newest server finish or renderer upload among `rows`
+/// (at least 1 µs, so an empty or instant table still divides).
+#[must_use]
+pub fn load_span_ms(rows: &[LoadRow]) -> f64 {
+    rows.iter()
+        .map(|r| r.end_ms.max(r.uploaded_at_ms.unwrap_or(0.0)))
+        .fold(0.001, f64::max)
+}
+
+/// One load on the Loads timeline, as fractions (0 to 1) of the timeline's span.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LoadBar {
+    /// Where the load started.
+    pub start: f32,
+    /// Where the server finished it.
+    pub end: f32,
+    /// The renderer upload as `(start, end)`, when the renderer reported one.
+    pub upload: Option<(f32, f32)>,
+}
+
+/// Places `row` on a timeline `span_ms` long ([`load_span_ms`]).
+#[must_use]
+pub fn load_bar(row: &LoadRow, span_ms: f64) -> LoadBar {
+    let frac = |ms: f64| (ms / span_ms).clamp(0.0, 1.0) as f32;
+    LoadBar {
+        start: frac(row.start_ms),
+        end: frac(row.end_ms.max(row.start_ms)),
+        upload: row
+            .uploaded_at_ms
+            .map(|at| (frac(at - row.renderer_upload_ms), frac(at))),
+    }
+}
+
+/// The accessible name and text of a load's timeline row.
+#[must_use]
+pub fn load_timeline_text(row: &LoadRow) -> String {
+    let upload = match row.uploaded_at_ms {
+        Some(at) => format!(
+            "renderer upload {:.3} ms, done at {at:.3} ms",
+            row.renderer_upload_ms
+        ),
+        None => "no renderer upload".to_owned(),
+    };
+    format!(
+        "{}, {}, starts at {:.3} ms, loaded at {:.3} ms, {upload}{}",
+        row.asset(),
+        row.kind,
+        row.start_ms,
+        row.end_ms,
+        if row.ok { "" } else { ", failed" }
+    )
 }
 
 /// Sorts `rows` by `column`, largest (or last name) first when `descending`; ties keep load order.
@@ -897,7 +833,8 @@ pub fn history_marks(
     let mut out: Vec<HistoryMark> = marks
         .iter()
         .filter_map(|m| {
-            let index = frame_numbers.iter().position(|n| *n == m.frame)?;
+            // The newest slot with the number: a process restarted from frame 0 can repeat one.
+            let index = frame_numbers.iter().rposition(|n| *n == m.frame)?;
             (index < history.len()).then(|| HistoryMark {
                 index,
                 kind: m.kind.clone(),
@@ -919,27 +856,40 @@ pub fn history_marks(
     out
 }
 
-/// The marks of the in-process history `history` shown now (the frozen copy's numbers while
-/// frozen): trace and level-load marks from the listing, and its hitches.
+/// The marks of the shown source: this process's listing for the in-process sources (edit, play),
+/// the marks a process or remote source answered `profiler.counters` with (the last
+/// [`crate::profiler_source::PROCESS_MARKS`]) for the others.
+#[must_use]
+pub fn shown_marks(world: &World) -> Vec<MarkEntry> {
+    let source = world
+        .get_resource::<crate::profiler_source::ProfilerView>()
+        .map_or("edit", |v| v.source().kind());
+    if is_local(source) {
+        return counters::marks_since(0);
+    }
+    world
+        .get_resource::<ProfilerModulesView>()
+        .and_then(|v| v.process.as_ref())
+        .map(|p| p.marks.clone())
+        .unwrap_or_default()
+}
+
+/// The marks of the history `history` shown now (the frozen copy's numbers while frozen): the
+/// shown source's trace and level-load marks ([`shown_marks`]) at the history index of their
+/// frame, and its hitches. A process source's history numbers come with its history
+/// ([`ProfilerModulesView::history_frames`]).
 #[must_use]
 pub fn current_history_marks(
     world: &World,
     history: &[crate::profiler_model::FrameSample],
 ) -> Vec<HistoryMark> {
-    let local = world
-        .get_resource::<crate::profiler_source::ProfilerView>()
-        .is_none_or(|v| matches!(v.source().kind(), "edit" | "pie"));
     let threshold = crate::profiler_model::hitch_threshold_ms(history);
     let hitches = crate::profiler_model::hitches(history, threshold);
-    let numbers: Vec<u64> = if local {
-        world
-            .get_resource::<ProfilerModulesView>()
-            .map(|v| v.history_frames.clone())
-            .unwrap_or_default()
-    } else {
-        Vec::new()
-    };
-    history_marks(&counters::marks_since(0), &numbers, history, &hitches)
+    let numbers: Vec<u64> = world
+        .get_resource::<ProfilerModulesView>()
+        .map(|v| v.history_frames.clone())
+        .unwrap_or_default();
+    history_marks(&shown_marks(world), &numbers, history, &hitches)
 }
 
 /// The marks on a thread-timeline strip: each listed mark whose frame is one of `frames`.
@@ -1010,20 +960,31 @@ fn summary_cells(ui: &mut egui::Ui, s: Option<Summary>) {
     }
 }
 
-/// Draws a module tab: the metric picker, its chart over the history and the details table.
+/// Draws a module tab: the metric picker, its chart over the history and the details table. A
+/// process or remote source's history holds one sample per `profiler.counters` answer (once a
+/// second).
 pub fn module_tab(ui: &mut egui::Ui, world: &mut World, module: Module) {
     let source = world
         .get_resource::<crate::profiler_source::ProfilerView>()
         .map_or("edit", |v| v.source().kind());
-    if !matches!(source, "edit" | "pie") {
-        ui.label(tr!(
-            "ed-profiler-modules-modules-read-the-in-process",
-            "Modules read the in-process sources (Edit world, Play); pick one of them."
-        ));
-        return;
-    }
     let tokens = crate::theme::ui_tokens(ui.ctx());
     let mut view = world.get_resource_or_insert_with(ProfilerModulesView::default);
+    if !is_local(source) {
+        if let Some(error) = &view.process_error {
+            ui.weak(tr!(
+                "ed-profiler-modules-process-counters-refused",
+                "This process does not answer profiler.counters: { $error }",
+                error = error.as_str()
+            ));
+        } else {
+            ui.weak(tr!(
+                "ed-profiler-modules-process-modules-sampled",
+                "Sampled from the { $source } source once a second ({ $len } samples).",
+                source = source,
+                len = view.history[module.index()].len()
+            ));
+        }
+    }
     let metrics = module.metrics();
     let mut picked = view.chart_metric[module.index()].min(metrics.len() - 1);
     // UI site: agent twin `editor.profiler_modules { module, metric }`.
@@ -1070,7 +1031,20 @@ pub fn module_tab(ui: &mut egui::Ui, world: &mut World, module: Module) {
 /// chart), the chart of the shown counters and their table.
 pub fn monitors_tab(ui: &mut egui::Ui, world: &mut World) {
     let tokens = crate::theme::ui_tokens(ui.ctx());
-    let listing = counters::listing();
+    let listing = monitor_source(world);
+    if let Some(error) = &listing.error {
+        ui.weak(tr!(
+            "ed-profiler-modules-process-counters-refused",
+            "This process does not answer profiler.counters: { $error }",
+            error = error.as_str()
+        ));
+    } else if !is_local(listing.source) && listing.names.is_empty() {
+        ui.weak(tr!(
+            "ed-profiler-modules-waiting-for-process-counters",
+            "Waiting for the process's counters (read once a second)."
+        ));
+    }
+    let rows = listing.rows;
     let mut view = world.get_resource_or_insert_with(ProfilerModulesView::default);
     ui.horizontal(|ui| {
         let label = ui.label(tr!("ed-profiler-modules-filter-counters", "Filter counters"));
@@ -1119,7 +1093,6 @@ pub fn monitors_tab(ui: &mut egui::Ui, world: &mut World) {
             toggle_monitor(&mut view, n);
         }
     }
-    let rows = monitor_rows(&view.monitors);
     ui.separator();
     let series: Vec<(egui::Color32, Vec<Option<f64>>)> = rows
         .iter()
@@ -1171,7 +1144,8 @@ fn bytes_text(n: u64) -> String {
     }
 }
 
-/// Draws the Loads tab: sortable header buttons over the asset server's load-time rows.
+/// Draws the Loads tab: sortable header buttons over the asset server's load-time rows, or the
+/// load timeline.
 pub fn loads_tab(ui: &mut egui::Ui, world: &mut World) {
     let mut rows = load_rows(world);
     let Some(server) = world.get_resource::<regia_asset::AssetServer>() else {
@@ -1189,6 +1163,25 @@ pub fn loads_tab(ui: &mut egui::Ui, world: &mut World) {
         dropped = server.load_times().dropped()
     ));
     let mut view = world.get_resource_or_insert_with(ProfilerModulesView::default);
+    ui.horizontal(|ui| {
+        for (timeline, label) in [
+            (false, tr!("ed-profiler-modules-loads-table", "Table")),
+            (true, tr!("ed-profiler-modules-loads-timeline", "Timeline")),
+        ] {
+            // View-only; agent twin `editor.profiler_loads { timeline }`.
+            if ui
+                .selectable_label(view.load_timeline == timeline, label)
+                .clicked()
+                && view.act_once(ui.ctx().cumulative_frame_nr())
+            {
+                view.load_timeline = timeline;
+            }
+        }
+    });
+    if view.load_timeline {
+        loads_timeline(ui, &mut rows);
+        return;
+    }
     let (column, descending) = view.load_sort;
     sort_loads(&mut rows, column, descending);
     egui::ScrollArea::vertical()
@@ -1230,6 +1223,73 @@ pub fn loads_tab(ui: &mut egui::Ui, world: &mut World) {
                         ui.end_row();
                     }
                 });
+        });
+}
+
+/// Draws the load timeline: one row per load in start order (only the visible rows are laid
+/// out), the server's read, decode and prepare as one bar and the renderer upload as a second.
+fn loads_timeline(ui: &mut egui::Ui, rows: &mut [LoadRow]) {
+    let _span = tracing::info_span!("profiler_loads_timeline").entered();
+    let tokens = crate::theme::ui_tokens(ui.ctx());
+    rows.sort_by(|a, b| a.start_ms.total_cmp(&b.start_ms));
+    let span = load_span_ms(rows);
+    ui.horizontal(|ui| {
+        ui.weak(tr!(
+            "ed-profiler-modules-loads-timeline-span",
+            "Span { $ms } ms",
+            ms = format!("{span:.3}")
+        ));
+        ui.colored_label(
+            tokens.accents.select,
+            tr!(
+                "ed-profiler-modules-loads-timeline-server",
+                "■ read, decode, prepare"
+            ),
+        );
+        ui.colored_label(
+            tokens.accents.ok,
+            tr!("ed-profiler-modules-loads-timeline-renderer", "■ renderer upload"),
+        );
+    });
+    let row_height = ui.spacing().interact_size.y;
+    let name_width = 12.0 * row_height;
+    egui::ScrollArea::vertical()
+        .id_salt("profiler_loads_timeline")
+        .max_height(320.0)
+        .show_rows(ui, row_height, rows.len(), |ui, range| {
+            for row in &rows[range] {
+                ui.horizontal(|ui| {
+                    let text = load_timeline_text(row);
+                    ui.add_sized(
+                        [name_width, row_height],
+                        egui::Label::new(egui::RichText::new(row.asset()).monospace()).truncate(),
+                    );
+                    let width = ui.available_width().max(60.0);
+                    let (area, response) =
+                        ui.allocate_exact_size(egui::vec2(width, row_height), egui::Sense::hover());
+                    crate::canvas_keys::name_canvas(ui.ctx(), response.id, &text);
+                    let _ = response.on_hover_text(&text);
+                    let painter = ui.painter_at(area);
+                    painter.rect_filled(area, 0.0, tokens.well);
+                    let bar = load_bar(row, span);
+                    let x = |f: f32| area.min.x + f * area.width();
+                    let server = if row.ok {
+                        tokens.accents.select
+                    } else {
+                        tokens.accents.alert
+                    };
+                    let band = |top: f32, bottom: f32, from: f32, to: f32| {
+                        egui::Rect::from_min_max(
+                            egui::pos2(x(from), area.min.y + top * area.height()),
+                            egui::pos2(x(to).max(x(from) + 1.0), area.min.y + bottom * area.height()),
+                        )
+                    };
+                    painter.rect_filled(band(0.15, 0.55, bar.start, bar.end), 0.0, server);
+                    if let Some((from, to)) = bar.upload {
+                        painter.rect_filled(band(0.6, 0.9, from, to), 0.0, tokens.accents.ok);
+                    }
+                });
+            }
         });
 }
 
@@ -1393,6 +1453,7 @@ fn profiler_modules(world: &mut World, params: &Value) -> Result<Value, RpcError
     Ok(json!({
         "module": module.key(),
         "source": view.history_source,
+        "counters_error": view.process_error,
         "samples": history.len(),
         "metrics": rows,
         "chart": {
@@ -1405,8 +1466,14 @@ fn profiler_modules(world: &mut World, params: &Value) -> Result<Value, RpcError
 
 /// `editor.profiler_monitors { add?, remove?, filter? }`.
 fn profiler_monitors(world: &mut World, params: &Value) -> Result<Value, RpcError> {
-    note_builtin_counters();
-    let listing = counters::listing();
+    collect(
+        world,
+        world
+            .get_resource::<ProfilerModulesView>()
+            .and_then(|v| v.sampled_at)
+            .map_or(0, |f| f.wrapping_add(1)),
+    );
+    let listing = monitor_source(world);
     let mut view = world.get_resource_or_insert_with(ProfilerModulesView::default);
     view.tab = Some(ExtraTab::Monitors);
     for (key, add) in [("add", true), ("remove", false)] {
@@ -1419,7 +1486,10 @@ fn profiler_monitors(world: &mut World, params: &Value) -> Result<Value, RpcErro
         if add && !listing.names.iter().any(|n| n == name) {
             return Err(refused(
                 "profiler_unknown_counter",
-                format!("no counter `{name}` has reported (see `counters` of an answer)"),
+                format!(
+                    "no counter `{name}` has reported to the {} source (see `counters` of an answer)",
+                    listing.source
+                ),
             ));
         }
         let shown = view.monitors.iter().any(|n| n == name);
@@ -1436,18 +1506,32 @@ fn profiler_monitors(world: &mut World, params: &Value) -> Result<Value, RpcErro
         .iter()
         .filter(|n| filter.is_empty() || n.to_lowercase().contains(&filter))
         .collect();
-    let shown: Vec<Value> = monitor_rows(&view.monitors)
+    // An add or remove changes the rows: a local source reads them again now; a process source
+    // charts the new set from its next `profiler.counters` answer.
+    let rows = if is_local(listing.source) {
+        monitor_rows(&view.monitors)
+    } else {
+        listing
+            .rows
+            .iter()
+            .filter(|r| view.monitors.contains(&r.name))
+            .cloned()
+            .collect()
+    };
+    let shown: Vec<Value> = rows
         .into_iter()
         .map(|r| json!({ "name": r.name, "summary": summary_json(r.summary), "samples": r.values.len(), "total": r.total }))
         .collect();
     Ok(json!({
+        "source": listing.source,
         "counters": names,
         "dropped_names": listing.dropped_names,
         "shown": shown,
+        "counters_error": listing.error,
     }))
 }
 
-/// `editor.profiler_loads { sort?, descending?, limit? }`.
+/// `editor.profiler_loads { sort?, descending?, limit?, timeline? }`.
 fn profiler_loads(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     let current = world
         .get_resource::<ProfilerModulesView>()
@@ -1475,21 +1559,44 @@ fn profiler_loads(world: &mut World, params: &Value) -> Result<Value, RpcError> 
             .ok_or_else(|| refused("profiler_bad_limit", "`limit` must be an integer from 1 to 10000"))?
             as usize,
     };
+    let timeline = match params.get("timeline") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(
+            v.as_bool()
+                .ok_or_else(|| refused("profiler_bad_timeline", "`timeline` must be a boolean"))?,
+        ),
+    };
     let mut view = world.get_resource_or_insert_with(ProfilerModulesView::default);
     view.tab = Some(ExtraTab::Loads);
     view.load_sort = (column, descending);
+    if let Some(timeline) = timeline {
+        view.load_timeline = timeline;
+    }
+    let timeline = view.load_timeline;
     let mut rows = load_rows(world);
-    sort_loads(&mut rows, column, descending);
-    let (recorded, dropped) = world
-        .get_resource::<regia_asset::AssetServer>()
-        .map_or((0, 0), |s| (s.load_times().recorded(), s.load_times().dropped()));
+    if timeline {
+        rows.sort_by(|a, b| a.start_ms.total_cmp(&b.start_ms));
+    } else {
+        sort_loads(&mut rows, column, descending);
+    }
+    let span_ms = load_span_ms(&rows);
+    let (recorded, dropped, uploads_applied) =
+        world
+            .get_resource::<regia_asset::AssetServer>()
+            .map_or((0, 0, 0), |s| {
+                let t = s.load_times();
+                (t.recorded(), t.dropped(), t.uploads_applied())
+            });
     let total = rows.len();
     rows.truncate(limit);
     Ok(json!({
         "sort": column.key(),
         "descending": descending,
+        "timeline": timeline,
+        "span_ms": span_ms,
         "recorded": recorded,
         "dropped": dropped,
+        "uploads_applied": uploads_applied,
         "rows_total": total,
         "rows": rows,
     }))
@@ -1506,7 +1613,11 @@ fn profiler_marks(world: &mut World, _params: &Value) -> Result<Value, RpcError>
     );
     let data = crate::profiler_source::read_source(world, u64::MAX, false, 0);
     let marks = current_history_marks(world, &data.history);
+    let source = world
+        .get_resource::<crate::profiler_source::ProfilerView>()
+        .map_or("edit", |v| v.source().kind());
     Ok(json!({
+        "source": source,
         "history": { "frames": data.history.len() },
         "marks": marks,
     }))
@@ -1536,7 +1647,7 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
             MethodSchema {
                 name: "editor.profiler_modules",
                 tool: "profiler_modules",
-                description: "Show and read one subsystem module tab of the editor Profiler panel: audio (voices, streaming), physics (step time, bodies, contacts, islands, awake bodies), ui (nodes, layout time, draw batches) or rendering (GPU time, passes, draws, pipelines). Each metric comes from a counter the subsystem keeps (its source is listed) and is sampled once per repaint from the in-process source's world; the answer has every metric's last, min, max and average over the history and the charted metric's values.",
+                description: "Show and read one subsystem module tab of the editor Profiler panel: audio (voices, streaming), physics (step time, bodies, contacts, islands, awake bodies), ui (nodes, layout time, draw batches) or rendering (GPU time, passes, draws, pipelines). Each metric comes from a counter the subsystem keeps (its source is listed) and is sampled once per repaint from the in-process source's world (edit, pie), or once a second from a process or remote source's profiler.counters answer; the answer names the source and has every metric's last, min, max and average over the history and the charted metric's values. counters_error is the refusal of a process build without profiler.counters.",
                 params: &[
                     ParamSchema {
                         name: "module",
@@ -1551,7 +1662,7 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                         description: "The metric key to chart (from metrics[].key); absent keeps the tab's.",
                     },
                 ],
-                result: "{ module, source, samples, metrics: [{ key, label, source, summary: { last, min, max, avg, count } | null }], chart: { metric, values, points } }",
+                result: "{ module, source, counters_error, samples, metrics: [{ key, label, source, summary: { last, min, max, avg, count } | null }], chart: { metric, values, points } }",
                 mutating: true,
                 permission: Permission::EditScene,
             },
@@ -1561,7 +1672,7 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
             MethodSchema {
                 name: "editor.profiler_monitors",
                 tool: "profiler_monitors",
-                description: "Show and read the editor Profiler panel's Monitors tab: every named counter in the telemetry counter listing (the engine's built-in counters as core.*, the module metrics as <module>.<metric>, and a game's own counters from regia::telemetry::counters::counter) and the counters drawn on its chart with last, min, max and average. add puts a counter on the chart, remove takes it off (at most 8 shown).",
+                description: "Show and read the editor Profiler panel's Monitors tab: every named counter in the telemetry counter listing (the engine's built-in counters as core.*, the module metrics as <module>.<metric>, and a game's own counters from regia::telemetry::counters::counter) and the counters drawn on its chart with last, min, max and average, all from the shown source: this process's listing for edit and pie, the profiler.counters answers of a process or remote source (read once a second; a counter added there is charted from the next answer). add puts a counter on the chart, remove takes it off (at most 8 shown). counters_error is the refusal of a process build without profiler.counters.",
                 params: &[
                     ParamSchema {
                         name: "add",
@@ -1582,7 +1693,7 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                         description: "Case-insensitive name filter of the counter list (empty: all).",
                     },
                 ],
-                result: "{ counters: [name], dropped_names, shown: [{ name, summary: { last, min, max, avg, count } | null, samples, total }] }",
+                result: "{ source, counters: [name], dropped_names, shown: [{ name, summary: { last, min, max, avg, count } | null, samples, total }], counters_error }",
                 mutating: true,
                 permission: Permission::EditScene,
             },
@@ -1592,7 +1703,7 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
             MethodSchema {
                 name: "editor.profiler_loads",
                 tool: "profiler_loads",
-                description: "Show and read the editor Profiler panel's Loads tab: the editor asset server's per-asset load times (read, decode and upload ms), cooked bytes, source, live reference count and outcome, one row per asset (its newest load), sorted by a column.",
+                description: "Show and read the editor Profiler panel's Loads tab: the editor asset server's per-asset load times (read, decode and upload ms), cooked bytes, source, live reference count and outcome, one row per asset (its newest load), sorted by a column. Each row also places the load on the load timeline (start and server finish, ms after the earliest start) and carries the upload time the renderer reported for the asset after the load (renderer_upload_ms, included in upload_ms) and when that upload ended. With timeline true the tab draws the timeline and rows are listed in start order.",
                 params: &[
                     ParamSchema {
                         name: "sort",
@@ -1612,8 +1723,14 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                         required: false,
                         description: "Rows listed, 1-10000 (default 100); rows_total counts them all.",
                     },
+                    ParamSchema {
+                        name: "timeline",
+                        kind: "boolean",
+                        required: false,
+                        description: "true: show the load timeline; false: show the table; absent keeps the tab's view.",
+                    },
                 ],
-                result: "{ sort, descending, recorded, dropped, rows_total, rows: [{ id, path, kind, bytes, read_ms, decode_ms, upload_ms, total_ms, refs, source, ok }] }",
+                result: "{ sort, descending, timeline, span_ms, recorded, dropped, uploads_applied, rows_total, rows: [{ id, path, kind, bytes, read_ms, decode_ms, upload_ms, total_ms, refs, source, ok, start_ms, end_ms, renderer_upload_ms, uploaded_at_ms }] }",
                 mutating: true,
                 permission: Permission::EditScene,
             },
@@ -1623,9 +1740,9 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
             MethodSchema {
                 name: "editor.profiler_marks",
                 tool: "profiler_marks",
-                description: "Read the marks the editor Profiler panel draws on its History graph (and, for the frames in a strip, on the thread timeline): trace marks, level loads and hitches, each at its history index with the label hovering shows. Marks are mapped for the in-process sources (edit world, play); a process source lists its hitches only.",
+                description: "Read the marks the editor Profiler panel draws on its History graph (and, for the frames in a strip, on the thread timeline): trace marks, level loads and hitches, each at its history index with the label hovering shows, from the shown source: this process's marks for edit and pie, the marks a process or remote source answered profiler.counters with (mapped by its frame numbers) for the others.",
                 params: &[],
-                result: "{ history: { frames }, marks: [{ index, kind, label, frame }] }",
+                result: "{ source, history: { frames }, marks: [{ index, kind, label, frame }] }",
                 mutating: false,
                 permission: Permission::Read,
             },

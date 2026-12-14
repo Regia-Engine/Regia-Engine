@@ -471,7 +471,7 @@ visibility lane.
 - **Android aarch64:** compiles. The Mobile presets leave it off. Where a device lacks
   `indirect_first_instance`, the storage-object prepass, and with it this cull, does not run
   (`skipped: no_gpu_objects`).
-- **macOS (testing only):** the same code path, untested there.
+- **macOS** (a shipping platform, ADR-8821; `crates/regia_platform/src/platform/macos.rs`): the same code path; the Mac pass runs it on Metal (ADR-8821 item 3a).
 - **Budget:** two compute dispatches of `ceil(n / 64)` groups, one extra pyramid build, and one
   multi-draw per batch per phase. Memory is 32 + 2 × 20 bytes per reserved instance, with the
   capacity rounded up to a power of two so growth reallocates rarely (16384 slots, about 1.2 MB, at
@@ -485,6 +485,8 @@ visibility lane.
   rules out the local array); a cheaper cache is a follow-up if a GPU profile asks for it.
 
 ## 10. Out of scope
+
+Each row below is parked under O-SPECOUT (ADR-10625) unless it names a lane or says it is built:
 
 - Two-phase occlusion for shadow views: built, see § 10a (ADR-2072).
 - Double-sided clusters in the software rasterizer: built, see § 8a (ADR-2689).

@@ -7,7 +7,8 @@
 //! JSON-escaped, after a `file://` scheme, and percent-encoded (ADR-3285).
 //!
 //! Crash-report fields and unclean-session recovery reports both use [`scrub_report`]. The on-disk
-//! peer log and checkpoint files stay as the host wrote them (ADR-8494).
+//! peer human log also redacts local network identifiers (ADR-11296); checkpoint bytes stay
+//! as the host wrote them (ADR-8494).
 
 use std::borrow::Cow;
 use std::sync::OnceLock;
@@ -166,7 +167,7 @@ pub fn scrub_report(text: &str) -> String {
 /// tools that scrub for another user.
 #[must_use]
 pub fn scrub_report_with(text: &str, homes: &[String]) -> String {
-    redact_emails(&redact_secrets(&scrub_with(text, homes))).into_owned()
+    redact_local_network(&redact_emails(&redact_secrets(&scrub_with(text, homes))))
 }
 
 /// `text` with email addresses (`ann@example.com`, percent-encoded `ann%40example.com`) replaced
@@ -453,6 +454,13 @@ fn replace_path_prefix(text: &str, home: &str) -> String {
     out.push_str(rest);
     out
 }
+
+#[path = "privacy_network.rs"]
+mod network;
+pub use network::{
+    redact_local_network, redact_local_network_field, redact_local_network_value, redact_network,
+    redact_network_value,
+};
 
 #[cfg(test)]
 mod tests {

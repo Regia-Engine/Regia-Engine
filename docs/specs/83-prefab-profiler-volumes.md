@@ -259,6 +259,8 @@ relative path is refused when no project root is known: `no_project_root`).
 
 ## 9. Out of scope
 
+Each row below is parked under O-SPECOUT (ADR-10625) unless it names a lane or says it is built:
+
 - Prefab-edit mode for variants (editing a variant visually and diffing against the base): `enter_prefab_edit`
   refuses a `.variant.ron`; variant edits are authored through `create_prefab_variant` (from an instance) and
   `set_variant_override`.

@@ -419,6 +419,7 @@ pub(crate) fn panel(ui: &mut egui::Ui, world: &mut World) {
 /// Mirrors project colors into the play world; no IO after the initial load.
 pub(crate) fn sync_play(edit: &mut World, mut play: Option<&mut World>) {
     crate::viewport_agent::sync_debug_flags(edit, play.as_deref_mut());
+    crate::viewport_overlays::sync_play(edit, play.as_deref_mut());
     // The Profiler's Lockstep tab reads play's tick profile and det debug switch (ADR-8562).
     crate::profiler_source::copy_lockstep_from_play(edit, play.as_deref_mut());
     if let Ok(colors) = ensure(edit)

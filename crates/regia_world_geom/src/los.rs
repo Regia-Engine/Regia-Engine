@@ -5,7 +5,7 @@
 //! and the influence queries ask. This module implements it for the Stage A queries:
 //!
 //! - [`TerrainSampler`]: the heightfield rule (`regia_detsim::ai::heightfield_los_clear` over
-//!   [`TerrainSampler::height_at_world`]): Direct Order 27's `los_clear` bits, so its sim keeps its checksums.
+//!   [`TerrainSampler::height_at_world`]): the fixture step and clearance of `SampledLos::compat_fixture`, bit for bit.
 //!   A heightfield cannot see into a tunnel: the ground over a covered gallery blocks.
 //! - [`TunnelCollisionMesh`]: rock between the two points: clear unless the segment crosses a wall or lid
 //!   triangle ([`TunnelCollisionMesh::segment_blocker`]; floors are not tested, both faces count). A line
@@ -17,10 +17,16 @@
 //!   call, so a host that moves to the cooked world needs neither rule above. Switching a running lockstep game
 //!   from the heightfield rule to it changes which lines are clear, so it is a sim-version change for that game.
 //!
+//! - [`GroundLos`] (ADR-14919): the sampled rule ([`SampledLos`], the host's step and clearance) over any
+//!   [`FloorQuery`] by [`GroundRule`]. `RawGrid` reads the outdoor ground under each sample (the heightfield
+//!   rule's bits when the floor is the terrain sampler); `Layered` reads the floor under the sight line at
+//!   each sample, so a line along a passage sees its floor, not the hill over it.
+//!
 //! A host that still needs both Stage A rules composes them with `regia_detsim::ai::LosFn`. `segment_blocker`
 //! gathers its candidate triangles into a `Vec` (Stage A code as copied), so the mesh rule allocates per call.
 
-use regia_detsim::ai::{LineOfSight, heightfield_los_clear};
+use regia_detsim::ai::{LineOfSight, SampledLos, heightfield_los_clear};
+use regia_phys_core::query::floor::{FloorQuery, GroundRule};
 
 use crate::compat::mesh::TunnelCollisionMesh;
 use crate::compat::sampler::TerrainSampler;
@@ -34,6 +40,36 @@ impl LineOfSight for TerrainSampler {
 impl LineOfSight for TunnelCollisionMesh {
     fn clear(&self, from: [f32; 3], to: [f32; 3]) -> bool {
         self.segment_blocker(from, to).is_none()
+    }
+}
+
+/// The sampled line of sight over a floor query, by ground rule (ADR-14919).
+///
+/// Each inner sample asks `floor.floor_with_rule([x, z], line_y, rule)` with the sight line's height there;
+/// a missing floor never blocks. With [`GroundRule::RawGrid`], [`SampledLos::compat_fixture`] and a
+/// [`CompatFloorQuery`](crate::compat::ground::CompatFloorQuery) over a terrain sampler this is the
+/// heightfield rule bit for bit.
+#[derive(Clone, Copy, Debug)]
+pub struct GroundLos<'a, Q: FloorQuery + ?Sized> {
+    /// The floor the line is tested against.
+    pub floor: &'a Q,
+    /// Which floor a sample reads.
+    pub rule: GroundRule,
+    /// Step and clearance.
+    pub params: SampledLos,
+}
+
+impl<Q: FloorQuery + ?Sized> LineOfSight for GroundLos<'_, Q> {
+    fn clear(&self, from: [f32; 3], to: [f32; 3]) -> bool {
+        self.params.clear_over(
+            |x, z, line_y| {
+                self.floor
+                    .floor_with_rule([x, z], line_y, self.rule)
+                    .map(|sample| sample.y)
+            },
+            from,
+            to,
+        )
     }
 }
 

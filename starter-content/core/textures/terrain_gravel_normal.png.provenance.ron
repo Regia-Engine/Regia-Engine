@@ -1,0 +1,15 @@
+(
+    format_version: 1,
+    asset: "textures/terrain_gravel_normal.png",
+    origin: Generated(
+        generator: "regia_templates:texgen/terrain_gravel",
+        seed: 32261,
+        params_hash: "b3:961e40d9f0e6d935d1972a20038f23a602e30352da7fb7f60c37c51eaa5b679f",
+    ),
+    license: "CC0-1.0",
+    attribution_required: false,
+    attribution_text: None,
+    copyright_holder: Some("Sphenisca Regia LLC"),
+    created: "2026-12-02",
+    content_hash: "b3:00c624a058ba74a2cc5529b83fcc5df5783056c4ca6f03ece19bc92d7ca46caa",
+)

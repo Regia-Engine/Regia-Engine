@@ -3,6 +3,8 @@
 Audit of the v0.7.0 candidate `425b388676` for the v0.7.1 manual.
 One row per feature is in `docs/manual/feature-inventory.csv` (same directory).
 This page is the reading copy: counts, gaps, and the user-facing tables.
+The counts and status values below are this audit's. The CSV has since retired **deferred** for **parked**, and
+every **partial** row is named in `docs/plans/feature-inventory-alpha.md` (ADR-11187, ADR-12426).
 
 Status values:
 

@@ -168,3 +168,13 @@ checked before any other change; `unknown_node` when the node is gone).
 
 `editor.capture_panel { panel: "problems", width?, height? }` renders the Problems panel offscreen as a PNG (its
 sections included), for a screenshot check of the rows above.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+editor.precommit_hook
+editor.project_health
+```

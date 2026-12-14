@@ -284,3 +284,17 @@ Code `F0002` with `data.reason`:
 | `entity_not_lag_compensated` | the entity exists but has no recorded history |
 | `tick_out_of_history` | `lagcomp.raycast` or `lagcomp.rewound_shapes` with a `tick` outside the recorded range |
 | `lagcomp_dev_only` | `lagcomp.raycast` or `lagcomp.rewound_shapes` in a shipping build |
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+lagcomp.echoes {"limit": 8}
+lagcomp.history {"entity": 4294967310}
+lagcomp.last_queries {"limit": 8}
+lagcomp.raycast {"direction": [0, 0, 1], "max_dist": 100, "origin": [0, 1.6, 0], "peer": 1}
+lagcomp.rewound_shapes {"entity": 4294967310, "tick": 120.5}
+lagcomp.stats
+```

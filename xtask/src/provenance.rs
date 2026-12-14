@@ -443,6 +443,27 @@ mod tests {
             .collect()
     }
 
+    /// The copied-sample row (ADR-10177) must be a four-cell provenance record with a
+    /// `[class: …]` source. `book-check` runs this check only after book checks pass, so a book
+    /// failure can hide a malformed row.
+    #[test]
+    fn the_copied_sample_provenance_row_is_a_four_cell_record() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let text = std::fs::read_to_string(root.join("docs/provenance.md")).expect("provenance log");
+        let row = text
+            .lines()
+            .find(|line| line.contains("sample_manifest::standalone"))
+            .expect("the KI-ED-012 provenance row");
+        let report = check_text(&format!(
+            "| Area | What | Source (paper / doc / repo + licence) | Notes |\n{row}\n"
+        ));
+        let codes: Vec<&str> = report.findings.iter().map(|finding| finding.code).collect();
+        assert!(
+            codes.is_empty(),
+            "docs/provenance.md row for sample_manifest must have four cells and a [class: …] source ({codes:?}): {row}"
+        );
+    }
+
     #[test]
     fn each_allowed_source_class_has_a_concrete_record() {
         for source in [
@@ -743,5 +764,29 @@ mod tests {
         // The L4 source revision is supplied as eight hex digits; shorter tokens are not revisions.
         assert!(has_commit_sha("commit c7926b79"));
         assert!(!has_commit_sha("commit c7926b7"));
+    }
+
+    /// The ADR-10185 source cell must be a valid provenance record (`check_text` reports nothing
+    /// on that line).
+    #[test]
+    fn rt_reflections_denoise_provenance_declares_a_source_class() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../docs/provenance.md");
+        let text =
+            std::fs::read_to_string(&path).unwrap_or_else(|err| panic!("read {}: {err}", path.display()));
+        let Some(index) = text.lines().position(|line| line.contains("ADR-10185")) else {
+            panic!("docs/provenance.md has no ADR-10185 row");
+        };
+        let line = index + 1;
+        let report = check_text(&text);
+        let codes: Vec<_> = report
+            .findings
+            .iter()
+            .filter(|finding| finding.line == line)
+            .map(|finding| finding.code)
+            .collect();
+        assert!(
+            codes.is_empty(),
+            "docs/provenance.md:{line} ADR-10185 row is not a valid source record: {codes:?}"
+        );
     }
 }

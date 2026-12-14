@@ -415,9 +415,12 @@ impl KnownHosts {
             path: path.display().to_string(),
             why: e.to_string(),
         })?;
-        let (tmp, mut f) = crate::private_file::create_private_temp(path).map_err(failed)?;
-        let written = f.write_all(text.as_bytes()).and_then(|()| f.sync_all());
-        drop(f);
+        let (tmp, f) = crate::private_file::create_private_temp(path).map_err(failed)?;
+        // Closed at the end of the block, before the rename (`File` has no `Drop` on wasm32).
+        let written = {
+            let mut f = f;
+            f.write_all(text.as_bytes()).and_then(|()| f.sync_all())
+        };
         let result = written.and_then(|()| std::fs::rename(&tmp, &dest));
         if result.is_err() {
             let _ = std::fs::remove_file(&tmp);

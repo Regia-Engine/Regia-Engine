@@ -35,7 +35,9 @@ impl Plugin for AudioPlugin {
             .init_resource::<crate::stall::AudioStallWatchdog>()
             .init_resource::<AudioResumeRetry>()
             .register_type::<AudioThrottle>()
-            .init_resource::<crate::AudioSession>();
+            .init_resource::<crate::AudioSession>()
+            // Browser activation status (ADR-11330); native outputs keep the never-locked default.
+            .init_resource::<crate::AudioUnlockStatus>();
         // The session category goes to the OS before the output stream opens (spec 140 § 6.4).
         crate::platform::ios_session::configure(&mut app.world_mut().resource_mut::<crate::AudioSession>());
         let settings = app.world().resource::<AudioSettings>().clone();
@@ -333,11 +335,15 @@ pub fn audio_sync(
     updates.clear();
     updates.extend(emitters.iter().map(|(entity, _, global, local)| {
         let (position, rotation) = pose(global, local);
+        // An extended source plays at its nearest point (ADR-11235); its velocity stays the
+        // entity's, so walking along a creek does not Doppler-shift it.
+        let velocity = state.emitters.update(entity, position, dt);
+        let position = audio.extended_override(entity).map_or(position, |o| o.position);
         (
             entity,
             EmitterFrame {
                 position,
-                velocity: state.emitters.update(entity, position, dt),
+                velocity,
                 forward: rotation * Vec3::NEG_Z,
             },
         )
@@ -427,8 +433,13 @@ pub fn audio_sync(
                 .chain(armed.as_ref().map(|a| (&a.zone, player0, Quat::IDENTITY))),
         )
     });
+    // The geometry-derived room (ADR-11235) under the authored zones: a zone's weight wins its
+    // share; with no zone the room alone.
+    let room = audio.room_reverb();
+    let authored_ir_zone = mix.is_some();
+    let mix = crate::acoustics::blend_reverb(room, mix);
     // The most specific zone around player 0 may name an impulse response (ADR-2721).
-    let zone_ir = mix.and_then(|_| {
+    let zone_ir = mix.filter(|_| authored_ir_zone).and_then(|_| {
         let listener = audio
             .listeners()
             .first()
@@ -444,6 +455,9 @@ pub fn audio_sync(
         )
         .map(str::to_string)
     });
+    // No authored IR: the room's impulse response, when the acoustics system rendered one.
+    let zone_ir = zone_ir
+        .or_else(|| (room.is_some() && audio.room_ir()).then(|| crate::acoustics::ROOM_IR_NAME.to_string()));
     audio.set_reverb_zone_ir(zone_ir.as_deref());
     audio.set_reverb_mix(mix);
 

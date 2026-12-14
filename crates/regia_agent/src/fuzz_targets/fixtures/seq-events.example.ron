@@ -1,8 +1,8 @@
-// A sequence (`.seq.ron` v6, ADR-8105 row (c)): event tracks fire named events with payloads when
-// playback crosses their keys (`SequenceEventFired`), a locked track the editor refuses to edit,
-// and a muted (disabled) event track that fires nothing.
+// A sequence (`.seq.ron` v7, ADR-8105 row (c), ADR-12509): event tracks fire named events with
+// payloads when playback crosses their keys (`SequenceEventFired`), a locked track the editor
+// refuses to edit, a muted (disabled) event track that fires nothing, and an explicit length.
 (
-    version: 6,
+    version: 7,
     name: "door-scene",
     fps: 30.0,
     tracks: [
@@ -45,4 +45,6 @@
         ),
     ],
     markers: [(name: "end", time: 4.0)],
+    // v7: the explicit length; past the last key and marker, so the end holds for half a second.
+    length: Some(4.5),
 )

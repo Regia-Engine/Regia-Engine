@@ -56,7 +56,7 @@ pub fn warm_terrain_pipelines(device: &RenderDevice, formats: &[wgpu::TextureFor
             Ok(())
         }
     };
-    let before = regia_render::pipeline_cache::pipelines_created();
+    let before = regia_render::pipeline_cache::pipelines_created_on_this_thread();
     check()?;
     let map = warm_map().map_err(|e| e.to_string())?;
     // The offscreen set. The draw exists only to compile pipelines: built with
@@ -84,7 +84,7 @@ pub fn warm_terrain_pipelines(device: &RenderDevice, formats: &[wgpu::TextureFor
     check()?;
     // The offscreen hole-cut pipeline (`TerrainGpu::set_holes`).
     gpu.warm_offscreen_holes();
-    Ok(regia_render::pipeline_cache::pipelines_created().saturating_sub(before))
+    Ok(regia_render::pipeline_cache::pipelines_created_on_this_thread().saturating_sub(before))
 }
 
 /// A [`regia_render::PipelineWarmQueue`] job ([`warm_terrain_pipelines`]): push it on the map

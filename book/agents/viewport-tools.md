@@ -10,9 +10,16 @@ Each key is a palette command, so `editor.keymap_bind` moves it. A user shortcut
 | Command | Key | Does |
 |---|---|---|
 | `gizmo.vertex_snap` | V (held) | While translating, the pivot goes to the vertex under the pointer. Run from the palette, it stays on until run again |
+| `gizmo.vertex_snap_mode` | | Cycles the vertex snap mode: pivot to vertex, vertex to vertex ([Snap extras](#snap-extras-vertex-snap-modes-slide-to-contact)) |
+| `gizmo.toggle_vertex_snap_colliders` | | Flips vertex snap onto collision-shape vertices |
 | `selection.drop_to_floor` | End | Drops the selection |
+| `selection.slide_to_contact` | | Slides the selection along the last move (else the view) until its collider touches a surface |
+| `gizmo.toggle_grid_snap`, `_angle_snap`, `_scale_snap` | | Flips one tool's snap under the master Snap switch |
+| `gizmo.toggle_grid_power_of_two` | | Flips power-of-two grid steps |
+| `gizmo.grid_step_double`, `gizmo.grid_step_halve` | Ctrl+], Ctrl+[ | Moves the grid step one rung up or down its ladder |
 | `placement.toggle_align_normal` | | Flips "align to surface normal" |
 | `collider.toggle_handles` | C | Flips the collider tool |
+| `mode2d.layer_next`, `mode2d.layer_prev` | `.`, `,` (2D mode on) | Steps the painted tile layer ([2D editing](editor-2d.md#layer-focus)) |
 | `window.world_settings` | | Opens the World Settings tab |
 | `camera.fly_forward`, `_back`, `_left`, `_right`, `_up`, `_down` | W, S, A, D, E, Q (held, with the right mouse button) | Flies the camera |
 | `outliner.delete`, `outliner.duplicate`, `outliner.group` | Delete, Ctrl+D, Ctrl+G (pointer over the outliner) | Acts on the selection |
@@ -20,6 +27,8 @@ Each key is a palette command, so `editor.keymap_bind` moves it. A user shortcut
 Hold commands (`gizmo.vertex_snap` and the fly keys) are read while their key is down; a user chord only moves the key.
 
 ## `editor.vertex_snap`
+
+To replay a drag that follows the surface, use [editor.surface_snap_stroke](mesh-brush.md#editorsurface_snap_stroke).
 
 Casts a ray through a pane pixel with the entity's own subtree left out, takes the vertex of the hit triangle nearest the
 hit point and moves the entity's pivot onto it. Params: `x`, `y` (required, pixels of a `width`×`height` pane, default
@@ -50,7 +59,8 @@ lists what had no surface below it or cannot move. Check it worked: the lowest v
 
 ## `editor.placement_options`
 
-Reads or sets `align_to_normal` and `vertex_snap`. Returns both. Read permission, like `editor.set_gizmo`.
+Reads or sets `align_to_normal` and `vertex_snap`. Returns both. Read permission, like `editor.set_gizmo`. Also
+`vertex_mode` and `vertex_colliders` ([Snap extras](#snap-extras-vertex-snap-modes-slide-to-contact)).
 
 ## `editor.collider_handles`
 
@@ -212,7 +222,7 @@ Runs a File or Edit menu item by path. Params: `path` (required).
 | `File/Recent` | Lists recently opened or saved levels, newest first (kept per project in `.regia/editor_view.ron` since ADR-7275, so the last session's levels are listed) | `{ recent }` |
 | `File/Recent/<n>` | Opens entry `n` | `{ opened }` |
 | `File/Exit` | The window's close request | `{ exiting }` |
-| `Edit/Undo`, `Edit/Redo` | As `editor.undo` / `editor.redo` | `{ undone }` / `{ redone }` |
+| `Edit/Undo`, `Edit/Redo` | As `editor.undo` / `editor.redo`, with the toast naming the entry | `{ undone, refused }` / `{ redone, refused }` (`refused`: `null` or `"pointer_held"`, see [undo and redo](undo-redo.md#in-the-editor)) |
 | `Edit/Copy` | Copies the selected subtrees to the clipboard | `{ copied }` |
 | `Edit/Cut` | Copies, then deletes them (one undo step) | `{ copied, deleted }` |
 | `Edit/Paste` | Spawns the clipboard with fresh guids at the level root, children under their pasted parents (one undo step); the pasted roots become the selection | `{ pasted }` |
@@ -248,8 +258,10 @@ newer editor, or one that does not parse, is read as empty and never overwritten
 
 Reads what the editor keeps (read only, no params). Returns
 `{ file, exists, level, recent, levels: { <path>: { camera, bookmarks: [{ slot, camera }], locked: [guid], hidden:
-[guid], isolated: [guid] } }, dirty, read_only, writes, error }` (`hidden` and `isolated`: the editor-only hide,
-ADR-7770). `level` is the open level's project-relative path once its state was restored; `dirty`
+[guid], isolated: [guid], panes: [{ pane, kind, camera }] } }, dirty, read_only, writes, error }` (`hidden` and
+`isolated`: the editor-only hide, ADR-7770; `panes`: the orthographic panes' cameras by pane index 0-3, `kind` the
+pane's view such as `top`, format version 2, ADR-12507). A saved pane camera is restored when the level opens only into
+the pane at that index that still shows the same view; the pane keeps its clip planes. `level` is the open level's project-relative path once its state was restored; `dirty`
 means the editor holds changes the file does not have yet; `error` is `{ code, message }` of the last read or write
 failure (`view_state_parse`, `view_state_newer`, `view_state_io`).
 
@@ -258,12 +270,15 @@ editor.view_state {}
 → { "file": ".regia/editor_view.ron", "exists": true, "level": "assets/maps/room.level.ron",
     "recent": ["assets/maps/room.level.ron"],
     "levels": { "assets/maps/room.level.ron": { "camera": { "target": [0, 1, 0], "distance": 8, "yaw": 0,
-      "pitch": 1.57, "fov_deg": 60 }, "bookmarks": [{ "slot": 3, "camera": { … } }], "locked": ["67e55044-…"] } },
+      "pitch": 1.57, "fov_deg": 60 }, "bookmarks": [{ "slot": 3, "camera": { … } }], "locked": ["67e55044-…"],
+      "panes": [{ "pane": 1, "kind": "top", "camera": { … } }] } },
     "dirty": false, "read_only": false, "writes": 2, "error": null }
 ```
 
 Check it worked: restart the editor on the project, `editor.open_level` the level, then `editor.camera_ease {}` and
-`editor.bookmark { "action": "list" }` show the saved poses and `editor.outliner_set { entity }` reports `locked: true`.
+`editor.bookmark { "action": "list" }` show the saved poses and `editor.outliner_set { entity }` reports `locked: true`. The
+restored orthographic pane cameras show in `editor.view_state {}`'s `panes` for the open level (it reads the live
+panes after the restore).
 
 ## Camera navigation (ADR-7755)
 
@@ -365,9 +380,13 @@ active pane) and through `editor.set_viewport` with `pane` (0-3, default the act
 - **Scale** (`screen_percentage`, 25-200 %): the pane renders at that share of its pixels and the
   renderer's upscaler brings the picture to the pane size. The stats overlay and `editor.capture_viewport`'s
   `info.render_size` show the internal size.
+- **Transform gizmo** (`gizmo_hidden`, bool, default false): hides the transform gizmo handles in this pane
+  only (view state, never saved, never on the undo stack; palette command `gizmo.toggle_pane`). The pane
+  shows a **Gizmo hidden** badge while set; keyboard transforms (`editor.modal_transform`) still run there.
 
 `editor.set_viewport` returns `pane`, `view_mode`, `icon_filters`, `icon_size`, `icon_opacity`, `exposure`,
-`exposure_ev` (null unless fixed) and `screen_percentage` with the earlier fields. `editor.capture_viewport`'s
+`exposure_ev` (null unless fixed), `screen_percentage`, `level_audio`, `level_doppler` and `gizmo_hidden`
+with the earlier fields. `editor.capture_viewport`'s
 `info` also carries `view_mode`, `render_size`, `screen_percentage` and `exposure_ev` (the EV the frame is
 pinned to, null when its own auto exposure runs).
 
@@ -381,23 +400,73 @@ editor.set_viewport { "pane": 0, "view_mode": "lighting_only", "exposure_ev": 11
 The viewport renders on change by default (ADR-10809): input, an agent request or a playing session draws, then
 it keeps drawing for one second so temporal effects settle, and an untouched editor idles. While realtime is on
 (`editor.set_viewport { "realtime": true }`, the toolbar's Realtime switch) a pane shows a **Realtime** badge
-(click it to render on change again), and a warning badge (`⚠ N changed`) when any of its settings differs from the default: view mode,
+(click it to render on change again), a **Gizmo hidden** badge while `gizmo_hidden` is set (click it to show
+the transform gizmo again), and a warning badge (`⚠ N changed`) when any of its settings differs from the default: view mode,
 quality, exposure, screen percentage, show flags, icons. The badge's menu resets one setting or all of them.
 Quality and show flags belong to the whole viewport, so their reset applies to every pane.
 
 ## `editor.viewport_badges`
 
 Params: `pane` (default the active pane), `reset` (`all` or a setting name), `restore_realtime` (bool: turn
-realtime on). Returns `{ pane, realtime_off, changed: [{ setting, label }] }` after the resets; `realtime_off` is
+realtime on), `show_gizmo` (bool: clear `gizmo_hidden` on that pane, the **Gizmo hidden** badge's click).
+Returns `{ pane, realtime_off, gizmo_hidden, changed: [{ setting, label }] }` after the resets; `realtime_off` is
 `true` in the default on-change mode.
 
 ```
 editor.viewport_badges { "reset": "view_mode" }
-→ { "pane": 0, "realtime_off": true, "changed": [{ "setting": "screen_percentage", "label": "Screen percentage" }] }
+→ { "pane": 0, "realtime_off": true, "gizmo_hidden": false, "changed": [{ "setting": "screen_percentage", "label": "Screen percentage" }] }
 ```
 
 Check it worked: the same call with no params lists what is still changed; `editor.set_viewport {}` shows the
 reset values.
+
+## Level audio from a pane's camera (ADR-12904)
+
+The toolbar's **Audio** menu (on the active pane) has **Hear level audio from this pane** and **Doppler**; they
+are also `editor.set_viewport { pane, level_audio, level_doppler }` (booleans, both off by default). They are
+view state like the other pane settings: never on the undo stack, never saved with the level.
+
+While a shown pane has `level_audio` on and nothing is playing, the level's sound emitters (every `AudioEmitter`
+with `autoplay`) play on the editor's audio output, heard from that pane's camera. The pane heard from is the
+active pane when its toggle is on, else the first shown pane with it on. The perspective pane listens at its eye;
+an orthographic pane listens at the center of its view, facing into it.
+
+- **Sound**: the emitter's sound, else its `sound_name` (the level's sounds, else the project file of that name),
+  else the first variation of its cue. A looping emitter loops; a one-shot plays once each time the toggle turns
+  on.
+- **Spatialization** is the game's: distance gain, pan, cone and air absorption. An emitter past its
+  `max_distance` is silent, and at most 32 of the nearest play.
+- **Doppler** (`level_doppler`): the camera's motion and each emitter's motion over the frame shift the pitch by
+  the emitter's own `doppler_factor`, as in the game. A jump faster than the sequencer's cut speed (a camera
+  snap, a dropped gizmo) counts as no motion.
+- **Occlusion** (an emitter's `occlusion`): the solid colliders between the camera and the emitter muffle and
+  quieten it with the level's occlusion tuning, through the same collider mirror as the timeline's sound
+  preview. The emitter's own body and its parents never occlude it.
+
+Play stops every level voice, and so does turning the toggle off.
+
+## `editor.level_audio`
+
+Params: `clock` (`frame`, the default: every editor frame advances the level audio; or `manual`: only `step`
+does, for repeatable checks), `step` (seconds, 0-1: advance now, then report). Read-only.
+
+Returns `{ pane, doppler, clock, listener: { position, forward, velocity }, voices, started, stopped, emitters }`.
+`pane` is null while nothing plays. Each entry of `emitters` is `{ entity, name, sound, position, distance,
+volume_db, gain, pan, pitch, doppler, velocity, occlusion, cutoff_hz, playing, error }`, nearest first. `pitch` is
+the emitter's pitch times the Doppler ratio `doppler`. `error` is null for a playing emitter, else one of
+`no_sound`, `unknown_sound`, `unknown_cue`, `empty_cue`, `out_of_range`, `voice_limit` or `played` (a one-shot
+that has finished).
+
+```
+editor.set_viewport { "pane": 0, "level_audio": true, "level_doppler": true }
+editor.level_audio { "clock": "manual", "step": 0.1 }
+→ { "pane": 0, "doppler": true, "clock": "manual", "voices": 1,
+    "emitters": [{ "name": "Fountain", "sound": "water.ogg", "pan": 0.42, "pitch": 1.0, "occlusion": 0.0, "playing": true, … }], … }
+```
+
+Check it worked: move the camera (`editor.focus`, `editor.view_preset`) and call `editor.level_audio { "step": 0.1 }`.
+`listener`, `pan` and `gain` follow the camera, and with Doppler on, `pitch` rises while the camera closes on the
+emitter. Call `editor.level_audio { "clock": "frame" }` to hand the clock back to the editor.
 
 ## Hide in the editor and isolate (ADR-7770)
 
@@ -468,6 +537,9 @@ it):
 |---|---|---|
 | `gizmo.select` | Q | The select tool: no gizmo; a click picks and a drag box-selects, so a drag on the selection never moves it |
 | `gizmo.translate`, `gizmo.rotate`, `gizmo.scale` | W, E, R | The gizmo tools, unchanged |
+| `gizmo.cycle_tool` | Space | The next transform tool: translate, rotate, scale (the select tool steps to translate) |
+| `gizmo.modal_translate`, `gizmo.modal_rotate`, `gizmo.modal_scale` | Shift+W, Shift+E, Shift+R | Move, rotate or scale the selection from the pointer with no handle grabbed; X, Y, Z constrain, digits type the amount, Enter or a click confirms, Esc or a right click cancels ([`editor.modal_transform`](gizmo-drag-session.md#editormodal_transform)) |
+| `gizmo.toggle_pane` | (none) | Show or hide the transform gizmo in the active pane; a hidden one shows a "Gizmo hidden" badge |
 | `gizmo.toggle_space` | Ctrl+Backtick | The next reference space: world, local, parent, view |
 | `gizmo.pivot_offset` | P (held) | While the rotate or scale gizmo shows, it becomes a handle on the pivot: a drag moves the pivot (no edit, no undo step). The offset belongs to the selection and lapses when it changes. Run from the palette, it clears the offset |
 | `gizmo.rotate_step`, `gizmo.rotate_step_back` | U, Shift+U | Turns the selection by the angle step about the world up axis through the pivot, one undo step a press |
@@ -497,8 +569,8 @@ Also takes `space` (`world`, `local`, `parent`, `view`) and `mode` `select`; ret
 
 ### `editor.set_tool`
 
-Reads or sets the viewport tool: `tool` = `select`, `translate`, `rotate` or `scale`. Returns `{ tool, gizmo }` (`gizmo`
-false for `select`).
+Reads or sets the viewport tool: `tool` = `select`, `translate`, `rotate` or `scale`; `cycle: true` steps translate,
+rotate, scale as Space does (not with `tool`). Returns `{ tool, gizmo }` (`gizmo` false for `select`).
 
 ```json
 { "method": "editor.set_tool", "params": { "tool": "select" } }
@@ -602,9 +674,15 @@ the capture is refused before it starts (`screenshot_hook_snapshot`). The messag
 does not omit a hook. The dialog shows `tile N of M` while a stitch runs. **Cancel** or Esc sets the cancel flag and
 leaves the dialog open (`screenshot_cancelled` if the worker stops). Esc with no stitch running closes the dialog.
 
-The stitch does not copy terrain grass or impostors, editor proxy cubes, the sky backdrop or sculpt preview meshes.
-Helpers painted after a stitch have no id buffer, so a selection outline that needs ids is absent. `screenshot_needs_tiles`
-stays in the protocol and is not returned for a size inside 16..=16384.
+The stitch draws what the pane draws: editor proxy cubes (when Show ▸ Proxies is on), the sky backdrop, the studio
+exposure of a pane with no post settings, the orthographic fog clear and the color-vision filter. The id pass runs per
+tile through a crop of the full view, so the helpers painted after a stitch get the stitched id buffer and the
+selection outline shows (ADR-12776). The stitch still does not copy terrain grass or impostors or sculpt preview meshes.
+Each tile renders as a still (no bloom, auto exposure, anti-aliasing or screen-space passes), so the fair comparison
+for a stitch is the same path run as one window: `screenshot::render_stitched` with a tile at least the image size.
+The test `a_tiled_screenshot_matches_one_window_with_proxies_sky_and_outline` holds the interior mean difference at
+0.5 or less and the seam band at 3 or less. `screenshot_needs_tiles` stays in the protocol and is not returned for a
+size inside 16..=16384.
 
 **Guides.** The Camera menu's **Rule of thirds**, **Center cross**, **Safe areas** (action 93 %, title 90 %) and a
 **Letterbox** aspect (2.39:1, 1.85:1, 16:9, 4:3, 1:1, 9:16) draw over the perspective pane; the thirds, cross and safe
@@ -675,7 +753,7 @@ shows a wire box of the asset's bounds where a release would place it; nothing i
 | Method | Does |
 |---|---|
 | `editor.box_select { ..., mode }` | `mode` now also takes `subtract` |
-| `editor.lasso_select { points, width?, height?, view?, mode? }` | Selects every entity with an id-buffer pixel center inside the polygon (even-odd rule). `points` is `[[x, y], ...]`, 3 or more. Answers `{ entities, mode, selection }`. Needs a GPU adapter (the id buffer) |
+| `editor.lasso_select { points, width?, height?, view?, mode?, select_mode?, occluded?, cpu? }` | Selects the entities inside the polygon (even-odd rule). `points` is `[[x, y], ...]`, 3 or more. `select_mode`, `occluded` and `cpu` work as for `editor.box_select` ([Box select modes](box-select-modes.md)). Answers `{ entities, mode, selection, method, select_mode, enclose, occluded }`. Without a GPU adapter it selects by projected bounds (`method: "cpu"`) |
 | `editor.select_similar { by? }` | `by` `kind` (default; the declared kind, else the role, every light type one kind, greybox shapes and models are meshes), `components` (the same component set, editor markers ignored), `asset` (a shared mesh, material, sound or prefab), `layer` (a shared layer; entities in no layer match each other). Locked, hidden and model part entities are skipped. Answers `{ by, entities }` |
 | `editor.pick_stack { x, y, width?, height?, view?, select?, mode?, cpu? }` | The Alt+click list: `{ entities: [{ entity, name, distance, kind, glyph }], method, selected }`. `select` picks a row like Enter does |
 | `editor.selection_root { entity, set?, probe? }` | Reads or sets the marker (one undo step). `probe`: `click_selects` is what a plain click on that entity selects |
@@ -773,3 +851,177 @@ Colors use the current egui theme; sizes scale with `appearance.ui_scale`.
 Acceptance: `cargo test -p regia_editor --test viewport_overlays`; dispatcher
 coverage: `viewport_overlays_dispatch_presets_and_reject_invalid_edits_atomically`
 in `agent_parity_shell`.
+
+## Go to position (ADR-12771)
+
+The palette command **Go to position…** (`view.go_to_position`, bindable in the keymap) opens a
+small form: **X**, **Y**, **Z** and an optional **Distance**, filled with the active pane's current
+target. Enter or **Go** moves the active pane's camera so it looks at that world position from its
+current direction, at the typed distance when one is given; Escape or **Cancel** closes the form. A
+field that is not a number keeps the form open with the reason in it. The move is instant, stops any
+eased camera move of that pane, and is view state: nothing goes on the undo stack.
+
+**`editor.go_to_position {position, distance?, pane?}`** does the same: `position` is `[x, y, z]`,
+`distance` the camera's distance from it (0.01 to 1 000 000; kept when left out), `pane` the main
+viewport's pane index 0-3 (the active pane when left out; pane 0 is the perspective pane and moves
+the world camera). It returns `{pane, view, target, distance, eye}`.
+
+```text
+editor.go_to_position {"position": [120.0, 4.5, -36.0], "distance": 12.0}
+```
+
+Errors are JSON-RPC `-32602` (invalid params) with the code in `data.code`:
+
+| Code | Meaning |
+|---|---|
+| `bad_position` | `position` is not three finite numbers. |
+| `bad_distance` | `distance` is not a number from 0.01 to 1 000 000. |
+| `bad_pane` | `pane` is not a pane index from 0 to 3. |
+
+Acceptance: `cargo test -p regia_editor --test zoom_goto_reset nav14`; dispatcher coverage: the
+`go_to_position.*` arms of `every_panel_action_runs_headless` in `agent_parity_shell`.
+
+## Reset transform (ADR-12771)
+
+The palette commands **Reset position** (`transform.reset_position`), **Reset rotation**
+(`transform.reset_rotation`) and **Reset scale** (`transform.reset_scale`) set that part of every
+top-level selected entity's own transform to identity, in its parent's space: position (0, 0, 0),
+no rotation, scale (1, 1, 1). A child selected together with an ancestor follows the ancestor and
+is not reset itself; locked entities are skipped. Each command is one undo step for the whole
+selection and never merges with the step before it. The commands have no default key: bind them
+in **Edit ▸ Preferences… ▸ Keymap**, or with F2 on the command's palette row.
+
+**`editor.reset_transform {part}`** does the same; `part` is `"position"`, `"rotation"` or
+`"scale"`. It returns `{part, entities, undoable: true}`, `entities` being the ids written.
+
+```text
+editor.select {"entities": [4294967301, 4294967302]}
+editor.reset_transform {"part": "rotation"}
+editor.undo {}                           # both rotations come back in one step
+```
+
+Errors are JSON-RPC `-32602` (invalid params) with the code in `data.code`:
+
+| Code | Meaning |
+|---|---|
+| `bad_part` | `part` is not `position`, `rotation` or `scale`. |
+| `nothing_selected` | Nothing is selected. |
+| `no_transform` | No top-level selected entity has an unlocked transform. |
+
+Acceptance: `cargo test -p regia_editor --test zoom_goto_reset giz03`.
+
+## Snap extras, vertex snap modes, slide to contact
+
+### Snap switches and the grid ladder
+
+The toolbar's **Snap** toggle is the master switch. Under it each tool has its own switch: **Grid** for translation,
+**Angle** for rotation, **Scale** for scaling (all on by default). A drag snaps only when the master switch and that
+tool's switch are both on; Ctrl held inverts the master switch for the drag. While a scale drag snaps, the scale handle
+shows the scale step next to the pivot. The per-tool switches, **Power-of-two grid steps** and the **Halve** and
+**Double** buttons are in the **Snap options** button (▾) at the end of the Snap group. Each step menu shows its step
+only ("0.5 m", "15°", "×0.25"); its hover text names it ("Grid: 0.5 m"). A step menu whose snapping is off shows its
+step dimmed, and its hover text adds "(off)" (ADR-14059).
+
+The grid step moves along a ladder: with **Power-of-two grid steps** on, the rungs are powers of two (…, 0.25, 0.5, 1,
+2, 4, … meters) and turning it on rounds the current step to the nearest one; with it off, the rungs are the decimal
+steps of the Grid menu. Ctrl+] and Ctrl+[ (`gizmo.grid_step_double`, `gizmo.grid_step_halve`) move one rung up or down.
+The steps are saved to `.regia/viewport_snap.ron` of the open project like any step change; the switches and the
+power-of-two choice are session state and never touch the undo stack.
+
+`editor.set_snap` takes the same controls: `grid_snap`, `angle_snap`, `scale_snap`, `power_of_two` (booleans) and
+`grid_step` (`"double"` or `"halve"`). The result gains `grid_snap`, `angle_snap`, `scale_snap` and `power_of_two`.
+
+```json
+{ "method": "editor.set_snap", "params": { "power_of_two": true, "grid_step": "double" } }
+```
+
+Check it worked: from a 1 m step, `power_of_two: true` then `grid_step: "double"` reads back `distance: 2`.
+
+### Vertex snap modes
+
+**Tools ▸ Vertex snap: vertex to vertex** (`gizmo.vertex_snap_mode` cycles it) picks what lands on the target vertex:
+
+- **Pivot to vertex** (the default): the selection's pivot goes onto the target vertex.
+- **Vertex to vertex**: the selection vertex nearest the target lands on it, and the whole selection moves rigidly by
+  that offset. The offset is measured from the drag's pivot, so a temporary pivot offset gives the same move.
+
+**Tools ▸ Vertex snap on collision shapes** (`gizmo.toggle_vertex_snap_colliders`) also counts the corners of collision
+shapes: other entities' shapes become targets within the snap radius, and the selection's own shapes become source
+points. While snapping, the viewport draws the target's candidate vertices as dots, a ring on the chosen target and a
+smaller ring on the chosen source vertex.
+
+`editor.vertex_snap` gains `mode` (`"pivot"` or `"vertex"`, default the placement option) and `colliders` (boolean,
+default the placement option). The result gains `mode`, `source` (the selection point that lands on the target; the
+pivot in pivot mode), `collider` (true when the target is a collision-shape vertex) and `candidates` (the target's
+vertices, world space). `editor.placement_options` reads and sets `vertex_mode` (`"pivot"`, `"vertex"`) and
+`vertex_colliders`; both are session state, off the undo stack.
+
+```json
+{ "method": "editor.vertex_snap", "params": { "x": 320, "y": 240, "mode": "vertex", "colliders": true } }
+```
+
+Check it worked: `translation` minus the old translation equals `position` minus `source`.
+
+### `editor.slide_to_contact`
+
+Moves the top-level entities together along a world direction until the first of their collision shapes (their mesh
+vertices when they have none) touches a drawn mesh or terrain, as one undo step. The moved subtrees are not surfaces for
+each other, and a collision shape with no mesh is not a surface. Surfaces met almost edge-on are passed by. Params:
+`entities` (default the selection), `direction` `[x, y, z]` (default the direction of the last translate drag),
+`max_distance` (meters, default 1000).
+
+**Tools ▸ Slide to contact** and the palette's `selection.slide_to_contact` slide the selection along the last translate
+drag, or along the view direction when there has been none.
+
+```json
+{ "method": "editor.slide_to_contact", "params": { "direction": [1, 0, 0] } }
+```
+
+Returns `{ moved: [{ entity, translation }], distance, direction, contact, undoable }`; `contact` is the entity of the
+surface touched (the terrain's entity for terrain). Check it worked: a 1 m box 5 m from a wall face slides 4 m, and
+one `editor.undo` puts it back.
+
+### Error codes (snap extras)
+
+Errors are JSON-RPC `-32602` (invalid params) with the code in `data.code`:
+
+| Code | Method | Meaning |
+|---|---|---|
+| `grid_step_unknown` | `editor.set_snap` | `grid_step` is not `double` or `halve` |
+| `vertex_snap_mode_unknown` | `editor.vertex_snap`, `editor.placement_options` | `mode` or `vertex_mode` is not `pivot` or `vertex` |
+| `slide_no_selection` | `editor.slide_to_contact` | No `entities` and no selection, or none of them has a `Transform` |
+| `slide_bad_direction` | `editor.slide_to_contact` | `direction` is not three numbers, is zero or not finite, or is left out with no translate drag to take it from |
+| `slide_no_contact` | `editor.slide_to_contact` | No surface within `max_distance` along the direction; nothing moves |
+
+Acceptance: `cargo test -p regia_editor --lib giz_11 giz_12 giz_20` and
+`cargo test -p regia_editor --test viewport_tools giz_11`.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+editor.camera_ease
+editor.camera_preview
+editor.cameras
+editor.camera_to_selection
+editor.collider_handles {"entity": 4294967301}
+editor.drop_preview {"path": "<path>", "x": 0.0, "y": 1.0}
+editor.isolate
+editor.log_links
+editor.log_open_link {"text": "<text>", "index": 0.0}
+editor.look_through {"entity": 4294967301}
+editor.menu_invoke {"path": "<path>"}
+editor.outliner_set {"entity": 4294967301}
+editor.placement_options
+editor.rotate_step
+editor.screenshot
+editor.selection_root {"entity": 4294967301}
+editor.selection_to_camera
+editor.select_similar
+editor.set_pivot_mode {"mode": "median"}
+editor.set_snap {"distance": 5.0, "scale": 1.0}
+editor.world_settings_get
+editor.world_settings_panel
+```

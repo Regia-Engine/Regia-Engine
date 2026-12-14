@@ -246,6 +246,8 @@ struct Job {
     notes_seen: u64,
     /// Wall milliseconds of each delivered frame's render and readback (`timings`, ADR-2444).
     render_ms: Vec<f64>,
+    /// GPU-timestamp frame time of each delivered frame (`timings`, ADR-12512).
+    gpu_ms: timing::GpuFrameTimes,
     /// App frames of the job that rendered (warm-up, settle or delivered): `0` while the job's
     /// first render, which compiles pipelines and uploads the scene on a cold host, has not
     /// finished (`render.out_progress` `warming`, ADR-2582).
@@ -767,6 +769,7 @@ fn start_request(
         notes_seen: cancel_notes(),
         product,
         render_ms: Vec::new(),
+        gpu_ms: timing::GpuFrameTimes::default(),
         renders: 0,
     });
     // Video players run `Lockstep` on the job's frame step while it lasts (specs/50 § 7).
@@ -1399,10 +1402,14 @@ fn render_frame(world: &mut World, job: &mut Job) -> Result<bool, String> {
     if let Some(hud) = &job.hud {
         hud.begin(world, &spec);
     }
+    if request.timings {
+        job.gpu_ms.arm(world);
+    }
     let timer = timing::FrameTimer::start(request.timings);
     let rendered = crate::seeing::offscreen_pixels(world, spec.width, spec.height, false, job.hud.is_some());
     if let Some(ms) = timer.stop_ms() {
         job.render_ms.push(ms);
+        job.gpu_ms.record(world);
     }
     if let Some(hud) = &job.hud {
         hud.end(world, &spec);
@@ -1435,12 +1442,16 @@ fn render_frame(world: &mut World, job: &mut Job) -> Result<bool, String> {
 /// One frame of a product job (ADR-2757): the player draws it, and from there it is a frame like any other.
 fn render_product_frame(world: &mut World, job: &mut Job, request: &Request) -> Result<bool, String> {
     let index = job.delivered;
+    if request.timings {
+        job.gpu_ms.arm(world);
+    }
     let run = job.product.as_mut().ok_or("the job has no product")?;
     let dt_ms = request.step().as_secs_f64() * 1000.0;
     let timer = timing::FrameTimer::start(request.timings);
     let drawn = product::draw_frame(world, run, index, dt_ms);
     if let Some(ms) = timer.stop_ms() {
         job.render_ms.push(ms);
+        job.gpu_ms.record(world);
     }
     let mut rgba = drawn?;
     if request.supersample > 1 {
@@ -1910,6 +1921,7 @@ fn close_outputs(work: CloseWork) -> Closed {
 /// The outputs are closed: keeps exactly the unbroken run of frames from 0, writes the manifest and
 /// files the report.
 fn finish(world: &mut World, mut job: Job, cuts: u64, closed: Closed) {
+    job.gpu_ms.release(world);
     let Closed {
         status,
         files,
@@ -1924,6 +1936,7 @@ fn finish(world: &mut World, mut job: Job, cuts: u64, closed: Closed) {
         job.delivered = on_disk;
         job.hashes.truncate(on_disk as usize);
         job.render_ms.truncate(on_disk as usize);
+        job.gpu_ms.truncate(on_disk as usize);
         job.aov.truncate(on_disk);
         job.fades.retain(|(frame, _)| *frame < on_disk);
         job.sequence = job
@@ -1954,6 +1967,7 @@ fn finish(world: &mut World, mut job: Job, cuts: u64, closed: Closed) {
         "sim_time_s": std::time::Duration::from_nanos(sim_ns).as_secs_f64(),
         "frame_times": frame_times,
         "render_ms": job.request.timings.then(|| job.render_ms.clone()),
+        "gpu_ms": job.request.timings.then(|| job.gpu_ms.to_json()),
         "clock": job.start_clock.to_json(),
         "replay_from_tick": job.replay_from,
         "frame_hashes": job.hashes.iter().map(|h| hex(*h)).collect::<Vec<_>>(),
@@ -2464,6 +2478,7 @@ mod tests {
             notes_seen: 0,
             product: None,
             render_ms: Vec::new(),
+            gpu_ms: timing::GpuFrameTimes::default(),
             renders: 0,
         }
     }

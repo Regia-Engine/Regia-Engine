@@ -48,6 +48,8 @@ use crate::scatter::ScatterInstance;
 
 pub(crate) mod aniso_path;
 pub mod grass;
+// The grass trample field's GPU mirror (spec 141 § 7.2, ADR-11174).
+mod grass_trample;
 pub mod impostor;
 // The passes the shared draw ran last frame (ADR-8470).
 pub mod pass_selections;
@@ -1297,8 +1299,11 @@ pub struct TerrainGpu {
     layer_texel: Option<f32>,
     /// Top levels of the cooked layer arrays left out of the upload ([`Self::set_layer_mip_skip`]).
     layer_mip_skip: u32,
-    /// Texel size of the splat packs in map UV (`1 / width`), 0 without them ([`Self::set_splat_weights`]).
+    /// Splat texel size in map UV: positive for cooked multipliers, negative for authored
+    /// coverage, zero without packs. The magnitude is `1 / max(width, height)`.
     splat_texel: f32,
+    /// Authored source retained for independent capture draws.
+    painted_weights: Option<std::sync::Arc<crate::LayerWeightMap>>,
     /// The installed tile atlas ([`Self::set_tile_atlas`]), `None` when off.
     tile_atlas: Option<TileAtlasStats>,
     /// Layer side cap for the tile atlas ([`Self::set_tile_atlas_side_cap`]).
@@ -2457,6 +2462,7 @@ impl TerrainGpu {
             layer_texel: None,
             layer_mip_skip: 0,
             splat_texel: 0.0,
+            painted_weights: None,
             tile_atlas: None,
             tile_side_cap: crate::tile_atlas::TILE_ATLAS_MAX_SIDE,
             tile_handle: crate::tile_atlas::TerrainTileAtlasHandle::linked(),
@@ -3079,10 +3085,44 @@ impl TerrainGpu {
         };
         self.bump_surface();
         self.material_textures.splat = splat;
+        self.painted_weights = None;
         self.splat_texel = texel;
         self.write_layers_uniform();
         self.terrain_bind = self.build_terrain_bind();
         self.texture_bytes = self.height_texture_bytes + self.material_textures.bytes() + self.sim_bytes;
+        Ok(())
+    }
+
+    /// Installs authored paint over the procedural material on both color paths.
+    ///
+    /// Each channel is a coverage weight, as in [`TerrainLayers::blend_painted`]:
+    /// zero leaves the procedural mix intact; total coverage one replaces it.
+    /// Samples align with the heightfield endpoints. This replaces any cooked splat
+    /// packs; [`Self::set_splat_weights`] switches back to band-multiplier semantics.
+    /// `None` removes either kind of weight map.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TerrainError::Gpu`] if the map exceeds the device texture limit.
+    pub fn set_painted_weights(&mut self, paint: Option<&crate::LayerWeightMap>) -> Result<(), TerrainError> {
+        let _span = tracing::info_span!(target: "regia_terrain", "terrain.upload_painted_weights").entered();
+        let Some(paint) = paint else {
+            return self.set_splat_weights(None);
+        };
+        let max_dim = self.device.limits().max_texture_dimension_2d;
+        if paint.width() > max_dim || paint.height() > max_dim {
+            return Err(TerrainError::Gpu(regia_render::RenderError::Readback(format!(
+                "painted weights {}x{} exceed the texture limit {max_dim}",
+                paint.width(),
+                paint.height(),
+            ))));
+        }
+        let packs = painted_weight_packs(paint, self.layers_desc.count());
+        self.set_splat_weights(Some([&packs[0], &packs[1]]))?;
+        // Private uniform sign: authored coverage rather than cooked band multipliers.
+        self.splat_texel = -self.splat_texel;
+        self.painted_weights = Some(std::sync::Arc::new(paint.clone()));
+        self.write_layers_uniform();
         Ok(())
     }
 
@@ -6661,8 +6701,7 @@ impl GpuArrayTexture {
     ) -> Self {
         let width = layers.first().map_or(1, |l| l.width);
         let height = layers.first().map_or(1, |l| l.height);
-        let chains: Vec<Vec<crate::material::Rgba8Image>> =
-            layers.iter().map(|l| crate::material::mip_chain(l)).collect();
+        let chains: Vec<Vec<crate::material::Rgba8Image>> = layers.iter().map(|l| gpu_mip_chain(l)).collect();
         let mips = chains.first().map_or(1, |c| c.len() as u32);
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some(label),
@@ -8939,6 +8978,39 @@ pub(crate) fn contract_rows() -> Vec<regia_render::ContractRow> {
                 freq_pad
             }
         ),
+        contract_row!(
+            "grass.wgsl",
+            "GrassTrampleGpu",
+            grass_trample::GrassTrampleGpu {
+                window,
+                clock,
+                classes,
+                crushed,
+                fronts_meta,
+                front_clock,
+                fronts
+            }
+        ),
+        contract_row!(
+            "grass_trample.wgsl",
+            "TrampleParams",
+            grass_trample::TrampleParamsGpu {
+                window,
+                old,
+                ops,
+                texel
+            }
+        ),
+        contract_row!(
+            "grass_trample.wgsl",
+            "TrampleStampGpu",
+            grass_trample::TrampleStampGpu {
+                prev,
+                motion,
+                velocity,
+                value
+            }
+        ),
     ]
 }
 
@@ -10039,6 +10111,153 @@ mod material_contract_tests {
             report.mismatches.is_empty(),
             "depth lane drifted from the shaders:\n{}",
             report.mismatches.join("\n")
+        );
+    }
+}
+
+/// A box-filtered mip chain whose level sizes match the GPU's (`max(1, size >> level)`), so
+/// odd-sized images such as `2^n + 1` heightfield-aligned weight maps upload without
+/// overrunning a level. Each destination texel averages the source texels its footprint
+/// touches; on even sizes that is exactly the 2x2 box of `material::mip_chain`, and the chain
+/// stops at the same point (either side reaching 1).
+fn gpu_mip_chain(image: &crate::material::Rgba8Image) -> Vec<crate::material::Rgba8Image> {
+    // Source texels `first..=last` covered by destination texel `d` of `dst` over `src`.
+    fn span(d: u32, src: u32, dst: u32) -> (u32, u32) {
+        let first = d * src / dst;
+        let last = ((d + 1) * src).div_ceil(dst) - 1;
+        (first, last.min(src - 1))
+    }
+    let mut mips = vec![image.clone()];
+    while let Some(last) = mips.last().filter(|m| m.width > 1 && m.height > 1) {
+        let (sw, sh) = (last.width, last.height);
+        let (w, h) = ((sw / 2).max(1), (sh / 2).max(1));
+        let mut data = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            let (y0, y1) = span(y, sh, h);
+            for x in 0..w {
+                let (x0, x1) = span(x, sw, w);
+                let count = (x1 - x0 + 1) * (y1 - y0 + 1);
+                for c in 0..4 {
+                    let mut sum = 0u32;
+                    for yy in y0..=y1 {
+                        for xx in x0..=x1 {
+                            sum += u32::from(last.data[((yy * sw + xx) * 4) as usize + c]);
+                        }
+                    }
+                    data.push(((sum + count / 2) / count) as u8);
+                }
+            }
+        }
+        mips.push(crate::material::Rgba8Image {
+            width: w,
+            height: h,
+            data,
+        });
+    }
+    mips
+}
+
+/// Interleave the existing planar weight map into the two shader packs without
+/// normalizing: a partial sum is authored coverage, and zero means procedural.
+fn painted_weight_packs(paint: &crate::LayerWeightMap, layers: usize) -> [crate::material::Rgba8Image; 2] {
+    std::array::from_fn(|pack| {
+        let mut image = crate::material::Rgba8Image::solid(paint.width(), paint.height(), [0; 4]);
+        for channel in 0..4 {
+            let layer = pack * 4 + channel;
+            if layer < layers
+                && let Some(plane) = paint.plane(layer as u32)
+            {
+                for (pixel, weight) in image.data.as_chunks_mut::<4>().0.iter_mut().zip(plane) {
+                    pixel[channel] = *weight;
+                }
+            }
+        }
+        image
+    })
+}
+
+#[cfg(test)]
+mod painted_weight_tests {
+    use super::*;
+
+    #[test]
+    fn parity_15_p236_packs_keep_coverage_channels_and_sample_order() {
+        let mut paint = crate::LayerWeightMap::new(3, 2, 8).expect("map");
+        paint.set(0, 0, 0, 64);
+        paint.set(3, 2, 0, 128);
+        paint.set(4, 0, 1, 192);
+        paint.set(7, 2, 1, 255);
+        let packs = painted_weight_packs(&paint, 8);
+        assert_eq!((packs[0].width, packs[0].height), (3, 2));
+        assert_eq!(&packs[0].data[0..4], &[64, 0, 0, 0]);
+        assert_eq!(&packs[0].data[8..12], &[0, 0, 0, 128]);
+        assert_eq!(&packs[1].data[12..16], &[192, 0, 0, 0]);
+        assert_eq!(&packs[1].data[20..24], &[0, 0, 0, 255]);
+        assert_eq!(&packs[0].data[4..8], &[0; 4], "blank stays procedural");
+        assert!(
+            painted_weight_packs(&paint, 1)[1]
+                .data
+                .iter()
+                .all(|byte| *byte == 0),
+            "unregistered channels cannot consume coverage"
+        );
+        let one = crate::LayerWeightMap::new(1, 1, 1).expect("one layer");
+        assert!(
+            painted_weight_packs(&one, 1)
+                .iter()
+                .all(|pack| pack.data == [0; 4])
+        );
+    }
+
+    #[test]
+    fn parity_15_p236_gpu_mip_chain_matches_device_level_sizes() {
+        // Heightfield-aligned maps are odd (2^n + 1); the device sizes level n as
+        // max(1, size >> n), and the CPU chain must never hand it a larger level.
+        for (w, h) in [(3, 2), (65, 65), (129, 33), (5, 1), (1, 1)] {
+            let image = crate::material::Rgba8Image::solid(w, h, [200, 100, 50, 255]);
+            let chain = gpu_mip_chain(&image);
+            let device_levels = 32 - w.max(h).leading_zeros();
+            assert!(
+                chain.len() as u32 <= device_levels,
+                "{w}x{h}: {} levels",
+                chain.len()
+            );
+            for (level, mip) in chain.iter().enumerate() {
+                assert_eq!(
+                    (mip.width, mip.height),
+                    ((w >> level).max(1), (h >> level).max(1)),
+                    "{w}x{h} level {level}"
+                );
+                assert_eq!(mip.data.len(), (mip.width * mip.height * 4) as usize);
+                assert!(
+                    mip.data
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .all(|t| *t == [200, 100, 50, 255]),
+                    "a flat image stays flat at {w}x{h} level {level}"
+                );
+            }
+        }
+        // Even sizes keep the existing 2x2 box chain bit for bit.
+        let mut ramp = crate::material::Rgba8Image::solid(8, 4, [0; 4]);
+        for (i, byte) in ramp.data.iter_mut().enumerate() {
+            *byte = (i * 7 % 251) as u8;
+        }
+        let (gpu, cpu) = (gpu_mip_chain(&ramp), crate::material::mip_chain(&ramp));
+        assert_eq!(gpu.len(), cpu.len());
+        for (a, b) in gpu.iter().zip(&cpu) {
+            assert_eq!((a.width, a.height, &a.data), (b.width, b.height, &b.data));
+        }
+        // An odd edge column still contributes to the coarse level.
+        let mut edge = crate::material::Rgba8Image::solid(3, 2, [0; 4]);
+        for row in 0..2 {
+            edge.data[(row * 3 + 2) * 4] = 255;
+        }
+        assert_eq!(
+            gpu_mip_chain(&edge)[1].data[0],
+            85,
+            "a third of the texels are lit"
         );
     }
 }

@@ -14,7 +14,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use regia_framework::extension::stamp::{BUILD_TARGET, STAMP_FIELDS};
 
@@ -58,8 +58,16 @@ fn cargo(workspace: &Path, target: &Path) -> Command {
     command
 }
 
+/// Builds `regia-ext-host` without the extension pin, whatever the test process inherited.
+///
+/// Under `cargo test` the test process carries the editor build script's `REGIA_ABI_HASH`
+/// (`rustc-env`); a host built with it and fixture builds pinned to the same value would hide an
+/// engine crate that reads the pin. The editor itself is built unpinned and pins only its game and
+/// extension builds, so the host is built that way here too.
 fn build_host(workspace: &Path, target: &Path) {
     let status = cargo(workspace, target)
+        .env_remove("REGIA_ABI_HASH")
+        .env_remove("REGIA_ENGINE_FINGERPRINT")
         .args(["build", "--manifest-path"])
         .arg(workspace.join("Cargo.toml"))
         .args([
@@ -88,7 +96,8 @@ fn host(target: &Path) -> Command {
     command
 }
 
-/// Builds the fixture with `marker` and copies the library to `out`.
+/// Builds the fixture with `marker`, copies the library to `out` and returns the names of the
+/// targets cargo compiled instead of reusing (`"fresh": false` artifacts).
 fn build_fixture(
     workspace: &Path,
     target: &Path,
@@ -96,9 +105,9 @@ fn build_fixture(
     fingerprint: &str,
     marker: &str,
     out: &Path,
-) {
-    let status = cargo(workspace, target)
-        .args(["rustc", "--manifest-path"])
+) -> Vec<String> {
+    let output = cargo(workspace, target)
+        .args(["rustc", "--message-format=json", "--manifest-path"])
         .arg(workspace.join("Cargo.toml"))
         .args([
             "-p",
@@ -113,10 +122,45 @@ fn build_fixture(
         .env("REGIA_ENGINE_FINGERPRINT", fingerprint)
         .env("EXT_FIXTURE_MARKER", marker)
         .args(["--", "-C", "prefer-dynamic"])
-        .status()
+        .stderr(Stdio::inherit())
+        .output()
         .expect("spawn cargo rustc");
-    assert!(status.success(), "ext_fixture failed to build: {status}");
+    let mut rebuilt = Vec::new();
+    let mut rendered = String::new();
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        let Ok(message) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        match message["reason"].as_str() {
+            Some("compiler-artifact") if message["fresh"] == false => {
+                rebuilt.push(message["target"]["name"].as_str().unwrap_or("?").to_owned());
+            }
+            Some("compiler-message") => {
+                rendered.push_str(message["message"]["rendered"].as_str().unwrap_or(""));
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        output.status.success(),
+        "ext_fixture failed to build: {}\n{rendered}",
+        output.status
+    );
     std::fs::copy(target.join("debug").join(fixture_file()), out).expect("copy the library");
+    rebuilt
+}
+
+/// `regia-ext-host env`: the ABI hash and engine fingerprint a library must be built with.
+fn host_env(target: &Path) -> (String, String) {
+    let env = host(target)
+        .args(["env", "--target-dir"])
+        .arg(target)
+        .output()
+        .expect("spawn regia-ext-host env");
+    assert!(env.status.success(), "{}", String::from_utf8_lossy(&env.stderr));
+    let env = String::from_utf8_lossy(&env.stdout).trim().to_owned();
+    let (abi_hash, fingerprint) = env.split_once(' ').expect("two numbers");
+    (abi_hash.to_owned(), fingerprint.to_owned())
 }
 
 fn observations(stdout: &str) -> BTreeMap<String, String> {
@@ -134,14 +178,7 @@ fn stamp_refusal_load_and_reload() {
     let target = workspace.join("target/hot-reload-m3");
     build_host(&workspace, &target);
 
-    let env = host(&target)
-        .args(["env", "--target-dir"])
-        .arg(&target)
-        .output()
-        .expect("spawn regia-ext-host env");
-    assert!(env.status.success(), "{}", String::from_utf8_lossy(&env.stderr));
-    let env = String::from_utf8_lossy(&env.stdout).trim().to_owned();
-    let (abi_hash, fingerprint) = env.split_once(' ').expect("two numbers");
+    let (abi_hash, fingerprint) = host_env(&target);
 
     let project = regia_test_utils::unique_temp_dir("dynamic-extension");
     let dir = project.join("extensions/ext_fixture");
@@ -159,8 +196,29 @@ fn stamp_refusal_load_and_reload() {
     .expect("Regia.toml");
     let first = project.join(format!("first{}", std::env::consts::DLL_SUFFIX));
     let second = project.join(format!("second{}", std::env::consts::DLL_SUFFIX));
-    build_fixture(&workspace, &target, abi_hash, fingerprint, "one", &first);
-    build_fixture(&workspace, &target, abi_hash, fingerprint, "two", &second);
+    let mut rebuilt = build_fixture(&workspace, &target, &abi_hash, &fingerprint, "one", &first);
+    rebuilt.extend(build_fixture(
+        &workspace,
+        &target,
+        &abi_hash,
+        &fingerprint,
+        "two",
+        &second,
+    ));
+    // The pinned extension build reuses the engine the host linked: an engine crate that read
+    // `REGIA_ABI_HASH` or `REGIA_ENGINE_FINGERPRINT` itself would be rebuilt here and relink
+    // `regia_dylib`, and a relinked macOS dylib changes the fingerprint. The host is always built
+    // unpinned (`build_host`), so this holds only while no engine crate reads the pin
+    // (`regia_framework::abi_hash`), under `cargo test` and in a directly run test binary alike.
+    assert!(
+        !rebuilt.iter().any(|name| name == "regia_dylib"),
+        "the fixture builds relinked regia_dylib; rebuilt: {rebuilt:?}"
+    );
+    assert_eq!(
+        host_env(&target),
+        (abi_hash.clone(), fingerprint.clone()),
+        "the fixture builds changed the engine the host expects; rebuilt: {rebuilt:?}"
+    );
     std::fs::copy(&first, bin.join(fixture_file())).expect("install");
 
     let output = host(&target)
@@ -216,11 +274,24 @@ fn stamp_refusal_load_and_reload() {
     assert_eq!(value("flip_magic_copied"), "false", "{stdout}");
     assert_eq!(value("entry_calls_after_refusals"), "0", "{stdout}");
 
+    // ADR-12189: the library names itself from its own manifest, and a damaged identity record
+    // or one naming another extension is refused from the file, before any copy.
+    assert!(value("identity").starts_with("ext_fixture@1.0.0#"), "{stdout}");
+    for case in ["identity_magic", "identity_id"] {
+        assert_eq!(value(case), "not_an_extension", "{case}: {stdout}");
+        assert_eq!(value(&format!("{case}_copied")), "false", "{case}: {stdout}");
+    }
+
     // A valid copy loads.
     assert_eq!(value("start_state"), "active", "{stdout}\n{stderr}");
     assert_eq!(value("start_kind"), "\"dynamic\"", "{stdout}");
     assert_eq!(value("start_codes"), "", "{stdout}");
     assert_eq!(value("start_marker"), "one", "{stdout}");
+    assert_eq!(
+        value("start_identity"),
+        value("identity"),
+        "plugin.info reports it: {stdout}"
+    );
     assert_eq!(value("start_ticks"), "one=1 two=0", "{stdout}");
 
     // Test 12: generations count, registrations swap, state crosses.

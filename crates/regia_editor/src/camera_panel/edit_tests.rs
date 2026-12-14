@@ -912,3 +912,37 @@ fn rig_references_ok(asset: &CameraAsset) -> bool {
                 .all(|m| !matches!(m, RigMatch::Rig(n) if !known(n)))
         })
 }
+
+#[test]
+fn log_01_camera_clipboard_preserves_nested_nodes_with_global_undo() {
+    let (mut world, dir) = project("log_01_camera_clipboard", "p.camera.ron", GOOD);
+    let before = working(&world);
+    clipboard_action(
+        &mut world,
+        clip::Action::Select(vec![json!([0, [0]]), json!([0, [1]]), json!([0, [1, 0]])]),
+    )
+    .expect("select camera nodes");
+    let copied = clipboard_action(&mut world, clip::Action::Copy).expect("copy");
+    assert_eq!(copied.selected.len(), 3);
+    assert!(!world.contains_resource::<crate::command::UndoStack>());
+
+    let pasted = clipboard_action(
+        &mut world,
+        clip::Action::Paste {
+            text: copied.text,
+            at: [0.0, 0.0],
+        },
+    )
+    .expect("paste");
+    assert_eq!(pasted.selected.len(), 2);
+    let after = working(&world);
+    assert_eq!(after.rigs[0].root.len(), 4);
+    assert_eq!(after.rigs[0].root[1], before.rigs[0].root[1]);
+    assert_eq!(after.rigs[0].root[1].children().len(), 1);
+    assert_eq!(world.resource::<crate::command::UndoStack>().undo_depth(), 1);
+    assert!(crate::command::undo_world(&mut world));
+    assert_eq!(working(&world), before);
+    assert!(crate::command::redo_world(&mut world));
+    assert_eq!(working(&world), after);
+    std::fs::remove_dir_all(dir).expect("remove fixture");
+}

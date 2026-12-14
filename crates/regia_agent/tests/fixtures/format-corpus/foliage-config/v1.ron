@@ -1,0 +1,74 @@
+(
+    format_version: 1,
+    tier: Some("steam_deck"),
+    tiers: [
+        (
+            name: "steam_deck",
+            t1_plants: 4096,
+            t1_modes: 8,
+            bones: 32768,
+            t2_plants: 64,
+            pushers: 16,
+            grass_blades: 262144,
+            trample_texels: 256,
+            trample_texel_m: 0.25,
+            wind_volume: (64, 16, 64),
+            wind_cell_m: 4.0,
+            wind_every_second_tick: true,
+            gpu_ms: 0.5,
+        ),
+    ],
+    t1_distance_m: 90.0,
+    t0_modes: 4,
+    trample_classes: [
+        (
+            name: "lawn",
+            hold_s: 0.5,
+            recovery_s: 1.5,
+        ),
+        (
+            name: "meadow",
+            hold_s: 2.0,
+            recovery_s: 8.0,
+        ),
+        (
+            name: "tall_grass",
+            hold_s: 5.0,
+            recovery_s: 30.0,
+        ),
+        (
+            name: "crushed",
+            hold_s: 30.0,
+            recovery_s: 120.0,
+        ),
+        (
+            name: "reed_bed",
+            hold_s: 3.0,
+            recovery_s: 12.0,
+        ),
+    ],
+    resistance: (
+        characters: true,
+        bodies_max_kg: 2000.0,
+        caps: [
+            (
+                class: "lawn",
+                cap: 0.0,
+            ),
+            (
+                class: "tall_grass",
+                cap: 0.1,
+            ),
+            (
+                class: "dense_shrub",
+                cap: 0.4,
+            ),
+        ],
+    ),
+    rustle: (
+        enabled: true,
+        voices: 8,
+        max_rate_hz: 4.0,
+    ),
+    field_drives_sway: false,
+)

@@ -377,7 +377,8 @@ pub fn check_staged(world: &mut World, staged: &[String]) -> CommitCheck {
             return check;
         }
     };
-    let registry = ValidatorRegistry::with_rules(&file);
+    let mut registry = ValidatorRegistry::with_rules(&file);
+    crate::extension::validators::add_enabled(world, &mut registry);
     // The set names registry assets relative to `assets/` and some rows by project path: both.
     let mut scope: Vec<String> = staged.to_vec();
     scope.extend(

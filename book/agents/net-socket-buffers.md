@@ -32,3 +32,12 @@ A 2 MiB request is often clamped on Linux, because `rmem_max` is commonly about 
 | `socket_buffers_bind` | The loopback socket could not bind `127.0.0.1:0`, or the bound socket has no local address. A refused buffer or DSCP sockopt is not this error. |
 
 Neither code panics. A refused sockopt is reported in `dscp_ef_applied`, `read_back`, `meets_request` and `below_half`.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+net.socket_buffers {"dscp_ef": true, "recv_bytes": 65536, "send_bytes": 65536}
+```

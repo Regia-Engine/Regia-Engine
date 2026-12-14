@@ -161,6 +161,13 @@ pub struct GrassReport {
     pub subsurface: bool,
     /// The blast gust the grass bent to this frame ([`TerrainGrassHandle::set_gust`]).
     pub gust: Option<GrassGust>,
+    /// The blades read the trample field this frame (spec 141 § 7.2, ADR-11174): a
+    /// `GrassTramplePlugin` handed the layer its frame.
+    pub trample: bool,
+    /// Trample stamps the GPU applied this frame (re-stamps included).
+    pub trample_stamps: u32,
+    /// Gust fronts the blades responded to this frame (spec 141 § 7.1).
+    pub gust_fronts: u32,
 }
 
 #[derive(Default)]
@@ -182,6 +189,10 @@ struct HandleState {
     /// Masks the layer took since the handle was made.
     masks_replaced: u64,
     gust: Option<GrassGust>,
+    /// The trample field's frame for the layer (spec 141 § 7.2, ADR-11174).
+    trample: Option<super::trample_run::GrassTrampleUpload>,
+    /// The layer (re)allocated its texel buffer: the field re-sends every texel.
+    trample_resync: bool,
     report: GrassReport,
 }
 
@@ -350,6 +361,31 @@ impl TerrainGrassHandle {
     #[must_use]
     pub fn masks_refused(&self) -> u64 {
         self.lock().masks_refused
+    }
+
+    /// Hands the layer the trample field's frame (`update_grass_trample`); a frame the layer has
+    /// not taken yet is folded into the new one.
+    pub fn set_trample(&self, upload: super::trample_run::GrassTrampleUpload) {
+        let mut state = self.lock();
+        match state.trample.as_mut() {
+            Some(old) => old.absorb(upload),
+            None => state.trample = Some(upload),
+        }
+    }
+
+    /// The layer asks the field to re-send every texel (a new GPU texel buffer).
+    pub fn request_trample_resync(&self) {
+        self.lock().trample_resync = true;
+    }
+
+    /// Takes a resync request (`update_grass_trample`).
+    pub fn take_trample_resync(&self) -> bool {
+        std::mem::take(&mut self.lock().trample_resync)
+    }
+
+    /// Takes the trample frame (the layer, once per frame).
+    pub fn take_trample(&self) -> Option<super::trample_run::GrassTrampleUpload> {
+        self.lock().trample.take()
     }
 
     /// The last frame's report.

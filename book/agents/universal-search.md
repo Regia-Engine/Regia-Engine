@@ -15,10 +15,13 @@ with an empty query) opens **Search everything**: one query over
 | Commands | `commands` | `c:` | every command palette entry, menu items included (fuzzy over `Category: Title`) |
 | Settings | `settings` | `s:` | every preference key and every `Regia.toml` key of the open project |
 | Agent methods | `methods` | `m:` | every editor agent method by name (and by the words of its description) |
+| Meaning | `meaning` | `d:` | the asset index by meaning: assets ranked by how close their names are to what the query describes ([Meaning search](meaning-search.md)); only while the preference `search.meaning.enabled` is on (off by default) |
 
 Results are grouped by provider, each heading with its match count (`+` while the provider is still searching). A prefix
 token limits the search to its providers (`e: lamp`, or attached: `e:lamp`; several prefixes widen it); the provider
-check boxes under the query do the same. Filter tokens go to the providers that understand them, and commands, settings
+check boxes under the query do the same. While meaning search is off, the meaning provider takes no part unless `d:`
+names it, and then its group's note says it is off and a **Turn on in Preferences** button opens Preferences at the
+meaning search settings. Group headings are in the editor's language; `editor.search` reports the English titles. Filter tokens go to the providers that understand them, and commands, settings
 and methods match plain words only, so `crate tag:loot` lists entities alone. A query of prefix tokens alone lists
 everything that provider has.
 
@@ -44,6 +47,11 @@ A search examines at most 2048 candidates per editor frame across its providers 
 and keeps the best 50 hits per provider (the count covers every match). Each examined candidate is one counted step:
 a 20 000-entity level answers `e: needle` in 20 001 steps over 10 frames, and a finished search does no work per frame.
 Starting a search copies the entity ids and takes the asset index's list; it reads no components and no files.
+The meaning provider counts an asset it has no cached vector for as 4 steps (`meaning_search::EMBED_STEPS`) and an
+asset with a cached one as 1, so a frame may go past the budget by less than 4 steps. With the `command` provider the
+vectors are made by a worker ([The command provider](meaning-search.md#the-command-provider)): an asset whose vector
+is not ready yet costs nothing, the group shows "Computing meaning: N of M assets", and the window checks again a few
+times a second until the worker is done; a frame never waits for it. `editor.search` returns at once with that note.
 
 ### Tab completion
 
@@ -153,3 +161,13 @@ See also the [command palette](editor-command.md) (menu paths, menu items as ent
 The Content Browser also retains its candidate list after the first Tab: subsequent Tab presses
 cycle that list, and Shift+Tab leaves the field. Agents can request the same candidates with
 `editor.content_index { complete: "t" }`; see [token completion](editor-content-index.md#token-completion).
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+editor.saved_search_delete {"name": "<name>"}
+editor.saved_search_list
+```

@@ -446,10 +446,11 @@ pub fn scan(request: &ScanRequest) -> Result<ScanOutcome, ScanError> {
 /// Runs source diagnostics before `publish`.
 ///
 /// `publish` is called only when the cook gate allows the step to continue. `cook: Off` skips
-/// the scan. `cook: Warn` keeps a geometry or texture warning from stopping the step. `cook: Fail`,
-/// and a package step whose config does not name `cook`, stops before `publish` when a glTF
-/// geometry warning or a texture warning is unsuppressed, or the report is incomplete. Material
-/// warnings do not by themselves stop the step. An invalid policy is an error for every gate that runs.
+/// the scan. `cook: Warn` keeps a warning from stopping the step. `cook: Fail`, and a package
+/// step whose config does not name `cook`, stops before `publish` when a glTF geometry, glTF
+/// material (including `factor_missing`) or texture warning is unsuppressed, or the report is
+/// incomplete, as strict `regia assets validate` does (KI-TL-017, ADR-11421). An invalid policy
+/// is an error for every gate that runs.
 ///
 /// A linter that stops a source at an input limit or a budget is recorded under `cook: Warn`:
 /// the source row is incomplete, a `source_lint_incomplete` warning names the policy field, and
@@ -507,7 +508,9 @@ pub fn diagnose_before_publish(request: &PublishRequest) -> Result<LintStatus, S
     let blocking_warning = outcome.report.findings.iter().any(|finding| {
         !finding.suppressed
             && finding.severity == FindingSeverity::Warning
-            && (finding.rule_id.starts_with("gltf_") || finding.rule_id.starts_with("texture_"))
+            && (finding.rule_id.starts_with("gltf_")
+                || finding.rule_id.starts_with("texture_")
+                || is_material_rule(&finding.rule_id))
     });
     let blocking = gate == CookGate::Fail && (blocking_warning || !outcome.report.complete);
     let status_name = if blocking {
@@ -530,6 +533,13 @@ pub fn diagnose_before_publish(request: &PublishRequest) -> Result<LintStatus, S
     };
     write_status(&request.project, &status)?;
     Ok(status)
+}
+
+/// A glTF material lint rule (`factor_missing`, `orm_factors`, ...), by its producer.
+fn is_material_rule(id: &str) -> bool {
+    rules()
+        .iter()
+        .any(|rule| rule.id == id && rule.producer == "gltf_materials")
 }
 
 struct Prepared {

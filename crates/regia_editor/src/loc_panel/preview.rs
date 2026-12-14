@@ -82,6 +82,44 @@ pub fn available_locales(world: &World) -> Vec<String> {
     out
 }
 
+/// Whether `source` is [`source_locale`] now, compared in place (no copy of the name).
+#[must_use]
+pub fn source_locale_is(world: &World, source: &str) -> bool {
+    world
+        .get_resource::<LocPanel>()
+        .and_then(LocPanel::table)
+        .map_or("en", |t| t.source.as_str())
+        == source
+}
+
+/// Whether `locales` is what [`available_locales`] returns now, checked without building the list: it is sorted
+/// without repeats, holds every project and loaded locale, and nothing else.
+#[must_use]
+pub fn available_locales_are(world: &World, locales: &[String]) -> bool {
+    if !locales.windows(2).all(|w| w[0] < w[1]) {
+        return false;
+    }
+    let table: &[String] = world
+        .get_resource::<LocPanel>()
+        .and_then(LocPanel::table)
+        .map_or(&[], |t| t.locales.as_slice());
+    let loaded: &[String] = world
+        .get_resource::<Localization>()
+        .map_or(&[], |l| l.available.as_slice());
+    let listed = |l: &String| locales.binary_search(l).is_ok();
+    table.iter().all(listed)
+        && loaded.iter().all(listed)
+        && locales.iter().all(|l| table.contains(l) || loaded.contains(l))
+}
+
+/// The preview locale now, borrowed (`None`: Source).
+#[must_use]
+pub fn current_ref(world: &World) -> Option<&str> {
+    world
+        .get_resource::<PreviewLocale>()
+        .and_then(|p| p.locale.as_deref())
+}
+
 /// The preview locale now (`None`: Source).
 #[must_use]
 pub fn current(world: &World) -> Option<String> {

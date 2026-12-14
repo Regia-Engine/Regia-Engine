@@ -328,7 +328,34 @@ fn read_inputs(
 /// Exported for that check; do not fork it.
 pub fn terrain_settings_hash(layer_file: &Path) -> Result<[u8; 32], TerrainCookError> {
     let inputs = read_inputs(layer_file, terrain_input_files(layer_file)?)?;
-    Ok(terrain_inputs_hash(&inputs))
+    let original = terrain_inputs_hash(&inputs);
+    let meta_path = regia_asset::meta_path_for(layer_file);
+    let mut file = match std::fs::File::open(&meta_path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(original),
+        Err(error) => return Err(error.into()),
+    };
+    if !file.metadata()?.is_file() {
+        return Err(TerrainCookError::Layers(
+            "terrain sidecar must be a regular file".into(),
+        ));
+    }
+    let mut meta = Vec::new();
+    std::io::Read::read_to_end(&mut file, &mut meta)?;
+    let meta =
+        regia_asset::MetaSidecar::from_ron(&meta).map_err(|e| TerrainCookError::Layers(e.to_string()))?;
+    let anchor =
+        regia_asset::terrain_georeference(meta.settings.as_deref()).map_err(TerrainCookError::Layers)?;
+    let Some(anchor) = anchor else {
+        return Ok(original);
+    };
+    let mut hash = blake3::Hasher::new();
+    hash.update(&original);
+    hash.update(b"georeference-wgs84");
+    for value in [anchor.latitude_deg, anchor.longitude_deg, anchor.altitude_m] {
+        hash.update(&value.to_le_bytes());
+    }
+    Ok(*hash.finalize().as_bytes())
 }
 
 /// The platform-neutral hash of the ground a server simulates (ADR-2440): the heightfield

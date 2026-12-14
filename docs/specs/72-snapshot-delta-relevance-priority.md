@@ -355,7 +355,7 @@ Loopback hub (spec 70 § 10), fixed steps, seeded conditioner.
 Client-to-server state replication (clients send input, spec 73, and messages, spec 70); line-of-sight or audibility relevance shipped
 by the engine (games register a custom filter); per-component priority; adaptive send rate from measured client bandwidth (a later
 congestion lane may adjust `client_rate_bytes` through the same API); compression beyond field deltas and quantization (a later
-entropy-coding pass is a protocol version bump).
+entropy-coding pass is a protocol version bump). Parked (O-SPECOUT, ADR-10625).
 
 ## 16. Provenance
 

@@ -176,7 +176,7 @@ pub(crate) fn local_utc_offset_seconds(unix_secs: i64) -> Option<i32> {
             if disabled {
                 return None;
             }
-            super::tz_rules::Transition::from_systemtime(&hklm_binary(KEY, value)?)
+            super::tz_rules::Transition::from_time_fields(&hklm_binary(KEY, value)?)
         };
         Some(super::tz_rules::ZoneRules {
             bias,
@@ -714,6 +714,26 @@ impl Drop for FrameTimerResolution {
             unsafe { windows_sys::Win32::Media::timeEndPeriod(1) };
         }
     }
+}
+
+/// Cursor-grab backend on Windows (Win32, ADR-11565).
+#[cfg(has_window)]
+pub(crate) fn cursor_grab_backend(_window: &winit::window::Window) -> crate::cursor_grab::CursorGrabBackend {
+    crate::cursor_grab::CursorGrabBackend::Windows
+}
+
+/// Applies `requested` cursor grab on Windows (ADR-11565): `Locked` and `Confined` apply natively
+/// through `ClipCursor`; `Locked` steps to `Confined` only on a `NotSupported` refusal.
+#[cfg(has_window)]
+pub(crate) fn apply_cursor_grab(
+    window: &winit::window::Window,
+    requested: crate::CursorGrab,
+) -> Result<crate::cursor_grab::CursorGrabApplied, crate::cursor_grab::CursorGrabError> {
+    crate::cursor_grab::apply_winit_cursor_grab(
+        window,
+        requested,
+        crate::cursor_grab::CursorGrabBackend::Windows,
+    )
 }
 
 pub(crate) fn process_memory_limit_bytes() -> Option<u64> {

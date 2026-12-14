@@ -351,7 +351,7 @@ the new methods; all codes lowercase and documented.
 Reverse playback (negative rate; v1 stays `≥ 0`), network replication and root-motion correction (§ 9), drag-and-drop
 authoring parity with any particular editor, linked-layer montage sharing across graph instances, a character
 movement component (the existing movement code consumes `last_root_motion`), vertical root-motion yielding to gravity
-(a character-controller decision in `regia_framework`, not an animation one).
+(a character-controller decision in `regia_framework`, not an animation one). Parked (O-SPECOUT, ADR-10625).
 
 ## 13. Provenance
 
@@ -492,3 +492,24 @@ Tests for the § 3 and § 4 acceptance items that other files do not prove as wr
   bullet matches this note. Tests:
   `update_montage_commands_play_on_the_client_the_same_tick` and
   `update_commands_are_visible_to_gameplay_on_the_client_the_same_tick`.
+
+## 20. As built: § 10 allocation check and release timing harness (ADR-12171, SP-24)
+
+- **§ 10 frame budget verification:** `crates/regia_animation/tests/montage_budget.rs` builds the § 10 scene
+  on a 60-joint rig (3 playing montages across distinct slots, 2 active warp windows including one
+  `WarpAnchor::Bone` window, and 1 enabled `ScriptedWarps` entry):
+  - `montage_spec34_budget_scene_is_allocation_free_and_cached` (gated, no wall-clock assert) uses a
+    process-local counting allocator to verify zero heap allocations across 30 warm frames, bone-anchor
+    cache hits (`bone_anchor_cache_hits >= 1`), and zero warm rest-motion re-walks (`rest_motion_walks == 0`).
+  - `montage_spec34_budget_hand_run` (`#[ignore = "hand-run timing"]`) measures 10,000 steady frames of each
+    of two configurations (3 montages alone, then the full § 10 scene) in `--release` and reports the
+    difference against the 20 µs/frame budget (`cargo test -p regia_animation --release --test montage_budget -- --ignored --nocapture`).
+- **Measured (2026-11-30):** Windows a test machine (Intel i7-8700K, Windows 11, rustc 1.99.1
+  `x86_64-pc-windows-msvc`, release, otherwise idle host; source as at `7124e3e7dc`). 10,000 warm frames each:
+  3 montages alone mean 7.872 µs (p50 7.400, p95 11.300); full § 10 scene mean 9.357 µs (p50 8.500, p95 13.200).
+  The warps add **+1.485 µs/frame**, against the 20 µs/frame budget. One run; `docs/perf-log.md` has the entry.
+- **Measured (2026-12-01):** the build server (AMD Threadripper 3990X, Linux, rustc 1.99.0
+  `x86_64-unknown-linux-gnu`, release; shared host at load ~50, pinned to CPUs 0-63, `nice 10`; source as at
+  `d380c49581`). 10,000 warm frames each: 3 montages alone mean 7.517 µs (p50 7.394, p95 7.485); full § 10 scene
+  mean 8.357 µs (p50 8.296, p95 8.336). The warps add **+0.841 µs/frame**, against the 20 µs/frame budget. One run;
+  `docs/perf-log.md` has the entry.

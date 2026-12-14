@@ -19,12 +19,13 @@ use regia_net::handoff::{
     HandoffAction, HandoffClient, HandoffConfig, HandoffEvent, HandoffHost, HostLink, PromotionPlan,
     is_handoff_payload,
 };
+use regia_net::handshake::ConnectionClass;
 use regia_net::migration::{
     DIGEST_BYTES, JournalConfig, JournalHost, JournalSuccessor, ShadowWorld, WorldDigest, is_journal_payload,
 };
 use regia_net::{
-    Channel, ClientConfig, ClientEvent, NetClient, NetGame, NetServer, PeerId, ServerConfig, ServerEvent,
-    WireReader, WireWriter,
+    Channel, ClientConfig, ClientEvent, NetClient, NetGame, NetServer, PeerId, PeerRole, ServerConfig,
+    ServerEvent, WireReader, WireWriter,
 };
 use regia_net_soak::impair::{EndpointId, ImpairedNet, ImpairedSocket, LinkSpec, SoakRng};
 use regia_net_soak::profiles::Profile;
@@ -40,6 +41,8 @@ const STATE_BYTES: usize = 300;
 const STATE_HEAD: usize = 1 + 8 + 8 + 4 + 2;
 /// The host and 15 clients.
 const PLAYERS: u32 = 16;
+/// The spectator delay every host of the match gives (N-27, ADR-11576): half a second at 60 Hz.
+const SPECTATOR_DELAY: u16 = 30;
 
 struct HandoffGame;
 
@@ -209,6 +212,7 @@ fn server_config() -> ServerConfig {
     ServerConfig {
         max_peers: PLAYERS as usize + 4,
         tick_rate_hz: 60,
+        spectator_delay_ticks: SPECTATOR_DELAY,
         ..ServerConfig::default()
     }
 }
@@ -321,6 +325,8 @@ struct Options {
     host_outage: Option<(u64, u64)>,
     /// Client `index`'s link is out in this window.
     client_outage: Option<(u32, u64, u64)>,
+    /// Spectator machines after the players (indices `PLAYERS..`), N-27.
+    spectators: u32,
 }
 
 impl Options {
@@ -341,6 +347,7 @@ impl Options {
             kill_first_successor: false,
             host_outage: None,
             client_outage: None,
+            spectators: 0,
         }
     }
 }
@@ -373,6 +380,13 @@ fn connect(
 }
 
 fn client_config(index: u32) -> ClientConfig {
+    if index >= PLAYERS {
+        return ClientConfig {
+            name: format!("spectator{index}"),
+            role: PeerRole::Spectator,
+            ..ClientConfig::default()
+        };
+    }
     ClientConfig {
         name: format!("player{index}"),
         ..ClientConfig::default()
@@ -384,9 +398,13 @@ fn host_tick(now: u64, index: u32, h: &mut Hosting, own: &mut HandoffClient) {
     h.server.receive(now);
     while let Some(ev) = h.server.poll_event() {
         match ev {
-            ServerEvent::PeerJoined { peer, .. } => {
+            ServerEvent::PeerJoined { peer, role, .. } => {
                 if h.promoted.is_some() {
                     h.joined_after.push(peer.0);
+                }
+                // A spectator has no entity in the world.
+                if role == PeerRole::Spectator {
+                    continue;
                 }
                 h.pending_events.push(0);
                 h.pending_events.extend_from_slice(&peer.0.to_le_bytes());
@@ -398,6 +416,9 @@ fn host_tick(now: u64, index: u32, h: &mut Hosting, own: &mut HandoffClient) {
             }
             ServerEvent::PeerLeft { peer, reason } => {
                 h.left.push((now, peer.0, format!("{reason:?}")));
+                if !h.world.players.contains_key(&peer.0) {
+                    continue;
+                }
                 h.pending_events.push(1);
                 h.pending_events.extend_from_slice(&peer.0.to_le_bytes());
                 h.pending_events.extend_from_slice(&0u32.to_le_bytes());
@@ -483,7 +504,7 @@ fn run(o: &Options) -> Outcome {
         outages: o.host_outage.into_iter().collect(),
         ..LinkSpec::default()
     };
-    let mut machines: Vec<Machine> = (0..PLAYERS)
+    let mut machines: Vec<Machine> = (0..PLAYERS + o.spectators)
         .map(|i| {
             let (addr, spec) = if i == 0 {
                 (SocketAddr::from(HOST), host_spec.clone())
@@ -1040,7 +1061,8 @@ impl Outcome {
         let mut worst_state = 0;
         let mut clients = 0;
         for m in &self.machines {
-            if m.index == 0 || m.index == hm.index || dead.contains(&m.index) {
+            // Spectators have no entity and send no input: their own test checks them.
+            if m.index == 0 || m.index == hm.index || dead.contains(&m.index) || m.index >= PLAYERS {
                 continue;
             }
             clients += 1;
@@ -1404,4 +1426,144 @@ fn a_successor_in_its_own_outage_arms_and_disarms_and_nobody_is_promoted() {
         "good-wifi seed 5, first successor (client {victim}) out 2.5 s: host lost seen at {} ms, restored at {restored} ms, events {kinds:?}",
         v.events.first().expect("events").0
     );
+}
+
+/// Acceptance (N-27, ADR-11576): `spectator_survives_host_migration`. The 16-player match of the
+/// first acceptance row with 8 spectators on the same profiles: the host is lost, the match
+/// continues on the first successor within 5 s for every player (the spectators are not voters,
+/// so the quorum and the players' rows are the ones above), and every spectator resumes to the
+/// new host under the `PeerId` it had, as a spectator: no seat, no entity, the same delay in its
+/// accept's class, and its newest state at least the delay behind the new host's tick.
+#[test]
+fn spectator_survives_host_migration() {
+    for (profile, seed) in [("good-wifi", 5), ("bad-wifi", 6)] {
+        let mut o = Options::new(profile, seed);
+        o.spectators = 8;
+        let out = run(&o);
+        let label = format!("{profile} seed {seed}, 8 spectators");
+        let lost = out.lost.as_ref().expect("the host was killed");
+        println!("{}", out.assert_continues(&label, lost.at_ms, 5_000, 0, &[]));
+        let (hm, h) = out.host();
+        let spectators: Vec<&Machine> = out.machines.iter().filter(|m| m.index >= PLAYERS).collect();
+        assert_eq!(spectators.len(), 8, "{label}");
+        let host_tick = h.server.driver().tick();
+        let mut worst = 0;
+        for m in spectators {
+            let who = format!("{label}: spectator {}", m.index);
+            let Role::Client(p) = &m.role else {
+                panic!("{who} is not a client");
+            };
+            assert!(!m.gave_up, "{who} gave up; {:?}", m.events);
+            assert!(p.net.is_connected(), "{who}: {:?}", m.ends);
+            let at = m
+                .resumed_ms
+                .unwrap_or_else(|| panic!("{who} never resumed; {:?}", m.events));
+            worst = worst.max(at - lost.at_ms);
+            assert_eq!(m.resumed_peer, m.first_peer, "{who} keeps its PeerId");
+            let id = m.first_peer.expect("joined");
+            assert!(h.resumed.contains_key(&id.0), "{who}: the host saw no resume");
+            assert_eq!(
+                h.server.session().peer(id).map(|peer| peer.role),
+                Some(PeerRole::Spectator),
+                "{who} came back as a spectator"
+            );
+            assert_eq!(
+                p.net.class(),
+                ConnectionClass::Spectator {
+                    delay_ticks: SPECTATOR_DELAY
+                },
+                "{who}: the new host's accept carries the same terms"
+            );
+            assert!(!h.world.players.contains_key(&id.0), "{who} has no entity");
+            let (state_tick, ..) = m.state.unwrap_or_else(|| panic!("{who} got no state"));
+            assert!(
+                host_tick.saturating_sub(state_tick) >= u64::from(SPECTATOR_DELAY),
+                "{who}: newest state of tick {state_tick}, host at {host_tick}"
+            );
+            assert!(m.refusals.is_empty(), "{who} refused {:?}", m.refusals);
+            assert!(p.net.inputs_withheld() > 0, "{who} sent no input");
+        }
+        let status = h.server.spectator_status();
+        assert_eq!(
+            (status.connected, status.delay_ticks),
+            (8, SPECTATOR_DELAY),
+            "{label}: {status:?}"
+        );
+        assert_eq!(
+            h.server.driver().peers().count(),
+            PLAYERS as usize - 2,
+            "{label}: no spectator seat"
+        );
+        assert!(h.joined_after.is_empty(), "{label}: {:?}", h.joined_after);
+        println!(
+            "{label}: machine {} hosts; 8 spectators resumed, the last after {worst} ms; spectator status {status:?}",
+            hm.index
+        );
+    }
+}
+
+/// The 8-spectator soak (N-27, ADR-11576 (6)), in the gate plan's style but not in it: the gate
+/// plan's 8-client profiles that this harness's 16-player match runs on, 60 virtual seconds each
+/// (`regia_net_soak::GATE_SECONDS`), no host loss, eight spectators beside the sixteen players.
+/// Every row must keep every player and spectator connected, hold every spectator's state at
+/// least the delay behind (the players' lag is reported beside it), and shed or refuse nothing in
+/// the spectator hold. Prints a verdict table.
+#[test]
+fn spectator_soak_eight_spectators_on_the_gate_profiles() {
+    let mut rows = vec![
+        "| scenario | players | spectators | player lag | spectator lag min | held at end | shed | refused | verdict |".to_owned(),
+        "|---|---|---|---|---|---|---|---|---|".to_owned(),
+    ];
+    for (profile, seed) in [
+        ("good-wifi", 21),
+        ("bad-wifi", 22),
+        ("mobile-4g", 23),
+        ("congested", 24),
+    ] {
+        let mut o = Options::new(profile, seed);
+        o.seconds = regia_net_soak::GATE_SECONDS;
+        o.kill_host_ms = None;
+        o.spectators = 8;
+        let out = run(&o);
+        let label = format!("{profile}/16+8 spectators/listen seed {seed}");
+        let (_, h) = out.host();
+        let host_tick = h.server.driver().tick();
+        let (mut players, mut spectators) = (0, 0);
+        let (mut player_lag_max, mut spectator_lag_min) = (0u64, u64::MAX);
+        for m in out.machines.iter().filter(|m| m.index != 0) {
+            let who = format!("{label}: machine {}", m.index);
+            let Role::Client(p) = &m.role else {
+                panic!("{who} is not a client");
+            };
+            assert!(!m.gave_up && p.net.is_connected(), "{who}: {:?}", m.ends);
+            let (state_tick, ..) = m.state.unwrap_or_else(|| panic!("{who} got no state"));
+            let lag = host_tick.saturating_sub(state_tick);
+            if m.index >= PLAYERS {
+                spectators += 1;
+                spectator_lag_min = spectator_lag_min.min(lag);
+                assert!(p.net.inputs_withheld() > 0, "{who} sent no input");
+                assert!(m.refusals.is_empty(), "{who} refused {:?}", m.refusals);
+            } else {
+                players += 1;
+                player_lag_max = player_lag_max.max(lag);
+            }
+        }
+        let status = h.server.spectator_status();
+        let pass = players == PLAYERS - 1
+            && spectators == 8
+            && spectator_lag_min >= u64::from(SPECTATOR_DELAY)
+            && status.connected == 8
+            && status.shed == 0
+            && status.refused == 0
+            && h.server.driver().peers().count() == PLAYERS as usize - 1;
+        rows.push(format!(
+            "| {label} | {players} | {spectators} | {player_lag_max} | {spectator_lag_min} | {} B | {} | {} | {} |",
+            status.held_bytes,
+            status.shed,
+            status.refused,
+            if pass { "pass" } else { "FAIL" }
+        ));
+        assert!(pass, "{label}: {status:?}\n{}", rows.join("\n"));
+    }
+    println!("{}", rows.join("\n"));
 }

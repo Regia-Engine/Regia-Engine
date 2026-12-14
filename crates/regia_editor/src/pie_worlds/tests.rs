@@ -1594,3 +1594,96 @@ fn the_view_switch_works_from_the_keyboard() {
     drop(draw);
     assert_eq!(viewed_role(rig.edit.world()), Some(PieViewRole::Client(1)));
 }
+
+/// PRF-13: with two clients joined, the Net tab's packet view lists the play world's frames both
+/// ways, filters them by connection, opens one into a field tree whose children cover its bits, and
+/// names the avatars in the per-entity table; capture off stops new frames.
+#[test]
+fn the_packet_view_opens_one_frame_of_a_running_session() {
+    let mut rig = Rig::new(PieNetMode::Listen, 2, Some(game()));
+    rig.settle(2);
+    rig.frames(10);
+    let avatars = [
+        owned_row(&mut rig, 0)["net_id"].clone(),
+        owned_row(&mut rig, 1)["net_id"].clone(),
+    ];
+
+    let listed = rig
+        .call("editor.pie_net_packets", json!({ "limit": 1000 }))
+        .expect("packets");
+    assert_eq!(listed["running"], true);
+    assert_eq!(listed["capture"], true);
+    let rows = listed["packets"].as_array().expect("rows");
+    assert!(!rows.is_empty(), "{listed}");
+    assert_eq!(listed["count"], rows.len());
+    for dir in ["sent", "received"] {
+        assert!(rows.iter().any(|r| r["direction"] == dir), "{dir}: {listed}");
+    }
+    let peers: std::collections::BTreeSet<u64> = rows.iter().filter_map(|r| r["peer"].as_u64()).collect();
+    assert_eq!(peers.len(), 2, "one connection per client: {peers:?}");
+    let first_peer = peers.iter().next().copied().expect("a peer");
+    let one = rig
+        .call(
+            "editor.pie_net_packets",
+            json!({ "peer": first_peer, "limit": 1000 }),
+        )
+        .expect("by peer");
+    let one_rows = one["packets"].as_array().expect("rows");
+    assert!(!one_rows.is_empty() && one_rows.iter().all(|r| r["peer"] == first_peer));
+
+    // The per-entity table names each client's avatar.
+    let entity_ids: Vec<&Value> = listed["entities"]
+        .as_array()
+        .expect("entities")
+        .iter()
+        .map(|e| &e["entity"])
+        .collect();
+    for id in &avatars {
+        assert!(entity_ids.contains(&id), "avatar {id} in {entity_ids:?}");
+    }
+    let by_avatar = rig
+        .call(
+            "editor.pie_net_packets",
+            json!({ "entity": avatars[0], "limit": 1000 }),
+        )
+        .expect("by entity");
+    let avatar_rows = by_avatar["packets"].as_array().expect("rows");
+    assert!(!avatar_rows.is_empty());
+    assert!(
+        avatar_rows
+            .iter()
+            .all(|r| r["entities"].as_array().is_some_and(|e| e.contains(&avatars[0])))
+    );
+
+    // Open the newest frame carrying the avatar.
+    let seq = avatar_rows[0]["seq"].clone();
+    let opened = rig
+        .call("editor.pie_net_packet", json!({ "seq": seq }))
+        .expect("open");
+    let bits = opened["bits"].as_u64().expect("bits");
+    assert_eq!(opened["tree"]["bits"], bits);
+    let children_bits: u64 = opened["tree"]["children"]
+        .as_array()
+        .expect("children")
+        .iter()
+        // A range-coded frame adds a `decoded` child that is not part of the bit sum.
+        .filter(|c| c["field"] != "decoded")
+        .filter_map(|c| c["bits"].as_u64())
+        .sum();
+    assert_eq!(children_bits, bits, "{opened}");
+
+    // Capture off: no new frames arrive; a frame never kept is refused by code.
+    let off = rig
+        .call("editor.pie_net_packet_capture", json!({ "on": false }))
+        .expect("off");
+    assert_eq!(off["capture"], false);
+    rig.frames(2);
+    let before = rig.call("editor.pie_net_packets", json!({})).expect("list")["last_seq"].clone();
+    rig.frames(10);
+    let after = rig.call("editor.pie_net_packets", json!({})).expect("list")["last_seq"].clone();
+    assert_eq!(before, after, "capture off journals nothing");
+    assert_eq!(
+        code(rig.call("editor.pie_net_packet", json!({ "seq": 1u64 << 40 }))),
+        "pie_net_packet_unknown"
+    );
+}

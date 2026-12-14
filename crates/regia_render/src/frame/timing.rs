@@ -205,9 +205,12 @@ pub struct GpuTimings {
     pub fog_ms: f32,
     /// Whole scene section (shadows through the outdoor composite, before upscale).
     pub scene_ms: f32,
-    /// After the upscale to the end of the frame encoder: translucent layers (VFX), the
+    /// After the upscale to the end of the frame encoder: translucent layers (VFX, water), the
     /// post stack (bloom, exposure, tonemap, grade) and the display-pass effects.
     pub post_ms: f32,
+    /// Water render pass inside the frame's translucent step (HDR or display pass; 0 when no
+    /// active water layer draws; ADR-11579). Inside [`Self::post_ms`].
+    pub water_ms: f32,
     /// The whole frame encoder, first stamp to last (`scene + taau + post`).
     pub frame_ms: f32,
     /// The shared draw (terrain) inside the depth prepass (0 without in-pass timestamps).
@@ -305,7 +308,7 @@ pub struct GpuStamp {
 
 /// The node whose interval each stamp bounds, by ranges of queries (ADR-5386). The frame's first
 /// stamp (0) and [`END_QUERY`] are not listed: they bound the frame.
-const STAMP_OWNERS: [(u32, u32, BuiltinNode); 23] = [
+const STAMP_OWNERS: [(u32, u32, BuiltinNode); 25] = [
     (1, 1, BuiltinNode::Shadows),
     (SHADOW_KIND_QUERY_BASE, 5, BuiltinNode::Shadows),
     (2, 1, BuiltinNode::ClusterLights),
@@ -329,6 +332,8 @@ const STAMP_OWNERS: [(u32, u32, BuiltinNode); 23] = [
     (OUTDOOR_QUERY_BASE + 4, 3, BuiltinNode::Fog),
     (9, 1, BuiltinNode::Taau),
     (TEMPORAL_QUERY_BASE, 2, BuiltinNode::Taau),
+    (WATER_HDR_QUERY_BASE, 2, BuiltinNode::TranslucentHdr),
+    (WATER_LDR_QUERY_BASE, 2, BuiltinNode::TranslucentLayers),
 ];
 
 fn stamp_owner(query: u32) -> Option<BuiltinNode> {
@@ -341,7 +346,7 @@ fn stamp_owner(query: u32) -> Option<BuiltinNode> {
 /// The GPU-timed passes in frame order (ADR-5386): label, the nodes it may be named after (the
 /// first one the frame recorded names it), and the stamp that closes it (a pass whose closing
 /// stamp was not written is not reported).
-const NODE_PASSES: [(&str, &[BuiltinNode], u32); 16] = [
+const NODE_PASSES: [(&str, &[BuiltinNode], u32); 17] = [
     ("shadows", &[BuiltinNode::Shadows], 1),
     ("clusters", &[BuiltinNode::ClusterLights], 2),
     ("gi probes", &[BuiltinNode::GiProbes], DDGI_QUERY_BASE + 1),
@@ -362,6 +367,11 @@ const NODE_PASSES: [(&str, &[BuiltinNode], u32); 16] = [
     ("fog", &[BuiltinNode::Fog], OUTDOOR_QUERY_BASE + 5),
     ("taau", &[BuiltinNode::Taau, BuiltinNode::Velocity], 9),
     (
+        "water",
+        &[BuiltinNode::TranslucentHdr, BuiltinNode::TranslucentLayers],
+        WATER_HDR_QUERY_BASE + 1,
+    ),
+    (
         "post",
         &[
             BuiltinNode::PostStack,
@@ -379,7 +389,7 @@ impl GpuTimings {
     /// sub-stage breakdowns are left out): the performance overlay's per-pass table and its
     /// agent method read this list.
     #[must_use]
-    pub fn passes(self) -> [(&'static str, f32); 15] {
+    pub fn passes(self) -> [(&'static str, f32); 16] {
         [
             ("shadows", self.shadows_ms),
             ("clusters", self.clusters_ms),
@@ -395,6 +405,7 @@ impl GpuTimings {
             ("clouds", self.clouds_ms),
             ("fog", self.fog_ms),
             ("taau", self.taau_ms),
+            ("water", self.water_ms),
             ("post", self.post_ms),
         ]
     }
@@ -403,15 +414,30 @@ impl GpuTimings {
     /// order (ADR-5386). A pass is listed when the frame wrote its closing stamp and recorded one
     /// of its nodes; empty without timing. `gi probes` here is the probe update alone: the
     /// screen lookup that [`Self::gi_ms`] adds records in the `ssao` site and is listed there as
-    /// `gi lookup`.
+    /// `gi lookup`. `water` is placed at `translucent_hdr` (before `post`) on an HDR frame and at
+    /// `translucent_layers` (after `post`) on a display-pass frame (ADR-11579).
     #[must_use]
     pub fn node_passes(&self) -> Vec<GpuNodePass> {
         let passes = self.passes();
         let lookup_ms = self.gi_stages_ms[4];
-        NODE_PASSES
+        let hdr_water = self.stamp_nodes.written(WATER_HDR_QUERY_BASE + 1)
+            && self.stamp_nodes.recorded(BuiltinNode::TranslucentHdr);
+        let ldr_water = !hdr_water
+            && self.stamp_nodes.written(WATER_LDR_QUERY_BASE + 1)
+            && self.stamp_nodes.recorded(BuiltinNode::TranslucentLayers);
+        let mut out: Vec<GpuNodePass> = NODE_PASSES
             .iter()
-            .filter(|(_, _, end)| self.stamp_nodes.written(*end))
-            .filter_map(|&(pass, nodes, _)| {
+            .filter_map(|&(pass, nodes, end)| {
+                if pass == "water" {
+                    return hdr_water.then_some(GpuNodePass {
+                        node: BuiltinNode::TranslucentHdr.name(),
+                        pass: "water",
+                        ms: self.water_ms,
+                    });
+                }
+                if !self.stamp_nodes.written(end) {
+                    return None;
+                }
                 let node = nodes.iter().find(|node| self.stamp_nodes.recorded(**node))?;
                 let ms = match pass {
                     "gi probes" => (self.gi_ms - lookup_ms).max(0.0),
@@ -427,7 +453,15 @@ impl GpuTimings {
                     ms,
                 })
             })
-            .collect()
+            .collect();
+        if ldr_water {
+            out.push(GpuNodePass {
+                node: BuiltinNode::TranslucentLayers.name(),
+                pass: "water",
+                ms: self.water_ms,
+            });
+        }
+        out
     }
 
     /// Every timestamp the sample's frame wrote, by query, with the node whose interval it bounds
@@ -460,7 +494,7 @@ impl GpuTimings {
         format!(
             "shadows {:.2} ms, clusters {:.2} ms, gi probes {:.2} ms, prepass {:.2} ms, cull {:.2} ms, ssao {:.2} ms, \
              contact shadows {:.2} ms, forward {:.2} ms, ssgi {:.2} ms, ssr {:.2} ms, atmosphere {:.2} ms, clouds {:.2} ms, \
-             fog {:.2} ms, taau {:.2} ms, scene total {:.2} ms, post {:.2} ms, frame {:.2} ms",
+             fog {:.2} ms, taau {:.2} ms, scene total {:.2} ms, water {:.2} ms, post {:.2} ms, frame {:.2} ms",
             self.shadows_ms,
             self.clusters_ms,
             self.gi_ms,
@@ -476,6 +510,7 @@ impl GpuTimings {
             self.fog_ms,
             self.taau_ms,
             self.scene_ms,
+            self.water_ms,
             self.post_ms,
             self.frame_ms
         )
@@ -485,8 +520,17 @@ impl GpuTimings {
 /// Timestamp queries per frame: ten pass boundaries (ADR-027), three outdoor
 /// begin/end pairs (atmosphere, clouds, fog), one stamp after the outdoor
 /// composite that starts the upscale interval, and one at the end of the encoder; the
-/// sub-stage stamps follow (the last two split the upscale interval, ADR-10792).
-pub(super) const TIMESTAMP_QUERIES: u32 = 51;
+/// sub-stage stamps follow (temporal split at 49..51, ADR-10792; water pass HDR/LDR pairs
+/// at 51..55, ADR-11579).
+pub(super) const TIMESTAMP_QUERIES: u32 = 55;
+
+/// Stamps around the dedicated water render pass inside `translucent_hdr` (`[before, after]`,
+/// ADR-11579). Written only when an active water layer draws in the HDR pass.
+pub(super) const WATER_HDR_QUERY_BASE: u32 = 51;
+
+/// Stamps around the dedicated water render pass inside `translucent_layers` (`[before, after]`,
+/// ADR-11579). Written only when an active water layer draws in the display pass.
+pub(super) const WATER_LDR_QUERY_BASE: u32 = 53;
 
 /// Stamps inside the upscale interval (16 to 9, ADR-10792): `[the temporal step's first command,
 /// after the velocity pass (or right after the first when the step draws no velocity)]`. Written
@@ -1013,6 +1057,8 @@ impl FrameRenderer {
                     },
                     scene_ms: ms(0, 16),
                     post_ms: ms(9, END_QUERY as usize),
+                    water_ms: written_ms(WATER_HDR_QUERY_BASE, WATER_HDR_QUERY_BASE + 1)
+                        + written_ms(WATER_LDR_QUERY_BASE, WATER_LDR_QUERY_BASE + 1),
                     frame_ms: ms(0, END_QUERY as usize),
                     shared_prepass_ms: ms(SHARED_QUERY_BASE as usize, SHARED_QUERY_BASE as usize + 1),
                     shared_forward_ms: ms(SHARED_QUERY_BASE as usize + 2, SHARED_QUERY_BASE as usize + 3),
@@ -1119,7 +1165,7 @@ mod tests {
             let first = nodes[0].name();
             let timed = FRAME_STEPS.iter().any(|step| {
                 matches!(step, FrameStep::Builtin { name, timing, .. }
-                    if *name == first && (*timing == Some(label) || label == "gi lookup"))
+                    if *name == first && (*timing == Some(label) || label == "gi lookup" || label == "water"))
             });
             assert!(timed, "{label}: {first}");
         }
@@ -1205,7 +1251,9 @@ mod tests {
         // The split adds stamps past every older slot, so no existing pass interval moves.
         const {
             assert!(TEMPORAL_QUERY_BASE >= GLASS_SPLIT_QUERY_BASE + 4);
-            assert!(TEMPORAL_QUERY_BASE + 2 == TIMESTAMP_QUERIES);
+            assert!(WATER_HDR_QUERY_BASE == TEMPORAL_QUERY_BASE + 2);
+            assert!(WATER_LDR_QUERY_BASE == WATER_HDR_QUERY_BASE + 2);
+            assert!(WATER_LDR_QUERY_BASE + 2 == TIMESTAMP_QUERIES);
         }
         // Owned by the node that owns stamp 9 too: whenever the temporal step runs, that node is
         // recorded (`pass_timestamps_graph` checks every stamp's owner was).
@@ -1266,5 +1314,95 @@ mod tests {
             book.contains("taau_resolve") && book.contains("SGSR"),
             "book/agents/bench.md calls taau_resolve the upscaler and never says an SGSR frame has no upscaler draw in that slot"
         );
+    }
+
+    #[test]
+    fn water_pass_stamps_own_translucent_hdr_and_ldr_in_graph_order() {
+        for q in WATER_HDR_QUERY_BASE..WATER_HDR_QUERY_BASE + 2 {
+            assert_eq!(stamp_owner(q), Some(BuiltinNode::TranslucentHdr));
+        }
+        for q in WATER_LDR_QUERY_BASE..WATER_LDR_QUERY_BASE + 2 {
+            assert_eq!(stamp_owner(q), Some(BuiltinNode::TranslucentLayers));
+        }
+        // HDR water sits before post in node_passes.
+        let mut hdr = clean();
+        hdr.water_ms = 0.42;
+        hdr.stamp_nodes.tags[WATER_LDR_QUERY_BASE as usize] = 0;
+        hdr.stamp_nodes.tags[WATER_LDR_QUERY_BASE as usize + 1] = 0;
+        let hdr_passes = hdr.node_passes();
+        let w_hdr = hdr_passes
+            .iter()
+            .position(|p| p.pass == "water")
+            .expect("hdr water pass");
+        let p_hdr = hdr_passes
+            .iter()
+            .position(|p| p.pass == "post")
+            .expect("post pass");
+        assert!(w_hdr < p_hdr, "HDR water precedes post: {hdr_passes:?}");
+        assert_eq!(hdr_passes[w_hdr].node, "translucent_hdr");
+        assert_eq!(hdr_passes[w_hdr].ms, 0.42);
+        assert!(hdr.passes().iter().any(|(n, ms)| *n == "water" && *ms == 0.42));
+        assert!(hdr.report().contains("water 0.42 ms"));
+
+        // LDR water sits after post in node_passes.
+        let mut ldr = clean();
+        ldr.water_ms = 0.31;
+        ldr.stamp_nodes.tags[WATER_HDR_QUERY_BASE as usize] = 0;
+        ldr.stamp_nodes.tags[WATER_HDR_QUERY_BASE as usize + 1] = 0;
+        let ldr_passes = ldr.node_passes();
+        let w_ldr = ldr_passes
+            .iter()
+            .position(|p| p.pass == "water")
+            .expect("ldr water pass");
+        let p_ldr = ldr_passes
+            .iter()
+            .position(|p| p.pass == "post")
+            .expect("post pass");
+        assert!(w_ldr > p_ldr, "LDR water follows post: {ldr_passes:?}");
+        assert_eq!(ldr_passes[w_ldr].node, "translucent_layers");
+        assert_eq!(ldr_passes[w_ldr].ms, 0.31);
+
+        // No water stamps written -> no water node_pass entry.
+        let mut none = clean();
+        for q in WATER_HDR_QUERY_BASE..WATER_LDR_QUERY_BASE + 2 {
+            none.stamp_nodes.tags[q as usize] = 0;
+        }
+        assert!(!none.node_passes().iter().any(|p| p.pass == "water"));
+    }
+
+    /// The water pass owns its timestamp queries. The neighbor post pass does not.
+    #[test]
+    fn water_pass_gpu_time_is_in_the_pass() {
+        const {
+            assert!(END_QUERY < WATER_HDR_QUERY_BASE);
+        }
+        for q in WATER_HDR_QUERY_BASE..WATER_HDR_QUERY_BASE + 2 {
+            assert_eq!(
+                stamp_owner(q),
+                Some(BuiltinNode::TranslucentHdr),
+                "query {q} belongs to the HDR water pass"
+            );
+            assert_ne!(q, END_QUERY);
+        }
+        for q in WATER_LDR_QUERY_BASE..WATER_LDR_QUERY_BASE + 2 {
+            assert_eq!(
+                stamp_owner(q),
+                Some(BuiltinNode::TranslucentLayers),
+                "query {q} belongs to the display-frame water pass"
+            );
+            assert_ne!(stamp_owner(q), stamp_owner(END_QUERY));
+        }
+        let mut frame = clean();
+        frame.water_ms = 1.5;
+        frame.post_ms = 3.0;
+        frame.stamp_nodes.tags[WATER_LDR_QUERY_BASE as usize] = 0;
+        frame.stamp_nodes.tags[(WATER_LDR_QUERY_BASE + 1) as usize] = 0;
+        let nodes = frame.node_passes();
+        let water = nodes.iter().find(|p| p.pass == "water").expect("water pass");
+        let post = nodes.iter().find(|p| p.pass == "post").expect("post pass");
+        assert_eq!(water.node, BuiltinNode::TranslucentHdr.name());
+        assert_ne!(water.node, post.node);
+        assert_eq!(water.ms, frame.water_ms);
+        assert_ne!(water.ms, post.ms);
     }
 }

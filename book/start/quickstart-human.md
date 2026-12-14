@@ -5,7 +5,9 @@
 Install the tools, create a project, and run it. The longer tour, with a moving object, the editor
 and a screenshot, is [Your first project](../getting-started.md). Installing Rust, a GPU driver and
 the system packages is [Installing Regia Engine](install.md). An assistant that can run commands
-can follow [Set up with your AI assistant](assistant-setup.md) instead of typing these steps.
+can follow [Set up with your AI assistant](assistant-setup.md) instead of typing these steps. If a
+term from another tool has a different name here, the [Glossary](glossary.md) maps it to the Regia
+Engine name.
 
 ## 1. Build the tools
 

@@ -41,6 +41,9 @@ pub struct NewArgs {
     /// With `--list-templates`: print `{"schema": 1, "templates": [{"id", "description"}]}`.
     #[arg(long, requires = "list_templates")]
     pub json: bool,
+    /// Write a project-local .mcp.json entry that starts with the core agent toolset.
+    #[arg(long, conflicts_with = "list_templates")]
+    pub mcp_core_toolsets: bool,
 }
 
 /// The `--list-templates` report.
@@ -100,7 +103,28 @@ pub fn run(args: &NewArgs) -> anyhow::Result<()> {
         &parent,
         args.engine_source.as_deref(),
         default_engine_dir().as_deref(),
-    )
+    )?;
+    if args.mcp_core_toolsets {
+        let project = parent
+            .join(regia_cli::new_project::crate_name_for(name)?)
+            .canonicalize()?;
+        let executable = std::env::current_exe().context("cannot locate regia for MCP onboarding")?;
+        let config = json!({"mcpServers":{"regia":{"command":executable,"args":["mcp","--project",project,"--toolsets","core"]}}});
+        let temporary = project.join(".mcp.json.pending");
+        {
+            use std::io::Write as _;
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temporary)
+                .context("cannot create MCP onboarding settings")?;
+            file.write_all(&serde_json::to_vec_pretty(&config)?)
+                .context("cannot write MCP onboarding settings")?;
+        }
+        std::fs::rename(&temporary, project.join(".mcp.json"))
+            .context("cannot install MCP onboarding settings")?;
+    }
+    Ok(())
 }
 
 /// Creates `name` under `parent`; `fallback_engine` (the default engine folder) is written into the

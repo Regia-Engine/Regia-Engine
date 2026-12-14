@@ -39,3 +39,12 @@ All of these are `F0002`.
 ## Not in this build
 
 Positions stay in the existing encoding. A cell-plus-offset position is a net change and is not part of this filter.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+stream.cell_relevance {"peer": 1}
+```

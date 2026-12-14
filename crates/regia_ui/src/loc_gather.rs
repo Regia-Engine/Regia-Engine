@@ -321,12 +321,59 @@ pub fn scan_rust(text: &str) -> Vec<(String, u32)> {
 ///
 /// A root that exists but cannot be listed.
 pub fn gather_project(root: &Path, config: &GatherConfig) -> std::io::Result<Gathered> {
+    gather_project_with(root, config, &[])
+}
+
+/// A file format whose keys a caller's scanner finds (an editor extension's own format): files
+/// whose name ends in `suffix` are read and passed to `scan`, which answers each key with its
+/// 1-based line.
+#[derive(Clone, Copy)]
+pub struct GatherFormat<'a> {
+    /// The file-name ending, with its leading dot (`.quest`, `.dlg.ron`).
+    pub suffix: &'a str,
+    /// The scanner: file text in, `(key, line)` out.
+    pub scan: &'a (dyn Fn(&str) -> Vec<(String, u32)> + Send + Sync),
+}
+
+impl std::fmt::Debug for GatherFormat<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GatherFormat")
+            .field("suffix", &self.suffix)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The format of `formats` that reads `name`: the one with the longest matching suffix.
+fn format_for<'a, 'f>(formats: &'f [GatherFormat<'a>], name: &str) -> Option<&'f GatherFormat<'a>> {
+    formats
+        .iter()
+        .filter(|format| !format.suffix.is_empty() && name.ends_with(format.suffix))
+        .max_by_key(|format| format.suffix.len())
+}
+
+/// [`gather_project`] plus the files of `formats`: a file whose name ends in one of their suffixes
+/// is scanned by that format's scanner (the longest suffix wins) in place of the built-in `.ron`
+/// scan, so a `.dlg.ron` format reads its own files and other `.ron` files keep the built-in scan.
+///
+/// # Errors
+///
+/// A root that exists but cannot be listed.
+pub fn gather_project_with(
+    root: &Path,
+    config: &GatherConfig,
+    formats: &[GatherFormat<'_>],
+) -> std::io::Result<Gathered> {
     let _span = tracing::info_span!(target: "regia_ui", "loc_gather").entered();
+    let suffixes: Vec<&str> = formats
+        .iter()
+        .map(|format| format.suffix)
+        .filter(|suffix| !suffix.is_empty())
+        .collect();
     let mut files = Vec::new();
     for dir in &config.roots {
         let start = root.join(dir);
         if start.is_dir() {
-            walk(&start, &mut files)?;
+            walk(&start, &suffixes, &mut files)?;
         }
     }
     files.sort();
@@ -354,7 +401,9 @@ pub fn gather_project(root: &Path, config: &GatherConfig) -> std::io::Result<Gat
             continue;
         };
         out.files_scanned += 1;
-        let found = if rel.ends_with(".rs") {
+        let found = if let Some(format) = format_for(formats, &rel) {
+            (format.scan)(&text)
+        } else if rel.ends_with(".rs") {
             scan_rust(&text)
         } else {
             scan_ron(&text)
@@ -364,7 +413,7 @@ pub fn gather_project(root: &Path, config: &GatherConfig) -> std::io::Result<Gat
     Ok(out)
 }
 
-fn walk(dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
+fn walk(dir: &Path, suffixes: &[&str], out: &mut Vec<PathBuf>) -> std::io::Result<()> {
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
         let name = entry.file_name();
@@ -374,7 +423,9 @@ fn walk(dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
         }
         let path = entry.path();
         let mut kind = entry.file_type()?;
-        let wanted = name.ends_with(".ron") || name.ends_with(".rs");
+        let wanted = name.ends_with(".ron")
+            || name.ends_with(".rs")
+            || suffixes.iter().any(|suffix| name.ends_with(suffix));
         if kind.is_symlink() {
             // A linked file is read through the link (a shared prefab); a linked directory is
             // not descended (it could loop) and says so.
@@ -393,7 +444,7 @@ fn walk(dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
             }
         }
         if kind.is_dir() {
-            walk(&path, out)?;
+            walk(&path, suffixes, out)?;
         } else if kind.is_file() && wanted {
             out.push(path);
         }
@@ -628,5 +679,53 @@ mod tests {
         assert!(!is_message_id("-term"));
         assert!(!is_message_id("has space"));
         assert!(!is_message_id(""));
+    }
+
+    /// A caller's format: files with its suffix go to its scanner (the longest suffix wins over the
+    /// built-in `.ron` scan); other files keep the built-in scans.
+    #[test]
+    fn gather_formats_scan_their_own_files() {
+        let root = regia_test_utils::unique_temp_dir("loc-gather-formats");
+        let write = |rel: &str, text: &str| {
+            let path = root.join(rel);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).expect("dirs");
+            }
+            std::fs::write(path, text).expect("write");
+        };
+        write("assets/q/intro.quest", "title intro-title\nline intro-line\n");
+        write("assets/q/talk.dlg.ron", "(say: \"talk-hello\")\n");
+        write("assets/ui/menu.ron", "(text: Loc(\"menu-start\"))\n");
+        let quest = |text: &str| -> Vec<(String, u32)> {
+            text.lines()
+                .zip(1u32..)
+                .filter_map(|(line, no)| line.split_whitespace().nth(1).map(|key| (key.to_owned(), no)))
+                .collect()
+        };
+        let dialogue = |text: &str| -> Vec<(String, u32)> {
+            text.split('"')
+                .nth(1)
+                .map(|key| vec![(key.to_owned(), 1)])
+                .unwrap_or_default()
+        };
+        let formats = [
+            GatherFormat {
+                suffix: ".quest",
+                scan: &quest,
+            },
+            GatherFormat {
+                suffix: ".dlg.ron",
+                scan: &dialogue,
+            },
+        ];
+        let gathered = gather_project_with(&root, &GatherConfig::default(), &formats).expect("gather");
+        let keys: Vec<&str> = gathered.keys.keys().map(String::as_str).collect();
+        assert_eq!(keys, ["intro-line", "intro-title", "menu-start", "talk-hello"]);
+        assert_eq!(gathered.keys["intro-line"][0].file, "assets/q/intro.quest");
+        assert_eq!(gathered.keys["intro-line"][0].line, 2);
+        assert_eq!(gathered.files_scanned, 3);
+        let plain = gather_project(&root, &GatherConfig::default()).expect("gather");
+        assert_eq!(plain.keys.keys().collect::<Vec<_>>(), ["menu-start"]);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -25,7 +25,7 @@ use regia_scene::prefab::PrefabInstance;
 use regia_scene::streaming::StreamedReplicated;
 use regia_scene::transform::{GlobalTransform, Transform};
 
-use crate::bits::{BitReader, BitWriter, DecodeError};
+use crate::bits::{BitReader, BitWriter, DecodeError, varint_bits};
 use crate::codec::{CodecContext, EntityMap, LayoutHasher, ReplicateCodec};
 use crate::dense::{FastMap, NO_SLOT, SlotBits, SlotTable};
 use crate::model::{NetId, NetOwnedLocally, NetRole, NetTick, OwnerCache, PeerId};
@@ -35,10 +35,12 @@ use crate::relevance::{InterestEntity, NetInterest, PeerInterest};
 use crate::runtime::{NetEntities, NetNode};
 use crate::send::{Packer, priority_gain, rank_key, tick_budget};
 
+pub mod byte_profile;
 pub mod relevance_view;
 mod state_channel;
 mod transform_record;
 
+use byte_profile::{ByteKind, CompCost, ConnByteProfile, NetByteProfile, RecordCost, StarveReason};
 pub use state_channel::MAX_CLIENT_ENTITIES;
 pub use state_channel::STATE_BASE_REORDER_TICKS;
 pub use state_channel::{
@@ -2742,15 +2744,32 @@ pub fn server_gather(world: &mut World, tick: NetTick) -> BTreeMap<PeerId, Gathe
     // Per connection, in parallel when the pipeline is on: each connection touches only its own
     // state and reads the rest, so its bytes equal a serial run (spec 72 § 11).
     let mut work: Vec<ConnWork> = Vec::with_capacity(peers.len());
+    // The byte profiler (ADR-3258): each connection's profile travels with it through the gather.
+    // The resource stays in the world (removing one moves its entity between tables, which can
+    // allocate); only the connection profiles are taken out and put back.
+    let profiling = world
+        .get_resource::<NetByteProfile>()
+        .is_some_and(NetByteProfile::is_enabled);
+    if profiling && let Some(mut bp) = world.get_resource_mut::<NetByteProfile>() {
+        bp.retain(|p| rep.conns.contains_key(&p));
+    }
     for peer in &peers {
         let Some(conn) = rep.conns.remove(peer) else {
             continue;
         };
         let pint = interest.as_mut().and_then(|i| i.peers.remove(peer));
+        let prof = if profiling {
+            world
+                .get_resource_mut::<NetByteProfile>()
+                .map(|mut bp| bp.take_conn(*peer))
+        } else {
+            None
+        };
         work.push(ConnWork {
             peer: *peer,
             conn,
             pint,
+            prof,
             done: None,
         });
     }
@@ -2861,11 +2880,17 @@ pub fn server_gather(world: &mut World, tick: NetTick) -> BTreeMap<PeerId, Gathe
             peer,
             conn,
             pint,
+            prof,
             done,
         } = item;
         let held = conn.held.len();
         rep.conns.insert(peer, conn);
         rep.note_relevant_set(peer, held);
+        if let Some(prof) = prof
+            && let Some(mut bp) = world.get_resource_mut::<NetByteProfile>()
+        {
+            bp.put_conn(peer, prof);
+        }
         if let (Some(pi), Some(i)) = (pint, interest.as_mut()) {
             i.peers.insert(peer, pi);
         }
@@ -3360,6 +3385,8 @@ struct ConnWork {
     peer: PeerId,
     conn: ConnReplication,
     pint: Option<PeerInterest>,
+    /// The connection's byte profile while the profiler is on (ADR-3258).
+    prof: Option<ConnByteProfile>,
     done: Option<ConnDone>,
 }
 
@@ -3563,6 +3590,10 @@ fn gather_conn(
         // The client's first `ACK` decides; until then only empty tick frames go (they draw it).
         for _ in 0..5 {
             w.write_varint(0);
+        }
+        if let Some(prof) = item.prof.as_mut() {
+            prof.begin_tick(tick);
+            prof.end_tick(w.bit_len(), true, 0);
         }
         item.done = Some(ConnDone {
             bits: w,
@@ -3883,11 +3914,23 @@ fn gather_conn(
     spawns.sort_unstable();
     // A slot both gained and owed is one candidate.
     spawns.dedup_by_key(|(_, _, slot)| *slot);
+    if let Some(prof) = item.prof.as_mut() {
+        prof.begin_tick(tick);
+    }
     w.write_varint(own_changes.len() as u64);
     for (id, owned, predicted) in &own_changes {
         w.write_varint(u64::from(id.0));
         w.write_bool(*owned);
         w.write_bool(*predicted);
+        if let Some(prof) = item.prof.as_mut() {
+            prof.charge(
+                *id,
+                byte_profile::COMPONENT_HEADER,
+                ByteKind::Delta,
+                varint_bits(u64::from(id.0)) + 2,
+                true,
+            );
+        }
     }
     let mut section_empty = own_changes.is_empty();
 
@@ -3923,6 +3966,7 @@ fn gather_conn(
                 PackInput {
                     spawns: &spawns,
                     updates: &updates,
+                    prof: item.prof.as_mut(),
                 },
                 caches,
                 notes,
@@ -3975,6 +4019,14 @@ fn gather_conn(
             );
         }
         if !acked {
+            if let Some(prof) = item.prof.as_mut() {
+                let kind = if conn.copy(sp.ce.slot).is_some() {
+                    ByteKind::Full
+                } else {
+                    ByteKind::Spawn
+                };
+                prof.charge_record(sp.id, kind, sp.cost, &sp.comp_bytes, spawn_entry_kind, true);
+            }
             w.append(&sp.bits);
             if conn.recorder.is_some() && conn.copy(sp.ce.slot).is_none() {
                 gained_copies.push(sp.id);
@@ -3993,7 +4045,7 @@ fn gather_conn(
             continue;
         };
         sp.ce.sent_version = version.number;
-        records.push(OutRecord {
+        let record = OutRecord {
             kind,
             version_ago: u64::from(tick.0.saturating_sub(version.tick.0)),
             base_ago: None,
@@ -4007,7 +4059,18 @@ fn gather_conn(
                 resend: false,
                 far: false,
             },
-        });
+        };
+        if let Some(prof) = item.prof.as_mut() {
+            let kind = if kind == KIND_REPEAT {
+                ByteKind::Full
+            } else {
+                ByteKind::Spawn
+            };
+            prof.charge_record(sp.id, kind, sp.cost, &sp.comp_bytes, spawn_entry_kind, false);
+            let framing = record.bits() - record.fields.bit_len();
+            prof.charge(sp.id, byte_profile::COMPONENT_HEADER, kind, framing, false);
+        }
+        records.push(record);
         conn.insert(sp.ce);
     }
 
@@ -4042,7 +4105,7 @@ fn gather_conn(
                 );
             }
             far_sent += u64::from(p.far);
-            records.push(OutRecord {
+            let record = OutRecord {
                 kind: if p.far { KIND_FAR } else { KIND_UPDATE },
                 version_ago: u64::from(tick.0.saturating_sub(version.tick.0)),
                 base_ago: Some(u64::from(version.tick.0.saturating_sub(base_tick.0))),
@@ -4056,7 +4119,26 @@ fn gather_conn(
                     resend: ce.resend_due,
                     far: p.far,
                 },
-            });
+            };
+            if let Some(prof) = item.prof.as_mut() {
+                prof.charge_record(
+                    p.id,
+                    ByteKind::Delta,
+                    p.cost,
+                    &p.comp_bytes,
+                    update_entry_kind,
+                    false,
+                );
+                let framing = record.bits() - record.fields.bit_len();
+                prof.charge(
+                    p.id,
+                    byte_profile::COMPONENT_HEADER,
+                    ByteKind::Delta,
+                    framing,
+                    false,
+                );
+            }
+            records.push(record);
             continue;
         }
         if acked {
@@ -4077,6 +4159,25 @@ fn gather_conn(
                     p.id,
                     p.bits.bit_len().div_ceil(8),
                     &p.comp_bytes,
+                );
+            }
+            if let Some(prof) = item.prof.as_mut() {
+                prof.charge_record(
+                    p.id,
+                    ByteKind::Delta,
+                    p.cost,
+                    &p.comp_bytes,
+                    update_entry_kind,
+                    true,
+                );
+                // The tick stream names the entity before the record.
+                let id_bits = varint_bits(u64::from(p.id.0));
+                prof.charge(
+                    p.id,
+                    byte_profile::COMPONENT_HEADER,
+                    ByteKind::Delta,
+                    id_bits,
+                    true,
                 );
             }
             update_bits.push((p.id, p.bits));
@@ -4164,6 +4265,10 @@ fn gather_conn(
     for (id, scope) in &gone {
         w.write_varint(u64::from(id.0));
         w.write_bool(*scope);
+        if let Some(prof) = item.prof.as_mut() {
+            let bits = varint_bits(u64::from(id.0)) + 1;
+            prof.charge(*id, byte_profile::COMPONENT_HEADER, ByteKind::Despawn, bits, true);
+        }
     }
     let removed: &[(u128, u128)] = if join { &rep.level_removed } else { &[] };
     w.write_varint(removed.len() as u64);
@@ -4177,6 +4282,12 @@ fn gather_conn(
         // What left this view still maps on the server, so a referrer to it must be named here to be sent again.
         gained_copies.extend(gone.iter().map(|(id, _)| *id));
         role.spawned = gained_copies;
+    }
+    if let Some(prof) = item.prof.as_mut() {
+        // A tick frame on the state channel with nothing in its section and no messages is not
+        // sent (`runtime::server_send`).
+        let state: usize = packets.iter().map(|f: &StatePacket| f.bytes.len()).sum();
+        prof.end_tick(w.bit_len(), !(acked && section_empty), state);
     }
     if let Some(pi) = item.pint.as_mut() {
         let state: usize = packets.iter().map(|f: &StatePacket| f.bytes.len()).sum();
@@ -4321,20 +4432,35 @@ fn charge_bandwidth(
     second: u64,
     id: NetId,
     bytes: usize,
-    comp_bytes: &[(u16, usize)],
+    comp_bytes: &[CompCost],
 ) {
     let bw = &mut pi.send.bandwidth;
     bw.by_entity.entry(id).or_default().add(second, bytes as u64);
-    for (ci, b) in comp_bytes {
-        let name = registry.get(*ci).map_or("?", |c| c.name);
-        bw.by_component.entry(name).or_default().add(second, *b as u64);
+    for c in comp_bytes {
+        let name = registry.get(c.ci).map_or("?", |r| r.name);
+        bw.by_component
+            .entry(name)
+            .or_default()
+            .add(second, c.bytes as u64);
     }
+}
+
+/// An update entry's kind: whole or delta.
+fn update_entry_kind(_record: ByteKind, full: bool) -> ByteKind {
+    if full { ByteKind::Full } else { ByteKind::Delta }
+}
+
+/// A spawn record's entries are whole: they take the record's kind (spawn or full).
+fn spawn_entry_kind(record: ByteKind, _full: bool) -> ByteKind {
+    record
 }
 
 /// The spawn and update candidates of one connection's tick.
 struct PackInput<'a> {
     spawns: &'a [(u32, NetId, u32)],
     updates: &'a [(NetId, u32)],
+    /// The connection's byte profile while the profiler is on (starvation, ADR-3258).
+    prof: Option<&'a mut ConnByteProfile>,
 }
 
 /// What the packer picked for one connection.
@@ -4378,6 +4504,13 @@ fn pack_conn(
     notes: &mut Vec<(u16, u32, u32)>,
 ) -> Packed {
     let tick = sh.tick;
+    let mut prof = input.prof;
+    // What a left-out delta waited on (the byte profiler, ADR-3258).
+    let rate_reason = if sh.send.scale < 1.0 {
+        StarveReason::ServerRate
+    } else {
+        StarveReason::ClientRate
+    };
     let rep = sh.rep;
     let priority_start = std::time::Instant::now();
     let acked = conn.link.wire == ConnWire::Acked;
@@ -4569,6 +4702,14 @@ fn pack_conn(
                     } else {
                         out.held_back += 1;
                     }
+                    if let Some(prof) = prof.as_deref_mut() {
+                        let reason = if r.spawn {
+                            StarveReason::SpawnBudget
+                        } else {
+                            rate_reason
+                        };
+                        starve(prof, pi, r, reason);
+                    }
                 }
                 break;
             }
@@ -4585,6 +4726,14 @@ fn pack_conn(
                 spawns_pending += 1;
             } else {
                 out.held_back += 1;
+            }
+            if let Some(prof) = prof.as_deref_mut() {
+                let reason = if r.spawn {
+                    StarveReason::SpawnBudget
+                } else {
+                    rate_reason
+                };
+                starve(prof, pi, &r, reason);
             }
             continue;
         }
@@ -4627,6 +4776,9 @@ fn pack_conn(
                 // Larger than a packet: reliable, and one at a time (spec 72 § 7).
                 if !oversize_free {
                     spawns_pending += 1;
+                    if let Some(prof) = prof.as_deref_mut() {
+                        starve(prof, pi, &r, StarveReason::Oversize);
+                    }
                     continue;
                 }
                 oversize_free = false;
@@ -4639,6 +4791,9 @@ fn pack_conn(
                 out.critical_sent += u32::from(is_forced);
             } else {
                 spawns_pending += 1;
+                if let Some(prof) = prof.as_deref_mut() {
+                    starve(prof, pi, &r, StarveReason::SpawnBudget);
+                }
             }
             continue;
         }
@@ -4681,6 +4836,9 @@ fn pack_conn(
         if acked && bytes > oversize_above {
             if !oversize_free {
                 out.held_back += 1;
+                if let Some(prof) = prof.as_deref_mut() {
+                    starve(prof, pi, &r, StarveReason::Oversize);
+                }
                 continue;
             }
             oversize_free = false;
@@ -4690,6 +4848,9 @@ fn pack_conn(
             out.updates.push(p);
         } else {
             out.held_back += 1;
+            if let Some(prof) = prof.as_deref_mut() {
+                starve(prof, pi, &r, rate_reason);
+            }
         }
     }
     out.ordered = ordered;
@@ -4752,6 +4913,11 @@ fn refuse_record(
     }
 }
 
+/// Notes a relevant candidate the budget left out, with its last send (the byte profiler).
+fn starve(prof: &mut ConnByteProfile, pi: &PeerInterest, r: &Ranked, reason: StarveReason) {
+    let last_sent = pi.slots.get(r.slot).and_then(|st| st.last_sent());
+    prof.starve(r.id(), reason, last_sent);
+}
 /// Encodes a spawn record for one entity. Nothing changes until the record is picked.
 #[allow(clippy::too_many_arguments)] // ADR-1950: the shared state, the record and the two worker scratch maps.
 fn enc_spawn(
@@ -4817,6 +4983,7 @@ fn enc_spawn(
     sw.write_bool(owned);
     sw.write_bool(predicted);
     // Transform.
+    let transform_at = sw.bit_len();
     sw.write_bits(transform_mode_bits(s.transform_mode), 2);
     if s.transform_mode != TransformReplication::None {
         sw.write_bool(version.transform.is_some());
@@ -4829,6 +4996,7 @@ fn enc_spawn(
             sw.append_slice(&t.bytes, usize::from(t.len));
         }
     }
+    let transform_bits = sw.bit_len() - transform_at;
     // Components that pass their audience in a spawn record.
     let mut entries: Vec<(u16, u64, BitWriter)> = Vec::new();
     for (ci, value) in version.comps.iter() {
@@ -4843,17 +5011,24 @@ fn enc_spawn(
         let bits = caches.full(c, slot, *ci, value, (sh.map, sh.assets), notes);
         entries.push((*ci, ENTRY_FULL, bits));
     }
-    let comp_bytes = entries
+    let comp_bytes: Vec<CompCost> = entries
         .iter()
-        .map(|(ci, _, b)| (*ci, b.bit_len().div_ceil(8)))
+        .map(|(ci, _, b)| CompCost::entry(*ci, b.bit_len(), b.bit_len().div_ceil(8), true))
         .collect();
     write_entries(&mut sw, &entries);
+    let cost = RecordCost::split(
+        sw.bit_len(),
+        transform_bits,
+        version.transform.is_some() && s.transform_mode != TransformReplication::None,
+        &comp_bytes,
+    );
     Some(PreparedSpawn {
         depth,
         id,
         bits: sw,
         ce,
         comp_bytes,
+        cost,
     })
 }
 
@@ -4888,6 +5063,7 @@ fn enc_update(
             .unwrap_or_else(|| BitWriter::with_capacity(UPDATE_BYTES)),
         unmatched: ce.unmatched.clone(),
         comp_bytes: Vec::new(),
+        cost: RecordCost::default(),
         any: false,
         far: false,
     };
@@ -4904,6 +5080,7 @@ fn enc_update(
         }
     }
     // Transform.
+    let transform_at = u.bit_len();
     let acked = conn.link.wire == ConnWire::Acked;
     let base_t = base.and_then(|b| b.transform.as_ref());
     // A baseline the client holds in its far form (ADR-10124): its position there is the coarse
@@ -4987,6 +5164,11 @@ fn enc_update(
         f.clear();
         caches.writers.push(f);
     }
+    let transform_bits = if p.far {
+        p.bits.bit_len()
+    } else {
+        p.bits.bit_len() - transform_at
+    };
     // Components: the two versions' lists are sorted by index; walk them together.
     let mut entries: Vec<(u16, u64, BitWriter)> = Vec::new();
     let empty: Vec<(u16, ErasedComp)> = Vec::new();
@@ -5070,9 +5252,12 @@ fn enc_update(
     p.any |= conn.link.wire == ConnWire::Acked && sent_past_base && !on_its_way;
     p.comp_bytes = entries
         .iter()
-        .map(|(ci, _, b)| (*ci, b.bit_len().div_ceil(8) + 1))
+        .map(|(ci, kind, b)| {
+            CompCost::entry(*ci, b.bit_len(), b.bit_len().div_ceil(8) + 1, *kind == ENTRY_FULL)
+        })
         .collect();
     write_entries(&mut p.bits, &entries);
+    p.cost = RecordCost::split(p.bits.bit_len(), transform_bits, send_t, &p.comp_bytes);
     Some(p)
 }
 
@@ -5118,7 +5303,9 @@ struct PreparedSpawn {
     id: NetId,
     bits: BitWriter,
     ce: ConnEntity,
-    comp_bytes: Vec<(u16, usize)>,
+    comp_bytes: Vec<CompCost>,
+    /// The record's bits outside its entries (the byte profiler, ADR-3258).
+    cost: RecordCost,
 }
 
 /// An encoded update waiting for the budget, with what it changes in the connection's view.
@@ -5128,7 +5315,9 @@ struct PreparedUpdate {
     bits: BitWriter,
     /// The copy's unmatched components after this record.
     unmatched: Vec<u16>,
-    comp_bytes: Vec<(u16, usize)>,
+    comp_bytes: Vec<CompCost>,
+    /// The record's bits outside its entries (the byte profiler, ADR-3258).
+    cost: RecordCost,
     /// Carries anything (else it is not sent, only committed).
     any: bool,
     /// The fields are a far update's (kind 3, ADR-10124): the far record and the entries.

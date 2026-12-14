@@ -11,7 +11,6 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
-regia = { workspace = true }
 regia_core = { workspace = true }
 regia_ecs = { workspace = true }
 regia_app = { workspace = true }
@@ -46,3 +45,10 @@ serde_json = { workspace = true }
 # tests/spawn_hitch.rs times the spawn path's spans.
 tracing-subscriber = { workspace = true }
 png = { workspace = true }
+
+# Native defaults are retained; browser compile probes exclude the native agent transport.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+regia = { workspace = true }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+regia = { path = "../../crates/regia", default-features = false, features = ["client"] }

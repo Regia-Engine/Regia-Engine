@@ -11,6 +11,8 @@ all three on a desktop, without a phone (ADR-527).
 | `lifecycle.drill` | play | Queue synthetic suspend → resume cycles. |
 | `thermal.get` | read | The thermal reading in effect, the override and the quality governor. |
 | `thermal.set_override` | play | Force a thermal reading, or clear the override. |
+| `safe_area.get` | read | The safe-area insets in effect, any desktop/test override and the safe rectangle. |
+| `safe_area.set_override` | play | Force safe-area insets (display cutout / notch test override), or clear the override. |
 | `input.touch_controls` | read | Touch zones, gesture bindings, which finger holds which zone. |
 
 ## Suspend/resume drills
@@ -84,7 +86,9 @@ Take a `seeing.screenshot` to confirm the frame came back.
 
 On a phone, the platform layer logs one `regia surface audit: suspends=… resumes=… created=…
 dropped=… live=… windows=… violations=…` line per resume. `cargo xtask android-lifecycle` (and
-`android-pass`) reads the last one and fails the run when `violations` is above 0.
+`android-pass`) retains the latest snapshot with the highest violation count and fails when that count
+is above 0 (ADR-11363). A new process resets its counters, so its clean audit must not erase an earlier
+failure. With no violations, the report still holds the last snapshot.
 
 ## Thermal override
 
@@ -107,6 +111,37 @@ A check: `thermal.set_override { "status": "critical" }`, step a frame, then exp
 `render.get_profile`'s `thermal.governor_level` to be 3 and the render scale to have dropped. Then
 `thermal.set_override { "clear": true }`. The scale returns only after the relax time, so turn the
 governor off from game code when a test needs the scale back at once.
+
+## Safe-area override
+
+On Android, `regia_platform::SafeArea` reads the decor view's `WindowInsets` (`systemBars()` and
+`displayCutout()` on API 30+, or system window insets unioned with `DisplayCutout.getSafeInset*` on
+API 28–29) on resume, resize and focus changes. On desktop the OS reports all zeros.
+
+`safe_area.get` returns `insets` (`{ left, top, right, bottom }` in physical pixels), `override`
+(the forced `SafeAreaOverride`, or `null`) and `safe_rect` (`[x, y, width, height]` inside the
+primary window, or `null` when no window size is known):
+
+```json
+{}
+→ { "insets": { "left": 0, "top": 118, "right": 0, "bottom": 64 },
+    "override": { "left": 0, "top": 118, "right": 0, "bottom": 64 },
+    "safe_rect": [0, 118, 1080, 2218] }
+```
+
+`safe_area.set_override { "top": 118, "bottom": 64 }` forces physical safe-area insets from the
+next frame (omitted edges default to `0`; at least one of `left`, `top`, `right`, `bottom` is
+required unless `clear: true`). `{ "clear": true }` removes the override so desktop returns to
+zeros and Android returns to its live display cutout. The answer is `{ before, after }`. Desktop
+hosts can also set `REGIA_SAFE_AREA=left,top,right,bottom` at startup.
+
+```json
+{"method": "safe_area.set_override", "params": {"top": 118, "bottom": 64}}
+{"method": "safe_area.set_override", "params": {"clear": true}}
+```
+
+Every `UiRoot` marked with `SafeAreaPadding` re-lays out on the next frame and keeps its children
+clear of the inset edges.
 
 ## Touch controls
 
@@ -155,3 +190,16 @@ and Apple Pencil, pens; spec 140 § 6.1), which gives 0..1. A touch event may se
   `onPause` before the window goes) or a native window that comes back at a new size. The device
   pass still covers those.
 - The thermal override does not change what the OS throttles, only what the engine sees.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+input.touch_controls
+lifecycle.get
+safe_area.get
+thermal.get
+thermal.set_override
+```

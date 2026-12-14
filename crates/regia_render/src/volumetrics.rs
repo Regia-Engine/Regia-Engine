@@ -88,6 +88,96 @@ impl FogVolume {
     }
 }
 
+/// The shape of a [`FogVolumeComponent`], in the entity's local space.
+#[derive(Reflect, Debug, Clone, Copy, PartialEq)]
+#[reflect(Default, Clone)]
+pub enum FogVolumeShape {
+    /// A box with these half extents (meters).
+    Box {
+        /// Half-size on each local axis (meters).
+        half_extents: [f32; 3],
+    },
+    /// A sphere of this radius (meters).
+    Sphere {
+        /// Radius (meters).
+        radius: f32,
+    },
+}
+
+impl Default for FogVolumeShape {
+    fn default() -> Self {
+        Self::Box {
+            half_extents: [2.0; 3],
+        }
+    }
+}
+
+/// A saved fog volume placed by an entity (scene format v16, ADR-12507): each frame the renderer
+/// adds it to the code-added [`FogVolumes`] at the entity's world transform. The box stays axis
+/// aligned (the froxel density test is axis aligned): the entity's rotation is not applied, its
+/// scale is (a sphere takes the largest axis).
+///
+/// # Example
+///
+/// ```
+/// use regia_render::{FogVolume, FogVolumeComponent, FogVolumeShape};
+/// use regia_core::math::Vec3;
+/// use regia_scene::{GlobalTransform, Transform};
+///
+/// let haze = FogVolumeComponent {
+///     shape: FogVolumeShape::Sphere { radius: 3.0 },
+///     density: 0.2,
+/// };
+/// let at = GlobalTransform::IDENTITY.mul_transform(&Transform::from_translation(Vec3::Y));
+/// assert_eq!(
+///     haze.volume(&at),
+///     FogVolume::Sphere { center: [0.0, 1.0, 0.0], radius: 3.0, density: 0.2 }
+/// );
+/// ```
+#[derive(Component, Reflect, Debug, Clone, Copy, PartialEq)]
+#[reflect(Component, Default, Clone)]
+pub struct FogVolumeComponent {
+    /// Box or sphere, in the entity's local space.
+    pub shape: FogVolumeShape,
+    /// Extinction added inside the volume (1/meters).
+    pub density: f32,
+}
+
+impl Default for FogVolumeComponent {
+    fn default() -> Self {
+        Self {
+            shape: FogVolumeShape::default(),
+            density: 0.05,
+        }
+    }
+}
+
+impl FogVolumeComponent {
+    /// The world-space [`FogVolume`] this component adds at `at`.
+    #[must_use]
+    pub fn volume(&self, at: &regia_scene::GlobalTransform) -> FogVolume {
+        let local = at.to_transform();
+        let center = local.translation.to_array();
+        let scale = local.scale.abs();
+        match self.shape {
+            FogVolumeShape::Box { half_extents } => FogVolume::Box {
+                center,
+                extents: [
+                    half_extents[0] * scale.x,
+                    half_extents[1] * scale.y,
+                    half_extents[2] * scale.z,
+                ],
+                density: self.density,
+            },
+            FogVolumeShape::Sphere { radius } => FogVolume::Sphere {
+                center,
+                radius: radius * scale.max_element(),
+                density: self.density,
+            },
+        }
+    }
+}
+
 /// Participating-media settings for the froxel grid.
 #[derive(Resource, Debug, Clone, Copy, PartialEq)]
 pub struct VolumetricFogSettings {

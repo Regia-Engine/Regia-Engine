@@ -210,6 +210,7 @@ pub mod taau_quality;
 pub mod tonemap;
 pub mod translucent;
 mod tsr;
+pub mod upload_attribution;
 pub mod upload_queue;
 pub mod upscaler;
 pub mod view_math;
@@ -217,7 +218,10 @@ pub mod visbuffer;
 pub use bindless::{BindlessCaps, BindlessTier, MaterialArenaStats};
 pub mod texture_table;
 pub use frame_stats::{COUNTED_BIND_GROUPS, FrameDrawCounts, PassDrawCounts};
-pub use frame_stats::{DRAW_RECORD_PASSES, DrawLogCounters, DrawRecord, draw_log_counters};
+pub use frame_stats::{
+    DRAW_RECORD_PASSES, DrawLogCounters, DrawRecord, DrawTargetSlot, assign_draw_identities,
+    draw_log_counters,
+};
 pub use texture_table::{MaterialSampler, MaterialSamplers, TableFallback, TableSupport, TextureTableStats};
 // Bindless step 2a (ADR-356): texture-set keys and the census.
 mod exr_out;
@@ -240,6 +244,8 @@ pub mod swapchain;
 pub mod light_source;
 pub use light_profiles::LightProfileLibrary;
 pub use lights::LightSourceSize;
+// Light layer masks (ADR-12507, scene format v16).
+pub use lights::LightLayers;
 pub use lights::{LightProfile, LightSourceLtc, RectLight, TubeLight};
 // Fog local lights (ADR-1365): candela units, importance pick, spot cones.
 pub mod fog_lights;
@@ -326,9 +332,10 @@ pub use atmosphere::{
 };
 pub use atmosphere::{
     AtmosphereLuts, AtmosphereParameters, AtmospherePreset, LutImage, SkyBody, SunPosition, TimeOfDay,
-    ambient_irradiance, ambient_irradiance_table, analytic_sky, build_atmosphere_luts,
-    build_atmosphere_luts_for, display_radiance, sample_aerial, sample_sky, sample_sky_table,
-    sun_colour_and_lux, sun_disk_radiance, sun_position, transmitted_sun, transmitted_sun_at,
+    ambient_irradiance, ambient_irradiance_table, analytic_sky, atmosphere_preview_sky,
+    build_atmosphere_luts, build_atmosphere_luts_for, display_radiance, sample_aerial, sample_sky,
+    sample_sky_table, sun_colour_and_lux, sun_disk_radiance, sun_position, transmitted_sun,
+    transmitted_sun_at,
 };
 pub use baked_gi::{
     BakedGiFrameLights, BakedGiSettings, BakedGiStatus, StaticGiSample, component_scales, sample_static_gi,
@@ -544,7 +551,7 @@ pub use morph::{
     MorphTargets, MorphTargetsError, extract_morphs, name_morph_targets,
 };
 pub use motion_blur::MotionBlur;
-pub use offscreen::{clear_to_pixels, clear_to_pixels_format};
+pub use offscreen::{clear_to_pixels, clear_to_pixels_format, clear_to_pixels_format_for_window};
 pub use oit::OitStats;
 pub use outdoor::{
     CloudViewDesc, CloudViewImage, FogShaftImages, OutdoorImage, OutdoorParams, SkyBodyTexture, SkyView,
@@ -595,14 +602,15 @@ pub use reflections::{
 };
 pub use render_out::{HudLayout, RenderOutHud, RenderOutSpec};
 pub use render_override::{
-    ExtractedRenderOverrides, RenderOverride, extract_render_overrides, resolve_render_override,
+    ExtractedRenderOverrides, RenderOverride, UnlitFog, extract_render_overrides, resolve_render_override,
 };
 pub use render_thread::{
     RenderThreadError, RenderThreadHost, RenderThreadSettings, RenderThreadStats, with_render_thread,
 };
 pub use resource_inspector::{
-    DumpFormat, DumpedImage, InspectError, ResourceInfo, ResourceKind, Texels, debug_readback, dump_resource,
-    list_resources, read_texels, resource_usage, set_debug_readback, usage_names,
+    BufferInfo, DumpFormat, DumpedImage, InspectError, ResourceInfo, ResourceKind, Texels,
+    buffer_labels_dropped, buffer_usage_names, debug_readback, dump_resource, list_buffers, list_resources,
+    read_texels, resource_usage, set_debug_readback, track_buffer, usage_names,
 };
 pub use runtime::{
     CpuMaterial, CpuMesh, Environment, ExtractedCamera, ExtractedFrame, ExtractedMesh, ExtractedTarget,
@@ -699,6 +707,7 @@ pub use texture_stream::{StreamReport, TextureStreaming};
 pub use thin_film::{ThinFilmFactors, ThinFilmStats, pack_thin_film_map};
 pub use tonemap::{display_look, inverse_tonemap_agx, tonemap_agx};
 pub use translucent::{LayerCamera, TranslucentLayer};
+pub use upload_attribution::link_mesh_upload;
 // ADR-10495: the frame light shadows a translucent layer may receive.
 pub use translucent::LayerLightShadows;
 pub use tsr::TsrSettings;
@@ -710,9 +719,10 @@ pub use visbuffer::{
     VisibilityDefault, VisibilityDefaultState, VisibilityPath, VisibilitySelect,
 };
 pub use volumetrics::{
-    FOG_LAYER_RANGE_M, FogCone, FogLight, FogVolume, FogVolumes, SunScattering, VolumetricFogSettings,
-    blend_history, extinction_at, fog_layer_optical_depth, fog_light_falloff, froxel_depth, froxel_slice_uvw,
-    henyey_greenstein, inscatter_per_metre, integrate_segment, reproject_froxel,
+    FOG_LAYER_RANGE_M, FogCone, FogLight, FogVolume, FogVolumeComponent, FogVolumeShape, FogVolumes,
+    SunScattering, VolumetricFogSettings, blend_history, extinction_at, fog_layer_optical_depth,
+    fog_light_falloff, froxel_depth, froxel_slice_uvw, henyey_greenstein, inscatter_per_metre,
+    integrate_segment, reproject_froxel,
 };
 // The frame's pass extension point (ADR-1552).
 pub use frame::FrameGraphBuffer;
@@ -970,6 +980,7 @@ impl Plugin for RenderPlugin {
                 glass::apply_glass_damage,
                 runtime::extract_glass,
                 mesh_occluders::extract_mesh_occluders,
+                capsule_occlusion::extract_character_capsules,
                 render_override::extract_render_overrides,
                 scalar_overlay::extract_scalar_overlays,
                 mask_decals::extract_mask_decals,
@@ -1051,6 +1062,8 @@ impl Plugin for RenderPlugin {
                     // Before the texture views: a new prepare holds them too (ADR-8122).
                     scene_ready::take_scene_prepare,
                     runtime::render_texture_views,
+                    // Off until an agent starts it (ADR-12512).
+                    headless_draw::draw_headless_views,
                     scene_ready::advance_headless_scene_ready,
                     scene_ready::publish_scene_ready,
                 )
@@ -1286,8 +1299,32 @@ pub mod shader_runtime_checks;
 /// workarounds) keep their own `cfg`.
 pub const MOBILE_OS: bool = cfg!(any(target_os = "android", target_os = "ios"));
 
+// A headless app's window views drawn every frame, pipelined, for GPU timing (ADR-12512).
+pub mod headless_draw;
 // A game's own app benchmarked without a window in one call (ADR-10923, R38).
 pub mod offscreen_bench;
+
+/// Capsule occlusion of the indirect light by characters (ADR-11270).
+pub mod capsule_occlusion;
+// Foliage dynamics: the `.plantdyn.ron` source, the cooked `.plantdyn.bin` modal model, presets and
+// the pose reconstruction (spec 141 § 3, § 11.2, ADR-10974).
+// The GPU camera wind volumes live in its `wind_volume` submodule (spec 141 § 5.2, ADR-10975).
+pub mod foliage_dynamics;
+pub use capsule_occlusion::{
+    CapsuleGizmos, CapsuleOcclusionReport, CapsuleOcclusionSettings, MAX_OCCLUSION_CAPSULES,
+    MAX_OCCLUSION_CHARACTERS, extract_character_capsules,
+};
+
+// Browser game rendering contract (spec 141 § 3, ADR-11410); documented in `web_game/mod.rs`.
+pub mod web_game;
+// Stochastic PCSS, shadow filter mode 5 (ADR-10976, book/agents/stochastic-soft-shadows.md).
+pub use profile::StochasticShadows;
+
+pub mod oit_moments;
+pub use oit_moments::OitMode;
+
+// Sun shadow diagnostics: texels per pixel, seams, leaks, acne and hint codes (ADR-10977).
+pub mod shadow_diagnostics;
 
 mod light_style;
 
@@ -1295,3 +1332,20 @@ pub use light_style::{PointLightFalloff, SpotLightLobes};
 
 pub mod compile_budget;
 pub use compile_budget::{CompileBudget, CompileBudgetStats};
+
+/// Sparse brick density/emission fields and ray marching (ADR-11222).
+pub mod sparse_volumes;
+
+/// Live-menu material and mesh admission before frame prepare (ADR-11293).
+pub mod menu_upload;
+
+/// Browser clear-surface bring-up (ADR-11302); scene rendering remains separate.
+#[cfg(target_arch = "wasm32")]
+pub mod web;
+
+// Per-instance vertex paint on placed meshes (WLD-05, book/agents/mesh-paint.md).
+pub mod mesh_paint;
+pub use mesh_paint::{MeshPaint, MeshPaintPart};
+
+// Frame debugger single-draw replay (ADR-12474).
+mod draw_replay;

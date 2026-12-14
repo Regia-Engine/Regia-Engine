@@ -86,10 +86,23 @@ mod ruleset;
 mod locomotion;
 // The match-save container (`.matchsave` v1, ADR-10372).
 mod match_save;
+// Foliage dynamics: `.plantdyn.ron` and `.plantdyn.bin` v1 (spec 141 § 11.2, ADR-10974).
+mod plantdyn;
 // Hostile request sequences against the lobby hub's request policy (ADR-11065).
 mod net_hub_policy;
 // Stalled clients and address allocation budgets (ADR-11098).
 mod net_hub_security;
+// The project's foliage dynamics settings: `config/foliage.ron` v1 (spec 141 § 11.2, ADR-10994).
+mod foliage_config;
+// The convex collision model codec: `RGCOLM01` v1 (`regia_phys_core::geom`, ADR-14206).
+mod collision_model;
+// The solver-world snapshot codec: `phyworld` v4 (`regia_phys_core::world_snapshot`, ADR-14304).
+mod world_snapshot;
+// Offline fracture pieces codec: `RGFRAC01` v1 (`regia_phys_core::debris`, ADR-14320).
+mod fracture_pieces;
+// The versioned state container: `RGSC` v1 (`regia_phys_core::container`, ADR-14330).
+mod ragdoll_v2;
+mod state_container;
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
@@ -204,8 +217,15 @@ pub fn targets() -> &'static [FuzzTarget] {
         all.extend(ruleset::targets());
         all.extend(locomotion::targets());
         all.extend(match_save::targets());
+        all.extend(plantdyn::targets());
         all.extend(net_hub_policy::targets());
         all.extend(net_hub_security::targets());
+        all.extend(foliage_config::targets());
+        all.extend(collision_model::targets());
+        all.extend(world_snapshot::targets());
+        all.extend(fracture_pieces::targets());
+        all.extend(state_container::targets());
+        all.extend(ragdoll_v2::targets());
         all
     })
 }

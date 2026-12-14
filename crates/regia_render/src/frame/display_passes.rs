@@ -26,6 +26,8 @@ pub(super) struct LayerInputs<'a> {
     pub(super) viewport: [f32; 4],
     /// Colour sample count.
     pub(super) samples: u32,
+    /// Frame GPU timestamp handle, when GPU timing is enabled (ADR-11579).
+    pub(super) timer: &'a Option<(super::timing::FrameStamps, f32)>,
 }
 
 /// What the translucent layers' simulate step reads.
@@ -73,6 +75,8 @@ pub(super) struct HdrLayerInputs<'a> {
     pub(super) keep_source: bool,
     /// The scene draws double-sided (the decal receiver's cull mode).
     pub(super) double_sided: bool,
+    /// Frame GPU timestamp handle, when GPU timing is enabled (ADR-11579).
+    pub(super) timer: &'a Option<(super::timing::FrameStamps, f32)>,
 }
 
 /// What the overlays (scalar heatmaps, gizmos) read.
@@ -107,6 +111,7 @@ impl FrameRenderer {
             view_proj,
             viewport,
             samples,
+            timer,
         } = *inputs;
         let _span = tracing::info_span!("translucent_layers").entered();
         let rw = target.width.max(1);
@@ -143,40 +148,138 @@ impl FrameRenderer {
                 layer.note_colour_format(target.format);
             }
         }
-        let _crumb = crate::breadcrumbs::frame_pass("translucent_layers");
-        let mut pass = encoder.segmented_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("translucent layers"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: target.view,
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Load,
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                view: layer_depth,
-                depth_ops: None,
-                stencil_ops: None,
-            }),
-            timestamp_writes: None,
-            occlusion_query_set: None,
-            multiview_mask: None,
-        });
-        for layer in &self.translucent {
-            if hdr_particles {
-                if !layer.participates_in_hdr() {
-                    layer.draw(&mut pass, target.format);
+        let has_water = self
+            .translucent
+            .iter()
+            .any(|layer| (!hdr_particles || !layer.participates_in_hdr()) && layer.is_water_pass());
+        if !has_water {
+            let _crumb = crate::breadcrumbs::frame_pass("translucent_layers");
+            let mut pass = encoder.segmented_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("translucent layers"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: target.view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: layer_depth,
+                    depth_ops: None,
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            for layer in &self.translucent {
+                if hdr_particles {
+                    if !layer.participates_in_hdr() {
+                        layer.draw(&mut pass, target.format);
+                    }
+                    continue;
                 }
-                continue;
+                {
+                    let _span = tracing::info_span!("decal_pass").entered();
+                    let _crumb = crate::breadcrumbs::frame_pass("decal_pass");
+                    layer.draw_decals(&mut pass, target.format);
+                }
+                layer.draw(&mut pass, target.format);
             }
-            {
-                let _span = tracing::info_span!("decal_pass").entered();
-                let _crumb = crate::breadcrumbs::frame_pass("decal_pass");
-                layer.draw_decals(&mut pass, target.format);
+        } else {
+            // Split water into its own GPU-timed render pass while preserving layer order (ADR-11579).
+            let mut water_stamped = false;
+            let mut i = 0usize;
+            while i < self.translucent.len() {
+                if hdr_particles && self.translucent[i].participates_in_hdr() {
+                    i += 1;
+                    continue;
+                }
+                let is_water = self.translucent[i].is_water_pass();
+                let start = i;
+                while i < self.translucent.len()
+                    && !(hdr_particles && self.translucent[i].participates_in_hdr())
+                    && self.translucent[i].is_water_pass() == is_water
+                {
+                    i += 1;
+                }
+                let slice = &self.translucent[start..i];
+                if is_water {
+                    let _span = tracing::info_span!("water_pass").entered();
+                    let _crumb = crate::breadcrumbs::frame_pass("water");
+                    let stamp_now = !water_stamped;
+                    water_stamped = true;
+                    if stamp_now && let Some((set, _)) = timer.as_ref() {
+                        set.write(encoder, super::timing::WATER_LDR_QUERY_BASE);
+                    }
+                    {
+                        let mut pass = encoder.segmented_render_pass(&wgpu::RenderPassDescriptor {
+                            label: Some("water"),
+                            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                view: target.view,
+                                depth_slice: None,
+                                resolve_target: None,
+                                ops: wgpu::Operations {
+                                    load: wgpu::LoadOp::Load,
+                                    store: wgpu::StoreOp::Store,
+                                },
+                            })],
+                            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                                view: layer_depth,
+                                depth_ops: None,
+                                stencil_ops: None,
+                            }),
+                            timestamp_writes: None,
+                            occlusion_query_set: None,
+                            multiview_mask: None,
+                        });
+                        // A water layer's decals draw before it, as in the unsplit pass.
+                        for layer in slice {
+                            if !hdr_particles {
+                                let _span = tracing::info_span!("decal_pass").entered();
+                                let _crumb = crate::breadcrumbs::frame_pass("decal_pass");
+                                layer.draw_decals(&mut pass, target.format);
+                            }
+                            layer.draw(&mut pass, target.format);
+                        }
+                    }
+                    if stamp_now && let Some((set, _)) = timer.as_ref() {
+                        set.write(encoder, super::timing::WATER_LDR_QUERY_BASE + 1);
+                    }
+                } else {
+                    let _crumb = crate::breadcrumbs::frame_pass("translucent_layers");
+                    let mut pass = encoder.segmented_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("translucent layers"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: target.view,
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Load,
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                            view: layer_depth,
+                            depth_ops: None,
+                            stencil_ops: None,
+                        }),
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                        multiview_mask: None,
+                    });
+                    for layer in slice {
+                        if !hdr_particles {
+                            let _span = tracing::info_span!("decal_pass").entered();
+                            let _crumb = crate::breadcrumbs::frame_pass("decal_pass");
+                            layer.draw_decals(&mut pass, target.format);
+                        }
+                        layer.draw(&mut pass, target.format);
+                    }
+                }
             }
-            layer.draw(&mut pass, target.format);
         }
         Ok(())
     }
@@ -309,8 +412,10 @@ impl FrameRenderer {
         for layer in &self.translucent {
             layer.simulate(&layer_depth, &layer_camera, encoder);
         }
-        // The receiver's scene-depth group exists from the first frame on, not from the
-        // first decal spawned after warm-up.
+        // The receiver shares pipelines across every view on the device (ADR-13683), and its
+        // scene-depth group exists from the first frame on, not from the first decal spawned after
+        // warm-up.
+        self.decal_receiver.share_pipelines(device.shared_pipelines());
         let _ = self.decal_receiver.scene_depth_group(d, &layer_depth);
         Ok(layer_depth)
     }
@@ -333,6 +438,7 @@ impl FrameRenderer {
             samples,
             keep_source,
             double_sided,
+            timer,
         } = *inputs;
         let _span = tracing::info_span!("translucent_hdr").entered();
         let _crumb = crate::breadcrumbs::frame_pass("translucent_hdr");
@@ -414,11 +520,57 @@ impl FrameRenderer {
         {
             encoder.copy_texture_to_texture(after_decals.as_image_copy(), dst.as_image_copy(), extent);
         }
-        {
+        let has_water = self
+            .translucent
+            .iter()
+            .any(|layer| layer.participates_in_hdr() && layer.is_water_pass());
+        if !has_water {
             let mut pass = begin_load_pass(encoder, "translucent hdr", &draw_target, layer_depth);
             for layer in &self.translucent {
                 if layer.participates_in_hdr() {
                     layer.draw_hdr(&mut pass, color_format);
+                }
+            }
+        } else {
+            // Split water into its own GPU-timed render pass while preserving layer order (ADR-11579).
+            let mut water_stamped = false;
+            let mut i = 0usize;
+            while i < self.translucent.len() {
+                if !self.translucent[i].participates_in_hdr() {
+                    i += 1;
+                    continue;
+                }
+                let is_water = self.translucent[i].is_water_pass();
+                let start = i;
+                while i < self.translucent.len()
+                    && self.translucent[i].participates_in_hdr()
+                    && self.translucent[i].is_water_pass() == is_water
+                {
+                    i += 1;
+                }
+                let slice = &self.translucent[start..i];
+                if is_water {
+                    let _span = tracing::info_span!("water_pass").entered();
+                    let _crumb = crate::breadcrumbs::frame_pass("water");
+                    let stamp_now = !water_stamped;
+                    water_stamped = true;
+                    if stamp_now && let Some((set, _)) = timer.as_ref() {
+                        set.write(encoder, super::timing::WATER_HDR_QUERY_BASE);
+                    }
+                    {
+                        let mut pass = begin_load_pass(encoder, "water", &draw_target, layer_depth);
+                        for layer in slice {
+                            layer.draw_hdr(&mut pass, color_format);
+                        }
+                    }
+                    if stamp_now && let Some((set, _)) = timer.as_ref() {
+                        set.write(encoder, super::timing::WATER_HDR_QUERY_BASE + 1);
+                    }
+                } else {
+                    let mut pass = begin_load_pass(encoder, "translucent hdr", &draw_target, layer_depth);
+                    for layer in slice {
+                        layer.draw_hdr(&mut pass, color_format);
+                    }
                 }
             }
         }

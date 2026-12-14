@@ -18,9 +18,9 @@ const BOX_RULE: &str = "(fracture: Some((chunks: 12, seed: 5, support_box: Some(
                         1.0))), sites: Some(impact(at: (0.5, 0.0, 0.0), bias: 2.0)))))";
 
 #[test]
-fn the_meta_format_is_v3_with_v1_and_v2_migrators() {
-    assert_eq!(META_FORMAT_VERSION, 3);
-    assert_eq!(meta_migration_sources(), vec![1, 2]);
+fn the_meta_format_is_v4_with_v1_v2_and_v3_migrators() {
+    assert_eq!(META_FORMAT_VERSION, 4);
+    assert_eq!(meta_migration_sources(), vec![1, 2, 3]);
     // One v2 -> v3 step for two changes (ADR-10705): ADR-10405's bias and clustering keys and the
     // fracture box rule and site choice; the step drops only the latter from a v2 file.
     assert_eq!(
@@ -38,7 +38,7 @@ fn the_meta_format_is_v3_with_v1_and_v2_migrators() {
 #[test]
 fn a_v3_meta_with_a_box_support_rule_round_trips() {
     let meta = MetaSidecar::from_ron(meta_text(3, BOX_RULE).as_bytes()).expect("a v3 meta loads");
-    assert_eq!(meta.format_version, 3);
+    assert_eq!(meta.format_version, 4);
     assert_eq!(
         meta.settings.as_deref(),
         Some(BOX_RULE),
@@ -53,21 +53,21 @@ fn a_v3_meta_with_a_box_support_rule_round_trips() {
 /// Acceptance: an old `.meta` upgrades. A v2 file without the keys moves only its version; a v2
 /// file that named them (a v2 importer ignored both) loads without them, every other field kept.
 #[test]
-fn a_v2_meta_upgrades_to_v3() {
+fn a_v2_meta_upgrades_to_v4() {
     let plain = "(fracture: Some((chunks: 8, support_below_y: Some(-0.2))), meshlets: true)";
     let meta = MetaSidecar::from_ron(meta_text(2, plain).as_bytes()).expect("a v2 meta loads");
-    assert_eq!(meta.format_version, 3);
+    assert_eq!(meta.format_version, 4);
     assert_eq!(meta.settings.as_deref(), Some(plain));
 
     let meta = MetaSidecar::from_ron(meta_text(2, BOX_RULE).as_bytes()).expect("a v2 meta loads");
-    assert_eq!(meta.format_version, 3);
+    assert_eq!(meta.format_version, 4);
     assert_eq!(
         meta.settings.as_deref(),
         Some("(fracture: Some((chunks: 12, seed: 5)))"),
         "a v2 importer cooked without the keys, so the upgrade drops them"
     );
-    // A v1 file walks both steps.
+    // A v1 file walks every step.
     let meta = MetaSidecar::from_ron(meta_text(1, plain).as_bytes()).expect("a v1 meta loads");
-    assert_eq!(meta.format_version, 3);
+    assert_eq!(meta.format_version, 4);
     assert_eq!(meta.settings.as_deref(), Some(plain));
 }

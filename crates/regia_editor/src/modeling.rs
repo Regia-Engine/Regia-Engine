@@ -86,6 +86,12 @@ pub mod codes {
     pub const LIMIT_REACHED: &str = "model_limit_reached";
     /// A document failed to read or parse (`.model.ron`).
     pub const READ_FAILED: &str = "model_read_failed";
+    /// A `from_asset` seed has skinning or morph targets (spec 127 § 5.9).
+    pub const SKINNED_REFUSED: &str = "model_skinned_refused";
+    /// An export target already exists (spec 127 § 10).
+    pub const EXISTING_FILE: &str = "model_existing_file";
+    /// An export job is already running (spec 127 § 11).
+    pub const JOB_BUSY: &str = "model_job_busy";
 }
 
 /// Why a modeling action was refused. `code` is one of [`codes`].
@@ -139,6 +145,7 @@ impl From<ModelingDocumentError> for ModelingError {
         let code = match err.code() {
             "model_invalid_input" => codes::INVALID_INPUT,
             "model_limit_reached" => codes::LIMIT_REACHED,
+            "model_skinned_refused" => codes::SKINNED_REFUSED,
             _ => codes::READ_FAILED,
         };
         Self::new(code, err.to_string())
@@ -340,6 +347,25 @@ impl ModelingDocument {
         Self::from_file(seed_primitive(shape, size)?)
     }
 
+    /// The session-local id of this open document: undo entries and export jobs name it, and it
+    /// changes every time a document is opened.
+    #[must_use]
+    pub fn identity(&self) -> u64 {
+        self.identity
+    }
+
+    /// The project-relative path the document was last exported to (saved with it).
+    #[must_use]
+    pub fn export_path(&self) -> Option<&str> {
+        self.file.export.as_deref()
+    }
+
+    /// Records the path an export wrote. Exporting is not a mesh edit: no revision, undo entry
+    /// or dirty change.
+    pub(crate) fn record_export(&mut self, path: String) {
+        self.file.export = Some(path);
+    }
+
     /// The current mesh.
     #[must_use]
     pub fn mesh(&self) -> &EditMesh {
@@ -422,6 +448,22 @@ pub fn open_document(world: &mut World, mut document: ModelingDocument) {
     mode.preview = None;
 }
 
+/// Closes the open modeling document: a running drag is cancelled and the document is removed.
+/// Closing is not an edit: it adds no undo entry, and the closed document's entries stop
+/// applying (they name its identity).
+pub fn close_document(world: &mut World) {
+    cancel_drag(world);
+    world.remove_resource::<ModelingDocument>();
+    if let Some(mut mode) = world.get_resource_mut::<ModelingMode>() {
+        mode.hover = None;
+        mode.last_pointer = None;
+        mode.press = None;
+        mode.press_pane = None;
+        mode.preview = None;
+        mode.last_error = None;
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Undo
 
@@ -499,7 +541,7 @@ impl EditorCommand for ModelEdit {
 }
 
 /// Records an applied edit: sets the document and pushes one sealed undo entry.
-fn commit(world: &mut World, label: String, after: EditMesh, selection_after: ModelSelection) {
+pub(crate) fn commit(world: &mut World, label: String, after: EditMesh, selection_after: ModelSelection) {
     let Some(mut doc) = world.get_resource_mut::<ModelingDocument>() else {
         return;
     };
@@ -2152,6 +2194,12 @@ fn toolbar(ui: &egui::Ui, world: &mut World, rect: egui::Rect, frame: u64) {
     };
     let mut actions: Vec<ModelKey> = Vec::new();
     let mut settings = mode.settings;
+    let mut form = world
+        .get_resource_or_insert_with(crate::modeling_export::ModelExportForm::default)
+        .clone();
+    let linked = crate::modeling_export::linked_entity(world).is_some();
+    let exporting = crate::modeling_export::is_exporting(world);
+    let mut export_clicked = false;
     egui::Area::new(egui::Id::new((
         "regia_modeling_toolbar",
         rect.min.x as i32,
@@ -2242,6 +2290,16 @@ fn toolbar(ui: &egui::Ui, world: &mut World, rect: egui::Rect, frame: u64) {
                     actions.push(ModelKey::Apply);
                 }
             });
+            export_clicked = export_row(ui, &mut form, linked, exporting);
+            match &form.message {
+                Some(Ok(job)) => {
+                    ui.label(tr!("ed-modeling-export-started", "Export started ({ $job })", job = job.as_str()));
+                }
+                Some(Err(message)) => {
+                    ui.colored_label(tokens.accents.error_text, message.as_str());
+                }
+                None => {}
+            }
             let axis = mode.axis.map_or("view", |a| match a {
                 GizmoAxis::X => "X",
                 GizmoAxis::Y => "Y",
@@ -2263,8 +2321,9 @@ fn toolbar(ui: &egui::Ui, world: &mut World, rect: egui::Rect, frame: u64) {
     });
     mode.settings = settings;
     world.resource_mut::<ModelingMode>().settings = mode.settings;
+    *world.resource_mut::<crate::modeling_export::ModelExportForm>() = form;
     // Clicks act once per egui frame (the UI pass may run twice).
-    if !actions.is_empty() {
+    if !actions.is_empty() || export_clicked {
         let first = {
             let mut m = world.resource_mut::<ModelingMode>();
             m.action_frame.replace(frame) != Some(frame)
@@ -2273,8 +2332,51 @@ fn toolbar(ui: &egui::Ui, world: &mut World, rect: egui::Rect, frame: u64) {
             for a in actions {
                 handle_key(world, a);
             }
+            if export_clicked {
+                // The refusal is recorded on the form and shown under the row.
+                let _ = crate::modeling_export::export_from_form(world);
+            }
         }
     }
+}
+
+/// The tool strip's export row (`editor.model_export`'s parameters, keyboard-reachable in Tab
+/// order): the output path, the Collider and Replace linked mesh toggles, and Export. Replace is
+/// enabled only with a linked entity, Export only while no export runs. Returns whether Export
+/// was clicked.
+fn export_row(
+    ui: &mut egui::Ui,
+    form: &mut crate::modeling_export::ModelExportForm,
+    linked: bool,
+    exporting: bool,
+) -> bool {
+    if !linked {
+        form.replace_entity = false;
+    }
+    ui.horizontal(|ui| {
+        let label = ui.label(tr!("ed-modeling-export-path", "Export to"));
+        ui.add(
+            egui::TextEdit::singleline(&mut form.out)
+                .hint_text(tr!("ed-modeling-export-path-hint", "assets/models/<new>.glb")),
+        )
+        .labelled_by(label.id);
+        ui.checkbox(&mut form.collider, tr!("ed-modeling-export-collider", "Collider"));
+        ui.add_enabled(
+            linked,
+            egui::Checkbox::new(
+                &mut form.replace_entity,
+                tr!("ed-modeling-export-replace", "Replace linked mesh"),
+            ),
+        )
+        .on_disabled_hover_text(tr!(
+            "ed-modeling-export-replace-none",
+            "Open the document from an entity to replace its mesh"
+        ));
+        ui.add_enabled(!exporting, egui::Button::new(tr!("ed-modeling-export", "Export")))
+            .on_disabled_hover_text(tr!("ed-modeling-export-busy", "An export is running"))
+            .clicked()
+    })
+    .inner
 }
 
 /// Paints the document's wireframe and the selection over a perspective pane in theme tokens:

@@ -40,11 +40,15 @@ use super::selfcol::{SELF_PAIRS_PER_PARTICLE, SelfCollider, cell_hash};
 use super::{ClothParticle, EPSILON};
 
 #[cfg(test)]
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::cell::Cell;
 
-/// Triangles whose grown box passed the particle test. `cargo test --lib` only.
+// Triangles whose grown box passed the particle test. `cargo test --lib` only. Thread-local so
+// that libtest's parallel test threads do not share one counter (the three `broad_phase` tests
+// would otherwise race on it and inflate `long_link_does_not_gather_every_triangle`).
 #[cfg(test)]
-static VT_CANDIDATES: AtomicUsize = AtomicUsize::new(0);
+thread_local! {
+    static VT_CANDIDATES: Cell<usize> = const { Cell::new(0) };
+}
 
 /// Candidates are kept when closer than this factor times the contact distance at the substep
 /// start, so pairs that approach during the substep's iterations are still seen.
@@ -340,7 +344,7 @@ impl VertexTriangleCollider {
             self.candidates.sort_unstable();
             self.candidates.dedup();
             #[cfg(test)]
-            VT_CANDIDATES.fetch_add(self.candidates.len(), Ordering::Relaxed);
+            VT_CANDIDATES.with(|c| c.set(c.get() + self.candidates.len()));
             let li = layer_of(input.layers, i);
             let wi = input.particles[i].inv_mass;
             for k in 0..self.candidates.len() {
@@ -814,9 +818,9 @@ mod tests {
             layer_gap: 0.0,
         };
         let mut col = VertexTriangleCollider::default();
-        VT_CANDIDATES.store(0, Ordering::Relaxed);
+        VT_CANDIDATES.with(|c| c.set(0));
         col.broad_phase(&input, &exclusions);
-        let visits = VT_CANDIDATES.load(Ordering::Relaxed);
+        let visits = VT_CANDIDATES.with(|c| c.get());
         assert!(
             (1..96).contains(&visits),
             "vertex-triangle candidates {visits} (16 particles x 8 triangles is 128)"

@@ -462,12 +462,21 @@ pub(crate) mod spnav {
         }
     }
 
+    /// Maps each spec-frame axis `[x, y, z, rx, ry, rz]` from `(spacenavd_axis_index, sign)`
+    /// (+z away, left-handed rotations -> spec § 2.1 right-handed frame).
+    pub(crate) const DAEMON_AXIS_MAP: [(usize, i32); 6] = [(0, 1), (1, 1), (2, -1), (3, 1), (4, -1), (5, 1)];
+
     /// spacenavd's frame (+z away, left-handed rotations) to the spec frame (§ 2.1).
     pub(crate) fn to_spec(motion: [i32; 6]) -> ([i32; 3], [i32; 3]) {
-        let [x, y, z, rx, ry, rz] = motion;
-        // Left-handed about +x tips the top away (spec +rx); about +y turns clockwise seen from
-        // above (spec −ry); about +z (into the screen) rolls counter-clockwise as seen (spec +rz).
-        ([x, y, z.saturating_neg()], [rx, ry.saturating_neg(), rz])
+        let mut output = [0i32; 6];
+        for (out, &(src, sign)) in output.iter_mut().zip(&DAEMON_AXIS_MAP) {
+            let raw = motion[src];
+            *out = if sign < 0 { raw.saturating_neg() } else { raw };
+        }
+        (
+            [output[0], output[1], output[2]],
+            [output[3], output[4], output[5]],
+        )
     }
 
     /// Applies one event to a running state; true when it changed.
@@ -597,6 +606,24 @@ pub(crate) mod spnav {
         fn to_spec_survives_i32_min() {
             let (t, r) = to_spec([0, 0, i32::MIN, 0, i32::MIN, 0]);
             assert_eq!((t[2], r[1]), (i32::MAX, i32::MAX));
+        }
+
+        #[test]
+        fn daemon_sign_table_pins_each_axis_and_saturates() {
+            assert_eq!(
+                DAEMON_AXIS_MAP,
+                [(0, 1), (1, 1), (2, -1), (3, 1), (4, -1), (5, 1)]
+            );
+            for (output, &(input, sign)) in DAEMON_AXIS_MAP.iter().enumerate() {
+                for raw in [350, -350, i32::MIN, i32::MAX] {
+                    let mut motion = [0; 6];
+                    motion[input] = raw;
+                    let (t, r) = to_spec(motion);
+                    let mut expected = [0; 6];
+                    expected[output] = if sign < 0 { raw.saturating_neg() } else { raw };
+                    assert_eq!([t[0], t[1], t[2], r[0], r[1], r[2]], expected);
+                }
+            }
         }
 
         fn event(words: [i32; 8]) -> [u8; EVENT_BYTES] {

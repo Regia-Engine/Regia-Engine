@@ -65,3 +65,13 @@ Look round 2 found the showcase ground about 4× darker than the sky (ADR-1447).
 albedo 0.196, cascade shadow 1, N·L 0.35 (sin 20.5°), cavity, macro AO, ORM AO and SSAO all 0.99–1.0, probe coverage 1,
 and sky light 0.20 of the sun. Every terrain term was as designed. The cause was upstream: the atmosphere's sun was
 0.81× its own sky table value (fixed in ADR-1447), plus a bright horizon band in the sky model.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+terrain.get_debug_view
+terrain.set_debug_view {"view": "sun_split"}
+```

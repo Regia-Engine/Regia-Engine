@@ -14,14 +14,16 @@
 
 /// The backends Regia Engine opens on `os` (spelled as [`std::env::consts::OS`]): Vulkan and DX12 on
 /// Windows (Vulkan is preferred, [`default_pick_rank`]), Metal on macOS and iOS, Vulkan everywhere else
-/// (Linux, Android). GL is never opened (`specs/13` § 2: no GL fallback; its EGL probe also
-/// enumerates every DRM device at instance creation, which hangs on a dead GPU).
+/// (Linux, Android). The explicit `"web"` target opens browser WebGPU plus WebGL2 (ADR-11302).
+/// Native targets never open GL (`specs/13` § 2: its EGL probe also enumerates every DRM
+/// device at instance creation, which hangs on a dead GPU).
 #[must_use]
 pub fn instance_backends_for_os(os: &str) -> wgpu::Backends {
     match os {
         "windows" => wgpu::Backends::DX12 | wgpu::Backends::VULKAN,
         // iOS too (spec 140 § 8.3, ADR-10443): Metal is the only GPU API there.
         "macos" | "ios" => wgpu::Backends::METAL,
+        "web" => wgpu::Backends::BROWSER_WEBGPU | wgpu::Backends::GL,
         _ => wgpu::Backends::VULKAN,
     }
 }
@@ -176,9 +178,22 @@ mod tests {
         }
         // The host's own answer is what `instance_backends` opens.
         assert_eq!(
-            instance_backends_for_os(std::env::consts::OS),
+            instance_backends_for_os(if cfg!(target_arch = "wasm32") {
+                "web"
+            } else {
+                std::env::consts::OS
+            }),
             crate::instance_backends()
         );
+    }
+
+    #[test]
+    fn browser_backends_exclude_native_drivers_and_native_adapter_ranking() {
+        let web = instance_backends_for_os("web");
+        assert_eq!(web, wgpu::Backends::BROWSER_WEBGPU | wgpu::Backends::GL);
+        assert!(!web.intersects(wgpu::Backends::VULKAN | wgpu::Backends::DX12 | wgpu::Backends::METAL));
+        assert!(!needs_own_default_pick(web));
+        assert!(!uses_pipeline_cache(wgpu::Backend::BrowserWebGpu));
     }
 
     #[test]

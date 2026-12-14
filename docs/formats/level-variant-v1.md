@@ -1,4 +1,4 @@
-# `.levelvariant.ron`, level variant, format version 1
+# `.levelvariant.ron`, level variant, format version 2
 
 A level variant: a base level (or another variant) and only the differences that turn it into the
 variant (`regia_scene::level_variant::LevelVariantFile`, registry name `level-variant`, `.meta` kind
@@ -6,7 +6,7 @@ variant (`regia_scene::level_variant::LevelVariantFile`, registry name `level-va
 
 ```ron
 LevelVariant(
-    format_version: 1,
+    format_version: 2,
     base: "asset:3f7a1c2e-8b64-4a35-9d20-6f1e2b3c4d5b",
     overrides: [(target: "9b2e6f0a-1e42-4c11-8d5a-3c2f7e10d0ab", component: "regia_scene::transform::Transform", path: ".translation", value: (5.0, 0.0, 0.0))],
     added_components: [(target: "9b2e6f0a-1e42-4c11-8d5a-3c2f7e10d0ab", component: "game::Flicker", value: (rate: 2.5))],
@@ -21,9 +21,9 @@ LevelVariant(
 
 | Field | Type | Default | Notes |
 |---|---|---|---|
-| `format_version` | `u32` | `1` | A file without it is version 0 and loads as 1; a newer one is refused (`newer_version`). |
+| `format_version` | `u32` | `2` | A file without it is version 0; versions 0 and 1 load as 2 (v2 added the override `via`, ADR-12507); a newer one is refused (`newer_version`). |
 | `base` | asset ref | required | The base level (`.level.ron` or `.level.d`) or variant, by the id in its `.meta`. |
-| `overrides` | list of `(target, component, path, value)` | `[]` | Field overrides on base entities, the prefab instance override record. `path` is a field path (`.translation`, `.a.b`, `.0`, `[2]`); `""` replaces the whole component. |
+| `overrides` | list of `(target, component, path, value, via)` | `[]` | Field overrides on base entities, the prefab instance override record. `path` is a field path (`.translation`, `.a.b`, `.0`, `[2]`); `""` replaces the whole component. `via` (optional, left out when empty) is the scene format's nested-copy path; a level entity's guid is unique in the level, so resolving a level variant keeps `via` on save and does not use it. |
 | `added_components` | list of `(target, component, value)` | `[]` | Components the variant adds to base entities. |
 | `removed_components` | list of `(target, component)` | `[]` | Components the variant takes off base entities. |
 | `record_edits` | list of `(target, field, value)` | `[]` | A base entity's `name`, `parent` or `prefab_instance` set to the RON `value` (an `Option`). |
@@ -47,5 +47,7 @@ own name: the resolved level as a `SceneFile(…)` document, staged like any lev
 loader reads a `.levelvariant.ron` that starts with `SceneFile` as the level it holds.
 
 **Versioning** (`docs/specs/12-assets.md` § 4a): a new format of v0.6.0; the serde shape is hashed by
-`cargo xtask check-formats` (entry `level-variant`); `level_variant_migration_sources()` is `[0]`.
-`regia upgrade-project` re-saves a version-0 file at version 1. Fuzz target: `level-variant`.
+`cargo xtask check-formats` (entry `level-variant`); `level_variant_migration_sources()` is `[0, 1]`
+(v2, ADR-12507: the override record gained `via`, which reads as empty when left out).
+`regia upgrade-project` re-saves a version-0 or version-1 file at version 2. Fuzz target:
+`level-variant`.

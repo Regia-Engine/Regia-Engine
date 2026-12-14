@@ -493,8 +493,9 @@ pub(super) fn track_slope(
 
 // ---- occlusion ----
 
-/// A physics world mirroring the edit world's colliders, for the occlusion rays.
-struct OcclusionMirror {
+/// A physics world mirroring the edit world's colliders, for the occlusion rays (the sequence
+/// preview's and the viewport's level audio, `crate::viewport_audio`).
+pub(crate) struct OcclusionMirror {
     physics: regia_physics::PhysicsWorld,
     layers: Option<regia_physics::PhysicsLayers>,
     /// The colliders it was built from (entity, collider, scale/rotation/translation).
@@ -553,11 +554,12 @@ fn edit_colliders(world: &mut World) -> Vec<(Entity, regia_physics::Collider, [f
     out
 }
 
-/// Brings the mirror up to date with the edit world's colliders (rebuilt only on a change).
-fn ensure_mirror(world: &mut World, media: &mut PreviewMedia) {
+/// Brings the mirror in `slot` up to date with the edit world's colliders (rebuilt only on a
+/// change).
+pub(crate) fn ensure_mirror(world: &mut World, slot: &mut Option<OcclusionMirror>) {
     let colliders = edit_colliders(world);
     let layers = world.get_resource::<regia_physics::PhysicsLayers>().cloned();
-    if let Some(mirror) = media.occlusion.as_mut()
+    if let Some(mirror) = slot.as_mut()
         && mirror.colliders == colliders
     {
         mirror.layers = layers;
@@ -593,8 +595,8 @@ fn ensure_mirror(world: &mut World, media: &mut PreviewMedia) {
     for _ in 0..MIRROR_UPDATES {
         app.update();
     }
-    let builds = media.occlusion.as_ref().map_or(0, |m| m.builds) + 1;
-    media.occlusion = app
+    let builds = slot.as_ref().map_or(0, |m| m.builds) + 1;
+    *slot = app
         .world_mut()
         .remove_resource::<regia_physics::PhysicsWorld>()
         .map(|physics| OcclusionMirror {
@@ -607,7 +609,12 @@ fn ensure_mirror(world: &mut World, media: &mut PreviewMedia) {
 }
 
 /// `entity` and its ancestors in the edit world, as mirror entities.
-fn mirrored_ancestors(world: &World, mirror: &OcclusionMirror, entity: Entity, out: &mut Vec<Entity>) {
+pub(crate) fn mirrored_ancestors(
+    world: &World,
+    mirror: &OcclusionMirror,
+    entity: Entity,
+    out: &mut Vec<Entity>,
+) {
     let mut current = Some(entity);
     for _ in 0..64 {
         let Some(e) = current else {
@@ -622,7 +629,7 @@ fn mirrored_ancestors(world: &World, mirror: &OcclusionMirror, entity: Entity, o
 
 /// Distinct solid colliders between `from` and `to` (the runtime provider's count), ignoring the
 /// mirrors of `ignore`.
-fn obstacles(mirror: &OcclusionMirror, from: Vec3, to: Vec3, ignore: &[Entity]) -> usize {
+pub(crate) fn obstacles(mirror: &OcclusionMirror, from: Vec3, to: Vec3, ignore: &[Entity]) -> usize {
     let span = to - from;
     let distance = span.length();
     if distance < 1e-3 || !distance.is_finite() {
@@ -652,7 +659,7 @@ fn obstacles(mirror: &OcclusionMirror, from: Vec3, to: Vec3, ignore: &[Entity]) 
 // ---- sound ----
 
 /// Runs `f` on the editor's audio output: the edit world's `Audio`, else the preview output.
-fn with_output<R>(world: &mut World, f: impl FnOnce(&mut Audio) -> R) -> R {
+pub(crate) fn with_output<R>(world: &mut World, f: impl FnOnce(&mut Audio) -> R) -> R {
     match world.get_resource_mut::<Audio>() {
         Some(mut audio) => f(&mut audio),
         None => crate::asset_viewer::with_preview_audio(f),
@@ -661,7 +668,7 @@ fn with_output<R>(world: &mut World, f: impl FnOnce(&mut Audio) -> R) -> R {
 
 /// World position and facing of an entity: its `GlobalTransform`, or its `Transform` while the
 /// global is still identity (the edit world propagates only some frames).
-fn entity_pose(world: &World, entity: Entity) -> Option<(Vec3, Quat)> {
+pub(crate) fn entity_pose(world: &World, entity: Entity) -> Option<(Vec3, Quat)> {
     let local = world.get::<Transform>(entity);
     let global = world.get::<GlobalTransform>(entity);
     match (global, local) {
@@ -852,7 +859,7 @@ pub(super) fn sync_sounds(
         .iter()
         .any(|j| j.spatial.as_ref().is_some_and(|s| s.occlusion))
     {
-        ensure_mirror(world, media);
+        ensure_mirror(world, &mut media.occlusion);
     }
     // Where each spatial section emits from, and how it is heard.
     let mut heard: Vec<Option<Heard>> = Vec::with_capacity(jobs.len());

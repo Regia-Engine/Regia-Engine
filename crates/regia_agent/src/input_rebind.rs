@@ -132,6 +132,7 @@ fn required_str<'a>(params: &'a Value, key: &str) -> Result<&'a str, RpcError> {
 
 /// `input.rebind_state { context? }`: the capture in progress, the last outcome, and every
 /// context's actions with their current binding label.
+#[tracing::instrument(target = "regia_agent", level = "trace", skip_all)]
 pub(crate) fn state(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     let config = world
         .get_resource::<InputConfig>()
@@ -154,6 +155,17 @@ pub(crate) fn state(world: &mut World, params: &Value) -> Result<Value, RpcError
             .map(|b| &b.action)
             .filter(|a| !is_chord_helper(a))
             .collect();
+        if let Some(defaults) = world.get_resource::<regia_input::InputDefaults>()
+            && let Some(default_ctx) = defaults.0.contexts.get(name)
+        {
+            actions.extend(
+                default_ctx
+                    .bindings
+                    .iter()
+                    .map(|b| &b.action)
+                    .filter(|a| !is_chord_helper(a)),
+            );
+        }
         actions.sort();
         actions.dedup();
         let rows: Vec<Value> = actions
@@ -180,7 +192,8 @@ pub(crate) fn state(world: &mut World, params: &Value) -> Result<Value, RpcError
                     }),
                     "modes": modes,
                     "slots": slot_rows(config, name, action),
-                    "conflicts": binding_conflicts(config, name, action),
+                    "conflicts": binding_conflicts(config, name, action).into_iter().filter(|other|
+                        !world.get_resource::<regia_input::BindPolicy>().is_some_and(|p| p.allows(name, action, other))).collect::<Vec<_>>(),
                 })
             })
             .collect();
@@ -194,6 +207,7 @@ pub(crate) fn state(world: &mut World, params: &Value) -> Result<Value, RpcError
             "context": context,
             "action": action,
             "mode": progress.mode.name(),
+            "confirm_conflicts": r.confirmation_enabled(),
             "slot": r.slot().name(),
             "step": progress.step,
             "total": progress.total,
@@ -210,10 +224,23 @@ pub(crate) fn state(world: &mut World, params: &Value) -> Result<Value, RpcError
             "slot": o.slot.name(),
         })
     });
+    let allowed_overlaps: Vec<_> = world
+        .get_resource::<regia_input::BindPolicy>()
+        .map(|policy| {
+            policy
+                .overlaps()
+                .filter(|(context, _, _)| only.is_none_or(|wanted| wanted == *context))
+                .map(|(context, a, b)| json!({"context": context, "actions": [a, b]}))
+                .collect()
+        })
+        .unwrap_or_default();
     Ok(json!({
+        "allowed_overlaps": allowed_overlaps,
+        "planned": rebinder.and_then(|r| r.planned()).map(|p| json!({"context": p.context(), "action": p.action(), "conflicts": p.conflicts(), "can_swap": p.can_swap(), "input": p.bindings().first().map(|b| regia_input::source_label(&b.input))})),
         "pending": pending,
         "outcome": outcome,
         "persist_error": rebinder.and_then(|r| r.persist_error.clone()),
+        "plan_error": rebinder.and_then(|r| r.plan_error.clone()),
         "persist_blocked": rebinder.is_some_and(InputRebinder::persist_blocked),
         "contexts": contexts,
     }))
@@ -223,8 +250,52 @@ pub(crate) fn state(world: &mut World, params: &Value) -> Result<Value, RpcError
 /// for a group mode) rebinds the action. With a `slot` only that device's inputs count, and only
 /// that device's bindings are replaced.
 pub(crate) fn start(world: &mut World, params: &Value) -> Result<Value, RpcError> {
+    if let Some(choice) = crate::params::opt_str(params, "choice")? {
+        let choice = match choice {
+            "swap" => regia_input::ConflictChoice::Swap,
+            "replace" => regia_input::ConflictChoice::Replace,
+            "cancel" => regia_input::ConflictChoice::Cancel,
+            _ => return Err(RpcError::invalid_params("choice must be swap, replace or cancel")),
+        };
+        regia_input::resolve_planned_bind(world, choice).map_err(plan_error)?;
+        return state(world, &json!({}));
+    }
     let context = required_str(params, "context")?;
+    if let Some(pair) = params.get("allow_overlap") {
+        let pair: [String; 2] = serde_json::from_value(pair.clone())
+            .map_err(|_| RpcError::invalid_params("allow_overlap must contain exactly two action names"))?;
+        let config = world
+            .get_resource::<InputConfig>()
+            .ok_or_else(|| error(&RebindError::NotInstalled))?;
+        if !config.contexts.contains_key(context) {
+            return Err(error(&RebindError::UnknownContext(context.into())));
+        }
+        for action in &pair {
+            if !config.actions.contains_key(action) {
+                return Err(error(&RebindError::UnknownAction(action.clone())));
+            }
+        }
+        world
+            .get_resource_or_insert_with(regia_input::BindPolicy::default)
+            .allow_overlap(context, &pair[0], &pair[1]);
+        return state(world, &json!({"context": context}));
+    }
+    if let Some(direction) = crate::params::opt_str(params, "shift")? {
+        let right = match direction {
+            "right" => true,
+            "left" => false,
+            _ => return Err(RpcError::invalid_params("shift must be right or left")),
+        };
+        let actions = action_group(params)?;
+        regia_input::shift_home_row_world(world, context, &actions, right).map_err(plan_error)?;
+        return state(world, &json!({"context": context}));
+    }
     let action = required_str(params, "action")?;
+    let confirm = match params.get("confirm_conflicts") {
+        None => false,
+        Some(Value::Bool(value)) => *value,
+        _ => return Err(RpcError::invalid_params("confirm_conflicts must be a boolean")),
+    };
     let mode = match params.get("mode") {
         None | Some(Value::Null) => RebindMode::Single,
         Some(Value::String(name)) => RebindMode::parse(name)
@@ -233,6 +304,7 @@ pub(crate) fn start(world: &mut World, params: &Value) -> Result<Value, RpcError
     };
     let slot = slot_param(params)?;
     start_rebind_slot(world, context, action, mode, slot).map_err(|e| error(&e))?;
+    world.resource_mut::<InputRebinder>().confirm_conflicts(confirm);
     let steps = mode.steps();
     Ok(json!({
         "context": context,
@@ -240,6 +312,7 @@ pub(crate) fn start(world: &mut World, params: &Value) -> Result<Value, RpcError
         "mode": mode.name(),
         "slot": slot.name(),
         "steps": steps,
+        "confirm_conflicts": confirm,
     }))
 }
 
@@ -252,6 +325,12 @@ pub(crate) fn cancel(world: &mut World) -> Result<Value, RpcError> {
 /// `input.rebind_reset { context?, action? }`: resets one action, or everything when `action` is
 /// omitted, to the project bindings and saves.
 pub(crate) fn reset(world: &mut World, params: &Value) -> Result<Value, RpcError> {
+    if params.get("actions").is_some() {
+        let context = required_str(params, "context")?;
+        let actions = action_group(params)?;
+        let count = regia_input::reset_group(world, context, &actions).map_err(plan_error)?;
+        return Ok(json!({"context": context, "reset": count}));
+    }
     match crate::params::opt_str(params, "action")? {
         Some(action) => {
             let context = required_str(params, "context")?;
@@ -334,6 +413,46 @@ pub(crate) fn profiles(world: &mut World) -> Result<Value, RpcError> {
     Ok(json!({ "profiles": list_profiles(world) }))
 }
 
+fn action_group(params: &Value) -> Result<Vec<String>, RpcError> {
+    let values = params
+        .get("actions")
+        .and_then(Value::as_array)
+        .ok_or_else(|| RpcError::invalid_params("actions must be an array of strings"))?;
+    values
+        .iter()
+        .map(|v| {
+            v.as_str()
+                .map(str::to_owned)
+                .ok_or_else(|| RpcError::invalid_params("actions must contain strings"))
+        })
+        .collect()
+}
+
+fn plan_error(error: regia_input::BindPlanError) -> RpcError {
+    let mut out = RpcError::invalid_params(error.0);
+    if let Some(data) = out.data.as_mut() {
+        data["code"] = json!(error.0);
+        data["hint"] = json!(match error.0 {
+            "rebind_stale_plan" => "Read input.rebind_state; cancel and start a new capture.",
+            "rebind_swap_ambiguous" => {
+                "Choose replace or cancel; swaps need exactly two compatible simple bindings."
+            }
+            "rebind_shift_edge" => {
+                "Select fewer actions or shift in the opposite direction; no binding was changed."
+            }
+            "rebind_shift_clash" => {
+                "Add the action keeping the destination key, or drop the one moving onto it; nothing changed."
+            }
+            "rebind_no_default" => "Remove actions without project defaults from the reset group.",
+            "rebind_not_pending" => {
+                "Start a capture with confirm_conflicts true and feed the captured input first."
+            }
+            _ => "Inspect input.rebind_state and check the context and action names.",
+        });
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -373,6 +492,66 @@ mod tests {
 
     fn code(e: RpcError) -> String {
         e.data.expect("data")["code"].as_str().expect("code").to_owned()
+    }
+
+    #[test]
+    fn overlap_policy_configuration_does_not_require_a_preinstalled_policy_resource() {
+        let mut world = World::new();
+        world.insert_resource(
+            InputConfig::new()
+                .action("Use", ActionKind::Button)
+                .action("Interact", ActionKind::Button)
+                .context("Gameplay", regia_input::InputContext::new(0)),
+        );
+        let result = start(
+            &mut world,
+            &json!({"context":"Gameplay", "allow_overlap":["Use","Interact"]}),
+        )
+        .expect("configure policy");
+        assert_eq!(
+            result["allowed_overlaps"][0]["actions"],
+            json!(["Interact", "Use"])
+        );
+    }
+
+    #[test]
+    fn planned_choice_and_group_routes_share_the_engine_operations() {
+        let mut app = app();
+        start(
+            app.world_mut(),
+            &json!({"context":"Gameplay", "action":"Jump", "confirm_conflicts":true}),
+        )
+        .expect("start");
+        // This fixture's Move group owns W; a conflicting composite cannot be swapped.
+        tap(&mut app, "KeyW");
+        let state = state(app.world_mut(), &json!({})).expect("state");
+        assert_eq!(state["planned"]["can_swap"], false);
+        let err = start(app.world_mut(), &json!({"choice":"swap"})).expect_err("ambiguous");
+        assert_eq!(code(err), "rebind_swap_ambiguous");
+        start(app.world_mut(), &json!({"choice":"cancel"})).expect("cancel");
+        start(
+            app.world_mut(),
+            &json!({"context":"Gameplay", "shift":"right", "actions":["Move"]}),
+        )
+        .expect("shift");
+        reset(
+            app.world_mut(),
+            &json!({"context":"Gameplay", "actions":["Move"]}),
+        )
+        .expect("reset group");
+        let policy = start(
+            app.world_mut(),
+            &json!({"context":"Gameplay", "allow_overlap":["Move","Jump"]}),
+        )
+        .expect("policy");
+        assert_eq!(policy["allowed_overlaps"][0]["actions"], json!(["Jump", "Move"]));
+        assert!(
+            app.world().resource::<InputConfig>().contexts["Gameplay"]
+                .bindings
+                .iter()
+                .any(|b| b.action == "Move"
+                    && b.input == regia_input::InputSource::keys2d("KeyW", "KeyS", "KeyA", "KeyD"))
+        );
     }
 
     #[test]

@@ -595,16 +595,14 @@ fn schema_coverage_errors(book: &Path) -> Result<Vec<String>> {
     Ok(errors)
 }
 
-/// Every `.md` file under `book/` that is not linked from `SUMMARY.md`.
+/// Every `.md` file under `book/` that is not linked from `SUMMARY.md`, and every page that
+/// `SUMMARY.md` links more than once.
 fn summary_gaps(book: &Path, files: &[PathBuf]) -> Result<Vec<String>> {
     let summary = book.join(SUMMARY);
     let text = std::fs::read_to_string(&summary)?;
-    let linked: BTreeSet<String> = link_targets(&text)
-        .into_iter()
-        .map(|t| strip_fragment(t.trim()).replace('\\', "/"))
-        .filter(|t| !t.is_empty())
-        .collect();
-    let mut gaps = Vec::new();
+    let counts = summary_link_counts(&text);
+    let mut gaps = summary_duplicates(&counts);
+    let linked: BTreeSet<String> = counts.into_keys().collect();
     for rel in files {
         let rel = rel.to_string_lossy().replace('\\', "/");
         if rel == SUMMARY {
@@ -615,6 +613,37 @@ fn summary_gaps(book: &Path, files: &[PathBuf]) -> Result<Vec<String>> {
         }
     }
     Ok(gaps)
+}
+
+/// How many times `SUMMARY.md` text links each page (fragment and leading `./` dropped).
+fn summary_link_counts(text: &str) -> BTreeMap<String, usize> {
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    for target in link_targets(text) {
+        let target = target.trim();
+        let path = strip_fragment(target.strip_prefix("./").unwrap_or(target)).replace('\\', "/");
+        if !path.is_empty() {
+            *counts.entry(path).or_insert(0) += 1;
+        }
+    }
+    counts
+}
+
+/// One error per page that the `SUMMARY.md` text links more than once (the public export checks
+/// the exported summary with this).
+pub(crate) fn summary_duplicate_errors(text: &str) -> Vec<String> {
+    summary_duplicates(&summary_link_counts(text))
+}
+
+/// Pages `SUMMARY.md` links more than once. mdBook refuses the whole book on a repeated chapter
+/// file ("Duplicate file in SUMMARY.md"), so the check fails here instead of at `mdbook build`.
+fn summary_duplicates(counts: &BTreeMap<String, usize>) -> Vec<String> {
+    counts
+        .iter()
+        .filter(|(_, count)| **count > 1)
+        .map(|(path, count)| {
+            format!("{path} is linked {count} times from SUMMARY.md (mdbook allows one entry per page)")
+        })
+        .collect()
 }
 
 /// One `rust` code block, with its page and position for error reporting.
@@ -1166,6 +1195,9 @@ pub fn run(root: &Path) -> Result<std::process::ExitCode> {
     }
 
     errors.extend(crate::agent_examples::book_check_errors(root));
+    // ADR-11187: an inventory under the root has only `built`, `parked` or alpha-named `partial`
+    // statuses. A fixture book has no inventory.
+    errors.extend(crate::feature_inventory::book_check_errors(root));
 
     // Generated reference pages lag the code until `cargo xtask manual` runs; say so, without
     // failing branches that changed the code but not the book. The comparison renders the pages
@@ -1258,6 +1290,45 @@ mod tests {
         let errors = fixture_errors(&[("a.md", "[bad](other.md#target)\n")]);
         assert!(errors.iter().any(|error| error.contains("dead link")));
         assert!(!fixture_errors(&[("a.md", "[bad](missing.md)\n")]).is_empty());
+    }
+
+    #[test]
+    fn summary_links_each_page_once() {
+        let summary_errors = |summary: &str| {
+            let root = fixture_book(&[("SUMMARY.md", summary), ("a.md", "# A\n"), ("b.md", "# B\n")]);
+            let files = book_markdown(&root).expect("list fixture pages");
+            let errors = summary_gaps(&root, &files).expect("summary check");
+            std::fs::remove_dir_all(root).expect("remove fixture root");
+            errors
+        };
+        assert!(summary_errors("# Summary\n- [A](a.md)\n- [B](b.md)\n").is_empty());
+        let errors = summary_errors("# Summary\n- [A](a.md)\n- [B](b.md)\n- [A again](a.md)\n");
+        assert_eq!(
+            errors,
+            vec!["a.md is linked 2 times from SUMMARY.md (mdbook allows one entry per page)".to_string()]
+        );
+        // Neither a fragment nor a leading `./` makes a second entry for the same file distinct.
+        assert_eq!(
+            summary_errors("# Summary\n- [A](a.md)\n- [B](b.md)\n  - [A part](./a.md#a)\n").len(),
+            1
+        );
+        // A page missing from the summary is still reported.
+        assert_eq!(
+            summary_errors("# Summary\n- [A](a.md)\n"),
+            vec!["b.md is not linked from SUMMARY.md".to_string()]
+        );
+    }
+
+    #[test]
+    fn the_book_summary_links_each_page_once() {
+        let book = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join(BOOK_DIR);
+        let files = book_markdown(&book).expect("list book pages");
+        let duplicates = summary_gaps(&book, &files)
+            .expect("summary check")
+            .into_iter()
+            .filter(|error| error.contains("times from SUMMARY.md"))
+            .collect::<Vec<_>>();
+        assert!(duplicates.is_empty(), "{duplicates:#?}");
     }
 
     #[test]

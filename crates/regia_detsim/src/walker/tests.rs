@@ -625,3 +625,46 @@ fn validate_names_the_bad_field_and_sanitized_keeps_valid_bits() {
     };
     assert_eq!(wild.sanitized().validate(), Ok(()));
 }
+
+/// [`WalkerStep`] through the character family's trait gives the bits of [`step`] called directly,
+/// and the walker state snapshots and hashes every word.
+#[test]
+fn walker_step_is_a_member_of_the_character_family() {
+    let p = WalkerParams {
+        step_height: 0.35,
+        ..WalkerParams::DEFAULT
+    };
+    let mover = HeightfieldMover::new(|x, _| if x < 1.0 { 0.0 } else { 0.3 });
+    let world = WalkerWorld {
+        physics: &EARTH,
+        mover: &mover,
+    };
+    let start = WalkerState::at(&p, [0.0, rest_y(&p, 0.0), 0.0], true);
+    let (mut direct, mut family) = (start, start);
+    let mut walker = WalkerStep;
+    for tick in 0..120u32 {
+        let input = WalkerInput {
+            move_x: 1.0,
+            move_z: if tick > 60 { 0.5 } else { 0.0 },
+            jump_pressed: tick == 90,
+            ..WalkerInput::default()
+        };
+        let a = step(&p, &EARTH, &mover, &mut direct, &input, 1.0 / 60.0);
+        let b = CharacterStep::step(&mut walker, &p, &world, &mut family, &input, 1.0 / 60.0);
+        assert_eq!(a, b, "tick {tick}");
+        assert_eq!(direct.state_hash(), family.state_hash(), "tick {tick}");
+    }
+    assert!(family.pos[0] > 2.0, "walked over the step: {:?}", family.pos);
+
+    let bytes = crate::state::snapshot(&family, 120).expect("snapshot");
+    let (tick, back): (u64, WalkerState) = crate::state::restore(&bytes).expect("restore");
+    assert_eq!(tick, 120);
+    assert_eq!(back, family);
+    let mut moved = family;
+    moved.coyote_left += 0.25;
+    assert_ne!(
+        moved.state_hash(),
+        family.state_hash(),
+        "the hash reads every word"
+    );
+}

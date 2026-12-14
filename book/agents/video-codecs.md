@@ -24,6 +24,55 @@ a software decoder, so it is also the deterministic reference: AV1 output is bit
 platform, which is why `video.frame_hash` in `Lockstep` can be compared across machines. Opus and
 Vorbis are float decoders: compare their audio with a small tolerance, not bit for bit (specs/50 § 7).
 
+## Off by default in packages
+
+The codec features are **off by default** in every package, and stay off until the maintainers decide
+otherwise (ruling O-CODEC, ADR-10625; ADR-11474). Nothing in the engine's default features, the
+`regia_dylib` defaults, the documented shipping recipe (`default-features = false, features = ["ui"]`),
+the dedicated-server build or any `regia new` template turns them on. The `media` feature alone plays
+only the raw reference codecs and links no codec library. A game opts in with one of these:
+
+| Opt-in | Links |
+|---|---|
+| `regia` feature `media-codecs` | the AV1, Opus and Vorbis decoders (`regia_media/av1`, `opus`, `vorbis`) |
+| `regia` feature `media-codecs-asm` | the same plus the x86 AV1 assembly (`regia_media/av1-nasm`; needs `nasm`) |
+| `regia_dylib` feature `media-codecs` | the same as the `regia` feature, for hot-reload builds |
+
+The opt-in can sit on the game's `regia` dependency, behind a game feature (`video = ["regia/media-codecs"]`)
+that a build profile turns on (`features = ["video"]` in `[profiles.<name>]`), or on the profile directly
+(`features = ["regia/media-codecs"]`).
+
+`regia package` says which codecs the build links. `--dry-run` prints one line:
+
+```text
+codecs: none (default off; opt in with the regia feature `media-codecs`, `media-codecs-asm` adds the x86 AV1 assembly; ADR-1593, ADR-11474)
+```
+
+and `--json` (and so `agent.package`'s `result.report`, see [Cook and package](cook-package.md)) carries a
+`codecs` object:
+
+```json
+{ "codecs": { "media_codecs": false, "codec_features": [], "default": "off", "opt_in": "media-codecs", "opt_in_asm": "media-codecs-asm" } }
+```
+
+- `media_codecs` is true when the build links all three decoders (the same meaning as `video.codecs`).
+- `codec_features` lists the `regia_media` features that link a codec library: `av1`, `av1-nasm`, `opus`,
+  `vorbis`, `voice-opus` (Opus voice chat) and `media-encode` (the offline encoder; tools only).
+- `default` is always `"off"` and `opt_in` always names `media-codecs`, whatever this build does.
+- When a project manifest cannot be read, `codecs` carries `error` with the reason beside `default`,
+  `opt_in` and `opt_in_asm`, and the dry-run line reads `codecs: unknown (...)`.
+
+The answer comes from the declared features of the crate the package builds (the project root, or
+`launcher/`; `server/` for a `--server` package of a split project), its path dependencies inside the
+project, their `[features]` tables (weak `x?/f` entries count once `x` is part of the build),
+`[workspace.dependencies]` (`workspace = true` inherits the entry's features, `path` and `package`), the
+`[target.<cfg>.dependencies]` tables that apply to the package's `--platform`, and the profile's
+`--features` and `--no-default-features`. A target table whose cfg the report cannot answer for the
+platform (`target_env`, `target_arch` on Linux when the answer depends on the build machine, or a target
+triple of the platform's own OS) is an error, as is an unreadable or invalid root `Cargo.toml`. Cargo unifies features across one build, so a
+crate from outside the project that enables `regia/media-codecs` itself would still turn the codecs on
+without showing here; `video.codecs` on the built binary is the ground truth.
+
 ## Ask a build what it decodes
 
 `video.codecs` needs no player and no `MediaPlugin`:

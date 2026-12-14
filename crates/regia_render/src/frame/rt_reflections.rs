@@ -295,7 +295,7 @@ struct DenoiseTargets {
     size: (u32, u32),
     /// Ping-pong history: premultiplied radiance and weight.
     history_color: [Target; 2],
-    /// Ping-pong history record: eye distance, two luminance moments, history length.
+    /// Ping-pong history record (`Rgba32Float`): eye distance, two luminance moments, history length.
     history_meta: [Target; 2],
     /// Normal (xyz) and perceptual roughness (w) of each traced texel.
     guide: Target,
@@ -314,8 +314,20 @@ impl DenoiseTargets {
             size,
             history_color: [rgba("rt reflections history 0"), rgba("rt reflections history 1")],
             history_meta: [
-                rgba("rt reflections history record 0"),
-                rgba("rt reflections history record 1"),
+                Target::with_format(
+                    d,
+                    size,
+                    "rt reflections history record 0",
+                    none,
+                    wgpu::TextureFormat::Rgba32Float,
+                ),
+                Target::with_format(
+                    d,
+                    size,
+                    "rt reflections history record 1",
+                    none,
+                    wgpu::TextureFormat::Rgba32Float,
+                ),
             ],
             guide: rgba("rt reflections guide"),
             color: [rgba("rt reflections filter 0"), rgba("rt reflections filter 1")],
@@ -381,6 +393,7 @@ struct Target {
     storage: wgpu::TextureView,
     sampled: wgpu::TextureView,
     size: (u32, u32),
+    format: wgpu::TextureFormat,
 }
 
 impl Target {
@@ -431,6 +444,7 @@ impl Target {
             storage,
             sampled,
             size,
+            format,
         }
     }
 }
@@ -642,6 +656,7 @@ impl Pipelines {
             )
         };
         let r32 = wgpu::TextureFormat::R32Float;
+        let rgba32 = wgpu::TextureFormat::Rgba32Float;
         let temporal_layout = d.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("rt reflections temporal"),
             entries: &[
@@ -652,7 +667,7 @@ impl Pipelines {
                 texture_in(14),
                 texture_in(15),
                 storage_out(16),
-                storage_out(17),
+                storage_out_as(17, rgba32),
                 storage_out(18),
                 storage_out_as(19, r32),
             ],
@@ -1015,6 +1030,50 @@ fn record_denoise(
     );
 }
 
+/// Bytes per texel of a read-back reflection texture format (`Rgba32Float` for `History`,
+/// `Rgba16Float` for `Trace` and `Denoised`).
+fn stage_texel_bytes(format: wgpu::TextureFormat) -> u32 {
+    match format {
+        wgpu::TextureFormat::Rgba32Float => 16,
+        _ => 8,
+    }
+}
+
+/// Decodes padded GPU readback rows of a reflection stage texture (`Rgba16Float` or
+/// `Rgba32Float`) into `[f32; 4]` texels, top row first.
+fn decode_stage_rows(
+    mapped: &[u8],
+    width: u32,
+    height: u32,
+    padded: u32,
+    format: wgpu::TextureFormat,
+) -> Vec<[f32; 4]> {
+    let row = (width * stage_texel_bytes(format)) as usize;
+    let mut texels = Vec::with_capacity((width * height) as usize);
+    for y in 0..height as usize {
+        let start = y * padded as usize;
+        let slice = &mapped[start..start + row];
+        if format == wgpu::TextureFormat::Rgba32Float {
+            let (floats, _) = slice.as_chunks::<16>();
+            for texel in floats {
+                let channel = |i: usize| {
+                    f32::from_le_bytes([texel[4 * i], texel[4 * i + 1], texel[4 * i + 2], texel[4 * i + 3]])
+                };
+                texels.push([channel(0), channel(1), channel(2), channel(3)]);
+            }
+        } else {
+            let (halves, _) = slice.as_chunks::<8>();
+            for texel in halves {
+                let channel = |i: usize| {
+                    super::readback::f16_to_f32(u16::from_le_bytes([texel[2 * i], texel[2 * i + 1]]))
+                };
+                texels.push([channel(0), channel(1), channel(2), channel(3)]);
+            }
+        }
+    }
+    texels
+}
+
 impl FrameRenderer {
     /// The ray-traced reflections' settings.
     #[must_use]
@@ -1121,7 +1180,7 @@ impl FrameRenderer {
             return Ok(None);
         }
         let (width, height) = target.size;
-        let row = width * 8;
+        let row = width * stage_texel_bytes(target.format);
         let padded = row.div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
         let buffer = device.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("rt reflections readback"),
@@ -1167,23 +1226,13 @@ impl FrameRenderer {
         rx.recv()
             .map_err(|_| RenderError::Readback("map callback dropped".into()))?
             .map_err(|e| RenderError::Readback(e.to_string()))?;
-        let mut texels = Vec::with_capacity((width * height) as usize);
-        {
+        let texels = {
             let mapped = buffer
                 .slice(..)
                 .get_mapped_range()
                 .map_err(|e| RenderError::Readback(e.to_string()))?;
-            for y in 0..height as usize {
-                let start = y * padded as usize;
-                let (halves, _) = mapped[start..start + row as usize].as_chunks::<8>();
-                for texel in halves {
-                    let channel = |i: usize| {
-                        super::readback::f16_to_f32(u16::from_le_bytes([texel[2 * i], texel[2 * i + 1]]))
-                    };
-                    texels.push([channel(0), channel(1), channel(2), channel(3)]);
-                }
-            }
-        }
+            decode_stage_rows(&mapped, width, height, padded, target.format)
+        };
         buffer.unmap();
         Ok(Some(RtReflectionsImage {
             width,
@@ -1707,5 +1756,46 @@ mod tests {
         renderer.set_rt_reflections(on).expect("valid");
         assert!(!renderer.sync_profile_rt_reflections(false));
         assert!(renderer.rt_reflections().on);
+    }
+
+    #[test]
+    fn stage_readback_decodes_rgba32float_history_and_rgba16float_trace() {
+        assert_eq!(stage_texel_bytes(RT_REFLECTIONS_FORMAT), 8);
+        assert_eq!(stage_texel_bytes(wgpu::TextureFormat::Rgba32Float), 16);
+
+        // Rgba32Float: 2x2 image with padded row stride; second moment exceeds f16 max (65504).
+        let padded32 = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let mut buf32 = vec![0u8; (padded32 * 2) as usize];
+        let expected32 = [
+            [9.3_f32, 976.0, 952_576.0, 6.0],
+            [12.5, 400.0, 160_000.0, 4.0],
+            [0.0, 0.0, 0.0, 0.0],
+            [5.25, 300.0, 90_000.0, 12.0],
+        ];
+        for y in 0..2usize {
+            for x in 0..2usize {
+                let offset = y * padded32 as usize + x * 16;
+                for (c, v) in expected32[y * 2 + x].iter().enumerate() {
+                    buf32[offset + c * 4..offset + (c + 1) * 4].copy_from_slice(&v.to_le_bytes());
+                }
+            }
+        }
+        let decoded32 = decode_stage_rows(&buf32, 2, 2, padded32, wgpu::TextureFormat::Rgba32Float);
+        assert_eq!(decoded32, expected32);
+
+        // Rgba16Float: 1x2 image with padded row stride; 1.0 = 0x3C00, 0.5 = 0x3800, 2.0 = 0x4000, 0.0 = 0x0000.
+        let padded16 = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let mut buf16 = vec![0u8; (padded16 * 2) as usize];
+        let row0: [u16; 4] = [0x3C00, 0x3800, 0x4000, 0x3C00];
+        let row1: [u16; 4] = [0x0000, 0x3C00, 0x0000, 0x3800];
+        for (c, bits) in row0.iter().enumerate() {
+            buf16[c * 2..(c + 1) * 2].copy_from_slice(&bits.to_le_bytes());
+        }
+        for (c, bits) in row1.iter().enumerate() {
+            let off = padded16 as usize + c * 2;
+            buf16[off..off + 2].copy_from_slice(&bits.to_le_bytes());
+        }
+        let decoded16 = decode_stage_rows(&buf16, 1, 2, padded16, RT_REFLECTIONS_FORMAT);
+        assert_eq!(decoded16, vec![[1.0, 0.5, 2.0, 1.0], [0.0, 1.0, 0.0, 0.5]]);
     }
 }

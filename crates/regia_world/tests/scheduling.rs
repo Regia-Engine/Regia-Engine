@@ -1289,7 +1289,7 @@ fn leaving_lockstep_accepts_the_held_reads_in_issue_order() {
         let world = build(&app, 6, 1, 1, 1, s);
         open(&mut app, &world, 1000);
         spawn_source(&mut app, 50.0, 50.0);
-        steps(&mut app, 3);
+        settled_steps(&mut app, 3);
         for x in 0..6 {
             assert_eq!(state(&app, c(x, 0)), Some(CellState::Loading), "cell {x}");
         }
@@ -1303,7 +1303,7 @@ fn leaving_lockstep_accepts_the_held_reads_in_issue_order() {
         let loading = of_kind(&mut app, TraceKind::Loading);
         assert_eq!(loading.len(), 6);
         streaming(&mut app).set_timing(StreamTiming::Async);
-        steps(&mut app, 3);
+        settled_steps(&mut app, 3);
         assert_eq!(of_kind(&mut app, TraceKind::Applied), loading);
     }
 }
@@ -1504,7 +1504,7 @@ fn a_replay_recovers_a_read_that_misses_its_recorded_apply_step() {
     open(&mut app, &world, 2);
     streaming(&mut app).set_timing(StreamTiming::Async);
     spawn_source(&mut app, 50.0, 50.0);
-    steps(&mut app, 30);
+    settled_steps(&mut app, 30);
     let trace = streaming(&mut app).snapshot_trace();
     let applied = trace
         .events
@@ -1529,7 +1529,7 @@ fn a_replay_recovers_a_read_that_misses_its_recorded_apply_step() {
         .set_timing(StreamTiming::Replay(trace));
     source.set_delay(cell_id(c(0, 0)), applied + 5);
     for _ in 0..(applied as usize + 40) {
-        replay.update();
+        settled_update(&mut replay);
     }
     assert_eq!(
         state(&replay, c(0, 0)),
@@ -1562,7 +1562,7 @@ fn a_replay_applies_a_recorded_retry_while_its_read_is_in_flight() {
     source.set_delay(cell_id(c(0, 0)), 5);
     spawn_source(&mut app, 50.0, 50.0);
     for _ in 0..30 {
-        app.update();
+        settled_update(&mut app);
         if matches!(state(&app, c(0, 0)), Some(CellState::Failed(_))) {
             source.set_error(cell_id(c(0, 0)), None);
             // Slow the recorded retry's read so the recorded apply lands well after the retry
@@ -1576,7 +1576,7 @@ fn a_replay_applies_a_recorded_retry_while_its_read_is_in_flight() {
         if state(&app, c(0, 0)) == Some(CellState::Visible) {
             break;
         }
-        app.update();
+        settled_update(&mut app);
     }
     assert_eq!(state(&app, c(0, 0)), Some(CellState::Visible), "recording");
     let trace = streaming(&mut app).snapshot_trace();
@@ -1619,7 +1619,7 @@ fn a_replay_applies_a_recorded_retry_while_its_read_is_in_flight() {
     source.set_delay(cell_id(c(0, 0)), queued + 5);
     let mut cleared = false;
     for _ in 0..(applied as usize + 40) {
-        replay.update();
+        settled_update(&mut replay);
         if !cleared && matches!(state(&replay, c(0, 0)), Some(CellState::Failed(_))) {
             source.set_error(cell_id(c(0, 0)), None);
             source.set_delay(cell_id(c(0, 0)), 18);
@@ -2008,7 +2008,7 @@ fn an_over_budget_hierarchy_waits_until_it_is_the_only_batch() {
     spawn_source(&mut app, 50.0, 50.0);
     let mut runs = Vec::new();
     for _ in 0..30 {
-        app.update();
+        settled_update(&mut app);
         let applied = stats(&app).last_apply_entities;
         if applied > 0 {
             runs.push(applied);
@@ -2131,7 +2131,7 @@ fn an_over_budget_despawn_does_not_also_spawn() {
     let source = spawn_source(&mut app, 50.0, 50.0);
     let mut saw_visible = false;
     for _ in 0..40 {
-        app.update();
+        settled_update(&mut app);
         if state(&app, c(0, 0)) == Some(CellState::Visible) {
             saw_visible = true;
             break;
@@ -2146,7 +2146,7 @@ fn an_over_budget_despawn_does_not_also_spawn() {
     move_to(&mut app, source, 180.0, 50.0);
     let mut ready = false;
     for _ in 0..20 {
-        app.update();
+        settled_update(&mut app);
         if state(&app, c(0, 0)) == Some(CellState::Unloading)
             && state(&app, c(1, 0)) == Some(CellState::Loading)
         {
@@ -2168,6 +2168,8 @@ fn an_over_budget_despawn_does_not_also_spawn() {
     );
     let over_before = stats(&app).apply_over_budget;
     world.source.release(cell_id(c(1, 0)));
+    // Cell 1's decode delivers before the step, so it is ready in the over-budget run.
+    settle(&app);
     app.update();
     assert_eq!(
         stats(&app).last_apply_entities,
@@ -2210,7 +2212,7 @@ fn an_over_budget_despawn_with_roots_left_does_not_also_spawn() {
     let source = spawn_source(&mut app, 50.0, 50.0);
     let mut saw_visible = false;
     for _ in 0..40 {
-        app.update();
+        settled_update(&mut app);
         if state(&app, c(0, 0)) == Some(CellState::Visible) {
             saw_visible = true;
             break;
@@ -2225,7 +2227,7 @@ fn an_over_budget_despawn_with_roots_left_does_not_also_spawn() {
     move_to(&mut app, source, 180.0, 50.0);
     let mut ready = false;
     for _ in 0..20 {
-        app.update();
+        settled_update(&mut app);
         if state(&app, c(0, 0)) == Some(CellState::Unloading)
             && state(&app, c(1, 0)) == Some(CellState::Loading)
         {
@@ -2246,6 +2248,8 @@ fn an_over_budget_despawn_with_roots_left_does_not_also_spawn() {
     );
     let over_before = stats(&app).apply_over_budget;
     world.source.release(cell_id(c(1, 0)));
+    // Cell 1's decode delivers before the step, so it is ready in the over-budget run.
+    settle(&app);
 
     // Run 1: the first hierarchy of 20 goes over the budget, and nothing else applies.
     app.update();
@@ -2267,7 +2271,7 @@ fn an_over_budget_despawn_with_roots_left_does_not_also_spawn() {
     assert_eq!(stats(&app).apply_over_budget, over_before + 1);
 
     // Run 2: the second hierarchy goes over the budget too; it finalizes cell 0 and ends the run.
-    app.update();
+    settled_update(&mut app);
     let cell1 = state(&app, c(1, 0));
     assert_eq!(stats(&app).last_apply_entities, 20);
     assert_eq!(count_members(&mut app), 0, "cell 1 must wait for the next run");
@@ -2281,7 +2285,7 @@ fn an_over_budget_despawn_with_roots_left_does_not_also_spawn() {
     // A later run spawns cell 1.
     let mut spawned = false;
     for _ in 0..10 {
-        app.update();
+        settled_update(&mut app);
         if count_members(&mut app) == 4 {
             spawned = true;
             break;

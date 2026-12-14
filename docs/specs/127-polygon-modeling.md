@@ -413,7 +413,7 @@ and pins the exported GLB's triangle count and welded hash. The book page reprod
   Windows cross-check). Determinism makes the aarch64 host-run hash equality a real test, not a formality.
 - `regia_editor` surface: desktop; verified on Linux (build host) and Windows (cross-check builds); Android
   `check -p regia_editor` must stay green (workspace rule); nothing ships to Android.
-- macOS: testing-only per AGENTS § 1.10; no gate.
+- macOS: a shipping platform per AGENTS § 1.10 (ADR-8821; `crates/regia_platform/src/platform/macos.rs`); the Mac pass gates (`06` § 22a).
 
 ## 17. Provenance (for the build changes' `docs/provenance.md` rows)
 

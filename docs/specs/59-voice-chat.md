@@ -101,7 +101,7 @@ A processing chain runs between conversion and encoding, each stage disabled by 
 3. **Echo cancellation** (`echo_cancel: off | on`): a frequency-domain adaptive filter in the style of the public WebRTC-family AEC (partitioned block frequency-domain NLMS plus a residual suppressor and delay estimation). Needs a reference signal: the final mixed output of the game, tapped after the bus tree on the audio thread into a ring buffer with the output latency recorded. It is only useful with open speakers; the default stays off, and headset users do not need it. A missing reference (no output device) turns it off with a warning.
 4. **Automatic gain** (`agc: off | on`): slow digital gain toward a target of about -20 dBFS RMS, max +18 dB, with a hard limiter, applied only while speech is detected.
 
-*Implementation status (ADR-2608):* all four steps run. The chain order is high-pass, echo cancellation, noise suppression, automatic gain (echo cancellation before the non-linear suppressor), then voice activity and the encoder; the numbered list above is not the order. `strong` noise suppression runs as `light` (the network is not built) and `effective_processing` reports `noise_suppression_light`. Echo cancellation takes its reference from the session's own voice playout while an output is attached, or from frames the host pushes (`EchoReference::External`, the bus-tree tap); the bus-tree tap itself and delay estimation are follow-ups, so an external reference must be pushed one frame per tick. The automatic gain also holds during far-end single talk so it never boosts residual echo. `voice_chat.processing` sets the stages and reads per-stage counters.
+*Implementation status (ADR-2608, updated ADR-11571):* all four steps run. The chain order is high-pass, echo cancellation, noise suppression, automatic gain (echo cancellation before the non-linear suppressor), then voice activity and the encoder; the numbered list above is not the order. `strong` noise suppression runs as `light` (the network is not built) and `effective_processing` reports `noise_suppression_light`. Echo cancellation includes bulk delay estimation (up to `AEC_MAX_DELAY_MS` = 400 ms at 10 ms resolution), a two-path double-talk guard, and a post-convergence residual echo suppressor; it takes its reference from the session's own voice playout (`EchoReference::Playout`), the lock-free main-track final-mix bus-tree tap (`EchoReference::BusTap`, `Audio::drain_echo_reference`, recording output block latency), or frames the host pushes manually (`EchoReference::External`). The automatic gain also holds during far-end single talk so it never boosts residual echo. `voice_chat.processing` sets the stages and reads per-stage counters.
 
 All stages operate on 20 ms frames, are allocation-free after construction and are skipped (bypass, not silence) on any internal error. Their combined cost has a budget in § 10.
 
@@ -313,7 +313,7 @@ No test below needs a microphone or sound device unless marked (device). None as
 - **Linux**: capture through cpal's ALSA backend, which also reaches PipeWire and PulseAudio via their ALSA compatibility plugins; prefer the `default` device. Sandboxed packages need the audio-input portal permission, surfaced as `permission_denied`.
 - **Windows**: WASAPI shared mode; a 10 ms default period gives 20 ms frames without extra buffering; honor the system microphone privacy setting (denial arrives as an open error, mapped to `permission_denied`).
 - **Android aarch64**: Oboe/AAudio low-latency input (`PerformanceMode::LowLatency`, `Usage::VoiceCommunication` or equivalent so the system AEC/NS effects are available through the platform; if the platform's own effects are active the built-in AEC/NS stages are disabled automatically and reported in `effective_processing`). Runtime microphone permission as in § 2.5; the stream must be closed on pause and re-opened on resume together with the audio output (surface/audio lifecycle rule). Expected input latency 20-40 ms on AAudio, up to 100 ms on devices that fall back to OpenSL ES; use `frames_per_packet = 1` regardless, and mobile data users may select 2.
-- **macOS** (testing only): CoreAudio through cpal; the microphone privacy prompt is requested by the OS on first open, and a missing usage-description entry makes the open fail, mapped to `permission_denied`.
+- **macOS** (a shipping platform, ADR-8821; `crates/regia_platform/src/platform/macos.rs`): CoreAudio through cpal; the microphone privacy prompt is requested by the OS on first open, and a missing usage-description entry makes the open fail, mapped to `permission_denied`.
 - **Dependencies (decided, ADR-1585; each needs a `docs/03` row and a passing `cargo deny check`)**:
   - Opus: feature `voice-opus`, rules and fallback in § 3 (Decision: codec dependency). libopus is C: the one native dependency this feature may add, built with `cc` only, never on by default.
   - Recurrent-network noise suppression of the RNNoise class: feature `voice-denoise-rnn`, off by default; a Rust implementation with a BSD/MIT licence only, otherwise the feature stays unbuilt and `strong` behaves as `light`. Not part of the first delivery.
@@ -342,6 +342,8 @@ Min-spec desktop class (4 cores, 2 GHz-class x86) and mid Android aarch64 (big c
 No per-frame heap allocation on the capture and audio-callback paths; all buffers are sized at session creation. Spans are per-frame aggregates, not per sample.
 
 ## 11. Out of scope / follow-ups
+
+Each row below is parked under O-SPECOUT (ADR-10625) unless it names a lane or says it is built:
 
 - Third-party voice SDKs and platform voice services (a platform adapter may implement `VoiceChatTransport` or replace the codec later; not designed here).
 - Speech-to-text, text-to-speech, voice changers, spatial HRTF for chat beyond what the spatial path already offers, recording or replay of voice, server-side mixing, multi-track transcript export.
@@ -409,6 +411,28 @@ not open falls back to the system default in the session, with one warning per n
 kind is capped at 256 pending events; drops are counted in `SessionStats::events_dropped` and
 `decoded_frames_dropped` (`voice_chat.stats` totals). `decode_errors` counts every refused payload, also when the
 concealment covers the frame.
+
+As built in v0.9 follow-up round (ADR-11571): SP-32's three clauses (`VoiceChatModeration::on_report`,
+skipping decode outside a full audible set, and the device-fallback "logs once" guard) were verified
+closed on the integration base (`on_report_is_called_once`, `speaker_outside_full_set_is_not_decoded`,
+`moderation_logs_once`). Closed the remaining § 2.7 echo-cancellation follow-ups: (1) zero-allocation
+bulk delay estimation up to `AEC_MAX_DELAY_MS` (400 ms, 10 ms resolution, 2.5 ms sub-block mean-removed
+envelope cross-correlation with earliest-peak selection and double-talk guard), exposing
+`AecStats::{estimated_delay_ms, delay_changes}`; (2) post-convergence Wiener residual echo suppressor
+attenuating unmodelled nonlinear/tail echo during far-end single talk without affecting near-end
+passthrough or double talk (`AecStats::residual_suppressed_blocks`); (3) lock-free main-track final-mix
+bus-tree echo tap (`EchoTapBatch`, `Audio::{set_echo_reference_tap, echo_reference_tap_enabled,
+echo_reference_latency_ms, drain_echo_reference}`) with `EchoReference::BusTap`, wired through
+`voice_chat_output` and exposed on `voice_chat.processing` (`echo_reference: "bus_tap"`,
+`aec.{estimated_delay_ms, delay_changes, residual_suppressed_blocks, reference_latency_ms}`). Render-out
+mixdowns do not attach to or pollute the live echo tap. Follow-up review fixes (ADR-11843): the residual
+suppressor now applies `sqrt` of the bounded Wiener power gain with smoothed echo-to-mic coherence release
+for equal-level double talk and tail suppression during far-end pauses; `EchoReference::BusTap` stages
+drains in a 520 ms exact-rational streaming-resampler queue pulled one 20 ms capture frame per voice tick;
+and bulk delay hysteresis freezes the streak candidate, treats +/- 10 ms around `applied_delay` as aligned,
+and enforces a 500 ms post-reset cooldown. Realignment is further gated (ADR-12093) on the foreground echo estimate
+being missing from the microphone (slow-smoothed `d . y < 0.5 y . y`), so near-end speech in double talk
+cannot trigger a false realignment of a converged filter.
 
 ### Project decisions
 

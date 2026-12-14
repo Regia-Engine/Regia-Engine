@@ -94,10 +94,75 @@ fn run(world: &mut World, params: &Value, fix: bool) -> Result<Value, RpcError> 
     if !fix && let Some((reason, message)) = crate::content_lint_jobs::sync_limit_error(&path) {
         return Err(error(reason, message));
     }
+    // A fix is one editor undo step (KI-TL-019, ADR-11421): exact bytes before and after.
+    let before = if fix {
+        Some(std::fs::read(&path).map_err(|e| error("gltf_material_io", e.to_string()))?)
+    } else {
+        None
+    };
     let report = lint_material_file(&path, &settings, fix).map_err(|e| error(e.code, e.message))?;
+    if let Some(before) = before
+        && report.changed
+    {
+        let after = std::fs::read(&path).map_err(|e| error("gltf_material_io", e.to_string()))?;
+        if after != before {
+            world
+                .get_resource_or_insert_with::<crate::command::UndoStack>(crate::command::UndoStack::new)
+                .push(Box::new(SourceFixEdit {
+                    path: path.clone(),
+                    shown: text.to_owned(),
+                    before,
+                    after,
+                }));
+        }
+    }
     let mut result =
         serde_json::to_value(&report).map_err(|e| error("gltf_material_invalid", e.to_string()))?;
     result["ok"] = json!(report.remaining.is_empty() && report.compatible);
     result["path"] = json!(text);
     Ok(result)
+}
+
+/// The undo entry of one material source fix: the file's exact bytes before and after. It is a
+/// file-only edit: undo and redo rewrite the source atomically and never mark the level dirty.
+struct SourceFixEdit {
+    path: std::path::PathBuf,
+    shown: String,
+    before: Vec<u8>,
+    after: Vec<u8>,
+}
+
+impl SourceFixEdit {
+    fn write(&self, bytes: &[u8]) {
+        if let Err(message) = crate::atomic_write::write_atomic(&self.path, bytes) {
+            tracing::error!(target: "regia_editor", path = %self.path.display(),
+                "material fix history: {message}");
+        }
+    }
+}
+
+impl crate::command::EditorCommand for SourceFixEdit {
+    fn apply(&mut self, _world: &mut World) {
+        self.write(&self.after);
+    }
+
+    fn revert(&mut self, _world: &mut World) {
+        self.write(&self.before);
+    }
+
+    fn merge(&mut self, _next: &dyn crate::command::EditorCommand) -> bool {
+        false
+    }
+
+    fn changes_level_state(&self) -> bool {
+        false
+    }
+
+    fn description(&self) -> String {
+        format!("Fix glTF materials {}", self.shown)
+    }
+
+    fn activity_targets(&self) -> (Vec<u64>, Vec<String>) {
+        (Vec::new(), vec![self.shown.clone()])
+    }
 }

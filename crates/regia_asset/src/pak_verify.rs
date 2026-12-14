@@ -347,6 +347,9 @@ fn verify_one(path: &Path, options: &PakVerifyOptions, build: &str) -> PakVerify
 
 /// Hashes `path`'s content like the writer did; throttled to `bytes_per_sec` when given.
 fn check(path: &Path, bytes_per_sec: Option<u64>) -> Result<PakIntegrity, PakError> {
+    if crate::pak_seal::is_sealed_file(path) {
+        return check_sealed(path, bytes_per_sec);
+    }
     let mut file = std::fs::File::open(path)?;
     let mut head = [0u8; HEADER_LEN];
     file.read_exact(&mut head)?;
@@ -381,19 +384,65 @@ fn check(path: &Path, bytes_per_sec: Option<u64>) -> Result<PakIntegrity, PakErr
         hasher.update(&buf[..n]);
         left -= n as u64;
         read_total += n as u64;
-        if let Some(rate) = bytes_per_sec.filter(|&r| r > 0) {
-            let due = Duration::from_secs_f64(read_total as f64 / rate as f64);
-            let elapsed = started.elapsed();
-            if due > elapsed {
-                std::thread::sleep(due - elapsed);
-            }
-        }
+        pace_read(started, read_total, bytes_per_sec);
     }
     let actual = hex(hasher.finalize().as_bytes());
     if actual == expected {
         Ok(PakIntegrity::Ok)
     } else {
         Ok(PakIntegrity::Mismatch { expected, actual })
+    }
+}
+
+fn pace_read(started: Instant, read_total: u64, bytes_per_sec: Option<u64>) {
+    if let Some(rate) = bytes_per_sec.filter(|&r| r > 0) {
+        let due = Duration::from_secs_f64(read_total as f64 / rate as f64);
+        let elapsed = started.elapsed();
+        if due > elapsed {
+            std::thread::sleep(due - elapsed);
+        }
+    }
+}
+
+/// Charges each successful underlying read to the verifier's cumulative byte budget.
+struct BudgetedReader<R, F> {
+    reader: R,
+    read_total: u64,
+    charge: F,
+}
+
+impl<R: Read, F: FnMut(u64)> Read for BudgetedReader<R, F> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let count = self.reader.read(buf)?;
+        if count > 0 {
+            self.read_total = self.read_total.saturating_add(count as u64);
+            (self.charge)(self.read_total);
+        }
+        Ok(count)
+    }
+}
+
+/// A sealed pak carries no FPAK content hash on disk; every chunk is authenticated instead, so
+/// the check unseals it chunk by chunk with the active key and keeps no plaintext. Its reads
+/// honor the same byte budget as the plain-pak hash pass.
+fn check_sealed(path: &Path, bytes_per_sec: Option<u64>) -> Result<PakIntegrity, PakError> {
+    use crate::pak_seal::SealError;
+    let key = crate::pak_seal::active_content_key().ok_or(SealError::NoKey)?;
+    let file = std::fs::File::open(path)?;
+    let len = file.metadata()?.len();
+    let started = Instant::now();
+    let reader = BudgetedReader {
+        reader: file,
+        read_total: 0,
+        charge: |total| pace_read(started, total, bytes_per_sec),
+    };
+    match crate::pak_seal::verify_sealed(io::BufReader::new(reader), len, &key) {
+        Ok(()) => Ok(PakIntegrity::Ok),
+        Err(e @ (SealError::Tampered { .. } | SealError::Length { .. })) => Ok(PakIntegrity::Mismatch {
+            expected: "authenticated sealed chunks".to_owned(),
+            actual: e.to_string(),
+        }),
+        Err(e) => Err(e.into()),
     }
 }
 
@@ -429,9 +478,13 @@ fn record_key(path: &Path, build: &str) -> io::Result<String> {
     let meta = std::fs::metadata(path)?;
     let mut head = [0u8; HEADER_LEN];
     std::fs::File::open(path)?.read_exact(&mut head)?;
-    let hash = PakHeader::from_bytes(&head)
-        .map(|h| hex(&h.content_hash))
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+    let hash = if crate::pak_seal::is_sealed(&head) {
+        "sealed".to_owned()
+    } else {
+        PakHeader::from_bytes(&head)
+            .map(|h| hex(&h.content_hash))
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?
+    };
     let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     Ok(format!(
         "{build}\t{}\t{}\t{hash}\t{}",
@@ -735,6 +788,45 @@ mod tests {
             }
         }
         assert!(lost.is_empty(), "{lost:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sealed_verification_charges_every_ciphertext_byte_to_the_budget() {
+        use crate::pak_seal::{ContentKey, seal, verify_sealed};
+        let key = ContentKey::from_bytes([0x45; 32]);
+        let sealed = seal(&vec![0x51; 140_000], &key).expect("seal");
+        let mut charged = Vec::new();
+        let reader = BudgetedReader {
+            reader: io::Cursor::new(&sealed),
+            read_total: 0,
+            charge: |total| charged.push(total),
+        };
+        verify_sealed(io::BufReader::new(reader), sealed.len() as u64, &key).expect("verify");
+        assert_eq!(charged.last().copied(), Some(sealed.len() as u64));
+        assert!(charged.windows(2).all(|pair| pair[0] < pair[1]));
+    }
+
+    /// A sealed pak is checked by authenticating its chunks with the active key: an intact one is
+    /// `Ok`, a flipped byte is a `Mismatch` (ADR-13430).
+    #[test]
+    fn sealed_pak_verifies_by_authentication() {
+        use crate::pak_seal::{ContentKey, install_content_key, seal};
+        let key = ContentKey::from_bytes(crate::pak_seal::tests_shared_key());
+        install_content_key(key.clone());
+        let dir = temp_dir("sealed");
+        let path = dir.join("base.fpak");
+        let plain = write_pak(&path);
+        let mut sealed = seal(&plain, &key).expect("seal");
+        std::fs::write(&path, &sealed).expect("write");
+        assert_eq!(verify_pak_file(&path).expect("verify"), PakIntegrity::Ok);
+        let at = sealed.len() / 2;
+        sealed[at] ^= 0x40;
+        std::fs::write(&path, &sealed).expect("write");
+        assert!(matches!(
+            verify_pak_file(&path).expect("verify"),
+            PakIntegrity::Mismatch { .. }
+        ));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -12,9 +12,10 @@
 //! (Windows) touches the OS. Semantics from Microsoft's public `SetConsoleCtrlHandler` and
 //! `HandlerRoutine` documentation.
 
+use regia_core::clock::Instant;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// `CTRL_C_EVENT`.
 const CTRL_C: u32 = 0;

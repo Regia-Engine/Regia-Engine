@@ -88,3 +88,33 @@ checks that every pixel over a covered roof is the hidden color and every mouth 
 `overview_bake_refuses_a_cooked_map_of_another_width` (`regia_cli`, `tests/overview_bake_cover.rs`)
 run the CLI on a cooked map with a roof.
 None of these pin a query hash.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+terrain.unit_view {
+                    "team": 1,
+                    "units": [
+                      {
+                        "entrance": false,
+                        "id": 2,
+                        "pos": [
+                          1.0,
+                          2.0,
+                          0.0
+                        ],
+                        "team": 2,
+                        "underground": true
+                      }
+                    ],
+                    "viewer": [
+                      0.0,
+                      2.0,
+                      0.0
+                    ],
+                    "viewer_underground": false
+                  }
+```

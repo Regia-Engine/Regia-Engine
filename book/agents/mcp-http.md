@@ -42,8 +42,9 @@ curl -s "$URL" -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/j
 curl -s -X DELETE "$URL" -H "Authorization: Bearer $TOKEN" -H "Mcp-Session-Id: <id>"   # ends the session
 ```
 
-- One JSON-RPC message per `POST` (no batches). A request is answered with its response as
-  `application/json`; a notification or response with `202 Accepted`.
+- One JSON-RPC message per `POST` (no batches). A request normally receives an
+  `application/json` response. A toolset change receives a finite SSE response containing
+  the list-change notification and the call result. A notification or response receives `202 Accepted`.
 - `initialize` opens a session and answers `Mcp-Session-Id`; every later message names it. At most
   16 sessions and 64 admitted connections at once (a connection is admitted when a request on it passes the
   token check). A failed `initialize` opens no session. When the table is
@@ -56,7 +57,7 @@ curl -s -X DELETE "$URL" -H "Authorization: Bearer $TOKEN" -H "Mcp-Session-Id: <
   (when it is full, the oldest is closed for the newcomer), with 10 s to send that first head. A head may take at
   most 64 reads (`400 head_too_fragmented`). So sockets held open without the token, even from the network under
   `--allow-remote`, cannot use up the admitted slots or keep the token holder out (ADR-3285).
-- There is no server-to-client event stream: `GET` answers `405`, which the transport allows.
+- There is no standalone server-to-client event stream: `GET` answers `405`, which the transport allows.
 
 ## Safety
 
@@ -81,3 +82,12 @@ other reasons: `not_found` (a path other than `/mcp`), `no_event_stream` and `me
 
 The request judging lives in `regia_agent::mcp_http` and is fuzzed as `agent.mcp_http_request`
 (see [Fuzzing](fuzzing.md)).
+
+## Toolsets and server settings
+
+`--toolsets`, `--tool-prefix` and `--max-protocol-version` also apply to HTTP;
+see [Agent toolsets](toolsets.md) for the optional project settings and errors.
+Each initialize creates an independent selection. After a toolset change, the
+POST response uses `text/event-stream`: a `notifications/tools/list_changed`
+message followed by the matching tool-call response. Clients must accept SSE as
+well as JSON. There is still no standalone GET event stream.

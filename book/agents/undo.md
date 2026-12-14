@@ -87,7 +87,9 @@ Start `regia-editor --safe-mode` to skip extension and game-library loading,
 Lua mods, autosave restore prompts, reopening the last level or tabs, and agent
 server autostart. Saved layouts and recovery files remain available for a later
 normal start. Two consecutive editor sessions that end without orderly teardown automatically
-show the safe shell with a Startup recovery prompt on the next start.
+show the safe shell with a Startup recovery prompt on the next start, and log a warning naming
+`editor-startup-1`, `editor-startup-2` and `--normal-mode` so automated runs can see why no agent
+listener starts.
 The banner's **Restart normally** action uses the normal unsaved-document close
 flow, then relaunches with the original arguments and `--normal-mode`.
 
@@ -113,3 +115,15 @@ error envelope:
 History and recovery state require Read. History jumps and transaction operations
 require EditScene. Normal restart requires Tools. Existing validation and
 permission errors still apply.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+editor.history_jump {"index": 1}
+editor.safe_mode_restart
+editor.safe_mode_state
+editor.transaction_abort
+```

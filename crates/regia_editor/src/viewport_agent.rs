@@ -186,7 +186,8 @@ pub(crate) fn info_json(info: &crate::render::PaneInfo) -> Value {
         "gpu_ms": {
             "frame": g.frame_ms, "shadows": g.shadows_ms, "prepass": g.prepass_ms,
             "forward": g.forward_ms, "ssao": g.ssao_ms, "ssr": g.ssr_ms, "taau": g.taau_ms,
-            "atmosphere": g.atmosphere_ms, "clouds": g.clouds_ms, "fog": g.fog_ms, "post": g.post_ms,
+            "atmosphere": g.atmosphere_ms, "clouds": g.clouds_ms, "fog": g.fog_ms,
+            "water": g.water_ms, "post": g.post_ms,
         },
         "cpu_ms": info.cpu_ms,
         // The pane display settings in effect (ADR-7770).
@@ -371,6 +372,7 @@ fn capture_viewport(world: &mut World, params: &Value) -> Result<Value, RpcError
 struct PendingDebugFlags {
     fog: Option<bool>,
     colliders: Option<bool>,
+    colliders_selected: Option<bool>,
     navigation: Option<bool>,
     paths: Option<bool>,
     game_view: Option<bool>,
@@ -392,6 +394,7 @@ pub(crate) fn sync_debug_flags(edit: &mut World, mut play: Option<&mut World>) {
         let layout = &mut *layout;
         for (value, slot) in [
             (pending.colliders, &mut layout.show.colliders),
+            (pending.colliders_selected, &mut layout.show.colliders_selected),
             (pending.navigation, &mut layout.show.navigation),
             (pending.paths, &mut layout.show.paths),
             (pending.fog, &mut layout.show.fog),
@@ -447,6 +450,7 @@ pub(crate) fn set_viewport(world: &mut World, params: &Value) -> Result<Value, R
         ("stats", &mut layout.show.stats),
         ("preview_light", &mut layout.show.preview_light),
         ("colliders", &mut layout.show.colliders),
+        ("colliders_selected", &mut layout.show.colliders_selected),
         ("light_radii", &mut layout.show.light_radii),
         ("navigation", &mut layout.show.navigation),
         ("paths", &mut layout.show.paths),
@@ -508,6 +512,7 @@ pub(crate) fn set_viewport(world: &mut World, params: &Value) -> Result<Value, R
         "stats": layout.show.stats,
         "preview_light": layout.show.preview_light,
         "colliders": layout.show.colliders,
+        "colliders_selected": layout.show.colliders_selected,
         "light_radii": layout.show.light_radii,
         "navigation": layout.show.navigation,
         "paths": layout.show.paths,
@@ -533,6 +538,9 @@ pub(crate) fn set_viewport(world: &mut World, params: &Value) -> Result<Value, R
         "exposure": display.exposure.name(),
         "exposure_ev": display.exposure.fixed_ev(),
         "screen_percentage": display.screen_percentage(),
+        "level_audio": display.level_audio,
+        "level_doppler": display.level_doppler,
+        "gizmo_hidden": display.gizmo_hidden,
     });
     if let Value::Object(fields) = &mut out {
         fields.extend(crate::camera_nav_agent::nav_json(world));
@@ -555,13 +563,24 @@ pub(crate) fn set_viewport(world: &mut World, params: &Value) -> Result<Value, R
         // `None` forces the layer write. A failed call returned before this insert.
         crate::viewport::sync_ai_debug_from_show(world, &show, None);
     }
-    if ["colliders", "navigation", "paths", "fog", "lockstep", "game_view"]
-        .iter()
-        .any(|name| flag(name).is_some())
+    if [
+        "colliders",
+        "colliders_selected",
+        "navigation",
+        "paths",
+        "fog",
+        "lockstep",
+        "game_view",
+    ]
+    .iter()
+    .any(|name| flag(name).is_some())
     {
         let mut pending = world.get_resource_or_insert_with(PendingDebugFlags::default);
         if let Some(value) = flag("colliders") {
             pending.colliders = Some(value);
+        }
+        if let Some(value) = flag("colliders_selected") {
+            pending.colliders_selected = Some(value);
         }
         if let Some(value) = flag("navigation") {
             pending.navigation = Some(value);
@@ -608,7 +627,12 @@ fn pick(world: &mut World, params: &Value) -> Result<Value, RpcError> {
         .ok_or_else(|| RpcError::invalid_params("`y` is required"))?;
     let pixel = Vec2::new(x as f32, y as f32);
     // Without an adapter (a headless editor, ADR-2412) or on request, the CPU fallback (ADR-7204).
-    let cpu = params.get("cpu").and_then(Value::as_bool).unwrap_or(false) || device(world).is_err();
+    let cpu_req = match params.get("cpu") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err(RpcError::invalid_params("`cpu` must be a boolean")),
+    };
+    let cpu = cpu_req || device(world).is_err();
     let hit = if cpu {
         let request = pane_request(world, params)?;
         let view = crate::views::ViewCamera::of(request.kind, &request.camera);
@@ -746,28 +770,103 @@ fn set_render_override(world: &mut World, params: &Value) -> Result<Value, RpcEr
     Ok(out)
 }
 
+/// The `select_mode` param of the box and lasso select (ADR-13223).
+const P_SELECT_MODE: ParamSchema = ParamSchema {
+    name: "select_mode",
+    kind: "string",
+    required: false,
+    description: "touching, enclosed or direction (left to right encloses); default: the \
+        viewport.box_select_mode preference.",
+};
+/// The `occluded` param of the box and lasso select.
+const P_OCCLUDED: ParamSchema = ParamSchema {
+    name: "occluded",
+    kind: "boolean",
+    required: false,
+    description: "Also select objects hidden behind others (by their projected bounds); default: the \
+        viewport.box_select_occluded preference. Always on for the CPU fallback.",
+};
+/// The `cpu` param of the box and lasso select.
+const P_REGION_CPU: ParamSchema = ParamSchema {
+    name: "cpu",
+    kind: "boolean",
+    required: false,
+    description: "Select by projected bounds without rendering (used anyway without an adapter).",
+};
+/// The result of the box and lasso select.
+const REGION_RESULT: &str = "{ entities: [{entity, name}], mode, selection: [entity bits], method: cpu|gpu, \
+    select_mode, enclose, occluded }";
+
 /// `editor.box_select`.
 fn box_select(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     let coord = |name: &str| {
         params
             .get(name)
             .and_then(Value::as_f64)
-            .map(|v| v.max(0.0) as u32)
+            .map(|v| v.max(0.0) as f32)
             .ok_or_else(|| RpcError::invalid_params(format!("`{name}` is required")))
     };
     let (x0, y0, x1, y1) = (coord("x0")?, coord("y0")?, coord("x1")?, coord("y1")?);
-    let frame = id_frame(world, params)?;
-    let found = frame
-        .ids
-        .as_ref()
-        .map(|ids| ids.entities_in_rect((x0, y0), (x1, y1)))
-        .unwrap_or_default();
+    region_call(
+        world,
+        params,
+        &crate::region_select::RegionShape::Rect([x0, y0], [x1, y1]),
+    )
+}
+
+/// Runs a box or lasso select call: the `mode`, `select_mode`, `occluded` and `cpu` params, the
+/// id buffer (or, with `cpu` or without an adapter, the entities' projected bounds), locked
+/// entities left out (ADR-13223).
+fn region_call(
+    world: &mut World,
+    params: &Value,
+    shape: &crate::region_select::RegionShape,
+) -> Result<Value, RpcError> {
     let mode = region_mode(params)?;
+    let (select_mode, occluded) = crate::region_select::rule_overrides(params)?;
+    let request = pane_request(world, params)?;
+    let size = [request.width, request.height];
+    let cpu_req = match params.get("cpu") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err(RpcError::invalid_params("`cpu` must be a boolean")),
+    };
+    let cpu = cpu_req || device(world).is_err();
+    let (found, rule) = if cpu {
+        // No id buffer: no pixel is known to be visible, so the bounds stand in for every object.
+        let view = crate::views::ViewCamera::of(request.kind, &request.camera);
+        crate::region_select::select_in_shape(world, None, &view, size, shape, (select_mode, Some(true)))
+    } else {
+        let frame = id_frame(world, params)?;
+        crate::region_select::select_in_shape(
+            world,
+            frame.ids.as_ref(),
+            &frame.view,
+            size,
+            shape,
+            (select_mode, occluded),
+        )
+    };
     let mut selection = world.get_resource_or_insert_with(Selection::default).clone();
     selection.apply_region(&found, mode);
     world.insert_resource(selection);
     let entities: Vec<Value> = found.iter().map(|e| entity_json(world, *e)).collect();
-    Ok(json!({ "entities": entities }))
+    let selected: Vec<u64> = world
+        .resource::<Selection>()
+        .entities()
+        .iter()
+        .map(|e| e.to_bits())
+        .collect();
+    let select_mode = select_mode.unwrap_or(crate::region_select::rule_prefs(world).0);
+    Ok(json!({
+        "entities": entities,
+        "mode": mode.name(),
+        "selection": selected,
+        "method": if cpu { "cpu" } else { "gpu" },
+        "select_mode": select_mode.name(),
+        "enclose": rule.enclose,
+        "occluded": rule.occluded,
+    }))
 }
 
 /// The `mode` of `editor.box_select` and `editor.lasso_select` (ADR-7769).
@@ -798,25 +897,7 @@ fn lasso_select(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     if polygon.len() < 3 {
         return Err(RpcError::invalid_params("a lasso needs at least 3 points"));
     }
-    let mode = region_mode(params)?;
-    let frame = id_frame(world, params)?;
-    let mut found = frame
-        .ids
-        .as_ref()
-        .map(|ids| crate::selection::entities_in_lasso(ids, &polygon))
-        .unwrap_or_default();
-    found.retain(|e| !crate::viewport_ops::is_locked(world, *e));
-    let mut selection = world.get_resource_or_insert_with(Selection::default).clone();
-    selection.apply_region(&found, mode);
-    world.insert_resource(selection);
-    let entities: Vec<Value> = found.iter().map(|e| entity_json(world, *e)).collect();
-    let selected: Vec<u64> = world
-        .resource::<Selection>()
-        .entities()
-        .iter()
-        .map(|e| e.to_bits())
-        .collect();
-    Ok(json!({ "entities": entities, "mode": mode.name(), "selection": selected }))
+    region_call(world, params, &crate::region_select::RegionShape::Lasso(polygon))
 }
 
 fn camera_json(camera: &EditorCamera) -> Value {
@@ -1573,6 +1654,13 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                         description: "Every collider's outline (off by default; ADR-7217).",
                     },
                     ParamSchema {
+                        name: "colliders_selected",
+                        kind: "boolean",
+                        required: false,
+                        description: "With colliders on, outline only the selected entities' colliders (and their \
+                            descendants') and leave out contact lines (off by default; ADR-13310).",
+                    },
+                    ParamSchema {
                         name: "light_radii",
                         kind: "boolean",
                         required: false,
@@ -1754,6 +1842,27 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                         description: "The pane's internal render scale, percent (25-200); the upscaler brings it to the pane size.",
                     },
                     ParamSchema {
+                        name: "level_audio",
+                        kind: "boolean",
+                        required: false,
+                        description: "The pane's camera is the listener of the level's sound emitters in edit mode \
+                            (editor.level_audio, ADR-12904). View state. Default false.",
+                    },
+                    ParamSchema {
+                        name: "level_doppler",
+                        kind: "boolean",
+                        required: false,
+                        description: "Level audio heard from the pane shifts pitch with camera and emitter motion \
+                            (each emitter's doppler_factor). Default false.",
+                    },
+                    ParamSchema {
+                        name: "gizmo_hidden",
+                        kind: "boolean",
+                        required: false,
+                        description: "Hide the transform gizmo in the pane (the gizmo.toggle_pane command); \
+                            the keyboard transforms still run there. Default false.",
+                    },
+                    ParamSchema {
                         name: "ai_bt",
                         kind: "boolean",
                         required: false,
@@ -1797,10 +1906,11 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                     },
                 ],
                 result: "{ grid, labels, realtime, quality, layout, icons, bounds, outline, proxies, stats, \
-                    preview_light, colliders, light_radii, navigation, paths, lockstep, post_volumes, audio, overlay_blur, game_view, possessed, \
+                    preview_light, colliders, colliders_selected, light_radii, navigation, paths, lockstep, post_volumes, audio, overlay_blur, game_view, possessed, \
                     invert, speed, speed_step, speed_with_distance, orbit_selection, zoom_to_cursor, navigation_preset, \
                     fov, near, far, guides, \
                     pane, view_mode, icon_filters, icon_size, icon_opacity, exposure, exposure_ev, screen_percentage, \
+                    level_audio, level_doppler, gizmo_hidden, \
                     ai_bt, ai_state_tree, ai_goap, ai_squad, ai_formation, ai_move_to, ai_blackboard }",
                 mutating: false,
                 permission: Permission::Read,
@@ -1957,7 +2067,9 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
             MethodSchema {
                 name: "editor.box_select",
                 tool: "box_select",
-                description: "Select every entity visible inside a pixel rectangle of a pane (GPU id buffer).",
+                description: "Select the entities inside a pixel rectangle of a pane (GPU id buffer; the CPU \
+                    bounds fallback with cpu or without an adapter) under the box select mode: touching, \
+                    enclosed or by drag direction, optionally with hidden-behind objects. Locked entities are skipped.",
                 params: &[
                     ParamSchema {
                         name: "x0",
@@ -1992,8 +2104,11 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                         required: false,
                         description: "set (default), add, subtract or toggle.",
                     },
+                    P_SELECT_MODE,
+                    P_OCCLUDED,
+                    P_REGION_CPU,
                 ],
-                result: "{ entities: [{entity, name}] }",
+                result: REGION_RESULT,
                 mutating: false,
                 permission: Permission::Read,
             },
@@ -2003,9 +2118,10 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
             MethodSchema {
                 name: "editor.lasso_select",
                 tool: "lasso_select",
-                description: "Select every entity visible inside a freehand polygon of a pane (GPU id buffer, \
+                description: "Select the entities inside a freehand polygon of a pane (GPU id buffer, \
                     pixel centers, even-odd rule); the viewport's lasso (hold L while dragging, or the \
-                    selection.toggle_lasso command). Locked entities are skipped.",
+                    selection.toggle_lasso command), under the same box select mode as editor.box_select. \
+                    Locked entities are skipped.",
                 params: &[
                     ParamSchema {
                         name: "points",
@@ -2022,8 +2138,11 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                         required: false,
                         description: "set (default), add, subtract or toggle (Shift, Ctrl+Shift and Ctrl in the viewport).",
                     },
+                    P_SELECT_MODE,
+                    P_OCCLUDED,
+                    P_REGION_CPU,
                 ],
-                result: "{ entities: [{entity, name}], mode, selection: [entity bits] }",
+                result: REGION_RESULT,
                 mutating: false,
                 permission: Permission::Read,
             },

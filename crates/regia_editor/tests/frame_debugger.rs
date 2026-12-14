@@ -517,3 +517,638 @@ fn frame_debugger_captures_the_in_process_play_window() {
     drop(agent);
     std::fs::remove_dir_all(root).expect("cleanup");
 }
+
+/// SP-17 (ADR-11559), lavapipe: capturing the exact same scene twice (across intervening live
+/// frames) yields the exact same stable 16-char lowercase hex `identity` for every draw; every
+/// draw within a capture has a distinct identity; `editor.frame_draw { identity }` selects that
+/// draw and its entity; and hiding one entity keeps the remaining entities' draw identities
+/// unchanged even though their array indices shift.
+#[test]
+fn draw_identity_stable_across_two_captures() {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::Arc;
+    let root = regia_test_utils::unique_temp_dir("frame-debugger-draw-identity");
+    std::fs::create_dir_all(&root).expect("project");
+    let mut agent = Agent::new(&root);
+    let device = regia_render::RenderDevice::shared_headless().expect("lavapipe");
+    agent.app.insert_resource(device.clone());
+    let material = Arc::new(regia_render::LabMaterial {
+        base_color: [0.55, 0.45, 0.35, 1.0],
+        double_sided: true,
+        ..regia_render::LabMaterial::default()
+    });
+    let entities: Vec<_> = [-1.6_f32, 0.0, 1.6]
+        .into_iter()
+        .enumerate()
+        .map(|(i, x)| {
+            agent
+                .app
+                .world_mut()
+                .spawn((
+                    Transform::from_translation(regia_core::math::Vec3::new(x, 0.0, 0.0)),
+                    regia_render::MeshRenderer::new(
+                        Arc::new(quad(0.45 + 0.1 * i as f32)),
+                        Arc::clone(&material),
+                    ),
+                ))
+                .id()
+        })
+        .collect();
+    agent.app.update();
+    let request = PaneRequest {
+        pane: 0,
+        kind: ViewKind::Perspective,
+        camera: EditorCamera {
+            target: regia_core::math::Vec3::ZERO,
+            distance: 6.0,
+            yaw: 0.0,
+            pitch: 1.2,
+            ..EditorCamera::default()
+        },
+        width: 96,
+        height: 64,
+        ids: false,
+        warm_frames: 0,
+        debug_view: DebugViewMode::Lit,
+        reference: None,
+    };
+    for _ in 0..2 {
+        render_pane(&device, agent.app.world_mut(), &request).expect("warm frame");
+    }
+
+    let capture_draws = |agent: &mut Agent| -> Vec<Value> {
+        agent
+            .call("editor.frame_capture", json!({"action":"start"}))
+            .expect("start");
+        render_pane(&device, agent.app.world_mut(), &request).expect("captured frame");
+        let state = agent
+            .call("editor.frame_capture", json!({"action":"state"}))
+            .expect("state");
+        assert_eq!(state["state"], "frozen", "{}", state["error"]);
+        state["draws"].as_array().expect("draws array").clone()
+    };
+
+    let first = capture_draws(&mut agent);
+    assert!(!first.is_empty(), "capture 1 must record draws");
+    let mut first_ids = Vec::with_capacity(first.len());
+    let mut first_by_entity: BTreeMap<(String, String, u64), String> = BTreeMap::new();
+    for draw in &first {
+        let id = draw["identity"]
+            .as_str()
+            .unwrap_or_else(|| panic!("missing string identity on draw: {draw}"));
+        assert_eq!(id.len(), 16, "identity must be 16 hex chars: {id}");
+        assert!(
+            id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+            "identity must be lowercase hex: {id}"
+        );
+        first_ids.push(id.to_owned());
+        if let Some(entity) = draw["entity"].as_u64() {
+            let key = (
+                draw["pass"].as_str().unwrap_or_default().to_owned(),
+                draw["target"].as_str().unwrap_or_default().to_owned(),
+                entity,
+            );
+            first_by_entity.insert(key, id.to_owned());
+        }
+    }
+    let unique: BTreeSet<&str> = first_ids.iter().map(String::as_str).collect();
+    assert_eq!(
+        unique.len(),
+        first_ids.len(),
+        "every draw in a capture must have a distinct identity: {first_ids:?}"
+    );
+
+    // Resume, advance live frames, and capture the same scene a second time.
+    agent
+        .call("editor.frame_capture", json!({"action":"resume"}))
+        .expect("resume");
+    for _ in 0..2 {
+        render_pane(&device, agent.app.world_mut(), &request).expect("intervening live frame");
+    }
+
+    let second = capture_draws(&mut agent);
+    let second_ids: Vec<String> = second
+        .iter()
+        .map(|draw| {
+            draw["identity"]
+                .as_str()
+                .unwrap_or_else(|| panic!("missing string identity on capture 2 draw: {draw}"))
+                .to_owned()
+        })
+        .collect();
+    assert_eq!(
+        second_ids, first_ids,
+        "capturing the same scene twice must yield the same draw identities"
+    );
+
+    // Selecting a draw by its stable identity selects that draw and its entity.
+    let target_entity = entities[1];
+    let middle_id = first_by_entity
+        .iter()
+        .find_map(|((pass, _, entity), id)| {
+            (pass == "forward" && *entity == target_entity.to_bits()).then_some(id.clone())
+        })
+        .expect("middle entity forward draw identity");
+    let picked = agent
+        .call("editor.frame_draw", json!({"identity": middle_id}))
+        .expect("select draw by identity");
+    assert_eq!(picked["identity"], middle_id);
+    assert_eq!(picked["selected_entity"], target_entity.to_bits());
+
+    // Despawning the first entity shifts array indices, yet the surviving entity's draw keeps its
+    // exact same stable identity on a third capture.
+    agent
+        .call("editor.frame_capture", json!({"action":"resume"}))
+        .expect("resume 2");
+    agent.app.world_mut().despawn(entities[0]);
+    agent.app.update();
+    let third = capture_draws(&mut agent);
+    assert!(
+        third.iter().any(|draw| {
+            draw["pass"] == "forward"
+                && draw["entity"] == target_entity.to_bits()
+                && draw["identity"] == middle_id
+        }),
+        "surviving entity's draw must keep its identity after another entity is removed: {third:#?}"
+    );
+
+    agent
+        .call("editor.frame_capture", json!({"action":"resume"}))
+        .expect("final resume");
+    drop(agent);
+    std::fs::remove_dir_all(root).expect("cleanup");
+}
+
+/// SP-17 (ADR-11559), lavapipe: draws targeting intermediate images between the public extension
+/// slots (shadow cascades/atlas, depth prepass, HDR color) name their actual intermediate target
+/// image and slot span rather than only a public slot.
+#[test]
+fn draw_target_between_public_slots() {
+    use std::sync::Arc;
+    let root = regia_test_utils::unique_temp_dir("frame-debugger-draw-target");
+    std::fs::create_dir_all(&root).expect("project");
+    let mut agent = Agent::new(&root);
+    let device = regia_render::RenderDevice::shared_headless().expect("lavapipe");
+    agent.app.insert_resource(device.clone());
+    // Spawn a directional light casting shadows plus a mesh entity so both shadow and depth/HDR
+    // intermediate targets record draws before the first public slot (`after_opaque`).
+    agent.app.world_mut().spawn((
+        Transform::default(),
+        regia_render::DirectionalLight {
+            cast_shadows: true,
+            ..Default::default()
+        },
+    ));
+    let material = Arc::new(regia_render::LabMaterial {
+        base_color: [0.3, 0.65, 0.4, 1.0],
+        double_sided: true,
+        ..regia_render::LabMaterial::default()
+    });
+    let entity = agent
+        .app
+        .world_mut()
+        .spawn((
+            Transform::from_translation(regia_core::math::Vec3::ZERO),
+            regia_render::MeshRenderer::new(Arc::new(quad(0.8)), material),
+        ))
+        .id();
+    agent.app.update();
+    let request = PaneRequest {
+        pane: 0,
+        kind: ViewKind::Perspective,
+        camera: EditorCamera {
+            target: regia_core::math::Vec3::ZERO,
+            distance: 5.0,
+            yaw: 0.0,
+            pitch: 1.0,
+            ..EditorCamera::default()
+        },
+        width: 96,
+        height: 64,
+        ids: false,
+        warm_frames: 0,
+        debug_view: DebugViewMode::Lit,
+        reference: None,
+    };
+    render_pane(&device, agent.app.world_mut(), &request).expect("warm frame");
+    agent
+        .call("editor.frame_capture", json!({"action":"start"}))
+        .expect("start");
+    render_pane(&device, agent.app.world_mut(), &request).expect("captured frame");
+    let state = agent
+        .call("editor.frame_capture", json!({"action":"state"}))
+        .expect("state");
+    assert_eq!(state["state"], "frozen", "{}", state["error"]);
+    let draws = state["draws"].as_array().expect("draws");
+
+    // 1. Shadow draws target intermediate shadow cascade/atlas images between frame start and
+    //    `after_opaque` — never exposed by any public GraphSlot checkpoint.
+    let shadow_draws: Vec<&Value> = draws.iter().filter(|d| d["pass"] == "shadows").collect();
+    assert!(
+        !shadow_draws.is_empty(),
+        "shadows pass must record draws targeting intermediate shadow maps: {draws:#?}"
+    );
+    for draw in &shadow_draws {
+        let target = draw["target"].as_str().expect("shadow target string");
+        assert!(
+            target.starts_with("shadow_cascade_") || target == "shadow_atlas",
+            "shadow draw must name its intermediate shadow target, got {target}: {draw}"
+        );
+        assert_eq!(
+            draw["target_intermediate"],
+            json!(true),
+            "shadow target is an intermediate image: {draw}"
+        );
+        assert_eq!(draw["target_after_slot"], Value::Null, "{draw}");
+        assert_eq!(draw["target_before_slot"], json!("after_opaque"), "{draw}");
+        let targets = draw["targets"]
+            .as_array()
+            .unwrap_or_else(|| panic!("missing targets array: {draw}"));
+        assert!(
+            targets.iter().any(|t| t == target),
+            "targets must include primary target {target}: {draw}"
+        );
+    }
+
+    // 2. Depth prepass draws target the intermediate depth image before `after_opaque`.
+    let depth_draws: Vec<&Value> = draws.iter().filter(|d| d["pass"] == "depth_prepass").collect();
+    assert!(!depth_draws.is_empty(), "depth_prepass must record draws");
+    for draw in &depth_draws {
+        let target = draw["target"].as_str().expect("depth target string");
+        assert!(
+            target == "depth" || target == "msaa_depth",
+            "unexpected depth target {target}: {draw}"
+        );
+        assert_eq!(draw["target_intermediate"], json!(true), "{draw}");
+        assert_eq!(draw["target_before_slot"], json!("after_opaque"), "{draw}");
+        let targets = draw["targets"].as_array().expect("depth targets array");
+        assert!(targets.iter().any(|t| t == target), "{draw}");
+    }
+
+    // 3. Forward opaque draw for our entity names its intermediate color target and attachments,
+    //    not a public slot name like `after_opaque` or `frame_capture_*`.
+    let entity_forward = draws
+        .iter()
+        .find(|d| d["pass"] == "forward" && d["entity"] == entity.to_bits())
+        .unwrap_or_else(|| panic!("missing forward draw for entity: {draws:#?}"));
+    let forward_target = entity_forward["target"].as_str().expect("forward target");
+    assert!(
+        !forward_target.starts_with("frame_capture_") && forward_target != "after_opaque",
+        "forward draw must name its image target, not only a public slot: {entity_forward}"
+    );
+    assert_eq!(
+        entity_forward["target_before_slot"],
+        json!("after_opaque"),
+        "{entity_forward}"
+    );
+    let forward_targets = entity_forward["targets"]
+        .as_array()
+        .expect("forward targets array");
+    assert!(
+        forward_targets.iter().any(|t| t == forward_target),
+        "{entity_forward}"
+    );
+
+    agent
+        .call("editor.frame_capture", json!({"action":"resume"}))
+        .expect("resume");
+    drop(agent);
+    std::fs::remove_dir_all(root).expect("cleanup");
+}
+
+/// Decodes RFC 4648 § 4 base64 (with padding) and the PNG inside it: `(width, height, RGBA8)`.
+fn decode_png_base64(text: &str) -> Option<(u32, u32, Vec<u8>)> {
+    let value = |c: u8| -> Option<u32> {
+        Some(match c {
+            b'A'..=b'Z' => u32::from(c - b'A'),
+            b'a'..=b'z' => u32::from(c - b'a') + 26,
+            b'0'..=b'9' => u32::from(c - b'0') + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        })
+    };
+    let mut bytes = Vec::with_capacity(text.len() / 4 * 3);
+    let (chunks, rest) = text.as_bytes().as_chunks::<4>();
+    if !rest.is_empty() {
+        return None;
+    }
+    for chunk in chunks {
+        let pad = chunk.iter().rev().take_while(|c| **c == b'=').count();
+        let mut word = 0_u32;
+        for &c in &chunk[..4 - pad] {
+            word = (word << 6) | value(c)?;
+        }
+        word <<= 6 * pad as u32;
+        let three = [(word >> 16) as u8, (word >> 8) as u8, word as u8];
+        bytes.extend_from_slice(&three[..3 - pad]);
+    }
+    let decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    let mut reader = decoder.read_info().ok()?;
+    let mut pixels = vec![0_u8; reader.output_buffer_size()?];
+    let info = reader.next_frame(&mut pixels).ok()?;
+    pixels.truncate(info.buffer_size());
+    Some((info.width, info.height, pixels))
+}
+
+/// FNV-1a over `bytes`: a hash the test computes itself, so two readbacks compare without a file.
+fn fnv1a(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+        (hash ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3)
+    })
+}
+
+/// Two quads of different meshes side by side, lavapipe, and the pane request that frames them.
+fn two_quad_scene(agent: &mut Agent) -> (Vec<Entity>, PaneRequest) {
+    use std::sync::Arc;
+    let material = Arc::new(regia_render::LabMaterial {
+        base_color: [0.5, 0.5, 0.5, 1.0],
+        double_sided: true,
+        ..regia_render::LabMaterial::default()
+    });
+    let entities = [(-1.3_f32, 0.5_f32), (1.3, 0.6)]
+        .into_iter()
+        .map(|(x, half)| {
+            agent
+                .app
+                .world_mut()
+                .spawn((
+                    Transform::from_translation(regia_core::math::Vec3::new(x, 0.0, 0.0)),
+                    regia_render::MeshRenderer::new(Arc::new(quad(half)), Arc::clone(&material)),
+                ))
+                .id()
+        })
+        .collect();
+    agent.app.update();
+    let request = PaneRequest {
+        pane: 0,
+        kind: ViewKind::Perspective,
+        camera: EditorCamera {
+            target: regia_core::math::Vec3::ZERO,
+            distance: 6.0,
+            yaw: 0.0,
+            pitch: 1.2,
+            ..EditorCamera::default()
+        },
+        width: 96,
+        height: 64,
+        ids: false,
+        warm_frames: 0,
+        debug_view: DebugViewMode::Lit,
+        reference: None,
+    };
+    (entities, request)
+}
+
+/// The recorded draws of graph pass `pass` that name one of `entities`, in recording order.
+fn entity_draws<'a>(state: &'a Value, pass: &str, entities: &[Entity]) -> Vec<&'a Value> {
+    state["draws"]
+        .as_array()
+        .map(|draws| {
+            draws
+                .iter()
+                .filter(|d| d["pass"] == pass)
+                .filter(|d| {
+                    d["entities"].as_array().is_some_and(|named| {
+                        named
+                            .iter()
+                            .any(|bits| entities.iter().any(|e| *bits == e.to_bits()))
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// SP-17 replay (ADR-12474), lavapipe: a capture lists the depth prepass's draws; a second capture
+/// armed with one draw's stable identity replays that pass's draws up to and including it and
+/// reads back its partial image. The image has the pass's depth target size; where the replayed
+/// draw wrote, it equals the pass output; it holds less than the pass output (the later draw is
+/// missing) and nothing the pass output lacks; and a third replay of the same identity reads back
+/// the same bytes (a hash the test computes).
+#[test]
+fn one_pass_replays_one_draw() {
+    let _gpu = SERIAL_GPU
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let root = regia_test_utils::unique_temp_dir("frame-debugger-replay");
+    std::fs::create_dir_all(&root).expect("project");
+    let mut agent = Agent::new(&root);
+    let device = regia_render::RenderDevice::shared_headless().expect("lavapipe");
+    agent.app.insert_resource(device.clone());
+    let (entities, request) = two_quad_scene(&mut agent);
+    for _ in 0..2 {
+        render_pane(&device, agent.app.world_mut(), &request).expect("warm frame");
+    }
+    // Capture 1: the identities and the pass output.
+    agent
+        .call("editor.frame_capture", json!({"action":"start"}))
+        .expect("start");
+    render_pane(&device, agent.app.world_mut(), &request).expect("captured frame");
+    let state = agent
+        .call("editor.frame_capture", json!({"action":"state"}))
+        .expect("state");
+    assert_eq!(state["state"], "frozen", "{}", state["error"]);
+    let depth = entity_draws(&state, "depth_prepass", &entities);
+    assert!(
+        depth.len() >= 2,
+        "both quads draw in the depth prepass: {state:#}"
+    );
+    let first = depth[0]["identity"].as_str().expect("identity").to_owned();
+    let later = depth
+        .iter()
+        .find(|d| d["entities"] != depth[0]["entities"])
+        .and_then(|d| d["identity"].as_str())
+        .expect("the other quad's depth draw")
+        .to_owned();
+    let pass_index = depth[0]["pass_index"].as_u64().expect("pass index");
+    let row = state["passes"][pass_index as usize].clone();
+    assert_eq!(row["partial_images"], "replay_on_request", "{row}");
+    let pass = agent
+        .call("editor.frame_pass", json!({"index": pass_index}))
+        .expect("depth prepass row");
+    let output = pass["targets"]
+        .as_array()
+        .and_then(|targets| targets.iter().find(|t| t["resource"] == "depth"))
+        .and_then(|t| t["png_base64"].as_str())
+        .and_then(decode_png_base64)
+        .expect("the depth prepass's depth output");
+    agent
+        .call("editor.frame_capture", json!({"action":"resume"}))
+        .expect("resume");
+
+    let replay = |agent: &mut Agent| -> (Value, (u32, u32, Vec<u8>)) {
+        let started = agent
+            .call("editor.frame_capture", json!({"action":"start", "replay": first}))
+            .expect("start with replay");
+        assert_eq!(started["request"]["replay"], json!(first), "{started}");
+        render_pane(&device, agent.app.world_mut(), &request).expect("replayed frame");
+        let state = agent
+            .call("editor.frame_capture", json!({"action":"state"}))
+            .expect("state");
+        assert_eq!(state["state"], "frozen", "{}", state["error"]);
+        assert_eq!(state["replay"]["identity"], json!(first), "{}", state["replay"]);
+        assert_eq!(state["replay"]["unavailable"], Value::Null, "{}", state["replay"]);
+        let draw = agent
+            .call("editor.frame_draw", json!({"identity": first, "select": false}))
+            .expect("the replayed draw");
+        assert_eq!(draw["partial_image_unavailable"], Value::Null, "{draw}");
+        let image = draw["partial_image"]["png_base64"]
+            .as_str()
+            .and_then(decode_png_base64)
+            .expect("a partial image");
+        let other = agent
+            .call("editor.frame_draw", json!({"identity": later, "select": false}))
+            .expect("the later draw");
+        assert_eq!(other["partial_image"], Value::Null, "{other}");
+        assert_eq!(
+            other["partial_image_unavailable"], "draw_replay_not_requested",
+            "{other}"
+        );
+        agent
+            .call("editor.frame_capture", json!({"action":"resume"}))
+            .expect("resume");
+        (draw, image)
+    };
+    let (draw, (width, height, partial)) = replay(&mut agent);
+    assert_eq!((width, height), (output.0, output.1), "the target's size");
+    assert_eq!(
+        (
+            draw["partial_image"]["width"].as_u64(),
+            draw["partial_image"]["height"].as_u64()
+        ),
+        (Some(u64::from(width)), Some(u64::from(height)))
+    );
+    assert_eq!(draw["partial_image"]["resource"], "depth", "{draw}");
+    assert_eq!(draw["partial_image"]["encoding"], "depth_ramp", "{draw}");
+    assert_eq!(partial.len(), (width * height * 4) as usize);
+    // The CPU oracle over the depth ramp (cleared far depth reads 255; the pass tests less-than,
+    // so a later draw only lowers a texel): the replay wrote somewhere, matches the pass output
+    // where the replayed quad is the nearest surface, and lacks the later quad.
+    let (mut written, mut missing) = (0_usize, 0_usize);
+    for (got, full) in partial.as_chunks::<4>().0.iter().zip(output.2.as_chunks::<4>().0) {
+        assert!(
+            got[0] >= full[0],
+            "a partial texel nearer than the whole pass: {got:?} {full:?}"
+        );
+        if got[0] != 255 {
+            written += 1;
+        }
+        if got[0] == 255 && full[0] != 255 {
+            missing += 1;
+        }
+    }
+    assert!(written > 0, "the replayed draw wrote no depth");
+    assert!(missing > 0, "the partial image already holds the later draw");
+    let (_, (_, _, again)) = replay(&mut agent);
+    assert_eq!(
+        fnv1a(&again),
+        fnv1a(&partial),
+        "the same draw replays to the same bytes"
+    );
+    drop(agent);
+    std::fs::remove_dir_all(root).expect("cleanup");
+}
+
+/// SP-17 replay (ADR-12474), lavapipe: a capture armed to replay a draw of a pass that has no
+/// replay (the forward pass) reports `draw_replay_unsupported` for that draw and for the pass,
+/// while the depth prepass's draws of the same capture can replay on request.
+#[test]
+fn unsupported_pass_still_returns_the_code() {
+    let _gpu = SERIAL_GPU
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let root = regia_test_utils::unique_temp_dir("frame-debugger-replay-unsupported");
+    std::fs::create_dir_all(&root).expect("project");
+    let mut agent = Agent::new(&root);
+    let device = regia_render::RenderDevice::shared_headless().expect("lavapipe");
+    agent.app.insert_resource(device.clone());
+    let (entities, request) = two_quad_scene(&mut agent);
+    for _ in 0..2 {
+        render_pane(&device, agent.app.world_mut(), &request).expect("warm frame");
+    }
+    agent
+        .call("editor.frame_capture", json!({"action":"start"}))
+        .expect("start");
+    render_pane(&device, agent.app.world_mut(), &request).expect("captured frame");
+    let state = agent
+        .call("editor.frame_capture", json!({"action":"state"}))
+        .expect("state");
+    let forward = entity_draws(&state, "forward", &entities);
+    let identity = forward
+        .first()
+        .and_then(|d| d["identity"].as_str())
+        .expect("a forward draw")
+        .to_owned();
+    agent
+        .call("editor.frame_capture", json!({"action":"resume"}))
+        .expect("resume");
+    agent
+        .call(
+            "editor.frame_capture",
+            json!({"action":"start", "replay": identity}),
+        )
+        .expect("start with replay");
+    render_pane(&device, agent.app.world_mut(), &request).expect("replay frame");
+    let state = agent
+        .call("editor.frame_capture", json!({"action":"state"}))
+        .expect("state");
+    assert_eq!(state["state"], "frozen", "{}", state["error"]);
+    assert_eq!(state["replay"]["identity"], json!(identity), "{state:#}");
+    assert_eq!(
+        state["replay"]["unavailable"], "draw_replay_unsupported",
+        "{}",
+        state["replay"]
+    );
+    let draw = agent
+        .call(
+            "editor.frame_draw",
+            json!({"identity": identity, "select": false}),
+        )
+        .expect("the forward draw");
+    assert_eq!(draw["partial_image"], Value::Null, "{draw}");
+    assert_eq!(
+        draw["partial_image_unavailable"], "draw_replay_unsupported",
+        "{draw}"
+    );
+    let rows = state["passes"].as_array().expect("passes");
+    let row = |name: &str| {
+        rows.iter()
+            .find(|r| r["name"] == name)
+            .cloned()
+            .unwrap_or_default()
+    };
+    assert_eq!(row("forward")["partial_images"], "draw_replay_unsupported");
+    assert_eq!(row("depth_prepass")["partial_images"], "replay_on_request");
+    // An identity no draw of the capture has is named as such.
+    agent
+        .call("editor.frame_capture", json!({"action":"resume"}))
+        .expect("resume");
+    agent
+        .call(
+            "editor.frame_capture",
+            json!({"action":"start", "replay": "0000000000000001"}),
+        )
+        .expect("start with an absent identity");
+    render_pane(&device, agent.app.world_mut(), &request).expect("frame");
+    let state = agent
+        .call("editor.frame_capture", json!({"action":"state"}))
+        .expect("state");
+    assert_eq!(
+        state["replay"]["unavailable"], "draw_replay_not_found",
+        "{}",
+        state["replay"]
+    );
+    let bad = agent
+        .call("editor.frame_capture", json!({"action":"start", "replay": "XYZ"}))
+        .expect_err("a malformed identity");
+    assert_eq!(
+        bad.data.as_ref().map(|d| d["code"].clone()),
+        Some(json!("frame_draw_identity"))
+    );
+    agent
+        .call("editor.frame_capture", json!({"action":"resume"}))
+        .expect("resume");
+    drop(agent);
+    std::fs::remove_dir_all(root).expect("cleanup");
+}

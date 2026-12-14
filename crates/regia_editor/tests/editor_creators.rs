@@ -559,6 +559,91 @@ fn the_project_settings_pages_edit_physics_localization_packaging_and_list_buses
 }
 
 #[test]
+fn the_project_settings_game_page_edits_and_validates_the_game_table() {
+    let root = regia_test_utils::unique_temp_dir("creators-game-page");
+    write(
+        &root.join("Regia.toml"),
+        "[project]\nname = \"P\"\nid = \"com.example.p\"\n\n[game.pause_policy]\nenabled = true\n",
+    );
+    let mut world = editor_world(&root);
+
+    let initial = call(&mut world, "editor.project_settings_get", json!({})).expect("get");
+    assert_eq!(
+        initial["pages"]["game"],
+        json!({
+            "pause": false,
+            "pause_key": "Pause",
+            "pause_gamepad": "none",
+            "pause_screen": "default",
+        }),
+        "defaults reported under pages.game"
+    );
+
+    let updated = call(
+        &mut world,
+        "editor.project_settings_set",
+        json!({
+            "game": {
+                "pause": true,
+                "pause_key": "KeyP",
+                "pause_gamepad": "Start",
+                "pause_screen": "ui/pause.ui.ron",
+            }
+        }),
+    )
+    .expect("set game");
+    assert_eq!(updated["saved"], true);
+    assert_eq!(
+        updated["pages"]["game"],
+        json!({
+            "pause": true,
+            "pause_key": "KeyP",
+            "pause_gamepad": "Start",
+            "pause_screen": "ui/pause.ui.ron",
+        })
+    );
+    let manifest = std::fs::read_to_string(root.join("Regia.toml")).expect("manifest");
+    assert!(
+        manifest.contains("[game.pause_policy]"),
+        "existing [game.pause_policy] survives a [game] edit: {manifest}"
+    );
+    let parsed = regia_framework::game_pause::GamePauseConfig::from_manifest(&manifest).expect("parses");
+    assert!(parsed.enabled);
+    assert_eq!(parsed.key.as_deref(), Some("KeyP"));
+    assert_eq!(parsed.gamepad, Some(regia_platform::GamepadButton::Start));
+
+    let bad = call(
+        &mut world,
+        "editor.project_settings_set",
+        json!({ "game": { "pause_gamepad": "TurboButton" } }),
+    );
+    assert_eq!(
+        error_code(&bad.expect_err("unknown gamepad button refused")),
+        "bad_settings"
+    );
+
+    // Undo restores the manifest to before the [game] edit.
+    call(&mut world, "editor.undo", json!({})).expect("undo");
+    let undone = call(&mut world, "editor.project_settings_get", json!({})).expect("get after undo");
+    assert_eq!(undone["pages"]["game"]["pause"], false);
+
+    // The Project Settings panel draws the Game ([game]) page.
+    let mut settings = regia_editor::project_settings::ProjectSettingsState::default();
+    settings.load(&root).expect("load");
+    let mut ui = Ui::tall();
+    let mut draw = |ui: &mut egui::Ui| {
+        regia_editor::creators::project_settings_pages(ui, &mut world, &mut settings, &root);
+    };
+    ui.click("Game ([game])", &mut draw);
+    assert!(
+        ui.find("Enable pause key").is_some(),
+        "Game page renders its pause toggle: {}",
+        ui.all_text()
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
 fn the_new_script_wizard_creates_a_component_script_at_the_marker() {
     let root = regia_test_utils::unique_temp_dir("creators-script");
     write(&root.join("game/src/lib.rs"), "//! game\n\n// REGIA:SCRIPTS\n");
@@ -983,5 +1068,71 @@ fn project_settings_set_writes_hygiene_container_options() {
     }
     let disk = std::fs::read_to_string(root.join("Regia.toml")).expect("manifest");
     assert!(disk.contains("max_container_depth = 5"), "{disk}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A present non-bool `strict_containers` in `Regia.toml` is a bad setting, the same class as a
+/// non-integer `max_container_depth`. Setting any other hygiene field answers `bad_settings` and
+/// leaves the manifest untouched so a broken string or integer is never silently coerced to
+/// `false`.
+#[test]
+fn a_non_bool_strict_containers_is_not_rewritten_false() {
+    let root = regia_test_utils::unique_temp_dir("creators-hygiene-strict-type");
+    let manifest_path = root.join("Regia.toml");
+    write(
+        &manifest_path,
+        "[project]\nname = \"P\"\nid = \"com.example.p\"\n\n[package_hygiene]\nstrict_containers = \"yes\"\nmax_container_depth = 3\nforbidden_strings = [\"keep-me\"]\n",
+    );
+    let mut world = editor_world(&root);
+    let refused = call(
+        &mut world,
+        "editor.project_settings_set",
+        json!({
+            "package_hygiene": { "max_memory_bytes": 16_777_216 },
+            "save": true
+        }),
+    );
+    let after = std::fs::read_to_string(&manifest_path).expect("manifest");
+    assert!(
+        refused.is_err()
+            && after.contains("strict_containers = \"yes\"")
+            && !after.contains("strict_containers = false")
+            && after.contains("keep-me"),
+        "a non-bool strict_containers must be bad_settings and stay in the file.\nresult: {refused:?}\nafter:\n{after}"
+    );
+    assert_eq!(reason(&refused.expect_err("refused")), "bad_settings");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// An integer `strict_containers` in `Regia.toml` is also rejected with `bad_settings` on both
+/// `editor.project_settings_get` (no coercion to `false`) and `editor.project_settings_set`.
+#[test]
+fn a_non_bool_integer_strict_containers_is_rejected_on_get_and_set() {
+    let root = regia_test_utils::unique_temp_dir("creators-hygiene-strict-int");
+    let manifest_path = root.join("Regia.toml");
+    write(
+        &manifest_path,
+        "[project]\nname = \"P\"\nid = \"com.example.p\"\n\n[package_hygiene]\nstrict_containers = 1\nmax_container_depth = 3\nforbidden_strings = [\"keep-me\"]\n",
+    );
+    let mut world = editor_world(&root);
+    let got = call(&mut world, "editor.project_settings_get", json!({})).expect("get");
+    assert_eq!(
+        got["pages"]["package_hygiene"]["code"],
+        json!("bad_settings"),
+        "project_settings_get must report bad_settings rather than coerced false: {got}"
+    );
+    let refused = call(
+        &mut world,
+        "editor.project_settings_set",
+        json!({
+            "package_hygiene": { "max_memory_bytes": 16_777_216 },
+            "save": true
+        }),
+    );
+    assert_eq!(reason(&refused.expect_err("refused")), "bad_settings");
+    let after = std::fs::read_to_string(&manifest_path).expect("manifest");
+    assert!(after.contains("strict_containers = 1"), "{after}");
+    assert!(!after.contains("strict_containers = false"), "{after}");
+    assert!(after.contains("keep-me"), "{after}");
     let _ = std::fs::remove_dir_all(&root);
 }

@@ -201,8 +201,13 @@ fn verify(args: &GenVerifyArgs) -> Result<()> {
     }
     if !ok {
         let failed = report.generators.iter().filter(|g| g.error.is_some()).count();
+        let code = if failed == 0 {
+            "gen_verify_mismatch"
+        } else {
+            "gen_verify_failed"
+        };
         bail!(
-            "gen_verify_failed: {} file(s) differ, {failed} generator(s) failed",
+            "{code}: {} file(s) differ, {failed} generator(s) failed",
             report.diffs.len()
         );
     }

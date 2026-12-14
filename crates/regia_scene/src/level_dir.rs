@@ -668,6 +668,7 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         let mut file = std::fs::File::create(&tmp)?;
         file.write_all(bytes)?;
         file.sync_all()?;
+        #[cfg(not(target_arch = "wasm32"))]
         drop(file);
         std::fs::rename(&tmp, path)
     })();

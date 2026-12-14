@@ -56,6 +56,7 @@ fn world_pos(world: &World, entity: Entity) -> Vec3 {
 struct Harness {
     ctx: egui::Context,
     time: f64,
+    labels: Vec<(String, u8)>,
 }
 
 impl Harness {
@@ -63,6 +64,7 @@ impl Harness {
         Self {
             ctx: egui::Context::default(),
             time: 0.0,
+            labels: Vec::new(),
         }
     }
 
@@ -83,6 +85,10 @@ impl Harness {
         let mut output = self.ctx.run_ui(raw, |ui| {
             egui::CentralPanel::default().show(ui, |ui| outliner_panel(ui, world));
         });
+        self.labels.clear();
+        for clipped in &output.shapes {
+            collect_labels(&clipped.shape, &mut self.labels);
+        }
         output.textures_delta.clear();
     }
 
@@ -115,6 +121,30 @@ impl Harness {
         self.settle(world);
     }
 
+    fn hold_asset(&mut self, world: &mut World, path: &str, at: Pos2) {
+        use regia_editor::dnd::{ContentDrag, kind_of_path};
+
+        let from = Pos2::new(355.0, 470.0);
+        self.frame(
+            world,
+            vec![Event::PointerMoved(from), button(from, true, Modifiers::NONE)],
+        );
+        egui::DragAndDrop::set_payload(
+            &self.ctx,
+            ContentDrag {
+                path: path.to_owned(),
+                kind: kind_of_path(path),
+            },
+        );
+        self.frame(world, vec![Event::PointerMoved(at)]);
+        self.frame(world, vec![]);
+    }
+
+    fn release_asset(&mut self, world: &mut World, at: Pos2) {
+        self.frame(world, vec![button(at, false, Modifiers::NONE)]);
+        self.settle(world);
+    }
+
     fn key(&mut self, world: &mut World, at: Pos2, key: Key, modifiers: Modifiers) {
         self.frame_with(world, vec![Event::PointerMoved(at)], modifiers);
         self.frame_with(
@@ -129,6 +159,21 @@ impl Harness {
             modifiers,
         );
         self.settle(world);
+    }
+}
+
+fn collect_labels(shape: &egui::Shape, labels: &mut Vec<(String, u8)>) {
+    match shape {
+        egui::Shape::Text(text) => {
+            let color = text.override_text_color.unwrap_or(text.fallback_color);
+            labels.push((text.galley.text().to_owned(), color.a()));
+        }
+        egui::Shape::Vec(shapes) => {
+            for shape in shapes {
+                collect_labels(shape, labels);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -457,6 +502,333 @@ fn call(world: &mut World, method: &str, params: Value) -> Result<Value, regia_a
 
 fn ok(world: &mut World, method: &str, params: Value) -> Value {
     call(world, method, params).unwrap_or_else(|err| panic!("{method}: {err:?}"))
+}
+
+#[test]
+fn out_01_content_drop_on_a_row_matches_agent_and_undo() {
+    use regia_editor::command::redo_world;
+    use regia_render::MeshSource;
+
+    let mut app = app();
+    app.register_type::<MeshSource>();
+    let world = app.world_mut();
+    let root = drop_project(world);
+    let path = "assets/chosen.material.ron";
+    regia_test_utils::write_atomic(&root.join(path), b"").expect("material file");
+    let target = spawn(world, "Target", Vec3::ZERO);
+    world
+        .entity_mut(target)
+        .insert(MeshSource::new("", "old.material.ron"));
+
+    let mut ui = Harness::new();
+    ui.settle(world);
+    let at = row_center(world, target);
+    ui.hold_asset(world, path, at);
+    ui.release_asset(world, at);
+    let material = |world: &World| {
+        world
+            .get::<MeshSource>(target)
+            .expect("mesh source")
+            .material
+            .clone()
+    };
+    assert_eq!(
+        material(world),
+        path,
+        "a Content Browser release assigns the material on the row"
+    );
+    assert_eq!(depth(world), 1);
+    assert!(undo_world(world));
+    assert_eq!(material(world), "old.material.ron");
+    assert!(redo_world(world));
+    assert_eq!(material(world), path);
+    assert!(undo_world(world));
+
+    let reply = ok(
+        world,
+        "editor.outliner_drop_asset",
+        json!({ "entity": target.to_bits(), "path": path }),
+    );
+    assert_eq!(reply["status"], "assigned");
+    assert_eq!(material(world), path);
+    assert_eq!(depth(world), 1);
+}
+
+fn drop_project(world: &mut World) -> regia_test_utils::TempDir {
+    let root = regia_test_utils::TempDir::new("outliner-asset-drop");
+    std::fs::create_dir_all(root.join("assets")).expect("assets directory");
+    world.insert_resource(regia_editor::agent_ext::EditorProject {
+        root: Some(root.to_path_buf()),
+    });
+    root
+}
+
+#[test]
+fn out_01_invalid_asset_requests_preserve_properties_and_history() {
+    use regia_editor::command::redo_world;
+    use regia_render::MeshSource;
+
+    let mut app = app();
+    app.register_type::<MeshSource>();
+    let world = app.world_mut();
+    let target = spawn(world, "Target", Vec3::ZERO);
+    world
+        .entity_mut(target)
+        .insert(MeshSource::new("", "old.material.ron"));
+    let params = json!({ "entity": target.to_bits(), "path": "assets/chosen.material.ron" });
+    let refused =
+        call(world, "editor.outliner_drop_asset", params.clone()).expect_err("a project is required");
+    assert_eq!(refused.data.expect("reason")["reason"], "drop_no_project");
+
+    let root = drop_project(world);
+    regia_test_utils::write_atomic(&root.join("assets/chosen.material.ron"), b"").expect("material file");
+    std::fs::create_dir(root.join("assets/directory.material.ron")).expect("asset-named directory");
+    ok(world, "editor.outliner_drop_asset", params);
+    assert!(undo_world(world));
+    assert_eq!(depth(world), 0);
+
+    for (path, reason) in [
+        ("assets/missing.material.ron", "drop_asset_not_found"),
+        ("assets/directory.material.ron", "drop_asset_not_found"),
+        ("../outside.material.ron", "drop_bad_path"),
+        ("/outside.material.ron", "drop_bad_path"),
+        ("C:\\outside.material.ron", "drop_bad_path"),
+        ("\\\\server\\outside.material.ron", "drop_bad_path"),
+    ] {
+        let refused = call(
+            world,
+            "editor.outliner_drop_asset",
+            json!({ "entity": target.to_bits(), "path": path }),
+        )
+        .expect_err("invalid asset must be refused");
+        assert_eq!(refused.data.expect("reason")["reason"], reason, "{path}");
+        assert_eq!(
+            world.get::<MeshSource>(target).expect("mesh source").material,
+            "old.material.ron"
+        );
+        assert_eq!(depth(world), 0, "a refusal adds no undo entry");
+    }
+    assert!(redo_world(world), "refusals preserve the existing redo entry");
+    assert_eq!(
+        world.get::<MeshSource>(target).expect("mesh source").material,
+        "assets/chosen.material.ron"
+    );
+}
+
+#[test]
+fn out_01_prefab_mesh_and_sound_children_restore_parent_and_level_on_redo() {
+    use regia_core::id::Guid;
+    use regia_editor::command::{redo_world, resolve_entity};
+    use regia_scene::format::{SceneEntity, SceneFile};
+    use regia_scene::level::{LevelId, LevelMember};
+
+    let mut app = app();
+    app.register_type::<regia_render::MeshSource>();
+    app.register_type::<regia_audio::AudioEmitter>();
+    let world = app.world_mut();
+    let root = drop_project(world);
+    let parent = spawn(world, "Parent", Vec3::X);
+    let level = LevelMember::from_level(LevelId(Guid::from_u128(10)));
+    world.entity_mut(parent).insert(level);
+    let mut file = SceneFile::new();
+    file.entities.push(SceneEntity {
+        guid: Guid::from_u128(1),
+        name: Some("Member".into()),
+        parent: None,
+        components: Default::default(),
+        prefab_instance: None,
+    });
+    regia_test_utils::write_atomic(
+        &root.join("assets/piece.prefab.ron"),
+        file.to_ron_string().expect("prefab text").as_bytes(),
+    )
+    .expect("prefab");
+    regia_test_utils::write_atomic(&root.join("assets/shape.gltf"), br#"{"asset":{"version":"2.0"}}"#)
+        .expect("mesh");
+    regia_test_utils::write_atomic(&root.join("assets/sound.ogg"), b"").expect("sound");
+
+    for (path, kind) in [
+        ("assets/shape.gltf", "mesh"),
+        ("assets/sound.ogg", "sound"),
+        ("assets/piece.prefab.ron", "prefab"),
+    ] {
+        let params = json!({ "entity": parent.to_bits(), "path": path });
+        let before = depth(world);
+        let mut preview = params.clone();
+        preview["preview"] = json!(true);
+        assert_eq!(
+            ok(world, "editor.outliner_drop_asset", preview),
+            json!({ "status": "spawn", "kind": kind })
+        );
+        assert_eq!(depth(world), before);
+
+        let reply = ok(world, "editor.outliner_drop_asset", params);
+        assert_eq!(reply["status"], "spawned");
+        assert_eq!(reply["kind"], kind);
+        let bits = reply["entity"].as_u64().expect("child id");
+        let check_child = |world: &World| {
+            let child = resolve_entity(world, bits).expect("live child");
+            assert_eq!(parent_of(world, child), Some(parent));
+            assert_eq!(world.get::<LevelMember>(child), Some(&level));
+            assert_eq!(
+                world.get::<Transform>(child).expect("transform").translation,
+                Vec3::ZERO
+            );
+            match kind {
+                "mesh" => assert_eq!(
+                    world.get::<regia_render::MeshSource>(child).expect("mesh").mesh,
+                    path
+                ),
+                "sound" => assert_eq!(
+                    world
+                        .get::<regia_audio::AudioEmitter>(child)
+                        .expect("sound")
+                        .sound_name,
+                    path
+                ),
+                _ => assert!(world.get::<regia_scene::prefab::PrefabInstance>(child).is_some()),
+            }
+        };
+        check_child(world);
+        assert_eq!(depth(world), before + 1);
+        assert!(undo_world(world));
+        assert!(resolve_entity(world, bits).is_none());
+        assert!(redo_world(world));
+        check_child(world);
+    }
+
+    let path = "assets/broken.prefab.ron";
+    regia_test_utils::write_atomic(&root.join(path), b"broken").expect("malformed prefab");
+    let before = depth(world);
+    let refused = call(
+        world,
+        "editor.outliner_drop_asset",
+        json!({ "entity": parent.to_bits(), "path": path }),
+    )
+    .expect_err("malformed prefab must fail");
+    assert_eq!(refused.data.expect("reason")["reason"], "drop_spawn_failed");
+    assert_eq!(depth(world), before);
+    assert_eq!(world.get::<Children>(parent).expect("children").len(), 3);
+}
+
+#[test]
+fn out_01_ambiguous_fields_allow_keyboard_choice_and_refused_rows_explain_why() {
+    use regia_ecs::attrs::{AssetFilter, EditCondition, Hidden, ReadOnly};
+    use regia_ecs::reflect::{Reflect, ReflectComponent};
+
+    #[derive(Reflect, Default)]
+    struct Textures {
+        #[reflect(@AssetFilter("texture"))]
+        albedo: String,
+        #[reflect(@AssetFilter("texture"))]
+        normal: String,
+        #[reflect(@AssetFilter("texture"), @ReadOnly)]
+        locked: String,
+        #[reflect(@AssetFilter("texture"), @Hidden)]
+        internal: String,
+        enabled: bool,
+        #[reflect(@AssetFilter("texture"), @EditCondition("enabled"))]
+        conditional: String,
+    }
+
+    #[derive(Component, Reflect, Default)]
+    #[reflect(Component)]
+    struct Surface {
+        textures: Textures,
+    }
+
+    let mut app = app();
+    app.register_type::<Surface>();
+    let world = app.world_mut();
+    let root = drop_project(world);
+    let path = "assets/chosen.png";
+    regia_test_utils::write_atomic(&root.join(path), b"").expect("texture file");
+    let target = spawn(world, "Surface", Vec3::ZERO);
+    world.entity_mut(target).insert(Surface::default());
+    let incompatible = spawn(world, "Incompatible", Vec3::ZERO);
+    let mut ui = Harness::new();
+    ui.settle(world);
+    let at = row_center(world, incompatible);
+    let opacity = |ui: &Harness, name| {
+        ui.labels
+            .iter()
+            .find(|(text, _)| text == name)
+            .expect("row label")
+            .1
+    };
+    let normal_opacity = opacity(&ui, "Incompatible");
+    ui.hold_asset(world, path, at);
+    assert!(opacity(&ui, "Incompatible") < normal_opacity);
+    assert_eq!(opacity(&ui, "Surface"), normal_opacity);
+    ui.release_asset(world, at);
+    assert!(
+        ui.labels
+            .iter()
+            .any(|(text, _)| text.contains("no editable field"))
+    );
+    assert_eq!(depth(world), 0);
+
+    let refused = call(
+        world,
+        "editor.outliner_drop_asset",
+        json!({ "entity": incompatible.to_bits(), "path": path }),
+    )
+    .expect_err("incompatible row");
+    assert_eq!(refused.data.expect("reason")["reason"], "drop_no_matching_field");
+    let choices = ok(
+        world,
+        "editor.outliner_drop_asset",
+        json!({ "entity": target.to_bits(), "path": path }),
+    );
+    assert_eq!(choices["status"], "choose_field");
+    let fields = choices["fields"].as_array().expect("choices");
+    assert_eq!(fields.len(), 2);
+    assert_eq!(fields[0]["field"], "textures.albedo");
+    assert_eq!(fields[1]["field"], "textures.normal");
+    assert_eq!(depth(world), 0);
+
+    let refused = call(
+        world,
+        "editor.outliner_drop_asset",
+        json!({ "entity": target.to_bits(), "path": path, "component": fields[0]["component"], "field": "textures.locked" }),
+    )
+    .expect_err("read-only field");
+    assert_eq!(refused.data.expect("reason")["reason"], "drop_field_incompatible");
+
+    let at = row_center(world, target);
+    ui.hold_asset(world, path, at);
+    ui.release_asset(world, at);
+    assert_eq!(depth(world), 0, "a menu choice is required before editing");
+    assert!(ui.labels.iter().any(|(text, _)| text.contains("textures.albedo")));
+    ui.key(world, at, Key::Escape, Modifiers::NONE);
+    assert_eq!(depth(world), 0, "cancel leaves the fields untouched");
+    assert!(!ui.labels.iter().any(|(text, _)| text.contains("textures.albedo")));
+
+    // Clearing the refusal above the list shifts the row before the next drag.
+    let at = row_center(world, target);
+    ui.hold_asset(world, path, at);
+    ui.release_asset(world, at);
+    assert!(ui.labels.iter().any(|(text, _)| text.contains("textures.normal")));
+    ui.key(world, at, Key::ArrowDown, Modifiers::NONE);
+    ui.key(world, at, Key::Enter, Modifiers::NONE);
+    assert_eq!(
+        world.get::<Surface>(target).expect("surface").textures.normal,
+        path
+    );
+    assert_eq!(depth(world), 1);
+    assert!(undo_world(world));
+
+    let chosen = ok(
+        world,
+        "editor.outliner_drop_asset",
+        json!({ "entity": target.to_bits(), "path": path, "component": fields[0]["component"], "field": fields[0]["field"] }),
+    );
+    assert_eq!(chosen["status"], "assigned");
+    assert_eq!(
+        world.get::<Surface>(target).expect("surface").textures.albedo,
+        path
+    );
+    assert_eq!(depth(world), 1);
 }
 
 /// The refusal's `data.hierarchy_error` (the catalog code `F000x` is in `data.code`, ADR-1354).

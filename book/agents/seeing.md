@@ -37,20 +37,27 @@ seeing.screenshot { "target": "window", "timeout_ms": 30000 }
   to 256×144; the HUD is off unless `hud: true`. The reply adds `camera` (the entity). A camera
   spawned this frame has no view yet: step a frame first (`screenshot_camera_not_rendered`).
 - `target: "ui"` renders the runtime UI layer (the window overlay layer `ui`) alone over
-  transparent black, laid out for `width` × `height` (default 1280×720) and `layout`, with no
-  scene under it: every pixel the UI leaves alone has alpha 0. An app without a UI layer answers
-  `screenshot_no_ui_layer`. Safe-area previews are the editor's UI designer
-  (`editor.ui_designer_*`).
-- `overlays` draws debug outlines over the picture of any target, after the display calibration
-  and with no depth test (an outline inside a wall still shows): `"colliders"` (every
-  `Collider`: box edges, sphere / capsule / cylinder / cone rings, trimesh edges, heightfield
-  grid, compound children; convex hulls as their bounding box; solid green, sensors cyan),
-  `"light_radii"` (point-light radius circles, spot-light cones; yellow), `"bounds"` (every
-  `MeshRenderer`'s mesh box; orange) and `"grid"` (1 m, ±10 m on Y = 0). The reply adds
-  `overlay_pixels`, the pixels they drew. `"selection"` and `"labels"` draw editor state: they
-  answer `F0013` with reason `overlay_needs_editor`; use `editor.set_viewport { colliders,
-  light_radii, bounds, labels }` and `editor.capture_viewport` in the editor. Overlays need a
-  camera view to project through (`screenshot_no_view` before the first frame).
+  transparent black, laid out for `width` × `height` (default 1280×720), `layout`, and optional
+  `safe_area: [left, top, right, bottom]` physical-pixel insets (ADR-11556), with no scene under
+  it: every pixel the UI leaves alone has alpha 0. `safe_area` insets must be non-negative
+  integers that leave positive width and height (`F0002` otherwise); when supplied, the reply
+  echoes `safe_area` and `SafeAreaPadding` roots lay out inside those insets (the host's prior
+  `UiOutput::safe_area` is restored after capture). An app without a UI layer answers
+  `screenshot_no_ui_layer`.
+- `overlays` draws debug outlines over the picture of any target, after the display calibration.
+  By default overlays depth-test against the rendered scene depth buffer (`overlay_depth_test:
+  true`, ADR-11556), including scaled internal render targets (`FrameExtent::internal` /
+  `FrameQuality::scaled_extent`), so outlines behind opaque geometry are occluded; offscreen depth
+  readback failures are surfaced as errors instead of silently drawing x-ray; pass
+  `overlay_depth_test: false` for x-ray overlays: `"colliders"` (every `Collider`: box edges, sphere / capsule /
+  cylinder / cone rings, convex hull ridge edges plus a world-space hull label, trimesh edges,
+  heightfield grid, compound children; solid green, sensors cyan), `"light_radii"` (point-light
+  radius circles, spot-light cones; yellow), `"bounds"` (every `MeshRenderer`'s mesh box; orange)
+  and `"grid"` (1 m, ±10 m on Y = 0). The reply adds `overlay_pixels`, the pixels they drew.
+  `"selection"` and `"labels"` are handled by the runtime marks wrapper (`seeing_marks`,
+  ADR-9461; see below); calling the base screenshot path without the wrapper answers `F0013`
+  with reason `overlay_needs_editor`. Overlays need a camera view to project through
+  (`screenshot_no_view` before the first frame).
 - `view_mode` needs the editor renderer's debug passes — this build answers `F0013` instead of
   pretending.
 
@@ -219,3 +226,12 @@ seeing.screenshot { "target": "offscreen", "overlays": ["labels", "selection"], 
 | `F0003`, `data.reason` `screenshot_no_view` | no camera view was extracted yet: spawn a `Camera` and `play.step` once |
 
 These two are answered before the capture runs, so a wrong selection costs no frame.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+seeing.pick_entity {"x": 640, "y": 360}
+```

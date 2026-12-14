@@ -103,8 +103,6 @@ pub(super) struct ForwardInputs<'a> {
     pub(super) draws: &'a [Draw],
     pub(super) opaque_ix: &'a [usize],
     pub(super) blend_ix: &'a [usize],
-    /// The sky layer's draws, in submission order (ADR-10908).
-    pub(super) sky_ix: &'a [usize],
     pub(super) graph_sets: &'a GraphSets,
     pub(super) gpu_color: &'a Option<GpuColor>,
     pub(super) glass_pipes: &'a Option<(glass_gpu::GlassSet, wgpu::BindGroupLayout)>,
@@ -132,7 +130,10 @@ pub(super) struct ForwardInputs<'a> {
     pub(super) internal_w: u32,
     pub(super) internal_h: u32,
     pub(super) samples: u32,
-    pub(super) pre_exposure: f32,
+    /// The color attachment's clear value (`FrameModes::clear_color`).
+    pub(super) clear_color: wgpu::Color,
+    /// The view clears to a solid color: no sky draws behind the geometry.
+    pub(super) solid_clear: bool,
     pub(super) airless: bool,
     pub(super) canopy_cheap: bool,
     pub(super) in_pass_stamps: bool,
@@ -158,12 +159,65 @@ pub(super) struct ForwardState<'a> {
 
 /// The colour an uncovered pixel clears to. A linear HDR clear is radiance too: pre-exposed like the
 /// draws.
-pub(super) fn forward_clear(pre_exposure: f32) -> wgpu::Color {
+fn forward_clear(pre_exposure: f32) -> wgpu::Color {
     let k = f64::from(pre_exposure);
     wgpu::Color {
         r: 0.02 * k,
         g: 0.02 * k,
         b: 0.025 * k,
+        a: 1.0,
+    }
+}
+
+/// One display-encoded channel back to linear with the 2.2 power the forward shaders use
+/// (`utils.wgsl` `decode_srgb`), so a cleared pixel and a shaded pixel of the same display value
+/// land on the same sRGB target value.
+fn decode_srgb(encoded: f32) -> f32 {
+    encoded.max(0.0).powf(2.2)
+}
+
+/// The frame's color clear value: [`forward_clear`] when the sky fills the background, else the
+/// view's solid color `solid` (linear display-referred, `PostSettings::clear_color`).
+///
+/// - A linear HDR frame writes the radiance that reads `solid` after the post stack's exposure:
+///   `solid / post_exposure`, pre-exposed like every other draw. The post stack's display
+///   transform then prints it like every other pixel.
+/// - A display-referred frame tonemaps in the forward shader with the default display
+///   transform, so the clear is that transform of `solid`, computed here: display-encoded for a
+///   target the shader encodes (`encode_target`), decoded to linear for an sRGB target, whose
+///   hardware encodes.
+///
+/// Either way the background does not depend on the exposure.
+pub(super) fn background_clear(
+    solid: Option<[f32; 3]>,
+    linear_hdr: bool,
+    post_exposure: f32,
+    pre_exposure: f32,
+    encode_target: bool,
+) -> wgpu::Color {
+    let Some(solid) = solid else {
+        return forward_clear(pre_exposure);
+    };
+    let solid = solid.map(|c| if c.is_finite() { c.max(0.0) } else { 0.0 });
+    let rgb = if linear_hdr {
+        let scale = pre_exposure / post_exposure.max(f32::MIN_POSITIVE);
+        solid.map(|c| c * scale)
+    } else {
+        let display = crate::tonemap::display_look(
+            crate::tonemap::tonemap_agx(solid),
+            crate::DEFAULT_LOOK_CONTRAST,
+            crate::DEFAULT_LOOK_SATURATION,
+        );
+        if encode_target {
+            display
+        } else {
+            display.map(decode_srgb)
+        }
+    };
+    wgpu::Color {
+        r: f64::from(rgb[0]),
+        g: f64::from(rgb[1]),
+        b: f64::from(rgb[2]),
         a: 1.0,
     }
 }
@@ -215,7 +269,6 @@ pub(super) fn record_forward(
         draws,
         opaque_ix,
         blend_ix,
-        sky_ix,
         graph_sets,
         gpu_color,
         glass_pipes,
@@ -241,7 +294,8 @@ pub(super) fn record_forward(
         internal_w,
         internal_h,
         samples,
-        pre_exposure,
+        clear_color,
+        solid_clear,
         airless,
         canopy_cheap,
         in_pass_stamps,
@@ -282,7 +336,7 @@ pub(super) fn record_forward(
                 load: if target.load_color || vis_resolved || subsurface_drawn {
                     wgpu::LoadOp::Load
                 } else {
-                    wgpu::LoadOp::Clear(forward_clear(pre_exposure))
+                    wgpu::LoadOp::Clear(clear_color)
                 },
                 store: wgpu::StoreOp::Store,
             },
@@ -320,14 +374,31 @@ pub(super) fn record_forward(
     let sc_y = (draw_vp[1] as u32).min(attach_h.saturating_sub(1));
     let sc_w = (draw_vp[2] as u32).clamp(1, attach_w - sc_x);
     let sc_h = (draw_vp[3] as u32).clamp(1, attach_h - sc_y);
-    // The color target the draw records name (ADR-8224).
+    // The color/depth targets the draw records name (ADR-8224, ADR-11559, ADR-11724): color
+    // attachment, MSAA resolve image when `msaa_color` resolves, then depth when stored.
     let target_name = match (msaa_color.is_some(), linear_hdr) {
         (true, _) => "msaa_color",
         (false, true) => "hdr_color",
         (false, false) => "output",
     };
+    let opaque_targets: &'static [&'static str] =
+        match (msaa_color.is_some(), linear_hdr, msaa_depth.is_some()) {
+            (true, true, true) => &["msaa_color", "hdr_color", "msaa_depth"],
+            (true, true, false) => &["msaa_color", "hdr_color", "depth"],
+            (true, false, true) => &["msaa_color", "output", "msaa_depth"],
+            (true, false, false) => &["msaa_color", "output", "depth"],
+            (false, true, true) => &["hdr_color", "msaa_depth"],
+            (false, true, false) => &["hdr_color", "depth"],
+            (false, false, true) => &["output", "msaa_depth"],
+            (false, false, false) => &["output", "depth"],
+        };
+    let blended_replacement_targets: &'static [&'static str] = match (msaa_color.is_some(), linear_hdr) {
+        (true, _) => &["msaa_color"],
+        (false, true) => &["hdr_color"],
+        (false, false) => &["output"],
+    };
     let mut tally = crate::frame_stats::DrawTally::with_texture_table(texture_table_group.as_ref())
-        .recording("forward", "opaque", target_name);
+        .recording_targets("forward", "opaque", target_name, opaque_targets);
     tally.set_bind_group(&mut pass, 0, view_bg, &[]);
     pass.set_viewport(draw_vp[0], draw_vp[1], draw_vp[2], draw_vp[3], 0.0, 1.0);
     pass.set_scissor_rect(sc_x, sc_y, sc_w, sc_h);
@@ -534,12 +605,13 @@ pub(super) fn record_forward(
     }
     // Sky behind the opaque geometry. A view composited over an earlier one
     // (`load_color`) keeps what is already there; no IBL means no sky to show.
-    if scene.ibl && !target.load_color && !sky_pass && !airless {
+    // A solid clear color stands in for the sky.
+    if scene.ibl && !target.load_color && !sky_pass && !airless && !solid_clear {
         pass.set_pipeline(sky_pipe);
         pass.set_bind_group(0, view_bg, &[]);
         pass.draw(0..3, 0..1);
     }
-    if let Some(sky) = physical_sky {
+    if let Some(sky) = physical_sky.filter(|_| !solid_clear) {
         // The sky samples opaque depth, so release its attachment first. Its old late
         // replacement erased additive/alpha-blended meshes wherever depth stayed clear.
         drop(pass);
@@ -551,11 +623,10 @@ pub(super) fn record_forward(
         pass.set_scissor_rect(sc_x, sc_y, sc_w, sc_h);
     }
     // The sky layer (ADR-10908): over the sky background, under every other blended draw.
-    if !sky_ix.is_empty() {
+    if draws.iter().any(|draw| draw.visible && draw.sky_layer) {
         record_sky_layer(
             &mut pass,
             &SkyLayerDraws {
-                sky_ix,
                 draws,
                 entries,
                 meshes,
@@ -566,6 +637,11 @@ pub(super) fn record_forward(
                 pipes,
                 texture_table_group,
                 target_name,
+                targets: if physical_sky.is_some() {
+                    blended_replacement_targets
+                } else {
+                    opaque_targets
+                },
                 viewport: draw_vp,
             },
             &mut mesh_binds,
@@ -651,7 +727,13 @@ pub(super) fn record_forward(
                 ..Default::default()
             });
             let mut front_tally =
-                crate::frame_stats::DrawTally::with_texture_table(texture_table_group.as_ref());
+                crate::frame_stats::DrawTally::with_texture_table(texture_table_group.as_ref())
+                    .recording_targets(
+                        "forward",
+                        "translucent",
+                        "glass_front_transmittance",
+                        &["glass_front_transmittance", "glass_front_depth"],
+                    );
             front_tally.set_bind_group(&mut front, 0, view_bg, &[]);
             front.set_viewport(draw_vp[0], draw_vp[1], draw_vp[2], draw_vp[3], 0.0, 1.0);
             front.set_scissor_rect(sc_x, sc_y, sc_w, sc_h);
@@ -673,17 +755,23 @@ pub(super) fn record_forward(
                     missing_draw_entry(&entries.skips, "material", draw.material);
                     continue;
                 };
-                front_tally.set_pipeline(
+                front_tally.set_pipeline_named(
                     &mut front,
                     if draw.cull_off {
                         transmit_front_pipe_ds.get()
                     } else {
                         transmit_front_pipe.get()
                     },
+                    if draw.cull_off {
+                        "glass_front_double_sided"
+                    } else {
+                        "glass_front"
+                    },
                 );
                 front_tally.set_bind_group(&mut front, 1, &object.bg, &[]);
                 front_tally.set_bind_group(&mut front, 2, &material.bg, material.offsets());
                 front_binds.mesh(&mut front, &mesh.vb, &mesh.ib);
+                front_tally.identify(|| draw_identity(draw));
                 front_tally.draw_indexed(&mut front, mesh.indices(), mesh.base_vertex, 0..1);
             }
             draw_counts.translucent = draw_counts.translucent.plus(front_tally.finish());
@@ -718,11 +806,20 @@ pub(super) fn record_forward(
         pass.set_viewport(draw_vp[0], draw_vp[1], draw_vp[2], draw_vp[3], 0.0, 1.0);
         pass.set_scissor_rect(sc_x, sc_y, sc_w, sc_h);
     }
+    // Translucent draws that stay in the original forward pass share its resolve target and stored
+    // depth attachment; any replacement pass (`physical_sky`, `oit`, or `refract`) binds read-only
+    // depth (`depth_ops: None`) and `resolve_target: None` (ADR-11724).
+    let translucent_targets: &'static [&'static str] =
+        if physical_sky.is_none() && oit.is_none() && refract.is_none() {
+            opaque_targets
+        } else {
+            blended_replacement_targets
+        };
     // With the front layer, a run of consecutive transmissive draws multiplies first and
     // adds its panes' own light after (`deferred`), flushed before any other blended
     // draw and at the end. Without it each pane adds right after its multiply.
     let mut tally = crate::frame_stats::DrawTally::with_texture_table(texture_table_group.as_ref())
-        .recording("forward", "translucent", target_name);
+        .recording_targets("forward", "translucent", target_name, translucent_targets);
     let defer_adds = front_views.is_some();
     let mut deferred: Vec<usize> = Vec::new();
     // `forward_glass`: the translucent section below, timed inside the pass.
@@ -971,7 +1068,6 @@ pub(super) fn record_forward(
 
 /// What [`record_sky_layer`] draws with.
 struct SkyLayerDraws<'a, 'p> {
-    sky_ix: &'a [usize],
     draws: &'a [Draw],
     entries: &'a lifecycle::EntryLifecycle,
     meshes: &'a crate::key_hash::KeyMap<u64, MeshEntry>,
@@ -982,28 +1078,30 @@ struct SkyLayerDraws<'a, 'p> {
     film: &'a thin_film_gpu::FilmFrame,
     texture_table_group: &'a Option<wgpu::BindGroup>,
     target_name: &'static str,
+    /// The attachments of the pass the layer draws into: the forward pass's own list, or the
+    /// replacement blended run's color target after `physical_sky` (read-only depth, no resolve).
+    targets: &'static [&'static str],
     viewport: [f32; 4],
 }
 
-/// The sky layer (`LabMaterial::sky_layer`, ADR-10908): the frame's blended sky-layer draws in
-/// submission order, with the viewport's depth range collapsed onto the far plane. Every fragment
-/// lands at depth 1, so the blended pipelines' `LessEqual` test passes only where the depth is
-/// still the clear (no opaque surface: the sky), and nothing writes depth. Restores the full
-/// depth range for the draws after it. A draw whose blend variant is not built yet waits a frame.
+/// The sky layer (`LabMaterial::sky_layer`, ADR-10908): the frame's visible `Draw::sky_layer`
+/// draws in submission order (draw list order), with the viewport's depth range collapsed onto the
+/// far plane. Every fragment lands at depth 1, so the blended pipelines' `LessEqual` test passes
+/// only where the depth is still the clear (no opaque surface: the sky), and nothing writes depth.
+/// Restores the full depth range for the draws after it. A draw whose blend variant is not built yet waits a frame.
 fn record_sky_layer(
     pass: &mut wgpu::RenderPass<'_>,
     sky: &SkyLayerDraws<'_, '_>,
     mesh_binds: &mut crate::submission::PassBinds,
     draw_counts: &mut crate::frame_stats::FrameDrawCounts,
 ) {
-    let _span = tracing::info_span!("sky_layer", draws = sky.sky_ix.len()).entered();
+    let _span = tracing::info_span!("sky_layer").entered();
     let [x, y, w, h] = sky.viewport;
     pass.set_viewport(x, y, w, h, 1.0, 1.0);
     let mut tally = crate::frame_stats::DrawTally::with_texture_table(sky.texture_table_group.as_ref())
-        .recording("forward", "translucent", sky.target_name);
+        .recording_targets("forward", "translucent", sky.target_name, sky.targets);
     let p = sky.pipes;
-    for &draw_index in sky.sky_ix {
-        let draw = &sky.draws[draw_index];
+    for draw in sky.draws.iter().filter(|draw| draw.visible && draw.sky_layer) {
         let Some(mesh) = sky.meshes.get(&draw.mesh) else {
             missing_draw_entry(&sky.entries.skips, "mesh", draw.mesh);
             continue;

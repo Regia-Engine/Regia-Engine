@@ -1,0 +1,15 @@
+(
+    format_version: 1,
+    asset: "textures/terrain_rock_height.png",
+    origin: Generated(
+        generator: "regia_templates:texgen/terrain_rock",
+        seed: 32259,
+        params_hash: "b3:709479a2efba3bf2edcb0a3f10af028fe7e9ccecfb33d31d9cef438e978a00ba",
+    ),
+    license: "CC0-1.0",
+    attribution_required: false,
+    attribution_text: None,
+    copyright_holder: Some("Sphenisca Regia LLC"),
+    created: "2026-12-02",
+    content_hash: "b3:bcb0804c5f419e73655ef66f9a2bbb35144cd530fcbf5b7ec7eed5c36cca6f6c",
+)

@@ -37,7 +37,8 @@
 
 use std::collections::BTreeMap;
 
-use super::{Lane, LockstepError, LockstepHost, LockstepSeat, Outgoing, SeatId};
+use super::replay::{LsRecord, LsReplayError};
+use super::{Lane, LockstepError, LockstepFrame, LockstepHost, LockstepSeat, Outgoing, SeatId};
 use crate::client::NetClient;
 use crate::connection::{Channel, SendError};
 use crate::payload::NetGame;
@@ -246,6 +247,93 @@ pub fn seat_receive<G: LockstepCarrier>(
 ) -> Option<Result<(), LockstepError>> {
     let bytes = G::unwrap(message)?;
     Some(seat.receive(channel_lane(channel), bytes, now_ms))
+}
+
+/// What one [`send_spectators`] pass handed out (N-27, ADR-11576).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SpectatorFeedReport {
+    /// Agreed frames in the pass's feed message.
+    pub frames: u32,
+    /// Spectator connections the message went to.
+    pub spectators: u32,
+    /// Spectator connections that refused it (the hold was over its byte cap, or the
+    /// connection is going). Their feed has a hole from here: drop them or send them a state.
+    pub refused: u32,
+}
+
+/// Feeds the frames `host` agreed this pass to every spectator connection of `server`, the
+/// lockstep side of spectating (N-27, ADR-11576). Call it once per pass, after the frames are
+/// built ([`LockstepHost::poll_frame`]) and before `flush`, with the host's tick, even when the
+/// pass built none: the server counts the spectator delay in that tick
+/// ([`NetServer::set_spectator_tick`]), so every spectator gets each frame
+/// `ServerConfig::spectator_delay_ticks` lockstep ticks after the seats did, the same delay a
+/// replication spectator's state has.
+///
+/// The frames go as one message on the reliable game channel (exactly once, in order): the
+/// frames as `.lsreplay` Inputs records in the file's own record framing, oldest first, so a
+/// spectator can read them with [`spectator_receive`] and write them straight into a replay. A
+/// spectator holds no seat: it never appears in [`SeatPeers`], its client sends no inputs
+/// (`NetClient::send_input`), and nothing it sends is a lockstep payload the host takes. One
+/// that joins mid-match gets the frames from its join on; a game that needs it to see the
+/// match from the start sends it a Full record first ([`send_spectator_record`]).
+pub fn send_spectators<G: LockstepCarrier, S: DatagramSocket>(
+    server: &mut NetServer<G, S>,
+    frames: &[LockstepFrame<G::Input>],
+    host_tick: u64,
+) -> Result<SpectatorFeedReport, LsReplayError> {
+    let _span = tracing::trace_span!("regia_net::lockstep_spectators", frames = frames.len()).entered();
+    server.set_spectator_tick(host_tick);
+    let mut report = SpectatorFeedReport::default();
+    if frames.is_empty() {
+        return Ok(report);
+    }
+    let mut bytes = Vec::new();
+    for frame in frames {
+        let record = LsRecord::Inputs(super::replay::inputs_record(frame)?);
+        bytes.extend_from_slice(&super::replay::encode_one_record(&record)?);
+    }
+    report.frames = frames.len() as u32;
+    let message = G::wrap(bytes);
+    for peer in spectator_peers(server) {
+        report.spectators += 1;
+        if server.send(peer, Channel::GAME_RPC, &message).is_err() {
+            report.refused += 1;
+        }
+    }
+    Ok(report)
+}
+
+/// Sends one record to one spectator, through the same delay as the feed: a Full record (the
+/// match state, for one that joined mid-match) or the match's Abort. Send a Full before the
+/// first feed message the spectator is to step from, at a tick no later than that message's.
+pub fn send_spectator_record<G: LockstepCarrier, S: DatagramSocket>(
+    server: &mut NetServer<G, S>,
+    peer: PeerId,
+    record: &LsRecord,
+) -> Result<(), LsReplayError> {
+    let bytes = super::replay::encode_one_record(record)?;
+    server
+        .send(peer, Channel::GAME_RPC, &G::wrap(bytes))
+        .map_err(|e| LsReplayError::Invalid(format!("{peer}: the feed record was not sent: {e}")))
+}
+
+/// The spectator connections of `server`, ascending.
+fn spectator_peers<G: NetGame, S: DatagramSocket>(server: &NetServer<G, S>) -> Vec<PeerId> {
+    server
+        .session()
+        .peers()
+        .filter(|p| p.role == crate::handshake::PeerRole::Spectator)
+        .map(|p| p.id)
+        .collect()
+}
+
+/// Reads a feed message a spectator's connection delivered ([`send_spectators`]): its records,
+/// oldest first. `None` when the message is not a lockstep payload (the game handles it).
+pub fn spectator_receive<G: LockstepCarrier>(
+    message: &G::Message,
+) -> Option<Result<Vec<LsRecord>, LsReplayError>> {
+    let bytes = G::unwrap(message)?;
+    Some(super::replay::decode_records(bytes))
 }
 
 /// What [`SeatPeers::on_event`] did with a server event for a seat's connection.

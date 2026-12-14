@@ -11,6 +11,9 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+# The lockstep math, float rules, FTZ/DAZ guard, state codec and the word mix moved into the physics core
+# (ADR-14144); this crate re-exports them under their old paths, so every caller and golden keeps its bits.
+regia_phys_core = { workspace = true }
 # Pure-Rust transcendentals with the exact bits Direct Order 27's sim runs today. The workspace pins
 # it exactly (`=0.2.16`): a patch release could move a transcendental by one ulp and desync a lockstep
 # match between builds, so a bump is a sim-version change (ADR-8012 A-4).
@@ -35,6 +38,9 @@ serde_json = { workspace = true }
 glam = { workspace = true }
 # The match-rules golden (ADR-8503). A dev-dependency cycle: regia_rules depends on this crate.
 regia_rules = { workspace = true }
+# The FTZ planting hook for this crate's own guard tests (harness, golden fp_env_tests): the hook moved into
+# the physics core with `fpu`, where `cfg(test)` of this crate no longer reaches it (ADR-14144).
+regia_phys_core = { workspace = true, features = ["fp-test-hooks"] }
 
 [target.'cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))'.dependencies]
 # Thread CPU clock for the tick profiler (ADR-8498). Already a workspace dependency.
@@ -53,4 +59,10 @@ serde = []
 # `fpu::set_flush_to_zero_for_tests`: plants FTZ on the calling thread so a test can prove a guard
 # resets it (the sim host's thread-start guard, ADR-8526). Dev-dependencies only; never a runtime
 # feature.
-fp-test-hooks = []
+fp-test-hooks = ["regia_phys_core/fp-test-hooks"]
+
+# The browser half of the web lockstep corpus (ADR-11354): a cdylib with plain exports and no imports, built for
+# wasm32-unknown-unknown and served to a browser by the `web_lockstep_matrix` example.
+[[example]]
+name = "web_lockstep_wasm"
+crate-type = ["cdylib"]

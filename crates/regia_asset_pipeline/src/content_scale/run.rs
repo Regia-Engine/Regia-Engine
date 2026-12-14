@@ -334,7 +334,8 @@ pub fn run_log(size: u64, bounds: AsyncWriterBounds, dir: &Path) -> ScaleRow {
     // A session writes records of its own (a header); count only this run's lines.
     let mut baseline = 0_u64;
     for peer in &peers {
-        if let Err(e) = peer.flush() {
+        // A file-backed writer cannot stall, and the burst can leave the queue full: drain it all.
+        if let Err(e) = peer.flush_bounded(usize::MAX) {
             return io_failed(Workload::Log, size, &e);
         }
         baseline += peer.diagnostics().written_records;
@@ -356,7 +357,8 @@ pub fn run_log(size: u64, bounds: AsyncWriterBounds, dir: &Path) -> ScaleRow {
     let mut written_bytes = 0_u64;
     let mut incomplete = false;
     for peer in &peers {
-        if let Err(e) = peer.flush() {
+        // A file-backed writer cannot stall, and the burst can leave the queue full: drain it all.
+        if let Err(e) = peer.flush_bounded(usize::MAX) {
             return io_failed(Workload::Log, size, &e);
         }
         let d = peer.diagnostics();

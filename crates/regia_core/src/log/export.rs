@@ -44,6 +44,7 @@ pub fn observed_time_unix_nano(unix_ms: u64) -> u64 {
 /// One JSON document of `records` in a stable field order.
 ///
 /// The body is the message string. A newline inside it stays inside that string.
+/// Text fields redact local network identifiers; numeric correlation and field order remain intact.
 #[must_use]
 pub fn export_json(records: &[LogRecord]) -> String {
     let mut out = String::from("{\"schema\":\"");
@@ -165,12 +166,12 @@ fn write_str_field(out: &mut String, name: &str, value: &str) {
     out.push_str(",\"");
     out.push_str(name);
     out.push_str("\":");
-    push_json_str(out, value);
+    push_json_str(out, &crate::privacy::redact_local_network(value));
 }
 
 fn write_opt_str(out: &mut String, value: Option<&str>) {
     match value {
-        Some(text) => push_json_str(out, text),
+        Some(text) => push_json_str(out, &crate::privacy::redact_local_network(text)),
         None => out.push_str("null"),
     }
 }

@@ -411,6 +411,9 @@ pub struct TerrainEditLayers {
     /// Base material weights, sparse. A missing sample is channel 0 at weight 1. An explicit
     /// all-zero sample is stored and falls back to channel 0 when the folded sum is 0.
     base_weights: Arc<BTreeMap<usize, [f32; MAX_LAYERS]>>,
+    /// Runtime-only material baselines captured during this editing session. Older undo
+    /// snapshots inherit these captures; their values also live in the persisted base weights.
+    weight_captures: Arc<BTreeMap<usize, [f32; MAX_LAYERS]>>,
     layers: Vec<EditLayer>,
     /// The layer strokes write into; `None` writes the base.
     active: Option<u32>,
@@ -469,6 +472,7 @@ impl TerrainEditLayers {
             base,
             base_changes: Arc::new(BTreeMap::new()),
             base_weights: Arc::new(BTreeMap::new()),
+            weight_captures: Arc::new(BTreeMap::new()),
             layers: Vec::new(),
             active: None,
             next_id: 1,
@@ -634,6 +638,150 @@ impl TerrainEditLayers {
         }
         self.base_changes = live.base_changes.clone();
         self.published = live.published.clone();
+        for (&index, &base) in live.weight_captures.iter() {
+            if !self.weight_captures.contains_key(&index) {
+                if !is_default_base(&base) {
+                    Arc::make_mut(&mut self.base_weights).entry(index).or_insert(base);
+                }
+                Arc::make_mut(&mut self.weight_captures).insert(index, base);
+            }
+        }
+    }
+
+    /// Evaluates the visible material mix at `index` from pre-stroke painted weights, optionally
+    /// substituting one channel's pre-stroke byte.
+    fn captured_weight_base_from_painted(
+        &self,
+        terrain: &Terrain,
+        index: usize,
+        mut painted: [f32; MAX_LAYERS],
+        before_channel: Option<(usize, u8)>,
+    ) -> [f32; MAX_LAYERS] {
+        let (col, row) = (index as u32 % self.width, index as u32 / self.width);
+        if let Some((channel, value)) = before_channel
+            && let Some(weight) = painted.get_mut(channel)
+        {
+            *weight = f32::from(value) / 255.0;
+        }
+        let [x, z] = terrain.map.sample_to_world(col, row);
+        let slope = terrain.map.normal_at(x, z)[1].clamp(-1.0, 1.0).acos();
+        let height = terrain.map.height_at_sample(i64::from(col), i64::from(row));
+        let blended = terrain.layers.blend_painted(slope, height, &painted);
+        let mut base = [0.0; MAX_LAYERS];
+        for (slot, value) in base.iter_mut().zip(blended) {
+            *slot = value;
+        }
+        base
+    }
+
+    /// Capture only newly authored material samples, using the same blend as the viewport.
+    /// A brush supplies its raw before-channel because its preview has already landed.
+    fn capture_weight_base(
+        &mut self,
+        terrain: &Terrain,
+        paint: Option<&crate::TerrainPaint>,
+        index: usize,
+        before_channel: Option<(usize, u8)>,
+    ) {
+        if index >= self.samples()
+            || self.base_weights.contains_key(&index)
+            || self.weight_captures.contains_key(&index)
+            || self.layers.iter().any(|layer| layer.weights.contains_key(&index))
+        {
+            return;
+        }
+        let (col, row) = (index as u32 % self.width, index as u32 / self.width);
+        let painted = paint.map_or([0.0; MAX_LAYERS], |p| p.0.sample(col, row));
+        let base = self.captured_weight_base_from_painted(terrain, index, painted, before_channel);
+        if !is_default_base(&base) {
+            Arc::make_mut(&mut self.base_weights).insert(index, base);
+        }
+        Arc::make_mut(&mut self.weight_captures).insert(index, base);
+    }
+
+    /// Computes the `TerrainPaint` bytes that [`absorb_world_stroke`] and [`publish_weights`]
+    /// will store at sample `index` if the active edit target moves `channel` from `before`
+    /// to `after`.
+    ///
+    /// `orig_paint` holds the bytes of every channel at `index` as the commit will read them
+    /// (pre-stroke bytes plus other writers' changes; `channel` is replaced by `before`) and
+    /// is read only when the sample has not been captured into the stack yet. Returns `None`
+    /// when `index` or `channel` is out of range, the delta is non-finite, or the active
+    /// target refuses writes (locked, hidden, or procgen-owned).
+    #[must_use]
+    pub fn preview_weight_stroke_sample(
+        &self,
+        terrain: &Terrain,
+        index: usize,
+        channel: usize,
+        before: u8,
+        after: u8,
+        orig_paint: &[u8; MAX_LAYERS],
+    ) -> Option<[u8; MAX_LAYERS]> {
+        if index >= self.samples() || channel >= MAX_LAYERS {
+            return None;
+        }
+        let target = self.active;
+        self.check_target(target).ok()?;
+        let base = if self.base_weights.contains_key(&index)
+            || self.weight_captures.contains_key(&index)
+            || self.layers.iter().any(|layer| layer.weights.contains_key(&index))
+        {
+            self.base_weight(index)
+        } else {
+            let painted = orig_paint.map(|b| f32::from(b) / 255.0);
+            self.captured_weight_base_from_painted(terrain, index, painted, Some((channel, before)))
+        };
+        let old = match target {
+            Some(id) => self
+                .layer(id)
+                .and_then(|l| l.weights.get(&index))
+                .copied()
+                .unwrap_or([0.0; MAX_LAYERS]),
+            None => base,
+        };
+        let opacity = target.and_then(|id| self.layer(id)).map_or(1.0, |l| l.opacity);
+        let mut next = old;
+        next[channel] += (f32::from(after) - f32::from(before)) / (255.0 * opacity);
+        if next.iter().any(|c| !c.is_finite()) {
+            return None;
+        }
+        let mut w = if target.is_none() { next } else { base };
+        for layer in &self.layers {
+            if !layer.enabled || layer.opacity <= 0.0 {
+                continue;
+            }
+            let delta = if Some(layer.id) == target {
+                Some(&next)
+            } else {
+                layer.weights.get(&index)
+            };
+            let Some(delta) = delta else {
+                continue;
+            };
+            let layer_opacity = layer.opacity;
+            for (slot, d) in w.iter_mut().zip(delta) {
+                *slot += layer_opacity * *d;
+            }
+        }
+        for slot in &mut w {
+            if *slot < 0.0 {
+                *slot = 0.0;
+            }
+        }
+        let sum: f32 = w.iter().sum();
+        if sum == 0.0 {
+            w = default_base_weight();
+        } else if sum.to_bits() != 1.0f32.to_bits() {
+            for slot in &mut w {
+                *slot /= sum;
+            }
+        }
+        let mut out = [0u8; MAX_LAYERS];
+        for (dst, weight) in out.iter_mut().zip(w) {
+            *dst = (weight * 255.0).round().clamp(0.0, 255.0) as u8;
+        }
+        Some(out)
     }
 
     /// Selects the layer strokes write into (`None`: the base).
@@ -1042,6 +1190,77 @@ impl TerrainEditLayers {
         w
     }
 
+    /// Authors a one-channel material mix at `index` through the active edit target.
+    ///
+    /// `paint` is the published map before editing. Newly authored samples capture its visible
+    /// baseline. The active layer's signed vector compensates its opacity and every other
+    /// enabled layer; the base target compensates the enabled layers. Returns the folded mix
+    /// without publishing it to the world. Callers can stage several samples in a cloned stack
+    /// and validate the resulting quantized mix before installing that stack.
+    ///
+    /// # Errors
+    ///
+    /// A mismatched grid, an invalid sample/channel, a locked, hidden or procgen-owned target,
+    /// or non-finite authored weights. Validation failures do not capture or edit a sample.
+    pub fn fill_weight_sample(
+        &mut self,
+        terrain: &Terrain,
+        paint: Option<&crate::TerrainPaint>,
+        index: usize,
+        channel: usize,
+    ) -> Result<[f32; MAX_LAYERS], EditLayerError> {
+        self.check_map(&terrain.map)?;
+        if channel >= MAX_LAYERS {
+            return Err(EditLayerError::BadWeight);
+        }
+        if index >= self.samples() {
+            return Err(EditLayerError::File(format!(
+                "sample {index} is outside the grid"
+            )));
+        }
+        if let Some(paint) = paint
+            && (paint.0.width() != self.width || paint.0.height() != self.height)
+        {
+            return Err(EditLayerError::File(
+                "the paint map does not match the edit-layer grid".into(),
+            ));
+        }
+        let target = self.check_target(self.active)?;
+        let captured = self.base_weights.contains_key(&index)
+            || self.weight_captures.contains_key(&index)
+            || self.layers.iter().any(|layer| layer.weights.contains_key(&index));
+        let base = if captured {
+            self.base_weight(index)
+        } else {
+            let col = index as u32 % self.width;
+            let row = index as u32 / self.width;
+            let painted = paint.map_or([0.0; MAX_LAYERS], |paint| paint.0.sample(col, row));
+            self.captured_weight_base_from_painted(terrain, index, painted, None)
+        };
+        let mut remaining = if target.is_some() { base } else { [0.0; MAX_LAYERS] };
+        for layer in &self.layers {
+            if !layer.enabled || layer.opacity <= 0.0 || Some(layer.id) == self.active {
+                continue;
+            }
+            if let Some(delta) = layer.weights.get(&index) {
+                for (weight, delta) in remaining.iter_mut().zip(delta) {
+                    *weight += layer.opacity * *delta;
+                }
+            }
+        }
+        let opacity = target.map_or(1.0, |index| self.layers[index].opacity);
+        let mut authored = [0.0; MAX_LAYERS];
+        for (slot, weight) in authored.iter_mut().enumerate() {
+            let desired = if slot == channel { 1.0 } else { 0.0 };
+            *weight = (desired - remaining[slot]) / opacity;
+        }
+        if authored.iter().any(|weight| !weight.is_finite()) {
+            return Err(EditLayerError::BadWeight);
+        }
+        self.capture_weight_base(terrain, paint, index, None);
+        self.paint_weights(self.active, index, &authored)
+    }
+
     /// Sets the base weights (`layer` is `None`) or one layer's signed weight delta at `index`.
     /// A short `channels` slice is padded with 0. The key is dropped when it returns to the
     /// default (base: channel 0 = 1; layer: all zero). Returns the folded weights.
@@ -1307,6 +1526,7 @@ impl TerrainEditLayers {
         Ok(LayerStrokeUndo {
             layer: target.map(|t| self.layers[t].id),
             changes,
+            weight_changes: Vec::new(),
         })
     }
 
@@ -1797,6 +2017,148 @@ fn no_terrain(entity: Entity) -> EditLayerError {
     EditLayerError::NoTerrain(entity.to_bits())
 }
 
+fn ensure_weight_map(
+    world: &mut World,
+    entity: Entity,
+    width: u32,
+    height: u32,
+    planes: u32,
+) -> Result<(), EditLayerError> {
+    let previous = world.get::<crate::TerrainPaint>(entity);
+    if let Some(paint) = previous {
+        if paint.0.width() != width || paint.0.height() != height {
+            return Err(EditLayerError::File("paint grid differs from terrain".into()));
+        }
+        if paint.0.layers() >= planes {
+            return Ok(());
+        }
+    }
+    let mut map =
+        crate::LayerWeightMap::new(width, height, planes).map_err(|e| EditLayerError::File(e.to_string()))?;
+    if let Some(paint) = previous {
+        for layer in 0..paint.0.layers() {
+            for row in 0..height {
+                for col in 0..width {
+                    map.set(layer, col, row, paint.0.get(layer, col, row));
+                }
+            }
+        }
+    }
+    world.entity_mut(entity).insert(crate::TerrainPaint(map));
+    Ok(())
+}
+
+/// Prepares a material stroke on an edit-layer terrain, validating its active target and
+/// initializing or extending the painted map for the selected material channel.
+/// A terrain without edit layers keeps its existing paint-map requirements.
+///
+/// # Errors
+///
+/// Returns `NoTerrain`, the active target's refusal, `BadWeight` for an out-of-range channel,
+/// or `File` for a mismatched paint grid or an unsupported allocation shape.
+pub fn prepare_weight_stroke(
+    world: &mut World,
+    entity: Entity,
+    channel: usize,
+) -> Result<(), EditLayerError> {
+    let _span =
+        tracing::info_span!(target: "regia_terrain", "terrain.edit_layers.prepare_weight_stroke").entered();
+    let terrain = world.get::<Terrain>(entity).ok_or_else(|| no_terrain(entity))?;
+    let (width, height) = (terrain.map.width(), terrain.map.height());
+    let materials = terrain.layers.count().clamp(1, MAX_LAYERS);
+    let Some(stack) = world.get::<TerrainEditLayers>(entity) else {
+        return Ok(());
+    };
+    stack.check_target(stack.active())?;
+    if channel >= MAX_LAYERS {
+        return Err(EditLayerError::BadWeight);
+    }
+    ensure_weight_map(world, entity, width, height, (channel + 1).max(materials) as u32)
+}
+
+/// Publishes authored material samples to the renderer and save path's `TerrainPaint` map.
+/// Samples outside the sparse weight data are left alone. `prev` includes samples removed
+/// by a delete, flatten or undo, so those samples return to the new stack's base weights.
+///
+/// # Errors
+///
+/// Returns `NoTerrain` for a missing terrain or `File` if a weight map cannot be allocated.
+pub fn publish_weights(
+    world: &mut World,
+    entity: Entity,
+    prev: Option<&TerrainEditLayers>,
+) -> Result<(), EditLayerError> {
+    let _span = tracing::info_span!(target: "regia_terrain", "terrain.edit_layers.publish_weights").entered();
+    let terrain = world.get::<Terrain>(entity).ok_or_else(|| no_terrain(entity))?;
+    let (width, height) = (terrain.map.width(), terrain.map.height());
+    let materials = terrain.layers.layers.len().clamp(1, MAX_LAYERS) as u32;
+    let current = world.get::<TerrainEditLayers>(entity);
+    let mut indices = BTreeSet::new();
+    for stack in prev.into_iter().chain(current) {
+        indices.extend(stack.base_weights.keys().copied());
+        for layer in &stack.layers {
+            indices.extend(layer.weights.keys().copied());
+        }
+    }
+    if indices.is_empty() {
+        return Ok(());
+    }
+    let values: Vec<_> = indices
+        .into_iter()
+        .filter(|i| *i < width as usize * height as usize)
+        .map(|i| {
+            (
+                i,
+                current.map_or_else(
+                    || {
+                        prev.map_or_else(default_base_weight, |s| {
+                            s.weight_captures
+                                .get(&i)
+                                .copied()
+                                .unwrap_or_else(|| s.base_weight(i))
+                        })
+                    },
+                    |s| s.folded_weights(i),
+                ),
+            )
+        })
+        .collect();
+    let planes = values
+        .iter()
+        .map(|(_, weights)| {
+            weights
+                .iter()
+                .rposition(|weight| *weight > 0.0)
+                .map_or(1, |i| i as u32 + 1)
+        })
+        .max()
+        .unwrap_or(1)
+        .max(materials);
+    ensure_weight_map(world, entity, width, height, planes)?;
+    if !world.entity(entity).contains::<TerrainEdits>() {
+        world.entity_mut(entity).insert(TerrainEdits::default());
+    }
+    let mut query = world.query::<(&mut crate::TerrainPaint, &mut TerrainEdits)>();
+    let Ok((mut paint, mut edits)) = query.get_mut(world, entity) else {
+        return Ok(());
+    };
+    let mut dirty = None;
+    for (index, weights) in values {
+        let (col, row) = (index as u32 % width, index as u32 / width);
+        for (layer, weight) in weights.into_iter().enumerate() {
+            let value = (weight * 255.0).round().clamp(0.0, 255.0) as u8;
+            if paint.0.get(layer as u32, col, row) != value {
+                paint.0.set(layer as u32, col, row, value);
+                dirty = union(dirty, Some(point_rect(col, row)));
+            }
+        }
+    }
+    if let Some(rect) = dirty {
+        edits.note_paint(rect);
+    }
+    Ok(())
+}
+
 /// Absorbs direct map writes into an entity's base and publishes their canonical composite.
 /// Returns the number of samples recomputed; a terrain without a stack needs no work.
 ///
@@ -1864,6 +2226,14 @@ pub fn apply_op(
         }
     };
     let mut outcome = EditLayerOpOutcome::default();
+    if let EditLayerOp::PaintWeights { index, .. } = op {
+        stack.capture_weight_base(
+            terrain,
+            world.get::<crate::TerrainPaint>(entity),
+            *index as usize,
+            None,
+        );
+    }
     match op {
         EditLayerOp::Create { name, blend } => outcome.layer = Some(stack.create(name, *blend)?),
         EditLayerOp::Set { id, patch } => {
@@ -1930,6 +2300,7 @@ pub fn install_stack(
     }
     let Some(mut next) = next else {
         e.remove::<TerrainEditLayers>();
+        publish_weights(world, entity, prev)?;
         return Ok(0);
     };
     next.unsaved = true;
@@ -1947,6 +2318,7 @@ pub fn install_stack(
     }
     let n = next.recompute_terrain(&mut terrain, &mut edits, region)?;
     world.entity_mut(entity).insert(next);
+    publish_weights(world, entity, prev)?;
     Ok(n)
 }
 
@@ -1968,8 +2340,9 @@ pub fn set_active_layer(world: &mut World, entity: Entity, layer: Option<u32>) -
 
 /// Moves a stroke that landed on `entity` into its edit layers when it has a stack: into `layer`
 /// (`Some(None)`: the base) or, for `None`, the active layer. Returns the composite record (with
-/// its canonical after values) and the layer record. Without a stack, or for a paint or scatter
-/// stroke, the stroke is returned as it is. A refused stroke is reverted.
+/// its canonical after values) and the layer record. Weight strokes publish their folded
+/// material mix and retain authored channel values in the layer record. Without a stack,
+/// or for a scatter stroke, the stroke is returned as it is. A refused stroke is reverted.
 ///
 /// # Errors
 ///
@@ -1980,11 +2353,74 @@ pub fn absorb_world_stroke(
     layer: Option<Option<u32>>,
     undo: StrokeUndo,
 ) -> Result<(StrokeUndo, Option<LayerStrokeUndo>), EditLayerError> {
+    let _span = tracing::info_span!(target: "regia_terrain", "terrain.edit_layers.absorb_stroke").entered();
     if !world
         .get_entity(entity)
         .is_ok_and(|e| e.contains::<TerrainEditLayers>())
     {
         return Ok((undo, None));
+    }
+    if let StrokeUndo::LayerWeight {
+        layer: channel,
+        record,
+    } = &undo
+    {
+        let before = world.get::<TerrainEditLayers>(entity).cloned();
+        let mut stack = before.clone().ok_or_else(|| no_terrain(entity))?;
+        let target = layer.unwrap_or(stack.active);
+        if let Err(err) = stack.check_target(target) {
+            let mut query = world.query::<(&mut Terrain, &mut crate::TerrainPaint, &mut TerrainEdits)>();
+            if let Ok((mut terrain, mut paint, mut edits)) = query.get_mut(world, entity) {
+                undo.restore(&mut terrain, Some(&mut paint), None, &mut edits, true);
+            }
+            return Err(err);
+        }
+        let mut changes = Vec::new();
+        for sample in &record.samples {
+            let index = sample.position.y as usize * stack.width as usize + sample.position.x as usize;
+            let terrain = world.get::<Terrain>(entity).ok_or_else(|| no_terrain(entity))?;
+            stack.capture_weight_base(
+                terrain,
+                world.get::<crate::TerrainPaint>(entity),
+                index,
+                Some((*channel, sample.before)),
+            );
+            let base = stack.base_weight(index);
+            let old = match target {
+                Some(id) => stack
+                    .layer(id)
+                    .and_then(|l| l.weights.get(&index))
+                    .copied()
+                    .unwrap_or([0.0; MAX_LAYERS]),
+                None => stack.base_weight(index),
+            };
+            let mut next = old;
+            let opacity = target.and_then(|id| stack.layer(id)).map_or(1.0, |l| l.opacity);
+            next[*channel] += (f32::from(sample.after) - f32::from(sample.before)) / (255.0 * opacity);
+            if let Err(err) = stack.paint_weights(target, index, &next) {
+                let mut query = world.query::<(&mut Terrain, &mut crate::TerrainPaint, &mut TerrainEdits)>();
+                if let Ok((mut terrain, mut paint, mut edits)) = query.get_mut(world, entity) {
+                    undo.restore(&mut terrain, Some(&mut paint), None, &mut edits, true);
+                }
+                return Err(err);
+            }
+            changes.push(WeightSampleChange {
+                index,
+                before: old,
+                after: next,
+                base,
+            });
+        }
+        world.entity_mut(entity).insert(stack);
+        publish_weights(world, entity, before.as_ref())?;
+        return Ok((
+            undo,
+            Some(LayerStrokeUndo {
+                layer: target,
+                changes: Vec::new(),
+                weight_changes: changes,
+            }),
+        ));
     }
     let StrokeUndo::Height(mut record) = undo else {
         return Ok((undo, None));
@@ -2027,25 +2463,35 @@ pub struct LayerStrokeUndo {
     /// The layer written (`None`: the base).
     pub layer: Option<u32>,
     changes: Vec<LayerSampleChange>,
+    weight_changes: Vec<WeightSampleChange>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct WeightSampleChange {
+    index: usize,
+    before: [f32; MAX_LAYERS],
+    after: [f32; MAX_LAYERS],
+    base: [f32; MAX_LAYERS],
 }
 
 impl LayerStrokeUndo {
     /// Samples changed.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.changes.len()
+        self.changes.len() + self.weight_changes.len()
     }
 
     /// `true` when nothing changed.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.changes.is_empty()
+        self.changes.is_empty() && self.weight_changes.is_empty()
     }
 
     /// Writes the layer values from before (`undo`) or after the stroke. The caller restores the
     /// composite with the stroke's [`StrokeUndo`], then recomputes its dirty rectangle so later
     /// unlayered base changes remain visible. Reconcile raw writes before restoring either
-    /// record. Returns `false` when the layer is gone.
+    /// record. For material strokes, call `publish_weights` after restoring the composite.
+    /// Returns `false` when the layer is gone.
     pub fn restore(&self, stack: &mut TerrainEditLayers, undo: bool) -> bool {
         let target = match self.layer {
             None => None,
@@ -2055,6 +2501,23 @@ impl LayerStrokeUndo {
             },
         };
         let n = stack.samples();
+        for change in &self.weight_changes {
+            Arc::make_mut(&mut stack.weight_captures)
+                .entry(change.index)
+                .or_insert(change.base);
+            if !is_default_base(&change.base) {
+                Arc::make_mut(&mut stack.base_weights)
+                    .entry(change.index)
+                    .or_insert(change.base);
+            }
+            let value = if undo { change.before } else { change.after };
+            // Undo restores authored data even when the layer is now hidden or locked.
+            let weights = match target {
+                None => Arc::make_mut(&mut stack.base_weights),
+                Some(i) => Arc::make_mut(&mut stack.layers[i].weights),
+            };
+            weights.insert(change.index, value);
+        }
         for ch in &self.changes {
             let i = ch.index as usize;
             if i >= n {

@@ -29,7 +29,8 @@ fn burst(events: u64, bounds: AsyncWriterBounds, timed: bool) -> Burst {
     // A session writes records of its own (a header); count only this burst's lines.
     let mut baseline = 0;
     for peer in &peers {
-        peer.flush().expect("flush");
+        // The burst can leave a full queue; a file-backed writer drains it.
+        peer.flush_bounded(usize::MAX).expect("flush");
         baseline += peer.diagnostics().written_records;
     }
     let mut out = Burst {
@@ -56,7 +57,8 @@ fn burst(events: u64, bounds: AsyncWriterBounds, timed: bool) -> Burst {
         out.peak_bytes = out.peak_bytes.max(d.queued_bytes);
     }
     for peer in &peers {
-        peer.flush().expect("flush");
+        // The burst can leave a full queue; a file-backed writer drains it.
+        peer.flush_bounded(usize::MAX).expect("flush");
         let d = peer.diagnostics();
         assert!(!d.incomplete);
         out.written += d.written_records;

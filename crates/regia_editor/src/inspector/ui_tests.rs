@@ -10,6 +10,24 @@ use serde_json::json;
 
 use super::*;
 use crate::dnd::ContentDrag;
+use regia_ecs::attrs::{Advanced, Category, Hidden};
+
+#[derive(Component, Reflect, Default)]
+#[reflect(Component, Default)]
+struct Tuning {
+    #[reflect(@Category("Motion"))]
+    speed: f32,
+    #[reflect(@Category("Motion"), @Advanced)]
+    damping: f32,
+    #[reflect(@Category("Motion"), @Advanced)]
+    spring: f32,
+    #[reflect(@Category("Limits"), @Advanced)]
+    margin: f32,
+    #[reflect(@Advanced, @Hidden)]
+    private_damping: f32,
+    #[reflect(@Advanced)]
+    samples: u32,
+}
 
 /// An app with the scene plugin and the three component types the tests place.
 fn app() -> regia_app::App {
@@ -104,6 +122,92 @@ fn click(ctx: &egui::Context, world: &mut World, pos: egui::Pos2, button: egui::
         |_| {},
     );
     frame(ctx, world, vec![press(pos, button, false)], |_| {});
+}
+
+#[test]
+fn ins_03_advanced_disclosures_search_and_preference() {
+    let mut app = app();
+    app.register_type::<Tuning>();
+    let world = app.world_mut();
+    let entity = world.spawn(Tuning::default()).id();
+    select(world, entity);
+    let ctx = egui::Context::default();
+    let draw = |world: &mut World| frame(&ctx, world, Vec::new(), |_| {});
+    let tree = draw(world);
+    let header = find(&tree, "Tuning").expect("component header");
+    click(&ctx, world, header, egui::PointerButton::Primary);
+    let mut tree = draw(world);
+    assert!(find(&tree, "speed").is_some());
+    assert!(find(&tree, "damping").is_none(), "{:?}", texts(&tree));
+    assert!(find(&tree, "margin").is_none());
+    assert!(find(&tree, "samples").is_none());
+    let motion_open = |tree: &egui::accesskit::TreeUpdate| {
+        tree.nodes
+            .iter()
+            .find(|(_, node)| node.label() == Some("Advanced fields: Motion"))
+            .and_then(|(_, node)| node.is_expanded())
+    };
+    assert_eq!(motion_open(&tree), Some(false));
+
+    let key = |key| egui::Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    };
+    let focused_on_motion = |tree: &egui::accesskit::TreeUpdate| {
+        tree.nodes
+            .iter()
+            .any(|(id, node)| *id == tree.focus && node.label() == Some("Advanced fields: Motion"))
+    };
+    for _ in 0..64 {
+        if focused_on_motion(&tree) {
+            break;
+        }
+        tree = frame(&ctx, world, vec![key(egui::Key::Tab)], |_| {});
+    }
+    assert!(focused_on_motion(&tree), "Tab reaches the named disclosure");
+    frame(&ctx, world, vec![key(egui::Key::Enter)], |_| {});
+    let tree = draw(world);
+    assert_eq!(motion_open(&tree), Some(true));
+    assert!(find(&tree, "damping").is_some());
+    assert!(find(&tree, "spring").is_some());
+    assert!(find(&tree, "margin").is_none(), "other category stays closed");
+    assert!(find(&tree, "samples").is_none(), "uncategorized stays closed");
+
+    world.insert_resource(search::InspectorSearch {
+        query: "margin".into(),
+        ..Default::default()
+    });
+    let tree = draw(world);
+    assert!(find(&tree, "margin").is_some(), "{:?}", texts(&tree));
+    assert!(find(&tree, "damping").is_none());
+    world.remove_resource::<search::InspectorSearch>();
+    let tree = draw(world);
+    assert!(
+        find(&tree, "margin").is_none(),
+        "search kept the Limits fold closed"
+    );
+    assert!(
+        find(&tree, "damping").is_some(),
+        "search kept the Motion fold open"
+    );
+
+    let mut prefs = crate::editor_prefs::EditorPreferences::default();
+    prefs
+        .set(
+            "inspector.show_advanced",
+            &crate::editor_prefs::PrefValue::Bool(true),
+        )
+        .expect("advanced preference");
+    world.insert_resource(prefs);
+    let tree = draw(world);
+    assert!(find(&tree, "margin").is_some());
+    assert!(find(&tree, "samples").is_some());
+    assert!(find(&tree, "private_damping").is_none());
+    assert_eq!(world.resource::<UndoStack>().undo_depth(), 0);
+    assert!(!world.resource::<UndoStack>().is_dirty());
 }
 
 /// Item 2: with one entity selected, each component header has its own Remove; removing the
@@ -736,6 +840,7 @@ fn an_override_without_its_own_field_row_keeps_its_revert_row() {
         component: component.into(),
         path: path.into(),
         value: value.into(),
+        via: Vec::new(),
     };
     let world = app.world_mut();
     let root = world

@@ -66,6 +66,7 @@ pub mod interaction;
 pub mod keyboard;
 pub mod layers;
 pub mod layout;
+pub mod layout_log;
 pub mod line_break_sa;
 pub mod list;
 pub mod loc_compile;
@@ -181,6 +182,11 @@ pub mod input_glyphs;
 pub mod debug_labels;
 // Layout variants by window orientation and size (P-271, ADR-7858).
 pub mod layout_variants;
+// Redraw-region debug overlay: flashes the UI subtrees extract walked again (ADR-13273).
+pub mod redraw_regions;
+// Structural key check for `.theme.ron` (ADR-14073). The loader stays permissive.
+#[path = "theme/schema.rs"]
+pub mod theme_schema;
 
 use regia_app::prelude::*;
 
@@ -205,7 +211,7 @@ pub use dragdrop::{
 };
 pub use draw::{TextureRef, UiQuad};
 pub use extract::{UiDamage, UiDamageSet};
-pub use focus::{DefaultFocus, FocusScope, FocusState, Focusable, NavDirection, NavLinks};
+pub use focus::{DefaultFocus, FocusMode, FocusScope, FocusState, Focusable, NavDirection, NavLinks};
 pub use focus::{FocusRingGeometry, FocusRingPolicy, focus_ring_geometry};
 pub use focus_graph::{EdgeRule, FocusGroup, FocusMemory, NavGraph, NavReason, TabIndex, TabRule};
 pub use hints::{
@@ -221,6 +227,7 @@ pub use interaction::{
 pub use binding::{AnimationRepeat, BindAnimation};
 pub use binding::{ScriptFieldFn, ScriptFieldReader};
 pub use focus::{MenuNavState, menu_context_active};
+pub use icons::{ResolvedMarkupIcon, resolve_markup_icons};
 pub use input_glyphs::{
     INPUT_GLYPHS_PATH, INPUT_GLYPHS_VERSION, InputGlyphTable, InputGlyphs, input_glyphs_migration_sources,
     input_glyphs_schema_fingerprint,
@@ -266,7 +273,7 @@ pub use screens::{ScreenChanged, ScreenError, ScreenInfo, ScreenStack, ScreenTra
 pub use scroll::{ItemCount, ListItem, ListItems, ListView, ScrollOffset, ScrollView};
 pub use scrollbar::{ScrollAxis, ScrollbarNodes, ScrollbarPart, Scrollbars};
 pub use style::{Dimension, Display, Edges, JustifyContent, PositionType, Style, TrackSizing};
-pub use subtitles::{SubtitleLine, SubtitleQueue};
+pub use subtitles::{SubtitleLine, SubtitleQueue, tick_subtitles};
 pub use text::{CaretCluster, CaretLine, CaretMap};
 pub use text::{
     FontSource, ShapedLine, ShapedText, Text, TextOverflow, TextSpan, TextStyle, TextSystem, WrapMode,
@@ -280,6 +287,7 @@ pub use theme_file::{
     theme_schema_fingerprint,
 };
 pub use theme_resolve::{ActiveTheme, ThemeOverride, ThemeResolver, ThemeScope, ThemeStats};
+pub use theme_schema::check_theme_schema;
 pub use tween::{
     Ease, HitTestSpace, Reveal, Tween, TweenEvent, TweenPlan, TweenProperty, TweenValue, UiAnimEventFired,
     UiAnimEventLog, UiLayoutBox, UiTransform, UiTween, UiTweenFinished,
@@ -290,7 +298,7 @@ pub use viewmodel::{
 };
 pub use widget_style::{DISABLED_OPACITY, StyleState, UiDensity, WidgetSize};
 pub use widgets::{
-    Button, Dropdown, Modal, ProgressBar, Slider, TabBar, TextInput, Toggle, Tooltip, VirtualAxes,
+    Button, Checkbox, Dropdown, Modal, ProgressBar, Slider, TabBar, TextInput, Toggle, Tooltip, VirtualAxes,
     VirtualButton, VirtualButtons, VirtualStick,
 };
 pub use world_target::{Billboard, UiTargetKey, UiTargetNode, WorldPanel};
@@ -324,13 +332,14 @@ pub mod prelude {
     pub use crate::localization::Localization;
     pub use crate::screens::UiScreen;
     pub use crate::{
-        Background, Bind, Border, Button, Classes, ClipChildren, ComputedNode, Dimension, Disabled, Display,
-        Dropdown, Edges, FocusScope, Focusable, Interactable, Invalid, JustifyContent, ListItems, ListView,
-        Modal, NavLinks, NodeStyle, Opacity, PickThrough, PositionType, ProgressBar, RadialMenu,
-        RadialSector, SafeAreaPadding, ScaleMode, ScrollOffset, ScrollView, Selected, Shadow, ShapedText,
-        Slider, Style, TabBar, Text, TextInput, TextOverflow, TextSpan, TextStyle, TextSystem, Themed,
-        Toggle, Tooltip, UiColor, UiDensity, UiEvent, UiEventKind, UiImage, UiNode, UiPlugin, UiRenderer,
-        UiRoot, UiTheme, UiValue, VirtualButton, VirtualStick, WidgetSize, WrapMode, parse_markup,
+        Background, Bind, Border, Button, Checkbox, Classes, ClipChildren, ComputedNode, Dimension, Disabled,
+        Display, Dropdown, Edges, FocusMode, FocusScope, Focusable, Interactable, Invalid, JustifyContent,
+        ListItems, ListView, Modal, NavLinks, NodeStyle, Opacity, PickThrough, PositionType, ProgressBar,
+        RadialMenu, RadialSector, SafeAreaPadding, ScaleMode, ScrollOffset, ScrollView, Selected, Shadow,
+        ShapedText, Slider, Style, TabBar, Text, TextInput, TextOverflow, TextSpan, TextStyle, TextSystem,
+        Themed, Toggle, Tooltip, UiColor, UiDensity, UiEvent, UiEventKind, UiImage, UiNode, UiPlugin,
+        UiRenderer, UiRoot, UiTheme, UiValue, VirtualButton, VirtualStick, WidgetSize, WrapMode,
+        parse_markup,
     };
 }
 
@@ -441,6 +450,7 @@ impl Plugin for UiPlugin {
             .init_resource::<layers::InputLayers>()
             .init_resource::<screens::ScreenStack>()
             .init_resource::<subtitles::SubtitleQueue>()
+            .add_systems(FixedUpdate, subtitles::tick_subtitles)
             .add_message::<screens::ScreenChanged>()
             .add_plugins(choice::ChoicePlugin)
             .init_resource::<interaction::UiInputConfig>()
@@ -519,6 +529,7 @@ impl Plugin for UiPlugin {
                     focus::ui_gamepad_navigation,
                     radial::radial_stick_input,
                     radial::radial_menu_update,
+                    focus::focus_mode_clicks,
                     focus::ui_focus_navigation,
                     widgets::ui_widgets,
                     scroll::ui_scroll,
@@ -620,6 +631,7 @@ impl Plugin for UiPlugin {
         // View models, two-way bindings and UI commands (ADR-1811).
         app.add_plugins(viewmodel::ViewModelPlugin);
         app.init_resource::<inspect::UiEventLog>()
+            .init_resource::<layout_log::LayoutInvalidationLog>()
             .add_systems(Last, inspect::record_events);
         // Animated UI materials (ADR-2045).
         app.init_resource::<ui_material::MaterialTick>()

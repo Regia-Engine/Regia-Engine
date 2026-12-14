@@ -575,6 +575,7 @@ pub(crate) fn proxy_entities(world: &World) -> Vec<(Entity, Mat4)> {
             || crate::mesh_source::has_resolved_parts(world, entity)
             || entity_ref.get::<regia_terrain::Terrain>().is_some()
             || entity_ref.get::<crate::blockout::BlockoutBrush>().is_some()
+            || entity_ref.get::<regia_framework::player::PlayerStart>().is_some()
             || crate::overlays::icon_of(world, entity).is_some()
             || is_user_hidden(world, entity)
         {
@@ -689,10 +690,11 @@ fn installed_terrains() -> &'static Mutex<std::collections::HashMap<usize, u64>>
 
 /// The terrain bridge: the first [`regia_terrain::Terrain`] not parked by a data layer becomes the
 /// renderer's shared draw (`TerrainSharedDraw`, the game's terrain path), rebuilt when the
-/// component changes and removed when it goes. Projects that install their own terrain draw
+/// terrain or painted-material revision changes and removed when it goes. Projects that install their own terrain draw
 /// keep it. While the terrain tool sculpts (`sculpting`) the draw is removed; it rebuilds from
 /// the edited map when the tool is turned off.
 fn sync_terrain(world: &World, device: &RenderDevice, renderer: &mut FrameRenderer, sculpting: bool) {
+    let _span = tracing::info_span!(target: "regia_editor", "editor.sync_terrain").entered();
     let address = std::ptr::from_ref::<FrameRenderer>(renderer) as usize;
     let mut installed = installed_terrains()
         .lock()
@@ -729,6 +731,14 @@ fn sync_terrain(world: &World, device: &RenderDevice, renderer: &mut FrameRender
                     // The hole mask lives on `Terrain` when no `TerrainHoles` resource is linked;
                     // the rebuilt draw cuts it too.
                     draw.set_holes(terrain.holes.as_ref());
+                    if let Err(err) = draw.set_painted_weights(
+                        world
+                            .get::<regia_terrain::TerrainPaint>(entity)
+                            .map(|paint| &paint.0),
+                    ) {
+                        tracing::warn!(target: "regia_editor", "terrain painted weights: {err}");
+                        return;
+                    }
                     renderer.set_shared_draw(Some(Box::new(draw)));
                     installed.insert(address, key);
                 }
@@ -765,10 +775,19 @@ pub(crate) fn drawn_terrain(world: &World) -> Option<(u64, Entity)> {
         if crate::view_state::is_view_hidden(world, entity.id()) {
             return None;
         }
-        Some((
-            entity.id().to_bits().wrapping_mul(0x9e37_79b9) ^ u64::from(terrain.last_changed().get()),
-            entity.id(),
-        ))
+        use std::hash::{Hash, Hasher};
+        let mut key = std::collections::hash_map::DefaultHasher::new();
+        entity.id().to_bits().hash(&mut key);
+        terrain.last_changed().get().hash(&mut key);
+        entity
+            .get_ref::<regia_terrain::TerrainPaint>()
+            .map(|paint| paint.last_changed().get())
+            .hash(&mut key);
+        entity
+            .get::<regia_terrain::TerrainEdits>()
+            .map(regia_terrain::TerrainEdits::generation)
+            .hash(&mut key);
+        Some((key.finish(), entity.id()))
     })
 }
 
@@ -1614,6 +1633,7 @@ fn render_pane_core(
     let mut render =
         |world_ref: &World, renderer: &mut FrameRenderer| -> Option<(PaneImage, DrawStats, GpuTimings)> {
             renderer.set_render_overrides(overrides.keys.iter().copied());
+            renderer.set_unlit_fog(extracted.unlit_fog_keys.iter().copied());
             renderer.set_scalar_overlays(scalar_overlays.entries.iter().cloned());
             renderer.set_material_shading(shading.entries());
             renderer.set_outdoor(extracted.outdoor.clone());
@@ -2175,6 +2195,8 @@ pub(crate) struct TiledPixels {
     pub view: ViewCamera,
     /// Statistics the overlay painter reads.
     pub info: PaneInfo,
+    /// The stitched id buffer the selection outline reads, when the request asked for ids.
+    pub ids: Option<IdBuffer>,
 }
 
 /// Owned inputs for one stitched screenshot. Built on the editor thread and moved to the worker.
@@ -2195,6 +2217,15 @@ pub(crate) struct TiledJob {
     overrides: regia_render::ExtractedRenderOverrides,
     scalars: regia_render::ExtractedScalarOverlays,
     shading: regia_render::ExtractedMaterialShading,
+    /// Proxy cubes drawn like the live pane draws them.
+    proxies: Vec<(Entity, Mat4)>,
+    /// The backdrop sky's center and radius, when the live pane would draw it.
+    backdrop: Option<(Vec3, f32)>,
+    /// The studio exposure the live pane pins at editor quality: the EV and whether the
+    /// pane's screen percentage puts a plain post stack in.
+    studio: Option<(f32, bool)>,
+    /// Id pass draws when the request asked for ids.
+    id_draws: Option<Vec<IdDraw>>,
 }
 
 /// Copies active hooks, then builds the owned frame a worker stitches.
@@ -2241,6 +2272,12 @@ pub(crate) fn prepare_tiled_job(
         ) {
             Ok(mut draw) => {
                 draw.set_holes(terrain.holes.as_ref());
+                draw.set_painted_weights(
+                    world
+                        .get::<regia_terrain::TerrainPaint>(entity)
+                        .map(|paint| &paint.0),
+                )
+                .map_err(|err| TiledCaptureError::Failed(format!("terrain painted weights: {err}")))?;
                 hooks.shared = Some(Box::new(draw));
             }
             Err(err) => tracing::warn!(target: "regia_editor", "tiled terrain draw: {err}"),
@@ -2256,6 +2293,12 @@ pub(crate) fn prepare_tiled_job(
     let mut quality = layout.quality.frame_quality(world);
     quality.taau = false;
     let view = ViewCamera::of(request.kind, &request.camera);
+    if view.ortho {
+        // The live pane's telephoto rule: no aerial haze or volumes over the ortho slab.
+        quality.physical_atmosphere = false;
+        quality.volumetric_fog = false;
+        quality.volumetric_clouds = false;
+    }
     let mut post = settings
         .as_ref()
         .map_or_else(regia_render::PostSettings::default, |settings| {
@@ -2283,9 +2326,14 @@ pub(crate) fn prepare_tiled_job(
         post,
     }];
     extracted.quality = quality;
+    crate::chrome_color_vision::apply_viewport_color_vision(world, &mut extracted);
     let suppress = editor_look_suppressed(layout, false);
     if settings.is_none() && !suppress {
         extracted.fog = regia_render::FogSettings::default();
+    }
+    if view.ortho {
+        extracted.fog = regia_render::FogSettings::default();
+        extracted.outdoor.fog = regia_render::VolumetricFogSettings::default();
     }
     let show = layout.effective_show();
     if !suppress && show.preview_light && extracted.directional.is_none() {
@@ -2296,11 +2344,27 @@ pub(crate) fn prepare_tiled_job(
         ));
     }
     extracted.lights_views.shading_view = request.debug_view;
-    let overrides =
+    // The live pane's editor additions (`render_pane_core`), so a stitch draws what one window does.
+    let proxies = if show.proxies {
+        proxy_entities(world)
+    } else {
+        Vec::new()
+    };
+    let backdrop = (!quality.physical_atmosphere && !suppress)
+        .then_some((view.eye, view.far - (view.far - view.near) * 0.02));
+    let studio = (settings.is_none() && !suppress).then(|| {
+        (
+            pane_exposure_ev(world, display.exposure).unwrap_or(VIEWPORT_EXPOSURE_EV),
+            display.screen_percentage() != 100,
+        )
+    });
+    let id_draws = request.ids.then(|| id_draws(world, &extracted.meshes, &proxies));
+    let mut overrides =
         regia_render::ExtractedRenderOverrides::from_world_with(world, &extracted.meshes, |entity| {
             let owner = pick_owner(world, entity);
             (owner != entity).then_some(owner)
         });
+    overrides.keys.extend(proxy_overrides(world, &proxies));
     let scalars = regia_render::ExtractedScalarOverlays::from_world(world, &extracted.meshes);
     let shading = regia_render::ExtractedMaterialShading::from_world(world, &extracted.meshes);
     let mut info = PaneInfo {
@@ -2308,6 +2372,7 @@ pub(crate) fn prepare_tiled_job(
         profile: quality.profile_name(),
         taau: false,
         meshes: extracted.meshes.len(),
+        proxies: proxies.len(),
         local_lights: extracted.local_lights.len(),
         runtime_renderer: world.contains_resource::<RuntimeRenderer>(),
         render_size: [request.width, request.height],
@@ -2330,6 +2395,10 @@ pub(crate) fn prepare_tiled_job(
         overrides,
         scalars,
         shading,
+        proxies,
+        backdrop,
+        studio,
+        id_draws,
     })
 }
 
@@ -2350,6 +2419,7 @@ pub(crate) fn run_tiled_job(job: TiledJob) -> Result<TiledPixels, TiledCaptureEr
         .install_capture_hooks(job.hooks)
         .map_err(|err| TiledCaptureError::Failed(err.to_string()))?;
     renderer.set_render_overrides(job.overrides.keys.iter().copied());
+    renderer.set_unlit_fog(job.frame.unlit_fog_keys.iter().copied());
     renderer.set_scalar_overlays(job.scalars.entries.iter().cloned());
     renderer.set_material_shading(job.shading.entries());
     renderer.set_outdoor(job.frame.outdoor.clone());
@@ -2358,7 +2428,41 @@ pub(crate) fn run_tiled_job(job: TiledJob) -> Result<TiledPixels, TiledCaptureEr
     renderer.set_lights_views(&job.frame.lights_views);
     renderer.set_mask_decals(&job.frame.mask_decals);
     renderer.set_image_light_view(job.debug_view);
-    let scene = job.frame.frame_scene(0, job.width, job.height);
+    let grey = proxy_material();
+    let sky_mat = sky_material();
+    let sky = sky_sphere();
+    let scaled_post = job.studio.map(|(ev, _)| regia_render::PostSettings {
+        auto_exposure: false,
+        use_physical_camera: false,
+        exposure_ev: ev,
+        ..regia_render::PostSettings::default()
+    });
+    let mut scene = job.frame.frame_scene(0, job.width, job.height);
+    if let Some((ev, scaled)) = job.studio {
+        scene.post = if scaled { scaled_post.as_ref() } else { None };
+        scene.exposure_ev = ev;
+    }
+    let cube = proxy_cube();
+    for (entity, model) in &job.proxies {
+        scene.meshes.push(FrameMesh {
+            is_static: false,
+            mesh_key: PROXY_CUBE_KEY,
+            material_key: PROXY_MATERIAL_KEY,
+            object_key: proxy_object_key(*entity),
+            vertices: &cube.vertices,
+            indices: &cube.indices,
+            material: &grey,
+            model: model.to_cols_array_2d(),
+            joints: &[],
+            receiver_layer: 0,
+            shadow: regia_render::ShadowCast::All,
+            uv1: &[],
+            lod_dither: 0.0,
+        });
+    }
+    if let Some((eye, radius)) = job.backdrop {
+        push_sky(&mut scene.meshes, &sky.0, &sky.1, &sky_mat, eye, radius);
+    }
     let drawn = renderer
         .render_stitched_windows(&job.device, &scene, &job.rects, &job.progress, &job.cancel, None)
         .map_err(|err| {
@@ -2369,30 +2473,61 @@ pub(crate) fn run_tiled_job(job: TiledJob) -> Result<TiledPixels, TiledCaptureEr
                 TiledCaptureError::Failed(message)
             }
         })?;
+    drop(scene);
+    // The id pass draws the same windows, so no id target is larger than a tile either.
+    let ids = match &job.id_draws {
+        Some(draws) => {
+            if job.cancel.load(Ordering::Acquire) {
+                return Err(TiledCaptureError::Cancelled);
+            }
+            let aspect = job.width as f32 / job.height.max(1) as f32;
+            match crate::picking::render_id_tiles(
+                &job.device,
+                draws,
+                job.view.view_projection(aspect),
+                job.view.eye.to_array(),
+                job.width,
+                job.height,
+                &job.rects,
+            ) {
+                Ok(buffer) => Some(buffer),
+                Err(err) => {
+                    tracing::warn!(target: "regia_editor", "stitched id buffer failed: {err}");
+                    None
+                }
+            }
+        }
+        None => None,
+    };
     Ok(TiledPixels {
         pixels: drawn.pixels,
         width: drawn.width,
         height: drawn.height,
         view: job.view,
         info: job.info,
+        ids,
     })
 }
 
 /// Paints editor helpers onto a stitched image on the editor thread, after the worker has
-/// returned. The id buffer is empty: selection outlines that need it are not drawn.
+/// returned. `ids` is the stitched id buffer the selection outline reads; without it the outline
+/// is not drawn. Audio helpers follow the world's [`crate::viewport::ViewportSettings`].
 pub(crate) fn paint_stitched_helpers(
     image: &mut egui::ColorImage,
     world: &mut World,
     view: ViewCamera,
     info: PaneInfo,
+    ids: Option<IdBuffer>,
     kind: ViewKind,
     layout: &ViewportLayout,
-    audio: bool,
 ) {
+    let audio = world
+        .get_resource::<crate::viewport::ViewportSettings>()
+        .is_some_and(|settings| settings.audio);
     let mut frame = PaneFrame {
         image: image.clone(),
         view,
-        ids: None,
+        ids,
         info,
     };
     crate::overlays::paint_capture_overlays_for(&mut frame, world, kind, layout, audio);
@@ -2545,6 +2680,50 @@ mod tests {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&(std::ptr::from_ref::<FrameRenderer>(&renderer) as usize));
+    }
+
+    #[test]
+    fn parity_15_p236_draw_key_tracks_paint_edits_reload_and_removal() {
+        let mut world = World::new();
+        let entity = world.spawn(small_terrain()).id();
+        let key = |world: &World| drawn_terrain(world).expect("drawn terrain").0;
+        let original = key(&world);
+        world.entity_mut(entity).insert(regia_terrain::TerrainPaint(
+            regia_terrain::LayerWeightMap::new(3, 3, 2).expect("paint"),
+        ));
+        let blank = key(&world);
+        assert_ne!(original, blank, "a loaded paint component changes the draw");
+        world
+            .entity_mut(entity)
+            .insert(regia_terrain::TerrainEdits::default());
+        let before_stroke = key(&world);
+        world
+            .get_mut::<regia_terrain::TerrainPaint>(entity)
+            .expect("paint")
+            .0
+            .set(1, 1, 1, 255);
+        world
+            .get_mut::<regia_terrain::TerrainEdits>(entity)
+            .expect("edits")
+            .note_paint(regia_terrain::DirtyRect {
+                col_start: 1,
+                row_start: 1,
+                col_end: 2,
+                row_end: 2,
+            });
+        assert_ne!(
+            before_stroke,
+            key(&world),
+            "same-tick material edits change the draw"
+        );
+        world.entity_mut(entity).remove::<regia_terrain::TerrainPaint>();
+        assert_ne!(blank, key(&world), "removal clears the painted draw");
+        world.increment_change_tick();
+        let without = key(&world);
+        world.entity_mut(entity).insert(regia_terrain::TerrainPaint(
+            regia_terrain::LayerWeightMap::new(3, 3, 2).expect("reloaded paint"),
+        ));
+        assert_ne!(without, key(&world), "reload changes the draw without a stroke");
     }
 
     #[test]

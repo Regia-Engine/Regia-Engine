@@ -30,13 +30,18 @@ fn cargo(args: &[&str]) -> String {
 
 /// This policy reader deliberately accepts only literal paths in the repository-owned closure
 /// list. A new TOML spelling must extend this reader, never silently omit a closure member.
-fn closure_paths(text: &str) -> Vec<String> {
+/// Every `[[crate]]` row is a member; a `[[planned]]` row is one once `landed` says its crate has a
+/// `Cargo.toml`, the same promotion det-scan applies, so a Strict crate that lands before its row
+/// moves to `[[crate]]` still gets the per-crate parser checks.
+fn closure_paths(text: &str, landed: impl Fn(&str) -> bool) -> Vec<String> {
     let mut paths = Vec::new();
     for section in text.split("[[").skip(1) {
         let (kind, body) = section.split_once("]]").expect("closure table header");
-        if kind.trim() != "crate" {
-            continue;
-        }
+        let planned = match kind.trim() {
+            "crate" => false,
+            "planned" => true,
+            _ => continue,
+        };
         let path = body
             .lines()
             .find_map(|line| {
@@ -51,6 +56,9 @@ fn closure_paths(text: &str) -> Vec<String> {
                 Some(path.to_owned())
             })
             .expect("every closure crate has a literal path");
+        if planned && (!landed(&path) || paths.contains(&path)) {
+            continue;
+        }
         paths.push(path);
     }
     assert!(!paths.is_empty(), "the lockstep closure must not be empty");
@@ -136,7 +144,8 @@ fn lockstep_runtime_closure_resolves_one_json_version_and_feature_set() {
     ]))
     .expect("Cargo metadata");
     let mut total = 0;
-    for path in closure_paths(&text) {
+    let landed = |path: &str| root().join(path).join("Cargo.toml").is_file();
+    for path in closure_paths(&text, landed) {
         let manifest = root()
             .join(&path)
             .join("Cargo.toml")
@@ -245,8 +254,13 @@ fn dependency_policy_rejects_version_feature_and_duplicate_drift() {
     }
     assert_eq!(
         closure_paths(
-            "[[crate]]\npath = \"crates/a\"\nwhy = \"tick\"\n[[pin]]\npath = \"src/ignored.rs\"\n[[crate]]\npath=\"crates/b\" # tick\n"
+            "[[crate]]\npath = \"crates/a\"\nwhy = \"tick\"\n[[pin]]\npath = \"src/ignored.rs\"\n[[crate]]\npath=\"crates/b\" # tick\n",
+            |_| true
         ),
         ["crates/a", "crates/b"]
     );
+    // A planned row counts once its crate has landed, and only once if a crate row lists it too.
+    let planned = "[[crate]]\npath = \"crates/a\"\n[[planned]]\npath = \"crates/core\"\nwhy = \"Strict\"\n[[planned]]\npath = \"crates/a\"\nwhy = \"x\"\n";
+    assert_eq!(closure_paths(planned, |_| false), ["crates/a"]);
+    assert_eq!(closure_paths(planned, |_| true), ["crates/a", "crates/core"]);
 }

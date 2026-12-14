@@ -42,6 +42,9 @@ physics = ["dep:regia_physics", "dep:regia_scene"]
 [dev-dependencies]
 # The GPU tolerance test opens a headless device (lavapipe in CI).
 regia_render = { workspace = true }
-# The coupling tests run the physics step and the fluid step in one app.
-regia_physics = { workspace = true }
+# The coupling tests run the physics step and the fluid step in one app. `capture` is on as in
+# the workspace build (`regia_agent` enables it): its `PhysicsCapture` resource takes an entity
+# row, so the coupling digest pins (which hash body `Entity::to_bits()`) match whether the crate
+# is tested alone or with the workspace.
+regia_physics = { workspace = true, features = ["capture"] }
 regia_scene = { workspace = true }

@@ -161,6 +161,57 @@ impl LightSourceSize {
     }
 }
 
+/// The render layers a light reaches (ADR-12507): put it next to a [`DirectionalLight`], [`PointLight`],
+/// [`SpotLight`], [`RectLight`] or [`TubeLight`]. Bit `n` set means the light reaches meshes on layer `n`
+/// (`FrameMesh::layer`, the bits a [`crate::Camera`]'s `layer_mask` names). A light without this
+/// component reaches every layer, so adding it with its default changes nothing.
+///
+/// The Inspector draws `mask` as the render-layer grid ([`regia_ecs::attrs::LayerMask`]). Scene format
+/// v16 saves it; an older level holds none, so its lights reach every layer as before.
+///
+/// Extraction records each point and spot light's mask in
+/// [`crate::light_profiles::LightExtras::layer_masks`]; [`LightLayers::reaches`] is the per-mesh
+/// test the light cull applies.
+///
+/// # Example
+///
+/// ```
+/// use regia_render::{LightLayers, PointLight};
+///
+/// // A lamp that lights layers 0 and 3 only.
+/// let lamp = (PointLight::default(), LightLayers { mask: 0b1001 });
+/// assert!(lamp.1.reaches(3));
+/// assert!(!lamp.1.reaches(1));
+/// ```
+#[derive(Component, Reflect, Debug, Clone, Copy, PartialEq, Eq)]
+#[reflect(Component, Default, Clone)]
+pub struct LightLayers {
+    /// Render layers the light reaches, one bit per layer (`0..32`).
+    #[reflect(@regia_ecs::attrs::LayerMask("render"))]
+    pub mask: u32,
+}
+
+/// Every layer: what an absent component stands for.
+impl Default for LightLayers {
+    fn default() -> Self {
+        Self { mask: u32::MAX }
+    }
+}
+
+impl LightLayers {
+    /// Whether the light reaches a mesh on `layer`; a layer past 31 is reached by none.
+    #[must_use]
+    pub const fn reaches(self, layer: u32) -> bool {
+        layer < 32 && self.mask & (1 << layer) != 0
+    }
+
+    /// The mask a light with `layers` (or none: every layer) carries into the frame.
+    #[must_use]
+    pub fn mask_of(layers: Option<&Self>) -> u32 {
+        layers.map_or(u32::MAX, |layers| layers.mask)
+    }
+}
+
 /// Shades a sized light through the LTC tables (spec 13 § 6, ADR-2592): put it next to a [`LightSourceSize`] on a
 /// [`PointLight`] or [`SpotLight`]. The sphere's silhouette goes through the same tables as a rect light, for
 /// both the diffuse and the specular, with the physical `1 / d²` of the path tracer's sphere instead of the
@@ -398,6 +449,24 @@ pub fn cluster_slice_depth(slice: u32, near: f32, far: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// P-132 / KI-ED-027 (b): a light's layer mask carries `@LayerMask("render")`, so the Inspector draws the
+    /// render-layer grid; the default reaches every layer.
+    #[test]
+    fn light_layers_mask_draws_as_the_render_layer_grid() {
+        let attrs = regia_ecs::describe::field_attrs::<LightLayers>("mask").unwrap_or_default();
+        assert_eq!(attrs.layer_mask, Some("render"));
+        assert_eq!(LightLayers::default().mask, u32::MAX);
+        assert_eq!(LightLayers::mask_of(None), u32::MAX);
+        let only_two = LightLayers { mask: 1 << 2 };
+        assert_eq!(LightLayers::mask_of(Some(&only_two)), 4);
+        assert!(only_two.reaches(2));
+        assert!(!only_two.reaches(0));
+        assert!(
+            !LightLayers::default().reaches(32),
+            "a layer past 31 is reached by none"
+        );
+    }
 
     #[test]
     fn light_profile_default_is_an_empty_ies_slot() {

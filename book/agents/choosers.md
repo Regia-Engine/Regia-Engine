@@ -147,3 +147,60 @@ table that changes the same row's outputs (a new `rate` reaches the montage brid
 `picks`, `skipped`, `unresolved`) counts them for `wait_until`-style checks.
 
 The file format is `docs/formats/chooser-ron.md`.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+chooser.describe {"path": "choosers/hit.chooser.ron"}
+chooser.evaluate {
+                   "path": "choosers/hit.chooser.ron",
+                   "context": {
+                     "angle": 30.0
+                   },
+                   "seed": 7,
+                   "trace": "brief"
+                 }
+chooser.evaluate_binding {"entity": 4294967300}
+chooser.export {"path": "choosers/hit.chooser.ron"}
+chooser.get {"path": "choosers/hit.chooser.ron", "row": "front"}
+chooser.list
+chooser.remove_column {"path": "choosers/hit.chooser.ron", "column": "armed"}
+chooser.remove_row {"path": "choosers/hit.chooser.ron", "row": "back"}
+chooser.set_cell {
+                   "path": "choosers/hit.chooser.ron",
+                   "row": "front",
+                   "column": "angle",
+                   "value": [
+                     -45.0,
+                     45.0
+                   ]
+                 }
+chooser.set_column {
+                     "path": "choosers/hit.chooser.ron",
+                     "column": {
+                       "id": "armed",
+                       "input": "armed",
+                       "kind": "Bool"
+                     }
+                   }
+chooser.set_options {
+                      "path": "choosers/hit.chooser.ron",
+                      "mode": "weighted",
+                      "recency": {
+                        "window": 2,
+                        "penalty": 0.25
+                      }
+                    }
+chooser.set_row {
+                  "path": "choosers/hit.chooser.ron",
+                  "row": "back",
+                  "result": {
+                    "asset": "anim/hit_back.montage.ron"
+                  }
+                }
+chooser.trace {"site": "hit", "limit": 8}
+chooser.validate {"path": "choosers/hit.chooser.ron"}
+```

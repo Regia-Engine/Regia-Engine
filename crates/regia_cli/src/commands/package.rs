@@ -47,6 +47,9 @@ pub(crate) mod package_macos;
 #[path = "package_ios.rs"]
 pub(crate) mod package_ios;
 
+#[path = "package_web.rs"]
+mod package_web;
+
 /// Target platform of a package.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum Platform {
@@ -61,6 +64,8 @@ pub enum Platform {
     /// iPhone and iPad `.app` bundle and `.ipa` (spec 140 § 5, ADR-10926): `--sim` for the
     /// Simulator, `--device` for hardware signed with your own Apple team. Builds on a Mac only.
     Ios,
+    /// Development browser folder for an asset-free wasm cdylib (ADR-11302).
+    Web,
 }
 
 /// Output format of a package.
@@ -101,7 +106,7 @@ pub enum Profile {
 #[derive(Debug, Clone, Args)]
 pub struct PackageArgs {
     /// Platform to package for.
-    #[arg(long, value_enum)]
+    #[arg(long, visible_alias = "target", value_enum)]
     pub platform: Platform,
     /// Output format. Android defaults to apk and Windows to zip. On Linux this flag wins,
     /// otherwise `[platforms.linux] formats` is used, falling back to tar when the list is empty.
@@ -122,6 +127,10 @@ pub struct PackageArgs {
     /// no package).
     #[arg(long, default_value_t = false)]
     pub dry_run: bool,
+    /// Android dev APK only: omit cooked paks; read cooked ids from an opted-in editor host.
+    /// Raw bootstrap assets and notices remain in the APK.
+    #[arg(long, default_value_t = false, conflicts_with_all = ["server", "steam", "dry_run", "audit_dir", "audit_artifact"])]
+    pub no_content: bool,
     /// Project directory (contains `Regia.toml`).
     #[arg(long, default_value = ".")]
     pub project: PathBuf,
@@ -234,6 +243,11 @@ pub struct PackageArgs {
     /// Optionally the UDID of the device the profile must list.
     #[arg(long, value_name = "UDID", num_args = 0..=1, default_missing_value = "")]
     pub device: Option<String>,
+    /// Web development packages only (`--target web --profile dev`): skip Binaryen's `wasm-opt`
+    /// and record `skipped_development` as the optimizer in `regia-web-package.json`. Shipping
+    /// browser packages always run the pinned `wasm-opt` (spec 141 § 2.1, ADR-11454).
+    #[arg(long, default_value_t = false)]
+    pub skip_wasm_opt: bool,
 }
 
 /// The `--json` object of a finished `regia package` (spec 21 § 1, ADR-7217): the package's path as
@@ -268,7 +282,88 @@ pub fn json_result(args: &PackageArgs, artifact: &Path) -> serde_json::Value {
         "build_info": path(build_info),
         "lint": lint_status(&args.project),
         "final_audit": final_audit_json(&args.project, &artifact),
+        "codecs": codecs_json(args),
     })
+}
+
+/// The profile's part of the package crate's `cargo build` (`--no-default-features`, `--features`)
+/// for the codec report, and whether the build is a dedicated server, as [`run`] resolves them
+/// (`--server` with `dev` or `shipping`, or a profile with `target = "server"`, builds a server).
+fn codec_profile_features(
+    project: &Path,
+    profile_name: &str,
+    server: bool,
+) -> (regia_cli::package_codecs::ProfileFeatures, bool) {
+    let Some(mut resolved) = Manifest::load(project)
+        .ok()
+        .and_then(|manifest| build_profile::resolve(&manifest, profile_name).ok())
+    else {
+        return (regia_cli::package_codecs::ProfileFeatures::default(), server);
+    };
+    if server && matches!(profile_name, "dev" | "shipping") {
+        resolved.server = true;
+    }
+    (
+        regia_cli::package_codecs::ProfileFeatures::from_cargo_args(&build_profile::cargo_extra_args(
+            &resolved,
+        )),
+        resolved.server,
+    )
+}
+
+/// The codec report's target for a package of `platform`.
+fn codec_target(platform: Platform) -> anyhow::Result<regia_cli::package_codecs::PackageTarget> {
+    let name = build_profile::platform_name(platform);
+    regia_cli::package_codecs::PackageTarget::of_platform(name)
+        .with_context(|| format!("the codec report has no target for platform `{name}`"))
+}
+
+/// `codecs` of `regia package --json` (FI-31, ADR-11474): whether the build links the AV1, Opus and
+/// Vorbis decoders, the default (`"off"`, O-CODEC) and the opt-in feature. A project whose manifests
+/// cannot be read reports `error` beside the default and the opt-in instead of guessing.
+fn codecs_json(args: &PackageArgs) -> serde_json::Value {
+    use regia_cli::package_codecs as codecs;
+    let (profile, server) = codec_profile_features(&args.project, &args.profile_name, args.server);
+    match codecs::EngineFeatures::built_in().and_then(|engine| {
+        codecs::project_report(
+            &args.project,
+            &profile,
+            &codec_target(args.platform)?,
+            server,
+            &engine,
+        )
+    }) {
+        Ok(report) => report.to_json(),
+        Err(err) => serde_json::json!({
+            "error": format!("{err:#}"),
+            "default": codecs::DEFAULT_STATE,
+            "opt_in": codecs::OPT_IN_FEATURE,
+            "opt_in_asm": codecs::OPT_IN_ASM_FEATURE,
+        }),
+    }
+}
+
+/// The `codecs:` line of `regia package --dry-run` (FI-31, ADR-11474) for a `platform` package with
+/// `profile`; a project whose manifests cannot be read gets the default and the opt-in with the reason.
+fn codecs_dry_run_line(project_dir: &Path, profile: &ResolvedProfile, platform: Platform) -> String {
+    use regia_cli::package_codecs as codecs;
+    let features = codecs::ProfileFeatures::from_cargo_args(&build_profile::cargo_extra_args(profile));
+    match codecs::EngineFeatures::built_in().and_then(|engine| {
+        codecs::project_report(
+            project_dir,
+            &features,
+            &codec_target(platform)?,
+            profile.server,
+            &engine,
+        )
+    }) {
+        Ok(report) => report.summary_line(),
+        Err(err) => format!(
+            "codecs: unknown ({err:#}; default {}; opt in with the regia feature `{}`)\n",
+            codecs::DEFAULT_STATE,
+            codecs::OPT_IN_FEATURE
+        ),
+    }
 }
 
 fn lint_status(project: &Path) -> serde_json::Value {
@@ -320,6 +415,13 @@ pub struct ServerPlatformUnsupported(pub &'static str);
 
 /// Runs `regia package` and prints the path of the produced package.
 pub fn run(args: &PackageArgs) -> Result<PathBuf> {
+    if args.no_content
+        && (args.platform != Platform::Android
+            || args.profile_name != "dev"
+            || args.format.is_some_and(|f| f != Format::Apk))
+    {
+        bail!("--no-content requires --platform android --profile dev --format apk");
+    }
     if let Some(staging) = &args.audit_dir {
         let report = audit_existing(args)?;
         outln!("{report}");
@@ -330,11 +432,19 @@ pub fn run(args: &PackageArgs) -> Result<PathBuf> {
         outln!("{report}");
         return Ok(artifact.clone());
     }
-    if args.server && matches!(args.platform, Platform::Android | Platform::Macos | Platform::Ios) {
+    if args.server
+        && matches!(
+            args.platform,
+            Platform::Android | Platform::Macos | Platform::Ios | Platform::Web
+        )
+    {
         return Err(ServerPlatformUnsupported(build_profile::platform_name(args.platform)).into());
     }
     if (args.sim || args.device.is_some()) && args.platform != Platform::Ios {
         bail!("--sim and --device apply to iOS packages only (`--platform ios`)");
+    }
+    if args.skip_wasm_opt && args.platform != Platform::Web {
+        bail!("web_option_unsupported: --skip-wasm-opt applies to browser packages only (`--target web`)");
     }
     // `--container` is checked before the project is read or anything is cooked (ADR-8835).
     if let Some(profile) = args.container {
@@ -394,12 +504,26 @@ pub fn run(args: &PackageArgs) -> Result<PathBuf> {
             args.profile_name
         );
     }
-    if resolved.server && matches!(args.platform, Platform::Android | Platform::Macos | Platform::Ios) {
+    if resolved.server
+        && matches!(
+            args.platform,
+            Platform::Android | Platform::Macos | Platform::Ios | Platform::Web
+        )
+    {
         return Err(ServerPlatformUnsupported(build_profile::platform_name(args.platform)).into());
     }
     if resolved.server {
         args.server = true;
     }
+    // A sealed pak needs its key before the (long) cook and build: refused here when it is
+    // missing, and on the build paths that cannot carry it yet (ADR-13430).
+    if resolved.server && resolved.spec.as_ref().is_some_and(|s| s.encrypt_content) {
+        tracing::warn!(
+            "[profiles.{}] encrypt_content is ignored by a server profile: a server package ships its pak in the clear",
+            resolved.name
+        );
+    }
+    check_content_encryption_preflight(&project_dir, &resolved, args.container.is_some(), args.no_content)?;
     args.profile = resolved.cargo;
     let args = &*args;
     // The engine notice's settings, checked before the (long) cook; a release build still pointing at
@@ -438,6 +562,9 @@ pub fn run(args: &PackageArgs) -> Result<PathBuf> {
         }
         regia_cli::windows_sign::require_configured(&windows_sign_settings(&manifest))?;
     }
+    if args.platform == Platform::Web {
+        return package_web::package(&project_dir, args);
+    }
     // Check optional vendor redistributables before cooking or compiling the game.
     let dlss = package_dlss::Plan::from_env(args.platform, args.server)?;
     let xess = package_xess::Plan::from_env(args.platform, args.server)?;
@@ -447,7 +574,9 @@ pub fn run(args: &PackageArgs) -> Result<PathBuf> {
         .then(package_dxc::Resolution::from_env)
         .transpose()?;
     // Auto-cook: cook the platform first when paks are missing or stale.
-    ensure_paks(&project_dir, &manifest, args)?;
+    if !args.no_content {
+        ensure_paks(&project_dir, &manifest, args)?;
+    }
     // The shader-permutation budget per render profile (master plan § 5.5a, ADR-2026): over
     // budget fails a shipping package and warns on a dev one. A dedicated server has no renderer.
     if !args.server {
@@ -465,7 +594,11 @@ pub fn run(args: &PackageArgs) -> Result<PathBuf> {
     }
 
     if args.dry_run {
-        out!("{}", build_profile::dry_run(&project_dir, &resolved, args)?);
+        out!(
+            "{}{}",
+            build_profile::dry_run(&project_dir, &resolved, args)?,
+            codecs_dry_run_line(&project_dir, &resolved, args.platform)
+        );
         return Ok(args.out.clone().unwrap_or_else(|| {
             let dir = platform_dir_name(args.platform);
             if args.server {
@@ -496,7 +629,43 @@ pub fn run(args: &PackageArgs) -> Result<PathBuf> {
         ),
         Platform::Macos => package_macos(&project_dir, &manifest, args),
         Platform::Ios => package_ios_app(&project_dir, &manifest, args),
+        Platform::Web => bail!("web_package_internal: browser dispatch was skipped"),
     }
+}
+
+/// Validates content-encryption prerequisites before a long cook or build.
+/// Skipped when `no_content` is set because Android `--no-content` omits cooked paks and does not
+/// embed a key.
+fn check_content_encryption_preflight(
+    project_dir: &Path,
+    resolved: &build_profile::ResolvedProfile,
+    container: bool,
+    no_content: bool,
+) -> Result<()> {
+    if !resolved.encrypts_content() || no_content {
+        return Ok(());
+    }
+    if container {
+        bail!(
+            "content_encryption_container_unsupported: [profiles.{}] encrypt_content cannot build \
+             in a container yet; package without --container",
+            resolved.name
+        );
+    }
+    build_profile::profile_content_key(project_dir, resolved)?;
+    Ok(())
+}
+
+/// Resolves the profile content key for `--audit-dir` / `--audit-artifact` when a named
+/// encrypting profile is selected. Built-in profiles (`dev`, `shipping`, `server`) return `None`
+/// without parsing the full project manifest.
+fn audit_content_key(args: &PackageArgs) -> Result<Option<regia_asset::pak_seal::ContentKey>> {
+    if matches!(args.profile_name.as_str(), "dev" | "shipping" | "server") {
+        return Ok(None);
+    }
+    let manifest = Manifest::load(&args.project)?;
+    let resolved = build_profile::resolve(&manifest, &args.profile_name)?;
+    build_profile::profile_content_key(&args.project, &resolved)
 }
 
 /// Audit a package directory without starting any build or changing the directory.
@@ -505,7 +674,13 @@ pub fn run(args: &PackageArgs) -> Result<PathBuf> {
 /// Missing audit directory, invalid policy, incomplete scan, or rejected package.
 pub fn audit_existing(args: &PackageArgs) -> Result<serde_json::Value> {
     let staging = args.audit_dir.as_deref().context("--audit-dir is required")?;
-    let report = regia_cli::package_hygiene::check_project_tree(&args.project, staging)?;
+    regia_cli::package_hygiene::Policy::from_project(&args.project)?;
+    let content_key = audit_content_key(args)?;
+    let report = regia_cli::package_hygiene::check_project_tree_with_key(
+        &args.project,
+        staging,
+        content_key.as_ref(),
+    )?;
     Ok(serde_json::json!({ "ok": true, "audit_only": true, "hygiene": report }))
 }
 
@@ -532,7 +707,12 @@ pub fn audit_artifact_only(args: &PackageArgs) -> Result<serde_json::Value> {
             "final_audit": value,
         }));
     }
-    let receipt = hygiene::check_artifact(artifact, &policy, &hygiene::ArtifactOptions::default())?;
+    let content_key = audit_content_key(args)?;
+    let options = hygiene::ArtifactOptions {
+        content_key,
+        ..hygiene::ArtifactOptions::default()
+    };
+    let receipt = hygiene::check_artifact(artifact, &policy, &options)?;
     Ok(serde_json::json!({ "ok": true, "audit_only": true, "final_audit": receipt }))
 }
 
@@ -562,6 +742,7 @@ pub(crate) fn final_artifact_hook(
     artifact: &Path,
     profile: Profile,
     prefixes: &[String],
+    content_key: Option<&regia_asset::pak_seal::ContentKey>,
 ) -> Result<()> {
     use regia_cli::package_hygiene as hygiene;
     hygiene::remove_receipt(artifact)?;
@@ -572,6 +753,7 @@ pub(crate) fn final_artifact_hook(
     let options = hygiene::ArtifactOptions {
         allow_prefixes: prefixes.to_vec(),
         spool_dir: None,
+        content_key: content_key.cloned(),
     };
     let receipt = hygiene::check_artifact(artifact, &policy, &options)?;
     let path = hygiene::write_receipt(artifact, &receipt)?;
@@ -592,10 +774,15 @@ pub(crate) fn final_artifact_hook(
 ///
 /// # Errors
 /// Invalid policy, incomplete scan, or rejected package.
-pub(crate) fn check_package_hygiene(project: &Path, staging: &Path, profile: Profile) -> Result<()> {
+pub(crate) fn check_package_hygiene(
+    project: &Path,
+    staging: &Path,
+    profile: Profile,
+    content_key: Option<&regia_asset::pak_seal::ContentKey>,
+) -> Result<()> {
     if profile == Profile::Shipping {
         let prepared = regia_cli::package_hygiene::prepare_project_tree(project, staging)?;
-        let report = regia_cli::package_hygiene::check_project_tree(project, staging)?;
+        let report = regia_cli::package_hygiene::check_project_tree_with_key(project, staging, content_key)?;
         outln!(
             "package hygiene: {} files, {} pak entries, {} reviewed exceptions, {} stage actions",
             report.files_scanned,
@@ -771,19 +958,26 @@ fn package_linux(
         }
     }
 
-    check_package_hygiene(project_dir, &staging, args.profile)?;
+    let content_key = build_profile::profile_content_key(project_dir, &resolved)?;
+    check_package_hygiene(project_dir, &staging, args.profile, content_key.as_ref())?;
 
     let mut produced: Vec<PathBuf> = Vec::new();
     for fmt in &formats {
         match fmt {
             Format::Dir => {
-                final_artifact_hook(project_dir, &staging, args.profile, &[])?;
+                final_artifact_hook(project_dir, &staging, args.profile, &[], content_key.as_ref())?;
                 produced.push(staging.clone());
             }
             Format::Tar => {
                 let tarball = out_dir.join(format!("{slug}-linux.tar.gz"));
                 write_tarball(&tarball, &out_dir, &slug)?;
-                final_artifact_hook(project_dir, &tarball, args.profile, &[format!("{slug}/")])?;
+                final_artifact_hook(
+                    project_dir,
+                    &tarball,
+                    args.profile,
+                    &[format!("{slug}/")],
+                    content_key.as_ref(),
+                )?;
                 produced.push(tarball);
             }
             Format::AppImage => {
@@ -808,7 +1002,7 @@ fn package_linux(
                 )?;
                 let image = out_dir.join(format!("{slug}-{}.AppImage", package_appimage::appimage_arch()));
                 package_appimage::run_appimagetool(tool, &appdir, &image)?;
-                final_artifact_hook(project_dir, &image, args.profile, &[])?;
+                final_artifact_hook(project_dir, &image, args.profile, &[], content_key.as_ref())?;
                 produced.push(image);
             }
             other => bail!("--format {} is not supported for Linux", format_name(*other)),
@@ -1111,6 +1305,38 @@ fn cargo_build_args(
     args
 }
 
+/// Host home and cargo-home roots for ADR-10354 path remapping.
+fn host_remap_roots() -> (Option<PathBuf>, Option<PathBuf>) {
+    let home = crate::android::toolchain::home_dir();
+    let cargo_home = regia_core::brand::env_var_os("CARGO_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| home.as_ref().map(|h| h.join(".cargo")));
+    (home, cargo_home)
+}
+
+/// The four ADR-10354 `--remap-path-prefix` flags (home `/builder`, cargo home `/cargo`,
+/// workspace `/regia`, target dir `/target`), ordered so the most specific prefixes come last.
+fn remap_prefix_flags(
+    home: Option<&Path>,
+    cargo_home: Option<&Path>,
+    workspace: &Path,
+    target_dir: &Path,
+) -> Vec<String> {
+    let mut maps: Vec<(PathBuf, &str)> = Vec::new();
+    if let Some(home) = home {
+        maps.push((home.to_path_buf(), "/builder"));
+    }
+    if let Some(cargo_home) = cargo_home {
+        maps.push((cargo_home.to_path_buf(), "/cargo"));
+    }
+    maps.push((workspace.to_path_buf(), "/regia"));
+    maps.push((target_dir.to_path_buf(), "/target"));
+    maps.iter()
+        .map(|(from, to)| format!("--remap-path-prefix={}={to}", from.display()))
+        .collect()
+}
+
 /// `--remap-path-prefix` flags that keep the build machine's directories out of a shipping binary
 /// (panic locations and debug info name `/regia/…`, `/cargo/…`, `/target/…` instead), as one
 /// `--config target.<triple>.rustflags=[…]` value. Cargo joins it with the config files' rustflags
@@ -1126,11 +1352,7 @@ fn cargo_build_args(
 /// The home remap target is `/builder`, never `/home`: a `/home/…` prefix would itself match the
 /// packaging host-string gate's private-path patterns (ADR-10354).
 fn remap_config(target_triple: &str, workspace: &Path, target_dir: &Path) -> String {
-    let home = crate::android::toolchain::home_dir();
-    let cargo_home = regia_core::brand::env_var_os("CARGO_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| home.as_ref().map(|h| h.join(".cargo")));
+    let (home, cargo_home) = host_remap_roots();
     remap_config_paths(
         target_triple,
         home.as_deref(),
@@ -1149,19 +1371,7 @@ fn remap_config_paths(
     workspace: &Path,
     target_dir: &Path,
 ) -> String {
-    let mut maps: Vec<(PathBuf, &str)> = Vec::new();
-    if let Some(home) = home {
-        maps.push((home.to_path_buf(), "/builder"));
-    }
-    if let Some(cargo_home) = cargo_home {
-        maps.push((cargo_home.to_path_buf(), "/cargo"));
-    }
-    maps.push((workspace.to_path_buf(), "/regia"));
-    maps.push((target_dir.to_path_buf(), "/target"));
-    let mut flags: Vec<String> = maps
-        .iter()
-        .map(|(from, to)| format!("--remap-path-prefix={}={to}", from.display()))
-        .collect();
+    let mut flags = remap_prefix_flags(home, cargo_home, workspace, target_dir);
     if target_triple.contains("-linux-") {
         flags.push("-Clink-arg=-Wl,-rpath,$ORIGIN".to_string());
     }
@@ -1330,10 +1540,11 @@ fn package_windows(
         }
     }
 
-    check_package_hygiene(project_dir, &staging, args.profile)?;
+    let content_key = build_profile::profile_content_key(project_dir, &resolved)?;
+    check_package_hygiene(project_dir, &staging, args.profile, content_key.as_ref())?;
 
     if fmt == Format::Dir {
-        final_artifact_hook(project_dir, &staging, args.profile, &[])?;
+        final_artifact_hook(project_dir, &staging, args.profile, &[], content_key.as_ref())?;
         outln!("{}", staging.display());
         return Ok(staging);
     }
@@ -1341,7 +1552,13 @@ fn package_windows(
     // zip
     let zip_path = out_dir.join(format!("{slug}-windows.zip"));
     write_zip(&zip_path, &out_dir, &staging, &slug)?;
-    final_artifact_hook(project_dir, &zip_path, args.profile, &[format!("{slug}/")])?;
+    final_artifact_hook(
+        project_dir,
+        &zip_path,
+        args.profile,
+        &[format!("{slug}/")],
+        content_key.as_ref(),
+    )?;
     outln!("{}", zip_path.display());
     Ok(zip_path)
 }
@@ -1516,7 +1733,8 @@ fn package_macos(project_dir: &Path, manifest: &Manifest, args: &PackageArgs) ->
     write_build_info(&flat, project_dir, manifest, extra)?;
 
     // Hygiene on the flat staging, with the same staging-relative paths as Linux and Windows.
-    check_package_hygiene(project_dir, &flat, args.profile)?;
+    let content_key = build_profile::profile_content_key(project_dir, &resolved)?;
+    check_package_hygiene(project_dir, &flat, args.profile, content_key.as_ref())?;
 
     let plist = package_macos::info_plist(&package_macos::BundleInfo {
         name: manifest.project.name.clone(),
@@ -1540,7 +1758,7 @@ fn package_macos(project_dir: &Path, manifest: &Manifest, args: &PackageArgs) ->
     run_macos_tool(&package_macos::clear_xattrs_command(&paths.app), tools_hint)?;
     run_macos_tool(&package_macos::adhoc_sign_command(&paths.app), tools_hint)?;
     run_macos_tool(&package_macos::verify_command(&paths.app), tools_hint)?;
-    final_artifact_hook(project_dir, &paths.app, args.profile, &[])?;
+    final_artifact_hook(project_dir, &paths.app, args.profile, &[], content_key.as_ref())?;
     outln!("{}", paths.app.display());
     if fmt == Format::App {
         return Ok(paths.app);
@@ -1586,6 +1804,7 @@ fn package_macos(project_dir: &Path, manifest: &Manifest, args: &PackageArgs) ->
         &bundle,
         args.profile,
         &HdiutilMount { mountpoint: mount },
+        content_key.as_ref(),
     )?;
     outln!("{}", paths.dmg.display());
     Ok(paths.dmg)
@@ -1858,7 +2077,8 @@ fn package_ios_app(project_dir: &Path, manifest: &Manifest, args: &PackageArgs) 
     }
     insert_render_profile(&mut extra, manifest, "ios");
     write_build_info(&flat, project_dir, manifest, extra)?;
-    check_package_hygiene(project_dir, &flat, args.profile)?;
+    let content_key = build_profile::profile_content_key(project_dir, &resolved)?;
+    check_package_hygiene(project_dir, &flat, args.profile, content_key.as_ref())?;
 
     let plist = package_ios::info_plist(&package_ios::BundleInfo {
         name: manifest.project.name.clone(),
@@ -1926,7 +2146,7 @@ fn package_ios_app(project_dir: &Path, manifest: &Manifest, args: &PackageArgs) 
     )
     .context("ios_sign_failed: codesign refused the bundle (is the identity in an unlocked keychain?)")?;
     run_ios_tool(&package_ios::verify_command(&app))?;
-    final_artifact_hook(project_dir, &app, args.profile, &[])?;
+    final_artifact_hook(project_dir, &app, args.profile, &[], content_key.as_ref())?;
     outln!("{}", app.display());
     if fmt == Format::App {
         return Ok(app);
@@ -1937,7 +2157,13 @@ fn package_ios_app(project_dir: &Path, manifest: &Manifest, args: &PackageArgs) 
         .file_name()
         .and_then(|n| n.to_str())
         .context("bundle name is not UTF-8")?;
-    final_artifact_hook(project_dir, &ipa, args.profile, &[format!("Payload/{app_name}/")])?;
+    final_artifact_hook(
+        project_dir,
+        &ipa,
+        args.profile,
+        &[format!("Payload/{app_name}/")],
+        content_key.as_ref(),
+    )?;
     outln!("{}", ipa.display());
     Ok(ipa)
 }
@@ -2050,6 +2276,7 @@ pub(crate) fn dmg_artifact_hook(
     bundle: &MacosBundle<'_>,
     profile: Profile,
     mount: &dyn DmgMount,
+    content_key: Option<&regia_asset::pak_seal::ContentKey>,
 ) -> Result<()> {
     use regia_cli::package_hygiene as hygiene;
     hygiene::remove_receipt(dmg)?;
@@ -2057,7 +2284,7 @@ pub(crate) fn dmg_artifact_hook(
         return Ok(());
     }
     let volume = mount.attach(dmg)?;
-    let audited = audit_mounted_dmg(project, dmg, &volume, bundle);
+    let audited = audit_mounted_dmg(project, dmg, &volume, bundle, content_key);
     let detached = mount.detach(&volume);
     let receipt = audited?;
     detached?;
@@ -2081,18 +2308,18 @@ fn audit_mounted_dmg(
     dmg: &Path,
     volume: &Path,
     bundle: &MacosBundle<'_>,
+    content_key: Option<&regia_asset::pak_seal::ContentKey>,
 ) -> Result<regia_cli::package_hygiene::Receipt> {
     use regia_cli::package_hygiene as hygiene;
     package_macos::check_dmg_volume(volume, bundle.app_name)?;
     let app = volume.join(bundle.app_name);
     let exe = app.join("Contents").join("MacOS").join(bundle.exe_name);
     ship_check::check_no_build_machine_strings(&exe, bundle.workspace)?;
-    Ok(hygiene::check_disk_image(
-        project,
-        dmg,
-        &app,
-        &hygiene::ArtifactOptions::default(),
-    )?)
+    let options = hygiene::ArtifactOptions {
+        content_key: content_key.cloned(),
+        ..hygiene::ArtifactOptions::default()
+    };
+    Ok(hygiene::check_disk_image(project, dmg, &app, &options)?)
 }
 
 /// The `Applications -> /Applications` link inside the disk image folder.
@@ -2226,8 +2453,48 @@ fn powershell_quote(text: &str) -> String {
 // Android
 // ---------------------------------------------------------------------------
 
+fn android_dev_features(project: &Path) -> String {
+    let key = std::fs::read_to_string(project.join("android/Cargo.toml"))
+        .ok()
+        .and_then(|text| toml::from_str::<toml::Value>(&text).ok())
+        .and_then(|manifest| {
+            let dependencies = manifest.get("dependencies")?;
+            ship_check::engine_dependency(dependencies).map(|(key, _)| key.to_owned())
+        })
+        .unwrap_or_else(|| regia_core::brand::MAIN_CRATE.to_owned());
+    format!("{key}/dev-assets,{key}/agent")
+}
+
+fn stage_dev_apk_bootstrap(project: &Path, assets: &Path) -> Result<()> {
+    if assets.exists() {
+        std::fs::remove_dir_all(assets)?;
+    }
+    std::fs::create_dir_all(assets)?;
+    stage_raw_assets(project, assets, Profile::Dev, "android")?;
+    Ok(())
+}
+
+fn enable_dev_cache_networking(manifest: &mut Manifest) {
+    const INTERNET: &str = "android.permission.INTERNET";
+    if !manifest
+        .platforms
+        .android
+        .permissions
+        .iter()
+        .any(|p| p == INTERNET)
+    {
+        manifest.platforms.android.permissions.push(INTERNET.into());
+    }
+}
+
 fn package_android(project_dir: &Path, manifest: &Manifest, args: &PackageArgs) -> Result<PathBuf> {
-    let manifest = &with_android_abis(manifest, &args.abis)?;
+    let mut staged_manifest = with_android_abis(manifest, &args.abis)?;
+    if args.no_content {
+        // Loopback TCP still requires INTERNET on Android. This modifies staging, never the
+        // project's manifest, and is enabled solely by the explicit dev-APK switch.
+        enable_dev_cache_networking(&mut staged_manifest);
+    }
+    let manifest = &staged_manifest;
     let fmt = args.format.unwrap_or(Format::Apk);
     match fmt {
         Format::Apk | Format::Aab => {}
@@ -2276,14 +2543,27 @@ fn package_android(project_dir: &Path, manifest: &Manifest, args: &PackageArgs) 
 
     // 1. Native code.
     let mut ndk_args = cargo_ndk_args(android, &jni_libs_dir, args.profile);
+    if args.no_content {
+        ndk_args.extend(["--features".into(), android_dev_features(project_dir).into()]);
+    }
     if args.profile == Profile::Shipping {
         for value in shipping_profile_config(&workspace_root) {
             ndk_args.push("--config".into());
             ndk_args.push(value.into());
         }
     }
+    let mut ndk_cmd = Command::new("cargo");
+    let content_key = if args.no_content {
+        None
+    } else {
+        build_profile::profile_content_key(
+            project_dir,
+            &build_profile::resolve(manifest, &args.profile_name)?,
+        )?
+    };
+    build_profile::embed_content_key(&mut ndk_cmd, content_key.as_ref());
     process::run(
-        Command::new("cargo")
+        ndk_cmd
             .args(ndk_args)
             .current_dir(&workspace_root)
             .env("ANDROID_HOME", &sdk)
@@ -2323,7 +2603,7 @@ fn package_android(project_dir: &Path, manifest: &Manifest, args: &PackageArgs) 
     // cook (specs/40 § 2.6). A build profile ships one closure pak, so it has no packs.
     let resolved = build_profile::resolve(manifest, &args.profile_name)?;
     let pak_dir = project_dir.join("build").join("paks").join("android");
-    let packs = if resolved.spec.is_none() {
+    let packs = if !args.no_content && resolved.spec.is_none() {
         android_asset_packs(&pak_dir)?
     } else {
         Vec::new()
@@ -2353,15 +2633,19 @@ fn package_android(project_dir: &Path, manifest: &Manifest, args: &PackageArgs) 
     // `assets://about.txt` resolves from the APK (the VFS APK mount). A build profile ships only its
     // closure; shipping builds run ship_check over the staged content.
     let apk_assets = gradle_dir.join(APK_ASSETS_DIR);
-    stage_content(
-        project_dir,
-        "android",
-        &resolved,
-        &apk_assets,
-        &apk_assets.join("content"),
-        &apk_assets,
-        || stage_raw_assets(project_dir, &apk_assets, args.profile, "android"),
-    )?;
+    if args.no_content {
+        stage_dev_apk_bootstrap(project_dir, &apk_assets)?;
+    } else {
+        stage_content(
+            project_dir,
+            "android",
+            &resolved,
+            &apk_assets,
+            &apk_assets.join("content"),
+            &apk_assets,
+            || stage_raw_assets(project_dir, &apk_assets, args.profile, "android"),
+        )?;
+    }
     let sbom_targets: Vec<String> = android
         .abis
         .iter()
@@ -2385,13 +2669,13 @@ fn package_android(project_dir: &Path, manifest: &Manifest, args: &PackageArgs) 
     copy_android_icons(project_dir, &gradle_dir, &manifest.platforms.android)?;
 
     // Inspect the uncompressed assets and native libraries before Gradle archives them.
-    check_package_hygiene(project_dir, &apk_assets, args.profile)?;
-    check_package_hygiene(project_dir, &jni_libs_dir, args.profile)?;
+    check_package_hygiene(project_dir, &apk_assets, args.profile, content_key.as_ref())?;
+    check_package_hygiene(project_dir, &jni_libs_dir, args.profile, content_key.as_ref())?;
     if fmt == Format::Aab {
         for pack in &packs {
             let asset = gradle_dir.join(pack.asset_path());
             if let Some(parent) = asset.parent() {
-                check_package_hygiene(project_dir, parent, args.profile)?;
+                check_package_hygiene(project_dir, parent, args.profile, content_key.as_ref())?;
             }
         }
     }
@@ -2435,6 +2719,7 @@ fn package_android(project_dir: &Path, manifest: &Manifest, args: &PackageArgs) 
             &aab,
             args.profile,
             &["base/assets/".to_owned(), "base/lib/".to_owned()],
+            content_key.as_ref(),
         )?;
         tracing::info!(aab = %aab.display(), "AAB ready");
         print_size_report(&aab, &manifest.platforms.android.abis);
@@ -2478,6 +2763,7 @@ fn package_android(project_dir: &Path, manifest: &Manifest, args: &PackageArgs) 
         &apk,
         args.profile,
         &["assets/".to_owned(), "lib/".to_owned()],
+        content_key.as_ref(),
     )?;
     tracing::info!(apk = %apk.display(), "APK ready");
     print_size_report(&apk, &manifest.platforms.android.abis);
@@ -2505,6 +2791,7 @@ pub(crate) fn platform_dir_name(platform: Platform) -> &'static str {
         Platform::Android => "android",
         Platform::Macos => "macos",
         Platform::Ios => "ios",
+        Platform::Web => "web",
     }
 }
 
@@ -3219,6 +3506,10 @@ fn build_cargo_with_features(
     };
     let mut cmd = Command::new("cargo");
     cmd.envs(call.env.iter().map(|(name, value)| (*name, value.as_str())));
+    build_profile::embed_content_key(
+        &mut cmd,
+        build_profile::profile_content_key(project_dir, resolved)?.as_ref(),
+    );
     process::run(cmd.args(&call.args).current_dir(&call.workspace), hint).context("building the binary")?;
     Ok(())
 }
@@ -4691,6 +4982,10 @@ pub(crate) fn write_build_info(
         if let Some(game) = &manifest.game {
             object.insert("game".to_string(), serde_json::to_value(game)?);
         }
+        // Runtime startup settings (ADR-7070): read by `ProjectRuntimePlugin` without a manifest.
+        if let Some(runtime) = &manifest.runtime {
+            object.insert("runtime".to_string(), serde_json::to_value(runtime)?);
+        }
     }
     std::fs::write(
         staging.join("build_info.json"),
@@ -4904,6 +5199,7 @@ pub fn package_android_debug_apk(
         profile_name: "dev".to_string(),
         profile: Profile::Dev,
         dry_run: false,
+        no_content: false,
         project: project_dir.clone(),
         out: out_dir.map(Path::to_path_buf),
         steam: false,
@@ -4924,6 +5220,7 @@ pub fn package_android_debug_apk(
         sign_dry_run: false,
         sim: false,
         device: None,
+        skip_wasm_opt: false,
         sign: false,
     };
     run(&args)
@@ -4950,6 +5247,69 @@ mod tests {
             args.profile = Profile::Shipping;
         }
         Ok(args)
+    }
+
+    #[test]
+    fn no_content_enables_dev_assets_on_a_renamed_android_engine_dependency() -> Result<()> {
+        let root = regia_test_utils::unique_temp_dir("android-dev-feature");
+        std::fs::create_dir_all(root.join("android"))?;
+        std::fs::write(
+            root.join("android/Cargo.toml"),
+            "[dependencies]\nengine = { package = \"regia\", path = \"/engine\" }\n",
+        )?;
+        assert_eq!(android_dev_features(&root), "engine/dev-assets,engine/agent");
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn no_content_is_explicit_and_limited_to_dev_android_apks() -> Result<()> {
+        let args = parse(&["--platform", "android", "--no-content"])?;
+        assert!(args.no_content);
+        assert!(!parse(&["--platform", "android"])?.no_content);
+        for argv in [
+            vec!["--platform", "linux", "--no-content"],
+            vec!["--platform", "android", "--profile", "shipping", "--no-content"],
+            vec!["--platform", "android", "--format", "aab", "--no-content"],
+        ] {
+            let error = run(&parse(&argv)?).expect_err("unsupported no-content combination");
+            assert!(error.to_string().contains("--no-content requires"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn no_content_adds_the_android_loopback_permission_once_without_editing_project_data() -> Result<()> {
+        let manifest = Manifest::parse("[project]\nname = \"Dev\"\nid = \"dev.regia.test\"\n")?;
+        let mut staged = manifest.clone();
+        enable_dev_cache_networking(&mut staged);
+        enable_dev_cache_networking(&mut staged);
+        assert!(manifest.platforms.android.permissions.is_empty());
+        assert_eq!(
+            staged.platforms.android.permissions,
+            ["android.permission.INTERNET"]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn no_content_staging_removes_old_paks_and_retains_bootstrap_assets() -> Result<()> {
+        let root = regia_test_utils::unique_temp_dir("dev-apk-bootstrap");
+        let project = root.join("project");
+        let assets = root.join("staged");
+        std::fs::create_dir_all(project.join("assets/levels"))?;
+        std::fs::create_dir_all(assets.join("content"))?;
+        let level = regia_scene::format::SceneFile::new().to_ron_string()?;
+        std::fs::write(project.join("assets/levels/start.level.ron"), &level)?;
+        std::fs::write(assets.join("content/old.fpak"), b"old")?;
+        stage_dev_apk_bootstrap(&project, &assets)?;
+        assert!(!assets.join("content/old.fpak").exists());
+        assert_eq!(
+            std::fs::read_to_string(assets.join("levels/start.level.ron"))?,
+            level
+        );
+        std::fs::remove_dir_all(root)?;
+        Ok(())
     }
 
     #[test]
@@ -7374,13 +7734,14 @@ id = "com.test.proj"
     }
 
     /// A `PackageArgs` for Linux packaging of `project`.
-    fn package_args(project: &Path) -> PackageArgs {
+    pub(super) fn package_args(project: &Path) -> PackageArgs {
         PackageArgs {
             platform: Platform::Linux,
             format: None,
             profile_name: "dev".to_string(),
             profile: Profile::Dev,
             dry_run: false,
+            no_content: false,
             project: project.to_path_buf(),
             out: None,
             steam: false,
@@ -7401,6 +7762,7 @@ id = "com.test.proj"
             sign_dry_run: false,
             sim: false,
             device: None,
+            skip_wasm_opt: false,
             sign: false,
         }
     }
@@ -7435,6 +7797,127 @@ id = "com.test.proj"
             staging.join("build_info.json").display().to_string()
         );
         assert!(!full.to_string().contains('\n'), "one line");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// `codecs` of `regia package --json` (FI-31, ADR-11474): a project on the defaults reports the codecs
+    /// off with the opt-in named; a project that opts in reports them on; an unreadable project reports
+    /// the error, never a silent "off".
+    #[test]
+    fn the_json_result_reports_the_codec_default_and_opt_in() {
+        let dir = regia_test_utils::unique_temp_dir("package-json-codecs");
+        let staging = dir.join("Game");
+        std::fs::create_dir_all(&staging).expect("staging");
+        let args = package_args(&dir);
+        let missing = json_result(&args, &staging);
+        assert!(missing["codecs"]["error"].is_string(), "{missing}");
+        assert_eq!(missing["codecs"]["opt_in"], "media-codecs");
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            "[package]\nname = \"g\"\n\n[dependencies]\nregia = { path = \"/e/crates/regia\" }\n",
+        )
+        .expect("manifest");
+        let off = json_result(&args, &staging);
+        assert_eq!(off["codecs"]["media_codecs"], false, "{off}");
+        assert_eq!(off["codecs"]["default"], "off");
+        assert_eq!(off["codecs"]["opt_in"], "media-codecs");
+        assert_eq!(off["codecs"]["codec_features"], serde_json::json!([]));
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            "[package]\nname = \"g\"\n\n[dependencies]\nregia = { path = \"/e/crates/regia\", features = [\"media-codecs\"] }\n",
+        )
+        .expect("manifest");
+        let on = json_result(&args, &staging);
+        assert_eq!(on["codecs"]["media_codecs"], true, "{on}");
+        assert_eq!(
+            on["codecs"]["codec_features"],
+            serde_json::json!(["av1", "opus", "vorbis"])
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The `codecs:` line of `regia package --dry-run` (FI-31, ADR-11474) follows the resolved profile: the
+    /// built-in profiles and the server build leave the codecs off, a named profile whose `features` turn
+    /// on a game feature that opts in links them, and an unreadable project says `unknown`.
+    #[test]
+    fn the_dry_run_codecs_line_follows_the_profile() {
+        let dir = regia_test_utils::unique_temp_dir("package-dry-run-codecs");
+        let profile = |name: &str, server: bool, features: &[&str]| ResolvedProfile {
+            name: name.into(),
+            cargo: Profile::Shipping,
+            spec: (!features.is_empty()).then(|| crate::manifest::BuildProfile {
+                features: features.iter().map(|f| (*f).to_owned()).collect(),
+                ..crate::manifest::BuildProfile::default()
+            }),
+            server,
+        };
+        let missing = codecs_dry_run_line(&dir, &profile("shipping", false, &[]), Platform::Linux);
+        assert!(missing.starts_with("codecs: unknown ("), "{missing}");
+        assert!(missing.contains("`media-codecs`"), "{missing}");
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            "[package]\nname = \"g\"\n\n[features]\nvideo = [\"regia/media-codecs\"]\nserver = [\"regia/server\"]\n\n\
+             [dependencies]\nregia = { path = \"/e/crates/regia\", default-features = false, features = [\"ui\"] }\n",
+        )
+        .expect("manifest");
+        for (name, server) in [("dev", false), ("shipping", false), ("server", true)] {
+            let line = codecs_dry_run_line(&dir, &profile(name, server, &[]), Platform::Linux);
+            assert!(line.starts_with("codecs: none (default off;"), "{name}: {line}");
+        }
+        let video = codecs_dry_run_line(&dir, &profile("video", false, &["video"]), Platform::Linux);
+        assert!(
+            video.starts_with("codecs: av1, opus, vorbis (default off;"),
+            "{video}"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The `codecs:` line reads the crate and the target tables the package builds: a server profile
+    /// reports the split project's `server/` crate, a client profile the launcher, and a
+    /// `[target.'cfg(windows)'.dependencies]` opt-in counts for a Windows package only.
+    #[test]
+    fn the_dry_run_codecs_line_follows_the_built_crate_and_platform() {
+        let dir = regia_test_utils::unique_temp_dir("package-dry-run-codecs-crate");
+        let profile = |name: &str, server: bool| ResolvedProfile {
+            name: name.into(),
+            cargo: Profile::Shipping,
+            spec: None,
+            server,
+        };
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"launcher\", \"server\"]\n",
+        )
+        .expect("root");
+        for (member, regia) in [
+            ("launcher", "regia = { path = \"/e/crates/regia\" }\n"),
+            (
+                "server",
+                "regia = { path = \"/e/crates/regia\", features = [\"media-codecs\"] }\n",
+            ),
+        ] {
+            std::fs::create_dir_all(dir.join(member)).expect("member");
+            std::fs::write(
+                dir.join(member).join("Cargo.toml"),
+                format!("[package]\nname = \"{member}\"\n\n[dependencies]\n{regia}"),
+            )
+            .expect("member manifest");
+        }
+        let client = codecs_dry_run_line(&dir, &profile("shipping", false), Platform::Linux);
+        assert!(client.starts_with("codecs: none (default off;"), "{client}");
+        let server = codecs_dry_run_line(&dir, &profile("server", true), Platform::Linux);
+        assert!(server.starts_with("codecs: av1, opus, vorbis"), "{server}");
+
+        std::fs::write(
+            dir.join("launcher").join("Cargo.toml"),
+            "[package]\nname = \"launcher\"\n\n[dependencies]\nregia = { path = \"/e/crates/regia\" }\n\n\
+             [target.'cfg(windows)'.dependencies]\nregia = { path = \"/e/crates/regia\", features = [\"media-codecs\"] }\n",
+        )
+        .expect("launcher manifest");
+        let linux = codecs_dry_run_line(&dir, &profile("shipping", false), Platform::Linux);
+        assert!(linux.starts_with("codecs: none (default off;"), "{linux}");
+        let windows = codecs_dry_run_line(&dir, &profile("shipping", false), Platform::Windows);
+        assert!(windows.starts_with("codecs: av1, opus, vorbis"), "{windows}");
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -7639,6 +8122,39 @@ id = "com.test.proj"
     }
 
     const EXTRA_CHUNK: &str = "[cook.chunks.extra]\ninclude = [\"extra/**\"]\ndelivery = \"on_demand\"\n";
+
+    /// SP-26: the package auto-cook refuses capped Android content before publishing paks or
+    /// starting native/Gradle builds. Tiny configured caps avoid a 512 MiB test allocation.
+    #[test]
+    fn android_package_caps_precede_pack_output() -> Result<()> {
+        for (pack_cap, total_cap, scope) in [(1, 4_u64 << 30, "pack"), (512 << 20, 1, "total")] {
+            let project = chunked_project(
+                "android_package_caps",
+                &format!(
+                    "{EXTRA_CHUNK}\n[content]\nandroid_pack_max_size = {pack_cap}\nandroid_total_max_size = {total_cap}\n"
+                ),
+            )?;
+            let manifest = Manifest::load(project.path())?;
+            let mut args = package_args(project.path());
+            args.platform = Platform::Android;
+            let error = ensure_paks(project.path(), &manifest, &args).expect_err("Android cap");
+            let text = format!("{error:#}");
+            assert!(text.contains("pack_limit") && text.contains(scope), "{text}");
+            assert!(
+                !project.path().join("build/paks/android").exists(),
+                "no paks after rejection"
+            );
+            assert!(
+                !gradle_dir(project.path()).exists(),
+                "no Gradle modules after rejection"
+            );
+            assert!(
+                !project.path().join("dist").exists(),
+                "no package after rejection"
+            );
+        }
+        Ok(())
+    }
 
     /// ADR-7413: the chunk rules live in `Regia.toml`, so editing
     /// them must repack, not skip the cook and ship the previous chunk set.
@@ -8084,6 +8600,7 @@ id = "com.test.proj"
             profile_name: "dev".to_string(),
             profile: Profile::Dev,
             dry_run: false,
+            no_content: false,
             project: project.path().to_path_buf(),
             out: None,
             steam: false,
@@ -8104,6 +8621,7 @@ id = "com.test.proj"
             sign_dry_run: false,
             sim: false,
             device: None,
+            skip_wasm_opt: false,
             sign: false,
         };
         ensure_paks(project.path(), &manifest, &args)?;
@@ -8574,6 +9092,33 @@ render_profile = "MobileLow"
     }
 
     #[test]
+    fn package_runtime_config_reaches_linux_and_android_staging() -> Result<()> {
+        let root = regia_test_utils::unique_temp_dir("package-runtime-config");
+        let project = root.join("project");
+        std::fs::create_dir_all(&project)?;
+        let text = r#"[project]
+name = "Runtime Package"
+id = "org.regia.runtimepackage"
+[runtime]
+pause_on_focus_loss = true
+keep_screen_on = true
+"#;
+        std::fs::write(project.join("Regia.toml"), text)?;
+        let manifest = Manifest::parse(text)?;
+        for platform in ["linux", "android"] {
+            let staging = root.join(platform);
+            std::fs::create_dir_all(&staging)?;
+            write_build_info(&staging, &project, &manifest, serde_json::Map::new())?;
+            let info: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(staging.join("build_info.json"))?)?;
+            assert_eq!(info["runtime"]["pause_on_focus_loss"], true, "{platform}");
+            assert_eq!(info["runtime"]["keep_screen_on"], true, "{platform}");
+        }
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
     fn no_render_profile_writes_no_key() -> Result<()> {
         let manifest = Manifest::parse("[project]\nname = \"G\"\nid = \"com.example.g\"\n")?;
         let mut extra = serde_json::Map::new();
@@ -8814,8 +9359,9 @@ render_profile = "MobileLow"
             b"[package_hygiene]\nforbidden_strings=['--developer-console']\n",
         )?;
         regia_test_utils::write_atomic(&stage.join("player"), b"\0--developer-consoleNEXT")?;
-        assert!(check_package_hygiene(&root, &stage, Profile::Dev).is_ok());
-        let error = check_package_hygiene(&root, &stage, Profile::Shipping).expect_err("shipping rejects");
+        assert!(check_package_hygiene(&root, &stage, Profile::Dev, None).is_ok());
+        let error =
+            check_package_hygiene(&root, &stage, Profile::Shipping, None).expect_err("shipping rejects");
         assert_eq!(
             error
                 .downcast_ref::<regia_cli::package_hygiene::AuditError>()
@@ -8824,6 +9370,31 @@ render_profile = "MobileLow"
             "package_hygiene_failed"
         );
         std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn content_encryption_preflight_skips_key_when_no_content() -> Result<()> {
+        let root = regia_test_utils::unique_temp_dir("package-no-content-key-preflight");
+        std::fs::create_dir_all(&root)?;
+        let manifest_text = "[project]\nname = \"Sealed\"\nid = \"com.example.nocontent.test\"\n\
+            [profiles.sealed_dev]\nbase = \"dev\"\nentry_levels = [\"levels/main.level.ron\"]\nencrypt_content = true\n";
+        std::fs::write(root.join("Regia.toml"), manifest_text)?;
+        let manifest = Manifest::parse(manifest_text)?;
+        let resolved = build_profile::resolve(&manifest, "sealed_dev")?;
+        assert!(resolved.encrypts_content());
+        // With no_content = true (Android --no-content skips embedding a key), preflight must not require a key.
+        check_content_encryption_preflight(&root, &resolved, false, true)?;
+        // With no_content = false and container = true, preflight rejects --container first.
+        let container_err = check_content_encryption_preflight(&root, &resolved, true, false)
+            .expect_err("container must fail");
+        assert!(
+            container_err
+                .to_string()
+                .contains("content_encryption_container_unsupported"),
+            "{container_err}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
         Ok(())
     }
 
@@ -8865,19 +9436,20 @@ render_profile = "MobileLow"
         )?;
         let artifact = root.join("game.bin");
         regia_test_utils::write_atomic(&artifact, b"clean shipped bytes")?;
-        final_artifact_hook(&root, &artifact, Profile::Shipping, &[])?;
+        final_artifact_hook(&root, &artifact, Profile::Shipping, &[], None)?;
         let sidecar = receipt_path(&artifact);
         assert!(sidecar.is_file());
         let json = final_audit_json(&root, &artifact);
         assert_eq!(json["verified"], true);
         assert_eq!(json["artifact_kind"], "file");
         // A dev package never keeps an earlier shipping receipt beside a new artifact.
-        final_artifact_hook(&root, &artifact, Profile::Dev, &[])?;
+        final_artifact_hook(&root, &artifact, Profile::Dev, &[], None)?;
         assert!(!sidecar.exists());
         assert!(final_audit_json(&root, &artifact).is_null());
         // A rejected final artifact keeps no receipt and is not modified.
         regia_test_utils::write_atomic(&artifact, b"late --developer-console")?;
-        let error = final_artifact_hook(&root, &artifact, Profile::Shipping, &[]).expect_err("rejected");
+        let error =
+            final_artifact_hook(&root, &artifact, Profile::Shipping, &[], None).expect_err("rejected");
         assert_eq!(
             error
                 .downcast_ref::<regia_cli::package_hygiene::AuditError>()
@@ -9020,7 +9592,7 @@ render_profile = "MobileLow"
         use regia_cli::package_hygiene::receipt_path;
         let (root, dmg) = dmg_fixture("package-macos-dmg-final-audit")?;
         let mount = FakeMount::new(root.join("dist/macos/game-dmg-audit"));
-        dmg_artifact_hook(&root, &dmg, &bundle(&root), Profile::Shipping, &mount)?;
+        dmg_artifact_hook(&root, &dmg, &bundle(&root), Profile::Shipping, &mount, None)?;
         assert_eq!((mount.attached.get(), mount.detached.get()), (1, 1));
         assert!(!mount.volume.exists(), "the audit volume is unmounted");
         assert!(receipt_path(&dmg).is_file());
@@ -9043,7 +9615,7 @@ render_profile = "MobileLow"
         regia_test_utils::write_atomic(&dmg, b"other dmg bytes")?;
         assert_eq!(final_audit_json(&root, &dmg)["verified"], false);
         // A dev package removes the stale receipt and never mounts the image.
-        dmg_artifact_hook(&root, &dmg, &bundle(&root), Profile::Dev, &mount)?;
+        dmg_artifact_hook(&root, &dmg, &bundle(&root), Profile::Dev, &mount, None)?;
         assert!(!receipt_path(&dmg).exists());
         assert!(json_result(&args, &dmg)["final_audit"].is_null());
         assert_eq!(mount.attached.get(), 1);
@@ -9062,7 +9634,7 @@ render_profile = "MobileLow"
         // A forbidden content string inside the image's bundle.
         let mut mount = FakeMount::new(volume.clone());
         mount.notice = b"late --developer-console".to_vec();
-        let error = dmg_artifact_hook(&root, &dmg, &bundle(&root), Profile::Shipping, &mount)
+        let error = dmg_artifact_hook(&root, &dmg, &bundle(&root), Profile::Shipping, &mount, None)
             .expect_err("content rejected");
         assert_eq!(code(&error), Some("package_hygiene_failed"), "{error:#}");
         assert_eq!((mount.attached.get(), mount.detached.get()), (1, 1));
@@ -9073,7 +9645,7 @@ render_profile = "MobileLow"
         let mut exe = vec![0xcf, 0xfa, 0xed, 0xfe];
         exe.extend_from_slice(b"\0\0\0\0/home/builder/game/src/main.rs\0");
         mount.exe = exe;
-        let error = dmg_artifact_hook(&root, &dmg, &bundle(&root), Profile::Shipping, &mount)
+        let error = dmg_artifact_hook(&root, &dmg, &bundle(&root), Profile::Shipping, &mount, None)
             .expect_err("host string rejected");
         assert_eq!(code(&error), Some("package_hygiene_failed"), "{error:#}");
         assert_eq!(mount.detached.get(), 1);
@@ -9082,7 +9654,7 @@ render_profile = "MobileLow"
         // Anything at the volume root besides the bundle and the Applications link.
         let mut mount = FakeMount::new(volume.clone());
         mount.extra = Some("notes.txt");
-        let error = dmg_artifact_hook(&root, &dmg, &bundle(&root), Profile::Shipping, &mount)
+        let error = dmg_artifact_hook(&root, &dmg, &bundle(&root), Profile::Shipping, &mount, None)
             .expect_err("layout rejected");
         assert!(
             format!("{error:#}").contains("package_macos_dmg_layout"),

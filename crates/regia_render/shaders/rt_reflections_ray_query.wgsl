@@ -317,7 +317,7 @@ struct DenoiseParams {
 @group(0) @binding(14) var dn_hist_color: texture_2d<f32>;
 @group(0) @binding(15) var dn_hist_meta: texture_2d<f32>;
 @group(0) @binding(16) var dn_out_color: texture_storage_2d<rgba16float, write>;
-@group(0) @binding(17) var dn_out_meta: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(17) var dn_out_meta: texture_storage_2d<rgba32float, write>;
 @group(0) @binding(18) var dn_out_guide: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(19) var dn_out_var: texture_storage_2d<r32float, write>;
 @group(0) @binding(20) var dn_in_color: texture_2d<f32>;

@@ -523,7 +523,7 @@ No test asserts wall-clock time; timing claims in § 10 are benchmarks that repo
 | Linux | yes | dev builds, kinds transform/camera/light/skeleton/generic | Unix socket + loopback TCP + WebSocket |
 | Windows | yes | same | loopback TCP + WebSocket with the token. **Decision (ADR-1585):** no named pipe in the first delivery (no new dependency); a pipe via `interprocess` (MIT OR Apache-2.0, `cfg(windows)` only) is a follow-up |
 | Android aarch64 | no (editor is desktop-only) | dev builds, pose and transform streams only, for debugging | TCP via `adb forward`; token in the app files directory; compiled out of shipping builds with the `agent` feature |
-| macOS (testing only) | build and test | same as Linux | Unix socket |
+| macOS (a shipping platform, ADR-8821; `crates/regia_platform/src/platform/macos.rs`) | build and test | same as Linux | Unix socket |
 
 Mesh, texture and clip kinds exist only with `dcc-feed-assets` (editor); a runtime build answers
 `kind_not_supported`. Dependencies: none new. Existing workspace crates only: `tungstenite` (WebSocket), `gltf` (read; `.glb` is written by a small writer in `dcc_feed_bake`, the `gltf` crate has no writer), `notify` (`--watch`, already a desktop dependency), `serde_json` (text variant), `base64` only if already in the lockfile, else a local 20-line base64url. No async runtime in
@@ -547,6 +547,8 @@ Span names: `dcc_feed_ingest`, `dcc_feed_decode`, `dcc_feed_apply`, `dcc_feed_me
 `dcc_feed_bake`, `dcc_feed_replay`. None runs per frame when idle (an idle server costs one atomic load).
 
 ## 11. Out of scope / follow-ups
+
+Each row below is parked under O-SPECOUT (ADR-10625) unless it names a lane or says it is built:
 
 - Timecode-aligned playout (needs an engine timecode provider); the fields are already carried.
 - Anim-graph node reading `FeedPoseBuffer` (format change for `.animgraph.ron`; needs a migrator note).

@@ -47,6 +47,7 @@ fn sock_int(bytes: usize) -> io::Result<i32> {
     })
 }
 
+#[cfg(any(unix, windows))]
 fn nonneg_usize(value: i32) -> Option<usize> {
     usize::try_from(value).ok()
 }

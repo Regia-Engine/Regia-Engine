@@ -32,6 +32,7 @@ use crate::{ExtractedFrame, FrameTarget, RenderDevice, RuntimeRenderer};
 pub(super) struct FrameGenWindow<'a> {
     pub(super) device: &'a RenderDevice,
     pub(super) entity: Entity,
+    pub(super) is_primary: bool,
     pub(super) surface: &'a mut WindowSurface,
     pub(super) windows: usize,
     pub(super) frame: Option<&'a ExtractedFrame>,
@@ -394,8 +395,10 @@ fn finish_composition(
     let device = window.device;
     let s = &mut *window.surface;
     if let Some(overlay) = window.overlay {
-        crate::overlay::record_overlay_on(
+        crate::overlay::record_overlay_for_window(
             overlay,
+            crate::draw2d_windows::Draw2dWindowId::from_entity(window.entity),
+            window.is_primary,
             device,
             encoder,
             image.texture.as_ref(),

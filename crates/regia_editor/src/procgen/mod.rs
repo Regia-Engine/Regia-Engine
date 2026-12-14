@@ -24,6 +24,7 @@ pub mod debug_view;
 pub mod doc;
 pub mod inspect;
 pub mod inspector;
+pub mod legacy_layout;
 pub mod panel;
 pub mod params_tab;
 pub mod plant_preview;

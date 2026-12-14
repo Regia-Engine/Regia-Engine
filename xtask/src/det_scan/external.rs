@@ -390,7 +390,15 @@ pub(super) fn scan(args: &Args) -> Result<Report> {
         ..Report::default()
     };
     let closure = if args.with_closure {
-        Some(toml::from_str::<Closure>(&tree.read(Path::new(CLOSURE))?).context("parsing external closure")?)
+        let mut closure =
+            toml::from_str::<Closure>(&tree.read(Path::new(CLOSURE))?).context("parsing external closure")?;
+        // A landed planned crate is checked as a crate row (its manifest still goes through the
+        // symlink-refusing `Tree` in `check_policy`) and reported until the row is moved.
+        closure.promote_planned(&tree.root);
+        for path in &closure.promoted {
+            report.problems.push(super::landed_planned_problem(path));
+        }
+        Some(closure)
     } else {
         None
     };

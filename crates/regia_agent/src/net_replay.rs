@@ -7,7 +7,11 @@
 //! `recorder_view_conflict`, `recorder_view_invalid`, `recorder_config_invalid`, `ring_idle`, `ring_empty`,
 //! `netdemo_exists`, `netdemo_io`, `netdemo_not_a_demo`, `netdemo_version`, `netdemo_protocol_mismatch`,
 //! `netdemo_truncated`, `netdemo_corrupt`, `netdemo_session_active`, `replay_closed`, `replay_seek_range`,
-//! `path_outside_project`.
+//! `path_outside_project`, `replay_scrub_bar_missing` (spec 103 § 15, ADR-11213), and for demo sets (spec 103 § 15.2,
+//! ADR-11212) `netdemo_set_version`, `netdemo_set_parse`, `netdemo_set_invalid`, `netdemo_set_write`.
+//!
+//! A client records its own stream with `view: "own"` (spec 103 § 15.1); a server records a demo that spans level
+//! changes with `set: true` and a `.netdemoset.ron` path, and `net.replay_open` plays such a path as one timeline.
 
 use std::path::{Path, PathBuf};
 
@@ -16,10 +20,12 @@ use regia_framework::demo_scrub::tick_at_fraction;
 use regia_framework::net_replay::{
     NetReplayPlayer, NetReplayState, ReplayCamera, ReplayOptions, close_replay, open_replay, replay_state,
 };
-use regia_net::model::{NetId, NetTick};
+use regia_framework::net_replay_scrub::NetReplayScrubBar;
+use regia_net::model::{LocalPeer, NetId, NetTick};
 use regia_net::recorder::{
     FileStatus, NetDemoError, RecorderConfig, RecorderStatus, RecorderView, RecordingSummary, RingConfig,
-    RingStatus, export_ring, recorder_status, start_recording, start_ring, stop_recording, stop_ring,
+    RingStatus, export_ring, recorder_status, start_recording, start_recording_set, start_ring,
+    stop_recording, stop_ring,
 };
 use regia_net::runtime::NetNode;
 use regia_net::session::PeerId;
@@ -39,7 +45,7 @@ fn hint(code: &str) -> &'static str {
             "the file and the ring share a connection: use the running view or stop it first"
         }
         "recorder_view_invalid" => {
-            "`view` is \"everything\" or \"player:<peer>\" with a connected peer (net.peers)"
+            "`view` is \"everything\" or \"player:<peer>\" with a connected peer (net.peers) on a server, \"own\" on a client"
         }
         "recorder_config_invalid" => "see the method's parameters in book/agents/net-replay.md",
         "ring_empty" => "the ring holds a whole segment after its first send tick: step or wait, then export",
@@ -54,6 +60,9 @@ fn hint(code: &str) -> &'static str {
         }
         "netdemo_session_active" => "leave the session first (net.disconnect or net.stop)",
         "replay_seek_range" => "net.replay_state gives first_tick and last_tick",
+        "netdemo_set_version" | "netdemo_set_parse" | "netdemo_set_invalid" | "netdemo_set_write" => {
+            "a demo set is the .netdemoset.ron the recorder wrote next to its segment folder: docs/formats/netdemoset-ron.md"
+        }
         _ => "see book/agents/net-replay.md",
     }
 }
@@ -150,7 +159,36 @@ fn player_json(s: &NetReplayState) -> Value {
         "keyframes": s.keyframes,
         "resync_unanswered": s.resync_unanswered,
         "error": s.error,
+        "level": s.level,
+        "segment": s.segment,
+        "segments": s.segments,
+        "local_player": s.local_player.map(|id| id.0),
+        "local_entity": s.local_entity.map(Entity::to_bits),
+        "predicted_tick": s.predicted_tick,
+        "snapshot_tick": s.snapshot_tick,
+        "prediction": {
+            "ticks": s.prediction.ticks,
+            "resimulated": s.prediction.resimulated,
+            "checked": s.prediction.checked,
+            "matched": s.prediction.matched,
+            "corrections": s.prediction.corrections,
+            "max_error_m": s.prediction.max_error_m,
+            "last_checked_tick": s.prediction.last_checked_tick,
+        },
     })
+}
+
+/// `local_player`: absent leaves it (`None`), null clears it (`Some(None)`), a net id sets it.
+fn local_player_param(params: &Value) -> Result<Option<Option<NetId>>, RpcError> {
+    match params.get("local_player") {
+        None => Ok(None),
+        Some(Value::Null) => Ok(Some(None)),
+        Some(v) => v
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .map(|n| Some(Some(NetId(n))))
+            .ok_or_else(|| RpcError::invalid_params("`local_player` must be a net id, or null for none")),
+    }
 }
 
 fn f32_param(params: &Value, key: &str) -> Result<Option<f32>, RpcError> {
@@ -197,7 +235,7 @@ fn path_param(world: &World, params: &Value, key: &str) -> Result<Option<PathBuf
     }
 }
 
-fn view_param(params: &Value) -> Result<RecorderView, RpcError> {
+fn view_param(world: &World, params: &Value) -> Result<RecorderView, RpcError> {
     let Some(v) = params.get("view").filter(|v| !v.is_null()) else {
         return Ok(RecorderView::Everything);
     };
@@ -211,6 +249,20 @@ fn view_param(params: &Value) -> Result<RecorderView, RpcError> {
     let text = v.as_str().ok_or_else(bad)?;
     if text == "everything" {
         return Ok(RecorderView::Everything);
+    }
+    // A client's own stream (spec 103 § 15.1): the view names this world's own peer.
+    if text == "own" {
+        let peer = world
+            .get_resource::<LocalPeer>()
+            .and_then(|p| p.0)
+            .ok_or_else(|| {
+                f0002(
+                    "recorder_view_invalid",
+                    "`view` \"own\": this world has no peer of its own",
+                    hint("recorder_view_invalid"),
+                )
+            })?;
+        return Ok(RecorderView::Own(peer));
     }
     let peer = text
         .strip_prefix("player:")
@@ -230,7 +282,13 @@ pub(crate) fn record_start(world: &mut World, params: &Value) -> Result<Value, R
         ));
     }
     // Every parameter first: a bad one starts nothing.
-    let view = view_param(params)?;
+    let view = view_param(world, params)?;
+    let set = bool_param(params, "set")?.unwrap_or(false);
+    if set && path.is_none() {
+        return Err(RpcError::invalid_params(
+            "`set: true` records a demo set: give its `path` (ending in .netdemoset.ron)",
+        ));
+    }
     let keyframe = f32_param(params, "keyframe_s")?;
     let d = RecorderConfig::default();
     let file_config = RecorderConfig {
@@ -250,7 +308,11 @@ pub(crate) fn record_start(world: &mut World, params: &Value) -> Result<Value, R
         Some(b) => usize::try_from(b).unwrap_or(usize::MAX),
     };
     if let Some(path) = path.as_ref() {
-        start_recording(world, path, file_config).map_err(|e| demo_error(&e))?;
+        if set {
+            start_recording_set(world, path, file_config).map_err(|e| demo_error(&e))?;
+        } else {
+            start_recording(world, path, file_config).map_err(|e| demo_error(&e))?;
+        }
     }
     if let Some(seconds) = ring_seconds {
         let started = start_ring(
@@ -314,7 +376,7 @@ pub(crate) fn ring_export(world: &mut World, params: &Value) -> Result<Value, Rp
     Ok(summary_json(&summary))
 }
 
-/// `net.replay_open { path, paused?, interpolate? }`.
+/// `net.replay_open { path, paused?, interpolate?, local_player? }`.
 pub(crate) fn open(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     running(world)?;
     let path =
@@ -324,6 +386,7 @@ pub(crate) fn open(world: &mut World, params: &Value) -> Result<Value, RpcError>
         paused: bool_param(params, "paused")?.unwrap_or(d.paused),
         interpolate: bool_param(params, "interpolate")?.unwrap_or(d.interpolate),
         level_restore: d.level_restore,
+        local_player: local_player_param(params)?.flatten(),
     };
     open_replay(world, Path::new(&path), options).map_err(|e| demo_error(&e))?;
     let player = world.resource::<NetReplayPlayer>();
@@ -338,9 +401,7 @@ pub(crate) fn open(world: &mut World, params: &Value) -> Result<Value, RpcError>
         "components": h.components.len(),
         "messages": h.messages.len(),
     });
-    let state = replay_state(world)
-        .map(|s| player_json(&s))
-        .unwrap_or(Value::Null);
+    let state = state_of(world);
     Ok(json!({ "header": head, "player": state }))
 }
 
@@ -355,7 +416,15 @@ fn player_mut(world: &mut World) -> Result<Mut<'_, NetReplayPlayer>, RpcError> {
 }
 
 fn state_of(world: &World) -> Value {
-    replay_state(world).map_or(Value::Null, |s| player_json(&s))
+    let mut player = replay_state(world).map_or(Value::Null, |s| player_json(&s));
+    if let Value::Object(map) = &mut player {
+        let bar = world.get_resource::<NetReplayScrubBar>().map_or(
+            Value::Null,
+            |bar| json!({ "open": bar.open, "chosen_tick": bar.chosen_tick(), "seeks": bar.seeks() }),
+        );
+        map.insert("scrub_bar".to_string(), bar);
+    }
+    player
 }
 
 /// `net.replay_seek { tick | seconds | fraction }`. It lands on the next frame: `net.replay_state` then says so.
@@ -389,8 +458,9 @@ pub(crate) fn seek(world: &mut World, params: &Value) -> Result<Value, RpcError>
     Ok(state_of(world))
 }
 
-/// `net.replay_play { playing?, speed?, follow? }`: run or pause, set the speed, set the camera (`follow` is a `NetId`,
-/// or null for free).
+/// `net.replay_play { playing?, speed?, follow?, local_player?, scrub_bar? }`: run or pause, set the speed, set the camera
+/// (`follow` is a `NetId`, or null for free), the local player predicted in playback (a `NetId`, or null for none) and
+/// whether the scrub bar shows (spec 103 § 15).
 pub(crate) fn play(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     running(world)?;
     let playing = bool_param(params, "playing")?.unwrap_or(true);
@@ -409,6 +479,24 @@ pub(crate) fn play(world: &mut World, params: &Value) -> Result<Value, RpcError>
             Some(ReplayCamera::Follow(NetId(id)))
         }
     };
+    let local = local_player_param(params)?;
+    let scrub_bar = bool_param(params, "scrub_bar")?;
+    player_mut(world)?;
+    if scrub_bar.is_some() && !world.contains_resource::<NetReplayScrubBar>() {
+        return Err(f0002(
+            "replay_scrub_bar_missing",
+            "the app has no replay scrub bar",
+            "add regia_framework::net_replay_scrub::NetReplayScrubPlugin (with NetReplayPlugin and the runtime UI)",
+        ));
+    }
+    if let Some(open) = scrub_bar
+        && let Some(mut bar) = world.get_resource_mut::<NetReplayScrubBar>()
+    {
+        bar.open = open;
+    }
+    if let Some(local) = local {
+        world.resource_scope(|world, mut player: Mut<NetReplayPlayer>| player.set_local_player(world, local));
+    }
     let mut player = player_mut(world)?;
     if playing {
         player.play();
@@ -827,5 +915,216 @@ mod tests {
         assert!(ring_export(w, &json!({})).is_err());
         let mut world = client_world();
         assert!(open(&mut world, &json!({})).is_err());
+    }
+
+    /// Spec 103 § 15 (ADR-11212): a client records its own stream with `view: "own"`; a server records a demo set with
+    /// `set: true`, travel opens its second segment, and `net.replay_open` plays the manifest as one timeline. The set's
+    /// codes reach the agent.
+    #[test]
+    fn an_own_stream_and_a_demo_set_round_trip() {
+        let dir = temp_dir();
+        let code = |r: Result<Value, RpcError>| reason(&r.expect_err("an error"));
+        let mut hub = server();
+        let me = hub.add_client();
+        let peer = hub.clients[me].peer;
+        hub.server
+            .world
+            .resource_mut::<regia_net::replication::ServerReplication>()
+            .set_wire(peer, regia_net::replication::ConnWire::Stream);
+        let own = dir.join("own.netdemo");
+        let status =
+            record_start(&mut hub.clients[me].world, &json!({ "path": own, "view": "own" })).expect("starts");
+        assert_eq!(status["view"], "own:1");
+        let mut session = regia_net::NetSession::default();
+        session
+            .host_local(
+                regia_net::session::lifecycle::HostOptions {
+                    level: "harbor".to_string(),
+                    ..Default::default()
+                },
+                true,
+            )
+            .expect("hosts");
+        hub.server.world.insert_resource(session);
+        let manifest = dir.join("match.netdemoset.ron");
+        record_start(&mut hub.server.world, &json!({ "path": manifest, "set": true })).expect("starts a set");
+        assert_eq!(
+            code(record_start(
+                &mut hub.server.world,
+                &json!({ "path": dir.join("x.netdemo") })
+            )),
+            "recorder_busy"
+        );
+        hub.run(10);
+        hub.server
+            .world
+            .resource_mut::<regia_net::NetSession>()
+            .travel("lighthouse")
+            .expect("travels");
+        hub.run(10);
+        let stopped = record_stop(&mut hub.server.world, &json!({})).expect("stops the set");
+        assert_eq!(stopped["file"]["path"], manifest.display().to_string());
+        let mine = record_stop(&mut hub.clients[me].world, &json!({})).expect("stops the own stream");
+        assert!(mine["file"]["ticks"].as_u64().expect("ticks") >= 18);
+
+        let mut world = client_world();
+        let opened =
+            open(&mut world, &json!({ "path": manifest, "interpolate": false })).expect("opens the set");
+        assert_eq!(opened["header"]["level"], "harbor");
+        assert_eq!(opened["player"]["segments"], 2);
+        assert_eq!(opened["player"]["level"], "harbor");
+        let last = opened["player"]["last_tick"].as_u64().expect("tick");
+        seek(&mut world, &json!({ "tick": last })).expect("seeks across the boundary");
+        close(&mut world, &json!({})).expect("closes");
+        let mut world = client_world();
+        let opened =
+            open(&mut world, &json!({ "path": own, "interpolate": false })).expect("opens the own stream");
+        assert_eq!(opened["header"]["view"], "own:1");
+        close(&mut world, &json!({})).expect("closes");
+
+        // The set's codes.
+        let text = std::fs::read_to_string(&manifest).expect("reads");
+        let broken = dir.join("broken.netdemoset.ron");
+        std::fs::write(&broken, "(format_version: 1, segments: [(nope: 1)])").expect("writes");
+        let mut world = client_world();
+        assert_eq!(
+            code(open(&mut world, &json!({ "path": broken }))),
+            "netdemo_set_parse"
+        );
+        let newer = dir.join("newer.netdemoset.ron");
+        std::fs::write(&newer, text.replace("format_version: 1", "format_version: 2")).expect("writes");
+        assert_eq!(
+            code(open(&mut world, &json!({ "path": newer }))),
+            "netdemo_set_version"
+        );
+        let swapped = dir.join("swapped.netdemoset.ron");
+        let set = regia_net::recorder::demo_set::NetDemoSet::from_ron_str(&text).expect("a set");
+        let mut wrong = set.clone();
+        wrong.segments[1].header_crc ^= 1;
+        std::fs::write(&swapped, wrong.to_ron_string().expect("writes")).expect("writes");
+        assert_eq!(
+            code(open(&mut world, &json!({ "path": swapped }))),
+            "netdemo_set_invalid"
+        );
+        let mut client = client_world();
+        client.insert_resource(LocalPeer(None));
+        assert_eq!(
+            code(record_start(
+                &mut client,
+                &json!({ "path": dir.join("y.netdemo"), "view": "own" })
+            )),
+            "recorder_view_invalid"
+        );
+    }
+
+    /// Spec 103 § 15 (ADR-11213): `local_player` and `scrub_bar` round-trip through `net.replay_open`, `net.replay_play`
+    /// and `net.replay_state`; a scrub bar asked of an app without one is `replay_scrub_bar_missing`, and that refused
+    /// call changes nothing.
+    #[test]
+    fn the_local_player_and_the_scrub_bar_round_trip() {
+        let dir = temp_dir();
+        let file = dir.join("local.netdemo");
+        let mut hub = server();
+        record_start(&mut hub.server.world, &json!({ "path": file })).expect("starts");
+        hub.run(10);
+        record_stop(&mut hub.server.world, &json!({})).expect("stops");
+
+        let mut world = client_world();
+        let opened = open(
+            &mut world,
+            &json!({ "path": file, "paused": true, "interpolate": false, "local_player": 1 }),
+        )
+        .expect("opens");
+        assert_eq!(opened["player"]["local_player"], 1);
+        assert_eq!(opened["player"]["prediction"]["checked"], 0);
+        assert_eq!(opened["player"]["scrub_bar"], Value::Null, "no bar in this app");
+        let refused = play(
+            &mut world,
+            &json!({ "playing": true, "local_player": null, "scrub_bar": true }),
+        );
+        assert_eq!(reason(&refused.expect_err("no bar")), "replay_scrub_bar_missing");
+        let s = state(&mut world, &json!({})).expect("state");
+        assert_eq!(s["player"]["local_player"], 1, "the refused call changed nothing");
+        assert_eq!(s["player"]["playing"], false);
+        assert!(play(&mut world, &json!({ "local_player": "me" })).is_err());
+
+        world.init_resource::<NetReplayScrubBar>();
+        let shown = play(
+            &mut world,
+            &json!({ "playing": false, "local_player": null, "scrub_bar": true }),
+        )
+        .expect("shows the bar");
+        assert_eq!(shown["local_player"], Value::Null);
+        assert_eq!(shown["scrub_bar"]["open"], true);
+        assert_eq!(shown["scrub_bar"]["seeks"], 0);
+        assert!(world.resource::<NetReplayScrubBar>().open);
+        let hidden = play(&mut world, &json!({ "playing": false, "scrub_bar": false })).expect("hides it");
+        assert_eq!(hidden["scrub_bar"]["open"], false);
+    }
+
+    /// The published `net.replay_state` schema result string lists every player field
+    /// returned by `player_json` / `state_of` (including `local_player`, `local_entity`, `predicted_tick`,
+    /// `snapshot_tick`, `prediction`, and `scrub_bar`), matching `book/agents/net-replay.md`.
+    #[test]
+    fn replay_state_schema_lists_all_player_fields() {
+        let dir = temp_dir();
+        let file = dir.join("schema.netdemo");
+        let mut hub = server();
+        record_start(&mut hub.server.world, &json!({ "path": file })).expect("starts");
+        hub.run(5);
+        record_stop(&mut hub.server.world, &json!({})).expect("stops");
+
+        let mut world = client_world();
+        world.init_resource::<NetReplayScrubBar>();
+        let opened = open(
+            &mut world,
+            &json!({ "path": file, "paused": true, "interpolate": false, "local_player": 1 }),
+        )
+        .expect("opens");
+
+        let s = state(&mut world, &json!({})).expect("state");
+        let result = crate::schema::method("net.replay_state")
+            .expect("net.replay_state in schema")
+            .result;
+
+        for key in s["player"].as_object().expect("player object").keys() {
+            assert!(
+                result.contains(key.as_str()),
+                "net.replay_state schema result omits player key `{key}`: {result}"
+            );
+        }
+        for key in s["player"]["prediction"]
+            .as_object()
+            .expect("prediction object")
+            .keys()
+        {
+            assert!(
+                result.contains(key.as_str()),
+                "net.replay_state schema result omits prediction key `{key}`: {result}"
+            );
+        }
+        for key in s["player"]["scrub_bar"]
+            .as_object()
+            .expect("scrub_bar object")
+            .keys()
+        {
+            assert!(
+                result.contains(key.as_str()),
+                "net.replay_state schema result omits scrub_bar key `{key}`: {result}"
+            );
+        }
+        assert!(
+            result.contains("prediction: { ticks, resimulated, checked, matched, corrections, max_error_m, last_checked_tick }"),
+            "net.replay_state schema result missing full prediction shape: {result}"
+        );
+        assert!(
+            result.contains("scrub_bar: null | { open, chosen_tick, seeks }"),
+            "net.replay_state schema result missing full scrub_bar shape: {result}"
+        );
+        assert!(
+            opened["player"].get("scrub_bar").is_some(),
+            "net.replay_open player must include scrub_bar like net.replay_state"
+        );
+        assert_eq!(opened["player"]["scrub_bar"]["open"], false);
     }
 }

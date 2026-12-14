@@ -65,3 +65,12 @@ can restyle or hide.
 - **Is something drawn off-screen?** Compare `bounds` with the window's half size.
 - **Why does the frame look cleared?** A `background` color in the list means the game fills
   the window every frame, which covers the 3D scene.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+quick.draw_list
+```

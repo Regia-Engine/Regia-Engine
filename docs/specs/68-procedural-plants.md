@@ -234,7 +234,7 @@ for the largest starter.
 
 Extracting skeletons from photographs or from existing meshes; interactive sculpting of skeletons in the viewport (edits
 are graph nodes such as `plant.cut`; a later spec may add manual edits as recorded node data); texture-atlas baking of
-bark and leaf sheets; runtime growth or seasonal animation; root systems below ground.
+bark and leaf sheets; runtime growth or seasonal animation; root systems below ground. Parked (O-SPECOUT, ADR-10625).
 
 ## 13. Provenance
 

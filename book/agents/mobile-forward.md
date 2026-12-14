@@ -30,6 +30,14 @@ time such a frame draws; a dry frame keeps the plain one. The High tier keeps co
 through the occlusion view; the Low tier has none. See
 [Rain, snow and wet surfaces](weather-precipitation.md#surface-weather).
 
+Extra directional lights shade on both tiers but cast no shadow there: both Mobile presets give
+`extra_directional_shadows` a cap of 0. The High shader has a lookup for their shadows
+(`LITE_EXTRA_DIR_SHADOW`: one hardware comparison sample in the light's cascade), behind a flag that
+is off, so no shipped frame composes it. `render.graph` lists `LITE_EXTRA_DIR_SHADOW` in
+`forward_permutations.axes` as an available axis; that list describes supported defines, not active
+shadows. The lookup exists so that a later Mobile cap can turn it on after measuring the cost on a
+phone (ADR-12692).
+
 ## Checking which shader a frame draws
 
 ```sh
@@ -50,7 +58,9 @@ regia agent call render.set_forward_lite '{"tier": "auto"}' --project <project> 
 `tier` is `auto`, `off`, `low` or `high`. It applies from the next frame and is not saved. An unknown
 tier returns `invalid_params`. `render.graph` lists each composed lite shader under the forward
 permutations (`FORWARD_LITE_LOW` or `FORWARD_LITE_HIGH`, at most 8 sets per device, and 8 more
-with `LITE_SURFACE_WEATHER` once a frame is wet).
+with `LITE_SURFACE_WEATHER` once a frame is wet). A frame switched to one of the shadow debug views
+(`render.set_debug_view`, [Shadow diagnostics](shadow-diagnostics.md)) composes `LITE_SHADOW_VIEWS`
+too; the Lit sets never contain those views (ADR-12168).
 
 `REGIA_FORWARD_LITE=auto|off|low|high` sets the same override for a whole process, which lets a
 desktop GPU draw the lite shader.

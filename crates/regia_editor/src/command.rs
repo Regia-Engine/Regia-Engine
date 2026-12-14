@@ -411,6 +411,8 @@ impl CommandTouch {
 /// One entry in chronological history order. `index` is its after-entry boundary.
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct HistoryEntry {
+    /// Stable session-local undo entry id (survives pruning and undo/redo).
+    pub entry: u64,
     /// Boundary after this entry, starting at one; zero means before all retained entries.
     pub index: usize,
     /// Human-readable action label.
@@ -441,6 +443,7 @@ pub enum HistoryError {
 }
 
 struct Transaction {
+    id: u64,
     group: CommandGroup,
     state: u64,
     /// An agent's transaction (`editor.transaction_begin`): only pushes made while an agent request
@@ -641,6 +644,14 @@ fn prune_to(target: &mut dyn PartialReflect, value: &dyn PartialReflect) {
         }
         _ => {}
     }
+}
+
+/// Applies a validated document command and records it in the editor's global history.
+pub(crate) fn apply_and_push(world: &mut World, mut command: impl EditorCommand + 'static) {
+    command.apply(world);
+    world
+        .get_resource_or_insert_with(UndoStack::new)
+        .push(Box::new(command));
 }
 
 /// The concrete type of `other` when it is `T` (for [`EditorCommand::merge`] downcasts).
@@ -904,6 +915,30 @@ impl SpawnEntities {
         Ok(self)
     }
 
+    pub(crate) fn try_apply_in_level(
+        &mut self,
+        world: &mut World,
+        level: Option<regia_scene::prelude::LevelId>,
+    ) -> Result<(), CommandError> {
+        if self.spawned_guids.is_empty() {
+            self.spawned_guids = self.file.entities.iter().map(|e| e.guid).collect();
+            // Keep the placement's layer set in the snapshot for redo.
+            crate::layers_panel::stamp_current_set(world, &mut self.file);
+        }
+        // A redo maps the re-created entities onto the ids later entries recorded.
+        try_spawn_and_exhume(world, &self.file, level)?;
+        let guids: HashSet<_> = self.spawned_guids.iter().copied().collect();
+        self.spawned_entities = world
+            .query::<(Entity, &EntityGuid)>()
+            .iter(world)
+            .filter_map(|(entity, guid)| guids.contains(&guid.0).then_some(entity.to_bits()))
+            .collect();
+        if let Some(mut table) = world.get_resource_mut::<regia_scene::layers::LayerTable>() {
+            table.mark_dirty();
+        }
+        Ok(())
+    }
+
     fn despawn_guids(world: &mut World, guids: &[Guid]) {
         let mut doomed: Vec<Entity> = Vec::new();
         {
@@ -937,24 +972,10 @@ impl EditorCommand for SpawnEntities {
     }
 
     fn apply(&mut self, world: &mut World) {
-        if self.spawned_guids.is_empty() {
-            self.spawned_guids = self.file.entities.iter().map(|e| e.guid).collect();
-            // What is placed joins the current layer set (spec 37 § 4.4); the file keeps it, so a
-            // redo brings the same membership back.
-            crate::layers_panel::stamp_current_set(world, &mut self.file);
-        }
         // New entities land in the active level when several are open (ADR-7792).
         let level = crate::level_io::spawn_target_level(world);
-        // A redo maps the re-created entities onto the ids later entries recorded.
-        spawn_and_exhume(world, &self.file, level, "spawn command failed");
-        let guids: HashSet<_> = self.spawned_guids.iter().copied().collect();
-        self.spawned_entities = world
-            .query::<(Entity, &EntityGuid)>()
-            .iter(world)
-            .filter_map(|(entity, guid)| guids.contains(&guid.0).then_some(entity.to_bits()))
-            .collect();
-        if let Some(mut table) = world.get_resource_mut::<regia_scene::layers::LayerTable>() {
-            table.mark_dirty();
+        if let Err(err) = self.try_apply_in_level(world, level) {
+            tracing::error!(target: "regia_editor", "spawn command failed: {err}");
         }
     }
 
@@ -1513,8 +1534,13 @@ impl EditorCommand for SetPrefabOverrides {
     }
 }
 
+// IDs span all histories in this editor process, so replacing a stack cannot make an
+// old audit row refer to an unrelated new entry.
+static NEXT_UNDO_ENTRY_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 /// One undo entry and the id of the world state it leads to.
 struct Entry {
+    id: u64,
     command: Box<dyn EditorCommand>,
     /// The state after this entry (a fresh id whenever the entry changes by merging).
     state: u64,
@@ -1531,6 +1557,7 @@ struct Entry {
 /// merging into the saved entry, or editing after undoing below it makes it dirty.
 #[derive(Resource)]
 pub struct UndoStack {
+    audit_entry: Option<u64>,
     pub(crate) activity: crate::activity_panel::CommandActivity,
     undo: Vec<Entry>,
     redo: Vec<Entry>,
@@ -1569,6 +1596,7 @@ static NEXT_REVISION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU6
 impl Default for UndoStack {
     fn default() -> Self {
         Self {
+            audit_entry: None,
             activity: Default::default(),
             undo: Vec::new(),
             redo: Vec::new(),
@@ -1614,6 +1642,22 @@ impl UndoStack {
         self.last_state
     }
 
+    /// Clear the per-request audit mark after pending panel edits have been flushed.
+    pub(crate) fn clear_audit_entry(&mut self) {
+        self.audit_entry = None;
+    }
+
+    /// Entry touched by this request, including a pending transaction's reserved entry.
+    pub(crate) fn audit_entry_id(&self) -> Option<u64> {
+        self.audit_entry
+    }
+
+    /// Id of the most recent applied undo entry, absent with no applied history.
+    #[must_use]
+    pub fn top_entry_id(&self) -> Option<u64> {
+        self.undo.last().map(|entry| entry.id)
+    }
+
     /// The id of the current world state.
     fn current_state(&self) -> u64 {
         self.transaction.as_ref().map_or_else(
@@ -1640,6 +1684,7 @@ impl UndoStack {
                 if let Some(transaction) = &mut self.transaction {
                     transaction.state = state;
                     transaction.group.push(command);
+                    self.audit_entry = Some(transaction.id);
                 }
                 return;
             }
@@ -1680,6 +1725,7 @@ impl UndoStack {
             && let Some(top) = self.undo.last_mut()
             && top.command.merge(command.as_ref())
         {
+            self.audit_entry = Some(top.id);
             // A file-only command (a material-graph drag, an input-map rewrite) reuses the
             // current state id, the same way a non-merging push does, so coalescing it never
             // marks a saved level dirty.
@@ -1705,11 +1751,14 @@ impl UndoStack {
         } else {
             self.current_state()
         };
+        let id = NEXT_UNDO_ENTRY_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.undo.push(Entry {
+            id,
             command,
             state,
             documents: Vec::new(),
         });
+        self.audit_entry = Some(id);
     }
 
     /// Ends coalescing: the next [`push`](Self::push) becomes its own entry even when it would
@@ -1735,6 +1784,7 @@ impl UndoStack {
         }
         self.seal();
         self.transaction = Some(Transaction {
+            id: NEXT_UNDO_ENTRY_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             group: CommandGroup::new(label),
             state: self.current_state(),
             agent: false,
@@ -1775,11 +1825,14 @@ impl UndoStack {
                 self.document_base.insert(document, dropped.state);
             }
         }
+        let id = transaction.id;
         self.undo.push(Entry {
+            id,
             command: Box::new(transaction.group),
             state: transaction.state,
             documents: Vec::new(),
         });
+        self.audit_entry = Some(id);
         self.seal();
         Ok(true)
     }
@@ -1791,6 +1844,7 @@ impl UndoStack {
     pub fn transaction_abort(&mut self, world: &mut World) -> Result<(), HistoryError> {
         let mut transaction = self.transaction.take().ok_or(HistoryError::Missing)?;
         transaction.group.revert(world);
+        self.audit_entry = None;
         self.seal();
         Ok(())
     }
@@ -1838,6 +1892,7 @@ impl UndoStack {
                 documents.sort();
                 documents.dedup();
                 HistoryEntry {
+                    entry: entry.id,
                     index: index + 1,
                     description: entry.command.description(),
                     applied: index < self.undo.len(),
@@ -1928,7 +1983,9 @@ impl UndoStack {
         } else {
             top.state
         };
+        self.audit_entry = Some(top.id);
         self.undo.push(Entry {
+            id: top.id,
             command: Box::new(group),
             state,
             documents: top.documents,
@@ -2106,28 +2163,225 @@ impl UndoStack {
 
 /// Undoes through the world's [`UndoStack`]. The stack is removed from the world for the call
 /// (it edits the world while reverting) and reinserted after; standard Bevy resource dance.
-/// Entities the undo removed leave the editor selection.
+/// Entities the undo removed leave the editor selection. Refused (`false`) while a pointer
+/// button is held; see [`step_world`].
 pub fn undo_world(world: &mut World) -> bool {
-    crate::procgen::undo::drain(world);
-    let Some(mut stack) = world.remove_resource::<UndoStack>() else {
-        return false;
-    };
-    let done = stack.undo(world);
-    world.insert_resource(stack);
-    retain_selection(world);
-    done
+    matches!(
+        step_world(world, HistoryDirection::Undo),
+        HistoryOutcome::Stepped(_)
+    )
 }
 
 /// Redoes through the world's [`UndoStack`]; see [`undo_world`].
 pub fn redo_world(world: &mut World) -> bool {
+    matches!(
+        step_world(world, HistoryDirection::Redo),
+        HistoryOutcome::Stepped(_)
+    )
+}
+
+/// Whether a pointer button is held in the editor window this frame: a drag, a scrub or a press
+/// is still in progress. The shell writes it at the start of every frame and again before the
+/// edit shortcuts. A gesture pushes or merges its undo entry on every frame until the release
+/// seals the stack, so a step in between would revert part of the gesture and let the rest
+/// become a new entry; [`step_world`] refuses while it is set.
+#[derive(Resource, Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PointerGesture {
+    /// A pointer button is down.
+    pub held: bool,
+}
+
+/// Records whether a pointer button is held ([`PointerGesture`]).
+pub fn set_pointer_held(world: &mut World, held: bool) {
+    match world.get_resource_mut::<PointerGesture>() {
+        Some(mut gesture) => {
+            if gesture.held != held {
+                gesture.held = held;
+            }
+        }
+        None => world.insert_resource(PointerGesture { held }),
+    }
+}
+
+/// Whether [`PointerGesture`] says a pointer button is held.
+#[must_use]
+pub fn pointer_held(world: &World) -> bool {
+    world.get_resource::<PointerGesture>().is_some_and(|g| g.held)
+}
+
+/// Which way a history step goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HistoryDirection {
+    /// Revert the newest entry.
+    Undo,
+    /// Re-apply the newest undone entry.
+    Redo,
+}
+
+impl HistoryDirection {
+    /// `"undo"` or `"redo"` (log lines and agent results).
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Undo => "undo",
+            Self::Redo => "redo",
+        }
+    }
+}
+
+/// What one [`step_world`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HistoryOutcome {
+    /// The entry with this description (the text the Edit menu shows) was undone or redone.
+    Stepped(String),
+    /// Nothing changed: that side of the stack is empty or a transaction is open.
+    Nothing,
+    /// Nothing changed: a pointer button is held ([`PointerGesture`]).
+    PointerHeld,
+}
+
+impl HistoryOutcome {
+    /// The agent-protocol reason for a refused step: `"pointer_held"`, else `None`.
+    #[must_use]
+    pub fn refusal(&self) -> Option<&'static str> {
+        match self {
+            Self::PointerHeld => Some("pointer_held"),
+            Self::Stepped(_) | Self::Nothing => None,
+        }
+    }
+}
+
+/// The source the history feedback posts to the notification center under.
+pub const HISTORY_NOTICE_SOURCE: &str = "history";
+
+/// Steps the world's [`UndoStack`] one entry in `direction`.
+///
+/// While a pointer button is held the step is refused, the stack is left as it is, and a short
+/// notice asks for the release. A step that runs is logged with the entry's description; the
+/// caller decides whether a person also sees a toast ([`step_world_with_feedback`]).
+pub fn step_world(world: &mut World, direction: HistoryDirection) -> HistoryOutcome {
+    if pointer_held(world) {
+        tracing::info!(
+            target: "regia_editor",
+            "{} refused: a pointer button is held",
+            direction.name()
+        );
+        let text = match direction {
+            HistoryDirection::Undo => tr!(
+                "ed-command-undo-refused-pointer-held",
+                "Release the mouse button to undo"
+            ),
+            HistoryDirection::Redo => tr!(
+                "ed-command-redo-refused-pointer-held",
+                "Release the mouse button to redo"
+            ),
+        };
+        crate::notifications::post(
+            world,
+            crate::notifications::NotificationLevel::Info,
+            HISTORY_NOTICE_SOURCE,
+            &text,
+        );
+        return HistoryOutcome::PointerHeld;
+    }
     crate::procgen::undo::drain(world);
     let Some(mut stack) = world.remove_resource::<UndoStack>() else {
-        return false;
+        return HistoryOutcome::Nothing;
     };
-    let done = stack.redo(world);
+    let description = match direction {
+        HistoryDirection::Undo => stack.next_undo(),
+        HistoryDirection::Redo => stack.next_redo(),
+    };
+    let done = match direction {
+        HistoryDirection::Undo => stack.undo(world),
+        HistoryDirection::Redo => stack.redo(world),
+    };
     world.insert_resource(stack);
     retain_selection(world);
-    done
+    match description {
+        Some(description) if done => {
+            tracing::info!(target: "regia_editor", "{}: {description}", direction.name());
+            HistoryOutcome::Stepped(description)
+        }
+        _ => HistoryOutcome::Nothing,
+    }
+}
+
+/// The status line for a history step a person asked for: the step and the entry it changed
+/// ("Undid Set Transform.translation"), nothing to step, or the held-pointer notice. `localized`
+/// false gives the source-language text agent replies carry.
+#[must_use]
+pub fn history_status(direction: HistoryDirection, outcome: &HistoryOutcome, localized: bool) -> String {
+    match (direction, outcome) {
+        (HistoryDirection::Undo, HistoryOutcome::Stepped(description)) => history_text(
+            ed_str!("ed-command-undid", "Undid { $description }"),
+            &[("description", description as &dyn std::fmt::Display)],
+            localized,
+        ),
+        (HistoryDirection::Redo, HistoryOutcome::Stepped(description)) => history_text(
+            ed_str!("ed-command-redid", "Redid { $description }"),
+            &[("description", description as &dyn std::fmt::Display)],
+            localized,
+        ),
+        (HistoryDirection::Undo, HistoryOutcome::Nothing) => history_text(
+            ed_str!("ed-command-nothing-to-undo", "Nothing to undo"),
+            &[],
+            localized,
+        ),
+        (HistoryDirection::Redo, HistoryOutcome::Nothing) => history_text(
+            ed_str!("ed-command-nothing-to-redo", "Nothing to redo"),
+            &[],
+            localized,
+        ),
+        (HistoryDirection::Undo, HistoryOutcome::PointerHeld) => history_text(
+            ed_str!(
+                "ed-command-undo-refused-pointer-held",
+                "Release the mouse button to undo"
+            ),
+            &[],
+            localized,
+        ),
+        (HistoryDirection::Redo, HistoryOutcome::PointerHeld) => history_text(
+            ed_str!(
+                "ed-command-redo-refused-pointer-held",
+                "Release the mouse button to redo"
+            ),
+            &[],
+            localized,
+        ),
+    }
+}
+
+/// An editor string in the editor's language, or its English source with each `{ $name }`
+/// placeable filled in (agent replies are English).
+fn history_text(
+    text: crate::l10n::EdStr,
+    args: &[(&str, &dyn std::fmt::Display)],
+    localized: bool,
+) -> String {
+    if localized {
+        return text.text_with(args);
+    }
+    args.iter().fold(text.en.to_owned(), |line, (name, value)| {
+        line.replace(&format!("{{ ${name} }}"), &value.to_string())
+    })
+}
+
+/// [`step_world`] for a person (the Edit menu, the shortcuts, a panel's undo key): a step that
+/// ran also shows a toast naming the entry, from [`history_status`]. An empty stack stays quiet;
+/// a refused step already posted its notice.
+pub fn step_world_with_feedback(world: &mut World, direction: HistoryDirection) -> HistoryOutcome {
+    let outcome = step_world(world, direction);
+    if matches!(outcome, HistoryOutcome::Stepped(_)) {
+        let text = history_status(direction, &outcome, true);
+        crate::notifications::post(
+            world,
+            crate::notifications::NotificationLevel::Info,
+            HISTORY_NOTICE_SOURCE,
+            &text,
+        );
+    }
+    outcome
 }
 
 /// Jumps through the world's shared history and drops dead entities from the selection.
@@ -2161,11 +2415,15 @@ pub(crate) fn navigate_world_once(world: &mut World, frame: u64, redo: bool) -> 
         return false;
     }
     last.0 = Some(frame);
-    if redo {
-        redo_world(world)
+    let direction = if redo {
+        HistoryDirection::Redo
     } else {
-        undo_world(world)
-    }
+        HistoryDirection::Undo
+    };
+    matches!(
+        step_world_with_feedback(world, direction),
+        HistoryOutcome::Stepped(_)
+    )
 }
 
 #[cfg(test)]
@@ -3199,5 +3457,116 @@ mod history_tests {
         assert_eq!(world.resource::<Counter>().value, 0);
         redo_world(&mut world);
         assert!(!world.resource::<UndoStack>().is_dirty());
+    }
+}
+
+#[cfg(test)]
+mod step_world_tests {
+    use super::*;
+    use regia_core::math::Vec3;
+    use regia_scene::prelude::Transform;
+
+    /// A world with one entity moved to `x` as one sealed entry; returns the entry's description.
+    fn moved(x: f32) -> (World, Entity, String) {
+        let mut world = World::new();
+        world.insert_resource(UndoStack::new());
+        let entity = world.spawn(Transform::IDENTITY).id();
+        let mut command = SetTransform::capture(
+            &world,
+            entity,
+            Transform::from_translation(Vec3::new(x, 0.0, 0.0)),
+        );
+        command.apply(&mut world);
+        let mut stack = world.resource_mut::<UndoStack>();
+        stack.push(Box::new(command));
+        stack.seal();
+        let entry = stack.next_undo().unwrap_or_default();
+        (world, entity, entry)
+    }
+
+    fn x(world: &World, entity: Entity) -> f32 {
+        world
+            .get::<Transform>(entity)
+            .map_or(f32::NAN, |t| t.translation.x)
+    }
+
+    /// A held pointer refuses both directions without touching the stack; the release lets the
+    /// same step run, and the outcome carries the entry's description.
+    #[test]
+    fn step_world_refuses_while_held_and_names_the_entry() {
+        let (mut world, entity, entry) = moved(4.0);
+        assert!(!entry.is_empty());
+
+        set_pointer_held(&mut world, true);
+        let refused = step_world(&mut world, HistoryDirection::Undo);
+        assert_eq!(refused, HistoryOutcome::PointerHeld);
+        assert_eq!(refused.refusal(), Some("pointer_held"));
+        assert!(!undo_world(&mut world), "undo_world is refused too");
+        assert_eq!(x(&world, entity), 4.0);
+        assert_eq!(world.resource::<UndoStack>().undo_depth(), 1);
+        let notices: Vec<String> = world
+            .resource::<crate::notifications::Notifications>()
+            .history()
+            .map(|n| n.text.clone())
+            .collect();
+        assert!(
+            notices.iter().any(|t| t.contains("Release")),
+            "the refusal posts a notice: {notices:?}"
+        );
+
+        set_pointer_held(&mut world, false);
+        let undone = step_world(&mut world, HistoryDirection::Undo);
+        assert_eq!(undone, HistoryOutcome::Stepped(entry.clone()));
+        assert_eq!(undone.refusal(), None);
+        assert_eq!(x(&world, entity), 0.0);
+        assert_eq!(
+            history_status(HistoryDirection::Undo, &undone, false),
+            format!("Undid {entry}")
+        );
+
+        set_pointer_held(&mut world, true);
+        assert_eq!(
+            step_world(&mut world, HistoryDirection::Redo),
+            HistoryOutcome::PointerHeld
+        );
+        assert_eq!(world.resource::<UndoStack>().redo_depth(), 1);
+        set_pointer_held(&mut world, false);
+        let redone = step_world(&mut world, HistoryDirection::Redo);
+        assert_eq!(
+            history_status(HistoryDirection::Redo, &redone, false),
+            format!("Redid {entry}")
+        );
+        assert_eq!(x(&world, entity), 4.0);
+
+        let nothing = step_world(&mut world, HistoryDirection::Redo);
+        assert_eq!(nothing, HistoryOutcome::Nothing);
+        assert_eq!(
+            history_status(HistoryDirection::Redo, &nothing, false),
+            "Nothing to redo"
+        );
+    }
+
+    /// The feedback step posts a toast naming the entry; the plain step (agent calls) posts none.
+    #[test]
+    fn only_the_feedback_step_posts_a_toast() {
+        let (mut world, _, entry) = moved(1.0);
+        step_world(&mut world, HistoryDirection::Undo);
+        assert!(
+            world
+                .get_resource::<crate::notifications::Notifications>()
+                .is_none_or(|center| center.history().len() == 0),
+            "a plain step is quiet"
+        );
+        let outcome = step_world_with_feedback(&mut world, HistoryDirection::Redo);
+        assert_eq!(outcome, HistoryOutcome::Stepped(entry.clone()));
+        let toast = world
+            .resource::<crate::notifications::Notifications>()
+            .latest(HISTORY_NOTICE_SOURCE)
+            .map(|n| n.text.clone())
+            .unwrap_or_default();
+        assert!(
+            toast.contains("Redid") && toast.contains(&entry),
+            "toast `{toast}` names `{entry}`"
+        );
     }
 }

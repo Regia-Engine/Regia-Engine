@@ -96,6 +96,13 @@ blake3 = { workspace = true }
 # writes the minidump.
 minidumper = { workspace = true, optional = true }
 
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+# Browser saves (`web_save::browser`, spec 141 § 8, ADR-11335): OPFS files and IndexedDB transactions.
+wasm-bindgen = { workspace = true }
+wasm-bindgen-futures = { workspace = true }
+js-sys = { workspace = true }
+web-sys = { workspace = true, features = ["Window", "Navigator", "StorageManager", "FileSystemDirectoryHandle", "FileSystemFileHandle", "FileSystemGetFileOptions", "FileSystemGetDirectoryOptions", "FileSystemWritableFileStream", "WritableStream", "Blob", "File", "IdbFactory", "IdbDatabase", "IdbOpenDbRequest", "IdbRequest", "IdbTransaction", "IdbTransactionMode", "IdbObjectStore", "DomException", "DomStringList", "Event", "EventTarget", "Document", "PageTransitionEvent", "PageTransitionEventInit"] }
+
 [build-dependencies]
 # The extension ABI stamp's toolchain hashes (`build.rs`, specs/57 § 2.8, ADR-1885).
 blake3 = { workspace = true }
@@ -126,7 +133,10 @@ required-features = ["client"]
 name = "destruction_net_perf"
 required-features = ["net"]
 
-[dev-dependencies]
+# Native only: the browser save fixture (`examples/browser_web_save.rs`, ADR-11335) builds for
+# wasm32 with the normal dependencies alone; these pull `rand`/`getrandom` 0.4 into bevy_ecs,
+# which has no wasm32-unknown-unknown entropy source without the `wasm_js` backend.
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 regia_framework = { path = ".", features = ["functional-tests", "media"] }
 regia_test_utils = { workspace = true }
 # The sim host's FP-environment tests plant FTZ on a thread (ADR-8526).
@@ -213,4 +223,19 @@ required-features = ["client"]
 # Server-authoritative ability prediction (ADR-10429).
 [[test]]
 name = "abilities_net"
+required-features = ["net"]
+
+# Own-stream recording, cross-level demo sets and version-1 playback (SP-43, spec 103 section 15, ADR-11212).
+[[test]]
+name = "net_replay_rest"
+required-features = ["net"]
+
+# The replay player's local player and scrub bar (spec 103 § 15, ADR-11213).
+[[test]]
+name = "net_replay_local"
+required-features = ["net"]
+
+# Crowd promotion over the loopback transport (ADR-10992).
+[[test]]
+name = "crowd_promotion_net"
 required-features = ["net"]

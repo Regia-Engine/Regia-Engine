@@ -28,7 +28,7 @@ use crate::flood::{Admit, FloodGuard, FloodOutcome, FloodState};
 use crate::handshake::DisconnectReason;
 use crate::message::{
     Channel, Direction, MAX_BROADCASTS_PER_TICK, MAX_RELIABLE_QUEUE, MAX_RELIABLE_QUEUE_BYTES,
-    MAX_UNRELIABLE_PER_TARGET, NetMessageRegistry, NetSendError, ValidateContext, Verdict,
+    MAX_UNRELIABLE_PER_TARGET, NetMessageRegistry, NetSendError, PausedDelivery, ValidateContext, Verdict,
 };
 use crate::model::{LocalPeer, NetId, NetMode, NetTick, OwnerCache, PeerId};
 use crate::replication::{
@@ -279,6 +279,13 @@ impl RuntimeScore {
         self.tps = u64::from(tps.max(1));
     }
 
+    /// Leaks one tick's worth without moving the clock: the paused pump's control tick, while the
+    /// world tick holds (spec 124 § 7.3, ADR-11572).
+    fn leak_one_tick(&mut self) {
+        let leaked = crate::inbound::MALFORMED_LEAK_PER_S * Self::SCALE / self.tps.max(1);
+        self.milli = self.milli.saturating_sub(leaked);
+    }
+
     /// Leaks the score up to tick `now`. A tick at or before the clock leaks nothing.
     fn leak_to(&mut self, now: NetTick) {
         if now.0 <= self.clock {
@@ -429,6 +436,9 @@ pub struct NetNode {
     /// Disconnects decided outside a pass with world access (a charge from a system), applied by
     /// the next `net_receive` or `net_send`.
     pending_kicks: Vec<(PeerId, DisconnectReason, &'static str)>,
+    /// Client: the newest server tick the paused pump applied. `tick` does not move while frozen;
+    /// the first fixed step after the resume takes this (ADR-11890 item 2).
+    paused_tick: Option<NetTick>,
 }
 
 /// Recently received unreliable message sequence numbers per sender: the transport may duplicate
@@ -562,6 +572,7 @@ impl Default for NetNode {
             rejections_dropped: 0,
             rejections_by_peer: crate::status::RejectionsByPeer::default(),
             pending_kicks: Vec::new(),
+            paused_tick: None,
         }
     }
 }
@@ -1144,6 +1155,8 @@ pub fn net_receive(world: &mut World) {
             server_kick(world, p, DisconnectReason::MalformedPacket, "frame");
         }
     } else {
+        // A client recording its own stream takes the frames as delivered (spec 103 § 15.1).
+        crate::recorder::own::deliver(world, &inbox);
         for d in inbox {
             if client_read_frame(world, &d).is_err() {
                 tracing::warn!(target: "net", "net: malformed frame from the server");
@@ -1239,7 +1252,10 @@ fn server_read_frame(world: &mut World, d: &Datagram) -> Result<(), DecodeError>
             }
         }
         crate::predict::TAG_INPUT => crate::predict::server_read_input(world, d.peer, &mut r)?,
-        crate::pause_wire::TAG_PAUSE => read_pause_frame(&mut r)?,
+        crate::pause_wire::TAG_PAUSE => {
+            let frame = read_pause_frame(&mut r)?;
+            crate::pause::route_pause_frame(world, d.peer, frame);
+        }
         _ => return Err(DecodeError::Invalid("frame tag")),
     }
     Ok(())
@@ -1407,7 +1423,10 @@ fn client_read_frame(world: &mut World, d: &Datagram) -> Result<(), DecodeError>
             }
         }
         crate::predict::TAG_INPUT_ACK => crate::predict::client_read_ack(world, &mut r)?,
-        crate::pause_wire::TAG_PAUSE => read_pause_frame(&mut r)?,
+        crate::pause_wire::TAG_PAUSE => {
+            let frame = read_pause_frame(&mut r)?;
+            crate::pause::route_pause_frame(world, PeerId::SERVER, frame);
+        }
         _ => return Err(DecodeError::Invalid("frame tag")),
     }
     Ok(())
@@ -1416,10 +1435,19 @@ fn client_read_frame(world: &mut World, d: &Datagram) -> Result<(), DecodeError>
 /// A pause frame (wire 7, spec 124 § 17, ADR-10449), either direction. The tag is reserved: a
 /// well-formed frame is read and dropped (the pause work items act on its records); a malformed one is
 /// a malformed frame like any other.
-fn read_pause_frame(r: &mut BitReader<'_>) -> Result<(), DecodeError> {
+fn read_pause_frame(r: &mut BitReader<'_>) -> Result<crate::pause_wire::PauseFrame, DecodeError> {
     let frame = crate::pause_wire::PauseFrame::decode_after_tag(r)?;
-    tracing::trace!(target: "net", records = frame.records.len(), "net: pause frame (reserved)");
-    Ok(())
+    tracing::trace!(target: "net", records = frame.records.len(), "net: pause frame");
+    Ok(frame)
+}
+
+/// The paused pump's leak (spec 124 § 7.3, ADR-11572): the world tick does not move while frozen,
+/// so each control tick leaks one tick's worth of every link's malformed score.
+pub(crate) fn leak_paused_tick(world: &mut World) {
+    let mut node = world.resource_mut::<NetNode>();
+    for link in node.peers.values_mut() {
+        link.score.leak_one_tick();
+    }
 }
 
 // ---- NetSet::Apply -------------------------------------------------------------------------------
@@ -1439,10 +1467,10 @@ pub fn net_apply(world: &mut World) {
     world.resource_mut::<NetNode>().local_ticks += 1;
     if mode(world).is_server() {
         replication::deliver_server_notices(world);
-        server_apply(world, &registry);
+        server_apply(world, &registry, false);
         crate::predict::server_consume(world);
     } else {
-        client_apply(world, &registry);
+        client_apply(world, &registry, false);
         // Copies without interpolation whose records are steady move along them (ADR-8522).
         replication::advance_steady_copies(world);
     }
@@ -1521,11 +1549,66 @@ fn count(world: &mut World, type_index: u16, f: impl FnOnce(&mut crate::message:
     }
 }
 
-fn server_apply(world: &mut World, registry: &NetMessageRegistry) {
+/// The paused pump's apply (spec 124 § 7.3, § 7.4 item 2, § 12; ADR-11890 items 1-2): the
+/// messages it delivered at its last step are cleared, then only messages whose type is
+/// `PausedDelivery::Deliver` are delivered, readable in `Update`; the others wait, in order, for
+/// the first fixed step after the resume.
+///
+/// On the server the to-server and local messages go through the usual guards (flood, ownership,
+/// validate). On a client the state frames up to the agreed tick are applied (the proxies settle)
+/// and the messages they carry are queued; `NetNode::local_ticks` (the message wait clock) and
+/// `NetNode::tick` do not move, so a held message's wait budget is not spent by the pause. The
+/// newest tick applied is taken by the first fixed step after the resume.
+pub(crate) fn paused_apply(world: &mut World) {
+    let _span = tracing::trace_span!("net_paused_apply").entered();
+    ensure_resources(world);
+    let registry = world.resource::<NetMessageRegistry>().clone();
+    for t in registry.types() {
+        if t.while_paused == PausedDelivery::Deliver {
+            (t.clear)(world);
+        }
+    }
+    if mode(world).is_server() {
+        server_apply(world, &registry, true);
+        return;
+    }
+    replication::clear_events(world);
+    crate::predict::clear_events(world);
+    let before = world.resource::<NetNode>().tick;
+    client_apply(world, &registry, true);
+    let mut node = world.resource_mut::<NetNode>();
+    if node.tick > before {
+        let reached = node.tick;
+        node.tick = before;
+        node.paused_tick = Some(node.paused_tick.map_or(reached, |t| t.max(reached)));
+    }
+}
+
+/// `items` split into what is delivered now and what waits: while paused only `Deliver` types go
+/// through (an unknown type waits for the fixed step, which refuses it).
+fn split_paused<T>(
+    items: Vec<T>,
+    registry: &NetMessageRegistry,
+    paused: bool,
+    type_of: impl Fn(&T) -> u16,
+) -> (Vec<T>, Vec<T>) {
+    if !paused {
+        return (items, Vec::new());
+    }
+    items.into_iter().partition(|i| {
+        registry
+            .get(type_of(i))
+            .is_some_and(|t| t.while_paused == PausedDelivery::Deliver)
+    })
+}
+
+fn server_apply(world: &mut World, registry: &NetMessageRegistry, paused: bool) {
     let settings = world.resource::<NetSettings>().messages.clone();
     let tick = world.resource::<NetNode>().tick;
     // Local messages queued last tick (offline, listen host, server-owned targets).
     let local = std::mem::take(&mut world.resource_mut::<NetNode>().local);
+    let (local, wait) = split_paused(local, registry, paused, |p| p.msg.type_index);
+    world.resource_mut::<NetNode>().local = wait;
     for p in local {
         let _ = deliver(world, registry, &p.msg, p.from, p.sent_tick, false);
     }
@@ -1551,7 +1634,11 @@ fn server_apply(world: &mut World, registry: &NetMessageRegistry) {
             link.score.set_ticks_per_second(tps);
             link.score.leak_to(tick);
             link.flood.refill(&rates);
-            std::mem::take(&mut link.inbound)
+            let (now, wait) = split_paused(std::mem::take(&mut link.inbound), registry, paused, |i| {
+                i.0.type_index
+            });
+            link.inbound = wait;
+            now
         };
         let mut kick: Option<(DisconnectReason, &'static str)> = None;
         for (m, sent_tick, channel) in inbound {
@@ -1707,10 +1794,20 @@ fn server_apply(world: &mut World, registry: &NetMessageRegistry) {
     world.insert_resource(owners);
 }
 
-fn client_apply(world: &mut World, registry: &NetMessageRegistry) {
+/// `paused`: the paused pump's apply ([`paused_apply`]): only `Deliver` messages are delivered.
+fn client_apply(world: &mut World, registry: &NetMessageRegistry, paused: bool) {
+    if !paused {
+        // The ticks the paused pump applied count from the first fixed step after the resume.
+        let mut node = world.resource_mut::<NetNode>();
+        if let Some(t) = node.paused_tick.take() {
+            node.tick = node.tick.max(t);
+        }
+    }
     replication::client_check_lost_copies(world);
     replication::client_mark_unbound(world);
     let local = std::mem::take(&mut world.resource_mut::<NetNode>().local);
+    let (local, wait) = split_paused(local, registry, paused, |p| p.msg.type_index);
+    world.resource_mut::<NetNode>().local = wait;
     for p in local {
         let _ = deliver(world, registry, &p.msg, p.from, p.sent_tick, false);
     }
@@ -1766,7 +1863,7 @@ fn client_apply(world: &mut World, registry: &NetMessageRegistry) {
             for m in msgs {
                 deliver_client(world, registry, m, tick, false);
             }
-            run_pending(world, registry);
+            run_pending(world, registry, paused);
             replication::client_apply_despawns(world, &gone, tick);
             Ok(())
         })();
@@ -1789,7 +1886,7 @@ fn client_apply(world: &mut World, registry: &NetMessageRegistry) {
         return;
     }
     crate::predict::client_after_apply(world, has_frames);
-    run_pending(world, registry);
+    run_pending(world, registry, paused);
 }
 
 /// Walks a `TICK` frame without applying it.
@@ -1818,7 +1915,7 @@ pub(crate) fn validate_server_frame(bytes: &[u8]) -> Result<(), DecodeError> {
             read_messages(&mut r, false)?;
             Ok(())
         }
-        crate::pause_wire::TAG_PAUSE => read_pause_frame(&mut r),
+        crate::pause_wire::TAG_PAUSE => read_pause_frame(&mut r).map(|_| ()),
         _ => Err(DecodeError::Invalid("frame tag")),
     }
 }
@@ -1889,8 +1986,9 @@ fn deliver_client(
 }
 
 /// Runs pending client messages whose tick is applied and whose target exists; drops the ones
-/// that waited too long.
-fn run_pending(world: &mut World, registry: &NetMessageRegistry) {
+/// that waited too long. `paused` (the paused pump): only `Deliver` types run; the others wait,
+/// untouched, for the first fixed step after the resume.
+fn run_pending(world: &mut World, registry: &NetMessageRegistry, paused: bool) {
     let applied = world.resource::<NetNode>().tick;
     let local = world.resource::<NetNode>().local_ticks;
     let wait = u64::from(world.resource::<NetSettings>().messages.unresolved_wait_ticks);
@@ -1915,6 +2013,10 @@ fn run_pending(world: &mut World, registry: &NetMessageRegistry) {
         // Everything pending came from the server: a to-server type has no business here.
         if t.direction == Direction::ToServer {
             count(world, p.msg.type_index, |c| c.rejected += 1);
+            continue;
+        }
+        if paused && t.while_paused != PausedDelivery::Deliver {
+            keep.push(p);
             continue;
         }
         let target_known = p
@@ -2000,6 +2102,231 @@ pub fn net_send(world: &mut World) {
     }
 }
 
+/// Where one queued server message goes: `targets` gets the peers (cleared first) and the result
+/// says whether the server delivers it locally too. `None` when it was a broadcast over the
+/// per-tick cap, which is dropped and counted.
+fn route_server_message(
+    world: &mut World,
+    m: &OutMessage,
+    peers: &[PeerId],
+    owners: &mut OwnerCache,
+    second: u32,
+    targets: &mut Vec<PeerId>,
+) -> Option<bool> {
+    targets.clear();
+    let mut local = false;
+    match m.to {
+        Recipient::Server => local = true,
+        Recipient::Peer(p) => {
+            if p == PeerId::SERVER {
+                local = true;
+            } else {
+                targets.push(p);
+            }
+        }
+        Recipient::OwnerOf(id) => {
+            let owner = world
+                .resource::<NetEntities>()
+                .entity(id)
+                .map(|e| owners.owner(world, e))
+                .unwrap_or(PeerId::SERVER);
+            if owner == PeerId::SERVER {
+                local = true;
+            } else {
+                targets.push(owner);
+            }
+        }
+        Recipient::All => {
+            let mut node = world.resource_mut::<NetNode>();
+            node.broadcasts_this_tick += 1;
+            if node.broadcasts_this_tick > MAX_BROADCASTS_PER_TICK {
+                // Warn once per second (spec 70 § 6.5 queue bounds, ADR-5647).
+                if node.broadcast_warned_second != Some(second) {
+                    node.broadcast_warned_second = Some(second);
+                    node.capped_logs.1 += 1;
+                    tracing::warn!(
+                        target: "net",
+                        max = MAX_BROADCASTS_PER_TICK,
+                        "net broadcasts over the per-tick cap were dropped"
+                    );
+                }
+                count(world, m.type_index, |c| c.dropped_overflow += 1);
+                return None;
+            }
+            local = true;
+            let skip_owner = world
+                .resource::<NetMessageRegistry>()
+                .get(m.type_index)
+                .is_some_and(|t| t.skip_predicting_owner);
+            let entity = m.target.and_then(|id| world.resource::<NetEntities>().entity(id));
+            // The target's slot, looked up once: each peer then checks its own copy, so a
+            // targeted broadcast costs one lookup per peer, not a holder list per message
+            // searched once per peer (spec 120 § 8.4).
+            let holder_slot: Option<Option<u32>> = m
+                .target
+                .map(|id| world.resource::<ServerReplication>().slot_of(id));
+            let predicting_owner = match (skip_owner, entity) {
+                (true, Some(e)) if world.get::<NetPredicted>(e).is_some() => Some(owners.owner(world, e)),
+                _ => None,
+            };
+            let rep = world.resource::<ServerReplication>();
+            for p in peers {
+                if holder_slot.is_some_and(|slot| !rep.holds_slot(*p, slot)) {
+                    continue;
+                }
+                if predicting_owner == Some(*p) {
+                    continue;
+                }
+                targets.push(*p);
+            }
+        }
+    }
+    Some(local)
+}
+
+/// The paused pump's send (spec 124 § 7.3, § 12): the queued messages whose type is
+/// `PausedDelivery::Deliver` go out now, on the reliable-unordered class (`RUMSG` frames, which
+/// never touch the node tick). Every other message stays queued, in order, for the first fixed
+/// step after the resume; so does a `Deliver` message too large for one `RUMSG` bridge part.
+pub(crate) fn paused_send(world: &mut World) {
+    let _span = tracing::trace_span!("net_paused_send").entered();
+    ensure_resources(world);
+    let queued = std::mem::take(&mut world.resource_mut::<NetNode>().out_queue);
+    let (deliver, held): (Vec<OutMessage>, Vec<OutMessage>) = {
+        let registry = world.resource::<NetMessageRegistry>();
+        queued.into_iter().partition(|m| {
+            m.payload.len() <= MAX_RUMSG_PAYLOAD
+                && registry
+                    .get(m.type_index)
+                    .is_some_and(|t| t.while_paused == PausedDelivery::Deliver)
+        })
+    };
+    world.resource_mut::<NetNode>().out_queue = held;
+    if deliver.is_empty() {
+        return;
+    }
+    let tick = world.resource::<NetNode>().tick;
+    if mode(world).is_server() {
+        paused_send_server(world, tick, deliver);
+    } else {
+        paused_send_client(world, tick, deliver);
+    }
+}
+
+fn paused_send_server(world: &mut World, tick: NetTick, out: Vec<OutMessage>) {
+    let mut owners = world.remove_resource::<OwnerCache>().unwrap_or_default();
+    owners.clear();
+    let second = tick.0 / (tick_hz(world).round() as u32).max(1);
+    let peers = world.resource::<NetNode>().links();
+    world.resource_mut::<NetNode>().broadcasts_this_tick = 0;
+    let mut targets: Vec<PeerId> = Vec::new();
+    let mut per_peer: BTreeMap<PeerId, Vec<WireMessage>> = BTreeMap::new();
+    for m in out {
+        count(world, m.type_index, |c| c.sent += 1);
+        let Some(local) = route_server_message(world, &m, &peers, &mut owners, second, &mut targets) else {
+            continue;
+        };
+        let wire = |seq| WireMessage {
+            type_index: m.type_index,
+            target: m.target,
+            seq,
+            payload: m.payload.clone(),
+            unordered: true,
+        };
+        if local {
+            world.resource_mut::<NetNode>().local.push(PendingMessage {
+                msg: wire(0),
+                from: PeerId::SERVER,
+                sent_tick: tick,
+                first_seen: 0,
+                sequenced: false,
+            });
+        }
+        for p in targets.drain(..) {
+            if !world.resource::<NetNode>().peers.contains_key(&p) {
+                continue;
+            }
+            let on_recorder = crate::recorder::is_virtual_peer(p);
+            if !on_recorder {
+                let len = m.payload.len() as u64;
+                count(world, m.type_index, |c| c.bytes_sent += len);
+            }
+            let mut node = world.resource_mut::<NetNode>();
+            let seq = if on_recorder {
+                node.virtual_seq = node.virtual_seq.wrapping_add(1);
+                node.virtual_seq
+            } else {
+                node.send_seq = node.send_seq.wrapping_add(1);
+                node.send_seq
+            };
+            per_peer.entry(p).or_default().push(wire(seq));
+        }
+    }
+    owners.clear();
+    world.insert_resource(owners);
+    let mut node = world.resource_mut::<NetNode>();
+    for (p, msgs) in per_peer {
+        let Some(link) = node.peers.get_mut(&p) else {
+            continue;
+        };
+        if let Some(held) = link.dormant.as_mut() {
+            // A dormant peer gets no frames (spec 120 § 10.3): its messages wait with the rest,
+            // under the held queue's bound (the oldest make room, counted; ADR-11890 item 3), in
+            // the order they were queued.
+            held.hold(tick, std::mem::take(&mut link.reliable_out));
+            link.queued_bytes = 0;
+            held.hold(tick, msgs);
+            continue;
+        }
+        for bytes in rumsg_frames(tick, &msgs) {
+            node.outbox.push(Datagram {
+                peer: p,
+                channel: Channel::ReliableUnordered,
+                bytes,
+            });
+        }
+    }
+}
+
+fn paused_send_client(world: &mut World, tick: NetTick, out: Vec<OutMessage>) {
+    let mut to_server = Vec::new();
+    for m in out {
+        let len = m.payload.len() as u64;
+        count(world, m.type_index, |c| {
+            c.sent += 1;
+            c.bytes_sent += len;
+        });
+        let mut node = world.resource_mut::<NetNode>();
+        node.send_seq = node.send_seq.wrapping_add(1);
+        let w = WireMessage {
+            type_index: m.type_index,
+            target: m.target,
+            seq: node.send_seq,
+            payload: m.payload,
+            unordered: true,
+        };
+        match m.to {
+            Recipient::Server => to_server.push(w),
+            // A client broadcast is local and cosmetic: it runs here only.
+            _ => node.local.push(PendingMessage {
+                msg: w,
+                from: PeerId::SERVER,
+                sent_tick: tick,
+                first_seen: 0,
+                sequenced: false,
+            }),
+        }
+    }
+    let mut node = world.resource_mut::<NetNode>();
+    for bytes in rumsg_frames(tick, &to_server) {
+        node.outbox.push(Datagram {
+            peer: PeerId::SERVER,
+            channel: Channel::ReliableUnordered,
+            bytes,
+        });
+    }
+}
+
 fn server_send(world: &mut World) {
     apply_pending_kicks(world);
     let tick = world.resource::<NetNode>().tick;
@@ -2038,74 +2365,9 @@ fn server_send(world: &mut World) {
             unordered: unordered_class(m.channel, m.payload.len()),
         };
         count(world, m.type_index, |c| c.sent += 1);
-        targets.clear();
-        let mut local = false;
-        match m.to {
-            Recipient::Server => local = true,
-            Recipient::Peer(p) => {
-                if p == PeerId::SERVER {
-                    local = true;
-                } else {
-                    targets.push(p);
-                }
-            }
-            Recipient::OwnerOf(id) => {
-                let owner = world
-                    .resource::<NetEntities>()
-                    .entity(id)
-                    .map(|e| owners.owner(world, e))
-                    .unwrap_or(PeerId::SERVER);
-                if owner == PeerId::SERVER {
-                    local = true;
-                } else {
-                    targets.push(owner);
-                }
-            }
-            Recipient::All => {
-                let mut node = world.resource_mut::<NetNode>();
-                node.broadcasts_this_tick += 1;
-                if node.broadcasts_this_tick > MAX_BROADCASTS_PER_TICK {
-                    // Warn once per second (spec 70 § 6.5 queue bounds, ADR-5647).
-                    if node.broadcast_warned_second != Some(second) {
-                        node.broadcast_warned_second = Some(second);
-                        node.capped_logs.1 += 1;
-                        tracing::warn!(
-                            target: "net",
-                            max = MAX_BROADCASTS_PER_TICK,
-                            "net broadcasts over the per-tick cap were dropped"
-                        );
-                    }
-                    count(world, m.type_index, |c| c.dropped_overflow += 1);
-                    continue;
-                }
-                local = true;
-                let skip_owner = world
-                    .resource::<NetMessageRegistry>()
-                    .get(m.type_index)
-                    .is_some_and(|t| t.skip_predicting_owner);
-                let entity = m.target.and_then(|id| world.resource::<NetEntities>().entity(id));
-                // The target's slot, looked up once: each peer then checks its own copy, so a
-                // targeted broadcast costs one lookup per peer, not a holder list per message
-                // searched once per peer (spec 120 § 8.4).
-                let holder_slot: Option<Option<u32>> = m
-                    .target
-                    .map(|id| world.resource::<ServerReplication>().slot_of(id));
-                let predicting_owner = match (skip_owner, entity) {
-                    (true, Some(e)) if world.get::<NetPredicted>(e).is_some() => Some(owners.owner(world, e)),
-                    _ => None,
-                };
-                let rep = world.resource::<ServerReplication>();
-                for p in &peers {
-                    if holder_slot.is_some_and(|slot| !rep.holds_slot(*p, slot)) {
-                        continue;
-                    }
-                    if predicting_owner == Some(*p) {
-                        continue;
-                    }
-                    targets.push(*p);
-                }
-            }
-        }
+        let Some(local) = route_server_message(world, &m, &peers, &mut owners, second, &mut targets) else {
+            continue;
+        };
         if local {
             let mut node = world.resource_mut::<NetNode>();
             node.local.push(PendingMessage {

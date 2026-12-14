@@ -44,6 +44,18 @@ impl ProjectRuntimeConfig {
             .map_err(|e| format!("Regia.toml [runtime]: {e}"))
     }
 
+    /// Reads the `runtime` object `regia package` copies into `build_info.json` (a packaged game
+    /// has no loose `Regia.toml`); `None` when the package has none.
+    #[cfg(any(feature = "client", feature = "media"))]
+    pub fn from_package(package: &crate::packaged_config::PackagedConfig) -> Result<Option<Self>, String> {
+        let Some(value) = package.runtime().map_err(str::to_string)? else {
+            return Ok(None);
+        };
+        serde_json::from_value::<Self>(value.clone())
+            .map(Some)
+            .map_err(|e| format!("Regia.toml [runtime]: build_info.json runtime: {e}"))
+    }
+
     /// Reads the project's manifest under `root`; a missing manifest is the default.
     pub fn load(root: &Path) -> Result<Self, String> {
         let Some(path) = regia_core::brand::project_manifest(root) else {
@@ -88,7 +100,29 @@ impl Plugin for ProjectRuntimePlugin {
                     .project_root
                     .clone()
                     .unwrap_or_else(regia_asset::detect_project_root);
-                ProjectRuntimeConfig::load(&root).unwrap_or_else(|e| {
+                #[cfg(any(feature = "client", feature = "media"))]
+                let result = if regia_core::brand::project_manifest(&root).is_some() {
+                    ProjectRuntimeConfig::load(&root)
+                } else {
+                    let local = self
+                        .project_root
+                        .as_ref()
+                        .map(|root| crate::packaged_config::PackagedConfig::read_directory(root))
+                        .filter(|package| package.location().is_some());
+                    let package = match local {
+                        Some(package) => package,
+                        None => {
+                            crate::packaged_config::ensure_loaded(app.world_mut());
+                            app.world()
+                                .resource::<crate::packaged_config::PackagedConfig>()
+                                .clone()
+                        }
+                    };
+                    ProjectRuntimeConfig::from_package(&package).map(Option::unwrap_or_default)
+                };
+                #[cfg(not(any(feature = "client", feature = "media")))]
+                let result = ProjectRuntimeConfig::load(&root);
+                result.unwrap_or_else(|e| {
                     tracing::warn!(target: "regia_framework", code = "runtime_settings_invalid", "{e}");
                     ProjectRuntimeConfig::default()
                 })
@@ -118,5 +152,40 @@ mod tests {
             ProjectRuntimeConfig::from_manifest("[runtime]\nkeep_screen_on = true\nfuture_key = 3\n")
                 .expect("unknown keys are tolerated");
         assert!(config.keep_screen_on);
+    }
+
+    #[test]
+    #[cfg(any(feature = "client", feature = "media"))]
+    fn a_packaged_game_reads_runtime_from_build_info() {
+        let root = regia_test_utils::unique_temp_dir("project-runtime-packaged");
+        std::fs::create_dir_all(&root).expect("staged dir");
+        std::fs::write(
+            root.join("build_info.json"),
+            r#"{"runtime":{"pause_on_focus_loss":true,"keep_screen_on":true}}"#,
+        )
+        .expect("build_info.json");
+        let mut app = App::new();
+        app.add_plugins(ProjectRuntimePlugin {
+            project_root: Some(root.clone()),
+            config: None,
+        });
+        assert_eq!(
+            app.world().resource::<PauseOnFocusLoss>(),
+            &PauseOnFocusLoss(true),
+            "packaged pause_on_focus_loss is applied"
+        );
+        assert_eq!(
+            app.world().resource::<KeepScreenOn>(),
+            &KeepScreenOn(true),
+            "packaged keep_screen_on is applied"
+        );
+        assert_eq!(
+            app.world().resource::<ProjectRuntime>().0,
+            ProjectRuntimeConfig {
+                pause_on_focus_loss: true,
+                keep_screen_on: true,
+            }
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

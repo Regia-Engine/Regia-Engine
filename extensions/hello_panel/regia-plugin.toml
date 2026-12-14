@@ -1,5 +1,6 @@
 # The engine's example editor extension (ADR-9850 (5)): one panel, one menu and toolbar action,
-# one asset-type tool. A project enables it in Regia.toml and grants `editor_panel`:
+# one asset-type tool, one asset validator. A project enables it in Regia.toml and grants
+# `editor_panel`:
 #
 #   [extensions]
 #   enabled = ["hello_panel"]
@@ -13,7 +14,7 @@ name = "Hello panel (engine example)"
 version = "0.1.0"
 publisher = "Regia Engine"
 licence = "LicenseRef-Regia-Engine"
-description = "Example editor extension: a panel, a menu and toolbar action, and a tool for .ron assets."
+description = "Example editor extension: a panel, a menu and toolbar action, a tool for .ron assets, and an asset validator."
 capabilities = ["editor_panel"]
 
 [[code]]

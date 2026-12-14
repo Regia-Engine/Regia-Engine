@@ -64,6 +64,8 @@ fn every_create_actor_entry_is_create_entity_and_makes_what_it_names() {
         ("spline", "Spline"),
         ("nav_link", "Nav link"),
         ("smart_object", "Smart object"),
+        ("water_plane", "Water plane"),
+        ("fog_volume", "Fog volume"),
     ];
     for (kind, label) in entries {
         let action = regia_editor::agent_parity::find(&format!("create.{kind}"))
@@ -111,6 +113,10 @@ fn every_create_actor_entry_is_create_entity_and_makes_what_it_names() {
                 .is_some_and(|s| s.points.len() == 2),
             "nav_link" => world.get::<regia_nav::NavLinkAnchor>(entity).is_some(),
             "smart_object" => world.get::<regia_ai::SmartObject>(entity).is_some(),
+            "water_plane" => world
+                .get::<regia_terrain::water_body::WaterBody>(entity)
+                .is_some(),
+            "fog_volume" => world.get::<regia_render::FogVolumeComponent>(entity).is_some(),
             other => panic!("no component check for {other}"),
         };
         assert!(has, "{kind}: the component");

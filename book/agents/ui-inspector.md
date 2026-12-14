@@ -136,3 +136,57 @@ A text input's live `text` edits its current input value. That value cannot be c
 frozen document shape: it has no initial-input-value field. Copy rejects such a patch with
 `ui_copy_value` without saving anything; choose a model initializer in application code instead.
 Plain text nodes and inline layout fields retain the copy behavior above.
+
+## Layout invalidations and the last click (ADR-13504)
+
+Two readouts answer "why did the UI relayout?" and "what did I just click?". `ui.last_click` is read-only;
+`ui.layout_invalidations` needs the `edit_scene` permission because `record` switches the debugger's log on and off.
+
+- `ui.layout_invalidations {record?, frames?}` returns `{ recording, logged, capacity, frames }`.
+  `record: true` starts recording and clears the log, and `record: false` stops recording and keeps the log.
+  Leave `record` out to only read. `frames` limits the answer to the newest N logged frames, oldest first.
+  Each frame is `{ frame, full, nodes_total, nodes: [{ node, name, alive, reasons }] }`:
+  - `full` names what forced a full relayout: `requested`, `window`, `safe_area`, `localization`, `root` or
+    `despawn`. It is empty for an incremental frame.
+  - `reasons` names the node's changed layout inputs: `theme`, `added`, `children`, `style`, `text`,
+    `border`, `list_view` or `list_items`.
+  - Names are read when you call the method, so `alive: false` marks a node that has since despawned.
+
+  Recording is off by default and costs nothing while off. While on, the log keeps the newest 120 frames that
+  invalidated anything. Each frame keeps at most 64 nodes, and `nodes_total` holds the true count. Frames
+  that invalidated nothing are not logged. Permission: `read`.
+- `ui.last_click {}` returns `{ click }`, where `click` is `null` until the first click and otherwise
+  `{ node, frame, kind, alive, path, path_text }`:
+  - `kind` is `click`, `double_click`, `context_click`, `middle_click` or `long_press`.
+  - `path` lists the nodes from the root to the clicked control as `[{ id, name, type, alive }]`. It is captured
+    at click time, so it still reads correctly after a button closes its own panel.
+  - `path_text` joins one label per node with ` / `. Each label is the node's name, its type when it has no
+    name, or `#id` once it has despawned.
+
+  Permission: `read`.
+
+```json
+{"method":"ui.layout_invalidations","params":{"record":true}}
+{"method":"ui.layout_invalidations","params":{"frames":10}}
+{"method":"ui.last_click","params":{}}
+```
+
+The editor panel shows the same data:
+
+- A **Last click** line sits above the tabs. Its **Select** button selects the clicked control in the tree while
+  the control still exists.
+- The **Layout** tab has a **Record layout invalidations** toggle and lists one line per logged frame, newest
+  first, followed by one indented line per node and its reasons. The list is virtualized. The tab reads the
+  log on each refresh while it is open.
+
+Every control is keyboard reachable. A wrong-type `record` or `frames` is refused with the standard
+invalid-params error.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+editor.ui_inspector_copy_to_document {"document": {}, "edits": {}}
+```

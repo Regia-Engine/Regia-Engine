@@ -257,7 +257,7 @@ pub fn notes_dropped() -> u64 {
 pub struct SlowLoad<'a> {
     kind: &'static str,
     what: &'a dyn std::fmt::Display,
-    start: std::time::Instant,
+    start: crate::clock::Instant,
 }
 
 impl<'a> SlowLoad<'a> {
@@ -266,7 +266,7 @@ impl<'a> SlowLoad<'a> {
         Self {
             kind,
             what,
-            start: std::time::Instant::now(),
+            start: crate::clock::Instant::now(),
         }
     }
 }

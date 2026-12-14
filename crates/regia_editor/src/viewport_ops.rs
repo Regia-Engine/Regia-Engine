@@ -1013,6 +1013,102 @@ pub fn set_snap_steps(
     Ok(Some(path))
 }
 
+/// The power-of-two exponents the grid step ladder spans: 1/128 m to 1024 m.
+pub const GRID_POWER_OF_TWO_EXPONENTS: (f32, f32) = (-7.0, 10.0);
+
+/// Relative slack under which a step counts as sitting on a ladder rung (steps round-trip
+/// through RON text and float math).
+const RUNG_SLACK: f32 = 1e-4;
+
+/// The power of two nearest `step` (by exponent), inside [`GRID_POWER_OF_TWO_EXPONENTS`].
+#[must_use]
+pub fn nearest_power_of_two(step: f32) -> f32 {
+    let (lo, hi) = GRID_POWER_OF_TWO_EXPONENTS;
+    if !step.is_finite() || step <= 0.0 {
+        return 1.0;
+    }
+    step.log2().round().clamp(lo, hi).exp2()
+}
+
+/// The grid step one rung up (`up`) or down from `step`. With `power_of_two` the ladder is the
+/// powers of two in [`GRID_POWER_OF_TWO_EXPONENTS`], otherwise [`GRID_STEP_PRESETS`]. A step
+/// between rungs moves to the next rung in that direction; at either end the step stays on the
+/// end rung.
+#[must_use]
+pub fn grid_step_neighbor(step: f32, up: bool, power_of_two: bool) -> f32 {
+    if !step.is_finite() || step <= 0.0 {
+        return 1.0;
+    }
+    if power_of_two {
+        let (lo, hi) = GRID_POWER_OF_TWO_EXPONENTS;
+        let exponent = step.log2();
+        let rung = exponent.round();
+        let on_rung = (exponent - rung).abs() < RUNG_SLACK;
+        let next = match (up, on_rung) {
+            (true, true) => rung + 1.0,
+            (false, true) => rung - 1.0,
+            (true, false) => exponent.ceil(),
+            (false, false) => exponent.floor(),
+        };
+        return next.clamp(lo, hi).exp2();
+    }
+    let first = GRID_STEP_PRESETS.first().copied().unwrap_or(1.0);
+    let last = GRID_STEP_PRESETS.last().copied().unwrap_or(1.0);
+    if up {
+        GRID_STEP_PRESETS
+            .iter()
+            .copied()
+            .find(|&p| p > step * (1.0 + RUNG_SLACK))
+            .unwrap_or(last)
+    } else {
+        GRID_STEP_PRESETS
+            .iter()
+            .rev()
+            .copied()
+            .find(|&p| p < step * (1.0 - RUNG_SLACK))
+            .unwrap_or(first)
+    }
+}
+
+/// Doubles (`up`) or halves the grid step along the ladder of [`grid_step_neighbor`] (the
+/// power-of-two ladder while [`crate::viewport::GizmoState::grid_power_of_two`] is on) and saves
+/// the steps to the project. Returns the new step and the file written.
+///
+/// # Errors
+/// The file write failing (the step is set anyway).
+pub fn step_grid(world: &mut World, up: bool) -> Result<(f32, Option<std::path::PathBuf>), SnapStepError> {
+    ensure_snap_steps(world);
+    let (step, power_of_two) = {
+        let gizmo = world.get_resource_or_insert_with(crate::viewport::GizmoState::default);
+        (gizmo.snap_distance, gizmo.grid_power_of_two)
+    };
+    let next = grid_step_neighbor(step, up, power_of_two);
+    let saved = set_snap_steps(world, Some(next), None, None)?;
+    Ok((next, saved))
+}
+
+/// Turns the power-of-two grid ladder on or off. Turning it on rounds a grid step that is not a
+/// power of two to the nearest one and saves the steps; returns the file written, if any.
+///
+/// # Errors
+/// The file write failing (the step is set anyway).
+pub fn set_grid_power_of_two(
+    world: &mut World,
+    on: bool,
+) -> Result<Option<std::path::PathBuf>, SnapStepError> {
+    ensure_snap_steps(world);
+    let step = {
+        let mut gizmo = world.get_resource_or_insert_with(crate::viewport::GizmoState::default);
+        gizmo.grid_power_of_two = on;
+        gizmo.snap_distance
+    };
+    let rounded = nearest_power_of_two(step);
+    if !on || (rounded - step).abs() <= step * RUNG_SLACK {
+        return Ok(None);
+    }
+    set_snap_steps(world, Some(rounded), None, None)
+}
+
 /// Writes `text` to `path` through a temporary file and a rename, creating the directory.
 fn write_text_atomic(path: &std::path::Path, text: &str) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
@@ -1164,9 +1260,8 @@ fn top_transforms(world: &World, entities: &[Entity]) -> Vec<(Entity, Transform)
 
 /// Applies `delta` to the top-level members of `entities` about the [`GizmoPivot`] mode's pivot
 /// (`active` names the active entity, default the selection's primary), as one [`GizmoEdit`] undo
-/// entry. With `duplicate` (Alt+drag) the entities are duplicated in place first and the copies
-/// move; the originals stay. `seal` ends coalescing after the push (a discrete step: the agent
-/// call); the viewport leaves it open while the pointer drags.
+/// entry. With `duplicate` (Alt+drag) the entities are duplicated in place and the copies
+/// move. `seal` makes this a discrete step, separate from prior and subsequent edits.
 ///
 /// # Errors
 /// When the duplicate fails ([`hierarchy_ops::duplicate_entities`]) or no entity has a transform.
@@ -1178,96 +1273,12 @@ pub fn gizmo_drag(
     duplicate: bool,
     seal: bool,
 ) -> Result<GizmoOutcome, HierarchyError> {
-    let originals = top_transforms(world, entities);
-    if originals.is_empty() {
-        return Err(HierarchyError::NoEntities);
-    }
-    // The temporary pivot offset belongs to the selection the user sees: the originals (an
-    // Alt+drag's copies sit where they are).
-    let offset_for: Vec<Entity> = originals.iter().map(|(e, _)| *e).collect();
-    let active = active
-        .or_else(|| world.get_resource::<Selection>().and_then(Selection::primary))
-        .filter(|a| originals.iter().any(|(e, _)| e == a));
-    let mut batch = None;
-    let mut copies = Vec::new();
-    let (items, active) = if duplicate {
-        let roots: Vec<Entity> = originals.iter().map(|(e, _)| *e).collect();
-        world
-            .get_resource_or_insert_with::<UndoStack>(UndoStack::new)
-            .seal();
-        copies = hierarchy_ops::duplicate_entities(world, &roots, Vec3::ZERO)?;
-        batch = world
-            .get_resource_mut::<UndoStack>()
-            .and_then(|mut stack| stack.take_top());
-        let active_copy = active
-            .and_then(|a| roots.iter().position(|r| *r == a))
-            .and_then(|i| copies.get(i).copied());
-        (top_transforms(world, &copies), active_copy)
-    } else {
-        (originals, active)
-    };
-    let mode = world.get_resource::<GizmoPivot>().copied().unwrap_or_default().0;
-    let pivot = selection_pivot(world, &items, active, mode, &offset_for);
-    // `delta` and `pivot` are in the active entity's parent space; a member under another
-    // parent gets the same world step in its own parent's space (KI-ED-014, ADR-10173), and
-    // individual origins take the temporary pivot offset about each origin.
-    let anchor = items
-        .iter()
-        .find(|(e, _)| Some(*e) == active)
-        .or_else(|| items.last())
-        .map(|(e, _)| *e);
-    let anchor_parent = anchor.and_then(|a| world.get::<ChildOf>(a).map(ChildOf::parent));
-    let anchor_affine = anchor.map_or(Affine3A::IDENTITY, |a| parent_affine(world, a));
-    let individual_offset = (mode == PivotMode::Individual)
-        .then(|| pivot_offset_for(world, &offset_for))
-        .filter(|o| *o != Vec3::ZERO && o.is_finite());
-    let entries: Vec<(u64, Transform, Transform)> = items
-        .iter()
-        .map(|(e, t)| {
-            let same_parent = world.get::<ChildOf>(*e).map(ChildOf::parent) == anchor_parent;
-            let own_affine = if same_parent {
-                anchor_affine
-            } else {
-                parent_affine(world, *e)
-            };
-            let (step, step_pivot) = if same_parent {
-                (*delta, pivot)
-            } else {
-                member_step(anchor_affine, own_affine, delta, pivot)
-            };
-            let step_pivot = match individual_offset {
-                Some(offset) => {
-                    let local = own_affine.inverse().transform_vector3(offset);
-                    Some(t.translation + if local.is_finite() { local } else { offset })
-                }
-                None => step_pivot,
-            };
-            (e.to_bits(), *t, apply_delta_in(t, step_pivot, &step, own_affine))
-        })
-        .collect();
-    let mut edit = GizmoEdit {
-        label: match (duplicate, items.len()) {
-            (true, 1) => "Duplicate and move entity".to_string(),
-            (true, n) => format!("Duplicate and move {n} entities"),
-            (false, 1) => "Transform gizmo".to_string(),
-            (false, n) => format!("Transform {n} entities"),
-        },
-        duplicate: None,
-        entries,
-    };
-    // The duplicate is already applied: write only the moves now, then hand the batch over.
-    edit.apply(world);
-    edit.duplicate = batch;
-    let mut stack = world.get_resource_or_insert_with::<UndoStack>(UndoStack::new);
-    stack.push(Box::new(edit));
-    if seal {
-        stack.seal();
-    }
-    Ok(GizmoOutcome {
-        moved: items.iter().map(|(e, _)| *e).collect(),
-        copies,
-        pivot,
-    })
+    crate::viewport::gizmo_drag::LevelGizmoDrag::cancel_preview(world);
+    let mut drag = drag_session::GizmoDragSession::begin(world, entities, active, duplicate)?;
+    drag.preview(world, *delta);
+    let outcome = drag.outcome();
+    drag.commit(world, seal);
+    Ok(outcome)
 }
 
 /// Ctrl+D in the viewport or Edit ▸ Duplicate: the selection's copies, offset by one metre on X
@@ -1628,6 +1639,7 @@ pub fn invoke_menu(world: &mut World, path: &str) -> Result<serde_json::Value, M
         world.insert_resource(open);
         crate::level_io::reset_edit_state(world);
         note_recent_level(world);
+        crate::missing_refs::check_after_open(world, &entry);
         return Ok(json!({ "opened": entry.display().to_string() }));
     }
     match path {
@@ -1670,8 +1682,23 @@ pub fn invoke_menu(world: &mut World, path: &str) -> Result<serde_json::Value, M
             let request = regia_platform::request_quit(world);
             Ok(json!({ "exiting": request.will_exit }))
         }
-        "Edit/Undo" => Ok(json!({ "undone": crate::command::undo_world(world) })),
-        "Edit/Redo" => Ok(json!({ "redone": crate::command::redo_world(world) })),
+        "Edit/Undo" | "Edit/Redo" => {
+            use crate::command::{HistoryDirection, HistoryOutcome, step_world_with_feedback};
+            let undo = path == "Edit/Undo";
+            let direction = if undo {
+                HistoryDirection::Undo
+            } else {
+                HistoryDirection::Redo
+            };
+            let outcome = step_world_with_feedback(world, direction);
+            let stepped = matches!(outcome, HistoryOutcome::Stepped(_));
+            let refused = outcome.refusal();
+            Ok(if undo {
+                json!({ "undone": stepped, "refused": refused })
+            } else {
+                json!({ "redone": stepped, "refused": refused })
+            })
+        }
         "Edit/Copy" => {
             need_selection()?;
             let roots = copy_entities(world, &selection).map_err(failed)?;
@@ -2155,6 +2182,48 @@ mod tests {
     }
 
     #[test]
+    fn giz_11_grid_step_ladder_doubles_and_halves() {
+        // Powers of two: a rung doubles and halves exactly; a step between rungs moves to the
+        // next rung in that direction; the ends hold.
+        assert_eq!(grid_step_neighbor(0.5, true, true), 1.0);
+        assert_eq!(grid_step_neighbor(0.5, false, true), 0.25);
+        assert_eq!(grid_step_neighbor(0.3, true, true), 0.5);
+        assert_eq!(grid_step_neighbor(0.3, false, true), 0.25);
+        assert_eq!(grid_step_neighbor(1024.0, true, true), 1024.0);
+        assert_eq!(grid_step_neighbor(1.0 / 128.0, false, true), 1.0 / 128.0);
+        // The preset ladder otherwise.
+        assert_eq!(grid_step_neighbor(1.0, true, false), 2.0);
+        assert_eq!(grid_step_neighbor(8.0, true, false), 10.0);
+        assert_eq!(grid_step_neighbor(0.3, false, false), 0.25);
+        assert_eq!(grid_step_neighbor(100.0, true, false), 100.0);
+        assert_eq!(grid_step_neighbor(0.01, false, false), 0.01);
+        assert_eq!(nearest_power_of_two(0.3), 0.25);
+        assert_eq!(nearest_power_of_two(10.0), 8.0);
+        assert_eq!(nearest_power_of_two(5000.0), 1024.0);
+
+        // Through the world: turning the ladder on rounds the step, double and halve walk it.
+        let mut world = World::new();
+        world.insert_resource(crate::viewport::GizmoState {
+            snap_distance: 0.3,
+            ..crate::viewport::GizmoState::default()
+        });
+        assert_eq!(set_grid_power_of_two(&mut world, true), Ok(None));
+        assert_eq!(
+            world.resource::<crate::viewport::GizmoState>().snap_distance,
+            0.25
+        );
+        assert_eq!(step_grid(&mut world, true), Ok((0.5, None)));
+        assert_eq!(step_grid(&mut world, true), Ok((1.0, None)));
+        assert_eq!(step_grid(&mut world, false), Ok((0.5, None)));
+        assert_eq!(set_grid_power_of_two(&mut world, false), Ok(None));
+        assert_eq!(step_grid(&mut world, true), Ok((1.0, None)));
+        assert_eq!(step_grid(&mut world, true), Ok((2.0, None)));
+        assert_eq!(step_grid(&mut world, true), Ok((4.0, None)));
+        assert_eq!(step_grid(&mut world, true), Ok((8.0, None)));
+        assert_eq!(step_grid(&mut world, true), Ok((10.0, None)), "the preset ladder");
+    }
+
+    #[test]
     fn snap_toggle_is_inverted_by_ctrl() {
         assert!(!effective_snap(false, false));
         assert!(effective_snap(false, true));
@@ -2192,3 +2261,6 @@ mod tests {
         assert_eq!(PivotMode::from_name("active"), Some(PivotMode::Active));
     }
 }
+
+/// Starting poses, constraint math and the preview transaction for a level transform drag.
+pub(crate) mod drag_session;

@@ -682,7 +682,15 @@ impl Draw2dOverlay {
 }
 
 /// The [`regia_render::OverlayDraw`] of [`Draw2dPlugin`].
-struct Draw2dPass(Draw2dOverlay);
+///
+/// Each per-window draw list uses its own [`Draw2dLayer`] so per-window GPU buffers, retained
+/// dirty-tile targets and glyph atlases never collide with the unscoped layer or another window
+/// when rendered in the same frame (ADR-13679).
+struct Draw2dPass {
+    overlay: Draw2dOverlay,
+    window_layers: Vec<(Draw2dWindowId, Draw2dLayer)>,
+    tile_size: (u32, u32),
+}
 
 impl regia_render::OverlayDraw for Draw2dPass {
     fn draw(
@@ -695,7 +703,7 @@ impl regia_render::OverlayDraw for Draw2dPass {
         height: u32,
     ) {
         let _span = tracing::info_span!(target: "regia_quick", "draw2d_overlay_record").entered();
-        let mut shared = self.0.lock();
+        let mut shared = self.overlay.lock();
         let Draw2dShared { frame, layer, .. } = &mut *shared;
         layer.draw_frame(device, encoder, view, format, width, height, frame);
     }
@@ -712,23 +720,55 @@ impl regia_render::OverlayDraw for Draw2dPass {
         height: u32,
     ) {
         let _span = tracing::info_span!(target: "regia_quick", "draw2d_overlay_window").entered();
-        let mut shared = self.0.lock();
+        let mut shared = self.overlay.lock();
+        self.window_layers
+            .retain(|(id, _)| shared.windows.iter().any(|slot| slot.window == *id));
         let Some(index) = shared.windows.iter().position(|slot| slot.window == window) else {
             // This window has no list. Do not draw the unscoped list, and do not draw
             // another window's list.
             return;
         };
+        let dirty = shared.layer.dirty_regions();
+        let (tile_w, tile_h) = self.tile_size;
+        let layer = if let Some(pos) = self.window_layers.iter().position(|(id, _)| *id == window) {
+            &mut self.window_layers[pos].1
+        } else {
+            let mut new_layer = Draw2dLayer::new();
+            new_layer.set_tile_size(tile_w, tile_h);
+            new_layer.set_dirty_regions(dirty);
+            self.window_layers.push((window, new_layer));
+            let last = self.window_layers.len() - 1;
+            &mut self.window_layers[last].1
+        };
+        layer.set_dirty_regions(dirty);
         let mut frame = std::mem::take(&mut shared.windows[index].frame);
-        shared
-            .layer
-            .draw_frame(device, encoder, view, format, width, height, &mut frame);
+        layer.draw_frame(device, encoder, view, format, width, height, &mut frame);
         if let Some(slot) = shared.windows.get_mut(index) {
             slot.frame = frame;
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn draw_for_window_with_target(
+        &mut self,
+        window: Draw2dWindowId,
+        is_primary: bool,
+        device: &regia_render::RenderDevice,
+        encoder: &mut wgpu::CommandEncoder,
+        view: &wgpu::TextureView,
+        _target: Option<&wgpu::Texture>,
+        format: wgpu::TextureFormat,
+        width: u32,
+        height: u32,
+    ) {
+        if is_primary {
+            self.draw(device, encoder, view, format, width, height);
+        }
+        self.draw_for_window(window, device, encoder, view, format, width, height);
+    }
+
     fn warm(&mut self, device: &regia_render::RenderDevice, format: wgpu::TextureFormat) {
-        self.0.lock().layer.warm(device, format);
+        self.overlay.lock().layer.warm(device, format);
     }
 }
 
@@ -782,7 +822,15 @@ impl Plugin for Draw2dPlugin {
             shared.layer.set_dirty_regions(settings.dirty_regions);
         }
         if let Some(mut overlay) = app.world_mut().get_resource_mut::<WindowOverlay>() {
-            overlay.insert(DRAW2D_OVERLAY_ORDER, "draw2d", Box::new(Draw2dPass(handle)));
+            overlay.insert(
+                DRAW2D_OVERLAY_ORDER,
+                "draw2d",
+                Box::new(Draw2dPass {
+                    overlay: handle,
+                    window_layers: Vec::new(),
+                    tile_size: (settings.tile_w, settings.tile_h),
+                }),
+            );
         }
     }
 }

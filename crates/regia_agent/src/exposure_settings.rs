@@ -396,6 +396,7 @@ mod tests {
             lens_effects: _,   // render.set_lens_effects and PostVolume overrides (ADR-1863)
             // set_exposure band_bounds_final_exposure (ADR-7969)
             band_bounds_final_exposure: _,
+            clear_color: _, // the camera's ClearMode::Color (ADR-14510)
         } = PostSettings::default();
     }
 

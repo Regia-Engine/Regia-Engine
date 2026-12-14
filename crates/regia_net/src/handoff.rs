@@ -318,6 +318,8 @@ struct Grant {
     secret: [u8; 32],
     /// Every player of the host but the successor itself.
     peers: Vec<PeerId>,
+    /// The host's spectators (wire 7 N-27, ADR-11576): held as spectators, never voters.
+    spectators: Vec<PeerId>,
 }
 
 impl std::fmt::Debug for Grant {
@@ -333,7 +335,7 @@ impl std::fmt::Debug for Grant {
 
 impl Grant {
     fn encode(&self) -> Vec<u8> {
-        let mut w = WireWriter::with_capacity(80 + self.peers.len() * 4);
+        let mut w = WireWriter::with_capacity(82 + (self.peers.len() + self.spectators.len()) * 4);
         w.u8(KIND_GRANT);
         w.u32(self.epoch);
         w.u32(self.version);
@@ -342,6 +344,17 @@ impl Grant {
         w.u16(self.peers.len().min(usize::from(u16::MAX)) as u16);
         for p in &self.peers {
             w.u32(p.0);
+        }
+        // Wire 7 (N-27, ADR-11576): the spectators after the players, inside the same bound. With
+        // none the tail is left out, so the grant is the v0.8.0 RC's byte for byte and an RC
+        // successor still reads it; an RC successor cannot read a grant with spectators.
+        let room = MAX_HANDOFF_PEERS.saturating_sub(self.peers.len());
+        let spectators = &self.spectators[..self.spectators.len().min(room).min(usize::from(u16::MAX))];
+        if !spectators.is_empty() {
+            w.u16(spectators.len() as u16);
+            for p in spectators {
+                w.u32(p.0);
+            }
         }
         w.finish()
     }
@@ -355,22 +368,40 @@ impl Grant {
         if n > MAX_HANDOFF_PEERS {
             return Err(HandoffError::TooManyPeers(n));
         }
-        // The length is checked against the bytes left before anything is stored.
-        if r.remaining() != n * 4 {
+        // The length is checked against the bytes left before anything is stored: the players,
+        // then, when any bytes follow them, the spectator count and the spectators (wire 7). An
+        // RC grant ends with the players: it has no spectators (they were in its player list).
+        let tail = r.remaining() != n * 4;
+        if r.remaining() < n * 4 + if tail { 2 } else { 0 } {
             return Err(HandoffError::Malformed(WireError::Truncated {
                 at: r.position(),
-                needed: (n * 4).saturating_sub(r.remaining()),
+                needed: (n * 4 + 2).saturating_sub(r.remaining()),
             }));
         }
         let mut seen = BTreeSet::new();
-        let mut peers = Vec::with_capacity(n);
-        for _ in 0..n {
-            let peer = PeerId(r.u32()?);
-            if !seen.insert(peer) {
-                return Err(HandoffError::Duplicate);
+        let mut read = |r: &mut WireReader<'_>, count: usize| -> Result<Vec<PeerId>, HandoffError> {
+            let mut out = Vec::with_capacity(count);
+            for _ in 0..count {
+                let peer = PeerId(r.u32()?);
+                if !seen.insert(peer) {
+                    return Err(HandoffError::Duplicate);
+                }
+                out.push(peer);
             }
-            peers.push(peer);
+            Ok(out)
+        };
+        let peers = read(r, n)?;
+        let m = if tail { usize::from(r.u16()?) } else { 0 };
+        if n + m > MAX_HANDOFF_PEERS {
+            return Err(HandoffError::TooManyPeers(n + m));
         }
+        if r.remaining() != m * 4 {
+            return Err(HandoffError::Malformed(WireError::Truncated {
+                at: r.position(),
+                needed: (m * 4).saturating_sub(r.remaining()),
+            }));
+        }
+        let spectators = read(r, m)?;
         r.finish()?;
         Ok(Self {
             epoch,
@@ -378,6 +409,7 @@ impl Grant {
             key,
             secret,
             peers,
+            spectators,
         })
     }
 }
@@ -437,6 +469,9 @@ pub struct HandoffHost {
     roster_version: u32,
     grant_version: u32,
     peers: BTreeMap<PeerId, SocketAddr>,
+    /// The peers of `peers` that are spectators (N-27, ADR-11576): they get rosters and grants,
+    /// so they follow the match to its successor, but they never announce as one.
+    spectators: BTreeSet<PeerId>,
     announces: BTreeMap<PeerId, Announce>,
     /// The journal's successors in its order.
     successors: Vec<PeerId>,
@@ -474,6 +509,7 @@ impl HandoffHost {
             roster_version: 0,
             grant_version: 0,
             peers: BTreeMap::new(),
+            spectators: BTreeSet::new(),
             announces: BTreeMap::new(),
             successors: Vec::new(),
             ready: Vec::new(),
@@ -519,6 +555,7 @@ impl HandoffHost {
             .collect();
         let same_ids = next.len() == self.peers.len() && next.keys().all(|p| self.peers.contains_key(p));
         self.peers = next;
+        self.spectators.retain(|p| self.peers.contains_key(p));
         if !same_ids {
             self.announces.retain(|p, _| self.peers.contains_key(p));
             self.sent_roster.retain(|p, _| self.peers.contains_key(p));
@@ -581,7 +618,7 @@ impl HandoffHost {
         match r.u8()? {
             KIND_ANNOUNCE => {
                 let announce = Announce::decode(&mut r)?;
-                if !self.peers.contains_key(&peer) {
+                if !self.peers.contains_key(&peer) || self.spectators.contains(&peer) {
                     return Err(HandoffError::NotAPlayer);
                 }
                 if self.announces.insert(peer, announce) != Some(announce) {
@@ -628,7 +665,13 @@ impl HandoffHost {
                     version: self.grant_version,
                     key: r.key,
                     secret: successor_secret(&self.master, r.peer, &r.key),
-                    peers: self.peers.keys().copied().filter(|p| *p != r.peer).collect(),
+                    peers: self
+                        .peers
+                        .keys()
+                        .copied()
+                        .filter(|p| *p != r.peer && !self.spectators.contains(p))
+                        .collect(),
+                    spectators: self.spectators.iter().copied().collect(),
                 };
                 outs.push(HandoffOut {
                     peer: r.peer,
@@ -659,9 +702,13 @@ impl HandoffHost {
         self.sent_grant.remove(&peer);
     }
 
-    /// Does the host's side on a server: reads the players and their addresses from the session
+    /// Does the host's side on a server: reads the peers and their addresses from the session
     /// and the successors from `journal`, and sends what [`Self::poll`] hands out on
-    /// `Channel::GAME_RPC`. `wrap` puts a payload into the game's message type. Returns the bytes
+    /// `Channel::GAME_RPC`. Spectators are in the hand-off too (N-27, ADR-11576): they get the
+    /// roster and their place in the grant, so a promoted successor holds them and they resume to
+    /// it as spectators with the same delay and cap; they are listed after the players (the
+    /// [`MAX_HANDOFF_PEERS`] bound cuts spectators first) and an announcement from one is refused
+    /// `handoff_not_a_player`. `wrap` puts a payload into the game's message type. Returns the bytes
     /// handed to the transport. Route the successors' announcements to [`Self::on_payload`].
     pub fn pump_server<G: NetGame, S: DatagramSocket>(
         &mut self,
@@ -669,13 +716,21 @@ impl HandoffHost {
         journal: &JournalHost,
         wrap: impl Fn(Vec<u8>) -> G::Message,
     ) -> usize {
-        let peers: Vec<(PeerId, SocketAddr)> = server
-            .session()
+        let session = server.session();
+        let peers: Vec<(PeerId, SocketAddr)> = session
             .peers()
             .filter(|p| p.role == PeerRole::Player)
+            .chain(session.peers().filter(|p| p.role == PeerRole::Spectator))
             .map(|p| (p.id, p.addr))
             .collect();
+        let spectators: BTreeSet<PeerId> = session
+            .peers()
+            .filter(|p| p.role == PeerRole::Spectator)
+            .map(|p| p.id)
+            .collect();
         self.set_peers(&peers);
+        self.spectators = spectators;
+        self.spectators.retain(|p| self.peers.contains_key(p));
         self.set_successors(&journal.successors());
         let mut sent = 0;
         for out in self.poll() {
@@ -914,6 +969,9 @@ pub struct PromotionPlan {
     pub port: u16,
     /// The players to hold dormant, each with the ticket it will present.
     pub adopt: Vec<(PeerId, [u8; RESUME_TICKET_BYTES])>,
+    /// The lost host's spectators to hold dormant as spectators, each with its ticket (wire 7
+    /// N-27, ADR-11576). They are not voters: the quorum counts [`Self::adopt`] only.
+    pub spectators: Vec<(PeerId, [u8; RESUME_TICKET_BYTES])>,
     /// The `PeerId` the lost host's own player gets on this server: the lowest id above every
     /// player's. The game moves what `PeerId::SERVER` owned in the shadow world to it.
     pub host_seat: PeerId,
@@ -930,6 +988,7 @@ impl std::fmt::Debug for PromotionPlan {
             .field("epoch", &self.epoch)
             .field("port", &self.port)
             .field("adopt", &self.adopt.len())
+            .field("spectators", &self.spectators.len())
             .field("host_seat", &self.host_seat)
             .finish_non_exhaustive()
     }
@@ -937,7 +996,8 @@ impl std::fmt::Debug for PromotionPlan {
 
 impl PromotionPlan {
     /// `base` set up for the promoted server: the announced key pair, a resume grace when `base`
-    /// has none ([`HANDOFF_RESUME_GRACE_MS`]), and room for every player held.
+    /// has none ([`HANDOFF_RESUME_GRACE_MS`]), room for every player held and spectator slots for
+    /// every spectator held. `base`'s spectator delay is kept: pass the lost host's terms.
     pub fn server_config(&self, mut base: ServerConfig) -> ServerConfig {
         base.identity = Some(self.identity.clone());
         if base.resume_grace_ms == 0 {
@@ -945,6 +1005,7 @@ impl PromotionPlan {
         }
         // The players, the lost host's seat and this successor's own id.
         base.max_peers = base.max_peers.max(self.adopt.len() + 2);
+        base.max_spectators = base.max_spectators.max(self.spectators.len());
         base
     }
 
@@ -962,8 +1023,11 @@ impl PromotionPlan {
         for (peer, ticket) in &self.adopt {
             server.adopt_dormant(*peer, *ticket)?;
         }
+        for (peer, ticket) in &self.spectators {
+            server.adopt_dormant_as(*peer, *ticket, PeerRole::Spectator)?;
+        }
         server.adopt_dormant(self.host_seat, self.host_ticket)?;
-        Ok(self.adopt.len() + 1)
+        Ok(self.adopt.len() + self.spectators.len() + 1)
     }
 }
 
@@ -1356,7 +1420,19 @@ impl HandoffClient {
             .filter(|p| **p != me && **p != PeerId::SERVER)
             .map(|p| (*p, ticket_for(&grant.secret, *p)))
             .collect();
-        let top = adopt.iter().map(|(p, _)| p.0).max().unwrap_or(0).max(me.0);
+        let spectators: Vec<(PeerId, [u8; RESUME_TICKET_BYTES])> = grant
+            .spectators
+            .iter()
+            .filter(|p| **p != me && **p != PeerId::SERVER)
+            .map(|p| (*p, ticket_for(&grant.secret, *p)))
+            .collect();
+        let top = adopt
+            .iter()
+            .chain(&spectators)
+            .map(|(p, _)| p.0)
+            .max()
+            .unwrap_or(0)
+            .max(me.0);
         Some(PromotionPlan {
             rank: rank as u8,
             own_peer: me,
@@ -1364,6 +1440,7 @@ impl HandoffClient {
             identity: identity.clone(),
             port: self.port,
             adopt,
+            spectators,
             host_seat: PeerId(top.saturating_add(1)),
             host_ticket: ticket_for(&grant.secret, PeerId::SERVER),
         })

@@ -204,6 +204,9 @@ pub mod migration;
 // The hand-off of a migrating replication game: rosters, tickets and the promoted server (spec 120
 // § 10.5, ADR-8901).
 pub mod handoff;
+// Browser game transports: WebTransport datagrams, WSS fallback, the native gateway's forwarding
+// core and hub admission (spec 141 § 7, ADR-11331).
+pub mod web;
 
 pub use client::{ClientConfig, ClientEnd, ClientEvent, ClientState, NetClient};
 pub use conditioner::{CONDITIONER_PROFILES, ConditionerConfig, ConditionerStats, NetConditioner};
@@ -256,8 +259,8 @@ pub use lobby::{LobbyBackend, LocalLobbyHub, Matchmaker};
 // The message wire trait is core (ADR-8501); the App extension, the sender and the delivery
 // resource are `ecs`.
 pub use message::{
-    BroadcastMessage, Direction, NetMessage, NetSendError, ToOwnerMessage, ToServerMessage, ValidateContext,
-    Verdict,
+    BroadcastMessage, Direction, NetMessage, NetSendError, PausedDelivery, ToOwnerMessage, ToServerMessage,
+    ValidateContext, Verdict,
 };
 #[cfg(feature = "ecs")]
 pub use message::{NetMessageAppExt, NetMessages, NetSender};
@@ -385,6 +388,16 @@ pub use quality::{GradeLimits, LinkGrade, PeerQuality};
 // The wire 7 reservations of the multiplayer pause: the runtime's pause frame and the fuzz entry of
 // every wire 7 reservation (spec 124 § 17, ADR-10449).
 pub mod pause_wire;
+// The multiplayer pause of a server-run world: authority, mirror, record codecs and the paused pump
+// (spec 124 § 7, ADR-11572).
+pub mod pause;
 // Spreading a poll's unreliable datagrams over their lifetime on a path that loses a burst's tail
 // (ADR-12283).
 mod spread;
+// The packet journal: sent and received frames opened into bit-sized field trees, with per-entity
+// call counts and bandwidth (ADR-13396).
+#[cfg(feature = "ecs")]
+pub mod packet_view;
+// Spectator connections: their own cap, a delayed feed and no input (wire 7 N-27, ADR-11576).
+pub mod spectator;
+pub use spectator::SpectatorStatus;

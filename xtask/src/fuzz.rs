@@ -336,19 +336,42 @@ fn binary_path(root: &Path, build: &BuildOptions) -> PathBuf {
         .join(FUZZ_BIN)
 }
 
+/// The cfg every sanitizer build of this workspace needs (docs/06 § 14, ADR-2726): `crash-handler` defines its own
+/// `pthread_create` and reaches libc's past the sanitizer's interceptor, so without the cfg AddressSanitizer never learns
+/// of a thread and aborts with `Joining already joined thread` at the first join. The fuzz binary links `regia_agent`,
+/// which links `regia_crash`, so a target that starts and joins a thread would be a false finding (ADR-11215).
+const SANITIZER_COMPAT: &str = "--cfg sanitizer_compat";
+
+/// `RUSTFLAGS` for the fuzz build: the caller's flags (cargo-fuzz appends them to its own) with `SANITIZER_COMPAT`.
+fn fuzz_rustflags(existing: Option<&str>) -> String {
+    match existing.map(str::trim).filter(|flags| !flags.is_empty()) {
+        Some(flags) if flags.contains(SANITIZER_COMPAT) => flags.to_string(),
+        Some(flags) => format!("{flags} {SANITIZER_COMPAT}"),
+        None => SANITIZER_COMPAT.to_string(),
+    }
+}
+
 /// `cargo +<toolchain> fuzz build`: debug assertions on, as in the gate's test builds (an overflow is a finding); 16
-/// codegen units instead of cargo-fuzz's 1 (ADR-2723), for a crate graph this size.
-fn build_binary(root: &Path, build: &BuildOptions) -> Result<()> {
-    // The fuzz crate is its own workspace; its first resolve starts from the versions the gate tests.
-    let lock = std::fs::read(root.join("Cargo.lock")).context("read Cargo.lock")?;
-    write_atomic(&root.join(FUZZ_DIR).join("Cargo.lock"), &lock)?;
+/// codegen units instead of cargo-fuzz's 1 (ADR-2723), for a crate graph this size; `RUSTFLAGS` from `fuzz_rustflags`.
+fn fuzz_build_command(root: &Path, build: &BuildOptions) -> Command {
+    let existing = std::env::var("RUSTFLAGS").ok();
     let mut cmd = Command::new("cargo");
     cmd.current_dir(root)
+        .env("RUSTFLAGS", fuzz_rustflags(existing.as_deref()))
         .arg(format!("+{}", build.toolchain))
         .args(["fuzz", "build", FUZZ_BIN])
         .args(["--debug-assertions", "--codegen-units", "16"])
         .arg("--target-dir")
         .arg(fuzz_target_dir(root, build));
+    cmd
+}
+
+/// Builds the fuzz binary with `fuzz_build_command`.
+fn build_binary(root: &Path, build: &BuildOptions) -> Result<()> {
+    // The fuzz crate is its own workspace; its first resolve starts from the versions the gate tests.
+    let lock = std::fs::read(root.join("Cargo.lock")).context("read Cargo.lock")?;
+    write_atomic(&root.join(FUZZ_DIR).join("Cargo.lock"), &lock)?;
+    let mut cmd = fuzz_build_command(root, build);
     let status = cmd.status().with_context(|| {
         format!(
             "run cargo +{} fuzz: install cargo-fuzz with `cargo install cargo-fuzz --locked`, and the toolchain with `rustup toolchain install {} --profile minimal -c rust-src -c llvm-tools-preview`",
@@ -1436,6 +1459,35 @@ mod tests {
             .expect("ASAN_OPTIONS");
         assert!(options.contains("max_allocation_size_mb=1536"), "{options}");
         assert!(options.contains("allocator_may_return_null=0"), "{options}");
+    }
+
+    /// ADR-11215: the fuzz build carries `--cfg sanitizer_compat`, like every other sanitizer recipe of the workspace, and
+    /// keeps the caller's own `RUSTFLAGS` (cargo-fuzz appends them to its sanitizer flags).
+    #[test]
+    fn the_fuzz_build_tells_crash_handler_about_the_sanitizer() {
+        let build = BuildOptions {
+            toolchain: "nightly".into(),
+            target_dir: Some(PathBuf::from("fuzz-target")),
+            no_build: true,
+        };
+        let cmd = fuzz_build_command(Path::new("."), &build);
+        let rustflags = cmd
+            .get_envs()
+            .find(|(k, _)| *k == "RUSTFLAGS")
+            .and_then(|(_, v)| v)
+            .and_then(|v| v.to_str())
+            .expect("the fuzz build sets RUSTFLAGS");
+        assert!(rustflags.contains("--cfg sanitizer_compat"), "{rustflags}");
+        assert_eq!(fuzz_rustflags(None), "--cfg sanitizer_compat");
+        assert_eq!(fuzz_rustflags(Some("  ")), "--cfg sanitizer_compat");
+        assert_eq!(
+            fuzz_rustflags(Some("-Ctarget-cpu=native")),
+            "-Ctarget-cpu=native --cfg sanitizer_compat"
+        );
+        assert_eq!(
+            fuzz_rustflags(Some("--cfg sanitizer_compat -Copt-level=2")),
+            "--cfg sanitizer_compat -Copt-level=2"
+        );
     }
 
     #[test]

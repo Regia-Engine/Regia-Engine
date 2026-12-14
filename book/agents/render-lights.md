@@ -41,6 +41,16 @@ sun-only: the scatter impostors, water, and the two writers that pick one sun fr
 level export (`level.export_bake`) and the editor's bake panel. `render.lights` lists both sets.
 Since ADR-10214 the scatter impostors take the extra lights too (with their shadows, above).
 
+## Light layers (point and spot lights)
+
+`regia_render::LightLayers { mask: u32 }` on a point or spot light names the render layers it lights (bit `n` =
+layer `n`, the bits a camera's `layer_mask` and a mesh's layer use; absent or the default = every layer). It is a
+reflected scene component (scene format 16, ADR-12507), so `editor.set_property` and the Inspector's render-layer
+grid edit it and a level saves it. The grid's cells carry the project's render layer names
+([Render layer names](render-layers.md)). Extraction records each local light's mask in `LightExtras::layer_masks`
+(index-aligned with the extracted local lights and culled with them); `LightLayers::reaches(layer)` is the
+per-mesh test. The GPU light passes do not apply the mask yet: a masked light still lights every mesh.
+
 ## Methods
 
 ### `render.lights`
@@ -86,17 +96,23 @@ Since ADR-7211 the method also takes these modes, and `render.get_debug_view` li
 | `shadow_cascades` | 8 | the sun cascade the pixel reads: red, green, blue, yellow for 0 to 3; gray past the last one or without cascades |
 | `motion_vectors` | 9 | screen motion since the previous frame through the camera; (0.5, 0.5) is still |
 | `mip_level` | 10 | the base-color texture's mip level, blue (0) to red (10 or more) |
+| `shadow_texel_density` | 11 | sun shadow-map texels per pixel: blue blocky, green matched, red wasted ([Shadow diagnostics](shadow-diagnostics.md), ADR-10977) |
+| `shadow_cascade_seams` | 12 | the cascade colors, lighter over the blend band, magenta at a seam |
+| `shadow_bias_check` | 13 | red leak, cyan peter-panning, yellow acne; gray by n · l elsewhere |
+| `shadow_pages` | 14 | each cascade's 8 × 8 page grid in the cascade colors |
+| `shadow_depth` | 15 | the cascades' depth maps tiled 2 × 2, near black to far white |
 | `overdraw` | – | every mesh drawn additively in one dim color, with no depth rejection between meshes: the brighter, the more layers |
 | `lod_color` | – | each mesh in the color of its LOD level: green, yellow, orange, red for LOD 0 to 3+ |
 
-The shader views (codes 1 to 10) draw display-referred colors divided by the frame's exposure, then
+The shader views (codes 1 to 15) draw display-referred colors divided by the frame's exposure, then
 go through the post stack. As with the other debug views, a channel reads as a shade, not an exact
 value. Overdraw and LOD coloring swap each mesh's material, like the UV checker. Materials that are
 already unlit (glTF `KHR_materials_unlit`) keep their own look in the shader views. `mip_level`
 reads the base-color texture's own size, on the bindless texture table path as well (ADR-7254).
 
 The Mobile forward (`forward_mobile.wgsl`, the lite tiers of the Mobile profiles on tile GPUs) draws
-all ten shader views too (ADR-7254). Its `light_complexity` counts the froxel's whole list, though the
+the first ten shader views too (ADR-7254), and the shadow views 11 to 15 with the lite sun model
+(ADR-12168, see [Shadow diagnostics](shadow-diagnostics.md)). Its `light_complexity` counts the froxel's whole list, though the
 lite light loop stops at 4 (Low) or 8 (High) lights; its `shadow_cascades` colors the one or two
 cascades a Mobile profile plans. Overdraw and LOD coloring are material swaps and draw on every path.
 
@@ -112,7 +128,9 @@ installs a glyph source into `regia_render::DebugLabelGlyphs`, the label is shap
 embedded fonts, and the gizmo pass draws one quad per glyph that samples the atlas page, with the
 same depth test and on-top flag as the lines. An app without `regia_ui` (or a label the source cannot
 lay out) draws the gizmo stroke font, as before. A host can install its own source with
-`regia_render::install_debug_label_glyphs`. Color glyphs (emoji) are skipped.
+`regia_render::install_debug_label_glyphs`. Color glyphs (emoji) are skipped. Label atlas pages
+have separate lifetimes from the screen overlay's pages, so overlay page recycling does not
+invalidate a world-space label's glyphs.
 
 ## Android storage-buffer floor
 
@@ -126,3 +144,21 @@ shaders. It logs the reason and returns `RenderError::GpuSelection` (`regia_rend
    `extra_directional`, with `refused_directional` 0.
 2. Take `screenshot` with both lights on and again with the second light's `illuminance` at 0. A
    surface facing the second light is brighter in the first image. Shadows still come from the sun only.
+
+## DebugDraw acceptance checks
+
+Run `cargo test -p regia_ui --test debug_draw_acceptance` for the SP-06 regression checks.
+`debug_item_expires_after_its_duration` advances extraction in fixed steps: lines and labels
+with durations 1 and 3 leave only the longer-lived items after two steps, and draw for
+exactly their requested frame counts. `debug_text_uses_the_ui_atlas` checks that extracted
+glyph batches retain the UI-installed source's page index, texel allocation and generation,
+then expire. These checks use no GPU or golden image.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+render.lights
+```

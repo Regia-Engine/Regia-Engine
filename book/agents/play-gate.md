@@ -81,3 +81,11 @@ Recorded budgets, not waits: install 7200, a second play 2100 frames, a per-run 
 ## What this does not do
 
 `replay` and `check` do not install a build. `run` does not extract gzip, does not contact a network, and does not sleep. A package without the agent feature is not driven.
+
+## External OS-input backend
+
+`regia play-gate physical PLAYER TRACK --out NEW_DIR` drives a packaged executable on isolated
+headless sway, including relative pointer motion, wheel axes and mouse clicks. It needs no agent
+feature in the target build. Durations are real milliseconds; optional log feedback provides
+`--until` and `--walkto`. See [Physical play](physical-play.md) for dependencies, telemetry,
+launch planning (`play.physical_plan`), deadlines and proof requirements.

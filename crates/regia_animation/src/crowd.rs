@@ -857,6 +857,8 @@ struct Agent {
     pose: Pose,
     globals: Vec<Mat4>,
     palette: Vec<Mat4>,
+    /// Promoted to a full character (ADR-10992): not stepped, not counted, palette kept.
+    suspended: bool,
 }
 
 /// Integer identity of a pose to share (or an agent's own, for exact tiers).
@@ -1098,6 +1100,7 @@ impl CrowdAnimator {
             pose: Pose::default(),
             globals: Vec::new(),
             palette: Vec::new(),
+            suspended: false,
         });
         Ok(id)
     }
@@ -1125,6 +1128,47 @@ impl CrowdAnimator {
         }
         if velocity.is_finite() {
             agent.velocity = velocity;
+        }
+        true
+    }
+
+    /// Suspend an agent while a full character stands in for it (crowd promotion, ADR-10992), or
+    /// resume it. A suspended agent is not stepped: its phase, yaw and pose stay, it is in no tier's
+    /// count and in neither `updated` nor `skipped`, and its last palette is kept (hide its rig).
+    /// Returns whether the agent exists.
+    pub fn set_suspended(&mut self, id: CrowdAgentId, suspended: bool) -> bool {
+        let Some(agent) = self.agents.get_mut(id.0 as usize) else {
+            return false;
+        };
+        agent.suspended = suspended;
+        true
+    }
+
+    /// Whether an agent is suspended ([`CrowdAnimator::set_suspended`]); false for an unknown id.
+    #[must_use]
+    pub fn is_suspended(&self, id: CrowdAgentId) -> bool {
+        self.agents.get(id.0 as usize).is_some_and(|a| a.suspended)
+    }
+
+    /// Whether an agent's pose was evaluated by the last step (it was due: its LOD interval came
+    /// round). False for a skipped, suspended or unknown agent.
+    #[must_use]
+    pub fn was_updated(&self, id: CrowdAgentId) -> bool {
+        self.agents.get(id.0 as usize).is_some_and(|a| a.due.is_some())
+    }
+
+    /// Set an agent's yaw (radians) and normalised phase, as when a demoted character hands its
+    /// facing and gait cycle back to the crowd. Non-finite values are ignored; the phase wraps
+    /// into 0..1. Returns whether the agent exists.
+    pub fn set_playback(&mut self, id: CrowdAgentId, yaw: f32, phase: f32) -> bool {
+        let Some(agent) = self.agents.get_mut(id.0 as usize) else {
+            return false;
+        };
+        if yaw.is_finite() {
+            agent.yaw = yaw;
+        }
+        if phase.is_finite() {
+            agent.phase = phase.rem_euclid(1.0);
         }
         true
     }
@@ -1182,6 +1226,10 @@ impl CrowdAnimator {
         let mut used = 0usize;
         let (mut updated, mut skipped, mut shared_hits) = (0usize, 0usize, 0usize);
         for (index, agent) in agents.iter_mut().enumerate() {
+            if agent.suspended {
+                agent.due = None;
+                continue;
+            }
             let archetype = &archetypes[agent.archetype];
             // 1. Phase.
             let ground = horizontal(agent.velocity);
@@ -1404,6 +1452,12 @@ impl CrowdAnimator {
             .get(id.0 as usize)
             .filter(|a| a.evaluated)
             .map(|a| a.palette.as_slice())
+    }
+
+    /// An agent's world velocity, m/s (the last [`CrowdAnimator::set_motion`]).
+    #[must_use]
+    pub fn velocity(&self, id: CrowdAgentId) -> Option<Vec3> {
+        self.agents.get(id.0 as usize).map(|a| a.velocity)
     }
 
     /// An agent's world transform (position and yaw).
@@ -1911,6 +1965,7 @@ mod tests {
             pose: pose.clone(),
             globals: Vec::new(),
             palette: Vec::new(),
+            suspended: false,
         };
         globals_into(&skeleton, &agent.pose, &mut agent.globals);
         let cap = agent.globals.capacity();

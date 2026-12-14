@@ -88,11 +88,21 @@ outbox::OutboxStatus impl Clone	derive(Clone)
 outbox::OutboxStatus impl Debug	derive(Debug)
 outbox::OutboxStatus impl Eq	derive(Eq)
 outbox::OutboxStatus impl PartialEq	derive(PartialEq)
+outbox::PAYLOAD_MANIFEST_FILE	pub const PAYLOAD_MANIFEST_FILE: &str
+outbox::PAYLOAD_MANIFEST_VERSION	pub const PAYLOAD_MANIFEST_VERSION: u32
+outbox::SanitizedPayloadManifest	pub struct SanitizedPayloadManifest { pub version: u32, pub policy: String, pub sanitized: bool, pub allowed_fields: Vec<String>, pub crash_logs: Vec<String> }
+outbox::SanitizedPayloadManifest impl Clone	derive(Clone)
+outbox::SanitizedPayloadManifest impl Debug	derive(Debug)
+outbox::SanitizedPayloadManifest impl Deserialize	derive(Deserialize)
+outbox::SanitizedPayloadManifest impl Eq	derive(Eq)
+outbox::SanitizedPayloadManifest impl PartialEq	derive(PartialEq)
+outbox::SanitizedPayloadManifest impl Serialize	derive(Serialize)
 outbox::SourceStatus	pub struct SourceStatus { pub path: PathBuf, pub bytes: u64, pub confirmed: u64, pub pending_bytes: u64, pub tracked: bool, pub crash_resend: bool, pub last_error: Option<String> }
 outbox::SourceStatus impl Clone	derive(Clone)
 outbox::SourceStatus impl Debug	derive(Debug)
 outbox::SourceStatus impl Eq	derive(Eq)
 outbox::SourceStatus impl PartialEq	derive(PartialEq)
+outbox::load_payload_manifest	pub fn load_payload_manifest(_: &Path) -> Result<Option<SanitizedPayloadManifest>, String>
 relay	pub mod relay
 relay::APP	pub const APP: &str
 relay::MAX_SUMMARY_CHARS	pub const MAX_SUMMARY_CHARS: usize
@@ -306,10 +316,12 @@ stack_dump::Settings	pub use regia_platform::stack_sampling::Settings
 stack_dump::StackDump	pub use regia_platform::stack_sampling::StackDump
 stack_dump::ThreadSample	pub use regia_platform::stack_sampling::ThreadSample
 stack_dump::capture	pub use regia_platform::stack_sampling::capture
+stack_dump::format_frame_label	pub use regia_platform::stack_sampling::format_frame_label
 stack_dump::install	pub use regia_platform::stack_sampling::install
 stack_dump::install_request_handler	pub use regia_platform::stack_sampling::install_request_handler
 stack_dump::install_request_signal	pub use regia_platform::stack_sampling::install_request_signal
 stack_dump::install_with_signal	pub use regia_platform::stack_sampling::install_with_signal
+stack_dump::is_mangled_symbol	pub use regia_platform::stack_sampling::is_mangled_symbol
 stack_dump::request	pub use regia_platform::stack_sampling::request
 stack_dump::take_request	pub use regia_platform::stack_sampling::take_request
 stack_dump::write_hang_report	pub fn write_hang_report(_: &str, _: &Settings) -> std::io::Result<std::path::PathBuf>

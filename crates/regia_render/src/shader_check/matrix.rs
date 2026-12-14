@@ -639,6 +639,7 @@ pub fn forward_permutations_for(platform: &str, preset: RenderProfilePreset) -> 
         (vec!["LIGHTMAP", "ALPHA_TEST"], "lightmap", false),
         (vec!["SUBSURFACE", "ALPHA_TEST"], "subsurface", true),
         (vec!["OIT", "ALPHA_TEST"], "oit", true),
+        (vec!["OIT_MOMENTS", "ALPHA_TEST"], "oit_moments", true),
     ]);
     let sun_rt: &[bool] = if android { &[false] } else { &[false, true] };
     let workaround: &[bool] = if android { &[false, true] } else { &[false] };

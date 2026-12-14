@@ -13,8 +13,10 @@
 //! - two ADRs with the same title;
 //! - an `ADR-N:` heading at a level other than 2 (invisible to the index and to duplicate detection).
 //!
-//! `--check` fails when the committed index differs from what the command would write. It is not
-//! part of `preflight`: branches append ADRs in parallel, so the index is regenerated at the gate.
+//! `--check` fails when the committed index differs from what the command would write. It is a
+//! `preflight` step after `book-check` (ADR-11269; ADR-535 point 2 had kept it out): contributors append
+//! ADRs in parallel and never commit a regenerated index, so the lead regenerates it on the
+//! integration branch, and in a work tree the step stays red from the lane's own ADR until then.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;

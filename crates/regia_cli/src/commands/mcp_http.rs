@@ -3,8 +3,9 @@
 //! § 2, ADR-2346).
 //!
 //! One endpoint (`/mcp`) takes one JSON-RPC message per `POST` and answers a request with its
-//! response as `application/json`, a notification or response with `202 Accepted`. `initialize`
-//! opens a session (`Mcp-Session-Id`); every later message names it; `DELETE` ends it. There is no
+//! response as `application/json` (or a finite SSE response for a toolset-change notification),
+//! a notification or response with `202 Accepted`. `initialize` opens a session
+//! (`Mcp-Session-Id`); every later message names it; `DELETE` ends it. There is no standalone
 //! server-to-client event stream (`GET` answers `405`, which the transport allows).
 //!
 //! Each session runs the same [`super::mcp::McpServer`] as stdio over an in-memory pipe, so the tool
@@ -35,7 +36,7 @@ use anyhow::{Context, Result};
 use regia_agent::mcp_http::{self, Admitted, BodyKind, HttpPolicy, HttpRefusal, RequestHead};
 use serde_json::{Value, json};
 use tokio::io::{
-    AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader, DuplexStream, WriteHalf,
+    AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader, DuplexStream, ReadHalf, WriteHalf,
 };
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex, oneshot};
@@ -82,6 +83,8 @@ pub const ADVERT_FILE: &str = "mcp_http.json";
 /// Options of the HTTP transport.
 #[derive(Debug, Clone)]
 pub struct HttpOptions {
+    /// Toolset and MCP negotiation settings, copied per HTTP session.
+    pub settings: regia_agent::toolsets::McpSettings,
     /// Where to listen.
     pub bind: SocketAddr,
     /// Allow a non-loopback bind.
@@ -94,10 +97,24 @@ pub struct HttpOptions {
     pub token_file: Option<PathBuf>,
 }
 
+/// One in-flight request waiting for its JSON-RPC answer and any
+/// `notifications/tools/list_changed` events observed while it was waiting.
+struct Waiter {
+    tx: oneshot::Sender<(Value, usize)>,
+    list_changed: usize,
+}
+
+/// In-flight requests for one session, each tracking its own
+/// `notifications/tools/list_changed` count.
+#[derive(Default)]
+struct Pending {
+    waiters: HashMap<String, Waiter>,
+}
+
 /// One MCP session: the pipe to its server and the requests waiting for answers.
 struct Session {
     to_server: Mutex<WriteHalf<DuplexStream>>,
-    pending: StdMutex<HashMap<String, oneshot::Sender<Value>>>,
+    pending: StdMutex<Pending>,
     tasks: StdMutex<Vec<JoinHandle<()>>>,
     last_used: StdMutex<std::time::Instant>,
 }
@@ -119,6 +136,7 @@ impl Session {
             .pending
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
+            .waiters
             .is_empty()
     }
 }
@@ -160,6 +178,7 @@ impl Drop for Session {
 
 /// Shared server state.
 struct State {
+    settings: regia_agent::toolsets::McpSettings,
     policy: HttpPolicy,
     project_dir: PathBuf,
     sessions: Mutex<HashMap<String, Arc<Session>>>,
@@ -417,6 +436,7 @@ pub async fn serve(project_dir: PathBuf, options: &HttpOptions) -> Result<()> {
         agent_dir.join(ADVERT_FILE).display()
     );
     let state = Arc::new(State {
+        settings: options.settings.clone(),
         policy: HttpPolicy {
             token,
             path: mcp_http::DEFAULT_PATH.into(),
@@ -479,9 +499,14 @@ impl Reply {
 
 async fn write_reply(stream: &mut TcpStream, reply: &Reply) -> std::io::Result<()> {
     let mut head = format!(
-        "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nCache-Control: no-store\r\n",
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: no-store\r\n",
         reply.status,
         mcp_http::status_text(reply.status),
+        if reply.body.starts_with("event: message\n") {
+            "text/event-stream"
+        } else {
+            "application/json"
+        },
         reply.body.len()
     );
     if let Some(session) = &reply.session {
@@ -697,17 +722,17 @@ async fn end_session(state: &State, head: &RequestHead) -> Reply {
 }
 
 /// Starts a session: an MCP server on one end of a pipe, a reader routing its answers on the other.
-fn open_session(project_dir: &Path) -> Arc<Session> {
+fn open_session(project_dir: &Path, settings: regia_agent::toolsets::McpSettings) -> Arc<Session> {
     let (client_side, server_side) = tokio::io::duplex(PIPE_BYTES);
     let (server_read, server_write) = tokio::io::split(server_side);
     let (client_read, client_write) = tokio::io::split(client_side);
     let session = Arc::new(Session {
         to_server: Mutex::new(client_write),
-        pending: StdMutex::new(HashMap::new()),
+        pending: StdMutex::new(Pending::default()),
         tasks: StdMutex::new(Vec::new()),
         last_used: StdMutex::new(std::time::Instant::now()),
     });
-    let server = super::mcp::McpServer::new(project_dir.to_path_buf());
+    let server = super::mcp::McpServer::with_settings(project_dir.to_path_buf(), settings);
     let serve = tokio::spawn(async move {
         match rmcp::serve_server(server, (server_read, server_write)).await {
             Ok(running) => {
@@ -716,8 +741,18 @@ fn open_session(project_dir: &Path) -> Arc<Session> {
             Err(e) => tracing::warn!(target: "regia_mcp", "MCP session ended at start: {e}"),
         }
     });
-    let weak = Arc::downgrade(&session);
-    let reader = tokio::spawn(async move {
+    let reader = spawn_reader(&session, client_read);
+    session
+        .tasks
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .extend([serve, reader]);
+    session
+}
+
+fn spawn_reader(session: &Arc<Session>, client_read: ReadHalf<DuplexStream>) -> JoinHandle<()> {
+    let weak = Arc::downgrade(session);
+    tokio::spawn(async move {
         let mut lines = BufReader::new(client_read).lines();
         while let Ok(Some(line)) = lines.next_line().await {
             let Ok(message) = serde_json::from_str::<Value>(&line) else {
@@ -725,7 +760,14 @@ fn open_session(project_dir: &Path) -> Arc<Session> {
             };
             let is_answer = message.get("result").is_some() || message.get("error").is_some();
             let Some(id) = message.get("id").filter(|_| is_answer).map(Value::to_string) else {
-                // A server notification or request: no stream to send it on.
+                if message["method"] == "notifications/tools/list_changed"
+                    && let Some(session) = weak.upgrade()
+                {
+                    let mut pending = session.pending.lock().unwrap_or_else(PoisonError::into_inner);
+                    for waiter in pending.waiters.values_mut() {
+                        waiter.list_changed = waiter.list_changed.saturating_add(1);
+                    }
+                }
                 continue;
             };
             let Some(session) = weak.upgrade() else { break };
@@ -733,18 +775,13 @@ fn open_session(project_dir: &Path) -> Arc<Session> {
                 .pending
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
+                .waiters
                 .remove(&id);
             if let Some(waiter) = waiter {
-                let _ = waiter.send(message);
+                let _ = waiter.tx.send((message, waiter.list_changed));
             }
         }
-    });
-    session
-        .tasks
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .extend([serve, reader]);
-    session
+    })
 }
 
 async fn send_line(session: &Session, message: &Value) -> std::io::Result<()> {
@@ -757,6 +794,16 @@ async fn send_line(session: &Session, message: &Value) -> std::io::Result<()> {
 
 /// Handles one POSTed message.
 async fn post(state: &State, head: &RequestHead, body: &[u8]) -> Reply {
+    post_with_deadline(state, head, body, tokio::time::sleep(REPLY_TIMEOUT)).await
+}
+
+/// Handles one POSTed message with a caller-supplied timeout future.
+async fn post_with_deadline<F: std::future::Future<Output = ()>>(
+    state: &State,
+    head: &RequestHead,
+    body: &[u8],
+    deadline: F,
+) -> Reply {
     let (kind, message) = match mcp_http::classify_body(body) {
         Ok(classified) => classified,
         Err(refusal) => return Reply::refusal(&refusal),
@@ -780,7 +827,7 @@ async fn post(state: &State, head: &RequestHead, body: &[u8]) -> Reply {
                     );
                 }
                 let id = regia_agent::endpoint::new_token();
-                let session = open_session(&state.project_dir);
+                let session = open_session(&state.project_dir, state.settings.clone());
                 sessions.insert(id.clone(), session.clone());
                 (session, Some(id))
             } else {
@@ -793,20 +840,23 @@ async fn post(state: &State, head: &RequestHead, body: &[u8]) -> Reply {
             let (tx, rx) = oneshot::channel();
             {
                 let mut pending = session.pending.lock().unwrap_or_else(PoisonError::into_inner);
-                if pending.contains_key(&key) {
+                if pending.waiters.contains_key(&key) {
                     return refused(
                         409,
                         "id_in_use",
                         format!("request id {key} is still being answered"),
                     );
                 }
-                pending.insert(key.clone(), tx);
+                pending
+                    .waiters
+                    .insert(key.clone(), Waiter { tx, list_changed: 0 });
             }
             if send_line(&session, &message).await.is_err() {
                 session
                     .pending
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
+                    .waiters
                     .remove(&key);
                 return refused(
                     500,
@@ -814,16 +864,28 @@ async fn post(state: &State, head: &RequestHead, body: &[u8]) -> Reply {
                     "the session's MCP server stopped: initialize again",
                 );
             }
-            let answered = tokio::time::timeout(REPLY_TIMEOUT, rx).await;
+            let answered = tokio::select! {
+                res = rx => Ok(res),
+                () = deadline => Err(()),
+            };
             // A failed initialize never hands its session id out: end the session now.
-            let opened_ok = matches!(&answered, Ok(Ok(answer)) if answer.get("error").is_none());
+            let opened_ok = matches!(&answered, Ok(Ok((answer, _))) if answer.get("error").is_none());
             if let Some(opened) = &session_id
                 && !opened_ok
             {
                 state.sessions.lock().await.remove(opened);
             }
             match answered {
-                Ok(Ok(answer)) => ok_reply(200, answer.to_string(), session_id.filter(|_| opened_ok)),
+                Ok(Ok((answer, changed))) => {
+                    let body = if changed > 0 {
+                        let mut body = "event: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"}\n\n".repeat(changed);
+                        body.push_str(&format!("event: message\ndata: {answer}\n\n"));
+                        body
+                    } else {
+                        answer.to_string()
+                    };
+                    ok_reply(200, body, session_id.filter(|_| opened_ok))
+                }
                 Ok(Err(_)) => refused(
                     500,
                     "session_broken",
@@ -834,6 +896,7 @@ async fn post(state: &State, head: &RequestHead, body: &[u8]) -> Reply {
                         .pending
                         .lock()
                         .unwrap_or_else(PoisonError::into_inner)
+                        .waiters
                         .remove(&key);
                     refused(504, "timeout", "no answer in time")
                 }
@@ -1095,7 +1158,7 @@ mod tests {
         let now = std::time::Instant::now();
         let session = Session {
             to_server: Mutex::new(write),
-            pending: StdMutex::new(HashMap::new()),
+            pending: StdMutex::new(Pending::default()),
             tasks: StdMutex::new(Vec::new()),
             last_used: StdMutex::new(now.checked_sub(idle).unwrap_or(now)),
         };
@@ -1105,7 +1168,8 @@ mod tests {
                 .pending
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .insert("1".into(), tx);
+                .waiters
+                .insert("1".into(), Waiter { tx, list_changed: 0 });
         }
         Arc::new(session)
     }
@@ -1136,5 +1200,517 @@ mod tests {
             .map(|n| (format!("b{n}"), idle_session(Duration::ZERO, true)))
             .collect();
         assert!(!make_room(&mut busy));
+    }
+
+    fn session_has_list_changed(session: &Session) -> bool {
+        session
+            .pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .waiters
+            .values()
+            .any(|waiter| waiter.list_changed > 0)
+    }
+
+    #[test]
+    fn timed_out_toolset_change_does_not_leak_sse_to_next_response() {
+        let rt = runtime();
+        rt.block_on(async {
+            let (client_side, server_side) = tokio::io::duplex(PIPE_BYTES);
+            let (server_read, mut server_write) = tokio::io::split(server_side);
+            let (client_read, client_write) = tokio::io::split(client_side);
+            let session = Arc::new(Session {
+                to_server: Mutex::new(client_write),
+                pending: StdMutex::new(Pending::default()),
+                tasks: StdMutex::new(Vec::new()),
+                last_used: StdMutex::new(std::time::Instant::now()),
+            });
+            let reader = spawn_reader(&session, client_read);
+            session
+                .tasks
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(reader);
+
+            let state = Arc::new(State {
+                settings: regia_agent::toolsets::McpSettings::default(),
+                policy: HttpPolicy {
+                    token: "0123456789abcdef".into(),
+                    path: mcp_http::DEFAULT_PATH.into(),
+                    loopback_bind: true,
+                    allowed_origins: Vec::new(),
+                    max_body: mcp_http::DEFAULT_MAX_BODY_BYTES,
+                },
+                project_dir: PathBuf::new(),
+                sessions: Mutex::new(HashMap::from([("s1".to_string(), Arc::clone(&session))])),
+                pre_auth: StdMutex::new(PreAuth::default()),
+                admitted: Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS)),
+            });
+            let raw_head = concat!(
+                "POST /mcp HTTP/1.1\r\n",
+                "Host: 127.0.0.1\r\n",
+                "Authorization: Bearer 0123456789abcdef\r\n",
+                "Content-Type: application/json\r\n",
+                "Mcp-Session-Id: s1\r\n",
+                "Content-Length: 2\r\n\r\n"
+            );
+            let head = mcp_http::parse_head(raw_head.as_bytes()).expect("head");
+            let mut server_lines = BufReader::new(server_read).lines();
+
+            // 1) A toolset change emits notifications/tools/list_changed, then times out (504).
+            let (timeout_tx, timeout_rx) = oneshot::channel::<()>();
+            let req1_body = json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "toolsets",
+                    "arguments": { "action": "enable", "names": ["rendering"] }
+                }
+            })
+            .to_string()
+            .into_bytes();
+            let req1_state = Arc::clone(&state);
+            let req1_head = head.clone();
+            let req1_task = tokio::spawn(async move {
+                post_with_deadline(&req1_state, &req1_head, &req1_body, async {
+                    let _ = timeout_rx.await;
+                })
+                .await
+            });
+            let received1 = server_lines
+                .next_line()
+                .await
+                .expect("read req1")
+                .expect("req1 line");
+            assert!(received1.contains("\"id\":1"), "{received1}");
+            server_write
+                .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"}\n")
+                .await
+                .expect("write list_changed");
+            server_write.flush().await.expect("flush list_changed");
+            while !session_has_list_changed(&session) {
+                tokio::task::yield_now().await;
+            }
+            timeout_tx.send(()).expect("trigger timeout");
+            let reply1 = req1_task.await.expect("req1 join");
+            assert_eq!(reply1.status, 504, "{}", reply1.body);
+            assert!(reply1.body.contains("\"timeout\""), "{}", reply1.body);
+
+            // 2) The next request on the same session must receive plain JSON, not SSE.
+            let req2_body = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+                .to_string()
+                .into_bytes();
+            let req2_state = Arc::clone(&state);
+            let req2_head = head.clone();
+            let req2_task = tokio::spawn(async move {
+                post_with_deadline(&req2_state, &req2_head, &req2_body, std::future::pending()).await
+            });
+            let received2 = server_lines
+                .next_line()
+                .await
+                .expect("read req2")
+                .expect("req2 line");
+            assert!(received2.contains("\"id\":2"), "{received2}");
+            server_write
+                .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[]}}\n")
+                .await
+                .expect("write req2 answer");
+            server_write.flush().await.expect("flush req2 answer");
+            let reply2 = req2_task.await.expect("req2 join");
+            assert_eq!(reply2.status, 200, "{}", reply2.body);
+            assert!(
+                !reply2.body.starts_with("event: message\n"),
+                "response after 504 must be plain JSON, not SSE: {}",
+                reply2.body
+            );
+            let parsed2: Value = serde_json::from_str(&reply2.body).expect("plain JSON body");
+            assert_eq!(parsed2["id"], 2);
+            assert_eq!(parsed2["result"]["tools"], json!([]));
+
+            // 3) A late notification + late answer arriving after a 504 must also not leak.
+            let (timeout3_tx, timeout3_rx) = oneshot::channel::<()>();
+            let req3_body = json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": { "name": "toolsets" }
+            })
+            .to_string()
+            .into_bytes();
+            let req3_state = Arc::clone(&state);
+            let req3_head = head.clone();
+            let req3_task = tokio::spawn(async move {
+                post_with_deadline(&req3_state, &req3_head, &req3_body, async {
+                    let _ = timeout3_rx.await;
+                })
+                .await
+            });
+            let _ = server_lines.next_line().await.expect("read req3").expect("req3");
+            timeout3_tx.send(()).expect("trigger timeout 3");
+            let reply3 = req3_task.await.expect("req3 join");
+            assert_eq!(reply3.status, 504, "{}", reply3.body);
+            server_write
+                .write_all(
+                    b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"}\n\
+                      {\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"content\":[]}}\n",
+                )
+                .await
+                .expect("write late req3");
+            server_write.flush().await.expect("flush late req3");
+
+            let req4_body = json!({"jsonrpc": "2.0", "id": 4, "method": "tools/list"})
+                .to_string()
+                .into_bytes();
+            let req4_state = Arc::clone(&state);
+            let req4_head = head.clone();
+            let req4_task = tokio::spawn(async move {
+                post_with_deadline(&req4_state, &req4_head, &req4_body, std::future::pending()).await
+            });
+            let _ = server_lines.next_line().await.expect("read req4").expect("req4");
+            server_write
+                .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{\"tools\":[]}}\n")
+                .await
+                .expect("write req4 answer");
+            server_write.flush().await.expect("flush req4 answer");
+            let reply4 = req4_task.await.expect("req4 join");
+            assert_eq!(reply4.status, 200, "{}", reply4.body);
+            assert!(
+                !reply4.body.starts_with("event: message\n"),
+                "response after late notification from timed-out call must be plain JSON: {}",
+                reply4.body
+            );
+            let parsed4: Value = serde_json::from_str(&reply4.body).expect("plain JSON body");
+            assert_eq!(parsed4["id"], 4);
+
+            // 4) Normal (non-timed-out) toolset change still answers SSE.
+            let req5_body = json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": { "name": "toolsets" }
+            })
+            .to_string()
+            .into_bytes();
+            let req5_state = Arc::clone(&state);
+            let req5_head = head.clone();
+            let req5_task = tokio::spawn(async move {
+                post_with_deadline(&req5_state, &req5_head, &req5_body, std::future::pending()).await
+            });
+            let _ = server_lines.next_line().await.expect("read req5").expect("req5");
+            server_write
+                .write_all(
+                    b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"}\n\
+                      {\"jsonrpc\":\"2.0\",\"id\":5,\"result\":{\"content\":[]}}\n",
+                )
+                .await
+                .expect("write req5");
+            server_write.flush().await.expect("flush req5");
+            let reply5 = req5_task.await.expect("req5 join");
+            assert_eq!(reply5.status, 200, "{}", reply5.body);
+            assert!(
+                reply5.body.starts_with("event: message\n"),
+                "normal toolset change still uses SSE: {}",
+                reply5.body
+            );
+            assert!(reply5.body.contains("notifications/tools/list_changed"));
+            assert!(reply5.body.contains("\"id\":5"));
+        });
+    }
+
+    #[test]
+    fn overlapping_sibling_timeout_and_late_answer_do_not_drop_enable_sse() {
+        let rt = runtime();
+        rt.block_on(async {
+            let (client_side, server_side) = tokio::io::duplex(PIPE_BYTES);
+            let (server_read, mut server_write) = tokio::io::split(server_side);
+            let (client_read, client_write) = tokio::io::split(client_side);
+            let session = Arc::new(Session {
+                to_server: Mutex::new(client_write),
+                pending: StdMutex::new(Pending::default()),
+                tasks: StdMutex::new(Vec::new()),
+                last_used: StdMutex::new(std::time::Instant::now()),
+            });
+            let reader = spawn_reader(&session, client_read);
+            session
+                .tasks
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(reader);
+
+            let state = Arc::new(State {
+                settings: regia_agent::toolsets::McpSettings::default(),
+                policy: HttpPolicy {
+                    token: "0123456789abcdef".into(),
+                    path: mcp_http::DEFAULT_PATH.into(),
+                    loopback_bind: true,
+                    allowed_origins: Vec::new(),
+                    max_body: mcp_http::DEFAULT_MAX_BODY_BYTES,
+                },
+                project_dir: PathBuf::new(),
+                sessions: Mutex::new(HashMap::from([("s1".to_string(), Arc::clone(&session))])),
+                pre_auth: StdMutex::new(PreAuth::default()),
+                admitted: Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS)),
+            });
+            let raw_head = concat!(
+                "POST /mcp HTTP/1.1\r\n",
+                "Host: 127.0.0.1\r\n",
+                "Authorization: Bearer 0123456789abcdef\r\n",
+                "Content-Type: application/json\r\n",
+                "Mcp-Session-Id: s1\r\n",
+                "Content-Length: 2\r\n\r\n"
+            );
+            let head = mcp_http::parse_head(raw_head.as_bytes()).expect("head");
+            let mut server_lines = BufReader::new(server_read).lines();
+
+            // 1) Start an enable call, then start an overlapping sibling POST before the enable
+            //    returns. Emit notifications/tools/list_changed while both are in flight, time the
+            //    sibling out (504), deliver its late answer, and then answer the enable call.
+            let req1_body = json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "toolsets",
+                    "arguments": { "action": "enable", "names": ["rendering"] }
+                }
+            })
+            .to_string()
+            .into_bytes();
+            let req1_state = Arc::clone(&state);
+            let req1_head = head.clone();
+            let req1_task = tokio::spawn(async move {
+                post_with_deadline(&req1_state, &req1_head, &req1_body, std::future::pending()).await
+            });
+            let received1 = server_lines
+                .next_line()
+                .await
+                .expect("read req1")
+                .expect("req1 line");
+            assert!(received1.contains("\"id\":1"), "{received1}");
+
+            let (timeout2_tx, timeout2_rx) = oneshot::channel::<()>();
+            let req2_body = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+                .to_string()
+                .into_bytes();
+            let req2_state = Arc::clone(&state);
+            let req2_head = head.clone();
+            let req2_task = tokio::spawn(async move {
+                post_with_deadline(&req2_state, &req2_head, &req2_body, async {
+                    let _ = timeout2_rx.await;
+                })
+                .await
+            });
+            let received2 = server_lines
+                .next_line()
+                .await
+                .expect("read req2")
+                .expect("req2 line");
+            assert!(received2.contains("\"id\":2"), "{received2}");
+
+            server_write
+                .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"}\n")
+                .await
+                .expect("write list_changed");
+            server_write.flush().await.expect("flush list_changed");
+            while !session_has_list_changed(&session) {
+                tokio::task::yield_now().await;
+            }
+
+            timeout2_tx.send(()).expect("trigger sibling timeout");
+            let reply2 = req2_task.await.expect("req2 join");
+            assert_eq!(reply2.status, 504, "{}", reply2.body);
+            assert!(reply2.body.contains("\"timeout\""), "{}", reply2.body);
+
+            // Late answer for timed-out sibling 2 arrives before enable 1's answer.
+            server_write
+                .write_all(
+                    b"{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[]}}\n\
+                      {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[]}}\n",
+                )
+                .await
+                .expect("write late req2 and req1");
+            server_write.flush().await.expect("flush late req2 and req1");
+
+            let reply1 = req1_task.await.expect("req1 join");
+            assert_eq!(reply1.status, 200, "{}", reply1.body);
+            assert!(
+                reply1.body.starts_with("event: message\n"),
+                "enable response must remain SSE after sibling 504 and late answer: {}",
+                reply1.body
+            );
+            assert!(reply1.body.contains("notifications/tools/list_changed"));
+            assert!(reply1.body.contains("\"id\":1"));
+
+            // 2) A later tools/list on the same session must be plain JSON, not SSE.
+            let req3_body = json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list"})
+                .to_string()
+                .into_bytes();
+            let req3_state = Arc::clone(&state);
+            let req3_head = head.clone();
+            let req3_task = tokio::spawn(async move {
+                post_with_deadline(&req3_state, &req3_head, &req3_body, std::future::pending()).await
+            });
+            let received3 = server_lines
+                .next_line()
+                .await
+                .expect("read req3")
+                .expect("req3 line");
+            assert!(received3.contains("\"id\":3"), "{received3}");
+            server_write
+                .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"tools\":[]}}\n")
+                .await
+                .expect("write req3");
+            server_write.flush().await.expect("flush req3");
+            let reply3 = req3_task.await.expect("req3 join");
+            assert_eq!(reply3.status, 200, "{}", reply3.body);
+            assert!(
+                !reply3.body.starts_with("event: message\n"),
+                "later tools/list must be plain JSON: {}",
+                reply3.body
+            );
+            let parsed3: Value = serde_json::from_str(&reply3.body).expect("plain JSON body");
+            assert_eq!(parsed3["id"], 3);
+            assert_eq!(parsed3["result"]["tools"], json!([]));
+
+            // 3) An overlapping fast sibling completing before enable must not steal enable's SSE.
+            let req4_body = json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "toolsets",
+                    "arguments": { "action": "enable", "names": ["audio"] }
+                }
+            })
+            .to_string()
+            .into_bytes();
+            let req4_state = Arc::clone(&state);
+            let req4_head = head.clone();
+            let req4_task = tokio::spawn(async move {
+                post_with_deadline(&req4_state, &req4_head, &req4_body, std::future::pending()).await
+            });
+            let _ = server_lines.next_line().await.expect("read req4").expect("req4");
+
+            let req5_body = json!({"jsonrpc": "2.0", "id": 5, "method": "tools/list"})
+                .to_string()
+                .into_bytes();
+            let req5_state = Arc::clone(&state);
+            let req5_head = head.clone();
+            let req5_task = tokio::spawn(async move {
+                post_with_deadline(&req5_state, &req5_head, &req5_body, std::future::pending()).await
+            });
+            let _ = server_lines.next_line().await.expect("read req5").expect("req5");
+
+            server_write
+                .write_all(
+                    b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"}\n\
+                      {\"jsonrpc\":\"2.0\",\"id\":5,\"result\":{\"tools\":[]}}\n\
+                      {\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{\"content\":[]}}\n",
+                )
+                .await
+                .expect("write list_changed, req5, req4");
+            server_write.flush().await.expect("flush req5 and req4");
+
+            let reply5 = req5_task.await.expect("req5 join");
+            assert_eq!(reply5.status, 200, "{}", reply5.body);
+            assert!(
+                reply5.body.starts_with("event: message\n"),
+                "in-flight sibling saw list_changed: {}",
+                reply5.body
+            );
+            assert!(reply5.body.contains("\"id\":5"));
+
+            let reply4 = req4_task.await.expect("req4 join");
+            assert_eq!(reply4.status, 200, "{}", reply4.body);
+            assert!(
+                reply4.body.starts_with("event: message\n"),
+                "enable response must still receive SSE when sibling answered first: {}",
+                reply4.body
+            );
+            assert!(reply4.body.contains("notifications/tools/list_changed"));
+            assert!(reply4.body.contains("\"id\":4"));
+
+            // 4) A late response for an already-timed-out sibling arriving after a fresh
+            //    notifications/tools/list_changed must not clear the live enable's count.
+            let req6_body = json!({
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "tools/call",
+                "params": {
+                    "name": "toolsets",
+                    "arguments": { "action": "enable", "names": ["debug"] }
+                }
+            })
+            .to_string()
+            .into_bytes();
+            let req6_state = Arc::clone(&state);
+            let req6_head = head.clone();
+            let req6_task = tokio::spawn(async move {
+                post_with_deadline(&req6_state, &req6_head, &req6_body, std::future::pending()).await
+            });
+            let _ = server_lines.next_line().await.expect("read req6").expect("req6");
+
+            let (timeout7_tx, timeout7_rx) = oneshot::channel::<()>();
+            let req7_body = json!({"jsonrpc": "2.0", "id": 7, "method": "ping"})
+                .to_string()
+                .into_bytes();
+            let req7_state = Arc::clone(&state);
+            let req7_head = head.clone();
+            let req7_task = tokio::spawn(async move {
+                post_with_deadline(&req7_state, &req7_head, &req7_body, async {
+                    let _ = timeout7_rx.await;
+                })
+                .await
+            });
+            let _ = server_lines.next_line().await.expect("read req7").expect("req7");
+            timeout7_tx.send(()).expect("trigger timeout 7");
+            let reply7 = req7_task.await.expect("req7 join");
+            assert_eq!(reply7.status, 504, "{}", reply7.body);
+
+            server_write
+                .write_all(
+                    b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"}\n\
+                      {\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{}}\n\
+                      {\"jsonrpc\":\"2.0\",\"id\":6,\"result\":{\"content\":[]}}\n",
+                )
+                .await
+                .expect("write list_changed, late req7, req6");
+            server_write.flush().await.expect("flush late req7 and req6");
+
+            let reply6 = req6_task.await.expect("req6 join");
+            assert_eq!(reply6.status, 200, "{}", reply6.body);
+            assert!(
+                reply6.body.starts_with("event: message\n"),
+                "late answer for timed-out id must not clear live waiter's SSE: {}",
+                reply6.body
+            );
+            assert!(reply6.body.contains("notifications/tools/list_changed"));
+            assert!(reply6.body.contains("\"id\":6"));
+
+            let req8_body = json!({"jsonrpc": "2.0", "id": 8, "method": "tools/list"})
+                .to_string()
+                .into_bytes();
+            let req8_state = Arc::clone(&state);
+            let req8_head = head.clone();
+            let req8_task = tokio::spawn(async move {
+                post_with_deadline(&req8_state, &req8_head, &req8_body, std::future::pending()).await
+            });
+            let _ = server_lines.next_line().await.expect("read req8").expect("req8");
+            server_write
+                .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":8,\"result\":{\"tools\":[]}}\n")
+                .await
+                .expect("write req8");
+            server_write.flush().await.expect("flush req8");
+            let reply8 = req8_task.await.expect("req8 join");
+            assert_eq!(reply8.status, 200, "{}", reply8.body);
+            assert!(
+                !reply8.body.starts_with("event: message\n"),
+                "subsequent tools/list must be plain JSON: {}",
+                reply8.body
+            );
+            let parsed8: Value = serde_json::from_str(&reply8.body).expect("plain JSON body");
+            assert_eq!(parsed8["id"], 8);
+        });
     }
 }

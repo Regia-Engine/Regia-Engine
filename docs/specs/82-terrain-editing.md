@@ -229,8 +229,11 @@ paths like any other agent file write.
 
 ## 12. Out of scope
 
-- Foliage (scatter mesh) sway and the dynamic-caster shadow class (v0.4.0, N18).
-- A wind field that varies in space (volumes, turbulence textures); weather.
+Each row below is parked under O-SPECOUT (ADR-10625) unless it names a lane or says it is built:
+
+- ~~Foliage (scatter mesh) sway and the dynamic-caster shadow class (v0.4.0, N18)~~: built, spec 88 (ADR-2028).
+- A wind field that varies in space: built since (spec 141, ADR-11450); wind volumes stay parked (O-SPECOUT,
+  ADR-10625). Weather is built since, spec 99 (ADR-1847).
 - Hole painting as a raster brush (holes are shapes, ADR-1595).
 - A level that names its terrain, so the stock editor can open one without a host. It needs a field in the frozen
   `.level.ron` and a loader; until then `TerrainCookTarget` and the holes and weights files stay the host's to wire.
@@ -381,3 +384,45 @@ Undoing a prior layer operation preserves later unlayered base edits. Named-laye
 and their undo update the composed-height bookkeeping so they are not counted as base edits.
 A Set layer can cover the base while enabled. ADR-8381 accepts the weight rule and the persisted
 procgen target that ADR-8202 deferred, as one v1 → v2 sidecar bump.
+
+### Material publication and viewport weight strokes (ADR-11252, P-236)
+
+Authored edit-layer weight samples publish their existing normalized fold to `TerrainPaint`,
+quantized to eight-bit channels. The previous and current sparse sample keys participate when
+restoring undo snapshots, deleting or flattening layers, so removed deltas return to the base
+mix. Samples outside those keys are unchanged. Material changes mark the existing paint dirty
+rectangle and unsaved flag; the editor writes the flattened result in terrain-weights v1 beside
+the terrain-editlayers v2 sidecar. Neither frozen shape changes.
+
+The viewport weight brush still samples and previews through its existing brush thread. On
+completion, its channel displacement becomes a signed delta in the active edit layer, divided
+by that layer's opacity. The authored before/after channel vectors travel with the stroke's undo
+record. Restore the authored values and republish the fold after undo or redo. Height and weight
+strokes share the active layer's hidden, transparent, locked and procgen-ownership refusals.
+
+Before first authoring a world-backed material sample, capture its existing visible
+procedural/painted mix in the existing v2 base-weight data. Runtime capture bookkeeping follows
+older undo snapshots, and material stroke records retain that base for redo across creation.
+This preserves the original appearance under hide and undo without capturing the whole grid.
+The missing-base channel-0 rule remains unchanged for uncaptured pure stacks and older files.
+
+The viewport and `terrain.stroke` use `prepare_weight_stroke` for a material stroke's active
+layer validation and painted-map initialization/extension. This supports fresh edit-layer
+terrains without requiring a weights file. Terrains without edit layers retain their existing
+low-level painted-map requirements. No agent method, parameter or error code is added.
+
+The Layers panel's **Paint weight** action activates the material brush with its current
+channel and selects that terrain. It does not author a sample or create an undo step until
+the user strokes the viewport. The action is disabled when the active edit layer refuses
+painting; the coordinate-based agent weight operation remains an explicit point edit.
+
+Normal-draw bridge (ADR-11347): the editor uploads TerrainPaint when constructing its
+shared GPU draw, includes painted-map changes and edit generations in the draw revision,
+and retains authored maps in independent capture snapshots. Both band-color and photoreal
+shading blend normalized procedural weights with authored coverage before material
+shading, including outside a painted channel's procedural band. The existing cooked
+splat-pack API keeps its band-multiplier semantics. A blank authored sample leaves the
+procedural appearance intact. Samples align with heightfield endpoints; no content or
+binding layout changes. The process regression covers material visibility, zero opacity,
+restored opacity and saved-weight reload with the sculpt tool inactive. Final acceptance
+results are recorded in progress and the work report.

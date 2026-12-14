@@ -364,7 +364,7 @@ fn multi_selection_linked_vectors_scale_each_entity_in_one_undo_step() {
     let tree = open(&ctx, world, "Transform", "scale");
     // Every vector field has a toggle (translation too): take the one on the scale row.
     let row = find(&tree, "scale").unwrap_or_else(|| panic!("{:?}", texts(&tree)));
-    let toggle = find_all(&tree, "Link components (scale together)")
+    let toggle = find_all(&tree, "Link scale components (scale together)")
         .into_iter()
         .min_by(|a, b| (a.y - row.y).abs().total_cmp(&(b.y - row.y).abs()))
         .unwrap_or_else(|| panic!("{:?}", texts(&tree)));

@@ -1141,3 +1141,271 @@ fn a_macos_app_bundle_is_audited_with_bundle_relative_paths() -> anyhow::Result<
     assert_eq!(receipt.hygiene.allowed_findings, 1);
     Ok(())
 }
+
+// ---------------------------------------------------------------------------------------------
+// KI-TL-020 (v0.6.0 known issue, ADR-8348, ADR-11421).
+// ---------------------------------------------------------------------------------------------
+
+/// A gzip member whose optional RFC 1952 header fields carry `name`, `comment` and `extra`.
+fn gzip_with_header(
+    data: &[u8],
+    name: Option<&[u8]>,
+    comment: Option<&[u8]>,
+    extra: Option<&[u8]>,
+) -> Vec<u8> {
+    let mut builder = flate2::GzBuilder::new();
+    if let Some(name) = name {
+        builder = builder.filename(name);
+    }
+    if let Some(comment) = comment {
+        builder = builder.comment(comment);
+    }
+    if let Some(extra) = extra {
+        builder = builder.extra(extra);
+    }
+    let mut encoder = builder.write(Vec::new(), flate2::Compression::default());
+    encoder.write_all(data).expect("in-memory gzip");
+    encoder.finish().expect("in-memory gzip")
+}
+
+/// The gzip container's header fields (FNAME, FCOMMENT, FEXTRA) are scanned as content of the
+/// `tar.gz` and plain `.gz` artifact, in every member, at their offset in the artifact.
+#[test]
+fn ki_tl_020_gzip_header_fields_are_scanned() -> anyhow::Result<()> {
+    let out = Dir::new("final-artifact-gzip-header")?;
+    let payload = tar(&[("Game/", b""), ("Game/game", b"binary")]);
+    // Clean header fields pass.
+    let clean = out.write(
+        "clean.tar.gz",
+        &gzip_with_header(&payload, Some(b"game.tar"), Some(b"release build"), Some(b"xx")),
+    )?;
+    check_artifact(&clean, &policy(), &options())?;
+
+    let fields: [(&str, Vec<u8>, usize); 3] = [
+        (
+            "fname",
+            gzip_with_header(&payload, Some(FORBIDDEN.as_bytes()), None, None),
+            10,
+        ),
+        (
+            "fcomment",
+            gzip_with_header(&payload, Some(b"game.tar"), Some(FORBIDDEN.as_bytes()), None),
+            10 + "game.tar".len() + 1,
+        ),
+        (
+            "fextra",
+            gzip_with_header(&payload, None, None, Some(FORBIDDEN.as_bytes())),
+            12,
+        ),
+    ];
+    for (label, bytes, offset) in fields {
+        let artifact = out.write(&format!("{label}.tar.gz"), &bytes)?;
+        let error = check_artifact(&artifact, &policy(), &options()).expect_err(label);
+        assert_eq!(error.code, "package_hygiene_failed", "{label}");
+        let report = error.report.as_ref().expect("report");
+        assert_eq!(report.findings.len(), 1, "{label}: {:?}", report.findings);
+        assert_eq!(report.findings[0].rule, "forbidden_string_1", "{label}");
+        assert_eq!(report.findings[0].path, format!("{label}.tar.gz"), "{label}");
+        assert_eq!(report.findings[0].offset, offset, "{label}");
+    }
+
+    // A second member's header is scanned too, at its offset in the artifact.
+    let (first, second) = payload.split_at(1024);
+    let member_one = gzip(first);
+    let member_two = gzip_with_header(second, Some(FORBIDDEN.as_bytes()), None, None);
+    let artifact = out.write("members.tar.gz", &[member_one.clone(), member_two].concat())?;
+    let error = check_artifact(&artifact, &policy(), &options()).expect_err("second member");
+    let report = error.report.as_ref().expect("report");
+    assert_eq!(report.findings.len(), 1, "{:?}", report.findings);
+    assert_eq!(report.findings[0].path, "members.tar.gz");
+    assert_eq!(report.findings[0].offset, member_one.len() + 10);
+
+    // A plain (non-tar) `.gz` artifact: the header is scanned as well as the decoded payload.
+    let plain = out.write(
+        "notes.gz",
+        &gzip_with_header(b"plain notes", Some(FORBIDDEN.as_bytes()), None, None),
+    )?;
+    let error = check_artifact(&plain, &policy(), &options()).expect_err("plain gz");
+    let report = error.report.as_ref().expect("report");
+    assert_eq!(report.findings[0].path, "notes.gz");
+    Ok(())
+}
+
+/// The AppImage payload (squashfs) is not inspected; a strict project therefore cannot ship an
+/// AppImage: the final audit refuses it as uninspected and writes no receipt.
+#[test]
+fn ki_tl_020_strict_project_refuses_an_appimage() -> anyhow::Result<()> {
+    let out = Dir::new("final-artifact-appimage-strict")?;
+    let mut appimage = b"\x7fELF\x02\x01\x01\0AI\x02".to_vec();
+    appimage.resize(600, 0);
+    let image = out.write("game-x86_64.AppImage", &appimage)?;
+    let strict = Policy {
+        strict_containers: true,
+        ..policy()
+    };
+    let error = check_artifact(&image, &strict, &options()).expect_err("strict refuses AppImage");
+    assert_eq!(error.code, "package_hygiene_uninspected");
+    assert_eq!(error.location, "game-x86_64.AppImage");
+    assert!(
+        !receipt_path(&image).exists(),
+        "no receipt for a refused AppImage"
+    );
+    Ok(())
+}
+
+/// A nested `tar.gz` (not only a `.fpak`) larger than the memory budget is spooled beside the
+/// artifact, opened from the spool and scanned, and the spool is removed.
+#[test]
+fn ki_tl_020_nested_tar_gz_over_the_memory_budget_is_spooled_and_scanned() -> anyhow::Result<()> {
+    let out = Dir::new("final-artifact-nested-targz-spool")?;
+    let tight = Policy {
+        scan_secrets: false,
+        max_memory_bytes: 48 << 10,
+        scan_window_bytes: 4 << 10,
+        ..policy()
+    };
+    // Incompressible filler so the nested tarball stays larger than the budget once stored.
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    let filler: Vec<u8> = (0..(96 << 10))
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 32) as u8 | 0x80
+        })
+        .collect();
+    let inner = gzip(&tar(&[
+        ("data/filler.bin", &filler),
+        ("data/late.txt", FORBIDDEN.as_bytes()),
+    ]));
+    assert!(inner.len() as u64 > tight.max_memory_bytes);
+    let mut stored = entry("bundle/server.tar.gz", &inner);
+    stored.deflate = false;
+    let artifact = out.write("outer.zip", &zip(&[stored]))?;
+    let error = check_artifact(&artifact, &tight, &options()).expect_err("found in the spooled tar.gz");
+    assert_eq!(error.code, "package_hygiene_failed");
+    let report = error.report.as_ref().expect("report");
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|f| f.path == "outer.zip::bundle/server.tar.gz::data/late.txt"),
+        "{:?}",
+        report.findings
+    );
+    let spools = out
+        .listing()
+        .iter()
+        .filter(|p| p.to_string_lossy().contains(".regia-hygiene-spool"))
+        .count();
+    assert_eq!(spools, 0, "spool removed");
+    // The spool goes beside the artifact: an unwritable spool directory fails closed.
+    let missing = ArtifactOptions {
+        spool_dir: Some(out.0.join("missing-dir")),
+        ..ArtifactOptions::default()
+    };
+    let error = check_artifact(&artifact, &tight, &missing).expect_err("no spool");
+    assert_eq!(
+        (error.code, reason(&error).as_str()),
+        ("package_hygiene_limit", "nested_limit")
+    );
+    Ok(())
+}
+
+/// Sealed `.fpak` containers (ADR-13703) inside directories, tar.gz archives, ZIP archives, and
+/// as standalone artifacts are decrypted and audited when `ArtifactOptions::content_key` is
+/// supplied, reject forbidden strings hidden inside them, fail closed on wrong/tampered keys, and
+/// are recorded as uninspected (`encrypted`) when audited without a key.
+#[test]
+fn sealed_fpak_is_audited_with_key_and_marked_uninspected_without_key() -> anyhow::Result<()> {
+    use regia_asset::pak_seal::{ContentKey, seal};
+
+    let key = ContentKey::from_bytes([0x33; 32]);
+    let wrong_key = ContentKey::from_bytes([0x44; 32]);
+    let clean_sealed = seal(&fpak(b"clean sealed asset payload")?, &key)?;
+    let dirty_sealed = seal(&fpak(format!("leaked {FORBIDDEN}").as_bytes())?, &key)?;
+    let mut tampered_sealed = clean_sealed.clone();
+    let last = tampered_sealed.len() - 1;
+    tampered_sealed[last] ^= 0x01;
+
+    let out = Dir::new("final-artifact-sealed-fpak")?;
+    let dir_clean = out.0.join("dir-clean");
+    out.write("dir-clean/content/base.fpak", &clean_sealed)?;
+    let dir_dirty = out.0.join("dir-dirty");
+    out.write("dir-dirty/content/base.fpak", &dirty_sealed)?;
+    let zip_clean = out.write(
+        "clean.zip",
+        &zip(&[entry("game/content/base.fpak", &clean_sealed)]),
+    )?;
+    let zip_dirty = out.write(
+        "dirty.zip",
+        &zip(&[entry("game/content/base.fpak", &dirty_sealed)]),
+    )?;
+    let tar_clean = out.write(
+        "clean.tar.gz",
+        &gzip(&tar(&[("game/content/base.fpak", &clean_sealed)])),
+    )?;
+    let tar_dirty = out.write(
+        "dirty.tar.gz",
+        &gzip(&tar(&[("game/content/base.fpak", &dirty_sealed)])),
+    )?;
+    let pak_clean = out.write("standalone-clean.fpak", &clean_sealed)?;
+    let pak_tampered = out.write("standalone-tampered.fpak", &tampered_sealed)?;
+
+    let with_key = ArtifactOptions {
+        content_key: Some(key.clone()),
+        ..ArtifactOptions::default()
+    };
+    let with_wrong_key = ArtifactOptions {
+        content_key: Some(wrong_key),
+        ..ArtifactOptions::default()
+    };
+    let strict = Policy {
+        strict_containers: true,
+        ..policy()
+    };
+
+    for clean in [&dir_clean, &zip_clean, &tar_clean, &pak_clean] {
+        let receipt = check_artifact(clean, &strict, &with_key)?;
+        assert!(receipt.coverage.complete, "{}", clean.display());
+        assert!(receipt.coverage.uninspected.is_empty(), "{}", clean.display());
+        assert_eq!(receipt.hygiene.pak_entries_scanned, 1, "{}", clean.display());
+        assert!(
+            receipt.coverage.containers.iter().any(|c| c.kind == "fpak"),
+            "{}",
+            clean.display()
+        );
+
+        // Without a key: non-strict lists uninspected (`fpak`, `encrypted`); strict refuses.
+        let without = check_artifact(clean, &policy(), &options())?;
+        assert!(!without.coverage.complete, "{}", clean.display());
+        assert_eq!(without.hygiene.pak_entries_scanned, 0, "{}", clean.display());
+        assert!(
+            without
+                .coverage
+                .uninspected
+                .iter()
+                .any(|u| u.kind == "fpak" && u.reason == "encrypted"),
+            "{:?}",
+            without.coverage.uninspected
+        );
+        let strict_err = check_artifact(clean, &strict, &options()).expect_err("strict refuses sealed pak");
+        assert_eq!(strict_err.code, "package_hygiene_uninspected");
+
+        // Wrong key fails closed.
+        let wrong_err =
+            check_artifact(clean, &policy(), &with_wrong_key).expect_err("wrong key must fail closed");
+        assert_eq!(wrong_err.code, "package_hygiene_pak");
+    }
+
+    for dirty in [&dir_dirty, &zip_dirty, &tar_dirty] {
+        let err = check_artifact(dirty, &policy(), &with_key)
+            .expect_err("forbidden string inside sealed pak must be rejected");
+        assert_eq!(err.code, "package_hygiene_failed", "{}", dirty.display());
+    }
+
+    let tampered_err =
+        check_artifact(&pak_tampered, &policy(), &with_key).expect_err("tampered sealed pak must fail");
+    assert_eq!(tampered_err.code, "package_hygiene_pak");
+    Ok(())
+}

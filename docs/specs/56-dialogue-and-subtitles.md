@@ -47,8 +47,7 @@ accessibility tree (`A11yRole::Status`, `Politeness`) of `regia_ui`, the sound-c
 
 Everything below is **new** unless marked baseline.
 
-Not in scope: speech recognition or synthesis, lip-sync, a visual conversation-graph editor (§ 11), a quest
-or game-state system, PO exchange (spec 36), and the translation-management service itself.
+Not in scope: speech recognition or synthesis, lip-sync (§ 11), a quest or game-state system, PO exchange (spec 36), and the translation-management service itself.
 Streams embedded in video containers are a video spec concern; this spec only defines the shared message
 (§ 3.1) a video player can send.
 
@@ -543,7 +542,7 @@ Each item is a numbered test or check; items marked [GPU] need a window and a de
   warns when a locale in `locales` has no font covering its script. Touch: captions are non-interactive
   (they never take input focus). TalkBack announcement of each new caption uses the live-region path with
   polite politeness; check on device.
-- **macOS** (testing only): same as Linux; nothing macOS-specific.
+- **macOS** (a shipping platform, ADR-8821; `crates/regia_platform/src/platform/macos.rs`): same as Linux; nothing macOS-specific.
 - **Dependencies**: none new in runtime crates. Shaping and bidi use `cosmic-text`; grapheme counting uses
   `unicode-segmentation` (both baseline in `docs/03`). UAX #14 break opportunities: if `cosmic-text` does not
   expose them for the needed cases, proposed `unicode-linebreak` 0.1 (MIT) in `regia_ui`; needs a `docs/03`
@@ -562,12 +561,13 @@ Each item is a numbered test or check; items marked [GPU] need a window and a de
 
 ## 11. Out of scope / follow-ups
 
-Visual conversation-graph editor; lip-sync and facial animation hooks; player-facing dialogue UI widgets
+Lip-sync and facial animation hooks; player-facing dialogue UI widgets
 (choice wheel); gender/number voice variants (the engine picks one clip per line and locale; variants need
 content-side separate lines); video-embedded subtitle streams (message hook defined, decoder elsewhere);
 live translation; per-speaker spatial placement of captions; karaoke-style word highlighting (WebVTT/TTML
 import and export is built: `regia loc cues export|import`, ADR-3359); condition source backed by
-spec 51 choosers (optional, § 3.2).
+spec 51 choosers (optional, § 3.2). The visual conversation-graph editor this list first named is built: § 13
+(ADR-3298).
 
 ## 12. Provenance and open questions
 

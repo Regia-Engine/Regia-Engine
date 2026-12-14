@@ -444,6 +444,7 @@ fn handle(
     caller: Option<&crate::scope::ToolScope>,
     hosted_guard: Option<&HostedGuard<'_>>,
 ) -> Outcome {
+    world.insert_resource(crate::safety::CreatedUndoEntry::default());
     let outcome = handle_inner(world, request, id, reply.clone(), caller, hosted_guard);
     crate::server::take_connection(&reply);
     outcome
@@ -553,10 +554,24 @@ fn handle_inner(
     if let Some(observer) = world.get_resource::<crate::safety::AuditObserver>().copied() {
         (observer.begin)(world);
     }
+    let undo_source = world.get_resource::<crate::safety::AuditUndoSource>().copied();
+    let before_undo = undo_source.and_then(|source| (source.current)(world));
     let outcome = match guard {
         Ok(()) => route(world, &request.method, &request.params, id, reply),
         Err(error) => Outcome::Done(Err(error)),
     };
+    let after_undo = undo_source.and_then(|source| (source.current)(world));
+    let created = if method.permission == Permission::EditScene
+        && after_undo > before_undo
+        && !matches!(
+            request.method.as_str(),
+            "editor.undo" | "editor.redo" | "editor.undo_to" | "editor.history_jump"
+        ) {
+        after_undo
+    } else {
+        None
+    };
+    world.insert_resource(crate::safety::CreatedUndoEntry(created));
     world.remove_resource::<crate::server::ConnectionLease>();
 
     // Provenance: successful authored edits (scene content and settings) are stamped into the
@@ -649,6 +664,9 @@ fn route(world: &mut World, method: &str, params: &Value, id: Value, reply: Send
             "connect to a running editor; see book/agents/viewport-tools.md",
         ))),
         // Discovery (§ 3.1).
+        // One arm per method: xtask agent-coverage reads `route` arm literals followed by `=>`.
+        "agent.toolsets" => Outcome::Done(crate::toolsets::call(world, method, params)),
+        "agent.find_methods" => Outcome::Done(crate::toolsets::call(world, method, params)),
         "agent.hello" => Outcome::Done(Ok(hello(world))),
         "agent.guide" => Outcome::Done(crate::discovery::guide(params)),
         "agent.schema" => Outcome::Done(
@@ -851,6 +869,7 @@ fn route(world: &mut World, method: &str, params: &Value, id: Value, reply: Send
         "logs.send" => Outcome::Done(crate::log_sharing::send(params)),
         "events.list" => Outcome::Done(Ok(crate::events::list())),
         "events.read" => Outcome::Done(crate::events::read(world, params)),
+        "diagnostics.lifeline" => Outcome::Done(crate::crash::lifeline(world)),
         "diagnostics.crash_reports" => Outcome::Done(crate::crash::crash_reports(params)),
         "diagnostics.report_sources" => Outcome::Done(crate::report_sources::report_sources(world, params)),
         "diagnostics.alloc_failures" => Outcome::Done(crate::platform_robustness::alloc_failures(params)),
@@ -1017,6 +1036,8 @@ fn route(world: &mut World, method: &str, params: &Value, id: Value, reply: Send
         "ui.set_live_style" => Outcome::Done(crate::ui_inspect::set_live_style(world, params)),
         "ui.pick_at" => Outcome::Done(crate::ui_inspect::pick_at(world, params)),
         "ui.highlight" => Outcome::Done(crate::ui_inspect::highlight(world, params)),
+        "ui.last_click" => Outcome::Done(crate::ui_inspect::last_click(world, params)),
+        "ui.layout_invalidations" => Outcome::Done(crate::ui_inspect::layout_invalidations(world, params)),
         // The accessibility tree and screen-reader speech (book/agents/ui-a11y.md).
         "ui.a11y_tree" => Outcome::Done(crate::ui_a11y::a11y_tree(world, params)),
         "ui.a11y_announce" => Outcome::Done(crate::ui_a11y::a11y_announce(world, params)),
@@ -1153,6 +1174,7 @@ fn route(world: &mut World, method: &str, params: &Value, id: Value, reply: Send
         "render.emissive_lights" => Outcome::Done(crate::look::render_emissive_lights(world)),
         // Hardware ray tracing state (book/agents/hwrt.md, ADR-515).
         "render.hwrt" => Outcome::Done(crate::hwrt::render_hwrt(world, params)),
+        "render.headless_draw" => Outcome::Done(crate::headless_draw::headless_draw(world, params)),
         "render.blue_noise" => Outcome::Done(crate::blue_noise::render_blue_noise(world, params)),
         "render.set_blue_noise" => Outcome::Done(crate::blue_noise::set_blue_noise(world, params)),
         "render.set_sun_shadow_trace" => Outcome::Done(crate::hwrt::set_sun_shadow_trace(world, params)),
@@ -1210,11 +1232,18 @@ fn route(world: &mut World, method: &str, params: &Value, id: Value, reply: Send
         "anim.bind_pose_get" => Outcome::Done(crate::anim::bind_pose_get(world, params)),
         "anim.bind_pose_set" => Outcome::Done(crate::anim::bind_pose_set(world, params)),
         "anim.clip_report" => Outcome::Done(crate::anim::clip_report(world, params)),
+        "anim.trail" => Outcome::Done(crate::anim_trail::trail(world, params)),
+        "anim.dynamics_list" => Outcome::Done(crate::anim_dynamics::list(world, params)),
+        "anim.dynamics_set_enabled" => Outcome::Done(crate::anim_dynamics::set_enabled(world, params)),
+        "anim.dynamics_bake" => Outcome::Done(crate::anim_dynamics::bake(world, params)),
         "anim.motion_match" => Outcome::Done(crate::motion_matching::get(world, params)),
         "anim.motion_match_set" => Outcome::Done(crate::motion_matching::set(world, params)),
         "anim.motion_match_database" => Outcome::Done(crate::motion_matching::database(world, params)),
         "anim.motion_match_databases" => Outcome::Done(crate::motion_matching::databases(world, params)),
         "anim.mm_predict" => Outcome::Done(crate::motion_matching::predict(world, params)),
+        // Motion synthesis from a motion database (book/agents/motion-synthesis.md, ADR-10991).
+        "anim.synthesize" => Outcome::Done(crate::anim_synth::start(world, params)),
+        "anim.synthesize_preview" => Outcome::Done(crate::anim_synth::preview(world, params)),
         // Locomotion quality (ADR-8708, book/agents/locomotion-quality.md).
         "anim.locomotion_state" => Outcome::Done(crate::locomotion::locomotion_state(world, params)),
         "anim.gait_simulate" => Outcome::Done(crate::locomotion::gait_simulate(world, params)),
@@ -1226,6 +1255,11 @@ fn route(world: &mut World, method: &str, params: &Value, id: Value, reply: Send
         "physics.overlap" => Outcome::Done(crate::physics::overlap(world, params)),
         "physics.closest_point" => Outcome::Done(crate::physics::closest_point(world, params)),
         "physics.stats" => Outcome::Done(crate::physics::stats(world, params)),
+        // Step policy and substep ceiling (ADR-14717).
+        "physics.settings" => Outcome::Done(crate::physics::settings(world, params)),
+        "physics.events" => Outcome::Done(crate::physics::events(world, params)),
+        "physics.sleep_events" => Outcome::Done(crate::physics::sleep_events(world, params)),
+        "physics.body_mass" => Outcome::Done(crate::physics::body_mass(world, params)),
         // Gameplay force fields (ADR-3348, book/agents/physics-fields.md).
         "physics.fields" => Outcome::Done(crate::physics_fields::fields(world, params)),
         "physics.field_set" => Outcome::Done(crate::physics_fields::field_set(world, params)),
@@ -1288,6 +1322,7 @@ fn route(world: &mut World, method: &str, params: &Value, id: Value, reply: Send
         "terrain.load_paint" => Outcome::Done(crate::terrain_heights::load_paint(world, params)),
         "terrain.patch_heights" => Outcome::Done(crate::terrain_runtime::patch_heights(world, params)),
         // Heightfield operators over the first terrain (book/agents/terrain-ops.md, ADR-8465).
+        "terrain.offline_tools" => Outcome::Done(crate::terrain_offline::run(world, params)),
         "terrain.apply_operator" => Outcome::Done(crate::terrain_ops::apply_operator(world, params)),
         // Terrain analysis (book/agents/terrain-ops.md, ADR-8515).
         "terrain.analyze" => Outcome::Done(crate::terrain_ops_b::analyze(world, params)),
@@ -1412,6 +1447,9 @@ fn route(world: &mut World, method: &str, params: &Value, id: Value, reply: Send
         "render.get_occlusion" => Outcome::Done(crate::occlusion::get_occlusion(world)),
         "render.set_occlusion" => Outcome::Done(crate::occlusion::set_occlusion(world, params)),
         "render.set_shadow_occlusion" => Outcome::Done(crate::occlusion::set_shadow_occlusion(world, params)),
+        // Capsule occlusion by characters (book/agents/capsule-occlusion.md, ADR-11270).
+        "render.capsule_occlusion" => Outcome::Done(crate::capsule_occlusion::get(world)),
+        "render.set_capsule_occlusion" => Outcome::Done(crate::capsule_occlusion::set(world, params)),
         "render.get_radiance_cache" => Outcome::Done(crate::radiance_cache::get_radiance_cache(world)),
         "render.set_radiance_cache" => {
             Outcome::Done(crate::radiance_cache::set_radiance_cache(world, params))
@@ -1463,6 +1501,7 @@ fn route(world: &mut World, method: &str, params: &Value, id: Value, reply: Send
         ),
         // Sun cascade stability (book/agents/shadow-stability.md, ADR-1236).
         "render.shadow_stability" => Outcome::Done(crate::shadow_stability::shadow_stability(world, params)),
+        "render.shadow_diagnose" => Outcome::Done(crate::shadow_diagnose::shadow_diagnose(world, params)),
         "terrain.vt" => Outcome::Done(crate::terrain::vt(world)),
         "terrain.set_vt" => Outcome::Done(crate::terrain::set_vt(world, params)),
         "terrain.water" => Outcome::Done(crate::terrain::water(world, params)),
@@ -1535,6 +1574,7 @@ fn route(world: &mut World, method: &str, params: &Value, id: Value, reply: Send
         "logic.emit" => Outcome::Done(crate::logic::emit(world, params)),
         "logic.reload" => Outcome::Done(crate::logic::reload(world, params)),
         "logic.status" => Outcome::Done(crate::logic::status(world, params)),
+        "logic.list" => Outcome::Done(crate::logic::list(world, params)),
         "logic.debug" => Outcome::Done(crate::logic::debug(world, params)),
         "logic.world" => Outcome::Done(crate::logic::world(world, params)),
         "logic.world_set" => Outcome::Done(crate::logic::world_set(world, params)),
@@ -1569,6 +1609,9 @@ fn route(world: &mut World, method: &str, params: &Value, id: Value, reply: Send
         "ai.query_impls" => Outcome::Done(crate::ai_squads::query_impls(world, params)),
         "ai.formation_get" => Outcome::Done(crate::ai_squads::formation_get(world, params)),
         "ai.formation_set" => Outcome::Done(crate::ai_squads::formation_set(world, params)),
+        // Wingman plans and mode-bot orders on a given snapshot, stateless (ADR-12576, book/agents/ai-orders.md).
+        "ai.wingman_plan" => Outcome::Done(crate::ai_orders::wingman_plan(params)),
+        "ai.mode_orders" => Outcome::Done(crate::ai_orders::mode_orders(params)),
         // State-tree files: validate and edit (ADR-3342, book/agents/state-tree-editor.md).
         "ai.statetree_validate" => Outcome::Done(crate::state_tree::statetree_validate(world, params)),
         "ai.statetree_edit" => Outcome::Done(crate::state_tree::statetree_edit(world, params)),
@@ -1636,12 +1679,21 @@ fn route(world: &mut World, method: &str, params: &Value, id: Value, reply: Send
         "nav.raycast" => Outcome::Done(crate::nav_query::raycast(world, params)),
         "nav.random_point" => Outcome::Done(crate::nav_query::random_point(world, params)),
         "nav.crowd_set_stuck" => Outcome::Done(crate::nav_query::crowd_set_stuck(world, params)),
+        // Crowd air control (ADR-11424).
+        "nav.crowd_set_air_control" => Outcome::Done(crate::nav_air::crowd_set_air_control(world, params)),
+        "nav.crowd_set_air_input" => Outcome::Done(crate::nav_air::crowd_set_air_input(world, params)),
         // Entity audio (specs/16 § 3).
         "audio.list_emitters" => Outcome::Done(crate::audio_emitters::list_emitters(world)),
         "audio.set_emitter" => Outcome::Done(crate::audio_emitters::set_emitter(world, params)),
         "audio.list_zones" => Outcome::Done(crate::audio_zones::list_zones(world)),
         "audio.set_zone" => Outcome::Done(crate::audio_zones::set_zone(world, params)),
         "audio.probe_zones" => Outcome::Done(crate::audio_zones::probe_zones(world, params)),
+        "audio.acoustics_info" => Outcome::Done(crate::audio_acoustics::acoustics_info(world)),
+        "audio.acoustics_set" => Outcome::Done(crate::audio_acoustics::acoustics_set(world, params)),
+        "audio.acoustics_probe" => Outcome::Done(crate::audio_acoustics::acoustics_probe(world, params)),
+        "audio.set_extended_source" => {
+            Outcome::Done(crate::audio_acoustics::set_extended_source(world, params))
+        }
         // 2D toolkit (specs/22 § T2.10, book/agents/2d.md).
         "sprite.list" => Outcome::Done(crate::sprite2d::list_sprites(world, params)),
         "sprite.get" => Outcome::Done(crate::sprite2d::get_sprite(world, params)),
@@ -1683,6 +1735,8 @@ fn route(world: &mut World, method: &str, params: &Value, id: Value, reply: Send
         "vfx.plumes" => Outcome::Done(crate::vfx::plumes(world, params)),
         // Mesh debris and impact sites (book/agents/debris-impact.md).
         "vfx.debris_burst" => Outcome::Done(crate::debris::debris_burst(world, params)),
+        "physics.debris_replay" => Outcome::Done(crate::debris_replay::probe(params)),
+        "physics.capture_probe" => Outcome::Done(crate::physics_capture::probe(params)),
         "vfx.debris_state" => Outcome::Done(crate::debris::debris_state(world, params)),
         "vfx.debris_clock" => Outcome::Done(crate::debris::debris_clock(world, params)),
         "vfx.impact_site" => Outcome::Done(crate::debris::impact_site(world, params)),
@@ -1841,6 +1895,9 @@ fn route(world: &mut World, method: &str, params: &Value, id: Value, reply: Send
         "render.lens_effects" => Outcome::Done(crate::lens_effects::get(world, params)),
         "render.set_lens_effects" => Outcome::Done(crate::lens_effects::set(world, params)),
         // Montages, sync groups and motion warping (book/agents/montages.md).
+        "anim.notify_map_get" => Outcome::Done(crate::anim_notify_bindings::get(world, params)),
+        "anim.notify_map_edit" => Outcome::Done(crate::anim_notify_bindings::edit(world, params)),
+        "anim.notify_log" => Outcome::Done(crate::anim_notify_bindings::log(world, params)),
         "anim.montage_state" => Outcome::Done(crate::anim_montage::montage_state(world, params)),
         "anim.montage_play" => Outcome::Done(crate::anim_montage::montage_play(world, params)),
         "anim.montage_stop" => Outcome::Done(crate::anim_montage::montage_stop(world, params)),
@@ -1903,6 +1960,8 @@ fn route(world: &mut World, method: &str, params: &Value, id: Value, reply: Send
         "audio.medium" => Outcome::Done(crate::audio::medium(world, params)),
         "audio.propagation" => Outcome::Done(crate::audio::propagation(world, params)),
         // Procedural loop generator (book/agents/audio.md).
+        "play.physical_plan" => Outcome::Done(crate::physical_play::plan(world, params)),
+        "audio.offline_tools" => Outcome::Done(crate::audio::offline_tools(world, params)),
         "audio.loopgen_render" => Outcome::Done(crate::audio::loopgen_render(world, params)),
         // Visibility buffer and cooked meshlets (book/agents/visbuffer.md).
         "render.get_visbuffer" => Outcome::Done(crate::visbuffer::get(world)),
@@ -1986,6 +2045,9 @@ fn route(world: &mut World, method: &str, params: &Value, id: Value, reply: Send
         "voice_chat.relay" => Outcome::Done(crate::voice_chat::relay(world, params)),
         "voice_chat.processing" => Outcome::Done(crate::voice_chat::processing(world, params)),
         // Froxel fog local lights (book/agents/volumetric-fog.md, ADR-1365).
+        "render.volumes" => Outcome::Done(crate::sparse_volumes::get(world, params)),
+        "render.set_volume_quality" => Outcome::Done(crate::sparse_volumes::set_quality(world, params)),
+        "scene.volume_from_fluid" => Outcome::Done(crate::sparse_volumes::from_fluid(world, params)),
         "render.fog_lights" => Outcome::Done(crate::fog_lights::get(world)),
         // The froxel fog's sun-shadow lookup (book/agents/volumetric-fog.md, ADR-3122).
         "render.fog_shadow" => Outcome::Done(crate::fog_shadow::get(world, params)),
@@ -2035,6 +2097,8 @@ fn route(world: &mut World, method: &str, params: &Value, id: Value, reply: Send
         "stage.request" => Outcome::Done(crate::stage::request(world, params)),
         "thermal.get" => Outcome::Done(crate::mobile::thermal_get(world)),
         "thermal.set_override" => Outcome::Done(crate::mobile::thermal_set_override(world, params)),
+        "safe_area.get" => Outcome::Done(crate::mobile::safe_area_get(world)),
+        "safe_area.set_override" => Outcome::Done(crate::mobile::safe_area_set_override(world, params)),
         "input.touch_controls" => Outcome::Done(crate::mobile::touch_controls(world)),
         // Frame pacing (N12, ADR-1942).
         "pacing.get" => Outcome::Done(crate::pacing::pacing_get(world)),
@@ -2225,6 +2289,10 @@ fn route(world: &mut World, method: &str, params: &Value, id: Value, reply: Send
         // Retarget quality report and crowd animation (book/agents/retarget-crowds.md, ADR-1857).
         "anim.retarget_check" => Outcome::Done(crate::anim_crowd::retarget_check(world, params)),
         "anim.crowd_status" => Outcome::Done(crate::anim_crowd::crowd_status(world, params)),
+        // Crowd promotion (book/agents/crowd-promotion.md, ADR-10992).
+        "crowd.promote" => Outcome::Done(crate::crowd_promotion::promote(world, params)),
+        "crowd.demote" => Outcome::Done(crate::crowd_promotion::demote(world, params)),
+        "crowd.promotion_status" => Outcome::Done(crate::crowd_promotion::status(world, params)),
 
         // Networking: endpoint status, peers, network conditioner (book/agents/net.md, ADR-1600).
         "net.status" => Outcome::Done(crate::net::status(world, params)),
@@ -2266,6 +2334,12 @@ fn route(world: &mut World, method: &str, params: &Value, id: Value, reply: Send
         "net.relevance" => Outcome::Done(crate::net_relevance::relevance(world, params)),
         "net.why_not_relevant" => Outcome::Done(crate::net_relevance::why_not_relevant(world, params)),
         "net.bandwidth" => Outcome::Done(crate::net_relevance::bandwidth(world, params)),
+        // Bandwidth profiler per entity and component (book/agents/net-bandwidth-profiler.md, ADR-3258).
+        "net.profile_bytes" => Outcome::Done(crate::net_byte_profile::profile_bytes(world, params)),
+        "net.bandwidth_entities" => Outcome::Done(crate::net_byte_profile::bandwidth_entities(world, params)),
+        "net.bandwidth_components" => {
+            Outcome::Done(crate::net_byte_profile::bandwidth_components(world, params))
+        }
         "net.set_client_rate" => Outcome::Done(crate::net_relevance::set_client_rate(world, params)),
         "net.profiles" => Outcome::Done(crate::net_relevance::profiles(world, params)),
         "net.grant_relevance" => Outcome::Done(crate::net_relevance::grant_relevance(world, params)),
@@ -2344,6 +2418,7 @@ fn route(world: &mut World, method: &str, params: &Value, id: Value, reply: Send
         "profiler.capture" => Outcome::Done(crate::profiler::capture(world, params)),
         "profiler.compare" => Outcome::Done(crate::profiler::compare(world, params)),
         "profiler.timeline" => Outcome::Done(crate::profiler::timeline(world, params)),
+        "profiler.counters" => Outcome::Done(crate::profiler::counters(world, params)),
         // IES light profiles (book/agents/light-profiles.md, ADR-2592).
         "render.set_light_profile" => Outcome::Done(crate::light_profiles::set_light_profile(world, params)),
         // The particle liquid (book/agents/fluid.md, ADR-2441).
@@ -2482,6 +2557,9 @@ fn route(world: &mut World, method: &str, params: &Value, id: Value, reply: Send
         // Contact-scale calibration opt-ins (book/agents/contact-calibration.md, ADR-3202).
         "render.get_contact_calibration" => Outcome::Done(crate::contact_calibration::get(world)),
         "render.set_contact_calibration" => Outcome::Done(crate::contact_calibration::set(world, params)),
+        // Shadow filter mode, stochastic PCSS (book/agents/stochastic-soft-shadows.md, ADR-10976).
+        "render.get_shadow_filter" => Outcome::Done(crate::shadow_filter::get(world)),
+        "render.set_shadow_filter" => Outcome::Done(crate::shadow_filter::set(world, params)),
         // Fixed-wing aircraft (book/agents/aircraft.md, ADR-3374).
         "physics.aircraft" => Outcome::Done(crate::aircraft::aircraft(world, params)),
         "physics.aircraft_input" => Outcome::Done(crate::aircraft::aircraft_input(world, params)),
@@ -2526,6 +2604,8 @@ fn route(world: &mut World, method: &str, params: &Value, id: Value, reply: Send
         // Two-wheel balance, separate from the car solver (book/agents/bike.md, ADR-4017).
         "physics.bike_step" => Outcome::Done(crate::bike::bike_step(world, params)),
         "physics.bike_state" => Outcome::Done(crate::bike::bike_state(world, params)),
+        // Physics backend selection (book/agents/physics-backend.md, ADR-14796).
+        "physics.backend" => Outcome::Done(crate::physics_backend::backend(world, params)),
 
         // Host battery and AC supply (book/agents/platform-power.md, ADR-3997).
         "platform.power_state" => Outcome::Done(crate::platform_power::power_state(world, params)),
@@ -2696,6 +2776,43 @@ fn route(world: &mut World, method: &str, params: &Value, id: Value, reply: Send
         // ADR-10747).
         "detsim.projectile_penetrate" => Outcome::Done(crate::det_projectiles::projectile_penetrate(params)),
         "detsim.hover_fleet_collide" => Outcome::Done(crate::det_hover::hover_fleet_collide(params)),
+        // The deterministic articulated mount (book/agents/phys-mount.md, ADR-14257).
+        "detsim.mount_step" => Outcome::Done(crate::det_mount::mount_step(params)),
+        // A plant's dynamics model (spec 141 § 12, book/agents/foliage-dynamics.md, ADR-10974).
+        "foliage.plant" => Outcome::Done(crate::foliage_dynamics::plant(world, params)),
+        // The wind field and its CPU mirror (book/agents/wind-field.md, ADR-11450).
+        "wind.field" => Outcome::Done(crate::wind_field::field(world)),
+        "wind.sample" => Outcome::Done(crate::wind_field::sample(world, params)),
+        "wind.set_field" => Outcome::Done(crate::wind_field::set_field(world, params)),
+        "wind.gust" => Outcome::Done(crate::wind_field::gust(world, params)),
+        "wind.add_source" => Outcome::Done(crate::wind_field::add_source(world, params)),
+        "wind.remove_source" => Outcome::Done(crate::wind_field::remove_source(world, params)),
+        // The foliage dynamics run time (book/agents/foliage-dynamics.md, ADR-10994).
+        "foliage.dynamics" => Outcome::Done(crate::foliage_runtime::dynamics(world)),
+        "foliage.set_dynamics" => Outcome::Done(crate::foliage_runtime::set_dynamics(world, params)),
+        // The auto-rig and the adopt migrator (spec 141 § 9.1, § 11.2, ADR-10995).
+        "foliage.auto_rig" => Outcome::Done(crate::foliage_auto_rig::auto_rig(world, params)),
+        "foliage.adopt" => Outcome::Done(crate::foliage_auto_rig::adopt(world, params)),
+        // Contact with plants (spec 141 § 6, § 12, ADR-11019).
+        "foliage.contacts" => Outcome::Done(crate::foliage_contact::contacts(world, params)),
+        "foliage.push" => Outcome::Done(crate::foliage_contact::push(world, params)),
+        // The grass trample field (spec 141 § 6.4, § 7.2, § 12, ADR-11174).
+        "foliage.trample" => Outcome::Done(crate::foliage_trample::trample(world, params)),
+        "foliage.clear_trample" => Outcome::Done(crate::foliage_trample::clear_trample(world, params)),
+        // Storm breaks on demand (book/agents/foliage-dynamics.md, ADR-11116).
+        "foliage.break" => Outcome::Done(crate::foliage_runtime::break_bone(world, params)),
+        // Deterministic debris (book/agents/det-debris.md, ADR-14320).
+        "physics.det_debris_step" => Outcome::Done(crate::det_debris::det_debris_step(world, params)),
+        "physics.det_debris_state" => Outcome::Done(crate::det_debris::det_debris_state(world, params)),
+        // Client-side prediction with rewind (book/agents/physics-prediction.md, ADR-14720).
+        "physics.prediction_stats" => {
+            Outcome::Done(crate::physics_prediction::prediction_stats(world, params))
+        }
+        "physics.prediction_inject" => {
+            Outcome::Done(crate::physics_prediction::prediction_inject(world, params))
+        }
+        // Physics v2 solver-substepped wheeled and tracked vehicles (book/agents/phys-core-vehicles.md, ADR-14303).
+        "physics.v2_vehicle_simulate" => Outcome::Done(crate::phys_core_vehicle::simulate(params)),
 
         // In-world AI debug layers (book/agents/ai.md, ADR-8463).
         "ai.debug_layers" => Outcome::Done(crate::debug_layers::debug_layers(world, params)),
@@ -2719,6 +2836,10 @@ fn route(world: &mut World, method: &str, params: &Value, id: Value, reply: Send
         "nav.bake_status" => Outcome::Done(crate::nav_bake::status(world, params)),
         // Sample time to the present return of the earliest frame that read it (ADR-10506).
         "play.input_latency" => Outcome::Done(crate::input_latency::input_latency(params)),
+        // Physics v2 ragdolls (book/agents/ragdoll-v2.md, ADR-14307).
+        "ragdoll.spawn_from_skeleton" => Outcome::Done(crate::ragdoll_v2::spawn_from_skeleton(world, params)),
+        "ragdoll.set_strength" => Outcome::Done(crate::ragdoll_v2::set_strength(world, params)),
+        "ragdoll.part_poses" => Outcome::Done(crate::ragdoll_v2::part_poses(world, params)),
         other => Outcome::Done(Err(unknown_method(other))),
     }
 }
@@ -3010,6 +3131,13 @@ fn record_audit(
         },
     };
     let entry = AuditEntry {
+        undo_entry: if call_outcome == "ok" {
+            world
+                .get_resource::<crate::safety::CreatedUndoEntry>()
+                .and_then(|entry| entry.0)
+        } else {
+            None
+        },
         frame: world.resource::<Time>().frame_count(),
         unix_ms: unix_ms_now(),
         // The method is bounded only by the frame cap; an unknown 30 MiB name must not become a
@@ -3138,7 +3266,9 @@ fn read_logs(params: &Value) -> Result<Value, RpcError> {
         limit: Some(limit.min(ring::MAX_PAGE)),
     };
     let page = ring::page(&query);
-    Ok(json!({ "records": page.records, "next": page.next, "overwritten": page.overwritten }))
+    Ok(
+        json!({ "records": page.records, "next": page.next, "overwritten": page.overwritten, "file_writer": regia_core::log::file_stats() }),
+    )
 }
 
 /// Applies `limit` to matching log records (oldest first). Without a `since` cursor the newest
@@ -3180,6 +3310,17 @@ mod tests {
         fn seq(&self) -> u64 {
             *self
         }
+    }
+
+    #[test]
+    fn logs_read_exposes_optional_file_worker_counters() {
+        let mut app = app();
+        let response = call(&mut app, "logs.read", json!({ "limit": 0 }));
+        assert!(response.error.is_none());
+        let result = response.result.expect("logs.read result");
+        let counters = result.get("file_writer").expect("file_writer field");
+        assert!(counters.is_null() || counters.get("offered").is_some_and(Value::is_u64));
+        assert!(result.get("records").is_some_and(Value::is_array));
     }
 
     #[test]
@@ -3254,6 +3395,69 @@ mod tests {
         }
         drop(inbox_tx);
         rx.recv_timeout(Duration::from_secs(2)).expect("answered")
+    }
+
+    #[test]
+    fn ui_last_click_and_layout_invalidations_route_through_the_dispatcher() {
+        let mut app = app();
+        app.insert_resource(regia_ui::text::TextSystem::embedded_only());
+        app.add_plugins(regia_ui::UiPlugin::code_only());
+        app.add_message::<regia_platform::WindowResized>()
+            .add_message::<regia_platform::WindowScaleFactorChanged>()
+            .add_message::<regia_platform::CursorMoved>()
+            .add_message::<regia_platform::MouseButtonInput>()
+            .add_message::<regia_platform::TouchInput>()
+            .add_message::<regia_platform::MouseWheel>()
+            .add_message::<regia_platform::KeyboardInput>()
+            .add_message::<regia_platform::ImeEvent>();
+        let none = call(&mut app, "ui.last_click", json!({}))
+            .result
+            .expect("last_click route");
+        assert!(none["click"].is_null(), "{none}");
+        let on = call(&mut app, "ui.layout_invalidations", json!({"record": true}))
+            .result
+            .expect("layout_invalidations route");
+        assert_eq!(on["recording"], true);
+        assert_eq!(on["logged"], 0);
+        let node = app
+            .world_mut()
+            .spawn((
+                regia_ui::UiNode,
+                regia_ui::NodeStyle::default(),
+                regia_ui::node::NodeName("Save".into()),
+            ))
+            .id();
+        app.world_mut()
+            .write_message(regia_ui::UiEvent::new(node, regia_ui::UiEventKind::Click));
+        app.update();
+        let click = call(&mut app, "ui.last_click", json!({}))
+            .result
+            .expect("last_click route");
+        assert_eq!(click["click"]["node"], node.to_bits(), "{click}");
+        assert_eq!(click["click"]["path_text"], "Save");
+        let log = call(&mut app, "ui.layout_invalidations", json!({"frames": 1}))
+            .result
+            .expect("layout_invalidations route");
+        let nodes = log["frames"][0]["nodes"].as_array().expect("nodes");
+        let entry = nodes
+            .iter()
+            .find(|n| n["node"] == node.to_bits())
+            .unwrap_or_else(|| panic!("node missing from {log}")); // invariant: test-only; the spawned node was invalidated this frame
+        assert!(
+            entry["reasons"]
+                .as_array()
+                .expect("reasons")
+                .iter()
+                .any(|r| r == "added"),
+            "{log}"
+        );
+        assert_eq!(entry["name"], "Save");
+        let wrong = call(&mut app, "ui.layout_invalidations", json!({"record": "yes"}));
+        assert!(wrong.error.is_some(), "a non-boolean record is refused");
+        let off = call(&mut app, "ui.layout_invalidations", json!({"record": false}))
+            .result
+            .expect("layout_invalidations route");
+        assert_eq!(off["recording"], false);
     }
 
     #[test]
@@ -4609,6 +4813,29 @@ mod tests {
     }
 
     #[test]
+    fn disabled_tool_probe_checks_authoritative_permissions_first() {
+        let mut app = app();
+        app.insert_resource(AgentPermissions {
+            config: AgentConfig::fail_closed(),
+            source: None,
+        });
+        let result = call(
+            &mut app,
+            "agent.toolsets",
+            json!({"action":"list", "check_method":"render.set_contact_shadows"}),
+        );
+        assert_eq!(
+            result.error.expect("permission denied").data.expect("data")["code"],
+            "F0012"
+        );
+        let direct = call(&mut app, "render.set_contact_shadows", json!({"enabled":true}));
+        assert_eq!(
+            direct.error.expect("permission denied").data.expect("data")["code"],
+            "F0012"
+        );
+    }
+
+    #[test]
     fn denied_permissions_answer_f0012_and_audit() {
         let mut app = app();
         let dir = std::env::temp_dir().join(format!("regia-agent-audit-{}-denied", std::process::id()));
@@ -5764,12 +5991,7 @@ mod tests {
         let mut app = app();
         let mut real = regia_app::RealTime::default();
         real.advance_by(Duration::from_millis(100));
-        let runner = regia_app::RunnerState {
-            stalled: true,
-            surface_refused: true,
-            throttle_ms: 100.0,
-            ..Default::default()
-        };
+        let runner = regia_app::RunnerState::new(false, false, true, true, 100.0);
         let mut phases = regia_app::FramePhases {
             frame: 1,
             runner: Some(runner),
@@ -5813,10 +6035,7 @@ mod tests {
         assert_eq!(summary["frame_breakdown_ms"]["event_wait"], 75.0);
 
         // A visible tick with no extracted camera names the missing scene, not GPU load.
-        app.insert_resource(regia_app::RunnerState {
-            focused: true,
-            ..Default::default()
-        });
+        app.insert_resource(regia_app::RunnerState::new(true, false, false, false, 0.0));
         app.insert_resource(regia_render::ExtractedFrame::default());
         app.world_mut()
             .resource_mut::<regia_app::RealTime>()
@@ -6154,5 +6373,47 @@ mod logs_triage_dispatch_tests {
             LocalReply::Done(Ok(value)) => assert_eq!(value["sessions"][0]["records"], 1),
             other => panic!("unexpected triage reply: {other:?}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod lifeline_dispatch_tests {
+    use super::*;
+
+    #[test]
+    fn lifeline_status_routes_through_the_agent_schema() {
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins);
+        let schema = crate::schema::METHODS
+            .iter()
+            .find(|m| m.name == "diagnostics.lifeline")
+            .expect("schema");
+        assert!(!schema.mutating);
+        assert_eq!(schema.permission, Permission::Read);
+        let (reply, answer) = crossbeam_channel::bounded(1);
+        let Outcome::Done(result) = route(
+            app.world_mut(),
+            "diagnostics.lifeline",
+            &json!({}),
+            json!(1),
+            reply,
+        ) else {
+            panic!("status is immediate");
+        };
+        assert_eq!(result.expect("status")["available"], false);
+        assert!(answer.try_recv().is_err());
+        let watch = regia_platform::lifeline::Lifeline::start(regia_platform::lifeline::Settings {
+            stall_after: Duration::MAX,
+            loading_after: Duration::MAX,
+            deep_after: Duration::MAX,
+            ..Default::default()
+        })
+        .expect("watchdog");
+        watch.handle().heartbeat();
+        watch.handle().set_loading(true);
+        app.insert_resource(watch);
+        let result = route_now(app.world_mut(), "diagnostics.lifeline", &json!({})).expect("status");
+        assert_eq!(result["status"]["heartbeats"], 1);
+        assert_eq!(result["status"]["loading"], true);
     }
 }

@@ -109,8 +109,9 @@ fn parse() -> Result<Args, String> {
 }
 
 /// The package-stream policy: the bounded-width rules that stream (a planted forbidden string,
-/// default limits), or with `--hygiene-default-rules` the default rule set, whose unbounded name,
-/// secret and e-mail patterns refuse a file over `max_memory_bytes` (`unbounded_regex`).
+/// default limits), or with `--hygiene-default-rules` the default rule set, whose secret signatures
+/// stream through bounded forms (KI-TL-031); the e-mail rule, when enabled, still refuses a file
+/// over `max_memory_bytes` (`unbounded_regex`).
 fn stream_policy(defaults: bool) -> Policy {
     if defaults {
         return Policy::default();

@@ -196,6 +196,85 @@ fn layer_vram_bytes_within_budget() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Bytes of a rigid render vertex: position, normal, UV and tangent (the first 48 bytes of a
+/// [`regia_render::LabVertex`]).
+const RIGID_VERTEX_BYTES: u64 = 48;
+
+/// See ADR-12447 (2): what each LOD of the cooked Switchbacks layer holds once loaded, against its
+/// cooked record. Every chunk LOD loads as the stream loads it (`CpuMesh::from_cooked_rigid`);
+/// per LOD the test sums vertices, indices, the cooked record bytes (`CookedChunkLod::bytes`, the
+/// unit the budget compares before a load) and the resident bytes (`layer_mesh_resident_bytes`,
+/// 96-byte vertices). The second half of every vertex (colour, joints, weights) holds the rigid
+/// defaults (white, zero, zero), so a 48-byte rigid vertex would hold the same surface; the
+/// printed `LAYER_LOD` lines are the numbers ADR-12447 records. No format change: the vertex count
+/// per LOD is not in the presentation record (`PRESENTATION_VERSION` stays 3).
+#[test]
+fn layer_lods_hold_rigid_vertices_and_their_resident_bytes_per_cooked_byte() {
+    let (cooked, cooked_dir, dir, _) = switchbacks();
+    let lods = cooked
+        .layers
+        .iter()
+        .flat_map(|l| l.chunks.iter())
+        .map(|c| c.lods.len())
+        .max()
+        .unwrap_or(0);
+    assert!(lods > 0, "the cook made no chunk LOD");
+    // Per LOD index: chunks, vertices, indices, cooked record bytes, resident bytes.
+    let mut rows = vec![[0u64; 5]; lods];
+    let mut non_default = 0u64;
+    for chunk in cooked.layers.iter().flat_map(|l| l.chunks.iter()) {
+        for (i, lod) in chunk.lods.iter().enumerate() {
+            let bytes = std::fs::read(cooked_dir.join(cooked_file_name(lod.mesh))).expect("chunk LOD");
+            let loaded = load_mesh_bytes(&bytes).expect("decode");
+            let mesh = regia_render::CpuMesh::from_cooked_rigid(&loaded.mesh);
+            non_default += mesh
+                .vertices
+                .iter()
+                .filter(|v| v.color != [1.0; 4] || v.joints != [0; 4] || v.weights != [0.0; 4])
+                .count() as u64;
+            assert_eq!(
+                lod.triangles as usize,
+                mesh.indices.len() / 3,
+                "chunk ({}, {}) LOD {i}: the record's triangle count",
+                chunk.x,
+                chunk.z
+            );
+            let row = &mut rows[i];
+            row[0] += 1;
+            row[1] += mesh.vertices.len() as u64;
+            row[2] += mesh.indices.len() as u64;
+            row[3] += lod.bytes;
+            row[4] += regia_terrain::layer_mesh_resident_bytes(&mesh);
+        }
+    }
+    let lab = std::mem::size_of::<regia_render::LabVertex>() as u64;
+    for (i, [chunks, vertices, indices, cooked_bytes, resident]) in rows.iter().copied().enumerate() {
+        let rigid = vertices * RIGID_VERTEX_BYTES + indices * 4;
+        eprintln!(
+            "LAYER_LOD switchbacks lod={i} chunks={chunks} vertices={vertices} triangles={} cooked_bytes={cooked_bytes} \
+             resident_bytes={resident} resident_per_cooked={:.3} rigid_bytes={rigid} rigid_per_cooked={:.3} \
+             vertices_per_triangle={:.3}",
+            indices / 3,
+            resident as f64 / cooked_bytes.max(1) as f64,
+            rigid as f64 / cooked_bytes.max(1) as f64,
+            vertices as f64 / (indices / 3).max(1) as f64
+        );
+        assert!(
+            chunks > 0 && vertices > 0 && cooked_bytes > 0,
+            "LOD {i}: empty row"
+        );
+        // A decoded mesh's vectors are exact (no spare capacity), so the resident bytes are the
+        // 96-byte vertices and the `u32` indices.
+        assert_eq!(resident, vertices * lab + indices * 4, "LOD {i}");
+    }
+    assert_eq!(lab, 2 * RIGID_VERTEX_BYTES, "LabVertex is 96 bytes");
+    assert_eq!(
+        non_default, 0,
+        "layer chunk vertices use colour, joints or weights: a 48-byte rigid vertex would drop them"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Plan D9 (ADR-8873): a chunk LOD loaded through the asset server (the level path,
 /// `drive_layer_stream` with an `AssetServer`) is held once, by the stream. Before, the load was a
 /// pinned server mesh: every LOD ever streamed kept a second decoded copy in the server for the

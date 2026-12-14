@@ -1,0 +1,83 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "regia.theme",
+  "title": "regia.theme",
+  "description": "Structural keys of a .theme.ron v2 theme. Token maps and property maps stay open. regia_ui::check_theme_schema enforces this key set. parse_theme_ron still ignores unknown top-level fields.",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "format_version": { "type": "integer" },
+    "name": { "type": "string" },
+    "extends": { "type": ["string", "null"] },
+    "scheme": { "enum": ["dark", "light", null] },
+    "density": { "enum": ["comfortable", "compact", null] },
+    "tokens": { "type": "object", "additionalProperties": true },
+    "densities": { "type": "object", "additionalProperties": true },
+    "fonts": {
+      "type": "object",
+      "additionalProperties": { "$ref": "#/$defs/font" }
+    },
+    "types": {
+      "type": "object",
+      "additionalProperties": { "$ref": "#/$defs/typeDef" }
+    },
+    "variations": {
+      "type": "object",
+      "additionalProperties": { "$ref": "#/$defs/typeDef" }
+    },
+    "sounds": {
+      "type": "object",
+      "additionalProperties": { "type": "string" }
+    },
+    "rules": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/styleRule" }
+    }
+  },
+  "$defs": {
+    "font": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "files": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "propMap": {
+      "type": "object",
+      "additionalProperties": true
+    },
+    "typeDef": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "extends": { "type": ["string", "null"] },
+        "props": { "$ref": "#/$defs/propMap" },
+        "hover": { "$ref": "#/$defs/propMap" },
+        "pressed": { "$ref": "#/$defs/propMap" },
+        "focused": { "$ref": "#/$defs/propMap" },
+        "focus_visible": { "$ref": "#/$defs/propMap" },
+        "disabled": { "$ref": "#/$defs/propMap" },
+        "selected": { "$ref": "#/$defs/propMap" },
+        "error": { "$ref": "#/$defs/propMap" },
+        "sizes": {
+          "type": "object",
+          "additionalProperties": { "$ref": "#/$defs/propMap" }
+        }
+      }
+    },
+    "styleRule": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "inside": { "type": ["string", "null"] },
+        "widget": { "type": ["string", "null"] },
+        "variation": { "type": ["string", "null"] },
+        "classes": { "type": "array", "items": { "type": "string" } },
+        "state": {
+          "enum": ["hover", "pressed", "focused", "focus_visible", "disabled", "selected", "error", null]
+        },
+        "props": { "$ref": "#/$defs/propMap" }
+      }
+    }
+  }
+}

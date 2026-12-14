@@ -612,3 +612,189 @@ fn the_weather_warm_builds_the_blades_variant() {
         "without the warm the first wet frame should build the variants"
     );
 }
+
+/// P-236: grass weather must compose authored painted weights the same way
+/// the ground shader does on both photoreal and band-color paths.
+///
+/// - A blank authored weight map preserves the procedural layer mix (does not collapse photoreal
+///   band weights to 0 and fall back to layer 0's roughness).
+/// - A full out-of-band authored paint replaces layer 0's roughness with the painted layer's
+///   roughness on both photoreal and band-color paths, so wet blades darken under the painted
+///   porous layer instead of following layer 0's smooth roughness.
+#[test]
+fn parity_15_p236_grass_weather_uses_authored_coverage_on_both_paths() {
+    use regia_terrain::{
+        LayerDesc, LayerTextures, LayerWeightMap, MaterialParams, Rgba8Image, TerrainMaterial,
+    };
+
+    let _gpu = serial();
+    let device = device();
+    // The rolling `map()` gives clumps a non-zero slope almost everywhere, so the band-color `band()`
+    // slope weight (zero only at exactly slope 0 for a range starting at 0) picks the in-band layer.
+    let terrain_map = map();
+    let set = GrassSet::summer();
+    let mask_data = GrassMask::build(
+        &set,
+        &GrassMaskInputs {
+            layers: None,
+            texel_m: 1.0,
+            ..GrassMaskInputs::new(&terrain_map)
+        },
+    )
+    .unwrap_or_else(|err| panic!("mask: {err}"));
+
+    let make_rig =
+        |grass: bool, stack: &TerrainLayers, photoreal: bool, paint: Option<&LayerWeightMap>| -> Rig {
+            let mut draw =
+                TerrainSharedDraw::new(&device, terrain_map.clone(), stack, CdlodConfig::default(), 4)
+                    .unwrap_or_else(|err| panic!("terrain: {err}"));
+            if photoreal {
+                let v = regia_terrain::linear_to_srgb8(0.3);
+                let grey = || {
+                    Some(LayerTextures {
+                        albedo: Rgba8Image::solid(64, 64, [v, v, v, 255]),
+                        normal: Rgba8Image::neutral_normal(64),
+                        height: Rgba8Image::neutral_height(64),
+                        orm: Rgba8Image::solid(64, 64, [255, 255, 0, 255]),
+                        use_orm: false,
+                    })
+                };
+                draw.set_material(
+                    &TerrainMaterial {
+                        layers: (0..stack.layers.len()).map(|_| grey()).collect(),
+                        macro_set: None,
+                        params: MaterialParams::default(),
+                    },
+                    &[],
+                )
+                .unwrap_or_else(|err| panic!("material: {err}"));
+            }
+            if let Some(paint) = paint {
+                draw.set_painted_weights(Some(paint))
+                    .unwrap_or_else(|err| panic!("painted weights: {err}"));
+            }
+            let mut handle = None;
+            if grass {
+                let layer = GrassLayer::new(&device.device, &device.queue, set.clone(), mask_data.clone())
+                    .unwrap_or_else(|err| panic!("grass layer: {err}"));
+                let h = layer.handle();
+                h.set_request(GrassRequest {
+                    quality: Some(GrassQuality::High),
+                    ..GrassRequest::default()
+                });
+                draw.set_grass(Some(layer));
+                handle = Some(h);
+            }
+            let mut renderer = FrameRenderer::new();
+            renderer.set_shared_draw(Some(Box::new(draw) as Box<dyn SharedPassDraw + Send + Sync>));
+            let post = PostSettings {
+                auto_exposure: false,
+                exposure_ev: 14.0,
+                bloom: false,
+                taa: false,
+                ..PostSettings::default()
+            };
+            Rig {
+                device: device.clone(),
+                renderer,
+                handle,
+                map: terrain_map.clone(),
+                post,
+                sun: Sun::Off,
+            }
+        };
+
+    let make_layer = |name: &str, roughness: f32, slope_min: f32, slope_max: f32| LayerDesc {
+        name: name.into(),
+        albedo: [0.20, 0.16, 0.11],
+        roughness,
+        slope_min,
+        slope_max,
+        altitude_min: -1000.0,
+        altitude_max: 5000.0,
+        blend_sharpness: 0.05,
+        triplanar: false,
+        weather: None,
+        ..LayerDesc::ground()
+    };
+
+    // Case 1: layer 0 is smooth and out-of-band on flat ground; layer 1 is rough (porous) and
+    // in-band. Installing a blank authored paint map must preserve layer 1's porosity, not
+    // collapse photoreal weights to 0 and fall back to layer 0.
+    let blank_stack = TerrainLayers {
+        layers: vec![
+            make_layer("sealed_cliff", 0.2, 1.0, 1.5),
+            make_layer("porous_flat", 0.95, 0.0, 1.6),
+        ],
+        ..Default::default()
+    };
+    let blank_paint = LayerWeightMap::new(1, 1, 2).expect("blank paint");
+
+    // Case 2: layer 0 is smooth (porosity 0) and in-band; layer 1 is rough (porosity 1) and
+    // out-of-band. Painting layer 1 at full coverage must darken wet blades on both paths.
+    let painted_stack = TerrainLayers {
+        layers: vec![
+            make_layer("sealed_flat", 0.2, 0.0, 1.6),
+            make_layer("porous_cliff", 0.95, 1.0, 1.5),
+        ],
+        ..Default::default()
+    };
+    let mut full_layer1 = LayerWeightMap::new(1, 1, 2).expect("full paint");
+    full_layer1.set(1, 0, 0, 255);
+
+    for photoreal in [true, false] {
+        // Blank authored map vs unpainted procedural mix.
+        let mut bare_blank = make_rig(false, &blank_stack, photoreal, None);
+        let bare_dry = bare_blank.settled(DRY);
+        let mut unp_grass = make_rig(true, &blank_stack, photoreal, None);
+        let unp_dry = unp_grass.settled(DRY);
+        let unp_wet = unp_grass.settled(wet());
+        let mask = blade_mask(&unp_dry, &bare_dry);
+        let blades = mask.iter().filter(|m| **m).count();
+        assert!(blades > (W * H / 10) as usize, "only {blades} blade pixels");
+        let unp_ratio = mean_luma(&unp_wet, &mask) / mean_luma(&unp_dry, &mask);
+
+        let mut blank_grass = make_rig(true, &blank_stack, photoreal, Some(&blank_paint));
+        let blank_dry = blank_grass.settled(DRY);
+        let blank_wet = blank_grass.settled(wet());
+        let blank_ratio = mean_luma(&blank_wet, &mask) / mean_luma(&blank_dry, &mask);
+        println!(
+            "parity_15 blank map (photoreal={photoreal}): unpainted wet/dry {unp_ratio:.3}, blank paint wet/dry {blank_ratio:.3}"
+        );
+        assert!(
+            unp_ratio < 0.85,
+            "procedural porous layer 1 must darken wet blades (photoreal={photoreal}): {unp_ratio:.3}"
+        );
+        assert!(
+            blank_ratio < 0.85 && (blank_ratio - unp_ratio).abs() < 0.02,
+            "blank authored paint must preserve procedural grass wetness (photoreal={photoreal}): blank {blank_ratio:.3} vs unpainted {unp_ratio:.3}"
+        );
+
+        // Out-of-band full paint vs unpainted smooth base.
+        let mut bare_painted = make_rig(false, &painted_stack, photoreal, None);
+        let bare_p_dry = bare_painted.settled(DRY);
+        let mut base_grass = make_rig(true, &painted_stack, photoreal, None);
+        let base_dry = base_grass.settled(DRY);
+        let base_wet = base_grass.settled(wet());
+        let p_mask = blade_mask(&base_dry, &bare_p_dry);
+        let p_blades = p_mask.iter().filter(|m| **m).count();
+        assert!(p_blades > (W * H / 10) as usize, "only {p_blades} blade pixels");
+        let base_ratio = mean_luma(&base_wet, &p_mask) / mean_luma(&base_dry, &p_mask);
+
+        let mut painted_grass = make_rig(true, &painted_stack, photoreal, Some(&full_layer1));
+        let painted_dry = painted_grass.settled(DRY);
+        let painted_wet = painted_grass.settled(wet());
+        let painted_ratio = mean_luma(&painted_wet, &p_mask) / mean_luma(&painted_dry, &p_mask);
+        println!(
+            "parity_15 out-of-band paint (photoreal={photoreal}): unpainted wet/dry {base_ratio:.3}, painted layer 1 wet/dry {painted_ratio:.3}"
+        );
+        assert!(
+            base_ratio > 0.95,
+            "unpainted smooth layer 0 must not darken wet blades under sky alone (photoreal={photoreal}): {base_ratio:.3}"
+        );
+        assert!(
+            painted_ratio < 0.85,
+            "painted out-of-band porous layer 1 must darken wet blades (photoreal={photoreal}): painted {painted_ratio:.3} vs base {base_ratio:.3}"
+        );
+    }
+}

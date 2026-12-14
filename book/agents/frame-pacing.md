@@ -342,8 +342,8 @@ set the grid. A tick is only predicted one slot past the newest real one, so a d
 frames as before. Same phone, same session, interleaved 12 s windows: presented p99 1.008-1.010 against 1.023-1.034,
 interval p95 16.71 ms and p99 16.75-16.80 ms.
 
-`pacing.get` reports `steady_start: { release, grid_releases, grid_follow, start_offset_ms, drain_run }` and
-`grid_moves`; `pacing.set` takes the four settings:
+`pacing.get` reports `steady_start: { release, grid_releases, grid_follow, start_offset_ms, drain_run, auto_offset,
+tuned_offset_ms }` and `grid_moves`; `pacing.set` takes the five settings:
 
 - `release`: `grid` (default) or `tick`, which starts the frame when the callback is seen (ADR-5461), for a
   comparison on the same build. `grid_releases` counts the frames released on the grid.
@@ -367,6 +367,14 @@ interval p95 16.71 ms and p99 16.75-16.80 ms.
   right value depends on the phone's compositor. On the final build `3` left 40-48 of 1,035 frames held in the
   swapchain instead of 488-515 (`held` in `pacing.get`) with no interval over 1.05 x in three windows, and 4-6 starts
   per window were late instead of 2-3 (`late`: the frame before ran past its slot's tick); `4`: 1-4 held, 8-15 late.
+- `auto_offset`: `true` (default): the start offset tuner finds the offset at run time and adds it to
+  `start_offset_ms`; `tuned_offset_ms` reports what it found (ADR-12531). It watches grid-released frames when the cost
+  is `work`, 120 at a time. When the 90th percentile of their swapchain acquire wait is over an eighth of a period, it
+  moves the start 1 ms later, up to 4 ms. When more than 1 in 32 of those frames started late, it steps 1 ms back and
+  keeps that as its ceiling, so it settles below the offset where starts turn late. A phone whose compositor hands
+  images back in time keeps 0. `false` stops it where it is and drops its offset from the start; `true` again
+  resumes from that offset. Only the Android choreographer pacer releases frames on the grid, so other platforms are
+  not affected.
 
 ### Where a long interval came from
 
@@ -595,4 +603,15 @@ On a 12-thread Windows desktop (Core i7-8700K, RTX 3080 Ti, Vulkan), `showcase` 
 regia agent call app.set_pacing_state '{"state":"play","caps":{"play":50}}'
 regia agent call play.hitch_report '{"seconds":20,"warmup_s":3}'   # p99_ms, p999_ms
 regia agent call pacing.get '{}'                                   # frame_thread_priority
+```
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+pacing.set {"interval": 2, "mode": "interval"}
+pacing.trace {"frames": 60}
+render.dynres
 ```

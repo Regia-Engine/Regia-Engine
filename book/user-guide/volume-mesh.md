@@ -38,8 +38,8 @@ What you cannot do in this version:
 - Read a voxel volume from the world-geometry queries (`support`, `segment`, `push_disc`). Those
   calls exist for the heightfield and for mesh layers. They do not read a voxel core, because
   that core is not in the tree.
-- Load a `.voxfield`. The name `.fvox` is the cooked far proxy (`docs/formats/voxel-far.md`). It is not the voxel-core file.
-- Author a volume by dropping a file in the project. A `Volume` layer with no host-supplied field is refused with `cook_not_built`.
+- Load a `.voxfield`. The name `.fvox` is the cooked far proxy (`docs/formats/voxel-far.md`). It is not the voxel-core file. The Volume-layer reader for `.voxfield` is parked (ADR-13978) until that format is registered.
+- Author a volume by dropping a file in the project. A canonical `Volume` layer with no host-supplied field is refused with `cook_not_built`. A render-only Volume layer already passes `sdf` to `read_file`; a missing path is `input_missing`.
 
 A crater or a berm on the heightfield is a terrain edit, not a voxel volume. An overhang that
 stands above the ground is not a volume layer either: the cook clips the mesh to the ground.
@@ -182,7 +182,7 @@ There is no volume file format yet, so the host passes the field to the cook:
 `regia_asset_pipeline::terrain_mesh_layers::cook_mesh_layers_with_volumes(&request, &volumes)`,
 where each `VolumeSource { sdf, field, bounds, fingerprint }` gives the `SdfField` for one `sdf`
 name, the world box to mesh, and bytes that identify the field for the cook's input hash. A
-`Volume` layer without a source is refused with `cook_not_built`.
+canonical `Volume` layer without a source is refused with `cook_not_built`.
 
 The cook meshes the field (minus `iso`) with `mesh_chunk` on one grid of `cell_m` cells, then
 keeps only what lies under the LOD-0 ground: a triangle that crosses the ground is split where
@@ -200,3 +200,7 @@ source. Errors: `meshlayers_volume_mesh` (the mesher refused the field),
 `meshlayers_volume_grid` (empty box, bad `cell_m` or `iso`), `meshlayers_volume_mouths` (the
 loops do not match `fills`, do not close inside the box, or a loop is not star-shaped from its
 mean point).
+
+A `.voxfield` path in `sdf` is not a file the cook opens for a canonical Volume layer (ADR-13978). The string is the host key above. A render-only Volume layer already passes `sdf` to `read_file`; a missing path is `input_missing`. The reader
+that would decode a registered `voxel-field` file into a `VolumeSource` is specified and parked in
+`docs/design/voxfield-volume-source.md`. That park is the reader only. It is not the O-VOXEL park. V-01 through V-08 still wait on the voxel-core sign-off. Until then, pass the field yourself.

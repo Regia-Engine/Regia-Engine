@@ -243,3 +243,64 @@ fn existing_float_rule_cannot_be_waived_by_a_string() {
     let found = scan_source("step.rs", source, false);
     assert!(found.iter().any(|f| f.rule == "std_float_fn"), "{found:?}");
 }
+
+/// The ported physics helpers' deny list (std transcendentals and fused multiply-add) is a subset of
+/// [`FORBIDDEN_METHODS`], so the scan enforces it on every closure crate (ADR-14205).
+#[test]
+fn ported_physics_deny_list_is_covered() {
+    const DENY: &[&str] = &[
+        "sin", "cos", "tan", "asin", "acos", "atan", "atan2", "sin_cos", "sinh", "cosh", "tanh", "asinh",
+        "acosh", "atanh", "exp", "exp2", "exp_m1", "ln", "ln_1p", "log", "log2", "log10", "powf", "hypot",
+        "cbrt", "mul_add",
+    ];
+    let missing: Vec<&str> = DENY
+        .iter()
+        .copied()
+        .filter(|m| !FORBIDDEN_METHODS.contains(m))
+        .collect();
+    assert!(missing.is_empty(), "not denied: {missing:?}");
+}
+
+/// A planted `f32::sin`, `mul_add` and other std float calls in a physics-core source file are flagged;
+/// the same calls in comments, strings and `#[cfg(test)]` items are not (ADR-14205).
+#[test]
+fn planted_std_float_calls_in_the_physics_core_are_flagged() {
+    let source = "\
+pub fn step(x: f32, a: f32, b: f32) -> f32 {
+    let s = f32::sin(x);
+    let f = a.mul_add(b, s);
+    let w: Vec<f32> = [x].iter().copied().map(f32::exp2).collect();
+    // x.cos() in a comment
+    let note = \"y.tan()\";
+    f + w[0] + x.powf(a)
+}
+#[cfg(test)]
+mod tests {
+    fn reference(x: f32) -> f32 { x.sin_cos().0 }
+}
+";
+    let found = scan_source("crates/regia_phys_core/src/fixture.rs", source, false);
+    let hits: Vec<(usize, &str, &str)> = found.iter().map(|f| (f.line, f.rule, f.what.as_str())).collect();
+    for want in [
+        (2, "std_float_fn", "sin"),
+        (3, "std_float_fn", "mul_add"),
+        (4, "std_float_fn", "exp2"),
+        (7, "std_float_fn", "powf"),
+    ] {
+        assert!(hits.contains(&want), "missing {want:?}: {hits:?}");
+    }
+    assert!(
+        hits.iter().all(|&(line, _, _)| [2, 3, 4, 7].contains(&line)),
+        "{hits:?}"
+    );
+
+    // The physics core is in the lockstep closure, so the scan reaches its sources.
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("xtask parent");
+    let closure = load_closure(root).expect("closure loads");
+    assert!(
+        closure.crates.iter().any(|c| c.path == "crates/regia_phys_core"),
+        "regia_phys_core left the closure"
+    );
+}

@@ -360,6 +360,20 @@ pub(crate) fn apply_rumble_android(gamepads: &mut Gamepads) {
     }
 }
 
+/// One gamepad change read outside the input layer (by `PadReader` on desktop builds with the
+/// `devices` feature): the same platform messages the input plugin's backend writes.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PadEvent {
+    /// A pad appeared.
+    Connected(GamepadConnected),
+    /// A pad went away.
+    Disconnected(GamepadDisconnected),
+    /// A button changed.
+    Button(GamepadButtonChanged),
+    /// An axis moved.
+    Axis(GamepadAxisChanged),
+}
+
 // ---------------------------------------------------------------------------
 // Desktop backend: gilrs
 // ---------------------------------------------------------------------------
@@ -490,6 +504,169 @@ mod gilrs_backend {
         }
     }
 
+    /// Drains gilrs' queued events into `out` as platform gamepad messages, in arrival order.
+    /// Returns the devices this drain announced (`Connected`).
+    fn drain_events(
+        gilrs: &mut Gilrs,
+        trigger_ranges: &mut std::collections::BTreeMap<(u64, GamepadAxis), TriggerRange>,
+        out: &mut Vec<PadEvent>,
+    ) -> BTreeSet<u64> {
+        let mut announced = BTreeSet::new();
+        while let Some(gilrs::Event { id, event, .. }) = gilrs.next_event() {
+            let device = usize::from(id) as u64;
+            match event {
+                EventType::Connected => {
+                    announced.insert(device);
+                    let name = gilrs.gamepad(id).name().to_string();
+                    tracing::info!(target: "regia_input", "gamepad {device} connected: {name}");
+                    out.push(PadEvent::Connected(GamepadConnected { device, name }));
+                }
+                EventType::Disconnected => {
+                    tracing::info!(target: "regia_input", "gamepad {device} disconnected");
+                    out.push(PadEvent::Disconnected(GamepadDisconnected { device }));
+                }
+                EventType::ButtonPressed(button, _) => {
+                    if let Some(mapped) = map_button(button) {
+                        out.push(PadEvent::Button(GamepadButtonChanged {
+                            device,
+                            button: mapped,
+                            state: ButtonState::Pressed,
+                            value: 1.0,
+                        }));
+                    }
+                }
+                EventType::ButtonReleased(button, _) => {
+                    if let Some(mapped) = map_button(button) {
+                        out.push(PadEvent::Button(GamepadButtonChanged {
+                            device,
+                            button: mapped,
+                            state: ButtonState::Released,
+                            value: 0.0,
+                        }));
+                    }
+                }
+                EventType::ButtonChanged(button, value, _) => {
+                    if let Some(mapped) = map_button(button) {
+                        out.push(PadEvent::Button(GamepadButtonChanged {
+                            device,
+                            button: mapped,
+                            state: button_state(value),
+                            value,
+                        }));
+                    }
+                }
+                EventType::AxisChanged(axis, value, _) => {
+                    if let Some(mapped) = map_axis(axis) {
+                        // gilrs reports stick Y with up = +1 through its gamepad DB; triggers
+                        // (LeftZ/RightZ) arrive as −1..1 on some pads and 0..1 on others, with
+                        // the range latched per pad and axis once a negative sample proves it.
+                        let value = match mapped {
+                            GamepadAxis::LeftTrigger | GamepadAxis::RightTrigger => {
+                                normalize_trigger_for(trigger_ranges, device, mapped, value)
+                            }
+                            _ => value,
+                        };
+                        out.push(PadEvent::Axis(GamepadAxisChanged {
+                            device,
+                            axis: mapped,
+                            value,
+                        }));
+                    }
+                }
+                _ => {}
+            }
+        }
+        announced
+    }
+
+    /// Reads the machine's gamepads outside an app's input layer (the editor reads them to
+    /// forward to a Game tab's process): the same gilrs translation as the input plugin's
+    /// backend, handed back as [`PadEvent`]s. Not `Send` on every platform: keep it on the thread
+    /// that created it (a non-send resource).
+    pub struct PadReader {
+        context: GilrsContext,
+        known: BTreeSet<u64>,
+    }
+
+    impl Default for PadReader {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    impl std::fmt::Debug for PadReader {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("PadReader")
+                .field("available", &self.available())
+                .field("known", &self.known)
+                .finish()
+        }
+    }
+
+    impl PadReader {
+        /// Opens the platform's gamepads; [`Self::available`] is false when that failed (no
+        /// udev in a container, a headless CI host): `read` then answers nothing.
+        #[must_use]
+        pub fn new() -> Self {
+            let gilrs = match Gilrs::new() {
+                Ok(gilrs) => Some(gilrs),
+                Err(err) => {
+                    tracing::info!(target: "regia_input", "pad reader: gamepads unavailable (gilrs: {err})");
+                    None
+                }
+            };
+            Self {
+                context: GilrsContext::new(gilrs),
+                known: BTreeSet::new(),
+            }
+        }
+
+        /// Whether the platform's gamepads could be opened.
+        #[must_use]
+        pub fn available(&self) -> bool {
+            self.context.gilrs.is_some()
+        }
+
+        /// The changes since the last read, in arrival order. A pad that was already connected
+        /// when the reader opened (or that a driver listed without an event) is announced with
+        /// a `Connected` first.
+        pub fn read(&mut self) -> Vec<PadEvent> {
+            let GilrsContext {
+                gilrs,
+                trigger_ranges,
+            } = &mut self.context;
+            let Some(gilrs) = gilrs.as_mut() else {
+                return Vec::new();
+            };
+            let mut out = Vec::new();
+            let announced = drain_events(gilrs, trigger_ranges, &mut out);
+            for event in &out {
+                match event {
+                    PadEvent::Connected(c) => {
+                        self.known.insert(c.device);
+                    }
+                    PadEvent::Disconnected(d) => {
+                        self.known.remove(&d.device);
+                    }
+                    _ => {}
+                }
+            }
+            for (id, pad) in gilrs.gamepads() {
+                let device = usize::from(id) as u64;
+                if !announced.contains(&device) && self.known.insert(device) {
+                    out.insert(
+                        0,
+                        PadEvent::Connected(GamepadConnected {
+                            device,
+                            name: pad.name().to_string(),
+                        }),
+                    );
+                }
+            }
+            out
+        }
+    }
+
     /// `PreUpdate` (set [`crate::InputSet::Backends`]): polls gilrs and translates its events
     /// into the platform's gamepad messages. Every poll reconciles the connected pad list. Rumble requests queued on [`Gamepads`] are applied here too.
     #[tracing::instrument(target = "regia_input", level = "trace", skip_all)]
@@ -515,69 +692,22 @@ mod gilrs_backend {
             gamepads.rumble.clear();
             return;
         };
-        let mut announced = BTreeSet::new();
-        while let Some(gilrs::Event { id, event, .. }) = gilrs.next_event() {
-            let device = usize::from(id) as u64;
+        let mut events = Vec::new();
+        let announced = drain_events(gilrs, trigger_ranges, &mut events);
+        for event in events {
             match event {
-                EventType::Connected => {
-                    announced.insert(device);
-                    let name = gilrs.gamepad(id).name().to_string();
-                    tracing::info!(target: "regia_input", "gamepad {device} connected: {name}");
-                    connected.write(GamepadConnected { device, name });
+                PadEvent::Connected(m) => {
+                    connected.write(m);
                 }
-                EventType::Disconnected => {
-                    tracing::info!(target: "regia_input", "gamepad {device} disconnected");
-                    disconnected.write(GamepadDisconnected { device });
+                PadEvent::Disconnected(m) => {
+                    disconnected.write(m);
                 }
-                EventType::ButtonPressed(button, _) => {
-                    if let Some(mapped) = map_button(button) {
-                        buttons.write(GamepadButtonChanged {
-                            device,
-                            button: mapped,
-                            state: ButtonState::Pressed,
-                            value: 1.0,
-                        });
-                    }
+                PadEvent::Button(m) => {
+                    buttons.write(m);
                 }
-                EventType::ButtonReleased(button, _) => {
-                    if let Some(mapped) = map_button(button) {
-                        buttons.write(GamepadButtonChanged {
-                            device,
-                            button: mapped,
-                            state: ButtonState::Released,
-                            value: 0.0,
-                        });
-                    }
+                PadEvent::Axis(m) => {
+                    axes.write(m);
                 }
-                EventType::ButtonChanged(button, value, _) => {
-                    if let Some(mapped) = map_button(button) {
-                        buttons.write(GamepadButtonChanged {
-                            device,
-                            button: mapped,
-                            state: button_state(value),
-                            value,
-                        });
-                    }
-                }
-                EventType::AxisChanged(axis, value, _) => {
-                    if let Some(mapped) = map_axis(axis) {
-                        // gilrs reports stick Y with up = +1 through its gamepad DB; triggers
-                        // (LeftZ/RightZ) arrive as −1..1 on some pads and 0..1 on others, with
-                        // the range latched per pad and axis once a negative sample proves it.
-                        let value = match mapped {
-                            GamepadAxis::LeftTrigger | GamepadAxis::RightTrigger => {
-                                normalize_trigger_for(trigger_ranges, device, mapped, value)
-                            }
-                            _ => value,
-                        };
-                        axes.write(GamepadAxisChanged {
-                            device,
-                            axis: mapped,
-                            value,
-                        });
-                    }
-                }
-                _ => {}
             }
         }
         // Some desktop drivers update their list without a Connected event. Reconcile every
@@ -759,9 +889,23 @@ mod gilrs_backend {
                 .unwrap_or(false);
             assert!(seen);
         }
+
+        /// A reader whose platform pads could not be opened reads nothing and says so.
+        #[test]
+        fn a_pad_reader_without_platform_pads_reads_nothing() {
+            let mut reader = PadReader {
+                context: GilrsContext::new(None),
+                known: BTreeSet::new(),
+            };
+            assert!(!reader.available());
+            assert!(reader.read().is_empty());
+            assert!(reader.read().is_empty());
+        }
     }
 }
 
+#[cfg(all(feature = "devices", not(target_os = "android")))]
+pub use gilrs_backend::PadReader;
 #[cfg(all(feature = "devices", not(target_os = "android")))]
 pub(crate) use gilrs_backend::{GilrsContext, install_context, poll_gilrs};
 

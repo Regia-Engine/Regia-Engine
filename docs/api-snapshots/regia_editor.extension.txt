@@ -49,7 +49,7 @@ extension::ExtensionLoadError impl PartialEq	derive(PartialEq)
 extension::ExtensionLoadError::code	pub fn code(&self) -> &'static str
 extension::InspectorCustomization	pub struct InspectorCustomization { pub type_path: String, pub draw: InspectorDraw }
 extension::InspectorCustomization impl Clone	derive(Clone)
-extension::LoadedExtension	pub struct LoadedExtension { pub extension: Arc<dyn RegiaExtension>, pub stamp: ExtensionStamp, pub library: PathBuf }
+extension::LoadedExtension	pub struct LoadedExtension { pub extension: Arc<dyn RegiaExtension>, pub stamp: ExtensionStamp, pub identity: ExtensionIdentity, pub library: PathBuf }
 extension::PanelDesc	pub struct PanelDesc { pub id: String, pub title_key: String, pub dock_region: DockRegion, pub draw: PanelDraw }
 extension::PanelDesc impl Clone	derive(Clone)
 extension::ToolExtensionContext	pub struct ToolExtensionContext<'c, 'a> { .. }
@@ -57,14 +57,18 @@ extension::ToolExtensionContext impl Deref	impl<'a> Deref for ToolExtensionConte
 extension::ToolExtensionContext impl DerefMut	impl DerefMut for ToolExtensionContext<'_, '_>
 extension::ToolExtensionContext::new	impl<'c, 'a> ToolExtensionContext<'c, 'a>: pub fn new(_: &'c mut ExtensionContext<'a>) -> Result<Self, ExtensionError>
 extension::ToolExtensionContext::register_asset_tool	impl<'c, 'a> ToolExtensionContext<'c, 'a>: pub fn register_asset_tool(&mut self, _: AssetToolDesc) -> Result<(), ExtensionError>
+extension::ToolExtensionContext::register_asset_validator	impl<'c, 'a> ToolExtensionContext<'c, 'a>: pub fn register_asset_validator(&mut self, _: Box<dyn Validator>) -> Result<(), ExtensionError>
 extension::ToolExtensionContext::register_build_hook	impl<'c, 'a> ToolExtensionContext<'c, 'a>: pub fn register_build_hook(&mut self, _: BuildHookDesc) -> Result<(), ExtensionError>
 extension::ToolExtensionContext::register_component_action	pub fn register_component_action(&mut self, _: crate::inspector::actions::ComponentAction) -> Result<(), ExtensionError>
 extension::ToolExtensionContext::register_editor_action	impl<'c, 'a> ToolExtensionContext<'c, 'a>: pub fn register_editor_action(&mut self, _: ActionDesc) -> Result<(), ExtensionError>
 extension::ToolExtensionContext::register_editor_panel	impl<'c, 'a> ToolExtensionContext<'c, 'a>: pub fn register_editor_panel(&mut self, _: PanelDesc) -> Result<(), ExtensionError>
+extension::ToolExtensionContext::register_event_handler	impl<'c, 'a> ToolExtensionContext<'c, 'a>: pub fn register_event_handler(&mut self, _: EventHandlerDesc) -> Result<(), ExtensionError>
 extension::ToolExtensionContext::register_importer	impl<'c, 'a> ToolExtensionContext<'c, 'a>: pub fn register_importer(&mut self, _: Box<dyn Importer>) -> Result<(), ExtensionError>
 extension::ToolExtensionContext::register_inspector	impl<'c, 'a> ToolExtensionContext<'c, 'a>: pub fn register_inspector(&mut self, _: InspectorCustomization) -> Result<(), ExtensionError>
+extension::ToolExtensionContext::register_loc_gather_source	impl<'c, 'a> ToolExtensionContext<'c, 'a>: pub fn register_loc_gather_source(&mut self, _: LocGatherSourceDesc) -> Result<(), ExtensionError>
 extension::ToolExtensionContext::register_overlay	impl<'c, 'a> ToolExtensionContext<'c, 'a>: pub fn register_overlay(&mut self, _: OverlayDesc) -> Result<(), ExtensionError>
 extension::ToolExtensionContext::register_setting	impl<'c, 'a> ToolExtensionContext<'c, 'a>: pub fn register_setting(&mut self, _: SettingDesc) -> Result<(), ExtensionError>
+extension::ToolExtensionContext::register_startup	impl<'c, 'a> ToolExtensionContext<'c, 'a>: pub fn register_startup(&mut self, _: StartupDesc) -> Result<(), ExtensionError>
 extension::ToolExtensionContext::register_viewport_tool	impl<'c, 'a> ToolExtensionContext<'c, 'a>: pub fn register_viewport_tool(&mut self, _: ViewportToolDesc) -> Result<(), ExtensionError>
 extension::ToolExtensionContext::register_workspace	impl<'c, 'a> ToolExtensionContext<'c, 'a>: pub fn register_workspace(&mut self, _: WorkspaceDesc) -> Result<(), ExtensionError>
 extension::actions	pub mod actions
@@ -171,6 +175,76 @@ extension::context::WorkspaceDesc impl Clone	derive(Clone)
 extension::context::WorkspaceDesc impl Debug	derive(Debug)
 extension::context::WorkspaceDesc impl PartialEq	derive(PartialEq)
 extension::context::live_workspaces	pub fn live_workspaces(_: &World) -> impl Iterator<Item = (&str, &WorkspaceDesc)>
+extension::events	pub mod events
+extension::events::EditorEvent	pub enum EditorEvent { LevelOpened { path: Option<String> }, LevelSaved { path: String }, LevelClosed { path: Option<String> }, AssetImported { path: String }, AssetSaved { path: String }, AssetMoved { from: String, to: String }, AssetDeleted { path: String }, SelectionChanged { entities: Vec<Entity> }, PlayStarted { kind: String }, PlayStopped }
+extension::events::EditorEvent impl Clone	derive(Clone)
+extension::events::EditorEvent impl Debug	derive(Debug)
+extension::events::EditorEvent impl Eq	derive(Eq)
+extension::events::EditorEvent impl PartialEq	derive(PartialEq)
+extension::events::EditorEvent::data	pub fn data(&self) -> Value
+extension::events::EditorEvent::kind	pub fn kind(&self) -> EditorEventKind
+extension::events::EditorEventBus	pub struct EditorEventBus { .. }
+extension::events::EditorEventBus impl Default	derive(Default)
+extension::events::EditorEventBus impl Resource	derive(Resource)
+extension::events::EditorEventBus::failures	pub fn failures(&self) -> impl Iterator<Item = &HandlerFailure>
+extension::events::EditorEventBus::import_inbox	pub fn import_inbox(&self) -> ImportInbox
+extension::events::EditorEventBus::last_seq	pub fn last_seq(&self) -> u64
+extension::events::EditorEventBus::poll	pub fn poll(&mut self, _: u64, _: usize) -> Option<(Vec<EditorEventRecord>, u64)>
+extension::events::EditorEventBus::startup_outcomes	pub fn startup_outcomes(&self) -> &[StartupOutcome]
+extension::events::EditorEventBus::subscribe	pub fn subscribe(&mut self, _: Vec<EditorEventKind>) -> u64
+extension::events::EditorEventBus::unsubscribe	pub fn unsubscribe(&mut self, _: u64) -> bool
+extension::events::EditorEventKind	pub enum EditorEventKind { LevelOpened, LevelSaved, LevelClosed, AssetImported, AssetSaved, AssetMoved, AssetDeleted, SelectionChanged, PlayStarted, PlayStopped }
+extension::events::EditorEventKind impl Clone	derive(Clone)
+extension::events::EditorEventKind impl Copy	derive(Copy)
+extension::events::EditorEventKind impl Debug	derive(Debug)
+extension::events::EditorEventKind impl Eq	derive(Eq)
+extension::events::EditorEventKind impl Hash	derive(Hash)
+extension::events::EditorEventKind impl Ord	derive(Ord)
+extension::events::EditorEventKind impl PartialEq	derive(PartialEq)
+extension::events::EditorEventKind impl PartialOrd	derive(PartialOrd)
+extension::events::EditorEventKind::ALL	pub const ALL: [Self; 10]
+extension::events::EditorEventKind::name	pub fn name(self) -> &'static str
+extension::events::EditorEventKind::parse	pub fn parse(_: &str) -> Option<Self>
+extension::events::EditorEventRecord	pub struct EditorEventRecord { pub seq: u64, pub event: EditorEvent }
+extension::events::EditorEventRecord impl Clone	derive(Clone)
+extension::events::EditorEventRecord impl Debug	derive(Debug)
+extension::events::EditorEventRecord impl Eq	derive(Eq)
+extension::events::EditorEventRecord impl PartialEq	derive(PartialEq)
+extension::events::EditorEventRecord::to_json	pub fn to_json(&self) -> Value
+extension::events::EventHandlerDesc	pub struct EventHandlerDesc { pub id: String, pub kinds: Vec<EditorEventKind>, pub run: EventRun }
+extension::events::EventHandlerDesc impl Clone	derive(Clone)
+extension::events::EventHandlerDesc::new	pub fn new(_: impl Into<String>, _: EventRun) -> Self
+extension::events::EventHandlerDesc::takes	pub fn takes(&self, _: EditorEventKind) -> bool
+extension::events::EventRun	pub type EventRun = Arc<dyn Fn(&mut World, &EditorEventRecord) -> Result<(), String> + Send + Sync>
+extension::events::HandlerFailure	pub struct HandlerFailure { pub handler: String, pub seq: u64, pub message: String }
+extension::events::HandlerFailure impl Clone	derive(Clone)
+extension::events::HandlerFailure impl Debug	derive(Debug)
+extension::events::HandlerFailure impl Eq	derive(Eq)
+extension::events::HandlerFailure impl PartialEq	derive(PartialEq)
+extension::events::ImportInbox	pub type ImportInbox = Arc<Mutex<Vec<String>>>
+extension::events::MAX_SUBSCRIPTIONS	pub const MAX_SUBSCRIPTIONS: usize
+extension::events::SUBSCRIPTION_CAPACITY	pub const SUBSCRIPTION_CAPACITY: usize
+extension::events::StartupDesc	pub struct StartupDesc { pub id: String, pub title: String, pub run: StartupRun }
+extension::events::StartupDesc impl Clone	derive(Clone)
+extension::events::StartupOutcome	pub struct StartupOutcome { pub id: String, pub owner: String, pub project: PathBuf, pub result: Result<String, String> }
+extension::events::StartupOutcome impl Clone	derive(Clone)
+extension::events::StartupOutcome impl Debug	derive(Debug)
+extension::events::StartupOutcome impl Eq	derive(Eq)
+extension::events::StartupOutcome impl PartialEq	derive(PartialEq)
+extension::events::StartupRun	pub type StartupRun = Arc<dyn Fn(&mut World) -> Result<String, String> + Send + Sync>
+extension::events::asset_deleted	pub fn asset_deleted(_: &mut World, _: &str)
+extension::events::assets_imported	pub fn assets_imported<S: AsRef<str>>(_: &mut World, _: &[S])
+extension::events::dispatch	pub fn dispatch(_: &mut World)
+extension::events::emit	pub fn emit(_: &mut World, _: EditorEvent)
+extension::events::enable_dispatch	pub fn enable_dispatch(_: &mut World)
+extension::events::handlers	pub fn handlers(_: &World) -> Vec<(String, EventHandlerDesc)>
+extension::events::level_saved	pub fn level_saved(_: &mut World, _: &Path)
+extension::events::methods	pub fn methods() -> Vec<(MethodSchema, Handler)>
+extension::events::note_imported	pub fn note_imported<S: AsRef<str>>(_: &World, _: &[S])
+extension::events::observe	pub fn observe(_: &mut World)
+extension::events::push_imported	pub fn push_imported<S: AsRef<str>>(_: &ImportInbox, _: &[S])
+extension::events::shown_path	pub fn shown_path(_: &World, _: &Path) -> String
+extension::events::startup_entries	pub fn startup_entries(_: &World) -> Vec<(String, StartupDesc)>
 extension::expected_stamp	pub fn expected_stamp(_: &[u8], _: &Path) -> ExtensionStamp
 extension::hooks	pub mod hooks
 extension::hooks::BuildHookDesc	pub struct BuildHookDesc { pub id: String, pub title: String, pub stage: HookStage, pub run: HookRun }
@@ -228,6 +302,7 @@ extension::load::HostStd impl Debug	derive(Debug)
 extension::load::HostStd impl Eq	derive(Eq)
 extension::load::HostStd impl PartialEq	derive(PartialEq)
 extension::load::LoadedExtension	pub use extension::LoadedExtension
+extension::load::check_library	pub fn check_library(_: &Path, _: &ExtensionStamp, _: &str) -> Result<(ExtensionStamp, ExtensionIdentity), ExtensionLoadError>
 extension::load::check_library_file	pub fn check_library_file(_: &Path, _: &ExtensionStamp) -> Result<ExtensionStamp, ExtensionLoadError>
 extension::load::entry_calls	pub fn entry_calls() -> u64
 extension::load::expected_stamp	pub use extension::expected_stamp
@@ -236,6 +311,29 @@ extension::load::host_links_dynamic_std	pub fn host_links_dynamic_std() -> HostS
 extension::load::load_extension	pub use extension::load_extension
 extension::load::std_verdict	pub fn std_verdict(_: &[u8]) -> HostStd
 extension::load_extension	pub fn load_extension(_: &Path, _: &ExtensionStamp, _: &Path, _: &str, _: u64) -> Result<LoadedExtension, ExtensionLoadError>
+extension::loc_sources	pub mod loc_sources
+extension::loc_sources::LocGatherSourceDesc	pub struct LocGatherSourceDesc { pub id: String, pub title: String, pub suffixes: Vec<String>, pub scan: LocScanRun }
+extension::loc_sources::LocGatherSourceDesc impl Clone	derive(Clone)
+extension::loc_sources::LocGatherSourceDesc impl Debug	impl Debug for LocGatherSourceDesc
+extension::loc_sources::LocScanRun	pub type LocScanRun = Arc<dyn Fn(&str) -> Vec<(String, u32)> + Send + Sync>
+extension::loc_sources::check_suffix	pub fn check_suffix(_: &str) -> Result<String, String>
+extension::loc_sources::methods	pub fn methods() -> Vec<(MethodSchema, Handler)>
+extension::loc_sources::sources	pub fn sources(_: &World) -> Vec<(String, LocGatherSourceDesc)>
+extension::loc_sources::with_formats	pub fn with_formats<R>(_: &[(String, LocGatherSourceDesc)], _: impl FnOnce(&[GatherFormat<'_>]) -> R) -> R
+extension::new_dialog	pub mod new_dialog
+extension::new_dialog::NewExtensionForm	pub struct NewExtensionForm { .. }
+extension::new_dialog::NewExtensionForm impl Clone	derive(Clone)
+extension::new_dialog::NewExtensionForm impl Debug	derive(Debug)
+extension::new_dialog::NewExtensionForm impl Default	impl Default for NewExtensionForm
+extension::new_dialog::NewExtensionForm impl Resource	derive(Resource)
+extension::new_dialog::NewExtensionForm.open	pub open: bool
+extension::new_dialog::NewExtensionForm.request	pub request: ScaffoldRequest
+extension::new_dialog::NewExtensionForm::opened	pub fn opened(_: ScaffoldRequest) -> Self
+extension::new_dialog::apply_create	pub fn apply_create(_: &mut World, _: &ScaffoldRequest) -> String
+extension::new_dialog::check	pub fn check(_: &World, _: &ScaffoldRequest) -> Vec<ScaffoldError>
+extension::new_dialog::create	pub fn create(_: &mut World, _: &ScaffoldRequest) -> Result<PathBuf, ScaffoldError>
+extension::new_dialog::methods	pub fn methods() -> Vec<(MethodSchema, Handler)>
+extension::new_dialog::new_extension_form	pub fn new_extension_form(_: &mut egui::Ui, _: &mut World) -> Option<ScaffoldRequest>
 extension::panel	pub mod panel
 extension::panel::ExtensionsPanelState	pub struct ExtensionsPanelState { .. }
 extension::panel::ExtensionsPanelState impl Default	derive(Default)
@@ -248,6 +346,36 @@ extension::panel::extensions_panel	pub fn extensions_panel(_: &mut egui::Ui, _: 
 extension::panel::grants_needed	pub fn grants_needed(_: &Value) -> Vec<String>
 extension::panel::inspector_for	pub fn inspector_for(_: &World, _: &str) -> Option<(String, InspectorDraw)>
 extension::panel::tab_changes	pub fn tab_changes(_: &World, _: &[&'static str]) -> (Vec<(&'static str, &'static str)>, Vec<&'static str>)
+extension::presets	pub mod presets
+extension::presets::Applied	pub struct Applied { pub applied: Vec<String>, pub skipped: Vec<(String, String)> }
+extension::presets::Applied impl Clone	derive(Clone)
+extension::presets::Applied impl Debug	derive(Debug)
+extension::presets::Applied impl Default	derive(Default)
+extension::presets::Applied impl PartialEq	derive(PartialEq)
+extension::presets::NAME_MAX	pub const NAME_MAX: usize
+extension::presets::Preset	pub struct Preset { pub extension: String, pub scope: SettingScope, pub name: String, pub values: BTreeMap<String, PrefValue> }
+extension::presets::Preset impl Clone	derive(Clone)
+extension::presets::Preset impl Debug	derive(Debug)
+extension::presets::Preset impl PartialEq	derive(PartialEq)
+extension::presets::PresetError	pub enum PresetError { BadName(String), NotFound(String), NoSettings(String), NoProject }
+extension::presets::PresetError impl Clone	derive(Clone)
+extension::presets::PresetError impl Debug	derive(Debug)
+extension::presets::PresetError impl Eq	derive(Eq)
+extension::presets::PresetError impl PartialEq	derive(PartialEq)
+extension::presets::PresetError::code	pub fn code(&self) -> &'static str
+extension::presets::PresetError::message	pub fn message(&self) -> String
+extension::presets::PresetRows	pub struct PresetRows { .. }
+extension::presets::PresetRows impl Clone	derive(Clone)
+extension::presets::PresetRows impl Debug	derive(Debug)
+extension::presets::PresetRows impl Default	derive(Default)
+extension::presets::PresetRows impl Resource	derive(Resource)
+extension::presets::apply	pub fn apply(_: &mut World, _: &str, _: SettingScope, _: &str) -> Result<Applied, PresetError>
+extension::presets::check_name	pub fn check_name(_: &str) -> Result<String, PresetError>
+extension::presets::delete	pub fn delete(_: &mut World, _: &str, _: SettingScope, _: &str) -> Result<(), PresetError>
+extension::presets::methods	pub fn methods() -> Vec<(MethodSchema, Handler)>
+extension::presets::preset_row	pub fn preset_row(_: &mut egui::Ui, _: &mut World, _: SettingScope, _: &str)
+extension::presets::presets	pub fn presets(_: &World, _: SettingScope, _: Option<&str>) -> Vec<Preset>
+extension::presets::save	pub fn save(_: &mut World, _: &str, _: SettingScope, _: &str) -> Result<Preset, PresetError>
 extension::settings	pub mod settings
 extension::settings::ProjectSettingValues	pub struct ProjectSettingValues { pub values: BTreeMap<String, Option<PrefValue>> }
 extension::settings::ProjectSettingValues impl Clone	derive(Clone)
@@ -286,6 +414,70 @@ extension::settings::reset	pub fn reset(_: &mut World, _: &str) -> Result<PrefVa
 extension::settings::set	pub fn set(_: &mut World, _: &str, _: &PrefValue) -> Result<PrefValue, SettingError>
 extension::settings::settings	pub fn settings(_: &World) -> Vec<(String, SettingDesc)>
 extension::settings::settings_section	pub fn settings_section(_: &mut egui::Ui, _: &mut World, _: SettingScope, _: &str)
+extension::ui_kit	pub mod ui_kit
+extension::ui_kit::ConfirmAnswer	pub type ConfirmAnswer = Box<dyn FnOnce(&mut World, &str) + Send + Sync>
+extension::ui_kit::ConfirmRequest	pub struct ConfirmRequest { pub id: String, pub title: String, pub message: String, pub buttons: Vec<DialogButton>, pub default: String }
+extension::ui_kit::ConfirmRequest impl Clone	derive(Clone)
+extension::ui_kit::ConfirmRequest impl Debug	derive(Debug)
+extension::ui_kit::ConfirmRequest impl Eq	derive(Eq)
+extension::ui_kit::ConfirmRequest impl PartialEq	derive(PartialEq)
+extension::ui_kit::ConfirmRequest::message	pub fn message(_: impl Into<String>, _: impl Into<String>, _: impl Into<String>) -> Self
+extension::ui_kit::ConfirmRequest::yes_no	pub fn yes_no(_: impl Into<String>, _: impl Into<String>, _: impl Into<String>, _: bool) -> Self
+extension::ui_kit::DialogButton	pub struct DialogButton { pub key: String, pub label: String }
+extension::ui_kit::DialogButton impl Clone	derive(Clone)
+extension::ui_kit::DialogButton impl Debug	derive(Debug)
+extension::ui_kit::DialogButton impl Eq	derive(Eq)
+extension::ui_kit::DialogButton impl PartialEq	derive(PartialEq)
+extension::ui_kit::DialogButton::new	pub fn new(_: impl Into<String>, _: impl Into<String>) -> Self
+extension::ui_kit::ProgressTask	pub struct ProgressTask { .. }
+extension::ui_kit::ProgressTask impl Clone	derive(Clone)
+extension::ui_kit::ProgressTask impl Debug	derive(Debug)
+extension::ui_kit::ProgressTask::finish	pub fn finish(&self)
+extension::ui_kit::ProgressTask::id	pub fn id(&self) -> &str
+extension::ui_kit::ProgressTask::is_cancelled	pub fn is_cancelled(&self) -> bool
+extension::ui_kit::ProgressTask::set_label	pub fn set_label(&self, _: impl Into<String>)
+extension::ui_kit::ProgressTask::set_progress	pub fn set_progress(&self, _: f32)
+extension::ui_kit::ToolUi	pub struct ToolUi { .. }
+extension::ui_kit::ToolUi impl Default	derive(Default)
+extension::ui_kit::ToolUi impl Resource	derive(Resource)
+extension::ui_kit::UiKitError	pub enum UiKitError { BadId(String), Busy(String), BadButtons(String) }
+extension::ui_kit::UiKitError impl Clone	derive(Clone)
+extension::ui_kit::UiKitError impl Debug	derive(Debug)
+extension::ui_kit::UiKitError impl Display	impl Display for UiKitError
+extension::ui_kit::UiKitError impl Eq	derive(Eq)
+extension::ui_kit::UiKitError impl Error	impl Error for UiKitError
+extension::ui_kit::UiKitError impl PartialEq	derive(PartialEq)
+extension::ui_kit::UiKitError::code	pub fn code(&self) -> &'static str
+extension::ui_kit::asset_picker	pub fn asset_picker(_: &mut egui::Ui, _: &str, _: &str, _: &mut String, _: &[(String, ContentKind)]) -> bool
+extension::ui_kit::confirm	pub fn confirm(_: &mut World, _: ConfirmRequest, _: impl FnOnce(&mut World, &str) + Send + Sync + 'static) -> Result<(), UiKitError>
+extension::ui_kit::dialog_open	pub fn dialog_open(_: &World, _: &str) -> bool
+extension::ui_kit::form	pub fn form<T>(_: &mut World, _: &str, _: impl Into<String>, _: T, _: impl FnOnce(&mut World, Option<T>) + Send + Sync + 'static) -> Result<(), UiKitError> where T: Reflect + Serialize + DeserializeOwned + Send + Sync + 'static
+extension::ui_kit::methods	pub fn methods() -> Vec<(MethodSchema, Handler)>
+extension::ui_kit::start_progress	pub fn start_progress(_: &mut World, _: &str, _: impl Into<String>) -> Result<ProgressTask, UiKitError>
+extension::ui_kit::sync	pub fn sync(_: &mut World)
+extension::ui_kit::window	pub fn window(_: &egui::Context, _: &mut World)
+extension::validators	pub mod validators
+extension::validators::AssetEntry	pub use regia_asset_pipeline::asset_graph::AssetEntry
+extension::validators::AssetKind	pub use regia_asset_pipeline::asset_graph::AssetKind
+extension::validators::Finding	pub use regia_asset_pipeline::validators::Finding
+extension::validators::LiveValidator	pub struct LiveValidator { pub id: String, pub owner: String, pub switch: String, pub validator: Arc<dyn Validator> }
+extension::validators::LiveValidator impl Clone	derive(Clone)
+extension::validators::RunValidators	pub struct RunValidators(pub Vec<Arc<dyn Validator>>);
+extension::validators::RunValidators impl Clone	derive(Clone)
+extension::validators::RunValidators impl Debug	impl Debug for RunValidators
+extension::validators::RunValidators impl Default	derive(Default)
+extension::validators::RunValidators::enabled	pub fn enabled(_: &World) -> Self
+extension::validators::SWITCH_PREFIX	pub const SWITCH_PREFIX: &str
+extension::validators::Severity	pub use regia_asset_pipeline::validators::Severity
+extension::validators::ValidationContext	pub use regia_asset_pipeline::validators::ValidationContext
+extension::validators::Validator	pub use regia_asset_pipeline::validators::Validator
+extension::validators::Verdict	pub use regia_asset_pipeline::validators::Verdict
+extension::validators::add_enabled	pub fn add_enabled(_: &World, _: &mut ValidatorRegistry)
+extension::validators::add_to	pub fn add_to(_: &mut ValidatorRegistry, _: &[Arc<dyn Validator>])
+extension::validators::enabled	pub fn enabled(_: &World) -> Vec<Arc<dyn Validator>>
+extension::validators::live	pub fn live(_: &World) -> Vec<LiveValidator>
+extension::validators::methods	pub fn methods() -> Vec<(MethodSchema, Handler)>
+extension::validators::switch_key	pub fn switch_key(_: &str) -> Option<String>
 extension::viewport_tools	pub mod viewport_tools
 extension::viewport_tools::ExtensionToolState	pub struct ExtensionToolState { .. }
 extension::viewport_tools::ExtensionToolState impl Clone	derive(Clone)

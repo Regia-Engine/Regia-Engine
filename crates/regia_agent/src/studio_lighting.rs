@@ -276,11 +276,16 @@ fn debug_view_name(mode: regia_render::DebugViewMode) -> &'static str {
         M::LodColor => "lod_color",
         M::MotionVectors => "motion_vectors",
         M::MipLevel => "mip_level",
+        M::ShadowTexelDensity => "shadow_texel_density",
+        M::ShadowCascadeSeams => "shadow_cascade_seams",
+        M::ShadowBiasCheck => "shadow_bias_check",
+        M::ShadowPages => "shadow_pages",
+        M::ShadowDepth => "shadow_depth",
     }
 }
 
 /// The names `render.set_debug_view` takes.
-const DEBUG_VIEWS: [&str; 23] = [
+const DEBUG_VIEWS: [&str; 29] = [
     "lit",
     "wireframe",
     "uv_checker",
@@ -305,7 +310,34 @@ const DEBUG_VIEWS: [&str; 23] = [
     "lod_color",
     "motion_vectors",
     "mip_level",
+    "shadow_texel_density",
+    "shadow_cascade_seams",
+    "shadow_bias_check",
+    "shadow_pages",
+    "shadow_depth",
+    // ADR-10992: lit shading plus the crowd-LOD overlay (`regia_framework::crowd_promotion`).
+    "crowd_lod",
 ];
+
+/// The debug-view name of the crowd-LOD overlay: the render mode stays `Lit` and
+/// `CrowdDebugView` draws the agents by LOD tier and promotion state.
+const CROWD_LOD: &str = "crowd_lod";
+
+fn crowd_lod_on(world: &World) -> bool {
+    world
+        .get_resource::<regia_framework::crowd_promotion::CrowdDebugView>()
+        .is_some_and(|v| v.enabled)
+}
+
+fn set_crowd_lod(world: &mut World, on: bool) {
+    if on {
+        world.insert_resource(regia_framework::crowd_promotion::CrowdDebugView { enabled: true });
+    } else if let Some(mut view) =
+        world.get_resource_mut::<regia_framework::crowd_promotion::CrowdDebugView>()
+    {
+        view.enabled = false;
+    }
+}
 
 fn no_debug_view() -> RpcError {
     RpcError::not_found(
@@ -317,7 +349,12 @@ fn no_debug_view() -> RpcError {
 /// `render.get_debug_view`.
 pub(crate) fn get_debug_view(world: &mut World) -> Result<Value, RpcError> {
     let view = world.get_resource::<DebugView>().ok_or_else(no_debug_view)?;
-    Ok(json!({ "mode": debug_view_name(view.mode), "modes": DEBUG_VIEWS }))
+    let mode = if view.mode == regia_render::DebugViewMode::Lit && crowd_lod_on(world) {
+        CROWD_LOD
+    } else {
+        debug_view_name(view.mode)
+    };
+    Ok(json!({ "mode": mode, "modes": DEBUG_VIEWS }))
 }
 
 /// `render.set_debug_view { mode, tile_m?, target_px_per_m?, tolerance? }`.
@@ -326,6 +363,14 @@ pub(crate) fn set_debug_view(world: &mut World, params: &Value) -> Result<Value,
         .get("mode")
         .and_then(Value::as_str)
         .ok_or_else(|| RpcError::invalid_params("pass `mode`, a name from render.get_debug_view"))?;
+    if name == CROWD_LOD {
+        world
+            .get_resource_mut::<DebugView>()
+            .ok_or_else(no_debug_view)?
+            .mode = regia_render::DebugViewMode::Lit;
+        set_crowd_lod(world, true);
+        return Ok(json!({ "mode": name }));
+    }
     let mode = DebugView::mode_from_params(
         name,
         number(params, "tile_m")?,
@@ -338,8 +383,11 @@ pub(crate) fn set_debug_view(world: &mut World, params: &Value) -> Result<Value,
             DEBUG_VIEWS.join(", ")
         ))
     })?;
-    let mut view = world.get_resource_mut::<DebugView>().ok_or_else(no_debug_view)?;
-    view.mode = mode;
+    world
+        .get_resource_mut::<DebugView>()
+        .ok_or_else(no_debug_view)?
+        .mode = mode;
+    set_crowd_lod(world, false);
     Ok(json!({ "mode": name }))
 }
 
@@ -567,6 +615,28 @@ mod tests {
             json!("image_light")
         );
         set_debug_view(&mut world, &json!({ "mode": "image_light_occlusion" })).expect("set");
+        // ADR-10992: the crowd-LOD overlay keeps lit shading and turns off with any other view.
+        set_debug_view(&mut world, &json!({ "mode": "crowd_lod" })).expect("set");
+        assert_eq!(
+            world.resource::<DebugView>().mode,
+            regia_render::DebugViewMode::Lit
+        );
+        assert_eq!(
+            get_debug_view(&mut world).expect("get")["mode"],
+            json!("crowd_lod")
+        );
+        assert!(
+            world
+                .resource::<regia_framework::crowd_promotion::CrowdDebugView>()
+                .enabled
+        );
+        set_debug_view(&mut world, &json!({ "mode": "lit" })).expect("set");
+        assert_eq!(get_debug_view(&mut world).expect("get")["mode"], json!("lit"));
+        assert!(
+            !world
+                .resource::<regia_framework::crowd_promotion::CrowdDebugView>()
+                .enabled
+        );
         assert!(set_debug_view(&mut world, &json!({ "mode": "plasma" })).is_err());
         assert!(set_debug_view(&mut world, &json!({})).is_err());
     }

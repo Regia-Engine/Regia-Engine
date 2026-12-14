@@ -133,3 +133,24 @@ and a lull frame (the swell is brighter) and twice at one frame (identical bytes
 Per-camera sensors, emits with falloff and travel, a contact emitter and the plain `camera.shake` method are on
 [Camera shake sensors](camera-shake.md) (ADR-1619). The blast law above is also the `Blast` preset of a
 `ShakeEmit`, with the same numbers.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+camera.schedule_shock_shake {"blast_frame": 0, "distance_m": 3500.0}
+camera.shock_shake {"distance_m": 3500.0}
+vfx.fire_lights
+vfx.spawn_crash_fires {
+                        "count": 40,
+                        "position": [
+                          120.0,
+                          4.0,
+                          -60.0
+                        ],
+                        "scatter_radius": 300.0,
+                        "seed": 2026
+                      }
+```

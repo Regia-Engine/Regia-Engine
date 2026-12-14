@@ -160,3 +160,13 @@ per-change outcomes of `review.accept` and `review.reject` carry `reason` in the
 | `editor_not_running` | `agent.open_in_editor` outside the editor. |
 | `open_in_editor_no_code_editor` | Neither `code.editor_command` nor `[editor] code_editor` names a program. |
 | `open_in_editor_unsupported` | The editor cannot open that kind of asset. |
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+editor.agent_changes_select {"id": 1}
+editor.agent_changes_state
+```

@@ -220,6 +220,12 @@ fn check_scheme(name: &str, light: bool) {
         texels.iter().any(|px| *px != first),
         "{name}: capture is one flat color"
     );
+    if let Ok(dir) = std::env::var("REGIA_EVIDENCE_DIR") {
+        let img = image::RgbaImage::from_raw(SHEET_W, SHEET_H, pixels.clone()).expect("sheet pixels");
+        let out = PathBuf::from(&dir).join(format!("{name}.png"));
+        std::fs::create_dir_all(&dir).expect("evidence dir");
+        img.save(&out).expect("save sheet candidate");
+    }
     let path = golden_path(name);
     let blessing = std::env::var("REGIA_BLESS").as_deref() == Ok("1");
     if !blessing && !path.exists() {
@@ -254,4 +260,55 @@ fn theme_sheet_light_golden() {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     check_scheme("theme_sheet_light", true);
+}
+
+fn mean_luma(rgba: &[u8]) -> f64 {
+    let (texels, _) = rgba.as_chunks::<4>();
+    let sum: f64 = texels
+        .iter()
+        .map(|px| 0.2126 * f64::from(px[0]) + 0.7152 * f64::from(px[1]) + 0.0722 * f64::from(px[2]))
+        .sum();
+    sum / texels.len().max(1) as f64
+}
+
+#[test]
+fn theme_sheet_dark_and_light_captures_are_distinct_and_deterministic() {
+    let _gpu = SERIAL_GPU
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let device = match regia_render::RenderDevice::headless() {
+        Ok(d) => d,
+        Err(err) => panic!("no GPU adapter (install Mesa lavapipe): {err}"),
+    };
+    let render = |light: bool| -> Vec<u8> {
+        let (mut app, _) = sheet_app();
+        if light {
+            app.world_mut().resource_mut::<UiThemes>().toggle();
+            for _ in 0..12 {
+                app.update();
+            }
+        }
+        capture(&app, &device, SHEET_W, SHEET_H, None).expect("capture")
+    };
+    let dark_a = render(false);
+    let dark_b = render(false);
+    let light = render(true);
+    assert_eq!(dark_a.len(), (SHEET_W * SHEET_H * 4) as usize);
+    assert_eq!(dark_a, dark_b, "dark theme sheet capture must be deterministic");
+    let (dark_px, _) = dark_a.as_chunks::<4>();
+    let (light_px, _) = light.as_chunks::<4>();
+    let changed = dark_px.iter().zip(light_px).filter(|(a, b)| a != b).count();
+    assert!(
+        changed * 2 > dark_px.len(),
+        "dark and light theme sheets must differ across most of the surface ({changed}/{})",
+        dark_px.len()
+    );
+    let dark_luma = mean_luma(&dark_a);
+    let light_luma = mean_luma(&light);
+    assert!(
+        dark_luma < light_luma,
+        "dark theme sheet (luma {dark_luma:.1}) must be darker than light theme sheet (luma {light_luma:.1})"
+    );
+    assert!(image::RgbaImage::from_raw(SHEET_W, SHEET_H, dark_a).is_some());
+    assert!(image::RgbaImage::from_raw(SHEET_W, SHEET_H, light).is_some());
 }

@@ -99,3 +99,24 @@ halves (none for a tie). A vote that arrives after the refusal does not reopen t
 | `match_save_start_vote_timeout` | The start vote did not agree before its deadline: a voter never sent both halves, or the votes stayed tied. The host ends the start. |
 
 `F0002` when `path` is missing, a hex field is not hex, or a number is out of range.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+match.load {"path": "checkpoint.matchsave"}
+match.save {
+             "corroborated": false,
+             "delay": 2,
+             "game_id": "g",
+             "label": "checkpoint",
+             "path": "checkpoint.matchsave",
+             "tick": 40,
+             "world_hash": 1,
+             "world_hex": "0102"
+           }
+match.save_info {"path": "checkpoint.matchsave"}
+match.verify {"path": "checkpoint.matchsave"}
+```

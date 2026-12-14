@@ -351,6 +351,10 @@ fn load_row(asset: &str, bytes: u64, total_ms: f64, refs: usize) -> LoadRow {
         refs,
         source: "cache",
         ok: true,
+        start_ms: 0.0,
+        end_ms: total_ms,
+        renderer_upload_ms: 0.0,
+        uploaded_at_ms: None,
     }
 }
 
@@ -430,6 +434,124 @@ fn loads_sort_from_the_keyboard_and_the_method_refuses_a_bad_column() {
     assert_eq!(code(&err).as_deref(), Some("profiler_bad_sort"));
     let err = loads(&mut world, &json!({ "limit": 0 })).expect_err("bad limit");
     assert_eq!(code(&err).as_deref(), Some("profiler_bad_limit"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The load timeline places each load's server bar between its start and finish and the renderer's
+/// upload where it ended, as fractions of the span (the newest finish or upload).
+#[test]
+fn the_load_timeline_places_server_and_renderer_bars() {
+    let mut a = load_row("a.mesh", 100, 4.0, 1);
+    a.uploaded_at_ms = Some(10.0);
+    a.renderer_upload_ms = 2.0;
+    a.upload_ms = 2.0;
+    let mut b = load_row("b.mesh", 100, 1.0, 1);
+    b.start_ms = 5.0;
+    b.end_ms = 6.0;
+    let rows = vec![a, b];
+    assert_eq!(load_span_ms(&rows), 10.0);
+    assert_eq!(load_span_ms(&[]), 0.001, "an empty table still divides");
+    assert_eq!(
+        load_bar(&rows[0], 10.0),
+        LoadBar {
+            start: 0.0,
+            end: 0.4,
+            upload: Some((0.8, 1.0))
+        }
+    );
+    assert_eq!(
+        load_bar(&rows[1], 10.0),
+        LoadBar {
+            start: 0.5,
+            end: 0.6,
+            upload: None
+        }
+    );
+    assert_eq!(
+        load_timeline_text(&rows[0]),
+        "a.mesh, mesh, starts at 0.000 ms, loaded at 4.000 ms, renderer upload 2.000 ms, done at 10.000 ms"
+    );
+    assert!(load_timeline_text(&rows[1]).ends_with("no renderer upload"));
+}
+
+/// A typed mesh load the renderer then uploads: the upload reported for its id reaches its row on the
+/// server's next update, the Loads method answers it with the row's place on the timeline, the
+/// Timeline toggle is reached with Tab and pressed with Space, and the timeline's rows are named.
+#[test]
+fn a_renderer_upload_reaches_the_loads_timeline() {
+    let dir = regia_test_utils::unique_temp_dir("profiler-loads-timeline");
+    let cache = regia_asset::cooked_cache_dir(&dir, "linux");
+    std::fs::create_dir_all(&cache).expect("cache");
+    let id = regia_asset::AssetId::new_random();
+    let mesh = regia_asset::CpuMesh {
+        positions: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+        normals: vec![[0.0, 0.0, 1.0]; 3],
+        uvs: vec![[0.0, 0.0]; 3],
+        tangents: Vec::new(),
+        indices: vec![0, 1, 2],
+        ..Default::default()
+    };
+    let payload = mesh.to_postcard().expect("postcard");
+    let header = regia_asset::CookedHeader {
+        format_version: regia_asset::COOKED_FORMAT_VERSION,
+        type_tag: regia_asset::AssetTypeTag::mesh_legacy_cpu().0,
+        asset_id: id,
+        importer_version: regia_asset::pack_importer_version(1, 0, 0),
+        dependencies: vec![],
+        payload_len: payload.len() as u64,
+    };
+    std::fs::write(
+        cache.join(regia_asset::cooked_file_name(id)),
+        regia_asset::encode_cooked_file(&header, &payload).expect("encode"),
+    )
+    .expect("cooked mesh");
+    let mut server = regia_asset::AssetServer::open(regia_asset::AssetServerSettings {
+        project_root: dir.clone(),
+        platform: "linux".into(),
+        content_dir: None,
+    })
+    .expect("open");
+    let _handle = server.load_mesh(id).expect("load");
+    regia_asset::load_times::note_upload(id, 2_500_000);
+    server.update();
+    let mut world = World::new();
+    world.insert_resource(server);
+    let loads = handler("editor.profiler_loads");
+    let out = loads(&mut world, &json!({ "timeline": true })).expect("loads");
+    assert_eq!(out["timeline"], json!(true));
+    assert_eq!(out["uploads_applied"], json!(1));
+    let row = &out["rows"][0];
+    assert_eq!(row["kind"], json!("mesh"));
+    assert_eq!(row["start_ms"], json!(0.0), "the only load is the origin");
+    assert_eq!(row["renderer_upload_ms"], json!(2.5));
+    let upload = row["upload_ms"].as_f64().expect("upload_ms");
+    assert!(upload >= 2.5, "upload_ms {upload} includes the renderer's 2.5 ms");
+    let end = row["end_ms"].as_f64().expect("end_ms");
+    let at = row["uploaded_at_ms"].as_f64().expect("uploaded_at_ms");
+    assert!(end > 0.0 && at >= end, "end {end}, uploaded at {at}");
+    assert_eq!(out["span_ms"], json!(at));
+    let err = loads(&mut world, &json!({ "timeline": "yes" })).expect_err("bad timeline");
+    assert_eq!(code(&err).as_deref(), Some("profiler_bad_timeline"));
+    loads(&mut world, &json!({ "timeline": false })).expect("table");
+    let ctx = egui::Context::default();
+    let size = [900.0, 500.0];
+    let mut draw = |ui: &mut egui::Ui| loads_tab(ui, &mut world);
+    frame(&ctx, size, vec![], &mut draw);
+    tab_to(&ctx, size, "Timeline", false, 10, &mut draw);
+    frame(
+        &ctx,
+        size,
+        vec![key(egui::Key::Space, egui::Modifiers::NONE)],
+        &mut draw,
+    );
+    let update = frame(&ctx, size, vec![], &mut draw);
+    assert_eq!(crate::a11y_audit::unnamed_widgets(&update), Vec::<String>::new());
+    let canvases = crate::canvas_keys::test_input::labels_of(&update, egui::accesskit::Role::Canvas);
+    assert!(
+        canvases.iter().any(|n| n.contains("renderer upload 2.500 ms")),
+        "the timeline row is named: {canvases:?}"
+    );
+    assert!(world.resource::<ProfilerModulesView>().load_timeline);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -582,7 +704,7 @@ fn the_audio_module_charts_mix_time() {
         .expect("the audio module has mix_load");
     assert_eq!(
         Module::Audio.metrics()[mix].source,
-        "regia_audio::Audio::mix_load().fraction"
+        "regia_audio::Audio::mix_load().percent"
     );
     assert_eq!(sample(&world, Module::Audio)[mix], None, "no block rendered yet");
     for frame_nr in 0..5u64 {
@@ -614,5 +736,52 @@ fn the_audio_module_charts_mix_time() {
     assert!(
         out["metrics"][mix]["summary"]["max"].as_f64().is_some(),
         "{out:#}"
+    );
+}
+
+/// ADR-10217 (5): the chart, the label ("Mix time (% of the block)") and the book
+/// (an underrun is above 100) store percent of the block. The agent row's `source` must name that
+/// same unit (`mix_load().percent`, matching [`sample`] / [`regia_audio::MixLoad::percent`]).
+#[test]
+fn mix_load_agent_source_names_the_percent_the_chart_stores() {
+    let mut world = World::new();
+    world.insert_resource(regia_audio::Audio::new(&regia_audio::AudioSettings {
+        headless: true,
+        ..regia_audio::AudioSettings::default()
+    }));
+    world
+        .resource_mut::<regia_audio::Audio>()
+        .render_offline(800)
+        .expect("offline");
+    let load = world
+        .resource::<regia_audio::Audio>()
+        .mix_load()
+        .expect("one measured block");
+    let out =
+        handler("editor.profiler_modules")(&mut world, &json!({ "module": "audio", "metric": "mix_load" }))
+            .expect("audio");
+    let mix = out["metrics"]
+        .as_array()
+        .expect("metrics")
+        .iter()
+        .position(|row| row["key"] == "mix_load")
+        .expect("mix_load row");
+    let charted = out["chart"]["values"]
+        .as_array()
+        .and_then(|values| values.last())
+        .and_then(serde_json::Value::as_f64)
+        .expect("a charted sample");
+    let percent = load.percent();
+    assert!(
+        (charted - percent).abs() < 1e-9,
+        "chart {charted} is not MixLoad::percent {percent} (fraction {})",
+        load.fraction
+    );
+    assert_eq!(
+        out["metrics"][mix]["source"].as_str(),
+        Some("regia_audio::Audio::mix_load().percent"),
+        "chart stores percent ({charted}); fraction is {}; agent source is {}",
+        load.fraction,
+        out["metrics"][mix]["source"]
     );
 }

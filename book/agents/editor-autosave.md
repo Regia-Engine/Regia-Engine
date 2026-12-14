@@ -291,7 +291,7 @@ Retained documents: `cargo test -p regia_editor --test undo_global_panels an_ina
 Version history and duplicate (ADR-7928): `cargo test -p regia_editor --lib version_history project`
 (retention, size cap, hooks, preview, undoable restore, the window's keyboard path, the copy rules) and
 `cargo test -p regia_editor --test version_history_agent` (the methods over the dispatcher, with undo);
-`cargo test -p regia_cli --bin regia backup_tests` for `upgrade-project --backup`.
+`cargo test -p regia_project_upgrade backup_tests` for `upgrade-project --backup`.
 Level variants (ADR-10468): `cargo test -p regia_editor --lib autosave_of_a_variant_stays_a_variant`
 and `a_variant_autosave_names_the_variant`. The recovery copy is the variant document; restoring
 it opens that variant with the same base. The 15-frame mark refresh is unchanged.
@@ -299,3 +299,88 @@ it opens that variant with the same base. The 15-frame mark refresh is unchanged
 **Utility AI** (gap AI-8, ADR-8654): kind `utility_ai`, the Utility AI editor's open `.utility.ron` or `.detutility.ron`:
 the text its save writes, or, while the document is invalid, the same serializer's text without the runtime check.
 Restore opens it in the editor, unsaved; Save all calls the editor's Save (refused while the document is invalid).
+
+## Opening a project that needs an upgrade (P-327)
+
+`editor.open_project { "path": "/path/to/project" }` inspects the engine requirement and
+registered source formats before opening the project. A project pinned to an older supported
+engine line returns `{ root, upgrade_required: true, backup: true, files }` and offers
+**Upgrade project** in the editor; `files` counts the source documents in older formats.
+Older content formats in a project with no older pin open without a prompt: the editor reads
+them as before and a save writes the current version (`regia upgrade-project --write` migrates
+them all at once). No migration runs until confirmation. The same flow serves the project browser,
+recent-project opening and the editor's project argument.
+
+Confirm with `editor.open_project { "path": "/path/to/project", "upgrade": true }`.
+The default saves a dated `.tar` archive beside the project before running the same migrators
+as `regia upgrade-project --write`. The result is `{ root, warning, backup_archive }`.
+The archive holds the original source files, including the old manifest. It uses the existing
+source-backup exclusions: build output, caches, repository metadata and symbolic links are
+omitted. State-directory files are retained, but their cache/history subdirectories are omitted.
+A special file (FIFO, socket, device) or a path that is not UTF-8 refuses the backup before
+any migration (`backup_failed`). The archive is
+published under a free name (`-2`, `-3`, … when one is taken) and never replaces a file: by a
+hard link (a no-replace move on Windows), or, on a filesystem without hard links (FAT, exFAT,
+some SMB and VM shares), by reserving the name with an exclusive create first.
+Extract the archive into an empty directory with a standard tar utility for manual recovery.
+The original CLI `--backup <dir>` keeps its folder-copy behavior.
+
+Use `"backup": false` with confirmation to skip the archive explicitly. Use
+`"cancel": true` to dismiss the pending confirmation without changing project files.
+In the dialog, Tab reaches the backup checkbox and the buttons, Space toggles the checkbox,
+Enter confirms, and Escape cancels. Keys count from the dialog's second frame, and only fresh
+presses (not a held key's repeats), so the Enter that opened a recent project or a sample does
+not also confirm its upgrade. The checkbox is selected on each new open request;
+controls use the current editor theme. Idle dialog frames read no project files.
+
+The prompt's `upgrade_required` is a successful response. Upgrade failures use the normal
+`invalid_params` JSON-RPC envelope; the message starts with `backup_failed` if archive
+creation failed, `format_newer` for newer source content, `engine_too_old` for a project
+requiring a newer engine, or `upgrade_unsupported` outside the supported upgrade window.
+Invalid manifests and engine requirements retain `manifest_invalid` and
+`engine_requirement_invalid`. No migration follows a failed archive. A completed archive
+is kept if a later migration fails. No automatic rollback is promised.
+
+Regression: `cargo test -p regia_editor --test version_history_agent parity_13_p327`;
+the same-frame keys: `cargo test -p regia_editor --lib project_upgrade`; the publish without
+hard links: `cargo test -p regia_project_upgrade --lib archive_publish_tests`; the headless refusal:
+`cargo test -p regia_editor --test headless_editor an_older_project`.
+
+`regia-editor --headless --project <dir>` has no dialog: a project that needs an upgrade (or a
+newer engine, or is refused) ends the editor before its ready line with exit status 2 and
+`regia-editor: --project did not open: <code>: …` on stderr. It never migrates on its own;
+run `regia upgrade-project --write` first.
+The shared registry's existing tests now run with
+`cargo test -p regia_project_upgrade upgrade_project`; their source files and names are unchanged.
+
+The GUI shows progress while its worker runs; Cancel is available before confirmation.
+Once confirmed, migration runs to completion. A concurrent confirmation or cancellation
+returns `upgrade_in_progress`. Agent confirmation runs synchronously through the same service.
+Upgrade errors carry lowercase `data.code`: `backup_failed`, `format_newer`, `engine_too_old`,
+`upgrade_unsupported`, `manifest_invalid`, `engine_requirement_invalid`, `upgrade_in_progress`,
+or `project_upgrade_failed` for another IO/migration failure. A later migration failure's
+message names the completed archive. Individual files of 8 GiB or more exceed the existing
+tar writer's size field and refuse backup before any migration; the user can make an external
+backup and explicitly disable this archive.
+
+At editor startup with `--project`, Cancel returns to the project browser. The provisional
+project root is not adopted while confirmation is pending, and Lua mods load only after
+confirmation succeeds (safe mode still leaves them disabled).
+A startup project refused for a newer engine or content version also stays in the project
+browser and does not load its Lua mods; the refusal does not adopt the provisional root.
+
+The editor runs the content migrators and stamps the current compatibility line. It
+preserves Cargo engine dependency sources, as `regia upgrade-project --write` does
+without `--engine`. To select another engine source, use the CLI's `--engine <source>`
+option with a source backup.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+editor.recovery_discard
+editor.recovery_list
+editor.version_preview {"id": "<id>"}
+```

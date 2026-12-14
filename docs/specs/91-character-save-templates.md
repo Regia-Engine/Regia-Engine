@@ -209,6 +209,7 @@ renderer.
 Stable entity remapping for `Entity` fields inside saved components (Tier 2, `specs/22`; since built, § 10); async/background saves;
 thumbnails captured from the frame; multiple rotating quick slots; nav-mesh paths for `MoveTo` (straight line only; AI
 uses `regia_nav` steering); Steam conflict resolution UI; the `templates` CI job (`06` § 5; separate item).
+The rest are parked (O-SPECOUT, ADR-10625).
 
 ## 10. Stable entity references in saves (ADR-3239)
 
@@ -301,3 +302,4 @@ byte-identical apart from the timestamp; a hostile out-of-range id refused with 
 `Entity` inside opaque reflected values (a type reflected as one opaque value hides its fields) is written as before, raw:
 such a type must not hold entity references in a save. `Entity` as a map key or set element is refused (10.2). References
 held by saveable *resources* are not remapped (resources load after entities; a later step).
+Parked (O-SPECOUT, ADR-10625).

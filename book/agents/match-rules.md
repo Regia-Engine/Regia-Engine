@@ -279,6 +279,10 @@ team 0 and reason `draw` is a draw.
 after `max_rounds` rounds on the most round wins (a tie is a `draw`). Otherwise `round_end` holds `round_end_ticks`,
 then the next round starts: the scores are cleared and every flag goes home with its carrier dropped, but the
 objectives stay placed and the round wins are kept. A host end (`ended`) and a forfeit always end the match.
+Seat scores, kills, deaths, assists, objective points, named counters and pending assist contributions
+reset with round play state; seat identities, bindings and parties stay. The end-of-match timeline
+has a separate lifetime: its first kill and start tick survive round resets and clear on match launch
+(ADR-10211).
 
 **Sides.** Every `swap_sides_every` rounds the teams rotate sides: each present team (seated teams and the teams that
 own a flag, in team order) takes the next one's side, so two teams swap. `PhaseState::side_of(team)` is the side a
@@ -408,6 +412,11 @@ named counters. A new name past that cap, or an empty or longer-than-32-byte nam
 not add score. A kill credits the killer and the victim, and each other contributor whose latest hit
 is inside `assist_window_ticks` (300 match ticks by default). A hit exactly that many ticks earlier
 still counts. The event kind is `player_scored` (`kill`, `death`, `assist` or `objective`).
+Session hit and kill credits (`note_hit`, `credit_kill`) are ignored outside
+unpaused `live`/`overtime` play, while between matches, and after the board ends the match.
+An ignored kill opens no row, records no assist, and emits no score or first-kill moment.
+The separate host-only `rules.end_stats` notes (`MatchSession::note_kill` and `note_structure`)
+remain explicit historical inputs and can backfill the end ledger after a match.
 
 A flag capture credits the carrier's ledger, and a hill point credits each bound living occupant,
 once per unit id (a unit the host lists twice is credited once). Those credits do not write the team-score vector again. A unit with no ledger row gets no
@@ -1184,3 +1193,14 @@ No new agent methods and no new error codes: the existing `rules.*` and `play.*`
 both samples. The CTF match is the functional test `arena_ctf_bots` (tag `ctf`; `arena::smoke::install_ctf`),
 run in process by `cargo test -p arena --test modes`. The walk-through is
 [Tutorial: capture the flag](../tutorials/capture-the-flag.md).
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+rules.match_assign {"group": [{"unit": 1}, {"unit": 2}]}
+rules.ruleset_get {"id": "ctf", "options": {}}
+rules.ruleset_list
+```

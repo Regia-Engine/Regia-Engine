@@ -80,3 +80,14 @@ the player recorded no error), or the media code prefixed: `video_panel_source_n
 `video_panel_codec_patented`, `video_panel_limit_exceeded` (the decode pool is full), `video_panel_bad_state`,
 `video_panel_seek_out_of_range`, `video_panel_decode_failed`. Malformed params are `invalid_params`.
 After a failed open, `editor.video_seek` answers the open error until a file opens.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+editor.video_boot
+editor.video_seek {"time": 0.5}
+editor.video_state
+```

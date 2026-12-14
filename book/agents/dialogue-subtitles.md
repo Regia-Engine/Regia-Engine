@@ -149,3 +149,17 @@ then fails).
 ## Validation
 
 The spec 36 § 11 checks run in three places with the same codes: `regia loc validate` (as `loc` findings), `regia assets validate` / `regia cook` / `regia package` and the editor's save trigger (as the `dialogue_assets` validator of spec 32; see [Asset validators](asset-validators.md)). Codes: `dialogue_duplicate_line`, `dialogue_unknown_voice`, `dialogue_missing_text`, `dialogue_missing_sound`, `subtitle_past_end` (warning) and `dialogue_parse_error`. One implementation, `regia_framework::dialogue::validate_dialogues`, serves all three.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+dialogue.list {"dialogue": "ranger_intro"}
+dialogue.play {"dialogue": "ranger_intro", "line": "greeting"}
+dialogue.resolve {"dialogue": "ranger_intro", "line": "greeting", "listeners": ["player"]}
+dialogue.stop {"handle": 1}
+subtitle_sets.set_enabled {"on": true}
+subtitle_sets.stop {"id": 1}
+```

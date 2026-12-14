@@ -351,3 +351,17 @@ requiring a restart. `regia upgrade-project --write` migrates v1/v2/v3 while pre
 and authored values. Monitor `net.status`, `net.peers`, and `session.state` for `interrupted`;
 interruption retains the seat and lifecycle phase until authentic traffic returns or silence
 reaches the configured timeout.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+server.ban {"duration_s": 3600, "player": "3.0", "reason": "spam"}
+server.bans
+server.change_level {"level": "levels/arena.level.ron"}
+server.shutdown {"confirm": true, "grace_s": 5}
+server.status
+server.unban {"entry_id": 1}
+```

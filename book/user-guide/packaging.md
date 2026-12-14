@@ -12,8 +12,9 @@
 
 Packaging cooks your assets, builds the launcher and assembles a distributable. The pipeline is
 `docs/specs/21-tooling-and-packaging.md`. The step-by-step with a finished check is
-[Package a game](../how-to/platforms/package-a-game.md). Platforms are Linux, Windows, and Android.
-macOS is testing-only and is not a package target ([macOS](macos.md)).
+[Package a game](../how-to/platforms/package-a-game.md). Packaging platforms are Linux, Windows, and Android,
+plus macOS on Apple Silicon (an `.app` in a `.dmg`, built on a Mac; [macOS](macos.md)) and iOS (built on a Mac;
+[iOS](ios.md)).
 
 ## Cook
 
@@ -177,6 +178,11 @@ it: depend on `regia` with `default-features = false, features = ["ui"]` for the
 in every crate of the build that depends on `regia` (game, launcher, Android crate). Cargo
 unifies features, so one crate that keeps the defaults turns the server back on.
 
+The video and audio codecs (AV1, Opus, Vorbis) are **off by default** in every package; a game that plays
+compressed video opts in with the `regia` feature `media-codecs` (`media-codecs-asm` adds the x86 AV1
+assembly). `regia package --dry-run` prints a `codecs:` line and `--json` a `codecs` object saying what the
+build links (ADR-11474); see [Video codecs](../agents/video-codecs.md#off-by-default-in-packages).
+
 ## Build profiles
 
 A `[profiles.<name>]` table in `Regia.toml` ships only what its entry levels need:
@@ -261,7 +267,7 @@ Hygiene, which rejects bytes inside staged files, is a different check
 `regia package --server --platform linux` (or `windows`) packages the game with no window, renderer or audio: the
 game's `server` feature, a content filter that removes presentation assets, a default `server.toml`, an empty `bans.ron`
 and a `README-server.txt`. Any other platform, including Android, exits 2 with
-`server_platform_unsupported`. macOS is not a package platform. The game declares the feature and builds `regia` without its defaults:
+`server_platform_unsupported`. macOS is not a dedicated-server package platform. The game declares the feature and builds `regia` without its defaults:
 
 ```toml
 [dependencies]

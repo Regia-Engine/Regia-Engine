@@ -227,6 +227,24 @@ fn body_json(entity: Entity, body: &WaterBody, terrain: Option<Entity>) -> Resul
                 "speed_m_s": [finite_or_null(s_lo), finite_or_null(s_hi)],
             })
         }
+        WaterShape::Outline {
+            level,
+            outline,
+            holes,
+            flow,
+        } => {
+            let bounds = regia_terrain::water_body::outline::outline_bounds_xz(outline);
+            let area = regia_terrain::water_body::outline::outline_area(outline, holes);
+            json!({
+                "kind": "outline",
+                "level": finite_or_null(*level),
+                "points": outline.len(),
+                "holes": holes.len(),
+                "area_m2": area,
+                "bounds": bounds,
+                "flow": flow,
+            })
+        }
     };
     Ok(json!({
         "entity": entity.to_bits(),
@@ -1083,6 +1101,104 @@ pub(crate) fn caustics_stats(world: &mut World, params: &Value) -> Result<Value,
     }))
 }
 
+fn parse_xz_ring(value: &Value, label: &str) -> Result<Vec<[f32; 2]>, RpcError> {
+    let items = value
+        .as_array()
+        .ok_or_else(|| RpcError::invalid_params(format!("`{label}` must be an array of [x, z] pairs")))?;
+    let mut ring = Vec::with_capacity(items.len());
+    for (i, item) in items.iter().enumerate() {
+        let pair = item
+            .as_array()
+            .filter(|a| a.len() == 2)
+            .ok_or_else(|| RpcError::invalid_params(format!("`{label}[{i}]` must be [x, z]")))?;
+        let x =
+            pair[0].as_f64().filter(|v| v.is_finite()).ok_or_else(|| {
+                RpcError::invalid_params(format!("`{label}[{i}][0]` must be a finite number"))
+            })? as f32;
+        let z =
+            pair[1].as_f64().filter(|v| v.is_finite()).ok_or_else(|| {
+                RpcError::invalid_params(format!("`{label}[{i}][1]` must be a finite number"))
+            })? as f32;
+        ring.push([x, z]);
+    }
+    Ok(ring)
+}
+
+fn outline_from_patch(current: &WaterShape, patch: &Value) -> Result<WaterShape, RpcError> {
+    let obj = patch
+        .as_object()
+        .ok_or_else(|| RpcError::invalid_params("`outline` must be an object"))?;
+    for key in obj.keys() {
+        if !matches!(key.as_str(), "level" | "points" | "holes" | "flow") {
+            return Err(RpcError::invalid_params(format!(
+                "unknown outline field `{key}` (expected level, points, holes, flow)"
+            )));
+        }
+    }
+    let (mut level, mut outline, mut holes, mut flow) = match current {
+        WaterShape::Outline {
+            level,
+            outline,
+            holes,
+            flow,
+        } => (*level, outline.clone(), holes.clone(), *flow),
+        WaterShape::Plane { center, flow, .. } => (center[1], Vec::new(), Vec::new(), *flow),
+        WaterShape::Ribbon { points } => (
+            points.first().map_or(0.0, |p| p.position[1]),
+            Vec::new(),
+            Vec::new(),
+            [0.0, 0.0],
+        ),
+    };
+    if let Some(v) = obj.get("level") {
+        level = v
+            .as_f64()
+            .filter(|n| n.is_finite())
+            .ok_or_else(|| RpcError::invalid_params("`outline.level` must be a finite number"))?
+            as f32;
+    }
+    if let Some(v) = obj.get("points") {
+        outline = parse_xz_ring(v, "outline.points")?;
+    } else if outline.is_empty() {
+        return Err(RpcError::invalid_params(
+            "`outline.points` is required when converting a body to an outline lake",
+        ));
+    }
+    if let Some(v) = obj.get("holes") {
+        let items = v
+            .as_array()
+            .ok_or_else(|| RpcError::invalid_params("`outline.holes` must be an array of rings"))?;
+        let mut parsed = Vec::with_capacity(items.len());
+        for (i, item) in items.iter().enumerate() {
+            parsed.push(parse_xz_ring(item, &format!("outline.holes[{i}]"))?);
+        }
+        holes = parsed;
+    }
+    if let Some(v) = obj.get("flow") {
+        let pair = v
+            .as_array()
+            .filter(|a| a.len() == 2)
+            .ok_or_else(|| RpcError::invalid_params("`outline.flow` must be [fx, fz]"))?;
+        let fx = pair[0]
+            .as_f64()
+            .filter(|n| n.is_finite())
+            .ok_or_else(|| RpcError::invalid_params("`outline.flow[0]` must be a finite number"))?
+            as f32;
+        let fz = pair[1]
+            .as_f64()
+            .filter(|n| n.is_finite())
+            .ok_or_else(|| RpcError::invalid_params("`outline.flow[1]` must be a finite number"))?
+            as f32;
+        flow = [fx, fz];
+    }
+    Ok(WaterShape::Outline {
+        level,
+        outline,
+        holes,
+        flow,
+    })
+}
+
 /// `water.set`: any of `enabled`, `tier` (auto | low | high | ultra), `debug`, `running`, `tick`,
 /// `terrain_planes`; and, for one body (`entity`, default the first), `look` (a field patch),
 /// `ice` (a field patch over the current or default shelf, or `false` to remove it) and `swell`
@@ -1133,15 +1249,17 @@ pub(crate) fn set(world: &mut World, params: &Value) -> Result<Value, RpcError> 
     let swell_patch = params.get("swell");
     let ocean_patch = params.get("ocean");
     let sea_patch = params.get("sea");
+    let outline_patch = params.get("outline");
     let entity_param = entity_param(params)?;
     let body_edit = look_patch.is_some()
         || ice_patch.is_some()
         || swell_patch.is_some()
         || ocean_patch.is_some()
-        || sea_patch.is_some();
+        || sea_patch.is_some()
+        || outline_patch.is_some();
     if entity_param.is_some() && !body_edit {
         return Err(RpcError::invalid_params(
-            "`entity` selects the body `look`, `ice`, `swell`, `ocean` or `sea` edits",
+            "`entity` selects the body `look`, `ice`, `swell`, `ocean`, `sea` or `outline` edits",
         ));
     }
     if [
@@ -1164,7 +1282,7 @@ pub(crate) fn set(world: &mut World, params: &Value) -> Result<Value, RpcError> 
     .all(|set| !set)
     {
         return Err(RpcError::invalid_params(
-            "pass any of enabled, tier, debug, running, tick, terrain_planes, shore, ocean_draw, underwater, ring_culling, ring_snap, queries_follow_tier, gpu_timing, look, ice, swell, ocean, sea",
+            "pass any of enabled, tier, debug, running, tick, terrain_planes, shore, ocean_draw, underwater, ring_culling, ring_snap, queries_follow_tier, gpu_timing, look, ice, swell, ocean, sea, outline",
         ));
     }
     let settings = world
@@ -1204,6 +1322,9 @@ pub(crate) fn set(world: &mut World, params: &Value) -> Result<Value, RpcError> 
                     "ocean",
                 )?)
             }
+        }
+        if let Some(patch) = outline_patch {
+            edited.shape = outline_from_patch(&edited.shape, patch)?;
         }
         edited
             .validate()
@@ -2414,5 +2535,92 @@ mod tests {
         assert_eq!(ready["renderer"], json!(true));
         assert_eq!(ready["renderer_building"], json!(false));
         queue.shutdown();
+    }
+
+    #[test]
+    fn water_agent_outline_lake_state_set_probe_surface_raycast() {
+        let mut app = App::new();
+        app.insert_resource(WaterSettings::default())
+            .insert_resource(WaterClock::default());
+        let entity = app
+            .world_mut()
+            .spawn(WaterBody::plane([0.0, 1.0, 0.0], [5.0, 5.0], WaterLook::lake()))
+            .id();
+
+        // Reshape the plane into a concave L-shaped outline lake with an island hole via water.set.
+        let res = set(
+            app.world_mut(),
+            &json!({
+                "entity": entity.to_bits(),
+                "outline": {
+                    "level": 2.5,
+                    "points": [
+                        [0.0, 0.0], [12.0, 0.0], [12.0, 6.0],
+                        [6.0, 6.0], [6.0, 12.0], [0.0, 12.0]
+                    ],
+                    "holes": [
+                        [[1.5, 1.5], [4.5, 1.5], [4.5, 4.5], [1.5, 4.5]]
+                    ],
+                    "flow": [0.1, 0.0]
+                }
+            }),
+        )
+        .expect("set outline lake");
+        let shape = &res["after"]["bodies"][0]["shape"];
+        assert_eq!(shape["kind"], json!("outline"));
+        assert_eq!(shape["level"], json!(2.5));
+        assert_eq!(shape["points"], json!(6));
+        assert_eq!(shape["holes"], json!(1));
+        let area = shape["area_m2"].as_f64().expect("area_m2");
+        assert!((area - 99.0).abs() < 1.0e-3, "108 - 9 = 99 m², got {area}");
+
+        // Invalid self-intersecting outline is refused with F0002 and leaves the body intact.
+        let bad = set(
+            app.world_mut(),
+            &json!({
+                "entity": entity.to_bits(),
+                "outline": {
+                    "points": [[0.0, 0.0], [4.0, 4.0], [4.0, 0.0], [0.0, 4.0]]
+                }
+            }),
+        )
+        .expect_err("self-intersecting outline refused");
+        assert_eq!(bad.code, crate::protocol::INVALID_PARAMS);
+        assert_eq!(
+            state(app.world_mut()).expect("state")["bodies"][0]["shape"]["points"],
+            json!(6)
+        );
+
+        // Probe and surface match the concave outline and island hole.
+        let surf = surface(
+            app.world_mut(),
+            &json!({ "at": [[9.0, 3.0], [9.0, 9.0], [3.0, 3.0]] }),
+        )
+        .expect("water.surface");
+        let list = surf["points"].as_array().expect("points array");
+        assert_eq!(list[0]["body"], json!(entity.to_bits()), "wet arm hits");
+        assert_eq!(list[0]["height"], json!(2.5));
+        assert!(list[1]["body"].is_null(), "concave bay misses");
+        assert!(list[2]["body"].is_null(), "island hole misses");
+
+        // Raycast hits wet arm and misses concave bay and island hole.
+        let hit = raycast(
+            app.world_mut(),
+            &json!({ "origin": [9.0, 8.0, 3.0], "direction": [0.0, -1.0, 0.0] }),
+        )
+        .expect("raycast wet");
+        assert_eq!(hit["hit"], json!(true));
+        let miss_bay = raycast(
+            app.world_mut(),
+            &json!({ "origin": [9.0, 8.0, 9.0], "direction": [0.0, -1.0, 0.0] }),
+        )
+        .expect("raycast bay");
+        assert_eq!(miss_bay["hit"], json!(false));
+        let miss_hole = raycast(
+            app.world_mut(),
+            &json!({ "origin": [3.0, 8.0, 3.0], "direction": [0.0, -1.0, 0.0] }),
+        )
+        .expect("raycast hole");
+        assert_eq!(miss_hole["hit"], json!(false));
     }
 }

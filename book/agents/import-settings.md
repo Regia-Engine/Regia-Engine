@@ -256,7 +256,10 @@ key (its old option no longer applies). A skipped mesh is not reported as a vani
 the same options: the keys name the parts of the file's conversion (an OBJ object is a mesh, an `usemtl` name a
 material), and **Extract** runs the file's own importer, so the written material is the one the cook makes.
 
-Not yet: the generated read-only prefab of the model's hierarchy (P-166).
+Every model import also writes the model's read-only generated prefab (P-166, sub-asset `prefab/model`, format
+[`model-prefab`](../../docs/formats/model-prefab.md)): one root entity named for the file that draws the whole model, not a
+per-node hierarchy (the cook bakes node transforms into the mesh parts). Open it with `editor.open_prefab` on the model
+source; derive an editable copy with `editor.prefab_from_model` ([Create prefab from selection](prefab-create.md)).
 
 | Method | What it does |
 |---|---|
@@ -291,3 +294,17 @@ import_dialog` (`a_skipped_mesh_is_not_cooked`, `an_extracted_material_is_writte
 the keyboard test `mesh_and_material_rows_work_from_the_keyboard`) and `cargo test -p regia_asset_pipeline --lib gltf`
 (`gltf_part_keys_match_the_imported_mesh_and_material_paths`, `a_skipped_gltf_mesh_is_not_imported_and_no_other_path_moves`,
 `a_replaced_gltf_material_rebinds_the_model_parts`).
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+editor.import_dialog_open
+editor.import_dialog_state
+editor.import_presets
+editor.import_settings_revert
+editor.import_settings_state
+editor.import_with
+```

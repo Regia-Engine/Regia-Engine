@@ -121,3 +121,15 @@ Every error is `F0002` with `data.reason`:
 | `serialize_failed` | The edited asset could not be written (a bug). |
 | `save_failed` | No path, a path that is not a `.conv.ron`, or a failed write. |
 | `no_preview`, `choice_required`, `choice_out_of_range`, `no_choice_pending`, `finished`, `locale_not_loaded` | A preview step that does not fit its state, or a locale the project does not have. |
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+editor.conversation_graph
+editor.conversation_open {"path": "<path>"}
+editor.conversation_preview_step
+editor.conversation_save
+```

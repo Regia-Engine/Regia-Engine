@@ -30,7 +30,8 @@
 //! `.meta` settings keys `meshes` and `materials`, so a re-import shows and keeps them. FBX and
 //! OBJ take the same options (ADR-10191): their conversion goes through the glTF importer with
 //! the same settings string.
-//! The generated read-only prefab (P-166) is deferred.
+//! Every model import also writes the model's read-only generated prefab (P-166,
+//! `crate::model_prefab`): one root that draws the whole model.
 //!
 //! Agent surface: `editor.import_dialog_open`, `editor.import_dialog_state` and
 //! `editor.import_with` (`book/agents/import-settings.md`).
@@ -81,6 +82,8 @@ pub struct MeshItem {
     pub key: String,
     /// Import the node's mesh (false: skip it).
     pub import: bool,
+    /// Preserved `(sub_asset_path, id)` pairs carried across a skip (ADR-10191).
+    pub preserved_ids: Vec<(String, regia_asset::AssetId)>,
 }
 
 /// A material of the scene tree.
@@ -215,10 +218,11 @@ impl DialogFile {
             .scene
             .meshes
             .iter()
-            .filter(|m| !m.import)
+            .filter(|m| !m.import || !m.preserved_ids.is_empty())
             .map(|m| MeshImportSettings {
                 mesh: m.key.clone(),
-                skip: true,
+                skip: !m.import,
+                ids: m.preserved_ids.clone(),
             })
             .collect();
         if !meshes.is_empty() {
@@ -306,7 +310,23 @@ fn ron_quote(s: &str) -> String {
 fn meshes_ron(meshes: &[MeshImportSettings]) -> String {
     let entries: Vec<String> = meshes
         .iter()
-        .map(|m| format!("(mesh: {}, skip: {})", ron_quote(&m.mesh), m.skip))
+        .map(|m| {
+            if m.ids.is_empty() {
+                format!("(mesh: {}, skip: {})", ron_quote(&m.mesh), m.skip)
+            } else {
+                let ids: Vec<String> = m
+                    .ids
+                    .iter()
+                    .map(|(p, id)| format!("({}, {})", ron_quote(p), ron_quote(&id.to_string())))
+                    .collect();
+                format!(
+                    "(mesh: {}, skip: {}, ids: [{}])",
+                    ron_quote(&m.mesh),
+                    m.skip,
+                    ids.join(", ")
+                )
+            }
+        })
         .collect();
     format!("[{}]", entries.join(", "))
 }
@@ -368,6 +388,7 @@ pub fn read_scene(glb_or_gltf: &[u8]) -> Result<SceneItems, String> {
                 triangles,
                 key: key.clone(),
                 import: true,
+                preserved_ids: Vec::new(),
             }
         })
         .collect();
@@ -494,6 +515,7 @@ fn merge_saved_parts(scene: &mut SceneItems, form: &SettingsObject) {
         for mesh in &mut scene.meshes {
             if let Some(entry) = saved.iter().find(|s| s.mesh == mesh.key) {
                 mesh.import = !entry.skip;
+                mesh.preserved_ids.clone_from(&entry.ids);
             }
         }
     }
@@ -1777,36 +1799,34 @@ pub fn import_dialog_ui(
     preset_row_ui(ui, dialog);
     ui.separator();
     ui.horizontal(|ui| {
-        let any = dialog.files.iter().any(|f| !f.skipped);
-        if crate::agent_parity::action_enabled(ui, any, &crate::agent_parity::IMPORT_DIALOG_OK, None)
-            .clicked()
-        {
-            dialog.requested = Some(false);
-        }
-        let same_kind = dialog
-            .files
-            .iter()
-            .filter(|f| f.kind.is_some() && f.kind == dialog.files[current].kind)
+        let any = dialog.files.iter().any(|file| !file.skipped);
+        let same_kind = dialog.files.iter()
+            .filter(|file| file.kind.is_some() && file.kind == dialog.files[current].kind)
             .count();
-        if same_kind > 1
-            && crate::agent_parity::action_enabled(
-                ui,
-                any,
-                &crate::agent_parity::IMPORT_DIALOG_APPLY_ALL,
-                None,
-            )
-            .on_hover_text(tr!(
-                "ed-import-dialog-use-these-settings-for-every",
-                "Use these settings for every file of this importer (each keeps its own clips), then import"
-            ))
-            .clicked()
-        {
-            dialog.requested = Some(true);
-        }
-        if crate::agent_parity::action_button(ui, &crate::agent_parity::IMPORT_DIALOG_CANCEL).clicked() {
-            dialog.open = false;
+        let actions = if crate::window_session::accept_first_in(ui.ctx()) { [0, 1, 2] } else { [2, 0, 1] };
+        for action in actions {
+            match action {
+                0 => {
+                    if crate::agent_parity::action_enabled(ui, any, &crate::agent_parity::IMPORT_DIALOG_OK, None).clicked() {
+                        dialog.requested = Some(false);
+                    }
+                }
+                1 => {
+                    if same_kind > 1 && crate::agent_parity::action_enabled(ui, any, &crate::agent_parity::IMPORT_DIALOG_APPLY_ALL, None)
+                        .on_hover_text(tr!("ed-import-dialog-use-these-settings-for-every", "Use these settings for every file of this importer (each keeps its own clips), then import"))
+                        .clicked() {
+                        dialog.requested = Some(true);
+                    }
+                }
+                _ => {
+                    if crate::agent_parity::action_button(ui, &crate::agent_parity::IMPORT_DIALOG_CANCEL).clicked() {
+                        dialog.open = false;
+                    }
+                }
+            }
         }
     });
+
     if let Some((code, message)) = &dialog.error {
         ui.colored_label(ui.visuals().error_fg_color, crate::data_panels::sentence(message))
             .on_hover_text(tr!(
@@ -2444,6 +2464,10 @@ fn import_with(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     }
     let out = result?;
     crate::content_index::invalidate(world);
+    if let Some(imported) = out.get("imported").and_then(Value::as_array) {
+        let paths: Vec<&str> = imported.iter().filter_map(Value::as_str).collect();
+        crate::extension::events::assets_imported(world, &paths);
+    }
     Ok(out)
 }
 

@@ -1252,13 +1252,15 @@ pub(crate) fn record_outcome(
 const ANDROID_ASTC_REVISION: &str = "astc-2";
 
 /// glTF importer version packed into cooked cache keys and the source-lint decode cache.
+/// 1.16.0: every glTF writes the read-only `prefab/model` sub-asset (ADR-12509 (5)); numbered past
+/// 1.15.0 so either cache recooks.
 /// 1.15.0: the `model` sub-asset is cooked model version 2, with the node table (ADR-13214).
 /// 1.14.3: KHR_texture_transform baked into cooked UV0 for float and integer UV sets (ADR-8056).
 /// 1.14.2: both 1.14.0 lines (node clips, ADR-8157; external image ids, ADR-8055) and the
 /// 1.14.1 heightfield opt-in (ADR-8143) in one importer (ADR-8574); older notes below.
 #[must_use]
 pub fn gltf_importer_version() -> u32 {
-    pack_importer_version(1, 15, 0)
+    pack_importer_version(1, 16, 0)
 }
 
 pub(crate) fn importer_version_for(source: &Path, ext: &str) -> u32 {
@@ -1268,6 +1270,7 @@ pub(crate) fn importer_version_for(source: &Path, ext: &str) -> u32 {
             .and_then(|n| n.to_str())
             .is_some_and(|n| crate::cook::name_ends_with(n, ".material.ron"));
     if matches!(ext, "glb" | "gltf") {
+        // 1.16.0: the read-only `prefab/model` sub-asset beside `model` (ADR-12509 (5)).
         // 1.15.0: the `model` sub-asset carries the node table (cooked model v2, ADR-13214).
         // 1.14.3: float/integer texture-transform baking into UV0 (ADR-8056; numbered past 1.14.2
         //   so every glTF cache recooks).
@@ -1300,7 +1303,8 @@ pub(crate) fn importer_version_for(source: &Path, ext: &str) -> u32 {
         // none, so a cached FBX/OBJ primary mesh kept its old LODs).
         // 1.2.1: follow glTF's corrected authored LOD defaults (ADR-7869).
         // 1.3.0: the `model` sub-asset carries the node table (cooked model v2, ADR-13214).
-        pack_importer_version(1, 3, 0)
+        // 1.4.0: the read-only `prefab/model` sub-asset (glTF 1.16.0, ADR-12509 (5)).
+        pack_importer_version(1, 4, 0)
     } else if ext == "psd" {
         // ADR-3244: the PSD importer's first version.
         pack_importer_version(1, 0, 0)
@@ -1312,7 +1316,8 @@ pub(crate) fn importer_version_for(source: &Path, ext: &str) -> u32 {
         // when either side changes).
         // 1.0.1: follow glTF's corrected authored LOD defaults (ADR-7869).
         // 1.1.0: the `model` sub-asset carries the node table (cooked model v2, ADR-13214).
-        pack_importer_version(1, 1, 0)
+        // 1.2.0: the read-only `prefab/model` sub-asset (glTF 1.16.0, ADR-12509 (5)).
+        pack_importer_version(1, 2, 0)
     } else if material_ron {
         // 1.5.0: the cooked header lists the asset ids the material's texture slots name
         // (texture-set materials, ADR-3320), so a pak's chunking pulls the maps in. 1.4.0:
@@ -1326,6 +1331,16 @@ pub(crate) fn importer_version_for(source: &Path, ext: &str) -> u32 {
     } else if ext == "svg" {
         // ADR-3350: the SVG importer's first version.
         pack_importer_version(1, 0, 0)
+    } else if matches!(ext, "tmx" | "tmj" | "ldtk")
+        || (ext == "ron"
+            && source
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| crate::cook::name_ends_with(n, ".tilemap.ron")))
+    {
+        // 1.1.0: cooked tilemap payload v2 writes every tile def's `scene` (ADR-12509); an LDtk
+        // cache keys only its source files, so this version makes it re-cook.
+        pack_importer_version(1, 1, 0)
     } else if ext == "dds" || crate::audio_cook::is_audio_extension(ext) {
         // ADR-1855: DDS pass-through/decode and loudness at import, first versions; TGA and BMP
         // take the default below.
@@ -2131,6 +2146,7 @@ fn cook_gltf_once(
             parsed.generate_lods.is_some(),
         ),
         parsed.lossless_clips,
+        &parsed.lossless_clip_names,
     );
     let imported = import_gltf_path_with_lod(
         source,
@@ -2709,10 +2725,11 @@ fn cook_bvh(
             Ok(id)
         };
     let clip_name = import.clip.name.clone();
+    let clip_lossless = clip_is_lossless(&settings.lossless_clip_names, &clip_name, settings.lossless_clips);
     write_sub(
         format!("clip/{clip_name}"),
         "regia_animation::AnimationClip",
-        cooked_clip_payload(&import.clip, Some(&import.skeleton), settings.lossless_clips)?,
+        cooked_clip_payload(&import.clip, Some(&import.skeleton), clip_lossless)?,
         vec![parent_id],
     )?;
     if let Some((target_skeleton, mut clip)) = retargeted {
@@ -2734,7 +2751,7 @@ fn cook_bvh(
         write_sub(
             format!("retarget/{clip_name}"),
             "regia_animation::AnimationClip",
-            cooked_clip_payload(&clip, Some(&target_skeleton), settings.lossless_clips)?,
+            cooked_clip_payload(&clip, Some(&target_skeleton), clip_lossless)?,
             vec![skeleton_id],
         )?;
     }
@@ -2835,7 +2852,11 @@ fn cook_converted_glb(src: ConvertedSource<'_>, meta: &MetaSidecar, glb: &[u8]) 
         &crate::gltf_settings::GltfImporterSettings::from_meta_string(resolved.as_deref()),
     );
     let settings_hash = with_contact_curves_term(
-        with_lossless_clips_term(*hasher.finalize().as_bytes(), clip_options.lossless),
+        with_lossless_clips_term(
+            *hasher.finalize().as_bytes(),
+            clip_options.lossless,
+            &clip_options.names,
+        ),
         clip_options.contact_curves.as_ref(),
     );
     let imported = crate::gltf_import::import_gltf_converted(
@@ -2988,6 +3009,8 @@ fn cooked_clip_payload(
 struct ClipCookOptions {
     /// `lossless_clips` (ADR-7819).
     lossless: bool,
+    /// `lossless_clip_names` (ADR-13933). Empty keeps the source-wide bool as the only switch.
+    names: Vec<String>,
     /// `contact_curves` (ADR-8308).
     contact_curves: Option<regia_animation::foot_ik::contact::ContactCurveSettings>,
 }
@@ -2996,9 +3019,15 @@ impl ClipCookOptions {
     fn from_settings(settings: &crate::gltf_settings::GltfImporterSettings) -> Self {
         Self {
             lossless: settings.lossless_clips,
+            names: settings.lossless_clip_names.clone(),
             contact_curves: settings.contact_curves.clone(),
         }
     }
+}
+
+/// True when `clip_name` cooks lossless: the source-wide switch, or a name in the list.
+fn clip_is_lossless(names: &[String], clip_name: &str, source_wide: bool) -> bool {
+    source_wide || names.iter().any(|name| name == clip_name)
 }
 
 /// Label the feet of `clip` and store its `contact.<foot>` curves (ADR-8308). A skin without the
@@ -3037,15 +3066,25 @@ fn with_contact_curves_term(
     *hasher.finalize().as_bytes()
 }
 
-/// `settings_hash` with the lossless-clip term (ADR-7819) mixed in when the switch is on: a source
-/// that leaves it off keeps the cache key it had, and flipping it recooks the source.
-fn with_lossless_clips_term(settings_hash: [u8; 32], lossless_clips: bool) -> [u8; 32] {
-    if !lossless_clips {
+/// `settings_hash` with the lossless-clip term (ADR-7819) mixed in when the switch is on, and the
+/// name list (ADR-13933) when it is not empty. A source that leaves both off keeps the cache key
+/// it had. The bool-only term is the same bytes as before the name list existed.
+fn with_lossless_clips_term(settings_hash: [u8; 32], lossless_clips: bool, names: &[String]) -> [u8; 32] {
+    if !lossless_clips && names.is_empty() {
         return settings_hash;
     }
     let mut hasher = blake3::Hasher::new();
     hasher.update(&settings_hash);
-    hasher.update(b";clips=lossless");
+    if lossless_clips {
+        hasher.update(b";clips=lossless");
+    }
+    if !names.is_empty() {
+        hasher.update(b";lossless_clip_names=");
+        for name in names {
+            hasher.update(name.as_bytes());
+            hasher.update(&[0]);
+        }
+    }
     *hasher.finalize().as_bytes()
 }
 
@@ -3215,6 +3254,7 @@ fn prepare_gltf_animation(
     clips: &ClipCookOptions,
 ) -> Result<PreparedAnim, CookError> {
     let lossless_clips = clips.lossless;
+    let lossless_names = &clips.names;
     let mut files = Vec::new();
     let mut manifest = Vec::new();
     let mut meta: Vec<SubAssetEntry> = Vec::new();
@@ -3297,7 +3337,11 @@ fn prepare_gltf_animation(
             }
             let clip_path = unique_sub_path(&mut used_clip_paths, clip_path);
             let clip_id = crate::subasset_remap::sub_id(parent_id, &clip_path);
-            let clip_payload = cooked_clip_payload(&clip, Some(&skeleton), lossless_clips)?;
+            let clip_payload = cooked_clip_payload(
+                &clip,
+                Some(&skeleton),
+                clip_is_lossless(lossless_names, &clip.name, lossless_clips),
+            )?;
             let header = CookedHeader {
                 format_version: COOKED_FORMAT_VERSION,
                 type_tag: type_tag_for_path("regia_animation::AnimationClip"),
@@ -3331,7 +3375,11 @@ fn prepare_gltf_animation(
         };
         let clip_path = unique_sub_path(&mut used_nodeclip_paths, format!("nodeclip/{clip_name}"));
         let clip_id = crate::subasset_remap::sub_id(parent_id, &clip_path);
-        let clip_payload = cooked_clip_payload(&clip, None, lossless_clips)?;
+        let clip_payload = cooked_clip_payload(
+            &clip,
+            None,
+            clip_is_lossless(lossless_names, &clip.name, lossless_clips),
+        )?;
         let header = CookedHeader {
             format_version: COOKED_FORMAT_VERSION,
             type_tag: type_tag_for_path("regia_animation::AnimationClip"),
@@ -4477,6 +4525,29 @@ mod tests {
                 "{ext} importer version"
             );
         }
+    }
+
+    /// The cooked tilemap payload v2 always writes `TileDef::scene`, which a v1 cache entry lacks:
+    /// every tilemap importer must move past 1.0.0, or an LDtk cache, keyed only by its source
+    /// files, would keep serving a payload the runtime now refuses.
+    #[test]
+    fn tilemap_importers_recook_after_the_cooked_payload_v2() {
+        let floor = regia_asset::pack_importer_version(1, 1, 0);
+        for (name, ext) in [
+            ("a.tmx", "tmx"),
+            ("a.tmj", "tmj"),
+            ("a.ldtk", "ldtk"),
+            ("a.tilemap.ron", "ron"),
+        ] {
+            assert!(
+                super::importer_version_for(std::path::Path::new(name), ext) >= floor,
+                "{name} importer version"
+            );
+        }
+        assert!(
+            super::importer_version_for(std::path::Path::new("a.scene.ron"), "ron") < floor,
+            "other RON sources keep their importer version"
+        );
     }
 
     /// Files that bake Convert at scale 1, with no generated LODs, keep the historical

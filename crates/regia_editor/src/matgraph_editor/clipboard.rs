@@ -9,10 +9,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use regia_ecs::prelude::*;
 use regia_matgraph::Node;
 use serde::{Deserialize, Serialize};
 
+use super::MatGraphEditor;
 use super::model::{MatGraphDoc, valid_node_name};
+use crate::graph_kit::clipboard as kit;
 
 /// The clipboard text's version.
 pub const CLIP_FORMAT_VERSION: u32 = 1;
@@ -32,7 +35,7 @@ pub struct MatGraphClip {
 ///
 /// # Errors
 ///
-/// Nothing picked, or a name the document does not have.
+/// Nothing picked, a name the document does not have, or a nonfinite relative position.
 pub fn copy_nodes(doc: &MatGraphDoc, names: &BTreeSet<String>) -> Result<String, String> {
     if names.is_empty() {
         return Err("nothing to copy: pick nodes first".into());
@@ -48,41 +51,17 @@ pub fn copy_nodes(doc: &MatGraphDoc, names: &BTreeSet<String>) -> Result<String,
         nodes.insert(name.clone(), node.clone());
     }
     let at = |name: &String| positions.get(name).copied().unwrap_or([0.0, 0.0]);
-    let min = names
-        .iter()
-        .map(at)
-        .fold([f32::MAX, f32::MAX], |m, p| [m[0].min(p[0]), m[1].min(p[1])]);
+    let min = kit::origin(names.iter().map(at));
     let offsets = names
         .iter()
-        .map(|n| {
-            let p = at(n);
-            (n.clone(), [p[0] - min[0], p[1] - min[1]])
-        })
-        .collect();
+        .map(|n| kit::offset(at(n), min).map(|relative| (n.clone(), relative)))
+        .collect::<Result<_, _>>()?;
     let clip = MatGraphClip {
         format_version: CLIP_FORMAT_VERSION,
         nodes,
         offsets,
     };
     ron::ser::to_string_pretty(&clip, regia_core::ron_pretty()).map_err(|e| e.to_string())
-}
-
-/// A free name for `wanted` in `taken`: itself when free, else `wanted_2`, `wanted_3`, … (kept
-/// within the 64-character name rule).
-fn free_name(wanted: &str, taken: &BTreeSet<String>) -> String {
-    if !taken.contains(wanted) && valid_node_name(wanted) {
-        return wanted.to_string();
-    }
-    let base: String = wanted
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
-        .take(56)
-        .collect();
-    let base = if base.is_empty() { "node".to_string() } else { base };
-    (2u32..)
-        .map(|n| format!("{base}_{n}"))
-        .find(|n| !taken.contains(n))
-        .unwrap_or(base)
 }
 
 /// Pastes clipboard `text` into `doc` with the selection's top-left corner at `at`. Returns
@@ -110,10 +89,18 @@ pub fn paste_nodes(
     let mut taken: BTreeSet<String> = doc.graph.nodes.keys().cloned().collect();
     let mut renamed = BTreeMap::new();
     for name in clip.nodes.keys() {
-        let new = free_name(name, &taken);
+        let new = kit::free_name(name, &taken, valid_node_name, 56, "node");
         taken.insert(new.clone());
         renamed.insert(name.clone(), new);
     }
+    let positions: BTreeMap<_, _> = clip
+        .nodes
+        .keys()
+        .map(|name| {
+            kit::place(at, clip.offsets.get(name).copied().unwrap_or_default())
+                .map(|pos| (name.as_str(), pos))
+        })
+        .collect::<Result<_, _>>()?;
     for (name, node) in &clip.nodes {
         let mut node = node.clone();
         node.map_inputs(|input| {
@@ -124,14 +111,9 @@ pub fn paste_nodes(
         {
             *lod = None;
         }
-        let offset = clip.offsets.get(name).copied().unwrap_or([0.0, 0.0]);
-        let pos = [at[0] + offset[0], at[1] + offset[1]];
-        if !pos.iter().all(|v| v.is_finite()) {
-            return Err(format!("`{name}` has no finite position"));
-        }
         let new = &renamed[name];
         doc.graph.nodes.insert(new.clone(), node);
-        doc.layout.insert(new.clone(), pos);
+        doc.layout.insert(new.clone(), positions[name.as_str()]);
     }
     Ok(renamed)
 }
@@ -251,4 +233,68 @@ pub fn arrange(doc: &mut MatGraphDoc, names: &BTreeSet<String>, op: Arrange) -> 
         doc.move_node(&name, pos)?;
     }
     Ok(())
+}
+
+impl kit::Editor for MatGraphEditor {
+    type Id = String;
+    type Clip = String;
+    const KIND: &'static str = "material";
+
+    fn encode(clip: String) -> Result<String, String> {
+        Ok(clip)
+    }
+
+    fn decode(text: &str) -> Result<String, String> {
+        Ok(text.to_owned())
+    }
+
+    fn remember(&mut self, text: &str) {
+        self.clipboard = Some(text.to_owned());
+    }
+
+    fn is_open(&self) -> bool {
+        self.session != 0 || !self.doc.graph.nodes.is_empty()
+    }
+
+    fn positions(&self) -> BTreeMap<String, kit::Point> {
+        self.doc.positions()
+    }
+
+    fn selected(&self) -> BTreeSet<String> {
+        let mut nodes = self.ui.multi.clone();
+        nodes.extend(self.ui.selected.iter().cloned());
+        nodes.retain(|name| self.doc.graph.nodes.contains_key(name));
+        nodes
+    }
+
+    fn select(&mut self, nodes: BTreeSet<String>) {
+        self.ui.selected = nodes.first().cloned();
+        self.ui.multi = nodes;
+    }
+
+    fn capture(&self, nodes: &BTreeSet<String>) -> Result<(String, kit::Point), String> {
+        kit::check_node_count(nodes.len())?;
+        let positions = self.doc.positions();
+        let anchor = kit::origin(nodes.iter().filter_map(|name| positions.get(name).copied()));
+        Ok((copy_nodes(&self.doc, nodes)?, anchor))
+    }
+
+    fn remove(world: &mut World, nodes: &BTreeSet<String>) -> Result<(), String> {
+        super::edit(world, &kit::cut_label(), None, |doc| {
+            for name in nodes {
+                doc.remove_node(name)?;
+            }
+            Ok(())
+        })
+    }
+
+    fn insert(
+        world: &mut World,
+        label: &str,
+        text: String,
+        at: kit::Point,
+    ) -> Result<BTreeSet<String>, String> {
+        super::edit(world, label, None, |doc| paste_nodes(doc, &text, at))
+            .map(|names| names.into_values().collect())
+    }
 }

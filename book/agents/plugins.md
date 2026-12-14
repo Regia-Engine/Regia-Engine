@@ -135,7 +135,10 @@ Android. The loop:
    parsing the ELF, PE or Mach-O tables, never by searching for bytes) and compares every field with this build, before any
    of its code runs, so a stale build never loads. A mismatch answers `abi_mismatch` with the first differing field in
    `detail`, and nothing changes. The exported stamp is compared again after the open, which is what catches a corrupted file
-   the first check cannot see; that case runs the library's initializers, though never its entry point.
+   the first check cannot see; that case runs the library's initializers, though never its entry point. Next to the stamp
+   the library exports its **identity** (`REGIA_EXTENSION_IDENTITY`: the manifest's `id` and `version` and the stamp's
+   manifest hash, ADR-12189), read from the file the same way. A missing or damaged identity, or one that names another
+   extension or manifest, answers `not_an_extension` before anything is copied.
 3. The editor copies the library to a unique name, loads it, calls `on_unload` on the old copy, swaps the registrations,
    calls `build` and `on_load`, and increments `generation`. If `build` fails, the old registrations come back and the
    answer is `reload_failed`; the old code keeps running.
@@ -225,7 +228,7 @@ under `requested`.
 | `method_unavailable` | -32001 | The method's extension is not active. |
 | `invalid_params` | -32602 | An extension method's params break its `params_schema`; `data.path` and `data.rule` say where and how. |
 | `abi_mismatch` | -32602 | A stamp field differs; rebuild with `regia plugin build`. |
-| `not_an_extension` | -32602 | No readable stamp: missing symbol, short read, bad magic. Also a Mach-O library whose code-signature pages no longer match their hashes (a file changed after it was signed): on Apple silicon the system would stop the process that maps it, so the copy is refused before the loader opens it (ADR-3373). |
+| `not_an_extension` | -32602 | No readable stamp: missing symbol, short read, bad magic. Also no readable identity record, or one whose id or manifest hash is not this extension's (ADR-12189). Also a Mach-O library whose code-signature pages no longer match their hashes (a file changed after it was signed): on Apple silicon the system would stop the process that maps it, so the copy is refused before the loader opens it (ADR-3373). |
 | `load_failed` | -32603 | The file, a dependency or the entry point failed. |
 | `reload_failed` | -32603 | The new `build` failed or panicked, or `on_unload` panicked; the old registrations were restored. |
 | `restart_required` | -32004 | `regia-plugin.toml` changed since start, so its capabilities and the set need resolving again. |
@@ -236,6 +239,23 @@ Each carries `data.id`, `data.detail` and `data.hint`.
 A panic in an extension's `build` or `finish` marks that extension `failed` with `load_failed`, removes what it registered,
 and the others go on. Under `panic = "abort"`, as in a shipping build, a panic ends the process like any game code, and the
 editor refuses dynamic extensions.
+
+### Reading a dynamic extension's identity
+
+`plugin.info { id }` of a loaded dynamic extension has `dynamic.library` (the unique copy), `dynamic.stamp` (the ABI
+stamp fields) and `dynamic.identity`: `identity` is one string, `<id>@<version>#<hash>` (for example
+`dialogue@1.4.2#0123456789abcdef`), plus `identity_version`, `id`, `version` and `manifest_hash`. Two extensions
+always differ; a rebuild of one extension from an unchanged manifest keeps its identity, so compare `dynamic.library`
+or `generation` to see that a reload happened. The identity is what the library says about itself, checked against
+its manifest and stamp; it is not a signature.
+
+```json
+{"jsonrpc":"2.0","id":7,"method":"plugin.info","params":{"id":"dialogue"}}
+```
+
+The extension's `id` and `version` must be written as `id = "..."` and `version = "..."` lines before the first
+`[table]` of `regia-plugin.toml` (as `regia plugin new` writes them); a library built from a manifest that spells
+them otherwise has an empty identity and answers `not_an_extension` with that hint.
 
 ## Diagnostic codes
 
@@ -303,3 +323,18 @@ code, and shows version, publisher, licence, capabilities, dependencies, diagnos
 controls. It calls the same functions as the methods above, so nothing there is out of an agent's reach. Panels an
 extension registers dock like built-ins and close when the extension goes away. An inspector customization shows a small
 badge naming its extension.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+plugin.check {"enabled": ["dialogue"], "platform": "android"}
+plugin.disable {"id": "dialogue"}
+plugin.enable {"grant": ["agent_method"], "id": "dialogue"}
+plugin.info {"id": "dialogue"}
+plugin.list {"state": "active"}
+plugin.reload {"id": "dialogue"}
+plugin.tool_run {"args": ["--all"], "id": "dialogue", "name": "dialogue-lint"}
+```

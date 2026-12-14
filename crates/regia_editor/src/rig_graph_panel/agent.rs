@@ -40,7 +40,7 @@ pub const MAX_SOLVE_STEPS: u64 = 64;
 pub const DIVERGED_STEP_M: f32 = 1.0;
 
 /// Every error code a `riggraph.*` method answers in `data.reason`, in the book page's order.
-pub const RIGGRAPH_ERROR_CODES: [&str; 24] = [
+pub const RIGGRAPH_ERROR_CODES: [&str; 26] = [
     "rig_not_open",
     "invalid_document",
     "duplicate_control",
@@ -65,6 +65,8 @@ pub const RIGGRAPH_ERROR_CODES: [&str; 24] = [
     "save_failed",
     "unknown_clip",
     "path_outside_project",
+    "no_rig",
+    "rig_mismatch",
 ];
 
 const PAGE: &str = "see book/agents/rig-graph.md";
@@ -397,6 +399,94 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                 true,
             ),
             riggraph_save as Handler,
+        ),
+        (
+            m(
+                "riggraph.viewport",
+                "riggraph_viewport",
+                "The level-viewport posing tool (spec 104 § 7): optionally turn it on or off and place the \
+                 rig in the level, then list the visible controls as gizmos at their level transforms \
+                 (shape, pick half size, the handle a selected control shows, selection and mirror-partner \
+                 tint). View state only: no undo entry.",
+                &const {
+                    [
+                        p("active", "boolean", false, "Turn the posing tool on or off."),
+                        p(
+                            "rig_to_world",
+                            "array",
+                            false,
+                            "Where the rig stands: a 4x4 matrix, 16 numbers, column-major.",
+                        ),
+                    ]
+                },
+                "{ active, rig_to_world, gizmos: [{ control, position, rotation, shape, half_size, handle, \
+                 selected, partner }] }",
+                true,
+            ),
+            riggraph_viewport as Handler,
+        ),
+        (
+            m(
+                "riggraph.pick",
+                "riggraph_pick",
+                "Pick controls with a level-space ray, as a viewport click does: ray against each visible \
+                 control's shape bounds, nearest first. With select (default true) the nearest hit becomes \
+                 the selection, or with through the hit behind the selected control (the Alt-click \
+                 pick-through). Selection is view state: no undo entry.",
+                &const {
+                    [
+                        p("origin", "array", true, "Ray origin [x, y, z], level space."),
+                        p(
+                            "direction",
+                            "array",
+                            true,
+                            "Ray direction [x, y, z], level space (any length > 0).",
+                        ),
+                        p(
+                            "through",
+                            "boolean",
+                            false,
+                            "Pick through: select the hit behind the selected control.",
+                        ),
+                        p(
+                            "select",
+                            "boolean",
+                            false,
+                            "Select the picked control (default true).",
+                        ),
+                    ]
+                },
+                "{ hits: [{ control, distance }], picked, selected }",
+                true,
+            ),
+            riggraph_pick as Handler,
+        ),
+        (
+            m(
+                "riggraph.key",
+                "riggraph_key",
+                "Key the working pose into a clip of the Animation editor's preview rig, one undo entry: at \
+                 time (default the seeded clip time, else the Clip panel's playhead) on clip (default the \
+                 clip the pose was seeded from, else the Clip panel's clip). By default every joint whose \
+                 pose differs from the clip there is keyed; controls names the controls (or joints) to key; \
+                 all keys every joint. Keys live in the editor session, as the tween's do.",
+                &const {
+                    [
+                        p("clip", "string", false, "The clip keyed."),
+                        p("time", "number", false, "Seconds, 0..=the clip's duration."),
+                        p(
+                            "controls",
+                            "array",
+                            false,
+                            "Control or joint names: key the joints they drive.",
+                        ),
+                        p("all", "boolean", false, "Key every joint."),
+                    ]
+                },
+                "{ clip, time, keys: [{ joint, translation, rotation, scale }], pushed }",
+                true,
+            ),
+            riggraph_key as Handler,
         ),
     ]
 }
@@ -1568,5 +1658,189 @@ fn riggraph_save(world: &mut World, params: &Value) -> Result<Value, RpcError> {
         "path": saved.display().to_string(),
         "bytes": bytes,
         "dirty": editor.dirty(),
+    }))
+}
+
+fn bool_param(params: &Value, key: &str) -> Result<Option<bool>, RpcError> {
+    match params.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_bool()
+            .map(Some)
+            .ok_or_else(|| refused("bad_setting", format!("`{key}` must be a boolean"))),
+    }
+}
+
+fn shape_name(shape: regia_animation::rig_graph::ControlShape) -> &'static str {
+    use regia_animation::rig_graph::ControlShape;
+    match shape {
+        ControlShape::Null => "null",
+        ControlShape::Box => "box",
+        ControlShape::Sphere => "sphere",
+        ControlShape::Circle => "circle",
+        ControlShape::Arrow => "arrow",
+    }
+}
+
+fn control_name_of(editor: &RigGraphEditor, control: usize) -> Value {
+    editor
+        .doc
+        .as_ref()
+        .and_then(|d| d.controls.get(control))
+        .map_or(Value::Null, |c| json!(c.name))
+}
+
+fn riggraph_viewport(world: &mut World, params: &Value) -> Result<Value, RpcError> {
+    require_open(world)?;
+    let active = bool_param(params, "active")?;
+    let place = match params.get("rig_to_world") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let numbers: Option<Vec<f32>> = v
+                .as_array()
+                .filter(|a| a.len() == 16)
+                .and_then(|a| a.iter().map(|n| n.as_f64().map(|x| x as f32)).collect());
+            let m = numbers
+                .map(|n| regia_core::math::Mat4::from_cols_slice(&n))
+                .filter(|m| m.is_finite() && m.determinant().abs() > f32::EPSILON)
+                .ok_or_else(|| {
+                    refused(
+                        "bad_setting",
+                        "`rig_to_world` must be 16 finite numbers (column-major) of an invertible matrix",
+                    )
+                })?;
+            Some(m)
+        }
+    };
+    let mut editor = editor_mut(world);
+    if let Some(active) = active {
+        editor.viewport.active = active;
+    }
+    if let Some(m) = place {
+        editor.viewport.rig_to_world = m;
+    }
+    let mut list = Vec::new();
+    super::viewport::gizmos(&editor, &mut list);
+    let gizmos: Vec<Value> = list
+        .iter()
+        .map(|g| {
+            json!({
+                "control": control_name_of(&editor, g.control),
+                "position": g.position.to_array(),
+                "rotation": g.rotation.to_array(),
+                "shape": shape_name(g.shape),
+                "half_size": g.half_size,
+                "handle": g.handle.as_str(),
+                "selected": g.selected,
+                "partner": g.partner,
+            })
+        })
+        .collect();
+    Ok(json!({
+        "active": editor.viewport.active,
+        "rig_to_world": editor.viewport.rig_to_world.to_cols_array(),
+        "gizmos": gizmos,
+    }))
+}
+
+fn riggraph_pick(world: &mut World, params: &Value) -> Result<Value, RpcError> {
+    require_open(world)?;
+    let origin =
+        vec3(params, "origin")?.ok_or_else(|| refused("bad_setting", "`origin` [x, y, z] is required"))?;
+    let direction = vec3(params, "direction")?
+        .filter(|d| d.is_finite() && d.length_squared() > 0.0)
+        .ok_or_else(|| refused("bad_setting", "`direction` [x, y, z] (non-zero) is required"))?;
+    if !origin.is_finite() {
+        return Err(refused("bad_setting", "`origin` must be finite"));
+    }
+    let through = bool_param(params, "through")?.unwrap_or(false);
+    let select = bool_param(params, "select")?.unwrap_or(true);
+    let (hits, picked, selected) = if select {
+        let (hits, selected) = super::viewport::pick_and_select(world, origin, direction, through);
+        let picked = super::viewport::pick_control(&hits, None, false).and(selected);
+        (hits, picked, selected)
+    } else {
+        let editor = editor_mut(world);
+        let hits = super::viewport::pick(&editor, origin, direction);
+        let picked = super::viewport::pick_control(&hits, editor.selected, through);
+        (hits, picked, editor.selected)
+    };
+    let editor = editor_mut(world);
+    Ok(json!({
+        "hits": hits
+            .iter()
+            .map(|h| json!({ "control": control_name_of(&editor, h.control), "distance": h.distance }))
+            .collect::<Vec<_>>(),
+        "picked": picked.map_or(Value::Null, |c| control_name_of(&editor, c)),
+        "selected": selected.map_or(Value::Null, |c| control_name_of(&editor, c)),
+    }))
+}
+
+fn riggraph_key(world: &mut World, params: &Value) -> Result<Value, RpcError> {
+    require_open(world)?;
+    let clip = match params.get("clip") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(
+            v.as_str()
+                .ok_or_else(|| refused("bad_setting", "`clip` must be a string"))?
+                .to_string(),
+        ),
+    };
+    let time = match params.get("time") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(
+            v.as_f64()
+                .map(|t| t as f32)
+                .ok_or_else(|| refused("bad_setting", "`time` must be a number of seconds"))?,
+        ),
+    };
+    let all = bool_param(params, "all")?.unwrap_or(false);
+    let controls = match params.get("controls") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(
+            v.as_array()
+                .and_then(|a| {
+                    a.iter()
+                        .map(|n| n.as_str().map(str::to_string))
+                        .collect::<Option<Vec<_>>>()
+                })
+                .ok_or_else(|| refused("bad_setting", "`controls` must be an array of names"))?,
+        ),
+    };
+    let joints = match (controls, all) {
+        (Some(_), true) => {
+            return Err(refused("bad_setting", "pass `controls` or `all`, not both"));
+        }
+        (Some(names), false) => super::key::KeyJoints::Controls(names),
+        (None, true) => super::key::KeyJoints::All,
+        (None, false) => super::key::KeyJoints::Changed,
+    };
+    let report = super::key::key_pose(world, clip.as_deref(), time, joints).map_err(panel_error)?;
+    let names = world
+        .get_resource::<RigGraphEditor>()
+        .and_then(|e| e.skeleton.clone());
+    let joint_name = |j: u32| {
+        names
+            .as_ref()
+            .and_then(|s| s.joint_names.get(j as usize).cloned())
+            .unwrap_or_else(|| format!("#{j}"))
+    };
+    let keys: Vec<Value> = report
+        .keys
+        .iter()
+        .map(|k| {
+            json!({
+                "joint": joint_name(k.joint),
+                "translation": k.translation.map(|v| v.to_array()),
+                "rotation": k.rotation.map(|q| q.to_array()),
+                "scale": k.scale.map(|v| v.to_array()),
+            })
+        })
+        .collect();
+    Ok(json!({
+        "clip": report.clip,
+        "time": report.time,
+        "keys": keys,
+        "pushed": report.pushed,
     }))
 }

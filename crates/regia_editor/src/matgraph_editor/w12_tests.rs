@@ -276,6 +276,71 @@ fn w12_methods_answer_through_the_agent_dispatcher() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// Opening a Find usages row opens its file at the row's node: the node is selected and the
+/// canvas pans to it on its next draw. `open_node` picks another of the row's nodes; a row or
+/// node outside the answer is refused.
+#[test]
+fn opening_a_usage_row_pans_to_its_node() {
+    let root = project();
+    let mut d = Dispatch::new(&root);
+    let query = json!({ "kind": "param", "name": "tint" });
+    let listed = d.ok("editor.matgraph_find_usages", query.clone());
+    assert_eq!(listed["usages"][1]["nodes"], json!(["tint"]), "{listed}");
+    assert!(listed.get("opened").is_none(), "listing opens nothing");
+
+    let mut open = query.clone();
+    open["open"] = json!(1);
+    let opened = d.ok("editor.matgraph_find_usages", open);
+    assert_eq!(opened["opened"]["node"], "tint", "{opened}");
+    assert!(
+        opened["opened"]["path"]
+            .as_str()
+            .is_some_and(|p| p.ends_with("wall.matgraph.ron")),
+        "{opened}"
+    );
+    {
+        let editor = d.app.world().resource::<MatGraphEditor>();
+        let active = editor.tabs().into_iter().find(|t| t.active).expect("a tab");
+        assert!(
+            active
+                .path
+                .as_deref()
+                .is_some_and(|p| p.ends_with("wall.matgraph.ron"))
+        );
+        assert_eq!(editor.ui.selected.as_deref(), Some("tint"));
+        assert_eq!(
+            editor.ui.frame_node.as_deref(),
+            Some("tint"),
+            "the canvas pans to the node on its next draw"
+        );
+    }
+
+    let mut other = query.clone();
+    other["open"] = json!(0);
+    other["open_node"] = json!("tint");
+    let floor = d.ok("editor.matgraph_find_usages", other);
+    assert!(
+        floor["opened"]["path"]
+            .as_str()
+            .is_some_and(|p| p.ends_with("floor.matgraph.ron"))
+    );
+
+    let mut missing = query.clone();
+    missing["open"] = json!(9);
+    assert_eq!(d.code("editor.matgraph_find_usages", missing), "usage_missing");
+    let mut wrong = query.clone();
+    wrong["open"] = json!(1);
+    wrong["open_node"] = json!("half");
+    assert_eq!(d.code("editor.matgraph_find_usages", wrong), "unknown_node");
+    let mut bad = query;
+    bad["open"] = json!("first");
+    assert_eq!(
+        d.code("editor.matgraph_find_usages", bad),
+        "matgraph_usage_invalid"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// `editor.matgraph_edit { op: "disconnect_all" }` unwires a node's inputs, its readers and the
 /// outputs it drives, in one undo step.
 #[test]

@@ -402,6 +402,35 @@ fn agent_expect_covers_each_m20_feature() {
                 planted.is_ok(),
                 "foot joints span two steps while the capsule is on the flight: {planted:?}"
             );
+            // Foot plant lock (book/agents/foot-planting.md): `FootPlantReport.max_slide` on
+            // `fox-rig-0` stays within the 1 cm plant-lock bound while walking on the flight.
+            for step in 0..=10 {
+                if step > 0 {
+                    call(&mut client, "play.step", json!({ "frames": 1 }));
+                }
+                expect(
+                    &mut client,
+                    "fox foot plant active and max_slide within 1 cm lock bound",
+                    json!({
+                        "all": [
+                            {
+                                "entity": { "name": "fox-rig-0" },
+                                "component": "FootPlantReport",
+                                "path": "weight",
+                                "op": "gte",
+                                "value": 0.5
+                            },
+                            {
+                                "entity": { "name": "fox-rig-0" },
+                                "component": "FootPlantReport",
+                                "path": "max_slide",
+                                "op": "lte",
+                                "value": 0.01
+                            }
+                        ]
+                    }),
+                );
+            }
             key(&mut client, "KeyD", "released");
             call(&mut client, "play.resume", json!({}));
 

@@ -84,3 +84,33 @@ memory. Attribute retained allocations using the unstripped library from the sam
 APK. Explicit device destruction in a renderer regression checks cleanup; it is
 not evidence of recovery from a real driver fault. Uninstall the test package and
 verify restoration of every setting changed by the run.
+
+## Cold start and stop cycles (ADR-11363)
+
+For the 50-cycle start/pause/resume/stop check, install the candidate APK and run
+this host command with the assigned device serial and its exclusive device lock:
+
+```sh
+cargo xtask android-lifecycle --package <application-id> --device <serial> \
+    --cycles 0 --rotations 0 --start-stop-cycles 50 --stop-with back \
+    --report lifecycle.json
+```
+
+The host CLI and its JSON report are the automation surface for this check; no
+new agent method or error code is added. The exit status must be zero and the
+report must have `verdict` equal to `pass`, `start_stop.completed` equal to 50,
+and `start_stop.crashes` equal to 0. Inspect all 50 `start_stop.cycles` records:
+each must have `steps_done` equal to `["start", "pause", "resume", "stop"]`,
+a non-null `pid`, no failure and no crash lines. `graceful_stops` counts stops
+that logged `WillTerminate`; `--stop-with force-stop` may complete with zero
+graceful stops. A failed cycle is cleaned up and the next cycle starts cold.
+
+The default `--start-stop-cycles 0` leaves existing invocations unchanged. This
+phase runs after PSS collection, so its per-process timings and cycle count do
+not establish a memory-growth result. The earlier home/resume and rotation
+checks retain their own verdicts. See the [user guide](../user-guide/android-bringup.md#6-check-lifecycle-then-run-the-full-pass)
+for the full procedure. Uninstall the test package and verify settings restoration.
+
+The report retains the latest surface-audit snapshot with the highest violation
+count across processes. A later clean cold start cannot erase an earlier failure.
+When all audits are clean, `surface_audit` remains the last snapshot.

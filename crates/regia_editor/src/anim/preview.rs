@@ -1,18 +1,18 @@
 // SPDX-License-Identifier: MPL-2.0
 //! The live preview: evaluates the open graph (or one clip) on the preview rig with the
-//! panel's parameter values, and draws the posed skeleton.
+//! panel's parameter values, and draws the posed character.
 //!
 //! The pose runs through the same `regia_animation` evaluator the game uses
 //! ([`evaluate_graph`]), with the rig's authoring edits applied, so what the preview shows is
-//! what PIE will play. The skeleton is drawn as lit bone boxes through the engine's frame
-//! renderer (like the material preview) or, without a GPU, as 2D lines in the panel.
+//! what PIE will play. Animation viewports submit the character geometry and joint palette
+//! to the frame renderer. The bone overlay uses the camera and pose of the finished render.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use regia_animation::debug::{GraphDebug, NodePath, graph_debug};
 use regia_animation::eval::{ClipLibrary, EvalContext, GraphInstance, evaluate_graph};
-use regia_animation::graph::AnimGraph;
+use regia_animation::graph::{AnimGraph, AnimNode};
 use regia_animation::params::{ParamValue, ParameterSet};
 use regia_animation::pose::Pose;
 use regia_animation::skeleton::Skeleton;
@@ -22,7 +22,8 @@ use regia_render::{
     DeviceFrameRenderer, DirectionalLightUniform, FrameMesh, FrameScene, LabMaterial, RenderDevice,
 };
 
-use super::model::NodeId;
+use super::model::{NodeId, NodeKind};
+use super::preview_mesh::{Appearance, Ghost, PreviewMesh};
 use super::{AnimDocs, PreviewRig};
 
 /// Preview playback state (not undoable: parameter sliders are a test harness, not edits).
@@ -57,6 +58,7 @@ pub struct PreviewState {
     graph: Option<Arc<AnimGraph>>,
     library: Option<(u64, Arc<ClipLibrary>, Arc<Skeleton>)>,
     scratch: Vec<Pose>,
+    blend: Option<BlendPreview>,
 }
 
 impl Default for PreviewState {
@@ -79,14 +81,23 @@ impl Default for PreviewState {
             graph: None,
             library: None,
             scratch: Vec::new(),
+            blend: None,
         }
     }
+}
+
+#[derive(Clone, Debug)]
+struct BlendPreview {
+    key: (u64, NodeId),
+    graph: AnimGraph,
+    instance: GraphInstance,
 }
 
 impl PreviewState {
     /// Forgets the compiled graph and playback (rig change).
     pub fn reset(&mut self) {
         self.instance = None;
+        self.blend = None;
         self.built_for = None;
         self.graph = None;
         self.library = None;
@@ -205,6 +216,52 @@ impl PreviewState {
         self.pose = pose;
     }
 
+    /// Evaluates the inspected blend node independently of the graph output and its clocks.
+    #[tracing::instrument(target = "regia_editor", skip_all, name = "anim_blend_preview")]
+    pub(crate) fn blend_pose(
+        &mut self,
+        rig: &PreviewRig,
+        docs: &AnimDocs,
+        revision: u64,
+        selected: Option<NodeId>,
+        dt: f32,
+    ) -> Option<Pose> {
+        let id = selected?;
+        let key = (revision, id);
+        let kind = &docs.graph.node(id).ok()?.kind;
+        if self.blend.as_ref().is_none_or(|preview| preview.key != key) {
+            let root = match kind {
+                NodeKind::BlendSpace1D(node) => AnimNode::BlendSpace1D(node.clone()),
+                NodeKind::BlendSpace2D(node) => AnimNode::BlendSpace2D(node.clone()),
+                _ => return None,
+            };
+            let graph = AnimGraph {
+                parameters: docs.graph.parameters.clone(),
+                root,
+            }
+            .triangulated();
+            let instance = GraphInstance::from_node(&graph.root);
+            self.blend = Some(BlendPreview { key, graph, instance });
+        }
+        let (library, skeleton) = self.rig_data(rig, docs, revision);
+        let blend = self.blend.as_mut()?;
+        let dt = if self.playing { dt * self.speed } else { 0.0 };
+        let sockets = HashMap::new();
+        let mut ctx = EvalContext::new(
+            &skeleton,
+            &library,
+            &self.params,
+            dt,
+            Entity::PLACEHOLDER,
+            &sockets,
+            std::mem::take(&mut self.scratch),
+        );
+        let mut pose = skeleton.bind_pose_pose();
+        let _ = evaluate_graph(&blend.graph, &mut blend.instance, &mut ctx, &mut pose);
+        self.scratch = ctx.finish().scratch;
+        Some(pose)
+    }
+
     /// Samples one clip (with edits) at `time` into the preview pose.
     pub fn sample_clip(&mut self, rig: &PreviewRig, docs: &AnimDocs, revision: u64, clip: &str, time: f32) {
         // The clip panel shows the clip in place: drop leftover graph root motion.
@@ -287,9 +344,12 @@ pub fn bone_boxes(skeleton: &Skeleton, globals: &[Mat4], radius: f32) -> Vec<(u3
 pub fn orbit_camera(globals: &[Mat4], orbit: [f32; 3]) -> (Vec3, Vec3, f32) {
     let (centre, radius) = rig_bounds(globals);
     let distance = radius * 3.2 * orbit[2].clamp(0.2, 5.0);
+    (orbit_eye(centre, distance, orbit), centre, radius)
+}
+
+fn orbit_eye(centre: Vec3, distance: f32, orbit: [f32; 3]) -> Vec3 {
     let (yaw, pitch) = (orbit[0], orbit[1].clamp(-1.4, 1.4));
-    let eye = centre + Vec3::new(yaw.sin() * pitch.cos(), pitch.sin(), yaw.cos() * pitch.cos()) * distance;
-    (eye, centre, radius)
+    centre + Vec3::new(yaw.sin() * pitch.cos(), pitch.sin(), yaw.cos() * pitch.cos()) * distance
 }
 
 /// Renders the posed skeleton (bone boxes, joint cubes, a ground slab) through the engine's
@@ -304,8 +364,6 @@ pub fn render_rig(
     orbit: [f32; 3],
     size: [f32; 2],
 ) -> Option<egui::ColorImage> {
-    static RENDERER: OnceLock<Mutex<DeviceFrameRenderer>> = OnceLock::new();
-    static NO_LIGHTS: [regia_render::LabLocalLight; 0] = [];
     const CUBE_KEY: u64 = 0xa417_0001;
     const BONE_MAT: u64 = 0xa417_0002;
     const HIGHLIGHT_MAT: u64 = 0xa417_0003;
@@ -387,7 +445,17 @@ pub fn render_rig(
             lod_dither: 0.0,
         });
     }
-    let scene = FrameScene {
+    let scene = preview_scene([width, height], (eye, target, radius), meshes, false);
+    render_image(device, &scene)
+}
+
+fn preview_scene(
+    [width, height]: [u32; 2],
+    (eye, target, radius): (Vec3, Vec3, f32),
+    meshes: Vec<FrameMesh<'_>>,
+    double_sided: bool,
+) -> FrameScene<'_> {
+    FrameScene {
         width,
         height,
         eye: eye.to_array(),
@@ -400,19 +468,23 @@ pub fn render_rig(
         ibl: true,
         exposure_ev: crate::render::VIEWPORT_EXPOSURE_EV,
         ambient_lux: 12_000.0,
-        double_sided: false,
+        double_sided,
         post: None,
         fog: regia_render::FogSettings::default(),
         directional: DirectionalLightUniform::new([-0.4, -0.85, -0.35], [1.0, 0.97, 0.92], 100_000.0),
-        local_lights: &NO_LIGHTS,
+        local_lights: &[],
         quality: regia_render::FrameQuality::EDITOR,
         meshes,
-    };
+    }
+}
+
+fn render_image(device: &RenderDevice, scene: &FrameScene<'_>) -> Option<egui::ColorImage> {
+    static RENDERER: OnceLock<Mutex<DeviceFrameRenderer>> = OnceLock::new();
     let mut renderer = RENDERER
         .get_or_init(|| Mutex::new(DeviceFrameRenderer::new()))
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    let result = renderer.get(device).render_offscreen(device, &scene).ok()?;
+    let result = renderer.get(device).render_offscreen(device, scene).ok()?;
     Some(egui::ColorImage::from_rgba_unmultiplied(
         [result.width as usize, result.height as usize],
         &result.pixels,
@@ -605,6 +677,382 @@ pub fn locomotion_section(ui: &mut egui::Ui, bed: &mut super::locomotion_panel::
         .show(ui, |ui| super::locomotion_panel::test_bed_ui(ui, bed, frame));
 }
 
+#[derive(Clone, Copy)]
+struct SurfaceCamera {
+    eye: Vec3,
+    target: Vec3,
+    radius: f32,
+    aspect: f32,
+}
+
+impl SurfaceCamera {
+    fn new(globals: &[Mat4], mesh: Option<&PreviewMesh>, orbit: [f32; 3], aspect: f32) -> Self {
+        let (eye, target, radius) = orbit_camera(globals, orbit);
+        let Some((min, max)) = mesh.and_then(|mesh| mesh.bounds(globals)) else {
+            return Self {
+                eye,
+                target,
+                radius,
+                aspect,
+            };
+        };
+        let target = (min + max) * 0.5;
+        let radius = ((max - min).length() * 0.5).max(0.05);
+        let distance = radius * 3.2 * orbit[2].clamp(0.2, 5.0) / aspect.min(1.0);
+        Self {
+            eye: orbit_eye(target, distance, orbit),
+            target,
+            radius,
+            aspect,
+        }
+    }
+
+    fn projection(self) -> Mat4 {
+        let view = regia_core::glam::camera::rh::view::look_at_mat4(self.eye, self.target, Vec3::Y);
+        let projection = regia_core::glam::camera::rh::proj::directx::perspective(
+            std::f32::consts::FRAC_PI_4,
+            self.aspect,
+            self.radius * 0.02,
+            self.radius * 80.0,
+        );
+        projection * view
+    }
+}
+
+#[tracing::instrument(target = "regia_editor", skip_all, name = "anim_skinned_render")]
+fn render_surface(
+    device: &RenderDevice,
+    mesh: &PreviewMesh,
+    globals: &[Mat4],
+    camera: SurfaceCamera,
+    size: [u32; 2],
+    color: egui::Color32,
+    ghosts: &[Ghost],
+) -> Option<egui::ColorImage> {
+    let palette = mesh.palette(globals)?;
+    let material = LabMaterial {
+        base_color: egui::Rgba::from(color).to_array(),
+        roughness: 0.7,
+        ..LabMaterial::default()
+    };
+    // Ghosts whose pose misses a joint the mesh binds are skipped, not drawn at rest.
+    let ghost_draws: Vec<_> = ghosts
+        .iter()
+        .filter_map(|ghost| Some((ghost_material(ghost), mesh.palette(&ghost.globals)?)))
+        .collect();
+    let sky = crate::render::sky_sphere();
+    let sky_mat = crate::render::sky_material();
+    let mut meshes = Vec::with_capacity(mesh.parts.len() * (ghost_draws.len() + 1) + 1);
+    crate::render::push_sky(
+        &mut meshes,
+        &sky.0,
+        &sky.1,
+        &sky_mat,
+        camera.eye,
+        camera.radius * 30.0,
+    );
+    for (index, part) in mesh.parts.iter().enumerate() {
+        meshes.push(FrameMesh {
+            mesh_key: regia_render::runtime::mesh_key(part),
+            object_key: index as u64 + 2,
+            material_key: 0xa417_0100_0000_0000 | u64::from(u32::from_le_bytes(color.to_array())),
+            vertices: &part.vertices,
+            indices: &part.indices,
+            material: &material,
+            model: Mat4::IDENTITY.to_cols_array_2d(),
+            joints: &palette,
+            receiver_layer: 0,
+            shadow: regia_render::ShadowCast::Off,
+            uv1: &[],
+            lod_dither: 0.0,
+            is_static: false,
+        });
+    }
+    for (ghost, (ghost_material, ghost_palette)) in ghost_draws.iter().enumerate() {
+        for (index, part) in mesh.parts.iter().enumerate() {
+            meshes.push(FrameMesh {
+                mesh_key: regia_render::runtime::mesh_key(part),
+                object_key: ((ghost as u64 + 1) << 32) | (index as u64 + 2),
+                material_key: ghost_material_key(ghost_material),
+                vertices: &part.vertices,
+                indices: &part.indices,
+                material: ghost_material,
+                model: Mat4::IDENTITY.to_cols_array_2d(),
+                joints: ghost_palette,
+                receiver_layer: 0,
+                shadow: regia_render::ShadowCast::Off,
+                uv1: &[],
+                lod_dither: 0.0,
+                is_static: false,
+            });
+        }
+    }
+    let scene = preview_scene(size, (camera.eye, camera.target, camera.radius), meshes, true);
+    render_image(device, &scene)
+}
+
+/// An unlit, alpha-blended material in the ghost's color, so the tint reads the same at every
+/// orbit angle and the posed character stays visible through it.
+fn ghost_material(ghost: &Ghost) -> LabMaterial {
+    let [r, g, b, _] = egui::Rgba::from(ghost.color).to_array();
+    LabMaterial {
+        base_color: [r, g, b, ghost.alpha.clamp(0.0, 1.0)],
+        alpha_mode: regia_render::ALPHA_BLEND,
+        unlit: true,
+        ..LabMaterial::default()
+    }
+}
+
+fn ghost_material_key(material: &LabMaterial) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut hash = DefaultHasher::new();
+    for value in material.base_color {
+        value.to_bits().hash(&mut hash);
+    }
+    0xa417_0200_0000_0000 | (hash.finish() & 0xffff_ffff)
+}
+
+#[derive(Clone)]
+struct SurfaceFrame {
+    source: u64,
+    projection: Mat4,
+    globals: Arc<[Mat4]>,
+}
+
+type SurfaceJob = crate::preview_worker::AsyncPreview<Option<(SurfaceFrame, egui::ColorImage)>>;
+
+fn surface_texture(
+    ui: &egui::Ui,
+    id: &str,
+    device: &RenderDevice,
+    mesh: &Arc<PreviewMesh>,
+    (globals, ghosts): (&[Mat4], &[Ghost]),
+    orbit: [f32; 3],
+    rect: egui::Rect,
+) -> Option<(SurfaceFrame, egui::TextureHandle)> {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+
+    let ctx = ui.ctx();
+    let tokens = crate::theme::ui_tokens(ctx);
+    let size = rect.size() * ctx.pixels_per_point();
+    let size = size * (640.0 / size.x.max(size.y)).min(1.0);
+    let size = [size.x.max(1.0).round() as u32, size.y.max(1.0).round() as u32];
+    let mut hash = DefaultHasher::new();
+    device.device_id().hash(&mut hash);
+    mesh.generation.hash(&mut hash);
+    let source = hash.finish();
+    size.hash(&mut hash);
+    tokens.muted.to_array().hash(&mut hash);
+    for value in orbit
+        .into_iter()
+        .chain(globals.iter().flat_map(|m| m.to_cols_array()))
+    {
+        value.to_bits().hash(&mut hash);
+    }
+    for ghost in ghosts {
+        ghost.color.to_array().hash(&mut hash);
+        ghost.alpha.to_bits().hash(&mut hash);
+        for value in ghost.globals.iter().flat_map(|m| m.to_cols_array()) {
+            value.to_bits().hash(&mut hash);
+        }
+    }
+    let key = hash.finish();
+    let slot = ctx.data_mut(|d| {
+        d.get_temp_mut_or_default::<SurfaceJob>(egui::Id::new(("anim-surface-job", id)))
+            .clone()
+    });
+    let frame_id = egui::Id::new(("anim-surface-frame", id));
+    let texture_id = egui::Id::new(("regia-rig-preview-texture", id));
+    if let Some((_, Some((frame, image)))) = slot.take()
+        && frame.source == source
+    {
+        let mut texture = rig_preview_texture(ctx, id);
+        if let Some(texture) = &mut texture {
+            texture.set(image, egui::TextureOptions::LINEAR);
+        } else {
+            texture = Some(ctx.load_texture(id, image, egui::TextureOptions::LINEAR));
+        }
+        ctx.data_mut(|d| {
+            d.insert_temp(frame_id, frame);
+            if let Some(texture) = texture {
+                d.insert_temp(texture_id, texture);
+            }
+        });
+    }
+    if slot.requested() != Some(key) {
+        let device = device.clone();
+        let mesh = mesh.clone();
+        let globals = Arc::<[Mat4]>::from(globals);
+        let ghosts = ghosts.to_vec();
+        let color = tokens.muted;
+        slot.request(key, Some(ctx), move || {
+            let camera = SurfaceCamera::new(&globals, Some(&mesh), orbit, size[0] as f32 / size[1] as f32);
+            let image = render_surface(&device, &mesh, &globals, camera, size, color, &ghosts)?;
+            let frame = SurfaceFrame {
+                source,
+                projection: camera.projection(),
+                globals,
+            };
+            Some((frame, image))
+        });
+    }
+    ctx.data(|d| {
+        let frame = d
+            .get_temp::<SurfaceFrame>(frame_id)
+            .filter(|frame| frame.source == source)?;
+        let texture = d.get_temp::<egui::TextureHandle>(texture_id)?;
+        Some((frame, texture))
+    })
+}
+
+pub(crate) struct Viewport {
+    pub(crate) rect: egui::Rect,
+    pub(crate) projection: Mat4,
+    pub(crate) joint: Option<u32>,
+    /// The rendered surface is on screen, with the appearance's ghosts drawn into it.
+    pub(crate) surface: bool,
+}
+
+pub(crate) fn screen_point(projection: Mat4, rect: egui::Rect, point: Vec3) -> egui::Pos2 {
+    let p = projection.project_point3(point);
+    rect.center() + egui::vec2(p.x * rect.width() * 0.5, -p.y * rect.height() * 0.5)
+}
+
+fn orbit_input(ui: &mut egui::Ui, response: &egui::Response, orbit: &mut [f32; 3]) {
+    let drag = if response.dragged() {
+        ui.input(|i| i.pointer.delta())
+    } else {
+        egui::Vec2::ZERO
+    };
+    let scroll = if response.hovered() {
+        ui.input(|i| i.smooth_scroll_delta.y)
+    } else {
+        0.0
+    };
+    let (horizontal, vertical, zoom) = if response.has_focus() {
+        ui.input_mut(|i| {
+            let mut pressed = |key| f32::from(u8::from(i.consume_key(egui::Modifiers::NONE, key)));
+            (
+                pressed(egui::Key::ArrowLeft) - pressed(egui::Key::ArrowRight),
+                pressed(egui::Key::ArrowDown) - pressed(egui::Key::ArrowUp),
+                pressed(egui::Key::Plus) - pressed(egui::Key::Minus),
+            )
+        })
+    } else {
+        (0.0, 0.0, 0.0)
+    };
+    orbit[0] += horizontal * 0.1 - drag.x * 0.01;
+    orbit[1] = (orbit[1] + vertical * 0.1 + drag.y * 0.01).clamp(-1.4, 1.4);
+    orbit[2] = (orbit[2] * (1.0 - scroll * 0.002 - zoom * 0.1)).clamp(0.2, 5.0);
+}
+
+#[tracing::instrument(target = "regia_editor", skip_all, name = "anim_skinned_widget")]
+pub(crate) fn skinned_widget(
+    ui: &mut egui::Ui,
+    id: &str,
+    (skeleton, globals): (&Skeleton, &[Mat4]),
+    orbit: &mut [f32; 3],
+    highlight: Option<u32>,
+    appearance: &Appearance,
+    device: Option<&RenderDevice>,
+) -> Viewport {
+    let size = ui.available_size().max(ui.spacing().interact_size);
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click_and_drag());
+    crate::canvas_keys::name_canvas(ui.ctx(), response.id, &appearance.view.canvas_name());
+    orbit_input(ui, &response, orbit);
+    let painter = ui.painter_at(rect);
+    let tokens = crate::theme::ui_tokens(ui.ctx());
+    let surface = appearance.mesh.as_ref().zip(device).and_then(|(mesh, device)| {
+        surface_texture(ui, id, device, mesh, (globals, &appearance.ghosts), *orbit, rect)
+    });
+    let (projection, overlay_globals) = if let Some((frame, texture)) = &surface {
+        painter.image(
+            texture.id(),
+            rect,
+            egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
+            egui::Color32::WHITE,
+        );
+        (frame.projection, frame.globals.as_ref())
+    } else {
+        painter.rect_filled(
+            rect,
+            ui.visuals().widgets.noninteractive.corner_radius,
+            tokens.well,
+        );
+        (
+            SurfaceCamera::new(globals, None, *orbit, rect.aspect_ratio().max(0.01)).projection(),
+            globals,
+        )
+    };
+    let mut joint = None;
+    if appearance.bones || surface.is_none() {
+        let points: Vec<_> = overlay_globals
+            .iter()
+            .map(|m| screen_point(projection, rect, m.w_axis.truncate()))
+            .collect();
+        let stroke = ui.visuals().widgets.inactive.fg_stroke.width;
+        let radius = stroke * 2.0;
+        for (index, parent) in skeleton.parents.iter().enumerate() {
+            let color = if Some(index as u32) == highlight {
+                tokens.signal
+            } else {
+                tokens.line
+            };
+            if let (Some(a), Some(b)) = (points.get(index), parent.and_then(|p| points.get(p as usize))) {
+                painter.line_segment([*a, *b], egui::Stroke::new(stroke, color));
+            }
+        }
+        for (index, point) in points.iter().enumerate() {
+            let color = if Some(index as u32) == highlight {
+                tokens.signal
+            } else {
+                tokens.text
+            };
+            painter.circle_filled(*point, radius, color);
+        }
+        if let Some(highlight) = highlight.map(|index| index as usize)
+            && let (Some(point), Some(name)) = (points.get(highlight), skeleton.joint_names.get(highlight))
+        {
+            painter.text(
+                *point + ui.spacing().item_spacing,
+                egui::Align2::LEFT_BOTTOM,
+                name,
+                egui::TextStyle::Small.resolve(ui.style()),
+                tokens.strong,
+            );
+        }
+        if response.clicked()
+            && let Some(pointer) = response.interact_pointer_pos()
+        {
+            joint = points
+                .iter()
+                .enumerate()
+                .map(|(index, point)| (index, point.distance(pointer)))
+                .filter(|(_, distance)| *distance < ui.spacing().interact_size.y * 0.5)
+                .min_by(|a, b| a.1.total_cmp(&b.1))
+                .map(|(index, _)| index as u32);
+        }
+    }
+    Viewport {
+        rect,
+        projection,
+        joint,
+        surface: surface.is_some(),
+    }
+}
+
+pub(crate) fn orbit_state(ui: &egui::Ui, id: &str, initial: [f32; 3]) -> [f32; 3] {
+    ui.ctx().data(|d| {
+        d.get_temp(egui::Id::new(("animation-orbit", id)))
+            .unwrap_or(initial)
+    })
+}
+
+pub(crate) fn save_orbit(ui: &egui::Ui, id: &str, orbit: [f32; 3]) {
+    ui.ctx()
+        .data_mut(|d| d.insert_temp(egui::Id::new(("animation-orbit", id)), orbit));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -698,5 +1146,132 @@ mod tests {
             .filter(|c| c.r() > 120 && c.r() > c.b().saturating_add(60) && c.r() > c.g().saturating_add(20))
             .count();
         assert!(orange > 4, "highlighted bone visible: {orange}");
+    }
+
+    #[test]
+    fn ani_01_surface_deforms_in_gpu_preview_with_fixed_camera() {
+        let device = match crate::render::headless_device() {
+            Ok(device) => device,
+            Err(error) => {
+                eprintln!("skipped skinned mesh rendering: {error}");
+                return;
+            }
+        };
+        let rig = PreviewRig::demo();
+        let mesh = super::super::preview_mesh::MeshSource::Demo
+            .prepare(&rig.skeleton)
+            .expect("skinned demo geometry");
+        let mut preview = PreviewState::default();
+        let docs = AnimDocs::default();
+        preview.sample_clip(&rig, &docs, 1, "Walk", 0.0);
+        let rest = preview.globals(&rig.skeleton);
+        preview.sample_clip(&rig, &docs, 1, "Walk", 0.2);
+        let animated = preview.globals(&rig.skeleton);
+        assert_ne!(rest, animated, "the two samples pose the joints differently");
+        let camera = SurfaceCamera::new(&rest, Some(&mesh), [0.7, 0.35, 1.0], 1.0);
+        let color = crate::theme::ThemeTokens::default().text;
+        let render = |pose| {
+            render_surface(&device, &mesh, pose, camera, [160, 160], color, &[])
+                .expect("render the weighted geometry")
+        };
+        let rest_image = render(&rest);
+        let animated_image = render(&animated);
+        let changed = rest_image
+            .pixels
+            .iter()
+            .zip(&animated_image.pixels)
+            .filter(|(a, b)| a != b)
+            .count();
+        assert!(changed > 96, "weighted surface changed in {changed} pixels");
+    }
+
+    #[test]
+    fn ani_15_onion_ghosts_render_as_translucent_meshes() {
+        let device = match crate::render::headless_device() {
+            Ok(device) => device,
+            Err(error) => {
+                eprintln!("skipped onion ghost mesh rendering: {error}");
+                return;
+            }
+        };
+        let rig = PreviewRig::demo();
+        let mesh = super::super::preview_mesh::MeshSource::Demo
+            .prepare(&rig.skeleton)
+            .expect("skinned demo geometry");
+        let rest = rig.skeleton.globals(&rig.skeleton.bind_pose_pose(), None);
+        let shifted = |x: f32| -> Arc<[Mat4]> {
+            rest.iter()
+                .map(|m| Mat4::from_translation(Vec3::new(x, 0.0, 0.0)) * *m)
+                .collect()
+        };
+        let tokens = crate::theme::ThemeTokens::default();
+        let options = super::super::clip_preview::ClipPreviewOptions::default();
+        let (before, before_alpha) = super::super::clip_preview::ghost_tint(&tokens, &options, -1);
+        let (after, after_alpha) = super::super::clip_preview::ghost_tint(&tokens, &options, 1);
+        let ghosts = [
+            Ghost {
+                globals: shifted(-0.55),
+                color: before,
+                alpha: before_alpha,
+            },
+            Ghost {
+                globals: shifted(0.55),
+                color: after,
+                alpha: after_alpha,
+            },
+        ];
+        let camera = SurfaceCamera::new(&rest, Some(&mesh), [0.0, 0.1, 1.6], 1.0);
+        let color = tokens.text;
+        let render = |ghosts: &[Ghost]| {
+            render_surface(&device, &mesh, &rest, camera, [192, 192], color, ghosts)
+                .expect("render the preview surface")
+        };
+        let plain = render(&[]);
+        let distance = |a: egui::Color32, b: egui::Color32| {
+            (0..3)
+                .map(|i| (i32::from(a[i]) - i32::from(b[i])).abs())
+                .sum::<i32>()
+        };
+        for ghost in &ghosts {
+            let onion = render(std::slice::from_ref(ghost));
+            let changed: Vec<_> = plain
+                .pixels
+                .iter()
+                .zip(&onion.pixels)
+                .filter(|(a, b)| a != b)
+                .collect();
+            assert!(
+                changed.len() > 100,
+                "the ghost mesh covers {} pixels",
+                changed.len()
+            );
+            // Covered pixels move toward the ghost's token color without reaching it: the
+            // surface is tinted and the backdrop still shows through.
+            let toward = changed
+                .iter()
+                .filter(|(a, b)| distance(**b, ghost.color) < distance(**a, ghost.color))
+                .count();
+            assert!(
+                toward * 10 >= changed.len() * 9,
+                "{toward} of {} pixels tinted",
+                changed.len()
+            );
+            let opaque = changed
+                .iter()
+                .filter(|(_, b)| distance(**b, ghost.color) <= 6)
+                .count();
+            assert!(
+                opaque * 10 < changed.len(),
+                "ghost is translucent: {opaque} opaque pixels"
+            );
+        }
+        let both = render(&ghosts);
+        let covered = plain
+            .pixels
+            .iter()
+            .zip(&both.pixels)
+            .filter(|(a, b)| a != b)
+            .count();
+        assert!(covered > 200, "both ghosts draw together: {covered} pixels");
     }
 }

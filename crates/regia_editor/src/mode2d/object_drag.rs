@@ -7,8 +7,9 @@
 //!
 //! Object boxes follow the object's rotation (clockwise about its position, as Tiled turns it):
 //! the pane draws the turned box, a click hits it, and snapping uses its bounds. Dragging works on
-//! orthogonal maps; on other orientations objects are moved from the 2D tab's fields or
-//! `editor.tile_layers`.
+//! every orientation: the move is taken in level units and turned back into the map's object
+//! space ([`moved_position`]), which on an isometric map is the unrotated grid rather than map
+//! pixels.
 
 use regia_2d::tilemap::{MapLayer, MapObject, ObjectLayer, ObjectShape, TileMapAsset};
 use regia_core::math::{Vec2, Vec3};
@@ -52,6 +53,22 @@ pub fn object_corners(map: &TileMapAsset, object: &MapObject) -> [[f32; 2]; 4] {
     let (sin, cos) = object.rotation.to_radians().sin_cos();
     // Clockwise on screen is a negative turn in a +Y-up frame.
     local.map(|[x, y]| [ax + x * cos + y * sin, ay - x * sin + y * cos])
+}
+
+/// The file position of an object that was at file position `start` after its anchor moved by
+/// `delta` level units (+Y up). Level space is map pixels with Y flipped, and the conversion from
+/// object space to map pixels is affine, so the moved anchor is converted back with
+/// [`regia_2d::tilemap::Orientation::map_pixels_to_object`]: on orthogonal, staggered and
+/// hexagonal maps that is the identity, on an isometric map it undoes the grid's projection.
+#[must_use]
+pub fn moved_position(map: &TileMapAsset, start: [f32; 2], delta: [f32; 2]) -> [f32; 2] {
+    let g = map.grid_size();
+    let orientation = map.orientation;
+    let at = orientation.object_to_map_pixels(g, [f64::from(start[0]), f64::from(start[1])]);
+    // Map pixels run +Y down.
+    let to = [at[0] + f64::from(delta[0]), at[1] - f64::from(delta[1])];
+    let [x, y] = orientation.map_pixels_to_object(g, to);
+    [x as f32, y as f32]
 }
 
 /// The box of `object` in level units (+Y up from the map's bottom-left corner): the bounds of its
@@ -141,8 +158,7 @@ impl Mode2d {
             guides::snap_move(moved, &others, &self.guides.guides, tolerance)
         };
         let d = [delta[0] + drag.snap.offset[0], delta[1] + drag.snap.offset[1]];
-        // The file's y runs down.
-        let position = [drag.start[0] + d[0], drag.start[1] - d[1]];
+        let position = moved_position(map, drag.start, d);
         if let Some(MapLayer::Objects(layer)) = doc.map.layers.get_mut(drag.layer)
             && let Some(o) = layer.objects.iter_mut().find(|o| o.id == drag.id)
             && o.position != position
@@ -179,10 +195,6 @@ pub(super) fn object_input(
     let Some(layer) = mode.object_layer else {
         return false;
     };
-    let orthogonal = mode
-        .doc
-        .as_ref()
-        .is_some_and(|d| d.map.orientation.is_orthogonal());
     let primary = egui::PointerButton::Primary;
     let local = |p: egui::Pos2| {
         let l = p - response.rect.left_top();
@@ -199,7 +211,7 @@ pub(super) fn object_input(
                 .and_then(|d| object_at(&d.map, layer, p, units_per_px * 2.0))
         });
         match (hit, press) {
-            (Some(id), Some(grab)) if orthogonal && response.drag_started_by(primary) => {
+            (Some(id), Some(grab)) if response.drag_started_by(primary) => {
                 mode.begin_object_drag(id, grab);
             }
             (Some(id), _) => mode.selected_object = Some(id),
@@ -342,5 +354,85 @@ mod tests {
             assert!((got - want).abs() < 1e-3, "{b:?}");
         }
         assert_eq!(object_at(&tile, 0, [52.0, 16.0], 0.0), Some(5));
+    }
+
+    /// KI-WD-052: an object drags on an isometric map. The grab point follows the pointer in level
+    /// units, the file position is written back in the map's object space (the unrotated grid),
+    /// and the drag is one undo entry; orthogonal, staggered and hexagonal drags write the plain pixel offset.
+    #[test]
+    fn an_object_drags_on_an_isometric_map() {
+        for (orientation, want) in [
+            (regia_2d::tilemap::Orientation::Isometric, None),
+            (regia_2d::tilemap::Orientation::Orthogonal, Some([58.0, 38.0])),
+            (
+                regia_2d::tilemap::Orientation::Staggered {
+                    axis: regia_2d::tilemap::StaggerAxis::X,
+                    index: regia_2d::tilemap::StaggerIndex::Even,
+                },
+                Some([58.0, 38.0]),
+            ),
+            (
+                regia_2d::tilemap::Orientation::Staggered {
+                    axis: regia_2d::tilemap::StaggerAxis::Y,
+                    index: regia_2d::tilemap::StaggerIndex::Odd,
+                },
+                Some([58.0, 38.0]),
+            ),
+            (
+                regia_2d::tilemap::Orientation::Hexagonal {
+                    axis: regia_2d::tilemap::StaggerAxis::X,
+                    index: regia_2d::tilemap::StaggerIndex::Even,
+                    side_length: 8,
+                },
+                Some([58.0, 38.0]),
+            ),
+            (
+                regia_2d::tilemap::Orientation::Hexagonal {
+                    axis: regia_2d::tilemap::StaggerAxis::Y,
+                    index: regia_2d::tilemap::StaggerIndex::Odd,
+                    side_length: 8,
+                },
+                Some([58.0, 38.0]),
+            ),
+        ] {
+            let mut map = rotated(0.0, ObjectShape::Rect);
+            map.orientation = orientation;
+            let mut mode = Mode2d {
+                object_layer: Some(0),
+                ..Mode2d::default()
+            };
+            mode.doc = Some(crate::mode2d::TileDocument {
+                path: std::path::PathBuf::from("level.tilemap.ron"),
+                map,
+                dirty: false,
+                images: Vec::new(),
+            });
+            let anchor = {
+                let doc = mode.doc.as_ref().expect("doc");
+                let object = &doc.map.object_layer(0).expect("layer").objects[0];
+                doc.map.object_world_position(object)
+            };
+            let grab = [anchor[0] + 2.0, anchor[1] - 2.0];
+            assert!(mode.begin_object_drag(5, grab), "{orientation:?}");
+            mode.drag_object_to([grab[0] + 10.0, grab[1] - 6.0], 0.0, true);
+            let doc = mode.doc.as_ref().expect("doc");
+            let object = &doc.map.object_layer(0).expect("layer").objects[0];
+            let now = doc.map.object_world_position(object);
+            for (got, want) in now.iter().zip([anchor[0] + 10.0, anchor[1] - 6.0]) {
+                assert!((got - want).abs() < 1e-3, "{orientation:?}: {now:?}");
+            }
+            assert!(doc.dirty, "{orientation:?}");
+            if let Some(want) = want {
+                assert_eq!(object.position, want, "{orientation:?}");
+            } else {
+                // Isometric object space is not map pixels: the stored position moves by another
+                // vector than the one on screen.
+                assert_ne!(object.position, [58.0, 38.0], "{orientation:?}");
+            }
+            assert!(
+                mode.end_object_drag().is_some(),
+                "{orientation:?}: one undo entry"
+            );
+        }
     }
 }

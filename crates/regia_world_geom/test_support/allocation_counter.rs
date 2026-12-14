@@ -1145,16 +1145,48 @@ impl std::error::Error for SteadyAllocError {}
 /// Set to `1`, [`SteadyAllocCheck::run`] traces the settling and measured batches
 /// ([`trace_counted`]) and a failure names the 12 sites that grew most. A larger number is the
 /// number of sites to list. Many times slower: a diagnostic for a failing run, not for the gate.
+/// Ignored, with a note on stderr, while std captures backtraces (`RUST_BACKTRACE` or
+/// `RUST_LIB_BACKTRACE` set and not `0`): a traced request made inside such a capture deadlocks on
+/// std's backtrace lock. Add `RUST_LIB_BACKTRACE=0` to trace (panics still print backtraces).
 pub const TRACE_ENV: &str = "REGIA_ALLOC_TRACE";
 
-/// The sites a failure lists when [`TRACE_ENV`] asks for a trace; `None` when it does not.
+/// The sites a failure lists when [`TRACE_ENV`] asks for a trace; `None` when it does not, and
+/// when std captures backtraces in this process ([`std_captures_backtraces`]): the run is then
+/// counted untraced, and a note on stderr says why, once per process.
 fn trace_asked() -> Option<usize> {
-    let value = std::env::var(TRACE_ENV).ok()?;
-    match value.trim().parse::<usize>() {
+    let sites = trace_sites(std::env::var(TRACE_ENV).ok().as_deref())?;
+    if std_captures_backtraces() {
+        static NOTED: AtomicBool = AtomicBool::new(false);
+        if !NOTED.swap(true, Ordering::Relaxed) {
+            eprintln!(
+                "{TRACE_ENV} ignored: RUST_BACKTRACE or RUST_LIB_BACKTRACE makes std capture backtraces \
+                 in this process, and a traced request made inside such a capture would wait on std's \
+                 backtrace lock forever; rerun with RUST_LIB_BACKTRACE=0 to trace"
+            );
+        }
+        return None;
+    }
+    Some(sites)
+}
+
+/// The sites [`TRACE_ENV`]'s `value` asks for: `1` is 12, a larger number is itself, anything
+/// else (unset, `0`, not a number) asks for no trace.
+fn trace_sites(value: Option<&str>) -> Option<usize> {
+    match value?.trim().parse::<usize>() {
         Ok(0) | Err(_) => None,
         Ok(1) => Some(12),
         Ok(sites) => Some(sites),
     }
+}
+
+/// Whether [`Backtrace::capture`] captures in this process (`RUST_LIB_BACKTRACE`, else
+/// `RUST_BACKTRACE`, set to something other than `0`). Code that captures one while it holds a
+/// lock (wgpu-core's debug lock tracing does) allocates while std holds its process-wide backtrace
+/// lock; on a traced thread the tracer then captures that request with
+/// [`Backtrace::force_capture`], which takes the same lock on the same thread and never returns.
+/// std offers no way to see that the lock is held, so the environment trace is not started at all.
+fn std_captures_backtraces() -> bool {
+    Backtrace::capture().status() == std::backtrace::BacktraceStatus::Captured
 }
 
 impl SteadyAllocCheck {
@@ -1895,5 +1927,20 @@ mod tests {
             .run(&mut frames, || 0, Frames::draw, |f| f.drawn < f.warming_until)
             .expect_err("still warming");
         assert_eq!(err, SteadyAllocError::StillWarming { frames: 50 });
+    }
+
+    /// What [`TRACE_ENV`] asks for, and that std's own backtrace capture turns the environment
+    /// trace off: under it a traced request inside a std capture deadlocks on std's backtrace lock.
+    #[test]
+    fn the_trace_variable_parses_and_yields_to_std_backtrace_capture() {
+        assert_eq!(trace_sites(None), None);
+        assert_eq!(trace_sites(Some("0")), None);
+        assert_eq!(trace_sites(Some("yes")), None);
+        assert_eq!(trace_sites(Some("")), None);
+        assert_eq!(trace_sites(Some("1")), Some(12));
+        assert_eq!(trace_sites(Some(" 30 ")), Some(30));
+        if std_captures_backtraces() {
+            assert_eq!(trace_asked(), None, "a trace under RUST_BACKTRACE could deadlock");
+        }
     }
 }

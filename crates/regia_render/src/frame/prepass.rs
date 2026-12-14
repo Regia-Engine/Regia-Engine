@@ -51,13 +51,14 @@ pub(super) struct PrepassCounters<'a> {
     pub(super) shared_depth_stamped: &'a mut bool,
 }
 
-/// Records the depth prepass.
+/// Records the depth prepass. On a single-sample capture frame, returns the log of its tallied
+/// encoder calls for a single-draw replay (ADR-12474); the XR eye mask is not in it.
 pub(super) fn record_depth_prepass(
     fields: PrepassFields<'_>,
     encoder: &mut wgpu::CommandEncoder,
     inputs: &PrepassInputs<'_>,
     counters: PrepassCounters<'_>,
-) {
+) -> Option<crate::draw_replay::ReplayLog> {
     let PrepassFields {
         entries,
         materials,
@@ -109,9 +110,18 @@ pub(super) fn record_depth_prepass(
     if let Some(mask) = eye_mask.filter(|_| samples == 1) {
         mask.record(&mut pass);
     }
-    // Draw records for a frame-debugger capture (ADR-8224); nothing while none is armed.
+    // Draw records for a frame-debugger capture (ADR-8224, ADR-11559); nothing while none is armed.
+    let (depth_target, depth_targets): (&'static str, &'static [&'static str]) = if msaa_depth.is_some() {
+        ("msaa_depth", &["msaa_depth"])
+    } else {
+        ("depth", &["depth"])
+    };
     let mut tally = crate::frame_stats::DrawTally::with_texture_table(texture_table_group.as_ref())
-        .recording("depth_prepass", "depth_prepass", "depth");
+        .recording_targets("depth_prepass", "depth_prepass", depth_target, depth_targets);
+    // A replay draws into a single-sample scratch, which an MSAA frame's pipelines cannot target.
+    if samples == 1 {
+        tally = tally.replaying();
+    }
     // Direct draws, not a render bundle. On the RTX 5080 a bundled replay of
     // these same draws landed in a multi-millisecond depth interval; the CPU
     // encode is already under a millisecond without the bundle.
@@ -124,6 +134,8 @@ pub(super) fn record_depth_prepass(
             &mut tally,
             &mut mesh_binds,
             &InstancedDepth {
+                draws,
+                opaque_ix,
                 meshes,
                 materials,
                 graph_sets,
@@ -136,7 +148,7 @@ pub(super) fn record_depth_prepass(
             },
         );
     } else {
-        tally.set_pipeline(&mut pass, depth_pipe);
+        tally.set_pipeline_named(&mut pass, depth_pipe, "depth");
         tally.set_bind_group(&mut pass, 0, view_bg, &[]);
         let mut bound_graph: (Option<u64>, bool) = (None, false);
         for draw_index in opaque_ix {
@@ -171,14 +183,17 @@ pub(super) fn record_depth_prepass(
                     continue;
                 };
                 mesh_binds.vertex(&mut pass, 1, uv1);
+                tally.replay_vertex(1, uv1);
             }
             tally.set_bind_group(&mut pass, 1, &object.bg, &[]);
             tally.set_bind_group(&mut pass, 2, &material.bg, material.offsets());
             mesh_binds.mesh(&mut pass, &mesh.vb, &mesh.ib);
+            tally.replay_mesh(&mesh.vb, &mesh.ib);
             tally.identify(|| super::forward_pass::draw_identity(draw));
             tally.draw_indexed(&mut pass, mesh.indices(), mesh.base_vertex, 0..1);
         }
     }
+    let replay = tally.take_replay();
     draw_counts.depth_prepass = tally.finish();
     binds.add(mesh_binds.counts());
     if samples == 1
@@ -194,10 +209,13 @@ pub(super) fn record_depth_prepass(
             *shared_depth_stamped = true;
         }
     }
+    replay
 }
 
 /// What [`draw_instanced_depth`] draws.
 struct InstancedDepth<'a> {
+    draws: &'a [Draw],
+    opaque_ix: &'a [usize],
     meshes: &'a crate::key_hash::KeyMap<u64, MeshEntry>,
     materials: &'a crate::key_hash::KeyMap<u64, MaterialEntry>,
     graph_sets: &'a GraphSets,
@@ -220,6 +238,8 @@ fn draw_instanced_depth(
     batch: &InstancedDepth<'_>,
 ) {
     let InstancedDepth {
+        draws,
+        opaque_ix,
         meshes,
         materials,
         graph_sets,
@@ -281,7 +301,10 @@ fn draw_instanced_depth(
                 continue;
             };
             mesh_binds.vertex(pass, 1, uv1);
+            tally.replay_vertex(1, uv1);
         }
+        // The replay log holds every bind, including the ones skipped below as redundant.
+        tally.replay_mesh(&mesh.vb, &mesh.ib);
         // Batches sort by mesh: the next material of the same mesh keeps its buffers,
         // and so does the next mesh in the same arena chunk (ADR-508).
         if trims || bound_mesh != Some(group.mesh) {
@@ -291,7 +314,14 @@ fn draw_instanced_depth(
         tally.identify(|| crate::frame_stats::DrawIdentity {
             mesh: Some(group.mesh),
             material: Some(group.material),
-            objects: Vec::new(),
+            objects: opaque_ix
+                .iter()
+                .map(|&idx| &draws[idx])
+                .filter(|d| {
+                    d.mesh == group.mesh && d.material == group.material && d.cull_off == group.double_sided
+                })
+                .map(|d| d.object)
+                .collect(),
             instances: Some(group.count),
         });
         match indirect {
@@ -341,13 +371,16 @@ pub(super) fn record_depth_phase2(
         timestamp_writes: None,
         ..Default::default()
     });
-    let mut tally = crate::frame_stats::DrawTally::with_texture_table(inputs.texture_table_group.as_ref());
+    let mut tally = crate::frame_stats::DrawTally::with_texture_table(inputs.texture_table_group.as_ref())
+        .recording_targets("depth_prepass", "depth_prepass", "depth", &["depth"]);
     let mut mesh_binds = crate::submission::PassBinds::new(inputs.trims);
     draw_instanced_depth(
         &mut pass,
         &mut tally,
         &mut mesh_binds,
         &InstancedDepth {
+            draws: inputs.draws,
+            opaque_ix: inputs.opaque_ix,
             meshes: fields.meshes,
             materials: fields.materials,
             graph_sets: inputs.graph_sets,

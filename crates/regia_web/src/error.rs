@@ -55,9 +55,18 @@ pub const ERROR_CODES: &[(&str, &str)] = &[
     ),
     ("no_product", "the call needs an open product"),
     (
+        "no_webgpu_or_webgl2",
+        "the automatic backend choice could start neither WebGPU nor WebGL2",
+    ),
+    (
+        "offline",
+        "the browser is offline and the requested file is not cached",
+    ),
+    (
         "open_superseded",
         "a later open() replaced this one before it finished",
     ),
+    ("out_of_memory", "not enough memory to load or draw the viewer"),
     ("package_fetch_failed", "a package file could not be fetched"),
     (
         "package_hash_mismatch",
@@ -85,6 +94,17 @@ pub const ERROR_CODES: &[(&str, &str)] = &[
     ("studio_fetch_failed", "the studio package could not be fetched"),
     ("studio_invalid", "the studio package is damaged"),
 ];
+
+/// Fallible allocation for downloaded browser bytes. The size comes from the response, not trusted input.
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) fn download_buffer(length: usize) -> Result<Vec<u8>, WebError> {
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(length)
+        .map_err(|_| WebError::new("out_of_memory", "not enough memory to download viewer files"))?;
+    bytes.resize(length, 0);
+    Ok(bytes)
+}
 
 #[cfg(test)]
 mod tests {

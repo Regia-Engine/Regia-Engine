@@ -191,9 +191,10 @@ A scan that stops the step is one object. `report.error.code` is `content_lint_f
 ```
 
 Cook and package pass `fix: false`. They do not repair sources. `cook: Fail` and package
-stop on an unsuppressed geometry warning or an incomplete report. Material warnings stay in
-the report and do not by themselves stop those steps. `regia assets validate --strict` fails
-on any unsuppressed source warning. See [Content lint](../user-guide/content-lint.md).
+stop on an unsuppressed geometry, material (including `factor_missing`) or texture warning,
+or an incomplete report, with `content_lint_failed`, the same findings that fail
+`regia assets validate --strict` (KI-TL-017, ADR-11421). Suppress a reviewed finding in
+`config/source_lint.ron`, or set `cook: Warn`, to continue. See [Content lint](../user-guide/content-lint.md).
 
 A linter that reaches an input limit or a geometry budget stops that source (ADR-13212). Under
 `cook: Fail` and package the step stops with `content_lint_failed`. The message gives the
@@ -305,3 +306,24 @@ the paused assertion. `play.wait_until` returns immediately when the condition i
 
 Acceptance: `cargo test -p regia_asset_pipeline --test audio_lint` and
 `cargo test -p regia_editor --test audio_lint`. See [Content lint](../user-guide/content-lint.md).
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+Host methods outside the runtime schema (the `agent-examples` check does not read this block):
+
+```text
+asset.audio_lint {"path": "<path>"}
+asset.audio_lint_apply
+asset.content_lint_apply_fix {"path": "<path>"}
+asset.content_lint_cancel
+asset.content_lint_fix_preview {"path": "<path>"}
+asset.content_lint_policy
+asset.content_lint_read
+asset.content_lint_rules
+asset.content_lint_start
+asset.content_lint_status
+asset.content_lint_thresholds {"target": "<target>"}
+```

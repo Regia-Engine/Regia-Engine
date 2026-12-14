@@ -1,14 +1,4 @@
 // SPDX-License-Identifier: MPL-2.0
-// Portions copied from Direct Order 27 (ir-sim/src/lowg.rs, commit d6ed37677), ADR-8012.
-// Portions copied from Direct Order 27 (ir-sim/src/fps.rs, commit d6ed37677), ADR-8012.
-// Portions copied from Direct Order 27 (ir-sim/src/pilot_flight.rs, commit d6ed37677), ADR-8012.
-// Mark: adapt. `PlayCheck`, `ArcRow`, `arc_row` and the first test are lowg.rs's (lines 1-111, arithmetic unchanged).
-// The functions lowg.rs imported from DO27 game modules come along with their arithmetic unchanged:
-// `governed_apex_m`, `jump_velocity` (fps.rs lines 443-464) and `air_thrust_scale` with its three air constants
-// (pilot_flight.rs lines 25-31 and 181-187). Named issues: the on-foot unit flag (a DO27 character) is gone (always
-// the plain suit), the Earth apex is a setting (`EARTH_JUMP_APEX_M`, DO27's 0.5 m x 4.5), and the map body enum is a
-// `vacuum` flag. DO27's second test reads its battleground table (game content); the arithmetic it checks per body
-// is kept with the bodies' numbers written in. ADR-8349: the `_in` wrappers over `WorldPhysics` are Regia's.
 
 //! Low-g handling (ADR-8079). Mode A ([`LowG::Governor`]) is the default; mode B
 //! ([`LowG::Physical`]) is the true arc.
@@ -43,6 +33,31 @@ pub fn air_thrust_scale(density_kg_m3: f32, vacuum: bool) -> f32 {
         return 0.0;
     }
     det_clamp(density_kg_m3 / EARTH_AIR_KG_M3, 0.0, AIR_SCALE_MAX)
+}
+
+/// Whether a suit's jet pack may start a burn where the air gives no thrust (vacuum, or air thinner
+/// than [`AIRLESS_KG_M3`]). A game picks one; the engine default is [`AirlessThrust::Rocket`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum AirlessThrust {
+    /// The pack is an air-breathing thruster: a burn is refused where [`air_thrust_scale`] is 0, so a
+    /// walker on an airless world has no air control at all.
+    Refuse,
+    /// The pack is a rocket: it burns everywhere, in vacuum too. The air may still shape how a burn
+    /// looks or how strong it is (`walker::SuitFlight::atmosphere_driven`); it never refuses one.
+    #[default]
+    Rocket,
+}
+
+/// True when a jet-pack burn may start on a world of air `density_kg_m3` and vacuum flag `vacuum`
+/// under `rule`. [`AirlessThrust::Refuse`] refuses exactly where [`air_thrust_scale`] is 0 (the
+/// scale is never NaN, so "not above 0" and "0" are the same test); [`AirlessThrust::Rocket`]
+/// never refuses.
+pub fn jet_burn_allowed(rule: AirlessThrust, density_kg_m3: f32, vacuum: bool) -> bool {
+    match rule {
+        AirlessThrust::Refuse => air_thrust_scale(density_kg_m3, vacuum) > 0.0,
+        AirlessThrust::Rocket => true,
+    }
 }
 
 /// The apex a suit jump of `earth_apex_m` reaches on a world of gravity `g` with no governor.
@@ -134,7 +149,7 @@ pub fn arc_row_in(world: &WorldPhysics, earth_apex_m: f32) -> ArcRow {
 mod tests {
     use super::*;
 
-    /// Impacts slower than this do no harm (DO27's on-foot rule, used here as the bound mode A keeps).
+    /// Impacts slower than this do no harm (an on-foot fall rule, used here as the bound mode A keeps).
     const FALL_SAFE_M_S: f32 = 8.0;
 
     #[test]
@@ -210,8 +225,8 @@ mod tests {
         );
     }
 
-    /// DO27 ran this over its battleground table; the bodies' gravity, air and vacuum flag are written
-    /// in here, and the expectations per body are DO27's.
+    /// Each body's gravity, air density and vacuum flag are written in here, with the hover thrust and
+    /// fan load expected on it.
     #[test]
     fn worlds_rerun_hover_thrust_and_fan_load() {
         let worlds = [
@@ -243,5 +258,72 @@ mod tests {
         // A thin atmosphere below the airless floor flies like vacuum.
         assert_eq!(air_thrust_scale(0.01, false), 0.0);
         assert_eq!(air_thrust_scale(f32::NAN, false), 0.0);
+    }
+
+    /// The air-breathing pack refuses a burn wherever the air gives no thrust: no air, an airless
+    /// body with air density written on it, air under the airless floor, and NaN air. Thick air and
+    /// Earth air burn.
+    #[test]
+    fn airless_thrust_refuse_stops_a_burn_where_the_air_gives_no_thrust() {
+        let rule = AirlessThrust::Refuse;
+        assert!(!jet_burn_allowed(rule, 0.0, false), "no air");
+        assert!(!jet_burn_allowed(rule, EARTH_AIR_KG_M3, true), "an airless body");
+        assert!(!jet_burn_allowed(rule, 0.01, false), "under the airless floor");
+        assert!(
+            !jet_burn_allowed(rule, AIRLESS_KG_M3, false),
+            "at the airless floor"
+        );
+        assert!(!jet_burn_allowed(rule, f32::NAN, false));
+        assert!(!jet_burn_allowed(rule, f32::INFINITY, false));
+        assert!(jet_burn_allowed(rule, EARTH_AIR_KG_M3, false), "Earth air");
+        assert!(jet_burn_allowed(rule, 5.3, false), "thick air");
+        assert!(air_thrust_scale(5.3, false) > air_thrust_scale(EARTH_AIR_KG_M3, false));
+        assert_eq!(air_thrust_scale(5.3, false), AIR_SCALE_MAX);
+    }
+
+    /// The rocket pack burns everywhere: vacuum, an airless body and thin air included. The thrust
+    /// scale itself is unchanged by the rule (it stays 0 where there is no air).
+    #[test]
+    fn airless_thrust_rocket_burns_in_vacuum_and_is_the_default() {
+        assert_eq!(AirlessThrust::default(), AirlessThrust::Rocket);
+        let rule = AirlessThrust::Rocket;
+        for (air, vacuum) in [
+            (0.0, false),
+            (EARTH_AIR_KG_M3, true),
+            (0.01, false),
+            (f32::NAN, false),
+            (EARTH_AIR_KG_M3, false),
+            (5.3, false),
+        ] {
+            assert!(jet_burn_allowed(rule, air, vacuum), "{air} {vacuum}");
+        }
+        assert_eq!(air_thrust_scale(0.0, false), 0.0);
+        assert_eq!(air_thrust_scale(EARTH_AIR_KG_M3, true), 0.0);
+    }
+
+    /// The refusal is the old gate bit for bit: `scale <= 0` refused, over seeded air densities
+    /// (finite, subnormal, negative, infinite and NaN) on both vacuum flags.
+    #[test]
+    fn airless_thrust_refuse_matches_the_scale_gate_on_seeded_inputs() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        for i in 0..100_000_u32 {
+            seed = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = seed;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^= z >> 31;
+            let air = if i % 2 == 0 {
+                f32::from_bits(z as u32)
+            } else {
+                (z >> 40) as f32 / (1u64 << 24) as f32 * 8.0 - 1.0
+            };
+            let vacuum = (z >> 33) & 1 == 1;
+            let refused_before = air_thrust_scale(air, vacuum) <= 0.0;
+            assert_eq!(
+                jet_burn_allowed(AirlessThrust::Refuse, air, vacuum),
+                !refused_before,
+                "{air:?} {vacuum}"
+            );
+        }
     }
 }

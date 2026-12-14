@@ -352,7 +352,7 @@ fn linked_components_scale_together_and_the_toggle_is_remembered() {
     // Unlink from the keyboard: Tab to the toggle, Space.
     let mut draw = |ui: &mut egui::Ui| draw_value(ui, &registry, &mut context, &mut value);
     assert!(
-        tab_to(&ctx, "Unlink components", &mut draw),
+        tab_to(&ctx, "Unlink scale components", &mut draw),
         "the toggle takes keyboard focus"
     );
     frame(&ctx, key(egui::Key::Space), &mut draw);
@@ -373,6 +373,44 @@ fn linked_components_scale_together_and_the_toggle_is_remembered() {
     assert_eq!(linked_vectors(&world), ["Decal.size", "Transform.scale"]);
     store_link_toggles(&mut world, vec![("Decal.size".into(), false)]);
     assert_eq!(linked_vectors(&world), ["Transform.scale"]);
+}
+
+/// Vector link toggles use the selected catalog in both states while retaining the reflected
+/// field name, so a reader can distinguish fields in the user's language.
+#[test]
+fn linked_vector_toggle_names_follow_the_editor_language() {
+    struct Restore(crate::l10n::EditorL10n);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            crate::l10n::with(|state| std::mem::swap(state, &mut self.0));
+        }
+    }
+    let _restore = Restore(crate::l10n::with(std::mem::take));
+    crate::l10n::with(|state| {
+        assert!(state.add_catalog(
+            "fr",
+            "ed-inspector-impls-link-components = Localized link { $field }\n\
+             ed-inspector-impls-unlink-components = Localized unlink { $field }\n",
+        ));
+        assert!(state.set_language("fr"));
+    });
+    let mut registry = TypeRegistry::default();
+    registry.register::<Crate3>();
+    for (linked, expected) in [(false, "Localized link scale"), (true, "Localized unlink scale")] {
+        let ctx = egui::Context::default();
+        let mut value = Crate3::default();
+        let mut context = InspectorContext::new("game::Crate3");
+        if linked {
+            context = context.with_linked(["Crate3.scale"]);
+        }
+        let mut draw = |ui: &mut egui::Ui| draw_value(ui, &registry, &mut context, &mut value);
+        let tree = frame(&ctx, Vec::new(), &mut draw);
+        assert!(
+            labels(&tree).iter().any(|name| name == expected),
+            "the catalog must name the toggle: {:?}",
+            labels(&tree)
+        );
+    }
 }
 
 #[derive(Reflect, Default, Debug, Clone, PartialEq, Component)]
@@ -729,4 +767,35 @@ fn agents_list_and_run_actions_and_set_numbers_by_expression() {
         Some(2.0),
         "refusals change nothing"
     );
+}
+
+#[test]
+fn shift_label_scrubbing_stays_available_without_a_fill_source() {
+    let mut registry = TypeRegistry::default();
+    registry.register::<Mover>();
+    let ctx = egui::Context::default();
+    let mut mover = Mover {
+        speed: 1.0,
+        ..Default::default()
+    };
+    let mut context = InspectorContext::new("game::Mover");
+    context.enable_fill_down();
+    let mut draw = |ui: &mut egui::Ui| draw_value(ui, &registry, &mut context, &mut mover);
+    let tree = frame(&ctx, Vec::new(), &mut draw);
+    let label = find(&tree, "speed").expect("speed label");
+    drag(
+        &ctx,
+        label,
+        &[egui::vec2(10.0, 0.0), egui::vec2(20.0, 0.0)],
+        egui::Modifiers::SHIFT,
+        &mut draw,
+    );
+    drop(draw);
+    assert!(
+        mover.speed > 1.0 && mover.speed < 1.5,
+        "Shift makes a small positive increment: {}",
+        mover.speed
+    );
+    assert_eq!(mover.reach, 0.0);
+    assert!(context.take_changes().iter().any(|change| change.path == "speed"));
 }

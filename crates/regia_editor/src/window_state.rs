@@ -283,10 +283,7 @@ pub fn place(record: &WindowRecord, monitors: &[MonitorInfo]) -> Placement {
         size.0.min(monitor.size.0.max(MIN_SIZE.0)),
         size.1.min(monitor.size.1.max(MIN_SIZE.1)),
     );
-    let centered = (
-        monitor.position.0 + i32::try_from(monitor.size.0.saturating_sub(size.0) / 2).unwrap_or(0),
-        monitor.position.1 + i32::try_from(monitor.size.1.saturating_sub(size.1) / 2).unwrap_or(0),
-    );
+    let centered = centered_position(monitor, size);
     let position = match record.position {
         Some((x, y)) if named.is_some() && visible_on(monitor, (x, y), size) => Some((x, y)),
         // No position to keep (Wayland) on the same monitor: let the window system place it.
@@ -300,6 +297,14 @@ pub fn place(record: &WindowRecord, monitors: &[MonitorInfo]) -> Placement {
         fullscreen: record.fullscreen,
         maximized: record.maximized,
     }
+}
+
+/// Centers a clamped window size inside a display rectangle.
+pub(crate) fn centered_position(monitor: &MonitorInfo, size: (u32, u32)) -> (i32, i32) {
+    (
+        monitor.position.0 + i32::try_from(monitor.size.0.saturating_sub(size.0) / 2).unwrap_or(0),
+        monitor.position.1 + i32::try_from(monitor.size.1.saturating_sub(size.1) / 2).unwrap_or(0),
+    )
 }
 
 /// Whether at least [`MIN_VISIBLE`] pixels of each axis of a window at `pos` lie on `monitor`.
@@ -374,12 +379,23 @@ pub fn capture(world: &World, root: &Path, assets: &[PathBuf]) -> WindowRecord {
 /// queues its asset documents. Returns the status line, `None` when nothing was saved.
 pub fn reopen_documents(world: &mut World, config_dir: &Path, root: &Path) -> Option<String> {
     let record = read_record(config_dir, root)?;
+    if !crate::window_session::automatic_reopen_allowed(world) {
+        if crate::window_session::previous_session_unclean(world) {
+            crate::window_session::offer(world, root, record);
+        }
+        return None;
+    }
+    reopen_record(world, root, &record)
+}
+
+pub(crate) fn reopen_record(world: &mut World, root: &Path, record: &WindowRecord) -> Option<String> {
     let mut lines = Vec::new();
     let fresh = world
         .get_resource::<crate::level_io::OpenLevel>()
         .is_none_or(|open| open.path.is_none());
     if fresh
         && let Some(level) = &record.level
+        && safe_relative(level)
         && !world
             .get_resource::<crate::command::UndoStack>()
             .is_some_and(crate::command::UndoStack::is_dirty)
@@ -389,26 +405,48 @@ pub fn reopen_documents(world: &mut World, config_dir: &Path, root: &Path) -> Op
             match crate::level_io::open_level_file(world, &path) {
                 Ok(open) => {
                     world.insert_resource(open);
-                    lines.push(format!("reopened {level}"));
+                    lines.push(tr!(
+                        "ed-window-state-reopened-level",
+                        "reopened { $level }",
+                        level = level
+                    ));
                 }
-                Err(err) => lines.push(format!("{level} not reopened: {err}")),
+                Err(err) => lines.push(tr!(
+                    "ed-window-state-reopen-failed",
+                    "{ $level } not reopened: { $error }",
+                    level = level,
+                    error = err
+                )),
             }
         }
     }
     let assets: Vec<PathBuf> = record
         .asset_tabs
         .iter()
+        .take(MAX_ASSET_TABS)
+        .filter(|rel| safe_relative(rel))
         .map(|rel| root.join(rel))
         .filter(|p| p.exists())
         .collect();
     if !assets.is_empty() {
-        lines.push(format!("reopening {} asset document(s)", assets.len()));
+        lines.push(tr!(
+            "ed-window-state-reopening-assets",
+            "reopening { $count } asset document(s)",
+            count = assets.len()
+        ));
         world
             .get_resource_or_insert_with(ReopenQueue::default)
             .pending
             .extend(assets);
     }
     (!lines.is_empty()).then(|| lines.join("; "))
+}
+
+fn safe_relative(path: &str) -> bool {
+    !path.is_empty()
+        && Path::new(path)
+            .components()
+            .all(|part| matches!(part, std::path::Component::Normal(_)))
 }
 
 #[cfg(test)]

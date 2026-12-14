@@ -168,6 +168,50 @@ struct Cache {
     saved: Result<Arc<Saved>, RpcError>,
 }
 
+/// Last preference generations synced between edit and play worlds (ADR-13681).
+#[derive(Resource, Default)]
+struct PlayOverlaySync {
+    edit_gen: u64,
+    play_gen: u64,
+}
+
+/// Keeps viewport overlay preferences in sync between the edit world and an active play world
+/// (ADR-13681): agent edits on the edit world reach the play viewport, and UI edits in the play
+/// viewport carry back to the edit world.
+pub(crate) fn sync_play(edit: &mut World, play: Option<&mut World>) {
+    let Some(play) = play else {
+        return;
+    };
+    crate::editor_prefs::load_prefs(edit);
+    crate::editor_prefs::load_prefs(play);
+    let edit_gen = edit.resource::<EditorPreferences>().generation();
+    let play_gen = play.resource::<EditorPreferences>().generation();
+    let sync = play
+        .get_resource::<PlayOverlaySync>()
+        .map(|s| (s.edit_gen, s.play_gen));
+    let edit_changed = sync.is_none_or(|(last_edit, _)| last_edit != edit_gen);
+    let play_changed = sync.is_some_and(|(_, last_play)| last_play != play_gen);
+    if edit_changed {
+        let value = edit.resource::<EditorPreferences>().extra(PREF_KEY).cloned();
+        let mut play_prefs = play.resource_mut::<EditorPreferences>();
+        if play_prefs.extra(PREF_KEY) != value.as_ref() {
+            play_prefs.set_extra(PREF_KEY, value);
+        }
+    } else if play_changed {
+        let value = play.resource::<EditorPreferences>().extra(PREF_KEY).cloned();
+        let mut edit_prefs = edit.resource_mut::<EditorPreferences>();
+        if edit_prefs.extra(PREF_KEY) != value.as_ref() {
+            edit_prefs.set_extra(PREF_KEY, value);
+        }
+    }
+    let next_edit = edit.resource::<EditorPreferences>().generation();
+    let next_play = play.resource::<EditorPreferences>().generation();
+    play.insert_resource(PlayOverlaySync {
+        edit_gen: next_edit,
+        play_gen: next_play,
+    });
+}
+
 fn read(world: &mut World) -> Result<Arc<Saved>, RpcError> {
     crate::editor_prefs::load_prefs(world);
     let prefs = world.resource::<EditorPreferences>();
@@ -548,7 +592,30 @@ pub(crate) fn camera_drag_through(ctx: &egui::Context, pane_rect: egui::Rect) ->
     origin.is_some_and(|origin| pane_rect.contains(origin))
 }
 
-/// Draws independent groups over `pane_rect`; never advances `ui`'s cursor.
+/// Group widths are points at egui's stock text size; larger text widens them so a control still
+/// fits its group (text scale 2: "Pivot: Median point" in Transform, ADR-8679).
+fn text_scale(style: &egui::Style) -> f32 {
+    let body = |styles: &std::collections::BTreeMap<egui::TextStyle, egui::FontId>| {
+        styles.get(&egui::TextStyle::Body).map_or(0.0, |font| font.size)
+    };
+    let stock = body(&egui::style::default_text_styles());
+    if stock > 0.0 {
+        (body(&style.text_styles) / stock).max(1.0)
+    } else {
+        1.0
+    }
+}
+
+/// The width an expanded horizontal `group` gives its controls under `style`: the group's width
+/// at that text size less the 16 points of its frame.
+#[cfg(test)]
+pub(crate) fn row_width(group: Group, style: &egui::Style) -> f32 {
+    (text_scale(style) * group.width() - 16.0).max(4.0)
+}
+
+/// Draws independent groups over `pane_rect`; never advances `ui`'s cursor. When `game_view` is
+/// set, the six floating/docked overlay groups stay hidden while the corner Overlays recovery menu
+/// remains reachable (ADR-13681).
 #[tracing::instrument(skip_all, name = "viewport_overlays")]
 pub(crate) fn show(
     ui: &mut egui::Ui,
@@ -556,6 +623,7 @@ pub(crate) fn show(
     instance: Option<u64>,
     kind: ViewKind,
     pane_rect: egui::Rect,
+    game_view: bool,
     mut controls: impl FnMut(&mut egui::Ui, &mut World, Group),
 ) {
     let pane = kind.name();
@@ -613,133 +681,137 @@ pub(crate) fn show(
     if camera_gesture {
         return;
     }
-    // Group widths are points at egui's stock text size; larger text widens them so a control
-    // still fits its group (text scale 2: "Pivot: Median point" in Transform, ADR-8679).
-    let text_scale = {
-        let body = |styles: &std::collections::BTreeMap<egui::TextStyle, egui::FontId>| {
-            styles.get(&egui::TextStyle::Body).map_or(0.0, |font| font.size)
-        };
-        let stock = body(&egui::style::default_text_styles());
-        if stock > 0.0 {
-            (body(&ui.style().text_styles) / stock).max(1.0)
-        } else {
-            1.0
-        }
-    };
+    let text_scale = text_scale(ui.style());
     let mut flow = rect.min;
     let mut row_height = 0.0_f32;
-    for group in Group::ALL {
-        let Some(state) = layout.get(group.key()) else {
-            continue;
-        };
-        let area_id = id.with(group.key());
-        let width = text_scale
-            * if state.collapsed {
-                72.0
-            } else if state.vertical {
-                240.0
-            } else {
-                group.width()
+    if !game_view {
+        for group in Group::ALL {
+            let Some(state) = layout.get(group.key()) else {
+                continue;
             };
-        let width = width.min(rect.width()).max(20.0);
-        let size_id = area_id.with("measured-size");
-        let measured = ctx.data(|d| d.get_temp::<egui::Vec2>(size_id));
-        let size = measured.unwrap_or(egui::vec2(width, ui.spacing().interact_size.y + 16.0));
-        let size = size.min(rect.size());
-        let mut pos = position(rect, size, state);
-        // Default top-edge groups pack into rows. Customized positions remain independent.
-        if state.dock == Dock::Top && state.position == [0.0, 0.0] {
-            if flow.x > rect.min.x && flow.x + size.x > rect.max.x {
-                flow.x = rect.min.x;
-                flow.y += row_height + margin;
-                row_height = 0.0;
+            let area_id = id.with(group.key());
+            let width = text_scale
+                * if state.collapsed {
+                    72.0
+                } else if state.vertical {
+                    240.0
+                } else {
+                    group.width()
+                };
+            let width = width.min(rect.width()).max(20.0);
+            let size_id = area_id.with("measured-size");
+            let measured = ctx.data(|d| d.get_temp::<egui::Vec2>(size_id));
+            let size = measured.unwrap_or(egui::vec2(width, ui.spacing().interact_size.y + 16.0));
+            let size = size.min(rect.size());
+            let mut pos = position(rect, size, state);
+            // Default top-edge groups pack into rows. Customized positions remain independent.
+            if state.dock == Dock::Top && state.position == [0.0, 0.0] {
+                if flow.x > rect.min.x && flow.x + size.x > rect.max.x {
+                    flow.x = rect.min.x;
+                    flow.y += row_height + margin;
+                    row_height = 0.0;
+                }
+                pos = flow;
+                flow.x += size.x + margin;
+                row_height = row_height.max(size.y);
             }
-            pos = flow;
-            flow.x += size.x + margin;
-            row_height = row_height.max(size.y);
-        }
-        let free = (rect.size() - size).max(egui::Vec2::ZERO);
-        pos.x = pos.x.clamp(rect.min.x, rect.min.x + free.x);
-        pos.y = pos.y.clamp(rect.min.y, rect.min.y + free.y);
-        let shown = egui::Area::new(area_id)
-            .order(egui::Order::Foreground)
-            .fixed_pos(pos)
-            .default_size(egui::vec2(width, 32.0))
-            .constrain_to(rect)
-            .movable(false)
-            .fade_in(false)
-            .show(&ctx, |ui| {
-                ui.set_width(width);
-                ui.set_clip_rect(rect);
-                egui::Frame::popup(ui.style()).show(ui, |ui| {
-                    ui.set_width((width - 16.0).max(4.0));
-                    ui.horizontal(|ui| {
-                        // The grip is outside the scroll area: dragging it must move the group,
-                        // never scroll the group's content.
-                        let drag = ui
-                            .add(egui::Label::new("::").sense(egui::Sense::drag()))
-                            .on_hover_text(tr!(
-                                "ed-viewport-overlays-drag-overlay-keyboard-overlays-layout",
-                                "Drag { $label } overlay; keyboard: Overlays → { $label } → Layout",
-                                label = group.label()
-                            ));
-                        crate::a11y_bridge::name_node(&drag, &format!("Drag {} overlay", group.label()));
-                        if drag.dragged() && first_pass {
-                            pending.push(
-                                json!({"action":"set", "pane":pane, "group":group.key(), "dock":"floating",
-                                "position":normalized_position(rect, size, pos + drag.drag_delta())}),
-                            );
-                        }
-                        let menu = overlay_menu(ui, group.glyph(), |ui| {
-                            ui.menu_button(tr!("ed-viewport-overlays-layout", "Layout"), |ui| {
-                                layout_controls(ui, pane, group, state, &mut pending)
-                            });
-                            ui.separator();
-                            egui::ScrollArea::both()
-                                .max_height(rect.height() * 0.7)
-                                .show(ui, |ui| {
-                                    group_controls(ui, world, group, pane, &mut pending, &mut controls);
-                                });
-                        });
-                        crate::a11y_bridge::name_node(&menu, &format!("{} overlay", group.label()));
-                        menu.on_hover_text(tr!(
+            let free = (rect.size() - size).max(egui::Vec2::ZERO);
+            pos.x = pos.x.clamp(rect.min.x, rect.min.x + free.x);
+            pos.y = pos.y.clamp(rect.min.y, rect.min.y + free.y);
+            let shown = egui::Area::new(area_id)
+                .order(egui::Order::Foreground)
+                .fixed_pos(pos)
+                .default_size(egui::vec2(width, 32.0))
+                .constrain_to(rect)
+                .movable(false)
+                .fade_in(false)
+                .show(&ctx, |ui| {
+                    ui.set_width(width);
+                    ui.set_clip_rect(rect);
+                    // A named toolbar for screen readers: a reader announces the group as focus enters
+                    // it, and its controls are told apart from same-named ones elsewhere (the Tools
+                    // group's button and the Tools menu; ADR-13109).
+                    crate::a11y_bridge::region(
+                        ui,
+                        egui::accesskit::Role::Toolbar,
+                        &tr!(
                             "ed-viewport-overlays-overlay",
                             "{ $label } overlay",
                             label = group.label()
-                        ));
-                    });
-                    // A scroll area must be a separate vertical child: inside a wrapped
-                    // header row its painted controls can extend beyond the frame response.
-                    if !state.collapsed {
-                        // The area's content is laid out in last frame's size, so the scroll area
-                        // would never grow past it (egui falls back to its 64-point minimum): it
-                        // grows to its content up to the cap instead, and wrapped rows of larger
-                        // or wider text are not cut off (ADR-8679).
-                        let max_height = (rect.height() - 72.0).max(16.0);
-                        egui::ScrollArea::both()
-                            .id_salt("overlay-content")
-                            .max_width(ui.available_width().max(20.0))
-                            .max_height(max_height)
-                            .min_scrolled_height(max_height)
-                            .show(ui, |ui| {
-                                let draw = |ui: &mut egui::Ui| {
-                                    group_controls(ui, world, group, pane, &mut pending, &mut controls)
-                                };
-                                if state.vertical {
-                                    ui.vertical(draw);
-                                } else {
-                                    ui.horizontal_wrapped(draw);
-                                }
+                        ),
+                    );
+                    egui::Frame::popup(ui.style()).show(ui, |ui| {
+                        ui.set_width((width - 16.0).max(4.0));
+                        ui.horizontal(|ui| {
+                            // The grip is outside the scroll area: dragging it must move the group,
+                            // never scroll the group's content. It senses drags but takes no keyboard
+                            // focus: Tab would stop on a control the keyboard cannot operate, and the
+                            // keyboard moves the group through the Layout menu (ADR-13109).
+                            let drag = ui
+                                .add(egui::Label::new("::").sense(egui::Sense::DRAG))
+                                .on_hover_text(tr!(
+                                    "ed-viewport-overlays-drag-overlay-keyboard-overlays-layout",
+                                    "Drag { $label } overlay; keyboard: Overlays → { $label } → Layout",
+                                    label = group.label()
+                                ));
+                            crate::a11y_bridge::name_node(&drag, &format!("Drag {} overlay", group.label()));
+                            if drag.dragged() && first_pass {
+                                pending.push(
+                                json!({"action":"set", "pane":pane, "group":group.key(), "dock":"floating",
+                                "position":normalized_position(rect, size, pos + drag.drag_delta())}),
+                            );
+                            }
+                            let menu = overlay_menu(ui, group.glyph(), |ui| {
+                                ui.menu_button(tr!("ed-viewport-overlays-layout", "Layout"), |ui| {
+                                    layout_controls(ui, pane, group, state, &mut pending)
+                                });
+                                ui.separator();
+                                egui::ScrollArea::both()
+                                    .max_height(rect.height() * 0.7)
+                                    .show(ui, |ui| {
+                                        group_controls(ui, world, group, pane, &mut pending, &mut controls);
+                                    });
                             });
-                    }
+                            crate::a11y_bridge::name_node(&menu, &format!("{} overlay", group.label()));
+                            menu.on_hover_text(tr!(
+                                "ed-viewport-overlays-overlay",
+                                "{ $label } overlay",
+                                label = group.label()
+                            ));
+                        });
+                        // A scroll area must be a separate vertical child: inside a wrapped
+                        // header row its painted controls can extend beyond the frame response.
+                        if !state.collapsed {
+                            // The area's content is laid out in last frame's size, so the scroll area
+                            // would never grow past it (egui falls back to its 64-point minimum): it
+                            // grows to its content up to the cap instead, and wrapped rows of larger
+                            // or wider text are not cut off (ADR-8679).
+                            let max_height = (rect.height() - 72.0).max(16.0);
+                            egui::ScrollArea::both()
+                                .id_salt("overlay-content")
+                                .max_width(ui.available_width().max(20.0))
+                                .max_height(max_height)
+                                .min_scrolled_height(max_height)
+                                .show(ui, |ui| {
+                                    let draw = |ui: &mut egui::Ui| {
+                                        group_controls(ui, world, group, pane, &mut pending, &mut controls)
+                                    };
+                                    if state.vertical {
+                                        ui.vertical(draw);
+                                    } else {
+                                        ui.horizontal_wrapped(draw);
+                                    }
+                                });
+                        }
+                    });
                 });
-            });
-        if measured.is_none() {
-            // Areas measure invisibly on their first pass. Redraw in this frame so the
-            // toolbar is visible and usable immediately, including after a view-kind switch.
-            ctx.request_discard("Measure viewport overlays");
+            if measured.is_none() {
+                // Areas measure invisibly on their first pass. Redraw in this frame so the
+                // toolbar is visible and usable immediately, including after a view-kind switch.
+                ctx.request_discard("Measure viewport overlays");
+            }
+            ctx.data_mut(|d| d.insert_temp(size_id, shown.response.rect.size()));
         }
-        ctx.data_mut(|d| d.insert_temp(size_id, shown.response.rect.size()));
     }
     // Always present, including collapsed and off-edge layouts. It is on a separate layer
     // drawn last so other groups cannot cover the keyboard recovery menu.

@@ -1039,4 +1039,40 @@ mod tests {
         assert_eq!(listed["tasks_checked"], false);
         std::fs::remove_dir_all(root).ok();
     }
+
+    /// `StateTreeDebug` stays behind `cfg(debug_assertions)` even when `regia_agent` is linked,
+    /// while `LogicGraphDebug` is registered in every build profile (ADR-13195).
+    #[test]
+    fn state_tree_debug_is_not_registered_without_debug_assertions() {
+        let mut app = regia_app::App::new();
+        app.add_plugins(regia_ai::AiPlugin);
+        let registry = app
+            .world()
+            .resource::<regia_ecs::reflect::AppTypeRegistry>()
+            .read();
+        let has_logic_debug = registry
+            .iter()
+            .any(|r| r.type_info().type_path_table().short_path() == "LogicGraphDebug");
+        let has_state_tree_debug = registry
+            .iter()
+            .any(|r| r.type_info().type_path_table().short_path() == "StateTreeDebug");
+        assert!(
+            has_logic_debug,
+            "LogicGraphDebug must be registered in every build profile"
+        );
+        assert_eq!(
+            has_state_tree_debug,
+            cfg!(debug_assertions),
+            "StateTreeDebug must only be registered when debug_assertions is enabled"
+        );
+        #[cfg(not(debug_assertions))]
+        {
+            let mut world = World::new();
+            let err = debug(&mut world, &json!({})).expect_err("dev_only in release builds");
+            assert_eq!(
+                err.data.as_ref().and_then(|d| d.get("reason")),
+                Some(&json!("dev_only"))
+            );
+        }
+    }
 }

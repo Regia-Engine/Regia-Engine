@@ -851,7 +851,7 @@ config file, and the checks an agent can run:
 - Android surface loss: the module holds pipelines and a uniform only. Nothing needs recreating beyond what `VfxGpu`
   already recreates. Tile-based GPUs pay for alpha overdraw, which is why the mobile tiers use fewer drops in the
   half-resolution pass.
-- Steam Deck: the Deck row. macOS builds as before (testing only).
+- Steam Deck: the Deck row. macOS builds as before (a shipping platform, ADR-8821; `crates/regia_platform/src/platform/macos.rs`).
 
 ## 14. Builder phases
 
@@ -901,6 +901,8 @@ Rows in `docs/provenance.md` (ADR-1847).
 
 ## 16. Out of scope
 
+Each row below is parked under O-SPECOUT (ADR-10625) unless it names a lane or says it is built:
+
 - Lightning (bolts, flashes and the sky light they cast).
 - Rain on the camera lens and screen droplets.
 - Rain streaks running down walls and windows.
@@ -911,7 +913,7 @@ Rows in `docs/provenance.md` (ADR-1847).
 - Rain and ripples on water bodies, and the sea state from the weather (gap audit E6).
 - Local lights lighting the rain and snow.
 - VFX particles drifting in the scene wind (a `.vfx.ron` v6 module with a migrator).
-- Cloth reading `SceneWind` (spec 55's wind is a host value today; a small follow-up for the cloth lane).
+- Cloth reading the spatial wind field: built since (ADR-11450), cloth reads `WindField` when one exists.
 - An audio rain/wind bed (games read the rates). Built since: `regia_audio::AmbienceBed` reads `SceneWind` and
   `SurfaceWeather` (ADR-2442, spec 16 § 3e).
 - A per-level weather field in `.level.ron`.

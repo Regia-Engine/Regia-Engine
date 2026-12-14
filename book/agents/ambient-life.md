@@ -171,3 +171,12 @@ same pass moved by 0.02 ms, so the cost was within the noise. Whether the view a
 then; the bench now prints the share of frames that drew it, whose cost is in `shadows`.
 The ignored test `bench_on_a_card` in `samples/showcase/tests/ambient_life.rs` repeats the measurement on any card. It
 takes turns between the kinds inside one run.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+render.ambient_life
+```

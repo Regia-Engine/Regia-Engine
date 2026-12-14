@@ -50,8 +50,9 @@ Explorer, the taskbar and Alt-Tab show the mark even without the shortcut. The b
 with the Windows SDK's `rc.exe` (MSVC) or MinGW's `windres` (cross builds); a build without a
 resource compiler warns and produces an exe without an icon.
 
-## macOS (testing only)
+## macOS
 
+macOS is a shipping platform (ADR-8821); the editor's native menu bar there is `crates/regia_editor/src/os_input_macos.rs`.
 The command builds `~/Applications/Regia Editor.app`: an `Info.plist` (bundle id
 `com.piercingxx.regia.editor`, macOS 13 or later), the icon (`regia-editor.icns`) and a small start
 script that runs your editor binary. Launchpad, Spotlight and Finder show it with the icon.

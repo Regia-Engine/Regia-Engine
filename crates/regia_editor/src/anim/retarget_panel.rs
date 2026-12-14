@@ -50,6 +50,7 @@ use serde_json::{Value, json};
 use crate::editor_jobs::WorkerJob;
 use crate::viewport_agent::Handler;
 
+pub mod bvh_write;
 pub mod goals;
 #[cfg(test)]
 mod tests;
@@ -76,9 +77,15 @@ pub struct RetargetRig {
     pub skeleton: Arc<Skeleton>,
     /// Its clips (the source side's are the ones the preview plays and the batch bakes).
     pub clips: Vec<Arc<AnimationClip>>,
+    /// The glTF asset supplying the default preview mesh, when this rig came from glTF.
+    pub mesh_source: Option<PathBuf>,
 }
 
 impl RetargetRig {
+    fn is_builtin(name: &str) -> bool {
+        BUILTIN_RIGS.contains(&name)
+    }
+
     /// A built-in rig ([`BUILTIN_RIGS`]): the editor's demo biped, or the test fixture pair (a
     /// namespaced A-pose rig facing −Z with four clips, and a game-style T-pose rig facing +Z with
     /// twist joints).
@@ -94,6 +101,7 @@ impl RetargetRig {
             name: name.to_string(),
             skeleton,
             clips,
+            mesh_source: None,
         })
     }
 
@@ -116,6 +124,7 @@ impl RetargetRig {
                     name: label.to_string(),
                     skeleton: rig.skeleton,
                     clips: rig.clips,
+                    mesh_source: Some(path.to_path_buf()),
                 })
             }
             "bvh" => {
@@ -129,6 +138,7 @@ impl RetargetRig {
                     name: label.to_string(),
                     skeleton: Arc::new(import.skeleton),
                     clips: vec![Arc::new(import.clip)],
+                    mesh_source: None,
                 })
             }
             _ => Err(format!("{} is not a .glb, .gltf or .bvh file", path.display())),
@@ -762,6 +772,7 @@ impl RetargetPanel {
     /// # Errors
     ///
     /// As [`Self::retargeter`]; `retarget_unknown_clip` without a preview clip.
+    #[tracing::instrument(target = "regia_editor", skip_all, name = "retarget_preview_pose")]
     pub fn preview_globals(&mut self, time: f32) -> Result<(Vec<Mat4>, Vec<Mat4>), PanelError> {
         let retargeter = self.retargeter()?;
         let clip = self.preview_clip()?;
@@ -1661,6 +1672,7 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
             retarget_batch as Handler,
         ),
         goals::method(),
+        bvh_write::method(),
     ]
 }
 
@@ -1670,6 +1682,15 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
 
 /// Draws the Retarget panel.
 pub fn retarget_panel(ui: &mut egui::Ui, world: &mut World) {
+    let device = world.get_resource::<regia_render::RenderDevice>().cloned();
+    retarget_panel_with_device(ui, world, device.as_ref());
+}
+
+pub(crate) fn retarget_panel_with_device(
+    ui: &mut egui::Ui,
+    world: &mut World,
+    device: Option<&regia_render::RenderDevice>,
+) {
     tick_batch(world);
     let tokens = crate::theme::tokens(world).clone();
     let project = crate::agent_ext::agent_root(world);
@@ -1685,10 +1706,12 @@ pub fn retarget_panel(ui: &mut egui::Ui, world: &mut World) {
     }
     let playing_before = panel.playing;
     let goal_preview_before = panel.goal_preview;
-    draw(ui, &mut panel, &tokens, &mut request);
+    draw(ui, &mut panel, &tokens, &mut request, (world, device));
     // A second pass sees the same click: the batch starts once (the other requests are idempotent),
-    // and Play/Pause flips once. Goal adds and removes run once too.
+    // and Play/Pause flips once. Goal adds and removes and the BVH write (an undo entry and a cook)
+    // run once too.
     request.batch &= first_pass;
+    request.write_bvh &= first_pass;
     panel.playing = gate_toggle(playing_before, panel.playing, first_pass);
     panel.goal_preview = gate_toggle(goal_preview_before, panel.goal_preview, first_pass);
     if let Some(edit) = request.goal.take().filter(|_| first_pass) {
@@ -1714,6 +1737,8 @@ struct Request {
     batch: bool,
     cancel: bool,
     save: bool,
+    /// Write the map into the source BVH's import settings (`bvh_write`).
+    write_bvh: bool,
     /// An IK goal add or remove (applied on the frame's first pass only).
     goal: Option<goals::GoalEdit>,
 }
@@ -1762,6 +1787,10 @@ fn apply(world: &mut World, project: &Path, request: Request) {
                 Err(e) => e,
             });
         }
+    }
+    if request.write_bvh {
+        let outcome = bvh_write::plan_and_write(world, None, None, 0);
+        world.resource_mut::<RetargetPanel>().status = Some(bvh_write::status_line(outcome));
     }
     if request.batch {
         let (clips, out) = {
@@ -1838,6 +1867,7 @@ fn draw(
     panel: &mut RetargetPanel,
     tokens: &crate::theme::ThemeTokens,
     request: &mut Request,
+    (world, device): (&mut World, Option<&regia_render::RenderDevice>),
 ) {
     ui.horizontal_wrapped(|ui| {
         ui.label(tr!("ed-anim-source", "Source"));
@@ -1890,6 +1920,26 @@ fn draw(
         {
             request.save = true;
         }
+        let bvh_source = panel
+            .source
+            .as_ref()
+            .is_some_and(|r| r.name.to_ascii_lowercase().ends_with(".bvh"));
+        let r = ui.add_enabled(
+            open && bvh_source,
+            egui::Button::new(tr!("ed-anim-write-to-bvh-import", "Write to BVH import")),
+        );
+        let clicked = r.clicked();
+        crate::a11y_audit::name(
+            r,
+            egui::WidgetType::Button,
+            &tr!(
+                "ed-anim-write-map-to-bvh-import",
+                "Write the map into the source BVH's import settings"
+            ),
+        );
+        if clicked {
+            request.write_bvh = true;
+        }
         if panel.dirty {
             ui.colored_label(tokens.accents.unsaved, tr!("ed-anim-unsaved-2", "unsaved"));
         }
@@ -1910,7 +1960,7 @@ fn draw(
     ui.separator();
     ui.columns(2, |cols| {
         map_list(&mut cols[0], panel, &source, &target, tokens);
-        preview(&mut cols[1], panel, &source, tokens);
+        preview(&mut cols[1], panel, (&source, &target), (world, device));
         goals::goal_list(&mut cols[1], panel, tokens, &mut request.goal);
         batch(&mut cols[1], panel, &source, tokens, request);
     });
@@ -2042,9 +2092,11 @@ fn chain_alignment(ui: &mut egui::Ui, panel: &mut RetargetPanel, chain: Retarget
 fn preview(
     ui: &mut egui::Ui,
     panel: &mut RetargetPanel,
-    source: &RetargetRig,
-    tokens: &crate::theme::ThemeTokens,
+    (source, target): (&RetargetRig, &RetargetRig),
+    (world, device): (&mut World, Option<&regia_render::RenderDevice>),
 ) {
+    use super::preview::{orbit_state, save_orbit, skinned_widget};
+    use super::preview_mesh::{self, MeshSource, View};
     ui.strong(tr!("ed-anim-preview", "Preview"));
     ui.horizontal_wrapped(|ui| {
         let current = panel.clip.clone();
@@ -2074,93 +2126,74 @@ fn preview(
             f64::from(panel.time),
         );
     });
-    let width = ui.available_width();
-    let size = egui::vec2(width, (width * 0.5).clamp(120.0, 360.0));
-    let (response, painter) = ui.allocate_painter(size, egui::Sense::hover());
-    let rect = response.rect;
-    crate::canvas_keys::name_canvas(
-        ui.ctx(),
-        response.id,
-        "Retarget preview: source rig left, target rig right",
-    );
-    painter.rect_filled(rect, 4.0, tokens.well);
-    let time = panel.time;
-    match panel.preview_globals(time) {
-        Ok((sg, tg)) => {
-            let half = rect.width() * 0.5;
-            let left = egui::Rect::from_min_size(rect.min, egui::vec2(half, rect.height()));
-            let right =
-                egui::Rect::from_min_size(rect.min + egui::vec2(half, 0.0), egui::vec2(half, rect.height()));
-            let src = panel.source.as_ref().map(|s| Arc::clone(&s.skeleton));
-            let tgt = panel.target.as_ref().map(|t| Arc::clone(&t.skeleton));
-            // The source turned by the facing yaw, so both rigs face the viewer the same way.
-            let yaw = panel.retargeter().map_or(0.0, |r| r.facing_yaw());
-            if let Some(s) = src {
-                stick_figure(&painter, left, &s, &sg, yaw, tokens.accents.active, tokens.line);
-            }
-            if let Some(t) = tgt {
-                stick_figure(&painter, right, &t, &tg, 0.0, tokens.accents.ok, tokens.line);
-            }
-            painter.text(
-                left.left_top() + egui::vec2(6.0, 4.0),
-                egui::Align2::LEFT_TOP,
-                "Source",
-                egui::FontId::proportional(12.0),
-                tokens.muted,
-            );
-            painter.text(
-                right.left_top() + egui::vec2(6.0, 4.0),
-                egui::Align2::LEFT_TOP,
-                "Target",
-                egui::FontId::proportional(12.0),
-                tokens.muted,
-            );
+    let (mut source_globals, target_globals) = match panel.preview_globals(panel.time) {
+        Ok(poses) => poses,
+        Err(error) => {
+            ui.weak(tr!(
+                "ed-anim-preview-pose-error",
+                "Preview pose: { $error }",
+                error = error.message
+            ));
+            (
+                source.skeleton.globals(&source.skeleton.bind_pose_pose(), None),
+                target.skeleton.globals(&target.skeleton.bind_pose_pose(), None),
+            )
         }
-        Err(e) => {
-            painter.text(
-                rect.center(),
-                egui::Align2::CENTER_CENTER,
-                e.message,
-                egui::FontId::proportional(13.0),
-                tokens.muted,
-            );
+    };
+    let yaw = panel
+        .retargeter()
+        .map_or(0.0, |retargeter| retargeter.facing_yaw());
+    let turn = Mat4::from_rotation_y(yaw);
+    for global in &mut source_globals {
+        *global = turn * *global;
+    }
+    let height = ui.spacing().interact_size.y * 10.0;
+    ui.columns(2, |columns| {
+        for (column, (view, id, title, rig, globals)) in columns.iter_mut().zip([
+            (
+                View::RetargetSource,
+                "anim-retarget-source-preview",
+                tr!("ed-anim-source", "Source"),
+                source,
+                &source_globals,
+            ),
+            (
+                View::RetargetTarget,
+                "anim-retarget-target-preview",
+                tr!("ed-anim-target", "Target"),
+                target,
+                &target_globals,
+            ),
+        ]) {
+            column.push_id(id, |ui| {
+                ui.label(title);
+                let source = rig.mesh_source.clone().map_or_else(
+                    || {
+                        if RetargetRig::is_builtin(&rig.name) {
+                            MeshSource::Demo
+                        } else {
+                            MeshSource::None
+                        }
+                    },
+                    MeshSource::Gltf,
+                );
+                let appearance = preview_mesh::controls(ui, world, view, &rig.skeleton, source);
+                let mut orbit = orbit_state(ui, id, [0.0, 0.0, 1.0]);
+                ui.allocate_ui(egui::vec2(ui.available_width(), height), |ui| {
+                    skinned_widget(
+                        ui,
+                        id,
+                        (&rig.skeleton, globals),
+                        &mut orbit,
+                        None,
+                        &appearance,
+                        device,
+                    );
+                });
+                save_orbit(ui, id, orbit);
+            });
         }
-    }
-}
-
-/// Draws a rig's bones as lines, seen from its front (−Z facing turned to the viewer), fitted to
-/// `rect`.
-fn stick_figure(
-    painter: &egui::Painter,
-    rect: egui::Rect,
-    skeleton: &Skeleton,
-    globals: &[Mat4],
-    yaw: f32,
-    bone: egui::Color32,
-    joint: egui::Color32,
-) {
-    let turn = Quat::from_rotation_y(yaw);
-    let points: Vec<Vec3> = globals.iter().map(|m| turn * m.w_axis.truncate()).collect();
-    if points.is_empty() {
-        return;
-    }
-    let (mut min, mut max) = (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY));
-    for p in &points {
-        min = min.min(*p);
-        max = max.max(*p);
-    }
-    let extent = (max - min).max_element().max(0.1);
-    let scale = rect.height().min(rect.width()) * 0.8 / extent;
-    let center = (min + max) * 0.5;
-    let to_screen = |p: Vec3| rect.center() + egui::vec2((p.x - center.x) * scale, -(p.y - center.y) * scale);
-    for (j, parent) in skeleton.parents.iter().enumerate() {
-        if let (Some(p), Some(a)) = (parent.and_then(|p| points.get(p as usize)), points.get(j)) {
-            painter.line_segment([to_screen(*p), to_screen(*a)], egui::Stroke::new(2.0, bone));
-        }
-    }
-    for p in &points {
-        painter.circle_filled(to_screen(*p), 2.0, joint);
-    }
+    });
 }
 
 fn batch(

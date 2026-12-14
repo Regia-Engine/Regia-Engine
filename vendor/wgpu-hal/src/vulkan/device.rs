@@ -169,8 +169,19 @@ impl super::DeviceShared {
                         attachment: vk_attachments.len() as u32,
                         layout,
                     });
-                    let (load_op, store_op) = conv::map_attachment_ops(ops);
-                    let (stencil_load_op, stencil_store_op) = conv::map_attachment_ops(stencil_ops);
+                    let (load_op, mut store_op) = conv::map_attachment_ops(ops);
+                    let (stencil_load_op, mut stencil_store_op) =
+                        conv::map_attachment_ops(stencil_ops);
+                    // Regia patch (ADR-13716): read-only depth/stencil attachments use
+                    // `VK_ATTACHMENT_STORE_OP_NONE` when supported so `vkCmdEndRenderPass` does
+                    // not emit a write hazard against the pre-pass read-only layout transition.
+                    if super::regia_read_only_depth_store::use_store_op_none(
+                        layout == vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+                        self.private_caps.attachment_store_op_none,
+                    ) {
+                        store_op = vk::AttachmentStoreOp::NONE;
+                        stencil_store_op = vk::AttachmentStoreOp::NONE;
+                    }
                     let vk_attachment = vk::AttachmentDescription::default()
                         .format(format)
                         .samples(samples)

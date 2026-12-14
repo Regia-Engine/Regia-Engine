@@ -1237,6 +1237,7 @@ impl FrameRenderer {
         self.extension_passes.pass_copies = Some(Box::new(crate::frame_capture::PassCopies::new(
             filter,
             request.budget_bytes,
+            request.replay,
         )));
         Ok(())
     }

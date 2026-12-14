@@ -257,9 +257,6 @@ fn draw(
                 ),
             );
         }
-        if !editor.toast.is_empty() {
-            ui.weak(&editor.toast);
-        }
     });
     ui.separator();
     if !editor.is_open() {
@@ -546,11 +543,13 @@ fn canvas_ui(ui: &mut egui::Ui, editor: &mut ConvEditor, actions: &mut Vec<Actio
     editor.ui.input_frame = Some(frame);
     let pointer = response.interact_pointer_pos().or(response.hover_pos());
     if fresh {
-        if response.hovered() {
+        if response.hovered()
+            && let Some(p) = response.hover_pos()
+        {
+            let (pans, _) =
+                crate::os_input::view2d_gesture_from_ui(ui, &mut view, p, egui::vec2(1.0, 1.0), true);
             let scroll = ui.ctx().input(|i| i.smooth_scroll_delta.y);
-            if scroll != 0.0
-                && let Some(p) = response.hover_pos()
-            {
+            if !pans && scroll != 0.0 {
                 let f = (scroll * 0.0015).exp();
                 view.zoom_about(p, vec2(f, f));
             }

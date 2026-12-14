@@ -96,7 +96,7 @@ A scenario follows the lockstep rules: `regia_detsim::math` for transcendentals,
 hash-container iteration, no threads, inputs only from the seed.
 
 ```rust
-use regia_test_utils::det_golden::{self, DetRun, DetScenario, StateHasher, TickRate};
+use regia_test_utils::det_golden::{self, DetRun, DetScenario, FieldReader, StateHasher, TickRate};
 
 struct Drift {
     x: f32,
@@ -122,6 +122,12 @@ impl DetScenario for Drift {
         h.f32("x", self.x);
         h.f32("v", self.v);
     }
+    // Read the hashed fields back, in hash order, into a freshly reset copy.
+    fn restore_state(&mut self, r: &mut FieldReader<'_>) -> bool {
+        self.x = r.f32("x");
+        self.v = r.f32("v");
+        true
+    }
     // Optional: flip bit `bit` of the first hashed field, for fault injection.
     fn flip_bit(&mut self, bit: u32) -> bool {
         self.x = f32::from_bits(self.x.to_bits() ^ (1 << (bit % 32)));
@@ -134,10 +140,36 @@ fn record_drift() -> usize {
     let run = s.default_run();
     det_golden::record(&mut s, &run).tick_hashes.len()
 }
+
+fn drift_restores() -> bool {
+    let run = Drift { x: 0.0, v: 0.0 }.default_run();
+    let make = || Box::new(Drift { x: 0.0, v: 0.0 }) as Box<dyn DetScenario>;
+    det_golden::check_restore(&make, &run, &det_golden::restore_ticks(&run)).is_ok()
+}
 ```
 
 Hash every field a later tick reads. Use `h.item("unit", i)` before each element of a list, so a
-report names `unit[3].x` rather than a bare `x`.
+report names `unit[3].x` rather than a bare `x`. `h.f64` hashes a double by its bits, with every NaN
+folded to one quiet NaN, as `h.f32` does for floats.
+
+### Prove the hash covers the state
+
+A field that later ticks read but `hash_state` skips (a sleep timer, a warm-start cache, contact age)
+leaves every tick hash equal while two peers already disagree; the golden passes on every leg and the
+match desyncs later. `restore_state` and `check_restore` catch it:
+
+- `restore_state` reads the fields back through a `FieldReader`, under the same names and in the
+  order `hash_state` wrote them. A misnamed, missing or extra read is a `RestoreError::Read`.
+- `check_restore(make, &run, ticks)` runs a scenario to each tick, restores a fresh copy from the
+  hashed fields alone, steps both to the end and requires equal hashes. A skipped field makes the
+  copy diverge: `RestoreError::Diverged` names the tick and the differing fields.
+- `restore_ticks(&run)` picks four ticks (start, a third, two thirds, near the end).
+- A scenario without `restore_state` returns `RestoreError::Unsupported`.
+
+`engine_scenarios_restore_and_continue_on_their_hashed_state` (in `regia_detsim`'s `det_golden` test)
+runs it for every engine scenario that implements `restore_state` and keeps the rest on a named
+pending list. A new Strict golden adds its restore test in the same change (`docs/06-testing-and-ci.md`
+§ 29a).
 
 ### Register it from a game
 

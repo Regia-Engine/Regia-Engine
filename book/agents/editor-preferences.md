@@ -27,19 +27,26 @@ composes with either reading. The editor binary reads the files on its first fra
 | `appearance.theme` | choice `default`, `regia-dark`, `regia-light`, `high-contrast` | `default` | the editor's colors (same as `editor.set_theme { ui_theme }`; `high-contrast` is the editor's own AAA theme, [Editor theme](theme.md#high-contrast)) |
 | `appearance.ui_scale` | float 0.5 to 3.0 | 1.0 | zoom of the whole interface, on top of the display scale (pixels per point = display scale x this, ADR-8589) |
 | `appearance.text_scale` | float 0.8 to 2.0 | 1.0 | size of the editor's text, separate from the UI scale (egui text styles; spacing and icons keep their size) |
+| `appearance.language` | text (`system` or a language tag) | `system` | the editor's interface language; the Preferences panel shows it as a drop-down of the loaded languages; a change switches it live, and `--editor-language` and `REGIA_EDITOR_LANGUAGE` win over it at start-up ([Editor interface language](editor-language.md)) |
+| `appearance.language_test_locales` | bool | false | list the test locales `en-XA`, `en-XD` and `ar-XB` in the language picker ([Editor interface language](editor-language.md)) |
 | `appearance.reduced_motion` | bool | false | no overlay fades; the braille spinner is a static `…` and the progress block is parked ([Motion and density](#motion-and-density), ADR-8705) |
 | `appearance.density` | choice `compact`, `comfortable` | `compact` | control height: `compact` 24 points (the desktop default), `comfortable` 44 points ([Motion and density](#motion-and-density)) |
+| `appearance.tooltip_delay` | choice `short`, `normal`, `long`, `off` | `normal` | how long the pointer rests on a control before its tooltip shows: 0.25 s, 0.5 s, 1.5 s, or never; applies in the next frame ([Motion and density](#motion-and-density)) |
+| `appearance.overlay_blur` | bool | false | windows, menus, popups and tooltips show the editor behind them blurred through a translucent fill; off under `appearance.reduced_motion` ([Editor motion: backdrop blur](editor-motion.md#backdrop-blur), ADR-12879) |
 | `appearance.custom_theme` | text (a saved theme name) | empty | the saved custom theme in use (`themes/<name>.editor_theme.ron` in the user config directory); empty uses `appearance.theme`. Set by Save theme as… and `editor.theme_save` / `editor.theme_import` ([Editor theme](theme.md#saved-themes)) |
 | `appearance.color_error` | text `#rrggbb` or empty | empty | error color of the Output Log, the Problems panel, status lines and badges; empty uses the theme's |
 | `appearance.color_warning` | text `#rrggbb` or empty | empty | warning color (also the content browser's warning badges and the unsaved-changes label) |
 | `appearance.color_info` | text `#rrggbb` or empty | empty | info color of the Output Log and the Problems panel |
 | `appearance.color_success` | text `#rrggbb` or empty | empty | color of passing checks and valid items |
 | `appearance.color_vision` | choice `off`, `protanopia`, `deuteranopia`, `tritanopia`, `compensate-protanopia`, `compensate-deuteranopia`, `compensate-tritanopia` | `off` | the View ▸ Color Vision filter on the editor chrome and the viewport; View ▸ Color Vision and `editor.color_vision` write it, so the choice is kept for the next session (a partial `severity` is not saved) ([Color vision](theme.md#color-vision)) |
+| `appearance.icon_saturation` | float 0-2 | 1 | how vivid the editor's colored icons are: 0 gray, 1 as designed, 2 twice as vivid; icons on panels keep 3:1 contrast at every value ([Editor icon set](editor-icon-set.md)) |
 | `camera.fly_speed` | float 0.1 to 500 | 6.0 | the viewport camera's fly speed when a session starts (m/s) |
 | `camera.field_of_view` | float 20 to 120 | 60.0 | the viewport camera's vertical field of view (degrees) |
 | `viewport.grid` | bool | true | grid shown at start |
 | `viewport.realtime` | bool | false | viewport redraws every frame at start; off, it redraws on change and idles (ADR-10809) |
 | `viewport.camera_preview` | choice `off`, `small`, `medium`, `large` | `medium` | size of the selected scene camera's picture-in-picture preview ([Viewport tools](viewport-tools.md#pilot-look-through-camera-preview-screenshots-and-guides)) |
+| `viewport.box_select_mode` | choice `touching`, `enclosed`, `direction` | `touching` | whether a box or lasso drag selects what it touches, what it encloses, or decides by drag direction (right encloses) ([Box select modes](box-select-modes.md)) |
+| `viewport.box_select_occluded` | bool | `false` | a box or lasso also selects objects hidden behind others, by their bounds ([Box select modes](box-select-modes.md)) |
 | `autosave.interval_minutes` | int 0 to 120 | 5 | crash-recovery autosave interval; 0 turns it off |
 | `history.keep_autosaves` | int 0 to 100 | 10 | autosave versions kept per level and document ([Version history](editor-autosave.md#version-history)); 0 keeps none |
 | `history.keep_saves` | int 0 to 100 | 10 | manual-save versions kept per level and document; 0 keeps none |
@@ -59,6 +66,7 @@ composes with either reading. The editor binary reads the files on its first fra
 | `play.resolution` | choice `window`, `hd_720`, `hd_1080`, `phone_9_16_portrait`, `phone_9_19_5_portrait`, `phone_9_19_5_landscape`, `tablet_3_4_portrait`, `tablet_3_4_landscape`, `custom` | `window` | the size the play world renders at in the play window, scaled to fit with bars ([Play resolution](pie-modes.md#play-resolution)); the toolbar's ⛶ menu sets it |
 | `play.resolution_width` | int 16 to 16384 | 1280 | width of the custom play resolution, used when `play.resolution` is `custom` |
 | `play.resolution_height` | int 16 to 16384 | 720 | height of the custom play resolution, used when `play.resolution` is `custom` |
+| `play.default_mode` | choice `viewport`, `window`, `simulate` | `viewport` | how the Play button starts play until a session has started; after that it repeats the last play mode ([Play button mode](pie-modes.md#play-button-mode)); Quick settings sets it |
 | `camera.invert_orbit_x` | bool | false | horizontal orbit drags turn the camera the other way ([Viewport tools](viewport-tools.md), ADR-7755) |
 | `camera.invert_orbit_y` | bool | false | vertical orbit drags tilt the camera the other way |
 | `camera.invert_pan_x` | bool | false | horizontal pan drags move the view the other way |
@@ -75,10 +83,14 @@ composes with either reading. The editor binary reads the files on its first fra
 | `inspector.linked_vectors` | text up to 1024 bytes | empty | vector fields edited with linked components (`Transform.scale,Decal.size`); the inspector's chain toggle beside a Vec2/Vec3 field adds or removes its entry |
 | `color.swatches` | text, at most 320 bytes | empty | the color picker's saved swatches, `#rrggbbaa` separated by commas ([Color picker](inspector.md#color-picker-adr-7786)); `editor.color_swatches` edits it |
 | `color.recent` | text, at most 120 bytes | empty | the color picker's recent colors, newest first |
+| `content.filter_chips` | text, at most 16384 bytes | empty | the Content Browser's own filter chips, a JSON list of `{ name, query, color }` ([Filter chips](content-chips.md)); `editor.content_chips` edits it |
 | `vcs.git_command` | text | empty | the git program the Revision Control window runs (a path, or a name on `PATH`); empty uses `git` from `PATH`. The owner's only: `editor.prefs_set` refuses it with `pref_owner_only` ([Revision control](revision-control.md)) |
 | `ui.floating_windows` | choice `os`, `in_window` | `os` on Linux and Windows, `in_window` elsewhere | where a floated panel goes: its own OS window, or a window inside the main editor window (single-window mode; [Floated panels and OS windows](editor-os-windows.md), ADR-7821) |
 | `vcs.lock_on_edit` | choice `ask`, `always`, `never` | `ask` | what the first edit of a lockable file (git LFS) does: ask whether to lock it, lock it, or nothing ([Revision control](revision-control.md#file-locks-git-lfs)) |
 | `vcs.lockable_read_only` | bool | false | show lockable files you do not lock with a read-only badge in the Content Browser |
+| `search.meaning.enabled` | bool | false | rank assets by a description in words: universal search's meaning group (`d:`) and `editor.meaning_search` ([Meaning search](meaning-search.md), ADR-13135); the local provider sends nothing anywhere |
+| `search.meaning.provider` | choice `local`, `command` | `local` | what turns descriptions and asset names into meaning: `local` runs on this machine; `command` runs the program in `search.meaning.command` ([The command provider](meaning-search.md#the-command-provider), ADR-13623). The owner's only: `editor.prefs_set` refuses it with `pref_owner_only` |
+| `search.meaning.command` | text | empty | the program the `command` provider runs, with its arguments; it reads a JSON request of texts and writes one vector per text. The owner's only: `editor.prefs_set` refuses it with `pref_owner_only` |
 
 The defaults are the editor's behavior before preferences existed: without a file nothing changes. The first frame
 applies only the settings that are not at their default; later frames apply the ones whose value changed. The
@@ -186,6 +198,10 @@ panel of the built-in layout that the saving editor did not have (`known_panels`
 a newer build adds is never hidden by an old file, while a panel the user closed stays closed. Nesting deeper than 10
 splits or more than 512 tabs is refused (`layout_invalid`).
 
+**Utility panels** (layout v4, ADR-12507). A docked or floating utility panel is saved as `utility:<id>` with its
+definition id (`starter/rename_with_prefix`). Restoring loads the definition into the tab where the file put it; a
+definition the project no longer has is dropped and listed in `dropped` (`editor.layout_get`), with a warning in the log.
+
 **Floating windows** (ADR-2771). Windows torn off the dock are saved and restored: each is saved as one flat tab group
 (a window holding a split keeps all its panels as tabs) with its rectangle once it has been drawn (`rect`: x, y, width,
 height in points). Restoring applies the same normalization as the main surface (a panel is in one place only; a window
@@ -241,7 +257,7 @@ saved. An older editor refuses a version 2 file as newer and leaves it untouched
 
 Edit ▸ Project settings… opens the `Regia.toml` page: name, id, version, build number, organization, the default level
 (`startup_level`, picked from the project's `.level.ron` files and level folders), the platform targets (one
-`[platforms.<os>]` table each for `linux`, `windows`, `android`, `macos`; macOS is testing-only) with each target's quality
+`[platforms.<os>]` table each for `linux`, `windows`, `android`, `macos`; macOS is a shipping platform, ADR-8821, and `regia package` reads its table in `crates/regia_cli/src/commands/package_macos.rs`) with each target's quality
 preset (`render_profile`: `MobileLow`, `MobileHigh`, `DesktopLow`, `DesktopHigh`, `DesktopUltra`, `Deck`, `Cinematic`, or
 the engine default), the content chunk rules, the XR section, and the input maps in
 `config/input.ron` (actions, contexts, bindings) with its problems (a binding writing an undeclared action, an action
@@ -314,6 +330,19 @@ packaging keys.
 
 ```json
 {"method": "editor.project_settings_set", "params": {"package_hygiene": {"max_memory_bytes": 4096, "scan_window_bytes": 1024}}}
+```
+
+`editor.project_settings_set` also accepts `game` (ADR-13677), the Project Settings **Game ([game])** page for the
+pause key and pause screen (`docs/formats/regia-toml-game.md`). The object may set `pause` (boolean, default `false`),
+`pause_key` (physical key name or `"none"`, default `"Pause"`), `pause_gamepad` (gamepad button name or `"none"`,
+default `"none"`), and `pause_screen` (`"default"`, `"none"`, or a `.ui.ron` asset path, default `"default"`). Only
+these four keys are written into `[game]`; other keys in `[game]` (such as `[game.pause_policy]`) are preserved. An
+unknown field, wrong type, or unknown `pause_gamepad` name returns `bad_settings` and writes nothing.
+`editor.project_settings_get` returns the effective values at `pages.game`, and `reset_category: "game"` or
+`reset_keys` resets them to their defaults.
+
+```json
+{"method": "editor.project_settings_set", "params": {"game": {"pause": true, "pause_key": "KeyP", "pause_gamepad": "Start", "pause_screen": "default"}}}
 ```
 
 ## Fuzz targets
@@ -457,11 +486,15 @@ Inspector's field rows.
 page section whose heading names the field's component, when one exists. Every panel has a page (an extension's panel
 documents itself). Keyboard focus on a field label also supplies its context. Moving away clears
 the hover context; the rendered HTML book opens with the section anchor, while a Markdown-only
-installation opens the source page.
+installation opens the source page. An Inspector component header's **? Manual** button (and the header's context menu
+item) opens the same section for that component.
 
-`editor.help_context { panel?, field?, open? }` returns `{ panel, page, anchor, path, agent_page, queued }`: `panel` is a
-panel id (default the focused one), `field` is `{ component, path }`, `path` is the local file (the rendered page, else
-its Markdown; null without a local book) and `open: true` opens it on the next frame. `unknown_panel`, `help_no_page`
+`editor.help_context { panel?, field?, open? }` returns `{ panel, page, anchor, path, fragment, agent_page, queued }`:
+`panel` is a panel id (default the focused one), `field` is `{ component, path }`, `anchor` is the heading anchor on the
+page, `path` is the local file (the rendered page, else the generated one-file manual, else the page's Markdown; null
+without a local book), `fragment` is the URL fragment the viewer scrolls to (the section anchor on a rendered page;
+`p-<page>--<anchor>` or `p-<page>` in the one-file manual, where `<page>` is the page path without `.md` and with `/`
+as `-`; null for Markdown) and `open: true` opens it on the next frame. `unknown_panel`, `help_no_page`
 (an extension's panel), `bad_field` (no `component`). Mutating (it can open a viewer).
 
 ```json
@@ -478,6 +511,7 @@ its Markdown; null without a local book) and `open: true` opens it on the next f
 | `unknown_category` | `editor.prefs_reset { category }` names no preference category |
 | `bad_tab` | (`editor.prefs_panel`) `tab` is not `settings`, `keymap` or `project` |
 | `help_no_page`, `bad_field` | the panel has no book page (an extension's panel); `field` has no `component` |
+| `identity_reset_unconfirmed` | (`editor.project_settings_set`) `reset_keys` names `project.name` or `project.id` without `confirm_identity: true`; nothing was written |
 
 ## Project defaults and revert (ADR-8196)
 
@@ -501,16 +535,26 @@ Both `editor.project_settings_get` and `editor.project_settings_set` add `settin
 | `project.organization`, `project.startup_level` | Documented empty/unset value: `""` |
 | `content.base_url`, `platforms.<os>.render_profile` | Remove the optional override |
 | `platforms.android.{min_sdk, target_sdk, orientation, abis, permissions, cargo_package, keystore, keystore_password, key_alias, key_password, icon, adaptive_icon_foreground}`, `platforms.linux.formats` | Remove the key: `regia package` then uses its own default (ADR-10217 (4)) |
-| `project.name`, `project.id` | Identity: never reset (stores, saves and the content handshake name the project by them) |
-| Other manifest keys (an extension's table, a key nothing reads) | No known default; never reset automatically |
+| `project.name` | Identity: the project folder's name (what `regia new` writes) |
+| `project.id` | Identity: `com.regiaengine.<crate name of project.name>` (what `regia new` writes) |
+| `platforms.targets` | Every target (`["linux", "windows", "android", "macos"]`) |
+| `extensions.*` (the `[extensions]` table: `enabled`, `settings.<extension>.<key>`) | Remove the key: the extension loader or the extension applies its own default |
+| Other manifest keys (a top-level table no one documents, a key nothing reads) | No known default; never reset automatically |
 
-Each row also has `default_policy`: `value` (a concrete default), `unset` (Reset removes the key), `identity`
-(never reset) or `unknown` (no default is known). Whether a `[platforms.<os>]` table exists is the Platforms page's
-toggle (`set_platform_target`), not a setting with a default: no Reset adds or removes a platform. An extension's own
-keys stay `unknown` until extensions can declare defaults (ADR-10217 (4) records the design).
+Each row also has `default_policy`: `value` (a concrete default), `unset` (Reset removes the key), `identity` (a
+derived default; a reset must be confirmed) or `unknown` (no default is known). The identity keys name the project to
+stores, saves and connected players, so `reset_keys` naming `project.name` or `project.id` also needs
+`confirm_identity: true` (else `identity_reset_unconfirmed`, nothing written), a category reset skips them, and the
+Settings window's **Revert** on either row asks first (**Reset** / **Cancel**). Resetting both takes the id from the
+reset name.
+
+`platforms.targets` is a derived row, the modeled targets whose `[platforms.<os>]` table exists, in that order. Its
+reset adds the missing tables (an empty table takes the packager's defaults) and keeps every present one with its keys;
+removing a target stays the Platforms page's toggle (`set_platform_target`).
 
 `editor.project_settings_set` accepts `reset_keys: ["project.version"]` or
-`reset_category: "project"`, exclusively. Existing `save: false` validates and previews without
+`reset_category: "project"` (or `extensions.settings.<extension>`), exclusively, and `confirm_identity` with
+`reset_keys`. Existing `save: false` validates and previews without
 writing or recording undo. Explicit edits, if supplied too, apply after the reset. An unknown
 reset key or a malformed reset selector returns the existing `bad_settings` error without
 writing anything. All saved changes through this method now use the same single undo step.
@@ -518,20 +562,32 @@ writing anything. All saved changes through this method now use the same single 
 ```json
 {"method":"editor.project_settings_set","params":{"reset_keys":["project.version"]}}
 {"method":"editor.project_settings_set","params":{"reset_category":"platforms.android"}}
+{"method":"editor.project_settings_set","params":{"reset_keys":["project.id"],"confirm_identity":true}}
+{"method":"editor.project_settings_set","params":{"reset_keys":["platforms.targets","extensions.enabled"]}}
 ```
 
 ## Motion and density
 
 The editor follows the brand's interaction rules (BRAND-GUIDE section 9, ADR-8705; `regia_editor::brand_motion`).
-Two preferences steer them, set and read like any other: `appearance.reduced_motion` and `appearance.density`.
+Four preferences steer them, set and read like any other: `appearance.reduced_motion`, `appearance.density`,
+`appearance.tooltip_delay` and `appearance.overlay_blur`.
 
 - **Instant state changes.** Hover, press, selection, toggles, tabs and collapsing sections change in the frame
   of the input (egui's `animation_time` is 0).
 - **Only overlays fade**, 100 ms linear: windows, popups, menus and tooltips opened by the pointer (a press or
   release within 0.5 s before the overlay appears). An overlay opened from the keyboard, by an agent call or a
   program, or open at start-up appears at full opacity in its first frame; so does every overlay under
-  `appearance.reduced_motion`. A tooltip within 0.4 s of the previous one shows at once; the first waits 0.5 s.
-  Agents never need to wait for a fade: what they open is opaque at once.
+  `appearance.reduced_motion`. A tooltip within 0.4 s of the previous one shows at once; the first waits for
+  `appearance.tooltip_delay`: `short` 0.25 s, `normal` 0.5 s (default), `long` 1.5 s. `off` shows no hover tooltip
+  at all, enabled or disabled control, and no quick follow-up either. The change applies in the next frame, with
+  no restart.
+  Agents never need to wait for a fade: what they open is opaque at once. A menu or popup closed by a pointer
+  click fades out over 100 ms on a paint-only layer (ADR-12877); every other close is instant, and nothing fades
+  under `appearance.reduced_motion`. `editor.overlay_motion` reports the fades
+  ([Editor motion: overlay fades](editor-motion.md)).
+- **Optional backdrop blur.** With `appearance.overlay_blur` on, overlays in the main window get a translucent
+  fill over an 8-point blur of the editor behind them; the blur fades with the overlay and is off under
+  `appearance.reduced_motion` ([Editor motion: backdrop blur](editor-motion.md#backdrop-blur), ADR-12879).
 - **Waiting is quiet.** Pending work shows the braille spinner `⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏` (80 ms a frame) only after
   300 ms; before that its cell is reserved. Indeterminate progress is a 25 % block that steps across in four
   300 ms jumps. Under reduced motion the spinner is `…` and the block is parked. A pending action is locked
@@ -546,4 +602,135 @@ Two preferences steer them, set and read like any other: `appearance.reduced_mot
 {"method": "editor.prefs_get", "params": {"query": "appearance."}}
 ```
 
-An unknown density is refused with `bad_pref_value` and changes nothing.
+An unknown density is refused with `bad_pref_value` and changes nothing; so is an unknown tooltip delay (for example `"forever"`):
+
+```json
+{"method": "editor.prefs_set", "params": {"values": {"appearance.tooltip_delay": "forever"}}}
+```
+
+## Basic and advanced preferences
+
+ADR-13317. Code: `regia_editor::editor_prefs` (`PrefDef::tier`, `PrefTier`, `EditorPreferences::listed`),
+`prefs_panel`.
+
+Every preference is tagged `basic` or `advanced`. The Preferences tab lists the basic ones; the **Show advanced**
+checkbox at the top of the tab lists the advanced ones too, each with an "advanced" badge. A search lists every
+preference it matches whatever the checkbox says, so typing a key, a label or a word of the description always finds
+it; the search also matches the tier name (`advanced` lists every advanced preference). The checkbox is view state: it
+is not saved and is not on the undo stack.
+
+- `editor.prefs_get` adds `tier` (`"basic"` or `"advanced"`) to each preference row.
+- `editor.prefs_panel { advanced? }` sets the checkbox (`true` lists the advanced preferences); the result adds
+  `show_advanced` and `listed` (the keys the tab lists for the search and the checkbox). `bad_advanced` when it is not
+  a boolean.
+
+```json
+{"method": "editor.prefs_panel", "params": {"tab": "settings", "advanced": true}}
+```
+
+## Shortcuts by key position
+
+ADR-13317. Code: `regia_editor::editor_keymap` (`PHYSICAL_KEYS_PREF`, `press_key`, `recorded_chord`, `press_fires`,
+`take_key_press`, `consume_chord`), `command_palette` (the dispatcher and F2 capture), `prefs_panel` (Set… and Press a
+key…).
+
+| Key | Kind | Default | Does |
+|---|---|---|---|
+| `keymap.physical_keys` | bool (advanced) | false | shortcuts match the key's position instead of the character the keyboard layout prints on it |
+
+With `keymap.physical_keys` on, a key press stands for the key at the same position on a US layout: the windowing
+system reports that position from the key's scan code. Recording a shortcut (Set…, F2 in the palette, Press a key…)
+stores the position's key, and every keymap shortcut fires when the key at that position is pressed, so a binding made
+on an AZERTY keyboard (the key printed A, at the position of a US Q) is stored as `Q` and fires on the same key on a
+QWERTY keyboard. The keymap file keeps its shape. With the setting off (the default) shortcuts follow the characters
+the layout prints, as before. When the windowing system reports no position for a key, the printed key is used.
+
+The primary modifier follows the platform without a setting: a chord's `Ctrl` is Ctrl on Linux and Windows and Cmd on
+macOS, and the file spells it `Ctrl` on every platform, so a keymap made on one platform fires on the same keys on the
+other.
+
+Panel-local keys that are not keymap commands (a text field's own editing keys, a canvas's built-in keys) follow the
+characters the layout prints.
+
+`editor.keymap_match { press, position?, physical?, os? }` answers what a key press records and runs without a
+keyboard: `press` is the chord the layout produced (`"Ctrl+Shift+A"`), `position` the key at the same position on a US
+layout (`"Q"`), `physical` the setting to use (default: `keymap.physical_keys`) and `os` `"macos"` or `"other"`
+(`"linux"` and `"windows"` read as `"other"`; default: this machine), which decides whether the chord's `Ctrl` is held
+as Cmd or Ctrl. It returns `{ physical_keys, recorded, fires: [{ id, scope, user }] }`: the chord the shortcut editor
+would store, and every command the press runs in any scope. Read-only.
+
+```json
+{"method": "editor.keymap_match", "params": {"press": "Ctrl+Shift+A", "position": "Q", "physical": true, "os": "macos"}}
+```
+
+## Tab appearance
+
+ADR-13317. Code: `regia_editor::tab_appearance`, `shell` (the dock's tab viewer).
+
+| Key | Kind | Default | Does |
+|---|---|---|---|
+| `layout.tab_tint_by_kind` | bool | false | tint each dock tab by the kind of asset its panel edits: the tab's outline and a light fill take the kind's color from the theme's categorical palette (`data_kinds`); the text keeps its color |
+| `layout.tab_close_button` | choice `always`, `active`, `never` | `always` | which tabs show a close button: every tab, only the active tab of each group, or none |
+| `layout.tab_label` | choice `text`, `icon`, `both` | `text` | tab labels show the panel name, its icon, or the icon then the name; a panel without an icon shows its name |
+
+The three settings are basic and apply on the next frame, in the main window and in floated OS windows. They are
+preferences, so they are not on the undo stack.
+
+Kinds and their tint: `audio`, `animation`, `terrain`, `logic`, `interface`, `effects`, `material` and `data` each
+have a tint and an icon; `level` panels (viewport, outliner, details, world settings and the like) have an icon and
+keep the theme's tab colors, and `tool` panels (logs, profilers, settings and the like) keep the theme's colors and have no icon. With an
+icon-only label the panel name is the tab's hover text and its accessible name.
+
+`never` hides the close buttons on the tabs; the dock's close-all and window-close buttons stay, so a tab group or
+a floated window can still be closed. Under `active`, a middle click still closes an inactive tab.
+
+`editor.tab_appearance { panels? }` returns `{ tint_by_kind, close_buttons, label, tabs: [{ panel, kind, title, name,
+close_active, close_inactive, tint_slot }] }`: the settings, and per tab the label it shows (`title`), the panel's name,
+whether it shows a close button when it is the active tab and when it is not, and its tint slot in the theme's
+`data_kinds` palette (`null` when tinting is off or the panel has no tint). `panels` is a list of panel ids; without it every open tab is
+reported. Read-only. Change the settings with `editor.prefs_set`.
+
+```json
+{"method": "editor.prefs_set", "params": {"values": {"layout.tab_label": "both", "layout.tab_close_button": "active", "layout.tab_tint_by_kind": true}}}
+{"method": "editor.tab_appearance", "params": {"panels": ["material", "output_log"]}}
+```
+
+### Errors of tiers, key positions and tabs
+
+| Code | Meaning |
+|---|---|
+| `bad_advanced` | (`editor.prefs_panel`) `advanced` is not a boolean |
+| `bad_binding` | (`editor.keymap_match`) `press` is not a key chord |
+| `bad_key` | (`editor.keymap_match`) `position` is not a key name |
+| `bad_os` | (`editor.keymap_match`) `os` is not `macos`, `mac`, `other`, `linux` or `windows` |
+| `bad_panels` | (`editor.tab_appearance`) `panels` is not an array |
+| `unknown_panel` | (`editor.tab_appearance`) an entry of `panels` is not a panel id |
+
+Physical matching also applies to extension command shortcuts and held viewport bindings (camera flight, vertex
+snapping, pivot offset and lasso). Holds survive frames without key repeats, clear on release or focus loss, and
+stay local to the egui viewport. `editor.keymap_match` includes matching extension commands with global scope and
+their user-binding flag. Fixed safety shortcuts and panel-local text editing retain their existing behavior.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+editor.keymap_export {"path": "<path>"}
+editor.keymap_get
+editor.keymap_import {"mode": "merge"}
+editor.keymap_lookup {"chord": "<chord>"}
+editor.keymap_preset_apply {"name": "<name>"}
+editor.keymap_preset_list
+editor.keymap_preset_save {"name": "<name>"}
+editor.keymap_reset
+editor.layout_get
+editor.layout_reset
+editor.layout_save {"scope": "project"}
+editor.prefs_export {"path": "<path>"}
+editor.prefs_import {"mode": "merge"}
+editor.prefs_panel {"tab": "settings"}
+editor.prefs_reset
+editor.project_settings_get
+```

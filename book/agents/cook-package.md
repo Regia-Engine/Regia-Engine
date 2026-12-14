@@ -134,11 +134,16 @@ warnings are reported and do not by themselves stop those steps. `play.expect` a
 `play.wait_until` still check session state after the job; they do not open the lint file.
 See [Source lint policy](content-lint.md).
 
+A `regia package` success object also has `codecs` (ADR-11474): `media_codecs` (the build links the
+AV1, Opus and Vorbis decoders), `codec_features`, `default` (always `"off"`) and `opt_in` (always
+`"media-codecs"`). Read `report.codecs.media_codecs` from `agent.job_status` to confirm a package
+carries no codec it did not opt into. See [Video codecs](video-codecs.md#off-by-default-in-packages).
+
 ## Reasons
 
 | Reason | Code | When |
 |---|---|---|
-| `cook_bad_platform` | F0002 | `platform` is not `linux`, `windows` or `android` |
+| `cook_bad_platform` | F0002 | `platform` is not `linux`, `windows`, `android` or `macos` |
 | `cook_bad_quality` | F0002 | `quality` is not `fast` or `final` (`agent.cook`) |
 | `package_bad_profile` | F0002 | `profile` is outside the name alphabet (`agent.package`) |
 | `package_bad_container` | F0002 | `container` is not `steam-sniper` or `debian12` (`agent.package`) |

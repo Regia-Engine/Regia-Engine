@@ -149,6 +149,7 @@ fn reference_frame(seats: &[u16], delay: u64, tick: u64) -> LockstepFrame<Pad> {
         delay_from: 0,
         membership: Vec::new(),
         match_end: false,
+        control: Vec::new(),
     }
 }
 

@@ -11,7 +11,13 @@
             version: 2,
             file: "v2.ron",
             origin: "frozen copy of the fuzz-target registry fixture",
-            exercises: "the current version: what the loader writes today must stay readable",
+            exercises: "v2: orientations; loads through the 2 -> 3 step unchanged",
+        ),
+        (
+            version: 3,
+            file: "v3.ron",
+            origin: "frozen copy of the fuzz-target registry fixture",
+            exercises: "the current version: a scene tile (TileDef.scene) turned a quarter clockwise by its flip bits (ADR-12509)",
         ),
     ],
 )

@@ -603,12 +603,9 @@ impl Worker {
         self.enter(LaunchState::Installing, "install")?;
         let options = regia_framework::dev_launch::DevLaunch {
             start_level: self.profile.as_ref().and_then(|p| p.start_level.clone()),
-            args: self
-                .profile
-                .as_ref()
-                .map(|p| p.extra_arguments.clone())
-                .unwrap_or_default(),
+            args: self.app_arguments(),
             agent: self.transport.clone(),
+            remote_assets: None,
         };
         let value = if options.is_empty() {
             None
@@ -765,7 +762,14 @@ impl Worker {
                 )),
             }
         }
-        self.enter_running("console")
+        let mut inner = self.shared().lock();
+        if inner.stop {
+            return Err(Halt::Stopped);
+        }
+        Self::running(&mut inner, "console");
+        drop(inner);
+        self.shared().changed.notify_all();
+        Ok(())
     }
 
     /// Kills and reaps the child `token` (a failed `install-ios`).
@@ -1119,8 +1123,11 @@ mod review_tests {
                 group: None,
                 forward: None,
                 ios: IosState::default(),
+                remote_cache: None,
+                code_reload: super::super::CodeReloadStatus::default(),
             }),
             changed: Condvar::new(),
+            cache_teardown: Mutex::new(()),
             cancel: AtomicBool::new(false),
         });
         let worker = Worker {
@@ -1137,6 +1144,8 @@ mod review_tests {
             adb: None,
             agent_dir: None,
             transport: None,
+            connector: None,
+            overlay_args: Vec::new(),
         };
         assert!(worker.run_ios(false).is_err(), "the fake stops at packaging");
         let recorded = std::fs::read_to_string(dir.path().join("package-args")).expect("argv");

@@ -1209,43 +1209,8 @@ impl<W: Write> LsReplayWriter<W> {
     /// One agreed frame: its inputs as the bytes the game's codec gives.
     pub fn record_frame<I: NetCodec>(&mut self, frame: &LockstepFrame<I>) -> Result<(), LsReplayError> {
         let _span = tracing::trace_span!("regia_net::lsreplay_frame", tick = frame.tick).entered();
-        let inputs = frame
-            .inputs
-            .iter()
-            .map(|(seat, input)| {
-                // A held input (the missing-input policy's, ADR-8892 on landing) is recorded as the
-                // value the match stepped with, as the desync bundle does: the replay steps the same.
-                let input = match input {
-                    SeatInput::Present(value) | SeatInput::Held(value) => {
-                        Some(HexBytes(value.to_bytes().map_err(|e| {
-                            LsReplayError::Invalid(format!(
-                                "tick {} {seat}: the input does not encode: {e}",
-                                frame.tick
-                            ))
-                        })?))
-                    }
-                    SeatInput::Absent => None,
-                };
-                Ok(BundleInput { seat: seat.0, input })
-            })
-            .collect::<Result<Vec<_>, LsReplayError>>()?;
-        let membership = frame
-            .membership
-            .iter()
-            .map(|m| BundleMembership {
-                seat: m.seat.0,
-                joins: m.kind == MembershipKind::Join,
-            })
-            .collect();
-        self.capped(&LsRecord::Inputs(InputsRecord {
-            frame: BundleFrame {
-                tick: frame.tick,
-                inputs,
-                membership,
-            },
-            delay: frame.delay,
-            delay_from: frame.delay_from,
-        }))
+        let record = inputs_record(frame)?;
+        self.capped(&LsRecord::Inputs(record))
     }
 
     /// The state after stepping `tick`: a Full when `tick + 1` is a multiple of the Full interval
@@ -1316,6 +1281,69 @@ impl<W: Write> LsReplayWriter<W> {
     }
 }
 
+/// The Inputs record of one agreed frame, with the bytes the game's codec gives: what
+/// [`LsReplayWriter::record_frame`] writes and what a lockstep spectator is fed
+/// ([`crate::lockstep::net::send_spectators`], N-27).
+pub(crate) fn inputs_record<I: NetCodec>(frame: &LockstepFrame<I>) -> Result<InputsRecord, LsReplayError> {
+    let inputs = frame
+        .inputs
+        .iter()
+        .map(|(seat, input)| {
+            // A held input (the missing-input policy's, ADR-8892 on landing) is recorded as the
+            // value the match stepped with, as the desync bundle does: the replay steps the same.
+            let input = match input {
+                SeatInput::Present(value) | SeatInput::Held(value) => {
+                    Some(HexBytes(value.to_bytes().map_err(|e| {
+                        LsReplayError::Invalid(format!(
+                            "tick {} {seat}: the input does not encode: {e}",
+                            frame.tick
+                        ))
+                    })?))
+                }
+                SeatInput::Absent => None,
+            };
+            Ok(BundleInput { seat: seat.0, input })
+        })
+        .collect::<Result<Vec<_>, LsReplayError>>()?;
+    let membership = frame
+        .membership
+        .iter()
+        .map(|m| BundleMembership {
+            seat: m.seat.0,
+            joins: m.kind == MembershipKind::Join,
+        })
+        .collect();
+    Ok(InputsRecord {
+        frame: BundleFrame {
+            tick: frame.tick,
+            inputs,
+            membership,
+        },
+        delay: frame.delay,
+        delay_from: frame.delay_from,
+    })
+}
+
+/// One record in the file's own framing (`kind u8 | len u32 | payload`): the payload of the
+/// lockstep spectator feed (N-27, ADR-11576).
+pub(crate) fn encode_one_record(record: &LsRecord) -> Result<Vec<u8>, LsReplayError> {
+    encode_record(record)
+}
+
+/// Reads a run of records in the file's framing (`kind u8 | len u32 | payload`, back to back)
+/// under the file's caps, oldest first: the lockstep spectator feed's decoder
+/// ([`crate::lockstep::net::spectator_receive`], N-27, ADR-11576). A truncated or malformed
+/// record refuses the whole run.
+pub fn decode_records(bytes: &[u8]) -> Result<Vec<LsRecord>, LsReplayError> {
+    let mut records = Vec::new();
+    let mut pos = 0;
+    while let Some((kind, at, len)) = next_frame(bytes, pos)? {
+        records.push(decode_payload(kind, &bytes[at..at + len], at as u64)?);
+        pos = at + len;
+    }
+    Ok(records)
+}
+
 /// Reads a `.lsreplay` file whole, refusing one over [`MAX_LSREPLAY_BYTES`] before reading it
 /// (`replay_not_found` when it does not exist).
 pub fn read_file(path: &std::path::Path) -> Result<Vec<u8>, LsReplayError> {
@@ -1370,6 +1398,7 @@ pub fn sample_replay(
             delay_from: 0,
             membership: Vec::new(),
             match_end: false,
+            control: Vec::new(),
         };
         // The file gets the flipped input (a bit that went bad on disk); the match stepped the
         // true one.

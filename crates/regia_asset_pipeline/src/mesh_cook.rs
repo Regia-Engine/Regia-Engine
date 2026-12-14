@@ -26,8 +26,17 @@ pub struct MeshLodSettings {
 /// Reference: meshoptimizer library (MIT), https://github.com/zeux/meshoptimizer
 #[instrument(skip_all, fields(vertices = mesh.positions.len(), indices = mesh.indices.len()))]
 pub fn cook_mesh(mesh: CpuMesh) -> CpuMesh {
+    cook_mesh_with_remap(mesh).0
+}
+
+/// [`cook_mesh`], also returning the old-to-new vertex fetch remap table and unique vertex count
+/// (`None` when the mesh was kept unchanged), so sidecar per-vertex attributes such as authored
+/// `TEXCOORD_1` can be reordered alongside the cooked vertices ([`scatter_attribute`]).
+#[instrument(skip_all, fields(vertices = mesh.positions.len(), indices = mesh.indices.len()))]
+pub fn cook_mesh_with_remap(mesh: CpuMesh) -> (CpuMesh, Option<Vec<Option<u32>>>, usize) {
     if mesh.positions.is_empty() || mesh.indices.len() < 3 {
-        return mesh;
+        let len = mesh.positions.len();
+        return (mesh, None, len);
     }
 
     let vertex_count = mesh.positions.len();
@@ -65,10 +74,22 @@ pub fn cook_mesh(mesh: CpuMesh) -> CpuMesh {
     };
     if let Err(e) = cooked.validate() {
         tracing::warn!(target: "regia_asset_pipeline", "mesh cook validation failed, using input: {e}");
-        mesh
+        let len = mesh.positions.len();
+        (mesh, None, len)
     } else {
-        cooked
+        (cooked, Some(old_to_new), unique)
     }
+}
+
+/// Moves per-vertex values to their new slots from [`cook_mesh_with_remap`]; an empty input stays
+/// empty.
+#[must_use]
+pub fn scatter_attribute<T: Copy + Default>(
+    values: &[T],
+    old_to_new: &[Option<u32>],
+    unique: usize,
+) -> Vec<T> {
+    scatter(values, old_to_new, unique)
 }
 
 /// Vertex-fetch reorder: renumbers vertices in order of first use by `indices` (rewritten in
@@ -610,6 +631,60 @@ mod tests {
         assert_eq!(indices, vec![0, 1, 2, 2, 1, 3]);
         assert_eq!(&table[..4], &[None; 4]);
         assert_eq!(&table[4..], &[Some(3), Some(1), Some(2), Some(0)]);
+    }
+
+    /// A per-vertex sidecar attribute (authored `TEXCOORD_1`) moved through
+    /// [`scatter_attribute`] with the cook's remap stays on its own vertex: an orphan no triangle
+    /// uses is dropped, and every kept value is the source value of the vertex at the same
+    /// position after meshoptimizer reorders the vertices.
+    #[test]
+    fn a_scattered_sidecar_attribute_stays_on_its_cooked_vertex() {
+        let mut mesh = wavy_grid(4, 1.0);
+        // One orphan no triangle uses, at the front: its sidecar value must not survive.
+        mesh.positions.splice(0..0, [[9.0, 9.0, 9.0]]);
+        mesh.normals.splice(0..0, [[0.0, 1.0, 0.0]]);
+        mesh.uvs.splice(0..0, [[0.0, 0.0]]);
+        for index in &mut mesh.indices {
+            *index += 1;
+        }
+        let source = mesh.clone();
+        let n = source.positions.len();
+        // Values derived from the source vertex number, so a cooked value can be checked
+        // against its source.
+        let sidecar: Vec<[f32; 2]> = (0..n)
+            .map(|i| {
+                let f = i as f32;
+                [(f * 0.03125) % 1.0, 1.0 - ((f * 0.0625) % 1.0)]
+            })
+            .collect();
+        let (cooked, remap, unique) = cook_mesh_with_remap(mesh);
+        let remap = remap.expect("a mesh with triangles cooks");
+        assert_eq!(remap.len(), n, "the table keeps the full source length");
+        assert_eq!(unique, cooked.positions.len());
+        assert_eq!(unique, n - 1, "only the orphan is dropped");
+        assert_eq!(remap[0], None, "the orphan maps nowhere");
+        assert!(remap[1..].iter().all(Option::is_some));
+        let moved = scatter_attribute(&sidecar, &remap, unique);
+        assert_eq!(moved.len(), unique);
+        let by_position: std::collections::HashMap<[u32; 3], usize> = source
+            .positions
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (p.map(f32::to_bits), i))
+            .collect();
+        for (v, p) in cooked.positions.iter().enumerate() {
+            let s = by_position[&p.map(f32::to_bits)];
+            assert!(s >= 1, "no orphan survives");
+            assert_eq!(remap[s], Some(v as u32));
+            assert_eq!(moved[v], sidecar[s], "the sidecar value moves with its vertex");
+        }
+        // Nothing to move: an empty sidecar stays empty whatever the table says.
+        assert!(scatter_attribute::<[f32; 2]>(&[], &remap, unique).is_empty());
+        // Nothing to cook: no table, and the mesh comes back unchanged.
+        let (back, none, len) = cook_mesh_with_remap(CpuMesh::default());
+        assert!(none.is_none());
+        assert_eq!(len, 0);
+        assert_eq!(back, CpuMesh::default());
     }
 
     #[test]

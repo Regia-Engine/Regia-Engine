@@ -416,3 +416,13 @@ for the relief to act, the minimum is the bound over the footprint grown by 8 m,
 3. `render.stats`: `shadows.sun_casters_per_cascade` is lower than after
    `render.set_viscells { "shadow_views": false }`.
 4. Take `seeing.screenshot` with the switch on and off: the frames must be the same.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+render.set_viscells {"cull": true, "debug_draw": false}
+render.viscells {"geometry": false}
+```

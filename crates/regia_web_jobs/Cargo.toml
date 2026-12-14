@@ -1,0 +1,28 @@
+[package]
+name = "regia_web_jobs"
+description = "Browser games' worker-job seam (spec 141 § 4, ADR-11413): bounded data jobs with ordered completion, cancellation and the single/threaded variant choice; Web Workers on the threaded wasm artifact."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+serde = { workspace = true }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen = { workspace = true }
+js-sys = { workspace = true }
+web-sys = { workspace = true, features = ["Worker", "WorkerOptions", "WorkerType", "MessageEvent", "Event"] }
+
+[dev-dependencies]
+serde_json = { workspace = true }
+
+# The acceptance fixture (spec 141 § 4): one cdylib, built twice by `recipe` (single and threaded), with the
+# same deterministic game over the same decode jobs. Native builds compile it as an empty library.
+[[example]]
+name = "web_threads_fixture"
+crate-type = ["cdylib"]

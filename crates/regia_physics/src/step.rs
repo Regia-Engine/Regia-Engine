@@ -24,11 +24,8 @@
 //! Provenance: rapier3d public API (Apache-2.0), rapier.rs/docs — rigid-body/collider
 //! builders and setters, the step pipeline; the sync layout is Regia Engine's per the spec.
 
-use rapier3d::dynamics::{
-    IntegrationParameters, MassProperties, RigidBodyActivation, RigidBodyBuilder, RigidBodyType,
-};
+use rapier3d::dynamics::{MassProperties, RigidBodyActivation, RigidBodyType};
 use rapier3d::geometry::{InteractionGroups, SharedShape};
-use rapier3d::pipeline::ActiveEvents;
 use regia_app::FixedTime;
 use regia_core::math::{Affine3A, Quat, Vec3};
 use regia_ecs::prelude::*;
@@ -38,13 +35,17 @@ use regia_scene::level::LevelSettings;
 use regia_scene::{GlobalTransform, Transform};
 use tracing::{debug_span, instrument};
 
+use crate::backend::{BodyDesc, BodyOps, EventSource, ImpulseOutcome, ShapeOps, StepParams, WorldBackend};
 use crate::components::{
     BodyKind, Collider as ColliderComp, ColliderHandle, ColliderShape, DebrisTag, ExternalForce,
     ExternalImpulse, Joint, JointHandle, Mass, PhysicsPose, PreviousPhysicsPose, RigidBody as BodyComp,
     RigidBodyHandle, Teleport, Velocity,
 };
-use crate::convert::{from_rapier_pose, to_rapier_pose, to_rapier_rotation, to_rapier_vec3};
-use crate::events::{CollisionEnded, CollisionStarted, ContactForce, JointBroken, TriggerEnter, TriggerExit};
+use crate::convert::{from_rapier_vec3, to_rapier_pose, to_rapier_vec3};
+use crate::events::{
+    BodySlept, BodyWoke, CollisionEnded, CollisionStarted, ContactForce, JointBroken, PhysicsEvent,
+    TriggerEnter, TriggerExit,
+};
 use crate::hover::HoverController;
 use crate::layers::PhysicsLayers;
 use crate::vehicle::VehicleController;
@@ -286,7 +287,7 @@ pub(crate) fn local_pose(world: (Vec3, Quat), parent: Option<&GlobalTransform>) 
 /// `inv_mass` negative, so a separating contact accelerates the body into the contact, and a
 /// zero principal moment stores inverse inertia `0`, so a torque about that axis does not turn
 /// the body. The mass and each principal moment must be finite and strictly positive.
-fn explicit_mass_usable(mass: f32, center_of_mass: Vec3, principal_inertia: Vec3) -> bool {
+pub(crate) fn explicit_mass_usable(mass: f32, center_of_mass: Vec3, principal_inertia: Vec3) -> bool {
     mass.is_finite()
         && mass > 0.0
         && center_of_mass.is_finite()
@@ -294,151 +295,6 @@ fn explicit_mass_usable(mass: f32, center_of_mass: Vec3, principal_inertia: Vec3
         && principal_inertia.x > 0.0
         && principal_inertia.y > 0.0
         && principal_inertia.z > 0.0
-}
-
-/// Builds a rapier body from the ECS components (spec 15 §§ 1–2).
-///
-/// Non-finite `damping` or `gravity_scale`, and an explicit `Mass` that is not finite and
-/// strictly positive in its mass and principal moments, are substituted with the builder
-/// defaults (0, 1, no extra mass) rather than handed to rapier; the returned count is the
-/// number of substituted fields (counted once per field in
-/// [`PhysicsWorld::non_finite_inputs`] by the caller, ADR-1507).
-fn build_rapier_body(
-    body: &BodyComp,
-    mass: Option<&Mass>,
-    pose: (Vec3, Quat),
-) -> (rapier3d::dynamics::RigidBody, u32) {
-    let mut non_finite = 0u32;
-    let linear_damping = if body.linear_damping.is_finite() {
-        body.linear_damping
-    } else {
-        non_finite += 1;
-        0.0
-    };
-    let angular_damping = if body.angular_damping.is_finite() {
-        body.angular_damping
-    } else {
-        non_finite += 1;
-        0.0
-    };
-    let gravity_scale = if body.gravity_scale.is_finite() {
-        body.gravity_scale
-    } else {
-        non_finite += 1;
-        1.0
-    };
-    let body_type = match body.kind {
-        BodyKind::Dynamic => RigidBodyType::Dynamic,
-        BodyKind::Kinematic => RigidBodyType::KinematicPositionBased,
-        BodyKind::Static => RigidBodyType::Fixed,
-    };
-    // `pose`, not `translation` + `rotation(axis-angle)`: the axis-angle vector goes through
-    // `atan2` and rapier's `sin`/`cos`, whose last digit differs per platform libm, while the
-    // pose copies the quaternion bits (spec 15 § 5, cross-platform lockstep).
-    let mut builder = RigidBodyBuilder::new(body_type)
-        .pose(to_rapier_pose(pose.0, pose.1))
-        .linear_damping(linear_damping)
-        .angular_damping(angular_damping)
-        .gravity_scale(gravity_scale)
-        .locked_axes(body.locked_axes.to_rapier())
-        .dominance_group(body.dominance_group)
-        .can_sleep(body.can_sleep);
-    if body.ccd {
-        builder = builder.ccd_enabled(true);
-    }
-    if let Some(Mass::Explicit {
-        mass,
-        center_of_mass,
-        principal_inertia,
-    }) = mass
-    {
-        if explicit_mass_usable(*mass, *center_of_mass, *principal_inertia) {
-            // Rapier adds these on top of the collider-derived mass (see `Mass` docs).
-            builder = builder.additional_mass_properties(MassProperties::new(
-                to_rapier_vec3(*center_of_mass),
-                *mass,
-                to_rapier_vec3(*principal_inertia),
-            ));
-        } else {
-            non_finite += 1;
-        }
-    }
-    (builder.build(), non_finite)
-}
-
-/// A collider's material numbers as rapier may take them, and how many were substituted.
-///
-/// Density, friction and restitution must be finite and not negative (a NaN or infinite
-/// density gives the body NaN mass properties, a negative one a negative mass); the contact
-/// force threshold must not be NaN (infinity means "never"). An out-of-domain value becomes the
-/// `Collider` default (ADR-1507, audit-v035-numerics H2). Valid values pass unchanged.
-fn collider_material(collider: &ColliderComp) -> ([f32; 4], u32) {
-    let defaults = ColliderComp::default();
-    let mut substituted = 0u32;
-    let mut pick = |value: f32, default: f32, ok: bool| {
-        if ok {
-            value
-        } else {
-            substituted += 1;
-            default
-        }
-    };
-    let in_domain = |v: f32| v.is_finite() && v >= 0.0;
-    let material = [
-        pick(collider.friction, defaults.friction, in_domain(collider.friction)),
-        pick(
-            collider.restitution,
-            defaults.restitution,
-            in_domain(collider.restitution),
-        ),
-        pick(collider.density, defaults.density, in_domain(collider.density)),
-        pick(
-            collider.contact_force_threshold,
-            defaults.contact_force_threshold,
-            !collider.contact_force_threshold.is_nan(),
-        ),
-    ];
-    (material, substituted)
-}
-
-/// Builds a rapier collider builder from the ECS `Collider` component (spec 15 § 2).
-///
-/// `None` for an invalid shape. The second value counts the material numbers substituted with
-/// defaults (see `collider_material`), for [`PhysicsWorld::non_finite_inputs`].
-pub(crate) fn build_rapier_collider(
-    collider: &ColliderComp,
-    layers: &PhysicsLayers,
-) -> Option<(rapier3d::geometry::ColliderBuilder, u32)> {
-    let shared = shape_to_shared_shape(&collider.shape)?;
-    let ([friction, restitution, density, contact_force_threshold], substituted) =
-        collider_material(collider);
-    let offset = to_rapier_pose(
-        collider.offset.translation,
-        collider.offset.rotation * shape_axis_rotation(&collider.shape),
-    );
-    let mut events = ActiveEvents::empty();
-    if collider.active_events.collision {
-        events |= ActiveEvents::COLLISION_EVENTS;
-    }
-    if collider.active_events.contact_force {
-        events |= ActiveEvents::CONTACT_FORCE_EVENTS;
-    }
-    let groups = layers.interaction_groups(&collider.layer);
-    Some((
-        rapier3d::geometry::ColliderBuilder::new(shared)
-            .position(offset)
-            .sensor(collider.sensor)
-            .friction(friction)
-            .restitution(restitution)
-            .density(density)
-            .friction_combine_rule(collider.friction_combine.to_rapier())
-            .restitution_combine_rule(collider.restitution_combine.to_rapier())
-            .collision_groups(groups)
-            .solver_groups(groups)
-            .active_events(events)
-            .contact_force_event_threshold(contact_force_threshold),
-        substituted,
-    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -519,12 +375,7 @@ pub fn sync_added_bodies(
     // substituted with defaults); added to the world's counter once the field borrows end.
     let mut non_finite = 0u64;
     {
-        let PhysicsWorld {
-            bodies,
-            body_entities,
-            body_handles,
-            ..
-        } = &mut *physics;
+        let physics = &mut *physics;
 
         // Insert in spawn order, not query (archetype) order: rapier hands out body handles in
         // insertion order and solves in handle order, so an archetype order that differs between
@@ -545,14 +396,9 @@ pub fn sync_added_bodies(
             // spawn seam must too (`spawn_pose`).
             let (pose, dropped) = spawn_pose(pose);
             non_finite += u64::from(dropped);
-            let (rb, substituted) = build_rapier_body(body, mass, pose);
+            let (id, substituted) = physics.insert_body(entity, BodyDesc::Full { body, mass }, pose);
             non_finite += u64::from(substituted);
-            let handle = bodies.insert(rb);
-            body_entities.insert(handle, entity);
-            body_handles.insert(entity, handle);
-            commands
-                .entity(entity)
-                .insert(RigidBodyHandle::from_rapier(handle));
+            commands.entity(entity).insert(id);
         }
 
         // Legacy M14 debris path: `BodyKind` + `Transform`.
@@ -567,22 +413,8 @@ pub fn sync_added_bodies(
             // (ADR-1507, M9).
             let (pose, dropped) = spawn_pose(pose);
             non_finite += u64::from(dropped);
-            let body_type = match kind {
-                BodyKind::Dynamic => RigidBodyType::Dynamic,
-                BodyKind::Kinematic => RigidBodyType::KinematicPositionBased,
-                BodyKind::Static => RigidBodyType::Fixed,
-            };
-            let rb = RigidBodyBuilder::new(body_type)
-                .pose(to_rapier_pose(pose.0, pose.1))
-                .can_sleep(true)
-                .sleeping(false)
-                .build();
-            let handle = bodies.insert(rb);
-            body_entities.insert(handle, entity);
-            body_handles.insert(entity, handle);
-            commands
-                .entity(entity)
-                .insert(RigidBodyHandle::from_rapier(handle));
+            let (id, _) = physics.insert_body(entity, BodyDesc::Legacy(*kind), pose);
+            commands.entity(entity).insert(id);
         }
     }
     physics.non_finite_inputs += non_finite;
@@ -633,8 +465,8 @@ pub fn sync_added_colliders(
     for (entity, collider, own_handle) in new_colliders {
         // Resolve the body: the entity's own handle, else the nearest ancestor's.
         let body_handle = match own_handle {
-            Some(handle) => Some(handle.to_handle()),
-            None => find_ancestor_body(entity, &handles, &child_of).map(|h| h.to_handle()),
+            Some(handle) => Some(*handle),
+            None => find_ancestor_body(entity, &handles, &child_of),
         };
         let Some(body_handle) = body_handle else {
             tracing::debug!(
@@ -660,7 +492,8 @@ pub fn sync_added_colliders(
 
         let mut composed = collider.clone();
         composed.offset = offset;
-        let Some((builder, substituted)) = build_rapier_collider(&composed, &layers) else {
+        let Some((id, substituted)) = physics.insert_collider_for(entity, body_handle, &composed, &layers)
+        else {
             tracing::warn!(
                 target: "regia_physics",
                 "invalid collider shape on {entity:?}; skipped"
@@ -668,24 +501,17 @@ pub fn sync_added_colliders(
             continue;
         };
         non_finite += u64::from(substituted);
-        insert_collider(&mut physics, entity, body_handle, builder.build(), &mut commands);
+        commands.entity(entity).insert(id);
     }
 
     // Legacy M14 path: `ColliderShape` directly on a body entity, default material.
     let mut legacy_colliders: Vec<_> = legacy_colliders.iter().collect();
     legacy_colliders.sort_by_cached_key(|row| spawn_key(legacy_order.as_deref(), row.0));
     for (entity, shape, body_handle) in legacy_colliders {
-        let Some(shared) = shape_to_shared_shape(shape) else {
+        let Some(id) = physics.insert_shape_collider(entity, *body_handle, shape) else {
             continue;
         };
-        let builder = rapier3d::geometry::ColliderBuilder::new(shared);
-        insert_collider(
-            &mut physics,
-            entity,
-            body_handle.to_handle(),
-            builder.build(),
-            &mut commands,
-        );
+        commands.entity(entity).insert(id);
     }
     physics.non_finite_inputs += non_finite;
 }
@@ -727,12 +553,8 @@ fn composed_collider_offset(
 
 /// Whether `shape` is a triangle mesh and `body` is a dynamic body: spec 15 § 2 allows
 /// triangle meshes on static and kinematic bodies only.
-fn is_dynamic_trimesh(
-    physics: &PhysicsWorld,
-    body: rapier3d::dynamics::RigidBodyHandle,
-    shape: &ColliderShape,
-) -> bool {
-    matches!(shape, ColliderShape::TriMesh { .. }) && physics.bodies.get(body).is_some_and(|b| b.is_dynamic())
+fn is_dynamic_trimesh(physics: &PhysicsWorld, body: RigidBodyHandle, shape: &ColliderShape) -> bool {
+    matches!(shape, ColliderShape::TriMesh { .. }) && physics.body_is_dynamic(body)
 }
 
 /// Walks the `ChildOf` chain from `entity` (exclusive) up to the nearest ancestor with a
@@ -755,26 +577,6 @@ fn find_ancestor_body(
         current = child_of.get(ancestor).ok().map(|p| p.parent());
     }
     None
-}
-
-/// Inserts a built collider against `body`, records the entity maps and handle component.
-fn insert_collider(
-    physics: &mut PhysicsWorld,
-    entity: Entity,
-    body: rapier3d::dynamics::RigidBodyHandle,
-    collider: rapier3d::geometry::Collider,
-    commands: &mut Commands,
-) {
-    let handle = {
-        let PhysicsWorld {
-            bodies, colliders, ..
-        } = physics;
-        colliders.insert_with_parent(collider, body, bodies)
-    };
-    physics.register_collider(handle, entity);
-    commands
-        .entity(entity)
-        .insert(ColliderHandle::from_rapier(handle));
 }
 
 /// Re-applies the interaction groups of every existing rapier collider when the
@@ -801,6 +603,7 @@ pub fn sync_layer_table_changes(
     // Compute every new group first, in handle order, so the write sequence below is
     // deterministic run to run.
     let mut updates: Vec<(rapier3d::geometry::ColliderHandle, InteractionGroups)> = Vec::new();
+    let mut categories: Vec<(rapier3d::geometry::ColliderHandle, u32)> = Vec::new();
     for (handle, collider) in physics.colliders.iter() {
         let Some(&entity) = physics.collider_entities.get(&handle) else {
             continue;
@@ -811,9 +614,18 @@ pub fn sync_layer_table_changes(
             continue;
         };
         let groups = layers.interaction_groups(&comp.layer);
+        if physics.query_only.contains_key(&handle) {
+            // A query-only collider keeps empty groups; only its query category follows the
+            // layer table.
+            categories.push((handle, groups.memberships.bits()));
+            continue;
+        }
         if collider.collision_groups() != groups || collider.solver_groups() != groups {
             updates.push((handle, groups));
         }
+    }
+    for (handle, category) in categories {
+        physics.query_only.insert(handle, category);
     }
 
     for (handle, groups) in updates {
@@ -864,10 +676,10 @@ pub fn sync_collider_changes(
         if added.contains(entity) {
             continue;
         }
-        let handle = handle.to_handle();
+        let handle = *handle;
         // The parent body must be read before the removal detaches the collider.
-        let body = physics.colliders.get(handle).and_then(|c| c.parent());
-        physics.remove_collider(handle);
+        let body = physics.collider_parent(handle);
+        physics.remove_collider_id(handle);
         let Some(body) = body else {
             tracing::warn!(
                 target: "regia_physics",
@@ -889,7 +701,7 @@ pub fn sync_collider_changes(
             composed_collider_offset(entity, collider, &handles, &child_of, &transforms);
         non_finite += skipped_non_finite as u64;
         composed.offset = offset;
-        let Some((builder, substituted)) = build_rapier_collider(&composed, &layers) else {
+        let Some((id, substituted)) = physics.insert_collider_for(entity, body, &composed, &layers) else {
             tracing::warn!(
                 target: "regia_physics",
                 "invalid collider shape on {entity:?}; collider removed"
@@ -898,7 +710,7 @@ pub fn sync_collider_changes(
             continue;
         };
         non_finite += u64::from(substituted);
-        insert_collider(&mut physics, entity, body, builder.build(), &mut commands);
+        commands.entity(entity).insert(id);
     }
     physics.non_finite_inputs += non_finite;
 }
@@ -1326,10 +1138,7 @@ pub fn sync_kinematic_poses(
             physics.non_finite_inputs += 1;
             continue;
         };
-        if let Some(rb) = physics.bodies.get_mut(handle.to_handle()) {
-            rb.set_next_kinematic_translation(to_rapier_vec3(pose.0));
-            rb.set_next_kinematic_rotation(to_rapier_rotation(rotation));
-        }
+        physics.set_next_kinematic_pose(*handle, pose.0, rotation);
     }
 }
 
@@ -1373,10 +1182,7 @@ pub fn sync_velocity_and_forces(
             physics.non_finite_inputs += 1;
             continue;
         }
-        if let Some(rb) = physics.bodies.get_mut(handle.to_handle()) {
-            rb.set_linvel(to_rapier_vec3(velocity.linear), true);
-            rb.set_angvel(to_rapier_vec3(velocity.angular), true);
-        }
+        physics.set_body_velocity(*handle, velocity.linear, velocity.angular);
     }
 
     for (handle, force) in &forces {
@@ -1385,12 +1191,7 @@ pub fn sync_velocity_and_forces(
             physics.non_finite_inputs += 1;
             continue;
         }
-        if let Some(rb) = physics.bodies.get_mut(handle.to_handle()) {
-            rb.reset_forces(true);
-            rb.reset_torques(true);
-            rb.add_force(to_rapier_vec3(force.force), true);
-            rb.add_torque(to_rapier_vec3(force.torque), true);
-        }
+        physics.set_body_force(*handle, force.force, force.torque);
     }
 
     for (entity, handle, impulse) in &impulses {
@@ -1405,18 +1206,18 @@ pub fn sync_velocity_and_forces(
             commands.entity(entity).remove::<ExternalImpulse>();
             continue;
         }
-        let Some(rb) = physics.bodies.get_mut(handle.to_handle()) else {
-            continue;
-        };
-        if !rb.is_dynamic() {
-            // Rapier ignores impulses on non-dynamic bodies: keep the component so the
-            // hit lands once the body becomes dynamic.
-            tracing::debug!(target: "regia_physics", "impulse on non-dynamic body {entity:?} deferred");
-            continue;
+        match physics.apply_body_impulse(*handle, impulse.impulse, impulse.torque_impulse) {
+            ImpulseOutcome::NoBody => continue,
+            ImpulseOutcome::NotDynamic => {
+                // The solver ignores impulses on non-dynamic bodies: keep the component so the
+                // hit lands once the body becomes dynamic.
+                tracing::debug!(target: "regia_physics", "impulse on non-dynamic body {entity:?} deferred");
+                continue;
+            }
+            ImpulseOutcome::Applied => {
+                commands.entity(entity).remove::<ExternalImpulse>();
+            }
         }
-        rb.apply_impulse(to_rapier_vec3(impulse.impulse), true);
-        rb.apply_torque_impulse(to_rapier_vec3(impulse.torque_impulse), true);
-        commands.entity(entity).remove::<ExternalImpulse>();
     }
 }
 
@@ -1481,81 +1282,39 @@ pub fn step_physics(
     if gravity.0 != gravity_vec {
         // Rapier does not wake sleeping bodies when gravity changes (a level switch, a
         // scripted flip): without this, resting bodies hang in place under the new gravity.
-        let sleepers: Vec<_> = physics
-            .bodies
-            .iter()
-            .filter(|(_, rb)| rb.is_dynamic() && rb.is_sleeping())
-            .map(|(handle, _)| handle)
-            .collect();
-        for handle in sleepers {
-            if let Some(rb) = physics.bodies.get_mut(handle) {
-                rb.wake_up(true);
-            }
-        }
+        physics.wake_sleeping_dynamic_bodies();
     }
     gravity.0 = gravity_vec;
 
-    let integration = IntegrationParameters {
+    let params = StepParams {
         dt: fixed.step().as_secs_f32(),
-        num_solver_iterations: settings
+        solver_iterations: settings
             .solver_iterations
             .clamp(1, crate::world::MAX_SOLVER_ITERATIONS),
-        max_ccd_substeps: settings.ccd_substeps.clamp(1, crate::world::MAX_CCD_SUBSTEPS),
-        ..Default::default()
+        ccd_substeps: settings.ccd_substeps.clamp(1, crate::world::MAX_CCD_SUBSTEPS),
     };
 
     // Swept CCD hook (ADR-2423), part 1: pre-step poses of opt-in `SweptCcd` bodies (none: no work).
     let ccd_starts = crate::ccd_step::capture_starts(&physics, &swept);
 
     {
-        let PhysicsWorld {
-            pipeline,
-            islands,
-            broad_phase,
-            narrow_phase,
-            bodies,
-            colliders,
-            impulse_joints,
-            multibody_joints,
-            soft_bodies,
-            ccd_solver,
-            event_buffer,
-            removed_awaiting_step,
-            removed_stepped,
-            step_count,
-            fixed_elapsed,
-            last_step_secs,
-            ..
-        } = &mut *physics;
+        let world = &mut *physics;
         // Colliders removed since the last step get their `Stopped` pairs in this step; the
         // flush needs their entities until then.
-        removed_stepped.extend(removed_awaiting_step.drain());
-        let handler = crate::events::StepEventHandler { buffer: event_buffer };
-        let started = std::time::Instant::now();
-        pipeline.step(
-            gravity_vec,
-            &integration,
-            islands,
-            broad_phase,
-            narrow_phase,
-            bodies,
-            colliders,
-            impulse_joints,
-            multibody_joints,
-            soft_bodies,
-            ccd_solver,
-            &(),
-            &handler,
-        );
-        *last_step_secs = started.elapsed().as_secs_f64();
-        *step_count += 1;
-        *fixed_elapsed = fixed_elapsed.saturating_add(fixed.step());
+        world.removed_stepped.extend(world.removed_awaiting_step.drain());
     }
+    physics.wake_start_asleep();
+    let outcome = physics.step_world(from_rapier_vec3(gravity_vec), params);
+    physics.last_step_secs = outcome.elapsed_secs;
+    physics.step_count += 1;
+    physics.settle_start_asleep();
+    physics.push_sleep_transitions();
+    physics.fixed_elapsed = physics.fixed_elapsed.saturating_add(fixed.step());
 
     // Swept CCD hook (ADR-2423), part 2: clamp opt-in bodies at their first impact before write-back.
     if !ccd_starts.is_empty() {
-        let prediction = integration.prediction_distance();
-        let outcomes = crate::ccd_step::resolve(&mut physics, &ccd_starts, integration.dt, prediction);
+        let outcomes =
+            crate::ccd_step::resolve(&mut physics, &ccd_starts, params.dt, outcome.prediction_distance);
         crate::ccd_step::record_outcomes(outcomes, &mut swept);
     }
 
@@ -1567,15 +1326,13 @@ pub fn step_physics(
     for (entity, handle, mut transform, mut velocity, mut pose, mut previous_pose, parent, debris_tag) in
         &mut bodies
     {
-        let rapier_handle = handle.to_handle();
         // Snapshot everything needed in one lookup, before any mutable access.
-        let Some(rb) = physics.bodies.get(rapier_handle) else {
+        let Some(state) = physics.body_state(*handle) else {
             continue;
         };
-        let (is_dynamic, is_kinematic) = (rb.is_dynamic(), rb.is_kinematic());
-        let (world_t, world_r) = from_rapier_pose(rb.position());
-        let linvel = crate::convert::from_rapier_vec3(rb.linvel());
-        let angvel = crate::convert::from_rapier_vec3(rb.angvel());
+        let (is_dynamic, is_kinematic) = (state.is_dynamic, state.is_kinematic);
+        let (world_t, world_r) = (state.translation, state.rotation);
+        let (linvel, angvel) = (state.linear, state.angular);
         let pose_finite = world_t.is_finite() && world_r.is_finite();
         let velocity_finite = linvel.is_finite() && angvel.is_finite();
         if !pose_finite || !velocity_finite {
@@ -1655,7 +1412,7 @@ pub fn step_physics(
             };
             if crate::sync::debris_expired(current_time, spawn_time, tag.lifetime_secs) {
                 budget.remove(entity);
-                to_despawn.push((entity, rapier_handle));
+                to_despawn.push((entity, *handle));
             }
         }
     }
@@ -1663,9 +1420,9 @@ pub fn step_physics(
     // Rapier reuses freed handles in removal order, so this order must not follow the query's,
     // nor entity ids (thread timing under parallel `Commands::spawn`): handle order is the order
     // the bodies were inserted in, which follows spawn order (ADR-1347, ADR-2396).
-    to_despawn.sort_by_key(|row| row.1.into_raw_parts());
+    to_despawn.sort_by_key(|row| row.1.to_handle().into_raw_parts());
     for (entity, handle) in to_despawn {
-        physics.remove_body(handle);
+        physics.remove_body_id(handle);
         commands.entity(entity).despawn();
     }
 }
@@ -1673,6 +1430,14 @@ pub fn step_physics(
 // ---------------------------------------------------------------------------
 // rapier → ECS: event flush
 // ---------------------------------------------------------------------------
+
+/// The sleep and wake message queues [`flush_physics_events`] writes.
+#[derive(regia_ecs::ecs::system::SystemParam)]
+pub struct SleepMessages<'w> {
+    slept: ResMut<'w, Messages<BodySlept>>,
+    woke: ResMut<'w, Messages<BodyWoke>>,
+    log: ResMut<'w, crate::events::SleepEventLog>,
+}
 
 /// Drains the step's buffered events into ECS messages (specs/15 § 3).
 ///
@@ -1684,59 +1449,147 @@ pub fn step_physics(
 /// despawned) still reports `CollisionEnded`/`TriggerExit` for the entity that owned it,
 /// so "touching" bookkeeping in gameplay never leaks; that entity may already be
 /// despawned.
+///
+/// Each message carries `step` (the step just run) and `seq` (its index in this flush, in
+/// drain order) and is also written to [`PhysicsEvent`], so the ordered channel and the typed
+/// channels agree.
+#[allow(clippy::too_many_arguments)]
 #[instrument(skip_all, target = "regia_physics")]
 pub fn flush_physics_events(
     mut physics: ResMut<PhysicsWorld>,
+    fixed: Res<FixedTime>,
+    mut ordered: ResMut<Messages<PhysicsEvent>>,
     mut started: ResMut<Messages<CollisionStarted>>,
     mut ended: ResMut<Messages<CollisionEnded>>,
     mut trigger_enter: ResMut<Messages<TriggerEnter>>,
     mut trigger_exit: ResMut<Messages<TriggerExit>>,
     mut contact_force: ResMut<Messages<ContactForce>>,
     mut joint_broken: ResMut<Messages<JointBroken>>,
+    mut sleep: SleepMessages,
 ) {
     let _span = debug_span!("flush_physics_events").entered();
 
-    for event in physics.event_buffer.drain() {
-        match event {
-            crate::events::RawEvent::Pair { started: began, a, b } => {
+    let step = physics.step_count;
+    let dt = fixed.step().as_secs_f32();
+    let mut seq: u32 = 0;
+    let mut next_seq = || {
+        let current = seq;
+        seq = seq.saturating_add(1);
+        current
+    };
+    for event in physics.drain_step_events() {
+        let (message, impulse) = match event {
+            crate::events::RawEvent::Pair {
+                started: began,
+                a,
+                b,
+                closing_speed,
+            } => {
                 let (Some((entity_a, sensor_a)), Some((entity_b, sensor_b))) =
-                    (physics.event_participant(a), physics.event_participant(b))
+                    (physics.pair_participant(a), physics.pair_participant(b))
                 else {
                     continue;
                 };
-                if sensor_a || sensor_b {
+                let seq = next_seq();
+                let message = if sensor_a || sensor_b {
                     let (trigger, other) = if sensor_a {
                         (entity_a, entity_b)
                     } else {
                         (entity_b, entity_a)
                     };
                     if began {
-                        trigger_enter.write(TriggerEnter { trigger, other });
+                        PhysicsEvent::TriggerEnter(TriggerEnter {
+                            trigger,
+                            other,
+                            step,
+                            seq,
+                        })
                     } else {
-                        trigger_exit.write(TriggerExit { trigger, other });
+                        PhysicsEvent::TriggerExit(TriggerExit {
+                            trigger,
+                            other,
+                            step,
+                            seq,
+                        })
                     }
                 } else if began {
-                    started.write(CollisionStarted { entity_a, entity_b });
+                    PhysicsEvent::CollisionStarted(CollisionStarted {
+                        entity_a,
+                        entity_b,
+                        step,
+                        seq,
+                        closing_speed,
+                    })
                 } else {
-                    ended.write(CollisionEnded { entity_a, entity_b });
-                }
+                    PhysicsEvent::CollisionEnded(CollisionEnded {
+                        entity_a,
+                        entity_b,
+                        step,
+                        seq,
+                    })
+                };
+                (message, None)
             }
             crate::events::RawEvent::Force { a, b, magnitude } => {
                 let (Some(entity_a), Some(entity_b)) =
-                    (physics.entity_of_collider(a), physics.entity_of_collider(b))
+                    (physics.collider_entity(a), physics.collider_entity(b))
                 else {
                     continue;
                 };
-                contact_force.write(ContactForce {
+                let message = PhysicsEvent::ContactForce(ContactForce {
                     entity_a,
                     entity_b,
                     total_force: magnitude,
+                    step,
+                    seq: next_seq(),
                 });
+                (message, Some(magnitude * dt))
             }
             crate::events::RawEvent::BrokenJoint { entity, connected } => {
-                joint_broken.write(JointBroken { entity, connected });
+                let message = PhysicsEvent::JointBroken(JointBroken {
+                    entity,
+                    connected,
+                    step,
+                    seq: next_seq(),
+                });
+                (message, None)
+            }
+            crate::events::RawEvent::Sleep { entity, step, slept } => {
+                sleep
+                    .log
+                    .push(crate::events::SleepLogEntry { entity, step, slept });
+                if slept {
+                    sleep.slept.write(BodySlept { entity, step });
+                } else {
+                    sleep.woke.write(BodyWoke { entity, step });
+                }
+                // Sleep transitions have their own channels and log, outside the ordered
+                // contact, trigger, force and joint-break stream.
+                continue;
+            }
+        };
+        match message {
+            PhysicsEvent::CollisionStarted(m) => {
+                started.write(m);
+            }
+            PhysicsEvent::CollisionEnded(m) => {
+                ended.write(m);
+            }
+            PhysicsEvent::TriggerEnter(m) => {
+                trigger_enter.write(m);
+            }
+            PhysicsEvent::TriggerExit(m) => {
+                trigger_exit.write(m);
+            }
+            PhysicsEvent::ContactForce(m) => {
+                contact_force.write(m);
+            }
+            PhysicsEvent::JointBroken(m) => {
+                joint_broken.write(m);
             }
         }
+        ordered.write(message);
+        physics.event_log.push(message, impulse);
     }
     // Removed colliders' pairs were reported by the step that just ran.
     physics.removed_stepped.clear();
@@ -1938,6 +1791,7 @@ mod debris_sleep_tests {
 #[cfg(test)]
 mod non_finite_tests_rest {
     use super::*;
+    use crate::backend::rapier::build_rapier_body;
     use rapier3d::dynamics::RigidBodyAdditionalMassProps;
 
     #[test]

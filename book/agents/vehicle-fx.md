@@ -87,3 +87,13 @@ Reported in `error.data.reason`:
 4. Hold a slide: `stamps.live` stops at `stamps.cap` and `retired_by_cap` counts up.
 
 Surface effects with a screenshot need a GPU; the counts above do not.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+vfx.vehicle_fx
+vfx.vehicle_fx_set {"default_surface": "gravel", "max_stamps": 64, "spacing": 0.5}
+```

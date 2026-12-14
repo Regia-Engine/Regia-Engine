@@ -25,6 +25,16 @@ pub struct FieldTooltip {
 /// Longest default value shown before it is cut with an ellipsis.
 pub const MAX_DEFAULT_CHARS: usize = 80;
 
+/// The documentation a field exposes: `@Tooltip` when one is set, otherwise the first paragraph
+/// of the field's doc comment. Empty text is no documentation.
+#[must_use]
+pub(super) fn property_doc(tooltip: Option<&str>, doc: Option<&str>) -> Option<String> {
+    match tooltip.map(str::trim).filter(|text| !text.is_empty()) {
+        Some(text) => Some(text.to_owned()),
+        None => doc.and_then(first_paragraph),
+    }
+}
+
 /// The first paragraph of a doc comment, trimmed (`None` for an empty one).
 #[must_use]
 pub fn first_paragraph(doc: &str) -> Option<String> {

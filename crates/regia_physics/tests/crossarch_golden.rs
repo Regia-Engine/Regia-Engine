@@ -16,7 +16,8 @@
 //! Each runs 1200 steps at 60 Hz. The goldens are per build configuration: `goldens/crossarch/`
 //! for builds WITH `physics-cross-platform-determinism` (rapier's `enhanced-determinism`) and
 //! `goldens/crossarch_default/` for builds without it, so the default `cargo test` checks the
-//! same-platform pin and the feature build checks the cross-platform one. A runner that ships the
+//! same-platform pin and the feature build checks the cross-platform one (the default build's
+//! scenarios opt out of ADR-8231's reference-agreement rule, ADR-12245). A runner that ships the
 //! goldens next to a cross-built binary sets `REGIA_DET_GOLDEN_DIR` to the directory that holds
 //! both subdirectories.
 //!
@@ -58,6 +59,11 @@ const FEATURE_ON: bool = cfg!(feature = "physics-cross-platform-determinism");
 const FEATURE_DIR: &str = "crossarch";
 /// Golden subdirectory of builds without it.
 const DEFAULT_DIR: &str = "crossarch_default";
+/// Whether this build's goldens are same-platform pins (ADR-12245): without the feature rapier is
+/// not bit-identical across architectures (ADR-8511 measures aarch64 apart from x86-64 from step
+/// 0-22), so each target is checked against its own recorded hash only. With the feature the
+/// goldens are the cross-platform pin and every target must also equal the reference.
+const PER_TARGET_PIN: bool = !FEATURE_ON;
 
 /// Prefix of the feature comparison line `the_feature_changes_the_digest_or_not` prints.
 const FEATURE_PREFIX: &str = "regia-rapier-feature ";
@@ -234,6 +240,9 @@ impl DetScenario for Stack50 {
     fn name(&self) -> &str {
         "rapier_stack_50"
     }
+    fn planted(&self) -> bool {
+        PER_TARGET_PIN
+    }
     fn default_run(&self) -> DetRun {
         DetRun::new(0x5eed_0050, STEPS, TickRate::DEFAULT)
     }
@@ -289,6 +298,9 @@ impl RampSlide {
 impl DetScenario for RampSlide {
     fn name(&self) -> &str {
         "rapier_ramp_slide"
+    }
+    fn planted(&self) -> bool {
+        PER_TARGET_PIN
     }
     fn default_run(&self) -> DetRun {
         DetRun::new(0x5eed_0a11, STEPS, TickRate::DEFAULT)
@@ -368,6 +380,9 @@ impl ChainJoints {
 impl DetScenario for ChainJoints {
     fn name(&self) -> &str {
         "rapier_chain_joints"
+    }
+    fn planted(&self) -> bool {
+        PER_TARGET_PIN
     }
     fn default_run(&self) -> DetRun {
         DetRun::new(0x5eed_c4a1, STEPS, TickRate::DEFAULT)
@@ -476,6 +491,9 @@ impl KccCourse {
 impl DetScenario for KccCourse {
     fn name(&self) -> &str {
         "rapier_kcc_course"
+    }
+    fn planted(&self) -> bool {
+        PER_TARGET_PIN
     }
     fn default_run(&self) -> DetRun {
         DetRun::new(0x5eed_0ecc, STEPS, TickRate::DEFAULT)
@@ -597,6 +615,9 @@ impl RayCar {
 impl DetScenario for RayCar {
     fn name(&self) -> &str {
         "rapier_ray_car"
+    }
+    fn planted(&self) -> bool {
+        PER_TARGET_PIN
     }
     fn default_run(&self) -> DetRun {
         DetRun::new(0x5eed_0ca2, STEPS, TickRate::DEFAULT)

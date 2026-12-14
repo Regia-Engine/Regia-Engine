@@ -138,7 +138,10 @@ pub fn verify(root: &Path) -> Result<(), Box<dyn std::error::Error>> {
         .0;
     let variant_file =
         regia_scene::prefab_variant::PrefabVariantFile::from_ron_str(&read(root, "props/tall.variant.ron")?)?;
-    assert_eq!(variant_file.format_version, 1);
+    assert_eq!(
+        variant_file.format_version,
+        regia_scene::prefab_variant::PREFAB_VARIANT_FORMAT_VERSION
+    );
     let file = SceneFile::from_ron_str(&read(root, "props/lamp.prefab.ron")?)?;
     let template = {
         let registry = app

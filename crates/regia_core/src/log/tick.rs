@@ -25,7 +25,7 @@ pub fn tick() -> u64 {
 /// Wraps a tracing formatter, stamping every physical output line with the same event tick.
 #[derive(Debug, Clone, Default)]
 pub struct TickFormat<F>(
-    /// Inner tracing formatter; its line content is preserved after the tick prefix.
+    /// Inner tracing formatter; local network identifiers are redacted after formatting.
     pub F,
 );
 
@@ -44,6 +44,7 @@ where
         let tick = tick();
         let mut text = String::new();
         self.0.format_event(ctx, Writer::new(&mut text), event)?;
+        let text = crate::privacy::redact_local_network(&text);
         for line in text.lines() {
             writeln!(writer, "t={tick} {line}")?;
         }

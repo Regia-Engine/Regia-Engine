@@ -19,6 +19,7 @@ Layer 3  gameplay     regia_framework (incl. sim_bridge; feature "net" → regia
                       regia_telemetry (structured regia::* events, JSONL layer; → regia_framework; regia_agent → regia_telemetry; ADR-159)
                       regia_procgen (procedural content graphs and generators, specs/62-63; regia_agent → regia_procgen; ADR-1640)
                       regia_configurator (product viewer contracts: jewelry.* JSON schemas and checks; regia_agent → regia_configurator; ADR-2480, ADR-2535)
+                      regia_web_game (browser game host, cooperative task queue, async seams and shared fixture; spec 141, ADR-11334)
                       (regia_agent → regia_viewer: the product viewer's renderer, checked headlessly; ADR-2539)
                       (regia_agent → regia_looks: looks.* data and the look board still; ADR-2538)
 Layer 2  systems      regia_render  regia_physics  regia_audio  regia_animation  regia_ui(→render,input)
@@ -37,9 +38,11 @@ Layer 2  systems      regia_render  regia_physics  regia_audio  regia_animation 
                       regia_gen(→asset)                                     (procedural mesh helpers: extrude, bevel, lathe, boolean-lite, UV projection; spec 23 § 6; regia_agent → regia_gen; ADR-7240)
 Layer 1  world        regia_scene(→asset)   regia_asset   regia_input(→platform)
 Layer 0b platform     regia_platform   regia_dlss (ADR-2002)   regia_xess (external SDK Vulkan FFI, ADR-4656)
+                      regia_web_jobs (platform-free job queue plus native-thread and browser-worker executors; spec 141 § 4, ADR-11413)
 Layer 0a foundation   regia_core  regia_ecs(→core)  regia_app(→ecs)  regia_macros
-                      regia_detsim (lockstep kit: libm-pinned math, tick constants, FTZ/DAZ guard; no Regia crate, no ECS/GPU/platform; ADR-8012 A-5, ADR-8013)
-                      regia_world_geom(→detsim) (lockstep world geometry: tunnel meshes, floor and wall queries; spec 121, ADR-8050, ADR-8166)
+                      regia_phys_core (deterministic physics core: Strict/Fast modes, DetMath providers, libm-pinned math, FTZ/DAZ guard, state codec and hash; deps libm, serde, tracing only; ADR-14144, spec 142)
+                      regia_detsim(→phys_core) (lockstep kit: tick constants, desync hash, golden harness; re-exports phys_core's math, float, fpu and state; no ECS/GPU/platform; ADR-8012 A-5, ADR-8013, ADR-14144)
+                      regia_world_geom(→detsim,phys_core) (lockstep world geometry: tunnel meshes, floor and wall queries; spec 121, ADR-8050, ADR-8166, ADR-14207)
                       regia_rules(→regia_detsim) (ECS-free match modes, objectives, flow and playlists; ADR-8239)
 Test only             regia_test_utils, regia_net_soak   (dev-dependency only; outside the runtime rules below)
 ```
@@ -216,3 +219,11 @@ compiler, with the same engine build, as the game dylib — a requirement for Ru
 `bike_lab` is `Layer::Sample`: its normal dependency is the runtime `regia_physics` crate. The
 headless lab has no editor or importer dependency and follows the existing sample exclusions.
 `xtask/src/layers.rs` registers it explicitly so the complete workspace layer check covers it.
+
+### Shared project upgrades (ADR-11497)
+
+`regia_project_upgrade` is a desktop-only pipeline library consumed by the CLI and editor.
+It owns the migrator, distribution, session and key-track source modules in its own folder
+(ADR-1485 packaging rule); `regia_cli` re-exports them. Neither consumer depends on the other. Its same-layer
+edges to `regia_asset_pipeline`, `regia_templates` and `regia_release_chunks` supply the
+existing migrators, template data and source archive writer. Runtime crates do not use it.

@@ -630,3 +630,12 @@ plan on it (`MoveTo::new(..).with_provider("det_grid")`). It converts at the bou
 (or `with_default_tick_budget()`, `path_tick_budget_for` of the grid) queues requests past the tick's work budget as
 tickets served in ticket order at the start of each tick. The grid module itself still imports no ECS type. When to
 pick the grid over the other stacks: [Choosing a navigation stack](../user-guide/choosing-navigation.md).
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+nav.det_agents
+```

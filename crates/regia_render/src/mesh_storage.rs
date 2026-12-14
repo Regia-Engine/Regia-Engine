@@ -358,6 +358,7 @@ impl GpuArena {
         // `copy_buffer_to_buffer` / `write_buffer` sizes are multiples of 4.
         let size = bytes.max(4).next_multiple_of(4);
         crate::frame_stats::note_buffer(Some(self.label), size);
+        crate::resource_inspector::track_buffer(self.label, self.usage, size);
         device.create_buffer(&wgpu::BufferDescriptor {
             label: Some(self.label),
             size,

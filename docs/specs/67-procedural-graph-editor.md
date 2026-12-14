@@ -1,6 +1,6 @@
 # Spec 67: Procedural graph editor and interactive tools
 
-Status: proposed (ADR-1596). Part of the procedural content graph (spec 62). Behavior written from the public-sources spec
+Status: built (`crates/regia_editor/src/procgen/mod.rs`; proposed in ADR-1596, audited built in ADR-5646 and ADR-7743, below). Part of the procedural content graph (spec 62). Behavior written from the public-sources spec
 set, area `runtime-procedural` (ADR-1526, behavior only); panel layout, shortcuts, tool kinds and names are Regia's own.
 Desktop only (`regia_editor`, layer 6).
 Reviewed: integ/specs (ADR-1585), 2026-10-28.

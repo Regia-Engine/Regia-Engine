@@ -34,6 +34,14 @@ section; an Upgrade that is not empty when the commit that brought the fragment 
 the naming rule. Findings of old fragments are listed in `xtask/release-notes-baseline.txt` and only counted. Any other
 finding fails the command. `--write-baseline` rewrites the list; use it for old fragments only.
 
+The commit that brought a fragment in is the one that adds its file name together with the fewest other fragments: the
+lane's own commit or the merge of that change, not a roll-up merge or an archive move. The Upgrade rule reads the git
+history, so the command fails in a tree without git, in a shallow clone and on a squashed history. To lint such a tree
+anyway, pass `--no-snapshot-rule`: the Upgrade rule is then off, and the summary line says so.
+
+The section map and runbook next to a release note (`v0.6.0-section-map.md`, `v0.5.0-runbook.md`) are not fragments
+and are not linted.
+
 ## Archive
 
 ```text

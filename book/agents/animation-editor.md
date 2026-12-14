@@ -110,6 +110,19 @@ payload? }`, `set_notify { index, … }`, `remove_notify { index }`, `root_motio
 reflected path, e.g. `Transform.translation.y`). The first edit of a clip copies its imported
 notifies into the sidecar, so they are kept.
 
+`resize { end, stretch? }` moves the edited clip's end to `end` seconds, like dragging the tab on
+the top edge of the Clip timeline. By default it crops: the clip plays only the first part of the
+import (`trim_end`, in import seconds; dragging past the import's end clears it). With
+`stretch: true` (Alt while dragging) it keeps the crop and time-scales it to the new length
+(`time_scale`, 0.05 to 20). The result of every authoring op carries `duration` (the edited
+clip's length), `trim_end` and `time_scale` (`null` when unset). Both fields are saved in
+`.animedit.ron` v2.
+
+```json
+{"method": "editor.anim_clip", "params": {"clip": "Walk", "op": "resize", "end": 0.6}}
+{"method": "editor.anim_clip", "params": {"clip": "Walk", "op": "resize", "end": 1.2, "stretch": true}}
+```
+
 `editor.anim_skeleton { op, name, … }`: `add_socket { joint, offset: [x, y, z], rotation?: [yaw, pitch, roll] }`
 (`rotation` in degrees, Euler YXZ, the panel's Rotation° fields; absent = no rotation; ADR-7747),
 `remove_socket`, `add_ik_chain { joints: [root, mid, tip], pole_param? }` (must be a
@@ -198,7 +211,9 @@ graph preview takes its pose. **Live** follows the session again.
 or **Ping-pong**, and a preview range (the two range fields, or drag the bright end line on the
 timeline; the shaded part is not played; **Whole clip** clears it). The range trims only what the
 preview plays, never the clip. **Onion skins** draws ghost poses before (z-axis color) and after
-(ok color) the playhead: count, step in seconds and opacity. **Root-motion floor** scrolls a floor
+(ok color) the playhead: count, step in seconds and opacity. With a preview mesh on screen each
+ghost is a translucent, unlit copy of the posed mesh in its color, fading with distance from the
+playhead; with no mesh, or with **Bones** on, the ghosts are also drawn as bone lines. **Root-motion floor** scrolls a floor
 grid under the in-place rig by the clip's extracted root motion and draws the root's path on it.
 The clip picker has a search field and sorts by import order, name, length or recent use.
 
@@ -210,8 +225,9 @@ The clip picker has a search field and sorts by import order, name, length or re
 ```
 
 `preview` returns `{ clip, time, playing, speed, loop, reverse, range, trimmed, onion,
-onion_times: [[offset, time], …], root_floor, root: { position, yaw } }` (`root` is the root's
-travel from the range start to `time`); `list` returns `{ clips: [{ name, duration }], filter,
+onion_times: [[offset, time], …], onion_ghosts: [{ offset, time, side, alpha }], root_floor,
+root: { position, yaw } }` (`root` is the root's travel from the range start to `time`;
+`onion_ghosts` has one entry per ghost, `side` `before` or `after` and `alpha` its coverage); `list` returns `{ clips: [{ name, duration }], filter,
 sort }`.
 
 **Several curves at once.** The Clip panel's curve list and the Sequence Curves panel's curve list
@@ -224,7 +240,9 @@ reads and sets the same state:
 {"method": "editor.curve_view", "params": {"panel": "seq_curve", "curve": "track:1:2", "locked": true}}
 ```
 
-returns `{ panel, curves: [{ key, label, palette_index, visible, locked, edited }] }`. Keys are
+returns `{ panel, curves: [{ key, label, palette_index, visible, locked, edited }], layout, ghost }`.
+`layout` (`overlay`, `stacked`, `normalized`) and `ghost` (a boolean) set the curve editor's view; the
+clean-up tools and the retime box are on [Curve clean-up](curve-cleanup.md). Keys are
 `curve:<name>` and `property:<path>` (Clip panel) and `track:<index>:<component>` (Sequence
 Curves).
 
@@ -242,6 +260,93 @@ with Enter and takes typed search text.
 | `frame_out_of_range` | `editor.anim_scrub` past the last recorded frame |
 | `bad_range` | `editor.anim_clip { op: "preview", range }` that is not `0 <= start < end` |
 | `unknown_curve` | `editor.curve_view` with a key the panel does not list |
+| `curve_view_bad_layout` | `editor.curve_view` with a layout other than `overlay`, `stacked` or `normalized` |
+
+## Blend space aids and new clips
+
+**Smoothed preview point.** In the Inspector's blend field the crosshair is the value you pick and
+the filled dot is the value the preview samples: the dot eases toward the crosshair, covering half
+the remaining distance every **Preview smoothing** seconds (0 = no smoothing, at most 2). The
+smoothing is view state and never reaches the undo stack.
+
+**Invalid samples.** A sample that cannot blend is drawn with an error-colored outline and its
+reason next to it; the field's accessible name counts them (`…, 2 samples, 1 invalid`) and the
+sample's row names the reason (`Sample 2: Ghost at 1.00, 1.00, invalid: …`). The reasons, in the
+order they are checked: the position is not finite, the sample names no clip, the preview rig has
+no clip of that name, another sample sits on the same point, or (2D) no triangle reaches it.
+
+**Auto-place.** Each sample row has an **Auto-place** button that moves the sample to where its
+clip's measured root motion puts it: a 1D space takes the speed (m/s); a 2D space takes either the
+velocity (X sideways, Y forward) or the heading in degrees (0 along +Z, 90 along +X) and the speed.
+**Auto-place axes** picks which; by default a 2D space whose X parameter names a direction, angle,
+heading or yaw takes heading and speed. One click is one undo step.
+
+**Drop clips.** Drag a cooked clip (`*.cooked`) from the Content Browser onto the field: the field
+outlines in the accent color when it takes the file and in the error color when it does not, and a
+drop adds a sample at the pointer (one undo step). A clip the preview rig lacks is loaded into it.
+
+```json
+{"method": "editor.anim_blend_space", "params": {"node": 4, "op": "check"}}
+{"method": "editor.anim_blend_space", "params": {"node": 4, "op": "auto_place", "sample": 1, "axes": "direction_speed"}}
+{"method": "editor.anim_blend_space", "params": {"node": 4, "op": "auto_place", "clip": "Run"}}
+{"method": "editor.anim_blend_space", "params": {"node": 4, "op": "drop_clip", "path": "assets/clips/Strafe.cooked", "point": [1.5, 0.0]}}
+{"method": "editor.anim_blend_space", "params": {"node": 4, "op": "smooth", "target": [3.0, 0.0], "half_life": 0.2, "dt": 0.016, "steps": 30}}
+```
+
+`check` returns `{ node, one_d, invalid, samples: [{ index, clip, point, valid, code, reason }] }`
+(`code` is `non_finite`, `no_clip`, `missing_clip`, `duplicate_point` or `not_triangulated`, null
+when valid). `auto_place` moves sample `sample`, or adds a new sample for `clip` when `sample` is
+omitted, and returns `{ index, clip, point, axes, measured: { velocity, speed, direction,
+root_motion } }`. `drop_clip` returns `{ index, clip, point, loaded }` (`loaded`: the clip was added
+to the preview rig). `smooth` steps the preview point `steps` times by `dt` seconds toward `target`
+(default: where it is aiming already), writes it to the graph's preview parameters, and returns
+`{ point, target, half_life, settled }`; a 1D space ignores the target's Y.
+
+**New clip.** The recorder section of the Parameters panel has a **New clip** form: a name, the
+source (**Current pose** or **Recorded frames** with first, last and frames per second), and
+**Overwrite**. **Create clip** writes a cooked clip to `assets/clips/<name>.cooked`, adds it to the
+preview rig and opens it in the Clip panel. A pose becomes a one-frame clip; recorded frames are
+keyed at their play-frame times (frame number divided by the frames per second), joints that do
+not move get one static key, and rotations are kept on one hemisphere so the clip does not spin
+between keys. Writing a file is not an undo step.
+
+```json
+{"method": "editor.anim_new_clip", "params": {"from": "pose", "name": "Crouch_Hold"}}
+{"method": "editor.anim_new_clip", "params": {"from": "recording", "name": "Vault_Take", "first": 120, "last": 210, "fps": 60, "path": "assets/takes/Vault_Take.cooked"}}
+```
+
+returns `{ clip, path, frames, duration, joints, opened }` (`opened`: the Clip panel now shows the
+clip). `last` defaults to the newest recorded frame.
+
+**Keyboard.** The smoothing field, the axes picker, every Auto-place button and every New clip
+control are focusable widgets with accessible names; the blend field's sample rows take the same
+keys as before (Tab to a row, arrows to move the sample).
+
+**Error codes** (in `error.data.reason`):
+
+| Code | When |
+|---|---|
+| `unknown_node` | `node` is not a node of the open graph |
+| `not_a_blend_space` | `node` is not a 1D or 2D blend space |
+| `sample_out_of_range` | `auto_place` with a `sample` past the last sample |
+| `no_clip` | `auto_place` with neither a `clip` nor a sample that names one |
+| `unknown_clip` | `auto_place` with a clip the preview rig lacks |
+| `bad_axes` | `axes` other than `velocity` or `direction_speed` |
+| `drop_asset_filter` | `drop_clip` with a file that is not a `.cooked` clip |
+| `clip_unreadable` | `drop_clip` with a file that cannot be read or is not a cooked clip |
+| `clip_skeleton_mismatch` | `drop_clip` with a clip animating joints the preview skeleton lacks |
+| `non_finite` | `drop_clip` at a point that is not finite |
+| `bad_clip_name` | `editor.anim_new_clip` with an empty name, surrounding spaces, control characters or over 64 bytes |
+| `clip_exists` | the preview rig has a clip of that name and `overwrite` is not set |
+| `no_pose` | `from: "pose"` before the preview has evaluated a pose |
+| `nothing_recorded` | `from: "recording"` with an empty recorder |
+| `frame_out_of_range` | `first` after `last`, or `last` past the newest recorded frame |
+| `skeleton_mismatch` | the pose or a recorded frame has a different joint count than the preview skeleton |
+| `no_project` | no `path` and no project open |
+| `bad_path` | a `path` that is not a `.cooked` file |
+| `file_exists` | the file exists and `overwrite` is not set |
+| `clip_write_failed` | the clip cannot be encoded or written |
+| `path_outside_project` | a `path` that leaves the project |
 
 ## Chain IK and body aim nodes
 
@@ -385,3 +490,26 @@ The open graph's compile or validation error (what Save refuses with) is a row o
 and of `editor.problems_panel`'s `anim_graph: [{ path, severity, message }]` (see
 [Project health](project-health.md#animation-graph-compile-error-ki-ed-072)). It is checked once per document
 revision.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+editor.anim_debug
+editor.anim_disconnect {"parent": 4294967301}
+editor.anim_gait_load {"entity": 4294967301, "path": "<path>"}
+editor.anim_gait_save {"entity": 4294967301, "path": "<path>"}
+editor.anim_graph
+editor.anim_preview {"speed": 5.0}
+editor.anim_record {"op": "<op>"}
+editor.anim_remove_node {"node": 4294967301}
+editor.anim_rig
+editor.anim_save_edits
+editor.anim_scrub {"frame": 1.0}
+editor.anim_set_node {"node": 4294967301}
+editor.anim_skeleton {"op": "<op>", "name": "<name>"}
+editor.capture_panel {"panel": "<panel>"}
+editor.sample_into {"clip": "<clip>", "time": 0.5}
+```

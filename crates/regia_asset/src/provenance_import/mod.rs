@@ -889,8 +889,8 @@ fn write_all_or_nothing(
             let _ = std::fs::remove_file(tmp);
         }
     };
-    for (dest, meta_file, meta, _) in to_write {
-        let text = match meta.to_ron_string() {
+    for (dest, meta_file, meta, before) in to_write {
+        let text = match render_meta_preserving_ron(before, meta) {
             Ok(text) => text,
             Err(e) => {
                 unstage(&staged);
@@ -920,10 +920,7 @@ fn write_all_or_nothing(
     };
     for (i, ((dest, meta_file, _, before), tmp)) in to_write.iter().zip(&staged).enumerate() {
         // The sidecar changed since it was read (an editor or a cook wrote it): undo and leave.
-        let current = std::fs::symlink_metadata(meta_file)
-            .ok()
-            .filter(|m| m.is_file())
-            .and_then(|_| std::fs::read(meta_file).ok());
+        let current = read_regular_nofollow(meta_file);
         if current.as_deref() != Some(before.as_slice()) {
             unstage(&staged[i..]);
             let lost = restore(i);
@@ -952,8 +949,328 @@ fn write_all_or_nothing(
                 source,
             });
         }
+        sync_parent_dir(meta_file);
     }
     Ok(())
+}
+
+/// Serializes `meta` while keeping comments, formatting and unknown RON fields present in
+/// `original_bytes` whenever possible (ADR-13683). The spliced output is round-trip parsed and
+/// compared against `meta`; if splicing cannot match `meta` (for example, an unusual top-level
+/// syntax), this falls back to [`MetaSidecar::to_ron_string`].
+fn render_meta_preserving_ron(
+    original_bytes: &[u8],
+    meta: &MetaSidecar,
+) -> Result<String, crate::meta::MetaError> {
+    if let Ok(original) = std::str::from_utf8(original_bytes)
+        && let Some(spliced) = splice_provenance_ron(original, meta)
+        && MetaSidecar::from_ron(spliced.as_bytes()).is_ok_and(|reparsed| reparsed == *meta)
+    {
+        return Ok(spliced);
+    }
+    meta.to_ron_string()
+}
+
+/// Inserts or replaces the top-level `provenance` field inside a `.meta` RON struct string,
+/// keeping surrounding comments, formatting and unknown fields verbatim.
+fn splice_provenance_ron(original: &str, meta: &MetaSidecar) -> Option<String> {
+    let prov = meta.provenance.as_ref()?;
+    let raw_prov = ron::ser::to_string_pretty(&Some(prov), regia_core::ron_pretty()).ok()?;
+    let bytes = original.as_bytes();
+    let len = bytes.len();
+
+    // Advance past whitespace and RON comments (`// ...` and nested `/* ... */`).
+    let skip_ws_and_comments = |mut pos: usize| -> Option<usize> {
+        loop {
+            while pos < len && bytes[pos].is_ascii_whitespace() {
+                pos += 1;
+            }
+            if pos + 1 < len && bytes[pos] == b'/' && bytes[pos + 1] == b'/' {
+                pos += 2;
+                while pos < len && bytes[pos] != b'\n' {
+                    pos += 1;
+                }
+                continue;
+            }
+            if pos + 1 < len && bytes[pos] == b'/' && bytes[pos + 1] == b'*' {
+                pos += 2;
+                let mut nest = 1usize;
+                while pos < len && nest > 0 {
+                    if pos + 1 < len && bytes[pos] == b'/' && bytes[pos + 1] == b'*' {
+                        nest += 1;
+                        pos += 2;
+                    } else if pos + 1 < len && bytes[pos] == b'*' && bytes[pos + 1] == b'/' {
+                        nest -= 1;
+                        pos += 2;
+                    } else {
+                        pos += 1;
+                    }
+                }
+                if nest != 0 {
+                    return None;
+                }
+                continue;
+            }
+            return Some(pos);
+        }
+    };
+
+    // Skip one string, raw string, char literal, or single byte.
+    let skip_literal_or_byte = |pos: usize| -> Option<usize> {
+        match bytes[pos] {
+            b'"' => {
+                let mut i = pos + 1;
+                while i < len {
+                    if bytes[i] == b'\\' {
+                        i += 2;
+                    } else if bytes[i] == b'"' {
+                        return Some(i + 1);
+                    } else {
+                        i += 1;
+                    }
+                }
+                None
+            }
+            b'\'' => {
+                let mut i = pos + 1;
+                while i < len {
+                    if bytes[i] == b'\\' {
+                        i += 2;
+                    } else if bytes[i] == b'\'' {
+                        return Some(i + 1);
+                    } else {
+                        i += 1;
+                    }
+                }
+                None
+            }
+            b'r' => {
+                let mut hashes = 0usize;
+                let mut i = pos + 1;
+                while i < len && bytes[i] == b'#' {
+                    hashes += 1;
+                    i += 1;
+                }
+                if i < len && bytes[i] == b'"' {
+                    i += 1;
+                    while i < len {
+                        if bytes[i] == b'"' {
+                            let mut matched = 0usize;
+                            while matched < hashes && i + 1 + matched < len && bytes[i + 1 + matched] == b'#'
+                            {
+                                matched += 1;
+                            }
+                            if matched == hashes {
+                                return Some(i + 1 + hashes);
+                            }
+                        }
+                        i += 1;
+                    }
+                    return None;
+                }
+                Some(pos + 1)
+            }
+            _ => Some(pos + 1),
+        }
+    };
+
+    // Locate the top-level opening `(` (allowing optional `#![enable(...)]` attributes or a type name).
+    let mut pos = skip_ws_and_comments(0)?;
+    while pos < len && bytes[pos] == b'#' {
+        // Skip `#![...]` header extension directive.
+        if pos + 2 < len && bytes[pos + 1] == b'!' && bytes[pos + 2] == b'[' {
+            pos += 3;
+            let mut bracket = 1usize;
+            while pos < len && bracket > 0 {
+                pos = skip_ws_and_comments(pos)?;
+                if pos >= len {
+                    return None;
+                }
+                match bytes[pos] {
+                    b'[' => {
+                        bracket += 1;
+                        pos += 1;
+                    }
+                    b']' => {
+                        bracket -= 1;
+                        pos += 1;
+                    }
+                    _ => pos = skip_literal_or_byte(pos)?,
+                }
+            }
+            pos = skip_ws_and_comments(pos)?;
+        } else {
+            return None;
+        }
+    }
+    // Skip an optional explicit struct name before `(`.
+    while pos < len && (bytes[pos].is_ascii_alphanumeric() || bytes[pos] == b'_') {
+        pos += 1;
+    }
+    pos = skip_ws_and_comments(pos)?;
+    if pos >= len || bytes[pos] != b'(' {
+        return None;
+    }
+    let open_paren = pos;
+    pos += 1;
+
+    // Walk top-level `key: value` fields inside the outer `(...)`.
+    let mut field_indent: Option<&str> = None;
+    let mut prov_value_span: Option<(usize, usize)> = None;
+    let mut last_token_end = open_paren + 1;
+    let mut last_was_comma = true; // Empty struct needs no comma before the inserted field.
+    let close_paren;
+
+    loop {
+        pos = skip_ws_and_comments(pos)?;
+        if pos >= len {
+            return None;
+        }
+        if bytes[pos] == b')' {
+            close_paren = pos;
+            break;
+        }
+        // Record indentation from the first field on its own line.
+        if field_indent.is_none() {
+            let line_start = original[..pos].rfind('\n').map_or(0, |n| n + 1);
+            let prefix = &original[line_start..pos];
+            if prefix.bytes().all(|b| b == b' ' || b == b'\t') && !prefix.is_empty() {
+                field_indent = Some(prefix);
+            }
+        }
+        // Read field identifier.
+        let key_start = pos;
+        if pos < len && bytes[pos] == b'r' && pos + 1 < len && bytes[pos + 1] == b'#' {
+            pos += 2;
+        }
+        while pos < len && (bytes[pos].is_ascii_alphanumeric() || bytes[pos] == b'_') {
+            pos += 1;
+        }
+        if pos == key_start {
+            return None;
+        }
+        let key = &original[key_start..pos];
+        let key_name = key.strip_prefix("r#").unwrap_or(key);
+        pos = skip_ws_and_comments(pos)?;
+        if pos >= len || bytes[pos] != b':' {
+            return None;
+        }
+        pos = skip_ws_and_comments(pos + 1)?;
+        let val_start = pos;
+        let mut val_end = pos;
+        let mut depth = 0usize;
+        loop {
+            let next = skip_ws_and_comments(pos)?;
+            if next >= len {
+                return None;
+            }
+            if depth == 0 && (bytes[next] == b',' || bytes[next] == b')') {
+                pos = next;
+                break;
+            }
+            pos = next;
+            match bytes[pos] {
+                b'(' | b'[' | b'{' => {
+                    depth += 1;
+                    pos += 1;
+                }
+                b')' | b']' | b'}' => {
+                    depth = depth.checked_sub(1)?;
+                    pos += 1;
+                }
+                _ => pos = skip_literal_or_byte(pos)?,
+            }
+            val_end = pos;
+        }
+        if key_name == "provenance" {
+            prov_value_span = Some((val_start, val_end));
+        }
+        if bytes[pos] == b',' {
+            last_token_end = pos + 1;
+            last_was_comma = true;
+            pos += 1;
+        } else {
+            last_token_end = val_end;
+            last_was_comma = false;
+        }
+    }
+
+    // Indent continuation lines of the pretty-printed `provenance` value to match the file.
+    let indent = field_indent.unwrap_or("    ");
+    let indented_prov = raw_prov.replace('\n', &format!("\n{indent}"));
+
+    if let Some((start, end)) = prov_value_span {
+        let mut out = String::with_capacity(original.len() + indented_prov.len());
+        out.push_str(&original[..start]);
+        out.push_str(&indented_prov);
+        out.push_str(&original[end..]);
+        return Some(out);
+    }
+
+    // Insert before the closing `)`, preserving any comments between the last field and `)`.
+    let mut out = String::with_capacity(original.len() + indented_prov.len() + 32);
+    out.push_str(&original[..last_token_end]);
+    if !last_was_comma {
+        out.push(',');
+    }
+    let closing_line_start = original[..close_paren].rfind('\n').map_or(close_paren, |n| n + 1);
+    let closing_indent = &original[closing_line_start..close_paren];
+    let closing_indent_only_ws = closing_indent.bytes().all(|b| b == b' ' || b == b'\t');
+    let insert_at = if closing_indent_only_ws && closing_line_start >= last_token_end {
+        closing_line_start
+    } else {
+        close_paren
+    };
+    out.push_str(&original[last_token_end..insert_at]);
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out.push_str(indent);
+    out.push_str("provenance: ");
+    out.push_str(&indented_prov);
+    out.push_str(",\n");
+    out.push_str(&original[insert_at..]);
+    Some(out)
+}
+
+/// Reads `path` only if it is a regular file without following a symbolic link on Unix
+/// (`O_NOFOLLOW | O_NONBLOCK` avoids both symlink swaps and blocking on a FIFO).
+fn read_regular_nofollow(path: &Path) -> Option<Vec<u8>> {
+    #[cfg(unix)]
+    {
+        use std::io::Read as _;
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+            .ok()?;
+        if !file.metadata().ok()?.is_file() {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes).ok()?;
+        Some(bytes)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::symlink_metadata(path)
+            .ok()
+            .filter(|m| m.is_file())
+            .and_then(|_| std::fs::read(path).ok())
+    }
+}
+
+/// Flushes the directory entry of `path` after a rename (best-effort on Unix).
+fn sync_parent_dir(path: &Path) {
+    #[cfg(unix)]
+    if let Some(parent) = path.parent()
+        && let Ok(dir) = std::fs::File::open(parent)
+    {
+        let _ = dir.sync_all();
+    }
+    #[cfg(not(unix))]
+    let _ = path;
 }
 
 fn sort_report(report: &mut ImportReport) {
@@ -967,32 +1284,55 @@ fn sort_report(report: &mut ImportReport) {
 
 static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
 
-/// Writes `bytes` to a new temporary file beside `path` and returns its path.
+/// Writes `bytes` to a new temporary file beside `path`, syncs its contents, copies the
+/// original file's permissions when present, and returns the temporary path.
 fn stage(path: &Path, bytes: &[u8]) -> std::io::Result<PathBuf> {
     use std::io::Write as _;
+    let orig_perms = std::fs::symlink_metadata(path).ok().map(|m| m.permissions());
     let n = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
     let mut name = path.file_name().unwrap_or_default().to_os_string();
     name.push(format!(".{}-{n}.tmp", std::process::id()));
     let tmp = path.with_file_name(name);
     // `create_new`: never open (or follow) something already at the temporary name.
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&tmp)?;
-    match file.write_all(bytes) {
+    // The file closes at the end of its block, before any cleanup or non-unix permission update
+    // (a block, not `drop`: on wasm32 `File` has no `Drop` impl and clippy's `drop_non_drop`
+    // rejects the call).
+    let written = (|| -> std::io::Result<()> {
+        {
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)?;
+            file.write_all(bytes)?;
+            #[cfg(unix)]
+            if let Some(ref perms) = orig_perms {
+                use std::os::unix::fs::PermissionsExt as _;
+                file.set_permissions(std::fs::Permissions::from_mode(perms.mode() & 0o7777))?;
+            }
+            file.sync_all()?;
+        }
+        #[cfg(not(unix))]
+        if let Some(perms) = orig_perms {
+            std::fs::set_permissions(&tmp, perms)?;
+        }
+        Ok(())
+    })();
+    match written {
         Ok(()) => Ok(tmp),
         Err(e) => {
-            drop(file);
             let _ = std::fs::remove_file(&tmp);
             Err(e)
         }
     }
 }
 
-/// Replaces `path` with `bytes` atomically (a temporary file beside it, then a rename).
+/// Replaces `path` with `bytes` atomically (a synced temporary file beside it, then a rename and
+/// parent-directory sync).
 fn replace_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let tmp = stage(path, bytes)?;
     std::fs::rename(&tmp, path).inspect_err(|_| {
         let _ = std::fs::remove_file(&tmp);
-    })
+    })?;
+    sync_parent_dir(path);
+    Ok(())
 }

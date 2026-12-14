@@ -151,6 +151,13 @@ const READ_ALLOWANCES: &[(&str, &str, &str)] = &[
          no world, opens the file read-only and answers its header, sections and seats; it writes \
          nothing (`match.save` is the play method that writes) (ADR-11459)",
     ),
+    (
+        "agent.toolsets",
+        "`action` starts or stops something",
+        "`enable` and `disable` change which method groups the MCP session lists (ADR-11271): no world, \
+         project or file state changes, and no permission is granted or removed, since every call of a \
+         listed method still passes its own permission class (ADR-12380)",
+    ),
 ];
 
 /// The breaks of `schema` that [`READ_ALLOWANCES`] does not excuse.
@@ -330,6 +337,7 @@ const RECLASSIFIED: &[(&str, Permission)] = &[
     ("voice_chat.stats", Permission::Play),
     ("viewer.render_still", Permission::Play),
     ("looks.render_board", Permission::Play),
+    ("play.physical_plan", Permission::Play),
 ];
 
 #[test]

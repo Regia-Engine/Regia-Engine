@@ -690,11 +690,16 @@ fn reload_swaps_registrations_and_restores_on_failure() {
             DynamicRecord {
                 library: "/tmp/liblive_ext-3.so".into(),
                 stamp: vec![("abi_epoch", "1".into())],
+                identity: vec![("identity", "live_ext@1.0.0#0011223344556677".into())],
             },
         );
     let info = registry(&app).info_json("live_ext").unwrap();
     assert_eq!(info["generation"], 2);
     assert_eq!(info["dynamic"]["stamp"]["abi_epoch"], "1");
+    assert_eq!(
+        info["dynamic"]["identity"]["identity"],
+        "live_ext@1.0.0#0011223344556677"
+    );
 }
 
 #[test]

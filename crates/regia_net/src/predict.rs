@@ -1302,6 +1302,9 @@ pub struct ClientPrediction {
     dilation_offsets: HashMap<Entity, (Vec3, Quat)>,
     adjustments: VecDeque<(u32, i32)>,
     negative_run: u32,
+    /// After a multiplayer pause: margin records whose window starts at or before this tick span
+    /// the pause and are dropped (spec 124 § 7.5 item 1, ADR-11890 item 10).
+    pause_skip_through: Option<u32>,
     feedback: Option<Feedback>,
     feedback_fresh: bool,
     max_sent: Option<u32>,
@@ -1345,6 +1348,7 @@ impl Default for ClientPrediction {
             dilation_offsets: HashMap::new(),
             adjustments: VecDeque::new(),
             negative_run: 0,
+            pause_skip_through: None,
             feedback: None,
             feedback_fresh: false,
             max_sent: None,
@@ -1632,6 +1636,13 @@ fn settings(world: &World) -> PredictionSettings {
 
 fn local_peer(world: &World) -> Option<PeerId> {
     world.get_resource::<LocalPeer>().and_then(|p| p.0)
+}
+
+/// Whether `world` is playing back a network replay (`LocalPeer == RECORDER_PEER`, spec 103 § 15):
+/// the live client prediction pipeline (lead clock, input stream, world-wide `TickDrivenMotion`)
+/// must stay dormant while the replay player drives any local copy through `predict::replay`.
+fn is_replay_playback(world: &World) -> bool {
+    local_peer(world) == Some(crate::recorder::RECORDER_PEER)
 }
 
 /// Client: the predicted entities in `NetId` order (unbound predicted spawns last, by entity).
@@ -2487,6 +2498,9 @@ fn refresh_step(world: &mut World) {
 }
 
 fn client_step(world: &mut World, reg: &PredictionRegistry) {
+    if is_replay_playback(world) {
+        return;
+    }
     refresh_step(world);
     let s = settings(world);
     if let (Some(input), Some(peer)) = (reg.input, local_peer(world)) {
@@ -3207,6 +3221,9 @@ fn update_clock(world: &mut World) {
 /// Client, before queued server ticks apply: predicted components go back to the newest server
 /// values, so field deltas decode against what the server sent. The predicted values are kept.
 pub(crate) fn client_before_apply(world: &mut World, has_frames: bool) {
+    if is_replay_playback(world) {
+        return;
+    }
     refresh_step(world);
     if !has_frames {
         return;
@@ -3250,7 +3267,7 @@ pub(crate) fn client_before_apply(world: &mut World, has_frames: bool) {
 /// server's state for the newest applied tick with the prediction history, and on a mismatch rolls
 /// every predicted entity back to the server's state and re-runs the ticks since.
 pub(crate) fn client_after_apply(world: &mut World, has_frames: bool) {
-    if !has_frames {
+    if !has_frames || is_replay_playback(world) {
         return;
     }
     let Some(reg) = active(world) else {
@@ -3850,10 +3867,32 @@ pub(crate) fn client_read_ack(world: &mut World, r: &mut BitReader) -> Result<()
         while cp.sent_at.first_key_value().is_some_and(|(t, _)| *t <= acked) {
             cp.sent_at.pop_first();
         }
+        // A record whose window holds commands sent before a pause describes the old instant
+        // (spec 124 § 7.5 item 1): the lead is steered by the first record after it.
+        if let Some(through) = cp.pause_skip_through {
+            if acked.saturating_sub(count.saturating_sub(1)) <= through {
+                continue;
+            }
+            cp.pause_skip_through = None;
+        }
         cp.feedback = Some(Feedback { acked, margin, count });
         cp.feedback_fresh = true;
     }
     Ok(())
+}
+
+/// Client: a multiplayer pause ended (spec 124 § 7.5 item 1, ADR-11890 item 10). The margin
+/// records that span the pause are dropped and the controller starts a fresh window: until the
+/// first record after the pause the clock runs at the server's rate, with no resync. A pause is
+/// never a resync and never counts in `PredictionStats::resyncs`.
+pub(crate) fn client_pause_resumed(world: &mut World) {
+    let Some(mut cp) = world.get_resource_mut::<ClientPrediction>() else {
+        return;
+    };
+    cp.pause_skip_through = Some(cp.max_sent.unwrap_or(cp.client_tick));
+    cp.feedback = None;
+    cp.feedback_fresh = false;
+    cp.negative_run = 0;
 }
 
 // ---- agent data ---------------------------------------------------------------------------------
@@ -4057,6 +4096,9 @@ pub fn input_history_value(world: &World, local: u8, tick: NetTick) -> Option<St
     let input = world.get_resource::<PredictionRegistry>()?.input?;
     (input.history_value)(world, local, tick.0)
 }
+
+// One copy predicted in a network replay (spec 103 § 15, ADR-11213).
+pub mod replay;
 
 #[cfg(test)]
 mod tests {

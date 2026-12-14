@@ -8,6 +8,10 @@ use std::sync::Arc;
 use regia_app::prelude::*;
 
 use crate::WindowFocused;
+use crate::cursor_grab::{
+    CURSOR_GRAB_CONFINED_FALLBACK_LOCKED, CURSOR_GRAB_LOCKED_FALLBACK_CONFINED, CursorGrabApplied,
+    CursorGrabState,
+};
 use crate::display_modes::{
     EXCLUSIVE_UNAVAILABLE_FIXED_WINDOW, EXCLUSIVE_UNAVAILABLE_WAYLAND, FullscreenPlan, MonitorInfo, Monitors,
     VideoModeInfo, exclusive_yields_on_focus_loss, plan_fullscreen,
@@ -164,103 +168,42 @@ pub(crate) fn creation_baseline(window: &Window) -> Window {
     }
 }
 
-/// Which window backend the grab is applied on.
-///
-/// winit 0.30.13 does not implement every [`winit::window::CursorGrabMode`]: `Locked` returns
-/// `NotSupported` on X11 (and Xwayland), and `Confined` returns `NotSupported` on macOS. Windows
-/// keeps the spec's `Locked` → `Confined` fallback. Wayland implements both, so it stays `Other`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum GrabBackend {
-    /// Win32. `Locked` is requested as `Confined`.
-    Windows,
-    /// X11 or Xwayland. `Locked` is requested as `Confined`.
-    X11,
-    /// AppKit. `Confined` is requested as `Locked`.
-    MacOs,
-    /// Wayland, Android, and every backend that is asked for the mode unchanged.
-    Other,
-}
-
 /// Once-per-process notes for a grab mode this backend cannot do.
 ///
 /// `pub(crate)` because it is a parameter of `apply_window_changes`, and a `pub(crate)` system
 /// cannot name a module-private type.
 #[derive(Default)]
 pub(crate) struct GrabFallbackLog {
-    /// `Locked` was rewritten to `Confined` (Windows, X11).
+    /// `Locked` fell back to `Confined` (Windows, X11, or Wayland when `Locked` was refused).
     locked_as_confined: bool,
-    /// `Confined` was rewritten to `Locked` (macOS).
+    /// `Confined` fell back to `Locked` (macOS).
     confined_as_locked: bool,
 }
 
-/// The winit cursor-grab mode for `grab` on `backend`.
-///
-/// A fallback is logged once, through `logged`. winit 0.30.13 returns `NotSupported` for `Locked`
-/// on X11 and for `Confined` on macOS, so those requests use the mode that backend implements.
-fn cursor_grab_mode(
-    grab: CursorGrab,
-    backend: GrabBackend,
-    logged: &mut GrabFallbackLog,
-) -> winit::window::CursorGrabMode {
-    match (grab, backend) {
-        (CursorGrab::None, _) => winit::window::CursorGrabMode::None,
-        (CursorGrab::Confined, GrabBackend::MacOs) => {
-            if !logged.confined_as_locked {
-                logged.confined_as_locked = true;
+impl GrabFallbackLog {
+    /// Logs a platform fallback at debug level once per process.
+    fn note(&mut self, applied: CursorGrabApplied) {
+        match applied.fallback {
+            Some(CURSOR_GRAB_LOCKED_FALLBACK_CONFINED) if !self.locked_as_confined => {
+                self.locked_as_confined = true;
                 tracing::debug!(
                     target: "regia_platform",
-                    "CursorGrab::Confined is not supported on macOS; falling back to Locked"
+                    backend = applied.backend.name(),
+                    "CursorGrab::Locked fell back to Confined on {}",
+                    applied.backend.name()
                 );
             }
-            winit::window::CursorGrabMode::Locked
+            Some(CURSOR_GRAB_CONFINED_FALLBACK_LOCKED) if !self.confined_as_locked => {
+                self.confined_as_locked = true;
+                tracing::debug!(
+                    target: "regia_platform",
+                    backend = applied.backend.name(),
+                    "CursorGrab::Confined fell back to Locked on {}",
+                    applied.backend.name()
+                );
+            }
+            _ => {}
         }
-        (CursorGrab::Confined, _) => winit::window::CursorGrabMode::Confined,
-        (CursorGrab::Locked, GrabBackend::Windows) => locked_as_confined("Windows", logged),
-        (CursorGrab::Locked, GrabBackend::X11) => locked_as_confined("X11", logged),
-        (CursorGrab::Locked, _) => winit::window::CursorGrabMode::Locked,
-    }
-}
-
-/// `Locked` requested as `Confined`, logged once per process.
-fn locked_as_confined(host: &str, logged: &mut GrabFallbackLog) -> winit::window::CursorGrabMode {
-    if !logged.locked_as_confined {
-        logged.locked_as_confined = true;
-        tracing::debug!(
-            target: "regia_platform",
-            "CursorGrab::Locked is not supported on {host}; falling back to Confined"
-        );
-    }
-    winit::window::CursorGrabMode::Confined
-}
-
-/// True when the display connection is X11 or Xwayland (winit's Xlib or Xcb handle).
-fn x11_display(window: &winit::window::Window) -> bool {
-    use winit::raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
-    matches!(
-        window.display_handle().map(|handle| handle.as_raw()),
-        Ok(RawDisplayHandle::Xlib(_) | RawDisplayHandle::Xcb(_))
-    )
-}
-
-/// Backend for `window`, from the compile target and, on Linux, the live display handle.
-fn grab_backend(window: &winit::window::Window) -> GrabBackend {
-    classify_grab_backend(
-        cfg!(target_os = "windows"),
-        cfg!(target_os = "macos"),
-        x11_display(window),
-    )
-}
-
-/// Pure half of `grab_backend`. `windows` wins over `macos` and `x11`.
-fn classify_grab_backend(windows: bool, macos: bool, x11: bool) -> GrabBackend {
-    if windows {
-        GrabBackend::Windows
-    } else if macos {
-        GrabBackend::MacOs
-    } else if x11 {
-        GrabBackend::X11
-    } else {
-        GrabBackend::Other
     }
 }
 
@@ -285,13 +228,6 @@ fn applied_window(window: &Window, previous_grab: CursorGrab, grab_final: bool) 
     stored
 }
 
-/// `true` when a grab refusal will never turn into a success on this platform: winit's
-/// `NotSupported` means the backend has no cursor grab at all (Android). Those are final; an
-/// `Os` error may be worth one more try on a later change.
-fn grab_refusal_is_final(err: &winit::error::ExternalError) -> bool {
-    matches!(err, winit::error::ExternalError::NotSupported(_))
-}
-
 /// The kept OS window's state before the next stage builds (ADR-11289), for its first diff.
 #[derive(Component)]
 pub(crate) struct KeptWindowState(pub(crate) Window);
@@ -306,13 +242,14 @@ fn first_window_state(window: &Window, kept: bool, state: Option<&KeptWindowStat
     }
 }
 
-/// The window, its change ticks, status, stage marker and pre-swap OS state.
+/// The window, its change ticks, status, stage marker, pre-swap OS state and effective grab state.
 type WindowRow = (
     Entity,
     Ref<'static, Window>,
     Option<&'static mut WindowStatus>,
     Has<crate::stages::KeptWindow>,
     Option<&'static mut KeptWindowState>,
+    Option<&'static mut CursorGrabState>,
 );
 
 /// `PostUpdate`: applies changed [`Window`] components to their OS windows.
@@ -337,7 +274,7 @@ pub(crate) fn apply_window_changes(
     let hold = release.as_deref().copied().unwrap_or_default();
     let (previous, unoriented) = &mut *memory;
     let hold_changed = release.is_some_and(|r| r.is_changed());
-    for (entity, component, mut status, kept, mut state) in &mut windows {
+    for (entity, component, mut status, kept, mut state, mut grab_state) in &mut windows {
         let Some(os) = handles.get(entity) else { continue };
         // The first time an OS window is seen, diff against what it was created with: the cursor,
         // grab and IME state never go into the creation attributes, so a value set before this
@@ -378,28 +315,50 @@ pub(crate) fn apply_window_changes(
         }
         let previous_grab = old.cursor_grab;
         let grab_final = if plan.set_grab {
-            let mode = cursor_grab_mode(window.cursor_grab, grab_backend(os), &mut grab_fallback_logged);
             if let Some(calls) = calls.as_deref_mut() {
                 calls.grab_calls += 1;
                 calls.last_grab = window.cursor_grab;
             }
-            match os.set_cursor_grab(mode) {
-                Ok(()) => true,
+            match crate::platform::apply_cursor_grab(os, window.cursor_grab) {
+                Ok(applied) => {
+                    grab_fallback_logged.note(applied);
+                    if let Some(state) = grab_state.as_deref_mut() {
+                        state.record_applied(applied, hold.0);
+                    }
+                    true
+                }
                 Err(err) => {
                     // Retries (component unchanged) stay quiet: the first refusal is the one to log.
-                    if first_sight || component.is_changed() {
+                    if first_sight || component.is_changed() || hold_changed {
                         tracing::warn!(
                             target: "regia_platform",
-                            "cursor grab {:?} not supported: {err}",
-                            window.cursor_grab
+                            code = err.code(),
+                            backend = err.backend.name(),
+                            "{err}"
                         );
+                    }
+                    let final_refusal = err.is_final();
+                    if let Some(state) = grab_state.as_deref_mut() {
+                        state.record_error(err, hold.0);
                     }
                     // `NotSupported` never changes: record the request as applied so it is not
                     // retried every frame.
-                    grab_refusal_is_final(&err)
+                    final_refusal
                 }
             }
         } else {
+            if let Some(state) = grab_state.as_deref_mut() {
+                if first_sight {
+                    state.backend = crate::platform::cursor_grab_backend(os);
+                }
+                if window.cursor_grab == CursorGrab::None
+                    && (state.error.is_some() || state.requested != CursorGrab::None)
+                {
+                    state.clear_abandoned_error(hold.0);
+                } else if state.held_by_release != hold.0 {
+                    state.held_by_release = hold.0;
+                }
+            }
             true
         };
         let mode_changed = window.mode != old.mode;
@@ -1024,68 +983,26 @@ mod tests {
     }
 
     #[test]
-    fn cursor_grab_mode_maps_locked_per_platform() {
-        // The host OS does not matter: each backend is an argument, so one Linux run covers them.
+    fn grab_fallback_log_records_each_fallback_once() {
         let mut logged = GrabFallbackLog::default();
-        assert_eq!(
-            cursor_grab_mode(CursorGrab::None, GrabBackend::Other, &mut logged),
-            winit::window::CursorGrabMode::None
-        );
-        for backend in [GrabBackend::Windows, GrabBackend::X11, GrabBackend::Other] {
-            let mut logged = GrabFallbackLog::default();
-            assert_eq!(
-                cursor_grab_mode(CursorGrab::Confined, backend, &mut logged),
-                winit::window::CursorGrabMode::Confined,
-                "{backend:?} implements confine"
-            );
-            assert!(!logged.confined_as_locked);
-        }
+        let locked_fallback = crate::cursor_grab::resolve_cursor_grab(
+            CursorGrab::Locked,
+            crate::cursor_grab::CursorGrabBackend::X11,
+            |_| Ok(()),
+        )
+        .expect("x11 fallback");
+        logged.note(locked_fallback);
+        assert!(logged.locked_as_confined);
+        assert!(!logged.confined_as_locked);
 
-        let mut wayland = GrabFallbackLog::default();
-        assert_eq!(
-            cursor_grab_mode(CursorGrab::Locked, GrabBackend::Other, &mut wayland),
-            winit::window::CursorGrabMode::Locked,
-            "Wayland implements a locked grab"
-        );
-        assert!(!wayland.locked_as_confined);
-
-        for backend in [GrabBackend::Windows, GrabBackend::X11] {
-            let mut logged = GrabFallbackLog::default();
-            assert_eq!(
-                cursor_grab_mode(CursorGrab::Locked, backend, &mut logged),
-                winit::window::CursorGrabMode::Confined,
-                "{backend:?} must fall back: winit 0.30 rejects Locked on Windows and on X11"
-            );
-            assert!(
-                logged.locked_as_confined,
-                "{backend:?} fallback must be logged once"
-            );
-            assert_eq!(
-                cursor_grab_mode(CursorGrab::Locked, backend, &mut logged),
-                winit::window::CursorGrabMode::Confined
-            );
-        }
-
-        let mut macos = GrabFallbackLog::default();
-        assert_eq!(
-            cursor_grab_mode(CursorGrab::Confined, GrabBackend::MacOs, &mut macos),
-            winit::window::CursorGrabMode::Locked,
-            "macOS has no confine; winit implements Locked"
-        );
-        assert!(macos.confined_as_locked, "the macOS fallback must be logged once");
-        assert_eq!(
-            cursor_grab_mode(CursorGrab::Locked, GrabBackend::MacOs, &mut macos),
-            winit::window::CursorGrabMode::Locked
-        );
-    }
-
-    #[test]
-    fn classify_grab_backend_prefers_the_compile_target() {
-        assert_eq!(classify_grab_backend(true, false, false), GrabBackend::Windows);
-        assert_eq!(classify_grab_backend(true, false, true), GrabBackend::Windows);
-        assert_eq!(classify_grab_backend(false, true, true), GrabBackend::MacOs);
-        assert_eq!(classify_grab_backend(false, false, true), GrabBackend::X11);
-        assert_eq!(classify_grab_backend(false, false, false), GrabBackend::Other);
+        let confined_fallback = crate::cursor_grab::resolve_cursor_grab(
+            CursorGrab::Confined,
+            crate::cursor_grab::CursorGrabBackend::MacOs,
+            |_| Ok(()),
+        )
+        .expect("macos fallback");
+        logged.note(confined_fallback);
+        assert!(logged.confined_as_locked);
     }
 
     /// A refused grab must not be stored as applied. The component is not written again, so the

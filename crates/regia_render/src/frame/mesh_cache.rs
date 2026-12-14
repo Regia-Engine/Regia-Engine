@@ -160,7 +160,7 @@ impl FrameRenderer {
 
     /// Whether `mesh` (under its draw-list key) would be uploaded by [`Self::ensure_mesh`]: no
     /// entry, or one of another size, and not a dithered draw sharing its resident whole mesh.
-    fn mesh_needs_upload(&self, mesh: &FrameMesh<'_>) -> bool {
+    pub(super) fn mesh_needs_upload(&self, mesh: &FrameMesh<'_>) -> bool {
         let vertex_bytes = std::mem::size_of_val(mesh.vertices);
         let index_bytes = std::mem::size_of_val(mesh.indices);
         let sized =
@@ -558,7 +558,12 @@ impl FrameRenderer {
             self.meshes.remove(&mesh.mesh_key);
             let (vb, ib, base_vertex, first_index, leases) = match shared {
                 Some(shared) => shared,
-                None => self.upload_mesh_geometry(d, q, mesh, belt),
+                None => {
+                    let started = std::time::Instant::now();
+                    let uploaded = self.upload_mesh_geometry(d, q, mesh, belt);
+                    crate::upload_attribution::note_mesh_uploaded(mesh.vertices, started);
+                    uploaded
+                }
             };
             self.mesh_generation += 1;
             let generation = self.mesh_generation;

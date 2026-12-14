@@ -945,8 +945,9 @@ pub struct LinkStats {
     /// `max(4 x RTO, 2 s)`, stretched up to 4x by the peer's measured packet loss (ADR-8521).
     /// Before the first round-trip sample the RTO in it is never below the wait of this end's
     /// oldest unanswered ack-eliciting packet, up to `LinkConfig::resend_max_ms` (ADR-8658;
-    /// reported since ADR-8859). [`Connection::reassembly_stall_ms`] is the same deadline without
-    /// that bound.
+    /// reported since ADR-8859). While a stall lasts it never shrinks below what an earlier check
+    /// of the same stall enforced (ADR-13619). [`Connection::reassembly_stall_ms`] is the same
+    /// deadline without the unanswered-packet bound and the latch.
     #[serde(default)]
     pub reassembly_stall_deadline_ms: u64,
     /// Why the connection failed, if it did (`reassembly_stalled`, ...).
@@ -1385,6 +1386,11 @@ pub struct Connection {
     /// An authenticated packet that did not parse arrived during the current stall (ADR-8764):
     /// the measured loss no longer stretches the stall deadline until no stream waits.
     unparseable_in_stall: bool,
+    /// The largest stall deadline a check enforced since some stream began waiting (0 when no
+    /// stream waits; one value for every waiting stream, like the deadline itself): the measured
+    /// loss is a sliding window, and a stall outlives the losses that stretched it, so the
+    /// deadline of a running stall never shrinks (ADR-13619).
+    stall_deadline_peak_ms: u64,
     /// Spreading a poll's ordinary unreliable datagrams over their lifetime (ADR-12283).
     spread: crate::spread::BurstSpread,
     unreliable_out: VecDeque<OutUnreliable>,
@@ -1676,6 +1682,7 @@ impl Connection {
             last_rx_ms: None,
             stall_checked_ms: 0,
             unparseable_in_stall: false,
+            stall_deadline_peak_ms: 0,
             spread: crate::spread::BurstSpread::default(),
             unreliable_out: VecDeque::new(),
             essential_out: VecDeque::new(),
@@ -1819,6 +1826,19 @@ impl Connection {
         self.reassembly_stall_base_at(now_ms)
             .saturating_mul(self.reassembly_stall_attempts())
             / REASSEMBLY_STALL_BASE_ATTEMPTS
+    }
+
+    /// [`Self::reassembly_stall_deadline_at`], never below the largest deadline a check of the
+    /// current stall enforced. While no stream waits the peak is 0. Once an authenticated packet
+    /// that does not parse arrives in the stall the peak is withheld with the loss stretch
+    /// (ADR-8764): what the sender's packet numbers stretched before must not outlive that.
+    fn reassembly_stall_enforced_at(&self, now_ms: u64) -> u64 {
+        let deadline = self.reassembly_stall_deadline_at(now_ms);
+        if self.unparseable_in_stall {
+            deadline
+        } else {
+            deadline.max(self.stall_deadline_peak_ms)
+        }
     }
 
     /// How far the peer's measured packet loss stretches the stall deadline, from 1 (no loss) to
@@ -2177,6 +2197,61 @@ impl Connection {
     /// Unsent records expire one tick after their first poll; no unreliable record is resent.
     pub fn send_essential(&mut self, bytes: Vec<u8>, header_bytes: usize) -> Result<(), SendError> {
         self.queue_unreliable(bytes, header_bytes, true).map(|_| ())
+    }
+
+    /// Whether [`Self::send`] (`Some(channel)`) or [`Self::send_essential`] (`None`) would queue a
+    /// message of `len` bytes, with the refusals they give, without queuing anything. With
+    /// `queues` false only what no wait can change is asked (the size limits and the stream):
+    /// the spectator hold asks that when it admits a message, and the whole question when the
+    /// message comes due (N-27, ADR-11576). The checks are the same as the two sends make.
+    pub(crate) fn admits(
+        &self,
+        channel: Option<Channel>,
+        len: usize,
+        header_bytes: usize,
+        queues: bool,
+    ) -> Result<(), SendError> {
+        let Some(stream) = channel.and_then(Channel::stream) else {
+            let essential = channel.is_none();
+            let max = self.max_unreliable_bytes(header_bytes);
+            if len > max {
+                return Err(SendError::TooLarge { len, max });
+            }
+            let held = self.unreliable_bytes[usize::from(essential)];
+            if queues && held + len + UNRELIABLE_OVERHEAD > MAX_UNRELIABLE_QUEUE_BYTES {
+                let queue = if essential {
+                    &self.essential_out
+                } else {
+                    &self.unreliable_out
+                };
+                return Err(SendError::Backpressure(queue.len()));
+            }
+            return Ok(());
+        };
+        let s = stream.index();
+        if s >= self.stream_table.len() {
+            return Err(SendError::UnknownStream(stream.0));
+        }
+        let max = self.config.max_reliable_message_bytes;
+        if len > max {
+            return Err(SendError::TooLarge { len, max });
+        }
+        let frag = self.fragment_bytes(header_bytes);
+        let count = len.div_ceil(frag).max(1);
+        if count > self.config.max_reliable_in_flight {
+            return Err(SendError::TooLarge {
+                len,
+                max: frag * self.config.max_reliable_in_flight,
+            });
+        }
+        if queues {
+            let st = &self.send_streams[s];
+            let queued = usize::from(st.next_id.wrapping_sub(st.floor_id));
+            if queued + count > self.config.max_reliable_in_flight {
+                return Err(SendError::Backpressure(queued));
+            }
+        }
+        Ok(())
     }
 
     /// Sets the unreliable queue lifetime to one tick at `tick_rate_hz` (17 ms by default).
@@ -4755,13 +4830,18 @@ impl Connection {
             longest = longest.max(st.stall_ms);
         }
         if !stalling {
-            // No stream waits: the next stall starts with the measured-loss stretch again.
+            // No stream waits: the next stall starts with the measured-loss stretch again, from
+            // its own deadline.
             self.unparseable_in_stall = false;
+            self.stall_deadline_peak_ms = 0;
         }
         // The loss-stretched deadline is never below the base one: only measure loss past it.
         self.stall_checked_ms = now_ms;
         let base = self.reassembly_stall_base_at(now_ms);
-        let deadline = self.reassembly_stall_deadline_at(now_ms);
+        let deadline = self.reassembly_stall_enforced_at(now_ms);
+        if stalling {
+            self.stall_deadline_peak_ms = deadline;
+        }
         if longest >= base && longest >= deadline {
             self.fail(LinkFailure::ReassemblyStalled);
             return Err(failure_error(LinkFailure::ReassemblyStalled));
@@ -5844,7 +5924,7 @@ impl Connection {
         stats.reliable_buffered_bytes = self.buffered_bytes;
         // As the latest stall check enforced it: before the first round-trip sample the bound of
         // the oldest unanswered packet's wait is part of the deadline (ADR-8658, ADR-8859).
-        stats.reassembly_stall_deadline_ms = self.reassembly_stall_deadline_at(self.stall_checked_ms);
+        stats.reassembly_stall_deadline_ms = self.reassembly_stall_enforced_at(self.stall_checked_ms);
         stats.failure = self.failure;
         stats.reliable_assembling_bytes = self.recv_streams.iter().map(|st| st.assembling.len()).sum();
         stats.reassembly_stall_ms = self.recv_streams.iter().map(|st| st.stall_ms).max().unwrap_or(0);
@@ -7107,6 +7187,56 @@ mod tests {
         };
         assert_eq!(c.failure(), Some(LinkFailure::ReassemblyStalled));
         assert_eq!(failed, base, "the unstretched deadline, not {stretched} ms");
+    }
+
+    /// ADR-13619: the measured loss is a sliding window of packet numbers, and a stall outlives
+    /// the losses that stretched its deadline. Behind a gap, a peer whose early packets were lost
+    /// and whose later ones all arrive keeps the stretched deadline until the stall ends: the
+    /// reported deadline never shrinks, and the link fails at the stretched deadline, not at the
+    /// shorter one the thinning losses would grant by then.
+    #[test]
+    fn a_running_stall_keeps_its_stretched_deadline_when_the_loss_window_clears() {
+        let mut c = Connection::new(LinkConfig::default());
+        let base = c.reassembly_stall_ms();
+        c.receive(&reliable_body(1, 1, true, 100), 0).expect("stored");
+        let ping = |seq: u16| {
+            let mut w = WireWriter::new();
+            w.u8(1);
+            w.u16(seq);
+            w.u8(RECORD_PING);
+            w.finish()
+        };
+        // Packet number 10 after 1: eight numbers lost, so the stretch is large.
+        c.receive(&ping(10), 0).expect("a ping");
+        let stretched = c.stats().reassembly_stall_deadline_ms;
+        assert!(
+            stretched > base,
+            "the losses stretch the deadline ({stretched} ms)"
+        );
+        let (mut now, mut seq) = (0u64, 10u16);
+        let mut reported = stretched;
+        let failed = loop {
+            now += 50;
+            seq += 1;
+            if c.receive(&ping(seq), now).is_err() {
+                break now;
+            }
+            let stats = c.stats();
+            assert!(
+                stats.reassembly_stall_deadline_ms >= reported,
+                "at {now} ms the deadline of a running stall shrank from {reported} ms to {} ms",
+                stats.reassembly_stall_deadline_ms
+            );
+            reported = stats.reassembly_stall_deadline_ms;
+            assert!(now < 20_000, "never stalled");
+        };
+        assert_eq!(c.failure(), Some(LinkFailure::ReassemblyStalled));
+        let recomputed = c.reassembly_stall_ms();
+        assert!(
+            recomputed < failed,
+            "the thinned losses alone would grant {recomputed} ms, under the stall that failed"
+        );
+        assert_eq!(failed, stretched, "the stretched deadline, not {base} ms");
     }
 
     /// ADR-8764: the same packets from a source nothing validated (ADR-8606) do not run the

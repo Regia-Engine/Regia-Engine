@@ -275,6 +275,67 @@ fn regular_file(metadata: &fs::Metadata) -> bool {
     metadata.is_file() && !metadata.file_type().is_symlink()
 }
 
+/// A pipeline-cache artifact whose header, length and `blake3` payload checksum all validated
+/// (ADR-11556).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ValidatedPipelineCache {
+    /// Parsed canonical cache key.
+    pub key: PipelineCacheKey,
+    /// Validated payload byte length.
+    pub payload_bytes: u64,
+    /// Hex-encoded `blake3` checksum of the payload.
+    pub blake3_hex: String,
+}
+
+/// Reason a pipeline-cache file failed full payload validation (ADR-11556).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PipelineCacheValidationError {
+    /// Stable error code (`report_sources_invalid_payload`).
+    pub code: &'static str,
+    /// Human-readable detail; not a stable protocol value.
+    pub message: String,
+}
+
+/// Validates a pipeline-cache file at `path` end-to-end: skips symlinks / Windows reparse points
+/// and non-regular files, enforces [`pipeline_cache::FPCH_MAX_BYTES`] and
+/// `options.max_header_bytes`, parses the canonical [`PipelineCacheKey`], checks the declared
+/// payload length against the file size, and verifies the streaming `blake3` payload checksum
+/// (ADR-11556).
+///
+/// # Errors
+///
+/// [`PipelineCacheValidationError`] with code `"report_sources_invalid_payload"` if the file is
+/// missing, non-regular, unreadable, malformed, truncated, oversized, or fails its checksum.
+pub fn validate_pipeline_cache(
+    path: &std::path::Path,
+    options: &ReportSourceOptions,
+) -> Result<ValidatedPipelineCache, PipelineCacheValidationError> {
+    // A closure parameter cannot use `impl Trait` (E0562 on Rust 1.99). A nested function can.
+    fn invalid(message: impl Into<String>) -> PipelineCacheValidationError {
+        PipelineCacheValidationError {
+            code: "report_sources_invalid_payload",
+            message: message.into(),
+        }
+    }
+    let link_meta = fs::symlink_metadata(path).map_err(|err| invalid(err.to_string()))?;
+    if !regular_file(&link_meta) {
+        return Err(invalid("cache entry is not a regular file"));
+    }
+    let file = fs::File::open(path).map_err(|err| invalid(err.to_string()))?;
+    let open_meta = file.metadata().map_err(|err| invalid(err.to_string()))?;
+    if !open_meta.is_file() {
+        return Err(invalid("opened cache target is not a regular file"));
+    }
+    let (key, payload_bytes, blake3_hex) =
+        pipeline_cache::validate_reader(file, open_meta.len(), options.max_header_bytes)
+            .map_err(|reason| invalid(reason.to_string()))?;
+    Ok(ValidatedPipelineCache {
+        key,
+        payload_bytes,
+        blake3_hex,
+    })
+}
+
 fn read_key(path: &std::path::Path, limit: usize) -> Result<PipelineCacheKey, (&'static str, String)> {
     let mut bytes = Vec::new();
     fs::File::open(path)

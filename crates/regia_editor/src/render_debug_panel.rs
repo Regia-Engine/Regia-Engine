@@ -143,6 +143,7 @@ pub fn body(ui: &mut egui::Ui, world: &mut World) {
                         ("Atmosphere", g.atmosphere_ms),
                         ("Clouds", g.clouds_ms),
                         ("Fog", g.fog_ms),
+                        ("Water", g.water_ms),
                         ("Post", g.post_ms),
                     ] {
                         ui.label(name);

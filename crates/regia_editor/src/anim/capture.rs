@@ -17,6 +17,10 @@ pub enum AnimPanel {
     Skeleton,
     /// The locomotion test bed (ADR-8806).
     Locomotion,
+    /// The montage timeline and character preview.
+    Montage,
+    /// The retarget editor with source and target previews.
+    Retarget,
 }
 
 impl AnimPanel {
@@ -24,10 +28,12 @@ impl AnimPanel {
     #[must_use]
     pub fn parse(name: &str) -> Option<Self> {
         match name.trim_start_matches("anim_").trim_start_matches("anim-") {
-            "graph" | "state_machine" => Some(Self::Graph),
+            "graph" | "state_machine" | "blend_space" => Some(Self::Graph),
             "clip" | "timeline" | "curves" => Some(Self::Clip),
             "skeleton" => Some(Self::Skeleton),
             "locomotion" | "locomotion_test_bed" => Some(Self::Locomotion),
+            "montage" => Some(Self::Montage),
+            "retarget" => Some(Self::Retarget),
             _ => None,
         }
     }
@@ -39,6 +45,8 @@ impl AnimPanel {
             Self::Clip => super::clip_panel::anim_clip_panel(ui, world, device),
             Self::Skeleton => super::skeleton_panel::anim_skeleton_panel(ui, world, device),
             Self::Locomotion => super::locomotion_panel::anim_locomotion_panel(ui, world),
+            Self::Montage => crate::montage_panel::montage_panel_with_device(ui, world, device),
+            Self::Retarget => super::retarget_panel::retarget_panel_with_device(ui, world, device),
         }
     }
 }
@@ -225,7 +233,7 @@ pub fn capture_anim_panel(
     panel: AnimPanel,
     size: [u32; 2],
 ) -> Result<egui::ColorImage, String> {
-    // Three frames: egui measures on the first, the preview texture appears on the second.
+    // Give egui a layout frame and the worker time for mesh preparation followed by rendering.
     render_ui_offscreen(device, size, 3, |ui| panel.draw(ui, world, Some(device)))
 }
 

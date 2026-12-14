@@ -197,3 +197,12 @@ a replacement surface gets one new initial attempt. A failed attempt never ackno
 presentation or reveals the window. `WindowReveal::Hidden` still keeps it hidden.
 An acquire before attaching the Metal layer to a window consumes the same initial attempt;
 attaching the already-used surface does not reset it.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One minimal call per method on this page that is not already shown in a fence above:
+
+```json
+stage.current
+```

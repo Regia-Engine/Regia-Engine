@@ -104,6 +104,15 @@ pub trait ModWorld {
     fn component_cost(&mut self) -> u64 {
         1
     }
+    /// The value of metadata entry `key` of `entity` (the editor's Metadata section, saved with the
+    /// level); `None` for a dead entity or a missing key.
+    fn metadata(&mut self, _entity: u64, _key: &str) -> Option<crate::ScriptValue> {
+        None
+    }
+    /// The metadata keys of `entity`, in order; empty for a dead entity or one without metadata.
+    fn metadata_keys(&mut self, _entity: u64) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 /// A world with nothing in it: every lookup misses and nothing spawns. Used when a mod call has
@@ -360,5 +369,19 @@ impl ModWorld for JournalWorld<'_> {
 
     fn component_cost(&mut self) -> u64 {
         self.inner.component_cost()
+    }
+
+    fn metadata(&mut self, entity: u64, key: &str) -> Option<crate::ScriptValue> {
+        if self.is_held(entity) {
+            return None;
+        }
+        self.inner.metadata(entity, key)
+    }
+
+    fn metadata_keys(&mut self, entity: u64) -> Vec<String> {
+        if self.is_held(entity) {
+            return Vec::new();
+        }
+        self.inner.metadata_keys(entity)
     }
 }

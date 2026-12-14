@@ -87,7 +87,10 @@ the start of the entity's next tick).
 
 The `LogicGraphStatus`: `{ running, paused, ticks, evaluations, rules: [{ name, fires, matches,
 last_fired_tick, cooldown_remaining, chain_busy }], locals: { name: value }, world: { "<board>/<key>":
-value }, trace: [line] }` (`world` holds the graph's declared boards, at most 64 entries). The
+value }, trace: [line] }` (`world` holds the graph's declared boards, at most 64 entries). With
+`scopes: true` the answer adds `scopes: { world, locals, entity, boards }`: the declared board names,
+every local, the entity's `Blackboard` and the declared boards' values, uncapped (a debugger's paused
+snapshot; values are bool, number, string, `[x, y, z]` or `{ "entity": bits }`). The
 same component is reflected, so `play.wait_until` can wait on it:
 
 ```json
@@ -101,16 +104,26 @@ Trace lines read `tick N: <kind> <detail>` with kinds `event_received`, `rule_ma
 lines, oldest first). An event no rule listens for is traced as
 `event_received <name> (dropped: no rule)`.
 
-### `logic.debug { entity, pause_on_rule?, pause_on_event?, disabled? }` (development builds)
+### `logic.list { defs? }`
+
+Every entity with a `LogicGraph`, in id order: `{ graphs: [{ entity, fingerprint, rules, running,
+paused, ticks, source, debug: { pause_on_rule, pause_on_event, disabled }, def? }] }`. `fingerprint`
+is `LogicGraphDef::fingerprint` as 16 hex digits (equal definitions share it, so a debugger finds the
+graphs that run an open file without reading their text), `source` the project file a
+`LogicGraphRef` names (or null), `debug` the `logic.debug` lists, `def` (with `defs: true`) the
+definition as RON text.
+
+### `logic.debug { entity, pause_on_rule?, pause_on_event?, disabled? }`
 
 Breakpoints and disabled rules (spec 102 § 9 and § 13 P4), held in the entity's `LogicGraphDebug`
-component (reflected, never saved in the asset, compiled out of shipping builds): a fire of a rule
+component (reflected, never saved in the asset; compiled into every build profile, release included,
+ADR-13195): a fire of a rule
 named in `pause_on_rule`, or an inbox event named in `pause_on_event` (only `EntityEvent` inbox
 events, never a timer, watch or start), pauses the graph **at the end of that tick** (the rest of the
 tick still runs) and traces `breakpoint rule <name>` / `breakpoint event <name>`. Rules named in
 `disabled` never match (no evaluation, no trace line). Omitted lists keep their value; an empty list
 clears one. Result: `{ pause_on_rule, pause_on_event, disabled }`. Advance with `logic.control step`,
-continue with `resume`. A shipping build answers `dev_only`.
+continue with `resume`. A graph without the component costs nothing extra per tick.
 
 ## Error reasons
 
@@ -132,7 +145,7 @@ continue with `resume`. A shipping build answers `dev_only`.
 | `unsupported_feature` | compile, reload | not raised since phase 3 (it named the then-unbuilt world list and sequence, net and input arms); kept so clients that match on it still parse |
 | `board_not_found` | world | no world blackboard has that name (a graph creates its declared boards on its first tick) |
 | `rule_not_found` | debug | a name in `pause_on_rule` or `disabled` is not a rule of the graph |
-| `dev_only` | debug | a shipping build (`logic.debug` is compiled for development builds only) |
+| `dev_only` | debug | no longer raised: `logic.debug` is in every build profile (ADR-13195); kept so clients that match on it still parse |
 
 `dangling_wire` is an editor issue code (below). `missing_param`, `entity_not_found`, `no_logic_graph`
 and `bad_value` (a list that is not an array of names, an empty event name) apply to `logic.debug` too.
@@ -253,7 +266,7 @@ by the merge gate with the other editor tests) is the agent's whole session over
 `editor.open_asset` → `editor.logic_state { palette }` → `editor.logic_edit` (two rules; a refused `pin_type` wire;
 an extra rule taken back by `editor.undo`) → `editor.logic_validate` → `editor.logic_save` → the saved file runs:
 `logic.emit`, `play.wait_until` on `LogicGraphStatus`, `logic.status` → `logic.debug` breakpoint, `logic.control
-step` / `resume`, a disabled rule (development builds) → an edit saved and applied with `logic.reload { path }`
+step` / `resume`, a disabled rule → an edit saved and applied with `logic.reload { path }`
 (`kept`, locals carried over) → `editor.open_asset` reopens the file clean. Copy it as a template for scripts of
 your own.
 
@@ -375,7 +388,7 @@ Each rule is checked on its own, so one bad rule does not hide another's problem
 | `dangling_wire` | a condition or action node is not wired to any event (the canvas only; a file has none) |
 | `duplicate_name` | two rules (or two locals) share a name |
 | `too_many_rules`, `too_many_actions`, `condition_too_deep` | past the § 3 limits (256 rules, 16 actions, depth 16) |
-| `unknown_task` | an action's task is neither built-in nor registered (a **warning** when the editor has no task registry loaded; the integration actions `logic::PlaySequence`, `logic::StopSequence` and `logic::PlayCue` are known then, ADR-10294) |
+| `unknown_task` | an action's task is neither built-in nor registered (a **warning** when the editor has no task registry loaded and the project has no game crate; the integration actions `logic::PlaySequence`, `logic::StopSequence` and `logic::PlayCue` are known then, ADR-10294; with a game crate the binding catalog is checked and an unknown task is an **error**, ADR-13127) |
 | `unknown_scope` | a key's prefix is not `local/`, `entity/` or none |
 | `bad_value`, `bad_op`, `missing_param` | as for `logic.compile` (an empty rule name, a zero timer period, a built-in's parameters) |
 | `unsupported_feature` | not raised since phase 3 (see the method reasons above) |
@@ -417,12 +430,12 @@ play-world API; these are the editor's.
 fired chains in one pass (`LogicGraph::tick`); it can stop only between ticks. So the finest step
 past `step` (one tick) is **Step to the next fired rule**: `editor.logic_edit { control:
 "step_to_fire" }` resumes the watched graph with a temporary breakpoint on every rule and pauses at
-the end of the first tick in which any rule fires (development builds; the temporary entries leave
+the end of the first tick in which any rule fires (the temporary entries leave
 the debug lists once it paused).
 
 **Breakpoints are per user.** They live in `<project>/.regia/logic_breakpoints.ron` (keyed by the
-graph's project-relative path, `format_version: 1`), never in the `.logic.ron`, and apply only in
-development builds (they ride on `LogicGraphDebug`, which a shipping build compiles out). While the
+graph's project-relative path, `format_version: 1`), never in the `.logic.ron`, and apply in every
+build profile, release included (they ride on `LogicGraphDebug`, ADR-13195). While the
 game plays, the editor adds the open file's enabled breakpoints to the `LogicGraphDebug` of every
 graph running that file and removes only what it added, so entries set with `logic.debug` stay.
 **Debug-instance filter.** With two or more instances of the file running, the live view's instance
@@ -482,8 +495,8 @@ must be saved (breakpoints belong to its file). Result `{ exists, breakpoints }`
 
 `{ graph, file, applies, rules: [{ name, enabled, node }], events: [{ name, enabled, node }], hits,
 step_to_fire, error }`: `node` is the event node Go to selects, `hits` the breakpoints that paused the
-watched graph on its newest tick (`rule <name>`, `event <name>`), `applies` false in a shipping
-build, `error` why the file could not be read.
+watched graph on its newest tick (`rule <name>`, `event <name>`), `applies` true (breakpoints apply
+in every build profile), `error` why the file could not be read.
 
 ### `editor.logic_watch { add?, remove?, add_condition?, remove_condition?, live? }`
 
@@ -497,6 +510,51 @@ snapshot: { entity, tick, paused } | null, refreshes }`; a value is the `Debug` 
 While the watched graph is paused: evaluates a condition in the graph's own syntax (a `Condition` in
 RON, as the inspector's Condition field takes it, e.g. `Compare(key: "local/n", op: Gt, value:
 0.0)`) over the paused instance. `{ value, entity, tick }`.
+
+### `editor.logic_debug_target { target?, dir? }`
+
+Which game the debugger attaches to (ADR-13195). `target`: `auto` (the default: the play-in-editor
+session while one runs, else a standalone game the editor launched), `play` (play-in-editor only) or
+`launch` (the launched game only). A launched game, release builds included, is reached through its
+own agent server (the per-launch directory the editor hands it in `REGIA_AGENT_DIR`), so
+breakpoints, Step, Continue, Step to the next fired rule, the Watch list, the evaluate box, hover
+values and wire pulses work on it as on play-in-editor. `dir` sets that directory by hand (a game
+started outside the editor with its agent server on); an empty string clears it. The editor talks to
+the game on its own thread, one round trip in flight at a time: the queued `logic.debug` writes and
+`logic.control` op, then `logic.list` and the watched graph's `logic.status` (with `scopes` while it
+is paused or Live is on). A lost connection is retried every 30 editor frames.
+
+Result `{ target, dir, dir_override, attached, connected, error, answers, watched, graphs: [{ entity,
+fingerprint, rules, running, paused, ticks, runs_open_file }] }`: `dir` the directory attached to
+(null: not attached), `answers` the round trips answered so far, `watched` the graph entity the live
+view shows, `runs_open_file` whether the graph runs the open file (its fingerprint equals the open
+document's or its last save's). The panel's **Debug target** picker in the Live column sets
+`target`.
+
+### `editor.logic_hover { node, pin? | wire }`
+
+What a pin or a wire carries on the watched graph: the text of the canvas tooltip a pin label or a
+wire shows under the pointer (the tooltip shows while the game plays or is paused), and of the
+**Pin values of #N** section the Live column shows for the selected node (the keyboard path: select
+the node in the Nodes list, Tab to the section, Enter opens it). `pin` is `in` or `out` (default
+`out`; an event node has only `out`); `wire: [from, to]` answers the source's out pin.
+
+Result `{ node, pin, wire?, kind, rule, tick, flow, activity, fires, guard, guard_error?, bindings:
+[{ name, value?, error? }], snapshot_tick, paused, lines }`:
+
+| Key | Meaning |
+|---|---|
+| `kind` | `event`, `condition` or `action` |
+| `rule` | the rule the node belongs to (null: no event reaches it) |
+| `tick`, `activity` | the newest traced tick and what the rule did on it: `fired`, `matched` (held, but a cooldown or busy chain kept it from running), `rejected`, `failed`, or null (idle) |
+| `flow` | whether the rule's flow passed the pin on `tick`: an event's out pin when the rule ran, a condition's pins up to the guard's verdict, an action's in pin once it started, an action's out pin once the next action started (null for the newest started action: the trace records starts, not ends) |
+| `fires` | the rule's fires since the graph started |
+| `guard`, `guard_error` | the guard up to the pin (the conditions before it; a condition's out pin includes itself) evaluated on the paused (or Live) scopes now, or why it cannot be |
+| `bindings` | an action in pin's parameters as the task receives them now: a literal's value, a key binding's value read from the scopes (`<value> (from <key>)`) |
+| `snapshot_tick`, `paused` | the scope copy `guard` and `bindings` come from |
+| `lines` | the tooltip's lines |
+
+With no play session or launched game the value is the node's rule and a line saying how to get one.
 
 ### `editor.logic_goto_node { node, path?, focus? }`
 
@@ -563,9 +621,12 @@ AccessKit `Canvas` node named "Logic graph canvas, N nodes". Test:
 | Reason | Methods | Meaning |
 |---|---|---|
 | `no_graph_open` | every method here | nothing is open |
-| `missing_param` | palette_search, variable_*, breakpoint_set, evaluate, goto_node | a required parameter is missing |
+| `missing_param` | palette_search, variable_*, breakpoint_set, evaluate, goto_node, hover | a required parameter is missing (`hover`: neither `node` nor `wire`) |
 | `unknown_node` | palette_search, goto_node | no such node |
-| `bad_value` | palette_search, variable_set, breakpoint_set, watch, evaluate | `side`, `type`, `default`, `kind` or a name is not valid; an empty event name |
+| `bad_value` | palette_search, variable_set, breakpoint_set, watch, evaluate, hover, debug_target | `side`, `type`, `default`, `kind` or a name is not valid; an empty event name; `pin` is not `in` or `out`; `wire` is not `[from, to]`; `dir` is not a string |
+| `bad_target` | debug_target | `target` is not `auto`, `play` or `launch` |
+| `no_such_pin` | hover | the node does not exist, or has no such pin (an event's `in`) |
+| `no_such_wire` | hover | the open graph has no wire `from → to` |
 | `bad_scope` | variable_set, variable_remove | `scope` is not `local`, `world` or `entity` |
 | `bad_name` | variable_set, variable_remove | a name is empty or has a `/` (a world variable is `<board>/<key>`, both non-empty; a rename keeps the board) |
 | `duplicate_name` | variable_set | `rename_to` names an existing local, board, world variable or entity variable |
@@ -629,6 +690,78 @@ Needs no graph open.
 | `open_failed` | the file could not be opened |
 | `unknown_node` | the row's node is gone from the open graph (edited since) |
 | `no_editor` | `open` names a code row |
+
+## Binding pickers and New handler (LOG-11, COD-03, ADR-13127)
+
+The inspector binds an event or action node by picking from lists instead of typing RON. An event
+node has an **Event kind** list (Start, Timer, Key changed, Entity event, Sequence marker, Net
+message, Input action) and, per kind, a picker or field: the entity-event name is picked from the
+known events (or typed in **New event name**), a changed key from the graph's variables, timer
+ticks with number fields. An action node lists its parameters under **Parameters**: each one is a
+value of a chosen type (bool, int, float, string) or a variable picked from the graph's
+variables with their types (`local/health (int)`); **Add a parameter of this task** offers the parameters
+the task is known to take (required ones marked). The task picker lists every known task path. **Advanced: event as RON** and **Advanced: parameters as RON**
+keep the text fields for anything the pickers do not cover. Every commit is one undo step.
+
+The lists come from the binding catalog, built when the panel or a method first needs it and again on
+**Rescan code** (never per frame; a file whose bytes are unchanged is not parsed again):
+
+| List | Sources |
+|---|---|
+| tasks | the built-in `logic::*` tasks, the sequencer and audio actions, the engine tasks (`regia_ai::MoveTo`, `logic::CallLua`, the match-rules tasks), the editor's task registry, and the game crate (`<project>/game`): a `#[derive(…BtTask…)]` type is `<crate>::<module>::<Type>`, a `::` string literal on a `register_factory(` or `mark_presentation(` line is a path as written |
+| events | the project's `.logic.ron` files (events received and emitted) and the game code's inbox pushes, as Find usages reads them |
+| variables | the open graph's locals, declared world variables and entity keys, with their types |
+| parameters | the built-in tasks' (as their compiler checks them), the integration actions' and the bridge tasks'; a game task's parameters are whatever its code reads, so none are listed |
+
+Once a game crate was found (`game/Cargo.toml` with a `[package] name`), an action naming a task path
+outside the list is an `unknown_task` **error**: the panel, the Problems panel and `editor.logic_state`
+list it, and `editor.logic_save` refuses the graph. Without a game crate the list is incomplete and an
+unknown task stays a warning.
+
+**New handler** (an action node; type a name in **New handler type name**, then the button) writes a task stub into the game crate
+and points the action at it:
+
+- `game/src/logic_handlers.rs` is created on first use with a `register(registry: &mut BtTaskRegistry)`
+  function. Each handler adds `registry.register_factory("<crate>::logic_handlers::<Name>", …)` above
+  its `// REGIA:LOGIC_HANDLERS` marker and a unit type implementing `BtTask` whose `tick` returns
+  `BtStatus::Success`.
+- `pub mod logic_handlers;` is added to `lib.rs` (or `main.rs`) above the `// REGIA:SCRIPTS` marker
+  once.
+- The action's task becomes the new path: one undo step. Undo leaves the written code; the editor
+  does not edit game code after writing the stub.
+- The external code editor opens at the stub's body (the same command as a log link).
+
+The game calls `logic_handlers::register(&mut registry)` from its plugin with the app's
+`BtTaskRegistry`; the answer's `wired` says whether any game file does yet.
+
+### `editor.logic_binding_catalog { refresh?, node? }`
+
+Result `{ tasks: [{ path, source, file?, line? }], events, variables: [{ key, type, scope }],
+game_crate: { name, dir } | null, authoritative, files_scanned, revision }`. `source` is `builtin`,
+`integration`, `engine`, `registry` or `code`; `file` and `line` (project-relative, 1-based) are set
+for code tasks. `type` is `bool`, `int`, `float`, `string` or `null` (an entity key without a declared
+default). `refresh: true` rescans first (the Rescan code button). With `node` (an action of the open
+graph) the answer adds `node`, `task`, `params: [{ name, kind, required, choices? }]` (`kind` is
+`key`, `event`, `entity`, `choice`, `asset` or `any`) and `set`, the keys the node sets now. Needs no
+graph open without `node`.
+
+### `editor.logic_new_handler { node, name, open?, dry_run? }`
+
+Result `{ task, path, line, created_file, module_added, wired, dry_run, opened, command?, open_error?,
+text }`: `path` is project-relative, `line` the stub's body line, `text` the handlers file as written.
+`open: true` starts the code editor as the button does (default false); a failure to start it is
+`open_error`, not an error. `dry_run: true` answers the same without writing or editing.
+
+| Reason | Meaning |
+|---|---|
+| `missing_param` | no `node` or no `name` |
+| `bad_value` | `node` not a node id, `name` not a string |
+| `bad_name` | `name` is not a type name (a capital letter, then letters, digits or `_`) |
+| `unknown_node` | no such node in the open graph |
+| `not_an_action` | the node is an event or condition |
+| `no_game_crate` | no `game/Cargo.toml` with a package name, or no `lib.rs` / `main.rs` |
+| `handler_exists` | the handlers file declares `name` already, or another file declares the task path |
+| `write_failed` | a file could not be read or written, or the handlers file lost its marker |
 
 ## Graphs on prefab and level entities
 
@@ -727,4 +860,40 @@ tick.
 (name: "open_gate", event: EntityEvent("match.flag_captured"),
  condition: Compare(key: "match_flag_captured_team", op: Eq, value: 1.0),
  actions: [(task: "logic::DisableEntity", set: { "target": BbRef("door") })])
+```
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+editor.logic_breakpoint_list
+editor.logic_breakpoint_set {"kind": "<kind>", "name": "<name>"}
+editor.logic_edit
+editor.logic_evaluate {"expression": "<expression>"}
+editor.logic_find_usages
+editor.logic_goto_node {"node": 4294967301}
+editor.logic_open
+editor.logic_palette_search {"query": "<query>", "from": 4294967301}
+editor.logic_save
+editor.logic_state
+editor.logic_validate
+editor.logic_variable_remove {"scope": "local", "name": "<name>"}
+editor.logic_variables
+editor.logic_variable_set {"scope": "local", "name": "<name>"}
+editor.logic_watch
+logic.compile {"path": "logic/gatehouse.logic.ron"}
+logic.control {"entity": 4294967301, "op": "pause"}
+logic.debug {"entity": 4294967301, "pause_on_rule": ["open_door"]}
+logic.emit {"entity": 4294967301, "event": "trigger_enter"}
+logic.reload {"entity": 4294967301, "path": "logic/gatehouse.logic.ron"}
+logic.status {"entity": 4294967301}
+logic.world {"board": "gatehouse"}
+logic.world_set {"board": "gatehouse", "key": "alarm", "value": true}
+editor.logic_binding_catalog
+editor.logic_debug_target
+editor.logic_hover
+editor.logic_new_handler {"node": 1.0, "name": "<name>"}
+logic.list
 ```

@@ -57,6 +57,8 @@ pub(super) struct OutdoorInputs<'a> {
     pub(super) taau_frozen: bool,
     /// The frame has a static-screen cache key (the composite is copied before blending).
     pub(super) screen_keyed: bool,
+    /// Viewport `[x, y, width, height]` of the internal HDR target.
+    pub(super) viewport: [f32; 4],
 }
 
 impl FrameRenderer {
@@ -134,6 +136,7 @@ impl FrameRenderer {
             prepared_sky,
             taau_frozen,
             screen_keyed,
+            viewport,
         } = *inputs;
         let mut outdoor_written = 0u32;
         let outdoor_hdr = samples == 1 && linear_hdr;
@@ -143,6 +146,7 @@ impl FrameRenderer {
         // without volumetric fog (ADR-1394).
         let mist_only = self.outdoor.plan_mist(scene.quality.volumetric_fog);
         let run_fog = outdoor_hdr && (scene.quality.volumetric_fog || mist_only) && self.outdoor.wants_fog();
+        let run_volumes = outdoor_hdr && !self.capturing_probe && self.sparse_volumes.active();
         if outdoor_hdr {
             let target = (
                 color_format,
@@ -155,11 +159,11 @@ impl FrameRenderer {
         }
         crate::pipeline_warm::warm_checkpoint()?;
         // The static-screen cache holds the SSGI/SSR composite, which is `shaded`, including
-        // the sky background. Aerial perspective, clouds and froxel fog blend into a copy, or a held
-        // camera blended them again onto last frame's every frame (the haze over a held
-        // canyon wall brightened 126 → 191 levels in 40 frames, then dropped back the
-        // frame the camera moved).
-        if (run_atmo || run_clouds || run_fog)
+        // the sky background. Aerial perspective, clouds, froxel fog and sparse volumes blend
+        // into a copy, or a held camera blended them again onto last frame's every frame (the
+        // haze over a held canyon wall brightened 126 → 191 levels in 40 frames, then dropped
+        // back the frame the camera moved).
+        if (run_atmo || run_clouds || run_fog || run_volumes)
             && !taau_frozen
             && screen_keyed
             && let Some(cached) = shaded.clone()
@@ -270,6 +274,32 @@ impl FrameRenderer {
                 }
             }
             set_ts.write(encoder, OUTDOOR_QUERY_BASE + 6);
+        }
+        // Sparse density volumes composite over the fogged/clouded plate so outdoor fog and
+        // clouds do not treat volume radiance as an opaque far-plane surface (ADR-11222).
+        if run_volumes
+            && !taau_frozen
+            && let Some(color) = shaded.as_ref()
+        {
+            let ambient = [scene.ambient_lux / std::f32::consts::PI; 3];
+            self.sparse_volumes.record(
+                d,
+                q,
+                encoder,
+                crate::sparse_volumes::gpu::View {
+                    color,
+                    depth: depth_view,
+                    format: color_format,
+                    view_proj,
+                    eye: scene.eye,
+                    viewport,
+                    pre_exposure,
+                    far: scene.far,
+                    sun: *directional,
+                    ambient,
+                    gi: self.gi_field.as_ref(),
+                },
+            );
         }
         Ok(shaded)
     }

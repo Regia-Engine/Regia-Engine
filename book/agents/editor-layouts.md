@@ -224,3 +224,20 @@ English/protocol values (spec 126 § 3.2).
 view-request statuses, translated argument ordering, user names, and source-language replies
 through the registered `editor.command` handler. The review proof remains in
 `workspaces::tests::workspace_command_and_status_text_follow_pseudo_localization`.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+editor.feature_profile_get
+editor.layout_delete {"name": "<name>"}
+editor.layout_join {"from": "<from>", "into": "<into>"}
+editor.layout_list
+editor.layout_swap {"from": "<from>", "with": "<with>"}
+editor.maximize_panel
+editor.panel_replace {"to": "<to>"}
+editor.tab_overflow
+editor.workspace_list
+```

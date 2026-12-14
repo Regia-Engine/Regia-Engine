@@ -149,7 +149,9 @@ in raw files, so a pack that ships a layout ships its components.
   (and re-expands it, so edits show at once).
 - **Inspector:** an instance shows its component's parameters with their types and defaults; editing
   one is a `params.<name>` edit (null resets to the default).
-- **Hierarchy:** an instance's expanded nodes are listed under it, dimmed and read only.
+- **Hierarchy:** an instance's expanded nodes are listed under it, dimmed and read only, each with a
+  **Copy to document** action (also in the instance's inspector header) that materializes the
+  component into ordinary editable nodes in one undo step and selects that child (SP-37, ADR-12124).
 - **Previews:** the CPU and GPU previews draw the expanded document, so instances look as they do at
   run time.
 
@@ -163,6 +165,7 @@ in raw files, so a pack that ships a layout ships its components.
 | `editor.ui_designer_enter_component` | write | `{node}`: open the instance's component |
 | `editor.ui_designer_return` | write | back to the document that entered |
 | `editor.ui_designer_instances` | read | the open document's instances, their expansion and diagnostics |
+| `editor.ui_designer_copy_to_document` | write | `{node, child?, item?, mode?, parent?, index?}`: copy generated children of a component instance or repeat host into the document as ordinary editable nodes in one undo step (SP-37, ADR-12124) |
 
 ## 8. Tests and acceptance
 
@@ -177,4 +180,4 @@ as references. Fuzz: `ui_ron` target fixtures cover the v8 fields.
 ## 9. Out of scope
 
 Instance overrides of arbitrary fields (only declared parameters change), field-wise style merging,
-string interpolation inside text (`"{label}"`), and runtime-switchable components.
+string interpolation inside text (`"{label}"`), and runtime-switchable components. Parked (O-SPECOUT, ADR-10625).

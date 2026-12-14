@@ -425,6 +425,7 @@ Editor methods (`book/agents/ui-designer.md`), all through `editor.*`:
 | `editor.ui_designer_preview {size?, safe_area?, locale?, pseudo?, samples?, repeat_count?}` | read | The laid-out frame (rects per node) and `lists` (virtualized list state) |
 | `editor.ui_designer_render {size?, safe_area?, locale?, pseudo?, samples?, repeat_count?, theme?}` | read | The themed preview as a PNG (`width`, `height`, `theme`, `drawn_pixels`, `png_base64`) |
 | `editor.ui_designer_save {path?, canonical?}` | assets | Write the document (§ 4.5) |
+| `editor.ui_designer_copy_to_document {node, child?, item?, mode?, parent?, index?}` | edit_scene | Copy generated children of a component instance (`use`) or repeat host (`repeat`) into the document as ordinary editable nodes in one undo step (SP-37, ADR-12124); `mode: "copy"` refuses a destination inside the generator (ADR-12321) |
 
 Runtime: `ui.collection_state {keys?}` reports per repeat node its source, key path, instance count, what its last pass
 did (`spawned`, `despawned`, `moved`, `touched`, `recycled`; `passes` counts the frames the model or, for a
@@ -496,7 +497,7 @@ document and settings (layout is deterministic for equal inputs).
 ## 8. Platforms
 
 The runtime half is plain ECS + reflection: Linux, Windows and Android aarch64 alike (no platform code). The
-designer is editor-only (desktop: Linux, Windows; macOS testing-only). `regia_editor` stays out of every runtime
+designer is editor-only (desktop: Linux, Windows; macOS a shipping platform, ADR-8821; `crates/regia_editor/src/os_input_macos.rs`). `regia_editor` stays out of every runtime
 crate's dependency tree.
 
 ## 9. Performance budget
@@ -606,8 +607,11 @@ W12 parity P-263, P-257 and P-268 implement the adopted UI addendum §§ 13.7–
   layout/text edits never save files. Explicit Copy to document checks the exact source node
   and spawn-time values, then uses one undoable designer batch and its existing atomic save.
   Generated repeat children and expanded component internals without an exact inline origin
-  remain live-editable; deciding whether a copy edits a template, parameter or instance override
-  is deferred rather than choosing an authoring destination implicitly.
+  remain live-editable; deciding whether a live inspector copy edits a template, parameter or
+  instance override stays explicit rather than implicit. In the UI designer (SP-37, ADR-12124),
+  generated component and repeat children can be copied into the document as ordinary editable
+  nodes via the **Copy to document** controls and `editor.ui_designer_copy_to_document` (one undo
+  step; undo restores the generated component instance or repeat host, and save/load round-trips).
 
 Agent contracts and error codes are in `book/agents/ui-designer.md` and
 `book/agents/ui-inspector.md`: `editor.ui_designer_preview` adds `interactive` and `input`;

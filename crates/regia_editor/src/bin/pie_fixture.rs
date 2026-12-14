@@ -11,7 +11,11 @@
 //!   and prints each state change. When `REGIA_PIE_FIXTURE_CRASH` names this client it exits with
 //!   code 70 (the crash code of spec 76 § 5) once in game.
 //!
-//! Both print the play-in-editor environment they received, so a test can see it arrived.
+//! Both print the play-in-editor environment they received (with `REGIA_DEBUG_OVERLAYS`), so a test
+//! can see it arrived, and an `instance …` line with their per-instance settings (ADR-13432):
+//! command-line arguments, tags, window size and position, gamepad, audio device, fixed frame rate
+//! and debug tint. The server reads console lines from standard input with `--console`; a client
+//! started with `REGIA_PIE_CONSOLE=1` prints each standard-input line back as `<name> console <line>`.
 //!
 //! With `REGIA_PIE_FIXTURE_PROFILE` set, each process also runs the agent protocol (in the
 //! directory `REGIA_AGENT_DIR` names, as a game with the `agent` feature does) with a frame
@@ -178,13 +182,51 @@ fn say(line: &str) {
 
 fn pie_env_line(role: &str) -> String {
     format!(
-        "{role} pie mode {} level {} conditioner {} seed {} title {}",
+        "{role} pie mode {} level {} conditioner {} seed {} title {} overlays {}",
         var(dev_server::PIE_MODE_ENV).unwrap_or_default(),
         var(dev_server::PIE_LEVEL_ENV).unwrap_or_default(),
         var(dev_server::CONDITIONER_ENV).unwrap_or_default(),
         var(dev_server::CONDITIONER_SEED_ENV).unwrap_or_default(),
         var(dev_server::TITLE_ENV).unwrap_or_else(|| "-".to_owned()),
+        var(regia_framework::launch_overlays::ENV).unwrap_or_else(|| "-".to_owned()),
     )
+}
+
+fn instance_line(role: &str) -> String {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let field = |key: &str| var(key).unwrap_or_else(|| "-".to_owned());
+    format!(
+        "{role} instance args [{}] tags {} size {} pos {} gamepad {} audio {} fps {} tint {}",
+        args.join(" "),
+        field(dev_server::PIE_TAGS_ENV),
+        field(dev_server::WINDOW_SIZE_ENV),
+        field(dev_server::WINDOW_POS_ENV),
+        field(dev_server::GAMEPAD_ENV),
+        var(dev_server::AUDIO_DEVICE_ENV).unwrap_or_else(|| field("REGIA_AUDIO")),
+        field(dev_server::FIXED_FPS_ENV),
+        field(dev_server::DEBUG_TINT_ENV),
+    )
+}
+
+/// A client's console input: standard-input lines, when the editor asked for it.
+fn console_inbox() -> Option<std::sync::mpsc::Receiver<String>> {
+    if var(dev_server::PIE_CONSOLE_ENV).as_deref() != Some("1") {
+        return None;
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("pie-fixture-console".into())
+        .spawn(move || {
+            use std::io::BufRead;
+            for line in std::io::stdin().lock().lines() {
+                let Ok(line) = line else { break };
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        })
+        .ok()?;
+    Some(rx)
 }
 
 fn exit(code: i32) -> ExitCode {
@@ -215,6 +257,8 @@ fn server() -> ExitCode {
         }
     };
     say(&pie_env_line("server"));
+    say(&instance_line("server"));
+    host.spawn_stdin_console();
     let mut agent = if want_agent { AgentSide::from_env() } else { None };
     let mut game = SessionOnlyGame::new(NetSession::default());
     if let Err(err) = host.start(&mut game, HostTransport::Udp) {
@@ -240,6 +284,8 @@ fn server() -> ExitCode {
 fn client(addr: &str) -> ExitCode {
     let name = var(dev_server::NAME_ENV).unwrap_or_else(|| "client".to_owned());
     say(&pie_env_line(&name));
+    say(&instance_line(&name));
+    let console = console_inbox();
     let addr: SocketAddr = match addr.parse() {
         Ok(a) => a,
         Err(e) => {
@@ -264,6 +310,9 @@ fn client(addr: &str) -> ExitCode {
             agent.frame();
         }
         session.update();
+        for line in console.iter().flat_map(|rx| rx.try_iter()) {
+            say(&format!("{name} console {line}"));
+        }
         let state = session.state().as_str().to_owned();
         if state != last {
             say(&format!("{name} state {state}"));

@@ -164,14 +164,9 @@ fn control_boundary(t: &ThemeTokens) -> Color32 {
     }
 }
 
-/// The keyboard focus ring: Signal in a theme with control outlines (`theme::visuals`), else egui's
-/// pressed outline (`strong`).
+/// The keyboard focus ring's color ([`crate::theme::focus_ring_color`]).
 fn focus_ring(t: &ThemeTokens) -> Color32 {
-    if t.widgets.edge.a() > 0 {
-        t.signal
-    } else {
-        t.strong
-    }
+    crate::theme::focus_ring_color(t)
 }
 
 /// Number of rows of [`editor_contrast`].
@@ -900,48 +895,10 @@ mod tests {
     /// Fixing one makes this test fail on purpose: move the pair to the passing side.
     #[test]
     fn the_editor_themes_failing_pairs_are_the_listed_follow_ups() {
-        // ADR-8589 mapped the UI themes' widget states and accents from their roles; the pairs
-        // still failing on the full pair list (ADR-8585) are listed here (ADR-8679): regia-dark's
-        // red (#E5534B) and outline (#5F6B7C) on its raised overlay surface (#262E3A, which the
-        // bridge gives `ground` and `raised`); regia-light's link blue, red, green and outline on its
-        // sunken field (#E3E8EE, 4.13-4.38:1 and 2.96:1); and the play-session tints, which keep the
-        // default look's light people colors on the light panel. The brand looks pass every pair.
-        let expected: [(&str, &[&str]); 2] = [
-            (
-                "regia-dark",
-                &[
-                    "error on ground",
-                    "error on raised",
-                    "accents.alert on ground",
-                    "accents.alert on raised",
-                    "accents.error_text on ground",
-                    "accents.error_text on raised",
-                    "accents.log_error on ground",
-                    "accents.log_error on raised",
-                    "edge on ground",
-                    "edge on raised",
-                ],
-            ),
-            (
-                "regia-light",
-                &[
-                    "signal on well",
-                    "error on well",
-                    "accents.ok on well",
-                    "accents.log_info on well",
-                    "accents.alert on well",
-                    "accents.error_text on well",
-                    "accents.log_error on well",
-                    "edge on well",
-                    "accents.play_mode on panel",
-                    "accents.play_server on panel",
-                    "accents.play_client_1 on panel",
-                    "accents.play_client_2 on panel",
-                    "accents.play_client_3 on panel",
-                    "accents.play_client_4 on panel",
-                ],
-            ),
-        ];
+        // ADR-8589 mapped the UI themes' widget states and accents from their roles; ADR-8679
+        // listed the pairs still failing on the full pair list (ADR-8585). ADR-13113 fits every
+        // bridged foreground to its surfaces in lightness, so no pair is left on the list.
+        let expected: [(&str, &[&str]); 2] = [("regia-dark", &[]), ("regia-light", &[])];
         let mut report = String::new();
         let mut mismatched = false;
         for (theme, want) in expected {
@@ -960,6 +917,35 @@ mod tests {
             }
         }
         assert!(!mismatched, "{report}");
+    }
+
+    /// VIS-01 (ADR-13113): the bridged UI themes pass every pair of the full list, and on the light
+    /// theme the play-session tints and the graph pin colors differ from the default look's (they
+    /// follow the theme instead of keeping light colors on a light panel).
+    #[test]
+    fn bridged_ui_themes_pass_every_pair_and_tints_follow_the_theme() {
+        let mut report = String::new();
+        for theme in ["regia-dark", "regia-light"] {
+            let tokens = theme_tokens(theme).expect("built-in theme");
+            for row in editor_contrast(&tokens)
+                .iter()
+                .chain(widget_contrast(&tokens).iter())
+            {
+                if !row.passes() {
+                    report.push_str(&format!(
+                        "{theme}: {} {:.2} (needs {}) {} on {}\n",
+                        row.pair, row.ratio, row.required, row.fg, row.bg
+                    ));
+                }
+            }
+        }
+        assert!(report.is_empty(), "failing pairs:\n{report}");
+        let light = theme_tokens("regia-light").expect("built-in theme");
+        let default = ThemeTokens::regia_default();
+        assert_ne!(light.accents.play_mode, default.accents.play_mode);
+        assert_ne!(light.accents.play_clients, default.accents.play_clients);
+        assert_ne!(light.data_kinds, default.data_kinds);
+        assert_eq!(light.overlay.selection_outline, light.signal);
     }
 
     /// ADR-8589: `regia-light` kept the dark theme's

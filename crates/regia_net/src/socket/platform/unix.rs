@@ -177,3 +177,147 @@ mod tests {
         assert_eq!(abi::EMSGSIZE, libc::EMSGSIZE);
     }
 }
+
+/// `recvmmsg(2)` (Linux 2.6.33+, Android API 21+): up to `out.len()` datagrams from the
+/// non-blocking `socket` in one system call, datagram `i` into `buf[i * stride..][..stride]`
+/// (KI-NT-020, ADR-10562). `WouldBlock` when nothing is waiting.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub(in crate::socket) fn recv_batch(
+    socket: &UdpSocket,
+    buf: &mut [u8],
+    stride: usize,
+    out: &mut [(usize, std::net::SocketAddr)],
+) -> io::Result<usize> {
+    /// Datagrams one call asks for at most (the caller's batch is smaller).
+    const MAX_BATCH: usize = 128;
+    let stride = stride.max(1);
+    let count = out.len().min(buf.len() / stride).min(MAX_BATCH);
+    if count == 0 {
+        return Ok(0);
+    }
+    // SAFETY: all-zero bytes are a valid value of these plain C structs (integers, arrays and
+    // null pointers).
+    let mut names: [libc::sockaddr_storage; MAX_BATCH] = unsafe { std::mem::zeroed() };
+    // SAFETY: as above.
+    let mut iovecs: [libc::iovec; MAX_BATCH] = unsafe { std::mem::zeroed() };
+    // SAFETY: as above.
+    let mut headers: [libc::mmsghdr; MAX_BATCH] = unsafe { std::mem::zeroed() };
+    let slots = names.iter_mut().zip(iovecs.iter_mut()).zip(headers.iter_mut());
+    for ((chunk, ((name, iovec), header)), _) in buf.chunks_mut(stride).zip(slots).zip(0..count) {
+        *iovec = libc::iovec {
+            iov_base: chunk.as_mut_ptr().cast(),
+            iov_len: chunk.len(),
+        };
+        let header = &mut header.msg_hdr;
+        header.msg_name = (&raw mut *name).cast();
+        header.msg_namelen = size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+        header.msg_iov = &raw mut *iovec;
+        header.msg_iovlen = 1;
+    }
+    // SAFETY: the descriptor is the open socket `socket` borrows for the whole call; `headers`
+    // holds `count` initialized headers whose name, iovec and data pointers name live storage
+    // (`names`, `iovecs`, disjoint `stride`-byte ranges of `buf`) that outlives the call; a null
+    // timeout is allowed; `MSG_DONTWAIT` makes the call return at once.
+    let got = unsafe {
+        libc::recvmmsg(
+            socket.as_raw_fd(),
+            headers.as_mut_ptr(),
+            count as _,
+            libc::MSG_DONTWAIT as _,
+            std::ptr::null_mut::<libc::timespec>(),
+        )
+    };
+    if got < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let got = got as usize;
+    for ((slot, header), name) in out.iter_mut().zip(&headers).zip(&names).take(got) {
+        let len = (header.msg_len as usize).min(stride);
+        let from = sockaddr_to_std(name).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "recvmmsg returned an unknown address family",
+            )
+        })?;
+        *slot = (len, from);
+    }
+    Ok(got)
+}
+
+/// The `SocketAddr` of a `sockaddr_storage` the kernel filled for an IPv4 or IPv6 socket.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn sockaddr_to_std(storage: &libc::sockaddr_storage) -> Option<std::net::SocketAddr> {
+    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6};
+    match i32::from(storage.ss_family) {
+        libc::AF_INET => {
+            // SAFETY: the family says the kernel wrote a `sockaddr_in`, which is no larger than
+            // `sockaddr_storage` and has no stricter alignment.
+            let v4 = unsafe { &*(&raw const *storage).cast::<libc::sockaddr_in>() };
+            let ip = Ipv4Addr::from(v4.sin_addr.s_addr.to_ne_bytes());
+            Some(SocketAddrV4::new(ip, u16::from_be(v4.sin_port)).into())
+        }
+        libc::AF_INET6 => {
+            // SAFETY: as above, for `sockaddr_in6`.
+            let v6 = unsafe { &*(&raw const *storage).cast::<libc::sockaddr_in6>() };
+            let ip = Ipv6Addr::from(v6.sin6_addr.s6_addr);
+            Some(SocketAddrV6::new(ip, u16::from_be(v6.sin6_port), v6.sin6_flowinfo, v6.sin6_scope_id).into())
+        }
+        _ => None,
+    }
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "android")))]
+mod batch_tests {
+    use super::*;
+
+    /// KI-NT-020 (ADR-10562): one `recvmmsg` call returns queued datagrams with their lengths and
+    /// sources in order, truncates at the stride like `recv_from`, and reports an empty queue as
+    /// `WouldBlock`.
+    #[test]
+    fn recvmmsg_reads_queued_datagrams_in_order() {
+        let rx = UdpSocket::bind("127.0.0.1:0").expect("bind");
+        rx.set_nonblocking(true).expect("nonblocking");
+        let tx = UdpSocket::bind("127.0.0.1:0").expect("bind");
+        let to = rx.local_addr().expect("addr");
+        for i in 0..5u8 {
+            tx.send_to(&vec![i; 10 + usize::from(i) * 30], to).expect("send");
+        }
+        let stride = 64;
+        let mut buf = vec![0u8; stride * 8];
+        let mut out = [(0usize, to); 8];
+        // Loopback delivery is synchronous on Linux; read until all five arrived (a bounded
+        // number of calls, no sleeping).
+        let mut got = Vec::new();
+        for _ in 0..1000 {
+            let start = got.len();
+            match recv_batch(&rx, &mut buf[start * stride..], stride, &mut out[start..]) {
+                Ok(n) => {
+                    for (j, slot) in out[start..start + n].iter().enumerate() {
+                        got.push((*slot, buf[(start + j) * stride]));
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                Err(e) => panic!("recvmmsg: {e}"),
+            }
+            if got.len() == 5 {
+                break;
+            }
+        }
+        assert_eq!(got.len(), 5);
+        let from = tx.local_addr().expect("addr");
+        for (i, ((len, src), first)) in got.iter().enumerate() {
+            assert_eq!(*src, from);
+            assert_eq!(
+                *len,
+                (10 + i * 30).min(stride),
+                "datagram {i} truncated at the stride"
+            );
+            assert_eq!(usize::from(*first), i);
+        }
+        let empty = recv_batch(&rx, &mut buf, stride, &mut out);
+        assert!(
+            matches!(empty, Err(ref e) if e.kind() == io::ErrorKind::WouldBlock),
+            "{empty:?}"
+        );
+    }
+}

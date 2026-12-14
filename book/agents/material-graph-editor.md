@@ -429,7 +429,8 @@ beside its shape controls, `ctx.tick(ui.ctx())` once per frame, and
 `render_preview` (add `ctx.key()` to its render key so it redraws on change).
 
 Tests: `cargo test -p regia_editor --lib preview_scene material_editor` (the rigs, the floor, the turntable and
-the agent hand-off need no GPU; `the_preview_scene_controls_change_the_picture` needs lavapipe or a GPU).
+the agent hand-off need no GPU). The picture check, `the_preview_scene_controls_change_the_picture`, needs lavapipe
+or a GPU and runs in its own target: `cargo test -p regia_editor --test first_use_previews`.
 
 
 ## Parameters, reparenting, stats, tiers and usages (w12, ADR-7851)
@@ -504,17 +505,22 @@ material.
 nodes), **Preview this node** (the node's value pinned in the preview until **Unpin**) and **Disconnect all**
 (its inputs, the inputs that read it and the outputs it drives, one undo step). The same three are buttons under the
 selected node in the side column (the keyboard route). Find usages lists the project's graphs and functions that
-declare, read or call the same item and the instances that override it or inherit it from such a graph; a click
-opens the file.
+declare, read or call the same item and the instances that override it or inherit it from such a graph. A click on
+a row (or Tab to it and Enter) opens the file at the row's first node: the node is selected and the canvas centers
+it. A row whose item sits in several nodes lists each node as a button of its own ("Open at node *name*").
 
 ```json
 { "method": "editor.matgraph_find_usages", "params": { "kind": "param", "name": "tint" } }
 { "method": "editor.matgraph_find_usages", "params": { "node": "wobble_call" } }
+{ "method": "editor.matgraph_find_usages", "params": { "kind": "param", "name": "tint", "open": 1 } }
 { "method": "editor.matgraph_edit", "params": { "op": "disconnect_all", "name": "mix" } }
 ```
 
-`find_usages` answers `{ kind, name, usages: [{ path, doc, nodes, how }] }` (`doc`: graph, function or instance;
-`how`: declares, reads, calls, overrides, inherits). A function call matches the same `.matfunc.ron` under any name.
+`find_usages` answers `{ kind, name, usages: [{ path, doc, nodes, how }], opened? }` (`doc`: graph, function or
+instance; `how`: declares, reads, calls, overrides, inherits). A function call matches the same `.matfunc.ron` under
+any name. `open: <index>` follows that row as a click does (its tab, opened when needed, with its first node
+selected and the canvas panned to it; `open_node` picks another of the row's `nodes`) and answers
+`opened: { path, node }` (`node` is null for a row with no nodes, such as an instance override).
 
 ### Errors of the w12 methods
 
@@ -522,10 +528,13 @@ opens the file.
 |---|---|
 | `matgraph_params_invalid` | Unknown op or kind, a missing `name`, `to` or `value`, a bad name or default, a declaration that does not exist |
 | `matgraph_read_only` | `editor.matgraph_params` changes something in an instance or a function tab |
-| `matgraph_reparent_invalid` | No instance open, a parent that does not exist or is outside the project |
+| `matgraph_reparent_invalid` | No instance open, a parent that does not exist or is outside the project, an instance cycle, or a chain deeper than eight |
 | `matgraph_profile_unknown` | `profile` is not one of the permutation policy's profiles |
 | `matgraph_cost_failed` | The document does not compile |
-| `matgraph_usage_invalid` | No `kind` and `name` or `node`, an unknown kind, or a node that names nothing searchable |
+| `matgraph_usage_invalid` | No `kind` and `name` or `node`, an unknown kind, a node that names nothing searchable, `open` not a row index or `open_node` not a string |
+| `usage_missing` | `open` names no row of the answer |
+| `unknown_node` | `open_node` is not one of the row's `nodes` |
+| `open_failed` | The row's file could not be opened, or its node is gone from it |
 
 ## Code node: WGSL in a node (ADR-7852)
 
@@ -655,3 +664,68 @@ Tests: `cargo test -p regia_matgraph --lib a_v4_graph_upgrades_with_default_para
   as it is now. A function tab opened from a graph that was never saved previews that graph with the tab's
   definition. An error inside a function body shared by several calls with the same arguments is reported on
   every call.
+
+## Cleanup, ignored outputs and texture defaults (ADR-13418)
+
+**Clean up.** The toolbar's **Clean up** (after Redo) removes the nodes no output reads, directly or through other
+nodes, as one undo step, and the status line reports the count. A function keeps its `Input` nodes. An instance is
+read-only, and a document whose outputs are all unwired is refused (cleanup would empty it). With nothing to remove,
+no undo step is added.
+
+```json
+{ "method": "editor.matgraph_cleanup", "params": { "dry_run": true } }
+→ { "removed": ["junk", "scrap", "scrap2"], "count": 3, "dry_run": true, "revision": 4, "ok": true, "errors": [] }
+{ "method": "editor.matgraph_cleanup", "params": {} }
+```
+
+**Ignored outputs.** The output node dims the outputs the shading does not read and explains why in the pin's
+tooltip: an unlit material ignores metallic, roughness, normal, occlusion and emissive; an opaque one ignores alpha
+(Mask, Blend, Premultiplied and Additive read it). A dimmed pin still takes a wire. A function tab dims nothing.
+
+```json
+{ "method": "editor.matgraph_ignored_outputs", "params": {} }
+→ { "ignored": [{ "slot": "alpha", "why": "opaque", "reason": "Unused: the alpha mode is opaque. Use Mask or a blend mode to read alpha.", "wired": false }] }
+```
+
+**Texture defaults.** Wiring a texture sample into a data output on the canvas (drag, the node menu's "Drive
+output", or keyboard connect) inserts the output's channel (occlusion `r`, roughness `g`, metallic `b` through a
+`Swizzle`; normal through `UnpackNormal`) and switches the texture to linear sampling. A texture that base color or
+emissive also samples keeps its current color space. If that space is sRGB, the answer names that output in
+`kept_srgb_for`; an already-linear texture reports `null` and stays linear. The defaults are their own
+undo step after the wire: one undo keeps the raw sample. `editor.matgraph_edit { op: "output" }` applies no
+defaults; call `editor.matgraph_texture_defaults` after it when you want them. An existing single-channel swizzle
+or normal decoder is preserved, and `channel` reports that adapter's actual selection.
+
+```json
+{ "method": "editor.matgraph_edit", "params": { "op": "output", "slot": "roughness", "from": "s_orm" } }
+{ "method": "editor.matgraph_texture_defaults", "params": { "slot": "roughness" } }
+→ { "applied": true, "slot": "roughness", "texture": "orm", "sample": "s_orm", "channel": "g", "linear": true, "kept_srgb_for": null, "adapter": "swizzle_1", "revision": 6, "ok": true, "errors": [] }
+```
+
+`applied: false` means there was nothing to set: a color output, an output not fed by a texture sample, an output
+already reading one channel or the decode of a linear texture, or a function tab.
+
+Errors (`data.code`): `invalid_params` (a present `dry_run` is not a boolean), `matgraph_read_only` (cleanup or texture defaults on an instance), `matgraph_edit_refused`
+(cleanup of a document whose outputs are all unwired; an unknown `slot`), and the not-found error of every editor method when no material graph is open.
+
+Tests: `cargo test -p regia_editor --lib matgraph_editor::tidy_tests`.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+editor.material_preview {"path": "<path>", "yaw": 0.5, "pitch": 0.3}
+editor.matgraph_annotate {"op": "<op>", "index": 0.0}
+editor.matgraph_apply_to_selection
+editor.matgraph_arrange {"op": "<op>", "nodes": []}
+editor.matgraph_clipboard {"op": "<op>"}
+editor.matgraph_find
+editor.matgraph_node_fields {"name": "<name>"}
+editor.matgraph_node_preview {"node": "<node>"}
+editor.matgraph_node_set {"name": "<name>", "field": "<field>", "value": "<value>"}
+editor.matgraph_search
+editor.matgraph_state
+editor.preview_scene {"editor": "<editor>"}
+```

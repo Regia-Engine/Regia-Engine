@@ -1,0 +1,16 @@
+(
+    format_version: 7,
+    name: "M_EmissiveCool",
+    shader: Standard,
+    base: (
+        base_color: (0.05, 0.05, 0.05, 1.0),
+        metallic: 0.0,
+        roughness: 0.5,
+        emissive: (0.55, 0.75, 1.0),
+        emissive_strength: 200.0,
+        orm_packed: true,
+        ior: 1.5,
+    ),
+    hard_surface: (multi_scatter: true, specular_occlusion: true),
+    render_state: (alpha_mode: opaque, queue_offset: 0, alpha_cutoff: 0.5),
+)

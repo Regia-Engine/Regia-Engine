@@ -133,3 +133,15 @@ running output (headless, no device, suspended, a render-out mixdown) it reports
 A paused game holds the clock on either source, and the switch between them never jumps. Before any frame is rendered
 an offline backend has no clock, so headless `step` runs stay deterministic; a test that calls `render_offline` gets
 the frame counter.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+conversation.choose {"index": 0, "run": 1}
+conversation.play {"conversation": "intro", "locale": "en"}
+conversation.stop {"fade_ms": 200, "run": 1}
+conversation.validate {"conversation": "intro", "strict": true}
+```

@@ -268,3 +268,14 @@ conversation: it pauses the anim_lab locomotion scene, finds the walkers with `s
 `GaitRigStatus`, `FootPlantReport` and `ScriptedWalker.frame` paths with `play.expect`, and
 reads `anim.locomotion_state` for the hexapod (on the steps and on the slope) and the biped (on the
 stairs). See [Procedural gait](procedural-gait.md#worked-scene-the-anim_lab-locomotion-lab).
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+anim.foot_plant_simulate {"ground": {"kind": "flat"}, "speed_scale": 1.15, "steps": 180}
+anim.ik_report {"enable": true, "entity": 4294967310}
+anim.locomotion_state {"entity": 4294967310}
+```

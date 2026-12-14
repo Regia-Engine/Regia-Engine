@@ -363,14 +363,15 @@ fn prefs_agent_methods() {
     assert_eq!(panel["tab"], "keymap");
     // The viewport-camera navigation preferences (ADR-7755) also name flying: the title matches
     // first, then the ones whose label or description mentions it. "Revision control: Show
-    // lockable files read-only" is a fuzzy title match too (f…l…y), so it ranks
-    // with the titles, ahead of the description matches.
+    // lockable files read-only" and "Fixed display name" are fuzzy title matches too (f…l…y), so
+    // they rank with the titles, ahead of the description matches.
     assert_eq!(
         panel["matches"],
         json!([
             "camera.fly_speed",
             "camera.invert_fly_y",
             "vcs.lockable_read_only",
+            "window.fixed_monitor",
             "camera.invert_wheel",
             "camera.speed_with_distance"
         ])
@@ -389,8 +390,295 @@ fn prefs_agent_methods() {
     );
 }
 
+#[test]
+fn advanced_preference_badge_stays_visible_with_the_toggle_on() {
+    fn badges(shape: &egui::Shape) -> usize {
+        match shape {
+            egui::Shape::Text(text) => usize::from(text.galley.text() == "advanced"),
+            egui::Shape::Vec(shapes) => shapes.iter().map(badges).sum(),
+            _ => 0,
+        }
+    }
+
+    for show_advanced in [false, true] {
+        let ctx = egui::Context::default();
+        let mut world = World::new();
+        world.insert_resource(regia_editor::prefs_panel::PrefsPanelState {
+            query: "keymap.physical_keys".into(),
+            show_advanced,
+            ..Default::default()
+        });
+        for frame in 0..2 {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1280.0, 800.0),
+                    )),
+                    time: Some(f64::from(frame) / 60.0),
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        regia_editor::prefs_panel::preferences_panel(ui, &mut world);
+                    });
+                },
+            );
+            output.textures_delta.clear();
+            if frame == 1 {
+                assert_eq!(
+                    output
+                        .shapes
+                        .iter()
+                        .map(|shape| badges(&shape.shape))
+                        .sum::<usize>(),
+                    1,
+                    "the advanced row keeps its tier label with show_advanced={show_advanced}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn prefs_panel_lists_basic_until_advanced_or_a_search() {
+    let mut world = World::new();
+    let all = call(&mut world, "editor.prefs_get", json!({})).expect("get");
+    let tiers: Vec<&str> = all["prefs"]
+        .as_array()
+        .expect("prefs")
+        .iter()
+        .filter_map(|p| p["tier"].as_str())
+        .collect();
+    assert_eq!(
+        tiers.len(),
+        editor_prefs::PREFS.len(),
+        "every pref reports a tier"
+    );
+    let basic = tiers.iter().filter(|t| **t == "basic").count();
+    assert!(basic > 0 && basic < tiers.len());
+
+    let panel = call(
+        &mut world,
+        "editor.prefs_panel",
+        json!({ "tab": "settings", "query": "" }),
+    )
+    .expect("panel");
+    assert_eq!(panel["show_advanced"], false);
+    assert_eq!(panel["listed"].as_array().map(Vec::len), Some(basic));
+    let advanced = call(&mut world, "editor.prefs_panel", json!({ "advanced": true })).expect("advanced");
+    assert_eq!(advanced["listed"].as_array().map(Vec::len), Some(tiers.len()));
+    // A search finds an advanced preference with the toggle off.
+    call(&mut world, "editor.prefs_panel", json!({ "advanced": false })).expect("off");
+    let found = call(
+        &mut world,
+        "editor.prefs_panel",
+        json!({ "query": "keymap.physical_keys" }),
+    )
+    .expect("search");
+    assert!(
+        found["listed"]
+            .as_array()
+            .is_some_and(|rows| rows.contains(&json!("keymap.physical_keys"))),
+        "{found}"
+    );
+    assert_eq!(
+        call(&mut world, "editor.prefs_panel", json!({ "advanced": "yes" })).unwrap_err(),
+        "bad_advanced"
+    );
+
+    // The tab preferences are basic settings and report through editor.tab_appearance.
+    call(
+        &mut world,
+        "editor.prefs_set",
+        json!({ "values": { "layout.tab_label": "icon", "layout.tab_close_button": "never" } }),
+    )
+    .expect("set");
+    let tabs = call(
+        &mut world,
+        "editor.tab_appearance",
+        json!({ "panels": ["material"] }),
+    )
+    .expect("tabs");
+    assert_eq!(tabs["label"], "icon");
+    assert_eq!(tabs["tabs"][0]["close_active"], false);
+    assert_ne!(tabs["tabs"][0]["title"], tabs["tabs"][0]["name"]);
+    for (params, code) in [
+        (json!({ "panels": "material" }), "bad_panels"),
+        (json!({ "panels": ["unknown"] }), "unknown_panel"),
+    ] {
+        assert_eq!(
+            call(&mut world, "editor.tab_appearance", params).unwrap_err(),
+            code
+        );
+    }
+}
+
 // ------------------------------------------------------------------------------------------------
 // Keymap
+
+#[test]
+fn physical_zoom_shortcut_accepts_shifted_equals() {
+    for physical in [false, true] {
+        let ctx = egui::Context::default();
+        let mut world = World::new();
+        let mut prefs = EditorPreferences::default();
+        prefs
+            .set("keymap.physical_keys", &PrefValue::Bool(physical))
+            .expect("preference");
+        world.insert_resource(prefs);
+        editor_prefs::apply_prefs(Some(&ctx), &mut world);
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                events: vec![egui::Event::Key {
+                    key: egui::Key::Plus,
+                    physical_key: Some(egui::Key::Equals),
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers {
+                        shift: true,
+                        ..egui::Modifiers::COMMAND
+                    },
+                }],
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(900.0, 700.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                regia_editor::command_palette::show(ui.ctx(), &mut world, false);
+            },
+        );
+        output.textures_delta.clear();
+        assert_eq!(
+            world.resource::<EditorPreferences>().float("appearance.ui_scale"),
+            1.1,
+            "Ctrl+Shift at the Equals position zooms in with physical={physical}"
+        );
+    }
+}
+
+#[test]
+fn physical_held_shortcuts_survive_frames_and_clear_on_release_or_focus_loss() {
+    fn event(key: egui::Key, physical_key: Option<egui::Key>, pressed: bool) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key,
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::COMMAND,
+        }
+    }
+    fn sample(ctx: &egui::Context, mut events: Vec<egui::Event>, focused: bool) -> (bool, bool, bool) {
+        events.insert(0, egui::Event::ModifiersChanged(egui::Modifiers::COMMAND));
+        let mut held = (false, false, false);
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                events,
+                focused,
+                ..Default::default()
+            },
+            |ui| {
+                let q = KeyChord::parse("Ctrl+Q").expect("Q chord");
+                let a = KeyChord::parse("Ctrl+A").expect("A chord");
+                held = (
+                    editor_keymap::chord_held(ui.ctx(), q, true),
+                    editor_keymap::chord_held(ui.ctx(), a, true),
+                    editor_keymap::chord_held(ui.ctx(), q, false),
+                );
+            },
+        );
+        output.textures_delta.clear();
+        held
+    }
+
+    let ctx = egui::Context::default();
+    assert_eq!(
+        sample(&ctx, vec![event(egui::Key::A, Some(egui::Key::Q), true)], true),
+        (true, false, false)
+    );
+    assert_eq!(sample(&ctx, vec![], true), (true, false, false));
+    assert_eq!(
+        sample(&ctx, vec![event(egui::Key::Q, Some(egui::Key::A), true)], true),
+        (true, true, true)
+    );
+    assert_eq!(
+        sample(&ctx, vec![event(egui::Key::A, Some(egui::Key::Q), false)], true),
+        (false, true, true),
+        "a different physical key producing logical Q must not keep the Q position held"
+    );
+    let lost = sample(&ctx, vec![], false);
+    assert!(!lost.0 && !lost.1, "focus loss clears physical holds");
+    let regained = sample(&ctx, vec![], true);
+    assert!(!regained.0 && !regained.1, "focus regain cannot revive a hold");
+
+    let fallback = egui::Context::default();
+    assert!(sample(&fallback, vec![event(egui::Key::Q, None, true)], true).0);
+    assert!(sample(&fallback, vec![], true).0);
+    assert!(!sample(&fallback, vec![event(egui::Key::Q, None, false)], true).0);
+    assert!(
+        !sample(&egui::Context::default(), vec![], true).0,
+        "contexts do not share holds"
+    );
+}
+
+#[test]
+fn keymap_match_dispatches_physical_keys_through_the_agent() {
+    let mut world = World::new();
+    let mut keymap = CommandKeymap::default();
+    keymap
+        .bind(
+            "view.toggle_grid",
+            KeyChord::parse("Ctrl+Shift+Q").expect("chord"),
+        )
+        .expect("binding");
+    world.insert_resource(keymap);
+    call(
+        &mut world,
+        "editor.prefs_set",
+        json!({ "values": { "keymap.physical_keys": true } }),
+    )
+    .expect("physical preference");
+    for os in ["macos", "other"] {
+        let matched = call(
+            &mut world,
+            "editor.keymap_match",
+            json!({ "press": "Ctrl+Shift+A", "position": "Q", "os": os }),
+        )
+        .expect("match");
+        assert_eq!(matched["physical_keys"], true);
+        assert_eq!(matched["recorded"], "Ctrl+Shift+Q");
+        assert!(
+            matched["fires"]
+                .as_array()
+                .expect("commands")
+                .iter()
+                .any(|command| command["id"] == "view.toggle_grid")
+        );
+    }
+    let logical = call(
+        &mut world,
+        "editor.keymap_match",
+        json!({ "press": "Ctrl+Shift+A", "position": "Q", "physical": false }),
+    )
+    .expect("logical override");
+    assert_eq!(logical["recorded"], "Ctrl+Shift+A");
+    assert!(
+        !logical["fires"]
+            .as_array()
+            .expect("commands")
+            .iter()
+            .any(|command| command["id"] == "view.toggle_grid")
+    );
+    for (params, code) in [
+        (json!({ "press": "Ctrl+" }), "bad_binding"),
+        (json!({ "press": "A", "position": "unknown" }), "bad_key"),
+        (json!({ "press": "A", "os": "unknown" }), "bad_os"),
+    ] {
+        assert_eq!(call(&mut world, "editor.keymap_match", params).unwrap_err(), code);
+    }
+}
 
 #[test]
 fn keymap_file_round_trip_problems_and_versions() {
@@ -1154,7 +1442,7 @@ fn baseline_panels_screenshots() {
     .expect("prefs");
     let shots = regia_core::brand::env_var("REGIA_EDITOR_SHOTS")
         .map(PathBuf::from)
-        .unwrap_or_else(|_| std::env::temp_dir().join("regia-editor-shots"));
+        .unwrap_or_else(|_| unique_dir("panel-shots"));
     std::fs::create_dir_all(&shots).expect("shot dir");
     let mut shell = EditorShell::new(Some(device.clone()), Some(root.clone()));
     let shoot = |shell: &mut EditorShell, app: &mut App, name: &str| {

@@ -246,6 +246,7 @@ fn from_scene_places_instances_by_their_transform() {
         positions: tris.iter().flatten().map(|v| v.to_array()).collect(),
         normals: Vec::new(),
         uvs: Vec::new(),
+        uv2: Vec::new(),
         colors: Vec::new(),
         tangents: Vec::new(),
         indices: (0..tris.len() as u32 * 3).collect(),

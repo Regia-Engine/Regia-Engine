@@ -88,8 +88,9 @@ impl DebugView {
     /// `texel_density`, `material_id`, `cloud_shadow_map`, `image_light`, `image_light_occlusion`,
     /// `lightmap_density`, `lightmap_only`, `lightmap_invalid`, `unlit`, `normals`, `base_color`,
     /// `roughness`, `metallic`, `ambient_occlusion`, `overdraw`, `light_complexity`,
-    /// `shadow_cascades`, `lod_color`, `motion_vectors`, `mip_level`) stands for, with default
-    /// parameters.
+    /// `shadow_cascades`, `lod_color`, `motion_vectors`, `mip_level`, `shadow_texel_density`,
+    /// `shadow_cascade_seams`, `shadow_bias_check`, `shadow_pages`, `shadow_depth`) stands for, with
+    /// default parameters.
     #[must_use]
     pub fn mode_from_name(name: &str) -> Option<DebugViewMode> {
         Self::mode_from_params(name, None, None, None)
@@ -135,6 +136,12 @@ impl DebugView {
             "lod_color" => Some(DebugViewMode::LodColor),
             "motion_vectors" => Some(DebugViewMode::MotionVectors),
             "mip_level" => Some(DebugViewMode::MipLevel),
+            // ADR-10977.
+            "shadow_texel_density" => Some(DebugViewMode::ShadowTexelDensity),
+            "shadow_cascade_seams" => Some(DebugViewMode::ShadowCascadeSeams),
+            "shadow_bias_check" => Some(DebugViewMode::ShadowBiasCheck),
+            "shadow_pages" => Some(DebugViewMode::ShadowPages),
+            "shadow_depth" => Some(DebugViewMode::ShadowDepth),
             _ => None,
         }
     }
@@ -642,6 +649,22 @@ mod tests {
         ] {
             assert!(DebugView::is_supported(mode), "{name} must be supported");
             assert_eq!(DebugView::mode_from_name(name), Some(mode), "{name}");
+        }
+    }
+
+    /// ADR-10977: the shadow views are supported, named and drawn by the forward shader.
+    #[test]
+    fn the_shadow_views_are_supported_and_named() {
+        for (name, mode) in [
+            ("shadow_texel_density", DebugViewMode::ShadowTexelDensity),
+            ("shadow_cascade_seams", DebugViewMode::ShadowCascadeSeams),
+            ("shadow_bias_check", DebugViewMode::ShadowBiasCheck),
+            ("shadow_pages", DebugViewMode::ShadowPages),
+            ("shadow_depth", DebugViewMode::ShadowDepth),
+        ] {
+            assert!(DebugView::is_supported(mode), "{name} must be supported");
+            assert_eq!(DebugView::mode_from_name(name), Some(mode), "{name}");
+            assert!(crate::lights_views::shading_view_code(mode) >= 11, "{name}");
         }
     }
 

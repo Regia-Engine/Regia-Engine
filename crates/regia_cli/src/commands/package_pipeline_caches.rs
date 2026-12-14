@@ -383,4 +383,32 @@ mod tests {
         std::fs::remove_dir_all(root)?;
         Ok(())
     }
+
+    /// KI-TL-015 clause 3: harvesting a non-stored (compressed) ZIP fails with the documented
+    /// `zip_not_stored` code.
+    #[test]
+    fn pipeline_caches_refuse_non_stored_zip_with_documented_code() -> Result<()> {
+        let root = regia_test_utils::unique_temp_dir("fpc-non-stored-zip");
+        let mut zip = ZipWriter::new(0);
+        zip.add("pipelines/a.fpc", &encode(&key(), &[1; 64]));
+        let mut bytes = zip.finish();
+        bytes[8..10].copy_from_slice(&8u16.to_le_bytes());
+        let cd_offset = u32::from_le_bytes([
+            bytes[bytes.len() - 6],
+            bytes[bytes.len() - 5],
+            bytes[bytes.len() - 4],
+            bytes[bytes.len() - 3],
+        ]) as usize;
+        bytes[cd_offset + 10..cd_offset + 12].copy_from_slice(&8u16.to_le_bytes());
+        let path = root.join("compressed.zip");
+        regia_test_utils::write_atomic(&path, &bytes)?;
+        let err = collect(&path).expect_err("non-stored zip must be refused");
+        let text = format!("{err:#}");
+        assert!(
+            text.contains("zip_not_stored"),
+            "expected documented code `zip_not_stored`; got: {text}"
+        );
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
 }

@@ -1,26 +1,19 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Joints (specs/15 § 2 `Joint`): creating rapier impulse joints from the `Joint`
-//! component, removing them, and `break_force` checking after each step.
+//! Joints (specs/15 § 2 `Joint`): creating backend joints from the `Joint` component,
+//! removing them, and `break_force` checking after each step. The joints themselves live
+//! behind `JointOps` (`backend::rapier_joints` builds them on rapier).
 //!
-//! Break force uses rapier's per-joint impulse writeback: `ImpulseJoint::impulses`
-//! (locked-axes dofs, linear first) plus the linear limit impulses of `GenericJoint`'s
-//! `limits`. Rapier solves `solver_iterations` substeps per step and writes back the last
-//! substep's impulses, so the impulse is converted to force by dividing by the substep dt
-//! (the same time base the torque path uses). The sum-of-magnitudes is an upper bound when
-//! several constraints are active at once; for a single constraint (e.g. a rope) it is exact.
-//!
-//! Provenance: rapier3d public API (Apache-2.0) — `JointAxesMask` dof order
-//! (`LIN_X..LIN_Z` then `ANG_X..ANG_Z`), `ImpulseJoint::impulses`, typed joint builders.
+//! Break force reads the constraint impulses of the last solver substep and divides by the
+//! substep dt (the same time base the torque path uses). The sum-of-magnitudes is an upper
+//! bound when several constraints are active at once; for a single constraint (e.g. a rope)
+//! it is exact.
 
 use regia_app::FixedTime;
-use regia_core::math::{Mat3, Quat, Vec3};
 use regia_ecs::prelude::*;
 use tracing::{debug_span, instrument};
 
-use crate::components::{
-    Joint, JointBreakTorque, JointHandle, JointKind, JointMotorConfig, JointNoContacts, RigidBodyHandle,
-};
-use crate::convert::{from_rapier_rotation, to_rapier_rotation, to_rapier_vec3};
+use crate::backend::JointOps;
+use crate::components::{Joint, JointBreakTorque, JointHandle, JointNoContacts, RigidBodyHandle};
 use crate::events::RawEvent;
 use crate::world::PhysicsWorld;
 
@@ -37,309 +30,12 @@ type JointsQuery<'w, 's> = Query<
     ),
 >;
 
-/// Normalizes a joint axis; rapier needs a unit axis (glam asserts on it in debug builds).
-/// A zero or non-finite axis falls back to +X with a warning.
-fn unit_axis(axis: Vec3) -> Vec3 {
-    match axis.try_normalize() {
-        Some(unit) => unit,
-        None => {
-            tracing::warn!(target: "regia_physics", "joint axis {axis:?} is zero or not finite; using +X");
-            Vec3::X
-        }
-    }
-}
-
-/// The joint frame of a [`JointKind::SwingTwist`]: X along the twist axis, Y along the bend
-/// axis made perpendicular to it, Z = X × Y. A bend axis parallel to the twist axis (or zero)
-/// falls back to any perpendicular.
-fn swing_twist_basis(twist_axis: Vec3, bend_axis: Vec3) -> Quat {
-    let x = unit_axis(twist_axis);
-    let y = (bend_axis - x * bend_axis.dot(x))
-        .try_normalize()
-        .unwrap_or_else(|| x.any_orthonormal_vector());
-    let z = x.cross(y);
-    Quat::from_mat3(&Mat3::from_cols(x, y, z)).normalize()
-}
-
-/// Builds the rapier joint data for a [`JointKind`] with anchors applied. `relative` is the
-/// bodies' current relative rotation (`connected⁻¹ · this`), when both exist.
-/// `q` scaled to unit length, or `None` when its length is zero or not finite (glam 0.33's `Quat`
-/// has no `try_normalize`). It is `Quat::normalize` itself, checked afterwards: `Vec4::try_normalize`
-/// multiplies by the reciprocal length and rounds differently, which moved the determinism pins.
-fn unit_quat(q: Quat) -> Option<Quat> {
-    let unit = q.normalize();
-    unit.is_finite().then_some(unit)
-}
-
-fn build_joint_data(joint: &Joint, relative: Option<Quat>) -> (rapier3d::dynamics::GenericJoint, u64) {
-    // Non-finite joint fields are dropped at the rapier seam and counted, like every other
-    // input seam in this crate (ADR-1507): a NaN motor stiffness or limit bound would otherwise
-    // flow into the solver and spread NaN through the joint's bodies and their contacts.
-    let mut non_finite = 0u64;
-    let (anchor1, anchor2) = (finite_anchor(joint.anchor), finite_anchor(joint.connected_anchor));
-    if !joint.anchor.is_finite() {
-        tracing::warn!(target: "regia_physics", "joint anchor {:?} is not finite; clamping to origin", joint.anchor);
-        non_finite += 1;
-    }
-    if !joint.connected_anchor.is_finite() {
-        tracing::warn!(target: "regia_physics", "joint connected_anchor {:?} is not finite; clamping to origin", joint.connected_anchor);
-        non_finite += 1;
-    }
-    let data = match &joint.kind {
-        JointKind::Fixed => {
-            let mut data: rapier3d::dynamics::GenericJoint = rapier3d::dynamics::FixedJoint::new().into();
-            data.set_local_anchor1(anchor1);
-            data.set_local_anchor2(anchor2);
-            data
-        }
-        JointKind::Revolute { axis, limits, motor } => {
-            let mut revolute = rapier3d::dynamics::RevoluteJoint::new(to_rapier_vec3(unit_axis(*axis)));
-            revolute.set_local_anchor1(anchor1);
-            revolute.set_local_anchor2(anchor2);
-            if let Some((min, max)) = finite_limits(*limits) {
-                revolute.set_limits([min, max]);
-            } else if limits.is_some() {
-                non_finite += 1;
-            }
-            if let Some(motor) = motor {
-                if motor.is_finite() {
-                    apply_motor(&mut revolute, motor);
-                } else {
-                    non_finite += 1;
-                }
-            }
-            revolute.into()
-        }
-        JointKind::Prismatic { axis, limits, motor } => {
-            let mut prismatic = rapier3d::dynamics::PrismaticJoint::new(to_rapier_vec3(unit_axis(*axis)));
-            prismatic.set_local_anchor1(anchor1);
-            prismatic.set_local_anchor2(anchor2);
-            if let Some((min, max)) = finite_limits(*limits) {
-                prismatic.set_limits([min, max]);
-            } else if limits.is_some() {
-                non_finite += 1;
-            }
-            if let Some(motor) = motor {
-                if motor.is_finite() {
-                    apply_motor(&mut prismatic, motor);
-                } else {
-                    non_finite += 1;
-                }
-            }
-            prismatic.into()
-        }
-        JointKind::Spherical { cone_limit } => {
-            let mut spherical = rapier3d::dynamics::SphericalJoint::new();
-            spherical.set_local_anchor1(anchor1);
-            spherical.set_local_anchor2(anchor2);
-            if let Some(angle) = cone_limit {
-                if angle.is_finite() {
-                    // A cone around the first body's Y axis bounds the swing (rotation about X
-                    // and Z) and leaves the twist about Y free. Rapier limits each angular axis
-                    // on its own, so the cone becomes its bounding square of swing angles: exact
-                    // along X and Z, up to about √2 × the half-angle on the diagonals.
-                    let half = angle.abs();
-                    spherical.set_limits(rapier3d::dynamics::JointAxis::AngX, [-half, half]);
-                    spherical.set_limits(rapier3d::dynamics::JointAxis::AngZ, [-half, half]);
-                } else {
-                    // A non-finite cone limit is dropped; the swing stays free.
-                    non_finite += 1;
-                }
-            }
-            spherical.into()
-        }
-        JointKind::SwingTwist {
-            twist_axis,
-            bend_axis,
-            bend,
-            side,
-            twist,
-            rest,
-        } => {
-            let mut data: rapier3d::dynamics::GenericJoint = rapier3d::dynamics::SphericalJoint::new().into();
-            // Frame 1 on this body: X = twist, Y = bend, Z = twist × bend. Frame 2 on the
-            // connected body is the same frame at rest, so every angle is zero there.
-            let basis = swing_twist_basis(*twist_axis, *bend_axis);
-            // A zero (or non-finite) `rest` normalizes to NaN, which is finite on input and so
-            // passed the guards: it counts as absent (audit v033b).
-            let rest = rest
-                .and_then(unit_quat)
-                .or_else(|| relative.and_then(unit_quat))
-                .unwrap_or(Quat::IDENTITY);
-            // The clamped anchors: a non-finite one was counted above and sits at the origin.
-            data.set_local_frame1(anchored_pose(anchor1, basis));
-            data.set_local_frame2(anchored_pose(anchor2, unit_quat(rest * basis).unwrap_or(basis)));
-            // Rapier measures frame 1 → frame 2, the inverse of this body's rotation relative
-            // to the connected one, so a range [min, max] becomes [-max, -min]. A non-finite
-            // bound is dropped (the axis stays free) and counted.
-            for (axis, (min, max)) in [
-                (rapier3d::dynamics::JointAxis::AngX, twist),
-                (rapier3d::dynamics::JointAxis::AngY, bend),
-                (rapier3d::dynamics::JointAxis::AngZ, side),
-            ] {
-                let Some((lo, hi)) = finite_limits(Some((*min, *max))) else {
-                    non_finite += 1;
-                    continue;
-                };
-                let (lo, hi) = if lo <= hi { (lo, hi) } else { (hi, lo) };
-                data.set_limits(axis, [-hi, -lo]);
-            }
-            data
-        }
-        JointKind::Distance { min, max } => {
-            // The rope pattern: coupled linear dofs limited on the coupled LinX axis.
-            let mut data =
-                rapier3d::dynamics::GenericJointBuilder::new(rapier3d::dynamics::JointAxesMask::empty())
-                    .coupled_axes(rapier3d::dynamics::JointAxesMask::LIN_AXES)
-                    .build();
-            data.set_local_anchor1(anchor1);
-            data.set_local_anchor2(anchor2);
-            if let Some((min, max)) = finite_limits(Some((*min, *max))) {
-                data.set_limits(rapier3d::dynamics::JointAxis::LinX, [min, max]);
-            } else {
-                non_finite += 1;
-            }
-            data
-        }
-    };
-    (data, non_finite)
-}
-
-/// A motor config whose five fields are all finite; a NaN stiffness or damping would otherwise
-/// flow into the solver and spread NaN through the joint's bodies.
-impl JointMotorConfig {
-    fn is_finite(&self) -> bool {
-        self.target_position.is_finite()
-            && self.target_velocity.is_finite()
-            && self.stiffness.is_finite()
-            && self.damping.is_finite()
-            && self.max_force.is_finite()
-    }
-}
-
-/// Returns the limits when both bounds are finite, else `None` (the axis stays free).
-fn finite_limits(limits: Option<(f32, f32)>) -> Option<(f32, f32)> {
-    limits.filter(|(min, max)| min.is_finite() && max.is_finite())
-}
-
-/// A finite anchor, else the origin (clamped before reaching rapier).
-fn finite_anchor(a: Vec3) -> rapier3d::math::Vector {
-    if a.is_finite() {
-        to_rapier_vec3(a)
-    } else {
-        rapier3d::math::Vector::ZERO
-    }
-}
-
-/// A joint frame at an anchor already passed through `finite_anchor`.
-fn anchored_pose(anchor: rapier3d::math::Vector, rotation: Quat) -> rapier3d::math::Pose {
-    rapier3d::math::Pose::from_parts(anchor, to_rapier_rotation(rotation))
-}
-
-/// Applies a motor config to a revolute/prismatic joint.
-fn apply_motor(joint: &mut impl Motorized, motor: &JointMotorConfig) {
-    joint.set_motor(
-        motor.target_position,
-        motor.target_velocity,
-        motor.stiffness,
-        motor.damping,
-    );
-    if motor.max_force > 0.0 {
-        joint.set_motor_max_force(motor.max_force);
-    }
-}
-
-/// The motor surface shared by rapier's revolute and prismatic joints.
-trait Motorized {
-    /// Spring-damper motor towards a position/velocity.
-    fn set_motor(&mut self, target_pos: f32, target_vel: f32, stiffness: f32, damping: f32);
-    /// Cap the motor force (0 = unlimited).
-    fn set_motor_max_force(&mut self, max_force: f32);
-}
-
-impl Motorized for rapier3d::dynamics::RevoluteJoint {
-    fn set_motor(&mut self, target_pos: f32, target_vel: f32, stiffness: f32, damping: f32) {
-        rapier3d::dynamics::RevoluteJoint::set_motor(self, target_pos, target_vel, stiffness, damping);
-    }
-    fn set_motor_max_force(&mut self, max_force: f32) {
-        rapier3d::dynamics::RevoluteJoint::set_motor_max_force(self, max_force);
-    }
-}
-
-impl Motorized for rapier3d::dynamics::PrismaticJoint {
-    fn set_motor(&mut self, target_pos: f32, target_vel: f32, stiffness: f32, damping: f32) {
-        rapier3d::dynamics::PrismaticJoint::set_motor(self, target_pos, target_vel, stiffness, damping);
-    }
-    fn set_motor_max_force(&mut self, max_force: f32) {
-        rapier3d::dynamics::PrismaticJoint::set_motor_max_force(self, max_force);
-    }
-}
-
-/// The total linear constraint force a joint applied on the last substep (newtons).
-/// `dt` must be the substep duration (`substep_dt`), matching rapier's writeback of the
-/// last substep's impulses.
-fn joint_linear_force(joint: &rapier3d::dynamics::ImpulseJoint, dt: f32) -> f32 {
-    if dt <= 0.0 {
-        return 0.0;
-    }
-    // Locked-axes linear dofs (0..3 in rapier's JointAxesMask order), then linear limits.
-    let impulses = joint.impulses;
-    let mut force = Vec3::new(impulses[0], impulses[1], impulses[2]).length();
-    for axis in 0..3u8 {
-        if joint.data.limit_axes.bits() & (1 << axis) != 0 {
-            force += joint.data.limits[axis as usize].impulse.abs();
-        }
-    }
-    force / dt
-}
-
 /// The seconds one constraint substep covers: rapier solves `solver_iterations` substeps per
 /// step and writes back the last substep's impulses. The count is clamped like the step clamps
 /// it ([`crate::world::MAX_SOLVER_ITERATIONS`]): above it, dividing by the raw setting would
 /// overstate the force and break joints early.
 fn substep_dt(step_dt: f32, solver_iterations: usize) -> f32 {
     step_dt / solver_iterations.clamp(1, crate::world::MAX_SOLVER_ITERATIONS) as f32
-}
-
-/// The torque (N·m) a joint carries, estimated from the last substep's impulses: the locked
-/// angular rows (3..6 in rapier's `JointAxesMask` order, in the joint frame), plus the angular
-/// limit impulses, plus the moment of the linear reaction about the joint point
-/// (`(center of mass − anchor) × F` on the connected body). The last term matters: rapier solves
-/// the linear rows with their lever-arm coupling projected off the angular rows, so a block
-/// hanging off to the side of a joint reads zero in the angular rows and its load shows only as
-/// the linear force. It is an upper bound when several constraints are active at once.
-fn joint_torque(physics: &PhysicsWorld, joint: &rapier3d::dynamics::ImpulseJoint, dt: f32) -> f32 {
-    if dt <= 0.0 {
-        return 0.0;
-    }
-    let impulses = joint.impulses;
-    let mut torque = Vec3::new(impulses[3], impulses[4], impulses[5]).length();
-    for axis in 3..6u8 {
-        if joint.data.limit_axes.bits() & (1 << axis) != 0 {
-            torque += joint.data.limits[axis as usize].impulse.abs();
-        }
-    }
-    if let (Some(first), Some(second)) = (
-        physics.bodies.get(joint.body1()),
-        physics.bodies.get(joint.body2()),
-    ) {
-        let (_, r1) = crate::convert::from_rapier_pose(first.position());
-        let (t2, r2) = crate::convert::from_rapier_pose(second.position());
-        let (_, frame) = crate::convert::from_rapier_pose(&joint.data.local_frame1);
-        // The linear rows lie along the first body's joint frame (world axes = body · frame).
-        let force = (r1 * frame) * Vec3::new(impulses[0], impulses[1], impulses[2]);
-        let anchor = t2 + r2 * crate::convert::from_rapier_vec3(joint.data.local_anchor2());
-        let com = crate::convert::from_rapier_vec3(second.center_of_mass());
-        torque += (com - anchor).cross(force).length();
-    }
-    torque / dt
-}
-
-/// Enables or disables contacts between the two bodies of an existing joint.
-fn set_joint_contacts(physics: &mut PhysicsWorld, handle: JointHandle, enabled: bool) {
-    if let Some(joint) = physics.impulse_joints.get_mut(handle.to_handle(), true) {
-        joint.data.set_contacts_enabled(enabled);
-    }
 }
 
 /// Creates rapier joints for new and changed `Joint` components, and re-creates joints
@@ -366,14 +62,14 @@ pub fn sync_joints(
     // The marker toggled on a live joint: flip contacts on the existing rapier joint (no
     // rebuild needed). Joints (re)built below read the marker themselves.
     for handle in &marker_added {
-        set_joint_contacts(&mut physics, *handle, false);
+        physics.set_joint_contacts_enabled(*handle, false);
     }
     // Removals come from the plugin's observer: `RemovedComponents` is cleared every frame and
     // loses a removal made on a frame without a fixed step (ADR-2396).
     let marker_removed = std::mem::take(&mut physics.pending_removals.joint_no_contacts);
     for entity in marker_removed {
         if let Ok((handle, false)) = live_joints.get(entity) {
-            set_joint_contacts(&mut physics, *handle, true);
+            physics.set_joint_contacts_enabled(*handle, true);
         }
     }
 
@@ -381,8 +77,7 @@ pub fn sync_joints(
     let mut pending: Vec<_> = joints
         .iter()
         .filter(|(entity, joint, ..)| {
-            joint.is_changed()
-                || (!physics.broken_joints.contains(entity) && !joint_is_live(&physics, *entity))
+            joint.is_changed() || (!physics.broken_joints.contains(entity) && !physics.joint_is_live(*entity))
         })
         .collect();
     // Spawn order (see `step::sync_added_bodies`): joint handles follow insertion order.
@@ -396,9 +91,9 @@ pub fn sync_joints(
             physics.remove_joint_of(entity);
         }
         let bodies = own_handle
-            .map(|h| h.to_handle())
-            .zip(handles.get(joint.connected).ok().map(|h| h.to_handle()));
-        let Some((handle_a, handle_b)) = bodies.filter(|(a, b)| a != b) else {
+            .copied()
+            .zip(handles.get(joint.connected).ok().copied());
+        let Some((body_a, body_b)) = bodies.filter(|(a, b)| a.to_handle() != b.to_handle()) else {
             if changed {
                 tracing::debug!(
                     target: "regia_physics",
@@ -407,48 +102,21 @@ pub fn sync_joints(
                     connected = joint.connected
                 );
             }
-            // No rapier joint now: drop a stale handle component (a body went away).
+            // No backend joint now: drop a stale handle component (a body went away).
             if existing.is_some() {
-                physics.joint_handles.remove(&entity);
+                physics.forget_joint(entity);
                 commands.entity(entity).remove::<JointHandle>();
             }
             continue;
         };
-        if !physics.bodies.contains(handle_a) || !physics.bodies.contains(handle_b) {
-            continue; // a handle component outlived its body; the removal sync catches up
-        }
-
-        let rotation_of = |h: rapier3d::dynamics::RigidBodyHandle| {
-            physics.bodies.get(h).map(|b| from_rapier_rotation(*b.rotation()))
+        // `None`: a handle component outlived its body; the removal sync catches up.
+        let Some((handle, non_finite)) = physics.insert_joint(entity, body_a, body_b, &joint, no_contacts)
+        else {
+            continue;
         };
-        let relative = match (rotation_of(handle_a), rotation_of(handle_b)) {
-            (Some(a), Some(b)) => Some((b.inverse() * a).normalize()),
-            _ => None,
-        };
-        let (mut data, non_finite) = build_joint_data(&joint, relative);
         physics.non_finite_inputs += non_finite;
-        if matches!(joint.kind, JointKind::Fixed)
-            && let Some(relative) = relative
-        {
-            // A weld keeps the relative rotation the bodies have now instead of snapping both
-            // frames to identity. The anchor is the clamped one `build_joint_data` counted.
-            data.set_local_frame2(anchored_pose(finite_anchor(joint.connected_anchor), relative));
-        }
-        if no_contacts {
-            data.set_contacts_enabled(false);
-        }
-        let jh = physics.impulse_joints.insert(handle_a, handle_b, data, true);
-        physics.joint_handles.insert(entity, jh);
-        commands.entity(entity).insert(JointHandle::from_rapier(jh));
+        commands.entity(entity).insert(handle);
     }
-}
-
-/// True when `entity`'s rapier joint exists.
-fn joint_is_live(physics: &PhysicsWorld, entity: Entity) -> bool {
-    physics
-        .joint_handles
-        .get(&entity)
-        .is_some_and(|handle| physics.impulse_joints.contains(*handle))
 }
 
 /// Removes joints whose `break_force` (or [`JointBreakTorque`]) was exceeded on the last step
@@ -472,21 +140,20 @@ pub fn check_joint_breaks(
         if !by_force && !by_torque {
             continue;
         }
-        let Some(rapier_joint) = physics
-            .joint_handles
-            .get(&entity)
-            .and_then(|handle| physics.impulse_joints.get(*handle))
-        else {
+        if !physics.joint_is_live(entity) {
             continue;
-        };
+        }
+        let substep = substep_dt(dt, settings.solver_iterations);
         if (by_force
-            && joint_linear_force(rapier_joint, substep_dt(dt, settings.solver_iterations))
-                > joint.break_force)
+            && physics
+                .joint_linear_force(entity, substep)
+                .is_some_and(|force| force > joint.break_force))
             || (by_torque
-                && joint_torque(&physics, rapier_joint, substep_dt(dt, settings.solver_iterations))
-                    > max_torque)
+                && physics
+                    .joint_torque(entity, substep)
+                    .is_some_and(|torque| torque > max_torque))
         {
-            let order = physics.joint_handles.get(&entity).map(|h| h.into_raw_parts());
+            let order = physics.joint_order(entity);
             broken.push((order, entity, joint.connected));
         }
     }
@@ -507,7 +174,10 @@ pub fn check_joint_breaks(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backend::rapier_joints::{build_joint_data, joint_linear_force, swing_twist_basis, unit_axis};
+    use crate::components::{JointKind, JointMotorConfig};
     use rapier3d::dynamics::{FixedJoint, RigidBodyBuilder};
+    use regia_core::math::{Quat, Vec3};
 
     #[test]
     fn the_break_substep_follows_the_clamped_solver_iterations() {

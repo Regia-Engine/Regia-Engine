@@ -183,9 +183,6 @@ pub fn contents(ui: &mut egui::Ui, world: &mut World) {
     let Some(editor) = world.get_resource::<MmDbEditor>() else {
         return;
     };
-    if !editor.toast.is_empty() {
-        ui.colored_label(tokens.muted, editor.toast.clone());
-    }
     if editor.comments_moved() > 0 {
         ui.colored_label(tokens.accents.alert, super::COMMENTS_WARNING);
     }

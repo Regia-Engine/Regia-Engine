@@ -59,6 +59,13 @@ pub fn render_contract_rows() -> Vec<ContractRow> {
     rows.extend(crate::mask_decals::contract_rows());
     rows.extend(crate::visbuffer::gpu::shadow::contract_rows());
     rows.extend(crate::frame::rt_reflections_contract_rows());
+    rows.extend(crate::web_game::uniforms::contract_rows());
+    rows.extend(crate::oit_moments::gpu::contract_rows());
+    rows.extend(crate::sparse_volumes::gpu::contract_rows());
+    rows.extend(crate::foliage_dynamics::bounds_contract_rows());
+    rows.extend(crate::foliage_dynamics::contact_contract_rows());
+    rows.extend(crate::foliage_dynamics::modal_contract_rows());
+    rows.extend(crate::foliage_dynamics::t0_contract_rows());
     rows
 }
 

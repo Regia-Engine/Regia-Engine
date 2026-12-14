@@ -231,3 +231,39 @@ fn w12_evaluate_condition_and_read_key_use_the_rule_scopes() {
     );
     assert_eq!(graph.ticks(), 0, "reads tick nothing");
 }
+
+/// `LogicGraphDebug` and its tick application exist in every build profile, including builds
+/// without `debug_assertions` and without any extra crate feature (ADR-13195).
+#[test]
+fn logic_graph_debug_is_compiled_and_registered_in_every_build_profile() {
+    let mut app = App::new();
+    app.add_plugins(crate::AiPlugin);
+    {
+        let registry = app.world().resource::<AppTypeRegistry>().read();
+        assert!(
+            registry.contains(std::any::TypeId::of::<LogicGraphDebug>()),
+            "AiPlugin must register LogicGraphDebug in every build profile"
+        );
+    }
+    let e = spawn(app.world_mut());
+    tick_logic_graphs(app.world_mut());
+    debug(
+        app.world_mut(),
+        e,
+        LogicGraphDebug {
+            pause_on_rule: vec!["high".into()],
+            ..Default::default()
+        },
+    );
+    emit(app.world_mut(), e, "go");
+    tick_logic_graphs(app.world_mut());
+    assert!(
+        paused(app.world(), e),
+        "a rule breakpoint must pause the graph in every build profile"
+    );
+    assert!(
+        app.world()
+            .get::<LogicGraphStatus>(e)
+            .is_some_and(|s| s.trace.iter().any(|l| l.ends_with("breakpoint rule high")))
+    );
+}

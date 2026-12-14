@@ -7,6 +7,7 @@
 //! [`crate::gpu::VfxGpu::simulate`] and the draw functions.
 
 use std::collections::HashMap;
+use std::num::NonZeroU32;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -580,6 +581,51 @@ pub struct VfxSceneCapture {
     library_len: usize,
 }
 
+/// Rolling frame-age budget for starts of authored single-flash systems (ADR-11146).
+/// Every slot ages independently, so a fixed-window boundary cannot admit a burst.
+#[derive(Debug, Default)]
+struct FlashStartLimiter {
+    window: Option<NonZeroU32>,
+    ages: [u32; 3],
+}
+
+impl FlashStartLimiter {
+    fn configure(&mut self, window: Option<NonZeroU32>) {
+        if self.window == window {
+            return;
+        }
+        // Enabling permits three starts. Changing a live window conservatively holds
+        // all three slots for the new window; it cannot erase recent admissions.
+        self.ages = [if self.window.is_none() {
+            window.map_or(0, NonZeroU32::get)
+        } else {
+            0
+        }; 3];
+        self.window = window;
+    }
+
+    fn advance_frame(&mut self) {
+        if self.window.is_some() {
+            for age in &mut self.ages {
+                *age = age.saturating_add(1);
+            }
+        }
+    }
+
+    fn can_start(&self) -> bool {
+        self.window
+            .is_none_or(|window| self.ages.iter().any(|&age| age >= window.get()))
+    }
+
+    fn record_start(&mut self) {
+        if let Some(window) = self.window
+            && let Some(age) = self.ages.iter_mut().find(|age| **age >= window.get())
+        {
+            *age = 0;
+        }
+    }
+}
+
 /// Live effect instances over a [`VfxLibrary`], ticked once per frame.
 #[derive(Resource)]
 pub struct VfxScene {
@@ -607,6 +653,7 @@ pub struct VfxScene {
     /// Render meshes (`.vfx.ron` v8 `render.mesh`) that drew nothing at the last upload, by
     /// name: the agent code (`missing_mesh` / `bad_mesh`) and the reason.
     render_mesh_issues: std::collections::BTreeMap<String, (&'static str, String)>,
+    flash_starts: FlashStartLimiter,
 }
 
 impl VfxScene {
@@ -709,6 +756,7 @@ impl VfxScene {
             ribbon_stats: RibbonStats::default(),
             significance: crate::significance::VfxSignificance::default(),
             render_mesh_issues: std::collections::BTreeMap::new(),
+            flash_starts: FlashStartLimiter::default(),
         }
     }
 
@@ -762,9 +810,29 @@ impl VfxScene {
         &mut self.library
     }
 
+    /// Caps new system starts at three per rolling `frames` calls to `update_budgets`.
+    /// `None` disables the gate (the default). At fixed 60 Hz, pass `NonZeroU32::new(60)`.
+    /// Call `update` or `update_budgets` once per displayed frame, including quiet frames.
+    /// Reapplying the same value retains history; changing a live window holds starts for
+    /// the new window. Disabling and re-enabling explicitly starts a fresh budget.
+    ///
+    /// Every system shares the cap, regardless of its name. Intended for authored effects
+    /// with one flash per start: this does not inspect pixels, gate flashes inside running
+    /// systems, or regulate lightning, UI or video outside this scene. Variable-rate hosts
+    /// must supply a conservative frame window. This is not a medical safety guarantee.
+    pub fn set_flash_window_frames(&mut self, frames: Option<NonZeroU32>) {
+        self.flash_starts.configure(frames);
+    }
+
+    /// The rolling frame window for the three-start gate, or `None` when disabled.
+    pub fn flash_window_frames(&self) -> Option<NonZeroU32> {
+        self.flash_starts.window
+    }
+
     /// Spawns an instance of `name` (its medium variant when the library has one, see
     /// [`Self::resolve`]); returns its instance id. `None` when the name is not loaded, or when a
-    /// per-system cap ([`crate::significance::SignificanceCaps::per_system`]) refuses it.
+    /// per-system cap ([`crate::significance::SignificanceCaps::per_system`]) or the
+    /// scene-wide frame gate ([`Self::set_flash_window_frames`]) refuses it.
     pub fn spawn(&mut self, name: &str, origin: Vec3, forward: Vec3, seed: u64) -> Option<u64> {
         let _span = tracing::info_span!("vfx_spawn", effect = name).entered();
         let def_index = match self.medium.variant_name(name) {
@@ -774,12 +842,16 @@ impl VfxScene {
                 .or_else(|| self.library.index(name))?,
             None => self.library.index(name)?,
         };
+        if !self.flash_starts.can_start() {
+            return None;
+        }
         if !self.significance.caps().per_system.is_empty()
             && !self.make_room(name, def_index, origin, forward)
         {
             self.significance.note_rejected();
             return None;
         }
+        self.flash_starts.record_start();
         let id = self.next_id;
         self.next_id += 1;
         let mut instance = VfxInstance::with_id(id, def_index, seed, origin, forward);
@@ -974,6 +1046,7 @@ impl VfxScene {
     /// With significance caps set ([`Self::significance_mut`]) the instances are ranked first and
     /// spawn in rank order under the caps (ADR-3275); without, the schedule is the one below.
     pub fn update_budgets(&mut self, dt: f32, lod: &LodInput, capacity: u32, smoke_budget: u32) {
+        self.flash_starts.advance_frame();
         if self.significance.caps().is_active() {
             self.update_ranked(dt, lod, capacity, smoke_budget);
             return;
@@ -1410,6 +1483,230 @@ fn slot_run<G>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A single-pulse fixture requests eight flashes per frame-counted second. The
+    /// synthetic pixels represent its on/off envelope, not a GPU render assertion.
+    /// Dyadic rates keep the analyzer's floating-point timestamps exact at boundaries.
+    #[test]
+    fn photosensitivity_limiter_caps_flashes() {
+        use regia_core::flash::{FlashAnalyzer, FlashConfig, MAX_FLASHES_PER_SECOND};
+        for fps in [32u32, 64, 128] {
+            let mut library = VfxLibrary::new();
+            let mut def = rate_def("pulse", 0.0, 16);
+            def.emitters[0].spawn.mode = SpawnMode::Burst(1);
+            def.emitters[0].spawn.lifetime = RangeDef {
+                min: 1.0 / fps as f32,
+                max: 1.0 / fps as f32,
+            };
+            library.add(def).expect("single-pulse fixture");
+            let mut scene = VfxScene::new(library);
+            scene.set_flash_window_frames(NonZeroU32::new(fps));
+            let mut raw = FlashAnalyzer::new(1, 1, FlashConfig::default()).expect("raw");
+            let mut capped = FlashAnalyzer::new(1, 1, FlashConfig::default()).expect("capped");
+            let black = [0, 0, 0, 255];
+            let white = [255, 255, 255, 255];
+            raw.push_frame(&black, 0.0).expect("anchor");
+            capped.push_frame(&black, 0.0).expect("anchor");
+            let mut admitted = Vec::new();
+            for frame in 0..fps * 3 {
+                let requested = frame.is_multiple_of(fps / 8);
+                let started = requested && scene.spawn("pulse", Vec3::ZERO, Vec3::Z, 1).is_some();
+                if started {
+                    admitted.push(frame);
+                }
+                let t = f64::from(frame + 1) / f64::from(fps);
+                raw.push_frame(if requested { &white } else { &black }, t)
+                    .expect("raw frame");
+                capped
+                    .push_frame(if started { &white } else { &black }, t)
+                    .expect("capped frame");
+                scene.update(
+                    1.0 / fps as f32,
+                    &LodInput {
+                        camera_pos: Vec3::ZERO,
+                    },
+                    1024,
+                );
+            }
+            let raw = raw.finish().expect("raw report");
+            let capped = capped.finish().expect("capped report");
+            assert!(!raw.passed, "{fps} Hz fixture must exceed the cap: {raw:?}");
+            assert!(raw.max_flashes > MAX_FLASHES_PER_SECOND);
+            assert!(capped.passed, "{fps} Hz capped: {capped:?}");
+            assert_eq!(capped.max_flashes, MAX_FLASHES_PER_SECOND);
+            assert_eq!(admitted.len(), 9);
+            println!(
+                "window_frames={fps} raw_max_flashes={} capped_max_flashes={} admitted_frames={admitted:?}",
+                raw.max_flashes, capped.max_flashes
+            );
+            for end in 0..fps * 3 {
+                let count = admitted.iter().filter(|&&f| f <= end && end - f < fps).count();
+                assert!(count <= 3, "{fps} Hz frame {end}: {count}");
+            }
+        }
+    }
+
+    #[test]
+    fn flash_limiter_is_shared_preserves_history_and_expires_on_the_frame_boundary() {
+        let mut library = VfxLibrary::new();
+        library.add(rate_def("one", 0.0, 16)).expect("one");
+        library.add(rate_def("two", 0.0, 16)).expect("two");
+        let mut scene = VfxScene::new(library);
+        let window = NonZeroU32::new(60);
+        scene.set_flash_window_frames(window);
+        assert!(scene.spawn("unknown", Vec3::ZERO, Vec3::Z, 1).is_none());
+        for name in ["one", "two", "one"] {
+            assert!(scene.spawn(name, Vec3::ZERO, Vec3::Z, 1).is_some());
+        }
+        // Stopping effects, reapplying the setting, and switching the ranked path
+        // must not erase history. Even dt=0 advances the displayed-frame clock.
+        scene.stop_all();
+        let captured = scene.capture_instances();
+        assert!(scene.restore_instances(captured));
+        scene.set_flash_window_frames(window);
+        scene
+            .significance_mut()
+            .set_caps(crate::significance::SignificanceCaps {
+                max_instances: Some(100),
+                ..Default::default()
+            });
+        for _ in 0..59 {
+            assert!(scene.spawn("two", Vec3::ZERO, Vec3::Z, 1).is_none());
+            scene.update(
+                0.0,
+                &LodInput {
+                    camera_pos: Vec3::ZERO,
+                },
+                1024,
+            );
+        }
+        assert!(scene.spawn("one", Vec3::ZERO, Vec3::Z, 1).is_none());
+        scene.update(
+            0.0,
+            &LodInput {
+                camera_pos: Vec3::ZERO,
+            },
+            1024,
+        );
+        assert!(scene.spawn("two", Vec3::ZERO, Vec3::Z, 1).is_some());
+    }
+
+    #[test]
+    fn flash_limiter_blocks_a_burst_straddling_fixed_window_boundaries() {
+        let mut limiter = FlashStartLimiter::default();
+        limiter.configure(NonZeroU32::new(60));
+        for _ in 0..58 {
+            limiter.advance_frame();
+        }
+        assert!(limiter.can_start());
+        limiter.record_start(); // frame 58
+        limiter.advance_frame();
+        for _ in 0..2 {
+            assert!(limiter.can_start());
+            limiter.record_start(); // frame 59
+        }
+        for _ in 60..118 {
+            limiter.advance_frame();
+            assert!(!limiter.can_start());
+        }
+        limiter.advance_frame(); // frame 118: only the frame-58 slot expires
+        assert!(limiter.can_start());
+        limiter.record_start();
+        assert!(!limiter.can_start());
+        limiter.advance_frame(); // frame 119: the two frame-59 slots expire
+        for _ in 0..2 {
+            assert!(limiter.can_start());
+            limiter.record_start();
+        }
+        assert!(!limiter.can_start());
+    }
+
+    #[test]
+    fn flash_limiter_refuses_before_stealing_and_other_caps_do_not_consume_slots() {
+        use crate::significance::{SignificanceCaps, StealPolicy, SystemCap};
+        let mut library = VfxLibrary::new();
+        library.add(rate_def("one", 0.0, 16)).expect("one");
+        let mut scene = VfxScene::new(library);
+        scene.set_flash_window_frames(NonZeroU32::new(60));
+        let mut caps = SignificanceCaps::default();
+        caps.set_system_cap(SystemCap {
+            system: "one".into(),
+            max_instances: 0,
+            steal: StealPolicy::Reject,
+        });
+        scene.significance_mut().set_caps(caps.clone());
+        for _ in 0..4 {
+            assert!(scene.spawn("one", Vec3::ZERO, Vec3::Z, 1).is_none());
+        }
+        caps.set_system_cap(SystemCap {
+            system: "one".into(),
+            max_instances: 1,
+            steal: StealPolicy::Oldest,
+        });
+        scene.significance_mut().set_caps(caps);
+        let mut last = None;
+        for _ in 0..3 {
+            last = scene.spawn("one", Vec3::ZERO, Vec3::Z, 1);
+            assert!(last.is_some(), "per-system refusals consumed flash slots");
+        }
+        let surviving_id = last.expect("third admitted instance");
+        assert!(scene.spawn("one", Vec3::ZERO, Vec3::Z, 1).is_none());
+        assert!(scene.instance(surviving_id).is_some_and(VfxInstance::is_active));
+        assert_eq!(scene.instances().count(), 3, "refusal created an instance");
+    }
+
+    #[test]
+    fn flash_limiter_matches_a_rolling_frame_history_oracle() {
+        use std::collections::VecDeque;
+        for window in [1u32, 2, 3, 7, 60] {
+            for pattern in 0u32..64 {
+                let mut limiter = FlashStartLimiter::default();
+                limiter.configure(NonZeroU32::new(window));
+                let mut history = VecDeque::new();
+                for frame in 0..128 {
+                    history.retain(|&previous| frame - previous < window);
+                    let requests = 1 + (pattern.rotate_left(frame % 32) & 3);
+                    for _ in 0..requests {
+                        let expected = history.len() < 3;
+                        assert_eq!(
+                            limiter.can_start(),
+                            expected,
+                            "window={window} pattern={pattern} frame={frame} history={history:?}"
+                        );
+                        if expected {
+                            history.push_back(frame);
+                            limiter.record_start();
+                        }
+                    }
+                    limiter.advance_frame();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn flash_limiter_reconfiguration_holds_and_disabled_default_does_not_cap() {
+        let mut limiter = FlashStartLimiter::default();
+        for _ in 0..10 {
+            assert!(limiter.can_start());
+            limiter.record_start();
+        }
+        limiter.configure(NonZeroU32::new(60));
+        assert!(limiter.can_start());
+        limiter.record_start();
+        limiter.configure(NonZeroU32::new(30));
+        for _ in 0..30 {
+            assert!(!limiter.can_start());
+            limiter.advance_frame();
+        }
+        assert!(limiter.can_start());
+        limiter.configure(None);
+        assert!(limiter.can_start());
+        // Ages saturate, so a very long quiet period cannot wrap and block starts.
+        limiter.configure(NonZeroU32::new(u32::MAX));
+        limiter.advance_frame();
+        assert!(limiter.can_start());
+    }
 
     /// Only `*.vfx.ron` names are VFX assets; decal prefabs sharing the directory are not.
     #[test]

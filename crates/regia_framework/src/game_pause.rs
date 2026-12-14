@@ -487,6 +487,9 @@ pub enum PauseSource {
     Code,
     /// The agent protocol (`game.pause` / `game.resume`).
     Agent,
+    /// The multiplayer pause of the session (`regia_net::pause::NetPause`, spec 124 § 7): the
+    /// authority froze or resumed the world.
+    Network,
 }
 
 impl PauseSource {
@@ -498,6 +501,7 @@ impl PauseSource {
             Self::Screen => "screen",
             Self::Code => "code",
             Self::Agent => "agent",
+            Self::Network => "network",
         }
     }
 }
@@ -620,6 +624,11 @@ pub struct GamePause {
     pauses: u64,
     resumes: u64,
     refusals: u64,
+    /// Pause and resume presses sent to the session's authority.
+    net_presses: u64,
+    /// The session pause turned the renderer's scene hold on (it lifts only its own).
+    #[cfg(feature = "net")]
+    net_scene_hold: bool,
     strings: Option<Localization>,
     command_cursor: MessageCursor<UiCommand>,
     /// Raw key events, read only in an app without the action layer (no `InputConfig`).
@@ -649,6 +658,9 @@ impl GamePause {
             pauses: 0,
             resumes: 0,
             refusals: 0,
+            net_presses: 0,
+            #[cfg(feature = "net")]
+            net_scene_hold: false,
             strings: None,
             command_cursor: MessageCursor::default(),
             key_cursor: MessageCursor::default(),
@@ -731,6 +743,13 @@ impl GamePause {
         (self.pauses, self.resumes, self.refusals)
     }
 
+    /// Pause and resume presses sent to the session's authority (networked, with the multiplayer
+    /// pause installed; spec 124 § 7.1).
+    #[must_use]
+    pub fn net_presses(&self) -> u64 {
+        self.net_presses
+    }
+
     /// Pauses on the next update (refused like the key: off, or networked).
     pub fn pause(&mut self) {
         self.requests.push(Request::Pause(PauseSource::Code));
@@ -788,10 +807,50 @@ pub fn pause_refusal(world: &World) -> Option<PauseRefusal> {
     if !enabled {
         return Some(PauseRefusal::Disabled);
     }
-    if networked_session(world) {
+    if networked_session(world) && !net_pause_installed(world) {
         return Some(PauseRefusal::NetworkedSession);
     }
     None
+}
+
+/// Whether the session's multiplayer pause is installed (`regia_net`'s `NetPause` resource and
+/// `NetPausePlugin`; spec 124 § 7.1). With it a networked pause press goes to the authority
+/// instead of being refused with `networked_session`.
+#[cfg(feature = "net")]
+#[must_use]
+pub fn net_pause_installed(world: &World) -> bool {
+    world.contains_resource::<regia_net::pause::NetPause>()
+        && world.contains_resource::<regia_net::pause::NetPauseClock>()
+}
+
+/// Whether the session's multiplayer pause is installed: never without `regia_framework`'s `net`
+/// feature.
+#[cfg(not(feature = "net"))]
+#[must_use]
+pub fn net_pause_installed(_world: &World) -> bool {
+    false
+}
+
+/// A networked session with the multiplayer pause: the press goes to the authority (Pause or
+/// Resume; the authority turns a press without the right into a request or a vote per its policy,
+/// spec 124 § 5.2). Nothing freezes locally until the authority's state arrives
+/// ([`PauseSource::Network`]). Returns whether a press was sent.
+#[cfg(feature = "net")]
+fn press_net_pause(world: &mut World, resume: bool) -> bool {
+    use regia_net::pause::{NetPause, rules::PauseCtl};
+    if !networked_session(world) || !net_pause_installed(world) {
+        return false;
+    }
+    let ctl = if resume {
+        PauseCtl::Resume
+    } else {
+        // An empty name: the authority names the banner after the seat.
+        PauseCtl::Pause { name: String::new() }
+    };
+    world.resource_mut::<NetPause>().press(ctl);
+    world.resource_mut::<GamePause>().net_presses += 1;
+    tracing::info!(target: "regia_framework", resume, "pause press sent to the session's authority");
+    true
 }
 
 /// Pauses now: freezes gameplay time, reduces the input contexts, releases the cursor, shows the
@@ -812,6 +871,16 @@ pub fn pause_now(world: &mut World, source: PauseSource) -> Result<bool, PauseRe
         world.write_message(PauseRefused { source, reason });
         return Err(reason);
     }
+    #[cfg(feature = "net")]
+    if source != PauseSource::Network && press_net_pause(world, false) {
+        return Ok(false);
+    }
+    enter_pause(world, source);
+    Ok(true)
+}
+
+/// The local half of a pause: time, contexts, cursor, screen, [`GamePaused`].
+fn enter_pause(world: &mut World, source: PauseSource) {
     let frame = world.get_resource::<Time>().map(Time::frame_count);
     let time_was_paused = match world.get_resource_mut::<Time>() {
         Some(mut time) => {
@@ -842,7 +911,6 @@ pub fn pause_now(world: &mut World, source: PauseSource) -> Result<bool, PauseRe
     tracing::info!(target: "regia_framework", source = source.name(), "game paused");
     show_screen(world);
     world.write_message(GamePaused { source });
-    Ok(true)
 }
 
 /// Resumes now: the reverse of [`pause_now`], then [`GameResumed`]. Returns `false` when the game was
@@ -853,6 +921,15 @@ pub fn resume_now(world: &mut World, source: PauseSource) -> bool {
     };
     if !pause.paused {
         return false;
+    }
+    // A session pause ends at the authority: the press goes there and the world resumes with
+    // everyone's (spec 124 § 7.5).
+    #[cfg(feature = "net")]
+    {
+        let by_network = pause.source == Some(PauseSource::Network);
+        if source != PauseSource::Network && by_network && press_net_pause(world, true) {
+            return false;
+        }
     }
     hide_screen(world);
     let (time_was_paused, cursor_ours, saved) = {
@@ -985,9 +1062,100 @@ pub fn pause_binding_label(world: &World) -> Option<String> {
 
 /// The built-in screen's hint text.
 fn hint_text(world: &mut World) -> String {
-    match pause_binding_label(world) {
+    let hint = match pause_binding_label(world) {
         Some(key) => tr(world, "pause-hint", &[("key".to_owned(), key)]),
         None => tr(world, "pause-hint-no-key", &[]),
+    };
+    with_net_lines(world, hint)
+}
+
+/// `hint` under the session pause's banner, when one shows.
+#[cfg(feature = "net")]
+fn with_net_lines(world: &mut World, hint: String) -> String {
+    match net_pause_lines(world) {
+        Some(lines) => format!("{lines}\n{hint}"),
+        None => hint,
+    }
+}
+
+/// `hint` (no session pause without the `net` feature).
+#[cfg(not(feature = "net"))]
+fn with_net_lines(_world: &mut World, hint: String) -> String {
+    hint
+}
+
+/// The session pause's banner for the built-in screen: who paused, and the countdown while it runs
+/// (spec 124 § 9). `None` outside a session pause.
+#[cfg(feature = "net")]
+fn net_pause_lines(world: &mut World) -> Option<String> {
+    if !net_pause_installed(world) || world.resource::<GamePause>().source != Some(PauseSource::Network) {
+        return None;
+    }
+    let view = world.resource::<regia_net::pause::NetPause>().view();
+    let hz = regia_net::runtime::tick_hz(world).max(1.0);
+    let mut lines = Vec::new();
+    if let Some(name) = view.pauser.filter(|n| !n.is_empty()) {
+        lines.push(tr(world, "pause-by", &[("name".to_owned(), name)]));
+    }
+    if let Some((_, ticks)) = view.countdown {
+        let seconds = ((ticks as f64) / hz).ceil() as u64;
+        lines.push(tr(
+            world,
+            "pause-countdown",
+            &[("seconds".to_owned(), seconds.to_string())],
+        ));
+    }
+    (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
+/// `Update`, after the session pause's pump and before [`GamePauseSet`]: the game's pause follows
+/// the session's (spec 124 § 7.4, § 9). When the authority freezes the world the pause screen shows
+/// ([`PauseSource::Network`]; the time freeze is `NetPausePlugin`'s); when it resumes, the screen
+/// goes. Only with the pause turned on (`[game] pause = true`).
+#[cfg(feature = "net")]
+fn net_pause_follow(world: &mut World) {
+    if !net_pause_installed(world) {
+        return;
+    }
+    let Some(pause) = world.get_resource::<GamePause>() else {
+        return;
+    };
+    if !pause.config.enabled {
+        return;
+    }
+    let (paused, source) = (pause.paused, pause.source);
+    let (frozen, settled) = {
+        let net = world.resource::<regia_net::pause::NetPause>();
+        let settled = net.authority().is_some() || net.mirror().is_settled();
+        (net.is_frozen(), settled)
+    };
+    if frozen && !paused {
+        enter_pause(world, PauseSource::Network);
+    } else if frozen && source != Some(PauseSource::Network) {
+        // The session's freeze took over a local pause: its end is the authority's.
+        world.resource_mut::<GamePause>().source = Some(PauseSource::Network);
+    } else if !frozen && paused && source == Some(PauseSource::Network) {
+        resume_now(world, PauseSource::Network);
+    }
+    // Settled on the agreed tick (or past the settle limit): the world's pixels hold (spec 124
+    // § 7.4 item 4); the resume lifts the hold this pause set, never the game's own.
+    let owned = world.resource::<GamePause>().net_scene_hold;
+    if frozen && settled && !owned {
+        let took = match world.get_resource_mut::<regia_render::SceneHold>() {
+            Some(mut hold) if !hold.follows_pause() => {
+                hold.set_follow_pause(true);
+                true
+            }
+            _ => false,
+        };
+        if took {
+            world.resource_mut::<GamePause>().net_scene_hold = true;
+        }
+    } else if !frozen && owned {
+        if let Some(mut hold) = world.get_resource_mut::<regia_render::SceneHold>() {
+            hold.set_follow_pause(false);
+        }
+        world.resource_mut::<GamePause>().net_scene_hold = false;
     }
 }
 
@@ -1233,16 +1401,23 @@ impl Plugin for GamePausePlugin {
             .add_message::<GameResumed>()
             .add_message::<PauseRefused>()
             .add_message::<PauseScreenEvent>()
-            .add_systems(Startup, add_pause_binding)
-            .add_systems(
-                Update,
-                (
-                    pause_screen_nav.before(regia_ui::focus::ui_focus_navigation),
-                    game_pause_update
-                        .after(regia_ui::widgets::ui_widgets)
-                        .in_set(GamePauseSet),
-                ),
-            );
+            .add_systems(Startup, add_pause_binding);
+        #[cfg(feature = "net")]
+        app.add_systems(
+            Update,
+            net_pause_follow
+                .after(regia_net::pause::NetPauseSet::Pump)
+                .before(GamePauseSet),
+        );
+        app.add_systems(
+            Update,
+            (
+                pause_screen_nav.before(regia_ui::focus::ui_focus_navigation),
+                game_pause_update
+                    .after(regia_ui::widgets::ui_widgets)
+                    .in_set(GamePauseSet),
+            ),
+        );
     }
 }
 
@@ -1251,8 +1426,59 @@ fn add_pause_binding(world: &mut World) {
     ensure_bindings(world);
 }
 
+/// Ensures player 0 and every active local player (in `PlayerInputs`, `InputContexts` or
+/// `PlayerManager`) has [`PAUSE_CONTEXT`] enabled. Uses fixed stack storage so steady frames
+/// allocate nothing.
+fn ensure_pause_contexts(world: &mut World) {
+    let Some(contexts) = world.get_resource::<InputContexts>() else {
+        return;
+    };
+    let mut missing = [0u8; 256];
+    let mut count = 0usize;
+    let mut seen = [false; 256];
+    let mut consider = |player: u8| {
+        let slot = usize::from(player);
+        if !seen[slot] {
+            seen[slot] = true;
+            if !contexts.is_enabled(player, PAUSE_CONTEXT) {
+                missing[count] = player;
+                count += 1;
+            }
+        }
+    };
+    consider(0);
+    if let Some(players) = world.get_resource::<regia_input::PlayerInputs>() {
+        for &player in players.players.keys() {
+            consider(player);
+        }
+    }
+    for player in 0..=u8::MAX {
+        if !contexts.enabled(player).is_empty() {
+            consider(player);
+        }
+    }
+    if let Some(pm) = world.get_resource::<crate::player::PlayerManager>() {
+        for (player, entity) in pm.iter() {
+            if world
+                .get::<crate::player::Player>(entity)
+                .is_some_and(|p| p.kind == crate::player::PlayerKind::Local)
+            {
+                consider(player);
+            }
+        }
+    }
+    if count > 0
+        && let Some(mut contexts) = world.get_resource_mut::<InputContexts>()
+    {
+        for &player in &missing[..count] {
+            contexts.push(player, PAUSE_CONTEXT);
+        }
+    }
+}
+
 /// The default [`TOGGLE_PAUSE_ACTION`] bindings (also in the reset defaults), the player's saved
-/// rebinding of them, and the pause context for player 0; once, the first time the pause is on.
+/// rebinding of them, and the pause context for every active local player; once, the first time the
+/// pause is on.
 fn ensure_bindings(world: &mut World) {
     let (enabled, added) = {
         let pause = world.resource::<GamePause>();
@@ -1288,9 +1514,7 @@ fn ensure_bindings(world: &mut World) {
             input.merge_overrides(&ours);
         }
     }
-    if let Some(mut contexts) = world.get_resource_mut::<InputContexts>() {
-        contexts.push(0, PAUSE_CONTEXT);
-    }
+    ensure_pause_contexts(world);
 }
 
 /// `Update`, before focus navigation: the gamepad d-pad and South button drive the screen's focus
@@ -1370,11 +1594,8 @@ fn game_pause_update(world: &mut World) {
     });
     ensure_bindings(world);
     let enabled = world.resource::<GamePause>().config.enabled;
-    if enabled
-        && let Some(mut contexts) = world.get_resource_mut::<InputContexts>()
-        && !contexts.is_enabled(0, PAUSE_CONTEXT)
-    {
-        contexts.push(0, PAUSE_CONTEXT);
+    if enabled {
+        ensure_pause_contexts(world);
     }
     if enabled && toggle_pressed(world) {
         world

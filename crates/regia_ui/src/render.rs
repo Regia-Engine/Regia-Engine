@@ -2135,6 +2135,25 @@ impl regia_render::OverlayDraw for OverlayShim {
         renderer.draw_with_target(device, encoder, view, Some(target), format, width, height);
     }
 
+    fn draw_for_window_with_target(
+        &mut self,
+        _window: regia_render::draw2d_windows::Draw2dWindowId,
+        _is_primary: bool,
+        device: &RenderDevice,
+        encoder: &mut wgpu::CommandEncoder,
+        view: &wgpu::TextureView,
+        target: Option<&wgpu::Texture>,
+        format: wgpu::TextureFormat,
+        width: u32,
+        height: u32,
+    ) {
+        let mut renderer = match self.renderer.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        renderer.draw_with_target(device, encoder, view, target, format, width, height);
+    }
+
     fn warm(&mut self, device: &RenderDevice, format: wgpu::TextureFormat) {
         // The shader compile can take long: hold the renderer's lock only to read the inputs and
         // to store the result, so a frame that extracts or draws meanwhile does not wait for it.

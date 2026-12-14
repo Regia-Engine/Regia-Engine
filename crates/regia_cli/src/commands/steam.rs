@@ -50,7 +50,33 @@ impl SteamCredentials {
             totp,
         })
     }
+
+    /// The placeholder login of a dry run whose environment has none (ADR-11314): a dry run
+    /// sends nothing, so it needs no account. The printed command reads
+    /// `+login [STEAM_USERNAME unset] [password redacted]`, and [`upload`] refuses these
+    /// credentials for a real send.
+    pub fn unset() -> Self {
+        Self {
+            username: UNSET_USERNAME.to_owned(),
+            password: String::new(),
+            totp: None,
+        }
+    }
+
+    /// The environment's login, or [`SteamCredentials::unset`] when it has none. For
+    /// `regia steam upload --dry-run` only.
+    pub fn from_env_or_unset() -> Self {
+        Self::from_env().unwrap_or_else(|_| Self::unset())
+    }
+
+    /// True for the dry-run placeholder (no password), which can never send.
+    pub fn is_unset(&self) -> bool {
+        self.password.is_empty()
+    }
 }
+
+/// The account text a dry run prints when the environment has no Steam login.
+pub const UNSET_USERNAME: &str = "[STEAM_USERNAME unset]";
 
 /// `regia steam <command>`.
 #[derive(Debug, Subcommand)]
@@ -531,6 +557,12 @@ pub fn upload(args: &UploadArgs, credentials: &SteamCredentials) -> Result<()> {
         .project
         .canonicalize()
         .with_context(|| format!("project directory {} not found", args.project.display()))?;
+    if !args.dry_run && credentials.is_unset() {
+        bail!(
+            "`steam upload` needs STEAM_USERNAME and STEAM_PASSWORD in the environment to send; \
+             only `--dry-run` runs without them (nothing was uploaded)"
+        );
+    }
     let manifest = Manifest::load(&project_dir)?;
     let steam = &manifest.steam;
     if !steam.is_configured() {
@@ -635,7 +667,7 @@ pub fn upload(args: &UploadArgs, credentials: &SteamCredentials) -> Result<()> {
         return Ok(());
     }
 
-    let mut secrets = vec![credentials.password.as_str()];
+    let mut secrets = vec![credentials.username.as_str(), credentials.password.as_str()];
     if let Some(code) = &credentials.totp {
         secrets.push(code.as_str());
     }
@@ -979,8 +1011,7 @@ windows = 480002
     }
 
     fn staged_project(tag: &str) -> (PathBuf, PathBuf) {
-        let base = std::env::temp_dir().join(format!("regia_cli_steam_{}_{tag}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
+        let base = regia_test_utils::unique_temp_dir(&format!("cli-steam-{tag}"));
         let project = base.join("project");
         std::fs::create_dir_all(&project).expect("mkdir project");
         std::fs::write(
@@ -1201,6 +1232,41 @@ linux = 480001
             "the packaged linux depot is included"
         );
         assert!(upload_dir.join("depot_build_480001.vdf").is_file());
+        let _ = std::fs::remove_dir_all(&base);
+        Ok(())
+    }
+
+    #[test]
+    fn a_dry_run_needs_no_login_and_a_send_refuses_the_placeholder() -> Result<()> {
+        let (project, base) = staged_project("unset_login");
+        let mut args = UploadArgs {
+            branch: "beta".into(),
+            live: false,
+            yes: false,
+            dry_run: true,
+            project: project.clone(),
+            dist: None,
+        };
+        let unset = SteamCredentials::unset();
+        assert!(unset.is_unset());
+        upload(&args, &unset)?;
+        let upload_dir = project.join("dist").join("steam-upload");
+        assert!(upload_dir.join("app_build_480.vdf").is_file());
+        let line = dry_run_line("steamcmd", &unset, &upload_dir.join("app_build_480.vdf"));
+        assert!(
+            line.contains("+login [STEAM_USERNAME unset] [password redacted]"),
+            "{line}"
+        );
+        // A real send with the placeholder stops before steamcmd is looked up.
+        args.dry_run = false;
+        let err = match upload(&args, &unset) {
+            Ok(()) => panic!("a send without a login must fail"),
+            Err(err) => format!("{err:#}"),
+        };
+        assert!(
+            err.contains("STEAM_PASSWORD") && err.contains("nothing was uploaded"),
+            "{err}"
+        );
         let _ = std::fs::remove_dir_all(&base);
         Ok(())
     }

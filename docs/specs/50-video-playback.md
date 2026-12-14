@@ -582,7 +582,7 @@ All timing assertions use counters, fixed steps and media time, never wall clock
 |---|---|
 | Linux, Windows | Software decode (reference); optional hardware path where the platform exposes it; limits of § 2.4. Audio via the existing kira/cpal backend. |
 | Android aarch64 | Software decode is the reference; MediaCodec is an optional playback path (§ 11). 2 decode threads total, reserving the other cores for the game; default picture cap 1080p, recommended authoring 720p30 via `variants`. Decode throttles on thermal pressure: first drop to half presented rate for non-fullscreen players, then pause `PauseDecode` players, then (fullscreen intro only) keep decoding but log. Players pause with the app; surfaces are recreated on resume while `VideoFrame` textures (device resources) survive and the last frame is re-presented. Packaged media is not cooked into paks: `regia package` writes a `media_index.ron` (every media file with a length+hash stamp) into the assets root because an APK assets directory cannot be walked; the umbrella extracts exactly the indexed paths into internal storage next to the paks (`<internal>/content/movies/...`, the layout the sources name) and roots `MediaFiles` there, so documented project media paths (`movies/intro.webm`) resolve; media the index no longer lists is pruned, and an Android package carries the index even when it ships no media (an empty list), so a version that drops its last clip prunes too (ADR-4826, amended by ADR-5441 and ADR-5795). `Preload::WholeFile` is rejected above 32 MiB. |
-| macOS (testing only) | Same software path. |
+| macOS (a shipping platform, ADR-8821; `crates/regia_platform/src/platform/macos.rs`) | Same software path. |
 | Deck | A process with `SteamDeck=1` uses the handheld picture cap (1920x1080) from `DecodeCaps::for_platform`. Without that variable a desktop build uses 3840x2160. |
 
 **Dependencies and decisions (ADR-1593).** Each gets a `docs/03` row and a passing `cargo deny check`, and sits
@@ -623,6 +623,8 @@ If the measured decode time is above the frame period for 60 consecutive frames,
 `warn!` with the clip and the measured cost, so a too-heavy asset is visible in logs.
 
 ## 11. Out of scope / follow-ups
+
+Each row below is parked under O-SPECOUT (ADR-10625) unless it names a lane or says it is built:
 
 - Network and adaptive streaming, DRM, live device capture, professional capture hardware.
 - Patented codecs (the shipped set stays AV1, VP9, Opus, Vorbis; a codec the software path rejects is never

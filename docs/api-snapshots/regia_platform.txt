@@ -34,6 +34,11 @@ ButtonState impl Copy	derive(Copy)
 ButtonState impl Debug	derive(Debug)
 ButtonState impl Eq	derive(Eq)
 ButtonState impl PartialEq	derive(PartialEq)
+CURSOR_GRAB_CONFINED_FALLBACK_LOCKED	pub const CURSOR_GRAB_CONFINED_FALLBACK_LOCKED: &str
+CURSOR_GRAB_IGNORED	pub const CURSOR_GRAB_IGNORED: &str
+CURSOR_GRAB_LOCKED_FALLBACK_CONFINED	pub const CURSOR_GRAB_LOCKED_FALLBACK_CONFINED: &str
+CURSOR_GRAB_NOT_SUPPORTED	pub const CURSOR_GRAB_NOT_SUPPORTED: &str
+CURSOR_GRAB_OS_ERROR	pub const CURSOR_GRAB_OS_ERROR: &str
 CleanExitInProgress	pub struct CleanExitInProgress;
 CleanExitInProgress impl Clone	derive(Clone)
 CleanExitInProgress impl Copy	derive(Copy)
@@ -81,6 +86,86 @@ CursorGrab impl Default	derive(Default)
 CursorGrab impl Eq	derive(Eq)
 CursorGrab impl PartialEq	derive(PartialEq)
 CursorGrab impl Reflect	derive(Reflect)
+CursorGrab::name	pub const fn name(self) -> &'static str
+CursorGrabApplied	#[non_exhaustive] pub struct CursorGrabApplied { .. }
+CursorGrabApplied impl Clone	derive(Clone)
+CursorGrabApplied impl Copy	derive(Copy)
+CursorGrabApplied impl Debug	derive(Debug)
+CursorGrabApplied impl Eq	derive(Eq)
+CursorGrabApplied impl PartialEq	derive(PartialEq)
+CursorGrabApplied.backend	pub backend: CursorGrabBackend
+CursorGrabApplied.effective	pub effective: CursorGrab
+CursorGrabApplied.fallback	pub fallback: Option<&'static str>
+CursorGrabApplied.requested	pub requested: CursorGrab
+CursorGrabBackend	#[non_exhaustive] pub enum CursorGrabBackend { .. }
+CursorGrabBackend impl Clone	derive(Clone)
+CursorGrabBackend impl Copy	derive(Copy)
+CursorGrabBackend impl Debug	derive(Debug)
+CursorGrabBackend impl Default	derive(Default)
+CursorGrabBackend impl Eq	derive(Eq)
+CursorGrabBackend impl PartialEq	derive(PartialEq)
+CursorGrabBackend::Android	Android
+CursorGrabBackend::MacOs	MacOs
+CursorGrabBackend::Other	Other
+CursorGrabBackend::Wayland	Wayland
+CursorGrabBackend::Windows	Windows
+CursorGrabBackend::X11	X11
+CursorGrabBackend::name	pub const fn name(self) -> &'static str
+CursorGrabError	#[non_exhaustive] pub struct CursorGrabError { .. }
+CursorGrabError impl Clone	derive(Clone)
+CursorGrabError impl Debug	derive(Debug)
+CursorGrabError impl Eq	derive(Eq)
+CursorGrabError impl Error	derive(Error)
+CursorGrabError impl PartialEq	derive(PartialEq)
+CursorGrabError.attempted	pub attempted: CursorGrab
+CursorGrabError.backend	pub backend: CursorGrabBackend
+CursorGrabError.kind	pub kind: CursorGrabErrorKind
+CursorGrabError.message	pub message: String
+CursorGrabError.requested	pub requested: CursorGrab
+CursorGrabError::code	pub const fn code(&self) -> &'static str
+CursorGrabError::is_final	pub const fn is_final(&self) -> bool
+CursorGrabError::new	pub fn new(_: CursorGrab, _: CursorGrab, _: CursorGrabBackend, _: CursorGrabErrorKind, _: impl Into<String>) -> Self
+CursorGrabErrorKind	#[non_exhaustive] pub enum CursorGrabErrorKind { .. }
+CursorGrabErrorKind impl Clone	derive(Clone)
+CursorGrabErrorKind impl Copy	derive(Copy)
+CursorGrabErrorKind impl Debug	derive(Debug)
+CursorGrabErrorKind impl Eq	derive(Eq)
+CursorGrabErrorKind impl PartialEq	derive(PartialEq)
+CursorGrabErrorKind::Ignored	Ignored
+CursorGrabErrorKind::NotSupported	NotSupported
+CursorGrabErrorKind::Os	Os
+CursorGrabErrorKind::code	pub const fn code(self) -> &'static str
+CursorGrabErrorKind::is_final	pub const fn is_final(self) -> bool
+CursorGrabPlan	pub struct CursorGrabPlan { .. }
+CursorGrabPlan impl Clone	derive(Clone)
+CursorGrabPlan impl Copy	derive(Copy)
+CursorGrabPlan impl Debug	derive(Debug)
+CursorGrabPlan impl Eq	derive(Eq)
+CursorGrabPlan impl PartialEq	derive(PartialEq)
+CursorGrabPlan::attempts	pub fn attempts(&self) -> &[CursorGrab]
+CursorGrabPlan::empty	pub const fn empty() -> Self
+CursorGrabPlan::is_empty	pub const fn is_empty(&self) -> bool
+CursorGrabPlan::one	pub const fn one(_: CursorGrab) -> Self
+CursorGrabPlan::two	pub const fn two(_: CursorGrab, _: CursorGrab) -> Self
+CursorGrabState	#[non_exhaustive] pub struct CursorGrabState { .. }
+CursorGrabState impl Clone	derive(Clone)
+CursorGrabState impl Component	derive(Component)
+CursorGrabState impl Debug	derive(Debug)
+CursorGrabState impl Default	derive(Default)
+CursorGrabState impl Eq	derive(Eq)
+CursorGrabState impl PartialEq	derive(PartialEq)
+CursorGrabState.backend	pub backend: CursorGrabBackend
+CursorGrabState.effective	pub effective: CursorGrab
+CursorGrabState.error	pub error: Option<CursorGrabError>
+CursorGrabState.fallback	pub fallback: Option<&'static str>
+CursorGrabState.held_by_release	pub held_by_release: bool
+CursorGrabState.requested	pub requested: CursorGrab
+CursorGrabState.transitions	pub transitions: u64
+CursorGrabState::clear_abandoned_error	pub fn clear_abandoned_error(&mut self, _: bool)
+CursorGrabState::for_backend	pub const fn for_backend(_: CursorGrabBackend) -> Self
+CursorGrabState::is_fallback	pub const fn is_fallback(&self) -> bool
+CursorGrabState::record_applied	pub fn record_applied(&mut self, _: CursorGrabApplied, _: bool)
+CursorGrabState::record_error	pub fn record_error(&mut self, _: CursorGrabError, _: bool)
 CursorMoved	pub struct CursorMoved { pub window: Entity, pub position: (f64, f64), pub timestamp: InputTimestamp }
 CursorMoved impl Clone	derive(Clone)
 CursorMoved impl Copy	derive(Copy)
@@ -273,7 +358,8 @@ GamepadConnected impl Debug	derive(Debug)
 GamepadConnected impl Eq	derive(Eq)
 GamepadConnected impl Message	derive(Message)
 GamepadConnected impl PartialEq	derive(PartialEq)
-GamepadDeviceInfo	#[cfg(not(target_os = "android"))] pub struct GamepadDeviceInfo { pub id: i32, pub name: String }
+GamepadDeviceInfo	#[cfg(not(any(target_os = "android", target_arch = "wasm32")))] pub struct GamepadDeviceInfo { pub id: i32, pub name: String }
+GamepadDeviceInfo	#[cfg(target_arch = "wasm32")] pub struct GamepadDeviceInfo { pub id: i32, pub name: String }
 GamepadDeviceInfo	#[cfg(target_os = "android")] pub struct GamepadDeviceInfo { pub id: i32, pub name: String }
 GamepadDisconnected	pub struct GamepadDisconnected { pub device: u64 }
 GamepadDisconnected impl Clone	derive(Clone)
@@ -562,6 +648,11 @@ PowerState impl Default	impl Default for PowerState
 PowerState impl Eq	derive(Eq)
 PowerState impl PartialEq	derive(PartialEq)
 PowerState::unknown	pub fn unknown() -> Self
+PreloadedMount	pub struct PreloadedMount { .. }
+PreloadedMount impl Debug	derive(Debug)
+PreloadedMount impl Default	derive(Default)
+PreloadedMount impl VfsMount	impl VfsMount for PreloadedMount
+PreloadedMount::new	pub fn new(_: impl IntoIterator<Item = (String, Vec<u8>)>) -> io::Result<Self>
 PresentMode	pub enum PresentMode { Vsync, VsyncRelaxed, Immediate }
 PresentMode impl Clone	derive(Clone)
 PresentMode impl Copy	derive(Copy)
@@ -624,6 +715,16 @@ SafeArea::clamped_to	pub fn clamped_to(self, _: u32, _: u32) -> Self
 SafeArea::from_insets	pub fn from_insets(_: i32, _: i32, _: i32, _: i32) -> Self
 SafeArea::rect	pub fn rect(self, _: u32, _: u32) -> (u32, u32, u32, u32)
 SafeArea::union	pub fn union(self, _: Self) -> Self
+SafeAreaOverride	pub struct SafeAreaOverride(pub Option<SafeArea>);
+SafeAreaOverride impl Clone	derive(Clone)
+SafeAreaOverride impl Copy	derive(Copy)
+SafeAreaOverride impl Debug	derive(Debug)
+SafeAreaOverride impl Default	derive(Default)
+SafeAreaOverride impl Eq	derive(Eq)
+SafeAreaOverride impl PartialEq	derive(PartialEq)
+SafeAreaOverride impl Resource	derive(Resource)
+SafeAreaOverride::from_env	pub fn from_env() -> Self
+SafeAreaOverride::parse_env_str	pub fn parse_env_str(_: &str) -> Option<SafeArea>
 ScreenOrientation	pub enum ScreenOrientation { Landscape, Portrait, All }
 ScreenOrientation impl Clone	derive(Clone)
 ScreenOrientation impl Copy	derive(Copy)
@@ -779,6 +880,9 @@ Vfs::read_sync	pub fn read_sync(&self, _: &VfsPath) -> Result<Arc<[u8]>, VfsErro
 Vfs::unmount	pub fn unmount(&mut self, _: MountPoint)
 Vfs::with_default_mounts	pub fn with_default_mounts(_: &World) -> Self
 Vfs::write_atomic	pub fn write_atomic(&self, _: &VfsPath, _: &[u8]) -> Result<(), VfsError>
+VfsAccessObserver	pub struct VfsAccessObserver { pub is_enabled: fn() -> bool, pub record: fn(&'static str, &'static str, &str) }
+VfsAccessObserver impl Clone	derive(Clone)
+VfsAccessObserver impl Copy	derive(Copy)
 VfsDirEntry	pub struct VfsDirEntry { pub name: String, pub is_dir: bool }
 VfsDirEntry impl Clone	derive(Clone)
 VfsDirEntry impl Debug	derive(Debug)
@@ -857,6 +961,10 @@ WINDOW_SIZE_FIXED	pub const WINDOW_SIZE_FIXED: &str
 WINDOW_SIZE_INVALID	pub const WINDOW_SIZE_INVALID: &str
 WINDOW_SIZE_TOO_SMALL	pub const WINDOW_SIZE_TOO_SMALL: &str
 WORLD_REST_DROP	#[cfg(has_window)] pub const WORLD_REST_DROP: &str
+WaylandPhysicalKeyboard	#[cfg(target_os = "linux")] #[cfg(all(unix, not(any(target_os = "android", target_os = "macos", target_os = "ios"))))] pub struct WaylandPhysicalKeyboard { .. }
+WaylandPhysicalKeyboard impl Drop	#[cfg(target_os = "linux")] #[cfg(all(unix, not(any(target_os = "android", target_os = "macos", target_os = "ios"))))] impl Drop for WaylandPhysicalKeyboard
+WaylandPhysicalKeyboard::connect	#[cfg(target_os = "linux")] #[cfg(all(unix, not(any(target_os = "android", target_os = "macos", target_os = "ios"))))] pub fn connect(_: &Path, _: &Path) -> io::Result<Self>
+WaylandPhysicalKeyboard::key	#[cfg(target_os = "linux")] #[cfg(all(unix, not(any(target_os = "android", target_os = "macos", target_os = "ios"))))] pub fn key(&mut self, _: u32, _: bool) -> io::Result<()>
 WheelUnit	pub enum WheelUnit { Line, Pixel }
 WheelUnit impl Clone	derive(Clone)
 WheelUnit impl Copy	derive(Copy)
@@ -1040,6 +1148,7 @@ accessibility::parse_action	#[cfg(feature = "accesskit-adapters")] pub fn parse_
 alt_menu	pub mod alt_menu
 alt_menu::install	#[cfg(has_window)] pub fn install(_: &winit::window::Window) -> std::io::Result<()>
 alt_menu::swallows_message	pub fn swallows_message(_: u32, _: usize, _: isize) -> bool
+apply_cursor_grab	#[cfg(has_window)] pub fn apply_cursor_grab(_: &crate::OsWindow, _: CursorGrab) -> Result<CursorGrabApplied, CursorGrabError>
 apply_transition	pub fn apply_transition(_: &mut App, _: LifecycleEvent)
 arm_exit_watchdog	#[cfg(has_window)] pub fn arm_exit_watchdog(_: Duration, _: i32) -> ExitWatchdog
 asset_packs	pub mod asset_packs
@@ -1132,6 +1241,8 @@ child_bind::Spawned	pub struct Spawned { pub child: Child, pub outside: Option<s
 child_bind::Spawned impl Debug	derive(Debug)
 child_bind::bind_to_parent	pub fn bind_to_parent(_: &mut Command)
 child_bind::kill_process_group	pub fn kill_process_group(_: u32) -> std::io::Result<()>
+child_bind::process_group_has_live_members	pub fn process_group_has_live_members(_: u32) -> bool
+child_bind::shutdown_listener	pub fn shutdown_listener(_: &std::net::TcpListener) -> std::io::Result<()>
 choose_video_mode	pub fn choose_video_mode(_: &[VideoModeInfo], _: Option<(u32, u32)>, _: Option<u32>) -> Option<usize>
 choose_video_mode_on	pub fn choose_video_mode_on(_: &[VideoModeInfo], _: (u32, u32), _: Option<(u32, u32)>, _: Option<u32>) -> Option<usize>
 clean_exit_progress	#[cfg(has_window)] pub fn clean_exit_progress() -> Vec<(ExitStep, f64)>
@@ -1197,10 +1308,12 @@ crash::write_alloc_failure_report	pub fn write_alloc_failure_report(_: std::allo
 crash::write_crash_report	pub fn write_crash_report(_: &std::panic::PanicHookInfo<'_>) -> Option<PathBuf>
 crash::write_device_lost_report	pub fn write_device_lost_report(_: &str, _: &str, _: &str, _: u8) -> Option<PathBuf>
 crash::write_hang_report	pub fn write_hang_report(_: &str, _: &str) -> Option<PathBuf>
+cursor_grab_fallback_code	pub const fn cursor_grab_fallback_code(_: CursorGrab, _: CursorGrab) -> Option<&'static str>
 default_app_id	pub fn default_app_id() -> String
 deliberate_exit_code	pub fn deliberate_exit_code() -> Option<i32>
 display_luminance	pub fn display_luminance() -> DisplayLuminance
-enumerate_gamepads	#[cfg(not(target_os = "android"))] pub fn enumerate_gamepads() -> Vec<GamepadDeviceInfo>
+enumerate_gamepads	#[cfg(not(any(target_os = "android", target_arch = "wasm32")))] pub fn enumerate_gamepads() -> Vec<GamepadDeviceInfo>
+enumerate_gamepads	#[cfg(target_arch = "wasm32")] pub fn enumerate_gamepads() -> Vec<GamepadDeviceInfo>
 enumerate_gamepads	#[cfg(target_os = "android")] pub fn enumerate_gamepads() -> Vec<GamepadDeviceInfo>
 exclusive_yields_on_focus_loss	pub fn exclusive_yields_on_focus_loss(_: bool) -> bool
 exit_mode	#[cfg(has_window)] pub fn exit_mode(_: &World) -> ExitMode
@@ -1226,6 +1339,7 @@ frame_pacing::DisplayPacer::polled_releases	pub fn polled_releases(&self) -> u64
 frame_pacing::DisplayPacer::predicted_releases	pub fn predicted_releases(&self) -> u64
 frame_pacing::DisplayPacer::report	pub fn report(&self, _: PacingMode) -> FramePacingReport
 frame_pacing::DisplayPacer::resume_ticks	pub fn resume_ticks(&mut self)
+frame_pacing::DisplayPacer::set_auto_offset	pub fn set_auto_offset(&mut self, _: bool)
 frame_pacing::DisplayPacer::set_drain_run	pub fn set_drain_run(&mut self, _: u32)
 frame_pacing::DisplayPacer::set_grid_follow	pub fn set_grid_follow(&mut self, _: bool)
 frame_pacing::DisplayPacer::set_grid_release	pub fn set_grid_release(&mut self, _: bool)
@@ -1235,6 +1349,7 @@ frame_pacing::DisplayPacer::set_wake_ahead	pub fn set_wake_ahead(&mut self, _: O
 frame_pacing::DisplayPacer::skip_frame	pub fn skip_frame(&mut self)
 frame_pacing::DisplayPacer::suspend_ticks	pub fn suspend_ticks(&mut self)
 frame_pacing::DisplayPacer::trace_row	pub fn trace_row(&mut self, _: Duration, _: Duration, _: Option<Duration>) -> PacingTraceRow
+frame_pacing::DisplayPacer::tuned_offset_ns	pub fn tuned_offset_ns(&self) -> i64
 frame_pacing::FramePacingReport	pub struct FramePacingReport { pub source: PacingSource, pub ticks: u64, pub refresh_hz: Option<f32>, pub swap_interval: u32, pub stats: PacingStats, pub timeouts: u64, pub frame_rate_hint: Option<f32> }
 frame_pacing::FramePacingReport impl Clone	derive(Clone)
 frame_pacing::FramePacingReport impl Copy	derive(Copy)
@@ -1268,7 +1383,7 @@ frame_pacing::FramePerfHint impl Default	derive(Default)
 frame_pacing::FramePerfHint impl Eq	derive(Eq)
 frame_pacing::FramePerfHint impl PartialEq	derive(PartialEq)
 frame_pacing::FramePerfHint impl Resource	derive(Resource)
-frame_pacing::FrameSteadyStart	pub struct FrameSteadyStart { pub grid: bool, pub grid_follow: bool, pub start_offset_ns: i64, pub drain_run: u32, pub grid_releases: u64 }
+frame_pacing::FrameSteadyStart	pub struct FrameSteadyStart { pub grid: bool, pub grid_follow: bool, pub start_offset_ns: i64, pub drain_run: u32, pub auto_offset: bool, pub tuned_offset_ns: i64, pub grid_releases: u64 }
 frame_pacing::FrameSteadyStart impl Clone	derive(Clone)
 frame_pacing::FrameSteadyStart impl Copy	derive(Copy)
 frame_pacing::FrameSteadyStart impl Debug	derive(Debug)
@@ -1295,6 +1410,7 @@ frame_pacing::MAX_SIM_STRETCH	pub const MAX_SIM_STRETCH: f32
 frame_pacing::MAX_SLOT_NS	pub const MAX_SLOT_NS: u64
 frame_pacing::MAX_START_OFFSET_NS	pub const MAX_START_OFFSET_NS: i64
 frame_pacing::MAX_SWAP_INTERVAL	pub const MAX_SWAP_INTERVAL: u32
+frame_pacing::MAX_TUNED_OFFSET_NS	pub const MAX_TUNED_OFFSET_NS: i64
 frame_pacing::MAX_WAKE_AHEAD_NS	pub const MAX_WAKE_AHEAD_NS: u64
 frame_pacing::PERF_HINT_RETARGET_DIVISOR	pub const PERF_HINT_RETARGET_DIVISOR: u64
 frame_pacing::PREDICTED_RELEASE_MARGIN_NS	pub const PREDICTED_RELEASE_MARGIN_NS: u64
@@ -1403,12 +1519,20 @@ frame_pacing::SchedSample impl Debug	derive(Debug)
 frame_pacing::SchedSample impl Default	derive(Default)
 frame_pacing::SchedSample impl Eq	derive(Eq)
 frame_pacing::SchedSample impl PartialEq	derive(PartialEq)
+frame_pacing::StartOffsetTuner	pub struct StartOffsetTuner { .. }
+frame_pacing::StartOffsetTuner impl Clone	derive(Clone)
+frame_pacing::StartOffsetTuner impl Debug	derive(Debug)
+frame_pacing::StartOffsetTuner impl Default	impl Default for StartOffsetTuner
+frame_pacing::StartOffsetTuner::frame	pub fn frame(&mut self, _: u64, _: u64, _: u64) -> i64
+frame_pacing::StartOffsetTuner::offset_ns	pub fn offset_ns(&self) -> i64
 frame_pacing::SwapchainSim	pub struct SwapchainSim { pub images: u32, pub gpu_ms: f32, pub latch_ms: f32 }
 frame_pacing::SwapchainSim impl Clone	derive(Clone)
 frame_pacing::SwapchainSim impl Copy	derive(Copy)
 frame_pacing::SwapchainSim impl Debug	derive(Debug)
 frame_pacing::SwapchainSim impl PartialEq	derive(PartialEq)
 frame_pacing::TRACE_CAPACITY	pub const TRACE_CAPACITY: usize
+frame_pacing::TUNE_STEP_NS	pub const TUNE_STEP_NS: i64
+frame_pacing::TUNE_WINDOW	pub const TUNE_WINDOW: usize
 frame_pacing::VsyncTicks	pub struct VsyncTicks { .. }
 frame_pacing::VsyncTicks impl Debug	derive(Debug)
 frame_pacing::VsyncTicks impl Default	derive(Default)
@@ -1433,7 +1557,8 @@ frame_pacing::perf_hint_retarget	pub fn perf_hint_retarget(_: Option<u64>, _: u6
 frame_pacing::perf_hint_target_ns	pub fn perf_hint_target_ns(_: Option<u64>, _: u32) -> Option<u64>
 frame_pacing::simulate	pub fn simulate(_: &PacingSim) -> Option<PacingSimReport>
 frame_pacing::take_swapchain_wait	pub fn take_swapchain_wait() -> Duration
-gamepad_rumble	#[cfg(not(target_os = "android"))] pub fn gamepad_rumble(_: i32, _: f32, _: Duration) -> Result<(), ServiceError>
+gamepad_rumble	#[cfg(not(any(target_os = "android", target_arch = "wasm32")))] pub fn gamepad_rumble(_: i32, _: f32, _: Duration) -> Result<(), ServiceError>
+gamepad_rumble	#[cfg(target_arch = "wasm32")] pub fn gamepad_rumble(_: i32, _: f32, _: Duration) -> Result<(), ServiceError>
 gamepad_rumble	#[cfg(target_os = "android")] pub fn gamepad_rumble(_: i32, _: f32, _: Duration) -> Result<(), ServiceError>
 gpu_suspended	pub fn gpu_suspended() -> bool
 gpu_workers	pub fn gpu_workers() -> &'static GpuWorkers
@@ -1484,6 +1609,31 @@ lifecycle_drill::SurfaceViolationKind::code	pub fn code(self) -> &'static str
 lifecycle_drill::next_drill_events	pub fn next_drill_events(_: &mut LifecycleTracker, _: &mut LifecycleDrill) -> Vec<LifecycleEvent>
 lifecycle_drill::record_surface_observation	pub use record_surface_observation
 lifecycle_drill::run_queued_drill	pub fn run_queued_drill(_: &mut App, _: &mut LifecycleTracker) -> u32
+lifeline	pub mod lifeline
+lifeline::Handle	pub struct Handle(_);
+lifeline::Handle impl Clone	derive(Clone)
+lifeline::Handle::heartbeat	pub fn heartbeat(&self)
+lifeline::Handle::install_quit_signals	pub fn install_quit_signals(&self) -> std::io::Result<()>
+lifeline::Handle::quit_flag	pub fn quit_flag(&self) -> Arc<AtomicBool>
+lifeline::Handle::request_quit	pub fn request_quit(&self)
+lifeline::Handle::set_loading	pub fn set_loading(&self, _: bool)
+lifeline::Handle::set_paused	pub fn set_paused(&self, _: bool)
+lifeline::Handle::status	pub fn status(&self) -> Status
+lifeline::Lifeline	pub struct Lifeline { .. }
+lifeline::Lifeline impl Resource	derive(Resource)
+lifeline::Lifeline::handle	pub fn handle(&self) -> Handle
+lifeline::Lifeline::start	pub fn start(_: Settings) -> std::io::Result<Self>
+lifeline::LifelinePlugin	pub struct LifelinePlugin { pub settings: Settings }
+lifeline::LifelinePlugin impl Default	derive(Default)
+lifeline::LifelinePlugin impl Plugin	impl Plugin for LifelinePlugin
+lifeline::Settings	pub struct Settings { pub stall_after: Duration, pub loading_after: Duration, pub deep_after: Duration, pub poll_every: Duration, pub quit_after: Option<Duration>, pub quit_exit_code: i32 }
+lifeline::Settings impl Clone	derive(Clone)
+lifeline::Settings impl Debug	derive(Debug)
+lifeline::Settings impl Default	impl Default for Settings
+lifeline::Status	pub struct Status { pub heartbeats: u64, pub polls: u64, pub loading: bool, pub paused: bool, pub quit: bool, pub stalled: bool, pub stalls: u64, pub deep_dumps: u64, pub reports: u64, pub dropped: u64 }
+lifeline::Status impl Clone	derive(Clone)
+lifeline::Status impl Debug	derive(Debug)
+lifeline::Status impl Serialize	derive(Serialize)
 local_utc_offset_seconds	pub fn local_utc_offset_seconds(_: i64) -> Option<i32>
 locale_from_env	pub fn locale_from_env(_: impl Fn(&str) -> Option<String>) -> Option<String>
 memory_footprint	pub fn memory_footprint() -> Option<MemoryFootprint>
@@ -1618,7 +1768,8 @@ network::active_network_metered	pub fn active_network_metered() -> Result<Option
 note_exit_started	pub fn note_exit_started()
 note_gpu_submit	pub fn note_gpu_submit()
 open_file_identity	#[cfg(windows)] pub fn open_file_identity(_: &std::fs::File) -> Option<(u32, u64)>
-open_path	#[cfg(not(target_os = "android"))] pub fn open_path(_: &std::path::Path) -> Result<(), ServiceError>
+open_path	#[cfg(not(target_os = "android"))] #[cfg(not(any(target_os = "android", target_arch = "wasm32")))] pub fn open_path(_: &std::path::Path) -> Result<(), ServiceError>
+open_path	#[cfg(not(target_os = "android"))] #[cfg(target_arch = "wasm32")] pub fn open_path(_: &std::path::Path) -> Result<(), ServiceError>
 open_url	pub fn open_url(_: &str) -> Result<(), ServiceError>
 orient_monitor	pub fn orient_monitor(_: (f64, f64), _: (f64, f64)) -> Option<(f64, f64)>
 pak_mounts_available	pub fn pak_mounts_available() -> bool
@@ -1637,6 +1788,7 @@ paths::pictures_dir	pub fn pictures_dir() -> Option<PathBuf>
 paths::saved_games_dir	#[cfg(not(target_os = "android"))] pub fn saved_games_dir() -> Option<PathBuf>
 paths::user_dir	#[cfg(not(target_os = "android"))] pub fn user_dir() -> Option<PathBuf>
 paths::user_dir	#[cfg(target_os = "android")] pub fn user_dir() -> Option<PathBuf>
+plan_cursor_grab	pub const fn plan_cursor_grab(_: CursorGrab, _: CursorGrabBackend) -> CursorGrabPlan
 plan_fullscreen	pub fn plan_fullscreen(_: WindowMode, _: bool, _: Option<&'static str>, _: &[MonitorInfo], _: Option<usize>) -> Result<FullscreenPlan, &'static str>
 plan_window_mode	pub fn plan_window_mode(_: WindowMode, _: bool) -> Result<WindowMode, &'static str>
 plan_window_size	pub fn plan_window_size(_: (f64, f64), _: Option<(f64, f64)>, _: bool) -> Result<(f64, f64), &'static str>
@@ -1678,12 +1830,15 @@ request_clean_exit	#[cfg(has_window)] pub fn request_clean_exit(_: &mut World)
 request_fast_exit	#[cfg(has_window)] pub fn request_fast_exit(_: &mut World, _: i32, _: &str, _: u64) -> FastExitRequest
 request_microphone_permission	pub fn request_microphone_permission()
 request_quit	pub fn request_quit(_: &mut World) -> QuitRequest
+resolve_cursor_grab	pub fn resolve_cursor_grab<F>(_: CursorGrab, _: CursorGrabBackend, _: F) -> Result<CursorGrabApplied, CursorGrabError> where F: FnMut(CursorGrab) -> Result<(), (CursorGrabErrorKind, String)>
 resolve_microphone_permission	pub fn resolve_microphone_permission(_: bool, _: i32, _: bool) -> MicrophonePermission
 run_bounded	#[cfg(has_window)] pub fn run_bounded(_: Vec<(&'static str, FlushJob)>, _: Duration) -> Vec<FlushOutcome>
 run_clean_exit	#[cfg(has_window)] pub fn run_clean_exit(_: &mut App, _: &[LifecycleEvent]) -> CleanExitReport
 run_fast_exit_flush	#[cfg(has_window)] pub fn run_fast_exit_flush(_: &mut World) -> Option<FastExitReport>
 run_headless_with_fast_exit	#[cfg(has_window)] pub fn run_headless_with_fast_exit(_: App) -> AppExit
+set_access_observer	pub fn set_access_observer(_: VfsAccessObserver) -> bool
 set_gpu_suspended	pub fn set_gpu_suspended(_: bool)
+set_web_canvas	#[cfg(target_arch = "wasm32")] pub fn set_web_canvas(_: Option<web_sys::HtmlCanvasElement>)
 sleep	pub mod sleep
 sleep::ClockReading	pub struct ClockReading { pub awake: Duration, pub boot: Duration }
 sleep::ClockReading impl Clone	derive(Clone)
@@ -1727,10 +1882,12 @@ stack_sampling::ThreadSample	pub struct ThreadSample { pub id: u32, pub name: St
 stack_sampling::ThreadSample impl Clone	derive(Clone)
 stack_sampling::ThreadSample impl Debug	derive(Debug)
 stack_sampling::capture	pub fn capture(_: &Settings) -> std::io::Result<StackDump>
+stack_sampling::format_frame_label	pub fn format_frame_label(_: &str, _: Option<usize>, _: usize, _: usize, _: Option<(usize, &str, usize)>) -> String
 stack_sampling::install	pub fn install() -> std::io::Result<()>
 stack_sampling::install_request_handler	pub fn install_request_handler() -> std::io::Result<()>
 stack_sampling::install_request_signal	pub fn install_request_signal(_: i32) -> std::io::Result<()>
 stack_sampling::install_with_signal	pub fn install_with_signal(_: i32) -> std::io::Result<()>
+stack_sampling::is_mangled_symbol	pub fn is_mangled_symbol(_: &str) -> bool
 stack_sampling::request	pub fn request()
 stack_sampling::take_request	pub fn take_request() -> bool
 stages	#[cfg(has_window)] pub mod stages
@@ -1753,6 +1910,76 @@ system_locale	pub fn system_locale() -> Option<String>
 vfs_stats	pub fn stats() -> VfsStats
 vm_accounting	pub fn vm_accounting() -> Option<VmAccounting>
 vm_accounting	pub use process_memory::vm_accounting
+web	#[cfg(target_arch = "wasm32")] pub mod web
+web::WebFetchError	#[cfg(target_arch = "wasm32")] pub struct WebFetchError { pub code: &'static str, pub message: String }
+web::WebFetchError impl Debug	#[cfg(target_arch = "wasm32")] derive(Debug)
+web::WebFetchError impl Error	#[cfg(target_arch = "wasm32")] derive(Error)
+web::install_web_page_listeners	#[cfg(target_arch = "wasm32")] pub fn install_web_page_listeners() -> Result<bool, ServiceError>
+web::preload_web_assets	#[cfg(target_arch = "wasm32")] pub async fn preload_web_assets(_: &str, _: &[String], _: usize) -> Result<PreloadedMount, WebFetchError>
+web::push_web_page_event	#[cfg(target_arch = "wasm32")] pub fn push_web_page_event(_: WebPageEvent)
+web::remove_web_page_listeners	#[cfg(target_arch = "wasm32")] pub fn remove_web_page_listeners()
+web::take_web_page_events	#[cfg(target_arch = "wasm32")] pub fn take_web_page_events() -> Vec<WebPageEvent>
+web::web_page_hidden	#[cfg(target_arch = "wasm32")] pub fn web_page_hidden() -> bool
+web_lifecycle	pub mod web_lifecycle
+web_lifecycle::MAX_GPU_RECOVERY_ATTEMPTS	pub const MAX_GPU_RECOVERY_ATTEMPTS: u32
+web_lifecycle::WebGpuState	pub enum WebGpuState { Ready, LostWaiting { attempts: u32, frame_pending: bool }, Recovering { attempts: u32, frame_pending: bool }, Unavailable }
+web_lifecycle::WebGpuState impl Clone	derive(Clone)
+web_lifecycle::WebGpuState impl Copy	derive(Copy)
+web_lifecycle::WebGpuState impl Debug	derive(Debug)
+web_lifecycle::WebGpuState impl Default	derive(Default)
+web_lifecycle::WebGpuState impl Eq	derive(Eq)
+web_lifecycle::WebGpuState impl PartialEq	derive(PartialEq)
+web_lifecycle::WebLifecycleCommand	pub enum WebLifecycleCommand { ReleaseInput, SuspendAudio, StopTicks, SaveCheckpoint, ParkNetwork, ResetClock, ResumeAudio, ResumeTicks, RequestSnapshot, RequestFrame, CancelGpuWork, RecoverGpu, GpuUnavailable }
+web_lifecycle::WebLifecycleCommand impl Clone	derive(Clone)
+web_lifecycle::WebLifecycleCommand impl Copy	derive(Copy)
+web_lifecycle::WebLifecycleCommand impl Debug	derive(Debug)
+web_lifecycle::WebLifecycleCommand impl Eq	derive(Eq)
+web_lifecycle::WebLifecycleCommand impl Hash	derive(Hash)
+web_lifecycle::WebLifecycleCommand impl Message	derive(Message)
+web_lifecycle::WebLifecycleCommand impl PartialEq	derive(PartialEq)
+web_lifecycle::WebLifecycleCoordinator	pub struct WebLifecycleCoordinator { .. }
+web_lifecycle::WebLifecycleCoordinator impl Clone	derive(Clone)
+web_lifecycle::WebLifecycleCoordinator impl Debug	derive(Debug)
+web_lifecycle::WebLifecycleCoordinator impl Default	derive(Default)
+web_lifecycle::WebLifecycleCoordinator impl Resource	derive(Resource)
+web_lifecycle::WebLifecycleCoordinator::counters	pub fn counters(&self) -> WebLifecycleCounters
+web_lifecycle::WebLifecycleCoordinator::gpu	pub fn gpu(&self) -> WebGpuState
+web_lifecycle::WebLifecycleCoordinator::handle	pub fn handle(&mut self, _: WebPageEvent) -> Vec<WebLifecycleCommand>
+web_lifecycle::WebLifecycleCoordinator::new	pub fn new(_: bool) -> Self
+web_lifecycle::WebLifecycleCoordinator::runnable	pub fn runnable(&self) -> bool
+web_lifecycle::WebLifecycleCoordinator::set_network_session	pub fn set_network_session(&mut self, _: bool)
+web_lifecycle::WebLifecycleCounters	pub struct WebLifecycleCounters { pub suspends: u64, pub resumes: u64, pub bfcache_restores: u64, pub device_reuses: u64, pub gpu_losses: u64, pub gpu_recoveries: u64, pub frames_requested: u64, pub input_releases: u64 }
+web_lifecycle::WebLifecycleCounters impl Clone	derive(Clone)
+web_lifecycle::WebLifecycleCounters impl Copy	derive(Copy)
+web_lifecycle::WebLifecycleCounters impl Debug	derive(Debug)
+web_lifecycle::WebLifecycleCounters impl Default	derive(Default)
+web_lifecycle::WebLifecycleCounters impl Eq	derive(Eq)
+web_lifecycle::WebLifecycleCounters impl PartialEq	derive(PartialEq)
+web_lifecycle::WebPageEvent	pub enum WebPageEvent { Hidden, Visible, Freeze, Resume, PageHide { persisted: bool }, PageShow { persisted: bool, hidden: bool }, Blur, GpuLost { frame_pending: bool }, GpuRecovered, GpuRecoveryFailed }
+web_lifecycle::WebPageEvent impl Clone	derive(Clone)
+web_lifecycle::WebPageEvent impl Copy	derive(Copy)
+web_lifecycle::WebPageEvent impl Debug	derive(Debug)
+web_lifecycle::WebPageEvent impl Eq	derive(Eq)
+web_lifecycle::WebPageEvent impl Hash	derive(Hash)
+web_lifecycle::WebPageEvent impl PartialEq	derive(PartialEq)
+web_lifecycle::WebPageEventQueue	pub struct WebPageEventQueue(pub VecDeque<WebPageEvent>);
+web_lifecycle::WebPageEventQueue impl Clone	derive(Clone)
+web_lifecycle::WebPageEventQueue impl Debug	derive(Debug)
+web_lifecycle::WebPageEventQueue impl Default	derive(Default)
+web_lifecycle::WebPageEventQueue impl Resource	derive(Resource)
+web_lifecycle::WebPageStep	pub struct WebPageStep { pub commands: Vec<WebLifecycleCommand>, pub transitions: Vec<LifecycleEvent> }
+web_lifecycle::WebPageStep impl Clone	derive(Clone)
+web_lifecycle::WebPageStep impl Debug	derive(Debug)
+web_lifecycle::WebPageStep impl Default	derive(Default)
+web_lifecycle::WebPageStep impl Eq	derive(Eq)
+web_lifecycle::WebPageStep impl PartialEq	derive(PartialEq)
+web_lifecycle::apply_web_page_event	pub fn apply_web_page_event(_: &mut App, _: &mut LifecycleTracker, _: WebPageEvent) -> Vec<WebLifecycleCommand>
+web_lifecycle::drain_web_page_events	pub fn drain_web_page_events(_: &mut App, _: &mut LifecycleTracker) -> usize
+web_lifecycle::sync_initial_web_lifecycle	pub fn sync_initial_web_lifecycle(_: &mut World, _: &mut LifecycleTracker) -> WebPageStep
+web_lifecycle::web_page_step	pub fn web_page_step(_: &mut World, _: &mut LifecycleTracker, _: WebPageEvent) -> WebPageStep
+window_backend	pub mod window_backend
+window_backend::prefer_xwayland	pub fn prefer_xwayland(_: Option<&str>, _: Option<&str>, _: bool) -> bool
+window_backend::xwayland_preferred	pub fn xwayland_preferred() -> bool
 xr	pub mod xr
 xr::ActionValue	pub enum ActionValue { Bool(bool), Float(f32), Vec2(Vec2) }
 xr::ActionValue impl Clone	derive(Clone)

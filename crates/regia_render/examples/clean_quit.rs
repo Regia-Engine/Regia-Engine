@@ -107,6 +107,14 @@ fn main() {
         .insert_resource(Copies(buffer("copy a"), buffer("copy b")))
         .insert_resource(Marker(marker.clone()))
         .insert_resource(device.clone())
+        // The exit waits for the warm's compile in flight instead of abandoning it after the
+        // default `compile_wait` (ADR-10990): an abandoned compile keeps the device alive by
+        // design, and this run checks that the device is gone before `main` returns. One cold
+        // lavapipe compile of the canonical frame takes longer than the default 500 ms.
+        .insert_resource(regia_platform::CleanExitSettings {
+            compile_wait: Duration::from_secs(8),
+            ..regia_platform::CleanExitSettings::default()
+        })
         .add_systems(Update, frame);
     app.finish_plugins();
 

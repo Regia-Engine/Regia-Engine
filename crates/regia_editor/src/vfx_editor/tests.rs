@@ -1069,3 +1069,217 @@ fn a_bare_effect_autosave_from_before_the_stash_still_restores() {
     let root = file.parent().and_then(Path::parent).expect("root").to_path_buf();
     let _ = std::fs::remove_dir_all(root);
 }
+
+/// FX-02: duplicating an emitter is one undo step; the copy is named after the source, sits right
+/// after it, keeps the source's disabled modules, and undo restores the effect.
+#[test]
+fn fx02_duplicate_emitter_is_one_undo_step() {
+    let (mut world, file) = project(HAND);
+    call(&mut world, "editor.vfx_open", json!({ "path": REL })).expect("open");
+    call(
+        &mut world,
+        "editor.vfx_edit",
+        json!({ "op": "disable_module", "emitter": "smoke", "module": "curl" }),
+    )
+    .expect("disable");
+    let before = def_of(&world);
+    let depth = undo_depth(&world);
+    let r = call(
+        &mut world,
+        "editor.vfx_edit",
+        json!({ "op": "duplicate_emitter", "emitter": "smoke" }),
+    )
+    .expect("duplicate");
+    assert_eq!(r["changed"], true);
+    assert_eq!(undo_depth(&world), depth + 1, "one undo step");
+    let after = def_of(&world);
+    let names: Vec<&str> = after.emitters.iter().map(|e| e.name.as_str()).collect();
+    assert_eq!(names, ["fountain", "burst", "smoke", "smoke_copy"]);
+    let mut copy = after.emitters[3].clone();
+    copy.name = "smoke".into();
+    assert_eq!(copy, after.emitters[2], "the copy holds the source's values");
+    let doc = world
+        .get_resource::<VfxEditorPanel>()
+        .and_then(VfxEditorPanel::doc)
+        .expect("doc");
+    assert!(
+        doc.is_disabled("smoke_copy", ModuleKind::Curl),
+        "the stash is copied"
+    );
+    assert!(doc.is_disabled("smoke", ModuleKind::Curl));
+    // A second copy takes the next free name.
+    call(
+        &mut world,
+        "editor.vfx_edit",
+        json!({ "op": "duplicate_emitter", "emitter": 2 }),
+    )
+    .expect("duplicate again");
+    assert_eq!(def_of(&world).emitters[3].name, "smoke_copy2");
+    assert!(undo(&mut world));
+    assert!(undo(&mut world));
+    assert_eq!(def_of(&world), before, "undo restores the effect");
+    assert_eq!(undo_depth(&world), depth);
+    let e = call(
+        &mut world,
+        "editor.vfx_edit",
+        json!({ "op": "duplicate_emitter", "emitter": "nobody" }),
+    )
+    .expect_err("unknown");
+    assert_eq!(reason(&e), "vfx_editor_unknown_emitter");
+    assert_eq!(read(&file), HAND, "nothing was saved");
+}
+
+/// FX-02: a duplicate of an event child fires with it (each parent link gets a twin naming the
+/// copy), so the duplicated effect still validates.
+#[test]
+fn fx02_duplicate_event_child_links_the_copy() {
+    let text = HAND
+        .replace("spawn: (mode: Burst(40)", "spawn: (mode: Event")
+        .replace(
+            "update: (gravity: (0.0, -6.0, 0.0), drag: 0.5,",
+            "update: (gravity: (0.0, -6.0, 0.0), drag: 0.5, events: [(on: Death, child: \"burst\", count: 2)],",
+        );
+    let (mut world, _file) = project(&text);
+    call(&mut world, "editor.vfx_open", json!({ "path": REL })).expect("open");
+    call(
+        &mut world,
+        "editor.vfx_edit",
+        json!({ "op": "duplicate_emitter", "emitter": "burst" }),
+    )
+    .expect("duplicate");
+    let def = def_of(&world);
+    let children: Vec<&str> = def.emitters[0]
+        .update
+        .events
+        .iter()
+        .map(|l| l.child.as_str())
+        .collect();
+    assert_eq!(children, ["burst", "burst_copy"]);
+    def.validate().expect("valid");
+    assert!(undo(&mut world));
+    assert_eq!(
+        def_of(&world).emitters[0].update.events.len(),
+        1,
+        "undo drops the twin link"
+    );
+}
+
+/// FX-02: a module copied in one effect pastes into another as one undo step; undo restores the
+/// target. Copying is not an edit. A required module keeps the target's fields that are modules of
+/// their own (the init color).
+#[test]
+fn fx02_paste_module_across_effects_is_one_undo_step() {
+    let (mut world, file) = project(HAND);
+    let other = file.parent().expect("parent").join("other.vfx.ron");
+    std::fs::write(&other, HAND).expect("write");
+    call(&mut world, "editor.vfx_open", json!({ "path": REL })).expect("open");
+    let e = call(
+        &mut world,
+        "editor.vfx_edit",
+        json!({ "op": "paste_module", "emitter": "burst" }),
+    )
+    .expect_err("nothing copied");
+    assert_eq!(reason(&e), "vfx_editor_clipboard_empty");
+    let depth = undo_depth(&world);
+    call(
+        &mut world,
+        "editor.vfx_edit",
+        json!({ "op": "copy_module", "emitter": "smoke", "module": "curl" }),
+    )
+    .expect("copy");
+    call(
+        &mut world,
+        "editor.vfx_edit",
+        json!({ "op": "copy_module", "emitter": "fountain", "module": "drag" }),
+    )
+    .expect("copy replaces the clipboard");
+    assert_eq!(undo_depth(&world), depth, "copying is not an edit");
+    let state = call(
+        &mut world,
+        "editor.vfx_open",
+        json!({ "path": "vfx/other.vfx.ron" }),
+    )
+    .expect("open other");
+    assert_eq!(
+        state["clipboard"],
+        json!({ "path": REL, "emitter": "fountain", "module": "drag" }),
+        "the clipboard survives opening another effect"
+    );
+    let before = def_of(&world);
+    let depth = undo_depth(&world);
+    assert!(
+        !listed(&state, 1).contains(&"drag".to_owned()),
+        "burst has no drag yet"
+    );
+    let r = call(
+        &mut world,
+        "editor.vfx_edit",
+        json!({ "op": "paste_module", "emitter": "burst" }),
+    )
+    .expect("paste");
+    assert_eq!(r["changed"], true);
+    assert!(listed(&r, 1).contains(&"drag".to_owned()), "burst now has drag");
+    assert!((def_of(&world).emitters[1].update.drag - 0.5).abs() < 1e-6);
+    assert_eq!(undo_depth(&world), depth + 1, "one undo step");
+    assert!(undo(&mut world));
+    assert_eq!(def_of(&world), before, "undo restores the target effect");
+    // Init: the shape, velocity and size paste; the target's color gradient stays.
+    call(
+        &mut world,
+        "editor.vfx_edit",
+        json!({ "op": "copy_module", "emitter": "fountain", "module": "init" }),
+    )
+    .expect("copy init");
+    call(
+        &mut world,
+        "editor.vfx_edit",
+        json!({ "op": "paste_module", "emitter": "smoke" }),
+    )
+    .expect("paste init");
+    let after = def_of(&world);
+    assert_eq!(after.emitters[2].init.shape, after.emitters[0].init.shape);
+    assert_eq!(after.emitters[2].init.size, after.emitters[0].init.size);
+    assert_eq!(
+        after.emitters[2].init.color, before.emitters[2].init.color,
+        "color kept"
+    );
+    // Pasting the same values again changes nothing and adds no step.
+    let depth = undo_depth(&world);
+    let r = call(
+        &mut world,
+        "editor.vfx_edit",
+        json!({ "op": "paste_module", "emitter": "smoke" }),
+    )
+    .expect("paste again");
+    assert_eq!(r["changed"], false);
+    assert_eq!(undo_depth(&world), depth);
+    // Events are not copied.
+    let e = call(
+        &mut world,
+        "editor.vfx_edit",
+        json!({ "op": "copy_module", "emitter": "fountain", "module": "events" }),
+    )
+    .expect_err("events");
+    assert_eq!(reason(&e), "vfx_editor_not_addable");
+    assert_eq!(read(&file), HAND);
+    assert_eq!(read(&other), HAND, "nothing was saved");
+}
+
+/// FX-02: pasting into a disabled module is refused (enable it first) and changes nothing.
+#[test]
+fn fx02_paste_into_a_disabled_module_is_refused() {
+    let (mut world, _file) = project(HAND);
+    open_effect(&mut world, REL).expect("open");
+    copy_module(&mut world, 0, ModuleKind::Drag).expect("copy");
+    edit_effect(&mut world, &VfxChange::SetEnabled(0, ModuleKind::Drag, false)).expect("disable");
+    let before = def_of(&world);
+    let depth = undo_depth(&world);
+    let e = paste_module(&mut world, 0).expect_err("disabled");
+    assert_eq!(e.code, "vfx_editor_module_disabled");
+    assert_eq!(def_of(&world), before);
+    assert_eq!(undo_depth(&world), depth);
+    // A disabled module copies its stashed values.
+    copy_module(&mut world, 0, ModuleKind::Drag).expect("copy the stash");
+    assert!(paste_module(&mut world, 1).expect("paste into burst"));
+    assert!((def_of(&world).emitters[1].update.drag - 0.5).abs() < 1e-6);
+}

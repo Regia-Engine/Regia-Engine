@@ -5,7 +5,9 @@
 //! as `"Lights/Street"`); the Outliner draws one row per folder level. Moving entities in or out,
 //! renaming and deleting a folder are one undo step each; deleting a folder keeps its entities
 //! (they move up to the parent folder). A folder with no members yet (New Folder) lives in the
-//! session's [`OutlinerFolders`] until an entity is moved into it.
+//! session's [`OutlinerFolders`] until an entity is moved into it, and a level save writes those
+//! folders to the level's [`LevelFolders`] resource (scene format v16, ADR-12507), so they come
+//! back when the level is opened again.
 //!
 //! Folders hold top-level entities only: a child entity follows its parent.
 
@@ -21,6 +23,7 @@ use crate::command::{AddComponent, EditorCommand, RemoveComponent, UndoStack};
 use crate::hierarchy_ops::CommandBatch;
 
 pub use regia_scene::components::EditorFolder;
+pub use regia_scene::level_folders::LevelFolders;
 
 /// The registered short type name of [`EditorFolder`] (what the undo commands address).
 const COMPONENT: &str = "EditorFolder";
@@ -28,8 +31,9 @@ const COMPONENT: &str = "EditorFolder";
 /// The default name of a new folder ("New Folder", then "New Folder 2", ...).
 pub const NEW_FOLDER: &str = "New Folder";
 
-/// Folders the user created that hold no entity yet (session state, not saved: a folder is saved
-/// through its members' [`EditorFolder`] components).
+/// Folders the user created that hold no entity yet (session state; a level save writes them to
+/// the level's [`LevelFolders`], a folder with members is saved through their [`EditorFolder`]
+/// components).
 #[derive(Resource, Debug, Clone, Default)]
 pub struct OutlinerFolders {
     /// Empty folder paths.
@@ -147,7 +151,79 @@ pub fn all_folders(world: &World) -> BTreeSet<String> {
             add(path);
         }
     }
+    if let Some(saved) = world.get_resource::<LevelFolders>() {
+        for path in saved.paths.iter().filter_map(|p| normalize_path(p).ok()) {
+            add(&path);
+        }
+    }
     out
+}
+
+/// Moves the folders a level load brought in ([`LevelFolders`], inserted by the scene's resource
+/// hook) into the session's [`OutlinerFolders`], so every folder edit works on one list.
+/// Malformed paths are dropped.
+pub fn absorb_saved_folders(world: &mut World) {
+    let Some(saved) = world.remove_resource::<LevelFolders>() else {
+        return;
+    };
+    let paths: Vec<String> = saved
+        .paths
+        .iter()
+        .filter_map(|p| normalize_path(p).ok())
+        .collect();
+    if paths.is_empty() {
+        return;
+    }
+    world
+        .get_resource_or_insert_with(OutlinerFolders::default)
+        .empty
+        .extend(paths);
+}
+
+/// The folders a level save keeps without members: the session's empty folders and the ones a
+/// load brought in, less every folder a root entity of the saved `scene` is in (directly or below
+/// it). Members are read from the scene, so another open level's entities do not count.
+#[must_use]
+pub fn saved_folders(world: &World, scene: &regia_scene::prelude::SceneFile) -> LevelFolders {
+    let held: Vec<String> = scene
+        .entities
+        .iter()
+        .filter(|entity| entity.parent.is_none())
+        .filter_map(|entity| entity.components.get(EDITOR_FOLDER_PATH))
+        .filter_map(|raw| ron::from_str::<SavedFolder>(raw.get_ron()).ok())
+        .filter_map(|folder| normalize_path(&folder.path).ok())
+        .collect();
+    let session = world
+        .get_resource::<OutlinerFolders>()
+        .map(|f| f.empty.iter().cloned());
+    let loaded = world
+        .get_resource::<LevelFolders>()
+        .map(|f| f.paths.iter().cloned());
+    let candidates = session
+        .into_iter()
+        .flatten()
+        .chain(loaded.into_iter().flatten())
+        .filter_map(|p| normalize_path(&p).ok())
+        .filter(|path| !held.iter().any(|member| is_within(member, path)));
+    LevelFolders::new(candidates)
+}
+
+/// Type path of [`EditorFolder`] in a scene file's components.
+const EDITOR_FOLDER_PATH: &str = "regia_scene::components::EditorFolder";
+
+/// The saved shape of an [`EditorFolder`] (a reflected struct with one field).
+#[derive(serde::Deserialize)]
+struct SavedFolder {
+    path: String,
+}
+
+/// Writes [`saved_folders`] into a level's scene file before it is saved (the entry is left out
+/// when there are none, so such a level saves as before).
+pub fn keep_saved_folders(world: &World, scene: &mut regia_scene::prelude::SceneFile) {
+    let folders = saved_folders(world, scene);
+    if let Err(error) = folders.write_to(scene) {
+        tracing::warn!(target: "regia_editor", "outliner folders not saved: {error}");
+    }
 }
 
 /// The top-level entities in `folder` or its subfolders.
@@ -224,6 +300,7 @@ pub fn free_folder_path(world: &World, parent: Option<&str>, base: &str) -> Stri
 /// [`FolderError::BadPath`].
 pub fn create_folder(world: &mut World, path: &str) -> Result<String, FolderError> {
     let path = normalize_path(path)?;
+    absorb_saved_folders(world);
     if !all_folders(world).contains(&path) {
         world
             .get_resource_or_insert_with(OutlinerFolders::default)
@@ -248,6 +325,7 @@ pub fn move_to_folder(
         return Err(FolderError::NoEntities);
     }
     let folder = folder.map(normalize_path).transpose()?;
+    absorb_saved_folders(world);
     let mut commands = Vec::new();
     let mut moved = Vec::new();
     let mut left = Vec::new();
@@ -292,6 +370,7 @@ pub fn move_to_folder(
 pub fn rename_folder(world: &mut World, from: &str, to: &str) -> Result<usize, FolderError> {
     let from = normalize_path(from)?;
     let to = normalize_path(to)?;
+    absorb_saved_folders(world);
     let folders = all_folders(world);
     if !folders.contains(&from) {
         return Err(FolderError::Missing(from));
@@ -332,6 +411,7 @@ pub fn rename_folder(world: &mut World, from: &str, to: &str) -> Result<usize, F
 /// [`FolderError::Missing`] or [`FolderError::BadPath`].
 pub fn delete_folder(world: &mut World, path: &str) -> Result<usize, FolderError> {
     let path = normalize_path(path)?;
+    absorb_saved_folders(world);
     if !all_folders(world).contains(&path) {
         return Err(FolderError::Missing(path));
     }

@@ -2,7 +2,8 @@
 
 An iPhone or iPad has no `adb forward`, so a Mac cannot reach the agent's loopback listener on the device. A dev
 build started with a dev launch that names the Mac gets a **LAN dev listener** instead (spec 140 § 6.5, ADR-10755).
-iOS is a test target only; nothing here is in a shipping build.
+iOS is a supported game platform (ADR-10926). The dev launch and its LAN listener are a development path: the LAN
+listener exists only when the app is started with a dev launch that names the Mac.
 
 ## Starting the game with a dev launch
 

@@ -111,3 +111,12 @@ Fade a panel and check that one layer is drawn and nothing is allocated after th
 
 `plan.layers` is 1, `draw.drawn` 1 and `draw.created_total` does not grow over later frames. A screenshot shows
 the panel's overlapping children at one even tint.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+ui.set_scale_mode {"mode": "integer", "reference": [320, 180]}
+```

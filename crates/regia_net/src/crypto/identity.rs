@@ -209,11 +209,14 @@ impl ServerIdentity {
     fn write_file(&self, path: &Path) -> std::io::Result<()> {
         use std::io::Write;
         let dest = crate::private_file::verbatim(path)?;
-        let (tmp, mut f) = crate::private_file::create_private_temp(path)?;
-        let written = f
-            .write_all(self.file_text().as_bytes())
-            .and_then(|()| f.sync_all());
-        drop(f);
+        let (tmp, f) = crate::private_file::create_private_temp(path)?;
+        // The file closes at the end of this block, before the rename (a block, not `drop`:
+        // `File` has no `Drop` impl on wasm32, where clippy's `drop_non_drop` fires).
+        let written = {
+            let mut f = f;
+            f.write_all(self.file_text().as_bytes())
+                .and_then(|()| f.sync_all())
+        };
         let result = written.and_then(|()| std::fs::rename(&tmp, &dest));
         if result.is_err() {
             let _ = std::fs::remove_file(&tmp);

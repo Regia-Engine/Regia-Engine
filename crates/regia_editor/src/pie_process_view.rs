@@ -423,6 +423,9 @@ pub struct GameView {
     pub muted: bool,
     /// Input events forwarded so far.
     pub forwarded: u64,
+    /// The sound rule lets this tab's process be heard (every other tab's process is muted).
+    pub heard: bool,
+    focus_pass: u64,
     worker: Option<ViewWorker>,
     texture: Option<egui::TextureHandle>,
     shown_seq: u64,
@@ -451,6 +454,8 @@ impl GameView {
             speed: 1.0,
             muted: false,
             forwarded: 0,
+            heard: false,
+            focus_pass: 0,
             worker: None,
             texture: None,
             shown_seq: 0,
@@ -476,6 +481,13 @@ impl GameView {
         )
     }
 
+    /// Sends `command` without changing the toolbar state (the sound rule's mutes).
+    fn send_raw(&self, command: ViewCommand) {
+        if let Some(worker) = &self.worker {
+            worker.send(command);
+        }
+    }
+
     /// Sends `command` and keeps the toolbar state in step with it.
     pub fn send(&mut self, command: ViewCommand) {
         match &command {
@@ -483,7 +495,12 @@ impl GameView {
             ViewCommand::Resume => self.paused = false,
             ViewCommand::Step(_) => self.paused = true,
             ViewCommand::Speed(s) => self.speed = *s,
-            ViewCommand::Mute(m) => self.muted = *m,
+            ViewCommand::Mute(m) => {
+                // The toolbar flag follows the request; a tab that is not heard stays muted.
+                self.muted = *m;
+                self.send_raw(ViewCommand::Mute(*m || !self.heard));
+                return;
+            }
             ViewCommand::Input(events) => self.forwarded += events.len() as u64,
         }
         if let Some(worker) = &self.worker {
@@ -519,16 +536,169 @@ impl GameView {
             "muted": self.muted,
             "input_focus": self.input_focus,
             "forwarded": self.forwarded,
+            "heard": self.heard,
         })
     }
 }
 
-/// The open Game tabs.
+/// Pad changes the next Game tab pass forwards ahead of the OS pads' (tests and tools fill it).
 #[derive(Resource, Debug, Default)]
+pub struct PadInbox {
+    /// Pending changes, in order.
+    pub events: Vec<regia_input::PadEvent>,
+}
+
+/// The editor's view of the machine's pads as the focused Game tab's process sees them: each
+/// OS pad gets an injected pad index (`play.inject_input`'s `pad`, below
+/// [`regia_agent::INJECTED_PADS`]), and the buttons held and axes off rest are remembered so
+/// that leaving a tab releases them in that process.
+#[derive(Debug, Default)]
+pub struct PadForward {
+    slots: std::collections::BTreeMap<u64, (u64, String)>,
+    held: std::collections::BTreeSet<(u64, String)>,
+    moved: std::collections::BTreeSet<(u64, String)>,
+}
+
+impl PadForward {
+    /// The pad index `device` maps to (a free one is taken for a new device; `None` when all are
+    /// taken).
+    fn slot(&mut self, device: u64, name: &str) -> Option<u64> {
+        if let Some((index, _)) = self.slots.get(&device) {
+            return Some(*index);
+        }
+        let index = (0..regia_agent::INJECTED_PADS).find(|i| !self.slots.values().any(|(s, _)| s == i))?;
+        self.slots.insert(device, (index, name.to_owned()));
+        Some(index)
+    }
+
+    /// The pads known so far, as `(pad index, name)`.
+    #[must_use]
+    pub fn pads(&self) -> Vec<(u64, String)> {
+        let mut pads: Vec<(u64, String)> = self.slots.values().cloned().collect();
+        pads.sort();
+        pads
+    }
+
+    /// The raw `play.inject_input` event for one pad change. Pad indices are kept whether or not
+    /// anything is forwarded; held buttons and moved axes are tracked only while `forwarding`.
+    pub fn translate(&mut self, event: &regia_input::PadEvent, forwarding: bool) -> Option<Value> {
+        use regia_input::PadEvent;
+        match event {
+            PadEvent::Connected(c) => {
+                let pad = self.slot(c.device, &c.name)?;
+                Some(json!({ "type": "gamepad_connect", "pad": pad, "name": c.name }))
+            }
+            PadEvent::Disconnected(d) => {
+                let (pad, _) = self.slots.remove(&d.device)?;
+                self.held.retain(|(p, _)| *p != pad);
+                self.moved.retain(|(p, _)| *p != pad);
+                Some(json!({ "type": "gamepad_disconnect", "pad": pad }))
+            }
+            PadEvent::Button(b) => {
+                let pad = self.slot(b.device, "gamepad")?;
+                let name = format!("{:?}", b.button);
+                let value = if b.value.is_finite() {
+                    b.value.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let pressed = b.state == regia_platform::ButtonState::Pressed;
+                if forwarding {
+                    if pressed {
+                        self.held.insert((pad, name.clone()));
+                    } else {
+                        self.held.remove(&(pad, name.clone()));
+                    }
+                }
+                Some(json!({
+                    "type": "gamepad_button",
+                    "pad": pad,
+                    "button": name,
+                    "state": if pressed { "pressed" } else { "released" },
+                    "value": value,
+                }))
+            }
+            PadEvent::Axis(a) => {
+                let pad = self.slot(a.device, "gamepad")?;
+                let name = format!("{:?}", a.axis);
+                let low = match a.axis {
+                    regia_platform::GamepadAxis::LeftTrigger | regia_platform::GamepadAxis::RightTrigger => {
+                        0.0
+                    }
+                    _ => -1.0,
+                };
+                let value = if a.value.is_finite() {
+                    a.value.clamp(low, 1.0)
+                } else {
+                    0.0
+                };
+                if forwarding {
+                    if value == 0.0 {
+                        self.moved.remove(&(pad, name.clone()));
+                    } else {
+                        self.moved.insert((pad, name.clone()));
+                    }
+                }
+                Some(json!({ "type": "gamepad_axis", "pad": pad, "axis": name, "value": value }))
+            }
+        }
+    }
+
+    /// The events that announce every known pad to a process that starts receiving them.
+    #[must_use]
+    pub fn connects(&self) -> Vec<Value> {
+        self.pads()
+            .into_iter()
+            .map(|(pad, name)| json!({ "type": "gamepad_connect", "pad": pad, "name": name }))
+            .collect()
+    }
+
+    /// The events that let go of every held button and moved axis (forgetting them).
+    pub fn releases(&mut self) -> Vec<Value> {
+        let mut out: Vec<Value> = std::mem::take(&mut self.held)
+            .into_iter()
+            .map(|(pad, button)| {
+                json!({ "type": "gamepad_button", "pad": pad, "button": button, "state": "released", "value": 0.0 })
+            })
+            .collect();
+        out.extend(
+            std::mem::take(&mut self.moved)
+                .into_iter()
+                .map(|(pad, axis)| json!({ "type": "gamepad_axis", "pad": pad, "axis": axis, "value": 0.0 })),
+        );
+        out
+    }
+}
+
+/// The open Game tabs.
+#[derive(Resource, Debug)]
 pub struct GameViews {
     views: Vec<GameView>,
     /// A tab the shell brings forward (set by an open).
     pub focus: Option<ProcessRole>,
+    /// Read the machine's pads while a tab is open (tests turn it off).
+    pub read_os_pads: bool,
+    /// The pad forwarding state.
+    pub pads: PadForward,
+    /// The tab whose process receives the pads (the one whose picture has keyboard focus).
+    pub pad_target: Option<ProcessRole>,
+    /// The tab whose process is heard; every other tab's process is muted.
+    pub heard: Option<ProcessRole>,
+    passes: u64,
+}
+
+impl Default for GameViews {
+    fn default() -> Self {
+        Self {
+            views: Vec::new(),
+            focus: None,
+            read_os_pads: true,
+            pads: PadForward::default(),
+            pad_target: None,
+            heard: None,
+            passes: 0,
+        }
+    }
 }
 
 impl GameViews {
@@ -547,6 +717,12 @@ impl GameViews {
     /// The tab of `role`, mutable.
     pub fn get_mut(&mut self, role: ProcessRole) -> Option<&mut GameView> {
         self.views.iter_mut().find(|v| v.role == role)
+    }
+
+    /// Opens a tab for `role` with no process behind it (tests that draw the tab).
+    #[cfg(test)]
+    pub(crate) fn insert_for_test(&mut self, role: ProcessRole) {
+        self.views.push(GameView::new(role));
     }
 
     /// The roles with an open tab.
@@ -630,7 +806,14 @@ pub fn pop_out(world: &mut World, role: ProcessRole) -> Result<(), ViewError> {
 pub fn sync(world: &mut World) {
     let roles = match world.get_resource::<GameViews>() {
         Some(views) if !views.views.is_empty() => views.roles(),
-        _ => return,
+        _ => {
+            // No tab open: the machine's pads are not held open.
+            #[cfg(not(target_os = "android"))]
+            if world.contains_non_send::<regia_input::PadReader>() {
+                world.remove_non_send::<regia_input::PadReader>();
+            }
+            return;
+        }
     };
     let dirs: Vec<(ProcessRole, Option<PathBuf>)> = {
         let procs = world.get_resource::<PieProcesses>();
@@ -646,13 +829,111 @@ pub fn sync(world: &mut World) {
         let Some(view) = views.get_mut(role) else {
             continue;
         };
-        match dir {
-            None => view.worker = None,
+        let restarted = match dir {
+            None => {
+                view.worker = None;
+                true
+            }
             Some(dir) if view.worker.as_ref().map(ViewWorker::dir) != Some(dir.as_path()) => {
                 view.worker = ViewWorker::start(dir).ok();
+                true
             }
-            Some(_) => {}
+            Some(_) => false,
+        };
+        // A new process starts muted and with no pads: announce both again.
+        if restarted {
+            if views.heard == Some(role) {
+                views.heard = None;
+            }
+            if views.pad_target == Some(role) {
+                views.pad_target = None;
+            }
         }
+    }
+    let os_pads = read_os_pads(world);
+    if let Some(mut views) = world.get_resource_mut::<GameViews>() {
+        views.passes += 1;
+        let mut events = os_pads;
+        pads_and_sound(&mut views, &mut events);
+    }
+}
+
+/// The [`PadInbox`] changes, then the OS pads' changes since the last pass (none when the tabs do
+/// not read them). Opens the reader on first use.
+fn read_os_pads(world: &mut World) -> Vec<regia_input::PadEvent> {
+    let mut events = world
+        .get_resource_mut::<PadInbox>()
+        .map(|mut inbox| std::mem::take(&mut inbox.events))
+        .unwrap_or_default();
+    #[cfg(not(target_os = "android"))]
+    if world.get_resource::<GameViews>().is_some_and(|v| v.read_os_pads) {
+        if !world.contains_non_send::<regia_input::PadReader>() {
+            world.insert_non_send(regia_input::PadReader::new());
+        }
+        if let Some(mut reader) = world.get_non_send_mut::<regia_input::PadReader>() {
+            events.extend(reader.read());
+        }
+    }
+    events
+}
+
+/// One pass of the pad and sound rules over the open tabs:
+///
+/// - the tab whose picture has keyboard focus (drawn since the previous pass) receives the pads:
+///   when it takes over, its process is told about every known pad, and the tab that had them is
+///   sent a release of every held button and moved axis;
+/// - that tab's process is heard (its toolbar Mute still applies) and every other tab's process
+///   is muted; with no tab focused the last heard one stays heard, or the first open one.
+pub fn pads_and_sound(views: &mut GameViews, events: &mut Vec<regia_input::PadEvent>) {
+    let _span = tracing::trace_span!(target: "regia_editor", "pie_game_pads").entered();
+    let passes = views.passes;
+    let focused = views
+        .views
+        .iter()
+        .find(|v| v.input_focus && v.focus_pass + 1 >= passes)
+        .map(|v| v.role);
+    if focused != views.pad_target {
+        if let Some(old) = views.pad_target {
+            let releases = views.pads.releases();
+            if let Some(view) = views.get_mut(old) {
+                send_batches(view, releases);
+            }
+        }
+        if let Some(new) = focused {
+            let connects = views.pads.connects();
+            if let Some(view) = views.get_mut(new) {
+                send_batches(view, connects);
+            }
+        }
+        views.pad_target = focused;
+    }
+    let forwarding = focused.is_some();
+    let out: Vec<Value> = events
+        .drain(..)
+        .filter_map(|e| views.pads.translate(&e, forwarding))
+        .collect();
+    if let Some(role) = focused
+        && let Some(view) = views.get_mut(role)
+    {
+        send_batches(view, out);
+    }
+    let heard = focused
+        .or(views.heard.filter(|r| views.get(*r).is_some()))
+        .or_else(|| views.views.first().map(|v| v.role));
+    if heard != views.heard {
+        for view in &mut views.views {
+            view.heard = Some(view.role) == heard;
+            let muted = !view.heard || view.muted;
+            view.send_raw(ViewCommand::Mute(muted));
+        }
+        views.heard = heard;
+    }
+}
+
+/// Sends `events` to `view` in batches of at most [`MAX_FORWARD_EVENTS`].
+fn send_batches(view: &mut GameView, events: Vec<Value>) {
+    for batch in events.chunks(MAX_FORWARD_EVENTS) {
+        view.send(ViewCommand::Input(batch.to_vec()));
     }
 }
 
@@ -786,6 +1067,22 @@ pub fn game_tab(ui: &mut egui::Ui, world: &mut World, role: ProcessRole) {
     let process_running = world
         .get_resource::<PieProcesses>()
         .is_some_and(|p| p.process_alive(role));
+    // The Pick and Free camera tools live outside the views so they can reach the world after
+    // the picture is drawn.
+    let mut tools = world
+        .remove_resource::<crate::remote_pick::GameTools>()
+        .unwrap_or_default();
+    game_tab_with(ui, world, role, process_running, &mut tools);
+    world.insert_resource(tools);
+}
+
+fn game_tab_with(
+    ui: &mut egui::Ui,
+    world: &mut World,
+    role: ProcessRole,
+    process_running: bool,
+    tools: &mut crate::remote_pick::GameTools,
+) {
     let Some(mut views) = world.get_resource_mut::<GameViews>() else {
         ui.label(tr!(
             "ed-pie-process-view-this-game-tab-is-closed",
@@ -793,6 +1090,7 @@ pub fn game_tab(ui: &mut egui::Ui, world: &mut World, role: ProcessRole) {
         ));
         return;
     };
+    let passes = views.passes;
     let Some(view) = views.get_mut(role) else {
         ui.label(tr!(
             "ed-pie-process-view-this-game-tab-is-closed",
@@ -874,6 +1172,8 @@ pub fn game_tab(ui: &mut egui::Ui, world: &mut World, role: ProcessRole) {
         {
             action = Some(ToolbarAction::StopProcess);
         }
+        ui.separator();
+        crate::remote_pick::toolbar(ui, tools, role, process_running);
     });
     let status = match &snapshot.frame {
         Some(f) => format!(
@@ -953,6 +1253,9 @@ pub fn game_tab(ui: &mut egui::Ui, world: &mut World, role: ProcessRole) {
             ui.painter().rect_filled(rect, 0.0, tokens.well);
         }
     }
+    let held = tools
+        .get(role)
+        .is_some_and(crate::remote_pick::ProcessTools::holds_input);
     if response.clicked() {
         response.request_focus();
     }
@@ -964,26 +1267,41 @@ pub fn game_tab(ui: &mut egui::Ui, world: &mut World, role: ProcessRole) {
             egui::Stroke::new(2.0, tokens.signal),
             egui::StrokeKind::Inside,
         );
-        // Every key goes to the game while the picture has focus.
-        ui.memory_mut(|m| {
-            m.set_focus_lock_filter(
-                response.id,
-                egui::EventFilter {
-                    tab: true,
-                    horizontal_arrows: true,
-                    vertical_arrows: true,
-                    escape: true,
-                },
-            );
-        });
+        if !held {
+            // Every key goes to the game while the picture has focus.
+            ui.memory_mut(|m| {
+                m.set_focus_lock_filter(
+                    response.id,
+                    egui::EventFilter {
+                        tab: true,
+                        horizontal_arrows: true,
+                        vertical_arrows: true,
+                        escape: true,
+                    },
+                );
+            });
+        }
         if ui.input(|i| i.modifiers.shift && i.key_pressed(egui::Key::F1)) {
             response.surrender_focus();
         }
     }
-    view.input_focus = focused;
-    // egui may run this panel twice in a frame: forward each frame's input once.
+    // egui may run this panel twice in a frame: forward each frame's input once. Pick and the
+    // free camera keep the clicks, keys and pads for themselves.
     let frame_nr = ui.ctx().cumulative_frame_nr();
-    if focused && view.forward_frame != Some(frame_nr) {
+    view.input_focus = focused && !held;
+    if focused && !held {
+        view.focus_pass = passes;
+    }
+    let picture = crate::remote_pick::Picture {
+        rect,
+        source: snapshot.frame.as_ref().map_or((0, 0), |f| f.source_size),
+        clicked: response
+            .clicked()
+            .then(|| response.interact_pointer_pos())
+            .flatten(),
+        focused,
+    };
+    if focused && !held && view.forward_frame != Some(frame_nr) {
         view.forward_frame = Some(frame_nr);
         let source = snapshot.frame.as_ref().map_or((0, 0), |f| f.source_size);
         let events = ui.input(|i| forward_events(i, rect, source));
@@ -998,6 +1316,7 @@ pub fn game_tab(ui: &mut egui::Ui, world: &mut World, role: ProcessRole) {
         }
         other => other,
     };
+    crate::remote_pick::after_picture(ui, world, tools, role, &picture);
     match action {
         Some(ToolbarAction::Command(_)) | None => {}
         Some(ToolbarAction::PopOut) => {
@@ -1217,7 +1536,7 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                     description: "Raw input events for action input, as play.inject_input takes them (at most 256).",
                 },
             ],
-            result: "{ process, open, process_running, link?, message?, frame?, width?, height?, latency_ms?, frames_received?, frame_error?, commands_done?, last_reply?, last_error?, paused?, speed?, muted?, input_focus?, forwarded? }",
+            result: "{ process, open, process_running, link?, message?, frame?, width?, height?, latency_ms?, frames_received?, frame_error?, commands_done?, last_reply?, last_error?, paused?, speed?, muted?, input_focus?, forwarded?, heard? }",
             mutating: true,
             permission: Permission::Play,
         },
@@ -1228,6 +1547,220 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use regia_input::PadEvent;
+    use regia_platform::{
+        ButtonState, GamepadAxis, GamepadAxisChanged, GamepadButton, GamepadButtonChanged, GamepadConnected,
+        GamepadDisconnected,
+    };
+
+    fn connected(device: u64, name: &str) -> PadEvent {
+        PadEvent::Connected(GamepadConnected {
+            device,
+            name: name.to_owned(),
+        })
+    }
+
+    fn button(device: u64, button: GamepadButton, pressed: bool) -> PadEvent {
+        PadEvent::Button(GamepadButtonChanged {
+            device,
+            button,
+            state: if pressed {
+                ButtonState::Pressed
+            } else {
+                ButtonState::Released
+            },
+            value: if pressed { 1.0 } else { 0.0 },
+        })
+    }
+
+    fn axis(device: u64, axis: GamepadAxis, value: f32) -> PadEvent {
+        PadEvent::Axis(GamepadAxisChanged { device, axis, value })
+    }
+
+    /// OS pads become `play.inject_input` gamepad events with stable injected pad indices: a
+    /// freed index is reused, values are clamped to the event's range, and pads past the
+    /// injected-pad count are dropped.
+    #[test]
+    fn pad_changes_become_inject_events_with_stable_pad_indices() {
+        let mut pads = PadForward::default();
+        assert_eq!(
+            pads.translate(&connected(40, "first"), false),
+            Some(json!({ "type": "gamepad_connect", "pad": 0, "name": "first" }))
+        );
+        assert_eq!(
+            pads.translate(&connected(41, "second"), false),
+            Some(json!({ "type": "gamepad_connect", "pad": 1, "name": "second" }))
+        );
+        assert_eq!(
+            pads.translate(&button(41, GamepadButton::DPadUp, true), true),
+            Some(
+                json!({ "type": "gamepad_button", "pad": 1, "button": "DPadUp", "state": "pressed", "value": 1.0 })
+            )
+        );
+        assert_eq!(
+            pads.translate(&axis(41, GamepadAxis::RightTrigger, -0.5), true),
+            Some(json!({ "type": "gamepad_axis", "pad": 1, "axis": "RightTrigger", "value": 0.0 })),
+            "a trigger is clamped into 0..=1"
+        );
+        assert_eq!(
+            pads.translate(&axis(41, GamepadAxis::LeftStickY, 1.5), true),
+            Some(json!({ "type": "gamepad_axis", "pad": 1, "axis": "LeftStickY", "value": 1.0 }))
+        );
+        assert_eq!(
+            pads.translate(&PadEvent::Disconnected(GamepadDisconnected { device: 40 }), false),
+            Some(json!({ "type": "gamepad_disconnect", "pad": 0 }))
+        );
+        assert_eq!(
+            pads.translate(&connected(42, "third"), false),
+            Some(json!({ "type": "gamepad_connect", "pad": 0, "name": "third" })),
+            "the freed index is reused"
+        );
+        assert_eq!(
+            pads.pads(),
+            vec![(0, "third".to_owned()), (1, "second".to_owned())]
+        );
+        for device in 100..100 + regia_agent::INJECTED_PADS {
+            pads.translate(&connected(device, "more"), false);
+        }
+        assert_eq!(pads.pads().len() as u64, regia_agent::INJECTED_PADS);
+        assert_eq!(pads.translate(&connected(999, "too many"), false), None);
+        assert_eq!(
+            pads.translate(&button(999, GamepadButton::South, true), true),
+            None
+        );
+        // Releases name the held button and the moved stick (the trigger at rest is not moved).
+        let releases = pads.releases();
+        assert_eq!(
+            releases,
+            vec![
+                json!({ "type": "gamepad_button", "pad": 1, "button": "DPadUp", "state": "released", "value": 0.0 }),
+                json!({ "type": "gamepad_axis", "pad": 1, "axis": "LeftStickY", "value": 0.0 }),
+            ]
+        );
+        assert!(pads.releases().is_empty(), "releases are sent once");
+    }
+
+    fn views_with(roles: &[ProcessRole]) -> GameViews {
+        let mut views = GameViews {
+            read_os_pads: false,
+            ..GameViews::default()
+        };
+        for role in roles {
+            views.views.push(GameView::new(*role));
+        }
+        views
+    }
+
+    fn focus(views: &mut GameViews, role: Option<ProcessRole>) {
+        views.passes += 1;
+        let pass = views.passes;
+        for view in &mut views.views {
+            view.input_focus = Some(view.role) == role;
+            if view.input_focus {
+                view.focus_pass = pass;
+            }
+        }
+    }
+
+    /// The pads go to the tab whose picture has keyboard focus only; moving the focus releases what
+    /// the old tab's process holds and announces the pads to the new one; a tab that is no longer
+    /// drawn loses them.
+    #[test]
+    fn the_focused_game_tab_gets_the_pads_and_leaving_it_releases_them() {
+        let a = ProcessRole::Client(0);
+        let b = ProcessRole::Client(1);
+        let mut views = views_with(&[a, b]);
+        let forwarded = |views: &GameViews, role| views.get(role).map_or(0, |v| v.forwarded);
+
+        // No tab focused: the pads are remembered but go nowhere.
+        focus(&mut views, None);
+        pads_and_sound(&mut views, &mut vec![connected(7, "pad")]);
+        assert_eq!((forwarded(&views, a), forwarded(&views, b)), (0, 0));
+        assert_eq!(views.pad_target, None);
+
+        // Focus a: it is told about the pad, then gets this pass's changes.
+        focus(&mut views, Some(a));
+        pads_and_sound(
+            &mut views,
+            &mut vec![
+                button(7, GamepadButton::South, true),
+                axis(7, GamepadAxis::LeftStickX, 0.5),
+            ],
+        );
+        assert_eq!(views.pad_target, Some(a));
+        assert_eq!((forwarded(&views, a), forwarded(&views, b)), (3, 0));
+
+        // Focus b: a is sent the release of South and of the stick; b is told about the pad.
+        focus(&mut views, Some(b));
+        pads_and_sound(&mut views, &mut Vec::new());
+        assert_eq!(views.pad_target, Some(b));
+        assert_eq!((forwarded(&views, a), forwarded(&views, b)), (5, 1));
+        pads_and_sound(&mut views, &mut vec![button(7, GamepadButton::East, true)]);
+        assert_eq!((forwarded(&views, a), forwarded(&views, b)), (5, 2));
+
+        // b is no longer drawn (another dock tab in front): two passes later it has lost the pads.
+        views.passes += 1;
+        pads_and_sound(&mut views, &mut Vec::new());
+        assert_eq!(
+            views.pad_target,
+            Some(b),
+            "drawn on the previous pass still counts"
+        );
+        views.passes += 1;
+        pads_and_sound(&mut views, &mut vec![button(7, GamepadButton::North, true)]);
+        assert_eq!(views.pad_target, None);
+        assert_eq!(
+            (forwarded(&views, a), forwarded(&views, b)),
+            (5, 3),
+            "b got the release of East, and North went nowhere"
+        );
+    }
+
+    /// One tab is heard: the focused one, else the last heard, else the first open.
+    #[test]
+    fn the_focused_game_tab_is_heard_and_the_others_are_muted() {
+        let a = ProcessRole::Client(0);
+        let b = ProcessRole::Client(1);
+        let mut views = views_with(&[a, b]);
+        let heard = |views: &GameViews| {
+            views
+                .views()
+                .iter()
+                .filter(|v| v.heard)
+                .map(|v| v.role)
+                .collect::<Vec<_>>()
+        };
+
+        focus(&mut views, None);
+        pads_and_sound(&mut views, &mut Vec::new());
+        assert_eq!(views.heard, Some(a), "the first open tab at the start");
+        assert_eq!(heard(&views), vec![a]);
+
+        focus(&mut views, Some(b));
+        pads_and_sound(&mut views, &mut Vec::new());
+        assert_eq!(heard(&views), vec![b]);
+
+        focus(&mut views, None);
+        pads_and_sound(&mut views, &mut Vec::new());
+        assert_eq!(
+            heard(&views),
+            vec![b],
+            "with no focus the last heard tab stays heard"
+        );
+
+        views.views.retain(|v| v.role != b);
+        focus(&mut views, None);
+        pads_and_sound(&mut views, &mut Vec::new());
+        assert_eq!(
+            heard(&views),
+            vec![a],
+            "a closed tab hands the sound to the first open one"
+        );
+        assert_eq!(
+            views.get(a).map(|v| v.to_json(true)["heard"].clone()),
+            Some(json!(true))
+        );
+    }
 
     #[test]
     fn keys_get_the_runtime_physical_names() {

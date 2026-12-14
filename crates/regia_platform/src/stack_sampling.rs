@@ -115,6 +115,58 @@ impl StackDump {
     }
 }
 
+/// Whether `name` looks like a mangled Rust or Itanium C++ ELF symbol name.
+///
+/// Matches legacy Rust / Itanium C++ mangled names (`_Z…`) and Rust v0 mangled names (`_R…`).
+/// Plain C and unmangled names return `false`.
+#[must_use]
+pub fn is_mangled_symbol(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    if bytes.len() < 3 {
+        return false;
+    }
+    match (bytes[0], bytes[1], bytes[2]) {
+        (b'_', b'Z', c) => c.is_ascii_alphanumeric() || matches!(c, b'N' | b'L' | b'I' | b'T' | b'G' | b'S'),
+        (b'_', b'R', c) => c.is_ascii_uppercase() || c.is_ascii_digit(),
+        _ => false,
+    }
+}
+
+/// Formats one hang-report stack frame with its offline-resolvable address and symbol metadata
+/// (ADR-11557).
+///
+/// Always includes the module address (`<path>+<addr>`) that `addr2line -C -f -i -e <module> <offset>`
+/// turns into `file:line`. When a symbol table entry matches (`(sym_addr, name, delta)`), also
+/// records its ELF start address (`[sym=<sym_addr>]`). If the ELF symbol name is mangled
+/// ([`is_mangled_symbol`]) or absent, the in-report label explicitly marks it `unresolved`.
+#[must_use]
+pub fn format_frame_label(
+    path: &str,
+    address: Option<usize>,
+    file_offset: usize,
+    ip: usize,
+    symbol: Option<(usize, &str, usize)>,
+) -> String {
+    use std::fmt::Write;
+    let mut label = if let Some(addr) = address {
+        format!("{path}+{addr:#x}")
+    } else {
+        format!("{path} file+{file_offset:#x} (ip {ip:#x})")
+    };
+    match symbol {
+        Some((sym_addr, name, delta)) if is_mangled_symbol(name) => {
+            let _ = write!(label, " unresolved({name})+{delta:#x} [sym={sym_addr:#x}]");
+        }
+        Some((sym_addr, name, delta)) => {
+            let _ = write!(label, " {name}+{delta:#x} [sym={sym_addr:#x}]");
+        }
+        None => {
+            label.push_str(" unresolved");
+        }
+    }
+    label
+}
+
 /// Installs the Linux and Android sampling handler on `SIGRTMIN + 6` without replacing another handler.
 /// Idempotent. The process must reserve that signal for the lifetime of this code.
 /// Use [`install_with_signal`] if that signal belongs to a host library.
@@ -235,6 +287,13 @@ pub fn install_request_signal(signal: i32) -> std::io::Result<()> {
     }
 }
 
+/// Protects a deadline thread from a potentially stuck asynchronous stack unwind. Install the
+/// sampler before starting watchdogs. Unsupported/uninstalled samplers need no protection.
+pub(crate) fn protect_current_thread() {
+    #[cfg(any(all(target_os = "linux", target_env = "gnu"), target_os = "android"))]
+    let _ = imp::protect_current_thread();
+}
+
 #[cfg(test)]
 mod settings_tests {
     use super::*;
@@ -334,5 +393,40 @@ mod settings_tests {
             capture(&Settings::default()).expect_err("unsupported").kind(),
             std::io::ErrorKind::Unsupported
         );
+    }
+
+    #[test]
+    fn mangled_fixture_symbols_are_labeled_unresolved_with_offline_addresses() {
+        assert!(is_mangled_symbol("_ZN10regia_core3foo17h0123456789abcdefE"));
+        assert!(is_mangled_symbol("_RNvCs1234_7regia_x4draw"));
+        assert!(is_mangled_symbol("_Z3fooi"));
+        assert!(!is_mangled_symbol("plain_c_fixture"));
+        assert!(!is_mangled_symbol("main"));
+
+        let mangled = format_frame_label(
+            "/app/game",
+            Some(0x401030),
+            0x1030,
+            0x7f00_0040_1031,
+            Some((0x401020, "_ZN10regia_core3foo17h0123456789abcdefE", 0x10)),
+        );
+        assert!(mangled.contains("/app/game+0x401030"), "{mangled}");
+        assert!(mangled.contains("unresolved("), "{mangled}");
+        assert!(mangled.contains("[sym=0x401020]"), "{mangled}");
+
+        let plain = format_frame_label(
+            "/app/game",
+            Some(0x401088),
+            0x1088,
+            0x7f00_0040_1089,
+            Some((0x401080, "plain_c_fixture", 0x8)),
+        );
+        assert!(plain.contains("/app/game+0x401088"), "{plain}");
+        assert!(plain.contains("plain_c_fixture+0x8"), "{plain}");
+        assert!(plain.contains("[sym=0x401080]"), "{plain}");
+        assert!(!plain.contains("unresolved"), "{plain}");
+
+        let stripped = format_frame_label("/app/game", Some(0x401180), 0x1180, 0x7f00_0040_1181, None);
+        assert_eq!(stripped, "/app/game+0x401180 unresolved");
     }
 }

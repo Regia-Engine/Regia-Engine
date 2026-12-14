@@ -1,7 +1,8 @@
 # Driving an app in the iOS Simulator (agents)
 
-iOS is a test target, not a shipping platform (spec 140, ADR-10443, ADR-10753). An app running in the iOS
-Simulator speaks the same agent protocol as a desktop app. The Simulator shares the Mac's file system and its
+iOS is a supported game platform (spec 140, ADR-10926; the Simulator bring-up is ADR-10443 and ADR-10753), not one
+of the gating targets: Linux lanes do not cross-compile it, and it is checked on the Mac like macOS. An app running in
+the iOS Simulator speaks the same agent protocol as a desktop app. The Simulator shares the Mac's file system and its
 loopback interface, so a client on the Mac reads the app's `endpoint.json` and connects to `ws://127.0.0.1:<port>`
 directly. No port forward is needed.
 

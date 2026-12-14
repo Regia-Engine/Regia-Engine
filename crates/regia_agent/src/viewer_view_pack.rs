@@ -47,14 +47,27 @@ pub fn pack_verify(world: &mut World, params: &Value) -> Result<Value, RpcError>
         Ok(pkg) => {
             let manifest_bytes = std::fs::metadata(dir.join(regia_viewer_pack::MANIFEST_FILE))
                 .map(|m| m.len())
-                .unwrap_or(0);
+                .unwrap_or_else(|_| regia_viewer_pack::canonical_json(&pkg.manifest.doc).len() as u64);
             let report = regia_viewer_pack::SizeReport::of(&pkg, manifest_bytes);
             let meshes: Vec<Value> = pkg
                 .meshes
                 .iter()
                 .map(|m| {
-                    json!({"name": m.name, "material_slot": m.material_slot,
-                                "vertices": m.positions.len(), "triangles": m.triangles()})
+                    let mut row = json!({
+                        "name": m.name,
+                        "material_slot": m.material_slot,
+                        "vertices": m.positions.len(),
+                        "triangles": m.triangles(),
+                    });
+                    if !m.morph_targets.is_empty() {
+                        row["morph_targets"] = json!(
+                            m.morph_targets
+                                .iter()
+                                .map(|t| t.name.as_str())
+                                .collect::<Vec<_>>()
+                        );
+                    }
+                    row
                 })
                 .collect();
             let groups: Vec<Value> = pkg.options["groups"]

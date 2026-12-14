@@ -114,12 +114,26 @@ impl Sim {
         state
     }
 
-    /// Replays `frames` on top of the state after `from` (`None`: the start).
-    fn replay<'a>(&mut self, from: Option<u64>, frames: impl Iterator<Item = &'a LockstepFrame<Pad>>) {
+    /// Replays `frames` on top of the state after `from` (`None`: the start). When `sticky_fault`
+    /// names a tick, the fault is applied again at that tick so a sticky drift behaves as a
+    /// deterministic simulation bug without corrupting earlier checkpoints.
+    fn replay<'a>(
+        &mut self,
+        from: Option<u64>,
+        frames: impl Iterator<Item = &'a LockstepFrame<Pad>>,
+        hash_every: u64,
+        sticky_fault: Option<u64>,
+    ) {
         let mut state = from.map_or(0, |t| self.snapshots.get(&t).copied().unwrap_or(0));
         for frame in frames {
             state = Self::fold(state, frame);
+            if sticky_fault == Some(frame.tick) {
+                state ^= 0xdead_beef;
+            }
             self.hashes.insert(frame.tick, state);
+            if hash_every > 0 && frame.tick.is_multiple_of(hash_every) {
+                self.snapshots.insert(frame.tick, state);
+            }
         }
         self.state = state;
     }
@@ -266,7 +280,7 @@ struct SeatNode {
     burst: u32,
     /// Flip the state after stepping this tick (a planted drift).
     drift_at: Option<u64>,
-    /// The drift also poisons the snapshots, so a self-check replay cannot repair it.
+    /// Reapply the drift at `drift_at` during replay so a self-check cannot repair it.
     drift_sticky: bool,
     send_phase: u64,
     /// A modified client: an input is left out of its datagrams until the seat is this many
@@ -420,10 +434,8 @@ impl Rig {
                 if node.drift_at == Some(frame.tick) {
                     node.sim.state ^= 0xdead_beef;
                     node.sim.hashes.insert(frame.tick, node.sim.state);
-                    if node.drift_sticky {
-                        for s in node.sim.snapshots.values_mut() {
-                            *s ^= 0xdead_beef;
-                        }
+                    if hash_every > 0 && frame.tick.is_multiple_of(hash_every) {
+                        node.sim.snapshots.insert(frame.tick, node.sim.state);
                     }
                 }
                 let hash = node
@@ -448,7 +460,13 @@ impl Rig {
                             .frames_since(from.map_or(0, |t| t + 1))
                             .cloned()
                             .collect();
-                        node.sim.replay(from, frames.iter());
+                        let sticky = node.drift_sticky.then_some(node.drift_at).flatten();
+                        node.sim.replay(from, frames.iter(), hash_every, sticky);
+                        for frame in &frames {
+                            if let Some(hash) = node.sim.hashes.get(&frame.tick).copied() {
+                                node.seat.report_replayed_hash(frame.tick, hash);
+                            }
+                        }
                         let hash = node.sim.hashes.get(&tick).copied().unwrap_or(0);
                         node.seat.revote(tick, hash);
                     }
@@ -486,12 +504,17 @@ impl Rig {
                 _ => self.host_sim.as_ref().and_then(|s| s.hashes.get(&tick).copied()),
             };
             if let (Some(state), Some(node)) = (state, self.seats.get_mut(&target)) {
+                node.drift_at = None;
                 node.sim.snapshots.insert(tick, state);
                 let frames: Vec<_> = node.seat.frames_since(tick + 1).cloned().collect();
-                node.sim.replay(Some(tick), frames.iter());
+                node.sim.replay(Some(tick), frames.iter(), hash_every, None);
                 node.sim.hashes.insert(tick, state);
+                for frame in &frames {
+                    if let Some(hash) = node.sim.hashes.get(&frame.tick).copied() {
+                        node.seat.report_replayed_hash(frame.tick, hash);
+                    }
+                }
                 node.seat.resynced(tick, state);
-                node.drift_at = None;
             }
         }
         // Host: receive, build, step its own simulation, send.
@@ -521,10 +544,8 @@ impl Rig {
                 if self.host_drift_at == Some(frame.tick) {
                     sim.state ^= 0xdead_beef;
                     sim.hashes.insert(frame.tick, sim.state);
-                    if self.host_drift_sticky {
-                        for s in sim.snapshots.values_mut() {
-                            *s ^= 0xdead_beef;
-                        }
+                    if hash_every > 0 && frame.tick.is_multiple_of(hash_every) {
+                        sim.snapshots.insert(frame.tick, sim.state);
                     }
                 }
                 let hash = sim.hashes.get(&frame.tick).copied().unwrap_or(sim.state);
@@ -551,7 +572,13 @@ impl Rig {
                             .frames_since(from.map_or(0, |t| t + 1))
                             .cloned()
                             .collect();
-                        sim.replay(*from, frames.iter());
+                        let sticky = self.host_drift_sticky.then_some(self.host_drift_at).flatten();
+                        sim.replay(*from, frames.iter(), hash_every, sticky);
+                        for frame in &frames {
+                            if let Some(hash) = sim.hashes.get(&frame.tick).copied() {
+                                self.host.report_replayed_hash(frame.tick, hash);
+                            }
+                        }
                         let hash = sim.hashes.get(tick).copied().unwrap_or(0);
                         self.host.revote(*tick, hash);
                     }
@@ -562,12 +589,17 @@ impl Rig {
                         Voter::Observer => None,
                     };
                     if let (Some(state), Some(sim)) = (state, &mut self.host_sim) {
+                        self.host_drift_at = None;
                         sim.snapshots.insert(*tick, state);
                         let frames: Vec<_> = self.host.frames_since(tick + 1).cloned().collect();
-                        sim.replay(Some(*tick), frames.iter());
+                        sim.replay(Some(*tick), frames.iter(), hash_every, None);
                         sim.hashes.insert(*tick, state);
+                        for frame in &frames {
+                            if let Some(hash) = sim.hashes.get(&frame.tick).copied() {
+                                self.host.report_replayed_hash(frame.tick, hash);
+                            }
+                        }
                         self.host.revote(*tick, state);
-                        self.host_drift_at = None;
                     }
                 }
                 _ => {}
@@ -1920,6 +1952,154 @@ fn a_dedicated_observer_is_one_vote_and_a_relay_tallies_only_the_seats() {
         Some(Voter::Seat(SeatId(2))),
         "the lowest majority seat"
     );
+}
+
+fn located_for(rig: &Rig, voter: Voter) -> Vec<(u64, Voter, u64)> {
+    rig.host_events
+        .iter()
+        .filter_map(|e| match e {
+            HostEvent::DesyncLocated {
+                tick,
+                voter: v,
+                first_diverged_tick,
+            } if *v == voter => Some((*tick, *v, *first_diverged_tick)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_healed_plain_hash_host_does_not_move_the_next_seats_first_diverged_tick() {
+    let mut rig = Rig::new(
+        config(),
+        HostRole::Listen(SeatId(0)),
+        &[1, 2, 3],
+        LinkSpec::latency(10),
+    );
+    rig.host_drift_at = Some(100);
+    let seat2 = rig.seats.get_mut(&SeatId(2)).expect("seat 2");
+    seat2.drift_at = Some(125);
+    seat2.drift_sticky = true;
+    rig.run_ms(8_000);
+    assert!(
+        rig.desyncs().iter().any(|v| {
+            v.tick == 120 && v.kind == VerdictKind::SelfHealed && v.self_healed == [Voter::Seat(SeatId(0))]
+        }),
+        "host self-healed at 120: {:?}",
+        rig.desyncs()
+    );
+    let later = rig
+        .desyncs()
+        .into_iter()
+        .find(|v| v.tick > 125 && v.kind == VerdictKind::Diverged)
+        .cloned()
+        .unwrap_or_else(|| panic!("seat 2 diverged: {:?}", rig.desyncs()));
+    assert_eq!(later.diverged, [Voter::Seat(SeatId(2))], "{later:?}");
+    assert_eq!(later.source, Some(Voter::Seat(SeatId(0))), "{later:?}");
+    assert!(later.last_agreed.is_some_and(|t| t >= 120), "{later:?}");
+    assert_eq!(
+        located_for(&rig, Voter::Seat(SeatId(2))),
+        [(later.tick, Voter::Seat(SeatId(2)), 125)],
+        "probe names seat 2's drift tick, not a stale live tick from before host self-check"
+    );
+    rig.assert_in_step();
+}
+
+#[test]
+fn a_resynced_plain_hash_host_does_not_move_the_next_seats_first_diverged_tick() {
+    let mut rig = Rig::new(
+        config(),
+        HostRole::Listen(SeatId(0)),
+        &[1, 2, 3],
+        LinkSpec::latency(10),
+    );
+    rig.host_drift_at = Some(100);
+    rig.host_drift_sticky = true;
+    let seat2 = rig.seats.get_mut(&SeatId(2)).expect("seat 2");
+    seat2.drift_at = Some(125);
+    seat2.drift_sticky = true;
+    rig.run_ms(8_000);
+    assert_eq!(
+        located_for(&rig, Voter::Seat(SeatId(0))),
+        [(120, Voter::Seat(SeatId(0)), 100)],
+        "host's own verdict names its drift tick"
+    );
+    let later = rig
+        .desyncs()
+        .into_iter()
+        .find(|v| v.tick > 125 && v.kind == VerdictKind::Diverged)
+        .cloned()
+        .unwrap_or_else(|| panic!("seat 2 diverged: {:?}", rig.desyncs()));
+    assert_eq!(later.diverged, [Voter::Seat(SeatId(2))], "{later:?}");
+    assert_eq!(later.source, Some(Voter::Seat(SeatId(0))), "{later:?}");
+    assert_eq!(
+        located_for(&rig, Voter::Seat(SeatId(2))),
+        [(later.tick, Voter::Seat(SeatId(2)), 125)],
+        "probe names seat 2's drift tick, not a stale live tick from before host resync"
+    );
+    rig.assert_in_step();
+}
+
+#[test]
+fn a_healed_plain_hash_seat_does_not_move_the_next_seats_first_diverged_tick() {
+    let mut rig = Rig::new(config(), HostRole::Relay, &[1, 2, 3], LinkSpec::latency(10));
+    rig.seats.get_mut(&SeatId(1)).expect("seat 1").drift_at = Some(100);
+    let seat2 = rig.seats.get_mut(&SeatId(2)).expect("seat 2");
+    seat2.drift_at = Some(125);
+    seat2.drift_sticky = true;
+    rig.run_ms(8_000);
+    assert!(
+        rig.desyncs().iter().any(|v| {
+            v.tick == 120 && v.kind == VerdictKind::SelfHealed && v.self_healed == [Voter::Seat(SeatId(1))]
+        }),
+        "seat 1 self-healed at 120: {:?}",
+        rig.desyncs()
+    );
+    let later = rig
+        .desyncs()
+        .into_iter()
+        .find(|v| v.tick > 125 && v.kind == VerdictKind::Diverged)
+        .cloned()
+        .unwrap_or_else(|| panic!("seat 2 diverged: {:?}", rig.desyncs()));
+    assert_eq!(later.diverged, [Voter::Seat(SeatId(2))], "{later:?}");
+    assert_eq!(later.source, Some(Voter::Seat(SeatId(1))), "{later:?}");
+    assert_eq!(
+        located_for(&rig, Voter::Seat(SeatId(2))),
+        [(later.tick, Voter::Seat(SeatId(2)), 125)],
+        "probe names seat 2's drift tick, not a stale live tick from before seat 1 self-check"
+    );
+    rig.assert_in_step();
+}
+
+#[test]
+fn a_resynced_plain_hash_seat_does_not_move_the_next_seats_first_diverged_tick() {
+    let mut rig = Rig::new(config(), HostRole::Relay, &[1, 2, 3], LinkSpec::latency(10));
+    let seat1 = rig.seats.get_mut(&SeatId(1)).expect("seat 1");
+    seat1.drift_at = Some(100);
+    seat1.drift_sticky = true;
+    let seat2 = rig.seats.get_mut(&SeatId(2)).expect("seat 2");
+    seat2.drift_at = Some(125);
+    seat2.drift_sticky = true;
+    rig.run_ms(8_000);
+    assert_eq!(
+        located_for(&rig, Voter::Seat(SeatId(1))),
+        [(120, Voter::Seat(SeatId(1)), 100)],
+        "seat 1's own verdict names its drift tick"
+    );
+    let later = rig
+        .desyncs()
+        .into_iter()
+        .find(|v| v.tick > 125 && v.kind == VerdictKind::Diverged)
+        .cloned()
+        .unwrap_or_else(|| panic!("seat 2 diverged: {:?}", rig.desyncs()));
+    assert_eq!(later.diverged, [Voter::Seat(SeatId(2))], "{later:?}");
+    assert_eq!(later.source, Some(Voter::Seat(SeatId(1))), "{later:?}");
+    assert_eq!(
+        located_for(&rig, Voter::Seat(SeatId(2))),
+        [(later.tick, Voter::Seat(SeatId(2)), 125)],
+        "probe names seat 2's drift tick, not a stale live tick from before seat 1 resync"
+    );
+    rig.assert_in_step();
 }
 
 #[test]

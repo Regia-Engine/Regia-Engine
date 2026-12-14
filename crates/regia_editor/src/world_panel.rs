@@ -5,10 +5,16 @@
 //! (`editor.world_open`, `editor.world_load`, `editor.world_unload`, `editor.cancel_job`).
 //!
 //! The map draws the manifest's cells inside the world bounds (+X right, +Z down), shaded by each
-//! cell's recorded content height (light = high), loaded cells filled with the accent, cells the
-//! runtime would refuse outlined in the error color with a cross, selected cells outlined in the
-//! strong text color, and the editor camera as a dot with its view cone. Click a cell to select it
-//! (Ctrl or Shift adds), drag a box to select every cell it touches.
+//! cell's content height (light = high), loaded cells filled with the accent, cells the runtime
+//! would refuse outlined in the error color with a cross, selected cells outlined in the strong
+//! text color, and the editor camera as a dot with its view cone. Click a cell to select it (Ctrl
+//! or Shift adds), drag a box to select every cell it touches.
+//!
+//! The heights and members are the last cook's until Check cells runs
+//! ([`world_edit::start_check_membership`]): it partitions the level on a cancellable worker job
+//! (`world_check:<n>`) with progress, then the map shades by the content height the next cook
+//! would record, draws the cells that would change in the warning color, and the status line
+//! names them. A load or unload clears the check.
 //!
 //! Keyboard: the cell list beside the map has one focusable row per cell (`canvas_keys`): Up and
 //! Down move between rows, Enter or Space selects or deselects the row's cell; every button is a
@@ -21,8 +27,9 @@ use egui::{Color32, Pos2, Rect, Sense, Stroke, Vec2};
 use regia_scene::stream_grid::CellCoord;
 
 use crate::agent_parity::{
-    self, WORLD_LOAD_AROUND, WORLD_LOAD_CANCEL, WORLD_LOAD_SELECTED, WORLD_OPEN, WORLD_SELECT_NONE,
-    WORLD_UNLOAD_DISCARD, WORLD_UNLOAD_KEEP, WORLD_UNLOAD_SAVE, WORLD_UNLOAD_SELECTED,
+    self, WORLD_CHECK_CANCEL, WORLD_CHECK_CELLS, WORLD_LOAD_AROUND, WORLD_LOAD_CANCEL, WORLD_LOAD_SELECTED,
+    WORLD_OPEN, WORLD_SELECT_NONE, WORLD_UNLOAD_DISCARD, WORLD_UNLOAD_KEEP, WORLD_UNLOAD_SAVE,
+    WORLD_UNLOAD_SELECTED,
 };
 use crate::canvas_keys::{self, ListKeys, RowKey};
 use crate::engine::ecs::prelude::*;
@@ -254,7 +261,7 @@ fn show_error(ui: &mut egui::Ui, tokens: &ThemeTokens, state: &WorldMapUi) {
 }
 
 fn toolbar(ui: &mut egui::Ui, world: &mut World, state: &mut WorldMapUi, tokens: &ThemeTokens) {
-    let (job, last, summary) = {
+    let (job, check_job, last, summary) = {
         let edit = world.resource::<WorldEdit>();
         let summary = edit.world.as_ref().map_or_else(String::new, |open| {
             format!(
@@ -264,11 +271,16 @@ fn toolbar(ui: &mut egui::Ui, world: &mut World, state: &mut WorldMapUi, tokens:
                 open.grid.cell_size()
             )
         });
-        (edit.job_id().map(str::to_string), edit.last.clone(), summary)
+        (
+            edit.job_id().map(str::to_string),
+            edit.check_job_id().map(str::to_string),
+            edit.last.clone(),
+            summary,
+        )
     };
     ui.label(summary);
     let selected: Vec<CellCoord> = state.selected.iter().copied().collect();
-    let idle = job.is_none();
+    let idle = job.is_none() && check_job.is_none();
     ui.horizontal_wrapped(|ui| {
         let can = idle && !selected.is_empty();
         if agent_parity::action_enabled(ui, can, &WORLD_LOAD_SELECTED, None).clicked() {
@@ -286,7 +298,21 @@ fn toolbar(ui: &mut egui::Ui, world: &mut World, state: &mut WorldMapUi, tokens:
         if agent_parity::action_enabled(ui, !selected.is_empty(), &WORLD_SELECT_NONE, None).clicked() {
             state.selected.clear();
         }
+        // Once per egui frame: starts a background worker job that reads the level's entity files.
+        if agent_parity::action_enabled(ui, idle, &WORLD_CHECK_CELLS, None)
+            .on_hover_text(tr!(
+                "ed-world-panel-check-cells-hint",
+                "Partition the level as the next cook would, with the edits in the edit world"
+            ))
+            .clicked()
+            && canvas_keys::first_in_this_frame(ui, egui::Id::new("world-map-check"))
+        {
+            state.error = world_edit::start_check_membership(world)
+                .err()
+                .map(|e| e.to_string());
+        }
     });
+    live_status(ui, world, tokens);
     ui.horizontal(|ui| {
         let label = ui.label(tr!("ed-world-panel-radius", "Radius"));
         ui.add(
@@ -312,9 +338,58 @@ fn toolbar(ui: &mut egui::Ui, world: &mut World, state: &mut WorldMapUi, tokens:
                 world.resource::<WorldEdit>().cancel_load();
             }
         });
+    } else if let Some(id) = check_job {
+        ui.horizontal(|ui| {
+            crate::brand_motion::working(ui, ("world_check", &id), None);
+            ui.label(tr!(
+                "ed-world-panel-checking",
+                "Checking cells ({ $id })",
+                id = id
+            ));
+            if agent_parity::action_button(ui, &WORLD_CHECK_CANCEL).clicked() {
+                world.resource::<WorldEdit>().cancel_check();
+            }
+        });
     } else if let Some(last) = last {
         ui.label(egui::RichText::new(last).color(tokens.muted));
     }
+}
+
+/// The cells the last check found changed, by label, or `None` before a check.
+fn stale_cells(edit: &WorldEdit) -> Option<BTreeSet<CellCoord>> {
+    let open = edit.world.as_ref()?;
+    edit.live().map(|live| live.stale(open).into_iter().collect())
+}
+
+/// The line under the toolbar after Check cells: which cells the next cook would change.
+fn live_status(ui: &mut egui::Ui, world: &World, tokens: &ThemeTokens) {
+    let Some(edit) = world.get_resource::<WorldEdit>() else {
+        return;
+    };
+    let (Some(stale), Some(live)) = (stale_cells(edit), edit.live()) else {
+        return;
+    };
+    if stale.is_empty() {
+        ui.label(
+            egui::RichText::new(tr!(
+                "ed-world-panel-cells-match-the-last-cook",
+                "The cells match the last cook."
+            ))
+            .color(tokens.muted),
+        );
+        return;
+    }
+    let names: Vec<String> = stale.iter().map(CellCoord::label).collect();
+    ui.label(
+        egui::RichText::new(tr!(
+            "ed-world-panel-cells-differ-from-the-last-cook",
+            "{ $count } cells differ from the last cook ({ $cells }); { $moved } entities moved or were placed. Cook the project to apply.",
+            count = stale.len(),
+            cells = names.join(", "),
+            moved = live.moved.len()
+        ))
+        .color(tokens.warn),
+    );
 }
 
 fn load_around(world: &mut World, radius: f64) -> Result<String, String> {
@@ -422,9 +497,21 @@ fn cell_list(ui: &mut egui::Ui, world: &mut World, state: &mut WorldMapUi) {
             return;
         };
         let cells: Vec<CellCoord> = open.cells.keys().copied().collect();
+        let stale = stale_cells(edit).unwrap_or_default();
         let names: Vec<String> = cells
             .iter()
-            .map(|c| cell_row_name(open, *c, state.selected.contains(c)))
+            .map(|c| {
+                let name = cell_row_name(open, *c, state.selected.contains(c));
+                if stale.contains(c) {
+                    tr!(
+                        "ed-world-panel-cell-changed-since-cook",
+                        "{ $name }, changed since the last cook",
+                        name = name
+                    )
+                } else {
+                    name
+                }
+            })
             .collect();
         (cells, names)
     };
@@ -462,26 +549,38 @@ fn map(ui: &mut egui::Ui, world: &mut World, state: &mut WorldMapUi, tokens: &Th
     let frame = MapFrame::new(rect, open.bounds);
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 0.0, tokens.panel);
+    // After Check cells: the heights the next cook would record, and its changed cells.
+    let live = edit.live();
+    let stale = stale_cells(edit).unwrap_or_default();
+    let height_of = |coord: &CellCoord, recorded: f64| {
+        live.map_or(Some(recorded), |live| live.cells.get(coord).map(|c| c.max_y))
+    };
     let (lo, hi) = open
         .cells
-        .values()
-        .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), c| {
-            (lo.min(c.max_y), hi.max(c.max_y))
+        .iter()
+        .filter_map(|(coord, c)| height_of(coord, c.max_y))
+        .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), y| {
+            (lo.min(y), hi.max(y))
         });
     let span = (hi - lo).max(f64::EPSILON);
     for (coord, cell) in &open.cells {
-        let height = if hi > lo {
-            ((cell.max_y - lo) / span) as f32
-        } else {
-            0.5
+        let height = match height_of(coord, cell.max_y) {
+            Some(y) if hi > lo => ((y - lo) / span) as f32,
+            Some(_) => 0.5,
+            // Empty after the edits: drawn as the lowest.
+            None => 0.0,
         };
-        let look = cell_look(
+        let selected = state.selected.contains(coord);
+        let mut look = cell_look(
             tokens,
             &cell.status,
             open.loaded.contains_key(coord),
-            state.selected.contains(coord),
+            selected,
             height,
         );
+        if stale.contains(coord) && !selected && !look.cross {
+            look.stroke = Stroke::new(2.0, tokens.warn);
+        }
         let r = frame.cell_rect(*coord).shrink(0.5);
         painter.rect_filled(r, 0.0, look.fill);
         painter.rect_stroke(r, 0.0, look.stroke, egui::StrokeKind::Inside);
@@ -705,6 +804,36 @@ mod tests {
         let rel = regia_scene::level_dir::entity_rel_path(crate::world_edit::tests::guid_of(cell));
         let text = std::fs::read_to_string(fx.dir.join(rel)).expect("file");
         assert!(!text.contains("-3.0"), "discard wrote nothing: {text}");
+        let _ = std::fs::remove_dir_all(&fx.root);
+    }
+
+    /// Check cells from the panel starts a background worker job and applies its result on tick.
+    #[test]
+    fn check_cells_button_runs_on_a_worker_job() {
+        let fx = fixture("world-panel-check-worker");
+        let mut app = editor_app();
+        let world = app.world_mut();
+        world_edit::open_path(world, &fx.dir, Some(&fx.cache)).expect("open");
+        let ctx = egui::Context::default();
+        let mut draw = |ui: &mut egui::Ui| world_map_panel(ui, world);
+        tab_to(&ctx, SIZE, "Check cells", true, 60, &mut draw);
+        frame(
+            &ctx,
+            SIZE,
+            vec![key(egui::Key::Enter, egui::Modifiers::NONE)],
+            &mut draw,
+        );
+        drop(draw);
+        assert!(
+            world.resource::<WorldEdit>().check_job_id().is_some(),
+            "Check cells starts a background worker job"
+        );
+        world_edit::wait_check(world);
+        let mut draw = |ui: &mut egui::Ui| world_map_panel(ui, world);
+        frame(&ctx, SIZE, vec![], &mut draw);
+        drop(draw);
+        assert!(world.resource::<WorldEdit>().check_job_id().is_none());
+        assert!(world.resource::<WorldEdit>().live().is_some());
         let _ = std::fs::remove_dir_all(&fx.root);
     }
 }

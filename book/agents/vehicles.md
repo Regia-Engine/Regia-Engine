@@ -646,3 +646,18 @@ something to change mid-match.
 | `vehicle_tuning_bad_asset` | `run` with a trailer, aircraft or bike (run takes vehicle or hoverhull). Apply takes vehicle, trailer, aircraft, bike or hoverhull. |
 | `vehicle_tuning_no_target` | No `DetHoverHull` matches (several and none steps this file: pass `entity`). |
 | `not_finite`, `negative`, `zero_rate`, `out_of_range`, `inverted_range`, `bad_flight`, `bad_name` | The hull refused the value (`data.field` names it). |
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+editor.vehicle_tuning_apply {"entity": 4294967301}
+editor.vehicle_tuning_open {"path": "<path>"}
+editor.vehicle_tuning_redo
+editor.vehicle_tuning_save
+editor.vehicle_tuning_state
+editor.vehicle_tuning_undo
+physics.hovercraft {"entity": 4294967310}
+```

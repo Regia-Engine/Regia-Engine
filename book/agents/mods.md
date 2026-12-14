@@ -97,3 +97,12 @@ Refusals carry the code in `data.code`.
 A Lua mod mounted at `mods://` builds its file set from its own files with `ModFiles::from_mods_vfs(vfs, id,
 max_bytes)`: `luamod.ron` and the `.lua` files, under the mod size cap, read through the confined mount. It works the
 same on Android, where there is no mod directory to read.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+mods.unmount {"id": "example.units"}
+```

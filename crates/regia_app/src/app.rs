@@ -242,7 +242,7 @@ impl App {
     pub fn run_schedule(&mut self, schedule: impl ScheduleLabel) {
         self.flush_pending_state_systems();
         let label = schedule.intern();
-        let started = std::time::Instant::now();
+        let started = regia_core::clock::Instant::now();
         if let Err(error) = self.world.try_run_schedule(label) {
             tracing::warn!(target: "regia_app", "cannot run schedule {label:?}: {error}");
         }
@@ -509,7 +509,7 @@ impl App {
         self.latch_exit();
         self.flush_pending_state_systems();
         regia_core::profiling::mark_main_thread();
-        let start = std::time::Instant::now();
+        let start = regia_core::clock::Instant::now();
         let mut phases = crate::FramePhases {
             runner: self.world.get_resource::<crate::RunnerState>().copied(),
             ..Default::default()
@@ -519,7 +519,7 @@ impl App {
         crate::executor::apply_schedule_executor(&mut self.world);
         let mut lap = start;
         let mut mark = |phases: &mut crate::FramePhases, phase: Phase| {
-            let now = std::time::Instant::now();
+            let now = regia_core::clock::Instant::now();
             phases.ms[phase as usize] += ms(now.saturating_duration_since(lap));
             lap = now;
         };
@@ -552,7 +552,7 @@ impl App {
         // steps re-anchor to the frame's simulation start minus the banked sub-step phase, so a
         // forward jump no longer leaves the fixed clock lagging by the jump for the rest of the
         // session, and a rewind never starts past the frame's clock.
-        let (steps, step, fixed_start) = {
+        let (steps, fixed_start) = {
             let mut fixed = self.world.get_resource_or_insert_with(FixedTime::default);
             let frame_start = frame_elapsed.saturating_sub(delta);
             let start = if frame_start == fixed.last_frame_clock() {
@@ -561,28 +561,36 @@ impl App {
                 frame_start.saturating_sub(fixed.banked())
             };
             let steps = fixed.accumulate(delta);
-            let step = fixed.step();
             fixed.set_last_frame_clock(frame_elapsed);
-            (steps, step, start)
+            (steps, start)
         };
+        // Steps may differ in length (`StepPolicy::EvenSplit`): each one's length is the one
+        // `accumulate` scheduled (a `FixedUpdate` system editing `hz` or the policy mid-frame
+        // changes the next frame), and the clock advances by their running sum.
+        let mut step_end = fixed_start;
         for i in 0..steps {
+            let step = match self.world.get_resource_mut::<FixedTime>() {
+                Some(mut fixed) => {
+                    fixed.set_current_step(Some(i));
+                    match fixed.step_lengths().get(i as usize) {
+                        Some(step) => *step,
+                        None => break,
+                    }
+                }
+                None => break,
+            };
+            step_end = step_end.saturating_add(step);
             if let Some(mut time) = self.world.get_resource_mut::<Time>() {
                 // Never past the frame's simulation clock (`set_clocks` can rewind it under the bank).
-                let at = fixed_start
-                    .saturating_add(step.saturating_mul(i + 1))
-                    .min(frame_elapsed);
-                time.set_fixed_view(step, at);
+                time.set_fixed_view(step, step_end.min(frame_elapsed));
             }
             self.world.run_schedule(FixedUpdate);
         }
-        if steps > 0
-            && let Some(mut fixed) = self.world.get_resource_mut::<FixedTime>()
-        {
-            fixed.set_last_step_end(
-                fixed_start
-                    .saturating_add(step.saturating_mul(steps))
-                    .min(frame_elapsed),
-            );
+        if let Some(mut fixed) = self.world.get_resource_mut::<FixedTime>() {
+            fixed.set_current_step(None);
+            if steps > 0 {
+                fixed.set_last_step_end(step_end.min(frame_elapsed));
+            }
         }
         if steps > 0
             && let Some(view) = view

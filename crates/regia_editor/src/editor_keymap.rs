@@ -333,11 +333,19 @@ pub fn scopes_clash(a: ShortcutScope, b: ShortcutScope) -> bool {
 }
 
 /// Every user chord that shadows another command's built-in shortcut, a global user binding (for a
-/// scoped one) or a fixed editor key. The user binding wins while it exists (a scoped one while its
-/// panel has focus); the list tells the user what they lose. Bindings in two different non-global
-/// scopes never conflict.
+/// scoped one), a fixed editor key, or a standard OS application shortcut (macOS Cmd+Q/W/,/H/M).
+/// The user binding wins while it exists (a scoped one while its panel has focus), except for
+/// macOS app shortcuts which take precedence; the list tells the user what clashes. Bindings in
+/// two different non-global scopes never conflict.
 #[must_use]
 pub fn conflicts(keymap: &CommandKeymap) -> Vec<KeyConflict> {
+    conflicts_for_os(keymap, crate::os_input::KeyOs::host())
+}
+
+/// [`conflicts`] evaluated for `os` so macOS app-chord conflict warnings are tested on every host
+/// (ADR-13682).
+#[must_use]
+pub fn conflicts_for_os(keymap: &CommandKeymap, os: crate::os_input::KeyOs) -> Vec<KeyConflict> {
     let mut out = Vec::new();
     for (&id, chord) in &keymap.bindings {
         let scope = keymap.scope_of(id);
@@ -380,6 +388,14 @@ pub fn conflicts(keymap: &CommandKeymap) -> Vec<KeyConflict> {
                     scope,
                 });
             }
+        }
+        if let Some(action) = crate::os_input::app_action_for(*chord, os) {
+            out.push(KeyConflict {
+                keys: chord.label(),
+                command: id,
+                shadows: action.mac_conflict_label().to_owned(),
+                scope,
+            });
         }
     }
     out
@@ -733,12 +749,13 @@ pub fn is_safety_key(chord: KeyChord) -> bool {
 }
 
 /// The scope of a command's built-in shortcut: the viewport's keys (camera, gizmo, framing,
-/// placement, collider handles) and the outliner's keys act only in their panel; the Logic
+/// placement, collider handles, the 2D mode's layer keys) and the outliner's keys act only in their panel; the Logic
 /// Graph's F9 (`logic.*`) acts only in a graph panel.
 #[must_use]
 pub fn builtin_scope(id: &str) -> ShortcutScope {
     if id.starts_with("camera.")
         || id.starts_with("gizmo.")
+        || id.starts_with("mode2d.")
         || matches!(
             id,
             "view.frame_selection" | "selection.drop_to_floor" | "collider.toggle_handles"
@@ -844,6 +861,178 @@ pub struct ChordCapture {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Shortcuts by key position (ADR-13317)
+
+/// The preference that records and matches shortcuts by key position instead of by the letter the
+/// keyboard layout prints on the key (`false` by default).
+///
+/// With it on, a key press stands for the key at the same position on a US layout (egui's
+/// `physical_key`, filled by the windowing backend from the scan code), so a binding recorded on
+/// one layout fires on the same keys on another; the stored chord names that US-position key, so
+/// the keymap file keeps its shape. The primary modifier needs no setting: [`KeyChord::command`]
+/// is egui's `Modifiers::command`, Ctrl on Linux and Windows and Cmd on macOS, and the file spells
+/// it `Ctrl` on every OS.
+pub const PHYSICAL_KEYS_PREF: &str = "keymap.physical_keys";
+
+/// Whether the editor matches shortcuts by key position ([`PHYSICAL_KEYS_PREF`]).
+#[must_use]
+pub fn physical_keys(world: &World) -> bool {
+    world
+        .get_resource::<crate::editor_prefs::EditorPreferences>()
+        .is_some_and(|prefs| prefs.bool(PHYSICAL_KEYS_PREF))
+}
+
+/// The key a press stands for: the key at its position when `physical` and the backend reported
+/// one, else the key the layout produced.
+#[must_use]
+pub fn press_key(key: egui::Key, physical_key: Option<egui::Key>, physical: bool) -> egui::Key {
+    if physical {
+        physical_key.unwrap_or(key)
+    } else {
+        key
+    }
+}
+
+/// The chord a key press records in the shortcut editor ([`press_key`] with its modifiers).
+#[must_use]
+pub fn recorded_chord(
+    key: egui::Key,
+    physical_key: Option<egui::Key>,
+    modifiers: egui::Modifiers,
+    physical: bool,
+) -> KeyChord {
+    crate::command_palette::chord_of(press_key(key, physical_key, physical), modifiers)
+}
+
+/// Whether a key press fires `chord`: the same key ([`press_key`]), the primary modifier exactly as
+/// the chord has it, and the chord's Shift and Alt held (an extra Shift or Alt is allowed, as
+/// egui's own shortcut match allows it, so `Ctrl+Plus` fires with the Shift a layout needs).
+#[must_use]
+pub fn press_fires(
+    chord: KeyChord,
+    key: egui::Key,
+    physical_key: Option<egui::Key>,
+    modifiers: egui::Modifiers,
+    physical: bool,
+) -> bool {
+    press_key(key, physical_key, physical) == chord.key
+        && modifiers.matches_logically(chord.shortcut().modifiers)
+}
+
+#[derive(Clone, Default)]
+struct PhysicalHeldKeys {
+    frame: Option<u64>,
+    keys: BTreeMap<egui::Key, egui::Key>,
+}
+
+fn held_keys_id(ctx: &egui::Context) -> egui::Id {
+    egui::Id::new(("regia_editor::physical_held_keys", ctx.viewport_id()))
+}
+
+/// Records physical positions before shortcut handlers consume the frame's key events.
+pub(crate) fn observe_physical_keys(ctx: &egui::Context) {
+    let _span = tracing::trace_span!("editor.physical_keys").entered();
+    let id = held_keys_id(ctx);
+    let frame = ctx.cumulative_frame_nr();
+    let mut held = ctx
+        .data(|data| data.get_temp::<PhysicalHeldKeys>(id))
+        .unwrap_or_default();
+    if held.frame == Some(frame) {
+        return;
+    }
+    ctx.input(|input| {
+        if !input.focused {
+            held.keys.clear();
+            return;
+        }
+        for event in &input.events {
+            if let egui::Event::Key {
+                key,
+                physical_key,
+                pressed,
+                ..
+            } = event
+            {
+                if *pressed {
+                    held.keys.insert(physical_key.unwrap_or(*key), *key);
+                } else if let Some(position) = physical_key {
+                    held.keys.remove(position);
+                } else {
+                    held.keys.retain(|_, logical| *logical != *key);
+                }
+            }
+        }
+        held.keys.retain(|_, logical| input.key_down(*logical));
+    });
+    held.frame = Some(frame);
+    ctx.data_mut(|data| data.insert_temp(id, held));
+}
+
+/// Whether a command chord is held, by physical position when `physical` is enabled.
+///
+/// Positions persist across frames without repeat events, clear on release or focus loss, and
+/// are isolated per egui viewport. A backend without physical positions uses logical keys.
+/// Modifiers follow [`crate::command_palette::chord_held`], including extra Shift while flying.
+#[must_use]
+pub fn chord_held(ctx: &egui::Context, chord: KeyChord, physical: bool) -> bool {
+    if !physical {
+        return ctx.input(|input| crate::command_palette::chord_held(input, chord));
+    }
+    observe_physical_keys(ctx);
+    let id = held_keys_id(ctx);
+    let logical = ctx
+        .data(|data| data.get_temp::<PhysicalHeldKeys>(id))
+        .and_then(|held| held.keys.get(&chord.key).copied());
+    logical.is_some_and(|key| {
+        ctx.input(|input| crate::command_palette::chord_held(input, KeyChord { key, ..chord }))
+    })
+}
+
+/// Takes the first key press of the frame for the shortcut editor: `(key, physical_key,
+/// modifiers)`. The text events after the press are dropped too, so the press's character never
+/// lands in a focused text field.
+pub fn take_key_press(
+    input: &mut egui::InputState,
+) -> Option<(egui::Key, Option<egui::Key>, egui::Modifiers)> {
+    let mut found = None;
+    input.events.retain(|e| match e {
+        egui::Event::Key {
+            key,
+            physical_key,
+            pressed: true,
+            modifiers,
+            ..
+        } if found.is_none() => {
+            found = Some((*key, *physical_key, *modifiers));
+            false
+        }
+        // The chord's character must not land in a text field.
+        egui::Event::Text(_) => found.is_none(),
+        _ => true,
+    });
+    found
+}
+
+/// Consumes every key press of the frame that fires `chord` ([`press_fires`]) and returns whether
+/// one did. With `physical` off this is egui's own `consume_shortcut`.
+pub fn consume_chord(input: &mut egui::InputState, chord: KeyChord, physical: bool) -> bool {
+    if !physical {
+        return input.consume_shortcut(&chord.shortcut());
+    }
+    let mut hit = false;
+    input.events.retain(|e| {
+        let fires = matches!(
+            e,
+            egui::Event::Key { key, physical_key, pressed: true, modifiers, .. }
+                if press_fires(chord, *key, *physical_key, *modifiers, true)
+        );
+        hit |= fires;
+        !fires
+    });
+    hit
+}
+
+// ---------------------------------------------------------------------------------------------
 // Lookup and the keyboard map
 
 /// One command a chord runs.
@@ -873,9 +1062,15 @@ pub struct ChordLookup {
 }
 
 /// Every command `chord` runs in any scope (user bindings, and built-in shortcuts the user did not
-/// move), plus the fixed and safety keys on it.
+/// move), plus the fixed, safety and OS application keys on it.
 #[must_use]
 pub fn lookup(keymap: &CommandKeymap, chord: KeyChord) -> ChordLookup {
+    lookup_for_os(keymap, chord, crate::os_input::KeyOs::host())
+}
+
+/// [`lookup`] evaluated for `os` (ADR-13682).
+#[must_use]
+pub fn lookup_for_os(keymap: &CommandKeymap, chord: KeyChord, os: crate::os_input::KeyOs) -> ChordLookup {
     let mut out = ChordLookup {
         keys: chord.label(),
         ..Default::default()
@@ -901,6 +1096,12 @@ pub fn lookup(keymap: &CommandKeymap, chord: KeyChord) -> ChordLookup {
     for (keys, what) in FIXED_EDITOR_KEYS.iter().chain(SAFETY_KEYS) {
         if KeyChord::parse(keys) == Some(chord) && !out.fixed.contains(what) {
             out.fixed.push(what);
+        }
+    }
+    if let Some(action) = crate::os_input::app_action_for(chord, os) {
+        let label = action.mac_conflict_label();
+        if !out.fixed.contains(&label) {
+            out.fixed.push(label);
         }
     }
     let uses = &out.uses;
@@ -1325,6 +1526,114 @@ fn keymap_lookup(
     Ok(lookup_json(&lookup(&keymap, chord)))
 }
 
+/// The modifiers a press of `chord`'s modifier keys reports on `os`: the primary modifier is
+/// Cmd on macOS and Ctrl elsewhere, and egui sets `command` for either.
+#[must_use]
+pub fn press_modifiers(chord: KeyChord, os: crate::os_input::KeyOs) -> egui::Modifiers {
+    let mac = os == crate::os_input::KeyOs::Mac;
+    egui::Modifiers {
+        alt: chord.alt,
+        ctrl: chord.command && !mac,
+        shift: chord.shift,
+        mac_cmd: chord.command && mac,
+        command: chord.command,
+    }
+}
+
+/// Every command a key press fires in any scope ([`press_fires`] against each command's
+/// effective chord: the user binding, else the built-in shortcut).
+#[must_use]
+pub fn press_uses(
+    keymap: &CommandKeymap,
+    key: egui::Key,
+    physical_key: Option<egui::Key>,
+    modifiers: egui::Modifiers,
+    physical: bool,
+) -> Vec<ChordUse> {
+    COMMANDS
+        .iter()
+        .filter_map(|def| {
+            let (chord, user) = match keymap.bindings.get(def.id) {
+                Some(c) => (*c, true),
+                None => (KeyChord::parse(def.shortcut)?, false),
+            };
+            press_fires(chord, key, physical_key, modifiers, physical).then(|| ChordUse {
+                id: def.id,
+                title: def.title,
+                scope: if user {
+                    keymap.scope_of(def.id)
+                } else {
+                    builtin_scope(def.id)
+                },
+                user,
+            })
+        })
+        .collect()
+}
+
+/// `editor.keymap_match { press, position?, physical?, os? }`: what a key press records in the
+/// shortcut editor and which commands it fires.
+fn keymap_match(
+    world: &mut World,
+    params: &serde_json::Value,
+) -> Result<serde_json::Value, regia_agent::protocol::RpcError> {
+    let press = params
+        .get("press")
+        .and_then(serde_json::Value::as_str)
+        .and_then(KeyChord::parse)
+        .ok_or_else(|| {
+            rpc_bad(
+                "bad_binding",
+                "`press` must be a key chord like \"Ctrl+A\" (the key the layout produced)",
+                "modifiers Ctrl (Cmd), Alt, Shift, then one key such as A, F5 or Space",
+            )
+        })?;
+    let position = match params.get("position").filter(|v| !v.is_null()) {
+        None => None,
+        Some(v) => Some(v.as_str().and_then(egui::Key::from_name).ok_or_else(|| {
+            rpc_bad(
+                "bad_key",
+                "`position` must be one key name such as \"Q\"",
+                "the key at the same position on a US layout",
+            )
+        })?),
+    };
+    let os = match params.get("os").filter(|v| !v.is_null()) {
+        None => crate::os_input::KeyOs::host(),
+        Some(v) => v
+            .as_str()
+            .and_then(crate::os_input::KeyOs::from_name)
+            .ok_or_else(|| {
+                rpc_bad(
+                    "bad_os",
+                    "`os` must be \"macos\" or \"other\"",
+                    "omit it for this machine",
+                )
+            })?,
+    };
+    let physical = params
+        .get("physical")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or_else(|| physical_keys(world));
+    let modifiers = press_modifiers(press, os);
+    let keymap = world.get_resource::<CommandKeymap>().cloned().unwrap_or_default();
+    let recorded = recorded_chord(press.key, position, modifiers, physical);
+    let mut fires = press_uses(&keymap, press.key, position, modifiers, physical)
+        .iter()
+        .map(|u| serde_json::json!({ "id": u.id, "scope": u.scope.name(), "user": u.user }))
+        .collect::<Vec<_>>();
+    fires.extend(
+        crate::extension::actions::matching_shortcuts(world, press.key, position, modifiers, physical)
+            .into_iter()
+            .map(|(id, user)| serde_json::json!({ "id": id, "scope": "global", "user": user })),
+    );
+    Ok(serde_json::json!({
+        "physical_keys": physical,
+        "recorded": recorded.label(),
+        "fires": fires,
+    }))
+}
+
 fn presets_json(world: &World) -> serde_json::Value {
     let dir = presets_dir(world.get_resource::<EditorConfigPaths>());
     let active = KeymapStore::active_preset_in(world);
@@ -1464,6 +1773,43 @@ pub fn methods() -> Vec<(regia_agent::schema::MethodSchema, Handler)> {
             },
             keymap_preset_save as Handler,
         ),
+        (
+            MethodSchema {
+                name: "editor.keymap_match",
+                tool: "keymap_match",
+                description: "What a key press records in the shortcut editor and which commands it fires. press is the chord the layout produced; position is the key at the same place on a US layout. With shortcuts matched by key position (the keymap.physical_keys preference, or physical) the position decides, so a binding works on the same keys on any layout. os picks the primary modifier (Cmd on macos, Ctrl on other); the stored chord spells it Ctrl on both. bad_binding, bad_key or bad_os for a bad parameter.",
+                params: &[
+                    ParamSchema {
+                        name: "press",
+                        kind: "string",
+                        required: true,
+                        description: "The pressed chord as the layout reports it, such as \"Ctrl+A\".",
+                    },
+                    ParamSchema {
+                        name: "position",
+                        kind: "string",
+                        required: false,
+                        description: "The key at the same position on a US layout, such as \"Q\" for an AZERTY A. Default: the pressed key.",
+                    },
+                    ParamSchema {
+                        name: "physical",
+                        kind: "boolean",
+                        required: false,
+                        description: "Match by key position. Default: the keymap.physical_keys preference.",
+                    },
+                    ParamSchema {
+                        name: "os",
+                        kind: "string",
+                        required: false,
+                        description: "\"macos\" or \"other\" (also linux, windows): which key the primary modifier is. Default: this machine.",
+                    },
+                ],
+                result: "{ physical_keys, recorded, fires: [{ id, scope, user }] }",
+                mutating: false,
+                permission: Permission::Read,
+            },
+            keymap_match as Handler,
+        ),
     ]
 }
 
@@ -1471,6 +1817,134 @@ pub fn methods() -> Vec<(regia_agent::schema::MethodSchema, Handler)> {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    /// An AZERTY keyboard: the key at the US `Q` position prints `A`.
+    const AZERTY_A: (egui::Key, Option<egui::Key>) = (egui::Key::A, Some(egui::Key::Q));
+    const QWERTY_Q: (egui::Key, Option<egui::Key>) = (egui::Key::Q, Some(egui::Key::Q));
+
+    #[test]
+    fn a_binding_fires_on_the_same_physical_keys_on_another_layout_and_os() {
+        use crate::os_input::KeyOs;
+        let mac = press_modifiers(chord("Ctrl+Q"), KeyOs::Mac);
+        let linux = press_modifiers(chord("Ctrl+Q"), KeyOs::Other);
+        assert!(mac.mac_cmd && !mac.ctrl && mac.command);
+        assert!(linux.ctrl && !linux.mac_cmd && linux.command);
+
+        // Recorded on an AZERTY Mac by key position: the US-position key and the primary modifier,
+        // spelled the same as on Linux.
+        let recorded = recorded_chord(AZERTY_A.0, AZERTY_A.1, mac, true);
+        assert_eq!(recorded, chord("Ctrl+Q"));
+        assert_eq!(recorded.label(), "Ctrl+Q");
+        assert_eq!(recorded_chord(QWERTY_Q.0, QWERTY_Q.1, linux, true), recorded);
+
+        // It fires on the same keys on a QWERTY Linux machine and on the AZERTY Mac.
+        assert!(press_fires(recorded, QWERTY_Q.0, QWERTY_Q.1, linux, true));
+        assert!(press_fires(recorded, AZERTY_A.0, AZERTY_A.1, mac, true));
+        // Matched by the printed letter instead, the AZERTY key is an A, not the binding.
+        assert!(!press_fires(recorded, AZERTY_A.0, AZERTY_A.1, mac, false));
+        assert_eq!(
+            recorded_chord(AZERTY_A.0, AZERTY_A.1, mac, false),
+            chord("Ctrl+A")
+        );
+        // A backend that reports no position falls back to the printed key.
+        assert!(press_fires(chord("Ctrl+A"), egui::Key::A, None, linux, true));
+        // The primary modifier must match: Ctrl+Q does not fire on a bare Q or on Alt+Q.
+        assert!(!press_fires(
+            recorded,
+            QWERTY_Q.0,
+            QWERTY_Q.1,
+            egui::Modifiers::NONE,
+            true
+        ));
+        assert!(!press_fires(
+            recorded,
+            QWERTY_Q.0,
+            QWERTY_Q.1,
+            egui::Modifiers::ALT,
+            true
+        ));
+    }
+
+    #[test]
+    fn physical_matching_consumes_the_press_and_keeps_the_others() {
+        let press = |(key, physical_key): (egui::Key, Option<egui::Key>), modifiers| egui::Event::Key {
+            key,
+            physical_key,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        };
+        let ctrl = egui::Modifiers::COMMAND;
+        let mut input = egui::InputState::default();
+        input.events.extend([
+            press(AZERTY_A, ctrl),
+            egui::Event::Text("a".into()),
+            press((egui::Key::W, Some(egui::Key::Z)), egui::Modifiers::NONE),
+        ]);
+        let mut logical = input.clone();
+        assert!(consume_chord(&mut input, chord("Ctrl+Q"), true));
+        assert_eq!(input.events.len(), 2, "only the firing press is consumed");
+        assert!(!consume_chord(&mut logical, chord("Ctrl+Q"), false));
+        assert_eq!(logical.events.len(), 3);
+
+        // The shortcut editor takes the first press and the text it typed.
+        let mut capture = egui::InputState::default();
+        capture
+            .events
+            .extend([press(AZERTY_A, ctrl), egui::Event::Text("a".into())]);
+        assert_eq!(
+            take_key_press(&mut capture),
+            Some((egui::Key::A, Some(egui::Key::Q), ctrl))
+        );
+        assert!(capture.events.is_empty());
+    }
+
+    #[test]
+    fn keymap_match_reports_the_recorded_chord_and_the_commands() {
+        let mut world = World::new();
+        let mut keymap = CommandKeymap::default();
+        keymap.bind("view.toggle_grid", chord("Ctrl+Shift+Q")).unwrap();
+        world.insert_resource(keymap);
+        let params = serde_json::json!({
+            "press": "Ctrl+Shift+A", "position": "Q", "physical": true, "os": "macos"
+        });
+        let out = keymap_match(&mut world, &params).unwrap();
+        assert_eq!(out["physical_keys"], true);
+        assert_eq!(out["recorded"], "Ctrl+Shift+Q");
+        assert!(
+            out["fires"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|u| u["id"] == "view.toggle_grid"),
+            "{out}"
+        );
+        let logical = keymap_match(
+            &mut world,
+            &serde_json::json!({ "press": "Ctrl+Shift+A", "position": "Q", "physical": false }),
+        )
+        .unwrap();
+        assert_eq!(logical["recorded"], "Ctrl+Shift+A");
+        assert!(
+            !logical["fires"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|u| u["id"] == "view.toggle_grid")
+        );
+        for (params, code) in [
+            (serde_json::json!({ "press": "Ctrl+" }), "bad_binding"),
+            (serde_json::json!({ "press": "A", "position": "Nope" }), "bad_key"),
+            (serde_json::json!({ "press": "A", "os": "beos" }), "bad_os"),
+        ] {
+            let err = keymap_match(&mut world, &params).unwrap_err();
+            assert_eq!(
+                err.data.as_ref().and_then(|d| d["code"].as_str()),
+                Some(code),
+                "{params}"
+            );
+        }
+    }
 
     #[test]
     fn duplicate_chords_keep_the_first_id() {
@@ -1894,6 +2368,33 @@ mod tests {
                 .get_resource::<crate::viewport::ViewportSettings>()
                 .is_some(),
             "X ran its shortcut"
+        );
+    }
+
+    #[test]
+    fn binding_a_mac_app_chord_conflicts_on_mac_only() {
+        let mut k = CommandKeymap::default();
+        k.bind("view.toggle_grid", chord("Ctrl+Q")).unwrap();
+        let mac_conflicts = conflicts_for_os(&k, crate::os_input::KeyOs::Mac);
+        assert!(
+            mac_conflicts
+                .iter()
+                .any(|c| c.command == "view.toggle_grid" && c.shadows.contains("Quit")),
+            "expected macOS Quit conflict, got {mac_conflicts:?}"
+        );
+        let mac_lookup = lookup_for_os(&k, chord("Ctrl+Q"), crate::os_input::KeyOs::Mac);
+        assert!(mac_lookup.conflict);
+        assert!(
+            mac_lookup.fixed.iter().any(|s| s.contains("Quit")),
+            "{:?}",
+            mac_lookup.fixed
+        );
+        let other_conflicts = conflicts_for_os(&k, crate::os_input::KeyOs::Other);
+        assert!(
+            !other_conflicts
+                .iter()
+                .any(|c| c.shadows.contains("macOS app shortcut")),
+            "{other_conflicts:?}"
         );
     }
 }

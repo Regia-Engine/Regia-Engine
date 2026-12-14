@@ -364,6 +364,14 @@ pub struct EditorFolder {
     pub path: String,
 }
 
+/// The editor's creation order of an entity in its level (scene format v16, ADR-12507): a lower
+/// number was made earlier. The editor stamps entities that have none when it saves, numbering
+/// them after the level's highest ordinal in the order they were made, so the Outliner's
+/// creation-order sort is kept across a save and reload. No runtime system reads it.
+#[derive(Component, Reflect, Clone, Copy, Default, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[reflect(Component, Default)]
+pub struct CreationOrdinal(pub u64);
+
 #[cfg(test)]
 mod tests {
     use super::*;

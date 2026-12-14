@@ -58,6 +58,7 @@ fn frame(seats: u16, tick: u64) -> LockstepFrame<u8> {
             Vec::new()
         },
         match_end: false,
+        control: Vec::new(),
     }
 }
 

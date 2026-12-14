@@ -266,6 +266,10 @@ pub struct NetStatus {
     /// § 13.1, ADR-8182). Servers list it per peer in [`PeerRow::quality`].
     #[serde(default)]
     pub quality: Option<crate::quality::PeerQuality>,
+    /// Servers: the spectator slots, their delay and the delay queues (wire 7 N-27, ADR-11576).
+    /// Clients: absent. Absent from the JSON when `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spectators: Option<crate::spectator::SpectatorStatus>,
 }
 
 /// A client's automatic reconnect after a timeout, as `net.status` reports it (ADR-8352).
@@ -844,6 +848,7 @@ mod tests {
             socket: None,
             resume_refusals: BTreeMap::new(),
             quality: None,
+            spectators: None,
         }
     }
 

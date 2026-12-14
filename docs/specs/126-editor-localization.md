@@ -25,9 +25,9 @@ Goals, all in v0.8:
 9. The agent surface `editor.set_language`, `editor.get_language`, `editor.l10n_missing_keys` (§ 12).
 10. A ratchet lint for un-keyed literals in label calls that only moves down (§ 13).
 
-Non-goals in v0.8 (§ 17 has the full list): shipped translations other than English (a project question, § 18),
+Non-goals in v0.8 (§ 17 has the full list): shipped translations other than English and German (`de` ships from v0.9, ADR-13552; other languages stay parked, § 18),
 readable right-to-left sentences (egui 0.36 shapes a run but does not order runs, § 9.3), localized agent responses, localized log lines and file
-formats, localized numeric input in drag values and sliders.
+formats, localized numeric input in drag values and sliders. All remaining items are parked (§ 17).
 
 ## 2. Terms
 
@@ -103,10 +103,10 @@ mix, and switching the editor's language never changes the game's and the revers
 | What | Path | Who writes it |
 |---|---|---|
 | English source catalog | `crates/regia_editor/l10n/en/editor.ftl` | the generator (§ 6), never by hand |
-| A shipped translation | `crates/regia_editor/l10n/<tag>/editor.ftl` | a translator; none ship in v0.8 (§ 18) |
+| A shipped translation | `crates/regia_editor/l10n/<tag>/editor.ftl` | a translator; none shipped in v0.8 (§ 18); `de` ships from v0.9 (ADR-13552), each line under a `# regia-source:` hash of its English text, restamped by `REGIA_L10N_RESTAMP=1` |
 | Test fixtures | `crates/regia_editor/tests/fixtures/l10n/<tag>/editor.ftl` | tests only (`ja` for the CJK test, `fr` for the switch test); never shipped |
 | A user's override | `<user config>/regia/l10n/<tag>/editor.ftl` (`editor_prefs::user_config_dir`) | a translator at work |
-| Ratchet baseline | `crates/regia_editor/l10n/unkeyed-baseline.txt` | the ratchet's update mode (§ 13.4) |
+| Ratchet baseline (removed) | `crates/regia_editor/l10n/unkeyed-baseline.txt` | deleted when the bar reached zero (§ 13.4, ADR-13552) |
 
 Shipped catalogs are compiled into the editor binary with `include_str!` through one table,
 `regia_editor::l10n::SHIPPED_CATALOGS: &[(&str, &str)]` (tag, text); a test (§ 14,
@@ -517,7 +517,8 @@ key (`en-XD`). The existing editor agent tests run in `en`, the default of a tes
 
 ### 13.1 What counts
 
-`crates/regia_editor/tests/l10n_ratchet.rs`, test `unkeyed_literals_do_not_grow`. It scans non-test code under
+`crates/regia_editor/tests/l10n_ratchet.rs`, test `unkeyed_literals_are_zero` (was `unkeyed_literals_do_not_grow`
+while the baseline of § 13.3 existed). It scans non-test code under
 `crates/regia_editor/src` (same tokenizer and test-code rule as § 6.1) for calls whose text argument starts with a
 string literal or with `format!("`:
 
@@ -540,9 +541,9 @@ A literal with no Unicode letter outside `{…}` placeables (§ 3.2 item 5), and
 `// l10n: verbatim` comment on the same line (§ 3.2 item 6). The verbatim comment is counted separately and listed
 in the test's failure output so a reviewer sees them; a contributor adds one only for § 3.2 item 6 tokens.
 
-### 13.3 The baseline
+### 13.3 The baseline (removed)
 
-`crates/regia_editor/l10n/unkeyed-baseline.txt`: one line per top-level module with un-keyed sites,
+Removed with ADR-13552, when every module's count was 0; kept here for history. `crates/regia_editor/l10n/unkeyed-baseline.txt` was: one line per top-level module with un-keyed sites,
 `<module> <count>`, sorted by module; a module absent from the file has a bar of 0. The test fails when a
 module's count is **above** its line (a new literal) and also when it is **below** (the bar must come down in the
 same commit, so progress cannot slide back). The failure prints both lists and the refresh command.
@@ -555,6 +556,8 @@ bar. The first commit of 8046 creates the file from the base's counts (about 3,3
 4cf3c2caa, an upper bound because it includes `#[cfg(test)]` code); the bar reaches 0 for 8046's modules at the
 end of 8046, for 8047's at the end of 8047, and 8048 deletes the baseline file and turns the test into "no
 un-keyed site anywhere" (`unkeyed_literals_are_zero`, the whole-workspace lint wired into the editor tests).
+Done (ADR-13552): the file and its update mode are gone; `REGIA_L10N_RATCHET_LIST=<path>` still writes every counted site
+to that file as a tab-separated row.
 
 ### 13.5 The other half: the leak check
 
@@ -573,7 +576,7 @@ after its lane. Names are exact.
 |---|---|---|---|
 | `tr_resolves_the_selected_language`, `tr_falls_back_to_source_text`, `steady_frame_formats_nothing`, `ed_str_is_const` | `regia_editor` lib, `l10n::tests` | 8046 (infra) | § 5.1, § 7.3 |
 | `english_catalog_is_complete`, `editor_key_has_one_source_text`, `editor_keys_are_well_formed`, `english_source_texts_parse` | `tests/l10n_catalog.rs` | 8046 (infra), kept green by 8047 | § 6 |
-| `unkeyed_literals_do_not_grow` | `tests/l10n_ratchet.rs` | 8046 (infra), bar lowered by 8046 and 8047 | § 13 |
+| `unkeyed_literals_do_not_grow` | `tests/l10n_ratchet.rs` | 8046 (infra), bar lowered by 8046 and 8047; replaced by `unkeyed_literals_are_zero` (ADR-13552) | § 13 |
 | `every_catalog_dir_is_shipped`, `editor_catalogs_have_no_duplicate_keys` | `tests/l10n_catalog.rs` | 8046 (infra) | § 4.2, § 4.3 |
 | `every_catalog_defines_its_own_name` | `tests/l10n_catalog.rs` | 8047 | § 4.1 (`locale-name`) |
 | `every_menu_title_has_a_key`, `menu_titles_resolve_to_their_english_in_en` | `menus::tests` | 8047 | § 5.2 |
@@ -603,7 +606,8 @@ with `tr!`/`ed_str!`/`EdStr`/`table_text`, the generator and ratchet test target
 starting `feat(editor-l10n): infra`, pushed within the change's first hour. 8047 merges that commit from
 `origin/lane/sprint-v08-editor-l10n-keys` before keying (it may key against a local copy of the infra commit while
 waiting, then rebase onto it). Neither work item hand-merges `en/editor.ftl` or `unkeyed-baseline.txt`: after any merge,
-regenerate (`REGIA_L10N_UPDATE=1 …`, `REGIA_L10N_RATCHET_UPDATE=1 …`). 8048 starts after both report.
+regenerate (`REGIA_L10N_UPDATE=1 …`, `REGIA_L10N_RATCHET_UPDATE=1 …`). 8048 starts after both report. (The baseline and
+its update mode are gone since ADR-13552; `REGIA_L10N_RESTAMP=1` restamps shipped translations.)
 
 ### 15.2 Which lane keys which module
 
@@ -653,7 +657,9 @@ so keying a site leaves its allowlist row unchanged (unit test `tr_call_text_nor
 
 ## 17. Not in v0.8 (known limits)
 
-1. Shipped translations other than English (project question 1, § 18).
+Each limit below is parked under O-SPECOUT (ADR-10625); limit 1 also waits on the owner's answer to § 18 question 1:
+
+1. Shipped translations beyond English and German (`de` ships from v0.9, ADR-13552; other languages stay parked, § 18).
 2. Readable right-to-left sentences (run ordering) and the other egui limits of § 9.3.
 3. Localized agent responses (§ 3.2) and localized log lines.
 4. Localized numeric input (drag values, sliders, text fields), § 11.

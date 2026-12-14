@@ -117,6 +117,12 @@ volume layer like any other; no method is added. Codes: `cook_not_built` (a `Vol
 no source), `meshlayers_volume_mesh`, `meshlayers_volume_grid`, `meshlayers_volume_mouths`. Guide:
 [Volumetric terrain](../user-guide/volume-mesh.md#volumes-as-terrain-mesh-layers-adr-10071).
 
+A `.voxfield` file named by `sdf` is not loaded for a canonical Volume layer (ADR-13978). The string
+stays a host key, and the refusal stays `cook_not_built`. A render-only Volume layer already passes
+`sdf` to `read_file`; a missing path is `input_missing`. No method and no error code are added for
+the parked reader. The contract is `docs/design/voxfield-volume-source.md`. It parks the reader only
+and is not the O-VOXEL park. V-01 through V-08 still wait on spec 122 § 18.
+
 ### glTF and collision layers (ADR-10738)
 
 A `Gltf { path, node, collision_node }` or `Collision { path, detail }` layer cooks through
@@ -666,3 +672,19 @@ The call inserts the resource when it is missing and answers the settings after 
 | Code | Meaning |
 | --- | --- |
 | `shell_settings_invalid` | a field is not a boolean, or the call names a field the method does not take |
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+terrain.bake_report {"map": "switchbacks"}
+terrain.blockers {"active": true, "set": 0}
+terrain.ground_edit {"crater": {"depth_mm": 450, "radius_mm": 3000, "x_mm": 0, "z_mm": 0}}
+terrain.ground_edits
+terrain.mesh_layers
+terrain.seam_report {"hole": "north_mouth", "pass": "main"}
+terrain.shell_settings
+terrain.surface_at {"points": [[12.0, 4.0, 1.0]], "tolerance_m": 0.0}
+```

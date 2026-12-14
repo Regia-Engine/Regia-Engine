@@ -102,6 +102,24 @@ impl FeedbackCategory {
 }
 
 /// Why a renderer timing value is absent on an update tick.
+///
+/// Matches outside `regia_framework` must include a wildcard arm because the enum is
+/// `#[non_exhaustive]`:
+///
+/// ```compile_fail,E0004
+/// use regia_framework::feedback::RenderTimingAbsence as A;
+/// fn label(a: A) -> &'static str {
+///     match a {
+///         A::Hidden => "hidden",
+///         A::NoScene => "no_scene",
+///         A::RendererIdle => "renderer_idle",
+///         A::NoRenderer => "no_renderer",
+///         A::NoGpuTiming => "no_gpu_timing",
+///         A::Pending => "pending",
+///     }
+/// }
+/// ```
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RenderTimingAbsence {
@@ -461,6 +479,10 @@ pub struct BundleInput {
     /// Attachment budget in bytes; 0 disables. Defaults to 32 MiB, capped at half
     /// `MAX_BUNDLE_BYTES` to leave room for the rest of the report.
     pub pipeline_cache_max_bytes: u64,
+    /// When true, only read the saved `.fpc` file on disk and never snapshot the live GPU
+    /// pipeline cache (for example, inside synchronous GPU error callbacks where re-entering the
+    /// driver could deadlock). Crash bundles always force disk-only regardless of this flag.
+    pub pipeline_cache_disk_only: bool,
 }
 
 /// The breadcrumb parts of a bundle ([`regia_render::breadcrumbs::BreadcrumbReport`] rendered).
@@ -497,6 +519,7 @@ impl BundleInput {
             gpu_errors: Some(regia_render::gpu_health::gpu_error_count()),
             pipeline_cache: None,
             pipeline_cache_max_bytes: 32 * 1024 * 1024,
+            pipeline_cache_disk_only: false,
         }
     }
 
@@ -543,10 +566,16 @@ pub fn build_bundle(input: &BundleInput) -> (Vec<u8>, Vec<String>) {
 }
 
 fn build_bundle_limited(input: &BundleInput, limit: u64) -> (Vec<u8>, Vec<String>) {
+    // Crash bundles and disk-only bundles (e.g., synchronous validation-error breadcrumbs)
+    // only read the last saved `.fpc` on disk and never call the GPU driver.
+    let allow_live = !input.pipeline_cache_disk_only
+        && input.category != FeedbackCategory::Crash
+        && input.crash.is_none()
+        && input.native_crash.is_none();
     let cache = input
         .pipeline_cache
         .as_ref()
-        .map(|source| source.read(input.pipeline_cache_max_bytes));
+        .map(|source| source.read(input.pipeline_cache_max_bytes, allow_live));
     let encoded = encode_bundle(input, &cache);
     if encoded.0.len() as u64 > limit && matches!(cache, Some(Ok(_))) {
         // Preserve the diagnostic report when the screenshot/logs leave too little room.

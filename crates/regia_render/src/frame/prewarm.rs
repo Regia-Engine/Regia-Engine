@@ -636,6 +636,7 @@ impl FrameRenderer {
             self.skin_bytes.clear();
             self.objects.clear();
         }
+        self.decal_receiver.share_pipelines(device.shared_pipelines());
         if let Some(skin) = self.skin_buf.clone() {
             self.decal_receiver.prewarm(d, &skin)?;
         }
@@ -1005,6 +1006,7 @@ impl FrameRenderer {
     #[tracing::instrument(skip_all)]
     pub fn prewarm_decals(&mut self, device: &RenderDevice) -> Result<(), RenderError> {
         crate::pipeline_warm::warm_checkpoint()?;
+        self.decal_receiver.share_pipelines(device.shared_pipelines());
         let d = &device.device;
         match self.skin_buf.clone() {
             Some(skin) => self.decal_receiver.prewarm(d, &skin),

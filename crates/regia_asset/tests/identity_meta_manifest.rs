@@ -208,12 +208,13 @@ fn meta_new_is_valid_and_round_trips() {
     assert_eq!(back, meta);
 }
 
-/// v1 was the first version. v2 (ADR-7819, the `lossless_clips` setting) and v3 (ADR-10405,
+/// v1 was the first version. v2 (ADR-7819, the `lossless_clips` setting), v3 (ADR-10405,
 /// fracture bias and clustering, and ADR-10569, the fracture block's `support_box` and `sites`, in
-/// one step) each register one step.
+/// one step) and v4 (ADR-13933, ADR-13956, the `lossless_clip_names` setting) each register one
+/// step.
 #[test]
 fn meta_migrates_from_v1_and_v2() {
-    assert_eq!(meta_migration_sources(), vec![1, 2]);
+    assert_eq!(meta_migration_sources(), vec![1, 2, 3]);
 }
 
 /// The sidecar path appends `.meta` to the full file name, keeping the directory and any extension.

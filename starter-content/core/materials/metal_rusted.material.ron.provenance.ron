@@ -1,0 +1,15 @@
+(
+    format_version: 1,
+    asset: "materials/metal_rusted.material.ron",
+    origin: Generated(
+        generator: "regia_templates:material",
+        seed: 0,
+        params_hash: "b3:fef208bdb541199da3f0cc22a2a731baaad5a8f9c26259928c9a265c8aee8739",
+    ),
+    license: "CC0-1.0",
+    attribution_required: false,
+    attribution_text: None,
+    copyright_holder: Some("Sphenisca Regia LLC"),
+    created: "2026-12-02",
+    content_hash: "b3:cd0d4425c260234cebf31b50f8ae20d824a2448f2ea6fa48afa01769ea284d77",
+)

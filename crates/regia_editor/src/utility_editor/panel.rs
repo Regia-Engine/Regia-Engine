@@ -289,9 +289,6 @@ fn toolbar(
                 ui.colored_label(accents.error_text, tr!("ed-utility-editor-invalid", "invalid"));
             }
         }
-        if !editor.toast.is_empty() {
-            ui.weak(editor.toast.as_str());
-        }
     });
 }
 

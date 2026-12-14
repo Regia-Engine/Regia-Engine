@@ -639,6 +639,7 @@ fn import_tmx(path: &Path) -> Result<ImportedTileMap, TiledImportError> {
                     })
                     .unwrap_or_default(),
                 properties,
+                scene: None,
             };
             if !def.class.is_empty()
                 || def.collision != TileCollision::Empty
@@ -1262,6 +1263,7 @@ fn import_tmj(path: &Path) -> Result<ImportedTileMap, TiledImportError> {
                     })
                     .collect(),
                 properties,
+                scene: None,
             };
             if !def.class.is_empty()
                 || def.collision != TileCollision::Empty

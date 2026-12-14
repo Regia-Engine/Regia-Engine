@@ -23,10 +23,15 @@
 //! Problems panel ([`problems`]).
 
 pub mod agent;
+pub mod binding_agent;
+pub mod bindings;
 pub mod breakpoints;
+mod clipboard;
 pub mod debugger_agent;
+pub mod handlers;
 pub mod panel;
 pub mod problems;
+pub mod remote;
 pub mod usages;
 pub mod variables;
 pub mod watch;
@@ -112,8 +117,8 @@ pub enum LiveControl {
     /// Run one more tick, then pause (`LogicGraph::step`).
     Step,
     /// Run until a tick in which any rule fires, then pause at its end (ADR-8021: the runtime
-    /// stops only between ticks, so this is the finest step past one tick). Development builds
-    /// only (it rides on `LogicGraphDebug`).
+    /// stops only between ticks, so this is the finest step past one tick). It rides on
+    /// `LogicGraphDebug`, present in every build profile.
     StepToFire,
 }
 
@@ -182,6 +187,8 @@ pub struct LogicEditor {
     pub pulse: watch::Pulse,
     /// The graph entity a Step to the next fired rule runs (until a rule fires there).
     pub step_fire: Option<u64>,
+    /// The debugger's target and its connection to a launched game.
+    pub remote: remote::RemoteDebug,
     /// The issues of the document revision the Problems panel last read.
     problems: Option<(u64, std::sync::Arc<Vec<LogicIssue>>)>,
 }
@@ -210,6 +217,7 @@ impl Default for LogicEditor {
             watches: watch::WatchList::default(),
             pulse: watch::Pulse::default(),
             step_fire: None,
+            remote: remote::RemoteDebug::default(),
             problems: None,
         }
     }
@@ -240,7 +248,10 @@ impl LogicEditor {
         self.path = path;
         self.saved = None;
         self.saved_layout = BTreeMap::new();
-        self.session += 1;
+        self.session = crate::graph_kit::tabs::new_session();
+        self.ui.clipboard_selection.clear();
+        self.ui.clipboard_box.clear();
+        self.ui.clipboard_at = [0.0, 0.0];
         self.revision += 1;
         self.selected = None;
         self.reload = None;
@@ -255,7 +266,10 @@ impl LogicEditor {
         self.saved_layout = doc.layout();
         self.doc = doc;
         self.path = None;
-        self.session += 1;
+        self.session = crate::graph_kit::tabs::new_session();
+        self.ui.clipboard_selection.clear();
+        self.ui.clipboard_box.clear();
+        self.ui.clipboard_at = [0.0, 0.0];
         self.revision += 1;
         self.selected = None;
         self.reload = None;
@@ -280,7 +294,10 @@ impl LogicEditor {
         self.saved_layout = doc.layout();
         self.doc = doc;
         self.path = Some(path.to_path_buf());
-        self.session += 1;
+        self.session = crate::graph_kit::tabs::new_session();
+        self.ui.clipboard_selection.clear();
+        self.ui.clipboard_box.clear();
+        self.ui.clipboard_at = [0.0, 0.0];
         self.revision += 1;
         self.selected = None;
         self.reload = None;
@@ -317,12 +334,36 @@ fn registry(world: &World) -> Option<&BtTaskRegistry> {
 pub fn diagnose(world: &World) -> Vec<LogicIssue> {
     let empty = LogicGraphDoc::new();
     let doc = world.get_resource::<LogicEditor>().map_or(&empty, |e| &e.doc);
-    logic_edit::validate(doc, registry(world))
+    validate_doc(world, doc)
+}
+
+/// Validates `doc` in `world`: against the world's task registry when it has one, else against the
+/// binding catalog's task paths once that catalog found the game crate (an unknown task path is
+/// then an error, KI-ED-077), else as `logic_edit::validate` does without a registry (an unknown
+/// task is a warning).
+#[must_use]
+pub fn validate_doc(world: &World, doc: &LogicGraphDoc) -> Vec<LogicIssue> {
+    match world
+        .get_resource::<bindings::LogicBindingCatalog>()
+        .filter(|c| c.authoritative())
+    {
+        Some(catalog) => logic_edit::validate_with_tasks(doc, registry(world), &catalog.known_tasks()),
+        None => logic_edit::validate(doc, registry(world)),
+    }
+}
+
+/// The binding catalog's revision (0 without a catalog): issue caches key on it, so a rescan that
+/// found new tasks revalidates.
+#[must_use]
+pub fn catalog_revision(world: &World) -> u64 {
+    world
+        .get_resource::<bindings::LogicBindingCatalog>()
+        .map_or(0, |c| c.revision)
 }
 
 /// The action palette: the built-in `logic::*` tasks, the sequencer and audio integration actions
-/// (`regia_ai::logic::INTEGRATION_ACTIONS`, ADR-10294), then the other registered task paths. Each
-/// path appears once.
+/// (`regia_ai::logic::INTEGRATION_ACTIONS`, ADR-10294), then the other registered task paths, then
+/// the binding catalog's bridge and game-code tasks ([`bindings`]). Each path appears once.
 #[must_use]
 pub fn palette_tasks(world: &World) -> Vec<String> {
     let mut tasks: Vec<String> = regia_ai::logic::BUILTIN_TASKS
@@ -336,6 +377,11 @@ pub fn palette_tasks(world: &World) -> Vec<String> {
             if !tasks.iter().any(|t| t == path) {
                 tasks.push(path.to_string());
             }
+        }
+    }
+    for path in bindings::catalog_task_paths(world) {
+        if !tasks.contains(&path) {
+            tasks.push(path);
         }
     }
     tasks
@@ -368,6 +414,7 @@ impl SaveError {
 ///
 /// No graph open, no path, a path that is not a `.logic.ron`, validation errors, or a failed write.
 pub fn save(world: &mut World, path: Option<&Path>) -> Result<PathBuf, SaveError> {
+    bindings::ensure(world);
     let issues = diagnose(world);
     let mut editor = world
         .get_resource_mut::<LogicEditor>()
@@ -436,14 +483,15 @@ pub struct LogicEdit {
 
 impl LogicEdit {
     fn set(world: &mut World, session: u64, doc: &LogicGraphDoc, selected: Option<NodeId>) {
-        let mut editor = world.get_resource_or_insert_with(LogicEditor::default);
-        if editor.session != session {
+        if !crate::graph_kit::tabs::update::<LogicEditor>(world, session, |editor| {
+            editor.doc = doc.clone();
+            editor.revision += 1;
+            editor.selected = selected.filter(|s| doc.nodes.contains_key(s));
+            editor.ui.clipboard_selection.clear();
+        }) && let Some(mut editor) = world.get_resource_mut::<LogicEditor>()
+        {
             editor.toast = "that undo step belongs to a graph that is no longer open".into();
-            return;
         }
-        editor.doc = doc.clone();
-        editor.revision += 1;
-        editor.selected = selected.filter(|s| doc.nodes.contains_key(s));
     }
 }
 
@@ -519,8 +567,10 @@ pub fn edit(
 
 /// Editor-loop hook, once per frame: while the game plays, delivers a pending save to the play
 /// world, lists its graph entities and copies the watched one's activity and variables into
-/// [`LogicEditor::live`]; with no play session it clears them. Does nothing until the editor
-/// resource exists (the panel or `editor.logic_open` was used).
+/// [`LogicEditor::live`]. Attached to a launched game instead ([`remote`]: the target is `launch`,
+/// or `auto` with no play session and a standalone launch running), it does the same through the
+/// game's agent server. With neither it clears them. Does nothing until the editor resource exists
+/// (the panel or `editor.logic_open` was used).
 pub fn pump(edit: &mut World, session: Option<&mut PieSession>) {
     pump_world(edit, session.map(|s| s.app.world_mut()));
 }
@@ -535,12 +585,22 @@ pub fn pump_world(edit: &mut World, play: Option<&mut World>) {
         return;
     };
     editor.breakpoints.ensure_loaded(&root);
-    match play {
-        Some(play) => {
+    let launch = crate::launch::launch_agent_dir(edit).map(|(_, dir)| dir);
+    let remote_dir = editor.remote.resolve(play.is_some(), launch);
+    if remote_dir.is_none() && editor.remote.attached() {
+        editor.remote.detach();
+        editor.agents.clear();
+        editor.live = None;
+        editor.step_fire = None;
+        editor.breakpoints.hits.clear();
+    }
+    match (play, remote_dir) {
+        (_, Some(dir)) => remote::pump(&mut editor, dir, &root),
+        (Some(play), None) if editor.remote.target != remote::DebugTarget::Launch => {
             let _span = tracing::debug_span!(target: "regia_editor", "logic_editor_pump").entered();
             pump_play(&mut editor, play, &root);
         }
-        None => {
+        _ => {
             editor.agents.clear();
             editor.live = None;
             editor.step_fire = None;
@@ -633,19 +693,14 @@ fn trace_parts(line: &str) -> Option<(u64, &str, &str)> {
     Some((tick, kind, rest))
 }
 
-/// The activity of the newest traced tick (spec 102 § 9: the panel colors nodes by it).
-fn activity(status: &LogicGraphStatus, live: &mut LiveView) {
-    let newest = status
-        .trace
-        .iter()
-        .filter_map(|l| trace_parts(l))
-        .map(|(t, ..)| t)
-        .max();
+/// The activity of the newest tick in `trace` (spec 102 § 9: the panel colors nodes by it).
+fn activity(trace: &[String], live: &mut LiveView) {
+    let newest = trace.iter().filter_map(|l| trace_parts(l)).map(|(t, ..)| t).max();
     live.activity_tick = newest;
     let Some(newest) = newest else {
         return;
     };
-    for (tick, kind, rest) in status.trace.iter().filter_map(|l| trace_parts(l)) {
+    for (tick, kind, rest) in trace.iter().filter_map(|l| trace_parts(l)) {
         if tick != newest {
             continue;
         }
@@ -770,21 +825,14 @@ fn pump_play(editor: &mut LogicEditor, play: &mut World, root: &Path) {
             LiveControl::Resume => graph.resume(),
             LiveControl::Step => graph.step(),
             LiveControl::StepToFire => {
-                if cfg!(debug_assertions) {
-                    graph.resume();
-                    editor.step_fire = Some(entity.to_bits());
-                } else {
-                    editor.toast = "Step to the next fired rule needs a development build".into();
-                }
+                graph.resume();
+                editor.step_fire = Some(entity.to_bits());
             }
         }
     }
-    // The breakpoints of the open file, applied to every graph that runs it (development builds).
+    // The breakpoints of the open file, applied to every graph that runs it.
     let key = breakpoint_key(editor, root);
-    #[cfg(debug_assertions)]
     apply_breakpoints(editor, play, &rows, key.as_deref());
-    #[cfg(not(debug_assertions))]
-    let _ = (&rows, &key);
 
     let mut hits = Vec::new();
     editor.live = watch.and_then(|bits| {
@@ -803,7 +851,7 @@ fn pump_play(editor: &mut LogicEditor, play: &mut World, root: &Path) {
             matches_document: graph.def() == &current,
             ..LiveView::default()
         };
-        activity(&status, &mut live);
+        activity(&status.trace, &mut live);
         hits = breakpoints::hits_of(&status.trace, live.activity_tick);
         live.fires = status.rules.iter().map(|r| (r.name.clone(), r.fires)).collect();
         live.locals = graph
@@ -865,10 +913,13 @@ fn pump_play(editor: &mut LogicEditor, play: &mut World, root: &Path) {
 }
 
 /// The breakpoint lists the editor wants on graph entity `bits` (`uses`: it runs the open file).
-#[cfg(debug_assertions)]
+///
+/// `has_rule` tells whether the graph has a rule; `all_rules` lists every rule (a Step to the next
+/// fired rule pauses on any of them).
 fn wanted_lists(
     editor: &LogicEditor,
-    graph: &LogicGraph,
+    has_rule: impl Fn(&str) -> bool,
+    all_rules: impl FnOnce() -> Vec<String>,
     bits: u64,
     uses: bool,
     key: Option<&str>,
@@ -884,15 +935,15 @@ fn wanted_lists(
         rules.extend(
             set.list(BreakpointKind::Rule)
                 .iter()
-                .filter(|b| b.enabled && graph.has_rule(&b.name))
+                .filter(|b| b.enabled && has_rule(&b.name))
                 .map(|b| b.name.clone()),
         );
         events.extend(set.enabled(BreakpointKind::Event));
     }
     if editor.step_fire == Some(bits) {
-        for (name, ..) in graph.rule_stats() {
-            if !rules.iter().any(|r| r == name) {
-                rules.push(name.to_string());
+        for name in all_rules() {
+            if !rules.contains(&name) {
+                rules.push(name);
             }
         }
     }
@@ -902,7 +953,6 @@ fn wanted_lists(
 /// Brings every graph's `LogicGraphDebug` in line with the editor's breakpoints: what the editor
 /// added before is taken out, what it wants now goes in, and entries the agent's `logic.debug` set
 /// stay. A graph whose wanted lists did not change is not touched.
-#[cfg(debug_assertions)]
 fn apply_breakpoints(editor: &mut LogicEditor, play: &mut World, rows: &[(u64, bool)], key: Option<&str>) {
     use regia_ai::logic::LogicGraphDebug;
     editor
@@ -916,24 +966,21 @@ fn apply_breakpoints(editor: &mut LogicEditor, play: &mut World, rows: &[(u64, b
         let Some(graph) = play.get::<LogicGraph>(entity) else {
             continue;
         };
-        let wanted = wanted_lists(editor, graph, bits, uses, key);
+        let wanted = wanted_lists(
+            editor,
+            |name| graph.has_rule(name),
+            || graph.rule_order().map(str::to_string).collect(),
+            bits,
+            uses,
+            key,
+        );
         let before = editor.breakpoints.applied.get(&bits).cloned().unwrap_or_default();
         if wanted == before {
             continue;
         }
         let mut debug = play.get::<LogicGraphDebug>(entity).cloned().unwrap_or_default();
-        debug.pause_on_rule.retain(|r| !before.0.contains(r));
-        debug.pause_on_event.retain(|e| !before.1.contains(e));
-        for r in &wanted.0 {
-            if !debug.pause_on_rule.contains(r) {
-                debug.pause_on_rule.push(r.clone());
-            }
-        }
-        for e in &wanted.1 {
-            if !debug.pause_on_event.contains(e) {
-                debug.pause_on_event.push(e.clone());
-            }
-        }
+        merge_lists(&mut debug.pause_on_rule, &before.0, &wanted.0);
+        merge_lists(&mut debug.pause_on_event, &before.1, &wanted.1);
         if let Ok(mut host) = play.get_entity_mut(entity) {
             host.insert(debug);
         }
@@ -941,6 +988,17 @@ fn apply_breakpoints(editor: &mut LogicEditor, play: &mut World, rows: &[(u64, b
             editor.breakpoints.applied.remove(&bits);
         } else {
             editor.breakpoints.applied.insert(bits, wanted);
+        }
+    }
+}
+
+/// `list` with the entries the editor added before (`before`) taken out and the ones it wants now
+/// (`wanted`) put in; entries someone else added stay.
+fn merge_lists(list: &mut Vec<String>, before: &[String], wanted: &[String]) {
+    list.retain(|r| !before.contains(r));
+    for r in wanted {
+        if !list.contains(r) {
+            list.push(r.clone());
         }
     }
 }
@@ -977,6 +1035,11 @@ fn pump_watch(editor: &mut LogicEditor, play: &World, watch: Option<u64>) {
         editor.watches.snapshot = None;
         editor.watches.recompute(&editor.doc);
     }
+    pulse_frame(editor);
+}
+
+/// One frame of the wire pulses: the rules the live view saw fire on its newest tick.
+fn pulse_frame(editor: &mut LogicEditor) {
     let fired: Vec<&str> = editor
         .live
         .as_ref()
@@ -1004,6 +1067,7 @@ pub(crate) fn cached_issues(world: &mut World) -> Option<(Option<PathBuf>, std::
     let issues = match cached {
         Some((_, issues)) => issues,
         None => {
+            bindings::ensure(world);
             let issues = std::sync::Arc::new(diagnose(world));
             world.resource_mut::<LogicEditor>().problems = Some((revision, issues.clone()));
             issues
@@ -1021,3 +1085,6 @@ mod tests;
 // The palette's sequencer, audio and input nodes (KI-GP-027 part 1, ADR-10294).
 #[cfg(test)]
 mod integrations_tests;
+// LOG-11 binding catalog and COD-03 New handler (ADR-13127).
+#[cfg(test)]
+mod binding_tests;

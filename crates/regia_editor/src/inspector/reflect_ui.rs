@@ -83,6 +83,7 @@ pub struct InspectorContext {
     pub assets: std::sync::Arc<[(String, ContentKind)]>,
     path: String,
     changes: Vec<Change>,
+    curve_drag_started: bool,
     suppress: u32,
     /// Reflect paths whose values differ across the current multi-selection. Empty for one entity.
     /// A vector or Euler lane is its own path (`offset.x`, `rotation.ry`); a colour channel of an
@@ -94,11 +95,15 @@ pub struct InspectorContext {
     lane_values: BTreeMap<String, f32>,
     /// Field paths whose **Add to sequence** context item was picked this frame (ADR-9710).
     sequence_requests: Vec<String>,
+    /// Field paths whose **API reference** context item was picked this frame (HLP-05).
+    api_reference_requests: Vec<String>,
     /// The Content Browser's thumbnail cache, lent while the drawer runs so asset pickers show
     /// pictures (ADR-7472).
     thumbs: Option<ThumbSlot>,
     /// The Inspector's search and **Modified only** row filter (`inspector::search`).
     filter: Option<std::sync::Arc<super::search::RowFilter>>,
+    /// Draw advanced fields directly in their categories.
+    show_advanced: bool,
     /// Reflect paths of this component pinned to the top (`inspector::pinned`).
     pinned: Vec<String>,
     /// **Pin to top** / **Unpin** picks from field context menus this frame: `(path, on)`.
@@ -136,6 +141,8 @@ pub struct InspectorContext {
     /// Row labels by field path for a panel that shows a type without `@DisplayName`s (World
     /// Settings, ADR-8586); a `@DisplayName` still wins.
     field_labels: Option<fn(&str) -> Option<&'static str>>,
+    fill_down_enabled: bool,
+    fill_down_requests: Vec<(String, String)>,
 }
 
 /// What a prefab-override marker's menu asked for.
@@ -164,6 +171,14 @@ impl InspectorContext {
             component: component.into(),
             ..Self::default()
         }
+    }
+
+    pub(crate) fn enable_fill_down(&mut self) {
+        self.fill_down_enabled = true;
+    }
+
+    pub(crate) fn take_fill_down_requests(&mut self) -> Vec<(String, String)> {
+        std::mem::take(&mut self.fill_down_requests)
     }
 
     /// With row labels by field path (`game_rules` -> `Game Rules`); the field ids stay the reflect
@@ -302,6 +317,24 @@ impl InspectorContext {
         std::mem::take(&mut self.sequence_requests)
     }
 
+    /// Takes the field paths whose **API reference** item was picked (the inspector opens the
+    /// field's page in the API Reference panel).
+    pub fn take_api_reference_requests(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.api_reference_requests)
+    }
+
+    pub(crate) fn seal_curve_undo(&mut self) {
+        self.curve_drag_started = true;
+    }
+
+    pub(crate) fn prepare_curve_undo(&self, world: &mut regia_ecs::prelude::World) {
+        if self.curve_drag_started
+            && let Some(mut stack) = world.get_resource_mut::<crate::command::UndoStack>()
+        {
+            stack.seal();
+        }
+    }
+
     /// Records an edit of the value at the current path.
     pub fn record(&mut self, discrete: bool) {
         if self.suppress > 0 {
@@ -361,6 +394,11 @@ impl InspectorContext {
     #[must_use]
     pub fn with_filter(mut self, filter: Option<super::search::RowFilter>) -> Self {
         self.filter = filter.map(std::sync::Arc::new);
+        self
+    }
+
+    pub(crate) fn with_inspector_preferences(mut self, world: &regia_ecs::prelude::World) -> Self {
+        self.show_advanced = super::show_advanced_by_default(world);
         self
     }
 
@@ -1017,6 +1055,8 @@ impl<'a> InspectorUi<'a> {
         if !self.context.row_visible(&field_path) {
             return None;
         }
+        let doc = super::tooltip::property_doc(attrs.and_then(|a| a.tooltip), row.doc);
+        let previous_doc = super::field_doc::push(ui, doc.as_deref());
         let shown = attrs
             .and_then(|a| a.display_name)
             .or_else(|| self.context.field_labels.and_then(|labels| labels(&field_path)))
@@ -1034,6 +1074,8 @@ impl<'a> InspectorUi<'a> {
             if response.clicked() && self.context.suppress == 0 {
                 self.context.action_requests.push(path);
             }
+            super::field_doc::attach(ui, &response);
+            super::field_doc::pop(ui, previous_doc);
             ui.end_row();
             return Some(false);
         }
@@ -1051,6 +1093,10 @@ impl<'a> InspectorUi<'a> {
         }
         let modified = self.context.is_modified(&field_path);
         let read_only = attrs.is_some_and(|a| a.read_only) || hidden || blocked.is_some();
+        let fill_label = self.context.fill_down_enabled
+            && !read_only
+            && !field_path.contains('.')
+            && self.context.tools.is_some();
         // The header checkbox's pick, handed to the struct drawer after the body is drawn (the
         // body's own rows must not take it).
         let mut picked = None;
@@ -1078,13 +1124,19 @@ impl<'a> InspectorUi<'a> {
             );
             // A drag over the label scrubs a number field like a drag over its body (ADR-7785).
             self.context.label_scrub = None;
-            if response.dragged() {
+            let fill_drag = self.context.fill_down_enabled
+                && egui::DragAndDrop::payload::<(u64, String, String)>(ui.ctx()).is_some();
+            if response.dragged() && !(fill_label && ui.input(|i| i.modifiers.shift)) && !fill_drag {
                 let delta = response.drag_delta();
                 let points = f64::from(delta.x - delta.y);
                 if points != 0.0 && !read_only {
                     self.context.label_scrub = Some((points, ui.input(|i| i.modifiers)));
                 }
                 ui.set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+            }
+            // `@EditorStatus` on the field: a short experimental or deprecated tag beside the label.
+            if let Some(status) = attrs.and_then(|a| a.editor_status) {
+                super::status::status_tag(ui, status, shown);
             }
             // A prefab instance's override of this field (or of something inside it) is marked beside
             // the label, not under the component (ADR-7744).
@@ -1108,12 +1160,30 @@ impl<'a> InspectorUi<'a> {
             response
         });
         let mut response = label_cell.inner;
+        if fill_label && let Some(tools) = &self.context.tools {
+            if ui.input(|i| i.modifiers.shift) {
+                response.dnd_set_drag_payload((
+                    tools.entity,
+                    self.context.component.clone(),
+                    field_path.clone(),
+                ));
+            }
+            if let Some(payload) = response.dnd_release_payload::<(u64, String, String)>()
+                && payload.0 == tools.entity
+                && payload.1 == self.context.component
+            {
+                self.context
+                    .fill_down_requests
+                    .push((payload.2.clone(), field_path.clone()));
+            }
+        }
         crate::about::HoveredField::record(&response, &self.context.component, &field_path);
         // Tooltip: doc, default value, agent path (P-032); built only while shown.
         if response.hovered() || response.has_focus() {
             let tip = self.field_tooltip(&field_path, attrs, row.doc, blocked);
             response = response.on_hover_ui(|ui| tip.ui(ui));
         }
+        super::field_doc::attach(ui, &response);
         self.field_menu(&response, &field_path, modified && !read_only, !read_only);
         let changed = if read_only {
             ui.add_enabled_ui(false, |ui| self.suppressed(|this| draw(this, ui)));
@@ -1126,6 +1196,7 @@ impl<'a> InspectorUi<'a> {
         if picked.is_some() {
             self.context.toggle_pick = picked;
         }
+        super::field_doc::pop(ui, previous_doc);
         Some(changed)
     }
 
@@ -1257,6 +1328,12 @@ impl<'a> InspectorUi<'a> {
                 self.context.pin_requests.push((path.clone(), !pinned));
                 ui.close();
             }
+            // The field's page in the offline API reference (context help, HLP-05).
+            if crate::agent_parity::action_button(ui, &crate::agent_parity::INSPECTOR_API_REFERENCE).clicked()
+            {
+                self.context.api_reference_requests.push(path.clone());
+                ui.close();
+            }
         });
         if response.has_focus() {
             let (copy, paste, shift) = response.ctx.input(|i| {
@@ -1288,10 +1365,7 @@ impl<'a> InspectorUi<'a> {
         doc: Option<&str>,
         blocked: Option<ConditionState>,
     ) -> super::tooltip::FieldTooltip {
-        let doc = attrs
-            .and_then(|a| a.tooltip)
-            .map(str::to_owned)
-            .or_else(|| doc.and_then(super::tooltip::first_paragraph));
+        let doc = super::tooltip::property_doc(attrs.and_then(|a| a.tooltip), doc);
         let (default, default_source) = match self.context.tools.as_ref() {
             Some(tools) => (
                 tools.baseline_ron(self.type_registry, field_path),
@@ -1338,19 +1412,10 @@ impl<'a> InspectorUi<'a> {
             options,
             id,
         };
-        if !super::categories::has_categories(&categories) {
-            let all: Vec<usize> = (0..value.field_len()).collect();
-            Grid::new(id).num_columns(2).show(ui, |ui| {
-                changed |= self.struct_rows(value, &parts, &all, ui);
-            });
-            return changed;
-        }
         for (category, indices) in super::categories::group_fields(&categories) {
             match category {
                 None => {
-                    Grid::new(id).num_columns(2).show(ui, |ui| {
-                        changed |= self.struct_rows(value, &parts, &indices, ui);
-                    });
+                    changed |= self.struct_group(value, &parts, &indices, ui, id, None);
                 }
                 Some(name) => {
                     let visible = indices.as_slice().iter().any(|&i| {
@@ -1369,14 +1434,90 @@ impl<'a> InspectorUi<'a> {
                         header
                     };
                     header.show(ui, |ui| {
-                        Grid::new(sub).num_columns(2).show(ui, |ui| {
-                            changed |= self.struct_rows(value, &parts, &indices, ui);
-                        });
+                        changed |= self.struct_group(value, &parts, &indices, ui, sub, Some(name));
                     });
                 }
             }
         }
         changed
+    }
+
+    fn struct_group(
+        &mut self,
+        value: &mut dyn Struct,
+        parts: &StructParts<'_>,
+        indices: &[usize],
+        ui: &mut egui::Ui,
+        id: egui::Id,
+        category: Option<&str>,
+    ) -> bool {
+        let is_advanced = |index: usize| parts.derived[index].attrs.advanced;
+        if self.context.show_advanced
+            || self.context.raw()
+            || self.context.filtering()
+            || !indices.iter().copied().any(is_advanced)
+        {
+            return self.struct_grid(value, parts, indices, ui, id);
+        }
+        let (advanced, regular): (Vec<_>, Vec<_>) = indices.iter().copied().partition(|&i| is_advanced(i));
+        let changed = self.struct_grid(value, parts, &regular, ui, id);
+        let visible = advanced.as_slice().iter().any(|&i| {
+            let Some(info) = parts.info.field_at(i) else {
+                return false;
+            };
+            let fallback = &parts.derived[i];
+            let options = struct_field_options(parts.options, i, fallback);
+            let row_attrs = options.downcast_ref::<FieldOptions>().map(|field| &field.attrs);
+            !row_attrs.is_some_and(|attrs| attrs.hidden)
+                && !self
+                    .context
+                    .toggle_paths
+                    .contains(&self.context.child_field(info.name()))
+                && !ConditionState::of(row_attrs.unwrap_or(&fallback.attrs), value.as_partial_reflect())
+                    .is_some_and(|condition| !condition.holds && condition.hides)
+        });
+        if !visible {
+            return changed;
+        }
+        let spoken = category.map(|category| {
+            tr!(
+                "ed-inspector-advanced-fields-category",
+                "Advanced fields: { $category }",
+                category = category
+            )
+        });
+        let label = tr!("ed-inspector-advanced-fields", "Advanced fields");
+        crate::agent_parity::action_note(&crate::agent_parity::INSPECTOR_ADVANCED_FIELDS);
+        let fold_id = id.with("advanced");
+        let opened = egui::CollapsingHeader::new(label)
+            .id_salt(fold_id)
+            .show_background(true)
+            .show(ui, |ui| self.struct_grid(value, parts, &advanced, ui, fold_id));
+        let header_id = opened.header_response.id;
+        let open = egui::collapsing_header::CollapsingState::load(ui.ctx(), header_id)
+            .is_some_and(|state| state.is_open());
+        ui.ctx().accesskit_node_builder(header_id, |node| {
+            if let Some(spoken) = spoken {
+                node.set_label(spoken);
+            }
+            node.set_expanded(open);
+        });
+        changed | opened.body_returned.unwrap_or(false)
+    }
+
+    fn struct_grid(
+        &mut self,
+        value: &mut dyn Struct,
+        parts: &StructParts<'_>,
+        indices: &[usize],
+        ui: &mut egui::Ui,
+        id: egui::Id,
+    ) -> bool {
+        !indices.is_empty()
+            && Grid::new(id)
+                .num_columns(2)
+                .show(ui, |ui| self.struct_rows(value, parts, indices, ui))
+                .inner
     }
 
     /// The rows of struct fields `indices` (one grid's worth of [`Self::field_row`]s).

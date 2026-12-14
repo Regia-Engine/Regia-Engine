@@ -14,12 +14,14 @@ use regia_core::id::Guid;
 use regia_ecs::prelude::*;
 use regia_ecs::reflect::{AppTypeRegistry, ReflectComponent};
 use regia_ecs::serialize::ReflectCodec;
-use regia_scene::format::{PrefabComponentAdd, PrefabComponentRemove, SceneEntity, SceneFile};
+use regia_scene::format::{
+    PrefabComponentAdd, PrefabComponentRemove, PrefabInstanceData, SceneAssetRef, SceneEntity, SceneFile,
+};
 use regia_scene::prefab::{
     AddedComponentEntry, PrefabInstance, PrefabLibrary, PrefabLink, RemovedComponentEntry, derived_guid,
 };
 use regia_scene::prefab_variant::PrefabVariantFile;
-use regia_scene::prelude::EntityGuid;
+use regia_scene::prelude::{EntityGuid, SpawnOptions};
 
 use super::{ApplyChoice, ApplyTarget, RowRef, edit_error, same_component, strip_dot};
 use crate::command::{AddComponent, DespawnEntities, EditorCommand, RemoveComponent, resolve_entity};
@@ -1121,11 +1123,15 @@ fn scrub(entity: &mut SceneEntity, drop: &HashSet<Guid>) {
     }
 }
 
+/// The prefab-local id of the added child's parent. A parent with no [`PrefabLink`] (the instance
+/// root, which holds the prefab's one root, or another added child) is refused with
+/// `prefab_child_parent` (ADR-12418): Apply that added parent instead, which takes this child with it.
 fn parent_local(world: &World, child: Entity) -> Result<Guid, EditError> {
     let missing = || {
         edit_error(
-            "prefab_apply_failed",
-            "parent the added child under a prefab entity before applying it",
+            "prefab_child_parent",
+            "the added child's parent is not an entity of the prefab: apply its added parent (which takes \
+             this child with it), or parent it under a prefab entity",
         )
     };
     let parent = world
@@ -1163,9 +1169,12 @@ fn child_records(world: &mut World, child: Entity, parent: Guid) -> Result<Vec<S
         .iter()
         .any(|record| record.prefab_instance.is_some())
     {
+        // Writing a nested instance record into the prefab needs a nesting-cycle check first
+        // (ADR-12418), so a subtree holding one is refused.
         return Err(edit_error(
-            "prefab_apply_failed",
-            "an added child that instantiates a prefab cannot be applied from this window",
+            "prefab_child_nested",
+            "an added child whose subtree instantiates a prefab cannot be applied: nested prefab \
+             children are not written into a prefab yet",
         ));
     }
     Ok(file.entities)
@@ -1259,10 +1268,7 @@ fn template_component(world: &World, asset: Guid, local: u128, component: &str) 
         )
     })?;
     if crate::prefab_variant_edit::is_variant_path(&path) {
-        return Err(edit_error(
-            "prefab_template_missing",
-            "the component's value is on the variant's base, which this revert does not read",
-        ));
+        return resolved_component(world, asset, local, component);
     }
     let file = SceneFile::from_ron_str(&text).map_err(|err| {
         edit_error(
@@ -1291,6 +1297,51 @@ fn template_component(world: &World, asset: Guid, local: u128, component: &str) 
                 format!("the prefab entity has no {component}"),
             )
         })
+}
+
+/// The RON of `component` on the prefab-local entity `local` as instantiating `asset` resolves it:
+/// for a variant, its own edits over its base chain (ADR-12418). The variant file stores only the
+/// edits, so the value comes from instantiating the loaded templates into a scratch world; the
+/// live scene and the files are not touched.
+fn resolved_component(world: &World, asset: Guid, local: u128, component: &str) -> Result<String, EditError> {
+    let library = world
+        .get_resource::<PrefabLibrary>()
+        .cloned()
+        .ok_or_else(|| edit_error("prefab_template_missing", "no prefab library"))?;
+    let registry = world
+        .get_resource::<AppTypeRegistry>()
+        .cloned()
+        .ok_or_else(|| edit_error("prefab_apply_failed", "no type registry"))?;
+    let mut scratch = World::new();
+    scratch.insert_resource(library);
+    scratch.insert_resource(registry);
+    // instantiate_prefab derives member guids from the root's, which must not be nil.
+    let root = scratch.spawn(EntityGuid(Guid::from_u128(1))).id();
+    let made = regia_scene::prefab::instantiate_prefab(
+        &mut scratch,
+        &PrefabInstanceData::plain(SceneAssetRef(asset)),
+        root,
+        &SpawnOptions::default(),
+        0,
+    )
+    .map_err(|err| {
+        edit_error(
+            "prefab_template_missing",
+            format!("the variant does not resolve: {err}"),
+        )
+    })?;
+    let member = made.locals.get(&Guid::from_u128(local)).copied().ok_or_else(|| {
+        edit_error(
+            "prefab_template_missing",
+            format!("the prefab has no entity {}", Guid::from_u128(local)),
+        )
+    })?;
+    component_ron(&scratch, member, component).map_err(|_| {
+        edit_error(
+            "prefab_template_missing",
+            format!("the resolved prefab entity has no {component}"),
+        )
+    })
 }
 
 fn template_subtree(

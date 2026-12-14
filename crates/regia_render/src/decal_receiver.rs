@@ -70,9 +70,20 @@ struct StampBatch {
 
 const ITEM_SIZE: u64 = 80;
 
+/// Shared decal-receiver pipeline and bind group layouts cached per [`crate::RenderDevice`]
+/// ([`crate::device_pipelines::DevicePipelines`], ADR-13683).
+#[derive(Clone)]
+struct SharedDecalPipeline {
+    bgl: wgpu::BindGroupLayout,
+    bgl_depth: wgpu::BindGroupLayout,
+    pipeline: wgpu::RenderPipeline,
+}
+
 /// Receiver colour plus an optional scene-colour copy.
 #[derive(Default)]
 pub(crate) struct DecalReceiver {
+    /// Device-wide pipeline registry ([`Self::share_pipelines`]); `None` builds per instance.
+    shared: Option<std::sync::Arc<crate::device_pipelines::DevicePipelines>>,
     texture: Option<wgpu::Texture>,
     view: Option<wgpu::TextureView>,
     /// Draw-order keys of the stamp pass (`Depth32Float`, same size as the receiver).
@@ -121,6 +132,17 @@ impl DecalReceiver {
     /// Sizes the stamp buffer for at least `stamps` receivers (no growth mid-game).
     pub(crate) fn reserve(&mut self, stamps: usize) {
         self.reserved = self.reserved.max(stamps);
+    }
+
+    /// Shares compiled decal-receiver pipelines across every renderer and view on one device
+    /// (`RenderDevice::shared_pipelines`, ADR-13683). Idempotent.
+    pub(crate) fn share_pipelines(
+        &mut self,
+        registry: &std::sync::Arc<crate::device_pipelines::DevicePipelines>,
+    ) {
+        if self.shared.is_none() {
+            self.shared = Some(registry.clone());
+        }
     }
 
     /// Builds every pass variant, the stamp buffers and the group for `skin` now, so the
@@ -537,6 +559,27 @@ impl DecalReceiver {
         if self.pipeline(depth, double_sided).is_some() {
             return Ok(());
         }
+        let key =
+            crate::device_pipelines::pipeline_key(&("decal receiver pipeline", depth, double_sided, SHADER));
+        if let Some(cached) = self
+            .shared
+            .as_ref()
+            .and_then(|reg| reg.get::<SharedDecalPipeline>(key))
+        {
+            if self.bgl.is_none() {
+                self.bgl = Some(cached.bgl);
+            }
+            if self.bgl_depth.is_none() {
+                self.bgl_depth = Some(cached.bgl_depth);
+            }
+            match (depth, double_sided) {
+                (true, false) => self.pipe_depth = Some(cached.pipeline),
+                (true, true) => self.pipe_depth_double = Some(cached.pipeline),
+                (false, false) => self.pipe_nodepth = Some(cached.pipeline),
+                (false, true) => self.pipe_nodepth_double = Some(cached.pipeline),
+            }
+            return Ok(());
+        }
         let device = &crate::device::TrackedDevice::observe(device);
         if self.bgl.is_none() {
             self.bgl = Some(device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -638,6 +681,18 @@ impl DecalReceiver {
         if let Some(err) = regia_core::tasks::block_on(error_scope.pop()) {
             return Err(RenderError::Shader(err.to_string()));
         }
+        let pipeline = if let (Some(reg), Some(bgl), Some(bgl_depth)) =
+            (self.shared.as_ref(), self.bgl.as_ref(), self.bgl_depth.as_ref())
+        {
+            reg.get_or_create(key, || SharedDecalPipeline {
+                bgl: bgl.clone(),
+                bgl_depth: bgl_depth.clone(),
+                pipeline: pipeline.clone(),
+            })
+            .pipeline
+        } else {
+            pipeline
+        };
         match (depth, double_sided) {
             (true, false) => self.pipe_depth = Some(pipeline),
             (true, true) => self.pipe_depth_double = Some(pipeline),
@@ -1291,5 +1346,26 @@ mod tests {
         assert_eq!(stamp_layer(true, 2), 2, "a rigid prop can be a character");
         assert_eq!(stamp_layer(false, 1), 1, "a skinned mesh can be static");
         assert_eq!(stamp_layer(true, 40), 31, "layers stay in the mask's 32 bits");
+    }
+
+    /// A second receiver sharing the same device pipeline registry compiles no new pipelines
+    /// after the first one has prewarmed all four variants.
+    #[test]
+    fn shared_registry_reuses_prewarmed_pipelines() {
+        let device = test_device();
+        let d = &device.device;
+        let mut first = DecalReceiver::default();
+        first.share_pipelines(device.shared_pipelines());
+        first.prewarm_pipelines(d).expect("first prewarm");
+
+        let before = crate::pipeline_cache::pipelines_created_on_this_thread();
+        let mut second = DecalReceiver::default();
+        second.share_pipelines(device.shared_pipelines());
+        second.prewarm_pipelines(d).expect("second prewarm");
+        let created = crate::pipeline_cache::pipelines_created_on_this_thread() - before;
+        assert_eq!(
+            created, 0,
+            "second receiver compiled {created} pipelines despite shared registry"
+        );
     }
 }

@@ -773,7 +773,9 @@ fn bundled_strings_are_localized_and_complete() {
         .lines()
         .filter_map(|l| l.split_once(" = ").map(|(k, _)| k))
         .collect();
-    assert_eq!(keys.len(), 6);
+    // Six screen strings plus the session pause's banner and countdown (`pause-by`,
+    // `pause-countdown`, ADR-11890).
+    assert_eq!(keys.len(), 8);
     for (locale, ftl) in BUNDLED_FTL {
         for key in &keys {
             assert!(
@@ -1128,5 +1130,195 @@ fn mutated_pause_policy_table_never_panics() {
     assert!(
         parsed > 0 && refused > 0,
         "the mutations reach both outcomes ({parsed}, {refused})"
+    );
+}
+
+/// Spec 124 § 7.1 (ADR-11890 item 7): with the session's multiplayer pause installed
+/// (`NetPausePlugin` and a `NetPause`), the pause key in a networked session is a press to the
+/// authority instead of a `networked_session` refusal. Nothing freezes locally until the authority
+/// freezes the world; then the screen shows (`PauseSource::Network`) with the pauser's banner, and
+/// the key's second press resumes through the authority's countdown.
+#[cfg(feature = "net")]
+#[test]
+fn a_networked_session_with_the_multiplayer_pause_presses_the_authority() {
+    use regia_net::pause::rules::{PausePolicy, PauseRight};
+    use regia_net::pause::{NetPause, NetPausePlugin};
+    use regia_net::plugin::NetPlugin;
+    use regia_net::runtime::{NetNode, server_add_peer};
+
+    let mut app = app(GamePauseConfig::enabled());
+    app.init_resource::<regia_render::SceneHold>();
+    app.add_plugins(NetPlugin {
+        mode: regia_net::NetMode::DedicatedServer,
+    })
+    .add_plugins(NetPausePlugin);
+    let policy = PausePolicy {
+        rights: vec![PauseRight::AnyPlayer],
+        ..PausePolicy::network_default()
+    };
+    app.insert_resource(NetPause::server(policy.resolve(60), policy.hash(), "coop"));
+    server_add_peer(app.world_mut(), regia_net::PeerId(1));
+    // Past the policy's minimum running time (`min_running_s` 5 s = 300 ticks at 60 Hz).
+    for _ in 0..400 {
+        app.update();
+    }
+    assert!(net_pause_installed(app.world()));
+    assert_eq!(pause_refusal(app.world()), None, "no networked_session refusal");
+    // The press goes to the authority; nothing is paused by it locally.
+    assert_eq!(pause_now(app.world_mut(), PauseSource::Agent), Ok(false));
+    assert!(!paused(&app));
+    assert_eq!(app.world().resource::<GamePause>().net_presses(), 1);
+    let mut frozen_at = None;
+    for _ in 0..10 {
+        app.update();
+        if paused(&app) {
+            frozen_at = Some(app.world().resource::<NetNode>().tick);
+            break;
+        }
+    }
+    let frozen_at = frozen_at.expect("the authority's freeze shows the pause");
+    assert_eq!(
+        app.world().resource::<GamePause>().source(),
+        Some(PauseSource::Network)
+    );
+    assert!(app.world().resource::<Time>().paused, "the world is frozen");
+    assert_eq!(screen_roots(&mut app), 1, "the pause screen shows");
+    assert!(
+        app.world().resource::<regia_render::SceneHold>().follows_pause(),
+        "settled: the world's pixels hold"
+    );
+    for _ in 0..30 {
+        app.update();
+    }
+    assert!(paused(&app));
+    assert_eq!(
+        app.world().resource::<NetNode>().tick,
+        frozen_at,
+        "no world tick while frozen"
+    );
+    // The key again: a Resume press, the countdown, then everyone resumes.
+    tap(&mut app, DEFAULT_PAUSE_KEY);
+    assert!(paused(&app), "the resume is the authority's");
+    assert_eq!(app.world().resource::<GamePause>().net_presses(), 2);
+    let mut resumed = false;
+    for _ in 0..1_000 {
+        app.update();
+        if !paused(&app) {
+            resumed = true;
+            break;
+        }
+    }
+    assert!(resumed, "the countdown ends the pause");
+    assert!(!app.world().resource::<Time>().paused);
+    app.update();
+    app.update();
+    assert_eq!(screen_roots(&mut app), 0, "the screen is gone");
+    assert!(
+        !app.world().resource::<regia_render::SceneHold>().follows_pause(),
+        "the resume lifts the hold the pause set"
+    );
+    assert!(
+        app.world().resource::<NetNode>().tick > frozen_at,
+        "the world runs again"
+    );
+}
+
+#[test]
+fn every_local_player_gets_the_pause_context_and_can_pause_and_resume() {
+    use regia_input::{DeviceAssignment, PlayerInputs};
+    use regia_platform::{GamepadButtonChanged, GamepadConnected};
+
+    let mut config = GamePauseConfig::enabled();
+    config.gamepad = Some(GamepadButton::Start);
+    let mut app = app(config);
+    app.insert_resource(
+        PlayerInputs::default()
+            .with(0, DeviceAssignment::KeyboardMouse)
+            .with(1, DeviceAssignment::Gamepad(42)),
+    );
+    app.world_mut()
+        .resource_mut::<InputContexts>()
+        .push(1, crate::player::GAMEPLAY_CONTEXT);
+    app.world_mut().write_message(GamepadConnected {
+        device: 42,
+        name: "Pad 1".into(),
+    });
+    app.update();
+
+    assert!(
+        app.world()
+            .resource::<InputContexts>()
+            .is_enabled(1, PAUSE_CONTEXT),
+        "player 1 receives the Pause context automatically"
+    );
+
+    // Player 1 presses Start to pause.
+    app.world_mut().write_message(GamepadButtonChanged {
+        device: 42,
+        button: GamepadButton::Start,
+        state: ButtonState::Pressed,
+        value: 1.0,
+    });
+    app.update();
+    app.world_mut().write_message(GamepadButtonChanged {
+        device: 42,
+        button: GamepadButton::Start,
+        state: ButtonState::Released,
+        value: 0.0,
+    });
+    app.update();
+    assert!(paused(&app), "player 1 can pause the game with Start");
+    assert!(
+        !app.world()
+            .resource::<InputContexts>()
+            .is_enabled(1, crate::player::GAMEPLAY_CONTEXT),
+        "player 1 gameplay context is suspended while paused"
+    );
+
+    // Player 1 presses Start again to resume.
+    app.world_mut().write_message(GamepadButtonChanged {
+        device: 42,
+        button: GamepadButton::Start,
+        state: ButtonState::Pressed,
+        value: 1.0,
+    });
+    app.update();
+    app.world_mut().write_message(GamepadButtonChanged {
+        device: 42,
+        button: GamepadButton::Start,
+        state: ButtonState::Released,
+        value: 0.0,
+    });
+    app.update();
+    assert!(!paused(&app), "player 1 can resume the game with Start");
+    assert!(
+        app.world()
+            .resource::<InputContexts>()
+            .is_enabled(1, crate::player::GAMEPLAY_CONTEXT),
+        "player 1 gameplay context is restored on resume"
+    );
+
+    // A second player joining mid-game via PlayerInputs also receives Pause on the next update.
+    app.world_mut()
+        .resource_mut::<PlayerInputs>()
+        .players
+        .insert(2, DeviceAssignment::Gamepad(99));
+    app.update();
+    assert!(
+        app.world()
+            .resource::<InputContexts>()
+            .is_enabled(2, PAUSE_CONTEXT),
+        "a player added mid-game receives the Pause context"
+    );
+
+    // Removing player 2 does not resurrect their context stack.
+    app.world_mut().resource_mut::<PlayerInputs>().players.remove(&2);
+    app.world_mut().resource_mut::<InputContexts>().remove_player(2);
+    app.update();
+    assert!(
+        !app.world()
+            .resource::<InputContexts>()
+            .is_enabled(2, PAUSE_CONTEXT),
+        "a removed player is not re-added"
     );
 }

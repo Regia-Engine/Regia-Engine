@@ -18,6 +18,12 @@
 //! Play-in-editor adds [`PieExtras`] to every process: `REGIA_PIE_LEVEL`, `REGIA_PIE_NET_MODE`,
 //! `REGIA_NET_CONDITIONER`, `REGIA_NET_CONDITIONER_SEED`, and for a windowed client
 //! `REGIA_CLIENT_TITLE` instead of `REGIA_CLIENT_OFFSCREEN`.
+//!
+//! Its per-instance settings (ADR-13432) add, per process: the row's extra arguments on the command
+//! line, and when set [`PIE_TAGS_ENV`], [`WINDOW_SIZE_ENV`], [`WINDOW_POS_ENV`], [`GAMEPAD_ENV`],
+//! [`AUDIO_DEVICE_ENV`], [`FIXED_FPS_ENV`] and (server) [`DEBUG_TINT_ENV`]. Its server gets
+//! `--console` and its clients [`PIE_CONSOLE_ENV`], so a console line the editor writes to their
+//! standard input reaches them.
 
 use std::net::SocketAddr;
 use std::path::Path;
@@ -48,6 +54,22 @@ pub const PIE_MODE_ENV: &str = "REGIA_PIE_NET_MODE";
 pub const CONDITIONER_ENV: &str = "REGIA_NET_CONDITIONER";
 /// The conditioner's seed.
 pub const CONDITIONER_SEED_ENV: &str = "REGIA_NET_CONDITIONER_SEED";
+/// A play-in-editor instance's tags, comma-separated.
+pub const PIE_TAGS_ENV: &str = "REGIA_PIE_TAGS";
+/// A windowed client's window size in logical pixels, `<width>x<height>`.
+pub const WINDOW_SIZE_ENV: &str = "REGIA_WINDOW_SIZE";
+/// A windowed client's window position in logical pixels, `<x>,<y>`.
+pub const WINDOW_POS_ENV: &str = "REGIA_WINDOW_POS";
+/// The gamepads an instance reads: `any`, `none` or a pad index.
+pub const GAMEPAD_ENV: &str = "REGIA_GAMEPAD";
+/// The audio output device name an instance asks for.
+pub const AUDIO_DEVICE_ENV: &str = "REGIA_AUDIO_DEVICE";
+/// A fixed frame rate in frames per second.
+pub const FIXED_FPS_ENV: &str = "REGIA_FIXED_FPS";
+/// The server's debug draw tint, `r,g,b,a` with 0 to 255 each.
+pub const DEBUG_TINT_ENV: &str = "REGIA_DEBUG_TINT";
+/// `1`: the client reads console lines from its standard input.
+pub const PIE_CONSOLE_ENV: &str = "REGIA_PIE_CONSOLE";
 
 /// One dev server process.
 #[derive(Debug, Clone)]

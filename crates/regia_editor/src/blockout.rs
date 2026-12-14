@@ -189,6 +189,27 @@ fn groups(world: &mut World) -> BTreeMap<String, Vec<Record>> {
     groups
 }
 
+/// The evaluated surface of blockout group `group` in world space, evaluated on the calling thread
+/// (the polygon-modeling "from blockout" seed, spec 127 § 5.9).
+///
+/// # Errors
+///
+/// When no brush is in `group`, the group evaluates to no triangles, or the evaluation fails.
+pub(crate) fn group_mesh(world: &mut World, group: &str) -> Result<crate::csg::Mesh, String> {
+    let _span = tracing::info_span!("regia_editor::blockout::group_mesh").entered();
+    let inputs: Vec<_> = groups(world)
+        .remove(group)
+        .ok_or_else(|| format!("no blockout brush is in group `{group}`"))?
+        .into_iter()
+        .map(|r| r.input)
+        .collect();
+    let mesh = crate::csg::evaluate_cancellable(&inputs, &|| false)?;
+    if mesh.triangles.is_empty() {
+        return Err("the group evaluates to no triangles".into());
+    }
+    Ok(mesh)
+}
+
 #[derive(Default)]
 struct GroupState {
     records: Vec<Record>,

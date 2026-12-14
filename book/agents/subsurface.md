@@ -175,3 +175,15 @@ Burley transport (ADR-2725, `ExtractOptions::subsurface`) is described in
 `crates/regia_render/tests/subsurface_frame.rs` holds the edge to the analytic response at every pixel and
 checks that energy stays, albedo detail stays sharp, light stays off silhouettes and off non-scattering
 neighbors, and that a frame that does not scatter is byte for byte the frame without the feature.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+material.set_subsurface {"entity": 4294967301, "profile": "skin", "tint": [1.0, 0.95, 0.9]}
+material.subsurface {"entity": 4294967301}
+render.set_subsurface {"enabled": false}
+render.subsurface
+```

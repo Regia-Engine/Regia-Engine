@@ -230,6 +230,12 @@ pub struct Resolution {
     pub open: Vec<String>,
     /// Why it is refused, in the order found (empty when orderable).
     pub reasons: Vec<Refusal>,
+    /// Non-refusal caveats outside the frozen shared option-graph schema's `reason.code` enum
+    /// (for example [`BUILD_CAVEAT_INCOMPLETE`], ADR-11555). Skipped by [`Self::to_json`] so
+    /// strict shared-schema readers see the unchanged frozen wire shape; exposed in
+    /// [`Self::to_agent_json`] (`caveats`) and carried into [`Self::to_build_json`] (`reasons`).
+    #[serde(skip_serializing)]
+    pub caveats: Vec<String>,
 }
 
 fn ser_cart_mode<S: serde::Serializer>(mode: &CartMode, s: S) -> Result<S::Ok, S::Error> {
@@ -237,13 +243,34 @@ fn ser_cart_mode<S: serde::Serializer>(mode: &CartMode, s: S) -> Result<S::Ok, S
 }
 
 impl Resolution {
+    /// Records a non-refusal caveat code (deduplicated) on the side channel without altering
+    /// [`Self::reasons`] or the frozen shared option-graph schema wire shape (ADR-11555).
+    pub fn record_caveat(&mut self, code: impl Into<String>) {
+        let code = code.into();
+        if !self.caveats.iter().any(|c| c == &code) {
+            self.caveats.push(code);
+        }
+    }
+
+    /// Records the [`BUILD_CAVEAT_INCOMPLETE`] caveat on the side channel (ADR-11555).
+    pub fn record_incomplete(&mut self) {
+        self.record_caveat(BUILD_CAVEAT_INCOMPLETE);
+    }
+
+    /// Whether [`BUILD_CAVEAT_INCOMPLETE`] is recorded on this resolution's caveat side channel.
+    #[must_use]
+    pub fn is_incomplete(&self) -> bool {
+        self.caveats.iter().any(|c| c == BUILD_CAVEAT_INCOMPLETE)
+    }
+
     /// The shared format: exactly the option graph schema's `resolution` fields, without `cost`.
     pub fn to_json(&self) -> Value {
         serde_json::to_value(self).unwrap_or(Value::Null)
     }
 
-    /// What `configurator.resolve` answers: [`Resolution::to_json`] plus `details`, each reason
-    /// with a sentence for a person.
+    /// What `configurator.resolve` answers: [`Resolution::to_json`] plus `details` (each refusal
+    /// with a sentence for a person) and `caveats` (non-refusal caveat codes outside the frozen
+    /// shared option-graph `reason.code` enum, ADR-11555).
     pub fn to_agent_json(&self) -> Value {
         let mut out = self.to_json();
         let details: Vec<Value> = self
@@ -256,12 +283,28 @@ impl Resolution {
             })
             .collect();
         out["details"] = Value::Array(details);
+        out["caveats"] = json!(self.caveats);
         out
     }
 
     /// The `resolution` object of a `jewelry.build/1` (no `product_key`, `picks`, `geometry_key` or
     /// `open`: the build holds the first three itself; the made-to-order line as its single-line text).
+    /// Non-refusal caveats recorded on [`Self::caveats`] (such as [`BUILD_CAVEAT_INCOMPLETE`]) are
+    /// appended to `reasons` as `{ "code": ... }`, which the `jewelry.build/1` schema already accepts.
     pub fn to_build_json(&self) -> Value {
+        let mut reasons: Vec<Value> = self
+            .reasons
+            .iter()
+            .filter_map(|r| serde_json::to_value(r).ok())
+            .collect();
+        for caveat in &self.caveats {
+            let already = reasons
+                .iter()
+                .any(|r| r.get("code").and_then(Value::as_str) == Some(caveat.as_str()));
+            if !already {
+                reasons.push(json!({ "code": caveat }));
+            }
+        }
         json!({
             "orderable": self.orderable,
             "variant_key": self.variant_key,
@@ -270,7 +313,7 @@ impl Resolution {
             "cart_lines": self.cart_lines,
             "made_to_order_line": self.made_to_order_line.as_ref().map(MadeToOrderLine::text),
             "statement": self.statement,
-            "reasons": self.reasons,
+            "reasons": reasons,
         })
     }
 }
@@ -633,6 +676,13 @@ pub(crate) fn resolve_indexed(
     index: Option<&VariantIndex<'_>>,
 ) -> Resolution {
     let cart_mode = product.cart_mode().unwrap_or(CartMode::ManualLine);
+    let base_caveats = || {
+        if product.is_incomplete() {
+            vec![BUILD_CAVEAT_INCOMPLETE.to_owned()]
+        } else {
+            Vec::new()
+        }
+    };
     let refused = |reasons: Vec<Refusal>, open: Vec<String>| Resolution {
         product_key: product.product_key.clone(),
         orderable: false,
@@ -646,6 +696,7 @@ pub(crate) fn resolve_indexed(
         geometry_key: None,
         open,
         reasons,
+        caveats: base_caveats(),
     };
 
     // 1. The product's status.
@@ -958,5 +1009,6 @@ pub(crate) fn resolve_indexed(
         geometry_key: Some(geometry_key(product, &resolved_for_key)),
         open: Vec::new(),
         reasons: Vec::new(),
+        caveats: base_caveats(),
     }
 }

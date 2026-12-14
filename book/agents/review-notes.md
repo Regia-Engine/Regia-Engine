@@ -77,3 +77,12 @@ undo/redo, invalid inputs and the Notes keyboard path. `cargo test -p regia_edit
 checks call/edit order, equal-clock ordering and keyboard target selection.
 `cargo test -p regia_asset_pipeline --lib cook_review_notes` checks stripped cooked payloads and streamed
 partitions. The package review-note test checks ordinary staging without an editor dependency.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+editor.activity {"since": 0.0}
+```

@@ -115,7 +115,7 @@ an ambient bed; replacement or mixing is a deliberate integration step.
 After placement, use the normal source/import/cook path in [spec 12](../specs/12-assets.md),
 create the spec 61 manifests and provenance sidecars with stable IDs, measure
 cooked budgets, and preserve the frozen formats. Any format change still needs
-its version, migrator and `regia upgrade-project` support. macOS is testing-only.
+its version, migrator and `regia upgrade-project` support. macOS is a shipping platform (ADR-8821; `crates/regia_platform/src/platform/macos.rs`).
 
 ## Validation and acceptance boundary
 

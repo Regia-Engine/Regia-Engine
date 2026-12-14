@@ -32,8 +32,8 @@ use anyhow::{Context, Result};
 use clap::{Args, ValueEnum};
 use regia_agent::bake_export::SunOverride;
 use regia_asset::lightmap::{
-    DEFAULT_HARD_EDGE_DEG, Lightmap, LightmapContents, LightmapEntryKey, LightmapLayout, SeamGeometry,
-    lightmap_version, seam_report,
+    DEFAULT_HARD_EDGE_DEG, Lightmap, LightmapContents, LightmapEntry, LightmapEntryKey, LightmapLayout,
+    MAX_LIGHTMAP_SIZE, MeshUnwrap, SeamGeometry, lightmap_version, seam_report,
 };
 use regia_asset_pipeline::lightmap_uv::{
     LightmapUvReport, LightmapUvSettings, UnwrapInput, build_atlas_layout, build_lightmap_layout,
@@ -41,7 +41,8 @@ use regia_asset_pipeline::lightmap_uv::{
 use regia_pt::bake_desc::{BUILTIN_SCENES, GiBakeDescription, builtin};
 use regia_pt::checkpoint::{BakeCheckpointKind, BakeCheckpointPlan, BakeCheckpointStats};
 use regia_pt::lightmap::{
-    LightmapBakeSettings, LightmapScene, bake_lightmap, bake_lightmap_checkpointed, quad_box_scene,
+    LightmapBakeSettings, LightmapScene, MeshLightmapRequest, bake_lightmap, bake_lightmap_checkpointed,
+    mesh_layout, quad_box_scene,
 };
 
 use super::bake_checkpoint::{self, CheckpointArgs};
@@ -57,6 +58,9 @@ pub enum UnwrapMode {
     Atlas,
     /// Planar charts packed as rectangles (`regia_asset_pipeline::lightmap_uv`, ADR-860).
     Charts,
+    /// Use each receiving mesh's authored `TEXCOORD_1` second UV set (SP-50,
+    /// `regia_pt::lightmap::mesh_layout`).
+    Uv2,
 }
 
 impl UnwrapMode {
@@ -66,6 +70,7 @@ impl UnwrapMode {
         match self {
             Self::Atlas => "atlas",
             Self::Charts => "charts",
+            Self::Uv2 => "uv2",
         }
     }
 }
@@ -162,6 +167,11 @@ pub struct BakeLightmapsArgs {
     /// The second-UV generator.
     #[arg(long, value_enum, default_value_t = UnwrapMode::Atlas)]
     pub unwrap: UnwrapMode,
+    /// Fixed square atlas side in texels (gutters included) for a single-receiver `--unwrap uv2`
+    /// bake, matching `regia_pt::lightmap::bake_mesh_lightmap` (SP-50). Default: derived from
+    /// `--density` and the receiver's surface area.
+    #[arg(long, value_name = "N")]
+    pub atlas_size: Option<u32>,
     /// Fail with `lightmap_seam_budget` when an entry's chart seams (`p95` step) pass this; the
     /// file is still written, so the seams can be inspected. Default: only report.
     #[arg(long, value_name = "F")]
@@ -504,6 +514,32 @@ fn check_min_area(args: &BakeLightmapsArgs) -> Result<(), LightmapCommandError> 
             format!("--min-area {} must be a number >= 0", args.min_area),
         ));
     }
+    if let Some(size) = args.atlas_size {
+        if args.unwrap != UnwrapMode::Uv2 {
+            return Err(LightmapCommandError::new(
+                "lightmap_uv_settings",
+                Some("atlas_size".into()),
+                "--atlas-size requires --unwrap uv2".to_string(),
+            ));
+        }
+        if size == 0 || size > MAX_LIGHTMAP_SIZE {
+            return Err(LightmapCommandError::new(
+                "lightmap_uv_settings",
+                Some("atlas_size".into()),
+                format!("--atlas-size {size} is outside 1..={MAX_LIGHTMAP_SIZE}"),
+            ));
+        }
+        if size <= args.padding.saturating_mul(2) {
+            return Err(LightmapCommandError::new(
+                "lightmap_uv_settings",
+                Some("atlas_size".into()),
+                format!(
+                    "--atlas-size {size} leaves no interior inside --padding {}",
+                    args.padding
+                ),
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -753,6 +789,317 @@ fn entity_entry_name(part: &InstancePart) -> String {
     format!("entity_{}_{}", part.key.entity, part.key.part)
 }
 
+/// Deterministic 16-hex-character BLAKE3 digest of an entry's UV2 coordinates (little-endian
+/// `f32` pairs), reported in `--inspect`, `--dry-run`, and bake JSON (SP-50).
+#[must_use]
+pub fn uv2_hash_hex(uv: &[[f32; 2]]) -> String {
+    use std::fmt::Write as _;
+    let mut hasher = blake3::Hasher::new();
+    for &[u, v] in uv {
+        hasher.update(&u.to_le_bytes());
+        hasher.update(&v.to_le_bytes());
+    }
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(16);
+    for b in &digest.as_bytes()[..8] {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+/// Builds a lightmap layout directly from each receiver's authored `TEXCOORD_1` second UV set
+/// (SP-50): a single receiver delegates directly to [`regia_pt::lightmap::mesh_layout`] (so
+/// `--unwrap uv2` produces the exact layout and texels of `bake_mesh_lightmap`), while multiple
+/// receivers each get one tile on an atlas page with `args.padding` gutters, fitted to the
+/// bounding box of the receiver's authored coordinates ([`authored_uv_bounds`]). `level` (a
+/// `--scene` bake, whose receivers are cooked meshes) picks the remedy `lightmap_uv_missing` names.
+fn build_authored_uv2_layout(
+    flat: &LightmapScene,
+    receivers: &[usize],
+    names: &[String],
+    density: &[EntryDensity],
+    args: &BakeLightmapsArgs,
+    level: bool,
+) -> Result<(LightmapLayout, LightmapUvReport), LightmapCommandError> {
+    if receivers.is_empty() {
+        return Err(LightmapCommandError::new(
+            "lightmap_uv_empty",
+            None,
+            "no receiving mesh to bake with --unwrap uv2",
+        ));
+    }
+    for (&k, name) in receivers.iter().zip(names) {
+        let inst = &flat.instances()[k];
+        if inst.uv2.is_empty() || inst.uv2.len() != inst.positions.len() {
+            // A level bakes from cooked meshes, which carry no UV2: authoring a glTF cannot help.
+            let remedy = if level {
+                "a level bakes from cooked meshes, which carry no TEXCOORD_1; use --unwrap atlas or charts"
+            } else {
+                "use --unwrap atlas or charts, or author TEXCOORD_1 in the source glTF"
+            };
+            return Err(LightmapCommandError::new(
+                "lightmap_uv_missing",
+                Some(name.clone()),
+                format!("entry `{name}` has no authored TEXCOORD_1 second UV set ({remedy})"),
+            ));
+        }
+        if inst
+            .uv2
+            .iter()
+            .flatten()
+            .any(|v| !v.is_finite() || *v < 0.0 || *v > 1.0)
+        {
+            return Err(LightmapCommandError::new(
+                "lightmap_uv_invalid_mesh",
+                Some(name.clone()),
+                format!("entry `{name}` has a TEXCOORD_1 coordinate outside 0..=1"),
+            ));
+        }
+    }
+    let padding = args.padding;
+    let min_side = padding.saturating_mul(2).saturating_add(1);
+    if receivers.len() == 1 {
+        let k = receivers[0];
+        let inst = &flat.instances()[k];
+        let area = surface_area(&inst.positions, &inst.indices) as f32;
+        let side = match args.atlas_size {
+            Some(size) => size,
+            None => {
+                let inner = (area.sqrt() * args.density * density[0].density_scale)
+                    .ceil()
+                    .max(1.0) as u32;
+                inner
+                    .saturating_add(padding.saturating_mul(2))
+                    .clamp(min_side, args.max_atlas)
+            }
+        };
+        let req = MeshLightmapRequest {
+            instance: k,
+            name: &names[0],
+            uv: &inst.uv2,
+            size: [side, side],
+            padding,
+        };
+        let layout = mesh_layout(flat, &req).map_err(|e| {
+            LightmapCommandError::new("lightmap_uv_invalid_mesh", Some(names[0].clone()), e.to_string())
+        })?;
+        let report = LightmapUvReport {
+            width: layout.width,
+            height: layout.height,
+            pages: 1,
+            charts: 1,
+            fit_scale: 1.0,
+            attempts: 1,
+            chart_fill: 1.0,
+            rect_fill: 1.0,
+            degenerate_triangles: 0,
+            generator: "uv2",
+        };
+        return Ok((layout, report));
+    }
+
+    if args.atlas_size.is_some() {
+        return Err(LightmapCommandError::new(
+            "lightmap_uv_settings",
+            Some("atlas_size".into()),
+            "--atlas-size applies to a single receiver (select one with --instance K, or omit --atlas-size to use --density)",
+        ));
+    }
+
+    // Multiple receivers with authored TEXCOORD_1: fit each receiver's tile to the bounding box
+    // of its authored UV2 (`authored_uv_bounds`), so a layout that leaves part of the unit square
+    // empty spends no texels there, keep the box's aspect ratio so the texels stay square, and
+    // shelf-pack the tiles into one atlas up to `max_atlas`, lowering `fit_scale` if needed.
+    let areas: Vec<f32> = receivers
+        .iter()
+        .map(|&k| {
+            let inst = &flat.instances()[k];
+            surface_area(&inst.positions, &inst.indices) as f32
+        })
+        .collect();
+    let bounds: Vec<[f32; 4]> = receivers
+        .iter()
+        .map(|&k| authored_uv_bounds(&flat.instances()[k].uv2))
+        .collect();
+    let max_side = args.max_atlas.min(MAX_LIGHTMAP_SIZE);
+    let mut fit_scale = 1.0_f32;
+    let mut attempts = 0_u32;
+    let packed = loop {
+        attempts += 1;
+        let sizes: Vec<[u32; 2]> = areas
+            .iter()
+            .zip(&bounds)
+            .zip(density)
+            .map(|((&area, &uv_box), d)| {
+                let [iw, ih] =
+                    authored_tile_interior(area, uv_box, args.density * d.density_scale * fit_scale);
+                let gutters = padding.saturating_mul(2);
+                [
+                    iw.saturating_add(gutters).clamp(min_side, max_side),
+                    ih.saturating_add(gutters).clamp(min_side, max_side),
+                ]
+            })
+            .collect();
+        // Tallest tiles first, so a row is never taller than the tile that opened it.
+        let mut order: Vec<usize> = (0..receivers.len()).collect();
+        order.sort_by(|&a, &b| {
+            sizes[b][1]
+                .cmp(&sizes[a][1])
+                .then(sizes[b][0].cmp(&sizes[a][0]))
+                .then(a.cmp(&b))
+        });
+        let mut rects = vec![[0u32; 4]; receivers.len()];
+        let (mut cursor_x, mut cursor_y, mut row_h, mut atlas_w) = (0u32, 0u32, 0u32, 0u32);
+        let mut fits = true;
+        for idx in order {
+            let [w, h] = sizes[idx];
+            if cursor_x.saturating_add(w) > max_side {
+                cursor_x = 0;
+                cursor_y = cursor_y.saturating_add(row_h);
+                row_h = 0;
+            }
+            if cursor_y.saturating_add(h) > max_side {
+                fits = false;
+                break;
+            }
+            rects[idx] = [cursor_x, cursor_y, w, h];
+            cursor_x += w;
+            atlas_w = atlas_w.max(cursor_x);
+            row_h = row_h.max(h);
+        }
+        let atlas_h = cursor_y.saturating_add(row_h);
+        if fits && atlas_w > 0 && atlas_h > 0 {
+            break (atlas_w, atlas_h, rects);
+        }
+        if attempts >= 12 {
+            return Err(LightmapCommandError::new(
+                "lightmap_uv_atlas_full",
+                None,
+                format!(
+                    "authored TEXCOORD_1 entries do not fit {max_side}x{max_side} even after scaling down"
+                ),
+            ));
+        }
+        fit_scale *= 0.75;
+    };
+
+    let (atlas_w, atlas_h, rects) = packed;
+    let mut entries = Vec::with_capacity(receivers.len());
+    let mut unwraps = Vec::with_capacity(receivers.len());
+    let mut rect_texels = 0u64;
+    for (i, (&k, name)) in receivers.iter().zip(names).enumerate() {
+        let inst = &flat.instances()[k];
+        let [rx, ry, rw, rh] = rects[i];
+        let iw = rw.saturating_sub(padding.saturating_mul(2)).max(1);
+        let ih = rh.saturating_sub(padding.saturating_mul(2)).max(1);
+        let [bu0, bv0, bu1, bv1] = bounds[i];
+        let (bw, bh) = (bu1 - bu0, bv1 - bv0);
+        // Rect-local UV (the baker places texel = rect origin + uv × rect size) with the tile's
+        // gutter inset: the authored box fills the interior, the way the unit square fills a
+        // square tile; and a `scale_offset` that maps it onto the atlas for the runtime, the same
+        // pair `try_layout` writes for chart layouts.
+        let uv: Vec<[f32; 2]> = inst
+            .uv2
+            .iter()
+            .map(|q| {
+                let u = (padding as f32 + (q[0] - bu0) * (iw as f32 / bw)) / rw as f32;
+                let v = (padding as f32 + (q[1] - bv0) * (ih as f32 / bh)) / rh as f32;
+                [u, v]
+            })
+            .collect();
+        let (aw, ah) = (f64::from(atlas_w), f64::from(atlas_h));
+        let scale_offset = [
+            (f64::from(rw) / aw) as f32,
+            (f64::from(rh) / ah) as f32,
+            (f64::from(rx) / aw) as f32,
+            (f64::from(ry) / ah) as f32,
+        ];
+        let vertices = inst.positions.len() as u32;
+        let area = areas[i];
+        let texels_per_metre = if area > 0.0 {
+            (iw as f32 * ih as f32 / area).sqrt()
+        } else {
+            0.0
+        };
+        rect_texels += u64::from(rw) * u64::from(rh);
+        entries.push(LightmapEntry {
+            name: name.clone(),
+            source_vertices: vertices,
+            rect: [rx, ry, rw, rh],
+            scale_offset,
+            vertex_count: 0,
+            index_count: 0,
+            first_vertex: 0,
+            first_index: 0,
+            charts: 1,
+            area_m2: area,
+            texels_per_metre,
+            key: None,
+            seams: None,
+            page: 0,
+        });
+        unwraps.push(MeshUnwrap {
+            xref: (0..vertices).collect(),
+            uv,
+            indices: inst.indices.clone(),
+        });
+    }
+    let total_texels = (u64::from(atlas_w) * u64::from(atlas_h)).max(1);
+    let fill = (rect_texels as f64 / total_texels as f64) as f32;
+    let layout = LightmapLayout {
+        width: atlas_w,
+        height: atlas_h,
+        density: args.density * fit_scale,
+        padding,
+        entries,
+        unwraps,
+    };
+    let report = LightmapUvReport {
+        width: atlas_w,
+        height: atlas_h,
+        pages: 1,
+        charts: receivers.len(),
+        fit_scale,
+        attempts,
+        chart_fill: fill,
+        rect_fill: fill,
+        degenerate_triangles: 0,
+        generator: "uv2",
+    };
+    Ok((layout, report))
+}
+
+/// The bounding box `[min_u, min_v, max_u, max_v]` of a receiver's authored `TEXCOORD_1`, or the
+/// unit square when the box has no area (every authored coordinate on one line or on one point):
+/// such a layout has no shape of its own to fit, so it takes the square tile.
+fn authored_uv_bounds(uv2: &[[f32; 2]]) -> [f32; 4] {
+    let mut bounds = [f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
+    for q in uv2 {
+        bounds[0] = bounds[0].min(q[0]);
+        bounds[1] = bounds[1].min(q[1]);
+        bounds[2] = bounds[2].max(q[0]);
+        bounds[3] = bounds[3].max(q[1]);
+    }
+    let (w, h) = (bounds[2] - bounds[0], bounds[3] - bounds[1]);
+    if w > f32::EPSILON && h > f32::EPSILON {
+        bounds
+    } else {
+        [0.0, 0.0, 1.0, 1.0]
+    }
+}
+
+/// The interior size of a receiver's tile in texels (at least 1 a side): the box gets the square
+/// tile's texel count (`area x density²`) shared out in its own aspect ratio, so a box half as
+/// wide as it is high gets an interior half as wide as it is high and the texels stay square.
+fn authored_tile_interior(area: f32, bounds: [f32; 4], density: f32) -> [u32; 2] {
+    let aspect = ((bounds[2] - bounds[0]) / (bounds[3] - bounds[1])).sqrt();
+    let side = area.sqrt() * density;
+    [
+        (side * aspect).ceil().max(1.0) as u32,
+        (side / aspect).ceil().max(1.0) as u32,
+    ]
+}
+
 /// Flattens `scene` and lays out one entry per receiving instance (`instance_<k>`, every instance
 /// that is neither emissive nor unlit and has triangles), or only the instances `--instance`
 /// names. With `parts` (a level) an entry is named and keyed after its entity, an instance with no
@@ -856,10 +1203,14 @@ pub fn lay_out(
         .collect();
     let settings = uv_settings(args);
     let (mut layout, report) = match args.unwrap {
-        UnwrapMode::Atlas => build_atlas_layout(&inputs, &settings, args.threads),
-        UnwrapMode::Charts => build_lightmap_layout(&inputs, &settings),
-    }
-    .map_err(|e| LightmapCommandError::new(e.code, None, e.message))?;
+        UnwrapMode::Atlas => build_atlas_layout(&inputs, &settings, args.threads)
+            .map_err(|e| LightmapCommandError::new(e.code, None, e.message))?,
+        UnwrapMode::Charts => build_lightmap_layout(&inputs, &settings)
+            .map_err(|e| LightmapCommandError::new(e.code, None, e.message))?,
+        UnwrapMode::Uv2 => {
+            build_authored_uv2_layout(&flat, &receivers, &names, &density, args, parts.is_some())?
+        }
+    };
     for (entry, &k) in layout.entries.iter_mut().zip(&receivers) {
         entry.key = part_of(k).map(|part| part.key);
     }
@@ -1138,6 +1489,7 @@ fn entries_json(layout: &LightmapLayout, receivers: &[usize], parts: Option<&[In
                 "vertices": u.xref.len(),
                 "area_m2": e.area_m2,
                 "texels_per_metre": e.texels_per_metre,
+                "uv2_hash": uv2_hash_hex(&u.uv),
             })
         })
         .collect()
@@ -1177,6 +1529,7 @@ pub fn inspect(path: &Path) -> Result<Value, LightmapCommandError> {
                 "texels_per_metre": e.texels_per_metre,
                 "meshlet_bytes": map.entry_meshlets(k).map_or(0, <[u8]>::len),
                 "source_hash": map.source_hash(k),
+                "uv2_hash": map.unwraps.get(k).map(|u| uv2_hash_hex(&u.uv)),
             })
         })
         .collect();
@@ -1306,6 +1659,7 @@ pub fn execute(args: &BakeLightmapsArgs) -> Result<Value, LightmapCommandError> 
     let entries = entries_json(&laid.layout, &laid.receivers, parts);
     let mut settings = json!({
         "unwrap": args.unwrap.name(),
+        "atlas_size": args.atlas_size,
         "backend": if args.gpu { "gpu" } else { "cpu" },
         "seam_budget": args.seam_budget,
         "density": args.density,
@@ -1620,6 +1974,7 @@ mod tests {
             project: None,
             sun: None,
             unwrap: UnwrapMode::Atlas,
+            atlas_size: None,
             seam_budget: None,
             out: None,
             density: 32.0,
@@ -2879,5 +3234,521 @@ mod tests {
         assert_eq!(out["density"]["auto"], true);
         assert_eq!(out["settings"]["crease_placement"], true);
         assert_eq!(out["settings"]["stitch_seams"], true);
+    }
+
+    /// With two receivers, `--unwrap uv2` gives each receiver's authored UV space its own tile. The
+    /// baker (`prepare_tasks`: texel = rect origin + local UV × rect size) and the runtime
+    /// (`Lightmap::sample_entry` / `receiver_uv2`: atlas UV = local UV × scale + offset) must both
+    /// put an authored UV `q` at the same texel, inside its own tile's gutter:
+    /// `rect origin + padding + q × interior` for a receiver that fills the unit square.
+    #[test]
+    fn two_receiver_uv2_tiles_bake_and_sample_each_authored_uv_in_its_own_tile() {
+        use regia_core::glam::Mat4;
+        use regia_pt::{PtCamera, PtMaterial, PtMesh, PtScene, PtSky};
+        let quad = |half: f32, x: f32| PtMesh {
+            positions: vec![
+                [x - half, 0.0, -half],
+                [x + half, 0.0, -half],
+                [x + half, 0.0, half],
+                [x - half, 0.0, half],
+            ],
+            normals: vec![[0.0, 1.0, 0.0]; 4],
+            uv2: vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
+            indices: vec![0, 2, 1, 0, 3, 2],
+            ..PtMesh::default()
+        };
+        let mut s = PtScene::new(PtCamera::pinhole([0.0, 2.0, 3.0], [0.0; 3], 1.0, 4, 4));
+        let big = s.add_mesh(quad(1.0, 0.0));
+        let small = s.add_mesh(quad(0.5, 3.0));
+        let grey = s.add_material(PtMaterial::lambert([0.5; 3]));
+        s.add_instance(big, grey, Mat4::IDENTITY);
+        s.add_instance(small, grey, Mat4::IDENTITY);
+        s.sky = PtSky::Uniform([1.0; 3]);
+
+        let mut a = args("unused");
+        a.unwrap = UnwrapMode::Uv2;
+        a.density = 16.0;
+        a.padding = 2;
+        a.auto_density = Switch::Off;
+        let laid = lay_out(&s, &a, None).expect("lay out");
+        let layout = &laid.layout;
+        assert_eq!(layout.entries.len(), 2);
+        let (aw, ah) = (layout.width as f32, layout.height as f32);
+        let p = a.padding as f32;
+        let authored = [[0.0f32, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+        for (e, (entry, unwrap)) in layout.entries.iter().zip(&layout.unwraps).enumerate() {
+            let [rx, ry, rw, rh] = entry.rect.map(|v| v as f32);
+            assert!(rx + rw <= aw && ry + rh <= ah, "entry {e} rect {:?}", entry.rect);
+            let so = entry.scale_offset;
+            for (v, (local, q)) in unwrap.uv.iter().zip(authored).enumerate() {
+                assert!(
+                    local.iter().all(|c| (0.0..=1.0).contains(c)),
+                    "entry {e} vertex {v}: stored UV {local:?} is rect-local 0..1"
+                );
+                let want = [rx + p + q[0] * (rw - 2.0 * p), ry + p + q[1] * (rh - 2.0 * p)];
+                let baked = [rx + local[0] * rw, ry + local[1] * rh];
+                let sampled = [(local[0] * so[0] + so[2]) * aw, (local[1] * so[1] + so[3]) * ah];
+                for c in 0..2 {
+                    assert!(
+                        (baked[c] - want[c]).abs() < 1e-3,
+                        "entry {e} vertex {v}: baker texel {baked:?}, want {want:?}"
+                    );
+                    assert!(
+                        (sampled[c] - want[c]).abs() < 1e-3,
+                        "entry {e} vertex {v}: runtime texel {sampled:?}, want {want:?}"
+                    );
+                }
+            }
+        }
+        // The two tiles differ in size with the meshes' areas (2 m and 1 m sides at 16 texels/m).
+        assert_eq!(layout.entries[0].rect[2], 32 + 4);
+        assert_eq!(layout.entries[1].rect[2], 16 + 4);
+    }
+
+    /// Two `--unwrap uv2` receivers baked by the real baker (`bake_lightmap`) and read back by
+    /// the runtime's lookups (`Lightmap::receiver_uv2`, `Lightmap::sample_entry`): receiver 0 lies
+    /// under a wide plate and stays dark, receiver 1 sees the open sky. At authored points inside
+    /// each receiver's `[0.25, 0.75]^2`, the texel the runtime reads must be one the baker baked,
+    /// and its light must be that receiver's: dark for 0, lit for 1. Baker and runtime disagreeing
+    /// on the UV space (atlas-wide UV2 under an identity `scale_offset`) reads empty texels or the
+    /// other tile.
+    #[test]
+    fn two_receiver_uv2_bake_reads_back_each_receivers_own_light() {
+        use regia_asset::lightmap::Coverage;
+        use regia_core::glam::Mat4;
+        use regia_pt::{PtCamera, PtMaterial, PtMesh, PtScene, PtSky};
+        let quad = |half: f32, x: f32, y: f32, up: bool| PtMesh {
+            positions: vec![
+                [x - half, y, -half],
+                [x + half, y, -half],
+                [x + half, y, half],
+                [x - half, y, half],
+            ],
+            normals: vec![[0.0, if up { 1.0 } else { -1.0 }, 0.0]; 4],
+            uv2: UNIT_SQUARE.to_vec(),
+            indices: if up {
+                vec![0, 2, 1, 0, 3, 2]
+            } else {
+                vec![0, 1, 2, 0, 2, 3]
+            },
+            ..PtMesh::default()
+        };
+        let mut scene = PtScene::new(PtCamera::pinhole([0.0, 2.0, 3.0], [0.0; 3], 1.0, 4, 4));
+        let grey = scene.add_material(PtMaterial::lambert([0.5; 3]));
+        let shaded = scene.add_mesh(quad(1.0, 0.0, 0.0, true));
+        let open = scene.add_mesh(quad(0.5, 10.0, 0.0, true));
+        let plate = scene.add_mesh(quad(4.0, 0.0, 0.2, false));
+        scene.add_instance(shaded, grey, Mat4::IDENTITY);
+        scene.add_instance(open, grey, Mat4::IDENTITY);
+        scene.add_instance(plate, grey, Mat4::IDENTITY);
+        scene.sky = PtSky::Uniform([1.0; 3]);
+
+        let mut a = args("unused");
+        a.unwrap = UnwrapMode::Uv2;
+        a.instances = vec![0, 1];
+        a.density = 8.0;
+        a.padding = 2;
+        a.auto_density = Switch::Off;
+        a.samples = 32;
+        a.bounces = 1;
+        a.no_filter = true;
+        a.denoise = DenoiseMode::Off;
+        let laid = lay_out(&scene, &a, None).expect("lay out");
+        assert_eq!(laid.receivers, vec![0, 1]);
+        assert_eq!(
+            laid.layout.entries.len(),
+            2,
+            "two receivers take the multi-receiver path"
+        );
+        let (map, _) = bake_lightmap(
+            &laid.scene,
+            laid.layout,
+            &laid.receivers,
+            &bake_settings(&a),
+            |_, _| {},
+        )
+        .expect("bakes");
+
+        let mut light = [Vec::new(), Vec::new()];
+        for (e, reads) in light.iter_mut().enumerate() {
+            let local = &map.unwraps[e].uv;
+            let atlas = map.receiver_uv2(e).expect("entry has an unwrap");
+            // Vertex v carries UNIT_SQUARE[v]: corner 0 is the authored origin, 1 the +u corner,
+            // 3 the +v corner; both lookups are affine in the authored UV.
+            let at = |c: &[[f32; 2]], s: f32, t: f32| {
+                [
+                    c[0][0] + s * (c[1][0] - c[0][0]) + t * (c[3][0] - c[0][0]),
+                    c[0][1] + s * (c[1][1] - c[0][1]) + t * (c[3][1] - c[0][1]),
+                ]
+            };
+            for s in [0.25f32, 0.5, 0.75] {
+                for t in [0.25f32, 0.5, 0.75] {
+                    let uv = at(&atlas, s, t);
+                    let (x, y) = (
+                        (uv[0] * map.width as f32) as u32,
+                        (uv[1] * map.height as f32) as u32,
+                    );
+                    assert_eq!(
+                        map.coverage_at(x, y),
+                        Coverage::BAKED,
+                        "entry {e} authored ({s}, {t}): the runtime reads texel ({x}, {y}), which the baker did not bake"
+                    );
+                    reads.push(map.sample_entry(e, at(local, s, t))[1]);
+                }
+            }
+        }
+        let shaded_max = light[0].iter().copied().fold(0.0f32, f32::max);
+        let open_min = light[1].iter().copied().fold(f32::INFINITY, f32::min);
+        assert!(open_min > 0.0, "open receiver reads no light: {:?}", light[1]);
+        assert!(
+            shaded_max < 0.1 * open_min,
+            "shaded receiver reads {shaded_max}, open receiver {open_min}: a lookup reached the other tile"
+        );
+    }
+
+    /// The unit square, one corner per vertex: an authored `TEXCOORD_1` that fills its tile.
+    const UNIT_SQUARE: [[f32; 2]; 4] = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+
+    /// `count` upward quads of half-extent `half` side by side along X with a `gap` between
+    /// them, every vertex carrying `authored` as its UV2; all lambert receivers.
+    fn uv2_quad_row(count: usize, half: f32, gap: f32, authored: [[f32; 2]; 4]) -> regia_pt::PtScene {
+        use regia_core::glam::Mat4;
+        let mut s = regia_pt::PtScene::new(regia_pt::PtCamera::pinhole([0.0, 2.0, 3.0], [0.0; 3], 1.0, 4, 4));
+        let grey = s.add_material(regia_pt::PtMaterial::lambert([0.5; 3]));
+        for k in 0..count {
+            let x = k as f32 * (2.0 * half + gap);
+            let mesh = s.add_mesh(regia_pt::PtMesh {
+                positions: vec![
+                    [x - half, 0.0, -half],
+                    [x + half, 0.0, -half],
+                    [x + half, 0.0, half],
+                    [x - half, 0.0, half],
+                ],
+                normals: vec![[0.0, 1.0, 0.0]; 4],
+                uv2: authored.to_vec(),
+                indices: vec![0, 2, 1, 0, 3, 2],
+                ..regia_pt::PtMesh::default()
+            });
+            s.add_instance(mesh, grey, Mat4::IDENTITY);
+        }
+        s.sky = regia_pt::PtSky::Uniform([1.0; 3]);
+        s
+    }
+
+    /// `--atlas-size` is a command-level setting (SP-50): it means something only with
+    /// `--unwrap uv2`, must fit the atlas limit and must leave an interior inside the padding.
+    #[test]
+    fn uv2_atlas_size_is_checked_before_any_layout() {
+        let mut a = args("unused");
+        a.atlas_size = Some(64);
+        let e = check_uv_args(&a).expect_err("--atlas-size without --unwrap uv2");
+        assert_eq!(
+            (e.code, e.path.as_deref()),
+            ("lightmap_uv_settings", Some("atlas_size"))
+        );
+        a.unwrap = UnwrapMode::Uv2;
+        for size in [0, MAX_LIGHTMAP_SIZE + 1, a.padding * 2] {
+            a.atlas_size = Some(size);
+            let e = check_uv_args(&a).expect_err("out of range, or no interior");
+            assert_eq!(
+                (e.code, e.path.as_deref()),
+                ("lightmap_uv_settings", Some("atlas_size"))
+            );
+        }
+        // One interior texel inside the padding is enough.
+        a.atlas_size = Some(a.padding * 2 + 1);
+        assert!(check_uv_args(&a).is_ok());
+    }
+
+    /// An authored `TEXCOORD_1` outside the unit square (or not a number) cannot be mapped onto
+    /// a tile: the entry is named, before any layout is built.
+    #[test]
+    fn uv2_refuses_an_authored_coordinate_outside_the_unit_square() {
+        for bad in [[1.5f32, 0.5], [0.0, -0.25], [f32::NAN, 0.0]] {
+            let mut authored = UNIT_SQUARE;
+            authored[2] = bad;
+            let s = uv2_quad_row(1, 1.0, 0.0, authored);
+            let mut a = args("unused");
+            a.unwrap = UnwrapMode::Uv2;
+            let e = match lay_out(&s, &a, None) {
+                Err(e) => e,
+                Ok(_) => panic!("an authored UV outside 0..=1 must not lay out"),
+            };
+            assert_eq!(
+                (e.code, e.path.as_deref()),
+                ("lightmap_uv_invalid_mesh", Some("instance_0"))
+            );
+            assert!(e.message.contains("outside 0..=1"), "{}", e.message);
+        }
+    }
+
+    /// `--atlas-size` sizes the one atlas a single receiver fills; with several receivers the
+    /// tiles are sized from `--density` instead, and the flag is refused naming itself.
+    #[test]
+    fn uv2_atlas_size_needs_a_single_receiver() {
+        let s = uv2_quad_row(2, 1.0, 1.0, UNIT_SQUARE);
+        let mut a = args("unused");
+        a.unwrap = UnwrapMode::Uv2;
+        a.atlas_size = Some(64);
+        let e = match lay_out(&s, &a, None) {
+            Err(e) => e,
+            Ok(_) => panic!("--atlas-size with two receivers must be refused"),
+        };
+        assert_eq!(
+            (e.code, e.path.as_deref()),
+            ("lightmap_uv_settings", Some("atlas_size"))
+        );
+        assert!(e.message.contains("single receiver"), "{}", e.message);
+        // Without the flag the same scene lays out.
+        a.atlas_size = None;
+        let laid = lay_out(&s, &a, None).expect("two receivers tile the atlas");
+        assert_eq!(laid.layout.entries.len(), 2);
+    }
+
+    /// Tiles already at their smallest (one interior texel plus the gutter) cannot shrink any
+    /// further: 25 of them fill a 16 texel atlas (five rows of five) and the 26th is refused
+    /// with `lightmap_uv_atlas_full` instead of a layout that overflows.
+    #[test]
+    fn uv2_atlas_full_when_the_tiles_cannot_shrink_further() {
+        let mut a = args("unused");
+        a.unwrap = UnwrapMode::Uv2;
+        a.density = 1.0;
+        a.padding = 1;
+        a.max_atlas = 16;
+        a.auto_density = Switch::Off;
+        // A 2 cm quad at 1 texel/m: ceil(sqrt(area)) is one interior texel, three with the gutter.
+        let fits = uv2_quad_row(25, 0.01, 0.01, UNIT_SQUARE);
+        let laid = lay_out(&fits, &a, None).expect("25 minimal tiles fit a 16 texel atlas");
+        assert_eq!(laid.layout.entries.len(), 25);
+        assert!(
+            laid.layout
+                .entries
+                .iter()
+                .all(|e| e.rect[2] == 3 && e.rect[3] == 3),
+            "every tile is 3x3"
+        );
+        let over = uv2_quad_row(26, 0.01, 0.01, UNIT_SQUARE);
+        let e = match lay_out(&over, &a, None) {
+            Err(e) => e,
+            Ok(_) => panic!("26 minimal tiles must not fit a 16 texel atlas"),
+        };
+        assert_eq!((e.code, e.path.as_deref()), ("lightmap_uv_atlas_full", None));
+    }
+
+    /// The baker's texel of an authored UV `q` (rect origin + local UV × rect size) and the
+    /// runtime's (local UV × scale + offset, times the atlas size) both equal
+    /// `rect origin + padding + (q - box origin) × interior / box size` for entry `e` of a
+    /// multi-receiver `--unwrap uv2` layout whose authored coordinates fill `bounds`.
+    fn assert_tile_maps_box(
+        layout: &LightmapLayout,
+        e: usize,
+        authored: &[[f32; 2]],
+        bounds: [f32; 4],
+        padding: f32,
+    ) {
+        let entry = &layout.entries[e];
+        let unwrap = &layout.unwraps[e];
+        let [rx, ry, rw, rh] = entry.rect.map(f64::from);
+        let (aw, ah) = (f64::from(layout.width), f64::from(layout.height));
+        let p = f64::from(padding);
+        let (bw, bh) = (f64::from(bounds[2] - bounds[0]), f64::from(bounds[3] - bounds[1]));
+        let (iw, ih) = (rw - 2.0 * p, rh - 2.0 * p);
+        let so = entry.scale_offset.map(f64::from);
+        assert!(
+            rx + rw <= aw && ry + rh <= ah,
+            "entry {e} rect {:?} leaves the atlas",
+            entry.rect
+        );
+        for (v, (local, q)) in unwrap.uv.iter().zip(authored).enumerate() {
+            let local = local.map(f64::from);
+            assert!(
+                local.iter().all(|c| (0.0..=1.0).contains(c)),
+                "entry {e} vertex {v}: stored UV {local:?} is rect-local 0..1"
+            );
+            let want = [
+                rx + p + f64::from(q[0] - bounds[0]) * iw / bw,
+                ry + p + f64::from(q[1] - bounds[1]) * ih / bh,
+            ];
+            let baked = [rx + local[0] * rw, ry + local[1] * rh];
+            let sampled = [(local[0] * so[0] + so[2]) * aw, (local[1] * so[1] + so[3]) * ah];
+            for c in 0..2 {
+                assert!(
+                    (baked[c] - want[c]).abs() < 1e-3,
+                    "entry {e} vertex {v}: baker texel {baked:?}, want {want:?}"
+                );
+                assert!(
+                    (sampled[c] - want[c]).abs() < 1e-3,
+                    "entry {e} vertex {v}: runtime texel {sampled:?}, want {want:?}"
+                );
+            }
+        }
+    }
+
+    /// A receiver whose authored layout does not fill the unit square gets a tile fitted to the
+    /// bounding box of its coordinates, in the box's aspect ratio: the square tile's texel count
+    /// on the receiver's area, none of it spent outside the box, square texels, and the baker and
+    /// the runtime still agree on every authored UV. A receiver that fills the unit square is
+    /// laid out as before.
+    #[test]
+    fn uv2_tiles_fit_each_receivers_authored_bounds() {
+        use regia_core::glam::Mat4;
+        use regia_pt::{PtCamera, PtMaterial, PtMesh, PtScene, PtSky};
+        let quad = |x: f32, uv2: [[f32; 2]; 4]| PtMesh {
+            positions: vec![
+                [x - 0.5, 0.0, -0.5],
+                [x + 0.5, 0.0, -0.5],
+                [x + 0.5, 0.0, 0.5],
+                [x - 0.5, 0.0, 0.5],
+            ],
+            normals: vec![[0.0, 1.0, 0.0]; 4],
+            uv2: uv2.to_vec(),
+            indices: vec![0, 2, 1, 0, 3, 2],
+            ..PtMesh::default()
+        };
+        // 1 m² each: one fills the unit square, the other a tall box (u in 0.25..0.75).
+        let tall_box: [[f32; 2]; 4] = [[0.25, 0.0], [0.75, 0.0], [0.75, 1.0], [0.25, 1.0]];
+        let mut s = PtScene::new(PtCamera::pinhole([0.0, 2.0, 3.0], [0.0; 3], 1.0, 4, 4));
+        let square = s.add_mesh(quad(0.0, UNIT_SQUARE));
+        let tall = s.add_mesh(quad(3.0, tall_box));
+        let grey = s.add_material(PtMaterial::lambert([0.5; 3]));
+        s.add_instance(square, grey, Mat4::IDENTITY);
+        s.add_instance(tall, grey, Mat4::IDENTITY);
+        s.sky = PtSky::Uniform([1.0; 3]);
+
+        let mut a = args("unused");
+        a.unwrap = UnwrapMode::Uv2;
+        a.density = 16.0;
+        a.padding = 2;
+        a.auto_density = Switch::Off;
+        let laid = lay_out(&s, &a, None).expect("lay out");
+        let layout = &laid.layout;
+        assert_eq!(layout.entries.len(), 2);
+        // 16 texels/m on 1 m² is 256 interior texels. The square keeps a 16x16 interior; the
+        // tall box (twice as high as wide) gets 12x23 (the same count in its 1:2 aspect, so the
+        // texels stay square), plus the 2-texel gutters.
+        assert_eq!(&layout.entries[0].rect[2..], &[20, 20]);
+        assert_eq!(&layout.entries[1].rect[2..], &[16, 27]);
+        for e in &layout.entries {
+            assert!(
+                (e.texels_per_metre - 16.0).abs() < 1.0,
+                "entry {}: {} texels/m",
+                e.name,
+                e.texels_per_metre
+            );
+        }
+        // The atlas is exactly as tall as the tallest tile and as wide as its one row.
+        assert_eq!((layout.width, layout.height), (36, 27));
+        assert_tile_maps_box(layout, 0, &UNIT_SQUARE, [0.0, 0.0, 1.0, 1.0], 2.0);
+        assert_tile_maps_box(layout, 1, &tall_box, [0.25, 0.0, 0.75, 1.0], 2.0);
+    }
+
+    /// An authored layout with no area (every coordinate on one line, or on one point) has no
+    /// box to fit: it takes the unit square's square tile and mapping.
+    #[test]
+    fn uv2_degenerate_authored_bounds_take_the_unit_square() {
+        for line in [
+            [[0.0f32, 0.5], [1.0, 0.5], [1.0, 0.5], [0.0, 0.5]],
+            [[0.5f32, 0.5]; 4],
+        ] {
+            let s = uv2_quad_row(2, 1.0, 1.0, line);
+            let mut a = args("unused");
+            a.unwrap = UnwrapMode::Uv2;
+            a.density = 16.0;
+            a.padding = 2;
+            a.auto_density = Switch::Off;
+            let laid = lay_out(&s, &a, None).expect("a degenerate layout lays out");
+            assert_eq!(laid.layout.entries.len(), 2);
+            for e in 0..2 {
+                assert_eq!(&laid.layout.entries[e].rect[2..], &[36, 36], "a square tile");
+                assert_tile_maps_box(&laid.layout, e, &line, [0.0, 0.0, 1.0, 1.0], 2.0);
+            }
+        }
+    }
+
+    /// `--instance K` selecting one of several receivers takes the single-receiver path: the one
+    /// entry is laid out by `regia_pt::lightmap::mesh_layout` on the whole atlas (so a bake of
+    /// that receiver alone matches `bake_mesh_lightmap`), and `--atlas-size` applies to it.
+    #[test]
+    fn uv2_instance_selection_takes_the_single_receiver_path() {
+        let s = uv2_quad_row(2, 1.0, 1.0, UNIT_SQUARE);
+        let mut a = args("unused");
+        a.unwrap = UnwrapMode::Uv2;
+        a.instances = vec![1];
+        a.atlas_size = Some(24);
+        a.auto_density = Switch::Off;
+        let laid = lay_out(&s, &a, None).expect("--instance selects the receiver");
+        assert_eq!(laid.receivers, [1]);
+        let layout = &laid.layout;
+        assert_eq!(layout.entries.len(), 1);
+        assert_eq!([layout.width, layout.height], [24, 24]);
+        assert_eq!(layout.entries[0].rect, [0, 0, 24, 24]);
+        assert_eq!(layout.entries[0].name, "instance_1");
+        assert_eq!((laid.report.generator, laid.report.charts), ("uv2", 1));
+        // The same layout `mesh_layout` gives for that receiver.
+        let inst = &laid.scene.instances()[1];
+        let req = MeshLightmapRequest {
+            instance: 1,
+            name: "instance_1",
+            uv: &inst.uv2,
+            size: [24, 24],
+            padding: a.padding,
+        };
+        let direct = mesh_layout(&laid.scene, &req).expect("mesh_layout");
+        assert_eq!(layout.unwraps[0].uv, direct.unwraps[0].uv);
+        assert_eq!(layout.entries[0].scale_offset, direct.entries[0].scale_offset);
+    }
+
+    /// A level (`--scene`) bakes from cooked meshes, which carry no `TEXCOORD_1`: there
+    /// `--unwrap uv2` answers `lightmap_uv_missing` naming the entry, with the remedy that applies
+    /// to a level (the unwrap generators), not the glTF authoring hint a scene gets.
+    #[test]
+    fn uv2_on_a_level_points_at_the_cooked_meshes() {
+        use regia_core::glam::Mat4;
+        use regia_pt::{PtCamera, PtMaterial, PtMesh, PtScene, PtSky};
+        let mut s = PtScene::new(PtCamera::pinhole([0.0, 2.0, 3.0], [0.0; 3], 1.0, 4, 4));
+        let mesh = s.add_mesh(PtMesh {
+            positions: vec![
+                [-1.0, 0.0, -1.0],
+                [1.0, 0.0, -1.0],
+                [1.0, 0.0, 1.0],
+                [-1.0, 0.0, 1.0],
+            ],
+            normals: vec![[0.0, 1.0, 0.0]; 4],
+            indices: vec![0, 2, 1, 0, 3, 2],
+            ..PtMesh::default()
+        });
+        let grey = s.add_material(PtMaterial::lambert([0.5; 3]));
+        s.add_instance(mesh, grey, Mat4::IDENTITY);
+        s.sky = PtSky::Uniform([1.0; 3]);
+        let parts = [InstancePart {
+            instance: 0,
+            key: LightmapEntryKey {
+                entity: regia_core::id::Guid::from_u128(1),
+                part: 0,
+            },
+            label: "wall (guid)".into(),
+            density_scale: 1.0,
+            receive: true,
+        }];
+        let mut a = args("unused");
+        a.unwrap = UnwrapMode::Uv2;
+        let e = match lay_out(&s, &a, Some(&parts)) {
+            Err(e) => e,
+            Ok(_) => panic!("a level's cooked mesh has no TEXCOORD_1: --unwrap uv2 must not lay out"),
+        };
+        assert_eq!(e.code, "lightmap_uv_missing");
+        assert_eq!(e.path.as_deref(), Some(entity_entry_name(&parts[0]).as_str()));
+        assert!(e.message.contains("cooked meshes"), "{}", e.message);
+        assert!(!e.message.contains("author TEXCOORD_1"), "{}", e.message);
+        // The same mesh as a scene (no level parts) gets the glTF authoring hint.
+        let e = match lay_out(&s, &a, None) {
+            Err(e) => e,
+            Ok(_) => panic!("a mesh without TEXCOORD_1 must not lay out with --unwrap uv2"),
+        };
+        assert_eq!(
+            (e.code, e.path.as_deref()),
+            ("lightmap_uv_missing", Some("instance_0"))
+        );
+        assert!(e.message.contains("author TEXCOORD_1"), "{}", e.message);
     }
 }

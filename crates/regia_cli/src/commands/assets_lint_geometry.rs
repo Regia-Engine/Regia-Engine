@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 //! `regia assets lint-geometry`: source geometry checks with the cook's evidence cache (ADR-8390).
 //!
-//! The command does not repair sources. `--fix` is not accepted. Cook and package call the same
-//! scan with repair forced off.
+//! Default scans are read-only. Explicit `--drop-coincident --output FILE.gltf` writes a
+//! separate repaired document next to the source. Cook/package never enable repair.
 
 use std::path::PathBuf;
 
@@ -17,6 +17,12 @@ use serde_json::json;
 pub struct GeometryLintArgs {
     /// Source `.gltf` or `.glb` files or folders. Empty scans `<project>/assets`.
     pub paths: Vec<PathBuf>,
+    /// Write exact same-winding, attribute-identical triangle repair; requires one source and --output.
+    #[arg(long, requires = "output")]
+    pub drop_coincident: bool,
+    /// New .gltf file next to the source; existing files are refused.
+    #[arg(long, requires = "drop_coincident")]
+    pub output: Option<PathBuf>,
     /// Project directory. The evidence cache is `build/source-lint/` here.
     #[arg(long, default_value = ".")]
     pub project: PathBuf,
@@ -48,6 +54,9 @@ pub struct GeometryLintArgs {
 /// # Errors
 /// A policy, IO, or lint failure, or unsuppressed geometry warnings.
 pub fn run(args: &GeometryLintArgs) -> Result<()> {
+    if args.drop_coincident {
+        return run_fix(args);
+    }
     let changed = read_changed(args.changed.as_deref())?;
     let request = ScanRequest {
         project: args.project.clone(),
@@ -154,4 +163,62 @@ fn cancelled_json(error: &ScanError) -> String {
         "error": {"code": error.code(), "message": error.to_string()}
     })
     .to_string()
+}
+
+fn run_fix(args: &GeometryLintArgs) -> Result<()> {
+    use regia_asset_pipeline::gltf_lint::{GltfLintSettings, fix::drop_coincident};
+    if args.paths.len() != 1
+        || args.changed.is_some()
+        || args.cancel_file.is_some()
+        || args.report.is_some()
+        || args.strict
+        || args.skip_staging
+        || args.target != "default"
+    {
+        bail!(
+            "repair accepts one source, --project, --output and --json; run lint separately for policy/report options"
+        );
+    }
+    let project = std::fs::canonicalize(&args.project)?;
+    let source = &args.paths[0];
+    let input = std::fs::canonicalize(if source.is_absolute() {
+        source.clone()
+    } else {
+        project.join(source)
+    })?;
+    let output = args
+        .output
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("--output is required"))?;
+    let output = if output.is_absolute() {
+        output.clone()
+    } else {
+        project.join(output)
+    };
+    if output.extension().and_then(|v| v.to_str()) != Some("gltf") {
+        bail!("geometry repair --output must have .gltf extension");
+    }
+    let parent = output
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(std::path::Path::new("."));
+    if Some(std::fs::canonicalize(parent)?.as_path()) != input.parent() {
+        bail!("geometry repair output must be next to the source to preserve external image URIs");
+    }
+    let fixed = drop_coincident(&input, &GltfLintSettings::default())?;
+    fixed.write_new_next_to(&input, &output)?;
+    if args.json {
+        println!(
+            "{}",
+            json!({"ok":true,"output":output,"dropped_triangles":fixed.dropped_triangles,"changed_primitives":fixed.changed_primitives})
+        );
+    } else {
+        println!(
+            "removed {} exact triangle copies from {} primitives: {}",
+            fixed.dropped_triangles,
+            fixed.changed_primitives,
+            output.display()
+        );
+    }
+    Ok(())
 }

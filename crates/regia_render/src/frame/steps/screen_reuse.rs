@@ -79,12 +79,20 @@ pub(in crate::frame) struct ScreenReuse {
 
 /// Flag bits for the shadow filter, and the draw-signature mix for bent normals.
 ///
-/// `shadow_mode` is `FrameQuality::shadow_filter_mode` (`0..=4`). Mode 4 is three bits at
+/// `shadow_mode` is `FrameQuality::shadow_filter_mode` (`0..=5`; 5 is stochastic PCSS, ADR-10976). Mode 4 is three bits at
 /// `<< 8`, so it occupies bit 10. Bent normals used to be packed in that same bit, and a held
 /// view then reused the other setting's AO. Bent normals mix into the draw signature instead,
 /// which leaves the rest of the flag word where it is.
 fn shadow_and_bent_key(shadow_mode: u32, bent_on: bool) -> (u32, u64) {
     ((shadow_mode & 0b111) << 8, u64::from(bent_on) << 63)
+}
+
+/// The screen key's draw word: the draw signature with bent normals (bit 63) and the OIT moments
+/// mode (bit 62) mixed in. Both modes draw the same draws differently, so each needs its own bit;
+/// sharing one bit makes the two toggles cancel when both change.
+fn screen_draws_key(draw_sig: u64, bent_on: bool, moments: bool) -> u64 {
+    let (_, bent_draw) = shadow_and_bent_key(0, bent_on);
+    draw_sig ^ bent_draw ^ (u64::from(moments) << 62)
 }
 
 impl FrameRenderer {
@@ -186,7 +194,7 @@ impl FrameRenderer {
             );
         let screen_key = if scene.quality.reuse_static_screen() && screen_space && !tsr_selected {
             let vp = unjittered_vp.to_cols_array_2d();
-            let (shadow_flags, bent_draw) = shadow_and_bent_key(scene.quality.shadow_filter_mode(), bent_on);
+            let (shadow_flags, _) = shadow_and_bent_key(scene.quality.shadow_filter_mode(), bent_on);
             Some(ScreenCacheKey {
                 vp: [fbits(vp[0]), fbits(vp[1]), fbits(vp[2]), fbits(vp[3])],
                 sun_dir: [
@@ -198,7 +206,8 @@ impl FrameRenderer {
                 exposure: scene.exposure_ev.to_bits(),
                 pre_exposure: pre_exposure.to_bits(),
                 ambient: scene.ambient_lux.to_bits(),
-                draws: draw_sig ^ bent_draw,
+                // The moments mode draws the same draws differently (ADR-10993).
+                draws: screen_draws_key(draw_sig, bent_on, oit_frame.moments()),
                 width: internal_w,
                 height: internal_h,
                 flags: u32::from(gi_quality.screen_space_gi)
@@ -305,7 +314,7 @@ impl FrameRenderer {
 
 #[cfg(test)]
 mod tests {
-    use super::shadow_and_bent_key;
+    use super::{screen_draws_key, shadow_and_bent_key};
 
     /// PCSS-lite with the sun's angular penumbra is mode 4 (`4 << 8`, bit 10). Bent normals
     /// were packed in that same bit, so a held view reused the other setting's AO / SSGI / SSR.
@@ -329,5 +338,24 @@ mod tests {
             off != on || off_draw != on_draw,
             "turning bent normals off must not reuse the bent frame"
         );
+    }
+
+    /// Bent normals and the OIT moments mode each change what the screen passes see. Every
+    /// combination of the two must give its own draw word, so flipping both at once on a held
+    /// view cannot reuse the other combination's AO / SSGI / SSR.
+    #[test]
+    fn bent_normals_and_oit_moments_keep_distinct_screen_keys() {
+        let draw_sig = 0x0123_4567_89ab_cdef;
+        let keys = [
+            screen_draws_key(draw_sig, false, false),
+            screen_draws_key(draw_sig, true, false),
+            screen_draws_key(draw_sig, false, true),
+            screen_draws_key(draw_sig, true, true),
+        ];
+        for (i, a) in keys.iter().enumerate() {
+            for (j, b) in keys.iter().enumerate().skip(i + 1) {
+                assert_ne!(a, b, "screen draw keys {i} and {j} collide ({a:#x})");
+            }
+        }
     }
 }

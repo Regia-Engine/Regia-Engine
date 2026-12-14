@@ -246,3 +246,25 @@ fn the_android_back_key_leaves_a_capture_and_is_not_bound() {
     assert!(app.world().resource::<InputRebinder>().pending().is_none());
     assert_eq!(label(&mut app, "rebind.Gameplay.Jump.bind"), "Space");
 }
+
+#[test]
+fn conflict_choices_stage_then_swap_and_group_reset() {
+    let mut app = app();
+    click(&mut app, "rebind.Gameplay.Jump.bind");
+    tap(&mut app, "KeyC");
+    assert_eq!(label(&mut app, "rebind.Gameplay.Jump.bind"), "Space");
+    assert!(
+        app.world()
+            .resource::<regia_input::InputRebinder>()
+            .planned()
+            .is_some()
+    );
+    // One idle frame clears the release guard before the next UI click.
+    app.update();
+    click(&mut app, "rebind.Gameplay.swap");
+    assert_eq!(label(&mut app, "rebind.Gameplay.Jump.bind"), "C");
+    assert_eq!(label(&mut app, "rebind.Gameplay.Crouch.bind"), "Space");
+    click(&mut app, "rebind.Gameplay.reset_group");
+    assert_eq!(label(&mut app, "rebind.Gameplay.Jump.bind"), "Space");
+    assert_eq!(label(&mut app, "rebind.Gameplay.Crouch.bind"), "C");
+}

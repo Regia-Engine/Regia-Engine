@@ -738,7 +738,8 @@ impl Default for HoverState {
 /// for a very long time, and forever on an infinity or once one turn is below the angle's ulp.
 const WRAP_PI_LIMIT: f32 = 1.0e4;
 
-/// Wrap an angle to (-PI, PI]. Also the ground vehicles' published yaw (ADR-10062).
+/// Wrap an angle to (-PI, PI]. Also the dynamic ground vehicle's published yaw; the tracked and
+/// wheeled models use `ground_vehicle::wrap_yaw` (ADR-10139 § 2).
 ///
 /// A NaN or infinite angle comes back as it is (the next step's state check resets the hull, see
 /// [`try_step_tuned`]); a finite angle beyond `WRAP_PI_LIMIT` radians has no meaningful phase

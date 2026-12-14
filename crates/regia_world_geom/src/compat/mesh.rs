@@ -1,16 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-// Portions copied from Direct Order 27 (ir-content/src/tunnels.rs, commit e6c84ba6d, tag regia-absorb-2), ADR-8012.
-// Lines 1-425 and 605-1323, mark: as-is (Stage A: unchanged), with ADR-8166's det_*/libm calls (below).
-// Re-synced by W-02 (ADR-8167) from W-01's regia-absorb-1 copy (d6ed37677, lines 1-397, 676-1428): the
-// support floors (`welded`, `with_layer`, `support_floors`, `support_near`), `MeshLayers`, crate-visible
-// `TriIndex`, `near`, `intersect_floor_xz` and `plane_y_and_normal`; `PORTAL_HYSTERESIS_M` and
-// `DECK_SNAP_M` are gone.
-// Stage A (spec 121 § 4, ADR-8050): arithmetic unchanged. Edits: module paths, doc comments (DO27
-// file and engine names dropped, missing docs added), lint attributes, visibility of helpers the
-// sibling compat modules call.
-// ADR-8166: std trig and sqrt go through `regia_detsim::math` (libm 0.2.16) and
-// std float min/max/clamp through `regia_detsim::float::det_*`; the source tag for those lines is
-// DO27's DET_FLOAT change (pending regia-absorb-2).
+// Static triangle meshes and layered ground queries.
 
 //! Gallery tunnel collision: triangle mesh beside the heightfield.
 //!
@@ -21,6 +10,11 @@
 
 use regia_detsim::float::{det_clamp, det_max, det_min};
 use regia_detsim::math;
+use regia_phys_core::geom::mesh::BvhTriIndex;
+use regia_phys_core::geom::tri_index::{TriIndex as PhysTriIndex, aabb_overlaps};
+use regia_phys_core::geom::tri_source::{SourceTriangle, TriangleSource, aabb_overlaps_triangle};
+use regia_phys_core::geom::tris::{LayeredGroundParams, StaticTriSet, SurfacesError};
+use regia_phys_core::linalg::{Aabb, Vec3};
 
 use crate::compat::sampler::{FloorSample, FloorSurface, TerrainSampler};
 
@@ -98,6 +92,8 @@ const INDEX_WALL_PAD_M: f32 = 8.0;
 /// The XZ bucket index over a triangle list (16 m cells, walls padded 8 m).
 #[derive(Debug, Clone, Default)]
 pub(crate) struct TriIndex {
+    /// Bucket side (m); [`INDEX_CELL_M`] for every mesh built by [`TunnelCollisionMesh::new`].
+    cell: f32,
     bounds: Option<([f32; 3], [f32; 3])>,
     min_x: f32,
     min_z: f32,
@@ -109,6 +105,12 @@ pub(crate) struct TriIndex {
 
 impl TriIndex {
     pub(crate) fn build(triangles: &[TunnelTriangle]) -> TriIndex {
+        Self::build_with(triangles, INDEX_CELL_M, INDEX_WALL_PAD_M)
+    }
+
+    /// [`Self::build`] with the bucket side `cell` and the wall pad `wall_pad` given. Both must be
+    /// finite, and `cell` positive; [`Self::build`] passes [`INDEX_CELL_M`] and [`INDEX_WALL_PAD_M`].
+    pub(crate) fn build_with(triangles: &[TunnelTriangle], cell: f32, wall_pad: f32) -> TriIndex {
         let mut iter = triangles.iter().flat_map(|t| [t.a, t.b, t.c]);
         let Some(first) = iter.next() else {
             return TriIndex::default();
@@ -121,15 +123,15 @@ impl TriIndex {
                 max[i] = det_max(max[i], p[i]);
             }
         }
-        let pad = INDEX_WALL_PAD_M;
+        let pad = wall_pad;
         let min_x = min[0] - pad;
         let min_z = min[2] - pad;
-        let nx = (((max[0] + pad - min_x) / INDEX_CELL_M) as usize + 1).max(1);
-        let nz = (((max[2] + pad - min_z) / INDEX_CELL_M) as usize + 1).max(1);
+        let nx = (((max[0] + pad - min_x) / cell) as usize + 1).max(1);
+        let nz = (((max[2] + pad - min_z) / cell) as usize + 1).max(1);
         let mut buckets = vec![Vec::new(); nx * nz];
         for (i, tri) in triangles.iter().enumerate() {
             let pad = if tri.kind == TunnelFaceKind::Wall {
-                INDEX_WALL_PAD_M
+                wall_pad
             } else {
                 0.25
             };
@@ -137,29 +139,18 @@ impl TriIndex {
             let hi_x = det_max(det_max(tri.a[0], tri.b[0]), tri.c[0]) + pad;
             let lo_z = det_min(det_min(tri.a[2], tri.b[2]), tri.c[2]) - pad;
             let hi_z = det_max(det_max(tri.a[2], tri.b[2]), tri.c[2]) + pad;
-            let bx0 = usize::min(
-                det_max(((lo_x - min_x) / INDEX_CELL_M).floor(), 0.0) as usize,
-                nx - 1,
-            );
-            let bx1 = usize::min(
-                det_max(((hi_x - min_x) / INDEX_CELL_M).floor(), 0.0) as usize,
-                nx - 1,
-            );
-            let bz0 = usize::min(
-                det_max(((lo_z - min_z) / INDEX_CELL_M).floor(), 0.0) as usize,
-                nz - 1,
-            );
-            let bz1 = usize::min(
-                det_max(((hi_z - min_z) / INDEX_CELL_M).floor(), 0.0) as usize,
-                nz - 1,
-            );
-            for b_z in bz0..=bz1 {
+            let bx0 = usize::min(det_max(((lo_x - min_x) / cell).floor(), 0.0) as usize, nx - 1);
+            let bx1 = usize::min(det_max(((hi_x - min_x) / cell).floor(), 0.0) as usize, nx - 1);
+            let bucket_z_start = usize::min(det_max(((lo_z - min_z) / cell).floor(), 0.0) as usize, nz - 1);
+            let bucket_z_end = usize::min(det_max(((hi_z - min_z) / cell).floor(), 0.0) as usize, nz - 1);
+            for b_z in bucket_z_start..=bucket_z_end {
                 for bx in bx0..=bx1 {
                     buckets[b_z * nx + bx].push(i as u32);
                 }
             }
         }
         TriIndex {
+            cell,
             bounds: Some((min, max)),
             min_x,
             min_z,
@@ -175,12 +166,123 @@ impl TriIndex {
         if self.buckets.is_empty() {
             return None;
         }
-        let fx = (x - self.min_x) / INDEX_CELL_M;
-        let fz = (z - self.min_z) / INDEX_CELL_M;
+        let fx = (x - self.min_x) / self.cell;
+        let fz = (z - self.min_z) / self.cell;
         if !(fx >= 0.0 && fz >= 0.0) || fx >= self.nx as f32 || fz >= self.nz as f32 {
             return Some(&[]);
         }
         Some(&self.buckets[fz as usize * self.nx + fx as usize])
+    }
+
+    /// The bucket range `(x0, x1, z0, z1)` a box `[lo, hi]` overlaps; `None` when the index is
+    /// empty, the box is inverted or NaN, or it misses the index.
+    fn bucket_span(&self, lo: [f32; 3], hi: [f32; 3]) -> Option<(usize, usize, usize, usize)> {
+        if self.buckets.is_empty()
+            || lo[0] > hi[0]
+            || lo[1] > hi[1]
+            || lo[2] > hi[2]
+            || lo.iter().any(|v| v.is_nan())
+            || hi.iter().any(|v| v.is_nan())
+        {
+            return None;
+        }
+        let max_x = self.min_x + self.nx as f32 * self.cell;
+        let max_z = self.min_z + self.nz as f32 * self.cell;
+        if hi[0] < self.min_x || hi[2] < self.min_z || lo[0] > max_x || lo[2] > max_z {
+            return None;
+        }
+        let bx0 = usize::min(
+            det_max(((lo[0] - self.min_x) / self.cell).floor(), 0.0) as usize,
+            self.nx - 1,
+        );
+        let bx1 = usize::min(
+            det_max(((hi[0] - self.min_x) / self.cell).floor(), 0.0) as usize,
+            self.nx - 1,
+        );
+        let bucket_z_start = usize::min(
+            det_max(((lo[2] - self.min_z) / self.cell).floor(), 0.0) as usize,
+            self.nz - 1,
+        );
+        let bucket_z_end = usize::min(
+            det_max(((hi[2] - self.min_z) / self.cell).floor(), 0.0) as usize,
+            self.nz - 1,
+        );
+        Some((bx0, bx1, bucket_z_start, bucket_z_end))
+    }
+
+    /// Ids filed in buckets `(x0, x1, z0, z1)` whose bounds (`bounds_of`) overlap `[lo, hi]`,
+    /// ascending and without repeats.
+    fn query_box_by(
+        &self,
+        lo: [f32; 3],
+        hi: [f32; 3],
+        bounds_of: impl Fn(u32) -> ([f32; 3], [f32; 3]),
+        out: &mut Vec<u32>,
+    ) {
+        out.clear();
+        let Some((bx0, bx1, bucket_z_start, bucket_z_end)) = self.bucket_span(lo, hi) else {
+            return;
+        };
+        for bucket_z in bucket_z_start..=bucket_z_end {
+            for bx in bx0..=bx1 {
+                for &id in &self.buckets[bucket_z * self.nx + bx] {
+                    let (t_lo, t_hi) = bounds_of(id);
+                    if aabb_overlaps(t_lo, t_hi, lo, hi) {
+                        out.push(id);
+                    }
+                }
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+    }
+
+    /// Ids in the bucket under `(x, z)` whose XZ bounds contain it, ascending.
+    fn query_column_by(
+        &self,
+        x: f32,
+        z: f32,
+        bounds_of: impl Fn(u32) -> ([f32; 3], [f32; 3]),
+        out: &mut Vec<u32>,
+    ) {
+        out.clear();
+        if x.is_nan() || z.is_nan() {
+            return;
+        }
+        let Some(ids) = self.at(x, z) else {
+            return;
+        };
+        for &id in ids {
+            let (t_lo, t_hi) = bounds_of(id);
+            if t_lo[0] <= x && x <= t_hi[0] && t_lo[2] <= z && z <= t_hi[2] {
+                out.push(id);
+            }
+        }
+    }
+
+    /// Visit ids in the buckets `[lo, hi]` overlaps whose bounds overlap it, stopping at the first
+    /// `true`; an id filed in two buckets may be visited twice.
+    fn any_in_box_by(
+        &self,
+        lo: [f32; 3],
+        hi: [f32; 3],
+        bounds_of: impl Fn(u32) -> ([f32; 3], [f32; 3]),
+        visit: &mut dyn FnMut(u32) -> bool,
+    ) -> bool {
+        let Some((bx0, bx1, bucket_z_start, bucket_z_end)) = self.bucket_span(lo, hi) else {
+            return false;
+        };
+        for bucket_z in bucket_z_start..=bucket_z_end {
+            for bx in bx0..=bx1 {
+                for &id in &self.buckets[bucket_z * self.nx + bx] {
+                    let (t_lo, t_hi) = bounds_of(id);
+                    if aabb_overlaps(t_lo, t_hi, lo, hi) && visit(id) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
     }
 }
 
@@ -188,8 +290,36 @@ impl TunnelCollisionMesh {
     /// A mesh over `triangles`, with its XZ index built.
     pub fn new(triangles: Vec<TunnelTriangle>) -> Self {
         let index = TriIndex::build(&triangles);
-        let support = crate::compat::surface::support_floors(&triangles, &index);
+        let support = crate::compat::surface::support_floors(
+            &triangles,
+            &index,
+            crate::compat::surface::TRIM_M,
+            crate::compat::surface::TRIM_WIDTH_M,
+        );
         let support_index = TriIndex::build(&support);
+        Self {
+            triangles,
+            index,
+            support,
+            support_index,
+        }
+    }
+
+    /// [`Self::new`] with the index and trim sizes given: buckets `cell_m` on a side, walls filed
+    /// `wall_pad_m` wider, and a floor strip under `trim_width_m` across lying within `trim_m` of
+    /// another floor left out of the support floors. Unusable index sizes fall back as
+    /// [`CellTriIndex::build`] does. With 16, 8, 0.5 and 2 m this is [`Self::new`] bit for bit.
+    pub(crate) fn new_tuned(
+        triangles: Vec<TunnelTriangle>,
+        cell_m: f32,
+        wall_pad_m: f32,
+        trim_m: f32,
+        trim_width_m: f32,
+    ) -> Self {
+        let (cell_m, wall_pad_m) = index_dims(cell_m, wall_pad_m);
+        let index = TriIndex::build_with(&triangles, cell_m, wall_pad_m);
+        let support = crate::compat::surface::support_floors(&triangles, &index, trim_m, trim_width_m);
+        let support_index = TriIndex::build_with(&support, cell_m, wall_pad_m);
         Self {
             triangles,
             index,
@@ -202,11 +332,49 @@ impl TunnelCollisionMesh {
     /// [`crate::compat::surface::WELD_M`] proud of the ground is put on it), so a lip
     /// or cap modeled a hair over the ground joins it with no step. The drawn
     /// triangles are not changed. Call once at load, after [`Self::new`].
-    pub fn welded(mut self, terrain: Option<&TerrainSampler>) -> Self {
+    pub fn welded(self, terrain: Option<&TerrainSampler>) -> Self {
+        self.weld_with(terrain, crate::compat::surface::WELD_M)
+    }
+
+    /// [`Self::welded`] with the weld height `weld_m` given.
+    pub(crate) fn weld_with(mut self, terrain: Option<&TerrainSampler>, weld_m: f32) -> Self {
         if let Some(terrain) = terrain {
-            crate::compat::surface::weld_to_terrain(&mut self.support, terrain);
+            crate::compat::surface::weld_to_terrain(&mut self.support, terrain, weld_m);
         }
         self
+    }
+
+    /// Support floors that can matter at `(x, z)` through `index`, an index over
+    /// [`Self::support_floors`]: ids from a box query of `pad` around the point, ascending.
+    pub(crate) fn support_ids(&self, index: &dyn PhysTriIndex, x: f32, z: f32, pad: f32, out: &mut Vec<u32>) {
+        index.query_box(
+            [x - pad, f32::NEG_INFINITY, z - pad],
+            [x + pad, f32::INFINITY, z + pad],
+            out,
+        );
+        out.sort_unstable();
+        out.dedup();
+        out.retain(|id| (*id as usize) < self.support.len());
+    }
+
+    /// Triangles that can matter at `(x, z)` through `index`, an index over [`Self::triangles`]:
+    /// ids from a box query of `pad` around the point, ascending.
+    pub(crate) fn triangle_ids(
+        &self,
+        index: &dyn PhysTriIndex,
+        x: f32,
+        z: f32,
+        pad: f32,
+        out: &mut Vec<u32>,
+    ) {
+        index.query_box(
+            [x - pad, f32::NEG_INFINITY, z - pad],
+            [x + pad, f32::INFINITY, z + pad],
+            out,
+        );
+        out.sort_unstable();
+        out.dedup();
+        out.retain(|id| (*id as usize) < self.triangles.len());
     }
 
     /// This set plus one more mesh layer (its floor, wall and ceiling
@@ -235,6 +403,56 @@ impl TunnelCollisionMesh {
     /// True when the mesh has no triangles.
     pub fn is_empty(&self) -> bool {
         self.triangles.is_empty()
+    }
+
+    /// Build a deterministic [`BvhTriIndex`] over [`Self::triangles`] preserving every `u32`
+    /// triangle id (`0..triangles.len()`) unchanged.
+    #[must_use]
+    pub fn build_bvh_index(&self) -> BvhTriIndex {
+        let raw: Vec<[[f32; 3]; 3]> = self.triangles.iter().map(|t| [t.a, t.b, t.c]).collect();
+        BvhTriIndex::from_triangles(&raw)
+    }
+
+    /// Convert [`Self::triangles`] into a [`StaticTriSet`] using `params`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SurfacesError`] on invalid parameters, non-finite coordinates, or exceeded caps.
+    pub fn to_static_tri_set(&self, params: LayeredGroundParams) -> Result<StaticTriSet, SurfacesError> {
+        let raw: Vec<[[f32; 3]; 3]> = self.triangles.iter().map(|t| [t.a, t.b, t.c]).collect();
+        StaticTriSet::new_with(&raw, &[], params)
+    }
+
+    fn tri_bounds(t: &TunnelTriangle) -> ([f32; 3], [f32; 3]) {
+        let lo = [
+            det_min(det_min(t.a[0], t.b[0]), t.c[0]),
+            det_min(det_min(t.a[1], t.b[1]), t.c[1]),
+            det_min(det_min(t.a[2], t.b[2]), t.c[2]),
+        ];
+        let hi = [
+            det_max(det_max(t.a[0], t.b[0]), t.c[0]),
+            det_max(det_max(t.a[1], t.b[1]), t.c[1]),
+            det_max(det_max(t.a[2], t.b[2]), t.c[2]),
+        ];
+        (lo, hi)
+    }
+
+    fn to_source_triangle(id: u32, t: &TunnelTriangle) -> SourceTriangle {
+        let material = match t.kind {
+            TunnelFaceKind::Floor => 0,
+            TunnelFaceKind::Wall => 1,
+            TunnelFaceKind::Ceiling => 2,
+        };
+        SourceTriangle {
+            id,
+            vertices: [
+                Vec3::new(t.a[0], t.a[1], t.a[2]),
+                Vec3::new(t.b[0], t.b[1], t.b[2]),
+                Vec3::new(t.c[0], t.c[1], t.c[2]),
+            ],
+            edge_flags: 0,
+            material,
+        }
     }
 
     /// Triangles that can matter at `(x, z)`, in mesh order.
@@ -356,7 +574,7 @@ impl TunnelCollisionMesh {
     /// A deeper deck's ceiling must not count as the lid of a higher deck.
     #[expect(
         clippy::collapsible_if,
-        reason = "Stage A: DO27's text is kept as copied (ADR-8050)"
+        reason = "Intersection and eligibility filters retain separate branches"
     )]
     pub fn ceiling_above(&self, x: f32, z: f32, floor_y: f32) -> Option<f32> {
         let mut best: Option<f32> = None;
@@ -406,7 +624,7 @@ impl TunnelCollisionMesh {
     /// query). Both faces count: a camera behind a wall is as blocked as one in front of it.
     #[expect(
         clippy::collapsible_if,
-        reason = "Stage A: DO27's text is kept as copied (ADR-8050)"
+        reason = "Intersection and eligibility filters retain separate branches"
     )]
     pub fn segment_blocker(&self, from: [f32; 3], to: [f32; 3]) -> Option<f32> {
         let d = [to[0] - from[0], to[1] - from[1], to[2] - from[2]];
@@ -478,6 +696,135 @@ fn segment_triangle(origin: [f32; 3], dir: [f32; 3], tri: &TunnelTriangle) -> Op
     }
     let t = dot(e2, q) * inv;
     (0.0..=1.0).contains(&t).then_some(t)
+}
+
+impl PhysTriIndex for TunnelCollisionMesh {
+    /// Candidate triangle ids overlapping `[lo, hi]` in pinned ascending `u32` id order
+    /// (`0..triangles.len()`), using this mesh's 16 m XZ cell index.
+    fn query_box(&self, lo: [f32; 3], hi: [f32; 3], out: &mut Vec<u32>) {
+        self.index
+            .query_box_by(lo, hi, |id| Self::tri_bounds(&self.triangles[id as usize]), out);
+    }
+
+    /// Candidate triangle ids whose XZ bounding box contains `(x, z)` in ascending `u32` id order.
+    fn query_column(&self, x: f32, z: f32, out: &mut Vec<u32>) {
+        self.index
+            .query_column_by(x, z, |id| Self::tri_bounds(&self.triangles[id as usize]), out);
+    }
+
+    fn any_in_box(&self, lo: [f32; 3], hi: [f32; 3], visit: &mut dyn FnMut(u32) -> bool) -> bool {
+        self.index
+            .any_in_box_by(lo, hi, |id| Self::tri_bounds(&self.triangles[id as usize]), visit)
+    }
+}
+
+/// The XZ cell index of [`TunnelCollisionMesh`] as a standalone
+/// [`regia_phys_core::geom::tri_index::TriIndex`] over a triangle list: square buckets of a given
+/// side, wall triangles filed a given pad wider (a disc query of up to that radius finds every wall
+/// it can touch from one bucket), every other triangle 0.25 m wider. A query visits the buckets it
+/// overlaps in row order (z, then x) and answers ids ascending; `query_column` reads one bucket.
+///
+/// [`regia_phys_core::geom::mesh::BvhTriIndex`] stays the default triangle index; this one is the
+/// column query's own, kept so a host that pins its floor bits on it keeps them.
+#[derive(Debug, Clone, Default)]
+pub struct CellTriIndex {
+    index: TriIndex,
+    bounds: Vec<([f32; 3], [f32; 3])>,
+}
+
+impl CellTriIndex {
+    /// The index over `triangles` with buckets `cell_m` on a side and walls padded `wall_pad_m`.
+    /// A `cell_m` that is not finite and positive, or a `wall_pad_m` that is not finite and
+    /// non-negative, is replaced by the mesh's own (16 m and 8 m).
+    #[must_use]
+    pub fn build(triangles: &[TunnelTriangle], cell_m: f32, wall_pad_m: f32) -> Self {
+        let (cell_m, wall_pad_m) = index_dims(cell_m, wall_pad_m);
+        Self {
+            index: TriIndex::build_with(triangles, cell_m, wall_pad_m),
+            bounds: triangles.iter().map(TunnelCollisionMesh::tri_bounds).collect(),
+        }
+    }
+
+    /// Number of triangles indexed.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.bounds.len()
+    }
+
+    /// True when no triangle is indexed.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.bounds.is_empty()
+    }
+}
+
+/// The bucket side and wall pad, each replaced by the mesh's own when it is unusable.
+pub(crate) fn index_dims(cell_m: f32, wall_pad_m: f32) -> (f32, f32) {
+    let cell_m = if cell_m.is_finite() && cell_m > 0.0 {
+        cell_m
+    } else {
+        INDEX_CELL_M
+    };
+    let wall_pad_m = if wall_pad_m.is_finite() && wall_pad_m >= 0.0 {
+        wall_pad_m
+    } else {
+        INDEX_WALL_PAD_M
+    };
+    (cell_m, wall_pad_m)
+}
+
+impl PhysTriIndex for CellTriIndex {
+    /// Candidate ids overlapping `[lo, hi]`, ascending.
+    fn query_box(&self, lo: [f32; 3], hi: [f32; 3], out: &mut Vec<u32>) {
+        self.index
+            .query_box_by(lo, hi, |id| self.bounds[id as usize], out);
+    }
+
+    /// Candidate ids whose XZ bounds contain `(x, z)`, ascending.
+    fn query_column(&self, x: f32, z: f32, out: &mut Vec<u32>) {
+        self.index
+            .query_column_by(x, z, |id| self.bounds[id as usize], out);
+    }
+
+    fn any_in_box(&self, lo: [f32; 3], hi: [f32; 3], visit: &mut dyn FnMut(u32) -> bool) -> bool {
+        self.index
+            .any_in_box_by(lo, hi, |id| self.bounds[id as usize], visit)
+    }
+}
+
+impl TriangleSource for TunnelCollisionMesh {
+    fn visit_overlaps(&self, aabb: Aabb, visit: &mut dyn FnMut(SourceTriangle) -> bool) {
+        let mut ids = Vec::new();
+        self.query_box(
+            [aabb.lower.x, aabb.lower.y, aabb.lower.z],
+            [aabb.upper.x, aabb.upper.y, aabb.upper.z],
+            &mut ids,
+        );
+        for id in ids {
+            let tri = Self::to_source_triangle(id, &self.triangles[id as usize]);
+            if aabb_overlaps_triangle(aabb, tri.vertices) && !visit(tri) {
+                return;
+            }
+        }
+    }
+
+    fn triangle_by_id(&self, id: u32) -> Option<SourceTriangle> {
+        let t = self.triangles.get(id as usize)?;
+        Some(Self::to_source_triangle(id, t))
+    }
+
+    fn bounds(&self) -> Aabb {
+        match self.bounds() {
+            Some((lo, hi)) => Aabb {
+                lower: Vec3::new(lo[0], lo[1], lo[2]),
+                upper: Vec3::new(hi[0], hi[1], hi[2]),
+            },
+            None => Aabb {
+                lower: Vec3::ZERO,
+                upper: Vec3::ZERO,
+            },
+        }
+    }
 }
 
 /// Clamp hull altitude so the disc stays under the ceiling of the volume.
@@ -1083,7 +1430,7 @@ pub fn synthetic_gallery(
 #[cfg(any(test, feature = "fixtures"))]
 #[expect(
     clippy::too_many_arguments,
-    reason = "Stage A: DO27's text is kept as copied (ADR-8050)"
+    reason = "A fixture quad has four corners and three independent surface properties"
 )]
 fn push_floor_quad(
     tris: &mut Vec<TunnelTriangle>,

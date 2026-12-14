@@ -21,6 +21,7 @@ with the agent methods. Depth: [UI designer](../ui-designer.md), [UI designer
 | Select | Click in the preview or the hierarchy | `editor.ui_designer_state` |
 | Bindings | **Add binding** | `editor.ui_designer_edit` |
 | Components | **Make component**, **Enter**, **Return** | `editor.ui_designer_make_component`, `editor.ui_designer_enter_component`, `editor.ui_designer_return` |
+| Copy generated nodes into the document | **Copy to document** on an inherited row under an instance, beside **Enter** in the Component inspector, or in the inspector's Repeat section | `editor.ui_designer_copy_to_document` |
 | Lint, preview | The lint list; **Pseudo** for pseudo-localized text | `editor.ui_designer_lint`, `editor.ui_designer_preview`, `editor.ui_designer_render` |
 | List the document's images and masks | the inspector's image fields | `editor.ui_designer_images` |
 

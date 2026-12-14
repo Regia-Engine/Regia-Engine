@@ -288,56 +288,255 @@ fn possession_marks_the_owner_copy_only() {
     assert_eq!(wa.get::<NetRole>(ca), Some(&NetRole::Proxy));
 }
 
-/// § 10 test 5: the § 6.3 table, one case per row.
-#[test]
-fn where_a_message_runs() {
-    let mut hub = LoopbackHub::new(NetMode::ListenServer, 2, setup);
-    let a = hub.add_client();
-    let b = hub.add_client();
-    let pa = hub.clients[a].peer;
-    for p in std::iter::once(&mut hub.server).chain(hub.clients.iter_mut()) {
-        add_log(&mut p.world, &mut p.gameplay);
-    }
-    let owned_a = spawn_pawn(&mut hub.server.world, Some(pa));
-    let server_owned = spawn_pawn(&mut hub.server.world, None);
-    hub.run(3);
-    let id_a = *hub.server.world.get::<NetId>(owned_a).expect("id");
-    let id_s = *hub.server.world.get::<NetId>(server_owned).expect("id");
-    let ca = client_entity(&hub.clients[a].world, id_a).expect("copy");
-    let cs_on_a = client_entity(&hub.clients[a].world, id_s).expect("copy");
+/// Shared fixture for spec 70 § 10 test 5 (the eight rows of the § 6.3 message routing table).
+struct MessageTableRig {
+    hub: LoopbackHub,
+    a: usize,
+    b: usize,
+    owned_a: Entity,
+    owned_b: Entity,
+    server_owned: Entity,
+    ca: Entity,
+    cb_on_a: Entity,
+    cs_on_a: Entity,
+    cs_on_b: Entity,
+}
 
-    // Row 1: ToServer from the owning client runs on the server only.
-    send(&mut hub.clients[a].world, move |n| {
+impl MessageTableRig {
+    fn new(seed: u64) -> Self {
+        let mut hub = LoopbackHub::new(NetMode::ListenServer, seed, setup);
+        let a = hub.add_client();
+        let b = hub.add_client();
+        let pa = hub.clients[a].peer;
+        let pb = hub.clients[b].peer;
+        for p in std::iter::once(&mut hub.server).chain(hub.clients.iter_mut()) {
+            add_log(&mut p.world, &mut p.gameplay);
+        }
+        let owned_a = spawn_pawn(&mut hub.server.world, Some(pa));
+        let owned_b = spawn_pawn(&mut hub.server.world, Some(pb));
+        let server_owned = spawn_pawn(&mut hub.server.world, None);
+        hub.run(3);
+        let id_a = *hub.server.world.get::<NetId>(owned_a).expect("id");
+        let id_b = *hub.server.world.get::<NetId>(owned_b).expect("id");
+        let id_s = *hub.server.world.get::<NetId>(server_owned).expect("id");
+        let ca = client_entity(&hub.clients[a].world, id_a).expect("copy a on a");
+        let cb_on_a = client_entity(&hub.clients[a].world, id_b).expect("copy b on a");
+        let cs_on_a = client_entity(&hub.clients[a].world, id_s).expect("copy server on a");
+        let cs_on_b = client_entity(&hub.clients[b].world, id_s).expect("copy server on b");
+        Self {
+            hub,
+            a,
+            b,
+            owned_a,
+            owned_b,
+            server_owned,
+            ca,
+            cb_on_a,
+            cs_on_a,
+            cs_on_b,
+        }
+    }
+
+    fn kinds(&self, world: &World, kind: &str) -> Vec<u32> {
+        log_of(world)
+            .into_iter()
+            .filter(|(_, k, _)| *k == kind)
+            .map(|(_, _, v)| v)
+            .collect()
+    }
+
+    fn worlds(&self) -> (&World, &World, &World) {
+        (
+            &self.hub.server.world,
+            &self.hub.clients[self.a].world,
+            &self.hub.clients[self.b].world,
+        )
+    }
+}
+
+/// § 6.3 row 1: ToServer from the owning client runs on the server only.
+fn check_row1_to_server_from_owner() {
+    let mut rig = MessageTableRig::new(201);
+    let ca = rig.ca;
+    send(&mut rig.hub.clients[rig.a].world, move |n| {
         n.send_to_server(ca, Fire { power: 5 })
     })
     .expect("sent");
-    // Row 2: ToServer from a client on an entity it does not own: dropped as not_owner.
-    send(&mut hub.clients[a].world, move |n| {
+    rig.hub.run(4);
+    let (sv, wa, wb) = rig.worlds();
+    assert_eq!(rig.kinds(sv, "fire"), vec![5], "server runs owner's ToServer");
+    assert!(
+        rig.kinds(wa, "fire").is_empty(),
+        "sending client must not run ToServer"
+    );
+    assert!(
+        rig.kinds(wb, "fire").is_empty(),
+        "other client must not run ToServer"
+    );
+    assert_eq!(counters::<Fire>(sv).not_owner, 0);
+}
+
+/// § 6.3 row 2: ToServer from a client on an entity owned by another peer or the server runs
+/// nowhere, dropped by the server and counted as `not_owner`.
+fn check_row2_to_server_from_non_owner() {
+    let mut rig = MessageTableRig::new(202);
+    let cs_on_a = rig.cs_on_a;
+    let cb_on_a = rig.cb_on_a;
+    // Server-owned target.
+    send(&mut rig.hub.clients[rig.a].world, move |n| {
         n.send_to_server(cs_on_a, Fire { power: 6 })
     })
     .expect("sent");
-    // Row 3: ToServer sent by the listen host: runs on the server next tick.
-    send(&mut hub.server.world, move |n| {
+    // Target owned by another peer (client b).
+    send(&mut rig.hub.clients[rig.a].world, move |n| {
+        n.send_to_server(cb_on_a, Fire { power: 16 })
+    })
+    .expect("sent");
+    rig.hub.run(4);
+    let (sv, wa, wb) = rig.worlds();
+    assert!(
+        rig.kinds(sv, "fire").is_empty(),
+        "non-owner ToServer must not run on server"
+    );
+    assert!(
+        rig.kinds(wa, "fire").is_empty(),
+        "non-owner ToServer must not run on client a"
+    );
+    assert!(
+        rig.kinds(wb, "fire").is_empty(),
+        "non-owner ToServer must not run on client b"
+    );
+    assert_eq!(
+        counters::<Fire>(sv).not_owner,
+        2,
+        "both server-owned and peer-owned ToServer messages count as not_owner"
+    );
+}
+
+/// § 6.3 row 3: ToServer sent by the listen host runs on the server at NetSet::Apply of the next
+/// tick (and nowhere else).
+fn check_row3_to_server_from_host() {
+    let mut rig = MessageTableRig::new(203);
+    let server_owned = rig.server_owned;
+    let owned_b = rig.owned_b;
+    send(&mut rig.hub.server.world, move |n| {
         n.send_to_server(server_owned, Fire { power: 7 })
     })
     .expect("sent");
-    // Row 4: ToOwner to a client peer: that client only.
-    send(&mut hub.server.world, move |n| {
+    send(&mut rig.hub.server.world, move |n| {
+        n.send_to_server(owned_b, Fire { power: 17 })
+    })
+    .expect("sent");
+    // Tick 1 flushes the outbox at NetSet::Send; tick 2 delivers at NetSet::Apply.
+    rig.hub.run(1);
+    assert!(
+        rig.kinds(&rig.hub.server.world, "fire").is_empty(),
+        "host ToServer does not run before the next tick's NetSet::Apply"
+    );
+    rig.hub.run(1);
+    assert_eq!(
+        rig.kinds(&rig.hub.server.world, "fire"),
+        vec![7, 17],
+        "host ToServer runs on the server on the next tick for any target owner"
+    );
+    rig.hub.run(2);
+    let (sv, wa, wb) = rig.worlds();
+    assert_eq!(rig.kinds(sv, "fire"), vec![7, 17]);
+    assert!(
+        rig.kinds(wa, "fire").is_empty(),
+        "client a must not run host ToServer"
+    );
+    assert!(
+        rig.kinds(wb, "fire").is_empty(),
+        "client b must not run host ToServer"
+    );
+}
+
+/// § 6.3 row 4: ToOwner from the server to a client-owned target runs on that client only.
+fn check_row4_to_owner_client_peer() {
+    let mut rig = MessageTableRig::new(204);
+    let owned_a = rig.owned_a;
+    send(&mut rig.hub.server.world, move |n| {
         n.send_to_owner(owned_a, HitConfirmed { damage: 1 })
     })
     .expect("sent");
-    // Row 5: ToOwner to a server-owned target: the server.
-    send(&mut hub.server.world, move |n| {
+    rig.hub.run(4);
+    let (sv, wa, wb) = rig.worlds();
+    assert_eq!(rig.kinds(wa, "hit"), vec![1], "owning client runs ToOwner");
+    assert!(
+        rig.kinds(sv, "hit").is_empty(),
+        "server must not run client-owned ToOwner"
+    );
+    assert!(
+        rig.kinds(wb, "hit").is_empty(),
+        "other client must not run client-owned ToOwner"
+    );
+}
+
+/// § 6.3 row 5: ToOwner from the server to a server-owned target runs on the server on the next
+/// tick (and nowhere else).
+fn check_row5_to_owner_server_owned() {
+    let mut rig = MessageTableRig::new(205);
+    let server_owned = rig.server_owned;
+    send(&mut rig.hub.server.world, move |n| {
         n.send_to_owner(server_owned, HitConfirmed { damage: 2 })
     })
     .expect("sent");
-    // Row 6: ToOwner from a client: refused.
-    let r = send(&mut hub.clients[a].world, move |n| {
+    // Tick 1 flushes the outbox at NetSet::Send; tick 2 delivers at NetSet::Apply.
+    rig.hub.run(1);
+    assert!(
+        rig.kinds(&rig.hub.server.world, "hit").is_empty(),
+        "server-owned ToOwner does not run before the next tick's NetSet::Apply"
+    );
+    rig.hub.run(1);
+    assert_eq!(
+        rig.kinds(&rig.hub.server.world, "hit"),
+        vec![2],
+        "server-owned ToOwner runs on the server on the next tick"
+    );
+    rig.hub.run(2);
+    let (sv, wa, wb) = rig.worlds();
+    assert_eq!(rig.kinds(sv, "hit"), vec![2]);
+    assert!(
+        rig.kinds(wa, "hit").is_empty(),
+        "client a must not run server-owned ToOwner"
+    );
+    assert!(
+        rig.kinds(wb, "hit").is_empty(),
+        "client b must not run server-owned ToOwner"
+    );
+}
+
+/// § 6.3 row 6: ToOwner from a client returns `Err(NetSendError::NotServer)` and runs nowhere.
+fn check_row6_to_owner_from_client_refused() {
+    let mut rig = MessageTableRig::new(206);
+    let ca = rig.ca;
+    let r = send(&mut rig.hub.clients[rig.a].world, move |n| {
         n.send_to_owner(ca, HitConfirmed { damage: 3 })
     });
     assert_eq!(r, Err(NetSendError::NotServer));
-    // Row 7: Broadcast from the server: server and every client.
-    send(&mut hub.server.world, move |n| {
+    rig.hub.run(4);
+    let (sv, wa, wb) = rig.worlds();
+    assert!(
+        rig.kinds(sv, "hit").is_empty(),
+        "refused ToOwner must not run on server"
+    );
+    assert!(
+        rig.kinds(wa, "hit").is_empty(),
+        "refused ToOwner must not run on client a"
+    );
+    assert!(
+        rig.kinds(wb, "hit").is_empty(),
+        "refused ToOwner must not run on client b"
+    );
+}
+
+/// § 6.3 row 7: Broadcast from the server runs on the server and every client where the target
+/// is relevant.
+fn check_row7_broadcast_from_server() {
+    let mut rig = MessageTableRig::new(207);
+    let server_owned = rig.server_owned;
+    send(&mut rig.hub.server.world, move |n| {
         n.broadcast(
             server_owned,
             Explosion {
@@ -346,9 +545,19 @@ fn where_a_message_runs() {
         )
     })
     .expect("sent");
-    // Row 8: Broadcast from a client: that client only.
-    let cs_on_b = client_entity(&hub.clients[b].world, id_s).expect("copy");
-    send(&mut hub.clients[b].world, move |n| {
+    rig.hub.run(4);
+    let (sv, wa, wb) = rig.worlds();
+    assert_eq!(rig.kinds(sv, "boom"), vec![8], "server runs server broadcast");
+    assert_eq!(rig.kinds(wa, "boom"), vec![8], "client a runs server broadcast");
+    assert_eq!(rig.kinds(wb, "boom"), vec![8], "client b runs server broadcast");
+}
+
+/// § 6.3 row 8: Broadcast from a client runs on that client only (local cosmetic broadcast; never
+/// sent to the server or other clients).
+fn check_row8_broadcast_from_client() {
+    let mut rig = MessageTableRig::new(208);
+    let cs_on_b = rig.cs_on_b;
+    send(&mut rig.hub.clients[rig.b].world, move |n| {
         n.broadcast(
             cs_on_b,
             Explosion {
@@ -357,31 +566,82 @@ fn where_a_message_runs() {
         )
     })
     .expect("sent");
-    hub.run(4);
-
-    let kinds = |w: &World, kind: &str| -> Vec<u32> {
-        log_of(w)
-            .into_iter()
-            .filter(|(_, k, _)| *k == kind)
-            .map(|(_, _, v)| v)
-            .collect()
-    };
-    let (sv, wa, wb) = (&hub.server.world, &hub.clients[a].world, &hub.clients[b].world);
+    rig.hub.run(4);
+    let (sv, wa, wb) = rig.worlds();
     assert_eq!(
-        kinds(sv, "fire"),
-        vec![7, 5],
-        "host fire runs next tick, client fire on arrival"
+        rig.kinds(wb, "boom"),
+        vec![9],
+        "sending client runs local broadcast"
     );
-    assert!(kinds(wa, "fire").is_empty() && kinds(wb, "fire").is_empty());
-    assert_eq!(counters::<Fire>(sv).not_owner, 1);
-    assert_eq!(kinds(wa, "hit"), vec![1]);
-    assert!(kinds(wb, "hit").is_empty());
-    assert_eq!(kinds(sv, "hit"), vec![2]);
-    assert_eq!(kinds(sv, "boom"), vec![8]);
-    assert_eq!(kinds(wa, "boom"), vec![8]);
-    let mut b_booms = kinds(wb, "boom");
-    b_booms.sort_unstable();
-    assert_eq!(b_booms, vec![8, 9], "the client broadcast stays local");
+    assert!(
+        rig.kinds(sv, "boom").is_empty(),
+        "client broadcast must not reach server"
+    );
+    assert!(
+        rig.kinds(wa, "boom").is_empty(),
+        "client broadcast must not reach other clients"
+    );
+}
+
+/// § 10 test 5, row 1: ToServer from the owning client runs on the server only.
+#[test]
+fn where_a_message_runs_row1_to_server_from_owner() {
+    check_row1_to_server_from_owner();
+}
+
+/// § 10 test 5, row 2: ToServer from a non-owning client is dropped as `not_owner`.
+#[test]
+fn where_a_message_runs_row2_to_server_from_non_owner() {
+    check_row2_to_server_from_non_owner();
+}
+
+/// § 10 test 5, row 3: ToServer from the listen host runs on the server next tick.
+#[test]
+fn where_a_message_runs_row3_to_server_from_host() {
+    check_row3_to_server_from_host();
+}
+
+/// § 10 test 5, row 4: ToOwner from the server to a client peer runs on that client only.
+#[test]
+fn where_a_message_runs_row4_to_owner_client_peer() {
+    check_row4_to_owner_client_peer();
+}
+
+/// § 10 test 5, row 5: ToOwner from the server to a server-owned target runs on the server.
+#[test]
+fn where_a_message_runs_row5_to_owner_server_owned() {
+    check_row5_to_owner_server_owned();
+}
+
+/// § 10 test 5, row 6: ToOwner from a client is refused with `NotServer`.
+#[test]
+fn where_a_message_runs_row6_to_owner_from_client_refused() {
+    check_row6_to_owner_from_client_refused();
+}
+
+/// § 10 test 5, row 7: Broadcast from the server runs on the server and every relevant client.
+#[test]
+fn where_a_message_runs_row7_broadcast_from_server() {
+    check_row7_broadcast_from_server();
+}
+
+/// § 10 test 5, row 8: Broadcast from a client stays local to that client only.
+#[test]
+fn where_a_message_runs_row8_broadcast_from_client() {
+    check_row8_broadcast_from_client();
+}
+
+/// § 10 test 5: runs all eight rows of the § 6.3 routing table.
+#[test]
+fn where_a_message_runs() {
+    check_row1_to_server_from_owner();
+    check_row2_to_server_from_non_owner();
+    check_row3_to_server_from_host();
+    check_row4_to_owner_client_peer();
+    check_row5_to_owner_server_owned();
+    check_row6_to_owner_from_client_refused();
+    check_row7_broadcast_from_server();
+    check_row8_broadcast_from_client();
 }
 
 /// § 10 test 6: `Reject` drops and counts; `Kick` disconnects with `InvalidMessage`; malformed

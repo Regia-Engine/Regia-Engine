@@ -180,3 +180,12 @@ Some residual risks are known and not yet fixed:
 - The physics world inserts new bodies in entity order.
 
 If the harness ever shows a physics divergence that comes and goes, look there first.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+sim.state_diff {"against": {}}
+```

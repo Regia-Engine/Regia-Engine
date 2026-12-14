@@ -48,6 +48,23 @@ fn stream_level() -> regia_scene::level::LevelId {
 /// Version patching for formats whose version is not a text key or a header word.
 fn patch(format: &str, bytes: &[u8], version: u32) -> Option<Vec<u8>> {
     match format {
+        "phys-state-container" => {
+            let mut out = bytes.to_vec();
+            out.get_mut(4..8)?.copy_from_slice(&version.to_le_bytes());
+            Some(out)
+        }
+        "phys-hit-history" => {
+            use regia_phys_core::state::{self, DetReadLimits};
+            let header = state::read_header(bytes, DetReadLimits::DEFAULT).ok()?;
+            state::frame_bytes(
+                header.kind,
+                header.tag,
+                version,
+                header.tick,
+                bytes.get(state::HEADER_LEN..)?,
+            )
+            .ok()
+        }
         "world-index" => {
             let mut index = regia_world::format::WorldIndex::from_bytes(bytes, stream_level()).ok()?;
             index.format_version = version;
@@ -82,7 +99,25 @@ fn patch(format: &str, bytes: &[u8], version: u32) -> Option<Vec<u8>> {
             let end = slash + text[slash..].find('"')?;
             Some(format!("{}{version}{}", &text[..slash + 1], &text[end..]).into_bytes())
         }
+        // The convex collision model and fracture pieces codecs carry their version as the two
+        // ASCII digits ending their 8-byte magic (`RGCOLM01`, `RGFRAC01`).
+        "collision-model" | "fracture-pieces" => {
+            let digits = format!("{version:02}");
+            let mut out = bytes.to_vec();
+            out.get_mut(6..8)?.copy_from_slice(digits.as_bytes().get(..2)?);
+            (digits.len() == 2).then_some(out)
+        }
         _ => format_corpus_support::with_version(format, bytes, version),
+    }
+}
+
+/// The version stamped in `bytes`; the formats [`patch`] handles itself are read here too.
+fn version_of(format: &str, bytes: &[u8]) -> Option<u32> {
+    match format {
+        "phys-state-container" => Some(u32::from_le_bytes(bytes.get(4..8)?.try_into().ok()?)),
+        "phys-hit-history" => Some(u32::from_le_bytes(bytes.get(16..20)?.try_into().ok()?)),
+        "collision-model" | "fracture-pieces" => std::str::from_utf8(bytes.get(6..8)?).ok()?.parse().ok(),
+        _ => format_corpus_support::version_of(format, bytes),
     }
 }
 
@@ -135,7 +170,7 @@ fn every_corpus_fixture_migrates_round_trips_and_refuses_the_future() {
                 &format,
                 target.format_version,
                 &l,
-                &|b| format_corpus_support::version_of(&format, b),
+                &|b| version_of(&format, b),
                 &|b, v| patch(&format, b, v),
             )
         } else {
@@ -208,7 +243,7 @@ fn bless_missing_current_fixtures() {
             FuzzInput::Text { fixture, .. } => fixture().into_bytes(),
             FuzzInput::Bytes { fixture, .. } => fixture(),
         };
-        let at = format_corpus_support::version_of(format, &raw);
+        let at = version_of(format, &raw);
         // A fixture already stamped at the current version, or one with no readable version when the
         // format has no version field at all (NO_VERSION_FIELD), is copied as it is. A fixture with
         // no readable version whose current layout HAS one (cue v1, say) falls through to the

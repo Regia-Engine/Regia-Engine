@@ -57,8 +57,7 @@ pub trait OverlayDraw: Send {
     /// [`Self::draw`] for one window (ADR-10470).
     ///
     /// The default ignores `window` and calls [`Self::draw`]. A layer that keeps a list per
-    /// window overrides this and draws only that window's list. The window loop still calls
-    /// [`Self::draw`] until it passes a window id.
+    /// window overrides this and draws only that window's list.
     #[allow(clippy::too_many_arguments)]
     fn draw_for_window(
         &mut self,
@@ -72,6 +71,30 @@ pub trait OverlayDraw: Send {
     ) {
         let _ = window;
         self.draw(device, encoder, view, format, width, height);
+    }
+
+    /// [`Self::draw_for_window`] with the optional frame target texture and whether `window` is
+    /// the primary window (ADR-13679).
+    ///
+    /// The default ignores `is_primary` and `target` and calls [`Self::draw_for_window`], so any
+    /// layer that overrides [`Self::draw_for_window`] receives the window id automatically.
+    /// Layers that read `target` (the runtime UI backdrop blur) or also paint an unscoped list on
+    /// the primary window (`Draw2dPass`) override this method.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_for_window_with_target(
+        &mut self,
+        window: crate::draw2d_windows::Draw2dWindowId,
+        is_primary: bool,
+        device: &RenderDevice,
+        encoder: &mut wgpu::CommandEncoder,
+        view: &wgpu::TextureView,
+        target: Option<&wgpu::Texture>,
+        format: wgpu::TextureFormat,
+        width: u32,
+        height: u32,
+    ) {
+        let _ = (is_primary, target);
+        self.draw_for_window(window, device, encoder, view, format, width, height);
     }
 }
 
@@ -177,10 +200,57 @@ pub(crate) fn record_overlay_on(
     );
 }
 
+/// Records the installed overlay (if any) for `window` into `encoder`, passing `window` and
+/// `is_primary` to [`OverlayDraw::draw_for_window_with_target`] (ADR-13679).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn record_overlay_for_window(
+    overlay: &WindowOverlay,
+    window: crate::draw2d_windows::Draw2dWindowId,
+    is_primary: bool,
+    device: &RenderDevice,
+    encoder: &mut wgpu::CommandEncoder,
+    target: Option<&wgpu::Texture>,
+    view: &wgpu::TextureView,
+    format: wgpu::TextureFormat,
+    width: u32,
+    height: u32,
+) {
+    record_overlay_filtered_for_window(
+        overlay,
+        Some((window, is_primary)),
+        device,
+        encoder,
+        view,
+        target,
+        format,
+        width,
+        height,
+        |_| true,
+    );
+}
+
 /// [`record_overlay_on`] for the layers whose name `keep` accepts (render-out draws only the UI).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn record_overlay_filtered(
     overlay: &WindowOverlay,
+    device: &RenderDevice,
+    encoder: &mut wgpu::CommandEncoder,
+    view: &wgpu::TextureView,
+    target: Option<&wgpu::Texture>,
+    format: wgpu::TextureFormat,
+    width: u32,
+    height: u32,
+    keep: impl Fn(&str) -> bool,
+) {
+    record_overlay_filtered_for_window(
+        overlay, None, device, encoder, view, target, format, width, height, keep,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_overlay_filtered_for_window(
+    overlay: &WindowOverlay,
+    window: Option<(crate::draw2d_windows::Draw2dWindowId, bool)>,
     device: &RenderDevice,
     encoder: &mut wgpu::CommandEncoder,
     view: &wgpu::TextureView,
@@ -197,9 +267,14 @@ pub(crate) fn record_overlay_filtered(
             tracing::warn!(target: "regia_render", "overlay {} lock poisoned; skipping it", layer.name);
             continue;
         };
-        match target {
-            Some(texture) => draw.draw_with_target(device, encoder, view, texture, format, width, height),
-            None => draw.draw(device, encoder, view, format, width, height),
+        match window {
+            Some((window_id, is_primary)) => draw.draw_for_window_with_target(
+                window_id, is_primary, device, encoder, view, target, format, width, height,
+            ),
+            None => match target {
+                Some(texture) => draw.draw_with_target(device, encoder, view, texture, format, width, height),
+                None => draw.draw(device, encoder, view, format, width, height),
+            },
         }
     }
 }
@@ -234,5 +309,183 @@ mod tests {
         assert!(overlay.remove("stats"));
         assert!(!overlay.remove("stats"));
         assert_eq!(overlay.layer_names(), ["quick", "ui"]);
+    }
+
+    #[test]
+    fn record_overlay_for_window_routes_window_id_primary_and_target() {
+        use crate::draw2d_windows::Draw2dWindowId;
+
+        #[derive(Debug, PartialEq, Eq)]
+        enum Call {
+            Draw,
+            DrawWithTarget,
+            DrawForWindow(Draw2dWindowId),
+            DrawForWindowWithTarget(Draw2dWindowId, bool, bool),
+        }
+
+        struct WindowOnlyLayer(Arc<Mutex<Vec<Call>>>);
+        impl OverlayDraw for WindowOnlyLayer {
+            fn draw(
+                &mut self,
+                _: &RenderDevice,
+                _: &mut wgpu::CommandEncoder,
+                _: &wgpu::TextureView,
+                _: wgpu::TextureFormat,
+                _: u32,
+                _: u32,
+            ) {
+                self.0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(Call::Draw);
+            }
+
+            fn draw_with_target(
+                &mut self,
+                _: &RenderDevice,
+                _: &mut wgpu::CommandEncoder,
+                _: &wgpu::TextureView,
+                _: &wgpu::Texture,
+                _: wgpu::TextureFormat,
+                _: u32,
+                _: u32,
+            ) {
+                self.0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(Call::DrawWithTarget);
+            }
+
+            fn draw_for_window(
+                &mut self,
+                window: Draw2dWindowId,
+                _: &RenderDevice,
+                _: &mut wgpu::CommandEncoder,
+                _: &wgpu::TextureView,
+                _: wgpu::TextureFormat,
+                _: u32,
+                _: u32,
+            ) {
+                self.0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(Call::DrawForWindow(window));
+            }
+        }
+
+        struct FullWindowLayer(Arc<Mutex<Vec<Call>>>);
+        impl OverlayDraw for FullWindowLayer {
+            fn draw(
+                &mut self,
+                _: &RenderDevice,
+                _: &mut wgpu::CommandEncoder,
+                _: &wgpu::TextureView,
+                _: wgpu::TextureFormat,
+                _: u32,
+                _: u32,
+            ) {
+                self.0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(Call::Draw);
+            }
+
+            fn draw_for_window_with_target(
+                &mut self,
+                window: Draw2dWindowId,
+                is_primary: bool,
+                _: &RenderDevice,
+                _: &mut wgpu::CommandEncoder,
+                _: &wgpu::TextureView,
+                target: Option<&wgpu::Texture>,
+                _: wgpu::TextureFormat,
+                _: u32,
+                _: u32,
+            ) {
+                self.0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(Call::DrawForWindowWithTarget(
+                        window,
+                        is_primary,
+                        target.is_some(),
+                    ));
+            }
+        }
+
+        let device = crate::test_device();
+        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let tex = device.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("overlay window routing test"),
+            size: wgpu::Extent3d {
+                width: 8,
+                height: 8,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let log_win = Arc::new(Mutex::new(Vec::new()));
+        let log_full = Arc::new(Mutex::new(Vec::new()));
+        let mut overlay = WindowOverlay::default();
+        overlay.insert(-10, "window_only", Box::new(WindowOnlyLayer(log_win.clone())));
+        overlay.insert(0, "full", Box::new(FullWindowLayer(log_full.clone())));
+
+        let win_a = Draw2dWindowId::from_raw(101);
+        let win_b = Draw2dWindowId::from_raw(202);
+        let mut encoder = device
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("overlay routing test"),
+            });
+        record_overlay_for_window(
+            &overlay,
+            win_a,
+            true,
+            &device,
+            &mut encoder,
+            Some(&tex),
+            &view,
+            format,
+            8,
+            8,
+        );
+        record_overlay_for_window(
+            &overlay,
+            win_b,
+            false,
+            &device,
+            &mut encoder,
+            None,
+            &view,
+            format,
+            8,
+            8,
+        );
+        record_overlay_on(&overlay, &device, &mut encoder, Some(&tex), &view, format, 8, 8);
+        let _ = encoder.finish();
+
+        assert_eq!(
+            *log_win.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
+            vec![
+                Call::DrawForWindow(win_a),
+                Call::DrawForWindow(win_b),
+                Call::DrawWithTarget,
+            ]
+        );
+        assert_eq!(
+            *log_full.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
+            vec![
+                Call::DrawForWindowWithTarget(win_a, true, true),
+                Call::DrawForWindowWithTarget(win_b, false, false),
+                Call::Draw,
+            ]
+        );
     }
 }

@@ -66,7 +66,7 @@ save writes version 2. A file from a newer build is moved aside at start-up like
 
 ## Methods
 
-- `input.rebind_state { context? }`. Read-only. Returns `{ pending, outcome, persist_error, persist_blocked, contexts }`.
+- `input.rebind_state { context? }`. Read-only. Returns `{ pending, outcome, persist_error, plan_error, persist_blocked, contexts }`.
   `pending` is `{ context, action, mode, slot, step, total, prompt, captured }` or null. `outcome` is the last completed
   rebind `{ context, action, input, conflicts, slot }` or null. `contexts` maps each context to its actions
   `[{ action, kind, binding, overridden, modes, slots, conflicts }]`; chord helpers are hidden. `slots` holds, for
@@ -151,6 +151,11 @@ The code is in `data.code`.
 | `rebind_profile_missing` | `input.rebind_load`: no such file, or no file system is mounted. |
 | `rebind_profile_corrupt` | `input.rebind_load`: the file does not load; nothing changed. |
 | `rebind_save_failed` | `input.rebind_save`: the write failed, or the active file failed to load and is being left untouched. |
+| `rebind_bad_plan` | `input.rebind`: invalid `choice`, `shift`, `allow_overlap` or group `actions` parameter, or empty plan. |
+| `rebind_stale_plan` | `input.rebind`: the context, action or overlap policy changed after the conflict proposal was staged. |
+| `rebind_swap_ambiguous` | `input.rebind`: `choice: "swap"` was requested for a multi-conflict or non-swappable composite proposal. |
+| `rebind_shift_clash` | `input.rebind`, `editor.project_input_edit`: `shift` would move a key onto a key still bound to an action outside `actions`; nothing changed. |
+| `rebind_shift_edge` | `input.rebind`: `shift` would push a letter-block key past the edge of its keyboard row. |
 | `input_not_installed` | The app has no `InputPlugin`. |
 
 ## The template's controls screen on a touch screen (ADR-4932)
@@ -163,3 +168,17 @@ bindings scroll inside `controls.scroll`. The screen's root is `ScaleMode::Const
 closes it, not the game (`ClosePolicy::back_closes_primary` is off until one frame after it closes). An agent opens it
 with `ui.click` on `controls.open` or with F10 through `play.inject_input`, and closes it with `ui.click` on
 `controls.close`, F10, Escape, or `play.inject_input` `{"type": "back"}`.
+
+Conflict confirmation (`confirm_conflicts`, `choice`), overlap exceptions (`allow_overlap`), group reset (`actions`) and home-row shift (`shift`, `actions`) extend `input.rebind` and `input.rebind_reset`; see [Input conflict choices](input-conflict-choices.md). Runtime panels stage conflicts before applying them; direct captures opt in.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+input.rebind_cancel
+input.rebind_load {"profile": "left_hand"}
+input.rebind_profiles
+input.rebind_reset {"action": "Jump", "context": "Gameplay"}
+```

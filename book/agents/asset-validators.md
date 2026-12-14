@@ -291,5 +291,20 @@ A registry file that exists but does not decode is an error, including when the 
 not require the file. A required registry that is missing is an error. Those errors do not say
 the check was skipped. Source diagnostics run before cook or package publishes; they do not
 repair sources. `cook: Fail` and package stop on an unsuppressed geometry warning or an
-incomplete source report. Material warnings are reported and do not by themselves stop those
-steps. See [Content lint](../user-guide/content-lint.md) and [Source lint policy](content-lint.md).
+incomplete source report, and on an unsuppressed material warning such as `factor_missing`
+(KI-TL-017, ADR-11421). See [Content lint](../user-guide/content-lint.md) and [Source lint policy](content-lint.md).
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+editor.asset_audit {"source": "registry"}
+editor.asset_graph {"source": "registry", "combine": "union"}
+editor.asset_panels_state {"limit": 100}
+editor.asset_size_map {"source": "registry", "assets": ["assets/models/crate.glb"]}
+editor.asset_tree {"source": "registry", "asset": "<asset>", "side": "dependencies"}
+editor.asset_validate {"source": "registry", "limit": 100}
+editor.save_validation
+```

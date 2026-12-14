@@ -142,7 +142,8 @@ time requires, at most `max_substeps` (default 5, hard cap `MAX_SUBSTEPS_LIMIT` 
 spiral. Inside `FixedUpdate`, `Time` is swapped for the step: `Time::delta` and `Time::sim_delta`
 are one step, and `Time::elapsed` and `Time::sim_elapsed` are the fixed clock; the frame's values
 are restored after the last step. `FixedTime::step()` gives the same length. `FixedTime::overstep_fraction()` is how far the clock is
-into the next step, for interpolating what you draw.
+into the next step, for interpolating what you draw. Under `StepPolicy::EvenSplit` the steps end on the frame's
+clock and nothing is banked, so the fraction is 1: draw the last stepped state.
 
 ```rust
 use regia::prelude::*;

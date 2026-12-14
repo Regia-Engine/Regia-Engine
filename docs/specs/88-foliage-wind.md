@@ -5,6 +5,10 @@ Status: proposed (ADR-2028; adopters, the `Wind` node and the painted wind flag 
 class), `regia_agent` (surface), `regia_terrain` (grass field, stage 2). No reviewed public-spec exists for this item: the
 Regia docs are the source.
 
+Superseded in part (ADR-10904): spec 141 (foliage dynamics) replaces the motion half of this spec (the global wind as
+the only wind, `FoliageSway` as the only plant motion). `FoliageSway`, the dynamic-caster class (§ 2.3), the grass shadow
+stage (§ 2.4) and the adopters (§ 2.5) stay in force; spec 141 § 8 and § 11 extend them.
+
 Built baseline: material graphs with a vertex stage (`material_vertex_offset`, the same in the forward, depth, shadow and
 velocity passes); the wrapped material clock in graph slot 0 `xy` (ADR-1238); paged sun cascades and the local-light atlas
 cache (`paged_shadow.rs`, M15b), which redraw a page only when a caster's bounds or pose change; the terrain grass field
@@ -286,7 +290,7 @@ Measured 2026-11-03 on an RTX 5090 (`docs/perf-log.md`, "Foliage sway adopters")
 
 Linux, Windows and Android aarch64 compile the same code; nothing is platform-specific. The WGSL stage uses no loops, no
 derivatives and no storage writes (FXC-safe under ADR-201; validated through the same composer as every graph). Android's
-tiers are unpaged, so only the wind reaches them. macOS builds as before (testing only).
+tiers are unpaged, so only the wind reaches them. macOS builds as before (a shipping platform, ADR-8821; `crates/regia_platform/src/platform/macos.rs`).
 
 ## 10. Provenance
 
@@ -301,3 +305,4 @@ A per-object wind field or wind volumes, wind from the cloud or weather systems 
 baked into vertex data (pivot painting), impostors, a separate dynamic-only depth layer per cascade
 (the class redraws whole pages; a split layer is a later optimization if the page cost dominates), SDF and probe updates for
 swaying plants (the baked probes and the mesh SDFs use the rest pose).
+A field that varies in space is built since (spec 141, ADR-11450); wind from the weather is work item `v09-foliage-weather`; wind volumes and the rest are parked (O-SPECOUT, ADR-10625).

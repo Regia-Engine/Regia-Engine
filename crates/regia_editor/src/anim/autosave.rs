@@ -8,6 +8,7 @@ use regia_ecs::prelude::*;
 use super::AnimEditor;
 use super::model::GraphModel;
 use crate::doc_autosave::{DocKey, DocProvider, DocSnapshot};
+use crate::graph_kit::tabs;
 
 /// The provider kind.
 pub(crate) const KIND: &str = "anim_graph";
@@ -20,32 +21,36 @@ pub(crate) const PROVIDER: DocProvider = DocProvider {
     restore,
 };
 
-fn unsaved(world: &World) -> Option<&AnimEditor> {
-    world
-        .get_resource::<AnimEditor>()
-        .filter(|e| e.graph_dirty() && (e.graph_path.is_some() || e.saved_graph.is_some() || e.revision > 0))
+fn unsaved(world: &World) -> impl Iterator<Item = &AnimEditor> {
+    tabs::documents::<AnimEditor>(world).filter(|editor| {
+        editor.graph_dirty()
+            && (editor.graph_path.is_some()
+                || !editor.docs.graph.nodes.is_empty()
+                || !editor.docs.graph.parameters.is_empty())
+    })
 }
 
 fn dirty(world: &World) -> Vec<DocKey> {
     unsaved(world)
-        .map(|e| vec![DocKey::new(KIND, e.graph_path.as_deref())])
-        .unwrap_or_default()
+        .map(|editor| tabs::autosave_key(KIND, editor))
+        .collect()
 }
 
 fn snapshot(world: &World) -> Vec<DocSnapshot> {
-    let Some(editor) = unsaved(world) else {
-        return Vec::new();
-    };
-    match ron::ser::to_string_pretty(&editor.docs.graph, regia_core::ron_pretty()) {
-        Ok(text) => vec![DocSnapshot {
-            key: DocKey::new(KIND, editor.graph_path.as_deref()),
-            bytes: text.into_bytes(),
-        }],
-        Err(err) => {
-            tracing::warn!(target: "regia_editor", "anim graph autosave: {err}");
-            Vec::new()
-        }
-    }
+    unsaved(world)
+        .filter_map(
+            |editor| match ron::ser::to_string_pretty(&editor.docs.graph, regia_core::ron_pretty()) {
+                Ok(text) => Some(DocSnapshot {
+                    key: tabs::autosave_key(KIND, editor),
+                    bytes: text.into_bytes(),
+                }),
+                Err(err) => {
+                    tracing::warn!(target: "regia_editor", "anim autosave: {err}");
+                    None
+                }
+            },
+        )
+        .collect()
 }
 
 /// Opens the original graph when it exists (it is the saved copy), then puts the recovered model
@@ -53,7 +58,7 @@ fn snapshot(world: &World) -> Vec<DocSnapshot> {
 fn restore(world: &mut World, key: &DocKey, bytes: &[u8]) -> Result<(), String> {
     let text = std::str::from_utf8(bytes).map_err(|e| format!("not text: {e}"))?;
     let model: GraphModel = ron::from_str(text).map_err(|e| format!("cannot read the autosave: {e}"))?;
-    let mut editor = world.get_resource_or_insert_with(AnimEditor::default);
+    let mut editor = AnimEditor::default();
     match key.original.as_deref().filter(|path| path.is_file()) {
         Some(path) => editor.open_graph(path)?,
         None => editor.new_graph(key.original.clone()),
@@ -61,14 +66,14 @@ fn restore(world: &mut World, key: &DocKey, bytes: &[u8]) -> Result<(), String> 
     editor.docs.graph = model;
     editor.revision += 1;
     editor.toast = format!("recovered {}", key.label);
+    tabs::activate(world, editor);
     Ok(())
 }
 
 /// The Save all hook (P-147, ADR-8147): the animation graph editor's Save of the graph file (an
 /// invalid graph is refused, as its Save refuses it).
-pub(crate) fn save(world: &mut World, _key: &DocKey) -> Result<(), String> {
-    if unsaved(world).is_none() {
-        return Ok(());
-    }
-    world.resource_mut::<AnimEditor>().save_graph(None).map(|_| ())
+pub(crate) fn save(world: &mut World, key: &DocKey) -> Result<(), String> {
+    tabs::save::<AnimEditor>(world, key, |world| {
+        world.resource_mut::<AnimEditor>().save_graph(None).map(|_| ())
+    })
 }

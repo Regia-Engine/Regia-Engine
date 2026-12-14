@@ -104,3 +104,36 @@ typed tables after load (and after a reload) and logs or surfaces the issues —
 row reflection (spec 51 § 2.1).
 
 The file format is `docs/formats/curve-table-ron.md`.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+curves.delete {"path": "tables/falloff.curves.ron", "name": "ramp"}
+curves.describe {"path": "tables/falloff.curves.ron"}
+curves.export {"path": "tables/falloff.curves.ron", "format": "csv"}
+curves.get {"path": "tables/falloff.curves.ron", "name": "falloff"}
+curves.import {"path": "tables/falloff.curves.ron", "csv": "name,0,10\na,1,0\n"}
+curves.list
+curves.remove_key {"path": "tables/falloff.curves.ron", "name": "falloff", "x": 5.0}
+curves.sample {"path": "tables/falloff.curves.ron", "name": "falloff", "x": 12.5}
+curves.set_curve {
+                   "path": "tables/falloff.curves.ron",
+                   "name": "ramp",
+                   "keys": [
+                     [
+                       0,
+                       0
+                     ],
+                     [
+                       1,
+                       2
+                     ]
+                   ],
+                   "post": "linear"
+                 }
+curves.set_key {"path": "tables/falloff.curves.ron", "name": "falloff", "x": 5.0, "y": 0.9}
+curves.validate {"path": "tables/falloff.curves.ron"}
+```

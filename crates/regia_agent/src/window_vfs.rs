@@ -10,7 +10,8 @@
 
 use regia_app::prelude::*;
 use regia_platform::{
-    CursorGrab, MountPoint, PresentMode, PrimaryWindow, Vfs, VfsError, VfsPath, Window, WindowMode,
+    CursorGrab, CursorGrabState, CursorRelease, MountPoint, PresentMode, PrimaryWindow, Vfs, VfsError,
+    VfsPath, Window, WindowMode,
 };
 use serde_json::{Map, Value, json};
 
@@ -38,11 +39,7 @@ fn present_name(mode: PresentMode) -> &'static str {
 }
 
 fn grab_name(grab: CursorGrab) -> &'static str {
-    match grab {
-        CursorGrab::None => "none",
-        CursorGrab::Confined => "confined",
-        CursorGrab::Locked => "locked",
-    }
+    grab.name()
 }
 
 fn unknown_value(param: &str, value: &str, allowed: &str) -> RpcError {
@@ -66,7 +63,22 @@ fn primary_window(world: &mut World) -> Result<Entity, RpcError> {
     })
 }
 
-fn window_json(w: &Window) -> Value {
+fn window_json(w: &Window, grab: Option<&CursorGrabState>, release: Option<&CursorRelease>) -> Value {
+    let effective = grab.map(|g| g.effective.name());
+    let backend = grab.map(|g| g.backend.name());
+    let fallback = grab.and_then(|g| g.fallback);
+    let error = grab.and_then(|g| g.error.as_ref()).map(|e| {
+        json!({
+            "code": e.code(),
+            "requested": e.requested.name(),
+            "attempted": e.attempted.name(),
+            "backend": e.backend.name(),
+            "message": e.message,
+        })
+    });
+    let held = grab
+        .map(|g| g.held_by_release)
+        .unwrap_or_else(|| release.is_some_and(|r| r.0));
     json!({
         "title": w.title,
         "width": w.logical_size.0,
@@ -77,6 +89,11 @@ fn window_json(w: &Window) -> Value {
         "decorations": w.decorations,
         "cursor_visible": w.cursor_visible,
         "cursor_grab": grab_name(w.cursor_grab),
+        "cursor_grab_effective": effective,
+        "cursor_grab_backend": backend,
+        "cursor_grab_fallback": fallback,
+        "cursor_grab_error": error,
+        "cursor_grab_held": held,
         "ime_enabled": w.ime_enabled,
         "app_id": w.app_id,
         "physical_width": w.physical_size.0,
@@ -85,13 +102,15 @@ fn window_json(w: &Window) -> Value {
     })
 }
 
-/// `window.get`: the primary window's settings and current surface size.
+/// `window.get`: the primary window's settings, effective cursor grab and current surface size.
 pub(crate) fn window_get(world: &mut World) -> Result<Value, RpcError> {
     let entity = primary_window(world)?;
     let window = world
         .get::<Window>(entity)
         .ok_or_else(|| RpcError::internal("the primary window lost its Window component"))?;
-    Ok(window_json(window))
+    let grab = world.get::<CursorGrabState>(entity);
+    let release = world.get_resource::<CursorRelease>();
+    Ok(window_json(window, grab, release))
 }
 
 fn opt_bool(params: &Value, key: &str) -> Result<Option<bool>, RpcError> {
@@ -216,7 +235,12 @@ pub(crate) fn window_set(world: &mut World, params: &Value) -> Result<Value, Rpc
     if let Some(b) = ime_enabled {
         window.ime_enabled = b;
     }
-    Ok(window_json(&window))
+    let window = world
+        .get::<Window>(entity)
+        .ok_or_else(|| RpcError::internal("the primary window lost its Window component"))?;
+    let grab = world.get::<CursorGrabState>(entity);
+    let release = world.get_resource::<CursorRelease>();
+    Ok(window_json(window, grab, release))
 }
 
 fn vfs(world: &World) -> Result<&Vfs, RpcError> {
@@ -436,6 +460,131 @@ mod tests {
             assert_eq!(code(&err), want);
         }
         assert_eq!(call(&mut world, "window.get", json!({})).ok(), Some(set));
+    }
+
+    #[test]
+    fn window_get_reports_effective_cursor_grab_fallback_error_and_release_hold() {
+        use regia_platform::{
+            CURSOR_GRAB_LOCKED_FALLBACK_CONFINED, CURSOR_GRAB_NOT_SUPPORTED, CursorGrabBackend,
+            resolve_cursor_grab,
+        };
+
+        let mut world = World::new();
+        let entity = world
+            .spawn((
+                Window {
+                    cursor_grab: CursorGrab::Locked,
+                    ..Window::default()
+                },
+                PrimaryWindow,
+            ))
+            .id();
+
+        // Without CursorGrabState (headless/unit world), effective fields are null.
+        let bare = call(&mut world, "window.get", json!({})).expect("bare window.get");
+        assert_eq!(bare["cursor_grab"], "locked");
+        assert_eq!(bare["cursor_grab_effective"], Value::Null);
+        assert_eq!(bare["cursor_grab_backend"], Value::Null);
+        assert_eq!(bare["cursor_grab_fallback"], Value::Null);
+        assert_eq!(bare["cursor_grab_error"], Value::Null);
+        assert_eq!(bare["cursor_grab_held"], false);
+
+        // With CursorGrabState reflecting an X11 Locked -> Confined fallback.
+        let mut state = CursorGrabState::for_backend(CursorGrabBackend::X11);
+        let applied =
+            resolve_cursor_grab(CursorGrab::Locked, CursorGrabBackend::X11, |_| Ok(())).expect("x11");
+        state.record_applied(applied, false);
+        world.entity_mut(entity).insert(state);
+
+        let got = call(&mut world, "window.get", json!({})).expect("fallback window.get");
+        assert_eq!(got["cursor_grab"], "locked");
+        assert_eq!(got["cursor_grab_effective"], "confined");
+        assert_eq!(got["cursor_grab_backend"], "x11");
+        assert_eq!(got["cursor_grab_fallback"], CURSOR_GRAB_LOCKED_FALLBACK_CONFINED);
+        assert_eq!(got["cursor_grab_error"], Value::Null);
+        assert_eq!(got["cursor_grab_held"], false);
+
+        // Typed error from an unsupported backend is surfaced without clobbering effective mode.
+        let err = resolve_cursor_grab(CursorGrab::Locked, CursorGrabBackend::Android, |_| Ok(()))
+            .expect_err("android unsupported");
+        world
+            .get_mut::<CursorGrabState>(entity)
+            .expect("state")
+            .record_error(err, false);
+        let failed = call(&mut world, "window.get", json!({})).expect("error window.get");
+        assert_eq!(failed["cursor_grab_effective"], "confined");
+        assert_eq!(failed["cursor_grab_error"]["code"], CURSOR_GRAB_NOT_SUPPORTED);
+        assert_eq!(failed["cursor_grab_error"]["requested"], "locked");
+        assert_eq!(failed["cursor_grab_error"]["attempted"], "locked");
+        assert_eq!(failed["cursor_grab_error"]["backend"], "android");
+        assert!(
+            failed["cursor_grab_error"]["message"]
+                .as_str()
+                .is_some_and(|m| !m.is_empty())
+        );
+
+        // Release hold frees the cursor and clears the error while Window::cursor_grab stays Locked.
+        let released =
+            resolve_cursor_grab(CursorGrab::None, CursorGrabBackend::X11, |_| Ok(())).expect("release");
+        world.insert_resource(CursorRelease(true));
+        world
+            .get_mut::<CursorGrabState>(entity)
+            .expect("state")
+            .record_applied(released, true);
+        let held = call(&mut world, "window.get", json!({})).expect("held window.get");
+        assert_eq!(held["cursor_grab"], "locked");
+        assert_eq!(held["cursor_grab_effective"], "none");
+        assert_eq!(held["cursor_grab_fallback"], Value::Null);
+        assert_eq!(held["cursor_grab_error"], Value::Null);
+        assert_eq!(held["cursor_grab_held"], true);
+    }
+
+    #[test]
+    fn window_get_drops_stale_fallback_when_failed_request_matches_effective_mode() {
+        use regia_platform::{
+            CURSOR_GRAB_LOCKED_FALLBACK_CONFINED, CURSOR_GRAB_OS_ERROR, CursorGrabBackend, CursorGrabError,
+            CursorGrabErrorKind, resolve_cursor_grab,
+        };
+
+        let mut world = World::new();
+        let entity = world
+            .spawn((
+                Window {
+                    cursor_grab: CursorGrab::Locked,
+                    ..Window::default()
+                },
+                PrimaryWindow,
+            ))
+            .id();
+
+        // X11 applies Locked as Confined.
+        let mut state = CursorGrabState::for_backend(CursorGrabBackend::X11);
+        let applied =
+            resolve_cursor_grab(CursorGrab::Locked, CursorGrabBackend::X11, |_| Ok(())).expect("x11");
+        state.record_applied(applied, false);
+        world.entity_mut(entity).insert(state);
+        let got = call(&mut world, "window.get", json!({})).expect("fallback window.get");
+        assert_eq!(got["cursor_grab_fallback"], CURSOR_GRAB_LOCKED_FALLBACK_CONFINED);
+
+        // A later Confined request that the X server refuses: requested and effective are both
+        // `confined`, so no fallback is in effect.
+        world.get_mut::<Window>(entity).expect("window").cursor_grab = CursorGrab::Confined;
+        let err = CursorGrabError::new(
+            CursorGrab::Confined,
+            CursorGrab::Confined,
+            CursorGrabBackend::X11,
+            CursorGrabErrorKind::Os,
+            "confine location not viewable",
+        );
+        world
+            .get_mut::<CursorGrabState>(entity)
+            .expect("state")
+            .record_error(err, false);
+        let failed = call(&mut world, "window.get", json!({})).expect("error window.get");
+        assert_eq!(failed["cursor_grab"], "confined");
+        assert_eq!(failed["cursor_grab_effective"], "confined");
+        assert_eq!(failed["cursor_grab_error"]["code"], CURSOR_GRAB_OS_ERROR);
+        assert_eq!(failed["cursor_grab_fallback"], Value::Null);
     }
 
     #[test]

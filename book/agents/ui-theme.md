@@ -278,3 +278,16 @@ known.
 {"method": "ui.theme_set", "params": {"tokens": {"subtitle.size": 1.25, "subtitle.outline": "#202020"}}}
 {"method": "ui.theme_get", "params": {"keys": ["subtitle.*"]}}
 ```
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+ui.theme_lint
+ui.theme_list
+ui.theme_preview
+ui.theme_reload
+ui.theme_select {"theme": "dark"}
+```

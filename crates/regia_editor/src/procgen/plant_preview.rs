@@ -290,6 +290,71 @@ pub fn plant_model(mesh: &PlantMesh) -> Option<LoadedModel> {
     })
 }
 
+/// Evaluates a Plant `.pgraph.ron` file at `root.join(rel)` for `seed` and builds its preview
+/// [`LoadedModel`] for offscreen thumbnail rendering (KI-ED-101, ADR-10212 § 3, ADR-13707).
+///
+/// Uses the same compile, evaluate, and [`plant_model`] pipeline as `editor.plant_preview`.
+///
+/// # Errors
+///
+/// Returns a message when the file cannot be read or parsed, is not a Plant graph, fails
+/// compilation or evaluation, or produces no plant mesh triangles.
+pub fn plant_thumbnail_model(
+    root: &std::path::Path,
+    rel: &str,
+    seed: u32,
+) -> Result<Arc<LoadedModel>, String> {
+    let source =
+        regia_core::project_path::resolve_read(root, rel).map_err(|e| format!("invalid path {rel}: {e}"))?;
+    let text =
+        std::fs::read_to_string(&source).map_err(|e| format!("cannot read {}: {e}", source.display()))?;
+    let g = ProcGraph::from_ron(&text).map_err(|e| format!("{rel}: {e}"))?;
+    if g.flags.domain != regia_procgen::nodes::Domain::Plant {
+        return Err(format!(
+            "`{rel}` is a {} graph; only Plant graphs have procedural thumbnails",
+            g.flags.domain.name()
+        ));
+    }
+    let registry = Arc::new(regia_procgen::ProcNodeRegistry::with_builtins());
+    let load = |p: &str| -> Option<String> {
+        if let Ok(path) = regia_core::project_path::resolve_read(root, p)
+            && let Ok(text) = std::fs::read_to_string(path)
+        {
+            return Some(text);
+        }
+        let assets_rel = format!("assets/{p}");
+        if let Ok(path) = regia_core::project_path::resolve_read(root, &assets_rel)
+            && let Ok(text) = std::fs::read_to_string(path)
+        {
+            return Some(text);
+        }
+        regia_procgen::plant::starter(p).map(str::to_string)
+    };
+    let overrides = BTreeMap::new();
+    let compiled = g
+        .compile_full(&registry, &overrides, &load)
+        .map_err(|e| format!("{rel}: {e}"))?;
+    let subgraphs = regia_procgen::graph::collect_subgraphs_with(&g, &overrides, &load);
+    let mut inputs =
+        RunInputs::new(Arc::new(regia_procgen::exec::StaticSnapshot::default()), seed).with_graphs(subgraphs);
+    inputs.keep_debug = true;
+    let r = Evaluator::new()
+        .run(&compiled, &inputs, &CancelToken::new())
+        .map_err(|e| format!("{}: {e}", e.code()))?;
+    let debug = r.debug.unwrap_or_default();
+    let plant_mesh = compiled.nodes.iter().rev().find_map(|n| {
+        debug.get(&n.id).and_then(|outs| {
+            outs.iter().flat_map(|b| &b.0).find_map(|i| match &i.payload {
+                Payload::PlantMesh(m) => Some(m.as_ref()),
+                _ => None,
+            })
+        })
+    });
+    let mesh = plant_mesh.ok_or_else(|| format!("`{rel}` produced no plant mesh"))?;
+    let model = plant_model(mesh).ok_or_else(|| format!("`{rel}` plant mesh has no triangles"))?;
+    Ok(Arc::new(model))
+}
+
 /// The batch thumbnail renderer the lit plant thumbnails share (made on first use, per device).
 #[derive(Resource, Default)]
 pub struct PlantThumbRenderer(std::sync::Mutex<Option<crate::thumbnails::ThumbnailRenderer>>);

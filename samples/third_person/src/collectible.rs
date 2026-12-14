@@ -60,7 +60,10 @@ pub fn scan_triggers(world: &mut World) {
     if sensors.is_empty() {
         return;
     }
-    let occupancy: std::collections::BTreeMap<Entity, std::collections::BTreeSet<Entity>> = {
+    let (step, occupancy): (
+        u64,
+        std::collections::BTreeMap<Entity, std::collections::BTreeSet<Entity>>,
+    ) = {
         let Some(physics) = world.get_resource::<regia_physics::PhysicsWorld>() else {
             return;
         };
@@ -77,21 +80,33 @@ pub fn scan_triggers(world: &mut World) {
                 .collect();
             occupancy.insert(*entity, inside);
         }
-        occupancy
+        (physics.step_count(), occupancy)
     };
     let previous = world.remove_resource::<TriggerOccupancy>().unwrap_or_default().0;
+    // The scan runs in `Update`, after the frame's fixed steps: its messages carry the last
+    // step's number and their own sequence in scan order.
+    let mut seq: u32 = 0;
+    let mut next_seq = || {
+        let current = seq;
+        seq = seq.saturating_add(1);
+        current
+    };
     for (sensor, inside) in &occupancy {
         let before = previous.get(sensor).cloned().unwrap_or_default();
         for other in inside.difference(&before) {
             world.write_message(regia_physics::TriggerEnter {
                 trigger: *sensor,
                 other: *other,
+                step,
+                seq: next_seq(),
             });
         }
         for other in before.difference(inside) {
             world.write_message(regia_physics::TriggerExit {
                 trigger: *sensor,
                 other: *other,
+                step,
+                seq: next_seq(),
             });
         }
     }

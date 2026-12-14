@@ -50,7 +50,19 @@ a cross; the editor camera is a dot with its view cone.
 
 Entities that were already in the edit world because the whole level was opened with **File ▸ Open level** are not
 taken over by a cell: loading skips them and unloading never removes them. Unloading clears the undo history, as
-opening a level does.
+opening a level does: the unloaded entities' ids are reused, so an older undo step could change the wrong entity. Save
+or undo what you need first.
+
+## Check cells
+
+The cells and their shading come from the last cook. **Check cells** shows what the next cook would make of the edit
+world without cooking: it splits the level into cells with the cook's own rule, counting the entities you moved or
+placed where they are now. Cells that changed since the last cook get a warning outline and a note in the cell list,
+the map shades by the new heights, and the line under the toolbar counts the changed cells and moved entities. Cook
+the project to apply them. Loading, unloading or opening a world clears the check.
+
+The check runs on a background worker with progress and a **Cancel check** button so the editor
+stays responsive on large levels; canceling before it finishes leaves the map unchanged.
 
 ## Actions and agent methods
 
@@ -58,6 +70,8 @@ opening a level does.
 |---|---|---|
 | Open a streamed level | **Streamed level**, **Open world** | `editor.world_open {"path"}` |
 | Read the grid, the loaded cells and a running load | The map and the cell list | `editor.world_cells` |
+| Check the cells against the edit world | **Check cells** | `editor.world_membership` |
+| Cancel a cell check | **Cancel check** | `editor.cancel_job {"id": "world_check:N"}` |
 | Load cells | **Load selected** | `editor.world_load {"cells": ["0_0"]}` |
 | Load the cells around the camera | **Load around camera** | `editor.world_load {"radius_m"}` |
 | Cancel a load | **Cancel load** | `editor.cancel_job {"id": "world_load:N"}` |

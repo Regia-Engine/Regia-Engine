@@ -3,6 +3,37 @@ ABSOLUTE_GATE_LUFS	pub const ABSOLUTE_GATE_LUFS: f32
 AMBIENCE_VERSION	pub const AMBIENCE_VERSION: u32
 AUDIBLE_GAIN	pub const AUDIBLE_GAIN: f32
 AUDIO_BUSES_FORMAT_VERSION	pub const AUDIO_BUSES_FORMAT_VERSION: u32
+AcousticsPlugin	pub struct AcousticsPlugin;
+AcousticsPlugin impl Clone	derive(Clone)
+AcousticsPlugin impl Copy	derive(Copy)
+AcousticsPlugin impl Debug	derive(Debug)
+AcousticsPlugin impl Default	derive(Default)
+AcousticsPlugin impl Plugin	impl Plugin for AcousticsPlugin
+AcousticsTier	pub enum AcousticsTier { Off, Phone, Deck, Desktop }
+AcousticsTier impl Clone	derive(Clone)
+AcousticsTier impl Copy	derive(Copy)
+AcousticsTier impl Debug	derive(Debug)
+AcousticsTier impl Default	derive(Default)
+AcousticsTier impl Eq	derive(Eq)
+AcousticsTier impl Hash	derive(Hash)
+AcousticsTier impl PartialEq	derive(PartialEq)
+AcousticsTier::ALL	pub const ALL: [Self; 4]
+AcousticsTier::budget	pub fn budget(self) -> AcousticsBudget
+AcousticsTier::from_name	pub fn from_name(_: &str) -> Option<Self>
+AcousticsTier::name	pub fn name(self) -> &'static str
+AcousticsTier::platform_default	pub fn platform_default() -> Self
+ActivationKind	pub enum ActivationKind { Trusted, Synthetic }
+ActivationKind impl Clone	derive(Clone)
+ActivationKind impl Copy	derive(Copy)
+ActivationKind impl Debug	derive(Debug)
+ActivationKind impl Eq	derive(Eq)
+ActivationKind impl PartialEq	derive(PartialEq)
+ActivationRefusal	pub enum ActivationRefusal { Synthetic, AlreadyRunning, ResumeInFlight, Hidden }
+ActivationRefusal impl Clone	derive(Clone)
+ActivationRefusal impl Copy	derive(Copy)
+ActivationRefusal impl Debug	derive(Debug)
+ActivationRefusal impl Eq	derive(Eq)
+ActivationRefusal impl PartialEq	derive(PartialEq)
 AmbienceBed	pub struct AmbienceBed { pub layers: Vec<BedLayer>, pub calm_m_per_s: f32, pub attack_secs: f32, pub release_secs: f32, pub bus: String, pub volume_db: f32, pub state: Vec<BedLayerState>, pub inputs: AmbienceInputs, pub wind_override: Option<[f32; 2]> }
 AmbienceBed impl Clone	derive(Clone)
 AmbienceBed impl Debug	derive(Debug)
@@ -44,7 +75,7 @@ AmbienceFileInfo impl Clone	derive(Clone)
 AmbienceFileInfo impl Debug	derive(Debug)
 AmbienceFileInfo impl PartialEq	derive(PartialEq)
 AmbienceFileInfo impl Serialize	derive(Serialize)
-AmbienceInputs	pub struct AmbienceInputs { pub wind_m_per_s: f32, pub mean_wind_m_per_s: f32, pub rain_mm_per_h: f32, pub snow_mm_per_h: f32, pub wetness: f32 }
+AmbienceInputs	pub struct AmbienceInputs { pub wind_m_per_s: f32, pub mean_wind_m_per_s: f32, pub rain_mm_per_h: f32, pub snow_mm_per_h: f32, pub wetness: f32, pub canopy_wind_m_per_s: Option<f32> }
 AmbienceInputs impl Clone	derive(Clone)
 AmbienceInputs impl Copy	derive(Copy)
 AmbienceInputs impl Debug	derive(Debug)
@@ -54,6 +85,8 @@ AmbienceInputs impl PartialEq	derive(PartialEq)
 AmbienceInputs impl Serialize	derive(Serialize)
 AmbienceInputs::from_weather	pub fn from_weather(_: Option<&SceneWind>, _: Option<&SurfaceWeather>) -> Self
 AmbienceInputs::gust_m_per_s	pub fn gust_m_per_s(&self) -> f32
+AmbienceInputs::rustle_wind_m_per_s	pub fn rustle_wind_m_per_s(&self) -> f32
+AmbienceInputs::with_canopy_wind	pub fn with_canopy_wind(mut self, _: Option<&WindField>, _: [f32; 3]) -> Self
 AmbienceOneShot	pub struct AmbienceOneShot { pub name: String, pub sounds: Vec<String>, pub interval_secs: (f32, f32), pub distance_m: (f32, f32), pub height_m: (f32, f32), pub volume_db: (f32, f32), pub drive: BedDrive, pub curve: Vec<(f32, f32)> }
 AmbienceOneShot impl Clone	derive(Clone)
 AmbienceOneShot impl Debug	derive(Debug)
@@ -111,10 +144,14 @@ AnnouncePriority impl PartialEq	derive(PartialEq)
 AnnouncePriority impl PartialOrd	derive(PartialOrd)
 Announcer	pub struct Announcer { .. }
 Announcer impl Default	impl Default for Announcer
+Announcer::advance	pub fn advance(&mut self, _: f64)
 Announcer::bank_priority	pub fn bank_priority(&self, _: &str) -> Option<AnnouncePriority>
 Announcer::current_line	pub fn current_line(&self) -> Option<&str>
 Announcer::decide	pub fn decide(&self, _: &str) -> AnnounceOutcome
+Announcer::gap_remaining	pub fn gap_remaining(&self) -> f64
 Announcer::is_active	pub fn is_active(&self) -> bool
+Announcer::line_cooldown	pub fn line_cooldown(&self, _: &str) -> std::time::Duration
+Announcer::minimum_gap	pub fn minimum_gap(&self) -> std::time::Duration
 Announcer::new	pub fn new() -> Self
 Announcer::note_finished	pub fn note_finished(&mut self) -> Option<QueuedLine>
 Announcer::note_queued	pub fn note_queued(&mut self, _: &str)
@@ -124,6 +161,9 @@ Announcer::note_started_line	pub fn note_started_line(&mut self, _: &str, _: Opt
 Announcer::playing_line	pub fn playing_line(&self) -> Option<(&str, u32)>
 Announcer::queued	pub fn queued(&self) -> Option<&str>
 Announcer::set_bank_priority	pub fn set_bank_priority(&mut self, _: &str, _: AnnouncePriority)
+Announcer::set_line_cooldown	pub fn set_line_cooldown(&mut self, _: &str, _: std::time::Duration)
+Announcer::set_minimum_gap	pub fn set_minimum_gap(&mut self, _: std::time::Duration)
+Announcer::take_ready_queued	pub fn take_ready_queued(&mut self) -> Option<QueuedLine>
 AnnouncerBank	pub struct AnnouncerBank { .. }
 AnnouncerBank.priority	pub priority: AnnouncePriority
 AnnouncerBank.sounds	pub sounds: Vec<crate::sound::SoundAsset>
@@ -138,12 +178,15 @@ ArmedZone impl PartialEq	derive(PartialEq)
 Audio	pub struct Audio { .. }
 Audio impl Resource	derive(Resource)
 Audio impl StallTarget	impl StallTarget for Audio
+Audio::activation_locked	pub fn activation_locked(&self) -> bool
 Audio::active_snapshot	pub fn active_snapshot(&self) -> Option<&str>
 Audio::ambience_files	pub fn ambience_files(&self) -> Vec<AmbienceFileInfo>
+Audio::analysis_tap_enabled	pub fn analysis_tap_enabled(&self) -> bool
 Audio::announce	pub fn announce(&mut self, _: &str) -> AnnounceOutcome
 Audio::announce_line	pub fn announce_line(&mut self, _: &str, _: u32) -> AnnounceOutcome
 Audio::announcer_bank_len	pub fn announcer_bank_len(&self, _: &str) -> Option<usize>
 Audio::announcer_line	pub fn announcer_line(&self) -> Option<(&str, u32)>
+Audio::announcer_pacing	pub fn announcer_pacing(&self, _: &str) -> (Duration, Duration, f64)
 Audio::announcer_queued	pub fn announcer_queued(&self) -> Option<&str>
 Audio::apply_snapshot	pub fn apply_snapshot(&mut self, _: &str) -> Result<(), AudioError>
 Audio::apply_user_settings	pub fn apply_user_settings(&mut self, _: &crate::settings::AudioUserSettings, _: Duration)
@@ -160,12 +203,16 @@ Audio::capture_dropped_frames	pub fn capture_dropped_frames(&self) -> u64
 Audio::capture_level_db	pub fn capture_level_db(&self) -> Option<(f32, f32)>
 Audio::capture_sample_rate	pub fn capture_sample_rate(&self) -> u32
 Audio::check_mixdown	pub fn check_mixdown(&self, _: &MixdownSettings) -> Result<(), AudioError>
+Audio::clear_voice_debug_mutes	pub fn clear_voice_debug_mutes(&mut self)
 Audio::convolution_stats	pub fn convolution_stats(&mut self) -> Vec<ConvolutionReport>
 Audio::convolution_tier	pub fn convolution_tier(&self) -> ConvolutionTier
 Audio::coupling_weight	pub fn coupling_weight(&self) -> f32
 Audio::current_music	pub fn current_music(&self) -> Option<&str>
 Audio::despawn_patch	pub fn despawn_patch(&mut self, _: u64)
+Audio::discarded_held_one_shots	pub fn discarded_held_one_shots(&self) -> u64
 Audio::drain	pub fn drain(&mut self)
+Audio::drain_analysis_tap	pub fn drain_analysis_tap(&self, _: &mut Vec<f32>) -> Option<crate::EchoTapBatch>
+Audio::drain_echo_reference	pub fn drain_echo_reference(&self, _: &mut Vec<f32>) -> Option<crate::EchoTapBatch>
 Audio::dsp_clear	pub fn dsp_clear(&mut self)
 Audio::dsp_install	pub fn dsp_install(&mut self, _: &AudioGraphDef) -> Result<DspLoad, DspLoad>
 Audio::dsp_loaded	pub fn dsp_loaded(&self) -> bool
@@ -176,14 +223,18 @@ Audio::dsp_set_aside	pub fn dsp_set_aside(&mut self) -> DspRuntime
 Audio::dsp_set_path	pub fn dsp_set_path(&mut self, _: Option<PathBuf>)
 Audio::dsp_state	pub fn dsp_state(&self) -> DspState
 Audio::dsp_step	pub fn dsp_step(&mut self, _: f64)
+Audio::echo_reference_latency_ms	pub fn echo_reference_latency_ms(&self) -> f32
+Audio::echo_reference_tap_enabled	pub fn echo_reference_tap_enabled(&self) -> bool
 Audio::emitter_propagation	pub fn emitter_propagation(&self, _: Entity) -> Option<&Propagation>
 Audio::emitter_propagation_count	pub fn emitter_propagation_count(&self) -> usize
 Audio::emitter_propagation_settings	pub fn emitter_propagation_settings(&self, _: Entity) -> Option<&AudioPropagation>
 Audio::emitter_status	pub fn emitter_status(&self) -> Vec<EmitterStatus>
 Audio::end_mixdown	pub fn end_mixdown(&mut self) -> bool
 Audio::end_stage	pub fn end_stage(&mut self, _: Duration)
+Audio::extended_override	pub fn extended_override(&self, _: Entity) -> Option<crate::acoustics::ExtendedOverride>
 Audio::game_paused	pub fn game_paused(&self) -> bool
 Audio::haptics	pub fn haptics(&self) -> GroundHaptics
+Audio::held_one_shots	pub fn held_one_shots(&self) -> usize
 Audio::held_voice_count	pub fn held_voice_count(&self) -> usize
 Audio::held_voice_total	pub fn held_voice_total(&self) -> u64
 Audio::hrtf_table_rate	pub fn hrtf_table_rate(&self) -> Option<u32>
@@ -208,6 +259,7 @@ Audio::music_stem_levels	pub fn music_stem_levels(&self) -> Vec<(String, f32)>
 Audio::music_stinger	pub fn music_stinger(&mut self, _: &str, _: Option<MusicSync>) -> Result<MusicSchedule, AudioError>
 Audio::music_transition	pub fn music_transition(&mut self, _: &str, _: MusicTransitionRequest) -> Result<MusicSchedule, AudioError>
 Audio::new	pub fn new(_: &AudioSettings) -> Self
+Audio::one_shot_hold_bounds	pub fn one_shot_hold_bounds(&self) -> crate::OneShotHoldBounds
 Audio::output_generation	pub fn output_generation(&self) -> u64
 Audio::output_meter	pub fn output_meter(&self) -> OutputMeter
 Audio::output_suspended	pub fn output_suspended(&self) -> bool
@@ -235,6 +287,7 @@ Audio::play_cue_event_on	pub fn play_cue_event_on(&mut self, _: &str, _: u64, _:
 Audio::play_cue_on	pub fn play_cue_on(&mut self, _: &str, _: Entity, _: &AudioEmitter) -> Result<Option<SoundInstanceId>, AudioError>
 Audio::play_cue_seeded	pub fn play_cue_seeded(&mut self, _: &str, _: u64) -> Result<Option<SoundInstanceId>, AudioError>
 Audio::play_cue_seeded_at	pub fn play_cue_seeded_at(&mut self, _: &str, _: u64, _: Vec3, _: &AudioEmitter) -> Result<Option<SoundInstanceId>, AudioError>
+Audio::play_cue_seeded_at_with_bus	pub fn play_cue_seeded_at_with_bus(&mut self, _: &str, _: u64, _: Vec3, _: &AudioEmitter, _: &str) -> Result<Option<SoundInstanceId>, AudioError>
 Audio::play_cue_seeded_on	pub fn play_cue_seeded_on(&mut self, _: &str, _: u64, _: Entity, _: &AudioEmitter) -> Result<Option<SoundInstanceId>, AudioError>
 Audio::play_media_feed	pub fn play_media_feed(&mut self, _: &str, _: PcmConsumer, _: u32, _: f32) -> Result<(MediaStreamHandle, String), AudioError>
 Audio::play_music	pub fn play_music(&mut self, _: &MusicAsset, _: Duration) -> Result<(), AudioError>
@@ -244,7 +297,7 @@ Audio::played_count	pub fn played_count(&self) -> u64
 Audio::pop_snapshot	pub fn pop_snapshot(&mut self, _: Duration) -> Result<(), AudioError>
 Audio::program_loudness	pub fn program_loudness(&self) -> crate::ProgramLoudness
 Audio::push_snapshot	pub fn push_snapshot(&mut self, _: &str, _: Duration) -> Result<(), AudioError>
-Audio::push_voice_frames	pub fn push_voice_frames(&mut self, _: Arc<[f32]>, _: Option<std::time::Instant>)
+Audio::push_voice_frames	pub fn push_voice_frames(&mut self, _: Arc<[f32]>, _: Option<regia_core::clock::Instant>)
 Audio::real_voice_count	pub fn real_voice_count(&self) -> usize
 Audio::register_announcer_bank	pub fn register_announcer_bank(&mut self, _: impl Into<String>, _: AnnouncerBank)
 Audio::register_cue	pub fn register_cue(&mut self, _: SoundCue)
@@ -262,16 +315,24 @@ Audio::resume_voice	pub fn resume_voice(&mut self, _: SoundInstanceId, _: Durati
 Audio::reverb_mix	pub fn reverb_mix(&self) -> Option<ReverbMix>
 Audio::reverb_zone_ir	pub fn reverb_zone_ir(&self) -> Option<&str>
 Audio::reverb_zone_ir_counts	pub fn reverb_zone_ir_counts(&self) -> (u64, u64)
+Audio::room_ir	pub fn room_ir(&self) -> bool
+Audio::room_reverb	pub fn room_reverb(&self) -> Option<ReverbMix>
 Audio::sample_clock	pub fn sample_clock(&self) -> Option<crate::backend::SampleClock>
 Audio::seek_voice	pub fn seek_voice(&mut self, _: SoundInstanceId, _: f64)
+Audio::set_activation_locked	pub fn set_activation_locked(&mut self, _: bool)
+Audio::set_analysis_tap	pub fn set_analysis_tap(&self, _: bool)
+Audio::set_announcer_line_cooldown	pub fn set_announcer_line_cooldown(&mut self, _: &str, _: Duration)
+Audio::set_announcer_minimum_gap	pub fn set_announcer_minimum_gap(&mut self, _: Duration)
 Audio::set_bus_convolution	pub fn set_bus_convolution(&mut self, _: &str, _: usize, _: Option<&str>, _: f32, _: f32) -> Result<(), AudioError>
 Audio::set_bus_convolution_mix	pub fn set_bus_convolution_mix(&mut self, _: &str, _: usize, _: f32) -> Result<(), AudioError>
 Audio::set_bus_layout	pub fn set_bus_layout(&mut self, _: BusLayout) -> Result<(), AudioError>
 Audio::set_bus_mute	pub fn set_bus_mute(&mut self, _: &str, _: bool) -> Result<(), AudioError>
 Audio::set_bus_volume	pub fn set_bus_volume(&mut self, _: &str, _: f32, _: Duration) -> Result<(), AudioError>
 Audio::set_convolution_tier	pub fn set_convolution_tier(&mut self, _: ConvolutionTier)
+Audio::set_echo_reference_tap	pub fn set_echo_reference_tap(&self, _: bool)
 Audio::set_emitter_propagation	pub fn set_emitter_propagation(&mut self, _: Entity, _: AudioPropagation)
 Audio::set_emitter_voice_layer	pub fn set_emitter_voice_layer(&mut self, _: SoundInstanceId, _: f32, _: f32)
+Audio::set_extended_overrides	pub fn set_extended_overrides(&mut self, _: &[(Entity, crate::acoustics::ExtendedOverride)])
 Audio::set_game_paused	pub fn set_game_paused(&mut self, _: bool)
 Audio::set_hrir_sphere	pub fn set_hrir_sphere(&mut self, _: &HrirSphere)
 Audio::set_interiors	pub fn set_interiors(&mut self, _: Vec<InteriorFrame>)
@@ -282,13 +343,17 @@ Audio::set_master_limiter	pub fn set_master_limiter(&mut self, _: Option<MasterL
 Audio::set_medium	pub fn set_medium(&mut self, _: AudioMedium)
 Audio::set_mono_output	pub fn set_mono_output(&mut self, _: bool)
 Audio::set_music_intensity	pub fn set_music_intensity(&mut self, _: f32)
+Audio::set_one_shot_hold_bounds	pub fn set_one_shot_hold_bounds(&mut self, _: crate::OneShotHoldBounds)
 Audio::set_pause_exempt_buses	pub fn set_pause_exempt_buses<I, S>(&mut self, _: I) where I: IntoIterator<Item = S>, S: Into<String>
 Audio::set_program_loudness_enabled	pub fn set_program_loudness_enabled(&mut self, _: bool)
 Audio::set_reverb_mix	pub fn set_reverb_mix(&mut self, _: Option<ReverbMix>)
 Audio::set_reverb_zone_ir	pub fn set_reverb_zone_ir(&mut self, _: Option<&str>)
+Audio::set_room_ir	pub fn set_room_ir(&mut self, _: bool)
+Audio::set_room_reverb	pub fn set_room_reverb(&mut self, _: Option<ReverbMix>)
 Audio::set_sound_paths	pub fn set_sound_paths(&mut self, _: Option<std::sync::Arc<dyn crate::RockField>>)
 Audio::set_talking	pub fn set_talking(&mut self, _: bool)
 Audio::set_time_stretch_rate	pub fn set_time_stretch_rate(&mut self, _: u64, _: f32) -> Result<(), AudioError>
+Audio::set_voice_debug_mute	pub fn set_voice_debug_mute(&mut self, _: SoundInstanceId, _: bool) -> bool
 Audio::set_voice_lowpass	pub fn set_voice_lowpass(&mut self, _: SoundInstanceId, _: f32, _: f32) -> bool
 Audio::set_voice_pan	pub fn set_voice_pan(&mut self, _: SoundInstanceId, _: f32, _: f32)
 Audio::set_voice_pitch	pub fn set_voice_pitch(&mut self, _: SoundInstanceId, _: f32, _: f32)
@@ -335,15 +400,38 @@ Audio::virtual_voice_count	pub fn virtual_voice_count(&self) -> usize
 Audio::voice_active	pub fn voice_active(&self) -> bool
 Audio::voice_alive	pub fn voice_alive(&self, _: SoundInstanceId) -> bool
 Audio::voice_budget	pub fn voice_budget(&self) -> Vec<(SoundInstanceId, f32, bool, bool)>
+Audio::voice_debug_muted	pub fn voice_debug_muted(&self, _: SoundInstanceId) -> bool
 Audio::voice_has_lowpass	pub fn voice_has_lowpass(&self, _: SoundInstanceId) -> bool
 Audio::voice_kinds	pub fn voice_kinds(&self) -> Vec<(&'static str, usize)>
 Audio::voice_limit	pub fn voice_limit(&self) -> usize
+Audio::voice_list	pub fn voice_list(&self) -> Vec<VoiceInfo>
 Audio::voice_playing	pub fn voice_playing(&self, _: SoundInstanceId) -> bool
 Audio::voice_position	pub fn voice_position(&self, _: SoundInstanceId) -> Option<f64>
 Audio::voice_state	pub fn voice_state(&self, _: SoundInstanceId) -> Option<kira::sound::PlaybackState>
 Audio::voice_stats	pub fn voice_stats(&self) -> Option<crate::voice::VoiceStreamSnapshot>
 Audio::voice_stream_placement	pub fn voice_stream_placement(&self) -> Option<crate::voice_chat::VoicePlacement>
+Audio::web_audio_control	#[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))] pub fn web_audio_control(&mut self) -> Option<crate::web::WebAudioControl>
 Audio::zone_field	pub fn zone_field(&self) -> &ZoneField
+AudioAcoustics	pub struct AudioAcoustics { .. }
+AudioAcoustics impl Debug	impl Debug for AudioAcoustics
+AudioAcoustics impl Default	impl Default for AudioAcoustics
+AudioAcoustics impl Resource	derive(Resource)
+AudioAcoustics.budget	pub budget: AcousticsBudget
+AudioAcoustics.enabled	pub enabled: bool
+AudioAcoustics::clear_geometry	pub fn clear_geometry(&mut self)
+AudioAcoustics::geometry	pub fn geometry(&self) -> Option<&Arc<dyn AcousticGeometry>>
+AudioAcoustics::hearings	pub fn hearings(&self) -> Vec<(Entity, ExtendedHearing)>
+AudioAcoustics::listener	pub fn listener(&self) -> Vec3
+AudioAcoustics::new	pub fn new(_: AcousticsTier) -> Self
+AudioAcoustics::occlusion_of	pub fn occlusion_of(&self, _: Entity) -> Option<SpectralLoss>
+AudioAcoustics::occlusions	pub fn occlusions(&self) -> Vec<(Entity, SpectralLoss)>
+AudioAcoustics::room	pub fn room(&self) -> &RoomEstimate
+AudioAcoustics::room_ir_ready	pub fn room_ir_ready(&self) -> bool
+AudioAcoustics::room_mix	pub fn room_mix(&self) -> Option<ReverbMix>
+AudioAcoustics::set_geometry	pub fn set_geometry(&mut self, _: Arc<dyn AcousticGeometry>)
+AudioAcoustics::set_tier	pub fn set_tier(&mut self, _: AcousticsTier)
+AudioAcoustics::stats	pub fn stats(&self) -> AcousticsFrameStats
+AudioAcoustics::tier	pub fn tier(&self) -> AcousticsTier
 AudioActiveCamera	pub struct AudioActiveCamera(pub Option<AudioCameraPose>);
 AudioActiveCamera impl Clone	derive(Clone)
 AudioActiveCamera impl Copy	derive(Copy)
@@ -392,6 +480,11 @@ AudioError impl Eq	derive(Eq)
 AudioError impl Error	derive(Error)
 AudioError impl From	impl From<LoopGenError> for AudioError
 AudioError impl PartialEq	derive(PartialEq)
+AudioExtendedSource	pub struct AudioExtendedSource(pub ExtendedSource);
+AudioExtendedSource impl Clone	derive(Clone)
+AudioExtendedSource impl Component	derive(Component)
+AudioExtendedSource impl Debug	derive(Debug)
+AudioExtendedSource impl PartialEq	derive(PartialEq)
 AudioInteriorVolume	pub struct AudioInteriorVolume { pub half_extents: Vec3, pub pressurised: bool, pub wall: String }
 AudioInteriorVolume impl Clone	derive(Clone)
 AudioInteriorVolume impl Component	derive(Component)
@@ -461,6 +554,8 @@ AudioOcclusion::reported	pub fn reported(&self, _: Entity) -> f32
 AudioOcclusion::reported_thickness	pub fn reported_thickness(&self, _: Entity) -> f32
 AudioOcclusion::set_extra_rays	pub fn set_extra_rays(&mut self, _: Vec<OcclusionRay>)
 AudioOcclusion::set_extra_rays_for	pub fn set_extra_rays_for(&mut self, _: &str, _: Vec<OcclusionRay>)
+AudioOcclusion::set_spectral	pub fn set_spectral(&mut self, _: Vec<(Entity, crate::acoustics::SpectralLoss)>)
+AudioOcclusion::spectral	pub fn spectral(&self, _: Entity) -> Option<crate::acoustics::SpectralLoss>
 AudioOcclusion::take_pending	pub fn take_pending(&mut self) -> Vec<OcclusionRay>
 AudioOcclusion::take_pending_into	pub fn take_pending_into(&mut self, _: &mut Vec<OcclusionRay>)
 AudioOcclusion::take_pending_rock	pub fn take_pending_rock(&mut self) -> Vec<OcclusionRay>
@@ -624,6 +719,29 @@ AudioThrottle impl PartialEq	derive(PartialEq)
 AudioThrottle impl Reflect	derive(Reflect)
 AudioThrottle impl Resource	derive(Resource)
 AudioThrottle::armed	pub const fn armed(self, _: bool) -> bool
+AudioUnlock	pub struct AudioUnlock { .. }
+AudioUnlock impl Clone	derive(Clone)
+AudioUnlock impl Debug	derive(Debug)
+AudioUnlock impl Default	impl Default for AudioUnlock
+AudioUnlock::audio_locked	pub fn audio_locked(&self) -> bool
+AudioUnlock::new	pub fn new() -> Self
+AudioUnlock::on_activation	pub fn on_activation(&mut self, _: ActivationKind) -> Result<UnlockAction, ActivationRefusal>
+AudioUnlock::on_context_state	pub fn on_context_state(&mut self, _: bool) -> UnlockAction
+AudioUnlock::on_output_lost	pub fn on_output_lost(&mut self) -> UnlockAction
+AudioUnlock::on_output_replaced	pub fn on_output_replaced(&mut self, _: bool) -> UnlockAction
+AudioUnlock::on_resume_settled	pub fn on_resume_settled(&mut self, _: u64, _: bool) -> UnlockAction
+AudioUnlock::on_visibility	pub fn on_visibility(&mut self, _: bool) -> UnlockAction
+AudioUnlock::output_live	pub fn output_live(&self) -> bool
+AudioUnlock::phase	pub fn phase(&self) -> UnlockPhase
+AudioUnlock::status	pub fn status(&self, _: Option<u32>, _: usize, _: u64) -> AudioUnlockStatus
+AudioUnlockStatus	pub struct AudioUnlockStatus { pub backend: &'static str, pub audio_locked: bool, pub phase: UnlockPhase, pub resume_attempts: u64, pub denials: u64, pub synthetic_refusals: u64, pub stale_results: u64, pub interruptions: u64, pub sample_rate_hz: Option<u32>, pub held_one_shots: usize, pub discarded_one_shots: u64 }
+AudioUnlockStatus impl Clone	derive(Clone)
+AudioUnlockStatus impl Debug	derive(Debug)
+AudioUnlockStatus impl Default	impl Default for AudioUnlockStatus
+AudioUnlockStatus impl PartialEq	derive(PartialEq)
+AudioUnlockStatus impl Resource	derive(Resource)
+AudioUnlockStatus impl Serialize	derive(Serialize)
+AudioUnlockStatus::native	pub fn native() -> Self
 AudioUserSettings	pub struct AudioUserSettings { pub bus_volumes: std::collections::HashMap<String, f32>, pub muted: Vec<String>, pub voice_chat: crate::voice_chat::VoiceChatUserSettings }
 AudioUserSettings impl Clone	derive(Clone)
 AudioUserSettings impl Debug	derive(Debug)
@@ -935,6 +1053,13 @@ DuckRule impl Deserialize	derive(Deserialize)
 DuckRule impl PartialEq	derive(PartialEq)
 DuckRule impl Serialize	derive(Serialize)
 EARTH_ABSORPTION_DB_PER_M_KHZ2	pub const EARTH_ABSORPTION_DB_PER_M_KHZ2: f32
+ECHO_TAP_CAPACITY	pub const ECHO_TAP_CAPACITY: usize
+EchoTapBatch	pub struct EchoTapBatch { pub sample_rate: u32, pub latency_ms: f32, pub dropped_samples: u64 }
+EchoTapBatch impl Clone	derive(Clone)
+EchoTapBatch impl Copy	derive(Copy)
+EchoTapBatch impl Debug	derive(Debug)
+EchoTapBatch impl Default	derive(Default)
+EchoTapBatch impl PartialEq	derive(PartialEq)
 EmitterCategory	pub enum EmitterCategory { Impact, Explosion, Collapse, Footstep, Landing, Machinery, HullLanding, HullScrape, HullHover, PlantedWeapon, Projectile, Radio, Ui, Cockpit, Body }
 EmitterCategory impl Clone	derive(Clone)
 EmitterCategory impl Copy	derive(Copy)
@@ -1587,6 +1712,25 @@ OnePoleMode impl Deserialize	derive(Deserialize)
 OnePoleMode impl Eq	derive(Eq)
 OnePoleMode impl PartialEq	derive(PartialEq)
 OnePoleMode impl Serialize	derive(Serialize)
+OneShotHold	pub struct OneShotHold<T> { .. }
+OneShotHold impl Clone	derive(Clone)
+OneShotHold impl Debug	derive(Debug)
+OneShotHold impl Default	impl<T> Default for OneShotHold<T>
+OneShotHold::bounds	impl<T> OneShotHold<T>: pub fn bounds(&self) -> OneShotHoldBounds
+OneShotHold::discarded	impl<T> OneShotHold<T>: pub fn discarded(&self) -> u64
+OneShotHold::is_empty	impl<T> OneShotHold<T>: pub fn is_empty(&self) -> bool
+OneShotHold::len	impl<T> OneShotHold<T>: pub fn len(&self) -> usize
+OneShotHold::new	impl<T> OneShotHold<T>: pub fn new(_: OneShotHoldBounds) -> Self
+OneShotHold::push	impl<T> OneShotHold<T>: pub fn push(&mut self, _: u64, _: T)
+OneShotHold::release	impl<T> OneShotHold<T>: pub fn release(&mut self, _: u64) -> Vec<T>
+OneShotHold::set_bounds	impl<T> OneShotHold<T>: pub fn set_bounds(&mut self, _: OneShotHoldBounds)
+OneShotHoldBounds	pub struct OneShotHoldBounds { pub capacity: usize, pub max_age_frames: u64, pub max_release: usize }
+OneShotHoldBounds impl Clone	derive(Clone)
+OneShotHoldBounds impl Copy	derive(Copy)
+OneShotHoldBounds impl Debug	derive(Debug)
+OneShotHoldBounds impl Default	impl Default for OneShotHoldBounds
+OneShotHoldBounds impl Eq	derive(Eq)
+OneShotHoldBounds impl PartialEq	derive(PartialEq)
 OscShape	pub enum OscShape { Sine, Saw, Square, Triangle }
 OscShape impl Clone	derive(Clone)
 OscShape impl Copy	derive(Copy)
@@ -1775,6 +1919,7 @@ RELATIVE_GATE_LU	pub const RELATIVE_GATE_LU: f32
 RESUME_RETRY_ATTEMPTS	pub const RESUME_RETRY_ATTEMPTS: u32
 RESUME_RETRY_FRAMES	pub const RESUME_RETRY_FRAMES: u32
 REVERB_BUS	pub const REVERB_BUS: &str
+RUSTLE_SAMPLE_MIN_M	pub const RUSTLE_SAMPLE_MIN_M: f32
 RenderStats	pub struct RenderStats { pub frames: usize, pub peak_left: f32, pub peak_right: f32, pub rms_left: f32, pub rms_right: f32, pub max_step: f32, pub max_step_frame: usize, pub clipped_samples: usize, pub nonfinite_samples: usize }
 RenderStats impl Clone	derive(Clone)
 RenderStats impl Copy	derive(Copy)
@@ -1953,14 +2098,17 @@ SoundAsset::from_bytes_static_with_limits	pub fn from_bytes_static_with_limits(_
 SoundAsset::from_clip	pub fn from_clip(_: &SoundClip) -> Self
 SoundAsset::from_file_static	pub fn from_file_static(_: impl AsRef<std::path::Path>) -> Result<Self, AudioError>
 SoundAsset::from_file_static_with_limits	pub fn from_file_static_with_limits(_: impl AsRef<std::path::Path>, _: &SoundDecodeLimits) -> Result<Self, AudioError>
-SoundAsset::from_file_streaming	pub fn from_file_streaming(_: impl Into<String>) -> Result<Self, AudioError>
+SoundAsset::from_file_streaming	#[cfg(not(target_arch = "wasm32"))] pub fn from_file_streaming(_: impl Into<String>) -> Result<Self, AudioError>
+SoundAsset::from_file_streaming	#[cfg(target_arch = "wasm32")] pub fn from_file_streaming(_: impl Into<String>) -> Result<Self, AudioError>
 SoundAsset::from_static_data	pub fn from_static_data(_: StaticSoundData) -> Self
-SoundAsset::from_streaming_factory	pub fn from_streaming_factory(_: impl Fn() -> Result<StreamingSoundData<FromFileError>, AudioError> + Send + Sync + 'static, _: f64, _: &str) -> Self
+SoundAsset::from_streaming_factory	#[cfg(not(target_arch = "wasm32"))] pub fn from_streaming_factory(_: impl Fn() -> Result<StreamingSoundData<FromFileError>, AudioError> + Send + Sync + 'static, _: f64, _: &str) -> Self
 SoundAsset::is_streaming	pub fn is_streaming(&self) -> bool
 SoundAsset::label	pub fn label(&self) -> &str
 SoundAsset::loudness_gain_db	pub fn loudness_gain_db(&self) -> f32
+SoundAsset::offline_levels	pub fn offline_levels(&self, _: f32) -> Result<PcmLevels, OfflineAudioError>
 SoundAsset::sample_rate	pub fn sample_rate(&self) -> u32
-SoundAsset::streaming_from_bytes	pub fn streaming_from_bytes(_: Arc<Vec<u8>>, _: &str) -> Result<Self, AudioError>
+SoundAsset::streaming_from_bytes	#[cfg(not(target_arch = "wasm32"))] pub fn streaming_from_bytes(_: Arc<Vec<u8>>, _: &str) -> Result<Self, AudioError>
+SoundAsset::streaming_from_bytes	#[cfg(target_arch = "wasm32")] pub fn streaming_from_bytes(_: Arc<Vec<u8>>, _: &str) -> Result<Self, AudioError>
 SoundAsset::with_default_bus	pub fn with_default_bus(mut self, _: impl Into<String>) -> Self
 SoundAsset::with_default_loop_region	pub fn with_default_loop_region(mut self, _: LoopRegion) -> Self
 SoundAsset::with_default_pitch	pub fn with_default_pitch(mut self, _: f32) -> Self
@@ -2167,6 +2315,20 @@ TireSoundDef impl PartialEq	derive(PartialEq)
 TireSoundDef impl Serialize	derive(Serialize)
 TrackHost	pub trait TrackHost { fn add_sub_track(&mut self, _: TrackBuilder) -> Result<TrackHandle, kira::ResourceLimitReached>; fn add_send_track(&mut self, _: SendTrackBuilder) -> Result<SendTrackHandle, kira::ResourceLimitReached>; .. }
 TrackHost impl TrackHost	impl<B: kira::backend::Backend> TrackHost for AudioManager<B>
+UnlockAction	pub enum UnlockAction { None, RequestResume { attempt: u64 }, RequestSuspend, NeedGesture }
+UnlockAction impl Clone	derive(Clone)
+UnlockAction impl Copy	derive(Copy)
+UnlockAction impl Debug	derive(Debug)
+UnlockAction impl Eq	derive(Eq)
+UnlockAction impl PartialEq	derive(PartialEq)
+UnlockPhase	pub enum UnlockPhase { Locked, Resuming, Running, Denied, Hidden }
+UnlockPhase impl Clone	derive(Clone)
+UnlockPhase impl Copy	derive(Copy)
+UnlockPhase impl Debug	derive(Debug)
+UnlockPhase impl Eq	derive(Eq)
+UnlockPhase impl PartialEq	derive(PartialEq)
+UnlockPhase impl Serialize	derive(Serialize)
+UnlockPhase::as_str	pub fn as_str(self) -> &'static str
 VEHICLE_AUDIO_SUFFIX	pub const VEHICLE_AUDIO_SUFFIX: &str
 VEHICLE_AUDIO_VERSION	pub const VEHICLE_AUDIO_VERSION: u32
 VOICE_START_AMPLITUDE	pub const VOICE_START_AMPLITUDE: f32
@@ -2308,6 +2470,10 @@ VoiceEntry::effective_volume_db	pub fn effective_volume_db(&self) -> f32
 VoiceEntry::inaudible	pub fn inaudible(&self, _: f32) -> bool
 VoiceEntry::live_emitter_pitch	pub fn live_emitter_pitch(&self) -> f32
 VoiceEntry::virtualise	pub fn virtualise(&mut self)
+VoiceInfo	pub struct VoiceInfo { pub id: SoundInstanceId, pub kind: &'static str, pub bus: String, pub cue: Option<String>, pub label: String, pub volume_db: f32, pub real: bool, pub age_secs: f64, pub debug_muted: bool }
+VoiceInfo impl Clone	derive(Clone)
+VoiceInfo impl Debug	derive(Debug)
+VoiceInfo impl PartialEq	derive(PartialEq)
 VoiceKind	pub enum VoiceKind { OneShot, Emitter(Entity), Music, Announcer, VoiceChat, PatchLayer, ProtectedSpeech }
 VoiceKind impl Clone	derive(Clone)
 VoiceKind impl Copy	derive(Copy)
@@ -2403,8 +2569,254 @@ ZonePortal impl PartialEq	derive(PartialEq)
 ZonePortal impl Reflect	derive(Reflect)
 absorption_cutoff	pub fn absorption_cutoff(_: f32, _: f32, _: f64) -> f64
 absorption_cutoff_hz	pub fn absorption_cutoff_hz(_: f32, _: f32) -> f32
-ambience_bed_sync	pub fn ambience_bed_sync(_: Res<regia_app::Time>, _: ResMut<Audio>, _: ResMut<AmbienceBed>, _: Option<Res<SoundAssets>>, _: Option<Res<SceneWind>>, _: Option<Res<SurfaceWeather>>)
-ambience_file_sync	pub fn ambience_file_sync(_: Res<regia_app::Time>, _: ResMut<Audio>, _: Option<Res<SoundAssets>>, _: Option<Res<SceneWind>>, _: Option<Res<SurfaceWeather>>)
+acoustics	pub mod acoustics
+acoustics::AIR_ATTENUATION_PER_M	pub const AIR_ATTENUATION_PER_M: Bands
+acoustics::AcousticGeometry	pub trait AcousticGeometry: Send + Sync { fn raycast(&self, _: Vec3, _: Vec3, _: f32) -> Option<AcousticHit>; .. }
+acoustics::AcousticGeometry::segment	fn segment(&self, _: Vec3, _: Vec3, _: &mut Vec<Crossing>) { .. }
+acoustics::AcousticHit	pub struct AcousticHit { pub distance: f32, pub normal: Vec3, pub material: AcousticMaterial }
+acoustics::AcousticHit impl Clone	derive(Clone)
+acoustics::AcousticHit impl Copy	derive(Copy)
+acoustics::AcousticHit impl Debug	derive(Debug)
+acoustics::AcousticHit impl PartialEq	derive(PartialEq)
+acoustics::AcousticMaterial	pub enum AcousticMaterial { Rock, WetRock, Sand, Ice, Wood, Foliage, Concrete, Metal, Glass, Water, Snow, Earth }
+acoustics::AcousticMaterial impl Clone	derive(Clone)
+acoustics::AcousticMaterial impl Copy	derive(Copy)
+acoustics::AcousticMaterial impl Debug	derive(Debug)
+acoustics::AcousticMaterial impl Default	derive(Default)
+acoustics::AcousticMaterial impl Deserialize	derive(Deserialize)
+acoustics::AcousticMaterial impl Eq	derive(Eq)
+acoustics::AcousticMaterial impl Hash	derive(Hash)
+acoustics::AcousticMaterial impl PartialEq	derive(PartialEq)
+acoustics::AcousticMaterial impl Serialize	derive(Serialize)
+acoustics::AcousticMaterial::ALL	pub const ALL: [Self; 12]
+acoustics::AcousticMaterial::absorption	pub fn absorption(self) -> Bands
+acoustics::AcousticMaterial::density	pub fn density(self) -> Option<f32>
+acoustics::AcousticMaterial::from_name	pub fn from_name(_: &str) -> Option<Self>
+acoustics::AcousticMaterial::name	pub fn name(self) -> &'static str
+acoustics::AcousticMaterial::transmission_loss_db	pub fn transmission_loss_db(self, _: f32) -> Bands
+acoustics::AcousticPrimitive	pub struct AcousticPrimitive { pub shape: PrimitiveShape, pub material: AcousticMaterial }
+acoustics::AcousticPrimitive impl Clone	derive(Clone)
+acoustics::AcousticPrimitive impl Copy	derive(Copy)
+acoustics::AcousticPrimitive impl Debug	derive(Debug)
+acoustics::AcousticPrimitive impl Deserialize	derive(Deserialize)
+acoustics::AcousticPrimitive impl PartialEq	derive(PartialEq)
+acoustics::AcousticPrimitive impl Serialize	derive(Serialize)
+acoustics::AcousticPrimitives	pub struct AcousticPrimitives { pub primitives: Vec<AcousticPrimitive> }
+acoustics::AcousticPrimitives impl AcousticGeometry	impl AcousticGeometry for AcousticPrimitives
+acoustics::AcousticPrimitives impl Clone	derive(Clone)
+acoustics::AcousticPrimitives impl Debug	derive(Debug)
+acoustics::AcousticPrimitives impl Default	derive(Default)
+acoustics::AcousticPrimitives impl Deserialize	derive(Deserialize)
+acoustics::AcousticPrimitives impl PartialEq	derive(PartialEq)
+acoustics::AcousticPrimitives impl Serialize	derive(Serialize)
+acoustics::AcousticPrimitives::new	pub fn new() -> Self
+acoustics::AcousticPrimitives::with_box	pub fn with_box(mut self, _: Vec3, _: Vec3, _: AcousticMaterial) -> Self
+acoustics::AcousticPrimitives::with_cave	pub fn with_cave(self, _: Vec3, _: Vec3, _: f32, _: AcousticMaterial, _: OpenFace) -> Self
+acoustics::AcousticPrimitives::with_ground	pub fn with_ground(mut self, _: f32, _: AcousticMaterial) -> Self
+acoustics::AcousticPrimitives::with_sphere	pub fn with_sphere(mut self, _: Vec3, _: f32, _: AcousticMaterial) -> Self
+acoustics::AcousticPrimitives::with_tunnel	pub fn with_tunnel(self, _: Vec3, _: Vec3, _: f32, _: AcousticMaterial, _: bool) -> Self
+acoustics::AcousticsBudget	pub struct AcousticsBudget { pub occlusion_enabled: bool, pub occlusion: OcclusionSettings, pub queries_per_frame: usize, pub max_occluded_emitters: usize, pub room_enabled: bool, pub room: RoomProbeSettings, pub room_ir: bool, pub extended_enabled: bool, pub extended_taps: usize }
+acoustics::AcousticsBudget impl Clone	derive(Clone)
+acoustics::AcousticsBudget impl Copy	derive(Copy)
+acoustics::AcousticsBudget impl Debug	derive(Debug)
+acoustics::AcousticsBudget impl PartialEq	derive(PartialEq)
+acoustics::AcousticsFrameStats	pub struct AcousticsFrameStats { pub frames: u64, pub occlusion_queries: usize, pub occluded_emitters: usize, pub blocked_emitters: usize, pub room_rays: usize, pub extended_sources: usize, pub extended_segments: usize, pub room_ir_builds: u64 }
+acoustics::AcousticsFrameStats impl Clone	derive(Clone)
+acoustics::AcousticsFrameStats impl Copy	derive(Copy)
+acoustics::AcousticsFrameStats impl Debug	derive(Debug)
+acoustics::AcousticsFrameStats impl Default	derive(Default)
+acoustics::AcousticsFrameStats impl PartialEq	derive(PartialEq)
+acoustics::AcousticsPlugin	pub use AcousticsPlugin
+acoustics::AcousticsTier	pub use AcousticsTier
+acoustics::AudioAcoustics	pub use AudioAcoustics
+acoustics::AudioExtendedSource	pub use AudioExtendedSource
+acoustics::BAND_HZ	pub const BAND_HZ: [f32; 3]
+acoustics::Bands	pub type Bands = [f32; 3]
+acoustics::CreekScenario	pub struct CreekScenario { pub name: &'static str, pub description: &'static str, pub creek: ExtendedSource, pub point_source: Option<Vec3>, pub geometry: AcousticPrimitives, pub path: ListenerPath, pub tier: AcousticsTier, pub seed: u64 }
+acoustics::CreekScenario impl Clone	derive(Clone)
+acoustics::CreekScenario impl Debug	derive(Debug)
+acoustics::CreekScenario::all	pub fn all() -> Vec<Self>
+acoustics::CreekScenario::along_creek	pub fn along_creek() -> Self
+acoustics::CreekScenario::bird_in_tree	pub fn bird_in_tree() -> Self
+acoustics::CreekScenario::boulder	pub fn boulder() -> Self
+acoustics::CreekScenario::cave	pub fn cave() -> Self
+acoustics::CreekScenario::demo	pub fn demo() -> Self
+acoustics::CreekScenario::shortened	pub fn shortened(mut self, _: f32) -> Self
+acoustics::Crossing	pub struct Crossing { pub material: AcousticMaterial, pub thickness_m: f32, pub entry_m: f32 }
+acoustics::Crossing impl Clone	derive(Clone)
+acoustics::Crossing impl Copy	derive(Copy)
+acoustics::Crossing impl Debug	derive(Debug)
+acoustics::Crossing impl PartialEq	derive(PartialEq)
+acoustics::EXTENDED_CHUNK	pub const CHUNK: usize
+acoustics::EarlyReflection	pub struct EarlyReflection { pub delay_s: f32, pub gain_db: Bands, pub direction: Vec3, pub material: AcousticMaterial }
+acoustics::EarlyReflection impl Clone	derive(Clone)
+acoustics::EarlyReflection impl Copy	derive(Copy)
+acoustics::EarlyReflection impl Debug	derive(Debug)
+acoustics::EarlyReflection impl PartialEq	derive(PartialEq)
+acoustics::ExtendedHearing	pub struct ExtendedHearing { pub nearest: Vec3, pub distance: f32, pub along_m: f32, pub inside: bool, pub spread: f32, pub gain_db: f32, pub variation_db: f32, pub pitch: f32, pub taps: Vec<ExtendedTap>, pub segments_tested: usize }
+acoustics::ExtendedHearing impl Clone	derive(Clone)
+acoustics::ExtendedHearing impl Debug	derive(Debug)
+acoustics::ExtendedHearing impl PartialEq	derive(PartialEq)
+acoustics::ExtendedOverride	pub struct ExtendedOverride { pub position: Vec3, pub spread: f32, pub gain_db: f32, pub pitch: f32 }
+acoustics::ExtendedOverride impl Clone	derive(Clone)
+acoustics::ExtendedOverride impl Copy	derive(Copy)
+acoustics::ExtendedOverride impl Debug	derive(Debug)
+acoustics::ExtendedOverride impl PartialEq	derive(PartialEq)
+acoustics::ExtendedOverride::apply	pub fn apply(&self, _: &AudioEmitter) -> AudioEmitter
+acoustics::ExtendedOverride::from_hearing	pub fn from_hearing(_: &ExtendedHearing) -> Self
+acoustics::ExtendedShape	pub enum ExtendedShape { Line { points: Vec<[f32; 3]>, closed: bool }, Area { polygon: Vec<[f32; 3]> } }
+acoustics::ExtendedShape impl Clone	derive(Clone)
+acoustics::ExtendedShape impl Debug	derive(Debug)
+acoustics::ExtendedShape impl Deserialize	derive(Deserialize)
+acoustics::ExtendedShape impl PartialEq	derive(PartialEq)
+acoustics::ExtendedShape impl Serialize	derive(Serialize)
+acoustics::ExtendedSource	pub struct ExtendedSource { pub shape: ExtendedShape, pub reference_m: f32, pub max_gain_db: f32, pub variation_db: f32, pub variation_pitch: f32, pub variation_cell_m: f32, pub seed: u64, pub taps: usize }
+acoustics::ExtendedSource impl Clone	derive(Clone)
+acoustics::ExtendedSource impl Debug	derive(Debug)
+acoustics::ExtendedSource impl Deserialize	derive(Deserialize)
+acoustics::ExtendedSource impl PartialEq	derive(PartialEq)
+acoustics::ExtendedSource impl Serialize	derive(Serialize)
+acoustics::ExtendedSource::area	pub fn area(_: impl IntoIterator<Item = Vec3>) -> Self
+acoustics::ExtendedSource::line	pub fn line(_: impl IntoIterator<Item = Vec3>) -> Self
+acoustics::ExtendedSource::prepare	pub fn prepare(&self) -> Option<PreparedSource>
+acoustics::ExtendedSource::seeded	pub fn seeded(mut self, _: u64) -> Self
+acoustics::ExtendedSource::with_shape	pub fn with_shape(_: ExtendedShape) -> Self
+acoustics::ExtendedTap	pub struct ExtendedTap { pub position: Vec3, pub weight: f32, pub cell: i64, pub variation_db: f32, pub pitch: f32 }
+acoustics::ExtendedTap impl Clone	derive(Clone)
+acoustics::ExtendedTap impl Copy	derive(Copy)
+acoustics::ExtendedTap impl Debug	derive(Debug)
+acoustics::ExtendedTap impl PartialEq	derive(PartialEq)
+acoustics::ListenerPath	pub struct ListenerPath { pub points: Vec<Vec3>, pub seconds: f32 }
+acoustics::ListenerPath impl Clone	derive(Clone)
+acoustics::ListenerPath impl Debug	derive(Debug)
+acoustics::ListenerPath impl PartialEq	derive(PartialEq)
+acoustics::ListenerPath::at	pub fn at(&self, _: f32) -> (Vec3, Vec3)
+acoustics::MAX_AREA_SAMPLES	pub const MAX_AREA_SAMPLES: usize
+acoustics::MAX_BARRIER_DB	pub const MAX_BARRIER_DB: f32
+acoustics::MAX_EARLY_REFLECTIONS	pub const MAX_EARLY_REFLECTIONS: usize
+acoustics::MAX_FAN_RAYS	pub const MAX_FAN_RAYS: usize
+acoustics::MAX_LINEAR_RATE_PER_SEC	pub const MAX_LINEAR_RATE_PER_SEC: f32
+acoustics::MAX_LOG_RATE_PER_SEC	pub const MAX_LOG_RATE_PER_SEC: f32
+acoustics::MAX_OCCLUSION_DB	pub const MAX_OCCLUSION_DB: f32
+acoustics::MAX_PROBE_DIRECTIONS	pub const MAX_PROBE_DIRECTIONS: usize
+acoustics::MAX_TAPS	pub const MAX_TAPS: usize
+acoustics::MAX_TRANSMISSION_LOSS_DB	pub const MAX_TRANSMISSION_LOSS_DB: f32
+acoustics::OcclusionSettings	pub struct OcclusionSettings { pub rays_per_emitter: usize, pub source_radius_m: f32, pub edge_directions: usize, pub max_detour_m: f32, pub edge_refresh_frames: u32, pub smoothing_secs: f32, pub max_db_per_sec: f32 }
+acoustics::OcclusionSettings impl Clone	derive(Clone)
+acoustics::OcclusionSettings impl Copy	derive(Copy)
+acoustics::OcclusionSettings impl Debug	derive(Debug)
+acoustics::OcclusionSettings impl Default	impl Default for OcclusionSettings
+acoustics::OcclusionSettings impl PartialEq	derive(PartialEq)
+acoustics::OpenFace	pub enum OpenFace { NegX, PosX, NegZ, PosZ }
+acoustics::OpenFace impl Clone	derive(Clone)
+acoustics::OpenFace impl Copy	derive(Copy)
+acoustics::OpenFace impl Debug	derive(Debug)
+acoustics::OpenFace impl Deserialize	derive(Deserialize)
+acoustics::OpenFace impl Eq	derive(Eq)
+acoustics::OpenFace impl PartialEq	derive(PartialEq)
+acoustics::OpenFace impl Serialize	derive(Serialize)
+acoustics::PreparedSource	pub struct PreparedSource { .. }
+acoustics::PreparedSource impl Clone	derive(Clone)
+acoustics::PreparedSource impl Debug	derive(Debug)
+acoustics::PreparedSource::hear	pub fn hear(&self, _: Vec3, _: f32) -> ExtendedHearing
+acoustics::PreparedSource::length_m	pub fn length_m(&self) -> f32
+acoustics::PreparedSource::occlusion_targets	pub fn occlusion_targets(&self, _: Vec3, _: usize) -> Vec<Vec3>
+acoustics::PreparedSource::source	pub fn source(&self) -> &ExtendedSource
+acoustics::PrimitiveShape	pub enum PrimitiveShape { Box { center: [f32; 3], half_extents: [f32; 3] }, Sphere { center: [f32; 3], radius: f32 }, Ground { height: f32 } }
+acoustics::PrimitiveShape impl Clone	derive(Clone)
+acoustics::PrimitiveShape impl Copy	derive(Copy)
+acoustics::PrimitiveShape impl Debug	derive(Debug)
+acoustics::PrimitiveShape impl Deserialize	derive(Deserialize)
+acoustics::PrimitiveShape impl PartialEq	derive(PartialEq)
+acoustics::PrimitiveShape impl Serialize	derive(Serialize)
+acoustics::RENDER_RATE	pub const RENDER_RATE: u32
+acoustics::ROOM_IR_NAME	pub const ROOM_IR_NAME: &str
+acoustics::RT60_RANGE	pub const RT60_RANGE: (f32, f32)
+acoustics::RayResult	pub struct RayResult { pub blocked: bool, pub transmission_db: Bands, pub obstacle_m: f32 }
+acoustics::RayResult impl Clone	derive(Clone)
+acoustics::RayResult impl Copy	derive(Copy)
+acoustics::RayResult impl Debug	derive(Debug)
+acoustics::RayResult impl Default	derive(Default)
+acoustics::RayResult impl PartialEq	derive(PartialEq)
+acoustics::ReflectorPlane	pub struct ReflectorPlane { pub point: Vec3, pub normal: Vec3, pub radius_m: f32, pub area_m2: f32, pub material: AcousticMaterial }
+acoustics::ReflectorPlane impl Clone	derive(Clone)
+acoustics::ReflectorPlane impl Copy	derive(Copy)
+acoustics::ReflectorPlane impl Debug	derive(Debug)
+acoustics::ReflectorPlane impl PartialEq	derive(PartialEq)
+acoustics::RenderMode	pub enum RenderMode { Before, After }
+acoustics::RenderMode impl Clone	derive(Clone)
+acoustics::RenderMode impl Copy	derive(Copy)
+acoustics::RenderMode impl Debug	derive(Debug)
+acoustics::RenderMode impl Eq	derive(Eq)
+acoustics::RenderMode impl PartialEq	derive(PartialEq)
+acoustics::RenderMode::name	pub fn name(self) -> &'static str
+acoustics::RenderedScenario	pub struct RenderedScenario { pub left: Vec<f32>, pub right: Vec<f32>, pub metrics: ScenarioMetrics }
+acoustics::RenderedScenario impl Clone	derive(Clone)
+acoustics::RenderedScenario impl Debug	derive(Debug)
+acoustics::RoomEstimate	pub struct RoomEstimate { pub enclosure: f32, pub volume_m3: f32, pub surface_m2: f32, pub absorption: Bands, pub rt60_s: Bands, pub rt60_sabine_s: Bands, pub mean_free_path_m: f32, pub echo_density_per_s: f32, pub dominant_material: Option<AcousticMaterial>, pub planes: Vec<ReflectorPlane>, pub answered: usize }
+acoustics::RoomEstimate impl Clone	derive(Clone)
+acoustics::RoomEstimate impl Debug	derive(Debug)
+acoustics::RoomEstimate impl Default	impl Default for RoomEstimate
+acoustics::RoomEstimate impl PartialEq	derive(PartialEq)
+acoustics::RoomEstimate::OPEN_FIELD	pub const OPEN_FIELD: Self
+acoustics::RoomEstimate::damping	pub fn damping(&self) -> f32
+acoustics::RoomEstimate::rt60_mid	pub fn rt60_mid(&self) -> f32
+acoustics::RoomProbe	pub struct RoomProbe { .. }
+acoustics::RoomProbe impl Clone	derive(Clone)
+acoustics::RoomProbe impl Debug	derive(Debug)
+acoustics::RoomProbe::estimate	pub fn estimate(&self) -> &RoomEstimate
+acoustics::RoomProbe::new	pub fn new(_: RoomProbeSettings) -> Self
+acoustics::RoomProbe::raw	pub fn raw(&self) -> &RoomEstimate
+acoustics::RoomProbe::rays_cast	pub fn rays_cast(&self) -> u64
+acoustics::RoomProbe::settings	pub fn settings(&self) -> &RoomProbeSettings
+acoustics::RoomProbe::step	pub fn step(&mut self, _: &dyn AcousticGeometry, _: Vec3, _: f32, _: &mut usize) -> &RoomEstimate
+acoustics::RoomProbeSettings	pub struct RoomProbeSettings { pub directions: usize, pub rays_per_frame: usize, pub max_range_m: f32, pub early_reflections: usize, pub smoothing_secs: f32 }
+acoustics::RoomProbeSettings impl Clone	derive(Clone)
+acoustics::RoomProbeSettings impl Copy	derive(Copy)
+acoustics::RoomProbeSettings impl Debug	derive(Debug)
+acoustics::RoomProbeSettings impl Default	impl Default for RoomProbeSettings
+acoustics::RoomProbeSettings impl PartialEq	derive(PartialEq)
+acoustics::ScenarioMetrics	pub struct ScenarioMetrics { pub rms_db: f32, pub second_rms_db: Vec<f32>, pub second_brightness_db: Vec<f32>, pub second_dry_brightness_db: Vec<f32>, pub max_gain_step_db: f32, pub max_cutoff_step_oct: f32, pub second_wet_db: Vec<f32>, pub peak: f32 }
+acoustics::ScenarioMetrics impl Clone	derive(Clone)
+acoustics::ScenarioMetrics impl Debug	derive(Debug)
+acoustics::ScenarioMetrics impl PartialEq	derive(PartialEq)
+acoustics::SpectralLoss	pub struct SpectralLoss { pub band_db: Bands, pub fraction_blocked: f32, pub detour_m: Option<f32>, pub edges: usize }
+acoustics::SpectralLoss impl Clone	derive(Clone)
+acoustics::SpectralLoss impl Copy	derive(Copy)
+acoustics::SpectralLoss impl Debug	derive(Debug)
+acoustics::SpectralLoss impl Default	impl Default for SpectralLoss
+acoustics::SpectralLoss impl PartialEq	derive(PartialEq)
+acoustics::SpectralLoss::OPEN	pub const OPEN: Self
+acoustics::SpectralLoss::cutoff_hz	pub fn cutoff_hz(&self) -> f32
+acoustics::SpectralLoss::gain_db	pub fn gain_db(&self) -> f32
+acoustics::SpectralOcclusion	pub struct SpectralOcclusion { .. }
+acoustics::SpectralOcclusion impl Clone	derive(Clone)
+acoustics::SpectralOcclusion impl Debug	derive(Debug)
+acoustics::SpectralOcclusion impl Default	impl Default for SpectralOcclusion
+acoustics::SpectralOcclusion::new	pub fn new() -> Self
+acoustics::SpectralOcclusion::smooth	pub fn smooth(&mut self, _: f32, _: &OcclusionSettings) -> Bands
+acoustics::SpectralOcclusion::smoothed	pub fn smoothed(&self) -> Bands
+acoustics::SpectralOcclusion::smoothed_loss	pub fn smoothed_loss(&self) -> SpectralLoss
+acoustics::SpectralOcclusion::step	pub fn step(&mut self, _: &dyn AcousticGeometry, _: Vec3, _: Vec3, _: &OcclusionSettings, _: &mut usize) -> usize
+acoustics::SpectralOcclusion::step_toward	pub fn step_toward(&mut self, _: &dyn AcousticGeometry, _: Vec3, _: Vec3, _: &[Vec3], _: &OcclusionSettings, _: &mut usize) -> usize
+acoustics::SpectralOcclusion::target	pub fn target(&self) -> SpectralLoss
+acoustics::acoustics_update	pub fn acoustics_update(_: Res<regia_app::Time>, _: Option<ResMut<AudioAcoustics>>, _: Option<ResMut<Audio>>, _: Option<ResMut<AudioOcclusion>>, _: AcousticEmitterQuery)
+acoustics::barrier_attenuation_db	pub fn barrier_attenuation_db(_: f32) -> f32
+acoustics::blend_reverb	pub fn blend_reverb(_: Option<ReverbMix>, _: Option<ReverbMix>) -> Option<ReverbMix>
+acoustics::cast_ray	pub fn cast_ray(_: &dyn AcousticGeometry, _: Vec3, _: Vec3, _: &mut Vec<Crossing>) -> RayResult
+acoustics::combine_occlusion	pub fn combine(_: &[RayResult], _: &[f32], _: f32) -> SpectralLoss
+acoustics::cutoff_for_excess	pub fn cutoff_for_excess(_: f32, _: f32) -> f32
+acoustics::diffraction_loss_db	pub fn diffraction_loss_db(_: f32) -> Bands
+acoustics::early_reflections	pub fn early_reflections(_: Vec3, _: Vec3, _: &[ReflectorPlane], _: Option<&dyn AcousticGeometry>) -> Vec<EarlyReflection>
+acoustics::fan_point	pub fn fan_point(_: Vec3, _: Vec3, _: f32, _: usize, _: usize) -> Vec3
+acoustics::fibonacci_sphere	pub fn fibonacci_sphere(_: usize) -> Vec<Vec3>
+acoustics::find_detours	pub fn find_detours(_: &dyn AcousticGeometry, _: Vec3, _: Vec3, _: f32, _: &OcclusionSettings, _: &mut Vec<Crossing>, _: &mut usize) -> Vec<f32>
+acoustics::render_scenario	pub fn render_scenario(_: &CreekScenario, _: RenderMode) -> RenderedScenario
+acoustics::reverb_drive	pub fn reverb_drive(_: &RoomEstimate) -> ReverbMix
+acoustics::room_impulse_response	pub fn room_impulse_response(_: &RoomEstimate, _: Vec3, _: u32, _: f32, _: u64) -> Vec<f32>
+acoustics::write_wav_stereo	pub fn write_wav_stereo(_: &Path, _: &[f32], _: &[f32], _: u32, _: f32) -> std::io::Result<()>
+ambience_bed_sync	pub fn ambience_bed_sync(_: Res<regia_app::Time>, _: ResMut<Audio>, _: ResMut<AmbienceBed>, _: Option<Res<SoundAssets>>, _: Option<Res<SceneWind>>, _: Option<Res<SurfaceWeather>>, _: Option<Res<WindField>>)
+ambience_file_sync	pub fn ambience_file_sync(_: Res<regia_app::Time>, _: ResMut<Audio>, _: Option<Res<SoundAssets>>, _: Option<Res<SceneWind>>, _: Option<Res<SurfaceWeather>>, _: Option<Res<WindField>>)
 ambience_migration_sources	pub fn ambience_migration_sources() -> Vec<u32>
 ambience_schema_fingerprint	pub fn ambience_schema_fingerprint() -> String
 ambient_spot_sync	pub fn ambient_spot_sync(_: Commands, _: Res<regia_app::Time>, _: (Res<Audio>, Option<Res<SoundAssets>>), _: (Option<Res<SceneWind>>, Option<Res<SurfaceWeather>>), _: ResMut<AmbienceSpotState>, _: Query<(Entity, &AmbientSpot, Option<&GlobalTransform>, Option<&AudioEmitter>)>, _: Query<(Entity, &mut AmbientCall)>)
@@ -2440,6 +2852,7 @@ bus_meter::BusMeterTap::process_block	pub fn process_block(&mut self, _: &[Frame
 bus_meter::METER_FLOOR_DB	pub const METER_FLOOR_DB: f32
 bus_meter::METER_HOP_SECS	pub const METER_HOP_SECS: f64
 call_position	pub fn call_position(_: &AmbientSpot, _: Vec3, _: &mut Rng) -> Vec3
+canopy_wind_at	pub fn canopy_wind_at(_: &WindField, _: [f32; 3]) -> f32
 channel_weights	pub fn channel_weights(_: u8) -> Option<&'static[f32]>
 check_rate	pub fn check_rate(_: f32) -> Result<f32, TimeStretchError>
 cone_gain	pub fn cone_gain(_: Vec3, _: Vec3, _: f32, _: f32, _: f32) -> f32
@@ -2901,6 +3314,30 @@ music_schema_fingerprint	pub fn music_schema_fingerprint() -> String
 nearest_listener	pub fn nearest_listener(_: &[ListenerFrame], _: Vec3) -> Option<usize>
 next_interval	pub fn next_interval(_: &AmbientSpot, _: &mut Rng) -> f32
 normalize_gain	pub fn normalize_gain(_: f32, _: f32) -> f32
+offline_tools	pub mod offline_tools
+offline_tools::OfflineAudioError	pub struct OfflineAudioError(pub&'static str);
+offline_tools::OfflineAudioError impl Clone	derive(Clone)
+offline_tools::OfflineAudioError impl Copy	derive(Copy)
+offline_tools::OfflineAudioError impl Debug	derive(Debug)
+offline_tools::OfflineAudioError impl Eq	derive(Eq)
+offline_tools::OfflineAudioError impl Error	derive(Error)
+offline_tools::OfflineAudioError impl PartialEq	derive(PartialEq)
+offline_tools::OneShot	pub struct OneShot { pub sample_rate: u32, pub frames: u32, pub seed: u64, pub start_hz: f32, pub end_hz: f32, pub noise_mix: f32, pub gain: f32, pub attack_frames: u32, pub release_frames: u32 }
+offline_tools::OneShot impl Clone	derive(Clone)
+offline_tools::OneShot impl Copy	derive(Copy)
+offline_tools::OneShot impl Debug	derive(Debug)
+offline_tools::OneShot impl Default	impl Default for OneShot
+offline_tools::OneShot impl Deserialize	derive(Deserialize)
+offline_tools::OneShot impl PartialEq	derive(PartialEq)
+offline_tools::OneShot impl Serialize	derive(Serialize)
+offline_tools::OneShot::render	pub fn render(&self) -> Result<SoundClip, OfflineAudioError>
+offline_tools::PcmLevels	pub struct PcmLevels { pub frames: usize, pub sample_rate: u32, pub peak: f32, pub channel_peaks: Vec<f32>, pub rms: f64, pub clipped_samples: usize, pub silent_frames: usize, pub leading_silent_frames: usize, pub trailing_silent_frames: usize, pub longest_silent_frames: usize }
+offline_tools::PcmLevels impl Clone	derive(Clone)
+offline_tools::PcmLevels impl Debug	derive(Debug)
+offline_tools::PcmLevels impl PartialEq	derive(PartialEq)
+offline_tools::PcmLevels impl Serialize	derive(Serialize)
+offline_tools::one_shot_wav	pub fn one_shot_wav(_: &SoundClip) -> Result<Vec<u8>, OfflineAudioError>
+offline_tools::pcm_levels	pub fn pcm_levels(_: &[f32], _: u16, _: u32, _: f32) -> Result<PcmLevels, OfflineAudioError>
 one_pole_coefficient	pub fn one_pole_coefficient(_: f32, _: f32) -> f32
 patch_binding_sync	pub fn patch_binding_sync(_: &mut World)
 patch_migration_sources	pub fn patch_migration_sources() -> Vec<u32>
@@ -3006,6 +3443,7 @@ voice_chat::ACTIVITY_DEBOUNCE_FRAMES	pub const ACTIVITY_DEBOUNCE_FRAMES: u64
 voice_chat::ADAPTIVE_OFF_MARGIN_DB	pub const ADAPTIVE_OFF_MARGIN_DB: f32
 voice_chat::ADAPTIVE_ON_MARGIN_DB	pub const ADAPTIVE_ON_MARGIN_DB: f32
 voice_chat::AEC_DOUBLE_TALK_STEP_SCALE	pub const AEC_DOUBLE_TALK_STEP_SCALE: f32
+voice_chat::AEC_MAX_DELAY_MS	pub const AEC_MAX_DELAY_MS: u32
 voice_chat::AEC_STEP	pub const AEC_STEP: f32
 voice_chat::AEC_TAIL_MS	pub const AEC_TAIL_MS: u32
 voice_chat::AGC_ATTACK_DB	pub const AGC_ATTACK_DB: f32
@@ -3035,7 +3473,7 @@ voice_chat::AccountList::accounts	pub fn accounts(&self) -> impl Iterator<Item =
 voice_chat::AccountList::add	pub fn add(&mut self, _: &str, _: &str) -> bool
 voice_chat::AccountList::contains	pub fn contains(&self, _: &str) -> bool
 voice_chat::AccountList::remove	pub fn remove(&mut self, _: &str) -> bool
-voice_chat::AecStats	pub struct AecStats { pub blocks: u64, pub adapted_blocks: u64, pub double_talk_blocks: u64, pub transfers: u64, pub resets: u64, pub erle_db: f32, pub ffts: u64, pub complex_macs: u64 }
+voice_chat::AecStats	pub struct AecStats { pub blocks: u64, pub adapted_blocks: u64, pub double_talk_blocks: u64, pub transfers: u64, pub resets: u64, pub erle_db: f32, pub ffts: u64, pub complex_macs: u64, pub estimated_delay_ms: u32, pub delay_changes: u64, pub residual_suppressed_blocks: u64 }
 voice_chat::AecStats impl Clone	derive(Clone)
 voice_chat::AecStats impl Copy	derive(Copy)
 voice_chat::AecStats impl Debug	derive(Debug)
@@ -3089,7 +3527,7 @@ voice_chat::EchoCanceller::partitions	pub fn partitions(&self) -> usize
 voice_chat::EchoCanceller::process	pub fn process(&mut self, _: &mut[f32], _: &[f32])
 voice_chat::EchoCanceller::reset_stats	pub fn reset_stats(&mut self)
 voice_chat::EchoCanceller::stats	pub fn stats(&self) -> AecStats
-voice_chat::EchoReference	pub enum EchoReference { Playout, External }
+voice_chat::EchoReference	pub enum EchoReference { Playout, BusTap, External }
 voice_chat::EchoReference impl Clone	derive(Clone)
 voice_chat::EchoReference impl Copy	derive(Copy)
 voice_chat::EchoReference impl Debug	derive(Debug)
@@ -3296,6 +3734,7 @@ voice_chat::ProcessingChain::reference_source	pub fn reference_source(&self) -> 
 voice_chat::ProcessingChain::reset_stats	pub fn reset_stats(&mut self)
 voice_chat::ProcessingChain::sample_rate	pub fn sample_rate(&self) -> u32
 voice_chat::ProcessingChain::set_reference_attached	pub fn set_reference_attached(&mut self, _: bool)
+voice_chat::ProcessingChain::set_reference_latency_ms	pub fn set_reference_latency_ms(&mut self, _: f32)
 voice_chat::ProcessingChain::set_reference_source	pub fn set_reference_source(&mut self, _: EchoReference)
 voice_chat::ProcessingChain::settings	pub fn settings(&self) -> ProcessingSettings
 voice_chat::ProcessingChain::stats	pub fn stats(&self) -> ProcessingStats
@@ -3308,7 +3747,7 @@ voice_chat::ProcessingSettings impl Deserialize	derive(Deserialize)
 voice_chat::ProcessingSettings impl Eq	derive(Eq)
 voice_chat::ProcessingSettings impl PartialEq	derive(PartialEq)
 voice_chat::ProcessingSettings impl Serialize	derive(Serialize)
-voice_chat::ProcessingStats	pub struct ProcessingStats { pub stages: [StageStats; 4], pub aec: AecStats, pub noise: NoiseSuppressorStats, pub agc: AgcStats, pub reference_frames: u64, pub reference_underruns: u64, pub reference_dropped: u64, pub nonfinite_samples: u64, pub frame_mismatches: u64 }
+voice_chat::ProcessingStats	pub struct ProcessingStats { pub stages: [StageStats; 4], pub aec: AecStats, pub noise: NoiseSuppressorStats, pub agc: AgcStats, pub reference_frames: u64, pub reference_underruns: u64, pub reference_dropped: u64, pub reference_latency_ms: f32, pub nonfinite_samples: u64, pub frame_mismatches: u64 }
 voice_chat::ProcessingStats impl Clone	derive(Clone)
 voice_chat::ProcessingStats impl Debug	derive(Debug)
 voice_chat::ProcessingStats impl Default	derive(Default)
@@ -3521,6 +3960,7 @@ voice_chat::VoiceChatSession::played	pub fn played(&self) -> &[(u16, u32, Vec<f3
 voice_chat::VoiceChatSession::playout	pub fn playout(&self) -> &[(u16, u32, Vec<f32>)]
 voice_chat::VoiceChatSession::processing	pub fn processing(&self) -> &ProcessingChain
 voice_chat::VoiceChatSession::processing_stats	pub fn processing_stats(&self) -> ProcessingStats
+voice_chat::VoiceChatSession::push_bus_tap_reference	pub fn push_bus_tap_reference(&mut self, _: &[f32], _: u32, _: f32)
 voice_chat::VoiceChatSession::push_capture	pub fn push_capture(&mut self, _: &[f32])
 voice_chat::VoiceChatSession::push_echo_reference	pub fn push_echo_reference(&mut self, _: &[f32])
 voice_chat::VoiceChatSession::quality	pub fn quality(&self) -> VoiceQuality
@@ -3748,6 +4188,7 @@ voice_chat::voice_chat_config_schema_fingerprint	pub fn voice_chat_config_schema
 voice_chat::voice_emitter_params	pub fn voice_emitter_params(_: &VoiceChatEmitter, _: f32) -> AudioEmitter
 voice_chat::voice_placement	pub fn voice_placement(_: &ListenerFrame, _: &EmitterFrame, _: &AudioEmitter, _: f32, _: Option<f64>) -> VoicePlacement
 voice_chat::write_multi	pub fn write_multi(_: &[u8], _: &[u8], _: bool, _: &mut Vec<u8>)
+voice_kind_name	pub fn voice_kind_name(_: &VoiceKind) -> &'static str
 voice_priority	pub mod voice_priority
 voice_priority::CRITICAL	pub const CRITICAL: f32
 voice_priority::HIGH	pub const HIGH: f32
@@ -3767,4 +4208,35 @@ wav_cues::WavCueError impl Error	derive(Error)
 wav_cues::WavCueError impl PartialEq	derive(PartialEq)
 wav_cues::WavCueError::code	pub fn code(&self) -> &'static str
 wav_cues::read_wav_cues	pub fn read_wav_cues(_: &[u8]) -> Result<Vec<WavCue>, WavCueError>
+web	#[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))] pub mod web
+web::ENABLE_SOUND_LABEL	#[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))] pub const ENABLE_SOUND_LABEL: &str
+web::RETRY_SOUND_LABEL	#[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))] pub const RETRY_SOUND_LABEL: &str
+web::WebAudioControl	#[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))] pub struct WebAudioControl { .. }
+web::WebAudioControl impl Clone	#[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))] derive(Clone)
+web::WebAudioControl::context	#[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))] pub fn context(&self) -> &web_sys::AudioContext
+web::WebAudioControl::request_resume	#[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))] pub fn request_resume(&self) -> Result<js_sys::Promise, wasm_bindgen::JsValue>
+web::WebAudioControl::request_suspend	#[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))] pub fn request_suspend(&self) -> Result<js_sys::Promise, wasm_bindgen::JsValue>
+web::WebAudioControl::sample_rate	#[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))] pub fn sample_rate(&self) -> f32
+web::WebAudioControl::state	#[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))] pub fn state(&self) -> WebAudioState
+web::WebAudioState	#[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))] pub enum WebAudioState { Locked, Running, Closed, Unknown }
+web::WebAudioState impl Clone	#[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))] derive(Clone)
+web::WebAudioState impl Copy	#[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))] derive(Copy)
+web::WebAudioState impl Debug	#[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))] derive(Debug)
+web::WebAudioState impl Eq	#[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))] derive(Eq)
+web::WebAudioState impl PartialEq	#[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))] derive(PartialEq)
+web::WebAudioUnlockPlugin	#[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))] pub struct WebAudioUnlockPlugin { pub button_parent_id: Option<String> }
+web::WebAudioUnlockPlugin impl Clone	#[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))] derive(Clone)
+web::WebAudioUnlockPlugin impl Debug	#[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))] derive(Debug)
+web::WebAudioUnlockPlugin impl Default	#[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))] derive(Default)
+web::WebAudioUnlockPlugin impl Plugin	#[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))] impl Plugin for WebAudioUnlockPlugin
+web::WebAudioUnlocker	#[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))] pub struct WebAudioUnlocker { .. }
+web::WebAudioUnlocker impl Drop	#[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))] impl Drop for WebAudioUnlocker
+web::WebAudioUnlocker::activate	#[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))] pub fn activate(&self, _: ActivationKind) -> Result<UnlockAction, ActivationRefusal>
+web::WebAudioUnlocker::install_enable_sound_button	#[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))] pub fn install_enable_sound_button(&mut self, _: &web_sys::Document, _: &web_sys::Element) -> Result<web_sys::HtmlButtonElement, wasm_bindgen::JsValue>
+web::WebAudioUnlocker::install_gesture_listeners	#[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))] pub fn install_gesture_listeners(&mut self, _: &web_sys::EventTarget) -> Result<(), wasm_bindgen::JsValue>
+web::WebAudioUnlocker::install_state_listener	#[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))] pub fn install_state_listener(&mut self) -> Result<(), wasm_bindgen::JsValue>
+web::WebAudioUnlocker::install_visibility	#[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))] pub fn install_visibility(&mut self, _: &web_sys::Document) -> Result<(), wasm_bindgen::JsValue>
+web::WebAudioUnlocker::new	#[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))] pub fn new(_: WebAudioControl) -> Self
+web::WebAudioUnlocker::sync	#[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))] pub fn sync(&mut self, _: &mut Audio, _: &mut AudioUnlockStatus)
+web::WebAudioUnlocker::unlock	#[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))] pub fn unlock(&self) -> AudioUnlock
 zone_ir	pub fn zone_ir<'a>(_: Vec3, _: impl IntoIterator<Item = (&'a AudioReverbZone, Vec3, Quat)>) -> Option<&'a str>

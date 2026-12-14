@@ -6,7 +6,7 @@
 //! machine-checkable `[[check]]` rows. Next to each task sits `<id>.oracle.jsonl`, the scripted
 //! reference calls that solve it.
 //!
-//! Three ways to run it:
+//! Ways to run it:
 //!
 //! - `--oracle`: for every task, start its target, apply the setup, play the oracle, evaluate every
 //!   check. `--empty` plays no oracle instead: every task must then FAIL, which proves the checks can
@@ -14,7 +14,10 @@
 //! - `--serve <task>`: start the target, apply the setup, record the baselines and wait. An outside
 //!   MCP client (a model run, `regia mcp --project <dir> --attach`) drives it.
 //! - `--check-only --attach <project dir | ws url>`: evaluate the checks against the engine the
-//!   client has just driven.
+//!   client has just driven. `--calls <n>` records the protocol calls the client made; over the
+//!   task's budget fails the task.
+//! - `--score <dir>`: merge the `--check-only` reports of a model run (one file per task) into one
+//!   report over the whole set and judge it against [`PASS_BAR`]. A task with no report fails.
 //!
 //! This file holds the format, the predicates, the oracle player and the report. The headless
 //! targets are in [`targets`].
@@ -38,6 +41,9 @@ pub const REPORT_FORMAT_VERSION: u32 = 1;
 
 /// The number of tasks the set holds (spec 23 § 8).
 pub const TASK_COUNT: usize = 25;
+
+/// The share of the set a model run must pass with no human help (spec 23 § 8).
+pub const PASS_BAR: f64 = 0.8;
 
 /// A protocol call: the unit of setup, oracle and checks.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -473,7 +479,7 @@ pub trait Session {
 }
 
 /// The verdict of one check.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CheckOutcome {
     /// The check's name.
     pub name: String,
@@ -484,7 +490,7 @@ pub struct CheckOutcome {
 }
 
 /// The verdict of one task.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TaskOutcome {
     /// Task id.
     pub id: String,
@@ -492,12 +498,13 @@ pub struct TaskOutcome {
     pub title: String,
     /// Every check held and nothing failed on the way.
     pub pass: bool,
-    /// Protocol calls the oracle made.
+    /// Protocol calls the run made: the oracle's, or in a `check-only` or `model` report the calls
+    /// the client made (`--calls`).
     pub oracle_calls: usize,
     /// The call budget of the task.
     pub call_budget: u32,
     /// A problem outside the checks (target would not start, an oracle call failed).
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     /// The checks, in order.
     pub checks: Vec<CheckOutcome>,
@@ -630,11 +637,11 @@ pub fn play_task(session: &mut dyn Session, loaded: &Loaded, oracle: bool) -> Ta
 }
 
 /// The run's report.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Report {
     /// [`REPORT_FORMAT_VERSION`].
     pub format_version: u32,
-    /// `oracle`, `empty` or `check-only`.
+    /// `oracle`, `empty`, `check-only` or `model` (a scored model run, `--score`).
     pub mode: String,
     /// One row per task.
     pub tasks: Vec<TaskOutcome>,
@@ -696,6 +703,133 @@ impl Report {
         ));
         out
     }
+
+    /// Whether the run reaches [`PASS_BAR`].
+    #[must_use]
+    pub fn meets_bar(&self) -> bool {
+        self.success_rate >= PASS_BAR
+    }
+
+    /// One line: the score against [`PASS_BAR`] and the ids of the failing tasks.
+    #[must_use]
+    pub fn verdict(&self) -> String {
+        let failing: Vec<&str> = self
+            .tasks
+            .iter()
+            .filter(|t| !t.pass)
+            .map(|t| t.id.as_str())
+            .collect();
+        format!(
+            "score {:.0}% ({} of {}), bar {:.0}%: {}; failing: {}",
+            self.success_rate * 100.0,
+            self.passed,
+            self.total,
+            PASS_BAR * 100.0,
+            if self.meets_bar() {
+                "meets the bar"
+            } else {
+                "BELOW the bar"
+            },
+            if failing.is_empty() {
+                "none".to_string()
+            } else {
+                failing.join(", ")
+            }
+        )
+    }
+}
+
+/// Applies a task's call budget to an outcome: zero recorded calls on a pass or more calls than
+/// the budget fail the task.
+fn apply_budget(outcome: &mut TaskOutcome) {
+    if outcome.error.is_none() && outcome.pass && outcome.oracle_calls == 0 {
+        outcome.error =
+            Some("a pass recorded 0 calls; pass --calls with the protocol calls the client made".into());
+    }
+    if outcome.oracle_calls > outcome.call_budget as usize && outcome.error.is_none() {
+        outcome.error = Some(format!(
+            "the run used {} calls, over the budget of {}",
+            outcome.oracle_calls, outcome.call_budget
+        ));
+    }
+    if outcome.error.is_some() {
+        outcome.pass = false;
+    }
+}
+
+/// Scores a model run over the whole set: one row per task of `set`, in its order. A task with no
+/// outcome in `runs` fails ("not run"); the budget is the task's own, whatever a run report says.
+/// A failed task or check stays failed, even when the other verdicts in the report pass.
+///
+/// # Errors
+/// An outcome for a task the set does not have, or two outcomes for one task.
+pub fn score_runs(set: &[Loaded], runs: &[TaskOutcome]) -> Result<Report> {
+    let mut by_id: BTreeMap<&str, &TaskOutcome> = BTreeMap::new();
+    for run in runs {
+        if !set.iter().any(|l| l.task.id == run.id) {
+            bail!("a run report has task {:?}, which the set does not have", run.id);
+        }
+        if by_id.insert(run.id.as_str(), run).is_some() {
+            bail!("two run reports for task {:?}", run.id);
+        }
+    }
+    let rows = set
+        .iter()
+        .map(|item| {
+            let task = &item.task;
+            let mut row = match by_id.get(task.id.as_str()) {
+                Some(run) => (*run).clone(),
+                None => TaskOutcome {
+                    id: task.id.clone(),
+                    title: task.title.clone(),
+                    pass: false,
+                    oracle_calls: 0,
+                    call_budget: task.call_budget,
+                    error: Some("not run: no report for this task".to_string()),
+                    checks: Vec::new(),
+                },
+            };
+            row.title.clone_from(&task.title);
+            row.call_budget = task.call_budget;
+            let names: Vec<&str> = row.checks.iter().map(|c| c.name.as_str()).collect();
+            let wanted: Vec<&str> = task.checks.iter().map(|c| c.name.as_str()).collect();
+            if row.error.is_none() && names != wanted {
+                row.error = Some("the report does not hold the task's checks".to_string());
+            }
+            row.pass &= row.checks.iter().all(|check| check.pass);
+            apply_budget(&mut row);
+            row
+        })
+        .collect();
+    Ok(Report::new("model", rows))
+}
+
+/// Reads the `--check-only` reports in `dir` (`*.json`), the per-task results of one model run.
+///
+/// # Errors
+/// An unreadable directory or file, or a report that is not a `check-only` report.
+pub fn read_runs(dir: &Path) -> Result<Vec<TaskOutcome>> {
+    let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
+        .with_context(|| dir.display().to_string())?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().is_some_and(|x| x == "json"))
+        .collect();
+    files.sort();
+    let mut runs = Vec::new();
+    for file in files {
+        let text = std::fs::read_to_string(&file).with_context(|| file.display().to_string())?;
+        let report: Report =
+            serde_json::from_str(&text).with_context(|| format!("{}: not a report", file.display()))?;
+        if report.mode != "check-only" {
+            bail!(
+                "{}: a {:?} report; a model run is scored from check-only reports",
+                file.display(),
+                report.mode
+            );
+        }
+        runs.extend(report.tasks);
+    }
+    Ok(runs)
 }
 
 /// Arguments of `cargo xtask agent-bench`.
@@ -719,6 +853,13 @@ pub struct Args {
     /// With a `ws://` URL: the file holding the bearer token.
     #[arg(long, value_name = "FILE")]
     pub token_file: Option<PathBuf>,
+    /// With `--check-only`: the protocol calls the client made. More than the task's budget fails it.
+    #[arg(long, value_name = "N", requires = "check_only")]
+    pub calls: Option<usize>,
+    /// Score a model run: merge the `--check-only` reports in DIR (one per task) into one report
+    /// over the whole set. A task with no report fails. Succeeds when the score reaches the bar.
+    #[arg(long, value_name = "DIR", conflicts_with_all = ["oracle", "check_only", "serve", "probe"])]
+    pub score: Option<PathBuf>,
     /// Dev aid for writing oracles: run the JSONL calls on stdin against a fresh TARGET and print
     /// every answer.
     #[arg(long, value_name = "TARGET", conflicts_with_all = ["oracle", "check_only", "serve"])]
@@ -749,6 +890,19 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     }
     let dir = args.dir.clone().unwrap_or_else(|| root.join("bench/agent_tasks"));
     let mut loaded = load_dir(&dir)?;
+    if let Some(runs) = &args.score {
+        if !args.tasks.is_empty() {
+            bail!("--score judges the whole set; --task does not apply");
+        }
+        let report = score_runs(&loaded, &read_runs(runs)?)?;
+        finish(&report, args, false)?;
+        eprintln!("agent-bench: {}", report.verdict());
+        return Ok(if report.meets_bar() {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        });
+    }
     let served = if args.check_only && args.tasks.is_empty() {
         args.attach.as_deref().and_then(targets::served_task)
     } else {
@@ -777,7 +931,9 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
         return check_only(&loaded, args);
     }
     if !args.oracle {
-        bail!("choose a mode: --oracle [--empty], --serve <task>, or --check-only --attach <DIR|URL>");
+        bail!(
+            "choose a mode: --oracle [--empty], --serve <task>, --check-only --attach <DIR|URL>, or --score <DIR>"
+        );
     }
     let mut outcomes = Vec::new();
     for item in &loaded {
@@ -798,15 +954,17 @@ fn check_only(loaded: &[Loaded], args: &Args) -> Result<ExitCode> {
     for item in loaded {
         let (baselines, vars) = targets::read_served(attach, &item.task.id);
         let checks = evaluate_checks(&mut client, &item.task, &baselines, &vars);
-        outcomes.push(TaskOutcome {
+        let mut outcome = TaskOutcome {
             id: item.task.id.clone(),
             title: item.task.title.clone(),
             pass: checks.iter().all(|c| c.pass),
-            oracle_calls: 0,
+            oracle_calls: args.calls.unwrap_or(0),
             call_budget: item.task.call_budget,
             error: None,
             checks,
-        });
+        };
+        apply_budget(&mut outcome);
+        outcomes.push(outcome);
     }
     finish(&Report::new("check-only", outcomes), args, false)
 }
@@ -1132,6 +1290,142 @@ expect = { kind = "equals", value = 1 }
         assert!(table.contains("1 of 2 tasks passed (50% success)"), "{table}");
     }
 
+    /// A two-task set built from [`TASK`].
+    fn two_tasks() -> Vec<Loaded> {
+        ["a", "b"]
+            .iter()
+            .map(|id| {
+                let mut item = loaded("");
+                item.task.id = (*id).to_string();
+                item
+            })
+            .collect()
+    }
+
+    fn run_of(id: &str, calls: usize, pass: bool) -> TaskOutcome {
+        TaskOutcome {
+            id: id.into(),
+            title: "stale".into(),
+            pass,
+            oracle_calls: calls,
+            call_budget: 99,
+            error: None,
+            checks: vec![CheckOutcome {
+                name: "one".into(),
+                pass,
+                detail: String::new(),
+            }],
+        }
+    }
+
+    #[test]
+    fn a_score_fails_a_missing_task_and_keeps_it_in_the_count() {
+        let set = two_tasks();
+        let report = score_runs(&set, &[run_of("a", 3, true)]).expect("scores");
+        assert_eq!(report.mode, "model");
+        assert_eq!((report.passed, report.total), (1, 2));
+        let b = &report.tasks[1];
+        assert!(!b.pass && b.error.as_deref().is_some_and(|e| e.contains("not run")));
+        assert!(!report.meets_bar());
+        let verdict = report.verdict();
+        assert!(
+            verdict.contains("score 50% (1 of 2), bar 80%: BELOW the bar; failing: b"),
+            "{verdict}"
+        );
+    }
+
+    #[test]
+    fn a_pass_that_recorded_no_calls_fails() {
+        let set = two_tasks();
+        let report = score_runs(&set, &[run_of("a", 0, true), run_of("b", 1, true)]).expect("scores");
+        assert!(!report.tasks[0].pass, "0 recorded calls on a pass fails");
+        assert!(
+            report.tasks[0]
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("a pass recorded 0 calls")),
+            "{:?}",
+            report.tasks[0].error
+        );
+        assert!(report.tasks[1].pass, "1 call within budget passes");
+        assert_eq!((report.passed, report.total), (1, 2));
+    }
+
+    #[test]
+    fn a_score_applies_the_task_budget_not_the_report_budget() {
+        let set = two_tasks();
+        // TASK's budget is 5; the run report claims 99.
+        let report = score_runs(&set, &[run_of("a", 6, true), run_of("b", 5, true)]).expect("scores");
+        assert_eq!(report.tasks[0].call_budget, 5);
+        assert!(!report.tasks[0].pass, "6 calls over a budget of 5 fails");
+        assert!(
+            report.tasks[0]
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("budget"))
+        );
+        assert!(report.tasks[1].pass, "5 calls fit");
+        assert_eq!(report.tasks[1].title, "Demo", "the title is the task's");
+    }
+
+    #[test]
+    fn a_score_refuses_strangers_duplicates_and_partial_checks() {
+        let set = two_tasks();
+        assert!(score_runs(&set, &[run_of("zzz", 1, true)]).is_err());
+        assert!(score_runs(&set, &[run_of("a", 1, true), run_of("a", 1, true)]).is_err());
+        let mut partial = run_of("a", 1, true);
+        partial.checks.clear();
+        let report = score_runs(&set, &[partial]).expect("scores");
+        assert!(
+            !report.tasks[0].pass,
+            "a report without the task's checks is not a pass"
+        );
+    }
+
+    #[test]
+    fn a_score_never_promotes_a_failed_check_or_task() {
+        let set = two_tasks();
+        let mut failed_check = run_of("a", 1, true);
+        failed_check.checks[0].pass = false;
+        let mut failed_task = run_of("b", 1, false);
+        failed_task.checks[0].pass = true;
+        let report = score_runs(&set, &[failed_check, failed_task]).expect("scores");
+        assert_eq!(report.passed, 0, "both task and check verdicts must pass");
+        assert!(report.tasks.iter().all(|task| !task.pass));
+    }
+
+    #[test]
+    fn a_full_score_meets_the_bar_and_the_bar_is_eighty_percent() {
+        assert!((PASS_BAR - 0.8).abs() < f64::EPSILON, "spec 23 § 8: at least 80%");
+        let set = two_tasks();
+        let report = score_runs(&set, &[run_of("a", 1, true), run_of("b", 5, true)]).expect("scores");
+        assert!(report.meets_bar());
+        assert!(
+            report.verdict().ends_with("meets the bar; failing: none"),
+            "{}",
+            report.verdict()
+        );
+    }
+
+    #[test]
+    fn run_reports_round_trip_and_oracle_reports_are_refused() {
+        let dir = regia_test_utils::unique_temp_dir("agent-bench-score");
+        let check_only = Report::new("check-only", vec![run_of("a", 2, true)]);
+        let text = serde_json::to_string(&check_only).expect("serializes");
+        std::fs::write(dir.join("a.json"), &text).expect("writes");
+        let runs = read_runs(&dir).expect("reads");
+        assert_eq!(runs, check_only.tasks);
+        let oracle = Report::new("oracle", vec![run_of("b", 2, true)]);
+        std::fs::write(
+            dir.join("b.json"),
+            serde_json::to_string(&oracle).expect("serializes"),
+        )
+        .expect("writes");
+        let err = read_runs(&dir).expect_err("an oracle report is no model run");
+        assert!(format!("{err:#}").contains("check-only"), "{err:#}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// The shipped set, read from the repository.
     fn shipped() -> Vec<Loaded> {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../bench/agent_tasks");
@@ -1239,6 +1533,103 @@ expect = { kind = "equals", value = 1 }
                 );
             }
         }
+    }
+
+    /// The newest recorded model score in `bench/agent_scores/` (file names sort by date).
+    fn recorded_score() -> (PathBuf, Value) {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../bench/agent_scores");
+        let mut files: Vec<PathBuf> = std::fs::read_dir(&dir)
+            .map(|entries| {
+                entries
+                    .filter_map(|e| e.ok().map(|e| e.path()))
+                    .filter(|p| p.extension().is_some_and(|x| x == "json"))
+                    .collect()
+            })
+            .unwrap_or_default();
+        files.sort();
+        let Some(path) = files.pop() else {
+            panic!("no recorded model score in {}", dir.display());
+        };
+        let text = std::fs::read_to_string(&path).expect("the score file reads");
+        let value: Value = serde_json::from_str(&text).expect("the score file is JSON");
+        (path, value)
+    }
+
+    #[test]
+    fn agent_benchmark_score_is_recorded() {
+        let (path, record) = recorded_score();
+        let name = path.file_stem().and_then(|s| s.to_str()).unwrap_or_default();
+        // `<YYYY-MM-DD>-<model>`: the date of the run and the model that ran it.
+        let (date, model) = name.split_at(name.len().min(10));
+        assert!(
+            date.len() == 10
+                && date.bytes().enumerate().all(|(i, b)| if i == 4 || i == 7 {
+                    b == b'-'
+                } else {
+                    b.is_ascii_digit()
+                })
+                && model.len() > 1
+                && model.starts_with('-'),
+            "{}: name the file <YYYY-MM-DD>-<model>.json",
+            path.display()
+        );
+        assert_eq!(record["format_version"], json!(REPORT_FORMAT_VERSION));
+        assert_eq!(
+            record["mode"],
+            json!("model"),
+            "a score is a model run, not an oracle run"
+        );
+        let set = shipped();
+        let rows = record["tasks"].as_array().expect("tasks");
+        let ids: Vec<&str> = rows.iter().filter_map(|t| t["id"].as_str()).collect();
+        let shipped_ids: Vec<&str> = set.iter().map(|l| l.task.id.as_str()).collect();
+        assert_eq!(
+            ids, shipped_ids,
+            "the score covers exactly the shipped set, none dropped"
+        );
+        let mut passed = 0;
+        for (row, item) in rows.iter().zip(&set) {
+            let task = &item.task;
+            assert_eq!(row["call_budget"], json!(task.call_budget), "{}: budget", task.id);
+            let checks = row["checks"].as_array().cloned().unwrap_or_default();
+            if row["pass"] == json!(true) {
+                passed += 1;
+                assert!(row.get("error").is_none(), "{}: a pass has no error", task.id);
+                let calls = row["oracle_calls"].as_u64().unwrap_or(u64::MAX);
+                assert!(
+                    calls >= 1 && calls <= u64::from(task.call_budget),
+                    "{}: a pass used {calls} calls, budget {}",
+                    task.id,
+                    task.call_budget
+                );
+                let names: Vec<&str> = checks.iter().filter_map(|c| c["name"].as_str()).collect();
+                let wanted: Vec<&str> = task.checks.iter().map(|c| c.name.as_str()).collect();
+                assert_eq!(names, wanted, "{}: a pass ran every check", task.id);
+                assert!(checks.iter().all(|c| c["pass"] == json!(true)), "{}", task.id);
+            }
+        }
+        assert_eq!(record["passed"], json!(passed));
+        assert_eq!(record["total"], json!(TASK_COUNT));
+        let rate = record["success_rate"].as_f64().unwrap_or(-1.0);
+        assert!(
+            (rate - passed as f64 / TASK_COUNT as f64).abs() < 1e-9,
+            "success_rate {rate}"
+        );
+        let failing: Vec<&str> = rows
+            .iter()
+            .filter(|t| t["pass"] != json!(true))
+            .filter_map(|t| t["id"].as_str())
+            .collect();
+        eprintln!(
+            "{}: {passed} of {TASK_COUNT} ({:.0}%), failing: {}",
+            path.display(),
+            rate * 100.0,
+            if failing.is_empty() {
+                "none".to_string()
+            } else {
+                failing.join(", ")
+            }
+        );
     }
 
     #[test]

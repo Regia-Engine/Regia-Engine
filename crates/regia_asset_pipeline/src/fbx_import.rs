@@ -140,6 +140,11 @@ pub struct FbxImportSettings {
     /// importer's key of the same name: the cook reads it from the converted scene's glTF settings
     /// and keys the cache on it, so it is not part of `Self::digest`. Off by default.
     pub lossless_clips: bool,
+    /// Clip names cooked lossless even when [`Self::lossless_clips`] is false (`.meta` v3,
+    /// ADR-13933). Empty by default. Read from the converted scene the same way as
+    /// [`Self::lossless_clips`].
+    #[serde(default)]
+    pub lossless_clip_names: Vec<String>,
 }
 
 impl Default for FbxImportSettings {
@@ -151,6 +156,7 @@ impl Default for FbxImportSettings {
             uv_set: None,
             limits: FbxLimits::default(),
             lossless_clips: false,
+            lossless_clip_names: Vec::new(),
         }
     }
 }

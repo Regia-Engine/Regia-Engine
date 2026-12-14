@@ -1886,6 +1886,12 @@ pub(crate) fn extra_engine_modules() -> Vec<ExtraModule> {
     for defs in forward_sets {
         out.push(composed("lab_forward.wgsl", forward, defs));
     }
+    // Sparse brick volumes (ADR-11222). Plain WGSL, the same text `VolumeRenderer` hands wgpu.
+    // The contract row is dead until this list (and so the full matrix) scans the module.
+    out.push(plain(
+        "sparse_volumes.wgsl",
+        include_str!("../shaders/sparse_volumes.wgsl").to_string(),
+    ));
     out
 }
 
@@ -2582,6 +2588,12 @@ mod tests {
         ("vis_resolve.wgsl", &["fs_vis_resolve"]),
     ];
 
+    /// Entry points added after that sweep that open with the same `shade_forward` call as a
+    /// swept one (`fs_oit`), so FXC meets the same `if` nest around the lookup: the moments OIT
+    /// passes (ADR-10993). The rule must find the old lookup in them as in `fs_oit`.
+    const FXC_OVERFLOWED_SAME_AS_SWEPT: &[(&str, &[&str])] =
+        &[("lab_forward.wgsl", &["fs_oit_moments", "fs_oit_moments_shade"])];
+
     /// The other readers of the cloud shadow lookup: the same sweep compiled every entry point
     /// of theirs (no `if` around their read holds a third value).
     const FXC_COMPILED_READERS: &[&str] = &["volumetric_fog.wgsl", "clouds.wgsl"];
@@ -2653,15 +2665,20 @@ mod tests {
                     "{label}: a finding that is not the lookup: {problem}"
                 );
             }
-            let overflowing = FXC_OVERFLOWED
-                .iter()
-                .find(|(name, _)| *name == file)
-                .map_or(&[][..], |(_, entries)| *entries);
+            let listed_for = |list: &[(&str, &'static [&'static str])]| {
+                list.iter()
+                    .find(|(name, _)| *name == file)
+                    .map_or(&[][..], |(_, entries)| *entries)
+            };
+            let (swept, same) = (
+                listed_for(FXC_OVERFLOWED),
+                listed_for(FXC_OVERFLOWED_SAME_AS_SWEPT),
+            );
             let mut want: Vec<&str> = module
                 .entry_points
                 .iter()
                 .map(|entry| entry.name.as_str())
-                .filter(|entry| overflowing.contains(entry))
+                .filter(|entry| swept.contains(entry) || same.contains(entry))
                 .collect();
             want.sort_unstable();
             let mut found: Vec<&str> = module

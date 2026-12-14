@@ -239,6 +239,59 @@ fn cover_into(out: &mut Vec<(u32, u32)>, uv: Aabb2, n: u32) {
     }
 }
 
+/// The world size of one texel of an orthographic cascade whose shadow map is `map_texels` wide,
+/// metres (the larger of its two axes; infinite for a broken matrix). The foliage drift gate
+/// (spec 141 § 8.2) is half of it.
+#[must_use]
+pub fn shadow_texel_m(light_vp: &[[f32; 4]; 4], map_texels: u32) -> f32 {
+    1.0 / (uv_per_metre(light_vp) * map_texels.max(1) as f32)
+}
+
+/// The sun pages of cascade `cascade` that a world box covers (the pages a caster with that box
+/// dirties there), in row order.
+#[must_use]
+pub fn footprint_pages(
+    aabb: Aabb3,
+    light_vp: [[f32; 4]; 4],
+    cascade: u32,
+    pages_per_axis: u32,
+) -> Vec<PageId> {
+    let (min, max) = project_aabb_to_shadow_uv(aabb, light_vp);
+    let mut pages = Vec::new();
+    cover_into(&mut pages, Aabb2 { min, max }, pages_per_axis);
+    pages.into_iter().map(|(x, y)| PageId { cascade, x, y }).collect()
+}
+
+/// The distinct sun pages the boxes of `casters` cover in the cascades of `dynamic_mask` they are
+/// drawn into, leaving out cascades redrawn whole (`full_redraw[i]`): the dynamic-class page count
+/// of a subset of the casters (spec 141 § 8.2 `foliage_pages`), counted like
+/// [`PageUpdate::dynamic_pages`].
+#[must_use]
+pub fn dynamic_footprint_pages<'a>(
+    casters: impl Iterator<Item = &'a ShadowCaster>,
+    light_vps: &[[[f32; 4]; 4]],
+    dynamic_mask: u8,
+    pages_per_axis: u32,
+    full_redraw: &[bool],
+) -> u32 {
+    let mut pages: Vec<PageId> = Vec::new();
+    for caster in casters {
+        for (cascade, vp) in light_vps.iter().enumerate().take(8) {
+            let bit = 1u8 << cascade;
+            if dynamic_mask & bit == 0 || caster.cascades & bit == 0 {
+                continue;
+            }
+            if full_redraw.get(cascade).copied().unwrap_or(false) {
+                continue;
+            }
+            pages.extend(footprint_pages(caster.aabb, *vp, cascade as u32, pages_per_axis));
+        }
+    }
+    pages.sort_unstable();
+    pages.dedup();
+    pages.len() as u32
+}
+
 #[cfg(test)]
 thread_local! {
     static PAGE_LIST_GROWS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };

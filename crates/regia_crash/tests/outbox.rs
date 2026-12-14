@@ -554,3 +554,130 @@ fn the_http_transport_carries_parts_to_a_loopback_collector() {
     assert_eq!(got[1].name, "2026-11-17_19-00-00.log;4087-6700");
     assert_eq!(concat(&got), line.repeat(100).as_bytes());
 }
+
+/// KI-CR-003: the outbox reads the sanitized-payload manifest, drops any field the manifest does
+/// not list, and crash-resends logs named by the manifest even when not start-time-named.
+#[test]
+fn ki_cr_003_outbox_reads_manifest_drops_unlisted_fields_and_resends_manifest_logs() {
+    let dir = unique_temp_dir("ki-cr-003-outbox");
+    let manifest = dir.join("sanitized-payload.manifest");
+    regia_test_utils::write_atomic(
+        &manifest,
+        br#"(
+    version: 1,
+    policy: "regia.recovery.privacy",
+    sanitized: true,
+    allowed_fields: ["ts", "code", "msg"],
+    crash_logs: ["match-custom.log"],
+)
+"#,
+    )
+    .expect("write manifest");
+    let log = dir.join("match-custom.log");
+    append(
+        &log,
+        "{\"ts\":1,\"code\":\"ok\",\"msg\":\"boot\",\"unlisted_field\":\"drop-this-json\"}\n\
+         ts=2 code=ok msg=tick unlisted_field=drop-this-kv\n",
+    );
+
+    let mut fake = Fake::default();
+    let mut outbox = Outbox::open(ledger(&dir), OutboxSettings::default());
+    let src = sources(&[&log], Some(&dir));
+    let first = outbox.flush(&reporter(), &src, &mut fake);
+    assert_eq!(first.parts_sent, 1, "{first:?}");
+    let uploaded = String::from_utf8(concat(&fake.got)).expect("utf8");
+    assert!(uploaded.contains("boot"), "{uploaded}");
+    assert!(uploaded.contains("tick"), "{uploaded}");
+    assert!(
+        !uploaded.contains("unlisted_field")
+            && !uploaded.contains("drop-this-json")
+            && !uploaded.contains("drop-this-kv"),
+        "field absent from sanitized-payload manifest was not dropped: {uploaded}"
+    );
+
+    // A crash marker must trigger a resend of the manifest-named log even though its filename is
+    // not a start-time timestamp.
+    regia_test_utils::write_atomic(&dir.join("crash-2026-11-29_10-00-00.txt"), b"panic: boom\n")
+        .expect("crash marker");
+    let mut outbox = Outbox::open(ledger(&dir), OutboxSettings::default());
+    let second = outbox.flush(&reporter(), &src, &mut fake);
+    assert_eq!(
+        second.crash_resends, 1,
+        "manifest-named log must be crash-resent: {second:?}"
+    );
+    assert_eq!(fake.got.len(), 2, "{:?}", fake.got);
+    assert!(
+        fake.got[1].name.contains("match-custom.log") && fake.got[1].name.ends_with(";crash"),
+        "{}",
+        fake.got[1].name
+    );
+    let resent = String::from_utf8(fake.got[1].body.clone()).expect("utf8");
+    assert!(
+        !resent.contains("unlisted_field"),
+        "resent log leaked unlisted field: {resent}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// KI-CR-003: the manifest allowlist fails closed on the upload body. An object embedded in a
+/// session line, a nested key under an allowlisted parent, an array of objects, free text and an
+/// unparseable object never carry an unlisted field or an asset path to the collector.
+#[test]
+fn ki_cr_003_allowlist_drops_embedded_and_nested_unlisted_payload() {
+    let dir = unique_temp_dir("ki-cr-003-nested");
+    regia_test_utils::write_atomic(
+        &dir.join("sanitized-payload.manifest"),
+        br#"(
+    version: 1,
+    policy: "regia.recovery.privacy",
+    sanitized: true,
+    allowed_fields: ["t", "code", "msg", "items"],
+    crash_logs: ["match-nested.log"],
+)
+"#,
+    )
+    .expect("write manifest");
+    let log = dir.join("match-nested.log");
+    append(
+        &log,
+        concat!(
+            "t=1 peer=0 INFO net {\"path\":\"assets/levels/secret_map.ron\"}\n",
+            "{\"msg\":{\"path\":\"assets/levels/nested_map.ron\",\"code\":\"inner\"},\"code\":\"ok\"}\n",
+            "{\"items\":[{\"path\":\"assets/levels/array_map.ron\",\"code\":\"a1\"},7],\"code\":\"arr\"}\n",
+            "t=2 WARN net loading assets/levels/freetext_map.ron failed code=e42\n",
+            "t=3 INFO net payload={\"path\":\"assets/levels/keyed_map.ron\"} code=kv\n",
+            "t=4 INFO net {\"path\": \"assets/levels/broken_map.ron\" code=broken\n",
+            "t=5 INFO net msg={\"path\":\"assets/levels/listed_parent.ron\",\"code\":\"lp\"}\n",
+        ),
+    );
+
+    let mut fake = Fake::default();
+    let mut outbox = Outbox::open(ledger(&dir), OutboxSettings::default());
+    let src = sources(&[&log], Some(&dir));
+    let report = outbox.flush(&reporter(), &src, &mut fake);
+    assert_eq!(report.parts_sent, 1, "{report:?}");
+    let uploaded = String::from_utf8(concat(&fake.got)).expect("utf8");
+    for leak in [
+        "assets/",
+        "secret_map",
+        "nested_map",
+        "array_map",
+        "freetext_map",
+        "keyed_map",
+        "broken_map",
+        "listed_parent",
+        "\"path\"",
+        "peer=",
+        "payload=",
+    ] {
+        assert!(!uploaded.contains(leak), "leaked {leak:?}: {uploaded}");
+    }
+    // Listed fields survive, nested ones included.
+    assert!(uploaded.contains("\"code\":\"inner\""), "{uploaded}");
+    assert!(uploaded.contains("\"code\":\"a1\""), "{uploaded}");
+    assert!(uploaded.contains("code=e42"), "{uploaded}");
+    assert!(uploaded.contains("code=kv"), "{uploaded}");
+    assert!(uploaded.contains("\"code\":\"lp\""), "{uploaded}");
+    assert!(uploaded.contains("t=1"), "{uploaded}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

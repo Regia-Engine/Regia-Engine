@@ -8,7 +8,9 @@ ADR-1237). Agent page: `book/agents/water.md`.
 ## 1. What exists (ADR-1399, ADR-1237)
 
 - **Bodies.** A `WaterBody` component is a level rectangle (`WaterShape::Plane`: a lake or the
-  sea) or a sloped ribbon along a centerline (`WaterShape::Ribbon`: a stream or a river, speed by
+  sea), a closed horizontal outline with optional island holes (`WaterShape::Outline`: an
+  arbitrary-shaped lake or pond, ADR-11579), or a sloped ribbon along a centerline
+  (`WaterShape::Ribbon`: a stream or a river, speed by
   Manning's equation), with a `WaterLook` (Beer–Lambert absorption, scattering, roughness,
   ripples, refraction, wet band, foam, glint), obstacles that raise standing waves and an
   optional ice shelf. At most 16 bodies per frame.
@@ -100,5 +102,7 @@ Shoaling and breaking at the shore, the shore distance bake, floating bodies and
 over every body kind are in `docs/specs/87-water-finish.md` (ADR-1828), the FFT ocean band (N19) in
 `docs/specs/water-ocean.md` (ADR-1969); the underwater view, ring frustum culling and per-ring
 snap, the sea-state table driven by the scene wind and the water draw's GPU time are in
-`docs/specs/100-water-extras.md` (ADR-2342; all off by default). Still not built: outline-shaped
-lakes, a GPU time taken inside the frame's own pass.
+`docs/specs/100-water-extras.md` (ADR-2342; all off by default). Outline-shaped lakes
+(`WaterShape::Outline`, with optional island holes) and the dedicated in-frame water GPU timestamp
+pass (`GpuTimings::water_ms`, `WaterFrameStats::frame_gpu_ms`) are implemented with ADR-11579.
+Still not built: trochoidal swell or FFT ocean waves on an outline lake (planes only).

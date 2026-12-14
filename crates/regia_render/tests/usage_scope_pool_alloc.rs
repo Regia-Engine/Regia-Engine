@@ -11,6 +11,15 @@
 //! fails and says so; the steady-frame tests then still pass on their slack, as before the fill.
 //!
 //! Its own test binary: it installs the counting global allocator.
+//!
+//! The counts need a trace, and a trace cannot run while `std`'s `Backtrace::capture` captures
+//! (`RUST_BACKTRACE` or `RUST_LIB_BACKTRACE` set and not `0`): wgpu-core's debug builds then
+//! capture a backtrace each time they take a snatch lock, `std` grows that backtrace's frame list
+//! while it holds its process-wide backtrace lock, and the tracer's own capture of that request
+//! waits on the same lock on the same thread forever (ADR-12209). In such a process the test
+//! checks that the passes meet at every size and says how to get the counts.
+
+use std::backtrace::{Backtrace, BacktraceStatus};
 
 use regia_render::RenderDevice;
 use regia_test_utils::alloc_counter::{self, AllocTrace, CountingAlloc};
@@ -60,6 +69,23 @@ fn names_wgpu_core(trace: &AllocTrace) -> bool {
     })
 }
 
+/// Whether `Backtrace::capture` captures in this process. Called before any trace starts, so its
+/// own capture is not traced.
+fn library_backtraces_capture() -> bool {
+    Backtrace::capture().status() == BacktraceStatus::Captured
+}
+
+/// Fails the test when the passes of a fill did not meet inside their replay.
+fn assert_met(met: bool, passes: usize) {
+    assert!(
+        met,
+        "the {passes} passes did not meet inside their replay: wgpu-core no longer logs \
+         `RenderPass::set_blend_constant` at trace level while it replays a pass, the build strips trace-level \
+         `log` lines, or another logger is installed. `device_pools::fill_usage_scope_pool` needs a new \
+         meeting point; until then the steady-frame tests rely on their slack again"
+    );
+}
+
 fn buffer(device: &wgpu::Device) -> wgpu::Buffer {
     device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("a tracked buffer"),
@@ -75,18 +101,27 @@ fn passes_replayed_at_the_same_moment_grow_the_usage_scope_pool_once() {
     let device = &device.device;
     // A buffer, so a scope's buffer lists have a size, as in any frame (the fill makes a texture).
     let _tracked = buffer(device);
+    if library_backtraces_capture() {
+        eprintln!(
+            "the requests are not traced: `std`'s `Backtrace::capture` captures in this process (`RUST_BACKTRACE` or \
+             `RUST_LIB_BACKTRACE` is set), and tracing wgpu-core's own captures would wait on `std`'s backtrace lock \
+             forever. Run with `RUST_LIB_BACKTRACE=0` for the counts (panics keep their backtraces). Checking that \
+             the passes meet at every size"
+        );
+        for passes in [1, 4, 4, 2] {
+            assert_met(
+                fill_usage_scope_pool_on(device, passes, alloc_counter::count_this_thread),
+                passes,
+            );
+        }
+        return;
+    }
     // The fill with its threads counted, so the trace holds what they request.
     let fill = |passes: usize| {
         let (met, trace) = alloc_counter::trace_counted(|| {
             fill_usage_scope_pool_on(device, passes, alloc_counter::count_this_thread)
         });
-        assert!(
-            met,
-            "the {passes} passes did not meet inside their replay: wgpu-core no longer logs \
-             `RenderPass::set_blend_constant` at trace level while it replays a pass, the build strips trace-level \
-             `log` lines, or another logger is installed. `device_pools::fill_usage_scope_pool` needs a new \
-             meeting point; until then the steady-frame tests rely on their slack again"
-        );
+        assert_met(met, passes);
         trace
     };
 

@@ -328,6 +328,7 @@ pub fn net_panel(ui: &mut egui::Ui, world: &mut World) {
     let mut net = world.remove_resource::<PieNet>().unwrap_or_default();
     let action = draw(ui, &mut net);
     world.insert_resource(net);
+    crate::pie_instances::settings_panel(ui, world);
     match action {
         PanelAction::None => {}
         PanelAction::StartProcesses => {
@@ -340,6 +341,7 @@ pub fn net_panel(ui: &mut egui::Ui, world: &mut World) {
         }
     }
     crate::pie_process::processes_panel(ui, world);
+    crate::pie_instances::output_panel(ui, world);
 }
 
 /// What the Net tab's buttons asked for that needs the whole world.
@@ -350,13 +352,15 @@ enum PanelAction {
 }
 
 /// [`net_panel`] plus the client worlds: a client picker, the input-focus toggle and the picked
-/// client's view, rendered on `device` ([`crate::pie_worlds::clients_panel`]).
+/// client's view, rendered on `device` ([`crate::pie_worlds::clients_panel`]), and the packet view
+/// ([`crate::pie_packets::packets_panel`]).
 pub fn net_panel_with(ui: &mut egui::Ui, world: &mut World, device: Option<&regia_render::RenderDevice>) {
     egui::ScrollArea::vertical()
         .id_salt("pie-net-scroll")
         .show(ui, |ui| {
             net_panel(ui, world);
             crate::pie_worlds::clients_panel(ui, world, device);
+            crate::pie_packets::packets_panel(ui, world);
         });
 }
 
@@ -734,10 +738,14 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
     .chain(crate::pie_client_conditioner::methods())
     // One world and one view per client (`editor.pie_net_clients`, `_focus`, `_key`; ADR-2623).
     .chain(crate::pie_worlds::methods())
+    // The play world's frames opened as bit trees (`editor.pie_net_packets`, `_packet`; ADR-13396).
+    .chain(crate::pie_packets::methods())
     // Separate processes (`editor.pie_processes`; ADR-2682).
     .chain(crate::pie_process::methods())
     // Play time scale and mute (`editor.play_controls`; ADR-7829).
     .chain(crate::pie_controls::methods())
+    // Per-instance settings, output and console broadcast (`editor.pie_instances`; ADR-13432).
+    .chain(crate::pie_instances::methods())
     .collect()
 }
 

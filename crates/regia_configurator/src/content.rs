@@ -346,6 +346,32 @@ pub struct PartKit {
     pub gem_cuts: Vec<GemCut>,
 }
 
+/// One tunable parameter declared on a [`KitPart`] (spec 42 § 5.3).
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct KitParam {
+    /// Parameter name (e.g. `height_mm`, `length_mm`).
+    pub name: String,
+    /// Neutral value where morph weight is 0 and bone scale is 1.
+    #[serde(default)]
+    pub default: f64,
+    /// Lower bound in the parameter's units.
+    #[serde(default)]
+    pub min: Option<f64>,
+    /// Upper bound in the parameter's units.
+    #[serde(default)]
+    pub max: Option<f64>,
+    /// Optional step increment.
+    #[serde(default)]
+    pub step: Option<f64>,
+    /// Realization mode: `"morph"` or `"bone_scale"`.
+    #[serde(default)]
+    pub realized_by: String,
+    /// Target name: a morph target name for `"morph"`, or an axis (`"x"`, `"y"`, `"z"`, `"xy"`,
+    /// `"xz"`, `"yz"`, `"uniform"`) for `"bone_scale"`.
+    #[serde(default)]
+    pub target: Option<String>,
+}
+
 /// One kit part (the fields the runtime reads).
 #[derive(Debug, Clone, Deserialize)]
 pub struct KitPart {
@@ -360,6 +386,9 @@ pub struct KitPart {
     /// The node in it.
     #[serde(default)]
     pub node: Option<String>,
+    /// Tunable parameters declared by the part (spec 42 § 5.3).
+    #[serde(default)]
+    pub params: Vec<KitParam>,
 }
 
 /// One gem cut of a kit (the fields the runtime reads).

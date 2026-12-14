@@ -283,10 +283,11 @@ impl SceneStats {
 /// `untimed`: the frame's GPU time no named pass covers (the gaps between the stamped passes, such
 /// as translucent and particle work between `ssr` and `taau`, and the post chain's untimed tail).
 /// The first ten keys are the ones the report always had; the named passes do not overlap
-/// (`GpuTimings::passes`), so `untimed` is the frame minus their sum, never below zero. The last
-/// three split `taau` (ADR-10792: `taau_entry`, `velocity`, `taau_resolve`); they are inside it and
-/// are not counted again.
-fn named_gpu_passes(gpu: &regia_render::GpuTimings) -> [(&'static str, f32); 19] {
+/// (`GpuTimings::passes` minus sub-intervals), so `untimed` is the frame minus their sum, never
+/// below zero. The trailing entries split `taau` (ADR-10792: `taau_entry`, `velocity`,
+/// `taau_resolve`) and `water` (ADR-11579, inside `post`); they are inside their parent interval
+/// and are not counted again.
+fn named_gpu_passes(gpu: &regia_render::GpuTimings) -> [(&'static str, f32); 20] {
     let named: [(&'static str, f32); 15] = [
         ("shadows", gpu.shadows_ms),
         ("clusters", gpu.clusters_ms),
@@ -306,11 +307,12 @@ fn named_gpu_passes(gpu: &regia_render::GpuTimings) -> [(&'static str, f32); 19]
     ];
     let covered: f32 = named.iter().map(|(_, ms)| ms).sum();
     let [entry, velocity, resolve] = gpu.temporal_stages_ms;
-    let mut all = [("untimed", (gpu.frame_ms - covered).max(0.0)); 19];
+    let mut all = [("untimed", (gpu.frame_ms - covered).max(0.0)); 20];
     all[..15].copy_from_slice(&named);
     all[16] = ("taau_entry", entry);
     all[17] = ("velocity", velocity);
     all[18] = ("taau_resolve", resolve);
+    all[19] = ("water", gpu.water_ms);
     all
 }
 
@@ -751,6 +753,7 @@ mod tests {
             fog_ms: 0.25,
             taau_ms: 0.75,
             temporal_stages_ms: [0.125, 0.25, 0.375],
+            water_ms: 0.2,
             post_ms: 0.5,
             frame_ms: 7.0,
             ..regia_render::GpuTimings::default()
@@ -774,12 +777,14 @@ mod tests {
             "taau_entry",
             "velocity",
             "taau_resolve",
+            "water",
         ] {
             assert!(names.contains(&pass), "{pass} missing");
         }
         let value = |key: &str| named.iter().find(|(name, _)| *name == key).map(|p| p.1);
         assert_eq!(value("taau"), Some(0.75));
-        // The taau split is inside taau: it does not shrink the untimed rest.
+        assert_eq!(value("water"), Some(0.2));
+        // The taau split and water pass are inside taau/post: they do not shrink the untimed rest.
         assert_eq!(value("untimed"), Some(1.0));
         assert_eq!(value("velocity"), Some(0.25));
         // Stamps that sum past the frame (a reset counter) read no untimed time, not a negative one.

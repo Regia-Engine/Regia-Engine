@@ -1,0 +1,15 @@
+(
+    format_version: 1,
+    asset: "textures/metal_painted_albedo.png",
+    origin: Generated(
+        generator: "regia_templates:texgen/metal_painted",
+        seed: 24074,
+        params_hash: "b3:480e396277ce96fe62bf5da8ca5e4c001558fbc81fcaea1bb57889d1cd5a5a63",
+    ),
+    license: "CC0-1.0",
+    attribution_required: false,
+    attribution_text: None,
+    copyright_holder: Some("Sphenisca Regia LLC"),
+    created: "2026-12-02",
+    content_hash: "b3:b1f91376bfb1b6ac29182fb9657fdd0efe3ac41ae8e443407bb2450970a338f8",
+)

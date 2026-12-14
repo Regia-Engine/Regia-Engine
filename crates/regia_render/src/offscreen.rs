@@ -33,6 +33,43 @@ pub fn clear_to_pixels_format(
     format: wgpu::TextureFormat,
     overlay: Option<&WindowOverlay>,
 ) -> Result<Vec<u8>, RenderError> {
+    clear_to_pixels_format_inner(device, color, width, height, format, overlay, None)
+}
+
+/// Like [`clear_to_pixels_format`], recording `overlay` for `window` via
+/// [`crate::OverlayDraw::draw_for_window_with_target`] so per-window draw lists render onto their
+/// own window and unscoped lists render only on the primary window (ADR-13679).
+#[allow(clippy::too_many_arguments)]
+pub fn clear_to_pixels_format_for_window(
+    device: &RenderDevice,
+    color: [f64; 4],
+    width: u32,
+    height: u32,
+    format: wgpu::TextureFormat,
+    overlay: Option<&WindowOverlay>,
+    window: crate::draw2d_windows::Draw2dWindowId,
+    is_primary: bool,
+) -> Result<Vec<u8>, RenderError> {
+    clear_to_pixels_format_inner(
+        device,
+        color,
+        width,
+        height,
+        format,
+        overlay,
+        Some((window, is_primary)),
+    )
+}
+
+fn clear_to_pixels_format_inner(
+    device: &RenderDevice,
+    color: [f64; 4],
+    width: u32,
+    height: u32,
+    format: wgpu::TextureFormat,
+    overlay: Option<&WindowOverlay>,
+    window: Option<(crate::draw2d_windows::Draw2dWindowId, bool)>,
+) -> Result<Vec<u8>, RenderError> {
     let size = wgpu::Extent3d {
         width,
         height,
@@ -64,16 +101,30 @@ pub fn clear_to_pixels_format(
         });
     encode_clear(&mut encoder, &view, color);
     if let Some(overlay) = overlay {
-        crate::overlay::record_overlay_on(
-            overlay,
-            device,
-            &mut encoder,
-            Some(&texture),
-            &view,
-            format,
-            width,
-            height,
-        );
+        match window {
+            Some((window_id, is_primary)) => crate::overlay::record_overlay_for_window(
+                overlay,
+                window_id,
+                is_primary,
+                device,
+                &mut encoder,
+                Some(&texture),
+                &view,
+                format,
+                width,
+                height,
+            ),
+            None => crate::overlay::record_overlay_on(
+                overlay,
+                device,
+                &mut encoder,
+                Some(&texture),
+                &view,
+                format,
+                width,
+                height,
+            ),
+        }
     }
     encoder.copy_texture_to_buffer(
         wgpu::TexelCopyTextureInfo {

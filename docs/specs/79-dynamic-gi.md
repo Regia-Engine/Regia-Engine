@@ -220,7 +220,7 @@ young-probe budget bounds the probes one frame traces, so the ray buffer holds a
 queue (`DdgiSettings::ray_rows`: the budget's 3 072 young probes plus the most settled probes one frame of the tier's
 cadence queues, 142 on Low and 282 on Medium) instead of a row per probe, and the queue a slot per row and two words:
 the probes queued this frame, the rows `relocate` visits, and the young count of the update before (ADR-10745; ADR-10133
-kept two queue words a probe and one more, 140 740 bytes more on each tier). That is 43 700 800 bytes on Low and
+kept two queue words a probe and one more, 140 740 bytes more on Low and 140 180 on Medium). That is 43 700 800 bytes on Low and
 43 844 720 on Medium for 60 134 400 with a row per probe (16.4 MB less on Low; ADR-7870 decision 8 estimated 43.8 MB,
 `dense_ray_scratch_fits_the_adr7870_target`); the probes hold the same light bit for bit, because the rays are read only
 on the frame that traced them. With the crease gradients (ADR-10722) every tier holds 5 529 600 bytes more: 49 230 400,
@@ -846,7 +846,7 @@ crease light 0.3 to 0.5 m along the floor's crease into the green wall's shadow.
 - **Steam Deck:** the Deck preset's tier is Low. Its default lighting option stays Balanced (ADR-133) until the
   Deck measurement shows the Low tier inside its budget; a player can pick Depth today.
 - **Android aarch64:** builds; the probes never run (`GiLook::depth_available`), the tier is carried but unused.
-- **macOS (testing only):** as Linux.
+- **macOS (a shipping platform, ADR-8821; `crates/regia_platform/src/platform/macos.rs`):** as Linux.
 
 Sources: Majercik, Guertin, Nowrouzezahrai, McGuire, "Dynamic Diffuse Global Illumination with Ray-Traced
 Irradiance Fields", JCGT 8(2) 2019 (probe grid, distance moments, Chebyshev visibility); Majercik, Marrs,
@@ -856,10 +856,10 @@ Hart, "Sphere Tracing", 1996 (brick traversal).
 
 ## 11. Out of scope (stage 2a phase 2 and later)
 
-- **Radiance cache for the screen-space pass** (`specs/27` stage 2a's third item): built, default off, § 12.
-- Turning Depth on by default on the Deck (a project decision after the Deck measurement).
+- **Radiance cache for the screen-space pass** (`specs/27` stage 2a's third item): built, default off, § 12 (ADR-2085).
+- Turning Depth on by default on the Deck (a project decision after the Deck measurement; parked until then).
 - ~~A per-tier screen lookup region~~: built, § 7 (ADR-2605).
-- ReSTIR GI on hardware ray queries (stage 2b).
+- ~~ReSTIR GI on hardware ray queries (stage 2b)~~: built (ADR-3349), off by default.
 
 ## 12. The radiance cache behind screen-space GI (ADR-2085)
 

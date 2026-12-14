@@ -81,8 +81,10 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                     sidecar (and asset id) with it, exactly as the Content Browser's Rename / \
                     Move does (ADR-7822): every string that names the old path is rewritten to \
                     the new one (listed in fixed_referencers), `asset:<guid>` references survive \
-                    unchanged (listed in id_referencers), and the move is one undo step. Refuses \
-                    when the destination exists.",
+                    unchanged (listed in id_referencers), localized variants under \
+                    assets/localized/<locale>/ follow their base (listed in moved_variants), and \
+                    the move is one undo step. Refuses when the destination, or a variant's \
+                    destination, exists.",
                 params: &[
                     ParamSchema {
                         name: "from",
@@ -97,7 +99,7 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                         description: "Project-relative destination under assets/.",
                     },
                 ],
-                result: "{ from, to, fixed_referencers, id_referencers, undoable }",
+                result: "{ from, to, fixed_referencers, id_referencers, moved_variants, undoable }",
                 mutating: true,
                 permission: Permission::Assets,
             },
@@ -725,13 +727,24 @@ fn editor_move_asset(world: &mut World, params: &Value) -> Result<Value, RpcErro
         .get_resource_or_insert_with(crate::content_actions::ContentSelection::default)
         .rename(&from_rel, &to_rel);
     crate::content_index::invalidate(world);
+    let moved_variants = moved_variants_json(&root, &to_rel);
     Ok(json!({
         "from": from_rel,
         "to": to_rel,
         "fixed_referencers": outcome.fixed_referencers,
         "id_referencers": id_referencers,
+        "moved_variants": moved_variants,
         "undoable": true,
     }))
+}
+
+/// The localized variants that sit beside `to` after a move, as `[{locale, path}]`: the move
+/// carries every variant of the source along with it, so these are the ones it moved.
+pub(crate) fn moved_variants_json(root: &std::path::Path, to: &str) -> Vec<Value> {
+    regia_asset::project_ops::localized_variants(root, to)
+        .into_iter()
+        .map(|(locale, path)| json!({ "locale": locale, "path": path }))
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -813,6 +826,7 @@ fn editor_delete_asset(world: &mut World, params: &Value) -> Result<Value, RpcEr
     }
     crate::content::delete_asset_force(&root, &rel)
         .map_err(|e| RpcError::internal(format!("cannot delete {rel}: {e}")))?;
+    crate::extension::events::asset_deleted(world, &rel);
     crate::content_index::invalidate(world);
     world
         .get_resource_or_insert_with(crate::content_actions::ContentSelection::default)
@@ -959,6 +973,7 @@ pub(crate) fn plan_import_settings(
             Some(canonical)
         }
     };
+    let settings = regia_asset_pipeline::fold_preserved_mesh_ids(&meta, settings.as_deref());
     meta.settings = settings.clone();
     let text = meta
         .to_ron_string()
@@ -1944,5 +1959,83 @@ mod tests {
             missing.is_empty(),
             "reasons missing from the Errors table: {missing:?}"
         );
+    }
+
+    /// AST-08: a move or rename of the open level's own file takes the level's save path with it.
+    /// Move, save, reopen: the level is at the new path, and nothing comes back at the old one.
+    /// Undo moves the file back and the save path follows it again; redo the same.
+    #[test]
+    fn ast08_moved_open_level_saves_at_new_path() {
+        let root = regia_test_utils::unique_temp_dir("ast08-moved-open-level");
+        std::fs::create_dir_all(root.join("assets/levels")).expect("levels");
+        let old = root.join("assets/levels/start.level.ron");
+        std::fs::write(
+            &old,
+            r#"(
+                format_version: 1,
+                entities: [
+                    (guid: "8b6f2a11-0000-4000-8000-0000000000a8", name: "Keep",
+                     components: { "regia_scene::transform::Transform": () }),
+                ],
+            )"#,
+        )
+        .expect("write level");
+        let mut app = regia_app::App::new();
+        app.add_plugins(regia_scene::ScenePlugin);
+        let world = app.world_mut();
+        world.insert_resource(EditorProject {
+            root: Some(root.clone()),
+        });
+        let open = crate::level_io::open_level_file(world, &old).expect("open");
+        world.insert_resource(open);
+
+        call(
+            world,
+            "editor.move_asset",
+            json!({ "from": "assets/levels/start.level.ron", "to": "assets/maps/renamed.level.ron" }),
+        )
+        .expect("move the open level");
+        let new = root.join("assets/maps/renamed.level.ron");
+        assert!(new.is_file() && !old.exists(), "the move itself moved the file");
+        let open = world.resource::<crate::level_io::OpenLevel>().clone();
+        assert_eq!(
+            open.path.as_deref(),
+            Some(new.as_path()),
+            "the open level's save path follows the move"
+        );
+
+        // Save where the editor saves: the open level's path.
+        let path = open.path.clone().expect("a saved level");
+        crate::level_io::save_level_file(world, &open, &path).expect("save");
+        assert!(!old.exists(), "a save after the move left a file at the old path");
+        assert!(new.is_file(), "the save wrote the new path");
+
+        // Reopen from the new path in a fresh world: the level's entity is there.
+        let mut fresh = regia_app::App::new();
+        fresh.add_plugins(regia_scene::ScenePlugin);
+        crate::level_io::open_level_file(fresh.world_mut(), &new).expect("reopen");
+        let names: Vec<String> = fresh
+            .world_mut()
+            .query::<&regia_scene::prelude::Name>()
+            .iter(fresh.world())
+            .map(|n| n.as_str().to_string())
+            .collect();
+        assert!(names.contains(&"Keep".to_string()), "{names:?}");
+
+        // Undo moves the file back and the save path with it; redo moves both forward again.
+        assert!(crate::command::undo_world(world), "the move is one undo step");
+        assert!(old.is_file() && !new.exists(), "undo moved the file back");
+        assert_eq!(
+            world.resource::<crate::level_io::OpenLevel>().path.as_deref(),
+            Some(old.as_path()),
+            "undo: the save path follows the file back"
+        );
+        assert!(crate::command::redo_world(world), "redo");
+        assert_eq!(
+            world.resource::<crate::level_io::OpenLevel>().path.as_deref(),
+            Some(new.as_path()),
+            "redo: the save path follows the file forward"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

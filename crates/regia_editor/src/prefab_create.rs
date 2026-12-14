@@ -29,6 +29,14 @@
 //! afterwards; the undo points it at the restored member and the redo at the new instance again
 //! (`refs`). A reference to an entity outside the selection is kept. Scene files store `Entity`
 //! fields as raw ids, so the written prefab file's references hold only for this session.
+//!
+//! **Guid bindings** (ADR-10466, ADR-13419): a sequence binding that names a member by guid
+//! (`Binding::Guid`) names the guid of the member's entity in the instance afterwards (the
+//! instance-derived guid, which the saved instance spawns again on reload), in the open binding
+//! tables and in the project's other level, layer and render job files
+//! (`seq_tracks::rewrite_binding_guid_moves`); the open levels' own files are written
+//! by the level save. The rewrite is part of the same undo step. A file that would change and
+//! cannot be written refuses the whole Create prefab with `prefab_create_refs_io`.
 
 use std::path::{Path, PathBuf};
 
@@ -79,6 +87,11 @@ pub enum CreatePrefabError {
     /// The selection did not snapshot, bake or instantiate as a prefab.
     #[error("{0}")]
     Scene(String),
+    /// A project file that binds a member by guid could not be rewritten to the member's guid
+    /// in the instance (read-only, unreadable, or a failed write). Nothing was changed: the
+    /// written prefab file stays, the selection is back.
+    #[error("{0}")]
+    RefsIo(String),
 }
 
 impl CreatePrefabError {
@@ -94,6 +107,7 @@ impl CreatePrefabError {
             Self::Exists(_) => "prefab_create_exists",
             Self::Io(_) => "prefab_create_io",
             Self::Scene(_) => "prefab_create_scene",
+            Self::RefsIo(_) => "prefab_create_refs_io",
         }
     }
 }
@@ -305,6 +319,56 @@ fn write_new(path: &Path, text: &str) -> Result<(), CreatePrefabError> {
     crate::level_io::write_atomic(path, text.as_bytes()).map_err(CreatePrefabError::Io)
 }
 
+/// The stem of `path`, a `.prefab.ron` file that does not exist yet (nor its `.meta`).
+///
+/// # Errors
+/// [`CreatePrefabError::BadPath`] (see [`prefab_stem`]) or [`CreatePrefabError::Exists`].
+pub(crate) fn new_prefab_stem(path: &Path) -> Result<String, CreatePrefabError> {
+    let stem = prefab_stem(path)?;
+    if path.exists() || regia_asset::meta_path_for(path).exists() {
+        return Err(CreatePrefabError::Exists(path.display().to_string()));
+    }
+    Ok(stem)
+}
+
+/// The prefab writer: checks that `file` validates and bakes, writes it to `path` (a new file,
+/// see [`new_prefab_stem`]) with its `.meta`, notes the write so the asset watcher's reload does
+/// not respawn instances, and puts the baked template in the [`PrefabLibrary`]. Answers the
+/// prefab's asset id.
+///
+/// # Errors
+/// [`CreatePrefabError::Scene`] when the file does not validate, serialize or bake (nothing is
+/// written), [`CreatePrefabError::Io`] when the write fails.
+pub(crate) fn write_prefab_file(
+    world: &mut World,
+    file: &SceneFile,
+    path: &Path,
+) -> Result<Guid, CreatePrefabError> {
+    file.validate()
+        .map_err(|e| CreatePrefabError::Scene(format!("the selection is not a prefab: {e}")))?;
+    let text = file
+        .to_ron_string()
+        .map_err(|e| CreatePrefabError::Scene(format!("serialize: {e}")))?;
+    let registry = world.resource::<AppTypeRegistry>().clone();
+    // A placeholder id checks the bake; the real one comes from the `.meta` written below.
+    PrefabTemplate::from_scene_file(Guid::from_u128(1), file, &registry.read())
+        .map_err(|e| CreatePrefabError::Scene(format!("bake: {e}")))?;
+
+    write_new(path, &text)?;
+    let asset = crate::content::prefab_asset_id(path)
+        .map_err(CreatePrefabError::Io)?
+        .0;
+    world
+        .get_resource_or_insert_with(crate::prefab_link::PrefabWriteEcho::default)
+        .note(path, &text);
+    let template = PrefabTemplate::from_scene_file(asset, file, &registry.read())
+        .map_err(|e| CreatePrefabError::Scene(format!("bake: {e}")))?;
+    world
+        .get_resource_or_insert_with::<PrefabLibrary>(PrefabLibrary::default)
+        .insert(template);
+    Ok(asset)
+}
+
 /// Creates a prefab from `entities` at `path` (an absolute file path; the caller confines it to
 /// the project) and replaces them by a linked instance: see the module docs. The instance becomes
 /// the selection. One undo step.
@@ -330,10 +394,7 @@ pub fn create_prefab(
             "stop play-in-editor first: the selection lives in the edit world".to_string(),
         ));
     }
-    let stem = prefab_stem(path)?;
-    if path.exists() || regia_asset::meta_path_for(path).exists() {
-        return Err(CreatePrefabError::Exists(path.display().to_string()));
-    }
+    let stem = new_prefab_stem(path)?;
     hierarchy_ops::validate_entities(world, entities)?;
     hierarchy_ops::refuse_parent_cycles(world, entities)?;
     let top = hierarchy_ops::top_level(world, entities);
@@ -351,30 +412,7 @@ pub fn create_prefab(
 
     // Plan and bake before anything is written: a selection that does not bake writes nothing.
     let plan = plan(world, &top, &stem)?;
-    plan.file
-        .validate()
-        .map_err(|e| CreatePrefabError::Scene(format!("the selection is not a prefab: {e}")))?;
-    let text = plan
-        .file
-        .to_ron_string()
-        .map_err(|e| CreatePrefabError::Scene(format!("serialize: {e}")))?;
-    let registry = world.resource::<AppTypeRegistry>().clone();
-    // A placeholder id checks the bake; the real one comes from the `.meta` written below.
-    PrefabTemplate::from_scene_file(Guid::from_u128(1), &plan.file, &registry.read())
-        .map_err(|e| CreatePrefabError::Scene(format!("bake: {e}")))?;
-
-    write_new(path, &text)?;
-    let asset = crate::content::prefab_asset_id(path)
-        .map_err(CreatePrefabError::Io)?
-        .0;
-    world
-        .get_resource_or_insert_with(crate::prefab_link::PrefabWriteEcho::default)
-        .note(path, &text);
-    let template = PrefabTemplate::from_scene_file(asset, &plan.file, &registry.read())
-        .map_err(|e| CreatePrefabError::Scene(format!("bake: {e}")))?;
-    world
-        .get_resource_or_insert_with::<PrefabLibrary>(PrefabLibrary::default)
-        .insert(template);
+    let asset = write_prefab_file(world, &plan.file, path)?;
 
     // The instance joins the first member's level (else the active one, P-097) and keeps
     // `Persistent`.
@@ -425,18 +463,30 @@ pub fn create_prefab(
     spawned.apply(world);
     let retargeted = ids.retarget_to_instance(world, instance, &members);
     let instance_guid = world.get::<EntityGuid>(instance).map(|g| g.0);
-    let undo_depth = crate::undo_agent::push_discrete(
-        world,
-        Box::new(CreatePrefabStep {
-            batch: CommandBatch {
-                label: format!("Create prefab {stem}"),
-                commands: vec![Box::new(despawn), Box::new(spawned)],
-            },
-            instance: instance_guid,
-            members,
-            ids,
-        }),
-    );
+    let mut step = CreatePrefabStep {
+        batch: CommandBatch {
+            label: format!("Create prefab {stem}"),
+            commands: vec![Box::new(despawn), Box::new(spawned)],
+        },
+        instance: instance_guid,
+        members,
+        ids,
+    };
+    // Guid bindings to a member follow it to its internal entity's guid, in the same undo step.
+    let moves = refs::member_guid_moves(world, instance, &step.members);
+    let project = world
+        .get_resource::<crate::agent_ext::EditorProject>()
+        .and_then(|project| project.root.clone());
+    let skip = open_level_files(world);
+    match crate::seq_tracks::rewrite_binding_guid_moves(world, &moves, project.as_deref(), &skip) {
+        Ok((_, Some(rewrite))) => step.batch.commands.push(rewrite),
+        Ok((_, None)) => {}
+        Err(err) => {
+            step.revert(world);
+            return Err(CreatePrefabError::RefsIo(err.message));
+        }
+    }
+    let undo_depth = crate::undo_agent::push_discrete(world, Box::new(step));
     let mut selection = world
         .get_resource_or_insert_with::<crate::selection::Selection>(crate::selection::Selection::default)
         .clone();
@@ -454,8 +504,23 @@ pub fn create_prefab(
     })
 }
 
-/// The undo entry of a Create prefab: the members' despawn and the instance's spawn, with the
-/// references to members moved to the entities that stand for them after each step.
+/// The files of the open levels (the host and the levels opened beside it): a binding rewrite
+/// leaves them to the level save, which writes them from the rewritten tables.
+fn open_level_files(world: &World) -> Vec<PathBuf> {
+    let mut files: Vec<PathBuf> = world
+        .get_resource::<crate::level_io::OpenLevel>()
+        .and_then(|open| open.path.clone())
+        .into_iter()
+        .collect();
+    if let Some(levels) = world.get_resource::<crate::level_io::OpenLevels>() {
+        files.extend(levels.extra.iter().map(|(_, path)| path.clone()));
+    }
+    files
+}
+
+/// The undo entry of a Create prefab: the members' despawn, the instance's spawn and the guid
+/// binding rewrite, with the references to members moved to the entities that stand for them
+/// after each step.
 struct CreatePrefabStep {
     batch: CommandBatch,
     /// The instance's guid.
@@ -519,6 +584,13 @@ pub fn default_prefab_path(world: &World, entities: &[Entity]) -> String {
         .first()
         .map(|e| crate::outliner::display_name(world, *e))
         .unwrap_or_default();
+    format!("assets/prefabs/{}{PREFAB_SUFFIX}", prefab_slug(&name))
+}
+
+/// A prefab file stem made from `name`: lowercase letters and digits, `_` for anything else,
+/// `new_prefab` when nothing is left.
+#[must_use]
+pub(crate) fn prefab_slug(name: &str) -> String {
     let mut slug: String = name
         .chars()
         .map(|c| {
@@ -533,12 +605,13 @@ pub fn default_prefab_path(world: &World, entities: &[Entity]) -> String {
     if slug.is_empty() {
         slug = "new_prefab".to_string();
     }
-    format!("assets/prefabs/{slug}{PREFAB_SUFFIX}")
+    slug
 }
 
 /// The protocol error for a refusal: `invalid_params` (`F0002`) with the reason in
 /// `data.reason`, a hierarchy refusal through [`crate::hierarchy_agent::hierarchy_rpc_error`]
-/// (its code in `data.hierarchy_error` and `data.reason`), IO and scene failures as internal.
+/// (its code in `data.hierarchy_error` and `data.reason`), IO and scene failures as internal; a
+/// binding file that cannot be rewritten (`prefab_create_refs_io`) is `invalid_params`.
 #[must_use]
 pub fn create_prefab_rpc_error(err: &CreatePrefabError) -> RpcError {
     let mut error = match err {
@@ -566,6 +639,12 @@ pub fn create_prefab_rpc_error(err: &CreatePrefabError) -> RpcError {
             "F0002",
             err.to_string(),
             "pass a new project path under assets/ ending in .prefab.ron",
+        ),
+        CreatePrefabError::RefsIo(_) => RpcError::new(
+            INVALID_PARAMS,
+            "F0002",
+            err.to_string(),
+            "make the file the message names writable, then create the prefab again",
         ),
     };
     let data = error.data.get_or_insert_with(|| json!({}));

@@ -259,3 +259,43 @@ fn copy_allows_past_the_paint_cap_and_rejects_past_the_stamp_cap() {
     let err = Stamp::copy(&huge, 0, (0, 0), (1024, 1023)).expect_err("over the stamp cap");
     assert_eq!(err.code(), "tile_bad_stamp");
 }
+
+#[test]
+fn a_single_tile_turns_through_its_four_quarter_turns_and_mirrors() {
+    use crate::tilemap::{TileFlags, TileOrientation};
+    let orientation = |raw: u32| split_gid(raw).1.orientation();
+    let mut raw = 7;
+    for turns in 1..=4u8 {
+        raw = StampOp::RotateCw.apply_to_gid(raw);
+        assert_eq!(raw & GID_BITS, 7, "the gid is kept");
+        assert_eq!(
+            orientation(raw),
+            TileOrientation {
+                quarter_turns: turns % 4,
+                mirrored: false
+            }
+        );
+    }
+    assert_eq!(raw, 7, "four quarter turns are the identity");
+    assert_eq!(
+        StampOp::RotateCcw.apply_to_gid(StampOp::RotateCw.apply_to_gid(9)),
+        9
+    );
+    let mirrored = StampOp::FlipX.apply_to_gid(7);
+    assert_eq!(mirrored, 7 | FLIP_X_BIT);
+    assert!(orientation(mirrored).mirrored);
+    // Every one of the eight orientations is reached and round-trips through its flip bits.
+    for quarter_turns in 0..4u8 {
+        for mirrored in [false, true] {
+            let o = TileOrientation {
+                quarter_turns,
+                mirrored,
+            };
+            let raw = 7 | TileFlags::from_orientation(o).bits();
+            assert_eq!(orientation(raw), o);
+        }
+    }
+    assert_eq!(StampOp::Rotate180.apply_to_gid(0), 0, "no tile stays no tile");
+}
+
+const GID_BITS: u32 = !(FLIP_X_BIT | FLIP_Y_BIT | FLIP_DIAGONAL_BIT);

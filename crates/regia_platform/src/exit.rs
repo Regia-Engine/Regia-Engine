@@ -37,9 +37,10 @@
 //! Suspending (Android's home button, [`crate::RunnerSettings::simulate_suspend_every`]) is not
 //! an exit: it still only drops the surfaces and keeps the device.
 
+use regia_core::clock::Instant;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use regia_app::prelude::*;
 use regia_ecs::ecs::component::ComponentId;
@@ -322,6 +323,11 @@ pub fn leave_fullscreen<'a>(windows: impl IntoIterator<Item = &'a dyn Fullscreen
 /// closing the primary window takes the same path; this call adds a log line and is the one
 /// entry point to document for hosts.
 pub fn request_clean_exit(world: &mut World) {
+    let settings = world
+        .get_resource::<CleanExitSettings>()
+        .cloned()
+        .unwrap_or_default();
+    crate::lifeline::begin_exit(world, settings.watchdog, settings.watchdog_exit_code);
     tracing::info!(target: "regia_platform", "regia exit: clean exit requested");
     world.write_message(AppExit::Success);
 }
@@ -441,6 +447,7 @@ fn run_clean_exit_with(app: &mut App, transitions: &[LifecycleEvent], stuck: Stu
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clear();
     tracing::info!(target: "regia_platform", "regia exit: clean exit started");
+    crate::lifeline::begin_exit(app.world(), settings.watchdog, settings.watchdog_exit_code);
     if let Some(deadline) = settings.watchdog {
         // The handle is dropped, never disarmed: the watchdog also covers the exit handlers.
         let _ = arm_exit_watchdog(deadline, settings.watchdog_exit_code);
@@ -705,7 +712,10 @@ impl DropWatch {
         let started = Instant::now();
         let thread = std::thread::Builder::new()
             .name("regia-exit-drop-watch".into())
-            .spawn(move || watch_drops(&theirs, started, warn_after, deadline, code, stuck));
+            .spawn(move || {
+                crate::stack_sampling::protect_current_thread();
+                watch_drops(&theirs, started, warn_after, deadline, code, stuck)
+            });
         let thread = match thread {
             Ok(thread) => Some(thread),
             Err(err) => {
@@ -883,6 +893,7 @@ pub fn arm_exit_watchdog(deadline: Duration, code: i32) -> ExitWatchdog {
     let spawned = std::thread::Builder::new()
         .name("regia-exit-wd".into())
         .spawn(move || {
+            crate::stack_sampling::protect_current_thread();
             let fire = watchdog_should_fire(&flag, deadline, || {
                 // The diagnostic goes out on its own thread: a blocked stderr must not stop the exit.
                 let _ = std::thread::Builder::new()

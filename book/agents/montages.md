@@ -424,3 +424,12 @@ zeros and `last_applied: null`. Log codes: `montage_command_dropped` (debug: a d
 `montage_command_no_player` (a command for a rig with no player yet), `montage_command_bad_bytes` (damaged bytes),
 `montage_command_too_large` (over 4096 bytes, not sent), `montage_command_not_sent` (the net layer refused the
 send), `montage_command_unknown_montage` (the client's library lacks the montage).
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+anim.root_motion_route {"entity": 4294967310, "route": "only_montages"}
+```

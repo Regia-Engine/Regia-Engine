@@ -3,8 +3,8 @@
 //! inspect graphs, author clips and skeletons, drive the preview, read PIE debugging and
 //! capture the panels (`book/agents/animation-editor.md`).
 //!
-//! Every mutating method goes through [`super::edit`], so it lands on the editor's undo stack
-//! exactly like a panel edit (`editor.undo` reverts it). Node data travels as the serde JSON
+//! Document edits go through [`super::edit`], so they land on the editor's undo stack
+//! exactly like panel edits (`editor.undo` reverts them). Node data travels as the serde JSON
 //! of the node kind's fields (`{"clip": "Run", "looping": true}`), merged shallowly into the
 //! node's current data.
 
@@ -23,9 +23,11 @@ use regia_animation::skeleton::{LocalBind, SkeletonSocket};
 use regia_animation::state_machine::TransitionDef;
 use regia_ecs::prelude::*;
 
+use super::canvas_layout::CanvasWire;
 use super::model::{NodeId, NodeKind, Scope};
 use super::timeline::{MarkerKind, Selection, Timeline, TimelineEvent, TimelineMarker, TimelineTrack};
 use super::{AnimEditor, PreviewRig, edit};
+use crate::graph_kit::layout::{CommentFrame, LayoutError};
 
 type Handler = fn(&mut World, &Value) -> Result<Value, RpcError>;
 
@@ -74,6 +76,38 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
     vec![
         (
             m(
+                "editor.anim_preview_mesh",
+                "anim_preview_mesh",
+                "Inspect or change the session's skinned preview mesh and the viewport's bones overlay.",
+                &const {
+                    [
+                        p(
+                            "view",
+                            "string",
+                            true,
+                            "graph | clip | blend_space | montage | retarget_source | retarget_target.",
+                        ),
+                        p(
+                            "path",
+                            "string",
+                            false,
+                            "Compatible .glb/.gltf asset. An empty string restores the rig mesh.",
+                        ),
+                        p(
+                            "bones",
+                            "boolean",
+                            false,
+                            "Show joints and bones over the surface.",
+                        ),
+                    ]
+                },
+                "{ mesh, bones, loading, error }",
+                true,
+            ),
+            super::preview_mesh::agent as Handler,
+        ),
+        (
+            m(
                 "editor.anim_open",
                 "anim_open",
                 "Open a .animgraph.ron in the anim graph editor, or start a new graph (create: true).",
@@ -115,6 +149,53 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                 false,
             ),
             anim_graph as Handler,
+        ),
+        (
+            m(
+                "editor.anim_canvas_layout",
+                "anim_canvas_layout",
+                "Inspect or change animation canvas comment frames and reroute points for the open session.",
+                &const {
+                    [
+                        p(
+                            "op",
+                            "string",
+                            true,
+                            "get | add_frame | set_frame | remove_frame | set_reroute.",
+                        ),
+                        p(
+                            "scope",
+                            "object",
+                            false,
+                            "Omit for root, or pass { machine, state } for a pose graph.",
+                        ),
+                        p(
+                            "frame",
+                            "integer",
+                            false,
+                            "Frame ID for set_frame or remove_frame.",
+                        ),
+                        p("title", "string", false, "Comment frame title."),
+                        p("min", "array", false, "Comment frame minimum corner [x, y]."),
+                        p("max", "array", false, "Comment frame maximum corner [x, y]."),
+                        p(
+                            "wire",
+                            "object",
+                            false,
+                            "Live connection { child, parent?, input? }.",
+                        ),
+                        p(
+                            "points",
+                            "array",
+                            false,
+                            "Ordered reroute points [[x, y], ...]. Empty clears the wire's points.",
+                        ),
+                    ]
+                },
+                "{ scope, frames: [{ id, title, min, max }], reroutes: [{ wire, points }], frame?, applied? }",
+                true,
+            ),
+            anim_canvas_layout as Handler,
         ),
         (
             m(
@@ -188,7 +269,7 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
             m(
                 "editor.curve_view",
                 "curve_view",
-                "The multi-curve views: list the curves of the clip panel (the open clip's curves and property tracks) or of the sequence curve panel (every float and vec3 component), and show, hide, lock or unlock one. View state, not undoable. Error: unknown_curve.",
+                "The multi-curve views: list the curves of the clip panel (the open clip's curves and property tracks) or of the sequence curve panel (every float and vec3 component), show, hide, lock or unlock one, and set the layout (overlay, stacked, normalized) and the ghost of the curve before edits. View state, not undoable. Errors: unknown_curve, curve_view_bad_layout.",
                 &const {
                     [
                         p("panel", "string", true, "anim_clip | seq_curve."),
@@ -200,12 +281,87 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                         ),
                         p("visible", "boolean", false, "Show (true) or hide (false) it."),
                         p("locked", "boolean", false, "Lock (true) or unlock (false) it."),
+                        p("layout", "string", false, "overlay | stacked | normalized."),
+                        p(
+                            "ghost",
+                            "boolean",
+                            false,
+                            "Show (true) or hide (false) the ghost of the curve before edits.",
+                        ),
                     ]
                 },
-                "{ panel, curves: [{ key, label, palette_index, visible, locked, edited }] }",
+                "{ panel, curves: [{ key, label, palette_index, visible, locked, edited }], layout, ghost }",
                 true,
             ),
             curve_view as Handler,
+        ),
+        (
+            m(
+                "editor.curve_cleanup",
+                "curve_cleanup",
+                "Clean up keys first..=last (every key when both are omitted) of one curve of a multi-curve view: bake to a rate, reduce within a tolerance, smooth, fix rotation flips, remove redundant keys, or retime (scale the keys into new start/end times and optionally new values). One undo entry; none when the curve does not change. Errors: unknown_curve, curve_cleanup_locked, curve_cleanup_bad_param, curve_cleanup_bad_span, curve_cleanup_too_many_keys, curve_cleanup_overlap, seq_curve_no_player.",
+                &const {
+                    [
+                        p("panel", "string", true, "anim_clip | seq_curve."),
+                        p(
+                            "curve",
+                            "string",
+                            true,
+                            "The curve's key from editor.curve_view (curve:<name>, property:<path>, track:<index>:<component>).",
+                        ),
+                        p(
+                            "tool",
+                            "string",
+                            true,
+                            "bake | reduce | smooth | fix_flips | remove_redundant | retime.",
+                        ),
+                        p(
+                            "first",
+                            "integer",
+                            false,
+                            "First key index of the span (with last).",
+                        ),
+                        p(
+                            "last",
+                            "integer",
+                            false,
+                            "Last key index of the span (with first).",
+                        ),
+                        p("rate", "number", false, "bake: keys per second (default 30)."),
+                        p(
+                            "tolerance",
+                            "number",
+                            false,
+                            "reduce: largest allowed change in value units (default 0.01).",
+                        ),
+                        p(
+                            "period",
+                            "number",
+                            false,
+                            "fix_flips: the value period (default 360).",
+                        ),
+                        p("start", "number", false, "retime: the new time of key first."),
+                        p("end", "number", false, "retime: the new time of key last."),
+                        p(
+                            "from_low",
+                            "number",
+                            false,
+                            "retime: the source value range low (with from_high, low, high).",
+                        ),
+                        p(
+                            "from_high",
+                            "number",
+                            false,
+                            "retime: the source value range high.",
+                        ),
+                        p("low", "number", false, "retime: the value from_low maps to."),
+                        p("high", "number", false, "retime: the value from_high maps to."),
+                    ]
+                },
+                "{ panel, curve, tool, before, after, first, last, changed }",
+                true,
+            ),
+            curve_cleanup as Handler,
         ),
         (
             m(
@@ -415,7 +571,7 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
             m(
                 "editor.anim_clip",
                 "anim_clip",
-                "Author a clip of the preview rig: op add_notify | set_notify | remove_notify | root_motion | set_curve | remove_curve; set the clip preview: op preview (speed, loop, range, onion, root_floor, time; view state, not undoable); list the rig's clips: op list (filter, sort).",
+                "Author a clip of the preview rig: op add_notify | set_notify | remove_notify | root_motion | set_curve | remove_curve | resize (move the clip end to `end`: a crop, or with `stretch` a time scale; the clip-end drag); set the clip preview: op preview (speed, loop, range, onion, root_floor, time; view state, not undoable); list the rig's clips: op list (filter, sort).",
                 &const {
                     [
                         p("clip", "string", false, "Clip name (every op but list)."),
@@ -446,6 +602,18 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                             "array",
                             false,
                             "set_curve: [[time, value, \"linear\"|\"constant\"|\"cubic\", slope?], …].",
+                        ),
+                        p(
+                            "end",
+                            "number",
+                            false,
+                            "resize: the edited clip's new end, seconds (at least 1/60).",
+                        ),
+                        p(
+                            "stretch",
+                            "boolean",
+                            false,
+                            "resize: time-scale the cropped clip to `end` instead of cropping (the Alt-drag).",
                         ),
                         p("speed", "number", false, "preview: playback speed, 0.1..=4."),
                         p("loop", "string", false, "preview: once | loop | ping_pong."),
@@ -487,7 +655,7 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                         ),
                     ]
                 },
-                "{ clip, notifies, curves, property_tracks, root_motion } | preview: { clip, time, playing, speed, loop, range, onion, onion_times, root_floor, root } | list: { clips: [{ name, duration }] }",
+                "{ clip, notifies, curves, property_tracks, root_motion, duration, trim_end, time_scale } | preview: { clip, time, playing, speed, loop, range, onion, onion_times, onion_ghosts: [{ offset, time, side, alpha }], root_floor, root } | list: { clips: [{ name, duration }] }",
                 true,
             ),
             anim_clip as Handler,
@@ -658,7 +826,7 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
             m(
                 "editor.capture_panel",
                 "capture_panel",
-                "Render an editor panel offscreen: anim_graph, anim_clip, anim_skeleton, undo_history, safe_mode, match_rules, world_settings, logic_graph (the open logic graph), procgen_graph (the open procedural graph), problems, audio_mixer or rig_graph (the open Rig Graph).",
+                "Render an editor panel offscreen: anim_graph, anim_clip, anim_skeleton, anim_montage, anim_retarget, undo_history, safe_mode, match_rules, world_settings, logic_graph (the open logic graph), procgen_graph (the open procedural graph), problems, audio_mixer or rig_graph (the open Rig Graph).",
                 &const {
                     [
                         p("panel", "string", true, "Panel name."),
@@ -774,6 +942,127 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                 false,
             ),
             anim_locomotion_preview as Handler,
+        ),
+        (
+            m(
+                "editor.anim_blend_space",
+                "anim_blend_space",
+                "Blend space authoring aids on a 1D or 2D blend space node: op check (each sample's validity and the reason it cannot blend), auto_place (place a sample by its clip's measured root-motion speed and direction; one undo step), drop_clip (add a sample for a cooked clip file, as a Content Browser drop does; one undo step), smooth (step the eased preview point toward a target; view state). Errors: unknown_node, not_a_blend_space, sample_out_of_range, no_clip, unknown_clip, bad_axes, drop_asset_filter, clip_unreadable, clip_skeleton_mismatch, non_finite, path_outside_project.",
+                &const {
+                    [
+                        p("node", "number", true, "The blend space node id."),
+                        p("op", "string", true, "check | auto_place | drop_clip | smooth."),
+                        p(
+                            "sample",
+                            "number",
+                            false,
+                            "auto_place: the sample to move (omit to add a new sample).",
+                        ),
+                        p(
+                            "clip",
+                            "string",
+                            false,
+                            "auto_place: the clip to measure (default: the sample's clip; required for a new sample).",
+                        ),
+                        p(
+                            "axes",
+                            "string",
+                            false,
+                            "auto_place on a 2D space: velocity (X sideways, Y forward m/s) | direction_speed (X heading degrees, Y speed); default by the X parameter's name.",
+                        ),
+                        p(
+                            "path",
+                            "string",
+                            false,
+                            "drop_clip: the project-relative .cooked clip file.",
+                        ),
+                        p(
+                            "point",
+                            "array",
+                            false,
+                            "drop_clip: [x, y] where the sample goes (1D: [x, 0]).",
+                        ),
+                        p(
+                            "target",
+                            "array",
+                            false,
+                            "smooth: [x, y] the point eases toward (default: the current parameters).",
+                        ),
+                        p(
+                            "dt",
+                            "number",
+                            false,
+                            "smooth: seconds per step, 0..=0.1 (default 1/60).",
+                        ),
+                        p(
+                            "steps",
+                            "number",
+                            false,
+                            "smooth: steps to run, 0..=600 (default 1).",
+                        ),
+                        p(
+                            "half_life",
+                            "number",
+                            false,
+                            "smooth: seconds to cover half the remaining distance, 0..=2 (0 = none).",
+                        ),
+                    ]
+                },
+                "check: { node, one_d, samples: [{ index, clip, point, valid, code, reason }], invalid }; auto_place: { index, clip, point, axes, measured: { velocity, speed, direction, root_motion } }; drop_clip: { index, clip, point, loaded }; smooth: { point, target, half_life, settled }",
+                true,
+            ),
+            anim_blend_space as Handler,
+        ),
+        (
+            m(
+                "editor.anim_new_clip",
+                "anim_new_clip",
+                "Write a new cooked clip from the preview's current pose or from a stretch of the recorder's frames, add it to the preview rig and open it in the Clip panel. Writing a file is not an undo step. Errors: bad_clip_name, clip_exists, no_pose, nothing_recorded, frame_out_of_range, skeleton_mismatch, no_project, bad_path, file_exists, clip_write_failed, path_outside_project.",
+                &const {
+                    [
+                        p("from", "string", true, "pose | recording."),
+                        p(
+                            "name",
+                            "string",
+                            true,
+                            "The clip's name (1 to 64 bytes, no control characters, no surrounding spaces).",
+                        ),
+                        p(
+                            "path",
+                            "string",
+                            false,
+                            "Project-relative .cooked file (default assets/clips/<name>.cooked).",
+                        ),
+                        p(
+                            "first",
+                            "number",
+                            false,
+                            "recording: the first frame (0 = oldest kept; default 0).",
+                        ),
+                        p(
+                            "last",
+                            "number",
+                            false,
+                            "recording: the last frame, inclusive (default the newest).",
+                        ),
+                        p(
+                            "fps",
+                            "number",
+                            false,
+                            "recording: play frames per second, 1..=1000 (default 60).",
+                        ),
+                        p(
+                            "overwrite",
+                            "boolean",
+                            false,
+                            "Replace an existing file and a rig clip of the same name.",
+                        ),
+                    ]
+                },
+                "{ clip, path, frames, duration, joints, opened }",
+                true,
+            ),
+            anim_new_clip as Handler,
         ),
     ]
 }
@@ -953,6 +1242,149 @@ fn anim_open(world: &mut World, params: &Value) -> Result<Value, RpcError> {
 fn anim_graph(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     let with_ron = params.get("ron").and_then(Value::as_bool).unwrap_or(false);
     Ok(graph_json(&editor(world), with_ron))
+}
+
+/// Publishes the animation layout's nested parameter shapes.
+pub(crate) fn register_canvas_layout_shapes(extension: &mut regia_agent::extension::AgentExtension) {
+    const METHOD: &str = "editor.anim_canvas_layout";
+    let point = json!({ "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 });
+    let id = json!({ "type": "integer", "minimum": 0, "maximum": u32::MAX });
+    extension.register_param_shape(
+        METHOD,
+        "op",
+        json!({ "type": "string", "enum": ["get", "add_frame", "set_frame", "remove_frame", "set_reroute"] }),
+    );
+    extension.register_param_shape(
+        METHOD,
+        "scope",
+        json!({
+            "type": "object", "additionalProperties": false, "required": ["machine", "state"],
+            "properties": { "machine": id, "state": { "type": "string" } },
+        }),
+    );
+    extension.register_param_shape(
+        METHOD,
+        "wire",
+        json!({
+            "type": "object", "additionalProperties": false, "required": ["child"],
+            "properties": {
+                "child": id, "parent": id, "input": { "type": "string" },
+            },
+            "dependentRequired": { "parent": ["input"], "input": ["parent"] },
+        }),
+    );
+    extension.register_param_shape(METHOD, "frame", id);
+    extension.register_param_shape(METHOD, "min", point.clone());
+    extension.register_param_shape(METHOD, "max", point.clone());
+    extension.register_param_shape(METHOD, "points", json!({ "type": "array", "items": point }));
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LayoutScope {
+    machine: NodeId,
+    state: String,
+}
+
+fn layout_param<T: serde::de::DeserializeOwned>(params: &Value, key: &str) -> Result<Option<T>, RpcError> {
+    params
+        .get(key)
+        .filter(|value| !value.is_null())
+        .map(|value| T::deserialize(value).map_err(|error| bad(format!("`{key}`: {error}"))))
+        .transpose()
+}
+
+fn required_layout_param<T: serde::de::DeserializeOwned>(params: &Value, key: &str) -> Result<T, RpcError> {
+    layout_param(params, key)?.ok_or_else(|| bad(format!("`{key}` is required")))
+}
+
+fn anim_canvas_layout(world: &mut World, params: &Value) -> Result<Value, RpcError> {
+    let op = str_param(params, "op")?;
+    let scope = layout_param::<LayoutScope>(params, "scope")?.map_or(Scope::Root, |s| Scope::State {
+        machine: s.machine,
+        state: s.state,
+    });
+    let mut e = editor(world);
+    e.docs.graph.check_scope(&scope).map_err(bad)?;
+    let mut added = None;
+    match op {
+        "get" => {}
+        "add_frame" => {
+            let frame = CommentFrame {
+                title: required_layout_param(params, "title")?,
+                min: required_layout_param(params, "min")?,
+                max: required_layout_param(params, "max")?,
+            };
+            added = Some(
+                e.ui.canvas_layout
+                    .entry(scope.clone())
+                    .or_default()
+                    .add_frame(frame)
+                    .map_err(|error| bad(error.to_string()))?,
+            );
+        }
+        "set_frame" => {
+            let id = required_layout_param(params, "frame")?;
+            let Some(layout) = e.ui.canvas_layout.get_mut(&scope) else {
+                return Err(bad(LayoutError::MissingFrame(id).to_string()));
+            };
+            let prior = layout
+                .frame(id)
+                .ok_or_else(|| bad(LayoutError::MissingFrame(id).to_string()))?;
+            let frame = CommentFrame {
+                title: layout_param(params, "title")?.unwrap_or_else(|| prior.title.clone()),
+                min: layout_param(params, "min")?.unwrap_or(prior.min),
+                max: layout_param(params, "max")?.unwrap_or(prior.max),
+            };
+            layout
+                .set_frame(id, frame)
+                .map_err(|error| bad(error.to_string()))?;
+        }
+        "remove_frame" => {
+            let id = required_layout_param(params, "frame")?;
+            if !e
+                .ui
+                .canvas_layout
+                .get_mut(&scope)
+                .is_some_and(|layout| layout.remove_frame(id))
+            {
+                return Err(bad(LayoutError::MissingFrame(id).to_string()));
+            }
+        }
+        "set_reroute" => {
+            let wire: CanvasWire = required_layout_param(params, "wire")?;
+            let points = required_layout_param(params, "points")?;
+            if !wire.exists(&e.docs.graph, &scope) {
+                return Err(bad("`wire` must identify a live connection in this scope"));
+            }
+            e.ui.canvas_layout
+                .entry(scope.clone())
+                .or_default()
+                .set_points(wire, points)
+                .map_err(|error| bad(error.to_string()))?;
+        }
+        _ => return Err(bad("unknown canvas layout operation")),
+    }
+
+    let layout = e.ui.canvas_layout.get(&scope);
+    let frames: Vec<_> = layout
+        .into_iter()
+        .flat_map(|layout| layout.frames())
+        .map(|(id, frame)| json!({ "id": id, "title": frame.title, "min": frame.min, "max": frame.max }))
+        .collect();
+    let reroutes: Vec<_> = layout
+        .into_iter()
+        .flat_map(|layout| layout.reroutes())
+        .map(|(wire, points)| json!({ "wire": wire, "points": points }))
+        .collect();
+    let mut result = json!({ "scope": scope_json(&scope), "frames": frames, "reroutes": reroutes });
+    if let Some(id) = added {
+        result["frame"] = json!(id);
+    }
+    if op == "get" {
+        result["applied"] = json!(false);
+    }
+    Ok(result)
 }
 
 /// A parameter value of `kind` from a JSON default.
@@ -1607,6 +2039,37 @@ fn curve_view(world: &mut World, params: &Value) -> Result<Value, RpcError> {
             );
         }
     }
+    let layout = match params.get("layout").and_then(Value::as_str) {
+        None => None,
+        Some(name) => Some(super::curve_view::CurveLayout::from_name(name).ok_or_else(|| {
+            coded(
+                "curve_view_bad_layout",
+                format!("unknown layout {name:?}"),
+                "overlay | stacked | normalized",
+            )
+        })?),
+    };
+    let ghost = params.get("ghost").and_then(Value::as_bool);
+    if layout.is_some() || ghost.is_some() {
+        let apply = |display: &mut super::curve_view::CurveDisplay| {
+            if let Some(l) = layout {
+                display.layout = l;
+            }
+            if let Some(g) = ghost {
+                display.set_ghost(g);
+            }
+        };
+        if panel == "anim_clip" {
+            apply(&mut editor(world).ui.curves.display);
+        } else {
+            apply(
+                &mut world
+                    .get_resource_or_insert_with(crate::seq_curve_panel::SeqCurvePanel::default)
+                    .curves
+                    .display,
+            );
+        }
+    }
     let multi = if panel == "anim_clip" {
         editor(world).ui.curves.clone()
     } else {
@@ -1629,7 +2092,254 @@ fn curve_view(world: &mut World, params: &Value) -> Result<Value, RpcError> {
             })
         })
         .collect();
-    Ok(json!({ "panel": panel, "curves": curves }))
+    Ok(json!({
+        "panel": panel,
+        "curves": curves,
+        "layout": multi.display.layout.name(),
+        "ghost": multi.display.ghost,
+    }))
+}
+
+fn opt_f32(params: &Value, name: &str) -> Result<Option<f32>, RpcError> {
+    match params.get(name) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v.as_f64().map(|v| Some(v as f32)).ok_or_else(|| {
+            coded(
+                "curve_cleanup_bad_param",
+                format!("`{name}` must be a number"),
+                "see book/agents/curve-cleanup.md for the parameters",
+            )
+        }),
+    }
+}
+
+fn opt_index(params: &Value, name: &str) -> Result<Option<usize>, RpcError> {
+    match params.get(name) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_u64()
+            .and_then(|v| usize::try_from(v).ok())
+            .map(Some)
+            .ok_or_else(|| {
+                coded(
+                    "curve_cleanup_bad_span",
+                    format!("`{name}` must be a key index (an integer >= 0)"),
+                    "key indices count from 0 in time order",
+                )
+            }),
+    }
+}
+
+/// The clean-up tool or retime box an `editor.curve_cleanup` call asks for.
+fn cleanup_op(params: &Value) -> Result<crate::curve_cleanup::CleanupOp, RpcError> {
+    use crate::curve_cleanup::{CleanupOp, CleanupTool, Retime};
+    let tool = str_param(params, "tool")?;
+    let first = opt_index(params, "first")?;
+    let last = opt_index(params, "last")?;
+    let span = match (first, last) {
+        (None, None) => None,
+        (Some(f), Some(l)) => Some((f, l)),
+        _ => {
+            return Err(coded(
+                "curve_cleanup_bad_span",
+                "`first` and `last` go together",
+                "pass both, or neither for every key",
+            ));
+        }
+    };
+    if tool == "retime" {
+        let (Some(first), Some(last)) = (first, last) else {
+            return Err(coded(
+                "curve_cleanup_bad_span",
+                "retime needs `first` and `last`",
+                "the retime box scales keys first..=last",
+            ));
+        };
+        let start = opt_f32(params, "start")?;
+        let end = opt_f32(params, "end")?;
+        let (Some(start), Some(end)) = (start, end) else {
+            return Err(coded(
+                "curve_cleanup_bad_param",
+                "retime needs `start` and `end`",
+                "the new times of the first and last key",
+            ));
+        };
+        let values = match (
+            opt_f32(params, "from_low")?,
+            opt_f32(params, "from_high")?,
+            opt_f32(params, "low")?,
+            opt_f32(params, "high")?,
+        ) {
+            (None, None, None, None) => None,
+            (Some(a), Some(b), Some(c), Some(d)) => Some(([a, b], [c, d])),
+            _ => {
+                return Err(coded(
+                    "curve_cleanup_bad_param",
+                    "a value scale needs `from_low`, `from_high`, `low` and `high`",
+                    "omit all four to keep the values",
+                ));
+            }
+        };
+        return Ok(CleanupOp::Retime(Retime {
+            first,
+            last,
+            start,
+            end,
+            values,
+        }));
+    }
+    let tool = CleanupTool::from_name(
+        tool,
+        opt_f32(params, "rate")?,
+        opt_f32(params, "tolerance")?,
+        opt_f32(params, "period")?,
+    )
+    .ok_or_else(|| {
+        coded(
+            "curve_cleanup_bad_param",
+            format!("unknown tool {tool:?}"),
+            "bake | reduce | smooth | fix_flips | remove_redundant | retime",
+        )
+    })?;
+    Ok(CleanupOp::Tool { tool, span })
+}
+
+fn cleanup_error(e: regia_framework::sequencer::edit::EditError) -> RpcError {
+    coded(
+        e.code,
+        e.message,
+        "see book/agents/curve-cleanup.md for the error codes",
+    )
+}
+
+/// `editor.curve_cleanup`: one clean-up tool or retime on one curve of a multi-curve view, as one
+/// undo entry (none when the curve does not change).
+fn curve_cleanup(world: &mut World, params: &Value) -> Result<Value, RpcError> {
+    let panel = str_param(params, "panel")?.to_string();
+    let key = str_param(params, "curve")?.to_string();
+    let op = cleanup_op(params)?;
+    let listed = listed_curves(world, &panel)?;
+    if !listed.iter().any(|(k, _, _)| *k == key) {
+        return Err(coded(
+            "unknown_curve",
+            format!("the {panel} panel lists no curve {key:?}"),
+            "call editor.curve_view { panel } for the keys",
+        ));
+    }
+    let locked = if panel == "anim_clip" {
+        editor(world).ui.curves.is_locked(&key)
+    } else {
+        world
+            .get_resource::<crate::seq_curve_panel::SeqCurvePanel>()
+            .is_some_and(|p| p.curves.is_locked(&key))
+    };
+    if locked {
+        return Err(coded(
+            "curve_cleanup_locked",
+            format!("the curve {key:?} is locked"),
+            "unlock it with editor.curve_view { panel, curve, locked: false }",
+        ));
+    }
+    let (report, changed) = if panel == "anim_clip" {
+        let (property, name) = match key.split_once(':') {
+            Some(("property", name)) => (true, name.to_string()),
+            Some((_, name)) => (false, name.to_string()),
+            None => (false, key.clone()),
+        };
+        let (clip, curve) = {
+            let mut e = editor(world);
+            let e = &mut *e;
+            let clip =
+                e.ui.clip
+                    .clone()
+                    .or_else(|| e.rig_or_demo().clip_names().first().cloned());
+            let edits = clip.as_deref().and_then(|c| e.docs.edits.clip(c));
+            let curve = edits.and_then(|edits| {
+                if property {
+                    edits
+                        .property_tracks
+                        .iter()
+                        .find(|t| t.path == name)
+                        .map(|t| t.curve.clone())
+                } else {
+                    edits
+                        .curves
+                        .iter()
+                        .find(|c| c.name == name)
+                        .map(|c| c.curve.clone())
+                }
+            });
+            (clip, curve)
+        };
+        let (Some(clip), Some(curve)) = (clip, curve) else {
+            return Err(coded(
+                "unknown_curve",
+                format!("the anim_clip panel lists no curve {key:?}"),
+                "call editor.curve_view { panel } for the keys",
+            ));
+        };
+        let mut after = curve.clone();
+        let report = op.run(&mut after, 0).map_err(cleanup_error)?;
+        let changed = after != curve;
+        if changed {
+            let label = if matches!(op, crate::curve_cleanup::CleanupOp::Retime(_)) {
+                "retime keys"
+            } else {
+                "clean up curve"
+            };
+            edit(world, label, None, move |d| {
+                let edits = d.edits.clip_mut(&clip);
+                let slot = if property {
+                    edits
+                        .property_tracks
+                        .iter_mut()
+                        .find(|t| t.path == name)
+                        .map(|t| &mut t.curve)
+                } else {
+                    edits
+                        .curves
+                        .iter_mut()
+                        .find(|c| c.name == name)
+                        .map(|c| &mut c.curve)
+                };
+                *slot.ok_or("the curve is gone")? = after;
+                Ok(())
+            })
+            .map_err(bad)?;
+        }
+        (report, changed)
+    } else {
+        let mut parts = key.split(':').skip(1).map(str::parse::<usize>);
+        let (Some(Ok(track)), Some(Ok(component))) = (parts.next(), parts.next()) else {
+            return Err(coded(
+                "unknown_curve",
+                format!("the seq_curve panel lists no curve {key:?}"),
+                "call editor.curve_view { panel } for the keys",
+            ));
+        };
+        let mut seq = world
+            .remove_resource::<crate::seq_curve_panel::SeqCurvePanel>()
+            .unwrap_or_default();
+        if seq.track != track || seq.component != component {
+            seq.selected = None;
+        }
+        seq.track = track;
+        seq.component = component;
+        seq.gesture = None;
+        let out = crate::seq_curve_panel::cleanup_selected(world, &mut seq, op);
+        world.insert_resource(seq);
+        out.map_err(cleanup_error)?
+    };
+    Ok(json!({
+        "panel": panel,
+        "curve": key,
+        "tool": op.name(),
+        "before": report.before,
+        "after": report.after,
+        "first": report.first,
+        "last": report.last,
+        "changed": changed,
+    }))
 }
 
 fn parse_keys(keys: &Value) -> Result<Curve, String> {
@@ -1789,6 +2499,12 @@ fn anim_clip_preview(world: &mut World, clip: &str, params: &Value) -> Result<Va
             "opacity": o.onion.opacity,
         },
         "onion_times": o.onion_times(e.ui.scrub, edited.duration).iter().map(|(k, t)| json!([k, t])).collect::<Vec<_>>(),
+        "onion_ghosts": o.onion_times(e.ui.scrub, edited.duration).iter().map(|&(k, t)| json!({
+            "offset": k,
+            "time": t,
+            "side": if k < 0 { "before" } else { "after" },
+            "alpha": super::clip_preview::ghost_alpha(o, k),
+        })).collect::<Vec<_>>(),
         "root_floor": o.root_floor,
         "root": { "position": [root.x, root.y, root.z], "yaw": yaw.to_euler(regia_core::glam::EulerRot::YXZ).0 },
     }))
@@ -1817,6 +2533,8 @@ fn anim_clip(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     let property = params.get("property").and_then(Value::as_bool).unwrap_or(false);
     let mode = params.get("mode").and_then(Value::as_str).map(str::to_string);
     let keys = params.get("keys").cloned();
+    let end = params.get("end").and_then(Value::as_f64).map(|v| v as f32);
+    let stretch = params.get("stretch").and_then(Value::as_bool).unwrap_or(false);
     edit(world, &format!("clip {clip} {op}"), None, |d| {
         let edits = super::clip_panel::clip_edits_mut(d, &imported);
         match op.as_str() {
@@ -1883,20 +2601,31 @@ fn anim_clip(world: &mut World, params: &Value) -> Result<Value, RpcError> {
                 edits.property_tracks.retain(|t| !property || t.path != name);
                 Ok(())
             }
+            "resize" => {
+                let end = end
+                    .filter(|e| e.is_finite())
+                    .ok_or("`end` (a finite number) is required")?;
+                edits.resize_end(imported.duration, end, stretch);
+                Ok(())
+            }
             other => Err(format!(
-                "unknown op {other:?} (add_notify | set_notify | remove_notify | root_motion | set_curve | remove_curve | preview | list)"
+                "unknown op {other:?} (add_notify | set_notify | remove_notify | root_motion | set_curve | remove_curve | resize | preview | list)"
             )),
         }
     })
     .map_err(bad)?;
     let e = editor(world);
     let edited = super::edited_clip(&imported, &e.docs.edits);
+    let clip_edits = e.docs.edits.clip(&clip).cloned();
     Ok(json!({
         "clip": clip,
         "notifies": serde_json::to_value(&edited.notifies).unwrap_or(Value::Null),
         "curves": edited.curves.iter().map(|c| c.name.clone()).collect::<Vec<_>>(),
         "property_tracks": edited.property_tracks.iter().map(|t| t.path.clone()).collect::<Vec<_>>(),
         "root_motion": edited.root_motion.as_ref().map(|r| format!("{:?}", r.mode)),
+        "duration": edited.duration,
+        "trim_end": clip_edits.as_ref().and_then(|c| c.trim_end),
+        "time_scale": clip_edits.as_ref().and_then(|c| c.time_scale),
     }))
 }
 
@@ -2738,7 +3467,7 @@ fn capture_panel(world: &mut World, params: &Value) -> Result<Value, RpcError> {
         && !rig_graph
     {
         return Err(bad(format!(
-            "unknown panel {name:?} (anim_graph | anim_clip | anim_skeleton | undo_history | safe_mode | match_rules | world_settings | logic_graph | procgen_graph | problems | audio_mixer | rig_graph)"
+            "unknown panel {name:?} (anim_graph | anim_clip | anim_skeleton | anim_montage | anim_retarget | undo_history | safe_mode | match_rules | world_settings | logic_graph | procgen_graph | problems | audio_mixer | rig_graph)"
         )));
     }
     let strip = params.get("strip").and_then(Value::as_str);
@@ -2792,6 +3521,248 @@ fn capture_panel(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     let image = image.map_err(RpcError::internal)?;
     let png = crate::render::viewport_png_base64(&image).map_err(RpcError::internal)?;
     Ok(json!({ "width": image.width(), "height": image.height(), "mime": "image/png", "png_base64": png }))
+}
+
+const BLEND_HINT: &str = "see editor.anim_blend_space in book/agents/animation-editor.md";
+const NEW_CLIP_HINT: &str = "see editor.anim_new_clip in book/agents/animation-editor.md";
+
+/// An optional `[x, y]` (a 1-element array is `[x, 0]`) of finite numbers.
+fn point_param(params: &Value, name: &str) -> Result<Option<[f32; 2]>, RpcError> {
+    let Some(v) = params.get(name).filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let items = v
+        .as_array()
+        .filter(|a| (1..=2).contains(&a.len()))
+        .ok_or_else(|| bad(format!("`{name}` must be [x, y]")))?;
+    let mut out = [0.0_f32; 2];
+    for (slot, item) in out.iter_mut().zip(items) {
+        let n = item
+            .as_f64()
+            .ok_or_else(|| bad(format!("`{name}` must be [x, y] numbers")))? as f32;
+        if !n.is_finite() {
+            return Err(bad(format!("`{name}` must be finite")));
+        }
+        *slot = n;
+    }
+    Ok(Some(out))
+}
+
+/// A numeric parameter within `range`, or `default` when absent.
+fn ranged(
+    params: &Value,
+    name: &str,
+    range: std::ops::RangeInclusive<f32>,
+    default: f32,
+) -> Result<f32, RpcError> {
+    let v = num(params, name)?.unwrap_or(default);
+    if !v.is_finite() || !range.contains(&v) {
+        return Err(bad(format!(
+            "`{name}` must be within {}..={}",
+            range.start(),
+            range.end()
+        )));
+    }
+    Ok(v)
+}
+
+/// The preview parameters a blend space node reads: X (1D: its one parameter) and Y (2D).
+fn blend_param_names(kind: &NodeKind) -> Option<(String, Option<String>)> {
+    match kind {
+        NodeKind::BlendSpace1D(b) => Some((b.space.param.clone(), None)),
+        NodeKind::BlendSpace2D(b) => Some((b.space.param_x.clone(), Some(b.space.param_y.clone()))),
+        _ => None,
+    }
+}
+
+fn anim_blend_space(world: &mut World, params: &Value) -> Result<Value, RpcError> {
+    use super::blend_tools::{self, PlaceAxes, SpaceView};
+    let node = id_param(params, "node")?;
+    let op = str_param(params, "op")?;
+    let kind = blend_tools::blend_kind(&editor(world).docs, node).map_err(|e| e.rpc(BLEND_HINT))?;
+    match op {
+        "check" => {
+            let view = SpaceView::of(&kind).ok_or_else(|| bad("not a blend space"))?;
+            let mut e = editor(world);
+            let known = e.rig.get_or_insert_with(PreviewRig::demo).clip_names();
+            let problems = view.problems(&known);
+            let samples: Vec<Value> = problems
+                .iter()
+                .enumerate()
+                .map(|(i, problem)| {
+                    json!({
+                        "index": i,
+                        "clip": view.clips.get(i).cloned().unwrap_or_default(),
+                        "point": view.points.get(i).map(|p| if view.one_d { json!([p[0]]) } else { json!(p) }),
+                        "valid": problem.is_none(),
+                        "code": problem.map(|p| p.code()),
+                        "reason": problem.map(|p| p.reason()),
+                    })
+                })
+                .collect();
+            Ok(json!({
+                "node": node,
+                "one_d": view.one_d,
+                "invalid": problems.iter().filter(|p| p.is_some()).count(),
+                "samples": samples,
+            }))
+        }
+        "auto_place" => {
+            let sample = opt_usize(params, "sample")?;
+            let clip = opt_str(params, "clip")?;
+            let axes = match opt_str(params, "axes")? {
+                None => None,
+                Some(name) => Some(PlaceAxes::parse(name).ok_or_else(|| {
+                    coded(
+                        "bad_axes",
+                        format!("unknown axes {name:?} (velocity | direction_speed)"),
+                        BLEND_HINT,
+                    )
+                })?),
+            };
+            let placed =
+                blend_tools::auto_place(world, node, sample, clip, axes).map_err(|e| e.rpc(BLEND_HINT))?;
+            Ok(json!({
+                "index": placed.index,
+                "clip": placed.clip,
+                "point": placed.point,
+                "axes": placed.axes.name(),
+                "measured": {
+                    "velocity": placed.measured.velocity,
+                    "speed": placed.measured.speed,
+                    "direction": placed.measured.direction,
+                    "root_motion": placed.measured.root_motion,
+                },
+            }))
+        }
+        "drop_clip" => {
+            let path = str_param(params, "path")?.to_string();
+            let point = point_param(params, "point")?.ok_or_else(|| bad("`point` ([x, y]) is required"))?;
+            let file = super::graph_panel::agent_path(world, "path", &path)?;
+            let drag = crate::dnd::ContentDrag {
+                kind: crate::dnd::kind_of_path(&path),
+                path,
+            };
+            let dropped =
+                blend_tools::drop_clip(world, node, &drag, &file, point).map_err(|e| e.rpc(BLEND_HINT))?;
+            Ok(json!({
+                "index": dropped.index,
+                "clip": dropped.clip,
+                "point": dropped.point,
+                "loaded": dropped.loaded,
+            }))
+        }
+        "smooth" => {
+            let (param_x, param_y) = blend_param_names(&kind).ok_or_else(|| bad("not a blend space"))?;
+            let target = point_param(params, "target")?;
+            let dt = ranged(params, "dt", 0.0..=0.1, 1.0 / 60.0)?;
+            let steps = ranged(params, "steps", 0.0..=600.0, 1.0)? as usize;
+            let half_life = num(params, "half_life")?;
+            if let Some(h) = half_life
+                && (!h.is_finite() || !(0.0..=blend_tools::MAX_HALF_LIFE).contains(&h))
+            {
+                return Err(bad(format!(
+                    "`half_life` must be within 0..={}",
+                    blend_tools::MAX_HALF_LIFE
+                )));
+            }
+            let mut e = editor(world);
+            let e = &mut *e;
+            let picked = [
+                e.preview.params.float(&param_x),
+                param_y.as_deref().map_or(0.0, |y| e.preview.params.float(y)),
+            ];
+            let state = &mut e.ui.blend_preview;
+            state.sync(node, picked);
+            if let Some(h) = half_life {
+                state.half_life = h;
+            }
+            if let Some(t) = target {
+                state.set_target(if param_y.is_some() { t } else { [t[0], 0.0] });
+            }
+            for _ in 0..steps {
+                state.step(dt);
+            }
+            let (point, target, half_life, settled) =
+                (state.point, state.target, state.half_life, state.settled());
+            e.preview.params.set_float(&param_x, point[0]);
+            if let Some(y) = &param_y {
+                e.preview.params.set_float(y, point[1]);
+            }
+            Ok(json!({ "point": point, "target": target, "half_life": half_life, "settled": settled }))
+        }
+        other => Err(bad(format!(
+            "unknown op {other:?} (check | auto_place | drop_clip | smooth)"
+        ))),
+    }
+}
+
+fn opt_usize(params: &Value, name: &str) -> Result<Option<usize>, RpcError> {
+    match params.get(name) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .map(Some)
+            .ok_or_else(|| bad(format!("`{name}` must be a non-negative integer"))),
+    }
+}
+
+fn opt_str<'a>(params: &'a Value, name: &str) -> Result<Option<&'a str>, RpcError> {
+    match params.get(name) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_str()
+            .map(Some)
+            .ok_or_else(|| bad(format!("`{name}` must be a string"))),
+    }
+}
+
+fn opt_bool(params: &Value, name: &str) -> Result<Option<bool>, RpcError> {
+    match params.get(name) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_bool()
+            .map(Some)
+            .ok_or_else(|| bad(format!("`{name}` must be a boolean"))),
+    }
+}
+
+fn anim_new_clip(world: &mut World, params: &Value) -> Result<Value, RpcError> {
+    use super::new_clip::{DEFAULT_FPS, NewClipRequest, NewClipSource, create_clip};
+    let name = str_param(params, "name")?.to_string();
+    let path = match opt_str(params, "path")? {
+        Some(p) => Some(super::graph_panel::agent_path(world, "path", p)?),
+        None => None,
+    };
+    let overwrite = opt_bool(params, "overwrite")?.unwrap_or(false);
+    let source = match str_param(params, "from")? {
+        "pose" => NewClipSource::Pose,
+        "recording" => {
+            let recorded = editor(world).recorder.frames().len();
+            let first = opt_usize(params, "first")?.unwrap_or(0);
+            let last = opt_usize(params, "last")?.unwrap_or_else(|| recorded.saturating_sub(1));
+            let fps = ranged(params, "fps", 1.0..=1000.0, DEFAULT_FPS)?;
+            NewClipSource::Recording { first, last, fps }
+        }
+        other => return Err(bad(format!("unknown `from` {other:?} (pose | recording)"))),
+    };
+    let request = NewClipRequest {
+        name,
+        source,
+        path,
+        overwrite,
+    };
+    let made = create_clip(world, &request).map_err(|e| e.rpc(NEW_CLIP_HINT))?;
+    let opened = editor(world).ui.clip.as_deref() == Some(made.clip.as_str());
+    Ok(json!({
+        "clip": made.clip,
+        "path": made.path.display().to_string(),
+        "frames": made.frames,
+        "duration": made.duration,
+        "joints": made.joints,
+        "opened": opened,
+    }))
 }
 
 #[cfg(test)]
@@ -3270,5 +4241,600 @@ mod tests {
                 .curves
                 .is_locked("track:1:2")
         );
+    }
+
+    fn undo_once(world: &mut World) -> bool {
+        world.resource_scope(|world, mut stack: Mut<crate::command::UndoStack>| stack.undo(world))
+    }
+
+    fn undo_depth(world: &World) -> usize {
+        world.resource::<crate::command::UndoStack>().undo_depth()
+    }
+
+    /// ANI-10 over the agent: `check` names the invalid sample and its reason, `auto_place`
+    /// puts Walk at its measured 1.4 m/s, `drop_clip` adds a sample for a cooked clip file, both
+    /// edits are one undo step each, and `smooth` eases the preview point without an undo step.
+    #[test]
+    fn anim_blend_space_agent_checks_places_drops_and_smooths() {
+        let (mut world, root) = project_world("anim-bs-agent");
+        call(&mut world, "editor.anim_open", json!({ "create": true })).expect("open");
+        let node = call(
+            &mut world,
+            "editor.anim_add_node",
+            json!({ "kind": "blend_space_1d", "data": { "space": { "param": "Speed", "samples": [
+                { "value": 0.0, "clip": "Idle" },
+                { "value": 9.0, "clip": "Walk" },
+                { "value": 3.0, "clip": "Ghost" },
+            ] } } }),
+        )
+        .expect("add")["node"]
+            .as_u64()
+            .expect("id");
+
+        let check = call(
+            &mut world,
+            "editor.anim_blend_space",
+            json!({ "node": node, "op": "check" }),
+        )
+        .expect("check");
+        assert_eq!(check["invalid"], 1, "{check}");
+        assert_eq!(check["samples"][2]["code"], "missing_clip", "{check}");
+        assert_eq!(check["samples"][2]["valid"], false);
+        assert!(
+            check["samples"][2]["reason"]
+                .as_str()
+                .is_some_and(|r| !r.is_empty()),
+            "{check}"
+        );
+        assert_eq!(check["samples"][1]["valid"], true);
+
+        let depth = undo_depth(&world);
+        let placed = call(
+            &mut world,
+            "editor.anim_blend_space",
+            json!({ "node": node, "op": "auto_place", "sample": 1 }),
+        )
+        .expect("auto_place");
+        let at = placed["point"][0].as_f64().expect("x");
+        assert!((at - 1.4).abs() < 0.02, "{placed}");
+        assert!(
+            placed["measured"]["root_motion"].as_bool().expect("flag"),
+            "{placed}"
+        );
+        assert_eq!(undo_depth(&world), depth + 1, "auto-place is one undo step");
+        let unknown = call(
+            &mut world,
+            "editor.anim_blend_space",
+            json!({ "node": node, "op": "auto_place", "clip": "Fly" }),
+        )
+        .expect_err("unknown clip");
+        assert_eq!(
+            unknown.data.as_ref().map(|d| d["reason"].clone()),
+            Some(json!("unknown_clip"))
+        );
+
+        // A cooked clip in the project, dropped at 2.0.
+        let rig = PreviewRig::demo();
+        let take = super::super::new_clip::clip_from_pose(
+            "Take",
+            &regia_animation::pose::Pose::from_identity(rig.skeleton.len()),
+        );
+        let bytes = super::super::new_clip::encode_new_clip(&take, &rig.skeleton).expect("encode");
+        std::fs::create_dir_all(root.join("assets/clips")).expect("clips dir");
+        std::fs::write(root.join("assets/clips/Take.cooked"), bytes).expect("write");
+        let dropped = call(
+            &mut world,
+            "editor.anim_blend_space",
+            json!({ "node": node, "op": "drop_clip", "path": "assets/clips/Take.cooked", "point": [2.0] }),
+        )
+        .expect("drop");
+        assert_eq!(
+            (
+                dropped["index"].clone(),
+                dropped["clip"].clone(),
+                dropped["loaded"].clone()
+            ),
+            (json!(3), json!("Take"), json!(true)),
+            "{dropped}"
+        );
+        assert_eq!(undo_depth(&world), depth + 2, "the drop is one undo step");
+        let refused = call(
+            &mut world,
+            "editor.anim_blend_space",
+            json!({ "node": node, "op": "drop_clip", "path": "assets/hero.glb", "point": [1.0] }),
+        )
+        .expect_err("filter");
+        assert_eq!(
+            refused.data.as_ref().map(|d| d["reason"].clone()),
+            Some(json!("drop_asset_filter"))
+        );
+
+        let samples = |world: &World| match &world
+            .resource::<AnimEditor>()
+            .docs
+            .graph
+            .node(node as NodeId)
+            .expect("node")
+            .kind
+        {
+            NodeKind::BlendSpace1D(b) => b
+                .space
+                .samples
+                .iter()
+                .map(|s| (s.clip.clone(), s.value))
+                .collect::<Vec<_>>(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(samples(&world).len(), 4);
+        assert!(undo_once(&mut world));
+        assert_eq!(samples(&world).len(), 3, "undo removes the dropped sample");
+        assert!(undo_once(&mut world));
+        assert_eq!(
+            samples(&world)[1],
+            ("Walk".to_string(), 9.0),
+            "undo restores the sample's point"
+        );
+
+        // Smoothing: half the distance per half-life, then settled on the target; no undo step.
+        let depth = undo_depth(&world);
+        let half = call(
+            &mut world,
+            "editor.anim_blend_space",
+            json!({ "node": node, "op": "smooth", "target": [4.0, 7.0], "half_life": 0.1, "dt": 0.1 }),
+        )
+        .expect("smooth");
+        assert_eq!(half["point"], json!([2.0, 0.0]), "{half}");
+        assert_eq!(half["target"], json!([4.0, 0.0]), "1D ignores y");
+        assert_eq!(half["settled"], false);
+        assert_eq!(world.resource::<AnimEditor>().preview.params.float("Speed"), 2.0);
+        let done = call(
+            &mut world,
+            "editor.anim_blend_space",
+            json!({ "node": node, "op": "smooth", "steps": 600, "dt": 0.1 }),
+        )
+        .expect("settle");
+        assert_eq!(
+            (done["point"].clone(), done["settled"].clone()),
+            (json!([4.0, 0.0]), json!(true)),
+            "{done}"
+        );
+        assert_eq!(undo_depth(&world), depth, "smoothing is view state");
+        assert!(
+            call(
+                &mut world,
+                "editor.anim_blend_space",
+                json!({ "node": node, "op": "smooth", "dt": 5.0 })
+            )
+            .is_err()
+        );
+    }
+
+    /// ANI-11 over the agent: a clip from the current pose and one from a recorded stretch are
+    /// written as cooked files that load back, join the preview rig and open in the Clip panel;
+    /// an existing name or file is refused without `overwrite`.
+    #[test]
+    fn anim_new_clip_agent_writes_a_clip_and_opens_it() {
+        use regia_animation::pose::Pose;
+        let (mut world, root) = project_world("anim-new-clip-agent");
+        let joints = PreviewRig::demo().skeleton.len();
+        let no_pose = call(
+            &mut world,
+            "editor.anim_new_clip",
+            json!({ "from": "pose", "name": "Hold" }),
+        )
+        .expect_err("no pose yet");
+        assert_eq!(
+            no_pose.data.as_ref().map(|d| d["reason"].clone()),
+            Some(json!("no_pose"))
+        );
+        {
+            let mut e = world.resource_mut::<AnimEditor>();
+            let e = &mut *e;
+            e.rig.get_or_insert_with(PreviewRig::demo);
+            let mut pose = Pose::from_identity(joints);
+            pose.translations[0] = regia_core::math::Vec3::new(0.5, 0.0, 0.0);
+            e.preview.pose = pose;
+        }
+        let held = call(
+            &mut world,
+            "editor.anim_new_clip",
+            json!({ "from": "pose", "name": "Hold" }),
+        )
+        .expect("from pose");
+        assert_eq!(
+            (held["frames"].clone(), held["opened"].clone()),
+            (json!(1), json!(true)),
+            "{held}"
+        );
+        let file = root.join("assets/clips/Hold.cooked");
+        assert_eq!(held["path"], json!(file.display().to_string()));
+        let (_, back) =
+            regia_animation::cooked::load_cooked_clip(&std::fs::read(&file).expect("file")).expect("load");
+        assert_eq!(back.name, "Hold");
+        {
+            let e = world.resource::<AnimEditor>();
+            assert_eq!(e.ui.clip.as_deref(), Some("Hold"));
+            assert!(e.ui.focus_clip_panel, "the Clip panel is asked to open");
+            assert!(e.rig.as_ref().and_then(|r| r.clip("Hold")).is_some());
+        }
+        let again = call(
+            &mut world,
+            "editor.anim_new_clip",
+            json!({ "from": "pose", "name": "Hold" }),
+        )
+        .expect_err("exists");
+        assert_eq!(
+            again.data.as_ref().map(|d| d["reason"].clone()),
+            Some(json!("clip_exists"))
+        );
+        call(
+            &mut world,
+            "editor.anim_new_clip",
+            json!({ "from": "pose", "name": "Hold", "overwrite": true }),
+        )
+        .expect("overwrite");
+
+        let nothing = call(
+            &mut world,
+            "editor.anim_new_clip",
+            json!({ "from": "recording", "name": "Take" }),
+        )
+        .expect_err("nothing recorded");
+        assert_eq!(
+            nothing.data.as_ref().map(|d| d["reason"].clone()),
+            Some(json!("nothing_recorded"))
+        );
+        {
+            let mut e = world.resource_mut::<AnimEditor>();
+            let pie = super::super::PieDebug {
+                entity: 1,
+                name: None,
+                debug: Default::default(),
+            };
+            e.recorder.start(16);
+            for i in 0..5_u64 {
+                let mut pose = Pose::from_identity(joints);
+                pose.translations[0] = regia_core::math::Vec3::new(i as f32, 0.0, 0.0);
+                e.recorder.push(super::super::recorder::RecordedFrame::new(
+                    0,
+                    Some(i * 2),
+                    &pie,
+                    pose,
+                ));
+            }
+            e.recorder.stop();
+        }
+        let out_of_range = call(
+            &mut world,
+            "editor.anim_new_clip",
+            json!({ "from": "recording", "name": "Take", "first": 2, "last": 9 }),
+        )
+        .expect_err("range");
+        assert_eq!(
+            out_of_range.data.as_ref().map(|d| d["reason"].clone()),
+            Some(json!("frame_out_of_range"))
+        );
+        let take = call(
+            &mut world,
+            "editor.anim_new_clip",
+            json!({ "from": "recording", "name": "Take", "first": 1, "last": 3, "fps": 60, "path": "assets/takes/Take.cooked" }),
+        )
+        .expect("from recording");
+        assert_eq!(take["frames"], 3, "{take}");
+        // Play frames 2, 4, 6 at 60 fps: 4 frames apart.
+        assert!(
+            (take["duration"].as_f64().expect("duration") - 4.0 / 60.0).abs() < 1e-4,
+            "{take}"
+        );
+        assert_eq!(take["opened"], true);
+        let bytes = std::fs::read(root.join("assets/takes/Take.cooked")).expect("take file");
+        let (_, clip) = regia_animation::cooked::load_cooked_clip(&bytes).expect("load take");
+        let mut pose = Pose::from_identity(joints);
+        clip.sample_pose(clip.duration, &mut pose);
+        assert!(
+            (pose.translations[0].x - 3.0).abs() < 1e-2,
+            "{:?}",
+            pose.translations[0]
+        );
+        let outside = call(
+            &mut world,
+            "editor.anim_new_clip",
+            json!({ "from": "pose", "name": "Leak", "path": "../../outside.cooked" }),
+        )
+        .expect_err("outside");
+        assert!(
+            outside.message.contains("outside") || outside.data.is_some(),
+            "{outside:?}"
+        );
+        let bad_name = call(
+            &mut world,
+            "editor.anim_new_clip",
+            json!({ "from": "pose", "name": " " }),
+        )
+        .expect_err("name");
+        assert_eq!(
+            bad_name.data.as_ref().map(|d| d["reason"].clone()),
+            Some(json!("bad_clip_name"))
+        );
+    }
+
+    /// ANI-03: `editor.curve_cleanup` runs each tool on a span of a clip curve and a sequence
+    /// curve as one undo entry, with the key count before and after.
+    #[test]
+    fn curve_cleanup_runs_each_tool_as_one_undo_entry_on_both_panels() {
+        use regia_framework::sequencer::{Channel, Ease, ScalarKey, Sequence, SequencePlayer, Track};
+        let mut world = world();
+        call(&mut world, "editor.anim_rig", json!({ "source": "demo" })).expect("rig");
+        call(
+            &mut world,
+            "editor.anim_clip",
+            json!({ "clip": "Walk", "op": "set_curve", "name": "Lean",
+                    "keys": [[0.0, 0.0], [1.0, 1.0], [2.0, 2.0], [3.0, 3.0], [4.0, 0.0]] }),
+        )
+        .expect("curve");
+        world.resource_mut::<AnimEditor>().ui.clip = Some("Walk".into());
+        let depth = |world: &World| {
+            world
+                .get_resource::<crate::command::UndoStack>()
+                .map_or(0, |s| s.undo_depth())
+        };
+        let keys = |world: &World| {
+            world
+                .resource::<AnimEditor>()
+                .docs
+                .edits
+                .clip("Walk")
+                .expect("edits")
+                .curves[0]
+                .curve
+                .keys
+                .len()
+        };
+
+        let before = depth(&world);
+        let out = call(
+            &mut world,
+            "editor.curve_cleanup",
+            json!({ "panel": "anim_clip", "curve": "curve:Lean", "tool": "remove_redundant" }),
+        )
+        .expect("remove");
+        assert_eq!(
+            (out["before"].as_u64(), out["after"].as_u64()),
+            (Some(5), Some(3)),
+            "{out}"
+        );
+        assert_eq!(out["changed"], true);
+        assert_eq!(keys(&world), 3);
+        assert_eq!(depth(&world), before + 1, "one undo entry");
+        assert!(crate::command::undo_world(&mut world));
+        assert_eq!(keys(&world), 5, "undo restores the keys");
+
+        let out = call(
+            &mut world,
+            "editor.curve_cleanup",
+            json!({ "panel": "anim_clip", "curve": "curve:Lean", "tool": "bake", "rate": 4.0, "first": 0, "last": 1 }),
+        )
+        .expect("bake");
+        assert_eq!(
+            (out["before"].as_u64(), out["after"].as_u64()),
+            (Some(5), Some(8)),
+            "{out}"
+        );
+        assert_eq!(depth(&world), before + 1);
+        assert!(crate::command::undo_world(&mut world));
+
+        let out = call(
+            &mut world,
+            "editor.curve_cleanup",
+            json!({ "panel": "anim_clip", "curve": "curve:Lean", "tool": "retime",
+                    "first": 1, "last": 3, "start": 0.5, "end": 3.5 }),
+        )
+        .expect("retime");
+        assert_eq!(out["after"].as_u64(), Some(5), "{out}");
+        let times: Vec<f32> = world
+            .resource::<AnimEditor>()
+            .docs
+            .edits
+            .clip("Walk")
+            .expect("edits")
+            .curves[0]
+            .curve
+            .keys
+            .iter()
+            .map(|k| k.location)
+            .collect();
+        assert_eq!(times, [0.0, 0.5, 2.0, 3.5, 4.0]);
+        assert!(crate::command::undo_world(&mut world));
+
+        let depth_now = depth(&world);
+        let out = call(
+            &mut world,
+            "editor.curve_cleanup",
+            json!({ "panel": "anim_clip", "curve": "curve:Lean", "tool": "fix_flips" }),
+        )
+        .expect("fix flips");
+        assert_eq!(out["changed"], false, "{out}");
+        assert_eq!(
+            depth(&world),
+            depth_now,
+            "an edit that changes nothing adds no undo entry"
+        );
+
+        for (params, code) in [
+            (json!({ "tool": "bake", "rate": 0.0 }), "curve_cleanup_bad_param"),
+            (
+                json!({ "tool": "smooth", "first": 3, "last": 1 }),
+                "curve_cleanup_bad_span",
+            ),
+            (json!({ "tool": "polish" }), "curve_cleanup_bad_param"),
+            (
+                json!({ "tool": "retime", "first": 1, "last": 2, "start": 3.0, "end": 3.5 }),
+                "curve_cleanup_overlap",
+            ),
+        ] {
+            let mut p = params.clone();
+            p["panel"] = json!("anim_clip");
+            p["curve"] = json!("curve:Lean");
+            let err = call(&mut world, "editor.curve_cleanup", p).expect_err("refused");
+            assert_eq!(
+                err.data.as_ref().and_then(|d| d["code"].as_str()),
+                Some(code),
+                "{params}"
+            );
+        }
+        call(
+            &mut world,
+            "editor.curve_view",
+            json!({ "panel": "anim_clip", "curve": "curve:Lean", "locked": true }),
+        )
+        .expect("lock");
+        let err = call(
+            &mut world,
+            "editor.curve_cleanup",
+            json!({ "panel": "anim_clip", "curve": "curve:Lean", "tool": "smooth" }),
+        )
+        .expect_err("locked");
+        assert_eq!(
+            err.data.as_ref().and_then(|d| d["code"].as_str()),
+            Some("curve_cleanup_locked")
+        );
+
+        let sequence = Sequence {
+            tracks: vec![Track {
+                name: "fade".into(),
+                target: "ui".into(),
+                property: "opacity".into(),
+                keys: Channel::Float(
+                    [0.0, 1.0, 2.0, 3.0]
+                        .iter()
+                        .map(|&t| ScalarKey::new(t, t * 2.0, Ease::Linear))
+                        .collect(),
+                ),
+                enabled: true,
+                locked: false,
+            }],
+            ..Sequence::default()
+        };
+        let player = world.spawn(SequencePlayer::new(sequence)).id();
+        let before = depth(&world);
+        let out = call(
+            &mut world,
+            "editor.curve_cleanup",
+            json!({ "panel": "seq_curve", "curve": "track:0:0", "tool": "remove_redundant" }),
+        )
+        .expect("seq remove");
+        assert_eq!(
+            (out["before"].as_u64(), out["after"].as_u64()),
+            (Some(4), Some(2)),
+            "{out}"
+        );
+        assert_eq!(depth(&world), before + 1, "one undo entry");
+        let len = |world: &World| match &world
+            .get::<SequencePlayer>(player)
+            .expect("player")
+            .sequence()
+            .tracks[0]
+            .keys
+        {
+            Channel::Float(k) => k.len(),
+            _ => 0,
+        };
+        assert_eq!(len(&world), 2);
+        assert!(crate::command::undo_world(&mut world));
+        assert_eq!(len(&world), 4, "undo restores the sequence keys");
+    }
+
+    /// ANI-14: `editor.curve_view` sets the layout and the ghost of both multi-curve views.
+    #[test]
+    fn curve_view_sets_layout_and_ghost() {
+        let mut world = world();
+        let out = call(
+            &mut world,
+            "editor.curve_view",
+            json!({ "panel": "anim_clip", "layout": "stacked", "ghost": true }),
+        )
+        .expect("clip");
+        assert_eq!(out["layout"], "stacked", "{out}");
+        assert_eq!(out["ghost"], true, "{out}");
+        let out = call(
+            &mut world,
+            "editor.curve_view",
+            json!({ "panel": "seq_curve", "layout": "normalized" }),
+        )
+        .expect("seq");
+        assert_eq!(out["layout"], "normalized", "{out}");
+        assert_eq!(out["ghost"], false, "{out}");
+        let err = call(
+            &mut world,
+            "editor.curve_view",
+            json!({ "panel": "seq_curve", "layout": "spiral" }),
+        )
+        .expect_err("bad layout");
+        assert_eq!(
+            err.data.as_ref().and_then(|d| d["code"].as_str()),
+            Some("curve_view_bad_layout")
+        );
+        assert_eq!(
+            world.resource::<AnimEditor>().ui.curves.display.layout,
+            super::super::curve_view::CurveLayout::Stacked
+        );
+    }
+
+    #[test]
+    fn curve_cleanup_agent_vec3_smooth_and_fix_flips_edit_only_named_component() {
+        use regia_framework::sequencer::{Channel, Ease, Sequence, SequencePlayer, Track, Vec3Key};
+        let mut world = world();
+        let sequence = Sequence {
+            tracks: vec![Track {
+                name: "rot".into(),
+                target: "cam".into(),
+                property: "rotation".into(),
+                keys: Channel::Vec3(vec![
+                    Vec3Key::new(0.0, [0.0, 0.0, 170.0], Ease::Linear),
+                    Vec3Key::new(1.0, [10.0, 4.0, 178.0], Ease::Linear),
+                    Vec3Key::new(2.0, [0.0, 0.0, -176.0], Ease::Linear),
+                    Vec3Key::new(3.0, [10.0, 4.0, -170.0], Ease::Linear),
+                    Vec3Key::new(4.0, [0.0, 0.0, -165.0], Ease::Linear),
+                ]),
+                enabled: true,
+                locked: false,
+            }],
+            ..Sequence::default()
+        };
+        let player = world.spawn(SequencePlayer::new(sequence)).id();
+        let values = |world: &World, c: usize| -> Vec<f32> {
+            let Channel::Vec3(keys) = &world
+                .get::<SequencePlayer>(player)
+                .expect("player")
+                .sequence()
+                .tracks[0]
+                .keys
+            else {
+                panic!("vec3");
+            };
+            keys.iter().map(|k| k.value[c]).collect()
+        };
+
+        let out = call(
+            &mut world,
+            "editor.curve_cleanup",
+            json!({ "panel": "seq_curve", "curve": "track:0:1", "tool": "smooth" }),
+        )
+        .expect("smooth y");
+        assert_eq!(out["changed"], true);
+        assert_eq!(values(&world, 1), vec![0.0, 2.0, 2.0, 2.0, 0.0]);
+        assert_eq!(values(&world, 0), vec![0.0, 10.0, 0.0, 10.0, 0.0]);
+        assert_eq!(values(&world, 2), vec![170.0, 178.0, -176.0, -170.0, -165.0]);
+
+        let out = call(
+            &mut world,
+            "editor.curve_cleanup",
+            json!({ "panel": "seq_curve", "curve": "track:0:2", "tool": "fix_flips", "period": 360.0 }),
+        )
+        .expect("fix_flips z");
+        assert_eq!(out["changed"], true);
+        assert_eq!(values(&world, 2), vec![170.0, 178.0, 184.0, 190.0, 195.0]);
+        assert_eq!(values(&world, 0), vec![0.0, 10.0, 0.0, 10.0, 0.0]);
+        assert_eq!(values(&world, 1), vec![0.0, 2.0, 2.0, 2.0, 0.0]);
     }
 }

@@ -3,6 +3,6 @@
 
 mod hello;
 
-pub use hello::{HelloCount, HelloPanel};
+pub use hello::{HelloCount, HelloGraph, HelloNode, HelloPanel, NODE_KINDS, NODE_SIZE, menu_hits};
 
 regia_framework::extension!(HelloPanel);

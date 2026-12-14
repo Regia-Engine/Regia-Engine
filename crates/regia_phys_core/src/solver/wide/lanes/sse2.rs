@@ -1,0 +1,440 @@
+// SPDX-License-Identifier: MIT
+// SPDX-FileCopyrightText: 2026 Erin Catto
+// Ported from Box3D (https://github.com/erincatto/box3d, commit c49bcc63b0a4adabab43042cdcafd6cf9d5cedf3),
+// src/simd_sse2.h and src/contact_solver_wide.inl (W4 gather/scatter), MIT licence.
+//! 4-wide SSE2 backend for `x86_64`, bit-identical to [`super::ScalarW4`].
+
+#![allow(unsafe_code)] // SSE2 intrinsics are unsafe in Rust core::arch even though x86_64 mandates SSE2.
+
+// det-scan: allow(simd_type): Fast-mode SSE2 wide backend, bit-identical to ScalarW4
+use core::arch::x86_64::{
+    // det-scan: allow(simd_type): Fast-mode SSE2 wide backend, bit-identical to ScalarW4
+    __m128,
+    // det-scan: allow(simd_type): Fast-mode SSE2 wide backend, bit-identical to ScalarW4
+    __m128i,
+    // det-scan: allow(simd_type): Fast-mode SSE2 wide backend, bit-identical to ScalarW4
+    _mm_add_epi32,
+    // det-scan: allow(simd_type): Fast-mode SSE2 wide backend, bit-identical to ScalarW4
+    _mm_add_ps,
+    // det-scan: allow(simd_type): Fast-mode SSE2 wide backend, bit-identical to ScalarW4
+    _mm_and_ps,
+    // det-scan: allow(simd_type): Fast-mode SSE2 wide backend, bit-identical to ScalarW4
+    _mm_andnot_ps,
+    // det-scan: allow(simd_type): Fast-mode SSE2 wide backend, bit-identical to ScalarW4
+    _mm_castps_si128,
+    // det-scan: allow(simd_type): Fast-mode SSE2 wide backend, bit-identical to ScalarW4
+    _mm_castsi128_ps,
+    // det-scan: allow(simd_type): Fast-mode SSE2 wide backend, bit-identical to ScalarW4
+    _mm_cmpeq_epi32,
+    // det-scan: allow(simd_type): Fast-mode SSE2 wide backend, bit-identical to ScalarW4
+    _mm_cmpeq_ps,
+    // det-scan: allow(simd_type): Fast-mode SSE2 wide backend, bit-identical to ScalarW4
+    _mm_cmpgt_ps,
+    // det-scan: allow(simd_type): Fast-mode SSE2 wide backend, bit-identical to ScalarW4
+    _mm_cmplt_ps,
+    // det-scan: allow(simd_type): Fast-mode SSE2 wide backend, bit-identical to ScalarW4
+    _mm_cvtepi32_ps,
+    // det-scan: allow(simd_type): Fast-mode SSE2 wide backend, bit-identical to ScalarW4
+    _mm_cvtsi128_si32,
+    // det-scan: allow(simd_type): Fast-mode SSE2 wide backend, bit-identical to ScalarW4
+    _mm_div_ps,
+    // det-scan: allow(simd_type): Fast-mode SSE2 wide backend, bit-identical to ScalarW4
+    _mm_loadu_ps,
+    // det-scan: allow(simd_type): Fast-mode SSE2 wide backend, bit-identical to ScalarW4
+    _mm_loadu_si128,
+    // det-scan: allow(simd_type): Fast-mode SSE2 wide backend, bit-identical to ScalarW4
+    _mm_max_ps,
+    // det-scan: allow(simd_type): Fast-mode SSE2 wide backend, bit-identical to ScalarW4
+    _mm_min_ps,
+    // det-scan: allow(simd_type): Fast-mode SSE2 wide backend, bit-identical to ScalarW4
+    _mm_movemask_ps,
+    // det-scan: allow(simd_type): Fast-mode SSE2 wide backend, bit-identical to ScalarW4
+    _mm_mul_ps,
+    // det-scan: allow(simd_type): Fast-mode SSE2 wide backend, bit-identical to ScalarW4
+    _mm_or_ps,
+    // det-scan: allow(simd_type): Fast-mode SSE2 wide backend, bit-identical to ScalarW4
+    _mm_or_si128,
+    // det-scan: allow(simd_type): Fast-mode SSE2 wide backend, bit-identical to ScalarW4
+    _mm_set1_epi32,
+    // det-scan: allow(simd_type): Fast-mode SSE2 wide backend, bit-identical to ScalarW4
+    _mm_set1_ps,
+    // det-scan: allow(simd_type): Fast-mode SSE2 wide backend, bit-identical to ScalarW4
+    _mm_setr_epi32,
+    // det-scan: allow(simd_type): Fast-mode SSE2 wide backend, bit-identical to ScalarW4
+    _mm_setzero_ps,
+    // det-scan: allow(simd_type): Fast-mode SSE2 wide backend, bit-identical to ScalarW4
+    _mm_setzero_si128,
+    // det-scan: allow(simd_type): Fast-mode SSE2 wide backend, bit-identical to ScalarW4
+    _mm_shuffle_ps,
+    // det-scan: allow(simd_type): Fast-mode SSE2 wide backend, bit-identical to ScalarW4
+    _mm_sqrt_ps,
+    // det-scan: allow(simd_type): Fast-mode SSE2 wide backend, bit-identical to ScalarW4
+    _mm_storeu_ps,
+    // det-scan: allow(simd_type): Fast-mode SSE2 wide backend, bit-identical to ScalarW4
+    _mm_sub_ps,
+    // det-scan: allow(simd_type): Fast-mode SSE2 wide backend, bit-identical to ScalarW4
+    _mm_unpackhi_ps,
+    // det-scan: allow(simd_type): Fast-mode SSE2 wide backend, bit-identical to ScalarW4
+    _mm_unpacklo_ps,
+    // det-scan: allow(simd_type): Fast-mode SSE2 wide backend, bit-identical to ScalarW4
+    _mm_xor_ps,
+};
+
+use super::{BodyStateW, QuatW, SimdWide, Vec3W};
+use crate::solver::sync_buf::SyncSlice;
+use crate::solver::{BODY_STATE_DYNAMIC, BodyState};
+
+/// 4-wide SSE2 register wrapper.
+#[derive(Clone, Copy)]
+// det-scan: allow(simd_type): Fast-mode SSE2 wide backend, bit-identical to ScalarW4
+pub(crate) struct Sse2Float(pub __m128);
+
+/// 4-wide SSE2 backend.
+#[derive(Clone, Copy)]
+pub(crate) struct Sse2W4;
+
+#[inline(always)]
+fn transpose4(
+    r0: Sse2Float,
+    r1: Sse2Float,
+    r2: Sse2Float,
+    r3: Sse2Float,
+) -> (Sse2Float, Sse2Float, Sse2Float, Sse2Float) {
+    // SAFETY: SSE2 is guaranteed on x86_64.
+    unsafe {
+        // det-scan: allow(simd_type): Fast-mode SSE2 transpose, lane-exact
+        let t0 = _mm_unpacklo_ps(r0.0, r2.0);
+        // det-scan: allow(simd_type): Fast-mode SSE2 transpose, lane-exact
+        let t1 = _mm_unpacklo_ps(r1.0, r3.0);
+        // det-scan: allow(simd_type): Fast-mode SSE2 transpose, lane-exact
+        let t2 = _mm_unpackhi_ps(r0.0, r2.0);
+        // det-scan: allow(simd_type): Fast-mode SSE2 transpose, lane-exact
+        let t3 = _mm_unpackhi_ps(r1.0, r3.0);
+        (
+            // det-scan: allow(simd_type): Fast-mode SSE2 transpose, lane-exact
+            Sse2Float(_mm_unpacklo_ps(t0, t1)),
+            // det-scan: allow(simd_type): Fast-mode SSE2 transpose, lane-exact
+            Sse2Float(_mm_unpackhi_ps(t0, t1)),
+            // det-scan: allow(simd_type): Fast-mode SSE2 transpose, lane-exact
+            Sse2Float(_mm_unpacklo_ps(t2, t3)),
+            // det-scan: allow(simd_type): Fast-mode SSE2 transpose, lane-exact
+            Sse2Float(_mm_unpackhi_ps(t2, t3)),
+        )
+    }
+}
+
+static IDENTITY_STATE: BodyState = BodyState::IDENTITY;
+
+#[inline(always)]
+fn load_body_f32_ptr(states: SyncSlice<'_, BodyState>, index: i32) -> *const f32 {
+    if index == 0 {
+        (&raw const IDENTITY_STATE).cast::<f32>()
+    } else {
+        let idx = (index - 1) as usize;
+        debug_assert!(idx < states.len());
+        // SAFETY: index is within bounds of `states`.
+        unsafe { states.as_ptr().add(idx).cast::<f32>() }
+    }
+}
+
+impl SimdWide for Sse2W4 {
+    const LANES: usize = 4;
+    type Float = Sse2Float;
+
+    #[inline(always)]
+    fn zero() -> Self::Float {
+        // SAFETY: SSE2 is guaranteed on x86_64.
+        // det-scan: allow(simd_type): Fast-mode SSE2 wide backend, bit-identical to ScalarW4
+        Sse2Float(unsafe { _mm_setzero_ps() })
+    }
+
+    #[inline(always)]
+    fn splat(scalar: f32) -> Self::Float {
+        // SAFETY: SSE2 is guaranteed on x86_64.
+        // det-scan: allow(simd_type): Fast-mode SSE2 wide backend, bit-identical to ScalarW4
+        Sse2Float(unsafe { _mm_set1_ps(scalar) })
+    }
+
+    #[inline(always)]
+    fn load(data: &[f32]) -> Self::Float {
+        debug_assert!(data.len() >= 4);
+        // SAFETY: caller guarantees at least 4 f32 elements; `_mm_loadu_ps` allows unaligned reads.
+        // det-scan: allow(simd_type): Fast-mode SSE2 wide backend, bit-identical to ScalarW4
+        Sse2Float(unsafe { _mm_loadu_ps(data.as_ptr()) })
+    }
+
+    #[inline(always)]
+    fn store(data: &mut [f32], v: Self::Float) {
+        debug_assert!(data.len() >= 4);
+        // SAFETY: caller guarantees at least 4 f32 elements; `_mm_storeu_ps` allows unaligned writes.
+        // det-scan: allow(simd_type): Fast-mode SSE2 wide backend, bit-identical to ScalarW4
+        unsafe { _mm_storeu_ps(data.as_mut_ptr(), v.0) }
+    }
+
+    #[inline(always)]
+    fn from_i32_lanes(data: &[i32]) -> Self::Float {
+        debug_assert!(data.len() >= 4);
+        // SAFETY: caller guarantees at least 4 i32 elements.
+        unsafe {
+            // det-scan: allow(simd_type): Fast-mode SSE2 wide backend, bit-identical to ScalarW4
+            let ints = _mm_loadu_si128(data.as_ptr().cast::<__m128i>());
+            // det-scan: allow(simd_type): Fast-mode SSE2 wide backend, bit-identical to ScalarW4
+            Sse2Float(_mm_cvtepi32_ps(ints))
+        }
+    }
+
+    #[inline(always)]
+    fn neg(a: Self::Float) -> Self::Float {
+        // SAFETY: SSE2 is guaranteed on x86_64.
+        // det-scan: allow(simd_type): Fast-mode SSE2 wide backend, bit-identical to ScalarW4
+        Sse2Float(unsafe { _mm_xor_ps(a.0, _mm_set1_ps(-0.0)) })
+    }
+
+    #[inline(always)]
+    fn abs(a: Self::Float) -> Self::Float {
+        // SAFETY: SSE2 is guaranteed on x86_64.
+        // det-scan: allow(simd_type): Fast-mode SSE2 wide backend, bit-identical to ScalarW4
+        Sse2Float(unsafe { _mm_andnot_ps(_mm_set1_ps(-0.0), a.0) })
+    }
+
+    #[inline(always)]
+    fn add(a: Self::Float, b: Self::Float) -> Self::Float {
+        // SAFETY: SSE2 is guaranteed on x86_64.
+        // det-scan: allow(simd_type): Fast-mode SSE2 wide backend, bit-identical to ScalarW4
+        Sse2Float(unsafe { _mm_add_ps(a.0, b.0) })
+    }
+
+    #[inline(always)]
+    fn sub(a: Self::Float, b: Self::Float) -> Self::Float {
+        // SAFETY: SSE2 is guaranteed on x86_64.
+        // det-scan: allow(simd_type): Fast-mode SSE2 wide backend, bit-identical to ScalarW4
+        Sse2Float(unsafe { _mm_sub_ps(a.0, b.0) })
+    }
+
+    #[inline(always)]
+    fn mul(a: Self::Float, b: Self::Float) -> Self::Float {
+        // SAFETY: SSE2 is guaranteed on x86_64.
+        // det-scan: allow(simd_type): Fast-mode SSE2 wide backend, bit-identical to ScalarW4
+        Sse2Float(unsafe { _mm_mul_ps(a.0, b.0) })
+    }
+
+    #[inline(always)]
+    fn div(a: Self::Float, b: Self::Float) -> Self::Float {
+        // SAFETY: SSE2 is guaranteed on x86_64.
+        // det-scan: allow(simd_type): Fast-mode SSE2 wide backend, bit-identical to ScalarW4
+        Sse2Float(unsafe { _mm_div_ps(a.0, b.0) })
+    }
+
+    #[inline(always)]
+    fn sqrt(a: Self::Float) -> Self::Float {
+        // SAFETY: SSE2 is guaranteed on x86_64.
+        // det-scan: allow(simd_type): Fast-mode SSE2 wide backend, bit-identical to ScalarW4
+        Sse2Float(unsafe { _mm_sqrt_ps(a.0) })
+    }
+
+    #[inline(always)]
+    fn min(a: Self::Float, b: Self::Float) -> Self::Float {
+        // SAFETY: SSE2 `minps` returns `a < b ? a : b`, matching ScalarW4.
+        // det-scan: allow(simd_type): Fast-mode SSE2 wide backend, bit-identical to ScalarW4
+        Sse2Float(unsafe { _mm_min_ps(a.0, b.0) })
+    }
+
+    #[inline(always)]
+    fn max(a: Self::Float, b: Self::Float) -> Self::Float {
+        // SAFETY: SSE2 `maxps` returns `a > b ? a : b`, matching ScalarW4.
+        // det-scan: allow(simd_type): Fast-mode SSE2 wide backend, bit-identical to ScalarW4
+        Sse2Float(unsafe { _mm_max_ps(a.0, b.0) })
+    }
+
+    #[inline(always)]
+    fn and(a: Self::Float, b: Self::Float) -> Self::Float {
+        // SAFETY: SSE2 is guaranteed on x86_64.
+        // det-scan: allow(simd_type): Fast-mode SSE2 wide backend, bit-identical to ScalarW4
+        Sse2Float(unsafe { _mm_and_ps(a.0, b.0) })
+    }
+
+    #[inline(always)]
+    fn or(a: Self::Float, b: Self::Float) -> Self::Float {
+        // SAFETY: SSE2 is guaranteed on x86_64.
+        // det-scan: allow(simd_type): Fast-mode SSE2 wide backend, bit-identical to ScalarW4
+        Sse2Float(unsafe { _mm_or_ps(a.0, b.0) })
+    }
+
+    #[inline(always)]
+    fn soft_mask(index_a: &[i32], index_b: &[i32]) -> Self::Float {
+        debug_assert!(index_a.len() >= 4 && index_b.len() >= 4);
+        // SAFETY: caller guarantees 4 i32 entries per slice.
+        unsafe {
+            // det-scan: allow(simd_type): Fast-mode SSE2 wide backend, bit-identical to ScalarW4
+            let zero = _mm_setzero_si128();
+            // det-scan: allow(simd_type): Fast-mode SSE2 wide backend, bit-identical to ScalarW4
+            let a = _mm_cmpeq_epi32(_mm_loadu_si128(index_a.as_ptr().cast::<__m128i>()), zero);
+            // det-scan: allow(simd_type): Fast-mode SSE2 wide backend, bit-identical to ScalarW4
+            let b = _mm_cmpeq_epi32(_mm_loadu_si128(index_b.as_ptr().cast::<__m128i>()), zero);
+            // det-scan: allow(simd_type): Fast-mode SSE2 wide backend, bit-identical to ScalarW4
+            Sse2Float(_mm_castsi128_ps(_mm_or_si128(a, b)))
+        }
+    }
+
+    #[inline(always)]
+    fn gt(a: Self::Float, b: Self::Float) -> Self::Float {
+        // SAFETY: SSE2 is guaranteed on x86_64.
+        // det-scan: allow(simd_type): Fast-mode SSE2 wide backend, bit-identical to ScalarW4
+        Sse2Float(unsafe { _mm_cmpgt_ps(a.0, b.0) })
+    }
+
+    #[inline(always)]
+    fn lt(a: Self::Float, b: Self::Float) -> Self::Float {
+        // SAFETY: SSE2 is guaranteed on x86_64.
+        // det-scan: allow(simd_type): Fast-mode SSE2 wide backend, bit-identical to ScalarW4
+        Sse2Float(unsafe { _mm_cmplt_ps(a.0, b.0) })
+    }
+
+    #[inline(always)]
+    fn all_zero(a: Self::Float) -> bool {
+        // SAFETY: SSE2 is guaranteed on x86_64.
+        // det-scan: allow(simd_type): Fast-mode SSE2 wide backend, bit-identical to ScalarW4
+        unsafe { _mm_movemask_ps(_mm_cmpeq_ps(a.0, _mm_setzero_ps())) == 0xF }
+    }
+
+    #[inline(always)]
+    fn any_true(mask: Self::Float) -> bool {
+        // SAFETY: SSE2 is guaranteed on x86_64.
+        // det-scan: allow(simd_type): Fast-mode SSE2 wide backend, bit-identical to ScalarW4
+        unsafe { _mm_movemask_ps(mask.0) != 0 }
+    }
+
+    #[inline(always)]
+    fn blend(a: Self::Float, b: Self::Float, mask: Self::Float) -> Self::Float {
+        // SAFETY: SSE2 is guaranteed on x86_64.
+        // det-scan: allow(simd_type): Fast-mode SSE2 wide backend, bit-identical to ScalarW4
+        Sse2Float(unsafe { _mm_or_ps(_mm_and_ps(mask.0, b.0), _mm_andnot_ps(mask.0, a.0)) })
+    }
+
+    #[inline(always)]
+    fn embed_index(value: Self::Float, base_index: i32, bit_count: u32) -> Self::Float {
+        let mask = (1i32 << bit_count) - 1;
+        // SAFETY: SSE2 is guaranteed on x86_64.
+        unsafe {
+            // det-scan: allow(simd_type): Fast-mode SSE2 embed index, bit-identical to ScalarW4
+            let index = _mm_add_epi32(_mm_set1_epi32(base_index), _mm_setr_epi32(0, 1, 2, 3));
+            // det-scan: allow(simd_type): Fast-mode SSE2 embed index, bit-identical to ScalarW4
+            let clear_low = _mm_castsi128_ps(_mm_set1_epi32(!mask));
+            // det-scan: allow(simd_type): Fast-mode SSE2 embed index, bit-identical to ScalarW4
+            Sse2Float(_mm_or_ps(_mm_and_ps(value.0, clear_low), _mm_castsi128_ps(index)))
+        }
+    }
+
+    #[inline(always)]
+    fn min_index(a: Self::Float, bit_count: u32) -> usize {
+        let mask = (1u32 << bit_count) - 1;
+        // SAFETY: SSE2 is guaranteed on x86_64.
+        unsafe {
+            // det-scan: allow(simd_type): Fast-mode SSE2 min index, bit-identical to ScalarW4
+            let m1 = _mm_min_ps(a.0, _mm_shuffle_ps(a.0, a.0, 0xB1));
+            // det-scan: allow(simd_type): Fast-mode SSE2 min index, bit-identical to ScalarW4
+            let m2 = _mm_min_ps(m1, _mm_shuffle_ps(m1, m1, 0x4E));
+            // det-scan: allow(simd_type): Fast-mode SSE2 min index, bit-identical to ScalarW4
+            (_mm_cvtsi128_si32(_mm_castps_si128(m2)) as u32 & mask) as usize
+        }
+    }
+
+    #[inline(always)]
+    fn gather_bodies(states: SyncSlice<'_, BodyState>, indices: &[i32]) -> BodyStateW<Self> {
+        let p0 = load_body_f32_ptr(states, indices[0]);
+        let p1 = load_body_f32_ptr(states, indices[1]);
+        let p2 = load_body_f32_ptr(states, indices[2]);
+        let p3 = load_body_f32_ptr(states, indices[3]);
+        // SAFETY: `BodyState` is `#[repr(C, align(64))]` with 16 `f32`-sized slots.
+        unsafe {
+            let (vx, vy, vz, _) = transpose4(
+                // det-scan: allow(simd_type): Fast-mode SSE2 gather, bit-identical to ScalarW4
+                Sse2Float(_mm_loadu_ps(p0)),
+                // det-scan: allow(simd_type): Fast-mode SSE2 gather, bit-identical to ScalarW4
+                Sse2Float(_mm_loadu_ps(p1)),
+                // det-scan: allow(simd_type): Fast-mode SSE2 gather, bit-identical to ScalarW4
+                Sse2Float(_mm_loadu_ps(p2)),
+                // det-scan: allow(simd_type): Fast-mode SSE2 gather, bit-identical to ScalarW4
+                Sse2Float(_mm_loadu_ps(p3)),
+            );
+            let (wx, wy, wz, _) = transpose4(
+                // det-scan: allow(simd_type): Fast-mode SSE2 gather, bit-identical to ScalarW4
+                Sse2Float(_mm_loadu_ps(p0.add(4))),
+                // det-scan: allow(simd_type): Fast-mode SSE2 gather, bit-identical to ScalarW4
+                Sse2Float(_mm_loadu_ps(p1.add(4))),
+                // det-scan: allow(simd_type): Fast-mode SSE2 gather, bit-identical to ScalarW4
+                Sse2Float(_mm_loadu_ps(p2.add(4))),
+                // det-scan: allow(simd_type): Fast-mode SSE2 gather, bit-identical to ScalarW4
+                Sse2Float(_mm_loadu_ps(p3.add(4))),
+            );
+            let (dpx, dpy, dpz, _) = transpose4(
+                // det-scan: allow(simd_type): Fast-mode SSE2 gather, bit-identical to ScalarW4
+                Sse2Float(_mm_loadu_ps(p0.add(8))),
+                // det-scan: allow(simd_type): Fast-mode SSE2 gather, bit-identical to ScalarW4
+                Sse2Float(_mm_loadu_ps(p1.add(8))),
+                // det-scan: allow(simd_type): Fast-mode SSE2 gather, bit-identical to ScalarW4
+                Sse2Float(_mm_loadu_ps(p2.add(8))),
+                // det-scan: allow(simd_type): Fast-mode SSE2 gather, bit-identical to ScalarW4
+                Sse2Float(_mm_loadu_ps(p3.add(8))),
+            );
+            let (dqx, dqy, dqz, dqs) = transpose4(
+                // det-scan: allow(simd_type): Fast-mode SSE2 gather, bit-identical to ScalarW4
+                Sse2Float(_mm_loadu_ps(p0.add(12))),
+                // det-scan: allow(simd_type): Fast-mode SSE2 gather, bit-identical to ScalarW4
+                Sse2Float(_mm_loadu_ps(p1.add(12))),
+                // det-scan: allow(simd_type): Fast-mode SSE2 gather, bit-identical to ScalarW4
+                Sse2Float(_mm_loadu_ps(p2.add(12))),
+                // det-scan: allow(simd_type): Fast-mode SSE2 gather, bit-identical to ScalarW4
+                Sse2Float(_mm_loadu_ps(p3.add(12))),
+            );
+            BodyStateW {
+                v: Vec3W { x: vx, y: vy, z: vz },
+                w: Vec3W { x: wx, y: wy, z: wz },
+                dp: Vec3W {
+                    x: dpx,
+                    y: dpy,
+                    z: dpz,
+                },
+                dq: QuatW {
+                    v: Vec3W {
+                        x: dqx,
+                        y: dqy,
+                        z: dqz,
+                    },
+                    s: dqs,
+                },
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn scatter_bodies(states: SyncSlice<'_, BodyState>, indices: &[i32], body: &BodyStateW<Self>) {
+        let zero = Self::zero();
+        let (v0, v1, v2, v3) = transpose4(body.v.x, body.v.y, body.v.z, zero);
+        let (w0, w1, w2, w3) = transpose4(body.w.x, body.w.y, body.w.z, zero);
+        let vs = [v0, v1, v2, v3];
+        let ws = [w0, w1, w2, w3];
+        for lane in 0..4 {
+            let idx = indices[lane];
+            if idx == 0 {
+                continue;
+            }
+            let slot = (idx - 1) as usize;
+            debug_assert!(slot < states.len());
+            // SAFETY: graph coloring guarantees exclusive access to dynamic bodies in this color;
+            // offsets 0..4 (`v` + `pad0`) and 4..8 (`w` + `pad1`) are `f32` fields, `flags` at offset 11 is untouched.
+            unsafe {
+                let p = states.as_mut_ptr().add(slot);
+                let flags = core::ptr::addr_of!((*p).flags).read();
+                if (flags & BODY_STATE_DYNAMIC) == 0 {
+                    continue;
+                }
+                let dst = p.cast::<f32>();
+                // det-scan: allow(simd_type): Fast-mode SSE2 scatter, bit-identical to ScalarW4
+                _mm_storeu_ps(dst, vs[lane].0);
+                // det-scan: allow(simd_type): Fast-mode SSE2 scatter, bit-identical to ScalarW4
+                _mm_storeu_ps(dst.add(4), ws[lane].0);
+            }
+        }
+    }
+}

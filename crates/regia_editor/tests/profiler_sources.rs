@@ -48,6 +48,15 @@ fn profiler() -> FrameProfiler {
         .clone()
 }
 
+/// Serializes tests that inspect frames on the shared process-wide [`FrameProfiler`] so
+/// concurrent `end_frame` calls from sibling tests do not flush another test's spans.
+fn lock_profiler_frames() -> std::sync::MutexGuard<'static, ()> {
+    static FRAME_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    FRAME_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 fn project(tag: &str) -> PathBuf {
     let dir = regia_test_utils::unique_temp_dir(tag);
     std::fs::create_dir_all(dir.join("assets/levels")).expect("assets");
@@ -110,6 +119,7 @@ fn play_hands_off_work_system() {
 
 #[test]
 fn a_play_only_span_shows_under_the_play_source_and_not_the_edit_source() {
+    let _frame_guard = lock_profiler_frames();
     let profiler = profiler();
     let dir = project("profiler-src-pie");
     let mut app = edit_app(&dir);
@@ -346,5 +356,134 @@ fn a_pie_server_process_is_profiled_over_the_protocol() {
     }
     assert_eq!(status, "disconnected");
     profiler_source::set_source(world, ProfilerSource::Edit).expect("back to edit");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn loader_audio_and_render_threads_attribute_spans_to_the_requesting_play_context() {
+    use regia_asset::{
+        AssetId, AssetLoadError, AssetLoader, AssetManifest, AssetServer, AssetServerSettings, AssetTypeTag,
+        COOKED_FORMAT_VERSION, CookedHeader, LoadContext, ManifestEntry, cooked_cache_dir, cooked_file_name,
+        encode_cooked_file, pack_importer_version,
+    };
+    use regia_audio::{Audio, AudioSettings};
+    use regia_core::id::TypePathHash;
+    use regia_render::{FrameRenderer, RenderDevice, RenderThreadSettings, with_render_thread};
+
+    struct ProbeAsset;
+    struct ProbeLoader;
+    impl AssetLoader for ProbeLoader {
+        type Asset = ProbeAsset;
+        fn type_tag(&self) -> AssetTypeTag {
+            AssetTypeTag(TypePathHash::of("profiler_sources_test::ProbeAsset"))
+        }
+        fn load(&self, _payload: &[u8], _ctx: &mut LoadContext<'_>) -> Result<ProbeAsset, AssetLoadError> {
+            Ok(ProbeAsset)
+        }
+    }
+
+    let _frame_guard = lock_profiler_frames();
+    let profiler = profiler();
+    let device = RenderDevice::shared_headless().expect("headless GPU");
+    let mut renderer = FrameRenderer::new();
+    let dir = project("profiler-src-thread-hop");
+    let id = AssetId::new_random();
+    let platform = regia_asset::current_platform();
+    let cache = cooked_cache_dir(&dir, &platform);
+    std::fs::create_dir_all(&cache).expect("cache dir");
+    let header = CookedHeader {
+        format_version: COOKED_FORMAT_VERSION,
+        type_tag: TypePathHash::of("profiler_sources_test::ProbeAsset"),
+        asset_id: id,
+        importer_version: pack_importer_version(1, 0, 0),
+        dependencies: Vec::new(),
+        payload_len: 4,
+    };
+    let cooked = encode_cooked_file(&header, b"test").expect("encode cooked");
+    std::fs::write(cache.join(cooked_file_name(id)), &cooked).expect("write cooked");
+    let manifest = AssetManifest {
+        entries: vec![ManifestEntry {
+            path: "assets/probe.bin".into(),
+            id,
+            type_path: "profiler_sources_test::ProbeAsset".into(),
+        }],
+    };
+    manifest.write_to_cache(&cache).expect("write manifest");
+    // Discard setup spans before opening the measured frame.
+    profiler.end_frame();
+
+    // 1. Asset loader worker (regia-io pool) attributes `asset_load` to the requesting play context.
+    let mut server = AssetServer::open(AssetServerSettings {
+        project_root: dir.clone(),
+        platform,
+        content_dir: None,
+    })
+    .expect("open server");
+    server.register_loader(ProbeLoader);
+    {
+        let _play = regia_core::profiling::flame_context("pie_frame");
+        let _handle = server.load::<ProbeAsset>(id);
+    }
+    server.wait_for_loads();
+
+    // 2. Audio callback thread attributes `audio_callback` to the requesting play context.
+    let mut audio = Audio::new(&AudioSettings {
+        headless: true,
+        ..AudioSettings::default()
+    });
+    {
+        let _play = regia_core::profiling::flame_context("pie_frame");
+        audio.drain();
+    }
+    std::thread::Builder::new()
+        .name("regia-audio-cb".into())
+        .spawn(move || {
+            audio.render_offline(256).expect("offline render");
+        })
+        .and_then(|h| h.join().map_err(|_| std::io::Error::other("panicked")))
+        .expect("audio thread");
+
+    // 3. Render thread (`regia-render`) attributes work to the requesting play context.
+    with_render_thread(&mut renderer, &device, RenderThreadSettings::default(), |host| {
+        let _play = regia_core::profiling::flame_context("pie_render");
+        host.with_renderer(|_| {
+            let _span = tracing::info_span!("render_thread_probe").entered();
+        })
+        .expect("render call");
+    })
+    .expect("render thread");
+
+    profiler.end_frame();
+    let graph = profiler.flame_graph(1);
+    fn collect_descendants<'a>(node: &'a regia_core::profiling::FlameNode, out: &mut Vec<&'a str>) {
+        for child in &node.children {
+            out.push(child.name);
+            collect_descendants(child, out);
+        }
+    }
+    let descendant_names = |root_name: &str| -> Vec<&str> {
+        let mut out = Vec::new();
+        for node in graph.roots.iter().filter(|n| n.name == root_name) {
+            collect_descendants(node, &mut out);
+        }
+        out
+    };
+    let pie_descendants = descendant_names("pie_frame");
+    assert!(
+        pie_descendants.contains(&"asset_load"),
+        "expected asset_load under pie_frame; pie_frame descendants={pie_descendants:?}; roots={:?}",
+        graph.roots.iter().map(|r| r.name).collect::<Vec<_>>()
+    );
+    assert!(
+        pie_descendants.contains(&"audio_callback"),
+        "expected audio_callback under pie_frame; pie_frame descendants={pie_descendants:?}; roots={:?}",
+        graph.roots.iter().map(|r| r.name).collect::<Vec<_>>()
+    );
+    let render_descendants = descendant_names("pie_render");
+    assert!(
+        render_descendants.contains(&"render_thread_probe"),
+        "expected render_thread_probe under pie_render; pie_render descendants={render_descendants:?}; roots={:?}",
+        graph.roots.iter().map(|r| r.name).collect::<Vec<_>>()
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }

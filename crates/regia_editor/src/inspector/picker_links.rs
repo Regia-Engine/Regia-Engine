@@ -67,6 +67,8 @@ pub enum PickerRequest {
     Referencers(String),
     /// Copy the asset of the field at this reflect path to a new file and repoint the field.
     MakeUnique(String),
+    /// Copy the asset of the field at this reflect path into the entity and repoint the field.
+    MakeUniqueEmbedded(String),
     /// Save a linear color as a swatch.
     SaveSwatch([f32; 4]),
     /// Remove the saved swatch at this index.
@@ -257,6 +259,11 @@ pub fn run_requests(world: &mut World, entity: Entity, component: &str, requests
             PickerRequest::MakeUnique(path) => {
                 if let Err(err) = super::make_unique::make_unique(world, entity, component, &path) {
                     tracing::warn!(target: "regia_editor", "make unique: {}", err.message);
+                }
+            }
+            PickerRequest::MakeUniqueEmbedded(path) => {
+                if let Err(err) = super::make_unique::make_unique_embedded(world, entity, component, &path) {
+                    tracing::warn!(target: "regia_editor", "embed a copy: {}", err.message);
                 }
             }
             PickerRequest::SaveSwatch(rgba) => save_swatch(world, rgba),

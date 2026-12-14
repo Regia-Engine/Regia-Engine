@@ -689,10 +689,10 @@ pub fn package(
     }
     package::write_build_info(&staging, project_dir, manifest, extra)?;
 
-    package::check_package_hygiene(project_dir, &staging, args.profile)?;
+    package::check_package_hygiene(project_dir, &staging, args.profile, None)?;
 
     if fmt == Format::Dir {
-        package::final_artifact_hook(project_dir, &staging, args.profile, &[])?;
+        package::final_artifact_hook(project_dir, &staging, args.profile, &[], None)?;
         outln!("{}", staging.display());
         return Ok(staging);
     }
@@ -705,7 +705,7 @@ pub fn package(
         package::write_tarball(&tarball, &out_dir, &slug)?;
         tarball
     };
-    package::final_artifact_hook(project_dir, &archive, args.profile, &[format!("{slug}/")])?;
+    package::final_artifact_hook(project_dir, &archive, args.profile, &[format!("{slug}/")], None)?;
     outln!("{}", archive.display());
     Ok(archive)
 }

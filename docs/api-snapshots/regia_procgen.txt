@@ -632,7 +632,13 @@ biome::WaterLevel impl Clone	derive(Clone)
 biome::WaterLevel impl Copy	derive(Copy)
 biome::WaterLevel impl Debug	derive(Debug)
 biome::WaterLevel impl PartialEq	derive(PartialEq)
-biome::WaterSnap	pub struct WaterSnap { pub levels: Vec<WaterLevel>, pub ribbons: Vec<Vec<[f32; 2]>> }
+biome::WaterOutlineLake	pub struct WaterOutlineLake { pub level: f32, pub outline: Vec<[f32; 2]>, pub holes: Vec<Vec<[f32; 2]>> }
+biome::WaterOutlineLake impl Clone	derive(Clone)
+biome::WaterOutlineLake impl Debug	derive(Debug)
+biome::WaterOutlineLake impl Default	derive(Default)
+biome::WaterOutlineLake impl PartialEq	derive(PartialEq)
+biome::WaterOutlineLake::covers	pub fn covers(&self, _: f32, _: f32, _: f32) -> bool
+biome::WaterSnap	pub struct WaterSnap { pub levels: Vec<WaterLevel>, pub ribbons: Vec<Vec<[f32; 2]>>, pub lakes: Vec<WaterOutlineLake> }
 biome::WaterSnap impl Clone	derive(Clone)
 biome::WaterSnap impl Debug	derive(Debug)
 biome::WaterSnap impl Default	derive(Default)
@@ -968,6 +974,7 @@ biome::pipeline	pub mod pipeline
 biome::water	pub mod water
 biome::water::WaterField	pub use biome::WaterField
 biome::water::WaterLevel	pub use biome::WaterLevel
+biome::water::WaterOutlineLake	pub use biome::WaterOutlineLake
 biome::water::WaterSnap	pub use biome::WaterSnap
 cook	pub mod cook
 cook::EditorOnlyStrip	pub struct EditorOnlyStrip { pub generators: Vec<Guid>, pub entities: usize }

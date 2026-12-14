@@ -123,6 +123,18 @@ impl Editor {
                     command.env_remove(format!("{prefix}{name}"));
                 }
             }
+            // KI-TD-017 (ADR-12191): the card passes export `REGIA_REQUIRE_ADAPTER=1`, which now
+            // also rejects a CPU adapter. This test chose the software driver itself, so an active
+            // inherited value becomes `any`: a missing adapter still fails, lavapipe is allowed.
+            let mut required = false;
+            for prefix in ["REGIA_", "FERRITE_"] {
+                let key = format!("{prefix}REQUIRE_ADAPTER");
+                required |= std::env::var_os(&key).is_some_and(|v| !v.is_empty() && v != "0");
+                command.env_remove(key);
+            }
+            if required {
+                command.env("REGIA_REQUIRE_ADAPTER", "any");
+            }
         }
         let mut child: Child = command
             .arg("--project")
@@ -345,6 +357,37 @@ fn quit_request_autosaves_like_the_windowed_editor() {
     );
 }
 
+/// `--headless --project` on a project that needs an upgrade has no dialog to confirm it. The
+/// editor must not run on with no project open and end with status 0: it refuses before its ready
+/// line, names the reason on stderr, and changes no file.
+#[test]
+fn an_older_project_ends_the_headless_editor_with_a_nonzero_status() {
+    let fixture = Fixture::new("headless-editor-old-project");
+    let manifest = "[project]\nname = \"Headless\"\nid = \"com.example.headless\"\nengine = \"0.6\"\n";
+    std::fs::write(fixture.0.join("Regia.toml"), manifest).expect("older manifest");
+    let mut editor = Editor::start_with(&fixture, &["--no-gpu", "--exit-after-frames", "3"], &[]);
+    let status = editor.wait();
+    let log = fixture.log();
+    assert_ne!(
+        status.code(),
+        Some(0),
+        "an unopened --project must fail; stderr:\n{log}"
+    );
+    assert!(
+        log.contains("upgrade_required"),
+        "stderr names the reason:\n{log}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(fixture.0.join("Regia.toml")).expect("manifest"),
+        manifest,
+        "headless never migrates without a confirmation"
+    );
+    assert!(
+        !fixture.0.join(".regia/agent/endpoint.json").exists(),
+        "the refused editor leaves no endpoint advertisement behind"
+    );
+}
+
 /// The software Vulkan driver's manifest, when this machine has one.
 fn lavapipe_icd() -> Option<String> {
     let dir = std::fs::read_dir("/usr/share/vulkan/icd.d").ok()?;
@@ -397,6 +440,247 @@ fn views_render_offscreen_on_the_software_adapter() {
     assert_eq!(shot["height"], 720);
     let out = call(&mut client, "agent.shutdown", json!({ "save": false }));
     assert_eq!(out["saved"], json!([]));
+    assert_eq!(editor.wait().code(), Some(0), "stderr:\n{}", fixture.log());
+}
+
+/// The saved Android dev reuse profile survives the real editor agent path (ADR-11360).
+#[test]
+fn parity16_launch_profiles_agent_smoke() {
+    let fixture = Fixture::new("parity16-headless-profiles");
+    let mut editor = Editor::start_with(&fixture, &[], &[]);
+    let ready = editor.event("ready", &fixture);
+    assert!(
+        ready["adapter"].is_object(),
+        "GPU smoke requires an adapter: {ready}"
+    );
+    let mut client = connect(&fixture);
+    let profile = json!({
+        "name":"Reuse", "target":"android", "build_profile":"dev", "cook":"incremental",
+        "package":false, "device":"parity16-test-device", "start_level":null,
+        "extra_arguments":["--seed", "7"]
+    });
+    let saved = call(
+        &mut client,
+        "editor.launch_profiles",
+        json!({"op":"save", "profile":profile, "open":true}),
+    );
+    assert_eq!(saved["profiles"], json!([profile]));
+    let condition = json!({"resource":"Time", "path":"frame", "op":"gte", "value":1});
+    let waited = call(
+        &mut client,
+        "play.wait_until",
+        json!({"condition":condition, "timeout_ms":120_000}),
+    );
+    assert_eq!(waited["satisfied"], true, "{waited}");
+    let expected = call(
+        &mut client,
+        "play.expect",
+        json!({"assertions":[{"name":"editor frames advance", "condition":condition}]}),
+    );
+    assert_eq!(expected["pass"], true, "{expected}");
+    let shot = call(
+        &mut client,
+        "seeing.screenshot",
+        json!({"target":"window", "timeout_ms":600_000}),
+    );
+    assert_eq!(shot["width"], 1280);
+    assert_eq!(shot["height"], 720);
+    assert!(shot["png_base64"].as_str().is_some_and(|png| !png.is_empty()));
+    assert_eq!(
+        call(&mut client, "editor.launch_profiles", json!({"op":"list"}))["profiles"],
+        json!([profile])
+    );
+    call(&mut client, "agent.shutdown", json!({"save":false}));
+    assert_eq!(editor.wait().code(), Some(0), "stderr:\n{}", fixture.log());
+}
+
+/// The code-reload method and palette alias share their refusal in the real editor process.
+#[test]
+fn parity17_launch_code_reload_agent_smoke() {
+    let fixture = Fixture::new("parity17-headless-code-reload");
+    let mut editor = Editor::start_with(&fixture, &[], &[]);
+    let ready = editor.event("ready", &fixture);
+    assert!(
+        ready["adapter"].is_object(),
+        "the smoke requires an adapter: {ready}"
+    );
+    let mut client = connect(&fixture);
+    let before = call(&mut client, "editor.launch_status", json!({}));
+    assert_eq!(before["id"], Value::Null, "no launch was started: {before}");
+    assert_eq!(
+        before["code_reload"],
+        Value::Null,
+        "no launch has reload counters: {before}"
+    );
+    let direct = error_code(client.call("editor.launch_reload_code", json!({})));
+    assert_eq!(direct, "launch_reload_not_running");
+    assert_eq!(
+        error_code(client.call("editor.command", json!({"run":"launch.reload_code"}))),
+        direct,
+        "the palette alias reaches the same method"
+    );
+    let status = call(&mut client, "editor.launch_status", json!({}));
+    assert_eq!(status["state"], "idle", "{status}");
+    assert_eq!(status["running"], false, "{status}");
+    assert_eq!(
+        status, before,
+        "refused reloads preserve the complete launch status"
+    );
+    let condition = json!({"resource":"Time", "path":"frame", "op":"gte", "value":1});
+    let waited = call(
+        &mut client,
+        "play.wait_until",
+        json!({"condition":condition, "timeout_ms":120_000}),
+    );
+    assert_eq!(waited["satisfied"], true, "{waited}");
+    let expected = call(
+        &mut client,
+        "play.expect",
+        json!({"assertions":[{"name":"editor frames advance after reload refusal", "condition":condition}]}),
+    );
+    assert_eq!(expected["pass"], true, "{expected}");
+    let shot = call(
+        &mut client,
+        "seeing.screenshot",
+        json!({"target":"window", "timeout_ms":600_000}),
+    );
+    assert_eq!(shot["width"], 1280);
+    assert_eq!(shot["height"], 720);
+    assert!(shot["png_base64"].as_str().is_some_and(|png| !png.is_empty()));
+    call(&mut client, "agent.shutdown", json!({"save":false}));
+    assert_eq!(editor.wait().code(), Some(0), "stderr:\n{}", fixture.log());
+}
+
+/// P-236 must affect the normal terrain draw as well as the active sculpt preview.
+/// Both images are captured from one static scene; neither is a golden image.
+#[test]
+fn parity_15_p236_weight_visibility_changes_the_normal_terrain_draw() {
+    let Some(icd) = lavapipe_icd() else {
+        eprintln!("skip: no lavapipe driver manifest in /usr/share/vulkan/icd.d");
+        return;
+    };
+    let fixture = Fixture::new("parity15-normal-terrain");
+    let mut editor = Editor::start_with(
+        &fixture,
+        &[],
+        &[
+            ("VK_ICD_FILENAMES", icd.as_str()),
+            ("VK_LOADER_DRIVERS_SELECT", "*lvp*"),
+        ],
+    );
+    editor.event("ready", &fixture);
+    let mut client = connect(&fixture);
+    call(
+        &mut client,
+        "editor.save_level",
+        json!({"path": "assets/maps/paint.level.ron"}),
+    );
+    let made = call(
+        &mut client,
+        "editor.terrain_create",
+        json!({"name": "paint", "size": 129, "cell_size": 1.0,
+            "height_range": [-10.0, 90.0], "layers": ["ground", "rock"]}),
+    );
+    assert_eq!(made["loaded"], true, "{made}");
+    let entity = made["entity"].as_u64().expect("loaded terrain");
+    call(
+        &mut client,
+        "editor.viewport_instance_set",
+        json!({"id": 15, "create": true, "target": [12.0, 0.0, 8.0],
+            "distance": 12.0, "yaw": 0.6, "pitch": 0.9,
+            "quality": "editor", "grid": false, "labels": false}),
+    );
+    call(
+        &mut client,
+        "terrain.edit_layer_create",
+        json!({"entity": entity, "name": "Material", "blend": "add"}),
+    );
+    call(
+        &mut client,
+        "terrain.stroke",
+        json!({"entity": entity, "mode": "paint", "layer": 1,
+            "center": [12.0, 8.0], "radius": 2.0, "strength": 1.0, "hardness": 1.0}),
+    );
+    let capture = json!({"id": 15, "width": 320, "height": 180, "timeout_ms": 600_000});
+    let painted = call(&mut client, "editor.capture_viewport_instance", capture.clone());
+    call(
+        &mut client,
+        "terrain.edit_layer_set",
+        json!({"entity": entity, "layer": "Material", "enabled": false}),
+    );
+    let hidden = call(&mut client, "editor.capture_viewport_instance", capture.clone());
+    let painted_png = painted["png_base64"].as_str().expect("painted PNG");
+    let hidden_png = hidden["png_base64"].as_str().expect("hidden PNG");
+    assert_eq!(
+        (painted["width"].as_u64(), painted["height"].as_u64()),
+        (Some(320), Some(180))
+    );
+    assert_eq!(
+        (hidden["width"].as_u64(), hidden["height"].as_u64()),
+        (Some(320), Some(180))
+    );
+    assert!(!painted_png.is_empty());
+    assert!(!hidden_png.is_empty());
+    assert!(
+        painted_png != hidden_png,
+        "edit-layer material weights must change the normal terrain draw with the sculpt tool inactive"
+    );
+    call(
+        &mut client,
+        "terrain.edit_layer_set",
+        json!({"entity": entity, "layer": "Material", "enabled": true, "opacity": 0.0}),
+    );
+    let transparent = call(&mut client, "editor.capture_viewport_instance", capture.clone());
+    assert_eq!(
+        transparent["png_base64"], hidden["png_base64"],
+        "zero opacity restores the base material"
+    );
+    call(
+        &mut client,
+        "terrain.edit_layer_set",
+        json!({"entity": entity, "layer": "Material", "opacity": 1.0}),
+    );
+    let restored = call(&mut client, "editor.capture_viewport_instance", capture.clone());
+    assert_eq!(
+        restored["png_base64"], painted["png_base64"],
+        "restoring opacity restores the painted material"
+    );
+    call(&mut client, "editor.save_level", json!({}));
+    call(&mut client, "agent.shutdown", json!({"save": false}));
+    assert_eq!(editor.wait().code(), Some(0), "stderr:\n{}", fixture.log());
+    drop(client);
+    drop(editor);
+
+    // Opening the same level in one process may retain EditorLevelTerrain's
+    // loaded entity. A new process proves the persisted material is uploaded.
+    let mut editor = Editor::start_with(
+        &fixture,
+        &[],
+        &[
+            ("VK_ICD_FILENAMES", icd.as_str()),
+            ("VK_LOADER_DRIVERS_SELECT", "*lvp*"),
+        ],
+    );
+    editor.event("ready", &fixture);
+    let mut client = connect(&fixture);
+    call(
+        &mut client,
+        "editor.open_level",
+        json!({"path": "assets/maps/paint.level.ron"}),
+    );
+    call(
+        &mut client,
+        "editor.viewport_instance_set",
+        json!({"id": 15, "create": true, "target": [12.0, 0.0, 8.0],
+            "distance": 12.0, "yaw": 0.6, "pitch": 0.9,
+            "quality": "editor", "grid": false, "labels": false}),
+    );
+    let reloaded = call(&mut client, "editor.capture_viewport_instance", capture);
+    assert_eq!(
+        reloaded["png_base64"], painted["png_base64"],
+        "saved paint is drawn after a fresh-process reload"
+    );
+    call(&mut client, "agent.shutdown", json!({"save": false}));
     assert_eq!(editor.wait().code(), Some(0), "stderr:\n{}", fixture.log());
 }
 
@@ -1067,4 +1351,116 @@ fn screenshots_after_a_split_screen_session_show_the_edit_world() {
     let out = call(&mut client, "agent.shutdown", json!({ "save": false }));
     assert_eq!(out["exiting"], true, "{out}");
     assert_eq!(editor.wait().code(), Some(0), "stderr:\n{}", fixture.log());
+}
+
+/// Batch 14 through the real editor process: the render layer names are written and read back
+/// over the protocol (the file lands in the project), a row's `hovers` answer, frames advance, and
+/// the window screenshot is taken on the software adapter.
+#[test]
+fn parity_14_headless_smoke() {
+    let Some(icd) = lavapipe_icd() else {
+        eprintln!("skip: no lavapipe driver manifest in /usr/share/vulkan/icd.d");
+        return;
+    };
+    let fixture = Fixture::new("parity-14-headless");
+    let mut editor = Editor::start_with(
+        &fixture,
+        &[],
+        &[
+            ("VK_ICD_FILENAMES", icd.as_str()),
+            ("VK_LOADER_DRIVERS_SELECT", "*lvp*"),
+        ],
+    );
+    editor.event("ready", &fixture);
+    let mut client = connect(&fixture);
+    let edited = call(
+        &mut client,
+        "editor.render_layers_edit",
+        json!({ "edits": [{ "bit": 3, "name": "Interior" }] }),
+    );
+    assert_eq!(edited["layers"][3]["name"], "Interior", "{edited}");
+    assert!(
+        level_text(&fixture, "config/render_layers.ron").contains("Interior"),
+        "the names are a project file"
+    );
+    let got = call(&mut client, "editor.render_layers_get", json!({}));
+    assert_eq!(got["layers"][3]["named"], true, "{got}");
+    assert_eq!(got["layers"][2]["name"], "Layer 2", "{got}");
+    assert_eq!(
+        error_code(client.call(
+            "editor.render_layers_edit",
+            json!({ "edits": [{ "bit": 40, "name": "Far" }] })
+        )),
+        "render_layers_bad_edit"
+    );
+    let entity = call(&mut client, "editor.spawn", json!({ "name": "Crate" }))["entity"].clone();
+    let view = call(&mut client, "editor.outliner_view", json!({ "entity": entity }));
+    assert!(view["hovers"].is_object(), "{view}");
+    let condition = json!({"resource":"Time", "path":"frame", "op":"gte", "value":1});
+    let waited = call(
+        &mut client,
+        "play.wait_until",
+        json!({"condition":condition, "timeout_ms":120_000}),
+    );
+    assert_eq!(waited["satisfied"], true, "{waited}");
+    let expected = call(
+        &mut client,
+        "play.expect",
+        json!({"assertions":[{"name":"editor frames advance", "condition":condition}]}),
+    );
+    assert_eq!(expected["pass"], true, "{expected}");
+    let shot = call(
+        &mut client,
+        "seeing.screenshot",
+        json!({"target":"window", "timeout_ms":600_000}),
+    );
+    assert_eq!(shot["width"], 1280);
+    assert!(shot["png_base64"].as_str().is_some_and(|png| !png.is_empty()));
+    call(&mut client, "agent.shutdown", json!({"save":false}));
+    assert_eq!(editor.wait().code(), Some(0), "stderr:\n{}", fixture.log());
+}
+
+#[test]
+fn repeated_unclean_markers_log_a_warning_naming_markers_and_normal_mode() {
+    let fixture = Fixture::new("headless-safe-mode-log");
+    let config_dir = fixture.0.join("safe-config");
+    std::fs::create_dir_all(&config_dir).expect("config dir");
+    std::fs::write(config_dir.join("editor-startup-1"), b"").expect("marker 1");
+    std::fs::write(config_dir.join("editor-startup-2"), b"").expect("marker 2");
+    let config_str = config_dir.to_string_lossy().into_owned();
+
+    let mut editor = Editor::start_with(
+        &fixture,
+        &["--no-gpu", "--exit-after-frames", "1"],
+        &[(regia_core::user_config::CONFIG_DIR_ENV, &config_str)],
+    );
+    assert_eq!(editor.wait().code(), Some(0), "stderr:\n{}", fixture.log());
+    let log = fixture.log();
+    assert!(
+        log.contains("safe mode") && log.contains("editor-startup-1") && log.contains("editor-startup-2"),
+        "expected repeated-failure safe mode warning naming the marker files; stderr:\n{log}"
+    );
+    assert!(
+        log.contains("--normal-mode"),
+        "expected repeated-failure safe mode warning naming --normal-mode; stderr:\n{log}"
+    );
+
+    // Passing `--normal-mode` with two stale markers bypasses safe mode and logs why.
+    std::fs::write(config_dir.join("editor-startup-1"), b"").expect("marker 1");
+    std::fs::write(config_dir.join("editor-startup-2"), b"").expect("marker 2");
+    let mut normal = Editor::start_with(
+        &fixture,
+        &["--no-gpu", "--normal-mode", "--exit-after-frames", "1"],
+        &[(regia_core::user_config::CONFIG_DIR_ENV, &config_str)],
+    );
+    assert_eq!(normal.wait().code(), Some(0), "stderr:\n{}", fixture.log());
+    let normal_log = fixture.log();
+    assert!(
+        normal_log.contains("bypassing repeated-failure safe mode because --normal-mode was passed"),
+        "expected --normal-mode bypass info line; stderr:\n{normal_log}"
+    );
+    assert!(
+        !normal_log.contains("starting in safe mode after repeated unclean exits"),
+        "did not expect safe-mode warning under --normal-mode; stderr:\n{normal_log}"
+    );
 }

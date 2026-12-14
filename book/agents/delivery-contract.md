@@ -73,3 +73,39 @@ Kit findings, from the same call:
 | `observation_invalid` | `observation` is missing, the wrong shape, non-finite, or has inverted bounds. |
 
 `F0002` still covers an unknown parameter or a value of the wrong JSON type. That code is universal and is not repeated on this method.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+assets.check_contract {
+                        "contract_ron": "(format_version:1,class_name:\"prop\",scale:(meters_per_unit:1.0,identity_tolerance:0.001),axes:(up:pos_y,forward:pos_z),origin:(ground_offset_m:0.0,ground_tolerance_m:0.05,coarse_floor_rise_m:0.25,center_fraction:0.1),lod:(required:[\"lod0\"],budget_lod:\"lod0\",lod0_min_triangles:1,lod0_max_triangles:100000,chain:[\"lod0\"],require_decreasing:true))",
+                        "observation": {
+                          "authored_up": "pos_y",
+                          "bounds_max": [
+                            0.5,
+                            1.0,
+                            0.5
+                          ],
+                          "bounds_min": [
+                            -0.5,
+                            0.0,
+                            -0.5
+                          ],
+                          "bounds_present": true,
+                          "coarse_lod": false,
+                          "lod_triangles": {
+                            "lod0": 12
+                          },
+                          "node_scales": [
+                            [
+                              1.0,
+                              1.0,
+                              1.0
+                            ]
+                          ]
+                        }
+                      }
+```

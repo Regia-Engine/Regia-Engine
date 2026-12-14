@@ -476,6 +476,8 @@ impl Loop {
         // The edit world advances (agent requests, level lifecycle, propagation).
         self.app.update();
         crate::collab::tick(self.app.world_mut());
+        crate::extension_http::tick(self.app.world_mut());
+        crate::generative_asset::tick(self.app.world_mut());
         // These CPU effects also run after Update in the windowed editor. They load the
         // level terrain, record agent strokes in history and finish queued terrain edits.
         {
@@ -936,6 +938,7 @@ fn open_level(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     world
         .get_resource_or_insert_with::<UndoStack>(UndoStack::new)
         .mark_saved();
+    crate::missing_refs::check_after_open(world, &full);
     let entities = world
         .query::<&regia_scene::prelude::EntityGuid>()
         .iter(world)

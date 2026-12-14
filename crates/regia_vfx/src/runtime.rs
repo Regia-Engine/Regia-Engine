@@ -1017,6 +1017,16 @@ fn drive_precipitation_runtime(
         }
     }
     if !*warmed && settings.enabled {
+        // Wait for `ensure_runtime_layer` to create the precipitation GPU context before marking
+        // the one-shot warm done, and do not compile on the frame thread while shutting down.
+        let has_gpu = handle.gpu.lock().ok().is_some_and(|g| g.is_some());
+        if !has_gpu
+            || queue
+                .as_deref()
+                .is_some_and(regia_render::PipelineWarmQueue::is_shutting_down)
+        {
+            return;
+        }
         *warmed = true;
         let window = surfaces
             .as_deref()
@@ -1067,10 +1077,17 @@ fn drive_precipitation_runtime(
             .filter(|q| q.is_started() && q.live_workers() > 0)
         {
             Some(queue) => {
+                // Keep the guard alive until the worker finishes installing pipelines (or drops),
+                // so live frames skip missing formats instead of compiling on the frame thread.
+                let guard = gpu
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.as_ref().map(crate::precip::PrecipitationGpu::begin_warm));
                 queue.push(
                     regia_render::WarmTier::Map,
                     "precipitation",
                     move |_device: &RenderDevice| {
+                        let _guard = guard;
                         warm(&gpu);
                         Ok(())
                     },
@@ -1265,6 +1282,327 @@ fn drive_ambient_runtime(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A live runtime frame must not compile rain pipelines while the actual runtime warm
+    /// job is pending. A channel holds the only worker, so this tests the frame path without
+    /// prescribing how the runtime tracks readiness or changing the GPU helper's tool API.
+    #[test]
+    fn review_a_precipitation_frame_does_not_compile_while_its_runtime_warm_is_pending() {
+        let device = RenderDevice::shared_headless().expect("headless device (lavapipe)");
+        let settings = crate::precip::PrecipitationSettings {
+            enabled: true,
+            occlusion: false,
+            resolution: Some(crate::precip::PrecipResolution::Full),
+            ..Default::default()
+        };
+        let precip = PrecipitationHandle::default();
+        *precip.gpu.lock().expect("precipitation slot") =
+            Some(PrecipitationGpu::new(&device, &VfxProfile::desktop_high()).expect("precipitation GPU"));
+        *precip.state.lock().expect("precipitation state") = crate::precip::PrecipState {
+            active: true,
+            settings,
+            rates: crate::weather::WeatherState::STORM.rates(&crate::weather::WeatherConfig::default()),
+            ..Default::default()
+        };
+        let mut gpu = VfxGpu::new(&device, VfxProfile::desktop_high()).expect("VFX GPU");
+        gpu.set_layer_warm_frames(0);
+        assert!(gpu.is_idle(), "only precipitation should draw");
+        let handle = VfxGpuHandle {
+            gpu: Arc::new(Mutex::new(gpu)),
+            dt: Arc::new(Mutex::new(1.0 / 60.0)),
+            rendered: Arc::new(Mutex::new(None)),
+            stepped: Arc::new(AtomicBool::new(false)),
+            forward: Arc::default(),
+        };
+        let layer = runtime_layer(&handle, Some(precip.clone()), Some(device.queue.clone()));
+        let queue = regia_render::PipelineWarmQueue::new(1);
+        let (started_tx, started) = std::sync::mpsc::channel();
+        let (release, resume) = std::sync::mpsc::channel();
+        queue.push(regia_render::WarmTier::Map, "review holds worker", move |_| {
+            let _ = started_tx.send(());
+            let _ = resume.recv();
+            Ok(())
+        });
+        queue.start(&device);
+        started
+            .recv_timeout(std::time::Duration::from_secs(120))
+            .expect("the only warm worker is held");
+        let mut app = App::new();
+        app.insert_resource(device.clone())
+            .insert_resource(settings)
+            .insert_resource(precip.clone())
+            .insert_resource(queue.clone())
+            .init_resource::<RuntimeRenderer>()
+            .init_resource::<regia_render::RenderSettings>()
+            .add_systems(Update, drive_precipitation_runtime);
+        app.update();
+        assert!(
+            queue.jobs().iter().any(|job| job.label == "precipitation"),
+            "the real runtime warm must be queued behind the held worker"
+        );
+        let texture = |format, usage| {
+            device.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("review runtime precipitation target"),
+                size: wgpu::Extent3d {
+                    width: 4,
+                    height: 4,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage,
+                view_formats: &[],
+            })
+        };
+        let format = wgpu::TextureFormat::Rgba16Float;
+        let color = texture(format, wgpu::TextureUsages::RENDER_ATTACHMENT)
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let depth = texture(
+            wgpu::TextureFormat::Depth32Float,
+            wgpu::TextureUsages::RENDER_ATTACHMENT,
+        )
+        .create_view(&wgpu::TextureViewDescriptor::default());
+        let scene_depth = texture(
+            wgpu::TextureFormat::Depth32Float,
+            wgpu::TextureUsages::TEXTURE_BINDING,
+        )
+        .create_view(&wgpu::TextureViewDescriptor::default());
+        let camera = LayerCamera {
+            eye: [0.0, 2.0, -10.0],
+            target: [0.0; 3],
+            fov_y: 1.0,
+            near: 0.1,
+            far: 500.0,
+            width: 4,
+            height: 4,
+            exposure: 1.0,
+            display_exposure: 1.0,
+            hdr: true,
+            sun_direction: [0.0, 1.0, 0.0],
+            sun_color: [1.0; 3],
+            sun_illuminance: 0.0,
+            sky_ambient: None,
+        };
+        let mut encoder = device
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        let has_rain = precip
+            .state
+            .lock()
+            .expect("precipitation state")
+            .frame_at(camera.eye.map(f64::from), [0.0, 0.0, 1.0])
+            .counts
+            .rain
+            > 0.0;
+        assert!(has_rain, "the runtime input must contain active rain");
+        layer.simulate(&scene_depth, &camera, &mut encoder);
+        let before = regia_render::pipeline_cache::pipelines_created_on_this_thread();
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("review runtime precipitation frame"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &color,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &depth,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                ..Default::default()
+            });
+            layer.draw_hdr(&mut pass, format);
+        }
+        let _commands = encoder.finish();
+        let frame_compiles = regia_render::pipeline_cache::pipelines_created_on_this_thread() - before;
+        release.send(()).expect("release worker after the frame returned");
+        assert!(queue.wait_tier(regia_render::WarmTier::Map, std::time::Duration::from_secs(300)));
+        queue.shutdown();
+        assert_eq!(
+            frame_compiles, 0,
+            "a runtime rain frame must not compile pipelines while its warm job is pending"
+        );
+    }
+
+    /// `drive_precipitation_runtime` waits until `PrecipitationHandle::gpu` is populated instead
+    /// of spending its one-shot flag on `None`, skips frame-thread compiles on the reduced path
+    /// while the warm job is pending, and renders with zero frame compiles once the job lands.
+    #[test]
+    fn precipitation_reduced_warm_skips_frame_compiles_and_waits_for_gpu_context() {
+        let device = RenderDevice::shared_headless().expect("headless device (lavapipe)");
+        let settings = crate::precip::PrecipitationSettings {
+            enabled: true,
+            occlusion: false,
+            resolution: Some(crate::precip::PrecipResolution::Half),
+            ..Default::default()
+        };
+        let precip = PrecipitationHandle::default();
+        *precip.state.lock().expect("precipitation state") = crate::precip::PrecipState {
+            active: true,
+            settings,
+            rates: crate::weather::WeatherState::STORM.rates(&crate::weather::WeatherConfig::default()),
+            ..Default::default()
+        };
+        let mut gpu = VfxGpu::new(&device, VfxProfile::desktop_high()).expect("VFX GPU");
+        gpu.set_layer_warm_frames(0);
+        let handle = VfxGpuHandle {
+            gpu: Arc::new(Mutex::new(gpu)),
+            dt: Arc::new(Mutex::new(1.0 / 60.0)),
+            rendered: Arc::new(Mutex::new(None)),
+            stepped: Arc::new(AtomicBool::new(false)),
+            forward: Arc::default(),
+        };
+        let layer = runtime_layer(&handle, Some(precip.clone()), Some(device.queue.clone()));
+        let queue = regia_render::PipelineWarmQueue::new(1);
+        let (started_tx, started) = std::sync::mpsc::channel();
+        let (release, resume) = std::sync::mpsc::channel();
+        queue.push(regia_render::WarmTier::Map, "hold worker", move |_| {
+            let _ = started_tx.send(());
+            let _ = resume.recv();
+            Ok(())
+        });
+        queue.start(&device);
+        started
+            .recv_timeout(std::time::Duration::from_secs(120))
+            .expect("worker held");
+        let mut app = App::new();
+        app.insert_resource(device.clone())
+            .insert_resource(settings)
+            .insert_resource(precip.clone())
+            .insert_resource(queue.clone())
+            .init_resource::<RuntimeRenderer>()
+            .init_resource::<regia_render::RenderSettings>()
+            .add_systems(Update, drive_precipitation_runtime);
+
+        // Before `ensure_runtime_layer` populates `precip.gpu`, no warm job is queued yet.
+        app.update();
+        assert!(
+            !queue.jobs().iter().any(|job| job.label == "precipitation"),
+            "warm must wait until the precipitation GPU context exists"
+        );
+
+        *precip.gpu.lock().expect("precipitation slot") =
+            Some(PrecipitationGpu::new(&device, &VfxProfile::desktop_high()).expect("precipitation GPU"));
+        app.update();
+        assert!(
+            queue.jobs().iter().any(|job| job.label == "precipitation"),
+            "warm must queue once the precipitation GPU context exists"
+        );
+
+        let texture = |format, usage| {
+            device.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("reduced precipitation warm test target"),
+                size: wgpu::Extent3d {
+                    width: 4,
+                    height: 4,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage,
+                view_formats: &[],
+            })
+        };
+        let format = wgpu::TextureFormat::Rgba16Float;
+        let color = texture(format, wgpu::TextureUsages::RENDER_ATTACHMENT)
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let depth = texture(
+            wgpu::TextureFormat::Depth32Float,
+            wgpu::TextureUsages::RENDER_ATTACHMENT,
+        )
+        .create_view(&wgpu::TextureViewDescriptor::default());
+        let scene_depth = texture(
+            wgpu::TextureFormat::Depth32Float,
+            wgpu::TextureUsages::TEXTURE_BINDING,
+        )
+        .create_view(&wgpu::TextureViewDescriptor::default());
+        let camera = LayerCamera {
+            eye: [0.0, 2.0, -10.0],
+            target: [0.0; 3],
+            fov_y: 1.0,
+            near: 0.1,
+            far: 500.0,
+            width: 4,
+            height: 4,
+            exposure: 1.0,
+            display_exposure: 1.0,
+            hdr: true,
+            sun_direction: [0.0, 1.0, 0.0],
+            sun_color: [1.0; 3],
+            sun_illuminance: 0.0,
+            sky_ambient: None,
+        };
+        let run_frame = || {
+            let before = regia_render::pipeline_cache::pipelines_created_on_this_thread();
+            let mut encoder = device
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+            layer.simulate(&scene_depth, &camera, &mut encoder);
+            {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("reduced precipitation warm pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &color,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &depth,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(1.0),
+                            store: wgpu::StoreOp::Store,
+                        }),
+                        stencil_ops: None,
+                    }),
+                    ..Default::default()
+                });
+                layer.draw_hdr(&mut pass, format);
+            }
+            let _ = encoder.finish();
+            regia_render::pipeline_cache::pipelines_created_on_this_thread() - before
+        };
+
+        assert_eq!(
+            run_frame(),
+            0,
+            "reduced-resolution rain must not compile pipelines while its warm job is pending"
+        );
+        release.send(()).expect("release worker");
+        assert!(queue.wait_tier(regia_render::WarmTier::Map, std::time::Duration::from_secs(300)));
+        assert_eq!(
+            run_frame(),
+            0,
+            "once the reduced warm job finishes, drawing compiles no pipelines on the frame thread"
+        );
+        assert!(
+            precip
+                .gpu
+                .lock()
+                .expect("precipitation slot")
+                .as_ref()
+                .expect("precipitation GPU")
+                .missing_formats(&[format])
+                .is_empty(),
+            "the background warm installed the HDR format"
+        );
+        queue.shutdown();
+    }
 
     #[test]
     fn a_frame_step_is_taken_once_and_a_still_render_takes_none() {

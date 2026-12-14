@@ -123,13 +123,19 @@ impl std::fmt::Debug for NetProcess {
 
 #[cfg(feature = "ecs")]
 impl NetProcess {
-    /// Runs one fixed tick: receive, apply, gameplay, send.
+    /// Runs one fixed tick: receive, apply, gameplay, send. With a [`crate::pause::NetPause`] the
+    /// pause steps first; a frozen world runs the paused pump instead (spec 124 § 7.3).
     pub fn tick(&mut self) {
         net_receive(&mut self.world);
+        if crate::pause::net_pause_before_tick(&mut self.world) {
+            crate::pause::net_pause_paused_pump(&mut self.world);
+            return;
+        }
         net_apply(&mut self.world);
         self.gameplay.run(&mut self.world);
         crate::predict::net_predict(&mut self.world);
         net_send(&mut self.world);
+        crate::pause::net_pause_after_tick(&mut self.world);
     }
 }
 

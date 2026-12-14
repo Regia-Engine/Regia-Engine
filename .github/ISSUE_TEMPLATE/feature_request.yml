@@ -1,0 +1,60 @@
+name: Feature request
+description: Propose a feature that was discussed and agreed in Discussions → Ideas.
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Issues are for features the maintainers have agreed to. New ideas start in [Discussions → Ideas](https://github.com/Regia-Engine/Regia-Engine/discussions/categories/ideas), where they can be shaped before anyone writes code.
+  - type: input
+    id: discussion
+    attributes:
+      label: Ideas discussion
+      description: The link to the discussion where the feature was agreed.
+      placeholder: https://github.com/Regia-Engine/Regia-Engine/discussions/...
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Game runtime
+        - Editor
+        - regia CLI
+        - Rendering
+        - Physics, animation or audio
+        - Networking
+        - Assets and import
+        - Agent protocol or MCP
+        - Platforms and packaging
+        - Documentation
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What are you trying to do, and what stops you today?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: What the feature does from a user's point of view (the editor, the CLI, the API or the agent protocol).
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Other ways to solve the problem, including workarounds you use now.
+  - type: checkboxes
+    id: contribute
+    attributes:
+      label: Contributing
+      options:
+        - label: I would like to implement this myself (see CONTRIBUTING.md and the contributor license agreement).

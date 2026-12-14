@@ -180,7 +180,9 @@ DEFAULT_SEND_BUFFER_BYTES	pub const DEFAULT_SEND_BUFFER_BYTES: usize
 DSCP_EF_TOS	pub const DSCP_EF_TOS: u32
 DatagramSocket	pub trait DatagramSocket { fn send_to(&mut self, _: &[u8], _: SocketAddr) -> io::Result<()>; fn recv_from(&mut self, _: &mut[u8]) -> io::Result<Option<(usize, SocketAddr)>>; fn local_addr(&self) -> io::Result<SocketAddr>; .. }
 DatagramSocket impl DatagramSocket	impl<T: DatagramSocket + ?Sized> DatagramSocket for Box<T>
+DatagramSocket::batches_receive	fn batches_receive(&self) -> bool { .. }
 DatagramSocket::max_datagram_size	fn max_datagram_size(&self, _: SocketAddr) -> usize { .. }
+DatagramSocket::recv_batch	fn recv_batch(&mut self, _: &mut[u8], _: usize, _: &mut[(usize, SocketAddr)]) -> io::Result<usize> { .. }
 DatagramSocket::socket_report	fn socket_report(&self) -> Option<SocketReport> { .. }
 DecodeError	pub enum DecodeError { Truncated { at: usize, needed: usize }, TooLong { len: usize, max: usize }, Invalid(&'static str) }
 DecodeError impl Clone	derive(Clone)
@@ -803,6 +805,7 @@ NetChangedEvents::len	#[cfg(feature = "ecs")] impl<C: Send + Sync + 'static> Net
 NetClient	pub struct NetClient<G: NetGame, S: DatagramSocket> { .. }
 NetClient impl Debug	impl<G: NetGame, S: DatagramSocket> Debug for NetClient<G, S>
 NetClient::capture	impl<G: NetGame, S: DatagramSocket> NetClient<G, S>: pub fn capture(&self) -> Option<&CaptureTap>
+NetClient::class	impl<G: NetGame, S: DatagramSocket> NetClient<G, S>: pub fn class(&self) -> crate::handshake::ConnectionClass
 NetClient::clock_resyncs	impl<G: NetGame, S: DatagramSocket> NetClient<G, S>: pub fn clock_resyncs(&self) -> u64
 NetClient::conditioner	impl<G: NetGame, S: DatagramSocket> NetClient<G, S>: pub fn conditioner(&self) -> &NetConditioner
 NetClient::connect	impl<G: NetGame, S: DatagramSocket> NetClient<G, S>: pub fn connect(_: S, _: SocketAddr, _: ClientConfig, _: &G::JoinData) -> Result<Self, WireError>
@@ -814,6 +817,7 @@ NetClient::handshake_hash	impl<G: NetGame, S: DatagramSocket> NetClient<G, S>: p
 NetClient::input_bundle_budget	impl<G: NetGame, S: DatagramSocket> NetClient<G, S>: pub fn input_bundle_budget(&self) -> Option<usize>
 NetClient::input_lead_ticks	impl<G: NetGame, S: DatagramSocket> NetClient<G, S>: pub fn input_lead_ticks(&self) -> u64
 NetClient::input_timing	impl<G: NetGame, S: DatagramSocket> NetClient<G, S>: pub fn input_timing(&self) -> Option<InputTiming>
+NetClient::inputs_withheld	impl<G: NetGame, S: DatagramSocket> NetClient<G, S>: pub fn inputs_withheld(&self) -> u64
 NetClient::into_socket	impl<G: NetGame, S: DatagramSocket> NetClient<G, S>: pub fn into_socket(self) -> S
 NetClient::is_connected	impl<G: NetGame, S: DatagramSocket> NetClient<G, S>: pub fn is_connected(&self) -> bool
 NetClient::is_interrupted	impl<G: NetGame, S: DatagramSocket> NetClient<G, S>: pub fn is_interrupted(&self) -> bool
@@ -825,6 +829,7 @@ NetClient::poll_event	impl<G: NetGame, S: DatagramSocket> NetClient<G, S>: pub f
 NetClient::probe_pending	impl<G: NetGame, S: DatagramSocket> NetClient<G, S>: pub fn probe_pending(&self) -> bool
 NetClient::publish	impl<G: NetGame, S: DatagramSocket> NetClient<G, S>: pub fn publish(&mut self, _: &str, _: &mut NetAgentState)
 NetClient::quality	impl<G: NetGame, S: DatagramSocket> NetClient<G, S>: pub fn quality(&self) -> Option<PeerQuality>
+NetClient::reanchor_clock	impl<G: NetGame, S: DatagramSocket> NetClient<G, S>: pub fn reanchor_clock(&mut self, _: u64, _: u64)
 NetClient::receive	impl<G: NetGame, S: DatagramSocket> NetClient<G, S>: pub fn receive(&mut self, _: u64)
 NetClient::replay	impl<G: NetGame, S: DatagramSocket> NetClient<G, S>: pub fn replay(_: S, _: ClientConfig, _: ReplayFeed) -> Result<Self, CaptureError>
 NetClient::replay_feed	impl<G: NetGame, S: DatagramSocket> NetClient<G, S>: pub fn replay_feed(&self) -> Option<&ReplayFeed>
@@ -837,6 +842,7 @@ NetClient::set_capture	impl<G: NetGame, S: DatagramSocket> NetClient<G, S>: pub 
 NetClient::set_conditioner	impl<G: NetGame, S: DatagramSocket> NetClient<G, S>: pub fn set_conditioner(&mut self, _: ConditionerConfig)
 NetClient::set_content_hash	impl<G: NetGame, S: DatagramSocket> NetClient<G, S>: pub fn set_content_hash(&mut self, _: u64)
 NetClient::set_server_input_buffer_ticks	impl<G: NetGame, S: DatagramSocket> NetClient<G, S>: pub fn set_server_input_buffer_ticks(&mut self, _: usize)
+NetClient::set_spectator_input_withheld	impl<G: NetGame, S: DatagramSocket> NetClient<G, S>: pub fn set_spectator_input_withheld(&mut self, _: bool)
 NetClient::set_version_stamp	impl<G: NetGame, S: DatagramSocket> NetClient<G, S>: pub fn set_version_stamp(&mut self, _: VersionStamp)
 NetClient::state	impl<G: NetGame, S: DatagramSocket> NetClient<G, S>: pub fn state(&self) -> &ClientState
 NetClient::status	impl<G: NetGame, S: DatagramSocket> NetClient<G, S>: pub fn status(&self) -> NetStatus
@@ -1055,6 +1061,7 @@ NetMessage::CHANNEL	const CHANNEL: Channel = ..
 NetMessage::RATE_LIMIT	const RATE_LIMIT: Option<RateLimit> = ..
 NetMessage::SKIP_PREDICTING_OWNER	const SKIP_PREDICTING_OWNER: bool = ..
 NetMessage::VERSION	const VERSION: u32 = ..
+NetMessage::WHILE_PAUSED	const WHILE_PAUSED: PausedDelivery = ..
 NetMessage::message_id	fn message_id() -> &'static str { .. }
 NetMessage::validate	fn validate(&self, _: &ValidateContext) -> Verdict { .. }
 NetMessageAppExt	#[cfg(feature = "ecs")] pub trait NetMessageAppExt { fn add_net_message<M: NetMessage>(&mut self) -> &mut Self; .. }
@@ -1246,6 +1253,7 @@ NetServer	pub struct NetServer<G: NetGame, S: DatagramSocket> { .. }
 NetServer impl Debug	impl<G: NetGame, S: DatagramSocket> Debug for NetServer<G, S>
 NetServer::add_relay_ip	impl<G: NetGame, S: DatagramSocket> NetServer<G, S>: pub fn add_relay_ip(&mut self, _: std::net::IpAddr)
 NetServer::adopt_dormant	impl<G: NetGame, S: DatagramSocket> NetServer<G, S>: pub fn adopt_dormant(&mut self, _: PeerId, _: [u8; RESUME_TICKET_BYTES]) -> Result<(), AdoptError>
+NetServer::adopt_dormant_as	impl<G: NetGame, S: DatagramSocket> NetServer<G, S>: pub fn adopt_dormant_as(&mut self, _: PeerId, _: [u8; RESUME_TICKET_BYTES], _: PeerRole) -> Result<(), AdoptError>
 NetServer::advance_tick	impl<G: NetGame, S: DatagramSocket> NetServer<G, S>: pub fn advance_tick<F: FnMut(u64, &TickInputs<G::Input>)>(&mut self, _: F) -> TickInputs<G::Input>
 NetServer::ban	impl<G: NetGame, S: DatagramSocket> NetServer<G, S>: pub fn ban(&mut self, _: PeerId, _: &str, _: u64) -> bool
 NetServer::ban_ip	impl<G: NetGame, S: DatagramSocket> NetServer<G, S>: pub fn ban_ip(&mut self, _: IpAddr, _: &str, _: u64)
@@ -1298,11 +1306,13 @@ NetServer::set_conditioner	impl<G: NetGame, S: DatagramSocket> NetServer<G, S>: 
 NetServer::set_content_hash	impl<G: NetGame, S: DatagramSocket> NetServer<G, S>: pub fn set_content_hash(&mut self, _: u64)
 NetServer::set_max_peers_per_ip	impl<G: NetGame, S: DatagramSocket> NetServer<G, S>: pub fn set_max_peers_per_ip(&mut self, _: usize)
 NetServer::set_password	impl<G: NetGame, S: DatagramSocket> NetServer<G, S>: pub fn set_password(&mut self, _: Option<String>)
+NetServer::set_spectator_tick	impl<G: NetGame, S: DatagramSocket> NetServer<G, S>: pub fn set_spectator_tick(&mut self, _: u64)
 NetServer::set_spread_unreliable	impl<G: NetGame, S: DatagramSocket> NetServer<G, S>: pub fn set_spread_unreliable(&mut self, _: bool)
 NetServer::set_ticket_check	impl<G: NetGame, S: DatagramSocket> NetServer<G, S>: pub fn set_ticket_check(&mut self, _: impl JoinTicketCheck + 'static)
 NetServer::set_unix_now_s	impl<G: NetGame, S: DatagramSocket> NetServer<G, S>: pub fn set_unix_now_s(&mut self, _: u64)
 NetServer::set_version_stamp	impl<G: NetGame, S: DatagramSocket> NetServer<G, S>: pub fn set_version_stamp(&mut self, _: VersionStamp)
 NetServer::shutdown	impl<G: NetGame, S: DatagramSocket> NetServer<G, S>: pub fn shutdown(&mut self)
+NetServer::spectator_status	impl<G: NetGame, S: DatagramSocket> NetServer<G, S>: pub fn spectator_status(&self) -> crate::spectator::SpectatorStatus
 NetServer::spread_unreliable	impl<G: NetGame, S: DatagramSocket> NetServer<G, S>: pub fn spread_unreliable(&self) -> bool
 NetServer::start_at_tick	impl<G: NetGame, S: DatagramSocket> NetServer<G, S>: pub fn start_at_tick(&mut self, _: u64) -> bool
 NetServer::status	impl<G: NetGame, S: DatagramSocket> NetServer<G, S>: pub fn status(&self) -> NetStatus
@@ -1461,7 +1471,7 @@ NetStarved impl Debug	#[cfg(feature = "ecs")] derive(Debug)
 NetStarved impl Default	#[cfg(feature = "ecs")] derive(Default)
 NetStarved impl Eq	#[cfg(feature = "ecs")] derive(Eq)
 NetStarved impl PartialEq	#[cfg(feature = "ecs")] derive(PartialEq)
-NetStatus	pub struct NetStatus { pub password_required: Option<bool>, pub interrupted: bool, pub role: String, pub state: String, pub local_addr: Option<String>, pub remote_addr: Option<String>, pub peer_id: Option<u32>, pub tick: u64, pub tick_rate_hz: u32, pub peer_count: usize, pub max_peers: usize, pub conditioner: ConditionerConfig, pub conditioner_stats: ConditionerStats, pub totals: EndpointTotals, pub link: Option<LinkStats>, pub crypto: CryptoStatus, pub version_mismatch: Option<crate::version_probe::VersionMismatchReport>, pub input_timing: Option<crate::feedback::InputTiming>, pub reconnect: Option<ReconnectStatus>, pub streams: Vec<crate::connection::StreamStatus>, pub socket: Option<crate::socket::SocketReport>, pub resume_refusals: BTreeMap<String, u64>, pub quality: Option<crate::quality::PeerQuality> }
+NetStatus	pub struct NetStatus { pub password_required: Option<bool>, pub interrupted: bool, pub role: String, pub state: String, pub local_addr: Option<String>, pub remote_addr: Option<String>, pub peer_id: Option<u32>, pub tick: u64, pub tick_rate_hz: u32, pub peer_count: usize, pub max_peers: usize, pub conditioner: ConditionerConfig, pub conditioner_stats: ConditionerStats, pub totals: EndpointTotals, pub link: Option<LinkStats>, pub crypto: CryptoStatus, pub version_mismatch: Option<crate::version_probe::VersionMismatchReport>, pub input_timing: Option<crate::feedback::InputTiming>, pub reconnect: Option<ReconnectStatus>, pub streams: Vec<crate::connection::StreamStatus>, pub socket: Option<crate::socket::SocketReport>, pub resume_refusals: BTreeMap<String, u64>, pub quality: Option<crate::quality::PeerQuality>, pub spectators: Option<crate::spectator::SpectatorStatus> }
 NetStatus impl Clone	derive(Clone)
 NetStatus impl Debug	derive(Debug)
 NetStatus impl Deserialize	derive(Deserialize)
@@ -1562,6 +1572,13 @@ NotifyWhen impl Debug	#[cfg(feature = "ecs")] derive(Debug)
 NotifyWhen impl Default	#[cfg(feature = "ecs")] derive(Default)
 NotifyWhen impl Eq	#[cfg(feature = "ecs")] derive(Eq)
 NotifyWhen impl PartialEq	#[cfg(feature = "ecs")] derive(PartialEq)
+PausedDelivery	pub enum PausedDelivery { Deliver, Hold }
+PausedDelivery impl Clone	derive(Clone)
+PausedDelivery impl Copy	derive(Copy)
+PausedDelivery impl Debug	derive(Debug)
+PausedDelivery impl Default	derive(Default)
+PausedDelivery impl Eq	derive(Eq)
+PausedDelivery impl PartialEq	derive(PartialEq)
 PeerId	pub struct PeerId(pub u32);
 PeerId impl Clone	derive(Clone)
 PeerId impl Copy	derive(Copy)
@@ -1927,7 +1944,7 @@ Seq impl Hash	derive(Hash)
 Seq impl Ord	derive(Ord)
 Seq impl PartialEq	derive(PartialEq)
 Seq impl PartialOrd	derive(PartialOrd)
-ServerConfig	pub struct ServerConfig { pub max_peers: usize, pub tick_rate_hz: u32, pub build: String, pub password: Option<String>, pub health: HealthPolicy, pub link: LinkConfig, pub conditioner: ConditionerConfig, pub reliable_msgs_per_s: u32, pub input_buffer_ticks: usize, pub tick_sync_interval_ms: u64, pub max_peers_per_ip: usize, pub crypto: CryptoMode, pub identity: Option<ServerIdentity>, pub max_handshakes_per_s: u32, pub handshakes_per_ip_per_s: u32, pub pre_proof_answers_per_s: u32, pub rekey: RekeyPolicy, pub resume_grace_ms: u64, pub shared_uplink: bool, pub uplink_bytes_per_second: u32, pub server_buffer_bytes: usize, pub inbound: InboundRateConfig }
+ServerConfig	pub struct ServerConfig { pub max_peers: usize, pub tick_rate_hz: u32, pub build: String, pub password: Option<String>, pub health: HealthPolicy, pub link: LinkConfig, pub conditioner: ConditionerConfig, pub reliable_msgs_per_s: u32, pub input_buffer_ticks: usize, pub tick_sync_interval_ms: u64, pub max_peers_per_ip: usize, pub crypto: CryptoMode, pub identity: Option<ServerIdentity>, pub max_handshakes_per_s: u32, pub handshakes_per_ip_per_s: u32, pub pre_proof_answers_per_s: u32, pub rekey: RekeyPolicy, pub resume_grace_ms: u64, pub shared_uplink: bool, pub uplink_bytes_per_second: u32, pub server_buffer_bytes: usize, pub inbound: InboundRateConfig, pub max_spectators: usize, pub spectator_delay_ticks: u16 }
 ServerConfig impl Clone	derive(Clone)
 ServerConfig impl Debug	derive(Debug)
 ServerConfig impl Default	impl Default for ServerConfig
@@ -2050,6 +2067,14 @@ SocketBufferSettings impl Debug	derive(Debug)
 SocketBufferSettings impl Default	impl Default for SocketBufferSettings
 SocketBufferSettings impl Eq	derive(Eq)
 SocketBufferSettings impl PartialEq	derive(PartialEq)
+SpectatorStatus	pub struct SpectatorStatus { pub connected: usize, pub max_spectators: usize, pub delay_ticks: u16, pub refused_full: u64, pub held_messages: usize, pub held_bytes: usize, pub released: u64, pub shed: u64, pub refused: u64 }
+SpectatorStatus impl Clone	derive(Clone)
+SpectatorStatus impl Debug	derive(Debug)
+SpectatorStatus impl Default	derive(Default)
+SpectatorStatus impl Deserialize	derive(Deserialize)
+SpectatorStatus impl Eq	derive(Eq)
+SpectatorStatus impl PartialEq	derive(PartialEq)
+SpectatorStatus impl Serialize	derive(Serialize)
 StateChannel	pub enum StateChannel { Unreliable, Reliable }
 StateChannel impl Clone	derive(Clone)
 StateChannel impl Copy	derive(Copy)
@@ -3866,7 +3891,7 @@ handoff::HostLink impl PartialEq	derive(PartialEq)
 handoff::HostLink::gone	pub fn gone() -> Self
 handoff::MAX_HANDOFF_PEERS	pub const MAX_HANDOFF_PEERS: usize
 handoff::MAX_HANDOFF_SUCCESSORS	pub const MAX_HANDOFF_SUCCESSORS: usize
-handoff::PromotionPlan	pub struct PromotionPlan { pub rank: u8, pub own_peer: PeerId, pub epoch: u32, pub identity: ServerIdentity, pub port: u16, pub adopt: Vec<(PeerId, [u8; RESUME_TICKET_BYTES])>, pub host_seat: PeerId, pub host_ticket: [u8; RESUME_TICKET_BYTES] }
+handoff::PromotionPlan	pub struct PromotionPlan { pub rank: u8, pub own_peer: PeerId, pub epoch: u32, pub identity: ServerIdentity, pub port: u16, pub adopt: Vec<(PeerId, [u8; RESUME_TICKET_BYTES])>, pub spectators: Vec<(PeerId, [u8; RESUME_TICKET_BYTES])>, pub host_seat: PeerId, pub host_ticket: [u8; RESUME_TICKET_BYTES] }
 handoff::PromotionPlan impl Clone	derive(Clone)
 handoff::PromotionPlan impl Debug	impl Debug for PromotionPlan
 handoff::PromotionPlan::apply	pub fn apply<G: NetGame, S: DatagramSocket>(&self, _: &mut NetServer<G, S>) -> Result<usize, AdoptError>
@@ -4002,6 +4027,13 @@ handshake::fresh_secret	pub fn fresh_secret() -> [u8; 32]
 handshake::split_datagram	pub fn split_datagram(_: &[u8]) -> Option<(PacketKind, &[u8])>
 has_authority	pub fn has_authority(_: &NetRole) -> bool
 host_check	pub mod host_check
+host_check::CpuSample	pub struct CpuSample { pub name: String, pub tick_us: u64 }
+host_check::CpuSample impl Clone	derive(Clone)
+host_check::CpuSample impl Debug	derive(Debug)
+host_check::CpuSample impl Deserialize	derive(Deserialize)
+host_check::CpuSample impl Eq	derive(Eq)
+host_check::CpuSample impl PartialEq	derive(PartialEq)
+host_check::CpuSample impl Serialize	derive(Serialize)
 host_check::HOST_CHECK_PROBE_ATTEMPTS	pub const HOST_CHECK_PROBE_ATTEMPTS: u32
 host_check::HOST_CHECK_PROBE_RETRY_MS	pub const HOST_CHECK_PROBE_RETRY_MS: u64
 host_check::HOST_CHECK_PROBE_WAIT_MS	pub const HOST_CHECK_PROBE_WAIT_MS: u64
@@ -4012,7 +4044,7 @@ host_check::HostCheckConfig impl Debug	derive(Debug)
 host_check::HostCheckConfig impl Default	impl Default for HostCheckConfig
 host_check::HostCheckConfig impl Eq	derive(Eq)
 host_check::HostCheckConfig impl PartialEq	derive(PartialEq)
-host_check::HostCheckReport	pub struct HostCheckReport { pub mapping: Option<MappingView>, pub mapping_error: Option<String>, pub reachable: String, pub uplink_bytes_per_second: Option<u64>, pub uplink_end: Option<String>, pub per_client_bytes_per_second: u32, pub estimated_clients: Option<u32>, pub done: bool }
+host_check::HostCheckReport	pub struct HostCheckReport { pub advice: Option<HostingAdvice>, pub mapping: Option<MappingView>, pub mapping_error: Option<String>, pub reachable: String, pub uplink_bytes_per_second: Option<u64>, pub uplink_end: Option<String>, pub per_client_bytes_per_second: u32, pub estimated_clients: Option<u32>, pub done: bool }
 host_check::HostCheckReport impl Clone	derive(Clone)
 host_check::HostCheckReport impl Debug	derive(Debug)
 host_check::HostCheckReport impl Default	impl Default for HostCheckReport
@@ -4020,6 +4052,15 @@ host_check::HostCheckReport impl Deserialize	derive(Deserialize)
 host_check::HostCheckReport impl Eq	derive(Eq)
 host_check::HostCheckReport impl PartialEq	derive(PartialEq)
 host_check::HostCheckReport impl Serialize	derive(Serialize)
+host_check::HostingAdvice	pub struct HostingAdvice { pub cpu_ok: Option<bool>, pub suggested_host: Option<String>, pub forward_to: Option<String> }
+host_check::HostingAdvice impl Clone	derive(Clone)
+host_check::HostingAdvice impl Debug	derive(Debug)
+host_check::HostingAdvice impl Default	derive(Default)
+host_check::HostingAdvice impl Deserialize	derive(Deserialize)
+host_check::HostingAdvice impl Eq	derive(Eq)
+host_check::HostingAdvice impl PartialEq	derive(PartialEq)
+host_check::HostingAdvice impl Serialize	derive(Serialize)
+host_check::HostingAdvice::assess	pub fn assess(_: &str, _: &[CpuSample], _: u64, _: Option<SocketAddr>) -> Self
 host_check::MappingView	pub struct MappingView { pub mapper: String, pub external: String, pub internal_port: u16, pub lifetime_s: u32, pub renewals: u64 }
 host_check::MappingView impl Clone	derive(Clone)
 host_check::MappingView impl Debug	derive(Debug)
@@ -4125,6 +4166,7 @@ interp::InterpClock::advance	#[cfg(feature = "ecs")] pub fn advance(&mut self, _
 interp::InterpClock::clock_rate	#[cfg(feature = "ecs")] pub fn clock_rate(&self) -> f64
 interp::InterpClock::delay_ms	#[cfg(feature = "ecs")] pub fn delay_ms(&self, _: f64) -> Option<f64>
 interp::InterpClock::delay_override	#[cfg(feature = "ecs")] pub fn delay_override(&self) -> Option<f64>
+interp::InterpClock::hold_at	#[cfg(feature = "ecs")] pub fn hold_at(&self) -> Option<f64>
 interp::InterpClock::interp_tick	#[cfg(feature = "ecs")] pub fn interp_tick(&self) -> Option<f64>
 interp::InterpClock::jitter_ms	#[cfg(feature = "ecs")] pub fn jitter_ms(&self) -> f64
 interp::InterpClock::loss_gap_ms	#[cfg(feature = "ecs")] pub fn loss_gap_ms(&self) -> f64
@@ -4133,12 +4175,14 @@ interp::InterpClock::new	#[cfg(feature = "ecs")] pub fn new(_: InterpolationSett
 interp::InterpClock::newest_tick	#[cfg(feature = "ecs")] pub fn newest_tick(&self) -> Option<u64>
 interp::InterpClock::on_late_state	#[cfg(feature = "ecs")] pub fn on_late_state(&mut self, _: u64)
 interp::InterpClock::on_state	#[cfg(feature = "ecs")] pub fn on_state(&mut self, _: u64, _: f64)
+interp::InterpClock::rebase_after_hold	#[cfg(feature = "ecs")] pub fn rebase_after_hold(&mut self)
 interp::InterpClock::request_resync	#[cfg(feature = "ecs")] pub fn request_resync(&mut self)
 interp::InterpClock::restart	#[cfg(feature = "ecs")] pub fn restart(&mut self)
 interp::InterpClock::resyncs	#[cfg(feature = "ecs")] pub fn resyncs(&self) -> u64
 interp::InterpClock::send_interval_ticks	#[cfg(feature = "ecs")] pub fn send_interval_ticks(&self) -> f64
 interp::InterpClock::server_tick_estimate	#[cfg(feature = "ecs")] pub fn server_tick_estimate(&self, _: f64) -> Option<f64>
 interp::InterpClock::set_delay_override	#[cfg(feature = "ecs")] pub fn set_delay_override(&mut self, _: Option<f64>)
+interp::InterpClock::set_hold_at	#[cfg(feature = "ecs")] pub fn set_hold_at(&mut self, _: Option<u64>)
 interp::InterpClock::set_send_interval_ticks	#[cfg(feature = "ecs")] pub fn set_send_interval_ticks(&mut self, _: f64)
 interp::InterpClock::set_server_rate	#[cfg(feature = "ecs")] pub fn set_server_rate(&mut self, _: f64, _: f64)
 interp::InterpClock::settings	#[cfg(feature = "ecs")] pub fn settings(&self) -> &InterpolationSettings
@@ -4503,6 +4547,21 @@ lagcomp::install_lag_compensation	#[cfg(feature = "ecs")] pub fn install_lag_com
 lagcomp::lagcomp_record	#[cfg(feature = "ecs")] pub fn lagcomp_record(_: &mut World)
 lagcomp::last_queries_report	#[cfg(feature = "ecs")] pub fn last_queries_report(_: &World, _: usize) -> Result<Vec<QueryRecord>, LagCompError>
 lagcomp::max_rewind_ticks	#[cfg(feature = "ecs")] pub fn max_rewind_ticks(_: &LagCompSettings, _: f64) -> u32
+lagcomp::phys_history	#[cfg(feature = "ecs")] pub mod phys_history
+lagcomp::phys_history::entity_id	#[cfg(feature = "ecs")] pub const fn entity_id(_: NetId) -> u64
+lagcomp::phys_history::glam_quat	#[cfg(feature = "ecs")] pub const fn glam_quat(_: Quaternion) -> Quat
+lagcomp::phys_history::glam_vec3	#[cfg(feature = "ecs")] pub const fn glam_vec3(_: PhysVec3) -> Vec3
+lagcomp::phys_history::hit_part	#[cfg(feature = "ecs")] pub fn hit_part(_: &HitShape, _: u32) -> Option<HitPart>
+lagcomp::phys_history::hit_ray	#[cfg(feature = "ecs")] pub fn hit_ray(_: &Ray, _: f32) -> Option<HitRay>
+lagcomp::phys_history::hit_time	#[cfg(feature = "ecs")] pub fn hit_time(_: NetTickFrac) -> Option<HitTime>
+lagcomp::phys_history::hit_time_at	#[cfg(feature = "ecs")] pub const fn hit_time_at(_: NetTick) -> HitTime
+lagcomp::phys_history::hit_volume	#[cfg(feature = "ecs")] pub const fn hit_volume(_: HitShapeKind) -> HitVolume
+lagcomp::phys_history::net_id	#[cfg(feature = "ecs")] pub fn net_id(_: u64) -> Option<NetId>
+lagcomp::phys_history::pose	#[cfg(feature = "ecs")] pub fn pose(_: Vec3, _: Quat) -> PhysTransform
+lagcomp::phys_history::quat	#[cfg(feature = "ecs")] pub fn quat(_: Quat) -> Quaternion
+lagcomp::phys_history::scene_pose	#[cfg(feature = "ecs")] pub fn scene_pose(_: &Transform) -> PhysTransform
+lagcomp::phys_history::vec3	#[cfg(feature = "ecs")] pub const fn vec3(_: Vec3) -> PhysVec3
+lagcomp::phys_history::view_hit_time	#[cfg(feature = "ecs")] pub fn view_hit_time(_: f64) -> Option<HitTime>
 lagcomp::rewound_shapes_report	#[cfg(feature = "ecs")] pub fn rewound_shapes_report(_: &World, _: Entity, _: f64) -> Result<RewoundShapes, LagCompQueryError>
 lagcomp::root_pose	#[cfg(feature = "ecs")] pub fn root_pose(_: &World, _: &EntityRef) -> Affine3A
 lagcomp::set_shooter_rtt	#[cfg(feature = "ecs")] pub use set_shooter_rtt
@@ -5826,7 +5885,7 @@ lockstep::LockstepError impl Error	derive(Error)
 lockstep::LockstepError impl PartialEq	derive(PartialEq)
 lockstep::LockstepError::code	pub fn code(&self) -> &'static str
 lockstep::LockstepError::is_malformation	pub fn is_malformation(&self) -> bool
-lockstep::LockstepFrame	pub struct LockstepFrame<I> { pub tick: u64, pub inputs: Vec<(SeatId, SeatInput<I>)>, pub delay: u16, pub delay_from: u64, pub membership: Vec<MembershipChange>, pub match_end: bool }
+lockstep::LockstepFrame	pub struct LockstepFrame<I> { pub tick: u64, pub inputs: Vec<(SeatId, SeatInput<I>)>, pub delay: u16, pub delay_from: u64, pub membership: Vec<MembershipChange>, pub match_end: bool, pub control: Vec<ControlRecord> }
 lockstep::LockstepFrame impl Clone	derive(Clone)
 lockstep::LockstepFrame impl Debug	derive(Debug)
 lockstep::LockstepFrame impl Eq	derive(Eq)
@@ -5840,6 +5899,7 @@ lockstep::LockstepHost::config	impl<G: NetGame> LockstepHost<G>: pub fn config(&
 lockstep::LockstepHost::delay_ticks	impl<G: NetGame> LockstepHost<G>: pub fn delay_ticks(&self) -> u16
 lockstep::LockstepHost::desync_probe_rows	impl<G: NetGame> LockstepHost<G>: pub fn desync_probe_rows(&self) -> Vec<(Voter, ProbeRows)>
 lockstep::LockstepHost::desync_reports	impl<G: NetGame> LockstepHost<G>: pub fn desync_reports(&self) -> (u64, Option<&DesyncReport>)
+lockstep::LockstepHost::drain_pause_events	impl<G: NetGame> LockstepHost<G>: pub fn drain_pause_events(&mut self) -> Vec<PauseEvent>
 lockstep::LockstepHost::end_match	impl<G: NetGame> LockstepHost<G>: pub fn end_match(&mut self)
 lockstep::LockstepHost::ended_at	impl<G: NetGame> LockstepHost<G>: pub fn ended_at(&self) -> Option<u64>
 lockstep::LockstepHost::frames_since	impl<G: NetGame> LockstepHost<G>: pub fn frames_since(&self, _: u64) -> impl Iterator<Item = &LockstepFrame<G::Input>>
@@ -5853,7 +5913,10 @@ lockstep::LockstepHost::note_confirmed_state	impl<G: NetGame> LockstepHost<G>: p
 lockstep::LockstepHost::note_pair_rtt	impl<G: NetGame> LockstepHost<G>: pub fn note_pair_rtt(&mut self, _: SeatId, _: SeatId, _: u64)
 lockstep::LockstepHost::note_transport_rtt	impl<G: NetGame> LockstepHost<G>: pub fn note_transport_rtt(&mut self, _: SeatId, _: u64)
 lockstep::LockstepHost::outgoing	impl<G: NetGame> LockstepHost<G>: pub fn outgoing(&mut self, _: u64) -> Vec<(SeatId, Outgoing)>
+lockstep::LockstepHost::pause_ctl	impl<G: NetGame> LockstepHost<G>: pub fn pause_ctl(&mut self, _: PauseCtl) -> Option<u64>
 lockstep::LockstepHost::pause_ctl_received	impl<G: NetGame> LockstepHost<G>: pub fn pause_ctl_received(&self) -> u64
+lockstep::LockstepHost::pause_ledger	impl<G: NetGame> LockstepHost<G>: pub fn pause_ledger(&self) -> Option<&PauseLedger>
+lockstep::LockstepHost::pause_section_at	impl<G: NetGame> LockstepHost<G>: pub fn pause_section_at(&self, _: u64) -> Option<ControlRecord>
 lockstep::LockstepHost::poll_event	impl<G: NetGame> LockstepHost<G>: pub fn poll_event(&mut self) -> Option<HostEvent>
 lockstep::LockstepHost::poll_frame	impl<G: NetGame> LockstepHost<G>: pub fn poll_frame(&mut self, _: u64) -> Option<LockstepFrame<G::Input>>
 lockstep::LockstepHost::queue_in_sim_control	impl<G: NetGame> LockstepHost<G>: pub fn queue_in_sim_control(&mut self, _: SeatId, _: u64, _: &[u8]) -> Result<(), LockstepError>
@@ -5871,6 +5934,7 @@ lockstep::LockstepHost::role	impl<G: NetGame> LockstepHost<G>: pub fn role(&self
 lockstep::LockstepHost::set_ai_inputs	impl<G: NetGame> LockstepHost<G>: pub fn set_ai_inputs<F>(&mut self, _: F) where F: FnMut(SeatId, u64, &[u8]) -> G::Input + Send + 'static
 lockstep::LockstepHost::set_input_rules	impl<G: NetGame> LockstepHost<G>: pub fn set_input_rules(&mut self, _: InputRules<G::Input>)
 lockstep::LockstepHost::set_observer_voting	impl<G: NetGame> LockstepHost<G>: pub fn set_observer_voting(&mut self, _: bool) -> bool
+lockstep::LockstepHost::set_pause_policy	impl<G: NetGame> LockstepHost<G>: pub fn set_pause_policy(&mut self, _: Option<&PausePolicy>, _: PauseRoles)
 lockstep::LockstepHost::share_roster	impl<G: NetGame> LockstepHost<G>: pub fn share_roster(&mut self, _: MigrationRoster)
 lockstep::LockstepHost::start	impl<G: NetGame> LockstepHost<G>: pub fn start(&mut self, _: u64)
 lockstep::LockstepHost::start_fault	impl<G: NetGame> LockstepHost<G>: pub fn start_fault(&self) -> Option<&'static str>
@@ -5883,6 +5947,8 @@ lockstep::LockstepHost::subsystem_rows	impl<G: NetGame> LockstepHost<G>: pub fn 
 lockstep::LockstepHost::tick	impl<G: NetGame> LockstepHost<G>: pub fn tick(&self) -> u64
 lockstep::LockstepHost::unresolved	impl<G: NetGame> LockstepHost<G>: pub fn unresolved(&self) -> bool
 lockstep::LockstepHost::vote_start	impl<G: NetGame> LockstepHost<G>: pub fn vote_start(&mut self, _: u64)
+lockstep::LockstepHost::world_ran	impl<G: NetGame> LockstepHost<G>: pub fn world_ran(&self) -> bool
+lockstep::LockstepHost::world_ran_on	impl<G: NetGame> LockstepHost<G>: pub fn world_ran_on(&self, _: u64) -> Option<bool>
 lockstep::LockstepMode	pub enum LockstepMode { Strict, Rollback { max_rollback_ticks: u16 } }
 lockstep::LockstepMode impl Clone	derive(Clone)
 lockstep::LockstepMode impl Copy	derive(Copy)
@@ -5894,6 +5960,13 @@ lockstep::LockstepMode impl Hash	derive(Hash)
 lockstep::LockstepMode impl PartialEq	derive(PartialEq)
 lockstep::LockstepMode impl Serialize	derive(Serialize)
 lockstep::LockstepMode::window_ticks	pub fn window_ticks(self) -> u16
+lockstep::LockstepPauseStatus	pub struct LockstepPauseStatus { pub phase: String, pub step: u64, pub ledger_digest: u64 }
+lockstep::LockstepPauseStatus impl Clone	derive(Clone)
+lockstep::LockstepPauseStatus impl Debug	derive(Debug)
+lockstep::LockstepPauseStatus impl Deserialize	derive(Deserialize)
+lockstep::LockstepPauseStatus impl Eq	derive(Eq)
+lockstep::LockstepPauseStatus impl PartialEq	derive(PartialEq)
+lockstep::LockstepPauseStatus impl Serialize	derive(Serialize)
 lockstep::LockstepSaveParts	pub struct LockstepSaveParts { pub header: MatchSaveHeader, pub world: Vec<u8>, pub world_hash: u64, pub tick: u64, pub delay: u16, pub seats: Vec<SeatRecord>, pub pending_frames: Vec<(u64, Vec<u8>)>, pub corroborated: bool }
 lockstep::LockstepSaveParts impl Clone	derive(Clone)
 lockstep::LockstepSaveParts impl Debug	derive(Debug)
@@ -5905,6 +5978,7 @@ lockstep::LockstepSeat::catching_up	impl<G: NetGame> LockstepSeat<G>: pub fn cat
 lockstep::LockstepSeat::config	impl<G: NetGame> LockstepSeat<G>: pub fn config(&self) -> &LockstepConfig
 lockstep::LockstepSeat::countdown_through	impl<G: NetGame> LockstepSeat<G>: pub fn countdown_through(&self) -> Option<u64>
 lockstep::LockstepSeat::delay_ticks	impl<G: NetGame> LockstepSeat<G>: pub fn delay_ticks(&self) -> u16
+lockstep::LockstepSeat::drain_pause_events	impl<G: NetGame> LockstepSeat<G>: pub fn drain_pause_events(&mut self) -> Vec<PauseEvent>
 lockstep::LockstepSeat::ended_at	impl<G: NetGame> LockstepSeat<G>: pub fn ended_at(&self) -> Option<u64>
 lockstep::LockstepSeat::extra_lead_ticks	impl<G: NetGame> LockstepSeat<G>: pub fn extra_lead_ticks(&self) -> u16
 lockstep::LockstepSeat::frame_cache	impl<G: NetGame> LockstepSeat<G>: pub fn frame_cache(&self) -> (u64, usize)
@@ -5916,12 +5990,15 @@ lockstep::LockstepSeat::is_catching_up	impl<G: NetGame> LockstepSeat<G>: pub fn 
 lockstep::LockstepSeat::is_member	impl<G: NetGame> LockstepSeat<G>: pub fn is_member(&self) -> bool
 lockstep::LockstepSeat::leave	impl<G: NetGame> LockstepSeat<G>: pub fn leave(&mut self)
 lockstep::LockstepSeat::link_feedback	impl<G: NetGame> LockstepSeat<G>: pub fn link_feedback(&self) -> Option<&LinkFeedback>
+lockstep::LockstepSeat::load_resync_sections	impl<G: NetGame> LockstepSeat<G>: pub fn load_resync_sections(&mut self, _: u64, _: &[ControlRecord]) -> Result<(), LockstepError>
 lockstep::LockstepSeat::migration_info	impl<G: NetGame> LockstepSeat<G>: pub fn migration_info(&self) -> Option<(u64, &MigrationRoster)>
 lockstep::LockstepSeat::new	impl<G: NetGame> LockstepSeat<G>: pub fn new(_: LockstepConfig, _: SeatId) -> Self
 lockstep::LockstepSeat::next_frame	impl<G: NetGame> LockstepSeat<G>: pub fn next_frame(&mut self) -> Option<LockstepFrame<G::Input>>
 lockstep::LockstepSeat::note_host_heard	impl<G: NetGame> LockstepSeat<G>: pub fn note_host_heard(&mut self, _: u64)
 lockstep::LockstepSeat::outgoing	impl<G: NetGame> LockstepSeat<G>: pub fn outgoing(&mut self, _: u64) -> Vec<Outgoing>
 lockstep::LockstepSeat::pause_ctl_received	impl<G: NetGame> LockstepSeat<G>: pub fn pause_ctl_received(&self) -> u64
+lockstep::LockstepSeat::pause_ledger	impl<G: NetGame> LockstepSeat<G>: pub fn pause_ledger(&self) -> Option<&PauseLedger>
+lockstep::LockstepSeat::pause_section_at	impl<G: NetGame> LockstepSeat<G>: pub fn pause_section_at(&self, _: u64) -> Option<ControlRecord>
 lockstep::LockstepSeat::poll_event	impl<G: NetGame> LockstepSeat<G>: pub fn poll_event(&mut self) -> Option<SeatEvent>
 lockstep::LockstepSeat::receive	impl<G: NetGame> LockstepSeat<G>: pub fn receive(&mut self, _: Lane, _: &[u8], _: u64) -> Result<(), LockstepError>
 lockstep::LockstepSeat::record_replayed	impl<G: NetGame> LockstepSeat<G>: pub fn record_replayed<H: DesyncHash + ?Sized>(&mut self, _: u64, _: &H) -> u64
@@ -5934,7 +6011,9 @@ lockstep::LockstepSeat::resynced	impl<G: NetGame> LockstepSeat<G>: pub fn resync
 lockstep::LockstepSeat::revote	impl<G: NetGame> LockstepSeat<G>: pub fn revote(&mut self, _: u64, _: u64)
 lockstep::LockstepSeat::rtt_matrix	impl<G: NetGame> LockstepSeat<G>: pub fn rtt_matrix(&self) -> Option<&RttMatrix>
 lockstep::LockstepSeat::seat	impl<G: NetGame> LockstepSeat<G>: pub fn seat(&self) -> SeatId
+lockstep::LockstepSeat::send_pause_ctl	impl<G: NetGame> LockstepSeat<G>: pub fn send_pause_ctl(&mut self, _: PauseCtl) -> Option<u64>
 lockstep::LockstepSeat::set_input_rules	impl<G: NetGame> LockstepSeat<G>: pub fn set_input_rules(&mut self, _: InputRules<G::Input>)
+lockstep::LockstepSeat::set_pause_policy	impl<G: NetGame> LockstepSeat<G>: pub fn set_pause_policy(&mut self, _: Option<&PausePolicy>, _: PauseRoles)
 lockstep::LockstepSeat::status	impl<G: NetGame> LockstepSeat<G>: pub fn status(&self) -> LockstepStatus
 lockstep::LockstepSeat::stream_stats	impl<G: NetGame> LockstepSeat<G>: pub fn stream_stats(&self) -> (u64, u64)
 lockstep::LockstepSeat::submit_countdown_input	impl<G: NetGame> LockstepSeat<G>: pub fn submit_countdown_input(&mut self, _: u64, _: &G::Input) -> Result<(), LockstepError>
@@ -5945,7 +6024,9 @@ lockstep::LockstepSeat::take_start_record	impl<G: NetGame> LockstepSeat<G>: pub 
 lockstep::LockstepSeat::take_state	impl<G: NetGame> LockstepSeat<G>: pub fn take_state(&mut self) -> Option<(u64, Vec<u8>)>
 lockstep::LockstepSeat::tick	impl<G: NetGame> LockstepSeat<G>: pub fn tick(&self) -> u64
 lockstep::LockstepSeat::vote_start	impl<G: NetGame> LockstepSeat<G>: pub fn vote_start(&mut self, _: u64)
-lockstep::LockstepStatus	pub struct LockstepStatus { pub role: String, pub tick: u64, pub delay_ticks: u16, pub delay_from: u64, pub delay_target_ticks: Option<u16>, pub delay_raises: u64, pub delay_lowers: u64, pub calm_windows: u32, pub gap_ticks: u64, pub datagrams_sent: u64, pub datagram_bytes_sent: u64, pub stream_bytes_sent: u64, pub checkpoints_agreed: u64, pub last_agreed_tick: Option<u64>, pub desyncs: u64, pub resyncs: u64, pub host_resyncs: u32, pub ties: u32, pub fp_env_corrections: u64, pub late_stamp_suspects: Vec<u16>, pub seats: Vec<SeatLockstepStatus>, pub frames_repaired: u64, pub repair_ticks_max: u64, pub datagrams_lost: u64, pub single_losses: u64, pub single_loss_repair_ticks_max: u64, pub match_end_tick: Option<u64>, pub seats_timed_out: u64, pub seats_left: u64, pub catchups: u64, pub member: bool, pub catching_up: bool, pub desync_reports: u64, pub last_desync: Option<crate::desync::DesyncReport>, pub rollback_window_ticks: u16, pub rollbacks: u64, pub rollback_ticks_max: u64, pub rollback_ticks_replayed: u64, pub ticks_predicted: u64, pub predictions_confirmed: u64, pub window_stalls: u64, pub ahead_ticks: u64, pub local_input_lag_ticks: Option<(u64, u64)>, pub clock_lead_ticks: i64, pub migration: Option<MigrationStatus>, pub start_votes: u32, pub start_tick: Option<u64>, pub start_vote_state: String }
+lockstep::LockstepSeat::world_ran	impl<G: NetGame> LockstepSeat<G>: pub fn world_ran(&self) -> bool
+lockstep::LockstepSeat::world_ran_on	impl<G: NetGame> LockstepSeat<G>: pub fn world_ran_on(&self, _: u64) -> Option<bool>
+lockstep::LockstepStatus	pub struct LockstepStatus { pub role: String, pub tick: u64, pub delay_ticks: u16, pub delay_from: u64, pub delay_target_ticks: Option<u16>, pub delay_raises: u64, pub delay_lowers: u64, pub calm_windows: u32, pub gap_ticks: u64, pub datagrams_sent: u64, pub datagram_bytes_sent: u64, pub stream_bytes_sent: u64, pub checkpoints_agreed: u64, pub last_agreed_tick: Option<u64>, pub desyncs: u64, pub resyncs: u64, pub host_resyncs: u32, pub ties: u32, pub fp_env_corrections: u64, pub late_stamp_suspects: Vec<u16>, pub seats: Vec<SeatLockstepStatus>, pub frames_repaired: u64, pub repair_ticks_max: u64, pub datagrams_lost: u64, pub single_losses: u64, pub single_loss_repair_ticks_max: u64, pub match_end_tick: Option<u64>, pub seats_timed_out: u64, pub seats_left: u64, pub catchups: u64, pub member: bool, pub catching_up: bool, pub desync_reports: u64, pub last_desync: Option<crate::desync::DesyncReport>, pub pause: Option<LockstepPauseStatus>, pub rollback_window_ticks: u16, pub rollbacks: u64, pub rollback_ticks_max: u64, pub rollback_ticks_replayed: u64, pub ticks_predicted: u64, pub predictions_confirmed: u64, pub window_stalls: u64, pub ahead_ticks: u64, pub local_input_lag_ticks: Option<(u64, u64)>, pub clock_lead_ticks: i64, pub migration: Option<MigrationStatus>, pub start_votes: u32, pub start_tick: Option<u64>, pub start_vote_state: String }
 lockstep::LockstepStatus impl Clone	derive(Clone)
 lockstep::LockstepStatus impl Debug	derive(Debug)
 lockstep::LockstepStatus impl Default	derive(Default)
@@ -6193,6 +6274,13 @@ lockstep::net::SendReport impl Debug	derive(Debug)
 lockstep::net::SendReport impl Default	derive(Default)
 lockstep::net::SendReport impl Eq	derive(Eq)
 lockstep::net::SendReport impl PartialEq	derive(PartialEq)
+lockstep::net::SpectatorFeedReport	pub struct SpectatorFeedReport { pub frames: u32, pub spectators: u32, pub refused: u32 }
+lockstep::net::SpectatorFeedReport impl Clone	derive(Clone)
+lockstep::net::SpectatorFeedReport impl Copy	derive(Copy)
+lockstep::net::SpectatorFeedReport impl Debug	derive(Debug)
+lockstep::net::SpectatorFeedReport impl Default	derive(Default)
+lockstep::net::SpectatorFeedReport impl Eq	derive(Eq)
+lockstep::net::SpectatorFeedReport impl PartialEq	derive(PartialEq)
 lockstep::net::channel_lane	pub fn channel_lane(_: Channel) -> Lane
 lockstep::net::host_receive	pub fn host_receive<G: LockstepCarrier>(_: &mut LockstepHost<G>, _: SeatId, _: Channel, _: &G::Message, _: u64) -> Option<Result<(), LockstepError>>
 lockstep::net::lane_channel	pub fn lane_channel(_: Lane) -> Channel
@@ -6202,6 +6290,9 @@ lockstep::net::seat_receive	pub fn seat_receive<G: LockstepCarrier>(_: &mut Lock
 lockstep::net::send_handover	pub fn send_handover<G: LockstepCarrier, S: DatagramSocket>(_: &mut NetServer<G, S>, _: PeerId, _: Vec<Outgoing>) -> SendReport
 lockstep::net::send_host	pub fn send_host<G: LockstepCarrier, S: DatagramSocket>(_: &mut NetServer<G, S>, _: &mut LockstepHost<G>, _: impl Fn(SeatId) -> Option<PeerId>, _: u64) -> SendReport
 lockstep::net::send_seat	pub fn send_seat<G: LockstepCarrier, S: DatagramSocket>(_: &mut NetClient<G, S>, _: &mut LockstepSeat<G>, _: u64) -> SendReport
+lockstep::net::send_spectator_record	pub fn send_spectator_record<G: LockstepCarrier, S: DatagramSocket>(_: &mut NetServer<G, S>, _: PeerId, _: &LsRecord) -> Result<(), LsReplayError>
+lockstep::net::send_spectators	pub fn send_spectators<G: LockstepCarrier, S: DatagramSocket>(_: &mut NetServer<G, S>, _: &[LockstepFrame<G::Input>], _: u64) -> Result<SpectatorFeedReport, LsReplayError>
+lockstep::net::spectator_receive	pub fn spectator_receive<G: LockstepCarrier>(_: &G::Message) -> Option<Result<Vec<LsRecord>, LsReplayError>>
 lockstep::prepare_lockstep_header	pub fn prepare_lockstep_header(_: u64, _: u16, _: &str, _: &str) -> MatchSaveHeader
 lockstep::rank_survivors	pub fn rank_survivors(_: &RttMatrix, _: &BTreeSet<SeatId>) -> Vec<SeatId>
 lockstep::read_lockstep_corroborated	pub fn read_lockstep_corroborated(_: &[u8]) -> bool
@@ -6404,6 +6495,7 @@ lockstep::replay::audit	pub use audit::audit
 lockstep::replay::audit_file	pub fn audit_file(_: &std::path::Path, _: &crate::desync::ReplayRegistry) -> Result<ReplayAudit, LsReplayError>
 lockstep::replay::audit_with	pub fn audit_with(_: &[u8], _: &ReplayRegistry) -> Result<ReplayAudit, LsReplayError>
 lockstep::replay::audit_with	pub use audit::audit_with
+lockstep::replay::decode_records	pub fn decode_records(_: &[u8]) -> Result<Vec<LsRecord>, LsReplayError>
 lockstep::replay::lsreplay_file_version	pub fn lsreplay_file_version(_: &[u8]) -> Result<Option<u32>, String>
 lockstep::replay::lsreplay_migration_sources	pub fn lsreplay_migration_sources() -> Vec<u32>
 lockstep::replay::lsreplay_schema_fingerprint	pub fn lsreplay_schema_fingerprint() -> String
@@ -6800,6 +6892,7 @@ message::MessageType.rate	pub rate: Option<RateLimit>
 message::MessageType.skip_predicting_owner	pub skip_predicting_owner: bool
 message::MessageType.stable_id	pub stable_id: u64
 message::MessageType.version	pub version: u32
+message::MessageType.while_paused	pub while_paused: PausedDelivery
 message::NetMessage	pub use NetMessage
 message::NetMessageAppExt	#[cfg(feature = "ecs")] pub use NetMessageAppExt
 message::NetMessageRegistry	pub struct NetMessageRegistry { .. }
@@ -6823,6 +6916,7 @@ message::NetMessageRegistry::validate	pub fn validate(&self, _: u16, _: &(dyn An
 message::NetMessages	#[cfg(feature = "ecs")] pub use NetMessages
 message::NetSendError	pub use NetSendError
 message::NetSender	#[cfg(feature = "ecs")] pub use NetSender
+message::PausedDelivery	pub use PausedDelivery
 message::Received	#[cfg(feature = "ecs")] pub struct Received<M> { pub msg: M, pub target: Option<Entity>, pub from: PeerId, pub sent_tick: NetTick, pub late: bool }
 message::Received impl Clone	#[cfg(feature = "ecs")] derive(Clone)
 message::Received impl Debug	#[cfg(feature = "ecs")] derive(Debug)
@@ -7112,6 +7206,14 @@ nat::gather	pub fn gather(_: &mut[Box<dyn CandidateSource>], _: SocketAddr, _: u
 nat::host_candidate_addrs	pub fn host_candidate_addrs(_: SocketAddr, _: SocketAddr) -> Vec<SocketAddr>
 nat::is_check	pub fn is_check(_: &[u8]) -> bool
 nat::pair_priority	pub fn pair_priority(_: u32, _: u32) -> u64
+nat::stun	pub mod stun
+nat::stun::StunCandidates	pub struct StunCandidates { .. }
+nat::stun::StunCandidates impl CandidateSource	impl CandidateSource for StunCandidates
+nat::stun::StunCandidates impl Debug	derive(Debug)
+nat::stun::StunCandidates::new	pub fn new(_: SocketAddr, _: SocketAddr, _: [u8; 12], _: u64, _: u64) -> Self
+nat::stun::StunCandidates::on_response	pub fn on_response(&mut self, _: SocketAddr, _: &[u8], _: u64) -> bool
+nat::stun::StunCandidates::request	pub fn request(&mut self, _: u64) -> Option<[u8; 20]>
+nat::stun::StunCandidates::server	pub fn server(&self) -> SocketAddr
 net_grant_relevance	#[cfg(feature = "ecs")] pub fn net_grant_relevance(_: &mut World, _: Entity, _: GrantTarget, _: NetTick) -> bool
 net_interpolate	#[cfg(feature = "ecs")] pub fn net_interpolate(_: &mut World, _: f64)
 net_note_combat	#[cfg(feature = "ecs")] pub fn net_note_combat(_: &mut World, _: Entity, _: f32) -> bool
@@ -7126,6 +7228,93 @@ on_server	#[cfg(feature = "ecs")] pub fn on_server() -> impl FnMut(Option<Res<Ne
 origin	#[cfg(feature = "ecs")] pub mod origin
 origin::local_to_wire	#[cfg(feature = "ecs")] pub fn local_to_wire(_: Vec3, _: [f64; 3]) -> Vec3
 origin::wire_to_local	#[cfg(feature = "ecs")] pub fn wire_to_local(_: Vec3, _: [f64; 3]) -> Vec3
+packet_view	#[cfg(feature = "ecs")] pub mod packet_view
+packet_view::EntityCost	#[cfg(feature = "ecs")] pub struct EntityCost { pub entity: u32, pub calls: u32, pub records: u32, pub bits: u64 }
+packet_view::EntityCost impl Clone	#[cfg(feature = "ecs")] derive(Clone)
+packet_view::EntityCost impl Copy	#[cfg(feature = "ecs")] derive(Copy)
+packet_view::EntityCost impl Debug	#[cfg(feature = "ecs")] derive(Debug)
+packet_view::EntityCost impl Default	#[cfg(feature = "ecs")] derive(Default)
+packet_view::EntityCost impl Eq	#[cfg(feature = "ecs")] derive(Eq)
+packet_view::EntityCost impl PartialEq	#[cfg(feature = "ecs")] derive(PartialEq)
+packet_view::EntityCost impl Serialize	#[cfg(feature = "ecs")] derive(Serialize)
+packet_view::EntityTraffic	#[cfg(feature = "ecs")] pub struct EntityTraffic { pub calls: u64, pub records: u64, pub bits: u64, pub packets: u64 }
+packet_view::EntityTraffic impl Clone	#[cfg(feature = "ecs")] derive(Clone)
+packet_view::EntityTraffic impl Copy	#[cfg(feature = "ecs")] derive(Copy)
+packet_view::EntityTraffic impl Debug	#[cfg(feature = "ecs")] derive(Debug)
+packet_view::EntityTraffic impl Default	#[cfg(feature = "ecs")] derive(Default)
+packet_view::EntityTraffic impl Eq	#[cfg(feature = "ecs")] derive(Eq)
+packet_view::EntityTraffic impl PartialEq	#[cfg(feature = "ecs")] derive(PartialEq)
+packet_view::EntityTraffic impl Serialize	#[cfg(feature = "ecs")] derive(Serialize)
+packet_view::EntityTraffic::add	#[cfg(feature = "ecs")] pub fn add(&mut self, _: &EntityCost)
+packet_view::JOURNAL_CAPACITY	#[cfg(feature = "ecs")] pub const JOURNAL_CAPACITY: usize
+packet_view::JournalPacket	#[cfg(feature = "ecs")] pub struct JournalPacket { pub seq: u64, pub frame: u64, pub peer: u32, pub direction: PacketDirection, pub channel: &'static str, pub kind: &'static str, pub bits: usize, pub root: PacketNode, pub entities: Vec<EntityCost> }
+packet_view::JournalPacket impl Clone	#[cfg(feature = "ecs")] derive(Clone)
+packet_view::JournalPacket impl Debug	#[cfg(feature = "ecs")] derive(Debug)
+packet_view::JournalPacket impl Eq	#[cfg(feature = "ecs")] derive(Eq)
+packet_view::JournalPacket impl PartialEq	#[cfg(feature = "ecs")] derive(PartialEq)
+packet_view::JournalPacket impl Serialize	#[cfg(feature = "ecs")] derive(Serialize)
+packet_view::JournalPacket::matches	#[cfg(feature = "ecs")] pub fn matches(&self, _: &PacketFilter) -> bool
+packet_view::MAX_TREE_NODES	#[cfg(feature = "ecs")] pub const MAX_TREE_NODES: usize
+packet_view::PacketDirection	#[cfg(feature = "ecs")] pub enum PacketDirection { Sent, Received }
+packet_view::PacketDirection impl Clone	#[cfg(feature = "ecs")] derive(Clone)
+packet_view::PacketDirection impl Copy	#[cfg(feature = "ecs")] derive(Copy)
+packet_view::PacketDirection impl Debug	#[cfg(feature = "ecs")] derive(Debug)
+packet_view::PacketDirection impl Eq	#[cfg(feature = "ecs")] derive(Eq)
+packet_view::PacketDirection impl Hash	#[cfg(feature = "ecs")] derive(Hash)
+packet_view::PacketDirection impl PartialEq	#[cfg(feature = "ecs")] derive(PartialEq)
+packet_view::PacketDirection impl Serialize	#[cfg(feature = "ecs")] derive(Serialize)
+packet_view::PacketDirection::name	#[cfg(feature = "ecs")] pub const fn name(self) -> &'static str
+packet_view::PacketField	#[cfg(feature = "ecs")] pub enum PacketField { Frame, Tag, Tick, Seq, Count, Message, MessageType, HasTarget, Target, Length, Payload, Section, Record, RecordId, RecordBits, RecordKind, Body, Flags, Coded, Decoded, Resync, ResyncId, Undecoded, Padding }
+packet_view::PacketField impl Clone	#[cfg(feature = "ecs")] derive(Clone)
+packet_view::PacketField impl Copy	#[cfg(feature = "ecs")] derive(Copy)
+packet_view::PacketField impl Debug	#[cfg(feature = "ecs")] derive(Debug)
+packet_view::PacketField impl Eq	#[cfg(feature = "ecs")] derive(Eq)
+packet_view::PacketField impl Hash	#[cfg(feature = "ecs")] derive(Hash)
+packet_view::PacketField impl Ord	#[cfg(feature = "ecs")] derive(Ord)
+packet_view::PacketField impl PartialEq	#[cfg(feature = "ecs")] derive(PartialEq)
+packet_view::PacketField impl PartialOrd	#[cfg(feature = "ecs")] derive(PartialOrd)
+packet_view::PacketField impl Serialize	#[cfg(feature = "ecs")] derive(Serialize)
+packet_view::PacketField::name	#[cfg(feature = "ecs")] pub const fn name(self) -> &'static str
+packet_view::PacketFilter	#[cfg(feature = "ecs")] pub struct PacketFilter { pub peer: Option<u32>, pub entity: Option<u32>, pub direction: Option<PacketDirection> }
+packet_view::PacketFilter impl Clone	#[cfg(feature = "ecs")] derive(Clone)
+packet_view::PacketFilter impl Copy	#[cfg(feature = "ecs")] derive(Copy)
+packet_view::PacketFilter impl Debug	#[cfg(feature = "ecs")] derive(Debug)
+packet_view::PacketFilter impl Default	#[cfg(feature = "ecs")] derive(Default)
+packet_view::PacketFilter impl Eq	#[cfg(feature = "ecs")] derive(Eq)
+packet_view::PacketFilter impl PartialEq	#[cfg(feature = "ecs")] derive(PartialEq)
+packet_view::PacketJournal	#[cfg(feature = "ecs")] pub struct PacketJournal { .. }
+packet_view::PacketJournal impl Clone	#[cfg(feature = "ecs")] derive(Clone)
+packet_view::PacketJournal impl Debug	#[cfg(feature = "ecs")] derive(Debug)
+packet_view::PacketJournal impl Default	#[cfg(feature = "ecs")] derive(Default)
+packet_view::PacketJournal impl Resource	#[cfg(feature = "ecs")] derive(Resource)
+packet_view::PacketJournal.enabled	#[cfg(feature = "ecs")] pub enabled: bool
+packet_view::PacketJournal::clear	#[cfg(feature = "ecs")] pub fn clear(&mut self)
+packet_view::PacketJournal::enabled	#[cfg(feature = "ecs")] pub fn enabled() -> Self
+packet_view::PacketJournal::get	#[cfg(feature = "ecs")] pub fn get(&self, _: u64) -> Option<&JournalPacket>
+packet_view::PacketJournal::last_seq	#[cfg(feature = "ecs")] pub fn last_seq(&self) -> u64
+packet_view::PacketJournal::packets	#[cfg(feature = "ecs")] pub fn packets(&self) -> impl Iterator<Item = &JournalPacket>
+packet_view::PacketJournal::record	#[cfg(feature = "ecs")] pub fn record(&mut self, _: u32, _: PacketDirection, _: Channel, _: &[u8])
+packet_view::PacketJournal::since	#[cfg(feature = "ecs")] pub fn since(&self, _: u64) -> impl Iterator<Item = &JournalPacket>
+packet_view::PacketJournalPlugin	#[cfg(feature = "ecs")] pub struct PacketJournalPlugin;
+packet_view::PacketJournalPlugin impl Clone	#[cfg(feature = "ecs")] derive(Clone)
+packet_view::PacketJournalPlugin impl Copy	#[cfg(feature = "ecs")] derive(Copy)
+packet_view::PacketJournalPlugin impl Debug	#[cfg(feature = "ecs")] derive(Debug)
+packet_view::PacketJournalPlugin impl Default	#[cfg(feature = "ecs")] derive(Default)
+packet_view::PacketJournalPlugin impl Plugin	#[cfg(feature = "ecs")] impl Plugin for PacketJournalPlugin
+packet_view::PacketNode	#[cfg(feature = "ecs")] pub struct PacketNode { pub field: PacketField, pub bits: usize, pub value: Option<u64>, pub entity: Option<u32>, pub children: Vec<PacketNode> }
+packet_view::PacketNode impl Clone	#[cfg(feature = "ecs")] derive(Clone)
+packet_view::PacketNode impl Debug	#[cfg(feature = "ecs")] derive(Debug)
+packet_view::PacketNode impl Eq	#[cfg(feature = "ecs")] derive(Eq)
+packet_view::PacketNode impl PartialEq	#[cfg(feature = "ecs")] derive(PartialEq)
+packet_view::PacketNode impl Serialize	#[cfg(feature = "ecs")] derive(Serialize)
+packet_view::PacketNode::count	#[cfg(feature = "ecs")] pub fn count(&self) -> usize
+packet_view::PacketNode::sums_hold	#[cfg(feature = "ecs")] pub fn sums_hold(&self) -> bool
+packet_view::RECORD_KINDS	#[cfg(feature = "ecs")] pub const RECORD_KINDS: [&str; 4]
+packet_view::describe_frame	#[cfg(feature = "ecs")] pub fn describe_frame(_: &[u8]) -> (PacketNode, Vec<EntityCost>)
+packet_view::entity_traffic	#[cfg(feature = "ecs")] pub fn entity_traffic<'a>(_: impl IntoIterator<Item = &'a JournalPacket>, _: &PacketFilter) -> BTreeMap<u32, EntityTraffic>
+packet_view::frame_kind	#[cfg(feature = "ecs")] pub const fn frame_kind(_: u8) -> &'static str
+packet_view::journal_inbox	#[cfg(feature = "ecs")] pub fn journal_inbox(_: &mut World)
+packet_view::journal_outbox	#[cfg(feature = "ecs")] pub fn journal_outbox(_: &mut World)
 password	pub mod password
 password::PasswordGate	pub struct PasswordGate { .. }
 password::PasswordGate impl Clone	derive(Clone)
@@ -7148,6 +7337,173 @@ path::MAX_OUTSTANDING_PROBES	pub const MAX_OUTSTANDING_PROBES: usize
 path::MAX_PATH_CANDIDATES	pub const MAX_PATH_CANDIDATES: usize
 path::PATH_CANDIDATE_IDLE_MS	pub const PATH_CANDIDATE_IDLE_MS: u64
 path::PATH_PROBE_RESEND_MS	pub const PATH_PROBE_RESEND_MS: u64
+pause	pub mod pause
+pause::AuthorityRejects	pub struct AuthorityRejects { pub wrong_kind: u64, pub malformed: u64, pub no_seat: u64, pub refused: u64 }
+pause::AuthorityRejects impl Clone	derive(Clone)
+pause::AuthorityRejects impl Copy	derive(Copy)
+pause::AuthorityRejects impl Debug	derive(Debug)
+pause::AuthorityRejects impl Default	derive(Default)
+pause::AuthorityRejects impl Eq	derive(Eq)
+pause::AuthorityRejects impl PartialEq	derive(PartialEq)
+pause::AuthorityStep	pub struct AuthorityStep { pub ctl_tick: u64, pub world_steps: bool, pub frozen: bool }
+pause::AuthorityStep impl Clone	derive(Clone)
+pause::AuthorityStep impl Copy	derive(Copy)
+pause::AuthorityStep impl Debug	derive(Debug)
+pause::AuthorityStep impl Eq	derive(Eq)
+pause::AuthorityStep impl PartialEq	derive(PartialEq)
+pause::MAX_CONTROL_STEPS_PER_FRAME	pub const MAX_CONTROL_STEPS_PER_FRAME: u32
+pause::MAX_MODE_BYTES	pub const MAX_MODE_BYTES: usize
+pause::NET_REFUSAL_CODES	pub const NET_REFUSAL_CODES: [&str; 5]
+pause::NetPause	#[cfg(feature = "ecs")] pub struct NetPause { .. }
+pause::NetPause impl Clone	#[cfg(feature = "ecs")] derive(Clone)
+pause::NetPause impl Debug	#[cfg(feature = "ecs")] derive(Debug)
+pause::NetPause impl Resource	#[cfg(feature = "ecs")] derive(Resource)
+pause::NetPause::authority	#[cfg(feature = "ecs")] pub fn authority(&self) -> Option<&PauseAuthority>
+pause::NetPause::authority_mut	#[cfg(feature = "ecs")] pub fn authority_mut(&mut self) -> Option<&mut PauseAuthority>
+pause::NetPause::bind_seat	#[cfg(feature = "ecs")] pub fn bind_seat(&mut self, _: PeerId, _: u16) -> Result<(), &'static str>
+pause::NetPause::client	#[cfg(feature = "ecs")] pub fn client() -> Self
+pause::NetPause::drain_events	#[cfg(feature = "ecs")] pub fn drain_events(&mut self) -> Vec<NetPauseEvent>
+pause::NetPause::frozen_ticks	#[cfg(feature = "ecs")] pub fn frozen_ticks(&self) -> u64
+pause::NetPause::is_frozen	#[cfg(feature = "ecs")] pub fn is_frozen(&self) -> bool
+pause::NetPause::mirror	#[cfg(feature = "ecs")] pub fn mirror(&self) -> &PauseMirror
+pause::NetPause::now_us	#[cfg(feature = "ecs")] pub fn now_us(&self) -> u64
+pause::NetPause::paused_commands	#[cfg(feature = "ecs")] pub fn paused_commands(&self) -> PausedCommands
+pause::NetPause::press	#[cfg(feature = "ecs")] pub fn press(&mut self, _: PauseCtl) -> Option<u64>
+pause::NetPause::pump_steps	#[cfg(feature = "ecs")] pub fn pump_steps(&self) -> u64
+pause::NetPause::rejects	#[cfg(feature = "ecs")] pub fn rejects(&self) -> AuthorityRejects
+pause::NetPause::server	#[cfg(feature = "ecs")] pub fn server(_: TickPolicy, _: u64, _: &str) -> Self
+pause::NetPause::set_admins	#[cfg(feature = "ecs")] pub fn set_admins(&mut self, _: Vec<u16>)
+pause::NetPause::set_auto_seat	#[cfg(feature = "ecs")] pub fn set_auto_seat(&mut self, _: bool)
+pause::NetPause::set_mode	#[cfg(feature = "ecs")] pub fn set_mode(&mut self, _: &str)
+pause::NetPause::set_policy	#[cfg(feature = "ecs")] pub fn set_policy(&mut self, _: TickPolicy, _: u64) -> Result<(), &'static str>
+pause::NetPause::set_roles	#[cfg(feature = "ecs")] pub fn set_roles(&mut self, _: PauseRoles)
+pause::NetPause::take_interp_restart	#[cfg(feature = "ecs")] pub fn take_interp_restart(&mut self) -> bool
+pause::NetPause::view	#[cfg(feature = "ecs")] pub fn view(&self) -> NetPauseView
+pause::NetPauseClock	#[cfg(feature = "ecs")] pub struct NetPauseClock { .. }
+pause::NetPauseClock impl Clone	#[cfg(feature = "ecs")] derive(Clone)
+pause::NetPauseClock impl Debug	#[cfg(feature = "ecs")] derive(Debug)
+pause::NetPauseClock impl Default	#[cfg(feature = "ecs")] derive(Default)
+pause::NetPauseClock impl Resource	#[cfg(feature = "ecs")] derive(Resource)
+pause::NetPauseClock::owns_time_pause	#[cfg(feature = "ecs")] pub fn owns_time_pause(&self) -> bool
+pause::NetPauseClock::pump_steps	#[cfg(feature = "ecs")] pub fn pump_steps(&self) -> u64
+pause::NetPauseEvent	pub enum NetPauseEvent { Ledger(PauseEvent), Refused { seq: u64, code: &'static str }, Settled { at_world_tick: u64, waited_ms: u64 }, LocalResume { next_world_tick: u64 } }
+pause::NetPauseEvent impl Clone	derive(Clone)
+pause::NetPauseEvent impl Debug	derive(Debug)
+pause::NetPauseEvent impl Eq	derive(Eq)
+pause::NetPauseEvent impl PartialEq	derive(PartialEq)
+pause::NetPausePlugin	#[cfg(feature = "ecs")] pub struct NetPausePlugin;
+pause::NetPausePlugin impl Clone	#[cfg(feature = "ecs")] derive(Clone)
+pause::NetPausePlugin impl Copy	#[cfg(feature = "ecs")] derive(Copy)
+pause::NetPausePlugin impl Debug	#[cfg(feature = "ecs")] derive(Debug)
+pause::NetPausePlugin impl Default	#[cfg(feature = "ecs")] derive(Default)
+pause::NetPausePlugin impl Plugin	#[cfg(feature = "ecs")] impl Plugin for NetPausePlugin
+pause::NetPauseSet	#[cfg(feature = "ecs")] pub enum NetPauseSet { Step, Pump }
+pause::NetPauseSet impl Clone	#[cfg(feature = "ecs")] derive(Clone)
+pause::NetPauseSet impl Copy	#[cfg(feature = "ecs")] derive(Copy)
+pause::NetPauseSet impl Debug	#[cfg(feature = "ecs")] derive(Debug)
+pause::NetPauseSet impl Eq	#[cfg(feature = "ecs")] derive(Eq)
+pause::NetPauseSet impl Hash	#[cfg(feature = "ecs")] derive(Hash)
+pause::NetPauseSet impl PartialEq	#[cfg(feature = "ecs")] derive(PartialEq)
+pause::NetPauseSet impl SystemSet	#[cfg(feature = "ecs")] derive(SystemSet)
+pause::NetPauseView	#[cfg(feature = "ecs")] pub struct NetPauseView { pub frozen: bool, pub phase: Option<PausePhase>, pub at_world_tick: Option<u64>, pub countdown: Option<(CountdownKind, u64)>, pub pauser: Option<String>, pub rows: Vec<BudgetRow>, pub requests: Vec<PauseRequest>, pub vote: Option<PauseVote>, pub settled: bool, pub seat: Option<u16>, pub mode: Option<String> }
+pause::NetPauseView impl Clone	#[cfg(feature = "ecs")] derive(Clone)
+pause::NetPauseView impl Debug	#[cfg(feature = "ecs")] derive(Debug)
+pause::NetPauseView impl Eq	#[cfg(feature = "ecs")] derive(Eq)
+pause::NetPauseView impl PartialEq	#[cfg(feature = "ecs")] derive(PartialEq)
+pause::PauseAuthority	pub struct PauseAuthority { .. }
+pause::PauseAuthority impl Clone	derive(Clone)
+pause::PauseAuthority impl Debug	derive(Debug)
+pause::PauseAuthority.ledger	pub ledger: PauseLedger
+pause::PauseAuthority::bind	pub fn bind(&mut self, _: PeerId, _: u16) -> Result<(), &'static str>
+pause::PauseAuthority::connect	pub fn connect(&mut self, _: PeerId, _: Option<u16>) -> u16
+pause::PauseAuthority::ctl_tick	pub fn ctl_tick(&self) -> u64
+pause::PauseAuthority::disconnect	pub fn disconnect(&mut self, _: PeerId)
+pause::PauseAuthority::drain_events	pub fn drain_events(&mut self) -> Vec<NetPauseEvent>
+pause::PauseAuthority::mode	pub fn mode(&self) -> &str
+pause::PauseAuthority::new	pub fn new(_: TickPolicy, _: u64, _: &str) -> Self
+pause::PauseAuthority::press_host	pub fn press_host(&mut self, _: PauseCtl) -> u64
+pause::PauseAuthority::press_local_seat	pub fn press_local_seat(&mut self, _: u16, _: PauseCtl) -> u64
+pause::PauseAuthority::receive	pub fn receive(&mut self, _: PeerId, _: &PauseFrame)
+pause::PauseAuthority::rejects	pub fn rejects(&self) -> AuthorityRejects
+pause::PauseAuthority::seat_of	pub fn seat_of(&self, _: PeerId) -> Option<u16>
+pause::PauseAuthority::seated_peers	pub fn seated_peers(&self) -> impl Iterator<Item = (PeerId, u16)> + '_
+pause::PauseAuthority::send_roles	pub fn send_roles(&mut self)
+pause::PauseAuthority::set_admins	pub fn set_admins(&mut self, _: Vec<u16>)
+pause::PauseAuthority::set_mode	pub fn set_mode(&mut self, _: &str)
+pause::PauseAuthority::set_policy	pub fn set_policy(&mut self, _: TickPolicy, _: u64)
+pause::PauseAuthority::set_roles	pub fn set_roles(&mut self, _: PauseRoles)
+pause::PauseAuthority::state_seq	pub fn state_seq(&self) -> u64
+pause::PauseAuthority::step	pub fn step(&mut self, _: u64, _: bool) -> AuthorityStep
+pause::PauseAuthority::take_outgoing	pub fn take_outgoing(&mut self) -> Vec<(PeerId, PauseFrame)>
+pause::PauseCtlRecord	pub struct PauseCtlRecord { pub seq: u64, pub ctl: PauseCtl }
+pause::PauseCtlRecord impl Clone	derive(Clone)
+pause::PauseCtlRecord impl Debug	derive(Debug)
+pause::PauseCtlRecord impl Eq	derive(Eq)
+pause::PauseCtlRecord impl PartialEq	derive(PartialEq)
+pause::PauseCtlRecord::decode	pub fn decode(_: &[u8]) -> Result<Self, DecodeError>
+pause::PauseCtlRecord::encode	pub fn encode(&self) -> Option<Vec<u8>>
+pause::PauseMirror	pub struct PauseMirror { .. }
+pause::PauseMirror impl Clone	derive(Clone)
+pause::PauseMirror impl Debug	derive(Debug)
+pause::PauseMirror impl Default	derive(Default)
+pause::PauseMirror::drain_events	pub fn drain_events(&mut self) -> Vec<NetPauseEvent>
+pause::PauseMirror::is_frozen	pub fn is_frozen(&self) -> bool
+pause::PauseMirror::is_settled	pub fn is_settled(&self) -> bool
+pause::PauseMirror::policy	pub fn policy(&self) -> Option<&PausePolicyRecord>
+pause::PauseMirror::poll	pub fn poll(&mut self, _: u64, _: Option<u64>)
+pause::PauseMirror::press	pub fn press(&mut self, _: PauseCtl) -> Option<u64>
+pause::PauseMirror::receive	pub fn receive(&mut self, _: &PauseFrame, _: u64, _: u64, _: u64)
+pause::PauseMirror::rejected	pub fn rejected(&self) -> u64
+pause::PauseMirror::resume_at_us	pub fn resume_at_us(&self) -> Option<u64>
+pause::PauseMirror::roles	pub fn roles(&self) -> Option<&PauseRolesRecord>
+pause::PauseMirror::state	pub fn state(&self) -> Option<&PauseStateRecord>
+pause::PauseMirror::take_interp_restart	pub fn take_interp_restart(&mut self) -> bool
+pause::PauseMirror::take_outgoing	pub fn take_outgoing(&mut self) -> Vec<PauseFrame>
+pause::PausePolicyRecord	pub struct PausePolicyRecord { pub hash: u64, pub mode: String, pub tick_hz: u32, pub enabled: bool, pub resume_ticks: u64, pub timeout_ticks: u64, pub settle_limit_ms: u32, pub queue_commands: bool }
+pause::PausePolicyRecord impl Clone	derive(Clone)
+pause::PausePolicyRecord impl Debug	derive(Debug)
+pause::PausePolicyRecord impl Eq	derive(Eq)
+pause::PausePolicyRecord impl PartialEq	derive(PartialEq)
+pause::PausePolicyRecord::decode	pub fn decode(_: &[u8]) -> Result<Self, DecodeError>
+pause::PausePolicyRecord::encode	pub fn encode(&self) -> Vec<u8>
+pause::PausePolicyRecord::of_policy	pub fn of_policy(_: &TickPolicy, _: u64, _: &str) -> Self
+pause::PauseRefusedRecord	pub struct PauseRefusedRecord { pub seq: u64, pub code: &'static str }
+pause::PauseRefusedRecord impl Clone	derive(Clone)
+pause::PauseRefusedRecord impl Copy	derive(Copy)
+pause::PauseRefusedRecord impl Debug	derive(Debug)
+pause::PauseRefusedRecord impl Eq	derive(Eq)
+pause::PauseRefusedRecord impl PartialEq	derive(PartialEq)
+pause::PauseRefusedRecord::decode	pub fn decode(_: &[u8]) -> Result<Self, DecodeError>
+pause::PauseRefusedRecord::encode	pub fn encode(&self) -> Vec<u8>
+pause::PauseRolesRecord	pub struct PauseRolesRecord { pub you: Option<u16>, pub host: Option<u16>, pub admins: Vec<u16>, pub roles: Vec<(u16, Vec<String>)> }
+pause::PauseRolesRecord impl Clone	derive(Clone)
+pause::PauseRolesRecord impl Debug	derive(Debug)
+pause::PauseRolesRecord impl Default	derive(Default)
+pause::PauseRolesRecord impl Eq	derive(Eq)
+pause::PauseRolesRecord impl PartialEq	derive(PartialEq)
+pause::PauseRolesRecord::decode	pub fn decode(_: &[u8]) -> Result<Self, DecodeError>
+pause::PauseRolesRecord::encode	pub fn encode(&self) -> Vec<u8>
+pause::PauseRolesRecord::of_roles	pub fn of_roles(_: &PauseRoles, _: Option<u16>) -> Self
+pause::PauseStateRecord	pub struct PauseStateRecord { pub seq: u64, pub ctl_tick: u64, pub world_tick: u64, pub phase: PausePhase, pub rows: Vec<BudgetRow>, pub requests: Vec<PauseRequest>, pub vote: Option<PauseVote>, pub digest: u64 }
+pause::PauseStateRecord impl Clone	derive(Clone)
+pause::PauseStateRecord impl Debug	derive(Debug)
+pause::PauseStateRecord impl Eq	derive(Eq)
+pause::PauseStateRecord impl PartialEq	derive(PartialEq)
+pause::PauseStateRecord::at_world_tick	pub fn at_world_tick(&self) -> Option<u64>
+pause::PauseStateRecord::countdown	pub fn countdown(&self) -> Option<(CountdownKind, u64)>
+pause::PauseStateRecord::decode	pub fn decode(_: &[u8]) -> Result<Self, DecodeError>
+pause::PauseStateRecord::encode	pub fn encode(&self) -> Vec<u8>
+pause::PauseStateRecord::frozen	pub fn frozen(&self) -> bool
+pause::PauseStateRecord::of_ledger	pub fn of_ledger(_: &PauseLedger, _: u64) -> Self
+pause::SETTLE_LIMIT_MS	pub const SETTLE_LIMIT_MS: u32
+pause::clip_mode	pub fn clip_mode(_: &str) -> &str
+pause::fuzz_records	pub fn fuzz_records(_: &[u8]) -> Result<Vec<u8>, String>
+pause::fuzz_records_fixture	pub fn fuzz_records_fixture() -> Vec<u8>
+pause::net_pause_after_tick	#[cfg(feature = "ecs")] pub fn net_pause_after_tick(_: &mut World)
+pause::net_pause_before_tick	#[cfg(feature = "ecs")] pub fn net_pause_before_tick(_: &mut World) -> bool
+pause::net_pause_paused_pump	#[cfg(feature = "ecs")] pub fn net_pause_paused_pump(_: &mut World)
+pause::net_pause_running	#[cfg(feature = "ecs")] pub fn net_pause_running(_: Option<Res<NetPauseClock>>) -> bool
+pause::rules	pub use regia_rules::pause
 pause_wire	pub mod pause_wire
 pause_wire::MAX_PAUSE_CTL_BYTES	pub const MAX_PAUSE_CTL_BYTES: usize
 pause_wire::MAX_PAUSE_FRAME_BYTES	pub const MAX_PAUSE_FRAME_BYTES: usize
@@ -7498,6 +7854,18 @@ predict::predict_entity_tolerance	#[cfg(feature = "ecs")] pub use predict_entity
 predict::predict_local_writes	#[cfg(feature = "ecs")] pub use predict_local_writes
 predict::prediction_history	#[cfg(feature = "ecs")] pub fn prediction_history(_: &World, _: Entity, _: Option<usize>) -> Result<Vec<HistoryRow>, PredictQueryError>
 predict::prediction_report	#[cfg(feature = "ecs")] pub fn prediction_report(_: &World) -> Result<PredictionReport, PredictQueryError>
+predict::replay	#[cfg(feature = "ecs")] pub mod replay
+predict::replay::ReplayPredictedValues	#[cfg(feature = "ecs")] pub struct ReplayPredictedValues(_);
+predict::replay::ReplayPredictedValues impl Clone	#[cfg(feature = "ecs")] derive(Clone)
+predict::replay::ReplayPredictedValues impl Debug	#[cfg(feature = "ecs")] impl Debug for ReplayPredictedValues
+predict::replay::ReplayPredictedValues impl Default	#[cfg(feature = "ecs")] derive(Default)
+predict::replay::ReplayPredictedValues::is_empty	#[cfg(feature = "ecs")] pub fn is_empty(&self) -> bool
+predict::replay::replay_error_m	#[cfg(feature = "ecs")] pub fn replay_error_m(_: &World, _: &ReplayPredictedValues, _: &ReplayPredictedValues) -> Option<f32>
+predict::replay::replay_prediction_available	#[cfg(feature = "ecs")] pub fn replay_prediction_available(_: &World) -> bool
+predict::replay::replay_snapshot	#[cfg(feature = "ecs")] pub fn replay_snapshot(_: &World, _: Entity) -> Option<ReplayPredictedValues>
+predict::replay::replay_values_match	#[cfg(feature = "ecs")] pub fn replay_values_match(_: &World, _: &ReplayPredictedValues, _: &ReplayPredictedValues) -> bool
+predict::replay::replay_write	#[cfg(feature = "ecs")] pub fn replay_write(_: &mut World, _: Entity, _: &ReplayPredictedValues)
+predict::replay::run_replay_tick	#[cfg(feature = "ecs")] pub fn run_replay_tick(_: &mut World, _: Entity, _: NetTick, _: bool) -> bool
 predict::set_transport_loss	#[cfg(feature = "ecs")] pub fn set_transport_loss(_: &mut World, _: f64)
 predict::set_transport_rtt	#[cfg(feature = "ecs")] pub fn set_transport_rtt(_: &mut World, _: f64, _: f64)
 predict::tick_step_seconds	#[cfg(feature = "ecs")] pub fn tick_step_seconds() -> f32
@@ -7695,6 +8063,11 @@ reconnect::Reconnector::since_ms	pub fn since_ms(&self) -> u64
 reconnect::Reconnector::start	pub fn start(_: ReconnectPolicy, _: u64, _: u64) -> Self
 reconnect::seed_from	pub fn seed_from(_: &[u8]) -> u64
 recorder	#[cfg(feature = "ecs")] pub mod recorder
+recorder::DemoSetSummary	#[cfg(feature = "ecs")] pub struct DemoSetSummary { pub manifest: PathBuf, pub segments: Vec<RecordingSummary> }
+recorder::DemoSetSummary impl Clone	#[cfg(feature = "ecs")] derive(Clone)
+recorder::DemoSetSummary impl Debug	#[cfg(feature = "ecs")] derive(Debug)
+recorder::DemoSetSummary impl PartialEq	#[cfg(feature = "ecs")] derive(PartialEq)
+recorder::DemoSetSummary::as_recording	#[cfg(feature = "ecs")] pub fn as_recording(&self) -> RecordingSummary
 recorder::EndReason	#[cfg(feature = "ecs")] pub enum EndReason { Stopped, SizeCap, TimeCap, LevelChanged, DiskSlow, TicksExhausted }
 recorder::EndReason impl Clone	#[cfg(feature = "ecs")] derive(Clone)
 recorder::EndReason impl Copy	#[cfg(feature = "ecs")] derive(Copy)
@@ -7713,7 +8086,15 @@ recorder::KEYFRAME_PEER	#[cfg(feature = "ecs")] pub const KEYFRAME_PEER: PeerId
 recorder::MAX_RING_BYTES	#[cfg(feature = "ecs")] pub const MAX_RING_BYTES: usize
 recorder::MAX_SEGMENT_TICKS	#[cfg(feature = "ecs")] pub const MAX_SEGMENT_TICKS: u32
 recorder::NETDEMO_FORMAT_VERSION	#[cfg(feature = "ecs")] pub const NETDEMO_FORMAT_VERSION: u32
-recorder::NetDemoError	#[cfg(feature = "ecs")] pub enum NetDemoError { NotServer, Busy(&'static str), Idle, ViewConflict, ViewInvalid(u32), ViewOwnOnServer(u32), ConfigInvalid(&'static str), RingIdle, RingEmpty, Exists(String), Io(String), NotADemo, Version(u32), ProtocolMismatch(String), Truncated(String), Corrupt(String), SessionActive, ReplayOpen, SeekRange { tick: u32, first: u32, last: u32 } }
+recorder::NetClientRecorder	#[cfg(feature = "ecs")] pub struct NetClientRecorder { .. }
+recorder::NetClientRecorder impl Debug	#[cfg(feature = "ecs")] derive(Debug)
+recorder::NetClientRecorder impl Default	#[cfg(feature = "ecs")] derive(Default)
+recorder::NetClientRecorder impl Drop	#[cfg(feature = "ecs")] impl Drop for NetClientRecorder
+recorder::NetClientRecorder impl Resource	#[cfg(feature = "ecs")] derive(Resource)
+recorder::NetClientRecorder::frames	#[cfg(feature = "ecs")] pub fn frames(&self) -> u64
+recorder::NetClientRecorder::is_busy	#[cfg(feature = "ecs")] pub fn is_busy(&self) -> bool
+recorder::NetClientRecorder::status	#[cfg(feature = "ecs")] pub fn status(&self) -> RecorderStatus
+recorder::NetDemoError	#[cfg(feature = "ecs")] pub enum NetDemoError { NotServer, Busy(&'static str), Idle, ViewConflict, ViewInvalid(u32), ViewOwnOnServer(u32), ConfigInvalid(&'static str), RingIdle, RingEmpty, Exists(String), Io(String), NotADemo, Version(u32), ProtocolMismatch(String), Truncated(String), Corrupt(String), SessionActive, ReplayOpen, DemoSet(super::demo_set::NetDemoSetError), SeekRange { tick: u32, first: u32, last: u32 } }
 recorder::NetDemoError impl Clone	#[cfg(feature = "ecs")] derive(Clone)
 recorder::NetDemoError impl Debug	#[cfg(feature = "ecs")] derive(Debug)
 recorder::NetDemoError impl Display	#[cfg(feature = "ecs")] impl Display for NetDemoError
@@ -7735,12 +8116,14 @@ recorder::NetDemoReader::file_len	#[cfg(feature = "ecs")] impl<R: Read + Seek> N
 recorder::NetDemoReader::first_chunk	#[cfg(feature = "ecs")] impl<R: Read + Seek> NetDemoReader<R>: pub fn first_chunk(&self) -> u64
 recorder::NetDemoReader::first_tick	#[cfg(feature = "ecs")] impl<R: Read + Seek> NetDemoReader<R>: pub fn first_tick(&self) -> NetTick
 recorder::NetDemoReader::header	#[cfg(feature = "ecs")] impl<R: Read + Seek> NetDemoReader<R>: pub fn header(&self) -> &NetDemoHeader
+recorder::NetDemoReader::header_crc	#[cfg(feature = "ecs")] impl<R: Read + Seek> NetDemoReader<R>: pub fn header_crc(&self) -> u32
 recorder::NetDemoReader::keyframe_at_or_before	#[cfg(feature = "ecs")] impl<R: Read + Seek> NetDemoReader<R>: pub fn keyframe_at_or_before(&self, _: NetTick) -> Option<KeyframeEntry>
 recorder::NetDemoReader::keyframes	#[cfg(feature = "ecs")] impl<R: Read + Seek> NetDemoReader<R>: pub fn keyframes(&self) -> &[KeyframeEntry]
 recorder::NetDemoReader::last_tick	#[cfg(feature = "ecs")] impl<R: Read + Seek> NetDemoReader<R>: pub fn last_tick(&self) -> NetTick
 recorder::NetDemoReader::open	#[cfg(feature = "ecs")] impl<R: Read + Seek> NetDemoReader<R>: pub fn open(_: R) -> Result<Self, NetDemoError>
 recorder::NetDemoReader::read_chunk	#[cfg(feature = "ecs")] impl<R: Read + Seek> NetDemoReader<R>: pub fn read_chunk(&mut self, _: u64, _: &mut Vec<u8>) -> Result<ChunkHead, NetDemoError>
 recorder::NetDemoReader::read_head	#[cfg(feature = "ecs")] impl<R: Read + Seek> NetDemoReader<R>: pub fn read_head(&mut self, _: u64) -> Result<ChunkHead, NetDemoError>
+recorder::NetDemoReader::version	#[cfg(feature = "ecs")] impl<R: Read + Seek> NetDemoReader<R>: pub fn version(&self) -> u32
 recorder::NetRecorder	#[cfg(feature = "ecs")] pub struct NetRecorder { .. }
 recorder::NetRecorder impl Debug	#[cfg(feature = "ecs")] derive(Debug)
 recorder::NetRecorder impl Default	#[cfg(feature = "ecs")] derive(Default)
@@ -7894,6 +8277,7 @@ recorder::format::RecorderView	#[cfg(feature = "ecs")] pub use recorder::Recorde
 recorder::format::fixture_netdemo	#[cfg(feature = "ecs")] pub fn fixture_netdemo() -> Vec<u8>
 recorder::format::fixture_netdemo_own	#[cfg(feature = "ecs")] pub fn fixture_netdemo_own() -> Vec<u8>
 recorder::format::frames_of	#[cfg(feature = "ecs")] pub fn frames_of(_: &[u8]) -> FrameIter<'_>
+recorder::format::netdemo_as_version_1	#[cfg(feature = "ecs")] pub fn netdemo_as_version_1(_: &[u8]) -> Result<Vec<u8>, NetDemoError>
 recorder::format::netdemo_crc32	#[cfg(feature = "ecs")] pub fn netdemo_crc32(_: &[u8]) -> u32
 recorder::format::netdemo_file_version	#[cfg(feature = "ecs")] pub fn netdemo_file_version(_: &[u8]) -> Result<Option<u32>, String>
 recorder::format::netdemo_migration_sources	#[cfg(feature = "ecs")] pub fn netdemo_migration_sources() -> Vec<u32>
@@ -7902,6 +8286,8 @@ recorder::format::read_whole	#[cfg(feature = "ecs")] pub fn read_whole(_: &[u8])
 recorder::format::resealed	#[cfg(feature = "ecs")] pub fn resealed(_: &[u8]) -> Vec<u8>
 recorder::format::upgrade_netdemo_bytes	#[cfg(feature = "ecs")] pub fn upgrade_netdemo_bytes(_: &[u8]) -> Result<Vec<u8>, NetDemoError>
 recorder::is_virtual_peer	#[cfg(feature = "ecs")] pub fn is_virtual_peer(_: PeerId) -> bool
+recorder::own	#[cfg(feature = "ecs")] pub mod own
+recorder::own::NetClientRecorder	#[cfg(feature = "ecs")] pub use recorder::NetClientRecorder
 recorder::playback	#[cfg(feature = "ecs")] pub mod playback
 recorder::playback::NetReplayClock	#[cfg(feature = "ecs")] pub use recorder::NetReplayClock
 recorder::playback::is_tick_frame	#[cfg(feature = "ecs")] pub fn is_tick_frame(_: &[u8]) -> bool
@@ -7944,8 +8330,10 @@ recorder::sink::FileSink::written	#[cfg(feature = "ecs")] pub fn written(&self) 
 recorder::sink::MAX_STALL_MS	#[cfg(feature = "ecs")] pub const MAX_STALL_MS: u64
 recorder::sink::write_atomic	#[cfg(feature = "ecs")] pub fn write_atomic(_: &Path, _: bool, _: &[&[u8]]) -> Result<u64, NetDemoError>
 recorder::start_recording	#[cfg(feature = "ecs")] pub fn start_recording(_: &mut World, _: &Path, _: RecorderConfig) -> Result<(), NetDemoError>
+recorder::start_recording_set	#[cfg(feature = "ecs")] pub fn start_recording_set(_: &mut World, _: &Path, _: RecorderConfig) -> Result<(), NetDemoError>
 recorder::start_ring	#[cfg(feature = "ecs")] pub fn start_ring(_: &mut World, _: RingConfig) -> Result<(), NetDemoError>
 recorder::stop_recording	#[cfg(feature = "ecs")] pub fn stop_recording(_: &mut World) -> Result<RecordingSummary, NetDemoError>
+recorder::stop_recording_set	#[cfg(feature = "ecs")] pub fn stop_recording_set(_: &mut World) -> Result<DemoSetSummary, NetDemoError>
 recorder::stop_ring	#[cfg(feature = "ecs")] pub fn stop_ring(_: &mut World) -> Result<RingStatus, NetDemoError>
 relay	pub mod relay
 relay::Introduction	pub struct Introduction { pub peer: SocketAddr, pub token: Vec<u8>, pub bind_key: [u8; RELAY_BIND_KEY_BYTES], pub session: [u8; NAT_SESSION_KEY_BYTES], pub observed: SocketAddr, pub candidates: Vec<Candidate> }
@@ -8529,6 +8917,7 @@ replication::StateLink.entropy_stats	#[cfg(feature = "ecs")] pub entropy_stats: 
 replication::StateLink.wire	#[cfg(feature = "ecs")] pub wire: ConnWire
 replication::StateLink::in_flight_timeout_ticks	#[cfg(feature = "ecs")] pub fn in_flight_timeout_ticks(&self) -> u32
 replication::StateLink::log_frames	#[cfg(feature = "ecs")] pub fn log_frames(&self) -> usize
+replication::StateLink::loss_gap_ms	#[cfg(feature = "ecs")] pub fn loss_gap_ms(&self, _: f64, _: f64, _: f64, _: f64) -> f64
 replication::StateLink::oversize_pending	#[cfg(feature = "ecs")] pub fn oversize_pending(&self) -> bool
 replication::StateLink::rtt_ticks	#[cfg(feature = "ecs")] pub fn rtt_ticks(&self) -> Option<f32>
 replication::StatePacket	#[cfg(feature = "ecs")] pub struct StatePacket { pub channel: Channel, pub bytes: Vec<u8> }
@@ -8541,6 +8930,97 @@ replication::TRANSFORM_RECORD_REVISION	#[cfg(feature = "ecs")] pub const TRANSFO
 replication::TRANSFORM_RECORD_TYPE	#[cfg(feature = "ecs")] pub const TRANSFORM_RECORD_TYPE: &str
 replication::TransformReplication	#[cfg(feature = "ecs")] pub use TransformReplication
 replication::VELOCITY_STEP_MPS	#[cfg(feature = "ecs")] pub const VELOCITY_STEP_MPS: f32
+replication::byte_profile	#[cfg(feature = "ecs")] pub mod byte_profile
+replication::byte_profile::ByteKind	#[cfg(feature = "ecs")] pub enum ByteKind { Spawn, Full, Delta, Despawn }
+replication::byte_profile::ByteKind impl Clone	#[cfg(feature = "ecs")] derive(Clone)
+replication::byte_profile::ByteKind impl Copy	#[cfg(feature = "ecs")] derive(Copy)
+replication::byte_profile::ByteKind impl Debug	#[cfg(feature = "ecs")] derive(Debug)
+replication::byte_profile::ByteKind impl Eq	#[cfg(feature = "ecs")] derive(Eq)
+replication::byte_profile::ByteKind impl Hash	#[cfg(feature = "ecs")] derive(Hash)
+replication::byte_profile::ByteKind impl Ord	#[cfg(feature = "ecs")] derive(Ord)
+replication::byte_profile::ByteKind impl PartialEq	#[cfg(feature = "ecs")] derive(PartialEq)
+replication::byte_profile::ByteKind impl PartialOrd	#[cfg(feature = "ecs")] derive(PartialOrd)
+replication::byte_profile::ByteKind::ALL	#[cfg(feature = "ecs")] pub const ALL: [ByteKind; 4]
+replication::byte_profile::ByteKind::as_str	#[cfg(feature = "ecs")] pub fn as_str(self) -> &'static str
+replication::byte_profile::COMPONENT_HEADER	#[cfg(feature = "ecs")] pub const COMPONENT_HEADER: u16
+replication::byte_profile::COMPONENT_TRANSFORM	#[cfg(feature = "ecs")] pub const COMPONENT_TRANSFORM: u16
+replication::byte_profile::ComponentBits	#[cfg(feature = "ecs")] pub struct ComponentBits { pub component: u16, pub bits_by_kind: [u64; 4] }
+replication::byte_profile::ComponentBits impl Clone	#[cfg(feature = "ecs")] derive(Clone)
+replication::byte_profile::ComponentBits impl Debug	#[cfg(feature = "ecs")] derive(Debug)
+replication::byte_profile::ComponentBits impl Default	#[cfg(feature = "ecs")] derive(Default)
+replication::byte_profile::ComponentBits impl Eq	#[cfg(feature = "ecs")] derive(Eq)
+replication::byte_profile::ComponentBits impl PartialEq	#[cfg(feature = "ecs")] derive(PartialEq)
+replication::byte_profile::ComponentBits::bits	#[cfg(feature = "ecs")] pub fn bits(&self) -> u64
+replication::byte_profile::ConnByteProfile	#[cfg(feature = "ecs")] pub struct ConnByteProfile { .. }
+replication::byte_profile::ConnByteProfile impl Clone	#[cfg(feature = "ecs")] derive(Clone)
+replication::byte_profile::ConnByteProfile impl Debug	#[cfg(feature = "ecs")] derive(Debug)
+replication::byte_profile::ConnByteProfile impl Default	#[cfg(feature = "ecs")] derive(Default)
+replication::byte_profile::ConnByteProfile.ticks_profiled	#[cfg(feature = "ecs")] pub ticks_profiled: u64
+replication::byte_profile::ConnByteProfile.wire_bytes_total	#[cfg(feature = "ecs")] pub wire_bytes_total: u64
+replication::byte_profile::ConnByteProfile::component_bits	#[cfg(feature = "ecs")] pub fn component_bits(&self, _: u32, _: u16) -> u64
+replication::byte_profile::ConnByteProfile::components	#[cfg(feature = "ecs")] pub fn components(&self, _: u32) -> Vec<ComponentBits>
+replication::byte_profile::ConnByteProfile::entities	#[cfg(feature = "ecs")] pub fn entities(&self, _: u32, _: usize) -> Vec<EntityBits>
+replication::byte_profile::ConnByteProfile::last_tick	#[cfg(feature = "ecs")] pub fn last_tick(&self) -> Option<NetTick>
+replication::byte_profile::ConnByteProfile::starved	#[cfg(feature = "ecs")] pub fn starved(&self, _: u32) -> Vec<StarvedEntity>
+replication::byte_profile::ConnByteProfile::starved_truncated	#[cfg(feature = "ecs")] pub fn starved_truncated(&self, _: u32) -> bool
+replication::byte_profile::ConnByteProfile::summary	#[cfg(feature = "ecs")] pub fn summary(&self, _: u32) -> WindowSummary
+replication::byte_profile::ConnByteProfile::tick_rows	#[cfg(feature = "ecs")] pub fn tick_rows(&self) -> impl Iterator<Item = &TickBytes>
+replication::byte_profile::DEFAULT_EVENT_CAPACITY	#[cfg(feature = "ecs")] pub const DEFAULT_EVENT_CAPACITY: usize
+replication::byte_profile::DEFAULT_WINDOW_TICKS	#[cfg(feature = "ecs")] pub const DEFAULT_WINDOW_TICKS: u32
+replication::byte_profile::EntityBits	#[cfg(feature = "ecs")] pub struct EntityBits { pub net_id: NetId, pub bits_by_kind: [u64; 4], pub components: Vec<ComponentBits>, pub starved_ticks: u32 }
+replication::byte_profile::EntityBits impl Clone	#[cfg(feature = "ecs")] derive(Clone)
+replication::byte_profile::EntityBits impl Debug	#[cfg(feature = "ecs")] derive(Debug)
+replication::byte_profile::EntityBits impl Eq	#[cfg(feature = "ecs")] derive(Eq)
+replication::byte_profile::EntityBits impl PartialEq	#[cfg(feature = "ecs")] derive(PartialEq)
+replication::byte_profile::EntityBits::bits	#[cfg(feature = "ecs")] pub fn bits(&self) -> u64
+replication::byte_profile::MAX_WINDOW_TICKS	#[cfg(feature = "ecs")] pub const MAX_WINDOW_TICKS: u32
+replication::byte_profile::NetByteProfile	#[cfg(feature = "ecs")] pub struct NetByteProfile { .. }
+replication::byte_profile::NetByteProfile impl Clone	#[cfg(feature = "ecs")] derive(Clone)
+replication::byte_profile::NetByteProfile impl Debug	#[cfg(feature = "ecs")] derive(Debug)
+replication::byte_profile::NetByteProfile impl Default	#[cfg(feature = "ecs")] impl Default for NetByteProfile
+replication::byte_profile::NetByteProfile impl Resource	#[cfg(feature = "ecs")] derive(Resource)
+replication::byte_profile::NetByteProfile::clear	#[cfg(feature = "ecs")] pub fn clear(&mut self)
+replication::byte_profile::NetByteProfile::conn	#[cfg(feature = "ecs")] pub fn conn(&self, _: PeerId) -> Option<&ConnByteProfile>
+replication::byte_profile::NetByteProfile::event_capacity	#[cfg(feature = "ecs")] pub fn event_capacity(&self) -> usize
+replication::byte_profile::NetByteProfile::is_enabled	#[cfg(feature = "ecs")] pub fn is_enabled(&self) -> bool
+replication::byte_profile::NetByteProfile::on	#[cfg(feature = "ecs")] pub fn on(_: u32, _: usize) -> Self
+replication::byte_profile::NetByteProfile::peers	#[cfg(feature = "ecs")] pub fn peers(&self) -> impl Iterator<Item = PeerId> + '_
+replication::byte_profile::NetByteProfile::set_enabled	#[cfg(feature = "ecs")] pub fn set_enabled(&mut self, _: bool)
+replication::byte_profile::NetByteProfile::set_window_ticks	#[cfg(feature = "ecs")] pub fn set_window_ticks(&mut self, _: u32)
+replication::byte_profile::NetByteProfile::window_ticks	#[cfg(feature = "ecs")] pub fn window_ticks(&self) -> u32
+replication::byte_profile::STARVE_CAPACITY	#[cfg(feature = "ecs")] pub const STARVE_CAPACITY: usize
+replication::byte_profile::StarveReason	#[cfg(feature = "ecs")] pub enum StarveReason { ClientRate, ServerRate, SpawnBudget, Oversize }
+replication::byte_profile::StarveReason impl Clone	#[cfg(feature = "ecs")] derive(Clone)
+replication::byte_profile::StarveReason impl Copy	#[cfg(feature = "ecs")] derive(Copy)
+replication::byte_profile::StarveReason impl Debug	#[cfg(feature = "ecs")] derive(Debug)
+replication::byte_profile::StarveReason impl Eq	#[cfg(feature = "ecs")] derive(Eq)
+replication::byte_profile::StarveReason impl Hash	#[cfg(feature = "ecs")] derive(Hash)
+replication::byte_profile::StarveReason impl Ord	#[cfg(feature = "ecs")] derive(Ord)
+replication::byte_profile::StarveReason impl PartialEq	#[cfg(feature = "ecs")] derive(PartialEq)
+replication::byte_profile::StarveReason impl PartialOrd	#[cfg(feature = "ecs")] derive(PartialOrd)
+replication::byte_profile::StarveReason::ALL	#[cfg(feature = "ecs")] pub const ALL: [StarveReason; 4]
+replication::byte_profile::StarveReason::as_str	#[cfg(feature = "ecs")] pub fn as_str(self) -> &'static str
+replication::byte_profile::StarvedEntity	#[cfg(feature = "ecs")] pub struct StarvedEntity { pub net_id: NetId, pub starved_ticks: u32, pub reason: StarveReason, pub last_starved: NetTick, pub ticks_since_sent: Option<u32> }
+replication::byte_profile::StarvedEntity impl Clone	#[cfg(feature = "ecs")] derive(Clone)
+replication::byte_profile::StarvedEntity impl Copy	#[cfg(feature = "ecs")] derive(Copy)
+replication::byte_profile::StarvedEntity impl Debug	#[cfg(feature = "ecs")] derive(Debug)
+replication::byte_profile::StarvedEntity impl Eq	#[cfg(feature = "ecs")] derive(Eq)
+replication::byte_profile::StarvedEntity impl PartialEq	#[cfg(feature = "ecs")] derive(PartialEq)
+replication::byte_profile::TickBytes	#[cfg(feature = "ecs")] pub struct TickBytes { pub tick: NetTick, pub wire_bytes: u32, pub entity_bits: u32, pub frame_bits: u32, pub starved: u32 }
+replication::byte_profile::TickBytes impl Clone	#[cfg(feature = "ecs")] derive(Clone)
+replication::byte_profile::TickBytes impl Copy	#[cfg(feature = "ecs")] derive(Copy)
+replication::byte_profile::TickBytes impl Debug	#[cfg(feature = "ecs")] derive(Debug)
+replication::byte_profile::TickBytes impl Default	#[cfg(feature = "ecs")] derive(Default)
+replication::byte_profile::TickBytes impl Eq	#[cfg(feature = "ecs")] derive(Eq)
+replication::byte_profile::TickBytes impl PartialEq	#[cfg(feature = "ecs")] derive(PartialEq)
+replication::byte_profile::WindowSummary	#[cfg(feature = "ecs")] pub struct WindowSummary { pub from_tick: NetTick, pub to_tick: NetTick, pub send_ticks: u32, pub wire_bytes: u64, pub entity_bits: u64, pub frame_bits: u64, pub bits_by_kind: [u64; 4], pub starved: u64, pub truncated: bool }
+replication::byte_profile::WindowSummary impl Clone	#[cfg(feature = "ecs")] derive(Clone)
+replication::byte_profile::WindowSummary impl Debug	#[cfg(feature = "ecs")] derive(Debug)
+replication::byte_profile::WindowSummary impl Default	#[cfg(feature = "ecs")] derive(Default)
+replication::byte_profile::WindowSummary impl PartialEq	#[cfg(feature = "ecs")] derive(PartialEq)
+replication::byte_profile::WindowSummary::full_ratio	#[cfg(feature = "ecs")] pub fn full_ratio(&self) -> f64
+replication::byte_profile::component_name	#[cfg(feature = "ecs")] pub fn component_name(_: &ReplicationRegistry, _: u16) -> &'static str
+replication::byte_profile::set_byte_profile	#[cfg(feature = "ecs")] pub fn set_byte_profile(_: &mut World, _: bool)
 replication::client_apply_despawns	#[cfg(feature = "ecs")] pub fn client_apply_despawns(_: &mut World, _: &[(NetId, bool)], _: NetTick)
 replication::client_apply_state	#[cfg(feature = "ecs")] pub fn client_apply_state(_: &mut World, _: &mut BitReader, _: NetTick) -> Result<Vec<(NetId, bool)>, DecodeError>
 replication::client_drop_for_travel	#[cfg(feature = "ecs")] pub fn client_drop_for_travel(_: &mut World, _: &[NetId]) -> u32
@@ -8783,9 +9263,11 @@ server::AdoptError	pub use AdoptError
 server::MALFORMED_SCORE_LIMIT	pub const MALFORMED_SCORE_LIMIT: u32
 server::MALFORMED_WEIGHT	pub const MALFORMED_WEIGHT: u32
 server::MALFORMED_WEIGHT_MISUSE	pub const MALFORMED_WEIGHT_MISUSE: u32
+server::MAX_DATAGRAMS_READ_PER_BATCHED_RECEIVE	pub const MAX_DATAGRAMS_READ_PER_BATCHED_RECEIVE: usize
 server::MAX_DATAGRAMS_READ_PER_RECEIVE	pub const MAX_DATAGRAMS_READ_PER_RECEIVE: usize
 server::MAX_PEER_MESSAGES_PER_RECEIVE	pub const MAX_PEER_MESSAGES_PER_RECEIVE: u32
 server::MAX_SERVER_BUFFER_BYTES	pub const MAX_SERVER_BUFFER_BYTES: usize
+server::MAX_UNATTRIBUTED_PER_PREFIX	pub const MAX_UNATTRIBUTED_PER_PREFIX: u32
 server::MIN_PEER_SLICE	pub const MIN_PEER_SLICE: u32
 server::NetServer	pub use NetServer
 server::REBIND_ATTEMPTS_PER_S	pub const REBIND_ATTEMPTS_PER_S: u32
@@ -10358,9 +10840,11 @@ session::Session::health	pub fn health(&self, _: PeerId, _: u64) -> Option<PeerH
 session::Session::is_banned	pub fn is_banned(&self, _: IpAddr, _: u64) -> bool
 session::Session::is_empty	pub fn is_empty(&self) -> bool
 session::Session::is_full	pub fn is_full(&self) -> bool
+session::Session::is_full_for	pub fn is_full_for(&self, _: PeerRole) -> bool
 session::Session::issue_id	pub fn issue_id(&mut self) -> Option<PeerId>
 session::Session::len	pub fn len(&self) -> usize
 session::Session::max_peers	pub fn max_peers(&self) -> usize
+session::Session::max_spectators	pub fn max_spectators(&self) -> Option<usize>
 session::Session::new	pub fn new(_: usize, _: HealthPolicy) -> Self
 session::Session::peer	pub fn peer(&self, _: PeerId) -> Option<&Peer>
 session::Session::peer_by_addr	pub fn peer_by_addr(&self, _: SocketAddr) -> Option<PeerId>
@@ -10371,11 +10855,14 @@ session::Session::prune_bans	pub fn prune_bans(&mut self, _: u64)
 session::Session::release	pub fn release(&mut self, _: PeerId) -> bool
 session::Session::remove_peer	pub fn remove_peer(&mut self, _: PeerId) -> Option<Peer>
 session::Session::reserve	pub fn reserve(&mut self, _: PeerId)
+session::Session::reserve_as	pub fn reserve_as(&mut self, _: PeerId, _: PeerRole)
 session::Session::reserved	pub fn reserved(&self) -> impl Iterator<Item = PeerId> + '_
 session::Session::set_peer_addr	pub fn set_peer_addr(&mut self, _: PeerId, _: SocketAddr) -> bool
+session::Session::spectator_count	pub fn spectator_count(&self) -> usize
 session::Session::timed_out	pub fn timed_out(&self, _: u64) -> Vec<PeerId>
 session::Session::touch	pub fn touch(&mut self, _: PeerId, _: u64)
 session::Session::unban	pub fn unban(&mut self, _: IpAddr) -> bool
+session::Session::with_spectator_cap	pub fn with_spectator_cap(_: usize, _: usize, _: HealthPolicy) -> Self
 session::SessionAuthenticator	pub trait SessionAuthenticator: Send + Sync + 'static { fn check(&mut self, _: AuthRequestId, _: &Hello, _: &PeerAddr) -> AuthResult; .. }
 session::SessionAuthenticator::poll	fn poll(&mut self, _: AuthRequestId) -> Option<AuthResult> { .. }
 session::SessionClient	pub struct SessionClient { .. }
@@ -10952,6 +11439,11 @@ socket::SocketReport::from_buffers	pub fn from_buffers(_: &SocketBufferReport) -
 socket::UDP_RECV_BUFFER_BYTES	pub const UDP_RECV_BUFFER_BYTES: usize
 socket::UDP_SEND_BUFFER_BYTES	pub const UDP_SEND_BUFFER_BYTES: usize
 socket::UdpTransport	pub use UdpTransport
+spectator	pub mod spectator
+spectator::DEFAULT_MAX_SPECTATORS	pub const DEFAULT_MAX_SPECTATORS: usize
+spectator::MAX_SPECTATOR_DELAY_BYTES	pub const MAX_SPECTATOR_DELAY_BYTES: usize
+spectator::SPECTATOR_FULL_DETAIL	pub const SPECTATOR_FULL_DETAIL: &str
+spectator::SpectatorStatus	pub use SpectatorStatus
 stats	pub mod stats
 stats::PEER_ROW_MS	pub const PEER_ROW_MS: u64
 stats::PeerSample	pub struct PeerSample { pub peer: u32, pub addr: String, pub quality: PeerQuality, pub recv_bps: u32 }
@@ -11394,6 +11886,366 @@ voice::VoiceUp impl ToServerMessage	#[cfg(feature = "voice")] impl ToServerMessa
 voice::register_voice_messages	#[cfg(feature = "voice")] pub fn register_voice_messages(_: &mut World)
 voice::voice_client_system	#[cfg(feature = "voice")] pub fn voice_client_system(_: Option<Res<VoiceChatResource>>, _: Res<NetMessages<VoiceDown>>, _: Res<NetMessages<VoiceNotice>>, _: ResMut<NetVoiceLink>, _: Option<Res<NetMode>>, _: Option<Res<LocalPeer>>, _: NetSender)
 voice::voice_server_system	#[cfg(feature = "voice")] pub fn voice_server_system(_: ResMut<VoiceRelay>, _: VoiceInbox, _: Option<Res<NetMode>>, _: Option<Res<VoiceChatResource>>, _: ResMut<NetVoiceLink>, _: NetSender, _: Query<(&NetOwner, &GlobalTransform)>)
+web	pub mod web
+web::AdmissionConfig	pub struct AdmissionConfig { pub allowed_origins: Vec<String>, pub routes: Vec<RouteConfig>, pub opens_burst: u32, pub refill_s: u64, pub peer_failures_burst: u32, pub peer_failure_refill_s: u64, pub max_grant_lifetime_s: u64 }
+web::AdmissionConfig impl Clone	derive(Clone)
+web::AdmissionConfig impl Debug	derive(Debug)
+web::AdmissionConfig impl Default	impl Default for AdmissionConfig
+web::AdmissionConfig impl Eq	derive(Eq)
+web::AdmissionConfig impl PartialEq	derive(PartialEq)
+web::AdmissionRequest	pub struct AdmissionRequest<'a> { pub peer: IpAddr, pub origin: &'a str, pub route: &'a str, pub grant: &'a[u8], pub content_hash: [u8; 32] }
+web::AdmissionRequest impl Clone	derive(Clone)
+web::AdmissionRequest impl Copy	derive(Copy)
+web::AdmissionRequest impl Debug	derive(Debug)
+web::AdmissionStats	pub struct AdmissionStats { pub admitted: u64, pub origin_denied: u64, pub rate_limited: u64, pub peer_rate_limited: u64, pub unknown_route: u64, pub grant_invalid: u64, pub grant_expired: u64, pub grant_reused: u64, pub binding_mismatch: u64, pub route_full: u64 }
+web::AdmissionStats impl Clone	derive(Clone)
+web::AdmissionStats impl Copy	derive(Copy)
+web::AdmissionStats impl Debug	derive(Debug)
+web::AdmissionStats impl Default	derive(Default)
+web::AdmissionStats impl Deserialize	derive(Deserialize)
+web::AdmissionStats impl Eq	derive(Eq)
+web::AdmissionStats impl PartialEq	derive(PartialEq)
+web::AdmissionStats impl Serialize	derive(Serialize)
+web::AdmissionTicket	pub struct AdmissionTicket { pub route: String, pub server_key: ServerKey, pub grant_id: u64, pub identity: [u8; 32] }
+web::AdmissionTicket impl Clone	derive(Clone)
+web::AdmissionTicket impl Debug	derive(Debug)
+web::AdmissionTicket impl Eq	derive(Eq)
+web::AdmissionTicket impl PartialEq	derive(PartialEq)
+web::BrowserLinkState	#[cfg(all(target_arch = "wasm32", target_os = "unknown"))] pub enum BrowserLinkState { Connecting, Open, Failed, Closed }
+web::BrowserLinkState impl Clone	#[cfg(all(target_arch = "wasm32", target_os = "unknown"))] derive(Clone)
+web::BrowserLinkState impl Copy	#[cfg(all(target_arch = "wasm32", target_os = "unknown"))] derive(Copy)
+web::BrowserLinkState impl Debug	#[cfg(all(target_arch = "wasm32", target_os = "unknown"))] derive(Debug)
+web::BrowserLinkState impl Eq	#[cfg(all(target_arch = "wasm32", target_os = "unknown"))] derive(Eq)
+web::BrowserLinkState impl PartialEq	#[cfg(all(target_arch = "wasm32", target_os = "unknown"))] derive(PartialEq)
+web::BrowserWebSocket	#[cfg(all(target_arch = "wasm32", target_os = "unknown"))] pub struct BrowserWebSocket { .. }
+web::BrowserWebSocket impl Debug	#[cfg(all(target_arch = "wasm32", target_os = "unknown"))] impl Debug for BrowserWebSocket
+web::BrowserWebSocket impl Drop	#[cfg(all(target_arch = "wasm32", target_os = "unknown"))] impl Drop for BrowserWebSocket
+web::BrowserWebSocket::buffered_amount	#[cfg(all(target_arch = "wasm32", target_os = "unknown"))] pub fn buffered_amount(&self) -> usize
+web::BrowserWebSocket::open	#[cfg(all(target_arch = "wasm32", target_os = "unknown"))] pub fn open(_: &str, _: &WebHello, _: WebDatagramSocket, _: usize) -> Result<Self, WebNetError>
+web::BrowserWebSocket::pump	#[cfg(all(target_arch = "wasm32", target_os = "unknown"))] pub fn pump(&self) -> usize
+web::BrowserWebSocket::state	#[cfg(all(target_arch = "wasm32", target_os = "unknown"))] pub fn state(&self) -> BrowserLinkState
+web::BrowserWebSocket::text_refused	#[cfg(all(target_arch = "wasm32", target_os = "unknown"))] pub fn text_refused(&self) -> u64
+web::BrowserWebTransport	#[cfg(all(feature = "browser-webtransport", target_arch = "wasm32", target_os = "unknown"))] pub struct BrowserWebTransport { .. }
+web::BrowserWebTransport impl Debug	#[cfg(all(feature = "browser-webtransport", target_arch = "wasm32", target_os = "unknown"))] impl Debug for BrowserWebTransport
+web::BrowserWebTransport impl Drop	#[cfg(all(feature = "browser-webtransport", target_arch = "wasm32", target_os = "unknown"))] impl Drop for BrowserWebTransport
+web::BrowserWebTransport::open	#[cfg(all(feature = "browser-webtransport", target_arch = "wasm32", target_os = "unknown"))] pub fn open(_: &str, _: &WebHello, _: WebDatagramSocket, _: &[[u8; 32]]) -> Result<Self, WebNetError>
+web::BrowserWebTransport::pump	#[cfg(all(feature = "browser-webtransport", target_arch = "wasm32", target_os = "unknown"))] pub fn pump(&self) -> usize
+web::BrowserWebTransport::state	#[cfg(all(feature = "browser-webtransport", target_arch = "wasm32", target_os = "unknown"))] pub fn state(&self) -> BrowserLinkState
+web::FallbackPolicy	pub enum FallbackPolicy { AllowWebSocket, RequireDatagrams }
+web::FallbackPolicy impl Clone	derive(Clone)
+web::FallbackPolicy impl Copy	derive(Copy)
+web::FallbackPolicy impl Debug	derive(Debug)
+web::FallbackPolicy impl Default	derive(Default)
+web::FallbackPolicy impl Deserialize	derive(Deserialize)
+web::FallbackPolicy impl Eq	derive(Eq)
+web::FallbackPolicy impl PartialEq	derive(PartialEq)
+web::FallbackPolicy impl Serialize	derive(Serialize)
+web::GatewayStats	pub struct GatewayStats { pub sessions_opened: u64, pub to_server: u64, pub to_browser: u64, pub plain_refused: u64, pub foreign: u64, pub oversize: u64, pub to_browser_dropped: u64, pub stray: u64, pub native_send_errors: u64 }
+web::GatewayStats impl Clone	derive(Clone)
+web::GatewayStats impl Copy	derive(Copy)
+web::GatewayStats impl Debug	derive(Debug)
+web::GatewayStats impl Default	derive(Default)
+web::GatewayStats impl Deserialize	derive(Deserialize)
+web::GatewayStats impl Eq	derive(Eq)
+web::GatewayStats impl PartialEq	derive(PartialEq)
+web::GatewayStats impl Serialize	derive(Serialize)
+web::HubAdmission	pub struct HubAdmission { .. }
+web::HubAdmission impl Debug	derive(Debug)
+web::HubAdmission::admit	pub fn admit(&mut self, _: &AdmissionRequest<'_>, _: u64) -> Result<AdmissionTicket, WebNetError>
+web::HubAdmission::mint	pub fn mint(&self, _: &JoinGrant) -> Option<Vec<u8>>
+web::HubAdmission::new	pub fn new(_: AdmissionConfig, _: HubSecret) -> Self
+web::HubAdmission::release	pub fn release(&mut self, _: &AdmissionTicket)
+web::HubAdmission::sessions	pub fn sessions(&self, _: &str) -> u32
+web::HubAdmission::stats	pub fn stats(&self) -> AdmissionStats
+web::HubAdmission::tracked_peers	pub fn tracked_peers(&self) -> usize
+web::HubSecret	pub struct HubSecret(_);
+web::HubSecret impl Clone	derive(Clone)
+web::HubSecret impl Debug	impl Debug for HubSecret
+web::HubSecret::from_bytes	pub fn from_bytes(_: [u8; 32]) -> Self
+web::JOIN_GRANT_MAC_BYTES	pub const JOIN_GRANT_MAC_BYTES: usize
+web::JOIN_GRANT_VERSION	pub const JOIN_GRANT_VERSION: u8
+web::JoinGrant	pub struct JoinGrant { pub route: String, pub origin: String, pub content_hash: [u8; 32], pub server_key: ServerKey, pub not_after_s: u64, pub grant_id: u64 }
+web::JoinGrant impl Clone	derive(Clone)
+web::JoinGrant impl Debug	derive(Debug)
+web::JoinGrant impl Eq	derive(Eq)
+web::JoinGrant impl PartialEq	derive(PartialEq)
+web::JoinGrant::open	pub fn open(_: &[u8], _: &HubSecret) -> Result<Self, WebNetError>
+web::JoinGrant::seal	pub fn seal(&self, _: &HubSecret) -> Option<Vec<u8>>
+web::MAX_GRANT_ORIGIN_BYTES	pub const MAX_GRANT_ORIGIN_BYTES: usize
+web::MAX_GRANT_ROUTE_BYTES	pub const MAX_GRANT_ROUTE_BYTES: usize
+web::MAX_HELLO_GRANT_BYTES	pub const MAX_HELLO_GRANT_BYTES: usize
+web::MAX_PREAUTH_PEERS	pub const MAX_PREAUTH_PEERS: usize
+web::MAX_WEB_HELLO_BYTES	pub const MAX_WEB_HELLO_BYTES: usize
+web::MIN_WEB_RECORD_BYTES	pub const MIN_WEB_RECORD_BYTES: usize
+web::RouteConfig	pub struct RouteConfig { pub name: String, pub content_hash: [u8; 32], pub server_key: ServerKey, pub max_sessions: u32 }
+web::RouteConfig impl Clone	derive(Clone)
+web::RouteConfig impl Debug	derive(Debug)
+web::RouteConfig impl Eq	derive(Eq)
+web::RouteConfig impl PartialEq	derive(PartialEq)
+web::SelectorAction	pub enum SelectorAction { Open { kind: WebTransportKind, generation: u64 }, Abandon { generation: u64 }, Fail(WebNetError) }
+web::SelectorAction impl Clone	derive(Clone)
+web::SelectorAction impl Debug	derive(Debug)
+web::SelectorAction impl Eq	derive(Eq)
+web::SelectorAction impl PartialEq	derive(PartialEq)
+web::SelectorConfig	pub struct SelectorConfig { pub open_timeout_steps: u32, pub policy: FallbackPolicy }
+web::SelectorConfig impl Clone	derive(Clone)
+web::SelectorConfig impl Copy	derive(Copy)
+web::SelectorConfig impl Debug	derive(Debug)
+web::SelectorConfig impl Default	impl Default for SelectorConfig
+web::SelectorConfig impl Deserialize	derive(Deserialize)
+web::SelectorConfig impl Eq	derive(Eq)
+web::SelectorConfig impl PartialEq	derive(PartialEq)
+web::SelectorConfig impl Serialize	derive(Serialize)
+web::SelectorState	pub enum SelectorState { Idle, Opening { kind: WebTransportKind, generation: u64, steps_left: u32 }, Open { kind: WebTransportKind, generation: u64 }, Failed(WebNetError) }
+web::SelectorState impl Clone	derive(Clone)
+web::SelectorState impl Debug	derive(Debug)
+web::SelectorState impl Eq	derive(Eq)
+web::SelectorState impl PartialEq	derive(PartialEq)
+web::StreamAdmit	pub enum StreamAdmit { Queued, Coalesced }
+web::StreamAdmit impl Clone	derive(Clone)
+web::StreamAdmit impl Copy	derive(Copy)
+web::StreamAdmit impl Debug	derive(Debug)
+web::StreamAdmit impl Eq	derive(Eq)
+web::StreamAdmit impl PartialEq	derive(PartialEq)
+web::StreamQueueLimits	pub struct StreamQueueLimits { pub max_buffered_amount: usize, pub max_control_bytes: usize, pub max_events: usize, pub max_event_bytes: usize, pub record_overhead: usize }
+web::StreamQueueLimits impl Clone	derive(Clone)
+web::StreamQueueLimits impl Copy	derive(Copy)
+web::StreamQueueLimits impl Debug	derive(Debug)
+web::StreamQueueLimits impl Default	impl Default for StreamQueueLimits
+web::StreamQueueLimits impl Deserialize	derive(Deserialize)
+web::StreamQueueLimits impl Eq	derive(Eq)
+web::StreamQueueLimits impl PartialEq	derive(PartialEq)
+web::StreamQueueLimits impl Serialize	derive(Serialize)
+web::StreamQueueStats	pub struct StreamQueueStats { pub control_admitted: u64, pub control_refused: u64, pub snapshots_admitted: u64, pub snapshots_coalesced: u64, pub events_admitted: u64, pub events_refused: u64, pub released: u64, pub released_bytes: u64, pub paced: u64, pub peak_queued_bytes: usize }
+web::StreamQueueStats impl Clone	derive(Clone)
+web::StreamQueueStats impl Copy	derive(Copy)
+web::StreamQueueStats impl Debug	derive(Debug)
+web::StreamQueueStats impl Default	derive(Default)
+web::StreamQueueStats impl Deserialize	derive(Deserialize)
+web::StreamQueueStats impl Eq	derive(Eq)
+web::StreamQueueStats impl PartialEq	derive(PartialEq)
+web::StreamQueueStats impl Serialize	derive(Serialize)
+web::StreamSendQueue	pub struct StreamSendQueue { .. }
+web::StreamSendQueue impl Debug	derive(Debug)
+web::StreamSendQueue::limits	pub fn limits(&self) -> StreamQueueLimits
+web::StreamSendQueue::new	pub fn new(_: StreamQueueLimits) -> Self
+web::StreamSendQueue::push	pub fn push(&mut self, _: WebSendClass, _: Vec<u8>) -> Result<StreamAdmit, WebNetError>
+web::StreamSendQueue::queued_bytes	pub fn queued_bytes(&self) -> usize
+web::StreamSendQueue::release	pub fn release(&mut self, _: usize) -> Option<(WebSendClass, Vec<u8>)>
+web::StreamSendQueue::reliable_only	pub fn reliable_only(&self) -> bool
+web::StreamSendQueue::snapshot_interval_ticks	pub fn snapshot_interval_ticks(&self, _: u32) -> u32
+web::StreamSendQueue::stats	pub fn stats(&self) -> StreamQueueStats
+web::TransportSelector	pub struct TransportSelector { .. }
+web::TransportSelector impl Debug	derive(Debug)
+web::TransportSelector::errored	pub fn errored(&mut self, _: u64) -> Option<SelectorAction>
+web::TransportSelector::fallbacks	pub fn fallbacks(&self) -> u32
+web::TransportSelector::generation	pub fn generation(&self) -> u64
+web::TransportSelector::last_error	pub fn last_error(&self) -> Option<&WebNetError>
+web::TransportSelector::lost	pub fn lost(&mut self, _: u64) -> Option<SelectorAction>
+web::TransportSelector::new	pub fn new(_: SelectorConfig, _: bool) -> Self
+web::TransportSelector::opened	pub fn opened(&mut self, _: u64) -> Option<SelectorAction>
+web::TransportSelector::start	pub fn start(&mut self) -> SelectorAction
+web::TransportSelector::state	pub fn state(&self) -> &SelectorState
+web::TransportSelector::step	pub fn step(&mut self) -> Vec<SelectorAction>
+web::WEB_HELLO_MAGIC	pub const WEB_HELLO_MAGIC: [u8; 4]
+web::WEB_HELLO_VERSION	pub const WEB_HELLO_VERSION: u8
+web::WEB_PEER_TOKEN_PORT	pub const WEB_PEER_TOKEN_PORT: u16
+web::WEB_ROUTE_PREFIX	#[cfg(feature = "web-gateway")] pub const WEB_ROUTE_PREFIX: &str
+web::WEB_SERVER_TOKEN	pub const WEB_SERVER_TOKEN: SocketAddr
+web::WebConnectionState	pub enum WebConnectionState { Disconnected, Connecting, Connected, Failed }
+web::WebConnectionState impl Clone	derive(Clone)
+web::WebConnectionState impl Copy	derive(Copy)
+web::WebConnectionState impl Debug	derive(Debug)
+web::WebConnectionState impl Deserialize	derive(Deserialize)
+web::WebConnectionState impl Eq	derive(Eq)
+web::WebConnectionState impl PartialEq	derive(PartialEq)
+web::WebConnectionState impl Serialize	derive(Serialize)
+web::WebDatagramSocket	pub struct WebDatagramSocket { .. }
+web::WebDatagramSocket impl Clone	derive(Clone)
+web::WebDatagramSocket impl DatagramSocket	impl DatagramSocket for WebDatagramSocket
+web::WebDatagramSocket impl Debug	derive(Debug)
+web::WebDatagramSocket::browser_client	pub fn browser_client(_: WebLinkCaps, _: WebQueueLimits) -> Self
+web::WebDatagramSocket::caps	pub fn caps(&self) -> WebLinkCaps
+web::WebDatagramSocket::close	pub fn close(&self)
+web::WebDatagramSocket::is_closed	pub fn is_closed(&self) -> bool
+web::WebDatagramSocket::new	pub fn new(_: SocketAddr, _: SocketAddr, _: WebLinkCaps, _: WebQueueLimits) -> Self
+web::WebDatagramSocket::outbound_backlog	pub fn outbound_backlog(&self) -> (usize, usize)
+web::WebDatagramSocket::pop_outbound	pub fn pop_outbound(&self) -> Option<Vec<u8>>
+web::WebDatagramSocket::push_inbound	pub fn push_inbound(&self, _: &[u8]) -> Result<(), WebNetError>
+web::WebDatagramSocket::set_caps	pub fn set_caps(&self, _: WebLinkCaps)
+web::WebDatagramSocket::stats	pub fn stats(&self) -> WebQueueStats
+web::WebGateway	pub struct WebGateway<S: DatagramSocket> { .. }
+web::WebGateway impl Debug	impl<S: DatagramSocket> Debug for WebGateway<S>
+web::WebGateway::close	impl<S: DatagramSocket> WebGateway<S>: pub fn close(&mut self, _: WebSessionId) -> Option<AdmissionTicket>
+web::WebGateway::from_browser	impl<S: DatagramSocket> WebGateway<S>: pub fn from_browser(&mut self, _: WebSessionId, _: &[u8]) -> Result<(), WebNetError>
+web::WebGateway::is_empty	impl<S: DatagramSocket> WebGateway<S>: pub fn is_empty(&self) -> bool
+web::WebGateway::len	impl<S: DatagramSocket> WebGateway<S>: pub fn len(&self) -> usize
+web::WebGateway::new	impl<S: DatagramSocket> WebGateway<S>: pub fn new(_: SocketAddr, _: WebGatewayLimits) -> Self
+web::WebGateway::open	impl<S: DatagramSocket> WebGateway<S>: pub fn open(&mut self, _: AdmissionTicket, _: WebLinkCaps, _: S) -> Result<WebSessionId, WebNetError>
+web::WebGateway::pop_to_browser	impl<S: DatagramSocket> WebGateway<S>: pub fn pop_to_browser(&mut self, _: WebSessionId) -> Option<Vec<u8>>
+web::WebGateway::pump	impl<S: DatagramSocket> WebGateway<S>: pub fn pump(&mut self) -> usize
+web::WebGateway::stats	impl<S: DatagramSocket> WebGateway<S>: pub fn stats(&self) -> GatewayStats
+web::WebGatewayLimits	pub struct WebGatewayLimits { pub max_sessions: usize, pub to_browser_records: usize, pub to_browser_bytes: usize, pub pump_records_per_session: usize }
+web::WebGatewayLimits impl Clone	derive(Clone)
+web::WebGatewayLimits impl Copy	derive(Copy)
+web::WebGatewayLimits impl Debug	derive(Debug)
+web::WebGatewayLimits impl Default	impl Default for WebGatewayLimits
+web::WebGatewayLimits impl Deserialize	derive(Deserialize)
+web::WebGatewayLimits impl Eq	derive(Eq)
+web::WebGatewayLimits impl PartialEq	derive(PartialEq)
+web::WebGatewayLimits impl Serialize	derive(Serialize)
+web::WebHello	pub struct WebHello { pub content_hash: [u8; 32], pub grant: Vec<u8> }
+web::WebHello impl Clone	derive(Clone)
+web::WebHello impl Debug	impl Debug for WebHello
+web::WebHello impl Eq	derive(Eq)
+web::WebHello impl PartialEq	derive(PartialEq)
+web::WebHello::admit	pub fn admit(_: &mut HubAdmission, _: IpAddr, _: &str, _: &str, _: &[u8], _: u64) -> Result<AdmissionTicket, WebNetError>
+web::WebHello::decode	pub fn decode(_: &[u8]) -> Result<Self, WebNetError>
+web::WebHello::encode	pub fn encode(&self) -> Option<Vec<u8>>
+web::WebLinkCaps	pub struct WebLinkCaps { pub kind: WebTransportKind, pub transport_limit: usize }
+web::WebLinkCaps impl Clone	derive(Clone)
+web::WebLinkCaps impl Copy	derive(Copy)
+web::WebLinkCaps impl Debug	derive(Debug)
+web::WebLinkCaps impl Deserialize	derive(Deserialize)
+web::WebLinkCaps impl Eq	derive(Eq)
+web::WebLinkCaps impl PartialEq	derive(PartialEq)
+web::WebLinkCaps impl Serialize	derive(Serialize)
+web::WebLinkCaps::check_record	pub fn check_record(&self, _: usize) -> Result<(), WebNetError>
+web::WebLinkCaps::max_sealed_payload	pub fn max_sealed_payload(&self) -> usize
+web::WebLinkCaps::new	pub fn new(_: WebTransportKind, _: usize) -> Result<Self, WebNetError>
+web::WebLinkCaps::record_budget	pub fn record_budget(&self) -> usize
+web::WebLinkCaps::reliable_only	pub fn reliable_only(&self) -> bool
+web::WebNetError	pub enum WebNetError { Oversize { len: usize, budget: usize }, LimitTooSmall { limit: usize, min: usize }, InboundFull, OutboundFull, ControlBacklog, EventQueueFull, Closed, Foreign, PlainRefused, UnknownSession, GatewayFull, OriginDenied, UnknownRoute, GrantInvalid, GrantExpired, GrantReused, BindingMismatch, RouteFull, RateLimited, FallbackRefused, NoTransport, InsecureUrl, OpenTimeout, TransportFailed, ConnectionLost }
+web::WebNetError impl Clone	derive(Clone)
+web::WebNetError impl Debug	derive(Debug)
+web::WebNetError impl Eq	derive(Eq)
+web::WebNetError impl Error	derive(Error)
+web::WebNetError impl PartialEq	derive(PartialEq)
+web::WebNetError::code	pub fn code(&self) -> &'static str
+web::WebNetStatus	pub struct WebNetStatus { pub transport: Option<WebTransportKind>, pub state: WebConnectionState, pub endpoint_origin: Option<String>, pub rtt_ms: Option<f32>, pub queued_messages: u32, pub bytes_sent: u64, pub bytes_received: u64, pub last_error: Option<String> }
+web::WebNetStatus impl Clone	derive(Clone)
+web::WebNetStatus impl Debug	derive(Debug)
+web::WebNetStatus impl Deserialize	derive(Deserialize)
+web::WebNetStatus impl PartialEq	derive(PartialEq)
+web::WebNetStatus impl Serialize	derive(Serialize)
+web::WebNetStatus::observe	pub fn observe(_: &TransportSelector, _: Option<&WebDatagramSocket>, _: &str, _: Option<f32>) -> Self
+web::WebPeerId	pub struct WebPeerId(pub u64);
+web::WebPeerId impl Clone	derive(Clone)
+web::WebPeerId impl Copy	derive(Copy)
+web::WebPeerId impl Debug	derive(Debug)
+web::WebPeerId impl Eq	derive(Eq)
+web::WebPeerId impl Hash	derive(Hash)
+web::WebPeerId impl Ord	derive(Ord)
+web::WebPeerId impl PartialEq	derive(PartialEq)
+web::WebPeerId impl PartialOrd	derive(PartialOrd)
+web::WebPeerTokens	pub struct WebPeerTokens { .. }
+web::WebPeerTokens impl Debug	derive(Debug)
+web::WebPeerTokens impl Default	derive(Default)
+web::WebPeerTokens::allocate	pub fn allocate(&mut self, _: [u8; 32]) -> (WebPeerId, SocketAddr)
+web::WebPeerTokens::identity	pub fn identity(&self, _: SocketAddr) -> Option<&[u8; 32]>
+web::WebPeerTokens::is_empty	pub fn is_empty(&self) -> bool
+web::WebPeerTokens::len	pub fn len(&self) -> usize
+web::WebPeerTokens::new	pub fn new() -> Self
+web::WebPeerTokens::release	pub fn release(&mut self, _: WebPeerId) -> bool
+web::WebQueueLimits	pub struct WebQueueLimits { pub inbound_records: usize, pub inbound_bytes: usize, pub outbound_records: usize, pub outbound_bytes: usize }
+web::WebQueueLimits impl Clone	derive(Clone)
+web::WebQueueLimits impl Copy	derive(Copy)
+web::WebQueueLimits impl Debug	derive(Debug)
+web::WebQueueLimits impl Default	impl Default for WebQueueLimits
+web::WebQueueLimits impl Deserialize	derive(Deserialize)
+web::WebQueueLimits impl Eq	derive(Eq)
+web::WebQueueLimits impl PartialEq	derive(PartialEq)
+web::WebQueueLimits impl Serialize	derive(Serialize)
+web::WebQueueStats	pub struct WebQueueStats { pub received: u64, pub sent: u64, pub inbound_dropped: u64, pub inbound_oversize: u64, pub outbound_full: u64, pub outbound_oversize: u64, pub peak_outbound_bytes: usize, pub bytes_sent: u64, pub bytes_received: u64 }
+web::WebQueueStats impl Clone	derive(Clone)
+web::WebQueueStats impl Copy	derive(Copy)
+web::WebQueueStats impl Debug	derive(Debug)
+web::WebQueueStats impl Default	derive(Default)
+web::WebQueueStats impl Deserialize	derive(Deserialize)
+web::WebQueueStats impl Eq	derive(Eq)
+web::WebQueueStats impl PartialEq	derive(PartialEq)
+web::WebQueueStats impl Serialize	derive(Serialize)
+web::WebSendClass	pub enum WebSendClass { Control, Snapshot, Event }
+web::WebSendClass impl Clone	derive(Clone)
+web::WebSendClass impl Copy	derive(Copy)
+web::WebSendClass impl Debug	derive(Debug)
+web::WebSendClass impl Deserialize	derive(Deserialize)
+web::WebSendClass impl Eq	derive(Eq)
+web::WebSendClass impl Hash	derive(Hash)
+web::WebSendClass impl PartialEq	derive(PartialEq)
+web::WebSendClass impl Serialize	derive(Serialize)
+web::WebSessionId	pub struct WebSessionId(pub u64);
+web::WebSessionId impl Clone	derive(Clone)
+web::WebSessionId impl Copy	derive(Copy)
+web::WebSessionId impl Debug	derive(Debug)
+web::WebSessionId impl Deserialize	derive(Deserialize)
+web::WebSessionId impl Eq	derive(Eq)
+web::WebSessionId impl Hash	derive(Hash)
+web::WebSessionId impl Ord	derive(Ord)
+web::WebSessionId impl PartialEq	derive(PartialEq)
+web::WebSessionId impl PartialOrd	derive(PartialOrd)
+web::WebSessionId impl Serialize	derive(Serialize)
+web::WebTransportKind	pub enum WebTransportKind { WebTransport, WebSocket }
+web::WebTransportKind impl Clone	derive(Clone)
+web::WebTransportKind impl Copy	derive(Copy)
+web::WebTransportKind impl Debug	derive(Debug)
+web::WebTransportKind impl Deserialize	derive(Deserialize)
+web::WebTransportKind impl Eq	derive(Eq)
+web::WebTransportKind impl Hash	derive(Hash)
+web::WebTransportKind impl PartialEq	derive(PartialEq)
+web::WebTransportKind impl Serialize	derive(Serialize)
+web::WebTransportKind::as_str	pub fn as_str(self) -> &'static str
+web::WssEndpointConfig	#[cfg(feature = "web-gateway")] pub struct WssEndpointConfig { pub allowed_origins: Vec<String>, pub max_message_bytes: usize }
+web::WssEndpointConfig impl Clone	#[cfg(feature = "web-gateway")] derive(Clone)
+web::WssEndpointConfig impl Debug	#[cfg(feature = "web-gateway")] derive(Debug)
+web::WssEndpointConfig impl Default	#[cfg(feature = "web-gateway")] impl Default for WssEndpointConfig
+web::WssEndpointConfig impl Eq	#[cfg(feature = "web-gateway")] derive(Eq)
+web::WssEndpointConfig impl PartialEq	#[cfg(feature = "web-gateway")] derive(PartialEq)
+web::WssPeer	#[cfg(feature = "web-gateway")] pub struct WssPeer<S: Read + Write> { .. }
+web::WssPeer impl Debug	#[cfg(feature = "web-gateway")] derive(Debug)
+web::WssPeer::flush	#[cfg(feature = "web-gateway")] impl<S: Read + Write> WssPeer<S>: pub fn flush(&mut self) -> Result<(), WebNetError>
+web::WssPeer::read_record	#[cfg(feature = "web-gateway")] impl<S: Read + Write> WssPeer<S>: pub fn read_record(&mut self) -> Result<Option<Vec<u8>>, WebNetError>
+web::WssPeer::send_record	#[cfg(feature = "web-gateway")] impl<S: Read + Write> WssPeer<S>: pub fn send_record(&mut self, _: &[u8]) -> Result<(), WebNetError>
+web::WssPeer::stream_mut	#[cfg(feature = "web-gateway")] impl<S: Read + Write> WssPeer<S>: pub fn stream_mut(&mut self) -> &mut S
+web::WssUpgrade	#[cfg(feature = "web-gateway")] pub struct WssUpgrade { pub origin: String, pub route: String }
+web::WssUpgrade impl Clone	#[cfg(feature = "web-gateway")] derive(Clone)
+web::WssUpgrade impl Debug	#[cfg(feature = "web-gateway")] derive(Debug)
+web::WssUpgrade impl Eq	#[cfg(feature = "web-gateway")] derive(Eq)
+web::WssUpgrade impl PartialEq	#[cfg(feature = "web-gateway")] derive(PartialEq)
+web::WtEndpoint	#[cfg(all(feature = "web-transport", not(target_arch = "wasm32")))] pub struct WtEndpoint { .. }
+web::WtEndpoint impl Debug	#[cfg(all(feature = "web-transport", not(target_arch = "wasm32")))] impl Debug for WtEndpoint
+web::WtEndpoint impl Drop	#[cfg(all(feature = "web-transport", not(target_arch = "wasm32")))] impl Drop for WtEndpoint
+web::WtEndpoint::local_addr	#[cfg(all(feature = "web-transport", not(target_arch = "wasm32")))] pub fn local_addr(&self) -> SocketAddr
+web::WtEndpoint::start	#[cfg(all(feature = "web-transport", not(target_arch = "wasm32")))] pub fn start(_: WtEndpointConfig) -> Result<Self, WebNetError>
+web::WtEndpoint::stats	#[cfg(all(feature = "web-transport", not(target_arch = "wasm32")))] pub fn stats(&self) -> WtEndpointStats
+web::WtEndpoint::try_accept	#[cfg(all(feature = "web-transport", not(target_arch = "wasm32")))] pub fn try_accept(&self) -> Option<(WtPeer, WtUpgrade)>
+web::WtEndpointConfig	#[cfg(all(feature = "web-transport", not(target_arch = "wasm32")))] pub struct WtEndpointConfig { pub bind: SocketAddr, pub allowed_origins: Vec<String>, pub certificate_chain_der: Vec<Vec<u8>>, pub private_key_pkcs8_der: Vec<u8>, pub queue_records: usize, pub pending_sessions: usize, pub hello_timeout_s: u64 }
+web::WtEndpointConfig impl Clone	#[cfg(all(feature = "web-transport", not(target_arch = "wasm32")))] derive(Clone)
+web::WtEndpointConfig impl Debug	#[cfg(all(feature = "web-transport", not(target_arch = "wasm32")))] impl Debug for WtEndpointConfig
+web::WtEndpointStats	#[cfg(all(feature = "web-transport", not(target_arch = "wasm32")))] pub struct WtEndpointStats { pub refused_origin: u64, pub refused_route: u64, pub no_datagrams: u64, pub hello_failed: u64, pub inbound_dropped: u64, pub oversize: u64, pub send_failed: u64 }
+web::WtEndpointStats impl Clone	#[cfg(all(feature = "web-transport", not(target_arch = "wasm32")))] derive(Clone)
+web::WtEndpointStats impl Copy	#[cfg(all(feature = "web-transport", not(target_arch = "wasm32")))] derive(Copy)
+web::WtEndpointStats impl Debug	#[cfg(all(feature = "web-transport", not(target_arch = "wasm32")))] derive(Debug)
+web::WtEndpointStats impl Default	#[cfg(all(feature = "web-transport", not(target_arch = "wasm32")))] derive(Default)
+web::WtEndpointStats impl Eq	#[cfg(all(feature = "web-transport", not(target_arch = "wasm32")))] derive(Eq)
+web::WtEndpointStats impl PartialEq	#[cfg(all(feature = "web-transport", not(target_arch = "wasm32")))] derive(PartialEq)
+web::WtPeer	#[cfg(all(feature = "web-transport", not(target_arch = "wasm32")))] pub struct WtPeer { .. }
+web::WtPeer impl Debug	#[cfg(all(feature = "web-transport", not(target_arch = "wasm32")))] derive(Debug)
+web::WtPeer::hello	#[cfg(all(feature = "web-transport", not(target_arch = "wasm32")))] pub fn hello(&self) -> &[u8]
+web::WtPeer::is_closed	#[cfg(all(feature = "web-transport", not(target_arch = "wasm32")))] pub fn is_closed(&self) -> bool
+web::WtPeer::max_datagram_size	#[cfg(all(feature = "web-transport", not(target_arch = "wasm32")))] pub fn max_datagram_size(&self) -> usize
+web::WtPeer::read_record	#[cfg(all(feature = "web-transport", not(target_arch = "wasm32")))] pub fn read_record(&mut self) -> Result<Option<Vec<u8>>, WebNetError>
+web::WtPeer::send_record	#[cfg(all(feature = "web-transport", not(target_arch = "wasm32")))] pub fn send_record(&mut self, _: &[u8]) -> Result<(), WebNetError>
+web::WtUpgrade	#[cfg(all(feature = "web-transport", not(target_arch = "wasm32")))] pub struct WtUpgrade { pub peer: SocketAddr, pub origin: String, pub route: String }
+web::WtUpgrade impl Clone	#[cfg(all(feature = "web-transport", not(target_arch = "wasm32")))] derive(Clone)
+web::WtUpgrade impl Debug	#[cfg(all(feature = "web-transport", not(target_arch = "wasm32")))] derive(Debug)
+web::WtUpgrade impl Eq	#[cfg(all(feature = "web-transport", not(target_arch = "wasm32")))] derive(Eq)
+web::WtUpgrade impl PartialEq	#[cfg(all(feature = "web-transport", not(target_arch = "wasm32")))] derive(PartialEq)
+web::accept_wss	#[cfg(feature = "web-gateway")] pub fn accept_wss<S: Read + Write>(_: S, _: &WssEndpointConfig) -> Result<(WssPeer<S>, WssUpgrade), WebNetError>
+web::endpoint_origin	pub fn endpoint_origin(_: &str) -> Option<String>
+web::peer_token	pub fn peer_token(_: WebPeerId) -> SocketAddr
+web::token_peer	pub fn token_peer(_: SocketAddr) -> Option<WebPeerId>
+web::webtransport_available	#[cfg(all(feature = "browser-webtransport", target_arch = "wasm32", target_os = "unknown"))] pub fn webtransport_available() -> bool
 wire	pub mod wire
 wire::WireError	pub use WireError
 wire::WireReader	pub use WireReader

@@ -438,8 +438,8 @@ fn paths_are_confined_and_errors_are_coded() {
 fn every_method_is_registered_once_with_its_class() {
     let list = methods();
     // Seven of spec 51 § 6, the Data tab's `editor.tables_panel_data_edit` (ADR-2132) and the Import and
-    // Export pair (ADR-7855).
-    assert_eq!(list.len(), 10);
+    // Export pair (ADR-7855) and Re-import (ADR-13148).
+    assert_eq!(list.len(), 11);
     assert!(
         list.iter()
             .any(|(m, _)| m.name == "editor.tables_panel_data_edit" && m.permission == Permission::EditScene)
@@ -456,7 +456,7 @@ fn every_method_is_registered_once_with_its_class() {
     let mut names: Vec<_> = list.iter().map(|(m, _)| m.name).collect();
     names.sort_unstable();
     names.dedup();
-    assert_eq!(names.len(), 10);
+    assert_eq!(names.len(), 11);
 }
 
 #[test]
@@ -1216,6 +1216,78 @@ fn curve_tables_export_and_import_csv_and_json() {
         &mut world,
         "editor.tables_panel_export",
         json!({ "path": "out/g.csv" }),
+    )
+    .expect_err("chooser");
+    assert_eq!(reason(&e), "tables_panel_not_exchangeable");
+}
+
+/// A curve table remembers the JSON file it was imported from (ADR-13148): after the file is edited,
+/// Re-import replaces the curves as one entry of the shared undo history and one undo brings them back; a
+/// chooser has no source.
+#[test]
+fn curve_table_reimport_replaces_the_curves_from_the_edited_source() {
+    let dir = project("tables-panel-curve-reimport");
+    let mut world = world_with(&dir);
+    world.insert_resource(crate::command::UndoStack::new());
+    let shared = |world: &World| world.resource::<crate::command::UndoStack>().undo_depth();
+    call(
+        &mut world,
+        "editor.tables_panel_open",
+        json!({ "path": "tables/damage.curves.ron" }),
+    )
+    .expect("open");
+    let source = dir.join("assets/sheets/damage.json");
+    std::fs::create_dir_all(source.parent().expect("parent")).expect("dir");
+    std::fs::write(&source, r#"[{"key": "ramp", "0": 0, "10": 5}]"#).expect("json");
+    call(
+        &mut world,
+        "editor.tables_panel_import",
+        json!({ "path": "sheets/damage.json" }),
+    )
+    .expect("import");
+    let linked = call(&mut world, "editor.tables_panel_get", json!({})).expect("get");
+    assert_eq!(
+        linked["curves"]["source"]["format"], "json",
+        "{}",
+        linked["curves"]
+    );
+    assert_eq!(linked["curves"]["source"]["changed"], false);
+
+    std::fs::write(
+        &source,
+        r#"[{"key": "ramp", "0": 0, "10": 7}, {"key": "fade", "0": 1, "10": 0}]"#,
+    )
+    .expect("edit");
+    let stale = call(&mut world, "editor.tables_panel_get", json!({})).expect("get");
+    assert_eq!(stale["curves"]["source"]["changed"], true);
+    let before = stale["curves"]["curves"].clone();
+    let depth = shared(&world);
+    let done = call(
+        &mut world,
+        "editor.tables_panel_reimport",
+        json!({ "tab": "curves" }),
+    )
+    .expect("reimport");
+    assert_eq!(done["rows"], 2);
+    assert_eq!(shared(&world), depth + 1, "one undo step");
+    assert_eq!(curve_keys_of(&mut world, "ramp"), [(0.0, 0.0), (10.0, 7.0)]);
+    call(&mut world, "editor.tables_panel_undo", json!({})).expect("undo");
+    let undone = call(&mut world, "editor.tables_panel_get", json!({})).expect("get");
+    assert_eq!(
+        undone["curves"]["curves"], before,
+        "one undo brings the curves back"
+    );
+
+    call(
+        &mut world,
+        "editor.tables_panel_open",
+        json!({ "path": "tables/gait.chooser.ron" }),
+    )
+    .expect("chooser");
+    let e = call(
+        &mut world,
+        "editor.tables_panel_reimport",
+        json!({ "tab": "chooser" }),
     )
     .expect_err("chooser");
     assert_eq!(reason(&e), "tables_panel_not_exchangeable");

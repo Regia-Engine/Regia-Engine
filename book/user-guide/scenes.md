@@ -91,7 +91,7 @@ A level file is what the editor saves and the game loads:
 Entities have a stable `guid`, a `name`, an optional `parent`, and a map of reflected components
 keyed by type path. This example shows the Ground entity from the `blank` template's startup level; the full
 template also contains a Marker entity. The template is written at format
-version 1; the current scene format is version 15 (`regia_scene::format::SCENE_FORMAT_VERSION`),
+version 1; the current scene format is version 16 (`regia_scene::format::SCENE_FORMAT_VERSION`),
 and the loader migrates every older version in memory. `regia upgrade-project --write` rewrites
 the file. Version 2 added the per-level atmosphere, version 3 the look (exposure meter and color
 grade), and later versions further per-level settings; see [Content formats](../reference/formats.md)

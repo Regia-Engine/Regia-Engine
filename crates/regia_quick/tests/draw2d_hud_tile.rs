@@ -472,6 +472,63 @@ fn triangles_and_radial_gradients_match_the_reference() {
     assert!(partial > 100, "{partial} partly covered sliver pixels");
 }
 
+/// Collinear triangle corners (horizontal, coincident, diagonal) draw nothing in `draw2d.wgsl`
+/// even when the collapsed edge crosses pixel centres (ADR-10238, ADR-13967).
+#[test]
+fn degenerate_triangles_through_pixel_centers_draw_nothing_on_gpu() {
+    let _gpu = SERIAL_GPU
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let device = device();
+    let format = wgpu::TextureFormat::Rgba8Unorm;
+    let mut list = Draw2dList::new();
+    list.begin_frame();
+    list.push_triangle(
+        Vec2::new(2.0, 10.5),
+        Vec2::new(20.0, 10.5),
+        Vec2::new(40.0, 10.5),
+        Color::WHITE,
+    );
+    list.push_triangle(
+        Vec2::new(10.5, 30.5),
+        Vec2::new(10.5, 30.5),
+        Vec2::new(10.5, 30.5),
+        Color::WHITE,
+    );
+    list.push_triangle(
+        Vec2::new(2.5, 42.5),
+        Vec2::new(10.5, 50.5),
+        Vec2::new(18.5, 58.5),
+        Color::WHITE,
+    );
+    list.end_frame();
+    assert_eq!(list.stats().triangles, 3);
+
+    let mut layer = Draw2dLayer::new();
+    layer.warm(&device, format);
+    let got = render(&device, &mut layer, &mut list, format, [0, 0, 0, 0]);
+    let alpha = |x: u32, y: u32| got[((y * W + x) * 4 + 3) as usize];
+    let samples = [
+        (10, 10, "horizontal"),
+        (10, 30, "coincident"),
+        (10, 50, "diagonal"),
+    ];
+    let painted: Vec<_> = samples
+        .iter()
+        .filter(|s| alpha(s.0, s.1) != 0)
+        .map(|s| (s.2, alpha(s.0, s.1)))
+        .collect();
+    assert!(
+        painted.is_empty(),
+        "GPU draw2d.wgsl painted degenerate triangles: {painted:?}"
+    );
+    let any_painted = got.as_chunks::<4>().0.iter().filter(|p| p[3] != 0).count();
+    assert_eq!(
+        any_painted, 0,
+        "{any_painted} pixels painted by degenerate triangles"
+    );
+}
+
 #[test]
 fn the_first_frame_after_warm_creates_nothing() {
     let _gpu = SERIAL_GPU
@@ -515,4 +572,112 @@ fn the_first_frame_after_warm_creates_nothing() {
         u64::from(list.stats().instances) * Draw2dList::INSTANCE_BYTES,
         "a steady frame uploads only its instances: {steady:?}"
     );
+}
+
+/// Window-scoped overlay rendering paints each window's per-window 2D list on that window only,
+/// paints the unscoped list on the primary window only, and leaves an empty secondary window
+/// untouched (both with dirty regions on and with dirty regions off; ADR-13679).
+#[test]
+fn per_window_overlay_paints_each_window_and_unscoped_on_primary_only() {
+    use regia_app::prelude::*;
+    use regia_quick::draw2d::{Draw2d, Draw2dPlugin, Draw2dSettings};
+    use regia_render::draw2d_windows::Draw2dWindowId;
+    use regia_render::{WindowOverlay, clear_to_pixels_format_for_window};
+
+    let _gpu = SERIAL_GPU
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let device = device();
+    let (w, h) = (64u32, 64u32);
+    let win_a = Draw2dWindowId::from_raw(101);
+    let win_b = Draw2dWindowId::from_raw(202);
+    let win_c = Draw2dWindowId::from_raw(303);
+
+    let pixel = |rgba: &[u8], x: u32, y: u32| -> [u8; 4] {
+        let i = ((y * w + x) * 4) as usize;
+        [rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]]
+    };
+
+    for dirty_regions in [false, true] {
+        let mut app = App::new();
+        app.insert_resource(WindowOverlay::default())
+            .insert_resource(Draw2dSettings {
+                dirty_regions,
+                ..Default::default()
+            })
+            .add_plugins(Draw2dPlugin)
+            .add_systems(Update, move |mut draw: ResMut<Draw2d>| {
+                // Unscoped green box in top-left quadrant (0..20, 0..20).
+                draw.push_box(PxRect::new(0.0, 0.0, 20.0, 20.0), Color::rgb(0.0, 1.0, 0.0), 0.0);
+                // Window A red box in top-right quadrant (32..56, 0..20).
+                draw.draw_for_window(win_a).push_box(
+                    PxRect::new(32.0, 0.0, 24.0, 20.0),
+                    Color::rgb(1.0, 0.0, 0.0),
+                    0.0,
+                );
+                // Window B blue box in bottom-left quadrant (0..20, 32..56).
+                draw.draw_for_window(win_b).push_box(
+                    PxRect::new(0.0, 32.0, 20.0, 24.0),
+                    Color::rgb(0.0, 0.0, 1.0),
+                    0.0,
+                );
+            });
+        app.finish_plugins();
+        app.update();
+
+        let overlay = app.world().resource::<WindowOverlay>();
+        let clear = [0.0, 0.0, 0.0, 1.0];
+
+        // Primary window A: gets unscoped (green) + win_a (red), no win_b (blue).
+        let px_a =
+            clear_to_pixels_format_for_window(&device, clear, w, h, FORMAT, Some(overlay), win_a, true)
+                .expect("render primary window A");
+        let a_unscoped = pixel(&px_a, 10, 10);
+        let a_own = pixel(&px_a, 44, 10);
+        let a_other = pixel(&px_a, 10, 44);
+        assert!(
+            a_unscoped[1] > 200 && a_unscoped[0] < 10 && a_unscoped[2] < 10,
+            "dirty={dirty_regions}: primary window A should paint unscoped green, got {a_unscoped:?}"
+        );
+        assert!(
+            a_own[0] > 200 && a_own[1] < 10 && a_own[2] < 10,
+            "dirty={dirty_regions}: primary window A should paint its red box, got {a_own:?}"
+        );
+        assert!(
+            a_other[0] < 10 && a_other[1] < 10 && a_other[2] < 10,
+            "dirty={dirty_regions}: primary window A must not paint window B's blue box, got {a_other:?}"
+        );
+
+        // Secondary window B: gets win_b (blue) ONLY, no unscoped (green) and no win_a (red).
+        let px_b =
+            clear_to_pixels_format_for_window(&device, clear, w, h, FORMAT, Some(overlay), win_b, false)
+                .expect("render secondary window B");
+        let b_unscoped = pixel(&px_b, 10, 10);
+        let b_other = pixel(&px_b, 44, 10);
+        let b_own = pixel(&px_b, 10, 44);
+        assert!(
+            b_unscoped[0] < 10 && b_unscoped[1] < 10 && b_unscoped[2] < 10,
+            "dirty={dirty_regions}: secondary window B must not paint unscoped green, got {b_unscoped:?}"
+        );
+        assert!(
+            b_other[0] < 10 && b_other[1] < 10 && b_other[2] < 10,
+            "dirty={dirty_regions}: secondary window B must not paint window A's red box, got {b_other:?}"
+        );
+        assert!(
+            b_own[2] > 200 && b_own[0] < 10 && b_own[1] < 10,
+            "dirty={dirty_regions}: secondary window B should paint its blue box, got {b_own:?}"
+        );
+
+        // Secondary window C (no submissions): stays clear black everywhere.
+        let px_c =
+            clear_to_pixels_format_for_window(&device, clear, w, h, FORMAT, Some(overlay), win_c, false)
+                .expect("render empty secondary window C");
+        for (label, pos) in [("unscoped", (10, 10)), ("win_a", (44, 10)), ("win_b", (10, 44))] {
+            let p = pixel(&px_c, pos.0, pos.1);
+            assert!(
+                p[0] < 10 && p[1] < 10 && p[2] < 10,
+                "dirty={dirty_regions}: empty window C must stay clear at {label}, got {p:?}"
+            );
+        }
+    }
 }

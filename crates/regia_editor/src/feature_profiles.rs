@@ -136,7 +136,7 @@ pub fn panel_area(panel: Panel) -> Option<FeatureArea> {
         | Panel::DccFeed
         | Panel::Shots
         | Panel::Cameras => A::ThreeD,
-        Panel::Mode2d => A::TwoD,
+        Panel::Mode2d | Panel::SpriteClip => A::TwoD,
         Panel::AnimGraph
         | Panel::AnimClip
         | Panel::AnimSkeleton

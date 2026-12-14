@@ -79,6 +79,52 @@ pub struct NavSurface {
     pub area: u8,
 }
 
+/// One painted triangle of a [`NavTrianglePaint`]: the collider's triangle number and its area.
+#[derive(Reflect, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[reflect(Default)]
+pub struct NavPaintedTriangle {
+    /// The triangle's number in the collider's own triangle list (the order the nav cook and
+    /// `collider_triangles_at` emit, 0-based).
+    pub triangle: u32,
+    /// The area id, `0..=63`. A cook with a larger id fails.
+    pub area: u8,
+}
+
+/// Per-triangle area paint on the collider of the same entity (ADR-11424): a single triangle of a
+/// road mesh or a floor can carry its own area, where [`NavSurface`] gives the whole collider one.
+/// The streaming cook (`regia cook`) applies it over the collider's [`NavSurface`] area (later rows
+/// for the same triangle win) and hands the result to `NavTileCache::build_with_triangle_areas`,
+/// so the cooked tiles keep it. A [`NavAreaZone`] still paints over it. A triangle number past the
+/// collider's triangle count fails the cook. Like [`NavSurface`], only the streaming cook reads it.
+/// The editor writes it with `editor.nav_paint_triangle`.
+#[derive(Component, Reflect, Clone, Debug, Default, PartialEq, Eq)]
+#[reflect(Component, Default)]
+pub struct NavTrianglePaint {
+    /// The painted triangles, in paint order.
+    pub triangles: Vec<NavPaintedTriangle>,
+}
+
+impl NavTrianglePaint {
+    /// Paints `triangle` with `area`, replacing an earlier row for the same triangle (so the list
+    /// holds one row per triangle, in first-paint order).
+    pub fn paint(&mut self, triangle: u32, area: u8) {
+        match self.triangles.iter_mut().find(|t| t.triangle == triangle) {
+            Some(row) => row.area = area,
+            None => self.triangles.push(NavPaintedTriangle { triangle, area }),
+        }
+    }
+
+    /// Applies the paint to `areas`, one id per triangle of the collider. Errors: the first
+    /// triangle number past `areas.len()`.
+    pub fn apply(&self, areas: &mut [u8]) -> Result<(), u32> {
+        for row in &self.triangles {
+            let slot = areas.get_mut(row.triangle as usize).ok_or(row.triangle)?;
+            *slot = row.area;
+        }
+        Ok(())
+    }
+}
+
 /// One area of a [`NavAreaCostTable`].
 #[derive(Reflect, Clone, Debug, PartialEq)]
 #[reflect(Default)]
@@ -156,6 +202,8 @@ impl Plugin for NavWorldPlugin {
             .init_resource::<NavZoneVolumes>()
             .register_type::<NavAreaZone>()
             .register_type::<NavSurface>()
+            .register_type::<NavPaintedTriangle>()
+            .register_type::<NavTrianglePaint>()
             .register_type::<NavAreaCostEntry>()
             .register_type::<NavAreaCostTable>()
             .add_systems(
@@ -442,6 +490,10 @@ fn destructible_triangles_in(world: &World, min: Vec3, max: Vec3, out: &mut Vec<
 }
 
 /// One source of [`LevelNavSources`].
+// Without `client` the `Terrain` variant is compiled out and `Collider` is the one large variant left.
+// The sources live in one short-lived `Vec` per capture, so boxing the collider would add an allocation
+// per source for no measurable memory saving.
+#[cfg_attr(not(feature = "client"), allow(clippy::large_enum_variant))]
 #[derive(Debug, Clone)]
 enum NavSource {
     /// A terrain's heightfield, the holes cut from it, and the floating-origin offset.

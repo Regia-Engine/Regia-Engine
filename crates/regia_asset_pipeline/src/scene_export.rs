@@ -53,6 +53,7 @@ const POINT_LIGHT: &str = "regia_render::lights::PointLight";
 const SPOT_LIGHT: &str = "regia_render::lights::SpotLight";
 const DIRECTIONAL_LIGHT: &str = "regia_render::lights::DirectionalLight";
 const CAMERA: &str = "regia_render::camera::Camera";
+const EMBEDDED_ASSETS: &str = "regia_scene::entity_data::EmbeddedAssets";
 
 /// Name of the root node that turns Regia Engine's −Z forward into glTF's +Z (and back).
 pub const AXIS_NODE_NAME: &str = "Regia_to_glTF";
@@ -291,6 +292,20 @@ impl TransformRon {
 struct MeshSourceRon {
     mesh: String,
     material: String,
+}
+
+/// The asset documents an entity stores itself (`regia_scene::entity_data::EmbeddedAssets`).
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct EmbeddedAssetsRon {
+    assets: Vec<EmbeddedAssetRon>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct EmbeddedAssetRon {
+    name: String,
+    text: String,
 }
 
 #[derive(Deserialize)]
@@ -688,6 +703,8 @@ struct Exporter<'a> {
     images: BTreeMap<String, usize>,
     /// Material cache key to the material index.
     materials: BTreeMap<String, usize>,
+    /// Embedded material key (`embedded:<name>@<entity guid>`) to `(name, document text)`.
+    embedded_materials: BTreeMap<String, (String, String)>,
     sources: BTreeMap<String, Option<SourceModel>>,
     /// `(mesh path, source mesh index, material override, skinned)` to the mesh index of a source tree.
     tree_meshes: BTreeMap<(String, usize, Option<usize>, bool), usize>,
@@ -711,6 +728,7 @@ impl<'a> Exporter<'a> {
             meshes: BTreeMap::new(),
             images: BTreeMap::new(),
             materials: BTreeMap::new(),
+            embedded_materials: BTreeMap::new(),
             sources: BTreeMap::new(),
             tree_meshes: BTreeMap::new(),
             asset_index: None,
@@ -1026,6 +1044,7 @@ impl<'a> Exporter<'a> {
         if let Some(source) = e.parse::<MeshSourceRon>(MESH_SOURCE) {
             match source {
                 Ok(s) => {
+                    let s = self.with_embedded_material(e, s);
                     if !skin::attach(self, node_index, &s, &e.name) {
                         let mesh = self.mesh_for(&s.mesh, &s.material, &e.name);
                         self.scene.nodes[node_index].mesh = mesh;
@@ -1384,11 +1403,62 @@ impl<'a> Exporter<'a> {
         Some(m)
     }
 
+    /// `source` with an `embedded:<name>` material renamed to a key unique to entity `e`, its
+    /// text recorded for [`Self::ron_material`]: two entities may embed the same name with
+    /// different text. A name the entity does not hold warns and drops the override.
+    fn with_embedded_material(&mut self, e: &Ent, mut source: MeshSourceRon) -> MeshSourceRon {
+        let Some(name) = regia_scene::entity_data::embedded_name(&source.material).map(str::to_owned) else {
+            return source;
+        };
+        let text = match e.parse::<EmbeddedAssetsRon>(EMBEDDED_ASSETS) {
+            Some(Ok(assets)) => assets.assets.into_iter().find(|a| a.name == name).map(|a| a.text),
+            Some(Err(error)) => {
+                self.warnings
+                    .push(format!("embedded_assets_unreadable: `{}`: {error}", e.name));
+                None
+            }
+            None => None,
+        };
+        match text {
+            Some(text) => {
+                let key = format!("{}@{}", source.material, e.guid);
+                self.embedded_materials.insert(key.clone(), (name, text));
+                source.material = key;
+            }
+            None => {
+                self.warnings.push(format!(
+                    "material_missing: `{}` names the embedded `{name}`, which it does not hold; the mesh keeps its own materials",
+                    e.name
+                ));
+                source.material.clear();
+            }
+        }
+        source
+    }
+
     /// A `.material.ron` as a glTF material; other material kinds keep the mesh's own.
     fn ron_material(&mut self, path: &str) -> Option<usize> {
         let key = format!("ron:{path}");
         if let Some(m) = self.materials.get(&key) {
             return Some(*m);
+        }
+        if let Some((name, text)) = self.embedded_materials.get(path).cloned() {
+            if !name.to_ascii_lowercase().ends_with(".material.ron") {
+                self.warnings.push(format!(
+                    "material_kind_unsupported: embedded `{name}` is not a .material.ron; the mesh keeps its own materials"
+                ));
+                return None;
+            }
+            let ron = match MaterialAssetRon::from_ron(text.as_bytes()) {
+                Ok(ron) => ron,
+                Err(error) => {
+                    self.warnings
+                        .push(format!("material_unreadable: embedded `{name}`: {error}"));
+                    return None;
+                }
+            };
+            let stem = name.split('.').next().unwrap_or_default().to_owned();
+            return Some(self.authored_material(key, &ron, &stem));
         }
         let Some(file) = self.resolve(path) else {
             return self.cooked_material_at(path);

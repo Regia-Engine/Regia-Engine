@@ -120,15 +120,15 @@ impl StepView {
         }
     }
 
-    fn done(consent: Consent, summary: impl Into<String>) -> Self {
+    pub(super) fn done(consent: Consent, summary: impl Into<String>) -> Self {
         Self::new(StepState::Done, consent, summary)
     }
 
-    fn todo(consent: Consent, summary: impl Into<String>) -> Self {
+    pub(super) fn todo(consent: Consent, summary: impl Into<String>) -> Self {
         Self::new(StepState::Todo, consent, summary)
     }
 
-    fn skipped(consent: Consent, summary: impl Into<String>) -> Self {
+    pub(super) fn skipped(consent: Consent, summary: impl Into<String>) -> Self {
         Self::new(StepState::Skipped, consent, summary)
     }
 
@@ -152,7 +152,7 @@ impl StepView {
         self
     }
 
-    fn problem(mut self, code: &'static str, fix: impl Into<String>) -> Self {
+    pub(super) fn problem(mut self, code: &'static str, fix: impl Into<String>) -> Self {
         self.code = Some(code);
         self.fix = Some(fix.into());
         self
@@ -315,7 +315,7 @@ pub const STEPS: &[Step] = &[
         admin: false,
         applies: any_os,
         check: check_platform_tools,
-        action: manual_android,
+        action: run_platform_tools,
     },
     Step {
         id: "android_ndk",
@@ -323,7 +323,7 @@ pub const STEPS: &[Step] = &[
         admin: false,
         applies: any_os,
         check: check_android_ndk,
-        action: manual_android,
+        action: run_android_ndk,
     },
     Step {
         id: "jdk",
@@ -374,6 +374,14 @@ pub const STEPS: &[Step] = &[
         action: run_deck,
     },
     Step {
+        id: "editor_prefs",
+        consent: Consent::None,
+        admin: false,
+        applies: any_os,
+        check: check_editor_prefs,
+        action: run_editor_prefs,
+    },
+    Step {
         id: "project",
         consent: Consent::None,
         admin: false,
@@ -388,6 +396,14 @@ pub const STEPS: &[Step] = &[
         applies: any_os,
         check: check_warm_build,
         action: run_warm_build,
+    },
+    Step {
+        id: "connect",
+        consent: Consent::WriteOutside,
+        admin: false,
+        applies: any_os,
+        check: super::connect::check_step,
+        action: super::connect::run_step,
     },
     Step {
         id: "verify",
@@ -415,6 +431,7 @@ pub fn depends_on(id: &str) -> &'static [&'static str] {
         ],
         "project" => &["engine_archive"],
         "warm_build" => &["rust_toolchain", "project"],
+        "connect" => &["project"],
         "verify" => &["warm_build"],
         "cargo_ndk" | "android_targets" | "windows_cross" | "deck" => &["rust_toolchain"],
         _ => &[],
@@ -1194,11 +1211,24 @@ pub fn parse_release_index(text: &str) -> Vec<ReleaseFile> {
         .filter(|l| !l.is_empty())
         .filter_map(|l| {
             let mut f = l.split_whitespace();
+            let size = f.next()?.parse().ok()?;
+            let sha256 = f.next()?.to_ascii_lowercase();
+            let blake3 = f.next()?.to_ascii_lowercase();
+            let name = f.next()?.to_string();
+            // Reject any path separator or parent traversal before joining onto search folders.
+            let mut comps = Path::new(&name).components();
+            let single_normal = matches!(comps.next(), Some(std::path::Component::Normal(_)))
+                && comps.next().is_none()
+                && !name.contains('/')
+                && !name.contains('\\');
+            if !single_normal {
+                return None;
+            }
             Some(ReleaseFile {
-                size: f.next()?.parse().ok()?,
-                sha256: f.next()?.to_ascii_lowercase(),
-                blake3: f.next()?.to_ascii_lowercase(),
-                name: f.next()?.to_string(),
+                size,
+                sha256,
+                blake3,
+                name,
             })
         })
         .collect()
@@ -1219,6 +1249,30 @@ fn check_engine_archive(ctx: &Ctx) -> StepView {
     if regia_cli::new_project::is_engine_dir(dir)
         && dir.join("bin").join(exe(ctx.host.os(), "regia")).is_file()
     {
+        let found = std::fs::read_to_string(dir.join("bin").join("VERSION"))
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        if let Some(found) = found
+            && found != regia_core::engine_version::CURRENT.to_string()
+        {
+            return StepView::todo(
+                c,
+                format!(
+                    "Replace mismatched tools ({found} != {}) in {}",
+                    regia_core::engine_version::CURRENT,
+                    dir.display()
+                ),
+            )
+            .problem(
+                "engine_version_mismatch",
+                format!(
+                    "bin/VERSION in {} is {found}, expected {}",
+                    dir.display(),
+                    regia_core::engine_version::CURRENT
+                ),
+            );
+        }
         return StepView::done(c, format!("Engine and tools in {}", dir.display()));
     }
     let version = regia_core::engine_version::CURRENT.to_string();
@@ -1247,16 +1301,18 @@ fn check_engine_archive(ctx: &Ctx) -> StepView {
     view
 }
 
-/// Checks the release archives the bootstrap already downloaded (beside the engine folder, in
-/// it, or beside `regia`) against the release hash list's BLAKE3 and size; a file that does not
-/// match is deleted (`download_hash_mismatch`). Downloading and unpacking them is not done by this
-/// version (`archive_no_tools_for_host`).
-fn run_engine_archive(ctx: &Ctx, _installed: &mut Vec<Installed>) -> Result<String, SetupError> {
+/// Environment variable naming a base URL for downloading release archives (`engine_archive`).
+pub const RELEASE_BASE_URL_ENV: &str = "REGIA_RELEASE_BASE_URL";
+
+/// Checks, downloads (when `REGIA_RELEASE_BASE_URL` is configured), verifies by BLAKE3+size, and
+/// unpacks the release engine source archive and host tools archive into `engine_dir` (ADR-13679).
+fn run_engine_archive(ctx: &Ctx, installed: &mut Vec<Installed>) -> Result<String, SetupError> {
     let engine = &ctx.answers.engine_dir;
     let mut dirs: Vec<PathBuf> = vec![engine.clone()];
     dirs.extend(engine.parent().map(Path::to_path_buf));
     dirs.extend(ctx.host.regia_exe().parent().map(Path::to_path_buf));
-    let mut verified = Vec::new();
+
+    // Verify any already-downloaded archives against the release index first; delete bad ones.
     for file in ctx.answers.release_index.iter().flatten() {
         let Some(path) = dirs.iter().map(|d| d.join(&file.name)).find(|p| p.is_file()) else {
             continue;
@@ -1276,20 +1332,110 @@ fn run_engine_archive(ctx: &Ctx, _installed: &mut Vec<Installed>) -> Result<Stri
                 "download the archive again from the release host",
             ));
         }
-        verified.push(file.name.clone());
     }
-    Err(SetupError::new(
-        "archive_no_tools_for_host",
-        if verified.is_empty() {
-            "this version of regia setup does not download release archives yet".to_string()
-        } else {
+
+    let version = regia_core::engine_version::CURRENT.to_string();
+    let triple = host_triple(ctx.host.os(), ctx.host.arch());
+    let tools_name = tools_archive_name(&version, &triple, ctx.host.os());
+    let source_name = format!("regia-engine-{version}.tar.gz");
+    let index = ctx.answers.release_index.as_deref().unwrap_or(&[]);
+    let Some(source_entry) = index.iter().find(|f| f.name == source_name) else {
+        return Err(SetupError::new(
+            "archive_no_tools_for_host",
+            format!("{source_name} is not listed in regia-release-hashes.txt"),
+            "set install_from=source or provide regia-release-hashes.txt from the release",
+        ));
+    };
+    let Some(tools_entry) = index.iter().find(|f| f.name == tools_name) else {
+        return Err(SetupError::new(
+            "archive_no_tools_for_host",
+            format!("no {tools_name} is listed in regia-release-hashes.txt for this host"),
+            "set install_from=source",
+        ));
+    };
+
+    // Refuse unpacking into a non-empty folder containing unrelated files.
+    if engine.is_dir() && !regia_cli::new_project::is_engine_dir(engine) {
+        let allowed = [RELEASE_INDEX, source_name.as_str(), tools_name.as_str()];
+        let unexpected = std::fs::read_dir(engine)
+            .ok()
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+            .any(|entry| {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                !allowed.iter().any(|ok| *ok == name)
+            });
+        if unexpected {
+            return Err(SetupError::new(
+                "engine_dir_not_empty",
+                format!("{} already holds other files", engine.display()),
+                "choose an empty or new folder with `regia setup answers set engine_dir=...`",
+            ));
+        }
+    }
+
+    let base_url = ctx.host.env(RELEASE_BASE_URL_ENV);
+    let resolve_archive = |entry: &ReleaseFile| -> Result<PathBuf, SetupError> {
+        if let Some(existing) = dirs.iter().map(|d| d.join(&entry.name)).find(|p| p.is_file()) {
+            return Ok(existing);
+        }
+        let Some(base) = base_url.as_deref() else {
+            return Err(SetupError::new(
+                "archive_no_tools_for_host",
+                format!(
+                    "{} is not downloaded and {RELEASE_BASE_URL_ENV} is not set",
+                    entry.name
+                ),
+                "download the release archives beside regia-release-hashes.txt, set REGIA_RELEASE_BASE_URL, or answer install_from=source",
+            ));
+        };
+        let url = format!("{}/{}", base.trim_end_matches('/'), entry.name);
+        let dest = engine.join(&entry.name);
+        let expect = super::download::Expect::Blake3 {
+            hash: entry.blake3.clone(),
+            size: entry.size,
+        };
+        super::download::fetch_checked(ctx.host, &url, &dest, &expect)?;
+        Ok(dest)
+    };
+
+    let source_path = resolve_archive(source_entry)?;
+    let tools_path = resolve_archive(tools_entry)?;
+
+    super::archive::unpack_archive(&source_path, engine, true, None)?;
+    let bin_dir = engine.join("bin");
+    super::archive::unpack_archive(&tools_path, &bin_dir, true, Some("bin"))?;
+
+    // Check optional tools VERSION marker against the source/current version.
+    if let Ok(tools_ver) = std::fs::read_to_string(bin_dir.join("VERSION")) {
+        let tools_ver = tools_ver.trim();
+        if !tools_ver.is_empty() && tools_ver != version {
+            return Err(SetupError::new(
+                "engine_version_mismatch",
+                format!("tools archive version `{tools_ver}` does not match engine version `{version}`"),
+                "download both archives from the same release",
+            ));
+        }
+    }
+    if !regia_cli::new_project::is_engine_dir(engine) || !bin_dir.join(exe(ctx.host.os(), "regia")).is_file()
+    {
+        return Err(SetupError::new(
+            "setup_step_failed",
             format!(
-                "verified {}; this version of regia setup does not unpack release archives yet",
-                verified.join(", ")
-            )
-        },
-        "download and unpack the archives as book/start/install.md § 0 shows, or answer install_from=source",
-    ))
+                "unpacked archives in {} did not produce a complete engine checkout and bin/regia",
+                engine.display()
+            ),
+            "check the release archives against regia-release-hashes.txt",
+        ));
+    }
+    installed.push(Installed {
+        kind: "engine_dir",
+        path: Some(engine.clone()),
+        value: Some(version),
+    });
+    Ok(format!("unpacked engine and tools into {}", engine.display()))
 }
 
 /// The folder the tools are run from: `<engine>/bin` (release) or the cargo target's `release/`.
@@ -1452,6 +1598,28 @@ fn windows_path_command(dirs: &[PathBuf]) -> String {
     )
 }
 
+fn windows_path_contains(path_list: &str, dir: &Path) -> bool {
+    let want = dir
+        .display()
+        .to_string()
+        .trim_end_matches(['\\', '/'])
+        .to_ascii_lowercase();
+    path_list
+        .split(';')
+        .any(|entry| entry.trim().trim_end_matches(['\\', '/']).to_ascii_lowercase() == want)
+}
+
+fn windows_user_path(host: &dyn Host) -> Option<String> {
+    host.probe(
+        "powershell",
+        &[
+            "-NoProfile",
+            "-Command",
+            "[Environment]::GetEnvironmentVariable('Path', 'User')",
+        ],
+    )
+}
+
 fn check_path(ctx: &Ctx) -> StepView {
     let c = Consent::WriteOutside;
     let dirs = path_dirs(ctx);
@@ -1459,12 +1627,16 @@ fn check_path(ctx: &Ctx) -> StepView {
         return StepView::done(c, format!("{} is on PATH", dirs[0].display()));
     }
     if ctx.host.os() == "windows" {
-        return StepView::todo(c, format!("Add {} to your user Path", dirs[0].display()))
-            .command(windows_path_command(&dirs), "so a new terminal finds regia")
-            .problem(
-                "path_profile_unknown",
-                "run the user_command in PowerShell, then open a new terminal",
+        if let Some(user_path) = windows_user_path(ctx.host)
+            && dirs.iter().all(|d| windows_path_contains(&user_path, d))
+        {
+            return StepView::done(
+                c,
+                format!("{} is in your user Path (open a new terminal)", dirs[0].display()),
             );
+        }
+        return StepView::todo(c, format!("Add {} to your user Path", dirs[0].display()))
+            .command(windows_path_command(&dirs), "so a new terminal finds regia");
     }
     match profile_line(ctx.host, &dirs) {
         Some((file, line)) => {
@@ -1498,10 +1670,38 @@ fn run_path(ctx: &Ctx, installed: &mut Vec<Installed>) -> Result<String, SetupEr
     let unknown =
         |fix: String| SetupError::new("path_profile_unknown", "no shell profile this step knows", fix);
     if ctx.host.os() == "windows" {
-        return Err(unknown(format!(
-            "run this in PowerShell: {}",
-            windows_path_command(&dirs)
-        )));
+        let existing = windows_user_path(ctx.host).unwrap_or_default();
+        let missing: Vec<String> = dirs
+            .iter()
+            .filter(|d| !windows_path_contains(&existing, d))
+            .map(|d| d.display().to_string())
+            .collect();
+        if !missing.is_empty() {
+            let added = missing.join(";");
+            let updated = if existing.trim().is_empty() {
+                added.clone()
+            } else {
+                format!("{added};{}", existing.trim().trim_start_matches(';'))
+            };
+            let args: Vec<String> = vec![
+                "-NoProfile".into(),
+                "-Command".into(),
+                "[Environment]::SetEnvironmentVariable('Path', $env:REGIA_SETUP_NEW_PATH, 'User')".into(),
+            ];
+            ok_stdout(
+                ctx.host,
+                CommandSpec::action("powershell", &args).with_env("REGIA_SETUP_NEW_PATH", &updated),
+            )?;
+            installed.push(Installed {
+                kind: "windows_user_path",
+                path: None,
+                value: Some(added),
+            });
+        }
+        return Ok(format!(
+            "added {} to your Windows user Path (open a new terminal)",
+            dirs[0].display()
+        ));
     }
     let Some((file, line)) = profile_line(ctx.host, &dirs) else {
         return Err(unknown(format!(
@@ -1692,10 +1892,81 @@ fn check_gradle(ctx: &Ctx) -> StepView {
     )
 }
 
+/// Pinned Android NDK package installed by `sdkmanager` (r27+, matches book/start/install.md § 5).
+pub const ANDROID_NDK_PACKAGE: &str = "ndk;27.0.12077973";
+
+fn find_sdkmanager(ctx: &Ctx) -> Option<String> {
+    let bin_name = if ctx.host.os() == "windows" {
+        "sdkmanager.bat"
+    } else {
+        "sdkmanager"
+    };
+    if let Some(sdk) = sdk_dir(ctx) {
+        let latest = sdk
+            .join("cmdline-tools")
+            .join("latest")
+            .join("bin")
+            .join(bin_name);
+        if latest.is_file() {
+            return Some(latest.display().to_string());
+        }
+        if let Ok(entries) = std::fs::read_dir(sdk.join("cmdline-tools")) {
+            for entry in entries.filter_map(Result::ok) {
+                let cand = entry.path().join("bin").join(bin_name);
+                if cand.is_file() {
+                    return Some(cand.display().to_string());
+                }
+            }
+        }
+        let legacy = sdk.join("tools").join("bin").join(bin_name);
+        if legacy.is_file() {
+            return Some(legacy.display().to_string());
+        }
+    }
+    ctx.host
+        .probe("sdkmanager", &["--version"])
+        .map(|_| "sdkmanager".to_string())
+}
+
+fn install_sdkmanager_package(
+    ctx: &Ctx,
+    package: &str,
+    installed: &mut Vec<Installed>,
+) -> Result<String, SetupError> {
+    let Some(sdkmanager) = find_sdkmanager(ctx) else {
+        return Err(SetupError::new(
+            "setup_step_manual",
+            format!("sdkmanager is not installed; cannot install `{package}` automatically"),
+            "install the Android SDK command-line tools as book/start/install.md § 5 shows and set ANDROID_HOME, then re-run this step",
+        ));
+    };
+    let mut args = Vec::new();
+    let sdk = sdk_dir(ctx);
+    if let Some(dir) = &sdk {
+        args.push(format!("--sdk_root={}", dir.display()));
+    }
+    args.push(package.to_string());
+    ok_stdout(ctx.host, CommandSpec::action(&sdkmanager, &args))?;
+    installed.push(Installed {
+        kind: "android_package",
+        path: sdk,
+        value: Some(package.to_string()),
+    });
+    Ok(format!("installed Android package {package} via sdkmanager"))
+}
+
+fn run_platform_tools(ctx: &Ctx, installed: &mut Vec<Installed>) -> Result<String, SetupError> {
+    install_sdkmanager_package(ctx, "platform-tools", installed)
+}
+
+fn run_android_ndk(ctx: &Ctx, installed: &mut Vec<Installed>) -> Result<String, SetupError> {
+    install_sdkmanager_package(ctx, ANDROID_NDK_PACKAGE, installed)
+}
+
 fn manual_android(_ctx: &Ctx, _installed: &mut Vec<Installed>) -> Result<String, SetupError> {
     Err(SetupError::new(
         "setup_step_manual",
-        "this version of regia setup does not install the Android SDK, NDK, JDK or Gradle itself",
+        "this version of regia setup does not install the Android SDK command-line tools, JDK or Gradle itself",
         "install them as book/start/install.md § 5 shows (user-level folders, no administrator rights), then run regia doctor --platform android",
     ))
 }
@@ -1880,7 +2151,127 @@ fn run_deck(ctx: &Ctx, installed: &mut Vec<Installed>) -> Result<String, SetupEr
 }
 
 // ---------------------------------------------------------------------------------------------
-// Project, warm build, verify
+// Editor preferences, project, warm build, verify
+
+/// Whether `value` is a valid desktop `render.quality_tier` preference (spec 125 § 6.3).
+fn is_valid_editor_quality_tier(value: &str) -> bool {
+    value.eq_ignore_ascii_case("auto")
+        || regia_render::quality::QualityTier::from_name(value)
+            .is_some_and(regia_render::quality::QualityTier::is_desktop)
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+enum PrefRonValue {
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    Text(String),
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct PrefRonFile {
+    #[serde(default = "default_prefs_version")]
+    format_version: u32,
+    #[serde(default)]
+    values: std::collections::BTreeMap<String, PrefRonValue>,
+}
+
+fn default_prefs_version() -> u32 {
+    1
+}
+
+fn recommended_tier_label(ctx: &Ctx) -> String {
+    let adapters = ctx.host.adapters();
+    let best = adapters
+        .adapters
+        .iter()
+        .find(|a| a.class != DeviceClass::Cpu)
+        .or_else(|| adapters.adapters.first());
+    let Some(adapter) = best else {
+        return "no GPU adapter".into();
+    };
+    let det = regia_render::quality::detect(adapter, &regia_render::quality::GpuTierTable::builtin());
+    format!("{} on this GPU", det.tier.name())
+}
+
+fn check_editor_prefs(ctx: &Ctx) -> StepView {
+    let c = Consent::None;
+    let rec = recommended_tier_label(ctx);
+    let path = ctx.host.config_dir().join("editor_prefs.ron");
+    let text = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return StepView::done(c, format!("Editor quality: auto ({rec})"));
+        }
+        Err(err) => {
+            return StepView::todo(c, format!("Repair unreadable {} ({err})", path.display()));
+        }
+    };
+    let parsed: PrefRonFile = match ron::from_str(&text) {
+        Ok(f) => f,
+        Err(_) => {
+            return StepView::todo(
+                c,
+                format!(
+                    "Repair unparsable {} so render.quality_tier is auto",
+                    path.display()
+                ),
+            );
+        }
+    };
+    match parsed.values.get("render.quality_tier") {
+        None => StepView::done(c, format!("Editor quality: auto ({rec})")),
+        Some(PrefRonValue::Text(v)) if is_valid_editor_quality_tier(v) => {
+            StepView::done(c, format!("Editor quality: {v} ({rec})"))
+        }
+        Some(_) => StepView::todo(
+            c,
+            format!(
+                "Reset invalid render.quality_tier in {} to auto ({rec})",
+                path.display()
+            ),
+        ),
+    }
+}
+
+fn run_editor_prefs(ctx: &Ctx, _installed: &mut Vec<Installed>) -> Result<String, SetupError> {
+    let path = ctx.host.config_dir().join("editor_prefs.ron");
+    let mut doc = match std::fs::read_to_string(&path) {
+        Ok(text) => ron::from_str::<PrefRonFile>(&text).map_err(|err| {
+            SetupError::new(
+                "setup_step_failed",
+                format!("cannot parse {}: {err}", path.display()),
+                "fix the syntax error in editor_prefs.ron or move it aside before rerunning setup",
+            )
+        })?,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(format!("Editor quality: auto ({})", recommended_tier_label(ctx)));
+        }
+        Err(err) => {
+            return Err(SetupError::new(
+                "setup_step_failed",
+                format!("cannot read {}: {err}", path.display()),
+                "check the editor config folder's permissions",
+            ));
+        }
+    };
+    doc.values.remove("render.quality_tier");
+    let serialized = ron::ser::to_string_pretty(&doc, regia_core::ron_fmt::ron_pretty()).map_err(|err| {
+        SetupError::new(
+            "setup_step_failed",
+            format!("cannot serialize {}: {err}", path.display()),
+            "check editor_prefs.ron",
+        )
+    })?;
+    super::state::write_atomic(&path, format!("{serialized}\n").as_bytes()).map_err(|err| {
+        SetupError::new(
+            "setup_step_failed",
+            format!("cannot write {}: {err}", path.display()),
+            "check the editor config folder's permissions",
+        )
+    })?;
+    Ok(format!("Editor quality: auto ({})", recommended_tier_label(ctx)))
+}
 
 /// The project folder the answers name.
 pub fn project_dir(answers: &Answers) -> PathBuf {

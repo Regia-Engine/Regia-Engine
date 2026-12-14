@@ -329,3 +329,151 @@ fn list_count_reorder_duplicate_and_clear_from_the_keyboard() {
     assert!(gadget_of(world, e).steps.is_empty());
     assert_eq!(world.resource::<UndoStack>().undo_depth(), depth + 3);
 }
+
+#[test]
+fn fill_down_range_is_reachable_and_applied_from_the_keyboard() {
+    let mut app = app();
+    let entity = gadget(
+        app.world_mut(),
+        Gadget {
+            power: 7.0,
+            shadows: true,
+            softness: 2.0,
+            ..Default::default()
+        },
+    );
+    let ctx = egui::Context::default();
+    let world = app.world_mut();
+    select(world, entity);
+    open_gadget(&ctx, world);
+    press_on(&ctx, world, "Fill down numeric fields", egui::Key::Enter);
+    press_on(&ctx, world, "Apply fill down", egui::Key::Enter);
+    assert_eq!(gadget_of(world, entity).softness, 7.0);
+    assert_eq!(world.resource::<UndoStack>().undo_depth(), 1);
+    assert!(crate::command::undo_world(world));
+    assert_eq!(gadget_of(world, entity).softness, 2.0);
+}
+
+#[test]
+fn shift_drag_down_numeric_labels_fills_the_range_as_one_undo() {
+    let mut app = app();
+    let entity = gadget(
+        app.world_mut(),
+        Gadget {
+            power: 7.0,
+            shadows: true,
+            softness: 2.0,
+            bias: 3.0,
+            ..Default::default()
+        },
+    );
+    let ctx = egui::Context::default();
+    let world = app.world_mut();
+    select(world, entity);
+    open_gadget(&ctx, world);
+    let tree = frame(&ctx, world, Vec::new());
+    let position = |name| {
+        tree.nodes
+            .iter()
+            .find_map(|(_, node)| {
+                if node.label() != Some(name) {
+                    return None;
+                }
+                let b = node.bounds()?;
+                Some(egui::pos2(
+                    ((b.x0 + b.x1) * 0.5) as f32,
+                    ((b.y0 + b.y1) * 0.5) as f32,
+                ))
+            })
+            .unwrap_or_else(|| panic!("no {name} in {:?}", texts(&tree)))
+    };
+    let source = position("power");
+    let target = position("bias");
+    let button = |pos, pressed, modifiers| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers,
+    };
+    let mut drag_frame = |mut events: Vec<egui::Event>, modifiers| {
+        events.insert(0, egui::Event::ModifiersChanged(modifiers));
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(900.0, 2400.0),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ui| inspector_panel(ui, world),
+        );
+        output.textures_delta.clear();
+    };
+    drag_frame(
+        vec![
+            egui::Event::PointerMoved(source),
+            button(source, true, egui::Modifiers::SHIFT),
+        ],
+        egui::Modifiers::SHIFT,
+    );
+    drag_frame(
+        vec![egui::Event::PointerMoved(source + egui::vec2(0.0, 8.0))],
+        egui::Modifiers::SHIFT,
+    );
+    drag_frame(vec![egui::Event::PointerMoved(target)], egui::Modifiers::NONE);
+    drag_frame(
+        vec![button(target, false, egui::Modifiers::NONE)],
+        egui::Modifiers::NONE,
+    );
+    let value = gadget_of(world, entity);
+    assert_eq!((value.power, value.softness, value.bias), (7.0, 7.0, 7.0));
+    assert_eq!(world.resource::<UndoStack>().undo_depth(), 1);
+    assert!(crate::command::undo_world(world));
+    let value = gadget_of(world, entity);
+    assert_eq!((value.power, value.softness, value.bias), (7.0, 2.0, 3.0));
+}
+
+/// A field's documentation is the AccessKit description a reader speaks, and a field with no
+/// documentation does not borrow one. Reading it does not edit the document.
+#[test]
+fn a11_inspector_field_documentation_is_the_accessible_description() {
+    let mut app = app();
+    let entity = gadget(app.world_mut(), Gadget::default());
+    let ctx = egui::Context::default();
+    let world = app.world_mut();
+    select(world, entity);
+    open_gadget(&ctx, world);
+    let depth = world.resource::<UndoStack>().undo_depth();
+    let tree = frame(&ctx, world, Vec::new());
+    let described = |label: &str| -> Option<String> {
+        tree.nodes.iter().find_map(|(_, node)| {
+            (node.label() == Some(label)).then(|| node.description().unwrap_or("").to_owned())
+        })
+    };
+    let power = described("power").unwrap_or_default();
+    assert!(
+        power.contains("How strong the gadget is."),
+        "power's accessible description is its documentation, got {power:?}"
+    );
+    let shadows = described("shadows").unwrap_or_default();
+    assert!(
+        shadows.is_empty(),
+        "a field with no documentation has no description, got {shadows:?}"
+    );
+    let says = tree.nodes.iter().find_map(|(_, node)| {
+        (node.label() == Some("power")).then(|| crate::a11y_reader::announce(node, |_| None))
+    });
+    assert!(
+        says.as_deref()
+            .unwrap_or("")
+            .contains("How strong the gadget is."),
+        "a reader speaks the documentation: {says:?}"
+    );
+    assert_eq!(
+        world.resource::<UndoStack>().undo_depth(),
+        depth,
+        "an accessible description is not a document edit"
+    );
+    assert_eq!(gadget_of(world, entity).power, 1.0);
+}

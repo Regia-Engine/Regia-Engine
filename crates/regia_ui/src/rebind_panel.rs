@@ -67,6 +67,18 @@ pub struct RebindPanelOptions {
 #[derive(Component, Debug, Clone, Copy)]
 struct RebindBuilt;
 
+#[derive(Component, Clone)]
+struct ConflictButton {
+    context: String,
+    choice: regia_input::ConflictChoice,
+}
+#[derive(Component, Clone)]
+struct GroupButton {
+    context: String,
+    actions: Vec<String>,
+    shift: Option<bool>,
+}
+
 /// Read position in the UI event stream, so clicks written between frames are seen once.
 #[derive(Resource, Default)]
 struct RebindEvents(MessageCursor<UiEvent>);
@@ -151,6 +163,9 @@ pub struct RebindProfileStatus;
 /// The last profile result shown by [`RebindProfileStatus`].
 #[derive(Resource, Default)]
 struct RebindPanelMessage(String);
+
+#[derive(Component)]
+struct RebindOperationStatus;
 
 /// Why the last tuning change of one action was not written to disk, for its status line.
 #[derive(Resource, Default)]
@@ -240,11 +255,17 @@ fn context_description(action: &str, slot: RebindSlot) -> String {
 }
 
 /// The rows a panel shows: its `actions`, or every bound non-helper action of the context.
-fn panel_actions(config: &InputConfig, panel: &RebindPanel) -> Vec<(String, ActionKind)> {
+fn panel_actions(world: &World, config: &InputConfig, panel: &RebindPanel) -> Vec<(String, ActionKind)> {
     let Some(ctx) = config.contexts.get(&panel.context) else {
         return Vec::new();
     };
-    let bound = |action: &str| ctx.bindings.iter().any(|b| b.action == action);
+    let bound = |action: &str| {
+        ctx.bindings.iter().any(|b| b.action == action)
+            || world
+                .get_resource::<regia_input::InputDefaults>()
+                .and_then(|d| d.0.contexts.get(&panel.context))
+                .is_some_and(|c| c.bindings.iter().any(|b| b.action == action))
+    };
     let wanted: Vec<&String> = if panel.actions.is_empty() {
         config.actions.keys().collect()
     } else {
@@ -390,6 +411,71 @@ fn build_panel(
     config: &InputConfig,
 ) {
     let context = panel.context.clone();
+    let rows = panel_actions(world, config, panel);
+    let group: Vec<String> = rows.iter().map(|(action, _)| action.clone()).collect();
+    let controls = ["group_controls", "conflict_controls"].map(|name| {
+        let row = world
+            .spawn((
+                UiNode,
+                NodeName(format!("rebind.{context}.{name}")),
+                FocusGroup::new(),
+                NodeStyle::new(Style {
+                    direction: FlexDirection::Row,
+                    align_items: Align::Center,
+                    gap: [Dimension::Points(8.0), Dimension::Points(8.0)],
+                    min_size: [Dimension::Auto, Dimension::Points(touch_min(world))],
+                    ..Default::default()
+                }),
+            ))
+            .id();
+        world.entity_mut(panel_entity).add_child(row);
+        row
+    });
+    for (name, label, shift) in [
+        ("reset_group", "Reset group", None),
+        ("shift_right", "Shift right", Some(true)),
+        ("shift_left", "Shift left", Some(false)),
+    ] {
+        spawn_button(
+            world,
+            controls[0],
+            &format!("rebind.{context}.{name}"),
+            label,
+            (
+                GroupButton {
+                    context: context.clone(),
+                    actions: group.clone(),
+                    shift,
+                },
+                Accessible::default().with_description(match shift {
+                    Some(true) => format!("{context}: shift physical key columns, WASD to ESDF"),
+                    Some(false) => format!("{context}: shift physical key columns left"),
+                    None => format!("{context}: restore displayed actions to project defaults"),
+                }),
+            ),
+        );
+    }
+    for (name, label, choice) in [
+        ("swap", "Swap", regia_input::ConflictChoice::Swap),
+        ("replace", "Replace", regia_input::ConflictChoice::Replace),
+        ("cancel", "Cancel", regia_input::ConflictChoice::Cancel),
+    ] {
+        spawn_button(
+            world,
+            controls[1],
+            &format!("rebind.{context}.{name}"),
+            label,
+            (
+                ConflictButton {
+                    context: context.clone(),
+                    choice,
+                },
+                Accessible::default()
+                    .with_description(format!("{context}: resolve the captured binding proposal")),
+            ),
+        );
+    }
+
     world
         .entity_mut(panel_entity)
         .insert((RebindBuilt, NodeStyle::new(crate::widgets::panel_style())));
@@ -415,7 +501,7 @@ fn build_panel(
             world.entity_mut(header).add_child(text);
         }
     }
-    for (action, kind) in panel_actions(config, panel) {
+    for (action, kind) in rows {
         let base = format!("rebind.{context}.{action}");
         let row = world
             .spawn((
@@ -590,14 +676,25 @@ fn build_panel(
             );
         }
     }
-    if !options.profiles.is_empty() {
+    {
         let status = world
             .spawn((
                 lit_text(""),
-                NodeName(format!("rebind.{context}.profile_status")),
-                RebindProfileStatus,
+                NodeName(format!(
+                    "rebind.{context}.{}",
+                    if options.profiles.is_empty() {
+                        "operation_status"
+                    } else {
+                        "profile_status"
+                    }
+                )),
             ))
             .id();
+        if options.profiles.is_empty() {
+            world.entity_mut(status).insert(RebindOperationStatus);
+        } else {
+            world.entity_mut(status).insert(RebindProfileStatus);
+        }
         world.entity_mut(panel_entity).add_child(status);
     }
     world.resource_mut::<LayoutDirty>().mark();
@@ -681,6 +778,16 @@ fn button_label(world: &World, button: &RebindButton) -> String {
 
 /// The status line of one row.
 fn status_label(world: &World, status: &RebindStatus) -> String {
+    if let Some(plan) = world.get_resource::<InputRebinder>().and_then(|r| r.planned())
+        && plan.context() == status.context
+    {
+        if plan.action() == status.action {
+            return format!("Also used by: {}", plan.conflicts().join(", "));
+        }
+        if plan.conflicts().contains(&status.action) {
+            return format!("Also used by: {}", plan.action());
+        }
+    }
     if let Some(RebindTuningError(Some((context, action, err)))) = world.get_resource::<RebindTuningError>()
         && *context == status.context
         && *action == status.action
@@ -701,6 +808,14 @@ fn status_label(world: &World, status: &RebindStatus) -> String {
         .get_resource::<InputConfig>()
         .map(|config| binding_conflicts(config, &status.context, &status.action))
         .unwrap_or_default();
+    let conflicts: Vec<_> = conflicts
+        .into_iter()
+        .filter(|a| {
+            !world
+                .get_resource::<regia_input::BindPolicy>()
+                .is_some_and(|p| p.allows(&status.context, &status.action, a))
+        })
+        .collect();
     if conflicts.is_empty() {
         String::new()
     } else {
@@ -769,13 +884,62 @@ fn react_value(world: &mut World, target: Entity, value: &UiValue) {
     world.insert_resource(RebindTuningError(not_saved));
 }
 
+fn plan_message(error: &regia_input::BindPlanError) -> &'static str {
+    match error.0 {
+        "rebind_shift_edge" => {
+            "A selected key is at the edge of its row. Shift the other way or choose a smaller group."
+        }
+        "rebind_shift_clash" => {
+            "A shifted key would land on a key another action keeps. Add that action or shift fewer."
+        }
+        "rebind_swap_ambiguous" => "These bindings cannot be swapped. Choose Replace or Cancel.",
+        "rebind_stale_plan" => "The bindings changed after capture. Cancel and capture the input again.",
+        "rebind_no_default" => "This group includes an action with no project default to restore.",
+        "input_not_installed" => "Input settings are unavailable.",
+        "rebind_unknown_context" | "rebind_unknown_action" => {
+            "This input context or action is no longer available."
+        }
+        _ => error.0,
+    }
+}
+
 /// Reacts to a click on one of the panel's buttons.
 fn react(world: &mut World, event: &UiEvent) {
     if !matches!(event.kind, UiEventKind::Click) {
         return;
     }
     let target = event.target;
-    if let Some(button) = world.get::<RebindButton>(target).cloned() {
+    if let Some(button) = world.get::<ConflictButton>(target).cloned() {
+        if world
+            .get_resource::<InputRebinder>()
+            .and_then(|r| r.planned())
+            .is_some_and(|p| p.context() == button.context)
+        {
+            let message = match regia_input::resolve_planned_bind(world, button.choice) {
+                Err(error) => plan_message(&error).to_owned(),
+                Ok(()) => world
+                    .get_resource::<InputRebinder>()
+                    .and_then(|r| r.persist_error.as_ref())
+                    .map(|e| format!("Not saved: {e}"))
+                    .unwrap_or_default(),
+            };
+            world.insert_resource(RebindPanelMessage(message));
+        }
+    } else if let Some(button) = world.get::<GroupButton>(target).cloned() {
+        let result = match button.shift {
+            Some(right) => regia_input::shift_home_row_world(world, &button.context, &button.actions, right),
+            None => regia_input::reset_group(world, &button.context, &button.actions).map(|_| ()),
+        };
+        let message = match result {
+            Err(error) => plan_message(&error).to_owned(),
+            Ok(()) => world
+                .get_resource::<InputRebinder>()
+                .and_then(|r| r.persist_error.as_ref())
+                .map(|e| format!("Not saved: {e}"))
+                .unwrap_or_default(),
+        };
+        world.insert_resource(RebindPanelMessage(message));
+    } else if let Some(button) = world.get::<RebindButton>(target).cloned() {
         let capturing = world.get_resource::<InputRebinder>().is_some_and(|r| {
             r.pending() == Some((button.context.as_str(), button.action.as_str()))
                 && r.mode() == button.mode
@@ -788,7 +952,9 @@ fn react(world: &mut World, event: &UiEvent) {
         } else {
             match start_rebind_slot(world, &button.context, &button.action, button.mode, button.slot) {
                 Ok(()) => {
+                    world.insert_resource(RebindPanelMessage(String::new()));
                     if let Some(mut rebinder) = world.get_resource_mut::<InputRebinder>() {
+                        rebinder.confirm_conflicts(true);
                         rebinder.set_cancel_inputs(panel_cancel_inputs());
                     }
                 }
@@ -926,11 +1092,47 @@ fn refresh_controls(world: &mut World) -> bool {
         .get_resource::<RebindPanelMessage>()
         .map(|m| m.0.clone())
         .unwrap_or_default();
-    let statuses: Vec<Entity> =
-        with_query::<Entity, With<RebindProfileStatus>, _>(world, |world, q| q.iter(world).collect());
+    let message = if let Some(plan) = world.get_resource::<InputRebinder>().and_then(|r| r.planned()) {
+        let source = plan
+            .bindings()
+            .first()
+            .map(|b| regia_input::source_label(&b.input))
+            .unwrap_or_default();
+        let choices = if plan.can_swap() {
+            "Swap, Replace or Cancel"
+        } else {
+            "Replace or Cancel"
+        };
+        format!("{}: {source}. Choose {choices}. {message}", plan.action())
+    } else {
+        message
+    };
+    let statuses: Vec<Entity> = with_query::<
+        Entity,
+        Or<(With<RebindProfileStatus>, With<RebindOperationStatus>)>,
+        _,
+    >(world, |world, q| q.iter(world).collect());
     let mut changed = false;
     for entity in statuses {
         changed |= set_label(world, entity, &message);
+    }
+    let choices: Vec<(Entity, ConflictButton)> =
+        with_query::<(Entity, &ConflictButton), (), _>(world, |world, q| {
+            q.iter(world).map(|(e, b)| (e, b.clone())).collect()
+        });
+    for (entity, button) in choices {
+        let enabled = world
+            .get_resource::<InputRebinder>()
+            .and_then(|r| r.planned())
+            .is_some_and(|p| {
+                p.context() == button.context
+                    && (button.choice != regia_input::ConflictChoice::Swap || p.can_swap())
+            });
+        if enabled {
+            world.entity_mut(entity).remove::<crate::node::Disabled>();
+        } else if world.get::<crate::node::Disabled>(entity).is_none() {
+            world.entity_mut(entity).insert(crate::node::Disabled);
+        }
     }
     changed
 }

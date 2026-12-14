@@ -1209,3 +1209,54 @@ fn closed_notifications_keep_their_transaction_until_the_queue_is_drained() {
     drop(server);
     let _ = std::fs::remove_dir_all(project);
 }
+
+#[test]
+fn out_01_asset_drop_dispatch_and_history() {
+    let project = regia_test_utils::TempDir::new("outliner-drop-dispatch");
+    std::fs::create_dir(project.join("assets")).expect("assets directory");
+    let path = "assets/bell.ogg";
+    regia_test_utils::write_atomic(&project.join(path), b"").expect("sound file");
+    let mut agent = Agent::new(project.path());
+    agent.app.register_type::<regia_audio::AudioEmitter>();
+    agent
+        .app
+        .world_mut()
+        .insert_resource(regia_editor::agent_ext::EditorProject {
+            root: Some(project.to_path_buf()),
+        });
+    let parent = agent.entity("editor.spawn", json!({ "name": "Bell tower" }));
+    let before = agent.scene();
+    let depth = agent.depth();
+    let preview = agent.call(
+        "editor.outliner_drop_asset",
+        json!({ "entity": parent, "path": path, "preview": true }),
+    );
+    assert_eq!(preview, json!({ "status": "spawn", "kind": "sound" }));
+    assert_eq!(agent.depth(), depth);
+    let dropped = agent.call(
+        "editor.outliner_drop_asset",
+        json!({ "entity": parent, "path": path }),
+    );
+    assert_eq!(dropped["status"], "spawned");
+    let condition = json!({
+        "entity": dropped["entity"], "component": "AudioEmitter", "path": "sound_name", "op": "eq", "value": path
+    });
+    assert_eq!(
+        agent.call("play.wait_until", json!({ "condition": condition }))["satisfied"],
+        true
+    );
+    assert_eq!(
+        agent.call(
+            "play.expect",
+            json!({ "assertions": [{ "name": "child sound", "condition": condition }] })
+        )["pass"],
+        true
+    );
+    let after = agent.scene();
+    assert_ne!(after, before);
+    assert_eq!(agent.depth(), depth + 1);
+    agent.call("editor.undo", json!({}));
+    assert_eq!(agent.scene(), before);
+    agent.call("editor.redo", json!({}));
+    assert_eq!(agent.scene(), after);
+}

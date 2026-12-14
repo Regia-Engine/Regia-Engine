@@ -88,3 +88,12 @@ visits, and welded boundary corners to 8192. Cylinders use 64 sides; spheres use
 and eight latitude intervals. Near-degenerate or overly complex geometry may be refused.
 Brushes are editor authoring components; bake before shipping a runtime level. No existing
 frozen content layout or version changes (ADR-7809).
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+editor.blockout_edit {"entity": 4294967301, "shape": "box", "op": "add", "steps": 3}
+```

@@ -427,6 +427,88 @@ pub fn debug_locales(
     out
 }
 
+/// The tag of the right-to-left test locale built by [`pseudo_bidi_source`]. Its primary language
+/// `ar` makes [`crate::captions::is_rtl_locale`] report it right to left; the region `XB` is
+/// user-assigned, so it never clashes with a real translation.
+pub const BIDI_PSEUDO_LOCALE: &str = "ar-XB";
+
+/// Characters that start Fluent syntax when they open a continuation line (a variant key, a
+/// default variant or an attribute); a reversed text line that would start with one gets it as a
+/// string placeable instead.
+const LINE_SYNTAX_STARTS: [char; 3] = ['[', '*', '.'];
+
+/// A right-to-left test catalog from a whole `.ftl` source: every text element of every message
+/// and attribute is reversed by grapheme cluster, so English drawn in logical order reads right to
+/// left on screen. Ids, comments, placeables, selectors, variant keys and attribute names are kept,
+/// and whitespace at either end of a text run stays where it was, so the result loads and formats
+/// with the same variables. Load it as [`BIDI_PSEUDO_LOCALE`].
+///
+/// # Errors
+/// [`crate::UiError::Localization`] when `ftl` does not parse, or (for an input this function
+/// cannot keep valid) when the reversed source does not.
+pub fn pseudo_bidi_source(ftl: &str) -> Result<String, crate::UiError> {
+    check_ftl(ftl)?;
+    let mut out = String::with_capacity(ftl.len());
+    for (index, line) in ftl.split('\n').enumerate() {
+        if index > 0 {
+            out.push('\n');
+        }
+        let trimmed = line.trim_start();
+        let indented = trimmed.len() != line.len();
+        if trimmed.is_empty() || (!indented && trimmed.starts_with('#')) {
+            out.push_str(line);
+            continue;
+        }
+        let mut pieces = Vec::new();
+        split_ftl_line(line, !indented, &mut pieces);
+        let mut reversed = String::with_capacity(line.len());
+        for piece in pieces {
+            match piece {
+                Piece::Syntax(syntax) => reversed.push_str(&syntax),
+                Piece::Text(text) => reverse_text_run(&text, &mut reversed),
+            }
+        }
+        let head = reversed.trim_start();
+        let first = head.chars().next();
+        let was_syntax = trimmed.chars().next() == first;
+        match first {
+            Some(c) if indented && !was_syntax && LINE_SYNTAX_STARTS.contains(&c) => {
+                let indent = reversed.len() - head.len();
+                out.push_str(&reversed[..indent]);
+                out.push_str("{\"");
+                out.push(c);
+                out.push_str("\"}");
+                out.push_str(&head[c.len_utf8()..]);
+            }
+            _ => out.push_str(&reversed),
+        }
+    }
+    check_ftl(&out)?;
+    Ok(out)
+}
+
+/// Appends `text` with its grapheme clusters in reverse order and its leading and trailing
+/// whitespace kept in place.
+fn reverse_text_run(text: &str, out: &mut String) {
+    use unicode_segmentation::UnicodeSegmentation as _;
+    let body = text.trim();
+    let start = text.len() - text.trim_start().len();
+    out.push_str(&text[..start]);
+    for grapheme in body.graphemes(true).rev() {
+        out.push_str(grapheme);
+    }
+    out.push_str(&text[start + body.len()..]);
+}
+
+/// Whether `ftl` parses as one Fluent resource.
+fn check_ftl(ftl: &str) -> Result<(), crate::UiError> {
+    crate::localization::Localization::new(
+        vec![(BIDI_PSEUDO_LOCALE.to_owned(), ftl.to_owned())],
+        Some(BIDI_PSEUDO_LOCALE.to_owned()),
+    )
+    .map(|_| ())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -686,5 +768,45 @@ mod tests {
                 "{key}"
             );
         }
+    }
+
+    /// Text is reversed by grapheme cluster; ids, comments, placeables, variant keys and
+    /// attribute names stay; the result loads and formats with the same variables.
+    #[test]
+    fn pseudo_bidi_source_reverses_text_only() {
+        let source = "# A comment stays.\n\
+                      save = Save\n\
+                      count = { $n ->\n    [one] { $n } item\n   *[other] { $n } items\n}\n\
+                      open = Open...\n    the file.\n\
+                      tool = Tool\n    .tooltip = Run it\n\
+                      accent = Cafe\u{301} { $who }\n";
+        let out = pseudo_bidi_source(source).expect("reversed source");
+        assert!(out.starts_with("# A comment stays.\n"), "{out}");
+        assert!(out.contains("save = evaS\n"), "{out}");
+        assert!(out.contains("[one] { $n } meti\n"), "{out}");
+        assert!(out.contains("*[other] { $n } smeti\n"), "{out}");
+        assert!(out.contains(".tooltip = ti nuR"), "{out}");
+        assert!(
+            out.contains("accent = e\u{301}faC { $who }"),
+            "a combining mark stays on its letter: {out}"
+        );
+        let loc = crate::localization::Localization::new(
+            vec![(BIDI_PSEUDO_LOCALE.to_owned(), out.clone())],
+            Some(BIDI_PSEUDO_LOCALE.to_owned()),
+        )
+        .expect("the reversed source loads");
+        assert_eq!(loc.resolve("save", &[]), "evaS");
+        assert_eq!(
+            loc.resolve("count", &[("n".to_owned(), "3".to_owned())]),
+            "3 smeti",
+            "placeables keep their value and the plural select still works"
+        );
+        assert_eq!(
+            loc.resolve("open", &[]),
+            "...nepO\n.elif eht",
+            "a continuation line that would start with `.` stays text"
+        );
+        assert!(crate::captions::is_rtl_locale(BIDI_PSEUDO_LOCALE));
+        assert!(pseudo_bidi_source("broken = {\n").is_err());
     }
 }

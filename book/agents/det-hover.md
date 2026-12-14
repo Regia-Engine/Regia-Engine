@@ -46,6 +46,20 @@ quadratic air drag), `site_physics` (a world's gravity as fan-load and jump-impu
 `lowg` (mode A keeps the Earth jump height and mortar range on every world, mode B flies true arcs;
 hover thrust from air density, zero in vacuum).
 
+**Airless thrust** (ADR-14255). `lowg::AirlessThrust` says whether a suit's jet pack may start a burn where
+the air gives no thrust, and `lowg::jet_burn_allowed(rule, density_kg_m3, vacuum)` answers for a world.
+`AirlessThrust::Refuse` allows a burn only where `air_thrust_scale` is above 0: no air, the `vacuum` flag, air
+under `AIRLESS_KG_M3`, NaN or infinite air all refuse. `AirlessThrust::Rocket` (the default) always allows one,
+because the pack carries its own reaction mass. The setting changes no number of the step: `air_thrust_scale`
+stays 0 where there is no air, and a walker's `SuitFlight::atmosphere_driven` ([Lockstep walker](det-walker.md))
+still scales its burn by it. A host gates its own burns with the rule; no engine code calls it yet and the
+engine adds no fuel or tank value. There is no agent-protocol method (a host setting). Checks:
+`cargo test -p regia_detsim --lib lowg::tests::airless_thrust`
+(`airless_thrust_refuse_stops_a_burn_where_the_air_gives_no_thrust`,
+`airless_thrust_rocket_burns_in_vacuum_and_is_the_default`,
+`airless_thrust_refuse_matches_the_scale_gate_on_seeded_inputs`: the refusal equals the earlier `scale <= 0`
+gate over 100 000 seeded air densities).
+
 ## Which hover?
 
 Regia has two hovers. This page's step (`regia_detsim::hover`) is the lockstep one: an arcade model with
@@ -556,3 +570,16 @@ keep `-0.0`.
 A field error names `field` (a limits field is `limits.<field>`). The call's JSON-RPC code stays
 `F0002`; `format_code` is the code in this table. Giving both `text` and `path`, or neither, is
 `F0002` with no `format_code`.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+detsim.hover_get {"entity": 4294967296}
+detsim.hover_hull_check {"text": "(format_version: 1, name: \"scout\")"}
+detsim.hover_list
+detsim.hover_probe {"script": "accel"}
+detsim.hover_set_input {"entity": 4294967296, "input": {"throttle": 1.0}}
+```

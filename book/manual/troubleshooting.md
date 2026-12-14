@@ -70,4 +70,5 @@ The desktop game still runs. [Known issues and limits](known-issues.md).
 DLSS and XeSS link only when their SDK is present and the crate feature is on. They are not in
 the repository. A machine without the SDK uses the engine's own upscaler path.
 
-macOS is a testing build on Metal. Do not use a macOS tree as the dedicated-server package.
+macOS runs on Metal and is a shipping platform (ADR-8821). Do not use a macOS tree as the
+dedicated-server package: macOS is not a dedicated-server package platform.

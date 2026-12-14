@@ -408,3 +408,13 @@ follow-up for the lead: after `MaterialInstance::from_ron`, call
 `regia_matgraph::instance::resolve_chain(&inst, path, &mut |parent_path| { ... })`, where `path`
 is the file just read, then read the graph at the resolved parent. This page does not add that
 call.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+material.compile {"include_wgsl": false, "name": "paint"}
+material.graph_get {"name": "paint"}
+```

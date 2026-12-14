@@ -448,3 +448,17 @@ Elided: `data.hint` (string 19099 chars).
 5. `steam.timeline_mode` `playing`, `steam.timeline_event` for the moment, and `steam.timeline` to read what the engine last sent. `steam_unavailable` means Steam is not running.
 
 <!-- /depth-2:method-reference -->
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+Host methods outside the runtime schema (the `agent-examples` check does not read this block):
+
+```text
+steam.leaderboard_attach_ugc {"name": "<name>", "ugc": "<ugc>"}
+steam.leaderboard_entries {"name": "<name>"}
+steam.leaderboard_list
+steam.timeline_state
+```

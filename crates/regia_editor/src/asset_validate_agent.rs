@@ -228,7 +228,8 @@ fn rules_param(params: &Value) -> Result<ValidationFile, RpcError> {
 /// source-lint scan (`asset.content_lint_start`) that parses off the editor thread.
 fn asset_validate(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     let file = rules_param(params)?;
-    let registry = ValidatorRegistry::with_rules(&file);
+    let mut registry = ValidatorRegistry::with_rules(&file);
+    crate::extension::validators::add_enabled(world, &mut registry);
     if params.get("list").and_then(Value::as_bool).unwrap_or(false) {
         let rows: Vec<Value> = registry
             .describe()

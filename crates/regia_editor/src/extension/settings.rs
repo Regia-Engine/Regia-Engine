@@ -339,7 +339,8 @@ fn store(world: &mut World, desc: &SettingDesc, value: Option<PrefValue>) -> Res
 /// matches.
 pub fn settings_section(ui: &mut egui::Ui, world: &mut World, scope: SettingScope, query: &str) {
     let query = query.trim().to_lowercase();
-    let mut groups: BTreeMap<String, Vec<SettingDesc>> = BTreeMap::new();
+    // Keyed by display name, then extension id: two extensions sharing a name stay apart.
+    let mut groups: BTreeMap<(String, String), Vec<SettingDesc>> = BTreeMap::new();
     for (owner, desc) in settings(world) {
         if desc.scope != scope {
             continue;
@@ -347,7 +348,10 @@ pub fn settings_section(ui: &mut egui::Ui, world: &mut World, scope: SettingScop
         let group = super::actions::display_name(world, &owner);
         let haystack = format!("{group} {} {} {}", desc.title, desc.key, desc.description).to_lowercase();
         if query.is_empty() || haystack.contains(&query) {
-            groups.entry(group).or_default().push(desc);
+            groups
+                .entry((group, desc.extension().to_owned()))
+                .or_default()
+                .push(desc);
         }
     }
     if groups.is_empty() {
@@ -355,9 +359,9 @@ pub fn settings_section(ui: &mut egui::Ui, world: &mut World, scope: SettingScop
     }
     let mut changes: Vec<(String, Option<PrefValue>)> = Vec::new();
     ui.separator();
-    for (group, rows) in &groups {
+    for ((group, extension), rows) in &groups {
         ui.strong(group);
-        egui::Grid::new(("extension_settings", scope.name(), group.as_str()))
+        egui::Grid::new(("extension_settings", scope.name(), extension.as_str()))
             .num_columns(3)
             .show(ui, |ui| {
                 for desc in rows {
@@ -381,6 +385,8 @@ pub fn settings_section(ui: &mut egui::Ui, world: &mut World, scope: SettingScop
                     ui.end_row();
                 }
             });
+        // Named presets of this extension's settings of the scope (ADR-13147).
+        super::presets::preset_row(ui, world, scope, extension);
     }
     for (key, value) in changes {
         let result = match value {

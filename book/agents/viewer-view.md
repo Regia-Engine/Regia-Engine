@@ -22,8 +22,8 @@ and so can never show a view outside it:
 |---|---|---|
 | `front_axis` | `[0, 0, 1]` | the default view looks down it |
 | `tilt_max_deg` | 30 | the angle between the view and the front axis, 0 to 89 |
-| `pan_bounds_mm` | `[[-3, 3], [-3, 3]]` | the look-at point's offset in the front plane (x right, y up) |
-| `spin` | `none` | `none`: tilt only; `rock`: the horizontal limit widens to `rock_max_deg` (the vertical stays `tilt_max_deg`); `about_front_axis`: plus a two-finger twist about the front axis; `free`: a full orbit (the vertical stops at 85 degrees) |
+| `pan_bounds_mm` | `[[-3, 3], [-3, 3]]` | the look-at point's offset in the front plane (x right, y up); pan is only allowed when `zoom > 1.0` and resets to `[0, 0]` at `zoom <= 1.0` |
+| `spin` | `none` | `none`: tilt only; `rock`: the horizontal limit widens to `rock_max_deg` (the vertical stays `tilt_max_deg`) and springs back to `0` when the drag ends; `about_front_axis`: plus a two-finger twist about the front axis; `free`: a full orbit (the vertical stops at 85 degrees) |
 | `max_px_per_mm` | 400 | the closest zoom, in screen pixels per mm of the piece, for the current viewport |
 
 `camera_default` (`distance_mm` 60, `focal_length_mm` 100, `sensor_mm` 36) frames zoom 1. Zoom narrows

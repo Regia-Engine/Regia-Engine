@@ -24,6 +24,18 @@ voice = ["ecs", "dep:regia_audio"]
 # QUIC datagrams (RFC 9221) as a `DatagramSocket`. Off unless the crate is built with this feature,
 # so a default build does not link quinn (ADR-3970).
 net-quic = ["dep:quinn"]
+# The browser gateway's WebSocket endpoint (`regia_net::web::wss`, spec 141 § 7, ADR-11331): the upgrade check
+# (Origin, route) and one binary message per sealed record. Native gateway hosts only; uses the workspace
+# `tungstenite` the agent server already links (no new crate). TLS is terminated in front of it.
+web-gateway = ["dep:tungstenite"]
+# The browser gateway's HTTP/3 WebTransport endpoint (`regia_net::web::WtEndpoint`, spec 141 § 7, ADR-11331 item 5,
+# ADR-11350): `wtransport` (MIT OR Apache-2.0, pure Rust, quinn + rustls/ring) on its own thread with a
+# single-threaded tokio runtime. Native gateway hosts only; off by default.
+web-transport = ["dep:wtransport", "dep:tokio"]
+# The browser's WebTransport binding (`regia_net::web::BrowserWebTransport`, wasm32-unknown-unknown only, ADR-11350):
+# W3C WebTransport through js-sys reflection (web-sys has it only under `web_sys_unstable_apis`). No new crate. Off by
+# default until a browser run proves it.
+browser-webtransport = []
 
 [dependencies]
 regia_core = { workspace = true }
@@ -55,6 +67,8 @@ libc = { workspace = true }
 # `risky-raw-split` exposes the two transport keys of a finished handshake, which the record layer
 # needs to rekey each direction on its own (ADR-2416). Same crate, same version: no new dependency.
 snow = { workspace = true, features = ["risky-raw-split"] }
+# The `web-gateway` feature's WebSocket endpoint (ADR-11331). Workspace version, default features off ("handshake").
+tungstenite = { workspace = true, optional = true }
 toml = { workspace = true }
 # Native crash exit code 70 of the dedicated-server host (spec 76 § 5, ADR-2440); Windows already used it
 # for the console handler.
@@ -69,16 +83,51 @@ libc = { workspace = true }
 
 # Windows secret-file DACLs (ADR-4828), native-crash exit code 70 (spec 76 § 5),
 # and UDP socket buffers / DSCP (`Win32_Networking_WinSock`, ADR-7998).
+# The `web-transport` feature (ADR-11350). Not on wasm32: a browser is the WebTransport client, never the server.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+wtransport = { version = "0.7.2", optional = true, default-features = false, features = ["ring"] }
+tokio = { workspace = true, optional = true }
+
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = ["Win32_Networking_WinSock"] }
 
+# Browser entropy for snow's Noise handshake on wasm32-unknown-unknown (spec 141 § 7, ADR-11331): getrandom 0.3's
+# `wasm_js` backend reads `crypto.getRandomValues` and returns an error (no fallback) when the page denies it. Same
+# crate and version snow already locks (0.3.4); the feature adds only js-sys/wasm-bindgen edges, both already in the
+# workspace graph. No native target links it.
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
+getrandom_03 = { package = "getrandom", version = "0.3", features = ["wasm_js"] }
+# The browser WebSocket binding (`regia_net::web::BrowserWebSocket`, ADR-11331): stable web-sys APIs only. Workspace
+# versions the web player already links; no new crate.
+wasm-bindgen = { workspace = true }
+js-sys = { workspace = true }
+# regia_core's uuid has no wasm32-unknown-unknown randomness source unless one is named (a `compile_error!` in uuid
+# 1.27); `js` (browser `crypto.getRandomValues`) unifies onto that same uuid. The runtime lane (v09-web-games-bringup)
+# makes the same change in regia_core; either one suffices. No new crate.
+uuid = { workspace = true, features = ["js"] }
+web-sys = { workspace = true, features = ["BinaryType", "CloseEvent", "Event", "EventTarget", "MessageEvent", "WebSocket"] }
 
-[dev-dependencies]
+
+# Native-only dev-dependencies (ADR-11510): the wasm32 browser probe (`examples/web_net_browser.rs`) links the
+# package's dev-dependencies, and this graph (regia_test_utils -> regia_ecs -> bevy_ecs -> rand 0.10) brings in
+# getrandom 0.4 without its browser backend, which is a compile_error on wasm32-unknown-unknown. The probe uses none
+# of them, and no test, bench or example that uses them builds for wasm32.
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 criterion = { workspace = true }
 # Counting allocator for the lobby-hub soak (NL-06). Dev-only; the library does not depend on it.
 regia_test_utils = { workspace = true }
 # Captures the warn line of `KnownHosts::load_or_recover` (tests/player_data.rs, ADR-3102).
 tracing-subscriber = { workspace = true }
+# The TLS-terminated WSS gateway test (tests/web_net.rs, ADR-11350): a rustls server and client over loopback with a
+# self-signed certificate the client trusts explicitly. Same pins and features as regia_asset's and regia_crash's TLS
+# tests (approved docs/03 rows); dev-only, no runtime edge.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rcgen = "0.14"
+# `web.network_status` JSON shape check (tests/web_net.rs). Workspace pin; dev-only.
+serde_json = { workspace = true }
+# SHA-256 of the test certificate's key for Chrome's `--ignore-certificate-errors-spki-list` in the browser run
+# (tests/web_net.rs). Workspace pin (regia_asset, regia_release_chunks); dev-only.
+ring = { workspace = true }
 
 [[bench]]
 name = "entropy"
@@ -92,6 +141,15 @@ harness = false
 [[test]]
 name = "dont_fragment"
 harness = false
+
+# Browser transports (spec 141 § 7, ADR-11331): ECS-free; the WebSocket end-to-end case needs `web-gateway`.
+[[test]]
+name = "web_net"
+
+# The WebTransport browser half of web_net_native_interop (ADR-11350): headless Chrome against `WtEndpoint`.
+[[test]]
+name = "web_net_browser_wt"
+required-features = ["web-transport"]
 
 [[test]]
 name = "asset_server_handles"

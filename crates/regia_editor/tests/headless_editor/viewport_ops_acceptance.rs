@@ -639,3 +639,47 @@ fn select_similar_pick_stack_selection_root_and_measure_answer_over_the_protocol
         "{dropped}"
     );
 }
+
+#[test]
+fn giz_01_drag_session_through_agent_protocol() {
+    let fixture = Fixture::new("headless-viewport-gizmo-drag-session");
+    let mut editor = Editor::start(&fixture);
+    editor.event("ready", &fixture);
+    let mut client = connect(&fixture);
+    make_and_open_room(&mut client);
+    let entity = spawn(&mut client, "Drag target", [1.0, 2.0, 3.0], None);
+    let before = call(&mut client, "editor.history", json!({}));
+    let mut request = json!({
+        "entities": [entity], "mode": "translate", "motion": [4, 5, 6],
+        "constraints": [{"axis": "y", "plane": true}], "cancel": true,
+    });
+    let method = "editor.gizmo_drag_session";
+    let canceled = call(&mut client, method, request.clone());
+    assert_eq!(canceled["preview"][0]["translation"], json!([5.0, 2.0, 9.0]));
+    assert_eq!(call(&mut client, "editor.history", json!({})), before);
+    assert!(near(translation(&mut client, entity), [1.0, 2.0, 3.0]));
+
+    request["cancel"] = json!(false);
+    let committed = call(&mut client, method, request);
+    assert_eq!(committed["committed"], true);
+    let condition = json!({"entity": entity, "component": "Transform", "path": "translation.z",
+        "op": "eq", "value": 9.0});
+    let waited = call(
+        &mut client,
+        "play.wait_until",
+        json!({"condition": condition, "timeout_ms": 5000}),
+    );
+    assert_eq!(waited["satisfied"], true, "{waited}");
+    let checked = call(
+        &mut client,
+        "play.expect",
+        json!({
+            "assertions": [{"name": "drag committed in the XZ plane", "condition": condition}]
+        }),
+    );
+    assert_eq!(checked["pass"], true, "{checked}");
+    call(&mut client, "editor.undo", json!({}));
+    assert!(near(translation(&mut client, entity), [1.0, 2.0, 3.0]));
+    call(&mut client, "agent.shutdown", json!({"save": false}));
+    assert_eq!(editor.wait().code(), Some(0), "stderr:\n{}", fixture.log());
+}

@@ -220,7 +220,7 @@ pub(super) fn content_hash(bytes: &[u8]) -> u64 {
 }
 
 /// Every key a condition tree reads.
-fn condition_keys(condition: &Condition, out: &mut Vec<String>) {
+pub(crate) fn condition_keys(condition: &Condition, out: &mut Vec<String>) {
     match condition {
         Condition::Always => {}
         Condition::Key(key) | Condition::Has(key) => out.push(key.clone()),
@@ -503,7 +503,7 @@ fn anim_facts(text: &str) -> Vec<Fact> {
 
 /// The string literals (no escapes) of `text`, in order: `"a".into(), "b".to_string()` gives
 /// `a`, `b`.
-fn string_literals(text: &str) -> Vec<&str> {
+pub(super) fn string_literals(text: &str) -> Vec<&str> {
     let mut out = Vec::new();
     let mut rest = text;
     while let Some(open) = rest.find('"') {
@@ -515,6 +515,14 @@ fn string_literals(text: &str) -> Vec<&str> {
         rest = &after[close + 1..];
     }
     out
+}
+
+/// The event names [`code_event_facts`] finds on `line` (the binding catalog's code events).
+pub(super) fn code_event_names(line: &str) -> Vec<String> {
+    code_event_facts(line, 0)
+        .into_iter()
+        .map(|fact| fact.name)
+        .collect()
 }
 
 /// Events game code sends a logic graph by a literal name (KI-ED-076, ADR-10208): a
@@ -750,7 +758,7 @@ pub fn open_usage(world: &mut World, index: usize) -> Result<Value, (&'static st
     }
 }
 
-pub(super) fn same_file(a: &Path, b: &Path) -> bool {
+pub(crate) fn same_file(a: &Path, b: &Path) -> bool {
     a == b
         || std::fs::canonicalize(a)
             .ok()

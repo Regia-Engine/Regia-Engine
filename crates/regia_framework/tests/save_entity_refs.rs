@@ -563,3 +563,61 @@ fn inspect_lists_ids_and_references_per_entity() {
     assert_eq!(sword.refs[0].target, Some(hero.id));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn qualified_component_keys_support_inspection_migration_and_reference_restore() {
+    let path = <Carried as regia_ecs::reflect::TypePath>::type_path();
+    for legacy in [false, true] {
+        let dir = unique_temp_dir("save-qualified-refs");
+        let mut source = app();
+        let target = source.world_mut().spawn((Saveable, tag("target"))).id();
+        source
+            .world_mut()
+            .spawn((Saveable, tag("follower"), Carried { by: Some(target) }));
+        let saved = slot(&dir, "qualified");
+        SaveGame::save(&saved, source.world_mut(), &SaveSpec::default()).expect("save");
+        let mut raw = SaveGame::load_raw(&saved, source.world_mut()).expect("raw");
+        for entity in &mut raw.entities {
+            assert!(
+                entity.components.contains_key("Tag"),
+                "unique short keys stay unchanged"
+            );
+            if let Some(bytes) = entity.components.remove("Carried") {
+                entity.components.insert(path.into(), bytes);
+            }
+        }
+        let registry = source.world().resource::<AppTypeRegistry>().clone();
+        let registry = registry.read();
+        assert_eq!(
+            raw.map_component(&registry, path, &mut |_| Ok(()))
+                .expect("map qualified key"),
+            1
+        );
+        let rows = inspect_refs(&raw, &registry);
+        assert!(rows.iter().any(|row| {
+            row.refs
+                .iter()
+                .any(|reference| reference.component == path && reference.target.is_some())
+        }));
+        drop(registry);
+        if legacy {
+            raw.version = 1;
+            raw.entity_ids.clear();
+        }
+        SaveGame::save_raw(&saved, &raw).expect("write qualified identifiers");
+        let mut loaded = app();
+        loaded.world_mut().spawn_empty();
+        SaveGame::load(&saved, loaded.world_mut(), &SaveSpec::default()).expect("load");
+        let follower = tagged(loaded.world_mut(), "follower");
+        let expected = if legacy {
+            None
+        } else {
+            Some(tagged(loaded.world_mut(), "target"))
+        };
+        assert_eq!(
+            loaded.world().get::<Carried>(follower),
+            Some(&Carried { by: expected })
+        );
+        std::fs::remove_dir_all(dir).expect("remove isolated save directory");
+    }
+}

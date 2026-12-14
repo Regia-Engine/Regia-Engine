@@ -110,7 +110,8 @@ impl ThemeLoadIssue {
             ThemeError::UnsupportedVersion { .. } => "format_version".to_owned(),
             ThemeError::Value { key, .. }
             | ThemeError::UnknownReference { key, .. }
-            | ThemeError::Variation { key, .. } => key.clone(),
+            | ThemeError::Variation { key, .. }
+            | ThemeError::UnknownKey { key, .. } => key.clone(),
             // A property cycle reads `types.X.props.y: tokens.a -> ...`: the property is the key.
             ThemeError::Cycle { chain, .. } => match chain.split_once(": ") {
                 Some((property, _)) => property.to_owned(),

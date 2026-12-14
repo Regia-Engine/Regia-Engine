@@ -171,3 +171,18 @@ toggles it. To verify a profile: show the group, `seeing.screenshot`, and compar
   Allocation counts do not depend on the host: Linux gives the Mac's numbers at every commit measured (ADR-8885). The
   bench fills every connection's view before it measures (it prints `fill: N ticks`; about 77 since spawns take the
   byte test), then measures the steady load: 28,302 allocations per send tick, p99 30,501, at v0.6.1.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+net.bandwidth {"by": "component", "peer": 1}
+net.grant_relevance {"entity": 4294967310, "peer": 1, "ticks": 300}
+net.profiles
+net.relevance {"limit": 100, "peer": 1}
+net.relevance_gizmos {"limit": 10}
+net.set_client_rate {"bytes_per_second": 65536, "peer": 1}
+net.why_not_relevant {"entity": 4294967310, "peer": 1}
+```

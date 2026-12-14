@@ -539,7 +539,7 @@ No sockets, no wall-clock.
 
 - Linux, Windows and Android aarch64 run every mode except that Android does not host dedicated servers (spec 76). Listen servers on
   Android are allowed (local Wi-Fi play) and use the same code.
-- macOS (testing only) builds and runs the loopback tests.
+- macOS (a shipping platform, ADR-8821; `crates/regia_platform/src/platform/macos.rs`) builds and runs the loopback tests.
 - Budget on the server (Desktop reference class of `06-testing-and-ci.md` § 3, 64 peers): message receive, validation and dispatch at 2,000 messages per tick under 0.25 ms;
   ownership resolution cached per tick (one walk per replicated entity whose parent, link or owner changed), never a walk per message.
   Spans: `net_messages_receive`, `net_messages_send`, `net_owner_resolve`.
@@ -617,7 +617,10 @@ review draft's name matched another engine's type for the same four values; the 
   the next send) applies a remote player's controller change through `set_possession_owner` (the old pawn loses only the owner
   it was given). The layering is unchanged: `regia_framework` reaches `regia_net` through its optional `net` feature.
   Tests: `regia_framework/tests/net_session_players.rs` (two apps), `regia_net/tests/session_post05.rs`.
-- **Not built:** § 10 test 5 is one test over all eight rows rather than one per row.
+- **Built since (ADR-12171, SP-35):** § 10 test 5 is split into eight per-row tests in
+  `crates/regia_net/tests/net_model.rs` (`where_a_message_runs_row1_to_server_from_owner` through
+  `where_a_message_runs_row8_broadcast_from_client`, sharing `MessageTableRig`), and
+  `where_a_message_runs` calls all eight.
 
 ## Addendum (ADR-7905): netcode next generation, 2026-11-15
 

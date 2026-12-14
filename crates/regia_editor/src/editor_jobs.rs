@@ -187,6 +187,9 @@ pub fn spawn_import(
     let outcome: ImportOutcome = Arc::new(Mutex::new(None));
     let worker = handle.clone();
     let slot = Arc::clone(&outcome);
+    let inbox = world
+        .get_resource::<crate::extension::events::EditorEventBus>()
+        .map(crate::extension::events::EditorEventBus::import_inbox);
     let spawned = std::thread::Builder::new()
         .name("regia-import".into())
         .spawn(move || {
@@ -198,6 +201,9 @@ pub fn spawn_import(
                 client.as_deref(),
                 &cancelled,
             );
+            if let (Some(inbox), Ok(report)) = (&inbox, &result) {
+                crate::extension::events::push_imported(inbox, &report.imported);
+            }
             end_import_job(&worker, &slot, result);
         });
     if let Err(e) = spawned {
@@ -507,6 +513,9 @@ impl<T: Send + 'static> WorkerJob<T> {
 pub fn tick(world: &mut World) {
     crate::import_settings_panel::tick_apply_job(world);
     crate::nav_preview::tick_job(world);
+    // Navigation rebuild while editing (ADR-13247): after the preview job's end, so a rebuild
+    // that just ended frees the next one in the same frame.
+    crate::nav_auto_rebuild::tick(world);
     // Navigation bake (ADR-8431): install a finished mesh and start a queued one.
     let _ = crate::nav_bake_panel::poll(world);
     // Sequence ▸ Render movie…: progress, events and cancel of the running render-out (ADR-7726).
@@ -529,6 +538,9 @@ pub fn tick(world: &mut World) {
     crate::terrain_overview_job::tick_job(world);
     // The content scale proof's progress and report identity events (CT-32, ADR-8684).
     crate::content_scale_jobs::tick(world);
+    crate::cloth_panel::tick_paint_job(world);
+    // Polygon modeling ▸ Export (spec 127 § 10): a returned writer publishes its GLB.
+    crate::modeling_export::tick(world);
 }
 
 /// [`tick`] as an exclusive system for the editor app's `Last` schedule.

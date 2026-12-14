@@ -4,6 +4,7 @@
 //! test, and it makes no absolute claim. Line numbers drift, so they are checked only for being inside
 //! the file; the symbol is the stable reference.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 fn repo_root() -> PathBuf {
@@ -146,6 +147,8 @@ fn the_threat_model_covers_every_boundary() {
         "The DCC feed",
         "The hot-reload dylib",
         "`regia engine verify` and release trees",
+        // X-05 (ADR-11306): hosted agent sessions are a boundary with a by-design residual.
+        "Hosted agent sessions",
     ] {
         assert!(
             doc.lines().any(|l| l.starts_with("## ") && l.ends_with(boundary)),
@@ -178,4 +181,111 @@ fn the_security_pages_make_no_absolute_claim() {
             assert!(!text.contains(claim), "{page} says {claim:?}");
         }
     }
+}
+
+/// Every `ADR-<n>` heading defined in `docs/decisions.md`.
+fn decision_adr_headings(decisions: &str) -> HashSet<&str> {
+    decisions
+        .lines()
+        .filter_map(|line| {
+            let rest = line.strip_prefix("## ")?;
+            let after = rest.strip_prefix("ADR-")?;
+            let digits = after.bytes().take_while(u8::is_ascii_digit).count();
+            (digits > 0).then_some(&rest[..4 + digits])
+        })
+        .collect()
+}
+
+/// Every `ADR-<n>` token in `text` bounded by non-identifier bytes.
+fn cited_adrs(text: &str) -> Vec<&str> {
+    let bytes = text.as_bytes();
+    let mut found = Vec::new();
+    for (start, _) in text.match_indices("ADR-") {
+        if start > 0 && (bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_') {
+            continue;
+        }
+        let after = &text[start + 4..];
+        let digits = after.bytes().take_while(u8::is_ascii_digit).count();
+        if digits == 0 {
+            continue;
+        }
+        let end = start + 4 + digits;
+        if end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_') {
+            continue;
+        }
+        found.push(&text[start..end]);
+    }
+    found
+}
+
+/// Every ADR number cited in the threat model or this test file exists in `docs/decisions.md`.
+#[test]
+fn every_adr_cited_in_threat_model_and_its_test_exists_in_decisions() {
+    let root = repo_root();
+    let decisions = read(&root, "docs/decisions.md");
+    let headings = decision_adr_headings(&decisions);
+    assert!(
+        headings.len() > 100,
+        "{} ADR headings: docs/decisions.md was not parsed",
+        headings.len()
+    );
+    let mut missing = Vec::new();
+    for rel in [
+        "docs/security/threat-model.md",
+        "crates/regia_core/tests/threat_model_doc.rs",
+    ] {
+        let text = read(&root, rel);
+        let cited = cited_adrs(&text);
+        assert!(!cited.is_empty(), "{rel} cites no ADR headings");
+        for adr in cited {
+            if !headings.contains(adr) {
+                missing.push(format!(
+                    "{rel} cites {adr}, which has no heading in docs/decisions.md"
+                ));
+            }
+        }
+    }
+    assert!(missing.is_empty(), "{}", missing.join("\n"));
+}
+
+/// The Linux bubblewrap example in `book/agents/agent-panel.md` masks per-user runtime sockets,
+/// states what `--ro-bind / /` and the shared network namespace leave reachable, and creates the
+/// destination directory before binding paths under `$HOME` (ADR-11909).
+#[test]
+fn agent_panel_bubblewrap_example_documents_limits_and_home_bind_prerequisites() {
+    let doc = read(&repo_root(), "book/agents/agent-panel.md");
+    assert!(
+        doc.contains("--tmpfs /run/user"),
+        "book/agents/agent-panel.md must mask /run/user in the bubblewrap example"
+    );
+    assert!(
+        doc.contains("outside $HOME and /run/user"),
+        "book/agents/agent-panel.md must state what --ro-bind / / leaves readable outside $HOME and /run/user"
+    );
+    assert!(
+        doc.contains("abstract Unix sockets"),
+        "book/agents/agent-panel.md must state the shared network namespace / abstract Unix sockets limit"
+    );
+    assert!(
+        doc.contains("Regia's tests do not run this example"),
+        "book/agents/agent-panel.md must keep the notice that Regia's tests do not run the example"
+    );
+    let home_tmpfs = doc
+        .find("--tmpfs \"$HOME\"")
+        .expect("bubblewrap example masks $HOME with --tmpfs");
+    let after_home = &doc[home_tmpfs..];
+    let dir_pwd = after_home.find("--dir \"$PWD\"");
+    let bind_pwd = after_home.find("--bind \"$PWD\" \"$PWD\"");
+    assert!(
+        matches!((dir_pwd, bind_pwd), (Some(d), Some(b)) if d < b),
+        "bubblewrap example must create `--dir \"$PWD\"` after `--tmpfs \"$HOME\"` and before `--bind \"$PWD\" \"$PWD\"`"
+    );
+    assert!(
+        doc.contains("project under `$HOME`") || doc.contains("projects under `$HOME`"),
+        "book/agents/agent-panel.md must explain that a project under `$HOME` needs the destination directory created before binding"
+    );
+    assert!(
+        doc.contains("--dir <its folder> --ro-bind <its folder> <its folder>"),
+        "book/agents/agent-panel.md must create the destination directory before `--ro-bind` for an agent under `$HOME`"
+    );
 }

@@ -234,7 +234,7 @@ layers on Linux, Windows, Android aarch64 and macOS. Tests pin exact output laye
 
 - 2D lights (parked by `specs/22` § T2.10).
 - Sprites and entities of a 2D scene other than the edited map inside the editor pane (the pane
-  draws the map's tiles, animated by its clock, § 13; Play shows the rest).
+  draws the map's tiles, animated by its clock, § 13; Play shows the rest). Parked (O-SPECOUT, ADR-10625).
 
 Built since the first pass (§ 12, ADR-2597): Wang corner sets, isometric, staggered and hexagonal
 maps, cooked `.autotile.ron`, Tiled's Wang sets, and multi-cell stamps; since ADR-2714 (§ 13): the pane
@@ -362,3 +362,34 @@ scratch map with `BoundAutoTiles::paint`. The palette and a map cursor work from
 `mode2d/tilemap_new.rs` (canonical bytes, runtime load, paint, remap, undo), `mode2d/autotile_editor.rs` (edits then
 preview equal the runtime auto-tiler, the 2D brush follows), `mode2d/keys_tests.rs` (synthetic keys paint a cell).
 Agent page `book/agents/editor-2d.md`.
+
+## As built (ADR-12836): tileset editing, per-tile data
+
+`regia_2d::tile_data` reads and writes the per-tile fields the `.tilemap.ron` format has no field for, inside the
+tile's property map under the reserved `regia.` prefix: `regia.collision_polygons`, `regia.navigation_polygons`,
+`regia.occlusion_polygons` (polygons in tile pixels, origin top-left, +Y down, as `x,y x,y ...;x,y ...` with the
+shortest `f32` text, so values round-trip exactly; at most 64 polygons of 3 to 1024 points, coordinates within 1e6,
+64 KiB per value) and `regia.alternatives` (flip tokens `x`, `y`, `d` and their combinations; an alternative places
+the same tile with those GID flip bits). The format and its version are unchanged. Class, collision kind, custom
+properties and animation frames use the format's own fields. `mode2d::tileset_edit` edits one tile per undo entry
+(`editor.tileset_tile_edit`: class, collision, shape, property, property_remove, animation, animation_grid,
+alternatives, clear; an edit that leaves the tile blank drops it; the result is validated before it lands) and lists
+tiles (`editor.tileset_tile_get`). `mode2d::tileset_image` cuts a dropped image into a tileset: whole cells at
+`margin + i * (tile + spacing)`, non-empty cells by an alpha threshold, the margin and spacing guessed from fully
+transparent borders and gutters unless given; `editor.tileset_from_image` adds or replaces the tileset through the
+binding edit (one undo entry). Runtime consumers of the shapes (physics, navigation, occlusion) are not built
+yet; the atlas painting UI is ADR-12838 below. Tests: `tile_data::tests`, `mode2d/tileset_image.rs`, `mode2d/tileset_edit_tests.rs`
+(every field round-trips through save and reload with undo and redo). Agent page `book/agents/editor-2d.md`.
+
+## As built (ADR-12838): the tileset editor section
+
+`mode2d::tileset_editor` draws the 2D tab's **Tileset editor** section (atlas, tile inspector, and nested **Tileset from image** cutter). The atlas shows
+one tileset's cells (only those in view are drawn), each a focusable button named `Atlas tile N`; click, Enter or
+Space selects, the arrow keys, Home and End move the selection. The tile inspector edits class, collision kind,
+the collision, navigation and occlusion polygons (a canvas with draggable points snapped to whole pixels, edge
+clicks insert a point, right-click removes one, plus typed point rows), typed custom properties, animation frames
+(a list and Fill from atlas) and the flip alternatives, and clears the tile. The cutter takes a typed, picked or
+dropped image, previews the cut (grid, empty cells, guessed or typed margin and spacing) and adds or replaces a
+tileset with it. Every data edit is one undo entry (`edit_tile` / `edit_binding`); a drag coalesces into one entry
+sealed when it ends. View state is read and set by `editor.tileset_editor`. Tests:
+`mode2d/tileset_editor_tests.rs`.

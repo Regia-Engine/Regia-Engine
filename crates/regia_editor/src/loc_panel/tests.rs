@@ -1520,3 +1520,516 @@ fn source_from_the_picker_or_the_agent_resets_a_running_play_session() {
         "a new session after the reset keeps the game's own choice"
     );
 }
+
+// ------------------------------------------------------------------ localized variants (ADR-13389)
+
+const PNG_TITLE: &[u8] = b"\x89PNG title";
+const PNG_LOGO: &[u8] = b"\x89PNG logo";
+
+/// The fixture plus `ui/logo.png` (with a sidecar, no variant) and `ui/title.png` (a `fr` variant).
+fn variant_fixture(name: &str) -> (PathBuf, regia_asset::AssetId) {
+    let dir = fixture(name);
+    std::fs::create_dir_all(dir.join("assets/ui")).expect("dir");
+    std::fs::create_dir_all(dir.join("assets/localized/fr/ui")).expect("dir");
+    std::fs::write(dir.join("assets/ui/logo.png"), PNG_LOGO).expect("write");
+    let id = regia_asset::AssetId::new_random();
+    let mut meta = regia_asset::MetaSidecar::new("texture", id);
+    meta.settings = Some("(srgb: true)".to_owned());
+    write(
+        &dir,
+        "assets/ui/logo.png.meta",
+        &meta.to_ron_string().expect("meta ron"),
+    );
+    std::fs::write(dir.join("assets/ui/title.png"), PNG_TITLE).expect("write");
+    std::fs::write(dir.join("assets/localized/fr/ui/title.png"), b"\x89PNG titre").expect("write");
+    (dir, id)
+}
+
+fn coverage_of(result: &Value, locale: &str) -> (u64, u64, f64) {
+    let c = result["coverage"]
+        .as_array()
+        .and_then(|a| a.iter().find(|c| c["locale"] == locale))
+        .unwrap_or_else(|| panic!("no coverage for {locale}: {result}"));
+    (
+        c["variants"].as_u64().unwrap_or(u64::MAX),
+        c["bases"].as_u64().unwrap_or(u64::MAX),
+        c["percent"].as_f64().unwrap_or(-1.0),
+    )
+}
+
+#[test]
+fn a_made_variant_lands_on_the_runtime_path_with_coverage_and_one_undo_step() {
+    let (dir, base_id) = variant_fixture("loc-panel-variants");
+    let mut world = world_with(&dir);
+
+    let listed = call(&mut world, "editor.loc_variants", json!({})).expect("variants");
+    assert_eq!(listed["source"], "en");
+    assert_eq!(listed["locales"], json!(["de", "fr"]));
+    assert_eq!(listed["total"], 1);
+    assert_eq!(
+        listed["rows"],
+        json!([{ "base": "assets/ui/title.png", "base_exists": true, "present": ["fr"], "missing": ["de"] }])
+    );
+    assert_eq!(coverage_of(&listed, "fr"), (1, 1, 100.0));
+    assert_eq!(coverage_of(&listed, "de"), (0, 1, 0.0));
+
+    let made = call(
+        &mut world,
+        "editor.loc_variant_create",
+        json!({ "path": "assets/ui/logo.png", "locale": "de" }),
+    )
+    .expect("create");
+    assert_eq!(made["variant"], "assets/localized/de/ui/logo.png");
+    assert_eq!(made["base"], "assets/ui/logo.png");
+    assert_eq!(made["meta"], true);
+    assert_eq!(made["undo_depth"], 1);
+    // The runtime's first candidate for `de` is the file the editor made.
+    let chain = vec!["de".to_owned()];
+    let candidates = regia_asset::localized::localized_candidates("ui/logo.png", &chain);
+    assert_eq!(
+        candidates.first().map(String::as_str),
+        Some("localized/de/ui/logo.png")
+    );
+    assert_eq!(
+        std::fs::read(dir.join("assets").join(&candidates[0])).expect("variant"),
+        PNG_LOGO
+    );
+    let meta = std::fs::read(dir.join("assets/localized/de/ui/logo.png.meta")).expect("meta");
+    let meta = regia_asset::MetaSidecar::from_ron(&meta).expect("meta parses");
+    assert_eq!(meta.importer, "texture");
+    assert_eq!(meta.settings.as_deref(), Some("(srgb: true)"));
+    assert_ne!(meta.id, base_id, "a variant gets its own id");
+
+    let listed = call(&mut world, "editor.loc_variants", json!({})).expect("variants");
+    assert_eq!(listed["total"], 2);
+    assert_eq!(coverage_of(&listed, "de"), (1, 2, 50.0));
+    assert_eq!(coverage_of(&listed, "fr"), (1, 2, 50.0));
+    let missing = call(
+        &mut world,
+        "editor.loc_variants",
+        json!({ "only_missing": true, "search": "LOGO" }),
+    )
+    .expect("variants");
+    assert_eq!(
+        missing["rows"],
+        json!([{ "base": "assets/ui/logo.png", "base_exists": true, "present": ["de"], "missing": ["fr"] }])
+    );
+
+    // Refusals write nothing and push nothing.
+    for (params, code) in [
+        (
+            json!({ "path": "assets/ui/logo.png", "locale": "de" }),
+            "loc_panel_variant_exists",
+        ),
+        (
+            json!({ "path": "assets/ui/logo.png", "locale": "en" }),
+            "loc_panel_bad_locale",
+        ),
+        (
+            json!({ "path": "assets/ui/logo.png", "locale": "it" }),
+            "loc_panel_bad_locale",
+        ),
+        (
+            json!({ "path": "assets/localized/fr/ui/title.png", "locale": "de" }),
+            "loc_panel_bad_path",
+        ),
+        (
+            json!({ "path": "../outside.png", "locale": "de" }),
+            "loc_panel_bad_path",
+        ),
+        (
+            json!({ "path": "assets/ui/none.png", "locale": "de" }),
+            "loc_panel_not_found",
+        ),
+    ] {
+        let e = call(&mut world, "editor.loc_variant_create", params.clone()).expect_err("refused");
+        assert_eq!(reason(&e), code, "{params}: {e:?}");
+    }
+    assert!(!dir.join("assets/localized/it").exists());
+    assert_eq!(
+        world.resource::<UndoStack>().undo_depth(),
+        1,
+        "refusals push nothing"
+    );
+
+    // One undo removes the copy, its sidecar and the folders it made; redo puts them back.
+    assert!(crate::command::undo_world(&mut world));
+    assert!(!dir.join("assets/localized/de").exists());
+    assert!(dir.join("assets/ui/logo.png").exists(), "the base stays");
+    assert_eq!(
+        world
+            .resource::<LocPanel>()
+            .variants
+            .as_ref()
+            .map(|r| r.rows.len()),
+        Some(1),
+        "the shown report follows the undo"
+    );
+    assert!(crate::command::redo_world(&mut world));
+    assert_eq!(
+        std::fs::read(dir.join("assets/localized/de/ui/logo.png")).expect("redo"),
+        PNG_LOGO
+    );
+    assert!(dir.join("assets/localized/de/ui/logo.png.meta").exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_variant_list_makes_a_missing_variant_from_its_button() {
+    let (dir, _) = variant_fixture("loc-panel-variants-ui");
+    let mut h = Headless::new(&dir);
+    h.click("variants_header");
+    h.click("scan_variants");
+    let rows = h
+        .panel()
+        .variants
+        .as_ref()
+        .map(|r| r.rows.clone())
+        .unwrap_or_default();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].missing, vec!["de".to_owned()]);
+    h.click("make_variant:ui/title.png:de");
+    assert_eq!(
+        std::fs::read(dir.join("assets/localized/de/ui/title.png")).expect("made"),
+        PNG_TITLE
+    );
+    assert!(
+        !dir.join("assets/localized/de/ui/title.png.meta").exists(),
+        "no sidecar when the base has none"
+    );
+    assert_eq!(h.world.resource::<UndoStack>().undo_depth(), 1);
+    let rows = h
+        .panel()
+        .variants
+        .as_ref()
+        .map(|r| r.rows.clone())
+        .unwrap_or_default();
+    assert!(rows[0].missing.is_empty(), "{rows:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn moving_an_asset_carries_its_localized_variants_and_undo_brings_them_back() {
+    let (dir, _) = variant_fixture("loc-panel-variants-move");
+    let mut world = world_with(&dir);
+    let move_asset = crate::asset_ops_agent::methods()
+        .into_iter()
+        .find(|(m, _)| m.name == "editor.move_asset")
+        .map(|(_, h)| h)
+        .expect("registered");
+    let moved = move_asset(
+        &mut world,
+        &json!({ "from": "assets/ui/title.png", "to": "assets/art/banner.png" }),
+    )
+    .expect("moved");
+    assert_eq!(
+        moved["moved_variants"],
+        json!([{ "locale": "fr", "path": "assets/localized/fr/art/banner.png" }])
+    );
+    assert!(dir.join("assets/localized/fr/art/banner.png").exists());
+    assert!(!dir.join("assets/localized/fr/ui/title.png").exists());
+    let listed = call(&mut world, "editor.loc_variants", json!({})).expect("variants");
+    assert_eq!(listed["rows"][0]["base"], "assets/art/banner.png");
+    assert_eq!(listed["rows"][0]["base_exists"], true);
+
+    assert!(crate::command::undo_world(&mut world));
+    assert!(dir.join("assets/ui/title.png").exists());
+    assert!(dir.join("assets/localized/fr/ui/title.png").exists());
+    assert!(!dir.join("assets/localized/fr/art/banner.png").exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+mod sign {
+    use regia_ecs::prelude::*;
+
+    /// A component with a text field, for the key picker tests.
+    #[derive(Component, Reflect, Default)]
+    #[reflect(Component, Default)]
+    pub(super) struct Sign {
+        pub(super) label: String,
+    }
+}
+use sign::Sign;
+
+/// A fixture world with the dev runtime `Localization`, `Sign` registered and one `Sign` entity.
+fn key_world(dir: &Path, label: &str) -> (World, regia_ecs::prelude::Entity) {
+    let mut world = world_with(dir);
+    world.insert_resource(dev_localization(dir));
+    world
+        .get_resource_or_insert_with(regia_ecs::reflect::AppTypeRegistry::default)
+        .clone()
+        .write()
+        .register::<Sign>();
+    let sign = world
+        .spawn(Sign {
+            label: label.to_owned(),
+        })
+        .id();
+    (world, sign)
+}
+
+#[test]
+fn suggested_keys_and_new_key_plans() {
+    assert_eq!(model::suggest_key("Open the gate!", |_| false), "open-the-gate");
+    assert_eq!(
+        model::suggest_key("  3 lives left ", |_| false),
+        "text-3-lives-left"
+    );
+    assert_eq!(model::suggest_key("¡¿", |_| false), "text");
+    let long = model::suggest_key("A very long sentence that goes on and on and on", |_| false);
+    assert!(long.len() <= 32 && !long.ends_with('-'), "{long}");
+    assert_eq!(
+        model::suggest_key("Quit", |k| k == "quit" || k == "quit-2"),
+        "quit-3"
+    );
+
+    let dir = fixture("loc-panel-key-plan");
+    let project = model::read_project(&dir).expect("reads");
+    let planned = model::plan_new_key(&project, "open-the-gate", "Open the gate!").expect("plans");
+    assert_eq!(planned.change.path, "assets/localization/en/main.ftl");
+    assert_eq!(planned.change.locale, "en");
+    assert_eq!(planned.change.before.as_deref(), Some(EN));
+    assert_eq!(
+        planned.change.after,
+        format!("{EN}\nopen-the-gate = Open the gate!\n")
+    );
+    for (key, text, code) in [
+        ("menu-start", "Again", "loc_panel_key_exists"),
+        ("credits", "Again", "loc_panel_key_exists"),
+        ("9lives", "Nine", "loc_panel_bad_key"),
+        ("new-key", "", "loc_panel_empty_text"),
+    ] {
+        let e = model::plan_new_key(&project, key, text).expect_err("refused");
+        assert_eq!(e.code, code, "{key}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_picked_key_writes_the_field_and_the_viewport_shows_the_translation() {
+    let dir = fixture("loc-panel-key-pick");
+    let (mut world, sign) = key_world(&dir, "Start");
+    preview::set_preview_locale(&mut world, None, Some("fr")).expect("previews");
+
+    let listed = call(&mut world, "editor.loc_keys", json!({ "search": "DÉMARR" })).expect("keys");
+    assert_eq!(listed["source"], "en");
+    assert_eq!(listed["locale"], "fr");
+    assert_eq!(listed["total"], 1);
+    assert_eq!(
+        listed["keys"],
+        json!([{ "key": "menu-start", "value": "loc:menu-start", "source_text": "Start game", "text": "Démarrer" }])
+    );
+    let all = call(&mut world, "editor.loc_keys", json!({ "limit": 2 })).expect("keys");
+    assert_eq!(all["total"], 6);
+    assert_eq!(all["truncated"], true);
+    assert_eq!(all["keys"][0]["key"], "changed");
+    let e = call(&mut world, "editor.loc_keys", json!({ "limit": 0 })).expect_err("bad page");
+    assert_eq!(reason(&e), "loc_panel_bad_page");
+
+    let picked = call(
+        &mut world,
+        "editor.loc_key_pick",
+        json!({ "entity": sign.to_bits(), "component": "Sign", "path": "label", "key": "menu-start" }),
+    )
+    .expect("picks");
+    assert_eq!(picked["before"], "Start");
+    assert_eq!(picked["value"], "loc:menu-start");
+    assert_eq!(picked["locale"], "fr");
+    assert_eq!(picked["text"], "Démarrer");
+    assert_eq!(
+        picked["viewport_text"], "Démarrer",
+        "the viewport's runtime shows the translation"
+    );
+    assert_eq!(picked["undo_depth"], 1);
+    assert_eq!(
+        world.get::<Sign>(sign).map(|s| s.label.as_str()),
+        Some("loc:menu-start")
+    );
+
+    // Refusals change nothing and push nothing.
+    let e = call(
+        &mut world,
+        "editor.loc_key_pick",
+        json!({ "entity": sign.to_bits(), "component": "Sign", "path": "label", "key": "no-such-key" }),
+    )
+    .expect_err("unknown key");
+    assert_eq!(reason(&e), "loc_panel_key_not_found");
+    let e = call(
+        &mut world,
+        "editor.loc_key_pick",
+        json!({ "entity": sign.to_bits(), "component": "Sign", "path": "", "key": "menu-start" }),
+    )
+    .expect_err("not text");
+    assert_eq!(reason(&e), "loc_panel_not_text");
+    assert_eq!(world.resource::<UndoStack>().undo_depth(), 1);
+
+    assert!(crate::command::undo_world(&mut world));
+    assert_eq!(world.get::<Sign>(sign).map(|s| s.label.as_str()), Some("Start"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_new_key_from_text_is_written_shown_and_undone_in_one_step() {
+    let dir = fixture("loc-panel-key-new");
+    let (mut world, _) = key_world(&dir, "");
+    let made = call(
+        &mut world,
+        "editor.loc_key_new",
+        json!({ "text": "Open the gate!" }),
+    )
+    .expect("made");
+    assert_eq!(made["key"], "open-the-gate");
+    assert_eq!(made["value"], "loc:open-the-gate");
+    assert_eq!(made["file"], "assets/localization/en/main.ftl");
+    assert_eq!(made["locale"], "en");
+    assert_eq!(made["created"], false);
+    assert_eq!(made["viewport"], true);
+    assert_eq!(made["undo_depth"], 1);
+    assert_eq!(
+        read(&dir, "assets/localization/en/main.ftl").as_deref(),
+        Some(format!("{EN}\nopen-the-gate = Open the gate!\n").as_str())
+    );
+    assert_eq!(
+        world
+            .resource::<regia_ui::localization::Localization>()
+            .resolve("open-the-gate", &[]),
+        "Open the gate!",
+        "the viewport's runtime knows the new key"
+    );
+    // The same text again gets a fresh key; an explicit key that exists is refused.
+    let again = call(
+        &mut world,
+        "editor.loc_key_new",
+        json!({ "text": "Open the gate!" }),
+    )
+    .expect("made");
+    assert_eq!(again["key"], "open-the-gate-2");
+    for (params, code) in [
+        (
+            json!({ "text": "Again", "key": "menu-start" }),
+            "loc_panel_key_exists",
+        ),
+        (
+            json!({ "text": "Again", "key": "not a key" }),
+            "loc_panel_bad_key",
+        ),
+        (json!({ "text": "" }), "loc_panel_empty_text"),
+    ] {
+        let e = call(&mut world, "editor.loc_key_new", params.clone()).expect_err("refused");
+        assert_eq!(reason(&e), code, "{params}");
+    }
+    assert_eq!(
+        world.resource::<UndoStack>().undo_depth(),
+        2,
+        "refusals push nothing"
+    );
+    assert!(crate::command::undo_world(&mut world));
+    assert!(crate::command::undo_world(&mut world));
+    assert_eq!(read(&dir, "assets/localization/en/main.ftl").as_deref(), Some(EN));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_key_made_from_a_field_joins_the_field_edit_in_one_undo_step() {
+    let dir = fixture("loc-panel-key-join");
+    let (mut world, sign) = key_world(&dir, "Open the gate!");
+    // The Inspector's edit: the field becomes the key, then the key is made in the same pass.
+    let mut edit = crate::command::SetProperty::capture(
+        &world,
+        sign,
+        "Sign",
+        "label",
+        Box::new("loc:open-the-gate".to_owned()),
+    )
+    .expect("captures");
+    edit.coalesce = false;
+    crate::command::EditorCommand::apply(&mut edit, &mut world);
+    crate::undo_agent::push_discrete(&mut world, Box::new(edit));
+    let made = keys::create_key_joined(&mut world, "Open the gate!", "open-the-gate").expect("made");
+    assert_eq!(made.key, "open-the-gate");
+    assert_eq!(world.resource::<UndoStack>().undo_depth(), 1, "one step");
+    assert!(read(&dir, "assets/localization/en/main.ftl").is_some_and(|t| t.contains("open-the-gate = ")));
+
+    assert!(crate::command::undo_world(&mut world));
+    assert_eq!(
+        world.get::<Sign>(sign).map(|s| s.label.as_str()),
+        Some("Open the gate!")
+    );
+    assert_eq!(read(&dir, "assets/localization/en/main.ftl").as_deref(), Some(EN));
+    assert!(crate::command::redo_world(&mut world));
+    assert_eq!(
+        world.get::<Sign>(sign).map(|s| s.label.as_str()),
+        Some("loc:open-the-gate")
+    );
+    assert!(read(&dir, "assets/localization/en/main.ftl").is_some_and(|t| t.contains("open-the-gate = ")));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn variant_paths_keep_a_base_folder_named_assets() {
+    let dir = fixture("loc-panel-variant-assets-folder");
+    write(&dir, "assets/assets/sign.png", "base image");
+    let mut world = world_with(&dir);
+    let made = call(
+        &mut world,
+        "editor.loc_variant_create",
+        json!({ "path": "assets/assets/sign.png", "locale": "fr" }),
+    )
+    .expect("variant of the nested asset");
+    assert_eq!(made["base"], "assets/assets/sign.png");
+    assert_eq!(made["variant"], "assets/localized/fr/assets/sign.png");
+    assert_eq!(
+        read(&dir, "assets/localized/fr/assets/sign.png").as_deref(),
+        Some("base image")
+    );
+    assert!(crate::command::undo_world(&mut world));
+    assert!(!dir.join("assets/localized/fr/assets/sign.png").exists());
+    assert_eq!(
+        read(&dir, "assets/assets/sign.png").as_deref(),
+        Some("base image")
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn variant_creation_refuses_a_sidecar_symlink_outside_the_project() {
+    let (dir, _) = variant_fixture("loc-panel-variant-sidecar-link");
+    let outside = fixture("loc-panel-variant-sidecar-outside");
+    let meta = read(&dir, "assets/ui/logo.png.meta").expect("base meta");
+    write(&outside, "external.meta", &meta);
+    std::fs::remove_file(dir.join("assets/ui/logo.png.meta")).expect("remove sidecar");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(outside.join("external.meta"), dir.join("assets/ui/logo.png.meta"))
+        .expect("sidecar symlink");
+    #[cfg(windows)]
+    {
+        let output = std::process::Command::new("cmd")
+            .args(["/D", "/C", "mklink", "/J"])
+            .arg(dir.join("assets/ui/logo.png.meta"))
+            .arg(&outside)
+            .output()
+            .expect("sidecar junction");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let mut world = world_with(&dir);
+    let error = call(
+        &mut world,
+        "editor.loc_variant_create",
+        json!({ "path": "assets/ui/logo.png", "locale": "fr" }),
+    )
+    .expect_err("external sidecar refused");
+    assert_eq!(reason(&error), "loc_panel_bad_path");
+    assert!(!dir.join("assets/localized/fr/ui/logo.png").exists());
+    assert_eq!(
+        world.get_resource::<UndoStack>().map_or(0, UndoStack::undo_depth),
+        0
+    );
+    assert_eq!(read(&outside, "external.meta").as_deref(), Some(meta.as_str()));
+    let _ = std::fs::remove_dir_all(dir);
+    let _ = std::fs::remove_dir_all(outside);
+}

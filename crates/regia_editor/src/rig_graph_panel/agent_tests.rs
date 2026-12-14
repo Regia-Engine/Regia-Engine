@@ -209,6 +209,9 @@ fn riggraph_unknown_method_is_rejected() {
         "riggraph.pose",
         "riggraph.solve",
         "riggraph.save",
+        "riggraph.viewport",
+        "riggraph.pick",
+        "riggraph.key",
     ] {
         assert!(names.contains(&method), "{method} is registered");
     }
@@ -593,6 +596,29 @@ fn riggraph_error_codes_fire_through_the_dispatcher() {
         "riggraph.pose",
         json!({ "op": "mirror" }),
     );
+
+    // no_rig: keying needs the Animation editor's preview rig, whose clips are keyed.
+    expect(
+        &mut world,
+        "no_rig",
+        "riggraph.key",
+        json!({ "clip": "Walk", "time": 0.0 }),
+    );
+    // rig_mismatch: the preview rig is not the rig the document was opened on.
+    let mut other = crate::anim::PreviewRig::demo();
+    let mut renamed = (*other.skeleton).clone();
+    renamed.joint_names[0] = "other_root".into();
+    other.skeleton = std::sync::Arc::new(renamed);
+    let mut anim = crate::anim::AnimEditor::default();
+    anim.set_rig(other, None).expect("the preview rig loads");
+    world.insert_resource(anim);
+    expect(
+        &mut world,
+        "rig_mismatch",
+        "riggraph.key",
+        json!({ "clip": "Walk", "time": 0.0 }),
+    );
+    world.remove_resource::<crate::anim::AnimEditor>();
 
     let all: BTreeSet<String> = RIGGRAPH_ERROR_CODES.iter().map(|c| (*c).to_string()).collect();
     assert_eq!(seen, all, "every documented code fires once");
@@ -1085,4 +1111,121 @@ fn riggraph_refused_solve_keeps_drag_and_next_solve() {
     );
     assert_eq!(revision(&world), rev + 1, "one revision for all four steps");
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// ANI-05 through the dispatcher: `riggraph.viewport` lists the controls as level gizmos at the
+/// rig's placement, `riggraph.pick` picks and selects with a level ray (no undo entry), a
+/// `riggraph.solve` poses the rig, and `riggraph.key` keys the pose into the preview rig's clip
+/// as one undo entry that `editor.undo` reverts.
+#[test]
+fn riggraph_viewport_pick_and_key_through_the_dispatcher() {
+    let dir = regia_test_utils::unique_temp_dir("riggraph-viewport-agent");
+    let mut world = agent_world(&dir);
+    let mut anim = crate::anim::AnimEditor::default();
+    anim.set_rig(crate::anim::PreviewRig::demo(), None)
+        .expect("the preview rig loads");
+    world.insert_resource(anim);
+    let file = write_rig(&dir, "arms.riggraph.ron", ARM_RIG);
+    ok(&mut world, "riggraph.open", json!({ "path": path_text(&file) }));
+    let depth = world.resource::<UndoStack>().undo_depth();
+
+    let place: Vec<f32> =
+        regia_core::math::Mat4::from_translation(regia_core::math::Vec3::new(3.0, 0.0, 0.0))
+            .to_cols_array()
+            .to_vec();
+    let view = ok(
+        &mut world,
+        "riggraph.viewport",
+        json!({ "active": true, "rig_to_world": place }),
+    );
+    assert_eq!(view["active"], true, "{view}");
+    let gizmos = view["gizmos"].as_array().expect("gizmos");
+    assert_eq!(gizmos.len(), 3, "{view}");
+    let hand = gizmos
+        .iter()
+        .find(|g| g["control"] == "hand_l_ik")
+        .expect("the left hand gizmo");
+    assert_eq!(hand["shape"], "box");
+    assert_eq!(hand["handle"], "translate");
+    let chest = gizmos.iter().find(|g| g["control"] == "chest_fk").expect("chest");
+    assert_eq!(chest["handle"], "rotate");
+    let at: Vec<f64> = hand["position"]
+        .as_array()
+        .expect("position")
+        .iter()
+        .filter_map(Value::as_f64)
+        .collect();
+    assert_eq!(at.len(), 3);
+    assert!(at[0] > 1.0, "the placement moved the gizmo: {at:?}");
+
+    let picked = ok(
+        &mut world,
+        "riggraph.pick",
+        json!({ "origin": [at[0], at[1], at[2] + 2.0], "direction": [0.0, 0.0, -1.0] }),
+    );
+    assert_eq!(picked["picked"], "hand_l_ik", "{picked}");
+    assert_eq!(picked["selected"], "hand_l_ik", "{picked}");
+    assert_eq!(picked["hits"][0]["control"], "hand_l_ik", "{picked}");
+    let missed = ok(
+        &mut world,
+        "riggraph.pick",
+        json!({ "origin": [at[0], at[1] + 5.0, at[2] + 2.0], "direction": [0.0, 0.0, -1.0] }),
+    );
+    assert_eq!(missed["hits"], json!([]), "{missed}");
+    assert_eq!(missed["picked"], Value::Null);
+    assert_eq!(missed["selected"], "hand_l_ik", "a miss keeps the selection");
+    assert_eq!(
+        world.resource::<UndoStack>().undo_depth(),
+        depth,
+        "view state only"
+    );
+
+    // Pose: move the left hand up 10 cm (rig space), then key it into Walk at 0.2 s.
+    let state = ok(&mut world, "riggraph.state", json!({}));
+    let target = control(&state, "hand_l_ik")["position"].clone();
+    let goal: Vec<f64> = target
+        .as_array()
+        .map(|a| a.iter().filter_map(Value::as_f64).collect())
+        .unwrap_or_default();
+    assert_eq!(goal.len(), 3, "{state}");
+    ok(
+        &mut world,
+        "riggraph.solve",
+        json!({ "control": "hand_l_ik", "translation": [goal[0], goal[1] + 0.1, goal[2]] }),
+    );
+    let posed = world.resource::<UndoStack>().undo_depth();
+    let keyed = ok(&mut world, "riggraph.key", json!({ "clip": "Walk", "time": 0.2 }));
+    assert_eq!(keyed["clip"], "Walk", "{keyed}");
+    assert_eq!(keyed["pushed"], true, "{keyed}");
+    let keys = keyed["keys"].as_array().expect("keys");
+    assert!(keys.iter().any(|k| k["joint"] == "upperarm_l"), "{keyed}");
+    assert_eq!(world.resource::<UndoStack>().undo_depth(), posed + 1);
+    ok(&mut world, "editor.undo", json!({}));
+    assert_eq!(world.resource::<UndoStack>().undo_depth(), posed);
+
+    assert_eq!(
+        reason(
+            &mut world,
+            "riggraph.key",
+            json!({ "all": true, "controls": ["hand_l_ik"] })
+        ),
+        "bad_setting"
+    );
+    assert_eq!(
+        reason(
+            &mut world,
+            "riggraph.pick",
+            json!({ "origin": [0.0, 0.0, 0.0], "direction": [0.0, 0.0, 0.0] })
+        ),
+        "bad_setting"
+    );
+    assert_eq!(
+        reason(
+            &mut world,
+            "riggraph.viewport",
+            json!({ "rig_to_world": [1.0, 2.0] })
+        ),
+        "bad_setting"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }

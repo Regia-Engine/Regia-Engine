@@ -798,7 +798,15 @@ impl Audio {
         let mut zone_layers = Vec::new();
         for update in updates {
             self.autoplay(&update, sounds, cues);
+            // A spectral loss (ADR-11235) replaces the obstacle amount when its fan is blocked;
+            // rock thickness stays. A clear fan keeps the provider's report (ADR-11825): the
+            // analytic acoustics scene may not contain every solid the physics provider sees.
+            let spectral = match (&occlusion, update.emitter.occlusion) {
+                (Some(occ), true) => occ.spectral(update.entity),
+                _ => None,
+            };
             let reported = match (&occlusion, update.emitter.occlusion) {
+                (Some(_), true) if spectral.is_some_and(|s| s.fraction_blocked > 0.0) => 0.0,
                 (Some(occ), true) => occ.reported(update.entity),
                 _ => 0.0,
             };
@@ -810,6 +818,7 @@ impl Audio {
                 &update,
                 dt,
                 (reported, reported_rock),
+                spectral,
                 (&tuning, &rock_tuning),
                 &mut zone_layers,
             ) {
@@ -1036,6 +1045,7 @@ impl Audio {
         update: &EmitterUpdateRef<'_>,
         dt: f32,
         (reported_occlusion, reported_rock): (f32, f32),
+        spectral: Option<crate::acoustics::SpectralLoss>,
         (tuning, rock_tuning): (&OcclusionTuning, &RockTuning),
         zone_layers: &mut Vec<(usize, f32)>,
     ) -> Option<OcclusionRay> {
@@ -1079,6 +1089,12 @@ impl Audio {
         };
         let scaled = (zone_scale != 1.0).then(|| scaled_range(base, zone_scale));
         let emitter = scaled.as_ref().unwrap_or(base);
+        // An extended source (ADR-11235): wider image, line-integral level, per-cell variation.
+        let extended = self
+            .extended_overrides
+            .get(&update.entity)
+            .map(|o| o.apply(emitter));
+        let emitter = extended.as_ref().unwrap_or(emitter);
         let spatial = spatialize(&listener, &frame, emitter);
         let state = self.emitters.get_mut(&update.entity)?;
         state.zone_scale = zone_scale;
@@ -1097,7 +1113,8 @@ impl Audio {
                 route
                     .and_then(|r| r.diffraction_cutoff_hz())
                     .unwrap_or(f64::INFINITY),
-            );
+            )
+            .min(spectral.map_or(f64::INFINITY, |s| f64::from(s.cutoff_hz())));
         if let Some(track) = state.track.as_mut() {
             if (track.cutoff_hz - cutoff).abs() > track.cutoff_hz * 0.01 {
                 track.cutoff_hz = cutoff;
@@ -1145,7 +1162,10 @@ impl Audio {
             &frame,
             emitter,
             &ids,
-            tuning.gain(occlusion) * rock_tuning.gain(rock_m) * route.map_or(1.0, |r| r.diffraction_gain()),
+            tuning.gain(occlusion)
+                * rock_tuning.gain(rock_m)
+                * route.map_or(1.0, |r| r.diffraction_gain())
+                * spectral.map_or(1.0, |s| crate::spatial::db_to_gain(s.gain_db())),
             MICRO,
         );
         if let Some(state) = self.emitters.get_mut(&update.entity) {
@@ -1276,5 +1296,40 @@ impl Audio {
     /// The reverb-zone mix last applied (`None` without zones).
     pub fn reverb_mix(&self) -> Option<ReverbMix> {
         self.reverb.applied
+    }
+
+    /// Replaces the extended-source placements (ADR-11235; the acoustics system calls this every
+    /// frame). An emitter listed here plays at the override's position, with its spatial blend
+    /// narrowed by the spread and its level and pitch adjusted.
+    pub fn set_extended_overrides(&mut self, overrides: &[(Entity, crate::acoustics::ExtendedOverride)]) {
+        self.extended_overrides.clear();
+        self.extended_overrides.extend(overrides.iter().copied());
+    }
+
+    /// The extended-source placement of `emitter`, if any.
+    pub fn extended_override(&self, emitter: Entity) -> Option<crate::acoustics::ExtendedOverride> {
+        self.extended_overrides.get(&emitter).copied()
+    }
+
+    /// Sets the geometry-derived room reverb (ADR-11235): the `AudioSync` system blends it under
+    /// the authored zones' mix ([`crate::acoustics::blend_reverb`]). `None` removes it.
+    pub fn set_room_reverb(&mut self, mix: Option<ReverbMix>) {
+        self.room_reverb = mix;
+    }
+
+    /// The geometry-derived room reverb.
+    pub fn room_reverb(&self) -> Option<ReverbMix> {
+        self.room_reverb
+    }
+
+    /// Lets the room impulse response ([`crate::acoustics::ROOM_IR_NAME`]) play through the zone
+    /// convolver while no authored zone names an IR.
+    pub fn set_room_ir(&mut self, on: bool) {
+        self.room_ir = on;
+    }
+
+    /// Whether the room impulse response may play.
+    pub fn room_ir(&self) -> bool {
+        self.room_ir
     }
 }

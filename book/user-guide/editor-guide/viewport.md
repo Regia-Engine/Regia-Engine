@@ -30,6 +30,10 @@ user shortcut bound to the same command (Preferences ▸ Keymap) replaces the bu
 |---|---|---|
 | Select | Click an entity; Shift+click adds, Ctrl+click toggles | `editor.select`, `editor.pick` |
 | Box select | Left-drag on empty space; Shift adds, Ctrl+Shift removes, Ctrl toggles | `editor.box_select` |
+| Box select mode | **Preferences ▸ Viewport ▸ Box select mode**: touching (default), enclosed, or by direction (a drag to the right encloses, to the left touches); **Box select includes hidden-behind objects** also takes what is behind others ([Box select modes](../../agents/box-select-modes.md)) | `editor.prefs_set` (`viewport.box_select_mode`, `viewport.box_select_occluded`) |
+| Box select with the keyboard | **Edit ▸ Select ▸ Box select with the keyboard**: arrows move, Space anchors, arrows extend, Enter selects (same modifiers as the box), Escape cancels | `editor.keyboard_box`, `editor.box_select` |
+| Invert selection | **Edit ▸ Select ▸ Invert selection** (palette: `selection.invert`); hidden and locked entities stay out | `editor.select_invert` |
+| Select descendants | **Edit ▸ Select ▸ Select descendants** (palette: `selection.descendants`) | `editor.select_descendants` |
 | Lasso select | Hold L while left-dragging (or run **Lasso select** from the palette to make every drag a lasso); same modifiers as the box | `editor.lasso_select` |
 | Select similar | **Edit ▸ Select ▸ All of the same kind / with the same components / using the same asset / in the same layer**, or the Outliner row menu's **Select similar** | `editor.select_similar` |
 | Pick from overlapping objects | Alt+click lists everything under the cursor, nearest first; Up / Down / Enter pick, Escape closes (palette: **List the objects under the cursor**) | `editor.pick_stack` |
@@ -40,12 +44,36 @@ user shortcut bound to the same command (Preferences ▸ Keymap) replaces the bu
 | Move gizmo | W | `editor.set_gizmo {"mode":"translate"}` |
 | Rotate gizmo | E | `editor.set_gizmo {"mode":"rotate"}` |
 | Scale gizmo | R | `editor.set_gizmo {"mode":"scale"}` |
+| Cycle transform tool | Space | `editor.set_tool {"cycle":true}` |
+| Keyboard move / rotate / scale | Shift+W / Shift+E / Shift+R (Enter or click confirms, Esc cancels) | `editor.modal_transform` |
+| Show or hide pane transform gizmo | Palette: **Show or hide the transform gizmo in the active pane** (click the **Gizmo hidden** badge to show) | `editor.set_viewport {"gizmo_hidden":true}`, `editor.viewport_badges {"show_gizmo":true}` |
 | Snap while dragging | Hold Ctrl | `editor.set_gizmo {"snap":true}` |
 | Snap to a vertex | Hold V while dragging | `editor.vertex_snap` |
 | Drop the selection to the floor | End | `editor.drop_to_floor` |
 | Collider handles | C (bare C; Ctrl+C belongs to copy), or **Tools ▸ Collider handles (C)** | `editor.collider_handles` (reads or sets the tool), `editor.collider_handle_drag` |
 | Align new placements to the surface | **Tools ▸ Align to surface** | `editor.placement_options` |
 | Move an entity exactly | the gizmo, or type in the Inspector | `editor.set_transform` |
+
+### During a transform drag
+
+Grab a move, rotate, or scale handle. Press **X**, **Y**, or **Z** to constrain the drag to that
+axis. Hold **Shift** with the key to use the plane perpendicular to it. Repeat the same chord to
+switch between world and local axes. The lines through the starting pivot show the active axes.
+
+Type a number for an exact distance in meters, angle in degrees, or positive scale factor.
+**Backspace** edits the number. Press **Enter** or release the primary button to commit one undo
+step. **Escape** or the secondary mouse button restores the starting poses. Cancel also removes
+copies created by **Alt**-drag. [Transform drag sessions (agents)](../../agents/gizmo-drag-session.md)
+
+While you drag, a label beside the gizmo shows the step so far: the distance moved, the angle
+turned, or the scale factor. Distances use the project's length unit. A step that snapping set ends
+in **(snapped)**. Game view hides the label with the rest of the gizmo. To change the unit, set
+`length_unit` in the `[editor]` table of `Regia.toml` to `mm`, `cm`, `m`, `km`, `in`, `ft`, `yd`,
+or `mi` (the default is `m`). Typed numbers stay in meters.
+
+During an **Alt**-drag, release **Alt** and press it again to leave a copy where the dragged copy is
+now. Keep dragging and tap again to lay down a row. Release the mouse button to keep the last copy;
+the whole row is one undo step, and **Escape** removes every copy.
 
 ## Toolbar and overlays
 
@@ -85,7 +113,9 @@ methods `editor.mode2d_set`, `editor.mode2d_get`, `editor.tile_stroke`, `editor.
 
 ## Keyboard and accessibility notes
 
-Every viewport action with a key above is reachable without the mouse except picking a single
-entity, box select and the camera's mouse gestures: select from the [Outliner](outliner.md)
-instead (its rows take keyboard focus), and frame with F. Findings and follow-ups are in
+The viewport takes keyboard focus. To select and transform without a pointer, use the
+[Outliner](outliner.md) and [Inspector](inspector.md), and press F to frame the selection.
+The constraint and numeric keys act during a handle drag. Box select works from the keyboard through
+**Edit ▸ Select ▸ Box select with the keyboard**; while it runs the pane's screen-reader name lists
+its keys. Findings and follow-ups are in
 [Editor accessibility](accessibility.md).

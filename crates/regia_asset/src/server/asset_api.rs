@@ -15,8 +15,10 @@
 //! drops the value, and with it the handles it held to its dependencies, which then run their own
 //! grace. A per-type memory budget ([`AssetServer::set_memory_budget`]) evicts released assets
 //! early, oldest release first; an asset with a live handle is never evicted. A reference cycle
-//! (A depends on B, B on A) keeps both alive, like any cycle of shared pointers;
-//! [`AssetServer::reference_cycles`] and the `assets.handles` report list such cycles (ADR-7256).
+//! (A depends on B, B on A) is detected by [`AssetServer::reference_cycles`], listed as a warning
+//! in `assets.handles` while held (ADR-7256), and unloaded once no outside handle or pinned asset
+//! reaches it (after the unload grace in [`AssetServer::update`], or at once via
+//! [`AssetServer::unload_cycles`], ADR-11555).
 //!
 //! The built-in kinds (`CpuMesh`, `CookedTexture`, `CookedImage`, `CookedStandardMaterial`) have
 //! loaders registered when the server opens (`asset_builtin`), so counted loads of them work like any
@@ -33,6 +35,7 @@
 use std::any::{Any, TypeId};
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::marker::PhantomData;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Weak};
 
@@ -151,6 +154,7 @@ pub struct LoadContext<'a> {
     handles: &'a HandleTable,
     loaders: &'a LoaderMap,
     deps: Vec<(AssetId, TypeId)>,
+    dep_counts: Vec<(AssetId, usize)>,
 }
 
 impl LoadContext<'_> {
@@ -197,6 +201,11 @@ impl LoadContext<'_> {
         if !self.deps.iter().any(|(d, _)| *d == id) {
             self.deps.push((id, type_id));
         }
+        if let Some((_, count)) = self.dep_counts.iter_mut().find(|(d, _)| *d == id) {
+            *count = count.saturating_add(1);
+        } else {
+            self.dep_counts.push((id, 1));
+        }
         Ok(StrongHandle::from_inner(inner))
     }
 
@@ -204,6 +213,28 @@ impl LoadContext<'_> {
     pub fn dependencies(&self) -> impl Iterator<Item = AssetId> + '_ {
         self.deps.iter().map(|(id, _)| *id)
     }
+}
+
+/// Bumps the server's handle-change counter when dropped. Declared after `Arc<HandleInner>` on
+/// [`StrongHandle`] and [`GroupInner`] so Rust's declaration-order field drop decrements the
+/// strong count strictly before the counter advances (ADR-11555).
+struct DropNotifier(Arc<AtomicU64>);
+
+impl Drop for DropNotifier {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::Release);
+    }
+}
+
+/// Bumps the handle-change counter of `inner` for a strong count that has already risen. The
+/// cycle scan stores the generation it reads and does not scan again until the next bump, so the
+/// increment must be visible before the bump is: with the bump first, a scan on another thread
+/// can read the new generation with the old count, leave the cycle pending, and unload it while
+/// the new handle is alive. `Release` here pairs with the scan's `Acquire` load.
+fn publish_strong_gain(inner: &Arc<HandleInner>) {
+    #[cfg(test)]
+    tests::record_strong_gain(Arc::strong_count(inner));
+    inner.changes.fetch_add(1, Ordering::Release);
 }
 
 /// The shared part of every handle of one asset. Its drop (the last strong handle going away)
@@ -214,6 +245,9 @@ struct HandleInner {
     /// image (or back) retypes it ([`HandleTable::retype`]), so the one count follows the asset.
     type_id: Mutex<TypeId>,
     releases: Sender<AssetId>,
+    /// Shared server-wide handle-change generation counter bumped on every strong-count release
+    /// or weak-to-strong upgrade so cycle scanning runs only when counts actually changed.
+    changes: Arc<AtomicU64>,
 }
 
 impl Drop for HandleInner {
@@ -228,13 +262,17 @@ impl Drop for HandleInner {
 /// [`AssetServer::get`].
 pub struct StrongHandle<T> {
     inner: Arc<HandleInner>,
+    /// Dropped strictly after `inner` so `Arc::strong_count` decrements before `changes` bumps.
+    _notify: DropNotifier,
     _ty: PhantomData<fn() -> T>,
 }
 
 impl<T> StrongHandle<T> {
     fn from_inner(inner: Arc<HandleInner>) -> Self {
+        let notify = DropNotifier(Arc::clone(&inner.changes));
         Self {
             inner,
+            _notify: notify,
             _ty: PhantomData,
         }
     }
@@ -258,7 +296,12 @@ impl<T> StrongHandle<T> {
 
 impl<T> Clone for StrongHandle<T> {
     fn clone(&self) -> Self {
-        Self::from_inner(Arc::clone(&self.inner))
+        // A clone can carry a handle out of a cycle member's asset, making a cycle that was
+        // scheduled for unload reachable again: it is a strong-count change (ADR-11555). The
+        // count rises first, then the counter moves (see `publish_strong_gain`).
+        let inner = Arc::clone(&self.inner);
+        publish_strong_gain(&inner);
+        Self::from_inner(inner)
     }
 }
 
@@ -300,7 +343,9 @@ impl<T> WeakAssetHandle<T> {
     /// A strong handle while another strong handle exists.
     #[must_use]
     pub fn upgrade(&self) -> Option<StrongHandle<T>> {
-        self.inner.upgrade().map(StrongHandle::from_inner)
+        let inner = self.inner.upgrade()?;
+        publish_strong_gain(&inner);
+        Some(StrongHandle::from_inner(inner))
     }
 }
 
@@ -325,6 +370,8 @@ impl<T> std::fmt::Debug for WeakAssetHandle<T> {
 struct HandleTable {
     live: Mutex<HashMap<AssetId, Weak<HandleInner>>>,
     releases: Mutex<Sender<AssetId>>,
+    /// Bumped whenever a strong handle is acquired, cloned or dropped (including non-zero drops).
+    changes: Arc<AtomicU64>,
 }
 
 impl HandleTable {
@@ -342,14 +389,17 @@ impl HandleTable {
                     "asset {id} is held as another type than {type_name}"
                 )));
             }
+            publish_strong_gain(&inner);
             return Ok(inner);
         }
         let inner = Arc::new(HandleInner {
             id,
             type_id: Mutex::new(type_id),
             releases: self.releases.lock().clone(),
+            changes: Arc::clone(&self.changes),
         });
         live.insert(id, Arc::downgrade(&inner));
+        publish_strong_gain(&inner);
         Ok(inner)
     }
 
@@ -505,6 +555,8 @@ impl<T: Send + Sync + 'static> ErasedStore for Assets<T> {
 struct LoadedMeta {
     type_id: TypeId,
     deps: Vec<AssetId>,
+    /// Strong handles issued through [`LoadContext::load`] per dependency (for cycle collection).
+    dep_counts: Vec<(AssetId, usize)>,
     bytes: u64,
     /// GPU estimate from [`PrepareAsset::prepare`] (0 without a preparer).
     gpu_bytes: u64,
@@ -517,6 +569,8 @@ struct PendingUnload {
     remaining: u32,
     /// Release order (budget eviction takes the oldest first).
     seq: u64,
+    /// Scheduled because its reference cycle has no outside handle reaching it (ADR-11555).
+    from_cycle: bool,
 }
 
 /// One load in flight.
@@ -542,12 +596,15 @@ struct JobTiming {
     bytes: u64,
     source: &'static str,
     kind: &'static str,
+    /// When the job started, on the load-time clock.
+    start_ns: u64,
 }
 
 struct Decoded {
     value: BoxedAsset,
     bytes: u64,
     deps: Vec<(AssetId, TypeId)>,
+    dep_counts: Vec<(AssetId, usize)>,
     source: AssetSource,
 }
 
@@ -559,15 +616,18 @@ struct LoadJob {
     loaders: Arc<LoaderMap>,
     handles: Arc<HandleTable>,
     reader: PayloadReader,
+    flame: Option<regia_core::profiling::TaskFlameContext>,
 }
 
 /// Reads, checks and decodes one asset (on a pool thread).
 fn run_job(job: LoadJob) -> LoadOutcome {
+    let _flame = job.flame.map(regia_core::profiling::TaskFlameContext::enter);
     let started = std::time::Instant::now();
     let read = job.reader.read(job.id);
     let read_ns = crate::load_times::since(started);
     let mut outcome = decode_job(job, read);
     outcome.timing.read_ns = read_ns;
+    outcome.timing.start_ns = crate::load_times::at_ns(started);
     outcome
 }
 
@@ -582,6 +642,7 @@ fn decode_job(
     let started = std::time::Instant::now();
     let mut timing = JobTiming {
         kind: job.loader.kind(),
+        start_ns: crate::load_times::at_ns(started),
         ..JobTiming::default()
     };
     if let Ok((bytes, source)) = &read {
@@ -614,6 +675,7 @@ fn decode_job(
             handles: &job.handles,
             loaders: &job.loaders,
             deps: Vec::new(),
+            dep_counts: Vec::new(),
         };
         let (value, bytes) = job.loader.load(payload, &mut ctx)?;
         note_builtin_form(&job.reader, job.type_id, &header, &source);
@@ -621,6 +683,7 @@ fn decode_job(
             value,
             bytes,
             deps: ctx.deps,
+            dep_counts: ctx.dep_counts,
             source,
         })
     })();
@@ -672,6 +735,8 @@ struct GroupRecord {
 struct GroupInner {
     name: String,
     _handles: Vec<Arc<HandleInner>>,
+    /// Dropped strictly after `_handles` so every member's strong count decrements first.
+    _notify: DropNotifier,
 }
 
 /// A handle to a load group ([`AssetServer::load_group`]): it keeps every member loaded, and its
@@ -774,8 +839,9 @@ pub struct HandleReport {
     pub assets: Vec<HandleRow>,
     /// Every live load group, oldest first (not filtered by kind).
     pub groups: Vec<LoadGroupProgress>,
-    /// Reference cycles among loaded assets ([`AssetServer::reference_cycles`]): each keeps its
-    /// members loaded after every outside handle drops. A warning, not filtered by kind.
+    /// Reference cycles among loaded assets ([`AssetServer::reference_cycles`]): listed as a
+    /// warning while loaded; unreachable cycles unload after the grace period (or immediately via
+    /// [`AssetServer::unload_cycles`], ADR-11555). Not filtered by kind.
     pub cycles: Vec<Vec<AssetId>>,
 }
 
@@ -804,6 +870,13 @@ pub(crate) struct GenericAssets {
     budgets: HashMap<TypeId, u64>,
     budget_evictions: Vec<AssetId>,
     reloaded_dependents: Vec<AssetId>,
+    /// True when the loaded dependency graph currently contains at least one cycle. Maintained on
+    /// graph mutations so steady frames with no cycles do zero cycle-collection work.
+    has_cycles: bool,
+    /// True when a load, unload, or pin mutated the graph since the last cycle scan.
+    cycles_dirty: bool,
+    /// Value of `handles.changes` observed at the last cycle scan.
+    last_handle_changes: u64,
 }
 
 impl Default for GenericAssets {
@@ -818,6 +891,7 @@ impl Default for GenericAssets {
             handles: Arc::new(HandleTable {
                 live: Mutex::new(HashMap::new()),
                 releases: Mutex::new(tx),
+                changes: Arc::new(AtomicU64::new(0)),
             }),
             releases: Mutex::new(rx),
             loaded: HashMap::new(),
@@ -834,6 +908,9 @@ impl Default for GenericAssets {
             budgets: HashMap::new(),
             budget_evictions: Vec::new(),
             reloaded_dependents: Vec::new(),
+            has_cycles: false,
+            cycles_dirty: false,
+            last_handle_changes: 0,
         }
     }
 }
@@ -955,6 +1032,7 @@ impl AssetServer {
     pub(super) fn pin_builtin(&mut self, id: AssetId, type_id: TypeId) {
         self.generic.pinned.insert(id);
         self.generic.pending.remove(&id);
+        self.generic.cycles_dirty = true;
         let bytes = self.measure_stored(id, type_id);
         if let Some(meta) = self.generic.loaded.get_mut(&id) {
             meta.cpu_kept = true;
@@ -1003,12 +1081,14 @@ impl AssetServer {
             LoadedMeta {
                 type_id,
                 deps: Vec::new(),
+                dep_counts: Vec::new(),
                 bytes,
                 gpu_bytes,
                 cpu_kept: true,
             },
         );
         self.generic.pinned.insert(id);
+        self.generic.cycles_dirty = true;
         self.load_state.insert(id, LoadState::Loaded);
         true
     }
@@ -1038,7 +1118,9 @@ impl AssetServer {
             .generic
             .handles
             .strong(id, type_id, std::any::type_name::<T>())?;
-        self.generic.pending.remove(&id);
+        if self.generic.pending.remove(&id).is_some() {
+            self.generic.cycles_dirty = true;
+        }
         if !self.generic.loaded.contains_key(&id) && !self.adopt_stored(id, type_id) {
             self.start_generic_load(id, type_id);
         }
@@ -1180,10 +1262,12 @@ impl AssetServer {
             loaders: Arc::clone(&self.generic.loaders),
             handles: Arc::clone(&self.generic.handles),
             reader: self.payload_reader(),
+            flame: regia_core::profiling::TaskFlameContext::capture_current(),
         };
         let task = regia_core::tasks::spawn_io(async move { run_job(job) });
         self.generic.in_flight.push_back(InFlight { id, task });
         self.generic.loads_started += 1;
+        self.generic.cycles_dirty = true;
     }
 
     /// Records a failed first load of `id`.
@@ -1209,6 +1293,7 @@ impl AssetServer {
             result,
             timing,
         } = outcome;
+        self.generic.cycles_dirty = true;
         crate::load_stats::note_load(result.is_ok());
         let was_loaded = self.generic.loaded.contains_key(&id);
         let prepare_started = std::time::Instant::now();
@@ -1223,6 +1308,10 @@ impl AssetServer {
             source: timing.source,
             ok: result.is_ok(),
             seq: 0,
+            start_ns: timing.start_ns,
+            end_ns: crate::load_times::now_ns(),
+            renderer_upload_ns: 0,
+            uploaded_at_ns: 0,
         });
         let result = match result {
             Ok((decoded, gpu_bytes, cpu_kept)) => {
@@ -1235,17 +1324,22 @@ impl AssetServer {
                 }
                 self.note_builtin_slot(type_id, id, true);
                 let deps: Vec<AssetId> = decoded.deps.iter().map(|(d, _)| *d).collect();
+                let had_deps = !deps.is_empty();
                 self.generic.set_edges(id, &deps);
                 self.generic.loaded.insert(
                     id,
                     LoadedMeta {
                         type_id,
                         deps,
+                        dep_counts: decoded.dep_counts,
                         bytes: decoded.bytes,
                         gpu_bytes,
                         cpu_kept,
                     },
                 );
+                if had_deps || self.generic.has_cycles {
+                    self.generic.has_cycles = !self.reference_cycles().is_empty();
+                }
                 self.load_state.insert(id, LoadState::Loaded);
                 self.asset_sources.insert(id, decoded.source);
                 if self.generic.is_grouped(id) {
@@ -1398,6 +1492,8 @@ impl AssetServer {
     /// unloads those whose grace ran out, enforces the memory budgets, and forgets dropped load
     /// groups. [`crate::AssetPlugin`] runs it in `PreUpdate`.
     pub fn update(&mut self) {
+        // Renderer uploads of typed loads reach their rows even when no counted load is live.
+        self.load_times.apply_pending_uploads();
         let g = &self.generic;
         if g.in_flight.is_empty() && g.pending.is_empty() && g.groups.is_empty() && g.loaded.is_empty() {
             return;
@@ -1405,6 +1501,7 @@ impl AssetServer {
         let _span = tracing::info_span!("asset_server_update").entered();
         self.poll_generic_loads();
         self.drain_releases();
+        self.maybe_schedule_unreachable_cycles();
         let mut due: Vec<(u64, AssetId)> = Vec::new();
         for (id, p) in &mut self.generic.pending {
             p.remaining = p.remaining.saturating_sub(1);
@@ -1424,6 +1521,24 @@ impl AssetServer {
         self.check_groups();
     }
 
+    /// Runs [`Self::schedule_unreachable_cycles`] at most once per [`Self::update`], and only when
+    /// a cycle exists and a load, unload, pin, or strong-count change occurred since the last
+    /// scan (ADR-11555).
+    fn maybe_schedule_unreachable_cycles(&mut self) {
+        let changes = self.generic.handles.changes.load(Ordering::Acquire);
+        if !self.generic.has_cycles {
+            self.generic.cycles_dirty = false;
+            self.generic.last_handle_changes = changes;
+            return;
+        }
+        if !self.generic.cycles_dirty && changes == self.generic.last_handle_changes {
+            return;
+        }
+        self.generic.cycles_dirty = false;
+        self.generic.last_handle_changes = changes;
+        self.schedule_unreachable_cycles();
+    }
+
     /// Takes the release notices: a loaded asset with no strong handle left starts its grace.
     fn drain_releases(&mut self) {
         let released: Vec<AssetId> = self.generic.releases.lock().try_iter().collect();
@@ -1438,6 +1553,10 @@ impl AssetServer {
     }
 
     fn schedule_unload(&mut self, id: AssetId) {
+        self.schedule_unload_kind(id, false);
+    }
+
+    fn schedule_unload_kind(&mut self, id: AssetId, from_cycle: bool) {
         if self.generic.pinned.contains(&id) {
             return; // a typed load's uncounted handle keeps it
         }
@@ -1447,9 +1566,103 @@ impl AssetServer {
             slot.insert(PendingUnload {
                 remaining: grace,
                 seq,
+                from_cycle,
             });
             self.generic.release_seq += 1;
         }
+    }
+
+    /// Walks loaded assets from every external root (outside strong handles, pinned built-ins,
+    /// loads in flight, and non-cycle assets still counting down their grace) and returns the
+    /// reachable set along with every unreachable reference cycle (ADR-11555).
+    fn find_unreachable_cycles(&self) -> (HashSet<AssetId>, Vec<Vec<AssetId>>) {
+        let mut internal_refs: HashMap<AssetId, usize> = HashMap::new();
+        for meta in self.generic.loaded.values() {
+            for &(dep, count) in &meta.dep_counts {
+                *internal_refs.entry(dep).or_insert(0) += count;
+            }
+        }
+        let mut reachable: HashSet<AssetId> = HashSet::new();
+        let mut stack: Vec<AssetId> = Vec::new();
+        for &id in self.generic.loaded.keys() {
+            let internal = internal_refs.get(&id).copied().unwrap_or(0);
+            let has_external = self.generic.handles.strong_count(id) > internal;
+            let pinned = self.generic.pinned.contains(&id);
+            let in_flight = self.generic.is_in_flight(id);
+            let normal_pending = self.generic.pending.get(&id).is_some_and(|p| !p.from_cycle);
+            if (has_external || pinned || in_flight || normal_pending) && reachable.insert(id) {
+                stack.push(id);
+            }
+        }
+        while let Some(node) = stack.pop() {
+            if let Some(meta) = self.generic.loaded.get(&node) {
+                for &dep in &meta.deps {
+                    if self.generic.loaded.contains_key(&dep) && reachable.insert(dep) {
+                        stack.push(dep);
+                    }
+                }
+            }
+        }
+        let mut unreachable: Vec<AssetId> = self
+            .generic
+            .loaded
+            .keys()
+            .copied()
+            .filter(|id| !reachable.contains(id))
+            .collect();
+        unreachable.sort_unstable();
+        let cycles = strongly_connected_cycles(&unreachable, |id| {
+            self.generic
+                .loaded
+                .get(&id)
+                .map(|m| m.deps.as_slice())
+                .unwrap_or_default()
+        });
+        (reachable, cycles)
+    }
+
+    /// Schedules unreachable reference cycles for unload after the grace period, and cancels
+    /// cycle-scheduled unloads whose cycle became reachable again (e.g., via [`Self::load`]).
+    fn schedule_unreachable_cycles(&mut self) {
+        let _span = tracing::debug_span!("asset_cycle_check").entered();
+        let (reachable, cycles) = self.find_unreachable_cycles();
+        self.generic
+            .pending
+            .retain(|id, p| !(p.from_cycle && reachable.contains(id)));
+        for cycle in cycles {
+            for id in cycle {
+                self.schedule_unload_kind(id, true);
+            }
+        }
+    }
+
+    /// Detects and immediately unloads every loaded reference cycle that has no outside strong
+    /// handle, pinned asset, or live dependency reaching it (ADR-11555). Returns the unloaded
+    /// cycles (each sorted by id, cycles sorted by first member). Cycles still reachable from an
+    /// outside handle stay loaded.
+    pub fn unload_cycles(&mut self) -> Vec<Vec<AssetId>> {
+        let _span = tracing::info_span!("asset_unload_cycles").entered();
+        self.drain_releases();
+        if !self.generic.has_cycles {
+            return Vec::new();
+        }
+        let (_, cycles) = self.find_unreachable_cycles();
+        if cycles.is_empty() {
+            return cycles;
+        }
+        tracing::warn!(
+            target: "regia_asset",
+            cycles = cycles.len(),
+            "unloading unreachable asset reference cycles"
+        );
+        for cycle in &cycles {
+            for &id in cycle {
+                self.unload_generic(id);
+            }
+        }
+        self.drain_releases();
+        self.generic.has_cycles = !self.reference_cycles().is_empty();
+        cycles
     }
 
     /// Drops a generic asset: its value (and the handles it held), its edges and its state.
@@ -1473,6 +1686,10 @@ impl AssetServer {
         if let Some(prepare) = self.generic.preparers.get(&type_id) {
             prepare.unload(id);
         }
+        if self.generic.has_cycles {
+            self.generic.has_cycles = !self.reference_cycles().is_empty();
+        }
+        self.generic.cycles_dirty = true;
         tracing::debug!(target: "regia_asset", %id, "generic asset unloaded");
     }
 
@@ -1599,6 +1816,9 @@ impl AssetServer {
         weak: &WeakAssetHandle<T>,
     ) -> Option<StrongHandle<T>> {
         if let Some(strong) = weak.upgrade() {
+            if self.generic.pending.remove(&weak.id).is_some() {
+                self.generic.cycles_dirty = true;
+            }
             return Some(strong);
         }
         if !self.generic.loaded.contains_key(&weak.id) {
@@ -1609,7 +1829,9 @@ impl AssetServer {
             .handles
             .strong(weak.id, TypeId::of::<T>(), std::any::type_name::<T>())
             .ok()?;
-        self.generic.pending.remove(&weak.id);
+        if self.generic.pending.remove(&weak.id).is_some() {
+            self.generic.cycles_dirty = true;
+        }
         Some(StrongHandle::from_inner(inner))
     }
 
@@ -1691,6 +1913,7 @@ impl AssetServer {
                 loaders: Arc::clone(&self.generic.loaders),
                 handles: Arc::clone(&self.generic.handles),
                 reader,
+                flame: regia_core::profiling::TaskFlameContext::capture_current(),
             },
             read,
         );
@@ -1791,6 +2014,7 @@ impl AssetServer {
         let inner = Arc::new(GroupInner {
             name: name.clone(),
             _handles: handles,
+            _notify: DropNotifier(Arc::clone(&self.generic.handles.changes)),
         });
         self.generic.groups.push(GroupRecord {
             name,
@@ -1956,7 +2180,7 @@ impl AssetServer {
             .collect();
         let cycles = self.reference_cycles();
         if !cycles.is_empty() {
-            tracing::warn!(target: "regia_asset", cycles = cycles.len(), "assets hold each other in reference cycles; they never unload by count");
+            tracing::warn!(target: "regia_asset", cycles = cycles.len(), "assets hold each other in reference cycles; unreachable cycles unload after the grace period or via unload_cycles");
         }
         HandleReport {
             grace_frames: self.generic.grace,
@@ -1969,8 +2193,10 @@ impl AssetServer {
 
     /// The reference cycles among loaded assets (A needs B, B needs A): the strongly connected
     /// components of the dependency graph with more than one member, found with Tarjan's
-    /// algorithm. Each cycle's members keep each other's handles, so the cycle stays loaded after
-    /// every outside handle drops (ADR-7256). Members in id order; cycles by their first member.
+    /// algorithm. A cycle stays loaded only while an outside strong handle, pinned built-in, or
+    /// live parent reaches it; once unreachable, [`Self::update`] unloads its members after the
+    /// grace period and [`Self::unload_cycles`] unloads them at once (ADR-7256, ADR-11555).
+    /// Members in id order; cycles by their first member.
     #[must_use]
     pub fn reference_cycles(&self) -> Vec<Vec<AssetId>> {
         let mut nodes: Vec<AssetId> = self
@@ -2095,6 +2321,64 @@ fn strongly_connected_cycles<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::RefCell;
+
+    thread_local! {
+        /// `Arc::strong_count` seen by each `publish_strong_gain` on this thread.
+        static STRONG_GAINS: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+    }
+
+    pub(super) fn record_strong_gain(count: usize) {
+        STRONG_GAINS.with(|g| g.borrow_mut().push(count));
+    }
+
+    fn take_strong_gains() -> Vec<usize> {
+        STRONG_GAINS.with(|g| std::mem::take(&mut *g.borrow_mut()))
+    }
+
+    fn test_table() -> (HandleTable, std::sync::mpsc::Receiver<AssetId>) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let table = HandleTable {
+            live: Mutex::new(HashMap::new()),
+            releases: Mutex::new(tx),
+            changes: Arc::new(AtomicU64::new(0)),
+        };
+        (table, rx)
+    }
+
+    /// Every path that adds a strong handle (new table entry, reuse of the live entry, clone,
+    /// weak upgrade) moves the handle-change counter only after the strong count has risen, so a
+    /// cycle scan that reads the new generation also reads the new count.
+    #[test]
+    fn strong_gains_bump_the_change_counter_after_the_count_rises() {
+        let (table, _rx) = test_table();
+        let id = AssetId::new_random();
+        take_strong_gains();
+
+        let first = table.strong(id, TypeId::of::<u32>(), "u32").expect("new");
+        assert_eq!(take_strong_gains(), [1], "new entry");
+        let handle = StrongHandle::<u32>::from_inner(first);
+        assert_eq!(table.changes.load(Ordering::Acquire), 1);
+
+        let reused =
+            StrongHandle::<u32>::from_inner(table.strong(id, TypeId::of::<u32>(), "u32").expect("same"));
+        assert_eq!(take_strong_gains(), [2], "reused live entry");
+
+        let clone = handle.clone();
+        assert_eq!(take_strong_gains(), [3], "clone");
+        assert_eq!(table.changes.load(Ordering::Acquire), 3);
+
+        let weak = handle.downgrade();
+        let upgraded = weak.upgrade().expect("strong handles are live");
+        assert_eq!(take_strong_gains(), [4], "weak upgrade");
+        assert_eq!(table.strong_count(id), 4);
+        assert_eq!(table.changes.load(Ordering::Acquire), 4);
+
+        drop((handle, reused, clone, upgraded));
+        assert_eq!(table.strong_count(id), 0);
+        assert!(take_strong_gains().is_empty(), "drops are not gains");
+        assert_eq!(table.changes.load(Ordering::Acquire), 8, "each drop bumps once");
+    }
 
     #[test]
     fn short_type_names_drop_the_module_path_and_generics() {
@@ -2109,6 +2393,7 @@ mod tests {
         let table = HandleTable {
             live: Mutex::new(HashMap::new()),
             releases: Mutex::new(tx),
+            changes: Arc::new(AtomicU64::new(0)),
         };
         let id = AssetId::new_random();
         let a = table.strong(id, TypeId::of::<u32>(), "u32").expect("new");

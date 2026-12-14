@@ -37,37 +37,18 @@ impl Audio {
             ));
         }
         layout.version = crate::bus::AUDIO_BUSES_FORMAT_VERSION;
-        // KI-AU-019 (ADR-11459): a snapshot the old layout defined and the new one deletes is
-        // forgotten and leaves the stack, so it stops driving the new layout's buses. Snapshots
-        // the host registered outside the layout stay (ADR-11865).
-        let snapshots = self
-            .snapshots
-            .with_layout_snapshots(&self.bus_layout.snapshots, &layout.snapshots);
-        let dropped_active = self.snapshots.active() != snapshots.active();
-        let filters_changed = layout.buses.iter().any(|bus| {
-            self.snapshots.target_filter_cutoff(&bus.name) != snapshots.target_filter_cutoff(&bus.name)
-        });
-        let old_snapshots = std::mem::replace(&mut self.snapshots, snapshots);
         let rebuild = !self.bus_layout.same_tracks(&layout);
         let old = std::mem::replace(&mut self.bus_layout, layout);
-        self.sync_bus_mix(&old);
-        if dropped_active {
-            self.retarget_blends(Duration::ZERO);
-        }
-        if self.suspended {
-            // `resume_output` builds the new tree.
-            return Ok(());
-        }
-        if rebuild {
+        if !self.suspended && rebuild {
             self.retire_voices_for_rebuild();
             let conv = self.convolution_context(self.output_sample_rate);
             match self.backend.build_buses(&self.bus_layout, &conv) {
                 Ok(buses) => self.buses = buses,
                 Err(error) => {
                     tracing::error!(target: "regia_audio", "bus rebuild failed: {error}");
-                    // Keep the tracks that still exist; the old layout describes them.
+                    // Keep the tracks that still exist; the old layout describes them and the
+                    // old snapshot registry stays untouched.
                     self.bus_layout = old;
-                    self.snapshots = old_snapshots;
                     self.sync_bus_mix(&BusLayout::default());
                     // The kept voices play on where they were.
                     self.restart_persistent_voices();
@@ -75,6 +56,30 @@ impl Audio {
                 }
             }
             self.bus_rebuild_count += 1;
+        }
+        // KI-AU-019 (ADR-11459): a snapshot the old layout defined and the new one deletes is
+        // forgotten and leaves the stack, so it stops driving the new layout's buses. Snapshots
+        // the host registered outside the layout stay (ADR-11865). A failed backend rebuild
+        // returns above with the old snapshot registry untouched.
+        let previous_snapshot = self.snapshots.active_snapshot().cloned();
+        let snapshots = self
+            .snapshots
+            .with_layout_snapshots(&old.snapshots, &self.bus_layout.snapshots);
+        let dropped_active = self.snapshots.active() != snapshots.active();
+        let filters_changed = self.bus_layout.buses.iter().any(|bus| {
+            self.snapshots.target_filter_cutoff(&bus.name) != snapshots.target_filter_cutoff(&bus.name)
+        });
+        self.snapshots = snapshots;
+        let snapshot_changed = previous_snapshot.as_ref() != self.snapshots.active_snapshot();
+        self.sync_bus_mix(&old);
+        if snapshot_changed {
+            self.retarget_blends(Duration::ZERO);
+        }
+        if self.suspended {
+            // `resume_output` builds the new tree.
+            return Ok(());
+        }
+        if rebuild {
             self.reapply_bus_state();
             self.reset_emitters_after_rebuild();
             // Voices on a bus the new layout removed have nowhere to play.
@@ -92,7 +97,7 @@ impl Audio {
         } else {
             self.buses.set_layout_levels(&self.bus_layout);
         }
-        if filters_changed || dropped_active {
+        if filters_changed || dropped_active || snapshot_changed {
             self.retarget_filters(Duration::ZERO);
         }
         self.retarget_sends(Duration::ZERO);

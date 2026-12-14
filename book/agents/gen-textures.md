@@ -155,7 +155,7 @@ height_offset, hash }, mesh: { vertices, triangles, hash } }`. `hash` covers the
 `terrain.hash` the 16-bit samples, `mesh.hash` the grid mesh (as `gen.mesh` hashes). `terrain` is
 null for a non-square grid; `terrain_rect` is the same form with the world depth for any grid (a
 rectangle keeps its own width and depth, never padded to a square), the numbers
-`TerrainMap::from_heights` and `TerrainMap::with_world_depth` take.
+`TerrainMap::new` and `TerrainMap::with_world_depth` take.
 
 Limits (`HeightfieldLimits::default()`): side 1025, 32 operations, and an estimated cost of at most
 2^26 work units (`heightfield_work`: an erode costs samples × iterations, a noise fill samples ×

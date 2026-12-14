@@ -81,6 +81,7 @@ mod gi_mode;
 mod gizmos;
 mod glass;
 mod hair;
+mod headless_draw;
 mod hitch;
 mod hwrt;
 mod image;
@@ -433,7 +434,7 @@ pub use dispatch::{LocalReply, call_local};
 pub use events::AgentEventLog;
 pub use hitch::{HitchDrive, HitchSessions};
 pub use net_session::{stats_value as net_stats_value, traffic_value as net_traffic_value};
-pub use playtest::AgentTimeControl;
+pub use playtest::{AgentTimeControl, INJECTED_PAD_DEVICE, INJECTED_PADS};
 pub use procgen::{PlantExportHook, ProcGraphDocRoute, ProcGraphRouteDeny};
 pub use safety::params_hash;
 pub use safety::{AgentConfig, AgentPermissions};
@@ -612,6 +613,15 @@ impl Plugin for AgentPlugin {
                 regia_scene::kind::systems::record_system_access
                     .run_if(regia_scene::kind::systems::record_pending),
             );
+        // A game started muted (`REGIA_PLAY_MUTED=1`, the editor's Game tab clients) stays muted
+        // until `play.mute` unmutes it; the system is idle while not muted.
+        play_view::install_start_muted(
+            app.world_mut(),
+            regia_core::brand::env_var(play_view::START_MUTED_ENV)
+                .ok()
+                .as_deref(),
+        );
+        app.add_systems(Last, play_view::keep_muted.run_if(play_view::play_muted));
         // `app.startup_work`'s snapshot and `memory.idle_ledger`'s frame count (ADR-2987).
         if !app.has_plugin(std::any::type_name::<startup_idle::StartupWorkPlugin>()) {
             app.add_plugins(startup_idle::StartupWorkPlugin);
@@ -639,7 +649,10 @@ impl Plugin for AgentPlugin {
             None => safety::AgentPermissions::default(),
         };
         if permissions.config.read_only {
-            tracing::info!(target: "regia_agent", "read_only mode: mutating calls will be denied");
+            tracing::info!(
+                target: "regia_agent",
+                "read_only mode: every permission class except \"read\" will be denied"
+            );
         }
         app.insert_resource(permissions);
         // A stage change carries the open audit log (ADR-11635): the same file and the same line
@@ -657,16 +670,14 @@ impl Plugin for AgentPlugin {
         }
 
         // `plugin.*` read the project's extensions even when the game linked none of them. A game
-        // with `regia::register_extensions!` installs the plugin itself (specs/57 § 3.1).
+        // with `regia::register_extensions!` installs the plugin itself (specs/57 § 3.1). The
+        // engine's `extensions/` is discovered too, as the editor and a game's dev run do.
         if let Some(project) = &project
             && !app
                 .world()
                 .contains_resource::<regia_framework::extension::ExtensionRegistry>()
         {
-            let mut plugin =
-                regia_framework::extension::ExtensionPlugin::for_project(project.clone(), Vec::new());
-            plugin.reserved_ids = Some(plugins::reserved_namespaces());
-            plugin.build(app);
+            plugins::project_extension_plugin(project).build(app);
         }
 
         // A stage change keeps the server (ADR-11184): the client stays connected, the endpoint
@@ -1399,6 +1410,8 @@ mod terrain_scatter_colliders;
 // Lockstep projectiles and the aim solver: detsim.projectile_simulate, detsim.aim_solve
 // (book/agents/det-projectiles.md, ADR-8509).
 mod det_projectiles;
+// The deterministic articulated mount: detsim.mount_step (book/agents/phys-mount.md, ADR-14257).
+mod det_mount;
 // `net.host_check`: port mapping, port-forward self-check, capacity (book/agents/net-host-check.md,
 // ADR-8370).
 mod net_host_check;
@@ -1484,6 +1497,49 @@ mod log_sharing;
 mod render_forward_variants;
 // `seeing.hdr_check`: NaN / infinity count of the frame's linear HDR colour (book/agents/hdr-check.md, ADR-10908).
 mod hdr_check;
+// `foliage.plant`: a plant's cooked modal model or dynamics source (spec 141 § 12, ADR-10974).
+mod foliage_dynamics;
+// Capsule occlusion by characters (book/agents/capsule-occlusion.md, ADR-11270).
+mod capsule_occlusion;
+// Crowd promotion: `crowd.promote`, `crowd.demote`, `crowd.promotion_status` (ADR-10992).
+mod crowd_promotion;
+// The wind field: `wind.field`, `wind.sample`, `wind.set_field`, `wind.gust`, `wind.add_source`,
+// `wind.remove_source` (book/agents/wind-field.md, ADR-11450).
+mod wind_field;
+// `anim.trail`: a rig's motion trail over a frame range (book/agents/anim-viewport-tools.md, ADR-11447).
+pub mod anim_trail;
+// `physics.v2_vehicle_simulate`: solver-substepped wheeled and tracked vehicles (book/agents/phys-core-vehicles.md, ADR-14303).
+mod phys_core_vehicle;
+
+/// Schema-derived MCP toolsets and method search.
+pub mod toolsets;
+
+// Host undo-history correlation for audit rows (ADR-11271).
+pub use safety::AuditUndoSource;
+// `anim.synthesize` / `anim.synthesize_preview`: motion synthesis from a motion database (ADR-10991).
+pub mod anim_synth;
+// Shadow filter mode and stochastic PCSS: render.get/set_shadow_filter
+// (book/agents/stochastic-soft-shadows.md, ADR-10976).
+mod shadow_filter;
+
+/// Offline crash grouping and release proof primitives (ADR-11298).
+pub mod release_tools;
+
+/// Offline pixel or player proof through the package.parity protocol handler (ADR-11298).
+///
+/// # Errors
+/// The structured parameter, image or rule error documented in book/agents/package-parity.md.
+pub fn package_parity_proof(params: &serde_json::Value) -> Result<serde_json::Value, protocol::RpcError> {
+    package_parity::call(params)
+}
+// Spatial acoustics: tier, room, spectral occlusion, extended sources (ADR-11235).
+mod audio_acoustics;
+// `render.shadow_diagnose`: sun shadow numbers and hint codes (book/agents/shadow-diagnostics.md, ADR-10977).
+mod shadow_diagnose;
+// Animation notify binding table editing and diagnostics (ADR-11403).
+pub mod anim_notify_bindings;
+// Crowd air control: nav.crowd_set_air_control, nav.crowd_set_air_input (ADR-11424).
+mod nav_air;
 // `render.get_fog` / `render.set_fog`: the analytic fog and its linear band (book/agents/fog.md, ADR-11442).
 mod distance_fog;
 // `terrain.tile_atlas`: the map's own per-tile surface on the terrain pass (book/agents/terrain-tile-atlas.md, ADR-11442).
@@ -1496,3 +1552,50 @@ mod platform_robustness;
 mod stage;
 // `material.graph_fallback` / `material.set_graph_fallback`: a graph draw while its set builds (ADR-13210).
 mod material_graph_fallback;
+// New-extension checks and templates shared by `regia plugin new` and the editor (ADR-13147).
+pub mod extension_scaffold;
+
+/// Sparse brick volume agent handlers (ADR-11222).
+pub mod sparse_volumes;
+// Wingman plans and mode-bot orders on a given snapshot: ai.wingman_plan, ai.mode_orders
+// (book/agents/ai-orders.md, ADR-12576).
+mod ai_orders;
+
+// Offline terrain grid tools and tube generation (ADR-12145).
+pub mod terrain_offline;
+
+// External OS-input play planning (ADR-12145).
+pub mod physical_play;
+// Profiler module tables and sampler shared by the editor panel and `profiler.counters` (ADR-12505).
+/// Most counters one `profiler.counters` call may name (`names`).
+pub use profiler::MAX_COUNTER_NAMES as PROFILER_COUNTER_NAMES;
+pub use profiler::modules as profiler_modules;
+// Bandwidth profiler per entity and component: net.profile_bytes, net.bandwidth_entities,
+// net.bandwidth_components (book/agents/net-bandwidth-profiler.md, ADR-3258).
+mod net_byte_profile;
+// `foliage.dynamics`, `foliage.set_dynamics`: the foliage dynamics tier, budgets and counters
+// (spec 141 § 12, ADR-10994).
+mod foliage_runtime;
+// `foliage.auto_rig`, `foliage.adopt`: the auto-rig and the adopt migrator (spec 141 § 9.1, § 11.2, ADR-10995).
+mod foliage_auto_rig;
+pub use foliage_auto_rig::{FoliageAdoptFn, FoliageHookAnswer, FoliageRigHook};
+// `foliage.contacts`, `foliage.push`: the frame's pushers and contacts, and a synthetic pusher
+// (spec 141 § 12, ADR-11019).
+mod foliage_contact;
+// `foliage.trample`, `foliage.clear_trample`: the grass trample field (spec 141 § 12, ADR-11174).
+mod foliage_trample;
+
+mod debris_replay;
+// `physics.capture_probe`: the per-step capture hook over a fixed Strict scene (book/agents/physics-capture.md, ADR-14718).
+mod physics_capture;
+// Deterministic debris: physics.det_debris_step and physics.det_debris_state (book/agents/det-debris.md, ADR-14320).
+mod det_debris;
+// Client-side prediction with rewind: physics.prediction_stats and physics.prediction_inject (book/agents/physics-prediction.md, ADR-14720).
+mod physics_prediction;
+// Physics v2 ragdolls: spawn from skeleton, set per-part strength, read part poses (book/agents/ragdoll-v2.md, ADR-14307).
+mod ragdoll_v2;
+// `anim.dynamics_list`, `anim.dynamics_set_enabled`, `anim.dynamics_bake`: animation dynamics layers
+// (book/agents/anim-dynamics-layer.md, ADR-14316).
+pub mod anim_dynamics;
+// Physics backend selection: physics.backend (book/agents/physics-backend.md, ADR-14796).
+mod physics_backend;

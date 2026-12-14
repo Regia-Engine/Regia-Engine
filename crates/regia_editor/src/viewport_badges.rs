@@ -97,7 +97,8 @@ pub fn icon_filters_json(icons: &IconFilters) -> Value {
 }
 
 /// Applies the `editor.set_viewport` pane-display parameters (`view_mode`, `icon_filters`,
-/// `icon_size`, `icon_opacity`, `exposure`, `exposure_ev`, `screen_percentage`) to pane `pane`.
+/// `icon_size`, `icon_opacity`, `exposure`, `exposure_ev`, `screen_percentage`, `level_audio`,
+/// `level_doppler`, `gizmo_hidden`) to pane `pane`.
 ///
 /// # Errors
 ///
@@ -160,6 +161,17 @@ pub fn apply_display_params(
     if let Some(scale) = percent("screen_percentage", 25.0..=200.0)? {
         display.screen_percentage = scale as u16;
     }
+    for (name, field) in [
+        ("level_audio", &mut display.level_audio),
+        ("level_doppler", &mut display.level_doppler),
+        ("gizmo_hidden", &mut display.gizmo_hidden),
+    ] {
+        match params.get(name) {
+            None | Some(Value::Null) => {}
+            Some(Value::Bool(on)) => *field = *on,
+            Some(_) => return Err(RpcError::invalid_params(format!("`{name}` must be a bool"))),
+        }
+    }
     let ev = match params.get("exposure_ev") {
         None | Some(Value::Null) => None,
         Some(value) => Some(
@@ -202,6 +214,7 @@ pub fn badges_json(layout: &ViewportLayout, settings: &ViewportSettings, pane: u
     json!({
         "pane": pane,
         "realtime_off": !settings.realtime,
+        "gizmo_hidden": layout.display(pane).gizmo_hidden,
         "changed": changed_settings(layout, pane)
             .iter()
             .map(|name| json!({ "setting": name, "label": label(name) }))
@@ -224,6 +237,9 @@ fn viewport_badges(world: &mut World, params: &Value) -> Result<Value, RpcError>
     };
     if params.get("restore_realtime").and_then(Value::as_bool) == Some(true) {
         settings.realtime = true;
+    }
+    if params.get("show_gizmo").and_then(Value::as_bool) == Some(true) {
+        layout.display_mut(pane).gizmo_hidden = false;
     }
     match params.get("reset") {
         None | Some(Value::Null) => {}
@@ -259,8 +275,9 @@ pub fn methods() -> Vec<(regia_agent::schema::MethodSchema, crate::viewport_agen
             description: "The badges of a viewport pane (ADR-7770): realtime_off when the viewport renders only on \
                 change (the default, ADR-10809; the pane then shows no realtime badge, and a Realtime badge while it \
                 renders every frame), and every pane setting that differs from its default (view_mode, quality, exposure, \
-                screen_percentage, show_flags, icons). reset resets one setting or all; restore_realtime turns \
-                realtime back on (the badge's click). Error viewport_badge_unknown_setting.",
+                screen_percentage, show_flags, icons). gizmo_hidden while the pane hides its transform gizmo \
+                (gizmo.toggle_pane); show_gizmo shows it again (that badge's click). reset resets one setting or all; \
+                restore_realtime turns realtime back on (the badge's click). Error viewport_badge_unknown_setting.",
             params: &[
                 ParamSchema {
                     name: "pane",
@@ -280,8 +297,14 @@ pub fn methods() -> Vec<(regia_agent::schema::MethodSchema, crate::viewport_agen
                     required: false,
                     description: "Turn realtime rendering back on.",
                 },
+                ParamSchema {
+                    name: "show_gizmo",
+                    kind: "boolean",
+                    required: false,
+                    description: "Show the pane's hidden transform gizmo again (the Gizmo hidden badge's click).",
+                },
             ],
-            result: "{ pane, realtime_off, changed: [{ setting, label }] }",
+            result: "{ pane, realtime_off, gizmo_hidden, changed: [{ setting, label }] }",
             mutating: false,
             permission: Permission::Read,
         },
@@ -298,6 +321,9 @@ pub struct BadgeActions {
     pub stop_realtime: bool,
     /// Settings to reset (`all` for Reset all).
     pub reset: Vec<&'static str>,
+    /// The "Gizmo hidden" badge was clicked: show the pane's transform gizmo again
+    /// (`editor.viewport_badges { show_gizmo }`).
+    pub show_gizmo: bool,
 }
 
 /// Draws pane `pane`'s badges at the bottom left of `rect` and returns what was clicked. Buttons
@@ -313,7 +339,8 @@ pub fn draw_badges(
 ) -> BadgeActions {
     let mut actions = BadgeActions::default();
     let changed = changed_settings(layout, pane);
-    if !realtime && changed.is_empty() {
+    let gizmo_hidden = layout.display(pane).gizmo_hidden;
+    if !realtime && changed.is_empty() && !gizmo_hidden {
         return actions;
     }
     let area = egui::Rect::from_min_max(
@@ -337,6 +364,17 @@ pub fn draw_badges(
             .clicked()
     {
         actions.stop_realtime = true;
+    }
+    if gizmo_hidden
+        && child
+            .button(egui::RichText::new(tr!("ed-viewport-badges-gizmo-hidden", "Gizmo hidden")).color(warn))
+            .on_hover_text(tr!(
+                "ed-viewport-badges-gizmo-hidden-hint",
+                "This pane hides the transform gizmo; click to show it"
+            ))
+            .clicked()
+    {
+        actions.show_gizmo = true;
     }
     if !changed.is_empty() {
         let title = format!("⚠ {} changed", changed.len());
@@ -391,6 +429,10 @@ pub fn apply_actions(
     }
     if actions.stop_realtime && settings.realtime {
         settings.realtime = false;
+        changed = true;
+    }
+    if actions.show_gizmo && layout.display(pane).gizmo_hidden {
+        layout.display_mut(pane).gizmo_hidden = false;
         changed = true;
     }
     for name in &actions.reset {

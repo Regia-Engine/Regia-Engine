@@ -6,7 +6,8 @@
 //!
 //! 1. **Host extension methods** (§ 5, `| Extension method | Registered by | Agent page |`): every
 //!    `MethodSchema { name: "area.name", .. }` literal in non-test code under `crates/*/src` that is
-//!    not a runtime schema method has a row naming its crate, a page that names it as a whole token,
+//!    not a runtime schema method (and every alias renamed from such a row with
+//!    `alias.name = "area.name";`) has a row naming its crate, a page that names it as a whole token,
 //!    and a test-code string literal that calls it. A row for a method nothing registers is stale.
 //! 2. **Cargo features** (§ 1, `| Crate | Feature | What it does | Page |`): every `[features]` key of
 //!    every `crates/*/Cargo.toml` is a backticked token of the Feature cell of a row for its crate,
@@ -757,10 +758,45 @@ fn constructor_call_names(text: &str) -> Vec<String> {
 
 /// Every method name a schema row in `text` declares: the top-level `name: "..."` of each
 /// `MethodSchema { .. }` literal, then the first argument of each same-file constructor call
-/// ([`constructor_call_names`]).
+/// ([`constructor_call_names`]), then each alias renamed from a copied row
+/// ([`alias_assignment_names`]).
 pub(crate) fn method_schema_names(text: &str) -> Vec<String> {
     let mut names = method_schema_literal_names(text);
     names.extend(constructor_call_names(text));
+    if !names.is_empty() {
+        names.extend(alias_assignment_names(text));
+    }
+    names
+}
+
+/// The method names of aliases made by copying a schema row and renaming it
+/// (`let mut alias = rows[0].0.clone(); alias.name = "agent.panel";`, ADR-11271): each
+/// `<place>.name = "<area>.<name>";` statement. The literal must end the statement, as a
+/// `&'static str` field assignment does, so `x.name = "a.b".into();` (an owned `String` field of
+/// some other type) is not one. [`method_schema_names`] only takes these from a file that also
+/// declares a schema row.
+fn alias_assignment_names(text: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    for_each_ident(text, |at, end| {
+        if &text[at..end] != "name" || !text[..at].trim_end().ends_with('.') {
+            return;
+        }
+        let eq = skip_ws_and_comments(text, end);
+        if !text[eq..].starts_with('=') || text[eq..].starts_with("==") {
+            return;
+        }
+        let value = skip_ws_and_comments(text, eq + 1);
+        let Some((after, literal)) = take_string(text, value) else {
+            return;
+        };
+        let is_method_name = literal.contains('.')
+            && literal
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'.');
+        if is_method_name && text[skip_ws_and_comments(text, after)..].starts_with(';') {
+            names.push(literal);
+        }
+    });
     names
 }
 
@@ -2093,6 +2129,28 @@ mod tests {
         "#;
         assert_eq!(schema_constructors(src).into_iter().collect::<Vec<_>>(), ["m"]);
         assert_eq!(method_schema_names(src), ["editor.anim_open", "editor.anim_save"]);
+    }
+
+    #[test]
+    fn a_renamed_row_copy_is_an_alias_method() {
+        let src = r#"
+            fn rows() -> Vec<(MethodSchema, Handler)> {
+                let mut methods = vec![(MethodSchema { name: "editor.agent_sessions", tool: "x" }, h)];
+                let mut alias = methods[0].0.clone();
+                alias.name = "agent.panel";
+                alias.tool = "agent_panel";
+                if alias.name == "not.assigned" {}
+                other.name = "not.static_str".into();
+                label.name = "Plain words";
+                // alias.name = "in.comment";
+                methods.push((alias, h));
+                methods
+            }
+        "#;
+        assert_eq!(method_schema_names(src), ["editor.agent_sessions", "agent.panel"]);
+        // A file that declares no schema row contributes no alias: `x.name = "a.b";` alone is
+        // some other struct.
+        assert!(method_schema_names("fn f() { x.name = \"a.b\"; }").is_empty());
     }
 
     #[test]

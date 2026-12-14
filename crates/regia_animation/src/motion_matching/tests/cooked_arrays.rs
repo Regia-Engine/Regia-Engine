@@ -48,12 +48,12 @@ fn stop_db() -> (MotionDatabase, Vec<AnimationClip>) {
 
 #[test]
 fn the_cooked_payload_carries_the_clip_speed_and_arc_length_arrays() {
-    assert_eq!(COOKED_MOTIONDB_VERSION, 3);
+    assert_eq!(COOKED_MOTIONDB_VERSION, 4);
     let db = source_db();
     let payload = db.to_cooked_payload().expect("cook");
     assert_eq!(
         MotionDatabase::cooked_payload_version(&payload).expect("version"),
-        3
+        COOKED_MOTIONDB_VERSION
     );
     let loaded = MotionDatabase::from_cooked_payload(&payload).expect("load");
     let speeds = loaded.clip_speeds();
@@ -223,6 +223,119 @@ fn an_older_cooked_database_migrates_to_the_current_version() {
     ));
     // A newer payload is refused by the migrator as by the loader.
     assert!(migrate_cooked_motiondb(&[0u8; 4]).is_err());
+}
+
+/// A version-3 payload (arc lengths, no host list) loads and rewrites at version 4. A payload
+/// one version past the current one is refused.
+#[test]
+fn motiondb_cooked_v3_upgrades_to_v4() {
+    let db = source_db();
+    let fresh = db.to_cooked_payload().expect("cook");
+    let v3 = db.to_cooked_payload_v3().expect("v3 layout");
+    assert_eq!(MotionDatabase::cooked_payload_version(&v3).expect("v"), 3);
+    let loaded = MotionDatabase::from_cooked_payload(&v3).expect("v3 loads");
+    assert!(loaded.host_distance_clips().is_empty());
+    assert!(loaded.cooked_arc_lengths(2).is_some());
+    let migrated = migrate_cooked_motiondb(&v3).expect("migrate");
+    assert_eq!(
+        MotionDatabase::cooked_payload_version(&migrated).expect("v"),
+        COOKED_MOTIONDB_VERSION
+    );
+    let mut upgraded = MotionDatabase::from_cooked_payload(&migrated).expect("load");
+    assert_eq!(upgraded.clip_speeds(), loaded.clip_speeds());
+    assert_eq!(
+        upgraded.cooked_arc_lengths(2).expect("kept").distances,
+        loaded.cooked_arc_lengths(2).expect("v3 arrays").distances
+    );
+    upgraded
+        .bake_arc_lengths(&skeleton(), &entry_clips())
+        .expect("bake");
+    assert!(upgraded.host_distance_clips().is_empty());
+    assert_eq!(upgraded.to_cooked_payload().expect("cook"), fresh);
+
+    let future = payload_at_version(&fresh, 5);
+    assert_eq!(
+        MotionDatabase::from_cooked_payload(&future).expect_err("refuse"),
+        MotionMatchError::UnsupportedFormatVersion {
+            found: 5,
+            supported: COOKED_MOTIONDB_VERSION
+        }
+    );
+    assert!(migrate_cooked_motiondb(&future).is_err());
+}
+
+/// Copy `payload` with its postcard version byte replaced and the content hash recomputed.
+fn payload_at_version(payload: &[u8], version: u8) -> Vec<u8> {
+    let mut body = payload[..payload.len() - 8].to_vec();
+    body[0] = version;
+    let mut hash = super::super::Fnv1a::new();
+    hash.write(&body);
+    body.extend_from_slice(&hash.finish().to_le_bytes());
+    body
+}
+
+/// A clip named at bake time keeps arc lengths without `distance_matched`, round-trips through
+/// version 4, and the player samples the same table when the array is absent.
+#[test]
+fn a_named_clip_stores_arc_lengths_without_the_flag() {
+    let (db, clips) = stop_db();
+    let walk_index = db
+        .clips()
+        .iter()
+        .position(|clip| clip.name == "walk")
+        .expect("walk");
+    assert!(db.clips()[0].distance_matched && db.clips()[1].distance_matched);
+    assert!(!db.clips()[walk_index].distance_matched);
+    assert!(db.cooked_arc_lengths(walk_index).is_none());
+
+    let mut named = db.clone();
+    named
+        .bake_named_distance_clips(&skeleton(), &clips, &["walk".into(), "walk".into()])
+        .expect("bake");
+    assert_eq!(named.host_distance_clips(), &[walk_index as u32]);
+    assert!(named.cooked_arc_lengths(0).is_some());
+    assert!(named.cooked_arc_lengths(1).is_some());
+    let walk_arrays = named.cooked_arc_lengths(walk_index).expect("walk arrays").clone();
+
+    let loaded =
+        MotionDatabase::from_cooked_payload(&named.to_cooked_payload().expect("cook")).expect("load");
+    assert_eq!(loaded.host_distance_clips(), &[walk_index as u32]);
+    assert_eq!(
+        loaded
+            .cooked_arc_lengths(walk_index)
+            .expect("round trip")
+            .distances,
+        walk_arrays.distances
+    );
+    let v3 = named.to_cooked_payload_v3().expect("v3");
+    let from_v3 = MotionDatabase::from_cooked_payload(&v3).expect("v3");
+    assert!(from_v3.host_distance_clips().is_empty());
+    assert!(from_v3.cooked_arc_lengths(walk_index).is_none());
+    assert!(from_v3.cooked_arc_lengths(0).is_some());
+
+    let bones = Arc::new(skeleton());
+    let shared: Arc<[AnimationClip]> = Arc::from(clips.clone());
+    let mut cooked_player = MotionMatchPlayer::new(shared.clone(), bones.clone());
+    let mut sampled_player = MotionMatchPlayer::new(shared, bones);
+    cooked_player.warps.distance_clips = vec![walk_index];
+    sampled_player.warps.distance_clips = vec![walk_index];
+    assert_eq!(
+        cooked_player.arc_table(&loaded, walk_index).cloned(),
+        sampled_player.arc_table(&db, walk_index).cloned()
+    );
+
+    assert!(matches!(
+        named.bake_named_distance_clips(&skeleton(), &clips, &[String::new()]),
+        Err(MotionMatchError::UnknownClip { clip, .. }) if clip.is_empty()
+    ));
+    assert!(matches!(
+        named.bake_named_distance_clips(&skeleton(), &clips, &["nope".into()]),
+        Err(MotionMatchError::UnknownClip { clip, .. }) if clip == "nope"
+    ));
+    // A later bake of only the flagged clips drops the host list.
+    named.bake_arc_lengths(&skeleton(), &clips).expect("flagged");
+    assert!(named.host_distance_clips().is_empty());
+    assert!(named.cooked_arc_lengths(walk_index).is_none());
 }
 
 #[test]

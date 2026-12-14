@@ -96,6 +96,11 @@ pub fn panel(ui: &mut egui::Ui, world: &mut World) {
                         }
                     }
                 });
+            if session["attention"] == true
+                && actions::action_button(ui, &actions::AGENT_ACKNOWLEDGE).clicked()
+            {
+                action = Some(json!({"action":"acknowledge", "session":id}));
+            }
             if actions::action_enabled(ui, session["running"] == true, &actions::AGENT_STOP, None).clicked() {
                 action = Some(json!({"action":"stop", "session":id}));
             }

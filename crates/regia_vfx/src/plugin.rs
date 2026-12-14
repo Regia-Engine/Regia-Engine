@@ -693,8 +693,9 @@ fn apply_effect_requests(
             .is_none()
         {
             if scene.library().index(&scene.resolve(&req.effect)).is_some() {
-                // A per-system cap refused it (ADR-3275); counted in the significance stats.
-                tracing::debug!(target: "regia_vfx", "effect '{}' refused by its system cap", req.effect);
+                // A spawn cap refused it (ADR-3275, ADR-11146); flash-gate refusals
+                // do not contribute to the per-system significance counters.
+                tracing::debug!(target: "regia_vfx", "effect '{}' refused by a runtime spawn cap", req.effect);
             } else {
                 tracing::warn!(target: "regia_vfx", "unknown effect '{}'", req.effect);
             }

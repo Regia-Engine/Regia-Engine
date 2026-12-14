@@ -4,9 +4,10 @@
 //! Runs the prebuilt `showcase` host headless on one pinned card, once per quality tier, and
 //! plays each camera *view* of the scene's views file through `render.out_start { timings: true }`
 //! at the table's resolution (default 2560x1440). The host records the wall milliseconds of each
-//! delivered frame's render and readback (`render_ms` in the render-out manifest); this command
-//! turns them into per-view min / average / max fps and p99 frame time and writes
-//! `showcase-table.md` and `showcase-table.json`.
+//! delivered frame's render and readback (`render_ms` in the render-out manifest) and each frame's
+//! GPU-timestamp frame time (`gpu_ms`, ADR-12512); this command turns them into per-view min /
+//! average / max fps and p50 / p99 frame time, plus the GPU p50 / p99 a frame budget is judged on
+//! (specs/27 § 2.5), and writes `showcase-table.md` and `showcase-table.json`.
 //!
 //! The run follows the card rules of `gpu-bench`: `REGIA_GPU_INDEX` names the card (6 is refused),
 //! the host runs under the card's two locks (`gpu_bench::flock_args`), and `REGIA_GPU_UUID` (when
@@ -185,6 +186,21 @@ pub fn render_ms_from_manifest(text: &str, expected: usize) -> Result<Vec<f64>> 
         bail!("manifest `render_ms` values must be finite and positive");
     }
     Ok(ms)
+}
+
+/// Reads the GPU-timestamp frame times (`gpu_ms`) of a render-out manifest: the frames that published a
+/// sample, or `None` when the host recorded none (no `TIMESTAMP_QUERY`, or a host older than the field).
+#[must_use]
+pub fn gpu_ms_from_manifest(text: &str) -> Option<Vec<f64>> {
+    let doc: Value = serde_json::from_str(text).ok()?;
+    let ms: Vec<f64> = doc
+        .get("gpu_ms")?
+        .as_array()?
+        .iter()
+        .filter_map(Value::as_f64)
+        .filter(|ms| ms.is_finite() && *ms > 0.0)
+        .collect();
+    (!ms.is_empty()).then_some(ms)
 }
 
 fn default_bin(workspace: &Path) -> PathBuf {
@@ -519,11 +535,12 @@ fn measure_tier_in(ctx: &Ctx<'_>, tier: &Tier, stamp: &mut Stamp, project: &Path
     for view in views {
         let note_row = |note: String| not_run(tier, view, &note);
         match measure_view(&mut client, project, view, args, size, &mut host.0) {
-            Ok(ms) => match view_stats(&ms) {
+            Ok((ms, gpu)) => match view_stats(&ms) {
                 Some(stats) => rows.push(Row {
                     tier: tier.name.to_owned(),
                     view: view.name.clone(),
                     stats: Some(stats),
+                    gpu: gpu.as_deref().and_then(view_stats),
                     note: override_note.clone(),
                 }),
                 None => rows.push(note_row("no usable frame times".into())),
@@ -624,7 +641,7 @@ fn measure_view(
     args: &TableArgs,
     size: (u32, u32),
     child: &mut Child,
-) -> Result<Vec<f64>> {
+) -> Result<(Vec<f64>, Option<Vec<f64>>)> {
     let out = project.join(format!("view-{}", view.name));
     let mut path_params = view.params.clone();
     if let Some(object) = path_params.as_object_mut() {
@@ -665,8 +682,9 @@ fn measure_view(
     let manifest =
         fs::read_to_string(out.join("v_render_out.json")).context("cannot read the render-out manifest")?;
     let ms = render_ms_from_manifest(&manifest, args.frames as usize);
+    let gpu = gpu_ms_from_manifest(&manifest);
     let _ = fs::remove_dir_all(&out);
-    ms
+    ms.map(|ms| (ms, gpu))
 }
 
 #[cfg(test)]
@@ -968,6 +986,18 @@ mod tests {
     }
 
     #[test]
+    fn gpu_ms_keeps_the_frames_that_published_a_sample() {
+        let doc = json!({"status": "done", "render_ms": [9.0, 9.0, 9.0], "gpu_ms": [null, 4.5, 3.25]});
+        assert_eq!(gpu_ms_from_manifest(&doc.to_string()), Some(vec![4.5, 3.25]));
+        for gpu_ms in [json!(null), json!([]), json!([null, 0.0, -1.0]), json!("4.5")] {
+            let doc = json!({"status": "done", "gpu_ms": gpu_ms}).to_string();
+            assert_eq!(gpu_ms_from_manifest(&doc), None, "{doc}");
+        }
+        assert_eq!(gpu_ms_from_manifest(&json!({"status": "done"}).to_string()), None);
+        assert_eq!(gpu_ms_from_manifest("not json"), None);
+    }
+
+    #[test]
     fn the_shipped_example_views_parse_and_cover_the_default_run() {
         let path =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../samples/showcase/example_scene/perf_views.json");
@@ -1007,7 +1037,10 @@ mod tests {
             .collect();
         let md = markdown(&stamp(), &tiers, &views, &rows);
         assert!(
-            md.contains("| canopy | not run | not run | not run | not run | not run | not run | dry run |")
+            md.contains(
+                "| canopy | not run | not run | not run | not run | not run | not run | not recorded | not recorded | dry run |"
+            ),
+            "{md}"
         );
         assert!(md.contains("- GPU: not run"));
         assert!(md.contains("Driver: not recorded"));
@@ -1031,6 +1064,7 @@ mod tests {
             tier: "high".into(),
             view: "canopy".into(),
             stats: Some(stats),
+            gpu: None,
             note: String::new(),
         }];
         let mut s = stamp();

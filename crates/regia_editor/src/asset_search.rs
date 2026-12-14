@@ -72,11 +72,24 @@ pub enum AssetState {
     /// Its `.meta` provenance waits for a review (made by an agent or a generator, or the
     /// provenance policy asks for one).
     Review,
+    /// The orphan validator (`orphaned_assets`) finds no path to it from the project's roots
+    /// (entry levels, package roots and convention roots); computed on a worker
+    /// (`crate::content_unused`).
+    Unused,
+    /// One of the assets opened most recently (`crate::content_unused::RecentAssets`).
+    Recent,
 }
 
 impl AssetState {
     /// Every state, in chip order.
-    pub const ALL: [Self; 4] = [Self::Modified, Self::Unreferenced, Self::Problem, Self::Review];
+    pub const ALL: [Self; 6] = [
+        Self::Modified,
+        Self::Unreferenced,
+        Self::Problem,
+        Self::Review,
+        Self::Unused,
+        Self::Recent,
+    ];
 
     /// The `is:` word and protocol name.
     #[must_use]
@@ -86,6 +99,8 @@ impl AssetState {
             Self::Unreferenced => "unreferenced",
             Self::Problem => "problem",
             Self::Review => "review",
+            Self::Unused => "unused",
+            Self::Recent => "recent",
         }
     }
 
@@ -97,6 +112,8 @@ impl AssetState {
             Self::Unreferenced => "Unreferenced",
             Self::Problem => "Has problems",
             Self::Review => "Review pending",
+            Self::Unused => "Unused",
+            Self::Recent => "Recently opened",
         }
     }
 

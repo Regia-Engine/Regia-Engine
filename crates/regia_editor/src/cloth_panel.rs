@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 // Original code (spec 55 § 6, ADR-2884). The paint edits are `regia_physics::cloth::maps`
 // (spec 55 § 3.4) through `regia_agent::cloth::edit_cloth_map`, the core
-// `physics.cloth_edit_map` runs; the stroke spacing and the ramp are plain interpolation.
+// `physics.cloth_edit_map` runs.
 
 //! The cloth inspector and paint mode (spec 55 § 6, ADR-2884): a `.cloth.ron` (or `.soft.ron`)
 //! opened from the project, edited through its own types (`ClothSource` / `SoftSource`) and
@@ -32,12 +32,12 @@ use std::sync::Arc;
 use regia::physics::cloth::asset::{
     ClothSource, MAP_NAMES, SelfCollisionSetting, SoftModelSource, SoftSource, WindSetting, vertex_normals,
 };
-use regia::physics::cloth::maps::{Falloff, MapEdit};
+use regia::physics::cloth::maps::MapEdit;
 use regia::physics::cloth::presets::ClothPreset;
 use regia::physics::cloth::{ClothAsset, ClothParams, ClothSet, ClothSolver, PoseTarget, SnapshotKind};
 use regia_agent::protocol::RpcError;
 use regia_agent::schema::{MethodSchema, ParamSchema, Permission};
-use regia_core::math::{Affine3A, Quat, Vec3};
+use regia_core::math::{Affine3A, Quat, Vec2, Vec3};
 use regia_ecs::prelude::*;
 use regia_ecs::reflect::PartialReflect;
 use regia_framework::cloth::{ClothBodyProxy, ClothGlueState, ClothSimSource, ProxyShape, SoftSimSource};
@@ -47,7 +47,12 @@ use serde_json::{Value, json};
 use crate::audio_gizmo::Segment;
 use crate::command::{EditorCommand, SetProperty, UndoStack};
 use crate::data_panels::{PanelError, confined, from_rpc, write_atomic};
+use crate::editor_jobs::WorkerJob;
+use crate::mesh_brush::{self, Brush, BrushRay, Dab, Falloff, Stroke, StrokeError};
 use crate::viewport_agent::Handler;
+use crate::views::{ViewCamera, ViewKind};
+
+pub use crate::mesh_brush::{MAX_STROKE_DABS, MAX_STROKE_POINTS};
 
 const HINT: &str = "see book/agents/cloth.md";
 const PREFIX: &str = "cloth_panel";
@@ -56,10 +61,6 @@ const SUFFIXES: &[&str] = &[".cloth.ron", ".soft.ron"];
 pub const PREVIEW_STEP: f32 = 1.0 / 60.0;
 /// Most preview steps one agent call may run.
 pub const MAX_PREVIEW_STEPS: u32 = 600;
-/// Most points in one paint stroke.
-pub const MAX_STROKE_POINTS: usize = 4096;
-/// Most dabs one stroke may expand to.
-pub const MAX_STROKE_DABS: usize = 16_384;
 /// Most selected vertices the gizmos draw.
 pub const MAX_SELECTED: usize = 1024;
 /// Side of a `standoff` plane gizmo (m).
@@ -491,7 +492,7 @@ impl Default for ClothBrush {
 }
 
 impl ClothBrush {
-    fn check(&self) -> Result<(), PanelError> {
+    fn checked_brush(&self) -> Result<Brush, PanelError> {
         if !MAP_NAMES.contains(&self.map.as_str()) {
             return Err(err(
                 "bad_value",
@@ -503,31 +504,36 @@ impl ClothBrush {
             ));
         }
         finite(self.value, "value")?;
-        if finite(self.radius, "radius")? <= 0.0 {
-            return Err(err("bad_value", "`radius` must be positive"));
-        }
-        if !(0.0..=1.0).contains(&finite(self.strength, "strength")?) {
-            return Err(err("bad_value", "`strength` must be in 0..=1"));
-        }
-        if let Some(s) = self.spacing
-            && finite(s, "spacing")? < 0.0
-        {
-            return Err(err("bad_value", "`spacing` must not be negative"));
-        }
-        Ok(())
+        Brush::new(self.radius, self.falloff, self.spacing, self.strength).map_err(stroke_error)
     }
 
     /// The `Sphere` edit of one dab at `center` (model space, rest pose).
     #[must_use]
     pub fn dab(&self, center: [f32; 3]) -> MapEdit {
-        MapEdit::Sphere {
-            center,
-            radius: self.radius,
-            value: self.value,
-            falloff: self.falloff,
-            strength: self.strength,
-        }
+        sphere_edit(
+            self.value,
+            Dab {
+                position: Vec3::from_array(center),
+                radius: self.radius,
+                falloff: self.falloff,
+                strength: self.strength,
+            },
+        )
     }
+}
+
+fn sphere_edit(value: f32, dab: Dab) -> MapEdit {
+    MapEdit::Sphere {
+        value,
+        center: dab.position.to_array(),
+        radius: dab.radius,
+        falloff: dab.falloff,
+        strength: dab.strength,
+    }
+}
+
+fn stroke_error(error: StrokeError) -> PanelError {
+    err("bad_value", error.to_string())
 }
 
 /// The dab centers of a stroke through `points`: every point, and between two consecutive points
@@ -535,44 +541,30 @@ impl ClothBrush {
 /// same points give the same dabs.
 ///
 /// # Errors
-/// `cloth_panel_bad_value` for no points, a non-finite point, too many points or dabs.
+/// `cloth_panel_bad_value` for invalid input or a stroke exceeding the point or dab limits.
 pub fn stroke_dabs(points: &[[f32; 3]], spacing: f32) -> Result<Vec<[f32; 3]>, PanelError> {
-    if points.is_empty() {
-        return Err(err("bad_value", "a stroke needs at least one point"));
+    let brush = Brush::new(1.0, Falloff::Hard, Some(spacing), 1.0).map_err(stroke_error)?;
+    let stroke = model_stroke(points, &[])?;
+    Ok(stroke
+        .dabs(brush)
+        .map_err(stroke_error)?
+        .into_iter()
+        .map(|dab| dab.position.to_array())
+        .collect())
+}
+
+fn model_stroke(points: &[[f32; 3]], pressures: &[f32]) -> Result<Stroke, PanelError> {
+    let mut stroke = Stroke::default();
+    for (i, point) in points.iter().enumerate() {
+        stroke
+            .push(Vec3::from_array(*point), pressure_at(pressures, i))
+            .map_err(stroke_error)?;
     }
-    if points.len() > MAX_STROKE_POINTS {
-        return Err(err(
-            "bad_value",
-            format!("a stroke has at most {MAX_STROKE_POINTS} points"),
-        ));
-    }
-    if points.iter().flatten().any(|v| !v.is_finite()) {
-        return Err(err("bad_value", "stroke points must be finite"));
-    }
-    let mut out = vec![points[0]];
-    for pair in points.windows(2) {
-        let (a, b) = (Vec3::from_array(pair[0]), Vec3::from_array(pair[1]));
-        if spacing > 0.0 {
-            let steps = (a.distance(b) / spacing).ceil();
-            // Capped so a far point cannot run away; the dab cap below refuses the stroke anyway.
-            let steps = if steps.is_finite() {
-                steps.min(MAX_STROKE_DABS as f32) as usize
-            } else {
-                1
-            };
-            for k in 1..steps {
-                out.push(a.lerp(b, k as f32 / steps as f32).to_array());
-            }
-        }
-        out.push(pair[1]);
-        if out.len() > MAX_STROKE_DABS {
-            return Err(err(
-                "bad_value",
-                format!("a stroke expands to at most {MAX_STROKE_DABS} dabs"),
-            ));
-        }
-    }
-    Ok(out)
+    Ok(stroke)
+}
+
+fn pressure_at(pressures: &[f32], index: usize) -> f32 {
+    pressures.get(index).copied().unwrap_or(1.0)
 }
 
 /// The open file and its sim mesh.
@@ -652,7 +644,11 @@ pub struct ClothPanel {
     strokes: u64,
     /// The egui frame the preview last stepped in (egui may run a frame's UI more than once).
     ticked_frame: Option<u64>,
-    stroke: Vec<[f32; 3]>,
+    stroke: Stroke,
+    stroke_pane: Option<egui::Id>,
+    stroke_target: Option<Entity>,
+    stroke_frame: Option<u64>,
+    stroke_pressure: f32,
     path_input: String,
 }
 
@@ -671,7 +667,11 @@ impl Default for ClothPanel {
             error: None,
             strokes: 0,
             ticked_frame: None,
-            stroke: Vec::new(),
+            stroke: Stroke::default(),
+            stroke_pane: None,
+            stroke_target: None,
+            stroke_frame: None,
+            stroke_pressure: 1.0,
             path_input: String::new(),
         }
     }
@@ -761,6 +761,8 @@ pub fn open_file(world: &mut World, path: &str) -> Result<(), PanelError> {
     panel.selected.clear();
     panel.preview = None;
     panel.simulate = false;
+    panel.stroke = Stroke::default();
+    panel.stroke_pane = None;
     panel.error = None;
     Ok(())
 }
@@ -847,6 +849,7 @@ pub fn save_file(world: &mut World) -> Result<usize, PanelError> {
 
 #[derive(Clone)]
 struct Snapshot {
+    path: String,
     source: PanelSource,
     asset: Option<Arc<ClothAsset>>,
 }
@@ -870,7 +873,7 @@ impl ClothDocEdit {
             regia_agent::cloth::share_cloth_asset(world, &entities, asset);
         }
         let mut panel = panel_mut(world);
-        if let Some(doc) = panel.doc.as_mut() {
+        if let Some(doc) = panel.doc.as_mut().filter(|doc| doc.path == snap.path) {
             doc.source = snap.source.clone();
             if snap.asset.is_some() {
                 doc.asset.clone_from(&snap.asset);
@@ -894,7 +897,7 @@ impl EditorCommand for ClothDocEdit {
         let Some(next) = (next as &dyn std::any::Any).downcast_ref::<ClothDocEdit>() else {
             return false;
         };
-        if self.key.is_some() && self.key == next.key {
+        if self.key.is_some() && self.key == next.key && self.after.path == next.before.path {
             self.after = next.after.clone();
             true
         } else {
@@ -912,6 +915,7 @@ fn snapshot(world: &World) -> Result<Snapshot, PanelError> {
         .get_resource::<ClothPanel>()
         .and_then(|p| p.doc.as_ref())
         .map(|d| Snapshot {
+            path: d.path.clone(),
             source: d.source.clone(),
             asset: d.asset.clone(),
         })
@@ -1028,8 +1032,7 @@ pub fn edit_instance(world: &mut World, change: &InstanceChange) -> Result<bool,
 /// What one paint stroke did.
 #[derive(Clone, Debug, PartialEq)]
 pub struct StrokeResult {
-    /// The dab centers (model space): replaying them as `physics.cloth_edit_map` `sphere` edits
-    /// with the same brush gives the same map.
+    /// The dab centers in the rest mesh's model space.
     pub dabs: Vec<[f32; 3]>,
     /// LOD 0 values that differ from before the stroke.
     pub changed: usize,
@@ -1051,7 +1054,17 @@ pub fn paint_stroke(
     points: &[[f32; 3]],
     brush: &ClothBrush,
 ) -> Result<StrokeResult, PanelError> {
-    brush.check()?;
+    paint_samples(world, &model_stroke(points, &[])?, brush)
+}
+
+struct PreparedPaint {
+    before: Snapshot,
+    after: Option<Snapshot>,
+    dabs: Vec<[f32; 3]>,
+    changed: usize,
+}
+
+fn paint_base(world: &World) -> Result<Snapshot, PanelError> {
     let before = snapshot(world)?;
     let PanelSource::Cloth(_) = &before.source else {
         return Err(err(
@@ -1059,7 +1072,7 @@ pub fn paint_stroke(
             "paint works on cloth; a soft body has no paintable maps here",
         ));
     };
-    let Some(base) = before.asset.clone() else {
+    if before.asset.is_none() {
         let why = world
             .get_resource::<ClothPanel>()
             .and_then(|p| p.doc.as_ref())
@@ -1069,50 +1082,228 @@ pub fn paint_stroke(
             "no_sim_mesh",
             format!("no sim mesh: no ClothSim uses this asset and it did not cook ({why})"),
         ));
-    };
-    let _span = tracing::debug_span!("cloth_paint_stroke", points = points.len()).entered();
-    let spacing = brush.spacing.unwrap_or(brush.radius * 0.25);
-    let dabs = stroke_dabs(points, spacing)?;
+    }
+    Ok(before)
+}
+
+fn prepare_paint(
+    before: Snapshot,
+    stroke: &Stroke,
+    brush: &ClothBrush,
+    shape: Brush,
+    mut keep_going: impl FnMut(usize, usize) -> bool,
+) -> Result<Option<PreparedPaint>, PanelError> {
+    let base = before
+        .asset
+        .as_deref()
+        .ok_or_else(|| err("no_sim_mesh", "no sim mesh"))?;
+    let _span = tracing::debug_span!("cloth_paint_stroke", points = stroke.len()).entered();
+    let dabs = stroke.dabs(shape).map_err(stroke_error)?;
+    let centers = dabs.iter().map(|dab| dab.position.to_array()).collect();
+    if dabs.iter().all(|dab| dab.strength == 0.0) {
+        return Ok(Some(PreparedPaint {
+            before,
+            after: None,
+            dabs: centers,
+            changed: 0,
+        }));
+    }
     let mut asset = (*base).clone();
-    for center in &dabs {
-        let (next, _) = regia_agent::cloth::edit_cloth_map(&asset, &brush.map, &brush.dab(*center))
-            .map_err(|e| from_rpc(&e, "cloth_bad_param"))?;
+    for (index, &dab) in dabs.iter().enumerate() {
+        if !keep_going(index, dabs.len()) {
+            return Ok(None);
+        }
+        if dab.strength == 0.0 {
+            continue;
+        }
+        let (next, _) =
+            regia_agent::cloth::edit_cloth_map(&asset, &brush.map, &sphere_edit(brush.value, dab))
+                .map_err(|e| from_rpc(&e, "cloth_bad_param"))?;
         asset = next;
     }
-    let old = base.lod0().maps.get(&brush.map).cloned().unwrap_or_default();
-    let new = asset.lod0().maps.get(&brush.map).cloned().unwrap_or_default();
+    let old = base.lod0().maps.get(&brush.map).map_or(&[][..], Vec::as_slice);
+    let new = asset.lod0().maps.get(&brush.map).map_or(&[][..], Vec::as_slice);
     let changed = if old.is_empty() {
         new.len()
     } else {
         old.iter()
-            .zip(&new)
+            .zip(new)
             .filter(|(a, b)| a.to_bits() != b.to_bits())
             .count()
     };
-    let mut after = before.clone();
-    if let PanelSource::Cloth(c) = &mut after.source {
-        regia::physics::cloth::maps::store_maps(&asset, c);
-    }
-    let asset = Arc::new(asset);
-    after.asset = Some(asset.clone());
-    let instances = regia_agent::cloth::cloth_asset_users(world, &asset.name).len();
-    let n = {
-        let mut panel = panel_mut(world);
-        panel.strokes += 1;
-        panel.strokes
+    let after = if changed == 0 {
+        None
+    } else {
+        let mut after = before.clone();
+        if let PanelSource::Cloth(c) = &mut after.source {
+            regia::physics::cloth::maps::store_maps(&asset, c);
+        }
+        after.asset = Some(Arc::new(asset));
+        Some(after)
     };
-    push(
-        world,
+    Ok(Some(PreparedPaint {
         before,
         after,
-        None,
-        format!("paint {} (stroke {n})", brush.map),
-    );
-    Ok(StrokeResult {
+        dabs: centers,
+        changed,
+    }))
+}
+
+fn publish_paint(world: &mut World, map: &str, paint: PreparedPaint) -> StrokeResult {
+    let PreparedPaint {
+        before,
+        after,
+        dabs,
+        changed,
+    } = paint;
+    let mut instances = 0;
+    if let Some(after) = after {
+        if let Some(asset) = after.asset.as_ref() {
+            instances = regia_agent::cloth::cloth_asset_users(world, &asset.name).len();
+        }
+        let n = {
+            let mut panel = panel_mut(world);
+            panel.strokes = panel.strokes.saturating_add(1);
+            panel.strokes
+        };
+        mesh_brush::commit_stroke(
+            world,
+            ClothDocEdit {
+                before,
+                after,
+                key: None,
+                label: tr!(
+                    "ed-cloth-panel-paint-stroke",
+                    "Paint { $map } (stroke { $number })",
+                    map = map,
+                    number = n
+                ),
+            },
+        );
+    }
+    StrokeResult {
         dabs,
         changed,
         instances,
-    })
+    }
+}
+
+fn paint_samples(world: &mut World, stroke: &Stroke, brush: &ClothBrush) -> Result<StrokeResult, PanelError> {
+    let shape = brush.checked_brush()?;
+    let before = paint_base(world)?;
+    match prepare_paint(before, stroke, brush, shape, |_, _| true)? {
+        Some(paint) => Ok(publish_paint(world, &brush.map, paint)),
+        None => Err(err("paint_cancelled", "stroke computation was cancelled")),
+    }
+}
+
+#[derive(Resource)]
+struct PaintJob {
+    worker: WorkerJob<Result<Option<PreparedPaint>, PanelError>>,
+    map: String,
+    label: String,
+    users: Vec<(Entity, Arc<ClothAsset>)>,
+}
+
+fn start_paint_job(world: &mut World, stroke: Stroke, brush: ClothBrush) -> Result<(), PanelError> {
+    let _span = tracing::debug_span!("cloth_paint_start", points = stroke.len()).entered();
+    let shape = brush.checked_brush()?;
+    let before = paint_base(world)?;
+    let users = before.asset.as_ref().map_or_else(Vec::new, |asset| {
+        regia_agent::cloth::cloth_asset_users(world, &asset.name)
+    });
+    let label = tr!("ed-cloth-panel-computing-stroke", "Painting cloth stroke");
+    let progress = label.clone();
+    let map = brush.map.clone();
+    let worker = WorkerJob::spawn(
+        world,
+        "cloth_paint",
+        "cloth_paint",
+        label.clone(),
+        "regia-cloth-paint",
+        move |ctx| {
+            prepare_paint(before, &stroke, &brush, shape, |i, count| {
+                if i.is_multiple_of(32) {
+                    ctx.progress(Some(i as f64 / count as f64), &progress);
+                }
+                !ctx.cancelled()
+            })
+        },
+    )
+    .map_err(|e| err("paint_worker_failed", e))?;
+    world.insert_resource(PaintJob {
+        worker,
+        map,
+        label,
+        users,
+    });
+    Ok(())
+}
+
+fn paint_base_is_current(world: &mut World, before: &Snapshot, users: &[(Entity, Arc<ClothAsset>)]) -> bool {
+    let Some(base) = before.asset.as_ref() else {
+        return false;
+    };
+    let doc_matches = world
+        .get_resource::<ClothPanel>()
+        .and_then(|p| p.doc.as_ref())
+        .is_some_and(|doc| {
+            doc.path == before.path
+                && doc.asset.as_ref().is_some_and(|asset| Arc::ptr_eq(asset, base))
+                && doc.source == before.source
+        });
+    if !doc_matches {
+        return false;
+    }
+    let current = regia_agent::cloth::cloth_asset_users(world, &base.name);
+    current.len() == users.len()
+        && current
+            .iter()
+            .zip(users)
+            .all(|((a, aa), (b, ba))| a == b && Arc::ptr_eq(aa, ba))
+}
+
+pub(crate) fn tick_paint_job(world: &mut World) {
+    let Some(mut job) = world.remove_resource::<PaintJob>() else {
+        return;
+    };
+    let _span = tracing::debug_span!("cloth_paint_poll").entered();
+    let Some(outcome) = job.worker.take() else {
+        job.worker
+            .sync_row(world, &job.label, job.worker.context().fraction());
+        world.insert_resource(job);
+        return;
+    };
+    let result = if job.worker.context().cancelled() {
+        Ok((json!({}), true))
+    } else {
+        match outcome.map_err(|e| err("paint_worker_failed", e)).flatten() {
+            Ok(Some(paint)) if paint_base_is_current(world, &paint.before, &job.users) => {
+                let result = publish_paint(world, &job.map, paint);
+                Ok((
+                    json!({ "changed": result.changed, "instances": result.instances }),
+                    false,
+                ))
+            }
+            Ok(Some(_)) => Err(err(
+                "paint_stale",
+                tr!(
+                    "ed-cloth-panel-stroke-stale",
+                    "Cloth changed while the stroke was being prepared."
+                ),
+            )),
+            Ok(None) => Ok((json!({}), true)),
+            Err(error) => Err(error),
+        }
+    };
+    job.worker.end(
+        world,
+        result
+            .as_ref()
+            .map(|(value, cancelled)| (value.clone(), *cancelled))
+            .map_err(|e| (e.code.as_str(), e.message.clone())),
+    );
+    panel_mut(world).error = result.err();
 }
 
 // ------------------------------------------------------------------------------------- preview
@@ -1489,61 +1680,44 @@ pub fn cloth_gizmo_segments(world: &World) -> Vec<Segment> {
 /// point in model space, on the target-placed rest mesh.
 #[must_use]
 pub fn pick_sim_vertex(world: &World, origin: Vec3, direction: Vec3) -> Option<(u32, Vec3)> {
+    pick_sim_on_ray(world, BrushRay::new(origin, direction)?)
+}
+
+fn pick_sim_on_ray(world: &World, ray: BrushRay) -> Option<(u32, Vec3)> {
     let panel = world.get_resource::<ClothPanel>()?;
     let asset = panel.doc.as_ref()?.asset.as_ref()?;
     let lod = asset.lod0();
-    let place = target_world(world, panel.target);
-    let inverse = place.inverse();
-    let (o, d) = (
-        inverse.transform_point3(origin),
-        inverse.transform_vector3(direction),
-    );
-    let mut best: Option<(f32, [u32; 3], Vec3)> = None;
-    for t in &lod.triangles {
-        let [a, b, c] = t.map(|i| lod.rest_positions.get(i as usize).copied().unwrap_or(Vec3::ZERO));
-        // Möller–Trumbore ray / triangle test.
-        let (e1, e2) = (b - a, c - a);
-        let p = d.cross(e2);
-        let det = e1.dot(p);
-        if det.abs() < 1e-12 {
-            continue;
-        }
-        let inv = 1.0 / det;
-        let s = o - a;
-        let u = s.dot(p) * inv;
-        let q = s.cross(e1);
-        let v = d.dot(q) * inv;
-        let dist = e2.dot(q) * inv;
-        if u < 0.0 || v < 0.0 || u + v > 1.0 || dist <= 0.0 {
-            continue;
-        }
-        if best.is_none_or(|(bd, _, _)| dist < bd) {
-            best = Some((dist, *t, o + d * dist));
-        }
-    }
-    let (_, tri, hit) = best?;
-    let nearest = tri.into_iter().min_by(|x, y| {
-        let px = lod.rest_positions.get(*x as usize).copied().unwrap_or(Vec3::ZERO);
-        let py = lod.rest_positions.get(*y as usize).copied().unwrap_or(Vec3::ZERO);
-        px.distance_squared(hit).total_cmp(&py.distance_squared(hit))
+    let hit = ray.pick_indexed(
+        target_world(world, panel.target),
+        &lod.rest_positions,
+        &lod.triangles,
+    )?;
+    let nearest = hit.indices.into_iter().min_by(|a, b| {
+        let distance = |index: u32| lod.rest_positions[index as usize].distance_squared(hit.position);
+        distance(*a).total_cmp(&distance(*b))
     })?;
-    Some((nearest, hit))
+    Some((nearest, hit.position))
 }
 
 /// Paint mode's viewport input: left-press over the sim mesh starts a stroke, dragging adds points,
-/// releasing paints the stroke ([`paint_stroke`], one undo step); Ctrl-click selects the vertex
-/// under the cursor for the gizmos. Returns whether the panel used the pointer.
+/// and releasing queues one undoable edit. Ctrl-click selects the vertex under the cursor for the
+/// gizmos. Returns whether the panel used the pointer.
 pub fn viewport_input(
     ui: &egui::Ui,
     world: &mut World,
     response: &egui::Response,
     camera: &crate::viewport::EditorCamera,
-    size: regia_core::math::Vec2,
+    size: Vec2,
 ) -> bool {
-    let painting = world
-        .get_resource::<ClothPanel>()
-        .is_some_and(|p| p.painting && p.doc.is_some());
-    if !painting {
+    let Some(panel) = world.get_resource::<ClothPanel>() else {
+        return false;
+    };
+    if !panel.painting || panel.doc.is_none() {
+        if panel.stroke_pane.is_some() {
+            let mut panel = panel_mut(world);
+            panel.stroke_pane = None;
+            panel.stroke = Stroke::default();
+        }
         return false;
     }
     let (ctrl, pressed, down, released) = ui.input(|i| {
@@ -1554,51 +1728,88 @@ pub fn viewport_input(
             i.pointer.primary_released(),
         )
     });
-    let hit = response.hover_pos().and_then(|pointer| {
-        let local = pointer - response.rect.left_top();
-        let (origin, direction) =
-            crate::viewport::pick_ray(camera, regia_core::math::Vec2::new(local.x, local.y), size);
-        pick_sim_vertex(world, origin, direction)
-    });
-    if pressed && response.hovered() && ctrl {
-        if let Some((v, _)) = hit {
-            let mut panel = panel_mut(world);
-            if let Some(pos) = panel.selected.iter().position(|s| *s == v) {
-                panel.selected.remove(pos);
-            } else if panel.selected.len() < MAX_SELECTED {
-                panel.selected.push(v);
-            }
-        }
-        return true;
+    let used = pressed || down || released;
+    let starting = pressed && response.hovered();
+    let active = panel.stroke_pane == Some(response.id);
+    let frame = ui.ctx().cumulative_frame_nr();
+    if (!starting && !active) || panel.stroke_frame == Some(frame) || world.contains_resource::<PaintJob>() {
+        return used;
     }
-    if ((pressed && response.hovered()) || (down && !world.resource::<ClothPanel>().stroke.is_empty()))
-        && let Some((_, p)) = hit
-    {
-        push_stroke_point(&mut panel_mut(world), p.to_array());
+    if starting || panel.stroke_target != panel.target || (!down && !released) {
+        let mut panel = panel_mut(world);
+        panel.stroke = Stroke::default();
+        panel.stroke_pane = None;
+    }
+    panel_mut(world).stroke_frame = Some(frame);
+    if starting || (active && down) || (active && released) {
+        let hit = response.hover_pos().and_then(|pointer| {
+            let pixel = pointer - response.rect.left_top();
+            let view = ViewCamera::of(ViewKind::Perspective, camera);
+            let ray = BrushRay::at_pixel(&view, size, Vec2::new(pixel.x, pixel.y))?;
+            let pressure = ui.input(|i| mesh_brush::pointer_pressure(&i.events, pointer));
+            Some((pick_sim_on_ray(world, ray), pressure))
+        });
+        if starting && ctrl {
+            if let Some((Some((vertex, _)), _)) = hit {
+                let mut panel = panel_mut(world);
+                if let Some(pos) = panel.selected.iter().position(|s| *s == vertex) {
+                    panel.selected.remove(pos);
+                } else if panel.selected.len() < MAX_SELECTED {
+                    panel.selected.push(vertex);
+                }
+            }
+            return true;
+        }
+        let mut panel = panel_mut(world);
+        if let Some(pressure) = hit.and_then(|(_, force)| force) {
+            panel.stroke_pressure = pressure;
+        } else if starting {
+            panel.stroke_pressure = 1.0;
+        }
+        if let Some((Some((_, position)), _)) = hit {
+            if starting {
+                panel.stroke_pane = Some(response.id);
+                panel.stroke_target = panel.target;
+                panel.error = None;
+            }
+            let pressure = panel.stroke_pressure;
+            if panel.stroke_pane == Some(response.id) && !panel.stroke.repeats_last_hit(position, pressure) {
+                push_stroke_point(&mut panel, position, pressure);
+            }
+        } else {
+            panel.stroke.break_segment();
+        }
     }
     if released {
-        let points = std::mem::take(&mut panel_mut(world).stroke);
-        if !points.is_empty() {
-            let brush = world.resource::<ClothPanel>().brush.clone();
-            let result = paint_stroke(world, &points, &brush);
+        let (stroke, brush) = {
+            let mut panel = panel_mut(world);
+            panel.stroke_pane = None;
+            (std::mem::take(&mut panel.stroke), panel.brush.clone())
+        };
+        if !stroke.is_empty() {
+            let result = start_paint_job(world, stroke, brush);
             panel_mut(world).error = result.err();
         }
     }
-    pressed || down || released
+    used
 }
 
-/// Adds a drag point to the stroke being painted, up to [`MAX_STROKE_POINTS`] (an
-/// unbounded stroke would grow while the button is down, and at release the whole over-long
-/// stroke would be refused). Past the cap the point is dropped and the panel says so at once;
-/// the release still paints the points kept.
-fn push_stroke_point(panel: &mut ClothPanel, point: [f32; 3]) {
-    if panel.stroke.len() < MAX_STROKE_POINTS {
-        panel.stroke.push(point);
-    } else if panel.error.is_none() {
-        panel.error = Some(err(
-            "bad_value",
-            format!("a stroke has at most {MAX_STROKE_POINTS} points; release to paint them"),
-        ));
+fn push_stroke_point(panel: &mut ClothPanel, point: Vec3, pressure: f32) {
+    if let Err(error) = panel.stroke.push(point, pressure)
+        && panel.error.is_none()
+    {
+        panel.error = Some(if error == StrokeError::PointLimit {
+            err(
+                "bad_value",
+                tr!(
+                    "ed-cloth-panel-stroke-point-limit",
+                    "A stroke has at most { $limit } points. Release to paint them.",
+                    limit = MAX_STROKE_POINTS
+                ),
+            )
+        } else {
+            stroke_error(error)
+        });
     }
 }
 
@@ -2002,6 +2213,7 @@ pub fn state_json(world: &World) -> Value {
         },
         "undo_depth": world.get_resource::<UndoStack>().map_or(0, UndoStack::undo_depth),
         "redo_depth": world.get_resource::<UndoStack>().map_or(0, UndoStack::redo_depth),
+        "paint_job": world.get_resource::<PaintJob>().map(|job| &job.worker.id),
         "error": panel.error.as_ref().map(PanelError::json),
     })
 }
@@ -2127,7 +2339,7 @@ fn brush_of(base: &ClothBrush, params: &Value) -> Result<ClothBrush, RpcError> {
         Some(Value::Null) => brush.spacing = None,
         Some(_) => brush.spacing = num(params, "spacing")?,
     }
-    brush.check().map_err(|e| e.rpc(HINT))?;
+    brush.checked_brush().map_err(|e| e.rpc(HINT))?;
     Ok(brush)
 }
 
@@ -2247,25 +2459,60 @@ fn cloth_panel_edit(world: &mut World, params: &Value) -> Result<Value, RpcError
 }
 
 fn cloth_paint_stroke(world: &mut World, params: &Value) -> Result<Value, RpcError> {
+    let pixels = params.get("pixels").is_some_and(|v| !v.is_null());
+    if pixels == params.get("points").is_some_and(|v| !v.is_null()) {
+        return Err(RpcError::invalid_params(
+            "supply exactly one of `points` or `pixels`",
+        ));
+    }
+    let invalid_stroke = |error| stroke_error(error).rpc(HINT);
+    let model = if pixels {
+        Vec::new()
+    } else {
+        mesh_brush::rpc_points::<3>(params, "points", invalid_stroke)?
+    };
+    let pane = if pixels {
+        mesh_brush::rpc_points::<2>(params, "pixels", invalid_stroke)?
+    } else {
+        Vec::new()
+    };
+    let pressures = parse_pressures(params, model.len() + pane.len())?;
+    let values = bool_param(params, "values")?.unwrap_or(false);
     open_and_target(world, params)?;
-    let points: Vec<[f32; 3]> = params
-        .get("points")
-        .and_then(Value::as_array)
-        .ok_or_else(|| RpcError::invalid_params("`points` must be an array of [x, y, z] (model space)"))?
-        .iter()
-        .map(|p| {
-            let a = p.as_array()?;
-            let v: Vec<f32> = a.iter().filter_map(Value::as_f64).map(|v| v as f32).collect();
-            <[f32; 3]>::try_from(v).ok()
-        })
-        .collect::<Option<Vec<_>>>()
-        .ok_or_else(|| RpcError::invalid_params("each point must be [x, y, z]"))?;
     let base = world
         .get_resource::<ClothPanel>()
         .map(|p| p.brush.clone())
         .unwrap_or_default();
     let brush = brush_of(&base, params)?;
-    let result = paint_stroke(world, &points, &brush).map_err(|e| e.rpc(HINT))?;
+    let stroke = if pixels {
+        let (view, size) = crate::handles::pane_view(world, params)?;
+        let _span = tracing::debug_span!("cloth_paint_pick_path", pixels = pane.len()).entered();
+        let _ = paint_base(world).map_err(|e| e.rpc(HINT))?;
+        let mut stroke = Stroke::default();
+        for (i, hit) in
+            mesh_brush::pick_path(&view, size, &pane, |ray| pick_sim_on_ray(world, ray)).enumerate()
+        {
+            if let Some((_, position)) = hit {
+                stroke
+                    .push(position, pressure_at(&pressures, i))
+                    .map_err(|e| stroke_error(e).rpc(HINT))?;
+            } else {
+                stroke.break_segment();
+            }
+        }
+        stroke
+    } else {
+        model_stroke(&model, &pressures).map_err(|e| e.rpc(HINT))?
+    };
+    let result = if stroke.is_empty() {
+        StrokeResult {
+            dabs: Vec::new(),
+            changed: 0,
+            instances: 0,
+        }
+    } else {
+        paint_samples(world, &stroke, &brush).map_err(|e| e.rpc(HINT))?
+    };
     let mut out = json!({
         "dabs": result.dabs,
         "changed": result.changed,
@@ -2273,7 +2520,7 @@ fn cloth_paint_stroke(world: &mut World, params: &Value) -> Result<Value, RpcErr
         "map": brush.map,
         "undo_depth": world.get_resource::<UndoStack>().map_or(0, UndoStack::undo_depth),
     });
-    if bool_param(params, "values")? == Some(true) {
+    if values {
         out["values"] = json!(
             world
                 .get_resource::<ClothPanel>()
@@ -2283,6 +2530,26 @@ fn cloth_paint_stroke(world: &mut World, params: &Value) -> Result<Value, RpcErr
         );
     }
     Ok(out)
+}
+
+fn parse_pressures(params: &Value, point_count: usize) -> Result<Vec<f32>, RpcError> {
+    let Some(value) = params.get("pressures").filter(|v| !v.is_null()) else {
+        return Ok(Vec::new());
+    };
+    let values = value
+        .as_array()
+        .filter(|p| p.len() == point_count)
+        .ok_or_else(|| RpcError::invalid_params("`pressures` must contain one number per point"))?;
+    values
+        .iter()
+        .map(|value| {
+            value
+                .as_f64()
+                .filter(|v| (0.0..=1.0).contains(v))
+                .map(|v| v as f32)
+                .ok_or_else(|| RpcError::invalid_params("each pressure must be in 0..=1"))
+        })
+        .collect()
 }
 
 const fn param(
@@ -2400,9 +2667,24 @@ const STROKE_PARAMS: &[ParamSchema] = &[
     param(
         "points",
         "array",
-        true,
-        "Stroke points [[x, y, z], ...], model space on the rest pose.",
+        false,
+        "Model-space stroke points [[x, y, z], ...] on the rest pose. Use points or pixels.",
     ),
+    param(
+        "pixels",
+        "array",
+        false,
+        "Pane-local stroke points [[x, y], ...]. Use points or pixels.",
+    ),
+    param(
+        "pressures",
+        "array",
+        false,
+        "One normalized pressure per point or pixel. Defaults to 1 for every sample.",
+    ),
+    param("width", "number", false, "Pane width in pixels. Default 640."),
+    param("height", "number", false, "Pane height in pixels. Default 480."),
+    param("view", "string", false, "Pane camera. Default perspective."),
     param("path", "string", false, "Open this file first."),
     param("entity", "number", false, "The instance the stroke is placed by."),
     param(
@@ -2432,7 +2714,7 @@ const STROKE_PARAMS: &[ParamSchema] = &[
 const STATE_RESULT: &str = "{ open, path, dirty, source: { kind, name, preset?, params, tether?, self_collision?, wind_model?, maps }, \
     sim_mesh: { from, vertices, triangles, dirty } | null, sim_error, instance: { entity, blend, lod_distances } | null, \
     paint: { on, map, value, radius, falloff, strength, spacing, ramp }, simulate, preview: { steps, digest, centroid } | null, \
-    gizmos, selected, gizmo_shapes: { proxy, snapshot, reach, standoff }, undo_depth, redo_depth, error }";
+    gizmos, selected, gizmo_shapes: { proxy, snapshot, reach, standoff }, undo_depth, redo_depth, paint_job, error }";
 
 /// The cloth panel's agent surface.
 #[must_use]

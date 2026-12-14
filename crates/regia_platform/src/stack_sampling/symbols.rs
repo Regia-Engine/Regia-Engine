@@ -191,14 +191,14 @@ fn elf_functions(path: &str, max_bytes: usize, max_name_bytes: usize) -> Option<
     Some(Symbols { loads, functions })
 }
 
-fn function_at(functions: &[(usize, usize, String)], offset: usize) -> Option<(&str, usize)> {
+fn function_at(functions: &[(usize, usize, String)], offset: usize) -> Option<(usize, &str, usize)> {
     let index = functions
         .partition_point(|function| function.0 <= offset)
         .checked_sub(1)?;
     let (start, size, name) = &functions[index];
     let delta = offset.checked_sub(*start)?;
     // A zero-sized symbol has no known extent; label only its exact address.
-    (delta < *size || (*size == 0 && delta == 0)).then_some((name.as_str(), delta))
+    (delta < *size || (*size == 0 && delta == 0)).then_some((*start, name.as_str(), delta))
 }
 
 pub(super) fn symbolize(threads: &mut [ThreadSample], max_bytes: usize, max_name_bytes: usize) {
@@ -240,17 +240,10 @@ pub(super) fn symbolize(threads: &mut [ThreadSample], max_bytes: usize, max_name
             let address = symbols
                 .as_ref()
                 .and_then(|s| s.loads.iter().find_map(|load| load.address(relative)));
-            let mut label = if let Some(address) = address {
-                format!("{path}+{address:#x}")
-            } else {
-                format!("{path} file+{relative:#x} (ip {ip:#x})")
-            };
-            if let Some((name, delta)) = symbols
+            let symbol = symbols
                 .as_ref()
-                .and_then(|s| address.and_then(|address| function_at(&s.functions, address)))
-            {
-                let _ = write!(label, " {name}+{delta:#x}");
-            }
+                .and_then(|s| address.and_then(|addr| function_at(&s.functions, addr)));
+            let label = super::format_frame_label(path, address, relative, ip, symbol);
             addresses.insert(ip, label);
         }
     }
@@ -271,6 +264,7 @@ pub(super) fn symbolize(threads: &mut [ThreadSample], max_bytes: usize, max_name
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::stack_sampling::format_frame_label;
     use std::io;
 
     #[test]
@@ -313,6 +307,138 @@ mod tests {
         assert!(elf_functions(path.to_str().expect("test fixture"), 1024, 64).is_none());
         assert!(elf_functions(path.to_str().expect("test fixture"), 32, 64).is_none());
         assert_eq!(u64_at(&bytes, usize::MAX), None);
+        Ok(())
+    }
+
+    /// Builds a minimal valid ELF64 fixture containing one executable PT_LOAD and two function
+    /// symbols: one mangled Rust symbol and one plain unmangled C symbol.
+    fn write_fixture_elf(path: &std::path::Path) -> io::Result<()> {
+        let mut strtab = Vec::new();
+        strtab.push(0);
+        let mangled_off = strtab.len() as u32;
+        strtab.extend_from_slice(b"_ZN10regia_core7example11fixture_fn17h0123456789abcdefE\0");
+        let plain_off = strtab.len() as u32;
+        strtab.extend_from_slice(b"plain_c_fixture\0");
+
+        let mut symtab = Vec::new();
+        symtab.extend_from_slice(&[0u8; 24]); // STN_UNDEF
+        // Mangled Rust function symbol at vaddr 0x401020, size 0x40
+        let mut sym1 = [0u8; 24];
+        sym1[0..4].copy_from_slice(&mangled_off.to_le_bytes());
+        sym1[4] = (1 << 4) | 2; // STB_GLOBAL | STT_FUNC
+        sym1[6..8].copy_from_slice(&1u16.to_le_bytes()); // st_shndx != 0
+        sym1[8..16].copy_from_slice(&0x401020u64.to_le_bytes());
+        sym1[16..24].copy_from_slice(&0x40u64.to_le_bytes());
+        symtab.extend_from_slice(&sym1);
+        // Unmangled C function symbol at vaddr 0x401080, size 0x20
+        let mut sym2 = [0u8; 24];
+        sym2[0..4].copy_from_slice(&plain_off.to_le_bytes());
+        sym2[4] = (1 << 4) | 2; // STB_GLOBAL | STT_FUNC
+        sym2[6..8].copy_from_slice(&1u16.to_le_bytes());
+        sym2[8..16].copy_from_slice(&0x401080u64.to_le_bytes());
+        sym2[16..24].copy_from_slice(&0x20u64.to_le_bytes());
+        symtab.extend_from_slice(&sym2);
+
+        let ph_off: u64 = 64;
+        let ph_size: u16 = 56;
+        let sh_off: u64 = ph_off + u64::from(ph_size);
+        let sh_size: u16 = 64;
+        let sh_count: u16 = 3; // null, symtab, strtab
+        let symtab_off: u64 = sh_off + u64::from(sh_size) * u64::from(sh_count);
+        let strtab_off: u64 = symtab_off + symtab.len() as u64;
+        let load_file_off: u64 = 0x1000;
+        let load_size: u64 = 0x200;
+
+        let mut bytes = vec![0u8; (load_file_off + load_size) as usize];
+        // ELF64 header
+        bytes[0..4].copy_from_slice(b"\x7fELF");
+        bytes[4] = 2; // ELFCLASS64
+        bytes[5] = 1; // ELFDATA2LSB
+        bytes[6] = 1; // EV_CURRENT
+        bytes[16..18].copy_from_slice(&3u16.to_le_bytes()); // ET_DYN
+        bytes[32..40].copy_from_slice(&ph_off.to_le_bytes());
+        bytes[40..48].copy_from_slice(&sh_off.to_le_bytes());
+        bytes[54..56].copy_from_slice(&ph_size.to_le_bytes());
+        bytes[56..58].copy_from_slice(&1u16.to_le_bytes()); // e_phnum = 1
+        bytes[58..60].copy_from_slice(&sh_size.to_le_bytes());
+        bytes[60..62].copy_from_slice(&sh_count.to_le_bytes());
+
+        // PT_LOAD executable: p_offset=0x1000, p_vaddr=0x401000, p_filesz=0x200, p_memsz=0x200
+        let ph = &mut bytes[ph_off as usize..(ph_off as usize + ph_size as usize)];
+        ph[0..4].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
+        ph[4..8].copy_from_slice(&5u32.to_le_bytes()); // PF_R | PF_X
+        ph[8..16].copy_from_slice(&load_file_off.to_le_bytes());
+        ph[16..24].copy_from_slice(&0x401000u64.to_le_bytes());
+        ph[32..40].copy_from_slice(&load_size.to_le_bytes());
+        ph[40..48].copy_from_slice(&load_size.to_le_bytes());
+
+        // Section 1: SHT_SYMTAB (type 2), sh_link = 2 (strtab), sh_entsize = 24
+        let s1_start = sh_off as usize + sh_size as usize;
+        let s1 = &mut bytes[s1_start..s1_start + sh_size as usize];
+        s1[4..8].copy_from_slice(&2u32.to_le_bytes());
+        s1[24..32].copy_from_slice(&symtab_off.to_le_bytes());
+        s1[32..40].copy_from_slice(&(symtab.len() as u64).to_le_bytes());
+        s1[40..44].copy_from_slice(&2u32.to_le_bytes());
+        s1[56..64].copy_from_slice(&24u64.to_le_bytes());
+
+        // Section 2: SHT_STRTAB (type 3)
+        let s2_start = sh_off as usize + 2 * sh_size as usize;
+        let s2 = &mut bytes[s2_start..s2_start + sh_size as usize];
+        s2[4..8].copy_from_slice(&3u32.to_le_bytes());
+        s2[24..32].copy_from_slice(&strtab_off.to_le_bytes());
+        s2[32..40].copy_from_slice(&(strtab.len() as u64).to_le_bytes());
+
+        bytes[symtab_off as usize..symtab_off as usize + symtab.len()].copy_from_slice(&symtab);
+        bytes[strtab_off as usize..strtab_off as usize + strtab.len()].copy_from_slice(&strtab);
+
+        regia_test_utils::write_atomic(path, &bytes)
+    }
+
+    /// KI-CR-005: a hang report frame stores a symbol address for the offline resolver and labels
+    /// a mangled ELF symbol name as unresolved.
+    #[test]
+    fn ki_cr_005_hang_report_stores_symbol_address_and_labels_mangled_unresolved() -> io::Result<()> {
+        let dir = regia_test_utils::TempDir::new("ki-cr-005-elf");
+        let path = dir.join("fixture.elf");
+        write_fixture_elf(&path)?;
+        let path_str = path.to_str().expect("utf8 path");
+        let symbols = elf_functions(path_str, 1024 * 1024, 1024).expect("parsed fixture ELF");
+        // Verify the fixture ELF maps file offset 0x1030 -> vaddr 0x401030 inside the mangled fn.
+        let address = symbols
+            .loads
+            .iter()
+            .find_map(|load| load.address(0x1030))
+            .expect("vaddr");
+        assert_eq!(address, 0x401030);
+        let mangled_sym = function_at(&symbols.functions, address);
+        let label = format_frame_label(path_str, Some(address), 0x1030, 0x7f00_0040_1031, mangled_sym);
+        assert!(
+            label.contains("unresolved") && label.contains("+0x401030") && label.contains("sym=0x401020"),
+            "mangled ELF frame must store symbol address and label mangled name unresolved: {label}"
+        );
+
+        let plain_addr = symbols
+            .loads
+            .iter()
+            .find_map(|load| load.address(0x1088))
+            .expect("plain vaddr");
+        let plain_sym = function_at(&symbols.functions, plain_addr);
+        let plain_label = format_frame_label(path_str, Some(plain_addr), 0x1088, 0x7f00_0040_1089, plain_sym);
+        assert!(
+            plain_label.contains("plain_c_fixture+0x8")
+                && plain_label.contains("sym=0x401080")
+                && !plain_label.contains("unresolved"),
+            "plain C fixture symbol must stay resolved with its symbol address: {plain_label}"
+        );
+
+        let unmapped_sym = function_at(&symbols.functions, 0x401180);
+        assert!(unmapped_sym.is_none());
+        let stripped_label =
+            format_frame_label(path_str, Some(0x401180), 0x1180, 0x7f00_0040_1181, unmapped_sym);
+        assert!(
+            stripped_label.contains("+0x401180") && stripped_label.contains("unresolved"),
+            "stripped frame must keep offline address and unresolved label: {stripped_label}"
+        );
         Ok(())
     }
 }

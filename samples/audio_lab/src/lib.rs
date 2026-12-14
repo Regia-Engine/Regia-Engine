@@ -16,8 +16,14 @@
 //! CI-friendly pass over every scenario on the offline backend: no window, deterministic 60 Hz
 //! steps, a state log per scenario, exit code 0 after the full tour. Headless verifies state
 //! transitions, not audible output — that is what the acceptance tests and a real device are for.
+//!
+//! The [`dsp_page`] plays a project's DSP graph (`config/audio_graph.ron`) on its bus tree:
+//! `audio_lab --headless --project <dir>` loads both and counts the frames on which the graph
+//! moves the `Ambience` bus.
 
 use std::time::Duration;
+
+pub mod dsp_page;
 
 use regia::prelude::*;
 use regia_audio::prelude::*;

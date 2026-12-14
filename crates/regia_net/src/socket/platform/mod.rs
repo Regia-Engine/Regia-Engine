@@ -6,6 +6,8 @@
 
 #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
 mod unix;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub(super) use unix::recv_batch;
 #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
 pub(super) use unix::{
     is_size_refusal, read_buffer, read_dont_fragment, set_buffer, set_dont_fragment, set_dscp,

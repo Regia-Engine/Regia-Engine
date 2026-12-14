@@ -18,7 +18,7 @@ use regia_app::prelude::*;
 use regia_core::id::Guid;
 use regia_ecs::reflect::AppTypeRegistry;
 use regia_scene::components::Name;
-use regia_scene::cooked::{CookedEntity, CookedParent, CookedScene, cook_scene};
+use regia_scene::cooked::{COOKED_SCENE_VERSION, CookedEntity, CookedParent, CookedScene, cook_scene};
 use regia_scene::format::{PrefabInstanceData, SceneAssetRef, SceneEntity, SceneFile};
 use regia_scene::prefab::{PrefabLibrary, PrefabTemplate};
 use regia_scene::propagate::propagate_transforms;
@@ -50,7 +50,7 @@ fn scene_postcard_never_panics() {
 #[test]
 fn cooked_scene_never_panics() {
     let fixture = CookedScene {
-        format_version: 1,
+        format_version: COOKED_SCENE_VERSION,
         strings: vec![],
         entities: vec![],
         resources: vec![],
@@ -178,7 +178,7 @@ fn cooked_parent_cycles_are_broken_at_spawn() {
         prefab: None,
     };
     let scene = CookedScene {
-        format_version: 1,
+        format_version: COOKED_SCENE_VERSION,
         strings: Vec::new(),
         entities: vec![
             row(1, Some(0)),
@@ -239,7 +239,7 @@ fn deeply_nested_added_children_are_rejected() {
         "100 levels are past the limit"
     );
     let cooked = CookedScene {
-        format_version: 1,
+        format_version: COOKED_SCENE_VERSION,
         strings: Vec::new(),
         entities: vec![CookedEntity {
             guid: Guid::from_u128(1),

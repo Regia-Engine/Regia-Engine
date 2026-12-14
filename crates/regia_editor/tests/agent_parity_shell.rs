@@ -137,6 +137,21 @@ fn project() -> std::path::PathBuf {
     dir
 }
 
+/// An imported model source in `dir` (a stand-in file and its `.meta`): what the read-only
+/// generated prefab and Create prefab from need (P-166). Returns its project-relative path.
+fn imported_model(dir: &std::path::Path, stem: &str) -> String {
+    let rel = format!("assets/{stem}.glb");
+    let source = dir.join(&rel);
+    std::fs::write(&source, b"glb").expect("model source");
+    let meta = regia_asset::MetaSidecar::new("gltf", regia_asset::AssetId::new_random());
+    std::fs::write(
+        regia_asset::meta_path_for(&source),
+        meta.to_ron_string().expect("meta"),
+    )
+    .expect("meta");
+    rel
+}
+
 /// The `data.reason` of an editor error.
 fn reason(err: &RpcError) -> String {
     err.data
@@ -236,12 +251,16 @@ fn every_shell_action_runs_headless() {
             "edit.undo" => {
                 let before = agent.undo_depth();
                 assert!(before > 0);
-                assert_eq!(agent.command("edit.undo"), "Undone");
+                let entry = agent.world().resource::<UndoStack>().next_undo();
+                let entry = entry.expect("an entry to undo");
+                assert_eq!(agent.command("edit.undo"), format!("Undid {entry}"));
                 assert_eq!(agent.undo_depth(), before - 1);
             }
             "edit.redo" => {
                 let before = agent.undo_depth();
-                assert_eq!(agent.command("edit.redo"), "Redone");
+                let entry = agent.world().resource::<UndoStack>().next_redo();
+                let entry = entry.expect("an entry to redo");
+                assert_eq!(agent.command("edit.redo"), format!("Redid {entry}"));
                 assert_eq!(agent.undo_depth(), before + 1);
             }
             "file.save_level" | "file.save_level_as" => {
@@ -588,10 +607,15 @@ fn every_shell_action_runs_headless() {
                     panic!("{}: a method", action.id);
                 };
                 agent.world().insert_resource(PieRequests::default());
-                let out = agent.call(method, json!({}));
+                let params = if action.id == "play.play" {
+                    menu_item(action.id).params
+                } else {
+                    json!({})
+                };
+                let out = agent.call(method, params);
                 assert_eq!(out["queued"], true, "{out}");
                 let want = match method {
-                    "editor.play" => PieRequest::Play,
+                    "editor.play_mode" => PieRequest::Play,
                     "editor.pause" => PieRequest::Pause,
                     "editor.resume" => PieRequest::Resume,
                     "editor.stop" => PieRequest::Stop,
@@ -660,7 +684,7 @@ fn every_shell_action_runs_headless() {
                 assert!(
                     agent
                         .world()
-                        .resource::<regia_input::spacemouse::SpaceMouseNav>()
+                        .resource::<regia_editor::spacemouse::SpaceMouseNav>()
                         .object_tool
                 );
             }
@@ -682,7 +706,9 @@ fn every_shell_action_runs_headless() {
             | "create.post_process_volume"
             | "create.spline"
             | "create.nav_link"
-            | "create.smart_object" => {
+            | "create.smart_object"
+            | "create.water_plane"
+            | "create.fog_volume" => {
                 // Create ▸ <actor> is `editor.create_entity { kind }` (ADR-7468).
                 let kind = action.id.trim_start_matches("create.");
                 let out = agent.call("editor.create_entity", json!({ "kind": kind }));
@@ -734,6 +760,7 @@ fn every_shell_action_runs_headless() {
                 assert_eq!(out["on"], false, "{out}");
             }
             "viewport.show_colliders"
+            | "viewport.show_colliders_selected"
             | "viewport.show_light_radii"
             | "viewport.show_post_volumes"
             | "viewport.show_fog"
@@ -757,6 +784,26 @@ fn every_shell_action_runs_headless() {
                 let out = agent.call("editor.nav_preview", json!({ "action": "cancel" }));
                 assert_eq!(out["building"], Value::Null, "{out}");
                 assert_eq!(out["active"], false, "{out}");
+            }
+            "viewport.nav_auto_rebuild" => {
+                // Show ▸ Rebuild navigation while editing is the `nav.auto_rebuild` preference (ADR-13247),
+                // a setting off the undo stack; `editor.nav_auto_rebuild` reports it.
+                assert_eq!(action.path, ActionPath::Method("editor.prefs_set"));
+                let before = agent.undo_depth();
+                agent.call(
+                    "editor.prefs_set",
+                    json!({ "values": { "nav.auto_rebuild": false } }),
+                );
+                let out = agent.call("editor.nav_auto_rebuild", json!({}));
+                assert_eq!(out["enabled"], false, "{out}");
+                assert_eq!(out["active"], false, "{out}");
+                agent.call(
+                    "editor.prefs_set",
+                    json!({ "values": { "nav.auto_rebuild": true } }),
+                );
+                let out = agent.call("editor.nav_auto_rebuild", json!({}));
+                assert_eq!(out["enabled"], true, "{out}");
+                assert_eq!(agent.undo_depth(), before);
             }
             "viewport.nav_preview_build" | "viewport.nav_preview_clear" => {
                 // `editor.nav_preview { action }` (ADR-7593): this project's level has no static collision, so
@@ -923,7 +970,7 @@ fn every_shell_action_runs_headless() {
                 assert_eq!(out["queued"], true, "{out}");
                 assert_eq!(agent.world().resource::<PieRequests>().queue.len(), 1);
             }
-            "help.documentation" | "help.agent_guide" => {
+            "help.documentation" | "help.agent_guide" | "help.glossary" => {
                 let mut params = menu_item(action.id).params;
                 params["dry_run"] = json!(true);
                 let out = agent.call("editor.help_open", params);
@@ -932,6 +979,14 @@ fn every_shell_action_runs_headless() {
                     "{out}"
                 );
                 assert_eq!(out["opened"], false);
+            }
+            // Help ▸ API reference (HLP-05, ADR-13621): opens the offline API Reference panel.
+            "help.api_reference" => {
+                assert_eq!(action.path, ActionPath::Method("editor.api_reference"));
+                let item = menu_item(action.id);
+                let out = agent.call(item.method, item.params.clone());
+                assert_eq!(out["open"], true, "{out}");
+                assert!(out["entries"].as_u64().unwrap_or(0) > 0, "{out}");
             }
             // Help ▸ Samples…: the window shows what `editor.samples { action: "list" }` answers.
             "help.samples" => {
@@ -944,6 +999,38 @@ fn every_shell_action_runs_headless() {
                         .all(|row| row["description"].as_str().is_some_and(|d| !d.is_empty())),
                     "{out}"
                 );
+            }
+            // Help ▸ Copy system information copies `editor.system_info`'s `text`.
+            "help.copy_system_info" => {
+                let item = menu_item(action.id);
+                let out = agent.call(item.method, item.params.clone());
+                let text = out["text"].as_str().unwrap_or_default();
+                assert!(text.contains("Regia Engine"), "{out}");
+                assert!(out["os"].is_string() && out["arch"].is_string(), "{out}");
+            }
+            // Help ▸ Report a bug… writes a local file; the dry run answers its text only.
+            "help.report_bug" => {
+                let item = menu_item(action.id);
+                let out = agent.call(item.method, item.params.clone());
+                assert_eq!(out["written"], false, "{out}");
+                assert_eq!(out["sent"], false, "{out}");
+                assert!(
+                    out["text"].as_str().is_some_and(|t| t.contains("Regia Engine")),
+                    "{out}"
+                );
+            }
+            // Help ▸ Guided walk-through…: starts the guided first-hour walk-through.
+            "help.first_hour" => {
+                assert_eq!(action.path, ActionPath::Method("editor.first_hour"));
+                let out = agent.call(
+                    "editor.first_hour",
+                    json!({ "action": "start", "from": "help_menu" }),
+                );
+                assert_eq!(out["active"], true, "{out}");
+                assert_eq!(out["source"], "help_menu", "{out}");
+                assert_eq!(out["step_id"], "new_level", "{out}");
+                let skipped = agent.call("editor.first_hour", json!({ "action": "skip" }));
+                assert_eq!(skipped["active"], false, "{skipped}");
             }
             "help.about" | "help.about_license" | "help.about_notices" => {
                 let out = agent.call("editor.about", json!({}));
@@ -1236,6 +1323,55 @@ fn every_shell_action_runs_headless() {
                     assert!(agent.call("editor.prefab_mode", json!({}))["editing"].is_null());
                 }
             }
+            // The Prefab menu (ADR-13419): palette commands on the selected entities or instance.
+            id if id.starts_with("prefab_menu.") => {
+                let ActionPath::Command(run) = action.path else {
+                    panic!("{id}: a palette command");
+                };
+                let source = agent.call("editor.spawn", json!({ "name": "Prefab menu source" }))["entity"]
+                    .as_u64()
+                    .expect("entity");
+                if id == "prefab_menu.create" {
+                    agent.call("editor.select", json!({ "entities": [source] }));
+                    assert_eq!(agent.command(run), "Create prefab from 1 entity");
+                    let request = agent
+                        .world()
+                        .get_resource::<regia_editor::prefab_menu::CreatePrefabRequest>()
+                        .cloned()
+                        .expect("the dialog is requested");
+                    assert_eq!(request.entities.len(), 1, "{request:?}");
+                    continue;
+                }
+                let path = format!("assets/{}.prefab.ron", id.replace('.', "_"));
+                let instance = agent.call(
+                    "editor.create_prefab",
+                    json!({ "entities": [source], "path": path }),
+                )["instance"]
+                    .as_u64()
+                    .expect("instance");
+                agent.call("editor.select", json!({ "entities": [instance] }));
+                let before = agent.undo_depth();
+                let message = agent.command(run);
+                match id {
+                    "prefab_menu.open" => {
+                        assert!(message.starts_with("Editing "), "{message}");
+                        assert!(!agent.call("editor.prefab_mode", json!({}))["editing"].is_null());
+                        agent.call("editor.close_prefab", json!({ "save": false }));
+                    }
+                    "prefab_menu.apply_all" | "prefab_menu.revert_all" => {
+                        assert_eq!(message, "The selected prefab instance has no overrides");
+                        assert_eq!(agent.undo_depth(), before);
+                    }
+                    "prefab_menu.break_link" => {
+                        assert_eq!(message, "Prefab link broken (1 entity unlinked)");
+                        assert_eq!(agent.undo_depth(), before + 1);
+                    }
+                    "prefab_menu.create_variant" => {
+                        assert!(message.starts_with("Create variant of assets/"), "{message}");
+                    }
+                    other => panic!("Prefab menu action {other} has no headless check here"),
+                }
+            }
             // File ▸ New level variant… (ADR-7823): `editor.new_level_variant` with the base and path the
             // two OS dialogs pick; a base that does not exist answers `base_missing`.
             "file.new_level_variant" => {
@@ -1370,6 +1506,15 @@ fn every_shell_action_runs_headless() {
                 let out = agent.call("editor.package_size_report", json!({ "open": false }));
                 assert_eq!(out["open"], false, "{out}");
             }
+            "scene_stats.open" => {
+                assert_eq!(action.path, ActionPath::Method("editor.scene_stats"));
+                let out = agent.call("editor.scene_stats", json!({ "open": true, "limit": 1 }));
+                assert_eq!(out["open"], true, "{out}");
+                assert_eq!(out["scope"], "all", "{out}");
+                assert!(out["totals"]["entities"].is_u64(), "{out}");
+                let out = agent.call("editor.scene_stats", json!({ "open": false }));
+                assert_eq!(out["open"], false, "{out}");
+            }
             // Window ▸ Undo History (3255), Notes and Activity (3259): the generated
             // `window.open_<panel>` commands bring the tab forward.
             "window.undo_history" | "window.notes" | "window.activity" => {
@@ -1459,6 +1604,46 @@ fn every_shell_action_runs_headless() {
                         "both lights share a kind: {message}"
                     );
                 }
+            }
+            // Edit ▸ Select ▸ Invert selection, Select descendants and Box select with the keyboard
+            // (ADR-13223): palette commands with the agent methods `editor.select_invert`,
+            // `editor.select_descendants` and `editor.keyboard_box`.
+            "edit.select_invert" => {
+                assert_eq!(action.path, ActionPath::Command("selection.invert"));
+                let a = agent.call("editor.spawn", json!({ "name": "Invert A" }))["entity"].clone();
+                agent.call("editor.spawn", json!({ "name": "Invert B" }));
+                agent.call("editor.select", json!({ "entities": [a] }));
+                let message = agent.command("selection.invert");
+                assert!(message.starts_with("Selected "), "{message}");
+                let now: Vec<Value> = agent
+                    .world()
+                    .resource::<Selection>()
+                    .entities()
+                    .iter()
+                    .map(|e| json!(e.to_bits()))
+                    .collect();
+                assert!(!now.is_empty() && !now.contains(&a), "{now:?}");
+                let out = agent.call("editor.select_invert", json!({}));
+                assert_eq!(out["selection"], json!([a]), "inverting twice: {out}");
+            }
+            "edit.select_descendants" => {
+                assert_eq!(action.path, ActionPath::Command("selection.descendants"));
+                agent.call("editor.select", json!({ "entities": [] }));
+                assert_eq!(agent.command("selection.descendants"), "Nothing selected");
+                let err = agent
+                    .try_call("editor.select_descendants", json!({}))
+                    .expect_err("nothing selected");
+                assert_eq!(code(&err), "F0002", "{err:?}");
+                assert_eq!(reason(&err), "nothing_selected", "{err:?}");
+            }
+            "edit.select_keyboard_box" => {
+                assert_eq!(action.path, ActionPath::Command("selection.keyboard_box"));
+                let message = agent.command("selection.keyboard_box");
+                assert!(message.starts_with("Box select"), "{message}");
+                let out = agent.call("editor.keyboard_box", json!({ "action": "state" }));
+                assert_eq!(out["active"], true, "{out}");
+                let out = agent.call("editor.keyboard_box", json!({ "action": "cancel" }));
+                assert_eq!(out["active"], false, "{out}");
             }
             // Viewport ▸ the pick stack's row (3210): `editor.pick_stack { x, y, cpu }` lists what
             // is under the cursor; a row past the list is refused.
@@ -1572,12 +1757,251 @@ fn every_shell_action_runs_headless() {
                 assert_eq!(reason(&err), "prefab_logic_bad_op", "{err:?}");
                 agent.call("editor.close_prefab", json!({ "save": false }));
             }
+            // ADR-13224: the play toolbar's 🗺 level menu and the Pick a default level dialog.
+            "play.target_open"
+            | "play.target_default"
+            | "play.target_picked"
+            | "play.default_level_pick"
+            | "play.default_level_save"
+            | "play.default_level_cancel" => {
+                let manifest = dir.join("Regia.toml");
+                let original = std::fs::read_to_string(&manifest).ok();
+                std::fs::write(&manifest, "[project]\nname = \"t\"\nid = \"com.example.t\"\n")
+                    .expect("manifest");
+                let rel = "maps/play_target.level.ron";
+                let file = dir.join("assets").join(rel);
+                let open = agent.world().resource::<OpenLevel>().clone();
+                level_io::save_level_file(agent.world(), &open, &file).expect("save level");
+                agent.world().insert_resource(PieRequests::default());
+                // With no default level the request is refused and nothing is queued: what the
+                // dialog's Cancel leaves behind.
+                let err = agent
+                    .try_call("editor.play", json!({ "level": "default" }))
+                    .expect_err("no default level yet");
+                assert_eq!(reason(&err), "play_level_no_default", "{err:?}");
+                assert!(agent.world().resource::<PieRequests>().queue.is_empty());
+                let played = match action.path {
+                    ActionPath::Confirm(method) => {
+                        assert_eq!(method, "editor.play", "{}", action.id);
+                        None
+                    }
+                    ActionPath::Method("editor.project_settings_set") => {
+                        agent.call(
+                            "editor.project_settings_set",
+                            json!({ "project": { "startup_level": rel } }),
+                        );
+                        let saved = agent.call("editor.project_settings_get", json!({}));
+                        assert_eq!(saved["project"]["startup_level"], rel, "{saved}");
+                        Some(("default", "default", json!(rel)))
+                    }
+                    ActionPath::Method("editor.play") => Some(match action.id {
+                        "play.target_open" => ("open", "open", Value::Null),
+                        "play.target_picked" => (rel, "picked", json!(rel)),
+                        _ => {
+                            agent.call(
+                                "editor.project_settings_set",
+                                json!({ "project": { "startup_level": rel } }),
+                            );
+                            ("default", "default", json!(rel))
+                        }
+                    }),
+                    other => panic!("{}: {other:?}", action.id),
+                };
+                if let Some((level, target, path)) = played {
+                    let out = agent.call("editor.play", json!({ "level": level }));
+                    assert_eq!(out["queued"], true, "{out}");
+                    assert_eq!(
+                        out["level"],
+                        json!({ "target": target, "path": path }),
+                        "{}",
+                        action.id
+                    );
+                    let queue = agent.world().resource::<PieRequests>().queue.clone();
+                    assert_eq!(queue.len(), 1, "{}: {queue:?}", action.id);
+                }
+                agent.world().insert_resource(PieRequests::default());
+                match original {
+                    Some(text) => std::fs::write(&manifest, text).expect("restore manifest"),
+                    None => std::fs::remove_file(&manifest).expect("remove manifest"),
+                }
+                std::fs::remove_file(&file).expect("remove level");
+            }
+            // The viewport context menu's Play from here (ADR-13225): `editor.play { start: "point" }`
+            // with a world point; a pane pixel over empty space is `play_start_no_surface`.
+            "viewport.play_from_here" => {
+                agent.world().insert_resource(PieRequests::default());
+                let out = agent.call(
+                    "editor.play",
+                    json!({ "start": "point", "point": [1.0, 0.0, 2.0] }),
+                );
+                assert_eq!(out["start"]["kind"], "point", "{out}");
+                assert_eq!(out["start"]["point"], json!([1.0, 0.0, 2.0]), "{out}");
+                assert_eq!(agent.world().resource::<PieRequests>().queue.len(), 1);
+                agent.world().insert_resource(PieRequests::default());
+                let err = agent
+                    .try_call("editor.play", json!({ "start": "point", "x": 5, "y": 5 }))
+                    .expect_err("the sky");
+                assert_eq!(reason(&err), "play_start_no_surface", "{err:?}");
+                assert!(agent.world().resource::<PieRequests>().queue.is_empty());
+            }
+            // The read-only prefab a model generates (P-166): Close leaves it, Create prefab from
+            // writes an editable copy and opens it.
+            "prefab.close_read_only" | "prefab.create_from_model" => {
+                let source = imported_model(&dir, &action.id.replace('.', "_"));
+                agent.call("editor.open_prefab", json!({ "path": source }));
+                let mode = agent.call("editor.prefab_mode", json!({}));
+                assert_eq!(mode["read_only"], true, "{mode}");
+                assert_eq!(mode["dirty"], false, "{mode}");
+                let err = agent
+                    .try_call("editor.save_prefab", json!({}))
+                    .expect_err("read-only");
+                assert_eq!(reason(&err), "prefab_read_only", "{err:?}");
+                if action.id == "prefab.close_read_only" {
+                    assert_eq!(action.path, ActionPath::Method("editor.close_prefab"));
+                    let out = agent.call("editor.close_prefab", json!({}));
+                    assert_eq!(out["closed"], true, "{out}");
+                } else {
+                    assert_eq!(action.path, ActionPath::Method("editor.prefab_from_model"));
+                    let out = agent.call(
+                        "editor.prefab_from_model",
+                        json!({ "source": source, "open": true }),
+                    );
+                    assert_eq!(out["opened"], true, "{out}");
+                    let path = out["path"].as_str().expect("path").to_string();
+                    assert!(dir.join(&path).is_file(), "{out}");
+                    let mode = agent.call("editor.prefab_mode", json!({}));
+                    assert_eq!(mode["read_only"], false, "{mode}");
+                    assert!(
+                        mode["editing"]
+                            .as_str()
+                            .is_some_and(|p| p.ends_with(".prefab.ron")),
+                        "{mode}"
+                    );
+                    let out = agent.call("editor.save_prefab", json!({}));
+                    assert_eq!(out["saved"], true, "{out}");
+                    agent.call("editor.close_prefab", json!({ "save": false }));
+                }
+                assert!(
+                    agent.call("editor.prefab_mode", json!({}))["editing"].is_null(),
+                    "{}",
+                    action.id
+                );
+            }
             other => panic!("shell action {other} has no headless check here"),
         }
     }
     let out = agent.call("agent.shutdown", json!({ "save": false }));
     assert_eq!(out["exiting"], true, "{out}");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// One graph clipboard or tab action on a fresh two-node Logic graph (event 1 wired to condition 2).
+/// Each call starts its own graph, so the checks do not depend on the order the registry lists them.
+fn graph_clipboard_action(agent: &mut Agent, id: &str) {
+    let clip = |agent: &mut Agent, action: &str, extra: Value| {
+        let mut params = json!({ "kind": "logic", "action": action });
+        if let (Some(params), Some(extra)) = (params.as_object_mut(), extra.as_object()) {
+            params.extend(extra.clone());
+        }
+        agent.call("editor.graph_clipboard", params)
+    };
+    let nodes = |agent: &mut Agent| {
+        agent.call("editor.logic_state", json!({}))["nodes"]
+            .as_array()
+            .map_or(0, Vec::len)
+    };
+    agent.call("editor.logic_open", json!({ "create": true }));
+    agent.call(
+        "editor.logic_edit",
+        json!({ "ops": [
+            { "op": "add_event", "rule": "source", "event": "Start", "id": 1, "at": [10, 20] },
+            { "op": "add_condition", "id": 2, "at": [50, 30] },
+            { "op": "connect", "from": 1, "to": 2 },
+        ] }),
+    );
+    assert_eq!(nodes(agent), 2);
+    let tabs = |out: &Value| out["tabs"].as_array().cloned().unwrap_or_default();
+    match id {
+        "graph.select_all" => {
+            let out = clip(agent, "select_all", json!({}));
+            assert_eq!(out["selected"], json!([1, 2]), "{out}");
+            let out = clip(agent, "selection", json!({}));
+            assert_eq!(out["selected"], json!([1, 2]), "{out}");
+        }
+        "graph.copy" => {
+            clip(agent, "select_all", json!({}));
+            let depth = agent.undo_depth();
+            let out = clip(agent, "copy", json!({}));
+            assert!(out["text"].as_str().is_some_and(|t| !t.is_empty()), "{out}");
+            assert_eq!(agent.undo_depth(), depth, "copy makes no edit");
+            assert_eq!(nodes(agent), 2);
+        }
+        "graph.cut" => {
+            clip(agent, "select_all", json!({}));
+            let out = clip(agent, "cut", json!({}));
+            assert!(out["text"].as_str().is_some_and(|t| !t.is_empty()), "{out}");
+            assert_eq!(nodes(agent), 0);
+            agent.call("editor.undo", json!({}));
+            assert_eq!(nodes(agent), 2, "cut is one undo step");
+        }
+        "graph.paste" => {
+            clip(agent, "select_all", json!({}));
+            clip(agent, "copy", json!({}));
+            clip(agent, "paste", json!({ "at": [100, 200] }));
+            let state = agent.call("editor.logic_state", json!({}));
+            assert_eq!(state["nodes"].as_array().map(Vec::len), Some(4), "{state}");
+            assert_eq!(state["wires"].as_array().map(Vec::len), Some(2), "{state}");
+        }
+        "graph.duplicate" => {
+            clip(agent, "select_all", json!({}));
+            clip(agent, "duplicate", json!({}));
+            assert_eq!(nodes(agent), 4);
+            agent.call("editor.undo", json!({}));
+            assert_eq!(nodes(agent), 2, "duplicate is one undo step");
+        }
+        "graph.new_tab" => {
+            let before = tabs(&clip(agent, "tabs", json!({}))).len();
+            let after = tabs(&clip(agent, "new_tab", json!({})));
+            assert_eq!(after.len(), before + 1, "{after:?}");
+            assert_eq!(after.last().map(|t| t["active"].clone()), Some(json!(true)));
+            assert_eq!(nodes(agent), 0, "a new tab starts an empty graph");
+        }
+        "graph.switch_tab" => {
+            let source = tabs(&clip(agent, "tabs", json!({})))
+                .into_iter()
+                .find(|t| t["active"] == true)
+                .and_then(|t| t["id"].as_u64())
+                .expect("an active tab");
+            clip(agent, "new_tab", json!({}));
+            assert_eq!(nodes(agent), 0);
+            let out = clip(agent, "switch_tab", json!({ "tab": source }));
+            assert!(
+                tabs(&out)
+                    .iter()
+                    .any(|t| t["id"] == source && t["active"] == true),
+                "{out}"
+            );
+            assert_eq!(nodes(agent), 2, "the source tab keeps its graph");
+        }
+        "graph.close_tab" => {
+            let opened = tabs(&clip(agent, "new_tab", json!({})));
+            let id = opened.last().and_then(|t| t["id"].as_u64()).expect("new tab ID");
+            let closed = tabs(&clip(agent, "close_tab", json!({ "tab": id })));
+            assert_eq!(closed.len() + 1, opened.len(), "{closed:?}");
+            assert!(closed.iter().all(|t| t["id"] != id), "{closed:?}");
+        }
+        other => panic!("{other} is not a graph clipboard action"),
+    }
+    let err = agent
+        .try_call(
+            "editor.graph_clipboard",
+            json!({ "kind": "logic", "action": "nope" }),
+        )
+        .expect_err("an unknown action");
+    assert!(
+        format!("{err:?}").contains("unknown graph clipboard action"),
+        "{err:?}"
+    );
 }
 
 /// The Inspector's prefab-override Revert and Apply (`editor.prefab_override`) over the dispatcher:
@@ -1616,6 +2040,82 @@ fn prefab_override_refuses_a_plain_entity_and_a_bad_action() {
 /// The registry's panel actions outside the shell (the Material panel, the Terrain panel) run
 /// headless through their `editor.command` ids. A new registry action without a case here fails.
 #[test]
+fn launch_code_reload_palette_and_method_refuse_the_same_idle_launch() {
+    let dir = project();
+    let mut agent = Agent::new(&dir);
+    grant_build(&mut agent);
+    let action = ACTIONS
+        .iter()
+        .find(|action| action.id == "launch.reload_code")
+        .expect("reload action registered");
+    assert_eq!(action.path, ActionPath::Method("editor.launch_reload_code"));
+    let err = agent
+        .try_call("editor.launch_reload_code", json!({}))
+        .expect_err("no launched game");
+    let reason = code(&err);
+    assert_eq!(reason, "launch_reload_not_running", "{err:?}");
+    let palette_error = agent
+        .try_call(
+            "editor.command",
+            json!({ "run": "launch.reload_code", "limit": 1 }),
+        )
+        .expect_err("the palette alias reaches the same refusal");
+    assert_eq!(code(&palette_error), reason, "{palette_error:?}");
+    let status = agent.call("editor.launch_status", json!({}));
+    assert_eq!(status["state"], "idle", "{status}");
+    assert_eq!(status["running"], false, "{status}");
+}
+
+#[test]
+fn launch_code_reload_agent_alias_requires_build_permission() {
+    let dir = project();
+    let mut agent = Agent::new(&dir);
+    for (method, params) in [
+        ("editor.launch_reload_code", json!({})),
+        (
+            "editor.command",
+            json!({ "run": "launch.reload_code", "limit": 1 }),
+        ),
+    ] {
+        let error = agent
+            .try_call(method, params)
+            .expect_err("build permission missing");
+        assert_eq!(error.code, regia_agent::protocol::PERMISSION_DENIED, "{error:?}");
+        assert_eq!(code(&error), "F0012", "{error:?}");
+    }
+    let status = agent.call("editor.launch_status", json!({}));
+    assert_eq!(status["state"], "idle", "{status}");
+}
+
+#[test]
+fn launch_code_reload_agent_alias_preserves_tool_scope() {
+    let dir = project();
+    let mut agent = Agent::new(&dir);
+    grant_build(&mut agent);
+    let scope = regia_agent::scope::ToolScope::new(
+        "reload-probe",
+        [regia_agent::schema::Permission::EditScene],
+        vec!["editor.command".to_owned()],
+    );
+    agent
+        .world()
+        .insert_resource(regia_agent::scope::AgentCaller(std::sync::Arc::new(scope)));
+    let reply = regia_agent::call_local(
+        agent.world(),
+        "editor.command",
+        json!({ "run": "launch.reload_code", "limit": 1 }),
+        None,
+    );
+    let regia_agent::LocalReply::Done(Err(error)) = reply else {
+        panic!("a scoped alias cannot invoke a build method");
+    };
+    assert_eq!(error.code, regia_agent::protocol::PERMISSION_DENIED, "{error:?}");
+    assert_eq!(code(&error), regia_agent::scope::TOOL_SCOPE_DENIED, "{error:?}");
+    agent.world().remove_resource::<regia_agent::scope::AgentCaller>();
+    assert_eq!(agent.call("editor.launch_status", json!({}))["state"], "idle");
+}
+
+#[test]
 fn every_panel_action_runs_headless() {
     let dir = project();
     let mut agent = Agent::new(&dir);
@@ -1624,6 +2124,52 @@ fn every_panel_action_runs_headless() {
         .filter(|a| !(a.panel.starts_with("shell") || a.panel.starts_with("viewport")))
     {
         match action.id {
+            "session.reopen" | "session.skip" => {
+                let recovery_root = project();
+                let config = recovery_root.join("config");
+                let mut recovery = Agent::new(&recovery_root);
+                recovery
+                    .world()
+                    .resource_mut::<regia_agent::AgentPermissions>()
+                    .config
+                    .permissions
+                    .insert("tools".into());
+                assert_eq!(action.path, ActionPath::Method("editor.reopen_session"));
+                regia_editor::window_state::save_for_project(
+                    &config,
+                    &recovery_root,
+                    regia_editor::window_state::WindowRecord {
+                        monitor: None,
+                        position: None,
+                        size: (1280, 720),
+                        fullscreen: false,
+                        maximized: false,
+                        level: None,
+                        asset_tabs: vec!["assets/missing.material.ron".to_owned()],
+                    },
+                )
+                .expect("session");
+                recovery
+                    .world()
+                    .insert_resource(regia_editor::window_session::PreviousSession { unclean: true });
+                recovery.world().insert_resource(UndoStack::new());
+                regia_editor::window_state::reopen_documents(recovery.world(), &config, &recovery_root);
+                assert_eq!(recovery.call("editor.reopen_session", json!({}))["offered"], true);
+                let choice = if action.id == "session.reopen" {
+                    "reopen"
+                } else {
+                    "skip"
+                };
+                assert_eq!(
+                    recovery.call("editor.reopen_session", json!({"choice": choice}))["offered"],
+                    false
+                );
+                recovery
+                    .world()
+                    .remove_resource::<regia_editor::window_session::PreviousSession>();
+                drop(recovery);
+                std::fs::remove_dir_all(recovery_root).expect("cleanup");
+            }
             "agent.pick" | "agent.plan_check" | "agent.staged_check" => {
                 assert_eq!(action.path, ActionPath::ViewOnly);
             }
@@ -1658,6 +2204,41 @@ fn every_panel_action_runs_headless() {
                     "{out}"
                 );
             }
+            // Samples window ▸ Start guided walk-through: `editor.first_hour { action: "start", from: "samples" }`.
+            "samples.first_hour" => {
+                assert_eq!(action.path, ActionPath::Method("editor.first_hour"));
+                let out = agent.call(
+                    "editor.first_hour",
+                    json!({ "action": "start", "from": "samples" }),
+                );
+                assert_eq!(out["active"], true, "{out}");
+                assert_eq!(out["source"], "samples", "{out}");
+                let _ = agent.call("editor.first_hour", json!({ "action": "skip" }));
+            }
+            // Guided walk-through step panel buttons: Next, Back, Skip and Close.
+            "first_hour.next" | "first_hour.back" | "first_hour.skip" => {
+                assert_eq!(action.path, ActionPath::Method("editor.first_hour"));
+                let started = agent.call("editor.first_hour", json!({ "action": "start" }));
+                assert_eq!(started["step_id"], "new_level", "{started}");
+                match action.id {
+                    "first_hour.next" => {
+                        let out = agent.call("editor.first_hour", json!({ "action": "next" }));
+                        assert_eq!(out["step_id"], "floor", "{out}");
+                        let _ = agent.call("editor.first_hour", json!({ "action": "skip" }));
+                    }
+                    "first_hour.back" => {
+                        let _ = agent.call("editor.first_hour", json!({ "action": "next" }));
+                        let out = agent.call("editor.first_hour", json!({ "action": "back" }));
+                        assert_eq!(out["step_id"], "new_level", "{out}");
+                        let _ = agent.call("editor.first_hour", json!({ "action": "skip" }));
+                    }
+                    _ => {
+                        let out = agent.call("editor.first_hour", json!({ "action": "skip" }));
+                        assert_eq!(out["ended"], "skipped", "{out}");
+                    }
+                }
+            }
+            "first_hour.close" => assert_eq!(action.path, ActionPath::ViewOnly),
             // Frame Debugger ▸ Capture play window (ADR-8224): `editor.frame_capture { action: "start",
             // source: "play_window" }`. Headless no play window is open: refused, nothing pending.
             "frame_debugger.capture_play_window" => {
@@ -1712,7 +2293,8 @@ fn every_panel_action_runs_headless() {
             | "agent.staged_approve_all"
             | "agent.staged_approve"
             | "agent.staged_reject"
-            | "agent.staged_reject_all" => {
+            | "agent.staged_reject_all"
+            | "agent.acknowledge" => {
                 agent
                     .world()
                     .resource_mut::<regia_agent::AgentPermissions>()
@@ -1724,6 +2306,7 @@ fn every_panel_action_runs_headless() {
                     "agent.stop" => json!({"action":"stop", "session":0}),
                     "agent.mode" => json!({"action":"mode", "session":0, "mode":"ask"}),
                     "agent.send" => json!({"action":"send", "session":0, "text":"Hello"}),
+                    "agent.acknowledge" => json!({"action":"acknowledge", "session":0}),
                     // P-369: staged-call decisions (approve/reject, all or the checked items).
                     "agent.staged_approve_all" | "agent.staged_reject_all" => json!({
                         "action":"staged", "session":0, "approve":action.id == "agent.staged_approve_all"
@@ -1976,6 +2559,53 @@ fn every_panel_action_runs_headless() {
                     .expect_err("already removed");
                 assert_eq!(code(&err), "F0003", "{err:?}");
             }
+            // A component header's manual button: `editor.help_context` for the component lands
+            // on its manual page and section.
+            "inspector.open_manual" => {
+                assert_eq!(action.path, ActionPath::Method("editor.help_context"));
+                let out = agent.call(
+                    "editor.help_context",
+                    json!({ "panel": "inspector", "field": { "component": "PointLight", "path": "" } }),
+                );
+                assert!(out["page"].is_string(), "{out}");
+                assert!(out.get("fragment").is_some(), "{out}");
+            }
+            // Preferences → Project tab identity-key Revert confirmation: Reset calls
+            // `editor.project_settings_set` with `confirm_identity: true`; Cancel is view-only.
+            "prefs.identity_reset_confirm" => {
+                assert_eq!(action.path, ActionPath::Confirm("editor.project_settings_set"));
+                let manifest = dir.join("Regia.toml");
+                let created = !manifest.exists();
+                if created {
+                    std::fs::write(
+                        &manifest,
+                        "[project]\nname = \"Parity\"\nid = \"com.example.parity\"\n",
+                    )
+                    .expect("manifest");
+                }
+                let err = agent
+                    .try_call(
+                        "editor.project_settings_set",
+                        json!({ "reset_keys": ["project.id"], "save": false }),
+                    )
+                    .expect_err("unconfirmed identity reset is refused");
+                assert_eq!(code(&err), "identity_reset_unconfirmed", "{err:?}");
+                let out = agent.call(
+                    "editor.project_settings_set",
+                    json!({
+                        "reset_keys": ["project.id"],
+                        "confirm_identity": true,
+                        "save": false,
+                    }),
+                );
+                assert!(out["project"]["id"].is_string(), "{out}");
+                if created {
+                    let _ = std::fs::remove_file(&manifest);
+                }
+            }
+            "prefs.identity_reset_cancel" => {
+                assert_eq!(action.path, ActionPath::ViewOnly);
+            }
             "abilities.asset_advanced" => {
                 // The raw RON text view of the asset the typed form edits; agents read the file.
                 assert_eq!(action.path, ActionPath::ViewOnly);
@@ -2030,6 +2660,36 @@ fn every_panel_action_runs_headless() {
                     agent.world().insert_resource(project);
                 }
             }
+            "launch.overlay_colliders"
+            | "launch.overlay_nav_paths"
+            | "launch.overlay_avoidance"
+            | "launch.overlay_redraw_regions" => {
+                // The launch bar's overlay toggles are `editor.launch { debug_overlays }` (ADR-13225):
+                // the choice is set before the launch refuses for want of a project.
+                assert_eq!(action.path, ActionPath::Method("editor.launch"));
+                grant_build(&mut agent);
+                let name = action.id.trim_start_matches("launch.overlay_");
+                let project = agent
+                    .world()
+                    .remove_resource::<regia_editor::agent_ext::EditorProject>();
+                let err = agent
+                    .try_call("editor.launch", json!({ "debug_overlays": [name] }))
+                    .expect_err("no project");
+                assert_eq!(code(&err), "launch_no_project", "{err:?}");
+                let chosen = regia_editor::launch_overlays_ui::selected(agent.world());
+                let names: Vec<&str> = chosen.iter().map(|o| o.name()).collect();
+                assert_eq!(names, [name], "{}", action.id);
+                let err = agent
+                    .try_call("editor.launch", json!({ "debug_overlays": ["bogus"] }))
+                    .expect_err("unknown overlay");
+                assert_eq!(code(&err), "launch_bad_overlay", "{err:?}");
+                agent
+                    .world()
+                    .remove_resource::<regia_editor::launch_overlays_ui::LaunchDebugOverlays>();
+                if let Some(project) = project {
+                    agent.world().insert_resource(project);
+                }
+            }
             "tools.bake_captures_cancel" => {
                 // The bake window's Cancel is `editor.cancel_task { id: "bake_captures" }`.
                 assert_eq!(action.path, ActionPath::Method("editor.cancel_task"));
@@ -2074,6 +2734,13 @@ fn every_panel_action_runs_headless() {
                 grant_build(&mut agent);
                 let out = agent.call("editor.launch_stop", json!({}));
                 assert_eq!(out["stopped"], false, "{out}");
+            }
+            "launch.reload_code" => {
+                grant_build(&mut agent);
+                let err = agent
+                    .try_call("editor.launch_reload_code", json!({}))
+                    .expect_err("nothing runs");
+                assert_eq!(code(&err), "launch_reload_not_running", "{err:?}");
             }
             "launch.refresh_devices" => {
                 // An adb that does not exist: the refusal path, and no real adb is ever started.
@@ -2332,6 +2999,55 @@ fn every_panel_action_runs_headless() {
                 );
                 assert_eq!(closed["open"], false, "{closed}");
             }
+            // Pinned Inspector window → Move to own window / Move into the editor window
+            // (ADR-13234): `os_window` on the same method. Headless there are no OS windows, so
+            // inside is accepted and an OS window is refused.
+            "inspector.pinned_os_window" => {
+                assert_eq!(action.path, ActionPath::Method("editor.inspector_open_pinned"));
+                let entity = agent.call("editor.spawn", json!({ "name": "PinnedOs" }))["entity"].clone();
+                let inside = agent.call(
+                    "editor.inspector_open_pinned",
+                    json!({ "entity": entity, "os_window": false }),
+                );
+                assert_eq!(inside["open"], true, "{inside}");
+                assert_eq!(inside["os_window"], false, "{inside}");
+                assert_eq!(inside["os_mode"], false, "{inside}");
+                let err = agent
+                    .try_call(
+                        "editor.inspector_open_pinned",
+                        json!({ "entity": entity, "os_window": true }),
+                    )
+                    .expect_err("no OS windows headless");
+                assert_eq!(reason(&err), "float_mode_mismatch", "{err:?}");
+                agent.call(
+                    "editor.inspector_open_pinned",
+                    json!({ "entity": entity, "close": true }),
+                );
+            }
+            // Pinned Inspector window → Compare / Differences only (ADR-13690):
+            // `editor.inspector_compare`.
+            "inspector.pinned_compare" => {
+                assert_eq!(action.path, ActionPath::Method("editor.inspector_compare"));
+                let left = agent.call("editor.spawn", json!({ "name": "CmpLeft" }))["entity"].clone();
+                let right = agent.call("editor.spawn", json!({ "name": "CmpRight" }))["entity"].clone();
+                let on = agent.call(
+                    "editor.inspector_compare",
+                    json!({ "left": left, "right": right }),
+                );
+                assert_eq!(on["comparing"], true, "{on}");
+                assert_eq!(on["left"], left, "{on}");
+                assert_eq!(on["right"], right, "{on}");
+                let off = agent.call("editor.inspector_compare", json!({ "on": false }));
+                assert_eq!(off["comparing"], false, "{off}");
+                agent.call(
+                    "editor.inspector_open_pinned",
+                    json!({ "entity": left, "close": true }),
+                );
+                agent.call(
+                    "editor.inspector_open_pinned",
+                    json!({ "entity": right, "close": true }),
+                );
+            }
             "inspector.modified_only" => {
                 assert_eq!(action.path, ActionPath::Method("editor.inspect_selection"));
                 let entity = agent.call("editor.spawn", json!({ "name": "Modified" }))["entity"].clone();
@@ -2340,6 +3056,27 @@ fn every_panel_action_runs_headless() {
                     json!({ "entities": [entity], "modified_only": true }),
                 );
                 assert_eq!(out["filter"]["modified_only"], true, "{out}");
+            }
+            "inspector.advanced_fields" => {
+                assert_eq!(action.path, ActionPath::Method("editor.inspect_selection"));
+                let entity = agent.call("editor.spawn", json!({ "name": "Advanced" }))["entity"].clone();
+                // Folded: no row the reflection marks advanced comes back.
+                let out = agent.call(
+                    "editor.inspect_selection",
+                    json!({ "entities": [entity], "show_advanced": false }),
+                );
+                let rows = out["components"].as_array().expect("components");
+                assert!(
+                    rows.iter()
+                        .flat_map(|c| c["fields"].as_array().into_iter().flatten())
+                        .all(|f| f["advanced"] != true),
+                    "{out}"
+                );
+                let shown = agent.call(
+                    "editor.inspect_selection",
+                    json!({ "entities": [entity], "show_advanced": true }),
+                );
+                assert!(shown["components"].is_array(), "{shown}");
             }
             "inspector.pin_field" => {
                 // No `EditorConfigPaths` in this world: the pin lives for the session, no file.
@@ -2523,6 +3260,88 @@ fn every_panel_action_runs_headless() {
             "status.save_all" => {
                 agent.call("editor.menu_invoke", json!({ "path": "File/Save all" }));
             }
+            "status.notifications" => {
+                assert_eq!(action.path, ActionPath::Method("editor.notifications_silence"));
+                let open = agent.call("editor.notifications_silence", json!({ "history_open": true }));
+                assert_eq!(open["history_open"], true, "{open}");
+                let closed = agent.call("editor.notifications_silence", json!({ "history_open": false }));
+                assert_eq!(closed["history_open"], false, "{closed}");
+            }
+            "notifications.copy" => {
+                assert_eq!(action.path, ActionPath::ViewOnly);
+                agent.call(
+                    "editor.notifications_post",
+                    json!({ "text": "Copy me", "source": "parity" }),
+                );
+                let list = agent.call("editor.notifications", json!({ "source": "parity" }));
+                assert_eq!(list["notifications"][0]["text"], "Copy me", "{list}");
+            }
+            "notifications.dismiss" | "notifications.clear" => {
+                assert_eq!(action.path, ActionPath::Method("editor.notifications_dismiss"));
+                let id = agent.call(
+                    "editor.notifications_post",
+                    json!({ "text": "Dismiss me", "source": "parity" }),
+                )["id"]
+                    .clone();
+                let params = if action.id == "notifications.clear" {
+                    json!({ "clear": true })
+                } else {
+                    json!({ "id": id })
+                };
+                let out = agent.call("editor.notifications_dismiss", params);
+                assert!(out["dismissed"].as_u64().is_some_and(|n| n >= 1), "{out}");
+                let toasts = agent.call(
+                    "editor.notifications",
+                    json!({ "source": "parity", "toasts": true }),
+                );
+                assert!(
+                    toasts["notifications"]
+                        .as_array()
+                        .is_some_and(|rows| rows.iter().all(|r| r["id"] != id)),
+                    "{toasts}"
+                );
+            }
+            "notifications.action" => {
+                assert_eq!(action.path, ActionPath::Method("editor.notifications_action"));
+                let id = agent.call(
+                    "editor.notifications_post",
+                    json!({ "text": "Build failed", "level": "error", "source": "parity" }),
+                )["id"]
+                    .as_u64()
+                    .expect("id");
+                agent
+                    .world()
+                    .resource_mut::<regia_editor::notifications::Notifications>()
+                    .add_action(regia_editor::notifications::NotificationId(id), "retry", "Retry");
+                let out = agent.call(
+                    "editor.notifications_action",
+                    json!({ "id": id, "action": "retry" }),
+                );
+                assert_eq!(out["triggered"], true, "{out}");
+                let err = agent
+                    .try_call(
+                        "editor.notifications_action",
+                        json!({ "id": id, "action": "nope" }),
+                    )
+                    .expect_err("an unknown action is refused");
+                assert_eq!(code(&err), "notification_action_not_found", "{err:?}");
+            }
+            "notifications.silence" => {
+                assert_eq!(action.path, ActionPath::Method("editor.notifications_silence"));
+                let on = agent.call("editor.notifications_silence", json!({ "silenced": true }));
+                assert_eq!(on["silenced"], true, "{on}");
+                agent.call(
+                    "editor.notifications_post",
+                    json!({ "text": "Quiet", "source": "parity" }),
+                );
+                let toasts = agent.call(
+                    "editor.notifications",
+                    json!({ "source": "parity", "toasts": true }),
+                );
+                assert_eq!(toasts["notifications"], json!([]), "{toasts}");
+                let off = agent.call("editor.notifications_silence", json!({ "silenced": false }));
+                assert_eq!(off["silenced"], false, "{off}");
+            }
             "status.job_cancel" | "status.trace" => {
                 let (method, params) = if action.id == "status.trace" {
                     ("editor.trace_record", json!({ "action": "status" }))
@@ -2580,6 +3399,85 @@ fn every_panel_action_runs_headless() {
                     "editor.prefs_set",
                     json!({ "values": { "autosave.interval_minutes": 0 } }),
                 );
+            }
+            "quick.play_default" => {
+                assert_eq!(action.path, ActionPath::Method("editor.play_mode"));
+                let out = agent.call("editor.play_mode", json!({ "default": "simulate" }));
+                assert_eq!(out["default"], "simulate");
+                assert_eq!(out["button"], "simulate");
+                agent.call("editor.play_mode", json!({ "default": "viewport" }));
+            }
+            "console_vars.move_up" | "console_vars.move_down" | "console_vars.park" => {
+                assert_eq!(action.path, ActionPath::Method("editor.console_var_edit"));
+                let mut vars = regia_editor::console::ConsoleVars::default();
+                vars.register("game.speed", "1", "time scale");
+                vars.register("ai.debug", "0", "draw paths");
+                vars.set("game.speed", "2");
+                agent.world().insert_resource(vars);
+                let (name, params, index) = match action.id {
+                    "console_vars.move_up" => ("ai.debug", json!({ "name": "ai.debug", "index": 0 }), 0),
+                    "console_vars.move_down" => {
+                        ("game.speed", json!({ "name": "game.speed", "index": 1 }), 1)
+                    }
+                    _ => ("game.speed", json!({ "name": "game.speed", "park": true }), 0),
+                };
+                let depth = agent.undo_depth();
+                let out = agent.call("editor.console_var_edit", params);
+                assert_eq!(out["index"], index);
+                let listed = agent.call("editor.console_vars", json!({}));
+                assert_eq!(listed["vars"][index]["name"], name);
+                if action.id == "console_vars.park" {
+                    assert_eq!(out["parked_value"], "2");
+                    assert_eq!(out["value"], "1");
+                    assert_eq!(out["parked"], true);
+                }
+                assert_eq!(agent.undo_depth(), depth);
+            }
+            // API Reference panel and Inspector field context help (HLP-05, ADR-13621).
+            "inspector.api_reference" => {
+                assert_eq!(action.path, ActionPath::Method("editor.api_reference"));
+                let depth = agent.undo_depth();
+                let out = agent.call(
+                    "editor.api_reference",
+                    json!({ "field": { "component": "Transform", "path": "translation" } }),
+                );
+                assert_eq!(out["open"], true, "{out}");
+                assert!(
+                    out["page"]
+                        .as_str()
+                        .is_some_and(|p| p.ends_with("::Transform.translation") || p.ends_with("::Transform")),
+                    "{out}"
+                );
+                assert_eq!(agent.undo_depth(), depth);
+            }
+            "api_reference.open_entry" | "api_reference.back" => {
+                assert_eq!(action.path, ActionPath::Method("editor.api_reference"));
+                let depth = agent.undo_depth();
+                let out = agent.call("editor.api_reference", json!({ "page": "agent:editor.spawn" }));
+                assert_eq!(out["page"], "agent:editor.spawn", "{out}");
+                assert_eq!(agent.undo_depth(), depth);
+            }
+            "api_reference.copy" => {
+                assert_eq!(action.path, ActionPath::Method("editor.api_reference_copy"));
+                let depth = agent.undo_depth();
+                agent.call("editor.api_reference", json!({ "page": "agent:editor.spawn" }));
+                let out = agent.call("editor.api_reference_copy", json!({}));
+                assert_eq!(out["id"], "agent:editor.spawn", "{out}");
+                assert!(out["text"].as_str().is_some_and(|t| !t.is_empty()), "{out}");
+                assert_eq!(agent.undo_depth(), depth);
+            }
+            "api_reference.find_previous" | "api_reference.find_next" => {
+                assert_eq!(action.path, ActionPath::Method("editor.api_reference_find"));
+                let depth = agent.undo_depth();
+                agent.call("editor.api_reference", json!({ "page": "agent:editor.spawn" }));
+                let first = agent.call("editor.api_reference_find", json!({ "text": "spawn" }));
+                assert!(first["count"].as_u64().unwrap_or(0) >= 1, "{first}");
+                let step = agent.call(
+                    "editor.api_reference_find",
+                    json!({ "previous": action.id == "api_reference.find_previous" }),
+                );
+                assert_eq!(step["count"], first["count"], "{step}");
+                assert_eq!(agent.undo_depth(), depth);
             }
             // File ▸ Screenshot…'s dialog (ADR-7768): the capture is `editor.screenshot`; Open folder
             // only touches the OS file manager; Dismiss (and the window's close) is
@@ -2786,6 +3684,25 @@ fn every_panel_action_runs_headless() {
                 let out = agent.call("editor.save_all", json!({ "cancel": true }));
                 assert_eq!(out["cancelled"], true, "{out}");
             }
+            // The missing-references dialog's Fix, Fix all and Open anyway (ADR-13301): with no
+            // dialog open each answers `missing_refs_no_dialog`.
+            "missing_refs.fix" | "missing_refs.fix_all" => {
+                assert_eq!(action.path, ActionPath::Method("editor.missing_references_fix"));
+                std::fs::write(dir.join("assets/parity_fix.png"), b"t").expect("target");
+                let err = agent
+                    .try_call(
+                        "editor.missing_references_fix",
+                        json!({ "from": "assets/parity_gone.png", "to": "assets/parity_fix.png" }),
+                    )
+                    .expect_err("no dialog");
+                assert_eq!(reason(&err), "missing_refs_no_dialog", "{err:?}");
+            }
+            "missing_refs.open_anyway" => {
+                let err = agent
+                    .try_call("editor.missing_references_open_anyway", json!({}))
+                    .expect_err("no dialog");
+                assert_eq!(reason(&err), "missing_refs_no_dialog", "{err:?}");
+            }
             // The source switch's Live link (ADR-7833): with no play session and no runtime selected
             // it refuses with its code; off is always accepted.
             "remote.live_link" => {
@@ -2810,6 +3727,43 @@ fn every_panel_action_runs_headless() {
                 assert_eq!(out["collapsed"], json!([7]), "{out}");
                 let out = agent.call("editor.remote_select", json!({ "expand": [7] }));
                 assert_eq!(out["collapsed"], json!([]), "{out}");
+            }
+            // The remote Outliner's branch actions (ADR-13624): the edit world is the source here,
+            // so both refuse with the no-runtime code.
+            "remote.save_prefab" => {
+                assert_eq!(action.path, ActionPath::Method("editor.remote_save_prefab"));
+                let err = agent
+                    .try_call("editor.remote_save_prefab", json!({ "entity": 1 }))
+                    .expect_err("no runtime shown");
+                assert_eq!(code(&err), "remote_no_selection", "{err:?}");
+            }
+            "remote.copy_path" => {
+                assert_eq!(action.path, ActionPath::Method("editor.remote_copy_path"));
+                let err = agent
+                    .try_call("editor.remote_copy_path", json!({ "entity": 1 }))
+                    .expect_err("no runtime shown");
+                assert_eq!(code(&err), "remote_no_selection", "{err:?}");
+            }
+            // The Game tab's Pick, its overlap list and the free camera (ADR-13624): no PIE process
+            // runs, so each refuses with its no-process code.
+            "game.pick" | "game.pick_choice" | "game.pick_cancel" => {
+                let err = agent
+                    .try_call(
+                        "editor.game_pick",
+                        json!({ "process": "server", "u": 0.5, "v": 0.5 }),
+                    )
+                    .expect_err("no process");
+                assert_eq!(code(&err), "game_pick_no_process", "{err:?}");
+            }
+            "game.free_camera" => {
+                assert_eq!(action.path, ActionPath::Method("editor.game_free_camera"));
+                let err = agent
+                    .try_call(
+                        "editor.game_free_camera",
+                        json!({ "process": "client 0", "on": true }),
+                    )
+                    .expect_err("no process");
+                assert_eq!(code(&err), "game_pick_no_process", "{err:?}");
             }
             // Inspector ▸ Revert entity to base / Revert to base (ADR-7823): the open level is not a
             // level variant, so the method answers `no_variant_open`.
@@ -3187,6 +4141,80 @@ fn every_panel_action_runs_headless() {
                 }
                 let _ = agent.world().despawn(terrain);
             }
+            // Terrain ▸ Terrain splines (WLD-10): every button runs `editor.terrain_spline` on a
+            // road attached to a small terrain; each edit is one undo step.
+            "terrain.spline_attach"
+            | "terrain.spline_set"
+            | "terrain.spline_insert"
+            | "terrain.spline_remove"
+            | "terrain.spline_paint"
+            | "terrain.spline_mesh"
+            | "terrain.spline_split"
+            | "terrain.spline_join"
+            | "terrain.spline_detach" => {
+                assert_eq!(action.path, ActionPath::Method("editor.terrain_spline"));
+                allow_heavy(&mut agent);
+                // Two layer planes the size of the 9 × 9 heights, so `paint` has a layer 1 to write.
+                let layers = regia_terrain::LayerWeightMap::new(9, 9, 2).expect("layer weights");
+                let terrain = agent
+                    .world()
+                    .spawn((small_terrain(), regia_terrain::TerrainPaint(layers)))
+                    .id();
+                let road = agent.world().spawn_empty().id();
+                let bits = road.to_bits();
+                let attach = agent.call(
+                    "editor.terrain_spline",
+                    json!({ "op": "attach", "entity": bits, "terrain": terrain.to_bits(),
+                            "points": [[-3.0, 10.0, 0.0], [-1.0, 10.0, 0.0], [1.0, 10.0, 0.0], [3.0, 10.0, 0.0]],
+                            "width": 2.0, "falloff": 1.0 }),
+                );
+                assert_eq!(attach["undoable"], true, "{attach}");
+                let mut spawned = vec![terrain, road];
+                let params = match action.id {
+                    "terrain.spline_set" => json!({ "op": "set", "entity": bits, "width": 3.0 }),
+                    "terrain.spline_insert" => {
+                        json!({ "op": "insert_point", "entity": bits, "index": 1, "position": [-2.0, 10.0, 0.0] })
+                    }
+                    "terrain.spline_remove" => json!({ "op": "remove_point", "entity": bits, "index": 1 }),
+                    "terrain.spline_paint" => {
+                        json!({ "op": "paint", "entity": bits, "layer": 1, "strength": 1.0 })
+                    }
+                    "terrain.spline_mesh" => json!({ "op": "mesh", "entity": bits, "prefab": "" }),
+                    "terrain.spline_split" => json!({ "op": "split", "entity": bits, "index": 1 }),
+                    "terrain.spline_join" => {
+                        let other = agent.world().spawn_empty().id();
+                        spawned.push(other);
+                        agent.call(
+                            "editor.terrain_spline",
+                            json!({ "op": "attach", "entity": other.to_bits(), "terrain": terrain.to_bits(),
+                                    "points": [[3.0, 10.0, 2.0], [3.0, 10.0, 4.0]], "width": 2.0, "falloff": 1.0 }),
+                        );
+                        json!({ "op": "join", "entity": bits, "other": other.to_bits() })
+                    }
+                    "terrain.spline_detach" => json!({ "op": "detach", "entity": bits }),
+                    _ => Value::Null,
+                };
+                if !params.is_null() {
+                    let out = agent.call("editor.terrain_spline", params);
+                    assert_eq!(out["undoable"], true, "{}: {out}", action.id);
+                    if action.id == "terrain.spline_split" {
+                        let tail = out["new_entity"]
+                            .as_u64()
+                            .unwrap_or_else(|| panic!("split: {out}"));
+                        spawned.push(Entity::from_bits(tail));
+                    }
+                }
+                let err = agent
+                    .try_call(
+                        "editor.terrain_spline",
+                        json!({ "op": "split", "entity": bits, "index": 0 }),
+                    )
+                    .expect_err("a split at an end point");
+                assert_eq!(code(&err), "terrain_spline_invalid", "{err:?}");
+                for entity in spawned {
+                    let _ = agent.world().despawn(entity);
+                }
+            }
             // Terrain ▸ Layers (3237): add, set-height, base, select, hide, lock, move, delete,
             // rename and flatten run `terrain.edit_layer_*` on a small terrain's stack.
             "terrain.edit_layer_add"
@@ -3470,6 +4498,36 @@ fn every_panel_action_runs_headless() {
                 regia_editor::blockout::tick(agent.world());
                 let status = agent.call("agent.job_status", json!({ "id": baked["job"] }));
                 assert_eq!(status["state"], "done", "{status}");
+            }
+            "outliner.rename_many" | "outliner.rename_many_apply" => {
+                assert_eq!(action.path, ActionPath::Method("editor.outliner_rename_many"));
+                let entity = agent.call("editor.spawn", json!({ "name": "Batch source" }))["entity"].clone();
+                let before = agent.undo_depth();
+                let preview = action.id == "outliner.rename_many";
+                let out = agent.call(
+                    "editor.outliner_rename_many",
+                    json!({ "entities": [entity], "replace": "Batch result", "preview": preview }),
+                );
+                assert_eq!(out["preview"], preview, "{out}");
+                assert_eq!(out["rows"][0]["new"], "Batch result", "{out}");
+                assert_eq!(out["renamed"], usize::from(!preview), "{out}");
+                assert_eq!(agent.undo_depth(), before + usize::from(!preview));
+            }
+            "outliner.delete_refs_clear" | "outliner.delete_refs_keep" => {
+                assert_eq!(action.path, ActionPath::Method("editor.delete"));
+                let entity = agent.call("editor.spawn", json!({ "name": "Delete row" }))["entity"].clone();
+                let before = agent.undo_depth();
+                let out = agent.call(
+                    "editor.delete",
+                    json!({ "entities": [entity], "clear_references": action.id == "outliner.delete_refs_clear" }),
+                );
+                assert_eq!(out["deleted"], json!([entity]), "{out}");
+                assert_eq!(out["referrers"], json!([]), "{out}");
+                assert_eq!(out["cleared"], 0, "{out}");
+                assert_eq!(agent.undo_depth(), before + 1);
+            }
+            "outliner.rename_many_cancel" | "outliner.delete_refs_cancel" => {
+                assert_eq!(action.path, ActionPath::ViewOnly);
             }
             // Outliner row menu ▸ Select similar (3210): `editor.select_similar { by }`; with
             // nothing selected it is refused.
@@ -3760,6 +4818,16 @@ fn every_panel_action_runs_headless() {
                 let out = agent.call("editor.world_cells", json!({}));
                 assert!(out.is_object(), "{out}");
             }
+            "world_map.check_cells" => {
+                assert_eq!(action.path, ActionPath::Method("editor.world_membership"));
+                let err = agent
+                    .try_call("editor.world_membership", json!({}))
+                    .expect_err("no streamed world is open");
+                assert_eq!(reason(&err), "world_not_open", "{err:?}");
+            }
+            "terrain.paint_layer_paint" | "terrain.paint_layer_fill" => {
+                paint_layer_actions(&mut agent, action.id);
+            }
             "world_map.load_selected" | "world_map.load_around_camera" => {
                 assert_eq!(action.path, ActionPath::Method("editor.world_load"));
                 let params = if action.id == "world_map.load_selected" {
@@ -3795,11 +4863,16 @@ fn every_panel_action_runs_headless() {
                     .expect_err("no world is open");
                 assert_eq!(reason(&err), "world_not_open", "{err:?}");
             }
-            "world_map.load_cancel" => {
+            "world_map.load_cancel" | "world_map.check_cancel" => {
                 assert_eq!(action.path, ActionPath::Method("editor.cancel_job"));
+                let id = if action.id == "world_map.check_cancel" {
+                    "world_check:999"
+                } else {
+                    "world_load:999"
+                };
                 let err = agent
-                    .try_call("editor.cancel_job", json!({ "id": "world_load:999" }))
-                    .expect_err("no load runs");
+                    .try_call("editor.cancel_job", json!({ "id": id }))
+                    .expect_err("no job runs");
                 assert_eq!(reason(&err), "job_not_found", "{err:?}");
             }
             // Collaboration (3260): Host listens on loopback, Join sends a request, Leave ends
@@ -3930,7 +5003,8 @@ fn every_panel_action_runs_headless() {
             | "profiler.lockstep_occupancy"
             | "profiler.lockstep_candidates"
             | "profiler.lockstep_contacts"
-            | "profiler.lockstep_queries" => {
+            | "profiler.lockstep_queries"
+            | "profiler.lockstep_flow" => {
                 assert_eq!(action.path, ActionPath::Method("sim.det_debug_draw"));
                 let part = action.id.trim_start_matches("profiler.lockstep_");
                 if agent
@@ -3987,6 +5061,310 @@ fn every_panel_action_runs_headless() {
                         "{err:?}"
                     ),
                 }
+            }
+            // The 2D tab's and the front pane's zoom row (ADR-12771): `editor.view2d_zoom` changes
+            // the front pane's zoom, which is view state, so the undo stack does not grow.
+            "view2d.zoom_out" | "view2d.zoom_reset" | "view2d.zoom_in" | "view2d.integer_zoom" => {
+                assert_eq!(action.path, ActionPath::Method("editor.view2d_zoom"));
+                let before = agent.undo_depth();
+                agent.call(
+                    "editor.view2d_zoom",
+                    json!({ "integer_only": false, "preset": 3 }),
+                );
+                agent.call("editor.view2d_zoom", json!({ "zoom": 1.0 }));
+                let (params, want) = match action.id {
+                    "view2d.zoom_out" => (json!({ "step": -2 }), 0.5),
+                    "view2d.zoom_in" => (json!({ "step": 2 }), 2.0),
+                    // Integer-only: one step from 100 % is 200 %, not the plain step's 141 %.
+                    "view2d.integer_zoom" => (json!({ "integer_only": true, "step": 1 }), 2.0),
+                    _ => {
+                        agent.call("editor.view2d_zoom", json!({ "preset": 3 }));
+                        (json!({ "reset": true }), 1.0)
+                    }
+                };
+                let out = agent.call("editor.view2d_zoom", params);
+                let zoom = out["zoom"].as_f64().expect("zoom");
+                assert!((zoom - want).abs() < 1e-3, "{out}");
+                assert_eq!(agent.undo_depth(), before, "the zoom is not an edit");
+                let err = agent
+                    .try_call("editor.view2d_zoom", json!({ "step": 1.5 }))
+                    .expect_err("a fractional step");
+                assert_eq!(code(&err), "bad_step", "{err:?}");
+                agent.call("editor.view2d_zoom", json!({ "integer_only": false }));
+            }
+            // 2D tab ▸ Center on selection and Fit selection (ADR-12771): `editor.view2d_frame`.
+            "view2d.center_selection" | "view2d.fit_selection" => {
+                assert_eq!(action.path, ActionPath::Method("editor.view2d_frame"));
+                agent.call("editor.select", json!({ "entities": [] }));
+                let err = agent
+                    .try_call("editor.view2d_frame", json!({}))
+                    .expect_err("nothing is selected");
+                assert_eq!(code(&err), "nothing_selected", "{err:?}");
+                let out = agent.call(
+                    "editor.spawn",
+                    json!({ "name": "Framed", "translation": [30.0, 20.0, 0.0] }),
+                );
+                let entity = out["entity"].as_u64().expect("entity");
+                agent.call("editor.select", json!({ "entities": [entity] }));
+                let before = agent.undo_depth();
+                let fit = action.id == "view2d.fit_selection";
+                let out = agent.call("editor.view2d_frame", json!({ "fit": fit }));
+                let target = &out["target"];
+                assert!(
+                    (target[0].as_f64().expect("x") - 30.0).abs() < 1e-3
+                        && (target[1].as_f64().expect("y") - 20.0).abs() < 1e-3,
+                    "{out}"
+                );
+                assert_eq!(agent.undo_depth(), before, "framing is not an edit");
+                agent.call("editor.select", json!({ "entities": [] }));
+            }
+            // Go to position ▸ Go (ADR-12771): `editor.go_to_position` moves the active pane's camera.
+            "go_to_position.go" => {
+                assert_eq!(action.path, ActionPath::Method("editor.go_to_position"));
+                assert_eq!(agent.command("view.go_to_position"), "Go to position…");
+                let before = agent.undo_depth();
+                let out = agent.call(
+                    "editor.go_to_position",
+                    json!({ "position": [12.0, -3.0, 7.5], "distance": 4.0 }),
+                );
+                assert_eq!(out["target"], json!([12.0, -3.0, 7.5]), "{out}");
+                assert_eq!(out["distance"], json!(4.0), "{out}");
+                assert_eq!(agent.undo_depth(), before, "a camera move is not an edit");
+                let err = agent
+                    .try_call("editor.go_to_position", json!({ "position": [1.0, 2.0] }))
+                    .expect_err("two coordinates");
+                assert_eq!(code(&err), "bad_position", "{err:?}");
+            }
+            "go_to_position.cancel" => assert_eq!(action.path, ActionPath::ViewOnly),
+            "outliner.mesh_collision"
+            | "mesh_collision.fit_box"
+            | "mesh_collision.fit_sphere"
+            | "mesh_collision.fit_capsule"
+            | "mesh_collision.fit_hull"
+            | "mesh_collision.fit_convex_split"
+            | "mesh_collision.preview"
+            | "mesh_collision.apply"
+            | "mesh_collision.cancel" => {
+                // Outliner ▸ Collision from mesh… and its window (ADR-13310):
+                // `editor.mesh_collision` previews a fit (no edit), applies it as one undo step,
+                // or cancels the preview (book/agents/mesh-collision.md).
+                assert_eq!(action.path, ActionPath::Method("editor.mesh_collision"));
+                let fit = action.id.strip_prefix("mesh_collision.fit_").unwrap_or("box");
+                let transform = regia_scene::prelude::Transform::default();
+                let cube = agent
+                    .world()
+                    .spawn((
+                        regia_render::MeshSource::new(regia_render::MeshSource::BUILTIN_CUBE, ""),
+                        transform,
+                        regia_scene::prelude::GlobalTransform(transform.compute_affine()),
+                    ))
+                    .id();
+                let depth = |agent: &mut Agent| {
+                    agent
+                        .world()
+                        .resource::<regia_editor::command::UndoStack>()
+                        .undo_depth()
+                };
+                let before = depth(&mut agent);
+                let out = agent.call(
+                    "editor.mesh_collision",
+                    json!({ "action": "preview", "fit": fit, "entities": [cube.to_bits()], "max_hulls": 2, "resolution": 16 }),
+                );
+                assert_eq!(out["preview"], true, "{out}");
+                assert_eq!(depth(&mut agent), before, "a preview is not an edit");
+                if action.id == "mesh_collision.cancel" {
+                    let out = agent.call("editor.mesh_collision", json!({ "action": "cancel" }));
+                    assert_eq!(out["preview"], false, "{out}");
+                } else {
+                    let out = agent.call("editor.mesh_collision", json!({ "action": "apply" }));
+                    assert_eq!(out["applied"], 1, "{out}");
+                    assert_eq!(depth(&mut agent), before + 1, "apply is one undo step");
+                    assert!(agent.world().get::<regia_physics::Collider>(cube).is_some());
+                }
+                agent.world().despawn(cube);
+            }
+            // The graph editors' clipboard toolbar and tab strip (Logic graph here; the method takes
+            // every graph kind).
+            "graph.select_all" | "graph.copy" | "graph.cut" | "graph.paste" | "graph.duplicate"
+            | "graph.new_tab" | "graph.switch_tab" | "graph.close_tab" => {
+                assert_eq!(action.path, ActionPath::Method("editor.graph_clipboard"));
+                graph_clipboard_action(&mut agent, action.id);
+            }
+            // Outliner row ▸ Use selected asset: a Content Browser asset dropped on a row.
+            "outliner.use_selected_asset" => {
+                assert_eq!(action.path, ActionPath::Method("editor.outliner_drop_asset"));
+                let row = agent.call("editor.spawn", json!({ "name": "Drop row" }))["entity"]
+                    .as_u64()
+                    .expect("entity");
+                std::fs::write(dir.join("assets/drop.ogg"), b"").expect("sound asset");
+                let depth = agent.undo_depth();
+                let out = agent.call(
+                    "editor.outliner_drop_asset",
+                    json!({ "entity": row, "path": "assets/drop.ogg", "preview": true }),
+                );
+                assert_eq!(out, json!({ "status": "spawn", "kind": "sound" }));
+                assert_eq!(agent.undo_depth(), depth, "a preview makes no edit");
+                for (path, why) in [
+                    ("assets/missing.ogg", "drop_asset_not_found"),
+                    ("../outside.ogg", "drop_bad_path"),
+                ] {
+                    let err = agent
+                        .try_call(
+                            "editor.outliner_drop_asset",
+                            json!({ "entity": row, "path": path }),
+                        )
+                        .expect_err("a bad asset path");
+                    assert_eq!(reason(&err), why, "{path}: {err:?}");
+                }
+                assert_eq!(agent.undo_depth(), depth, "a refusal makes no edit");
+            }
+            // Content Browser ▸ Duplicate (Ctrl+D; ADR-12736): `editor.duplicate_assets`.
+            "content.duplicate" => {
+                assert_eq!(action.path, ActionPath::Method("editor.duplicate_assets"));
+                std::fs::write(dir.join("assets/parity_dup.png"), b"dup").expect("dup");
+                let out = agent.call(
+                    "editor.duplicate_assets",
+                    json!({ "paths": ["assets/parity_dup.png"] }),
+                );
+                assert_eq!(out["results"][0]["to"], "assets/parity_dup-2.png", "{out}");
+                assert_eq!(out["selected"], json!(["assets/parity_dup-2.png"]), "{out}");
+            }
+            // A drop onto a folder ▸ Move here / Copy here, and the name clash prompt's Replace,
+            // Keep both and Skip: `editor.transfer_assets { mode, clash }`.
+            "content.drop_move"
+            | "content.drop_copy"
+            | "content.clash_replace"
+            | "content.clash_keep_both"
+            | "content.clash_skip" => {
+                assert_eq!(action.path, ActionPath::Method("editor.transfer_assets"));
+                let tag = action.id.trim_start_matches("content.");
+                let folder = dir.join("assets/parity_drop");
+                std::fs::create_dir_all(&folder).expect("folder");
+                let name = format!("parity_{tag}.png");
+                std::fs::write(dir.join("assets").join(&name), b"src").expect("src");
+                let (mode, clash, outcome) = match tag {
+                    "drop_move" => ("move", None, "moved"),
+                    "drop_copy" => ("copy", None, "copied"),
+                    "clash_replace" => ("move", Some("replace"), "replaced"),
+                    "clash_keep_both" => ("move", Some("keep_both"), "moved"),
+                    _ => ("move", Some("skip"), "skipped"),
+                };
+                let mut params =
+                    json!({ "paths": [format!("assets/{name}")], "to": "assets/parity_drop", "mode": mode });
+                if let Some(clash) = clash {
+                    std::fs::write(folder.join(&name), b"in the way").expect("clash");
+                    let err = agent
+                        .try_call("editor.transfer_assets", params.clone())
+                        .expect_err("a clash asks first");
+                    assert_eq!(reason(&err), "transfer_clash", "{err:?}");
+                    params["clash"] = json!(clash);
+                }
+                let out = agent.call("editor.transfer_assets", params);
+                assert_eq!(out["results"][0]["outcome"], outcome, "{out}");
+            }
+            // Outliner ▸ Move up / Move down (Alt+Up / Alt+Down; ADR-13586):
+            // `editor.outliner_move_siblings { entities, direction }`.
+            "outliner.move_up" | "outliner.move_down" => {
+                assert_eq!(action.path, ActionPath::Method("editor.outliner_move_siblings"));
+                let parent = agent.world().spawn((Name::new("ParitySibParent"),)).id();
+                let first = agent
+                    .world()
+                    .spawn((Name::new("ParitySibA"), ChildOf(parent)))
+                    .id();
+                let second = agent
+                    .world()
+                    .spawn((Name::new("ParitySibB"), ChildOf(parent)))
+                    .id();
+                let (target, direction) = if action.id == "outliner.move_up" {
+                    (second, "up")
+                } else {
+                    (first, "down")
+                };
+                let depth = agent.undo_depth();
+                let out = agent.call(
+                    "editor.outliner_move_siblings",
+                    json!({ "entities": [target.to_bits()], "direction": direction }),
+                );
+                assert_eq!(out["moved"], json!([target.to_bits()]), "{out}");
+                assert_eq!(out["undoable"], json!(depth + 1), "{out}");
+                assert_eq!(agent.undo_depth(), depth + 1);
+                agent.call("editor.undo", json!({}));
+                let _ = agent.world().despawn(parent);
+            }
+            // A model's menu (P-166): Open generated prefab opens it read-only; Create prefab from
+            // model writes an editable copy and changes nothing else.
+            "content.open_model_prefab" => {
+                assert_eq!(action.path, ActionPath::Method("editor.open_prefab"));
+                let source = imported_model(&dir, "parity_open_model");
+                agent.call("editor.open_prefab", json!({ "path": source }));
+                assert_eq!(agent.call("editor.prefab_mode", json!({}))["read_only"], true);
+                agent.call("editor.close_prefab", json!({}));
+            }
+            "content.prefab_from_model" => {
+                assert_eq!(action.path, ActionPath::Method("editor.prefab_from_model"));
+                let source = imported_model(&dir, "parity_copy_model");
+                let out = agent.call("editor.prefab_from_model", json!({ "source": source }));
+                assert_eq!(
+                    out["path"], "assets/prefabs/parity_copy_model.prefab.ron",
+                    "{out}"
+                );
+                assert_eq!(out["opened"], false, "{out}");
+                assert!(agent.call("editor.prefab_mode", json!({}))["editing"].is_null());
+                let err = agent
+                    .try_call("editor.prefab_from_model", json!({ "source": source }))
+                    .expect_err("exists");
+                assert_eq!(reason(&err), "prefab_from_model_exists", "{err:?}");
+            }
+            "profiler.memory_trace" => {
+                assert_eq!(action.path, ActionPath::Method("editor.memory_allocations"));
+                let on = agent.call(
+                    "editor.memory_allocations",
+                    json!({ "action": "trace", "on": true }),
+                );
+                assert_eq!(on["trace"]["armed"], true, "{on}");
+                let status = agent.call("editor.memory_allocations", json!({ "action": "status" }));
+                assert_eq!(status["trace"]["armed"], true, "{status}");
+                let off = agent.call(
+                    "editor.memory_allocations",
+                    json!({ "action": "trace", "on": false }),
+                );
+                assert_eq!(off["trace"]["armed"], false, "{off}");
+            }
+            "profiler.memory_mark_a"
+            | "profiler.memory_mark_b"
+            | "profiler.memory_swap_marks"
+            | "profiler.memory_query_kind"
+            | "profiler.memory_group_by"
+            | "profiler.memory_expand_frames"
+            | "profiler.memory_expand_all"
+            | "profiler.memory_collapse_all" => {
+                assert_eq!(action.path, ActionPath::Method("editor.memory_allocations"));
+                let a = format!("{}_a", action.id);
+                let b = format!("{}_b", action.id);
+                agent.call("editor.memory_snapshot", json!({ "action": "take", "name": a }));
+                agent.call("editor.memory_snapshot", json!({ "action": "take", "name": b }));
+                let params = match action.id {
+                    "profiler.memory_mark_a" => json!({ "action": "view", "open": true, "a": a }),
+                    "profiler.memory_mark_b" => json!({ "action": "view", "open": true, "b": b }),
+                    "profiler.memory_swap_marks" => {
+                        json!({ "action": "view", "open": true, "a": b, "b": a })
+                    }
+                    "profiler.memory_query_kind" => {
+                        json!({ "action": "view", "open": true, "a": a, "b": b, "kind": "growth" })
+                    }
+                    "profiler.memory_group_by" => {
+                        json!({ "action": "view", "open": true, "a": a, "b": b, "group_by": "owner" })
+                    }
+                    "profiler.memory_expand_frames" | "profiler.memory_expand_all" => {
+                        json!({ "action": "view", "open": true, "a": a, "b": b, "expand_all": true })
+                    }
+                    "profiler.memory_collapse_all" => {
+                        json!({ "action": "view", "open": true, "a": a, "b": b, "expand_all": false })
+                    }
+                    _ => unreachable!(),
+                };
+                let out = agent.call("editor.memory_allocations", params);
+                assert_eq!(out["view"]["active"], true, "{out}");
             }
             other => panic!("panel action {other} has no headless check here"),
         }
@@ -4724,4 +6102,280 @@ fn frame_debugger_draw_and_play_window_actions_run_headless() {
     }
     drop(agent);
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn parity_15_p236_agent_weight_ops_publish_and_toggle_the_material_map() {
+    let fixture = regia_test_utils::TempDir::new("agent-parity-shell");
+    let dir = fixture.path().to_path_buf();
+    std::fs::create_dir_all(dir.join("assets/maps")).expect("assets dir");
+    let mut agent = Agent::new(&dir);
+    allow_heavy(&mut agent);
+    agent.world().insert_resource(
+        regia_asset::AssetServer::open(regia_asset::AssetServerSettings {
+            project_root: dir.clone(),
+            platform: std::env::consts::OS.into(),
+            content_dir: None,
+        })
+        .expect("fixture asset server"),
+    );
+    let entity = agent.world().spawn(small_terrain()).id();
+    let bits = entity.to_bits();
+    agent.call(
+        "terrain.edit_layer_create",
+        json!({ "entity": bits, "name": "Material", "blend": "add" }),
+    );
+    let result = agent.call(
+        "terrain.edit_layer_paint_weights",
+        json!({ "entity": bits, "layer": "Material", "col": 6, "row": 5,
+            "channels": [-1.0, 1.0] }),
+    );
+    assert_eq!(result["weights"][1], json!(1.0));
+    assert_eq!(
+        agent
+            .world()
+            .get::<regia_terrain::TerrainPaint>(entity)
+            .expect("agent publishes the material map")
+            .0
+            .get(1, 6, 5),
+        255,
+    );
+    agent.call(
+        "terrain.edit_layer_set",
+        json!({ "entity": bits, "layer": "Material", "enabled": false }),
+    );
+    assert_eq!(
+        agent
+            .world()
+            .get::<regia_terrain::TerrainPaint>(entity)
+            .expect("paint")
+            .0
+            .get(1, 6, 5),
+        0,
+    );
+    agent.call(
+        "terrain.edit_layer_set",
+        json!({ "entity": bits, "layer": "Material", "enabled": true }),
+    );
+    assert_eq!(
+        agent
+            .world()
+            .get::<regia_terrain::TerrainPaint>(entity)
+            .expect("paint")
+            .0
+            .get(1, 6, 5),
+        255,
+    );
+    agent.call(
+        "terrain.save_paint",
+        json!({ "entity": bits, "path": "assets/maps/material.weights.bin" }),
+    );
+    let cooked = regia_terrain::LayerWeightMap::from_bytes(
+        &std::fs::read(dir.join("assets/maps/material.weights.bin")).expect("saved weights"),
+    )
+    .expect("cooked material mix");
+    assert_eq!(cooked.get(1, 6, 5), 255);
+    assert_eq!(cooked.get(1, 0, 0), 0);
+    drop(agent);
+    std::fs::remove_dir_all(dir).expect("remove project");
+}
+
+#[test]
+fn parity_15_p236_agent_weight_stroke_initializes_a_fresh_map() {
+    let fixture = regia_test_utils::TempDir::new("agent-parity-shell");
+    let dir = fixture.path().to_path_buf();
+    std::fs::create_dir_all(dir.join("assets/maps")).expect("assets dir");
+    let mut agent = Agent::new(&dir);
+    allow_heavy(&mut agent);
+    let mut terrain = small_terrain();
+    let other = terrain.layers.layers[0].clone();
+    terrain.layers.layers.push(other);
+    let entity = agent.world().spawn(terrain).id();
+    let bits = entity.to_bits();
+    agent.call(
+        "terrain.edit_layer_create",
+        json!({
+            "entity": bits, "name": "Material", "blend": "add",
+        }),
+    );
+    assert!(agent.world().get::<regia_terrain::TerrainPaint>(entity).is_none());
+    let stroke = agent.call(
+        "terrain.stroke",
+        json!({
+            "entity": bits, "mode": "paint", "layer": 1,
+            "center": [2.0, 1.0], "radius": 1.0, "strength": 1.0, "hardness": 1.0,
+        }),
+    );
+    assert!(stroke["samples"].as_u64().is_some_and(|n| n > 0), "{stroke}");
+    assert!(
+        agent
+            .world()
+            .get::<regia_terrain::TerrainEditLayers>(entity)
+            .expect("stack")
+            .folded_weights(5 * 9 + 6)[1]
+            > 0.0
+    );
+    assert!(
+        agent
+            .world()
+            .get::<regia_terrain::TerrainPaint>(entity)
+            .expect("paint")
+            .0
+            .get(1, 6, 5)
+            > 0
+    );
+    agent.call(
+        "terrain.edit_layer_set",
+        json!({
+            "entity": bits, "layer": "Material", "enabled": false,
+        }),
+    );
+    assert_eq!(
+        agent
+            .world()
+            .get::<regia_terrain::TerrainPaint>(entity)
+            .expect("paint")
+            .0
+            .get(1, 6, 5),
+        0
+    );
+    drop(agent);
+    std::fs::remove_dir_all(dir).expect("remove project");
+}
+
+/// The paint layer list crosses the dispatcher and shares the global undo stack.
+fn paint_layer_actions(agent: &mut Agent, action: &str) {
+    let terrain = agent.world().spawn(small_terrain()).id();
+    let bits = terrain.to_bits();
+    let before = agent.world().resource::<UndoStack>().undo_depth();
+    let report = agent.call("editor.terrain_paint_layers", json!({ "entity": bits }));
+    assert_eq!(report["entity"], bits);
+    assert_eq!(report["channels"], 0);
+    let selected = agent.call(
+        "editor.terrain_paint_layer_select",
+        json!({ "entity": bits, "layer": 0 }),
+    );
+    assert_eq!(selected["brush_layer"], 0);
+    assert_eq!(agent.world().resource::<UndoStack>().undo_depth(), before);
+    if action == "terrain.paint_layer_fill" {
+        let filled = agent.call(
+            "editor.terrain_paint_layer_fill",
+            json!({ "entity": bits, "layer": 0 }),
+        );
+        assert_eq!(filled["changed"], 81);
+        assert_eq!(filled["rows"][0]["painted"], 81);
+        assert_eq!(agent.world().resource::<UndoStack>().undo_depth(), before + 1);
+        let mut stack = agent.world().remove_resource::<UndoStack>().expect("stack");
+        assert!(stack.undo(agent.world()));
+        assert!(
+            agent
+                .world()
+                .get::<regia_terrain::TerrainPaint>(terrain)
+                .is_none()
+        );
+        assert!(stack.redo(agent.world()));
+        assert_eq!(
+            agent.call("editor.terrain_paint_layers", json!({ "entity": bits }))["rows"][0]["painted"],
+            81
+        );
+        agent.world().insert_resource(stack);
+    }
+    let _ = agent.world().despawn(terrain);
+}
+
+#[test]
+fn terrain_paint_layer_actions_cross_the_dispatcher() {
+    let root = project();
+    let mut agent = Agent::new(&root);
+    for action in ["terrain.paint_layer_paint", "terrain.paint_layer_fill"] {
+        paint_layer_actions(&mut agent, action);
+    }
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// The layer list draws its missing-asset and missing-texture states without a window.
+#[test]
+fn terrain_paint_layers_panel_renders_badges_and_warnings() {
+    let root = project();
+    let mut agent = Agent::new(&root);
+    let mut terrain = small_terrain();
+    terrain.layers.layers[0].albedo_texture = Some("textures/missing.png".into());
+    let mut paint = regia_terrain::LayerWeightMap::new(9, 9, 8).expect("paint map");
+    paint.set(7, 0, 0, 255);
+    let entity = agent
+        .world()
+        .spawn((terrain, regia_terrain::TerrainPaint(paint)))
+        .id();
+    let report = agent.call(
+        "editor.terrain_paint_layers",
+        json!({ "entity": entity.to_bits() }),
+    );
+    assert_eq!(report["rows"][0]["badges"], json!(["texture_missing"]));
+    assert_eq!(report["rows"][7]["badges"], json!(["layer_missing"]));
+    let selected = agent.call(
+        "editor.terrain_paint_layer_select",
+        json!({ "entity": entity.to_bits(), "layer": 7 }),
+    );
+    assert_eq!(selected["warnings"], json!(["layer_missing"]));
+    let device = regia_render::RenderDevice::shared_headless().expect("headless render device");
+    let image = regia_editor::ui_capture::render_ui_offscreen(&device, [800, 700], 1.0, 3, |ui| {
+        regia_editor::theme::sync(ui.ctx(), agent.world());
+        regia_editor::terrain_paint_layers::paint_layers_ui(ui, agent.world(), Some(entity));
+    })
+    .expect("paint layer panel renders");
+    assert_eq!(image.size, [800, 700]);
+    assert!(image.pixels.iter().any(|pixel| *pixel != image.pixels[0]));
+    if let Some(dir) = std::env::var_os("REGIA_WORLD_TOOLS_CAPTURE_DIR") {
+        let dir = std::path::PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).expect("capture directory");
+        std::fs::write(
+            dir.join("terrain-paint-layers.png"),
+            regia_editor::ui_capture::png_bytes(&image).expect("encode capture"),
+        )
+        .expect("write capture");
+    }
+    drop(agent);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// Fill through the dispatcher must publish full coverage through an active edit layer.
+#[test]
+fn terrain_paint_layer_fill_with_edit_layers_crosses_the_dispatcher() {
+    let root = project();
+    let mut agent = Agent::new(&root);
+    let terrain = agent.world().spawn(small_terrain()).id();
+    let bits = terrain.to_bits();
+    agent.call(
+        "terrain.edit_layer_create",
+        json!({ "entity": bits, "name": "Fill", "blend": "add" }),
+    );
+    let depth = agent.world().resource::<UndoStack>().undo_depth();
+    let report = agent.call(
+        "editor.terrain_paint_layer_fill",
+        json!({ "entity": bits, "layer": 1 }),
+    );
+    assert!(report["changed"].as_u64().is_some_and(|changed| changed > 0));
+    let paint = agent
+        .world()
+        .get::<regia_terrain::TerrainPaint>(terrain)
+        .expect("paint");
+    assert!(
+        paint
+            .0
+            .plane(0)
+            .expect("base plane")
+            .iter()
+            .all(|weight| *weight == 0)
+    );
+    assert!(
+        paint
+            .0
+            .plane(1)
+            .expect("filled plane")
+            .iter()
+            .all(|weight| *weight == 255)
+    );
+    assert_eq!(agent.world().resource::<UndoStack>().undo_depth(), depth + 1);
+    drop(agent);
+    let _ = std::fs::remove_dir_all(root);
 }

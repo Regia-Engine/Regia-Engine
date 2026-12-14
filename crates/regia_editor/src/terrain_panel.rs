@@ -571,9 +571,9 @@ pub struct EditorLevelTerrain {
 /// A changed block does not replace a terrain with unsaved sculpt or paint (save first). Failures
 /// are kept in [`EditorLevelTerrain`] and logged; the host's terrain is never removed for them.
 pub fn load_open_level_terrain(world: &mut World) {
-    let Some(level) = world
+    let Some(open_path) = world
         .get_resource::<crate::level_io::OpenLevel>()
-        .and_then(|open| open.path.clone())
+        .map(|open| open.path.clone())
     else {
         return;
     };
@@ -586,52 +586,145 @@ pub fn load_open_level_terrain(world: &mut World) {
     let block = world
         .get_resource::<regia_scene::level::LevelSettings>()
         .and_then(|s| s.terrain.clone());
-    let done = world
-        .get_resource::<EditorLevelTerrain>()
-        .is_some_and(|state| state.level.as_ref() == Some(&level) && state.terrain == block);
+    let done = world.get_resource::<EditorLevelTerrain>().is_some_and(|state| {
+        state.level == open_path
+            && state.terrain == block
+            && (open_path.is_some() || block.is_some() || state.entity.is_none() || state.error.is_some())
+    });
     if done {
         return;
     }
-    let fail = |level: PathBuf, block: Option<regia_scene::level::LevelTerrain>, code: &str, msg: String| {
-        EditorLevelTerrain {
-            level: Some(level),
-            terrain: block,
-            entity: None,
-            error: Some((code.to_owned(), msg)),
-            digest: None,
+    let fail =
+        |level: Option<PathBuf>, block: Option<regia_scene::level::LevelTerrain>, code: &str, msg: String| {
+            EditorLevelTerrain {
+                level,
+                terrain: block,
+                entity: None,
+                error: Some((code.to_owned(), msg)),
+                digest: None,
+            }
+        };
+    let roots = match &open_path {
+        Some(level) => match level_terrain_roots(&root, level) {
+            Some(roots) => roots,
+            None => {
+                let state = fail(
+                    Some(level.clone()),
+                    block,
+                    "level_terrain_invalid",
+                    "the level is not under the project's assets/".into(),
+                );
+                world.insert_resource(state);
+                return;
+            }
+        },
+        None => LevelTerrainRoots {
+            assets: root.join("assets"),
+            cooked: regia_asset::cooked_cache_dir(&root, &regia_asset::current_platform()),
+            level: regia_terrain::UNTITLED_LEVEL_KEY.to_owned(),
+        },
+    };
+    // Save As on an untitled level that already built this terrain block: adopt the existing
+    // entity in place so its sculpt/paint edits survive the level key change (ADR-10191).
+    if open_path.is_some() && block.is_some() {
+        let untitled_match = world
+            .query::<(Entity, &LevelTerrainSource)>()
+            .iter(world)
+            .find(|(_, s)| s.level == regia_terrain::UNTITLED_LEVEL_KEY && s.terrain == block)
+            .map(|(e, s)| (e, s.digest));
+        if let Some((entity, digest)) = untitled_match {
+            let resolved_files =
+                regia_terrain::LevelTerrainFiles::resolve(&roots.assets, &roots.level, block.as_ref()).ok();
+            if let Some(mut source) = world.get_mut::<LevelTerrainSource>(entity) {
+                source.level.clone_from(&roots.level);
+                if let Some(files) = resolved_files {
+                    source.files = files;
+                }
+            }
+            world.insert_resource(EditorLevelTerrain {
+                level: open_path,
+                terrain: block,
+                entity: Some(entity),
+                error: None,
+                digest: Some(digest),
+            });
+            return;
         }
-    };
-    let Some(roots) = level_terrain_roots(&root, &level) else {
-        let state = fail(
-            level,
-            block,
-            "level_terrain_invalid",
-            "the level is not under the project's assets/".into(),
-        );
-        world.insert_resource(state);
-        return;
-    };
+    }
     // Another level's terrain is not this level's ground.
     regia_terrain::despawn_other_levels(world, &roots.level);
     let Some(terrain) = block.clone() else {
+        // A fresh untitled level that names no heightfield drops an earlier untitled terrain only
+        // when it has no unsaved sculpt or paint; an untitled terrain with unsaved edits stays
+        // alive under `level_terrain_unsaved` so undoing a settings clear preserves the sculpt.
+        if open_path.is_none() {
+            let mut unsaved_untitled = None;
+            let mut clean_untitled = Vec::new();
+            for (e, s) in world.query::<(Entity, &LevelTerrainSource)>().iter(world) {
+                if s.level == regia_terrain::UNTITLED_LEVEL_KEY {
+                    let has_unsaved = world
+                        .get::<TerrainEdits>(e)
+                        .is_some_and(|edits| !edits.unsaved_tiles().is_empty() || edits.unsaved_paint());
+                    if has_unsaved {
+                        unsaved_untitled = Some(e);
+                    } else {
+                        clean_untitled.push(e);
+                    }
+                }
+            }
+            for e in clean_untitled {
+                world.despawn(e);
+            }
+            if let Some(entity) = unsaved_untitled {
+                world.insert_resource(EditorLevelTerrain {
+                    level: open_path,
+                    terrain: None,
+                    entity: Some(entity),
+                    error: Some((
+                        "level_terrain_unsaved".to_owned(),
+                        "the level terrain has unsaved edits; save or undo them, then Retry".into(),
+                    )),
+                    digest: None,
+                });
+                return;
+            }
+        }
         world.insert_resource(EditorLevelTerrain {
-            level: Some(level),
+            level: open_path,
             ..EditorLevelTerrain::default()
         });
         return;
     };
-    let unsaved = world
-        .query::<(&LevelTerrainSource, &TerrainEdits)>()
+    let unsaved_entity = world
+        .query::<(Entity, &LevelTerrainSource, &TerrainEdits)>()
         .iter(world)
-        .any(|(_, e)| !e.unsaved_tiles().is_empty() || e.unsaved_paint());
-    if unsaved {
-        let state = fail(
-            level,
-            block,
-            "level_terrain_unsaved",
-            "the level terrain has unsaved edits; save or undo them, then Retry".into(),
-        );
-        world.insert_resource(state);
+        .find(|(_, _, e)| !e.unsaved_tiles().is_empty() || e.unsaved_paint())
+        .map(|(entity, _, _)| entity);
+    if let Some(entity) = unsaved_entity {
+        let restored_digest = world
+            .get::<LevelTerrainSource>(entity)
+            .filter(|s| s.level == roots.level && s.terrain == block)
+            .map(|s| s.digest);
+        if let Some(digest) = restored_digest {
+            world.insert_resource(EditorLevelTerrain {
+                level: open_path,
+                terrain: block,
+                entity: Some(entity),
+                error: None,
+                digest: Some(digest),
+            });
+            return;
+        }
+        world.insert_resource(EditorLevelTerrain {
+            level: open_path,
+            terrain: block,
+            entity: Some(entity),
+            error: Some((
+                "level_terrain_unsaved".to_owned(),
+                "the level terrain has unsaved edits; save or undo them, then Retry".into(),
+            )),
+            digest: None,
+        });
         return;
     }
     let settings = regia_scene::level::LevelSettings {
@@ -649,7 +742,7 @@ pub fn load_open_level_terrain(world: &mut World) {
                 });
             }
             EditorLevelTerrain {
-                level: Some(level),
+                level: open_path,
                 terrain: block,
                 entity: spawn.entity,
                 error: None,
@@ -658,7 +751,7 @@ pub fn load_open_level_terrain(world: &mut World) {
         }
         Err(err) => {
             tracing::warn!(target: "regia_editor", "level terrain: {err}");
-            fail(level, block, err.code(), err.to_string())
+            fail(open_path, block, err.code(), err.to_string())
         }
     };
     world.insert_resource(state);
@@ -920,6 +1013,7 @@ pub fn terrain_panel(ui: &mut egui::Ui, world: &mut World) {
     ui.separator();
     brush_controls(ui, world);
     crate::terrain_region::panel(ui, world);
+    crate::terrain_spline::panel(ui, world);
     ui.separator();
     ui.heading(tr!("ed-terrain-panel-heightmap", "Heightmap"));
     ui.horizontal(|ui| {
@@ -968,6 +1062,9 @@ pub fn terrain_panel(ui: &mut egui::Ui, world: &mut World) {
     crate::terrain_overview_job::panel_ui(ui, world);
     ui.separator();
     crate::terrain_layers::layers_ui(ui, world, entity);
+    ui.separator();
+    // Paint layer list: thumbnails, coverage, missing badges, Paint and Fill (ADR-13278).
+    crate::terrain_paint_layers::paint_layers_ui(ui, world, entity);
     ui.separator();
     ui.heading(tr!("ed-terrain-panel-grass-density", "Grass density"));
     ui.label(tr!(
@@ -1033,6 +1130,9 @@ pub fn terrain_panel(ui: &mut egui::Ui, world: &mut World) {
 pub fn brush_controls(ui: &mut egui::Ui, world: &mut World) {
     use regia_terrain::brush::BrushFalloff;
     use regia_terrain::{BrushMode, BrushShape};
+    let root = world
+        .get_resource::<crate::agent_ext::EditorProject>()
+        .and_then(|p| p.root.clone());
     let mut tool = world.get_resource_or_insert_with(crate::terrain_tool::TerrainTool::default);
     ui.heading(tr!("ed-terrain-panel-brush", "Brush"));
     match &mut tool.brush.shape {
@@ -1127,6 +1227,237 @@ pub fn brush_controls(ui: &mut egui::Ui, world: &mut World) {
     {
         tool.brush.falloff = curves[curve];
     }
+    if !tool.paint_scatter && !tool.paint_density && !tool.cut_holes {
+        brush_source_controls(ui, &mut tool, root.as_deref());
+        flatten_controls(ui, &mut tool);
+    }
+}
+
+fn source_kind_label(kind: regia_terrain::brush::source::BrushSourceKind) -> String {
+    use regia_terrain::brush::source::BrushSourceKind;
+    match kind {
+        BrushSourceKind::Shape => tr!("ed-terrain-panel-source-shape", "Shape"),
+        BrushSourceKind::Image => tr!("ed-terrain-panel-source-image", "Image stamp"),
+        BrushSourceKind::Pattern => tr!("ed-terrain-panel-source-pattern", "World pattern"),
+    }
+}
+
+fn channel_label(channel: regia_terrain::brush::source::MaskChannel) -> String {
+    use regia_terrain::brush::source::MaskChannel;
+    match channel {
+        MaskChannel::Luminance => tr!("ed-terrain-panel-channel-luminance", "Luminance"),
+        MaskChannel::Red => tr!("ed-terrain-panel-channel-red", "Red"),
+        MaskChannel::Green => tr!("ed-terrain-panel-channel-green", "Green"),
+        MaskChannel::Blue => tr!("ed-terrain-panel-channel-blue", "Blue"),
+        MaskChannel::Alpha => tr!("ed-terrain-panel-channel-alpha", "Alpha"),
+    }
+}
+
+fn flatten_direction_label(direction: regia_terrain::brush::source::FlattenDirection) -> String {
+    use regia_terrain::brush::source::FlattenDirection;
+    match direction {
+        FlattenDirection::Both => tr!("ed-terrain-panel-flatten-both", "Raise and lower"),
+        FlattenDirection::RaiseOnly => tr!("ed-terrain-panel-flatten-raise-only", "Raise only"),
+        FlattenDirection::LowerOnly => tr!("ed-terrain-panel-flatten-lower-only", "Lower only"),
+    }
+}
+
+/// The brush source (shape, image stamp, world pattern), its image and placement, and what pen
+/// pressure scales (WLD-04). Height and layer strokes both use them.
+fn brush_source_controls(
+    ui: &mut egui::Ui,
+    tool: &mut crate::terrain_tool::TerrainTool,
+    root: Option<&std::path::Path>,
+) {
+    use regia_terrain::brush::source::{
+        BrushSourceKind, MAX_PATTERN_SCALE, MAX_TILING, MIN_PATTERN_SCALE, MaskChannel,
+    };
+    ui.separator();
+    egui::ComboBox::from_label(tr!("ed-terrain-panel-brush-source", "Brush source"))
+        .selected_text(source_kind_label(tool.source.kind))
+        .show_ui(ui, |ui| {
+            for kind in BrushSourceKind::ALL {
+                ui.selectable_value(&mut tool.source.kind, kind, source_kind_label(kind));
+            }
+        });
+    if tool.source.kind == BrushSourceKind::Shape {
+        return;
+    }
+    let path_id = ui.id().with("terrain-brush-image-path");
+    let error_id = ui.id().with("terrain-brush-image-error");
+    let mut path_text: String = ui.data_mut(|d| {
+        d.get_temp_mut_or_insert_with(path_id, || {
+            tool.source_image
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        })
+        .clone()
+    });
+    let mut load = None;
+    ui.horizontal(|ui| {
+        let label = ui.label(tr!("ed-terrain-panel-brush-image", "Image"));
+        let edit = ui.text_edit_singleline(&mut path_text).labelled_by(label.id);
+        if edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+            load = Some(std::path::PathBuf::from(path_text.trim()));
+        }
+        if ui
+            .button(tr!("ed-terrain-panel-brush-image-browse", "Browse…"))
+            .clicked()
+        {
+            let mut dialog = crate::file_dialog::FileDialog::new().add_filter(
+                tr!("ed-terrain-panel-brush-image-filter", "Image"),
+                &["png", "jpg", "jpeg", "tga", "bmp", "exr", "hdr"],
+            );
+            if let Some(dir) = root {
+                dialog = dialog.set_directory(dir);
+            }
+            if let Some(picked) = dialog.pick_file() {
+                path_text = picked.to_string_lossy().into_owned();
+                load = Some(picked);
+            }
+        }
+        if ui
+            .add_enabled(
+                tool.source_image.is_some(),
+                egui::Button::new(tr!("ed-terrain-panel-brush-image-clear", "Clear")),
+            )
+            .clicked()
+        {
+            tool.clear_source_image();
+            path_text.clear();
+            ui.data_mut(|d| d.remove::<String>(error_id));
+        }
+    });
+    let mut channel = tool.source_channel;
+    egui::ComboBox::from_label(tr!("ed-terrain-panel-brush-channel", "Channel"))
+        .selected_text(channel_label(channel))
+        .show_ui(ui, |ui| {
+            for c in MaskChannel::ALL {
+                ui.selectable_value(&mut channel, c, channel_label(c));
+            }
+        });
+    if channel != tool.source_channel && load.is_none() {
+        load = tool.source_image.clone();
+    }
+    if tool.source_image.is_none() {
+        tool.source_channel = channel;
+    }
+    if let Some(path) = load.filter(|p| !p.as_os_str().is_empty()) {
+        // A relative path is read under the project root.
+        let full = match root {
+            Some(dir) if path.is_relative() => dir.join(&path),
+            _ => path,
+        };
+        match tool.set_source_image(full, channel) {
+            Ok(()) => {
+                ui.data_mut(|d| d.remove::<String>(error_id));
+            }
+            Err(e) => {
+                ui.data_mut(|d| d.insert_temp(error_id, e));
+            }
+        }
+    }
+    ui.data_mut(|d| d.insert_temp(path_id, path_text));
+    if let Some(error) = ui.data(|d| d.get_temp::<String>(error_id)) {
+        ui.colored_label(
+            crate::theme::tone(ui.ctx(), crate::theme::Tone::Error, egui::Color32::LIGHT_RED),
+            error,
+        );
+    } else if tool.source.mask.is_none() {
+        ui.label(tr!(
+            "ed-terrain-panel-brush-image-none",
+            "No image: strokes use the plain shape until one is loaded."
+        ));
+    }
+    ui.add(
+        egui::Slider::new(&mut tool.source.rotation_deg, -360.0..=360.0)
+            .suffix("°")
+            .text(tr!("ed-terrain-panel-brush-rotation", "Rotation")),
+    );
+    if tool.source.kind == BrushSourceKind::Image {
+        ui.add(
+            egui::Slider::new(&mut tool.source.tiling, 1.0..=MAX_TILING)
+                .text(tr!("ed-terrain-panel-brush-tiling", "Tiling")),
+        )
+        .on_hover_text(tr!(
+            "ed-terrain-panel-brush-tiling-hint",
+            "How many times the image repeats across the brush."
+        ));
+    } else {
+        ui.add(
+            egui::Slider::new(&mut tool.source.pattern_scale, MIN_PATTERN_SCALE..=MAX_PATTERN_SCALE)
+                .logarithmic(true)
+                .suffix(" m")
+                .text(tr!("ed-terrain-panel-brush-pattern-scale", "Pattern size")),
+        )
+        .on_hover_text(tr!(
+            "ed-terrain-panel-brush-pattern-scale-hint",
+            "Meters one repeat of the pattern covers; the pattern stays fixed to the world as the brush moves."
+        ));
+    }
+}
+
+/// What pen pressure scales, and Flatten's direction, slope and terraces (WLD-04, WLD-09).
+fn flatten_controls(ui: &mut egui::Ui, tool: &mut crate::terrain_tool::TerrainTool) {
+    use regia_terrain::brush::source::{FlattenDirection, MAX_TERRACE_STEP};
+    use regia_terrain::{BrushMode, BrushTarget};
+    ui.horizontal(|ui| {
+        ui.checkbox(
+            &mut tool.pressure.size,
+            tr!("ed-terrain-panel-pressure-size", "Pen pressure: size"),
+        );
+        ui.checkbox(
+            &mut tool.pressure.strength,
+            tr!("ed-terrain-panel-pressure-strength", "Pen pressure: strength"),
+        );
+    });
+    if tool.pressure.is_active() {
+        match tool.pen_pressure {
+            Some(p) => ui.label(tr!(
+                "ed-terrain-panel-pressure-now",
+                "Pen pressure { $pressure }",
+                pressure = format!("{p:.2}")
+            )),
+            None => ui.label(tr!(
+                "ed-terrain-panel-pressure-none",
+                "No pen pressure reported: strokes use full size and strength."
+            )),
+        };
+    }
+    if tool.brush.mode != BrushMode::Flatten || tool.brush.target != BrushTarget::Height {
+        return;
+    }
+    ui.separator();
+    egui::ComboBox::from_label(tr!("ed-terrain-panel-flatten-direction", "Flatten direction"))
+        .selected_text(flatten_direction_label(tool.flatten.direction))
+        .show_ui(ui, |ui| {
+            for direction in FlattenDirection::ALL {
+                ui.selectable_value(
+                    &mut tool.flatten.direction,
+                    direction,
+                    flatten_direction_label(direction),
+                );
+            }
+        });
+    ui.checkbox(
+        &mut tool.flatten.slope,
+        tr!("ed-terrain-panel-flatten-slope", "Flatten to the slope"),
+    )
+    .on_hover_text(tr!(
+        "ed-terrain-panel-flatten-slope-hint",
+        "Use the slope under the stroke start as the target plane instead of a level one."
+    ));
+    ui.add(
+        egui::Slider::new(&mut tool.flatten.terrace_step, 0.0..=MAX_TERRACE_STEP)
+            .logarithmic(true)
+            .suffix(" m")
+            .text(tr!("ed-terrain-panel-terrace-step", "Terrace step")),
+    )
+    .on_hover_text(tr!(
+        "ed-terrain-panel-terrace-step-hint",
+        "0 is off; otherwise heights snap to steps this far apart through the target. The viewport shows the target plane."
+    ));
 }
 
 fn scatter_rules_ui(ui: &mut egui::Ui, editor: &mut ScatterRuleEditor, state: &mut TerrainPanelState) {
@@ -1294,6 +1625,7 @@ pub fn methods() -> Vec<(regia_agent::schema::MethodSchema, Handler)> {
     methods.extend(crate::terrain_create::methods());
     methods.extend(crate::terrain_source_import::methods());
     methods.extend(crate::terrain_overview_job::methods());
+    methods.extend(crate::terrain_paint_layers::methods());
     methods
 }
 
@@ -1863,6 +2195,282 @@ mod tests {
         load_open_level_terrain(&mut world);
         assert!(world.get_entity(e).is_err(), "the other level's terrain is gone");
         assert_eq!(side_file_base(&world, &other), other);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Opening another level (with no heightfield, or with its own heightfield) despawns a
+    /// sculpted previous level's terrain instead of leaving an orphaned entity in the world.
+    #[test]
+    fn opening_another_level_despawns_sculpted_terrain_and_updates_panel() {
+        use regia_asset_pipeline::terrain_data::{
+            HeightfieldTile, TiledHeightfield, write_tiled_heightfield_cooked,
+        };
+        let root = regia_test_utils::unique_temp_dir("terrain_panel_switch_sculpted");
+        let assets = root.join("assets");
+        std::fs::create_dir_all(assets.join("maps/arena")).expect("dirs");
+        let layers = assets.join("maps/arena/terrain.layers.ron");
+        std::fs::write(
+            &layers,
+            include_str!("../../regia_terrain/tests/fixtures/ground.terrain.layers.ron"),
+        )
+        .expect("write");
+        let map_id = regia_asset::AssetId::new_random();
+        std::fs::write(
+            regia_asset::meta_path_for(&layers),
+            regia_asset::MetaSidecar::new("terrain", map_id)
+                .to_ron_string()
+                .expect("meta"),
+        )
+        .expect("meta");
+        let source = hilly();
+        let cooked = regia_terrain::cook_all_tiles(&source.map, 32).expect("cook");
+        let tiled = TiledHeightfield {
+            version: cooked.version,
+            width: cooked.width,
+            height: cooked.height,
+            tile_size: cooked.tile_size,
+            tiles: cooked
+                .tiles
+                .into_iter()
+                .map(|t| HeightfieldTile {
+                    x: t.x,
+                    y: t.y,
+                    min: t.min,
+                    max: t.max,
+                    samples: t.samples,
+                })
+                .collect(),
+        };
+        let cache = regia_asset::cooked_cache_dir(&root, &regia_asset::current_platform());
+        write_tiled_heightfield_cooked(map_id, &tiled, &cache).expect("cooked");
+
+        let arena_block = regia_scene::level::LevelTerrain {
+            layers: "maps/arena/terrain.layers.ron".into(),
+            map: "maps/arena/shared".into(),
+            world_width_m: Some(64.0),
+            height_scale_m: 50.0,
+            height_offset_m: -5.0,
+            ..Default::default()
+        };
+        let arena_level = assets.join("maps/arena.level.ron");
+        let mut world = World::new();
+        world.insert_resource(crate::agent_ext::EditorProject {
+            root: Some(root.clone()),
+        });
+        world.insert_resource(crate::level_io::OpenLevel {
+            id: regia_scene::level::LevelId::default(),
+            path: Some(arena_level.clone()),
+        });
+        world.insert_resource(regia_scene::level::LevelSettings {
+            terrain: Some(arena_block.clone()),
+            ..regia_scene::level::LevelSettings::default()
+        });
+        world.insert_resource(crate::command::UndoStack::new());
+
+        // Load level A and sculpt its terrain so `TerrainEdits` carries unsaved tiles.
+        load_open_level_terrain(&mut world);
+        let e1 = world
+            .resource::<EditorLevelTerrain>()
+            .entity
+            .expect("level A terrain built");
+        assert!(crate::terrain_tool::begin_stroke(
+            &mut world,
+            e1,
+            regia_core::math::Vec2::ZERO,
+            false
+        ));
+        crate::terrain_tool::end_stroke(&mut world);
+        crate::terrain_tool::pump(&mut world, true);
+        assert!(
+            !world
+                .get::<TerrainEdits>(e1)
+                .expect("edits")
+                .unsaved_tiles()
+                .is_empty(),
+            "level A terrain has unsaved sculpt tiles"
+        );
+
+        // Open level B that names no heightfield: the old sculpted entity must be despawned.
+        let empty_level = assets.join("maps/empty.level.ron");
+        world.resource_mut::<crate::level_io::OpenLevel>().path = Some(empty_level);
+        world.resource_mut::<regia_scene::level::LevelSettings>().terrain = None;
+        load_open_level_terrain(&mut world);
+        load_open_level_terrain(&mut world);
+        assert!(
+            world.get_entity(e1).is_err(),
+            "opening a level without heightfield must despawn the previous level's sculpted terrain"
+        );
+        assert_eq!(world.query::<&LevelTerrainSource>().iter(&world).count(), 0);
+        let state = world.resource::<EditorLevelTerrain>().clone();
+        assert_eq!(state.entity, None);
+        assert_eq!(state.error, None);
+
+        // Re-open level A, sculpt again, then open level C that names its own heightfield.
+        world.resource_mut::<crate::level_io::OpenLevel>().path = Some(arena_level);
+        world.resource_mut::<regia_scene::level::LevelSettings>().terrain = Some(arena_block.clone());
+        load_open_level_terrain(&mut world);
+        let e2 = world
+            .resource::<EditorLevelTerrain>()
+            .entity
+            .expect("level A terrain rebuilt");
+        assert!(crate::terrain_tool::begin_stroke(
+            &mut world,
+            e2,
+            regia_core::math::Vec2::ZERO,
+            false
+        ));
+        crate::terrain_tool::end_stroke(&mut world);
+        crate::terrain_tool::pump(&mut world, true);
+        assert!(
+            !world
+                .get::<TerrainEdits>(e2)
+                .expect("edits")
+                .unsaved_tiles()
+                .is_empty()
+        );
+
+        let valley_level = assets.join("maps/valley.level.ron");
+        let valley_block = regia_scene::level::LevelTerrain {
+            world_width_m: Some(128.0),
+            ..arena_block
+        };
+        world.resource_mut::<crate::level_io::OpenLevel>().path = Some(valley_level.clone());
+        world.resource_mut::<regia_scene::level::LevelSettings>().terrain = Some(valley_block);
+        load_open_level_terrain(&mut world);
+        let state = world.resource::<EditorLevelTerrain>().clone();
+        assert_eq!(
+            state.error, None,
+            "switching to another level with a heightfield must not stall on level_terrain_unsaved"
+        );
+        let e3 = state.entity.expect("level C terrain built");
+        assert_ne!(e3, e2);
+        assert!(
+            world.get_entity(e2).is_err(),
+            "level A's sculpted terrain must be gone after opening level C"
+        );
+        assert_eq!(
+            world.get::<LevelTerrainSource>(e3).expect("source").level,
+            "maps/valley.level.ron"
+        );
+        assert_eq!(state.level, Some(valley_level));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn clearing_untitled_terrain_with_unsaved_sculpt_keeps_entity_and_recovers_on_restore() {
+        use regia_asset_pipeline::terrain_data::{
+            HeightfieldTile, TiledHeightfield, write_tiled_heightfield_cooked,
+        };
+        let root = regia_test_utils::unique_temp_dir("untitled-terrain-unsaved-clear");
+        let assets = root.join("assets");
+        std::fs::create_dir_all(assets.join("maps/arena")).expect("maps dir");
+        let layers = assets.join("maps/arena/terrain.layers.ron");
+        std::fs::write(
+            &layers,
+            include_str!("../../regia_terrain/tests/fixtures/ground.terrain.layers.ron"),
+        )
+        .expect("write layers");
+        let map_id = regia_asset::AssetId::new_random();
+        std::fs::write(
+            regia_asset::meta_path_for(&layers),
+            regia_asset::MetaSidecar::new("terrain", map_id)
+                .to_ron_string()
+                .expect("meta ron"),
+        )
+        .expect("write meta");
+        let source = hilly();
+        let cooked = regia_terrain::cook_all_tiles(&source.map, 32).expect("cook");
+        let tiled = TiledHeightfield {
+            version: cooked.version,
+            width: cooked.width,
+            height: cooked.height,
+            tile_size: cooked.tile_size,
+            tiles: cooked
+                .tiles
+                .into_iter()
+                .map(|t| HeightfieldTile {
+                    x: t.x,
+                    y: t.y,
+                    min: t.min,
+                    max: t.max,
+                    samples: t.samples,
+                })
+                .collect(),
+        };
+        let cache = regia_asset::cooked_cache_dir(&root, &regia_asset::current_platform());
+        write_tiled_heightfield_cooked(map_id, &tiled, &cache).expect("cooked");
+
+        let block = regia_scene::level::LevelTerrain {
+            layers: "maps/arena/terrain.layers.ron".into(),
+            map: "maps/arena/shared".into(),
+            world_width_m: Some(64.0),
+            height_scale_m: 50.0,
+            height_offset_m: -5.0,
+            ..Default::default()
+        };
+        let mut world = World::new();
+        world.insert_resource(crate::agent_ext::EditorProject {
+            root: Some(root.clone()),
+        });
+        world.insert_resource(crate::level_io::OpenLevel {
+            id: regia_scene::level::LevelId::default(),
+            path: None,
+        });
+        world.insert_resource(regia_scene::level::LevelSettings {
+            terrain: Some(block.clone()),
+            ..regia_scene::level::LevelSettings::default()
+        });
+        world.insert_resource(crate::command::UndoStack::new());
+
+        load_open_level_terrain(&mut world);
+        let e1 = world
+            .resource::<EditorLevelTerrain>()
+            .entity
+            .expect("untitled terrain built");
+        assert!(crate::terrain_tool::begin_stroke(
+            &mut world,
+            e1,
+            regia_core::math::Vec2::ZERO,
+            false
+        ));
+        crate::terrain_tool::end_stroke(&mut world);
+        crate::terrain_tool::pump(&mut world, true);
+        assert!(
+            !world
+                .get::<TerrainEdits>(e1)
+                .expect("edits")
+                .unsaved_tiles()
+                .is_empty()
+        );
+
+        // Clearing `LevelSettings.terrain` on the untitled level must preserve the sculpted entity
+        // under `level_terrain_unsaved`, even across repeated frame calls.
+        world.resource_mut::<regia_scene::level::LevelSettings>().terrain = None;
+        load_open_level_terrain(&mut world);
+        load_open_level_terrain(&mut world);
+        let state = world.resource::<EditorLevelTerrain>().clone();
+        assert_eq!(state.entity, Some(e1));
+        assert_eq!(
+            state.error.as_ref().map(|(code, _)| code.as_str()),
+            Some("level_terrain_unsaved")
+        );
+        assert!(world.get_entity(e1).is_ok());
+
+        // Restoring the terrain block (e.g. Undo) rebinds the same entity without respawning it.
+        world.resource_mut::<regia_scene::level::LevelSettings>().terrain = Some(block);
+        load_open_level_terrain(&mut world);
+        let restored = world.resource::<EditorLevelTerrain>().clone();
+        assert_eq!(restored.entity, Some(e1));
+        assert_eq!(restored.error, None);
+        assert!(world.get_entity(e1).is_ok());
+        assert!(
+            !world
+                .get::<TerrainEdits>(e1)
+                .expect("edits")
+                .unsaved_tiles()
+                .is_empty()
+        );
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }

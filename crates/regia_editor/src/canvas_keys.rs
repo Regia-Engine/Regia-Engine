@@ -136,6 +136,78 @@ pub fn list_rows(
     selected: Option<usize>,
     name: &dyn Fn(usize) -> String,
 ) -> Vec<RowKey> {
+    list_rows_inner(
+        ui,
+        id_salt,
+        keys,
+        InnerRows {
+            len,
+            height,
+            selected,
+            name,
+            menu: None,
+        },
+    )
+}
+
+/// The rows [`list_rows_menu`] draws.
+pub struct Rows<'a> {
+    /// How many rows.
+    pub len: usize,
+    /// The list's height at most, in points.
+    pub height: f32,
+    /// The highlighted row.
+    pub selected: Option<usize>,
+    /// Row `i`'s text (and accessible name).
+    pub name: &'a dyn Fn(usize) -> String,
+    /// Fills row `i`'s context menu (a secondary click opens it).
+    pub menu: &'a mut dyn FnMut(&mut egui::Ui, usize),
+}
+
+type RowMenu<'a> = &'a mut dyn FnMut(&mut egui::Ui, usize);
+
+struct InnerRows<'a> {
+    len: usize,
+    height: f32,
+    selected: Option<usize>,
+    name: &'a dyn Fn(usize) -> String,
+    menu: Option<RowMenu<'a>>,
+}
+
+/// [`list_rows`] with a context menu on each row.
+pub fn list_rows_menu(
+    ui: &mut egui::Ui,
+    id_salt: impl Hash + std::fmt::Debug,
+    keys: &mut ListKeys,
+    rows: Rows<'_>,
+) -> Vec<RowKey> {
+    list_rows_inner(
+        ui,
+        id_salt,
+        keys,
+        InnerRows {
+            len: rows.len,
+            height: rows.height,
+            selected: rows.selected,
+            name: rows.name,
+            menu: Some(rows.menu),
+        },
+    )
+}
+
+fn list_rows_inner(
+    ui: &mut egui::Ui,
+    id_salt: impl Hash + std::fmt::Debug,
+    keys: &mut ListKeys,
+    rows: InnerRows<'_>,
+) -> Vec<RowKey> {
+    let InnerRows {
+        len,
+        height,
+        selected,
+        name,
+        mut menu,
+    } = rows;
     let mut events = Vec::new();
     keys.total = len;
     keys.drawn = 0;
@@ -178,6 +250,9 @@ pub fn list_rows(
                 if response.clicked() {
                     keys.current = Some(i);
                     events.push(RowKey::Activate(i));
+                }
+                if let Some(menu) = menu.as_deref_mut() {
+                    response.context_menu(|ui| menu(ui, i));
                 }
                 if keys.want_focus == Some(i) {
                     response.request_focus();
@@ -951,9 +1026,16 @@ pub const CANVAS_ALLOW: &[(&str, &str, &str)] = &[
          on it is clicked or dragged, and the panel's buttons and fields beside it are named widgets",
     ),
     (
-        "anim/preview.rs",
-        "view_only",
-        "rig preview: orbit and joint highlight; the skeleton tree lists the joints",
+        "audio_debug_panel.rs",
+        "not_canvas",
+        "event timeline strip: a click or drag only sets the scrub cursor, which the named Cursor slider \
+         under it sets from the keyboard (and its Live toggle clears)",
+    ),
+    (
+        "graph_kit/overlay.rs",
+        "own_keys",
+        "shared graph_kit frame and reroute grip overlay; each host panel provides its own canvas_keys \
+         Nodes/Frames keyboard route (ADR-13583)",
     ),
     (
         "import_dialog.rs",
@@ -967,6 +1049,12 @@ pub const CANVAS_ALLOW: &[(&str, &str, &str)] = &[
         "painted list buttons, each a named Button (FU-6)",
     ),
     (
+        "inspector/fill_down.rs",
+        "not_canvas",
+        "each fill handle is a named Button that also drags onto another; the From and Through combo boxes \
+         and the Apply fill down button make the same fill from the keyboard",
+    ),
+    (
         "inspector/reflect_ui.rs",
         "not_canvas",
         "a field label is a frameless Button in the Tab order that also scrubs on drag (ADR-7785), and a \
@@ -977,6 +1065,12 @@ pub const CANVAS_ALLOW: &[(&str, &str, &str)] = &[
         "own_keys",
         "motion-database span timeline: a click focuses it, then Left/Right move the selected edge, Up/Down \
          pick a span, E picks start, end or body, N adds a span and Delete removes it (editor.mm_db_* methods)",
+    ),
+    (
+        "mode2d/tileset_editor.rs",
+        "not_canvas",
+        "tile shape canvas: a drag moves a polygon point, and every point is also a named x/y field typed in \
+         the shape list beside it",
     ),
     (
         "motiondb_inspector.rs",

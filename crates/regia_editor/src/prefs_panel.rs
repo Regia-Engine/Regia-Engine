@@ -19,7 +19,7 @@ use crate::editor_keymap::{
     builtin_scope, conflicts, import_keymap, key_states, keymap_to_text, list_presets, lookup, presets_dir,
     save_preset,
 };
-use crate::editor_prefs::{EditorConfigPaths, EditorPreferences, PrefKind, PrefValue, PrefsStore};
+use crate::editor_prefs::{EditorConfigPaths, EditorPreferences, PrefKind, PrefTier, PrefValue, PrefsStore};
 use crate::project_settings_ext::{ProjectSettingRow, search_rows};
 
 /// The panel's UI state.
@@ -53,6 +53,12 @@ pub struct PrefsPanelState {
     pub project_error: Option<String>,
     /// The keymap presets, listed when the Keymap tab first draws and after a save.
     pub presets: Option<Vec<crate::editor_keymap::KeymapPreset>>,
+    /// Whether the Preferences tab lists the advanced settings too (ADR-13317); a search lists
+    /// every match either way. View state: not saved and not on the undo stack.
+    pub show_advanced: bool,
+    /// The identity key (`project.name` or `project.id`) whose Revert waits for a confirmation;
+    /// view state, not on the undo stack.
+    pub identity_confirm: Option<String>,
 }
 
 impl PrefsPanelState {
@@ -63,6 +69,7 @@ impl PrefsPanelState {
         }
         self.project_rows.clear();
         self.project_error = None;
+        self.identity_confirm = None;
         if let Some(root) = &root {
             match crate::project_settings_ext::search_project_settings(root, "") {
                 Ok(rows) => self.project_rows = rows,
@@ -217,7 +224,12 @@ fn settings_tab(ui: &mut egui::Ui, world: &mut World, state: &mut PrefsPanelStat
         ui.weak(line);
     }
     other_matches(ui, state);
-    let rows = EditorPreferences::search(&state.query);
+    ui.horizontal(|ui| {
+        let label = tr!("ed-prefs-panel-show-advanced", "Show advanced");
+        crate::a11y_audit::bare_checkbox(ui, &mut state.show_advanced, &label);
+        ui.label(label);
+    });
+    let rows = EditorPreferences::listed(&state.query, state.show_advanced);
     if rows.is_empty() {
         ui.weak(tr!(
             "ed-prefs-panel-no-preference-matches",
@@ -253,49 +265,92 @@ fn settings_tab(ui: &mut egui::Ui, world: &mut World, state: &mut PrefsPanelStat
                 let tip = crate::tooltips::RichTooltip::for_pref(def);
                 // A changed value: a dot and a bold label (ADR-7767).
                 let label = if prefs.is_default(def.key) {
-                    ui.label(def.label)
+                    ui.label(def.label_text())
                 } else {
-                    ui.strong(format!("● {}", def.label))
+                    ui.strong(format!("● {}", def.label_text()))
                 };
                 crate::tooltips::attach(label, &tip);
+                // Every advanced row identifies its tier, including when the toggle lists both tiers.
+                if def.tier == PrefTier::Advanced {
+                    ui.weak(tr!("ed-prefs-panel-advanced-badge", "advanced"));
+                }
                 match (def.kind, value) {
                     (PrefKind::Bool, PrefValue::Bool(mut b)) => {
-                        if crate::a11y_audit::bare_checkbox(ui, &mut b, def.label).changed() {
+                        if crate::a11y_audit::bare_checkbox(ui, &mut b, &def.label_text()).changed() {
                             next = Some(PrefValue::Bool(b));
                         }
                     }
                     (PrefKind::Int { min, max }, PrefValue::Int(mut i)) => {
                         let r = ui.add(egui::DragValue::new(&mut i).range(min..=max));
-                        if crate::a11y_audit::name(r, egui::WidgetType::DragValue, def.label).changed() {
+                        if crate::a11y_audit::name(r, egui::WidgetType::DragValue, &def.label_text())
+                            .changed()
+                        {
                             next = Some(PrefValue::Int(i));
                         }
                     }
                     (PrefKind::Float { min, max }, PrefValue::Float(mut f)) => {
                         let r = ui.add(egui::DragValue::new(&mut f).range(min..=max).speed(0.05));
-                        if crate::a11y_audit::name(r, egui::WidgetType::DragValue, def.label).changed() {
+                        if crate::a11y_audit::name(r, egui::WidgetType::DragValue, &def.label_text())
+                            .changed()
+                        {
                             next = Some(PrefValue::Float(f));
                         }
                     }
                     (PrefKind::Choice(choices), PrefValue::Text(t)) => {
                         let combo = egui::ComboBox::from_id_salt(("pref", def.key))
-                            .selected_text(t.clone())
+                            .selected_text(crate::window_session::choice_label(def.key, &t))
                             .show_ui(ui, |ui| {
                                 for c in choices {
-                                    if ui.selectable_label(t == *c, *c).clicked() {
+                                    if ui
+                                        .selectable_label(
+                                            t == *c,
+                                            crate::window_session::choice_label(def.key, c),
+                                        )
+                                        .clicked()
+                                    {
                                         next = Some(PrefValue::Text((*c).to_owned()));
                                     }
                                 }
                             });
-                        crate::a11y_audit::name(combo.response, egui::WidgetType::ComboBox, def.label);
+                        crate::a11y_audit::name(
+                            combo.response,
+                            egui::WidgetType::ComboBox,
+                            &def.label_text(),
+                        );
+                    }
+                    (PrefKind::Text { .. }, PrefValue::Text(t))
+                        if def.key == crate::l10n::runtime::LANGUAGE_PREF =>
+                    {
+                        let tests =
+                            prefs.get(crate::l10n::runtime::TEST_LOCALES_PREF) == Some(PrefValue::Bool(true));
+                        next = language_picker(ui, "pref", &t, tests, &def.label_text()).map(PrefValue::Text);
                     }
                     (PrefKind::Text { .. }, PrefValue::Text(mut t)) => {
                         let r = ui.text_edit_singleline(&mut t);
-                        if crate::a11y_audit::name(r, egui::WidgetType::TextEdit, def.label).changed() {
+                        if crate::a11y_audit::name(r, egui::WidgetType::TextEdit, &def.label_text()).changed()
+                        {
                             next = Some(PrefValue::Text(t));
                         }
                     }
                     _ => {
                         ui.weak(tr!("ed-prefs-panel-unexpected-value", "(unexpected value)"));
+                    }
+                }
+                if def.key == "window.fixed_monitor"
+                    && let Some(inventory) = world.get_resource::<crate::window_session::AvailableMonitors>()
+                {
+                    let names = inventory
+                        .monitors
+                        .iter()
+                        .filter_map(|monitor| monitor.name.as_deref())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    if !names.is_empty() {
+                        ui.weak(tr!(
+                            "ed-prefs-panel-available-displays",
+                            "Available displays: { $names }",
+                            names = names
+                        ));
                     }
                 }
                 if let Some(value) = next
@@ -374,6 +429,66 @@ fn settings_tab(ui: &mut egui::Ui, world: &mut World, state: &mut PrefsPanelStat
     );
 }
 
+/// The choices of the language picker (spec 126 § 7.4): `system`, then every loaded language by
+/// its own name; the test locales only when `appearance.language_test_locales` is on (§ 8). Each
+/// pair is the stored value and the label.
+#[must_use]
+pub fn language_choices(tests: bool) -> Vec<(String, String)> {
+    let system = crate::l10n::with(|state| state.system_language());
+    let mut out = vec![(
+        crate::l10n::runtime::SYSTEM_LANGUAGE.to_owned(),
+        tr!(
+            "ed-prefs-panel-language-system",
+            "System ({ $language })",
+            language = system
+        ),
+    )];
+    let entries = crate::l10n::with(|state| state.available());
+    for entry in entries {
+        if !tests && crate::l10n::runtime::TEST_LOCALES.contains(&entry.tag.as_str()) {
+            continue;
+        }
+        let label = if entry.name == entry.tag {
+            entry.tag.clone()
+        } else {
+            format!("{} ({})", entry.name, entry.tag)
+        };
+        out.push((entry.tag, label));
+    }
+    out
+}
+
+/// The language preference as a combo box over the loaded languages (spec 126 § 7.4). Returns the
+/// chosen value when it changed. A value no longer loaded (a removed override) still shows as the
+/// selection so the row never hides what the settings file holds. `salt` keeps the combo box's id
+/// apart from another picker drawn in the same frame (the project browser's quick settings).
+pub(crate) fn language_picker(
+    ui: &mut egui::Ui,
+    salt: &str,
+    current: &str,
+    tests: bool,
+    name: &str,
+) -> Option<String> {
+    let choices = language_choices(tests);
+    let selected = choices
+        .iter()
+        .find(|(value, _)| value.eq_ignore_ascii_case(current))
+        .map_or_else(|| current.to_owned(), |(_, label)| label.clone());
+    let mut next = None;
+    let combo = egui::ComboBox::from_id_salt((salt, crate::l10n::runtime::LANGUAGE_PREF))
+        .selected_text(selected)
+        .show_ui(ui, |ui| {
+            for (value, label) in &choices {
+                let on = value.eq_ignore_ascii_case(current);
+                if ui.selectable_label(on, label).clicked() && !on {
+                    next = Some(value.clone());
+                }
+            }
+        });
+    crate::a11y_audit::name(combo.response, egui::WidgetType::ComboBox, name);
+    next
+}
+
 /// The "Import replaces" switch, drawn beside both tabs' Import buttons (one setting for both).
 fn import_replace_toggle(ui: &mut egui::Ui, state: &mut PrefsPanelState) {
     crate::a11y_audit::bare_checkbox(
@@ -418,14 +533,26 @@ fn keymap_tab(ui: &mut egui::Ui, world: &mut World, state: &mut PrefsPanelState)
     }
     ui.horizontal(|ui| {
         let text = if capture.active {
-            "Press a key… (Esc cancels)"
+            tr!(
+                "ed-prefs-panel-press-a-key-escape-cancels",
+                "Press a key… (Escape cancels)"
+            )
         } else {
-            "Press a key…"
+            tr!("ed-prefs-panel-press-a-key", "Press a key…")
         };
         let response = ui.button(text).on_hover_text(tr!(
             "ed-prefs-panel-find-every-command-a-key",
             "Find every command a key chord runs, in any scope"
         ));
+        if capture.active {
+            let listening = tr!(
+                "ed-prefs-panel-listening-for-a-shortcut",
+                "Listening for a shortcut. Press Escape to leave without changing the binding."
+            );
+            response.ctx.accesskit_node_builder(response.id, |node| {
+                node.set_description(listening);
+            });
+        }
         let frame = ui.ctx().cumulative_frame_nr();
         if response.clicked() {
             world.insert_resource(ChordCapture {
@@ -780,9 +907,34 @@ fn project_tab(ui: &mut egui::Ui, world: &mut World, state: &mut PrefsPanelState
         .project_rows
         .iter()
         .filter(|row| row.changed == Some(true))
+        .filter(|row| !crate::project_settings_ext::IDENTITY_KEYS.contains(&row.key.as_str()))
         .filter_map(|row| row.key.rsplit_once('.').map(|(parent, _)| parent))
         .collect();
-    let mut reset: Option<(Vec<String>, Option<String>)> = None;
+    // (keys, category, confirm_identity)
+    let mut reset: Option<(Vec<String>, Option<String>, bool)> = None;
+    if let Some(key) = state.identity_confirm.clone() {
+        ui.horizontal_wrapped(|ui| {
+            ui.colored_label(
+                crate::theme::ui_tokens(ui.ctx()).warn,
+                tr!(
+                    "ed-prefs-panel-identity-confirm",
+                    "Reset { $key }? It names the project to stores, saves and connected players.",
+                    key = key.as_str()
+                ),
+            );
+            if crate::agent_parity::action_button(ui, &crate::agent_parity::PREFS_IDENTITY_RESET_CONFIRM)
+                .clicked()
+            {
+                reset = Some((vec![key.clone()], None, true));
+                state.identity_confirm = None;
+            }
+            if crate::agent_parity::action_button(ui, &crate::agent_parity::PREFS_IDENTITY_RESET_CANCEL)
+                .clicked()
+            {
+                state.identity_confirm = None;
+            }
+        });
+    }
     egui::ScrollArea::vertical().show(ui, |ui| {
         let mut category = String::new();
         egui::Grid::new("prefs_project")
@@ -805,7 +957,7 @@ fn project_tab(ui: &mut egui::Ui, world: &mut World, state: &mut PrefsPanelState
                                 ))
                                 .clicked()
                         {
-                            reset = Some((Vec::new(), Some(parent.to_owned())));
+                            reset = Some((Vec::new(), Some(parent.to_owned()), false));
                         }
                         ui.end_row();
                     }
@@ -822,19 +974,28 @@ fn project_tab(ui: &mut egui::Ui, world: &mut World, state: &mut PrefsPanelState
                     if row.changed == Some(true)
                         && ui.small_button(tr!("ed-prefs-panel-revert", "Revert")).clicked()
                     {
-                        reset = Some((vec![row.key.clone()], None));
+                        if crate::project_settings_ext::IDENTITY_KEYS.contains(&row.key.as_str()) {
+                            state.identity_confirm = Some(row.key.clone());
+                        } else {
+                            reset = Some((vec![row.key.clone()], None, false));
+                        }
                     }
                     ui.end_row();
                 }
             });
     });
-    if let Some((keys, category)) = reset {
+    if let Some((keys, category, confirm_identity)) = reset {
         let id = egui::Id::new("project_settings_reset_frame");
         let frame = ui.ctx().cumulative_frame_nr();
         let already_applied = ui.data_mut(|data| data.get_temp::<u64>(id)) == Some(frame);
         if !already_applied {
             ui.data_mut(|data| data.insert_temp(id, frame));
-            match crate::project_settings_ext::revert_project_settings(world, &keys, category.as_deref()) {
+            match crate::project_settings_ext::revert_project_settings(
+                world,
+                &keys,
+                category.as_deref(),
+                confirm_identity,
+            ) {
                 Ok(_) => {
                     state.status = "Project settings reverted (Undo restores the previous values).".into();
                     state.project_loaded_for = None;
@@ -876,12 +1037,23 @@ mod tests {
 
     /// One editor frame: the palette's key handler (which captures chords) then the panel.
     fn frame(ctx: &egui::Context, world: &mut World, events: Vec<egui::Event>, n: &mut u32) {
+        frame_events(ctx, world, events, n);
+    }
+
+    /// [`frame`], answering the frame's accessibility output events (focus changes).
+    fn frame_events(
+        ctx: &egui::Context,
+        world: &mut World,
+        events: Vec<egui::Event>,
+        n: &mut u32,
+    ) -> Vec<egui::output::OutputEvent> {
         *n += 1;
         let mut out = ctx.run_ui(raw(events, *n), |ui| {
             crate::command_palette::show(ui.ctx(), world, false);
             egui::CentralPanel::default().show(ui, |ui| preferences_panel(ui, world));
         });
         out.textures_delta.clear();
+        out.platform_output.events
     }
 
     /// From a fresh Keymap tab, presses Tab `tabs` times then Enter; answers the world.
@@ -933,6 +1105,69 @@ mod tests {
         assert!(found.uses.iter().any(|u| u.id == "gizmo.translate"), "{found:?}");
     }
 
+    /// The focused node of one preferences frame, with AccessKit on.
+    fn focused_node(ctx: &egui::Context, world: &mut World, n: &mut u32) -> egui::accesskit::Node {
+        ctx.enable_accesskit();
+        *n += 1;
+        let mut out = ctx.run_ui(raw(Vec::new(), *n), |ui| {
+            crate::command_palette::show(ui.ctx(), world, false);
+            egui::CentralPanel::default().show(ui, |ui| preferences_panel(ui, world));
+        });
+        out.textures_delta.clear();
+        let update = out
+            .platform_output
+            .accesskit_update
+            .unwrap_or_else(|| egui::accesskit::TreeUpdate {
+                nodes: Vec::new(),
+                tree: None,
+                focus: egui::accesskit::NodeId(0),
+                tree_id: egui::accesskit::TreeId::ROOT,
+            });
+        update
+            .nodes
+            .into_iter()
+            .find(|(id, _)| *id == update.focus)
+            .map(|(_, node)| node)
+            .expect("the capture field has keyboard focus")
+    }
+
+    /// While the shortcut field is listening, a reader hears that it is listening and that Escape
+    /// leaves without changing a binding.
+    #[test]
+    fn a11_shortcut_capture_announces_listening_and_how_to_leave() {
+        let tabs = (1..=12)
+            .find(|&tabs| {
+                let world = tab_then_enter(tabs, &keymap_tab_state);
+                world
+                    .get_resource::<ChordCapture>()
+                    .is_some_and(|capture| capture.active)
+            })
+            .expect("Press a key… is reachable with Tab and Enter");
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut world = World::new();
+        keymap_tab_state(&mut world);
+        let mut n = 0;
+        frame(&ctx, &mut world, vec![], &mut n);
+        for _ in 0..tabs {
+            frame(&ctx, &mut world, vec![key(egui::Key::Tab)], &mut n);
+        }
+        frame(&ctx, &mut world, vec![key(egui::Key::Enter)], &mut n);
+        assert!(world.resource::<ChordCapture>().active);
+        let node = focused_node(&ctx, &mut world, &mut n);
+        let description = node.description().unwrap_or("").to_lowercase();
+        assert!(
+            description.contains("listening") && description.contains("escape"),
+            "accessible description {description:?}, label {:?}",
+            node.label()
+        );
+        let says = crate::a11y_reader::announce(&node, |_| None).to_lowercase();
+        assert!(
+            says.contains("listening") && says.contains("escape"),
+            "a reader says {says:?}"
+        );
+    }
+
     #[test]
     fn the_keyboard_map_opens_from_the_keyboard() {
         let reached = (1..=12).any(|tabs| {
@@ -940,6 +1175,80 @@ mod tests {
             world.resource::<PrefsPanelState>().show_keyboard
         });
         assert!(reached, "Keyboard map is reachable with Tab and Enter");
+    }
+
+    /// The picker lists `system` then each loaded language by its own name; the test locales only
+    /// when their preference is on (spec 126 § 7.4, § 8).
+    #[test]
+    fn language_picker_lists_loaded_languages_by_name() {
+        crate::l10n::with(|state| *state = crate::l10n::EditorL10n::default());
+        let plain = language_choices(false);
+        let tags: Vec<&str> = plain.iter().map(|(tag, _)| tag.as_str()).collect();
+        assert_eq!(tags, ["system", "de", "en"]);
+        assert_eq!(plain[1].1, "Deutsch (de)");
+        assert_eq!(plain[2].1, "English (en)");
+        assert!(plain[0].1.starts_with("System ("), "{:?}", plain[0]);
+        let tests = language_choices(true);
+        for tag in crate::l10n::runtime::TEST_LOCALES {
+            assert!(tests.iter().any(|(t, _)| t == tag), "{tag} missing: {tests:?}");
+        }
+    }
+
+    /// The language row is a combo box a keyboard user opens and picks from; the choice is written
+    /// to the preference (a setting, so it never reaches the undo stack).
+    #[test]
+    fn language_picker_is_keyboard_operable() {
+        crate::l10n::with(|state| *state = crate::l10n::EditorL10n::default());
+        let setup = |world: &mut World| {
+            world.insert_resource(EditorPreferences::default());
+            world.insert_resource(PrefsPanelState {
+                query: "language".into(),
+                ..Default::default()
+            });
+        };
+        // Tab stops at the language combo box (named for screen readers), so Enter never lands
+        // on another row's control, such as a browse button that opens a native dialog.
+        let combo_focused = |events: &[egui::output::OutputEvent]| {
+            events.iter().any(|e| {
+                matches!(e, egui::output::OutputEvent::FocusGained(info)
+                    if info.typ == egui::WidgetType::ComboBox)
+            })
+        };
+        let mut picked = None;
+        let mut reached = false;
+        for downs in 1..=3 {
+            let ctx = egui::Context::default();
+            let mut world = World::new();
+            setup(&mut world);
+            let mut n = 0;
+            frame(&ctx, &mut world, vec![], &mut n);
+            let on_combo = (0..16)
+                .any(|_| combo_focused(&frame_events(&ctx, &mut world, vec![key(egui::Key::Tab)], &mut n)));
+            if !on_combo {
+                continue;
+            }
+            reached = true;
+            frame(&ctx, &mut world, vec![key(egui::Key::Enter)], &mut n);
+            for _ in 0..downs {
+                frame(&ctx, &mut world, vec![key(egui::Key::ArrowDown)], &mut n);
+            }
+            frame(&ctx, &mut world, vec![key(egui::Key::Enter)], &mut n);
+            frame(&ctx, &mut world, vec![], &mut n);
+            let value = world
+                .resource::<EditorPreferences>()
+                .text(crate::l10n::runtime::LANGUAGE_PREF);
+            if value != crate::l10n::runtime::SYSTEM_LANGUAGE {
+                let undo = world
+                    .get_resource::<crate::command::UndoStack>()
+                    .map_or(0, crate::command::UndoStack::undo_depth);
+                picked = Some((value, undo));
+                break;
+            }
+        }
+        assert!(reached, "Tab reaches the language combo box");
+        let (picked, undo) = picked.expect("the language picker opens and picks with Tab, arrows and Enter");
+        assert!(["de", "en"].contains(&picked.as_str()), "{picked}");
+        assert_eq!(undo, 0, "a language choice is a setting, not an edit");
     }
 
     #[test]

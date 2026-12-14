@@ -41,3 +41,15 @@ The host may send `note_kill` `{ tick, killer_team, victim_team }` and `note_str
 Objective events do not carry kills. The game calls the kill and structure notes.
 
 With no `MatchRules` resource, every method here answers `match_rules_unavailable`. A malformed parameter is `F0002`.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+rules.end_stats {"note_kill": {"killer_team": 1, "tick": 10, "victim_team": 2}}
+rules.series {"length": 3}
+rules.vote_cast {"option": 0, "voter": 256}
+rules.vote_status
+```

@@ -314,8 +314,8 @@ No golden image is needed; poses are compared as numbers.
 
 ## 13. Out of scope
 
-A visual rig-graph editor (the asset is RON; the editor shows the inspector and the gizmos; a graph panel is a
-follow-up spec), state-machine directors authored as data (the `Hook` director covers games meanwhile; a state-tree
+The camera-rig node canvas is specified separately in § 19 (ADR-10589); its build is staged in 8190–8193.
+State-machine directors authored as data (the `Hook` director covers games meanwhile; a state-tree
 backed director can be added once spec 38 is built: the hook reads a `StateTreeStatus` and returns rig requests), occluder-fading materials (renderer work), IK-style multi-iteration aiming beyond `LookAt`, split
 screen composition (several drivers already work; layout is a renderer concern), cinematic sequencing (the
 sequencer owns shots; a sequencer track may later set a driver's variables), camera-mounted post volumes (ADR-1464
@@ -492,4 +492,307 @@ editor panel), ADR-3231 (§ 17), ADR-4754 (pinned math) and ADR-5778; where they
 - As built (ADR-7734, v0.6.0): the Cameras panel edits the asset: typed forms for every node, transition and rig
   field, add/remove/duplicate/reorder of nodes, rigs and transitions, rig rename with every reference rewritten, a
   rig still named elsewhere is not removed (`camera_panel_rig_in_use`), one undo history per asset, Save/Ctrl+S,
-  Content ▸ New ▸ Camera rig, and the `camera` document autosave. Still no node-graph canvas (§ 13).
+  Content ▸ New ▸ Camera rig, and the `camera` document autosave. The node-graph canvas remains unbuilt;
+  § 19 defines its acceptance.
+
+## 19. Camera-rig node canvas (ADR-10589, proposed)
+
+Scope authority: the owner's 2026-11-23 ruling recorded in plan-burndown-v1 § 5a makes
+O-WAVE2 IN for v1.0-alpha; the lead's 2026-11-23 16:5x base note releases this spec lane.
+This section replaces the visual-editor exclusion in § 13. It specifies the missing
+canvas part of KI-ED-090; the duplicated-rig reference repair is already built at this
+base (ADR-10210), so the build briefs retain its regression test. This is a design
+contract, not an assertion that the canvas is implemented. Build briefs 8190–8193
+live under `queue/staged/v08/`; scheduling follows the lead's current rung plan.
+
+### 19.1 Existing seams and ownership
+
+The Cameras panel's Rig graph tab becomes an editable node canvas. Reuse
+`graph_kit::canvas::show`, the `egui_snarl` widget and the editor's `canvas_keys`
+Nodes list, search, framing, focus, theme tokens and badge helpers. The toolkit
+draws and measures; camera-specific code owns the tree projection and commands.
+Do not fork the widget or introduce another graph library. The existing typed
+forms in `camera_panel::edit`, per-asset `CameraDoc` history, autosave and
+comment-preserving Save/Ctrl+S remain the document path.
+
+Suggested private modules: `camera_panel::canvas`, `camera_panel::canvas_model`
+and `camera_panel::preview`. Keep the existing `camera_graph` types and
+`editor.camera_rig_graph` response compatible, including its legacy automatic
+layout. That method remains a logical overview; the new canvas snapshot (§ 19.6)
+is the authority for displayed positions and hit regions. Prefer private model
+fields; any necessary public Rust additions go under Upgrade in the build change's
+release fragment. No runtime dependency on `regia_editor` is permitted.
+
+### 19.2 Nodes, ports and the ordered tree
+
+The camera asset is an **ordered tree**, not a general expression graph. A rig
+evaluates its root list in order; `Group` and `When` evaluate their child lists
+in order. Every node has one parent list. A subtree cannot have two parents or
+refer back to an ancestor. The canvas depicts this existing evaluation, with
+sequential links and explicit nested-list insertion sockets. It introduces no
+arbitrary value wires, fan-out, evaluator compiler, or new runtime node kind.
+
+The palette comes from `camera_panel::edit::NODE_KINDS` and the actual
+`regia_framework::camera::asset::Node` format v2 variants, with the existing
+typed default factory and forms. All 16 kinds must be represented:
+
+| Role | Format node kinds |
+|---|---|
+| Target and input | `Pivot`, `LookInput`, `Fly` |
+| Placement and collision | `Boom`, `Collision`, `Offset`, `Rail`, `Crane` |
+| Lens and motion | `Fov`, `SmoothPosition`, `SmoothRotation`, `Lean`, `Frame`, `Shake` |
+| Nested evaluation | `Group`, `When` |
+
+`Literal`, `Param` and `Var` remain typed form values; they are not synthetic
+nodes. Conditions, rail/crane settings and optional fields keep their existing
+format meaning. Every card exposes its kind, summary, issue badge, selection,
+evaluation index and nesting; a literal-disabled Group is marked disabled.
+Collapsed containers retain all children. Missing scene targets and unresolved
+preview hooks have visible diagnostics, not invented replacement behavior.
+
+A rig selector and Nodes list sit beside the canvas; the existing director
+summary, rig/transition/parameter forms, and variable/input readouts remain reachable. Only the
+selected rig is expanded into node cards. Rig-to-rig transition arcs stay a
+separate overview: their owner, priority and conditions never become node-tree
+connections. Clicking one selects the existing transition form. Adding or
+rewriting a transition uses the existing transition command, not a node wire.
+
+Dragging a subtree's structural handle to a list insertion socket (before or
+after a sibling, into an empty rig, or inside Group/When) proposes exactly one
+`move_subtree`. Sequential wires are derived from the resulting tree; they
+cannot be removed to disable execution. Wire-dragging over an incompatible
+socket shows the refusal and commits nothing. Dragging a card body changes only
+its visual position. Spatial order never silently changes evaluation order.
+
+### 19.3 Atomic edits, identity and layout
+
+Each open asset gets a monotonically increasing session `revision` (u64,
+starting at 1), distinct from `CameraAssets`' active runtime revision. Every
+semantic edit, undo, redo, Apply or external reload advances it, including an
+edit back to a prior value; no-op and refused operations do not. Save advances
+it only when it changes the working/active state. Closing and reopening the
+document creates a fresh opaque `session` token; revision comparisons include
+this token. Requests must not become valid again after a reload. An exhausted
+revision counter invalidates the session and opens a fresh one; it never wraps.
+
+A node address is `(rig, path)` at `(session, revision)`, where `path` is the
+existing nonempty child-index array. Evaluation indices are trace labels, not
+persistent node IDs. Widget handles are session-only; move, insert, duplicate
+and delete commands remap handles and selection with the edited subtree.
+Undo/redo restores the matching view mapping when available; an external reload
+discards it and rebuilds automatic layout. A deleted selection clears safely.
+Never serialize handles, positions, collapsed flags, pan or zoom into the asset,
+autosave payload or a new sidecar format. Layout lasts only while the document
+is open. Explicit Reset layout restores the deterministic evaluation-order
+layout. A plain layout move changes neither asset revision nor dirty history.
+
+`move_subtree { rig, path, parent, index }` stays within one rig. `parent: []`
+means the root; otherwise it addresses Group/When. Both paths and the insertion
+index address the **pre-edit** tree; `index` is a slot from 0 through the target
+list length inclusive. Validate the complete request on a copy before mutating
+the working document:
+
+1. Resolve both paths and bounds against that revision; refuse a missing node,
+   a non-container parent, or a parent equal to the moved path or its own descendant.
+2. Remove the whole subtree. Remap the resolved destination parent path through
+   that removal. For a same-list move, if the source index is less than the
+   destination slot, subtract one from the insertion index **after removal**.
+   Example: `[A,B,C,D]`, moving B to slot 3 yields `[A,C,B,D]`; slots 1 and 2
+   leave B where it was and are no-ops. Moving a root sibling into a later
+   container must still find that same container after its path shifts.
+3. Insert once, validate with the existing asset validator and commit the
+   candidate as one undo entry. Preserve existing warnings. A candidate with
+   validation errors is refused in full, without changing dirty state, revision,
+   selection, layout or the preview. The UI explains the diagnostic.
+
+Cross-rig moves are not part of this command. Duplicate copies a subtree with
+fresh session handles and retains its node values. Existing `move_node` keeps
+its same-list, final-index semantics; do not reinterpret that old agent op.
+The new operation and existing typed edits use the same command/history path.
+Existing typed edits retain their ability to leave a stale or invalid working
+copy for repair; only the new structural move requires the validated candidate.
+A successful changed gesture is one undo entry; a continuous field drag
+coalesces until release. Escape cancels a draft gesture with no history entry.
+Undo/redo, Save, autosave recovery and comment-preserving file reload remain
+covered. Save uses the existing atomic writer, not a canvas serializer.
+
+### 19.4 Interaction and accessibility
+
+Support pan/zoom, selection, drag-position, palette search on Space/Tab,
+add/remove/duplicate, structural insertion, collapse/expand, frame selection,
+frame all, Undo/Redo and Save. Use `canvas_keys`' established bindings and
+focus rules. The keyboard Nodes list can select and frame a card with Enter,
+open its form, and invoke every structural action through named controls with
+rig/parent/slot fields. Delete and duplicate act on the selected subtree only;
+deleting the final root node retains the existing empty-rig warning. Search
+while an insertion socket is active filters to legal camera kinds. Empty rigs
+and empty containers have a focusable insertion target. Framing a descendant
+expands its collapsed ancestors as a view-only change.
+
+The current widget has no public view-transform API (`GraphKeys::frame_epoch`
+and `frame_snarl` record the constraint). Reuse those framing helpers; pan/zoom
+uses the widget's normal pointer/scroll input. Do not fork the widget or promise
+a numeric view-transform setter. The snapshot reports actual displayed bounds,
+canvas readiness and frame epoch rather than an unavailable transform.
+
+Use theme tokens and `appearance.ui_scale`; give icon-only controls accessible
+names. Keep focus on the same logical node after a move. A failed operation
+retains focus and displays its lowercase error code and message. Headless
+egui input tests exercise actual panel handlers for pointer and keyboard paths,
+including Escape, rather than calling only the model helper.
+
+### 19.5 Live preview and isolation
+
+The tab offers two explicitly labeled modes: **Preview** evaluates the working
+copy in a private preview world; **Live driver** reads the selected play-world
+driver snapshot without editing it. The modes never share entity identifiers
+or runtime state. A play driver for a different asset is labeled mismatched;
+do not attach its trace to this canvas. Opening the tab starts paused. Preview
+controls are Run, Pause, Step and Reset; local parameter/variable/input overrides
+do not edit asset defaults or call play-world `camera.*` methods.
+
+Build Preview around the existing `runtime::DriverCore` evaluator and its
+`CameraWorld` query seam. Copy the chosen scene target/spline/collision inputs
+into the private preview world at Reset or explicit Refresh scene. Queries
+read that snapshot only, and preview entities never enter edit/play worlds.
+Missing physics uses the framework's no-physics behavior with a diagnostic.
+An unresolved Hook director cannot be evaluated: show
+`camera_canvas_preview_unavailable` with the hook name and keep the last pose;
+never call game hooks with side effects from Preview. Live driver mode still
+shows the actual game's hook result through its read-only snapshot.
+
+Use a fixed `dt = 1/60` and an explicit u64 seed (default 0). Step accepts
+1..=600 steps per call; it pauses Run before advancing and remains paused.
+Run performs one fixed step per visible editor update;
+it is an authoring aid, not a real-time performance clock. Reset applies the
+current validated copy, the chosen seed and captured inputs, clears evaluator
+history and sets the tick to zero. A valid semantic edit rebuilds the preview
+from tick zero before its next step. A validation failure keeps the **last good**
+asset/pose and marks the preview stale; it never feeds an invalid candidate to
+the evaluator. Validation errors or an unevaluable Hook pause Run and freeze the
+last good tick/pose. While invalid, Run/Step/Reset/Refresh scene refuse with
+`camera_asset_invalid` and issues; an unevaluable Hook uses
+`camera_canvas_preview_unavailable`. Repair binds the valid revision at tick
+zero and stays paused until explicit Run/Step. Tick zero exposes the captured
+seed pose and an empty trace; Reset performs no hidden node evaluation.
+Input-only override changes apply at the next fixed step without
+changing `source_revision`. Reset clears overrides; Refresh scene keeps them,
+replaces the scene snapshot and resets the evaluator and tick.
+
+Expose `source_revision` (current working document), `evaluated_revision` (last
+good evaluator), tick, seed, status, diagnostics, finite pose, per-node trace,
+selected mode and counters. The trace's indices/paths correspond to
+`evaluated_revision`; hide node highlights on a stale or mismatched projection.
+Controls return `camera_canvas_preview_unavailable` until a valid preview is
+bound; Reset/Refresh scene may bind one. On automatic editor updates,
+hidden/closed panels and paused Preview do zero evaluation steps; no asset open
+also means zero projection rebuilds. An explicit Step in visible Preview
+advances exactly its requested count and remains paused.
+Switching away pauses Run; reopening requires explicit Run. Closing releases
+the preview world and its scene snapshot. Live mode does no preview evaluations.
+
+The preview viewport follows the evaluated camera pose using the existing
+editor viewport path; its overlay shows frustum, boom, collision and frame zones
+where the framework already supplies them. Missing optional gizmos are shown
+as diagnostics, not hidden acceptance. Authoring never moves the editor's normal
+camera or a play camera. Only explicit Apply/Save keep their existing behavior:
+Save can cause the ordinary file watcher to update a running game. Run and Step
+never write files or invoke Apply/Save.
+
+Trace `camera_canvas_project`, `camera_canvas_edit` and `camera_canvas_preview`;
+report projection rebuilds, committed edits and evaluation steps as counters.
+Cache the projection until a semantic revision or layout change. Acceptance
+uses fixed steps and counters, no sleeps or elapsed-time assertions. A manual
+release-build measurement records projection and preview CPU time for one rig
+with 256 nodes including nested Group/When and one collision probe (host,
+profile, sample count and p50/p95 in `docs/perf-log.md`); no new timing bar is
+invented here, and § 11's existing runtime budgets are unchanged.
+
+### 19.6 Agent contract (planned, ships with brief 8193)
+
+These methods are editor-only. They act immediately on the edit document or
+private preview, even while PIE runs; they never queue a play-world mutation.
+Legacy `editor.camera_panel_*` and `editor.camera_rig_graph` remain available.
+
+| Method | Permission | Params and result |
+|---|---|---|
+| `editor.camera_canvas_get` | read | `{ asset? }` → `{ asset, session, revision, rig, selected_path, nodes, links, view, preview, counters }`. `asset` defaults to the selected asset; absent selection is an error. Nodes include `{ rig, path, index, kind, parent, position, rect, collapsed, form, issues }`. Links identify sequential or child-list relationships and insertion slots. `view` includes `rect`, `window`, `pixels_per_point`, readiness, frame epoch and layout generation. `preview` is § 19.5's snapshot, never a command. Rectangles are actual canvas hit regions in editor logical points; before its first draw they are null and `view.ready` is false. |
+| `editor.camera_canvas_edit` | edit_scene | `{ asset?, session, revision, op, ... }` → `{ changed, session, revision, selected_path }`. Ops: `asset_edit { edit }` forwards an existing typed `editor.camera_panel_edit` payload for this asset (nested `asset` is forbidden); `move_subtree { rig, path, parent, index }` has § 19.3's slot semantics; `select { rig, path? }`, `frame { rig, path? }`, `set_position { rig, path, position:[x,y] }`, `set_collapsed { rig, path, collapsed }` and `reset_layout { rig }` edit session view state only. Missing path selects/frames the rig. View ops leave semantic revision unchanged; all ops require a current session/revision. Refuse non-finite coordinates. Pan/zoom uses ordinary agent pointer/scroll input (§ 19.4). |
+| `editor.camera_canvas_preview` | edit_scene | `{ asset?, session, revision, op, ... }` → the preview snapshot. Ops: `reset { seed? }`, `refresh_scene`, `run`, `pause`, `step { steps }`, `mode { value, entity? }` (`value` is `preview` or `live_driver`), `set_param { name, value }`, `set_var { name, value }`, `set_input { slot, value }`. Runtime overrides use existing camera type checks. `entity` is a play-world driver and is required for live mode. Step is refused in Live driver mode or when no canvas is visible. Run/Step/Reset never dirty the document. |
+
+New snapshot `kind` values use the canonical format spelling in § 19.2 (for
+example `Boom` and `Group`); the legacy graph keeps its lowercase kind values.
+`position` is in graph-space units. Node `rect` and `view.rect` are logical points
+relative to the owning window's content origin, not desktop or screenshot
+pixels. `view.window` is the serial from `editor.panel_instances` when drawing in a
+floated OS window; it is null for the main OS window, including an in-window
+float. `view.pixels_per_point` is that draw's egui scale.
+Undrawn nodes, including descendants of collapsed containers, have null hit
+rectangles. Hiding, docking/floating, switching asset/rig or changing layout
+invalidates `view.ready` and hit rectangles until the next completed draw.
+A headless editor has no egui pass and reports `ready: false`, never invented
+screen coordinates. The guide demonstrates waiting for readiness before using
+hit rectangles and applying the supplied scale when comparing a pixel capture.
+
+Read snapshots use existing agent response limits; if a document cannot fit,
+return the dispatcher response-size error, never an apparently complete
+truncated tree. Node/rig inputs use existing path/name limits and checked
+arithmetic. Invalid calls are atomic and side-effect free.
+
+| New error code | Meaning |
+|---|---|
+| `camera_canvas_stale_revision` | Session or revision mismatch; data includes current session/revision; refresh before retrying. |
+| `camera_canvas_cycle` | A subtree would become its own parent or ancestor. |
+| `camera_canvas_bad_value` | Non-finite view coordinates, invalid mode, steps outside 1..=600, or malformed canvas command. |
+| `camera_canvas_preview_unavailable` | No valid preview, unresolved Hook, hidden canvas, or operation incompatible with Live driver mode; message explains which. |
+
+Reuse existing `camera_panel_*`/`camera_*` codes for missing asset/rig/node,
+non-container parent, bad slot, invalid typed value and failed validation. The
+build change enumerates each reused code on the guide page and exercises it.
+Unknown op/field handling follows the editor's existing strict command rules.
+All codes remain lowercase ASCII, digits and underscores.
+
+Brief 8193 adds `book/agents/camera-rig-canvas.md`, a `book/SUMMARY.md` entry and
+one row per method inside the method table in `book/COVERAGE.md`. The page must
+label snapshots, permissions, index-slot rules, revision failures, preview
+isolation and all codes, with an executable agent scenario using screenshots,
+`wait_until` and `expect`. This spec lane registers no callable methods or
+coverage rows ahead of their implementation.
+
+### 19.7 Acceptance and build split
+
+Acceptance needs no golden: structural, pose, counter and input tests prove the
+contract; screenshots are retained evidence without blessing image baselines.
+
+| Brief | Deliverable and required failing-on-base proof |
+|---|---|
+| 8190 `v08-camera-canvas-model` | Projection of every format node, nested list sockets, revision guards, atomic subtree edits, undo/remapping. Tests: root→Group, Group→root, nested sibling shift, same-list forward/backward/end/no-op, empty parent, cycle/self-parent, invalid parent/index, stale session/revision, duplicate then move/undo/redo, refusal preserves bytes/history/selection, comment-preserving Save/reload and autosave. Existing duplicate-rig reference regression stays green. |
+| 8191 `v08-camera-canvas-editor` | Shared widget, palette/forms, actual pointer/keyboard commands, named controls, theme/scale, session positions, cancellation and focus. Headless input sequences prove one undo entry for a semantic gesture, zero for card positioning/cancellation, displayed bounds match snapshot, keyboard-only nested insertion, no cross-rig rewiring and closed/no-document idle counters. |
+| 8192 `v08-camera-canvas-preview` | Private evaluator world, rendered camera view, controls/overrides, snapshot/trace/counters. Two 600-step runs with equal input/seed yield equal poses/traces; a known preset matches the direct evaluator; invalid edits retain last good state; reset/reload invalidates stale trace; Hook/missing-target diagnostics; zero evaluation steps on automatic updates when paused/hidden/closed/live; explicit Step advances exactly N and remains paused. Edit/play transforms, live vars, asset bytes and history stay unchanged by preview controls. Record the manual CPU measurement. |
+| 8193 `v08-camera-canvas-agent` | Methods, strict schemas, permissions, guide/coverage, every new and reused code, numeric and path bounds, legacy methods unchanged, end-to-end agent scenario and screenshots. Drive create/load, add a Group and child, move/duplicate/edit/undo/redo, Step/Reset, invalid edit, stale retry, save/reload; `wait_until`/`expect` compare revisions, poses, history and counters. Cross-cutting agent/book/format coverage stays green. |
+
+Every build change compiles on Linux and Windows and on the Mac for macOS
+Apple Silicon. The Android runtime remains buildable with no editor dependency;
+run the prescribed Android editor compile check too and record a genuine
+desktop-only dependency limitation instead of changing platform scope. No
+Android UI acceptance is implied for this desktop-only editor.
+The build changes run scoped tests, clippy, rustdoc, Android/Windows checks and
+scoped preflight on the test machine; Mac checks run on the Mac. They do not weaken
+existing tests, add sleeps, invent wall-clock assertions, change frozen formats
+or re-bless goldens. A measured failure is reported to the lead unchanged.
+
+### 19.8 Format and provenance
+
+The `.camera.ron` format v2, its reader, writer, migration and fingerprint stay
+unchanged. Session view state is disposable and absent from saved assets and
+autosave. There is no new content format, upgrade-project row, dependency or
+generated manual output in this specification lane. A later need for durable
+layout requires a separate ADR and the full spec 12 § 4a format process before
+changing this contract.
+
+This is Regia's own composition of `graph_kit`, `canvas_keys`, `camera_graph`,
+typed camera edits/history and the existing `DriverCore` evaluator. The slot
+remapping, revision guard and private-preview lifecycle are original design;
+no outside source or new camera algorithm was consulted or copied. The design
+is recorded at the end of `docs/provenance.md` under ADR-10589. Implementation
+lanes add provenance for any new non-trivial algorithm before writing it.

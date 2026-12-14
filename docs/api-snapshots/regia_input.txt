@@ -69,6 +69,30 @@ AxisTuning impl Default	derive(Default)
 AxisTuning impl PartialEq	derive(PartialEq)
 BUTTON_AXIS_DEAD_ZONE	pub const BUTTON_AXIS_DEAD_ZONE: f32
 BUTTON_THRESHOLD	pub const BUTTON_THRESHOLD: f32
+BindPlan	pub struct BindPlan { .. }
+BindPlan impl Clone	derive(Clone)
+BindPlan impl Debug	derive(Debug)
+BindPlan::action	pub fn action(&self) -> &str
+BindPlan::bindings	pub fn bindings(&self) -> &[Binding]
+BindPlan::can_swap	pub fn can_swap(&self) -> bool
+BindPlan::conflicts	pub fn conflicts(&self) -> &[String]
+BindPlan::context	pub fn context(&self) -> &str
+BindPlanError	pub struct BindPlanError(pub&'static str);
+BindPlanError impl Clone	derive(Clone)
+BindPlanError impl Debug	derive(Debug)
+BindPlanError impl Eq	derive(Eq)
+BindPlanError impl Error	derive(Error)
+BindPlanError impl PartialEq	derive(PartialEq)
+BindPolicy	pub struct BindPolicy { .. }
+BindPolicy impl Clone	derive(Clone)
+BindPolicy impl Debug	derive(Debug)
+BindPolicy impl Default	derive(Default)
+BindPolicy impl Eq	derive(Eq)
+BindPolicy impl PartialEq	derive(PartialEq)
+BindPolicy impl Resource	derive(Resource)
+BindPolicy::allow_overlap	pub fn allow_overlap(&mut self, _: &str, _: &str, _: &str)
+BindPolicy::allows	pub fn allows(&self, _: &str, _: &str, _: &str) -> bool
+BindPolicy::overlaps	pub fn overlaps(&self) -> impl ExactSizeIterator<Item = (&str, &str, &str)>
 Binding	pub struct Binding { pub action: String, pub input: InputSource, pub modifiers: Vec<Modifier>, pub triggers: Vec<Trigger> }
 Binding impl Clone	derive(Clone)
 Binding impl Debug	derive(Debug)
@@ -87,6 +111,22 @@ BindingKey impl Hash	derive(Hash)
 BindingKey impl Ord	derive(Ord)
 BindingKey impl PartialEq	derive(PartialEq)
 BindingKey impl PartialOrd	derive(PartialOrd)
+CanvasMetrics	pub struct CanvasMetrics { pub css_left: f64, pub css_top: f64, pub css_width: f64, pub css_height: f64, pub device_pixel_ratio: f64, pub safe_area: SafeArea }
+CanvasMetrics impl Clone	derive(Clone)
+CanvasMetrics impl Copy	derive(Copy)
+CanvasMetrics impl Debug	derive(Debug)
+CanvasMetrics impl PartialEq	derive(PartialEq)
+CanvasMetrics::client_to_physical	pub fn client_to_physical(&self, _: f64, _: f64) -> (f64, f64)
+CanvasMetrics::contains_client	pub fn contains_client(&self, _: f64, _: f64) -> bool
+CanvasMetrics::dpr	pub fn dpr(&self) -> f64
+CanvasMetrics::physical_size	pub fn physical_size(&self) -> (u32, u32)
+CanvasMetrics::safe_rect_physical	pub fn safe_rect_physical(&self) -> (f64, f64, f64, f64)
+ConflictChoice	pub enum ConflictChoice { Swap, Replace, Cancel }
+ConflictChoice impl Clone	derive(Clone)
+ConflictChoice impl Copy	derive(Copy)
+ConflictChoice impl Debug	derive(Debug)
+ConflictChoice impl Eq	derive(Eq)
+ConflictChoice impl PartialEq	derive(PartialEq)
 DEFAULT_DEAD_ZONE	pub const DEFAULT_DEAD_ZONE: f32
 DOUBLE_TAP_GAP_SECS	pub const DOUBLE_TAP_GAP_SECS: f32
 DOUBLE_TAP_SLOP_PX	pub const DOUBLE_TAP_SLOP_PX: f32
@@ -139,6 +179,8 @@ ExtendedGamepadState impl PartialEq	derive(PartialEq)
 ExtendedGamepadState::axes	pub fn axes(&self) -> [(GamepadAxis, f32); 8]
 ExtendedGamepadState::buttons	pub fn buttons(&self) -> Vec<(GamepadButton, f32)>
 FIRST_IOS_GAMEPAD_ID	pub const FIRST_IOS_GAMEPAD_ID: u64
+FIRST_WEB_GAMEPAD_ID	pub const FIRST_WEB_GAMEPAD_ID: u64
+GAMEPADS_ENV	pub const GAMEPADS_ENV: &str
 GAMEPLAY_CONTEXT	pub const GAMEPLAY_CONTEXT: &str
 GameMouse	pub struct GameMouse<'a> { .. }
 GameMouse impl Clone	derive(Clone)
@@ -207,6 +249,13 @@ GestureKind impl Debug	derive(Debug)
 GestureKind impl Eq	derive(Eq)
 GestureKind impl PartialEq	derive(PartialEq)
 GestureKind::name	pub fn name(self) -> &'static str
+GuardOutcome	pub struct GuardOutcome { pub release_held: bool, pub show_pause: bool }
+GuardOutcome impl Clone	derive(Clone)
+GuardOutcome impl Copy	derive(Copy)
+GuardOutcome impl Debug	derive(Debug)
+GuardOutcome impl Default	derive(Default)
+GuardOutcome impl Eq	derive(Eq)
+GuardOutcome impl PartialEq	derive(PartialEq)
 InputAction	pub trait InputAction: Copy + 'static { const ALL: &'static[Self]; fn name(self) -> &'static str; fn kind(self) -> ActionKind; .. }
 InputAction	pub use regia_macros::InputAction
 InputAction::from_name	fn from_name(_: &str) -> Option<Self> { .. }
@@ -319,13 +368,17 @@ InputRebinder impl Resource	derive(Resource)
 InputRebinder.applied	pub applied: Vec<Binding>
 InputRebinder.outcome	pub outcome: Option<RebindOutcome>
 InputRebinder.persist_error	pub persist_error: Option<String>
+InputRebinder.plan_error	pub plan_error: Option<String>
 InputRebinder::allow_persist	pub fn allow_persist(&mut self)
 InputRebinder::block_persist	pub fn block_persist(&mut self)
 InputRebinder::cancel	pub fn cancel(&mut self)
 InputRebinder::click_guard	pub fn click_guard(&self) -> bool
+InputRebinder::confirm_conflicts	pub fn confirm_conflicts(&mut self, _: bool)
+InputRebinder::confirmation_enabled	pub fn confirmation_enabled(&self) -> bool
 InputRebinder::mode	pub fn mode(&self) -> RebindMode
 InputRebinder::pending	pub fn pending(&self) -> Option<(&str, &str)>
 InputRebinder::persist_blocked	pub fn persist_blocked(&self) -> bool
+InputRebinder::planned	pub fn planned(&self) -> Option<&crate::BindPlan>
 InputRebinder::progress	pub fn progress(&self) -> Option<RebindProgress>
 InputRebinder::set_cancel_inputs	pub fn set_cancel_inputs(&mut self, _: Vec<InputSource>)
 InputRebinder::slot	pub fn slot(&self) -> RebindSlot
@@ -372,6 +425,19 @@ KeyCode impl PartialOrd	derive(PartialOrd)
 KeyCode impl Serialize	derive(Serialize)
 KeyCode::as_str	pub fn as_str(&self) -> &str
 KeyCode::new	pub fn new(_: impl Into<String>) -> Self
+KeyModifiers	pub struct KeyModifiers { pub ctrl: bool, pub alt: bool, pub shift: bool, pub meta: bool }
+KeyModifiers impl Clone	derive(Clone)
+KeyModifiers impl Copy	derive(Copy)
+KeyModifiers impl Debug	derive(Debug)
+KeyModifiers impl Default	derive(Default)
+KeyModifiers impl Eq	derive(Eq)
+KeyModifiers impl PartialEq	derive(PartialEq)
+KeyRoute	pub enum KeyRoute { Game, ImeComposition, Reserved }
+KeyRoute impl Clone	derive(Clone)
+KeyRoute impl Copy	derive(Copy)
+KeyRoute impl Debug	derive(Debug)
+KeyRoute impl Eq	derive(Eq)
+KeyRoute impl PartialEq	derive(PartialEq)
 Keyboard	pub struct Keyboard { .. }
 Keyboard impl Clone	derive(Clone)
 Keyboard impl Debug	derive(Debug)
@@ -477,6 +543,22 @@ PadButton impl Copy	derive(Copy)
 PadButton impl Debug	derive(Debug)
 PadButton impl Default	derive(Default)
 PadButton impl PartialEq	derive(PartialEq)
+PadEvent	pub enum PadEvent { Connected(GamepadConnected), Disconnected(GamepadDisconnected), Button(GamepadButtonChanged), Axis(GamepadAxisChanged) }
+PadEvent impl Clone	derive(Clone)
+PadEvent impl Debug	derive(Debug)
+PadEvent impl PartialEq	derive(PartialEq)
+PadReader	#[cfg(all(feature = "devices", not(target_os = "android")))] pub struct PadReader { .. }
+PadReader impl Debug	#[cfg(all(feature = "devices", not(target_os = "android")))] impl Debug for PadReader
+PadReader impl Default	#[cfg(all(feature = "devices", not(target_os = "android")))] impl Default for PadReader
+PadReader::available	#[cfg(all(feature = "devices", not(target_os = "android")))] pub fn available(&self) -> bool
+PadReader::new	#[cfg(all(feature = "devices", not(target_os = "android")))] pub fn new() -> Self
+PadReader::read	#[cfg(all(feature = "devices", not(target_os = "android")))] pub fn read(&mut self) -> Vec<PadEvent>
+PageGesture	pub enum PageGesture { Wheel, TouchMove, Key(KeyRoute) }
+PageGesture impl Clone	derive(Clone)
+PageGesture impl Copy	derive(Copy)
+PageGesture impl Debug	derive(Debug)
+PageGesture impl Eq	derive(Eq)
+PageGesture impl PartialEq	derive(PartialEq)
 PhoneVibration	pub struct PhoneVibration { .. }
 PhoneVibration impl Clone	derive(Clone)
 PhoneVibration impl Copy	derive(Copy)
@@ -522,6 +604,19 @@ PointerClaims::set_wheel_claimed	pub fn set_wheel_claimed(&mut self, _: bool)
 PointerClaims::track	pub fn track(&mut self, _: &Mouse, _: bool)
 PointerClaims::track_touches	pub fn track_touches(&mut self, _: &Touches, _: impl FnMut(Vec2) -> bool)
 PointerClaims::wheel_claimed	pub fn wheel_claimed(&self) -> bool
+PointerLockRefusal	pub enum PointerLockRefusal { Synthetic, Hidden, AlreadyActive, PausedNeedsResume }
+PointerLockRefusal impl Clone	derive(Clone)
+PointerLockRefusal impl Copy	derive(Copy)
+PointerLockRefusal impl Debug	derive(Debug)
+PointerLockRefusal impl Eq	derive(Eq)
+PointerLockRefusal impl PartialEq	derive(PartialEq)
+PointerLockState	pub enum PointerLockState { Unlocked, Requested, Locked, Paused }
+PointerLockState impl Clone	derive(Clone)
+PointerLockState impl Copy	derive(Copy)
+PointerLockState impl Debug	derive(Debug)
+PointerLockState impl Eq	derive(Eq)
+PointerLockState impl PartialEq	derive(PartialEq)
+PointerLockState impl Serialize	derive(Serialize)
 PressMode	pub enum PressMode { Hold, Toggle }
 PressMode impl Clone	derive(Clone)
 PressMode impl Copy	derive(Copy)
@@ -533,6 +628,12 @@ PressMode impl PartialEq	derive(PartialEq)
 PressMode impl Serialize	derive(Serialize)
 PressMode::as_str	pub fn as_str(self) -> &'static str
 PressMode::parse	pub fn parse(_: &str) -> Option<Self>
+RawWebGamepad	pub struct RawWebGamepad { pub index: u32, pub id: String, pub mapping: String, pub connected: bool, pub buttons: Vec<f32>, pub axes: Vec<f32> }
+RawWebGamepad impl Clone	derive(Clone)
+RawWebGamepad impl Debug	derive(Debug)
+RawWebGamepad impl Default	derive(Default)
+RawWebGamepad impl PartialEq	derive(PartialEq)
+RawWebGamepad::is_standard	pub fn is_standard(&self) -> bool
 RebindError	pub enum RebindError { NotInstalled, UnknownContext(String), UnknownAction(String), BadMode { action: String, mode: &'static str, kind: ActionKind }, NotPending, NoDefault(String), BadTuning(String), NotTunable(String), BadProfile(String), ProfileMissing(String), ProfileCorrupt(String), SaveFailed(String) }
 RebindError impl Clone	derive(Clone)
 RebindError impl Debug	derive(Debug)
@@ -578,6 +679,30 @@ RebindSlot::fits	pub fn fits(self, _: RebindMode) -> bool
 RebindSlot::holds	pub fn holds(self, _: &InputSource) -> bool
 RebindSlot::name	pub fn name(self) -> &'static str
 RebindSlot::parse	pub fn parse(_: &str) -> Option<Self>
+RemapAssignment	pub enum RemapAssignment { Button(usize), Axis(usize, bool) }
+RemapAssignment impl Clone	derive(Clone)
+RemapAssignment impl Copy	derive(Copy)
+RemapAssignment impl Debug	derive(Debug)
+RemapAssignment impl Eq	derive(Eq)
+RemapAssignment impl PartialEq	derive(PartialEq)
+RemapCapture	pub struct RemapCapture { .. }
+RemapCapture impl Clone	derive(Clone)
+RemapCapture impl Debug	derive(Debug)
+RemapCapture impl PartialEq	derive(PartialEq)
+RemapCapture.pad_id	pub pad_id: String
+RemapCapture.slot	pub slot: RemapSlot
+RemapCapture::feed	pub fn feed(&mut self, _: &RawWebGamepad) -> Option<RemapAssignment>
+RemapCapture::new	pub fn new(_: impl Into<String>, _: RemapSlot) -> Self
+RemapSlot	pub enum RemapSlot { Button(GamepadButton), Axis(GamepadAxis) }
+RemapSlot impl Clone	derive(Clone)
+RemapSlot impl Copy	derive(Copy)
+RemapSlot impl Debug	derive(Debug)
+RemapSlot impl Eq	derive(Eq)
+RemapSlot impl Hash	derive(Hash)
+RemapSlot impl Ord	derive(Ord)
+RemapSlot impl PartialEq	derive(PartialEq)
+RemapSlot impl PartialOrd	derive(PartialOrd)
+RemapSlot impl Serialize	derive(Serialize)
 RepeatRate	pub struct RepeatRate { pub delay_secs: f32, pub interval_secs: f32 }
 RepeatRate impl Clone	derive(Clone)
 RepeatRate impl Copy	derive(Copy)
@@ -598,12 +723,26 @@ ResponseCurve impl PartialEq	derive(PartialEq)
 ResponseCurve impl Serialize	derive(Serialize)
 ResponseCurve::apply	pub fn apply(self, _: f32) -> f32
 SKIP_VIDEO_ACTION	pub const SKIP_VIDEO_ACTION: &str
+STANDARD_BUTTONS	pub const STANDARD_BUTTONS: [GamepadButton; 17]
 SWIPE_MAX_SECS	pub const SWIPE_MAX_SECS: f32
 SWIPE_MIN_PX	pub const SWIPE_MIN_PX: f32
+SafeArea	pub struct SafeArea { pub top: f64, pub right: f64, pub bottom: f64, pub left: f64 }
+SafeArea impl Clone	derive(Clone)
+SafeArea impl Copy	derive(Copy)
+SafeArea impl Debug	derive(Debug)
+SafeArea impl Default	derive(Default)
+SafeArea impl PartialEq	derive(PartialEq)
 ScheduledInjection	pub struct ScheduledInjection { pub action: String, pub value: Vec3, pub start_frame: u64, pub duration_frames: u64 }
 ScheduledInjection impl Clone	derive(Clone)
 ScheduledInjection impl Debug	derive(Debug)
 ScheduledInjection impl PartialEq	derive(PartialEq)
+ShiftClash	pub struct ShiftClash { pub moved: String, pub held_by: String }
+ShiftClash impl Clone	derive(Clone)
+ShiftClash impl Debug	derive(Debug)
+ShiftClash impl Eq	derive(Eq)
+ShiftClash impl Ord	derive(Ord)
+ShiftClash impl PartialEq	derive(PartialEq)
+ShiftClash impl PartialOrd	derive(PartialOrd)
 SlotOverrides	pub type SlotOverrides = BTreeMap<String, BTreeMap<String, BTreeMap<RebindSlot, Vec<Binding>>>>
 SnapshotMessages	pub struct SnapshotMessages { pub connected: Vec<GamepadConnected>, pub disconnected: Vec<GamepadDisconnected>, pub buttons: Vec<GamepadButtonChanged>, pub axes: Vec<GamepadAxisChanged> }
 SnapshotMessages impl Clone	derive(Clone)
@@ -718,9 +857,67 @@ UiPointerGate::exempt	pub fn exempt(&self, _: &str) -> bool
 UiPointerGate::hides	pub fn hides(&self, _: &str, _: &InputSource) -> bool
 UiPointerGate::owns_touch	pub fn owns_touch(&self, _: u64) -> bool
 VIDEO_CONTEXT	pub const VIDEO_CONTEXT: &str
+WebActivation	pub enum WebActivation { Trusted, Synthetic }
+WebActivation impl Clone	derive(Clone)
+WebActivation impl Copy	derive(Copy)
+WebActivation impl Debug	derive(Debug)
+WebActivation impl Eq	derive(Eq)
+WebActivation impl PartialEq	derive(PartialEq)
+WebGamepadRemap	pub struct WebGamepadRemap { pub buttons: BTreeMap<usize, GamepadButton>, pub axes: BTreeMap<usize, (GamepadAxis, bool)>, pub axis_buttons: BTreeMap<(usize, bool), GamepadButton>, pub button_axes: BTreeMap<usize, GamepadAxis> }
+WebGamepadRemap impl Clone	derive(Clone)
+WebGamepadRemap impl Debug	derive(Debug)
+WebGamepadRemap impl Default	derive(Default)
+WebGamepadRemap impl PartialEq	derive(PartialEq)
+WebGamepadRemap::apply	pub fn apply(&self, _: &RawWebGamepad) -> ExtendedGamepadState
+WebGamepadRemap::is_empty	pub fn is_empty(&self) -> bool
+WebGamepads	pub struct WebGamepads { .. }
+WebGamepads impl Clone	derive(Clone)
+WebGamepads impl Debug	derive(Debug)
+WebGamepads impl Default	derive(Default)
+WebGamepads::cancel_remap	pub fn cancel_remap(&mut self)
+WebGamepads::connected	pub fn connected(&self) -> usize
+WebGamepads::device_id	pub fn device_id(&self, _: &RawWebGamepad) -> Option<u64>
+WebGamepads::last_assignment	pub fn last_assignment(&self) -> Option<&(String, RemapSlot, RemapAssignment)>
+WebGamepads::remap	pub fn remap(&self, _: &str) -> Option<&WebGamepadRemap>
+WebGamepads::remap_in_progress	pub fn remap_in_progress(&self) -> Option<(&str, RemapSlot)>
+WebGamepads::set_remap	pub fn set_remap(&mut self, _: impl Into<String>, _: WebGamepadRemap)
+WebGamepads::start_remap	pub fn start_remap(&mut self, _: impl Into<String>, _: RemapSlot)
+WebGamepads::unknown_layouts	pub fn unknown_layouts(&self) -> Vec<String>
+WebGamepads::update	pub fn update(&mut self, _: &[RawWebGamepad], _: bool) -> SnapshotMessages
+WebInputGuard	pub struct WebInputGuard { .. }
+WebInputGuard impl Clone	derive(Clone)
+WebInputGuard impl Debug	derive(Debug)
+WebInputGuard impl Default	impl Default for WebInputGuard
+WebInputGuard impl Resource	derive(Resource)
+WebInputGuard::accepts_relative_motion	pub fn accepts_relative_motion(&self) -> bool
+WebInputGuard::gamepads_active	pub fn gamepads_active(&self) -> bool
+WebInputGuard::input_active	pub fn input_active(&self) -> bool
+WebInputGuard::leave_pointer_lock_play	pub fn leave_pointer_lock_play(&mut self)
+WebInputGuard::pause_ui	pub fn pause_ui(&self) -> bool
+WebInputGuard::pointer_lock	pub fn pointer_lock(&self) -> PointerLockState
+WebInputGuard::pointer_lock_play	pub fn pointer_lock_play(&self) -> bool
+WebInputGuard::request_pointer_lock	pub fn request_pointer_lock(&mut self, _: WebActivation) -> Result<(), PointerLockRefusal>
+WebInputGuard::resume_from_pause	pub fn resume_from_pause(&mut self, _: WebActivation) -> Result<(), PointerLockRefusal>
+WebInputGuard::signal	pub fn signal(&mut self, _: WebSignal) -> GuardOutcome
+WebInputGuard::status	pub fn status(&self, _: Vec<String>) -> WebInputStatus
+WebInputGuard::take_release	pub fn take_release(&mut self) -> bool
+WebInputStatus	pub struct WebInputStatus { pub focused: bool, pub visible: bool, pub pointer_lock: PointerLockState, pub pause_ui: bool, pub releases: u64, pub synthetic_refusals: u64, pub lock_errors: u64, pub unknown_gamepads: Vec<String> }
+WebInputStatus impl Clone	derive(Clone)
+WebInputStatus impl Debug	derive(Debug)
+WebInputStatus impl PartialEq	derive(PartialEq)
+WebInputStatus impl Resource	derive(Resource)
+WebInputStatus impl Serialize	derive(Serialize)
+WebSignal	pub enum WebSignal { CanvasBlur, CanvasFocus, PageHidden, PageVisible, PointerLockAcquired, PointerLockLost, PointerLockError }
+WebSignal impl Clone	derive(Clone)
+WebSignal impl Copy	derive(Copy)
+WebSignal impl Debug	derive(Debug)
+WebSignal impl Eq	derive(Eq)
+WebSignal impl PartialEq	derive(PartialEq)
 android_keycode	#[cfg(target_os = "android")] #[cfg(any(target_os = "android", test))] pub fn android_keycode(_: &str) -> Option<u32>
 apply_modifiers	pub fn apply_modifiers(_: &[Modifier], _: Vec3, _: &mut ModifierFrame<'_>) -> Vec3
+apply_planned_bind	pub fn apply_planned_bind(_: &mut InputConfig, _: &mut InputOverrides, _: &BindPlan, _: ConflictChoice) -> Result<(), BindPlanError>
 apply_rebinding	pub fn apply_rebinding(_: ResMut<InputRebinder>, _: ResMut<InputOverrides>, _: ResMut<InputConfig>, _: Res<Keyboard>, _: Res<Mouse>, _: Res<Gamepads>, _: Option<Res<Vfs>>)
+apply_web_input_guard	pub fn apply_web_input_guard(_: Option<ResMut<WebInputGuard>>, _: ResMut<crate::Keyboard>, _: ResMut<crate::Mouse>, _: ResMut<crate::Touches>)
 axis_tuning	pub fn axis_tuning(_: &InputConfig, _: &str, _: &str, _: RebindSlot) -> Option<AxisTuning>
 binding_conflicts	pub fn binding_conflicts(_: &InputConfig, _: &str, _: &str) -> Vec<String>
 binding_label	pub fn binding_label(_: &InputConfig, _: &str, _: &str) -> Option<String>
@@ -733,7 +930,9 @@ clear_frame_edges	pub fn clear_frame_edges(_: ResMut<Actions>)
 clear_mouse_delta	pub fn clear_mouse_delta(_: ResMut<Mouse>)
 evaluate_actions	pub fn evaluate_actions(_: Res<InputConfig>, _: Res<InputContexts>, _: Res<PlayerInputs>, _: Res<Keyboard>, _: Res<Mouse>, _: Res<Gamepads>, _: ResMut<crate::InputInjection>, _: Res<Time>, _: ResMut<Actions>, _: Local<BTreeSet<String>>, _: Option<Res<crate::InputAssists>>, _: Option<Res<crate::config::LookSettings>>, _: Option<Res<crate::UiPointerGate>>, _: Option<Res<crate::PointerClaims>>)
 evaluate_actions_unless_stepped	pub fn evaluate_actions_unless_stepped(_: Res<InputConfig>, _: Res<InputContexts>, _: Res<PlayerInputs>, _: Res<Keyboard>, _: Res<Mouse>, _: Res<Gamepads>, _: ResMut<crate::InputInjection>, _: Res<Time>, _: Option<Res<FixedTime>>, _: ResMut<Actions>, _: Local<BTreeSet<String>>, _: Option<Res<crate::InputAssists>>, _: Option<Res<crate::config::LookSettings>>, _: Option<Res<crate::UiPointerGate>>, _: Option<Res<crate::PointerClaims>>)
+gamepads_off	pub fn gamepads_off(_: Option<&str>) -> bool
 has_dead_zone_axis	pub fn has_dead_zone_axis(_: &InputConfig, _: &str, _: &str, _: RebindSlot) -> bool
+home_row_shift_clashes	pub fn home_row_shift_clashes(_: &InputConfig, _: &str, _: &[String], _: bool) -> Result<Vec<ShiftClash>, BindPlanError>
 input_overrides_migration_sources	pub fn input_overrides_migration_sources() -> Vec<u32>
 input_overrides_schema_fingerprint	pub fn input_overrides_schema_fingerprint() -> String
 is_chord_helper	pub fn is_chord_helper(_: &str) -> bool
@@ -741,6 +940,7 @@ joystick_from_touch	#[cfg(target_os = "android")] #[cfg(any(target_os = "android
 list_profiles	pub fn list_profiles(_: &World) -> Vec<String>
 load_profile	pub fn load_profile(_: &mut World, _: Option<&str>) -> Result<usize, RebindError>
 mouse_button_name	pub fn mouse_button_name(_: MouseButton) -> String
+plan_bind	pub fn plan_bind(_: &InputConfig, _: &str, _: &str, _: RebindSlot, _: Vec<Binding>, _: &BindPolicy) -> Result<BindPlan, BindPlanError>
 poll_android_gamepads	#[cfg(target_os = "android")] pub fn poll_android_gamepads(_: ResMut<Gamepads>, _: Res<Time>, _: MessageReader<KeyboardInput>, _: MessageReader<TouchInput>, _: Res<crate::Touches>, _: MessageWriter<GamepadConnected>, _: MessageWriter<GamepadDisconnected>, _: MessageWriter<GamepadButtonChanged>, _: MessageWriter<GamepadAxisChanged>, _: Local<super::AndroidPendingSamples>, _: Local<super::GamepadScanGate>)
 prelude	pub mod prelude
 prelude::ActionAssist	pub use ActionAssist
@@ -788,8 +988,14 @@ prelude::UiPointerGate	pub use UiPointerGate
 profile_path	pub fn profile_path(_: Option<&str>) -> Result<VfsPath, RebindError>
 reset_action	pub fn reset_action(_: &mut World, _: &str, _: &str) -> Result<bool, RebindError>
 reset_all	pub fn reset_all(_: &mut World) -> Result<usize, RebindError>
+reset_group	pub fn reset_group(_: &mut World, _: &str, _: &[String]) -> Result<usize, BindPlanError>
+resolve_planned_bind	pub fn resolve_planned_bind(_: &mut World, _: ConflictChoice) -> Result<(), BindPlanError>
+route_key	pub fn route_key(_: &str, _: &str, _: bool, _: KeyModifiers) -> KeyRoute
 save_profile	pub fn save_profile(_: &World, _: Option<&str>) -> Result<String, RebindError>
+scroll_suppressed	pub fn scroll_suppressed(_: bool, _: bool, _: PageGesture) -> bool
 set_axis_tuning	pub fn set_axis_tuning(_: &mut World, _: &str, _: &str, _: RebindSlot, _: AxisTuning) -> Result<AxisTuning, RebindError>
+shift_home_row	pub fn shift_home_row(_: &mut InputConfig, _: &str, _: &[String], _: bool) -> Result<(), BindPlanError>
+shift_home_row_world	pub fn shift_home_row_world(_: &mut World, _: &str, _: &[String], _: bool) -> Result<(), BindPlanError>
 source_label	pub fn source_label(_: &InputSource) -> String
 spacemouse	#[cfg(all(feature = "devices", not(target_os = "android")))] pub mod spacemouse
 spacemouse::BackendEvent	#[cfg(all(feature = "devices", not(target_os = "android")))] pub enum BackendEvent { Connected(SpaceMouseDeviceInfo), Disconnected { id: u64 }, Sample { id: u64, state: SpaceMouseState }, Unavailable { name: String, reason: String, permission: bool } }
@@ -995,6 +1201,7 @@ spacemouse::nav::shape_axis	#[cfg(all(feature = "devices", not(target_os = "andr
 spacemouse::nav::shaped_axes	#[cfg(all(feature = "devices", not(target_os = "android")))] pub fn shaped_axes(_: &SpaceMouseState, _: &NavContext) -> [f32; 6]
 spacemouse::nav::step	#[cfg(all(feature = "devices", not(target_os = "android")))] pub fn step(_: &SpaceMouseState, _: f32, _: NavContext) -> NavDelta
 spacemouse::report	#[cfg(all(feature = "devices", not(target_os = "android")))] pub mod report
+spacemouse::report::DEVICE_AXIS_MAP	#[cfg(all(feature = "devices", not(target_os = "android")))] pub const DEVICE_AXIS_MAP: [(usize, i32); 6]
 spacemouse::report::DeviceDecoder	#[cfg(all(feature = "devices", not(target_os = "android")))] pub struct DeviceDecoder { .. }
 spacemouse::report::DeviceDecoder impl Clone	#[cfg(all(feature = "devices", not(target_os = "android")))] derive(Clone)
 spacemouse::report::DeviceDecoder impl Debug	#[cfg(all(feature = "devices", not(target_os = "android")))] derive(Debug)
@@ -1026,9 +1233,19 @@ spacemouse::report::device_to_spec	#[cfg(all(feature = "devices", not(target_os 
 spacemouse::report::is_spacemouse	#[cfg(all(feature = "devices", not(target_os = "android")))] pub fn is_spacemouse(_: u16, _: u16, _: Option<bool>) -> bool
 spacemouse::report::known_button_count	#[cfg(all(feature = "devices", not(target_os = "android")))] pub fn known_button_count(_: u16, _: u16) -> u8
 spacemouse::update_spacemouse	#[cfg(all(feature = "devices", not(target_os = "android")))] pub fn update_spacemouse(_: Res<SpaceMouseBackendSlot>, _: Option<Res<SpaceMouseWaker>>, _: Option<Res<InputConfig>>, _: ResMut<SpaceMouseDevices>, _: ResMut<SpaceMouseState>, _: ResMut<SpaceMouseNav>, _: ResMut<SpaceMouseInjection>, _: MessageWriter<SpaceMouseButton>, _: MessageWriter<SpaceMouseAction>, _: MessageWriter<SpaceMouseConnected>, _: MessageWriter<SpaceMouseDisconnected>)
+standard_layout	pub fn standard_layout(_: &RawWebGamepad) -> ExtendedGamepadState
 start_rebind	pub fn start_rebind(_: &mut World, _: &str, _: &str, _: RebindMode) -> Result<(), RebindError>
 start_rebind_slot	pub fn start_rebind_slot(_: &mut World, _: &str, _: &str, _: RebindMode, _: RebindSlot) -> Result<(), RebindError>
 update_gamepads	pub fn update_gamepads(_: ResMut<Gamepads>, _: MessageReader<GamepadConnected>, _: MessageReader<GamepadDisconnected>, _: MessageReader<GamepadButtonChanged>, _: MessageReader<GamepadAxisChanged>, _: MessageReader<RumbleRequest>, _: ResMut<LastUsedDevice>)
 update_keyboard	pub fn update_keyboard(_: ResMut<Keyboard>, _: MessageReader<KeyboardInput>, _: MessageReader<regia_platform::WindowFocused>, _: ResMut<LastUsedDevice>)
 update_mouse	pub fn update_mouse(_: ResMut<Mouse>, _: MessageReader<MouseButtonInput>, _: MessageReader<MouseMotion>, _: MessageReader<MouseWheel>, _: MessageReader<CursorMoved>, _: MessageReader<regia_platform::WindowFocused>, _: ResMut<LastUsedDevice>)
 update_touches	pub fn update_touches(_: ResMut<Touches>, _: MessageReader<TouchInput>, _: MessageReader<regia_platform::WindowFocused>, _: Res<Time>, _: MessageWriter<GestureEvent>, _: ResMut<LastUsedDevice>, _: ResMut<crate::Mouse>, _: Option<Res<TouchMouseEmulation>>, _: Option<Res<crate::UiPointerGate>>, _: MessageReader<TouchForce>)
+web	#[cfg(target_arch = "wasm32")] pub mod web
+web::WebInputBackend	#[cfg(target_arch = "wasm32")] pub struct WebInputBackend { .. }
+web::WebInputBackend impl Drop	#[cfg(target_arch = "wasm32")] impl Drop for WebInputBackend
+web::WebInputBackend::gamepads_mut	#[cfg(target_arch = "wasm32")] pub fn gamepads_mut(&mut self) -> &mut WebGamepads
+web::WebInputBackend::install	#[cfg(target_arch = "wasm32")] pub fn install() -> Result<Self, wasm_bindgen::JsValue>
+web::WebInputBackend::poll_messages	#[cfg(target_arch = "wasm32")] pub fn poll_messages(&mut self, _: bool) -> SnapshotMessages
+web::drain_page_signals	#[cfg(target_arch = "wasm32")] pub fn drain_page_signals(_: &mut WebInputGuard) -> usize
+web::request_pointer_lock_in_event	#[cfg(target_arch = "wasm32")] pub fn request_pointer_lock_in_event(_: &mut WebInputGuard, _: &web_sys::Event, _: &web_sys::Element) -> Result<(), PointerLockRefusal>
+web::resume_pointer_lock_in_event	#[cfg(target_arch = "wasm32")] pub fn resume_pointer_lock_in_event(_: &mut WebInputGuard, _: &web_sys::Event, _: &web_sys::Element) -> Result<(), PointerLockRefusal>

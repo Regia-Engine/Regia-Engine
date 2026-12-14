@@ -498,8 +498,8 @@ pub struct LogicGraph {
     trace_id: u64,
     evaluations: u32,
     empty: Blackboard,
-    /// Development breakpoints and disabled rules (spec 102 § 9, phase 4), set from
-    /// `LogicGraphDebug` by the tick system; empty in shipping builds.
+    /// Breakpoints and disabled rules (spec 102 § 9, phase 4), set from `LogicGraphDebug` by the
+    /// tick system; empty while the entity has none.
     debug: DebugLists,
     /// `step` was asked while paused: the next tick runs, then the graph pauses again.
     step_pending: bool,
@@ -1058,7 +1058,7 @@ impl LogicGraph {
         self.paused && self.step_pending
     }
 
-    /// Sets the development debug lists (spec 102 § 9): rules named in `disabled` never match;
+    /// Sets the debug lists (spec 102 § 9): rules named in `disabled` never match;
     /// a fire of a rule in `pause_on_rule`, or an inbox event named in `pause_on_event`, pauses the
     /// graph at the end of that tick. Copies only when a list changed, so a steady debug component
     /// allocates nothing.
@@ -1351,9 +1351,21 @@ impl LogicGraph {
 
     /// Writes the default of every declared entity and world variable (v2, ADR-8900) the entity's
     /// `Blackboard` or the world board does not hold yet; a key already there keeps its value. Runs
-    /// when the graph starts, before the watches take their baseline, so a seed raises no
-    /// `BlackboardChanged`.
+    /// when the graph starts and on a kept hot reload, before the watches take their baseline, so a
+    /// seed raises no `BlackboardChanged`.
     fn seed_declared_vars(&self, world: &mut World, entity: Entity) {
+        self.seed_declared_vars_into(world, entity, None);
+    }
+
+    /// Implementation of [`Self::seed_declared_vars`]; when `seeded` is `Some`, appends the watch
+    /// label (`name` for entity scope, `world/<board>/<name>` for world scope) of each key that was
+    /// newly inserted.
+    fn seed_declared_vars_into(
+        &self,
+        world: &mut World,
+        entity: Entity,
+        mut seeded: Option<&mut Vec<String>>,
+    ) {
         if !self.def.entity_vars.is_empty()
             && let Ok(mut e) = world.get_entity_mut(entity)
         {
@@ -1368,6 +1380,9 @@ impl LogicGraph {
                     for var in &self.def.entity_vars {
                         if !bb.contains(&var.name) {
                             bb.insert(var.name.clone(), var.default.to_value());
+                            if let Some(out) = seeded.as_deref_mut() {
+                                out.push(var.name.clone());
+                            }
                         }
                     }
                 }
@@ -1379,6 +1394,9 @@ impl LogicGraph {
                 let board = boards.boards.entry(var.board.clone()).or_default();
                 if !board.contains(&var.name) {
                     board.insert(var.name.clone(), var.default.to_value());
+                    if let Some(out) = seeded.as_deref_mut() {
+                        out.push(format!("world/{}/{}", var.board, var.name));
+                    }
                 }
             }
         }
@@ -1520,10 +1538,18 @@ impl LogicGraph {
                     }
                 }
             }
-            // Watches of the same key keep their baseline; new ones start from the current values.
+            // Newly declared entity and world variables seed their defaults before the watch
+            // baseline (never overwriting existing values); carried watches keep their pre-reload
+            // baseline only for keys not just seeded, so seeding raises no `BlackboardChanged`
+            // while pending external writes are preserved.
+            let mut seeded = Vec::new();
             next.declare_boards(ctx.world);
+            next.seed_declared_vars_into(ctx.world, ctx.entity, Some(&mut seeded));
             next.baseline_watches(ctx.world, ctx.entity);
             for w in &mut next.watches {
+                if seeded.iter().any(|label| label == &w.label) {
+                    continue;
+                }
                 if let Some(o) = self.watches.iter().find(|o| o.label == w.label) {
                     w.count = o.count;
                     w.value = o.value.clone();
@@ -1679,7 +1705,7 @@ impl LogicGraph {
             if !Self::event_matches(&self.rules[ri], event) {
                 continue;
             }
-            // A disabled rule (development debug) never matches.
+            // A disabled rule (debug list) never matches.
             if !self.debug.disabled.is_empty() && self.debug.disabled.contains(&self.rules[ri].name) {
                 continue;
             }

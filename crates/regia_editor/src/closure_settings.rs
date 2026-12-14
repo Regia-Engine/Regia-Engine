@@ -54,6 +54,19 @@ pub fn manifest_revision() -> u64 {
     MANIFEST_REVISION.load(Ordering::Acquire)
 }
 
+pub(crate) fn notify_manifest_write() {
+    MANIFEST_REVISION.fetch_add(1, Ordering::AcqRel);
+}
+
+/// Pushes another manifest-writing command as its own undo entry, when there is a stack.
+pub(crate) fn push_command_undo(world: &mut World, command: Box<dyn crate::command::EditorCommand>) {
+    if let Some(mut stack) = world.get_resource_mut::<crate::command::UndoStack>() {
+        stack.seal();
+        stack.push(command);
+        stack.seal();
+    }
+}
+
 /// A 64-bit FNV-1a hasher (deterministic across runs and platforms, unlike `DefaultHasher`).
 struct Fnv(u64);
 
@@ -88,13 +101,20 @@ fn stat(hasher: &mut Fnv, path: &Path) {
                 .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                 .map_or(0, |d| d.as_nanos());
             hasher.bytes(&nanos.to_le_bytes());
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt as _;
+                hasher.u64(meta.ctime() as u64);
+                hasher.u64(meta.ctime_nsec() as u64);
+            }
         }
         Err(_) => hasher.u64(u64::MAX),
     }
 }
 
-/// Every file under `dir` (sorted, recursive) with its size and modification time.
-fn walk(hasher: &mut Fnv, dir: &Path, rel: &str) {
+/// Every file under `dir` (sorted, recursive) with its size and modification time, incrementing
+/// `stats` for each file metadata call.
+fn walk(hasher: &mut Fnv, dir: &Path, rel: &str, stats: &mut usize) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
@@ -110,18 +130,16 @@ fn walk(hasher: &mut Fnv, dir: &Path, rel: &str) {
         let rel = format!("{rel}/{name}");
         hasher.bytes(rel.as_bytes());
         if is_dir {
-            walk(hasher, &path, &rel);
+            walk(hasher, &path, &rel, stats);
         } else {
             stat(hasher, &path);
+            *stats += 1;
         }
     }
 }
 
-/// The fingerprint of a preview's inputs: the manifest on disk (its bytes), the cooked registry
-/// and every file under `assets/` (size and modification time), and the edited manifest text.
-/// Any change to a source or config file the preview read changes it.
-#[must_use]
-pub fn inputs_fingerprint(project: &Path, platform: &str, edited: &str) -> u64 {
+/// Computes [`inputs_fingerprint`] and returns `(fingerprint, stat_calls)`.
+fn inputs_fingerprint_with_stats(project: &Path, platform: &str, edited: &str) -> (u64, usize) {
     let mut hasher = Fnv::new();
     hasher.bytes(edited.as_bytes());
     let manifest = crate::project_settings::manifest_path(project);
@@ -136,8 +154,17 @@ pub fn inputs_fingerprint(project: &Path, platform: &str, edited: &str) -> u64 {
     };
     let cache = regia_asset::cooked_cache_dir(project, &platform);
     stat(&mut hasher, &regia_asset::registry::cache_registry_path(&cache));
-    walk(&mut hasher, &project.join("assets"), "assets");
-    hasher.0
+    let mut stats = 1usize;
+    walk(&mut hasher, &project.join("assets"), "assets", &mut stats);
+    (hasher.0, stats)
+}
+
+/// The fingerprint of a preview's inputs: the manifest on disk (its bytes), the cooked registry
+/// and every file under `assets/` (size and modification time), and the edited manifest text.
+/// Any change to a source or config file the preview read changes it.
+#[must_use]
+pub fn inputs_fingerprint(project: &Path, platform: &str, edited: &str) -> u64 {
+    inputs_fingerprint_with_stats(project, platform, edited).0
 }
 
 /// One declared root of the edited rules and whether it resolved.
@@ -489,15 +516,24 @@ struct InFlight {
     answer: Receiver<PreviewResult>,
 }
 
+/// Queued preview request waiting for the in-flight worker to finish.
+#[derive(Debug)]
+struct QueuedRequest {
+    generation: u64,
+    request: PreviewRequest,
+    fingerprint: u64,
+}
+
 /// Computes closure previews off the editor thread, one at a time, newest request wins.
 #[derive(Debug, Default)]
 pub struct PreviewWorker {
     generation: u64,
     in_flight: Option<InFlight>,
-    queued: Option<(u64, PreviewRequest, u64)>,
+    queued: Option<QueuedRequest>,
     status: PreviewStatus,
     latest: Option<Arc<ClosurePreview>>,
     error: Option<ChunksPanelError>,
+    last_poll_stats: usize,
     /// What the worker did.
     pub counters: PreviewCounters,
 }
@@ -515,10 +551,21 @@ impl PreviewWorker {
             if self.queued.is_some() {
                 self.counters.coalesced += 1;
             }
-            self.queued = Some((self.generation, request, fingerprint));
+            self.queued = Some(QueuedRequest {
+                generation: self.generation,
+                request,
+                fingerprint,
+            });
         } else {
             self.start(self.generation, request, fingerprint);
         }
+    }
+
+    /// Number of filesystem metadata `stat` calls made during the most recent poll-time staleness
+    /// check (the cooked registry plus every file under `assets/`).
+    #[must_use]
+    pub fn last_poll_stat_count(&self) -> usize {
+        self.last_poll_stats
     }
 
     fn start(&mut self, generation: u64, request: PreviewRequest, fingerprint: u64) {
@@ -595,18 +642,19 @@ impl PreviewWorker {
         };
         if flight.generation != self.generation {
             self.counters.superseded += 1;
-            if let Some((generation, request, fingerprint)) = self.queued.take() {
-                self.start(generation, request, fingerprint);
+            if let Some(queued) = self.queued.take() {
+                self.start(queued.generation, queued.request, queued.fingerprint);
             }
             return;
         }
         match result {
             Ok(preview) => {
-                let now = inputs_fingerprint(
+                let (now, stats) = inputs_fingerprint_with_stats(
                     &flight.request.project,
                     &flight.request.platform,
                     &flight.request.edited,
                 );
+                self.last_poll_stats = stats;
                 if now == flight.fingerprint {
                     self.counters.accepted += 1;
                     self.latest = Some(Arc::new(preview));
@@ -1275,6 +1323,153 @@ mod tests {
         assert_ne!(a, inputs_fingerprint(&dir, "", "y"));
         std::fs::write(dir.join("assets/new.txt"), "n").expect("file");
         assert_ne!(a, inputs_fingerprint(&dir, "", "x"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Poll-time staleness runs the full input fingerprint (the cooked registry plus every file
+    /// under `assets/`), catching new files in nested folders as well as in-place overwrites.
+    #[test]
+    fn poll_staleness_checks_every_asset_file_and_catches_new_files() {
+        let dir = regia_test_utils::unique_temp_dir("closure-poll-digest");
+        let platform = regia_asset_pipeline::host_platform().to_string();
+        let cache = regia_asset::cooked_cache_dir(&dir, &platform);
+        std::fs::create_dir_all(&cache).expect("cache");
+        for sub in 0..5 {
+            let folder = dir.join(format!("assets/dir_{sub}"));
+            std::fs::create_dir_all(&folder).expect("sub");
+            for file in 0..40 {
+                std::fs::write(folder.join(format!("f_{file:03}.txt")), "x").expect("file");
+            }
+        }
+        let manifest_text = "[project]\nname = \"p\"\nid = \"com.example.p\"\nversion = \"1.0.0\"\n";
+        std::fs::write(dir.join("Regia.toml"), manifest_text).expect("manifest");
+        let registry =
+            regia_asset::registry::AssetRegistry::from_entries(vec![regia_asset::registry::RegistryEntry {
+                id: regia_asset::AssetId(regia_core::id::Guid::from_u128(1)),
+                path: "assets/dir_0/f_000.txt".into(),
+                type_path: "regia_asset::CpuMesh".into(),
+                dependencies: Vec::new(),
+                tags: Default::default(),
+                size: 16,
+            }]);
+        registry
+            .write_to(&regia_asset::registry::cache_registry_path(&cache))
+            .expect("registry");
+
+        let mut worker = PreviewWorker::default();
+        let req = PreviewRequest {
+            project: dir.clone(),
+            platform: String::new(),
+            edited: manifest_text.to_owned(),
+        };
+        worker.request(req.clone());
+        assert_eq!(worker.wait(), PreviewStatus::Ready, "{:?}", worker.error());
+        // 1 cooked registry + 200 files under `assets/` = 201 metadata stats.
+        assert_eq!(worker.last_poll_stat_count(), 201);
+
+        // Creating a file inside a nested directory invalidates the poll fingerprint.
+        worker.request(req);
+        std::fs::write(dir.join("assets/dir_3/added.txt"), "new").expect("added");
+        assert_eq!(worker.wait(), PreviewStatus::Stale);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Overwriting an existing raw file under `assets/` in place (without creating, deleting or
+    /// renaming directory entries) must invalidate a pending preview as stale.
+    #[test]
+    fn in_place_overwrite_of_existing_asset_file_invalidates_pending_preview() {
+        let dir = regia_test_utils::unique_temp_dir("closure-inplace-overwrite");
+        let platform = regia_asset_pipeline::host_platform().to_string();
+        let cache = regia_asset::cooked_cache_dir(&dir, &platform);
+        std::fs::create_dir_all(&cache).expect("cache");
+        std::fs::create_dir_all(dir.join("assets/maps")).expect("maps");
+        std::fs::create_dir_all(dir.join("assets/ui")).expect("ui");
+        let level_path = dir.join("assets/maps/arena.level.ron");
+        let ui_path = dir.join("assets/ui/hud.ui.ron");
+        std::fs::write(&level_path, "SceneFile(format_version: 12, entities: [])\n").expect("level");
+        std::fs::write(&ui_path, "UiLayout(version: 1, root: ())\n").expect("ui");
+        let manifest_text = "[project]\nname = \"p\"\nid = \"com.example.p\"\nversion = \"1.0.0\"\n";
+        std::fs::write(dir.join("Regia.toml"), manifest_text).expect("manifest");
+        let registry =
+            regia_asset::registry::AssetRegistry::from_entries(vec![regia_asset::registry::RegistryEntry {
+                id: regia_asset::AssetId(regia_core::id::Guid::from_u128(1)),
+                path: "assets/meshes/hero.glb".into(),
+                type_path: "regia_asset::CpuMesh".into(),
+                dependencies: Vec::new(),
+                tags: Default::default(),
+                size: 16,
+            }]);
+        registry
+            .write_to(&regia_asset::registry::cache_registry_path(&cache))
+            .expect("registry");
+
+        let mut worker = PreviewWorker::default();
+        let req = PreviewRequest {
+            project: dir.clone(),
+            platform: String::new(),
+            edited: manifest_text.to_owned(),
+        };
+        worker.request(req.clone());
+        assert_eq!(worker.wait(), PreviewStatus::Ready, "{:?}", worker.error());
+
+        // Overwrite an existing level file in place (directory mtime/ctime do not move).
+        worker.request(req.clone());
+        std::fs::write(
+            &level_path,
+            "SceneFile(format_version: 12, entities: [], note: \"assets/meshes/hero.glb\")\n",
+        )
+        .expect("overwrite level");
+        assert_eq!(
+            worker.wait(),
+            PreviewStatus::Stale,
+            "in-place overwrite of an existing .level.ron must reject the preview as stale"
+        );
+        assert_eq!(
+            worker.error().map(|e| e.code),
+            Some("content_chunks_preview_stale")
+        );
+        assert!(worker.latest().is_none());
+
+        // Overwrite an existing UI layout file in place.
+        worker.request(req);
+        std::fs::write(&ui_path, "UiLayout(version: 1, root: (), extra: \"changed\")\n")
+            .expect("overwrite ui");
+        assert_eq!(
+            worker.wait(),
+            PreviewStatus::Stale,
+            "in-place overwrite of an existing .ui.ron must reject the preview as stale"
+        );
+        assert!(worker.latest().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Reproducible 100k-file timing probe for `inputs_fingerprint_with_stats`. Run with
+    /// `--ignored --nocapture`.
+    #[test]
+    #[ignore = "100k-file timing probe for ADR-10191"]
+    fn measure_100k_file_poll_digest() {
+        let dir = regia_test_utils::unique_temp_dir("closure-100k-probe");
+        let manifest_text = "[project]\nname = \"p\"\nid = \"com.example.p\"\nversion = \"1.0.0\"\n";
+        std::fs::write(dir.join("Regia.toml"), manifest_text).expect("manifest");
+        for sub in 0..100 {
+            let folder = dir.join(format!("assets/d{sub:03}"));
+            std::fs::create_dir_all(&folder).expect("sub");
+            for f in 0..1000 {
+                std::fs::write(folder.join(format!("a{f:04}.txt")), b"0").expect("file");
+            }
+        }
+        let t0 = std::time::Instant::now();
+        let (fp_a, stats_a) = inputs_fingerprint_with_stats(&dir, "", manifest_text);
+        let first_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let t1 = std::time::Instant::now();
+        let (fp_b, stats_b) = inputs_fingerprint_with_stats(&dir, "", manifest_text);
+        let second_ms = t1.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(fp_a, fp_b);
+        assert_eq!(stats_a, stats_b);
+        assert_ne!(fp_a, 0);
+        eprintln!(
+            "100k-file probe (100 dirs): first_walk={first_ms:.2}ms second_walk={second_ms:.2}ms stats={stats_a}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

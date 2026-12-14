@@ -6,7 +6,7 @@
   "type": "object",
   "required": ["format_version", "id", "importer"],
   "properties": {
-    "format_version": { "enum": [1, 2, 3], "description": "3 is current; a v1 or v2 file migrates on load and in regia upgrade-project (ADR-7819, ADR-10569)" },
+    "format_version": { "enum": [1, 2, 3, 4], "description": "4 is current; v1, v2 and v3 files migrate on load and in regia upgrade-project (ADR-7819, ADR-10569, ADR-13933, ADR-13956)" },
     "id": { "type": "string", "description": "AssetId (UUID string)" },
     "importer": { "type": "string" },
     "settings": { "type": "string", "description": "Importer settings, a RON object. Since v2 the clip importers (gltf, fbx, usd, bvh) read lossless_clips: true|false (default false): cook every clip of the source lossless instead of compressed (ADR-7819)." },

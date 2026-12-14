@@ -359,3 +359,21 @@ The `net_game` client's line now starts with `STEAM OVERLAY: OPEN (opened N, clo
 Tests: `cargo test -p regia_steam --test plugin the_overlay` (hold through re-grabs and focus churn, opt-out, trace
 contents), `cargo test -p regia_platform --features window --lib a_cursor_hold` (no grab call while held),
 `cargo test -p net_game --features steam --test steam_overlay` (headline row, Shift+Tab never shows the scoreboard).
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+Host methods outside the runtime schema (the `agent-examples` check does not read this block):
+
+```text
+steam.deck
+steam.deck_perf
+steam.glyphs {"family": "xbox"}
+steam.input
+steam.input_manifest
+steam.layout {"family": "xbox"}
+steam.set_deck_preset {"preset": "battery"}
+steam.status
+```

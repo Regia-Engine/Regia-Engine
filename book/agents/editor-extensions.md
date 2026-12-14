@@ -1,6 +1,7 @@
 # Editor extensions: panels, commands, settings, viewport tools and hooks (`editor.extension_*`)
 
-ADR-9850, ADR-7791. Code: `regia_editor::extension::{actions, context, settings, viewport_tools, hooks}`. Spec: `docs/specs/57-plugin-extension-api.md` § 3.3
+ADR-9850, ADR-7791, ADR-13147. Code: `regia_editor::extension::{actions, context, settings, viewport_tools, hooks, loc_sources,
+new_dialog, presets}`. Spec: `docs/specs/57-plugin-extension-api.md` § 3.3
 item 3, § 5.1. Enabling, granting and reloading extensions is on the [Extensions](plugins.md) page.
 
 An editor extension (a `[[code]]` entry with `audience = ["editor"]`) registers its editor UI through
@@ -17,6 +18,8 @@ An editor extension (a `[[code]]` entry with `audience = ["editor"]`) registers 
 | `register_setting(SettingDesc { key, title, description, scope, default, min, max, choices })` | a typed setting under the extension's name in **Preferences** (user scope) or **Project Settings** (project scope) | `editor_setting` |
 | `register_build_hook(BuildHookDesc { id, title, stage, run })` | a before-cook, after-package or before-launch hook | `build_hook` |
 | `register_workspace(WorkspaceDesc { id, title, layout, mode })` | a task workspace in the switcher with an extension mark (ADR-8197) | `editor_workspace` |
+| `register_loc_gather_source(LocGatherSourceDesc { id, title, suffixes, scan })` | a localization gather source for the extension's own file format: gather passes each project file whose name ends in one of `suffixes` to `scan`, and its keys reach each locale's `gathered.ftl` (ADR-13147) | `loc_gather_source` |
+| `register_asset_validator(Box<dyn Validator>)` | an asset check with a project switch; findings appear in Problems (ADR-13370) | `asset_validator` |
 
 Every id is `<extension id>.<name>`. All of them need the `editor_panel` capability: request it in
 `regia-plugin.toml` and grant it in the project's `Regia.toml` (`[extensions.grants] my_ext = ["editor_panel"]`). The
@@ -81,6 +84,19 @@ Read it with `regia_editor::extension::settings::get(world, key)`. A user value 
 `extension.<key>`; a project value is written to `Regia.toml` as `[extensions.settings.<ext>] <name> = value`, the table
 `ExtensionContext::settings::<T>()` reads at build time.
 
+## Asset validators (ADR-13370)
+
+`ToolExtensionContext::register_asset_validator(Box<dyn Validator>)` adds a validator (the trait and its types are
+re-exported from `regia_editor::extension::validators`). Its `name()` is `<extension id>.<name>`, `name` being lowercase
+ASCII letters, digits and `_`. The editor runs it with the built-in validators on every run: after a save, on demand
+(the Content Browser's Validate, the Problems panel's Re-run, `editor.problems_panel { run }`, `editor.asset_validate`)
+and before a commit. Its findings fill the Problems panel under its name, and a finding without a code takes that name.
+
+Each validator gets a project switch: the setting `<extension id>.validate_<name>` (a checkbox, on by default) in
+**Project Settings** under the extension's name, stored in `Regia.toml` as `[extensions.settings.<ext>]
+validate_<name> = false`. A validator switched off is left out of every run. A disabled or reloading extension's
+validator is out too. Switching is a project setting, not an undo step.
+
 ## Viewport tools and overlays (ADR-7791)
 
 A tool's `handles(&World)` returns the handles to show (`regia_editor::handles::Handle`: points, arrows, dials), drawn and
@@ -94,6 +110,42 @@ arrow keys move it on the ground plane (Left/Right -X/+X, Up/Down -Z/+Z) and Pag
 (Shift 1 m, Alt 0.01 m). Each press is one `Begin`/`Drag`/`End` and so one undo step; an arrow handle moves along its axis
 only, a plane handle within its plane, and a dial has no nudge. An overlay's `draw` is a panel callback drawn in a frame
 in its `corner` of each viewport pane (not in the game view).
+
+## Localization gather sources (ADR-13147)
+
+An extension whose assets keep player-facing text in a format of its own (a quest script, a dialogue table) registers a
+`LocGatherSourceDesc`: its `suffixes` (each starts with `.`, 2 to 32 ASCII letters, digits, `.`, `_` and `-`; not `.ron`,
+`.rs` or `.ftl` alone, though a longer ending such as `.dlg.ron` is allowed) and `scan`, a function from a file's text to
+each localization key in it with its 1-based line. The Localization panel's **Gather** (and `editor.loc_gather`) and
+**Find usages** (and `editor.loc_usages`) pass every matching project file to the scanner, so its keys land in each
+locale's `gathered.ftl` beside the built-in `.ron`, `.rs`, conversation and dialogue keys. A file that matches a source
+is read by that source in place of the built-in `.ron` scan; when two suffixes match, the longest wins. The scanner runs
+on the thread that gathers, never per frame. A disabled or reloaded extension's source stops applying at once.
+
+## New extension form (ADR-13147)
+
+The Extensions panel's **New extension…** button opens a form with **Id**, **Display name**, **Kind** (code or content)
+and **Folder**. Each field is checked as it is typed and its problem is shown under it; **Create** stays disabled until
+there is none. Create writes the files `regia plugin new` writes (the same scaffold code): `<folder>/<id>/regia_extension.toml`
+plus `Cargo.toml` and `src/lib.rs` for code, or an empty `content/` for content. The new extension is discovered at
+once and selected in the panel, listed as `available`; **Enable** (or `plugin.enable`) loads it. A content extension
+is active straight away; a code extension still needs its library built (`regia plugin build`).
+
+The id is 2 to 32 of `a`-`z`, `0`-`9` and `_`, starting with a letter, not reserved (`regia`, `editor`, `agent` and the
+other method namespaces) and not taken by a project extension. The folder is a project-relative folder extensions are
+found in (`extensions`, or an `[extensions] extension_paths` entry) or a folder inside one; the default is
+`extensions`.
+
+## Setting presets (ADR-13147)
+
+Under each extension's settings in **Preferences** (user scope) and **Project Settings** (project scope) a **Presets**
+row saves the current values under a name (1 to 40 letters, digits, spaces, `_` and `-`; a preset of the same name is
+replaced) and applies or deletes a saved one. A preset keeps every setting the extension declares in that scope, so a
+viewport tool's brush size and falloff can be switched as one. User presets are offered in every project; project
+presets only in the project they were saved in. Both are kept in `editor_prefs.ron` (as `extension_preset.*` keys),
+so they survive a restart; project presets are kept per user, not in the project. Applying sets each value as
+`editor.extension_settings` does; a setting the extension no longer declares, or a value it now refuses, is skipped
+and reported. Presets are settings, not document edits: they are not on the undo stack.
 
 ## Build and launch hooks (ADR-7791)
 
@@ -116,13 +168,20 @@ only the project copy, and `plugin.info` of that id lists the info diagnostic `e
 The editor finds the engine directory in `REGIA_ENGINE_DIR`, else uses the checkout around its executable (a
 `target/<profile>/` build inside a checkout; debug builds also fall back to the checkout they were compiled in, ADR-10544).
 
-A game's development run (the agent host's `plugin.*` methods) reads the project's extensions only and finds
-no engine extensions (KI-ED-116, ADR-10216): engine extensions are editor tools (panels, actions, asset tools), a shipped
-game links its extensions, and a development run that loaded a different set than the shipped game would hide a missing
-link until the package. An extension a game needs belongs in the project's `extensions/` or in the game's link list.
+A game's development run (`ExtensionPlugin::for_game` and the agent host's `plugin.*` methods) discovers the
+engine's extensions as the editor does (KI-ED-116, ADR-13370). It finds the engine in `REGIA_ENGINE_DIR`, else through
+the project's Cargo manifests (`Cargo.toml`, `game/Cargo.toml`, `launcher/Cargo.toml`): the engine whose
+`crates/regia` the `regia` path dependency names. `plugin.list` lists them with their state and `plugin.info` their
+path under `<engine>/extensions/`; a content-only engine extension the project enables mounts its content. A packaged
+game has no engine directory and finds none: an extension a shipped game needs belongs in the project's `extensions/`
+or in the game's link list. Engine code extensions must be in that linked set in a development run too; an
+enabled manifest without linked code reports `manifest_not_linked`. `regia plugin sync` currently links project
+extensions only.
 
-The engine ships one example, `extensions/hello_panel` (a panel, an action with a toolbar button, and a line-count tool
-for `.ron` files). It is not enabled by default:
+The engine ships one example, `extensions/hello_panel` (a panel, a graph editor panel built on the shared graph canvas
+kit, an action with a toolbar button, a line-count tool for `.ron` files, and the validator
+`hello_panel.file_name_spaces`, a warning for a file name with a space; see
+[Animation canvas layout](anim-canvas-layout.md#extension-graph-editors)). It is not enabled by default:
 
 ```toml
 [extensions]
@@ -136,7 +195,8 @@ hello_panel = ["editor_panel"]
 Read-only, no params. What active extensions add to the editor:
 
 ```json
-{ "panels": [{ "id": "hello_panel.greeting", "title": "Hello", "dock": "bottom", "owner": "hello_panel" }],
+{ "panels": [{ "id": "hello_panel.greeting", "title": "Hello", "dock": "bottom", "owner": "hello_panel" },
+              { "id": "hello_panel.graph", "title": "Hello graph", "dock": "center", "owner": "hello_panel" }],
   "actions": [{ "id": "hello_panel.say_hello", "title": "Say hello", "menu": "Hello", "toolbar": true, "owner": "hello_panel" }],
   "asset_tools": [{ "id": "hello_panel.line_count", "title": "Count lines", "suffixes": [".ron"], "owner": "hello_panel" }] }
 ```
@@ -165,6 +225,32 @@ Mutating (`edit_scene`). No params lists `{ settings: [{ key, title, description
 is_default, min, max, choices, owner, extension }] }` (`type`: `bool`, `int`, `float`, `text`; `extension` is the display
 name). `{ key }` answers that row; `{ key, value }` sets it (a whole number is taken for a number setting); `{ key,
 reset: true }` returns it to its default.
+
+## `editor.extension_loc_sources`
+
+Read-only. Answers `{ sources: [{ id, title, suffixes, owner, extension }] }`: the gather sources of active extensions
+(`extension` is the display name). Run `editor.loc_gather` after it to gather their keys.
+
+## `editor.extension_new`
+
+Mutating (`edit_scene`). `{ id, name?, kind?, folder?, check? }`: `kind` is `code` (default) or `content`, `folder` defaults
+to `extensions`. Creates the extension as the New extension form does and answers `{ id, name, kind, path, state }` (`path`
+is the new directory, `state` is `available`). With `check: true` nothing is written and the answer is
+`{ ok, problems: [{ code, field, message }] }` (`field`: `id`, `name`, `folder` or `null`).
+
+## `editor.extension_presets`
+
+Mutating (`edit_scene`). `{ extension?, scope?, save? | apply? | delete? }`; `scope` is `user` (default) or `project`;
+at most one of `save`, `apply` and `delete`, each a preset name and each needing `extension`. Answers
+`{ presets: [{ extension, scope, name, values }] }` (the presets of the scope, of `extension` when given) plus `saved`,
+`applied: [key]` with `skipped: [{ key, reason }]`, or `deleted`.
+
+## `editor.extension_validators`
+
+Mutating (`edit_scene`). No params lists `{ validators: [{ id, description, owner, extension, switch, enabled }] }`
+(`switch` is the project setting key, `extension` the display name). `{ id }` answers that row; `{ id, enabled: false }`
+switches the validator off for the project (as its Project Settings checkbox does) and answers the row. `enabled`
+without `id` is `invalid_params`. Read the findings with `editor.problems_panel { run: true }`.
 
 ## `editor.extension_tools`
 
@@ -203,6 +289,12 @@ panel shows without a window; take a screenshot of the docked tab for the look.
 5. `editor.extension_tools { activate }`, then `{ drag }`, then `editor.undo` to check a tool's edit is one step.
 6. `editor.extension_settings {}` for the settings; `{ key, value }` to change one, then read what the extension does
    with it.
+7. `editor.extension_presets { extension, save: "Fine" }`, change a setting, then `{ extension, apply: "Fine" }` and
+   `editor.extension_settings {}` to see it restored.
+8. `editor.extension_new { id, check: true }` before `editor.extension_new { id }`, then `plugin.enable { id }`.
+9. `editor.extension_loc_sources {}`, then `editor.loc_gather {}`: the source's keys are in `gathered.ftl`.
+10. `editor.extension_validators {}`, then `editor.problems_panel { run: true }` for their findings; `{ id, enabled:
+   false }` and run again to check the switch.
 
 ## Error codes
 
@@ -214,7 +306,7 @@ panel shows without a window; take a screenshot of the docked tab for the look.
 | `asset_tool_wrong_type` | the file's name ends in none of the tool's suffixes |
 | `asset_tool_failed` | the tool returned an error or panicked |
 | `bad_path` | `path` is absolute, contains `..`, or is not a file of the project |
-| `no_project` | the editor has no project open |
+| `no_project` | the editor has no project open (also `editor.extension_new` and project-scope presets) |
 | `extension_panel_not_found` | no active extension registered that panel id |
 | `extension_action_disabled` | the action's predicates do not hold for the selection it would run on |
 | `extension_shortcut_bad_chord` | `keys` is not a chord (`Ctrl+Alt+G`) |
@@ -227,6 +319,17 @@ panel shows without a window; take a screenshot of the docked tab for the look.
 | `extension_tool_inactive` | `drag` with no active extension tool |
 | `extension_tool_handle_unknown` | `drag.handle` is past the active tool's handles |
 | `extension_overlay_not_found` | no active extension registered that overlay |
+| `extension_new_bad_id` | the id is not 2 to 32 of `a`-`z`, `0`-`9` and `_` starting with a letter |
+| `extension_new_reserved_id` | the id is a reserved name or method namespace |
+| `extension_new_taken_id` | a project extension already has the id |
+| `extension_new_bad_name` | the display name is longer than 64 characters or has a control character |
+| `extension_new_bad_folder` | the folder is absolute, contains `..`, or is not a folder extensions are found in (or inside one) |
+| `extension_new_exists` | `<folder>/<id>` already exists |
+| `extension_new_write_failed` | a file could not be written |
+| `extension_preset_bad_name` | the preset name is empty, longer than 40 characters, or has a character other than letters, digits, spaces, `_` and `-` |
+| `extension_preset_not_found` | the extension has no preset of that name in that scope |
+| `extension_preset_no_settings` | the extension declares no setting in that scope |
+| `extension_validator_not_found` | no live extension validator has that id |
 | `F0002` | a required string parameter is missing |
 
 
@@ -250,3 +353,117 @@ on [Editor layouts](editor-layouts.md).
 Workspace registration rejects an empty title or invalid/newer layout with `manifest_invalid`;
 missing `editor_panel` grants use `capability_not_granted`, and foreign or taken registration
 ids use `registration_conflict`. No layout file is written during registration.
+
+## Editor events and startup entries (ADR-13288)
+
+Extensions and agents can follow what happens in the editor. Each event has a sequence number
+that only grows, and its data uses project-relative paths with `/` separators. The kinds are:
+
+| Kind | Data | When |
+|---|---|---|
+| `level_opened` | `{ path }` (`null` for an untitled level) | a level becomes the open level |
+| `level_saved` | `{ path }` | a level file is written (Save, Save As, Save All) |
+| `level_closed` | `{ path }` | the open level is replaced or closed |
+| `asset_imported` | `{ path }` per created file | an import (synchronous, background job, drop, import dialog) created it |
+| `asset_saved` | `{ path }` | a document editor saved it through its save hook |
+| `asset_moved` | `{ from, to }` | a Content Browser or agent move or rename, and its undo and redo |
+| `asset_deleted` | `{ path }` | a Content Browser, bulk or agent delete |
+| `selection_changed` | `{ entities }` (entity bits) | the level selection changed |
+| `play_started` | `{ kind }` (`play` or `simulate`) | a play session started |
+| `play_stopped` | `{}` | the play session ended |
+
+From Rust, `regia_editor::extension::ToolExtensionContext::register_event_handler` takes an
+`extension::events::EventHandlerDesc` (an owned id, the kinds it takes, where empty means all,
+and a callback). Handlers run on the main thread at the end of a frame, in event order and then
+in id order. A handler that returns an error or panics is recorded with its sequence number,
+and the other handlers still run. Dispatch handles at most 4096 records per frame and retains
+the remaining records for later frames. Pending handler memory grows with undelivered events.
+`register_startup` takes an `extension::events::StartupDesc`.
+Startup entries run once after a project opens (once per project root), in id order, and their
+status line or error is kept. Both need the `editor_panel` grant and the extension's id prefix.
+Like other registrations, they go away when the extension is disabled.
+
+- `editor.events_subscribe { kinds? }` opens a subscription and answers
+  `{ subscription, kinds }`. It receives only events that happen after it opens.
+- `editor.events_poll { subscription, max? }` answers `{ subscription, events: [{ seq, kind,
+  data }], dropped }`. Each event comes once. A subscription holds the latest 1024 events, and
+  `dropped` counts the older ones it lost.
+  `max` is a non-negative integer when given. At most 32 subscriptions stay open: opening another
+  closes the one polled longest ago, which then answers `events_subscription_not_found`.
+- `editor.events_unsubscribe { subscription }` answers `{ subscription, removed: true }`. An unknown
+  subscription answers `events_subscription_not_found`.
+- `editor.events_info` answers `{ kinds, last_seq, subscriptions, handlers, startup, failures }`.
+  `startup` lists each entry with `ran`, `ok` and `message`.
+
+## Tool UI kit (ADR-13288)
+
+`regia_editor::extension::ui_kit` gives extension tools these pieces of editor UI:
+
+- **Progress rows.** `start_progress(world, "<ext>.<name>", label)` publishes a row in background
+  tasks (the status bar's jobs list) with a Cancel button. The returned `ProgressTask` is `Send`.
+  A worker thread calls `set_progress`, `set_label`, `is_cancelled` and `finish` on it.
+  `editor.cancel_task { id }` cancels the row, the same as clicking its button.
+- **Message and confirm boxes.** `confirm(world, ConfirmRequest, on_answer)` opens a box built
+  with `ConfirmRequest::message` (OK) or `ConfirmRequest::yes_no`, or with your own
+  `DialogButton`s and a default. Enter picks the default and Escape picks the last button. In a
+  headless editor, the box takes its default answer on the next frame. `on_answer` receives the
+  key of the button that answered.
+- **Parameter forms.** `form(world, id, title, initial, on_submit)` draws an editable form for
+  any `T: Reflect + Serialize + DeserializeOwned` with the inspector's widgets. `on_submit`
+  receives `Some(value)` on OK and `None` on Cancel. A form never answers itself, headless or
+  not.
+- **Asset picker.** `asset_picker(ui, name, filter, &mut value, &assets)` is the shared asset
+  field: a search box, a list filtered by suffix, and Content Browser drops.
+
+The agent methods:
+
+- `editor.dialogs` lists the open boxes and forms. Each answers `{ id, kind, title }`. A box adds
+  `message`, `buttons` and `default`; a form adds `values`.
+- `editor.dialog_answer { id, answer | values | cancel }` answers a box with a button key, or
+  submits a form. `values` is merged over the current fields, and `cancel: true` cancels the
+  form. The answer runs on the next frame.
+- `editor.asset_picker { filter, search? }` answers `{ filter, search, choices }` from the asset
+  catalog, the same as the picker's list.
+
+Error codes:
+
+| Code | Meaning |
+|---|---|
+| `events_bad_kind` | `kinds` names a kind outside the list above |
+| `events_subscription_not_found` | the subscription is closed or never existed |
+| `dialog_not_found` | no open box or form has that id (or it is already answered) |
+| `dialog_bad_answer` | the answer is not a button key, or `values` do not fit the form's type |
+| `ui_kit_bad_id` | (Rust) an id is not `<extension>.<name>` |
+| `ui_kit_busy` | (Rust) a task or dialog with that id is already open |
+| `ui_kit_bad_buttons` | (Rust) a box has no buttons, a repeated key, or a default that is not a button |
+
+Stability: the event kinds, their data keys, the method names and these codes are stable. New
+kinds and keys may be added, so ignore ones you do not know. The `RegistrationKind` variants
+`EditorEventHandler` and `EditorStartup` are new. Code that matches on `RegistrationKind`
+exhaustively needs an arm for them.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+editor.extension_action {"id": "<id>"}
+editor.extension_asset_tool {"id": "<id>", "path": "<path>"}
+editor.extension_panel {"id": "<id>"}
+editor.extension_settings
+editor.extension_shortcut {"id": "<id>"}
+editor.extension_tools
+editor.extension_ui
+editor.asset_picker {"filter": "<filter>"}
+editor.dialog_answer {"id": "<id>"}
+editor.dialogs
+editor.events_info
+editor.events_poll {"subscription": 1}
+editor.events_subscribe
+editor.events_unsubscribe {"subscription": 1}
+editor.extension_loc_sources
+editor.extension_new {"id": "<id>"}
+editor.extension_presets
+editor.extension_validators
+```

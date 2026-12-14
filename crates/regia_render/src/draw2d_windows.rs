@@ -9,9 +9,9 @@
 //!
 //! [`Draw2dWindowItem::Triangle`] records that a triangle was submitted. It is not a shader kind:
 //! `draw2d.wgsl` is unchanged, and filled-triangle and radial-gradient instance kinds stay where
-//! they are. The window loop still calls `OverlayDraw::draw` once per window until it passes a
-//! window into `OverlayDraw::draw_for_window` (`surface.rs`, `record_overlay_on` in
-//! `render_windows`). This module does not edit that call.
+//! they are. The window loop (`surface.rs`, `surface/frame_gen_present.rs`, and `HiddenCapture`)
+//! passes each window's [`Draw2dWindowId`] and primary flag into
+//! `OverlayDraw::draw_for_window_with_target` (ADR-13679).
 
 use regia_app::prelude::Entity;
 

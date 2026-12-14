@@ -181,9 +181,21 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                             false,
                             "A node of the open document instead of kind and name.",
                         ),
+                        p(
+                            "open",
+                            "number",
+                            false,
+                            "Open this row (its place in usages) as a click on it: the file's tab (opened when needed), its node selected and the canvas panned to it.",
+                        ),
+                        p(
+                            "open_node",
+                            "string",
+                            false,
+                            "With open: the row's node to pan to (default: its first node).",
+                        ),
                     ]
                 },
-                "{ kind, name, usages: [{ path, doc, nodes, how }] }",
+                "{ kind, name, usages: [{ path, doc, nodes, how }], opened?: { path, node } }",
                 false,
             ),
             matgraph_find_usages as Handler,
@@ -492,14 +504,65 @@ fn matgraph_find_usages(world: &mut World, params: &Value) -> Result<Value, RpcE
             }
         }
     };
+    let open = match params.get("open") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(
+            v.as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .ok_or_else(|| bad("`open` must be a row index".into()))?,
+        ),
+    };
+    let open_node = match params.get("open_node") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.clone()),
+        Some(_) => return Err(bad("`open_node` must be a node name".into())),
+    };
     let found = super::usages::find_usages(&root, Some(&root), &query);
-    let out = json!({
+    let mut out = json!({
         "kind": query.kind.name(),
         "name": &query.name,
         "usages": found.iter().map(super::usages::Usage::to_json).collect::<Vec<_>>(),
     });
+    let hit = match open {
+        Some(index) => {
+            let usage = found.get(index).ok_or_else(|| {
+                code_error(
+                    "usage_missing",
+                    format!("there is no usage {index} ({} listed)", found.len()),
+                    "take the row's place in usages of this answer",
+                )
+            })?;
+            if let Some(node) = &open_node
+                && !usage.nodes.contains(node)
+            {
+                return Err(code_error(
+                    "unknown_node",
+                    format!(
+                        "`{node}` is not one of the row's nodes ({})",
+                        usage.nodes.join(", ")
+                    ),
+                    "pass one of the row's nodes, or omit open_node",
+                ));
+            }
+            Some(super::usages::UsageOpen {
+                path: usage.path.clone(),
+                node: open_node.or_else(|| usage.nodes.first().cloned()),
+            })
+        }
+        None => None,
+    };
     if let Some(mut editor) = world.get_resource_mut::<MatGraphEditor>() {
         editor.ui.parity.usages = Some((query, Ok(found)));
+    }
+    if let Some(hit) = hit {
+        let node = super::usages::open_usage(world, &hit.path, hit.node.as_deref()).map_err(|e| {
+            code_error(
+                "open_failed",
+                e,
+                "the file must parse; save edits before reopening it",
+            )
+        })?;
+        out["opened"] = json!({ "path": hit.path.display().to_string(), "node": node });
     }
     Ok(out)
 }

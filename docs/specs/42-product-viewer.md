@@ -483,16 +483,30 @@ the text above is the original plan.
 | § 4.6 | `regia_viewer::still::capture_still(renderer, width, height) -> Result<Still, ViewerError>`. |
 | § 5.1 | Refusals use the `configurator_*` codes: `configurator_contract` for the four `*_invalid` cases, `configurator_house_not_allowed` for `house_forbidden` (ADR-2534, `book/agents/configurator.md`). |
 | § 5.4 | `camera.rig_preset` is one of `front`, `pan`, `tilt`, `spin` (the `interfaces.md` contract wins at the boundary). |
-| § 6.2 | `spin: free` is allowed with `back: generic` (ADR-2540). |
+| § 4.1 | `ViewerRenderer::create_material` returns `Result<MaterialHandle, ViewerError>` and enforces `MAX_UNIFORM_BUFFER_BYTES` (16 KiB) with `ViewerError::MaterialBufferFull` (ADR-11567). |
+| § 5.3, § 8.4 | Sparse morph targets (`mesh.rvm` v2 + GLB import/export + CPU blending at pick time in `ViewerScene`), `bone_scale` per-axis/uniform part scaling, and kit parameter range clamping with `Look::clamped_params` (ADR-11567). |
+| § 6.2 | `spin: free` is allowed with `back: generic` (ADR-2540); pan is allowed only past zoom 1.0 (clamped to `[0, 0]` at zoom ≤ 1.0) and `spin: rock` springs back to 0 when the drag ends (ADR-11567). |
 | § 6.3 | A drag across the shorter side turns 120° (`DEG_PER_VIEWPORT`); the view snaps within 1e-3°, 1e-4 mm and 1e-4 in ln zoom. |
 | § 7 | `warm_set_miss` is a `stats().problems` entry of the web player (ADR-5637). |
-| § 8.2 | The manifest schema is `regia.viewer_package/1`; a new version is cooked again, no migrator (ADR-2540). |
+| § 8.2 | The manifest schema is `regia.viewer_package/1`, `format_version: 2` (v1 reads directly and migrates via `regia upgrade-project`, ADR-2540, ADR-11567). |
 | § 8.3 | The environment is `env.renv` (ADR-2539). |
-| § 8.5 | The 3 MB cap is reported; `regia viewer pack --strict-budget` fails above it (ADR-2540). |
-| § 11 | Methods: `viewer.capabilities`, `viewer.render_still`, `viewer.env_info` (ADR-2539), `viewer.view_simulate`, `viewer.pack_verify` (ADR-2540), the apps' `viewer_app.*` (ADR-2533, `book/agents/product-viewer.md`). |
+| § 8.5 | The 3 MB total, 2 MB mesh (`mesh.rvm`), 0.6 MB compressed JSON and 1.5 MB studio (`.renv`) caps are reported and enforced (`--strict-budget` fails above any cap); the cook writes `.br` Brotli siblings (RFC 7932) and readers transparently fall back to `.br` when raw files are absent (ADR-2540, ADR-11567). |
+| § 11 | Methods: `viewer.capabilities`, `viewer.render_still` (stand-in or cooked `package` with `picks`, `pan_mm`, `zoom`), `viewer.env_info` (ADR-2539, ADR-11567), `viewer.view_simulate`, `viewer.pack_verify` (ADR-2540), the apps' `viewer_app.*` (ADR-2533, `book/agents/product-viewer.md`). |
 
-Not built yet (v0.5.x): morph targets and `bone_scale` (§ 5.3, § 8.4); pan only past zoom 1 and the `rock`
-spring-back (§ 6.2); the mesh, JSON and studio sub-caps and the `.br` siblings (§ 8.5); a 16 KB cap on the material
-uniform buffer (§ 4.1). Built since: `incomplete` in `build().resolution.reasons` (§ 3.2) and an unknown drive group
-refused with `recipe_drive_unknown` (§ 5.1).
+All § 13 deferred items from v0.5.x have been built (ADR-11567): morph targets and `bone_scale` (§ 5.3, § 8.4), pan only past zoom 1.0 and `rock` spring-back (§ 6.2), mesh/JSON/studio sub-caps and `.br` Brotli siblings (§ 8.5), and the 16 KB cap on the material uniform buffer (§ 4.1), alongside `incomplete` in `build().resolution.reasons` (§ 3.2) and `recipe_drive_unknown` (§ 5.1).
 
+
+### Viewer startup and offline application (ADR-11224, v0.9)
+
+The viewer adds a default-on startup overlay with localized plain-text messages, touch/keyboard
+retry, and a creation-failure canvas event. Explicit-backend and package codes stay stable; automatic no-backend creation uses
+`no_webgpu_or_webgl2`. Presentation categories identify no graphics, device lost, OOM, offline/fetch failure and damaged files. New
+`out_of_memory` covers fallible download reservations, GPU allocation errors, and generated-shell
+wasm initialization RangeErrors; it does not promise global Rust allocation-abort recovery.
+`viewer pack --pwa [--web-player DIR] [--studio DIR]` adds an installable shell and scoped
+content-hash service-worker cache without changing the product/studio formats. Full deployment,
+localization, error and acceptance contracts: `book/agents/web-player.md`.
+`regia_viewer_pack::STARTUP_CATEGORIES` maps each player error code to its overlay category, for both the player
+overlay and the generated shell; a too-new package shows `package_version_unsupported`, and a first frame that fails in
+the generated shell shows `render_failed`. `--pwa` stages every file before renaming the set into place, `sw.js` last,
+and restores the previous files if any step fails (ADR-12321).

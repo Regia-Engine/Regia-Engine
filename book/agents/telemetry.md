@@ -157,7 +157,7 @@ GPU data. Otherwise they name the condition:
 
 | Reason | Meaning |
 |---|---|
-| `timestamp_query_unsupported` | The adapter does not expose `TIMESTAMP_QUERY`; compare render scales instead. |
+| `timestamp_query_unsupported` | The adapter does not expose `TIMESTAMP_QUERY`, or exposes it but the frame timer cannot run on it (Metal on Apple GPUs, where the stamps read 0, ADR-10943); compare render scales instead. |
 | `timestamp_query_not_enabled` | The adapter supports queries, but the custom device did not request them. |
 | `timing_disabled` | Telemetry automatic activation is off and no other consumer enabled timing. |
 | `no_render_device` | No render device resource exists yet. |

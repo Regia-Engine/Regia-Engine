@@ -64,7 +64,28 @@ fn menu_list_lists_every_item_with_a_registered_agent_path() {
     assert_eq!(
         names,
         [
-            "File", "Create", "Edit", "View", "Tools", "Sequence", "Play", "Help", "Window"
+            "File", "Create", "Edit", "View", "Tools", "Prefab", "Sequence", "Play", "Help", "Window"
+        ]
+    );
+    let prefab = menus.iter().find(|m| m["name"] == "Prefab").expect("Prefab menu");
+    let prefab_commands: Vec<_> = prefab["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .map(|item| {
+            assert_eq!(item["method"], "editor.command");
+            item["params"]["run"].as_str().expect("palette command")
+        })
+        .collect();
+    assert_eq!(
+        prefab_commands,
+        [
+            "prefab.create",
+            "prefab.open",
+            "prefab.apply_all",
+            "prefab.revert_all",
+            "prefab.break_link",
+            "prefab.create_variant",
         ]
     );
     let window = menus.iter().find(|m| m["name"] == "Window").expect("Window menu");
@@ -85,6 +106,7 @@ fn menu_list_lists_every_item_with_a_registered_agent_path() {
             "editor.panel_new_instance",
             "editor.panel_new_instance",
             "editor.package_size_report",
+            "editor.scene_stats",
             "editor.platform_check",
             "editor.launch_profiles",
             "editor.utility_panels",
@@ -299,17 +321,15 @@ mod fake_cli {
     /// so the tests see that the editor keeps a dry run's writes out of the output folder),
     /// writes `Game/data.bin`, prints `READY`, then runs `tail`.
     pub fn fake_regia(dir: &Path, tail: &str) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt as _;
         let script = dir.join("fake-regia.sh");
         let args = dir.join("args.txt");
         let text = format!(
             "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nout=''\nprev=''\nfor a in \"$@\"; do\n  if [ \"$prev\" = '--out' ]; then out=\"$a\"; fi\n  prev=\"$a\"\ndone\nif [ -n \"$out\" ]; then\n  rm -rf \"$out/Game\"\n  mkdir -p \"$out/Game\"\n  echo partial > \"$out/Game/data.bin\"\nfi\necho 'packaging 1/2' >&2\necho READY >&2\n{tail}\n",
             args.display()
         );
-        std::fs::write(&script, text).expect("script");
-        let mut perms = std::fs::metadata(&script).expect("meta").permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&script, perms).expect("chmod");
+        // Written through a short-lived child shell so this multi-threaded test process never
+        // holds an open write handle on the script when another test forks (ETXTBSY, ADR-5959).
+        regia_test_utils::process::write_executable_script(&script, &text).expect("script");
         script
     }
 
@@ -379,6 +399,39 @@ mod fake_cli {
                 .any(|row| row.id == "package")
         );
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// Writing the fake CLI through an in-process file handle races concurrent `fork()` calls from
+    /// sibling tests and fails with `ETXTBSY` ("Text file busy") on Linux (ADR-5959).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn fake_regia_runs_while_other_threads_spawn() {
+        let dir = regia_test_utils::unique_temp_dir("menus-fake-regia-etxtbsy");
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let spawners: Vec<_> = (0..4)
+            .map(|_| {
+                let stop = std::sync::Arc::clone(&stop);
+                std::thread::spawn(move || {
+                    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        let _ = std::process::Command::new("/bin/true").status();
+                    }
+                })
+            })
+            .collect();
+        for i in 0..40 {
+            let sub = dir.join(format!("run-{i}"));
+            std::fs::create_dir_all(&sub).expect("sub");
+            let script = fake_regia(&sub, "exit 0");
+            let output = std::process::Command::new(&script)
+                .output()
+                .unwrap_or_else(|err| panic!("iteration {i} failed to spawn fake_regia: {err}"));
+            assert!(output.status.success(), "iteration {i}: {output:?}");
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        for handle in spawners {
+            handle.join().expect("spawner");
+        }
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

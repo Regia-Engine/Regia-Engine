@@ -84,6 +84,9 @@ postcard = { workspace = true }
 lz4_flex = { workspace = true }
 uuid = { workspace = true }
 thiserror = { workspace = true }
+# Project content keys (`content_key`, ADR-13430): wiping key text, and the OS random source for a new key.
+zeroize = { workspace = true }
+getrandom = { workspace = true }
 anyhow = { workspace = true }
 tracing = { workspace = true }
 ktx2 = { workspace = true }
@@ -153,6 +156,10 @@ required-features = ["svg_import"]
 
 [[test]]
 name = "audio_transcode"
+required-features = ["audio_transcode"]
+
+[[test]]
+name = "web_audio_cook"
 required-features = ["audio_transcode"]
 
 [[test]]

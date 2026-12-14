@@ -983,10 +983,13 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), ContentError
         NEXT.fetch_add(1, Ordering::Relaxed)
     ));
     let written = (|| {
-        let mut file = std::fs::File::create(&tmp)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        drop(file);
+        // The file closes at the end of its block, before the rename (a block, not `drop`: on wasm32
+        // `File` has no `Drop` impl and clippy's `drop_non_drop` rejects the call).
+        {
+            let mut file = std::fs::File::create(&tmp)?;
+            file.write_all(bytes)?;
+            file.sync_all()?;
+        }
         std::fs::rename(&tmp, path)?;
         // Make the rename durable too: power lost right after a content update
         // could otherwise bring back the old manifest next to replaced chunk files.

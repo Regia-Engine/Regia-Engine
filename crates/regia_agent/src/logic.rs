@@ -130,6 +130,7 @@ fn with_graph<R>(
     Ok(result)
 }
 
+/// A blackboard value as JSON: bool, integer, number, string, `[x, y, z]` or `{ "entity": bits }`.
 fn value_json(value: &BbValue) -> Value {
     match value {
         BbValue::Bool(v) => json!(v),
@@ -210,7 +211,6 @@ pub fn control(world: &mut World, params: &Value) -> Result<Value, RpcError> {
 }
 
 /// A list-of-names parameter: absent is `None`; anything but an array of strings is `bad_value`.
-#[cfg(debug_assertions)]
 fn name_list(params: &Value, field: &str) -> Result<Option<Vec<String>>, RpcError> {
     match params.get(field) {
         None | Some(Value::Null) => Ok(None),
@@ -235,10 +235,10 @@ fn name_list(params: &Value, field: &str) -> Result<Option<Vec<String>>, RpcErro
     }
 }
 
-/// `logic.debug` (development builds, spec 102 § 9): sets the rules that pause the graph when they
-/// fire, the inbox events that pause it when they arrive and the rules that never match, through the
-/// entity's `LogicGraphDebug`. Omitted lists keep their current value; an empty list clears one.
-#[cfg(debug_assertions)]
+/// `logic.debug` (spec 102 § 9; every build profile, ADR-13195): sets the rules that pause the
+/// graph when they fire, the inbox events that pause it when they arrive and the rules that never
+/// match, through the entity's `LogicGraphDebug`. Omitted lists keep their current value; an empty
+/// list clears one.
 pub fn debug(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     use regia_ai::logic::LogicGraphDebug;
     let entity = graph_entity(world, params)?;
@@ -278,16 +278,6 @@ pub fn debug(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     });
     world.entity_mut(entity).insert(next);
     Ok(out)
-}
-
-/// `logic.debug` in a shipping build: always `dev_only`.
-#[cfg(not(debug_assertions))]
-pub fn debug(_world: &mut World, _params: &Value) -> Result<Value, RpcError> {
-    Err(refused(
-        "dev_only",
-        "logic.debug is available in development builds only",
-        "run a debug build",
-    ))
 }
 
 /// `logic.emit`: appends `event` to the entity's `LogicInbox`; the graph sees it on its next tick.
@@ -359,9 +349,11 @@ pub fn reload(world: &mut World, params: &Value) -> Result<Value, RpcError> {
 }
 
 /// `logic.status`: the entity's `LogicGraphStatus` (as of its last tick, or a fresh snapshot when it
-/// has not ticked yet).
+/// has not ticked yet). With `scopes: true` the answer adds `scopes`: every value a rule of the graph
+/// reads now (see [`scopes_json`]), for a debugger's hover and watch values.
 pub fn status(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     let entity = graph_entity(world, params)?;
+    let with_scopes = crate::params::opt_bool(params, "scopes")?.unwrap_or(false);
     let status = match world.get::<LogicGraphStatus>(entity) {
         Some(status) => status.clone(),
         None => world
@@ -369,7 +361,80 @@ pub fn status(world: &mut World, params: &Value) -> Result<Value, RpcError> {
             .map(|g| LogicGraphStatus::of_in(g, world.get_resource::<LogicWorldBlackboards>()))
             .ok_or_else(no_logic_graph)?,
     };
-    Ok(status_json(&status))
+    let mut out = status_json(&status);
+    if with_scopes
+        && let Some(graph) = world.get::<LogicGraph>(entity)
+        && let Some(map) = out.as_object_mut()
+    {
+        map.insert("scopes".into(), scopes_json(graph, world, entity));
+    }
+    Ok(out)
+}
+
+/// The scopes `graph` on `entity` reads, uncapped: `{ world: [declared board names], locals: { key:
+/// value }, entity: { key: value } (its `Blackboard`), boards: { board: { key: value } } (the
+/// declared boards that exist) }`.
+pub fn scopes_json(graph: &LogicGraph, world: &World, entity: Entity) -> Value {
+    let view = graph.scope_view(world, entity);
+    let boards: serde_json::Map<String, Value> = view
+        .world
+        .iter()
+        .filter_map(|name| {
+            let board = view.boards?.get(name)?;
+            Some((name.clone(), board_json(board)))
+        })
+        .collect();
+    json!({
+        "world": view.world,
+        "locals": board_json(view.locals),
+        "entity": board_json(view.entity),
+        "boards": boards,
+    })
+}
+
+/// `logic.list`: every entity with a `LogicGraph`, in id order, with what a debugger needs to tell
+/// which ones run an open file: `entity`, `fingerprint` (`LogicGraphDef::fingerprint` as 16 hex
+/// digits), `rules`, `running`, `paused`, `ticks` and `source` (the project path a `LogicGraphRef`
+/// names, else `null`) and `debug` (its `LogicGraphDebug` lists, empty without one). With `defs: true`
+/// each row adds `def` (the definition as RON text).
+pub fn list(world: &mut World, params: &Value) -> Result<Value, RpcError> {
+    use regia_ai::logic::{LogicGraphDebug, LogicGraphRef};
+    let with_defs = crate::params::opt_bool(params, "defs")?.unwrap_or(false);
+    let mut rows: Vec<(u64, Value)> = {
+        let mut query = world.query::<(
+            Entity,
+            &LogicGraph,
+            Option<&LogicGraphRef>,
+            Option<&LogicGraphDebug>,
+        )>();
+        query
+            .iter(world)
+            .map(|(entity, graph, graph_ref, debug)| {
+                let def = graph.def();
+                let debug = debug.cloned().unwrap_or_default();
+                let mut row = json!({
+                    "entity": entity.to_bits(),
+                    "fingerprint": format!("{:016x}", def.fingerprint()),
+                    "rules": graph.rule_order().collect::<Vec<_>>(),
+                    "running": graph.is_started() && !graph.is_paused(),
+                    "paused": graph.is_paused(),
+                    "ticks": graph.ticks(),
+                    "source": graph_ref.map(|r| r.graph.clone()),
+                    "debug": {
+                        "pause_on_rule": debug.pause_on_rule,
+                        "pause_on_event": debug.pause_on_event,
+                        "disabled": debug.disabled,
+                    },
+                });
+                if with_defs && let Some(map) = row.as_object_mut() {
+                    map.insert("def".into(), json!(def.to_ron().unwrap_or_default()));
+                }
+                (entity.to_bits(), row)
+            })
+            .collect()
+    };
+    rows.sort_unstable_by_key(|(bits, _)| *bits);
+    Ok(json!({ "graphs": rows.into_iter().map(|(_, row)| row).collect::<Vec<_>>() }))
 }
 
 fn board_json(board: &regia_ai::Blackboard) -> Value {
@@ -406,7 +471,7 @@ pub fn world(world: &mut World, params: &Value) -> Result<Value, RpcError> {
 }
 
 /// A JSON value as a blackboard value: bool, integer, number, string, `[x, y, z]` or
-/// `{ "entity": bits }`.
+/// `{ "entity": bits }` (the inverse of [`value_json`]; `None` for anything else).
 fn json_value(value: &Value) -> Option<BbValue> {
     Some(match value {
         Value::Bool(b) => BbValue::Bool(*b),
@@ -957,5 +1022,71 @@ mod tests {
                 "{params}"
             );
         }
+    }
+
+    /// `logic.list` names every graph entity in id order with its definition's fingerprint (equal
+    /// for the open file's definition), and `logic.status { scopes: true }` answers every value the
+    /// graph's rules read, uncapped: what a debugger of a launched game shows.
+    #[test]
+    fn list_fingerprints_graphs_and_status_answers_scopes() {
+        let mut app = dogfood_app();
+        let def = LogicGraphDef::from_ron(GRAPH).expect("parses");
+        let graph = LogicGraph::compile(&def, &BtTaskRegistry::default()).expect("compiles");
+        let mut board = regia_ai::Blackboard::new();
+        board.insert("armed", BbValue::Bool(true));
+        let e = app.world_mut().spawn((graph, LogicInbox::default(), board)).id();
+        let bits = e.to_bits();
+        let listed = ok(send(&mut app, "logic.list", json!({}), 0));
+        let rows = listed["graphs"].as_array().expect("graphs");
+        assert_eq!(rows.len(), 1, "{listed}");
+        assert_eq!(rows[0]["entity"].as_u64(), Some(bits));
+        assert_eq!(rows[0]["fingerprint"], format!("{:016x}", def.fingerprint()));
+        assert_eq!(rows[0]["rules"], json!(["count"]));
+        assert_eq!(rows[0]["source"], Value::Null);
+        assert!(rows[0].get("def").is_none());
+        let with_defs = ok(send(&mut app, "logic.list", json!({ "defs": true }), 0));
+        let text = with_defs["graphs"][0]["def"].as_str().expect("def text");
+        assert_eq!(LogicGraphDef::from_ron(text).expect("parses"), def);
+        assert_eq!(rows[0]["debug"]["pause_on_rule"], json!([]));
+        ok(send(
+            &mut app,
+            "logic.debug",
+            json!({ "entity": bits, "pause_on_rule": ["count"] }),
+            0,
+        ));
+        let listed = ok(send(&mut app, "logic.list", json!({}), 0));
+        assert_eq!(listed["graphs"][0]["debug"]["pause_on_rule"], json!(["count"]));
+        ok(send(
+            &mut app,
+            "logic.debug",
+            json!({ "entity": bits, "pause_on_rule": [] }),
+            0,
+        ));
+
+        ok(send(
+            &mut app,
+            "logic.emit",
+            json!({ "entity": bits, "event": "ping" }),
+            0,
+        ));
+        app.world_mut().run_schedule(FixedUpdate);
+        let plain = ok(send(&mut app, "logic.status", json!({ "entity": bits }), 0));
+        assert!(plain.get("scopes").is_none());
+        let scoped = ok(send(
+            &mut app,
+            "logic.status",
+            json!({ "entity": bits, "scopes": true }),
+            0,
+        ));
+        assert_eq!(scoped["scopes"]["locals"]["n"], 1, "{scoped}");
+        assert_eq!(scoped["scopes"]["entity"]["armed"], true, "{scoped}");
+        assert_eq!(scoped["scopes"]["world"], json!([]));
+        let bad = send(
+            &mut app,
+            "logic.status",
+            json!({ "entity": bits, "scopes": 3 }),
+            0,
+        );
+        assert!(bad.error.is_some(), "a non-boolean `scopes` is refused");
     }
 }

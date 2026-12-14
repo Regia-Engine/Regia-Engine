@@ -213,7 +213,7 @@ pub use gltf_settings::{ClipImportSettings, ClipRangeSettings};
 pub use gltf_import::import_gltf_glb_bytes_with_settings;
 pub use gltf_settings::{
     GltfPartKeys, MaterialImportMode, MaterialImportSettings, MeshImportSettings, PartOptions,
-    gltf_part_keys, mesh_key_of,
+    fold_preserved_mesh_ids, gltf_part_keys, mesh_key_of,
 };
 pub use ktx2_write::{
     AstcBlock, BcnFormat, Ktx2Layout, write_ktx2_astc, write_ktx2_bcn, write_ktx2_etc2, write_ktx2_layered,
@@ -1127,3 +1127,16 @@ mod mobile_cook_platform_tests {
         }
     }
 }
+
+// Foliage dynamics cook: skeleton from a plant export or a glTF skin, per-bone properties, the
+// modal analysis and the cluster-group motion bounds, written as `.plantdyn.bin` (spec 141 § 3,
+// § 8.1, ADR-10974).
+pub mod plant_dynamics;
+
+// Web cook selection for sounds: existing Ogg Vorbis cook for long audio, bounded explicit PCM
+// (spec 141 § 5, ADR-11329).
+pub mod web_cook;
+
+// The project content key that seals a build profile's pak: environment, key file or per-user file,
+// never inside the project (ADR-13430).
+pub mod content_key;

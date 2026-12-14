@@ -60,7 +60,9 @@ The Content Browser's list rows end with a badge: `agent · review pending`, `ge
 `hand · ✓ owner`, and `⚠ policy N` in front when the policy has N errors for the asset. The tooltip lists
 the origin, generator, client, model, timestamp, extension fields and each finding. Grid tiles carry a
 corner mark (`⚠` for a policy error, `•` for a pending review) and the same text in their tooltip. The
-badges are read from the `.meta` files once per content-index generation and only for the rows on screen.
+badges are read from the `.meta` files once per content-index generation and only for the rows on screen,
+on a worker thread: a row shows its badge a frame or so after it first appears, and scrolling never waits on
+a `.meta` read.
 
 ## Moved sources: orphaned `.meta` files
 
@@ -148,3 +150,13 @@ Every error carries `data.code`, `data.reason` and `data.hint`.
 
 The cook and validate codes: `provenance_policy` (refusal and validator), `asset_meta_repaired`,
 `asset_meta_orphaned`, `asset_subasset_remapped`, `asset_subasset_missing`.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+editor.asset_repair_metas
+editor.asset_subasset_changes
+```

@@ -5,11 +5,15 @@
 //! teardown and recreation the way Android suspend does), `--device-loss-probe N` (destroy the render
 //! device at frame N and check the window recovers on a new one, [`hello_window::device_loss_probe`]).
 
+#[cfg(not(target_arch = "wasm32"))]
 use std::process::ExitCode;
 
+#[cfg(not(target_arch = "wasm32"))]
 use hello_window::{ExitAfterFrames, HelloWindow};
+#[cfg(not(target_arch = "wasm32"))]
 use regia::prelude::*;
 
+#[cfg(not(target_arch = "wasm32"))]
 fn flag(args: &[String], name: &str) -> Result<Option<u64>, String> {
     match args.iter().position(|a| a == name) {
         None => Ok(None),
@@ -20,6 +24,7 @@ fn flag(args: &[String], name: &str) -> Result<Option<u64>, String> {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
     let (exit_after, suspend_every, loss_probe) = match (
@@ -66,6 +71,10 @@ fn main() -> ExitCode {
 /// `cargo run` exports `CARGO_MANIFEST_DIR` at runtime. A bare binary finds
 /// `samples/hello_window/Cargo.toml` by walking up from the executable. A packaged game
 /// finds neither and returns `None`, so the agent endpoint falls back to its own resolution.
+#[cfg(not(target_arch = "wasm32"))]
 fn sample_project_dir() -> Option<std::path::PathBuf> {
     regia::core::manifest_dir::sample_manifest_dir("hello_window")
 }
+
+#[cfg(target_arch = "wasm32")]
+fn main() {}

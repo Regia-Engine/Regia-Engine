@@ -94,10 +94,20 @@ pub fn summary_main(request: &SummaryRequest) -> CommandOutput {
     }
 }
 
-/// Runs the trace gate, reading `request.run_dir` and the baseline path.
+/// Runs the trace gate, reading `request.run_dir` and the baseline path, using the shipped
+/// trace-budget defaults.
 #[tracing::instrument(skip_all)]
 pub fn trace_main(request: &TraceRequest) -> CommandOutput {
-    trace::trace_main(request)
+    trace::trace_main(request, None)
+}
+
+/// Runs the trace gate using trace-mode budgets from `thresholds` TOML (`[trace_budgets]` table)
+/// when supplied and present, or the shipped `perf-gate.toml` defaults when `None` or when the
+/// parsed document omits `[trace_budgets]` (ADR-11556). An explicit empty `[trace_budgets]` table
+/// disables trace budgets.
+#[tracing::instrument(skip_all)]
+pub fn trace_main_with_thresholds(request: &TraceRequest, thresholds: Option<&str>) -> CommandOutput {
+    trace::trace_main(request, thresholds)
 }
 
 /// Agent method `logs.perf_gate`. A failing gate is a result, not an RPC error.
@@ -822,9 +832,9 @@ fn metrics_of(bucket: &Bucket, hitch_ms: f64) -> Metrics {
         return Metrics {
             n: bucket.frames.len() as u64,
             fps: (sum > 0.0).then_some(1000.0 / (sum / bucket.frames.len() as f64)),
-            p50: percentile_linear(&frames, 0.50),
-            p95: percentile_linear(&frames, 0.95),
-            p99: percentile_linear(&frames, 0.99),
+            p50: percentile_nearest_rank(&frames, 50.0),
+            p95: percentile_nearest_rank(&frames, 95.0),
+            p99: percentile_nearest_rank(&frames, 99.0),
             update_p50: median(&bucket.update),
             render_p50: median(&bucket.render),
             outside_p50: median(&bucket.outside),
@@ -884,10 +894,10 @@ fn series_json(values: &[f64], fps: Option<f64>) -> Value {
     json!({
         "n": values.len(),
         "fps_avg": fps,
-        "p50": percentile_linear(&sorted, 0.50),
-        "p95": percentile_linear(&sorted, 0.95),
-        "p99": percentile_linear(&sorted, 0.99),
-        "median": percentile_linear(&sorted, 0.50),
+        "p50": percentile_nearest_rank(&sorted, 50.0),
+        "p95": percentile_nearest_rank(&sorted, 95.0),
+        "p99": percentile_nearest_rank(&sorted, 99.0),
+        "median": percentile_nearest_rank(&sorted, 50.0),
     })
 }
 
@@ -895,7 +905,7 @@ fn median(values: &[f64]) -> Option<f64> {
     if values.is_empty() {
         None
     } else {
-        percentile_linear(&sorted(values), 0.50)
+        percentile_nearest_rank(&sorted(values), 50.0)
     }
 }
 
@@ -905,18 +915,23 @@ fn sorted(values: &[f64]) -> Vec<f64> {
     copy
 }
 
-fn percentile_linear(sorted: &[f64], frac: f64) -> Option<f64> {
-    if sorted.is_empty() {
+/// Nearest-rank percentile (`index = clamp(ceil(pct / 100 * N) - 1, 0, N - 1)` with `1e-8` snap
+/// for exact integer ranks), shared by summary mode, trace mode and log triage (ADR-11556).
+pub(crate) fn percentile_nearest_rank(sorted: &[f64], pct: f64) -> Option<f64> {
+    let len = sorted.len();
+    if len == 0 {
         return None;
     }
-    if sorted.len() == 1 {
-        return Some(sorted[0]);
-    }
-    let rank = (sorted.len() - 1) as f64 * frac;
-    let lo = rank.floor() as usize;
-    let hi = (lo + 1).min(sorted.len() - 1);
-    let weight = rank - lo as f64;
-    Some(sorted[lo] * (1.0 - weight) + sorted[hi] * weight)
+    let product = pct / 100.0 * len as f64;
+    let rounded = product.round();
+    let product = if (product - rounded).abs() < 1e-8 {
+        rounded
+    } else {
+        product
+    };
+    let rank = product.ceil() as isize;
+    let index = (rank - 1).clamp(0, len as isize - 1) as usize;
+    Some(sorted[index])
 }
 
 fn lookup_limits<'a>(

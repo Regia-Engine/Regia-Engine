@@ -1,0 +1,36 @@
+SceneFile(
+    format_version: 16,
+    entities: [
+        (
+            guid: "00000000-0000-0000-0000-0000000000b1",
+            name: Some("Lamp"),
+            components: {
+                "regia_scene::components::EditorFolder": (path: "Lights/Street"),
+                "regia_scene::components::CreationOrdinal": (2),
+                "regia_render::lights::LightLayers": (mask: 5),
+            },
+        ),
+        (
+            guid: "00000000-0000-0000-0000-0000000000b2",
+            name: Some("Street"),
+            components: {
+                "regia_scene::components::CreationOrdinal": (3),
+            },
+            prefab_instance: (
+                prefab: "asset:00000000-0000-0000-0000-0000000000c1",
+                overrides: [
+                    (
+                        target: "00000000-0000-0000-0000-0000000000d1",
+                        component: "regia_scene::components::Name",
+                        path: "",
+                        value: "Second lamp",
+                        via: ["00000000-0000-0000-0000-0000000000d2"],
+                    ),
+                ],
+            ),
+        ),
+    ],
+    resources: {
+        "regia_scene::level_folders::LevelFolders": (paths: ["Empty", "Lights/Spare"]),
+    },
+)

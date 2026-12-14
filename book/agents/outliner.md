@@ -109,8 +109,9 @@ Delete deletes it.
 | `editor.folder_delete` | `path` | `{ moved, folders }` (its entities move up a level) |
 | `editor.folder_move` | `entities` (absent = the selection), `path` (null = out of folders) | `{ moved, folders }` |
 
-Each edit is one undo step. A folder with no member exists only for the session until an entity moves
-in. Refusals carry `data.folder_error`: `folder_bad_path` (empty path or blank segment),
+Each edit is one undo step. A folder with no member is saved with the level (scene format 16, ADR-12507:
+the `regia_scene::LevelFolders` resource lists the level's folder paths, empty ones included), so it comes
+back when the level reopens. Refusals carry `data.folder_error`: `folder_bad_path` (empty path or blank segment),
 `folder_missing` (`F0003`), `folder_exists`, `folder_entity_not_top_level`, `folder_entity_missing`
 (`F0003`), `folder_no_entities`, `folder_command_failed`. `editor.outliner_rows` lists folder rows as
 `{ folder, label, depth, count, open }`.
@@ -145,20 +146,22 @@ Ctrl+Shift+Z as before.
 The Outliner's rows carry more than a name (ADR-7772):
 
 - **Columns.** The **Columns** menu above the tree shows or hides the Type (the entity's kind or
-  role), Layer (its map layer, inherited from the nearest ancestor), Prefab source (the prefab an
-  instance comes from), Tags (chips), Visible / Locked (the eye and lock buttons) and Revision
+  role), Layer (its map layer, inherited from the nearest ancestor), Prefab source (the file name of the prefab an
+  instance comes from, found by its `.meta` id under `assets/`; the prefab's id when no file has it; the
+  hover gives the project path and the id), Tags (chips), Visible / Locked (the eye and lock buttons) and Revision
   columns, sets each shown column's width, and sorts the rows by name or by creation order. The
-  Revision column shows the state of the file each entity comes from (the open level, or the prefab being edited): `modified`, `added`, `untracked` and so on, empty when the file is unchanged or the project has no revision control. The revision-control status poll fills it once per answer; drawing the column starts no git process. The settings are per user and
+  Revision column shows the state of the file each entity comes from (the open level, or the prefab being edited): `modified`, `added`, `untracked` and so on, empty when the file is unchanged or the project has no revision control. The revision-control status poll fills it once per answer; drawing the column starts no git process. On a prefab instance the Revision hover adds the prefab asset's own state (`Saved in the level: modified; prefab assets/prefabs/door.prefab.ron: unchanged`): the cell is the file a level save writes, the hover is the file the instance's unchanged parts come from (ADR-13580). The Prefab source map is built once per Content Browser index change, so an idle frame reads no files. The settings are per user and
   per tree instance (`main` today), saved in `.regia/outliner_view.ron`; they never touch the level
   or the undo stack. Each project reads and writes its own file: opening another project reloads
   the settings from that project. A view file that exists but does not read or parse is never
   overwritten: the editor logs why, uses the defaults in memory, and saves again once the file is
   fixed or deleted (`file_error` in the agent results says why it is not saved).
-- **Creation order.** Rows sort by entity id (the allocator's generation, then index): a freshly
-  opened level's entities in the order the loader spawned them, then the entities made in this
-  session in the order they were made. A level file lists its entities by guid and stores no
-  creation stamp, so the order of entities made in an earlier session is not kept across a save
-  and reload.
+- **Creation order.** Rows sort by the saved `regia_scene::CreationOrdinal` (scene format 16,
+  ADR-12507), lowest first; entities without one follow, by entity id (the allocator's generation,
+  then index). Saving a level stamps each of its entities that has no ordinal with the next one after
+  the level's highest, in that order, so the order survives a save and reload. A level saved before
+  format 16 has no ordinals: it opens in the order the loader spawned its entities, and its first
+  save stamps them.
 - **Row colors.** Row color ▸ in the context menu tints the row with one of the theme's palette
   colors: `orange`, `sky`, `green`, `yellow`, `blue`, `red`, `pink`, `gray`, `brown`, `lime`
   (No color clears it). The color is editor-only view state, keyed by the entity's guid.
@@ -181,12 +184,14 @@ The Outliner's rows carry more than a name (ADR-7772):
 
   Rust code registers more checks with `ConfigChecks::register::<T>(name, check)` on the
   `ConfigChecks` resource.
-- **Badges.** 📜 a Lua script component, ⮕ a logic graph, 🎞 a sequence player or its bindings,
+- **Badges.** 📜 a Lua script component, ⮕ a logic graph (a compiled `LogicGraph` or an authored
+  `regia_ai::logic::LogicGraphRef` naming a `.logic.ron`), 🎞 a sequence player or its bindings,
   ① the unique-name marker. Each badge has a spoken name. The sequence badge is a button: it selects
   the entity and brings the Sequence Curves panel forward (Tab to it, Space or Enter; agents:
   `editor.open_sequence`). The logic-graph and script badges are buttons too (agents:
   `editor.open_badge`): the logic-graph badge shows that entity's graph in the Logic Graph panel (a
-  panel with unsaved edits is brought forward, not replaced), the script badge opens the declaration
+  `LogicGraphRef` opens the file it names, so the panel's Save writes it back; a panel with unsaved
+  edits is brought forward, not replaced), the script badge opens the declaration
   of the script component (`regia.component("name", ...)`) at its line in the configured code editor
   (the preference `code.editor_command`, then `$VISUAL` / `$EDITOR`). The script's file is found in the
   folder of the declaring mod under the project's `mods/`; when it cannot be found (the mod is not
@@ -217,9 +222,11 @@ Mutating, needs `edit_scene`: `set`, `widths` and `sort` write the per-user view
 `.regia/outliner_view.ron` (never the level, never the undo stack). To read without writing, use
 `editor.outliner_view`. Params: `set` (an object of column name → shown), `widths` (column name →
 points, 24 to 400), `sort` (`name` or `creation`), `tree` (default `main`), `entity` (return that
-row's cells and badges).
+row's cells, badges and cell hovers).
 
-Result: `{ tree, shown, widths, sort, cells?, badges?, file, file_error }`. Column names: `type`,
+Result: `{ tree, shown, widths, sort, cells?, badges?, hovers?, file, file_error }`. `hovers` maps a
+column name to the cell's hover text where it has one (`prefab_source`, `revision`); in the panel a
+non-empty cell with a hover also takes keyboard focus (Tab) and shows the same text while focused. Column names: `type`,
 `layer`, `prefab_source`, `tags`, `visible_locked`, `revision`. `file_error` is `null`, or why the
 view file is not saved (it exists but does not read or parse, and is left as it is).
 
@@ -232,9 +239,9 @@ Errors: `unknown_column`, `unknown_sort`, `no_such_entity`, `F0002` (a wrong par
 ## `editor.outliner_view`
 
 Read-only. The columns of a tree instance, their widths and the row sort, and with `entity` that
-row's cells and badges. Params: `tree` (default `main`), `entity`. Writes nothing.
+row's cells, badges and cell hovers. Params: `tree` (default `main`), `entity`. Writes nothing.
 
-Result: `{ tree, shown, widths, sort, cells?, badges?, file, file_error }` (as
+Result: `{ tree, shown, widths, sort, cells?, badges?, hovers?, file, file_error }` (as
 `editor.outliner_columns`).
 
 Errors: `view_is_read_only` (the call passed `set`, `widths` or `sort`; use
@@ -259,7 +266,8 @@ Errors: `no_such_entity`, `no_sequence` (the entity has no sequence badge), `F00
 Mutating (selection and layout), needs `edit_scene`. What clicking a row's badge does, for any badge
 that opens something. It selects the entity (replacing the selection), then: `sequence` brings the
 Sequence Curves panel forward (as `editor.open_sequence`); `logic_graph` shows the entity's graph in the
-Logic Graph panel (the graph has no file: Save asks for a path; the panel comes forward next frame);
+Logic Graph panel (an authored `LogicGraphRef` opens the `.logic.ron` it names; a compiled graph with no
+reference has no file, so Save asks for a path; the panel comes forward next frame);
 `script` opens the declaration of the entity's script component in the configured code editor. Params:
 `entity`, `badge` (`script`, `logic_graph` or `sequence`), `dry_run` (for a script: resolve the file,
 line and command without starting the editor).
@@ -270,7 +278,8 @@ Result: `{ entity, badge, selected, dry_run, opened, panel?, path?, line?, comma
 
 Errors: `no_such_entity`, `unknown_badge`, `badge_not_openable` (`unique_name` only marks the row),
 `no_script`, `no_logic_graph`, `no_sequence` (the entity lacks that badge), `logic_graph_unsaved` (the
-Logic Graph panel holds unsaved edits; it was brought forward and left as it is), `script_path_unknown`
+Logic Graph panel holds unsaved edits; it was brought forward and left as it is), `logic_graph_unreadable`
+(the `LogicGraphRef` file is missing, does not parse, is outside the project, or no project is open), `script_path_unknown`
 (the declaring mod is not loaded, is not a folder under the project's `mods/`, or no file declares the
 component), `no_code_editor` (no `code.editor_command`, project code editor or `$VISUAL` / `$EDITOR`),
 `code_editor_failed` (the program did not start), `F0002` (a wrong `entity` or `badge`).
@@ -324,3 +333,106 @@ its result adds `color`, `unique`, `badges` and `warnings` (the entity's warning
 
 Errors added: `unknown_color`, `no_guid` (a color needs an entity guid), `unique_name_taken`,
 `no_name`, `unique_name_unregistered`.
+
+## `editor.outliner_drop_asset`
+
+Drop an asset from the Content Browser onto an entity row, or select one asset in the browser
+and choose **Use selected asset** from the row's Shift+F10 menu. Prefabs, meshes, and sounds
+become children of that row at its local origin. Other assets go into a matching editable
+field. When several fields match, choose one with the arrow keys or Tab, then press Enter. Escape cancels.
+Incompatible rows are dimmed while you drag, and a refused drop shows a reason.
+
+The method takes the target row's `entity` id and an asset `path` under the project's
+`assets/` directory. Set `preview: true` to check the drop without editing. When several fields
+match, the reply includes `status: "choose_field"` and a `fields` array. Call again with
+both the full `component` type path and the dotted `field` path from one choice. A preview
+reports `status: "assign"` when a field is resolved, or `status: "spawn"` with the child
+`kind`. A commit reports `status: "assigned"` with its `target` field, or `status: "spawned"`
+with the new child `entity` and `kind`. Each commit takes one global undo step.
+
+```json
+{"method":"editor.outliner_drop_asset","params":{"entity":4294967252,"path":"assets/paint.material.ron","preview":true}}
+```
+
+| `data.reason` | Meaning |
+|---|---|
+| `drop_entity_not_found` | The row is unavailable or editor-internal. A stale id can also return the standard entity-not-found error. |
+| `drop_no_project` | There is no open project. |
+| `drop_bad_path` | The path cannot be used as a project asset path. |
+| `drop_asset_not_found` | There is no regular file at the asset path. |
+| `drop_no_matching_field` | The entity has no editable field whose asset filter accepts this asset. |
+| `drop_field_incompatible` | The specified field cannot be used for the drop. |
+| `drop_assignment_failed` | The property edit could not be prepared. |
+| `drop_spawn_failed` | The child could not be created. |
+
+A missing or mistyped argument, including supplying just one of `component` and `field`,
+returns `invalid_params`.
+
+The shared target verdict also uses `drop_reparent_cycle` for moving an entity under its own
+subtree, `drop_asset_filter` for a mismatch with a target's asset filter, and
+`drop_incompatible_payload` when the target cannot accept that source kind. An Outliner grouping
+row reports `drop_requires_entity_row` for assets.
+
+# Outliner sibling order and hover-open
+
+A parent's children have an order. The level saves it, UI layout follows it, and 2D sprites at
+the same depth under one parent draw in it (later siblings on top). Set the Outliner's sort to
+**Hierarchy order** (Columns menu, or `editor.outliner_columns { sort: "hierarchy" }`) to list
+children in this order and to reorder them:
+
+- Drag rows and drop them in the top or bottom quarter of another row. A line shows where they
+  go: before or after that row among its siblings. Below an open row with children, they become
+  its first child. Dropping on the middle of a row still makes them its children. Hold Alt at the
+  drop to keep local transforms instead of world poses.
+- **Alt+Up** / **Alt+Down**, or **Move up** / **Move down** in the row menu, move the selection
+  one place among its siblings. Selected siblings move together.
+- Top-level entities have no saved order (the level lists them in creation order), so they are
+  not reordered.
+
+Each reorder is one undo step. While a search is active, rows cannot be reordered.
+
+While you drag an entity or a Content Browser asset over a closed row or folder, it opens after
+a short rest (0.6 s). If the drag leaves the row, or ends without a drop inside it, the row
+closes again. Open state is view state and never goes on the undo stack.
+
+| Method | Params | Result |
+|---|---|---|
+| `editor.outliner_reorder` | `entities` (absent = the selection), `parent`, `index` (place among the parent's current children; absent or past the end = last), `keep_world` (default true) | `{ moved, order, undoable }`: the placed entities, the parent's children after the edit, and the undo depth |
+| `editor.outliner_move_siblings` | `entities` (absent = the selection), `direction`: `"up"` or `"down"` | `{ moved, skipped, undoable }`: the entities whose place changed and the top-level entities left alone |
+| `editor.outliner_drag_hover` | `path`: steps `{ entity }`, `{ folder }` or `{ outside: true }`, each with `seconds` (how long the drag rests there, default 0); `drop` (the drag ends with a drop on the last step's row, default false) | `{ opened, closed }`: the rows the drag opened and closed, in order, each `{ entity }` or `{ folder }` |
+
+```json
+{"method":"editor.outliner_reorder","params":{"entities":[4294967260],"parent":4294967252,"index":0}}
+{"method":"editor.outliner_move_siblings","params":{"direction":"down"}}
+{"method":"editor.outliner_drag_hover","params":{"path":[{"folder":"Props","seconds":0.8},{"outside":true}]}}
+```
+
+| `data.outliner_error` | Meaning |
+|---|---|
+| `reorder_needs_parent` | `parent` is null or absent: top-level entities have no saved order. |
+| `reorder_bad_direction` | `direction` is not `"up"` or `"down"`. |
+| `hover_row_missing` | A path step names an entity or folder that is not an Outliner row. |
+| `hover_bad_step` | A path step has no `entity`, `folder` or `outside: true`. |
+
+A refused entity or parent uses the hierarchy codes of `editor.reparent`
+(`hierarchy_no_entities`, `hierarchy_entity_missing`, `hierarchy_entity_internal`,
+`hierarchy_feed_owned`, `hierarchy_parent_missing`, `hierarchy_parent_internal`,
+`hierarchy_cycle`).
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+editor.config_warnings {"entity": 4294967301}
+editor.folder_create {"path": "<path>"}
+editor.folder_delete {"path": "<path>"}
+editor.folder_move
+editor.folder_rename {"path": "<path>", "to": "<to>"}
+editor.open_sequence {"entity": 4294967301}
+editor.outliner_expand {"entity": 4294967301}
+editor.outliner_rename {"entity": 4294967301, "name": "<name>"}
+editor.paste
+editor.tag_selection
+```

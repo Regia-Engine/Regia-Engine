@@ -35,7 +35,8 @@ struct EllFrame {
     quality: vec4<f32>,
     prev_view_proj: mat4x4<f32>,
     unjittered_view_proj: mat4x4<f32>,
-    // x, y = PCSS search / filter taps.
+    // x, y = PCSS search / filter taps (mode 5: sun / local taps per stage, each plus 32 × the
+    // fixed search / filter taps, `regia::shadows::stochastic_stage_count`).
     pcss: vec4<f32>,
 }
 
@@ -129,8 +130,18 @@ fn ell_sample_atlas_tile(tile_index: u32, world: vec3<f32>, normal: vec3<f32>, l
     let noise_pix = pix + 5.588238 * ell_frame.quality.w;
     let rot = fract(52.9829189 * fract(dot(noise_pix, vec2<f32>(0.06711056, 0.00583715)))) * 6.2831853;
     var vis: f32;
-    // 3 and 4 are PCSS (4 only adds the angular sun penumbra, ADR-3202).
-    if (mode >= 3u) {
+    // 3 and 4 are PCSS (4 only adds the angular sun penumbra, ADR-3202); 5 is stochastic PCSS
+    // (ADR-10976, `stochastic_stage_count(ell_frame.pcss.y)` local taps per stage), as on a mesh.
+    if (mode == 5u) {
+        let slope_per_texel = texel_world * dz_dw * tan_theta;
+        let penumbra_per_depth = tile.bias.w * tile.bias.y / max(tile.bias.x, 1.0e-8);
+        let u = regia::shadows::stochastic_noise(pix, ell_frame.quality.w);
+        vis = regia::shadows::shadow_pcss_atlas_stochastic(
+            ell_atlas, ell_samp, uv, compare_z, texel,
+            tile_min, tile_max, penumbra_per_depth, slope_per_texel, u,
+            regia::shadows::stochastic_stage_count(ell_frame.pcss.y),
+        );
+    } else if (mode >= 3u) {
         let slope_per_texel = texel_world * dz_dw * tan_theta;
         let penumbra_per_depth = tile.bias.w * tile.bias.y / max(tile.bias.x, 1.0e-8);
         vis = regia::shadows::shadow_pcss_atlas(

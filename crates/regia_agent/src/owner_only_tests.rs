@@ -197,6 +197,7 @@ mod windows {
 
     fn entry(method: &'static str) -> crate::safety::AuditEntry<'static> {
         crate::safety::AuditEntry {
+            undo_entry: None,
             frame: 1,
             unix_ms: 1_700_000_000_000,
             method,

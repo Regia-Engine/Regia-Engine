@@ -320,6 +320,7 @@ GPU evaluation of fine tiers (the seam is the node trait; ground cover stays in 
 generated content; predictive prefetch along a planned path beyond the view bias (games can add `ProcGenAnchor` entities
 ahead of the player, which covers it); per-cell LOD swapping of generated content (instances use the renderer's LOD and
 fade; impostor far fields remain a scatter feature).
+GPU evaluation of fine tiers is work item `v09-c59-gpu-procgen-tiers`; the rest are parked (O-SPECOUT, ADR-10625).
 
 ## 11. Formats and migration
 

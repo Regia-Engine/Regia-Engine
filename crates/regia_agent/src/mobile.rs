@@ -9,7 +9,8 @@ use regia_framework::thermal::ThermalGovernor;
 use regia_input::{TouchControlKind, TouchControls, TouchRect, Touches};
 use regia_platform::lifecycle_drill::{MAX_DRILL_CYCLES, SurfaceViolation};
 use regia_platform::{
-    AppLifecycle, LifecycleDrill, LifecycleState, SurfaceAudit, ThermalOverride, ThermalState, ThermalStatus,
+    AppLifecycle, LifecycleDrill, LifecycleState, PrimaryWindow, SafeArea, SafeAreaOverride, SurfaceAudit,
+    ThermalOverride, ThermalState, ThermalStatus, Window,
 };
 use serde_json::{Value, json};
 
@@ -195,6 +196,93 @@ pub(crate) fn thermal_set_override(world: &mut World, params: &Value) -> Result<
     Ok(json!({ "before": before, "after": thermal_json(world) }))
 }
 
+fn insets_json(area: SafeArea) -> Value {
+    json!({
+        "left": area.left,
+        "top": area.top,
+        "right": area.right,
+        "bottom": area.bottom,
+    })
+}
+
+fn window_physical_size(world: &mut World) -> Option<(u32, u32)> {
+    let primary = world
+        .query_filtered::<&Window, With<PrimaryWindow>>()
+        .iter(world)
+        .next()
+        .map(|w| w.physical_size)
+        .filter(|&(w, h)| w > 0 && h > 0);
+    if primary.is_some() {
+        return primary;
+    }
+    world
+        .get_resource::<regia_ui::UiScales>()
+        .map(|s| (s.window_size[0].max(0.0) as u32, s.window_size[1].max(0.0) as u32))
+        .filter(|&(w, h)| w > 0 && h > 0)
+}
+
+fn safe_area_json(world: &mut World) -> Value {
+    let insets = world.get_resource::<SafeArea>().copied().unwrap_or_default();
+    let forced = world.get_resource::<SafeAreaOverride>().and_then(|o| o.0);
+    let safe_rect = window_physical_size(world).map(|(w, h)| {
+        let (x, y, rw, rh) = insets.rect(w, h);
+        json!([x, y, rw, rh])
+    });
+    json!({
+        "insets": insets_json(insets),
+        "override": forced.map(insets_json),
+        "safe_rect": safe_rect,
+    })
+}
+
+/// `safe_area.get`: the safe-area insets in effect (physical px), any desktop/test override, and
+/// the resulting safe rectangle inside the primary window.
+pub(crate) fn safe_area_get(world: &mut World) -> Result<Value, RpcError> {
+    Ok(safe_area_json(world))
+}
+
+fn opt_u32_edge(params: &Value, key: &str) -> Result<Option<u32>, RpcError> {
+    match params.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .map(Some)
+            .ok_or_else(|| {
+                RpcError::invalid_params(format!("`{key}` must be a non-negative integer (physical px)"))
+            }),
+    }
+}
+
+/// `safe_area.set_override`: forces safe-area insets (`left`, `top`, `right`, `bottom`, physical
+/// px; omitted edges default to 0) or clears the override (`clear: true`); returns
+/// `{ before, after }`. `PlatformPlugin` applies the change to `SafeArea` on the next frame (and
+/// `UiLayout` re-lays out every `SafeAreaPadding` root).
+pub(crate) fn safe_area_set_override(world: &mut World, params: &Value) -> Result<Value, RpcError> {
+    let before = safe_area_json(world);
+    let forced = if crate::params::opt_bool(params, "clear")? == Some(true) {
+        None
+    } else {
+        let left = opt_u32_edge(params, "left")?;
+        let top = opt_u32_edge(params, "top")?;
+        let right = opt_u32_edge(params, "right")?;
+        let bottom = opt_u32_edge(params, "bottom")?;
+        if left.is_none() && top.is_none() && right.is_none() && bottom.is_none() {
+            return Err(RpcError::invalid_params(
+                "pass at least one of `left`, `top`, `right`, `bottom` (physical px) or `clear: true`",
+            ));
+        }
+        Some(SafeArea {
+            left: left.unwrap_or(0),
+            top: top.unwrap_or(0),
+            right: right.unwrap_or(0),
+            bottom: bottom.unwrap_or(0),
+        })
+    };
+    world.get_resource_or_insert_with(SafeAreaOverride::default).0 = forced;
+    Ok(json!({ "before": before, "after": safe_area_json(world) }))
+}
+
 fn rect_json(r: &TouchRect) -> Value {
     json!({ "min": [r.min.x, r.min.y], "max": [r.max.x, r.max.y] })
 }
@@ -330,5 +418,39 @@ mod tests {
         let got = thermal_set_override(&mut world, &json!({ "clear": true })).expect("clear");
         assert_eq!(got["after"]["override"], Value::Null);
         assert_eq!(thermal_get(&mut world).expect("get")["governor"], Value::Null);
+    }
+
+    #[test]
+    fn safe_area_get_and_set_override_validate_and_round_trip() {
+        let mut world = World::new();
+        world.init_resource::<SafeArea>();
+        world.init_resource::<SafeAreaOverride>();
+        world.spawn((
+            PrimaryWindow,
+            Window {
+                physical_size: (1080, 2400),
+                ..Default::default()
+            },
+        ));
+        let initial = safe_area_get(&mut world).expect("get");
+        assert_eq!(
+            initial["insets"],
+            json!({ "left": 0, "top": 0, "right": 0, "bottom": 0 })
+        );
+        assert_eq!(initial["override"], Value::Null);
+        assert_eq!(initial["safe_rect"], json!([0, 0, 1080, 2400]));
+
+        assert!(safe_area_set_override(&mut world, &json!({})).is_err());
+        assert!(safe_area_set_override(&mut world, &json!({ "top": -10 })).is_err());
+        assert!(safe_area_set_override(&mut world, &json!({ "left": "bad" })).is_err());
+
+        let set = safe_area_set_override(&mut world, &json!({ "top": 118, "bottom": 64 })).expect("set");
+        assert_eq!(set["before"]["override"], Value::Null);
+        assert_eq!(
+            set["after"]["override"],
+            json!({ "left": 0, "top": 118, "right": 0, "bottom": 64 })
+        );
+        let cleared = safe_area_set_override(&mut world, &json!({ "clear": true })).expect("clear");
+        assert_eq!(cleared["after"]["override"], Value::Null);
     }
 }

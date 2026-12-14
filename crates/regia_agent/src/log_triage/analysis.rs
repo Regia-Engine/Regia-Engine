@@ -191,6 +191,7 @@ pub(super) fn summarize(session: &str, files: &[&Stitched], settings: &Settings)
     let mut in_match = false;
     let mut frames = Vec::new();
     let mut match_frames = Vec::new();
+    let mut raw_frames: Vec<f64> = Vec::new();
     let mut network = Vec::new();
     let mut desyncs = 0;
     let mut late_inputs = 0;
@@ -245,6 +246,25 @@ pub(super) fn summarize(session: &str, files: &[&Stitched], settings: &Settings)
                 }
             }
             "frame_summary" | "summary" => {
+                if let Some(items) = d.get("frames").and_then(Value::as_array) {
+                    for item in items {
+                        if let Some(obj) = item.as_object() {
+                            if obj.get("loading").and_then(Value::as_bool) == Some(true)
+                                || obj.get("hidden").and_then(Value::as_bool) == Some(true)
+                                || obj.get("visible").and_then(Value::as_bool) == Some(false)
+                            {
+                                continue;
+                            }
+                            if let Some(ms) = ["frame_ms", "frame", "dt_ms", "dt"]
+                                .iter()
+                                .find_map(|k| obj.get(*k).and_then(number))
+                                .filter(|n| *n > 0.0)
+                            {
+                                raw_frames.push(ms);
+                            }
+                        }
+                    }
+                }
                 let sample = frame_sample(record, &d);
                 if in_match
                     && number(&sample["tick"])
@@ -350,16 +370,52 @@ pub(super) fn summarize(session: &str, files: &[&Stitched], settings: &Settings)
     let mut templates: Vec<_> = templates.into_iter().collect();
     templates.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     templates.truncate(settings.top);
+    let frame_summary_p50_median_ms = metric(&frames, "p50_ms", 0.5);
+    let frame_summary_p99_max_ms = metric(&frames, "p99_ms", 1.0);
+    let frame_percentiles = if !raw_frames.is_empty() {
+        raw_frames.sort_by(f64::total_cmp);
+        json!({
+            "basis": "frames",
+            "definition": "nearest_rank",
+            "sample_count": raw_frames.len(),
+            "p50_ms": crate::perf_gate::percentile_nearest_rank(&raw_frames, 50.0),
+            "p95_ms": crate::perf_gate::percentile_nearest_rank(&raw_frames, 95.0),
+            "p99_ms": crate::perf_gate::percentile_nearest_rank(&raw_frames, 99.0),
+        })
+    } else if frame_summary_p50_median_ms.is_some() || frame_summary_p99_max_ms.is_some() {
+        json!({
+            "basis": "summary_percentiles",
+            "definition": "summary_record_linear",
+            "sample_count": frames.len(),
+            "p50_ms": Value::Null,
+            "p95_ms": Value::Null,
+            "p99_ms": Value::Null,
+            "summary_p50_median_ms": frame_summary_p50_median_ms,
+            "summary_p99_max_ms": frame_summary_p99_max_ms,
+            "match_summary_p50_median_ms": match_p50,
+        })
+    } else {
+        json!({
+            "basis": "none",
+            "definition": "nearest_rank",
+            "sample_count": 0,
+            "p50_ms": Value::Null,
+            "p95_ms": Value::Null,
+            "p99_ms": Value::Null,
+        })
+    };
     Ok(json!({
         "session":session,"records":records.len(),"malformed_lines":malformed,"summary_errors":summary_errors,
         "files":files.len(),"source_gaps":files.iter().map(|f| f.gaps.len()).sum::<usize>(),
+        "source_overlaps":files.iter().map(|f| f.overlaps.len()).sum::<usize>(),
         "duplicates":files.iter().map(|f| f.duplicates).sum::<usize>(),
         "exit":match exit {Some(true)=>"clean",Some(false)=>"unclean",None=>"unknown"},
         "exit_max_ms":exit_max_ms,"warnings":warnings,"errors":errors,"levels":levels,
         "panics":panics,"device_lost":device_lost,"matches":matches,"verdict":verdict,
-        "frame_summary_p50_median_ms":metric(&frames,"p50_ms",0.5),
-        "frame_summary_p99_max_ms":metric(&frames,"p99_ms",1.0),
+        "frame_summary_p50_median_ms":frame_summary_p50_median_ms,
+        "frame_summary_p99_max_ms":frame_summary_p99_max_ms,
         "match_frame_summary_p50_median_ms":match_p50,
+        "frame_percentiles":frame_percentiles,
         "hitches":hitches.len(),"hitch_max_ms":metric(&hitches,"ms",1.0),
         "hitch_details":hitches,"stalls":stalls,
         "phases":phases.into_iter().map(|(name,(count,max_ms))|json!({"phase":name,"count":count,"max_ms":max_ms})).collect::<Vec<_>>(),

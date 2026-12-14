@@ -96,7 +96,13 @@ impl Harness {
 
     /// One editor frame as the run loop draws it: `before_frame`, the shell, `after_frame`.
     fn frame(&mut self) {
+        self.frame_with(Vec::new());
+    }
+
+    /// One editor frame with `events` in its raw input (keys a person types).
+    fn frame_with(&mut self, events: Vec<egui::Event>) {
         let mut raw = egui::RawInput {
+            events,
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
                 egui::vec2(1600.0, 1000.0),
@@ -1007,3 +1013,6 @@ fn a11y_bridge_dock_tab_title_is_built_only_while_accesskit_collects() {
     assert_eq!(close.role(), Role::Button);
     assert_eq!(close.label(), Some("Close Inspector"));
 }
+
+// Tab walks through the shell, read through the speech log (ADR-13109).
+mod reader_walk;

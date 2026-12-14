@@ -191,7 +191,7 @@ Acceptance: the tests pass on Linux; `cargo ndk -t arm64-v8a check -p regia_scri
 ## 8. Platforms
 
 Linux, Windows (MSVC and clang-cl) and Android aarch64: the Lua C sources compile with `cc` and the platform's C
-compiler; nothing platform-specific is used (no `io`, `os`, `package`). macOS: builds like Linux (testing only).
+compiler; nothing platform-specific is used (no `io`, `os`, `package`). macOS: builds like Linux (a shipping platform, ADR-8821; `crates/regia_platform/src/platform/macos.rs`).
 `ModFiles::from_dir` uses `std::fs` and is meant for desktop; Android games pass `ModFiles::from_map` from their
 own VFS reads until `mods://` (master plan A3) exists.
 
@@ -217,7 +217,7 @@ own VFS reads until `mods://` (master plan A3) exists.
 Luau as a second backend (new ADR); case-insensitive lookup (A4; `mods://` mounts are § 13); a mod SDK or type
 definitions; a child-process sandbox. Saved references to
 entities (a handle in `regia.state`; § 11); saving components a game added to a mod's entity; saving coroutines,
-closures and handler lists.
+closures and handler lists. Parked (O-SPECOUT, ADR-10625).
 
 ## 11. State in save games (ADR-1943)
 

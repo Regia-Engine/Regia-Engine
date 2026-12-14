@@ -1,0 +1,15 @@
+(
+    format_version: 1,
+    asset: "meshes/ramp.glb",
+    origin: Generated(
+        generator: "regia_templates:meshgen/ramp",
+        seed: 0,
+        params_hash: "b3:e01f640633b6b8710b16449ae225bb03e13d989b6d9a15ebb42c884158a4600c",
+    ),
+    license: "CC0-1.0",
+    attribution_required: false,
+    attribution_text: None,
+    copyright_holder: Some("Sphenisca Regia LLC"),
+    created: "2026-12-02",
+    content_hash: "b3:2b15595125a0fb037496abb5c4e636780f24fd9a7d1955f84b14cb7d77f7d6c5",
+)

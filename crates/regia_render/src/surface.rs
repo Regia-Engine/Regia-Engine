@@ -1300,6 +1300,7 @@ pub(crate) fn track_resizes(world: &mut World, mut cursor: Local<MessageCursor<W
 /// ([`render_views_offscreen`]) both draw with. Every value is written every frame, including the
 /// "off" ones, so a state the host removed is dropped.
 pub(crate) fn sync_window_frame(renderer: &mut FrameRenderer, extracted: &ExtractedFrame) {
+    renderer.set_sparse_volumes(&extracted.sparse_volumes, extracted.volume_quality);
     renderer.set_outdoor(extracted.outdoor.clone());
     renderer.set_outdoor_portals(Some(&extracted.outdoor_portals));
     renderer.set_valley_mist(extracted.valley_mist.clone());
@@ -1310,11 +1311,14 @@ pub(crate) fn sync_window_frame(renderer: &mut FrameRenderer, extracted: &Extrac
     renderer.set_gizmos(Some(extracted.gizmos.clone()));
     renderer.set_morph_instances(&extracted.morphs);
     renderer.set_gi_proxy_disabled(extracted.gi_proxy_disabled_keys());
+    renderer.set_unlit_fog(extracted.unlit_fog_keys.iter().copied());
     renderer.set_dynamic_gi_tier(extracted.dynamic_gi_tier);
     renderer.set_radiance_cache(extracted.radiance_cache);
     renderer.set_two_phase_occlusion(extracted.two_phase_occlusion);
     renderer.set_shadow_occlusion(extracted.shadow_occlusion);
     renderer.set_masked_occlusion(extracted.masked_occlusion);
+    renderer.set_capsule_occlusion_enabled(extracted.capsule_occlusion);
+    renderer.set_occlusion_characters(&extracted.occlusion_characters);
     // The profile's ray-traced reflections request, applied on a change (ADR-10233).
     renderer.sync_profile_rt_reflections(extracted.rt_reflections);
     renderer.set_lights_views(&extracted.lights_views);
@@ -1329,6 +1333,7 @@ pub(crate) fn sync_window_frame(renderer: &mut FrameRenderer, extracted: &Extrac
 ///
 /// Views composite exactly like the visible path: viewport rectangles, the
 /// first view clearing what it covers, later views loading.
+#[cfg(test)]
 #[tracing::instrument(skip_all)]
 pub(crate) fn render_views_offscreen(
     device: &RenderDevice,
@@ -1338,7 +1343,20 @@ pub(crate) fn render_views_offscreen(
     size: (u32, u32),
     overlay: Option<&crate::WindowOverlay>,
 ) -> Result<crate::CapturedImage, String> {
-    let target = draw_views_offscreen(device, renderer, extracted, format, size, overlay)?;
+    render_views_offscreen_for_window(device, renderer, extracted, format, size, overlay, None)
+}
+
+#[tracing::instrument(skip_all)]
+pub(crate) fn render_views_offscreen_for_window(
+    device: &RenderDevice,
+    renderer: &mut FrameRenderer,
+    extracted: &ExtractedFrame,
+    format: wgpu::TextureFormat,
+    size: (u32, u32),
+    overlay: Option<&crate::WindowOverlay>,
+    window: Option<(crate::draw2d_windows::Draw2dWindowId, bool)>,
+) -> Result<crate::CapturedImage, String> {
+    let target = draw_views_offscreen_for_window(device, renderer, extracted, format, size, overlay, window)?;
     let mut encoder = device
         .device
         .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -1365,8 +1383,21 @@ pub(crate) fn draw_views_offscreen(
     renderer: &mut FrameRenderer,
     extracted: &ExtractedFrame,
     format: wgpu::TextureFormat,
+    size: (u32, u32),
+    overlay: Option<&crate::WindowOverlay>,
+) -> Result<crate::OffscreenTarget, String> {
+    draw_views_offscreen_for_window(device, renderer, extracted, format, size, overlay, None)
+}
+
+#[tracing::instrument(skip_all)]
+fn draw_views_offscreen_for_window(
+    device: &RenderDevice,
+    renderer: &mut FrameRenderer,
+    extracted: &ExtractedFrame,
+    format: wgpu::TextureFormat,
     (width, height): (u32, u32),
     overlay: Option<&crate::WindowOverlay>,
+    window: Option<(crate::draw2d_windows::Draw2dWindowId, bool)>,
 ) -> Result<crate::OffscreenTarget, String> {
     let srgb = matches!(format, wgpu::TextureFormat::Rgba8UnormSrgb);
     let target = renderer.offscreen_target(device, width, height, srgb);
@@ -1415,16 +1446,30 @@ pub(crate) fn draw_views_offscreen(
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("offscreen views overlay"),
             });
-        crate::overlay::record_overlay_on(
-            overlay,
-            device,
-            &mut encoder,
-            Some(&target.texture),
-            &target.view,
-            format,
-            width,
-            height,
-        );
+        match window {
+            Some((window_id, is_primary)) => crate::overlay::record_overlay_for_window(
+                overlay,
+                window_id,
+                is_primary,
+                device,
+                &mut encoder,
+                Some(&target.texture),
+                &target.view,
+                format,
+                width,
+                height,
+            ),
+            None => crate::overlay::record_overlay_on(
+                overlay,
+                device,
+                &mut encoder,
+                Some(&target.texture),
+                &target.view,
+                format,
+                width,
+                height,
+            ),
+        }
         device.queue.submit([encoder.finish()]);
     }
     Ok(target)
@@ -1507,6 +1552,7 @@ struct HiddenCapture<'a> {
     frame: Option<&'a ExtractedFrame>,
     overlay: Option<&'a crate::WindowOverlay>,
     calibration: &'a crate::DisplayCalibration,
+    primary: Option<Entity>,
 }
 
 impl HiddenCapture<'_> {
@@ -1528,19 +1574,38 @@ impl HiddenCapture<'_> {
             wgpu::TextureFormat::Rgba8Unorm
         };
         let (w, h) = (s.config.width.max(1), s.config.height.max(1));
+        let window_id = crate::draw2d_windows::Draw2dWindowId::from_entity(entity);
+        let is_primary = Some(entity) == self.primary;
         // Hidden windows still serve agent screenshots of what they would show: the
         // composited ECS views (full pipeline, rendered offscreen at the surface size)
         // plus the UI overlay — or clear + overlay.
         let result = if let Some(frame) = self.frame {
-            render_views_offscreen(self.device, runtime, frame, format, (w, h), self.overlay)
+            render_views_offscreen_for_window(
+                self.device,
+                runtime,
+                frame,
+                format,
+                (w, h),
+                self.overlay,
+                Some((window_id, is_primary)),
+            )
         } else {
-            crate::offscreen::clear_to_pixels_format(self.device, self.clear, w, h, format, self.overlay)
-                .map(|rgba| crate::CapturedImage {
-                    width: w,
-                    height: h,
-                    rgba,
-                })
-                .map_err(|e| e.to_string())
+            crate::offscreen::clear_to_pixels_format_for_window(
+                self.device,
+                self.clear,
+                w,
+                h,
+                format,
+                self.overlay,
+                window_id,
+                is_primary,
+            )
+            .map(|rgba| crate::CapturedImage {
+                width: w,
+                height: h,
+                rgba,
+            })
+            .map_err(|e| e.to_string())
         };
         // No swapchain, so no display stage: the calibrated capture applies the SDR
         // curve on the CPU (the same function as `display.wgsl`).
@@ -1765,6 +1830,7 @@ pub(crate) fn render_windows(
         // Occluded / silent workspace: presenting can block on vsync. Serve screenshots from an
         // offscreen target and still run the UI overlay so agent captures include runtime UI.
         if !screenshots.is_empty() {
+            let primary = surfaces.primary_entity();
             for (entity, s) in &surfaces.surfaces {
                 let offscreen = HiddenCapture {
                     device: &device,
@@ -1772,6 +1838,7 @@ pub(crate) fn render_windows(
                     frame: frame.map(|f| &**f),
                     overlay: overlay.as_deref(),
                     calibration: &calibration,
+                    primary,
                 };
                 offscreen.serve(*entity, s, &mut screenshots, &mut runtime.0);
             }
@@ -1827,6 +1894,7 @@ pub(crate) fn render_windows(
                 frame_gen_present::FrameGenWindow {
                     device: &device,
                     entity: *entity,
+                    is_primary: Some(*entity) == primary,
                     surface: &mut *s,
                     windows: window_count,
                     frame: frame.map(|f| &**f),
@@ -2059,8 +2127,10 @@ pub(crate) fn render_windows(
         if let Some(o) = overlay.as_deref()
             && !splash_covers
         {
-            crate::overlay::record_overlay_on(
+            crate::overlay::record_overlay_for_window(
                 o,
+                crate::draw2d_windows::Draw2dWindowId::from_entity(*entity),
+                Some(*entity) == primary,
                 &device,
                 &mut present_encoder,
                 draw_texture.as_ref(),
@@ -2229,6 +2299,7 @@ pub(crate) fn render_windows(
             frame: frame.map(|f| &**f),
             overlay: overlay.as_deref(),
             calibration: &calibration,
+            primary,
         };
         for entity in &refused {
             if let Some(s) = surfaces.surfaces.get(entity) {
@@ -3095,6 +3166,79 @@ mod tests {
         assert!(max_c > 10, "scene too dark: max={max_c}");
     }
 
+    #[test]
+    fn render_views_offscreen_for_window_passes_window_id_and_primary() {
+        use crate::draw2d_windows::Draw2dWindowId;
+        use std::sync::{Arc, Mutex};
+
+        struct RecordingOverlay(Arc<Mutex<Vec<(Draw2dWindowId, bool, bool)>>>);
+        impl OverlayDraw for RecordingOverlay {
+            fn draw(
+                &mut self,
+                _: &RenderDevice,
+                _: &mut wgpu::CommandEncoder,
+                _: &wgpu::TextureView,
+                _: wgpu::TextureFormat,
+                _: u32,
+                _: u32,
+            ) {
+            }
+
+            fn draw_for_window_with_target(
+                &mut self,
+                window: Draw2dWindowId,
+                is_primary: bool,
+                _: &RenderDevice,
+                _: &mut wgpu::CommandEncoder,
+                _: &wgpu::TextureView,
+                target: Option<&wgpu::Texture>,
+                _: wgpu::TextureFormat,
+                _: u32,
+                _: u32,
+            ) {
+                self.0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push((window, is_primary, target.is_some()));
+            }
+        }
+
+        let device = crate::test_device();
+        let mut runtime = RuntimeRenderer::default();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let mut overlay = WindowOverlay::default();
+        overlay.set(Box::new(RecordingOverlay(seen.clone())));
+        let frame = extracted_with_quad();
+        let a = Draw2dWindowId::from_raw(11);
+        let b = Draw2dWindowId::from_raw(22);
+
+        let _ = render_views_offscreen_for_window(
+            &device,
+            &mut runtime.0,
+            &frame,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            (32, 32),
+            Some(&overlay),
+            Some((a, true)),
+        )
+        .expect("primary offscreen");
+        let _ = render_views_offscreen_for_window(
+            &device,
+            &mut runtime.0,
+            &frame,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            (32, 32),
+            Some(&overlay),
+            Some((b, false)),
+        )
+        .expect("secondary offscreen");
+
+        assert_eq!(
+            *seen.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
+            vec![(a, true, true), (b, false, true)]
+        );
+    }
+
     /// ADR-10923 (R38): the one-call windowless benchmark updates the app and draws its window
     /// views and overlay once per warm-up and measured frame, and reports one sample per measured
     /// frame; without `overlay` the HUD is not drawn.
@@ -3156,6 +3300,38 @@ mod tests {
         assert_eq!(report.frames, 1);
         assert_eq!(HITS.load(Ordering::SeqCst), 7, "no overlay asked, none drawn");
         assert_eq!(app.world().resource::<Updates>().0, 8);
+    }
+
+    /// ADR-12512: the headless view draw draws the window views (and the overlay when asked) once
+    /// per app frame in a headless app's `Render`, and stops when told.
+    #[test]
+    fn the_headless_view_draw_draws_every_app_frame_until_stopped() {
+        use crate::headless_draw::HeadlessViewDraw;
+        static HITS: AtomicUsize = AtomicUsize::new(0);
+        let mut app = App::new();
+        let mut overlay = WindowOverlay::default();
+        overlay.set(Box::new(CountingOverlay { hits: &HITS }));
+        let mut draw = HeadlessViewDraw::default();
+        draw.start(64, 48, true).expect("valid size");
+        app.insert_resource(crate::test_device())
+            .insert_resource(RuntimeRenderer::default())
+            .insert_resource(extracted_with_quad())
+            .insert_resource(overlay)
+            .insert_resource(draw)
+            .add_systems(Update, crate::headless_draw::draw_headless_views);
+        for _ in 0..4 {
+            app.update();
+        }
+        let draw = app.world().resource::<HeadlessViewDraw>();
+        assert_eq!((draw.frames(), draw.error()), (4, None), "one draw per app frame");
+        assert_eq!(HITS.load(Ordering::SeqCst), 4, "the overlay draws on every frame");
+        app.world_mut().resource_mut::<HeadlessViewDraw>().stop();
+        app.update();
+        assert_eq!(
+            app.world().resource::<HeadlessViewDraw>().frames(),
+            4,
+            "stopped: no draw"
+        );
     }
 
     #[test]

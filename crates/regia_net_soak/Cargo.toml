@@ -30,6 +30,8 @@ regia_net = { path = "../regia_net", default-features = false }
 regia_detsim = { workspace = true }
 # The time harness (`timed`, ADR-8185) runs ECS worlds; regia_net already depends on it.
 regia_ecs = { workspace = true, optional = true }
+# The `lockstep-mix+pause` row drives the pause ledger's controls (ADR-11575); regia_net depends on it.
+regia_rules = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tracing = { workspace = true }

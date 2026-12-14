@@ -107,6 +107,9 @@ pub use regia_xr as xr;
 #[cfg(feature = "client")]
 pub use regia_platform::request_clean_exit;
 
+/// Raw keyboard, pointer, touch and gamepad input and action mapping.
+pub use regia_input as input;
+
 use regia_app::prelude::*;
 
 #[cfg(feature = "client")]
@@ -327,6 +330,19 @@ impl Plugin for DefaultPlugins {
         {
             app.insert_resource(regia_net::session::NetManifestFile(file));
         }
+        #[cfg(all(target_os = "android", feature = "dev-assets"))]
+        if let Some(remote) = app
+            .world()
+            .get_resource::<regia_framework::dev_launch::DevLaunch>()
+            .and_then(|launch| launch.remote_assets.clone())
+        {
+            match regia_asset::dev_source::RemoteCache::new(remote.port, remote.token) {
+                Ok(remote) => {
+                    app.insert_resource(regia_asset::dev_source::DevSource::Remote(remote));
+                }
+                Err(error) => tracing::warn!(target: "regia", %error, "remote dev assets refused"),
+            }
+        }
         app.add_plugins(regia_asset::AssetPlugin { settings });
         // Chunk states and delivery (spec 40); does nothing without a content manifest.
         app.add_plugins((
@@ -357,6 +373,7 @@ impl Plugin for DefaultPlugins {
         app.add_plugins(regia_audio::DspGraphPlugin::default());
         // Footsteps from animation foot notifies (ADR-2442); idle without a `FootstepBank`.
         app.add_plugins(regia_framework::footsteps::FootstepPlugin);
+        app.add_plugins(regia_framework::notify_bindings::NotifyBindingsPlugin);
         #[cfg(feature = "ui")]
         app.add_plugins(regia_ui::UiPlugin {
             load_project_assets: true,
@@ -441,6 +458,13 @@ fn asset_settings(app: &App) -> regia_asset::AssetServerSettings {
     #[cfg(target_os = "android")]
     {
         let mut settings = regia_asset::AssetServerSettings::default();
+        if let Some(handle) = app.world().get_resource::<regia_platform::AndroidAppHandle>()
+            && let Some(root) = handle.0.internal_data_path()
+        {
+            // Local pushed overrides need a writable app-private cache; Android's process
+            // working directory is not a project directory.
+            settings.project_root = root;
+        }
         if let Some(dir) = android_content_dir(app) {
             settings.content_dir = Some(dir);
         }
@@ -1075,12 +1099,10 @@ fn json_log_layer() -> Option<regia_core::log::ExtraLogLayer> {
         );
         return None;
     }
-    let mut options = regia_telemetry::JsonLayerOptions::default();
-    // `REGIA_TELEMETRY=ship` filters the file too (ADR-8417); the other levels leave the
-    // JSON log as it was (it writes what the host's filter passes).
-    if regia_telemetry::TelemetryLevel::from_env() == Some(regia_telemetry::TelemetryLevel::Ship) {
-        options.level = regia_telemetry::TelemetryLevel::Ship;
-    }
+    // Apply `REGIA_TELEMETRY` (`normal`, `verbose`, `ship`) to the JSON log file so `normal`
+    // and `ship` filter `REGIA_JSON_LOG` the same way they filter the telemetry sink (ADR-8417,
+    // ADR-11557).
+    let options = regia_telemetry::JsonLayerOptions::default().with_env();
     match regia_telemetry::json_layer(&path, options) {
         Ok((layer, guard)) => {
             store_json_guard(guard);
@@ -2443,6 +2465,53 @@ mod audio_config_tests {
             "a forward parent is rejected"
         );
         let _ = std::fs::remove_dir_all(&invalid);
+    }
+
+    /// KI-CR-002: `REGIA_TELEMETRY=normal` filters `REGIA_JSON_LOG` the same way it filters the
+    /// telemetry sink (dropping ordinary INFO records while keeping WARN/ERROR and always-targets).
+    #[test]
+    fn ki_cr_002_normal_telemetry_filters_regia_json_log() {
+        const CHILD: &str = "REGIA_KI_CR_002_JSON_LOG_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let dir = regia_test_utils::unique_temp_dir("ki-cr-002-normal");
+            let log_path = dir.join("normal.jsonl");
+            let status = std::process::Command::new(std::env::current_exe().expect("test exe"))
+                .args([
+                    "--exact",
+                    "audio_config_tests::ki_cr_002_normal_telemetry_filters_regia_json_log",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env("REGIA_TELEMETRY", "normal")
+                .env(regia_core::log::JSON_LOG_ENV, &log_path)
+                .status()
+                .expect("spawn child");
+            assert!(status.success(), "child exited with {status}");
+            let text = std::fs::read_to_string(&log_path).expect("read jsonl");
+            let _ = std::fs::remove_dir_all(&dir);
+            assert!(
+                !text.contains("info dropped at normal"),
+                "REGIA_TELEMETRY=normal must filter ordinary INFO from REGIA_JSON_LOG: {text}"
+            );
+            assert!(text.contains("session kept"), "{text}");
+            assert!(text.contains("warn kept"), "{text}");
+            return;
+        }
+        let extra = super::json_log_layer();
+        assert!(extra.is_some(), "json log layer");
+        let _guard = regia_core::log::init_with_layer(
+            regia_core::log::LogConfig {
+                filter: "info".into(),
+                panic_hook: false,
+                ..regia_core::log::LogConfig::default()
+            },
+            extra,
+        )
+        .expect("init logging");
+        tracing::info!(target: "regia_render", "info dropped at normal");
+        tracing::info!(target: "regia::session", "session kept");
+        tracing::warn!(target: "game::audio", "warn kept");
+        super::flush_json_log();
     }
 }
 

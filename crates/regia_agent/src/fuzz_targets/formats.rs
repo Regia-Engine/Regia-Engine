@@ -354,6 +354,16 @@ pub(super) fn targets() -> Vec<FuzzTarget> {
             || LIGHTMAP_LEVEL_SEED.into(),
             lightmap_level_load,
         ),
+        // Scene format v16 (ADR-12507): the saved Outliner folders and creation ordinals and a
+        // light's layer mask, through the scene reader and the reflected decode of each record.
+        text(
+            "scene.outliner",
+            None,
+            regia_scene::format::SCENE_FORMAT_VERSION,
+            true,
+            || OUTLINER_LEVEL_SEED.into(),
+            outliner_level_load,
+        ),
         // regia_render (reflected components)
         text(
             "primitive",
@@ -1040,8 +1050,9 @@ pub(super) fn targets() -> Vec<FuzzTarget> {
                     .map_err(e)
             },
         ),
-        // A v6 sequence with event tracks, a locked track and a muted event track (ADR-8105 row
-        // (c)), so mutations reach the v6 shapes (`seq.example.ron` stays the player target's).
+        // A v7 sequence with event tracks, a locked track, a muted event track (ADR-8105 row (c))
+        // and an explicit length (ADR-12509), so mutations reach the v6 and v7 shapes
+        // (`seq.example.ron` stays the player target's).
         text(
             "sequence-events",
             Some("sequence"),
@@ -1306,6 +1317,18 @@ pub(super) fn targets() -> Vec<FuzzTarget> {
                 let def =
                     regia_audio::dsp_graph::AudioGraphDef::from_ron(s).map_err(|err| err.to_string())?;
                 def.to_ron().map_err(|err| err.to_string())
+            },
+        ),
+        text(
+            "notify_map_ron",
+            Some("notify-map"),
+            regia_framework::notify_bindings::NOTIFY_MAP_VERSION,
+            true,
+            || include_str!("../../tests/fixtures/format-corpus/notify-map/v1.ron").into(),
+            |s| {
+                regia_framework::notify_bindings::NotifyMap::from_ron(s)
+                    .and_then(|map| map.to_ron())
+                    .map_err(e)
             },
         ),
     ]
@@ -1690,6 +1713,61 @@ fn lightmap_level_load(s: &str) -> Result<String, String> {
             ReflectCodec::new(&registry)
                 .from_ron_typed(raw.get_ron(), registration)
                 .map_err(e)?;
+        }
+    }
+    file.to_ron_string().map_err(e)
+}
+
+/// The seed of `scene.outliner`: a v16 level with an empty folder, an ordinal and a layer mask.
+const OUTLINER_LEVEL_SEED: &str = r#"SceneFile(
+    format_version: 16,
+    entities: [
+        (
+            guid: "00000000-0000-0000-0000-0000000000b1",
+            name: Some("Lamp"),
+            components: {
+                "regia_scene::components::EditorFolder": (path: "Lights/Street"),
+                "regia_scene::components::CreationOrdinal": (2),
+                "regia_render::lights::LightLayers": (mask: 5),
+            },
+        ),
+    ],
+    resources: {
+        "regia_scene::level_folders::LevelFolders": (paths: ["Empty", "Lights/Spare"]),
+    },
+)
+"#;
+
+/// A v16 level's load: the scene reader (migrations included), the folder list, and every saved
+/// creation ordinal and light layer mask decoded through reflection; then the scene is written again.
+fn outliner_level_load(s: &str) -> Result<String, String> {
+    let file = regia_scene::format::SceneFile::from_ron_str(s).map_err(e)?;
+    if let Some(folders) = regia_scene::level_folders::LevelFolders::from_scene(&file) {
+        folders.map_err(e)?;
+    }
+    let mut registry = TypeRegistry::default();
+    registry.register::<regia_scene::components::CreationOrdinal>();
+    registry.register::<regia_render::LightLayers>();
+    let records = [
+        (
+            "regia_scene::components::CreationOrdinal",
+            std::any::TypeId::of::<regia_scene::components::CreationOrdinal>(),
+        ),
+        (
+            "regia_render::lights::LightLayers",
+            std::any::TypeId::of::<regia_render::LightLayers>(),
+        ),
+    ];
+    for (path, id) in records {
+        let registration = registry
+            .get(id)
+            .ok_or_else(|| format!("{}{path} is not registered", super::BUG_PREFIX))?;
+        for entity in &file.entities {
+            if let Some(raw) = entity.components.get(path) {
+                ReflectCodec::new(&registry)
+                    .from_ron_typed(raw.get_ron(), registration)
+                    .map_err(e)?;
+            }
         }
     }
     file.to_ron_string().map_err(e)

@@ -75,6 +75,19 @@ clean again). Save one document by its id:
 { "method": "editor.levels_open", "params": { "op": "save", "document": "<id from the list>" } }
 ```
 
+An `open` answer adds `opened: { document, level, placements, placement_guids, framed_at }`: how many inline
+placements of that level the host has, their guids, and the placement whose world transform frames the level
+(`null` when it opens at its own coordinates). With more than one placement, name the one to frame it at.
+If the level is already open, close it first (save any edits before closing), then reopen with the chosen guid:
+
+```json
+{ "method": "editor.levels_open", "params": { "op": "close", "level": "assets/levels/town_a.level.ron" } }
+{ "method": "editor.levels_open", "params": { "op": "open", "path": "assets/levels/town_a.level.ron", "placement": "<guid from placement_guids>" } }
+```
+
+A guid that is not an inline placement of that level in the host is refused (`placement_not_found`) and nothing
+opens. While a framed level is open, every inline copy of it in the host is held back.
+
 `written` lists the files written: only that document's file, and none when its bytes were already the same.
 File ▸ Save still saves the host and its layer files (each file only when its bytes changed).
 
@@ -125,6 +138,7 @@ alone and `layer_lock_glyph` the lock glyph for a member's row.
 | `no_host_level` | No level is open. |
 | `level_already_open` | The level is the host or is already open beside it. |
 | `level_not_open` | The level named by `close` or `set` is not open. |
+| `placement_not_found` | `open` named a `placement` that is not an inline placement of that level in the host level. |
 | `host_level` | `close` named the host level. |
 | `level_dirty` | `close` of a level with unsaved changes, without `discard`. |
 | `document_unknown` | `save` named a document id that is not open. |
@@ -133,7 +147,7 @@ alone and `layer_lock_glyph` the lock glyph for a member's row.
 
 ## Known limits
 
-- A level opened beside the host opens at the host's one inline placement of it (that placement's world transform). With no placement, or more than one, it opens at its own coordinates. The file keeps the level's own coordinates (ADR-10467).
+- A level opened beside the host opens at the host's one inline placement of it (that placement's world transform). With no placement, or more than one and no `placement` named, it opens at its own coordinates; the `open` answer's `opened.placements` says which case applied (ADR-12418). The file keeps the level's own coordinates (ADR-10467).
 - Under a floating origin that frame already includes the host's one shift, and the opened roots stay in file meters, so the level draws on the placement (ADR-10522). A root created while the level is open is parented under the same frame; its stored translation stays the file coordinate. Break refuses the stand-in fill marker this open inserts (`not_placed`), so the host keeps the placement. Breaking an already-filled copy drops the session hide from the former members.
 - A shape or actor created in that active level (`editor.create_entity`, Create ▸ Shape) draws at the viewport point. The file stores the offset from the placement, so a later open and the host's inline fill put it back on that point (ADR-10648).
 - Undo of a break of an already-filled copy, while the level is still open beside the host, hides the new copy again for the rest of the session (ADR-10648).

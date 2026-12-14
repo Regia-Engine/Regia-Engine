@@ -8,6 +8,7 @@ use std::path::Path;
 use regia_asset::{AssetId, MetaSidecar, Provenance, ProvenanceTool, ReviewerState, meta_path_for};
 use regia_ecs::prelude::*;
 use regia_editor::content::{ContentBrowserState, content_browser_panel};
+use regia_editor::content_provenance::ProvenanceBadges;
 
 /// Text drawn in one egui frame.
 fn frame_text(ctx: &egui::Context, mut draw: impl FnMut(&mut egui::Ui)) -> String {
@@ -55,12 +56,27 @@ fn browser_world(root: &Path) -> (World, ContentBrowserState) {
     (world, state)
 }
 
-fn draw(world: &mut World, state: &mut ContentBrowserState, ctx: &egui::Context) -> String {
+fn draw_once(world: &mut World, state: &mut ContentBrowserState, ctx: &egui::Context) -> String {
     let mut open = world
         .remove_resource::<regia_editor::level_io::OpenLevel>()
         .expect("open level");
     let text = frame_text(ctx, |ui| content_browser_panel(ui, world, state, &mut open));
     world.insert_resource(open);
+    text
+}
+
+/// Draws until the badge worker has delivered every row on screen (the panel reads `.meta` files
+/// off the UI thread, so the first frame of a generation shows no badges).
+fn draw(world: &mut World, state: &mut ContentBrowserState, ctx: &egui::Context) -> String {
+    let mut text = draw_once(world, state, ctx);
+    for _ in 0..8 {
+        let mut badges = world.resource_mut::<ProvenanceBadges>();
+        if !badges.pending() {
+            break;
+        }
+        badges.finish();
+        text = draw_once(world, state, ctx);
+    }
     text
 }
 
@@ -157,5 +173,51 @@ fn rows_show_maker_review_state_and_policy_errors() {
     regia_editor::content_index::invalidate(&mut world);
     let text = draw(&mut world, &mut state, &ctx);
     assert!(text.contains("config/provenance.ron is invalid"), "{text}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// AST-25: the panel reads no `.meta` on the UI thread for a badge. The first frame of a
+/// generation queues the rows on screen for a worker and draws them without badges; once the
+/// worker delivers, the badges show and every read was the worker's.
+#[test]
+fn provenance_badges_read_meta_off_the_ui_thread() {
+    let root = regia_test_utils::unique_temp_dir("asset_browser_provenance_worker");
+    for name in ["a", "b", "c"] {
+        asset(
+            &root,
+            &format!("assets/{name}.material.ron"),
+            Some(Provenance {
+                tool: ProvenanceTool::Agent,
+                ..Provenance::default()
+            }),
+        );
+    }
+    let (mut world, mut state) = browser_world(&root);
+    let ctx = egui::Context::default();
+    let first = draw_once(&mut world, &mut state, &ctx);
+    {
+        let badges = world.resource::<ProvenanceBadges>();
+        assert_eq!(badges.reads, 0, "the first frame read no .meta for a badge");
+        assert!(badges.pending(), "a worker reads the rows on screen");
+    }
+    assert!(
+        !first.contains("review pending"),
+        "no badge before the worker delivers\n{first}"
+    );
+    let text = draw(&mut world, &mut state, &ctx);
+    for name in ["a", "b", "c"] {
+        assert!(
+            line_with(&text, &format!("{name}.material.ron")).contains("agent \u{b7} review pending"),
+            "{text}"
+        );
+    }
+    let badges = world.resource::<ProvenanceBadges>();
+    assert_eq!(badges.ui_reads, 0, "no .meta read on the UI thread");
+    assert_eq!(badges.worker_reads, 3, "the worker read each row once");
+    assert!(!badges.pending());
+    // Later frames of the same generation reuse the badges: no new reads anywhere.
+    draw_once(&mut world, &mut state, &ctx);
+    let badges = world.resource::<ProvenanceBadges>();
+    assert_eq!((badges.reads, badges.ui_reads), (3, 0));
     let _ = std::fs::remove_dir_all(&root);
 }

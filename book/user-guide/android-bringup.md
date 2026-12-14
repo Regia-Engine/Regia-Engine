@@ -150,6 +150,26 @@ Use `--suspend-with screen` on a phone with a PIN: the HOME key on the lock scre
 background the app. The tool turns *stay awake while plugged in* on for the run and restores it
 afterwards.
 
+To check starts and stops as well, add start/stop cycles. Each cycle starts a new process (cold
+start), sends it home, brings it back, and stops it:
+
+```sh
+cargo xtask android-lifecycle --package <id> --cycles 0 --rotations 0 \
+    --start-stop-cycles 50 [--stop-with back|force-stop] [--report lifecycle.json]
+```
+
+- `--stop-with back` (the default) presses BACK: the activity finishes and the engine ends its
+  process. `--stop-with force-stop` uses `am force-stop` instead.
+- A start counts only if the engine logs `regia lifecycle: Started` (a new process), `Resumed` and
+  its first frame. A stop counts only if the process is gone before `--timeout-secs`.
+- The tool counts completed cycles and crashes. A crash, a missing marker or a stop that leaves the
+  process running ends that cycle only. The tool force-stops the app and starts the next cycle cold.
+- The run passes only if every cycle completes and the crash counter is 0. The report's
+  `start_stop` object holds the counters (`completed`, `crashes`, `graceful_stops`). It also lists
+  each cycle: pid, steps done, start/resume/stop times, crash lines and failure. The times are
+  measurements; the verdict does not use them.
+- This phase stops the app, so it runs after the rotations and the final PSS sample.
+
 The full pass (install, lifecycle, Mobile Low and High, optional DO27 map, 20-minute thermal run)
 is documented on the [Android](android.md) page:
 
@@ -196,6 +216,8 @@ Messages are quoted from the tools. Where a message ends in a command, run it.
 | `cannot reach the app's agent (is it running? ...)` from `android-pass` | The app is not running or the endpoint file is stale. | `regia install-android --project <game> --attach`, then run the pass again. |
 | `<id> is not installed on S` from `android-lifecycle` | No APK on the device. | `regia install-android --project <game> --no-logcat`. |
 | Lifecycle fails with a missing marker (`Suspended`/`Resumed`) | Locked phone, so HOME did not background the app. | Add `--suspend-with screen`. |
+| `stop: the app's process (pid N) was still running at the deadline` | BACK did not finish the activity: something else had focus, or the game handles BACK itself. | Look at the cycle's logcat. To check only start and resume, use `--stop-with force-stop`. |
+| ``start: timed out waiting for `regia lifecycle: Started` `` | The new process never reached its first resume: the screen is locked, or the app died at launch without a crash line the tool recognizes. | Unlock the phone (or add `--suspend-with screen`), then `adb logcat -d -b crash`. |
 | `release signing requested but no [platforms.android] keystore` | `--profile shipping` without a keystore. | Set the `env:` keystore variables ([Packaging](packaging.md)), or use the dev profile. |
 | Frame time rises over a long session | Thermal throttling; the governor lowers the render scale. | `render.get_profile` shows `thermal`; see [Android](android.md). |
 

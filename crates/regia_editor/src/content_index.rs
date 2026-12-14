@@ -67,6 +67,11 @@ pub struct WorldStates {
     pub modified: BTreeSet<String>,
     /// Assets with a finding in the last validator run.
     pub problems: BTreeSet<String>,
+    /// Assets the orphan validator finds unreachable from the project's roots
+    /// ([`crate::content_unused::UnusedAssets`]).
+    pub unused: BTreeSet<String>,
+    /// The assets opened most recently ([`crate::content_unused::RecentAssets`]).
+    pub recent: BTreeSet<String>,
 }
 
 /// The facts of every asset for one (generation, world revision, references read) key.
@@ -487,13 +492,15 @@ pub struct ContentFilter {
     pub tags: Vec<String>,
     /// States.
     pub states: Vec<AssetState>,
+    /// The user's own chips that are on ([`crate::content_chips`]); each adds its query's words.
+    pub custom: Vec<crate::content_chips::FilterChip>,
 }
 
 impl ContentFilter {
     /// Whether no chip is on.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.kinds.is_empty() && self.tags.is_empty() && self.states.is_empty()
+        self.kinds.is_empty() && self.tags.is_empty() && self.states.is_empty() && self.custom.is_empty()
     }
 
     /// The search words of the chips (`type:mesh tag:biome=desert is:modified`).
@@ -503,6 +510,7 @@ impl ContentFilter {
         words.extend(self.kinds.iter().map(|kind| format!("type:{kind}")));
         words.extend(self.tags.iter().map(|tag| format!("tag:{tag}")));
         words.extend(self.states.iter().map(|state| format!("is:{}", state.name())));
+        words.extend(self.custom.iter().map(|chip| chip.query.trim().to_string()));
         words.join(" ")
     }
 
@@ -536,6 +544,28 @@ impl ContentFilter {
     /// Turns a tag chip on or off.
     pub fn toggle_tag(&mut self, tag: &str) {
         toggle_word(&mut self.tags, tag);
+    }
+
+    /// Turns one of the user's own chips on or off (matched by name). Returns whether it is on.
+    pub fn toggle_custom(&mut self, chip: crate::content_chips::FilterChip) -> bool {
+        match self.custom.iter().position(|c| c.name == chip.name) {
+            Some(at) => {
+                self.custom.remove(at);
+                false
+            }
+            None => {
+                self.custom.push(chip);
+                true
+            }
+        }
+    }
+
+    /// Shows only `chip`: every other chip, built-in or own, goes off.
+    pub fn solo_custom(&mut self, chip: crate::content_chips::FilterChip) {
+        *self = Self {
+            custom: vec![chip],
+            ..Self::default()
+        };
     }
 }
 
@@ -577,6 +607,16 @@ pub fn world_states(world: &World, search: &str) -> Option<WorldStates> {
         for row in &panels.problems.rows {
             states.problems.insert(row.asset.clone());
         }
+    }
+    if search.contains("is:unused")
+        && let Some(unused) = world.get_resource::<crate::content_unused::UnusedAssets>()
+    {
+        states.unused = unused.paths().clone();
+    }
+    if search.contains("is:recent")
+        && let Some(recent) = world.get_resource::<crate::content_unused::RecentAssets>()
+    {
+        states.recent = recent.paths().iter().cloned().collect();
     }
     Some(states)
 }
@@ -1118,6 +1158,8 @@ impl ContentIndex {
                 facts.set_state(AssetState::Modified, true);
             }
             facts.set_state(AssetState::Problem, self.world_states.problems.contains(rel));
+            facts.set_state(AssetState::Unused, self.world_states.unused.contains(rel));
+            facts.set_state(AssetState::Recent, self.world_states.recent.contains(rel));
             if let Some((ids, paths)) = &referenced {
                 let id = facts.meta.get("id");
                 let used = paths.contains(strip_assets(rel)) || id.is_some_and(|id| ids.contains(id));
@@ -1135,6 +1177,20 @@ impl ContentIndex {
     #[must_use]
     pub fn facts_pending(&self) -> bool {
         self.facts_job.is_some()
+    }
+
+    /// The facts [`Self::facts_for`] last built for the current index generation, when no worker
+    /// is still reading them (never reads anything; `None` until they are complete). The meaning
+    /// provider reads asset tags from them inside a frame.
+    #[must_use]
+    pub fn ready_facts(&self) -> Option<Arc<[AssetFacts]>> {
+        if self.facts_job.is_some() {
+            return None;
+        }
+        self.facts
+            .as_ref()
+            .filter(|((generation, _, _), _)| *generation == self.generation)
+            .map(|(_, facts)| Arc::clone(facts))
     }
 
     /// Starts the worker for `metas` (assets without cached facts) and `rons` (`.ron` assets
@@ -1335,6 +1391,7 @@ pub fn panel_view(world: &mut World, state: &ContentBrowserState) -> (Arc<[Strin
         || state.search.clone(),
         |filter| filter.search_text(&state.search),
     );
+    crate::content_unused::sync_unused(world, &search, false);
     let states = world_states(world, &search);
     let mut index = world.get_resource_or_insert_with(ContentIndex::default);
     if let Some(states) = states {
@@ -1408,6 +1465,7 @@ fn content_index_method(world: &mut World, params: &Value) -> Result<Value, RpcE
     } else {
         folder
     };
+    crate::content_unused::sync_unused(world, search, true);
     let states = world_states(world, search);
     let mut index = world.get_resource_or_insert_with(ContentIndex::default);
     if let Some(states) = states {
@@ -1549,6 +1607,7 @@ fn content_filter_method(world: &mut World, params: &Value) -> Result<Value, Rpc
         .get_resource::<crate::agent_ext::EditorProject>()
         .and_then(|project| project.root.clone());
     if let Some(root) = root {
+        crate::content_unused::sync_unused(world, &text, true);
         let states = world_states(world, &text);
         let mut index = world.get_resource_or_insert_with(ContentIndex::default);
         if let Some(states) = states {
@@ -1605,7 +1664,7 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                         kind: "string",
                         required: false,
                         description: "A search query (words, -word, type:<name>, ext:<suffix>, tag:<key>[=<value>], \
-                        is:modified|unreferenced|problem|review, meta:<key>[=<value>]; any case); matches \
+                        is:modified|unreferenced|problem|review|unused|recent, meta:<key>[=<value>]; any case); matches \
                         everywhere when set. Plain words also match tag and .meta values.",
                     },
                     ParamSchema {
@@ -1634,7 +1693,7 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                 name: "editor.content_filter",
                 tool: "content_filter",
                 description: "The Content Browser's Filter menu chips: asset kinds, tags and states (modified, \
-                unreferenced, problem, review). Each given list replaces that group; chips widen within a group \
+                unreferenced, problem, review, unused, recent). Each given list replaces that group; chips widen within a group \
                 and narrow across groups, and combine with the typed search. Without params it reports the \
                 chips. With a project open it also answers the choices and the assets the chips (plus \
                 `search`) list.",
@@ -1656,7 +1715,7 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                         name: "states",
                         kind: "array",
                         required: false,
-                        description: "States: modified, unreferenced, problem, review.",
+                        description: "States: modified, unreferenced, problem, review, unused, recent.",
                     },
                     ParamSchema {
                         name: "clear",

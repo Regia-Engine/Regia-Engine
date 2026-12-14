@@ -461,9 +461,10 @@ Acceptance, as the maintainers read it: `cargo test -p regia_scene -p regia_asse
 
 Source-control integration (changelist decoding, status icons, pre-submit viewers) — the files are plain text, use
 the project's VCS. Hierarchical LOD proxies of a level. Per-instance property overrides. Networking replication of
-layer state beyond the `peers` field. A "reduced" alternative file layout. Partial-region *runtime* streaming. A
+layer state beyond the `peers` field. A "reduced" alternative file layout. Partial-region *runtime* streaming (built since by spec 78, ADR-1888). A
 conversion of existing legacy layer systems (none exists). Editor panel layout is left to the editor work item (it needs:
 a layers panel with visibility/loaded toggles, a current-set indicator, and an instance edit banner).
+The rest are parked (O-SPECOUT, ADR-10625).
 
 ### Provenance
 

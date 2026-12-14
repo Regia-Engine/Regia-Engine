@@ -320,7 +320,7 @@ files_from = [
 files_to = [
     "crates/regia_animation/src/curve.rs",
     "crates/regia_editor/src/anim/view2d.rs",
-    "crates/regia_editor/src/anim/curve_view.rs",
+    "crates/regia_editor/src/curve_widget.rs",
     "crates/regia_editor/src/anim/clip_panel.rs",
     "crates/regia_editor/src/anim/blendspace_view.rs",
     "crates/regia_editor/src/anim/sm_canvas.rs",
@@ -755,28 +755,6 @@ files_to = [
 
 [[do27]]
 crate = "ir-sim"
-path = "src/math.rs"
-lines = "1-50"
-sha = "f7e8f474094f9d17929185530871b14bb44fab54"
-mark = "as-is"
-class = "P2"
-cleared_by = "D-02"
-note = "the seven libm wrappers; doc comments name Regia's records, the crate-level dead_code allow is gone (public items)"
-files_to = ["crates/regia_detsim/src/math.rs"]
-
-[[do27]]
-crate = "ir-sim"
-path = "src/math.rs"
-lines = "52-256"
-sha = "f7e8f474094f9d17929185530871b14bb44fab54"
-mark = "adapt"
-class = "P2"
-cleared_by = "D-02"
-note = "the source-scan test became `cargo xtask det-scan`: adds powi, hypot, tanh, cbrt, mul_add and f64/Float forms (ADR-8012 A-4), drops float-less `pow` (integer pow is exact), a trailing comment no longer hides a live call, test modules end at their closing brace; pins became data in docs/ci/lockstep-closure.toml. The hover call-site test (lines 55-75) stays with plan row S-07"
-files_to = ["xtask/src/det_scan.rs"]
-
-[[do27]]
-crate = "ir-sim"
 path = "src/tick.rs"
 lines = "all"
 sha = "f7e8f474094f9d17929185530871b14bb44fab54"
@@ -810,16 +788,6 @@ mark = "adapt"
 class = "P3"
 note = "F-04 (ADR-8047): the thirteen-name system list became a parameter (`Systems<N>`, `SystemFold<N>`); the DO27 environment hooks (sample period, inject plan, armed log tick) became host-owned values; DO27 identifiers and the env var names dropped. Ring, join, report order and log line shapes unchanged"
 files_to = ["crates/regia_detsim/src/hash.rs"]
-
-[[do27]]
-crate = "ir-sim"
-path = "src/desync_hash.rs"
-lines = "345-618"
-sha = "d6ed3767703b1cabb12348cb3deb97ac27ac4fcb"
-mark = "adapt"
-class = "P3"
-note = "F-04 (ADR-8047): `Mix` and its hashing serde::Serializer; floats fold by the canonical float rule (-0.0 to +0.0, every NaN to one quiet NaN) so peers do not report a false split; every other word is DO27's (pinned in `mix_words_are_pinned`)"
-files_to = ["crates/regia_detsim/src/hash/mix.rs"]
 
 [[do27]]
 crate = "ir-sim"
@@ -885,16 +853,6 @@ note = "F-04 (ADR-8047): test bodies unchanged (rustfmt line breaks, one clippy 
 files_to = ["crates/regia_detsim/src/hash/tests.rs"]
 
 # F-04 follow-up desync-hash-float-rule (ADR-8078): DO27's NET_DESYNC2 canonical float rule, read at DO27 work branch net_desync2.
-
-[[do27]]
-crate = "ir-sim"
-path = "src/desync_hash.rs"
-lines = "345-363"
-sha = "7a751bac91aa36cb0a3e3df718fbce1c9ba52ff8"
-mark = "as-is"
-class = "P3"
-note = "ADR-8078: `canonical_f32_bits` and `canonical_f64_bits`, bodies and the two-line doc as-is; added `pub const`, `#[inline]` and doc lines; the use sites (DO27 lines 380 and 484) are DO27's calls in `Mix::f32` and `serialize_f64`. Class P3 per D-02 (docs/do27-port-review.md row F-04)"
-files_to = ["crates/regia_detsim/src/hash/mix.rs"]
 
 [[do27]]
 crate = "ir-sim"
@@ -1038,8 +996,7 @@ cleared_by = "D-02"
 note = "regia-absorb-1. The gates, integrate_pose's loop, flat_shot_impact_ms and the test body are DO27's; the model is a RateModel trait instead of hover::step_physics with HoverPhysicsParams::default() (S-07 ports the hover step), the gates are a RateGates setting with DO27's values as the default, and .powi(2) became a product (ADR-8012 A-4). The test runs on the engine's reference vehicle (ADR-8046)"
 files_to = ["crates/regia_detsim/src/golden/rate_gate.rs", "crates/regia_detsim/tests/det_golden.rs"]
 
-# F-06 det-ids-broadphase (ADR-8048): `regia_detsim::ids` and `regia_detsim::broadphase`. These four rows replace the
-# draft rows `planned = "F-06"` of the do27-port-manifest lane (ADR-8041) when both are merged.
+# Entity ID allocator source record (ADR-8048); broadphase code has no source-table record.
 
 [[do27]]
 crate = "ir-sim"
@@ -1051,27 +1008,6 @@ class = "P2"
 cleared_by = "D-02"
 note = "named issues: the u16 fresh cursor saturated at u16::MAX, so alloc looped forever once a full-width cap was used up (cursor now u64); live_count walked the bitset (now a counter). The 256 default cap is gone (the cap is the constructor setting), the id width is a type parameter (u16 or u32), a per-id generation and DetHandle are added, the bitset grows on demand. Renamed EntityIdAllocator -> DetIdAllocator, max_entities -> cap. Same ids for the same call sequence. Its three tests come along (one unwrap -> expect)"
 files_to = ["crates/regia_detsim/src/ids.rs"]
-
-[[do27]]
-crate = "ir-sim"
-path = "src/state.rs"
-lines = "1068-1090"
-sha = "d6ed3767703b1cabb12348cb3deb97ac27ac4fcb"
-mark = "adapt"
-class = "P3"
-note = "height bands: the band is data on BroadBody (BandExtent, no game metres copied), RuntimeEntity/class checks dropped, the tester handle in the comment dropped; bodies_on_different_floors takes a FloorRule: UndergroundOnly is the source rule bit for bit, Bands (default) also separates two outdoor bodies on stacked floors (the source's known issue)"
-files_to = ["crates/regia_detsim/src/broadphase.rs"]
-
-[[do27]]
-crate = "ir-sim"
-path = "src/state.rs"
-lines = "13734-14258"
-sha = "d6ed3767703b1cabb12348cb3deb97ac27ac4fcb"
-mark = "requirements"
-class = "P2"
-cleared_by = "D-02"
-note = "requirements only (the pair loops): every (i, j), i < j, in collider order, each pair seeing earlier pushes, and the height skip before the disc test. Reproduced by DetBroadphase and checked against for_each_contact_n2 bit for bit; no code copied"
-files_to = ["crates/regia_detsim/src/broadphase.rs"]
 
 # Plan row W-01 (wgeom-layout-mesher): regia_world_geom Stage A compat, DO27 tag regia-absorb-1 (ADR-8050).
 
@@ -1203,62 +1139,12 @@ files_to = ["crates/regia_world_geom/src/compat/fixtures/cinder_steps.rs"]
 [[do27]]
 crate = "ir-content"
 path = "src/tunnels.rs"
-lines = "1-397"
-sha = "d6ed3767703b1cabb12348cb3deb97ac27ac4fcb"
-mark = "adapt"
-class = "P3"
-note = "collision mesh, XZ index, `segment_triangle`; Stage A (spec 121 § 4, ADR-8050): arithmetic unchanged; module paths, doc comments (DO27 file and engine names dropped, missing docs added) and reasoned lint expects only; ADR-8166 (review rev-b L1, L2): named issue: std trig, sqrt and float min/max/clamp are not bit-stable across hosts, so they call `regia_detsim::math` (libm 0.2.16) and `regia_detsim::float::det_*`, as DO27's DET_FLOAT change does (DO27 int/v020 039e5a64); new source tag pending regia-absorb-2; superseded_by: the W-02 rows at regia-absorb-2 (e6c84ba6d, ADR-8167) below; this row records the regia-absorb-1 copy"
-files_to = ["crates/regia_world_geom/src/compat/mesh.rs"]
-
-[[do27]]
-crate = "ir-content"
-path = "src/tunnels.rs"
-lines = "676-1428"
-sha = "d6ed3767703b1cabb12348cb3deb97ac27ac4fcb"
-mark = "adapt"
-class = "P3"
-note = "ceiling clamp, disc wall push, nav overlay, synthetic meshes (behind `cfg(test)` or the `fixtures` feature); Stage A (spec 121 § 4, ADR-8050): arithmetic unchanged; module paths, doc comments (DO27 file and engine names dropped, missing docs added) and reasoned lint expects only; ADR-8166 (review rev-b L1, L2): named issue: std trig, sqrt and float min/max/clamp are not bit-stable across hosts, so they call `regia_detsim::math` (libm 0.2.16) and `regia_detsim::float::det_*`, as DO27's DET_FLOAT change does (DO27 int/v020 039e5a64); new source tag pending regia-absorb-2; superseded_by: the W-02 rows at regia-absorb-2 (e6c84ba6d, ADR-8167) below; this row records the regia-absorb-1 copy"
-files_to = ["crates/regia_world_geom/src/compat/mesh.rs"]
-
-[[do27]]
-crate = "ir-content"
-path = "src/tunnels.rs"
-lines = "398-675"
-sha = "d6ed3767703b1cabb12348cb3deb97ac27ac4fcb"
-mark = "adapt"
-class = "P3"
-note = "named issue: the T3 query replaces `query_ground` in Stage B (work item W-11); Stage A copies it unchanged because `TerrainSampler::sample_floor` calls it. Stage A (spec 121 § 4, ADR-8050): arithmetic unchanged; module paths, doc comments (DO27 file and engine names dropped, missing docs added) and reasoned lint expects only; superseded_by: the W-02 rows at regia-absorb-2 (e6c84ba6d, ADR-8167) below; this row records the regia-absorb-1 copy"
-files_to = ["crates/regia_world_geom/src/compat/ground.rs"]
-
-[[do27]]
-crate = "ir-content"
-path = "src/tunnels.rs"
 lines = "1430-1785"
 sha = "d6ed3767703b1cabb12348cb3deb97ac27ac4fcb"
 mark = "as-is"
 class = "P3"
 note = "the module's tests, asserts unchanged, in one file beside `compat::mesh` and `compat::ground`; superseded_by: the W-02 rows at regia-absorb-2 (e6c84ba6d, ADR-8167) below; this row records the regia-absorb-1 copy"
 files_to = ["crates/regia_world_geom/src/compat/tunnels_tests.rs"]
-
-[[do27]]
-crate = "ir-content"
-path = "src/heightmap.rs"
-lines = "all"
-sha = "d6ed3767703b1cabb12348cb3deb97ac27ac4fcb"
-mark = "adapt"
-class = "P3"
-note = "`HeightGrid`, `TerrainSampler` (5 m `i / n` grid, Stage A only), the floor calls (lines 273-360); Stage A (spec 121 § 4, ADR-8050): arithmetic unchanged; module paths, doc comments (DO27 file and engine names dropped, missing docs added) and reasoned lint expects only; ADR-8166 (review rev-b L1, L2): named issue: std trig, sqrt and float min/max/clamp are not bit-stable across hosts, so they call `regia_detsim::math` (libm 0.2.16) and `regia_detsim::float::det_*`, as DO27's DET_FLOAT change does (DO27 int/v020 039e5a64); new source tag pending regia-absorb-2; superseded_by: the W-02 rows at regia-absorb-2 (e6c84ba6d, ADR-8167) below; this row records the regia-absorb-1 copy"
-files_to = ["crates/regia_world_geom/src/compat/sampler.rs"]
-
-[[do27]]
-crate = "ir-content"
-path = "src/terrain_patch.rs"
-lines = "all"
-sha = "d6ed3767703b1cabb12348cb3deb97ac27ac4fcb"
-mark = "as-is"
-class = "P3"
-note = "the ground patches `TerrainSampler` reads; Stage A (spec 121 § 4, ADR-8050): arithmetic unchanged; module paths, doc comments (DO27 file and engine names dropped, missing docs added) and reasoned lint expects only; re-cited by W-02 at regia-absorb-2 (e6c84ba6d, ADR-8167): the file is unchanged there; see the row below"
-files_to = ["crates/regia_world_geom/src/compat/terrain_patch.rs"]
 
 [[do27]]
 crate = "ir-content"
@@ -1363,16 +1249,6 @@ files_to = ["crates/regia_world_geom/src/compat/pack.rs"]
 # Plan row W-02 (wgeom-floor-compat): the T3 re-sync and the new compat modules, DO27 tag regia-absorb-2 (ADR-8167).
 
 [[do27]]
-crate = "ir-content"
-path = "tests/gallery_floor.rs"
-lines = "all"
-sha = "d6ed3767703b1cabb12348cb3deb97ac27ac4fcb"
-mark = "as-is"
-class = "P3"
-note = "asserts unchanged; imports name the Regia modules; superseded_by: the W-02 rows at regia-absorb-2 (e6c84ba6d, ADR-8167) below; this row records the regia-absorb-1 copy"
-files_to = ["crates/regia_world_geom/tests/gallery_floor.rs"]
-
-[[do27]]
 crate = "ir-core"
 path = "examples/tunnels_export.rs"
 lines = "1-24"
@@ -1386,46 +1262,6 @@ files_to = ["crates/regia_world_geom/src/passages.rs", "crates/regia_cli/src/com
 
 [[do27]]
 crate = "ir-content"
-path = "src/surface.rs"
-lines = "1-571"
-sha = "e6c84ba6ddd8be4c6e71902b3afc774c190cc39b"
-mark = "as-is"
-class = "P3"
-note = "T3 column query (`Span`, `Column`, `span_at`, `column`, trim and weld) and its nine tests; Stage A (spec 121 § 4, ADR-8167): arithmetic unchanged; module paths, doc comments (DO27 file, plan and engine names dropped, missing docs added) and reasoned lint expects only; float max through `regia_detsim::float::det_max` (ADR-8166; non-negative operands, the bits are std's)"
-files_to = ["crates/regia_world_geom/src/compat/surface.rs"]
-
-[[do27]]
-crate = "ir-content"
-path = "src/tunnels.rs"
-lines = "1-425"
-sha = "e6c84ba6ddd8be4c6e71902b3afc774c190cc39b"
-mark = "as-is"
-class = "P3"
-note = "collision mesh, XZ index, support floors (`welded`, `with_layer`), raw reads, `segment_blocker`, `segment_triangle`; Stage A (spec 121 § 4, ADR-8167): arithmetic unchanged; module paths, doc comments (DO27 file, plan and engine names dropped, missing docs added) and reasoned lint expects only; ADR-8166 det_*/libm calls kept; re-sync of the regia-absorb-1 rows"
-files_to = ["crates/regia_world_geom/src/compat/mesh.rs"]
-
-[[do27]]
-crate = "ir-content"
-path = "src/tunnels.rs"
-lines = "571-1323"
-sha = "e6c84ba6ddd8be4c6e71902b3afc774c190cc39b"
-mark = "as-is"
-class = "P3"
-note = "ceiling clamp (571-594), disc wall push, nav overlay, plane and point-in-triangle helpers, synthetic meshes (behind `cfg(test)` or the `fixtures` feature); Stage A (spec 121 § 4, ADR-8167): arithmetic unchanged; module paths, doc comments (DO27 file, plan and engine names dropped, missing docs added) and reasoned lint expects only; ADR-8166 det_*/libm calls kept"
-files_to = ["crates/regia_world_geom/src/compat/mesh.rs"]
-
-[[do27]]
-crate = "ir-content"
-path = "src/tunnels.rs"
-lines = "426-570"
-sha = "e6c84ba6ddd8be4c6e71902b3afc774c190cc39b"
-mark = "adapt"
-class = "P3"
-note = "named issue: the T3 query is Stage A's floor (planner R3, ADR-8167): `query_ground` is `surface::column(..).span_at(y)`, no `previous` or `sticky`, `STEP_BOUND_MM` 50; Stage A (spec 121 § 4, ADR-8167): arithmetic unchanged; module paths, doc comments (DO27 file, plan and engine names dropped, missing docs added) and reasoned lint expects only"
-files_to = ["crates/regia_world_geom/src/compat/ground.rs"]
-
-[[do27]]
-crate = "ir-content"
 path = "src/tunnels.rs"
 lines = "1324-1648"
 sha = "e6c84ba6ddd8be4c6e71902b3afc774c190cc39b"
@@ -1433,26 +1269,6 @@ mark = "as-is"
 class = "P3"
 note = "the module's tests (T3), asserts unchanged, beside `compat::mesh` and `compat::ground`; one comment names the host constant instead of the source's"
 files_to = ["crates/regia_world_geom/src/compat/tunnels_tests.rs"]
-
-[[do27]]
-crate = "ir-content"
-path = "src/heightmap.rs"
-lines = "1-478"
-sha = "e6c84ba6ddd8be4c6e71902b3afc774c190cc39b"
-mark = "adapt"
-class = "P3"
-note = "named issue: the T3 sampler (`shaft_at`; no `skylight_height_at`, no `sample_floor_ext`); Stage A (spec 121 § 4, ADR-8167): arithmetic unchanged; module paths, doc comments (DO27 file, plan and engine names dropped, missing docs added) and reasoned lint expects only; ADR-8166 det_* calls kept"
-files_to = ["crates/regia_world_geom/src/compat/sampler.rs"]
-
-[[do27]]
-crate = "ir-content"
-path = "src/terrain_patch.rs"
-lines = "all"
-sha = "e6c84ba6ddd8be4c6e71902b3afc774c190cc39b"
-mark = "as-is"
-class = "P3"
-note = "unchanged since regia-absorb-1; the W-01 copy is re-cited at this tag"
-files_to = ["crates/regia_world_geom/src/compat/terrain_patch.rs"]
 
 [[do27]]
 crate = "ir-content"
@@ -1483,16 +1299,6 @@ mark = "requirements"
 class = "P3"
 note = "function names and the canonical steps of `sin`, `cos`, `sin_cos`, `atan2` only: `compat::source_math` and its test `detsim_trig_is_the_source_libm` (original code)"
 files_to = ["crates/regia_world_geom/src/compat/source_math.rs"]
-
-[[do27]]
-crate = "ir-content"
-path = "tests/gallery_floor.rs"
-lines = "1-102"
-sha = "e6c84ba6ddd8be4c6e71902b3afc774c190cc39b"
-mark = "as-is"
-class = "P3"
-note = "asserts unchanged; imports name the Regia modules; re-sync of the regia-absorb-1 row (no `sticky`, no `previous`)"
-files_to = ["crates/regia_world_geom/tests/gallery_floor.rs"]
 
 [[do27]]
 crate = "ir-content"
@@ -1546,36 +1352,6 @@ files_to = ["crates/regia_world_geom/tests/fixtures/do27/t3-vectors/README.md"]
 
 [[do27]]
 crate = "ir-sim"
-path = "src/tunnels.rs"
-lines = "24-424"
-sha = "e6c84ba6ddd8be4c6e71902b3afc774c190cc39b"
-mark = "adapt"
-class = "P3"
-note = "named issue: the spec 121 § 4.2 seams (`TunnelsState<N = ()>` with `TunnelNavBake` for `bake_navmesh` 161-186 and `navmesh_ground` 426-463, not copied; `for_layout` for `for_map`; `rock_radar_lit_m`; `UNIT_COLLISION_RADIUS_M`; `PILOT_STEP_M`); `camera_floor`, `mesh_spans`, `camera_clip` Stage A unchanged (W-26 moves them); Stage A (spec 121 § 4, ADR-8167): arithmetic unchanged; module paths, doc comments (DO27 file, plan and engine names dropped, missing docs added) and reasoned lint expects only; float min/max/clamp through `det_*` (ADR-8166)"
-files_to = ["crates/regia_world_geom/src/compat/state.rs"]
-
-[[do27]]
-crate = "ir-sim"
-path = "src/tunnels.rs"
-lines = "465-1120"
-sha = "e6c84ba6ddd8be4c6e71902b3afc774c190cc39b"
-mark = "as-is"
-class = "P3"
-note = "`test_support::carve_open_cuts` (cfg(test)) and the tests, asserts unchanged; `for_map` routed through the fixtures' layouts; the lit range passed as the source's 300 m; a dead `prev` variable dropped"
-files_to = ["crates/regia_world_geom/src/compat/state.rs"]
-
-[[do27]]
-crate = "ir-sim"
-path = "src/state.rs"
-lines = "10103-10113"
-sha = "e6c84ba6ddd8be4c6e71902b3afc774c190cc39b"
-mark = "as-is"
-class = "P3"
-note = "`sample_place_floor` (`tunnels.place_floor`) and `nav_floor_y` as free functions over `TunnelsState`"
-files_to = ["crates/regia_world_geom/src/compat/state.rs"]
-
-[[do27]]
-crate = "ir-sim"
 path = "src/tunnel_sense.rs"
 lines = "1-106"
 sha = "e6c84ba6ddd8be4c6e71902b3afc774c190cc39b"
@@ -1583,36 +1359,6 @@ mark = "as-is"
 class = "P3"
 note = "unchanged since regia-absorb-1; doc links name the Regia modules; enum variant docs added"
 files_to = ["crates/regia_world_geom/src/compat/sense.rs"]
-
-[[do27]]
-crate = "ir-core"
-path = "src/hover_ground.rs"
-lines = "1-214"
-sha = "e6c84ba6ddd8be4c6e71902b3afc774c190cc39b"
-mark = "adapt"
-class = "P3"
-note = "named issue: the spec 121 § 4.2/4.3 seams (`HoverGroundBody` for the runtime entity, `GroundDelta` for the ruin book, `TiltParams` for the three handling constants, `regia_detsim::math` trig, `compat::source_math::atan2`); the crater delta only on a heightfield floor (the copied T3 arithmetic); tests asserts unchanged"
-files_to = ["crates/regia_world_geom/src/compat/hover_ground.rs"]
-
-[[do27]]
-crate = "ir-sim"
-path = "src/attitude.rs"
-lines = "108-111"
-sha = "e6c84ba6ddd8be4c6e71902b3afc774c190cc39b"
-mark = "as-is"
-class = "P3"
-note = "`ground_tilt`, its two `atan2` calls through `compat::source_math::atan2`"
-files_to = ["crates/regia_world_geom/src/compat/hover_ground.rs"]
-
-[[do27]]
-crate = "ir-sim"
-path = "src/ruins.rs"
-lines = "79-100"
-sha = "e6c84ba6ddd8be4c6e71902b3afc774c190cc39b"
-mark = "as-is"
-class = "P3"
-note = "`crater` and `height_delta` in the fixture `CraterBook` (cfg(test) or `fixtures`); the `dirty` flag dropped (no arithmetic); `min` through `det_min`"
-files_to = ["crates/regia_world_geom/src/compat/hover_ground.rs"]
 
 [[do27]]
 crate = "ir-core"
@@ -1963,16 +1709,6 @@ files_to = ["crates/regia_nav/tests/det_layers.rs"]
 [[do27]]
 crate = "ir-sim"
 path = "src/pilot_collide.rs"
-lines = "1-930"
-sha = "e6c84ba6ddd8be4c6e71902b3afc774c190cc39b"
-mark = "adapt"
-class = "P3"
-note = "Stage A (spec 121 § 4, ADR-8306): arithmetic unchanged; seams `OnFootParams` (human-scale constants and the building rim), `OnFootSolids` (building table, loose pieces, stage boxes, rocks), `building_key` opaque `variant`, `door_local` host socket, `scrap_blocker` left to the host; float min/max/clamp through `regia_detsim::float::det_*` (ADR-8166); the span-cap count (`add_wall` returns the hit, `PilotGrid::span_cap_hits`)"
-files_to = ["crates/regia_world_geom/src/compat/onfoot/mod.rs"]
-
-[[do27]]
-crate = "ir-sim"
-path = "src/pilot_collide.rs"
 lines = "931-1347"
 sha = "e6c84ba6ddd8be4c6e71902b3afc774c190cc39b"
 mark = "adapt"
@@ -1999,16 +1735,6 @@ mark = "adapt"
 class = "P3"
 note = "two tests, asserts unchanged (neutral fixture paths); 615-746 read the game's asset store and stay DO27-only (switch note); an in-memory door-shell test stands in for the building-shell one"
 files_to = ["crates/regia_world_geom/src/compat/onfoot/mesh/tests.rs"]
-
-[[do27]]
-crate = "ir-sim"
-path = "src/state.rs"
-lines = "14246-14305"
-sha = "e6c84ba6ddd8be4c6e71902b3afc774c190cc39b"
-mark = "as-is"
-class = "P3"
-note = "`pilot_floor_y` over the `OnFootSolids` and `OnFootParams` seams; the `floor_with_skylight_prop` call (W-02) stays"
-files_to = ["crates/regia_world_geom/src/compat/onfoot/mod.rs"]
 
 [[do27]]
 crate = "ir-sim"
@@ -2116,8 +1842,12 @@ lines = "all"
 sha = "d6ed3767703b1cabb12348cb3deb97ac27ac4fcb"
 mark = "requirements"
 class = "P3"
-note = "ADR-11290 audit: N229. Superseded for reachability and uplink checks by original host_check (ADR-8370). CPU-headroom ranking from the draft host_check plan is not implemented here; no claim of that coverage. Original draft source identity retained; no DO27 source read for this audit."
-files_to = ["crates/regia_net/src/host_check.rs"]
+note = "N229 requirements (ADR-11290 audit): reachability is the original host_check (ADR-8370) and CPU/LAN advice the original ADR-11296 code. The 40-seat constant becomes a setting; test addresses are RFC 1918 examples (no real host)."
+files_to = ["crates/regia_net/src/host_check.rs", "crates/regia_net/src/server_host/join.rs"]
+
+# N229: existing ADR-8370 reachability plus original ADR-11296 CPU/LAN advice.
+# UPSTREAM at c8593ef5 requirements only; no DO27 implementation read or copied.
+# sha retains the historical planned audit revision, not a claim that its code was read.
 
 [[do27]]
 crate = "ir-net"
@@ -2126,8 +1856,12 @@ lines = "all"
 sha = "d6ed3767703b1cabb12348cb3deb97ac27ac4fcb"
 mark = "requirements"
 class = "P3"
-note = "ADR-11290 audit: N229. Superseded for reachability and uplink checks by original host_check (ADR-8370). CPU-headroom ranking from the draft host_check plan is not implemented here; no claim of that coverage. Original draft source identity retained; no DO27 source read for this audit."
-files_to = ["crates/regia_net/src/host_check.rs"]
+note = "N229 requirements (ADR-11290 audit): reachability is the original host_check (ADR-8370) and CPU/LAN advice the original ADR-11296 code. UDP 7790 becomes the game's port setting; test addresses are RFC 1918 examples."
+files_to = ["crates/regia_net/src/host_check.rs", "crates/regia_net/src/server_host/join.rs"]
+
+# N229: existing ADR-8370 reachability plus original ADR-11296 CPU/LAN advice.
+# UPSTREAM at c8593ef5 requirements only; no DO27 implementation read or copied.
+# sha retains the historical planned audit revision, not a claim that its code was read.
 
 [[do27]]
 crate = "ir-net"
@@ -2286,26 +2020,6 @@ files_to = ["crates/regia_detsim/src/site_physics.rs"]
 
 [[do27]]
 crate = "ir-sim"
-path = "src/lowg.rs"
-lines = "all"
-sha = "d6ed3767703b1cabb12348cb3deb97ac27ac4fcb"
-mark = "adapt"
-class = "P3"
-note = "regia-absorb-1. The manifest marked it as-is, but it imports DO27 game modules: the on-foot character flag is gone (plain suit), the Earth apex is a setting (EARTH_JUMP_APEX_M, arc_row_for), the map body enum is a vacuum flag. Its battleground-table test (game content) keeps its per-body arithmetic with the bodies' numbers written in (worlds_rerun_hover_thrust_and_fan_load)"
-files_to = ["crates/regia_detsim/src/lowg.rs"]
-
-[[do27]]
-crate = "ir-sim"
-path = "src/ballistic.rs"
-lines = "all"
-sha = "d6ed3767703b1cabb12348cb3deb97ac27ac4fcb"
-mark = "as-is"
-class = "P3"
-note = "regia-absorb-1. Code unchanged; docs on the public items added (missing_docs). Tests: the Earth suit apex is lowg::EARTH_JUMP_APEX_M (DO27's 0.5 m x 4.5), and the assert that DO27's game state uses the same mortar gravity stays in DO27"
-files_to = ["crates/regia_detsim/src/ballistic.rs"]
-
-[[do27]]
-crate = "ir-sim"
 path = "src/handling.rs"
 lines = "603-930"
 sha = "c9513623fe278ce58a3df3bd707d6fe91796e50a"
@@ -2332,7 +2046,7 @@ sha = "c9513623fe278ce58a3df3bd707d6fe91796e50a"
 mark = "adapt"
 class = "P3"
 note = "plan row S-10 (ADR-8395), tag regia-absorb-4: the 8 m threat and control grid, flank_bearing and line_of_fire unchanged apart from rustfmt; line of sight through the LineOfSight trait (the heightfield rule of lines 14-17 and 28-52 moved to los.rs as heightfield_los_clear, same bits); std float min/max/clamp through regia_detsim::float::det_* (ADR-8085); the re-export of DO27's cover/salvage helpers (game code, lines 23-26) dropped; DO27's misplaced double #[test] put back on flank_bearing_returns_a_finite_bearing; accessors cell_m/origin/threat_cells/control_cells and a PartialEq derive added"
-files_to = ["crates/regia_detsim/src/ai/influence.rs", "crates/regia_detsim/src/ai/los.rs", "crates/regia_world_geom/tests/los_adapters.rs"]
+files_to = ["crates/regia_world_geom/tests/los_adapters.rs"]
 
 [[do27]]
 crate = "ir-sim"
@@ -2653,36 +2367,6 @@ class = "P2"
 cleared_by = "D-02"
 note = "regia-absorb-1. The hover call-site test (left to S-07 by F-01's row) as hover_tick_path_uses_math_module; A-8 names"
 files_to = ["crates/regia_detsim/src/hover/tests.rs"]
-
-[[do27]]
-crate = "ir-sim"
-path = "src/fps.rs"
-lines = "443-464"
-sha = "d6ed3767703b1cabb12348cb3deb97ac27ac4fcb"
-mark = "adapt"
-class = "P3"
-note = "regia-absorb-1. jump_apex_m, governed_apex_m, jump_velocity (lowg.rs imports them), arithmetic unchanged; the on-foot character flag is dropped and the Earth apex is a parameter. Added 2026-10-01 with lowg.rs (not in DO27's initial commit)"
-files_to = ["crates/regia_detsim/src/lowg.rs"]
-
-[[do27]]
-crate = "ir-sim"
-path = "src/pilot_flight.rs"
-lines = "24-31"
-sha = "d6ed3767703b1cabb12348cb3deb97ac27ac4fcb"
-mark = "as-is"
-class = "P3"
-note = "regia-absorb-1. EARTH_AIR_KG_M3, AIRLESS_KG_M3, AIR_SCALE_MAX (lowg.rs imports air_thrust_scale); doc comments rewritten without DO27 file names. Added 2026-10-01"
-files_to = ["crates/regia_detsim/src/lowg.rs"]
-
-[[do27]]
-crate = "ir-sim"
-path = "src/pilot_flight.rs"
-lines = "181-187"
-sha = "d6ed3767703b1cabb12348cb3deb97ac27ac4fcb"
-mark = "adapt"
-class = "P3"
-note = "regia-absorb-1. air_thrust_scale: the map body enum is a vacuum flag; arithmetic unchanged"
-files_to = ["crates/regia_detsim/src/lowg.rs"]
 
 [[do27]]
 crate = "ir-sim"
@@ -3650,7 +3334,7 @@ sha = "d6ed3767703b1cabb12348cb3deb97ac27ac4fcb"
 mark = "requirements"
 class = "P3"
 note = "the key-track step and expect model that `key-track` v1 and `regia play-gate replay` re-derive; nothing copied. Tag regia-absorb-1. Work item C-22, ADR-8403"
-files_to = ["crates/regia_cli/src/key_track.rs"]
+files_to = ["crates/regia_project_upgrade/src/key_track.rs"]
 
 [[do27]]
 crate = "release"
@@ -4790,7 +4474,7 @@ files_from = [
     "src/binary32/atan2/atan2f.wc",
 ]
 files_to = [
-    "crates/regia_detsim/src/math/cr_atan2f.rs",
+    "crates/regia_phys_core/src/math/cr_atan2f.rs",
     "crates/regia_detsim/tests/fixtures/atan2/hard_vectors.txt",
 ]
 
@@ -5381,6 +5065,46 @@ files_from = ["wgpu-hal 30.0.1 source distribution (src/, examples/, build.rs, L
 # GLES programs kept as Rust constants (AGENTS.md rule 2). Upstream notices stay in the source files.
 files_to = ["vendor/wgpu-hal/REGIA-PATCHES.md"]
 
+[[do27]]
+crate = "tools"
+path = "ops/crash_triage.py"
+lines = "all"
+sha = "c8593ef5"
+mark = "requirements"
+class = "P3"
+note = "ADR-11298, decision 11-27 UPSTREAM.md: independent Rust crash classification, top project frame and grouping; no Python copied. Source is named by crate/path (the do27 schema's files_from equivalent)."
+files_to = ["crates/regia_agent/src/release_tools/crashes.rs", "crates/regia_cli/src/commands/logs.rs"]
+
+[[do27]]
+crate = "shell-regia"
+path = "tools/parity/parity_gate.sh"
+lines = "all"
+sha = "c8593ef5"
+mark = "requirements"
+class = "P3"
+note = "ADR-11298: Rust seven-view RGB parity and fresh agent screenshot capture; configurable game camera plan replaces game-specific map names. No shell copied."
+files_to = ["crates/regia_agent/src/release_tools/pixels.rs", "crates/regia_cli/src/commands/package_parity_proof.rs"]
+
+[[do27]]
+crate = "shell-regia"
+path = "tools/parity/filetrace.c"
+lines = "all"
+sha = "c8593ef5"
+mark = "requirements"
+class = "P3"
+note = "ADR-11298: Rust launches/parses Linux strace resolved descriptors to observe process opens outside AssetServer; no C, preload or unsafe shim."
+files_to = ["crates/regia_cli/src/commands/package_parity_trace.rs"]
+
+[[do27]]
+crate = "tools"
+path = "ops/player_binary_check.py"
+lines = "all"
+sha = "c8593ef5"
+mark = "requirements"
+class = "P3"
+note = "ADR-11298: every forbidden literal's liveness checked against dev bytes. No Python copied; rules are literal substrings, no game environment prefixes or source snippets."
+files_to = ["crates/regia_agent/src/release_tools/mod.rs"]
+
 [[source]]
 project = "gilrs"
 url = "https://gitlab.com/gilrs-project/gilrs"
@@ -5398,3 +5122,394 @@ copyright = "Copyright (C) 1997-2025 Sam Lantinga"
 commit = "snapshot bundled in gilrs 0.11.2"
 files_from = ["gamecontrollerdb.txt", "LICENSE"]
 files_to = ["vendor/gilrs/REGIA-PATCHES.md"]
+
+[[source]]
+project = "Godot Engine"
+url = "https://github.com/godotengine/godot"
+licence = "MIT"
+copyright = "Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur."
+commit = "ed1daf0bf001b61586d9930840f2f1394092c079"
+# ADR-12771: the 2D pane zoom readout's step (a power-of-two step with integer stops above 100 % and
+# unit fractions below) and the readout's precision (fewer decimals as the zoom grows).
+files_from = ["editor/gui/editor_zoom_widget.cpp"]
+files_to = ["crates/regia_editor/src/zoom2d.rs"]
+
+[[source]]
+project = "Godot Engine"
+url = "https://github.com/godotengine/godot"
+licence = "MIT"
+copyright = "Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md); Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur"
+commit = "ed1daf0bf001b61586d9930840f2f1394092c079"
+files_from = ["editor/scene/2d/tiles/tile_set_atlas_source_editor.cpp"]
+# ADR-12836: the atlas cell walk that keeps the cells holding visible pixels, re-expressed over
+# Regia's RgbaImage; the margin and spacing guess in the same file is Regia's own rule.
+files_to = ["crates/regia_editor/src/mode2d/tileset_image.rs"]
+
+[[source]]
+project = "Godot Engine"
+url = "https://github.com/godotengine/godot"
+licence = "MIT"
+copyright = "Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur."
+commit = "ed1daf0bf001b61586d9930840f2f1394092c079"
+# ADR-13556: the API reference search's term match (every word in the name or in one keyword, and the
+# .word / word( / .word( forms) and best-match score, and the in-page find's match count and wrapping
+# current match, re-expressed over Regia's index entries.
+files_from = ["editor/doc/editor_help_search.cpp", "editor/doc/editor_help.cpp"]
+files_to = ["crates/regia_editor/src/api_reference.rs"]
+
+[[do27]]
+crate = "shell-regia"
+path = "game/src/quality_bench.rs"
+lines = "all"
+sha = "c8593ef5"
+mark = "adapt"
+class = "P3"
+note = "ADR-11293: engine QualityTier, installed ceiling, lower-only scales, bounded sample storage; host phase scheduling replaces game frame loop."
+# files_from = ["shell-regia/game/src/quality_bench.rs"] (the schema stores this as crate + path)
+files_to = ["crates/regia_framework/src/auto_quality/menu.rs"]
+
+[[do27]]
+crate = "shell-regia"
+path = "game/src/lobby_ramp.rs"
+lines = "1-137"
+sha = "c8593ef5"
+mark = "adapt"
+class = "P3"
+note = "ADR-11293: per-host stable-key state, configurable byte and material/mesh count limits, shared-material backoff fix, index/UV bytes, borrowed FrameScene prepare seam and cache/configuration warm handoff. Emitter gate not ported."
+# files_from = ["shell-regia/game/src/lobby_ramp.rs"] (the schema stores this as crate + path)
+files_to = ["crates/regia_render/src/menu_upload.rs"]
+
+[[do27]]
+crate = "tools"
+path = "audio/wav_levels.py"
+lines = "all"
+sha = "c8593ef5"
+mark = "requirements"
+class = "P3"
+note = "ADR-12145, v09-do27-tools-b: UPSTREAM.md inventory only, no tool source read. Original Rust implementation; files_from requirement: tools/audio/wav_levels.py"
+files_to = ["crates/regia_audio/src/offline_tools.rs"]
+
+[[do27]]
+crate = "art/generators"
+path = "audio/sfx*.py"
+lines = "all"
+sha = "c8593ef5"
+mark = "requirements"
+class = "P3"
+note = "ADR-12145, v09-do27-tools-b: UPSTREAM.md inventory only, no tool source read. Original Rust implementation; files_from requirement: art/generators/audio/sfx*.py"
+files_to = ["crates/regia_audio/src/offline_tools.rs"]
+
+[[do27]]
+crate = "tools"
+path = "terrain/heightfield_diff.py"
+lines = "all"
+sha = "c8593ef5"
+mark = "requirements"
+class = "P3"
+note = "ADR-12145, v09-do27-tools-b: UPSTREAM.md inventory only, no tool source read. Original Rust implementation; files_from requirement: tools/terrain/heightfield_diff.py"
+files_to = ["crates/regia_terrain/src/ops/tools.rs"]
+
+[[do27]]
+crate = "tools"
+path = "terrain/heightfield_resample.py"
+lines = "all"
+sha = "c8593ef5"
+mark = "requirements"
+class = "P3"
+note = "ADR-12145, v09-do27-tools-b: UPSTREAM.md inventory only, no tool source read. Original Rust implementation; files_from requirement: tools/terrain/heightfield_resample.py"
+files_to = ["crates/regia_terrain/src/ops/tools.rs"]
+
+[[do27]]
+crate = "tools"
+path = "terrain/pad_finder.py"
+lines = "all"
+sha = "c8593ef5"
+mark = "requirements"
+class = "P3"
+note = "ADR-12145, v09-do27-tools-b: UPSTREAM.md inventory only, no tool source read. Original Rust implementation; files_from requirement: tools/terrain/pad_finder.py"
+files_to = ["crates/regia_terrain/src/ops/tools.rs"]
+
+[[do27]]
+crate = "tools"
+path = "terrain/tube_mesh.py"
+lines = "all"
+sha = "c8593ef5"
+mark = "requirements"
+class = "P3"
+note = "ADR-12145, v09-do27-tools-b: UPSTREAM.md inventory only, no tool source read. Original Rust implementation; files_from requirement: tools/terrain/tube_mesh.py"
+files_to = ["crates/regia_terrain/src/ops/tube.rs"]
+
+[[do27]]
+crate = "tools"
+path = "gltf_lint.py"
+lines = "all"
+sha = "c8593ef5"
+mark = "requirements"
+class = "P3"
+note = "ADR-12145, v09-do27-tools-b: UPSTREAM.md inventory only, no tool source read. Original Rust implementation; files_from requirement: tools/gltf_lint.py"
+files_to = ["crates/regia_asset_pipeline/src/gltf_lint/fix.rs"]
+
+[[do27]]
+crate = "tools"
+path = "play_proof/track.py"
+lines = "all"
+sha = "c8593ef5"
+mark = "requirements"
+class = "P3"
+note = "ADR-12145, v09-do27-tools-b: UPSTREAM.md inventory only, no tool source read. Original Rust implementation; files_from requirement: tools/play_proof/track.py"
+files_to = ["crates/regia_cli/src/play_physical.rs"]
+
+[[do27]]
+crate = "tools"
+path = "terrain/slope_map.py"
+lines = "all"
+sha = "c8593ef5"
+mark = "requirements"
+class = "P3"
+note = "ADR-12145, v09-do27-tools-b: UPSTREAM.md inventory only, no tool source read. Original eight-neighbor slope/walkability map; files_from requirement: tools/terrain/slope_map.py"
+files_to = ["crates/regia_terrain/src/ops/tools.rs"]
+
+[[do27]]
+crate = "tools"
+path = "terrain/open_pit.py"
+lines = "all"
+sha = "c8593ef5"
+mark = "requirements"
+class = "P3"
+note = "ADR-12145, v09-do27-tools-b: UPSTREAM.md requirements audit only, no tool source read or port. Existing Regia C-19 implementation at base 3c60f83f72 is reused; files_from requirement: tools/terrain/open_pit.py"
+files_to = ["crates/regia_gen/src/terrain_ops/open_pit.rs"]
+
+[[do27]]
+crate = "tools"
+path = "terrain/terrain_features.py"
+lines = "all"
+sha = "c8593ef5"
+mark = "requirements"
+class = "P3"
+note = "ADR-12145, v09-do27-tools-b: UPSTREAM.md requirements audit only, no tool source read or port. Existing Regia C-19 channel/fjord/grooves/path APIs at base 3c60f83f72 are reused; files_from requirement: tools/terrain/terrain_features.py"
+files_to = ["crates/regia_gen/src/terrain_ops/carve.rs", "crates/regia_gen/src/terrain_ops/analysis.rs"]
+
+[[do27]]
+crate = "shell-regia/game"
+path = "src/lifeline.rs"
+lines = "1-997"
+sha = "c8593ef5"
+mark = "requirements"
+class = "P3"
+note = "ADR-11292: UPSTREAM.md runtime audit used as requirements only; no implementation read or copied. Source identity (files_from) is shell-regia/game/src/lifeline.rs at c8593ef5. Re-derived on Regia stack_sampling, crash reports and v0.8 exit deadlines, preserving clean-exit save safety."
+files_to = ["crates/regia_platform/src/lifeline.rs", "crates/regia_platform/src/platform/unix/lifeline.rs"]
+
+[[source]]
+project = "Godot Engine"
+url = "https://github.com/godotengine/godot"
+licence = "MIT"
+copyright = "Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur."
+commit = "ed1daf0bf0"
+files_from = ["editor/themes/editor_color_map.cpp", "editor/themes/editor_icons.cpp"]
+# ADR-13114: the dark-to-light exact-pair icon color swap, the dark-surface exception and the
+# per-channel saturation scale, re-expressed in egui with Regia's own palette and icons.
+files_to = ["crates/regia_editor/src/icon_colors.rs"]
+
+[[source]]
+project = "Box3D"
+url = "https://github.com/erincatto/box3d"
+licence = "MIT"
+copyright = "Copyright (c) 2026 Erin Catto"
+commit = "c49bcc63b0a4adabab43042cdcafd6cf9d5cedf3"
+files_from = ["include/box3d/math_functions.h", "src/math_functions.c", "src/math_internal.h", "include/box3d/constants.h", "src/core.h", "src/core.c", "include/box3d/collision.h", "src/contact.c", "src/contact.h", "src/body.c", "src/body.h", "src/shape.c", "src/sphere.c", "src/capsule.c", "src/convex_manifold.c", "src/distance.c", "src/constraint_graph.c", "src/constraint_graph.h", "src/island.c", "src/island.h", "src/solver_set.c", "src/solver_set.h", "src/solver.c", "src/solver.h", "src/contact_solver.c", "src/contact_solver.h", "src/world.c", "include/box3d/types.h", "src/hull.c", "src/manifold.c", "src/manifold.h", "src/convex_manifold_wide.inl", "src/physics_world.c", "src/mesh.c", "src/simd.c", "src/height_field.c", "src/triangle_manifold.c", "src/mesh_contact.c", "src/compound.c", "src/types.c", "src/aabb.h", "src/shape.h", "src/broad_phase.c", "src/joint.c", "src/joint.h", "src/revolute_joint.c", "src/prismatic_joint.c", "src/spherical_joint.c", "src/weld_joint.c", "src/distance_joint.c", "src/motor_joint.c", "src/wheel_joint.c", "shared/human.c", "src/tire_joint.c", "src/parallel_joint.c", "src/motion_lock_joint.c", "shared/wagon.h", "shared/wagon.c", "test/test_vehicle.c", "src/simd.h", "src/simd_wide.h", "src/simd_scalar.h", "src/simd_sse2.h", "src/simd_avx2.h", "src/simd_neon.h", "src/wide4.c", "src/wide8.c", "src/contact_solver_wide.inl", "src/parallel_for.c", "src/scheduler.c", "src/sensor.c", "src/sensor.h"]
+# ADR-14211: the scalar Soft Step solver core, f32, with the Strict rules applied (DetMath
+# transcendentals, no fused multiply-add, fixed iteration order, DetState and StateHash on the world).
+# ADR-14241: kinematic bodies (body type guard on every solver store, non-dynamic bodies uncolored,
+# b3Body_SetTargetTransform and b3Body_SetAngularVelocity).
+# ADR-14217: the scalar narrowphase (f32 vector math, half-edge hull, feature pairs and polygon
+# clipping, GJK distance, shape cast and time of impact, convex pair manifolds, persistent contacts
+# with feature-id warm starting and recycling), square roots through DetMath for Strict mode.
+# ADR-14215: the integrated shape set (one `Shape` enum with Box3D's shape mass, AABB, margin and
+# extent in geom/shape.rs; hull mass from src/hull.c) and the plane-hull manifold.
+# ADR-14297: continuous collision detection (b3SolveContinuous, b3ContinuousQueryCallback,
+# b3IsShapeFast, b3MakeRelativeSweep, b3ShapeTimeOfImpact, b3FarthestPointOnAABB, b3Filter,
+# bullet and fast-body stages, pre-solve and custom-filter hooks, sensor crossing events).
+# ADR-14294: static triangle mesh BVH, height-field edge/hole/cone rules over HeightGrid via
+# TriangleSource, single-triangle and multi-manifold mesh narrowphase with ghost filtering, and
+# compound shapes with child-indexed contacts.
+# ADR-14228: the joint framework (defs, storage, coloring hooks, prepare / warm start / solve / relax,
+# local frames, force and torque thresholds with joint events) and the revolute, prismatic, spherical,
+# weld, distance, motor, wheel and filter joints, f32 under the Strict rules. The ragdoll bone table in
+# the tests comes from shared/human.c.
+# ADR-14303: solver-substepped tire joint (single wheel-and-suspension constraint with separate bump
+# and rebound damping, bump stop, lean contact radius, friction ellipse, rolling resistance, braking,
+# and tire-force height), soft parallel-axis anti-roll joint, motion-lock joint, and the four-wheel
+# wagon scene and test suite.
+# ADR-14302: sensors (`sensor.c`/`sensor.h`: overlap pass, sorted double-buffered visitor lists,
+# begin/end diff, sensor destroy), contact touch begin/end/hit events, body move events with
+# `fell_asleep`, and body destroy/disable/enable lifecycle.
+files_to = ["crates/regia_phys_core/src/linalg.rs", "crates/regia_phys_core/src/constants.rs", "crates/regia_phys_core/src/body.rs", "crates/regia_phys_core/src/ccd.rs", "crates/regia_phys_core/src/geom/shape.rs", "crates/regia_phys_core/src/geom/mesh.rs", "crates/regia_phys_core/src/geom/tri_source.rs", "crates/regia_phys_core/src/geom/compound.rs", "crates/regia_phys_core/src/contact/mod.rs", "crates/regia_phys_core/src/contact/sim.rs", "crates/regia_phys_core/src/narrow/half_space.rs", "crates/regia_phys_core/src/narrow/vec_math.rs", "crates/regia_phys_core/src/narrow/hull.rs", "crates/regia_phys_core/src/narrow/manifold.rs", "crates/regia_phys_core/src/narrow/distance.rs", "crates/regia_phys_core/src/narrow/convex.rs", "crates/regia_phys_core/src/narrow/triangle.rs", "crates/regia_phys_core/src/narrow/mesh_contact.rs", "crates/regia_phys_core/src/graph.rs", "crates/regia_phys_core/src/island.rs", "crates/regia_phys_core/src/solver/mod.rs", "crates/regia_phys_core/src/solver/contact.rs", "crates/regia_phys_core/src/world.rs", "crates/regia_phys_core/src/joint/mod.rs", "crates/regia_phys_core/src/joint/harness.rs", "crates/regia_phys_core/src/joint/revolute.rs", "crates/regia_phys_core/src/joint/prismatic.rs", "crates/regia_phys_core/src/joint/spherical.rs", "crates/regia_phys_core/src/joint/weld.rs", "crates/regia_phys_core/src/joint/distance.rs", "crates/regia_phys_core/src/joint/motor.rs", "crates/regia_phys_core/src/joint/wheel.rs", "crates/regia_phys_core/src/joint/tests.rs", "crates/regia_phys_core/src/vehicle/tire.rs", "crates/regia_phys_core/src/vehicle/wagon.rs", "crates/regia_phys_core/tests/vehicle_s7a.rs", "crates/regia_phys_core/src/vehicle/collision_tester.rs", "crates/regia_phys_core/src/sensor.rs", "crates/regia_phys_core/src/event.rs"]
+
+[[source]]
+project = "Box3D"
+url = "https://github.com/erincatto/box3d"
+licence = "MIT"
+copyright = "Copyright (c) 2026 Erin Catto"
+commit = "c49bcc63b0a4adabab43042cdcafd6cf9d5cedf3"
+files_from = ["src/dynamic_tree.c", "src/dynamic_tree.h", "src/aabb.h", "src/simd.h", "src/broad_phase.c", "src/broad_phase.h", "src/shape.c", "src/solver.c", "src/physics_world.c", "include/box3d/collision.h"]
+# ADR-14235: the dynamic AABB tree, the moved-proxy pair search with a sorted persistent pair set, and the
+# world queries over it, f32, single-threaded, with ordered results and DetState/StateHash on the pairs.
+files_to = ["crates/regia_phys_core/src/aabb_tree.rs", "crates/regia_phys_core/src/pairs.rs", "crates/regia_phys_core/src/query/world.rs"]
+
+[[source]]
+project = "Box3D"
+url = "https://github.com/erincatto/box3d"
+licence = "MIT"
+copyright = "Copyright (c) 2026 Erin Catto"
+commit = "c49bcc63b0a4adabab43042cdcafd6cf9d5cedf3"
+files_from = ["src/mover.c", "include/box3d/collision.h"]
+# ADR-14551: the character mover plane solver (b3SolvePlanes, b3ClipVector, b3CollisionPlane,
+# b3PlaneSolverResult), f32, with the iteration count, slop and tolerance as parameters.
+files_to = ["crates/regia_phys_core/src/motion/plane_solver.rs"]
+
+[[source]]
+project = "Jolt Physics"
+url = "https://github.com/jrouwe/JoltPhysics"
+licence = "MIT"
+copyright = "Copyright (c) 2021-2023 Jorrit Rouwe"
+commit = "879106b09be5a88bc68a6316ee5acabd5d28934b"
+files_from = [
+    "Jolt/Geometry/Ellipse.h",
+    "Jolt/Math/EigenValueSymmetric.h",
+    "Jolt/Math/Quat.inl",
+    "Jolt/Physics/Body/MassProperties.cpp",
+    "Jolt/Physics/Constraints/SpringSettings.h",
+    "Jolt/Physics/Constraints/MotorSettings.h",
+    "Jolt/Physics/Constraints/ConstraintPart/SpringPart.h",
+    "Jolt/Physics/Constraints/ConstraintPart/PointConstraintPart.h",
+    "Jolt/Physics/Constraints/ConstraintPart/AxisConstraintPart.h",
+    "Jolt/Physics/Constraints/ConstraintPart/AngleConstraintPart.h",
+    "Jolt/Physics/Constraints/ConstraintPart/RotationEulerConstraintPart.h",
+    "Jolt/Physics/Constraints/ConstraintPart/SwingTwistConstraintPart.h",
+    "Jolt/Physics/Constraints/ConeConstraint.h",
+    "Jolt/Physics/Constraints/ConeConstraint.cpp",
+    "Jolt/Physics/Constraints/SwingTwistConstraint.h",
+    "Jolt/Physics/Constraints/SwingTwistConstraint.cpp",
+    "Jolt/Physics/Constraints/SixDOFConstraint.h",
+    "Jolt/Physics/Constraints/SixDOFConstraint.cpp",
+    "Jolt/Physics/Ragdoll/Ragdoll.h",
+    "Jolt/Physics/Ragdoll/Ragdoll.cpp",
+    "Jolt/Skeleton/Skeleton.h",
+    "Jolt/Skeleton/Skeleton.cpp",
+    "Jolt/Skeleton/SkeletonPose.h",
+    "Jolt/Skeleton/SkeletonPose.cpp",
+    "Jolt/Skeleton/SkeletonMapper.h",
+    "Jolt/Skeleton/SkeletonMapper.cpp",
+    "Jolt/Physics/Constraints/Constraint.h",
+    "Jolt/Physics/Constraints/CalculateSolverSteps.h",
+]
+# ADR-14299: constraint geometry (point, axis, angle, Euler rotation, elliptical cone and pyramid
+# swing-twist parts, quaternion swing-twist split, ellipse closest-point Newton solver, spring and
+# motor settings) and the Cone, SwingTwist and SixDOF (D6) joints, ported onto the Soft Step solver
+# under the Strict rules (no position pass): scalar unfused math through DetMath, springs mapped
+# to make_soft coefficients, speculative hard limits, per-substep warm start and bias-free relax;
+# soft motor/limit rows skip relax. Finite impulse bounds saturate overflow to signed f32::MAX.
+# ADR-14375: exact axis-angle motor restoring error instead of -2*imaginary; active-axis projection
+# also for SwingTwist; dot>=0 hemisphere ties; positive-squared-length twist singularity rule;
+# reciprocal-root multiplication instead of component division; nearest wrapped-angle endpoint
+# with complementary-arc midpoint comparisons and lower-endpoint ties in targets and limits; Newton residual 1e-6, 32-iteration cap,
+# derivative floor TINY_SQ, nonnegative iterate clamp and best-effort last-iterate fallback;
+# current-substep rotational effective mass. ADR-14299 also replaces the twist Jacobian,
+# refreshes cone normals, rotates inertia per substep and adds bias-free coupled projections.
+# The twist Jacobian falls back to xb when 1 + dot(xa, xb) <= 1e-3.
+# ADR-14307: ragdoll settings, inertia conditioning (Stabilize + Jacobi symmetric eigensolver),
+# core skeleton/pose/mapper helpers, and motor/kinematic pose driving ported onto Soft Step SwingTwist
+# joints under the Strict rules. The complete deviation inventory is in
+# docs/specs/142-physics-v2.md section 8.5.
+files_to = [
+    "crates/regia_phys_core/src/joint/motor_settings.rs",
+    "crates/regia_phys_core/src/joint/part.rs",
+    "crates/regia_phys_core/src/joint/cone.rs",
+    "crates/regia_phys_core/src/joint/swing_twist.rs",
+    "crates/regia_phys_core/src/joint/six_dof.rs",
+    "crates/regia_phys_core/src/ragdoll/inertia.rs",
+    "crates/regia_phys_core/src/ragdoll/skeleton.rs",
+    "crates/regia_phys_core/src/ragdoll/mod.rs",
+    "crates/regia_phys_core/src/solver/schedule.rs",
+]
+
+[[source]]
+project = "Jolt Physics"
+url = "https://github.com/jrouwe/JoltPhysics"
+licence = "MIT"
+copyright = "Copyright (c) 2021 Jorrit Rouwe"
+commit = "879106b09be5a88bc68a6316ee5acabd5d28934b"
+files_from = ["Jolt/Physics/Vehicle/VehicleCollisionTester.h", "Jolt/Physics/Vehicle/VehicleCollisionTester.cpp", "Jolt/Physics/Vehicle/VehicleEngine.h", "Jolt/Physics/Vehicle/VehicleEngine.cpp", "Jolt/Physics/Vehicle/VehicleTransmission.h", "Jolt/Physics/Vehicle/VehicleTransmission.cpp", "Jolt/Physics/Vehicle/VehicleDifferential.h", "Jolt/Physics/Vehicle/VehicleDifferential.cpp", "Jolt/Physics/Vehicle/VehicleAntiRollBar.h", "Jolt/Physics/Vehicle/VehicleTrack.h", "Jolt/Physics/Vehicle/WheeledVehicleController.h", "Jolt/Physics/Vehicle/WheeledVehicleController.cpp", "Jolt/Physics/Vehicle/TrackedVehicleController.h", "Jolt/Physics/Vehicle/TrackedVehicleController.cpp", "Jolt/Physics/Vehicle/VehicleConstraint.h", "Jolt/Physics/Vehicle/VehicleConstraint.cpp", "Jolt/Core/LinearCurve.h", "Jolt/Core/LinearCurve.cpp", "Jolt/Math/GaussianElimination.h"]
+# ADR-14303: wheel collision testers (ray, sphere, rounded cylinder), substepped drivetrain (engine,
+# transmission, limited-slip differentials, continuous tracks, implicit clutch Gaussian elimination),
+# anti-roll bar solved as a soft velocity row in S5a's form (no position pass), and wheeled/tracked
+# controllers layered over Box3D's TireJoint. Jolt's suspension and tire-friction integration are not ported.
+files_to = ["crates/regia_phys_core/src/vehicle/collision_tester.rs", "crates/regia_phys_core/src/vehicle/drivetrain.rs", "crates/regia_phys_core/src/vehicle/wheeled.rs", "crates/regia_phys_core/src/vehicle/tracked.rs"]
+
+# ADR-14378 deviations: the Jolt drivetrain uses scalar f32 partial-pivot forward elimination
+# and back substitution (singular threshold 1e-12), replacing upstream full-pivot Gauss-Jordan
+# elimination (1e-16). LinearCurve divides the x interval before multiplying the y interval.
+# Collision testing uses ascending BodyId scans, explicit primitive rays, lifted wheel casts,
+# Box3D ring normal reconstruction and overlap ray fallback. Partially rounded cylinders use
+# two axle-offset rings; full rounding retains the single ring. Controllers use reference-scaled
+# surface grip with a configurable coefficient, Box3D TireJoint suspension and ellipse rows,
+# implicit wheel/track inertia coupling, soft angular anti-roll rows, and substep-end spin feedback
+# rather than Jolt's per-contact spin/sync updates. Track synchronization cross-weights the actual
+# inertias to conserve generalized angular momentum. Sample settings are Regia defaults.
+# Vehicle constraints are externally owned, serialized independently of World, and stepped by
+# an optional hook; upstream joint pools, task scheduling, recording and visualization are not
+# ported. The 240-step wagon golden supplements a separate full-duration reference parity test.
+# Anti-roll uses a generalized soft row rather than the upstream suspension-impulse pair.
+# Chassis torque is balanced by left/right support impulses at the mount points; shared support
+# Jacobians are combined before effective-mass evaluation, with no extra static-ground row.
+# Cylinder proxies retain a numerical rounding clamp of 1 mm through 0.99 * wheel radius,
+# a 12-gon radial ring, a 0.5 * radius cast lift, and 0.05 m of extra suspension reach.
+# Fully rounded rings reconstruct smooth wheel normals; partial cylinders keep proxy normals.
+
+[[source]]
+project = "Box3D"
+url = "https://github.com/erincatto/box3d"
+licence = "MIT"
+copyright = "Copyright (c) 2026 Erin Catto"
+commit = "c49bcc63b0a4adabab43042cdcafd6cf9d5cedf3"
+files_from = ["test/test_distance.c", "test/test_hull.c", "test/test_sat.c", "test/test_manifold.c"]
+# ADR-14237: test code only. Box3D's distance, hull, separating-axis and manifold test batteries
+# against the narrowphase port, with upstream's inputs and tolerances.
+files_to = ["crates/regia_phys_core/tests/upstream_distance.rs", "crates/regia_phys_core/tests/upstream_hull.rs", "crates/regia_phys_core/tests/upstream_sat.rs", "crates/regia_phys_core/tests/upstream_manifold.rs"]
+
+[[source]]
+project = "Box3D"
+url = "https://github.com/erincatto/box3d"
+licence = "MIT"
+copyright = "Copyright (c) 2026 Erin Catto"
+commit = "c49bcc63b0a4adabab43042cdcafd6cf9d5cedf3"
+# ADR-14256, ADR-14353: `b3World_Explode` and its `ExplosionCallback`, re-expressed in world space as
+# the family member `RadialParams::box3d` of the radial impulse module. The plan order, the other
+# falloff, strength, occlusion and scale rules, the hooks, the curve and the force field in the same
+# file are the engine's own design (the second radial row of docs/provenance.md).
+files_from = ["src/physics_world.c"]
+# ADR-14317: canonical wide contact solver (ScalarW4/ScalarW8/SSE2/runtime AVX2/NEON), scoped
+# multi-threaded stage scheduler on bevy_tasks (optional `parallel` feature), and wide convex SAT.
+files_to = ["crates/regia_phys_core/src/radial.rs", "crates/regia_phys_core/src/linalg.rs", "crates/regia_phys_core/src/constants.rs", "crates/regia_phys_core/src/body.rs", "crates/regia_phys_core/src/geom/shape.rs", "crates/regia_phys_core/src/contact/mod.rs", "crates/regia_phys_core/src/contact/sim.rs", "crates/regia_phys_core/src/narrow/half_space.rs", "crates/regia_phys_core/src/narrow/vec_math.rs", "crates/regia_phys_core/src/narrow/hull.rs", "crates/regia_phys_core/src/narrow/manifold.rs", "crates/regia_phys_core/src/narrow/distance.rs", "crates/regia_phys_core/src/narrow/convex.rs", "crates/regia_phys_core/src/narrow/wide.rs", "crates/regia_phys_core/src/graph.rs", "crates/regia_phys_core/src/island.rs", "crates/regia_phys_core/src/solver/mod.rs", "crates/regia_phys_core/src/solver/contact.rs", "crates/regia_phys_core/src/solver/tasks.rs", "crates/regia_phys_core/src/solver/wide/mod.rs", "crates/regia_phys_core/src/solver/wide/contact.rs", "crates/regia_phys_core/src/solver/wide/dispatch.rs", "crates/regia_phys_core/src/solver/wide/lanes/mod.rs", "crates/regia_phys_core/src/solver/wide/lanes/scalar.rs", "crates/regia_phys_core/src/solver/wide/lanes/sse2.rs", "crates/regia_phys_core/src/solver/wide/lanes/avx2.rs", "crates/regia_phys_core/src/solver/wide/lanes/neon.rs", "crates/regia_phys_core/src/world.rs"]
+
+[[source]]
+project = "Box3D"
+url = "https://github.com/erincatto/box3d"
+licence = "MIT"
+copyright = "Copyright (c) 2025-2026 Erin Catto"
+commit = "c49bcc63b0a4adabab43042cdcafd6cf9d5cedf3"
+files_from = ["include/box3d/math_functions.h", "src/math_functions.c", "src/timer.c", "test/test_restitution.c", "test/test_determinism.c", "shared/determinism.h", "test/test_world.c", "test/test_step.c", "test/test_joint.c", "test/test_mover.c", "test/test_vehicle.c", "shared/stability.c", "shared/overflow_color.c", "shared/ghost_collisions.c", "shared/benchmarks.c"]
+# ADR-14237: test code only. Box3D's own atan2, cos/sin and state hash as a test DetMath provider,
+# its float-build determinism pins, and its restitution and determinism test batteries.
+files_to = ["crates/regia_phys_core/tests/ref_trace/upstream.rs", "crates/regia_phys_core/tests/ref_trace/pins.rs", "crates/regia_phys_core/tests/upstream_restitution.rs", "crates/regia_phys_core/tests/upstream_determinism.rs", "crates/regia_phys_core/tests/upstream_world.rs", "crates/regia_phys_core/tests/upstream_pending.rs"]
+
+[[source]]
+project = "Jolt Physics"
+url = "https://github.com/jrouwe/JoltPhysics"
+licence = "MIT"
+copyright = "Copyright (c) 2021 Jorrit Rouwe"
+commit = "879106b09be5a88bc68a6316ee5acabd5d28934b"
+files_from = ["Jolt/Physics/Body/MotionProperties.inl"]
+# ADR-14300, ADR-14728: per-axis linear and angular motion locks by zeroing locked rows and columns of
+# the world inverse inertia tensor and masking per-axis inverse mass and velocity components.
+files_to = ["crates/regia_phys_core/src/body.rs", "crates/regia_phys_core/src/solver/mod.rs", "crates/regia_phys_core/src/solver/contact.rs"]

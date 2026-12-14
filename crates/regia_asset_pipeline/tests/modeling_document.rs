@@ -6,9 +6,9 @@
 
 use regia_asset_pipeline::modeling_document::{
     MAX_MODELING_NAME_BYTES, MAX_SEED_TRIANGLES, MODELING_DOCUMENT_FORMAT, MODELING_DOCUMENT_FORMAT_VERSION,
-    MODELING_DOCUMENT_SUFFIX, ModelMesh, ModelSeed, ModelingDocumentError, ModelingDocumentFile,
-    PrimitiveShape, codes, migrate_modeling_document_ron, modeling_document_schema_fingerprint,
-    seed_from_gltf, seed_primitive,
+    MODELING_DOCUMENT_SUFFIX, ModelMesh, ModelSeed, ModelWeldedForm, ModelingDocumentError,
+    ModelingDocumentFile, PrimitiveShape, check_export_path, codes, migrate_modeling_document_ron, model_glb,
+    model_material_name, modeling_document_schema_fingerprint, seed_from_gltf, seed_primitive,
 };
 use regia_gen::edit::EditMesh;
 
@@ -664,4 +664,140 @@ fn overlong_group_asset_and_export_are_invalid_input() {
         ],
         "docs/formats/model-ron.md: an over-long group, asset, export or seed asset id is model_invalid_input"
     );
+}
+
+/// Exports `mesh` with [`model_glb`], writes the GLB to a temp file and reopens it with
+/// [`seed_from_gltf`] (the document's own "from asset" reader).
+fn export_and_reopen(tag: &str, mesh: &EditMesh) -> (Vec<u8>, EditMesh) {
+    let bytes = model_glb("column", mesh).expect("export");
+    let (dir, path) = write_temp(tag, &bytes);
+    let back = seed_from_gltf("assets/models/column.glb", &path).expect("reopen");
+    let _ = std::fs::remove_dir_all(dir);
+    (bytes, back.edit_mesh())
+}
+
+/// A two-quad mesh with sparse slots (3 and 0, out of order) and UVs.
+fn sparse_slot_mesh() -> EditMesh {
+    EditMesh {
+        positions: vec![
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, -1.0],
+            [0.0, 1.0, -1.0],
+            [9.0, 9.0, 9.0], // used by no triangle
+        ],
+        uvs: vec![
+            [0.0, 0.0],
+            [1.0, 0.0],
+            [1.0, 1.0],
+            [0.0, 1.0],
+            [0.25, -0.0],
+            [0.75, 0.1],
+            [0.5, 0.5],
+        ],
+        triangles: vec![[0, 1, 2], [0, 4, 5], [0, 2, 3], [0, 5, 3]],
+        materials: vec![3, 0, 3, 0],
+    }
+}
+
+/// FX-11 / P-232 (spec 127 § 10.4): exporting a document and reopening the GLB reproduces positions, UVs and
+/// material slots bit for bit in welded form, for a seeded primitive, a mesh with sparse slots and an unused
+/// vertex, the awkward-float document (`-0.0`, a subnormal, `f32::MAX`) and a mesh without UVs.
+#[test]
+fn model_export_round_trips_in_welded_form() {
+    let rounded = seed_primitive(PrimitiveShape::RoundedBox, [1.0, 2.0, 0.5])
+        .expect("seed")
+        .edit_mesh();
+    let mut no_uvs = sparse_slot_mesh();
+    no_uvs.uvs.clear();
+    let cases = [
+        ("rounded", rounded),
+        ("sparse", sparse_slot_mesh()),
+        ("awkward", awkward_document().edit_mesh()),
+        ("no-uvs", no_uvs),
+    ];
+    for (tag, mesh) in cases {
+        let (bytes, back) = export_and_reopen(&format!("model-round-trip-{tag}"), &mesh);
+        let want = ModelWeldedForm::of(&mesh);
+        let got = ModelWeldedForm::of(&back);
+        assert_eq!(
+            got.has_uvs,
+            !mesh.uvs.is_empty(),
+            "{tag}: UV0 kept only when present"
+        );
+        assert_eq!(got, want, "{tag}: welded forms differ");
+        assert_eq!(got.hash(), want.hash(), "{tag}");
+        // Exporting the reopened mesh writes the same bytes: the round trip is a fixed point.
+        assert_eq!(model_glb("column", &back).expect("export again"), bytes, "{tag}");
+    }
+}
+
+/// FX-11 (spec 127 § 10.1): one primitive per used slot in ascending order, each pointing at the glTF material
+/// whose index is its slot (dense neutral materials up to the highest slot), with flat normals: every vertex's
+/// normal is its triangle's face normal, so a cube re-imports with hard edges instead of smoothed ones.
+#[test]
+fn model_export_writes_one_primitive_per_slot_with_flat_normals() {
+    let mesh = sparse_slot_mesh();
+    let bytes = model_glb("column", &mesh).expect("export");
+    let glb = gltf::Gltf::from_slice(&bytes).expect("parses");
+    let blob = glb.blob.clone().expect("binary chunk");
+    let materials: Vec<String> = glb
+        .document
+        .materials()
+        .map(|m| m.name().unwrap_or_default().to_owned())
+        .collect();
+    assert_eq!(materials, (0..=3).map(model_material_name).collect::<Vec<_>>());
+    let gmesh = glb.document.meshes().next().expect("mesh");
+    assert_eq!(gmesh.name(), Some("column"));
+    let slots: Vec<Option<usize>> = gmesh.primitives().map(|p| p.material().index()).collect();
+    assert_eq!(slots, vec![Some(0), Some(3)]);
+    for primitive in gmesh.primitives() {
+        let reader = primitive.reader(|_| Some(&blob[..]));
+        let positions: Vec<[f32; 3]> = reader.read_positions().expect("positions").collect();
+        let normals: Vec<[f32; 3]> = reader.read_normals().expect("normals").collect();
+        assert_eq!(normals.len(), positions.len());
+        assert!(reader.read_tex_coords(0).is_some(), "UV0 written");
+        let indices: Vec<u32> = reader.read_indices().expect("indices").into_u32().collect();
+        for tri in indices.as_chunks::<3>().0 {
+            let [a, b, c] = tri.map(|i| regia_core::math::Vec3::from_array(positions[i as usize]));
+            let face = (b - a).cross(c - a).normalize().to_array();
+            for &i in tri {
+                assert_eq!(normals[i as usize], face, "vertex {i} carries its face normal");
+            }
+        }
+    }
+    // The two slot-3 triangles share an edge in one plane: their corners on it share vertices.
+    let slot3 = gmesh.primitives().nth(1).expect("slot 3");
+    assert_eq!(
+        slot3.get(&gltf::Semantic::Positions).expect("positions").count(),
+        4
+    );
+}
+
+/// FX-11 (spec 127 § 10.1, § 11): an empty document is refused with `model_invalid_input` (a glTF mesh needs
+/// a primitive), as is a mesh that breaks a document rule; export paths follow the document's rule.
+#[test]
+fn model_export_refuses_an_empty_or_invalid_document_and_bad_paths() {
+    let err = model_glb("empty", &EditMesh::default()).expect_err("empty");
+    assert_code(&err, codes::INVALID_INPUT);
+    let mut broken = sparse_slot_mesh();
+    broken.triangles[0] = [0, 1, 99];
+    assert_code(
+        &model_glb("broken", &broken).expect_err("broken"),
+        codes::INVALID_INPUT,
+    );
+
+    check_export_path("assets/models/column.glb").expect("inside assets/");
+    for bad in [
+        "models/column.glb",
+        "assets/../column.glb",
+        "assets/models/column.gltf",
+        "/assets/column.glb",
+        "assets\\column.glb",
+        "assets//column.glb",
+    ] {
+        assert_code(&check_export_path(bad).expect_err(bad), codes::INVALID_INPUT);
+    }
 }

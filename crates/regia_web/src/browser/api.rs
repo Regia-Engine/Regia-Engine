@@ -59,6 +59,7 @@ struct Inner {
     restoring: Cell<bool>,
     studio: regia_viewer::BakedEnv,
     studio_id: String,
+    overlay: RefCell<Option<super::startup::Overlay>>,
 }
 
 impl Drop for Inner {
@@ -144,6 +145,17 @@ impl Inner {
     fn flush_events(self: &Rc<Self>) {
         let events = self.player.borrow_mut().drain_events();
         for event in events {
+            match &event {
+                PlayerEvent::Error(e) => {
+                    if let Some(overlay) = super::startup::show(&self.canvas, &self.options, e.code) {
+                        *self.overlay.borrow_mut() = Some(overlay);
+                    }
+                }
+                PlayerEvent::Ready { .. } => {
+                    self.overlay.borrow_mut().take();
+                }
+                _ => {}
+            }
             let (name, body) = match &event {
                 PlayerEvent::Ready { incomplete } => (
                     "ready",
@@ -180,7 +192,12 @@ impl Inner {
                 // that: its restore draws the frame. Nor is a refused package: an open that fails is refused
                 // before it waits (its own promise carries the error), and a pick the package cannot draw
                 // changes nothing, so neither may reject an open still waiting for its frame.
-                PlayerEvent::Error(e) if matches!(e.code, "render_failed" | "backend_unavailable") => {
+                PlayerEvent::Error(e)
+                    if matches!(
+                        e.code,
+                        "render_failed" | "backend_unavailable" | "no_webgpu_or_webgl2" | "out_of_memory"
+                    ) =>
+                {
                     for (_, _, reject) in std::mem::take(&mut *self.ready_waiters.borrow_mut()) {
                         let _ = reject.call1(&JsValue::NULL, &error_value(e));
                     }
@@ -361,22 +378,32 @@ impl Inner {
         let device = gpu.device.clone();
         let queue = gpu.queue.clone();
         let config = crate::scene::player_config(format, sample_count);
-        let scene = ViewerScene::new(device.clone(), queue, config, &self.studio, gpu)?;
         let id = self.id;
         // wgpu's default for an uncaptured error is a panic, which would end the module and the page's player
         // with it. It may arrive while the player is drawing, so the report waits for the next task.
         device.on_uncaptured_error(std::sync::Arc::new(move |error: wgpu::Error| {
+            let code = if matches!(error, wgpu::Error::OutOfMemory { .. }) {
+                "out_of_memory"
+            } else {
+                "render_failed"
+            };
             let message = error.to_string();
             web_sys::console::error_1(&message.clone().into());
             spawn_local(async move {
                 let player = LIVE.with(|live| live.borrow().get(&id).and_then(Weak::upgrade));
                 if let Some(player) = player {
                     player.with(|p| {
-                        p.report(WebError::new("render_failed", message));
+                        p.report(WebError::new(code, message));
                     });
                 }
             });
         }));
+        let scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        let scene = ViewerScene::new(device.clone(), queue, config, &self.studio, gpu);
+        if let Some(error) = scope.pop().await {
+            return Err(WebError::new("out_of_memory", error.to_string()));
+        }
+        let scene = scene?;
         // A loss can be reported from inside a wgpu call the player is making (a WebGL2 context lost
         // during `configure` or `get_current_texture`), while the player is borrowed: like the error
         // report above, the handling waits for the next task instead of borrowing it again here.
@@ -405,6 +432,15 @@ impl Inner {
         spawn_local(async move {
             let result = this.attach_gpu().await;
             this.restoring.set(false);
+            if result.is_ok()
+                && this
+                    .overlay
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|overlay| overlay.category == "device_lost")
+            {
+                this.overlay.borrow_mut().take();
+            }
             if let Err(e) = result {
                 this.with(|p| {
                     p.report(e);
@@ -624,7 +660,18 @@ impl RegiaViewer {
             let options = from_js(&options)
                 .and_then(PlayerOptions::from_value)
                 .map_err(|e| error_value(&e))?;
-            let (studio, studio_id) = load_studio(&options).await.map_err(|e| error_value(&e))?;
+            super::startup::clear(&canvas);
+            #[cfg(feature = "test-hooks")]
+            if options.test_allocation_failure {
+                crate::error::download_buffer(usize::MAX).map_err(|e| {
+                    super::startup::creation_error(&canvas, &options, &e);
+                    error_value(&e)
+                })?;
+            }
+            let (studio, studio_id) = load_studio(&options).await.map_err(|e| {
+                super::startup::creation_error(&canvas, &options, &e);
+                error_value(&e)
+            })?;
             let id = NEXT_ID.with(|n| n.replace(n.get() + 1));
             let inner = Rc::new(Inner {
                 id,
@@ -645,6 +692,7 @@ impl RegiaViewer {
                 restoring: Cell::new(false),
                 studio,
                 studio_id,
+                overlay: RefCell::default(),
             });
             LIVE.with(|live| live.borrow_mut().insert(id, Rc::downgrade(&inner)));
             if let Some(style) = inner.canvas.dyn_ref::<web_sys::HtmlElement>().map(|e| e.style()) {
@@ -661,7 +709,10 @@ impl RegiaViewer {
             inner.apply(schedule);
             // A page opened in a background tab starts hidden.
             inner.on_visibility();
-            inner.attach_gpu().await.map_err(|e| error_value(&e))?;
+            inner.attach_gpu().await.map_err(|e| {
+                super::startup::creation_error(&inner.canvas, &inner.options, &e);
+                error_value(&e)
+            })?;
             Ok(JsValue::from(RegiaViewer { inner }))
         })
     }
@@ -799,6 +850,7 @@ impl RegiaViewer {
     /// Stops the loop, removes every listener and drops the GPU objects. Later calls throw `destroyed`.
     pub fn destroy(&self) {
         self.inner.cancel_frame();
+        self.inner.overlay.borrow_mut().take();
         self.inner.player.borrow_mut().destroy();
         self.inner.dom.borrow_mut().clear();
         if let Some(observer) = self.inner.observer.borrow_mut().take() {

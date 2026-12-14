@@ -5,6 +5,10 @@ entity with a `regia_terrain::WaterBody`:
 
 - `WaterShape::Plane { center, half_extent, flow }` is a level rectangle (a lake, a pond, the
   sea). The terrain clips it, so make it larger than the water.
+- `WaterShape::Outline { level, outline, holes, flow }` (ADR-11579) is a level lake or pond
+  bounded by a closed horizontal outline (at least 3 non-self-intersecting `[x, z]` vertices) and
+  optional island `holes` strictly inside the outer ring. Its rendered mesh, surface/ray queries
+  and buoyancy match the outline and exclude concave bays and islands.
 - `WaterShape::Ribbon { points }` follows a centerline, source first. Each `RibbonPoint` has the
   surface position (its `y` is the water surface, so the ribbon slopes where the points fall), the
   width bank to bank, the centerline depth and an optional speed. Without a speed the flow comes
@@ -71,7 +75,8 @@ A frame without an HDR target (MSAA, or no post stack) always blends, in display
   - `clock`: `tick`, `step_seconds`, `seconds`, `running`.
   - `renderer`: whether the GPU side exists yet. `last_frame`: what it drew (`bodies`,
     `vertices`, `triangles`, `obstacles` evaluated, `frames_drawn`, `composite`, `hdr`, `tier`,
-    `tick`).
+    `tick`, `gpu_ms` (the standalone `gpu_timing` draw) and `frame_gpu_ms` (the frame's own
+    water pass, ADR-11579; 0 without frame GPU timing)).
   - `renderer_building`: whether a warm job is building the GPU side now (ADR-11028). In an app
     whose pipeline warm queue runs (any windowed app), `WaterPlugin` builds the water renderer on
     a warm worker, so its pipelines never compile on the frame thread; until it lands `renderer`
@@ -80,7 +85,9 @@ A frame without an HDR target (MSAA, or no post stack) always blends, in display
     `renderer_building` is `false` and `renderer` is `true`. Headless apps without warm workers
     build it on the first update, as before.
   - `bodies`: per body, `entity`, `shape` (a plane's `center`, `half_extent` and `flow`; a
-    ribbon's `points`, `length_m`, `drop_m`, `width_m` and `speed_m_s` as [min, max]),
+    ribbon's `points`, `length_m`, `drop_m`, `width_m` and `speed_m_s` as [min, max]; an outline
+    lake's `kind: "outline"`, `level`, `points`, `holes`, `area_m2`, `bounds: [min_x, min_z,
+    max_x, max_z]` and `flow`),
     `obstacles` (count), `ice`, `manning_n`, `look`, `swell` (below; `null` without one) and
     `terrain` (the terrain entity of a shoreline plane's runtime body, else `null`), and
     `shore` (its baked shore field's summary, else `null`; see "Shore").
@@ -103,9 +110,11 @@ A frame without an HDR target (MSAA, or no post stack) always blends, in display
   - `queries_follow_tier` (boolean, default off): water queries read the surface the tier draws
     instead of the shared CPU mirror (single-player only; see [FFT ocean](water-ocean.md));
   - `look` (a patch of the fields below), `ice` (a patch of `width`, `max_depth`, `color`,
-    `clarity` over the current or default shelf, or `false` to remove it) and `swell` (a patch of
+    `clarity` over the current or default shelf, or `false` to remove it), `swell` (a patch of
     `waves`, `crest_foam`, `foam_onset` over the current or default swell, or `false` to remove
-    it) for one body: `entity`, or the first body.
+    it), and `outline` (`{ level?, points: [[x, z], ...], holes?: [[[x, z], ...]], flow?: [fx,
+    fz] }` to reshape the body into an outline lake, ADR-11579) for one body: `entity`, or the
+    first body.
   Everything is validated before anything changes; a refusal changes nothing. Returns `before`
   and `after` (both `water.state`).
 - `water.floaters { entity? }` lists the floating bodies (see "Floating bodies").
@@ -291,12 +300,31 @@ swell or ocean wind until the component is removed. `water.state` shows `sea_win
 `ocean_wind`; the Beaufort force, the significant height and the peak wavelength for the current
 wind). Errors: `invalid_params` for a fetch or wave count out of range or a ribbon body.
 
-**GPU time.** `water.set { gpu_timing: N }` times the water draw on the GPU every N frames
-(0 stops); `last_frame.gpu_ms` is the last timing, `gpu_ms_pixels` the target it covered (the
+**GPU time.** When frame GPU timing is enabled, `FrameRenderer` draws active water inside its own
+`"water"` render pass (inside `translucent_hdr` on HDR frames or `translucent_layers` on display
+frames, ADR-11579) and reports its GPU duration in `GpuTimings::water_ms`, `profiler.frame` /
+`profiler.capture` (`gpu` row `"water"`), `render.graph`, `play.hitch_report` (`gpu_passes.water_ms`),
+telemetry (`gpu_pass_ms.water`), `regia bench` (`gpu_passes_p50_ms.water`), and `water.state`
+(`last_frame.frame_gpu_ms`). Only the first contiguous run of water layers in a frame is timed:
+water layers with another layer between them draw in a second `"water"` pass whose time is not in
+`water_ms`. For an isolated diagnostic draw without frame GPU timing enabled,
+`water.set { gpu_timing: N }` still times the water draw on the GPU every N frames (0 stops);
+`last_frame.gpu_ms` is that extra draw's timing, `gpu_ms_pixels` the target it covered (the
 viewport, each side at most 2048), `gpu_ms_samples` how many ran and `gpu_ms_supported` whether
-the device can time passes at all (lavapipe cannot: `gpu_ms` stays 0). A timing draws the water
-once more into a private target and waits for the GPU, so use it for a measurement, then set it
-back to 0; a composite tier is timed as a blend (no scene copy).
+the device can time passes at all.
+
+**Outline lakes.** Reshape an existing body into a concave lake with an island hole and query it:
+
+```json
+{ "method": "water.set", "params": { "outline": { "level": 2.5, "points": [[0, 0], [12, 0], [12, 6], [6, 6], [6, 12], [0, 12]], "holes": [[[1.5, 1.5], [4.5, 1.5], [4.5, 4.5], [1.5, 4.5]]] } } }
+{ "method": "water.state", "params": {} }
+{ "method": "water.surface", "params": { "at": [[9, 3], [9, 9], [3, 3]] } }
+```
+
+`water.state` answers `shape.kind: "outline"`, `points: 6`, `holes: 1`, `area_m2: 99`; `water.surface`
+hits the wet arm at `[9, 3]` and returns `body: null` in the concave bay `[9, 9]` and on the island
+`[3, 3]`. Invalid outlines (fewer than 3 points, self-intersecting rings, holes touching or leaving
+the outer ring) fail with `F0002` and leave the body unchanged.
 
 Example: with the camera under a sea, turn the extras on, let a few frames run, read the state
 and a screenshot, then switch everything back off.
@@ -384,11 +412,23 @@ is the crest spacing the obstacle will raise, and `froude` above 1 marks fast, s
   under the radius of the bend.
 - Swell: without a shore field the waves are deep-water waves everywhere; with one they shoal and
   cap but do not turn toward the shore (no refraction over the bed) and do not run up the beach.
-  The water's GPU time is measured by a second draw into a private target, not inside the
-  frame's own pass.
+  Swell and FFT ocean waves remain plane-only (`WaterShape::Plane`); outline lakes are level
+  surfaces.
 - Floaters do not disturb the water (no wakes or ripples from them), and each sphere is judged by
   the surface over its center.
 - Extra directional lights (ADR-10495) light the surface and the water below it, not the
   underwater view, the shafts or the caustics, and their glint is not cut by the screen-space sun
   march (only by their shadow cascades). They reach the water only when the frame renderer calls
   `TranslucentLayer::bind_light_shadows`.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+water.floaters
+water.probe {"at": [[12.0, -3.5]]}
+water.raycast {"direction": [0.0, -0.4, 1.0], "max_distance": 500.0, "origin": [0.0, 30.0, -40.0]}
+water.surface {"at": [[12.0, -3.5], [40.0, 8.0]]}
+```

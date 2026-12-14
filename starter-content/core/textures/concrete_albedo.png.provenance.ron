@@ -1,0 +1,15 @@
+(
+    format_version: 1,
+    asset: "textures/concrete_albedo.png",
+    origin: Generated(
+        generator: "regia_templates:texgen/concrete",
+        seed: 24077,
+        params_hash: "b3:12afe4bd436c92b3ef2c266ce702ae45545f9432b19dca344aabc981a3d0f533",
+    ),
+    license: "CC0-1.0",
+    attribution_required: false,
+    attribution_text: None,
+    copyright_holder: Some("Sphenisca Regia LLC"),
+    created: "2026-12-02",
+    content_hash: "b3:98a38d6d6173d449cf12b8ede686165c20a6530143921dbafa4f0de041ed12b3",
+)

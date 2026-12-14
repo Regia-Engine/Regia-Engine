@@ -62,6 +62,8 @@ mod hits;
 mod pool;
 mod scenario;
 
+/// The shell ground-burst test by ground rule (ADR-14919); it lives with the arc queries.
+pub use crate::ballistic::ground_burst;
 pub use armor::{
     Armor, ArmorFn, ArmoredHits, ArmoredScan, ArmoredStep, ContactEvent, ContactKind, PenetrationParams,
     Solid, step_armored,

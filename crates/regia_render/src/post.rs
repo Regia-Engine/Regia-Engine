@@ -100,6 +100,14 @@ pub struct PostSettings {
     /// clamps last, so the band is the range of EV100 the frame can print at. A level look does
     /// not change it (`apply_level_look` rebuilds the meter, not this switch).
     pub band_bounds_final_exposure: bool,
+    /// The view's solid background color, in place of the sky (`None`, the default, draws the
+    /// sky). Linear display-referred RGB, like [`crate::FogSettings::color`]: the background
+    /// is written at this color divided by the frame's exposure, so after the exposure it
+    /// reads exactly this value, and the display transform (tonemap, look, grade) then prints
+    /// it like every other pixel. It does not change with the exposure. A camera's
+    /// [`crate::ClearMode::Color`] sets it for that camera's view (ADR-14510); a view that loads
+    /// its target ([`crate::ClearMode::None`]) never clears.
+    pub clear_color: Option<[f32; 3]>,
 }
 
 /// Local exposure: an edge-aware tone adjustment of the exposed HDR image before bloom and the
@@ -421,6 +429,7 @@ impl Default for PostSettings {
             fog_tint: [1.0; 3],
             lens_effects: crate::LensEffects::OFF,
             band_bounds_final_exposure: false,
+            clear_color: None,
         }
     }
 }
@@ -510,6 +519,7 @@ impl PostSettings {
             fog_tint: [1.0; 3],
             lens_effects: crate::LensEffects::OFF,
             band_bounds_final_exposure: false,
+            clear_color: None,
         }
     }
 

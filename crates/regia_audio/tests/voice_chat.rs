@@ -2076,3 +2076,70 @@ fn a_missing_saved_device_falls_back_to_the_default_and_warns_once() {
         "one warning per name"
     );
 }
+
+/// SP-32 acceptance: with the audible set full, an extra speaker's packets do not increment any
+/// jitter-buffer or decode counter.
+#[test]
+fn speaker_outside_full_set_is_not_decoded() {
+    let settings = VoiceChatSettings {
+        deterministic: true,
+        quality: VoiceQuality::Narrow,
+        max_mixed_speakers: 4,
+        ..Default::default()
+    };
+    let mut s = VoiceChatSession::new(settings, VoiceChatUserSettings::default()).expect("session");
+    s.set_channel(2, Some(true), Some(true), None).expect("join");
+    for sender in 1..=4u16 {
+        s.set_fake_speaker(
+            sender,
+            Some(TestSource::sine(220.0 + 40.0 * f64::from(sender), -6.0)),
+        );
+    }
+    for _ in 0..30 {
+        s.tick(false);
+    }
+    assert_eq!(s.playout().len(), 4, "audible set is full");
+    s.set_fake_speaker(9, Some(TestSource::sine(660.0, -6.0)));
+    for _ in 0..40 {
+        s.tick(false);
+    }
+    assert_eq!(
+        decode_work(&s, 9),
+        0,
+        "extra speaker outside a full audible set must not buffer or decode"
+    );
+    assert!(
+        s.stats().overflow_drops > 0,
+        "dropped packets from the parked speaker are counted in overflow_drops"
+    );
+}
+
+/// SP-32 acceptance: the "logs once" guard (spec 59 § 2.5 / lines 381-382, 397, 407-408) ensures
+/// two identical fallback events increment the warning log counter by one.
+#[test]
+fn moderation_logs_once() {
+    let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = WarnCounter {
+        needle: "Missing Studio Mic",
+        hits: std::sync::Arc::clone(&hits),
+    };
+    let mic = GoneSavedDevice::default();
+    tracing::subscriber::with_default(counter, || {
+        let mut s = session();
+        s.user_mut().consent = true;
+        s.user_mut().device = Some("Missing Studio Mic".into());
+        s.set_microphone(Box::new(mic.clone()));
+        s.enable_microphone().expect("first open falls back to default");
+        s.disable_microphone();
+        s.enable_microphone()
+            .expect("second identical open falls back to default");
+    });
+    let (named, default, _) = *mic.0.lock().expect("lock");
+    assert_eq!(named, 2, "both opens tried the saved device");
+    assert_eq!(default, 2, "both opens fell back to default");
+    assert_eq!(
+        hits.load(std::sync::atomic::Ordering::Relaxed),
+        1,
+        "two identical fallback events must emit exactly one warning"
+    );
+}

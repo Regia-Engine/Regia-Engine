@@ -16,7 +16,8 @@ Each row has the entity, what differs, the prefab's value and the instance's val
 **Revert**; **Apply all** and **Revert all** do every row at once. Apply of an added or removed component or child
 writes that difference into the prefab document (a temp file, then a rename) and drops it from this instance; other
 live instances of that prefab follow unless they already override the same item. Revert undoes it on this instance
-only and does not write the file. There is no top-level Prefab menu.
+only and does not write the file. The menu bar's Prefab menu runs Apply all and Revert all on the selected instance
+without opening the window (below).
 
 **Apply to** chooses where an Apply writes. Each field row has its own valid targets:
 
@@ -34,6 +35,38 @@ project gets the session-only Apply (the loaded template changes, no file is wri
 Every Apply and Revert is one undo step, and so is a whole batch: Apply all writing two files is undone by one undo,
 which puts both files' bytes, the overrides and the other instances' values back. A batch with a row that fails
 reverts the rows it already did and reports the failure.
+
+## Prefab menu
+
+The menu bar's **Prefab** menu (ADR-13419) groups the prefab actions on the selection. Every item is a command
+palette command, so an agent runs it with `editor.command { run }`, and `editor.menu_list` lists the six items under
+`Prefab/` with `enabled` set as drawn:
+
+| Item | `run` | Enabled when | What it does |
+|---|---|---|---|
+| Create prefab from selection… | `prefab.create` | something is selected and a project is open | Opens the Create prefab dialog for the selected entities ([Create prefab from selection](prefab-create.md)); an agent creates directly with `editor.create_prefab`. |
+| Open prefab | `prefab.open` | the selection's primary entity is in a prefab instance and no prefab is open | Opens that instance's `.prefab.ron` in prefab edit mode (as `editor.open_prefab`). |
+| Apply all overrides | `prefab.apply_all` | the instance has an override row Apply can take | Applies every override row of the instance (fields, added and removed components and children) to each row's default target, one undo step. |
+| Revert all overrides | `prefab.revert_all` | as Apply all | Reverts every override row on this instance only, one undo step. |
+| Break prefab link | `prefab.break_link` | the selection's primary entity is in a prefab instance | Turns the instance into plain entities (as `editor.prefab_break_link`), one undo step. |
+| Create variant… | `prefab.create_variant` | exactly one prefab instance is selected | Opens the Create variant dialog ([Prefab variants](prefab-variants.md)). |
+
+The instance items act on the selection's primary entity (else its first selected entity): an instance root, or any
+entity inside a level-authored instance. A disabled item is still drawn greyed out; run from the palette or by an
+agent while it cannot act, the command answers a hint ("Select a prefab instance first", "The selected prefab
+instance has no overrides") and changes nothing. The command's answer is the status line: "Applied 2 overrides",
+"Reverted 1 override", "Prefab link broken (3 entities unlinked)", "Editing <path>". A failure answers the failing
+call's message and code, for example "Apply all failed: … (prefab_apply_failed)".
+
+```json
+{"method": "editor.select", "params": {"entities": [4294967313]}}
+{"method": "editor.command", "params": {"run": "prefab.apply_all"}}
+{"method": "editor.undo"}
+```
+
+Keyboard: the command palette (Ctrl+Shift+P) lists the same commands under Prefab, so every item runs from the
+keyboard. Each menu item is a focusable button whose accessible name is its label, with a tooltip; labels come from the
+editor's string catalog and scale with the UI scale.
 
 ## Edit in place
 
@@ -81,6 +114,8 @@ Errors carry `data.reason`:
 | `apply_target_invalid` | the row cannot take that target (`editor.prefab_overrides` lists the valid ones) |
 | `rows_empty` | the batch has no rows |
 | `prefab_apply_failed`, `prefab_template_missing`, `path_unknown`, `value_mismatch`, `feed_owned` | as for `editor.prefab_apply_override` |
+| `prefab_child_parent` | Apply of an added child whose parent is not an entity of the prefab (the instance root, or another added child): Apply the added parent, which takes the child with it (ADR-12418) |
+| `prefab_child_nested` | Apply of an added child whose subtree instantiates a prefab: nested prefab children are not written into a prefab yet (ADR-12418) |
 | `prefab_variant_in_place` | Edit in place on an instance of a variant |
 | `prefab_edit_failed` | Edit in place could not open the prefab (no project, no file, already editing, play running) |
 | `prefab_in_place` | `editor.save_level` while a prefab is open in place: nothing is written; save or close the prefab, then save the level |
@@ -107,7 +142,9 @@ with the editor's UI scale and uses theme colors only.
 
 ## Known limits
 
-- Revert of a removed component on a variant file does not read the variant's base (`prefab_template_missing`). An added child that is itself a prefab instance is refused (`prefab_apply_failed`).
+- Revert of a removed component on an instance of a variant puts back the value the variant resolves to (its own edits over its base chain); the files are not written (ADR-12418). Revert of a removed child on a variant instance still reads only the variant file (`prefab_template_missing`).
+- Apply of an added child is refused when its subtree holds a prefab instance (`prefab_child_nested`) and when its parent is not an entity of the prefab (`prefab_child_parent`): the instance root holds the prefab's one root, so a child beside that root has no place in the file; a child of another added child goes in with its parent's Apply (ADR-12418).
+- Apply always writes a prefab document or is refused. There is no Apply that changes only the session: the instance's override list is that state, and Revert drops it (ADR-12418).
 - The terrain of the context is drawn at full brightness: the terrain draw has no per-entity tint yet (ADR-8128). It
   cannot be picked.
 
@@ -116,3 +153,14 @@ with the editor's UI scale and uses theme colors only.
 A prefab carries its own logic graph through the `LogicGraphRef` component; in prefab edit mode the banner's
 **Open graph** and **New graph for this prefab** (`editor.prefab_logic`) open it or create and attach one. See
 [Prefab logic](prefab-logic.md).
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+editor.prefab_edit_in_place {"entity": 4294967301}
+editor.prefab_overrides_open {"entity": 4294967301}
+editor.prefab_overrides_revert {"entity": 4294967301}
+```

@@ -18,11 +18,13 @@ Contour impl Default	derive(Default)
 CrowdAgent	pub struct CrowdAgent { .. }
 CrowdAgent impl Clone	derive(Clone)
 CrowdAgent impl Debug	derive(Debug)
+CrowdAgent::air_input	pub fn air_input(&self) -> Vec3
 CrowdAgent::awaiting_tile	pub fn awaiting_tile(&self) -> Option<(u32, u32)>
 CrowdAgent::column	pub fn column(&self) -> bool
 CrowdAgent::corners	pub fn corners(&self) -> &[Vec3]
 CrowdAgent::corridor	pub fn corridor(&self) -> &[u32]
 CrowdAgent::desired_velocity	pub fn desired_velocity(&self) -> Vec3
+CrowdAgent::flight	pub fn flight(&self) -> Option<&NavFlight>
 CrowdAgent::goal	pub fn goal(&self) -> Vec3
 CrowdAgent::group	pub fn group(&self) -> Option<CrowdGroup>
 CrowdAgent::id	pub fn id(&self) -> CrowdAgentId
@@ -158,6 +160,14 @@ NavAgentStuckConfig impl Debug	derive(Debug)
 NavAgentStuckConfig impl Default	impl Default for NavAgentStuckConfig
 NavAgentStuckConfig impl PartialEq	derive(PartialEq)
 NavAgentStuckConfig impl Resource	derive(Resource)
+NavAirControl	pub struct NavAirControl { pub enabled: bool, pub acceleration: f32, pub max_speed: f32, pub collide_agents: bool, pub max_fall: f32 }
+NavAirControl impl Clone	derive(Clone)
+NavAirControl impl Copy	derive(Copy)
+NavAirControl impl Debug	derive(Debug)
+NavAirControl impl Default	impl Default for NavAirControl
+NavAirControl impl PartialEq	derive(PartialEq)
+NavAirControl::is_valid	pub fn is_valid(&self) -> bool
+NavAirControl::on	pub fn on() -> Self
 NavAreaCosts	pub struct NavAreaCosts { .. }
 NavAreaCosts impl Clone	derive(Clone)
 NavAreaCosts impl Copy	derive(Copy)
@@ -221,11 +231,14 @@ NavCrowd::agent_column	pub fn agent_column(&self, _: CrowdAgentId) -> Result<boo
 NavCrowd::agent_group	pub fn agent_group(&self, _: CrowdAgentId) -> Result<Option<CrowdGroup>, NavCrowdError>
 NavCrowd::agent_slot_target	pub fn agent_slot_target(&self, _: CrowdAgentId) -> Result<Option<Vec3>, NavCrowdError>
 NavCrowd::agents	pub fn agents(&self) -> &[CrowdAgent]
+NavCrowd::air_control	pub fn air_control(&self) -> NavAirControl
 NavCrowd::clear_agent_group	pub fn clear_agent_group(&mut self, _: CrowdAgentId) -> Result<(), NavCrowdError>
 NavCrowd::clear_target	pub fn clear_target(&mut self, _: CrowdAgentId) -> Result<(), NavCrowdError>
 NavCrowd::config	pub fn config(&self) -> &NavCrowdConfig
 NavCrowd::digest	pub fn digest(&self) -> u64
 NavCrowd::dormant_count	pub fn dormant_count(&self) -> usize
+NavCrowd::flight_collisions	pub fn flight_collisions(&self) -> u64
+NavCrowd::formation_leader_slack	pub fn formation_leader_slack(&self, _: CrowdAgentId) -> Result<Option<f32>, NavCrowdError>
 NavCrowd::is_empty	pub fn is_empty(&self) -> bool
 NavCrowd::len	pub fn len(&self) -> usize
 NavCrowd::link_events	pub fn link_events(&self) -> &[NavLinkEvent]
@@ -238,6 +251,9 @@ NavCrowd::remove_agent	pub fn remove_agent(&mut self, _: CrowdAgentId) -> Result
 NavCrowd::request_replan_all	pub fn request_replan_all(&mut self)
 NavCrowd::set_agent_group	pub fn set_agent_group(&mut self, _: CrowdAgentId, _: CrowdGroup) -> Result<(), NavCrowdError>
 NavCrowd::set_agent_params	pub fn set_agent_params(&mut self, _: CrowdAgentId, _: CrowdAgentParams) -> Result<(), NavCrowdError>
+NavCrowd::set_air_control	pub fn set_air_control(&mut self, _: NavAirControl) -> Result<(), NavCrowdError>
+NavCrowd::set_air_input	pub fn set_air_input(&mut self, _: CrowdAgentId, _: Vec3) -> Result<(), NavCrowdError>
+NavCrowd::set_formation_leader_slack	pub fn set_formation_leader_slack(&mut self, _: CrowdAgentId, _: Option<f32>) -> Result<(), NavCrowdError>
 NavCrowd::set_link_arcs	pub fn set_link_arcs(&mut self, _: NavLinkArcConfig) -> Result<(), NavCrowdError>
 NavCrowd::set_link_queue	pub fn set_link_queue(&mut self, _: NavLinkQueueConfig)
 NavCrowd::set_stuck_detection	pub fn set_stuck_detection(&mut self, _: u32, _: f32) -> Result<(), NavCrowdError>
@@ -284,6 +300,18 @@ NavFileError	pub struct NavFileError { pub path: String, pub code: &'static str,
 NavFileError impl Clone	derive(Clone)
 NavFileError impl Debug	derive(Debug)
 NavFileError impl PartialEq	derive(PartialEq)
+NavFlight	pub struct NavFlight { pub position: Vec3, pub velocity: Vec3, pub seconds: f32, pub steps: u32, pub input: Vec3, pub collisions: u32, pub last_hit: Option<NavFlightHit>, pub gravity: f32, pub speed_cap: f32, pub floor: f32 }
+NavFlight impl Clone	derive(Clone)
+NavFlight impl Copy	derive(Copy)
+NavFlight impl Debug	derive(Debug)
+NavFlight impl PartialEq	derive(PartialEq)
+NavFlightHit	pub enum NavFlightHit { Wall, Agent(CrowdAgentId) }
+NavFlightHit impl Clone	derive(Clone)
+NavFlightHit impl Copy	derive(Copy)
+NavFlightHit impl Debug	derive(Debug)
+NavFlightHit impl Eq	derive(Eq)
+NavFlightHit impl PartialEq	derive(PartialEq)
+NavFlightHit::name	pub fn name(&self) -> &'static str
 NavGeometrySource	pub type NavGeometrySource = Arc<dyn Fn(&World, Vec3, Vec3, &mut Vec<[Vec3; 3]>) -> bool + Send + Sync>
 NavGridGrowth	pub struct NavGridGrowth { pub unchanged: bool, pub added: [u32; 4], pub tile_offset: (u32, u32), pub tiles_before: (u32, u32), pub tiles_after: (u32, u32), pub rebuilt: Vec<(u32, u32)> }
 NavGridGrowth impl Clone	derive(Clone)
@@ -1063,11 +1091,14 @@ crowd::MAX_CROWD_NEIGHBOURS	pub use MAX_CROWD_NEIGHBOURS
 crowd::MAX_LINK_TRAVERSAL_STEPS	pub use MAX_LINK_TRAVERSAL_STEPS
 crowd::MAX_STEPS_PER_ADVANCE	pub use MAX_STEPS_PER_ADVANCE
 crowd::NAV_LINK_GONE	pub use NAV_LINK_GONE
+crowd::NavAirControl	pub use NavAirControl
 crowd::NavCrowd	pub use NavCrowd
 crowd::NavCrowdConfig	pub use NavCrowdConfig
 crowd::NavCrowdError	pub use NavCrowdError
 crowd::NavCrowdPlugin	pub use NavCrowdPlugin
 crowd::NavCrowdStep	pub use NavCrowdStep
+crowd::NavFlight	pub use NavFlight
+crowd::NavFlightHit	pub use NavFlightHit
 crowd::NavLinkEvent	pub use NavLinkEvent
 crowd::NavLinkPhase	pub use NavLinkPhase
 crowd::NavLinkQueueConfig	pub use NavLinkQueueConfig

@@ -360,3 +360,18 @@ Refusals are `F0002` with `data.reason`:
   `LayerChanged { layer, from, to }` is written once per effective change, in layer-name order.
 - `regia_scene::level_dir::{read_level_dir, write_level_dir, write_level_dir_dirty}` read and
   write the directory form; `read_level_source` reads either form as the cook input.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+editor.layers_panel_set
+editor.layers_panel_state
+editor.placed_create {"path": "<path>"}
+editor.placed_edit {"action": "begin", "entity": 4294967301}
+level.break_placed {"entity": 4294967298}
+level.placed
+level.set_membership {"add": ["night_props"], "entities": [4294967298]}
+```

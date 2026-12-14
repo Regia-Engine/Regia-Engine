@@ -13,6 +13,10 @@ concurrency:
   group: nightly
   cancel-in-progress: false
 
+# CARGO_BUILD_JOBS=2 on the self-hosted linux jobs: the runner that takes them has
+# 4 cores, 11 GB of RAM, a per-job memory cap of about 10 GB and no swap, and two rustc processes keep
+# the peak under the cap while regia_render compiles. It is set per job so the Windows VM, GPU and
+# GitHub-hosted runners keep cargo's default.
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
@@ -24,6 +28,8 @@ jobs:
     name: nightly-sweep plan (dry run)
     if: github.event_name == 'workflow_dispatch' || github.event.schedule == '30 7 * * *'
     runs-on: ubuntu-24.04
+    env:
+      CARGO_BUILD_JOBS: "2" # 4-core, no-swap runner: see the note above `env:` at the top
     steps:
       - uses: actions/checkout@v4
       - name: Install system libraries
@@ -42,6 +48,8 @@ jobs:
     name: android lint (arm64-v8a)
     if: github.event_name == 'workflow_dispatch' || github.event.schedule == '30 7 * * *'
     runs-on: ubuntu-24.04
+    env:
+      CARGO_BUILD_JOBS: "2" # 4-core, no-swap runner: see the note above `env:` at the top
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/android-sdk
@@ -66,19 +74,26 @@ jobs:
     name: templates compile
     if: github.event_name == 'workflow_dispatch' || github.event.schedule == '30 7 * * *'
     runs-on: ubuntu-24.04
+    env:
+      CARGO_BUILD_JOBS: "2" # 4-core, no-swap runner: see the note above `env:` at the top
     steps:
       - uses: actions/checkout@v4
+      - name: Free disk
+        # The engine package, the test build and every template's check share the runner's disk.
+        uses: ./.github/actions/free-disk
       - name: Install system libraries
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends pkg-config libasound2-dev libudev-dev libdbus-1-dev libxkbcommon-dev libwayland-dev
       - name: Toolchain
         run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test -p regia_cli --test distribution_upgrade -- --ignored
+      - run: cargo test -p regia_cli --test distribution_upgrade every_template_compiles_against_this_engine -- --nocapture
 
   shuffle-check:
     name: shuffle-check (32 seeds)
     if: github.event_name == 'workflow_dispatch' || github.event.schedule == '0 9 * * 0'
     runs-on: ubuntu-24.04
+    env:
+      CARGO_BUILD_JOBS: "2" # 4-core, no-swap runner: see the note above `env:` at the top
     steps:
       - uses: actions/checkout@v4
       - name: Install system libraries
@@ -94,6 +109,8 @@ jobs:
     name: two-tag upgrade (newest two tags)
     if: github.event_name == 'workflow_dispatch' || github.event.schedule == '0 9 * * 0'
     runs-on: ubuntu-24.04
+    env:
+      CARGO_BUILD_JOBS: "2" # 4-core, no-swap runner: see the note above `env:` at the top
     timeout-minutes: 180
     steps:
       - uses: actions/checkout@v4
@@ -130,15 +147,24 @@ jobs:
     name: fuzz (libFuzzer + ASan)
     if: github.event_name == 'workflow_dispatch' || github.event.schedule == '30 7 * * *'
     runs-on: ubuntu-24.04
+    env:
+      CARGO_BUILD_JOBS: "2" # 4-core, no-swap runner: see the note above `env:` at the top
     timeout-minutes: 300
     steps:
       - uses: actions/checkout@v4
+      - name: Free disk
+        # Before the cache restores: the ASan builds of every fuzz target and their corpora need the room.
+        uses: ./.github/actions/free-disk
       - name: Install system libraries
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends pkg-config libasound2-dev libudev-dev libdbus-1-dev libxkbcommon-dev libwayland-dev
       - name: Toolchains
         run: |
           rustup show active-toolchain || rustup toolchain install
           rustup toolchain install nightly --profile minimal -c rust-src -c llvm-tools-preview
+      - name: Size cargo jobs to the runner's memory
+        # Every night from 11-21 to 11-27 rustc was killed (SIGKILL, out of memory) on the dev runners with one job per
+        # core, before any target ran (ADR-11215).
+        run: bash scripts/ci-build-jobs.sh >> "$GITHUB_ENV"
       - name: Install cargo-fuzz
         run: cargo install cargo-fuzz --locked
       - uses: Swatinem/rust-cache@v2
@@ -152,11 +178,25 @@ jobs:
       - run: cargo xtask fuzz run-all --seconds-per-target 60 --parallel 4
       - name: WebM demuxer and decoders under ASan
         if: always()
+        env:
+          # crash-handler's pthread_create hides threads from ASan without it (docs/06 section 14).
+          RUSTFLAGS: --cfg sanitizer_compat
         run: |
           cp Cargo.lock crates/regia_media/fuzz/Cargo.lock
           cd crates/regia_media/fuzz
           mkdir -p corpus/decode
           cargo +nightly fuzz run decode corpus/decode ../tests/fixtures -- -max_total_time=600
+      - name: Opus packet gate under ASan
+        # The video path's untrusted Opus packets (ADR-1911, ADR-2306); in the crate since stability-smalls, fuzzed
+        # nightly since ADR-11215.
+        if: always()
+        env:
+          RUSTFLAGS: --cfg sanitizer_compat
+        run: |
+          cp Cargo.lock crates/regia_media/fuzz/Cargo.lock
+          cd crates/regia_media/fuzz
+          mkdir -p corpus/opus_packet
+          cargo +nightly fuzz run opus_packet corpus/opus_packet seeds/opus_packet -- -max_total_time=600
       - uses: actions/cache/save@v4
         if: always()
         with:
@@ -172,3 +212,39 @@ jobs:
             fuzz/findings
             fuzz/logs
             crates/regia_media/fuzz/artifacts
+
+  sanitizers:
+    # ThreadSanitizer and AddressSanitizer over the subsets of docs/06 section 14 (docs/ci/nightly-jobs.toml `tsan-subset`
+    # and `asan-subset`, ADR-2726, ADR-11215). Not a merge gate: a report is a finding, and its log is in the artifact.
+    name: sanitizers (TSan + ASan subsets)
+    if: github.event_name == 'workflow_dispatch' || github.event.schedule == '30 7 * * *'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v4
+      - name: Free disk space (GitHub-hosted runners only)
+        # -Zbuild-std builds std twice (thread and address); a hosted runner starts with about 14 GB free.
+        if: runner.environment == 'github-hosted'
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup /usr/local/share/boost /usr/share/swift /opt/hostedtoolcache/CodeQL
+          df -h /
+      - name: Install system libraries
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends pkg-config libasound2-dev libudev-dev libdbus-1-dev libxkbcommon-dev libwayland-dev
+      - name: Toolchains
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          rustup toolchain install nightly --profile minimal -c rust-src
+      - name: Size cargo jobs to the runner's memory
+        run: bash scripts/ci-build-jobs.sh >> "$GITHUB_ENV"
+      - name: ThreadSanitizer subset
+        run: bash scripts/tsan-subset.sh
+      - name: AddressSanitizer subset
+        if: always()
+        run: bash scripts/asan-subset.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sanitizer-logs
+          path: |
+            target/tsan-logs
+            target/asan-logs

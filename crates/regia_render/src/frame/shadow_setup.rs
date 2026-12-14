@@ -177,6 +177,38 @@ fn static_caster_bounds(draw: &Draw, meshes: &crate::key_hash::KeyMap<u64, MeshE
     meshes.get(&draw.mesh).and_then(|entry| entry.bounds)
 }
 
+fn max_axis_scale(model: [[f32; 4]; 4]) -> f32 {
+    let m = regia_core::glam::Mat4::from_cols_array_2d(&model);
+    let s = m
+        .x_axis
+        .truncate()
+        .length_squared()
+        .max(m.y_axis.truncate().length_squared())
+        .max(m.z_axis.truncate().length_squared())
+        .sqrt();
+    if s.is_finite() { s } else { 1.0 }
+}
+
+fn world_aabb_from_local((lo, hi): ([f32; 3], [f32; 3]), model: [[f32; 4]; 4]) -> crate::paged_shadow::Aabb3 {
+    let m = regia_core::glam::Mat4::from_cols_array_2d(&model);
+    let mut wmin = [f32::INFINITY; 3];
+    let mut wmax = [f32::NEG_INFINITY; 3];
+    for x in [lo[0], hi[0]] {
+        for y in [lo[1], hi[1]] {
+            for z in [lo[2], hi[2]] {
+                let p = m
+                    .transform_point3(regia_core::glam::Vec3::new(x, y, z))
+                    .to_array();
+                for ((mn, mx), c) in wmin.iter_mut().zip(wmax.iter_mut()).zip(p) {
+                    *mn = mn.min(c);
+                    *mx = mx.max(c);
+                }
+            }
+        }
+    }
+    crate::paged_shadow::Aabb3 { min: wmin, max: wmax }
+}
+
 /// The frame's shadow jobs and each job's caster list.
 pub(super) struct ShadowJobs {
     /// The shadow jobs (cascades, pages, atlas tiles).
@@ -239,6 +271,7 @@ impl FrameRenderer {
                 active_cascades.max(1),
                 crate::paged_shadow::SUN_PAGES_PER_AXIS,
             );
+            self.foliage_drift = crate::foliage_dynamics::FoliageShadowDrift::new();
         }
         if self
             .atlas
@@ -408,6 +441,68 @@ impl FrameRenderer {
             self.csm_buf.as_ref().expect("csm buffer"),
             bytemuck::bytes_of(&plan.csm),
         );
+        // Light view-projection per drawn cascade (at most `CASCADE_COUNT`, no allocation).
+        let mut cascade_vps = [[[0.0f32; 4]; 4]; crate::forward::CASCADE_COUNT as usize];
+        let vp_count = cascade_count.min(plan.csm.cascades.len()).min(cascade_vps.len());
+        for (slot, cascade) in cascade_vps.iter_mut().zip(&plan.csm.cascades).take(vp_count) {
+            *slot = cascade.light_view_proj;
+        }
+        let vps = &cascade_vps[..vp_count];
+        // Dynamic-caster class (ADR-2028): casters whose vertex stage reads the clock move
+        // inside their bounds, so their pages are refreshed in the policy's cascades.
+        let dynamic_policy = self.dynamic_casters.resolve(&scene.quality);
+        // Foliage dynamics shadow drift gate (spec 141 § 8.1, § 8.2, ADR-10997, ADR-11748):
+        // evaluate dynamics plants before footprint projection so `caster_info` and `cascade_uv`
+        // use the exact box emitted by `FoliageShadowDrift` (cached when still, grown when moving).
+        let mut foliage_slots: Vec<usize> = Vec::new();
+        let mut foliage_inputs: Vec<crate::foliage_dynamics::FoliageShadowInput<'_>> = Vec::new();
+        let mut foliage_pose_checks = Vec::new();
+        for (slot, (&index, info)) in shadow_ix.iter().zip(&caster_info).enumerate() {
+            let draw = &draws[index];
+            let Some(ref track) = draw.foliage else {
+                continue;
+            };
+            let model = if gpu_objects {
+                shadow_model(draw.model, draw.shadow)
+            } else {
+                draw.model
+            };
+            let scale = max_axis_scale(model);
+            let rest_aabb = world_aabb_from_local(track.rest_aabb_local, model);
+            let content_rev = self.meshes.get(&draw.mesh).map_or(0, |mesh| mesh.content_rev);
+            let id = super::shadow_plan::caster_content_id(
+                shadow_caster_id(draw.object, draw.mesh, draw.shadow),
+                content_rev,
+            );
+            foliage_slots.push(slot);
+            foliage_inputs.push(crate::foliage_dynamics::FoliageShadowInput {
+                id,
+                rest_aabb,
+                cascades: info.1,
+                pose: crate::paged_shadow::CasterPose {
+                    model,
+                    center: track.rest_sphere.0,
+                    radius: track.rest_sphere.1,
+                },
+                q: &track.q,
+                mode_bounds: &track.mode_bounds,
+                radius_m: track.radius_m * scale + draw.inflate,
+                flutter_m: track.flutter_m * scale,
+            });
+            foliage_pose_checks.push(track.table.as_deref().map(|t| (t, track.poses.as_slice())));
+        }
+        let mut foliage_casters = Vec::with_capacity(foliage_inputs.len());
+        self.foliage_drift.casters_with_poses(
+            &foliage_inputs,
+            &foliage_pose_checks,
+            vps,
+            dynamic_policy.cascade_mask,
+            csm_size,
+            &mut foliage_casters,
+        );
+        for (&slot, caster) in foliage_slots.iter().zip(&foliage_casters) {
+            caster_info[slot].0 = Some(caster.aabb);
+        }
         // Visibility-buffer casters draw as clusters: the cull reads each one's cascade choice.
         let vis_shadows = vis_shadow_state && self.visbuffer.instance_count() > 0;
         if vis_shadows {
@@ -447,21 +542,23 @@ impl FrameRenderer {
                 }));
         }
         let cascade_uv = cascade_uv_lists.lists();
-        // Light view-projection per drawn cascade (at most `CASCADE_COUNT`, no allocation).
-        let mut cascade_vps = [[[0.0f32; 4]; 4]; crate::forward::CASCADE_COUNT as usize];
-        let vp_count = cascade_count.min(plan.csm.cascades.len()).min(cascade_vps.len());
-        for (slot, cascade) in cascade_vps.iter_mut().zip(&plan.csm.cascades).take(vp_count) {
-            *slot = cascade.light_view_proj;
-        }
-        let vps = &cascade_vps[..vp_count];
         let mut casters = self.scratch.casters.take();
         // `caster_info` index of each entry of `casters`.
         let mut caster_slot = self.scratch.caster_slot.take();
         let mut unbounded = false;
+        let mut foliage_cursor = 0usize;
         // The occlusion tile's cache key reads the casters on unpaged frames too.
         if paging || plan.precip_tile.is_some() {
             for (slot, (index, info)) in shadow_ix.iter().zip(&caster_info).enumerate() {
                 let draw = &draws[*index];
+                if draw.foliage.is_some() {
+                    if let Some(&caster) = foliage_casters.get(foliage_cursor) {
+                        casters.push(caster);
+                        caster_slot.push(slot);
+                    }
+                    foliage_cursor += 1;
+                    continue;
+                }
                 match info.0 {
                     Some(aabb) => {
                         // The same model and bounds as `caster_info`'s box: the box misses a
@@ -496,9 +593,6 @@ impl FrameRenderer {
                 }
             }
         }
-        // Dynamic-caster class (ADR-2028): casters whose vertex stage reads the clock move
-        // inside their bounds, so their pages are refreshed in the policy's cascades.
-        let dynamic_policy = self.dynamic_casters.resolve(&scene.quality);
         // Shared-draw content that sways in its shadow pass (grass) joins the class as one
         // dynamic caster per reported box, in the refreshed cascades it draws into. Its slot is
         // past `caster_info`, so its footprint is projected here rather than looked up. The
@@ -649,7 +743,7 @@ impl FrameRenderer {
         if paging && scene.directional_shadows {
             self.sun_pages
                 .set_parallel(scene.quality.frame_pipelining.effective().parallel_shadow_plan);
-            let update = self.sun_pages.update_with_footprints(
+            let mut update = self.sun_pages.update_with_footprints(
                 update_casters,
                 vps,
                 dynamic_policy.cascade_mask,
@@ -665,16 +759,34 @@ impl FrameRenderer {
                         })
                 },
             );
+            if unbounded || self.had_unbounded_caster {
+                update.cascade_full_redraw = vec![true; cascade_count];
+            }
+            if !foliage_inputs.is_empty() {
+                let inputs_and_poses: Vec<_> = foliage_inputs
+                    .iter()
+                    .zip(&foliage_pose_checks)
+                    .map(|(input, pc)| (*input, pc.map(|(_, p)| p)))
+                    .collect();
+                self.foliage_drift.after_update_poses(
+                    &inputs_and_poses,
+                    &foliage_casters,
+                    &update,
+                    vps,
+                    dynamic_policy.cascade_mask,
+                    self.sun_pages.pages_per_axis(),
+                );
+            }
             report.static_dirty_pages.clone_from(&update.dirty);
             report.dirty_pages = update.dirty;
             report.cascade_full_redraw = update.cascade_full_redraw;
             report.caster_events = update.caster_events;
             report.dynamic.dynamic_pages = update.dynamic_pages;
-            if unbounded || self.had_unbounded_caster {
-                report.cascade_full_redraw = vec![true; cascade_count];
-            }
             self.had_unbounded_caster = unbounded;
         }
+        let foliage_counts = self.foliage_drift.counts();
+        report.dynamic.set_foliage(foliage_counts);
+        report.dynamic.animated_casters += foliage_counts.moving;
         if paging {
             let mut lights = Vec::new();
             for &index in &plan.shadowed {

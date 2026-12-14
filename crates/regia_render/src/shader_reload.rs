@@ -103,7 +103,7 @@ fn with_epoch<R>(f: impl FnOnce(&AtomicU64) -> R) -> R {
 
 /// The shader library's composable modules (`#import regia::…`). An edit to one revalidates
 /// every entry shader.
-pub(crate) const LIBRARY_MODULES: [&str; 23] = [
+pub(crate) const LIBRARY_MODULES: [&str; 24] = [
     "utils.wgsl",
     "view.wgsl",
     "mesh.wgsl",
@@ -127,6 +127,7 @@ pub(crate) const LIBRARY_MODULES: [&str; 23] = [
     "forward_util.wgsl",
     "forward_surface_weather.wgsl",
     "forward_decals.wgsl",
+    "forward_capsules.wgsl",
 ];
 
 /// Advances on every committed shader edit. Renderers built before the current epoch rebuild.

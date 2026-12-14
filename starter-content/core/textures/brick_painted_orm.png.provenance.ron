@@ -1,0 +1,15 @@
+(
+    format_version: 1,
+    asset: "textures/brick_painted_orm.png",
+    origin: Generated(
+        generator: "regia_templates:texgen/brick_painted",
+        seed: 24069,
+        params_hash: "b3:21c26543dfb7c87dd76097025b1bd33f262c494c2fec7ce8f3b5281af0d51cca",
+    ),
+    license: "CC0-1.0",
+    attribution_required: false,
+    attribution_text: None,
+    copyright_holder: Some("Sphenisca Regia LLC"),
+    created: "2026-12-02",
+    content_hash: "b3:ced13de35ae43870682d2d154bb13f17bd0abad833b9ff5152b610278ee02b46",
+)

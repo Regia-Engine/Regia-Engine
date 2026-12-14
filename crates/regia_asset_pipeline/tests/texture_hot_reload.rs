@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Texture hot reload: rewrite source PNG, recook, observe reloaded asset within 1 s (specs/12 § 8–9).
+// `regia_asset::hot_reload` (the file watcher) is not built on Android, so neither is this test
+// (`cargo ndk -t arm64-v8a check --workspace --tests`, v09-owed-runs-android-1 leftover v09-po-and1-03).
+#![cfg(not(target_os = "android"))]
 
 use std::sync::mpsc;
 use std::time::{Duration, Instant};

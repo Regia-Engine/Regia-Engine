@@ -29,27 +29,48 @@ included). Caches match `pipelines-*.fpc`. Temporary and rejected files, symlink
 Windows reparse points, directories and unrelated files are skipped. Scans do not
 recurse. A missing directory is empty, not an error.
 
-`pipeline_key` is `null` except for a cache with a successfully parsed header. Its
-fields are `backend`, `vendor`, `device`, `driver`, `driver_info`, `wgpu_version`
-and `shader_hash`. This checks the existing FPCH magic/version/key syntax only;
-it does not validate the payload length, checksum, driver compatibility or trust.
-Malformed caches remain in `artifacts`, with `pipeline_key: null` and an issue.
+`pipeline_key` is accepted only when BOTH full payload validation and caller upload authorization
+succeed (ADR-11556). Full validation (`regia_framework::report_sources::validate_pipeline_cache`)
+rejects symlinks, reparse points, non-regular files, oversized files (above `FPCH_MAX_BYTES`),
+headers outside `max_header_bytes`, bad magic/version/key, payload length mismatches, trailing
+bytes, and `blake3` payload checksum mismatches. Caller upload authorization requires a
+non-read-only agent profile granting `tools` (`AgentPermissions`) AND an enabled `CrashReporter`
+(explicit user `consent: true` plus a valid non-cleartext endpoint).
+
+On a default `{}` call, each `pipeline_cache` entry also reports `payload_valid` and
+`upload_authorized`. If payload validation fails, `pipeline_key` is `null` and an issue with code
+`report_sources_invalid_payload` is added. If the caller is not authorized, `pipeline_key` is
+`null`, `upload_authorized` is `false`, and an issue with code `report_sources_unauthorized` is
+added.
+
+Pass `{"authorize_upload": true}` (optionally with `"cache_name": "pipelines-....fpc"`, a single
+safe file name inside the configured `pipeline_cache` directory — never an arbitrary path) to
+validate and authorize pipeline-cache keys explicitly:
+
+- Unauthorized caller: fails with JSON-RPC `PERMISSION_DENIED` (`-32005`) and error code
+  `report_sources_unauthorized`. Nothing is uploaded.
+- Invalid or missing payload (or unsafe `cache_name`): fails with JSON-RPC `INVALID_PARAMS`
+  (`-32602`) and error code `report_sources_invalid_payload`. Nothing is uploaded.
+- Authorized caller + valid payload(s): returns `upload_authorized: true`, `uploaded: false`
+  (no network call is made by this method), and `accepted_cache_keys`.
 
 The agent considers at most 4096 entries per root (including unrelated entries),
 uses one lookahead entry to detect truncation, and
-reads at most 64 KiB of each cache prefix. A truncated scan's subset depends on
+reads at most 64 KiB of each cache header prefix. A truncated scan's subset depends on
 filesystem enumeration order. Complete results have stable path ordering, but
 files may change while they are inspected; metadata is not a content snapshot.
 The API is not a file-open authorization boundary. JSON paths use lossy UTF-8
 for native names that cannot be represented; Rust callers retain `PathBuf`.
 
-| Issue code | Meaning |
+| Issue / error code | Meaning |
 |---|---|
 | `read_directory` | A configured directory could not be opened. |
 | `read_entry` | Directory enumeration failed for an entry. |
 | `read_metadata` | A recognized entry could not be statted, including one removed during the scan. |
 | `read_header` | A cache prefix could not be read. |
 | `invalid_header` | Invalid/truncated cache key header, or a key outside the prefix budget. |
+| `report_sources_invalid_payload` | Cache payload failed full FPCH length/`blake3` validation, was non-regular/oversized, or `cache_name` was missing/unsafe. |
+| `report_sources_unauthorized` | Caller lacks non-read-only `tools` permission or enabled `CrashReporter` consent/endpoint. |
 
 Unknown parameters and malformed parameter objects use the protocol's existing
 `F0002` / JSON-RPC `-32602` error. There is no arbitrary-path agent parameter.

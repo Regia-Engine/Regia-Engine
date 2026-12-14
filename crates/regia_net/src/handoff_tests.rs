@@ -484,6 +484,7 @@ fn hostile_handoff_payloads_are_refused_with_codes_and_mutations_never_panic() {
         key: identity(1).public(),
         secret: [3; 32],
         peers: vec![PeerId(2), PeerId(3)],
+        spectators: vec![],
     };
     let good = grant.encode();
     assert_eq!(code(c, &good), Ok(()));
@@ -1116,5 +1117,76 @@ fn adopted_peers_are_refused_with_codes_and_expire_after_the_grace() {
     assert_eq!(
         server.adopt_dormant(PeerId(6), [5; 16]).map_err(AdoptError::code),
         Err("adopt_closed")
+    );
+}
+
+/// The bytes of a v0.8.0 RC grant (wire 7, before N-27): kind, epoch 1, version 9, key `[7; 32]`,
+/// secret `[3; 32]`, players 2 and 3, and nothing after the players.
+fn rc_grant_bytes() -> Vec<u8> {
+    let mut bytes = vec![KIND_GRANT, 1, 0, 0, 0, 9, 0, 0, 0];
+    bytes.extend_from_slice(&[7; 32]);
+    bytes.extend_from_slice(&[3; 32]);
+    bytes.extend_from_slice(&[2, 0, 2, 0, 0, 0, 3, 0, 0, 0]);
+    bytes
+}
+
+fn fixture_grant(spectators: Vec<PeerId>) -> Grant {
+    Grant {
+        epoch: 1,
+        version: 9,
+        key: ServerKey([7; 32]),
+        secret: [3; 32],
+        peers: vec![PeerId(2), PeerId(3)],
+        spectators,
+    }
+}
+
+/// A grant with no spectators is byte for byte the v0.8.0 RC
+/// grant, so an RC successor still reads it; a v0.8.1 successor reads an RC grant (no spectator
+/// tail) as one with no spectators. Only a non-empty spectator list adds the tail.
+#[test]
+fn a_grant_without_spectators_keeps_the_rc_bytes_both_ways() {
+    let rc = rc_grant_bytes();
+    assert_eq!(rc.len(), 83);
+    assert_eq!(
+        fixture_grant(vec![]).encode(),
+        rc,
+        "no spectators: no tail, the RC bytes"
+    );
+    let mut r = WireReader::new(&rc[1..]);
+    assert_eq!(
+        Grant::decode(&mut r).map_err(|e| e.code()),
+        Ok(fixture_grant(vec![])),
+        "an RC grant decodes with no spectators"
+    );
+    let (_host, mut clients) = scripted(3);
+    let c = clients.get_mut(&3).expect("client");
+    assert_eq!(
+        c.on_payload(&rc).map_err(|e| e.code()),
+        Ok(()),
+        "the RC grant is taken"
+    );
+    // With spectators the tail follows the players: a count and the ids.
+    let with = fixture_grant(vec![PeerId(4)]).encode();
+    let mut tail = rc.clone();
+    tail.extend_from_slice(&[1, 0, 4, 0, 0, 0]);
+    assert_eq!(with, tail);
+    let mut r = WireReader::new(&with[1..]);
+    assert_eq!(
+        Grant::decode(&mut r).map_err(|e| e.code()),
+        Ok(fixture_grant(vec![PeerId(4)]))
+    );
+    // A tail that names no spectator is not a form any build writes.
+    let mut empty_tail = rc.clone();
+    empty_tail.extend_from_slice(&[0, 0]);
+    let mut r = WireReader::new(&empty_tail[1..]);
+    assert!(Grant::decode(&mut r).is_ok(), "an empty tail is still read");
+    // A cut inside the tail is refused.
+    let mut cut = tail.clone();
+    cut.pop();
+    let mut r = WireReader::new(&cut[1..]);
+    assert_eq!(
+        Grant::decode(&mut r).map_err(|e| e.code()),
+        Err("handoff_malformed")
     );
 }

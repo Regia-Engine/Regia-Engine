@@ -1,14 +1,4 @@
 // SPDX-License-Identifier: MPL-2.0
-// Portions copied from Direct Order 27 (ir-sim/src/tunnels.rs, commit e6c84ba6d, tag regia-absorb-2), ADR-8012.
-// Lines 24-424 and 465-1120 (the tests), mark: as-is; `camera_floor`, `mesh_spans` and `camera_clip`
-// (287-329) adapt (Stage A: unchanged; W-26 moves them out). Lines 161-186 (`bake_navmesh`) and 426-463
-// (`navmesh_ground`) are not copied: they are the `TunnelNavBake` seam (spec 121 § 4.2, the nav crate).
-// Edits: module paths, doc comments (DO27 file, plan and engine names dropped, missing docs added); the
-// spec 121 § 4.2 seams (`TunnelsState<N = ()>` with `TunnelNavBake`, `for_layout` for `for_map`,
-// `rock_radar_lit_m`, `UNIT_COLLISION_RADIUS_M`, `PILOT_STEP_M`, `regia_detsim::math`); float
-// min/max/clamp through `regia_detsim::float::det_*` (ADR-8166). The free functions `sample_place_floor`
-// and `nav_floor_y` are ir-sim/src/state.rs 10103-10113 at the same tag (as-is). In the tests a dead
-// `prev` variable is dropped from one walk (it was never read; no assert touches it).
 
 //! The tunnel arm of a lockstep sim: the config flag, the one surface query a body asks
 //! ([`TunnelsState::support`], [`TunnelsState::move_floor`]), the walls and lid that confine it, the rock
@@ -22,8 +12,11 @@ use std::sync::Arc;
 
 use regia_detsim::float::{det_clamp, det_max, det_min};
 use regia_detsim::math;
+use regia_phys_core::query::floor::{FloorQuery, FloorSample as PhysFloorSample, GroundRule};
 
-use crate::compat::ground::{GroundSupport, HULL_FIT_M, query_ground};
+use crate::compat::ground::{
+    CompatFloorQuery, GroundSupport, HULL_FIT_M, phys_to_compat_floor, query_ground,
+};
 use crate::compat::layout::{CrawlwayVolume, SampledLayout, TunnelLayout};
 use crate::compat::mesh::{
     TunnelCollisionMesh, TunnelNavOverlay, clamp_altitude_under_ceiling, separate_disc_from_walls,
@@ -44,6 +37,85 @@ pub const PILOT_STEP_M: f32 = 0.55;
 
 /// Config flag `tunnels`, default off: heightfield only until a host arms a map.
 pub const TUNNELS_DEFAULT: bool = false;
+
+/// Why a hull size, or a hull's box, passed to the compat rules is not usable (ADR-14351).
+/// [`Self::code`] is the code a host reports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HullSizeErrorKind {
+    /// A radius, a passage width, a hull box centre component, a yaw or a half extent is NaN or
+    /// infinite (`not_finite`).
+    NotFinite,
+    /// The hull radius is zero or negative (`radius_not_positive`): a hull's collision disc has a size.
+    RadiusNotPositive,
+    /// A hull box half extent, or the widest passage, is negative (`negative_size`).
+    NegativeSize,
+}
+
+impl HullSizeErrorKind {
+    /// Every kind, in the order the validators check them.
+    pub const ALL: [HullSizeErrorKind; 3] = [
+        HullSizeErrorKind::NotFinite,
+        HullSizeErrorKind::RadiusNotPositive,
+        HullSizeErrorKind::NegativeSize,
+    ];
+
+    /// The error code: lowercase ascii, documented in `book/agents/world-geometry-compat.md`.
+    pub const fn code(self) -> &'static str {
+        match self {
+            HullSizeErrorKind::NotFinite => "not_finite",
+            HullSizeErrorKind::RadiusNotPositive => "radius_not_positive",
+            HullSizeErrorKind::NegativeSize => "negative_size",
+        }
+    }
+}
+
+/// The size contract of [`hull_fits_passage`], [`passage_hold_xz`], [`TunnelsState::confine_passage`]
+/// and [`crate::compat::hover_ground::PassageHold`]: `radius` finite and positive, `passage_max_m`
+/// finite and non-negative (a passage of width 0 admits no hull). `Err` names the first kind the
+/// pair breaks, in the order of [`HullSizeErrorKind::ALL`]. Call it when a hull's size is loaded,
+/// never per tick.
+pub fn validate_hull_size(radius: f32, passage_max_m: f32) -> Result<(), HullSizeErrorKind> {
+    if !radius.is_finite() || !passage_max_m.is_finite() {
+        return Err(HullSizeErrorKind::NotFinite);
+    }
+    if radius <= 0.0 {
+        return Err(HullSizeErrorKind::RadiusNotPositive);
+    }
+    if passage_max_m < 0.0 {
+        return Err(HullSizeErrorKind::NegativeSize);
+    }
+    Ok(())
+}
+
+/// True when a collision disc of `radius` can stand in a passage whose widest span is
+/// `passage_max_m`: its diameter is no wider than the passage.
+///
+/// A size outside the contract of [`validate_hull_size`] (a NaN, an infinity, a zero or negative
+/// radius, a negative passage) never fits: a hull of unknown size is held at every mouth and never
+/// dragged in.
+#[inline]
+pub fn hull_fits_passage(radius: f32, passage_max_m: f32) -> bool {
+    validate_hull_size(radius, passage_max_m).is_ok() && radius * 2.0 <= passage_max_m
+}
+
+/// Where a hull too wide for the passage goes when the floor under it is a tunnel floor.
+///
+/// `None` means the hull fits ([`hull_fits_passage`]) or the floor is open ground: the caller
+/// leaves it where it is. `Some` is the plan position to hold: the last position, or the current
+/// one on a first tick (no last position), so the hull is never dragged further into the rock.
+/// A size outside the contract of [`validate_hull_size`] never fits, so it is held.
+pub fn passage_hold_xz(
+    radius: f32,
+    passage_max_m: f32,
+    on_passage_floor: bool,
+    pos_xz: [f32; 2],
+    last_xz: Option<[f32; 2]>,
+) -> Option<[f32; 2]> {
+    if hull_fits_passage(radius, passage_max_m) || !on_passage_floor {
+        return None;
+    }
+    Some(last_xz.unwrap_or(pos_xz))
+}
 
 /// A body whose feet are this far under the outdoor ground line is below it (a classification
 /// for the camera and the audit in an open cut, not a floor choice).
@@ -170,7 +242,9 @@ fn span_floor_in_camera_reach(floor_y: f32, y: f32) -> bool {
 }
 
 /// Radar through rock: a unit underground and one on the
-/// surface see each other on radar only inside this range.
+/// surface see each other on radar only inside this range. A fixture value: the unlit range
+/// [`TunnelsState::rock_hidden`] and [`TunnelsState::rock_hidden_lit`] pass to
+/// [`TunnelsState::rock_hidden_within`]; a host with its own range calls that directly.
 pub const ROCK_RADAR_M: f32 = 150.0;
 
 impl<N> TunnelsState<N> {
@@ -246,9 +320,9 @@ impl<N> TunnelsState<N> {
         state
     }
 
-    /// The map's tunnels armed from the one baked file (`tunnels.json`,
-    /// `do27-tunnels/1`): its `sampled` block builds the collision mesh
-    /// without re-sampling the splines, and its `layout` is the description
+    /// The map's tunnels armed from the one baked file (`tunnels.json`, in the
+    /// host's baked-tunnel format; [`crate::compat::pack`]): its `sampled` block builds the collision
+    /// mesh without re-sampling the splines, and its `layout` is the description
     /// the pathing layer reads. Byte-identical to [`Self::from_layout`] when
     /// the file is the current export (the one-bake guarantee, proven by
     /// `switchbacks_baked_file_builds_the_byte_identical_sim`). No navmesh is baked; see
@@ -286,6 +360,40 @@ impl<N> TunnelsState<N> {
         if self.enabled { self.mesh.as_ref() } else { None }
     }
 
+    /// Build a [`CompatFloorQuery`] implementing `regia_phys_core::query::floor::FloorQuery` over
+    /// `terrain` and this tunnel state's armed mesh (if enabled).
+    #[inline]
+    #[must_use]
+    pub fn floor_query<'a>(&'a self, terrain: Option<&'a TerrainSampler>) -> CompatFloorQuery<'a> {
+        CompatFloorQuery::new(terrain, self.armed_mesh())
+    }
+
+    /// Unified [`FloorQuery::floor_under`] at `(x, z)` and height `y`.
+    #[inline]
+    #[must_use]
+    pub fn floor_under(
+        &self,
+        terrain: Option<&TerrainSampler>,
+        xz: [f32; 2],
+        y: f32,
+    ) -> Option<PhysFloorSample> {
+        self.floor_query(terrain).floor_under(xz, y)
+    }
+
+    /// Unified [`FloorQuery::floor_with_rule`] dispatching [`GroundRule::Layered`] vs
+    /// [`GroundRule::RawGrid`].
+    #[inline]
+    #[must_use]
+    pub fn floor_with_rule(
+        &self,
+        terrain: Option<&TerrainSampler>,
+        xz: [f32; 2],
+        y: f32,
+        rule: GroundRule,
+    ) -> Option<PhysFloorSample> {
+        self.floor_query(terrain).floor_with_rule(xz, y, rule)
+    }
+
     /// T3, the one query: the surface under the point
     /// `(x, y, z)` and the ceiling over it, from the column of the terrain and every mesh layer
     /// ([`crate::compat::surface`]). Disarmed (flag off or no mesh), the floor is the outdoor
@@ -314,28 +422,21 @@ impl<N> TunnelsState<N> {
 
     /// The floor a body is placed on at `(x, z)` with no height of its own yet (a nav beacon, a
     /// landing, a build site): the highest mesh span a hull fits in, else the outdoor ground.
+    /// Routed through [`FloorQuery::rest_floor`] with every bit unchanged.
     pub fn place_floor(&self, terrain: Option<&TerrainSampler>, x: f32, z: f32) -> FloorSample {
-        let outdoor = sample_floor(terrain, x, z, 0.0, FloorSurface::Heightfield);
-        let Some(mesh) = self.armed_mesh() else {
-            return outdoor;
-        };
-        column(terrain, Some(mesh), x, z)
-            .highest_mesh_span(HULL_FIT_M)
-            .map_or(outdoor, |span| span.floor)
+        match self.floor_query(terrain).rest_floor([x, z], 0.0, HULL_FIT_M) {
+            Some(sample) => phys_to_compat_floor(x, z, sample),
+            None => sample_floor(terrain, x, z, 0.0, FloorSurface::Heightfield),
+        }
     }
 
     /// The sim floor nearest height `y` at `(x, z)`, over every layer: the terrain or a mesh floor.
     /// The set-piece grid uses it to tell a drawn floor that is the sim's own from a deck over it.
+    /// Routed through [`FloorQuery::nearest_floor`] with every bit unchanged.
     pub fn nearest_floor(&self, terrain: Option<&TerrainSampler>, x: f32, z: f32, y: f32) -> f32 {
-        let col = column(terrain, self.armed_mesh(), x, z);
-        let mut best = col.spans()[0].floor.point[1];
-        for span in col.spans() {
-            let fy = span.floor.point[1];
-            if (fy - y).abs() < (best - y).abs() {
-                best = fy;
-            }
-        }
-        best
+        self.floor_query(terrain)
+            .nearest_floor([x, z], y)
+            .map_or(0.0, |s| s.y)
     }
 
     /// Walls and lid for a body at `pos` standing on `floor_y`, with a disc of `radius`: in a mesh
@@ -350,27 +451,68 @@ impl<N> TunnelsState<N> {
         floor_y: f32,
         radius: f32,
     ) -> Option<[f32; 3]> {
+        let radius = det_clamp(radius, 0.3, 6.0);
+        self.confine_disc(terrain, pos, floor_y, radius, [0.5, 2.0], UNIT_COLLISION_RADIUS_M)
+    }
+
+    /// The walls and lid of [`Self::confine`] with the disc radius and the band taken as given: the
+    /// one confine both [`Self::confine`] and the disc wall push mover
+    /// ([`crate::compat::wall_push::DiscWallPush`]) run.
+    ///
+    /// In order: `None` when the tunnels are off, or the body's span (asked at its waist) has neither
+    /// a tunnel floor nor a lid; the disc of `radius` is pushed off the walls whose height meets
+    /// `floor_y + band_m[0] ..= max(pos.y, floor_y) + band_m[1]`; then, where the walls left it, the
+    /// lid of the span caps the centre `lid_gap_m` under the rock (never under `floor_y`) unless the
+    /// body is over the lid. `radius` is used as given: the caller clamps it.
+    pub fn confine_disc(
+        &self,
+        terrain: Option<&TerrainSampler>,
+        pos: [f32; 3],
+        floor_y: f32,
+        radius: f32,
+        band_m: [f32; 2],
+        lid_gap_m: f32,
+    ) -> Option<[f32; 3]> {
         let mesh = self.armed_mesh()?;
         let span = self.body_support(terrain, pos[0], pos[2], pos[1]);
         if span.floor.surface != FloorSurface::TunnelFloor && span.ceiling.is_none() {
             return None;
         }
-        let radius = det_clamp(radius, 0.3, 6.0);
         let [x, z] = separate_disc_from_walls_band(
             mesh,
             pos[0],
             pos[2],
             radius,
-            floor_y + 0.5,
-            det_max(pos[1], floor_y) + 2.0,
+            floor_y + band_m[0],
+            det_max(pos[1], floor_y) + band_m[1],
         );
         // The lid of the span the body is in where the walls left it. A body over the lid (falling
         // in through a skylight shaft, where there is no ground over the tube) is not pulled under it.
         let y = match self.body_support(terrain, x, z, pos[1]).ceiling {
-            Some(lid) if pos[1] <= lid => det_max(det_min(pos[1], lid - UNIT_COLLISION_RADIUS_M), floor_y),
+            Some(lid) if pos[1] <= lid => det_max(det_min(pos[1], lid - lid_gap_m), floor_y),
             _ => pos[1],
         };
         Some([x, y, z])
+    }
+
+    /// [`Self::confine`] with a passage size: a hull whose diameter is wider than `passage_max_m`
+    /// ([`hull_fits_passage`]), or whose size is outside the contract of [`validate_hull_size`], is
+    /// left unconfined (`None`) instead of having its disc clamped to 6 m. Clamping a hull many times
+    /// the passage width to a 6 m disc would push its centre into the rock; the caller holds it at
+    /// its last position ([`passage_hold_xz`]) instead. A hull that fits is confined exactly as
+    /// [`Self::confine`] does it: this is one fit test in front of that call.
+    pub fn confine_passage(
+        &self,
+        terrain: Option<&TerrainSampler>,
+        pos: [f32; 3],
+        floor_y: f32,
+        radius: f32,
+        passage_max_m: f32,
+    ) -> Option<[f32; 3]> {
+        if !hull_fits_passage(radius, passage_max_m) {
+            return None;
+        }
+        self.confine(terrain, pos, floor_y, radius)
     }
 
     /// True when the body at `pos` is in a covered gallery: in a mesh span with rock over it.
@@ -494,21 +636,28 @@ impl<N> TunnelsState<N> {
         target_lit: bool,
         rock_radar_lit_m: f32,
     ) -> bool {
+        let range = if target_lit {
+            rock_radar_lit_m
+        } else {
+            ROCK_RADAR_M
+        };
+        self.rock_hidden_within(viewer, target, range)
+    }
+
+    /// Rock hides `target` from `viewer` past `range_m`: the tunnels are armed, exactly one of the two is
+    /// [`Self::underground`], and the squared distance `dx * dx + dy * dy + dz * dz` is over `range_m *
+    /// range_m`. [`Self::rock_hidden`] and [`Self::rock_hidden_lit`] are this with their fixture ranges.
+    pub fn rock_hidden_within(&self, viewer: [f32; 3], target: [f32; 3], range_m: f32) -> bool {
         if self.armed_mesh().is_none() {
             return false;
         }
         if self.underground(viewer) == self.underground(target) {
             return false;
         }
-        let range = if target_lit {
-            rock_radar_lit_m
-        } else {
-            ROCK_RADAR_M
-        };
         let dx = viewer[0] - target[0];
         let dy = viewer[1] - target[1];
         let dz = viewer[2] - target[2];
-        dx * dx + dy * dy + dz * dz > range * range
+        dx * dx + dy * dy + dz * dz > range_m * range_m
     }
 
     /// Push the hull disc out of gallery walls. Returns the XZ center.
@@ -578,7 +727,7 @@ pub fn nav_floor_y<N>(tunnels: &TunnelsState<N>, terrain: Option<&TerrainSampler
 pub(crate) mod test_support {
     #![expect(
         clippy::disallowed_methods,
-        reason = "test fixture arithmetic (DO27's helper, copied as-is); never a tick path (ADR-8167)"
+        reason = "test fixture arithmetic; never a tick path (ADR-8167)"
     )]
     use super::TunnelsState;
     use crate::compat::sampler::TerrainSampler;
@@ -664,7 +813,7 @@ mod tests {
     #![allow(clippy::unwrap_used)]
     #![expect(
         clippy::disallowed_methods,
-        reason = "test probe arithmetic; DO27's asserts are kept as copied (ADR-8167)"
+        reason = "test probe arithmetic; the asserts are kept bit for bit (ADR-8167)"
     )]
     use super::*;
     use crate::compat::mesh::synthetic_gallery;

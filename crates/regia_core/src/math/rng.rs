@@ -78,6 +78,20 @@ impl Rng {
         rng
     }
 
+    /// Rebuild a generator from the two words returned by [`Rng::to_parts`]. `inc` is forced odd, as
+    /// the algorithm requires.
+    #[must_use]
+    pub const fn from_parts(state: u64, inc: u64) -> Self {
+        Self { state, inc: inc | 1 }
+    }
+
+    /// The internal `(state, inc)` words, for snapshots. [`Rng::from_parts`] on them continues the same
+    /// sequence.
+    #[must_use]
+    pub const fn to_parts(&self) -> (u64, u64) {
+        (self.state, self.inc)
+    }
+
     /// A generator seeded from the operating system's entropy source (non-deterministic).
     pub fn from_entropy() -> Self {
         let bits = uuid::Uuid::new_v4().as_u128();
@@ -1812,6 +1826,69 @@ mod tests {
         assert!(det_atan2(0.0, f32::NAN).is_nan());
         assert!(det_atan2(f32::NAN, f32::NAN).is_nan());
         assert!(det_atan2(f32::INFINITY, f32::NAN).is_nan());
+    }
+
+    /// Known answers for `pcg32_srandom(42, 54)` past `next_u32`: the 24-bit floats, the two-draw
+    /// 64-bit words (high word first), the rejection-sampled `range(0..bound)` (with a bound just above
+    /// `2^31`, where about half the draws are rejected) and the empty range, which draws nothing.
+    #[test]
+    fn pcg32_reference_vectors_for_floats_words_and_bounds() {
+        let mut rng = Rng::with_stream(42, 54);
+        let floats: Vec<u32> = (0..6).map(|_| rng.f32().to_bits()).collect();
+        assert_eq!(
+            floats,
+            [
+                0x3f21_5c02,
+                0x3ef6_8fe8,
+                0x3f3a_1d33,
+                0x3f03_d2f2,
+                0x3f3f_a478,
+                0x3f4b_ed60
+            ]
+        );
+
+        let mut rng = Rng::with_stream(42, 54);
+        let words: Vec<u64> = (0..4).map(|_| rng.next_u64()).collect();
+        assert_eq!(
+            words,
+            [
+                0xa15c_02b7_7b47_f409,
+                0xba1d_3330_83d2_f293,
+                0xbfa4_784b_cbed_606e,
+                0xbfc6_a3ad_812f_ff6d
+            ]
+        );
+
+        let mut rng = Rng::with_stream(42, 54);
+        let bounds = [1u32, 2, 3, 6, 7, 10, 100, 1000, 0x8000_0001, 0xffff_ffff];
+        let below: Vec<u32> = bounds.iter().map(|&b| rng.range(0..b)).collect();
+        assert_eq!(below, [0, 1, 2, 1, 3, 6, 85, 445, 1_713_320_025, 4_181_216_144]);
+        assert_eq!(rng.to_parts(), (0xf8cb_5029_2a78_9b06, 0x6d));
+        assert_eq!(rng.range(0u32..0), 0);
+        assert_eq!(
+            rng.to_parts(),
+            (0xf8cb_5029_2a78_9b06, 0x6d),
+            "an empty range draws nothing"
+        );
+    }
+
+    /// `to_parts` mid-stream and `from_parts` on those words continue the same sequence; `from_parts`
+    /// forces `inc` odd, so an even word names the same stream as the odd one above it.
+    #[test]
+    fn parts_round_trip_mid_stream() {
+        let mut rng = Rng::with_stream(42, 54);
+        for _ in 0..5 {
+            rng.next_u32();
+        }
+        let parts = rng.to_parts();
+        assert_eq!(parts, (0x8303_569f_be80_c471, 0x6d));
+        let mut back = Rng::from_parts(parts.0, parts.1);
+        assert_eq!(back, rng);
+        let next: Vec<u32> = (0..3).map(|_| back.next_u32()).collect();
+        assert_eq!(next, [0xcbed_606e, 0xbfc6_a3ad, 0x812f_ff6d]);
+        assert_eq!(next, (0..3).map(|_| rng.next_u32()).collect::<Vec<_>>());
+        assert_eq!(Rng::from_parts(parts.0, 0x6c), Rng::from_parts(parts.0, 0x6d));
+        assert_eq!(Rng::from_parts(7, 0).to_parts(), (7, 1));
     }
 
     #[test]

@@ -243,3 +243,84 @@ fn rules_check_cli_reports_errors_with_codes() {
     assert_eq!(codes, [None, Some("ruleset_option_range"), Some("ruleset_cycle")]);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The viewer's offline application flags are part of the documented CLI surface.
+#[test]
+fn viewer_pack_documents_pwa_options() {
+    let output = Command::new(env!("CARGO_BIN_EXE_regia"))
+        .args(["viewer", "pack", "--help"])
+        .output()
+        .expect("viewer pack help");
+    assert!(output.status.success());
+    let help = String::from_utf8_lossy(&output.stdout);
+    for flag in ["--pwa", "--web-player", "--studio"] {
+        assert!(help.contains(flag), "missing {flag}: {help}");
+    }
+    let root = regia_test_utils::book::workspace_root();
+    let page = std::fs::read_to_string(root.join("book/agents/web-player.md")).expect("web player guide");
+    assert!(page.contains("regia viewer pack") && page.contains("--pwa"));
+}
+
+/// The real pack command wires the PWA flags to a deployment without changing the product package.
+#[test]
+fn viewer_pack_pwa_writes_manifest_and_worker() {
+    let root = regia_test_utils::unique_temp_dir("viewer-pwa-cli");
+    let set = regia_viewer_pack::standin::write(&root.join("input")).expect("standin inputs");
+    let player = root.join("player");
+    std::fs::create_dir_all(&player).expect("player folder");
+    std::fs::write(player.join("regia_web.js"), b"export default async function(){};").expect("glue fixture");
+    std::fs::write(player.join("regia_web_bg.wasm"), b"\0asm\x01\0\0\0").expect("wasm fixture");
+    let out = root.join("app");
+    let output = Command::new(env!("CARGO_BIN_EXE_regia"))
+        .args(["viewer", "pack"])
+        .arg(&set.kit_dir)
+        .arg(&set.recipes[0])
+        .arg("--option-graph")
+        .arg(&set.option_graphs[0])
+        .arg("--materials")
+        .arg(&set.library)
+        .arg("--out")
+        .arg(&out)
+        .arg("--pwa")
+        .arg("--web-player")
+        .arg(&player)
+        .arg("--json")
+        .output()
+        .expect("viewer pack");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    for file in [
+        "manifest.webmanifest",
+        "sw.js",
+        "startup-error.html",
+        "index.html",
+    ] {
+        assert!(out.join(file).is_file(), "missing {file}");
+    }
+    assert!(regia_viewer_pack::read_dir(&out).is_ok());
+    // The advertised --pwa form also works when the player is already staged in the output folder.
+    let output = Command::new(env!("CARGO_BIN_EXE_regia"))
+        .args(["viewer", "pack"])
+        .arg(&set.kit_dir)
+        .arg(&set.recipes[0])
+        .arg("--option-graph")
+        .arg(&set.option_graphs[0])
+        .arg("--materials")
+        .arg(&set.library)
+        .arg("--out")
+        .arg(&out)
+        .arg("--pwa")
+        .arg("--json")
+        .output()
+        .expect("viewer pack with staged player");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(out.join("sw.js").is_file());
+    std::fs::remove_dir_all(root).expect("cleanup");
+}

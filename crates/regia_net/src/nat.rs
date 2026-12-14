@@ -742,6 +742,10 @@ pub struct NatReport {
     pub not_nominated: u64,
 }
 
+/// One-shot RFC 5389 server-reflexive candidate discovery on the game socket.
+#[path = "nat_stun.rs"]
+pub mod stun;
+
 #[cfg(test)]
 mod tests {
     use super::*;

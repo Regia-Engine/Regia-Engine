@@ -1,0 +1,15 @@
+(
+    format_version: 1,
+    asset: "textures/terrain_grass_height.png",
+    origin: Generated(
+        generator: "regia_templates:texgen/terrain_grass",
+        seed: 32258,
+        params_hash: "b3:e38b61074adf220a0ec35a9af8777342d092461281ed9d2d093737066fa57dab",
+    ),
+    license: "CC0-1.0",
+    attribution_required: false,
+    attribution_text: None,
+    copyright_holder: Some("Sphenisca Regia LLC"),
+    created: "2026-12-02",
+    content_hash: "b3:d2af60dc91b51f5b1426b2f5915f0220cbb3d9815296f3eeddf804a34f3e161a",
+)

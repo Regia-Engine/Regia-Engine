@@ -667,7 +667,12 @@ streams lane's own 4..16 PTO loss multiple was dropped for it, and the ADR-8521 
 Before the receiver's first round-trip sample (ADR-8658), the RTO the deadline is built from is never below the wait of its
 oldest unanswered ack-eliciting packet, up to `LinkConfig::resend_max_ms`: the round trip is at least that long, so a
 bulk message whose rest waits for acknowledgments that cross a deep queue does not fail the link at the 2 s floor. A
-receiver that has sent nothing keeps the floor.
+receiver that has sent nothing keeps the floor. The measured loss is a sliding window of the newest packet numbers, and a
+stall outlives the losses that stretched it, so while a stall lasts its deadline never drops below what an earlier check of
+the same stall enforced (ADR-13619); `reassembly_stall_deadline_ms` reports the latched value. Without the latch an honest
+link whose stall began in a lossy stretch failed once later arrivals thinned the window (the fuzz target found one at
+8,070 ms against a deadline that had stood at 11,344 ms). The latch adds nothing a sender could not already get by skipping
+packet numbers throughout, and it is withheld with the stretch under ADR-8764 below.
 
 **Built (ADR-8764).** An authenticated packet the connection cannot parse (empty, unknown flags, a bad or cut packet number,
 a bad ack frame or records) is still the peer's traffic: its gap counts toward the stall clock like a duplicate's (at most
@@ -2125,6 +2130,13 @@ Decided (ADR-10077, KI-NT-020): a flood above the 16,384-datagram read cap waits
 other peers' datagrams behind it to the next receive; the defense is in front of the server (firewall, provider
 filtering, Steam's relay network). Revisit with a batched receive if a soak row shows a tick over budget under the cap.
 
+**Built (ADR-10562, KI-NT-020, SP-48).** A socket that reads in batches (`DatagramSocket::batches_receive`: `recvmmsg` on
+Linux and Android, 64 a call; the in-memory network) is read up to 32,768 datagrams a receive
+(`MAX_DATAGRAMS_READ_PER_BATCHED_RECEIVE`), so other peers behind a flood of that size are reached in the same receive;
+the read also stops once 16,384 datagrams cost a peer-record AEAD open, so a copied-token forger at a peer's validated
+address costs no more opens than before (KI-NT-018 (d)). One source prefix (/24, /56) takes at most 1,024 of a receive's
+4,096 datagrams of unattributed work (`MAX_UNATTRIBUTED_PER_PREFIX`).
+
 ### 11.4 Handshake availability [PUB]
 
 Pre-proof answers are rate limited **per source prefix** (/24 IPv4, /56 IPv6) with a fair share of a server-wide budget (default
@@ -2154,6 +2166,12 @@ client range) is answered as fast as its clients prove their cookies. At most 65
 are forgotten after two seconds; past the bound new prefixes share one overflow bucket); the map's hash keys are random
 per process. Version probe answers draw on the same shares. The pending table still counts per address block, not per
 prefix (not built).
+
+**Built (ADR-10562, SP-48).** The pending table is fair per prefix: a full table gives a newcomer whose prefix (/24, /56)
+holds fewer rows than the prefix holding the most that prefix's oldest row (a newcomer from the top prefix is refused), so
+one prefix with a proved cookie per /64 no longer locks every other prefix out for the 10 s row lifetime. Verified, no
+change: the cookie skip inside the ticket's block and the once-per-flight `ee` charge were built by ADR-8902 (wire 6 part
+2 below; the "not built" sentence of part 1 predates it).
 
 Built (ADR-8764): the cap is a true ceiling on the unproved answers of a second. A refund proves one exact answer once:
 the (source address, client nonce) a `Challenge` went to in this or the last second. A replayed cookie, a cookie for
@@ -2267,6 +2285,15 @@ multiplayer pause's wire (spec 124 § 17) and the spectator connection class (`h
 (spec 123) reserve nothing: they load through the catch-up and `start_at_tick`. A wire 6 peer gets the stamped
 `protocol_mismatch` deny and its probe is answered with wire 7 (`transport_v2::wire7_refuses_wire6_peer_with_code`);
 every reservation round-trips (`pause_wire::tests::wire7_reserved_ids_roundtrip`, fuzz target `net.pause_frames`).
+
+Built (wire 7 N-27, ADR-11576): the spectator class. `ConnectionClass::Spectator { delay_ticks }` in the accept; a
+spectator holds no seat, its client sends no input, and it counts against `ServerConfig::max_spectators` (default 8),
+never `max_peers`. `ServerConfig::spectator_delay_ticks` holds every game message for it that many ticks (bounded at
+8 MiB per connection; unreliable shed first, reliable refused as backpressure), and its tick syncs run the delayed
+clock. A lockstep host feeds its spectators the agreed frames as `.lsreplay` Inputs records through the same hold,
+counted in lockstep ticks (`lockstep::net::send_spectators`, `NetServer::set_spectator_tick`). The handoff `Grant`
+lists spectators after the players, and a successor holds them as spectators outside the quorum
+(`spectator_connections`, `lockstep_spectator`, `migration_handoff::spectator_survives_host_migration`).
 
 ### 12.2 The version probe [D27]+[PUB]
 
@@ -2838,7 +2865,7 @@ is about 2-3 calendar days, phase 2 about 6-8, phase 3 about 3.
 | Q3 | Player-count targets? | Dedicated 64 on the mixed profile (gate-sized at 40), 128 recorded; listen 16 on the min-spec Windows laptop and 32 on a 20 Mbit/s uplink; lockstep 40 seats under 4 Mbit/s host upload |
 | Q4 | Worst network we keep playable? | 650 ms RTT, 5 % loss, 60 ms jitter; timeout 20 s; resume grace 60 s; never removed for ping or loss |
 | Q5 | Lag-compensation fairness? | Per-shooter window, 400 ms default cap, project-settable to 1,000 ms |
-| Q6 | Platforms for the net bars? | Linux gate on virtual time; per release a two-host real-process soak (Linux and the Windows rig), one Android session on the test phone over real Wi-Fi, the maintainers' two-account Steam session; macOS testing only |
+| Q6 | Platforms for the net bars? | Linux gate on virtual time; per release a two-host real-process soak (Linux and the Windows rig), one Android session on the test phone over real Wi-Fi, the maintainers' two-account Steam session; macOS is a shipping platform (ADR-8821; `crates/regia_platform/src/platform/macos.rs`) and is not one of these bar hosts |
 | Q7 | Attest DO27's class-P2 files? | Not needed: re-derive; ask only if a lane wants a specific P2 file. *Amended by ADR-8012 A-1: a P2 file may be copied once the per-file review (work item D-02) clears it; no attestation needed* |
 | Q8 | Lockstep host fairness? | Engine default equal delay for the player host (`host_input = Delayed`); each game chooses |
 | Q9 | Lobby hub hosting (money)? | **Owner 2026-11-16** (ADR-8012): the hub ships as a community-run server binary in `regia package --server`, plus Steam lobbies on Steam builds; no paid hosting before v1.0 |
@@ -2866,3 +2893,20 @@ Authenticated `ResumeCredential` resumes retain live/dormant admission after gat
 Fresh/full handshakes still check the current gate. A held-slot return creates a new peer;
 an open-admission ticket does not bypass newly enabled protection, including a gate changed
 between its resume reply and confirmation.
+
+### v0.9 discovery and hosting advice refinement (ADR-11296)
+
+`nat::stun::StunCandidates` implements `CandidateSource` as a caller-driven one-request
+RFC 5389 binding transaction on the game socket: caller supplies the resolved server,
+96-bit secure transaction entropy and lifetime, sends `request` once and delivers replies to
+`on_response`. Only a complete matching server/transaction reply with XOR-MAPPED-ADDRESS is
+published, and only for that socket before expiry. No default service, DNS, socket or retry.
+Existing `net.relay_status` candidate views show `srflx`; reachability and authentication still
+come from the existing checks and sealed handshake.
+
+`HostCheckReport::advice` is optional game-supplied `HostingAdvice`: compare comparable measured
+`CpuSample` tick costs against the game's CPU budget, suggest the fastest measured machine
+faster than a weak host (name breaks ties), and show the concrete LAN UDP endpoint to forward
+to. No CPU measurement means unknown, not failure. This is advice, not automatic migration.
+Existing relay port-forward checks and uplink estimates remain the reachability/capacity tests.
+See `book/agents/do27-net-cache.md` for publication and error-code contracts.

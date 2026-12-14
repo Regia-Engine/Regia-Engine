@@ -881,12 +881,12 @@ fn graph_params_on_level_ground_leaves_the_foot_on_the_shin() {
     assert!(turned <= 1.0e-3, "a level foot is not turned: {turned} degrees");
 }
 
-/// ADR-11475 (gate v080rc2 red `third_person agent_expect`): graph output plans before the
-/// evaluation, and used the previous evaluation's delta. A game stepped one frame at a time with
-/// paused, zero-time frames in between (`play.step` between agent calls) then planned every
-/// stepped frame with no time passing, so after a reset the weight never rose and the feet kept
-/// the clip pose. Stepped frames with paused frames between them must plan exactly as the same
-/// stepped frames run back to back.
+/// ADR-11475: graph output plans before the evaluation and steps by the time that evaluation
+/// covers. A game stepped one frame at a time with paused, zero-time frames in between
+/// (`play.step` between agent calls) must plan exactly as the same stepped frames run back to
+/// back. An invariant, not a reproduction of the gate v080rc2 `third_person agent_expect` red:
+/// it also holds with the old step (the previous evaluation's delta), which planned one frame
+/// late over the same total time.
 #[test]
 fn paused_frames_between_steps_do_not_hold_graph_foot_placement() {
     fn run(paused_between: usize) -> (FootPlantReport, Vec3) {

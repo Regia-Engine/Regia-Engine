@@ -572,6 +572,9 @@ files_to = ["crates/fixture/src/config.rs"]
 
     /// Every non-tunnel DO27 file the absorb plan copies (marks *as-is* or *adapt*), with the plan
     /// item that copies it (`docs/do27-port-review.md`).
+    ///
+    /// S-07's `src/lowg.rs` and `src/ballistic.rs` are not listed: their Regia files are recorded
+    /// as the owner's own code with no DO27 row (`docs/provenance.md`, ADR-14255).
     const PLAN_COPIES: &[(&str, &str, &str)] = &[
         ("ir-sim", "src/math.rs", "F-01"),
         ("ir-sim", "src/tick.rs", "F-01"),
@@ -607,8 +610,6 @@ files_to = ["crates/fixture/src/config.rs"]
         ("ir-sim", "src/pathing/navmesh.rs", "S-06"),
         ("ir-sim", "src/hover.rs", "S-07"),
         ("ir-sim", "src/site_physics.rs", "S-07"),
-        ("ir-sim", "src/lowg.rs", "S-07"),
-        ("ir-sim", "src/ballistic.rs", "S-07"),
         ("ir-sim", "src/handling.rs", "S-08"),
         ("ir-sim", "tests/handling_audit.rs", "S-08"),
         ("ir-sim", "src/ai/mod.rs", "S-09"),

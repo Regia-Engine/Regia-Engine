@@ -32,7 +32,7 @@ use std::path::{Path, PathBuf};
 use regia_agent::protocol::{INVALID_PARAMS, RpcError};
 use regia_agent::schema::{MethodSchema, ParamSchema, Permission};
 use regia_ecs::prelude::*;
-use regia_framework::rules::playlist::PlaylistEntry;
+use regia_framework::rules::playlist::{PlaylistEntry, PlaylistOrder};
 use regia_framework::rules::ruleset::{
     FlowPatch, ObjectivePatch, PhasePatch, RespawnPatch, RuleSet, RuleSetError, TeamsPatch,
 };
@@ -1116,12 +1116,22 @@ fn row_from(value: &Value, base: Option<&PlaylistEntry>) -> Result<PlaylistEntry
         refused(
             codes::PLAYLIST_BAD_ROW,
             message,
-            "a row is { map_id, mode, options }",
+            "a row is { map_id, mode, options, weight?, min_players?, max_players? }",
         )
     };
     let mut row = base.cloned().unwrap_or_default();
     let Value::Object(map) = value else {
         return Err(bad("`row` must be an object".to_owned()));
+    };
+    let opt_u32 = |field: &str, value: &Value| -> Result<Option<u32>, RpcError> {
+        match value {
+            Value::Null => Ok(None),
+            v => v
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .map(Some)
+                .ok_or_else(|| bad(format!("{field} must be a non-negative integer or null"))),
+        }
     };
     for (key, value) in map {
         match key.as_str() {
@@ -1141,6 +1151,14 @@ fn row_from(value: &Value, base: Option<&PlaylistEntry>) -> Result<PlaylistEntry
                 row.options = serde_json::from_value(value.clone())
                     .map_err(|e| bad(format!("options must map keys to text values: {e}")))?;
             }
+            "weight" => {
+                row.weight = value
+                    .as_u64()
+                    .and_then(|n| u32::try_from(n).ok())
+                    .ok_or_else(|| bad("weight must be a non-negative integer".into()))?;
+            }
+            "min_players" => row.min_players = opt_u32("min_players", value)?,
+            "max_players" => row.max_players = opt_u32("max_players", value)?,
             other => return Err(bad(format!("unknown row field `{other}`"))),
         }
     }
@@ -1148,7 +1166,14 @@ fn row_from(value: &Value, base: Option<&PlaylistEntry>) -> Result<PlaylistEntry
 }
 
 fn row_json(row: &PlaylistEntry) -> Value {
-    json!({ "map_id": row.map_id, "mode": row.mode, "options": row.options })
+    json!({
+        "map_id": row.map_id,
+        "mode": row.mode,
+        "options": row.options,
+        "weight": row.weight,
+        "min_players": row.min_players,
+        "max_players": row.max_players,
+    })
 }
 
 /// The playlist after `op` on `current` (see `editor.playlist_edit`).
@@ -1215,11 +1240,41 @@ fn playlist_op(current: &PlaylistFile, op: &str, params: &Value) -> Result<Playl
                 }
             };
         }
+        "set_order" => {
+            let value = params.get("order").ok_or_else(|| {
+                refused(
+                    codes::PLAYLIST_BAD_OP,
+                    "`set_order` needs `order` (\"in_order\", { shuffle: { seed } } or { weighted: { seed } })",
+                    "see book/agents/editor-match-rules.md",
+                )
+            })?;
+            next.order = serde_json::from_value::<PlaylistOrder>(value.clone()).map_err(|e| {
+                refused(
+                    codes::PLAYLIST_BAD_OP,
+                    format!("`order`: {e}"),
+                    "\"in_order\", { shuffle: { seed } } or { weighted: { seed } }",
+                )
+            })?;
+        }
+        "set_no_repeat_last" => {
+            let value = params
+                .get("no_repeat_last")
+                .and_then(Value::as_u64)
+                .and_then(|n| u8::try_from(n).ok())
+                .ok_or_else(|| {
+                    refused(
+                        codes::PLAYLIST_BAD_OP,
+                        "`set_no_repeat_last` needs `no_repeat_last` (0..=255)",
+                        "see book/agents/editor-match-rules.md",
+                    )
+                })?;
+            next.no_repeat_last = value;
+        }
         other => {
             return Err(refused(
                 codes::PLAYLIST_BAD_OP,
                 format!("unknown op `{other}`"),
-                "open, add, remove, move, set_row, set_looping or save",
+                "open, add, remove, move, set_row, set_looping, set_order, set_no_repeat_last or save",
             ));
         }
     }
@@ -1365,6 +1420,8 @@ pub fn state_json(world: &mut World) -> Value {
         json!({
             "path": doc.path,
             "looping": doc.file.looping,
+            "order": doc.file.order,
+            "no_repeat_last": doc.file.no_repeat_last,
             "rows": doc.file.entries.iter().map(row_json).collect::<Vec<_>>(),
             "dirty": doc.dirty(),
             "problems": doc.problems.iter().map(problem_json).collect::<Vec<_>>(),
@@ -1451,7 +1508,7 @@ fn playlist_edit_method(world: &mut World, params: &Value) -> Result<Value, RpcE
         refused(
             codes::PLAYLIST_BAD_OP,
             "`op` is required",
-            "open, add, remove, move, set_row, set_looping or save",
+            "open, add, remove, move, set_row, set_looping, set_order, set_no_repeat_last or save",
         )
     })?;
     let mut extra = Map::new();
@@ -1490,10 +1547,10 @@ fn state_method(world: &mut World, _params: &Value) -> Result<Value, RpcError> {
 }
 
 const STATE: &str = "{ rules: { path, id, dirty, new, fields: [{ path, value, inherited }], errors: [{ code, path, \
-    message }], can_save } | null, playlist: { path, looping, rows: [{ map_id, mode, options }], dirty, problems: \
-    [{ row, code, path, message, blocking }], can_save } | null, game_rules: { current, status, warning, registered, \
-    rule_sets }, load_errors: [{ file, code, path, message }], match: { playing, session, live, bots, \
-    last_control, queued }, status }";
+    message }], can_save } | null, playlist: { path, looping, order, no_repeat_last, rows: [{ map_id, mode, options, \
+    weight, min_players, max_players }], dirty, problems: [{ row, code, path, message, blocking }], can_save } | null, \
+    game_rules: { current, status, warning, registered, rule_sets }, load_errors: [{ file, code, path, message }], \
+    match: { playing, session, live, bots, last_control, queued }, status }";
 
 /// The Match Rules panel's agent surface.
 #[must_use]
@@ -1606,14 +1663,15 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                 tool: "playlist_edit",
                 description: "Open, edit or save a .playlist.ron in the Match Rules panel. op: open { path, create, \
                     discard }, add { row, at }, remove { index }, move { from, to }, set_row { index, row }, \
-                    set_looping { looping }, save. Each edit is one undo step; rows are validated against their rule \
-                    sets. open is refused with match_rules_dirty while the open playlist has unsaved edits.",
+                    set_looping { looping }, set_order { order }, set_no_repeat_last { no_repeat_last }, save. Each \
+                    edit is one undo step; rows are validated against their rule sets. open is refused with \
+                    match_rules_dirty while the open playlist has unsaved edits.",
                 params: &[
                     ParamSchema {
                         name: "op",
                         kind: "string",
                         required: true,
-                        description: "open, add, remove, move, set_row, set_looping or save.",
+                        description: "open, add, remove, move, set_row, set_looping, set_order, set_no_repeat_last or save.",
                     },
                     ParamSchema {
                         name: "path",
@@ -1631,7 +1689,7 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                         name: "row",
                         kind: "object",
                         required: false,
-                        description: "add / set_row: { map_id, mode, options: { key: \"text\" } } (set_row merges).",
+                        description: "add / set_row: { map_id, mode, options: { key: \"text\" }, weight?, min_players?, max_players? } (set_row merges; null clears min_players/max_players).",
                     },
                     ParamSchema {
                         name: "at",
@@ -1662,6 +1720,18 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                         kind: "boolean",
                         required: false,
                         description: "set_looping: start over after the last row.",
+                    },
+                    ParamSchema {
+                        name: "order",
+                        kind: "any",
+                        required: false,
+                        description: "set_order: \"in_order\", { shuffle: { seed } } or { weighted: { seed } }.",
+                    },
+                    ParamSchema {
+                        name: "no_repeat_last",
+                        kind: "integer",
+                        required: false,
+                        description: "set_no_repeat_last: rows to avoid repeating (0..=255).",
                     },
                     ParamSchema {
                         name: "discard",
@@ -1955,13 +2025,69 @@ fn playlist_section(ui: &mut egui::Ui, world: &mut World) {
         return;
     };
     let mut op: Option<(String, Value)> = None;
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         let mut looping = doc.file.looping;
         if ui
             .checkbox(&mut looping, tr!("ed-match-rules-panel-loop", "Loop"))
             .changed()
         {
             op = Some(("set_looping".into(), json!({ "looping": looping })));
+        }
+        let current_seed = match doc.file.order {
+            PlaylistOrder::InOrder => 1,
+            PlaylistOrder::Shuffle { seed } | PlaylistOrder::Weighted { seed } => seed,
+        };
+        let order_label = match doc.file.order {
+            PlaylistOrder::InOrder => tr!("ed-match-rules-panel-order-in-order", "In order"),
+            PlaylistOrder::Shuffle { .. } => tr!("ed-match-rules-panel-order-shuffle", "Shuffle"),
+            PlaylistOrder::Weighted { .. } => tr!("ed-match-rules-panel-order-weighted", "Weighted"),
+        };
+        egui::ComboBox::from_id_salt("match-rules-playlist-order")
+            .selected_text(order_label)
+            .show_ui(ui, |ui| {
+                let choices = [
+                    (
+                        PlaylistOrder::InOrder,
+                        tr!("ed-match-rules-panel-order-in-order", "In order"),
+                    ),
+                    (
+                        PlaylistOrder::Shuffle { seed: current_seed },
+                        tr!("ed-match-rules-panel-order-shuffle", "Shuffle"),
+                    ),
+                    (
+                        PlaylistOrder::Weighted { seed: current_seed },
+                        tr!("ed-match-rules-panel-order-weighted", "Weighted"),
+                    ),
+                ];
+                for (choice, label) in choices {
+                    let selected = std::mem::discriminant(&choice) == std::mem::discriminant(&doc.file.order);
+                    if ui.selectable_label(selected, label).clicked() && !selected {
+                        op = Some(("set_order".into(), json!({ "order": choice })));
+                    }
+                }
+            });
+        if !doc.file.order.is_in_order() {
+            ui.label(tr!("ed-match-rules-panel-seed", "Seed"));
+            let mut seed = current_seed;
+            if ui.add(egui::DragValue::new(&mut seed)).changed() {
+                let next = match doc.file.order {
+                    PlaylistOrder::Shuffle { .. } => PlaylistOrder::Shuffle { seed },
+                    PlaylistOrder::Weighted { .. } => PlaylistOrder::Weighted { seed },
+                    PlaylistOrder::InOrder => PlaylistOrder::InOrder,
+                };
+                op = Some(("set_order".into(), json!({ "order": next })));
+            }
+        }
+        ui.label(tr!("ed-match-rules-panel-no-repeat-last", "No repeat"));
+        let mut no_repeat = doc.file.no_repeat_last;
+        if ui
+            .add(egui::DragValue::new(&mut no_repeat).range(0..=u8::MAX))
+            .changed()
+        {
+            op = Some((
+                "set_no_repeat_last".into(),
+                json!({ "no_repeat_last": no_repeat }),
+            ));
         }
         if ui
             .button(tr!("ed-match-rules-panel-add-row", "Add row"))
@@ -1983,30 +2109,44 @@ fn playlist_section(ui: &mut egui::Ui, world: &mut World) {
         .map(|p| p.drafts.clone())
         .unwrap_or_default();
     egui::Grid::new("match-rules-playlist")
-        .num_columns(5)
+        .num_columns(8)
         .striped(true)
         .show(ui, |ui| {
             for (index, row) in doc.file.entries.iter().enumerate() {
                 ui.label(format!("{index}"));
-                // Each cell commits on focus loss as one `set_row` (the agent's op): map, mode and
-                // the options as JSON text.
+                // Each cell commits on focus loss as one `set_row` (the agent's op): map, mode,
+                // options (JSON text), weight and optional min/max player bounds.
                 let cells = [
-                    ("map_id", row.map_id.clone(), "levels/arena.level.ron"),
-                    ("mode", row.mode.clone(), "(level rules)"),
+                    ("map_id", row.map_id.clone(), "levels/arena.level.ron", 160.0),
+                    ("mode", row.mode.clone(), "(level rules)", 100.0),
                     (
                         "options",
                         serde_json::to_string(&row.options).unwrap_or_default(),
                         "{\"key\": \"text\"}",
+                        140.0,
+                    ),
+                    ("weight", row.weight.to_string(), "1", 44.0),
+                    (
+                        "min_players",
+                        row.min_players.map_or_else(String::new, |n| n.to_string()),
+                        "min",
+                        44.0,
+                    ),
+                    (
+                        "max_players",
+                        row.max_players.map_or_else(String::new, |n| n.to_string()),
+                        "max",
+                        44.0,
                     ),
                 ];
-                for (field, value, hint) in cells {
+                for (field, value, hint, width) in cells {
                     let text = drafts
                         .entry(format!("playlist[{index}].{field}"))
                         .or_insert_with(|| value.clone());
                     let response = ui.add(
                         egui::TextEdit::singleline(text)
                             .hint_text(hint)
-                            .desired_width(if field == "mode" { 110.0 } else { 180.0 }),
+                            .desired_width(width),
                     );
                     if response.lost_focus() && *text != value {
                         op = Some(("set_row".into(), set_row_params(index, field, text)));
@@ -2058,16 +2198,33 @@ fn playlist_section(ui: &mut egui::Ui, world: &mut World) {
 }
 
 /// The `set_row` parameters for one edited playlist cell. Options text that is not a JSON object
-/// is passed as typed, so the op refuses it with `playlist_bad_row` and the status line says why.
+/// (or a numeric field that does not parse) is passed as typed, so the op refuses it with
+/// `playlist_bad_row` and the status line says why.
 fn set_row_params(index: usize, field: &str, text: &str) -> Value {
-    let value = if field == "options" {
-        if text.trim().is_empty() {
-            json!({})
-        } else {
-            serde_json::from_str::<Value>(text).unwrap_or_else(|_| Value::String(text.to_owned()))
+    let trimmed = text.trim();
+    let value = match field {
+        "options" => {
+            if trimmed.is_empty() {
+                json!({})
+            } else {
+                serde_json::from_str::<Value>(trimmed).unwrap_or_else(|_| Value::String(text.to_owned()))
+            }
         }
-    } else {
-        Value::String(text.trim().to_owned())
+        "weight" => trimmed
+            .parse::<u64>()
+            .map(Value::from)
+            .unwrap_or_else(|_| Value::String(trimmed.to_owned())),
+        "min_players" | "max_players" => {
+            if trimmed.is_empty() {
+                Value::Null
+            } else {
+                trimmed
+                    .parse::<u64>()
+                    .map(Value::from)
+                    .unwrap_or_else(|_| Value::String(trimmed.to_owned()))
+            }
+        }
+        _ => Value::String(trimmed.to_owned()),
     };
     json!({ "index": index, "row": { field: value } })
 }

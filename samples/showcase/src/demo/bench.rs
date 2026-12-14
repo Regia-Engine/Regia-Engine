@@ -405,6 +405,7 @@ pub fn measure(world: &mut World) {
                         tier: run.tier.name.to_owned(),
                         view: view.view.name.clone(),
                         stats: Some(stats),
+                        gpu: None,
                         note: String::new(),
                     },
                     None => not_run(&run.tier, &view.view, "no usable frame times"),

@@ -10,7 +10,17 @@
 //!   ([`InspectorLock`]); the lock drops when the entity is despawned.
 //! - **Open pinned inspector** opens a floating Inspector window locked to the inspected entity
 //!   ([`PinnedInspectors`]); several may be open, and each closes when its entity is despawned.
-//!   They float inside the editor window.
+//!   When floating windows are OS windows (`ui.floating_windows = os` and a runner that opens
+//!   them, [`crate::os_windows::os_mode_active`]) each pinned window is its own OS window: an egui
+//!   deferred viewport ([`viewport_id`]) announced every root pass by [`announce_os_windows`] and
+//!   drawn in its own pass by [`os_window_ui`]. **Move into the editor window** keeps one inside
+//!   the editor window instead ([`PinnedInspectors::in_editor_window`]); **Move to own window**
+//!   takes it out again. In single-window mode every pinned window floats inside the editor
+//!   window. An OS window reopens where it last was, at its last size, for the session
+//!   ([`PinnedWindowPlaces`]); one off every monitor (its monitor was unplugged) comes back onto
+//!   the editor window's monitor, and a new one opens inside that monitor. The palette's
+//!   **Move every pinned Inspector into the editor window** ([`INTO_EDITOR_COMMAND`]) brings
+//!   them all inside from the keyboard.
 //!
 //! None of this is on the undo stack or dirties a document (view state).
 
@@ -255,6 +265,39 @@ pub fn set_lock(world: &mut World, entity: Option<Entity>) {
 pub struct PinnedInspectors {
     /// One window per entity.
     pub windows: Vec<Entity>,
+    /// The windows kept inside the editor window while floating windows are OS windows (each
+    /// is also in [`Self::windows`]). The others are OS windows in that mode; in single-window
+    /// mode every window is inside the editor window and this list is kept for when the mode
+    /// changes back.
+    pub in_editor_window: Vec<Entity>,
+}
+
+impl PinnedInspectors {
+    /// Whether `entity`'s window is its own OS window when floating windows are OS windows
+    /// (`os_mode`).
+    #[must_use]
+    pub fn is_os_window(&self, entity: Entity, os_mode: bool) -> bool {
+        os_mode && self.windows.contains(&entity) && !self.in_editor_window.contains(&entity)
+    }
+
+    /// The windows that are their own OS windows when floating windows are OS windows
+    /// (`os_mode`), in open order.
+    #[must_use]
+    pub fn os_windows(&self, os_mode: bool) -> Vec<Entity> {
+        self.windows
+            .iter()
+            .copied()
+            .filter(|entity| self.is_os_window(*entity, os_mode))
+            .collect()
+    }
+
+    /// Closes `entity`'s window; returns whether one was open.
+    pub fn close(&mut self, entity: Entity) -> bool {
+        let before = self.windows.len();
+        self.windows.retain(|e| *e != entity);
+        self.in_editor_window.retain(|e| *e != entity);
+        self.windows.len() != before
+    }
 }
 
 /// Opens a pinned Inspector window on `entity`; returns `false` when one is already open.
@@ -265,6 +308,28 @@ pub fn open_pinned(world: &mut World, entity: Entity) -> bool {
     }
     pinned.windows.push(entity);
     true
+}
+
+/// Places `entity`'s open window in its own OS window (`os_window`) or inside the editor window,
+/// for when floating windows are OS windows. Returns whether the placement changed; a closed
+/// window is left closed.
+pub fn set_os_window(world: &mut World, entity: Entity, os_window: bool) -> bool {
+    let Some(mut pinned) = world.get_resource_mut::<PinnedInspectors>() else {
+        return false;
+    };
+    if !pinned.windows.contains(&entity) {
+        return false;
+    }
+    let inside = pinned.in_editor_window.contains(&entity);
+    if os_window && inside {
+        pinned.in_editor_window.retain(|e| *e != entity);
+        true
+    } else if !os_window && !inside {
+        pinned.in_editor_window.push(entity);
+        true
+    } else {
+        false
+    }
 }
 
 /// Closes the windows of despawned entities; returns the windows left.
@@ -279,31 +344,478 @@ pub fn live_pinned(world: &mut World) -> Vec<Entity> {
         .filter(|entity| world.get_entity(*entity).is_ok())
         .collect();
     if live.len() != pinned.windows.len() {
+        let in_editor_window = pinned
+            .in_editor_window
+            .iter()
+            .copied()
+            .filter(|entity| live.contains(entity))
+            .collect();
         world.insert_resource(PinnedInspectors {
             windows: live.clone(),
+            in_editor_window,
         });
+        super::compare::prune(world);
     }
     live
 }
 
-/// Draws the pinned Inspector windows (floating in the editor window).
+/// The egui viewport id of `entity`'s pinned Inspector OS window.
+#[must_use]
+pub fn viewport_id(entity: Entity) -> egui::ViewportId {
+    egui::ViewportId::from_hash_of(("regia.pinned_inspector", entity.to_bits()))
+}
+
+/// The entity whose pinned Inspector OS window is viewport `id`.
+#[must_use]
+pub fn entity_of_viewport(world: &World, id: egui::ViewportId) -> Option<Entity> {
+    world
+        .get_resource::<PinnedInspectors>()?
+        .windows
+        .iter()
+        .copied()
+        .find(|entity| viewport_id(*entity) == id)
+}
+
+/// The default size of a pinned Inspector OS window (points).
+const OS_WINDOW_SIZE: [f32; 2] = [360.0, 520.0];
+
+/// The offset of the first pinned Inspector OS window from the main window's top-left corner,
+/// and the step between windows opened after it (points), so they do not open exactly on top of
+/// each other or of a floated panel's window.
+const OS_WINDOW_CASCADE: (f32, f32) = (96.0, 28.0);
+
+/// How many closed pinned Inspector windows' places are remembered; past it the least recently
+/// used closed place is forgotten.
+pub const REMEMBERED_PLACES: usize = 64;
+
+/// The smallest size (points) a pinned Inspector OS window is placed at, so a remembered or
+/// requested rectangle never makes a window too small to grab.
+const OS_WINDOW_MIN_SIZE: [f32; 2] = [160.0, 120.0];
+
+/// One pinned Inspector OS window's place (view state for this session; not saved).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct PinnedWindowPlace {
+    /// `[x, y, width, height]` (points), the position relative to the main window's inner
+    /// top-left corner: where the window last was, or where it was asked to go. `None` until
+    /// either happens, and the window opens at the cascade.
+    rect: Option<[f32; 4]>,
+    /// The desktop rectangle (points) announced while the window is open, kept so an open window
+    /// is not moved back after the user moves it; changed only to bring the window back onto a
+    /// monitor. `None` while the window is closed or inside the editor window.
+    announced: Option<[f32; 4]>,
+    /// The desktop rectangle (points) the window's own pass last read. `None` while closed.
+    seen: Option<[f32; 4]>,
+    /// The use counter's value when the place was last used, so the oldest closed place is
+    /// forgotten first.
+    used: u64,
+}
+
+/// Where each pinned Inspector's OS window is, by entity: remembered while the window is closed
+/// or inside the editor window, so it reopens where it was, at the size it had. View state: not
+/// on the undo stack, not saved with the layout.
+#[derive(Resource, Debug, Clone, Default, PartialEq)]
+pub struct PinnedWindowPlaces {
+    places: BTreeMap<u64, PinnedWindowPlace>,
+    /// The main window's inner rectangle (points) from the last root pass.
+    main_inner: Option<egui::Rect>,
+    /// The use counter.
+    clock: u64,
+}
+
+impl PinnedWindowPlaces {
+    /// `entity`'s window rectangle `[x, y, width, height]` (points, the position relative to the
+    /// main window's inner top-left corner): where it last was or was asked to go.
+    #[must_use]
+    pub fn rect(&self, entity: Entity) -> Option<[f32; 4]> {
+        self.places.get(&entity.to_bits()).and_then(|place| place.rect)
+    }
+
+    /// The desktop rectangle (points) announced for `entity`'s open OS window.
+    #[must_use]
+    pub fn announced(&self, entity: Entity) -> Option<[f32; 4]> {
+        self.places
+            .get(&entity.to_bits())
+            .and_then(|place| place.announced)
+    }
+
+    /// How many places are remembered.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.places.len()
+    }
+
+    /// Whether no place is remembered.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.places.is_empty()
+    }
+
+    /// Asks `entity`'s window to go to `rect` (`[x, y, width, height]`, points, the position
+    /// relative to the main window's inner top-left corner); an open window moves there on the
+    /// next root pass.
+    pub fn set_rect(&mut self, entity: Entity, rect: [f32; 4]) {
+        let used = self.tick();
+        let place = self.entry(entity, used);
+        place.rect = Some(sized(rect));
+        place.announced = None;
+        self.forget_oldest();
+    }
+
+    /// Records the desktop rectangle (points) `entity`'s open window's pass read. Ignores
+    /// non-finite or zero-sized rectangles (such as a minimized window on Windows) so they never
+    /// corrupt the remembered place or trigger an off-monitor rescue.
+    pub fn observe(&mut self, entity: Entity, desktop: [f32; 4]) {
+        if !desktop.iter().all(|v| v.is_finite()) || desktop[2] <= 0.0 || desktop[3] <= 0.0 {
+            return;
+        }
+        let main = self.main_inner;
+        let used = self.tick();
+        let place = self.entry(entity, used);
+        let desktop = sized(desktop);
+        place.seen = Some(desktop);
+        if let Some(main) = main {
+            place.rect = Some([
+                desktop[0] - main.min.x,
+                desktop[1] - main.min.y,
+                desktop[2],
+                desktop[3],
+            ]);
+        }
+    }
+
+    /// Marks every window but `open` closed: its next opening is placed afresh from its
+    /// remembered rectangle.
+    fn close_others(&mut self, open: &[Entity]) {
+        for (bits, place) in &mut self.places {
+            if !open.iter().any(|entity| entity.to_bits() == *bits) {
+                place.announced = None;
+                place.seen = None;
+            }
+        }
+        self.forget_oldest();
+    }
+
+    /// The desktop rectangle (points) to announce for `entity`'s open OS window: unchanged while
+    /// it stays on a monitor; on opening, its remembered rectangle (or the cascade `step`)
+    /// against the main window; brought back onto the main window's monitor when it would be
+    /// off every monitor. `None` (no position) while the main window's position is unknown.
+    fn place(&mut self, entity: Entity, step: usize, ppp: f32, monitors: &[[i32; 4]]) -> Option<[f32; 4]> {
+        let main = self.main_inner?;
+        let used = self.tick();
+        let place = self.entry(entity, used);
+        let home = home_monitor(main, ppp, monitors);
+        let announced = match (place.announced, place.seen) {
+            (Some(announced), Some(seen)) => match home {
+                Some(home) if !on_monitors(seen, ppp, monitors) => fit_points(seen, ppp, home),
+                _ => announced,
+            },
+            (Some(announced), None) => announced,
+            (None, _) => {
+                let (rel, fresh) = place
+                    .rect
+                    .map_or_else(|| (cascade(step), true), |rect| (rect, false));
+                let desktop = [main.min.x + rel[0], main.min.y + rel[1], rel[2], rel[3]];
+                match home {
+                    Some(home) if fresh || !on_monitors(desktop, ppp, monitors) => {
+                        fit_points(desktop, ppp, home)
+                    }
+                    _ => desktop,
+                }
+            }
+        };
+        place.announced = Some(announced);
+        Some(announced)
+    }
+
+    fn tick(&mut self) -> u64 {
+        self.clock = self.clock.wrapping_add(1);
+        self.clock
+    }
+
+    fn entry(&mut self, entity: Entity, used: u64) -> &mut PinnedWindowPlace {
+        let place = self.places.entry(entity.to_bits()).or_insert(PinnedWindowPlace {
+            rect: None,
+            announced: None,
+            seen: None,
+            used,
+        });
+        place.used = used;
+        place
+    }
+
+    /// Forgets the least recently used closed places past [`REMEMBERED_PLACES`].
+    fn forget_oldest(&mut self) {
+        while self.places.len() > REMEMBERED_PLACES {
+            let oldest = self
+                .places
+                .iter()
+                .filter(|(_, place)| place.announced.is_none())
+                .min_by_key(|(_, place)| place.used)
+                .map(|(bits, _)| *bits);
+            let Some(bits) = oldest else {
+                return;
+            };
+            self.places.remove(&bits);
+        }
+    }
+}
+
+/// `rect` with its size raised to [`OS_WINDOW_MIN_SIZE`].
+fn sized(rect: [f32; 4]) -> [f32; 4] {
+    [
+        rect[0],
+        rect[1],
+        rect[2].max(OS_WINDOW_MIN_SIZE[0]),
+        rect[3].max(OS_WINDOW_MIN_SIZE[1]),
+    ]
+}
+
+/// The cascade rectangle (points, relative to the main window) of the window opened `step`-th.
+fn cascade(step: usize) -> [f32; 4] {
+    let step = u16::try_from(step % 16).map_or(0.0, f32::from);
+    let offset = OS_WINDOW_CASCADE.0 + OS_WINDOW_CASCADE.1 * step;
+    [offset, offset, OS_WINDOW_SIZE[0], OS_WINDOW_SIZE[1]]
+}
+
+/// Points to physical pixels.
+fn px(points: f32, ppp: f32) -> i32 {
+    (points * ppp).round() as i32
+}
+
+/// Whether a desktop rectangle (points) shows enough of itself on `monitors` to be grabbed
+/// ([`crate::os_windows::visible_on_monitors`]); with no monitors known it counts as visible.
+fn on_monitors(rect: [f32; 4], ppp: f32, monitors: &[[i32; 4]]) -> bool {
+    monitors.is_empty()
+        || crate::os_windows::visible_on_monitors(
+            [px(rect[0], ppp), px(rect[1], ppp)],
+            [px(rect[2], ppp), px(rect[3], ppp)],
+            monitors,
+        )
+}
+
+/// The monitor holding the main window's center (the first monitor when none does), physical
+/// pixels; `None` with no monitors known.
+fn home_monitor(main: egui::Rect, ppp: f32, monitors: &[[i32; 4]]) -> Option<[i32; 4]> {
+    let center = main.center();
+    monitor_at([px(center.x, ppp), px(center.y, ppp)], monitors).or_else(|| monitors.first().copied())
+}
+
+/// `rect` (points) moved inside `monitor` (physical pixels) by [`fit_into_monitor`].
+fn fit_points(rect: [f32; 4], ppp: f32, monitor: [i32; 4]) -> [f32; 4] {
+    let at = fit_into_monitor(
+        [px(rect[0], ppp), px(rect[1], ppp)],
+        [px(rect[2], ppp), px(rect[3], ppp)],
+        monitor,
+    );
+    let ppp = ppp.max(f32::EPSILON);
+    [at[0] as f32 / ppp, at[1] as f32 / ppp, rect[2], rect[3]]
+}
+
+/// The monitor `(x, y, width, height)` that holds `point`; all physical pixels.
+#[must_use]
+pub fn monitor_at(point: [i32; 2], monitors: &[[i32; 4]]) -> Option<[i32; 4]> {
+    monitors.iter().copied().find(|m| {
+        point[0] >= m[0]
+            && point[1] >= m[1]
+            && i64::from(point[0]) < i64::from(m[0]) + i64::from(m[2])
+            && i64::from(point[1]) < i64::from(m[1]) + i64::from(m[3])
+    })
+}
+
+/// The position nearest `pos` at which a window of `size` lies wholly inside `monitor`
+/// (`(x, y, width, height)`); a window larger than the monitor goes to its top-left corner.
+/// All physical pixels.
+#[must_use]
+pub fn fit_into_monitor(pos: [i32; 2], size: [i32; 2], monitor: [i32; 4]) -> [i32; 2] {
+    let axis = |at: i32, len: i32, start: i32, span: i32| {
+        let end = start.saturating_add(span).saturating_sub(len);
+        if end <= start { start } else { at.clamp(start, end) }
+    };
+    [
+        axis(pos[0], size[0], monitor[0], monitor[2]),
+        axis(pos[1], size[1], monitor[1], monitor[3]),
+    ]
+}
+
+/// Moves every pinned Inspector that is its own OS window into the editor window (the palette's
+/// **Move every pinned Inspector into the editor window**, which brings back windows lost off
+/// screen); returns how many moved.
+pub fn all_into_editor_window(world: &mut World) -> usize {
+    let Some(mut pinned) = world.get_resource_mut::<PinnedInspectors>() else {
+        return 0;
+    };
+    let moving = pinned.os_windows(true);
+    pinned.in_editor_window.extend(moving.iter().copied());
+    moving.len()
+}
+
+/// The palette command id of [`all_into_editor_window`].
+pub const INTO_EDITOR_COMMAND: &str = "view.pinned_inspectors_into_editor";
+
+/// Runs the pinned Inspectors' palette command `id` and returns its status line; `None` when `id`
+/// is not one of theirs.
+pub fn run_command(world: &mut World, id: &str) -> Option<String> {
+    (id == INTO_EDITOR_COMMAND).then(|| {
+        let count = all_into_editor_window(world);
+        tr!(
+            "ed-inspector-pinned-moved-into-editor",
+            "Pinned Inspectors moved into the editor window: { $count }",
+            count = count
+        )
+    })
+}
+
+/// Announces every pinned Inspector that is its own OS window to egui for this root pass (a
+/// deferred viewport the runner draws with [`os_window_ui`]; the callback egui keeps is empty).
+/// Call it from the root pass only, when [`crate::os_windows::os_mode_active`].
+pub fn announce_os_windows(ctx: &egui::Context, world: &mut World) {
+    let _span = tracing::trace_span!(target: "regia_editor", "pinned_inspector_announce").entered();
+    live_pinned(world);
+    let entities = world
+        .get_resource::<PinnedInspectors>()
+        .map(|pinned| pinned.os_windows(true))
+        .unwrap_or_default();
+    let main = ctx.input(|i| i.viewport().inner_rect);
+    if entities.is_empty() {
+        if let Some(mut places) = world.get_resource_mut::<PinnedWindowPlaces>() {
+            places.main_inner = main;
+            places.close_others(&[]);
+        }
+        return;
+    }
+    let ppp = ctx.pixels_per_point();
+    let monitors = world
+        .get_resource::<crate::os_windows::OsWindowSupport>()
+        .map(|support| support.monitors.clone())
+        .unwrap_or_default();
+    let titles: Vec<String> = entities
+        .iter()
+        .map(|entity| {
+            let name = super::entity_label(world, *entity);
+            tr!("ed-inspector-inspector-2", "Inspector: { $name }", name = name)
+        })
+        .collect();
+    let mut places = world.get_resource_or_insert_with(PinnedWindowPlaces::default);
+    places.main_inner = main;
+    places.close_others(&entities);
+    for (index, (entity, title)) in entities.into_iter().zip(titles).enumerate() {
+        // The cascade step is chosen the first time the window is announced and kept, so a
+        // window does not move when another one closes.
+        let step = ctx.data_mut(|d| {
+            *d.get_temp_mut_or_insert_with(
+                egui::Id::new(("pinned_inspector_cascade", entity.to_bits())),
+                || index,
+            )
+        });
+        let placed = places.place(entity, step, ppp, &monitors);
+        let size = placed
+            .or_else(|| places.rect(entity))
+            .map_or(OS_WINDOW_SIZE, |rect| [rect[2], rect[3]]);
+        let mut builder = egui::ViewportBuilder::default()
+            .with_title(format!("{title} - Regia Engine Editor"))
+            .with_app_id("regia.editor-panel")
+            .with_inner_size(size);
+        if let Some(rect) = placed {
+            builder = builder.with_position([rect[0], rect[1]]);
+        }
+        if let Some(icon) = crate::app_icon::egui_icon() {
+            builder = builder.with_icon(icon);
+        }
+        ctx.show_viewport_deferred(viewport_id(entity), builder, |_, _| {});
+    }
+}
+
+/// Draws the pass of viewport `id` when it is a pinned Inspector's OS window: the entity's
+/// Inspector, a **Move into the editor window** button, and the window's close button closes
+/// the pinned Inspector. Returns `false` (drawing nothing) for any other viewport.
+pub fn os_window_ui(ui: &mut egui::Ui, id: egui::ViewportId, world: &mut World) -> bool {
+    let Some(entity) = entity_of_viewport(world, id) else {
+        return false;
+    };
+    let _span = tracing::trace_span!(target: "regia_editor", "pinned_inspector_os_window").entered();
+    // The window's desktop rectangle: the outer position (what the runner places a window by,
+    // so a reopened window does not creep down by its title bar) and the inner size. Skip while
+    // minimized (Windows reports 0x0 at -32000, -32000).
+    let (outer, inner, minimized) = ui.ctx().input(|i| {
+        let viewport = i.viewport();
+        (
+            viewport.outer_rect,
+            viewport.inner_rect,
+            viewport.minimized == Some(true),
+        )
+    });
+    if !minimized
+        && let Some(inner) = inner
+        && inner.width() > 0.0
+        && inner.height() > 0.0
+    {
+        let at = outer.unwrap_or(inner).min;
+        world
+            .get_resource_or_insert_with(PinnedWindowPlaces::default)
+            .observe(entity, [at.x, at.y, inner.width(), inner.height()]);
+    }
+    if ui.ctx().input(|i| i.viewport().close_requested()) {
+        if let Some(mut pinned) = world.get_resource_mut::<PinnedInspectors>() {
+            pinned.close(entity);
+        }
+        super::compare::prune(world);
+        return true;
+    }
+    egui::CentralPanel::default().show(ui, |ui| {
+        super::compare::pinned_window_body(ui, world, entity, true, true);
+    });
+    true
+}
+
+/// Closes the pinned Inspector whose OS window is viewport `id` (the runner calls it when that
+/// window's close button is pressed). Returns `false` when `id` is not a pinned Inspector.
+pub fn close_os_viewport(world: &mut World, id: egui::ViewportId) -> bool {
+    let Some(entity) = entity_of_viewport(world, id) else {
+        return false;
+    };
+    let closed = world
+        .get_resource_mut::<PinnedInspectors>()
+        .is_some_and(|mut pinned| pinned.close(entity));
+    if closed {
+        super::compare::prune(world);
+    }
+    closed
+}
+
+/// Draws the pinned Inspector windows that float inside the editor window: all of them in
+/// single-window mode, the ones kept inside ([`PinnedInspectors::in_editor_window`]) when
+/// floating windows are OS windows.
 pub fn draw_pinned_windows(ctx: &egui::Context, world: &mut World) {
     let windows = live_pinned(world);
+    super::compare::prune(world);
+    let os_mode = crate::os_windows::os_mode_active(ctx, world);
     let mut closed = Vec::new();
     for entity in windows {
+        if world
+            .get_resource::<PinnedInspectors>()
+            .is_some_and(|pinned| pinned.is_os_window(entity, os_mode))
+        {
+            continue;
+        }
         let name = super::entity_label(world, entity);
+        let comparing = world
+            .get_resource::<super::compare::InspectorCompare>()
+            .is_some_and(|compare| compare.contains(entity));
         let mut open = true;
-        egui::Window::new(tr!(
+        let mut window = egui::Window::new(tr!(
             "ed-inspector-inspector-2",
             "Inspector: { $name }",
             name = name
         ))
         .id(egui::Id::new(("pinned_inspector", entity.to_bits())))
         .open(&mut open)
-        .default_width(320.0)
-        .vscroll(true)
-        .show(ctx, |ui| {
-            super::draw_entity(ui, world, entity, true);
+        .default_width(340.0)
+        .vscroll(false);
+        if comparing {
+            window = window.default_height(520.0);
+        }
+        window.show(ctx, |ui| {
+            super::compare::pinned_window_body(ui, world, entity, os_mode, false);
         });
         if !open {
             closed.push(entity);
@@ -312,7 +824,10 @@ pub fn draw_pinned_windows(ctx: &egui::Context, world: &mut World) {
     if !closed.is_empty()
         && let Some(mut pinned) = world.get_resource_mut::<PinnedInspectors>()
     {
-        pinned.windows.retain(|entity| !closed.contains(entity));
+        for entity in closed {
+            pinned.close(entity);
+        }
+        super::compare::prune(world);
     }
 }
 
@@ -532,7 +1047,13 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                 tool: "inspector_open_pinned",
                 description: "Opens a floating Inspector window locked to `entity`, as the \
                     Inspector's Open pinned inspector does. Several windows may be open; each \
-                    closes when its entity is despawned. close: true closes the entity's window.",
+                    closes when its entity is despawned. close: true closes the entity's window. \
+                    When floating windows are OS windows (os_mode) each window is its own OS \
+                    window unless os_window: false keeps it inside the editor window; \
+                    os_window: true takes it out again (float_mode_mismatch in single-window \
+                    mode). rect places the OS window; an OS window reopens where it last was, at \
+                    its last size, for this session (rect in the result). View state: not \
+                    undoable.",
                 params: &[
                     ParamSchema {
                         name: "entity",
@@ -546,8 +1067,24 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                         required: false,
                         description: "Close the window instead (default false).",
                     },
+                    ParamSchema {
+                        name: "os_window",
+                        kind: "boolean",
+                        required: false,
+                        description: "Its own OS window (true) or inside the editor window \
+                            (false); unchanged when absent.",
+                    },
+                    ParamSchema {
+                        name: "rect",
+                        kind: "array",
+                        required: false,
+                        description: "[x, y, width, height] in points, the position relative to \
+                            the editor window's top-left corner: where the entity's OS window goes \
+                            (now when it is open, else when it next opens). Sizes below 160 x 120 \
+                            are raised; a window off every monitor comes back onto the editor's.",
+                    },
                 ],
-                result: "{ entity, open, opened, windows: [entity] }",
+                result: "{ entity, open, opened, os_window, os_mode, windows: [entity], os_windows: [entity], rect: { x, y, width, height } | null }",
                 mutating: true,
                 permission: Permission::EditScene,
             },
@@ -647,25 +1184,111 @@ fn editor_inspector_lock(world: &mut World, params: &Value) -> Result<Value, Rpc
     Ok(json!({ "locked": true, "entity": entity.to_bits() }))
 }
 
+/// Whether floating windows are OS windows for the agent: the shell's published mode, or a
+/// runner that opens OS windows with the mode preferred (before the shell's next frame publishes
+/// it, so a call before the first frame answers the mode that frame will use).
+fn agent_os_mode(world: &World) -> bool {
+    use crate::os_windows::{FloatMode, OsWindowStatus, OsWindowSupport};
+    world
+        .get_resource::<OsWindowStatus>()
+        .is_some_and(|status| status.os_mode)
+        || (world.contains_resource::<OsWindowSupport>() && FloatMode::preferred(world) == FloatMode::Os)
+}
+
 /// `editor.inspector_open_pinned`.
 fn editor_inspector_open_pinned(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     let entity = entity_param(world, params, "entity")?;
     let close = bool_param(params, "close", false)?;
+    let os_window = match params.get("os_window") {
+        None | Some(Value::Null) => None,
+        Some(Value::Bool(on)) => Some(*on),
+        Some(_) => {
+            return Err(RpcError::invalid_params("`os_window` must be a boolean"));
+        }
+    };
+    let rect = rect_param(params)?;
+    let os_mode = agent_os_mode(world);
+    if !close && os_window == Some(true) && !os_mode {
+        return Err(reason(
+            RpcError::invalid_params(
+                "floating windows are inside the editor window here (ui.floating_windows, or no \
+                 runner that opens OS windows)",
+            ),
+            "float_mode_mismatch",
+        ));
+    }
     let opened = if close {
         if let Some(mut pinned) = world.get_resource_mut::<PinnedInspectors>() {
-            pinned.windows.retain(|e| *e != entity);
+            pinned.close(entity);
         }
+        super::compare::prune(world);
         false
     } else {
-        open_pinned(world, entity)
+        let opened = open_pinned(world, entity);
+        if let Some(on) = os_window {
+            set_os_window(world, entity, on);
+        }
+        if let Some(rect) = rect {
+            world
+                .get_resource_or_insert_with(PinnedWindowPlaces::default)
+                .set_rect(entity, rect);
+        }
+        opened
     };
+    let rect = world
+        .get_resource::<PinnedWindowPlaces>()
+        .and_then(|places| places.rect(entity))
+        .map_or(
+            Value::Null,
+            |[x, y, width, height]| json!({ "x": x, "y": y, "width": width, "height": height }),
+        );
     let windows = live_pinned(world);
+    let (is_os_window, os_windows) = world
+        .get_resource::<PinnedInspectors>()
+        .map(|pinned| (pinned.is_os_window(entity, os_mode), pinned.os_windows(os_mode)))
+        .unwrap_or_default();
     Ok(json!({
         "entity": entity.to_bits(),
         "open": windows.contains(&entity),
         "opened": opened,
+        "os_window": is_os_window,
+        "os_mode": os_mode,
         "windows": windows.iter().map(|e| e.to_bits()).collect::<Vec<_>>(),
+        "os_windows": os_windows.iter().map(|e| e.to_bits()).collect::<Vec<_>>(),
+        "rect": rect,
     }))
+}
+
+/// The optional `rect` parameter: four finite numbers `[x, y, width, height]` with a positive
+/// size.
+fn rect_param(params: &Value) -> Result<Option<[f32; 4]>, RpcError> {
+    let Some(value) = params.get("rect").filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let bad = || {
+        reason(
+            RpcError::invalid_params(
+                "`rect` must be [x, y, width, height]: four finite numbers, width and height above 0",
+            ),
+            "bad_rect",
+        )
+    };
+    let items = value
+        .as_array()
+        .filter(|items| items.len() == 4)
+        .ok_or_else(bad)?;
+    let mut rect = [0.0_f32; 4];
+    for (slot, item) in rect.iter_mut().zip(items) {
+        let number = item.as_f64().ok_or_else(bad)? as f32;
+        if !number.is_finite() {
+            return Err(bad());
+        }
+        *slot = number;
+    }
+    if rect[2] <= 0.0 || rect[3] <= 0.0 {
+        return Err(bad());
+    }
+    Ok(Some(rect))
 }
 
 #[cfg(test)]
@@ -730,5 +1353,219 @@ mod tests {
             );
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    #[test]
+    fn pinned_windows_are_os_windows_unless_kept_inside_and_close_with_their_entity() {
+        let mut world = World::new();
+        let a = world.spawn_empty().id();
+        let b = world.spawn_empty().id();
+        assert!(open_pinned(&mut world, a));
+        assert!(open_pinned(&mut world, b));
+        assert!(!open_pinned(&mut world, a), "one window per entity");
+        let pinned = world.resource::<PinnedInspectors>().clone();
+        assert_eq!(
+            pinned.os_windows(true),
+            [a, b],
+            "OS windows by default in OS mode"
+        );
+        assert!(pinned.os_windows(false).is_empty(), "none in single-window mode");
+        assert!(set_os_window(&mut world, a, false));
+        assert!(!set_os_window(&mut world, a, false), "already inside");
+        let pinned = world.resource::<PinnedInspectors>().clone();
+        assert!(!pinned.is_os_window(a, true));
+        assert!(pinned.is_os_window(b, true));
+        assert_eq!(pinned.os_windows(true), [b]);
+        assert!(set_os_window(&mut world, a, true));
+        assert_eq!(world.resource::<PinnedInspectors>().os_windows(true), [a, b]);
+        let c = world.spawn_empty().id();
+        assert!(
+            !set_os_window(&mut world, c, false),
+            "a closed window stays closed"
+        );
+        assert!(world.resource::<PinnedInspectors>().in_editor_window.is_empty());
+
+        assert_ne!(viewport_id(a), viewport_id(b));
+        assert_eq!(entity_of_viewport(&world, viewport_id(b)), Some(b));
+        assert_eq!(entity_of_viewport(&world, egui::ViewportId::ROOT), None);
+
+        set_os_window(&mut world, a, false);
+        world.despawn(a);
+        assert_eq!(live_pinned(&mut world), [b]);
+        assert!(
+            world.resource::<PinnedInspectors>().in_editor_window.is_empty(),
+            "a despawned entity leaves both lists"
+        );
+        assert!(close_os_viewport(&mut world, viewport_id(b)));
+        assert!(!close_os_viewport(&mut world, viewport_id(b)), "already closed");
+        assert_eq!(*world.resource::<PinnedInspectors>(), PinnedInspectors::default());
+    }
+
+    #[test]
+    fn open_pinned_answers_its_placement_and_refuses_an_os_window_without_os_mode() {
+        let mut world = World::new();
+        let a = world.spawn_empty().id();
+        let reply =
+            editor_inspector_open_pinned(&mut world, &json!({ "entity": a.to_bits() })).expect("open");
+        assert_eq!(reply["os_mode"], false, "{reply}");
+        assert_eq!(reply["os_window"], false, "{reply}");
+        assert_eq!(reply["os_windows"], json!([]), "{reply}");
+        let err =
+            editor_inspector_open_pinned(&mut world, &json!({ "entity": a.to_bits(), "os_window": true }))
+                .expect_err("no OS windows");
+        assert_eq!(
+            err.data.as_ref().and_then(|d| d["reason"].as_str()),
+            Some("float_mode_mismatch")
+        );
+        let reply =
+            editor_inspector_open_pinned(&mut world, &json!({ "entity": a.to_bits(), "os_window": false }))
+                .expect("inside is always allowed");
+        assert_eq!(reply["os_window"], false, "{reply}");
+        assert_eq!(world.resource::<PinnedInspectors>().in_editor_window, [a]);
+        world.insert_resource(crate::os_windows::OsWindowStatus {
+            os_mode: true,
+            supported: true,
+            windows: Vec::new(),
+        });
+        let reply =
+            editor_inspector_open_pinned(&mut world, &json!({ "entity": a.to_bits(), "os_window": true }))
+                .expect("OS mode");
+        assert_eq!(reply["os_mode"], true, "{reply}");
+        assert_eq!(reply["os_window"], true, "{reply}");
+        assert_eq!(reply["os_windows"], json!([a.to_bits()]), "{reply}");
+        let reply =
+            editor_inspector_open_pinned(&mut world, &json!({ "entity": a.to_bits(), "close": true }))
+                .expect("close");
+        assert_eq!(reply["open"], false, "{reply}");
+        assert_eq!(reply["os_window"], false, "{reply}");
+        assert_eq!(*world.resource::<PinnedInspectors>(), PinnedInspectors::default());
+    }
+
+    #[test]
+    fn a_window_fits_inside_its_monitor_and_an_oversized_one_takes_the_corner() {
+        let left = [0, 0, 1920, 1080];
+        let right = [1920, -200, 1280, 1024];
+        assert_eq!(monitor_at([100, 100], &[left, right]), Some(left));
+        assert_eq!(
+            monitor_at([1920, 0], &[left, right]),
+            Some(right),
+            "edges belong to the right"
+        );
+        assert_eq!(
+            monitor_at([1919, -100], &[left, right]),
+            None,
+            "above the left monitor"
+        );
+        assert_eq!(monitor_at([0, 0], &[]), None);
+        assert_eq!(
+            fit_into_monitor([100, 100], [400, 300], left),
+            [100, 100],
+            "already inside"
+        );
+        assert_eq!(
+            fit_into_monitor([1800, 900], [400, 300], left),
+            [1520, 780],
+            "pulled in"
+        );
+        assert_eq!(
+            fit_into_monitor([-500, -40], [400, 300], left),
+            [0, 0],
+            "pulled in"
+        );
+        assert_eq!(fit_into_monitor([3000, 500], [400, 300], right), [2800, 500]);
+        assert_eq!(
+            fit_into_monitor([300, 300], [2500, 1200], left),
+            [0, 0],
+            "larger than the monitor: its top-left corner"
+        );
+    }
+
+    #[test]
+    fn places_cascade_remember_rescue_and_forget_the_oldest_closed_one() {
+        let mut world = World::new();
+        let a = world.spawn_empty().id();
+        let mut places = PinnedWindowPlaces {
+            main_inner: Some(egui::Rect::from_min_size(
+                egui::pos2(100.0, 50.0),
+                egui::vec2(1280.0, 800.0),
+            )),
+            ..Default::default()
+        };
+        // No monitors known: the cascade as is.
+        assert_eq!(places.place(a, 1, 1.0, &[]), Some([224.0, 174.0, 360.0, 520.0]));
+        assert_eq!(places.rect(a), None, "nothing remembered until seen");
+        // Seen elsewhere: an open window keeps its announced place.
+        places.observe(a, [900.0, 300.0, 500.0, 400.0]);
+        assert_eq!(places.rect(a), Some([800.0, 250.0, 500.0, 400.0]));
+        assert_eq!(places.place(a, 1, 1.0, &[]), Some([224.0, 174.0, 360.0, 520.0]));
+        // A minimized or non-finite observation is ignored so it keeps the real place.
+        places.observe(a, [-32000.0, -32000.0, 0.0, 0.0]);
+        places.observe(a, [f32::NAN, 0.0, 400.0, 300.0]);
+        assert_eq!(places.rect(a), Some([800.0, 250.0, 500.0, 400.0]));
+        // Off every monitor (scale 2: 1800 px is past a 1600 px monitor): back onto the main
+        // window's monitor, at its size.
+        let home = [0, 0, 1600, 1200];
+        assert_eq!(
+            places.place(a, 1, 2.0, &[home]),
+            Some([300.0, 200.0, 500.0, 400.0])
+        );
+        // Closed, then reopened: its remembered place.
+        places.close_others(&[]);
+        assert_eq!(places.announced(a), None);
+        assert_eq!(places.place(a, 0, 1.0, &[]), Some([900.0, 300.0, 500.0, 400.0]));
+        // The main window's position unknown: no position.
+        places.close_others(&[]);
+        places.main_inner = None;
+        assert_eq!(places.place(a, 0, 1.0, &[]), None);
+        // A requested rect is raised to a size that can be grabbed.
+        places.set_rect(a, [5.0, 6.0, 10.0, 500.0]);
+        assert_eq!(places.rect(a), Some([5.0, 6.0, 160.0, 500.0]));
+        // Past the cap the least recently used closed places go.
+        let many: Vec<Entity> = (0..REMEMBERED_PLACES + 5)
+            .map(|_| world.spawn_empty().id())
+            .collect();
+        for entity in &many {
+            places.set_rect(*entity, [0.0, 0.0, 400.0, 300.0]);
+        }
+        assert_eq!(places.len(), REMEMBERED_PLACES);
+        assert_eq!(places.rect(a), None, "the oldest is forgotten");
+        assert_eq!(places.rect(many[4]), None);
+        assert!(places.rect(many[5]).is_some());
+        assert!(places.rect(*many.last().expect("many")).is_some());
+    }
+
+    #[test]
+    fn open_pinned_takes_a_rect_and_the_palette_moves_os_windows_inside() {
+        let mut world = World::new();
+        let a = world.spawn_empty().id();
+        let reply = editor_inspector_open_pinned(
+            &mut world,
+            &json!({ "entity": a.to_bits(), "rect": [1.5, 2, 300, 200] }),
+        )
+        .expect("rect");
+        assert_eq!(
+            reply["rect"],
+            json!({ "x": 1.5, "y": 2.0, "width": 300.0, "height": 200.0 })
+        );
+        let err = editor_inspector_open_pinned(
+            &mut world,
+            &json!({ "entity": a.to_bits(), "rect": [0, 0, 0, 1] }),
+        )
+        .expect_err("zero width");
+        assert_eq!(
+            err.data.as_ref().and_then(|d| d["reason"].as_str()),
+            Some("bad_rect")
+        );
+        let reply =
+            editor_inspector_open_pinned(&mut world, &json!({ "entity": a.to_bits() })).expect("status");
+        assert_eq!(reply["rect"]["width"], 300.0, "remembered: {reply}");
+        let b = world.spawn_empty().id();
+        open_pinned(&mut world, b);
+        assert_eq!(world.resource::<PinnedInspectors>().os_windows(true), [a, b]);
+        assert!(run_command(&mut world, "view.other").is_none());
+        assert!(run_command(&mut world, INTO_EDITOR_COMMAND).is_some());
+        assert!(world.resource::<PinnedInspectors>().os_windows(true).is_empty());
+        assert_eq!(world.resource::<PinnedInspectors>().windows, [a, b], "still open");
+        assert_eq!(all_into_editor_window(&mut world), 0, "nothing left outside");
     }
 }

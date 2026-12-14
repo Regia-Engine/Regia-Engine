@@ -1,10 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-// Portions copied from Direct Order 27 (ir-content/src/heightmap.rs, commit e6c84ba6d, tag regia-absorb-2), ADR-8012.
-// Lines 1-478 (268-329 the floor calls), mark: adapt (Stage A: unchanged).
-// Edits: module paths, doc comments (DO27 file and engine names dropped, missing docs added), lint
-// attributes, helper visibility; float min/max/clamp through `regia_detsim::float::det_*` (ADR-8166).
-// Re-synced from regia-absorb-1 (d6ed37677) by W-02 (ADR-8167): `skylight_height_at` and
-// `sample_floor_ext` are gone, `shaft_at` is new, `sample_floor` no longer reads `sticky`.
+// Height grid sampling and floor selection.
 
 //! Heightfield grid and world-space terrain sampling.
 //!
@@ -20,7 +15,14 @@
 //! cell size ([`TerrainSampler::spacing`]) on both axes — every shipped
 //! heightfield is square-celled (5 m) — only the sample COUNTS differ.
 
-use regia_detsim::float::{det_clamp, det_max, det_min};
+use regia_detsim::float::{det_max, det_min};
+use regia_phys_core::geom::TerrainHeight;
+use regia_phys_core::geom::height::{
+    EdgeRule, GridConvention, GridFrame, HeightGrid as PhysHeightGrid, HeightInterp, PatchRule,
+    sample_bilinear_diff_clamped,
+};
+use regia_phys_core::geom::tri_source::{SourceTriangle, TriangleSource, aabb_overlaps_triangle};
+use regia_phys_core::linalg::{Aabb, Vec3};
 
 /// Metres per raw height count (1/32 m).
 pub const HEIGHT_METERS_PER_COUNT: f32 = 1.0 / 32.0;
@@ -239,29 +241,70 @@ impl TerrainSampler {
 
     /// The grid's own bilinear height, ignoring patches.
     pub fn grid_height_at_world(&self, world_x: f32, world_z: f32) -> f32 {
-        let fx = det_clamp(
-            (world_x + self.half_x) / self.spacing,
-            0.0,
-            (self.grid.width - 1) as f32,
-        );
-        let fz = det_clamp(
-            (world_z + self.half_z) / self.spacing,
-            0.0,
-            (self.grid.height - 1) as f32,
-        );
-        let x0 = fx.floor() as usize;
-        let z0 = fz.floor() as usize;
-        let x1 = (x0 + 1).min(self.grid.width - 1);
-        let z1 = (z0 + 1).min(self.grid.height - 1);
-        let tx = fx - x0 as f32;
-        let tz = fz - z0 as f32;
-        let h00 = self.height_at_index(x0, z0);
-        let h10 = self.height_at_index(x1, z0);
-        let h01 = self.height_at_index(x0, z1);
-        let h11 = self.height_at_index(x1, z1);
-        let top = h00 + (h10 - h00) * tx;
-        let bottom = h01 + (h11 - h01) * tx;
-        top + (bottom - top) * tz
+        sample_bilinear_diff_clamped(
+            [-self.half_x, -self.half_z],
+            self.spacing,
+            self.grid.width,
+            self.grid.height,
+            world_x,
+            world_z,
+            |ix, iz| self.height_at_index(ix, iz),
+        )
+    }
+
+    /// Build the physics core's unified [`PhysHeightGrid`] with [`GridConvention::SpanN`],
+    /// [`HeightInterp::BilinearDiff`], [`EdgeRule::Clamp`] and [`PatchRule::MinWithGrid`],
+    /// matching [`TerrainSampler::height_at_world`] bit for bit.
+    #[must_use]
+    pub fn to_phys_height_grid(&self) -> PhysHeightGrid {
+        let mut samples = Vec::with_capacity(self.grid.width * self.grid.height);
+        for z in 0..self.grid.height {
+            for x in 0..self.grid.width {
+                samples.push(self.height_at_index(x, z));
+            }
+        }
+        let frame = GridFrame {
+            origin: [-self.half_x, -self.half_z],
+            spacing: self.spacing,
+            mirror_x: false,
+            height_scale: 1.0,
+            convention: GridConvention::SpanN,
+        };
+        let patches = self.patches.iter().map(|p| p.to_phys_patch()).collect();
+        let mut grid = PhysHeightGrid::new(
+            frame,
+            HeightInterp::BilinearDiff,
+            self.grid.width,
+            self.grid.height,
+            samples,
+        )
+        .unwrap_or_else(|_| {
+            // Valid TerrainSampler grids always have width >= 2, height >= 2, spacing > 0.
+            PhysHeightGrid::new(
+                GridFrame::default(),
+                HeightInterp::BilinearDiff,
+                2,
+                2,
+                vec![0.0; 4],
+            )
+            .unwrap_or_else(|_| unreachable!())
+        })
+        .with_edge_rule(EdgeRule::Clamp)
+        .with_patches(patches, PatchRule::MinWithGrid);
+        if !self.holes.is_empty() {
+            let cell_cols = self.grid.width - 1;
+            let cell_rows = self.grid.height - 1;
+            for rz in 0..cell_rows {
+                let wz = -self.half_z + (rz as f32 + 0.5) * self.spacing;
+                for cx in 0..cell_cols {
+                    let wx = -self.half_x + (cx as f32 + 0.5) * self.spacing;
+                    if self.hole_at(wx, wz) {
+                        grid.set_cell_hole(cx, rz, true);
+                    }
+                }
+            }
+        }
+        grid
     }
 
     /// Take sim height 0 at raw sample `zero_counts` instead of the centre
@@ -291,7 +334,7 @@ impl TerrainSampler {
         let grid = self.grid_height_at_world(world_x, world_z);
         for patch in &self.patches {
             if let Some(h) = patch.sample(world_x, world_z) {
-                return det_min(h, grid);
+                return PatchRule::MinWithGrid.combine(grid, h);
             }
         }
         grid
@@ -318,6 +361,151 @@ impl TerrainSampler {
             hint_y,
             crate::compat::ground::SampleFloorTunnels::default(),
         )
+    }
+}
+
+impl TerrainHeight for TerrainSampler {
+    fn height(&self, x: f32, z: f32) -> Option<f32> {
+        self.base_height(x, z)
+    }
+
+    fn base_height(&self, x: f32, z: f32) -> Option<f32> {
+        if self.hole_at(x, z) {
+            return None;
+        }
+        Some(self.height_at_world(x, z))
+    }
+
+    fn gradient(&self, x: f32, z: f32) -> Option<[f32; 2]> {
+        if self.hole_at(x, z) {
+            return None;
+        }
+        let s = self.spacing;
+        let gx = (self.height_at_world(x + s, z) - self.height_at_world(x - s, z)) / (2.0 * s);
+        let gz = (self.height_at_world(x, z + s) - self.height_at_world(x, z - s)) / (2.0 * s);
+        Some([gx, gz])
+    }
+}
+
+impl TerrainSampler {
+    fn cell_triangle_vertices(&self, ix: usize, iz: usize, tri_in_cell: usize) -> [Vec3; 3] {
+        let x0 = -self.half_x + ix as f32 * self.spacing;
+        let x1 = -self.half_x + (ix + 1) as f32 * self.spacing;
+        let z0 = -self.half_z + iz as f32 * self.spacing;
+        let z1 = -self.half_z + (iz + 1) as f32 * self.spacing;
+        let p00 = Vec3::new(x0, self.height_at_index(ix, iz), z0);
+        let p10 = Vec3::new(x1, self.height_at_index(ix + 1, iz), z0);
+        let p01 = Vec3::new(x0, self.height_at_index(ix, iz + 1), z1);
+        let p11 = Vec3::new(x1, self.height_at_index(ix + 1, iz + 1), z1);
+        // Rising diagonal (0,0)-(1,1), CCW upward +Y winding matching `regia_phys_core`.
+        if tri_in_cell == 0 {
+            [p10, p00, p11]
+        } else {
+            [p01, p11, p00]
+        }
+    }
+
+    fn cell_is_hole(&self, ix: usize, iz: usize) -> bool {
+        if self.holes.is_empty() {
+            return false;
+        }
+        let wx = -self.half_x + (ix as f32 + 0.5) * self.spacing;
+        let wz = -self.half_z + (iz as f32 + 0.5) * self.spacing;
+        self.hole_at(wx, wz)
+    }
+}
+
+impl TriangleSource for TerrainSampler {
+    fn visit_overlaps(&self, aabb: Aabb, visit: &mut dyn FnMut(SourceTriangle) -> bool) {
+        if !aabb.lower.is_finite()
+            || !aabb.upper.is_finite()
+            || aabb.lower.x > aabb.upper.x
+            || aabb.lower.y > aabb.upper.y
+            || aabb.lower.z > aabb.upper.z
+        {
+            return;
+        }
+        let cell_cols = self.grid.width - 1;
+        let cell_rows = self.grid.height - 1;
+        let min_x = -self.half_x;
+        let min_z = -self.half_z;
+        let max_x = min_x + cell_cols as f32 * self.spacing;
+        let max_z = min_z + cell_rows as f32 * self.spacing;
+        if aabb.upper.x < min_x || aabb.lower.x > max_x || aabb.upper.z < min_z || aabb.lower.z > max_z {
+            return;
+        }
+        let inv_s = 1.0 / self.spacing;
+        let c0 = (((aabb.lower.x - min_x) * inv_s).floor() as isize - 1).max(0) as usize;
+        let c1 = (((aabb.upper.x - min_x) * inv_s).floor() as isize + 1).clamp(0, (cell_cols - 1) as isize)
+            as usize;
+        let r0 = (((aabb.lower.z - min_z) * inv_s).floor() as isize - 1).max(0) as usize;
+        let r1 = (((aabb.upper.z - min_z) * inv_s).floor() as isize + 1).clamp(0, (cell_rows - 1) as isize)
+            as usize;
+        for iz in r0..=r1 {
+            for ix in c0..=c1 {
+                if self.cell_is_hole(ix, iz) {
+                    continue;
+                }
+                let cell_index = iz * cell_cols + ix;
+                for tri_in_cell in 0..2 {
+                    let vertices = self.cell_triangle_vertices(ix, iz, tri_in_cell);
+                    if aabb_overlaps_triangle(aabb, vertices)
+                        && !visit(SourceTriangle {
+                            id: (2 * cell_index + tri_in_cell) as u32,
+                            vertices,
+                            edge_flags: 0,
+                            material: 0,
+                        })
+                    {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    fn triangle_by_id(&self, id: u32) -> Option<SourceTriangle> {
+        let cell_cols = self.grid.width - 1;
+        let cell_rows = self.grid.height - 1;
+        let idx = id as usize;
+        if idx >= 2 * cell_cols * cell_rows {
+            return None;
+        }
+        let cell_index = idx / 2;
+        let tri_in_cell = idx & 1;
+        let iz = cell_index / cell_cols;
+        let ix = cell_index - iz * cell_cols;
+        if self.cell_is_hole(ix, iz) {
+            return None;
+        }
+        Some(SourceTriangle {
+            id,
+            vertices: self.cell_triangle_vertices(ix, iz, tri_in_cell),
+            edge_flags: 0,
+            material: 0,
+        })
+    }
+
+    fn bounds(&self) -> Aabb {
+        let cell_cols = self.grid.width - 1;
+        let cell_rows = self.grid.height - 1;
+        let mut lo_y = f32::MAX;
+        let mut hi_y = f32::MIN;
+        for iz in 0..self.grid.height {
+            for ix in 0..self.grid.width {
+                let y = self.height_at_index(ix, iz);
+                lo_y = det_min(lo_y, y);
+                hi_y = det_max(hi_y, y);
+            }
+        }
+        Aabb {
+            lower: Vec3::new(-self.half_x, lo_y, -self.half_z),
+            upper: Vec3::new(
+                -self.half_x + cell_cols as f32 * self.spacing,
+                hi_y,
+                -self.half_z + cell_rows as f32 * self.spacing,
+            ),
+        }
     }
 }
 

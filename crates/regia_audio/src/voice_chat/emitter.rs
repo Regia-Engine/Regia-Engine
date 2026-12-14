@@ -8,6 +8,7 @@
 //! speaker has no zipper noise and the output of a fixed set of frames is reproducible
 //! (spec § 7). ADR-1911 explains why this is not a kira voice on an emitter track.
 
+use super::processing::EchoReference;
 use super::session::{VoiceChatResource, VoiceChatSession};
 use super::speaker::SpeakerState;
 use crate::audio::Audio;
@@ -271,6 +272,8 @@ pub struct VoiceChatOutput {
     stereo: Vec<f32>,
     /// Senders that produced a frame this tick. Reused so a silent frame does not allocate a set.
     heard: Vec<u16>,
+    /// Scratch for draining the main-track echo reference tap (spec 59 § 2.7, ADR-11571).
+    tap_scratch: Vec<f32>,
 }
 
 impl VoiceChatOutput {
@@ -352,6 +355,15 @@ pub(super) fn voice_chat_output(
         return;
     };
     session.set_output_tap(true);
+    let want_bus_tap = session.processing().settings().echo_cancel
+        && session.processing().reference_source() == EchoReference::BusTap;
+    audio.set_echo_reference_tap(want_bus_tap);
+    if want_bus_tap {
+        output.tap_scratch.clear();
+        if let Some(batch) = audio.drain_echo_reference(&mut output.tap_scratch) {
+            session.push_bus_tap_reference(&output.tap_scratch, batch.sample_rate, batch.latency_ms);
+        }
+    }
     // An output suspend or a live bus rebuild ends every sound on the old tracks: reopen on the
     // next frame (ADR-10275: a bus rebuild moves `output_generation` too).
     if audio.output_generation() != output.suspend_count {

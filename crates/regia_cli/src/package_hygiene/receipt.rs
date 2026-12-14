@@ -33,6 +33,9 @@ pub struct ArtifactOptions {
     /// Default: the artifact's parent directory. If it cannot be written the entry fails closed
     /// with `nested_limit`.
     pub spool_dir: Option<PathBuf>,
+    /// Optional project content key used to authenticate and unseal encrypted `.fpak` containers
+    /// (ADR-13703). When `None`, a sealed `.fpak` is recorded as uninspected (`encrypted`).
+    pub content_key: Option<regia_asset::pak_seal::ContentKey>,
 }
 
 /// One container that was opened.
@@ -57,8 +60,8 @@ pub struct UninspectedEntry {
     pub location_id: String,
     /// Privacy-scrubbed display path.
     pub path: String,
-    /// `zip_entry` or a container format (`zstd`, `xz`, `bzip2`, `7z`, `rar`, `squashfs`,
-    /// `lz4`, `appimage`, `cab`, `xar`, `ar`).
+    /// `zip_entry`, `fpak`, or an unsupported container format (`zstd`, `xz`, `bzip2`, `7z`, `rar`,
+    /// `squashfs`, `lz4`, `appimage`, `cab`, `xar`, `ar`).
     pub kind: String,
     /// `encrypted`, `compression_method` or `unsupported_container`.
     pub reason: String,

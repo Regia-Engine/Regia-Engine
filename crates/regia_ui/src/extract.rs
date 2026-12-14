@@ -154,6 +154,8 @@ struct ExtractCache {
     images_generation: u64,
     /// Debug-overlay and soft-cursor quads appended after the sort (the window list's tail).
     overlay_len: usize,
+    /// Window-list rects of the subtrees the last rebuild walked (redraw-region overlay, ADR-13273).
+    redrawn: Vec<[f32; 4]>,
     /// Video seek sliders whose chrome is patched on a clean frame.
     seek_slots: Vec<SeekSlot>,
 }
@@ -220,6 +222,7 @@ fn refresh_clean_frame(world: &mut World, renderer: &SharedUiRenderer, cache: &m
     patch_seek_slots(world, renderer, cache);
     let mut overlay = crate::debug_overlay::collect_overlay(world);
     overlay.extend(crate::soft_cursor::cursor_quads(world));
+    overlay.extend(crate::redraw_regions::advance(world, &[]));
     if overlay.is_empty() && cache.overlay_len == 0 {
         return;
     }
@@ -386,6 +389,10 @@ pub fn extract_ui(world: &mut World) {
             attempt_full = true;
         }
         guard.atlas.end_frame();
+        // Regions go last, over the debug overlay; a full retry above walked everything again.
+        let regions = crate::redraw_regions::advance(world, &cache.redrawn);
+        cache.overlay_len += regions.len();
+        quads.extend(regions);
         guard.set_quads(quads);
         if !guard.targets.is_empty() {
             guard.set_target_quads(targets);
@@ -421,6 +428,7 @@ fn build_quads(
     walked: &mut u64,
 ) {
     *walked = 0;
+    cache.redrawn.clear();
     let mut seek_slots = std::mem::take(&mut cache.seek_slots);
     if full {
         seek_slots.clear();
@@ -464,6 +472,10 @@ fn build_quads(
             }
             (true, None) => NO_CLIP,
         };
+        let on_window = !matches!(
+            placement,
+            crate::world_target::Placement::Target(_) | crate::world_target::Placement::Hidden
+        );
         let out: &mut Vec<UiQuad> = match placement {
             crate::world_target::Placement::Hidden => continue,
             crate::world_target::Placement::Target(key) => targets.entry(key).or_default(),
@@ -540,6 +552,9 @@ fn build_quads(
                     account.left = sub_account.left;
                     account.plan.add(&sub_account.plan);
                     out.extend_from_slice(&sub);
+                    if on_window && let Some(rect) = crate::redraw_regions::bounds(&sub) {
+                        cache.redrawn.push(rect);
+                    }
                     cache.subtrees.insert(child, sub);
                     cache.plans.insert(child, sub_account.plan);
                 }

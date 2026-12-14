@@ -200,3 +200,12 @@ The viewport Show menu has one row per layer: `ai_bt`, `ai_state_tree`, `ai_goap
 `ai_formation`, `ai_move_to`, and `ai_blackboard` on `editor.set_viewport`. Turning any of them on
 also enables the `ai_debug` group. Clearing the last one turns that group off. Game view leaves
 these seven as they are. See [Viewport Show flags](viewport-flags.md).
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+ai.debug_layers
+```

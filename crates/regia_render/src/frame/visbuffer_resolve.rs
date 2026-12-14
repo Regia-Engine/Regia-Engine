@@ -39,8 +39,8 @@ pub(super) struct ResolveInputs<'a> {
     pub(super) color_format: wgpu::TextureFormat,
     /// The pipelines encode sRGB in the shader.
     pub(super) encode: bool,
-    /// Pre-exposure of the clear colour.
-    pub(super) pre_exposure: f32,
+    /// The color attachment's clear value (`FrameModes::clear_color`).
+    pub(super) clear_color: wgpu::Color,
     /// The profile asks for one draw over every material (ADR-2071).
     pub(super) single_pass: bool,
     /// The `LIGHTMAP` shade pipeline and its group 3, when an instance is a lightmap receiver
@@ -49,18 +49,12 @@ pub(super) struct ResolveInputs<'a> {
 }
 
 /// The colour attachment's load: what the forward colour pass would do.
-fn color_load(target: &FrameTarget<'_>, pre_exposure: f32) -> wgpu::LoadOp<wgpu::Color> {
+fn color_load(target: &FrameTarget<'_>, clear_color: wgpu::Color) -> wgpu::LoadOp<wgpu::Color> {
     if target.load_color {
         wgpu::LoadOp::Load
     } else {
-        // Same pre-exposed clear as the forward colour pass.
-        let k = f64::from(pre_exposure);
-        wgpu::LoadOp::Clear(wgpu::Color {
-            r: 0.02 * k,
-            g: 0.02 * k,
-            b: 0.025 * k,
-            a: 1.0,
-        })
+        // Same clear as the forward color pass.
+        wgpu::LoadOp::Clear(clear_color)
     }
 }
 
@@ -77,6 +71,10 @@ fn shade_materials(
             continue;
         };
         tally.set_bind_group(pass, 2, &material.bg, material.offsets());
+        tally.identify(|| crate::frame_stats::DrawIdentity {
+            material: Some(key),
+            ..Default::default()
+        });
         tally.draw(pass, 0..3, slot..slot + 1);
     }
 }
@@ -123,7 +121,7 @@ fn record_single_pass(
             depth_slice: None,
             resolve_target: None,
             ops: wgpu::Operations {
-                load: color_load(inputs.target, inputs.pre_exposure),
+                load: color_load(inputs.target, inputs.clear_color),
                 store: wgpu::StoreOp::Store,
             },
         })],
@@ -131,11 +129,18 @@ fn record_single_pass(
         timestamp_writes: None,
         ..Default::default()
     });
-    let mut tally = crate::frame_stats::DrawTally::with_texture_table(inputs.texture_table_group.as_ref());
+    let mut tally = crate::frame_stats::DrawTally::with_texture_table(inputs.texture_table_group.as_ref())
+        .recording_targets(
+            "visbuffer_resolve",
+            "visbuffer_resolve",
+            "hdr_color",
+            &["hdr_color"],
+        );
     tally.set_bind_group(&mut pass, 0, inputs.view_bg, &[]);
     tally.set_bind_group(&mut pass, 1, vis_bg, &[]);
     tally.set_bind_group(&mut pass, 2, &group, &[]);
-    tally.set_pipeline(&mut pass, &pipeline);
+    tally.set_pipeline_named(&mut pass, &pipeline, "visbuffer_resolve_single_pass");
+    tally.identify(crate::frame_stats::DrawIdentity::default);
     tally.draw(&mut pass, 0..3, 0..1);
     draw_counts.visbuffer_resolve = tally.finish();
     Ok(Some(named))
@@ -196,7 +201,7 @@ pub(super) fn record_visbuffer_resolve(
         texture_table_group,
         color_format,
         encode,
-        pre_exposure,
+        clear_color,
         lightmap,
         ..
     } = *inputs;
@@ -223,7 +228,7 @@ pub(super) fn record_visbuffer_resolve(
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: color_load(target, pre_exposure),
+                        load: color_load(target, clear_color),
                         store: wgpu::StoreOp::Store,
                     },
                 })],
@@ -238,22 +243,30 @@ pub(super) fn record_visbuffer_resolve(
                 timestamp_writes: None,
                 ..Default::default()
             });
-            let mut tally = crate::frame_stats::DrawTally::with_texture_table(texture_table_group.as_ref());
+            let mut tally = crate::frame_stats::DrawTally::with_texture_table(texture_table_group.as_ref())
+                .recording_targets(
+                    "visbuffer_resolve",
+                    "visbuffer_resolve",
+                    "vis_material_depth",
+                    &["vis_material_depth"],
+                );
             tally.set_bind_group(&mut pass, 0, view_bg, &[]);
             tally.set_bind_group(&mut pass, 1, vis_bg, &[]);
             tally.set_bind_group(&mut pass, 2, &first.bg, first.offsets());
-            tally.set_pipeline(&mut pass, &depth_pipe);
+            tally.set_pipeline_named(&mut pass, &depth_pipe, "visbuffer_material_depth");
+            tally.identify(crate::frame_stats::DrawIdentity::default);
             tally.draw(&mut pass, 0..3, 0..1);
             // Only the materials with a receiver take the `LIGHTMAP` variant (ADR-2689): the plain
             // ones first, then the variant and its table once.
+            tally.set_target("hdr_color", &["hdr_color"]);
             let variants = visbuffer.resolve_variants(lightmap.is_some());
             lightmap_materials = variants.lightmap.len() as u32;
             if !variants.plain.is_empty() {
-                tally.set_pipeline(&mut pass, &shade_pipe);
+                tally.set_pipeline_named(&mut pass, &shade_pipe, "visbuffer_shade");
                 shade_materials(&mut tally, &mut pass, materials, &variants.plain);
             }
             if let Some((pipe, bg)) = lightmap.filter(|_| !variants.lightmap.is_empty()) {
-                tally.set_pipeline(&mut pass, pipe);
+                tally.set_pipeline_named(&mut pass, pipe, "visbuffer_shade_lightmap");
                 tally.set_bind_group(&mut pass, 3, bg, &[]);
                 shade_materials(&mut tally, &mut pass, materials, &variants.lightmap);
             }

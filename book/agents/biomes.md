@@ -225,3 +225,12 @@ ribbon and a road whose exclusion clears the road:
 cargo test -p procgen_biomes                         # procgen.run, biome.stats, biome.claim through the agent
 cargo run -p procgen_biomes -- --out target/biomes   # overview.png for review
 ```
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+biome.preview {"area": 4294967301, "on": true}
+```

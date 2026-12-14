@@ -154,3 +154,14 @@ with `play.expect` that the entity has no `MoveTo` component left.
 On Android `SaveDirectory` defaults to the app's internal data path plus `saves` (the `user://`
 host; `run-as <package> ls files/saves` shows the files of a debuggable build). Before ADR-4929 it
 was a relative `saves`, so a suspend's autosave logged `autosave failed: ... Read-only file system`.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+save.quick_load
+save.quick_save
+save.status
+```

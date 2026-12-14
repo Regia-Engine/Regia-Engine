@@ -12,6 +12,7 @@ workspace = true
 
 [dependencies]
 regia_core = { workspace = true }
+regia_phys_core = { workspace = true }
 regia_ecs = { workspace = true }
 regia_app = { workspace = true }
 regia_asset = { workspace = true }

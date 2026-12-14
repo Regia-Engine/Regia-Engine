@@ -107,7 +107,12 @@
           "pattern": "^\\.[A-Za-z0-9_]+(\\.[A-Za-z0-9_]+)*$|^\\.?$",
           "description": "Reflection field path with leading dot (.intensity, .color.x); empty or '.' replaces the whole component."
         },
-        "value": { "$ref": "#/$defs/opaqueRon" }
+        "value": { "$ref": "#/$defs/opaqueRon" },
+        "via": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/guid" },
+          "description": "Scene format 16 (ADR-12507): local ids of the target's ancestors in the instantiated subtree, outermost first; picks one copy of a prefab nested more than once. Absent or empty: every entity of target."
+        }
       }
     },
     "componentAdd": {

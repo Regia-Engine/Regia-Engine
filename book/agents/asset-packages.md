@@ -55,3 +55,12 @@ Errors carry `data.pkg_error`:
 | `pkg_clash` | (the background job only) the package was refused; the job's error lists the first clash |
 
 A path outside the agent's allowed roots answers `path_outside_project` before any of these.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+editor.import_package {"package": "<package>"}
+```

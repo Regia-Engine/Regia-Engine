@@ -499,6 +499,7 @@ impl RelayRegistrar {
             || uplink_end.is_some_and(|e| e != crate::host_check::UplinkEnd::Running);
         let mapping_done = self.mapping.is_some() || self.mapping_error.is_some();
         Some(HostCheckReport {
+            advice: None,
             mapping: self.mapping.clone(),
             mapping_error: self.mapping_error.clone(),
             reachable: reachable.as_str().to_owned(),

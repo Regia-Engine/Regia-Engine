@@ -39,7 +39,7 @@ enum SaveEntityId {            // postcard: variant index, then the fields
 }
 
 struct SavedEntity {
-    // Component type short path (e.g. "my_game::Health") → postcard bytes.
+    // Unique short component type path, or full path on a name collision → postcard bytes.
     components: BTreeMap<String, Vec<u8>>,
 }
 
@@ -53,7 +53,13 @@ struct SavedResource {
 
 Each reflected component on a [`Saveable`] entity is encoded with the engine's typed postcard
 codec (`ReflectCodec::to_postcard_typed`, the same pair as `from_postcard_typed`) and stored
-keyed by the component's short type path. Only registered, reflected components are saved;
+keyed by the component's short type path when that path uniquely identifies its registered type.
+If short names collide (for example, the platform and scene `Name` components), the key is the
+full registered type path instead (ADR-13106). Loading resolves full paths first, then unique
+short paths. The string-key map, component payload encoding and container layout remain unchanged;
+unambiguous existing keys are written exactly as before. Already-written ambiguous short keys
+cannot identify their intended type and continue to warn and skip instead of guessing.
+Only registered, reflected components are saved;
 unregistered types and the `Saveable` marker itself are skipped. Binary loading rules apply:
 missing fields take defaults, unknown fields warn (the layout is positional, so rebuild cooked
 data when types change).

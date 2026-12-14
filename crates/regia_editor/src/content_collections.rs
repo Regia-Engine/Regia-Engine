@@ -653,10 +653,9 @@ pub fn panel_view(
             |filter| filter.search_text(&state.search),
         );
     // Resolve world flags for either predicate without merging their type/tag groups.
-    let states = crate::content_index::world_states(
-        world,
-        &format!("{} {search}", query.as_deref().unwrap_or_default()),
-    );
+    let both = format!("{} {search}", query.as_deref().unwrap_or_default());
+    crate::content_unused::sync_unused(world, &both, false);
+    let states = crate::content_index::world_states(world, &both);
     let mut index = world.get_resource_or_insert_with(ContentIndex::default);
     if let Some(states) = states {
         index.set_world_states(states);

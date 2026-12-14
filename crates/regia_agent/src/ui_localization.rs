@@ -4,8 +4,10 @@
 //!
 //! `ui.localization` reports the loaded locales' key coverage and previews pseudo-localization of
 //! a string. `ui.subtitles` lists, pushes, advances and cancels subtitle lines on the
-//! [`SubtitleQueue`] resource; the queue has no clock of its own, so an agent advances it with
-//! `advance { to }` or `advance { by }`.
+//! [`SubtitleQueue`] resource. While the game's `Time` runs, `regia_ui`'s `tick_subtitles`
+//! (ADR-12171) already advances the queue by the game's `sim_delta` every fixed step, so an
+//! agent's `advance { to }` or `advance { by }` is a skip ahead of game time; without `Time`
+//! (tools, tests) the queue moves only when an agent advances it.
 
 use std::collections::BTreeSet;
 

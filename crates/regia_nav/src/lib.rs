@@ -109,6 +109,7 @@ pub use crowd::{
     formation_offset_world,
 };
 pub use crowd::{DEFAULT_STUCK_MIN_PROGRESS_M, NavStuckAction, NavStuckEvent};
+pub use crowd::{NavAirControl, NavFlight, NavFlightHit};
 pub use crowd::{NavLinkQueueConfig, NavLinkWait};
 pub use lanes::{
     MAX_LANE_AGENTS, MAX_LANE_POINTS, MAX_NAV_LANES, NAV_LANE_WALK, NAV_LANES_FORMAT_VERSION, NavLane,

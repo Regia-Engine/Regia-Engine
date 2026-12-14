@@ -25,6 +25,8 @@
 //!   driver in memory, with the self-check and resync answered from snapshots (ADR-8307).
 //! - [`lockstep_save`]: a lockstep match saved at one tick and opened on a new host over the same
 //!   transport (spec 123 § 15 row 3).
+//! - [`pair`]: the real-process pair soak (ADR-11221): crash and divergence counters for a
+//!   `lockstep_bot` host and its seat processes on two operating systems, and the judge.
 //!
 //! `cargo xtask net-soak` runs a plan through the `net_soak` test of `regia_test_utils`
 //! (`crates/regia_test_utils/tests/net_soak.rs`), which calls [`run_plan`] with that crate's counting
@@ -36,6 +38,7 @@ pub mod game;
 pub mod impair;
 pub mod lockstep;
 pub mod lockstep_save;
+pub mod pair;
 pub mod probe;
 pub mod profiles;
 pub mod report;
@@ -84,6 +87,10 @@ pub const LOCKSTEP_BOTS: &str = "lockstep-mix+bots";
 pub const LOCKSTEP_BOTS_GATE_SEATS: [usize; 1] = [40];
 /// Virtual length of that gate row, milliseconds: 36,000 ticks at 60 Hz.
 pub const LOCKSTEP_BOTS_GATE_MS: u64 = 600_000;
+/// The lockstep profile with the multiplayer pause (spec 124 § 15, ADR-11575): nightly only.
+pub const LOCKSTEP_PAUSE: &str = "lockstep-mix+pause";
+/// Seat counts of `lockstep-mix+pause` in the nightly plan (spec 124 § 15: 8 and 40 seats).
+pub const LOCKSTEP_PAUSE_SEATS: [usize; 2] = [8, 40];
 /// Client counts of the nightly plan.
 pub const NIGHTLY_CLIENTS: [usize; 4] = [8, 32, 64, 128];
 /// Seat counts of `lockstep-mix` in the gate plan: the 8 and 32 the other profiles run at, and the
@@ -221,7 +228,8 @@ fn lockstep_nightly_seats(name: &str) -> Vec<usize> {
 /// The nightly plan: every profile at 8, 32, 64 and 128 clients in both server modes, 300 virtual
 /// seconds each. The lockstep profiles are not run at 64 or 128 seats: they get the seat counts up
 /// to [`LOCKSTEP_MAX_SEATS`] (8, 32, 40, and 16 and 24 on the action mix). The wander-fire mix
-/// at 40 seats runs for [`LOCKSTEP_BOTS_GATE_MS`]; its shorter nightly rows stay at 300 s.
+/// at 40 seats runs for [`LOCKSTEP_BOTS_GATE_MS`]; its shorter nightly rows stay at 300 s. The
+/// multiplayer pause ([`LOCKSTEP_PAUSE`]) runs at [`LOCKSTEP_PAUSE_SEATS`].
 pub fn nightly_plan(seed: u64) -> Vec<Scenario> {
     let modes = [ServerMode::Dedicated, ServerMode::Listen];
     let mut plan = Vec::new();
@@ -249,6 +257,20 @@ pub fn nightly_plan(seed: u64) -> Vec<Scenario> {
             s.profile.fit_to(s.duration_ms);
         }
     }
+    // The multiplayer pause over lockstep (spec 124 § 15): nightly only, so the gate plan and its
+    // verdict table do not change.
+    let mut pause = custom_plan(
+        &[LOCKSTEP_PAUSE.to_string()],
+        &LOCKSTEP_PAUSE_SEATS,
+        &modes,
+        seed,
+        NIGHTLY_SECONDS * 1000,
+    )
+    .unwrap_or_default();
+    for s in &mut pause {
+        stretch(s);
+    }
+    plan.extend(pause);
     plan
 }
 
@@ -256,7 +278,7 @@ pub fn nightly_plan(seed: u64) -> Vec<Scenario> {
 /// ([`Profile::is_lockstep`]; ADR-8209): the scenario's clients are the seats, a dedicated server
 /// is an observer host that steps its own simulation and votes, a listen server plays seat 0
 /// itself, the settings are the defaults, and the input mix is the profile's (`+action`: the
-/// action mix, `+bots`: the wander-fire mix).
+/// action mix, `+bots`: the wander-fire mix; `+pause` adds the multiplayer pause).
 pub fn lockstep_scenario(s: &Scenario) -> Option<LockstepScenario> {
     let mix = match s.profile.lockstep_mix()? {
         "action" => InputMix::ACTION,
@@ -269,6 +291,7 @@ pub fn lockstep_scenario(s: &Scenario) -> Option<LockstepScenario> {
         ServerMode::Listen => SoakHost::Listen,
     };
     out.mix = mix;
+    out.pause = s.profile.lockstep_pause();
     Some(out)
 }
 
@@ -659,7 +682,8 @@ mod tests {
         // 28 replication names at 4 client counts in 2 modes; lockstep-mix at 8, 32 and 40 seats,
         // its action variant at 8, 16, 24, 32 and 40, and the bots variant at 8, 32 and 40, in 2
         // modes: what the gate runs is in the nightly, and no lockstep run has more than 40 seats.
-        assert_eq!(nightly.len(), 28 * 4 * 2 + 3 * 2 + 5 * 2 + 3 * 2);
+        // The pause variant at 8 and 40 seats in 2 modes (ADR-11575), nightly only.
+        assert_eq!(nightly.len(), 28 * 4 * 2 + 3 * 2 + 5 * 2 + 3 * 2 + 2 * 2);
         assert_eq!(seats(&nightly, "lockstep-mix"), [8, 32, 40]);
         assert_eq!(seats(&nightly, "lockstep-mix+action"), [8, 16, 24, 32, 40]);
         assert_eq!(seats(&nightly, "lockstep-mix+bots"), [8, 32, 40]);
@@ -687,6 +711,43 @@ mod tests {
             "the replication profiles still run at 128 clients"
         );
         assert!(custom_plan(&["nope".into()], &[8], &[ServerMode::Dedicated], 1, 1_000).is_err());
+    }
+
+    /// `lockstep-mix+pause` (spec 124 § 15, ADR-11575) is a nightly row at 8 and 40 seats in both
+    /// modes, a lockstep match with the pause on, and the gate plan does not carry it.
+    #[test]
+    fn the_pause_row_is_nightly_only() {
+        let nightly = nightly_plan(1);
+        let rows: Vec<&Scenario> = nightly
+            .iter()
+            .filter(|s| s.profile.name == LOCKSTEP_PAUSE)
+            .collect();
+        let mut seats: Vec<(usize, ServerMode)> = rows.iter().map(|s| (s.clients, s.mode)).collect();
+        seats.sort_by_key(|(n, m)| (*n, *m == ServerMode::Listen));
+        assert_eq!(
+            seats,
+            [
+                (8, ServerMode::Dedicated),
+                (8, ServerMode::Listen),
+                (40, ServerMode::Dedicated),
+                (40, ServerMode::Listen)
+            ]
+        );
+        for row in &rows {
+            assert_eq!(row.duration_ms, NIGHTLY_SECONDS * 1000);
+            let lock = lockstep_scenario(row).expect("a lockstep run");
+            assert!(lock.pause, "the pause row runs with the pause on");
+            // The existing lockstep bars judge it (spec 124 § 15).
+            let base = Profile::named(LOCKSTEP_MIX).expect("lockstep-mix");
+            assert_eq!(report::bars_for(&row.profile), report::bars_for(&base));
+        }
+        assert!(gate_plan(1).iter().all(|s| s.profile.name != LOCKSTEP_PAUSE));
+        let plain = nightly
+            .iter()
+            .find(|s| s.profile.name == LOCKSTEP_MIX)
+            .and_then(lockstep_scenario)
+            .expect("lockstep-mix");
+        assert!(!plain.pause);
     }
 
     /// The lockstep names and seat counts hang together: the variant is the profile plus the

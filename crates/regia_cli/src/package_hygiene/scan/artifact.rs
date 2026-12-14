@@ -14,12 +14,14 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use flate2::Crc;
-use flate2::read::{DeflateDecoder, MultiGzDecoder};
+use flate2::bufread::GzDecoder;
+use flate2::read::DeflateDecoder;
 use regia_asset::pak::{FPAK_MAGIC, PakReader};
+use regia_asset::pak_seal::SEAL_MAGIC;
 
 use super::{Location, Plan, Scan, View};
 use crate::package_hygiene::receipt::{ArtifactOptions, ContainerCoverage, UninspectedEntry};
@@ -94,6 +96,7 @@ enum Kind {
     None,
     Zip,
     Fpak,
+    SealedFpak,
     Gzip,
     Tar,
     Unsupported(&'static str),
@@ -105,6 +108,8 @@ fn sniff(head: &[u8]) -> Kind {
         Kind::Zip
     } else if starts(&FPAK_MAGIC) {
         Kind::Fpak
+    } else if starts(&SEAL_MAGIC) {
+        Kind::SealedFpak
     } else if starts(&[0x1f, 0x8b]) {
         Kind::Gzip
     } else if head.get(257..262) == Some(b"ustar") {
@@ -250,10 +255,11 @@ struct Spool<R> {
     kind: Option<Kind>,
     file: Option<File>,
     failed: bool,
+    spool_sealed_fpak: bool,
 }
 
 impl<R: Read> Spool<R> {
-    fn new(inner: R, path: PathBuf) -> Self {
+    fn new(inner: R, path: PathBuf, spool_sealed_fpak: bool) -> Self {
         Self {
             inner,
             path,
@@ -261,13 +267,16 @@ impl<R: Read> Spool<R> {
             kind: None,
             file: None,
             failed: false,
+            spool_sealed_fpak,
         }
     }
 
     fn decide(&mut self) {
         let kind = sniff(&self.head);
         self.kind = Some(kind);
-        if matches!(kind, Kind::Zip | Kind::Fpak | Kind::Gzip | Kind::Tar) {
+        let should_spool = matches!(kind, Kind::Zip | Kind::Fpak | Kind::Gzip | Kind::Tar)
+            || (kind == Kind::SealedFpak && self.spool_sealed_fpak);
+        if should_spool {
             match std::fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
@@ -298,6 +307,105 @@ impl<R: Read> Read for Spool<R> {
             self.decide();
         }
         Ok(n)
+    }
+}
+
+/// Counts the compressed bytes read from the underlying source.
+struct Consumed<R> {
+    inner: R,
+    total: u64,
+}
+
+impl<R: Read> Read for Consumed<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.total += n as u64;
+        Ok(n)
+    }
+}
+
+/// One optional RFC 1952 header field of a gzip member, at its offset in the gzip stream.
+struct GzField {
+    offset: u64,
+    bytes: Vec<u8>,
+}
+
+/// Decodes every gzip member in turn (what `MultiGzDecoder` does) and keeps each member's
+/// FEXTRA, FNAME and FCOMMENT fields with their stream offsets, so they can be scanned as
+/// container content (KI-TL-020, ADR-11421). Offsets follow RFC 1952 § 2.3: the fixed 10-byte
+/// header, then `XLEN` and the extra field, then the zero-terminated name and comment.
+struct GzMembers<R: Read> {
+    current: Option<GzDecoder<BufReader<Consumed<R>>>>,
+    member_start: u64,
+    recorded: bool,
+    fields: Vec<GzField>,
+}
+
+impl<R: Read> GzMembers<R> {
+    fn new(inner: R) -> Self {
+        Self {
+            current: Some(GzDecoder::new(BufReader::new(Consumed { inner, total: 0 }))),
+            member_start: 0,
+            recorded: false,
+            fields: Vec::new(),
+        }
+    }
+
+    fn record(&mut self) {
+        let Some(header) = self.current.as_ref().and_then(GzDecoder::header) else {
+            return;
+        };
+        self.recorded = true;
+        let mut at = self.member_start + 10;
+        if let Some(extra) = header.extra() {
+            at += 2;
+            self.fields.push(GzField {
+                offset: at,
+                bytes: extra.to_vec(),
+            });
+            at += extra.len() as u64;
+        }
+        if let Some(name) = header.filename() {
+            self.fields.push(GzField {
+                offset: at,
+                bytes: name.to_vec(),
+            });
+            at += name.len() as u64 + 1;
+        }
+        if let Some(comment) = header.comment() {
+            self.fields.push(GzField {
+                offset: at,
+                bytes: comment.to_vec(),
+            });
+        }
+    }
+}
+
+impl<R: Read> Read for GzMembers<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        loop {
+            let Some(decoder) = self.current.as_mut() else {
+                return Ok(0);
+            };
+            let n = decoder.read(buf)?;
+            if !self.recorded {
+                self.record();
+            }
+            if n > 0 || buf.is_empty() {
+                return Ok(n);
+            }
+            // The member ended: another member may follow in the same stream.
+            let Some(decoder) = self.current.take() else {
+                return Ok(0);
+            };
+            let mut inner = decoder.into_inner();
+            if inner.fill_buf()?.is_empty() {
+                return Ok(0);
+            }
+            self.member_start = inner.get_ref().total - inner.buffer().len() as u64;
+            self.current = Some(GzDecoder::new(inner));
+            self.recorded = false;
+        }
     }
 }
 
@@ -429,7 +537,7 @@ pub(in crate::package_hygiene) fn run(
     options: &ArtifactOptions,
 ) -> Result<Outcome, AuditError> {
     let mut no_review = |_: &str, _: &str| {};
-    let mut scan = Scan::new(policy, &mut no_review)?;
+    let mut scan = Scan::new(policy, options.content_key.as_ref(), &mut no_review)?;
     scan.artifact = Some(State::new(policy, options, path));
     let meta =
         std::fs::symlink_metadata(path).map_err(|_| AuditError::new("package_hygiene_io", "artifact"))?;
@@ -485,7 +593,7 @@ pub(in crate::package_hygiene) fn run(
                 scan.leave(&name, "tar", entries)?;
                 "tar"
             }
-            Kind::Fpak => {
+            Kind::Fpak | Kind::SealedFpak => {
                 scan.file(path, &name, size)?;
                 "fpak"
             }
@@ -723,6 +831,7 @@ impl Scan<'_> {
                 bos: true,
                 eos: true,
                 names: false,
+                forms: false,
             },
             &slots,
         )
@@ -745,16 +854,26 @@ impl Scan<'_> {
             return self.charged(len, key, |scan| scan.scan_at(key, &bytes, start));
         }
         match self.plan(len) {
-            Plan::Stream { window, overlap } => {
+            Plan::Stream {
+                window,
+                overlap,
+                forms,
+            } => {
                 self.bytes(key, len)?;
-                self.stream_reader(source.section(start, len), key, len, window, overlap, start)
-                    .map_err(|err| {
-                        if err.code == "package_hygiene_io" {
-                            remap(err, "package_hygiene_archive", "archive")
-                        } else {
-                            err
-                        }
-                    })
+                self.stream_reader(
+                    source.section(start, len),
+                    key,
+                    len,
+                    (window, overlap, forms),
+                    start,
+                )
+                .map_err(|err| {
+                    if err.code == "package_hygiene_io" {
+                        remap(err, "package_hygiene_archive", "archive")
+                    } else {
+                        err
+                    }
+                })
             }
             Plan::Refuse(reason) => Err(self.fail("package_hygiene_limit", key, reason)),
             Plan::Whole => Err(self.fail("package_hygiene_limit", key, "memory_budget")),
@@ -799,11 +918,15 @@ impl Scan<'_> {
             return self.charged(size, key, |scan| scan.nested_bytes(key, data));
         }
         match self.plan(size) {
-            Plan::Stream { window, overlap } => {
+            Plan::Stream {
+                window,
+                overlap,
+                forms,
+            } => {
                 let spool_path = self.spool_path();
                 let guard = SpoolGuard(spool_path.clone());
-                let mut spool = Spool::new(&mut counted, spool_path);
-                let result = self.stream_reader(&mut spool, key, size, window, overlap, 0);
+                let mut spool = Spool::new(&mut counted, spool_path, self.content_key.is_some());
+                let result = self.stream_reader(&mut spool, key, size, (window, overlap, forms), 0);
                 let (kind, spooled, failed) = (spool.kind, spool.file.take(), spool.failed);
                 drop(spool);
                 if let Err(err) = result {
@@ -822,6 +945,10 @@ impl Scan<'_> {
                     Kind::None => Ok(()),
                     Kind::Unsupported(kind) => {
                         self.uninspected(key, kind, "unsupported_container");
+                        Ok(())
+                    }
+                    Kind::SealedFpak if self.content_key.is_none() => {
+                        self.uninspected(key, "fpak", "encrypted");
                         Ok(())
                     }
                     kind => {
@@ -859,7 +986,7 @@ impl Scan<'_> {
         }
         self.enter(key)?;
         let (name, entries) = match kind {
-            Kind::Fpak => {
+            Kind::Fpak | Kind::SealedFpak => {
                 drop(file);
                 let before = self.report.pak_entries_scanned;
                 self.pak(path, key)?;
@@ -905,6 +1032,27 @@ impl Scan<'_> {
                 let entries = self.report.pak_entries_scanned - before;
                 self.leave(key, "fpak", entries)
             }
+            Kind::SealedFpak => {
+                let Some(content_key) = self.content_key else {
+                    self.uninspected(key, "fpak", "encrypted");
+                    return Ok(());
+                };
+                self.enter(key)?;
+                let plain = regia_asset::pak_seal::unseal(&data, content_key)
+                    .map_err(|err| self.fail_pak(key, err.into()))?;
+                drop(data);
+                if regia_asset::pak_seal::is_sealed(&plain) {
+                    return Err(self.fail("package_hygiene_pak", key, "pak"));
+                }
+                let len = plain.len() as u64;
+                let mut pak =
+                    PakReader::from_bytes(plain, key, len).map_err(|err| self.fail_pak(key, err))?;
+                pak.set_max_entry_bytes(self.policy.max_file_bytes);
+                let before = self.report.pak_entries_scanned;
+                self.scan_pak(key, &pak)?;
+                let entries = self.report.pak_entries_scanned - before;
+                self.leave(key, "fpak", entries)
+            }
         }
     }
 
@@ -922,7 +1070,7 @@ impl Scan<'_> {
                 self.uninspected(rel, kind, "unsupported_container");
                 Ok(())
             }
-            Kind::Fpak => self.staged_pak(path, rel),
+            Kind::Fpak | Kind::SealedFpak => self.staged_pak(path, rel),
             Kind::Zip => {
                 self.enter(rel)?;
                 let entries = self.zip(rel, Source::File(&file, size), false)?;
@@ -941,8 +1089,13 @@ impl Scan<'_> {
         }
     }
 
-    /// A `.fpak` file of a directory artifact, through the existing mapped pak scan.
+    /// A `.fpak` file of a directory artifact, through the existing mapped pak scan (or
+    /// unsealed with `content_key`; recorded as uninspected when sealed and no key is supplied).
     pub(super) fn staged_pak(&mut self, path: &Path, rel: &str) -> Result<(), AuditError> {
+        if self.content_key.is_none() && regia_asset::pak_seal::is_sealed_file(path) {
+            self.uninspected(rel, "fpak", "encrypted");
+            return Ok(());
+        }
         self.enter(rel)?;
         let before = self.report.pak_entries_scanned;
         self.pak(path, rel)?;
@@ -1124,20 +1277,26 @@ impl Scan<'_> {
     }
 
     /// Inspect a gzip stream (all members). A tar inside is read as one `tar.gz` container;
-    /// any other payload is one decoded entry named `[gunzip]`, held in memory.
+    /// any other payload is one decoded entry named `[gunzip]`, held in memory. With `residual`,
+    /// every member's FEXTRA, FNAME and FCOMMENT header field is scanned as content of the
+    /// container at its offset (a nested gzip's raw bytes, headers included, are already scanned
+    /// as its parent's payload).
     fn gzip(
         &mut self,
         key: &str,
         reader: impl Read,
         residual: bool,
     ) -> Result<(&'static str, u64), AuditError> {
-        let mut decoder = MultiGzDecoder::new(reader);
+        let mut decoder = GzMembers::new(reader);
         let mut head = vec![0u8; HEAD];
         let got = read_full(&mut decoder, &mut head).map_err(|_| self.archive_error(key))?;
         head.truncate(got);
         if sniff(&head) == Kind::Tar {
-            let mut chained = (&head[..]).chain(decoder);
+            let mut chained = (&head[..]).chain(&mut decoder);
             let entries = self.tar(key, &mut chained, residual)?;
+            if residual {
+                self.gzip_fields(key, &decoder.fields)?;
+            }
             return Ok(("tar.gz", entries));
         }
         let child = self.child(key, "[gunzip]")?;
@@ -1162,7 +1321,19 @@ impl Scan<'_> {
             Ok(())
         })?;
         self.charged(size, &child, |scan| scan.nested_bytes(&child, data))?;
+        if residual {
+            // Every member was read (the payload limit check reads one byte past the data).
+            self.gzip_fields(key, &decoder.fields)?;
+        }
         Ok(("gzip", 1))
+    }
+
+    /// Scan gzip header fields as container content at their stream offsets.
+    fn gzip_fields(&mut self, key: &str, fields: &[GzField]) -> Result<(), AuditError> {
+        for field in fields {
+            self.scan_at(key, &field.bytes, field.offset)?;
+        }
+        Ok(())
     }
 
     /// Inspect a tar stream sequentially. With `residual`, header blocks, long names and pax
@@ -1454,6 +1625,7 @@ mod tests {
     fn sniff_recognizes_supported_and_unsupported_containers() {
         assert_eq!(sniff(b"PK\x03\x04rest"), Kind::Zip);
         assert_eq!(sniff(&FPAK_MAGIC), Kind::Fpak);
+        assert_eq!(sniff(&SEAL_MAGIC), Kind::SealedFpak);
         assert_eq!(sniff(&[0x1f, 0x8b, 8]), Kind::Gzip);
         assert_eq!(sniff(&[0x28, 0xb5, 0x2f, 0xfd]), Kind::Unsupported("zstd"));
         assert_eq!(sniff(b"BZh9 is plain text"), Kind::None);

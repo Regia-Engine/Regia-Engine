@@ -746,3 +746,61 @@ fn a_cliff_under_a_closed_cover_takes_no_sunlit_grounds_bounce() {
         "the cliff lost the sky light too ({face:.1} against {ground:.1})"
     );
 }
+
+/// Authored paint selects weather responses outside the painted layer's procedural band.
+#[test]
+fn parity_15_p236_authored_material_selects_its_snow_response_on_both_paths() {
+    let _gpu = SERIAL_GPU
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut stack = grey_stack();
+    stack.layers[0].albedo = [0.3; 3];
+    stack.layers.push(LayerDesc {
+        name: "bare painted rock".into(),
+        slope_min: 1.0,
+        slope_max: 1.5,
+        weather: Some(LayerWeather {
+            snow: 0.0,
+            ..Default::default()
+        }),
+        ..stack.layers[0].clone()
+    });
+    for photoreal in [false, true] {
+        let lift = |painted: bool| {
+            let mut draw = if photoreal {
+                ground_with(|_, _| 0.0, &stack)
+            } else {
+                let map = TerrainMap::from_heights(
+                    EDGE as u32,
+                    EDGE as u32,
+                    vec![0.0; EDGE * EDGE],
+                    WORLD_M,
+                    80.0,
+                    -40.0,
+                )
+                .expect("map");
+                TerrainSharedDraw::new(device(), map, &stack, CdlodConfig::default(), 3).expect("terrain")
+            };
+            if painted {
+                let mut paint = regia_terrain::LayerWeightMap::new(1, 1, 2).expect("paint");
+                paint.set(1, 0, 0, 255);
+                draw.set_painted_weights(Some(&paint)).expect("authored material");
+            }
+            let mut renderer = renderer(draw);
+            let dry = settled(&mut renderer);
+            renderer.set_surface_weather(snow(1.0));
+            let covered = settled(&mut renderer);
+            mean(&covered, (30, 130), (45, 85)) - mean(&dry, (30, 130), (45, 85))
+        };
+        let unpainted = lift(false);
+        let painted = lift(true);
+        assert!(
+            unpainted > 10.0,
+            "the procedural base takes snow: {unpainted}, photoreal={photoreal}"
+        );
+        assert!(
+            painted.abs() < 1.0,
+            "authored snow-off layer stays bare outside its band: {painted}, photoreal={photoreal}"
+        );
+    }
+}

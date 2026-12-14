@@ -1,0 +1,15 @@
+(
+    format_version: 1,
+    asset: "textures/terrain_snow_orm.png",
+    origin: Generated(
+        generator: "regia_templates:texgen/terrain_snow",
+        seed: 32262,
+        params_hash: "b3:a92617999a5030846c2b21c6e4cd0397ce32d0c0278664813d8d5f82880578eb",
+    ),
+    license: "CC0-1.0",
+    attribution_required: false,
+    attribution_text: None,
+    copyright_holder: Some("Sphenisca Regia LLC"),
+    created: "2026-12-02",
+    content_hash: "b3:7e54e26285a6243e49dac5440400a2515a31f82294ab7861448f876a29b96081",
+)

@@ -356,7 +356,7 @@ impl ViewController {
                 self.target.tilt_deg[1] += (dy_px * k).clamp(-360.0, 360.0);
             }
             ViewInput::Pan { dx_px, dy_px } => {
-                if !(dx_px.is_finite() && dy_px.is_finite()) {
+                if !(dx_px.is_finite() && dy_px.is_finite()) || self.target.zoom <= ZOOM_MIN {
                     return;
                 }
                 let k = self.mm_per_px(self.target.zoom);
@@ -379,7 +379,19 @@ impl ViewController {
                 }
             }
             ViewInput::Release { vx_px_s, vy_px_s } => {
-                if vx_px_s.is_finite() && vy_px_s.is_finite() {
+                if self.range.spin == SpinMode::Rock {
+                    // Spec 42 § 6.2: `rock` springs back to 0 horizontally when the drag ends.
+                    self.target.tilt_deg[0] = 0.0;
+                    self.fling.x = 0.0;
+                    if vy_px_s.is_finite() {
+                        let vy = vy_px_s * self.deg_per_px();
+                        self.fling.y = if vy.abs() < 20.0 {
+                            0.0
+                        } else {
+                            vy.clamp(-720.0, 720.0)
+                        };
+                    }
+                } else if vx_px_s.is_finite() && vy_px_s.is_finite() {
                     let k = self.deg_per_px();
                     let v = Vec2::new(vx_px_s, vy_px_s) * k;
                     // Slow releases do not fling; very fast ones are capped.
@@ -395,6 +407,17 @@ impl ViewController {
         }
         self.reclamp();
         self.dirty = true;
+    }
+
+    /// Notify the controller that an interactive drag ended (all pointers lifted or cancelled).
+    /// Under `SpinMode::Rock`, horizontal tilt springs smoothly back to 0 (spec 42 § 6.2).
+    pub fn end_drag(&mut self) {
+        if self.range.spin == SpinMode::Rock && (self.target.tilt_deg[0] != 0.0 || self.fling.x != 0.0) {
+            self.target.tilt_deg[0] = 0.0;
+            self.fling.x = 0.0;
+            self.reclamp();
+            self.dirty = true;
+        }
     }
 
     /// Animate back to the default view.
@@ -458,9 +481,6 @@ impl ViewController {
             SpinMode::AboutFrontAxis | SpinMode::Free => wrap_deg(finite_or(s.spin_deg, 0.0)),
             _ => 0.0,
         };
-        for (pan, [lo, hi]) in s.pan_mm.iter_mut().zip(r.pan_bounds_mm) {
-            *pan = finite_or(*pan, 0.0).clamp(lo, hi);
-        }
         let zmax = self.zoom_max();
         let z = finite_or(s.zoom, 1.0);
         s.zoom = if z > 0.0 {
@@ -468,6 +488,14 @@ impl ViewController {
         } else {
             ZOOM_MIN
         };
+        // Spec 42 § 6.2: pan only when zoomed in past 1.0; clamped to the bounds.
+        if s.zoom <= ZOOM_MIN {
+            s.pan_mm = [0.0, 0.0];
+        } else {
+            for (pan, [lo, hi]) in s.pan_mm.iter_mut().zip(r.pan_bounds_mm) {
+                *pan = finite_or(*pan, 0.0).clamp(lo, hi);
+            }
+        }
     }
 
     fn reclamp(&mut self) {
@@ -657,11 +685,19 @@ impl ViewController {
             let v = tilt.inverse() * pose.up;
             (-v.dot(right)).atan2(v.dot(up)).to_degrees()
         };
+        let distance = (pose.eye_mm - pose.look_at_mm).length();
+        let visible_short = 2.0 * distance * (pose.fov_short_deg.to_radians() * 0.5).tan();
+        let inferred_zoom = self.visible_short_mm() / visible_short.max(1e-6);
+        let zoom_for_pan = if inferred_zoom > ZOOM_MIN + 1e-4 {
+            inferred_zoom.min(self.zoom_max())
+        } else {
+            ZOOM_MIN
+        };
         let state = ViewState {
             tilt_deg: [tx.to_degrees(), ty.to_degrees()],
             spin_deg,
             pan_mm: [offset.dot(right), offset.dot(up)],
-            zoom: ZOOM_MIN,
+            zoom: zoom_for_pan,
         };
         let mut held = state;
         self.clamp_state(&mut held);
@@ -686,8 +722,6 @@ impl ViewController {
                 state.pan_mm, held.pan_mm
             ));
         }
-        let distance = (pose.eye_mm - pose.look_at_mm).length();
-        let visible_short = 2.0 * distance * (pose.fov_short_deg.to_radians() * 0.5).tan();
         let density = self.viewport.min_element() / visible_short.max(1e-6);
         let limit = self.range.max_px_per_mm.max(self.px_per_mm(ZOOM_MIN));
         if density > limit * (1.0 + 1e-4) {
@@ -1216,5 +1250,86 @@ mod tests {
         let frames = settle(&mut c);
         assert!(frames < 200, "still animating after {frames}");
         assert_eq!(c.shown().tilt_deg, c.target().tilt_deg);
+    }
+
+    /// Spec 42 § 6.2: pan is only allowed when zoomed in past 1.0, and zooming back to 1.0 resets pan to [0, 0].
+    #[test]
+    fn pan_only_allowed_past_zoom_one_and_resets_at_zoom_one() {
+        let mut c = ctl();
+        // At default zoom 1.0, pan inputs and set_view pan are clamped to [0, 0].
+        c.input(ViewInput::Pan {
+            dx_px: -100.0,
+            dy_px: 80.0,
+        });
+        assert_eq!(c.target().pan_mm, [0.0, 0.0]);
+        let clamped = c.set_view(
+            ViewState {
+                pan_mm: [2.0, -1.5],
+                zoom: 1.0,
+                ..ViewState::default()
+            },
+            true,
+        );
+        assert_eq!(clamped.pan_mm, [0.0, 0.0]);
+        assert_eq!(c.shown().pan_mm, [0.0, 0.0]);
+
+        // Zoom past 1.0 -> pan works up to pan_bounds_mm.
+        c.input(ViewInput::Scroll { lines: 5.0 });
+        assert!(c.target().zoom > 1.0);
+        c.input(ViewInput::Pan {
+            dx_px: -60.0,
+            dy_px: 40.0,
+        });
+        assert!(c.target().pan_mm[0] > 0.1 && c.target().pan_mm[1] > 0.1);
+        settle(&mut c);
+        let panned = c.shown();
+        assert!(panned.pan_mm[0] > 0.1 && panned.pan_mm[1] > 0.1);
+        assert_eq!(c.pose_outside(&c.pose()), None);
+
+        // A panned pose at zoom 1.0 is outside the range.
+        let zoom1_panned = ViewPose {
+            look_at_mm: c.basis().2 * 1.0,
+            eye_mm: c.basis().2 * 1.0 + c.basis().0 * c.camera().distance_mm,
+            ..c.pose_of(&ViewState::default())
+        };
+        let reason = c
+            .pose_outside(&zoom1_panned)
+            .expect("pan at zoom 1.0 is outside the limits");
+        assert!(reason.contains("pan"), "{reason}");
+
+        // Zooming back out to 1.0 resets pan to [0, 0].
+        c.input(ViewInput::Pinch { scale: 0.01 });
+        assert_eq!(c.target().zoom, ZOOM_MIN);
+        assert_eq!(c.target().pan_mm, [0.0, 0.0]);
+        settle(&mut c);
+        assert_eq!(c.shown().pan_mm, [0.0, 0.0]);
+    }
+
+    /// Spec 42 § 6.2: `spin: rock` allows horizontal tilt within `±rock_max_deg` and springs back to 0 when the drag ends.
+    #[test]
+    fn rock_springs_back_to_zero_when_drag_ends() {
+        let range = ViewRange {
+            spin: SpinMode::Rock,
+            rock_max_deg: Some(45.0),
+            ..ViewRange::default()
+        };
+        let mut c = ViewController::new(range, CameraDefaults::default());
+        c.input(ViewInput::Orbit {
+            dx_px: 300.0,
+            dy_px: 0.0,
+        });
+        settle(&mut c);
+        assert!(
+            c.shown().tilt_deg[0] > 30.0 && c.shown().tilt_deg[0] <= 45.0 + 1e-3,
+            "rocked to {:?}",
+            c.shown().tilt_deg
+        );
+        // Drag ends -> target springs back to 0 and shown smoothly returns to 0.
+        c.end_drag();
+        assert_eq!(c.target().tilt_deg[0], 0.0);
+        assert!(c.is_animating());
+        let frames = settle(&mut c);
+        assert!(frames > 1 && frames < 300, "settled in {frames} frames");
+        assert!(c.shown().tilt_deg[0].abs() < 1e-4);
     }
 }

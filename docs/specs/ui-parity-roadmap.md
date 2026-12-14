@@ -370,3 +370,18 @@ ADR-10674 places each open row exactly once:
 - An owner list of 10 NICE rows recorded as not part of v1 under O-PARITY.
 
 The matrix itself still stays outside the repository.
+
+## 2026-12-07 runtime remainder
+
+The 2026-11-23 counts above are unchanged. The parity matrix stays outside the repository, and the open P-rows stay with
+the batches named in ADR-10674 (`v09-ui-parity-01..17`). This note only re-checks the runtime remainder list in
+`docs/specs/ui-default-design.md`:
+
+Built: `Checkbox` (a click toggles `checked` and `Selected` follows); `FocusMode` (`All`, `Click`, `None`; a node without
+the component keeps the previous navigation and text-field click behavior); `<icon=name>` lookup via `resolve_markup_icons`
+when the atlas has the name; `check_theme_schema` plus `docs/formats/theme.schema.json` (the loader stays permissive).
+
+Still not built: a JetBrains Mono TTF, the default icon glyph set, theme types for Radio, SpinBox, Foldable, Split, Tabs,
+Toast, Progress and Scroll, toast role bars and hover pause, the compact tree indent, the split's 5 % keyboard step,
+default edge rules for lists, menus and tab strips, gamepad-cursor snapping (`soft_cursor.rs` is a free cursor), elevation
+drawn as `Shadow`, and `Regia.toml` `[ui] theme` (no project-format bump).

@@ -25,6 +25,8 @@ pub struct ExtensionsPanelState {
     pub message: String,
     /// The frame whose sample Open click was already applied.
     sample_frame: u64,
+    /// The frame whose New extension Create click was already applied.
+    create_frame: u64,
 }
 
 /// What a click asks for; applied after drawing (the handlers need the world).
@@ -100,6 +102,24 @@ pub fn extensions_panel(ui: &mut egui::Ui, world: &mut World) {
         .get_resource::<ExtensionsPanelState>()
         .map(|state| state.message.clone())
         .unwrap_or_default();
+    // The New extension form (ADR-13147). Opening and Cancel set a state, so a second UI pass in
+    // the same frame changes nothing.
+    let form_open = world
+        .get_resource_or_insert_with(super::new_dialog::NewExtensionForm::default)
+        .open;
+    if !form_open
+        && ui
+            .button(tr!("ed-extension-new-extension-button", "New extension…"))
+            .on_hover_text(tr!(
+                "ed-extension-new-extension-tip",
+                "Create an extension in this project, as regia plugin new does"
+            ))
+            .clicked()
+    {
+        world.resource_mut::<super::new_dialog::NewExtensionForm>().open = true;
+    }
+    let create = super::new_dialog::new_extension_form(ui, world);
+    ui.separator();
     ui.columns(2, |columns| {
         draw_list(&mut columns[0], &list, selected.as_deref(), &mut actions);
         let ui = &mut columns[1];
@@ -140,6 +160,13 @@ pub fn extensions_panel(ui: &mut egui::Ui, world: &mut World) {
             world.resource_mut::<ExtensionsPanelState>().sample_frame = frame;
         }
         apply(world, action);
+    }
+    if let Some(request) = create
+        && world.resource::<ExtensionsPanelState>().create_frame != frame
+    {
+        world.resource_mut::<ExtensionsPanelState>().create_frame = frame;
+        let message = super::new_dialog::apply_create(world, &request);
+        world.resource_mut::<ExtensionsPanelState>().message = message;
     }
 }
 

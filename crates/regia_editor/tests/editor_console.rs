@@ -204,3 +204,62 @@ fn drawer_and_status_bar_over_the_dispatcher() {
     assert!(token.is_cancelled());
     let _ = std::fs::remove_dir_all(project);
 }
+
+#[test]
+fn console_variable_panel_methods_share_the_console_registry_over_the_dispatcher() {
+    let project = regia_test_utils::unique_temp_dir("editor_console_vars");
+    let mut client = Client::new(&project);
+    let mut vars = regia_editor::console::ConsoleVars::default();
+    vars.register("game.speed", "1", "time scale");
+    vars.register("ai.debug", "0", "draw paths");
+    client.app.world_mut().insert_resource(vars);
+    let edited = client.call(
+        "editor.console_var_edit",
+        json!({ "name": "ai.debug", "value": "1", "index": 0 }),
+    );
+    assert_eq!(edited["source"], "agent");
+    assert_eq!(edited["previous"], "0");
+    let read = client.call("editor.console_run", json!({ "line": "ai.debug" }));
+    assert_eq!(read["reply"]["value"], "1");
+    assert_eq!(read["reply"]["source"], "agent");
+    client.call(
+        "editor.console_var_edit",
+        json!({ "name": "ai.debug", "park": true }),
+    );
+    let read = client.call("editor.console_run", json!({ "line": "ai.debug" }));
+    assert_eq!(read["reply"]["value"], "0");
+    assert_eq!(read["reply"]["parked"], true);
+    let listed = client.call("editor.console_vars", json!({}));
+    assert_eq!(listed["vars"][0]["name"], "ai.debug");
+    assert_eq!(listed["vars"][0]["parked_value"], "1");
+    client.call("editor.console_run", json!({ "line": "ai.debug 2" }));
+    let listed = client.call("editor.console_vars", json!({}));
+    assert_eq!(listed["vars"][0]["value"], "2");
+    assert_eq!(listed["vars"][0]["source"], "console");
+    assert_eq!(listed["vars"][0]["parked"], false);
+    assert_eq!(client.app.world().resource::<UndoStack>().undo_depth(), 0);
+    let _ = std::fs::remove_dir_all(project);
+}
+
+#[test]
+fn play_menu_discovery_repeats_the_button_mode_over_the_dispatcher() {
+    use regia_editor::pie::{PieRequest, PieRequests, PlayKind, PlayOptions};
+    let project = regia_test_utils::unique_temp_dir("editor_play_button_route");
+    let mut client = Client::new(&project);
+    client.call("editor.play_mode", json!({ "default": "simulate" }));
+    let menu = regia_editor::menus::menu_tree()
+        .into_iter()
+        .find(|item| item.action.id == "play.play")
+        .expect("Play menu item");
+    let reply = client.call(menu.method, menu.params);
+    assert_eq!(reply["queued"], true);
+    assert_eq!(
+        client.app.world().resource::<PieRequests>().queue,
+        [PieRequest::PlayWith(PlayOptions {
+            kind: PlayKind::Simulate,
+            ..PlayOptions::default()
+        })]
+    );
+    assert_eq!(client.app.world().resource::<UndoStack>().undo_depth(), 0);
+    let _ = std::fs::remove_dir_all(project);
+}

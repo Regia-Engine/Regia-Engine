@@ -91,6 +91,8 @@ fn entity_json(world: &World, entity: Entity) -> Value {
     let shading = world.get::<MaterialShading>(entity);
     let mut out = shading_json(shading);
     let material = world.get::<MeshRenderer>(entity).map(|r| r.material.clone());
+    // `UnlitFog` fogs an unlit surface like a lit one (ADR-14510).
+    let unlit_fog = world.get::<regia_render::UnlitFog>(entity).is_some();
     if let (Value::Object(map), Some(material)) = (&mut out, material) {
         map.insert("entity".into(), json!(entity.to_bits()));
         map.insert(
@@ -99,7 +101,7 @@ fn entity_json(world: &World, entity: Entity) -> Value {
         );
         map.insert(
             "fog_mode".into(),
-            json!(if !material.fog || material.unlit {
+            json!(if !material.fog || (material.unlit && !unlit_fog) {
                 "off"
             } else if material.alpha_mode == regia_render::ALPHA_ADDITIVE {
                 "extinction_only"

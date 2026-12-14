@@ -63,7 +63,7 @@ fn add_stud(viewer: &mut ViewerRenderer) -> Vec<regia_viewer::MaterialHandle> {
     let mut materials = Vec::new();
     for part in stud() {
         let mesh = viewer.upload_mesh(&part.mesh).unwrap();
-        let material = viewer.create_material(&part.material);
+        let material = viewer.create_material(&part.material).unwrap();
         viewer.add_draw(mesh, material, &part.transforms).unwrap();
         materials.push(material);
     }
@@ -424,7 +424,7 @@ fn a_white_metal_in_a_uniform_world_is_that_world_at_every_roughness() {
     let Some(mut viewer) = renderer() else { return };
     viewer.set_environment(&BakedEnv::uniform([0.5, 0.5, 0.5]));
     let mesh = viewer.upload_mesh(&ball(5.0, 64)).unwrap();
-    let material = viewer.create_material(&ViewerMaterial::default());
+    let material = viewer.create_material(&ViewerMaterial::default()).unwrap();
     viewer.add_draw(mesh, material, &[Affine3A::IDENTITY]).unwrap();
     viewer
         .set_camera(&ViewerCamera::front(36.0, 100.0, 36.0))
@@ -481,10 +481,12 @@ fn the_environment_cube_is_read_in_the_direction_the_baker_wrote() {
     .unwrap();
     viewer.set_environment(&env);
     let mesh = viewer.upload_mesh(&ball(5.0, 64)).unwrap();
-    let material = viewer.create_material(&ViewerMaterial::Metal(MetalParams {
-        base_color: [1.0; 3],
-        roughness: 0.0,
-    }));
+    let material = viewer
+        .create_material(&ViewerMaterial::Metal(MetalParams {
+            base_color: [1.0; 3],
+            roughness: 0.0,
+        }))
+        .unwrap();
     viewer.add_draw(mesh, material, &[Affine3A::IDENTITY]).unwrap();
     viewer
         .set_camera(&ViewerCamera::front(36.0, 100.0, 36.0))
@@ -525,7 +527,7 @@ fn a_mirrored_part_keeps_its_outside_facing_out() {
         return;
     };
     let mesh = viewer.upload_mesh(&ball(5.0, 64)).unwrap();
-    let material = viewer.create_material(&ViewerMaterial::default());
+    let material = viewer.create_material(&ViewerMaterial::default()).unwrap();
     let draw = viewer.add_draw(mesh, material, &[Affine3A::IDENTITY]).unwrap();
     viewer
         .set_camera(&ViewerCamera::front(36.0, 100.0, 36.0))
@@ -559,7 +561,7 @@ fn a_mirrored_part_keeps_its_outside_facing_out() {
 fn instances_of_one_draw_share_one_draw_call_and_keep_the_mirrored_ones_apart() {
     let Some(mut viewer) = renderer() else { return };
     let mesh = viewer.upload_mesh(&ball(1.0, 16)).unwrap();
-    let material = viewer.create_material(&ViewerMaterial::default());
+    let material = viewer.create_material(&ViewerMaterial::default()).unwrap();
     let transforms: Vec<Affine3A> = (0..200)
         .map(|i| {
             let x = (i % 20) as f32 - 10.0;
@@ -661,10 +663,12 @@ fn an_anodize_lookup_follows_the_view_angle() {
     // Red when looking along the normal is 0, blue at n dot v = 1: table runs from red (grazing) to blue.
     let lut = viewer.add_lut(&[[0.9, 0.05, 0.05], [0.05, 0.05, 0.9]]).unwrap();
     let mesh = viewer.upload_mesh(&ball(5.0, 64)).unwrap();
-    let material = viewer.create_material(&ViewerMaterial::Anodized(AnodizedParams {
-        roughness: 0.15,
-        film: AnodizeFilm::Lut(lut),
-    }));
+    let material = viewer
+        .create_material(&ViewerMaterial::Anodized(AnodizedParams {
+            roughness: 0.15,
+            film: AnodizeFilm::Lut(lut),
+        }))
+        .unwrap();
     viewer.add_draw(mesh, material, &[Affine3A::IDENTITY]).unwrap();
     viewer
         .set_camera(&ViewerCamera::front(36.0, 100.0, 36.0))
@@ -706,10 +710,12 @@ fn a_custom_block_reaches_its_family_hook() {
         p1: [0.0; 4],
         p2: [0.1, 0.5, 0.2, 0.0],
     };
-    let material = viewer.create_material(&ViewerMaterial::Custom {
-        family: ShaderFamily::Opal,
-        block,
-    });
+    let material = viewer
+        .create_material(&ViewerMaterial::Custom {
+            family: ShaderFamily::Opal,
+            block,
+        })
+        .unwrap();
     viewer.add_draw(mesh, material, &[Affine3A::IDENTITY]).unwrap();
     viewer
         .set_camera(&ViewerCamera::front(36.0, 100.0, 36.0))
@@ -728,7 +734,7 @@ fn the_surface_basis_turns_with_the_instance_and_the_key_lights_are_data() {
         return;
     };
     let mesh = viewer.upload_mesh(&ball(5.0, 32)).unwrap();
-    let material = viewer.create_material(&ViewerMaterial::default());
+    let material = viewer.create_material(&ViewerMaterial::default()).unwrap();
     let draw = viewer.add_draw(mesh, material, &[Affine3A::IDENTITY]).unwrap();
     viewer
         .set_camera(&ViewerCamera::front(36.0, 100.0, 36.0))
@@ -762,7 +768,7 @@ fn the_surface_basis_turns_with_the_instance_and_the_key_lights_are_data() {
         return;
     };
     let mesh = viewer.upload_mesh(&ball(5.0, 32)).unwrap();
-    let material = viewer.create_material(&ViewerMaterial::default());
+    let material = viewer.create_material(&ViewerMaterial::default()).unwrap();
     viewer.add_draw(mesh, material, &[Affine3A::IDENTITY]).unwrap();
     viewer
         .set_camera(&ViewerCamera::front(36.0, 100.0, 36.0))
@@ -862,7 +868,7 @@ fn every_family_draws_without_a_device_error() {
     let mesh = viewer
         .upload_mesh(&regia_viewer::standin::round_cut(8.0, 16))
         .unwrap();
-    let material = viewer.create_material(&ViewerMaterial::default());
+    let material = viewer.create_material(&ViewerMaterial::default()).unwrap();
     viewer.add_draw(mesh, material, &[Affine3A::IDENTITY]).unwrap();
     viewer
         .set_camera(&ViewerCamera::front(36.0, 100.0, 36.0))
@@ -983,7 +989,7 @@ fn a_part_swap_a_resize_and_a_new_environment_build_no_pipeline() {
     let Some(mut viewer) = renderer() else { return };
     let small = viewer.upload_mesh(&ball(2.0, 16)).unwrap();
     let large = viewer.upload_mesh(&ball(6.0, 32)).unwrap();
-    let material = viewer.create_material(&ViewerMaterial::default());
+    let material = viewer.create_material(&ViewerMaterial::default()).unwrap();
     let draw = viewer.add_draw(small, material, &[Affine3A::IDENTITY]).unwrap();
     viewer
         .set_camera(&ViewerCamera::front(36.0, 100.0, 36.0))
@@ -1022,7 +1028,7 @@ fn a_still_past_the_device_limit_is_refused_without_a_panic() {
 fn stale_handles_and_a_wrong_target_are_refused_without_a_panic() {
     let Some(mut viewer) = renderer() else { return };
     let mesh = viewer.upload_mesh(&ball(2.0, 16)).unwrap();
-    let material = viewer.create_material(&ViewerMaterial::default());
+    let material = viewer.create_material(&ViewerMaterial::default()).unwrap();
     let draw = viewer.add_draw(mesh, material, &[Affine3A::IDENTITY]).unwrap();
 
     assert!(matches!(viewer.remove_mesh(mesh), Err(ViewerError::InUse(_))));
@@ -1158,7 +1164,7 @@ fn writes_a_contact_sheet_for_review() {
         .upload_mesh(&regia_viewer::standin::round_cut(9.0, 16))
         .unwrap();
     let round = viewer.upload_mesh(&ball(4.5, 64)).unwrap();
-    let material = viewer.create_material(&ViewerMaterial::default());
+    let material = viewer.create_material(&ViewerMaterial::default()).unwrap();
     let draw = viewer.add_draw(cut, material, &[Affine3A::IDENTITY]).unwrap();
     viewer
         .set_camera(&ViewerCamera::front(36.0, 100.0, 36.0))
@@ -1188,4 +1194,59 @@ fn writes_a_contact_sheet_for_review() {
     let path = evidence_dir().join("viewer-materials-sheet.png");
     write_png(&path, &still);
     println!("sheet {}", path.display());
+}
+
+/// Spec 42 § 4.1: the material uniform buffer is capped at 16 KiB (`MAX_UNIFORM_BUFFER_BYTES`).
+/// Creating up to the exact boundary succeeds, one past it returns `ViewerError::MaterialBufferFull`,
+/// and freeing a slot allows creating another within the cap.
+#[test]
+fn material_uniform_buffer_enforces_16kb_cap_at_boundary() {
+    let Some(mut viewer) = renderer() else { return };
+    let max_slots = viewer.max_material_slots();
+    assert!(max_slots >= 1, "at least one slot must fit in 16 KiB");
+    let mut handles = Vec::with_capacity(max_slots as usize);
+    for i in 0..max_slots {
+        let t = i as f32 / max_slots as f32;
+        let handle = viewer
+            .create_material(&ViewerMaterial::Metal(MetalParams {
+                base_color: [t, 1.0 - t, 0.5],
+                roughness: 0.2,
+            }))
+            .unwrap_or_else(|e| panic!("slot {i} within cap {max_slots} failed: {e}"));
+        handles.push(handle);
+    }
+    assert!(
+        viewer.material_buffer_bytes() <= regia_viewer::MAX_UNIFORM_BUFFER_BYTES,
+        "buffer {} exceeded 16 KiB cap",
+        viewer.material_buffer_bytes()
+    );
+    let err = viewer
+        .create_material(&ViewerMaterial::default())
+        .expect_err("one slot past the 16 KiB cap must fail");
+    assert!(
+        matches!(
+            err,
+            ViewerError::MaterialBufferFull {
+                slots,
+                cap,
+                ..
+            } if slots == max_slots && cap == regia_viewer::MAX_UNIFORM_BUFFER_BYTES
+        ),
+        "unexpected error: {err:?}"
+    );
+    // Freeing a slot lets another material reuse it without exceeding 16 KiB.
+    let freed = handles.pop().unwrap();
+    viewer.remove_material(freed).unwrap();
+    let reused = viewer
+        .create_material(&ViewerMaterial::default())
+        .expect("reusing a freed slot fits in 16 KiB");
+    assert!(viewer.material_buffer_bytes() <= regia_viewer::MAX_UNIFORM_BUFFER_BYTES);
+    // Rendering with a draw on the boundary slot succeeds.
+    let mesh = viewer.upload_mesh(&ball(3.0, 16)).unwrap();
+    viewer.add_draw(mesh, reused, &[Affine3A::IDENTITY]).unwrap();
+    viewer
+        .set_camera(&ViewerCamera::front(36.0, 100.0, 36.0))
+        .unwrap();
+    let still = capture_still(&mut viewer, 32, 32).unwrap();
+    assert_eq!((still.width, still.height), (32, 32));
 }

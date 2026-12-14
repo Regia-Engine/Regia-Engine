@@ -285,6 +285,11 @@ pub struct Session {
     /// Ids of dormant peers (spec 120 § 10.3): no connection, but the slot and the id are held for
     /// a resume, so [`Self::add_peer`] skips them and they count toward the capacity.
     reserved: BTreeSet<PeerId>,
+    /// The ids of `reserved` held for spectators ([`Self::reserve_as`]): with spectator slots of
+    /// their own they count toward [`Self::max_spectators`], not [`Self::max_peers`].
+    reserved_spectators: BTreeSet<PeerId>,
+    /// Spectator slots of their own (wire 7 N-27, ADR-11576); `None` keeps one shared pool.
+    max_spectators: Option<usize>,
 }
 
 impl Session {
@@ -299,6 +304,49 @@ impl Session {
             bans: Vec::new(),
             next_id: 1,
             reserved: BTreeSet::new(),
+            reserved_spectators: BTreeSet::new(),
+            max_spectators: None,
+        }
+    }
+
+    /// An empty session for up to `max_peers` players and dormant holds and, apart from them, up
+    /// to `max_spectators` spectators (wire 7 N-27, ADR-11576): a spectator never takes a
+    /// player's slot nor a player a spectator's. The two together stay below `u16::MAX`, so a
+    /// free id always exists.
+    pub fn with_spectator_cap(max_peers: usize, max_spectators: usize, policy: HealthPolicy) -> Self {
+        let mut session = Self::new(max_peers, policy);
+        let room = (usize::from(u16::MAX) - 1).saturating_sub(session.max_peers);
+        session.max_spectators = Some(max_spectators.min(room));
+        session
+    }
+
+    /// The spectator cap when spectators have slots of their own ([`Self::with_spectator_cap`]);
+    /// `None` when they share [`Self::max_peers`].
+    pub fn max_spectators(&self) -> Option<usize> {
+        self.max_spectators
+    }
+
+    /// Connected spectators.
+    pub fn spectator_count(&self) -> usize {
+        self.peers
+            .values()
+            .filter(|p| p.role == PeerRole::Spectator)
+            .count()
+    }
+
+    /// True when no slot is free for a join of `role`. With spectator slots of their own
+    /// ([`Self::with_spectator_cap`]) players and holds fill [`Self::max_peers`] and spectators
+    /// fill [`Self::max_spectators`]; otherwise both share [`Self::is_full`].
+    pub fn is_full_for(&self, role: PeerRole) -> bool {
+        match (self.max_spectators, role) {
+            (None, _) => self.is_full(),
+            (Some(cap), PeerRole::Spectator) => {
+                self.spectator_count() + self.reserved_spectators.len() >= cap
+            }
+            (Some(_), PeerRole::Player) => {
+                let spectators = self.spectator_count() + self.reserved_spectators.len();
+                self.peers.len() + self.reserved.len() - spectators >= self.max_peers
+            }
         }
     }
 
@@ -312,7 +360,9 @@ impl Session {
         self.max_peers
     }
 
-    /// True when no slot is free.
+    /// True when no slot is free in the shared pool (every peer and hold against
+    /// [`Self::max_peers`]). A session with spectator slots of its own asks
+    /// [`Self::is_full_for`].
     pub fn is_full(&self) -> bool {
         self.peers.len() + self.reserved.len() >= self.max_peers
     }
@@ -320,11 +370,23 @@ impl Session {
     /// Holds `id` for a resume (a dormant peer, spec 120 § 10.3): the id is not issued again and
     /// the slot stays taken until [`Self::release`] or [`Self::add_peer_as`].
     pub fn reserve(&mut self, id: PeerId) {
+        self.reserve_as(id, PeerRole::Player);
+    }
+
+    /// [`Self::reserve`] for a peer of `role` (N-27, ADR-11576): a spectator's hold counts toward
+    /// the spectator cap when spectators have slots of their own.
+    pub fn reserve_as(&mut self, id: PeerId, role: PeerRole) {
         self.reserved.insert(id);
+        if role == PeerRole::Spectator {
+            self.reserved_spectators.insert(id);
+        } else {
+            self.reserved_spectators.remove(&id);
+        }
     }
 
     /// Frees a held id (the dormant peer's grace ended). True when it was held.
     pub fn release(&mut self, id: PeerId) -> bool {
+        self.reserved_spectators.remove(&id);
         self.reserved.remove(&id)
     }
 
@@ -347,6 +409,7 @@ impl Session {
             return false;
         }
         self.reserved.remove(&id);
+        self.reserved_spectators.remove(&id);
         // The address index too (ADR-8535): without it the server cannot find a resumed peer by
         // its address, so a handshake resend after a lost accept is admitted again as a new join.
         self.by_addr.insert(addr, id);
@@ -354,7 +417,7 @@ impl Session {
         true
     }
 
-    /// Adds a peer; `None` when the session is full. Ids are issued from 1 upward and are not
+    /// Adds a peer; `None` when the session is full for its role ([`Self::is_full_for`]). Ids are issued from 1 upward and are not
     /// reused until all of `1..=u16::MAX` has been issued; after that the counter starts again
     /// at 1 (oldest first) and still never issues an id a live peer holds (ADR-5580). The
     /// session-level ids of `SessionServer` (spec 70 § 4) are separate and never reused.
@@ -365,7 +428,7 @@ impl Session {
         role: PeerRole,
         now_ms: u64,
     ) -> Option<PeerId> {
-        if self.is_full() {
+        if self.is_full_for(role) {
             return None;
         }
         let peer_id = self.issue_id()?;

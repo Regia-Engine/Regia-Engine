@@ -1299,7 +1299,7 @@ fn primitive_triangles(primitive: &gltf::Primitive<'_>) -> u64 {
 }
 
 /// Bytes of an RGBA8 image with a full mip chain (the 4/3 geometric sum).
-fn mip_chain_bytes(width: u32, height: u32) -> u64 {
+pub(crate) fn mip_chain_bytes(width: u32, height: u32) -> u64 {
     u64::from(width) * u64::from(height) * 4 * 4 / 3
 }
 

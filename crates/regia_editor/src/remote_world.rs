@@ -260,11 +260,13 @@ pub enum JobKind {
     Link,
     /// A call an agent method waits for.
     Call,
+    /// A read of a branch for the branch actions ([`crate::remote_branch`]).
+    Branch,
 }
 
 /// A finished job.
 pub struct Finished {
-    ticket: u64,
+    pub(crate) ticket: u64,
     /// What the job was for.
     pub kind: JobKind,
     /// The job's answer.
@@ -311,7 +313,7 @@ impl RemoteTransport for Tracked<'_> {
 }
 
 /// One runtime's connection: a thread that owns the transport and runs queued jobs in order.
-struct Worker {
+pub(crate) struct Worker {
     source: String,
     jobs: SyncSender<Queued>,
     /// Behind a lock only so the resource is `Sync`; only the editor thread takes from it.
@@ -323,7 +325,11 @@ struct Worker {
 impl Worker {
     /// Starts the thread for `source`: it dials `dir` (again after a dropped connection) unless a
     /// `preset` transport is given.
-    fn start(source: &str, dir: Option<PathBuf>, preset: Option<Box<dyn RemoteTransport>>) -> Self {
+    pub(crate) fn start(
+        source: &str,
+        dir: Option<PathBuf>,
+        preset: Option<Box<dyn RemoteTransport>>,
+    ) -> Self {
         let (jobs, queue) = mpsc::sync_channel::<Queued>(QUEUE_DEPTH);
         let (answers, done) = mpsc::channel::<Finished>();
         let connected = Arc::new(AtomicBool::new(preset.is_some()));
@@ -371,8 +377,28 @@ impl Worker {
         }
     }
 
+    /// Queues `job` without waiting and answers its ticket.
+    ///
+    /// # Errors
+    ///
+    /// [`QueueError::Full`] when [`QUEUE_DEPTH`] jobs wait already, [`QueueError::Closed`] when the
+    /// thread is gone.
+    pub(crate) fn queue(&mut self, kind: JobKind, job: Job) -> Result<u64, QueueError> {
+        let ticket = self.next;
+        match self.jobs.try_send(Queued { ticket, kind, job }) {
+            Ok(()) => {
+                self.next += 1;
+                Ok(ticket)
+            }
+            Err(TrySendError::Full(_)) => Err(QueueError::Full),
+            Err(TrySendError::Disconnected(_)) => Err(QueueError::Closed(RemoteError::Connection(
+                "the connection's thread stopped".into(),
+            ))),
+        }
+    }
+
     /// The next answer, waiting up to `timeout`.
-    fn recv(&self, timeout: Duration) -> Result<Finished, RecvTimeoutError> {
+    pub(crate) fn recv(&self, timeout: Duration) -> Result<Finished, RecvTimeoutError> {
         match self.done.lock() {
             Ok(done) => done.recv_timeout(timeout),
             Err(_) => Err(RecvTimeoutError::Disconnected),
@@ -380,7 +406,7 @@ impl Worker {
     }
 
     /// Every answer that came back, without waiting.
-    fn drain(&self) -> Vec<Finished> {
+    pub(crate) fn drain(&self) -> Vec<Finished> {
         match self.done.lock() {
             Ok(done) => done.try_iter().collect(),
             Err(_) => Vec::new(),
@@ -494,6 +520,8 @@ pub struct RemoteWorld {
     stash: Vec<Finished>,
     /// Live link answers, for `crate::live_link::pump`.
     link_answers: Vec<Answer>,
+    /// Branch reads, for [`crate::remote_branch`].
+    branch_answers: Vec<Answer>,
     /// The panel read in flight.
     refreshing: Option<u64>,
     /// Edits in flight: a read queued before one of them is not shown over its result.
@@ -577,6 +605,7 @@ impl RemoteWorld {
             self.worker = None;
             self.stash.clear();
             self.link_answers.clear();
+            self.branch_answers.clear();
             self.refreshing = None;
             self.edits.clear();
         }
@@ -612,7 +641,12 @@ impl RemoteWorld {
 
     /// Queues `job` (waiting for room in the queue) and waits for its answer; answers that come back
     /// meanwhile are kept for [`Self::poll`].
-    fn queue_and_wait(&mut self, dir: &Path, kind: JobKind, job: Job) -> Result<Answer, RemoteError> {
+    pub(crate) fn queue_and_wait(
+        &mut self,
+        dir: &Path,
+        kind: JobKind,
+        job: Job,
+    ) -> Result<Answer, RemoteError> {
         let gone = || RemoteError::Connection("the connection's thread stopped".into());
         let worker = self.worker(Some(dir));
         let ticket = worker.next;
@@ -677,6 +711,7 @@ impl RemoteWorld {
                 }
             }
             JobKind::Link => self.link_answers.push(done.out),
+            JobKind::Branch => self.branch_answers.push(done.out),
             JobKind::Call => {}
         }
     }
@@ -714,6 +749,12 @@ impl RemoteWorld {
     pub fn take_link_answers(&mut self) -> Vec<Answer> {
         self.poll();
         std::mem::take(&mut self.link_answers)
+    }
+
+    /// The branch reads that came back since the last call.
+    pub(crate) fn take_branch_answers(&mut self) -> Vec<Answer> {
+        self.poll();
+        std::mem::take(&mut self.branch_answers)
     }
 
     /// Whether a job of the selected source's connection is still out (queued or running).
@@ -792,6 +833,7 @@ impl RemoteWorld {
         self.worker = Some(Worker::start(source, None, Some(transport)));
         self.stash.clear();
         self.link_answers.clear();
+        self.branch_answers.clear();
         self.refreshing = None;
         self.edits.clear();
     }
@@ -926,12 +968,8 @@ pub fn sources(world: &World) -> Vec<RemoteSource> {
         roles.extend((0..clients).map(|k| ProcessRole::Client(k as u32)));
         for role in roles {
             if let Some(dir) = processes.agent_dir(role) {
-                let id = match role {
-                    ProcessRole::Server => "pie-server".to_owned(),
-                    ProcessRole::Client(k) => format!("pie-client-{k}"),
-                };
                 out.push(RemoteSource {
-                    id,
+                    id: process_source_id(role),
                     label: role.title(),
                     kind: "pie_process",
                     dir: Some(dir),
@@ -959,6 +997,15 @@ pub fn sources(world: &World) -> Vec<RemoteSource> {
         }
     }
     out
+}
+
+/// The source id of a separate-process PIE child (`pie-server`, `pie-client-<k>`).
+#[must_use]
+pub fn process_source_id(role: crate::pie_process::ProcessRole) -> String {
+    match role {
+        crate::pie_process::ProcessRole::Server => "pie-server".to_owned(),
+        crate::pie_process::ProcessRole::Client(k) => format!("pie-client-{k}"),
+    }
 }
 
 fn playing(world: &World) -> bool {
@@ -1008,6 +1055,7 @@ pub fn select_source(world: &mut World, id: &str) -> Result<(), RpcError> {
         remote.worker = None;
         remote.stash.clear();
         remote.link_answers.clear();
+        remote.branch_answers.clear();
         remote.refreshing = None;
         remote.edits.clear();
         remote.pending = None;
@@ -1109,7 +1157,7 @@ pub fn select_entities(world: &mut World, entities: &[u64], add: bool) {
 
 /// Sets the remote selection (`add`: toggles) and asks for a read on the next frame (the panel's
 /// path: it does not wait).
-fn pick_entities(world: &mut World, entities: &[u64], add: bool) {
+pub(crate) fn pick_entities(world: &mut World, entities: &[u64], add: bool) {
     let mut remote = world.get_resource_or_insert_with(RemoteWorld::default);
     remote.last_refresh = None;
     if add {
@@ -1294,6 +1342,8 @@ pub fn source_switch(ui: &mut egui::Ui, world: &mut World, pane: Pane) -> Shown 
             label = shown.label
         ),
     );
+    ui.colored_label(warn, crate::remote_branch::lost_on_stop_notice());
+    crate::remote_branch::pump(world);
     // One read per egui frame, however many passes and panels draw it.
     let frame = ui.ctx().cumulative_frame_nr();
     let fresh = world
@@ -1381,14 +1431,26 @@ fn remote_outliner(ui: &mut egui::Ui, world: &mut World) {
         })
         .inner
         .clicked();
-    let keys = crate::canvas_keys::list_rows(
+    // A row's context menu offers the branch actions (Save branch as prefab, Copy path).
+    let row_entities: Vec<u64> = visible.iter().map(|(i, _, _)| remote.rows[*i].entity).collect();
+    let mut branch_action = None;
+    let keys = crate::canvas_keys::list_rows_menu(
         ui,
         "remote-outliner",
         &mut remote.keys,
-        labels.len(),
-        crate::canvas_keys::LIST_HEIGHT,
-        selected,
-        &|i| labels.get(i).cloned().unwrap_or_default(),
+        crate::canvas_keys::Rows {
+            len: labels.len(),
+            height: crate::canvas_keys::LIST_HEIGHT,
+            selected,
+            name: &|i| labels.get(i).cloned().unwrap_or_default(),
+            menu: &mut |ui, i| {
+                if let Some(entity) = row_entities.get(i).copied()
+                    && let Some(action) = crate::remote_branch::menu_items(ui, entity)
+                {
+                    branch_action = Some(action);
+                }
+            },
+        },
     );
     let add = ui.input(|i| i.modifiers.command);
     let mut pick = None;
@@ -1444,7 +1506,14 @@ fn remote_outliner(ui: &mut egui::Ui, world: &mut World) {
     if let Some(at) = focus_parent {
         remote.keys.focus(at);
     }
+    let selected_entity = remote.selection.first().copied();
     world.insert_resource(remote);
+    if let Some(action) = crate::remote_branch::buttons(ui, world, selected_entity) {
+        branch_action = Some(action);
+    }
+    if let Some(action) = branch_action {
+        crate::remote_branch::run(ui, world, action);
+    }
     if let Some(entity) = pick {
         pick_entities(world, &[entity], add);
     }

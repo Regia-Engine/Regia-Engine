@@ -66,6 +66,7 @@ use std::cell::Cell;
 use std::cell::RefCell;
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
+use regia_app::prelude::{Reflect, bevy_reflect};
 use serde::{Deserialize, Serialize};
 
 use super::shore::{self, ShoreField};
@@ -107,7 +108,7 @@ const TAU64: f64 = std::f64::consts::TAU;
 pub const PHASE_SCALE: f32 = (TAU64 / 4_294_967_296.0) as f32;
 
 /// The directional spectrum of an [`FftOcean`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize, Reflect)]
 #[serde(rename_all = "snake_case")]
 pub enum OceanSpectrum {
     /// JONSWAP (Hasselmann et al. 1973): a fetch-limited sea with a sharpened peak, spread by
@@ -132,7 +133,7 @@ impl OceanSpectrum {
 
 /// The FFT ocean of a plane body ([`WaterBody::ocean`]): a wind sea on High and Ultra, the swell
 /// on Low.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Reflect)]
 #[serde(default)]
 pub struct FftOcean {
     /// Seed of the random phases: the same seed and clock give the same sea, on any machine.
@@ -1282,7 +1283,7 @@ impl WaterBody {
     #[must_use]
     pub fn wave_mode(&self) -> Option<WaveMode> {
         match (&self.shape, &self.ocean) {
-            (WaterShape::Ribbon { .. }, _) => None,
+            (WaterShape::Ribbon { .. } | WaterShape::Outline { .. }, _) => None,
             (WaterShape::Plane { .. }, Some(_)) => Some(WaveMode::Fft),
             (WaterShape::Plane { .. }, None) => Some(WaveMode::Swell),
         }

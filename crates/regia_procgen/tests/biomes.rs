@@ -429,6 +429,7 @@ fn t4_water_distance_is_negative_inside_the_lake() {
             rect: None,
         }],
         ribbons: Vec::new(),
+        lakes: Vec::new(),
     };
     let f = WaterField::build(&g, &water).expect("field");
     // The valley floor at z = -150 is 6 m under water; its shore (h = 0) is at |z + 150| = 34.6 m.
@@ -791,6 +792,7 @@ fn full_world() -> BiomeWorld {
                 rect: None,
             }],
             ribbons: Vec::new(),
+            lakes: Vec::new(),
         },
         ..BiomeWorld::default()
     }
@@ -999,6 +1001,7 @@ fn perf_2km_snapshot() -> Arc<StaticSnapshot> {
                 rect: None,
             }],
             ribbons: Vec::new(),
+            lakes: Vec::new(),
         },
         ..BiomeWorld::default()
     };

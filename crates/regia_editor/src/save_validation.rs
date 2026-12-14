@@ -89,6 +89,8 @@ struct RunInput {
     file: ValidationFile,
     project: Option<PathBuf>,
     batch: Vec<String>,
+    /// The switched-on extension validators (ADR-13370).
+    extensions: Vec<std::sync::Arc<dyn regia_asset_pipeline::validators::Validator>>,
 }
 
 fn run(input: RunInput) -> ValidationReport {
@@ -98,8 +100,10 @@ fn run(input: RunInput) -> ValidationReport {
         file,
         project,
         batch,
+        extensions,
     } = input;
     let mut registry = ValidatorRegistry::with_rules(&file);
+    crate::extension::validators::add_to(&mut registry, &extensions);
     if let Some(validator) = project.as_deref().and_then(dialogue_assets_validator) {
         validator.augment_set(&mut set);
         if let Err(error) = registry.register(Box::new(validator)) {
@@ -187,6 +191,7 @@ fn tick(world: &mut World, block: bool) -> bool {
             file: project_rules(world).unwrap_or_default(),
             project: crate::mesh_source::project_root(world),
             batch: batch.clone(),
+            extensions: crate::extension::validators::enabled(world),
         };
         let (tx, rx) = channel();
         let spawned = std::thread::Builder::new()

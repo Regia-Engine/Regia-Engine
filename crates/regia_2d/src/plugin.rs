@@ -5,6 +5,7 @@
 //! | Schedule | System | Role |
 //! |---|---|---|
 //! | `Update` | [`crate::animation::animate_sprites`] | Advance sprite-sheet animations |
+//! | `Update` | [`crate::frame_clip::resolve_sprite_clips`], then [`crate::frame_clip::play_sprite_clips`] | Load sprite frame clips by path; advance their players |
 //! | `PostUpdate` (after `TransformPropagate`) | [`load_2d_assets`] | Load every atlas/tilemap a component names; reload on a hot-reload generation change |
 //! | `PostUpdate` (after `load_2d_assets`) | [`extract_2d_frame`] | Build and sort this frame's quads into the shared pass state |
 //! | `Startup` | — | Install the sprite pass as a `WindowOverlay` layer (order [`SPRITE_OVERLAY_ORDER`], before the UI) |
@@ -13,6 +14,7 @@ use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 
 use regia_app::prelude::*;
+use regia_asset::data_asset::RegisterDataAssetExt;
 use regia_asset::{AssetServer, decode_cooked_file};
 use regia_core::id::TypePathHash;
 use regia_core::math::{UVec2, Vec2};
@@ -23,6 +25,7 @@ use crate::animation::{AnimatedSprite, Animation, animate_sprites};
 use crate::atlas::{ATLAS_TYPE_PATH, SpriteAtlas};
 use crate::batch::{Frame2d, PreparedFrame};
 use crate::camera::Rect2;
+use crate::frame_clip::{ClipFrame, SpriteClip, SpriteClipPlayer, play_sprite_clips, resolve_sprite_clips};
 use crate::render::{DrawSettings, SpriteRenderer};
 use crate::sprite::{
     AssetOrigin, LoadedAtlas, LoadedTileMap, Sprite, SpriteAssets, SpriteSource, TileMap, View2d,
@@ -226,7 +229,11 @@ impl Plugin for Sprite2dPlugin {
             .register_type::<TileMap>()
             .register_type::<AnimatedSprite>()
             .register_type::<Animation>()
+            .register_type::<SpriteClipPlayer>()
+            .register_type::<ClipFrame>()
+            .register_data_asset::<SpriteClip>()
             .add_systems(Update, animate_sprites)
+            .add_systems(Update, (resolve_sprite_clips, play_sprite_clips).chain())
             .add_systems(
                 PostUpdate,
                 (load_2d_assets, extract_2d_frame)
@@ -387,6 +394,8 @@ pub fn extract_2d_frame(
     maps: Query<(Entity, &TileMap, &GlobalTransform)>,
     sprite_order: Res<regia_ecs::spawn_order::SpawnOrder<Sprite>>,
     map_order: Res<regia_ecs::spawn_order::SpawnOrder<TileMap>>,
+    parents: Query<&ChildOf>,
+    children: Query<&Children>,
 ) {
     let settings = DrawSettings {
         camera: view.camera,
@@ -425,10 +434,14 @@ pub fn extract_2d_frame(
         });
     }
     let mut stats = Frame2dStats::default();
+    let parent_of = |entity: Entity| parents.get(entity).ok().map(ChildOf::parent);
+    let children_of = |parent: Entity| children.get(parent).ok().map(|list| &**list);
     let mut maps: Vec<_> = maps.iter().collect();
     map_order.sort_by_spawn(&mut maps, |item| item.0);
+    order_siblings(&mut maps, |item| item.0, parent_of, children_of);
     let mut sprites: Vec<_> = sprites.iter().collect();
     sprite_order.sort_by_spawn(&mut sprites, |item| item.0);
+    order_siblings(&mut sprites, |item| item.0, parent_of, children_of);
     for (_, map, transform) in maps {
         if !map.visible {
             continue;
@@ -476,12 +489,76 @@ pub fn extract_2d_frame(
     }
 }
 
+/// Puts the entries that share a parent in the order of the parent's `Children`, each group
+/// refilling the list positions it already holds; entries without a parent, or alone under theirs,
+/// keep their places. Sprites at equal depth draw in list order, so this makes siblings draw in
+/// sibling order (the order an editor arranges and a level saves) while unparented sprites keep
+/// spawn order. Linear in the entries plus the children lists of the parents with two or more
+/// entries.
+pub(crate) fn order_siblings<'q, T: Copy>(
+    items: &mut [T],
+    entity_of: impl Fn(&T) -> Entity,
+    parent_of: impl Fn(Entity) -> Option<Entity>,
+    children_of: impl Fn(Entity) -> Option<&'q [Entity]>,
+) {
+    let mut groups: std::collections::HashMap<Entity, Vec<usize>> = std::collections::HashMap::new();
+    for (slot, item) in items.iter().enumerate() {
+        if let Some(parent) = parent_of(entity_of(item)) {
+            groups.entry(parent).or_default().push(slot);
+        }
+    }
+    for (parent, slots) in groups {
+        if slots.len() < 2 {
+            continue;
+        }
+        let Some(list) = children_of(parent) else {
+            continue;
+        };
+        let rank: std::collections::HashMap<Entity, usize> = list
+            .iter()
+            .enumerate()
+            .map(|(index, child)| (*child, index))
+            .collect();
+        let mut members: Vec<T> = slots.iter().map(|slot| items[*slot]).collect();
+        members.sort_by_key(|item| rank.get(&entity_of(item)).copied().unwrap_or(usize::MAX));
+        for (slot, item) in slots.into_iter().zip(members) {
+            items[slot] = item;
+        }
+    }
+}
+
+#[cfg(test)]
+mod sibling_tests {
+    use super::order_siblings;
+    use regia_app::prelude::*;
+
+    /// OUT-02: sprites under one parent draw in the parent's child order, not spawn order;
+    /// unparented sprites keep their places.
+    #[test]
+    fn sprites_under_a_parent_draw_in_sibling_order() {
+        let mut world = World::new();
+        let parent = world.spawn_empty().id();
+        let loose = world.spawn_empty().id();
+        let a = world.spawn(ChildOf(parent)).id();
+        let b = world.spawn(ChildOf(parent)).id();
+        let c = world.spawn(ChildOf(parent)).id();
+        // Reorder the siblings to c, a, b.
+        world.entity_mut(parent).insert_child(0, c);
+        let mut items = vec![a, loose, b, c];
+        let parents = |entity: Entity| world.get::<ChildOf>(entity).map(ChildOf::parent);
+        let children = |entity: Entity| world.get::<Children>(entity).map(|list| &**list);
+        order_siblings(&mut items, |entity| *entity, parents, children);
+        assert_eq!(items, vec![c, loose, a, b]);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{decode_atlas, decode_tilemap};
     use crate::atlas::{ATLAS_TYPE_PATH, RgbaImage, SpriteAtlas};
     use crate::tilemap::{
-        CookedTileMap, MapLayer, Orientation, TILEMAP_TYPE_PATH, TileLayer, TileMapAsset, TilesetDef,
+        COOKED_TILEMAP_VERSION, CookedTileMap, MapLayer, Orientation, TILEMAP_TYPE_PATH, TileLayer,
+        TileMapAsset, TilesetDef,
     };
     use regia_asset::{AssetId, COOKED_FORMAT_VERSION, CookedHeader, encode_cooked_file};
     use regia_core::id::TypePathHash;
@@ -500,7 +577,7 @@ mod tests {
 
     fn level() -> CookedTileMap {
         CookedTileMap {
-            version: 1,
+            version: COOKED_TILEMAP_VERSION,
             map: TileMapAsset {
                 version: 1,
                 orientation: Orientation::Orthogonal,
@@ -615,6 +692,7 @@ mod tests {
                 },
             ],
             properties: Default::default(),
+            scene: None,
         }];
         map.map.layers[0] = MapLayer::Tiles(TileLayer {
             data: vec![1],

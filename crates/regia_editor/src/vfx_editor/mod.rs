@@ -17,6 +17,8 @@
 pub mod agent;
 pub(crate) mod autosave;
 pub mod curves;
+pub mod debug;
+mod mesh_drop;
 pub mod modules;
 pub mod panel;
 pub mod preview;
@@ -69,6 +71,9 @@ pub const ERROR_CODES: &[&str] = &[
     "vfx_editor_no_gpu",
     "vfx_editor_preview_failed",
     "vfx_editor_empty_bounds",
+    "vfx_editor_clipboard_empty",
+    "vfx_editor_shape_handles_not_shown",
+    "vfx_editor_shape_handle_unknown",
 ];
 
 pub(crate) fn err(code: &str, message: impl Into<String>) -> PanelError {
@@ -179,6 +184,9 @@ pub struct VfxEditorPanel {
     /// Preview controls.
     pub(crate) ui: panel::PanelUi,
     last_error: Option<String>,
+    /// The copied module: kept when another effect opens, so a module pastes across effects.
+    clipboard: Option<ModuleClip>,
+    meshes: std::collections::BTreeMap<String, regia_vfx::mesh_shape::VfxMesh>,
 }
 
 impl VfxEditorPanel {
@@ -186,6 +194,12 @@ impl VfxEditorPanel {
     #[must_use]
     pub fn doc(&self) -> Option<&VfxDoc> {
         self.doc.as_ref()
+    }
+
+    /// The copied module.
+    #[must_use]
+    pub fn clipboard(&self) -> Option<&ModuleClip> {
+        self.clipboard.as_ref()
     }
 
     fn bump(&mut self) -> u64 {
@@ -197,6 +211,10 @@ impl VfxEditorPanel {
 /// One change to the open effect: what a widget or `editor.vfx_edit` asks for.
 #[derive(Clone, Debug, PartialEq)]
 pub enum VfxChange {
+    /// Assigns a project mesh to an emitter and switches its renderer to mesh mode.
+    AssignMesh(usize, String),
+    /// Clears the mesh asset, keeping mesh mode with the built-in geometry.
+    ClearMesh(usize),
     /// Adds module `kind` (palette defaults) to emitter `emitter`.
     AddModule(usize, ModuleKind),
     /// Removes module `kind` (enabled or disabled) from emitter `emitter`.
@@ -218,6 +236,128 @@ pub enum VfxChange {
     /// The system's authored fixed bounds (`.vfx.ron` v8 `system.bounds`, P-225); `None` clears
     /// them (the computed bounds cull again).
     FixedBounds(Option<regia_vfx::format::FixedBoundsDef>),
+    /// Inserts a copy of emitter `index` right after it, named [`duplicate_name`] (its disabled
+    /// modules are copied too). A copy of an event child gets the source's parent links, so it
+    /// fires with it.
+    DuplicateEmitter(usize),
+    /// Writes a copied module into emitter `emitter`, replacing that module's values (see
+    /// [`paste_into`]).
+    PasteModule(usize, ModuleClip),
+}
+
+/// A copied module's values.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ClipValues {
+    /// An optional module.
+    Optional(ModuleData),
+    /// The spawn module.
+    Spawn(SpawnModule),
+    /// The init module (its color gradient is the `init_color` module and is not part of it).
+    Init(InitModule),
+    /// The render module (its flipbook, softness, light and heat haze are modules of their own and
+    /// are not part of it).
+    Render(RenderModule),
+}
+
+impl ClipValues {
+    /// The module kind.
+    #[must_use]
+    pub fn kind(&self) -> ModuleKind {
+        match self {
+            Self::Optional(data) => data.kind(),
+            Self::Spawn(_) => ModuleKind::Spawn,
+            Self::Init(_) => ModuleKind::Init,
+            Self::Render(_) => ModuleKind::Render,
+        }
+    }
+}
+
+/// A copied module: what Copy took and where from. The clipboard is view state, not an edit, so
+/// copying is not on the undo stack; pasting is one undo step.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ModuleClip {
+    /// Project-relative path of the effect it was copied from.
+    pub path: String,
+    /// The emitter it was copied from.
+    pub emitter: String,
+    /// The values.
+    pub values: ClipValues,
+}
+
+/// The values of module `kind` of `emitter` in `state` (a disabled module's stashed values).
+///
+/// # Errors
+///
+/// `vfx_editor_unknown_emitter`, `vfx_editor_not_addable` (events name child emitters of their own
+/// effect; write the link in the file) or `vfx_editor_not_present`.
+pub fn clip_of(state: &DocState, emitter: usize, kind: ModuleKind) -> Result<ClipValues, PanelError> {
+    let name = emitter_name(state, emitter)?;
+    let e = &state.def.emitters[emitter];
+    match kind {
+        ModuleKind::Spawn => return Ok(ClipValues::Spawn(e.spawn.clone())),
+        ModuleKind::Init => return Ok(ClipValues::Init(e.init.clone())),
+        ModuleKind::Render => return Ok(ClipValues::Render(e.render.clone())),
+        ModuleKind::Events => {
+            return Err(err(
+                "not_addable",
+                "`events` name child emitters: write the link in the .vfx.ron",
+            ));
+        }
+        _ => {}
+    }
+    if let Some(data) = modules::take(&mut e.clone(), kind) {
+        return Ok(ClipValues::Optional(data));
+    }
+    state
+        .disabled
+        .iter()
+        .find(|d| d.emitter == name && d.data.kind() == kind)
+        .map(|d| ClipValues::Optional(d.data.clone()))
+        .ok_or_else(|| {
+            err(
+                "not_present",
+                format!("emitter `{name}` has no `{}`", kind.name()),
+            )
+        })
+}
+
+/// Writes `values` into `e`. An optional module replaces the target's values of that module (or
+/// adds it). A required module replaces the target's values but keeps the fields that are modules
+/// of their own: the init color gradient, and the render flipbook, softness, light and heat haze.
+pub fn paste_into(e: &mut EmitterDef, values: &ClipValues) {
+    match values {
+        ClipValues::Optional(data) => modules::put(e, data.clone()),
+        ClipValues::Spawn(spawn) => e.spawn = spawn.clone(),
+        ClipValues::Init(init) => {
+            let color = std::mem::take(&mut e.init.color);
+            e.init = init.clone();
+            e.init.color = color;
+        }
+        ClipValues::Render(render) => {
+            let keep = e.render.clone();
+            e.render = render.clone();
+            e.render.flipbook = keep.flipbook;
+            e.render.softness = keep.softness;
+            e.render.light = keep.light;
+            e.render.heat_haze = keep.heat_haze;
+        }
+    }
+}
+
+/// The name a duplicate of `name` gets in `def`: `<name>_copy`, else `<name>_copy2`, `_copy3`, ...,
+/// the first one no emitter uses.
+#[must_use]
+pub fn duplicate_name(def: &VfxSystemDef, name: &str) -> String {
+    let taken = |n: &str| def.emitters.iter().any(|e| e.name == n);
+    let first = format!("{name}_copy");
+    if !taken(&first) {
+        return first;
+    }
+    // At most `MAX_EMITTERS` names are taken, so a free suffix is found within that many tries.
+    (2..=MAX_EMITTERS + 2)
+        .map(|k| format!("{name}_copy{k}"))
+        .find(|n| !taken(n))
+        .unwrap_or_else(|| format!("{name}_copy{}", MAX_EMITTERS + 3))
 }
 
 impl VfxChange {
@@ -236,6 +376,8 @@ impl VfxChange {
 
     fn label(&self) -> &'static str {
         match self {
+            Self::AssignMesh(..) => "assign mesh",
+            Self::ClearMesh(..) => "clear mesh",
             Self::AddModule(..) => "add module",
             Self::RemoveModule(..) => "remove module",
             Self::SetEnabled(_, _, true) => "enable module",
@@ -248,6 +390,8 @@ impl VfxChange {
             Self::Budget(_) => "budget",
             Self::FixedBounds(Some(_)) => "fixed bounds",
             Self::FixedBounds(None) => "clear fixed bounds",
+            Self::DuplicateEmitter(_) => "duplicate emitter",
+            Self::PasteModule(..) => "paste module",
         }
     }
 }
@@ -332,6 +476,15 @@ fn key_module(edit: &KeyEdit) -> Option<ModuleKind> {
 /// The codes in [`ERROR_CODES`]: `vfx_editor_invalid` carries the validator's message.
 pub fn apply_change(state: &mut DocState, change: &VfxChange) -> Result<(), PanelError> {
     match change {
+        VfxChange::ClearMesh(i) => {
+            emitter_name(state, *i)?;
+            state.def.emitters[*i].render.mesh = None;
+        }
+        VfxChange::AssignMesh(i, path) => {
+            emitter_name(state, *i)?;
+            state.def.emitters[*i].render.mode = regia_vfx::format::RenderMode::Mesh;
+            state.def.emitters[*i].render.mesh = Some(path.clone());
+        }
         VfxChange::AddModule(i, kind) => {
             let name = emitter_name(state, *i)?;
             if kind.required() {
@@ -518,6 +671,71 @@ pub fn apply_change(state: &mut DocState, change: &VfxChange) -> Result<(), Pane
             }
             state.def.system.bounds = *bounds;
         }
+        VfxChange::DuplicateEmitter(i) => {
+            let name = emitter_name(state, *i)?;
+            if state.def.emitters.len() >= MAX_EMITTERS {
+                return Err(err(
+                    "too_many",
+                    format!("an effect holds at most {MAX_EMITTERS} emitters in the editor"),
+                ));
+            }
+            let copy_name = duplicate_name(&state.def, &name);
+            let mut copy = state.def.emitters[*i].clone();
+            copy.name.clone_from(&copy_name);
+            // An event child spawns only through a parent link: the copy gets a twin of each link
+            // that names the source.
+            if copy.spawn.mode == SpawnMode::Event {
+                for parent in &mut state.def.emitters {
+                    let twins: Vec<_> = parent
+                        .update
+                        .events
+                        .iter()
+                        .filter(|link| link.child == name)
+                        .map(|link| {
+                            let mut twin = link.clone();
+                            twin.child.clone_from(&copy_name);
+                            twin
+                        })
+                        .collect();
+                    parent.update.events.extend(twins);
+                }
+            }
+            let stashed: Vec<Disabled> = state
+                .disabled
+                .iter()
+                .filter(|d| d.emitter == name)
+                .map(|d| Disabled {
+                    emitter: copy_name.clone(),
+                    data: d.data.clone(),
+                })
+                .collect();
+            state.disabled.extend(stashed);
+            state.def.emitters.insert(*i + 1, copy);
+        }
+        VfxChange::PasteModule(i, clip) => {
+            let name = emitter_name(state, *i)?;
+            let kind = clip.values.kind();
+            if kind == ModuleKind::Events {
+                return Err(err(
+                    "not_addable",
+                    "`events` name child emitters: write the link in the .vfx.ron",
+                ));
+            }
+            if state
+                .disabled
+                .iter()
+                .any(|d| d.emitter == name && d.data.kind() == kind)
+            {
+                return Err(err(
+                    "module_disabled",
+                    format!(
+                        "`{}` of `{name}` is disabled: enable it to paste into it",
+                        kind.name()
+                    ),
+                ));
+            }
+            paste_into(&mut state.def.emitters[*i], &clip.values);
+        }
     }
     state.def.validate().map_err(|e| err("invalid", e.to_string()))
 }
@@ -588,7 +806,9 @@ pub fn open_effect(world: &mut World, path: &str) -> Result<(), PanelError> {
     let text =
         std::fs::read_to_string(&full).map_err(|e| err("io_failed", format!("{}: {e}", full.display())))?;
     let def = VfxSystemDef::from_ron(&text).map_err(|e| err("parse_failed", format!("{path}: {e}")))?;
+    let (meshes, mesh_error) = mesh_drop::load_definition(&root, &def);
     let mut panel = world.remove_resource::<VfxEditorPanel>().unwrap_or_default();
+    panel.meshes = meshes;
     let revision = panel.bump();
     path.clone_into(&mut panel.ui.path_input);
     panel.doc = Some(VfxDoc {
@@ -607,7 +827,7 @@ pub fn open_effect(world: &mut World, path: &str) -> Result<(), PanelError> {
     panel.ui.selected = 0;
     panel.ui.preview_disabled.clear();
     panel.ui.preview_solo.clear();
-    panel.last_error = None;
+    panel.last_error = mesh_error;
     world.insert_resource(panel);
     Ok(())
 }
@@ -629,6 +849,13 @@ fn current(world: &World) -> Result<DocState, PanelError> {
 /// `vfx_editor_no_effect`, else [`apply_change`]'s errors.
 pub fn edit_effect(world: &mut World, change: &VfxChange) -> Result<bool, PanelError> {
     let before = current(world)?;
+    let loaded_mesh = if let VfxChange::AssignMesh(_, path) = change {
+        let root =
+            crate::mesh_source::project_root(world).ok_or_else(|| err("no_project", "no project is open"))?;
+        Some((path.clone(), mesh_drop::load(&root, path)?))
+    } else {
+        None
+    };
     let path = world
         .get_resource::<VfxEditorPanel>()
         .and_then(|p| p.doc.as_ref())
@@ -637,6 +864,12 @@ pub fn edit_effect(world: &mut World, change: &VfxChange) -> Result<bool, PanelE
     let mut after = before.clone();
     apply_change(&mut after, change)?;
     if after == before {
+        if let Some((path, mesh)) = loaded_mesh {
+            let mut panel = world.resource_mut::<VfxEditorPanel>();
+            panel.meshes.insert(path, mesh);
+            panel.preview = None;
+            panel.ui.texture = None;
+        }
         return Ok(false);
     }
     let mut command = VfxEdit {
@@ -647,10 +880,46 @@ pub fn edit_effect(world: &mut World, change: &VfxChange) -> Result<bool, PanelE
         label: change.label(),
     };
     command.apply(world);
+    if let Some((path, mesh)) = loaded_mesh {
+        world.resource_mut::<VfxEditorPanel>().meshes.insert(path, mesh);
+    }
     world
         .get_resource_or_insert_with::<UndoStack>(UndoStack::new)
         .push(Box::new(command));
     Ok(true)
+}
+
+/// Copies module `kind` of emitter `emitter` of the open effect (a disabled module's stashed values)
+/// to the clipboard. Not an edit: the effect and the undo stack are untouched.
+///
+/// # Errors
+///
+/// `vfx_editor_no_effect`, else [`clip_of`]'s errors.
+pub fn copy_module(world: &mut World, emitter: usize, kind: ModuleKind) -> Result<(), PanelError> {
+    let state = current(world)?;
+    let values = clip_of(&state, emitter, kind)?;
+    let mut panel = world.get_resource_or_insert_with(VfxEditorPanel::default);
+    let path = panel.doc.as_ref().map(|d| d.path.clone()).unwrap_or_default();
+    panel.clipboard = Some(ModuleClip {
+        path,
+        emitter: state.def.emitters[emitter].name.clone(),
+        values,
+    });
+    Ok(())
+}
+
+/// Pastes the clipboard into emitter `emitter` of the open effect (any effect's copy) as one undo
+/// step. `Ok(false)` when the emitter already held those values.
+///
+/// # Errors
+///
+/// `vfx_editor_clipboard_empty`, `vfx_editor_no_effect`, else [`apply_change`]'s errors.
+pub fn paste_module(world: &mut World, emitter: usize) -> Result<bool, PanelError> {
+    let clip = world
+        .get_resource::<VfxEditorPanel>()
+        .and_then(|p| p.clipboard.clone())
+        .ok_or_else(|| err("clipboard_empty", "nothing is copied: copy a module first"))?;
+    edit_effect(world, &VfxChange::PasteModule(emitter, clip))
 }
 
 /// What a save did.

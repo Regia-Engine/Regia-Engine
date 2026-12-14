@@ -188,3 +188,187 @@ fn run_json_outside_a_project_prints_one_failure_object() {
     );
     let _ = std::fs::remove_dir_all(dir);
 }
+
+fn write_parity_still(path: &Path, edit: Option<(u32, u32)>) {
+    let mut img = image::RgbaImage::from_fn(8, 6, |x, y| {
+        image::Rgba([(x * 30) as u8, (y * 40) as u8, 128, 255])
+    });
+    if let Some((x, y)) = edit {
+        let px = img.get_pixel_mut(x, y);
+        px.0[2] = px.0[2].wrapping_add(1);
+    }
+    img.save(path).expect("save parity still");
+}
+
+#[test]
+fn package_parity_stills_and_traces_json_prints_one_object_with_worse_verdict() {
+    let dir = regia_test_utils::unique_temp_dir("json-cli-parity-combined");
+    let dev = dir.join("dev");
+    let pkg = dir.join("pkg");
+    std::fs::create_dir_all(dev.join("assets")).expect("dev assets");
+    std::fs::create_dir_all(pkg.join("assets")).expect("pkg assets");
+    std::fs::write(dev.join("assets/ok.txt"), b"ok").expect("dev file");
+    std::fs::write(pkg.join("assets/ok.txt"), b"ok").expect("pkg file");
+    let dev_trace = dir.join("dev.trace");
+    let pkg_trace = dir.join("pkg.trace");
+    std::fs::write(&dev_trace, format!("ok open {}/assets/ok.txt\n", dev.display())).expect("dev trace");
+    std::fs::write(&pkg_trace, format!("ok open {}/assets/ok.txt\n", pkg.display())).expect("pkg trace");
+    let dev_still = dir.join("dev.png");
+    let pkg_still = dir.join("pkg.png");
+    write_parity_still(&dev_still, None);
+    write_parity_still(&pkg_still, Some((5, 3)));
+
+    // Differing still beside a clean trace pair: one JSON object with ok=false and exit_code=1.
+    let out = regia(&[
+        "package",
+        "parity",
+        "--dev-still",
+        path_str(&dev_still),
+        "--package-still",
+        path_str(&pkg_still),
+        "--dev-trace",
+        path_str(&dev_trace),
+        "--dev-root",
+        path_str(&dev),
+        "--package-trace",
+        path_str(&pkg_trace),
+        "--package-root",
+        path_str(&pkg),
+        "--json",
+    ]);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let value: serde_json::Value = serde_json::from_str(&stdout)
+        .unwrap_or_else(|err| panic!("combined parity --json must print one JSON object ({err}):\n{stdout}"));
+    assert!(value.is_object(), "{value}");
+    assert_eq!(value["ok"], false, "{value}");
+    assert_eq!(value["exit_code"], 1, "{value}");
+    assert_eq!(value["missing"], serde_json::json!([]), "{value}");
+    let stills = value["stills"].as_array().expect("stills array");
+    assert_eq!(stills.len(), 1, "{value}");
+    assert_eq!(stills[0]["ok"], false, "{value}");
+    assert_eq!(stills[0]["code"], "parity_pixel_mismatch", "{value}");
+    assert_eq!(stills[0]["differing_pixels"], 1, "{value}");
+    assert_eq!(stills[0]["first"], serde_json::json!([5, 3]), "{value}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("parity_pixel_mismatch"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // Identical stills beside a clean trace pair: one JSON object with ok=true and exit_code=0.
+    write_parity_still(&pkg_still, None);
+    let clean = regia(&[
+        "package",
+        "parity",
+        "--dev-still",
+        path_str(&dev_still),
+        "--package-still",
+        path_str(&pkg_still),
+        "--dev-trace",
+        path_str(&dev_trace),
+        "--dev-root",
+        path_str(&dev),
+        "--package-trace",
+        path_str(&pkg_trace),
+        "--package-root",
+        path_str(&pkg),
+        "--json",
+    ]);
+    assert_eq!(
+        clean.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&clean.stderr)
+    );
+    let clean_stdout = String::from_utf8_lossy(&clean.stdout);
+    let clean_value: serde_json::Value = serde_json::from_str(&clean_stdout).unwrap_or_else(|err| {
+        panic!("clean combined parity --json must print one JSON object ({err}):\n{clean_stdout}")
+    });
+    assert_eq!(clean_value["ok"], true, "{clean_value}");
+    assert_eq!(clean_value["exit_code"], 0, "{clean_value}");
+    assert_eq!(clean_value["stills"][0]["ok"], true, "{clean_value}");
+
+    // Identical stills beside a failing trace pair: one JSON object with ok=false and exit_code=1.
+    std::fs::write(&pkg_trace, b"").expect("empty pkg trace");
+    let trace_fail = regia(&[
+        "package",
+        "parity",
+        "--dev-still",
+        path_str(&dev_still),
+        "--package-still",
+        path_str(&pkg_still),
+        "--dev-trace",
+        path_str(&dev_trace),
+        "--dev-root",
+        path_str(&dev),
+        "--package-trace",
+        path_str(&pkg_trace),
+        "--package-root",
+        path_str(&pkg),
+        "--json",
+    ]);
+    assert_eq!(
+        trace_fail.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&trace_fail.stderr)
+    );
+    let trace_fail_stdout = String::from_utf8_lossy(&trace_fail.stdout);
+    let trace_fail_value: serde_json::Value =
+        serde_json::from_str(&trace_fail_stdout).unwrap_or_else(|err| {
+            panic!(
+                "trace-failing combined parity --json must print one JSON object ({err}):\n\
+                 {trace_fail_stdout}"
+            )
+        });
+    assert_eq!(trace_fail_value["ok"], false, "{trace_fail_value}");
+    assert_eq!(trace_fail_value["exit_code"], 1, "{trace_fail_value}");
+    assert_eq!(trace_fail_value["stills"][0]["ok"], true, "{trace_fail_value}");
+    assert_eq!(
+        trace_fail_value["missing"],
+        serde_json::json!(["assets/ok.txt"]),
+        "{trace_fail_value}"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn package_parity_unpaired_stills_exits_2_with_parity_still_unreadable() {
+    let dir = regia_test_utils::unique_temp_dir("json-cli-parity-unpaired");
+    let dev_still = dir.join("dev.png");
+    let pkg_still = dir.join("pkg.png");
+    write_parity_still(&dev_still, None);
+    write_parity_still(&pkg_still, None);
+
+    let one_side = regia(&["package", "parity", "--dev-still", path_str(&dev_still)]);
+    assert_eq!(one_side.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&one_side.stderr);
+    assert!(
+        stderr.contains("parity_still_unreadable"),
+        "unpaired --dev-still must include parity_still_unreadable in stderr: {stderr}"
+    );
+
+    let uneven = regia(&[
+        "package",
+        "parity",
+        "--dev-still",
+        path_str(&dev_still),
+        "--package-still",
+        path_str(&pkg_still),
+        "--package-still",
+        path_str(&pkg_still),
+    ]);
+    assert_eq!(uneven.status.code(), Some(2));
+    let uneven_stderr = String::from_utf8_lossy(&uneven.stderr);
+    assert!(
+        uneven_stderr.contains("parity_still_unreadable"),
+        "uneven still counts must include parity_still_unreadable in stderr: {uneven_stderr}"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}

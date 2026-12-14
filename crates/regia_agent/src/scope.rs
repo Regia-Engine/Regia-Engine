@@ -25,7 +25,7 @@ pub struct ToolScope {
     pub id: u64,
     /// The tool the token belongs to (its manifest id).
     pub tool: String,
-    /// Granted permission names (`read`, `edit_scene`, `play`, `assets`); `tools` and `build`
+    /// Granted permission names (`read`, `edit_scene`, `play`, `assets`); `tools`, `build` and `review`
     /// are never accepted. The project's `.regia/agent.toml` still applies on top.
     pub permissions: BTreeSet<String>,
     /// Method patterns the token may call: an exact name, a prefix ending in `*`
@@ -34,7 +34,7 @@ pub struct ToolScope {
 }
 
 impl ToolScope {
-    /// A scope for `tool` with these permissions and method patterns. The `tools` and `build`
+    /// A scope for `tool` with these permissions and method patterns. The `tools`, `build` and `review`
     /// permissions are dropped: a tool can never start or drive other tools, or change which
     /// native code loads, through its own token.
     #[must_use]

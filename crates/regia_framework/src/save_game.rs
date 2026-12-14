@@ -9,7 +9,8 @@
 //! # What gets saved
 //!
 //! - **Entities** marked with [`Saveable`]: every reflected, serialisable component is encoded
-//!   through [`ReflectCodec::to_postcard_typed`] and keyed by its short type path. A component
+//!   through [`ReflectCodec::to_postcard_typed`] and keyed by its unique short type path, or its
+//!   full type path when short names collide. A component
 //!   that is not in the type registry, or that the spec's component filter leaves out, is
 //!   skipped with no warning. A postcard encode that fails logs a warning and is skipped. An
 //!   entity left with no serialisable component is omitted; load despawns every current
@@ -109,6 +110,19 @@ pub struct LastSaveLoad {
     pub slot: String,
     /// The copy that loaded.
     pub copy: SaveCopy,
+}
+
+/// The slot the editor's code reload carries the game's state in (spec 20 § 7): saved before the
+/// old build stops, loaded into the new build, then deleted.
+pub const CODE_RELOAD_SLOT: &str = "code-reload";
+
+/// Written by [`SavePlugin`] once a load of [`CODE_RELOAD_SLOT`] is in the world: the game runs
+/// new code with its state carried over (the on-reload hook, spec 20 § 7). Gameplay rebuilds
+/// what the save does not hold (caches, handles, UI) here.
+#[derive(Message, Debug, Clone, PartialEq, Eq)]
+pub struct CodeReloaded {
+    /// The slot the state came from ([`CODE_RELOAD_SLOT`]).
+    pub slot: String,
 }
 
 /// Marker component: an entity with this component is included in saves.
@@ -333,10 +347,11 @@ pub struct SaveSpec {
 // On-disk format types
 // ---------------------------------------------------------------------------
 
-/// Per-entity data in a save file: component type short paths → postcard bytes.
+/// Per-entity data in a save file: component type identifiers → postcard bytes.
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct SavedEntity {
-    /// Component type short path → postcard bytes (typed payloads, `ReflectCodec`-encoded).
+    /// Component type path → postcard bytes (typed payloads, `ReflectCodec`-encoded).
+    /// Short paths are used when unique; colliding types use their full registered paths.
     pub components: BTreeMap<String, Vec<u8>>,
 }
 
@@ -397,7 +412,8 @@ pub fn save_migration_sources() -> Vec<u32> {
 }
 
 impl SaveFileRaw {
-    /// Decodes every saved component stored under `short_path`, hands the reflected value to
+    /// Decodes every saved component stored under `short_path` (a unique short or qualified
+    /// type identifier), hands the reflected value to
     /// `visit`, and re-encodes it in place. Returns how many entities were rewritten.
     ///
     /// Migration hooks use this to change component data across versions — rescale values,
@@ -417,7 +433,8 @@ impl SaveFileRaw {
             let Some(bytes) = entity.components.get_mut(short_path) else {
                 continue;
             };
-            let Some(registration) = registry.get_with_short_type_path(short_path) else {
+            let Some(registration) = crate::save_entity_refs::component_registration(registry, short_path)
+            else {
                 return Err(SaveError::Deserialize(format!(
                     "component type {short_path:?} is not registered for reflection"
                 )));
@@ -1193,10 +1210,10 @@ fn deserialize_world(
     for saved in &raw.entities {
         let mut components = Vec::with_capacity(saved.components.len());
         for (short_path, bytes) in &saved.components {
-            let Some(reg) = registry.get_with_short_type_path(short_path) else {
+            let Some(reg) = crate::save_entity_refs::component_registration(registry, short_path) else {
                 tracing::warn!(
                     target: "regia_framework",
-                    "component type {short_path} in the save is not registered; skipping"
+                    "component type {short_path} in the save is not registered or is ambiguous; skipping"
                 );
                 continue;
             };
@@ -1793,7 +1810,21 @@ impl Plugin for SavePlugin {
             .init_resource::<AutosaveLatch>()
             .register_type::<Saveable>()
             .insert_resource(AutosaveSlot(self.autosave_slot.clone()))
-            .add_systems(Lifecycle, autosave_on_suspend);
+            .add_message::<CodeReloaded>()
+            .add_systems(Lifecycle, autosave_on_suspend)
+            .add_systems(Update, emit_code_reloaded);
+    }
+}
+
+/// Writes [`CodeReloaded`] in the frame after a load of [`CODE_RELOAD_SLOT`].
+fn emit_code_reloaded(last: Option<Res<LastSaveLoad>>, mut reloaded: MessageWriter<CodeReloaded>) {
+    if let Some(last) = last
+        && last.is_changed()
+        && last.slot == CODE_RELOAD_SLOT
+    {
+        reloaded.write(CodeReloaded {
+            slot: last.slot.clone(),
+        });
     }
 }
 
@@ -3031,5 +3062,128 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn code_reload_restores_named_state_into_a_fresh_app_and_emits_the_hook() {
+        use regia_scene::components::Name;
+
+        let dir = regia_test_utils::unique_temp_dir("code-reload-fresh-app");
+        let slot = SaveGame::slot(&SaveDirectory(dir.clone()), CODE_RELOAD_SLOT);
+        let mut original = app();
+        original
+            .register_type::<Name>()
+            .register_type::<regia_ecs::ecs::name::Name>();
+        original.world_mut().spawn((
+            Saveable,
+            Name::new("ReloadCarryProbe"),
+            regia_ecs::ecs::name::Name::new("PlatformLabel"),
+            Transform::from_translation(Vec3::new(37.25, 4.5, -9.0)),
+        ));
+        let saved = SaveGame::save(&slot, original.world_mut(), &SaveSpec::default())
+            .expect("save the named sentinel");
+        assert_eq!(saved.entity_count, 1);
+        let raw = SaveGame::load_raw(&slot, original.world_mut()).expect("read component identities");
+        assert!(raw.entities[0].components.contains_key(Name::type_path()));
+        assert!(
+            raw.entities[0]
+                .components
+                .contains_key(regia_ecs::ecs::name::Name::type_path())
+        );
+        assert!(raw.entities[0].components.contains_key("Transform"));
+        drop(original);
+
+        let mut replacement = app();
+        replacement
+            .register_type::<Name>()
+            .register_type::<regia_ecs::ecs::name::Name>();
+        replacement.update();
+        assert_eq!(
+            replacement
+                .world_mut()
+                .query::<&Name>()
+                .iter(replacement.world())
+                .count(),
+            0
+        );
+        let loaded = SaveGame::load(&slot, replacement.world_mut(), &SaveSpec::default())
+            .expect("load the sentinel into a fresh world");
+        assert_eq!(loaded.entity_count, 1);
+        replacement.update();
+        let sentinels = replacement
+            .world_mut()
+            .query_filtered::<(&Name, &regia_ecs::ecs::name::Name, &Transform), With<Saveable>>()
+            .iter(replacement.world())
+            .map(|(name, platform_name, transform)| {
+                (
+                    name.as_str().to_owned(),
+                    platform_name.as_str().to_owned(),
+                    transform.translation,
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            sentinels,
+            vec![(
+                "ReloadCarryProbe".into(),
+                "PlatformLabel".into(),
+                Vec3::new(37.25, 4.5, -9.0)
+            )]
+        );
+        let hooks = replacement
+            .world_mut()
+            .resource_mut::<Messages<CodeReloaded>>()
+            .drain()
+            .collect::<Vec<_>>();
+        assert_eq!(
+            hooks,
+            vec![CodeReloaded {
+                slot: CODE_RELOAD_SLOT.into()
+            }]
+        );
+        replacement.update();
+        assert!(
+            replacement
+                .world_mut()
+                .resource_mut::<Messages<CodeReloaded>>()
+                .drain()
+                .next()
+                .is_none()
+        );
+        std::fs::remove_dir_all(dir).expect("remove the isolated save directory");
+    }
+
+    /// Spec 20 § 7: a load of the code-reload slot raises `CodeReloaded` once; a load of another
+    /// slot does not.
+    #[test]
+    fn a_code_reload_slot_load_raises_code_reloaded_once() {
+        let mut app = app();
+        let reloaded = |app: &mut App| {
+            app.world_mut()
+                .resource_mut::<Messages<CodeReloaded>>()
+                .drain()
+                .collect::<Vec<_>>()
+        };
+        app.update();
+        assert!(reloaded(&mut app).is_empty());
+        app.world_mut().insert_resource(LastSaveLoad {
+            slot: "Chapter1".into(),
+            copy: SaveCopy::Current,
+        });
+        app.update();
+        assert!(reloaded(&mut app).is_empty(), "another slot is no code reload");
+        app.world_mut().insert_resource(LastSaveLoad {
+            slot: CODE_RELOAD_SLOT.into(),
+            copy: SaveCopy::Current,
+        });
+        app.update();
+        assert_eq!(
+            reloaded(&mut app),
+            vec![CodeReloaded {
+                slot: CODE_RELOAD_SLOT.into()
+            }]
+        );
+        app.update();
+        assert!(reloaded(&mut app).is_empty(), "raised once per load");
     }
 }

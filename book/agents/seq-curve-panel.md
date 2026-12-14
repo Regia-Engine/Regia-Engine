@@ -334,7 +334,7 @@ under the rows) and is one undo entry; `editor.undo` restores the sequence bytes
   reflected components before the first write). A level save made during the preview saves the level as it
   was, without the previewed values.
 
-### Agent methods
+### Sequence authoring agent methods
 
 - `editor.seq_new { path, length?, fps?, name? }` (needs `edit_scene`) returns `{ player, path, length, fps }`
   (defaults: 5 s, 30 fps, the file stem). Codes: `seq_new_exists`, `seq_new_name_empty` (an empty or blank `name`,
@@ -344,7 +344,7 @@ under the rows) and is one undo entry; `editor.undo` restores the sequence bytes
   [{ name, kind, target, property, len }], markers: [{ name, time }], spawnables, bindings, track }`:
   - `op: "add"` with `kind`, `name?` (default `<binding>.<kind>`), `binding`, `property`, `asset`, `time?`,
     `end?`, `value?` (a number, a bool or `[x, y, z]`), `at?` (insert index).
-  - `op: "remove"`, `op: "rename"` (with `new_name`) and `op: "move"` (with `to`) act on `track` (a name;
+  - `op: "remove"`, `op: "rename"` (with `new_name`) and `op: "move"` (with `to`) act on `track` (a name or index;
     default the panel's track).
   - `kind: "marker"`: `add` with `name`, `time`, `payload?`, `at?`; `remove`, `rename` (`new_name`) and `move`
     (`to`) on the marker `name`.
@@ -481,8 +481,7 @@ shortening ripple whose removed span holds an event key is refused `seq_ripple_k
 { "method": "editor.seq_keys", "params": { "op": "paste", "time": 4.5 } }
 ```
 
-Not done: the track rows' menu is not on the timeline's name column; the event tracks of a sub-sequence do not
-fire.
+Not done: the event tracks of a sub-sequence do not fire.
 
 ## Sequencer timeline (ADR-7322)
 
@@ -529,7 +528,7 @@ button, an agent call) is one undo entry.
   timeline and no text field has focus. Ctrl+wheel (or a pinch) zooms, the wheel over the ruler zooms, a
   horizontal wheel or a middle-button drag pans, and a drag on the ruler scrubs.
 
-### Agent methods
+### Sequencer timeline agent methods
 
 - `editor.seq_timeline_state { player? }` (read) returns `{ player, time, duration, fps, timecode, frame,
   transport: { playing, rate, loop, range, display, follow }, snap, ripple, ripple_drop, scale_stretch, rows: [{ track, name, kind, keys,
@@ -557,6 +556,13 @@ button, an agent call) is one undo entry.
   `add` (default name `markerN`, default time the playhead), `move`, `rename`, `payload`, `delete` (`marker`: an
   index or a name), `import_csv` (`csv` text or a project `path`), `export_csv` (to `path`, or the text back).
   Returns `{ op, marker, markers, csv }`.
+- `editor.seq_length { end?, stretch?, player? }` (needs `edit_scene`): moves the end of the sequence, as dragging
+  the end handle on the ruler does. `end` sets the saved `length` (`.seq.ron` v7): shorter than the content crops
+  what plays, longer holds the last values to the new end. `stretch: true` (Alt while dragging) instead scales
+  every key, section (with its content's rate), marker and spawnable time about 0 so the sequence ends at `end`.
+  No `end` clears the saved length, so the sequence ends at its content again. One undo entry ("Resize
+  sequence", "Stretch sequence" or "Clear sequence length"). Returns `{ player, duration, length }` (`length`
+  is `null` when unset). A non-positive `end`, or a stretch of an empty sequence, is refused `seq_length_bad`.
 - `editor.seq_cut_edit { op, time?, camera?, cut?, shot?, duration?, fade_in?, fade_out?, ripple?, drop_removed?, player? }`
   (needs `edit_scene`): `add` (at `time`, default the playhead, from `camera`, default the selected or active
   camera), `move` (`cut` to `time`), `trim` (`shot` to `duration`), `delete` (`cut`), `fade` (`shot`; an omitted
@@ -572,8 +578,8 @@ button, an agent call) is one undo entry.
   the removed span are dropped, then everything after the edge shifts, still one undo entry. A section that starts in
   the span and runs past the edge is still refused `seq_ripple_keys_in_span`, and a drop that would leave a track with
   nothing is refused `seq_ripple_empties_track`. Returns `{ op, shot, cuts }`.
-- `editor.seq_transport { op, time?, frames?, on?, in?, out?, mode?, dt?, player? }` (needs `edit_scene`): `play`,
-  `reverse`, `pause`, `toggle`, `stop`, `seek` (`time`), `step` (`frames`, default 1), `home`, `end`, `loop`
+- `editor.seq_transport { op, time?, text?, frames?, on?, in?, out?, mode?, dt?, player? }` (needs `edit_scene`): `play`,
+  `reverse`, `pause`, `toggle`, `stop`, `seek` (`time` or `text`), `step` (`frames`, default 1), `home`, `end`, `loop`
   (`on`), `range` (`in` and `out`, or neither to clear), `display` (`mode`: `timecode` or `frames`), `snap` and
   `follow` (`on`: the **Snap** and **Follow** toggles), `tick` (`dt`:
   advance a playing transport as one drawn frame does). Returns `{ op, time, timecode, frame, transport }`. The
@@ -585,10 +591,12 @@ Codes: `seq_keys_empty`, `seq_keys_bad_track`, `seq_keys_bad_key`, `seq_keys_not
 `seq_marker_name_empty`, `seq_marker_name_taken`, `seq_marker_invalid`, `seq_marker_csv`,
 `seq_marker_bad_path`, `seq_marker_io`, `seq_cut_bad_index`, `seq_cut_out_of_range`, `seq_cut_time_taken`,
 `seq_cut_invalid`, `seq_cut_no_camera`, `seq_cut_no_shots`, `seq_ripple_keys_in_span`, `seq_ripple_empties_track`, `seq_transport_bad_range`, `seq_transport_bad_time`,
-`seq_curve_no_player`, `seq_curve_no_project`.
+`seq_length_bad`, `seq_curve_no_player`, `seq_curve_no_project`.
 
 ```json
 { "method": "editor.seq_keys", "params": { "op": "select", "range": [0.5, 2.5], "tracks": [0, 1, 2] } }
+{ "method": "editor.seq_length", "params": { "end": 4.0 } }
+{ "method": "editor.seq_length", "params": { "end": 6.0, "stretch": true } }
 { "method": "editor.seq_keys", "params": { "op": "move", "delta": 0.5 } }
 { "method": "editor.seq_transport", "params": { "op": "seek", "time": 1.0 } }
 { "method": "editor.seq_keys", "params": { "op": "scale", "factor": 2.0 } }
@@ -635,3 +643,166 @@ is not wired by this op.
 ```
 
 From Rust: `regia_editor::seq_tracks::{rewrite_binding_guid, rewrite_binding_guid_text, rewrite_sequence_binding_guids}`.
+
+## Timeline track commands and exact time (ADR-13438)
+
+Right-click a track name in the timeline or Tab to it and press Shift+F10. Tab
+walks the shared authoring menu. Rename track and Rebind track are named text
+fields committed with Enter. The menu includes duplicate, delete, lock/unlock,
+mute/unmute, solo, move up/down, select all keys and Key at playhead. Locked
+tracks disable rename, delete, key, rebind and reorder; mute and duplicate stay
+available. Unsupported property keying or binding operations are disabled. Keying reads the bound scene property
+into that specific track; it does not key another track writing the same property.
+Rebind replaces the track target, or the bound spatial-audio/video section targets;
+unbound sound, fullscreen video and sub-sequence tracks have no rebind operation.
+The property/binding edits are one global undo entry each. Solo and selection
+remain session state.
+
+`editor.seq_track_edit` adds two operations, using existing `player`, `track`
+(name or index, default the panel track) and `binding` parameters:
+
+- `op: "key"`: key that property track at the current playhead from its bound entity.
+- `op: "rebind", binding: "actor"`: change that track's binding; the new binding
+  may be resolved later with `editor.seq_binding_edit`.
+
+The timeline's Playhead time field accepts typed values. Select one key for Key
+time, or a section endpoint for Section start and Section end. Enter or leaving
+a changed field commits once; Escape cancels. The input accepts `1.25s` (seconds),
+`45f` (whole frames), or `00:00:01:15` (non-drop-frame timecode). Bare input means
+seconds in timecode display and whole frames in frames display. The actual
+sequence `fps` converts frames to seconds; the timecode frame component must be
+below the rounded fps. Negative, non-finite and fractional-frame input is refused.
+Explicit exact values bypass Snap. Seeking stays off undo; key and section endpoint
+edits are one global undo command each. An endpoint change trims, using the same
+content-offset and ramp rules as a pointer trim.
+
+`editor.seq_transport` `op: "seek"` accepts optional `text` instead of numeric
+`time`. `editor.seq_keys` adds `op: "set_time"` with `text` or numeric `time`, and
+exactly one reference in `keys` (or exactly one selected mark). A key is
+`{track,index}`; a section endpoint is `{track,index,end:"start"|"end"}`. Both
+`text` and `time` together are `invalid_params`. These are the same operations
+as the typed fields. `editor.seq_timeline_state` reads the resulting times and
+selection. Existing `editor.undo` and `editor.redo` restore document edits.
+
+```json
+{"method":"editor.seq_transport","params":{"op":"seek","text":"45f"}}
+{"method":"editor.seq_keys","params":{"op":"set_time","keys":[{"track":0,"index":1}],"text":"1.25s"}}
+{"method":"editor.seq_keys","params":{"op":"set_time","keys":[{"track":"clip","index":0,"end":"end"}],"text":"00:00:04:15"}}
+{"method":"editor.seq_track_edit","params":{"op":"key","track":"motion"}}
+{"method":"editor.seq_track_edit","params":{"op":"rebind","track":"motion","binding":"actor"}}
+```
+
+New error codes: `seq_time_bad_text` (invalid time syntax/range),
+`seq_time_selection` (exact-time edit needs one mark), `seq_track_no_binding`
+(the track has no replaceable entity binding). Existing errors include
+`seq_track_locked`, `seq_key_unbound`, `seq_key_unreadable`, `seq_key_wrong_kind`,
+`seq_binding_empty`, `seq_keys_time_taken`, `seq_section_out_of_range` and
+`seq_section_overlap`; refused document edits leave history and content unchanged.
+Rust: `seq_timeline::{parse_time_text,edit_mark_time}` and
+`regia_framework::sequencer::edit::timeline::apply_mark_time`.
+
+With a timeline track name focused, Up/Down moves to the adjacent track and
+Home/End moves to the ends of the track list. The target scrolls into view and
+receives focus, including tracks outside the currently virtualized rows; then
+Shift+F10 opens its commands. Navigation changes view/selection state without an
+undo entry.
+
+Repeating a key or rebind command with unchanged content adds no undo entry.
+
+## Drop to bind, track filter and waveforms (ADR-13620)
+
+**Drop to bind.** Drag an Outliner entity or a Content Browser prefab
+(`.prefab.ron` or `.variant.ron`) onto the timeline's rows or ruler. While it
+hovers, the timeline outlines the drop area and draws a line at the drop time.
+The drop time is the time under the pointer, snapped to a frame unless Snap is
+off; the name column drops at the left edge of the view. An item the timeline
+cannot bind draws the line in the error color, and a tooltip gives the reason.
+Releasing binds the item and keys its transform at the drop time as one undo
+entry:
+
+- An entity becomes a binding named after it (by guid when it has one). Its
+  position, rotation and scale are keyed from its current transform.
+- An entity the player already binds is not bound twice. Its existing binding
+  is keyed at the drop time.
+- A prefab becomes a spawnable that appears at the drop time, named after the
+  file. Its keys hold the identity transform.
+- A name already in use gets a number: `crate`, then `crate2`.
+
+**Track filter.** The ruler's corner, above the track names, holds a search box
+that matches track and binding names, case-insensitively. The **▾** menu beside
+it (accessible name "Filter options", with the shown count while a filter is
+on) holds:
+
+- one check box per track kind (none checked: every kind);
+- **Selected**, which shows tracks bound to selected entities or holding
+  selected keys;
+- **Keyed**, which shows tracks with at least one key or section;
+- the count of tracks shown, and **Clear**.
+
+The filter takes no row of its own, so the rows, the curve editor and the
+section strip below stay where they are.
+
+The filter narrows the timeline's rows, its Up/Down/Home/End navigation and the
+authoring track list. It is view state: it never changes the sequence and
+never adds an undo entry. Hidden tracks keep their keys and selection.
+
+**Waveforms.** Audio and spatial audio sections draw their sound's waveform in
+their row. Each sound is decoded once, on a worker thread, one sound at a time,
+into a min/max pyramid kept per sound name; the frame never decodes audio
+(`editor.seq_waveform` decodes on the call when the sound is not cached yet). A column reads the coarsest level that fits its
+time span, so drawing costs the same at any zoom and follows the section's
+offset and time scale. Columns stop where the sound ends. A sound the editor
+cannot find or decode draws no waveform.
+
+| Method | Params | Result |
+|---|---|---|
+| `editor.seq_drop` | `entity` (an Outliner entity id) **or** `prefab` (a `.prefab.ron`/`.variant.ron` path); `time` (default: the playhead); `player` | `{binding, created, spawnable, time, track, keys:[{track, property, time, created}]}` |
+| `editor.seq_track_filter` | `text`, `kinds` (kind names), `selected_only`, `keyed_only`, `clear` (resets first); `player`. Omitted fields keep their value. | `{filter:{text, kinds, selected_only, keyed_only}, shown, total, tracks:[{track, name, kind}]}` |
+| `editor.seq_waveform` | `track` (name or index, default the panel's track), `section` (default 0), `max_columns` (1 to 4096, default 256); `player` | `{sound, cached, duration, sample_rate, levels, pixels_per_second, columns, truncated, peaks:[[min, max]]}` (one pair per column at the timeline's zoom, from the section start) |
+
+The filter's kind names are `transform`, `float`, `vec3`, `bool`, `clip`,
+`audio`, `spatial_audio`, `sub`, `video` and `event`. A vec3 track on a
+`transform.*` property is a transform track. An audio track with a spatial
+section is a spatial audio track.
+
+```json
+{"method":"editor.seq_drop","params":{"entity":4294967300,"time":1.5}}
+{"method":"editor.seq_drop","params":{"prefab":"props/crate.prefab.ron","time":0.75}}
+{"method":"editor.seq_track_filter","params":{"text":"cube","kinds":["transform"]}}
+{"method":"editor.seq_track_filter","params":{"clear":true,"keyed_only":true}}
+{"method":"editor.seq_waveform","params":{"track":"music","section":1,"max_columns":512}}
+```
+
+Error codes:
+
+| Code | Meaning |
+|---|---|
+| `seq_drop_bad_time` | The drop time is negative or not finite. |
+| `drop_entity_not_found` | The dropped entity does not exist or is hidden. |
+| `drop_asset_filter` | The dropped asset is not a prefab. |
+| `drop_incompatible_payload` | The timeline cannot use the dragged item. |
+| `seq_filter_bad_kind` | A `kinds` entry is not a kind the filter offers (`fade` is not a track). |
+| `seq_waveform_bad_track` | No track has that name or index. |
+| `seq_waveform_not_audio` | The track is not an audio or spatial audio track. |
+| `seq_waveform_bad_section` | The track has fewer sections than `section`. |
+| `seq_waveform_no_sound` | The section's sound could not be found or decoded. |
+| `seq_curve_no_player` | No sequence player exists. |
+
+`editor.seq_drop` also returns the codes of key and spawnable authoring
+(`seq_key_unreadable`, `seq_binding_empty`, `seq_binding_in_use`, `seq_spawnable_invalid`). A refused drop
+leaves the sequence and the undo stack unchanged. Giving both `entity` and
+`prefab`, or neither, is `invalid_params`. `editor.undo` reverts a drop.
+
+Rust: `seq_tracks::{bind_dropped, check_drop, DroppedItem, unique_binding_name}`,
+`seq_timeline::{drop_time, TrackFilter, track_kind, visible_tracks}`,
+`seq_timeline::filter::{selected_tracks, track_passes, visible_tracks_in}` and
+`seq_timeline::waveform::{WavePeaks, WaveCache, section_columns}`.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+editor.seq_timeline_state {"player": 4294967301}
+```

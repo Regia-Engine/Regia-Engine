@@ -2,7 +2,9 @@
 //! Runtime blend order and local-light looks (ADR-11038).
 use crate::protocol::RpcError;
 use regia_app::prelude::*;
-use regia_render::{MeshRenderer, PointLight, PointLightFalloff, RenderOverride, SpotLight, SpotLightLobes};
+use regia_render::{
+    MeshRenderer, PointLight, PointLightFalloff, RenderOverride, SpotLight, SpotLightLobes, UnlitFog,
+};
 use serde_json::{Value, json};
 
 fn entity(world: &World, params: &Value) -> Result<Entity, RpcError> {
@@ -48,8 +50,10 @@ fn row(world: &World, entity: Entity) -> Value {
         }),
         _ => json!({ "mode": "physical" }),
     };
+    // `UnlitFog` puts an unlit surface through the fog like a lit one, so it reports the lit modes.
+    let unlit_fog = world.get::<UnlitFog>(entity).is_some();
     let fog_mode = world.get::<MeshRenderer>(entity).map(|r| {
-        if !r.material.fog || r.material.unlit {
+        if !r.material.fog || (r.material.unlit && !unlit_fog) {
             "off"
         } else if r.material.alpha_mode == regia_render::ALPHA_ADDITIVE {
             "extinction_only"
@@ -58,7 +62,7 @@ fn row(world: &World, entity: Entity) -> Value {
         }
     });
     json!({ "entity": entity.to_bits(), "sort_bias": regia_render::resolve_render_override(world, entity).map_or(0, |o| o.sort_bias),
-        "spot_lobes": lobes, "point_falloff": falloff, "fog_mode": fog_mode })
+        "spot_lobes": lobes, "point_falloff": falloff, "fog_mode": fog_mode, "unlit_fog": unlit_fog })
 }
 
 pub(crate) fn get(world: &mut World, params: &Value) -> Result<Value, RpcError> {
@@ -143,7 +147,15 @@ pub(crate) fn set(world: &mut World, params: &Value) -> Result<Value, RpcError> 
             Some(next)
         }
     };
+    let unlit_fog = crate::params::opt_bool(params, "unlit_fog")?;
     // Validate the complete request before any write.
+    if let Some(unlit_fog) = unlit_fog {
+        if unlit_fog {
+            world.entity_mut(entity).insert(UnlitFog);
+        } else {
+            world.entity_mut(entity).remove::<UnlitFog>();
+        }
+    }
     if let Some(sort_bias) = sort {
         let mut over = world
             .get::<RenderOverride>(entity)
@@ -200,6 +212,34 @@ mod tests {
         )
         .expect("hard cone");
         assert_eq!(hard["spot_lobes"]["cone_falloff"], 0.0);
+    }
+
+    #[test]
+    fn unlit_fog_round_trips_and_reports_the_lit_fog_mode() {
+        let mut world = World::new();
+        let material = regia_render::CpuMaterial {
+            unlit: true,
+            ..regia_render::CpuMaterial::default()
+        };
+        let mesh = std::sync::Arc::new(regia_render::CpuMesh {
+            vertices: vec![],
+            indices: vec![],
+        });
+        let entity = world
+            .spawn(MeshRenderer::new(mesh, std::sync::Arc::new(material)))
+            .id();
+        let before = get(&mut world, &json!({"entity":entity.to_bits()})).expect("get");
+        assert_eq!(before["unlit_fog"], false);
+        assert_eq!(before["fog_mode"], "off");
+        let on = set(&mut world, &json!({"entity":entity.to_bits(), "unlit_fog":true})).expect("on");
+        assert!(world.get::<UnlitFog>(entity).is_some());
+        assert_eq!(on["unlit_fog"], true);
+        assert_eq!(on["fog_mode"], "full");
+        assert!(set(&mut world, &json!({"entity":entity.to_bits(), "unlit_fog":1})).is_err());
+        assert!(world.get::<UnlitFog>(entity).is_some());
+        let off = set(&mut world, &json!({"entity":entity.to_bits(), "unlit_fog":false})).expect("off");
+        assert!(world.get::<UnlitFog>(entity).is_none());
+        assert_eq!(off["fog_mode"], "off");
     }
 
     #[test]

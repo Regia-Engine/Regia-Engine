@@ -18,6 +18,7 @@ use regia_physics::PhysicsWorld;
 use regia_physics::queries::{QueryFilter, WorldQueries};
 
 use crate::character::CharacterState;
+use crate::crowd_promotion::CrowdCharacterBody;
 use crate::damage::Died;
 
 /// Address of the `PhysicsWorld` resource during a foot-placement window. Null outside it.
@@ -45,13 +46,14 @@ impl GroundProbe for PhysicsGroundProbe {
         if ptr.is_null() {
             return None;
         }
-        // SAFETY: ADR-8388. `publish_physics_probe` stored the address of the live
+        // SAFETY: ADR-8388, ADR-13676. `publish_physics_probe` stored the address of the live
         // `PhysicsWorld` resource, and `clear_physics_probe` clears it before any later writer.
         // Foot placement does not remove that resource. This reads only; it does not write
-        // through the pointer. The Update reader is an exclusive system, so nothing else holds
-        // `&mut PhysicsWorld` then. The PostUpdate window is ordered after the debris writers
-        // and before `apply_animation`; a writer that is not part of that order is outside the
-        // window (see the ADR).
+        // through the pointer. Both the `Update` reader (`prepare_foot_placement`) and the
+        // `PostUpdate` reader (`prepare_pose_foot_placement`) are exclusive `&mut World` systems,
+        // so nothing else holds `&mut PhysicsWorld` concurrently; `clear_physics_probe` clears the
+        // pointer before non-exclusive `apply_animation` runs, and
+        // `regia_physics::PhysicsPostUpdateWriters` is ordered before `publish_physics_probe`.
         #[allow(unsafe_code)]
         let world = unsafe { &*ptr };
         let queries = WorldQueries { world, layers: None };
@@ -106,12 +108,20 @@ pub fn install_physics_ground_probe(world: &mut World) {
 ///
 /// A placement with no character movement component keeps the flag the host set (`None` stays
 /// always active; `Some(false)` stays in the air). The character is `placement.character`, or
-/// the rig entity itself when that is unset.
+/// the rig entity itself when that is unset. On a promoted crowd link whose capsule lives on a
+/// [`CrowdCharacterBody`], a placement that names no other character is pointed at the body, so
+/// it reads the body's state and its probe skips the body's capsule.
 pub fn sync_foot_grounded(
     characters: Query<&CharacterState>,
+    bodies: Query<&CrowdCharacterBody>,
     mut placements: Query<(Entity, &mut FootPlacement)>,
 ) {
     for (entity, mut placement) in &mut placements {
+        if placement.character.is_none_or(|c| c == entity)
+            && let Ok(body) = bodies.get(entity)
+        {
+            placement.character = Some(body.body);
+        }
         let character = placement.character.unwrap_or(entity);
         if let Ok(state) = characters.get(character) {
             placement.grounded = Some(state.grounded);

@@ -29,6 +29,7 @@
 
 mod dir;
 mod path;
+mod preloaded;
 pub mod stats;
 
 use std::future::Future;
@@ -40,11 +41,48 @@ use regia_app::prelude::*;
 
 pub use dir::DirMount;
 pub use path::{MountPoint, VfsPath, VfsPathError, is_reserved_device_name};
+pub use preloaded::PreloadedMount;
 pub use stats::VfsStats;
 
 /// A seekable byte stream returned by [`Vfs::open_stream`].
 pub trait VfsReader: Read + Seek + Send {}
 impl<T: Read + Seek + Send> VfsReader for T {}
+
+/// Process-wide observer for VFS reads and existence probes (ADR-11555).
+///
+/// Installed by `regia_asset::access_trace::install_vfs_hook` so `REGIA_ASSET_TRACE` covers
+/// platform VFS reads and probes without introducing a dependency from `regia_platform` onto
+/// `regia_asset`.
+#[derive(Clone, Copy)]
+pub struct VfsAccessObserver {
+    /// Fast check run before formatting any path; returning `false` avoids allocations.
+    pub is_enabled: fn() -> bool,
+    /// Records one completed VFS access (`operation`, `outcome`, `path`).
+    pub record: fn(&'static str, &'static str, &str),
+}
+
+static ACCESS_OBSERVER: OnceLock<VfsAccessObserver> = OnceLock::new();
+
+/// Installs the process-wide VFS access observer (first call wins). Returns `false` if one was
+/// already installed.
+pub fn set_access_observer(observer: VfsAccessObserver) -> bool {
+    ACCESS_OBSERVER.set(observer).is_ok()
+}
+
+fn vfs_error_outcome(err: &VfsError) -> &'static str {
+    match err {
+        VfsError::NotFound { .. } | VfsError::NotMounted { .. } => "miss",
+        VfsError::Io { source, .. }
+            if matches!(
+                source.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            "miss"
+        }
+        _ => "err",
+    }
+}
 
 /// One entry of [`Vfs::list_dir`].
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -264,6 +302,25 @@ impl Vfs {
             .ok_or_else(|| VfsError::NotMounted { path: path.clone() })
     }
 
+    fn note_access(&self, operation: &'static str, outcome: &'static str, path: &VfsPath) {
+        let Some(observer) = ACCESS_OBSERVER.get() else {
+            return;
+        };
+        if !(observer.is_enabled)() {
+            return;
+        }
+        let display = self
+            .host_path(path)
+            .map(|p| {
+                std::path::absolute(&p)
+                    .unwrap_or(p)
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .unwrap_or_else(|| path.to_string());
+        (observer.record)(operation, outcome, &display);
+    }
+
     /// Reads a whole file.
     pub fn read_sync(&self, path: &VfsPath) -> Result<Arc<[u8]>, VfsError> {
         let _span = tracing::trace_span!("vfs_read", path = %path).entered();
@@ -271,8 +328,15 @@ impl Vfs {
             .backend(path)
             .and_then(|b| b.read(path.relative()).map_err(|e| VfsError::from_io(path, e)));
         match &read {
-            Ok(bytes) => stats::note_open(bytes.len()),
-            Err(_) => stats::note_failed_open(),
+            Ok(bytes) => {
+                stats::note_open(bytes.len());
+                self.note_cache_read(path);
+                self.note_access("vfs", "ok", path);
+            }
+            Err(err) => {
+                stats::note_failed_open();
+                self.note_access("vfs", vfs_error_outcome(err), path);
+            }
         }
         read.map(Arc::from)
     }
@@ -290,13 +354,25 @@ impl Vfs {
             .and_then(|b| b.open(path.relative()).map_err(|e| VfsError::from_io(path, e)));
         match opened {
             Ok(reader) => {
+                self.note_cache_read(path);
                 stats::note_open(0);
+                self.note_access("vfs", "ok", path);
                 Ok(Box::new(stats::CountingReader(reader)))
             }
             Err(e) => {
                 stats::note_failed_open();
+                self.note_access("vfs", vfs_error_outcome(&e), path);
                 Err(e)
             }
+        }
+    }
+
+    fn note_cache_read(&self, path: &VfsPath) {
+        if path.mount() == MountPoint::Cache
+            && let Some(host) = self.host_path(path)
+        {
+            // Best effort: a read-only cache must still be readable.
+            let _ = crate::cache_cap::touch(&host);
         }
     }
 
@@ -328,9 +404,12 @@ impl Vfs {
 
     /// Whether a file or directory exists (false when nothing is mounted).
     pub fn exists(&self, path: &VfsPath) -> bool {
-        self.backend(path)
+        let found = self
+            .backend(path)
             .map(|b| b.exists(path.relative()))
-            .unwrap_or(false)
+            .unwrap_or(false);
+        self.note_access("stat", if found { "ok" } else { "miss" }, path);
+        found
     }
 
     /// Lists a directory, sorted by name.
@@ -350,6 +429,7 @@ impl Vfs {
 /// if it exists, else `<CARGO_MANIFEST_DIR>/assets` if it exists (`cargo run` sets that variable),
 /// else `<exe dir>/assets`.
 #[cfg_attr(target_os = "android", allow(dead_code))]
+#[cfg(any(not(target_arch = "wasm32"), test))]
 pub(crate) fn resolve_assets_root(
     env_assets: Option<PathBuf>,
     exe_dir: Option<PathBuf>,

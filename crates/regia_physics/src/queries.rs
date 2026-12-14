@@ -8,19 +8,19 @@
 //! and an entity predicate. Results carry the owning `Entity`, the hit point, normal and
 //! distance/toi.
 //!
+//! The queries run through the backend seam (the crate-private `backend::QueryOps`); this module validates
+//! inputs, turns the filter into a backend scope and orders multi-hit results.
+//!
 //! Provenance: rapier `QueryPipeline` public API (Apache-2.0) — this module is a mapping layer.
 
-use rapier3d::geometry::{ColliderHandle, Ray};
-use rapier3d::parry::query::ShapeCastOptions;
-use rapier3d::pipeline::QueryFilterFlags;
 use regia_core::math::Vec3;
 use regia_ecs::ecs::system::SystemParam;
 use regia_ecs::prelude::*;
 use regia_scene::Transform;
 
+use crate::backend::{QueryOps, QueryScope, ShapeQuery};
 use crate::components::{ColliderShape, CollisionLayer};
 use crate::layers::PhysicsLayers;
-use crate::step::{shape_axis_rotation, shape_to_shared_shape};
 use crate::world::PhysicsWorld;
 
 /// One ray hit.
@@ -72,71 +72,6 @@ pub struct ClosestPointResult {
     pub distance: f32,
 }
 
-/// Below this distance (meters) the query point counts as on the surface, and the normal comes
-/// from the surface feature instead of the point-to-surface direction.
-const ON_SURFACE: f32 = 1e-6;
-
-/// The outward normal and signed distance from `point` to `collider`'s surface (ADR-7233).
-///
-/// Off the surface the normal is the direction between the point and its projection onto the
-/// boundary (the gradient of the distance; exact for every shape). On the surface it is the
-/// normal of the feature the point lies on (on a triangle mesh, of the triangle the projection
-/// landed on); shapes that report no feature normal fall back to
-/// the direction from the collider's center, then +Y.
-fn surface_normal_and_distance(collider: &rapier3d::geometry::Collider, point: Vec3) -> (Vec3, f32) {
-    let q = crate::convert::to_rapier_vec3(point);
-    let surface = collider.shape().project_point(collider.position(), q, false);
-    let delta = point - crate::convert::from_rapier_vec3(surface.point);
-    let length = delta.length();
-    if length.is_finite() && length > ON_SURFACE {
-        return if surface.is_inside {
-            (-delta / length, -length)
-        } else {
-            (delta / length, length)
-        };
-    }
-    let pose = collider.position();
-    // The projection names the sub-shape the feature belongs to (a mesh's triangle); a mesh picks
-    // its face normal by it, so passing 0 would answer triangle 0's normal anywhere on the mesh.
-    let (projection, feature) = collider.shape().project_point_and_get_feature(pose, q);
-    let local = pose.inverse_transform_point(q);
-    let feature_normal = collider
-        .shape()
-        .feature_normal_at_point(projection.subshape, feature, local)
-        .map(|n| crate::convert::from_rapier_vec3(pose.rotation * n))
-        .filter(|n| n.is_finite() && n.length_squared() > 0.0);
-    let center = crate::convert::from_rapier_vec3(pose.translation);
-    let normal = feature_normal
-        .or_else(|| (point - center).try_normalize())
-        .unwrap_or(Vec3::Y)
-        .normalize_or(Vec3::Y);
-    let distance = if length.is_finite() { 0.0 } else { f32::NAN };
-    (normal, distance)
-}
-
-/// A ray origin deeper than this inside a shape started inside it (meters). An origin on the
-/// surface (within this) keeps its time-of-impact-0 hit: a ray cast from a contact point still
-/// touches that surface.
-const INSIDE_START: f32 = 1.0e-3;
-
-/// Whether `origin` lies deeper than [`INSIDE_START`] inside `collider`.
-fn starts_inside(collider: &rapier3d::geometry::Collider, origin: Vec3) -> bool {
-    let (_, distance) = surface_normal_and_distance(collider, origin);
-    distance.is_finite() && distance < -INSIDE_START
-}
-
-/// The outward normal of a face a ray leaves a shape by: the side of `normal` that points along
-/// `dir`. Parry's hollow cast from inside reports that face with the normal turned back into the
-/// shape (against the ray), which a ground probe would read as a floor under it (ADR-8801).
-fn exit_normal(normal: Vec3, dir: Vec3) -> Vec3 {
-    if normal.dot(dir) < 0.0 { -normal } else { normal }
-}
-
-/// A world-space position in rapier's vector type.
-fn to_rapier_point(v: Vec3) -> rapier3d::math::Vector {
-    crate::convert::to_rapier_vec3(v)
-}
-
 /// Whether a (normalised) ray is castable: finite origin, a non-zero direction and a distance that
 /// is neither NaN nor negative. Anything else is a miss, not a rapier panic or a bogus hit.
 fn valid_ray(origin: Vec3, dir: Vec3, max_distance: f32) -> bool {
@@ -146,6 +81,16 @@ fn valid_ray(origin: Vec3, dir: Vec3, max_distance: f32) -> bool {
 /// Whether a query pose is finite.
 fn valid_pose(pose: &Transform) -> bool {
     pose.translation.is_finite() && pose.rotation.is_finite()
+}
+
+/// Which shape of a collider a query tests (ADR-14719).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum QueryGeometry {
+    /// Every collider's `shape` (the shape the simulation uses).
+    #[default]
+    Simple,
+    /// A collider's `query_shape` where it has one, else its `shape`.
+    Complex,
 }
 
 /// Which colliders a query may hit (specs/15 § 3 `QueryFilter`).
@@ -161,6 +106,7 @@ pub struct QueryFilter<'a> {
     exclude_entities: &'a [Entity],
     #[allow(clippy::type_complexity)]
     predicate: Option<&'a dyn Fn(Entity) -> bool>,
+    geometry: QueryGeometry,
 }
 
 impl<'a> QueryFilter<'a> {
@@ -172,7 +118,21 @@ impl<'a> QueryFilter<'a> {
             exclude_sensors: false,
             exclude_entities: &[],
             predicate: None,
+            geometry: QueryGeometry::Simple,
         }
+    }
+
+    /// Which shape of each collider to test ([`QueryGeometry`], default `Simple`).
+    pub fn geometry(mut self, geometry: QueryGeometry) -> Self {
+        self.geometry = geometry;
+        self
+    }
+
+    /// Whether this filter tests complex query shapes: a hit on an entity whose collider has a
+    /// `query_shape` was answered by that shape exactly when this is `true`
+    /// ([`PhysicsWorld::has_query_shape`]).
+    pub fn is_complex(&self) -> bool {
+        self.geometry == QueryGeometry::Complex
     }
 
     /// The query belongs to this layer (selects a query-matrix row).
@@ -383,49 +343,27 @@ pub struct WorldQueries<'a> {
 }
 
 impl WorldQueries<'_> {
-    /// The group mask for a query (query matrix row of `from` ∩ requested mask).
-    fn query_groups(&self, filter: &QueryFilter<'_>) -> rapier3d::geometry::InteractionGroups {
-        match self.layers {
-            Some(layers) => layers.query_groups(filter.from_layer.as_ref(), filter.layer_mask),
-            None => rapier3d::geometry::InteractionGroups::all(),
-        }
-    }
-
-    /// Runs `f` with a query-pipeline view restricted by `filter`.
+    /// Runs `f` with the backend scope of `filter`: the layer table's query groups (query matrix
+    /// row of `from` ∩ requested mask), sensor exclusion, and the entity filter.
     ///
-    /// A collider with no entity (a raw rapier collider inserted outside the ECS sync, a
+    /// A collider with no entity (a raw collider inserted outside the ECS sync, a
     /// `destruction::add_fixed_box` wall, a destruction collider before its entity spawns) is
     /// never a candidate: every query reports entities, so such a collider closest to the query
     /// used to turn a single-hit query into a miss instead of letting the next collider answer
     /// (ADR-7417). The multi-hit queries already skipped it.
-    fn with_pipeline<T>(
-        &self,
-        filter: &QueryFilter<'_>,
-        f: impl FnOnce(&rapier3d::pipeline::QueryPipeline<'_>) -> T,
-    ) -> T {
-        let entity_allowed = |handle: ColliderHandle| -> bool {
-            let Some(entity) = self.world.entity_of_collider(handle) else {
-                return false;
-            };
+    fn with_scope<T>(&self, filter: &QueryFilter<'_>, f: impl FnOnce(&QueryScope<'_>) -> T) -> T {
+        let allow = |entity: Entity| -> bool {
             !filter.exclude_entities.contains(&entity) && filter.predicate.map(|p| p(entity)).unwrap_or(true)
         };
-        let pred =
-            move |handle: ColliderHandle, _collider: &rapier3d::geometry::Collider| entity_allowed(handle);
-        let predicate: &dyn Fn(rapier3d::geometry::ColliderHandle, &rapier3d::geometry::Collider) -> bool =
-            &pred;
-        let rapier_filter = rapier3d::pipeline::QueryFilter {
-            flags: if filter.exclude_sensors {
-                QueryFilterFlags::EXCLUDE_SENSORS
-            } else {
-                QueryFilterFlags::empty()
-            },
-            groups: Some(self.query_groups(filter)),
-            exclude_collider: None,
-            exclude_rigid_body: None,
-            predicate: Some(predicate),
+        let scope = QueryScope {
+            layers: self.layers,
+            from_layer: filter.from_layer.as_ref(),
+            layer_mask: filter.layer_mask,
+            exclude_sensors: filter.exclude_sensors,
+            complex: filter.is_complex(),
+            allow: &allow,
         };
-        let pipeline = self.world.query_pipeline(rapier_filter);
-        f(&pipeline)
+        f(&scope)
     }
 
     /// Casts a ray; returns the closest hit (or `None`).
@@ -447,56 +385,14 @@ impl WorldQueries<'_> {
         if !valid_ray(origin, dir, max_distance) {
             return None;
         }
-        let ray = Ray::new(to_rapier_point(origin), crate::convert::to_rapier_vec3(dir));
-        self.with_pipeline(&filter, |pipeline| {
-            let inside = |handle: ColliderHandle| {
-                pipeline
-                    .colliders
-                    .get(handle)
-                    .is_some_and(|collider| starts_inside(collider, origin))
-            };
-            let mut best = pipeline.cast_ray_and_get_normal(&ray, max_distance, true);
-            // Whether `best` is the face the ray leaves its starting shape by.
-            let mut exit = false;
-            // A solid cast that starts inside a shape stops at once (time of impact 0 at the
-            // origin). Cast on, hollow, to the first surface the ray crosses.
-            if best
-                .as_ref()
-                .is_some_and(|(handle, hit)| hit.time_of_impact <= INSIDE_START && inside(*handle))
-            {
-                best = pipeline.cast_ray_and_get_normal(&ray, max_distance, false);
-                // The hollow cast reports the face the ray leaves by with a normal that points
-                // back into the shape. A nearer hit on another shape is an entry and keeps its
-                // outward normal.
-                exit = best.as_ref().is_some_and(|(handle, _)| inside(*handle));
-            }
-            // ADR-8715: a vertical ray exactly on a heightfield cell line can miss in parry;
-            // a nearer rescued heightfield hit (an entry) replaces the pipeline's answer.
-            for (handle, toi, normal) in heightfield_line_hits(pipeline, &ray, max_distance) {
-                if best.as_ref().is_none_or(|(_, hit)| toi < hit.time_of_impact) {
-                    best = Some((
-                        handle,
-                        rapier3d::parry::query::RayIntersection::new(
-                            toi,
-                            normal,
-                            rapier3d::parry::shape::FeatureId::Unknown,
-                        ),
-                    ));
-                    exit = false;
-                }
-            }
-            let (handle, hit) = best?;
-            let mut normal = crate::convert::from_rapier_vec3(hit.normal);
-            if exit {
-                normal = exit_normal(normal, dir);
-            }
-            let entity = self.world.entity_of_collider(handle)?;
-            Some(RaycastHit {
-                entity,
-                point: origin + dir * hit.time_of_impact,
-                normal,
-                distance: hit.time_of_impact,
-            })
+        let hit = self.with_scope(&filter, |scope| {
+            self.world.ray_closest(scope, origin, dir, max_distance)
+        })?;
+        Some(RaycastHit {
+            entity: hit.entity,
+            point: origin + dir * hit.toi,
+            normal: hit.normal,
+            distance: hit.toi,
         })
     }
 
@@ -555,62 +451,25 @@ impl WorldQueries<'_> {
         if !valid_ray(origin, dir, max_distance) {
             return Vec::new();
         }
-        let ray = Ray::new(to_rapier_point(origin), crate::convert::to_rapier_vec3(dir));
-        self.with_pipeline(&filter, |pipeline| {
-            let rescued = heightfield_line_hits(pipeline, &ray, max_distance)
-                .into_iter()
-                .map(|(handle, toi, normal)| {
-                    (
-                        handle,
-                        rapier3d::parry::query::RayIntersection::new(
-                            toi,
-                            normal,
-                            rapier3d::parry::shape::FeatureId::Unknown,
-                        ),
-                    )
-                });
-            let mut hits: Vec<(RaycastHit, (u32, u32))> = pipeline
-                .intersect_ray(ray, max_distance, true)
-                .map(|(handle, _collider, hit)| (handle, hit))
-                .chain(rescued)
-                .filter_map(|(handle, hit)| {
-                    let entity = self.world.entity_of_collider(handle)?;
-                    let (hit, normal) = if hit.time_of_impact <= INSIDE_START
-                        && let Some(collider) = pipeline.colliders.get(handle)
-                        && starts_inside(collider, origin)
-                    {
-                        // The face this shape is left by; its normal points out, along the ray.
-                        let exit = collider.shape().cast_ray_and_get_normal(
-                            collider.position(),
-                            &ray,
-                            max_distance,
-                            false,
-                        )?;
-                        (
-                            exit,
-                            exit_normal(crate::convert::from_rapier_vec3(exit.normal), dir),
-                        )
-                    } else {
-                        (hit, crate::convert::from_rapier_vec3(hit.normal))
-                    };
-                    let point = origin + dir * hit.time_of_impact;
-                    if !hit.time_of_impact.is_finite() || !normal.is_finite() || !point.is_finite() {
-                        return None;
-                    }
-                    Some((
-                        RaycastHit {
-                            entity,
-                            point,
-                            normal,
-                            distance: hit.time_of_impact,
-                        },
-                        handle.into_raw_parts(),
-                    ))
-                })
-                .collect();
-            hits.sort_by(|a, b| a.0.distance.total_cmp(&b.0.distance).then(a.1.cmp(&b.1)));
-            hits.into_iter().map(|(hit, _)| hit).collect()
-        })
+        let mut hits: Vec<(RaycastHit, (u32, u32))> = self
+            .with_scope(&filter, |scope| {
+                self.world.ray_all(scope, origin, dir, max_distance)
+            })
+            .into_iter()
+            .map(|hit| {
+                (
+                    RaycastHit {
+                        entity: hit.entity,
+                        point: origin + dir * hit.toi,
+                        normal: hit.normal,
+                        distance: hit.toi,
+                    },
+                    (hit.collider.raw, hit.collider.generation),
+                )
+            })
+            .collect();
+        hits.sort_by(|a, b| a.0.distance.total_cmp(&b.0.distance).then(a.1.cmp(&b.1)));
+        hits.into_iter().map(|(hit, _)| hit).collect()
     }
 
     /// Casts `shape` from `from` along `direction` (up to `max_distance` metres).
@@ -625,28 +484,20 @@ impl WorldQueries<'_> {
         if !valid_pose(&from) || !direction.is_finite() || max_distance.is_nan() || max_distance < 0.0 {
             return None;
         }
-        let Some(shared) = shape_to_shared_shape(shape) else {
+        let dir = direction.normalize_or_zero();
+        let pose = (from.translation, from.rotation);
+        let cast = self.with_scope(&filter, |scope| {
+            self.world.shape_cast(scope, shape, pose, dir, max_distance)
+        });
+        let ShapeQuery::Done(hit) = cast else {
             tracing::warn!(target: "regia_physics", "shapecast with an invalid shape; reporting no hit");
             return None;
         };
-        let axis_rot = shape_axis_rotation(shape);
-        let pose = crate::convert::to_rapier_pose(from.translation, from.rotation * axis_rot);
-        let velocity = crate::convert::to_rapier_vec3(direction.normalize_or_zero());
-        let options = ShapeCastOptions {
-            max_time_of_impact: max_distance,
-            target_distance: 0.0,
-            stop_at_penetration: true,
-            compute_impact_geometry_on_penetration: true,
-        };
-        self.with_pipeline(&filter, |pipeline| {
-            let (handle, hit) = pipeline.cast_shape(&pose, velocity, &*shared, options)?;
-            let entity = self.world.entity_of_collider(handle)?;
-            Some(ShapeCastHitInfo {
-                entity,
-                point: crate::convert::from_rapier_vec3(hit.witness1),
-                normal: crate::convert::from_rapier_vec3(hit.normal1),
-                time_of_impact: hit.time_of_impact,
-            })
+        hit.map(|hit| ShapeCastHitInfo {
+            entity: hit.entity,
+            point: hit.point,
+            normal: hit.normal,
+            time_of_impact: hit.toi,
         })
     }
 
@@ -660,17 +511,8 @@ impl WorldQueries<'_> {
         if !min.is_finite() || !max.is_finite() {
             return Vec::new();
         }
-        let aabb = rapier3d::parry::bounding_volume::Aabb::new(
-            crate::convert::to_rapier_vec3(min),
-            crate::convert::to_rapier_vec3(max),
-        );
-        let mut hits: Vec<(ColliderHandle, Entity)> = self.with_pipeline(&filter, |pipeline| {
-            pipeline
-                .intersect_aabb_conservative(aabb)
-                .filter_map(|(handle, _collider)| self.world.entity_of_collider(handle).map(|e| (handle, e)))
-                .collect()
-        });
-        hits.sort_by_key(|(handle, _)| handle.into_raw_parts());
+        let mut hits = self.with_scope(&filter, |scope| self.world.overlap_box(scope, min, max));
+        hits.sort_by_key(|(collider, _)| (collider.raw, collider.generation));
         hits.into_iter().map(|(_, entity)| entity).collect()
     }
 
@@ -682,19 +524,13 @@ impl WorldQueries<'_> {
         if !valid_pose(&pose) {
             return Vec::new();
         }
-        let Some(shared) = shape_to_shared_shape(shape) else {
+        let pose = (pose.translation, pose.rotation);
+        let found = self.with_scope(&filter, |scope| self.world.overlap_shape(scope, shape, pose));
+        let ShapeQuery::Done(mut hits) = found else {
             tracing::warn!(target: "regia_physics", "overlap with an invalid shape; reporting no overlaps");
             return Vec::new();
         };
-        let axis_rot = shape_axis_rotation(shape);
-        let rapier_pose = crate::convert::to_rapier_pose(pose.translation, pose.rotation * axis_rot);
-        let mut hits: Vec<(ColliderHandle, Entity)> = self.with_pipeline(&filter, |pipeline| {
-            pipeline
-                .intersect_shape(rapier_pose, &*shared)
-                .filter_map(|(handle, _collider)| self.world.entity_of_collider(handle).map(|e| (handle, e)))
-                .collect()
-        });
-        hits.sort_by_key(|(handle, _)| handle.into_raw_parts());
+        hits.sort_by_key(|(collider, _)| (collider.raw, collider.generation));
         hits.into_iter().map(|(_, entity)| entity).collect()
     }
 
@@ -709,135 +545,17 @@ impl WorldQueries<'_> {
         if !point.is_finite() || max_distance.is_nan() || max_distance < 0.0 {
             return None;
         }
-        self.with_pipeline(&filter, |pipeline| {
-            let (handle, projection) =
-                pipeline.project_point(crate::convert::to_rapier_vec3(point), max_distance, true)?;
-            let entity = self.world.entity_of_collider(handle)?;
-            let collider = self.world.colliders.get(handle)?;
-            let (normal, distance) = surface_normal_and_distance(collider, point);
-            if !distance.is_finite() {
-                return None;
-            }
-            Some(ClosestPointResult {
-                entity,
-                point: crate::convert::from_rapier_vec3(projection.point),
-                is_inside: projection.is_inside,
-                normal,
-                distance,
-            })
+        let hit = self.with_scope(&filter, |scope| {
+            self.world.closest_point(scope, point, max_distance)
+        })?;
+        Some(ClosestPointResult {
+            entity: hit.entity,
+            point: hit.point,
+            is_inside: hit.is_inside,
+            normal: hit.normal,
+            distance: hit.distance,
         })
     }
-}
-
-/// Inclusive barycentric slack of [`heightfield_vertical_hit`] (fraction of a triangle): a ray on a
-/// shared edge belongs to both triangles, whatever way their coordinates round.
-const HEIGHTFIELD_EDGE_SLACK: f32 = 1.0e-5;
-
-/// Heightfield hits parry's own ray cast missed for a vertical ray (ADR-8715): for every
-/// heightfield collider the ray's vertical line passes through (the pipeline's filter applies)
-/// whose `cast_ray` reports nothing, [`heightfield_vertical_hit`]'s answer, as
-/// `(collider, time of impact, world normal)`. Empty for a ray that is not exactly vertical, so
-/// every other query is the pipeline's, bit for bit.
-fn heightfield_line_hits(
-    pipeline: &rapier3d::pipeline::QueryPipeline<'_>,
-    ray: &Ray,
-    max_toi: f32,
-) -> Vec<(ColliderHandle, f32, rapier3d::parry::math::Vector)> {
-    use rapier3d::parry::bounding_volume::Aabb;
-    let (o, d) = (ray.origin, ray.dir);
-    if d.x != 0.0 || d.z != 0.0 || d.y == 0.0 {
-        return Vec::new();
-    }
-    // The vertical segment's box; `max_toi` may be infinite (an infinite box edge is fine, a
-    // `0 * inf` would not be, so the box is built per axis).
-    let (lo, hi) = if d.y < 0.0 {
-        (o.y - max_toi, o.y)
-    } else {
-        (o.y, o.y + max_toi)
-    };
-    let aabb = Aabb::new(
-        rapier3d::parry::math::Vector::new(o.x, lo, o.z),
-        rapier3d::parry::math::Vector::new(o.x, hi, o.z),
-    );
-    let mut out = Vec::new();
-    for (handle, collider) in pipeline.intersect_aabb_conservative(aabb) {
-        let Some(field) = collider.shape().as_heightfield() else {
-            continue;
-        };
-        if collider
-            .shape()
-            .cast_ray(collider.position(), ray, max_toi, true)
-            .is_some()
-        {
-            continue;
-        }
-        if let Some((toi, normal)) = heightfield_vertical_hit(field, collider.position(), ray, max_toi) {
-            out.push((handle, toi, normal));
-        }
-    }
-    out
-}
-
-/// The nearest hit of a ray that is vertical in `field`'s frame, from the triangles of the 3 x 3
-/// cells around it, with an inclusive barycentric test (ADR-8715). parry 0.31 tests only the one
-/// cell its `cell_at_point` picks for such a ray, and that pick and the triangles' own edge
-/// coordinates round apart: a ray exactly on a cell line (every simulation sample of a
-/// grid-origin map, ADR-8179) missed about one time in four. `(time of impact, world normal
-/// facing the ray)`; `None` off the field, over a removed cell, or outside `0..=max_toi`.
-fn heightfield_vertical_hit(
-    field: &rapier3d::parry::shape::HeightField,
-    pose: &rapier3d::parry::math::Pose,
-    ray: &Ray,
-    max_toi: f32,
-) -> Option<(f32, rapier3d::parry::math::Vector)> {
-    let local = ray.inverse_transform_by(pose);
-    let (o, d) = (local.origin, local.dir);
-    if d.x != 0.0 || d.z != 0.0 || d.y == 0.0 {
-        return None;
-    }
-    let half = field.scale() * 0.5;
-    if o.x.abs() > half.x || o.z.abs() > half.z {
-        return None;
-    }
-    let (i, j) = field.closest_cell_at_point(o);
-    let mut best: Option<(f32, rapier3d::parry::math::Vector)> = None;
-    for ci in i.saturating_sub(1)..=i + 1 {
-        for cj in j.saturating_sub(1)..=j + 1 {
-            let (first, second) = field.triangles_at(ci, cj);
-            for tri in [first, second].into_iter().flatten() {
-                let Some(y) = vertical_height(&tri, o.x, o.z) else {
-                    continue;
-                };
-                let toi = (y - o.y) / d.y;
-                if !(0.0..=max_toi).contains(&toi) || best.is_some_and(|(b, _)| b <= toi) {
-                    continue;
-                }
-                let Some(n) = tri.normal() else {
-                    continue;
-                };
-                let n = if n.dot(d) > 0.0 { -n } else { n };
-                best = Some((toi, pose.transform_vector(n)));
-            }
-        }
-    }
-    best
-}
-
-/// The height of `tri` over `(x, z)`, if the point is inside its XZ projection (edges
-/// included, with [`HEIGHTFIELD_EDGE_SLACK`]); `None` for a triangle seen edge-on from above.
-fn vertical_height(tri: &rapier3d::parry::shape::Triangle, x: f32, z: f32) -> Option<f32> {
-    let (a, b, c) = (tri.a, tri.b, tri.c);
-    let area = (b.x - a.x) * (c.z - a.z) - (c.x - a.x) * (b.z - a.z);
-    if area.abs() <= f32::EPSILON * (b.x - a.x).abs().max((c.z - a.z).abs()).max(1.0) {
-        return None;
-    }
-    let wa = ((b.x - x) * (c.z - z) - (c.x - x) * (b.z - z)) / area;
-    let wb = ((c.x - x) * (a.z - z) - (a.x - x) * (c.z - z)) / area;
-    let wc = 1.0 - wa - wb;
-    if wa < -HEIGHTFIELD_EDGE_SLACK || wb < -HEIGHTFIELD_EDGE_SLACK || wc < -HEIGHTFIELD_EDGE_SLACK {
-        return None;
-    }
-    Some(wa * a.y + wb * b.y + wc * c.y)
 }
 
 #[cfg(test)]
@@ -852,6 +570,7 @@ mod tests {
         assert!(!f.exclude_sensors);
         assert!(f.exclude_entities.is_empty());
         assert!(f.predicate.is_none());
+        assert_eq!(f.geometry, QueryGeometry::Simple);
     }
 
     #[test]

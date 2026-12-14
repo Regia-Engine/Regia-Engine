@@ -499,6 +499,7 @@ fn frame_of<I: Clone>(
         delay_from: meta.map_or(delay.1, |m| m.delay_from),
         membership: meta.map_or_else(Vec::new, |m| m.membership.clone()),
         match_end: meta.is_some_and(|m| m.match_end),
+        control: Vec::new(),
     }
 }
 

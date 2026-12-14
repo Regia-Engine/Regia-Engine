@@ -39,6 +39,23 @@ pub enum Falloff {
     Hard,
 }
 
+impl Falloff {
+    /// Computes the weight at a distance divided by the brush radius. Distances outside the
+    /// footprint, including invalid distances, return zero.
+    #[must_use]
+    pub fn weight(self, normalized_distance: f32) -> f32 {
+        if !(0.0..=1.0).contains(&normalized_distance) {
+            return 0.0;
+        }
+        let t = 1.0 - normalized_distance;
+        match self {
+            Self::Linear => t,
+            Self::Smooth => t * t * (3.0 - 2.0 * t),
+            Self::Hard => 1.0,
+        }
+    }
+}
+
 /// A color channel of [`MapEdit::FromVertexColor`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -205,12 +222,7 @@ fn edited(
                 if d > *radius {
                     continue;
                 }
-                let t = 1.0 - d / radius;
-                let w = match falloff {
-                    Falloff::Linear => t,
-                    Falloff::Smooth => t * t * (3.0 - 2.0 * t),
-                    Falloff::Hard => 1.0,
-                } * strength;
+                let w = falloff.weight(d / radius) * strength;
                 out[i] = if w >= 1.0 {
                     value
                 } else {

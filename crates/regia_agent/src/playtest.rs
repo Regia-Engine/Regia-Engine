@@ -7,8 +7,9 @@ use std::time::{Duration, Instant};
 use crossbeam_channel::Sender;
 use regia_app::prelude::*;
 use regia_platform::{
-    BackPressed, ButtonState, CursorMoved, KeyboardInput, MouseButton, MouseButtonInput, MouseWheel,
-    PrimaryWindow, TouchInput, TouchPhase, WheelUnit,
+    BackPressed, ButtonState, CursorMoved, GamepadAxis, GamepadAxisChanged, GamepadButton,
+    GamepadButtonChanged, GamepadConnected, GamepadDisconnected, KeyboardInput, MouseButton,
+    MouseButtonInput, MouseWheel, PrimaryWindow, TouchInput, TouchPhase, WheelUnit,
 };
 use serde_json::{Value, json};
 
@@ -367,12 +368,13 @@ fn event_number(event: &Value, key: &str) -> Result<f64, RpcError> {
 /// Reads every optional field of a raw input event once, so a wrong-typed field is refused
 /// before the batch writes anything (ADR-2622).
 fn check_event_fields(event: &Value) -> Result<(), RpcError> {
-    for key in ["key", "text", "button", "phase", "state"] {
+    for key in ["key", "text", "button", "phase", "state", "axis", "name"] {
         crate::params::opt_str(event, key)?;
     }
     crate::params::opt_u64(event, "id")?;
+    crate::params::opt_u64(event, "pad")?;
     let scancode = crate::params::opt_u64(event, "scancode")?;
-    for key in ["x", "y", "dx", "dy"] {
+    for key in ["x", "y", "dx", "dy", "value"] {
         crate::params::opt_f64(event, key)?;
     }
     // A physical key is a scancode. Text on that event is refused before the batch writes
@@ -393,6 +395,187 @@ fn check_event_fields(event: &Value) -> Result<(), RpcError> {
         return Err(RpcError::invalid_params("`pressure` must be 0..=1"));
     }
     Ok(())
+}
+
+/// Device id of injected pad 0 (`gamepad_*` events of `play.inject_input`); pad `n` is this plus
+/// `n`. No backend hands out ids in this range, so an injected pad never merges with a real one.
+pub const INJECTED_PAD_DEVICE: u64 = 0x494e_4a50_4144_0000;
+/// Number of injected pads (`pad` is `0..INJECTED_PADS`).
+pub const INJECTED_PADS: u64 = 16;
+
+/// Every standard-layout button, for name lookup.
+const PAD_BUTTONS: [GamepadButton; 17] = [
+    GamepadButton::South,
+    GamepadButton::East,
+    GamepadButton::West,
+    GamepadButton::North,
+    GamepadButton::LeftShoulder,
+    GamepadButton::RightShoulder,
+    GamepadButton::LeftTrigger,
+    GamepadButton::RightTrigger,
+    GamepadButton::LeftStick,
+    GamepadButton::RightStick,
+    GamepadButton::DPadUp,
+    GamepadButton::DPadDown,
+    GamepadButton::DPadLeft,
+    GamepadButton::DPadRight,
+    GamepadButton::Start,
+    GamepadButton::Select,
+    GamepadButton::Mode,
+];
+
+/// Every standard-layout axis, for name lookup.
+const PAD_AXES: [GamepadAxis; 8] = [
+    GamepadAxis::LeftStickX,
+    GamepadAxis::LeftStickY,
+    GamepadAxis::RightStickX,
+    GamepadAxis::RightStickY,
+    GamepadAxis::LeftTrigger,
+    GamepadAxis::RightTrigger,
+    GamepadAxis::DPadX,
+    GamepadAxis::DPadY,
+];
+
+/// A name compared without case and underscores: `DPadUp`, `dpad_up` and `DPAD_UP` match.
+fn name_key(name: &str) -> String {
+    name.chars()
+        .filter(|c| *c != '_')
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+/// A gamepad message parsed from one `gamepad_*` event.
+#[derive(Debug, Clone, PartialEq)]
+enum PadMessage {
+    Connected(GamepadConnected),
+    Disconnected(GamepadDisconnected),
+    Button(GamepadButtonChanged),
+    Axis(GamepadAxisChanged),
+}
+
+/// Whether `kind` is one of the gamepad event types (they need no window).
+fn is_pad_event(kind: Option<&str>) -> bool {
+    matches!(
+        kind,
+        Some("gamepad_button" | "gamepad_axis" | "gamepad_connect" | "gamepad_disconnect")
+    )
+}
+
+/// Parses event `i`, a `gamepad_*` event: `pad` (default 0), and `button`/`state`/`value`,
+/// `axis`/`value` or `name`.
+fn pad_message(i: usize, event: &Value) -> Result<PadMessage, RpcError> {
+    let pad = crate::params::opt_u64(event, "pad")?.unwrap_or(0);
+    if pad >= INJECTED_PADS {
+        return Err(RpcError::invalid_params(format!(
+            "event {i}: `pad` must be 0..{INJECTED_PADS}"
+        )));
+    }
+    let device = INJECTED_PAD_DEVICE + pad;
+    let value = crate::params::opt_f64(event, "value")?;
+    if value.is_some_and(|v| !v.is_finite()) {
+        return Err(RpcError::invalid_params(format!(
+            "event {i}: `value` must be finite"
+        )));
+    }
+    Ok(match crate::params::opt_str(event, "type")? {
+        Some("gamepad_connect") => PadMessage::Connected(GamepadConnected {
+            device,
+            name: crate::params::opt_str(event, "name")?
+                .unwrap_or("gamepad")
+                .to_owned(),
+        }),
+        Some("gamepad_disconnect") => PadMessage::Disconnected(GamepadDisconnected { device }),
+        Some("gamepad_button") => {
+            let name = crate::params::opt_str(event, "button")?.ok_or_else(|| {
+                RpcError::invalid_params(format!(
+                    "event {i}: gamepad_button needs `button` (south, dpad_up, start...)"
+                ))
+            })?;
+            let key = name_key(name);
+            let button = PAD_BUTTONS
+                .iter()
+                .copied()
+                .find(|b| name_key(&format!("{b:?}")) == key)
+                .ok_or_else(|| {
+                    RpcError::invalid_params(format!("event {i}: unknown gamepad button {name:?}"))
+                })?;
+            if value.is_some_and(|v| !(0.0..=1.0).contains(&v)) {
+                return Err(RpcError::invalid_params(format!(
+                    "event {i}: a button `value` must be 0..=1"
+                )));
+            }
+            let state = match (crate::params::opt_str(event, "state")?, value) {
+                (Some(_), _) => state_of(event)?,
+                (None, Some(v)) if v <= f64::from(regia_input::BUTTON_THRESHOLD) => ButtonState::Released,
+                (None, _) => ButtonState::Pressed,
+            };
+            let value = value.map_or(if state == ButtonState::Pressed { 1.0 } else { 0.0 }, |v| {
+                v as f32
+            });
+            PadMessage::Button(GamepadButtonChanged {
+                device,
+                button,
+                state,
+                value,
+            })
+        }
+        Some("gamepad_axis") => {
+            let name = crate::params::opt_str(event, "axis")?.ok_or_else(|| {
+                RpcError::invalid_params(format!(
+                    "event {i}: gamepad_axis needs `axis` (left_stick_x, right_trigger...)"
+                ))
+            })?;
+            let key = name_key(name);
+            let axis = PAD_AXES
+                .iter()
+                .copied()
+                .find(|a| name_key(&format!("{a:?}")) == key)
+                .ok_or_else(|| {
+                    RpcError::invalid_params(format!("event {i}: unknown gamepad axis {name:?}"))
+                })?;
+            let value = value
+                .ok_or_else(|| RpcError::invalid_params(format!("event {i}: gamepad_axis needs `value`")))?;
+            let range = match axis {
+                GamepadAxis::LeftTrigger | GamepadAxis::RightTrigger => 0.0..=1.0,
+                _ => -1.0..=1.0,
+            };
+            if !range.contains(&value) {
+                return Err(RpcError::invalid_params(format!(
+                    "event {i}: {name} `value` must be {}..={}",
+                    range.start(),
+                    range.end()
+                )));
+            }
+            PadMessage::Axis(GamepadAxisChanged {
+                device,
+                axis,
+                value: value as f32,
+            })
+        }
+        other => {
+            return Err(RpcError::invalid_params(format!(
+                "event {i}: {other:?} is not a gamepad event"
+            )));
+        }
+    })
+}
+
+/// Writes one parsed gamepad message.
+fn write_pad_message(world: &mut World, message: PadMessage) {
+    match message {
+        PadMessage::Connected(m) => {
+            world.write_message(m);
+        }
+        PadMessage::Disconnected(m) => {
+            world.write_message(m);
+        }
+        PadMessage::Button(m) => {
+            world.write_message(m);
+        }
+        PadMessage::Axis(m) => {
+            world.write_message(m);
+        }
+    }
 }
 
 fn primary_window(world: &mut World) -> Result<Entity, RpcError> {
@@ -443,17 +626,33 @@ pub(crate) fn inject_input(world: &mut World, params: &Value) -> Result<Value, R
         ));
     }
     // Validate the whole batch before writing anything, so a rejected call injects nothing.
+    let mut window_events = false;
+    let mut pad_events = false;
     for (i, e) in events.iter().enumerate() {
         check_event_fields(e)?;
         let kind = crate::params::opt_str(e, "type")?;
+        if is_pad_event(kind) {
+            pad_message(i, e)?;
+            pad_events = true;
+            continue;
+        }
         if !matches!(
             kind,
             Some("key" | "mouse_button" | "cursor" | "wheel" | "touch" | "back")
         ) {
             return Err(RpcError::invalid_params(format!(
-                "event {i}: unknown type {kind:?} (key, mouse_button, cursor, wheel, touch, back)"
+                "event {i}: unknown type {kind:?} ({EVENT_TYPES})"
             )));
         }
+        window_events = true;
+    }
+    if pad_events && world.get_resource::<Messages<GamepadButtonChanged>>().is_none() {
+        return Err(RpcError::new(
+            crate::protocol::UNSUPPORTED,
+            "play_inject_no_gamepads",
+            "this app reads no gamepads",
+            "gamepad events need regia_input::InputPlugin",
+        ));
     }
     let frame = world.resource::<Time>().frame_count();
     let mut parsed_actions = Vec::with_capacity(actions.len());
@@ -481,10 +680,18 @@ pub(crate) fn inject_input(world: &mut World, params: &Value) -> Result<Value, R
         ));
     }
     if !events.is_empty() {
-        // Raw events target a window; scheduled actions do not need one.
-        let window = primary_window(world)?;
+        // Raw events target a window; gamepad events and scheduled actions do not need one.
+        let window = if window_events {
+            primary_window(world)?
+        } else {
+            Entity::PLACEHOLDER
+        };
         for (i, e) in events.iter().enumerate() {
             match crate::params::opt_str(e, "type")? {
+                kind if is_pad_event(kind) => {
+                    let message = pad_message(i, e)?;
+                    write_pad_message(world, message);
+                }
                 Some("key") => {
                     let scancode = crate::params::opt_u64(e, "scancode")?;
                     let text = crate::params::opt_str(e, "text")?;
@@ -572,7 +779,7 @@ pub(crate) fn inject_input(world: &mut World, params: &Value) -> Result<Value, R
                 }
                 other => {
                     return Err(RpcError::invalid_params(format!(
-                        "event {i}: unknown type {other:?} (key, mouse_button, cursor, wheel, touch, back)"
+                        "event {i}: unknown type {other:?} ({EVENT_TYPES})"
                     )));
                 }
             }
@@ -599,6 +806,10 @@ pub(crate) fn inject_input(world: &mut World, params: &Value) -> Result<Value, R
         "frame": frame,
     }))
 }
+
+/// The raw event types `play.inject_input` accepts, as its errors list them.
+const EVENT_TYPES: &str = "key, mouse_button, cursor, wheel, touch, back, gamepad_button, gamepad_axis, \
+                           gamepad_connect, gamepad_disconnect";
 
 /// Furthest ahead `play.inject_input` schedules an action (about 46 hours at 60 Hz).
 const MAX_SCHEDULE_AHEAD_FRAMES: u64 = 10_000_000;
@@ -708,6 +919,18 @@ fn resource_snapshot(world: &mut World, name: &str) -> Result<Value, String> {
         "QuickDraw2d" => crate::quick::draw2d_snapshot(world),
         "QuickModel" => crate::quick_app::model_snapshot(world),
         "QuickLoop" => crate::quick_app::loop_snapshot(world),
+        "InputRebind" => crate::input_rebind::state(world, &json!({})).map_err(|e| e.message),
+        "Announcer" => {
+            let audio = world
+                .get_resource::<regia_audio::Audio>()
+                .ok_or_else(|| "no Audio in this app".to_owned())?;
+            let playing = audio.announcer_line();
+            let pacing = audio.announcer_pacing(playing.map_or("", |(bank, _)| bank));
+            Ok(
+                json!({"playing_bank": playing.map(|(bank, _)| bank), "playing_line_id": playing.map(|(_, index)| index),
+                "queued": audio.announcer_queued(), "minimum_gap_ms": u64::try_from(pacing.1.as_millis()).unwrap_or(u64::MAX), "gap_remaining_ms": pacing.2 * 1000.0}),
+            )
+        }
         "Time" => {
             let time = world.resource::<Time>();
             Ok(json!({
@@ -750,7 +973,7 @@ fn resource_snapshot(world: &mut World, name: &str) -> Result<Value, String> {
         }
         other => Err(format!(
             "resource {other:?} has no predicate snapshot — supported: GameSettings, StreamStats, \
-             SimCounters, Diagnostics, Time, QuickDraw, QuickDraw2d, QuickModel, QuickLoop, Content, Stage"
+             SimCounters, Diagnostics, Time, QuickDraw, QuickDraw2d, QuickModel, QuickLoop, Content, Stage, InputRebind, Announcer"
         )),
     }
 }
@@ -2063,6 +2286,85 @@ mod tests {
             .map(|f| (f.id, f.pressure))
             .collect();
         assert_eq!(forces, [(3, 0.25)], "only the touch that set a pressure");
+    }
+
+    /// PIE-02 (KI-ED-006): `gamepad_*` events reach the game's `Gamepads` as an injected pad,
+    /// with no window; a bad gamepad event refuses the whole batch; an app without gamepads
+    /// says so.
+    #[test]
+    fn gamepad_events_drive_an_injected_pad_without_a_window() {
+        let mut bare = app();
+        let none = inject_input(
+            bare.world_mut(),
+            &json!({ "events": [{ "type": "gamepad_button", "button": "south" }] }),
+        )
+        .expect_err("no gamepads");
+        assert_eq!(
+            none.data
+                .as_ref()
+                .and_then(|d| d.get("code"))
+                .and_then(Value::as_str),
+            Some("play_inject_no_gamepads")
+        );
+
+        let mut app = app();
+        app.add_plugins(regia_input::InputPlugin::default());
+        app.update();
+        for bad in [
+            json!({ "type": "gamepad_button", "button": "jump" }),
+            json!({ "type": "gamepad_button" }),
+            json!({ "type": "gamepad_button", "button": "south", "value": 2.0 }),
+            json!({ "type": "gamepad_axis", "axis": "left_stick_x" }),
+            json!({ "type": "gamepad_axis", "axis": "left_trigger", "value": -0.5 }),
+            json!({ "type": "gamepad_axis", "axis": "left_stick_x", "value": 0.5, "pad": 16 }),
+            json!({ "type": "gamepad_axis", "axis": "left_stick_x", "value": "far" }),
+        ] {
+            let err = inject_input(
+                app.world_mut(),
+                &json!({ "events": [{ "type": "gamepad_button", "button": "north" }, bad] }),
+            )
+            .expect_err("refused");
+            assert_eq!(err.code, crate::protocol::INVALID_PARAMS, "{bad}");
+        }
+        assert!(
+            app.world()
+                .resource::<Messages<GamepadButtonChanged>>()
+                .is_empty(),
+            "a refused batch writes nothing"
+        );
+
+        let out = inject_input(
+            app.world_mut(),
+            &json!({ "events": [
+                { "type": "gamepad_connect", "pad": 1, "name": "Editor pad" },
+                { "type": "gamepad_button", "pad": 1, "button": "DPadUp" },
+                { "type": "gamepad_button", "pad": 1, "button": "right_trigger", "value": 0.75 },
+                { "type": "gamepad_axis", "pad": 1, "axis": "left_stick_y", "value": -0.5 },
+            ]}),
+        )
+        .expect("injects");
+        assert_eq!(out["injected"], 4);
+        app.update();
+        let device = INJECTED_PAD_DEVICE + 1;
+        let pads = app.world().resource::<regia_input::Gamepads>();
+        assert_eq!(pads.name(device), Some("Editor pad"));
+        assert!(pads.pressed(device, GamepadButton::DPadUp));
+        assert!(pads.pressed(device, GamepadButton::RightTrigger));
+        assert!((pads.axis(device, GamepadAxis::LeftStickY) + 0.5).abs() < 1e-6);
+
+        inject_input(
+            app.world_mut(),
+            &json!({ "events": [
+                { "type": "gamepad_button", "pad": 1, "button": "dpad_up", "state": "released" },
+                { "type": "gamepad_axis", "pad": 1, "axis": "LeftStickY", "value": 0.0 },
+            ]}),
+        )
+        .expect("releases");
+        app.update();
+        let pads = app.world().resource::<regia_input::Gamepads>();
+        assert!(!pads.pressed(device, GamepadButton::DPadUp));
+        assert!(pads.axis(device, GamepadAxis::LeftStickY).abs() < 1e-6);
+        assert_eq!(app.world().resource::<AgentTimeControl>().injected_events, 6);
     }
 
     #[test]

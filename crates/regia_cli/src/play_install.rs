@@ -1706,6 +1706,38 @@ mod tests {
     }
 
     #[test]
+    fn ki_tl_011_an_entry_over_256_mib_is_still_refused() {
+        assert_eq!(MAX_ENTRY_BYTES, 256 * 1024 * 1024);
+        // One ustar header that declares MAX_ENTRY_BYTES + 1 bytes: refused before any data is read.
+        let mut header = [0u8; BLOCK];
+        header[..6].copy_from_slice(b"player");
+        header[100..108].copy_from_slice(b"0000755\0");
+        let size = format!("{:011o}\0", MAX_ENTRY_BYTES + 1);
+        header[124..136].copy_from_slice(size.as_bytes());
+        header[136..148].copy_from_slice(b"00000000000\0");
+        header[156] = b'0';
+        header[257..263].copy_from_slice(b"ustar\0");
+        header[263..265].copy_from_slice(b"00");
+        let sum = format!("{:06o}\0 ", header_sum(&header));
+        header[148..156].copy_from_slice(sum.as_bytes());
+        let mut bytes = header.to_vec();
+        bytes.extend_from_slice(&[0u8; BLOCK * 2]);
+        let tmp = regia_test_utils::TempDir::new("play-gate-entry-limit");
+        let err = unpack_ustar(&bytes, &tmp.join("stage")).expect_err("over-limit entry");
+        assert!(err.contains("larger than the limit"), "{err}");
+        // Exactly at the limit is not refused for size (it fails later as truncated).
+        let size = format!("{:011o}\0", MAX_ENTRY_BYTES);
+        header[124..136].copy_from_slice(size.as_bytes());
+        header[148..156].copy_from_slice(b"        ");
+        let sum = format!("{:06o}\0 ", header_sum(&header));
+        header[148..156].copy_from_slice(sum.as_bytes());
+        let mut bytes = header.to_vec();
+        bytes.extend_from_slice(&[0u8; BLOCK * 2]);
+        let err = unpack_ustar(&bytes, &tmp.join("stage2")).expect_err("truncated");
+        assert!(err.contains("truncated"), "{err}");
+    }
+
+    #[test]
     fn an_archive_path_that_escapes_is_refused() {
         let mut header = [0u8; BLOCK];
         let name = b"../outside";

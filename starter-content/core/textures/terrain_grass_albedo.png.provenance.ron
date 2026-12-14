@@ -1,0 +1,15 @@
+(
+    format_version: 1,
+    asset: "textures/terrain_grass_albedo.png",
+    origin: Generated(
+        generator: "regia_templates:texgen/terrain_grass",
+        seed: 32258,
+        params_hash: "b3:dafe4f5fe875cce33555b07530150917f72b72cac811b9ee8cb6eb36b66dd769",
+    ),
+    license: "CC0-1.0",
+    attribution_required: false,
+    attribution_text: None,
+    copyright_holder: Some("Sphenisca Regia LLC"),
+    created: "2026-12-02",
+    content_hash: "b3:75d3265b5f4d60b8ccf617e1819b67555ad4e022327f8d36890fee8ff25af51c",
+)

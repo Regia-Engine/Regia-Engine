@@ -775,6 +775,7 @@ struct NetAttrs {
     always_admit: bool,
     align_to_view: bool,
     skip_predicting_owner: bool,
+    deliver_while_paused: bool,
     id: Option<String>,
     version: Option<u32>,
     validate: Option<syn::Path>,
@@ -867,6 +868,7 @@ fn net_attrs(attrs: &[syn::Attribute]) -> syn::Result<NetAttrs> {
                 "always_admit" => out.always_admit = net_flag(&meta)?,
                 "align_to_view" => out.align_to_view = net_flag(&meta)?,
                 "skip_predicting_owner" => out.skip_predicting_owner = net_flag(&meta)?,
+                "deliver_while_paused" => out.deliver_while_paused = net_flag(&meta)?,
                 "id" => {
                     let lit = net_str(&meta)?;
                     let v = lit.value();
@@ -911,7 +913,7 @@ fn net_attrs(attrs: &[syn::Attribute]) -> syn::Result<NetAttrs> {
                 }
                 _ => {
                     return Err(meta.error(
-                        "expected `direction`, `channel`, `rate`, `always_admit`, `align_to_view`, `skip_predicting_owner`, `id`, `version`, `validate` or `codec`",
+                        "expected `direction`, `channel`, `rate`, `always_admit`, `align_to_view`, `skip_predicting_owner`, `deliver_while_paused`, `id`, `version`, `validate` or `codec`",
                     ));
                 }
             }
@@ -973,6 +975,11 @@ fn expand_net_message(input: &DeriveInput) -> syn::Result<TokenStream2> {
             items.push(quote! { const #konst: bool = true; });
         }
     }
+    if attrs.deliver_while_paused {
+        items.push(quote! {
+            const WHILE_PAUSED: regia_net::message::PausedDelivery = regia_net::message::PausedDelivery::Deliver;
+        });
+    }
     if let Some(v) = attrs.version {
         items.push(quote! { const VERSION: u32 = #v; });
     }
@@ -1027,7 +1034,8 @@ fn expand_net_message(input: &DeriveInput) -> syn::Result<TokenStream2> {
 /// Type attribute `#[net(..)]` keys: `direction = "to_server" | "to_owner" | "broadcast"`
 /// (required), `channel = "reliable_ordered" | "reliable_unordered" | "unreliable" |
 /// "unreliable_sequenced"`, `rate = "count/per_ticks"`, the flags `always_admit`,
-/// `align_to_view` and `skip_predicting_owner`, `id = ".."` (the stable message id; default:
+/// `align_to_view`, `skip_predicting_owner` and `deliver_while_paused` (chat: delivered during a
+/// multiplayer pause, `WHILE_PAUSED = Deliver`), `id = ".."` (the stable message id; default:
 /// module path plus type name), `version = n` (default 1), `validate = path` (a
 /// `fn(&Self, &ValidateContext) -> Verdict`) and `codec = "manual"` (the type implements
 /// `ReplicateCodec` itself, for example with `#[derive(Replicate)]`).

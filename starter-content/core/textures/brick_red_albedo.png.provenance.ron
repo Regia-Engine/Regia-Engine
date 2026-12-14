@@ -1,0 +1,15 @@
+(
+    format_version: 1,
+    asset: "textures/brick_red_albedo.png",
+    origin: Generated(
+        generator: "regia_templates:texgen/brick_red",
+        seed: 24068,
+        params_hash: "b3:115e55d0f1a6994c2827039ae8ab9c74f11d57f4b452238fdbc3e63f49513b3a",
+    ),
+    license: "CC0-1.0",
+    attribution_required: false,
+    attribution_text: None,
+    copyright_holder: Some("Sphenisca Regia LLC"),
+    created: "2026-12-02",
+    content_hash: "b3:122a33a59d0af329862625bbfc723ecce8834c82e63292ccf946c7b7f8efee04",
+)

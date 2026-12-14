@@ -63,3 +63,12 @@ the events before the cut.
 | `bad_action` | `action` is not `start`, `stop` or `status` |
 | `bad_param` | `open` or `load_crash` is not a boolean, or `file` is not a string |
 | `no_recorder`, `trace_busy`, `trace_not_writing`, `bad_file_name`, `trace_io` | the `telemetry.trace` reasons ([GPU breadcrumbs and trace markers](gpu-breadcrumbs-and-trace.md)) |
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+editor.diagnostics {"tab": "gpu"}
+```

@@ -388,3 +388,13 @@ The DLSS device hooks stay Vulkan-only, so select the DX12 adapter with `REGIA_G
 the DLSS row without `dlss_needs_vulkan`; `render.get_vendor_upscaler` reports `active` as on Vulkan. A frame that
 upscales with DLSS on DX12 submits twice: NGX records on a D3D12 command list of its own, which runs on the render
 queue between the frame's two submits.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+render.get_upscalers
+render.reference_upscale
+```

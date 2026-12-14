@@ -126,3 +126,12 @@ Errors carry `data.code` `F0002` (or `F0003` for an unknown job) and a lowercase
 `golden:<n>` jobs (`agent.golden_test`, [Golden images](goldens.md)) and `gen:<n>` jobs (`gen.run`, `gen.verify`,
 [Generators](generators.md)) answer the same status and cancel. A test run under the protocol never sees
 `REGIA_BLESS` or `REGIA_SKIP_GOLDENS`, in either spelling.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+agent.job_cancel {"job": "tests:1"}
+```

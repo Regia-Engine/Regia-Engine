@@ -42,6 +42,12 @@ show (see [Preview language](#preview-language)).
 | `editor.loc_compile { locales?, strict?, out? }` | Validate the project's locales and write the shipping bundles (`loc/<locale>.ftl` and `loc/index.ron`) under `out` (default `<project>/build`), with the same library call as `regia loc compile`: the same bytes. `locales` picks the locales to ship (default: those of `localization.ron`, else every locale); their fallback chains and the source locale ship too. `strict: true` fails on warnings too. Answers `{ ok, strict, dir, locales, errors, warnings, findings: [{ code, severity, locale, key, file, line, message }] }`. A failed validation writes nothing and answers `ok: false` with the findings (it is a result, not an error). |
 | `editor.loc_set_comment { key, text }` | Set a key's translator context (the comment above its message). Answers `{ key, file, changed, context, undo_depth }`. One undo step; the same text again changes nothing. |
 | `editor.preview_locale { locale? }` | Set the preview language of the edit viewport's UI and of play: `ui.set_locale` on both worlds. `source` (or an empty string) resets; omitted reports. Answers `{ locale, source, locales, edit_world, shown }`: `locale` is the pick (`null` for Source), `shown` the locale the edit world's runtime `Localization` now has. The play world follows the next time the editor draws. Changes no file. |
+| `editor.loc_variants { search?, only_missing?, page?, page_size? }` | Localized asset variants (see [Localized asset variants](#localized-asset-variants)): one row per asset that has a per-locale replacement, `{ base, base_exists, present, missing }` (the target locales that have and lack one), and `coverage: [{ locale, variants, bases, percent }]` per target locale. `search` matches the base path (case-insensitive); `only_missing: true` keeps the rows that lack a locale. Answers `{ source, locales, total, page, pages, page_size, rows, coverage }`. |
+| `editor.loc_variant_create { path, locale }` | Make `locale`'s variant of the asset at `path` (`assets/...`): a copy at `assets/localized/<locale>/<path below assets>`, the path the runtime loads for that locale, with a `.meta` that keeps the base's importer and settings under a new id. Answers `{ variant, base, locale, meta, undo_depth }`. One undo step removes the copy, its `.meta` and the folders it made. |
+| `editor.loc_keys { search?, limit? }` | The keys a text field can show (see [Keys in text fields](#keys-in-text-fields)): `keys: [{ key, value, source_text, text }]`, sorted by key, where `value` is the field value that shows the key (`loc:<key>`) and `text` its text in the preview locale. `search` matches the key, the source text or the text (case-insensitive). `limit` is 1..=500 (default 200). Answers `{ source, locale, total, truncated, keys }`. |
+| `editor.loc_key_new { text, key? }` | Make a key from a text: `key = text` is appended to the source locale's `main.ftl` (else its first file; created when the locale has none). Without `key`, one is made from the text (lowercase words joined by `-`, at most 32 characters, `-2`, `-3`, ... while taken). Answers `{ key, value, file, locale, created, viewport, undo_depth }`; `viewport` is whether the edit world's runtime `Localization` took the message. One undo step. |
+| `editor.loc_key_pick { entity, component, path?, key }` | Set a text field (a `String` in a component) to `loc:<key>`, the key picker's edit. Answers `{ entity, component, path, before, value, key, locale, text, viewport_text, undo_depth }`: `text` is the key's text in the preview locale, `viewport_text` what the edit world's runtime `Localization` resolves the key to (`null` without one). One undo step. |
+| `editor.loc_text_pick { x?, y?, world?, jump?, enabled? }` | The text picker (see [Text picker](#text-picker)). `enabled` turns the viewport hover picker on or off. `x` and `y` (together, UI window pixels) read the runtime UI text there in `world` (`edit` or `play`; default `play` while a session runs, else `edit`). An edit pick answers at once; a play pick is read on the next editor frame (`pending: true`): call again without a point to read it. `jump: true` selects the pick's first key in the panel. Answers `{ enabled, pending, pick, jumped }`; `pick` is `null` or `{ world, entity, name, x, y, text, localized, locale, source_locale, keys: [{ key, args, source, translation }] }`, and `jumped` is `null` or `{ key, locale, page }`. View state: no file, no undo step. |
 
 ## What an edit writes
 
@@ -124,6 +130,48 @@ setting: it writes no file and is not undoable. While a locale other than the so
 key** fields of localized nodes in the UI Designer are read-only (a translation is on screen; edit the source text with
 Source previewing). The picker is a drop-down with a text label, reachable and operable from the keyboard.
 
+## Localized asset variants
+
+An asset can have a replacement per locale at `assets/localized/<locale>/<path>`, the path the runtime's asset loader
+tries first for that locale (`regia_asset::localized`). The panel's **Localized asset variants** section scans
+`assets/localized/` (only that folder, on **Scan variants** and after each change, never per frame) and lists each asset that has
+at least one variant with the target locales it has and lacks, plus a coverage bar per locale (variants made out of
+assets that have any). **Make <locale>** on a missing locale copies the asset there. The Content browser's asset menu has
+**Localized variants**, which lists the locales and makes the missing ones the same way.
+
+A variant gets its own `.meta` (a new id, the base's importer and settings) so it imports like the base. Moving or
+renaming an asset (Content browser, `editor.move_asset`, `editor.rename_asset`) moves its variants along in the same
+undo step; those methods answer `moved_variants: [{ locale, path }]`.
+
+## Keys in text fields
+
+A text field in the Inspector whose value is `loc:<key>` shows the key's text in the preview locale below the field
+(or a note that the project has no such key) and a **Keys...** button. The button, and the field's context menu
+(right-click or Shift+F10), open a key picker: a search box and a list of keys with their texts; a pick sets the field
+to `loc:<key>`. For a field holding plain text, the context menu also has **Make a localization key from this text**:
+it appends a new key with that text to the source locale's file and sets the field to the key, as one undo step. The
+viewport's runtime `Localization` takes the new key at once. Undo restores the file and the field; the runtime keeps
+the message until the panel or play reloads the files.
+
+The picker reads the panel's cached table and reads the files again only when the panel re-reads them, the project
+changes, or the preview locale changes.
+
+## Text picker
+
+With **Text picker** on (a viewport pane's **UI preview** menu, see [Viewport UI preview](editor-ui-preview.md), or
+`editor.loc_text_pick { enabled: true }`), hovering runtime UI text in a viewport pane, in edit or in play, picks it: the
+topmost laid-out node under the pointer that carries text, by the same hit rule the UI's own pointer input uses. The
+pane's point maps onto the world's UI window (window size over pane size). A floating **Text picker** panel shows the
+node, the text as shown and, for each localized span, its key, the source text (the key in the project's source
+locale, with the node's Fluent arguments) and the shown translation (the key in the locale the world shows); a locale
+that does not define the key shows **(not defined)**. A literal text says it has no key. The pick stays when the
+pointer leaves the text, so the panel's buttons can be reached. **Show in Localization** clears the panel's filters
+and search, turns to the key's page, selects its cell in the preview language (else the source locale) and brings the
+panel forward. Closing the floating panel turns the picker off. All of it is view state: no file, no undo step.
+
+The edit world shows runtime UI only when the game's plugins lay it out there; with no laid-out UI an edit pick finds
+nothing (`pick: null`).
+
 ## Errors
 
 Errors are `invalid_params` (or `not_found` for the `*_not_found` codes) with `data.reason`:
@@ -134,23 +182,32 @@ Errors are `invalid_params` (or `not_found` for the `*_not_found` codes) with `d
 | `loc_panel_bad_config` | `localization.ron` does not parse. |
 | `loc_panel_io_failed` | A localization file or directory cannot be read or written. |
 | `loc_panel_locale_not_found` | `locale` is not one of the project's locales. |
-| `loc_panel_key_not_found` | Neither the locale nor the source locale defines `key`; for `editor.loc_set_comment`, the source locale does not. |
+| `loc_panel_key_not_found` | Neither the locale nor the source locale defines `key`; for `editor.loc_set_comment`, the source locale does not; for `editor.loc_key_pick`, the project defines no such key; for a text-picker jump, no locale defines the picked key. |
 | `loc_panel_bad_key` | `key` is not a Fluent message id. |
 | `loc_panel_empty_text` | `text` is empty. |
 | `loc_panel_bad_text` | `text` is not one valid Fluent value (a parse error, or a line that would start an attribute or another message). |
 | `loc_panel_bad_filter` | `filter` is not one of the five names, or the export's `only` is not `all`, `untranslated` or `stale`. |
 | `loc_panel_bad_ratio` | `long_ratio` is below 1. |
-| `loc_panel_bad_page` | `page` is past the last page, or `page_size` is outside 1..=500. |
+| `loc_panel_bad_page` | `page` is past the last page, or `page_size` (`limit` for `editor.loc_keys`) is outside 1..=500. |
 | `loc_panel_no_locales` | Gather found no locale directory. |
 | `loc_panel_gather_failed` | A conversation file does not parse. |
 | `loc_panel_conflict` | (Undo or redo, on the panel's error line) a file changed on disk since the step. |
 | `loc_panel_bad_format` | The export's `format` is not `po` or `xliff`. |
-| `loc_panel_bad_locale` | The export's `locale` is not a locale tag (ASCII letters, digits, `-`, `_`). |
+| `loc_panel_bad_locale` | The export's `locale` is not a locale tag (ASCII letters, digits, `-`, `_`); for `editor.loc_variant_create`, `locale` is the source locale or not a target locale of the project. |
 | `loc_panel_export_failed` | The export cannot be built: the locale is the source locale, or the source locale has no files. |
 | `loc_panel_import_failed` | The file is not PO or XLIFF, has no `Language` and no `locale` was given, or the localization cannot be read. |
 | `loc_panel_import_refused` | The file was refused (its `Language` is not the import's locale); nothing was written. |
 | `loc_panel_no_import` | (Panel) Apply without a planned import. |
 | `loc_panel_compile_failed` | Compile could not run: a localization file cannot be read, the source locale has no files, or a bundle cannot be written. (A failed validation is not this error; it answers `ok: false`.) |
+| `loc_panel_variant_exists` | `editor.loc_variant_create`: the locale's variant of that asset exists already. |
+| `loc_panel_bad_path` | `editor.loc_variant_create`: `path` is outside `assets/`, under `assets/localized/`, or not a file path. |
+| `loc_panel_not_found` | `editor.loc_variant_create`: no asset at `path`. |
+| `loc_panel_key_exists` | `editor.loc_key_new`: the source locale defines `key` already. |
+| `loc_panel_not_text` | `editor.loc_key_pick`: the field at `component`/`path` is not a `String`. |
+| `loc_panel_not_playing` | `editor.loc_text_pick` asked for a `play` pick with no play session running. |
+| `loc_panel_bad_point` | `editor.loc_text_pick` got only one of `x` and `y`, or a value that is not finite. |
+| `loc_panel_bad_world` | `editor.loc_text_pick`'s `world` is not `edit` or `play`. |
+| `loc_panel_no_pick` | `editor.loc_text_pick` `jump: true` with no localized text picked. |
 
 ## Example
 
@@ -163,7 +220,28 @@ Errors are `invalid_params` (or `not_found` for the `*_not_found` codes) with `d
 {"method": "editor.loc_compile", "params": {"strict": true}}
 {"method": "editor.preview_locale", "params": {"locale": "fr"}}
 {"method": "editor.preview_locale", "params": {"locale": "source"}}
+{"method": "editor.loc_variants", "params": {"only_missing": true}}
+{"method": "editor.loc_variant_create", "params": {"path": "assets/ui/logo.png", "locale": "de"}}
+{"method": "editor.loc_keys", "params": {"search": "start"}}
+{"method": "editor.loc_key_new", "params": {"text": "Open the gate!"}}
+{"method": "editor.loc_key_pick", "params": {"entity": 4294967301, "component": "Sign", "path": "label", "key": "menu-start"}}
+{"method": "editor.loc_text_pick", "params": {"x": 640, "y": 360, "world": "edit", "jump": true}}
 ```
 
 The panel's tests (`crates/regia_editor/src/loc_panel/tests.rs`) run these steps on a fixture project with the source
 locale `en` and the targets `fr` and `de`.
+
+Creating a variant checks its base's sidecar path as well as the asset paths. A sidecar symlink outside the
+project is `loc_panel_bad_path`; no copy or undo entry is created.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+editor.loc_export {"locale": "<locale>"}
+editor.loc_gather
+editor.loc_import {"path": "<path>"}
+editor.loc_pseudo
+```

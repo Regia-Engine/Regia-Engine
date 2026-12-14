@@ -80,6 +80,7 @@ fn ov(target: Guid, component: &str, path: &str, value: &str) -> PrefabOverride 
         component: component.into(),
         path: path.into(),
         value: ron::value::RawValue::from_ron(value).expect("ron").to_owned(),
+        via: Vec::new(),
     }
 }
 
@@ -129,10 +130,11 @@ fn the_file_round_trips_migrates_and_refuses_newer_versions() {
     assert_eq!(migrated.base_guid(), base);
 
     // Newer: refused by version even though the body does not match.
-    let newer = r#"(format_version: 2, something_else: 3)"#;
+    let next = PREFAB_VARIANT_FORMAT_VERSION + 1;
+    let newer = format!("(format_version: {next}, something_else: 3)");
     assert!(matches!(
-        PrefabVariantFile::from_ron_str(newer),
-        Err(PrefabVariantError::Newer { found: 2 })
+        PrefabVariantFile::from_ron_str(&newer),
+        Err(PrefabVariantError::Newer { found }) if found == next
     ));
 
     // Nil base and nil targets are structural errors.
@@ -574,4 +576,30 @@ fn failed_variant_instantiations_leave_nothing_behind() {
         assert_eq!(count(&mut world), entities_before, "no stray entities");
     }
     assert_eq!(world.query::<&Lamp>().iter(&world).count(), 0);
+}
+
+/// Format 2 (ADR-12507): a v1 file (no override `via`) loads at v2, and an override's `via` path
+/// survives a save and reload.
+#[test]
+fn a_v1_prefab_variant_migrates_to_v2_and_an_override_via_round_trips() {
+    assert_eq!(PREFAB_VARIANT_FORMAT_VERSION, 2);
+    assert_eq!(prefab_variant_migration_sources(), vec![0, 1]);
+    let base = Guid::from_u128(0xb);
+    let v1 = format!(
+        r#"(format_version: 1, base: (prefab: "asset:{base}", overrides: [(target: "{}", component: "{LAMP}", path: ".intensity", value: 800.0)]))"#,
+        ids().light
+    );
+    let migrated = PrefabVariantFile::from_ron_str(&v1).expect("v1 loads");
+    assert_eq!(migrated.format_version, 2);
+    assert!(migrated.base.overrides[0].via.is_empty());
+
+    let mut file = PrefabVariantFile::new(base);
+    let mut entry = ov(ids().light, LAMP, ".intensity", "800.0");
+    entry.via = vec![Guid::from_u128(0xd1)];
+    file.base.overrides.push(entry);
+    let text = file.to_ron_string().expect("write");
+    assert!(text.contains("via:"), "{text}");
+    let back = PrefabVariantFile::from_ron_str(&text).expect("read");
+    assert_eq!(back, file);
+    assert_eq!(back.base.overrides[0].via, vec![Guid::from_u128(0xd1)]);
 }

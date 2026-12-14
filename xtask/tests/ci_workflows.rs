@@ -5,7 +5,10 @@
 //!   gate's order), so a check added to the gate cannot be forgotten in CI;
 //! - `ci.yml` does not skip a `docs/` file that a crate compiles in;
 //! - every `cargo xtask` command in `nightly.yml` is a registered nightly job, and every job that
-//!   names `nightly.yml` as its wrapper runs there, with the same command.
+//!   names `nightly.yml` as its wrapper runs there, with the same command;
+//! - the nightly fuzzes every cargo-fuzz target in the tree, runs the sanitizer subsets, builds every
+//!   sanitizer recipe with `--cfg sanitizer_compat`, and sizes cargo's jobs to the runner's memory
+//!   before its first build (ADR-11215).
 
 use std::path::{Path, PathBuf};
 
@@ -160,13 +163,16 @@ fn nightly_workflow_and_registry_agree() {
             "nightly.yml runs `{command}`, which no job in {NIGHTLY_PATH} registers"
         );
     }
+    // A job the workflow wraps may be a script (`bash scripts/tsan-subset.sh`): look for it among every
+    // `run:` line, not only the cargo ones.
+    let all_runs = run_lines(&workflow);
     for job in registry
         .jobs
         .iter()
         .filter(|j| j.wrapper.as_deref() == Some(".github/workflows/nightly.yml"))
     {
         assert!(
-            commands.contains(&job.command),
+            all_runs.contains(&job.command),
             "job `{}` names nightly.yml as its wrapper, but nightly.yml does not run `{}`",
             job.id,
             job.command
@@ -245,4 +251,316 @@ fn workflow_variables_read_the_regia_name_and_the_legacy_one() {
         checked >= 2 || (public_export && checked == 0),
         "the nightly GPU job reads two renamed variables; found {checked}"
     );
+}
+
+/// The jobs of a workflow: `(job id, the job's text)`, from the two-space keys under `jobs:`.
+fn jobs(workflow: &str) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    let mut in_jobs = false;
+    for line in workflow.lines() {
+        if line == "jobs:" {
+            in_jobs = true;
+            continue;
+        }
+        if !in_jobs {
+            continue;
+        }
+        if !line.is_empty() && !line.starts_with(' ') {
+            break;
+        }
+        let key = line
+            .strip_prefix("  ")
+            .filter(|rest| !rest.starts_with(' ') && !rest.starts_with('#'));
+        if let Some(id) = key.and_then(|k| k.trim_end().strip_suffix(':')) {
+            out.push((id.to_string(), String::new()));
+        } else if let Some((_, text)) = out.last_mut() {
+            text.push_str(line);
+            text.push('\n');
+        }
+    }
+    out
+}
+
+/// The steps of a job's text, each with its `env:` and `run:` lines (split at `- ` items six spaces in).
+fn steps(job: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for line in job.lines() {
+        if line.starts_with("      - ") {
+            out.push(String::new());
+        }
+        if let Some(step) = out.last_mut() {
+            step.push_str(line);
+            step.push('\n');
+        }
+    }
+    out
+}
+
+fn job<'a>(all: &'a [(String, String)], id: &str) -> &'a str {
+    all.iter()
+        .find(|(name, _)| name == id)
+        .map(|(_, text)| text.as_str())
+        .unwrap_or_else(|| panic!("nightly.yml has no job `{id}`"))
+}
+
+/// The `[[bin]]` names of every cargo-fuzz crate (`[package.metadata] cargo-fuzz = true`) in the tree.
+fn cargo_fuzz_bins() -> Vec<(String, String)> {
+    let mut manifests = vec![PathBuf::from("fuzz/Cargo.toml")];
+    let crates = root().join("crates");
+    let mut names: Vec<_> = std::fs::read_dir(&crates)
+        .expect("crates/ is readable")
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    for name in names {
+        let rel = PathBuf::from("crates").join(name).join("fuzz/Cargo.toml");
+        if root().join(&rel).is_file() {
+            manifests.push(rel);
+        }
+    }
+    let mut out = Vec::new();
+    for rel in manifests {
+        let rel = rel.to_string_lossy().replace('\\', "/");
+        let manifest: toml::Value = toml::from_str(&read(&rel)).unwrap_or_else(|e| panic!("{rel}: {e}"));
+        let is_fuzz = manifest
+            .get("package")
+            .and_then(|p| p.get("metadata"))
+            .and_then(|m| m.get("cargo-fuzz"))
+            .and_then(toml::Value::as_bool)
+            .unwrap_or(false);
+        if !is_fuzz {
+            continue;
+        }
+        let bins = manifest
+            .get("bin")
+            .and_then(toml::Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        for bin in bins {
+            if let Some(name) = bin.get("name").and_then(toml::Value::as_str) {
+                out.push((rel.clone(), name.to_string()));
+            }
+        }
+    }
+    out
+}
+
+/// ADR-11215: every cargo-fuzz target in the tree is fuzzed by the nightly. The registry binary (`fuzz/`) runs through
+/// `cargo xtask fuzz run-all`; a crate's own cargo-fuzz targets run through `cargo +nightly fuzz run <bin>` from that
+/// crate's `fuzz/` directory. `regia_media`'s `opus_packet` had seeds and a book row but no nightly run until then.
+#[test]
+fn the_nightly_fuzzes_every_cargo_fuzz_target() {
+    let workflow = read(".github/workflows/nightly.yml");
+    let all = jobs(&workflow);
+    let fuzz = job(&all, "fuzz");
+    let runs = run_lines(fuzz);
+    let bins = cargo_fuzz_bins();
+    assert!(
+        bins.iter()
+            .any(|(m, b)| m == "fuzz/Cargo.toml" && b == "registry"),
+        "the registry fuzz binary was not found: {bins:?}"
+    );
+    assert!(
+        bins.iter().any(|(m, _)| m.starts_with("crates/")),
+        "no crate-level cargo-fuzz target was found: {bins:?}"
+    );
+    for (manifest, bin) in &bins {
+        if manifest == "fuzz/Cargo.toml" {
+            assert!(
+                runs.iter().any(|r| r.starts_with("cargo xtask fuzz run-all")),
+                "the nightly fuzz job does not run `cargo xtask fuzz run-all` (the `{bin}` binary of {manifest})"
+            );
+            continue;
+        }
+        let dir = manifest.trim_end_matches("/Cargo.toml");
+        let ran = steps(fuzz).iter().any(|step| {
+            let lines = run_lines(step);
+            lines.iter().any(|l| l == &format!("cd {dir}"))
+                && lines
+                    .iter()
+                    .any(|l| l.starts_with(&format!("cargo +nightly fuzz run {bin} ")))
+        });
+        assert!(
+            ran,
+            "the nightly fuzz job never runs the cargo-fuzz target `{bin}` of {manifest} (`cd {dir}` then `cargo +nightly fuzz run {bin} ...`)"
+        );
+    }
+}
+
+/// ADR-11215: the ThreadSanitizer and AddressSanitizer subsets of docs/06 section 14 run every night, as registered jobs.
+#[test]
+fn the_nightly_runs_the_sanitizer_subsets() {
+    let workflow = read(".github/workflows/nightly.yml");
+    let runs = run_lines(&workflow);
+    let registry = parse_nightly(&read(NIGHTLY_PATH)).expect("the nightly registry parses");
+    for (id, command) in [
+        ("tsan-subset", "bash scripts/tsan-subset.sh"),
+        ("asan-subset", "bash scripts/asan-subset.sh"),
+    ] {
+        assert!(
+            runs.iter().any(|r| r == command),
+            "nightly.yml does not run `{command}`"
+        );
+        let job = registry
+            .jobs
+            .iter()
+            .find(|j| j.id == id)
+            .unwrap_or_else(|| panic!("{NIGHTLY_PATH} has no job `{id}`"));
+        assert_eq!(job.command, command, "job `{id}`");
+        assert_eq!(
+            job.wrapper.as_deref(),
+            Some(".github/workflows/nightly.yml"),
+            "job `{id}` must name nightly.yml as its wrapper"
+        );
+        assert_eq!(job.status.label(), "scheduled", "job `{id}`");
+        let script = command.trim_start_matches("bash ");
+        assert!(root().join(script).is_file(), "{script} is missing");
+    }
+}
+
+/// docs/06 section 14: `--cfg sanitizer_compat` is not optional in any sanitizer recipe of this workspace (without it
+/// `crash-handler`'s `pthread_create` hides threads: TSan faults, ASan aborts at a join). Every script that sets
+/// `-Zsanitizer=` sets it, and every nightly step that builds under a sanitizer (cargo-fuzz, `-Zsanitizer`) sets it.
+#[test]
+fn every_sanitizer_recipe_sets_sanitizer_compat() {
+    let scripts = root().join("scripts");
+    let mut names: Vec<_> = std::fs::read_dir(&scripts)
+        .expect("scripts/ is readable")
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.ends_with(".sh"))
+        .collect();
+    names.sort();
+    let mut sanitized = 0;
+    for name in names {
+        let text = read(&format!("scripts/{name}"));
+        for line in text.lines().filter(|l| !l.trim_start().starts_with('#')) {
+            if line.contains("-Zsanitizer=") {
+                sanitized += 1;
+                assert!(
+                    line.contains("--cfg sanitizer_compat"),
+                    "scripts/{name} sets -Zsanitizer without --cfg sanitizer_compat: {line}"
+                );
+            }
+        }
+    }
+    assert!(
+        sanitized >= 2,
+        "expected the TSan and ASan scripts; found {sanitized} sanitizer lines"
+    );
+    let workflow = read(".github/workflows/nightly.yml");
+    for (id, text) in jobs(&workflow) {
+        for step in steps(&text) {
+            let builds_sanitized = run_lines(&step)
+                .iter()
+                .any(|l| l.contains("-Zsanitizer") || l.starts_with("cargo +nightly fuzz "));
+            if builds_sanitized {
+                assert!(
+                    step.contains("--cfg sanitizer_compat"),
+                    "nightly.yml job `{id}` builds under a sanitizer without --cfg sanitizer_compat:\n{step}"
+                );
+            }
+        }
+    }
+}
+
+/// ADR-11215: the nightly jobs that build the most (fuzz, sanitizers) size cargo's jobs to the runner's memory before
+/// their first cargo command. From 11-21 to 11-27 every dev-runner fuzz night ended with rustc killed by SIGKILL.
+#[test]
+fn heavy_nightly_jobs_size_cargo_jobs_before_building() {
+    let workflow = read(".github/workflows/nightly.yml");
+    let all = jobs(&workflow);
+    for id in ["fuzz", "sanitizers"] {
+        let runs = run_lines(job(&all, id));
+        let sized = runs
+            .iter()
+            .position(|r| r.starts_with("bash scripts/ci-build-jobs.sh >> "))
+            .unwrap_or_else(|| panic!("nightly.yml job `{id}` does not run scripts/ci-build-jobs.sh"));
+        let first_build = runs
+            .iter()
+            .position(|r| {
+                r.starts_with("cargo ") || (r.starts_with("bash scripts/") && !r.contains("ci-build-jobs"))
+            })
+            .unwrap_or_else(|| panic!("nightly.yml job `{id}` builds nothing"));
+        assert!(
+            sized < first_build,
+            "nightly.yml job `{id}` sizes its cargo jobs after its first build (`{}`)",
+            runs[first_build]
+        );
+    }
+}
+
+/// `scripts/ci-build-jobs.sh` takes the smaller of MemAvailable and the cgroup's free room, three GiB per job, between
+/// one job and the core count; a job count already set is kept.
+#[cfg(unix)]
+#[test]
+fn ci_build_jobs_follows_the_tighter_memory_limit() {
+    let dir = regia_test_utils::unique_temp_dir("ci-build-jobs");
+    let gib: u64 = 1024 * 1024 * 1024;
+    let write = |rel: &str, text: String| {
+        let path = dir.join(rel);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).expect("fixture dir");
+        }
+        std::fs::write(path, text).expect("fixture file");
+    };
+    write(
+        "meminfo",
+        format!("MemTotal: 16000000 kB\nMemAvailable: {} kB\n", 15 * gib / 1024),
+    );
+    write("zero-meminfo", "MemAvailable: 0 kB\n".into());
+    write("missing-available-meminfo", "MemTotal: 16000000 kB\n".into());
+    write("v2/memory.max", format!("{}\n", 8 * gib));
+    write("v2/memory.current", format!("{}\n", gib));
+    write("v1/memory/memory.limit_in_bytes", "9223372036854771712\n".into());
+    write("v1/memory/memory.usage_in_bytes", format!("{}\n", gib));
+    write("unlimited/memory.max", "max\n".into());
+    write("tiny/memory.max", format!("{}\n", gib));
+    let run = |meminfo: &str, cgroup: &str, cores: &str, preset: Option<&str>| -> String {
+        let mut cmd = std::process::Command::new("bash");
+        cmd.arg(root().join("scripts/ci-build-jobs.sh"))
+            .env("REGIA_MEMINFO", dir.join(meminfo))
+            .env("REGIA_CGROUP_DIR", dir.join(cgroup))
+            .env("REGIA_NPROC", cores)
+            .env_remove("REGIA_GB_PER_JOB")
+            .env_remove("CARGO_BUILD_JOBS");
+        if let Some(jobs) = preset {
+            cmd.env("CARGO_BUILD_JOBS", jobs);
+        }
+        let out = cmd.output().expect("bash runs");
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    // cgroup v2: 8 GiB limit, 1 GiB used: 7 GiB / 3 = 2 jobs, under MemAvailable's 15 GiB.
+    assert_eq!(run("meminfo", "v2", "4", None), "CARGO_BUILD_JOBS=2");
+    // cgroup v1's "no limit" number: MemAvailable 15 GiB / 3 = 5, capped at 4 cores.
+    assert_eq!(run("meminfo", "v1", "4", None), "CARGO_BUILD_JOBS=4");
+    assert_eq!(run("meminfo", "unlimited", "16", None), "CARGO_BUILD_JOBS=5");
+    // Less than one job's worth still builds, with one job.
+    assert_eq!(run("meminfo", "tiny", "4", None), "CARGO_BUILD_JOBS=1");
+    assert_eq!(run("meminfo", "v2", "4", Some("7")), "CARGO_BUILD_JOBS=7");
+    // A measured zero is tighter than the cgroup's room; an absent measurement falls back to that room.
+    assert_eq!(run("zero-meminfo", "v2", "4", None), "CARGO_BUILD_JOBS=1");
+    assert_eq!(
+        run("missing-available-meminfo", "v2", "4", None),
+        "CARGO_BUILD_JOBS=2"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_job_and_step_splitters_read_a_workflow() {
+    let yaml = "name: n\njobs:\n  a:\n    # c\n    steps:\n      - run: one\n      - name: two\n        env:\n          X: 1\n        run: |\n          cd d\n          cargo x\n  b:\n    steps:\n      - run: three\n";
+    let all = jobs(yaml);
+    assert_eq!(
+        all.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(),
+        ["a", "b"]
+    );
+    let a = steps(&all[0].1);
+    assert_eq!(a.len(), 2);
+    assert_eq!(run_lines(&a[0]), ["one"]);
+    assert!(a[1].contains("X: 1"));
+    assert_eq!(run_lines(&a[1]), ["cd d", "cargo x"]);
+    assert_eq!(run_lines(&all[1].1), ["three"]);
 }

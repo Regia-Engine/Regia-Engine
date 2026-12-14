@@ -952,6 +952,28 @@ pub(crate) fn live_formats() -> Vec<LiveFormat> {
             fingerprint: regia_asset::prefab_instances_schema_fingerprint(),
             migration_sources: regia_asset::prefab_instances_migration_sources(),
         },
+        // The read-only prefab a model import generates (`prefab/model` sub-asset, v1, ADR-12509 (5)).
+        LiveFormat {
+            name: "model-prefab",
+            version: regia_asset::MODEL_PREFAB_FORMAT_VERSION,
+            fingerprint: regia_asset::model_prefab_schema_fingerprint(),
+            migration_sources: regia_asset::model_prefab_migration_sources(),
+        },
+        // The convex collision model codec (`RGCOLM01`, v1, ADR-14206): a hand-written layout, so the
+        // fingerprint is the layout written out.
+        LiveFormat {
+            name: "collision-model",
+            version: regia_phys_core::geom::COLLISION_MODEL_FORMAT_VERSION,
+            fingerprint: regia_phys_core::geom::collision_model_schema_fingerprint(),
+            migration_sources: regia_phys_core::geom::collision_model_migration_sources(),
+        },
+        // Offline fracture pieces codec (`RGFRAC01`, v1, ADR-14320).
+        LiveFormat {
+            name: "fracture-pieces",
+            version: regia_phys_core::debris::FRACTURE_PIECES_FORMAT_VERSION,
+            fingerprint: regia_phys_core::debris::fracture_pieces_schema_fingerprint(),
+            migration_sources: regia_phys_core::debris::fracture_pieces_migration_sources(),
+        },
         // The format-registry sweep (ADR-2316): versioned files the gate did not guard yet. Net
         // (spec 76, 77, 89): `config/net.ron`, `.netprofile.ron`, `server.toml`, `bans.ron`,
         // `net-manifest.ron`, `server.key`, `*.siminput.ron` and the engine's lobby keys.
@@ -1592,6 +1614,14 @@ pub(crate) fn live_formats() -> Vec<LiveFormat> {
             fingerprint: regia_cli::key_track::key_track_schema_fingerprint(),
             migration_sources: regia_cli::key_track::key_track_migration_sources(),
         },
+        // Browser game package manifest (`regia.web_package/1`, spec 141 § 2.2, ADR-11454): the
+        // first version, written into `regia package --target web` output.
+        LiveFormat {
+            name: regia_cli::web_package::WEB_PACKAGE_FORMAT,
+            version: regia_cli::web_package::WEB_PACKAGE_FORMAT_VERSION,
+            fingerprint: regia_cli::web_package::web_package_schema_fingerprint(),
+            migration_sources: regia_cli::web_package::web_package_migration_sources(),
+        },
         // Per-class delivery contract (`.contract.ron`, v1, ADR-8401). Nothing to migrate.
         LiveFormat {
             name: "delivery-contract",
@@ -1721,6 +1751,34 @@ pub(crate) fn live_formats() -> Vec<LiveFormat> {
             fingerprint: regia_asset_pipeline::modeling_document::modeling_document_schema_fingerprint(),
             migration_sources: regia_asset_pipeline::modeling_document::modeling_document_migration_sources(),
         },
+        // Foliage dynamics (spec 141 § 11.2, ADR-10974, format batch 4): the `.plantdyn.ron` source and
+        // the cooked `.plantdyn.bin`. v1 is the first version of both.
+        LiveFormat {
+            name: regia_render::foliage_dynamics::PLANTDYN_RON_FORMAT,
+            version: regia_render::foliage_dynamics::PLANTDYN_RON_FORMAT_VERSION,
+            fingerprint: regia_render::foliage_dynamics::plantdyn_ron_schema_fingerprint(),
+            migration_sources: regia_render::foliage_dynamics::plantdyn_ron_migration_sources(),
+        },
+        LiveFormat {
+            name: regia_render::foliage_dynamics::PLANTDYN_BIN_FORMAT,
+            version: regia_render::foliage_dynamics::PLANTDYN_BIN_FORMAT_VERSION,
+            fingerprint: regia_render::foliage_dynamics::plantdyn_bin_schema_fingerprint(),
+            migration_sources: regia_render::foliage_dynamics::plantdyn_bin_migration_sources(),
+        },
+        LiveFormat {
+            name: "notify-map",
+            version: regia_framework::notify_bindings::NOTIFY_MAP_VERSION,
+            fingerprint: regia_framework::notify_bindings::notify_map_schema_fingerprint(),
+            migration_sources: Vec::new(),
+        },
+        // The project's foliage dynamics settings (`config/foliage.ron`, spec 141 § 11.2, ADR-10994, format
+        // batch 4). v1 is the first version.
+        LiveFormat {
+            name: regia_render::foliage_dynamics::FOLIAGE_CONFIG_FORMAT,
+            version: regia_render::foliage_dynamics::FOLIAGE_CONFIG_FORMAT_VERSION,
+            fingerprint: regia_render::foliage_dynamics::config::foliage_config_schema_fingerprint(),
+            migration_sources: regia_render::foliage_dynamics::config::foliage_config_migration_sources(),
+        },
     ];
     // The editor's persisted files (ADR-7902): their types live in the desktop-only `regia_editor`,
     // so the descriptors come from `regia_core::editor_formats` (kept equal to the types by
@@ -1748,6 +1806,24 @@ pub(crate) fn live_formats() -> Vec<LiveFormat> {
         version: regia_agent::fog_sight::FOG_SIGHT_FORMAT_VERSION,
         fingerprint: regia_agent::fog_sight::fog_sight_schema_fingerprint(),
         migration_sources: regia_agent::fog_sight::fog_sight_migration_sources(),
+    });
+    formats.push(LiveFormat {
+        name: "phys-state-container",
+        version: regia_phys_core::container::CONTAINER_VERSION,
+        fingerprint: regia_phys_core::container::container_schema_fingerprint(),
+        migration_sources: Vec::new(),
+    });
+    formats.push(LiveFormat {
+        name: "phys-hit-history",
+        version: <regia_phys_core::history::HitHistory as regia_phys_core::state::DetState>::STATE_VERSION,
+        fingerprint: regia_phys_core::history::history_schema_fingerprint(),
+        migration_sources: Vec::new(),
+    });
+    formats.push(LiveFormat {
+        name: regia_physics::ragdoll_v2::RAGDOLL_V2_FORMAT,
+        version: regia_physics::ragdoll_v2::RAGDOLL_V2_FORMAT_VERSION,
+        fingerprint: regia_physics::ragdoll_v2::ragdoll_v2_schema_fingerprint(),
+        migration_sources: regia_physics::ragdoll_v2::ragdoll_v2_migration_sources(),
     });
     formats
 }
@@ -1983,6 +2059,17 @@ const V060_BASELINE: &str = "docs/formats/format-hashes-v0.6.0.ron";
 /// step ahead may change shape again before the tag (the later change folds into the unreleased
 /// version), and a format two or more steps ahead, one whose version went back, or one that is gone
 /// from the registry fails. A format the release did not have is new and passes at any version.
+/// Pinned fingerprint-only widenings where the on-disk format and version did not change since
+/// `RELEASE_BASELINE`, only the schema fingerprint function gained additional enum-shape checks.
+/// Both the shipped baseline hash and the exact widened hash are pinned so any actual schema
+/// change still fails immediately (ADR-13852).
+const FINGERPRINT_WIDENINGS: &[(&str, u32, &str, &str)] = &[(
+    "rig-graph",
+    1,
+    "a519af4de430a84cd48f94a0d165c4dd1e9b118ffc3aee8c92475cb210268310",
+    "5e9b0111d5eef00e11cb092431aadb71bd36fb7876a32b8df59656b6163dcf74",
+)];
+
 fn check_since_release(baseline: &FormatHashes, live: &FormatHashes, label: &str) -> Vec<String> {
     let mut errors = Vec::new();
     for (name, shipped) in &baseline.formats {
@@ -2000,6 +2087,12 @@ fn check_since_release(baseline: &FormatHashes, live: &FormatHashes, label: &str
                 shipped.version, now.version
             ));
         } else if now.version == shipped.version && now.hash != shipped.hash {
+            let widened = FINGERPRINT_WIDENINGS.iter().any(|&(f, v, old, new)| {
+                f == name && v == shipped.version && old == shipped.hash && new == now.hash
+            });
+            if widened {
+                continue;
+            }
             errors.push(format!(
                 "{name}: shape changed since {label} without a version bump; bump v{} -> v{} (the one step this \
                  release may take) and register a migrator (docs/specs/12-assets.md § 4a)",

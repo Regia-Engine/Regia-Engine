@@ -1,0 +1,15 @@
+(
+    format_version: 1,
+    asset: "textures/wood_planks_albedo.png",
+    origin: Generated(
+        generator: "regia_templates:texgen/wood_planks",
+        seed: 24070,
+        params_hash: "b3:929e421a62c169e5ca3b966eeb847298f8441bddc3d81cfa4fd1fa32c7645d58",
+    ),
+    license: "CC0-1.0",
+    attribution_required: false,
+    attribution_text: None,
+    copyright_holder: Some("Sphenisca Regia LLC"),
+    created: "2026-12-02",
+    content_hash: "b3:8c360c2a508b2b054d4aab644cbe896ee7c57a1b568d2335f97ce5cda2a48b1a",
+)

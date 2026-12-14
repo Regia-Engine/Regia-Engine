@@ -32,8 +32,10 @@ node library) and the public Standard Surface and OpenPBR Surface specifications
   (`mtlx_texture_path`); the image's `default` stands in.
 - **Texture coordinates.** MaterialX puts the texture origin at the bottom left, Regia at the top left. A plain
   `image` samples the mesh UV as is; a `tiledimage` with constant tiling and offset becomes one `UvTransform` with
-  the offset flipped (`v' = v·s + (1 - s - o)`); a texture coordinate computed by other nodes is flipped into
-  MaterialX space and back (`flip_v: false` in the `.meta` turns this off).
+  the offset subtracted, as the MaterialX standard library computes `texcoord·uvtiling − uvoffset`, and flipped
+  (`u' = u·s − o`, `v' = v·s + (1 − s + o)`); a texture coordinate computed by other nodes is flipped into
+  MaterialX space and back (`flip_v: false` in the `.meta` turns this off). A `noise2d` with no `texcoord` reads the
+  same flipped coordinate an explicit `<texcoord>` gives it.
 
 ## Surface shaders
 
@@ -61,8 +63,10 @@ textures and parameters are not declared (ADR-5571):
   scattering or dispersion.
 - **Sheen / fuzz**, **thin film**, **thin-walled**, **diffuse roughness**: dropped (no such lobe or mode).
 - **Coat**: weight and roughness only, as constants of the shading block. A textured coat weight or roughness is
-  replaced by its default; coat colour, IOR, anisotropy, darkening, `coat_affect_*` and the coat normal are dropped.
-- **Anisotropy**: a constant only; OpenPBR's anisotropy direction comes from the mesh tangent (`geometry_tangent`
+  replaced by its default (`mtlx_lossy_input`), and nothing it would have read is cooked: its images are not
+  declared and it adds no parameter (a connection that folds to a constant still applies); coat colour, IOR,
+  anisotropy, darkening, `coat_affect_*` and the coat normal are dropped.
+- **Anisotropy**: a constant only, resolved like the coat (a textured one cooks nothing); OpenPBR's anisotropy direction comes from the mesh tangent (`geometry_tangent`
   connections are dropped).
 - **Opacity colour** (Standard Surface): averaged to one coverage value.
 - **Standard Surface emission** is a unitless weight: `emission_scale` (default 1, the glTF factor convention)

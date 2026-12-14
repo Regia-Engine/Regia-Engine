@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Captured-trace gate: frame, feel and memory files for one run directory.
 //!
-//! Percentiles here are nearest-rank. The summary gate uses linear interpolation; the two
-//! definitions stay separate because each suite pins its own.
+//! Percentiles use the shared nearest-rank definition (`super::percentile_nearest_rank`,
+//! ADR-11556), matching summary mode. Budgets come from `[trace_budgets.<tier>.<class>]` in
+//! `perf-gate.toml` (caller-supplied thresholds TOML when it defines `[trace_budgets]`, else the
+//! shipped defaults; an explicit empty `[trace_budgets]` table disables trace budgets).
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -10,8 +12,84 @@ use std::path::Path;
 
 use serde_json::{Map, Value, json};
 
-use super::{CommandOutput, TraceRequest, rpc};
+use super::{
+    CommandOutput, TraceRequest, optional_string, percentile_nearest_rank, rpc, table_get, toml_f64,
+};
 use crate::protocol::RpcError;
+
+/// Default `[trace_budgets]` table matching `crates/regia_cli/perf-gate.toml` (tested for
+/// equality in `test_shipped_trace_budgets_match_defaults`).
+const DEFAULT_TRACE_BUDGETS_TOML: &str = r#"
+[trace_budgets.low."1080"]
+avg_ms_max = 6.0
+p99_ms_max = 8.0
+
+[trace_budgets.medium."1080"]
+avg_ms_max = 6.0
+p99_ms_max = 8.0
+
+[trace_budgets.high."1080"]
+avg_ms_max = 5.7
+p99_ms_max = 7.5
+
+[trace_budgets.high."1440"]
+avg_ms_max = 11.5
+p99_ms_max = 14.5
+
+[trace_budgets.ultra."4k"]
+avg_ms_max = 16.7
+p99_ms_max = 20.0
+
+[trace_budgets.max."4k"]
+avg_ms_max = 33.3
+p99_ms_max = 40.0
+"#;
+
+#[derive(Clone, Copy, Debug, Default)]
+struct TraceBudget {
+    avg_ms_max: Option<f64>,
+    p50_ms_max: Option<f64>,
+    p95_ms_max: Option<f64>,
+    p99_ms_max: Option<f64>,
+}
+
+impl TraceBudget {
+    fn is_empty(self) -> bool {
+        self.avg_ms_max.is_none()
+            && self.p50_ms_max.is_none()
+            && self.p95_ms_max.is_none()
+            && self.p99_ms_max.is_none()
+    }
+}
+
+fn parse_trace_budgets(thresholds: Option<&str>) -> Result<toml::Value, String> {
+    let Some(text) = thresholds else {
+        return toml::from_str::<toml::Value>(DEFAULT_TRACE_BUDGETS_TOML)
+            .map_err(|_| "default trace budgets are not valid TOML".to_owned());
+    };
+    let doc = toml::from_str::<toml::Value>(text).map_err(|_| "thresholds are not valid TOML".to_owned())?;
+    match doc.get("trace_budgets") {
+        None => toml::from_str::<toml::Value>(DEFAULT_TRACE_BUDGETS_TOML)
+            .map_err(|_| "default trace budgets are not valid TOML".to_owned()),
+        Some(value) if value.is_table() => Ok(doc),
+        Some(_) => Err("trace_budgets must be a TOML table".to_owned()),
+    }
+}
+
+fn lookup_trace_budget(doc: &toml::Value, tier: &str, class: &str) -> Option<TraceBudget> {
+    let budgets = doc.get("trace_budgets")?.as_table()?;
+    let tier_table = table_get(budgets, tier)?.as_table()?;
+    let row = table_get(tier_table, class)
+        .or_else(|| table_get(tier_table, "default"))?
+        .as_table()?;
+    let budget = TraceBudget {
+        avg_ms_max: row.get("avg_ms_max").and_then(toml_f64),
+        p50_ms_max: row.get("p50_ms_max").and_then(toml_f64),
+        p95_ms_max: row.get("p95_ms_max").and_then(toml_f64),
+        p99_ms_max: row.get("p99_ms_max").and_then(toml_f64),
+    };
+    (!budget.is_empty()).then_some(budget)
+}
 
 struct Capture {
     kind: Kind,
@@ -69,7 +147,7 @@ struct Stats {
 }
 
 /// Reads one run directory and returns the trace-gate report.
-pub(super) fn trace_main(request: &TraceRequest) -> CommandOutput {
+pub(super) fn trace_main(request: &TraceRequest, thresholds: Option<&str>) -> CommandOutput {
     if !request.regression_pct.is_finite()
         || request.regression_pct < 0.0
         || !request.hitch_ms.is_finite()
@@ -77,6 +155,10 @@ pub(super) fn trace_main(request: &TraceRequest) -> CommandOutput {
     {
         return fail("regression_pct and hitch_ms must be finite and non-negative");
     }
+    let budget_doc = match parse_trace_budgets(thresholds) {
+        Ok(doc) => doc,
+        Err(message) => return fail(&message),
+    };
     let files = match read_run(&request.run_dir) {
         Ok(files) => files,
         Err(message) => return fail(&message),
@@ -95,7 +177,13 @@ pub(super) fn trace_main(request: &TraceRequest) -> CommandOutput {
     let Some(entries) = baseline else {
         return fail("baseline is not valid JSON");
     };
-    let report = match analyze_files(&files, &entries, request.regression_pct, request.hitch_ms) {
+    let report = match analyze_files(
+        &files,
+        &entries,
+        &budget_doc,
+        request.regression_pct,
+        request.hitch_ms,
+    ) {
         Ok(report) => report,
         Err(message) => return fail(&message),
     };
@@ -130,6 +218,9 @@ pub(super) fn trace_agent(
             "run must be an object of file name to text",
         )
     })?;
+    let thresholds = optional_string(params, "thresholds")?;
+    let budget_doc = parse_trace_budgets(thresholds.as_deref())
+        .map_err(|message| rpc("logs_perf_gate_thresholds", message))?;
     let mut loaded = Vec::new();
     for (name, text) in files {
         let Some(text) = text.as_str() else {
@@ -146,7 +237,7 @@ pub(super) fn trace_agent(
         }
         Some(_) => return Err(rpc("logs_perf_gate_baseline", "baseline must be a string")),
     };
-    let report = analyze_files(&loaded, &baseline, regression_pct, hitch_ms)
+    let report = analyze_files(&loaded, &baseline, &budget_doc, regression_pct, hitch_ms)
         .map_err(|message| rpc("logs_perf_gate_input", message))?;
     let update = match params.get("update_baseline") {
         None | Some(Value::Null) => false,
@@ -246,6 +337,7 @@ fn load_entries(text: &str) -> Result<Map<String, Value>, String> {
 fn analyze_files(
     files: &[Capture],
     entries: &Map<String, Value>,
+    budget_doc: &toml::Value,
     regression_pct: f64,
     hitch_ms: f64,
 ) -> Result<Vec<Row>, String> {
@@ -289,15 +381,16 @@ fn analyze_files(
         let has_feel = group.feel_csv.is_some() || group.feel_jsonl.is_some();
         let key = format!("{}@{}", group.tier, group.res);
         let entry = entries.get(&key);
+        let budget = lookup_trace_budget(budget_doc, &group.tier, width_class(group.width));
         rows.push(analyze_row(&RowQuery {
             tier: &group.tier,
             res: &group.res,
-            width: group.width,
             frames: &frame,
             feel: &feel,
             mem: &mem,
             has_feel,
             entry,
+            budget,
             regression_pct,
             hitch_ms,
         }));
@@ -453,12 +546,12 @@ fn load_mem_csv(text: &str) -> MemCsv {
 struct RowQuery<'a> {
     tier: &'a str,
     res: &'a str,
-    width: u32,
     frames: &'a FrameCsv,
     feel: &'a [f64],
     mem: &'a MemCsv,
     has_feel: bool,
     entry: Option<&'a Value>,
+    budget: Option<TraceBudget>,
     regression_pct: f64,
     hitch_ms: f64,
 }
@@ -467,12 +560,12 @@ fn analyze_row(query: &RowQuery<'_>) -> Row {
     let RowQuery {
         tier,
         res,
-        width,
         frames,
         feel,
         mem,
         has_feel,
         entry,
+        budget,
         regression_pct,
         hitch_ms,
     } = *query;
@@ -484,18 +577,26 @@ fn analyze_row(query: &RowQuery<'_>) -> Row {
             status: "NO DATA",
         });
     }
-    let class = width_class(width);
-    if let (Some(avg), Some(p99)) = (stats.avg_ms, stats.p99_ms) {
-        if let Some((avg_max, p99_max)) = budget(tier, class) {
+    let mut budget_checked = false;
+    if let Some(budget) = budget {
+        if let (Some(avg), Some(avg_max)) = (stats.avg_ms, budget.avg_ms_max) {
             checks.push(verdict("budget.avg", avg <= avg_max));
-            checks.push(verdict("budget.p99", p99 <= p99_max));
-        } else {
-            checks.push(Check {
-                name: "budget".to_owned(),
-                status: "NO DATA",
-            });
+            budget_checked = true;
         }
-    } else {
+        if let (Some(p50), Some(p50_max)) = (stats.p50_ms, budget.p50_ms_max) {
+            checks.push(verdict("budget.p50", p50 <= p50_max));
+            budget_checked = true;
+        }
+        if let (Some(p95), Some(p95_max)) = (stats.p95_ms, budget.p95_ms_max) {
+            checks.push(verdict("budget.p95", p95 <= p95_max));
+            budget_checked = true;
+        }
+        if let (Some(p99), Some(p99_max)) = (stats.p99_ms, budget.p99_ms_max) {
+            checks.push(verdict("budget.p99", p99 <= p99_max));
+            budget_checked = true;
+        }
+    }
+    if !budget_checked {
         checks.push(Check {
             name: "budget".to_owned(),
             status: "NO DATA",
@@ -589,16 +690,16 @@ fn stats_of(frames: &FrameCsv, feel: &[f64], mem: &MemCsv, hitch_ms: f64) -> Sta
     Stats {
         frames: frames.ms.len(),
         avg_ms: mean(&frames.ms),
-        p50_ms: nearest(&sorted_ms, 50.0),
-        p95_ms: nearest(&sorted_ms, 95.0),
-        p99_ms: nearest(&sorted_ms, 99.0),
+        p50_ms: percentile_nearest_rank(&sorted_ms, 50.0),
+        p95_ms: percentile_nearest_rank(&sorted_ms, 95.0),
+        p99_ms: percentile_nearest_rank(&sorted_ms, 99.0),
         max_ms: sorted_ms.last().copied(),
         hitch_count: frames.ms.iter().filter(|ms| **ms >= hitch_ms).count() as u64,
         gpu_avg: mean(&frames.gpu),
         rss_peak_mb: mem.rss_peak_mb,
         vram_peak_mb: mem.vram_peak_mb,
-        feel_p50_ms: nearest(&sorted_feel, 50.0),
-        feel_p95_ms: nearest(&sorted_feel, 95.0),
+        feel_p50_ms: percentile_nearest_rank(&sorted_feel, 50.0),
+        feel_p95_ms: percentile_nearest_rank(&sorted_feel, 95.0),
         feel_samples: feel.len(),
     }
 }
@@ -621,17 +722,6 @@ fn regressed(current: f64, base: f64, pct: f64) -> bool {
     base > 0.0 && (current - base) / base * 100.0 > pct
 }
 
-fn budget(tier: &str, class: &str) -> Option<(f64, f64)> {
-    match (tier, class) {
-        ("low" | "medium", "1080") => Some((6.0, 8.0)),
-        ("high", "1080") => Some((5.7, 7.5)),
-        ("high", "1440") => Some((11.5, 14.5)),
-        ("ultra", "4k") => Some((16.7, 20.0)),
-        ("max", "4k") => Some((33.3, 40.0)),
-        _ => None,
-    }
-}
-
 fn width_class(width: u32) -> &'static str {
     if width <= 1920 {
         "1080"
@@ -640,23 +730,6 @@ fn width_class(width: u32) -> &'static str {
     } else {
         "4k"
     }
-}
-
-fn nearest(sorted: &[f64], pct: f64) -> Option<f64> {
-    let len = sorted.len();
-    if len == 0 {
-        return None;
-    }
-    let product = pct / 100.0 * len as f64;
-    let nearest = product.round();
-    let product = if (product - nearest).abs() < 1e-8 {
-        nearest
-    } else {
-        product
-    };
-    let rank = product.ceil() as isize;
-    let index = (rank - 1).clamp(0, len as isize - 1) as usize;
-    Some(sorted[index])
 }
 
 fn mean(values: &[f64]) -> Option<f64> {
@@ -883,15 +956,17 @@ mod tests {
         } else {
             MemCsv::default()
         };
+        let doc = parse_trace_budgets(None).expect("default trace budgets");
+        let budget = lookup_trace_budget(&doc, tier, width_class(width));
         analyze_row(&RowQuery {
             tier,
             res,
-            width,
             frames: &frames,
             feel: &feel_values,
             mem: &mem,
             has_feel: feel,
             entry,
+            budget,
             regression_pct: 10.0,
             hitch_ms: 25.0,
         })
@@ -1017,14 +1092,17 @@ mod tests {
         let mut entries = Map::new();
         entries.insert("high@1920x1080".to_owned(), baseline_entry());
         fs::write(&baseline, baseline_file(Value::Object(entries))).expect("baseline");
-        let first = trace_main(&TraceRequest {
-            run_dir: run.clone(),
-            baseline_path: baseline.clone(),
-            update_baseline: false,
-            regression_pct: 10.0,
-            hitch_ms: 25.0,
-            json: false,
-        });
+        let first = trace_main(
+            &TraceRequest {
+                run_dir: run.clone(),
+                baseline_path: baseline.clone(),
+                update_baseline: false,
+                regression_pct: 10.0,
+                hitch_ms: 25.0,
+                json: false,
+            },
+            None,
+        );
         assert_eq!(first.code, 0, "{}", first.stderr);
         write_run(
             &run,
@@ -1033,14 +1111,17 @@ mod tests {
                 .map(|index| 6.48 + (index % 10) as f64 * 0.05)
                 .collect::<Vec<_>>(),
         );
-        let second = trace_main(&TraceRequest {
-            run_dir: run,
-            baseline_path: baseline,
-            update_baseline: false,
-            regression_pct: 10.0,
-            hitch_ms: 25.0,
-            json: false,
-        });
+        let second = trace_main(
+            &TraceRequest {
+                run_dir: run,
+                baseline_path: baseline,
+                update_baseline: false,
+                regression_pct: 10.0,
+                hitch_ms: 25.0,
+                json: false,
+            },
+            None,
+        );
         assert_eq!(second.code, 1, "{}", second.stdout);
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1061,8 +1142,8 @@ mod tests {
             hitch_ms: 25.0,
             json: false,
         };
-        assert_eq!(trace_main(&request(false)).code, 0);
-        assert_eq!(trace_main(&request(true)).code, 0);
+        assert_eq!(trace_main(&request(false), None).code, 0);
+        assert_eq!(trace_main(&request(true), None).code, 0);
         let stored: Value =
             serde_json::from_str(&fs::read_to_string(&baseline).expect("read")).expect("json");
         almost(
@@ -1073,9 +1154,9 @@ mod tests {
             3,
         );
         write_run(&run, "frames-low-2560x1440.csv", &vec![12.5; 200]);
-        assert_eq!(trace_main(&request(false)).code, 1);
-        assert_eq!(trace_main(&request(true)).code, 0);
-        assert_eq!(trace_main(&request(false)).code, 0);
+        assert_eq!(trace_main(&request(false), None).code, 1);
+        assert_eq!(trace_main(&request(true), None).code, 0);
+        assert_eq!(trace_main(&request(false), None).code, 0);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1087,14 +1168,17 @@ mod tests {
         write_run(&run, "frames-high-1920x1080.csv", &series(1.0));
         let baseline = dir.join("baseline.json");
         fs::write(&baseline, "{ not json").expect("corrupt");
-        let output = trace_main(&TraceRequest {
-            run_dir: run,
-            baseline_path: baseline,
-            update_baseline: false,
-            regression_pct: 10.0,
-            hitch_ms: 25.0,
-            json: false,
-        });
+        let output = trace_main(
+            &TraceRequest {
+                run_dir: run,
+                baseline_path: baseline,
+                update_baseline: false,
+                regression_pct: 10.0,
+                hitch_ms: 25.0,
+                json: false,
+            },
+            None,
+        );
         assert_eq!(output.code, 2);
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1104,15 +1188,31 @@ mod tests {
         let dir = regia_test_utils::unique_temp_dir("perf_gate_missing");
         let baseline = dir.join("baseline.json");
         fs::write(&baseline, baseline_file(json!({}))).expect("baseline");
-        let output = trace_main(&TraceRequest {
-            run_dir: dir.join("missing"),
-            baseline_path: baseline,
-            update_baseline: false,
-            regression_pct: 10.0,
-            hitch_ms: 25.0,
-            json: false,
-        });
+        let output = trace_main(
+            &TraceRequest {
+                run_dir: dir.join("missing"),
+                baseline_path: baseline,
+                update_baseline: false,
+                regression_pct: 10.0,
+                hitch_ms: 25.0,
+                json: false,
+            },
+            None,
+        );
         assert_eq!(output.code, 2);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_shipped_trace_budgets_match_defaults() {
+        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../regia_cli/perf-gate.toml");
+        let shipped_text = fs::read_to_string(&path).expect("shipped perf-gate.toml");
+        let shipped: toml::Value = toml::from_str(&shipped_text).expect("parse shipped");
+        let embedded: toml::Value = toml::from_str(DEFAULT_TRACE_BUDGETS_TOML).expect("parse embedded");
+        assert_eq!(
+            shipped.get("trace_budgets"),
+            embedded.get("trace_budgets"),
+            "DEFAULT_TRACE_BUDGETS_TOML must stay identical to crates/regia_cli/perf-gate.toml [trace_budgets]"
+        );
     }
 }

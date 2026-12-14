@@ -2,9 +2,10 @@
 //! The winit runner (`docs/specs/11-platform-and-input.md` § 1–2): owns the OS event loop and drives
 //! [`App::update`] once per redraw.
 
+use regia_core::clock::Instant;
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use regia_app::prelude::*;
 use regia_app::{LoopControl, LoopMode};
@@ -52,14 +53,40 @@ fn hidden_frame_due(force: bool, since_last: Duration, throttle: Duration) -> bo
 
 /// Winit's wait start excludes our previous callbacks and frame work.
 fn event_wait_duration(cause: StartCause, now: Instant) -> Option<Duration> {
+    #[cfg(target_arch = "wasm32")]
+    let _ = now;
     match cause {
         StartCause::WaitCancelled { start, .. } | StartCause::ResumeTimeReached { start, .. } => {
-            Some(now.saturating_duration_since(start))
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                Some(now.saturating_duration_since(start))
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                Some(start.elapsed())
+            }
         }
         StartCause::Init | StartCause::Poll => None,
     }
 }
 
+// An installed lifeline polls signal quits while an otherwise idle loop sleeps. It does not
+// change the idle frame cadence: only a pending quit forces a frame at the next wake.
+fn lifeline_idle_deadline(planned: Instant, now: Instant) -> Instant {
+    planned.min(now + Duration::from_millis(100))
+}
+
+fn control_flow_until(deadline: Instant) -> ControlFlow {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        ControlFlow::WaitUntil(deadline)
+    }
+    // winit uses its own browser Instant type. Exchange a duration, never different clock types.
+    #[cfg(target_arch = "wasm32")]
+    {
+        ControlFlow::wait_duration(deadline.saturating_duration_since(Instant::now()))
+    }
+}
 fn hidden_deadline(frame_start: Instant, now: Instant, throttle: Duration) -> Instant {
     (frame_start + throttle).max(now)
 }
@@ -413,6 +440,17 @@ impl WinitRunner {
         }
     }
 
+    /// Folds queued browser page signals (visibility, freeze, pagehide/pageshow, blur, GPU loss)
+    /// into one suspend or resume each, through the same transitions a native suspend takes
+    /// (ADR-11335). Runs before the runner decides whether a frame may run.
+    #[cfg(target_arch = "wasm32")]
+    fn drain_web_page_events(&mut self) {
+        for event in crate::platform::take_web_page_events() {
+            let step = crate::web_lifecycle::web_page_step(self.app.world_mut(), &mut self.tracker, event);
+            self.transition(step.transitions);
+        }
+    }
+
     /// Starts the platform's vsync ticks; without a tick source frames stay on the software cap.
     fn start_display_clock(&mut self) {
         if self.display_clock.is_some() || !wants_display_clock(self.loop_control().mode()) {
@@ -466,6 +504,7 @@ impl WinitRunner {
         clock.pacer.set_grid_release(steady.grid);
         clock.pacer.set_grid_follow(steady.grid_follow);
         clock.pacer.set_start_offset(steady.start_offset_ns);
+        clock.pacer.set_auto_offset(steady.auto_offset);
         clock.pacer.set_drain_run(steady.drain_run);
         let waited = if hidden || bench {
             clock.pacer.skip_frame();
@@ -532,13 +571,15 @@ impl WinitRunner {
             *slot = perf_hint;
         }
         let grid_releases = clock.pacer.grid_releases();
-        if grid_releases != steady.grid_releases
+        let tuned_offset_ns = clock.pacer.tuned_offset_ns();
+        if (grid_releases, tuned_offset_ns) != (steady.grid_releases, steady.tuned_offset_ns)
             && let Some(mut slot) = self
                 .app
                 .world_mut()
                 .get_resource_mut::<crate::frame_pacing::FrameSteadyStart>()
         {
             slot.grid_releases = grid_releases;
+            slot.tuned_offset_ns = tuned_offset_ns;
         }
         if let Some(waited) = waited {
             self.app.note_pacing_wait(waited);
@@ -606,6 +647,9 @@ impl WinitRunner {
                     }),
                     ..Default::default()
                 },
+                crate::cursor_grab::CursorGrabState::for_backend(crate::platform::cursor_grab_backend(
+                    &os_window,
+                )),
             ))
             .id();
         world
@@ -653,6 +697,8 @@ impl WinitRunner {
     }
 
     fn frame(&mut self, event_loop: &ActiveEventLoop) {
+        #[cfg(target_arch = "wasm32")]
+        self.drain_web_page_events();
         // An `AppExit` was seen: no further update; `about_to_wait` runs the clean exit.
         if self.exit.is_some() || self.tracker.state() != crate::LifecycleState::Running {
             return;
@@ -692,8 +738,9 @@ impl WinitRunner {
         );
         self.app.world_mut().insert_resource(runner);
         self.app.update();
-        // A frozen loop is paced by the event loop's wake-up time (`about_to_wait`), not by sleeping.
-        if !self.loop_control().is_frozen() {
+        // Browser callbacks own cadence; never sleep or spin on the browser main thread.
+        // A frozen native loop is paced by the event loop's wake-up time (`about_to_wait`).
+        if !cfg!(target_arch = "wasm32") && !self.loop_control().is_frozen() {
             let cost = self.last_frame.elapsed();
             if !self.pace_on_display(cost) {
                 let slept = self.app.pace_frame();
@@ -711,10 +758,12 @@ impl WinitRunner {
         }
         // A fast exit (ADR-8833) flushes and ends the process here once its frame has come; an
         // `AppExit` in `ExitMode::Fast` becomes one. While one waits, no clean exit starts.
-        crate::fast_exit::poll_fast_exit(&mut self.app);
-        if crate::fast_exit::fast_exit_requested(self.app.world()) {
-            self.set_hidden(true);
-            return;
+        if !cfg!(target_arch = "wasm32") {
+            crate::fast_exit::poll_fast_exit(&mut self.app);
+            if crate::fast_exit::fast_exit_requested(self.app.world()) {
+                self.set_hidden(true);
+                return;
+            }
         }
         if let Some(exit) = self.app.should_exit() {
             // The clean exit runs from the next `about_to_wait`, inside the loop, so the OS can
@@ -873,7 +922,7 @@ impl WinitRunner {
             if std::mem::take(&mut self.force_frame) || self.last_frame.elapsed() >= throttle {
                 self.frame(event_loop);
             }
-            event_loop.set_control_flow(ControlFlow::WaitUntil(self.last_frame + throttle));
+            event_loop.set_control_flow(control_flow_until(self.last_frame + throttle));
             return;
         }
         match control.mode() {
@@ -897,7 +946,7 @@ impl WinitRunner {
                 {
                     self.frame(event_loop);
                 }
-                event_loop.set_control_flow(ControlFlow::WaitUntil(self.last_frame + throttle));
+                event_loop.set_control_flow(control_flow_until(self.last_frame + throttle));
             }
         }
     }
@@ -1286,6 +1335,13 @@ impl ApplicationHandler for WinitRunner {
         if self.exit_drain.is_some() {
             return;
         }
+        if self.tracker.state() == crate::LifecycleState::Running
+            && let Some(watch) = self.app.world().get_resource::<crate::lifeline::Lifeline>()
+        {
+            watch.handle().heartbeat();
+            watch.handle().set_paused(false);
+            self.force_frame |= watch.handle().wants_quit();
+        }
         if let Some(waited) = event_wait_duration(cause, Instant::now()) {
             self.app.record_event_wait(waited);
         }
@@ -1295,6 +1351,10 @@ impl ApplicationHandler for WinitRunner {
         if self.exit.is_some() {
             return;
         }
+        if let Some(watch) = self.app.world().get_resource::<crate::lifeline::Lifeline>() {
+            watch.handle().heartbeat();
+            watch.handle().set_paused(false);
+        }
         if self.primary.is_none() && !self.create_primary_window(event_loop) {
             self.exit = Some(AppExit::Error(std::num::NonZeroU8::MIN));
             event_loop.exit();
@@ -1303,6 +1363,13 @@ impl ApplicationHandler for WinitRunner {
         self.start_display_clock();
         let events = self.tracker.resumed();
         self.transition(events);
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.drain_web_page_events();
+            let step =
+                crate::web_lifecycle::sync_initial_web_lifecycle(self.app.world_mut(), &mut self.tracker);
+            self.transition(step.transitions);
+        }
         // Android has no appearance, font size or display size event that winit reports: any of
         // them may have changed while paused.
         self.reread_os_settings();
@@ -1313,8 +1380,17 @@ impl ApplicationHandler for WinitRunner {
         if self.exit_drain.is_some() {
             return;
         }
+        if let Some(watch) = self.app.world().get_resource::<crate::lifeline::Lifeline>() {
+            watch.handle().heartbeat();
+            watch.handle().set_paused(false);
+        }
         let events = self.tracker.suspended();
         self.transition(events);
+        // Only the intentional OS sleep is exempt: a stuck surface-drop/autosave transition
+        // above still gets a live hang report.
+        if let Some(watch) = self.app.world().get_resource::<crate::lifeline::Lifeline>() {
+            watch.handle().set_paused(true);
+        }
         event_loop.set_control_flow(ControlFlow::Wait);
     }
 
@@ -1334,7 +1410,22 @@ impl ApplicationHandler for WinitRunner {
         if events.is_empty() {
             return;
         }
-        crate::exit::run_clean_exit_at_process_end(&mut self.app, &events);
+        if cfg!(target_arch = "wasm32") {
+            // Stop callbacks and apply lifecycle on the browser thread. Native watchdog/drop
+            // workers and process exit have no browser equivalent.
+            self.transition(events);
+            self.windows.clear();
+            #[cfg(target_arch = "wasm32")]
+            {
+                crate::platform::set_web_canvas(None);
+                crate::platform::remove_web_page_listeners();
+                if let Err(error) = crate::platform::notify_web_loop_stopped() {
+                    tracing::warn!(target: "regia_platform", %error, "browser stop notification failed");
+                }
+            }
+        } else {
+            crate::exit::run_clean_exit_at_process_end(&mut self.app, &events);
+        }
         // iOS: `run_app` never returns, and UIKit ends the process as soon as will-terminate
         // returns, so what `run_with` does after `run_app` (the log flush) happens here (spec 140
         // § 3.3, ADR-10925).
@@ -1517,6 +1608,8 @@ impl ApplicationHandler for WinitRunner {
 impl WinitRunner {
     /// `about_to_wait` while the app runs: frame scheduling and the hidden/stall heuristics.
     fn about_to_wait_running(&mut self, event_loop: &ActiveEventLoop) {
+        #[cfg(target_arch = "wasm32")]
+        self.drain_web_page_events();
         if self.tracker.state() != crate::LifecycleState::Running {
             return;
         }
@@ -1540,7 +1633,7 @@ impl WinitRunner {
             if hidden_frame_due(force, self.last_frame.elapsed(), throttle) {
                 self.frame(event_loop);
             }
-            event_loop.set_control_flow(ControlFlow::WaitUntil(self.last_frame + throttle));
+            event_loop.set_control_flow(control_flow_until(self.last_frame + throttle));
             return;
         }
         let now = Instant::now();
@@ -1571,7 +1664,7 @@ impl WinitRunner {
                 self.frame(event_loop);
             }
             self.request_redraws();
-            event_loop.set_control_flow(ControlFlow::WaitUntil(hidden_poll_deadline(
+            event_loop.set_control_flow(control_flow_until(hidden_poll_deadline(
                 self.last_frame,
                 Instant::now(),
                 throttle,
@@ -1587,7 +1680,7 @@ impl WinitRunner {
                 self.frame(event_loop);
             }
             self.request_redraws();
-            event_loop.set_control_flow(ControlFlow::WaitUntil(hidden_deadline(
+            event_loop.set_control_flow(control_flow_until(hidden_deadline(
                 self.last_frame,
                 Instant::now(),
                 throttle,
@@ -1597,6 +1690,17 @@ impl WinitRunner {
         self.set_hidden(false);
         if !continuous {
             self.run_non_continuous(event_loop, &control, throttle);
+            // Lazy/frozen modes can intentionally wait indefinitely. Arm again at new_events,
+            // before processing input or a frame; a hang inside run_non_continuous is watched.
+            if (control.is_frozen() || control.mode() != LoopMode::Bench)
+                && let Some(watch) = self.app.world().get_resource::<crate::lifeline::Lifeline>()
+            {
+                watch.handle().set_paused(true);
+                event_loop.set_control_flow(ControlFlow::WaitUntil(lifeline_idle_deadline(
+                    self.last_frame + throttle,
+                    Instant::now(),
+                )));
+            }
             return;
         }
         if std::mem::take(&mut self.force_frame) {
@@ -1620,7 +1724,7 @@ impl WinitRunner {
         } else {
             STALL_AFTER
         };
-        event_loop.set_control_flow(ControlFlow::WaitUntil(
+        event_loop.set_control_flow(control_flow_until(
             wanted_since + after + Duration::from_millis(1),
         ));
     }
@@ -1661,7 +1765,7 @@ pub(crate) fn run(mut app: App) -> AppExit {
             return AppExit::Error(std::num::NonZeroU8::MIN);
         }
     };
-    let mut runner = WinitRunner {
+    let runner = WinitRunner {
         // Desktop has no vsync tick source, so its software cap needs the request too.
         #[cfg(windows)]
         _timer_resolution: crate::platform::FrameTimerResolution::new(),
@@ -1693,11 +1797,36 @@ pub(crate) fn run(mut app: App) -> AppExit {
         windows_created: 0,
         reveal_pending: false,
     };
-    if let Err(err) = event_loop.run_app(&mut runner) {
-        tracing::error!(target: "regia_platform", "event loop error: {err}");
-        return AppExit::Error(std::num::NonZeroU8::MIN);
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let mut runner = runner;
+        if let Err(err) = event_loop.run_app(&mut runner) {
+            tracing::error!(target: "regia_platform", "event loop error: {err}");
+            return AppExit::Error(std::num::NonZeroU8::MIN);
+        }
+        runner.exit.unwrap_or(AppExit::Success)
     }
-    runner.exit.unwrap_or(AppExit::Success)
+    #[cfg(target_arch = "wasm32")]
+    {
+        use winit::platform::web::EventLoopExtWebSys;
+        let mut runner = runner;
+        // A tab opened in the background starts hidden; it resumes on its first visible signal.
+        runner
+            .app
+            .world_mut()
+            .insert_resource(crate::web_lifecycle::WebLifecycleCoordinator::new(
+                crate::platform::web_page_hidden(),
+            ));
+        runner
+            .app
+            .add_message::<crate::web_lifecycle::WebLifecycleCommand>();
+        if let Err(error) = crate::platform::install_web_page_listeners() {
+            tracing::warn!(target: "regia_platform", %error, "browser page lifecycle listeners unavailable");
+        }
+        event_loop.spawn_app(runner);
+        // The browser owns callbacks now; this is registration success, not a game exit status.
+        AppExit::Success
+    }
 }
 
 #[cfg(test)]
@@ -2416,5 +2545,21 @@ mod stall_deadline_tests {
         let deadline = hidden_deadline(start, after_update, Duration::from_millis(100));
         assert_eq!(deadline.duration_since(start), Duration::from_millis(100));
         assert_eq!(deadline.duration_since(after_update), Duration::from_millis(75));
+    }
+}
+
+#[cfg(test)]
+mod lifeline_idle_tests {
+    use super::*;
+
+    #[test]
+    fn lifeline_signal_poll_bounds_long_idle_waits_without_delaying_short_ones() {
+        let now = Instant::now();
+        let soon = now + Duration::from_millis(25);
+        assert_eq!(lifeline_idle_deadline(soon, now), soon);
+        assert_eq!(
+            lifeline_idle_deadline(now + Duration::from_secs(60), now),
+            now + Duration::from_millis(100)
+        );
     }
 }

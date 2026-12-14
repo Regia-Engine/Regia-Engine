@@ -115,10 +115,13 @@ add-on cannot be cleared, only changed) and `configurator_not_open`.
 
 `look` in every state answer is render-independent: each recipe material zone's material (`grey-metal-a`; an
 anodize pick drives the zone after the metal, so it wins; finish entries layer in `finishes`), each part
-after any `part_swap` with its kit kind, file and node, each gem slot's cut type, size (with `$name`
-values resolved), the kit `cut_id` of that type and size, and its stone's material, and the recipe's named
-values after the picks. `unmapped` lists `group=label` picks the recipe drives but nothing maps, and parts or
-cuts no loaded kit has (`part:<ref>`, `cut:<slot>:<cut>`); a viewer shows its fallback for those.
+after any `part_swap` with its kit kind, file, node, resolved `params`, `morph_weights` (for `realized_by:
+"morph"` kit parameters) and `bone_scale` (`[x, y, z]` for `realized_by: "bone_scale"` kit parameters), each
+gem slot's cut type, size (with `$name` values resolved), the kit `cut_id` of that type and size, and its
+stone's material, and the recipe's named values after the picks. Out-of-range part parameters are clamped to
+their kit `[min, max]` bounds and reported in `clamped_params`. `unmapped` lists `group=label` picks the
+recipe drives but nothing maps, and parts or cuts no loaded kit has (`part:<ref>`, `cut:<slot>:<cut>`); a
+viewer shows its fallback for those.
 
 Each gem slot also carries `positions_norm` when the option graph record's slot of the same id has it (option
 graph 1.2.0): one `[x, y]` per stone of the slot, on the supplier's blueprint drawing, x right and y down,
@@ -187,13 +190,16 @@ End piece | Threading: Threadless | Material: Metal A | Gem: Clear A
  "listing": "complete"}
 ```
 
-`reasons` is the shared format; `details` and `listing` are this method's additions. Resolution reason codes:
+`reasons` is the shared format; `details`, `caveats` and `listing` are this method's additions. Resolution reason codes:
 `product_not_orderable` (`value` holds the status), `unknown_group`, `unknown_value`, `value_unavailable`,
 `wrong_pick_type` (a list for a single-choice group, a label for a multi group), `duplicate_value`, `not_offered`
 (this combination is not offered), `axis_open` (pick the axes in `open`), `addon_required`,
-`addon_not_applicable`, `no_cart_code`. `incomplete` is a build caveat, not a refusal: a truncated listing's
-`configurator.build` answer lists it in `resolution.reasons` (with the resolution still orderable); the resolve
-answer itself does not list it. The shared format also lists `no_price`; Regia never answers it, because
+`addon_not_applicable`, `no_cart_code`. `incomplete` is a caveat, not a refusal: the shared option-graph
+schema's `reason.code` enum stays unchanged (`Resolution::to_json()` never emits `incomplete`), while
+`Resolution::caveats` carries `"incomplete"` on the side channel (exposed as `"caveats": ["incomplete"]` in
+`configurator.resolve` and carried into `configurator.build`'s `resolution.reasons`, where `jewelry.build/1`
+already accepts lowercase reason codes; callers can also record it via `Resolution::record_incomplete`,
+ADR-11555). The shared format also lists `no_price`; Regia never answers it, because
 an unpriced variant is simply not offered.
 
 The port is checked against a shared vector file (`exchange/option_graph/1/fixtures/resolve_vectors.jsonl`):
@@ -256,3 +262,12 @@ build always gets the same id. `studio_id` picks the lighting set (default `stud
 | `configurator_unknown_wear` | No wear preset with that id. |
 | `configurator_wrong_product` | The saved build is for another product. |
 | `configurator_build_invalid` | The build failed its own contract (an engine bug; report it). |
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+configurator.options
+```

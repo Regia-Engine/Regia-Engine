@@ -4,7 +4,8 @@
 //! returns a value or an error, never a panic or a hang. `regia_cli` sits above `regia_agent`, so the
 //! registry test (`regia_agent/tests/fuzz_targets.rs`) names these tests for
 //! `docs/formats/session-ron.md`, `engine-release-ron.md`, `key-track-ron.md` and
-//! `release-chunks.md`. The fixtures are the examples on those pages.
+//! `release-chunks.md`. The fixtures are the examples on those pages. The browser game package
+//! manifest (`regia-web-package.json`, ADR-11454, `docs/formats/web-package.md`) is fuzzed here too.
 
 use regia_cli::distribution::EngineRelease;
 use regia_cli::session::Session;
@@ -151,4 +152,24 @@ fn release_chunks_schema_hash_matches_format_hashes() {
         text.contains(&format!("hash: \"{hash}\"")),
         "format-hashes.ron is missing {hash}"
     );
+}
+
+/// The example on `docs/formats/web-package.md` (also the v1 corpus fixture).
+const WEB_PACKAGE: &str = include_str!("../../regia_agent/tests/fixtures/format-corpus/web-package/v1.json");
+
+fn web_package_load(text: &str) -> Result<String, String> {
+    let manifest = regia_cli::web_package::parse_manifest(text).map_err(|e| e.to_string())?;
+    regia_cli::web_package::manifest_json(&manifest).map_err(|e| e.to_string())
+}
+
+#[test]
+fn web_package_manifest_never_panics() {
+    assert!(
+        web_package_load(WEB_PACKAGE).is_ok(),
+        "the documented example parses"
+    );
+    let newer = WEB_PACKAGE.replace("\"format_version\": 1", "\"format_version\": 2");
+    let err = web_package_load(&newer).expect_err("a newer manifest is refused");
+    assert!(err.starts_with("web_package_newer"), "{err}");
+    fuzz_text_loader(WEB_PACKAGE, 0x5745_4250, 2000, web_package_load);
 }

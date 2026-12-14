@@ -9,7 +9,9 @@ pub use sharing::first_run_prompt;
 use std::{path::PathBuf, process::ExitCode};
 
 use clap::{Args, Subcommand};
-use regia_agent::perf_gate::{CommandOutput, SummaryRequest, TraceRequest, summary_main, trace_main};
+use regia_agent::perf_gate::{
+    CommandOutput, SummaryRequest, TraceRequest, summary_main, trace_main, trace_main_with_thresholds,
+};
 use serde_json::{Value, json};
 
 /// Offline log commands, and opt-in log sharing with the Regia team (ADR-10631).
@@ -27,6 +29,8 @@ pub enum LogsCommand {
     Send(sharing::SendArgs),
     /// Stitch split uploads and report per-session summaries, event rates and storms.
     Triage(TriageArgs),
+    /// Classify crashes and group bundles by panic kind, project frame and version.
+    CrashTriage(TriageArgs),
     /// Judge session summaries, or a trace run, against a thresholds file.
     PerfGate(PerfGateArgs),
 }
@@ -74,6 +78,9 @@ pub struct TriageArgs {
     /// JSONL files, extracted bundle directories, ZIP files, or multipart ZIP pieces.
     #[arg(required = true)]
     pub paths: Vec<PathBuf>,
+    /// Crash-mode project symbol substrings; comma-separated, case insensitive.
+    #[arg(long, value_delimiter = ',', default_value = "regia")]
+    pub project_markers: Vec<String>,
     /// Publish scrubbed stitched files and report.json into a NEW directory; refuses an existing path.
     #[arg(long)]
     pub out: Option<PathBuf>,
@@ -111,6 +118,9 @@ pub struct TriageArgs {
     /// Loss p95 threshold for the network verdict, in percent.
     #[arg(long, default_value_t = 5.0)]
     pub loss_percent: f64,
+    /// Policy for partial or conflicting source-range overlaps (`reject` or `split`).
+    #[arg(long, default_value = "reject")]
+    pub overlap_policy: String,
 }
 
 #[derive(Debug)]
@@ -147,19 +157,32 @@ fn analyze(params: &Value) -> Result<Value> {
 }
 
 fn execute(args: &TriageArgs) -> Result<Value> {
+    execute_mode(args, false)
+}
+
+fn execute_mode(args: &TriageArgs, crashes: bool) -> Result<Value> {
     let settings = json!({"bucket_seconds":args.bucket_seconds,"gap_seconds":args.gap_seconds,
         "storm_factor":args.storm_factor,"storm_min_count":args.storm_min_count,"top":args.top,
         "max_bytes":args.max_bytes,"max_files":args.max_files,"slow_frame_ms":args.slow_frame_ms,
-        "slow_rtt_ms":args.slow_rtt_ms,"loss_percent":args.loss_percent});
+        "slow_rtt_ms":args.slow_rtt_ms,"loss_percent":args.loss_percent,
+        "overlap_policy":args.overlap_policy});
     // Validate settings before touching inputs. An empty input is the expected result here.
     if let Err(error) = analyze(&json!({"bundles":[], "settings":settings}))
         && error.code != "logs_triage_empty"
     {
         return Err(error);
     }
-    let bundles = input::load(&args.paths, args.max_bytes, args.max_files)?;
-    let mut report =
-        analyze(&json!({"bundles":bundles,"settings":settings,"include_stitched":args.out.is_some()}))?;
+    let bundles = if crashes {
+        input::load_mode(&args.paths, args.max_bytes, args.max_files, true)?
+    } else {
+        input::load(&args.paths, args.max_bytes, args.max_files)?
+    };
+    let mut params = json!({"bundles":bundles,"settings":settings,"include_stitched":args.out.is_some()});
+    if crashes {
+        params["mode"] = json!("crashes");
+        params["project_markers"] = json!(args.project_markers);
+    }
+    let mut report = analyze(&params)?;
     if let Some(out) = &args.out {
         input::publish(out, &report)?;
     }
@@ -201,14 +224,21 @@ fn execute_perf(args: &PerfGateArgs) -> CommandOutput {
             return bad("update-baseline requires --baseline");
         }
         let baseline_path = args.baseline.clone().unwrap_or_default();
-        return trace_main(&TraceRequest {
+        let request = TraceRequest {
             run_dir: run.clone(),
             baseline_path,
             update_baseline: args.update_baseline,
             regression_pct: args.regression_pct,
             hitch_ms: args.hitch_ms,
             json: args.json,
-        });
+        };
+        if let Some(thresholds_path) = &args.thresholds {
+            let Ok(thresholds) = read_text(thresholds_path) else {
+                return bad("could not read the thresholds file");
+            };
+            return trace_main_with_thresholds(&request, Some(&thresholds));
+        }
+        return trace_main(&request);
     }
     let Some(thresholds_path) = &args.thresholds else {
         return bad("summary mode requires --thresholds");
@@ -258,6 +288,27 @@ pub fn run(command: &LogsCommand) -> ExitCode {
         LogsCommand::Status(args) => sharing::run_status(args),
         LogsCommand::Send(args) => sharing::run_send(args),
         LogsCommand::Triage(args) => run_triage(args),
+        LogsCommand::CrashTriage(args) => match execute_mode(args, true) {
+            Ok(report) => {
+                if args.json {
+                    outln!("{report}");
+                } else {
+                    for group in report["groups"].as_array().into_iter().flatten() {
+                        outln!(
+                            "{} x{}: {}",
+                            group["dedupe_key"].as_str().unwrap_or("unknown"),
+                            group["count"],
+                            group["bundles"]
+                        );
+                    }
+                }
+                ExitCode::SUCCESS
+            }
+            Err(error) => {
+                eprintln!("{}: {}", error.code, error.message);
+                ExitCode::from(2)
+            }
+        },
         LogsCommand::PerfGate(args) => {
             let output = execute_perf(args);
             if !output.stdout.is_empty() {

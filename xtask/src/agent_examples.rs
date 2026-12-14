@@ -29,6 +29,11 @@
 //!
 //! Findings that cannot be fixed live in `docs/ci/agent-examples.toml` (`format_version = 1`, one row
 //! per finding with a reason). A finding with no row fails; a row with no finding fails.
+//!
+//! The same command, `book-check` and the merge gate also hold every method of `book/COVERAGE.md`
+//! (the method table and the host extension table) to having an *example block*: a fenced block on
+//! one of the pages it is mapped to that calls it ([`called_methods`]). A method with none is
+//! reported by [`example_gaps`] (ADR-12468).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -954,7 +959,186 @@ pub struct Report {
     pub new: Vec<Finding>,
     /// Baseline rows with no finding (or with a blank reason).
     pub stale: Vec<String>,
+    /// Methods of `book/COVERAGE.md` with no example block, one line each.
+    pub gaps: Vec<String>,
 }
+
+// ---------------------------------------------------------------------------------------------
+// Example blocks: every method has one
+
+/// The `regia agent call <method>` commands of `stmt` that call a method of `names`, as written
+/// in the guide's shell fences (with or without a `$` prompt).
+fn command_calls(stmt: &str, names: &BTreeSet<String>) -> Vec<String> {
+    const LEAD: &str = "regia agent call ";
+    let mut out = Vec::new();
+    let mut rest = stmt;
+    while let Some(at) = rest.find(LEAD) {
+        rest = &rest[at + LEAD.len()..];
+        if let Some(token) = method_token(rest.trim_start())
+            && names.contains(token)
+        {
+            out.push(token.to_string());
+        }
+    }
+    out
+}
+
+/// Whether a bare params object names a declared param of `method` (it is then a request, not the
+/// method's answer).
+fn names_a_param(proto: &Protocol, method: &str, value: &Value) -> bool {
+    proto.get(method).is_some_and(|row| {
+        value
+            .as_object()
+            .is_some_and(|map| map.keys().any(|key| row.params.iter().any(|p| p.name == key)))
+    })
+}
+
+/// The methods of `names` that `text` (one markdown page) calls in a fenced block: an *example
+/// block* of a method is a fence that shows one of
+///
+/// - the shorthand `method.name { params }`, in a fence of any language, or a bare `method.name`
+///   for a method without required params (a bare name of a method that needs params only names
+///   it; a host method's required params are not readable here, so its bare name counts),
+/// - a JSON-RPC request whose `method` is the method,
+/// - a bare params object bound to the method by the heading above the fence, when it names one
+///   of the method's params (the `agent-examples` rule for a request),
+/// - the command `regia agent call method.name`.
+///
+/// A fence tagged `ignore` or preceded by `<!-- not-a-request -->` is not an example. A method
+/// named in prose, in a table or only as a prefix of another name (`scene.spawn` for
+/// `scene.spawn_primitive`) has no example block here.
+pub fn called_methods(text: &str, names: &BTreeSet<String>, proto: &Protocol) -> BTreeSet<String> {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut out = BTreeSet::new();
+    for fence in fences(&lines) {
+        if is_ignored(&fence, &lines) {
+            continue;
+        }
+        let ctx = context_methods(&lines, fence.open_idx, proto);
+        for (_, stmt) in statements(&fence) {
+            out.extend(command_calls(&stmt, names));
+            let trimmed = stmt.trim();
+            if let Some(token) = method_token(trimmed)
+                && names.contains(token)
+            {
+                let bare = trimmed.len() == token.len();
+                let needs_params = proto
+                    .get(token)
+                    .is_some_and(|row| row.params.iter().any(|p| p.required));
+                if !bare || !needs_params {
+                    out.insert(token.to_string());
+                }
+                continue;
+            }
+            match classify(&stmt, &ctx, proto) {
+                Stmt::Request { method, .. } if names.contains(&method) => {
+                    out.insert(method);
+                }
+                Stmt::Bare { method, value, .. } if names_a_param(proto, &method, &value) => {
+                    out.insert(method);
+                }
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+/// The methods of `rows` (method → page relative to `book/`) with no example block on any of the
+/// pages they are mapped to, one line each, in method order. A method whose pages are all missing
+/// from `pages` is left to the checks that report the dead mapping.
+pub fn example_gaps_in(
+    rows: &[(String, String)],
+    pages: &BTreeMap<String, String>,
+    proto: &Protocol,
+) -> Vec<String> {
+    let names: BTreeSet<String> = rows.iter().map(|(method, _)| method.clone()).collect();
+    let mut by_method: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for (method, page) in rows {
+        by_method.entry(method.as_str()).or_default().push(page.as_str());
+    }
+    // Each page is read once, and only when one of its methods is asked for.
+    let mut called: BTreeMap<&str, Option<BTreeSet<String>>> = BTreeMap::new();
+    let mut gaps = Vec::new();
+    for (method, mapped) in &by_method {
+        let existing: Vec<&str> = mapped
+            .iter()
+            .copied()
+            .filter(|page| pages.contains_key(*page))
+            .collect();
+        if existing.is_empty() {
+            continue;
+        }
+        let shown = existing.iter().any(|page| {
+            called
+                .entry(*page)
+                .or_insert_with(|| pages.get(*page).map(|text| called_methods(text, &names, proto)))
+                .as_ref()
+                .is_some_and(|set| set.contains(*method))
+        });
+        if !shown {
+            let pages: Vec<String> = existing.iter().map(|page| format!("`{page}`")).collect();
+            gaps.push(format!(
+                "`{method}` has no example block: none of its book/COVERAGE.md pages ({}) shows a \
+                 call. Add a fenced `method.name {{ ... }}` line, a JSON-RPC request or \
+                 `regia agent call {method}` to the page.",
+                pages.join(", ")
+            ));
+        }
+    }
+    gaps
+}
+
+/// The methods of the book's method table (§ 2) and host extension table (§ 5) of
+/// `book/COVERAGE.md` with no example block ([`example_gaps_in`]).
+pub fn example_gaps(root: &Path, proto: &Protocol) -> Result<Vec<String>> {
+    let coverage_path = root.join("book/COVERAGE.md");
+    let coverage = std::fs::read_to_string(&coverage_path)
+        .with_context(|| format!("reading {}", coverage_path.display()))?;
+    let mut rows: Vec<(String, String)> = crate::book::coverage_table(&coverage)
+        .0
+        .into_iter()
+        .map(|row| (row.method, row.page))
+        .collect();
+    let extension_rows = crate::book_coverage::table_rows(&coverage, &crate::book_coverage::EXTENSION_HEADER);
+    for cells in extension_rows {
+        let first = cells.first().map_or("", String::as_str);
+        let Some(method) = crate::book_coverage::backticked(first).into_iter().next() else {
+            continue;
+        };
+        for target in crate::book_coverage::links(cells.get(2).map_or("", String::as_str)) {
+            if crate::book_coverage::is_book_link(&target) {
+                rows.push((method.clone(), target));
+            }
+        }
+    }
+    // A page key is its path without a `#fragment`, normalized, relative to `book/`.
+    let page_key = |page: &str| {
+        let page = crate::agent_coverage::normalize_page(page);
+        page.split('#').next().unwrap_or(&page).to_string()
+    };
+    let rows: Vec<(String, String)> = rows
+        .into_iter()
+        .map(|(method, page)| (method, page_key(&page)))
+        .collect();
+    let book = root.join("book");
+    let mut pages = BTreeMap::new();
+    for (_, page) in &rows {
+        if pages.contains_key(page) {
+            continue;
+        }
+        let path = book.join(page);
+        if path.is_file() {
+            let text =
+                std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
+            pages.insert(page.clone(), text);
+        }
+    }
+    Ok(example_gaps_in(&rows, &pages, proto))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Workspace scan and baseline
 
 fn md_files(root: &Path) -> Result<Vec<String>> {
     let mut files = Vec::new();
@@ -1050,7 +1234,7 @@ fn load_baseline(root: &Path) -> Result<Baseline> {
     Ok(baseline)
 }
 
-/// Checks the workspace at `root` against the baseline.
+/// Checks the workspace at `root` against the baseline, and for example blocks.
 pub fn check(root: &Path) -> Result<Report> {
     let proto = Protocol::current();
     let (findings, counts) = scan(root, &proto)?;
@@ -1061,11 +1245,13 @@ pub fn check(root: &Path) -> Result<Report> {
         counts,
         new,
         stale,
+        gaps: example_gaps(root, &proto)?,
     })
 }
 
-/// Errors for `book-check`: new findings and stale baseline rows. Empty for fixture books
-/// that have no dispatcher (the check needs the real protocol tables to mean anything).
+/// Errors for `book-check`: new findings, stale baseline rows and methods without an example
+/// block. Empty for fixture books that have no dispatcher (the check needs the real protocol
+/// tables to mean anything).
 pub fn book_check_errors(root: &Path) -> Vec<String> {
     if !root.join("crates/regia_agent/src/dispatch.rs").is_file() {
         return Vec::new();
@@ -1089,6 +1275,7 @@ pub fn book_check_errors(root: &Path) -> Vec<String> {
                     .iter()
                     .map(|s| format!("agent-examples: {BASELINE_PATH}: {s}")),
             )
+            .chain(report.gaps.iter().map(|gap| format!("agent-examples: {gap}")))
             .collect(),
         Err(err) => vec![format!("agent-examples: {err:#}")],
     }
@@ -1135,11 +1322,15 @@ pub fn run(root: &Path, print_baseline: bool) -> Result<std::process::ExitCode> 
         c.fences, c.requests, c.responses, c.skipped_fences, c.editor_skipped, c.fragments
     );
     println!("agent-examples: findings {}", class_counts(&report.findings));
+    println!(
+        "agent-examples: {} method(s) without an example block",
+        report.gaps.len()
+    );
     if print_baseline {
         print!("{}", baseline_text(&report.findings));
         return Ok(std::process::ExitCode::SUCCESS);
     }
-    if report.new.is_empty() && report.stale.is_empty() {
+    if report.new.is_empty() && report.stale.is_empty() && report.gaps.is_empty() {
         println!("agent-examples: ok ({} baselined)", report.findings.len());
         return Ok(std::process::ExitCode::SUCCESS);
     }
@@ -1149,10 +1340,14 @@ pub fn run(root: &Path, print_baseline: bool) -> Result<std::process::ExitCode> 
     for s in &report.stale {
         eprintln!("error: {BASELINE_PATH}: {s}");
     }
+    for gap in &report.gaps {
+        eprintln!("error: {gap}");
+    }
     eprintln!(
-        "agent-examples: {} new finding(s), {} baseline problem(s)",
+        "agent-examples: {} new finding(s), {} baseline problem(s), {} method(s) without an example block",
         report.new.len(),
-        report.stale.len()
+        report.stale.len(),
+        report.gaps.len()
     );
     Ok(std::process::ExitCode::FAILURE)
 }
@@ -1434,5 +1629,113 @@ mod tests {
         assert_eq!(parsed.format_version, 1);
         assert_eq!(parsed.rows[0].class, Class::Unparseable);
         assert_eq!(parsed.rows[0].key, "x \"q\"");
+    }
+
+    /// ADR-12468: an example block is a fenced call. Every accepted form, and what is not one.
+    #[test]
+    fn an_example_block_is_a_fenced_call_of_the_method() {
+        let proto = Protocol::current();
+        let names: BTreeSet<String> = [
+            "scene.spawn",
+            "scene.spawn_primitive",
+            "scene.despawn",
+            "agent.hello",
+            "editor.undo",
+            "steam.deck",
+            "agent.schema",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        let text = r#"
+Prose that names `scene.spawn` is no example, nor is a table row or a prefix of another name.
+
+| `scene.despawn` | `entity` | `{ despawned }` |
+
+```text
+scene.spawn {"name": "A"}        # a comment after the call
+scene.spawn_primitive
+agent.hello
+```
+
+```sh
+$ regia agent call steam.deck
+regia agent call editor.undo '{"steps":2}'
+```
+
+### `scene.despawn`
+
+```json
+{ "entity": 4294967301 }
+```
+
+```json,ignore
+scene.spawn {"name": "A"}
+agent.schema {"method": "scene.spawn"}
+```
+
+<!-- not-a-request -->
+```json
+scene.spawn {"name": "A"}
+agent.schema {"method": "scene.spawn"}
+```
+
+```json
+{ "method": "agent.hello", "id": 1 } → { "protocol": 1 }
+scene.nope {}
+```
+        "#;
+        let called = called_methods(text, &names, &proto);
+        // Every method but `agent.schema`, which only ignored fences call, and
+        // `scene.spawn_primitive`: a bare name of a method with a required param only names it.
+        let mut expected = names.clone();
+        assert!(expected.remove("agent.schema"));
+        assert!(expected.remove("scene.spawn_primitive"));
+        assert_eq!(called, expected);
+    }
+
+    #[test]
+    fn a_method_without_an_example_block_on_any_of_its_pages_is_a_gap() {
+        let proto = Protocol::current();
+        let rows = vec![
+            ("scene.spawn".to_string(), "agents/scene.md".to_string()),
+            ("scene.despawn".to_string(), "agents/scene.md".to_string()),
+            ("scene.despawn".to_string(), "agents/other.md".to_string()),
+            // Its page does not exist: the dead-mapping checks report it, not this one.
+            ("agent.hello".to_string(), "agents/missing.md".to_string()),
+        ];
+        let mut pages = BTreeMap::new();
+        pages.insert(
+            "agents/scene.md".to_string(),
+            "Prose names `scene.spawn` and `scene.despawn` only.".to_string(),
+        );
+        pages.insert(
+            "agents/other.md".to_string(),
+            "More prose: `scene.despawn` again.".to_string(),
+        );
+        let gaps = example_gaps_in(&rows, &pages, &proto);
+        assert_eq!(gaps.len(), 2, "{gaps:#?}");
+        assert!(
+            gaps[0].starts_with("`scene.despawn` has no example block"),
+            "{gaps:#?}"
+        );
+        assert!(
+            gaps[0].contains("(`agents/scene.md`, `agents/other.md`)"),
+            "it names every page: {gaps:#?}"
+        );
+        assert!(
+            gaps[1].starts_with("`scene.spawn` has no example block"),
+            "{gaps:#?}"
+        );
+        // A block on either page of a method is enough.
+        pages.insert(
+            "agents/other.md".to_string(),
+            "```json\nscene.despawn { \"entity\": 1 }\n```\n".to_string(),
+        );
+        pages.insert(
+            "agents/scene.md".to_string(),
+            "```sh\nregia agent call scene.spawn '{\"name\":\"A\"}'\n```\n".to_string(),
+        );
+        assert!(example_gaps_in(&rows, &pages, &proto).is_empty());
     }
 }

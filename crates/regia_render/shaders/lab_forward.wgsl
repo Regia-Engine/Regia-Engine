@@ -35,6 +35,11 @@ enable wgpu_binding_array;
 #import regia::forward::env_ground::{env_ground_cover, env_ground_reflection}
 #import regia::forward::util::{oct_encode, equirect_uv, cube_face, gi_component, decal_unrotate, hair_hash, override_on, override_tint, override_emissive, glass_hash, ssr_pack}
 #import regia::forward::surface_weather
+// Capsule occlusion is compiled out of the Adreno forward (`FORWARD_TRIM`, ADR-10754): with it the
+// shader passes the expression count that links on Adreno 643 (ADR-12291).
+#ifndef FORWARD_TRIM
+#import regia::forward::capsule_shading
+#endif
 #ifdef MATERIAL_GRAPH
 #import regia::pbr::surface
 #endif
@@ -53,14 +58,17 @@ struct LabFrame {
     // density, height_falloff, base_height, enabled
     fog_params: vec4<f32>,
     fog_color: vec4<f32>,
-    // x = shadow filter (0 hardware, 1 PCF 3×3, 2 PCF 5×5, 3 PCSS-lite),
+    // x = shadow filter (0 hardware, 1 PCF 3×3, 2 PCF 5×5, 3 PCSS-lite, 4 + angular sun
+    // penumbra, 5 stochastic PCSS: `pcss.x`/`pcss.y` pack stochastic and fixed counts below),
     // y = 2 when dynamic irradiance probes are bound (0 leaves this shader unchanged),
     // z = reflection-probe budget, w = temporal noise index (0 without temporal AA).
     quality: vec4<f32>,
     prev_view_proj: mat4x4<f32>,
     unjittered_view_proj: mat4x4<f32>,
-    // z = 1 when the profile allows parallax occlusion. w = local-shadow debug
-    // (0 lit, 1 shadow factor, 2 atlas tile).
+    // x, y = PCSS search / filter taps (mode 5: sun / local taps per stage, each plus 32 × the
+    // fixed search / filter taps; unpack with `regia::shadows::stochastic_stage_count` and
+    // `stochastic_fixed_count`, ADR-11322). z = 1 when the profile allows parallax occlusion.
+    // w = local-shadow debug (0 lit, 1 shadow factor, 2 atlas tile).
     pcss: vec4<f32>,
     // Interior volume containing the eye: centre (w = 1 when set) and half extents.
     // Only pixels inside it take the interior shade. `interior_half.w` holds flags: bit 0 =
@@ -115,6 +123,13 @@ struct LabFrame {
     ambient_box: array<vec4<f32>, 12>,
     // Ambient volumes: the rotation from the world into each box's frame (quaternion xyzw, ADR-7275).
     ambient_rot: array<vec4<f32>, 4>,
+    // Capsule occlusion (ADR-11270, `capsule_occlusion.rs`): x = capsules, y = characters (0 = off),
+    // z = strength, w = 1 for the debug view.
+    capsule_head: vec4<f32>,
+    // Per character: bounding centre (w = reach), then first capsule and capsule count.
+    capsule_chars: array<vec4<f32>, 32>,
+    // Per capsule: one end (w = radius), the other end.
+    capsules: array<vec4<f32>, 512>,
 }
 
 struct GpuLight {
@@ -593,6 +608,8 @@ const MODEL_EMISSIVE: u32 = 3u;
 // `material.alpha.z` bit 4 (`LabMaterial::fog` false, ADR-10908): the view's media (fog, aerial
 // perspective, the rain's extinction) do not reach this surface.
 const MATERIAL_NO_FOG: u32 = 16u;
+// Render override `skin.w` bit (`OVERRIDE_UNLIT_FOG`, `crate::UnlitFog`): shade unlit, then fog.
+const OVERRIDE_UNLIT_FOG: u32 = 32u;
 // Metres the interior box grows by for the per-pixel interior-shade test. A volume fitted to a
 // tunnel puts the walls, floor and roof exactly on its faces, and the interpolated world position
 // of a surface on a face lands a few ulps either side of it (−5.0000005 against a half extent of
@@ -1688,6 +1705,126 @@ fn csm_pcss(
     return lit / f32(filter_taps);
 }
 
+// Shadow filter mode 5's per-pixel noise pair this frame (ADR-10976,
+// `regia::shadows::stochastic_noise`): set by `sample_csm` before the cascade and near-tile
+// filters run, so their signatures stay as they were.
+var<private> stochastic_u: vec2<f32> = vec2<f32>(0.5, 0.5);
+
+// `regia::shadows::shadow_pcss_sun_stochastic` on cascade `cascade`'s map (shadow filter mode 5,
+// ADR-10976): `taps` per stage, the noise pair `u`. Fixed trip counts with the tap limit as a
+// predicate (FXC, as `csm_pcss`).
+fn csm_pcss_stochastic(
+    cascade: u32,
+    uv: vec2<f32>,
+    compare_z: f32,
+    penumbra_per_depth: f32,
+    slope: vec2<f32>,
+    bend: f32,
+    u: vec2<f32>,
+    taps: f32,
+) -> f32 {
+    let dims_i = vec2<i32>(cascade_dims(cascade));
+    let hi = dims_i - vec2<i32>(1);
+    let dims = vec2<f32>(dims_i);
+    let uv_px = uv * dims;
+    let n = regia::shadows::stochastic_taps(taps);
+    var blocker = 0.0;
+    var count = 0.0;
+    for (var i: u32 = 0u; i < regia::shadows::STOCHASTIC_MAX_TAPS; i = i + 1u) {
+        if (i < n) {
+            let o = regia::shadows::stochastic_disc(i, n, u) * regia::shadows::STOCHASTIC_SUN_SEARCH_TEXELS;
+            let c = clamp(vec2<i32>(floor(uv_px + o)), vec2<i32>(0), hi);
+            let d = cascade_load(cascade, c);
+            if (d < regia::shadows::plane_depth(compare_z, slope, 0.0, vec2<f32>(c) + vec2<f32>(0.5) - uv_px)) {
+                blocker += d;
+                count += 1.0;
+            }
+        }
+    }
+    if (count < 0.5) {
+        return 1.0;
+    }
+    let true_radius = (compare_z - blocker / count) * penumbra_per_depth;
+    let radius = clamp(
+        true_radius,
+        regia::shadows::SUN_PCSS_MIN_RADIUS_TEXELS,
+        regia::shadows::STOCHASTIC_SUN_MAX_RADIUS_TEXELS,
+    );
+    let uf = regia::shadows::stochastic_filter_noise(u);
+    var lit = 0.0;
+    for (var i: u32 = 0u; i < regia::shadows::STOCHASTIC_MAX_TAPS; i = i + 1u) {
+        if (i < n) {
+            let o = regia::shadows::stochastic_pair_disc(i, n, uf) * radius;
+            lit += cascade_bilinear(cascade, 1.0 / dims, uv_px + o, uv_px, compare_z, slope, bend);
+        }
+    }
+    let gain = regia::shadows::sun_penumbra_gain(true_radius, radius);
+    return regia::shadows::sun_penumbra_steepen(lit / f32(n), gain);
+}
+
+// Mode 5 on cascade `cascade` (ADR-11322, `regia::shadows::shadow_pcss_sun_hybrid` tap for tap):
+// `csm_pcss`'s fixed search and angular filter (`rot`) where its kernel reaches the whole
+// penumbra, `csm_pcss_stochastic` (`u`) beyond, blended by `regia::shadows::stochastic_sun_weight`.
+fn csm_pcss_hybrid(
+    cascade: u32,
+    uv: vec2<f32>,
+    compare_z: f32,
+    penumbra_per_depth: f32,
+    slope: vec2<f32>,
+    bend: f32,
+    rot: f32,
+    u: vec2<f32>,
+    sun_packed: f32,
+    local_packed: f32,
+) -> f32 {
+    let dims_i = vec2<i32>(cascade_dims(cascade));
+    let hi = dims_i - vec2<i32>(1);
+    let dims = vec2<f32>(dims_i);
+    let uv_px = uv * dims;
+    let search = 7.0;
+    let search_n = regia::shadows::stochastic_fixed_count(sun_packed);
+    let filter_n = regia::shadows::stochastic_fixed_count(local_packed);
+    let search_taps = min(select(12u, u32(search_n + 0.5), search_n > 0.5), 12u);
+    let filter_taps = min(select(16u, u32(filter_n + 0.5), filter_n > 0.5), 16u);
+    var blocker = 0.0;
+    var count = 0.0;
+    for (var i: u32 = 0u; i < 12u; i = i + 1u) {
+        if (i < search_taps) {
+            let o = regia::shadows::vogel_disc(i, search_taps, rot * regia::shadows::STOCHASTIC_SUN_SEARCH_TURNS) * search;
+            let c = clamp(vec2<i32>(floor(uv_px + o)), vec2<i32>(0), hi);
+            let d = cascade_load(cascade, c);
+            if (d < regia::shadows::plane_depth(compare_z, slope, 0.0, vec2<f32>(c) + vec2<f32>(0.5) - uv_px)) {
+                blocker += d;
+                count += 1.0;
+            }
+        }
+    }
+    let avg = blocker / max(count, 1.0);
+    let w = regia::shadows::stochastic_sun_weight(count, (compare_z - avg) * penumbra_per_depth);
+    var fixed_lit = 1.0;
+    if (w < 1.0) {
+        let radius = clamp((compare_z - avg) * penumbra_per_depth, regia::shadows::SUN_PCSS_MIN_RADIUS_TEXELS, 9.0);
+        let fixed_rot = regia::shadows::stochastic_sun_fixed_rot(rot, (compare_z - avg) * penumbra_per_depth);
+        var lit = 0.0;
+        for (var i: u32 = 0u; i < 16u; i = i + 1u) {
+            if (i < filter_taps) {
+                let o = regia::shadows::vogel_disc(i, filter_taps, fixed_rot) * radius;
+                lit += cascade_bilinear(cascade, 1.0 / dims, uv_px + o, uv_px, compare_z, slope, bend);
+            }
+        }
+        let gain = regia::shadows::sun_penumbra_gain((compare_z - avg) * penumbra_per_depth, radius);
+        fixed_lit = regia::shadows::sun_penumbra_steepen(lit / f32(filter_taps), gain);
+    }
+    if (w <= 0.0) {
+        return fixed_lit;
+    }
+    let stochastic_lit = csm_pcss_stochastic(
+        cascade, uv, compare_z, penumbra_per_depth, slope, bend, u,
+        regia::shadows::stochastic_stage_count(sun_packed),
+    );
+    return mix(fixed_lit, stochastic_lit, w);
+}
+
 // `normal` is the receiver's geometric normal (`csm_geometric_normal`).
 fn sample_cascade(cascade: u32, world: vec3<f32>, normal: vec3<f32>, l: vec3<f32>, rot: f32) -> f32 {
     let tile_bias = cascade_bias(cascade);
@@ -1737,6 +1874,12 @@ fn sample_cascade(cascade: u32, world: vec3<f32>, normal: vec3<f32>, l: vec3<f32
     }
     // PCSS: penumbra texels per unit of normalised depth.
     let penumbra_per_depth = SUN_ANGULAR_RADIUS_TAN / max(depth_scale * texel_world, 1e-9);
+    if (mode == 5u) {
+        // Stochastic PCSS (ADR-10976) beyond mode 4's reach (ADR-11322): `pcss` is packed
+        // (`regia::shadows::stochastic_stage_count`).
+        let u = stochastic_u;
+        return csm_pcss_hybrid(cascade, uvz.xy, z, penumbra_per_depth, slope, bend, rot, u, frame.pcss.x, frame.pcss.y);
+    }
     return csm_pcss(cascade, uvz.xy, z, penumbra_per_depth, slope, bend, rot, frame.pcss.x, frame.pcss.y);
 #endif
 }
@@ -1812,6 +1955,11 @@ fn sample_near_sun(tile: ShadowTile, world: vec3<f32>, normal: vec3<f32>, l: vec
     var vis: f32;
     if (mode < 3u) {
         vis = regia::shadows::shadow_pcf_plane(shadow_atlas, ao_samp, uv, z, slope, bend, select(select(1, 2, mode == 2u), 0, mode == 0u));
+    } else if (mode == 5u) {
+        // Stochastic PCSS (ADR-10976) beyond mode 4's reach (ADR-11322): `pcss` is packed.
+        let penumbra_per_depth = SUN_ANGULAR_RADIUS_TAN / max(depth_scale * texel_world, 1e-9);
+        let u = stochastic_u;
+        vis = regia::shadows::shadow_pcss_sun_hybrid(shadow_atlas, ao_samp, uv, z, penumbra_per_depth, slope, bend, rot, u, frame.pcss.x, frame.pcss.y);
     } else {
         let penumbra_per_depth = SUN_ANGULAR_RADIUS_TAN / max(depth_scale * texel_world, 1e-9);
         vis = regia::shadows::shadow_pcss_sun(shadow_atlas, ao_samp, uv, z, penumbra_per_depth, slope, bend, rot, frame.pcss.x, frame.pcss.y, mode == 4u);
@@ -1901,6 +2049,10 @@ fn extra_dir_shadow(code: f32, world: vec3<f32>, normal: vec3<f32>, l: vec3<f32>
 fn sample_csm(world: vec3<f32>, normal: vec3<f32>, l: vec3<f32>, pix: vec2<f32>) -> f32 {
     let view_z = length(world - frame.camera_pos.xyz);
     let noise_pix = pix + 5.588238 * frame.quality.w;
+    // Only the cascade and near-tile PCSS read it; `SUN_SHADOW_PCF_ONLY` compiles both out.
+#ifndef SUN_SHADOW_PCF_ONLY
+    stochastic_u = regia::shadows::stochastic_noise(pix, frame.quality.w);
+#endif
 #ifdef FRAME_BLUE_NOISE
     var rot = fract(52.9829189 * fract(dot(noise_pix, vec2<f32>(0.06711056, 0.00583715)))) * 6.2831853;
     if (frame_blue_noise_on()) {
@@ -2029,6 +2181,34 @@ fn cascade_transmittance(cascade: u32, world: vec3<f32>, normal: vec3<f32>, l: v
     let t = textureSampleLevel(trans_csm_color, trans_samp, uvz.xy, i32(cascade), 0.0).rgb;
     return mix(vec3<f32>(1.0), t, behind);
 }
+
+#ifndef FORWARD_TRIM
+// BEGIN capsule visibility (ADR-11270). This block is identical in lab_forward.wgsl and
+// forward_mobile.wgsl (test `capsule_visibility_wgsl_copies_match`); `capsule_occlusion.rs`
+// `capsule_visibility` is its CPU mirror. Visibility (1 open) of the hemisphere around `n` at `p`
+// under the capsules of every character whose reach holds `p`, as a product, scaled by strength.
+fn capsule_visibility(p: vec3<f32>, n: vec3<f32>) -> f32 {
+    let chars = u32(frame.capsule_head.y + 0.5);
+    var vis = 1.0;
+    for (var c = 0u; c < chars; c = c + 1u) {
+        let s = frame.capsule_chars[2u * c];
+        let off = p - s.xyz;
+        if (dot(off, off) > s.w * s.w) {
+            continue;
+        }
+        let range = frame.capsule_chars[2u * c + 1u];
+        let first = u32(range.x + 0.5);
+        let count = u32(range.y + 0.5);
+        for (var k = 0u; k < count; k = k + 1u) {
+            let a = frame.capsules[2u * (first + k)];
+            let b = frame.capsules[2u * (first + k) + 1u];
+            vis = vis * regia::forward::capsule_shading::capsule_occlusion(p, n, a.xyz, b.xyz, a.w);
+        }
+    }
+    return 1.0 - frame.capsule_head.z * (1.0 - vis);
+}
+// END capsule visibility
+#endif
 
 // Blended and transmissive surfaces are the translucent casters: they do not tint themselves
 // (nor, by the same test, glass seen through other glass). A hair card is one too (it casts
@@ -2212,8 +2392,28 @@ fn sample_atlas_tile(tile_index: u32, world: vec3<f32>, normal: vec3<f32>, l: ve
     let rot = fract(52.9829189 * fract(dot(noise_pix, vec2<f32>(0.06711056, 0.00583715)))) * 6.2831853;
 #endif
     var vis: f32;
-    // 3 and 4 are PCSS (4 only adds the angular sun penumbra, ADR-3202).
+    // 3 and 4 are PCSS (4 only adds the angular sun penumbra, ADR-3202); 5 is stochastic PCSS
+    // (ADR-10976) with `stochastic_stage_count(pcss.y)` taps per stage and the light's source
+    // radius (`bias.w`).
+#ifdef FORWARD_TRIM
+    // Stochastic PCSS is compiled out of the Adreno forward (ADR-12405): the trimmed shader sits
+    // at the expression count that links on Adreno 643, so this path adds none. Mode 5 draws the
+    // PCSS kernel below with the packed `pcss` as is; the kernel clamps each count to its 12 / 16
+    // maximum, so mode 5 takes the full kernel unless mode 4's count is 0 and the stochastic one
+    // is lower.
     if (mode >= 3u) {
+#else
+    if (mode == 5u) {
+        let slope_per_texel = texel_world * dz_dw * tan_theta;
+        let penumbra_per_depth = tile.bias.w * tile.bias.y / max(tile.bias.x, 1.0e-8);
+        let u = regia::shadows::stochastic_noise(pix, frame.quality.w);
+        vis = regia::shadows::shadow_pcss_atlas_stochastic(
+            shadow_atlas, shadow_samp, uv, compare_z, texel,
+            tile_min, tile_max, penumbra_per_depth, slope_per_texel, u,
+            regia::shadows::stochastic_stage_count(frame.pcss.y),
+        );
+    } else if (mode >= 3u) {
+#endif
         let slope_per_texel = texel_world * dz_dw * tan_theta;
         let penumbra_per_depth = tile.bias.w * tile.bias.y / max(tile.bias.x, 1.0e-8);
         vis = regia::shadows::shadow_pcss_atlas(
@@ -3661,9 +3861,11 @@ fn haze_sun_lit(world_position: vec3<f32>) -> f32 {
 // `frame/subsurface_gpu.rs` blurs and adds it back.
 var<private> subsurface_light: vec4<f32>;
 var<private> subsurface_albedo: vec4<f32>;
+#endif
 
-// What the view's media do to `color` (the aerial or fog term of `shade_forward`, the same call).
-fn subsurface_media(color: vec3<f32>, world_position: vec3<f32>) -> vec3<f32> {
+// What the view's media do to `color` (the aerial or fog term of `shade_forward`, the same call),
+// then the falling rain or snow's extinction.
+fn view_media(color: vec3<f32>, world_position: vec3<f32>) -> vec3<f32> {
     var fogged = color;
     if (frame.fog_color.a > 0.5) {
         let tint = frame.fog_color.rgb / max(regia::utils::luminance(frame.fog_color.rgb), 1e-3);
@@ -3707,7 +3909,29 @@ fn subsurface_media(color: vec3<f32>, world_position: vec3<f32>) -> vec3<f32> {
     }
     return fogged;
 }
-#endif
+
+// `UnlitFog` (render override bit `OVERRIDE_UNLIT_FOG`, ADR-14510): the unlit color `base` (linear,
+// shown as is, like an unlit surface) seen through the view's media. The media act linearly on the
+// radiance behind them, `m(c) = c * t + s`, so applying them to black gives the in-scatter `s` and to
+// unit radiance gives `t + s`. Deep in the media (`t` 0) a lit surface shows the in-scatter's own
+// color `s / (1 - t)`: a display-referred frame shows it through the default display transform
+// (as the lit path shows a surface), linear HDR sends it pre-exposed to the post stack. `base`
+// mixes towards that by `1 - t`, so the far end matches a lit surface's, and a solid clear of the
+// fog's color, exactly.
+fn unlit_fog_color(base: vec3<f32>, world_position: vec3<f32>) -> vec3<f32> {
+    let scatter = view_media(vec3<f32>(0.0), world_position);
+    let keep = clamp(regia::utils::luminance(view_media(vec3<f32>(1.0), world_position) - scatter), 0.0, 1.0);
+    if (keep >= 1.0) {
+        return base;
+    }
+    let veil = regia::utils::finite_or_zero(max(scatter, vec3<f32>(0.0)) / (1.0 - keep));
+    var far = veil * frame.post_exposure.x;
+    if (frame.post_exposure.x <= 0.0) {
+        let exposed = clamp(veil * frame.post_exposure.y, vec3<f32>(0.0), vec3<f32>(1.0e4));
+        far = regia::utils::decode_srgb(regia::utils::default_display_transform(exposed));
+    }
+    return mix(base, far, 1.0 - keep);
+}
 
 // `v` turned by the unit quaternion `q` (xyzw): `v + w t + u × t`, `t = 2 u × v`. With
 // `frame.ambient_rot` it takes a world offset into an ambient volume's frame (ADR-7275).
@@ -3750,12 +3974,17 @@ fn debug_view_heat(t_in: f32) -> vec3<f32> {
 
 // The display-referred colour of debug view `code` (`lights_views::shading_view_code`, ADR-7211).
 // `uv_footprint` is the larger UV step across the pixel, `tex_size` the base-colour texture's edge.
+// `shadow_n` is the normal the cascade compare takes (`csm_geometric_normal`, or the visibility
+// buffer's face normal): the shadow views classify with it, not with the shading normal `n`.
 fn debug_view_color(
     code: u32,
     world: vec3<f32>,
     pix: vec2<f32>,
     base: vec3<f32>,
     n: vec3<f32>,
+#ifndef FORWARD_TRIM
+    shadow_n: vec3<f32>,
+#endif
     perceptual: f32,
     metallic: f32,
     occlusion: f32,
@@ -3822,10 +4051,182 @@ fn debug_view_color(
             let lod = log2(max(uv_footprint * tex_size, 1e-6));
             out = debug_view_heat(clamp(lod, 0.0, 10.0) / 10.0);
         }
+#ifndef FORWARD_TRIM
+        // Not on Adreno (`FORWARD_TRIM`): the five views add about 500 expressions to the
+        // debug-view block, which pushes the forward families' block sets past the size that
+        // links there (ADR-10861, ADR-12405). There the codes take the default arm (the base
+        // colour), with no added expression.
+        case 11u, 12u, 13u, 14u, 15u: {
+            out = shadow_debug_view_color(code, world, pix, shadow_n);
+        }
+#endif
         default: {}
     }
     return out;
 }
+
+#ifndef FORWARD_TRIM
+// The sun cascade a receiver `view_z` metres from the eye reads, and its blend weight toward the
+// next one (`sample_csm_cascades`; `t` past the last cascade's split is 1).
+fn shadow_debug_cascade(view_z: f32) -> vec2<f32> {
+    let count = clamp(u32(csm.count.x), 1u, 4u);
+    var cascade = 0u;
+    for (var i = 1u; i < 4u; i = i + 1u) {
+        if (i >= count) {
+            break;
+        }
+        if (view_z > cascade_split(i - 1u)) {
+            cascade = i;
+        }
+    }
+    let hi = cascade_split(cascade);
+    var lo = 0.0;
+    if (cascade > 0u) {
+        lo = cascade_split(cascade - 1u);
+    }
+    let band = max((hi - lo) * 0.15, 1e-3);
+    return vec2<f32>(f32(cascade), clamp((view_z - (hi - band)) / band, 0.0, 1.0));
+}
+
+fn shadow_debug_cascade_color(cascade: u32) -> vec3<f32> {
+    switch cascade {
+        case 0u: { return vec3<f32>(0.9, 0.2, 0.2); }
+        case 1u: { return vec3<f32>(0.2, 0.85, 0.25); }
+        case 2u: { return vec3<f32>(0.25, 0.4, 0.95); }
+        default: { return vec3<f32>(0.95, 0.85, 0.2); }
+    }
+}
+
+// The shadow debug views (ADR-10977, `shadow_diagnostics.rs` is their CPU model and numbers):
+// 11 texels per pixel, 12 cascade seams, 13 bias check, 14 page grid, 15 tiled cascade depth.
+// No screen-space derivatives (this runs in the visibility-buffer resolve too) and no second
+// `sample_csm` call site (each inlines the whole filter into every forward pipeline).
+fn shadow_debug_view_color(code: u32, world: vec3<f32>, pix: vec2<f32>, n_in: vec3<f32>) -> vec3<f32> {
+    if (frame.extra.x < 0.5) {
+        return vec3<f32>(0.3);
+    }
+    let count = clamp(u32(csm.count.x), 1u, 4u);
+    if (code == 15u) {
+        // The cascades' depth maps tiled 2 × 2 over the screen, near (black) to far (white).
+        let uv = clamp(pix / max(frame.screen.xy, vec2<f32>(1.0)), vec2<f32>(0.0), vec2<f32>(0.9999));
+        let tile = vec2<u32>(uv * 2.0);
+        let c = tile.x + 2u * tile.y;
+        if (c >= count) {
+            return vec3<f32>(0.1, 0.0, 0.1);
+        }
+        let dims = vec2<f32>(cascade_dims(c));
+        let texel = vec2<i32>(fract(uv * 2.0) * dims);
+        let d = cascade_load(c, texel);
+        return vec3<f32>(pow(clamp(d, 0.0, 1.0), 4.0));
+    }
+    let to_eye = frame.camera_pos.xyz - world;
+    let view_z = length(to_eye);
+    let v = to_eye / max(view_z, 1e-6);
+    let n = select(n_in, -n_in, dot(n_in, v) < 0.0);
+    if (view_z > cascade_split(count - 1u)) {
+        return vec3<f32>(0.3);
+    }
+    let ct = shadow_debug_cascade(view_z);
+    let cascade = u32(ct.x + 0.5);
+    let texel_world = max(cascade_bias(cascade).x, 1e-6);
+    let depth_scale = max(cascade_bias(cascade).y, 1e-9);
+    let l = -normalize(dir_light.direction);
+    let no_l = dot(n, l);
+    // World size of one screen pixel here: a centimetre along the camera's right axis, in pixels.
+    let right = vec3<f32>(frame.view[0][0], frame.view[1][0], frame.view[2][0]);
+    let c0 = frame.view_proj * vec4<f32>(world, 1.0);
+    let c1 = frame.view_proj * vec4<f32>(world + right * 0.01, 1.0);
+    let px = length((c1.xy / c1.w - c0.xy / c0.w) * 0.5 * frame.screen.xy);
+    let pixel_m = 0.01 / max(px, 1e-9);
+    // The image-parallel pixel footprint projects onto the receiver by cos(view, camera axis)
+    // / |n · v|, then onto the sun plane by n · l (ADR-11209).
+    let camera_back = vec3<f32>(frame.view[0][2], frame.view[1][2], frame.view[2][2]);
+    let view_cos = clamp(abs(dot(v, camera_back)), 0.0, 1.0);
+    let tpp = pixel_m * sqrt(max(no_l, 0.0) * view_cos / max(abs(dot(n, v)), 0.05)) / texel_world;
+    var out = vec3<f32>(0.3);
+    switch code {
+        case 11u: {
+            // Texels per pixel, blue (≤ 1/4: blocky) through green (1) to red (≥ 4: wasted).
+            out = debug_view_heat(log2(max(tpp, 1e-6)) * 0.25 + 0.5);
+            if (no_l <= 0.0) {
+                out = vec3<f32>(0.15);
+            }
+        }
+        case 12u: {
+            // The cascade colour, lighter over the blend band, magenta where the next pixel along
+            // the steepest distance change jumps by more than half a cascade (a seam).
+            out = shadow_debug_cascade_color(cascade);
+            if (ct.y > 0.0) {
+                out = mix(out, vec3<f32>(1.0), 0.45);
+            }
+            let step_m = pixel_m / max(abs(dot(n, v)), 0.05);
+            let next = shadow_debug_cascade(view_z + step_m);
+            let here = ct.x + ct.y;
+            var there = next.x + next.y;
+            if (view_z + step_m > cascade_split(count - 1u)) {
+                there = f32(count);
+            }
+            if (abs(there - here) > 0.5) {
+                out = vec3<f32>(1.0, 0.0, 1.0);
+            }
+        }
+        case 13u: {
+            // Bias check over the receiver's own texel (one load, no filter): red = faces away
+            // from the sun yet the biased compare passes (leak), cyan = an occluder in front closer
+            // than the bias (the caster's contact lit: peter-panning), yellow = the bias does not
+            // cover half a texel of the receiver's slope (acne). Grey by n · l elsewhere.
+            let clip = cascade_view_proj(cascade) * vec4<f32>(world, 1.0);
+            let uvz = regia::shadows::shadow_uv_from_clip(clip);
+            let inside = uvz.x >= 0.0 && uvz.y >= 0.0 && uvz.x <= 1.0 && uvz.y <= 1.0;
+            let dims = vec2<f32>(cascade_dims(cascade));
+            let stored = cascade_load(cascade, vec2<i32>(clamp(uvz.xy, vec2<f32>(0.0), vec2<f32>(0.9999)) * dims));
+            let gap = uvz.z - stored;
+            let coarse = smoothstep(CSM_FINE_TEXEL_M, CSM_COARSE_TEXEL_M, texel_world);
+            let nl = clamp(no_l, 0.0, 1.0);
+            let sin_theta = sqrt(max(1.0 - nl * nl, 0.0));
+            let offset_m = mix(
+                min(CSM_NORMAL_OFFSET_TEXELS * texel_world, CSM_NORMAL_OFFSET_MAX_M),
+                CSM_COARSE_NORMAL_OFFSET_TEXELS * texel_world,
+                coarse,
+            ) * sin_theta;
+            let constant_m = mix(
+                min(CSM_DEPTH_BIAS_TEXELS * texel_world, CSM_DEPTH_BIAS_MAX_M),
+                CSM_COARSE_DEPTH_BIAS_TEXELS * texel_world,
+                coarse,
+            );
+            let bias = (constant_m + offset_m * nl) * depth_scale;
+            let slope_half = 0.5 * min(sin_theta / max(nl, 1e-3), CSM_MAX_TAN) * texel_world * depth_scale;
+            out = vec3<f32>(0.25 + 0.5 * nl);
+            if (!inside) {
+                out = vec3<f32>(0.3);
+            } else if (no_l <= 0.0 && gap <= bias) {
+                out = vec3<f32>(1.0, 0.1, 0.1);
+            } else if (no_l > 0.0 && gap > slope_half + texel_world * depth_scale && gap <= bias) {
+                out = vec3<f32>(0.1, 0.9, 0.95);
+            } else if (no_l > 0.0 && bias < slope_half) {
+                out = vec3<f32>(0.95, 0.85, 0.1);
+            }
+        }
+        default: {
+            // 14: the cascade's page grid (`paged_shadow::SUN_PAGES_PER_AXIS` = 8 per axis) as a
+            // checker in the cascade colour, page edges dark.
+            let clip = cascade_view_proj(cascade) * vec4<f32>(world, 1.0);
+            let uvz = regia::shadows::shadow_uv_from_clip(clip);
+            let page = clamp(uvz.xy, vec2<f32>(0.0), vec2<f32>(0.9999)) * 8.0;
+            let cell = vec2<u32>(page);
+            out = shadow_debug_cascade_color(cascade);
+            if (((cell.x + cell.y) & 1u) == 1u) {
+                out = out * 0.55;
+            }
+            let edge = min(fract(page), vec2<f32>(1.0) - fract(page)) * (texel_world * f32(cascade_dims(cascade).x) / 8.0);
+            if (min(edge.x, edge.y) < 0.6 * pixel_m) {
+                out = vec3<f32>(0.05);
+            }
+        }
+    }
+    return out;
+}
+#endif
 
 #ifdef VISBUFFER
 // The visibility-buffer resolve (`visbuffer/vis_resolve.wgsl`) rebuilds `in` for the pixel's
@@ -5002,7 +5403,33 @@ fn shade_forward(in: VertexOutput, front_facing: bool) -> vec4<f32> {
             vec4<f32>(1.0),
             translucent_surface(),
         );
-        let ao = occlusion * ao_sample.r;
+#ifdef FORWARD_TRIM
+        // No capsule occlusion on Adreno (ADR-12291): the visibility is 1, as without characters.
+        let capsule_vis = 1.0;
+        let screen_ao = occlusion * ao_sample.r;
+        let ao = screen_ao;
+#else
+        // Capsule occlusion by characters (ADR-11270): where the SSAO also runs, the minimum of
+        // the two, not their product (both see the same body). 1 exactly without characters, so
+        // the frame is unchanged.
+        var capsule_vis = 1.0;
+        if (frame.capsule_head.y > 0.5) {
+            capsule_vis = capsule_visibility(in.world_position, n);
+            if (frame.capsule_head.w > 0.5) {
+#ifdef skip_srgb_encode
+                return vec4<f32>(vec3<f32>(capsule_vis), 1.0);
+#else
+                return vec4<f32>(regia::utils::encode_srgb(vec3<f32>(capsule_vis)), 1.0);
+#endif
+            }
+        }
+        let screen_ao = occlusion * ao_sample.r;
+        let ao = select(
+            screen_ao,
+            occlusion * min(ao_sample.r, capsule_vis),
+            frame.capsule_head.y > 0.5,
+        );
+#endif
         // Bent normals (`interior_half.w` bit 4, ADR-1375): the sky, probe and baked irradiance
         // are read along the mean unoccluded direction (the normal leaned away from what the SSAO
         // kernel saw), and the specular occlusion is the cone form below. Opaque and masked
@@ -5407,6 +5834,9 @@ fn shade_forward(in: VertexOutput, front_facing: bool) -> vec4<f32> {
         }
         // The bake cannot hold what moves: a receiver takes the capsule occluders' visibility, which
         // the probe light (a non-receiver's `fallback`) holds already (ADR-2656). 1 without capsules.
+        // The characters' capsules too (ADR-11270; 1 without characters).
+#ifdef FORWARD_TRIM
+        // `capsule_vis` is the constant 1 here: the product would only add expressions.
         var lightmap_capsules = 1.0;
         if (lightmap_enabled() && in.lightmap_scale_offset.x > 0.0 && in.lightmap_scale_offset.y > 0.0) {
             lightmap_capsules = regia::ddgi::ddgi_screen_occluder_visibility(
@@ -5415,6 +5845,16 @@ fn shade_forward(in: VertexOutput, front_facing: bool) -> vec4<f32> {
                 frame.camera_pos.xyz,
             );
         }
+#else
+        var lightmap_capsules = capsule_vis;
+        if (lightmap_enabled() && in.lightmap_scale_offset.x > 0.0 && in.lightmap_scale_offset.y > 0.0) {
+            lightmap_capsules = capsule_vis * regia::ddgi::ddgi_screen_occluder_visibility(
+                in.clip_position.xy,
+                in.world_position,
+                frame.camera_pos.xyz,
+            );
+        }
+#endif
         var diffuse_indirect = select(
             probe_diffuse_indirect,
             lightmap_shade_directional(lightmap_e, lightmap_direction_sample, n) * lightmap_capsules * (1.0 / regia::pbr::lighting::PI),
@@ -5491,10 +5931,29 @@ fn shade_forward(in: VertexOutput, front_facing: bool) -> vec4<f32> {
             base_coat = regia::pbr::lighting::clearcoat_attenuation(no_v, coat_w);
         }
         var indirect_spec = spec_ibl;
+#ifdef LIGHTMAP
+#ifndef FORWARD_TRIM
+        // A receiver's multi-scatter is lit by the bake, which holds `capsule_vis` already
+        // (`lightmap_capsules`): under characters it stays out of `indirect_spec` and takes the
+        // specular occlusion without `capsule_vis` (below, ADR-11270). Zero otherwise, so a frame
+        // without characters adds exactly what it did.
+        var receiver_multi_scatter = vec3<f32>(0.0);
+#endif
+#endif
         if (material.response.y > 0.5) {
 #ifdef LIGHTMAP
             if (!lightmap_specular_on(in.lightmap_scale_offset) && have_ibl) {
+#ifdef FORWARD_TRIM
+                // No local: the trimmed forward stays at the size that links (ADR-12405).
                 indirect_spec += diffuse_indirect * regia::pbr::lighting::multi_scatter_ems(f0, env_brdf);
+#else
+                var multi_scatter = diffuse_indirect * regia::pbr::lighting::multi_scatter_ems(f0, env_brdf);
+                if (lightmap_receiver && frame.capsule_head.y > 0.5 && capsule_vis < 1.0) {
+                    receiver_multi_scatter = multi_scatter;
+                    multi_scatter = vec3<f32>(0.0);
+                }
+                indirect_spec += multi_scatter;
+#endif
             }
 #else
             if (have_ibl) {
@@ -5504,6 +5963,11 @@ fn shade_forward(in: VertexOutput, front_facing: bool) -> vec4<f32> {
         }
         if (coat_w > 1e-4) {
             indirect_spec = indirect_spec * base_coat;
+#ifdef LIGHTMAP
+#ifndef FORWARD_TRIM
+            receiver_multi_scatter *= base_coat;
+#endif
+#endif
             if (have_ibl) {
                 let coat_rough = regia::utils::saturate(coat_r);
                 var pref_c = textureSampleLevel(prefilter_tex, ibl_samp, equirect_uv(refl), coat_rough * frame.extra.w).rgb * ibl_scale;
@@ -5529,6 +5993,12 @@ fn shade_forward(in: VertexOutput, front_facing: bool) -> vec4<f32> {
             material.response.x > 0.5,
         );
         var ao_occlusion = contact_occlusion;
+#ifdef LIGHTMAP
+#ifndef FORWARD_TRIM
+        // The bent cone form before the capsule estimate joins it (the receiver term below).
+        var screen_cone_occlusion = 1.0;
+#endif
+#endif
         if (bent_on) {
             // With bent normals the SSAO's share (it has a direction: the bent normal) takes the
             // cone form (`cone_specular_occlusion`); the material's occlusion texture (cavities, no
@@ -5540,15 +6010,46 @@ fn shade_forward(in: VertexOutput, front_facing: bool) -> vec4<f32> {
                 material.response.x > 0.5,
             );
             ao_occlusion = material_occlusion * cone_specular_occlusion(gi_n, ao_sample.r, n, refl, rough);
+#ifndef FORWARD_TRIM
+#ifdef LIGHTMAP
+            screen_cone_occlusion = ao_occlusion;
+#endif
+            if (frame.capsule_head.y > 0.5 && capsule_vis < 1.0) {
+                // The bent cone only describes screen occluders. Retain the independent
+                // capsule estimate too, including off-screen bodies (ADR-11270).
+                let capsule_specular = select(
+                    specular_occlusion(no_v, occlusion * capsule_vis, rough),
+                    regia::pbr::lighting::specular_occlusion(no_v, occlusion * capsule_vis, perceptual),
+                    material.response.x > 0.5,
+                );
+                ao_occlusion = min(ao_occlusion, capsule_specular);
+            }
+#endif
         }
         let spec_occlusion = min(ao_occlusion, sky_visibility);
+#ifdef FORWARD_TRIM
+        // Without capsules `ao` is `screen_ao`, so receivers and the rest share it.
+        let indirect_ao = ao;
+#else
+#ifdef LIGHTMAP
+        // A lightmap receiver already folded `capsule_vis` into `diffuse_indirect`
+        // (`lightmap_capsules`), so terms lit by `diffuse_indirect` directly (enclosure bounce and
+        // fabric sheen) use the occlusion without `capsule_vis` (ADR-11270).
+        let indirect_ao = select(ao, screen_ao, lightmap_receiver);
+#else
+        let indirect_ao = ao;
+#endif
+#endif
         // What the enclosure blocks beyond the contact-scale occlusion (the AO form, which stays
         // dark, as before) reflects the enclosure instead of the sky: its walls taken as a mid-grey
         // (0.18) diffuse surface under the indirect light that reaches this one. The cone form
         // blocks by direction (a reflection into a wall at its foot): that part reflects the wall
         // too, not black.
-        var enclosure = 0.18 * diffuse_indirect * ao * (f0 * env_brdf.x + env_brdf.y) * base_coat
+        var enclosure = 0.18 * diffuse_indirect * indirect_ao * (f0 * env_brdf.x + env_brdf.y) * base_coat
             * max(contact_occlusion - spec_occlusion, 0.0);
+#ifndef FORWARD_TRIM
+        var apply_capsule_diffuse = frame.capsule_head.y > 0.5 && capsule_vis < 1.0;
+#endif
 #ifdef LIGHTMAP
         // A lightmap receiver's diffuse term holds the bake's occlusion already (the walls,
         // the floor's contact and the room's creases at texel scale): the screen-space AO on top
@@ -5560,9 +6061,34 @@ fn shade_forward(in: VertexOutput, front_facing: bool) -> vec4<f32> {
             occlusion,
             lightmap_enabled() && in.lightmap_scale_offset.x > 0.0 && in.lightmap_scale_offset.y > 0.0,
         );
+#ifdef FORWARD_TRIM
         let ao_diffuse = multi_bounce_ao(lightmap_ao, diffuse_color + f0 * metallic);
 #else
+        var ao_diffuse = multi_bounce_ao(lightmap_ao, diffuse_color + f0 * metallic);
+#endif
+#ifndef FORWARD_TRIM
+        apply_capsule_diffuse = apply_capsule_diffuse
+            && !(lightmap_enabled() && in.lightmap_scale_offset.x > 0.0 && in.lightmap_scale_offset.y > 0.0);
+#endif
+#else
+#ifdef FORWARD_TRIM
         let ao_diffuse = multi_bounce_ao(ao, diffuse_color + f0 * metallic);
+#else
+        var ao_diffuse = multi_bounce_ao(ao, diffuse_color + f0 * metallic);
+#endif
+#endif
+#ifndef FORWARD_TRIM
+        if (apply_capsule_diffuse) {
+            // A proxy does not describe the body's reflectance: the receiver-albedo fit must
+            // not invent bounce light from it (ADR-11270 reference correction). Keep the
+            // geometric visibility outside that fit, and take the minimum with screen AO
+            // instead of counting the same body twice. Baked receivers applied it above.
+            let albedo = diffuse_color + f0 * metallic;
+            ao_diffuse = min(
+                multi_bounce_ao(screen_ao, albedo),
+                multi_bounce_ao(occlusion, albedo) * capsule_vis,
+            );
+        }
 #endif
 #ifdef BRDF_ENERGY_COMPENSATED
         // The multiple scattering is added (above) only beside the image light.
@@ -5578,6 +6104,24 @@ fn shade_forward(in: VertexOutput, front_facing: bool) -> vec4<f32> {
 #endif
         var occluded_indirect_spec = indirect_spec * spec_occlusion;
 #ifdef LIGHTMAP
+#ifndef FORWARD_TRIM
+        if (frame.capsule_head.y > 0.5 && capsule_vis < 1.0) {
+            // The receiver's multi-scatter: the same specular occlusion with `screen_ao` in place
+            // of `ao`, so `capsule_vis` applies once.
+            var screen_occlusion = select(
+                specular_occlusion(no_v, screen_ao, rough),
+                regia::pbr::lighting::specular_occlusion(no_v, screen_ao, perceptual),
+                material.response.x > 0.5,
+            );
+            if (bent_on) {
+                screen_occlusion = screen_cone_occlusion;
+            }
+#ifdef GLASS
+            receiver_multi_scatter *= glass_spec;
+#endif
+            occluded_indirect_spec += receiver_multi_scatter * min(screen_occlusion, sky_visibility);
+        }
+#endif
         if (lightmap_specular_on(in.lightmap_scale_offset)) {
             // The bake carries screen/far-field visibility already; material cavities still
             // apply. Captures, panes and the coat above keep their original visibility. The
@@ -5602,13 +6146,13 @@ fn shade_forward(in: VertexOutput, front_facing: bool) -> vec4<f32> {
 #ifdef BRDF_ENERGY_COMPENSATED
             // The diffuse environment under the specular layer's share (ADR-2632).
             lit += (diffuse_color * env_kd * diffuse_indirect * ao_diffuse + occluded_indirect_spec + enclosure) * sheen_base_v
-                + material.sheen.rgb * sheen_e * diffuse_indirect * ao;
+                + material.sheen.rgb * sheen_e * diffuse_indirect * indirect_ao;
 #ifdef SUBSURFACE
             sss_diffuse += diffuse_color * env_kd * diffuse_indirect * ao_diffuse * sheen_base_v;
 #endif
 #else
             lit += (diffuse_color * diffuse_indirect * ao_diffuse + occluded_indirect_spec + enclosure) * sheen_base_v
-                + material.sheen.rgb * sheen_e * diffuse_indirect * ao;
+                + material.sheen.rgb * sheen_e * diffuse_indirect * indirect_ao;
 #ifdef SUBSURFACE
             sss_diffuse += diffuse_color * diffuse_indirect * ao_diffuse * sheen_base_v;
 #endif
@@ -5652,10 +6196,22 @@ fn shade_forward(in: VertexOutput, front_facing: bool) -> vec4<f32> {
         // `skip_srgb_encode` targets an sRGB framebuffer, where the hardware encodes.
         // A render override's coverage (ghost) applies after the alpha test above.
         let unlit_alpha = alpha * override_tint(in.overrides).a;
+        // `UnlitFog` fogs the unlit color unless the material keeps its fog off. Not on Adreno
+        // (`FORWARD_TRIM`, ADR-15016): the fogged color puts the trimmed entries past the size that
+        // links there (ADR-10754), so the surface stays unlit and unfogged.
+#ifdef FORWARD_TRIM
+        let unlit_color = base;
+#else
+        var unlit_color = base;
+        if (((in.overrides.y & OVERRIDE_UNLIT_FOG) != 0u)
+            & ((u32(material.alpha.z + 0.5) & MATERIAL_NO_FOG) == 0u)) {
+            unlit_color = unlit_fog_color(base, in.world_position);
+        }
+#endif
         #ifdef skip_srgb_encode
-        return vec4<f32>(base, unlit_alpha);
+        return vec4<f32>(unlit_color, unlit_alpha);
         #else
-        return vec4<f32>(regia::utils::encode_srgb(base), unlit_alpha);
+        return vec4<f32>(regia::utils::encode_srgb(unlit_color), unlit_alpha);
         #endif
     }
 
@@ -5772,7 +6328,11 @@ fn shade_forward(in: VertexOutput, front_facing: bool) -> vec4<f32> {
 #else
         let view_tex_size = f32(max(textureDimensions(albedo_tex).x, 1u));
 #endif
+#ifdef FORWARD_TRIM
         scene_color = debug_view_color(view_code, in.world_position, in.clip_position.xy, base, n, perceptual, metallic, occlusion, emissive * view_exposure, view_uv_footprint, view_tex_size) / view_exposure;
+#else
+        scene_color = debug_view_color(view_code, in.world_position, in.clip_position.xy, base, n, shadow_n, perceptual, metallic, occlusion, emissive * view_exposure, view_uv_footprint, view_tex_size) / view_exposure;
+#endif
     }
 #endif
 #ifdef SUBSURFACE
@@ -5781,7 +6341,7 @@ fn shade_forward(in: VertexOutput, front_facing: bool) -> vec4<f32> {
     var sss_scatter = vec3<f32>(0.0);
     if (frame.env_view.x < 0.5 && frame.post_exposure.x > 0.0) {
         let scatters = max(sss_diffuse, vec3<f32>(0.0)) * material.shading_c.yzw;
-        let rest = subsurface_media(max(sss_total - scatters, vec3<f32>(0.0)), in.world_position);
+        let rest = view_media(max(sss_total - scatters, vec3<f32>(0.0)), in.world_position);
         sss_scatter = regia::utils::finite_or_zero(max(scene_color - rest, vec3<f32>(0.0)));
         scene_color = rest;
     }
@@ -5917,6 +6477,167 @@ fn fs_oit(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> OitTar
         6.0e3 / max(peak, 1.0e-5),
     );
     return OitTargets(vec4<f32>(light * weight, coverage * weight), vec4<f32>(coverage, 0.0, 0.0, 0.0));
+}
+#endif
+
+#ifdef OIT_MOMENTS
+// Moment-based order-independent transparency (`crate::oit_moments`, ADR-10993; Münstermann,
+// Krumpen, Klein and Peters 2018). `fs_oit_moments` sums each translucent fragment's optical depth
+// and its depth moments; `fs_oit_moments_shade` shades it once, weighted by the transmittance in
+// front of it. An additive fragment absorbs nothing and is dimmed like the rest. The composite is
+// `shaders/oit_moments.wgsl` (`fs_frame_through`, `fs_frame_resolve`).
+// BEGIN oit moments library: the same text in `lab_forward.wgsl` (test `the_moments_library_is_one_text`).
+// `crate::oit_moments` constants.
+const OIT_MOMENT_BIAS: f32 = 5.0e-7;
+const OIT_BIAS_MOMENTS: vec4<f32> = vec4<f32>(0.0, 1.0 / 3.0, 0.0, 1.0 / 5.0);
+const OIT_OVERESTIMATION: f32 = 0.25;
+const OIT_EARLY_OUT_TRANSMITTANCE: f32 = 1.0 / 255.0;
+const OIT_MIN_TRANSMITTANCE: f32 = 1.0e-6;
+const OIT_MIN_OPTICAL_DEPTH: f32 = 1.0e-6;
+const OIT_BIG: f32 = 1.0e30;
+
+// The weight of support point `k` of a three-point distribution with points k, m, n and
+// normalized moments b1, b2 (the Vandermonde system of the first three moments). A point at
+// infinity (|m| or |n| >= OIT_BIG) carries no weight and leaves the two-point limit.
+fn oit_point_weight(k: f32, m: f32, n: f32, b1: f32, b2: f32) -> f32 {
+    if (abs(m) >= OIT_BIG) {
+        return (b1 - n) / (k - n);
+    }
+    if (abs(n) >= OIT_BIG) {
+        return (b1 - m) / (k - m);
+    }
+    return (m * n - b1 * (m + n) + b2) / ((k - m) * (k - n));
+}
+
+// `crate::oit_moments::fraction_in_front`: the share of the optical depth in front of warped
+// depth `z`, given the normalized moments b1..b4.
+fn oit_fraction_in_front(moments: vec4<f32>, z: f32) -> f32 {
+    let b = moments * (1.0 - OIT_MOMENT_BIAS) + OIT_BIAS_MOMENTS * OIT_MOMENT_BIAS;
+    // Hankel matrix B = L D L^T.
+    let d22 = max(b.y - b.x * b.x, 1.0e-12);
+    let l32 = (b.z - b.x * b.y) / d22;
+    let d33 = max(b.w - b.y * b.y - l32 * l32 * d22, 1.0e-12);
+    let y1 = z - b.x;
+    let y2 = z * z - b.y - l32 * y1;
+    let c2 = y2 / d33;
+    let c1 = y1 / d22 - l32 * c2;
+    let c0 = 1.0 - b.x * c1 - b.y * c2;
+    var z1: f32;
+    var z2: f32;
+    if (abs(c2) > 1.0e-20) {
+        let half_p = 0.5 * c1 / c2;
+        let root = sqrt(max(half_p * half_p - c0 / c2, 0.0));
+        z1 = -half_p - root;
+        z2 = -half_p + root;
+    } else if (abs(c1) > 1.0e-20) {
+        z1 = -c0 / c1;
+        z2 = OIT_BIG;
+    } else {
+        return OIT_OVERESTIMATION;
+    }
+    let w0 = oit_point_weight(z, z1, z2, b.x, b.y);
+    var share = OIT_OVERESTIMATION * w0;
+    if (z1 < z) {
+        share += oit_point_weight(z1, z, z2, b.x, b.y);
+    }
+    if (z2 < z && abs(z2) < OIT_BIG) {
+        share += oit_point_weight(z2, z, z1, b.x, b.y);
+    }
+    // A NaN fails both comparisons.
+    if (!(share >= 0.0 && share <= 1.0)) {
+        return select(OIT_OVERESTIMATION, clamp(share, 0.0, 1.0), abs(share) < OIT_BIG);
+    }
+    return share;
+}
+
+// Per-channel transmittance in front of warped depth `z`, from the moments (b1..b4) and the
+// optical depth target (per-channel totals in rgb, b0 in alpha).
+fn oit_transmittance_at(moments: vec4<f32>, optical: vec4<f32>, z: f32) -> vec3<f32> {
+    if (optical.a < OIT_MIN_OPTICAL_DEPTH) {
+        return vec3<f32>(1.0);
+    }
+    let share = oit_fraction_in_front(moments / optical.a, z);
+    return exp(-share * optical.rgb);
+}
+
+// What a fragment lets through: (1 - alpha) * tint, never below OIT_MIN_TRANSMITTANCE.
+fn oit_fragment_transmittance(alpha: f32, tint: vec3<f32>) -> vec3<f32> {
+    return max((1.0 - clamp(alpha, 0.0, 1.0)) * clamp(tint, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(OIT_MIN_TRANSMITTANCE));
+}
+// END oit moments library
+
+// `crate::oit_moments::FRAME_WARP`.
+const OIT_WARP_NEAR: f32 = 0.5;
+const OIT_WARP_FAR: f32 = 250.0;
+
+// Bindings 20 and 21: group 3's low bindings are the refraction copy's (`refract_scene`).
+@group(3) @binding(20) var oit_moments_tex: texture_2d<f32>;
+@group(3) @binding(21) var oit_optical_tex: texture_2d<f32>;
+
+// The warped depth of a world position (`crate::oit_moments::DepthWarp::warp`).
+fn oit_moments_z(world_position: vec3<f32>) -> f32 {
+    let d = max(length(world_position - frame.camera_pos.xyz), OIT_WARP_NEAR);
+    let t = (log(d) - log(OIT_WARP_NEAR)) / (log(OIT_WARP_FAR) - log(OIT_WARP_NEAR));
+    return clamp(t * 2.0 - 1.0, -1.0, 1.0);
+}
+
+// The covered share of a shaded fragment, as the weighted variant takes it: alpha, with a sliver
+// for a premultiplied texel that only adds light.
+fn oit_moments_coverage(shaded: vec4<f32>, premultiplied: bool) -> f32 {
+    let alpha = clamp(shaded.a, 0.0, 1.0);
+    let light = max(shaded.rgb, vec3<f32>(0.0)) * select(alpha, 1.0, premultiplied);
+    let peak = max(light.r, max(light.g, light.b));
+    return select(alpha, max(alpha, min(peak, 1.0 / 255.0)), premultiplied);
+}
+
+struct OitMomentTargets {
+    @location(0) moments: vec4<f32>,
+    @location(1) optical: vec4<f32>,
+}
+
+@fragment
+fn fs_oit_moments(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> OitMomentTargets {
+    let shaded = shade_forward(in, front_facing);
+    let mode = u32(material.alpha.x + 0.5);
+    var depth = 0.0;
+    if (mode != 4u) {
+        let coverage = oit_moments_coverage(shaded, mode == 3u);
+        depth = -log(max(1.0 - coverage, OIT_MIN_TRANSMITTANCE));
+    }
+    let z = oit_moments_z(in.world_position);
+    let z2 = z * z;
+    return OitMomentTargets(depth * vec4<f32>(z, z2, z2 * z, z2 * z2), vec4<f32>(vec3<f32>(depth), depth));
+}
+
+struct OitShadeTargets {
+    @location(0) light: vec4<f32>,
+    @location(1) taken: vec4<f32>,
+    @location(2) added: vec4<f32>,
+}
+
+@fragment
+fn fs_oit_moments_shade(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> OitShadeTargets {
+    // Shaded first: the shading's derivatives must not follow a discard (ADR-265).
+    let shaded = shade_forward(in, front_facing);
+    let pixel = vec2<i32>(in.clip_position.xy);
+    let optical = textureLoad(oit_optical_tex, pixel, 0);
+    let front = oit_transmittance_at(textureLoad(oit_moments_tex, pixel, 0), optical, oit_moments_z(in.world_position));
+    if (all(front < vec3<f32>(OIT_EARLY_OUT_TRANSMITTANCE))) {
+        discard;
+    }
+    let mode = u32(material.alpha.x + 0.5);
+    if (mode == 4u) {
+        return OitShadeTargets(vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(max(shaded.rgb, vec3<f32>(0.0)) * front, 0.0));
+    }
+    let premultiplied = mode == 3u;
+    let coverage = oit_moments_coverage(shaded, premultiplied);
+    let alpha = clamp(shaded.a, 0.0, 1.0);
+    let light = max(shaded.rgb, vec3<f32>(0.0)) * select(alpha, 1.0, premultiplied);
+    return OitShadeTargets(
+        vec4<f32>(min(light, vec3<f32>(6.0e4)) * front, 0.0),
+        vec4<f32>(coverage * front, 0.0),
+        vec4<f32>(0.0),
+    );
 }
 #endif
 

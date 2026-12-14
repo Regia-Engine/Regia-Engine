@@ -61,12 +61,20 @@ pub(crate) fn set_forward_lite(world: &mut World, params: &Value) -> Result<Valu
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use regia_render::{FrameRenderer, RenderProfilePreset};
+    use std::sync::{Mutex, MutexGuard, PoisonError};
+
+    /// Serializes unit tests that read or mutate the process-global `forward_lite` state.
+    pub(crate) static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    pub(crate) fn lock_env() -> MutexGuard<'static, ()> {
+        ENV_LOCK.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 
     /// Restores the process-global `REGIA_FORWARD_LITE` record.
-    struct RestoreEnv(Option<ForwardLite>);
+    pub(crate) struct RestoreEnv(pub(crate) Option<ForwardLite>);
 
     impl Drop for RestoreEnv {
         fn drop(&mut self) {
@@ -76,6 +84,7 @@ mod tests {
 
     #[test]
     fn env_forward_lite_shows_up_in_override() {
+        let _guard = lock_env();
         let previous = regia_render::forward_lite::set_recorded_env(Some(ForwardLite::Low));
         let _restore = RestoreEnv(previous);
         let mut world = World::new();

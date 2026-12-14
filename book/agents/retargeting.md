@@ -143,6 +143,53 @@ A baked clip's end pose matches the runtime `Retargeter`'s pose for the same map
 tolerances (`CompressionSettings::default()`: 0.005 rad, 5 mm). The test
 `a_baked_clips_end_pose_matches_the_runtime_retargeter_for_the_same_map` prints the measured worst error.
 
+## Write the map into a BVH import
+
+```json
+{"method": "editor.retarget_open", "params": {"source": "assets/anim/legs.bvh", "target": "rigs/guard.glb"}}
+{"method": "editor.retarget_write_bvh", "params": {}}
+→ { "path": "assets/anim/legs.bvh", "settings": "(retarget: Some((target: \"rigs/guard.glb\", skin: 0, bone_map: {...})))",
+    "cooked": 3, "skipped": 0, "errors": [],
+    "target": "rigs/guard.glb", "skin": 0,
+    "bone_map": { "Hips": "Pelvis", "LegA": "Right", "LegB": "Left" }, "skipped_roles": ["spare"] }
+```
+
+A BVH clip has no skin of its own. The cook retargets it onto the skin named by the `retarget` field of its
+`.meta` import settings and writes the result as the sub-asset `retarget/<clip>`. Without a bone map, that
+retarget pairs the two skeletons by guessed humanoid roles, which fails or crosses limbs on joints with
+unusual names. `editor.retarget_write_bvh` writes the panel's map into that field, so the cooked clip pairs
+exactly the joints the panel pairs:
+
+- `bvh` is the source `.bvh` under `assets/` (default: the open source rig when it is a file).
+- `target` is the `.glb`/`.gltf` the clip is retargeted to (default: the open target rig when it is a file).
+- `skin` is the target file's skin index (default 0).
+- Every map row with both a source and a target joint becomes one pair (source joint → target joint). Rows with
+  one side unmapped are left out and listed in `skipped_roles`.
+- The other import settings are kept. The BVH is checked with its current settings, as the cook imports it.
+- The write is one undo entry: undo puts the `.meta` back, redo writes it again. The project is cooked after
+  the write; `cooked`, `skipped` and `errors` are the cook's counts and failures, as in `editor.set_import_settings`.
+
+In the panel, **Write to BVH import** sits next to **Save map** and is enabled when the source rig is a `.bvh`
+file. The status line reports the pair count, or the refusal.
+
+### BVH write errors
+
+Errors are `invalid_params` with `data.reason`:
+
+| Reason | When |
+|---|---|
+| `retarget_not_open` | No source and target rig are open. |
+| `retarget_bvh_empty_map` | No map row has both a source and a target joint. |
+| `retarget_bvh_joint_reused` | One joint is on two rows of the same side (the import pairs each joint once). |
+| `retarget_bvh_not_bvh` | `bvh` is missing (the source rig is not a file), is not a `.bvh` under `assets/`, or does not import. |
+| `retarget_bvh_bad_target` | `target` is missing, is not a `.glb`/`.gltf` in the project, does not import, has no skin `skin`, or `skin` is not a non-negative integer. |
+| `retarget_bvh_joint_missing` | A mapped joint is not in the BVH (source) or in the target skin. |
+| `retarget_bvh_io` | The `.meta` cannot be written; nothing changed. |
+| `asset_not_imported` | The BVH has no `.meta` yet (cook the project first). |
+| `asset_settings_invalid` | The BVH's current settings do not parse, or the written settings would not. |
+
+`path_outside_project` follows the document-path rule below.
+
 ## Errors
 
 Errors are `invalid_params` with `data.reason`:
@@ -171,10 +218,9 @@ same rule and show the refusal in the panel's status line.
 
 ## Limits
 
-- Writing the map into a BVH file's import settings is not built yet. The cook retargets a BVH clip through
-  `BvhRetarget.bone_map` (source joint → target joint), and that field cannot carry humanoid roles (hip-height
-  scaling, facing) or rest offsets. A `setup` field naming a `.retarget.ron` is listed for the next format step.
-  Until then, bake clips with the batch, or load the `.retarget.ron` at runtime with
+- `editor.retarget_write_bvh` writes only the joint pairs: the BVH import's `bone_map` cannot carry chain rest
+  offsets, alignment or IK goals. A `setup` field naming a `.retarget.ron` is listed for the next format step.
+  For a map that needs those, bake clips with the batch, or load the `.retarget.ron` at runtime with
   `RetargetSetup::from_ron_str` and `RetargetSetup::build`.
 - Crowds are out of scope for the panel (see spec 85 § 3).
 

@@ -33,7 +33,6 @@ They log one warning the first time an extracted camera uses them, and the view 
 
 - `Camera::orthographic` / `ortho_size`: the frame draws the camera in perspective with `fov_y`.
   Picking (`screen_ray`) already uses parallel rays for it, so picks and pixels disagree.
-- `ClearMode::Color(c)`: the frame clears as for `ClearMode::Skybox`.
 - `Camera::hdr` and `Camera::msaa_override`: not read; the render profile decides.
 
 ## History that cannot be poisoned

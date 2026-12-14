@@ -637,12 +637,18 @@ fn write_to_dir(dir: &Path, text: &str) -> Option<PathBuf> {
             .create_new(true)
             .open(&path)
         {
-            Ok(mut file) => {
-                use std::io::Write;
-                if file.write_all(text.as_bytes()).is_err() {
+            Ok(file) => {
+                // The file closes at the end of this block, before any remove below (a block, not
+                // `drop`: on wasm32 `File` has no `Drop` impl and clippy's `drop_non_drop` rejects the call,
+                // ADR-11334).
+                let written = {
+                    use std::io::Write;
+                    let mut file = file;
+                    file.write_all(text.as_bytes()).is_ok()
+                };
+                if !written {
                     // A partial report (a full disk mid-backtrace) would be listed and uploaded
                     // as a whole one next launch: remove it (audit 11-03 crash L4, ADR-2396).
-                    drop(file);
                     let _ = std::fs::remove_file(&path);
                     return None;
                 }
@@ -779,10 +785,17 @@ fn remove_from(dir: &Path, name: &str) -> std::io::Result<()> {
 }
 
 fn unix_ms_now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
+    #[cfg(target_arch = "wasm32")]
+    {
+        crate::platform::unix_millis()
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0)
+    }
 }
 
 fn modified_unix_ms(modified: SystemTime) -> Option<u64> {
@@ -830,21 +843,24 @@ fn write_hang_to_dir(dir: &Path, text: &str) -> Option<PathBuf> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     std::fs::create_dir_all(dir).ok()?;
     let mut staging;
-    let mut file = loop {
-        let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        staging = dir.join(format!(".hang-{}-{n}.tmp", std::process::id()));
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&staging)
-        {
-            Ok(file) => break file,
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(_) => return None,
-        }
+    // The file closes at the end of this block, before the rename or remove below (a block, not
+    // `drop`: on wasm32 `File` has no `Drop` impl and clippy's `drop_non_drop` rejects the call, ADR-11334).
+    let written = {
+        let mut file = loop {
+            let n = NEXT.fetch_add(1, Ordering::Relaxed);
+            staging = dir.join(format!(".hang-{}-{n}.tmp", std::process::id()));
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&staging)
+            {
+                Ok(file) => break file,
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(_) => return None,
+            }
+        };
+        file.write_all(text.as_bytes()).is_ok()
     };
-    let written = file.write_all(text.as_bytes()).is_ok();
-    drop(file);
     let result = if written {
         let secs = unix_ms_now() / 1000;
         let (y, mo, d, h, mi, s) = civil_date_time(secs);

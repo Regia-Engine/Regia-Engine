@@ -155,7 +155,13 @@ fn fnv_write_str(mut h: u64, s: &str) -> u64 {
 }
 
 /// The report for one shape of `text`.
-fn report(sys: &TextSystem, text: &Text, shaped: &ShapedText, loc: &Localization) -> Value {
+fn report(
+    sys: &TextSystem,
+    text: &Text,
+    shaped: &ShapedText,
+    loc: &Localization,
+    subpixel_positioning: bool,
+) -> Value {
     let string = shaped_string(text, loc);
     let paragraphs = text_paragraphs(&string);
     let lines: Vec<Value> = shaped
@@ -177,7 +183,9 @@ fn report(sys: &TextSystem, text: &Text, shaped: &ShapedText, loc: &Localization
         })
         .collect();
     let mut fonts: Vec<String> = Vec::new();
+    let mut bins = std::collections::HashSet::new();
     for glyph in &shaped.glyphs {
+        bins.insert((glyph.cache_key.x_bin, glyph.cache_key.y_bin));
         let name = sys
             .font_system
             .db()
@@ -197,6 +205,8 @@ fn report(sys: &TextSystem, text: &Text, shaped: &ShapedText, loc: &Localization
         "truncated": shaped.truncated,
         "fonts": fonts,
         "default_family": sys.default_family(),
+        "subpixel_positioning": subpixel_positioning,
+        "subpixel_bins": bins.len(),
     })
 }
 
@@ -254,7 +264,7 @@ pub(crate) fn text_shape(world: &mut World, params: &Value) -> Result<Value, Rpc
             ));
         }
         let sys = world.resource::<TextSystem>();
-        let mut out = report(sys, &text, &shaped, loc);
+        let mut out = report(sys, &text, &shaped, loc, sys.subpixel_positioning());
         out["entity"] = json!(entity.to_bits());
         out["scale"] = json!(scale);
         return Ok(out);
@@ -306,6 +316,16 @@ pub(crate) fn text_shape(world: &mut World, params: &Value) -> Result<Value, Rpc
             .as_bool()
             .ok_or_else(|| invalid("bad_bold", "`bold` must be true or false", "pass a JSON boolean"))?,
     };
+    let subpixel = match params.get("subpixel_positioning").filter(|v| !v.is_null()) {
+        None => None,
+        Some(v) => Some(v.as_bool().ok_or_else(|| {
+            invalid(
+                "bad_subpixel_positioning",
+                "`subpixel_positioning` must be true or false",
+                "pass a JSON boolean",
+            )
+        })?),
+    };
     let text = Text::new(string)
         .with_style(TextStyle {
             font_px,
@@ -318,8 +338,9 @@ pub(crate) fn text_shape(world: &mut World, params: &Value) -> Result<Value, Rpc
     Ok(world.resource_scope(|world, mut sys: Mut<TextSystem>| {
         let fallback = Localization::default();
         let loc = world.get_resource::<Localization>().unwrap_or(&fallback);
-        let shaped = sys.shape(&text, 1.0, width, loc);
-        report(&sys, &text, &shaped, loc)
+        let used_subpixel = subpixel.unwrap_or_else(|| sys.subpixel_positioning());
+        let shaped = sys.shape_with_subpixel(&text, 1.0, width, loc, used_subpixel);
+        report(&sys, &text, &shaped, loc, used_subpixel)
     }))
 }
 
@@ -532,6 +553,10 @@ mod tests {
             (json!({ "text": "x", "overflow": "fade" }), "bad_overflow"),
             (json!({ "text": "x", "family": "" }), "bad_family"),
             (json!({ "text": "x", "bold": "yes" }), "bad_bold"),
+            (
+                json!({ "text": "x", "subpixel_positioning": "no" }),
+                "bad_subpixel_positioning",
+            ),
             (json!({ "entity": "nope" }), "bad_entity"),
             (json!({ "text": "x".repeat(MAX_CHARS + 1) }), "text_too_long"),
         ] {
@@ -541,5 +566,34 @@ mod tests {
         let mut empty = World::new();
         let err = text_shape(&mut empty, &json!({ "text": "x" })).expect_err("no ui");
         assert_eq!(code(&err), "ui_not_installed");
+    }
+
+    #[test]
+    fn reports_subpixel_positioning_and_bins_without_mutating_system() {
+        let mut world = world();
+        let initial = world.resource::<TextSystem>().subpixel_positioning();
+        let on = text_shape(
+            &mut world,
+            &json!({
+                "text": "The quick brown fox jumps over the lazy dog.",
+                "font_px": 17.0,
+                "subpixel_positioning": true
+            }),
+        )
+        .expect("subpixel on");
+        let off = text_shape(
+            &mut world,
+            &json!({
+                "text": "The quick brown fox jumps over the lazy dog.",
+                "font_px": 17.0,
+                "subpixel_positioning": false
+            }),
+        )
+        .expect("subpixel off");
+        assert_eq!(on["subpixel_positioning"], json!(true));
+        assert!(on["subpixel_bins"].as_u64().unwrap_or(0) > 1, "{on}");
+        assert_eq!(off["subpixel_positioning"], json!(false));
+        assert_eq!(off["subpixel_bins"], json!(1), "{off}");
+        assert_eq!(world.resource::<TextSystem>().subpixel_positioning(), initial);
     }
 }

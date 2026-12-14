@@ -1,0 +1,6 @@
+(
+    format_version: 3,
+    id: "67e55044-10b1-426f-9247-bb680e5fe0c8",
+    importer: "terrain",
+    settings: "(georeference:(latitude_deg:45.0,longitude_deg:-73.0,altitude_m:20.0))",
+)

@@ -496,3 +496,107 @@ fn outliner_row_view_state_reads_own_nothing() {
     assert_eq!(state.color_of(&guid), Some("red"));
     assert_eq!(state.color_of(&EntityGuid::new_random()), None);
 }
+
+#[test]
+fn play_button_mode_reads_do_not_allocate() {
+    use regia_editor::editor_prefs::{EditorPreferences, PrefValue};
+    use regia_editor::play_memory::{self, DEFAULT_MODE_PREF, PlayLaunch};
+
+    for launch in PlayLaunch::ALL {
+        let mut prefs = EditorPreferences::default();
+        prefs
+            .set(DEFAULT_MODE_PREF, &PrefValue::Text(launch.as_str().to_owned()))
+            .expect("registered play-mode preference");
+        let mut world = World::new();
+        world.insert_resource(prefs);
+        assert_eq!(play_memory::default_mode(&world), launch);
+        assert_eq!(play_memory::button_mode(&world), launch);
+
+        let (modes, stats) = alloc_counter::measure(|| {
+            let world = std::hint::black_box(&world);
+            (play_memory::default_mode(world), play_memory::button_mode(world))
+        });
+        assert_eq!(modes, (launch, launch));
+        assert_eq!(
+            stats.allocs, 0,
+            "reading the selected mode is an idle-frame operation"
+        );
+        assert_eq!(stats.bytes, 0, "reading the selected mode borrows its text");
+    }
+}
+
+/// The UI preview menu mirror is refreshed every frame; once it shows the current themes and locales, a refresh
+/// builds nothing (the built-in theme names are not copied out of the theme set each frame).
+#[test]
+fn settled_ui_preview_sync_allocates_nothing() {
+    use regia_editor::ui_theme_preview::{UiPreviewMenu, sync_frame, theme_names};
+
+    // No runtime UI anywhere (the built-in names), then a play world with its own loaded set.
+    let mut edit = World::new();
+    sync_frame(&mut edit, None);
+    sync_frame(&mut edit, None);
+    let (_, stats) = alloc_counter::measure(|| sync_frame(std::hint::black_box(&mut edit), None));
+    assert_eq!(
+        stats.allocs, 0,
+        "a settled preview menu refresh is an idle-frame operation"
+    );
+    assert_eq!(edit.resource::<UiPreviewMenu>().themes, theme_names(&edit, None));
+    assert!(!edit.resource::<UiPreviewMenu>().themes.is_empty());
+
+    let mut play = World::new();
+    play.insert_resource(regia_ui::UiThemes::default());
+    sync_frame(&mut edit, Some(&mut play));
+    sync_frame(&mut edit, Some(&mut play));
+    let (_, stats) = alloc_counter::measure(|| {
+        sync_frame(
+            std::hint::black_box(&mut edit),
+            Some(std::hint::black_box(&mut play)),
+        );
+    });
+    assert_eq!(
+        stats.allocs, 0,
+        "the play-world mirror is copied only when it differs"
+    );
+    assert_eq!(
+        play.resource::<UiPreviewMenu>(),
+        edit.resource::<UiPreviewMenu>(),
+        "both worlds hold the same mirror"
+    );
+}
+
+/// The configuration checks run every frame; with nothing changed they find no changed entity without building a
+/// query per watched component type.
+#[test]
+fn idle_config_checks_update_allocates_nothing() {
+    use regia_editor::config_checks;
+
+    let mut world = World::new();
+    world.spawn(regia_render::PointLight::default());
+    world.spawn(regia_physics::Collider::default());
+    config_checks::update(&mut world);
+    config_checks::update(&mut world);
+    let (evaluated, stats) =
+        alloc_counter::measure(|| config_checks::update(std::hint::black_box(&mut world)));
+    assert_eq!(evaluated, 0, "nothing changed");
+    assert_eq!(
+        stats.allocs, 0,
+        "an idle configuration-check update is an idle-frame operation"
+    );
+
+    // A change is still seen.
+    let light = world.spawn(regia_render::PointLight::default()).id();
+    config_checks::update(&mut world);
+    {
+        use regia_ecs::prelude::DetectChangesMut as _;
+        world
+            .entity_mut(light)
+            .get_mut::<regia_render::PointLight>()
+            .expect("light")
+            .set_changed();
+    }
+    assert_eq!(
+        config_checks::update(&mut world),
+        1,
+        "the changed light is re-checked"
+    );
+}

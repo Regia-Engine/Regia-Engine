@@ -615,7 +615,7 @@ fn roll_back(world: &mut World, applied: Vec<Box<dyn EditorCommand>>) {
     }
 }
 
-fn full_type_path(world: &World, component: &str) -> Option<String> {
+pub(super) fn full_type_path(world: &World, component: &str) -> Option<String> {
     let registry = world.resource::<AppTypeRegistry>().clone();
     let registry = registry.read();
     registration(&registry, component).map(|found| found.type_info().type_path().to_string())
@@ -854,6 +854,7 @@ fn upsert_override(
             component: component.to_string(),
             path: path.to_string(),
             value,
+            via: Vec::new(),
         });
     }
 }
@@ -1851,6 +1852,7 @@ pub fn component_ui_multi_filtered(
     let mut tools = super::clipboard::FieldTools::for_component(world, sample, component, edited.as_ref());
     tools.modified = reset_modified;
     let mut context = InspectorContext::new(component)
+        .with_inspector_preferences(world)
         .with_assets(assets)
         .with_mixed(mixed)
         .with_filter(filter)
@@ -1882,6 +1884,11 @@ pub fn component_ui_multi_filtered(
     if ui.ctx().will_discard() {
         return changes;
     }
+    for path in context.take_api_reference_requests() {
+        if crate::api_reference_panel::open_field(world, component, &path).is_none() {
+            tracing::debug!(target: "regia_editor", "api reference: no page for {component}");
+        }
+    }
     // Picker requests (ADR-7786) act on the sampled entity, as the field shows its value; the
     // color eyedropper writes every holder (ADR-8106).
     let mut requests = context.pickers.take_requests();
@@ -1896,6 +1903,7 @@ pub fn component_ui_multi_filtered(
     // Linked vectors (ADR-7785): the toggle is remembered, and a linked edit scales each entity.
     super::store_link_toggles(world, context.take_link_toggles());
     let linked: BTreeSet<String> = super::linked_vectors(world).into_iter().collect();
+    context.prepare_curve_undo(world);
     if let Err(err) = commit_drawer_changes_linked(
         world,
         &holders,
@@ -2908,6 +2916,7 @@ fn apply_override_to_variant(
         component: entry.component.clone(),
         path: entry.path.clone(),
         value: raw_ron(entry.value.trim())?,
+        via: Vec::new(),
     });
     // Canonical text, current format version (`to_ron_string` writes what this build reads).
     file.format_version = regia_scene::prefab_variant::PREFAB_VARIANT_FORMAT_VERSION;
@@ -3259,6 +3268,7 @@ fn apply_override_to_file(world: &mut World, apply: FileApply<'_>) -> Result<Edi
             component: entry.component.clone(),
             path: entry.path.clone(),
             value,
+            via: Vec::new(),
         });
     }
     let new_text = file.to_ron_string().map_err(|err| failed(err.to_string()))?;
@@ -3722,6 +3732,7 @@ mod tests {
             component: "a::Prop".to_string(),
             path: ".x".to_string(),
             value: "1".to_string(),
+            via: Vec::new(),
         }];
         upsert_override(&mut overrides, 1, "b::Prop", ".x", "2".to_string());
         assert_eq!(overrides.len(), 2, "{overrides:?}");

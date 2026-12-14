@@ -17,10 +17,11 @@ services are parked and are not part of that package. A dedicated server is not 
 OpenGL. The browser [product viewer](../agents/web-player.md) is a different program: its WebGL2
 path is for that viewer, not for a packaged game.
 
-Surfaces drop on suspend and are created again on resume. That is what the code specifies (the table
-below). `docs/versions.md` (2026-11-08) still recorded a failed lifecycle acceptance, and this page
-does not re-run that pass. Treat a lifecycle claim beyond the specified suspend and resume behavior
-as not accepted here.
+Surfaces drop on suspend and are created again on resume (the table below). The lifecycle
+acceptance ran on a Pixel 9 Pro: 50 suspend and resume cycles plus 10 rotations with a clean surface
+audit and memory growth under the 5 % bar, and 50 cold start, pause, resume and stop cycles with no
+crash. `cargo xtask android-lifecycle` re-runs the suspend/resume half (50 cycles and 10 rotations).
+The 50 cold start, pause, resume and stop cycles are `cargo xtask android-lifecycle --start-stop-cycles 50`.
 
 Phone setup from a bare machine is [Android device bring-up](android-bringup.md). The desktop host
 is [Linux](linux.md).

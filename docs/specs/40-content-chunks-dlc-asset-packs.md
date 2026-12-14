@@ -34,8 +34,9 @@ chunks") so that:
 - `regia_asset::server::AssetServer` mounts every `*.fpak` in the content directory ordered by lowercased file name (then path); later
   paks override earlier ids. `LoadState` (`storage.rs`) is `NotLoaded | Loading | Loaded | Failed(String)`.
 - `Regia.toml` accepts `[cook] chunks = { base = ["**"] }` (spec 21 § 2).
-All of these keep working unchanged: a project with no chunk rules and no manifest behaves exactly as now. Not built: rules beyond
-that shorthand, the manifest, `ContentManager`, DLC builds, store/HTTP sources, the agent surface.
+All of these keep working unchanged: a project with no chunk rules and no manifest behaves exactly as now. When this spec was written, nothing
+beyond that shorthand was built; rules, the manifest, `ContentManager`, DLC builds, store/HTTP sources and the agent
+surface came later (§ 11's as-built notes, ADR-5636).
 
 Not in scope: binary delta patching (Steam's own delivery handles that, and a chunk is replaced whole), a CDN service, encryption or
 DRM, payment or entitlement checks (a game decides whether to request a chunk), console store SDKs, iOS, background transfer when
@@ -415,7 +416,7 @@ source fetches, verifies and mounts the chunk and the game loads its level; an A
 - Android aarch64: store source via JNI; `install` chunks are read through AAsset streaming (no memory-map); fast-follow and on-demand packs
   are real files and memory-map. Surfaces and activity can pause mid-download: transfers belong to the store or to a plain thread
   that survives surface loss, not to the surface. Writes go to the app's internal files directory, never the shared storage.
-- macOS: testing-only; local and HTTP sources work, no store source.
+- macOS: a shipping platform (ADR-8821; `crates/regia_platform/src/platform/macos.rs`); local and HTTP sources work, no store source.
 - New dependencies: none required. HTTP uses `std::net` (http) and the approved `ureq` + rustls (https) behind `content-http`; BLAKE3
   is already a dependency. Any change needs the docs/03 entry and `cargo deny check`.
 
@@ -442,6 +443,7 @@ N150/Deck targets do not relax it). Deterministic counters are tested; time is b
 
 Delta patches inside a pak; a CDN or build-upload service; encryption of manifests; background transfer when the app is
 closed on desktop; iOS on-demand resources; a game-facing "download manager" UI (the templates may add one later).
+Parked (O-SPECOUT, ADR-10625).
 
 Built since (ADR-2710): **manifest signing** (a detached Ed25519 `content-manifest.ron.sig` next to the hosted manifest,
 checked before the manifest is read against the keys of `content-trust.ron`, cooked from `[content] trusted_keys`;
@@ -477,7 +479,8 @@ record most of them; this list puts them next to the text.
 - **Mount order** (ADR-1667 h): `mount_order` is the position in the topological order (0, 1, 2, ...), so the § 2.3 example's
   `mount_order: 10` reads `1` in a real manifest.
 - **Android packs** (ADR-1876): the store binding is `regia_platform::asset_packs` plus `regia_asset::content::StorePackSource`;
-  there is no `PackLocation` wrapper (§ 2.6). Per-pack and total size caps are not checked yet (listed as a gap).
+  there is no `PackLocation` wrapper (§ 2.6). Per-pack and total size caps are checked against the project settings (ADR-7236); ADR-11226 moves
+  exact encoded-size validation before pak publication, so rejected content leaves no new pak output.
 - **Mount event**: a mount is `ChunkStateChanged { to: Mounted }`; there is no separate `ChunkMounted` message (§ 2.5).
 - **Update detection**: an installed chunk is `NeedsUpdate` when its recorded **hash** differs from the manifest's, not when
   only the `build_id` changed, so a new build that leaves a chunk byte-identical does not refetch it (§ 2.5).
@@ -608,5 +611,5 @@ from the shipped root to the failing edge. Cycles of asset references are legal 
 A malformed registry fails with `content_registry_invalid`; only an absent registry can use the
 legacy manifest fallback. The existing per-referrer `optional_references` tag may intentionally
 exclude a known target matched by its path glob. Unknown IDs do not have paths and cannot be
-made optional by that tag. Field-level optional-reference syntax remains deferred. Existing
+made optional by that tag. Field-level optional-reference syntax remains deferred (parked, O-SPECOUT, ADR-10625). Existing
 unwritten-asset and pak hash/length checks remain in place. No serialized format changes.

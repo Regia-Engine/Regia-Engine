@@ -363,6 +363,8 @@ pub struct InstanceGeometry {
     pub normals: Vec<[f32; 3]>,
     /// Triangle list (the mesh's own).
     pub indices: Vec<u32>,
+    /// Authored second UV set (`TEXCOORD_1`, same length as `positions` when present, else empty).
+    pub uv2: Vec<[f32; 2]>,
     /// Index of the instance's first triangle in the flattened scene.
     first_tri: usize,
     /// Neither emissive, unlit nor a quad light: it can hold a lightmap.
@@ -475,6 +477,11 @@ impl LightmapScene {
                 positions,
                 normals,
                 indices: mesh.indices.clone(),
+                uv2: if mesh.uv2.len() == mesh.positions.len() {
+                    mesh.uv2.clone()
+                } else {
+                    Vec::new()
+                },
                 first_tri,
                 // Quad lights (appended past the scene's own instances) are never receivers.
                 receiver: k < own_instances && !mat.unlit && !mat.is_emissive(),

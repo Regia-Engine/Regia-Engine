@@ -284,6 +284,16 @@ pub fn filter_inspected_fields(
     query: Option<&str>,
     modified: Option<&BTreeSet<String>>,
 ) -> bool {
+    filter_inspected_fields_with_labels(component, fields, query, modified, None)
+}
+
+fn filter_inspected_fields_with_labels(
+    component: &str,
+    fields: &mut Vec<serde_json::Value>,
+    query: Option<&str>,
+    modified: Option<&BTreeSet<String>>,
+    reflected: Option<&PathSet>,
+) -> bool {
     let query = query.map(str::trim).filter(|q| !q.is_empty());
     let modified = modified.map(|set| PathSet::new(set.clone()));
     fields.retain(|field| {
@@ -293,6 +303,9 @@ pub fn filter_inspected_fields(
             .unwrap_or("");
         let path = path.trim_start_matches('.');
         let searched = query.is_none_or(|query| {
+            if reflected.is_some_and(|hits| hits.allows(path)) {
+                return true;
+            }
             // A field is kept when it or one of its ancestors matches.
             let mut at = Some(path);
             while let Some(current) = at {
@@ -312,10 +325,11 @@ pub fn filter_inspected_fields(
 /// `editor.inspect_selection`'s `search` and `modified_only` parameters applied to its answer:
 /// each component keeps the fields matching `search` (as the Inspector's search box) and, with
 /// `modified_only`, differing from the baseline on at least one holder; a component left with no
-/// field is dropped. Without either parameter the answer is unchanged.
+/// field is dropped. For an unfiltered inspection, `show_advanced` defaults to the preference
+/// and controls whether advanced rows are included. A raw inspection includes advanced rows.
 ///
 /// # Errors
-/// `invalid_params` when `search` is not a string or `modified_only` not a boolean.
+/// `invalid_params` for a malformed filter parameter.
 pub fn filter_inspection(
     world: &World,
     mut inspected: serde_json::Value,
@@ -327,12 +341,25 @@ pub fn filter_inspection(
         Some(serde_json::Value::String(text)) => Some(text.trim().to_owned()).filter(|t| !t.is_empty()),
         Some(_) => return Err(RpcError::invalid_params("`search` must be a string")),
     };
-    let modified_only = match params.get("modified_only") {
-        None | Some(serde_json::Value::Null) => false,
-        Some(serde_json::Value::Bool(on)) => *on,
-        Some(_) => return Err(RpcError::invalid_params("`modified_only` must be a boolean")),
-    };
+    let modified_only = crate::data_panels::opt_bool(params, "modified_only")?.unwrap_or(false);
+    let show_advanced = crate::data_panels::opt_bool(params, "show_advanced")?
+        .unwrap_or_else(|| super::show_advanced_by_default(world));
     if query.is_none() && !modified_only {
+        if !show_advanced
+            && params.get("raw").and_then(serde_json::Value::as_bool) != Some(true)
+            && let Some(components) = inspected
+                .get_mut("components")
+                .and_then(serde_json::Value::as_array_mut)
+        {
+            for component in components {
+                if let Some(fields) = component
+                    .get_mut("fields")
+                    .and_then(serde_json::Value::as_array_mut)
+                {
+                    fields.retain(|field| field["advanced"].as_bool() != Some(true));
+                }
+            }
+        }
         return Ok(inspected);
     }
     let entities: Vec<regia_ecs::ecs::entity::Entity> = inspected
@@ -345,6 +372,10 @@ pub fn filter_inspection(
                 .collect()
         })
         .unwrap_or_default();
+    let primary = inspected
+        .get("primary")
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|bits| crate::command::resolve_entity(world, bits));
     if let Some(components) = inspected
         .get_mut("components")
         .and_then(serde_json::Value::as_array_mut)
@@ -375,7 +406,26 @@ pub fn filter_inspection(
             else {
                 return false;
             };
-            filter_inspected_fields(&short, fields, query.as_deref(), modified.as_ref())
+            let reflected = query.as_deref().and_then(|query| {
+                if !fields
+                    .iter()
+                    .any(|field| field["advanced"].as_bool() == Some(true))
+                {
+                    return None;
+                }
+                let value = primary
+                    .into_iter()
+                    .chain(entities.iter().copied())
+                    .find_map(|entity| crate::command::read_property(world, entity, &type_path, "").ok())?;
+                Some(PathSet::new(search_hits(&short, value.as_ref(), query).0))
+            });
+            filter_inspected_fields_with_labels(
+                &short,
+                fields,
+                query.as_deref(),
+                modified.as_ref(),
+                reflected.as_ref(),
+            )
         });
     }
     if let Some(object) = inspected.as_object_mut() {

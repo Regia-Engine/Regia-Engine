@@ -91,12 +91,112 @@ impl Settings {
     }
 }
 
+/// How `logs.triage` handles partial or conflicting source-range overlaps (ADR-11556).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OverlapPolicy {
+    /// Refuse any partial or conflicting overlap with `logs_triage_overlap` (default).
+    #[default]
+    Reject,
+    /// Keep both fragments in deterministic order separated by a newline boundary without
+    /// guessing a scrubbed byte trim, recording each overlap in `files[].overlaps` and
+    /// `sessions[].source_overlaps`.
+    Split,
+}
+
+impl OverlapPolicy {
+    /// Parses `"reject"` or `"split"`.
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "reject" => Some(Self::Reject),
+            "split" => Some(Self::Split),
+            _ => None,
+        }
+    }
+
+    /// Stable lowercase spelling used by the protocol and CLI.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Reject => "reject",
+            Self::Split => "split",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct WireSettings {
+    bucket_seconds: f64,
+    gap_seconds: f64,
+    storm_factor: f64,
+    storm_min_count: u64,
+    top: usize,
+    max_bytes: usize,
+    max_files: usize,
+    slow_frame_ms: f64,
+    slow_rtt_ms: f64,
+    loss_percent: f64,
+    overlap_policy: Option<String>,
+}
+
+impl Default for WireSettings {
+    fn default() -> Self {
+        let base = Settings::default();
+        Self {
+            bucket_seconds: base.bucket_seconds,
+            gap_seconds: base.gap_seconds,
+            storm_factor: base.storm_factor,
+            storm_min_count: base.storm_min_count,
+            top: base.top,
+            max_bytes: base.max_bytes,
+            max_files: base.max_files,
+            slow_frame_ms: base.slow_frame_ms,
+            slow_rtt_ms: base.slow_rtt_ms,
+            loss_percent: base.loss_percent,
+            overlap_policy: None,
+        }
+    }
+}
+
+impl WireSettings {
+    fn resolve(self) -> Result<(Settings, OverlapPolicy), RpcError> {
+        let settings = Settings {
+            bucket_seconds: self.bucket_seconds,
+            gap_seconds: self.gap_seconds,
+            storm_factor: self.storm_factor,
+            storm_min_count: self.storm_min_count,
+            top: self.top,
+            max_bytes: self.max_bytes,
+            max_files: self.max_files,
+            slow_frame_ms: self.slow_frame_ms,
+            slow_rtt_ms: self.slow_rtt_ms,
+            loss_percent: self.loss_percent,
+        };
+        settings.validate()?;
+        let policy = match self.overlap_policy.as_deref() {
+            None => OverlapPolicy::Reject,
+            Some(raw) => OverlapPolicy::parse(raw).ok_or_else(|| {
+                error(
+                    "logs_triage_settings",
+                    "overlap_policy must be \"reject\" or \"split\"",
+                )
+            })?,
+        };
+        Ok((settings, policy))
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Request {
+    #[serde(default)]
+    mode: Option<String>,
+    #[serde(default = "default_project_markers")]
+    project_markers: Vec<String>,
     bundles: Vec<Bundle>,
     #[serde(default)]
-    settings: Settings,
+    settings: WireSettings,
     #[serde(default)]
     include_stitched: bool,
 }
@@ -150,6 +250,7 @@ struct Stitched {
     path: String,
     text: String,
     gaps: Vec<Value>,
+    overlaps: Vec<Value>,
     sources: Vec<Value>,
     duplicates: usize,
 }
@@ -161,8 +262,9 @@ pub(super) fn error(code: &'static str, message: impl Into<String>) -> RpcError 
 /// Analyze supplied uploads, returning deterministic session summaries and optional stitched text.
 ///
 /// Parameters: `{ bundles: [{ name, files: { relative_path: text } }], settings?,
-/// include_stitched? }`. No file is opened, written or executed. Conflicting or partly overlapping
-/// source ranges are refused: scrubbed byte lengths cannot safely be used to trim them.
+/// include_stitched? }`. No file is opened, written or executed. Source-range overlaps follow
+/// `settings.overlap_policy` (`"reject"` by default, or `"split"` to preserve both fragments with
+/// overlap metadata and without guessing a scrubbed byte trim; ADR-11556).
 /// Errors have lowercase `logs_triage_*` codes documented in the agent guide.
 #[tracing::instrument(skip_all)]
 pub fn triage(params: &Value) -> Result<Value, RpcError> {
@@ -172,7 +274,7 @@ pub fn triage(params: &Value) -> Result<Value, RpcError> {
             "expected bundles with name/files and optional settings",
         )
     })?;
-    request.settings.validate()?;
+    let (settings, overlap_policy) = request.settings.resolve()?;
     let mut bytes = 0usize;
     let mut count = 0usize;
     for bundle in &request.bundles {
@@ -190,13 +292,20 @@ pub fn triage(params: &Value) -> Result<Value, RpcError> {
             }
         }
     }
-    if bytes > request.settings.max_bytes || count > request.settings.max_files {
+    if bytes > settings.max_bytes || count > settings.max_files {
         return Err(error(
             "logs_triage_limit",
             "input exceeds configured byte or file budget",
         ));
     }
-    let files = stitch(request.bundles)?;
+    if request.mode.as_deref() == Some("crashes") {
+        return crate::release_tools::with_markers(&params["bundles"], &request.project_markers)
+            .map_err(|code| error(code, "cannot analyze crash bundles"));
+    }
+    if request.mode.is_some() {
+        return Err(error("logs_triage_input", "mode must be crashes or omitted"));
+    }
+    let files = stitch(request.bundles, overlap_policy)?;
     if files.is_empty() {
         return Err(error(
             "logs_triage_empty",
@@ -209,13 +318,13 @@ pub fn triage(params: &Value) -> Result<Value, RpcError> {
     }
     let reports = sessions
         .into_iter()
-        .map(|(session, files)| analysis::summarize(session, &files, &request.settings))
+        .map(|(session, files)| analysis::summarize(session, &files, &settings))
         .collect::<Result<Vec<_>, _>>()?;
     let files = files
         .iter()
         .map(|file| {
             let mut value = json!({"session": file.session, "path": file.path,
-            "bytes": file.text.len(), "gaps": file.gaps,
+            "bytes": file.text.len(), "gaps": file.gaps, "overlaps": file.overlaps,
             "sources": file.sources, "duplicates": file.duplicates});
             if request.include_stitched {
                 value["text"] = json!(file.text);
@@ -229,7 +338,7 @@ pub fn triage(params: &Value) -> Result<Value, RpcError> {
 }
 
 // Path syntax is deliberately portable, including when archives are inspected on Unix for Windows.
-fn safe_path(path: &str) -> bool {
+pub(crate) fn safe_path(path: &str) -> bool {
     !path.is_empty()
         && !path.contains(['\\', ':'])
         && !path.chars().any(char::is_control)
@@ -238,7 +347,7 @@ fn safe_path(path: &str) -> bool {
             .all(|part| !part.is_empty() && part != "." && part != "..")
 }
 
-fn scrub_value(value: &mut Value) {
+pub(crate) fn scrub_value(value: &mut Value) {
     match value {
         Value::String(text) => *text = regia_core::privacy::scrub_report(text),
         Value::Array(items) => items.iter_mut().for_each(scrub_value),
@@ -396,7 +505,7 @@ fn stamp(stem: &str) -> Option<String> {
     None
 }
 
-fn stitch(bundles: Vec<Bundle>) -> Result<Vec<Stitched>, RpcError> {
+fn stitch(bundles: Vec<Bundle>, overlap_policy: OverlapPolicy) -> Result<Vec<Stitched>, RpcError> {
     let mut groups: BTreeMap<(String, String, bool), Vec<Piece>> = BTreeMap::new();
     for bundle in bundles {
         let manifest = manifest(&bundle)?;
@@ -438,6 +547,7 @@ fn stitch(bundles: Vec<Bundle>) -> Result<Vec<Stitched>, RpcError> {
             path,
             text: String::new(),
             gaps: Vec::new(),
+            overlaps: Vec::new(),
             sources: Vec::new(),
             duplicates: 0,
         };
@@ -462,12 +572,29 @@ fn stitch(bundles: Vec<Bundle>) -> Result<Vec<Stitched>, RpcError> {
                     continue;
                 }
                 if piece.start < pos {
-                    return Err(error(
-                        "logs_triage_overlap",
-                        "overlapping source ranges cannot be trimmed after scrubbing",
-                    ));
-                }
-                if piece.start > pos {
+                    match overlap_policy {
+                        OverlapPolicy::Reject => {
+                            return Err(error(
+                                "logs_triage_overlap",
+                                "overlapping source ranges cannot be trimmed after scrubbing",
+                            ));
+                        }
+                        OverlapPolicy::Split => {
+                            if !joined.is_empty() && !joined.ends_with(b"\n") {
+                                joined.push(b'\n');
+                            }
+                            file.overlaps.push(json!({
+                                "start": piece.start,
+                                "end": pos.min(piece.end),
+                                "prev_end": pos,
+                                "bundle": piece.bundle,
+                                "seq": piece.seq,
+                                "output_offset": joined.len(),
+                                "policy": overlap_policy.as_str(),
+                            }));
+                        }
+                    }
+                } else if piece.start > pos {
                     file.gaps
                         .push(json!({"start": pos, "end": piece.start, "output_offset": joined.len()}));
                     // Do not turn two broken records across a missing range into one valid record.
@@ -477,7 +604,7 @@ fn stitch(bundles: Vec<Bundle>) -> Result<Vec<Stitched>, RpcError> {
                 }
                 file.sources.push(json!({"bundle": piece.bundle, "seq": piece.seq,
                     "start": piece.start, "end": piece.end}));
-                pos = piece.end;
+                pos = pos.max(piece.end);
                 joined.extend_from_slice(&piece.text);
                 previous = Some((piece.start, piece.end, piece.text));
             }
@@ -490,3 +617,7 @@ fn stitch(bundles: Vec<Bundle>) -> Result<Vec<Stitched>, RpcError> {
 
 #[cfg(test)]
 mod tests;
+
+fn default_project_markers() -> Vec<String> {
+    vec!["regia".into()]
+}

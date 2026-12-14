@@ -350,6 +350,80 @@ fn focus_visible_shows_on_tab_not_on_click() {
     assert_eq!(app.world().get::<Themed>(now).unwrap().border_width, Some(7.0));
 }
 
+/// `PointerFocus` keeps one focused node on the pointer layer while the world stays in
+/// navigation input (ADR-10742). Removing the marker restores the keyboard layer without
+/// a mode change. `FocusRingPolicy::Always` does not override the marker.
+#[test]
+fn pointer_focus_hides_the_keyboard_layer_until_the_marker_is_removed() {
+    let mut app = ui_app();
+    use_theme(
+        &mut app,
+        r#"(format_version: 2, name: "fv", extends: Some("regia-dark"),
+            types: { "Button": (focused: { "border_width": 3 }, focus_visible: { "border_width": 7 }) })"#,
+    );
+    spawn_buttons(&mut app);
+    key(&mut app, "Tab");
+    settle(&mut app);
+    let focused = app
+        .world()
+        .resource::<FocusState>()
+        .focused
+        .expect("Tab focuses a control");
+    let before = *app.world().get::<Themed>(focused).unwrap();
+    assert!(
+        before.focused && before.focus_visible && before.border_width == Some(7.0),
+        "keyboard focus before the marker: {before:?}"
+    );
+    assert_eq!(
+        *app.world().resource::<regia_ui::focus::UiInputMode>(),
+        regia_ui::focus::UiInputMode::Navigation
+    );
+
+    app.world_mut()
+        .insert_resource(regia_ui::focus::FocusRingPolicy::Always);
+    app.world_mut().entity_mut(focused).insert(regia_ui::PointerFocus);
+    settle(&mut app);
+    assert_eq!(
+        *app.world().resource::<regia_ui::focus::UiInputMode>(),
+        regia_ui::focus::UiInputMode::Navigation,
+        "the marker does not switch the input mode"
+    );
+    let hidden = *app.world().get::<Themed>(focused).unwrap();
+    assert!(
+        hidden.focused && !hidden.focus_visible,
+        "PointerFocus keeps the pointer layer under Always: {hidden:?}"
+    );
+    assert_eq!(hidden.border_width, Some(3.0), "focused layer only: {hidden:?}");
+    let report = regia_ui::inspect::inspect(app.world_mut(), focused);
+    let border = report["properties"]
+        .as_array()
+        .expect("properties")
+        .iter()
+        .find(|p| p["name"] == "border_width")
+        .expect("border_width row")
+        .clone();
+    let detail = border["detail"].as_str().unwrap_or("");
+    assert!(
+        !detail.contains("focus_visible"),
+        "inspect must not name the keyboard layer: {border}"
+    );
+
+    app.world_mut()
+        .entity_mut(focused)
+        .remove::<regia_ui::PointerFocus>();
+    settle(&mut app);
+    let restored = *app.world().get::<Themed>(focused).unwrap();
+    assert!(
+        restored.focused && restored.focus_visible,
+        "removing PointerFocus restores the keyboard layer: {restored:?}"
+    );
+    assert_eq!(
+        restored.border_width,
+        Some(7.0),
+        "focus_visible layer after removal: {restored:?}"
+    );
+}
+
 #[test]
 fn a_v1_theme_upgrades_to_v2() {
     assert_eq!(THEME_FORMAT_VERSION, 2);

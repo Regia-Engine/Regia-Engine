@@ -19,6 +19,10 @@ regia_scene = { workspace = true }
 # `vehicle_track` steps through the lockstep tracked model (ADR-8551). Foundation crate: no ECS, GPU or
 # platform dependency of its own.
 regia_detsim = { workspace = true }
+# Physics v2 ragdoll core (`ragdoll_v2`, ADR-14307): Foundation crate, no ECS or engine dependencies.
+regia_phys_core = { workspace = true }
+# `ragdoll_v2` maps `regia_animation::Skeleton` and `Pose` into core ragdolls on the facade side (ADR-14307).
+regia_animation = { workspace = true }
 # DVec3 for the f64 geometry in `convex_decomposition` (glam is regia_core's math re-export).
 glam = { workspace = true }
 rapier3d = { workspace = true }
@@ -35,8 +39,21 @@ physics2d = ["dep:rapier2d"]
 # Cross-platform lockstep determinism (specs/15 § 5): rapier's `enhanced-determinism`
 # replaces platform-dependent floating-point reductions. Costs speed; off by default.
 physics-cross-platform-determinism = ["rapier3d/enhanced-determinism", "rapier2d?/enhanced-determinism"]
+# The per-step capture hook (`regia_physics::capture`, spec 15 "Capture hook", ADR-14718): the
+# `PhysicsCapture` resource, the backend's step observer and the USER-channel `draw_*` calls.
+# Enabled by `regia_agent`; without it the hook is compiled out.
+capture = []
+# Step the 3D world on the Regia solver (`regia_phys_core`) instead of rapier's pipeline
+# (ADR-14796, alpha). Rapier stays the handle store and the query tree; see `PhysicsWorld::backend_info`.
+phys_v2 = []
 
 [dev-dependencies]
 regia_terrain = { workspace = true }
 # The shared counting allocator of the allocation tests (ADR-3291).
 regia_test_utils = { workspace = true }
+
+# The physics v2 baseline (ADR-14148): fixed scenes stepped headless on the rapier backend; step
+# time percentiles, stability metrics and host load. `cargo bench -p regia_physics --bench solver_baseline`.
+[[bench]]
+name = "solver_baseline"
+harness = false

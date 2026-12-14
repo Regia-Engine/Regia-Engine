@@ -91,6 +91,15 @@ impl InspectorSource for WorldSource<'_> {
                     .0 = true;
                 Ok(json!({ "highlight": target.map(Entity::to_bits) }))
             }
+            "ui.last_click" => Ok(regia_ui::inspect::last_click(world)),
+            "ui.layout_invalidations" => {
+                let record = params.get("record").and_then(Value::as_bool);
+                let frames = params
+                    .get("frames")
+                    .and_then(Value::as_u64)
+                    .map(|n| usize::try_from(n).unwrap_or(usize::MAX));
+                Ok(regia_ui::layout_log::layout_invalidations(world, record, frames))
+            }
             other => Err(format!("`{other}` is not an inspector method")),
         }
     }
@@ -440,6 +449,92 @@ pub struct UiInspectorPanel {
     live_field: String,
     live_value: String,
     last_action_frame: Option<u64>,
+    /// The Layout tab is open (invalidation reasons per frame and node).
+    layout_tab: bool,
+    /// The game's layout invalidation log is recording.
+    layout_recording: bool,
+    /// The log flattened to display lines (frame lines, then their node lines), built on refresh
+    /// so the virtualized list does no formatting per frame.
+    layout_rows: Vec<LayoutRow>,
+    /// The game's `ui.last_click` answer; `None` when the source does not offer it.
+    last_click: Option<Value>,
+}
+
+/// One line of the Layout tab.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LayoutRow {
+    /// Indented under its frame line.
+    pub node: bool,
+    /// The shown text.
+    pub text: String,
+}
+
+/// Logged frames the Layout tab reads per refresh.
+const LAYOUT_FRAMES_SHOWN: u64 = 120;
+
+/// Builds the Layout tab's lines from a `ui.layout_invalidations` answer, newest frame first.
+#[must_use]
+pub fn layout_rows(log: &Value) -> Vec<LayoutRow> {
+    let words = |v: &Value| {
+        v.as_array()
+            .map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", "))
+            .unwrap_or_default()
+    };
+    let mut rows = Vec::new();
+    for frame in log["frames"].as_array().into_iter().flatten().rev() {
+        let full = words(&frame["full"]);
+        let full = if full.is_empty() { "-".to_owned() } else { full };
+        rows.push(LayoutRow {
+            node: false,
+            text: tr!(
+                "ed-ui-inspector-layout-frame",
+                "Frame { $n } · full relayout: { $full } · { $count } nodes",
+                n = frame["frame"].as_u64().unwrap_or(0),
+                full = full,
+                count = frame["nodes_total"].as_u64().unwrap_or(0)
+            ),
+        });
+        for node in frame["nodes"].as_array().into_iter().flatten() {
+            let id = node["node"].as_u64().unwrap_or(0);
+            let label = match node["name"].as_str() {
+                Some(name) => format!("{name} #{id}"),
+                None => format!("#{id}"),
+            };
+            rows.push(LayoutRow {
+                node: true,
+                text: tr!(
+                    "ed-ui-inspector-layout-node",
+                    "{ $node }: { $reasons }",
+                    node = label,
+                    reasons = words(&node["reasons"])
+                ),
+            });
+        }
+    }
+    rows
+}
+
+/// The Last click readout line.
+#[must_use]
+pub fn last_click_text(answer: Option<&Value>) -> String {
+    let click = answer.map(|a| &a["click"]).filter(|c| c.is_object());
+    match click {
+        None => tr!("ed-ui-inspector-last-click-none", "Last click: none yet"),
+        Some(c) if c["alive"] == true => tr!(
+            "ed-ui-inspector-last-click",
+            "Last click: { $path } ({ $kind }, frame { $frame })",
+            path = c["path_text"].as_str().unwrap_or_default(),
+            kind = c["kind"].as_str().unwrap_or_default(),
+            frame = c["frame"].as_u64().unwrap_or(0)
+        ),
+        Some(c) => tr!(
+            "ed-ui-inspector-last-click-gone",
+            "Last click: { $path } ({ $kind }, frame { $frame }; no longer present)",
+            path = c["path_text"].as_str().unwrap_or_default(),
+            kind = c["kind"].as_str().unwrap_or_default(),
+            frame = c["frame"].as_u64().unwrap_or(0)
+        ),
+    }
 }
 
 impl UiInspectorPanel {
@@ -475,7 +570,29 @@ impl UiInspectorPanel {
             },
             None => None,
         };
+        // A game built before these methods answers with an error: the readouts stay empty and
+        // the panel's error line is left for real failures.
+        self.last_click = source.call("ui.last_click", json!({})).ok();
+        if self.layout_tab {
+            self.read_layout_log(source, None);
+        }
         true
+    }
+
+    /// Reads the game's layout invalidation log, optionally starting or stopping it first.
+    pub fn read_layout_log(&mut self, source: &mut dyn InspectorSource, record: Option<bool>) {
+        let mut params = json!({ "frames": LAYOUT_FRAMES_SHOWN });
+        if let Some(on) = record {
+            params["record"] = json!(on);
+        }
+        match source.call("ui.layout_invalidations", params) {
+            Ok(log) => {
+                self.layout_recording = log["recording"] == true;
+                self.layout_rows = layout_rows(&log);
+            }
+            Err(e) if record.is_some() => self.error = Some(e),
+            Err(_) => self.layout_rows.clear(),
+        }
     }
 
     /// Selects `id`, reads its inspection and highlights it in the game.
@@ -640,6 +757,10 @@ pub fn ui_inspector_panel(ui: &mut egui::Ui, world: &mut World, play: Option<&mu
         live_field: std::mem::take(&mut panel.live_field),
         live_value: std::mem::take(&mut panel.live_value),
         last_action_frame: panel.last_action_frame,
+        layout_tab: panel.layout_tab,
+        layout_recording: panel.layout_recording,
+        layout_rows: std::mem::take(&mut panel.layout_rows),
+        last_click: panel.last_click.take(),
     };
     work.refresh(source, now, false);
     ui.ctx()
@@ -652,6 +773,10 @@ pub fn ui_inspector_panel(ui: &mut egui::Ui, world: &mut World, play: Option<&mu
     let mut toggled = None;
     let mut picked_on_map = None;
     let mut copy = None;
+    let mut record_layout = None;
+    if let Some(id) = last_click_bar(ui, work.last_click.as_ref()) {
+        clicked = Some(id);
+    }
     // The rows are flattened once per frame; only the ones in view are laid out (ADR-7306): a live
     // UI tree can hold thousands of nodes (inventory grids).
     let rows = work.model.rows();
@@ -716,8 +841,21 @@ pub fn ui_inspector_panel(ui: &mut egui::Ui, world: &mut World, play: Option<&mu
                 picked_on_map = Some((pos, rect));
             }
         }
-        inspector_tabs(ui, &mut work.events_tab);
-        if work.events_tab {
+        let layout_was_open = work.layout_tab;
+        inspector_tabs(ui, &mut work.events_tab, &mut work.layout_tab);
+        if work.layout_tab && !layout_was_open {
+            record_layout = Some(None);
+        }
+        if work.layout_tab {
+            // egui may run the panel twice in one frame; a second pass would toggle recording back.
+            let frame = ui.ctx().cumulative_frame_nr();
+            if let Some(on) = layout_list(ui, work.layout_recording, &work.layout_rows)
+                && work.last_action_frame != Some(frame)
+            {
+                work.last_action_frame = Some(frame);
+                record_layout = Some(Some(on));
+            }
+        } else if work.events_tab {
             events_table(ui, work.inspection.as_ref());
         } else if work.inspection.is_some() {
             copy = live_controls(ui, &mut work, source);
@@ -733,6 +871,9 @@ pub fn ui_inspector_panel(ui: &mut egui::Ui, world: &mut World, play: Option<&mu
     });
     if let Some(id) = toggled {
         work.model.toggle(id);
+    }
+    if let Some(record) = record_layout {
+        work.read_layout_log(source, record);
     }
     if let Some(id) = clicked {
         work.select(source, Some(id));
@@ -753,6 +894,10 @@ pub fn ui_inspector_panel(ui: &mut egui::Ui, world: &mut World, play: Option<&mu
     panel.live_field = work.live_field;
     panel.live_value = work.live_value;
     panel.last_action_frame = work.last_action_frame;
+    panel.layout_tab = work.layout_tab;
+    panel.layout_recording = work.layout_recording;
+    panel.layout_rows = work.layout_rows;
+    panel.last_click = work.last_click;
     if let Some(params) = copy {
         if let Attachment::Remote(remote) = &panel.attachment
             && !copy_project_matches(world, &remote.project_root)
@@ -1127,15 +1272,100 @@ fn copy_to_document(world: &mut World, params: &Value) -> Result<Value, regia_ag
     Ok(out)
 }
 
-fn inspector_tabs(ui: &mut egui::Ui, events_tab: &mut bool) {
+fn inspector_tabs(ui: &mut egui::Ui, events_tab: &mut bool, layout_tab: &mut bool) {
     ui.horizontal(|ui| {
-        ui.selectable_value(events_tab, false, tr!("ed-ui-inspector-properties", "Properties"));
-        let events = ui.selectable_value(events_tab, true, tr!("ed-ui-inspector-events", "Events"));
+        let properties = !*events_tab && !*layout_tab;
+        if ui
+            .selectable_label(properties, tr!("ed-ui-inspector-properties", "Properties"))
+            .clicked()
+        {
+            *events_tab = false;
+            *layout_tab = false;
+        }
+        let events = ui.selectable_label(
+            *events_tab && !*layout_tab,
+            tr!("ed-ui-inspector-events", "Events"),
+        );
+        if events.clicked() {
+            *events_tab = true;
+            *layout_tab = false;
+        }
+        let layout = ui
+            .selectable_label(*layout_tab, tr!("ed-ui-inspector-layout", "Layout"))
+            .on_hover_text(tr!(
+                "ed-ui-inspector-layout-hint",
+                "Why the game UI relaid out, per frame and node"
+            ));
+        if layout.clicked() {
+            *layout_tab = true;
+            *events_tab = false;
+        }
         #[cfg(test)]
-        ui.data_mut(|d| d.insert_temp(egui::Id::new("ui-inspector-events-id"), events.id));
+        ui.data_mut(|d| {
+            d.insert_temp(egui::Id::new("ui-inspector-events-id"), events.id);
+            d.insert_temp(egui::Id::new("ui-inspector-layout-id"), layout.id);
+        });
         #[cfg(not(test))]
-        let _ = events;
+        let _ = (events, layout);
     });
+}
+
+/// The Last click line; returns the clicked node when its Select button is pressed.
+fn last_click_bar(ui: &mut egui::Ui, answer: Option<&Value>) -> Option<u64> {
+    let mut select = None;
+    ui.horizontal(|ui| {
+        ui.label(last_click_text(answer));
+        let click = answer.map(|a| &a["click"]).filter(|c| c["alive"] == true);
+        if let Some(node) = click.and_then(|c| c["node"].as_u64())
+            && ui
+                .small_button(tr!("ed-ui-inspector-select-clicked", "Select"))
+                .on_hover_text(tr!(
+                    "ed-ui-inspector-select-clicked-hint",
+                    "Select the last clicked control in the tree"
+                ))
+                .clicked()
+        {
+            select = Some(node);
+        }
+    });
+    select
+}
+
+/// The Layout tab: a recording toggle and the invalidation lines, virtualized. Returns the new
+/// recording state when the toggle changed.
+#[tracing::instrument(target = "regia_editor", skip_all, name = "ui_inspector_layout_list")]
+fn layout_list(ui: &mut egui::Ui, recording: bool, rows: &[LayoutRow]) -> Option<bool> {
+    let mut on = recording;
+    let toggled = ui
+        .checkbox(
+            &mut on,
+            tr!("ed-ui-inspector-record-layout", "Record layout invalidations"),
+        )
+        .changed();
+    if rows.is_empty() {
+        ui.label(tr!(
+            "ed-ui-inspector-layout-empty",
+            "No layout invalidations logged. Turn on recording, then use the game UI."
+        ));
+    } else {
+        let row_height = ui.spacing().interact_size.y;
+        let indent = ui.spacing().indent;
+        egui::ScrollArea::vertical()
+            .id_salt("ui-inspector-layout")
+            .show_rows(ui, row_height, rows.len(), |ui, range| {
+                for row in &rows[range] {
+                    ui.horizontal(|ui| {
+                        if row.node {
+                            ui.add_space(indent);
+                            ui.label(&row.text);
+                        } else {
+                            ui.strong(&row.text);
+                        }
+                    });
+                }
+            });
+    }
+    toggled.then_some(on)
 }
 
 #[cfg(test)]
@@ -1556,7 +1786,7 @@ mod live_panel_tests {
                 ..Default::default()
             };
             let mut output = ctx.run_ui(raw, |ui| {
-                inspector_tabs(ui, &mut panel.events_tab);
+                inspector_tabs(ui, &mut panel.events_tab, &mut panel.layout_tab);
                 if panel.events_tab {
                     events_table(ui, panel.inspection.as_ref());
                 } else {
@@ -1588,6 +1818,112 @@ mod live_panel_tests {
         ctx.memory_mut(|m| m.request_focus(tab));
         frame(vec![enter()], &mut panel, &mut world);
         assert!(panel.events_tab);
+    }
+
+    #[test]
+    fn ui_inspector_shows_layout_reasons_and_the_last_click() {
+        use crate::canvas_keys::test_input::{frame, key, tab_to};
+        let mut app = regia_app::App::new();
+        app.insert_resource(regia_ui::text::TextSystem::embedded_only());
+        app.add_plugins(regia_ui::UiPlugin::code_only());
+        app.add_message::<regia_platform::WindowResized>()
+            .add_message::<regia_platform::WindowScaleFactorChanged>()
+            .add_message::<regia_platform::CursorMoved>()
+            .add_message::<regia_platform::MouseButtonInput>()
+            .add_message::<regia_platform::TouchInput>()
+            .add_message::<regia_platform::MouseWheel>()
+            .add_message::<regia_platform::KeyboardInput>()
+            .add_message::<regia_platform::ImeEvent>();
+        let root = app
+            .world_mut()
+            .spawn((
+                regia_ui::UiNode,
+                regia_ui::NodeStyle::default(),
+                regia_ui::NodeName("Menu".into()),
+            ))
+            .id();
+        let save = app
+            .world_mut()
+            .spawn((
+                regia_ui::UiNode,
+                regia_ui::NodeStyle::default(),
+                regia_ui::NodeName("Save".into()),
+                ChildOf(root),
+            ))
+            .id();
+        app.update();
+
+        let mut panel = UiInspectorPanel::default();
+        panel.refresh(&mut WorldSource(app.world_mut()), 0.0, true);
+        assert_eq!(last_click_text(panel.last_click.as_ref()), "Last click: none yet");
+        panel.layout_tab = true;
+        panel.read_layout_log(&mut WorldSource(app.world_mut()), Some(true));
+        assert!(panel.layout_recording);
+        assert!(panel.layout_rows.is_empty());
+
+        // A style edit and a click on the same control, then the panel's next refresh.
+        app.world_mut()
+            .get_mut::<regia_ui::NodeStyle>(save)
+            .expect("style")
+            .0
+            .flex_grow = 2.0;
+        app.world_mut()
+            .write_message(regia_ui::UiEvent::new(save, regia_ui::UiEventKind::Click));
+        app.update();
+        panel.refresh(&mut WorldSource(app.world_mut()), 1.0, true);
+        let lines: Vec<&str> = panel.layout_rows.iter().map(|r| r.text.as_str()).collect();
+        let node_line = format!("Save #{}: style", save.to_bits());
+        assert!(
+            panel.layout_rows.iter().any(|r| r.node && r.text == node_line),
+            "{lines:?}"
+        );
+        assert!(
+            panel
+                .layout_rows
+                .iter()
+                .any(|r| !r.node && r.text.contains("full relayout: -")),
+            "{lines:?}"
+        );
+        let click = last_click_text(panel.last_click.as_ref());
+        assert!(
+            click.starts_with("Last click: Menu / Save (click, frame "),
+            "{click}"
+        );
+
+        // Keyboard: Tab reaches the Layout tab and the recording toggle; Space stops recording.
+        let ctx = egui::Context::default();
+        let toggled = std::cell::Cell::new(None);
+        let selected = std::cell::Cell::new(None);
+        let size = [800.0, 600.0];
+        let mut draw = |ui: &mut egui::Ui| {
+            if let Some(id) = last_click_bar(ui, panel.last_click.as_ref()) {
+                selected.set(Some(id));
+            }
+            inspector_tabs(ui, &mut panel.events_tab, &mut panel.layout_tab);
+            if let Some(on) = layout_list(ui, panel.layout_recording, &panel.layout_rows) {
+                toggled.set(Some(on));
+            }
+        };
+        let update = frame(&ctx, size, vec![], &mut draw);
+        assert_eq!(crate::a11y_audit::unnamed_widgets(&update), Vec::<String>::new());
+        tab_to(&ctx, size, "Layout", false, 8, &mut draw);
+        tab_to(&ctx, size, "Record layout invalidations", false, 8, &mut draw);
+        frame(
+            &ctx,
+            size,
+            vec![key(egui::Key::Space, egui::Modifiers::NONE)],
+            &mut draw,
+        );
+        frame(&ctx, size, vec![], &mut draw);
+        assert_eq!(toggled.get(), Some(false));
+        tab_to(&ctx, size, "Select", true, 8, &mut draw);
+        frame(
+            &ctx,
+            size,
+            vec![key(egui::Key::Enter, egui::Modifiers::NONE)],
+            &mut draw,
+        );
+        assert_eq!(selected.get(), Some(save.to_bits()));
     }
 
     #[test]

@@ -348,3 +348,48 @@ the minority ends the start with `match_save_state_mismatch`. A start that has n
 deadline (the larger of `timeout.start_grace_ms` and `timeout.timeout_ms`) ends with
 `match_save_start_vote_timeout` and `start_vote_state` `timeout` (ADR-10613). An envelope version
 other than 1 is not world bytes. See [Match saves](match-saves.md) for `match.save` and `match.load`.
+
+## Multiplayer pause
+
+With a pause policy set (`LockstepHost::set_pause_policy` and `LockstepSeat::set_pause_policy`, the same
+`regia_rules::pause::PausePolicy` on every peer; spec 124 § 8, ADR-11575), the match pauses on one agreed step. A seat
+sends its pause input with `LockstepSeat::send_pause_ctl`, and the host's own input goes through
+`LockstepHost::pause_ctl`. The host stamps each input into the control section of the frame it takes effect on
+(`LockstepFrame::control`). Every peer applies a frame's control records on that frame's step, then steps the ledger.
+The world steps only while the ledger runs: the game asks `world_ran()` after each frame and skips its world step when
+it is `false`. A resume with a 3 s countdown at 60 Hz restarts every world 180 steps after the frame that carried the
+resume. The ledger digest is folded into the vote hash, so a peer whose ledger differs is a desync, and the probe
+names the `pause_ledger` subsystem. A catch-up carries the ledger as an engine section after the game's state, and so
+does the quorum repair's state transfer. The source of a repair sends `pause_section_at(tick)` after its state, and
+the repaired seat calls `LockstepSeat::load_resync_sections` before it replays the frames after the checkpoint. That
+replay asks `world_ran_on(tick)` for each replayed frame, not `world_ran()`, which answers for the live edge only. The
+events of the replayed frames are not raised again. When the repair changed the seat's phase (its ledger had diverged),
+`drain_pause_events()` then restates the phase the seat now holds: `Paused`, `CountdownStarted` with the ticks left, or
+`Resumed`. A host migration resumes the match still paused, and a resume countdown the host loss interrupted restarts
+in full. The new host drops the events of the frames it rolls, because its seat raised them already: a game that runs
+the new host in a fresh process reads the phase from `pause_ledger()`.
+
+`net.lockstep` gains a `pause` object on every endpoint with a policy:
+
+```json
+"pause": { "phase": "paused", "step": 812, "ledger_digest": 1234567890 }
+```
+
+| Field | Meaning |
+|---|---|
+| `pause` | Absent or null without a policy. `phase` is `running`, `paused` or `countdown`; `step` is the last frame step the ledger stepped; `ledger_digest` is `PauseLedger::digest()` at that step (equal on every peer). |
+
+Refusal codes: `pause_policy_off` (an input with no policy set), `pause_rate_limited` (more than 8 inputs queued for
+one seat, or more than the seat's rate bucket holds: the host refuses them before they take a frame slot),
+`pause_policy_mismatch` (a seat's policy hash differs from the host's: the seat is removed). The ledger's
+own refusals (`pause_no_right`, `pause_budget_count`, ...) arrive as `PauseEvent::Refused` from `drain_pause_events()`.
+
+```text
+expect net.lockstep {"endpoint":"host"}: endpoints[0].pause.phase == "paused"
+```
+
+How to verify (`crates/regia_net/src/lockstep/pause_tests.rs` and `migration_tests.rs`, seeded virtual time):
+`lockstep_pause_on_one_step`, `lockstep_ledger_divergence_is_a_desync`, `lockstep_request_routing`,
+`lockstep_join_while_paused`, `match_flow_pause_over_frames`, `lockstep_rehost_while_paused`,
+`lockstep_repair_carries_the_ledger`, `lockstep_repair_restates_the_pause_phase`,
+`pause_frame_slots_rotate_across_frames` and `pause_rate_refusals_hold_no_frame_slot`.

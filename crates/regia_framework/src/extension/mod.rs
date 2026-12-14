@@ -9,7 +9,9 @@
 //! registration and builds the linked extensions through [`context::ExtensionContext`].
 //! [`cooked`] is the resolved set a cook records next to the paks.
 //! [`stamp`] is the fixed-layout record a dynamic extension exports (the editor's loader reads it
-//! before any other symbol). [`tool`] runs `[[tool]]` helpers as child processes.
+//! before any other symbol). [`identity`] is the record next to it that names which extension the
+//! library is (id, version, manifest hash; ADR-12189). [`tool`] runs `[[tool]]` helpers as child
+//! processes.
 //!
 //! In-process extension code is fully trusted native code. Capabilities are a declaration and
 //! review aid, not a sandbox (spec § 2.7).
@@ -18,6 +20,7 @@ pub mod cache;
 pub mod context;
 pub mod cooked;
 pub mod discover;
+pub mod identity;
 pub mod manifest;
 pub mod objfile;
 pub mod params;
@@ -59,7 +62,9 @@ pub mod prelude {
 /// list. Under the extension crate's own
 /// `dynamic-extension` feature it also exports the C symbols a dynamic load resolves:
 /// `regia_extension_stamp` (the [`stamp::ExtensionStamp`] of this build, a `static` of the library;
-/// the editor reads it before anything else), `REGIA_ABI_HASH`, and `regia_extension_entry` (a
+/// the editor reads it before anything else), `REGIA_EXTENSION_IDENTITY` (the
+/// [`identity::ExtensionIdentity`] read from the manifest's top-level `id` and `version` lines,
+/// also a `static`), `REGIA_ABI_HASH`, and `regia_extension_entry` (a
 /// boxed `Box<dyn RegiaExtension>` behind a thin pointer; a panic in the constructor is caught and
 /// returns null).
 ///
@@ -99,6 +104,16 @@ macro_rules! extension {
                     $crate::extension::stamp::parse_u64(::core::option_env!("REGIA_ENGINE_FINGERPRINT")),
                     $crate::extension::stamp::manifest_hash(MANIFEST),
                 );
+
+            /// The extension's identity (id, version, manifest hash) as an exported data symbol,
+            /// read from the file next to the stamp (`specs/57` § 2.8.1, ADR-12189).
+            #[allow(unsafe_code)]
+            // SAFETY: as for `REGIA_EXTENSION_STAMP`: the name is the host's lookup key and stays
+            // unmangled; a second definition in one library is a link error.
+            #[unsafe(no_mangle)]
+            #[used]
+            pub static REGIA_EXTENSION_IDENTITY: $crate::extension::identity::ExtensionIdentity =
+                $crate::extension::identity::ExtensionIdentity::from_manifest(MANIFEST);
 
             /// The address of [`REGIA_EXTENSION_STAMP`] (`specs/57` § 2.8).
             #[allow(unsafe_code)]

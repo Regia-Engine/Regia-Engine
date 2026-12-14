@@ -587,6 +587,7 @@ fn agent_methods_load_paint_undo_and_save() {
             "editor.tile_stroke",
             "editor.tile_stamp",
             "editor.tilemap_save",
+            "editor.tile_scene_tiles",
             // New maps and the tileset binding (ADR-7742).
             "editor.tilemap_new",
             "editor.tilemap_tilesets",
@@ -606,7 +607,13 @@ fn agent_methods_load_paint_undo_and_save() {
             "editor.tile_pattern_list",
             "editor.tile_pattern_save",
             "editor.tile_pattern_use",
-            "editor.tile_pattern_delete"
+            "editor.tile_pattern_delete",
+            // Tileset editing (ADR-12836).
+            "editor.tileset_tile_get",
+            "editor.tileset_tile_edit",
+            "editor.tileset_from_image",
+            // The tileset editor's view state (ADR-12838).
+            "editor.tileset_editor"
         ]
     );
     let _ = std::fs::remove_dir_all(dir);
@@ -1104,6 +1111,71 @@ fn the_stamp_agent_method_copies_transforms_and_reports_errors() {
     ] {
         let error = tile_stamp(&mut world, &params).expect_err("refused");
         assert_eq!(code(&error), expected, "{params}");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_turned_tile_brush_paints_scene_tiles_the_agent_lists_with_their_orientation() {
+    let dir = regia_test_utils::unique_temp_dir("mode2d-scene-tiles");
+    let mut m = map();
+    m.version = regia_2d::tilemap::TILEMAP_FORMAT_VERSION;
+    m.tilesets[0].tiles.push(regia_2d::tilemap::TileDef {
+        id: 2,
+        scene: Some("props/torch.prefab.ron".into()),
+        ..Default::default()
+    });
+    std::fs::write(dir.join("level.tilemap.ron"), m.to_ron().expect("serializes")).expect("write fixture");
+    let mut world = world_with_project(&dir);
+    let error = tile_scene_tiles(&mut world, &json!({})).expect_err("no map yet");
+    assert_eq!(code(&error), "mode2d_no_map");
+    mode2d_set(&mut world, &json!({ "active": true, "map": "level.tilemap.ron" })).expect("loads");
+    assert_eq!(
+        tile_scene_tiles(&mut world, &json!({})).expect("lists")["count"],
+        0
+    );
+
+    // Gid 3 is local tile 2, the scene tile; a quarter turn clockwise is the diagonal + X flips.
+    let out = mode2d_set(&mut world, &json!({ "brush": { "tile": 3, "quarter_turns": 1 } })).expect("turns");
+    assert_eq!(out["brush"]["quarter_turns"], 1);
+    assert_eq!(out["brush"]["mirrored"], false);
+    assert_eq!(
+        out["brush"]["flip"],
+        json!({ "x": true, "y": false, "diagonal": true })
+    );
+    tile_stroke(&mut world, &json!({ "cells": [[2, 1]] })).expect("paints");
+    let mirrored = json!({ "brush": { "tile": 3, "quarter_turns": 2, "mirrored": true } });
+    mode2d_set(&mut world, &mirrored).expect("mirrors");
+    tile_stroke(&mut world, &json!({ "cells": [[4, 3]] })).expect("paints");
+    // A plain tile is not a scene tile.
+    mode2d_set(&mut world, &json!({ "brush": { "tile": 1 } })).expect("plain");
+    tile_stroke(&mut world, &json!({ "cells": [[0, 0]] })).expect("paints");
+
+    let out = tile_scene_tiles(&mut world, &json!({})).expect("lists");
+    assert_eq!(out["count"], 2);
+    let first = &out["tiles"][0];
+    assert_eq!((first["x"].as_u64(), first["y"].as_u64()), (Some(2), Some(1)));
+    assert_eq!(first["layer"], 1);
+    assert_eq!(first["tile"], 3);
+    assert_eq!(first["scene"], "props/torch.prefab.ron");
+    assert_eq!(
+        (first["quarter_turns"].as_u64(), first["mirrored"].as_bool()),
+        (Some(1), Some(false))
+    );
+    let second = &out["tiles"][1];
+    assert_eq!((second["x"].as_u64(), second["y"].as_u64()), (Some(4), Some(3)));
+    assert_eq!(
+        (second["quarter_turns"].as_u64(), second["mirrored"].as_bool()),
+        (Some(2), Some(true))
+    );
+
+    for brush in [
+        json!({ "tile": 3, "quarter_turns": 4 }),
+        json!({ "tile": 3, "mirrored": "yes" }),
+        json!({ "tile": 3, "quarter_turns": 1, "flip": { "x": true } }),
+    ] {
+        let error = mode2d_set(&mut world, &json!({ "brush": brush })).expect_err("refused");
+        assert_eq!(code(&error), "mode2d_bad_params", "{brush}");
     }
     let _ = std::fs::remove_dir_all(dir);
 }

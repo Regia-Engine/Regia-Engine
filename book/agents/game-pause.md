@@ -28,7 +28,7 @@ All refusals are `F0002` with `data.reason`:
 |---|---|---|
 | `game_pause_not_installed` | No `GamePausePlugin` on this process. | `regia::DefaultPlugins` adds it; a custom app adds `regia_framework::game_pause::GamePausePlugin`. |
 | `game_pause_off` | The game did not turn the pause on. | `[game] pause = true` in `Regia.toml`, or `GamePauseConfig::enabled()` in code. |
-| `networked_session` | A networked session runs (a `regia_net` `NetMode` other than `Offline`, or `NetworkedSession(true)`). A peer cannot freeze the other players' worlds. | Pause in a single-player session. The host-authoritative pause (the server freezes the world for everyone) is a later step of ADR-10104. |
+| `networked_session` | A networked session runs (a `regia_net` `NetMode` other than `Offline`, or `NetworkedSession(true)`). A peer cannot freeze the other players' worlds. | Pause in a single-player session, or install the session's multiplayer pause (`regia_net::pause::NetPausePlugin` and a `NetPause` resource, below): then the press goes to the session's authority instead. |
 
 While a render-out runs, `game.pause` and `game.resume` answer `F0018`: the render-out owns the clock,
 the same rule as `play.pause`.
@@ -40,8 +40,13 @@ the same rule as `play.pause`.
   `RealTime`. If something else had frozen time first (`play.pause`, the focus-loss pause), resuming
   leaves it frozen.
 - Every player's input contexts shrink to `Pause` plus the game's `keep_contexts`, so gameplay
-  actions read idle. UI navigation works: the keyboard and pointer reach the UI directly, and the
-  gamepad d-pad and South button drive the screen's focus. Resuming puts the contexts back.
+  actions read idle. Every active local player (player 0 and any player present in `PlayerInputs`,
+  `InputContexts` or `PlayerManager`) receives the `Pause` context automatically (ADR-13677), so
+  split-screen players can pause and resume on their assigned gamepads. UI navigation works: the
+  keyboard and pointer reach the UI directly, and the gamepad d-pad and South button drive the
+  screen's focus. Resuming puts the contexts back.
+- In the editor, Project Settings exposes the **Game ([game])** page (`editor.project_settings_get`
+  `pages.game`, `editor.project_settings_set { game }`).
 - The OS cursor is released (`CursorRelease`): free and visible on desktop. Touch devices have no
   cursor. On resume the game's own grab applies again, unless an overlay (Steam) is holding the
   release.
@@ -76,11 +81,27 @@ resume.
 ```
 
 To press the real key, use `play.inject_input` with the key `Pause` (or the rebound key), then read
-`game.pause_state` on the next frame. In a networked test, `game.pause` answers `networked_session` and
-nothing freezes.
+`game.pause_state` on the next frame. In a networked test without the multiplayer pause, `game.pause` answers
+`networked_session` and nothing freezes.
+
+## Networked sessions: the multiplayer pause
+
+With `regia_net::pause::NetPausePlugin` added after `NetPlugin` and a `NetPause` resource (`NetPause::server(..)`
+on the server, `NetPause::client()` on each client; spec 124 § 7, ADR-11572, ADR-11890) and `regia_framework`'s
+`net` feature, the pause key (and `game.pause` / `game.resume`) in a networked session is a press to the session's
+authority, not a refusal: `game.pause` answers `changed: false`, nothing freezes locally yet, and
+`GamePause::net_presses()` counts the press. The authority decides (rights, budgets, a request or a vote per its
+policy). When it freezes the world, every end freezes on the same agreed tick: `Time::paused` is set by the plugin,
+the pause screen shows with `source: "network"`, the built-in screen names the pauser ("Paused by …") and, during
+the resume countdown, "Resuming in N". Once the proxies have settled on the agreed tick the renderer's scene hold
+follows the pause (`SceneHold::set_follow_pause`), so the world's pixels stay still. The key while paused sends
+Resume; the world resumes for everyone when the countdown ends. While frozen, chat (messages with
+`WHILE_PAUSED = Deliver`) still flows and is read in `Update`.
 
 ## Tests
 
 `cargo test -p regia_framework --lib game_pause` (key toggle, gameplay input ignored, cursor, the
 default, custom, `none` and asset screens, screen buttons, networked refusal, rebinding, saved
-overrides, settings round trip) and `cargo test -p regia_agent --lib game_pause`.
+overrides, settings round trip) and `cargo test -p regia_agent --lib game_pause`; the networked press with
+`cargo test -p regia_framework --features net --lib a_networked_session_with_the_multiplayer_pause_presses_the_authority`
+and the plugin with `cargo test -p regia_net --lib net_pause_plugin`.

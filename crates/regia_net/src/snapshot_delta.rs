@@ -2141,6 +2141,37 @@ impl SnapshotDecoder {
     }
 }
 
+/// Removal-log ids a version-3 delta appends after the baseline diff.
+///
+/// `removals` is the log after the acknowledgment trim. The baseline diff
+/// already emits one remove for every id in `baseline_holds` that the world
+/// does not contain, so those ids are not returned. An id still listed in
+/// `world_ids` is not a removal. The result is sorted and unique, because a
+/// packet that names one entity twice is invalid.
+#[cfg(test)]
+fn delta_removal_log_ids(
+    removals: &[(Seq, NetId)],
+    baseline_holds: &[NetId],
+    world_ids: &[NetId],
+) -> Vec<NetId> {
+    let mut held = baseline_holds.to_vec();
+    let mut live = world_ids.to_vec();
+    held.sort_unstable();
+    held.dedup();
+    live.sort_unstable();
+    live.dedup();
+    let mut ids = Vec::new();
+    for &(_, id) in removals {
+        if held.binary_search(&id).is_ok() || live.binary_search(&id).is_ok() {
+            continue;
+        }
+        ids.push(id);
+    }
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4012,5 +4043,72 @@ mod tests {
             )
             .expect("full");
         assert!(full.is_full && full.included.contains(&a) && full.included.contains(&b));
+    }
+
+    /// Entity 1 is in the baseline and missing from the world, so the baseline
+    /// diff already emits one remove. The log records that same despawn at this
+    /// sequence. The delta must not append it again.
+    #[test]
+    fn baseline_despawn_is_not_a_second_delta_remove() {
+        let baseline_holds = [NetId(1), NetId(2)];
+        let world_ids = [NetId(2), NetId(3)];
+        let removals = [(Seq(2), NetId(1))];
+        let extra = delta_removal_log_ids(&removals, &baseline_holds, &world_ids);
+        assert!(
+            extra.is_empty(),
+            "entity 1 already leaves through the baseline diff, extra {extra:?}"
+        );
+    }
+
+    /// Spawned and despawned after the baseline: the diff has no remove, and the
+    /// log names the id once.
+    #[test]
+    fn removal_log_id_absent_from_the_baseline_is_one_delta_remove() {
+        let baseline_holds = [NetId(1), NetId(2)];
+        let world_ids = [NetId(1), NetId(2)];
+        let removals = [(Seq(3), NetId(100))];
+        assert_eq!(
+            delta_removal_log_ids(&removals, &baseline_holds, &world_ids),
+            vec![NetId(100)]
+        );
+    }
+
+    /// The log still names an id the world has respawned. That id is not a removal.
+    #[test]
+    fn respawned_removal_log_id_is_not_a_delta_remove() {
+        let baseline_holds = [NetId(1)];
+        let world_ids = [NetId(1), NetId(5)];
+        let removals = [(Seq(2), NetId(5))];
+        let extra = delta_removal_log_ids(&removals, &baseline_holds, &world_ids);
+        assert!(extra.is_empty(), "entity 5 is in the world, extra {extra:?}");
+    }
+
+    /// Removed, spawned, removed again: two log rows, one id.
+    #[test]
+    fn duplicate_removal_log_entries_are_one_delta_remove() {
+        let baseline_holds = [NetId(1)];
+        let world_ids = [NetId(1)];
+        let removals = [(Seq(2), NetId(100)), (Seq(4), NetId(100))];
+        assert_eq!(
+            delta_removal_log_ids(&removals, &baseline_holds, &world_ids),
+            vec![NetId(100)]
+        );
+    }
+
+    /// Version 2 on the wire: a full packet of entities 1 and 2, then a delta that
+    /// drops 1, updates 2 and adds 3. Decode accepts it and removes 1 once.
+    #[test]
+    fn add_update_and_remove_delta_remove_is_one_record() {
+        let (mut enc, mut dec) = pair();
+        let world = WorldSnapshot::new(vec![fixed_entity(1, 10), fixed_entity(2, 20)]);
+        let full = enc.encode(NetTick(1), &world, None, 4096).expect("full");
+        dec.decode(&full).expect("decode full");
+        let next = WorldSnapshot::new(vec![fixed_entity(2, 21), fixed_entity(3, 30)]);
+        let delta = enc.encode(NetTick(2), &next, Some(Seq(1)), 4096).expect("delta");
+        let decoded = dec.decode(&delta).expect("decode delta");
+        assert_eq!(decoded.removed, vec![NetId(1)]);
+        assert_eq!(decoded.added, vec![NetId(3)]);
+        assert_eq!(decoded.updated, vec![NetId(2)]);
+        assert_eq!(decoded.snapshot, expected(enc.schema(), &next));
     }
 }

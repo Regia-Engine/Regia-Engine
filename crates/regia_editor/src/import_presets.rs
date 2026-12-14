@@ -83,6 +83,7 @@ pub fn shareable(object: &SettingsObject) -> SettingsObject {
             .filter(|(key, _)| !PER_FILE_KEYS.contains(&key.as_str()))
             .cloned()
             .collect(),
+        attributes: object.attributes.clone(),
     }
 }
 

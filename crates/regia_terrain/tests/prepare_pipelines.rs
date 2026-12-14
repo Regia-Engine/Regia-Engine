@@ -3,12 +3,29 @@
 use std::sync::{Mutex, mpsc};
 use std::time::Duration;
 
-use regia_render::pipeline_cache::pipelines_created;
+use regia_render::pipeline_cache::{pipelines_created, pipelines_created_on_this_thread};
 use regia_render::{FrameRenderer, PipelineWarmQueue, RenderDevice, WarmTier};
 use regia_terrain::{CdlodConfig, TerrainLayers, TerrainMap, TerrainSharedDraw, prepare_terrain};
 
 static SERIAL: Mutex<()> = Mutex::new(());
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+
+/// Thread-scoped pipeline creation guard (KI-TD-016, ADR-12191).
+struct PipelineCounterGuard {
+    start: u64,
+}
+
+impl PipelineCounterGuard {
+    fn start() -> Self {
+        Self {
+            start: pipelines_created_on_this_thread(),
+        }
+    }
+
+    fn created(&self) -> u64 {
+        pipelines_created_on_this_thread().saturating_sub(self.start)
+    }
+}
 
 fn draw(device: &RenderDevice) -> Result<TerrainSharedDraw, String> {
     let map =
@@ -71,11 +88,11 @@ fn preparation_publishes_only_after_all_pipelines_and_install_creates_none() {
         built
     );
     assert_eq!(progress.pipelines_outside, outside);
-    let install_before = pipelines_created();
+    let install_guard = PipelineCounterGuard::start();
     terrain.prewarm(FORMAT);
     let mut renderer = FrameRenderer::new();
     renderer.set_shared_draw(Some(terrain));
-    assert_eq!(pipelines_created(), install_before);
+    assert_eq!(install_guard.created(), 0);
     assert_eq!(queue.progress().pipelines_outside, outside);
     queue.shutdown();
 }
@@ -252,13 +269,13 @@ fn configured_optional_state_is_kept_and_first_draw_creates_no_terrain_pipelines
         assert_eq!(draw.gpu().vt_active(), vt);
         assert!(draw.grass_handle().is_some());
         assert_eq!(queue.progress().pipelines_outside, outside);
-        let before = pipelines_created();
+        let install_guard = PipelineCounterGuard::start();
         draw.prewarm(FORMAT);
-        assert_eq!(pipelines_created(), before, "all configured pipelines exist");
+        assert_eq!(install_guard.created(), 0, "all configured pipelines exist");
         let stats = draw.stats();
         let mut renderer = FrameRenderer::new();
         renderer.set_shared_draw(Some(draw));
-        assert_eq!(pipelines_created(), before, "install only transfers ownership");
+        assert_eq!(install_guard.created(), 0, "install only transfers ownership");
         regia_render::trace_frame_path(true);
         render(&mut renderer, &device);
         assert!(stats.camera_nodes() > 0, "the first frame must draw terrain");
@@ -276,15 +293,15 @@ fn configured_optional_state_is_kept_and_first_draw_creates_no_terrain_pipelines
             late.is_empty(),
             "first draw late terrain pipelines (VT {vt}): {late:?}"
         );
-        let before_wet = pipelines_created();
+        let wet_guard = PipelineCounterGuard::start();
         renderer.set_surface_weather(regia_render::SurfaceWeatherFrame {
             wetness: 0.5,
             ..regia_render::SurfaceWeatherFrame::DRY
         });
         render(&mut renderer, &device);
         assert_eq!(
-            pipelines_created(),
-            before_wet,
+            wet_guard.created(),
+            0,
             "weather prewarm covers VT {vt} compute too"
         );
     }
@@ -308,7 +325,7 @@ fn readiness_belongs_to_this_terrain_not_the_entire_map_tier() {
     started_rx.recv().expect("started signal");
     assert!(prepared.is_ready());
     assert!(!queue.is_tier_ready(WarmTier::Map));
-    let before = pipelines_created();
+    let install_guard = PipelineCounterGuard::start();
     let mut renderer = FrameRenderer::new();
     renderer.set_shared_draw(Some(
         prepared
@@ -316,7 +333,7 @@ fn readiness_belongs_to_this_terrain_not_the_entire_map_tier() {
             .expect("completed preparation")
             .expect("prepared draw"),
     ));
-    assert_eq!(pipelines_created(), before);
+    assert_eq!(install_guard.created(), 0);
     finish_tx.send(()).expect("finish receiver");
     assert!(queue.wait_tier(WarmTier::Map, Duration::from_secs(300)));
     queue.shutdown();

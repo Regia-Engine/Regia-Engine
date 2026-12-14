@@ -45,3 +45,15 @@ Theme classes: `choice`, `choice-prompt`, `choice-option`, `choice-option-focuse
 3. `ui.choice_pick { "index": 1 }`, step a frame: `conversation.state` runs on and `captions.state` shows the next line.
 4. `captions.set_dialogue_style { "karaoke": true }`; step the clock and read `captions.state` text; the highlight is a color,
    so the lines do not change.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+captions.anchor_state
+captions.set_dialogue_style {"karaoke": true, "placement": "anchored"}
+ui.choice_pick {"index": 0}
+ui.choice_state {"widget": 1}
+```

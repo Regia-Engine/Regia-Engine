@@ -145,6 +145,9 @@ pub struct LightExtras {
     /// tube lights (`RenderProfile::area_light_fallback`, [`area_light_fallback`], ADR-3247): the fallback's
     /// cost counter, 0 when it is off or the tier has an emitter budget.
     pub area_fallback_lights: u32,
+    /// Per light of the frame's `local_lights`: the render layers it reaches ([`crate::LightLayers`], ADR-12507;
+    /// same index; shorter means the rest reach every layer). Empty while no light carries a mask.
+    pub layer_masks: Vec<u32>,
 }
 
 impl LightExtras {
@@ -161,6 +164,7 @@ impl LightExtras {
             ltc_spheres,
             uploaded_from,
             area_fallback_lights,
+            layer_masks,
         } = self;
         spot_lobes.clear();
         point_falloff.clear();
@@ -170,6 +174,7 @@ impl LightExtras {
         ltc_spheres.clear();
         uploaded_from.clear();
         *area_fallback_lights = 0;
+        layer_masks.clear();
     }
 
     /// Nothing to do: the frame is unchanged.
@@ -188,6 +193,24 @@ impl LightExtras {
             self.ltc_spheres.resize(index + 1, false);
         }
         self.ltc_spheres[index] = true;
+    }
+
+    /// Records the render layers light `index` of the frame reaches. Every layer (`u32::MAX`) is what a missing
+    /// entry means, so a frame whose lights carry no mask keeps [`Self::layer_masks`] empty.
+    pub fn set_layer_mask(&mut self, index: usize, mask: u32) {
+        if mask == u32::MAX && self.layer_masks.len() <= index {
+            return;
+        }
+        if self.layer_masks.len() <= index {
+            self.layer_masks.resize(index + 1, u32::MAX);
+        }
+        self.layer_masks[index] = mask;
+    }
+
+    /// The render layers light `index` of the frame reaches (every layer without an entry).
+    #[must_use]
+    pub fn layer_mask(&self, index: usize) -> u32 {
+        self.layer_masks.get(index).copied().unwrap_or(u32::MAX)
     }
 
     /// The slot of `profile`, interned (by pointer, then content), or `None` when the slots are full.

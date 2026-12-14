@@ -80,7 +80,8 @@ impl Severity {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Finding {
     /// Stable code: lowercase ascii letters, digits and `_`. Empty in a validator's own verdict means
-    /// "use the validator's name"; the runner fills it in.
+    /// "use the validator's name" (which holds a `.` for an extension's validator); the runner
+    /// fills it in.
     pub code: String,
     /// How serious it is.
     pub severity: Severity,
@@ -311,7 +312,8 @@ impl<'a> ValidationContext<'a> {
 /// One check over assets. Implementations must be deterministic and must not touch the disk.
 /// Source-byte evidence is `source_lint` (ADR-8248), not this trait.
 pub trait Validator: Send + Sync {
-    /// The unique registry name (lowercase ascii, digits and `_`).
+    /// The unique registry name: lowercase ascii, digits and `_`, with `.` between an
+    /// extension's id and its own name ([`valid_validator_name`]).
     fn name(&self) -> &str;
 
     /// One-line description for listings.
@@ -910,8 +912,11 @@ pub enum ValidatorError {
     /// No validator has this name.
     #[error("no validator named `{0}` is registered")]
     UnknownValidator(String),
-    /// A name that is not lowercase ascii, digits and `_`.
-    #[error("validator name `{0}` must be non-empty lowercase ascii letters, digits and `_`")]
+    /// A name outside the non-empty lowercase ASCII, digit and underscore segments of
+    /// [`valid_validator_name`].
+    #[error(
+        "validator name `{0}` must contain non-empty lowercase ascii, digit and underscore segments joined by `.`"
+    )]
     InvalidName(String),
     /// The report could not be written.
     #[error("report could not be written: {0}")]
@@ -1049,6 +1054,17 @@ impl ValidationReport {
     }
 }
 
+/// Whether `name` is a valid registry name: non-empty `[a-z0-9_]` segments joined by `.`.
+#[must_use]
+pub fn valid_validator_name(name: &str) -> bool {
+    name.split('.').all(|segment| {
+        !segment.is_empty()
+            && segment
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+    })
+}
+
 /// Registered validators, run in registration order.
 #[derive(Default)]
 pub struct ValidatorRegistry {
@@ -1091,18 +1107,16 @@ impl ValidatorRegistry {
         registry
     }
 
-    /// Add a validator.
+    /// Add a validator. A name is one or more non-empty segments of lowercase ascii, digits and
+    /// `_`, joined by `.`: a built-in uses one segment, an extension's validator is
+    /// `<extension>.<name>` (ADR-13370).
     ///
     /// # Errors
     ///
     /// [`ValidatorError::InvalidName`] for a bad name, [`ValidatorError::DuplicateName`] if taken.
     pub fn register(&mut self, validator: Box<dyn Validator>) -> Result<(), ValidatorError> {
         let name = validator.name();
-        if name.is_empty()
-            || !name
-                .chars()
-                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
-        {
+        if !valid_validator_name(name) {
             return Err(ValidatorError::InvalidName(name.to_owned()));
         }
         if self.validators.iter().any(|v| v.name() == name) {
@@ -2211,6 +2225,35 @@ mod tests {
         sorted.sort();
         assert_eq!(keys, sorted);
         assert_eq!(rep, reg.run(&set()), "deterministic");
+    }
+
+    #[test]
+    fn an_extension_validator_name_carries_its_extension_id() {
+        for good in ["missing_references", "hello_panel.file_names", "a.b.c2"] {
+            assert!(valid_validator_name(good), "{good}");
+        }
+        for bad in ["", ".x", "x.", "a..b", "Hello.x", "a b", "a-b"] {
+            assert!(!valid_validator_name(bad), "{bad:?}");
+        }
+        struct Named;
+        impl Validator for Named {
+            fn name(&self) -> &str {
+                "fixture_ext.spaces"
+            }
+            fn description(&self) -> &str {
+                "Flags spaces."
+            }
+            fn validate(&self, _: &ValidationContext<'_>, asset: &AssetEntry) -> Verdict {
+                if asset.path.contains(' ') {
+                    Verdict::fail_with(vec![Finding::new("space", Severity::Warning, "a space")])
+                } else {
+                    Verdict::pass()
+                }
+            }
+        }
+        let mut reg = ValidatorRegistry::new();
+        reg.register(Box::new(Named)).expect("a dotted name registers");
+        assert_eq!(reg.names(), ["fixture_ext.spaces"]);
     }
 
     #[test]

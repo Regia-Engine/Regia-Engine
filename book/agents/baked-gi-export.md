@@ -14,7 +14,7 @@ A stamp next to it tells you when the level has changed since the export. Design
 | `LevelSettings.atmosphere` | `sun`, `sky`, `sky_bodies` (below). |
 | The frame's sun: the lowest-entity drawn `DirectionalLight` (ADR-10204) | The sun when the atmosphere has no `time_of_day`. |
 | The frame's other drawn directional lights (up to three, in entity order) | Extra suns: the description is written as `.bake.ron` v3 with `suns: [sun, extra..]` (authored illuminance and color, angular radius 0) when the level has a sun; one directional light keeps the v1 text. The summary counts `extra_suns` and `extra_suns_dropped` (extra lights left out because the level has no sun). |
-| A terrain's mesh layers (`TerrainMeshLayers`: tunnels, caves, overhangs; ADR-10060) | One `setpiece` `meshes` entry per layer chunk at LOD 0 and one per open mouth's band and collar, at the identity (the layers are in world metres). See [Mesh layers](#mesh-layers). |
+| A terrain's mesh layers (`TerrainMeshLayers`: tunnels, caves, overhangs; ADR-10060) | One `setpiece` `meshes` entry per layer chunk at LOD 0 and one per open mouth's band and collar, at the identity (the layers are in world meters). See [Mesh layers](#mesh-layers). |
 
 Skipped and counted in the summary (`skipped`, `skipped_by`, `skipped_entities`):
 
@@ -55,7 +55,8 @@ Light values are rounded to 5 significant digits so the text is the same on ever
 
 A terrain with mesh layers (spec 26 § 2a, the level loader inserts them when `<map>.meshlayers` exists) joins the
 bake, so a tunnel's interior bakes its own light instead of the open sky's (ADR-10060). The description format does
-not change: `.bake.ron` stays v1, and every piece is a cooked mesh (`.fckd`) the bake already reads.
+not change: registered `.bake.ron` remains v3 (the one-sun exporter keeps its compatible v1
+text), and every piece is a cooked mesh (`.fckd`) the bake already reads (ADR-10675).
 
 - **Chunks**: every chunk of every layer at LOD 0, the whole map (a bake has no eye): the cooked sub-asset
   `meshlayers/<layer>/<x>_<z>/lod0` the level cook wrote, read from the layers' cooked directory, else the asset
@@ -64,7 +65,7 @@ not change: `.bake.ron` stays v1, and every piece is a cooked mesh (`.fckd`) the
 - **Mouths**: each open mouth's band (and throat) at LOD 0 and its collar (spec 26 § 2a.6), the pieces the
   reference trace also adds. They are built at load from the canonical section and the heights, so the export
   writes each one as a cooked mesh beside the description, in `<stem>.bake.layers/` (`yard.bake.ron` →
-  `yard.bake.layers/0_0_band.fckd`). Entry `id`: `<terrain>/<hole>/band` or `<terrain>/<hole>/collar`. A closed
+  `yard.bake.layers/0_0_band.fckd`; `yard.day.bake.ron` uses `yard.day.bake.layers/`). Entry `id`: `<terrain>/<hole>/band` or `<terrain>/<hole>/collar`. A closed
   mouth adds nothing.
 - **Material**: a layer that names no material bakes with the engine's default rock albedo
   (`material: Some((albedo: Some(..)))`); one that names a material takes the description's `default_albedo`, as
@@ -72,7 +73,8 @@ not change: `.bake.ron` stays v1, and every piece is a cooked mesh (`.fckd`) the
 - **Layout**: the pieces count in the statics' bounds (the volume brick of a level without terrain), and the
   automatic detail bricks cover them like any other `setpiece` placement.
 - **Staleness**: every chunk file's and piece's bytes are hashed into the input hash, so a re-cook or an opened or
-  closed mouth makes the stamp stale. The summary gains `mesh_layers: {terrains, chunks, bands, collars}` when a
+  closed mouth makes the stamp stale. Chunk albedo overrides and the resolved chunk source paths are hashed too. A missing or damaged
+  generated piece reports `mesh_layer_files_changed`; re-export repairs it. The summary gains `mesh_layers: {terrains, chunks, bands, collars}` when a
   terrain has layers.
 - `regia bake-gi --from-scene` reads the level's cooked `<map>.meshlayers` (the terrain the level names) the way the
   level loader does, chunks from this platform's cooked cache (`regia cook` first). Mouths are host-built (the loader
@@ -103,14 +105,15 @@ regia bake-gi --from-scene <LEVEL> [--from-static-meshes FILE] [--interiors FILE
 {"ok":true,"desc":"/p/bake/yard.bake.ron","stale":true,"statics":2,"skipped":2,
  "skipped_by":{"dynamic":1,"no_mesh":1},"skipped_entities":[...],"terrain":"assets/meshes/ground.gltf",
  "triangles":24,"bounds":{"min":[-0.5,0.5,-0.5],"max":[5.5,1.5,0.5]},"bounds_override":false,
- "sun_source":"time_of_day","sun":true,"sky":false,"sky_bodies":0,"bundle":null,"hash":"…","warnings":[]}
+ "sun_source":"time_of_day","sun":true,"sky":false,"sky_bodies":0,"bundle":null,"hash":"…","extra_suns":0,"extra_suns_dropped":0,"warnings":[]}
 ```
 
   `stale` is true when this run wrote a new description. `triangles` and `bounds` come from loading each mesh
   through the bake's loader.
 - `--check` writes nothing. It prints `{"ok", "check", "desc", "hash", "stale", "reason"}` and exits **0** when the
   description is current, **2** when it is stale, **1** on an error (the same codes as `regia prepare --check`).
-  `reason`: `desc_missing`, `stamp_missing`, `inputs_changed`, `desc_changed` (the file was edited by hand).
+  `reason`: `desc_missing`, `stamp_missing`, `inputs_changed`, `desc_changed` (the file was edited by hand),
+  `mesh_layer_files_changed` (a generated band/collar file is absent or damaged).
 - `--dry-run` exports in memory, then validates and lays out the description with the bake's own reader. It
   writes nothing and needs no GPU. The line adds `layers` and `plan` as in `regia bake-gi --dry-run`.
 - `--bake` bakes right after the export, the same code as `regia bake-gi <file>`, and writes `--out`, else
@@ -172,8 +175,10 @@ regia bake-gi --from-scene maps/bore_twelve.level.ron \
 - `level.export_bake` exports the running game's open level (its live entities) to `path`, default
   `bake/<volume stem>.bake.ron` under the project root. It needs the `assets` permission. The options of an
   existing stamp at that path (terrain spacing, bounds, a bundle the CLI named) are kept, so the agent and the
-  CLI agree on the hash. The agent loads no meshes, so `triangles` and `bounds` are `null`. Without a terrain,
-  the description then has no volume brick. Export from the CLI for one.
+  CLI agree on the hash. The agent does not load regular static mesh geometry, so its triangle total is
+  `null` when those meshes have no metadata, and they contribute no bounds. Mesh layers carry cooked
+  chunk bounds/counts and live mouth triangles: a layers-only level has known bounds and a volume
+  brick. Use the CLI to derive bounds for regular static meshes.
 - `level.get_baked_gi` computes the open level's input hash and compares it with the stamp at the default path.
   It reports `null` when the level names no volume. With no stamp it reports `stale: true` with
   `reason: "stamp_missing"`. When the export itself fails, `reason` is the error code. It reads every mesh file
@@ -184,13 +189,13 @@ Errors carry `data.reason`:
 | `data.reason` | When |
 |---|---|
 | `export_no_level` | No level is open (no `LevelSettings`). |
-| `export_path_invalid` | `path` is absolute, has `..` or `:`, names a Windows reserved device (`NUL`, `CON`, …), does not end in `.bake.ron` or leads out of the project, or the level names no volume and no `path` was given. Also a mesh, material, holes or glTF buffer path the level names outside the project, or a bundle file name that leaves the bundle (`data.entity` names it). |
+| `export_path_invalid` | `path` is absolute, has `..` or `:`, names a Windows reserved device (`NUL`, `CON`, …), does not end in `.bake.ron` or leads out of the project (including a generated piece destination), or the level names no volume and no `path` was given. Also a mesh, material, holes or glTF buffer path the level names outside the project, or a bundle file name that leaves the bundle (`data.entity` names it). |
 | `export_mesh_missing` | A static entity's mesh file cannot be read. `data.entity` is `name (guid)`. |
 | `export_terrain_ambiguous` | Two static meshes are tagged `terrain`, or the level has one and the bundle names a terrain. |
-| `export_no_input` | No static mesh, no terrain and no bundle. |
+| `export_no_input` | No static mesh, no mesh layers, no terrain and no bundle. |
 | `export_read_failed` | A bundle file or the level file cannot be read. |
 | `export_write_failed` | The description, the stamp or the level cannot be written. |
-| `export_mesh_layer_missing` | A mesh-layer chunk's cooked LOD 0 file cannot be read (cook the level again). `data.entity` is `<terrain> meshlayers/<layer>/<x>_<z>/lod0`. |
+| `export_mesh_layer_missing` | A mesh-layer chunk's cooked LOD 0 file cannot be read, or the CLI finds authored layers without a decodable cooked `<map>.meshlayers` (cook the level again). `data.entity` names the cooked file for a CLI preload failure, otherwise `<terrain> meshlayers/<layer>/<x>_<z>/lod0`. |
 | `export_mesh_layer_unresolved` | A terrain has layer chunks but no cooked directory is known (no asset server, and the layers name none). |
 | `export_mesh_layer_piece` | An open mouth's band or collar does not encode as a cooked mesh. `data.entity` is `<terrain> <hole>`. |
 
@@ -213,3 +218,12 @@ The CLI prints the same codes as `{"ok": false, "code", "entity", "message"}` an
 4. In CI or before a release: `regia bake-gi --from-scene maps/x.level.ron --check` fails with exit 2 when the
    map changed since its bake input was exported.
 5. In a running game: `level.get_baked_gi` → `bake_input_stale`; `level.export_bake` to refresh the description.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+level.export_bake
+```

@@ -1,12 +1,4 @@
 // SPDX-License-Identifier: MPL-2.0
-// Portions copied from Direct Order 27 (ir-sim/src/math.rs, commit f7e8f4740), ADR-8012.
-// Mark: adapt (lines 52-256, the source-scan test): `forbidden_method`, `call_with_prefix` and the
-// test's samples. Named issues fixed: the method list adds the f64-only and fused forms (`hypot`,
-// `tanh`, `cbrt`, `mul_add`, `powi` and the other hyperbolic, log and exp variants) and drops `pow`
-// (Rust has no float `pow`; integer `pow` is exact and the integer-mm geometry of ADR-8012 A-4 uses
-// it); a trailing `//` comment no longer hides the live call before it, and string literals and
-// block comments are blanked, so a test module is skipped by its braces instead of "to end of file".
-// The rest (rules beyond transcendentals, the closure list, pins as data, clippy.toml checks) is new.
 
 //! `det-scan`: the lockstep determinism scan (ADR-8012 A-4, ADR-8013).
 //!
@@ -17,7 +9,8 @@
 //! | Rule | Flags |
 //! |---|---|
 //! | `std_float_fn` | a std float method whose bits depend on the platform libm, on fusion or (for `min`, `max`, `clamp`) on the zero and NaN sign a target picks ([`FORBIDDEN_METHODS`]), as `x.m(`, `f32::m(`, `f64::m(`, `Float::m(` or `<T as Float>::m(`, and the path forms used as a value (`.map(f32::sin)`); `x.min(`/`x.max(`/`x.clamp(` only on a line with a float hint ([`ORDER_METHODS`]) |
-//! | `direct_libm` | `libm::` outside the closure's `math_module` (`regia_detsim::math`) |
+//! | `direct_libm` | `libm::` outside the closure's `math_module` (`regia_phys_core::math`) |
+//! | `math_bypass` | a `math::` path (`crate::math::`, `regia_phys_core::math::`) in a file of the math module's crate other than the closure's `math_provider` (the `DetMath` providers) and the math module itself, so Strict code takes its transcendentals from the world's provider (ADR-14219) |
 //! | `fast_math` | `fadd_fast`-style intrinsics and `algebraic_*` float methods (they allow reassociation) |
 //! | `f64_parse` | text parsed as `f64` (narrowed to `f32` later it is rounded twice) |
 //! | `hash_iteration` | a `HashMap`/`HashSet`-family type (its iteration order differs per process) |
@@ -42,6 +35,13 @@
 //! from importing its non-lockstep code with its own test.
 //!
 //! `cargo xtask det-scan` prints the findings; `--json` prints one JSON object for agents.
+//!
+//! After the lexical pass, the command runs the typed pass ([`scan_typed`], ADR-11128): rustc's typed
+//! HIR of every closure crate and module, linted with the same rules, so a clean scan is a check of
+//! the typed tree. It sees what the text cannot: the type of a receiver, a token a macro wrote, a
+//! file the compiler pulls in, a definition an import hid. `--lexical-only` skips it (a fast
+//! pre-pass by itself, not a determinism check). The external scan (`--external`) stays read-only
+//! and lexical.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -52,9 +52,12 @@ use serde::Deserialize;
 
 mod external;
 mod host_rules;
+mod typed;
 
 #[cfg(test)]
 mod rules_tests;
+
+pub use typed::{TypedStats, scan_typed};
 
 /// Arguments for the internal closure scan or a bounded external workspace scan.
 #[derive(clap::Args, Debug, Default)]
@@ -77,6 +80,9 @@ pub struct Args {
     /// Print the rule catalog as a Markdown table (or JSON with --json).
     #[arg(long, conflicts_with_all = ["external", "crates", "math_module", "with_closure"])]
     pub list_rules: bool,
+    /// Skip the typed pass: run the lexical pre-pass alone (fast, but not a determinism check).
+    #[arg(long)]
+    pub lexical_only: bool,
 }
 
 /// The lockstep-closure list, relative to the workspace root.
@@ -85,7 +91,8 @@ pub const CLOSURE: &str = "docs/ci/lockstep-closure.toml";
 /// Std float methods whose result depends on the platform's libm, on fused rounding, or on how a
 /// target lowers them. Longer names first so the reported method is the one that was called.
 /// `clamp`, `max` and `min` are here because the zero sign (and NaN sign) of their result differs
-/// between x86-64 optimization levels and aarch64 (ADR-8085); see [`ORDER_METHODS`].
+/// between x86-64 optimization levels and aarch64 (ADR-8085); see [`ORDER_METHODS`]. `pow` is not:
+/// a float is raised with `powf` or `powi`, and integer `pow` is exact.
 pub const FORBIDDEN_METHODS: &[&str] = &[
     "sin_cos", "mul_add", "exp_m1", "ln_1p", "asinh", "acosh", "atanh", "atan2", "hypot", "log10", "log2",
     "exp2", "powf", "powi", "clamp", "sinh", "cosh", "tanh", "asin", "acos", "atan", "sqrt", "cbrt", "sin",
@@ -98,6 +105,26 @@ pub const FORBIDDEN_METHODS: &[&str] = &[
 /// always flagged, and `.m()` with no argument (`Iterator::max`) never is. The lockstep `clippy.toml`
 /// denies `f32::m`/`f64::m` by type, so a float call the scan cannot see still fails clippy.
 pub const ORDER_METHODS: &[&str] = &["clamp", "max", "min"];
+
+/// The rule an opted-in crate is scanned with ([`OPT_IN_KEY`]): only [`TRANSCENDENTAL_METHODS`].
+pub const OPT_IN_RULE: &str = "platform_transcendental";
+
+/// Why [`OPT_IN_RULE`] exists, for `--list-rules` and the book table.
+pub const OPT_IN_RULE_WHY: &str = "In a crate that opts in with `[package.metadata.det-scan] transcendentals = true` (code outside the closure whose results still reach the tick, such as bot steering): a std transcendental, whose bits come from the platform libm. Use the deterministic math.";
+
+/// The `Cargo.toml` key that opts a crate outside the closure into [`OPT_IN_RULE`]:
+/// `[package.metadata.det-scan] transcendentals = true`.
+pub const OPT_IN_KEY: &str = "package.metadata.det-scan.transcendentals";
+
+/// The [`FORBIDDEN_METHODS`] whose result comes from the platform's libm (or, for `powi`, from a
+/// compiler expansion that differs by target and optimization level). `sqrt` is correctly rounded
+/// everywhere and `mul_add` is a fused IEEE operation; `min`/`max`/`clamp` are a zero-sign question
+/// only Strict code has to answer. An opted-in crate is scanned for these alone.
+pub const TRANSCENDENTAL_METHODS: &[&str] = &[
+    "sin_cos", "exp_m1", "ln_1p", "asinh", "acosh", "atanh", "atan2", "hypot", "log10", "log2", "exp2",
+    "powf", "powi", "sinh", "cosh", "tanh", "asin", "acos", "atan", "cbrt", "sin", "cos", "tan", "exp",
+    "log", "ln",
+];
 
 /// glam's scalar float types (allowed in lockstep code, unlike the SIMD ones) and those of their
 /// associated functions and methods that call std `sin_cos`, `sin`, `cos`, `tan`, `atan2`, `exp`,
@@ -256,6 +283,7 @@ macro_rules! rule_catalog {
 rule_catalog! {
     ("std_float_fn", "Platform float math, fusion, and min/max/clamp zero or NaN signs can change bits; includes function values. Use the deterministic math and float wrappers."),
     ("direct_libm", "Direct libm calls bypass the audited math boundary; only the selected math module is exempt."),
+    ("math_bypass", "Strict code takes its transcendentals from the world's DetMath provider; in the math module's crate only the provider file and the math module itself call the pinned math module."),
     ("fast_math", "Fast intrinsics and algebraic methods permit reassociation or contraction, changing rounding."),
     ("f64_parse", "Parsing f64 before narrowing to f32 can round twice; parse the simulation's precision directly."),
     ("hash_iteration", "Hash container order can differ per process; use ordered containers or justify lookup-only use."),
@@ -271,12 +299,17 @@ rule_catalog! {
     ("float_sort", "partial_cmp sort comparators can panic on NaNs or give inconsistent ordering; use total_cmp with a defined NaN policy or an integer key."),
 }
 
+/// Rules that need a key of the lockstep closure (`docs/ci/lockstep-closure.toml`): `math_bypass` is
+/// off unless the closure names a `math_provider`, so an `--external` scan never reports these.
+pub const CLOSURE_ONLY_RULES: &[&str] = &["math_bypass"];
+
 /// Render the book's rules-and-rationale table directly from the source rule catalog.
 pub fn rules_markdown() -> String {
     let mut text = String::from("| Rule | Why |\n|---|---|\n");
     for (rule, why) in RULE_DETAILS {
         text.push_str(&format!("| `{rule}` | {why} |\n"));
     }
+    text.push_str(&format!("| `{OPT_IN_RULE}` | {OPT_IN_RULE_WHY} |\n"));
     text.push_str(
         "| `allow_without_reason` | A waiver needs a nonempty reason so its safety can be reviewed. |\n",
     );
@@ -400,6 +433,11 @@ pub fn clippy_paths() -> Vec<String> {
 pub struct Closure {
     /// The one file allowed to call `libm` directly (repository-relative).
     pub math_module: String,
+    /// The one file of the math module's crate allowed to call the math module: the `DetMath`
+    /// providers (ADR-14144). Every other file of that crate's `src/` outside the math module is
+    /// scanned for `math_bypass` (ADR-14219); unset, the rule is off.
+    #[serde(default)]
+    pub math_provider: Option<String>,
     /// The crates in the lockstep closure.
     #[serde(default, rename = "crate")]
     pub crates: Vec<ClosureCrate>,
@@ -414,6 +452,85 @@ pub struct Closure {
     /// Known sites of an as-is copy, each matched against exactly one live line.
     #[serde(default)]
     pub pin: Vec<Pin>,
+    /// Crates that will be lockstep code but are not in the workspace yet (ADR-14147). While a row's
+    /// directory has no `Cargo.toml` it is only reported as pending; once it has one,
+    /// [`Closure::promote_planned`] makes it a crate row, so the crate never lands unscanned.
+    #[serde(default)]
+    pub planned: Vec<PlannedCrate>,
+    /// Paths [`Closure::promote_planned`] turned into crate rows. Each is a closure problem: a
+    /// landed crate is scanned, but `[[crate]]`-only readers (the parser-policy test, the det-legs
+    /// suite check) need the row moved to `[[crate]]`.
+    #[serde(skip)]
+    pub promoted: Vec<String>,
+}
+
+impl Closure {
+    /// Turn every `[[planned]]` row whose directory now holds a `Cargo.toml` into a `[[crate]]` row
+    /// (unless a crate row already lists that path). [`load_closure`] calls it, so the lexical and the
+    /// typed pass both treat a landed planned crate exactly like a listed one.
+    pub fn promote_planned(&mut self, root: &Path) {
+        for row in &self.planned {
+            let listed = self.crates.iter().any(|c| c.path == row.path);
+            let promoted = self.promoted.contains(&row.path);
+            if !listed && !promoted && root.join(&row.path).join("Cargo.toml").is_file() {
+                self.crates.push(ClosureCrate {
+                    path: row.path.clone(),
+                    why: row.why.clone(),
+                });
+                self.promoted.push(row.path.clone());
+            }
+        }
+    }
+
+    /// Paths of the `[[planned]]` rows that are not crate rows (their crate has not landed).
+    pub fn pending_planned(&self) -> Vec<String> {
+        self.planned
+            .iter()
+            .filter(|row| !self.crates.iter().any(|c| c.path == row.path))
+            .map(|row| row.path.clone())
+            .collect()
+    }
+}
+
+/// The closure problem for a `[[planned]]` row whose crate has landed without a `[[crate]]` row.
+pub(crate) fn landed_planned_problem(path: &str) -> String {
+    format!(
+        "planned crate `{path}` has landed (it has a Cargo.toml): move its `[[planned]]` row to a `[[crate]]` row"
+    )
+}
+
+/// A crate the closure reserves before it exists (ADR-14147): the physics v2 Strict core is
+/// lockstep code from its first commit, so its row is written ahead of the crate.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlannedCrate {
+    /// Repository-relative crate directory the crate will have, e.g. `crates/regia_phys_core`.
+    pub path: String,
+    /// Why the crate will run on a lockstep tick.
+    pub why: String,
+}
+
+impl Closure {
+    /// The source directory that holds the math module (`crates/regia_phys_core/src`).
+    fn math_src(&self) -> Option<&str> {
+        self.math_module.rsplit_once('/').map(|(dir, _)| dir)
+    }
+
+    /// `true` when `rel` (a repository-relative `.rs` file) is scanned for `math_bypass`: a file of the
+    /// math module's source directory other than the provider, the math module and its child modules.
+    pub fn math_bypass_scope(&self, rel: &str) -> bool {
+        math_bypass_scope(&self.math_module, self.math_provider.as_deref(), rel)
+    }
+}
+
+/// [`Closure::math_bypass_scope`] from the two closure keys, for the typed pass.
+fn math_bypass_scope(math_module: &str, provider: Option<&str>, rel: &str) -> bool {
+    let (Some(provider), Some((src, _))) = (provider, math_module.rsplit_once('/')) else {
+        return false;
+    };
+    let under = |dir: &str| rel.strip_prefix(dir).is_some_and(|tail| tail.starts_with('/'));
+    let children = math_module.strip_suffix(".rs").unwrap_or(math_module);
+    under(src) && rel != provider && rel != math_module && !under(children)
 }
 
 /// One crate of the closure.
@@ -484,12 +601,19 @@ pub struct Report {
     pub crates: Vec<String>,
     /// The scanned module paths (`[[module]]` rows).
     pub modules: Vec<String>,
+    /// `[[planned]]` crate directories that do not exist yet (ADR-14147); not a problem.
+    pub planned: Vec<String>,
+    /// Crates outside the closure that opt into [`OPT_IN_RULE`] ([`OPT_IN_KEY`], ADR-14269).
+    pub opt_in: Vec<String>,
     /// How many `.rs` files were scanned.
     pub files: usize,
     /// Lines that break a rule.
     pub findings: Vec<Finding>,
-    /// Problems with the closure itself: an unlisted dependency, a missing clippy entry, a stale pin.
+    /// Problems with the closure itself: an unlisted dependency, a missing clippy entry, a stale pin,
+    /// a crate the typed pass could not lint.
     pub problems: Vec<String>,
+    /// What the typed pass linted (ADR-11128); all zero when it did not run.
+    pub typed: TypedStats,
 }
 
 impl Report {
@@ -505,6 +629,8 @@ impl Report {
             "closure": CLOSURE,
             "crates": self.crates,
             "modules": self.modules,
+            "planned": self.planned,
+            "opt_in": self.opt_in,
             "files": self.files,
             "findings": self.findings.iter().map(|f| serde_json::json!({
                 "file": f.file,
@@ -514,19 +640,31 @@ impl Report {
                 "text": f.text,
             })).collect::<Vec<_>>(),
             "problems": self.problems,
+            "typed": self.typed.to_json(),
         })
     }
 }
 
-/// Run the existing Regia closure scan. Kept for callers that do not need external options.
+/// Run the existing Regia closure scan, lexical pass only. Kept for callers that do not need the
+/// typed pass or external options.
 pub fn run(root: &Path, json: bool) -> Result<ExitCode> {
     run_args(
         root,
         &Args {
             json,
+            lexical_only: true,
             ..Args::default()
         },
     )
+}
+
+/// Parse the lockstep closure list under `root`.
+pub fn load_closure(root: &Path) -> Result<Closure> {
+    let path = root.join(CLOSURE);
+    let text = std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
+    let mut closure: Closure = toml::from_str(&text).with_context(|| format!("parsing {CLOSURE}"))?;
+    closure.promote_planned(root);
+    Ok(closure)
 }
 
 /// Run a scan or print its rule catalog. External input errors produce a failed report, including
@@ -537,7 +675,7 @@ pub fn run_args(root: &Path, args: &Args) -> Result<ExitCode> {
             println!(
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({
-                    "rules": RULE_DETAILS.iter().map(|(rule, why)| serde_json::json!({"rule": rule, "why": why})).collect::<Vec<_>>()
+                    "rules": RULE_DETAILS.iter().chain([(OPT_IN_RULE, OPT_IN_RULE_WHY)].iter()).map(|(rule, why)| serde_json::json!({"rule": rule, "why": why})).collect::<Vec<_>>()
                 }))?
             );
         } else {
@@ -545,7 +683,8 @@ pub fn run_args(root: &Path, args: &Args) -> Result<ExitCode> {
         }
         return Ok(ExitCode::SUCCESS);
     }
-    let report = if args.external.is_some() {
+    let external = args.external.is_some();
+    let report = if external {
         match external::scan(args) {
             Ok(report) => report,
             Err(error) => Report {
@@ -554,11 +693,16 @@ pub fn run_args(root: &Path, args: &Args) -> Result<ExitCode> {
             },
         }
     } else {
-        scan(root)?
+        let closure = load_closure(root)?;
+        let mut report = scan_closure(root, &closure)?;
+        if !args.lexical_only {
+            scan_typed(root, &closure, &mut report)?;
+        }
+        report
     };
     if args.json {
         let mut json = report.to_json();
-        if args.external.is_some() && !args.with_closure {
+        if external && !args.with_closure {
             json["closure"] = serde_json::Value::Null;
         }
         println!("{}", serde_json::to_string_pretty(&json)?);
@@ -567,19 +711,23 @@ pub fn run_args(root: &Path, args: &Args) -> Result<ExitCode> {
             println!("{}:{}: {} `{}`: {}", f.file, f.line, f.rule, f.what, f.text);
         }
         for p in &report.problems {
-            let label = if args.external.is_some() {
-                "det-scan"
-            } else {
-                CLOSURE
-            };
+            let label = if external { "det-scan" } else { CLOSURE };
             println!("{label}: {p}");
         }
-        let problems = if args.external.is_some() {
+        let problems = if external {
             "problem(s)"
         } else {
             "closure problem(s)"
         };
-        println!(
+        for path in &report.opt_in {
+            println!("det-scan: crate `{path}` opts into `{OPT_IN_RULE}` ({OPT_IN_KEY})");
+        }
+        for path in &report.planned {
+            println!(
+                "{CLOSURE}: planned crate `{path}` has not landed yet (scanned once it has a Cargo.toml)"
+            );
+        }
+        print!(
             "det-scan: {} crate(s), {} module(s), {} file(s), {} finding(s), {} {problems}",
             report.crates.len(),
             report.modules.len(),
@@ -587,6 +735,16 @@ pub fn run_args(root: &Path, args: &Args) -> Result<ExitCode> {
             report.findings.len(),
             report.problems.len()
         );
+        if !external && !args.lexical_only {
+            print!(
+                "; typed pass: {} package(s), {} target(s), {} bod{} linted on the typed tree",
+                report.typed.packages.len(),
+                report.typed.targets,
+                report.typed.bodies,
+                if report.typed.bodies == 1 { "y" } else { "ies" },
+            );
+        }
+        println!();
     }
     Ok(if report.is_clean() {
         ExitCode::SUCCESS
@@ -595,11 +753,10 @@ pub fn run_args(root: &Path, args: &Args) -> Result<ExitCode> {
     })
 }
 
-/// Scan the closure listed in [`CLOSURE`] under `root`.
+/// Scan the closure listed in [`CLOSURE`] under `root`: the lexical pass, without the typed pass.
+/// `cargo xtask det-scan` adds the typed pass; call [`scan_typed`] for it.
 pub fn scan(root: &Path) -> Result<Report> {
-    let path = root.join(CLOSURE);
-    let text = std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
-    let closure: Closure = toml::from_str(&text).with_context(|| format!("parsing {CLOSURE}"))?;
+    let closure = load_closure(root)?;
     scan_closure(root, &closure)
 }
 
@@ -619,6 +776,29 @@ pub fn scan_closure(root: &Path, closure: &Closure) -> Result<Report> {
                 .push(format!("pin {i} (`{}`): `why` is empty", pin.path));
         }
     }
+    if let Some(provider) = &closure.math_provider {
+        let beside = closure
+            .math_src()
+            .and_then(|src| provider.strip_prefix(src))
+            .is_some_and(|tail| tail.starts_with('/'));
+        if !beside || !provider.ends_with(".rs") || !root.join(provider).is_file() {
+            report.problems.push(format!(
+                "math_provider `{provider}`: not a `.rs` file beside the math module `{}`",
+                closure.math_module
+            ));
+        }
+    }
+    for row in &closure.planned {
+        if row.why.trim().is_empty() {
+            report
+                .problems
+                .push(format!("planned crate `{}`: `why` is empty", row.path));
+        }
+    }
+    for path in &closure.promoted {
+        report.problems.push(landed_planned_problem(path));
+    }
+    report.planned = closure.pending_planned();
     let names = closure_names(root, closure, &mut report.problems);
     let internal = workspace_crates(root)?;
     let root_clippy = clippy_methods(&root.join("clippy.toml")).unwrap_or_default();
@@ -679,7 +859,183 @@ pub fn scan_closure(root: &Path, closure: &Closure) -> Result<Report> {
             ));
         }
     }
+    for krate in opted_in_crates(root, &mut report.problems) {
+        if closure.crates.iter().any(|c| c.path == krate) {
+            continue; // a closure crate already gets `std_float_fn`, a superset
+        }
+        let mut files = Vec::new();
+        collect_rs_files(&root.join(&krate).join("src"), &mut files);
+        files.sort();
+        for file in files {
+            let rel = rel_path(root, &file);
+            let text = std::fs::read_to_string(&file).with_context(|| format!("reading {rel}"))?;
+            report.files += 1;
+            report.findings.extend(scan_transcendentals(&rel, &text));
+        }
+        report.opt_in.push(krate);
+    }
     Ok(report)
+}
+
+/// The crate directories under `root/crates` whose `Cargo.toml` sets [`OPT_IN_KEY`] to `true`,
+/// sorted. A value that is not a boolean is a problem, so a typo cannot silently opt a crate out;
+/// `false` opts out on purpose.
+pub fn opted_in_crates(root: &Path, problems: &mut Vec<String>) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(root.join("crates")) else {
+        return Vec::new();
+    };
+    let mut dirs: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|e| e.path())).collect();
+    dirs.sort();
+    let mut out = Vec::new();
+    for dir in dirs {
+        let Ok(text) = std::fs::read_to_string(dir.join("Cargo.toml")) else {
+            continue;
+        };
+        let rel = rel_path(root, &dir);
+        let Ok(value) = toml::from_str::<toml::Value>(&text) else {
+            continue; // not this scan's concern; cargo reports it
+        };
+        let Some(key) = value
+            .get("package")
+            .and_then(|p| p.get("metadata"))
+            .and_then(|m| m.get("det-scan"))
+        else {
+            continue;
+        };
+        match key.get("transcendentals") {
+            Some(toml::Value::Boolean(true)) => out.push(rel),
+            Some(toml::Value::Boolean(false)) => {}
+            other => problems.push(format!(
+                "crate `{rel}`: `[package.metadata.det-scan]` must set `transcendentals = true` or `false`, found {other:?}"
+            )),
+        }
+    }
+    out
+}
+
+/// The [`OPT_IN_RULE`] findings of one source file of an opted-in crate: a
+/// [`TRANSCENDENTAL_METHODS`] call or value in `x.m(`, `f32::m`, `f64::m`, `Float::m` or `>::m`
+/// form, outside comments, strings and `#[cfg(test)]` items. The call is matched as a sequence of
+/// tokens, so any whitespace, newline or comment between the receiver, the `.`, the path segments,
+/// the name and the `(` leaves it a finding; a finding is reported on the line of the name, at most
+/// one per line (the method [`TRANSCENDENTAL_METHODS`] lists first). Waived like every rule, by
+/// `// det-scan: allow(platform_transcendental): <reason>` on that line or the line above it.
+///
+/// Lexical limits: a call through an alias, a re-export or a macro that writes it is not resolved,
+/// and a path whose last segment before the name is another type (`MyFloat::sin`) is not taken for
+/// a float path.
+pub fn scan_transcendentals(file: &str, text: &str) -> Vec<Finding> {
+    let original: Vec<&str> = text.lines().collect();
+    let (blanked, comments) = blank_source(text);
+    let live_source = without_test_items(&blanked);
+    let mut sites = transcendental_call_sites(&live_source);
+    sites.sort_unstable();
+    sites.dedup_by_key(|site| site.0);
+    let mut out = Vec::new();
+    for (line_no, index) in sites {
+        let method = TRANSCENDENTAL_METHODS[index];
+        let raw = original.get(line_no - 1).copied().unwrap_or("").trim().to_owned();
+        let comment = comments.get(&line_no).map_or("", String::as_str);
+        let above = comments.get(&(line_no - 1)).map(String::as_str);
+        let rule = match allow_for(comment, above, OPT_IN_RULE) {
+            Allow::Waived => continue,
+            Allow::NoReason => "allow_without_reason",
+            Allow::None => OPT_IN_RULE,
+        };
+        if rule == "allow_without_reason" {
+            out.push(Finding {
+                file: file.to_owned(),
+                line: line_no,
+                rule,
+                what: OPT_IN_RULE.to_owned(),
+                text: raw.clone(),
+            });
+        }
+        out.push(Finding {
+            file: file.to_owned(),
+            line: line_no,
+            rule: OPT_IN_RULE,
+            what: method.to_owned(),
+            text: raw,
+        });
+    }
+    out
+}
+
+/// One token of blanked source with its one-based line.
+struct Tok<'a> {
+    text: &'a str,
+    line: usize,
+}
+
+/// The tokens of `text` after [`blank_source`]: a run of alphanumeric or `_` characters is one
+/// word (an identifier, a keyword, or a number without its `.` or exponent sign, so a tuple field
+/// access `x.0.sin()` reads as `x`, `.`, `0`, `.`, `sin`), `::` is one token and every other
+/// character is its own token. Separators follow Rust's
+/// [`Pattern_White_Space`](https://doc.rust-lang.org/reference/whitespace.html), including U+200E
+/// and U+200F, which `char::is_whitespace` does not recognize.
+fn tokens(text: &str) -> Vec<Tok<'_>> {
+    let mut out = Vec::new();
+    let mut chars = text.char_indices().peekable();
+    let mut line = 1;
+    while let Some((start, ch)) = chars.next() {
+        if ch == '\n' {
+            line += 1;
+        }
+        if matches!(
+            ch,
+            '\u{9}'..='\u{d}' | ' ' | '\u{85}' | '\u{200e}' | '\u{200f}' | '\u{2028}' | '\u{2029}'
+        ) {
+            continue;
+        }
+        let mut end = start + ch.len_utf8();
+        if ch.is_alphanumeric() || ch == '_' {
+            while let Some(&(at, next)) = chars.peek() {
+                if !(next.is_alphanumeric() || next == '_') {
+                    break;
+                }
+                end = at + next.len_utf8();
+                chars.next();
+            }
+        } else if ch == ':' && chars.peek().is_some_and(|&(_, next)| next == ':') {
+            chars.next();
+            end += 1;
+        }
+        out.push(Tok {
+            text: &text[start..end],
+            line,
+        });
+    }
+    out
+}
+
+/// The `(line, method index)` of every use of a [`TRANSCENDENTAL_METHODS`] name in `live`
+/// (comments, strings and test items already blanked): `line` is the line of the name and the
+/// index is into [`TRANSCENDENTAL_METHODS`]. A use is a method call `.m(` or a float path as a
+/// call or a value, where the `::` before the name follows `f32`, `f64`, `Float` or the `>` of a
+/// qualified path (`<f32 as Float>::m`).
+fn transcendental_call_sites(live: &str) -> Vec<(usize, usize)> {
+    fn around<'a>(toks: &[Tok<'a>], at: isize) -> &'a str {
+        usize::try_from(at)
+            .ok()
+            .and_then(|i| toks.get(i))
+            .map_or("", |t| t.text)
+    }
+    let toks = tokens(live);
+    let mut out = Vec::new();
+    for (i, tok) in toks.iter().enumerate() {
+        let Some(index) = TRANSCENDENTAL_METHODS.iter().position(|m| *m == tok.text) else {
+            continue;
+        };
+        let at = i as isize;
+        let method_call = around(&toks, at - 1) == "." && around(&toks, at + 1) == "(";
+        let float_path =
+            around(&toks, at - 1) == "::" && matches!(around(&toks, at - 2), "f32" | "f64" | "Float" | ">");
+        if method_call || float_path {
+            out.push((tok.line, index));
+        }
+    }
+    out
 }
 
 /// Scan `files` (sorted here) into `report`, counting pinned sites.
@@ -695,7 +1051,8 @@ fn scan_files(
         let rel = rel_path(root, &file);
         let text = std::fs::read_to_string(&file).with_context(|| format!("reading {rel}"))?;
         report.files += 1;
-        for finding in scan_source(&rel, &text, rel == closure.math_module) {
+        let math_module = rel == closure.math_module;
+        for finding in scan_source_in(&rel, &text, math_module, closure.math_bypass_scope(&rel)) {
             let pinned = closure
                 .pin
                 .iter()
@@ -935,6 +1292,12 @@ fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
 
 /// The findings of one source file. `math_module` exempts it from `direct_libm`.
 pub fn scan_source(file: &str, text: &str, math_module: bool) -> Vec<Finding> {
+    scan_source_in(file, text, math_module, false)
+}
+
+/// [`scan_source`] for a file that may also be in the `math_bypass` scope
+/// ([`Closure::math_bypass_scope`]).
+pub fn scan_source_in(file: &str, text: &str, math_module: bool, math_bypass: bool) -> Vec<Finding> {
     let original: Vec<&str> = text.lines().collect();
     let mut out = Vec::new();
     let (blanked, comments) = blank_source(text);
@@ -945,7 +1308,7 @@ pub fn scan_source(file: &str, text: &str, math_module: bool) -> Vec<Finding> {
         let raw = original.get(line_no - 1).copied().unwrap_or("");
         let comment = comments.get(&line_no).map_or("", String::as_str);
         let above = comments.get(&(line_no - 1)).map(String::as_str);
-        for (rule, what) in line_findings(live, math_module)
+        for (rule, what) in line_findings(live, math_module, math_bypass)
             .into_iter()
             .chain(host_findings.remove(&line_no).unwrap_or_default())
         {
@@ -972,8 +1335,9 @@ pub fn scan_source(file: &str, text: &str, math_module: bool) -> Vec<Finding> {
     out
 }
 
-/// The rule findings of one live (blanked) line: at most one per rule.
-fn line_findings(line: &str, math_module: bool) -> Vec<(&'static str, String)> {
+/// The rule findings of one live (blanked) line: at most one per rule. `math_bypass` turns on the rule
+/// of that name (a file in [`Closure::math_bypass_scope`]).
+fn line_findings(line: &str, math_module: bool, math_bypass: bool) -> Vec<(&'static str, String)> {
     let mut out = Vec::new();
     if let Some(method) = forbidden_method(line) {
         out.push(("std_float_fn", method.to_owned()));
@@ -985,6 +1349,9 @@ fn line_findings(line: &str, math_module: bool) -> Vec<(&'static str, String)> {
     let token = |pred: &dyn Fn(&str) -> bool| tokens.iter().copied().find(|t| pred(t));
     if !math_module && path_segment(line, "libm::") {
         out.push(("direct_libm", "libm::".to_owned()));
+    }
+    if math_bypass && path_segment(line, "math::") {
+        out.push(("math_bypass", "math::".to_owned()));
     }
     if let Some(t) = token(&|t| FAST_MATH.contains(&t) || t.starts_with("algebraic_")) {
         out.push(("fast_math", t.to_owned()));
@@ -1072,7 +1439,7 @@ fn allow_for(line: &str, above: Option<&str>, rule: &str) -> Allow {
     Allow::None
 }
 
-/// DO27's matcher: a forbidden method called as `x.m(`, `f32::m(`, `f64::m(` (and `Float::m(`,
+/// The closure's line matcher: a forbidden method called as `x.m(`, `f32::m(`, `f64::m(` (and `Float::m(`,
 /// `<f32 as Float>::m(`). The path forms also match a function used as a value (`.map(f32::sin)`,
 /// `fold(0.0, f32::max)`; review row F3). An [`ORDER_METHODS`] name in method or `>::` form needs a
 /// float hint on the line, and its argument-less `.m()` form (`Iterator::max`) never matches.
@@ -1560,6 +1927,147 @@ mod tests {
         assert_eq!(json["findings"][0]["rule"], "std_float_fn");
     }
 
+    /// ADR-14219: with a `math_provider`, a Strict file of the math module's crate that calls the math
+    /// module directly (`math::acos` instead of the world's `DetMath` provider) is a `math_bypass`
+    /// finding; the provider file, the math module, its child modules and `cfg(test)` items are not.
+    #[test]
+    fn det_scan_flags_a_strict_file_that_bypasses_the_provider() {
+        let dir = regia_test_utils::TempDir::new("det-scan-bypass");
+        let root: &Path = &dir;
+        std::fs::write(root.join("Cargo.toml"), "[workspace]\nmembers = [\"crates/*\"]\n").expect("write");
+        std::fs::write(root.join("clippy.toml"), "disallowed-methods = []\n").expect("write");
+        let krate = root.join("crates/core");
+        std::fs::create_dir_all(krate.join("src/math")).expect("mkdir");
+        std::fs::write(krate.join("Cargo.toml"), "[package]\nname = \"core\"\n").expect("write");
+        let clippy: Vec<String> = clippy_paths().iter().map(|p| format!("\"{p}\",")).collect();
+        std::fs::write(
+            krate.join("clippy.toml"),
+            format!(
+                "disallowed-methods = [{}]\ndisallowed-types = {:?}\n",
+                clippy.join(" "),
+                HOST_TYPES
+            ),
+        )
+        .expect("write");
+        let files = [
+            ("src/lib.rs", "pub mod det_math;\npub mod math;\npub mod step;\n"),
+            (
+                "src/math.rs",
+                "mod cr;\npub fn acos(x: f32) -> f32 { libm::acosf(x) }\npub fn sin(x: f32) -> f32 { cr::sin(x) }\n",
+            ),
+            (
+                "src/math/cr.rs",
+                "pub fn sin(x: f32) -> f32 { crate::math::acos(x) }\n",
+            ),
+            (
+                "src/det_math.rs",
+                "use crate::math;\npub fn acos(x: f32) -> f32 { math::acos(x) }\n",
+            ),
+            (
+                "src/step.rs",
+                "use crate::math;\n\
+                 pub fn swing(x: f32) -> f32 {\n    math::acos(x)\n}\n\
+                 pub fn lean(x: f32) -> f32 {\n    crate::math::sin(x)\n}\n\
+                 pub fn held(x: f32) -> f32 {\n    crate::det_math::acos(x)\n}\n\
+                 #[cfg(test)]\nmod tests {\n    fn reference() -> f32 { super::math::acos(0.5) }\n}\n",
+            ),
+        ];
+        for (path, text) in files {
+            std::fs::write(krate.join(path), text).expect("write");
+        }
+        let closure = |provider: &str| -> Closure {
+            toml::from_str(&format!(
+                "math_module = \"crates/core/src/math.rs\"\n{provider}\
+                 [[crate]]\npath = \"crates/core\"\nwhy = \"planted\"\n"
+            ))
+            .expect("closure parses")
+        };
+
+        let with = scan_closure(
+            root,
+            &closure("math_provider = \"crates/core/src/det_math.rs\"\n"),
+        )
+        .expect("scan");
+        assert!(with.problems.is_empty(), "{:?}", with.problems);
+        let found: Vec<(&str, usize, &str)> = with
+            .findings
+            .iter()
+            .map(|f| (f.file.as_str(), f.line, f.rule))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                ("crates/core/src/step.rs", 3, "math_bypass"),
+                ("crates/core/src/step.rs", 6, "math_bypass"),
+            ],
+            "only the Strict file's direct calls: {found:?}"
+        );
+
+        // Without the key the rule is off, as it was before it existed.
+        let without = scan_closure(root, &closure("")).expect("scan");
+        assert!(
+            without.is_clean(),
+            "{:?} {:?}",
+            without.findings,
+            without.problems
+        );
+
+        // A provider outside the math module's source directory is a closure problem.
+        let stray = scan_closure(
+            root,
+            &closure("math_provider = \"crates/other/src/det_math.rs\"\n"),
+        )
+        .expect("scan");
+        assert!(
+            stray.problems.iter().any(|p| p.contains("math_provider")),
+            "{:?}",
+            stray.problems
+        );
+    }
+
+    /// The `math_bypass` scope: the math module's source directory, less the provider, the math module
+    /// and its child modules; nothing when no provider is named.
+    #[test]
+    fn math_bypass_scope_is_the_math_crate_less_provider_and_math_module() {
+        let closure: Closure = toml::from_str(
+            "math_module = \"crates/k/src/math.rs\"\nmath_provider = \"crates/k/src/det_math.rs\"\n",
+        )
+        .expect("closure parses");
+        for (rel, scanned) in [
+            ("crates/k/src/portable.rs", true),
+            ("crates/k/src/hash/mix.rs", true),
+            ("crates/k/src/mathx.rs", true),
+            ("crates/k/src/det_math.rs", false),
+            ("crates/k/src/math.rs", false),
+            ("crates/k/src/math/cr_atan2f.rs", false),
+            ("crates/k/srcx/a.rs", false),
+            ("crates/other/src/step.rs", false),
+        ] {
+            assert_eq!(closure.math_bypass_scope(rel), scanned, "{rel}");
+        }
+        let off: Closure = toml::from_str("math_module = \"crates/k/src/math.rs\"\n").expect("parses");
+        assert!(!off.math_bypass_scope("crates/k/src/portable.rs"));
+        let line = "let a = math::acos(x) + cr_math::f(y) + libm_math::g(z);";
+        let flagged: Vec<&str> = scan_source_in("f.rs", line, false, true)
+            .iter()
+            .map(|f| f.rule)
+            .collect();
+        assert_eq!(flagged, ["math_bypass"]);
+        assert!(scan_source_in("f.rs", "let a = cr_math::f(y);", false, true).is_empty());
+        assert!(
+            scan_source("f.rs", line, false).is_empty(),
+            "off outside the scope"
+        );
+    }
+
+    /// Every closure-only rule is a catalog rule, so its waivers parse and the book lists it.
+    #[test]
+    fn closure_only_rules_are_catalog_rules() {
+        for rule in CLOSURE_ONLY_RULES {
+            assert!(RULES.contains(rule), "{rule}");
+        }
+    }
+
     /// ADR-8049: a `[[module]]` row scans one module of a non-lockstep crate with the line rules,
     /// without the crate-level dependency and clippy checks, and a stale module path is a problem.
     #[test]
@@ -1765,10 +2273,9 @@ mod tests {
         );
     }
 
-    /// DO27's source-scan test, ported (adapt): every forbidden method in every call form is caught;
-    /// module functions, `libm` calls, declarations and test modules are not. Two of DO27's
-    /// assertions changed with the named issues in the header: `powi` is now forbidden (ADR-8012 A-4),
-    /// and a trailing comment no longer hides the live call before it.
+    /// Every forbidden method in every call form is caught; module functions, `libm` calls,
+    /// declarations and test modules are not. `powi` is forbidden (ADR-8012 A-4), and a trailing
+    /// comment does not hide the live call before it.
     #[test]
     fn non_test_sources_use_math_module_for_transcendentals() {
         for method in FORBIDDEN_METHODS {
@@ -1802,11 +2309,11 @@ mod tests {
         assert_eq!(
             forbidden_method("(dx).powi(2)"),
             Some("powi"),
-            "adapted: powi is banned (A-4)"
+            "powi is banned (A-4)"
         );
         assert_eq!(forbidden_method("x.tanh()"), Some("tanh"), "not read as `tan`");
 
-        // Adapted: DO27 skipped a line with any `//`; now only the comment is blanked.
+        // Only the comment is blanked: a trailing `//` does not hide the live call before it.
         let lines = live_lines("x.cos(); // stay on std\nlet y = x.tan();\n");
         assert_eq!(lines.len(), 2);
         assert!(forbidden_method(&lines[0].1).is_some());
@@ -1835,10 +2342,11 @@ mod tests {
             "a marker inside a removed item removes nothing more: {nested:?}"
         );
 
-        // The repository's own lockstep kit passes, with no pinned direct calls.
-        let src = workspace_root().join("crates/regia_detsim/src");
+        // The repository's own lockstep kit and the physics core under it pass, with no pinned direct calls.
         let mut files = Vec::new();
-        collect_rs_files(&src, &mut files);
+        for root in ["crates/regia_detsim/src", "crates/regia_phys_core/src"] {
+            collect_rs_files(&workspace_root().join(root), &mut files);
+        }
         files.sort();
         assert!(files.len() >= 3);
         let mut violations = Vec::new();
@@ -1850,7 +2358,7 @@ mod tests {
         }
         assert!(
             violations.is_empty(),
-            "direct std transcendental outside regia_detsim::math:\n{violations:#?}"
+            "direct std transcendental outside regia_phys_core::math:\n{violations:#?}"
         );
     }
 
@@ -2178,6 +2686,447 @@ let ok7 = f32::MAX; let ok8 = Mat3::from_cols(a, b, c); let ok9 = ticks.iter().m
             report.problems
         );
         assert_eq!(report.to_json()["modules"][0], "crates/game/src/rules");
+    }
+
+    /// Planted platform transcendentals (`sin`, `cos`, `atan2`, `exp`, `powf` on `f32` and `f64`)
+    /// are findings in a Strict (closure) crate and, under `platform_transcendental` alone, in a crate
+    /// outside the closure that opts in. A crate that does not opt in is not scanned, a waiver with a
+    /// reason clears the line, and an opt-in key that is not a boolean is a problem.
+    #[test]
+    fn planted_transcendentals_are_flagged_in_strict_and_opted_in_crates() {
+        const PLANTED: &str = "pub fn steer(a: f32, b: f64) -> (f32, f64) {\n\
+             let x = a.sin() + a.cos() + a.atan2(1.0) + a.exp() + a.powf(2.0);\n\
+             let y = b.sin() + b.cos() + b.atan2(1.0) + b.exp() + b.powf(2.0);\n\
+             let z = f32::sin(a) + f64::cos(b) as f32;\n\
+             let _m: std::collections::HashMap<u32, f32> = Default::default();\n\
+             (x.min(z) + z.sqrt(), y)\n\
+             }\n";
+        let dir = regia_test_utils::TempDir::new("det-scan-transcendental");
+        let root: &Path = &dir;
+        std::fs::write(root.join("Cargo.toml"), "[workspace]\nmembers = [\"crates/*\"]\n").expect("write");
+        let clippy: Vec<String> = clippy_paths().iter().map(|p| format!("\"{p}\",")).collect();
+        for (name, manifest) in [
+            ("strict", "[package]\nname = \"strict\"\n"),
+            (
+                "bots",
+                "[package]\nname = \"bots\"\n[package.metadata.det-scan]\ntranscendentals = true\n",
+            ),
+            ("tools", "[package]\nname = \"tools\"\n"),
+        ] {
+            let krate = root.join("crates").join(name);
+            std::fs::create_dir_all(krate.join("src")).expect("mkdir");
+            std::fs::write(krate.join("Cargo.toml"), manifest).expect("write");
+            std::fs::write(krate.join("src/lib.rs"), PLANTED).expect("write");
+            std::fs::write(
+                krate.join("clippy.toml"),
+                format!(
+                    "disallowed-methods = [{}]\ndisallowed-types = {:?}\n",
+                    clippy.join(" "),
+                    HOST_TYPES
+                ),
+            )
+            .expect("write");
+        }
+        let closure: Closure = toml::from_str(
+            "math_module = \"crates/strict/src/math.rs\"\n[[crate]]\npath = \"crates/strict\"\nwhy = \"Strict\"\n",
+        )
+        .expect("closure parses");
+
+        let report = scan_closure(root, &closure).expect("scan");
+        assert!(report.problems.is_empty(), "{:?}", report.problems);
+        assert_eq!(report.opt_in, ["crates/bots"]);
+        let by = |file: &str| -> Vec<(usize, &str, String)> {
+            report
+                .findings
+                .iter()
+                .filter(|f| f.file == file)
+                .map(|f| (f.line, f.rule, f.what.clone()))
+                .collect()
+        };
+        let strict = by("crates/strict/src/lib.rs");
+        for line in [2, 3, 4, 6] {
+            assert!(
+                strict.iter().any(|(l, r, _)| *l == line && *r == "std_float_fn"),
+                "Strict line {line}: {strict:?}"
+            );
+        }
+        assert!(strict.iter().any(|(l, r, _)| *l == 5 && *r == "hash_iteration"));
+        assert!(
+            !strict.iter().any(|(_, r, _)| *r == OPT_IN_RULE),
+            "a closure crate is not scanned twice: {strict:?}"
+        );
+        let bots = by("crates/bots/src/lib.rs");
+        assert_eq!(
+            bots,
+            [
+                (2, OPT_IN_RULE, "atan2".to_owned()),
+                (3, OPT_IN_RULE, "atan2".to_owned()),
+                (4, OPT_IN_RULE, "sin".to_owned()),
+            ],
+            "only transcendentals, one per line; min, sqrt and HashMap are not this rule's"
+        );
+        assert!(by("crates/tools/src/lib.rs").is_empty(), "no opt-in, no scan");
+        for planted in [
+            "a.sin()",
+            "a.cos()",
+            "a.exp()",
+            "a.powf(2.0)",
+            "b.sin()",
+            "b.cos()",
+            "b.exp()",
+            "b.powf(2.0)",
+        ] {
+            let one = format!("pub fn f(a: f32, b: f64) -> f64 {{\n    {planted} as f64 + b\n}}\n");
+            let found = scan_transcendentals("x.rs", &one);
+            assert_eq!(found.len(), 1, "{planted}: {found:?}");
+            assert_eq!(found[0].rule, OPT_IN_RULE);
+            assert_eq!(found[0].line, 2);
+        }
+
+        // A reasoned waiver clears the line; a bare one is a finding of its own.
+        let waived = "pub fn f(a: f32) -> f32 {\n    \
+             // det-scan: allow(platform_transcendental): display-only heading, never read by the tick\n    \
+             a.sin()\n}\n";
+        assert!(scan_transcendentals("x.rs", waived).is_empty());
+        let bare = waived.replace(": display-only heading, never read by the tick", "");
+        let rules: Vec<&str> = scan_transcendentals("x.rs", &bare)
+            .iter()
+            .map(|f| f.rule)
+            .collect();
+        assert_eq!(rules, ["allow_without_reason", OPT_IN_RULE]);
+
+        // Tests are not scanned; a non-boolean key is a problem.
+        let test_only = "#[cfg(test)]\nmod tests {\n    fn t(a: f32) -> f32 {\n        a.sin()\n    }\n}\n";
+        assert!(scan_transcendentals("x.rs", test_only).is_empty());
+        std::fs::write(
+            root.join("crates/tools/Cargo.toml"),
+            "[package]\nname = \"tools\"\n[package.metadata.det-scan]\ntranscendentals = \"yes\"\n",
+        )
+        .expect("write");
+        let report = scan_closure(root, &closure).expect("scan");
+        assert_eq!(report.problems.len(), 1, "{:?}", report.problems);
+        assert!(
+            report.problems[0].contains("crates/tools"),
+            "{:?}",
+            report.problems
+        );
+        assert_eq!(report.to_json()["opt_in"][0], "crates/bots");
+    }
+
+    /// A platform call stays a finding of the opt-in rule whatever the compiler accepts between
+    /// its tokens: spaces, tabs, `\r\n`, vertical tab, form feed, NEL, direction marks, line and
+    /// paragraph separators, newlines and comments, between the receiver and `.`, around `::`, and
+    /// between the name and `(`. Findings use the name's line. Both widths and every method are
+    /// covered as method calls, plain and `std::`-qualified paths, values, and `<_ as Float>` paths.
+    #[test]
+    fn opt_in_scan_matches_calls_split_by_whitespace_newlines_and_comments() {
+        // (what stands between the tokens before the name, what stands between the name and `(`).
+        const SPLITS: &[(&str, &str)] = &[
+            (" ", " "),
+            ("\n    ", "\n    "),
+            ("/* why */", "/* arg */"),
+            ("/* a\n   b */", "\t"),
+            ("\r\n", "\u{b}"),
+            ("\u{c}", "\u{85}"),
+            ("\n// named\n", "\u{2028}"),
+            ("\u{200e}", "\u{200f}"),
+            ("\u{200f}", "\u{200e}"),
+            ("\u{2029}", "\u{2029}"),
+        ];
+        for (ty, receiver) in [("f32", "a"), ("f64", "b")] {
+            for method in TRANSCENDENTAL_METHODS {
+                for &(between, after) in SPLITS {
+                    for head in [
+                        format!("let r = {receiver}{between}.{between}"),
+                        format!("let r = {ty}{between}::{between}"),
+                        format!("let r = std{between}::{between}{ty}{between}::{between}"),
+                        format!("let r = <{ty} as Float>{between}::{between}"),
+                    ] {
+                        let line = 2 + head.matches('\n').count();
+                        let src = format!("fn f() {{\n    {head}{method}{after}(x);\n}}\n");
+                        let found = scan_transcendentals("x.rs", &src);
+                        assert_eq!(found.len(), 1, "{src}: {found:?}");
+                        assert_eq!((found[0].line, found[0].what.as_str()), (line, *method), "{src}");
+                        assert_eq!(found[0].rule, OPT_IN_RULE);
+                    }
+                    // A value: the path ends at the name.
+                    let src = format!(
+                        "fn f() {{\n    let r = xs.iter().map({ty}{between}::{between}{method});\n}}\n"
+                    );
+                    let found = scan_transcendentals("x.rs", &src);
+                    assert_eq!(found.len(), 1, "{src}: {found:?}");
+                    assert_eq!(found[0].what, *method, "{src}");
+                }
+            }
+        }
+
+        // A planted file of an opted-in crate: the calls split over lines, the near misses that
+        // stay clean, and one finding per line.
+        let dir = regia_test_utils::TempDir::new("det-scan-split");
+        let root: &Path = &dir;
+        std::fs::write(root.join("Cargo.toml"), "[workspace]\nmembers = [\"crates/*\"]\n").expect("write");
+        std::fs::write(root.join("clippy.toml"), "disallowed-methods = []\n").expect("write");
+        let krate = root.join("crates/bots");
+        std::fs::create_dir_all(krate.join("src")).expect("mkdir");
+        std::fs::write(
+            krate.join("Cargo.toml"),
+            "[package]\nname = \"bots\"\n[package.metadata.det-scan]\ntranscendentals = true\n",
+        )
+        .expect("write");
+        let src = "\
+pub fn heading(x: f32, y: f64) -> (f32, f64) {
+    let a = x.sin /* angle */ ();
+    let b = y
+        .
+        cos
+        ();
+    let c = f32 ::
+        // the std path
+        atan2(1.0, x);
+    let d = std :: f64 :: exp(y);
+    let e = <f32 as Float> ::
+            tan(x);
+    let f = xs.iter().copied().map(f64::
+            ln);
+    let g = y.powf(2.0) + y.atan2(1.0, 2.0) + y.log2(3.0);
+    (a + c + e + g, b + d + f)
+}
+pub fn clean(x: f32, m: &Math) -> f32 {
+    let _ = x.sqrt();
+    let _ = x.max(0.0);
+    let _ = m . sin
+        (x);
+    let _ = m.powf (2.0) ;
+    let _ = math ::
+        sin(x);
+    let _ = regia_detsim::math::cos(x) as f32;
+    let _ = f32 :: consts :: PI;
+    let _ = x . since ();
+    let _ = MyFloat :: sin(x);
+    let _ = sin (x);
+    let _ = x.sin;
+    let text = \"x.sin() f32::cos(a)\";
+    /* f64::exp(b) */
+    let _ = x.ln_1p();
+    let _ = x.since;
+    x + text.len() as f32
+}
+#[cfg(test)]
+mod tests {
+    fn t(x: f32) -> f32 {
+        x.sin()
+    }
+}
+";
+        std::fs::write(krate.join("src/lib.rs"), src).expect("write");
+        let closure: Closure =
+            toml::from_str("math_module = \"crates/none/src/math.rs\"\n").expect("closure parses");
+        let report = scan_closure(root, &closure).expect("scan");
+        assert!(report.problems.is_empty(), "{:?}", report.problems);
+        assert_eq!(report.opt_in, ["crates/bots"]);
+        let line_of = |needle: &str| {
+            let line = src
+                .lines()
+                .position(|l| l.contains(needle))
+                .unwrap_or_else(|| panic!("`{needle}` is in the planted file"));
+            line + 1
+        };
+        let expected: Vec<(usize, &str)> = [
+            ("let a = x.sin", "sin"),
+            ("        cos", "cos"),
+            ("        atan2(1.0", "atan2"),
+            ("std :: f64 :: exp", "exp"),
+            ("            tan(x)", "tan"),
+            ("            ln);", "ln"),
+            ("let g = y.powf", "atan2"),
+            ("m . sin", "sin"),
+            ("m.powf (2.0)", "powf"),
+            ("x.ln_1p()", "ln_1p"),
+        ]
+        .into_iter()
+        .map(|(needle, method)| (line_of(needle), method))
+        .collect();
+        let found: Vec<(usize, &str)> = report
+            .findings
+            .iter()
+            .map(|f| (f.line, f.what.as_str()))
+            .collect();
+        assert_eq!(found, expected, "findings of the planted opted-in crate");
+        assert!(
+            report
+                .findings
+                .iter()
+                .all(|f| f.file == "crates/bots/src/lib.rs" && f.rule == OPT_IN_RULE),
+            "{:?}",
+            report.findings
+        );
+
+        // One finding per line names the method TRANSCENDENTAL_METHODS lists first; a longer name
+        // is not read as the shorter one it starts with.
+        for (line, method) in [
+            ("let g = a.cos() + b.sin();", "sin"),
+            ("let h = a.exp2(1.0) + b.exp(1.0);", "exp2"),
+            ("let i = a.tanh(1.0);", "tanh"),
+            ("let j = a.sin_cos();", "sin_cos"),
+            ("let k = a.asin(b);", "asin"),
+            ("let l = a.exp_m1(b);", "exp_m1"),
+            ("let _ = p.0.sin();", "sin"),
+            ("let _ = 1.0_f64.cos();", "cos"),
+        ] {
+            let found = scan_transcendentals("x.rs", line);
+            assert_eq!(
+                (found.len(), found[0].what.as_str()),
+                (1, method),
+                "{line}: {found:?}"
+            );
+        }
+
+        // A waiver sits on the line of the name or on the line above it.
+        let reason = "display-only heading, never read by the tick";
+        let same_line =
+            format!("let h = x.sin /* angle */ (); // det-scan: allow(platform_transcendental): {reason}\n");
+        assert!(scan_transcendentals("x.rs", &same_line).is_empty());
+        let above_name = format!(
+            "let h = x\n    // det-scan: allow(platform_transcendental): {reason}\n    .sin\n    ();\n"
+        );
+        assert!(scan_transcendentals("x.rs", &above_name).is_empty());
+        let above_statement =
+            format!("// det-scan: allow(platform_transcendental): {reason}\nlet h = x\n    .sin\n    ();\n");
+        let found = scan_transcendentals("x.rs", &above_statement);
+        assert_eq!(
+            (found.len(), found[0].line, found[0].what.as_str()),
+            (1, 3, "sin")
+        );
+        let bare = above_name.replace(&format!(": {reason}"), "");
+        let rules: Vec<&str> = scan_transcendentals("x.rs", &bare)
+            .iter()
+            .map(|f| f.rule)
+            .collect();
+        assert_eq!(rules, ["allow_without_reason", OPT_IN_RULE]);
+        let in_string = "let s = \"// det-scan: allow(platform_transcendental): fake\"; let h = x.sin();\n";
+        assert_eq!(scan_transcendentals("x.rs", in_string).len(), 1);
+    }
+
+    /// A `[[planned]]` row (ADR-14147) is only reported while its crate is absent; once the crate
+    /// has a `Cargo.toml` it gets every crate check: the line rules, the clippy.toml paths and the
+    /// workspace dependency closure. A planned path that is also a crate row is scanned once.
+    #[test]
+    fn a_planned_crate_is_pending_until_it_lands_then_fully_checked() {
+        let dir = regia_test_utils::TempDir::new("det-scan-planned");
+        let root: &Path = &dir;
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[workspace.dependencies]\nhost_glue = { path = \"crates/host_glue\" }\n",
+        )
+        .expect("write");
+        std::fs::create_dir_all(root.join("docs/ci")).expect("mkdir");
+        std::fs::write(
+            root.join(CLOSURE),
+            "math_module = \"crates/sim/src/math.rs\"\n\
+             [[planned]]\npath = \"crates/strict\"\nwhy = \"the Strict core\"\n",
+        )
+        .expect("write");
+
+        let closure = load_closure(root).expect("closure");
+        assert!(
+            closure.crates.is_empty(),
+            "an absent planned crate is not a crate row"
+        );
+        let report = scan_closure(root, &closure).expect("scan");
+        assert!(report.is_clean(), "{:?}", report.problems);
+        assert_eq!(report.planned, ["crates/strict"]);
+        assert_eq!(report.to_json()["planned"][0], "crates/strict");
+
+        // The crate lands without a lockstep clippy.toml, with a host dependency and a mul_add.
+        let krate = root.join("crates/strict");
+        std::fs::create_dir_all(krate.join("src")).expect("mkdir");
+        std::fs::write(
+            krate.join("Cargo.toml"),
+            "[package]\nname = \"strict\"\n[dependencies]\nhost_glue = { workspace = true }\n",
+        )
+        .expect("write");
+        std::fs::write(
+            krate.join("src/lib.rs"),
+            "pub fn f(a: f32, b: f32, c: f32) -> f32 {\n    a.mul_add(b, c)\n}\n",
+        )
+        .expect("write");
+        let closure = load_closure(root).expect("closure");
+        assert_eq!(closure.crates.len(), 1, "the landed crate is promoted");
+        assert!(closure.pending_planned().is_empty());
+        let report = scan_closure(root, &closure).expect("scan");
+        assert!(report.planned.is_empty());
+        assert_eq!(report.crates, ["crates/strict"]);
+        let found: Vec<(usize, &str)> = report
+            .findings
+            .iter()
+            .map(|f| (f.line, f.what.as_str()))
+            .collect();
+        assert_eq!(found, [(2, "mul_add")]);
+        let problems = report.problems.join("\n");
+        assert!(problems.contains("has no clippy.toml"), "{problems}");
+        assert!(problems.contains("`host_glue`"), "{problems}");
+        assert!(
+            problems.contains("planned crate `crates/strict` has landed"),
+            "a landed planned row must be moved to [[crate]]: {problems}"
+        );
+        assert_eq!(report.problems.len(), 3, "{problems}");
+
+        // Listed as a crate row as well: promoted once, scanned once.
+        std::fs::write(
+            root.join(CLOSURE),
+            "math_module = \"crates/sim/src/math.rs\"\n\
+             [[crate]]\npath = \"crates/strict\"\nwhy = \"the Strict core\"\n\
+             [[planned]]\npath = \"crates/strict\"\nwhy = \"the Strict core\"\n",
+        )
+        .expect("write");
+        let closure = load_closure(root).expect("closure");
+        assert_eq!(closure.crates.len(), 1);
+        assert!(closure.promoted.is_empty(), "a listed crate is not promoted");
+        let report = scan_closure(root, &closure).expect("scan");
+        assert_eq!(report.files, 1);
+        assert!(
+            !report.problems.join("\n").contains("has landed"),
+            "{:?}",
+            report.problems
+        );
+
+        // Promoting twice adds the crate once.
+        let mut closure = load_closure(root).expect("closure");
+        closure.crates.clear();
+        closure.promote_planned(root);
+        closure.promote_planned(root);
+        assert_eq!(closure.crates.len(), 1);
+    }
+
+    /// No `[[planned]]` row of the real closure names a crate that has landed: once it has a
+    /// `Cargo.toml` the row moves to `[[crate]]`, which every closure reader understands.
+    #[test]
+    fn no_planned_row_of_the_closure_has_landed() {
+        let closure = load_closure(&workspace_root()).expect("closure");
+        assert!(
+            closure.promoted.is_empty(),
+            "move these [[planned]] rows to [[crate]]: {:?}",
+            closure.promoted
+        );
+    }
+
+    /// The physics v2 Strict core is reserved on the real closure, so it is scanned from the commit
+    /// that creates it.
+    #[test]
+    fn the_strict_physics_core_is_reserved_on_the_closure() {
+        let closure = load_closure(&workspace_root()).expect("closure");
+        let reserved = closure
+            .planned
+            .iter()
+            .any(|row| row.path == "crates/regia_phys_core")
+            || closure
+                .crates
+                .iter()
+                .any(|row| row.path == "crates/regia_phys_core");
+        assert!(
+            reserved,
+            "crates/regia_phys_core is neither [[planned]] nor [[crate]]"
+        );
     }
 
     /// The lockstep `clippy.toml` of the kit carries every path the scan requires, so a crate that

@@ -176,3 +176,22 @@ pub(crate) fn hide_window_now(window: &winit::window::Window) -> &'static str {
     window.set_visible(false);
     "macos: ordered out"
 }
+
+/// Cursor-grab backend on macOS (AppKit, ADR-11565).
+#[cfg(has_window)]
+pub(crate) fn cursor_grab_backend(_window: &winit::window::Window) -> crate::cursor_grab::CursorGrabBackend {
+    crate::cursor_grab::CursorGrabBackend::MacOs
+}
+
+/// Applies `requested` cursor grab on macOS (ADR-11565): `Confined` falls back to `Locked`.
+#[cfg(has_window)]
+pub(crate) fn apply_cursor_grab(
+    window: &winit::window::Window,
+    requested: crate::CursorGrab,
+) -> Result<crate::cursor_grab::CursorGrabApplied, crate::cursor_grab::CursorGrabError> {
+    crate::cursor_grab::apply_winit_cursor_grab(
+        window,
+        requested,
+        crate::cursor_grab::CursorGrabBackend::MacOs,
+    )
+}

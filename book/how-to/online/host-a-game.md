@@ -44,7 +44,7 @@ and [Steam](../../user-guide/steam.md). The worked replication game is the
 Android has no lobby platform: lobby calls answer `lobby_unavailable` and
 `lobby.status` reports backend `none`. A dedicated-server package is Linux or
 Windows. Android and macOS exit with code 2 before a server package is built.
-macOS remains a testing build (ADR-009, ADR-264).
+macOS is a shipping platform (ADR-8821) but not a dedicated-server package platform.
 
 ## 1. Create a replication game
 

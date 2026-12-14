@@ -1,0 +1,15 @@
+(
+    format_version: 1,
+    asset: "textures/stone_rough_albedo.png",
+    origin: Generated(
+        generator: "regia_templates:texgen/stone_rough",
+        seed: 24067,
+        params_hash: "b3:589f2c57d43168ec294034dda209556faae7f1a005ee71b5f59afa49d8ff11ea",
+    ),
+    license: "CC0-1.0",
+    attribution_required: false,
+    attribution_text: None,
+    copyright_holder: Some("Sphenisca Regia LLC"),
+    created: "2026-12-02",
+    content_hash: "b3:49f9cd8befbacd77f2473e935135d2bba0420b3a6cfa130353d0d2bf5ea6c81a",
+)

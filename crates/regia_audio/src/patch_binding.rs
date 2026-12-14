@@ -17,6 +17,7 @@
 //! (ADR-10514).
 
 use std::any::TypeId;
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 
 use regia_ecs::prelude::*;
@@ -170,7 +171,16 @@ fn refresh_names(state: &mut PatchBindingState, registry: &regia_ecs::reflect::T
     resources.sort();
     state.by_short.clear();
     for (short, _, id) in components {
-        state.by_short.entry(short).or_insert(id);
+        if let Entry::Vacant(slot) = state.by_short.entry(short) {
+            slot.insert(id);
+            if let Some(reflect) = registry
+                .get(id)
+                .and_then(|registration| registration.data::<ReflectComponent>())
+                .cloned()
+            {
+                state.reflect.insert(id, reflect);
+            }
+        }
     }
     state.resources_by_short.clear();
     for (short, _, id) in resources {
@@ -182,19 +192,12 @@ fn refresh_names(state: &mut PatchBindingState, registry: &regia_ecs::reflect::T
 /// `component.field` on `entity`, through the cached [`ReflectComponent`].
 fn read_component_field(
     world: &World,
-    state: &mut PatchBindingState,
-    registry: &regia_ecs::reflect::TypeRegistry,
+    state: &PatchBindingState,
     entity: Entity,
     binding: &PatchBindingDef,
 ) -> Option<f32> {
-    let type_id = state.by_short.get(&binding.component).copied()?;
-    let reflect = if let Some(found) = state.reflect.get(&type_id) {
-        found.clone()
-    } else {
-        let found = registry.get(type_id)?.data::<ReflectComponent>()?.clone();
-        state.reflect.insert(type_id, found.clone());
-        found
-    };
+    let type_id = state.by_short.get(&binding.component)?;
+    let reflect = state.reflect.get(type_id)?;
     let entity_ref = world.get_entity(entity).ok()?;
     let component = reflect.reflect(entity_ref)?;
     let leaf = component.reflect_path(binding.field.as_str()).ok()?;
@@ -240,8 +243,13 @@ pub fn patch_binding_sync(world: &mut World) {
         if state.sources.is_empty() {
             return;
         }
-        let registry = registry.read();
-        refresh_names(state, &registry);
+        // Drop the `AppTypeRegistry` read guard before reading fields: `World::get_reflect`
+        // acquires its own read lock on `AppTypeRegistry`, and holding an outer read guard on the
+        // same thread would deadlock if a writer waits between the two reads (ADR-13820).
+        {
+            let registry = registry.read();
+            refresh_names(state, &registry);
+        }
         state.writes.clear();
         let audio = world.resource::<Audio>();
         // Take the source list so a binding read can borrow `state` without overlapping this loop.
@@ -255,9 +263,7 @@ pub fn patch_binding_sync(world: &mut World) {
                     continue;
                 };
                 let read = match binding.source {
-                    PatchBindingSource::Component => {
-                        read_component_field(world, state, &registry, entity, binding)
-                    }
+                    PatchBindingSource::Component => read_component_field(world, state, entity, binding),
                     PatchBindingSource::Resource => read_resource_field(world, state, binding),
                 };
                 match read {

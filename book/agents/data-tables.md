@@ -107,3 +107,15 @@ The codes of `issues`, `last_issues` and the `regia table validate` CLI:
 | `table_no_file` | `write` with no file on disk (no asset server). |
 | `table_format_mismatch` | `write` in the other form than the table's file. |
 | `table_write_failed` | The file could not be written. |
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+tables.describe {"path": "tables/weapons.table.ron"}
+tables.export {"format": "csv", "path": "tables/weapons.table.ron"}
+tables.list
+tables.validate
+```

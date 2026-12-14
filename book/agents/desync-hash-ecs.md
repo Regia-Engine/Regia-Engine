@@ -286,3 +286,12 @@ count is restored too, so rows recorded after it carry the same labels as the un
   `an_agent_snapshots_and_rolls_back_the_lockstep_toy` drives it over the real agent protocol with
   `play.wait_until`, `sim.lockstep_snapshot`, `sim.lockstep_restore` and `play.expect`, against a
   second peer that never rolls back.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+sim.desync_rows {"count": 8}
+```

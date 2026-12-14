@@ -596,6 +596,7 @@ pub fn set_variant_override(
             component: component.to_string(),
             path: path.to_string(),
             value: raw.to_owned(),
+            via: Vec::new(),
         });
     }
     let text = file

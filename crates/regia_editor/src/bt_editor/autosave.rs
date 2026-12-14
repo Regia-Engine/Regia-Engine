@@ -7,6 +7,7 @@ use regia_ecs::prelude::*;
 
 use super::BtEditor;
 use crate::doc_autosave::{DocKey, DocProvider, DocSnapshot};
+use crate::graph_kit::tabs::{self, Document};
 
 /// The provider kind.
 pub(crate) const KIND: &str = "behavior_tree";
@@ -19,54 +20,53 @@ pub(crate) const PROVIDER: DocProvider = DocProvider {
     restore,
 };
 
-fn unsaved(world: &World) -> Option<&BtEditor> {
-    world
-        .get_resource::<BtEditor>()
-        .filter(|e| e.is_open() && e.dirty())
+fn unsaved(world: &World) -> impl Iterator<Item = &BtEditor> {
+    tabs::documents::<BtEditor>(world).filter(|editor| Document::dirty(*editor))
 }
 
 fn dirty(world: &World) -> Vec<DocKey> {
     unsaved(world)
-        .map(|e| vec![DocKey::new(KIND, e.path.as_deref())])
-        .unwrap_or_default()
+        .map(|editor| tabs::autosave_key(KIND, editor))
+        .collect()
 }
 
 fn snapshot(world: &World) -> Vec<DocSnapshot> {
-    let Some(editor) = unsaved(world) else {
-        return Vec::new();
-    };
-    match bt_edit::to_canonical_ron(&editor.doc) {
-        Ok(text) => vec![DocSnapshot {
-            key: DocKey::new(KIND, editor.path.as_deref()),
-            bytes: text.into_bytes(),
-        }],
-        Err(err) => {
-            tracing::warn!(target: "regia_editor", "behavior tree autosave: {err}");
-            Vec::new()
-        }
-    }
+    unsaved(world)
+        .filter_map(|editor| match bt_edit::to_canonical_ron(&editor.doc) {
+            Ok(text) => Some(DocSnapshot {
+                key: tabs::autosave_key(KIND, editor),
+                bytes: text.into_bytes(),
+            }),
+            Err(err) => {
+                tracing::warn!(target: "regia_editor", "bt autosave: {err}");
+                None
+            }
+        })
+        .collect()
 }
 
 /// Opens the recovered tree at its original path, never saved in this session (dirty).
 fn restore(world: &mut World, key: &DocKey, bytes: &[u8]) -> Result<(), String> {
     let text = std::str::from_utf8(bytes).map_err(|e| format!("not text: {e}"))?;
     let doc = bt_edit::parse_bt_ron(text)?;
-    let mut editor = world.get_resource_or_insert_with(BtEditor::default);
-    editor.doc = doc;
-    editor.saved = None;
-    editor.path = key.original.clone();
-    editor.session += 1;
+    let mut editor = BtEditor {
+        doc,
+        saved: None,
+        path: key.original.clone(),
+        session: tabs::new_session(),
+        ..Default::default()
+    };
     editor.revision += 1;
     editor.selected = None;
     editor.toast = format!("recovered {}", key.label);
+    tabs::activate(world, editor);
     Ok(())
 }
 
 /// The Save all hook (P-147, ADR-8147): the logic graph editor's Save to the tree's file.
-pub(crate) fn save(world: &mut World, _key: &DocKey) -> Result<(), String> {
-    if unsaved(world).is_none() {
-        return Ok(());
-    }
-    let valid = bt_edit::is_valid(&super::diagnose(world));
-    world.resource_mut::<BtEditor>().save(None, valid).map(|_| ())
+pub(crate) fn save(world: &mut World, key: &DocKey) -> Result<(), String> {
+    tabs::save::<BtEditor>(world, key, |world| {
+        let valid = bt_edit::is_valid(&super::diagnose(world));
+        world.resource_mut::<BtEditor>().save(None, valid).map(|_| ())
+    })
 }

@@ -267,7 +267,7 @@ pub fn recovery_candidates(project_root: &Path) -> Vec<RecoveryCandidate> {
                 Some((base, key)) => level_files_with_stem(project_root, base)
                     .into_iter()
                     .find(|path| format!("{:08x}", path_key(project_root, path)) == key),
-                None => find_level_by_stem(project_root, &stem),
+                None => find_unkeyed_original(project_root, &stem, &autosave),
             };
             Some(RecoveryCandidate {
                 original,
@@ -336,6 +336,30 @@ fn level_files_with_stem(project_root: &Path, stem: &str) -> Vec<PathBuf> {
 pub fn find_level_by_stem(project_root: &Path, stem: &str) -> Option<PathBuf> {
     let mut found = level_files_with_stem(project_root, stem);
     if found.len() == 1 { found.pop() } else { None }
+}
+
+/// Matches an unkeyed autosave to its original under `assets/`.
+///
+/// A `.levelvariant.ron` autosave matches only `.levelvariant.ron` originals. A `.level.ron`
+/// autosave matches a lone original of any kind (keeping a prefab-mode stash of a solo level
+/// variant attached to its variant); when more than one level shares the stem, it narrows to
+/// non-variant originals (`.level.ron` files and `.level.d` directories). Multiple matches in
+/// the narrowed set stay unresolved (`None`), including a `.level.ron` file beside a `.level.d`
+/// directory.
+fn find_unkeyed_original(project_root: &Path, stem: &str, autosave: &Path) -> Option<PathBuf> {
+    let mut matches = level_files_with_stem(project_root, stem);
+    if regia_scene::level_variant::is_level_variant_path(autosave) {
+        matches.retain(|path| regia_scene::level_variant::is_level_variant_path(path));
+    } else if matches.len() > 1 {
+        let is_plain_suffix = autosave
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.ends_with(regia_scene::level_dir::LEVEL_FILE_SUFFIX));
+        if is_plain_suffix {
+            matches.retain(|path| !regia_scene::level_variant::is_level_variant_path(path));
+        }
+    }
+    if matches.len() == 1 { matches.pop() } else { None }
 }
 
 /// Restores an autosave: the level opens from the autosave file, but the open level's path
@@ -834,6 +858,258 @@ mod tests {
             "{}",
             level_autosave.display()
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// ADR-10468. An autosave named while the stem was unique stays on disk until the
+    /// next tick. A same-stem plain level created in that window must not make the variant crash
+    /// copy unrecoverable: the `.levelvariant.ron` suffix names the variant, and
+    /// `restore_variant_autosave` refuses a candidate whose original is missing.
+    #[test]
+    fn an_unkeyed_variant_autosave_maps_after_a_same_stem_level_appears() {
+        let dir = regia_test_utils::unique_temp_dir("autosave-variant-stem-later");
+        std::fs::create_dir_all(dir.join("assets/maps")).expect("dir");
+        let variant = dir.join("assets/maps/night.levelvariant.ron");
+        let level = dir.join("assets/maps/night.level.ron");
+        std::fs::write(&variant, "LevelVariant(format_version: 1, base: \"asset:0\")\n").expect("variant");
+        let open = OpenLevel {
+            id: LevelId(regia_core::id::Guid::new_random()),
+            path: Some(variant.clone()),
+        };
+        let autosave = autosave_path(&dir, &open);
+        assert_eq!(
+            autosave,
+            autosave_dir(&dir).join("night.levelvariant.ron"),
+            "the stem is unique when the crash copy is named: {}",
+            autosave.display()
+        );
+        std::fs::create_dir_all(autosave.parent().expect("dir")).expect("dir");
+        std::fs::write(&autosave, "LevelVariant(format_version: 1, base: \"asset:0\")\n").expect("autosave");
+
+        // The sibling appears after the crash copy was named, and the editor dies before the
+        // next tick can write a keyed name.
+        std::fs::write(&level, "()").expect("level");
+        let candidates = recovery_candidates(&dir);
+        assert_eq!(candidates.len(), 1, "{candidates:?}");
+        assert_eq!(
+            candidates[0].original.as_deref(),
+            Some(variant.as_path()),
+            "the autosave suffix is .levelvariant.ron, so the original is the variant; \
+             a missing original makes restore refuse the only crash copy: {candidates:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// ADR-10468. Counting `.levelvariant.ron` in the stem search must not drop the
+    /// path of a plain-level crash copy that was named while it was the only file of that stem.
+    #[test]
+    fn an_unkeyed_level_autosave_maps_after_a_same_stem_variant_appears() {
+        let dir = regia_test_utils::unique_temp_dir("autosave-level-stem-later");
+        std::fs::create_dir_all(dir.join("assets/maps")).expect("dir");
+        let level = dir.join("assets/maps/night.level.ron");
+        let variant = dir.join("assets/maps/night.levelvariant.ron");
+        std::fs::write(&level, "()").expect("level");
+        let open = OpenLevel {
+            id: LevelId(regia_core::id::Guid::new_random()),
+            path: Some(level.clone()),
+        };
+        let autosave = autosave_path(&dir, &open);
+        assert_eq!(
+            autosave,
+            autosave_dir(&dir).join("night.level.ron"),
+            "the stem is unique when the crash copy is named: {}",
+            autosave.display()
+        );
+        std::fs::create_dir_all(autosave.parent().expect("dir")).expect("dir");
+        std::fs::write(&autosave, "()").expect("autosave");
+
+        std::fs::write(&variant, "LevelVariant(format_version: 1, base: \"asset:0\")\n").expect("variant");
+        let candidates = recovery_candidates(&dir);
+        assert_eq!(candidates.len(), 1, "{candidates:?}");
+        assert_eq!(
+            candidates[0].original.as_deref(),
+            Some(level.as_path()),
+            "the autosave suffix is .level.ron, so the original stays the plain level \
+             after a same-stem variant appears: {candidates:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// ADR-10468. A directory-form level (`.level.d`) writes a `.level.ron` autosave. A later
+    /// same-stem `.levelvariant.ron` does not detach it, while a later same-stem `.level.ron`
+    /// file leaves the `.level.ron` autosave ambiguous (`None`) so it is never attached to the
+    /// wrong level.
+    #[test]
+    fn an_unkeyed_directory_autosave_maps_beside_a_variant_and_refuses_a_plain_sibling() {
+        let dir = regia_test_utils::unique_temp_dir("autosave-dir-stem-later");
+        std::fs::create_dir_all(dir.join("assets/maps")).expect("dir");
+        let level_dir = dir.join("assets/maps/night.level.d");
+        let level_file = dir.join("assets/maps/night.level.ron");
+        let variant = dir.join("assets/maps/night.levelvariant.ron");
+        std::fs::create_dir_all(level_dir.join("entities")).expect("level dir");
+        std::fs::write(level_dir.join("level.ron"), "()").expect("header");
+
+        let open = OpenLevel {
+            id: LevelId(regia_core::id::Guid::new_random()),
+            path: Some(level_dir.clone()),
+        };
+        let level_autosave = autosave_path(&dir, &open);
+        assert_eq!(level_autosave, autosave_dir(&dir).join("night.level.ron"));
+        std::fs::create_dir_all(level_autosave.parent().expect("dir")).expect("dir");
+        std::fs::write(&level_autosave, "()").expect("autosave");
+
+        // Adding a same-stem variant leaves `.level.d` as the unique non-variant match,
+        // while `find_level_by_stem` stays strict (`None`).
+        std::fs::write(&variant, "LevelVariant(format_version: 1, base: \"asset:0\")\n").expect("variant");
+        assert_eq!(find_level_by_stem(&dir, "night"), None);
+        let candidates = recovery_candidates(&dir);
+        assert_eq!(candidates.len(), 1, "{candidates:?}");
+        assert_eq!(candidates[0].original.as_deref(), Some(level_dir.as_path()));
+
+        // Adding a same-stem plain `.level.ron` makes the `.level.ron` autosave ambiguous
+        // between `.level.d` and `.level.ron`, while an unkeyed `.levelvariant.ron` autosave
+        // still maps to the unique variant.
+        let variant_autosave = autosave_dir(&dir).join("night.levelvariant.ron");
+        std::fs::write(
+            &variant_autosave,
+            "LevelVariant(format_version: 1, base: \"asset:0\")\n",
+        )
+        .expect("variant autosave");
+        std::fs::write(&level_file, "()").expect("plain level");
+        let by_name: std::collections::BTreeMap<String, Option<PathBuf>> = recovery_candidates(&dir)
+            .into_iter()
+            .map(|c| {
+                let name = c
+                    .autosave
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("")
+                    .to_string();
+                (name, c.original)
+            })
+            .collect();
+        assert_eq!(by_name.get("night.level.ron"), Some(&None));
+        assert_eq!(
+            by_name.get("night.levelvariant.ron"),
+            Some(&Some(variant.clone()))
+        );
+
+        // Removing the variant leaves `.level.d` and `.level.ron`: the `.level.ron` autosave
+        // still stays unresolved, and the orphaned `.levelvariant.ron` autosave stays `None`.
+        std::fs::remove_file(&variant).expect("remove variant");
+        let by_name: std::collections::BTreeMap<String, Option<PathBuf>> = recovery_candidates(&dir)
+            .into_iter()
+            .map(|c| {
+                let name = c
+                    .autosave
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("")
+                    .to_string();
+                (name, c.original)
+            })
+            .collect();
+        assert_eq!(by_name.get("night.level.ron"), Some(&None));
+        assert_eq!(by_name.get("night.levelvariant.ron"), Some(&None));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// ADR-10468. Two originals that share the autosave suffix stay unresolved (`None`), while
+    /// a `~quit` unkeyed variant autosave still resolves to its unique variant alongside plain
+    /// levels of the same stem.
+    #[test]
+    fn unkeyed_autosaves_stay_unresolved_when_two_originals_share_the_suffix() {
+        let dir = regia_test_utils::unique_temp_dir("autosave-same-suffix-ambiguous");
+        std::fs::create_dir_all(dir.join("assets/a")).expect("a");
+        std::fs::create_dir_all(dir.join("assets/b")).expect("b");
+        std::fs::create_dir_all(dir.join("assets/c")).expect("c");
+        std::fs::create_dir_all(autosave_dir(&dir)).expect("autosave dir");
+
+        // Two variants with the same stem: an unkeyed `.levelvariant.ron` autosave is never
+        // guessed.
+        let v1 = dir.join("assets/a/dup.levelvariant.ron");
+        let v2 = dir.join("assets/b/dup.levelvariant.ron");
+        std::fs::write(&v1, "LevelVariant(format_version: 1, base: \"asset:0\")\n").expect("v1");
+        std::fs::write(&v2, "LevelVariant(format_version: 1, base: \"asset:0\")\n").expect("v2");
+        std::fs::write(
+            autosave_dir(&dir).join("dup.levelvariant.ron"),
+            "LevelVariant(format_version: 1, base: \"asset:0\")\n",
+        )
+        .expect("dup autosave");
+        let candidates = recovery_candidates(&dir);
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].original, None);
+
+        // Two plain levels plus one variant: `.level.ron` stays `None`, while `~quit` variant
+        // autosave maps to the unique variant.
+        let p1 = dir.join("assets/a/mix.level.ron");
+        let p2 = dir.join("assets/b/mix.level.ron");
+        let v3 = dir.join("assets/c/mix.levelvariant.ron");
+        std::fs::write(&p1, "()").expect("p1");
+        std::fs::write(&p2, "()").expect("p2");
+        std::fs::write(&v3, "LevelVariant(format_version: 1, base: \"asset:0\")\n").expect("v3");
+        std::fs::write(autosave_dir(&dir).join("mix.level.ron"), "()").expect("mix level");
+        std::fs::write(
+            autosave_dir(&dir).join("mix~quit.levelvariant.ron"),
+            "LevelVariant(format_version: 1, base: \"asset:0\")\n",
+        )
+        .expect("mix variant quit");
+        let by_name: std::collections::BTreeMap<String, Option<PathBuf>> = recovery_candidates(&dir)
+            .into_iter()
+            .map(|c| {
+                let name = c
+                    .autosave
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("")
+                    .to_string();
+                (name, c.original)
+            })
+            .collect();
+        assert_eq!(by_name.get("mix.level.ron"), Some(&None));
+        assert_eq!(by_name.get("mix~quit.levelvariant.ron"), Some(&Some(v3)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// ADR-10468. A plain `.level.ron` autosave (used by a prefab-mode stash) still maps to a
+    /// lone `.levelvariant.ron` original, while an orphaned `.levelvariant.ron` autosave never
+    /// maps to a plain `.level.ron` original.
+    #[test]
+    fn unkeyed_cross_suffix_solo_rules_keep_prefab_stash_and_reject_orphan_variant() {
+        let dir = regia_test_utils::unique_temp_dir("autosave-solo-cross-suffix");
+        std::fs::create_dir_all(dir.join("assets/maps")).expect("maps");
+        std::fs::create_dir_all(autosave_dir(&dir)).expect("autosave dir");
+
+        let solo_variant = dir.join("assets/maps/solo.levelvariant.ron");
+        std::fs::write(
+            &solo_variant,
+            "LevelVariant(format_version: 1, base: \"asset:0\")\n",
+        )
+        .expect("solo variant");
+        std::fs::write(autosave_dir(&dir).join("solo.level.ron"), "()").expect("stash autosave");
+
+        let solo_plain = dir.join("assets/maps/plain.level.ron");
+        std::fs::write(&solo_plain, "()").expect("solo plain");
+        std::fs::write(
+            autosave_dir(&dir).join("plain.levelvariant.ron"),
+            "LevelVariant(format_version: 1, base: \"asset:0\")\n",
+        )
+        .expect("orphan variant autosave");
+
+        let by_name: std::collections::BTreeMap<String, Option<PathBuf>> = recovery_candidates(&dir)
+            .into_iter()
+            .map(|c| {
+                let name = c
+                    .autosave
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("")
+                    .to_string();
+                (name, c.original)
+            })
+            .collect();
+        assert_eq!(by_name.get("solo.level.ron"), Some(&Some(solo_variant)));
+        assert_eq!(by_name.get("plain.levelvariant.ron"), Some(&None));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

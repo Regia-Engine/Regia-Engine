@@ -230,6 +230,13 @@ pub trait TranslucentLayer: Send + Sync {
     /// the extra lights with them and looks each shadowed light up in the atlas the way the
     /// meshes do. Kept until the next call. The default ignores it.
     fn bind_light_shadows(&self, _shadows: Option<&LayerLightShadows<'_>>) {}
+
+    /// `true` when this layer draws in its own GPU-timed water render pass whose duration is
+    /// reported in [`crate::GpuTimings::water_ms`] (ADR-11579). The default is `false` (drawn
+    /// inside the shared translucent pass).
+    fn is_water_pass(&self) -> bool {
+        false
+    }
 }
 
 #[cfg(test)]

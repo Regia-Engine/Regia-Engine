@@ -80,6 +80,7 @@
 
 mod approach;
 pub mod checks;
+pub mod column_floor;
 pub mod compat;
 pub mod cook;
 pub mod cooked;
@@ -100,8 +101,10 @@ mod zipper;
 pub mod zones;
 
 // The deterministic AI's `LineOfSight` for the terrain sampler and the tunnel mesh (plan row S-10, ADR-8395),
-// and over the native query (`NativeLos`, feature `stage_b`, KI-GP-016, ADR-10140).
+// over the native query (`NativeLos`, feature `stage_b`, KI-GP-016, ADR-10140), and the sampled rule over a
+// floor query by ground rule (`GroundLos`, ADR-14919).
 mod los;
+pub use los::GroundLos;
 #[cfg(feature = "stage_b")]
 pub use los::NativeLos;
 
@@ -149,6 +152,7 @@ pub use query::QueryStats;
 #[cfg(feature = "stage_b")]
 pub use query::{
     Band, CeilingClamp, Push, SectionId, Span, SpanBuf, Support, SurfaceAt, SurfaceHit, SurfaceKind,
+    WorldGeomFloor,
 };
 
 #[cfg(feature = "stage_b")]

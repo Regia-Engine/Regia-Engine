@@ -845,3 +845,56 @@ fn facing_is_kept_at_or_below_the_speed_threshold() {
         turned.to_bits()
     );
 }
+
+/// ADR-10992: a suspended agent (promoted to a full character) is not stepped or counted, keeps
+/// its palette, and resumes with the playback it is given.
+#[test]
+fn suspended_agents_are_not_stepped_and_resume_with_their_playback() {
+    let mut crowd = CrowdAnimator::new(exact_settings());
+    crowd.add_archetype(archetype());
+    let walk = Vec3::new(1.3, 0.0, 0.0);
+    let ids: Vec<CrowdAgentId> = (0..2)
+        .map(|i| {
+            crowd
+                .add_agent(CrowdAgentDesc {
+                    position: Vec3::new(i as f32 * 3.0, 0.0, 0.0),
+                    velocity: walk,
+                    ..CrowdAgentDesc::default()
+                })
+                .expect("agent")
+        })
+        .collect();
+    crowd.step();
+    assert!(crowd.was_updated(ids[0]));
+    assert_eq!(crowd.velocity(ids[0]), Some(walk));
+    assert!(crowd.set_suspended(ids[0], true));
+    assert!(crowd.is_suspended(ids[0]));
+    let held = crowd.agent_state(ids[0]).expect("state");
+    let palette = crowd.palette(ids[0]).expect("palette").to_vec();
+    for _ in 0..5 {
+        crowd.step();
+    }
+    assert!(!crowd.was_updated(ids[0]));
+    assert!(crowd.was_updated(ids[1]));
+    assert_eq!(crowd.stats().updated, 1);
+    assert_eq!(crowd.stats().skipped, 0);
+    assert_eq!(crowd.stats().per_tier, vec![1]);
+    let still = crowd.agent_state(ids[0]).expect("state");
+    assert_eq!(still.phase.to_bits(), held.phase.to_bits());
+    assert_eq!(crowd.palette(ids[0]).expect("palette"), palette.as_slice());
+    // Resume where the character left it, facing where it faced.
+    assert!(crowd.set_motion(ids[0], Vec3::new(5.0, 0.0, 2.0), Vec3::ZERO));
+    assert!(crowd.set_playback(ids[0], 0.5, 1.25));
+    assert!(crowd.set_suspended(ids[0], false));
+    let resumed = crowd.agent_state(ids[0]).expect("state");
+    assert_eq!(resumed.yaw, 0.5);
+    assert_eq!(resumed.phase, 0.25);
+    crowd.step();
+    assert!(crowd.was_updated(ids[0]));
+    assert_eq!(
+        crowd.agent_state(ids[0]).expect("state").position,
+        Vec3::new(5.0, 0.0, 2.0)
+    );
+    assert!(!crowd.set_suspended(CrowdAgentId(9), true));
+    assert!(!crowd.is_suspended(CrowdAgentId(9)));
+}

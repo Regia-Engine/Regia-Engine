@@ -174,3 +174,13 @@ checks only, no golden; skipped with a message on a machine without any Vulkan d
 Out-of-reach `E` does nothing. A refused car spawn (no physics world) is logged and the level plays
 without it. The Fox still plays the locomotion graph, not motion matching: its clips carry no root
 motion, so a motion-matching database built from them has all-zero trajectory features.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+players.list
+save.list_slots
+```

@@ -4,12 +4,15 @@
 //! in-process clients that join by join code on 127.0.0.1, play, and leave.
 //!
 //! Time is the host's test clock (one pacing iteration = one tick) and the links' manual clock
-//! (one app update = 16 667 us); every port is picked by the OS. Nothing sleeps, so every tick of
-//! the transcript repeats from run to run.
+//! (one app update = 16 667 us); every port is picked by the OS. Nothing sleeps: after each host
+//! tick and each round of client updates the test waits on a [`LoopbackBarrier`], so every datagram
+//! sent so far is waiting at its socket before the next reader runs, and every tick of the match
+//! repeats from run to run.
 
-use std::net::SocketAddr;
+use std::net::{SocketAddr, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Duration;
 
 use {{crate_name}}::{Bot, NetGameWire, PadSource, Side, avatars, headless_app, link_options};
 use regia::net::ConditionerConfig;
@@ -38,6 +41,44 @@ fn temp_dir(tag: &str) -> PathBuf {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("temp dir");
     dir
+}
+
+/// Waits until the loopback interface has delivered every datagram sent before the call. Linux
+/// hands a loopback datagram to the receiving socket inside `sendto`; macOS queues it to the
+/// loopback input thread, which delivers in order, so a read right after a send can find the socket
+/// empty (ADR-10111 item 4). Without the wait a client's input could reach the server after the
+/// server ran its tick, which then repeats the previous input and drops the late one: a different
+/// match (ADR-12396). The barrier sends one datagram of its own through the same interface and
+/// blocks until it arrives; the read timeout only turns a lost probe into a failure instead of a
+/// hang.
+struct LoopbackBarrier {
+    tx: UdpSocket,
+    rx: UdpSocket,
+}
+
+impl LoopbackBarrier {
+    fn new() -> Self {
+        let rx = UdpSocket::bind("127.0.0.1:0").expect("barrier receiver");
+        rx.set_read_timeout(Some(Duration::from_secs(10)))
+            .expect("barrier read timeout");
+        let tx = UdpSocket::bind("127.0.0.1:0").expect("barrier sender");
+        tx.connect(rx.local_addr().expect("barrier address"))
+            .expect("barrier connect");
+        Self { tx, rx }
+    }
+
+    fn wait(&self) {
+        self.tx.send(&[0xB7]).expect("barrier send");
+        let mut buf = [0u8; 1];
+        let (n, from) = self
+            .rx
+            .recv_from(&mut buf)
+            .expect("the loopback delivers the barrier datagram");
+        assert_eq!(
+            (n, from),
+            (1, self.tx.local_addr().expect("barrier sender address"))
+        );
+    }
 }
 
 fn write(path: &Path, text: &str) {
@@ -177,6 +218,17 @@ fn bits(v: f32) -> u32 {
     v.to_bits()
 }
 
+/// One host tick, then one update of every client, each followed by a wait until its datagrams have
+/// reached their sockets.
+fn play_step(h: &mut Hosted, clients: &mut [App], barrier: &LoopbackBarrier) {
+    h.tick();
+    barrier.wait();
+    for c in clients.iter_mut() {
+        c.update();
+    }
+    barrier.wait();
+}
+
 /// One whole session; returns its transcript.
 fn session() -> Transcript {
     let mut h = Hosted::start();
@@ -236,6 +288,7 @@ fn session() -> Transcript {
     }
 
     // Join: both clients connect to the hosted link.
+    let barrier = LoopbackBarrier::new();
     let mut clients: Vec<App> = tickets.iter().zip(0u32..).map(|(t, i)| client(t, i)).collect();
     let mut steps = 0;
     while h.players() < 2
@@ -244,10 +297,7 @@ fn session() -> Transcript {
             .any(|c| !c.world().resource::<NetLink>().is_connected())
     {
         assert!(steps < 300, "both joined within 300 ticks");
-        h.tick();
-        for c in &mut clients {
-            c.update();
-        }
+        play_step(&mut h, &mut clients, &barrier);
         steps += 1;
     }
     let joined_tick = h.host.tick();
@@ -259,10 +309,7 @@ fn session() -> Transcript {
 
     // Play: the bots run and shoot for PLAY ticks, then stand still while the state settles.
     for _ in 0..PLAY + 120 {
-        h.tick();
-        for c in &mut clients {
-            c.update();
-        }
+        play_step(&mut h, &mut clients, &barrier);
     }
     let server_view = avatars(h.game.app.world_mut());
     assert_eq!(server_view.len(), 2, "one avatar per player");

@@ -8,9 +8,9 @@ use std::time::Duration;
 use regia_app::{App, Update};
 use regia_audio::voice_chat::*;
 use regia_audio::{
-    AUDIO_BUSES_FORMAT_VERSION, Audio, AudioError, AudioPlugin, AudioSettings, AudioSnapshot, BusDef,
-    BusEffect, BusLayout, BusSend, LoopRegion, MusicAsset, MusicStem, PlaybackParams, REVERB_BUS, SendBusDef,
-    SendTap, SoundAsset, SoundClip,
+    AUDIO_BUSES_FORMAT_VERSION, AnnounceOutcome, AnnouncePriority, AnnouncerBank, Audio, AudioError,
+    AudioPlugin, AudioSettings, AudioSnapshot, BusDef, BusEffect, BusLayout, BusSend, LoopRegion, MusicAsset,
+    MusicStem, PlaybackParams, REVERB_BUS, SendBusDef, SendTap, SoundAsset, SoundClip,
 };
 use regia_ecs::prelude::*;
 
@@ -650,4 +650,309 @@ fn ki_au_019_snapshot_edits_retarget_and_restore_live_filter_cutoffs() {
             "remove={remove}: {restored} vs open {open}, muffled {muffled}"
         );
     }
+}
+
+/// ADR-10275: a stall recovery keeps an announcer line virtual until the reopen. A game tick while
+/// the output is still down must not treat that virtual line as finished (the announcer's "done"
+/// check is "no live handle", which is also the kept-virtual state). The queued line stays queued.
+#[test]
+fn ki_au_020_a_tick_while_recovery_waits_does_not_finish_the_announcer() {
+    let mut audio = Audio::new(&AudioSettings {
+        headless: true,
+        ..AudioSettings::default()
+    });
+    audio.register_announcer_bank(
+        "call",
+        AnnouncerBank::new(vec![tone(660.0, 0.4)], AnnouncePriority::Low),
+    );
+    audio.register_announcer_bank(
+        "flavor",
+        AnnouncerBank::new(vec![tone(440.0, 0.4)], AnnouncePriority::Low),
+    );
+    assert_eq!(audio.announce("call"), AnnounceOutcome::Started);
+    assert_eq!(audio.announce("flavor"), AnnounceOutcome::Queued);
+    assert_eq!(audio.announcer_queued(), Some("flavor"));
+    let _ = run(&mut audio, 4);
+    regia_audio::StallTarget::suspend_output_for_recovery(&mut audio);
+    assert!(audio.output_suspended());
+    assert_eq!(audio.announcer_queued(), Some("flavor"));
+    // The device has not reopened. One frame of the game still runs.
+    audio.tick(FRAME);
+    assert_eq!(
+        audio.announcer_queued(),
+        Some("flavor"),
+        "the kept announcer line was finished while it was only virtual, and the queued line started"
+    );
+    assert!(audio.resume_output());
+    let _ = run(&mut audio, 8);
+    let heard = run(&mut audio, 12);
+    assert!(
+        tone_level(&heard, 660.0) > 0.02,
+        "the call line plays on after the reopen, not the line that was only queued"
+    );
+    assert!(
+        tone_level(&heard, 440.0) < 0.01,
+        "the queued line must not have started during the wait"
+    );
+}
+
+/// ADR-10275: a voice whose bus the new layout removed ends. The live path does. An edit that
+/// arrives while a recovery suspend is still down is applied on the reopen, and that reopen must
+/// end the voice too (it has nowhere to play).
+#[test]
+fn ki_au_019_a_bus_removed_during_recovery_suspend_ends_its_voice() {
+    let mut audio = audio_with(layout(Vec::new(), Vec::new()));
+    let voice = audio
+        .start_asset(&tone(660.0, 0.3), looping_on("Aux"))
+        .expect("a loop on Aux");
+    let _ = run(&mut audio, 6);
+    regia_audio::StallTarget::suspend_output_for_recovery(&mut audio);
+    assert!(audio.voice_alive(voice), "kept through the recovery suspend");
+    let mut without_aux = layout(Vec::new(), Vec::new());
+    without_aux.buses.retain(|b| b.name != "Aux");
+    audio
+        .set_bus_layout(without_aux)
+        .expect("the layout can change while the output is down");
+    assert!(audio.resume_output(), "the output reopens");
+    let _ = run(&mut audio, 6);
+    assert!(
+        !audio.voice_alive(voice),
+        "a voice on a bus the new layout removed is still tracked after the reopen"
+    );
+    assert!(
+        tone_level(&run(&mut audio, 12), 660.0) < 1e-4,
+        "the removed bus's tone is still audible"
+    );
+}
+
+/// ADR-10275: media feeds re-attach when the tracks they play on are replaced. A feed that
+/// registers while the output is suspended must play on the mixer the resume builds, not on the
+/// tracks that resume drops (and not be discarded because the attach ran during the suspend).
+#[test]
+fn ki_au_019_a_media_feed_registered_while_suspended_plays_after_resume() {
+    use regia_audio::media_feed::{MediaAudioRegistry, MediaFeedEntry, PcmFeed, attach_media_feeds};
+    use regia_ecs::ecs::system::RunSystemOnce;
+
+    let mut world = World::new();
+    world.insert_resource(audio_with(layout(Vec::new(), Vec::new())));
+    world.insert_resource(MediaAudioRegistry::default());
+    {
+        let mut audio = world.resource_mut::<Audio>();
+        audio.suspend_output();
+        assert!(audio.output_suspended());
+    }
+    let (mut producer, consumer) = PcmFeed::channel(1, RATE as usize).expect("a feed");
+    world
+        .resource_mut::<MediaAudioRegistry>()
+        .register(MediaFeedEntry {
+            owner: 4,
+            bus: "Fx".into(),
+            consumer,
+            volume: 1.0,
+            sample_rate: RATE,
+        });
+    world
+        .run_system_once(attach_media_feeds)
+        .expect("attach while suspended");
+    assert!(
+        world.resource_mut::<Audio>().resume_output(),
+        "the output reopens"
+    );
+    let tone: Vec<f32> = (0..RATE / 10)
+        .map(|i| (std::f32::consts::TAU * 1_000.0 * i as f32 / RATE as f32).sin() * 0.5)
+        .collect();
+    assert_eq!(producer.push(&tone), tone.len());
+    let frames_before = world
+        .resource::<MediaAudioRegistry>()
+        .stream(4)
+        .map(|h| h.frames())
+        .unwrap_or(0);
+    let mut out = Vec::new();
+    for _ in 0..8 {
+        world
+            .run_system_once(attach_media_feeds)
+            .expect("attach after resume");
+        let mut audio = world.resource_mut::<Audio>();
+        audio.tick(FRAME);
+        out.extend(
+            audio
+                .render_offline((f64::from(RATE) * FRAME) as usize)
+                .expect("offline"),
+        );
+    }
+    let frames_after = world
+        .resource::<MediaAudioRegistry>()
+        .stream(4)
+        .map(|h| h.frames())
+        .unwrap_or(0);
+    let tail = &out[out.len() / 2..];
+    let sum: f32 = tail.iter().map(|s| s * s).sum();
+    let rms = (sum / tail.len().max(1) as f32).sqrt();
+    assert!(
+        frames_after > frames_before && rms > 0.05,
+        "a feed registered while suspended is silent after resume: frames {frames_before} -> {frames_after}, rms {rms}"
+    );
+}
+
+#[test]
+fn replacing_layout_preserves_independently_registered_snapshots_below_deleted_ones() {
+    let mut before = layout(Vec::new(), Vec::new());
+    before.snapshots = vec![AudioSnapshot::new("Saved").with_bus_volume("Fx", -24.0)];
+    let mut audio = audio_with(before);
+    audio.register_snapshot(AudioSnapshot::new("Manual").with_bus_volume("Fx", -6.0));
+    audio.apply_snapshot("Manual").expect("manual applies");
+    audio.apply_snapshot("Saved").expect("saved masks manual");
+    audio
+        .set_bus_layout(layout(Vec::new(), Vec::new()))
+        .expect("replace layout");
+    assert!(audio.snapshot("Saved").is_none());
+    assert!(audio.snapshot("Manual").is_some());
+    assert_eq!(audio.active_snapshot(), Some("Manual"));
+    assert_eq!(
+        audio
+            .bus_status()
+            .into_iter()
+            .find(|bus| bus.name == "Fx")
+            .expect("Fx")
+            .target_db,
+        -6.0
+    );
+}
+
+// ----- a layout replace while output is suspended ------------------------------------------------
+
+/// `Fx` at −100 dB with a pre-fader 0 dB send into the reverb: the reverb return is the only
+/// path the `Fx` tone reaches the output on, so its level follows the live send level.
+/// `Saved` (a layout snapshot) holds the send at 0 dB; `Manual` (registered by the host) drops
+/// it to −6 dB.
+fn send_only_layout(with_saved: bool) -> BusLayout {
+    let mut l = layout(
+        Vec::new(),
+        vec![BusSend::new(REVERB_BUS, 0.0).with_tap(SendTap::PreFader)],
+    );
+    l.buses[1].volume_db = -100.0;
+    if with_saved {
+        l.snapshots = vec![AudioSnapshot::new("Saved").with_send_volume("Fx", REVERB_BUS, 0.0)];
+    }
+    l
+}
+
+fn manual_send_snapshot() -> AudioSnapshot {
+    AudioSnapshot::new("Manual").with_send_volume("Fx", REVERB_BUS, -6.0)
+}
+
+/// Starts a 660 Hz loop on `Fx`, lets the reverb settle, and returns the tone's output level.
+fn settled_fx_level(audio: &mut Audio) -> f32 {
+    audio
+        .start_asset(&tone(660.0, 0.3), looping_on("Fx"))
+        .expect("a loop");
+    let _ = run(audio, 30);
+    tone_level(&run(audio, 12), 660.0)
+}
+
+#[test]
+fn a_layout_replace_while_suspended_applies_the_revealed_snapshots_send_on_resume() {
+    // No snapshot: the send plays at its layout level.
+    let mut plain = audio_with(send_only_layout(false));
+    let layout_level = settled_fx_level(&mut plain);
+    assert!(
+        layout_level > 1e-4,
+        "the reverb return carries the tone: {layout_level}"
+    );
+
+    // The same replace with output live (this path retargets sends itself).
+    let mut live = audio_with(send_only_layout(true));
+    live.register_snapshot(manual_send_snapshot());
+    live.apply_snapshot("Manual").expect("manual applies");
+    live.apply_snapshot("Saved").expect("saved masks manual");
+    live.set_bus_layout(send_only_layout(false))
+        .expect("replace layout");
+    assert_eq!(live.active_snapshot(), Some("Manual"));
+    let live_level = settled_fx_level(&mut live);
+    assert!(
+        live_level < layout_level * 0.7,
+        "the revealed −6 dB send is quieter than the layout's 0 dB: {live_level} vs {layout_level}"
+    );
+
+    // The replace while suspended: the new tree is built at resume.
+    let mut suspended = audio_with(send_only_layout(true));
+    suspended.register_snapshot(manual_send_snapshot());
+    suspended.apply_snapshot("Manual").expect("manual applies");
+    suspended.apply_snapshot("Saved").expect("saved masks manual");
+    suspended.suspend_output();
+    suspended
+        .set_bus_layout(send_only_layout(false))
+        .expect("replace layout while suspended");
+    assert_eq!(suspended.active_snapshot(), Some("Manual"));
+    assert!(suspended.resume_output());
+    let resumed_level = settled_fx_level(&mut suspended);
+    assert!(
+        (resumed_level - live_level).abs() <= live_level * 0.1,
+        "after resume the send follows the revealed snapshot as the live replace does: \
+         {resumed_level} vs live {live_level} (layout level {layout_level})"
+    );
+}
+
+#[test]
+fn a_suspend_and_resume_keeps_the_active_snapshots_send_level() {
+    let mut live = audio_with(send_only_layout(false));
+    live.register_snapshot(manual_send_snapshot());
+    live.apply_snapshot("Manual").expect("manual applies");
+    let live_level = settled_fx_level(&mut live);
+
+    let mut resumed = audio_with(send_only_layout(false));
+    resumed.register_snapshot(manual_send_snapshot());
+    resumed.apply_snapshot("Manual").expect("manual applies");
+    resumed.suspend_output();
+    assert!(resumed.resume_output());
+    let resumed_level = settled_fx_level(&mut resumed);
+    assert!(
+        (resumed_level - live_level).abs() <= live_level * 0.1,
+        "the rebuilt tree keeps the snapshot's −6 dB send: {resumed_level} vs {live_level}"
+    );
+}
+
+/// `Fx` low-passed at 8 kHz in the layout; `Saved` closes it to 400 Hz, `Manual` names no
+/// cutoff. Revealing `Manual` while suspended must leave the authored cutoff on the rebuilt
+/// tree, not the deleted snapshot's.
+#[test]
+fn a_layout_replace_while_suspended_restores_the_authored_cutoff_the_revealed_snapshot_leaves() {
+    let filtered = |with_saved: bool| {
+        let mut l = layout(vec![low_pass()], Vec::new());
+        if with_saved {
+            l.snapshots = vec![AudioSnapshot::new("Saved").with_filter_cutoff("Fx", 400.0)];
+        }
+        l
+    };
+    let level = |audio: &mut Audio| {
+        audio
+            .start_asset(&tone(2_000.0, 0.3), looping_on("Fx"))
+            .expect("a loop");
+        let _ = run(audio, 12);
+        tone_level(&run(audio, 12), 2_000.0)
+    };
+    let mut open = audio_with(filtered(false));
+    let open_level = level(&mut open);
+    let mut closed = audio_with(filtered(true));
+    closed.apply_snapshot("Saved").expect("saved applies");
+    let closed_level = level(&mut closed);
+    assert!(
+        closed_level < open_level * 0.5,
+        "the 400 Hz snapshot cutoff is audible: {closed_level} vs {open_level}"
+    );
+
+    let mut audio = audio_with(filtered(true));
+    audio.register_snapshot(AudioSnapshot::new("Manual").with_bus_volume("Fx", 0.0));
+    audio.apply_snapshot("Manual").expect("manual applies");
+    audio.apply_snapshot("Saved").expect("saved masks manual");
+    audio.suspend_output();
+    audio
+        .set_bus_layout(filtered(false))
+        .expect("replace layout while suspended");
+    assert!(audio.resume_output());
+    let resumed_level = level(&mut audio);
+    assert!(
+        (resumed_level - open_level).abs() <= open_level * 0.1,
+        "the authored 8 kHz cutoff is back: {resumed_level} vs open {open_level}"
+    );
 }

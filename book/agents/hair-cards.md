@@ -81,3 +81,12 @@ material that enables hair, the lobes add a highlight, the ramp darkens the tip,
 draw, and the shadow follows the alpha test. `REGIA_PREVIEW=/tmp/hair` also writes the
 look-dev fan (hair off and on). `--test hair_cards_warm` checks that no pipeline is created
 after warm-up.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+render.hair_get {"entity": 4294967297}
+```

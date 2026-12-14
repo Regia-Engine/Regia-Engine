@@ -889,3 +889,315 @@ fn a_same_count_registry_rebuild_reads_the_reloaded_component() {
         state.failures()
     );
 }
+
+/// Reflected resource that probes whether `AppTypeRegistry` is still read-locked when
+/// `patch_binding_sync` reads its field (`try_write` fails without blocking if any read guard is
+/// held on this thread).
+#[derive(Resource, TypePath)]
+struct LockProbeResource {
+    kpa: f32,
+    registry: AppTypeRegistry,
+    unlocked_reads: std::sync::atomic::AtomicUsize,
+    locked_reads: std::sync::atomic::AtomicUsize,
+}
+
+impl LockProbeResource {
+    fn new(kpa: f32, registry: AppTypeRegistry) -> Self {
+        Self {
+            kpa,
+            registry,
+            unlocked_reads: std::sync::atomic::AtomicUsize::new(0),
+            locked_reads: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    fn counts(&self) -> (usize, usize) {
+        use std::sync::atomic::Ordering;
+        (
+            self.unlocked_reads.load(Ordering::SeqCst),
+            self.locked_reads.load(Ordering::SeqCst),
+        )
+    }
+}
+
+/// Reflected component with the same non-blocking `AppTypeRegistry::try_write` probe.
+#[derive(Component, TypePath)]
+struct LockProbeComponent {
+    kpa: f32,
+    registry: AppTypeRegistry,
+    unlocked_reads: std::sync::atomic::AtomicUsize,
+    locked_reads: std::sync::atomic::AtomicUsize,
+}
+
+impl LockProbeComponent {
+    fn new(kpa: f32, registry: AppTypeRegistry) -> Self {
+        Self {
+            kpa,
+            registry,
+            unlocked_reads: std::sync::atomic::AtomicUsize::new(0),
+            locked_reads: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    fn counts(&self) -> (usize, usize) {
+        use std::sync::atomic::Ordering;
+        (
+            self.unlocked_reads.load(Ordering::SeqCst),
+            self.locked_reads.load(Ordering::SeqCst),
+        )
+    }
+}
+
+macro_rules! impl_lock_probe_reflect {
+    ($ty:ident, $data:path) => {
+        impl regia_ecs::reflect::Typed for $ty {
+            fn type_info() -> &'static regia_ecs::reflect::TypeInfo {
+                static CELL: regia_ecs::reflect::utility::NonGenericTypeInfoCell =
+                    regia_ecs::reflect::utility::NonGenericTypeInfoCell::new();
+                CELL.get_or_set(|| {
+                    regia_ecs::reflect::TypeInfo::Struct(
+                        regia_ecs::reflect::structs::StructInfo::new::<Self>(&[
+                            regia_ecs::reflect::NamedField::new::<f32>("kpa"),
+                        ]),
+                    )
+                })
+            }
+        }
+
+        impl regia_ecs::reflect::PartialReflect for $ty {
+            fn get_represented_type_info(&self) -> Option<&'static regia_ecs::reflect::TypeInfo> {
+                Some(<Self as regia_ecs::reflect::Typed>::type_info())
+            }
+
+            fn into_partial_reflect(self: Box<Self>) -> Box<dyn regia_ecs::reflect::PartialReflect> {
+                self
+            }
+
+            fn as_partial_reflect(&self) -> &dyn regia_ecs::reflect::PartialReflect {
+                self
+            }
+
+            fn as_partial_reflect_mut(&mut self) -> &mut dyn regia_ecs::reflect::PartialReflect {
+                self
+            }
+
+            fn try_into_reflect(
+                self: Box<Self>,
+            ) -> Result<Box<dyn regia_ecs::reflect::Reflect>, Box<dyn regia_ecs::reflect::PartialReflect>>
+            {
+                Ok(self)
+            }
+
+            fn try_as_reflect(&self) -> Option<&dyn regia_ecs::reflect::Reflect> {
+                Some(self)
+            }
+
+            fn try_as_reflect_mut(&mut self) -> Option<&mut dyn regia_ecs::reflect::Reflect> {
+                Some(self)
+            }
+
+            fn try_apply(
+                &mut self,
+                _value: &dyn regia_ecs::reflect::PartialReflect,
+            ) -> Result<(), regia_ecs::reflect::ApplyError> {
+                Ok(())
+            }
+
+            fn reflect_ref(&self) -> regia_ecs::reflect::ReflectRef<'_> {
+                regia_ecs::reflect::ReflectRef::Struct(self)
+            }
+
+            fn reflect_mut(&mut self) -> regia_ecs::reflect::ReflectMut<'_> {
+                regia_ecs::reflect::ReflectMut::Struct(self)
+            }
+
+            fn reflect_owned(self: Box<Self>) -> regia_ecs::reflect::ReflectOwned {
+                regia_ecs::reflect::ReflectOwned::Struct(self)
+            }
+        }
+
+        impl regia_ecs::reflect::Reflect for $ty {
+            fn into_any(self: Box<Self>) -> Box<dyn std::any::Any> {
+                self
+            }
+
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+
+            fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+                self
+            }
+
+            fn into_reflect(self: Box<Self>) -> Box<dyn regia_ecs::reflect::Reflect> {
+                self
+            }
+
+            fn as_reflect(&self) -> &dyn regia_ecs::reflect::Reflect {
+                self
+            }
+
+            fn as_reflect_mut(&mut self) -> &mut dyn regia_ecs::reflect::Reflect {
+                self
+            }
+
+            fn set(
+                &mut self,
+                value: Box<dyn regia_ecs::reflect::Reflect>,
+            ) -> Result<(), Box<dyn regia_ecs::reflect::Reflect>> {
+                Err(value)
+            }
+        }
+
+        impl regia_ecs::reflect::FromReflect for $ty {
+            fn from_reflect(_reflect: &dyn regia_ecs::reflect::PartialReflect) -> Option<Self> {
+                None
+            }
+        }
+
+        impl regia_ecs::reflect::structs::Struct for $ty {
+            fn field(&self, name: &str) -> Option<&dyn regia_ecs::reflect::PartialReflect> {
+                if name != "kpa" {
+                    return None;
+                }
+                use std::sync::atomic::Ordering;
+                if self.registry.0.internal.try_write().is_ok() {
+                    self.unlocked_reads.fetch_add(1, Ordering::SeqCst);
+                } else {
+                    self.locked_reads.fetch_add(1, Ordering::SeqCst);
+                }
+                Some(&self.kpa)
+            }
+
+            fn field_mut(&mut self, name: &str) -> Option<&mut dyn regia_ecs::reflect::PartialReflect> {
+                (name == "kpa").then_some(&mut self.kpa)
+            }
+
+            fn field_at(&self, index: usize) -> Option<&dyn regia_ecs::reflect::PartialReflect> {
+                (index == 0).then(|| self.field("kpa")).flatten()
+            }
+
+            fn field_at_mut(&mut self, index: usize) -> Option<&mut dyn regia_ecs::reflect::PartialReflect> {
+                (index == 0).then_some(&mut self.kpa)
+            }
+
+            fn name_at(&self, index: usize) -> Option<&str> {
+                (index == 0).then_some("kpa")
+            }
+
+            fn index_of_name(&self, name: &str) -> Option<usize> {
+                (name == "kpa").then_some(0)
+            }
+
+            fn field_len(&self) -> usize {
+                1
+            }
+
+            fn iter_fields(&self) -> regia_ecs::reflect::structs::FieldIter<'_> {
+                regia_ecs::reflect::structs::FieldIter::new(self)
+            }
+        }
+
+        impl regia_ecs::reflect::GetTypeRegistration for $ty {
+            fn get_type_registration() -> regia_ecs::reflect::TypeRegistration {
+                let mut reg = regia_ecs::reflect::TypeRegistration::of::<Self>();
+                reg.register_type_data::<regia_ecs::reflect::ReflectFromPtr, Self>();
+                reg.register_type_data::<$data, Self>();
+                reg
+            }
+        }
+    };
+}
+
+impl_lock_probe_reflect!(LockProbeResource, regia_ecs::reflect::ReflectResource);
+impl_lock_probe_reflect!(LockProbeComponent, regia_ecs::reflect::ReflectComponent);
+
+/// `patch_binding_sync` drops its `AppTypeRegistry` read guard before calling `World::get_reflect`
+/// or reading reflected fields, so a writer waiting on another thread cannot cause a same-thread
+/// nested-read deadlock.
+#[test]
+fn patch_binding_sync_drops_type_registry_read_guard_before_reading_fields() {
+    let text = r#"(
+        version: 3,
+        name: "lock_probe",
+        parameters: [
+            (
+                name: "res_pressure",
+                min: 0.0,
+                max: 10.0,
+                smoothing_secs: 0.0,
+                binding: Some((
+                    source: resource,
+                    component: "LockProbeResource",
+                    field: "kpa",
+                    scale: 1.5,
+                    offset: 1.0,
+                )),
+            ),
+            (
+                name: "comp_pressure",
+                min: 0.0,
+                max: 10.0,
+                smoothing_secs: 0.0,
+                binding: Some((
+                    source: component,
+                    component: "LockProbeComponent",
+                    field: "kpa",
+                    scale: 0.5,
+                    offset: 0.0,
+                )),
+            ),
+        ],
+        layers: [(name: "hiss", sound: Some("dc"))],
+    )"#;
+    let def = AudioPatchDef::from_ron(text).expect("parses");
+    let patch = AudioPatch::from_def(def, resolve_with(HashMap::from([("dc", clip(vec![0.5; 64]))])))
+        .expect("resolves");
+    let mut world = World::new();
+    let registry = AppTypeRegistry::default();
+    {
+        let mut guard = registry.write();
+        guard.register::<LockProbeResource>();
+        guard.register::<LockProbeComponent>();
+    }
+    world.insert_resource(registry.clone());
+    world.insert_resource(LockProbeResource::new(4.0, registry.clone()));
+    let mut audio = headless();
+    let id = audio.spawn_patch(patch).expect("spawns");
+    world.insert_resource(audio);
+    let entity = world
+        .spawn((
+            LockProbeComponent::new(4.0, registry),
+            AudioPatchSource { patch: id },
+        ))
+        .id();
+
+    // Run twice to cover both the initial cache rebuild and the steady-state early-out.
+    patch_binding_sync(&mut world);
+    patch_binding_sync(&mut world);
+
+    let params = &world.resource::<Audio>().patch_state()[0].parameters;
+    assert!(
+        (params[0].target - 7.0).abs() < 1e-6,
+        "resource target should be 7.0, got {}",
+        params[0].target
+    );
+    assert!(
+        (params[1].target - 2.0).abs() < 1e-6,
+        "component target should be 2.0, got {}",
+        params[1].target
+    );
+    assert_eq!(
+        world.resource::<LockProbeResource>().counts(),
+        (2, 0),
+        "AppTypeRegistry read guard must be dropped before read_resource_field / World::get_reflect"
+    );
+    assert_eq!(
+        world
+            .get::<LockProbeComponent>(entity)
+            .expect("component present")
+            .counts(),
+        (2, 0),
+        "AppTypeRegistry read guard must be dropped before read_component_field"
+    );
+}

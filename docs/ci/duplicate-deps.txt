@@ -19,7 +19,7 @@ darling_macro | v0.21.3, v0.24.1 | follows darling: enumset_derive 0.21 vs rmcp-
 downcast-rs | v1.2.1, v2.0.2 | bevy_reflect and parry3d cap 1.x; wayland-backend uses 2.x — with upstream releases
 float-cmp | v0.10.0, v0.9.0 | Retained v0.2.20 baseline: strict-num 0.1.1 uses 0.9; meshopt 0.6.2 uses 0.10. Wait for a compatible strict-num update.
 font-types | v0.11.3, v0.12.6 | epaint/egui font stack 0.11 vs cosmic-text 0.12 — resolves with the GPU/UI group bump (docs/03 § 2)
-getrandom | v0.2.17, v0.3.4, v0.4.3 | rand 0.8 caps 0.2; ahash/snow/uuid use 0.3; ring uses 0.4 — each follows its parent
+getrandom | v0.2.17, v0.3.4, v0.4.3 | rand 0.8 caps 0.2; ahash/uuid use 0.3; snow 0.10.3 and ring use 0.4 — each follows its parent
 glam | v0.32.1, v0.33.12 | transform-gizmo-egui (editor) pulls 0.32; runtime crates resolve 0.33.12 only (check-versions green) — not a coupling defect; drops when the gizmo crate moves
 harfrust | v0.12.0, v0.5.2 | follows the font-types split: epaint 0.5 line vs cosmic-text 0.12 line — with the GPU/UI group bump
 hash32 | v0.2.1, v0.3.1 | heapless 0.7 caps hash32 0.2; heapless 0.8 uses 0.3 — with postcard's heapless move
@@ -50,10 +50,11 @@ spin | v0.12.3, v0.9.9 | bevy_platform and heapless 0.7 cap 0.9; heapless 0.8 us
 strum | v0.27.2, v0.28.0 | openusd (import-usd, a9b97d669; deny.toml skip) uses 0.28; the other users stay on 0.27 — with their next releases
 strum_macros | v0.27.2, v0.28.0 | follows strum: openusd 0.28 vs the other users' 0.27
 syn | v2.0.119, v3.0.6 | bevy and the older derive crates cap 2.x; newer derive crates use 3.x — with upstream releases
+synstructure | v0.13.2, v0.14.0 | asn1-rs-derive (wtransport) caps 0.13 while yoke-derive/zerofrom-derive (icu) use 0.14 — with upstream releases
 thiserror | v1.0.69, v2.0.21 | calloop, ndk and smithay-client-toolkit (winit stack) cap 1.x; the workspace uses 2 — with the winit move
 thiserror-impl | v1.0.69, v2.0.21 | follows thiserror: winit stack 1.x vs workspace 2.x
 webpki-roots | v0.26.11, v1.0.10 | ureq 2.12 keeps the 0.26 shim next to rustls's 1.x line — with ureq
-windows-sys | v0.52.0, v0.59.0, v0.60.2, v0.61.2 | pulled by workspace on some targets/features; unifies with upstream moves - recorded by the all-features ratchet (fixrev-03-k)
+windows-sys | v0.52.0, v0.60.2, v0.61.2 | pulled by workspace on some targets/features; unifies with upstream moves - recorded by the all-features ratchet (fixrev-03-k)
 windows-targets | v0.52.6, v0.53.5 | pulled by workspace on some targets/features; unifies with upstream moves - recorded by the all-features ratchet (fixrev-03-k)
 windows_x86_64_msvc | v0.52.6, v0.53.1 | pulled by workspace on some targets/features; unifies with upstream moves - recorded by the all-features ratchet (fixrev-03-k)
 zerocopy | v0.7.35, v0.8.59 | pulled by workspace on some targets/features; unifies with upstream moves - recorded by the all-features ratchet (fixrev-03-k)

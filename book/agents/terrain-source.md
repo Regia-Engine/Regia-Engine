@@ -349,9 +349,13 @@ The changed-sample count of the preview is the count the apply makes.
 job then ends `cancelled`) or drops a staged import at once; it answers
 `changed_assets: false`. No file, height or undo entry changes.
 
-An applied import is recorded by terrain (the level terrain's layers path, else the
-entity) in `<state>/terrain_sources.json` (editor state, not a content format):
-the source parameters and the conversions. `editor.terrain_source_reimport { entity? }`
+An applied import is recorded by terrain: the source parameters and the conversions. A
+level terrain is keyed by its layers path and recorded in `<project>/config/terrain_sources.json`,
+which is kept with the project in version control (tool config, not packaged with the game),
+so another checkout can reimport it. A terrain with no level file is keyed by its entity and
+recorded in `<state>/terrain_sources.json`, because the key means something only in the
+session that applied it. A level terrain's record left in `<state>/terrain_sources.json` is
+still read, and the next apply moves it to the project file. `editor.terrain_source_reimport { entity? }`
 starts the recorded import again through the same preview and guards and answers
 `{ job, state, source, conversion }`; the recorded conversions apply without being
 chosen again. A terrain with no record answers `terrain_source_no_record`. Saving the
@@ -667,3 +671,16 @@ every step with and without an earlier pair, north-up and hillshade invariants, 
 pixels and the schema. `cargo test -p regia_editor --test terrain_overview_job`
 drives the editor job through the dispatcher with `play.wait_until` and `play.expect`,
 a channel-gated worker and no wall-clock waits.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+editor.terrain_overview_start {"path": "<path>", "output": "<output>"}
+editor.terrain_overview_status
+editor.terrain_source_cancel
+editor.terrain_source_reimport {"entity": 4294967301}
+editor.terrain_source_status
+```

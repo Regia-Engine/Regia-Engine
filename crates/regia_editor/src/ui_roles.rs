@@ -203,6 +203,110 @@ pub fn lighten(color: Color32, amount: f32) -> Color32 {
     Color32::from_rgba_unmultiplied(enc(out[0]), enc(out[1]), enc(out[2]), a)
 }
 
+/// The lowest WCAG 2.x contrast of the opaque `fg` against any of `backgrounds` (infinite for none).
+#[must_use]
+pub fn min_contrast(fg: Color32, backgrounds: &[Color32]) -> f32 {
+    backgrounds
+        .iter()
+        .map(|&bg| crate::a11y_audit::contrast_ratio(fg, bg))
+        .fold(f32::INFINITY, f32::min)
+}
+
+/// `fg` moved along OKLab lightness ([`lighten`], hue and chroma kept within gamut) by the
+/// smallest step that gives at least `required` contrast against every color in `backgrounds`.
+/// A color that already passes is returned unchanged. The search first moves away from the
+/// backgrounds' mean luminance, then the other way; when no lightness passes it returns the
+/// lightness with the highest worst-case contrast. Steps are 0.005 of OKLab lightness, so the
+/// cost is at most 400 conversions per call.
+#[must_use]
+pub fn fit_contrast(fg: Color32, backgrounds: &[Color32], required: f32) -> Color32 {
+    if backgrounds.is_empty() || min_contrast(fg, backgrounds) >= required {
+        return fg;
+    }
+    let lum = crate::a11y_audit::relative_luminance;
+    let mean = backgrounds.iter().map(|&bg| lum(bg)).sum::<f32>() / backgrounds.len() as f32;
+    let away = if lum(fg) >= mean { 1.0 } else { -1.0 };
+    let mut best = (min_contrast(fg, backgrounds), fg);
+    for sign in [away, -away] {
+        for step in 1..=200u16 {
+            let candidate = lighten(fg, sign * f32::from(step) * 0.005);
+            let ratio = min_contrast(candidate, backgrounds);
+            if ratio >= required {
+                return candidate;
+            }
+            if ratio > best.0 {
+                best = (ratio, candidate);
+            }
+        }
+    }
+    best.1
+}
+
+/// Moves the bridged foreground tokens in lightness until each meets WCAG AA against every surface
+/// it is drawn on: text and text accents 4.5:1 against the ground, raised, panel, well and widget
+/// fills; the control outline, hover outline, play-session tints and graph pin colors 3:1 against
+/// the surfaces. Then `on_signal` is fitted to the fitted `signal`, the viewport's selection
+/// outline takes the fitted accent and the rotate ring the fitted warning color, so the overlay
+/// highlight follows the theme while the axis and icon hues keep their meaning.
+fn fit_to_surfaces(t: &mut ThemeTokens) {
+    use crate::a11y_audit::{NON_TEXT_AA, TEXT_AA};
+    let w = t.widgets;
+    let surfaces = [
+        t.ground, t.raised, t.panel, t.well, w.idle, w.hover, w.pressed, w.open,
+    ];
+    let fills = [t.ground, t.raised, t.panel, t.well];
+    let text = |c: Color32| fit_contrast(c, &surfaces, TEXT_AA);
+    let shape = |c: Color32| fit_contrast(c, &fills, NON_TEXT_AA);
+    for slot in [
+        &mut t.text,
+        &mut t.strong,
+        &mut t.muted,
+        &mut t.signal,
+        &mut t.warn,
+        &mut t.error,
+    ] {
+        *slot = text(*slot);
+    }
+    let w = &mut t.widgets;
+    for slot in [
+        &mut w.button_text,
+        &mut w.hover_text,
+        &mut w.open_text,
+        &mut w.link,
+    ] {
+        *slot = text(*slot);
+    }
+    if w.edge.a() > 0 {
+        w.edge = shape(w.edge);
+    }
+    w.hover_line = shape(w.hover_line);
+    let a = &mut t.accents;
+    for slot in [
+        &mut a.active,
+        &mut a.select,
+        &mut a.alert,
+        &mut a.ok,
+        &mut a.unsaved,
+        &mut a.error_text,
+        &mut a.log_error,
+        &mut a.log_warn,
+        &mut a.log_info,
+    ] {
+        *slot = text(*slot);
+    }
+    a.play_mode = shape(a.play_mode);
+    a.play_server = shape(a.play_server);
+    for slot in &mut a.play_clients {
+        *slot = shape(*slot);
+    }
+    for slot in &mut t.data_kinds {
+        *slot = shape(*slot);
+    }
+    t.on_signal = fit_contrast(t.on_signal, &[t.signal], TEXT_AA);
+    t.overlay.selection_outline = t.signal;
+    t.overlay.gizmo_ring = t.warn;
+}
+
 /// Flattens a translucent role color over the opaque `ground` (the editor's contrast and fill
 /// colors are opaque).
 fn flatten(color: Color32, ground: Color32) -> Color32 {
@@ -221,10 +325,13 @@ impl ThemeTokens {
     /// and warnings `color.warning`, errors `color.danger`, passes `color.success` and information
     /// `color.info`. ADR-8585 adds the control outline (`color.border-strong`, which also turns on the
     /// 2 px focus ring), the lit edge for a dark or light panel, and flattens translucent roles over
-    /// the panel. Fonts and the flat look are the default look's (the brand's). Overlay, gizmo, graph
-    /// pin and play-tint colors keep their defaults, and `editor.<section>.<key>` entries override
-    /// any token (`editor.overlay.grid-major`; sections `overlay`, `widgets`, `accents`; `-` stands
-    /// for `_`).
+    /// the panel. Fonts and the flat look are the default look's (the brand's). Every foreground is
+    /// then fitted to AA contrast against the surfaces it is drawn on by a lightness-only shift
+    /// ([`fit_contrast`]): text and text accents, the control and hover outlines, the play-session
+    /// tints and the graph pin colors; the viewport selection outline and rotate ring take the
+    /// fitted accent and warning colors, and the other overlay and gizmo colors keep their
+    /// defaults. `editor.<section>.<key>` entries override any token after the fitting
+    /// (`editor.overlay.grid-major`; sections `overlay`, `widgets`, `accents`; `-` stands for `_`).
     ///
     /// # Errors
     /// When an `editor.*` role names a known section but the merge rejects it (cannot happen for
@@ -332,6 +439,7 @@ impl ThemeTokens {
             *slot = flatten(*slot, panel);
         }
         tokens.on_signal = flatten(tokens.on_signal, tokens.signal);
+        fit_to_surfaces(&mut tokens);
         let mut groups: Map<String, Value> = Map::new();
         for (name, color) in &roles.colors {
             let Some(rest) = name.strip_prefix("editor.") else {
@@ -400,7 +508,20 @@ mod tests {
         assert_eq!(t.signal, hex("#3d9df0"));
         assert_eq!(t.on_signal, hex("#0b1220"));
         assert_eq!(t.warn, hex("#e0a33a"));
-        assert_eq!(t.error, hex("#e5534b"));
+        // The danger role (#e5534b) is 4.0:1 on the overlay surface the bridge uses for `ground`
+        // and `raised`, so it is fitted in lightness (ADR-13113); the colors that pass are kept.
+        let surfaces = [
+            t.ground,
+            t.raised,
+            t.panel,
+            t.well,
+            t.widgets.idle,
+            t.widgets.hover,
+            t.widgets.pressed,
+            t.widgets.open,
+        ];
+        assert_eq!(t.error, fit_contrast(hex("#e5534b"), &surfaces, 4.5));
+        assert_ne!(t.error, hex("#e5534b"));
         assert_ne!(t.strong, t.text, "strong is a lightened text");
     }
 
@@ -408,16 +529,34 @@ mod tests {
     fn overlays_keep_their_defaults_and_widgets_and_accents_follow_the_roles() {
         let t = ThemeTokens::from_ui_roles(&UiRoles::builtin("regia-dark").expect("dark")).expect("map");
         let d = ThemeTokens::regia_default();
-        assert_eq!(t.overlay, d.overlay);
+        // The selection outline and rotate ring follow the accent and warning colors; the axis and
+        // icon hues keep their meaning (ADR-13113).
+        let mut overlay = d.overlay;
+        overlay.selection_outline = t.signal;
+        overlay.gizmo_ring = t.warn;
+        assert_eq!(t.overlay, overlay);
         assert_eq!(t.shade, d.shade);
         assert_eq!(t.flat, d.flat);
-        assert_eq!(t.data_kinds, d.data_kinds);
-        // The play tints carry session meaning, not theme roles.
-        assert_eq!(t.accents.play_mode, d.accents.play_mode);
-        assert_eq!(t.accents.play_server, d.accents.play_server);
-        assert_eq!(t.accents.play_clients, d.accents.play_clients);
-        // ADR-8585: controls have the strong border as their outline (and so the focus ring).
-        assert_eq!(t.widgets.edge, hex("#5f6b7c"));
+        // Graph pins and play tints keep their hues and are fitted to 3:1 on the fills; a default
+        // that already passes is unchanged, and the two darkest pins (#0072b2, #8c5933) are lifted.
+        let fills = [t.ground, t.raised, t.panel, t.well];
+        let shape = |c: Color32| fit_contrast(c, &fills, 3.0);
+        let pins: Vec<Color32> = d.data_kinds.iter().map(|&c| shape(c)).collect();
+        assert_eq!(t.data_kinds.to_vec(), pins);
+        let moved: Vec<usize> = (0..pins.len())
+            .filter(|&i| t.data_kinds[i] != d.data_kinds[i])
+            .collect();
+        assert_eq!(moved, vec![4, 8]);
+        assert_eq!(t.accents.play_mode, shape(d.accents.play_mode));
+        assert_eq!(t.accents.play_server, shape(d.accents.play_server));
+        let clients: Vec<Color32> = d.accents.play_clients.iter().map(|&c| shape(c)).collect();
+        assert_eq!(t.accents.play_clients.to_vec(), clients);
+        // ADR-8585: controls have the strong border as their outline (and so the focus ring),
+        // fitted to 3:1 on the overlay surface (#5f6b7c is 2.9:1 there).
+        assert_eq!(
+            t.widgets.edge,
+            fit_contrast(hex("#5f6b7c"), &[t.ground, t.raised, t.panel, t.well], 3.0)
+        );
     }
 
     /// ADR-8589: widget states and text accents map
@@ -443,26 +582,40 @@ mod tests {
             assert_eq!(t.widgets.button_text, t.text, "{name}");
             assert_eq!(t.widgets.open_text, t.text, "{name}");
             assert_eq!(t.widgets.hover_text, t.strong, "{name}");
-            assert_eq!(t.widgets.hover_line, role("color.border-strong"), "{name}");
-            assert_eq!(t.widgets.link, role("color.accent"), "{name}");
+            // Text accents are the roles fitted to 4.5:1 on every surface, outlines to 3:1 on the
+            // fills (ADR-13113); a role that already passes comes through unchanged.
+            let surfaces = [
+                t.ground,
+                t.raised,
+                t.panel,
+                t.well,
+                t.widgets.idle,
+                t.widgets.hover,
+                t.widgets.pressed,
+                t.widgets.open,
+            ];
+            let text = |r: &str| fit_contrast(flatten(role(r), t.panel), &surfaces, 4.5);
+            let fills = [t.ground, t.raised, t.panel, t.well];
+            let shape = |r: &str| fit_contrast(flatten(role(r), t.panel), &fills, 3.0);
+            assert_eq!(t.widgets.hover_line, shape("color.border-strong"), "{name}");
+            assert_eq!(t.widgets.link, text("color.accent"), "{name}");
             assert_eq!(t.widgets.code, role("color.surface-sunken"), "{name}");
-            assert_eq!(t.accents.active, role("color.warning"), "{name}");
-            assert_eq!(t.accents.select, role("color.accent"), "{name}");
-            assert_eq!(t.accents.alert, role("color.danger"), "{name}");
-            assert_eq!(t.accents.ok, role("color.success"), "{name}");
-            assert_eq!(t.accents.unsaved, role("color.warning"), "{name}");
-            assert_eq!(t.accents.error_text, role("color.danger"), "{name}");
-            assert_eq!(t.accents.log_error, role("color.danger"), "{name}");
-            assert_eq!(t.accents.log_warn, role("color.warning"), "{name}");
-            assert_eq!(t.accents.log_info, role("color.info"), "{name}");
+            assert_eq!(t.accents.active, text("color.warning"), "{name}");
+            assert_eq!(t.accents.select, text("color.accent"), "{name}");
+            assert_eq!(t.accents.alert, text("color.danger"), "{name}");
+            assert_eq!(t.accents.ok, text("color.success"), "{name}");
+            assert_eq!(t.accents.unsaved, text("color.warning"), "{name}");
+            assert_eq!(t.accents.error_text, text("color.danger"), "{name}");
+            assert_eq!(t.accents.log_error, text("color.danger"), "{name}");
+            assert_eq!(t.accents.log_warn, text("color.warning"), "{name}");
+            assert_eq!(t.accents.log_info, text("color.info"), "{name}");
         }
     }
 
     /// The brand kit's Paper runtime theme (theme format 1, extends `regia-light`; a byte copy in
     /// tests/fixtures/brand-kit) loads through regia_ui's
     /// v1 -> v2 migration with no unknown-key warning, and bridged onto the editor it draws light
-    /// controls and dark accents on its light panel: every pair of the contrast audit but the play
-    /// tints meets AA.
+    /// controls and dark accents on its light panel: every pair of the contrast audit meets AA.
     #[test]
     fn the_kit_paper_ui_theme_bridges_to_light_accents() {
         let text = include_str!("../tests/fixtures/brand-kit/piercingxx-paper.theme.ron");
@@ -497,11 +650,11 @@ mod tests {
             "light controls on a light panel, not the dark defaults: {:?}",
             t.widgets.idle
         );
-        // The play-session tints keep the default look's colors in a bridged theme (ADR-8589:
-        // they carry session meaning, not theme roles), so they are not measured here.
+        // The play-session tints keep their hues and are fitted to 3:1 on the light panel
+        // (ADR-13113), so every pair is measured.
         let failing: Vec<String> = crate::a11y_audit::editor_contrast(&t)
             .into_iter()
-            .filter(|r| !r.passes() && !r.pair.starts_with("accents.play_"))
+            .filter(|r| !r.passes())
             .map(|r| format!("{} {:.2} {} on {}", r.pair, r.ratio, r.fg, r.bg))
             .collect();
         assert!(failing.is_empty(), "{failing:#?}");
@@ -572,6 +725,19 @@ mod tests {
         let t = ThemeTokens::from_ui_roles(&roles).expect("map");
         let dark = ThemeTokens::from_ui_roles(&UiRoles::builtin("regia-dark").expect("dark")).expect("map");
         assert_eq!(t.panel, dark.panel);
-        assert_eq!(t.signal, hex("#ff0000"));
+        // The custom accent is used, fitted to 4.5:1 on the dark surfaces (pure red is 4.31:1 on
+        // the panel).
+        let surfaces = [
+            t.ground,
+            t.raised,
+            t.panel,
+            t.well,
+            t.widgets.idle,
+            t.widgets.hover,
+            t.widgets.pressed,
+            t.widgets.open,
+        ];
+        assert_eq!(t.signal, fit_contrast(hex("#ff0000"), &surfaces, 4.5));
+        assert_ne!(t.signal, hex("#ff0000"));
     }
 }

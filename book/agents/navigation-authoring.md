@@ -185,3 +185,15 @@ Params are checked before the level, so `{}` is `bad_params` even when no level 
 `regia nav bake <project> [--level NAME] [--check]` cooks the navigation cells the stream cook would write (`cook_nav_tiles`, `NavTileCache::cook_cell`, `cook_streamed_level`). `--level` matches the file name, `name.level.ron`, `name.level.d`, or the stem before those suffixes. Omit it to cook every streamed level. A named level that is present but not streamed (streaming off, or no streaming resource) is an error, `not a streamed level`. A name that matches nothing is `level not found`.
 
 `--check` cooks into a scratch directory under the project state dir and compares every written file with the cooked cache. It prints `nav bake --check: ok` when they match. It exits 1 when a file differs, when the cook wrote nothing, or when the level cannot be cooked. The difference line names a project-relative path and does not print file contents. Without `--check` the cook writes the real cooked cache and prints how many files that level wrote.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+nav.authored_links_status
+nav.bake {"scope": "level"}
+nav.bake_status
+nav.crowd_link_queues
+```

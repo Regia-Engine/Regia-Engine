@@ -383,6 +383,7 @@ pub fn display_number<T: egui::emath::Numeric>(
             if let Some(spoken) = ui.data_mut(|data| data.remove_temp::<String>(lane_name_id())) {
                 crate::a11y_bridge::name_node(&response, &spoken);
             }
+            super::field_doc::attach(ui, &response);
             if let Some(text) = committed.into_inner() {
                 ui.data_mut(|data| data.insert_temp(commit_id, ExprCommit { text, frame }));
             }
@@ -433,7 +434,9 @@ pub fn display_number<T: egui::emath::Numeric>(
         NumberDisplay::Slider => {
             let min = options.min.unwrap_or_else(|| T::from_f64(0.0));
             let max = options.max.unwrap_or_else(|| T::from_f64(1.0));
-            ui.add(egui::Slider::new(value, min..=max)).changed()
+            let response = ui.add(egui::Slider::new(value, min..=max));
+            super::field_doc::attach(ui, &response);
+            response.changed()
         }
     };
     if let Some(min) = options.min
@@ -667,7 +670,9 @@ impl InspectorPrimitive for bool {
             .filter(|_| !env.context.path().ends_with(']'))
             .map(str::to_string)
             .unwrap_or_else(|| env.field_name());
-        crate::a11y_audit::bare_checkbox(ui, self, &spoken).changed()
+        let response = crate::a11y_audit::bare_checkbox(ui, self, &spoken);
+        super::field_doc::attach(ui, &response);
+        response.changed()
     }
 }
 
@@ -700,7 +705,12 @@ impl InspectorPrimitive for String {
             ui.text_edit_singleline(self)
         };
         crate::a11y_bridge::name_node(&response, &spoken);
-        response.changed()
+        super::field_doc::attach(ui, &response);
+        let edited = response.changed();
+        // A `"loc:<key>"` value shows its text and a key picker; the context menu picks or makes keys
+        // (ADR-13389).
+        let keyed = crate::loc_panel::keys::field_tools(ui, self, &response, id);
+        edited || keyed
     }
 }
 
@@ -1228,12 +1238,12 @@ fn asset_picker(
     changed
 }
 
-/// The project-relative path (`assets/...`) an asset field value names; `None` for an empty value
-/// or a built-in primitive.
+/// The project-relative path (`assets/...`) an asset field value names; `None` for an empty value,
+/// a built-in primitive or a copy embedded in the entity (`embedded:<name>`).
 #[must_use]
 pub fn asset_rel_path(value: &str) -> Option<String> {
     let value = value.trim().replace('\\', "/");
-    if value.is_empty() || value.starts_with("builtin:") {
+    if value.is_empty() || value.starts_with("builtin:") || regia_scene::entity_data::is_embedded(&value) {
         return None;
     }
     Some(if value.starts_with("assets/") {
@@ -1374,6 +1384,42 @@ fn asset_field_buttons(
                 .request(PickerRequest::MakeUnique(context.path().to_owned()));
         }
     }
+    if regia_scene::entity_data::is_embedded(value) {
+        let label = ui.weak(tr!("ed-inspector-embedded-copy", "embedded copy"));
+        crate::a11y_audit::name(
+            label,
+            egui::WidgetType::Label,
+            &tr!(
+                "ed-inspector-is-an-embedded-copy",
+                "{ $name } is a copy stored in this entity",
+                name = name
+            ),
+        )
+        .on_hover_text(tr!(
+            "ed-inspector-embedded-copy-hover",
+            "This asset is a copy stored in the entity and saved with the level; no file holds it"
+        ));
+    } else if super::make_unique::offers_embed(&context.component, context.path(), value) {
+        let embed = ui.button(tr!("ed-inspector-embed-a-copy", "Embed a copy"));
+        let embed = crate::a11y_audit::name(
+            embed,
+            egui::WidgetType::Button,
+            &tr!(
+                "ed-inspector-embed-a-copy-of",
+                "Embed a copy of { $name } in this entity",
+                name = name
+            ),
+        )
+        .on_hover_text(tr!(
+            "ed-inspector-embed-a-copy-hover",
+            "Copy this asset into the entity and use the copy here; no new file is written"
+        ));
+        if embed.clicked() {
+            context
+                .pickers
+                .request(PickerRequest::MakeUniqueEmbedded(context.path().to_owned()));
+        }
+    }
     changed
 }
 
@@ -1504,18 +1550,28 @@ pub fn link_components(before: &[f64], after: &mut [f64], edited: usize) {
 }
 
 /// The chain toggle of a vector field: linked components scale together. Remembered per field in
-/// the user's preferences (`inspector.linked_vectors`).
+/// the user's preferences (`inspector.linked_vectors`). The spoken name carries the field's name,
+/// so the toggles of a component's vector fields (translation, scale) sound different to a reader.
 fn link_toggle(ui: &mut egui::Ui, env: &mut InspectorUi<'_>) {
     let linked = env.context.is_linked();
     let response = ui.selectable_label(linked, "\u{1f517}");
     let enabled = response.enabled();
+    let field = env.field_name();
     let spoken = if linked {
-        "Unlink components"
+        tr!(
+            "ed-inspector-impls-unlink-components",
+            "Unlink { $field } components",
+            field = field
+        )
     } else {
-        "Link components (scale together)"
+        tr!(
+            "ed-inspector-impls-link-components",
+            "Link { $field } components (scale together)",
+            field = field
+        )
     };
-    response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, enabled, linked, spoken));
-    if response.on_hover_text(spoken).clicked() {
+    response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, enabled, linked, &spoken));
+    if response.on_hover_text(&spoken).clicked() {
         env.context.toggle_link();
     }
 }

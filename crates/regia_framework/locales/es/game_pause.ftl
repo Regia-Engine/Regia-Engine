@@ -5,3 +5,5 @@ pause-hint-no-key = Elige Continuar para seguir
 pause-resume = Continuar
 pause-quit-to-menu = Salir al menú
 pause-dialog-description = El juego está en pausa. Nada se mueve en el mundo del juego hasta que continúes.
+pause-by = Pausado por { $name }
+pause-countdown = Se reanuda en { $seconds }

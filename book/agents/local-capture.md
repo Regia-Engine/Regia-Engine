@@ -104,3 +104,15 @@ clearcoat lobe.
 
 The older `ReflectionProbe`s (`capture_reflection_probe`) are coarse 64 × 32 display-referred images that
 the screen-reflection passes blend on the tiers that run them; they are unchanged.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+render.bake_local_capture {"id": 1}
+render.list_local_captures
+render.place_local_capture {"center": [0.0, 1.0, 0.0], "half_extent": [3.0, 2.0, 3.0], "id": 1}
+render.remove_local_capture {"id": 1}
+```

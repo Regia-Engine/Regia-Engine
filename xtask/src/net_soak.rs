@@ -392,7 +392,10 @@ pub fn two_host_recipe(host_a: &str, host_b: &str, seats: u16, ticks: u64, port:
          seats on {host_b}, one process each, seat 0..={last}:\n\
          \tlockstep_bot seat --bind 0.0.0.0 --server {host_a}:{port} --seat <i> --ticks {ticks} --mix bots --seed 24301\n\
          pass: the host prints `verdict PASS` and `desyncs=0`; every seat exits 0; the host prints an `upload` line.\n\
-         fail: `verdict FAIL`, a non-zero seat exit, or a missing upload line.\n"
+         fail: `verdict FAIL`, a non-zero seat exit, or a missing upload line.\n\
+         counters (ADR-11221): append `exit <code>` to each process's log, then\n\
+         \tnet_pair_soak judge --pair <name> --seats {seats} --ticks {ticks} --out <dir> --host-log host.log --seat-log <i>:<host>:seat<i>.log ...\n\
+         \tpass: crashes 0 and divergences 0.\n"
     )
 }
 

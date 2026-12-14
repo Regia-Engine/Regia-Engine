@@ -39,7 +39,7 @@ use serde::{Deserialize, Serialize};
 use super::bridge::DestructionPhysics;
 use super::plugin::Destruction;
 use super::sim::{Authority, Damage, DamageKind, DestructibleId, DestructionWorld};
-use crate::convert::{from_rapier_pose, from_rapier_vec3};
+use crate::convert::from_rapier_pose;
 use crate::world::PhysicsWorld;
 
 /// Largest [`ImpactSettings::max_hits_per_tick`] accepted.
@@ -291,11 +291,11 @@ fn measure_pairs(
     };
     let (t, r) = from_rapier_pose(own.position());
     let own_inverse = inverse_mass(physics, collider);
-    for pair in physics.narrow_phase.contact_pairs_with(collider) {
-        if !pair.has_any_active_contact() {
+    for pair in physics.contact_pairs_with(collider) {
+        if !pair.active {
             continue;
         }
-        let impulse = pair.total_impulse_magnitude();
+        let impulse = pair.total_impulse;
         if !(impulse.is_finite() && impulse > 0.0) {
             continue;
         }
@@ -311,20 +311,18 @@ fn measure_pairs(
         let mut weight = 0.0f32;
         let mut plain = Vec3::ZERO;
         let mut count = 0u32;
-        for manifold in pair.manifolds() {
-            for point in &manifold.points {
-                let local = if ours_first {
-                    point.local_p1
-                } else {
-                    point.local_p2
-                };
-                let world = t + r * from_rapier_vec3(local);
-                plain += world;
-                count += 1;
-                let w = point.data.impulse.max(0.0);
-                weighted += world * w;
-                weight += w;
-            }
+        for point in pair.points() {
+            let local = if ours_first {
+                point.local_p1
+            } else {
+                point.local_p2
+            };
+            let world = t + r * local;
+            plain += world;
+            count += 1;
+            let w = point.impulse.max(0.0);
+            weighted += world * w;
+            weight += w;
         }
         let point = if weight > 0.0 {
             weighted / weight
@@ -335,7 +333,7 @@ fn measure_pairs(
         };
         // Into the chunk: the pair's impulse vector, turned towards the chunk's centre.
         let into = centroid - point;
-        let mut direction = from_rapier_vec3(pair.total_impulse()).normalize_or_zero();
+        let mut direction = pair.total_impulse_vector.normalize_or_zero();
         if direction.dot(into) < 0.0 {
             direction = -direction;
         }

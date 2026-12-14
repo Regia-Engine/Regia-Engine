@@ -147,3 +147,12 @@ Startup precedence is player settings > packaged profile > saved or first-launch
 default. An explicit `quality.detect` overrides the package for this launch; a subsequent launch
 uses the package again unless the player saved a preset. `quality.get_detected.configuration`
 returns the same provenance. See [Packaging](../user-guide/packaging.md).
+
+<!-- example-calls (ADR-12468) -->
+## More example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+render.get_sssr_cutoff
+```

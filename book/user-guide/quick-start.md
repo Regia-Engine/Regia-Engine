@@ -7,6 +7,7 @@
 `main.rs`, three functions. It runs on the full engine (the same renderer, input, agent protocol
 and hot reload), so a quick app can grow into a full project without a rewrite
 ([Sketch → App → systems → project](sketch-to-project.md)).
+The [Glossary](../start/glossary.md) maps common terms from other tools to the Regia Engine names.
 
 ## Create it
 

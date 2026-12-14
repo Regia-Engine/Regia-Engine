@@ -143,3 +143,12 @@ world. `VehicleSnapshot::to_ron` and `from_ron` are the file form.
 Saved vehicles now write `.vehicle-snapshot.ron` v2 (ADR-4590), preserving tire relaxation and
 camber state. V1 saves read with that state zeroed; `regia upgrade-project --write` upgrades
 them and keeps the original backup. Unsupported versions retain `vehicle_snapshot_unsupported_version`.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+net.vehicles
+```

@@ -171,6 +171,13 @@ pub fn apply_mark_move(
     apply_mark_map(sequence, marks, &|time| time + delta, None)
 }
 
+/// Sets one key or section endpoint to an absolute time, preserving the exact `f32`
+/// value instead of subtracting and adding a delta. Returns the mark's new index.
+/// Uses the same atomic validation, collision and overlap rules as `apply_mark_move`.
+pub fn apply_mark_time(sequence: &mut Sequence, mark: MarkRef, time: f32) -> Result<Vec<MarkRef>, EditError> {
+    apply_mark_map(sequence, &[mark], &|_| time, None)
+}
+
 /// Scales `marks` about `pivot` by `factor` (`t' = pivot + (t - pivot) * factor`) on one validated
 /// copy (ADR-8640): keys like [`KeyBatch::Scale`] (tangent slopes divided by `factor`);
 /// a section with both its marks selected gets both ends scaled (its content stays on the clock

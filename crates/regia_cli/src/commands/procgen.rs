@@ -1081,6 +1081,44 @@ mod tests {
     }
 }
 
+/// The command line's mesh library for envelope meshes: the built-in primitives the editor's
+/// library serves to `procgen.plant_build` (`builtin:cube`, `builtin:sphere`, `builtin:plane`,
+/// the same sizes), so both resolve an envelope the same way (KI-TL-016). `None` for any other
+/// asset path, which is read from the project instead.
+fn library_envelope_mesh(asset: &str) -> Option<regia_procgen::data::MeshData> {
+    let (positions, normals, indices) = match asset.strip_prefix("builtin:")? {
+        "cube" | "sphere" => {
+            let (vertices, indices) = if asset.ends_with("cube") {
+                regia_render::box_mesh([0.5, 0.5, 0.5])
+            } else {
+                regia_render::uv_sphere(0.5, 32, 16)
+            };
+            (
+                vertices.iter().map(|v| v.position).collect(),
+                vertices.iter().map(|v| v.normal).collect(),
+                indices,
+            )
+        }
+        "plane" => (
+            vec![
+                [-0.5, 0.0, -0.5],
+                [-0.5, 0.0, 0.5],
+                [0.5, 0.0, 0.5],
+                [0.5, 0.0, -0.5],
+            ],
+            vec![[0.0, 1.0, 0.0]; 4],
+            vec![0, 1, 2, 0, 2, 3],
+        ),
+        _ => return None,
+    };
+    Some(regia_procgen::data::MeshData {
+        asset: asset.to_string(),
+        positions,
+        normals,
+        indices,
+    })
+}
+
 fn plant(args: &PlantArgs) -> Result<()> {
     use std::sync::Arc;
 
@@ -1122,11 +1160,19 @@ fn plant(args: &PlantArgs) -> Result<()> {
     };
     let subgraphs = regia_procgen::graph::collect_subgraphs_with(&graph, &overrides, &load);
     let mut snapshot = StaticSnapshot::default();
+    // The order of `procgen.plant_build` (KI-TL-016): the mesh library first, then the project
+    // file. A mesh neither has is left out, and the run fails with its own `envelope_empty`.
     for asset in regia_procgen::plant::envelope_assets(&compiled) {
-        let file = regia_core::project_path::resolve_read(&root, &asset)
-            .with_context(|| format!("envelope mesh {asset}"))?;
-        let mesh = regia_asset_pipeline::plant_export::host_load_mesh(&file, &asset)
-            .map_err(|e| anyhow::anyhow!("envelope mesh {asset}: {e}"))?;
+        let mesh = match library_envelope_mesh(&asset) {
+            Some(mesh) => mesh,
+            None => {
+                let Ok(file) = regia_core::project_path::resolve_read(&root, &asset) else {
+                    continue;
+                };
+                regia_asset_pipeline::plant_export::host_load_mesh(&file, &asset)
+                    .map_err(|e| anyhow::anyhow!("envelope mesh {asset}: {e}"))?
+            }
+        };
         snapshot.meshes.insert(asset, Arc::new(mesh));
     }
     let snapshot = Arc::new(snapshot);
@@ -1200,6 +1246,57 @@ mod plant_tests {
         };
         let err = plant(&args).expect_err("World graph");
         assert!(err.to_string().contains("procgen_wrong_domain"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// KI-TL-016 (ADR-11421): `regia procgen plant` resolves an envelope mesh the way
+    /// `procgen.plant_build` does: the mesh library first (the built-in primitives), then the
+    /// project file, and a mesh neither has fails the run with `envelope_empty` instead of a
+    /// file error before the graph runs.
+    #[test]
+    fn ki_tl_016_procgen_envelope_library() {
+        let dir = regia_test_utils::unique_temp_dir("ki-tl-016-procgen-envelope");
+        let starter = regia_procgen::plant::starter("starter/plant_bush.pgraph.ron").expect("starter");
+        let with_envelope = |asset: &str| {
+            starter
+                .replace("\"step_m\": (0.25, 1.0, 0.25)", "\"step_m\": (0.1, 1.0, 0.1)")
+                .replace(
+                    "        10: (ty: \"graph.output\"",
+                    &format!(
+                        "        11: (ty: \"plant.envelope_mesh\", settings: {{ \"asset\": \"{asset}\" }}, at: (0.0, 200.0)),\n        10: (ty: \"graph.output\""
+                    ),
+                )
+                .replace(
+                    "        (from: (8, \"out\"), to: (10, \"in\")),",
+                    "        (from: (8, \"out\"), to: (10, \"in\")),\n        (from: (11, \"out\"), to: (4, \"envelope\")),",
+                )
+        };
+        let args = |graph: PathBuf, out: &str| PlantArgs {
+            graph,
+            out: dir.join(out),
+            variants: 1,
+            seed: 3,
+            params: vec!["growth_steps=4".into()],
+            project: Some(dir.clone()),
+        };
+
+        let builtin = dir.join("cube.pgraph.ron");
+        let text = with_envelope("builtin:cube");
+        assert!(text.contains("plant.envelope_mesh"), "{text}");
+        std::fs::write(&builtin, &text).expect("write");
+        plant(&args(builtin, "cube")).expect("a built-in envelope from the mesh library");
+        assert!(dir.join("cube/plant_bush_0.glb").is_file());
+
+        let missing = dir.join("missing.pgraph.ron");
+        std::fs::write(&missing, with_envelope("meshes/no_such.glb")).expect("write");
+        let err = format!(
+            "{:#}",
+            plant(&args(missing, "missing")).expect_err("no such mesh")
+        );
+        assert!(
+            err.contains("envelope_empty") || err.contains("the host has no such mesh"),
+            "the run's own code, as procgen.plant_build: {err}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

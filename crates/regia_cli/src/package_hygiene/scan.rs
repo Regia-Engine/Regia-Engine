@@ -4,8 +4,12 @@
 //! Literals and bounded patterns slide a window whose overlap is one byte shorter than the
 //! widest pattern, which is enough to contain any match of that width (the standard exact-match
 //! window; see the ADR-8244 provenance row). Unbounded patterns run on the whole input when it
-//! fits in the memory budget and otherwise fail closed. A mapped pak is not charged; an owned
-//! pak and each decoded entry are, and they are not retained together past the budget.
+//! fits in the memory budget. Over the budget, the built-in secret signatures stream through
+//! their bounded forms (ADR-11422, KI-TL-031): a form matches at exactly the start offsets of the
+//! signature, and where a form cannot decide, its doubt pattern records a `not_proven` finding
+//! instead of reporting the signature absent. Any other unbounded rule still fails closed. A
+//! mapped pak is not charged; an owned pak and each decoded entry are, and they are not retained
+//! together past the budget.
 
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -15,11 +19,15 @@ use std::time::SystemTime;
 
 use regia_asset::AssetId;
 use regia_asset::pak::{PakError, PakReader};
+use regia_asset::pak_seal::ContentKey;
 
 use super::policy::Compiled;
 use super::{AuditError, Finding, Policy, Report};
 
 pub(super) mod artifact;
+
+/// Finding `source` of a signature the bounded scan could not decide (KI-TL-021, ADR-11422).
+pub(super) const NOT_PROVEN: &str = "not_proven";
 
 struct Resident {
     current: u64,
@@ -59,7 +67,12 @@ enum Slot {
 
 enum Plan {
     Whole,
-    Stream { window: usize, overlap: usize },
+    /// `forms`: unbounded built-ins run through their bounded streaming forms (KI-TL-031).
+    Stream {
+        window: usize,
+        overlap: usize,
+        forms: bool,
+    },
     Refuse(&'static str),
 }
 
@@ -74,6 +87,8 @@ struct View<'a> {
     bos: bool,
     eos: bool,
     names: bool,
+    /// Unbounded built-ins use their bounded streaming forms in this view (KI-TL-031).
+    forms: bool,
 }
 
 /// Public display data only. Exact paths stay in traversal and allowance arguments.
@@ -94,6 +109,8 @@ impl Location {
 
 struct Scan<'a> {
     policy: &'a Policy,
+    /// Optional content key used to unseal encrypted `.fpak` files (ADR-13703).
+    content_key: Option<&'a ContentKey>,
     rules: Compiled,
     /// Default-policy matchers. Path redaction does not depend on which rules the owner enabled.
     privacy: Compiled,
@@ -103,6 +120,9 @@ struct Scan<'a> {
     resident: Resident,
     work: u64,
     seen: Vec<String>,
+    /// First doubt-pattern hit per rule in the current stream (rule id, offset). Flushed as a
+    /// `not_proven` finding at the end of the stream when the rule's form never matched.
+    doubts: Vec<(String, usize)>,
     local_review: &'a mut dyn FnMut(&str, &str),
     published: HashMap<String, Location>,
     /// Final-artifact state (ADR-8348). `None` for a staging-tree audit.
@@ -110,11 +130,16 @@ struct Scan<'a> {
 }
 
 impl<'a> Scan<'a> {
-    fn new(policy: &'a Policy, local_review: &'a mut dyn FnMut(&str, &str)) -> Result<Self, AuditError> {
+    fn new(
+        policy: &'a Policy,
+        content_key: Option<&'a ContentKey>,
+        local_review: &'a mut dyn FnMut(&str, &str),
+    ) -> Result<Self, AuditError> {
         let rules = Compiled::new(policy)?;
         let policy_digest = rules.digest.clone();
         let mut scan = Scan {
             policy,
+            content_key,
             rules,
             privacy: Compiled::new(&Policy::default())?,
             report: Report {
@@ -126,6 +151,7 @@ impl<'a> Scan<'a> {
             resident: Resident { current: 0, peak: 0 },
             work: 0,
             seen: Vec::new(),
+            doubts: Vec::new(),
             local_review,
             published: HashMap::new(),
             artifact: None,
@@ -147,9 +173,10 @@ impl<'a> Scan<'a> {
 pub(super) fn tree(
     root: &Path,
     policy: &Policy,
+    content_key: Option<&ContentKey>,
     local_review: &mut dyn FnMut(&str, &str),
 ) -> Result<Report, AuditError> {
-    let mut scan = Scan::new(policy, local_review)?;
+    let mut scan = Scan::new(policy, content_key, local_review)?;
     let root_loc = scan.publish(".")?;
     let meta = std::fs::symlink_metadata(root)
         .map_err(|_| scan.fail_loc("package_hygiene_io", &root_loc, "read_error"))?;
@@ -182,7 +209,27 @@ fn format_error(err: &PakError) -> bool {
             | PakError::TocDecode(_)
             | PakError::HashMismatch { .. }
             | PakError::Corrupt { .. }
+            | PakError::Sealed(_)
     )
+}
+
+fn open_pak_bytes(
+    data: Vec<u8>,
+    rel: &str,
+    len: u64,
+    content_key: Option<&ContentKey>,
+) -> Result<PakReader, PakError> {
+    if regia_asset::pak_seal::is_sealed(&data) {
+        let key = content_key.ok_or(regia_asset::pak_seal::SealError::NoKey)?;
+        let plain = regia_asset::pak_seal::unseal(&data, key)?;
+        drop(data);
+        if regia_asset::pak_seal::is_sealed(&plain) {
+            return Err(PakError::BadMagic);
+        }
+        let plain_len = plain.len() as u64;
+        return PakReader::from_bytes(plain, rel, plain_len);
+    }
+    PakReader::from_bytes(data, rel, len)
 }
 
 impl Scan<'_> {
@@ -460,16 +507,29 @@ impl Scan<'_> {
         match self.plan(size) {
             Plan::Refuse(reason) => Err(self.fail("package_hygiene_limit", rel, reason)),
             Plan::Whole => self.read_whole(file, rel, size),
-            Plan::Stream { window, overlap } => self.stream_reader(file, rel, size, window, overlap, 0),
+            Plan::Stream {
+                window,
+                overlap,
+                forms,
+            } => self.stream_reader(file, rel, size, (window, overlap, forms), 0),
         }
     }
 
     fn plan(&self, size: u64) -> Plan {
         let Some(width) = self.max_content_width() else {
-            if size > self.policy.max_memory_bytes {
-                return Plan::Refuse("unbounded_regex");
+            if size <= self.policy.max_memory_bytes {
+                return Plan::Whole;
             }
-            return Plan::Whole;
+            // KI-TL-031: the built-in secret signatures stream through their bounded forms.
+            // When a form cannot stream inside the budget the reason stays `unbounded_regex`.
+            return match self.max_form_width().and_then(|width| self.stride(width).ok()) {
+                Some((window, overlap)) => Plan::Stream {
+                    window,
+                    overlap,
+                    forms: true,
+                },
+                None => Plan::Refuse("unbounded_regex"),
+            };
         };
         if width as u64 > self.policy.max_memory_bytes {
             if size <= self.policy.max_memory_bytes {
@@ -477,25 +537,51 @@ impl Scan<'_> {
             }
             return Plan::Refuse("pattern_wider_than_memory");
         }
+        match self.stride(width) {
+            Ok((window, overlap)) => Plan::Stream {
+                window,
+                overlap,
+                forms: false,
+            },
+            Err(reason) => Plan::Refuse(reason),
+        }
+    }
+
+    /// Window and overlap for streamed rules at most `width` bytes wide.
+    fn stride(&self, width: usize) -> Result<(usize, usize), &'static str> {
+        if width as u64 > self.policy.max_memory_bytes {
+            return Err("pattern_wider_than_memory");
+        }
         let window_u = self
             .policy
             .scan_window_bytes
             .max(width as u64)
             .min(self.policy.max_memory_bytes);
         let Some(window) = usize::try_from(window_u).ok() else {
-            return Plan::Refuse("memory_budget");
+            return Err("memory_budget");
         };
         let overlap = width.saturating_sub(1);
         if window <= overlap {
-            return Plan::Refuse("pattern_wider_than_memory");
+            return Err("pattern_wider_than_memory");
         }
-        Plan::Stream { window, overlap }
+        Ok((window, overlap))
     }
 
     fn max_content_width(&self) -> Option<usize> {
         let mut width = 0usize;
         for slot in self.content_slots() {
             let rule = self.matcher(slot).and_then(|matcher| matcher.stream_width())?;
+            width = width.max(rule);
+        }
+        Some(width)
+    }
+
+    /// Widest streamed rule when unbounded built-ins use their bounded forms; `None` when any
+    /// content rule has neither a stream width nor a form.
+    fn max_form_width(&self) -> Option<usize> {
+        let mut width = 0usize;
+        for slot in self.content_slots() {
+            let rule = self.matcher(slot).and_then(|matcher| matcher.form_width())?;
             width = width.max(rule);
         }
         Some(width)
@@ -526,8 +612,7 @@ impl Scan<'_> {
         mut reader: impl Read,
         rel: &str,
         size: u64,
-        window: usize,
-        overlap: usize,
+        (window, overlap, forms): (usize, usize, bool),
         base: u64,
     ) -> Result<(), AuditError> {
         if size == 0 {
@@ -546,7 +631,8 @@ impl Scan<'_> {
         let window = window.clamp(1, size_usize);
         let overlap = overlap.min(window.saturating_sub(1));
         self.seen.clear();
-        let slots = self.stream_slots();
+        self.doubts.clear();
+        let slots = self.stream_slots(forms);
         self.with_buffer(window as u64, rel, |scan| {
             let mut buf = Vec::new();
             regia_core::memory::fallible(|| buf.try_reserve_exact(window))
@@ -580,6 +666,7 @@ impl Scan<'_> {
                         bos: origin == base,
                         eos,
                         names: false,
+                        forms,
                     },
                     &slots,
                 )?;
@@ -595,6 +682,7 @@ impl Scan<'_> {
                 origin += stride as u64;
                 filled = keep;
             }
+            scan.flush_doubts(rel)?;
             let mut extra = [0u8; 1];
             let n = reader
                 .read(&mut extra)
@@ -617,10 +705,12 @@ impl Scan<'_> {
     }
 
     fn open_pak(&mut self, path: &Path, rel: &str) -> Result<OpenedPak, AuditError> {
-        if pak_owned_reads() {
+        // Sealed paks are decrypted whole into memory (never mapped), so they go through the
+        // budget-checked owned read path instead of bypassing `max_memory_bytes` (ADR-13703).
+        if pak_owned_reads() || regia_asset::pak_seal::is_sealed_file(path) {
             return self.read_owned_pak(path, rel);
         }
-        match PakReader::open(path) {
+        match PakReader::open_with_key(path, self.content_key) {
             Ok(mut pak) => {
                 pak.set_max_entry_bytes(self.policy.max_file_bytes);
                 Ok(OpenedPak { pak, charged: 0 })
@@ -664,7 +754,7 @@ impl Scan<'_> {
             self.resident.release(len);
             return Err(self.fail("package_hygiene_io", rel, "changed_file"));
         }
-        match PakReader::from_bytes(data, rel, len) {
+        match open_pak_bytes(data, rel, len, self.content_key) {
             Ok(mut pak) => {
                 pak.set_max_entry_bytes(self.policy.max_file_bytes);
                 Ok(OpenedPak { pak, charged: len })
@@ -752,6 +842,7 @@ impl Scan<'_> {
                 bos: true,
                 eos: true,
                 names: true,
+                forms: false,
             },
             &slots,
         )
@@ -773,6 +864,7 @@ impl Scan<'_> {
                 bos: true,
                 eos: true,
                 names,
+                forms: false,
             },
             &slots,
         )
@@ -796,12 +888,18 @@ impl Scan<'_> {
         slots
     }
 
-    fn stream_slots(&self) -> Vec<Slot> {
+    fn stream_slots(&self, forms: bool) -> Vec<Slot> {
         self.content_slots()
             .into_iter()
             .filter(|slot| {
                 self.matcher(*slot)
-                    .and_then(|matcher| matcher.stream_width())
+                    .and_then(|matcher| {
+                        if forms {
+                            matcher.form_width()
+                        } else {
+                            matcher.stream_width()
+                        }
+                    })
                     .is_some()
             })
             .collect()
@@ -829,9 +927,18 @@ impl Scan<'_> {
 
     fn scan_slots(&mut self, path: &str, view: View<'_>, slots: &[Slot]) -> Result<(), AuditError> {
         for slot in slots {
+            let mut doubt_hit = None;
             let found = match self.matcher(*slot) {
                 Some(matcher) if !self.seen.iter().any(|seen| seen == &matcher.id) => {
-                    let local = if view.bos && view.eos {
+                    let local = if view.forms && matcher.stream_width().is_none() {
+                        let hit = matcher.find_form(view.bytes);
+                        if hit.is_none()
+                            && let Some(doubt) = matcher.find_doubt(view.bytes)
+                        {
+                            doubt_hit = Some((matcher.id.clone(), doubt));
+                        }
+                        hit
+                    } else if view.bos && view.eos {
                         matcher.find_in(view.bytes)
                     } else {
                         matcher.find_in_window(view.bytes, view.bos, view.eos)
@@ -840,6 +947,12 @@ impl Scan<'_> {
                 }
                 _ => None,
             };
+            if let Some((id, doubt)) = doubt_hit
+                && !self.doubts.iter().any(|(seen, _)| seen == &id)
+            {
+                let offset = usize::try_from(view.origin.saturating_add(doubt as u64)).unwrap_or(usize::MAX);
+                self.doubts.push((id, offset));
+            }
             let Some((id, local)) = found else {
                 continue;
             };
@@ -852,7 +965,25 @@ impl Scan<'_> {
         Ok(())
     }
 
+    /// A rule whose bounded form never matched but whose doubt pattern did cannot be proven
+    /// absent: record `not_proven` at the first doubt offset (KI-TL-021, KI-TL-031).
+    fn flush_doubts(&mut self, path: &str) -> Result<(), AuditError> {
+        for (id, offset) in std::mem::take(&mut self.doubts) {
+            if self.seen.iter().any(|seen| seen == &id) {
+                continue;
+            }
+            self.seen.push(id.clone());
+            self.record_as(path, &id, offset, NOT_PROVEN)?;
+        }
+        Ok(())
+    }
+
     fn record(&mut self, path: &str, id: &str, offset: usize, names: bool) -> Result<(), AuditError> {
+        let source = if names { "name" } else { "content" };
+        self.record_as(path, id, offset, source)
+    }
+
+    fn record_as(&mut self, path: &str, id: &str, offset: usize, source: &str) -> Result<(), AuditError> {
         if self.allowed(path, id) {
             self.report.allowed_findings = self.report.allowed_findings.saturating_add(1);
             return Ok(());
@@ -863,7 +994,6 @@ impl Scan<'_> {
                 return Err(self.fail("package_hygiene_path", path, "path"));
             }
         };
-        let source = if names { "name" } else { "content" };
         // A final-artifact location can be scanned in several residual segments; keep the first.
         if self.artifact.is_some()
             && self

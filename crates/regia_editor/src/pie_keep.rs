@@ -24,7 +24,7 @@ use crate::engine::ecs::prelude::*;
 use regia_ecs::reflect::{AppTypeRegistry, ReflectComponent};
 
 /// Component types never copied back: derived from what is copied, or identity.
-const SKIPPED_TYPE_SUFFIXES: [&str; 7] = [
+pub(crate) const SKIPPED_TYPE_SUFFIXES: [&str; 7] = [
     "::GlobalTransform",
     "::PreviousGlobalTransform",
     "::EntityGuid",

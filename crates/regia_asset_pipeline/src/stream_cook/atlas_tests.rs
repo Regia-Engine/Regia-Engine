@@ -146,6 +146,40 @@ const PINNED: &[(&str, &str)] = &[
     ),
 ];
 
+/// Rewrites the cook in `dir` as it was with cooked scene version 1: the always-loaded set and
+/// every cell blob carry their scene at version 1, and the index records the rewritten blobs'
+/// hashes. Version 2 (ADR-15140) changes only that leading number for a scene without prefab
+/// overrides, so the result is byte-identical to a version 1 cook and older pins still apply.
+pub(super) fn rewrite_at_cooked_scene_v1(dir: &std::path::Path, level: LevelId) {
+    let always_path = dir.join(cooked_file_name(always_loaded_id(level)));
+    let bytes = std::fs::read(&always_path).expect("always-loaded set");
+    let mut always = regia_world::format::always_loaded_from_bytes(&bytes, level).expect("always-loaded set");
+    assert_eq!(always.format_version, COOKED_SCENE_VERSION);
+    always.format_version = 1;
+    std::fs::write(
+        &always_path,
+        always_loaded_to_bytes(level, &always).expect("encode"),
+    )
+    .expect("write");
+
+    let index_path = dir.join(cooked_file_name(world_index_id(level)));
+    let bytes = std::fs::read(&index_path).expect("index");
+    let mut index = WorldIndex::from_bytes(&bytes, level).expect("index");
+    for record in &mut index.cells {
+        let blob_path = dir.join(cooked_file_name(record.blob));
+        let bytes = std::fs::read(&blob_path).expect("cell blob");
+        let mut blob = CellBlob::from_bytes(&bytes, record.blob, &record.blob_hash).expect("cell blob");
+        assert_eq!(blob.scene.format_version, COOKED_SCENE_VERSION);
+        blob.scene.format_version = 1;
+        let rewritten = blob.to_bytes(record.blob, record.deps.clone()).expect("encode");
+        assert_eq!(rewritten.len(), bytes.len(), "only the scene version changes");
+        record.blob_hash = *blake3::hash(&rewritten).as_bytes();
+        std::fs::write(&blob_path, rewritten).expect("write");
+    }
+    index.content_hash = WorldIndex::hash_cells(&index.cells);
+    std::fs::write(&index_path, index.to_bytes().expect("encode")).expect("write");
+}
+
 /// The always-loaded set of the pin fixture before ADR-2483, and with `LevelStreaming`'s two atlas
 /// fields (at their defaults) in its reflected resource.
 const ALWAYS_LOADED_BEFORE: &str = "e3a19404e0985cb37cfeb481b938408877f051aea33668c2c6d7c823a80b5b35";
@@ -164,6 +198,7 @@ fn a_level_with_the_atlas_off_cooks_byte_identical_to_before() {
     )
     .expect("cook")
     .expect("streamed");
+    rewrite_at_cooked_scene_v1(&dir, lvl());
     let index_file = cooked_file_name(world_index_id(lvl()));
     let mut hashes = atlas_pin_hashes(&dir);
     for (name, hash) in &mut hashes {

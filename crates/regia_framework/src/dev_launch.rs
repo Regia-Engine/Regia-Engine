@@ -17,7 +17,8 @@
 //! - `t<token>`: the one-time agent token the editor made for this launch ([`check_token`]);
 //! - `h<hex>`: the dev host's address (its text as lowercase hex) for a device that has no port
 //!   forward (iOS, spec 140 § 6.5): the game's agent server then listens on the interface that
-//!   reaches that host and accepts only that peer. A private address only ([`is_private_lan_address`]).
+//!   reaches that host and accepts only that peer. A private address only ([`is_private_lan_address`]);
+//! - `r<port>` and `k<token>`: the opted-in host cooked-cache endpoint (adb reverse).
 //!
 //! `p` and `t` come together or not at all; `h` needs them. [`DevLaunch::decode`] refuses anything else (unknown
 //! tags, repeated fields, uppercase hex, a level that leaves `assets/`, a short token).
@@ -57,10 +58,11 @@ pub const MAX_TOKEN_LEN: usize = 128;
 /// The lowest port a dev launch may name for the game's agent server.
 pub const MIN_PORT: u16 = 1024;
 
-/// The agent transport of a dev launch: the device-side loopback port the game's agent server
-/// binds and the token it accepts. The editor forwards a host port to `port` (`adb forward`).
-/// With `host` set (iOS, no forward) the server listens on the device's LAN address instead and
-/// accepts only `host` (spec 140 § 6.5).
+/// A loopback capability of a dev launch. The agent binds this device port (`adb forward`);
+/// remote assets use the device-side port of an `adb reverse` mapping to the editor host.
+/// With `host` set (iOS agent, no forward) the agent server listens on the device's LAN address
+/// instead and accepts only `host` (spec 140 § 6.5); the remote-assets endpoint never carries a
+/// host (encoding ignores it there).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DevAgent {
     /// The loopback port on the device (the LAN port when `host` is set).
@@ -81,6 +83,8 @@ pub struct DevLaunch {
     pub args: Vec<String>,
     /// The agent transport, when the editor wants to reach the game.
     pub agent: Option<DevAgent>,
+    /// Opted-in cooked-cache endpoint reached through adb reverse (dev-assets builds only).
+    pub remote_assets: Option<DevAgent>,
 }
 
 /// Why an encoded dev launch was refused.
@@ -98,7 +102,7 @@ pub enum DevLaunchError {
     Level,
     /// Too many arguments, or one with a NUL.
     Arguments,
-    /// The port is not a decimal in `1024..=65535`.
+    /// A loopback port is not a decimal in `1024..=65535`.
     Port,
     /// The token is not 32..=128 lowercase hex digits.
     Token,
@@ -106,6 +110,8 @@ pub enum DevLaunchError {
     AgentIncomplete,
     /// The dev host is not an IP address on a private network ([`is_private_lan_address`]).
     Host,
+    /// A remote cache port without its token, or its token without a port.
+    RemoteIncomplete,
 }
 
 impl DevLaunchError {
@@ -123,6 +129,7 @@ impl DevLaunchError {
             Self::Token => "dev_launch_bad_token",
             Self::AgentIncomplete => "dev_launch_agent_incomplete",
             Self::Host => "dev_launch_bad_host",
+            Self::RemoteIncomplete => "dev_launch_remote_incomplete",
         }
     }
 }
@@ -136,7 +143,7 @@ impl std::fmt::Display for DevLaunchError {
             Self::Hex(c) => format!("{c:?} in a hex value (lowercase hex of UTF-8 bytes only)"),
             Self::Level => "the start level is not a relative path under assets/".to_owned(),
             Self::Arguments => format!("more than {MAX_ARGUMENTS} arguments, or one with a NUL"),
-            Self::Port => format!("the agent port is not a number in {MIN_PORT}..=65535"),
+            Self::Port => format!("the loopback port is not a number in {MIN_PORT}..=65535"),
             Self::Token => {
                 format!("the agent token is not {MIN_TOKEN_LEN}..={MAX_TOKEN_LEN} lowercase hex digits")
             }
@@ -147,6 +154,7 @@ impl std::fmt::Display for DevLaunchError {
                 "the dev host is not an IP address on a private network (RFC 1918, link-local or IPv6 ULA)"
                     .to_owned()
             }
+            Self::RemoteIncomplete => "a remote cache port and token come together".to_owned(),
         };
         write!(f, "{}: {what}", self.code())
     }
@@ -255,7 +263,10 @@ impl DevLaunch {
     /// Whether the launch asks for nothing (no extra needed).
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.start_level.is_none() && self.args.is_empty() && self.agent.is_none()
+        self.start_level.is_none()
+            && self.args.is_empty()
+            && self.agent.is_none()
+            && self.remote_assets.is_none()
     }
 
     /// The extra's value: `v1` and the fields, only `0-9`, `a-z` and `.` (module docs).
@@ -292,6 +303,13 @@ impl DevLaunch {
                 out.push_str(&hex(host.to_string().as_bytes()));
             }
         }
+        if let Some(remote) = &self.remote_assets {
+            if remote.port < MIN_PORT {
+                return Err(DevLaunchError::Port);
+            }
+            check_token(&remote.token)?;
+            out.push_str(&format!(".r{}.k{}", remote.port, remote.token));
+        }
         if out.len() > MAX_ENCODED_LEN {
             return Err(DevLaunchError::TooLong);
         }
@@ -313,6 +331,7 @@ impl DevLaunch {
         }
         let mut out = Self::default();
         let (mut port, mut token, mut host) = (None, None, None);
+        let (mut remote_port, mut remote_token) = (None, None);
         for field in fields {
             let mut chars = field.chars();
             let tag = chars.next().ok_or_else(|| DevLaunchError::Field(String::new()))?;
@@ -338,6 +357,18 @@ impl DevLaunch {
                         .ok_or(DevLaunchError::Port)?;
                     port = Some(parsed);
                 }
+                'r' if remote_port.is_none() => {
+                    let parsed = (!value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()))
+                        .then(|| value.parse::<u16>().ok())
+                        .flatten()
+                        .filter(|p| *p >= MIN_PORT)
+                        .ok_or(DevLaunchError::Port)?;
+                    remote_port = Some(parsed);
+                }
+                'k' if remote_token.is_none() => {
+                    check_token(value)?;
+                    remote_token = Some(value.to_owned());
+                }
                 't' if token.is_none() => {
                     check_token(value)?;
                     token = Some(value.to_owned());
@@ -352,6 +383,15 @@ impl DevLaunch {
             (Some(port), Some(token), host) => Some(DevAgent { port, token, host }),
             (None, None, None) => None,
             _ => return Err(DevLaunchError::AgentIncomplete),
+        };
+        out.remote_assets = match (remote_port, remote_token) {
+            (Some(port), Some(token)) => Some(DevAgent {
+                port,
+                token,
+                host: None,
+            }),
+            (None, None) => None,
+            _ => return Err(DevLaunchError::RemoteIncomplete),
         };
         Ok(out)
     }
@@ -459,6 +499,42 @@ mod tests {
 
     const TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
+    #[test]
+    fn parity_16_p300() {
+        let text = format!("v1.r47812.k{TOKEN}");
+        let launch = DevLaunch::decode(&text);
+        assert!(
+            launch.is_ok(),
+            "remote cooked-cache opt-in must decode: {launch:?}"
+        );
+        assert_eq!(launch.expect("remote launch").encode().expect("encode"), text);
+    }
+
+    #[test]
+    fn remote_cache_intent_requires_one_complete_valid_pair() {
+        for text in ["v1.r47812".to_owned(), format!("v1.k{TOKEN}")] {
+            assert_eq!(DevLaunch::decode(&text), Err(DevLaunchError::RemoteIncomplete));
+        }
+        for text in [
+            format!("v1.r47812.r47813.k{TOKEN}"),
+            format!("v1.r47812.k{TOKEN}.k{TOKEN}"),
+            format!("v1.r80.k{TOKEN}"),
+            "v1.r47812.kguessable".to_owned(),
+        ] {
+            assert!(DevLaunch::decode(&text).is_err(), "{text}");
+        }
+        let launch = DevLaunch {
+            remote_assets: Some(DevAgent {
+                port: 47812,
+                token: TOKEN.into(),
+                host: None,
+            }),
+            ..Default::default()
+        };
+        assert!(!launch.is_empty());
+        assert_eq!(DevLaunch::decode(&launch.encode().expect("encode")), Ok(launch));
+    }
+
     fn full() -> DevLaunch {
         DevLaunch {
             start_level: Some("levels/town square.level.ron".into()),
@@ -473,6 +549,7 @@ mod tests {
                 token: TOKEN.into(),
                 host: None,
             }),
+            remote_assets: None,
         }
     }
 

@@ -88,9 +88,11 @@ regia package --server --platform linux --dry-run
 regia package --server --platform linux
 ```
 
-The dry run prints what the content filter keeps. The package has no window, renderer, or audio. The game crate needs a `server` feature, as [Packaging](../../user-guide/packaging.md) shows. `--server --platform android` (and macOS, which is not a package platform) exits 2 with `server_platform_unsupported`.
+The dry run prints what the content filter keeps. The package has no window, renderer, or audio. The game crate needs a `server` feature, as [Packaging](../../user-guide/packaging.md) shows. `--server --platform android` (and macOS, which is not a dedicated-server package platform) exits 2 with `server_platform_unsupported`.
 
-`--format app` is rejected on every platform. macOS is testing-only and has no app-bundle package (ADR-264).
+`--format app` (an `.app` bundle) is for macOS and iOS only, and both package on a Mac: macOS takes `app` or `dmg`
+(the default), iOS takes `app` (the default) or `ipa`. Linux, Windows and Android refuse it. See
+[macOS](../../user-guide/macos.md#package-a-game) and [iOS](../../user-guide/ios.md).
 
 ## 7. Check the bytes
 

@@ -869,6 +869,9 @@ fn build_tile(
             ..collider.offset
         },
         sensor: collider.sensor,
+        role: collider.role,
+        // A complex query shape does not tile; terrain queries use the tile shapes.
+        query_shape: None,
         friction: collider.friction,
         restitution: collider.restitution,
         density: collider.density,
@@ -880,16 +883,21 @@ fn build_tile(
     };
     // Out-of-domain material numbers are substituted here as for any collider; not counted,
     // as every tile of one terrain would count the same field again.
-    let (builder, _) = crate::step::build_rapier_collider(&tile, layers)?;
+    let (builder, _) = crate::backend::rapier::build_rapier_collider(&tile, layers)?;
     let PhysicsWorld {
         bodies,
         colliders,
         collider_entities,
+        query_only,
         ..
     } = physics;
     let handle = colliders.insert_with_parent(builder.build(), body, bodies);
     // A hit on a tile is a hit on the terrain.
     collider_entities.insert(handle, entity);
+    if tile.effective_role() == Some(crate::components::ColliderRole::QueryOnly) {
+        let category = layers.interaction_groups(&tile.layer).memberships.bits();
+        query_only.insert(handle, category);
+    }
     Some(handle)
 }
 
@@ -1046,6 +1054,9 @@ fn build_piece(
         shape,
         offset: collider.offset,
         sensor: collider.sensor,
+        role: collider.role,
+        // A complex query shape does not tile; terrain queries use the tile shapes.
+        query_shape: None,
         friction: collider.friction,
         restitution: collider.restitution,
         density: collider.density,
@@ -1055,15 +1066,20 @@ fn build_piece(
         active_events: collider.active_events,
         contact_force_threshold: collider.contact_force_threshold,
     };
-    let (builder, _) = crate::step::build_rapier_collider(&piece, layers)?;
+    let (builder, _) = crate::backend::rapier::build_rapier_collider(&piece, layers)?;
     let PhysicsWorld {
         bodies,
         colliders,
         collider_entities,
+        query_only,
         ..
     } = physics;
     let handle = colliders.insert_with_parent(builder.build(), body, bodies);
     collider_entities.insert(handle, entity);
+    if piece.effective_role() == Some(crate::components::ColliderRole::QueryOnly) {
+        let category = layers.interaction_groups(&piece.layer).memberships.bits();
+        query_only.insert(handle, category);
+    }
     Some(handle)
 }
 
@@ -1078,8 +1094,10 @@ fn remove_tile(physics: &mut PhysicsWorld, handle: RapierColliderHandle) {
         soft_bodies,
         collider_entities,
         removed_awaiting_step,
+        query_only,
         ..
     } = physics;
+    query_only.remove(&handle);
     let sensor = colliders.get(handle).map(|c| c.is_sensor());
     if colliders.contains(handle) {
         colliders.remove(handle, islands, bodies, soft_bodies, true);

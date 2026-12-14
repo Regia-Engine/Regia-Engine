@@ -221,6 +221,7 @@ pub mod normal_map;
 pub mod ocean;
 pub mod ocean_foam;
 mod ocean_gpu;
+pub mod outline;
 pub mod plugin;
 pub mod query;
 pub mod sea_state;
@@ -240,6 +241,9 @@ pub use mesh::{WaterMesh, WaterVertex, build_mesh};
 pub use ocean::{FftOcean, OceanFrame, OceanSpectrum, OceanTables, WaveMode};
 pub use ocean_gpu::{
     OCEAN_PASS_NAME, OceanCost, OceanGridError, OceanMaps, check_ocean_grid, ocean_binding_bytes,
+};
+pub use outline::{
+    MAX_OUTLINE_HOLES, MAX_OUTLINE_POINTS, OutlineTriangulation, triangulate_outline, validate_outline,
 };
 pub use plugin::{
     TerrainWater, WaterPlugin, WaterRendererWarm, WaterSettings, WaterState, terrain_plane_body,
@@ -336,10 +340,43 @@ pub enum WaterBodyError {
     /// `caustics.shaft_steps` is not 0 or 8 to 16 (ADR-2432).
     #[error("caustics.shaft_steps must be 0 or 8 to 16, got {0}")]
     ShaftSteps(u32),
+    /// An outline lake needs at least three boundary points (ADR-11579).
+    #[error("an outline lake needs at least 3 points, got {0}")]
+    OutlineTooFewPoints(usize),
+    /// An outline lake exceeds [`outline::MAX_OUTLINE_POINTS`] vertices across outer and holes.
+    #[error("outline lake has {got} vertices (at most {max})")]
+    OutlineTooManyPoints {
+        /// Vertices given.
+        got: usize,
+        /// Most allowed.
+        max: usize,
+    },
+    /// An outline lake exceeds [`outline::MAX_OUTLINE_HOLES`] island holes.
+    #[error("outline lake has {got} holes (at most {max})")]
+    OutlineTooManyHoles {
+        /// Holes given.
+        got: usize,
+        /// Most allowed.
+        max: usize,
+    },
+    /// An outline lake is degenerate (coincident points, zero area or untriangulable).
+    #[error("degenerate lake outline: {0}")]
+    OutlineDegenerate(&'static str),
+    /// An outline lake's outer boundary crosses or touches itself.
+    #[error("lake outline self-intersects")]
+    OutlineSelfIntersects,
+    /// An island hole of an outline lake is invalid.
+    #[error("lake outline hole {index} is invalid: {reason}")]
+    OutlineInvalidHole {
+        /// Zero-based index of the hole.
+        index: usize,
+        /// Why it was refused.
+        reason: &'static str,
+    },
 }
 
 /// One centerline point of a ribbon water body.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Reflect)]
 pub struct RibbonPoint {
     /// World position of the water surface on the centerline (y is the surface height).
     pub position: [f32; 3],
@@ -354,7 +391,7 @@ pub struct RibbonPoint {
 }
 
 /// The shape of a water body.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Reflect)]
 #[serde(rename_all = "snake_case")]
 pub enum WaterShape {
     /// A level surface: a lake, a pond or the sea. The plane is a rectangle the terrain clips.
@@ -372,10 +409,24 @@ pub enum WaterShape {
         /// Centerline points from the source downstream. The water flows from the first to the last.
         points: Vec<RibbonPoint>,
     },
+    /// A level lake or pond bounded by a closed horizontal outline and optional island holes
+    /// (ADR-11579).
+    Outline {
+        /// Water surface height (m).
+        level: f32,
+        /// Closed outer shoreline in world `(x, z)` coordinates (m), at least 3 vertices, non-self-intersecting.
+        outline: Vec<[f32; 2]>,
+        /// Optional island holes inside the outer shoreline, each a closed `(x, z)` ring.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        holes: Vec<Vec<[f32; 2]>>,
+        /// Surface drift (m/s) along x and z; zero for still water.
+        #[serde(default)]
+        flow: [f32; 2],
+    },
 }
 
 /// How a body of water looks. Absorption and scattering are per meter of water crossed.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Reflect)]
 #[serde(default)]
 pub struct WaterLook {
     /// Beer–Lambert absorption coefficient per channel (1/m). Pure water absorbs red most.
@@ -508,7 +559,7 @@ impl WaterLook {
 
 /// A rock or post that breaks the flow: the surface stands in waves upstream of it and trails a
 /// V-shaped wake downstream. Applies to every body it sits in.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Reflect)]
 pub struct WaterObstacle {
     /// World position; x and z place it (y is ignored).
     pub position: [f32; 3],
@@ -524,7 +575,7 @@ fn one() -> f32 {
 }
 
 /// A thin shelf of ice along the edges, where the water is shallow and slow.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Reflect)]
 #[serde(default)]
 pub struct IceShelf {
     /// How far the shelf reaches in from a ribbon's bank (m).
@@ -564,8 +615,12 @@ impl IceShelf {
     }
 }
 
-/// A body of water drawn by the runtime frame (ADR-1399).
-#[derive(Component, Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// A body of water drawn by the runtime frame (ADR-1399). Its shape is in world space; it is a
+/// reflected scene component (scene format v16, ADR-12507), so a level saves the bodies placed in
+/// the editor. The default is a still 10 x 10 m plane at the world origin with the default
+/// [`WaterLook`].
+#[derive(Component, Debug, Clone, PartialEq, Serialize, Deserialize, Reflect)]
+#[reflect(Component, Default, Clone)]
 pub struct WaterBody {
     /// Plane or ribbon.
     pub shape: WaterShape,
@@ -597,6 +652,15 @@ pub struct WaterBody {
 
 fn default_manning() -> f32 {
     0.035
+}
+
+/// Half the side of the default [`WaterBody`] plane (m).
+pub const DEFAULT_WATER_HALF_EXTENT: f32 = 5.0;
+
+impl Default for WaterBody {
+    fn default() -> Self {
+        Self::plane([0.0; 3], [DEFAULT_WATER_HALF_EXTENT; 2], WaterLook::default())
+    }
 }
 
 #[cfg(test)]
@@ -633,6 +697,38 @@ impl WaterBody {
     pub fn ribbon(points: Vec<RibbonPoint>, look: WaterLook) -> Self {
         Self {
             shape: WaterShape::Ribbon { points },
+            look,
+            obstacles: Vec::new(),
+            ice: None,
+            manning_n: default_manning(),
+            swell: None,
+            ocean: None,
+            parked_ocean: None,
+        }
+    }
+
+    /// A level lake or pond bounded by a closed horizontal outline (ADR-11579).
+    #[must_use]
+    pub fn outline(level: f32, outline: Vec<[f32; 2]>, look: WaterLook) -> Self {
+        Self::outline_with_holes(level, outline, Vec::new(), look)
+    }
+
+    /// A level lake or pond bounded by a closed outer outline and optional island `holes`
+    /// (ADR-11579).
+    #[must_use]
+    pub fn outline_with_holes(
+        level: f32,
+        outline: Vec<[f32; 2]>,
+        holes: Vec<Vec<[f32; 2]>>,
+        look: WaterLook,
+    ) -> Self {
+        Self {
+            shape: WaterShape::Outline {
+                level,
+                outline,
+                holes,
+                flow: [0.0, 0.0],
+            },
             look,
             obstacles: Vec::new(),
             ice: None,
@@ -688,6 +784,20 @@ impl WaterBody {
                         }
                     }
                 }
+            }
+            WaterShape::Outline {
+                level,
+                outline,
+                holes,
+                flow,
+            } => {
+                if !level.is_finite() {
+                    return Err(WaterBodyError::NotFinite("outline.level"));
+                }
+                for f in flow {
+                    range("outline.flow", *f, -MAX_FLOW_SPEED, MAX_FLOW_SPEED)?;
+                }
+                outline::validate_outline(outline, holes)?;
             }
         }
         self.look.validate()?;
@@ -749,7 +859,7 @@ impl WaterBody {
     ) -> Option<WaterSurface> {
         #[cfg(test)]
         SURFACE_ON_CALLS.with(|calls| calls.set(calls.get() + 1));
-        let plane_shore = if matches!(self.shape, WaterShape::Plane { .. }) {
+        let plane_shore = if matches!(self.shape, WaterShape::Plane { .. } | WaterShape::Outline { .. }) {
             shore
         } else {
             None
@@ -834,10 +944,19 @@ impl WaterBody {
         if under.is_some_and(|b| b.depth <= 0.0) {
             return None;
         }
+        let outline_dist = match &self.shape {
+            WaterShape::Outline { outline, holes, .. } => {
+                Some(outline::distance_to_boundary(outline, holes, x, z))
+            }
+            _ => None,
+        };
         let (depth, shore_distance) = match under {
             // Wet here, so at least 0 (depth and distance cross zero up to half a texel apart).
-            Some(b) => (Some(b.depth), Some(b.distance.max(0.0))),
-            None => (None, None),
+            Some(b) => {
+                let d = b.distance.max(0.0);
+                (Some(b.depth), Some(outline_dist.map_or(d, |od| d.min(od))))
+            }
+            None => (None, outline_dist),
         };
         Some(WaterSurface {
             height: p.surface_height,
@@ -1007,6 +1126,11 @@ impl WaterBody {
                 }
                 x >= lo_x && x <= hi_x && z >= lo_z && z <= hi_z
             }
+            WaterShape::Outline { outline, .. } => {
+                outline::outline_bounds_xz(outline).is_some_and(|[lo_x, lo_z, hi_x, hi_z]| {
+                    x >= lo_x - pad && x <= hi_x + pad && z >= lo_z - pad && z <= hi_z + pad
+                })
+            }
         }
     }
 
@@ -1076,6 +1200,16 @@ impl WaterBody {
                 }
                 (lo, hi)
             }
+            WaterShape::Outline { level, outline, .. } => {
+                let pad = 1.0e-3;
+                match outline::outline_bounds_xz(outline) {
+                    Some([lo_x, lo_z, hi_x, hi_z]) => (
+                        [lo_x - pad, *level - pad, lo_z - pad],
+                        [hi_x + pad, *level + pad, hi_z + pad],
+                    ),
+                    None => ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]),
+                }
+            }
         }
     }
 
@@ -1126,6 +1260,19 @@ impl WaterBody {
                 })
             }
             WaterShape::Ribbon { .. } => self.ribbon_at(x, z).map(|(point, _)| point),
+            WaterShape::Outline {
+                level,
+                outline,
+                holes,
+                flow,
+            } => outline::contains(outline, holes, x, z).then_some(WaterPoint {
+                surface_height: *level,
+                flow: *flow,
+                lateral: 0.0,
+                half_width: f32::INFINITY,
+                depth: None,
+                distance_along: 0.0,
+            }),
         }
     }
 
@@ -1314,7 +1461,7 @@ pub fn tier_for_preset(preset: regia_render::RenderProfilePreset) -> WaterTier {
 }
 
 /// How much work the water does per pixel.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize, Reflect)]
 #[serde(rename_all = "snake_case")]
 pub enum WaterTier {
     /// Alpha-blended over the frame: absorption from depth, sky and sun reflection, wet banks, one
@@ -1546,6 +1693,94 @@ mod tests {
         assert_eq!(p.surface_height, 2.0);
         assert_eq!(p.speed(), 0.0);
         assert!(body.probe(11.0, 0.0).is_none());
+    }
+
+    #[test]
+    fn outline_lake_covers_the_polygon() {
+        // Right triangle (0, 0)-(8.5, 0)-(0, 8.5) at level 4. Cell centers sit on a 1 m grid at
+        // half-integer coordinates, so x + z is a whole number and no center lies on an edge.
+        let body = WaterBody::outline(4.0, vec![[0.0, 0.0], [8.5, 0.0], [0.0, 8.5]], WaterLook::lake());
+        assert!(body.validate().is_ok());
+        let mut wet = 0u32;
+        let mut dry = 0u32;
+        for i in -1..9 {
+            for j in -1..9 {
+                let x = i as f32 + 0.5;
+                let z = j as f32 + 0.5;
+                let inside = x >= 0.0 && z >= 0.0 && x + z <= 8.5;
+                match body.probe(x, z) {
+                    Some(point) => {
+                        assert!(inside, "cell ({x}, {z}) is wet outside the triangle");
+                        assert_eq!(point.surface_height, 4.0);
+                        wet += 1;
+                    }
+                    None => {
+                        assert!(!inside, "cell ({x}, {z}) is dry inside the triangle");
+                        dry += 1;
+                    }
+                }
+            }
+        }
+        assert!(wet > 0 && dry > 0, "wet {wet} dry {dry}");
+    }
+
+    #[test]
+    fn outline_l_shape_surface_probe_raycast_and_ron_round_trip() {
+        let outer = vec![
+            [0.0, 0.0],
+            [12.0, 0.0],
+            [12.0, 6.0],
+            [6.0, 6.0],
+            [6.0, 12.0],
+            [0.0, 12.0],
+        ];
+        let island = vec![[1.5, 1.5], [4.5, 1.5], [4.5, 4.5], [1.5, 4.5]];
+        let mut body = WaterBody::outline_with_holes(3.0, outer, vec![island], WaterLook::lake());
+        if let WaterShape::Outline { flow, .. } = &mut body.shape {
+            *flow = [0.2, -0.1];
+        }
+        assert!(body.validate().is_ok());
+        let clock = WaterClock::default();
+
+        // Wet arm hits probe, surface and raycast.
+        let s = body.surface(9.0, 3.0, &clock).expect("wet arm");
+        assert_eq!(s.height, 3.0);
+        assert_eq!(s.normal, [0.0, 1.0, 0.0]);
+        assert_eq!(s.velocity, [0.2, 0.0, -0.1]);
+        assert!(s.shore_distance.is_some_and(|d| (d - 3.0).abs() < 1.0e-4));
+        let hit = body
+            .raycast([9.0, 8.0, 3.0], [0.0, -1.0, 0.0], 20.0, &clock)
+            .expect("raycast hits wet arm");
+        assert!((hit.point[1] - 3.0).abs() < 1.0e-3);
+
+        // Concave bay (inside AABB, outside outline) misses probe, surface and raycast.
+        assert!(body.probe(9.0, 9.0).is_none());
+        assert!(body.surface(9.0, 9.0, &clock).is_none());
+        assert!(
+            body.raycast([9.0, 8.0, 9.0], [0.0, -1.0, 0.0], 20.0, &clock)
+                .is_none()
+        );
+
+        // Island hole misses probe, surface and raycast.
+        assert!(body.probe(3.0, 3.0).is_none());
+        assert!(body.surface(3.0, 3.0, &clock).is_none());
+        assert!(
+            body.raycast([3.0, 8.0, 3.0], [0.0, -1.0, 0.0], 20.0, &clock)
+                .is_none()
+        );
+
+        // Swell and ocean are refused on outline lakes (plane-only).
+        let mut with_swell = body.clone();
+        with_swell.swell = Some(Swell::open_sea([1.0, 0.0], 0.5, 10.0, 2));
+        assert_eq!(with_swell.validate(), Err(WaterBodyError::SwellNeedsPlane));
+        let mut with_ocean = body.clone();
+        with_ocean.ocean = Some(FftOcean::default());
+        assert_eq!(with_ocean.validate(), Err(WaterBodyError::OceanNeedsPlane));
+
+        // RON round-trip preserves exact shape and holes.
+        let text = ron::to_string(&body).expect("serialize outline body");
+        let back: WaterBody = ron::from_str(&text).expect("deserialize outline body");
+        assert_eq!(back, body);
     }
 
     #[test]

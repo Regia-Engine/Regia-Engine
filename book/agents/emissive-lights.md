@@ -133,3 +133,12 @@ that must fit, trace and gather the same dense mesh. Worker tests wait on its re
 compare the completed lights with the synchronous result. They do not require the host to schedule
 the worker within a time or frame budget. The 1 ms admission cutoff remains a product limit;
 measured `cpu_ms` remains useful for investigating hashing, copies and host scheduling.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+render.emissive_lights
+```

@@ -360,6 +360,7 @@ fn bt_edit_method(world: &mut World, params: &Value) -> Result<Value, RpcError> 
     }
     if let Some(s) = select {
         let count = editor.doc.nodes.len();
+        editor.ui.clipboard_selection.clear();
         editor.selected = match usize::try_from(s) {
             Ok(n) if n < count => Some(n),
             Ok(_) => {

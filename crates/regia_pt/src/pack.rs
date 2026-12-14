@@ -1675,6 +1675,7 @@ pub(crate) fn quads_as_meshes(scene: &PtScene) -> PtScene {
             positions: p.to_vec(),
             normals: vec![n; 4],
             uvs: vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
+            uv2: Vec::new(),
             colors: Vec::new(),
             tangents: Vec::new(),
             // Counter-clockwise about `u × v`: the winding normal is the emitting face.
@@ -1804,6 +1805,7 @@ mod tests {
             ],
             normals: vec![[0.0, 1.0, 0.0]; 4],
             uvs: vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
+            uv2: Vec::new(),
             colors: Vec::new(),
             tangents: Vec::new(),
             indices: vec![0, 1, 2, 0, 2, 3],

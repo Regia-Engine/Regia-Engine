@@ -82,8 +82,9 @@ Methods that act on a node (`ui.click`, `ui.focus`, `ui.set_value`) need the fil
   a translation: `found: false` for a locale means that locale lacks the key.
 
 `ui.click`, `ui.focus`, `ui.type`, `ui.set_value` and `ui.set_locale` change state: they need the `edit_scene` permission and
-are refused with `F0012` in a read-only session before anything is queued. `ui.query` and `ui.state` are
-always allowed.
+are refused with `F0012` in a read-only session before anything is queued. `ui.query`, `ui.state` and `ui.resolve` do not
+change state: they need the `read` permission (granted by default, and denied with `F0012` when an explicit profile omits
+`read`).
 
 ## Waiting
 
@@ -195,7 +196,7 @@ navigation are unchanged.
   `Click` is delivered to the interactable node there on the next frame. The reply is `{root, uv, px,
   distance, node, clicked, occluded, occluder_distance}`.
 
-`ui.world_click` and `ui.set_target` need the `edit_scene` permission; `ui.targets` is read-only.
+`ui.world_click` and `ui.set_target` need the `edit_scene` permission; `ui.targets` does not change state and needs the `read` permission (granted by default, and denied with `F0012` when an explicit profile omits `read`).
 
 ```text
 ui.set_target {"root": "shop_sign", "target": {"world": {"size": [512, 256], "ppm": 256, "billboard": "axis_y", "fade": [8, 12]}}}
@@ -214,4 +215,14 @@ ui.state {}
 ui.click {"name": "play_button"}
 ui.set_value {"name": "volume", "value": 0.5}
 ui.type {"name": "player_name", "text": "Ada", "keys": ["Enter"]}
+```
+
+<!-- example-calls (ADR-12468) -->
+## More example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+ui.resolve {"key": "menu.play"}
+ui.set_locale {"locale": "fr"}
 ```

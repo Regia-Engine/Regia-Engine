@@ -113,10 +113,12 @@ impl Scrubber {
         text = scrub_url_credentials(&text);
         text = scrub_auth_schemes(&text);
         text = scrub_token_shapes(&text);
-        text = regia_core::privacy::scrub_report_with(&text, &self.homes);
-        text = scrub_other_homes(&text);
+        // IP literals become `<ip>` (spec 28 § 10.3) before the shared report scrubber runs: that
+        // one rewrites private and link-local addresses to its own `[network]` marker.
         text = scrub_ipv4(&text);
         text = scrub_ipv6(&text);
+        text = regia_core::privacy::scrub_report_with(&text, &self.homes);
+        text = scrub_other_homes(&text);
         if let Some(login) = &self.login {
             text = replace_word(&text, login, USER_MARK);
         }

@@ -1,0 +1,11 @@
+(
+    format: "web-package",
+    entries: [
+        (
+            version: 1,
+            file: "v1.json",
+            origin: "the example on docs/formats/web-package.md (ADR-11454): a shipping manifest with a present single variant, the absent threaded placeholder, an encoded copy and a project budget override",
+            exercises: "the current version: every role shape except packs, both variant states, the applied optimizer, limits from default and from Regia.toml, a per-variant measure and an endpoint",
+        ),
+    ],
+)

@@ -25,7 +25,9 @@
 //! binding by its entity's scene guid, else its name), plus every other track target an entity is
 //! named after, so the job plays the sequence itself. A shot list loaded in the editor's shot
 //! player is paused for the run, so it does not keep driving a camera under the job, and resumes
-//! when the run ends if it was playing. A refused start leaves its playback state alone.
+//! when the run ends if it was playing. Resume writes the playing bit back where the pause left
+//! the clock: a non-looping list already on its last frame stays there (`ShotPlayer::play` would
+//! restart it at time zero). A refused start leaves its playback state alone.
 //!
 //! Refusals (`data.reason`): `render_movie_no_project`, `render_movie_bad_sequence`,
 //! `path_outside_project` (the output folder is not a project-relative folder inside the project),
@@ -692,7 +694,10 @@ fn end(world: &mut World, mut run: RenderMovieJob) {
     if std::mem::take(&mut run.resume_shots)
         && let Some(mut shots) = world.get_resource_mut::<regia_framework::shots::ShotPlayer>()
     {
-        shots.play();
+        // In place. `play` restarts a finished non-looping list at time zero and can count a
+        // cut while it samples the start. `start` paused wherever the clock was, including a
+        // list `seek` left on its last frame before the next `advance`.
+        shots.set_playing(true);
     }
     remove_snapshot(world, run.snapshot.as_deref());
     if let Some(mut tasks) = world.get_resource_mut::<BackgroundTasks>() {
@@ -926,7 +931,8 @@ fn render_movie(world: &mut World, params: &Value) -> Result<Value, RpcError> {
         let text = job
             .to_ron()
             .map_err(|e| MovieError::new("render_movie_bad_sequence", e.to_string()).rpc())?;
-        return Ok(json!({ "dry_run": true, "job_text": text }));
+        let unsaved = job.sequence.as_deref() != Some(settings.sequence.trim());
+        return Ok(json!({ "dry_run": true, "job_text": text, "unsaved": unsaved }));
     }
     start(world, &settings)
 }
@@ -962,7 +968,7 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                         name: "sequence",
                         kind: "string",
                         required: true,
-                        description: "Project-relative path ending in .seq.ron (the saved file is rendered).",
+                        description: "Project-relative path ending in .seq.ron. Unsaved panel edits render from a snapshot; a dry run names that snapshot and sets unsaved without writing it.",
                     },
                     ParamSchema {
                         name: "out",
@@ -1013,7 +1019,7 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                         description: "Check the settings and answer the job text without starting it.",
                     },
                 ],
-                result: "{ task, job, job_text, frames, out, state } (dry run: { dry_run, job_text })",
+                result: "{ task, job, job_text, frames, out, state, unsaved } (dry run: { dry_run, job_text, unsaved })",
                 mutating: true,
                 permission: Permission::EditScene,
             },
@@ -1027,7 +1033,7 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                     job id, frames delivered and planned, the first frame's hash, the manifest path, the error \
                     of a failed run, and its sequence, folder and format.",
                 params: &[],
-                result: "{ task, job, state, frame, frames, first_hash, manifest, error, sequence, out, format }",
+                result: "{ task, job, state, frame, frames, first_hash, manifest, error, sequence, rendered_sequence, unsaved, out, format }",
                 mutating: false,
                 permission: Permission::Read,
             },

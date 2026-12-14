@@ -171,6 +171,7 @@ pub(super) fn play_wrapped(
                 .play(PathData::new(data, spec))
                 .map_err(crate::sound::play_error)?,
         )),
+        #[cfg(not(target_arch = "wasm32"))]
         PlayData::Streaming(data) => Ok(SoundInstance::from_streaming(
             track
                 .play(PathData::new(data, spec))

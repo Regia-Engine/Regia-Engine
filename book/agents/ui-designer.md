@@ -374,6 +374,7 @@ Nodes are addressed by path (`"/"` is the root, `"/0/2"` child 2 of child 0) or 
 | `editor.ui_designer_preview { size?, safe_area?, locale?, pseudo?, samples?, repeat_count?, visible_only?, theme? }` | `{ size, safe_area, scale, outside_safe_area: [path], truncated, nodes: [{ path, item, name, kind, rect, clip, visible, text, outside_safe_area }], locale, pseudo, theme, revision }`. `theme` names the theme the themed preview draws with (`null`: the active one); it is only stored here. `rect` is `[x, y, w, h]` in physical px. `samples` maps a binding source to a value shown in its target; under a repeat, `"Vm.items[].name"` (every item), `"Vm.items[1].name"` (one item), `"Vm.items[]#count"` (the item count). `repeat_count` is the default item count (3; at most 256). A row reports its template's `path` and its `item`; `truncated` says items were left out to stay under 8,192 nodes. `lists: [{ path, items, row_height, materialized, first_visible_key }]` reports each repeat on a `list`: how many rows it materializes at the top of its range and the first visible key (its `"Vm.items[0].id"` or `"Vm.items[].id"` sample, else `"0"`); rows past `materialized` are `visible: false`. Settings stick to the document. |
 | `editor.ui_designer_render { size?, safe_area?, locale?, pseudo?, samples?, repeat_count?, theme? }` | Draw the same document with the runtime UI renderer and the project theme (the editor's themes, then `assets/ui/themes/*.theme.ron`; `theme` picks another and, like every setting, sticks to the document; a theme that does not draw does not stick) offscreen. `{ width, height, theme, theme_errors, drawn_pixels, mime, png_base64, revision }`; `drawn_pixels` counts pixels that differ from the backdrop (0: nothing drawn). Needs a Vulkan device; lavapipe counts. |
 | `editor.ui_designer_save { path?, canonical? }` | Write the document, keeping the opened file's comments and key order; `canonical: true` writes the canonical form instead. Returns `saved`, `last_save_canonical` and `comments_lost`. |
+| `editor.ui_designer_copy_to_document { node, child?, item?, mode?, parent?, index? }` | Copy generated children of a component instance (`use`) or repeat host (`repeat`) into the document as ordinary editable nodes in one undo step (SP-37, ADR-12124; see [UI components](ui-components.md)). `mode` is `"replace"` (default: materializes in place so undo restores the generated state) or `"copy"` (inserts standalone copied node(s) at `parent` / `index`, outside the generator: `parent` inside the generator is `ui_designer_bad_move`, so a generator at the document root takes `"replace"` only). A generated `list` (also a nested one) keeps its rows at `index * row_height` as the preview places them, and the host takes the resolved row height. Names that clash are renamed per item, and `nav` between one item's nodes follows the renames. Returns `{ kind, node, nodes, count, warnings, revision, undo, redo }`. |
 
 Lint codes:
 
@@ -418,7 +419,7 @@ Errors carry `data.code`:
 | `ui_designer_bad_node` | No node at that path or name, or the root where a child is needed. |
 | `ui_designer_bad_op` | Unknown `op`. |
 | `ui_designer_bad_value` | The value does not decode as that field, an unknown field, a bad index, preset, converter or `repeat_count`. |
-| `ui_designer_bad_move` | A node cannot move into its own subtree, or the index is past the end. |
+| `ui_designer_bad_move` | A node cannot move into its own subtree, or the index is past the end; `editor.ui_designer_copy_to_document` in `"copy"` mode refuses a destination that is the generator, inside it, or directly under a component instance. |
 | `ui_designer_nothing_to_undo` / `ui_designer_nothing_to_redo` | The history is empty that way. |
 | `ui_designer_parse` | The file is not a loadable `.ui.ron` (or the written text would not load). |
 | `ui_designer_io` | Reading or writing the file failed, or a save has no path. |
@@ -517,9 +518,10 @@ The preview shows its effective scale, for example **Scale 1.50x**. Both
 - `dpi`: simulated display DPI, 24..=1536, default 96. The physical-size mode reads the
   project's existing DPI curve; the screen-size modes use the preview resolution.
 - `box_model`: show margin and padding bands for the selection on the canvas.
+- `themed` (`editor.ui_designer_preview`): toggle the UI Designer panel's GPU-rendered **Themed** preview mode (ADR-13681); `editor.ui_designer_preview` reports the current toggle in `themed`.
 
 These controls never dirty the UI document. Preview replies include `scale` (effective),
-`scale_override`, `scale_mode`, `dpi` and `box_model`; each node includes its effective
+`scale_override`, `scale_mode`, `dpi`, `box_model` and `themed`; each node includes its effective
 `layout_dir` (`ltr` or `rtl`). When box-model preview is enabled, each node also has
 `box_model_bands: [margin_rects, padding_rects]` in physical pixels, computed from its spawned
 style so component inheritance is included; otherwise this field is null. Bad scale parameters return `ui_designer_bad_value`
@@ -662,25 +664,33 @@ structure edits (add, remove, move, duplicate) are refused with `ui_designer_var
 selected node's overridden fields, highlighted, each with a **Reset** button (and **Reset all**). With **Base**
 selected, the preview still shows the variant its size picks (the toolbar says which), so resizing the preview from
 landscape to portrait shows the portrait layout. **Add portrait** and **Add landscape** add a variant and select it;
-**Remove variant** deletes the selected one. Every control is a focusable button: Tab to it, then Space or Enter.
+**Add resolution** creates a variant whose inclusive minimum and maximum width equal the current preview width.
+**Conditions** edits the selected variant's orientation and optional minimum/maximum width and aspect bounds.
+Enable a bound with its checkbox, edit its number, then choose **Apply conditions** to commit one undo step.
+Invalid ranges disable Apply; disabling a bound removes that condition. Tab reaches the controls; Space toggles
+checkboxes and Enter activates Apply. **Remove variant** deletes the selected one.
 
 `editor.ui_designer_variant` is the agent route:
 
 ```json
 { "method": "editor.ui_designer_variant", "params": { "action": "add", "name": "phone portrait", "when": { "orientation": "portrait", "max_width": 1200 } } }
 { "method": "editor.ui_designer_edit", "params": { "op": "set", "node": "#play", "key": "style.inset", "value": [40, 900, "Auto", "Auto"] } }
+{ "method": "editor.ui_designer_variant", "params": { "action": "set_when", "index": 0, "when": { "min_width": 800, "max_width": 1200 } } }
 { "method": "editor.ui_designer_variant", "params": { "action": "list" } }
 { "method": "editor.ui_designer_variant", "params": { "action": "reset", "node": "#play", "key": "style.inset" } }
 { "method": "editor.ui_designer_variant", "params": { "action": "select" } }
 { "method": "editor.ui_designer_variant", "params": { "action": "remove", "index": 0 } }
 ```
 
-`action` is `list` (the default), `add` (`name`, `when`; one undo step; selects the new variant), `select` (`index`,
+`action` is `list` (the default), `add` (`name`, `when`; one undo step; selects the new variant),
+`set_when` (`index`, `when`; replaces all conditions in one undo step, preserving the base and overrides), `select` (`index`,
 none for Base; view state, no undo step), `remove` (`index`; one undo step) or `reset` (`node`, optional `key`; one
 undo step). Every action answers `{ variants: [{ index, name, label, when, describe, overrides: { <node>: [keys] },
 sample_size }], active, shown, preview: { size, safe_area }, revision, undo }`, plus `index` and `reachable` (add),
 `reachable` (select: `false` when an earlier variant matches every size this one does, so no preview size shows it;
-the size is kept) and `removed` (reset).
+the size is kept), `reachable` (set_when: the same test against the new conditions; `set_when` never moves the
+preview, so undo restores everything it changed, and **Apply conditions** shows the same warning as the switcher) and
+`removed` (reset).
 
 Error codes (`data.code`): `ui_designer_bad_variant` (no such variant, or reset with Base selected),
 `ui_designer_bad_when` (a bound is not a finite number >= 0, or a minimum is above its maximum),
@@ -691,3 +701,16 @@ plus the shared `ui_designer_no_document` and `ui_designer_bad_node`.
 In the running game, `ui.inspect` reports the variant a node's root shows as `layout_variant: { template, index,
 name, variants, nodes, node_overridden, problems }` (`null` for a root built in code); `problems` lists overrides
 that did not apply (an unknown node, a value of the wrong shape), which are also logged once per change.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+editor.ui_designer_render {"scale": 1.0}
+editor.ui_designer_state
+editor.ui_designer_style_sources
+ui.collection_state
+ui.view_models
+```

@@ -159,6 +159,11 @@ enum CliCommand {
     /// Pre-fracture a closed mesh (`.glb`, or `--box X,Y,Z`) into Voronoi chunks and cook the
     /// destruction chunk asset: writes `<out>.fracture.ron` and `<out>.destructible.ron`.
     Fracture(commands::fracture::FractureArgs),
+    /// Foliage dynamics: `foliage adopt <mesh>` auto-rigs a static plant mesh, picks the preset that
+    /// matches its sway and writes `<stem>.plantdyn.ron` and `<stem>.plantdyn.bin`; `foliage
+    /// auto-rig <mesh>` prints the skeleton it finds (spec 141, ADR-10995).
+    #[command(subcommand)]
+    Foliage(commands::foliage::FoliageCommand),
     /// The project's extensions: `plugin list`, `info`, `check`, `enable`, `disable`, `sync`,
     /// `build`, `new` (specs/57). Extension code is trusted native code, not sandboxed.
     #[command(subcommand)]
@@ -215,6 +220,7 @@ enum CliCommand {
     /// (ADR-8403, ADR-8452).
     /// `play-gate replay TRACK [--log FILE] [--require-clean-log] [--json]`,
     /// `play-gate check TRACK [--json]`,
+    /// `play-gate physical PLAYER TRACK --out DIR [--until REGEX] [--walkto X Z]`,
     /// `play-gate run ARCHIVE TRACK --fresh-home --out DIR [--keymap FILE] [--within-frames N] [--json]`.
     #[command(subcommand)]
     PlayGate(commands::play_gate::PlayGateCommand),
@@ -242,6 +248,9 @@ Exit codes:
     /// Bake a streamed level navigation mesh, or check it against the cooked cache.
     #[command(subcommand)]
     Nav(commands::nav::NavCommand),
+    /// Compose an animation clip from the motion database: `anim synth` (ADR-10991).
+    #[command(subcommand)]
+    Anim(commands::anim::AnimCommand),
     /// Peer-log retention: `log status`, `log inspect`, `log prune-preview` and `log prune`
     /// (ADR-8552).
     #[command(subcommand)]
@@ -290,7 +299,15 @@ fn main() -> ExitCode {
     // by the derived parser.
     let mut command = Cli::command();
     commands::export_usda::attach(&mut command);
-    let matches = command.try_get_matches().unwrap_or_else(|err| err.exit());
+    let matches = command.try_get_matches().unwrap_or_else(|err| {
+        if err.kind() == clap::error::ErrorKind::MissingRequiredArgument
+            && parity_argv.first().is_some_and(|word| word == "gen")
+            && parity_argv.get(1).is_some_and(|word| word == "run")
+        {
+            eprintln!("error: gen_run_missing_name: provide a generator name or --all");
+        }
+        err.exit()
+    });
     if let Some(code) = commands::export_usda::try_run(&matches) {
         return code;
     }
@@ -386,9 +403,13 @@ fn main() -> ExitCode {
         CliCommand::InstallIos(args) => commands::install_ios::run(args),
         CliCommand::Steam(commands::steam::SteamCommand::Upload(args)) => {
             // Credentials live in the environment only (specs/24 § 3): never in Regia.toml,
-            // never on disk, never in logs.
-            commands::steam::SteamCredentials::from_env()
-                .and_then(|credentials| commands::steam::upload(args, &credentials).map(drop))
+            // never on disk, never in logs. A dry run sends nothing and needs none (ADR-11314).
+            let credentials = if args.dry_run {
+                Ok(commands::steam::SteamCredentials::from_env_or_unset())
+            } else {
+                commands::steam::SteamCredentials::from_env()
+            };
+            credentials.and_then(|credentials| commands::steam::upload(args, &credentials).map(drop))
         }
         CliCommand::Steam(commands::steam::SteamCommand::InputManifest(args)) => {
             commands::steam::input_manifest(args).map(|out| {
@@ -430,6 +451,7 @@ fn main() -> ExitCode {
         CliCommand::TiledAutotile(args) => commands::tiled_autotile::run(args).map(drop),
         CliCommand::Import(args) => commands::import::run(args),
         CliCommand::Fracture(args) => commands::fracture::run(args),
+        CliCommand::Foliage(command) => commands::foliage::run(command),
         CliCommand::Export(command) => commands::export::run(command),
         CliCommand::Plugin(command) => commands::plugin::run(command).and_then(|ok| {
             if ok {
@@ -457,6 +479,7 @@ fn main() -> ExitCode {
         CliCommand::PlayGate(command) => commands::play_gate::run(command),
         CliCommand::Release(_) => unreachable!(),
         CliCommand::Nav(command) => commands::nav::run(command),
+        CliCommand::Anim(command) => commands::anim::run(command),
         CliCommand::Log(command) => commands::log_retention::run(command),
         CliCommand::Prepare(_) => unreachable!(),
         CliCommand::Bench(_) => unreachable!(),

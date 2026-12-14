@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use regia_ecs::prelude::*;
 use regia_scene::weather::{SceneWind, SurfaceWeather};
+use regia_scene::wind_field::WindField;
 use regia_scene::{GlobalTransform, Transform};
 
 use crate::audio::Audio;
@@ -43,15 +44,17 @@ pub fn ambience_file_sync(
     sounds: Option<Res<SoundAssets>>,
     wind: Option<Res<SceneWind>>,
     surface: Option<Res<SurfaceWeather>>,
+    field: Option<Res<WindField>>,
 ) {
     if audio.ambience_files().is_empty() {
         return;
     }
-    let inputs = inputs_of(wind.as_deref(), surface.as_deref());
     let listener = audio
         .listeners()
         .first()
         .map_or(regia_core::math::Vec3::ZERO, |(_, frame)| frame.position);
+    let inputs = inputs_of(wind.as_deref(), surface.as_deref())
+        .with_canopy_wind(field.as_deref(), listener.to_array());
     let resolve = |name: &str| sounds.as_deref().and_then(|s| s.by_name(name)).cloned();
     audio.step_ambience_files(time.delta_secs(), &inputs, listener, &resolve);
 }
@@ -66,10 +69,18 @@ pub fn ambience_bed_sync(
     sounds: Option<Res<SoundAssets>>,
     wind: Option<Res<SceneWind>>,
     surface: Option<Res<SurfaceWeather>>,
+    field: Option<Res<WindField>>,
 ) {
     let _span = tracing::trace_span!("ambience_bed_sync", layers = bed.layers.len()).entered();
     let dt = time.delta_secs();
-    let inputs = bed.hear(wind.as_deref(), surface.as_deref());
+    let listener = audio
+        .listeners()
+        .first()
+        .map_or(regia_core::math::Vec3::ZERO, |(_, frame)| frame.position);
+    // The rustle layer hears the canopy wind at the listener (spec 141 § 6.6, ADR-11116).
+    let inputs = bed
+        .hear(wind.as_deref(), surface.as_deref())
+        .with_canopy_wind(field.as_deref(), listener.to_array());
     // A layer removed by the host leaves its state behind: stop that voice before the state goes.
     while bed.state.len() > bed.layers.len() {
         if let Some(id) = bed.state.pop().and_then(|s| s.voice) {

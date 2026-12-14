@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
-//! The pre-opened record file the macOS crash path writes (ADR-10151; the Android backend,
-//! ADR-328, writes the same format with its own copy of these steps). Built on macOS and in the
-//! Linux tests, which write a record through it and read it back with
+//! The pre-opened record file the macOS (ADR-10151) and Android (ADR-328) crash paths write. Built
+//! on those two and in the Linux tests, which write a record through it and read it back with
 //! [`super::record::collect_pending`].
 //!
 //! [`RecordFile::write`] runs on the crash path: atomics, `lseek`, `write` and `fsync` on the

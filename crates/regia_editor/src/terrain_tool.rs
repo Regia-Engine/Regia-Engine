@@ -39,9 +39,12 @@ use regia_core::math::{IVec2, Vec2, Vec3};
 use regia_ecs::ecs::entity::Entity;
 use regia_ecs::prelude::*;
 use regia_render::LabVertex;
+use regia_terrain::brush::source::{
+    BrushSource, BrushSourceKind, FlattenOptions, FlattenPlane, MaskChannel, PressureResponse, StampMask,
+};
 use regia_terrain::brush::{
-    BrushSender, BrushThread, BrushThreadEvent, BrushValue, GridSnapshot, StrokeBatch, StrokeRecord,
-    StrokeSample, StrokeSource, TileCoord, map_scale, world_to_sample,
+    BrushFalloff, BrushSender, BrushThread, BrushThreadEvent, BrushValue, GridSnapshot, StrokeBatch,
+    StrokeRecord, StrokeSample, StrokeSource, TileCoord, map_scale, world_to_sample,
 };
 use regia_terrain::{
     Brush, BrushMode, BrushShape, BrushTarget, DEFAULT_TILE_SIZE, EDIT_CELL_SIZE, HoleEllipse, HoleShape,
@@ -100,6 +103,23 @@ pub struct TerrainTool {
     input_panes: HashSet<egui::Id>,
     /// The brush keys ran this egui frame (once per frame, from the first pane drawn).
     keys_done: bool,
+    /// What scales each sample's coverage: the shape alone, an image stamp or a world pattern.
+    pub source: BrushSource,
+    /// The image the source mask was read from (project-relative or absolute), if any.
+    pub source_image: Option<PathBuf>,
+    /// The image channel the source mask reads.
+    pub source_channel: MaskChannel,
+    /// What pen pressure scales.
+    pub pressure: PressureResponse,
+    /// The latest pen pressure, `0..=1` (`None`: no pen; strokes use full size and strength).
+    pub pen_pressure: Option<f32>,
+    /// Flatten's direction, slope and terrace options.
+    pub flatten: FlattenOptions,
+    /// Per-stroke shaping of the active stroke (set when a source, pressure or Flatten option
+    /// applies; the worker then receives final coverage through a linear curve).
+    shaping: Option<StrokeShaping>,
+    /// `pen_pressure` came from a device's touch force (a press without one then clears it).
+    pen_from_device: bool,
 }
 
 impl Default for TerrainTool {
@@ -133,6 +153,14 @@ impl Default for TerrainTool {
             input_frame: None,
             input_panes: HashSet::new(),
             keys_done: false,
+            source: BrushSource::default(),
+            source_image: None,
+            source_channel: MaskChannel::default(),
+            pressure: PressureResponse::default(),
+            pen_pressure: None,
+            flatten: FlattenOptions::default(),
+            shaping: None,
+            pen_from_device: false,
         }
     }
 }
@@ -209,6 +237,44 @@ enum StrokeStart {
     },
 }
 
+/// Per-sample preview bookkeeping for a live material-weight stroke on a terrain with edit
+/// layers (P-236): while the stroke is open, `TerrainPaint` displays the renormalized fold
+/// `publish_weights` will commit on release rather than raw target-channel brush bytes.
+#[derive(Debug, Default)]
+struct LayeredWeightPreview {
+    /// The bytes `TerrainPaint` would hold at each previewed sample without the preview: the
+    /// pre-stroke bytes, with every channel another writer changed since taken from that
+    /// writer, and the ledger's raw brush byte on the target channel. The ledger reads its
+    /// live target byte from here and the commit restores these bytes before it captures the
+    /// base.
+    raw: HashMap<IVec2, [u8; regia_terrain::MAX_LAYERS]>,
+    /// Bytes this stroke last displayed in `TerrainPaint` at each sample (the fold, or the raw
+    /// bytes when the active target refuses the preview).
+    shown: HashMap<IVec2, [u8; regia_terrain::MAX_LAYERS]>,
+}
+
+impl LayeredWeightPreview {
+    /// The raw bytes at `p` brought up to date with `live`, the bytes `TerrainPaint` holds
+    /// now: a channel that differs from what this stroke last displayed was written by
+    /// someone else, and that write stands, as it would on a terrain without the preview.
+    /// `None` before this stroke first touches `p`.
+    fn reconciled(
+        &self,
+        p: IVec2,
+        live: [u8; regia_terrain::MAX_LAYERS],
+    ) -> Option<[u8; regia_terrain::MAX_LAYERS]> {
+        let mut raw = *self.raw.get(&p)?;
+        if let Some(shown) = self.shown.get(&p) {
+            for ((slot, &now), &displayed) in raw.iter_mut().zip(&live).zip(shown) {
+                if now != displayed {
+                    *slot = now;
+                }
+            }
+        }
+        Some(raw)
+    }
+}
+
 /// Enough of a threaded stroke to build its undo entry when the worker dies before the record:
 /// batches already written stay on the map, and a save would keep them.
 #[derive(Debug)]
@@ -217,6 +283,7 @@ struct PartialStroke {
     tiles: BTreeSet<TileCoord>,
     heights: WriteLedger<f32>,
     weights: WriteLedger<u8>,
+    weight_preview: LayeredWeightPreview,
 }
 
 impl PartialStroke {
@@ -226,6 +293,7 @@ impl PartialStroke {
             tiles: BTreeSet::new(),
             heights: WriteLedger::default(),
             weights: WriteLedger::default(),
+            weight_preview: LayeredWeightPreview::default(),
         }
     }
 
@@ -633,6 +701,9 @@ impl TerrainStrokeCommand {
             tracing::warn!(target: "regia_editor", "terrain stroke undo: entity {} is gone", self.entity.to_bits());
             return;
         };
+        let previous_weights = matches!(self.undo, StrokeUndo::LayerWeight { .. })
+            .then(|| world.get::<regia_terrain::TerrainEditLayers>(target).cloned())
+            .flatten();
         if self.layer.is_some()
             && let Err(err) = regia_terrain::edit_layers::reconcile_world_base(world, target)
         {
@@ -674,6 +745,13 @@ impl TerrainStrokeCommand {
             {
                 tracing::warn!(target: "regia_editor", "terrain stroke undo recompute: {err}");
             }
+        }
+        if self.layer.is_some()
+            && previous_weights.is_some()
+            && let Err(err) =
+                regia_terrain::edit_layers::publish_weights(world, target, previous_weights.as_ref())
+        {
+            tracing::warn!(target: "regia_editor", "terrain weight undo publication: {err}");
         }
     }
 }
@@ -733,6 +811,120 @@ pub fn pick_terrain(world: &mut World, origin: Vec3, direction: Vec3) -> Option<
     Some((entity, hit.point + offset))
 }
 
+/// The editor-side shaping of one stroke: the falloff curve, the source mask, pen pressure and
+/// the Flatten target are applied here, and the worker gets the final coverage through a linear
+/// curve (the identity on `0..=1`) and each sample's own target.
+#[derive(Clone, Debug)]
+struct StrokeShaping {
+    /// The brush's own curve (the worker's brush carries [`BrushFalloff::Linear`]).
+    falloff: BrushFalloff,
+    source: BrushSource,
+    pressure: PressureResponse,
+    /// Flatten's per-sample target, read from the heights before the stroke.
+    flatten: Option<(FlattenPlane, FlattenOptions, Arc<GridSnapshot<f32>>)>,
+}
+
+/// Half the brush's width, meters (the span an image stamp fills).
+fn half_extent(shape: &BrushShape) -> f32 {
+    match *shape {
+        BrushShape::Circle { radius } => radius,
+        BrushShape::Rectangle { width, length } => width.max(length) * 0.5,
+    }
+}
+
+/// `true` when a stroke with these settings needs editor-side shaping.
+fn needs_shaping(tool: &TerrainTool, brush: &Brush) -> bool {
+    tool.source.is_masked()
+        || tool.pressure.is_active()
+        || (brush.mode == BrushMode::Flatten
+            && brush.target == BrushTarget::Height
+            && tool.flatten.is_active())
+}
+
+/// Sends a stamp (no `prev`) or a smear through the stroke's shaping: the pressure-scaled shape,
+/// the curve, the mask weight and the pressure strength make each sample's coverage, and a
+/// Flatten option supplies each sample's target (or skips it). An image stamp dragged along a
+/// path is laid as stamps a quarter of the brush width apart, since its mask follows each stamp.
+fn send_shaped(
+    sender: &BrushSender<f32>,
+    brush: &Brush,
+    shaping: &StrokeShaping,
+    pressure: Option<f32>,
+    path: (Option<Vec2>, Vec2),
+    scale: Vec2,
+    value: f32,
+) {
+    send_shaped_values(
+        sender,
+        brush,
+        shaping,
+        pressure,
+        path,
+        scale,
+        |p| match &shaping.flatten {
+            Some((plane, options, snapshot)) => {
+                let original = snapshot.read(p)?;
+                plane.target(options, p, original)
+            }
+            None => Some(value),
+        },
+    );
+}
+
+/// [`send_shaped`] for any sample type, with `target(sample)` giving each sample's value
+/// (`None` skips the sample). `path` is the previous position (none for a stamp) and the new one.
+fn send_shaped_values<V>(
+    sender: &BrushSender<V>,
+    brush: &Brush,
+    shaping: &StrokeShaping,
+    pressure: Option<f32>,
+    path: (Option<Vec2>, Vec2),
+    scale: Vec2,
+    target: impl Fn(IVec2) -> Option<f32>,
+) {
+    let _span = tracing::trace_span!(target: "regia_editor", "terrain.send_shaped").entered();
+    let (prev, at) = path;
+    let mut brush = *brush;
+    brush.shape.scale(shaping.pressure.size_factor(pressure));
+    let strength = shaping.pressure.strength_factor(pressure);
+    let half = half_extent(&brush.shape);
+    let mut alive = true;
+    let mut stamp_at = |center: Vec2, from: Option<Vec2>| {
+        let placement = shaping.source.placement(center, half, scale);
+        let mut draw = |p: IVec2, a: f32| {
+            let mut weight = shaping.falloff.evaluate(a) * strength;
+            if let Some(placement) = &placement {
+                weight *= placement.weight(p);
+            }
+            if weight <= 0.0 {
+                return;
+            }
+            if let Some(v) = target(p) {
+                alive &= sender.draw_pixel(p, weight, v);
+            }
+        };
+        match from {
+            None => brush.stamp(center, scale, &mut draw),
+            Some(start) => brush.smear(start, center, scale, &mut draw),
+        }
+    };
+    match prev {
+        Some(start) if shaping.source.is_masked() && shaping.source.kind == BrushSourceKind::Image => {
+            let step = (half * 0.5 / scale.y.max(f32::EPSILON)).max(1.0);
+            let length = start.distance(at);
+            // Bounded: a drag never lays more stamps than its length in samples.
+            let count = ((length / step).ceil() as u32).clamp(1, length.ceil().max(1.0) as u32);
+            for k in 1..=count {
+                stamp_at(start.lerp(at, k as f32 / count as f32), None);
+            }
+        }
+        other => stamp_at(at, other),
+    }
+    if !alive {
+        tracing::warn!(target: "regia_editor", "terrain brush thread is gone; stroke dropped");
+    }
+}
+
 /// Sends a stamp (no `prev`) or a smear to the brush thread.
 fn send_brush<V>(
     sender: &BrushSender<V>,
@@ -769,6 +961,7 @@ fn thread<V: BrushValue>(slot: &mut Option<Mutex<BrushThread<V>>>) -> Option<&Mu
 /// Starts a stroke on `entity` at world XZ `at`. `invert` is the Shift modifier.
 /// Returns `false` (and does nothing) when the terrain or the painted layer is missing.
 pub fn begin_stroke(world: &mut World, entity: Entity, at: Vec2, invert: bool) -> bool {
+    let _span = tracing::info_span!(target: "regia_editor", "terrain.begin_stroke").entered();
     if world.get_resource::<TerrainTool>().is_none() {
         world.init_resource::<TerrainTool>();
     }
@@ -791,12 +984,19 @@ pub fn begin_stroke(world: &mut World, entity: Entity, at: Vec2, invert: bool) -
         if tool.paint_scatter {
             return begin_scatter(world, &mut tool, entity, at, invert);
         }
-        // A height stroke writes the active edit layer, which must take it (ADR-7825).
+        // Height and material strokes share the active edit layer's target rules.
         if !tool.cut_holes
             && tool.brush.target == BrushTarget::Height
             && let Err(err) = crate::terrain_layers::check_stroke_target(world, entity)
         {
             tracing::warn!(target: "regia_editor", "terrain stroke refused: {err}");
+            return false;
+        }
+        if !tool.cut_holes
+            && let BrushTarget::LayerWeight { layer } = tool.brush.target
+            && let Err(err) = regia_terrain::edit_layers::prepare_weight_stroke(world, entity, layer)
+        {
+            tracing::warn!(target: "regia_editor", "terrain paint refused: {err}");
             return false;
         }
         let drag = if tool.cut_holes {
@@ -833,17 +1033,48 @@ pub fn begin_stroke(world: &mut World, entity: Entity, at: Vec2, invert: bool) -
         let scale = map_scale(map);
         let s = world_to_sample(map, at.x, at.y);
         let value = map.sample_bilinear(at.x, at.y);
+        let shaped = needs_shaping(&tool, &brush);
+        let pen = tool.pen_pressure;
+        let flatten_options = tool.flatten;
+        let mut shaping = StrokeShaping {
+            falloff: brush.falloff,
+            source: tool.source.clone(),
+            pressure: tool.pressure,
+            flatten: None,
+        };
+        // A shaped stroke applies the curve before the mask and pressure; the worker's linear
+        // curve passes that coverage through unchanged.
+        let mut worker_brush = brush;
+        if shaped {
+            worker_brush.falloff = BrushFalloff::Linear;
+        }
         let start = match brush.target {
             BrushTarget::Height => {
                 let snapshot = Arc::new(GridSnapshot::capture(map));
+                if shaped && brush.mode == BrushMode::Flatten && flatten_options.is_active() {
+                    let plane = if flatten_options.slope {
+                        let reach = half_extent(&brush.shape) / scale.y.max(f32::EPSILON);
+                        FlattenPlane::tangent(s, value, reach, |q| map.sample_bilinear_grid(q.x, q.y))
+                    } else {
+                        FlattenPlane::level(s, value)
+                    };
+                    shaping.flatten = Some((plane, flatten_options, Arc::clone(&snapshot)));
+                }
                 let Some(t) = thread(&mut tool.heights) else {
                     return false;
                 };
                 let t = t.lock().unwrap_or_else(PoisonError::into_inner);
-                if !t.sender().start_stroke(brush, Arc::clone(&snapshot), EDIT_CELL_SIZE) {
+                if !t
+                    .sender()
+                    .start_stroke(worker_brush, Arc::clone(&snapshot), EDIT_CELL_SIZE)
+                {
                     return false;
                 }
-                send_brush(t.sender(), &brush, None, s, scale, value);
+                if shaped {
+                    send_shaped(t.sender(), &worker_brush, &shaping, pen, (None, s), scale, value);
+                } else {
+                    send_brush(t.sender(), &brush, None, s, scale, value);
+                }
                 StrokeStart::Height(snapshot)
             }
             BrushTarget::LayerWeight { layer } => {
@@ -864,10 +1095,19 @@ pub fn begin_stroke(world: &mut World, entity: Entity, at: Vec2, invert: bool) -
                     return false;
                 };
                 let t = t.lock().unwrap_or_else(PoisonError::into_inner);
-                if !t.sender().start_stroke(brush, Arc::clone(&snapshot), EDIT_CELL_SIZE) {
+                if !t
+                    .sender()
+                    .start_stroke(worker_brush, Arc::clone(&snapshot), EDIT_CELL_SIZE)
+                {
                     return false;
                 }
-                send_brush(t.sender(), &brush, None, s, scale, value);
+                if shaped {
+                    send_shaped_values(t.sender(), &worker_brush, &shaping, pen, (None, s), scale, |_| {
+                        Some(value)
+                    });
+                } else {
+                    send_brush(t.sender(), &brush, None, s, scale, value);
+                }
                 StrokeStart::Weight {
                     layer,
                     plane: snapshot,
@@ -875,9 +1115,10 @@ pub fn begin_stroke(world: &mut World, entity: Entity, at: Vec2, invert: bool) -
             }
         };
         tool.partial = Some(PartialStroke::new(start));
+        tool.shaping = shaped.then_some(shaping);
         tool.stroke = Some(ActiveStroke {
             entity,
-            brush,
+            brush: worker_brush,
             last: s,
             value,
             ended: false,
@@ -1024,31 +1265,45 @@ pub fn continue_stroke(world: &mut World, at: Vec2) {
     let Some(mut tool) = world.get_resource_mut::<TerrainTool>() else {
         return;
     };
+    let pen = tool.pen_pressure;
+    let path = (Some(stroke.last), s);
     match stroke.brush.target {
         BrushTarget::Height => {
             if let Some(t) = &tool.heights {
                 let t = t.lock().unwrap_or_else(PoisonError::into_inner);
-                send_brush(
-                    t.sender(),
-                    &stroke.brush,
-                    Some(stroke.last),
-                    s,
-                    scale,
-                    stroke.value,
-                );
+                match &tool.shaping {
+                    Some(shaping) => {
+                        send_shaped(t.sender(), &stroke.brush, shaping, pen, path, scale, stroke.value);
+                    }
+                    None => send_brush(
+                        t.sender(),
+                        &stroke.brush,
+                        Some(stroke.last),
+                        s,
+                        scale,
+                        stroke.value,
+                    ),
+                }
             }
         }
         BrushTarget::LayerWeight { .. } => {
             if let Some(t) = &tool.weights {
                 let t = t.lock().unwrap_or_else(PoisonError::into_inner);
-                send_brush(
-                    t.sender(),
-                    &stroke.brush,
-                    Some(stroke.last),
-                    s,
-                    scale,
-                    stroke.value,
-                );
+                match &tool.shaping {
+                    Some(shaping) => {
+                        send_shaped_values(t.sender(), &stroke.brush, shaping, pen, path, scale, |_| {
+                            Some(stroke.value)
+                        });
+                    }
+                    None => send_brush(
+                        t.sender(),
+                        &stroke.brush,
+                        Some(stroke.last),
+                        s,
+                        scale,
+                        stroke.value,
+                    ),
+                }
             }
         }
     }
@@ -1124,6 +1379,8 @@ pub fn end_stroke(world: &mut World) {
         // The next pump keeps what landed as an undo entry.
         active.orphaned = !sent;
     }
+    // Every sample of the stroke was sent: the shaping's snapshot copy can go.
+    tool.shaping = None;
 }
 
 /// Runs a released Ramp drag synchronously and pushes its undo entry.
@@ -1443,13 +1700,13 @@ pub fn save_terrain_paint(world: &mut World, level: &Path) -> Result<Option<Path
     save_terrain_paint_inner(world, level, true).map(|written| written.map(|(file, _)| file))
 }
 
-/// Writes the weights file. `commit` clears the paint dirty flag of the terrain that was written.
+/// Updates the weights sidecar, removing it for a dirty terrain without paint. `commit` clears its dirty flag.
 fn save_terrain_paint_inner(
     world: &mut World,
     level: &Path,
     commit: bool,
 ) -> Result<Option<(PathBuf, Entity)>, String> {
-    let mut query = world.query::<(Entity, &TerrainPaint, &TerrainEdits)>();
+    let mut query = world.query_filtered::<(Entity, Option<&TerrainPaint>, &TerrainEdits), With<Terrain>>();
     let unsaved: Vec<_> = query
         .iter(world)
         .filter(|(_, _, edits)| edits.unsaved_paint())
@@ -1464,9 +1721,15 @@ fn save_terrain_paint_inner(
     let Some(&(entity, paint)) = unsaved.first() else {
         return Ok(None);
     };
-    let bytes = paint.0.to_bytes().map_err(|e| e.to_string())?;
     let file = layer_weights_path(&crate::terrain_panel::side_file_base(world, level));
-    crate::level_io::write_atomic(&file, &bytes)?;
+    if let Some(paint) = paint {
+        let bytes = paint.0.to_bytes().map_err(|e| e.to_string())?;
+        crate::level_io::write_atomic(&file, &bytes)?;
+    } else if let Err(error) = std::fs::remove_file(&file)
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(format!("cannot remove {}: {error}", file.display()));
+    }
     if commit && let Some(mut edits) = world.get_mut::<TerrainEdits>(entity) {
         edits.take_unsaved_paint();
     }
@@ -1599,14 +1862,14 @@ fn save_terrain_scatter_inner(
     Ok(Some((file, entity)))
 }
 
-/// What [`save_terrain_files`] wrote.
+/// The sidecar paths and cook tiles [`save_terrain_files`] updated.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TerrainFilesSaved {
     /// Cook tiles re-cooked across every sculpted terrain.
     pub tiles_recooked: usize,
     /// The `<map>.holes.ron` written, when holes changed.
     pub holes_file: Option<PathBuf>,
-    /// The `<map>.weights.bin` written, when painted weights changed.
+    /// The `<map>.weights.bin` updated or removed, when painted weights changed.
     pub paint_file: Option<PathBuf>,
     /// The `<map>.scatterpaint.bin` written, when painted instances changed.
     pub scatter_file: Option<PathBuf>,
@@ -1779,17 +2042,13 @@ pub fn pump(world: &mut World, block: bool) {
                         for event in events {
                             match event {
                                 BrushThreadEvent::Batch(batch) => {
-                                    let batch = rebase_weight_batch(
+                                    land_weight_batch(
                                         world,
                                         stroke.entity,
                                         layer,
                                         tool.partial.as_mut(),
                                         batch,
                                     );
-                                    apply_weight_batch(world, stroke.entity, layer, &batch);
-                                    if let Some(partial) = &mut tool.partial {
-                                        partial.note(&batch.tiles);
-                                    }
                                 }
                                 BrushThreadEvent::Finished(record) => {
                                     let record = match &tool.partial {
@@ -1805,8 +2064,10 @@ pub fn pump(world: &mut World, block: bool) {
                 },
             };
             if let Some(undo) = finished {
+                finish_weight_preview(world, stroke.entity, tool.partial.as_ref());
                 tool.stroke = None;
                 tool.partial = None;
+                tool.shaping = None;
                 if let Some(command) = crate::terrain_layers::stroke_command(world, stroke.entity, undo) {
                     world
                         .get_resource_or_insert_with::<UndoStack>(UndoStack::new)
@@ -1816,7 +2077,9 @@ pub fn pump(world: &mut World, block: bool) {
             }
             if gone {
                 tracing::warn!(target: "regia_editor", "terrain brush thread died; keeping the part of the stroke that landed as an undo step");
+                finish_weight_preview(world, stroke.entity, tool.partial.as_ref());
                 tool.stroke = None;
+                tool.shaping = None;
                 // The next stroke spawns a new worker.
                 match stroke.brush.target {
                     BrushTarget::Height => tool.heights = None,
@@ -1882,6 +2145,184 @@ fn apply_weight_batch(
     {
         let flush = batch.apply(&mut target);
         edits.note_paint(flush.dirty);
+    }
+}
+
+fn paint_channels_at(
+    paint: &regia_terrain::LayerWeightMap,
+    p: IVec2,
+) -> Option<[u8; regia_terrain::MAX_LAYERS]> {
+    if p.x < 0 || p.y < 0 || p.x as u32 >= paint.width() || p.y as u32 >= paint.height() {
+        return None;
+    }
+    let (col, row) = (p.x as u32, p.y as u32);
+    let mut out = [0u8; regia_terrain::MAX_LAYERS];
+    let count = (paint.layers() as usize).min(regia_terrain::MAX_LAYERS);
+    for (c, slot) in out.iter_mut().enumerate().take(count) {
+        *slot = paint.get(c as u32, col, row);
+    }
+    Some(out)
+}
+
+fn union_dirty_point(
+    dirty: Option<regia_terrain::DirtyRect>,
+    col: u32,
+    row: u32,
+) -> Option<regia_terrain::DirtyRect> {
+    Some(match dirty {
+        None => regia_terrain::DirtyRect {
+            col_start: col,
+            col_end: col + 1,
+            row_start: row,
+            row_end: row + 1,
+        },
+        Some(rect) => regia_terrain::DirtyRect {
+            col_start: rect.col_start.min(col),
+            col_end: rect.col_end.max(col + 1),
+            row_start: rect.row_start.min(row),
+            row_end: rect.row_end.max(row + 1),
+        },
+    })
+}
+
+/// Lands one weight batch: unlayered terrains write raw brush bytes as before; edit-layer
+/// terrains preview the renormalized fold `publish_weights` will commit on release (P-236).
+fn land_weight_batch(
+    world: &mut World,
+    entity: Entity,
+    layer: usize,
+    partial: Option<&mut PartialStroke>,
+    batch: StrokeBatch<u8>,
+) {
+    if world.get::<regia_terrain::TerrainEditLayers>(entity).is_none() {
+        if let Some(partial) = partial {
+            let batch = rebase_weight_batch(world, entity, layer, Some(partial), batch);
+            apply_weight_batch(world, entity, layer, &batch);
+            partial.note(&batch.tiles);
+        } else {
+            apply_weight_batch(world, entity, layer, &batch);
+        }
+        return;
+    }
+    let Some(partial) = partial else {
+        apply_weight_batch(world, entity, layer, &batch);
+        return;
+    };
+    let StrokeStart::Weight { plane: start, .. } = &partial.start else {
+        apply_weight_batch(world, entity, layer, &batch);
+        partial.note(&batch.tiles);
+        return;
+    };
+    let Some(paint) = world.get::<TerrainPaint>(entity) else {
+        partial.note(&batch.tiles);
+        return;
+    };
+    if layer >= (paint.0.layers() as usize).min(regia_terrain::MAX_LAYERS) {
+        // No such plane to preview a fold on: land the raw bytes (a no-op without the plane).
+        let batch = rebase_weight_batch(world, entity, layer, Some(&mut *partial), batch);
+        apply_weight_batch(world, entity, layer, &batch);
+        partial.note(&batch.tiles);
+        return;
+    }
+    // First touch takes the live bytes; a later touch keeps every channel another writer
+    // changed since this stroke's last display. The ledger then sees the raw target byte,
+    // so a write to another channel is not mistaken for a target-plane edit.
+    let preview = &mut partial.weight_preview;
+    for &(p, _) in &batch.values {
+        let Some(live) = paint_channels_at(&paint.0, p) else {
+            continue;
+        };
+        let raw = preview.reconciled(p, live).unwrap_or(live);
+        preview.raw.insert(p, raw);
+    }
+    let raw_bytes = &partial.weight_preview.raw;
+    let rebased = partial
+        .weights
+        .rebase(&batch, &**start, |p| raw_bytes.get(&p).map(|raw| raw[layer]));
+    let mut displays: Vec<(IVec2, [u8; regia_terrain::MAX_LAYERS])> =
+        Vec::with_capacity(rebased.values.len());
+    if let (Some(terrain), Some(stack)) = (
+        world.get::<Terrain>(entity),
+        world.get::<regia_terrain::TerrainEditLayers>(entity),
+    ) {
+        let width = terrain.map.width();
+        let height = terrain.map.height();
+        for &(p, after) in &rebased.values {
+            if p.x < 0 || p.y < 0 || p.x as u32 >= width || p.y as u32 >= height {
+                continue;
+            }
+            let Some(raw) = partial.weight_preview.raw.get_mut(&p) else {
+                continue;
+            };
+            let before = partial.weights.samples.get(&p).map_or(raw[layer], |s| s.before);
+            raw[layer] = after;
+            let index = p.y as usize * width as usize + p.x as usize;
+            // A target that refuses writes (locked mid-stroke) has no fold to preview; the
+            // raw bytes stay on show and the release rolls them back.
+            let shown = stack
+                .preview_weight_stroke_sample(terrain, index, layer, before, after, raw)
+                .unwrap_or(*raw);
+            displays.push((p, shown));
+        }
+    }
+    let mut query = world.query::<(&mut TerrainPaint, &mut TerrainEdits)>();
+    if let Ok((mut paint, mut edits)) = query.get_mut(world, entity) {
+        let count = (paint.0.layers() as usize).min(regia_terrain::MAX_LAYERS);
+        let mut dirty: Option<regia_terrain::DirtyRect> = None;
+        for (p, mut shown) in displays {
+            let (col, row) = (p.x as u32, p.y as u32);
+            for slot in shown.iter_mut().skip(count) {
+                *slot = 0;
+            }
+            for (c, &byte) in shown.iter().enumerate().take(count) {
+                if paint.0.get(c as u32, col, row) != byte {
+                    paint.0.set(c as u32, col, row, byte);
+                    dirty = union_dirty_point(dirty, col, row);
+                }
+            }
+            partial.weight_preview.shown.insert(p, shown);
+        }
+        if let Some(rect) = dirty {
+            edits.note_paint(rect);
+        }
+    }
+    partial.note(&rebased.tiles);
+}
+
+/// Puts the raw bytes (pre-stroke bytes, other writers' changes, and the ledger's target byte)
+/// back on every previewed sample right before `absorb_world_stroke` captures bases and
+/// publishes the final fold (or rolls back on refusal). A channel another writer changed after
+/// the last batch keeps that writer's byte.
+fn finish_weight_preview(world: &mut World, entity: Entity, partial: Option<&PartialStroke>) {
+    let Some(partial) = partial else {
+        return;
+    };
+    if !matches!(partial.start, StrokeStart::Weight { .. }) || partial.weight_preview.raw.is_empty() {
+        return;
+    }
+    let mut query = world.query::<(&mut TerrainPaint, &mut TerrainEdits)>();
+    let Ok((mut paint, mut edits)) = query.get_mut(world, entity) else {
+        return;
+    };
+    let count = (paint.0.layers() as usize).min(regia_terrain::MAX_LAYERS);
+    let mut dirty: Option<regia_terrain::DirtyRect> = None;
+    for &p in partial.weight_preview.raw.keys() {
+        let Some(live) = paint_channels_at(&paint.0, p) else {
+            continue;
+        };
+        let Some(raw) = partial.weight_preview.reconciled(p, live) else {
+            continue;
+        };
+        let (col, row) = (p.x as u32, p.y as u32);
+        for (c, &byte) in raw.iter().enumerate().take(count) {
+            if paint.0.get(c as u32, col, row) != byte {
+                paint.0.set(c as u32, col, row, byte);
+                dirty = union_dirty_point(dirty, col, row);
+            }
+        }
+    }
+    if let Some(rect) = dirty {
+        edits.note_paint(rect);
     }
 }
 
@@ -2080,15 +2521,31 @@ pub fn viewport_input(
         return true;
     }
 
-    let (alt, shift, primary_pressed, primary_down, primary_released) = ui.input(|i| {
+    let (alt, shift, primary_pressed, primary_down, primary_released, force) = ui.input(|i| {
         (
             i.modifiers.alt,
             i.modifiers.shift,
             i.pointer.primary_pressed(),
             i.pointer.primary_down(),
             i.pointer.primary_released(),
+            // The latest pen or touch force this frame (platforms that report it).
+            i.events.iter().rev().find_map(|e| match e {
+                egui::Event::Touch { force, .. } => *force,
+                _ => None,
+            }),
         )
     });
+    {
+        let mut tool = world.resource_mut::<TerrainTool>();
+        if let Some(force) = force.filter(|f| f.is_finite()) {
+            tool.pen_pressure = Some(force.clamp(0.0, 1.0));
+            tool.pen_from_device = true;
+        } else if primary_pressed && tool.pen_from_device {
+            // A press with no force after a pen is a mouse: its strokes use full size and strength.
+            tool.pen_pressure = None;
+            tool.pen_from_device = false;
+        }
+    }
     let hit = response.hover_pos().and_then(|pointer| {
         let local = pointer - response.rect.left_top();
         let (origin, direction) = crate::viewport::pick_ray(camera, Vec2::new(local.x, local.y), size);
@@ -2178,6 +2635,120 @@ pub fn paint_overlay(ui: &egui::Ui, world: &World, camera: &crate::viewport::Edi
     let h = terrain.map.sample_bilinear(center.x, center.y);
     if let Some(dot) = to_screen(Vec3::new(center.x, h, center.y)) {
         painter.circle_filled(dot, 3.0, colour);
+    }
+    if let Some(plane) = flatten_preview_plane(tool, &terrain.map, center) {
+        let _span = tracing::trace_span!(target: "regia_editor", "terrain.flatten_preview").entered();
+        let mut stroke = painter.ctx().global_style().visuals.selection.stroke;
+        stroke.color = crate::theme::tokens(world).overlay.bounds;
+        let on_plane = |p: Vec3| {
+            let s = world_to_sample(&terrain.map, p.x, p.z);
+            Vec3::new(p.x, plane.height_at(s), p.z)
+        };
+        let lifted: Vec<Vec3> = ring.iter().copied().map(on_plane).collect();
+        for pair in lifted.windows(2) {
+            if let (Some(a), Some(b)) = (to_screen(pair[0]), to_screen(pair[1])) {
+                painter.line_segment([a, b], stroke);
+            }
+        }
+        // Two diameters make the plane's tilt readable.
+        let n = lifted.len();
+        for (i, j) in [(0, n / 2), (n / 4, 3 * n / 4)] {
+            if let (Some(a), Some(b)) = (
+                lifted.get(i).copied().and_then(to_screen),
+                lifted.get(j).copied().and_then(to_screen),
+            ) {
+                painter.line_segment([a, b], stroke);
+            }
+        }
+    }
+}
+
+/// The Flatten target plane a stroke at world XZ `at` uses (the active stroke's own plane while
+/// one is running), in `map`'s sample coordinates. `None` unless the brush flattens heights.
+#[must_use]
+pub fn flatten_preview_plane(
+    tool: &TerrainTool,
+    map: &regia_terrain::TerrainMap,
+    at: Vec2,
+) -> Option<FlattenPlane> {
+    if let Some(stroke) = tool.stroke.filter(|s| !s.ended) {
+        if stroke.brush.mode != BrushMode::Flatten || stroke.brush.target != BrushTarget::Height {
+            return None;
+        }
+        return Some(match tool.shaping.as_ref().and_then(|s| s.flatten.as_ref()) {
+            Some((plane, ..)) => *plane,
+            None => FlattenPlane::level(stroke.last, stroke.value),
+        });
+    }
+    if tool.cut_holes
+        || tool.paint_scatter
+        || tool.paint_density
+        || tool.brush.mode != BrushMode::Flatten
+        || tool.brush.target != BrushTarget::Height
+    {
+        return None;
+    }
+    let s = world_to_sample(map, at.x, at.y);
+    let height = map.sample_bilinear(at.x, at.y);
+    Some(if tool.flatten.slope {
+        let reach = half_extent(&tool.brush.shape) / map_scale(map).y.max(f32::EPSILON);
+        FlattenPlane::tangent(s, height, reach, |q| map.sample_bilinear_grid(q.x, q.y))
+    } else {
+        FlattenPlane::level(s, height)
+    })
+}
+
+/// Largest mask edge an image is read at; larger images are downscaled to it.
+const MASK_READ_SIZE: u32 = 1024;
+
+/// Reads `channel` of the image at `path` as a brush mask (downscaled to fit 1024 texels).
+///
+/// # Errors
+///
+/// A message when the file cannot be opened or decoded.
+pub fn load_stamp_mask(path: &Path, channel: MaskChannel) -> Result<StampMask, String> {
+    let image = image::ImageReader::open(path)
+        .map_err(|e| format!("{}: {e}", path.display()))?
+        .with_guessed_format()
+        .map_err(|e| format!("{}: {e}", path.display()))?
+        .decode()
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    let image = if image.width().max(image.height()) > MASK_READ_SIZE {
+        image.thumbnail(MASK_READ_SIZE, MASK_READ_SIZE)
+    } else {
+        image
+    };
+    let rgba = image.to_rgba8();
+    StampMask::from_rgba8(rgba.width(), rgba.height(), rgba.as_raw(), channel)
+        .ok_or_else(|| format!("{}: the image is empty", path.display()))
+}
+
+impl TerrainTool {
+    /// Reads `channel` of the image at `path` into the brush source's mask (the source kind is
+    /// left as it is). On error the previous mask is kept.
+    ///
+    /// # Errors
+    ///
+    /// A message when the image cannot be read.
+    pub fn set_source_image(&mut self, path: PathBuf, channel: MaskChannel) -> Result<(), String> {
+        let mask = load_stamp_mask(&path, channel)?;
+        self.source.mask = Some(mask);
+        self.source_image = Some(path);
+        self.source_channel = channel;
+        Ok(())
+    }
+
+    /// Clears the brush source's mask and image.
+    pub fn clear_source_image(&mut self) {
+        self.source.mask = None;
+        self.source_image = None;
+    }
+
+    /// Holds a pen pressure for the next strokes (`None`: no pen), as a tablet would report it; a
+    /// mouse press does not clear a value set here.
+    pub fn set_pen_pressure(&mut self, pressure: Option<f32>) {
+        self.pen_pressure = pressure.filter(|p| p.is_finite()).map(|p| p.clamp(0.0, 1.0));
+        self.pen_from_device = false;
     }
 }
 
@@ -2369,6 +2940,7 @@ pub fn preview_mesh(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use regia_terrain::brush::source::FlattenDirection;
     use regia_terrain::{CdlodConfig, LayerWeightMap, TerrainLayers, TerrainMap};
 
     /// ADR-8870: with the sculpt tool on and the pointer over another panel, `]` still grows the
@@ -3685,5 +4257,754 @@ mod tests {
         assert_eq!(i.len(), 26 * 26 * 6);
         assert!(i.iter().all(|&k| (k as usize) < v.len()));
         assert!(v.iter().all(|x| x.color[3] == 1.0 && x.color[0] > 0.0));
+    }
+
+    /// Blocks deterministically on the weight worker's next `Batch` event (before `end_stroke`)
+    /// and lands it through the exact batch path `pump` runs during a live drag.
+    fn drain_one_mid_stroke_weight_batch(world: &mut World) {
+        world.resource_scope::<TerrainTool, ()>(|world, mut tool| {
+            let stroke = tool.stroke.expect("active stroke");
+            let BrushTarget::LayerWeight { layer } = stroke.brush.target else {
+                panic!("expected weight stroke");
+            };
+            let event = tool
+                .weights
+                .as_ref()
+                .expect("weight worker")
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .wait()
+                .expect("mid-stroke weight batch");
+            let BrushThreadEvent::Batch(batch) = event else {
+                panic!("expected mid-stroke Batch before end_stroke");
+            };
+            land_weight_batch(world, stroke.entity, layer, tool.partial.as_mut(), batch);
+        });
+    }
+
+    /// During an edit-layer material stroke, the live preview in `TerrainPaint` and
+    /// `preview_mesh` must match the renormalized fold `publish_weights`
+    /// commits on mouse-up, so the viewport does not jump on release.
+    #[test]
+    fn parity_15_p236_layered_weight_stroke_preview_matches_committed_fold() {
+        use regia_terrain::{EditLayerBlend, EditLayerOp, LayerDesc};
+
+        let run_case = |layer1_out_of_band: bool, expected_bytes: (u8, u8), label: &str| {
+            let mut world = World::new();
+            let n = 129u32;
+            let map =
+                TerrainMap::from_heights(n, n, vec![0.0; (n * n) as usize], 128.0, 100.0, 0.0).expect("map");
+            let layers = TerrainLayers {
+                layers: vec![
+                    LayerDesc {
+                        name: "red".into(),
+                        albedo: [1.0, 0.0, 0.0],
+                        slope_min: 0.0,
+                        slope_max: 1.6,
+                        blend_sharpness: 0.05,
+                        ..LayerDesc::ground()
+                    },
+                    LayerDesc {
+                        name: "blue".into(),
+                        albedo: [0.0, 0.0, 1.0],
+                        slope_min: if layer1_out_of_band { 1.0 } else { 0.0 },
+                        slope_max: if layer1_out_of_band { 1.5 } else { 1.6 },
+                        blend_sharpness: 0.05,
+                        ..LayerDesc::ground()
+                    },
+                ],
+                ..Default::default()
+            };
+            let terrain = Terrain::new(
+                &map.to_heightfield(),
+                128.0,
+                100.0,
+                0.0,
+                CdlodConfig::default(),
+                4,
+                layers,
+            )
+            .expect("terrain");
+            let e = world.spawn(terrain).id();
+            world.init_resource::<UndoStack>();
+            world.init_resource::<TerrainTool>();
+            regia_terrain::edit_layers::apply_op(
+                &mut world,
+                e,
+                &EditLayerOp::Create {
+                    name: "Paint".into(),
+                    blend: EditLayerBlend::Add,
+                },
+            )
+            .expect("create layer");
+            crate::terrain_layers::drain_layer_log(&mut world);
+
+            {
+                let mut tool = world.resource_mut::<TerrainTool>();
+                tool.brush.shape = BrushShape::Circle { radius: 4.0 };
+                tool.brush.hardness = 1.0;
+                tool.brush.alpha = 1.0;
+                tool.brush.target = BrushTarget::LayerWeight { layer: 1 };
+                tool.select_mode(5);
+            }
+
+            let center_color = |world: &World| {
+                preview_mesh(
+                    world.get::<Terrain>(e).expect("terrain"),
+                    world.get::<TerrainPaint>(e),
+                    129,
+                )
+                .0[64 * 129 + 64]
+                    .color
+            };
+            let original_color = center_color(&world);
+
+            assert!(
+                begin_stroke(&mut world, e, Vec2::ZERO, false),
+                "{label}: stroke starts"
+            );
+            drain_one_mid_stroke_weight_batch(&mut world);
+
+            let mid_bytes = {
+                let paint = world.get::<TerrainPaint>(e).expect("paint mid-stroke");
+                (paint.0.get(0, 64, 64), paint.0.get(1, 64, 64))
+            };
+            let mid_color = center_color(&world);
+
+            end_stroke(&mut world);
+            pump(&mut world, true);
+
+            let end_bytes = {
+                let paint = world.get::<TerrainPaint>(e).expect("paint post-commit");
+                (paint.0.get(0, 64, 64), paint.0.get(1, 64, 64))
+            };
+            let end_color = center_color(&world);
+
+            assert_eq!(
+                end_bytes, expected_bytes,
+                "{label}: committed fold bytes mismatch"
+            );
+            assert_eq!(
+                mid_bytes, expected_bytes,
+                "{label}: mid-stroke preview bytes must match committed fold {expected_bytes:?}, got {mid_bytes:?}"
+            );
+            assert_eq!(
+                mid_color, end_color,
+                "{label}: preview_mesh vertex color jumped on mouse-up: mid {mid_color:?} vs end {end_color:?}"
+            );
+
+            // Undo restores original color; redo restores committed fold bytes.
+            world.resource_scope::<UndoStack, ()>(|world, mut undo| {
+                assert!(undo.undo(world));
+            });
+            assert_eq!(
+                center_color(&world),
+                original_color,
+                "{label}: undo restores original color"
+            );
+            world.resource_scope::<UndoStack, ()>(|world, mut undo| {
+                assert!(undo.redo(world));
+            });
+            let redo_bytes = {
+                let paint = world.get::<TerrainPaint>(e).expect("paint post-redo");
+                (paint.0.get(0, 64, 64), paint.0.get(1, 64, 64))
+            };
+            assert_eq!(
+                redo_bytes, expected_bytes,
+                "{label}: redo restores committed fold bytes"
+            );
+            assert_eq!(center_color(&world), end_color, "{label}: redo restores color");
+        };
+
+        // [1, 0] base + full channel-1 delta => [0.5, 0.5] => (128, 128).
+        run_case(true, (128, 128), "single-band [1, 0] base");
+        // [0.5, 0.5] equal-band base + full channel-1 delta => [0.25, 0.75] => (64, 191).
+        run_case(false, (64, 191), "equal-band [0.5, 0.5] base");
+    }
+
+    /// Edge cases of the layered preview: a multi-dab drag stays fold-consistent across dabs, and
+    /// locking the active edit layer mid-stroke rolls back every channel cleanly on release.
+    #[test]
+    fn parity_15_p236_layered_weight_preview_handles_multi_dab_and_mid_stroke_lock() {
+        use regia_terrain::{EditLayerBlend, EditLayerOp, EditLayerPatch, LayerDesc, TerrainEditLayers};
+
+        let mut world = World::new();
+        let n = 129u32;
+        let map =
+            TerrainMap::from_heights(n, n, vec![0.0; (n * n) as usize], 128.0, 100.0, 0.0).expect("map");
+        let layers = TerrainLayers {
+            layers: vec![
+                LayerDesc {
+                    name: "red".into(),
+                    albedo: [1.0, 0.0, 0.0],
+                    slope_min: 0.0,
+                    slope_max: 1.6,
+                    blend_sharpness: 0.05,
+                    ..LayerDesc::ground()
+                },
+                LayerDesc {
+                    name: "blue".into(),
+                    albedo: [0.0, 0.0, 1.0],
+                    slope_min: 1.0,
+                    slope_max: 1.5,
+                    blend_sharpness: 0.05,
+                    ..LayerDesc::ground()
+                },
+            ],
+            ..Default::default()
+        };
+        let terrain = Terrain::new(
+            &map.to_heightfield(),
+            128.0,
+            100.0,
+            0.0,
+            CdlodConfig::default(),
+            4,
+            layers,
+        )
+        .expect("terrain");
+        let e = world.spawn(terrain).id();
+        world.init_resource::<UndoStack>();
+        world.init_resource::<TerrainTool>();
+        regia_terrain::edit_layers::apply_op(
+            &mut world,
+            e,
+            &EditLayerOp::Create {
+                name: "Paint".into(),
+                blend: EditLayerBlend::Add,
+            },
+        )
+        .expect("create layer");
+        crate::terrain_layers::drain_layer_log(&mut world);
+        let layer_id = world
+            .get::<TerrainEditLayers>(e)
+            .expect("stack")
+            .active()
+            .expect("active");
+
+        {
+            let mut tool = world.resource_mut::<TerrainTool>();
+            tool.brush.shape = BrushShape::Circle { radius: 4.0 };
+            tool.brush.hardness = 1.0;
+            tool.brush.alpha = 1.0;
+            tool.brush.target = BrushTarget::LayerWeight { layer: 1 };
+            tool.select_mode(5);
+        }
+
+        // Multi-dab drag: dab 1 at (0, 0), drag to (4, 0), verify both centers match fold on release.
+        assert!(begin_stroke(&mut world, e, Vec2::ZERO, false));
+        drain_one_mid_stroke_weight_batch(&mut world);
+        let mid_a = {
+            let paint = world.get::<TerrainPaint>(e).expect("paint");
+            (paint.0.get(0, 64, 64), paint.0.get(1, 64, 64))
+        };
+        assert_eq!(mid_a, (128, 128));
+        continue_stroke(&mut world, Vec2::new(4.0, 0.0));
+        drain_one_mid_stroke_weight_batch(&mut world);
+        let mid_b = {
+            let paint = world.get::<TerrainPaint>(e).expect("paint");
+            (paint.0.get(0, 68, 64), paint.0.get(1, 68, 64))
+        };
+        assert_eq!(mid_b, (128, 128));
+        end_stroke(&mut world);
+        pump(&mut world, true);
+        let paint = world.get::<TerrainPaint>(e).expect("paint");
+        assert_eq!((paint.0.get(0, 64, 64), paint.0.get(1, 64, 64)), (128, 128));
+        assert_eq!((paint.0.get(0, 68, 64), paint.0.get(1, 68, 64)), (128, 128));
+
+        // Locking the active layer mid-stroke rolls back every channel cleanly on mouse-up.
+        let before_refused = world.get::<TerrainPaint>(e).expect("paint").0.clone();
+        assert!(begin_stroke(&mut world, e, Vec2::new(20.0, 0.0), false));
+        drain_one_mid_stroke_weight_batch(&mut world);
+        assert_eq!(
+            (
+                world.get::<TerrainPaint>(e).expect("paint").0.get(0, 84, 64),
+                world.get::<TerrainPaint>(e).expect("paint").0.get(1, 84, 64),
+            ),
+            (128, 128)
+        );
+        regia_terrain::edit_layers::apply_op(
+            &mut world,
+            e,
+            &EditLayerOp::Set {
+                id: layer_id,
+                patch: EditLayerPatch {
+                    locked: Some(true),
+                    ..EditLayerPatch::default()
+                },
+            },
+        )
+        .expect("lock layer");
+        end_stroke(&mut world);
+        pump(&mut world, true);
+        assert_eq!(
+            world.get::<TerrainPaint>(e).expect("paint").0,
+            before_refused,
+            "mid-stroke lock must roll back every channel to pre-stroke bytes"
+        );
+    }
+
+    /// When another writer changes a sample's non-target channel during an edit-layer weight
+    /// stroke.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum ForeignWrite {
+        /// Before the stroke starts: the reference run.
+        BeforeStroke,
+        /// After the first preview batch, before a later batch moves the same sample again.
+        BetweenBatches,
+        /// After the last preview batch, before the release.
+        BeforeRelease,
+    }
+
+    /// Three materials on flat ground (only "red" in band, so the procedural mix is
+    /// `[1, 0, 0]`), an `Add` edit layer, and a soft channel-1 paint brush.
+    fn three_material_layered_world() -> (World, Entity) {
+        use regia_terrain::{EditLayerBlend, EditLayerOp, LayerDesc};
+
+        let mut world = World::new();
+        let n = 129u32;
+        let map =
+            TerrainMap::from_heights(n, n, vec![0.0; (n * n) as usize], 128.0, 100.0, 0.0).expect("map");
+        let layer = |name: &str, albedo: [f32; 3], in_band: bool| LayerDesc {
+            name: name.into(),
+            albedo,
+            slope_min: if in_band { 0.0 } else { 1.0 },
+            slope_max: if in_band { 1.6 } else { 1.5 },
+            blend_sharpness: 0.05,
+            ..LayerDesc::ground()
+        };
+        let layers = TerrainLayers {
+            layers: vec![
+                layer("red", [1.0, 0.0, 0.0], true),
+                layer("blue", [0.0, 0.0, 1.0], false),
+                layer("green", [0.0, 1.0, 0.0], false),
+            ],
+            ..Default::default()
+        };
+        let terrain = Terrain::new(
+            &map.to_heightfield(),
+            128.0,
+            100.0,
+            0.0,
+            CdlodConfig::default(),
+            4,
+            layers,
+        )
+        .expect("terrain");
+        let e = world.spawn(terrain).id();
+        world
+            .entity_mut(e)
+            .insert(TerrainPaint(LayerWeightMap::new(n, n, 3).expect("paint")));
+        world.init_resource::<UndoStack>();
+        world.init_resource::<TerrainTool>();
+        regia_terrain::edit_layers::apply_op(
+            &mut world,
+            e,
+            &EditLayerOp::Create {
+                name: "Paint".into(),
+                blend: EditLayerBlend::Add,
+            },
+        )
+        .expect("create layer");
+        crate::terrain_layers::drain_layer_log(&mut world);
+        {
+            let mut tool = world.resource_mut::<TerrainTool>();
+            tool.brush.shape = BrushShape::Circle { radius: 4.0 };
+            tool.brush.hardness = 0.5;
+            tool.brush.alpha = 1.0;
+            tool.brush.target = BrushTarget::LayerWeight { layer: 1 };
+            tool.select_mode(5);
+        }
+        (world, e)
+    }
+
+    fn paint_bytes_at(world: &World, e: Entity, col: u32, row: u32) -> [u8; 3] {
+        let paint = world.get::<TerrainPaint>(e).expect("paint");
+        [
+            paint.0.get(0, col, row),
+            paint.0.get(1, col, row),
+            paint.0.get(2, col, row),
+        ]
+    }
+
+    /// Paints channel 1 in two dabs (the first reaches sample (64, 64) at partial strength,
+    /// the second at full strength) and writes `value` into `channel` of that sample at
+    /// `when`. Returns the sample's bytes after the commit and after its undo.
+    fn layered_stroke_with_foreign_write(when: ForeignWrite, channel: u32, value: u8) -> ([u8; 3], [u8; 3]) {
+        let (mut world, e) = three_material_layered_world();
+        let foreign = |world: &mut World| {
+            world
+                .get_mut::<TerrainPaint>(e)
+                .expect("paint")
+                .0
+                .set(channel, 64, 64, value);
+        };
+        if when == ForeignWrite::BeforeStroke {
+            foreign(&mut world);
+        }
+        let pre = paint_bytes_at(&world, e, 64, 64);
+        assert!(begin_stroke(&mut world, e, Vec2::new(3.0, 0.0), false));
+        drain_one_mid_stroke_weight_batch(&mut world);
+        assert_ne!(
+            paint_bytes_at(&world, e, 64, 64),
+            pre,
+            "the first dab previews sample (64, 64)"
+        );
+        if when == ForeignWrite::BetweenBatches {
+            foreign(&mut world);
+        }
+        continue_stroke(&mut world, Vec2::ZERO);
+        drain_one_mid_stroke_weight_batch(&mut world);
+        if when == ForeignWrite::BeforeRelease {
+            foreign(&mut world);
+        }
+        end_stroke(&mut world);
+        pump(&mut world, true);
+        let committed = paint_bytes_at(&world, e, 64, 64);
+        world.resource_scope::<UndoStack, ()>(|world, mut undo| {
+            assert!(undo.undo(world));
+        });
+        (committed, paint_bytes_at(&world, e, 64, 64))
+    }
+
+    /// A non-target channel another writer changes on a sample the stroke already previewed
+    /// is kept as that writer left it, and the stroke's raw target byte (not the folded preview
+    /// byte) reaches the ledger and the commit. The result matches the same stroke over the
+    /// same write made before the stroke began.
+    #[test]
+    fn parity_15_p236_foreign_non_target_write_mid_stroke_keeps_raw_target_and_base() {
+        // Channel 0 back to full coverage after the preview folded it to about half.
+        let reference = layered_stroke_with_foreign_write(ForeignWrite::BeforeStroke, 0, 255);
+        assert_eq!(
+            reference.0,
+            [128, 128, 0],
+            "reference commit folds [1, 0, 0] + full channel 1"
+        );
+        assert_eq!(
+            layered_stroke_with_foreign_write(ForeignWrite::BetweenBatches, 0, 255),
+            reference,
+            "a channel-0 write between batches must commit and undo like the reference"
+        );
+        // Channel 2, untouched by the fold, written after the last preview batch.
+        let reference = layered_stroke_with_foreign_write(ForeignWrite::BeforeStroke, 2, 128);
+        assert_eq!(
+            layered_stroke_with_foreign_write(ForeignWrite::BeforeRelease, 2, 128),
+            reference,
+            "a channel-2 write after the last preview must commit and undo like the reference"
+        );
+        assert_eq!(
+            layered_stroke_with_foreign_write(ForeignWrite::BetweenBatches, 2, 128),
+            reference,
+            "a channel-2 write between batches must commit and undo like the reference"
+        );
+    }
+
+    /// One stamp at world XZ `at` with a hard radius-6 brush in `mode` after `setup`; the
+    /// height or layer-0 weight grid before and after, and the stamp's center sample.
+    fn shaped_stamp(
+        mode: BrushMode,
+        target: BrushTarget,
+        at: Vec2,
+        setup: impl FnOnce(&mut TerrainTool),
+    ) -> (Vec<f32>, Vec<f32>, IVec2) {
+        let (mut world, e) = world_with_terrain();
+        world.init_resource::<TerrainTool>();
+        {
+            let mut tool = world.resource_mut::<TerrainTool>();
+            tool.brush = Brush {
+                shape: BrushShape::Circle { radius: 6.0 },
+                mode,
+                target,
+                hardness: 1.0,
+                ..Brush::default()
+            };
+            setup(&mut tool);
+        }
+        let read = |world: &World| -> Vec<f32> {
+            match target {
+                BrushTarget::Height => world.get::<Terrain>(e).expect("terrain").map.heights().to_vec(),
+                BrushTarget::LayerWeight { layer } => world
+                    .get::<TerrainPaint>(e)
+                    .and_then(|p| p.0.plane(layer as u32))
+                    .map(|w| w.iter().map(|&b| f32::from(b)).collect())
+                    .expect("layer plane"),
+            }
+        };
+        let before = read(&world);
+        let center = {
+            let map = &world.get::<Terrain>(e).expect("terrain").map;
+            world_to_sample(map, at.x, at.y).round().as_ivec2()
+        };
+        assert!(begin_stroke(&mut world, e, at, false));
+        end_stroke(&mut world);
+        pump(&mut world, true);
+        assert_eq!(
+            world.resource::<UndoStack>().undo_depth(),
+            1,
+            "one stroke, one undo entry"
+        );
+        (before, read(&world), center)
+    }
+
+    fn change(grids: &(Vec<f32>, Vec<f32>, IVec2), dx: i32, dy: i32) -> f32 {
+        let p = grids.2 + IVec2::new(dx, dy);
+        let i = p.y as usize * 129 + p.x as usize;
+        grids.1[i] - grids.0[i]
+    }
+
+    /// WLD-04: an image stamp (channel, rotation), a world-aligned pattern and pen pressure
+    /// (size and strength) shape height and layer strokes.
+    #[test]
+    fn wld04_image_pattern_and_pressure_shape_height_and_layer_strokes() {
+        let raise = BrushMode::Raise { amount: 2.0 };
+        let at = Vec2::ZERO;
+        // Left half bright in the red channel, right half dark.
+        let left_bright =
+            StampMask::from_rgba8(2, 1, &[255, 0, 0, 255, 0, 255, 255, 255], MaskChannel::Red).expect("mask");
+        let plain = shaped_stamp(raise, BrushTarget::Height, at, |_| {});
+        assert!(change(&plain, -3, 0) > 1.9 && change(&plain, 3, 0) > 1.9);
+
+        let image = |rotation_deg: f32| {
+            let mask = left_bright.clone();
+            move |tool: &mut TerrainTool| {
+                tool.source = BrushSource {
+                    kind: BrushSourceKind::Image,
+                    mask: Some(mask),
+                    rotation_deg,
+                    ..BrushSource::default()
+                };
+            }
+        };
+        let stamped = shaped_stamp(raise, BrushTarget::Height, at, image(0.0));
+        assert!(change(&stamped, -3, 0) > 1.5, "the bright half raises");
+        assert!(change(&stamped, 3, 0) < 0.2, "the dark half does not");
+        let turned = shaped_stamp(raise, BrushTarget::Height, at, image(180.0));
+        assert!(
+            change(&turned, -3, 0) < 0.2 && change(&turned, 3, 0) > 1.5,
+            "a half turn swaps the halves"
+        );
+
+        // A pattern repeating every 4 m, bright for its first 2 m: fixed to the grid, wherever the brush is.
+        let stripes = StampMask::new(4, 1, vec![1.0, 1.0, 0.0, 0.0]).expect("mask");
+        for at in [Vec2::ZERO, Vec2::new(1.3, -2.0)] {
+            let stripes = stripes.clone();
+            let grids = shaped_stamp(raise, BrushTarget::Height, at, move |tool| {
+                tool.source = BrushSource {
+                    kind: BrushSourceKind::Pattern,
+                    mask: Some(stripes),
+                    pattern_scale: 4.0,
+                    ..BrushSource::default()
+                };
+            });
+            for dx in -4..=4 {
+                let col = grids.2.x + dx;
+                let d = change(&grids, dx, 0);
+                match col.rem_euclid(4) {
+                    1 => assert!((d - 2.0).abs() < 1e-3, "column {col} is in a bright stripe: {d}"),
+                    3 => assert_eq!(d, 0.0, "column {col} is in a dark stripe"),
+                    _ => {}
+                }
+            }
+        }
+
+        // Pen pressure: strength halves the raise, size halves the radius.
+        let light = shaped_stamp(raise, BrushTarget::Height, at, |tool| {
+            tool.pressure.strength = true;
+            tool.pen_pressure = Some(0.5);
+        });
+        assert!(
+            (change(&light, 0, 0) - 1.0).abs() < 1e-3,
+            "half pressure, half the raise"
+        );
+        assert!(change(&light, 5, 0) > 0.9, "strength alone keeps the size");
+        let small = shaped_stamp(raise, BrushTarget::Height, at, |tool| {
+            tool.pressure.size = true;
+            tool.pen_pressure = Some(0.5);
+        });
+        assert!((change(&small, 0, 0) - 2.0).abs() < 1e-3);
+        assert!(
+            change(&plain, 5, 0) > 1.9 && change(&small, 5, 0) == 0.0,
+            "half pressure, half the radius"
+        );
+        // Pressure response without a pen leaves the stroke as it is.
+        let no_pen = shaped_stamp(raise, BrushTarget::Height, at, |tool| {
+            tool.pressure = PressureResponse {
+                size: true,
+                strength: true,
+            };
+        });
+        assert_eq!(no_pen.1, plain.1, "no pen: the plain stroke, bit for bit");
+
+        // A layer stroke takes the same image stamp (the weights start at 0).
+        let layer = BrushTarget::LayerWeight { layer: 0 };
+        let painted = shaped_stamp(BrushMode::Raise { amount: 1.0 }, layer, at, image(0.0));
+        assert!(
+            change(&painted, -3, 0) > 200.0,
+            "the bright half paints the layer"
+        );
+        assert_eq!(change(&painted, 3, 0), 0.0, "the dark half leaves it");
+
+        let light_layer = shaped_stamp(BrushMode::Raise { amount: 1.0 }, layer, at, |tool| {
+            tool.pressure.strength = true;
+            tool.pen_pressure = Some(0.5);
+        });
+        assert!((change(&light_layer, 0, 0) - 127.5).abs() <= 0.5);
+        let small_layer = shaped_stamp(BrushMode::Raise { amount: 1.0 }, layer, at, |tool| {
+            tool.pressure.size = true;
+            tool.pen_pressure = Some(0.5);
+        });
+        assert_eq!(change(&small_layer, 0, 0), 255.0);
+        assert_eq!(change(&small_layer, 5, 0), 0.0);
+        let patterned_layer = shaped_stamp(BrushMode::Raise { amount: 1.0 }, layer, at, |tool| {
+            tool.source = BrushSource {
+                kind: BrushSourceKind::Pattern,
+                mask: Some(stripes),
+                pattern_scale: 4.0,
+                ..BrushSource::default()
+            };
+        });
+        assert_eq!(change(&patterned_layer, 1, 0), 255.0);
+        assert_eq!(change(&patterned_layer, 3, 0), 0.0);
+    }
+
+    /// WLD-09: Flatten raise-only, lower-only, to a slope and in terrace steps, with the preview
+    /// plane matching the target.
+    #[test]
+    fn wld09_flatten_direction_slope_terraces_and_preview_plane() {
+        let flatten = BrushMode::Flatten;
+        let at = Vec2::new(3.0, -2.0);
+        let near = || (-3..=3).flat_map(|dy| (-3..=3).map(move |dx| (dx, dy)));
+        let plain = shaped_stamp(flatten, BrushTarget::Height, at, |_| {});
+        let level = plain.1[plain.2.y as usize * 129 + plain.2.x as usize];
+        for (dx, dy) in near() {
+            let i = (plain.2.y + dy) as usize * 129 + (plain.2.x + dx) as usize;
+            assert!(
+                (plain.1[i] - level).abs() < 0.05,
+                "plain Flatten levels the brush"
+            );
+        }
+        let raise_only = shaped_stamp(flatten, BrushTarget::Height, at, |tool| {
+            tool.flatten.direction = FlattenDirection::RaiseOnly;
+        });
+        let lower_only = shaped_stamp(flatten, BrushTarget::Height, at, |tool| {
+            tool.flatten.direction = FlattenDirection::LowerOnly;
+        });
+        let (mut raised, mut lowered) = (0, 0);
+        for (dx, dy) in near() {
+            let i = (plain.2.y + dy) as usize * 129 + (plain.2.x + dx) as usize;
+            let (before, flat) = (plain.0[i], plain.1[i]);
+            if flat > before + 1e-4 {
+                raised += 1;
+                assert!(
+                    (raise_only.1[i] - flat).abs() < 1e-4,
+                    "raise-only raises the low samples"
+                );
+                assert_eq!(lower_only.1[i], before, "lower-only keeps the low samples");
+            } else if flat < before - 1e-4 {
+                lowered += 1;
+                assert_eq!(raise_only.1[i], before, "raise-only keeps the high samples");
+                assert!(
+                    (lower_only.1[i] - flat).abs() < 1e-4,
+                    "lower-only lowers the high samples"
+                );
+            }
+        }
+        assert!(
+            raised > 0 && lowered > 0,
+            "the brush covers both sides: {raised} / {lowered}"
+        );
+
+        // Terraces 0.5 m apart through the target: each sample lands on the step nearest to it.
+        let terraced = shaped_stamp(flatten, BrushTarget::Height, at, |tool| {
+            tool.flatten.terrace_step = 0.5;
+        });
+        for (dx, dy) in near() {
+            let i = (plain.2.y + dy) as usize * 129 + (plain.2.x + dx) as usize;
+            let steps = (terraced.1[i] - level) / 0.5;
+            assert!((steps - steps.round()).abs() < 0.01, "on a step: {steps}");
+            assert!(
+                (terraced.1[i] - terraced.0[i]).abs() <= 0.25 + 1e-3,
+                "the nearest step"
+            );
+        }
+
+        // A slope: the target is the plane the preview shows, tangent to the start point.
+        let (mut world, e) = world_with_terrain();
+        world.init_resource::<TerrainTool>();
+        {
+            let mut tool = world.resource_mut::<TerrainTool>();
+            tool.brush = Brush {
+                shape: BrushShape::Circle { radius: 6.0 },
+                mode: BrushMode::Raise { amount: 1.0 },
+                hardness: 1.0,
+                ..Brush::default()
+            };
+            tool.flatten.slope = true;
+        }
+        let map = world.get::<Terrain>(e).expect("terrain").map.clone();
+        assert!(flatten_preview_plane(world.resource::<TerrainTool>(), &map, at).is_none());
+        world.resource_mut::<TerrainTool>().brush.mode = flatten;
+        let plane =
+            flatten_preview_plane(world.resource::<TerrainTool>(), &map, at).expect("a Flatten preview");
+        assert!(
+            plane.gradient.length() > 0.01,
+            "the start point is on a slope: {plane:?}"
+        );
+        let sloped = shaped_stamp(flatten, BrushTarget::Height, at, |tool| tool.flatten.slope = true);
+        for (dx, dy) in near() {
+            let p = sloped.2 + IVec2::new(dx, dy);
+            let i = p.y as usize * 129 + p.x as usize;
+            let want = plane.height_at(p.as_vec2());
+            assert!(
+                (sloped.1[i] - want).abs() < 1e-3,
+                "{p}: {} vs plane {want}",
+                sloped.1[i]
+            );
+        }
+
+        // One undo step puts the option stroke back bit for bit.
+        let (mut world, e) = world_with_terrain();
+        world.init_resource::<TerrainTool>();
+        let original = heights(&world, e);
+        {
+            let mut tool = world.resource_mut::<TerrainTool>();
+            tool.brush.mode = flatten;
+            tool.flatten.direction = FlattenDirection::RaiseOnly;
+            tool.flatten.terrace_step = 0.25;
+        }
+        assert!(begin_stroke(&mut world, e, at, false));
+        continue_stroke(&mut world, at + Vec2::new(6.0, 1.0));
+        end_stroke(&mut world);
+        pump(&mut world, true);
+        assert_ne!(heights(&world, e), original);
+        assert_eq!(world.resource::<UndoStack>().undo_depth(), 1);
+        world.resource_scope::<UndoStack, _>(|world, mut stack| assert!(stack.undo(world)));
+        assert_eq!(heights(&world, e), original);
+    }
+
+    #[test]
+    fn failed_mask_reload_preserves_the_image_channel_and_source() {
+        let dir = regia_test_utils::unique_temp_dir("terrain_mask_reload");
+        std::fs::create_dir_all(&dir).expect("directory");
+        let path = dir.join("stamp.png");
+        image::RgbaImage::from_pixel(1, 1, image::Rgba([255, 0, 0, 255]))
+            .save(&path)
+            .expect("image");
+        let mut tool = TerrainTool::default();
+        tool.source.kind = BrushSourceKind::Image;
+        tool.set_source_image(path.clone(), MaskChannel::Red)
+            .expect("load");
+        let before = tool.source.clone();
+        assert!(
+            tool.set_source_image(dir.join("missing.png"), MaskChannel::Green)
+                .is_err()
+        );
+        assert_eq!(tool.source, before);
+        assert_eq!(tool.source_image.as_ref(), Some(&path));
+        assert_eq!(tool.source_channel, MaskChannel::Red);
+        tool.clear_source_image();
+        assert!(tool.source_image.is_none());
+        assert!(!tool.source.is_masked());
+        std::fs::remove_dir_all(dir).expect("cleanup");
     }
 }

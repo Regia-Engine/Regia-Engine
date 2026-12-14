@@ -29,6 +29,7 @@ pub use bed::{
     AmbienceBed, AmbienceInputs, BedDrive, BedLayer, BedLayerState, TEST_TONE_PREFIX, foliage_flutter,
     test_tone_loopgens,
 };
+pub use bed::{RUSTLE_SAMPLE_MIN_M, canopy_wind_at};
 pub use file::{
     AMBIENCE_VERSION, AmbienceCall, AmbienceDef, AmbienceError, AmbienceOneShot, AmbiencePlayer,
     MAX_AMBIENCE_DISTANCE_M, MAX_AMBIENCE_INTERVAL_SECS, MIN_AMBIENCE_INTERVAL_SECS,

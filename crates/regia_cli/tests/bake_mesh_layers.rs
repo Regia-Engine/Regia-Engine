@@ -18,7 +18,7 @@ use regia_terrain::{
 
 type Tri = [[f32; 3]; 3];
 
-/// A square at height `y`, `s` metres from `(x0, z0)`, facing up or down.
+/// A square at height `y`, `s` meters from `(x0, z0)`, facing up or down.
 fn quad(y: f32, x0: f32, z0: f32, s: f32, up: bool) -> Vec<Tri> {
     let (a, b, c, d) = ([x0, y, z0], [x0 + s, y, z0], [x0 + s, y, z0 + s], [x0, y, z0 + s]);
     if up {
@@ -154,7 +154,7 @@ fn mesh_layers_reach_the_bake_job() {
 
     let text = std::fs::read_to_string(&f.desc).expect("description");
     let (desc, version) = GiBakeDescription::parse_versioned(&text).expect("parse");
-    assert_eq!(version, 1, "no description shape change: .bake.ron stays v1");
+    assert_eq!(version, 1, "the existing one-sun export stays the v1 subset");
     let ids: Vec<&str> = desc.meshes.iter().filter_map(|m| m.id.as_deref()).collect();
     assert_eq!(
         ids,
@@ -267,4 +267,254 @@ fn a_missing_chunk_file_is_named() {
         "{err}"
     );
     let _ = std::fs::remove_dir_all(&f.project);
+}
+
+fn export_fixture(f: &mut Fixture) -> bake_export::Export {
+    let statics = bake_export::collect_statics(&mut f.world).expect("collect");
+    bake_export::export(
+        &statics,
+        &LevelSettings::default(),
+        &f.project,
+        &f.desc,
+        &ExportOptions::default(),
+        &mut NoMeshInfo,
+    )
+    .expect("export")
+}
+
+#[test]
+fn missing_or_changed_piece_files_make_the_export_stale_and_are_repaired() {
+    let mut f = fixture("bake-layer-piece-stale");
+    let export = export_fixture(&mut f);
+    let options = ExportOptions::default();
+    bake_export::write_export(&export, &f.desc, &options).expect("first export");
+    assert_eq!(bake_export::staleness(&export, &f.desc), None);
+    let piece = &export.files[0];
+    for changed in [false, true] {
+        if changed {
+            regia_test_utils::write_atomic(&piece.path, b"damaged cooked piece").expect("damage");
+        } else {
+            std::fs::remove_file(&piece.path).expect("remove");
+        }
+        assert_eq!(
+            bake_export::staleness(&export, &f.desc),
+            Some("mesh_layer_files_changed"),
+            "an intact description and stamp cannot hide missing or damaged geometry"
+        );
+        assert!(bake_export::write_export(&export, &f.desc, &options).expect("repair"));
+        assert_eq!(std::fs::read(&piece.path).expect("repaired"), piece.bytes);
+        assert_eq!(bake_export::staleness(&export, &f.desc), None);
+    }
+    std::fs::remove_dir_all(f.project).expect("cleanup");
+}
+
+#[test]
+fn a_layer_albedo_change_invalidates_the_input_hash() {
+    let mut f = fixture("bake-layer-albedo");
+    let mut statics = bake_export::collect_statics(&mut f.world).expect("collect");
+    let before = export_fixture(&mut f);
+    statics.mesh_layers[0].chunks[0].albedo = Some([0.1, 0.2, 0.3]);
+    let after = bake_export::export(
+        &statics,
+        &LevelSettings::default(),
+        &f.project,
+        &f.desc,
+        &ExportOptions::default(),
+        &mut NoMeshInfo,
+    )
+    .expect("changed albedo");
+    assert_ne!(
+        before.input_hash, after.input_hash,
+        "albedo changes the traced bounce"
+    );
+    std::fs::remove_dir_all(f.project).expect("cleanup");
+}
+
+#[test]
+fn moving_a_chunk_cache_invalidates_the_description_source_path() {
+    let mut f = fixture("bake-layer-cache-move");
+    let mut statics = bake_export::collect_statics(&mut f.world).expect("collect");
+    let before = export_fixture(&mut f);
+    let chunk = &mut statics.mesh_layers[0].chunks[0];
+    let old = chunk.file.as_ref().expect("old cache file");
+    let moved = f
+        .project
+        .join("relocated-cache")
+        .join(old.file_name().expect("file name"));
+    bake_export::write_atomic(&moved, &std::fs::read(old).expect("chunk bytes")).expect("new cache");
+    chunk.file = Some(moved);
+    let after = bake_export::export(
+        &statics,
+        &LevelSettings::default(),
+        &f.project,
+        &f.desc,
+        &ExportOptions::default(),
+        &mut NoMeshInfo,
+    )
+    .expect("relocated chunk");
+    assert_ne!(
+        before.text, after.text,
+        "the description must point at the new cache"
+    );
+    assert_ne!(
+        before.input_hash, after.input_hash,
+        "--check must see the changed source path"
+    );
+    std::fs::remove_dir_all(f.project).expect("cleanup");
+}
+
+#[test]
+fn unresolved_chunks_and_invalid_pieces_are_named_errors() {
+    let mut f = fixture("bake-layer-invalid");
+    let original = bake_export::collect_statics(&mut f.world).expect("collect");
+    for (unresolved, expected) in [
+        (true, "export_mesh_layer_unresolved"),
+        (false, "export_mesh_layer_piece"),
+    ] {
+        let mut statics = original.clone();
+        if unresolved {
+            statics.mesh_layers[0].chunks[0].file = None;
+        } else {
+            statics.mesh_layers[0].pieces[0].triangles.clear();
+        }
+        let error = bake_export::export(
+            &statics,
+            &LevelSettings::default(),
+            &f.project,
+            &f.desc,
+            &ExportOptions::default(),
+            &mut NoMeshInfo,
+        )
+        .expect_err("invalid layer cannot silently disappear");
+        assert_eq!(error.code, expected, "{error}");
+        assert!(
+            error.entity.is_some(),
+            "the error must name the offending layer or mouth"
+        );
+        assert!(!f.desc.exists(), "failed export publishes nothing");
+    }
+    std::fs::remove_dir_all(f.project).expect("cleanup");
+}
+
+#[test]
+fn mesh_layers_and_extra_suns_share_the_existing_v3_description() {
+    use bake_export::AuthoredSun;
+
+    let mut f = fixture("bake-layer-extra-suns");
+    let mut statics = bake_export::collect_statics(&mut f.world).expect("collect");
+    let sun = AuthoredSun {
+        direction: [0.0, -1.0, 0.0],
+        color: [1.0, 1.0, 1.0],
+        illuminance: 10_000.0,
+    };
+    statics.sun = Some(sun);
+    statics.extra_suns.push(sun);
+    let export = bake_export::export(
+        &statics,
+        &LevelSettings::default(),
+        &f.project,
+        &f.desc,
+        &ExportOptions::default(),
+        &mut NoMeshInfo,
+    )
+    .expect("layers with extra suns");
+    let (desc, version) = GiBakeDescription::parse_versioned(&export.text).expect("v3");
+    assert_eq!(version, regia_pt::bake_desc::BAKE_DESC_FORMAT_VERSION);
+    assert_eq!(version, 3, "existing format; no bake 3 to 4 step");
+    assert_eq!(desc.meshes.len(), 4);
+    assert_eq!(export.summary["extra_suns"], 1);
+    assert_eq!(export.summary["mesh_layers"]["chunks"], 2);
+    std::fs::remove_dir_all(f.project).expect("cleanup");
+}
+
+#[test]
+fn dotted_description_names_have_separate_piece_directories() {
+    let mut f = fixture("bake-layer-dotted-path");
+    f.desc = f.project.join("bake/yard.day.bake.ron");
+    let day = export_fixture(&mut f);
+    f.desc = f.project.join("bake/yard.night.bake.ron");
+    let night = export_fixture(&mut f);
+    assert!(
+        day.files
+            .iter()
+            .all(|d| night.files.iter().all(|n| d.path != n.path))
+    );
+    assert_eq!(
+        bake_export::mesh_layer_files_dir(&f.desc),
+        f.project.join("bake/yard.night.bake.layers")
+    );
+    std::fs::remove_dir_all(f.project).expect("cleanup");
+}
+
+fn agent(f: &mut Fixture, method: &str, params: serde_json::Value) -> serde_json::Value {
+    match regia_agent::call_local(&mut f.world, method, params, Some("mesh-layer-bake-test")) {
+        regia_agent::LocalReply::Done(result) => result.unwrap_or_else(|e| panic!("{method}: {e:?}")),
+        regia_agent::LocalReply::Pending(_) => panic!("{method} must finish in the call"),
+    }
+}
+
+fn agent_fixture(tag: &str) -> Fixture {
+    let mut f = fixture(tag);
+    f.world.insert_resource(regia_agent::AgentSettings {
+        project_dir: Some(f.project.clone()),
+    });
+    let mut settings = LevelSettings::default();
+    settings.look.baked_gi = Some(regia_scene::level::LevelBakedGi {
+        volume: "maps/yard.fgiv".into(),
+        ..Default::default()
+    });
+    f.world.insert_resource(settings);
+    f
+}
+
+#[test]
+fn agent_export_and_gi_status_include_chunks_and_live_mouths() {
+    let mut f = agent_fixture("bake-layer-agent");
+    let first = agent(&mut f, "level.export_bake", serde_json::json!({}));
+    assert_eq!(
+        first["mesh_layers"],
+        serde_json::json!({
+            "terrains": 1, "chunks": 2, "bands": 1, "collars": 1,
+        })
+    );
+    assert_eq!(first["stale"], true);
+    let second = agent(&mut f, "level.export_bake", serde_json::json!({}));
+    assert_eq!(second["stale"], false);
+    let status = agent(&mut f, "level.get_baked_gi", serde_json::json!({}));
+    assert_eq!(status["bake_input_stale"], false, "{status}");
+    let export = export_fixture(&mut f);
+    std::fs::remove_file(&export.files[0].path).expect("remove band");
+    let status = agent(&mut f, "level.get_baked_gi", serde_json::json!({}));
+    assert_eq!(status["bake_input_stale"], true, "{status}");
+    assert_eq!(
+        status["bake_input"]["reason"], "mesh_layer_files_changed",
+        "{status}"
+    );
+    agent(&mut f, "level.export_bake", serde_json::json!({}));
+    assert!(export.files[0].path.is_file(), "agent repairs the piece");
+    std::fs::remove_dir_all(f.project).expect("cleanup");
+}
+
+#[cfg(unix)]
+#[test]
+fn agent_refuses_a_piece_directory_symlink_outside_the_project() {
+    let mut f = agent_fixture("bake-layer-agent-link");
+    let outside = regia_test_utils::unique_temp_dir("bake-layer-outside");
+    std::fs::create_dir_all(&outside).expect("outside");
+    std::fs::create_dir_all(f.desc.parent().expect("bake dir")).expect("bake dir");
+    std::os::unix::fs::symlink(&outside, bake_export::mesh_layer_files_dir(&f.desc)).expect("link");
+    let reply = regia_agent::call_local(&mut f.world, "level.export_bake", serde_json::json!({}), None);
+    match reply {
+        regia_agent::LocalReply::Done(Err(e)) => {
+            assert_eq!(e.data.expect("error data")["reason"], "export_path_invalid");
+        }
+        other => panic!("must refuse the escaped piece directory: {other:?}"),
+    }
+    assert_eq!(std::fs::read_dir(&outside).expect("outside").count(), 0);
+    assert!(
+        !f.desc.exists(),
+        "refusal happens before publishing the description"
+    );
+    std::fs::remove_dir_all(f.project).expect("cleanup");
+    std::fs::remove_dir_all(outside).expect("cleanup");
 }

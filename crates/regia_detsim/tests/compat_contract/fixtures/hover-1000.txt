@@ -1,0 +1,8 @@
+# Compat contract C2: the 1000-tick hover vector on the partner hull (ADR-14832).
+# input: hover_vector::compat_fixture() (fixture values); throttle=1.0; strafe=0.0; steer=0.0; floor_y=0.0; dt=1/60;
+# ticks=1000; gravity 9.8, air 0; climb hover_vector::compat_climb() (fixture values)
+# math: regia_detsim::math (libm 0.2.16, the LibmBare bits on finite values) via hover::step_tuned
+# hash fields: px_py_pz_vx_vy_vz as lowercase hex of f32::to_bits(); pose XZ integrates velocity*dt, pose Y = floor_y+altitude
+# The hull reaches its 40 m/s cap and covers about 617 m. This line is the partner's committed value: moving it needs an
+# project decision and a version bump.
+hash=00000000_3f7ffffd_441a4aee_00000000_35092496_42200000

@@ -735,7 +735,7 @@ pub(crate) fn asset_handles(world: &mut World, params: &Value) -> Result<Value, 
         .iter()
         .map(|c| {
             format!(
-                "reference cycle: {} hold each other and never unload by count",
+                "reference cycle: {} hold each other; unreachable cycles unload after the grace period",
                 c.join(", ")
             )
         })

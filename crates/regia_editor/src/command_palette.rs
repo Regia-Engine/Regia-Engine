@@ -5,8 +5,9 @@
 //! [`COMMANDS`] is the registry; [`CommandPalette`] (a world resource) holds the open flag, the
 //! query, the highlighted row and the recently used commands. Ranking is the fuzzy matcher of
 //! `regia_ui::fuzzy` over `category: title`, with a small bonus for recent commands so the ones
-//! you use float up. [`run`] executes a command against the world, which is what the egui
-//! window and the `editor.command` agent method both call, so the two cannot drift apart.
+//! you use float up. [`run`] executes commands against the world. The egui window and agent
+//! method share their handlers; the code-reload agent alias forwards through its method's
+//! dispatcher to retain the build permission and caller scope checks.
 //!
 //! Rebinding (ADR-2045): [`CommandKeymap`] adds user shortcuts to any command. In the palette,
 //! F2 on the highlighted row records the next key chord as its shortcut (Escape while recording
@@ -210,6 +211,18 @@ const FIXED_COMMANDS: &[CommandDef] = &[
         shortcut: "V",
     },
     CommandDef {
+        id: "gizmo.vertex_snap_mode",
+        category: "Gizmo",
+        title: "Cycle vertex snap mode (pivot to vertex, vertex to vertex)",
+        shortcut: "",
+    },
+    CommandDef {
+        id: "gizmo.toggle_vertex_snap_colliders",
+        category: "Gizmo",
+        title: "Toggle vertex snap on collision-shape vertices",
+        shortcut: "",
+    },
+    CommandDef {
         id: "prefab.create_variant",
         category: "Prefab",
         title: "Create variant of the selected prefab instance…",
@@ -222,6 +235,12 @@ const FIXED_COMMANDS: &[CommandDef] = &[
         shortcut: "End",
     },
     CommandDef {
+        id: "selection.slide_to_contact",
+        category: "Selection",
+        title: "Slide to contact (along the last move, else the view)",
+        shortcut: "",
+    },
+    CommandDef {
         id: "placement.toggle_align_normal",
         category: "Selection",
         title: "Toggle align to surface normal",
@@ -232,6 +251,32 @@ const FIXED_COMMANDS: &[CommandDef] = &[
         category: "Selection",
         title: "Toggle collider handles",
         shortcut: "C",
+    },
+    // The 2D mode's layer focus (viewport scope: they act with the viewport focused and the
+    // 2D mode on).
+    CommandDef {
+        id: "mode2d.layer_next",
+        category: "2D",
+        title: "Next tile layer",
+        shortcut: "Period",
+    },
+    CommandDef {
+        id: "mode2d.layer_prev",
+        category: "2D",
+        title: "Previous tile layer",
+        shortcut: "Comma",
+    },
+    CommandDef {
+        id: "mode2d.toggle_dim_layers",
+        category: "2D",
+        title: "Toggle dimming of the other tile layers",
+        shortcut: "",
+    },
+    CommandDef {
+        id: "mode2d.toggle_grid",
+        category: "2D",
+        title: "Toggle the tile grid",
+        shortcut: "",
     },
     CommandDef {
         id: "camera.fly_forward",
@@ -274,6 +319,12 @@ const FIXED_COMMANDS: &[CommandDef] = &[
         category: "Outliner",
         title: "Delete the selection",
         shortcut: "Delete",
+    },
+    CommandDef {
+        id: "outliner.rename_many",
+        category: "Outliner",
+        title: "Rename the selection (search and replace, counter, case)",
+        shortcut: "",
     },
     CommandDef {
         id: "outliner.duplicate",
@@ -463,6 +514,37 @@ const FIXED_COMMANDS: &[CommandDef] = &[
         title: "Next reference space (world, local, parent, view)",
         shortcut: "Ctrl+`",
     },
+    // The tool cycle, the keyboard transforms and the per-pane gizmo toggle (ADR-13596).
+    CommandDef {
+        id: "gizmo.cycle_tool",
+        category: "Gizmo",
+        title: "Next transform tool (translate, rotate, scale)",
+        shortcut: "Space",
+    },
+    CommandDef {
+        id: "gizmo.modal_translate",
+        category: "Gizmo",
+        title: "Move the selection with the pointer",
+        shortcut: "Shift+W",
+    },
+    CommandDef {
+        id: "gizmo.modal_rotate",
+        category: "Gizmo",
+        title: "Rotate the selection with the pointer",
+        shortcut: "Shift+E",
+    },
+    CommandDef {
+        id: "gizmo.modal_scale",
+        category: "Gizmo",
+        title: "Scale the selection with the pointer",
+        shortcut: "Shift+R",
+    },
+    CommandDef {
+        id: "gizmo.toggle_pane",
+        category: "Gizmo",
+        title: "Show or hide the transform gizmo in the active pane",
+        shortcut: "",
+    },
     CommandDef {
         id: "gizmo.pivot_offset",
         category: "Gizmo",
@@ -498,6 +580,42 @@ const FIXED_COMMANDS: &[CommandDef] = &[
         category: "Gizmo",
         title: "Toggle snapping to the grid, angle and scale steps",
         shortcut: "",
+    },
+    CommandDef {
+        id: "gizmo.toggle_grid_snap",
+        category: "Gizmo",
+        title: "Toggle snapping moves to the grid step",
+        shortcut: "",
+    },
+    CommandDef {
+        id: "gizmo.toggle_angle_snap",
+        category: "Gizmo",
+        title: "Toggle snapping turns to the angle step",
+        shortcut: "",
+    },
+    CommandDef {
+        id: "gizmo.toggle_scale_snap",
+        category: "Gizmo",
+        title: "Toggle snapping scaling to the scale step",
+        shortcut: "",
+    },
+    CommandDef {
+        id: "gizmo.toggle_grid_power_of_two",
+        category: "Gizmo",
+        title: "Toggle power-of-two grid steps",
+        shortcut: "",
+    },
+    CommandDef {
+        id: "gizmo.grid_step_double",
+        category: "Gizmo",
+        title: "Double the grid step",
+        shortcut: "Ctrl+]",
+    },
+    CommandDef {
+        id: "gizmo.grid_step_halve",
+        category: "Gizmo",
+        title: "Halve the grid step",
+        shortcut: "Ctrl+[",
     },
     // Maximize, full screen and workspaces (`crate::workspaces`, ADR-7753).
     CommandDef {
@@ -693,6 +811,20 @@ const FIXED_COMMANDS: &[CommandDef] = &[
         title: "Samples…",
         shortcut: "",
     },
+    // Help ▸ API reference: the keyboard path to the offline API Reference panel (HLP-05).
+    CommandDef {
+        id: "help.api_reference",
+        category: "Help",
+        title: "API reference",
+        shortcut: "",
+    },
+    // Help ▸ Guided walk-through…: the keyboard path to the first-hour walk-through.
+    CommandDef {
+        id: "help.first_hour",
+        category: "Help",
+        title: "Guided walk-through…",
+        shortcut: "",
+    },
     // Viewport selection and placement tools (P-064..P-074, ADR-7769).
     CommandDef {
         id: "selection.similar_kind",
@@ -734,6 +866,24 @@ const FIXED_COMMANDS: &[CommandDef] = &[
         id: "selection.toggle_root",
         category: "Selection",
         title: "Toggle selection root (clicks on children select it)",
+        shortcut: "",
+    },
+    CommandDef {
+        id: "selection.invert",
+        category: "Selection",
+        title: "Invert selection",
+        shortcut: "",
+    },
+    CommandDef {
+        id: "selection.descendants",
+        category: "Selection",
+        title: "Select descendants",
+        shortcut: "",
+    },
+    CommandDef {
+        id: "selection.keyboard_box",
+        category: "Selection",
+        title: "Box select with the keyboard (arrows move, Space anchors, Enter selects)",
         shortcut: "",
     },
     CommandDef {
@@ -833,6 +983,36 @@ const FIXED_COMMANDS: &[CommandDef] = &[
         shortcut: "",
     },
     CommandDef {
+        id: "prefab.create",
+        category: "Prefab",
+        title: "Create prefab from selection…",
+        shortcut: "",
+    },
+    CommandDef {
+        id: "prefab.open",
+        category: "Prefab",
+        title: "Open the selected instance's prefab",
+        shortcut: "",
+    },
+    CommandDef {
+        id: "prefab.apply_all",
+        category: "Prefab",
+        title: "Apply all overrides of the selected instance",
+        shortcut: "",
+    },
+    CommandDef {
+        id: "prefab.revert_all",
+        category: "Prefab",
+        title: "Revert all overrides of the selected instance",
+        shortcut: "",
+    },
+    CommandDef {
+        id: "prefab.break_link",
+        category: "Prefab",
+        title: "Break the selected instance's prefab link",
+        shortcut: "",
+    },
+    CommandDef {
         id: "view.toggle_revision_control",
         category: "View",
         title: "Toggle the Revision Control window",
@@ -855,6 +1035,14 @@ const FIXED_COMMANDS: &[CommandDef] = &[
         id: "view.dock_floated_panels",
         category: "View",
         title: "Dock every floated panel back",
+        shortcut: "",
+    },
+    // Pinned Inspectors (`crate::inspector::pinned`): brings every pinned Inspector's OS window
+    // inside the editor window, the keyboard path back to a window lost off screen.
+    CommandDef {
+        id: "view.pinned_inspectors_into_editor",
+        category: "View",
+        title: "Move every pinned Inspector into the editor window",
         shortcut: "",
     },
     CommandDef {
@@ -913,6 +1101,13 @@ const FIXED_COMMANDS: &[CommandDef] = &[
         title: "Fast iterate: push changed assets to the launched game",
         shortcut: crate::fast_iterate::SHORTCUT,
     },
+    // Reload code into the launched game: rebuild, save, restart, restore (spec 20 § 7).
+    CommandDef {
+        id: RELOAD_CODE_COMMAND_ID,
+        category: "Launch",
+        title: "Reload code into the launched game",
+        shortcut: "Ctrl+Alt+R",
+    },
     // The Logic Graph's F9 as a keymap action (ADR-10217 (2)): graph scope, so it acts only while
     // the Logic Graph has focus or the pointer, never during play with the viewport focused.
     CommandDef {
@@ -928,6 +1123,70 @@ const FIXED_COMMANDS: &[CommandDef] = &[
         title: "Navigation bake",
         shortcut: "",
     },
+    // 2D pane zoom (ADR-12771, `crate::zoom2d::COMMAND_IDS`): the front pane while the 2D mode is
+    // on; bare 1-9 in that pane are the zoom presets.
+    CommandDef {
+        id: "view2d.zoom_in",
+        category: "2D",
+        title: "2D zoom in",
+        shortcut: "",
+    },
+    CommandDef {
+        id: "view2d.zoom_out",
+        category: "2D",
+        title: "2D zoom out",
+        shortcut: "",
+    },
+    CommandDef {
+        id: "view2d.zoom_reset",
+        category: "2D",
+        title: "2D zoom to 100 %",
+        shortcut: "",
+    },
+    CommandDef {
+        id: "view2d.toggle_integer_zoom",
+        category: "2D",
+        title: "Toggle integer-only 2D zoom (pixel art)",
+        shortcut: "",
+    },
+    CommandDef {
+        id: "view2d.center_selection",
+        category: "2D",
+        title: "2D: center on selection (keep zoom)",
+        shortcut: "",
+    },
+    CommandDef {
+        id: "view2d.fit_selection",
+        category: "2D",
+        title: "2D: fit selection",
+        shortcut: "",
+    },
+    // Go to a typed world position in the active pane (ADR-12771).
+    CommandDef {
+        id: crate::go_to_position::COMMAND_ID,
+        category: "View",
+        title: "Go to position…",
+        shortcut: "",
+    },
+    // Transform resets of the selection, in parent space (ADR-12771); bind keys in the keymap.
+    CommandDef {
+        id: "transform.reset_position",
+        category: "Transform",
+        title: "Reset position",
+        shortcut: "",
+    },
+    CommandDef {
+        id: "transform.reset_rotation",
+        category: "Transform",
+        title: "Reset rotation",
+        shortcut: "",
+    },
+    CommandDef {
+        id: "transform.reset_scale",
+        category: "Transform",
+        title: "Reset scale",
+        shortcut: "",
+    },
 ];
 
 /// Commands whose built-in shortcut [`show`] runs itself (the other built-in shortcuts are read
@@ -937,7 +1196,11 @@ pub const GLOBAL_SHORTCUT_COMMANDS: &[&str] = &[
     "view.zoom_out",
     "view.reset_zoom",
     crate::fast_iterate::COMMAND_ID,
+    RELOAD_CODE_COMMAND_ID,
 ];
+
+/// The palette command (and Ctrl+Alt+R) that reloads code into the launched game (spec 20 § 7).
+pub const RELOAD_CODE_COMMAND_ID: &str = "launch.reload_code";
 
 /// One `window.open_<panel id>` command per built-in panel ([`crate::editor_layout::BUILT_IN_PANELS`],
 /// which `Panel::id` keeps complete), titled `Open the <panel title> tab`. The strings are leaked once
@@ -1360,8 +1623,12 @@ fn outliner_command(world: &mut World, id: &str) -> String {
         return "Nothing selected".to_owned();
     }
     let result = match id {
-        "outliner.delete" => crate::hierarchy_ops::delete_entities(world, &selected)
-            .map(|done| format!("Deleted {}", done.len())),
+        "outliner.delete" => crate::delete_refs::request_delete(world, &selected).map(|done| match done {
+            crate::delete_refs::DeleteRequest::Deleted(done) => format!("Deleted {}", done.len()),
+            crate::delete_refs::DeleteRequest::Warned(refs) => {
+                format!("{refs} references point at the selection")
+            }
+        }),
         "outliner.duplicate" => crate::hierarchy_ops::duplicate_entities(
             world,
             &selected,
@@ -1410,6 +1677,8 @@ fn run_with_status(world: &mut World, id: &str, localized: bool) -> Option<Strin
         id if id.starts_with(MENU_ENTRY_PREFIX) => run_menu_entry(world, id)?,
         // Fast iterate into the running launch (ADR-10223).
         crate::fast_iterate::COMMAND_ID => crate::fast_iterate::run_command(world),
+        // Reload code into the launched game (spec 20 § 7, ADR-12506).
+        RELOAD_CODE_COMMAND_ID => crate::launch::run_reload_command(world),
         // Universal search, favorites and the selection history (P-019, P-030, P-033).
         "search.everything" => {
             world
@@ -1449,19 +1718,16 @@ fn run_with_status(world: &mut World, id: &str, localized: bool) -> Option<Strin
             crate::review_notes::begin_note(world);
             "Add review note".to_owned()
         }
-        "edit.undo" => {
-            if crate::command::undo_world(world) {
-                "Undone".to_owned()
+        // The status names the entry the step changed; the caller shows it, so the step itself
+        // posts no toast of its own.
+        "edit.undo" | "edit.redo" => {
+            let direction = if id == "edit.undo" {
+                crate::command::HistoryDirection::Undo
             } else {
-                "Nothing to undo".to_owned()
-            }
-        }
-        "edit.redo" => {
-            if crate::command::redo_world(world) {
-                "Redone".to_owned()
-            } else {
-                "Nothing to redo".to_owned()
-            }
+                crate::command::HistoryDirection::Redo
+            };
+            let outcome = crate::command::step_world(world, direction);
+            crate::command::history_status(direction, &outcome, localized)
         }
         "view.frame_selection" => {
             frame_selection(world);
@@ -1548,6 +1814,29 @@ fn run_with_status(world: &mut World, id: &str, localized: bool) -> Option<Strin
             format!("Vertex snap {}", if options.vertex_snap { "on" } else { "off" })
         }
         "selection.drop_to_floor" => crate::surface_tools::drop_selection(world),
+        "gizmo.vertex_snap_mode" => {
+            let mut options =
+                world.get_resource_or_insert_with(crate::surface_tools::PlacementOptions::default);
+            options.vertex_mode = options.vertex_mode.next();
+            match options.vertex_mode {
+                crate::surface_tools::VertexSnapMode::PivotToVertex => {
+                    "Vertex snap: pivot to vertex".to_owned()
+                }
+                crate::surface_tools::VertexSnapMode::VertexToVertex => {
+                    "Vertex snap: vertex to vertex".to_owned()
+                }
+            }
+        }
+        "gizmo.toggle_vertex_snap_colliders" => {
+            let mut options =
+                world.get_resource_or_insert_with(crate::surface_tools::PlacementOptions::default);
+            options.vertex_colliders = !options.vertex_colliders;
+            format!(
+                "Vertex snap on collision shapes {}",
+                if options.vertex_colliders { "on" } else { "off" }
+            )
+        }
+        "selection.slide_to_contact" => crate::surface_tools::slide_selection(world),
         // ADR-7756: the select tool, the reference space, fixed-step rotate, surface snap.
         "gizmo.select" => {
             world
@@ -1560,10 +1849,64 @@ fn run_with_status(world: &mut World, id: &str, localized: bool) -> Option<Strin
             gizmo.space = gizmo.space.next();
             format!("{} space", gizmo.space.label())
         }
+        "gizmo.cycle_tool" => {
+            let mut gizmo = world.get_resource_or_insert_with(crate::viewport::GizmoState::default);
+            gizmo.mode = gizmo.mode.next();
+            format!("Tool: {}", gizmo.mode.name())
+        }
+        "gizmo.modal_translate" | "gizmo.modal_rotate" | "gizmo.modal_scale" => {
+            use crate::viewport::GizmoMode;
+            let mode = match def.id {
+                "gizmo.modal_rotate" => GizmoMode::Rotate,
+                "gizmo.modal_scale" => GizmoMode::Scale,
+                _ => GizmoMode::Translate,
+            };
+            if world.get_resource::<Selection>().is_none_or(Selection::is_empty) {
+                "Nothing selected to transform".to_owned()
+            } else {
+                crate::viewport::gizmo_drag::LevelGizmoDrag::request_modal(world, mode);
+                format!("Keyboard {}: Enter or click confirms, Esc cancels", mode.name())
+            }
+        }
+        "gizmo.toggle_pane" => {
+            let mut layout = world.get_resource_or_insert_with(crate::views::ViewportLayout::default);
+            let pane = layout.active;
+            let display = layout.display_mut(pane);
+            display.gizmo_hidden = !display.gizmo_hidden;
+            format!(
+                "Transform gizmo {} in this pane",
+                if display.gizmo_hidden { "hidden" } else { "shown" }
+            )
+        }
         "gizmo.toggle_snap" => {
             let mut gizmo = world.get_resource_or_insert_with(crate::viewport::GizmoState::default);
             gizmo.snap = !gizmo.snap;
             format!("Snap {}", if gizmo.snap { "on" } else { "off" })
+        }
+        "gizmo.toggle_grid_snap" | "gizmo.toggle_angle_snap" | "gizmo.toggle_scale_snap" => {
+            let mut gizmo = world.get_resource_or_insert_with(crate::viewport::GizmoState::default);
+            let (flag, kind) = match def.id {
+                "gizmo.toggle_grid_snap" => (&mut gizmo.grid_snap, "Grid"),
+                "gizmo.toggle_angle_snap" => (&mut gizmo.angle_snap, "Angle"),
+                _ => (&mut gizmo.scale_snap, "Scale"),
+            };
+            *flag = !*flag;
+            format!("{kind} snap {}", if *flag { "on" } else { "off" })
+        }
+        "gizmo.toggle_grid_power_of_two" => {
+            let on = !world
+                .get_resource::<crate::viewport::GizmoState>()
+                .is_some_and(|g| g.grid_power_of_two);
+            if let Err(err) = crate::viewport_ops::set_grid_power_of_two(world, on) {
+                tracing::warn!(target: "regia_editor", "grid step: {err}");
+            }
+            format!("Power-of-two grid steps {}", if on { "on" } else { "off" })
+        }
+        "gizmo.grid_step_double" | "gizmo.grid_step_halve" => {
+            match crate::viewport_ops::step_grid(world, def.id == "gizmo.grid_step_double") {
+                Ok((step, _)) => format!("Grid step {step} m"),
+                Err(err) => format!("Grid step not saved: {err}"),
+            }
         }
         "gizmo.pivot_offset" => {
             let selected = world
@@ -1607,11 +1950,15 @@ fn run_with_status(world: &mut World, id: &str, localized: bool) -> Option<Strin
             tool.enabled = !tool.enabled;
             format!("Collider handles {}", if tool.enabled { "on" } else { "off" })
         }
+        "mode2d.layer_next" | "mode2d.layer_prev" | "mode2d.toggle_dim_layers" | "mode2d.toggle_grid" => {
+            crate::mode2d::run_layer_command(world, def.id)
+        }
         "camera.fly_forward" | "camera.fly_back" | "camera.fly_left" | "camera.fly_right"
         | "camera.fly_up" | "camera.fly_down" => {
             "Hold this key with the right mouse button over the viewport".to_owned()
         }
         "outliner.delete" | "outliner.duplicate" | "outliner.group" => outliner_command(world, def.id),
+        "outliner.rename_many" => crate::rename_many::open_on_selection(world),
         "logic.toggle_breakpoint" => crate::logic_graph_editor::panel::toggle_selected_rule_breakpoint(world),
         // The shell's menus as commands (ADR-7307): File → New level, Create → Shape, View → windows.
         "file.new_level" | "file.new_level_discard" => {
@@ -1714,6 +2061,10 @@ fn run_with_status(world: &mut World, id: &str, localized: bool) -> Option<Strin
             panel.open = !panel.open;
             format!("Diagnostics {}", if panel.open { "shown" } else { "hidden" })
         }
+        // The Prefab menu's commands on the selection (ADR-13419).
+        "prefab.create" | "prefab.open" | "prefab.apply_all" | "prefab.revert_all" | "prefab.break_link" => {
+            crate::prefab_menu::run(world, def.id)
+        }
         // The Overrides window and Edit in place for the selected prefab instance (ADR-7790).
         "prefab.overrides" | "prefab.edit_in_place" => {
             let selected = world.get_resource::<Selection>().and_then(|selection| {
@@ -1770,6 +2121,14 @@ fn run_with_status(world: &mut World, id: &str, localized: bool) -> Option<Strin
             crate::samples_browser::open_window(world, None);
             "Samples…".to_owned()
         }
+        "help.api_reference" => {
+            crate::api_reference_panel::open(world, None);
+            "API reference".to_owned()
+        }
+        "help.first_hour" => {
+            crate::first_hour_guide::start(world, crate::first_hour_guide::GuideSource::HelpMenu);
+            "Guided walk-through…".to_owned()
+        }
         id if id.starts_with("selection.similar_") => {
             let by = crate::selection::SimilarBy::ALL
                 .into_iter()
@@ -1786,6 +2145,18 @@ fn run_with_status(world: &mut World, id: &str, localized: bool) -> Option<Strin
                 "Selection drags draw a {}",
                 if shape.lasso { "lasso" } else { "box" }
             )
+        }
+        "selection.invert" => {
+            let found = crate::region_select::invert_selection(world);
+            format!("Selected {} (inverted)", found.len())
+        }
+        "selection.descendants" => match crate::region_select::select_descendants(world) {
+            Some(added) => format!("Added {} descendants", added.len()),
+            None => "Nothing selected".to_owned(),
+        },
+        "selection.keyboard_box" => {
+            crate::region_select::start_keyboard_box(world);
+            "Box select: arrows move, Space anchors, Enter selects, Escape cancels".to_owned()
         }
         "selection.pick_stack" => {
             world.insert_resource(crate::pick_stack::PickStackRequest);
@@ -1850,10 +2221,20 @@ fn run_with_status(world: &mut World, id: &str, localized: bool) -> Option<Strin
             Ok(_) => "Isolate ended".to_owned(),
             Err(err) => err.code().to_owned(),
         },
+        // 2D pane zoom, go to position and transform resets (ADR-12771).
+        id if crate::zoom2d::COMMAND_IDS.contains(&id) => crate::zoom2d::run_command(world, id)?,
+        crate::go_to_position::COMMAND_ID => {
+            crate::go_to_position::open_form(world);
+            crate::go_to_position::opened_status()
+        }
+        id if crate::transform_reset::COMMAND_IDS.contains(&id) => {
+            crate::transform_reset::run_command(world, id)?
+        }
         // Maximize, full screen and workspaces (ADR-7753).
         other => crate::workspaces::run_command_with_status(world, other, localized)
             // Floated panels (ADR-7821).
             .or_else(|| crate::os_windows::run_command(world, other))
+            .or_else(|| crate::inspector::pinned::run_command(world, other))
             .or_else(|| crate::panel_instances::run_command(world, other))?,
     };
     world
@@ -1885,6 +2266,7 @@ fn ime_composing(ctx: &egui::Context) -> bool {
 /// Draws the palette window when open, and handles Ctrl/Cmd+Shift+P. Returns a status line when a
 /// command ran this frame. Not shown during play (`playing`), where the shortcut is ignored.
 pub fn show(ctx: &egui::Context, world: &mut World, playing: bool) -> Option<String> {
+    crate::editor_keymap::observe_physical_keys(ctx);
     let mut keymap = world
         .get_resource_or_insert_with::<CommandKeymap>(CommandKeymap::default)
         .clone();
@@ -1897,28 +2279,17 @@ pub fn show(ctx: &egui::Context, world: &mut World, playing: bool) -> Option<Str
     // its modifiers becomes the binding; Escape clears the binding instead.
     let mut recorded = false;
     let mut status = None;
+    // Shortcuts by key position (ADR-13317): read once per frame.
+    let physical = crate::editor_keymap::physical_keys(world);
     if let Some(id) = keymap.recording {
-        let pressed = ctx.input_mut(|i| {
-            let mut found = None;
-            i.events.retain(|e| match e {
-                egui::Event::Key {
-                    key,
-                    pressed: true,
-                    modifiers,
-                    ..
-                } if found.is_none() => {
-                    found = Some((*key, *modifiers));
-                    false
-                }
-                // The chord's character must not land in the query field.
-                egui::Event::Text(_) => found.is_none(),
-                _ => true,
-            });
-            found
-        });
-        if let Some((key, modifiers)) = pressed {
+        // The chord's character must not land in the query field.
+        let pressed = ctx.input_mut(crate::editor_keymap::take_key_press);
+        if let Some((key, physical_key, modifiers)) = pressed {
             keymap.recording = None;
             recorded = true;
+            let chord_of = |key: egui::Key, modifiers: egui::Modifiers| {
+                crate::editor_keymap::recorded_chord(key, physical_key, modifiers, physical)
+            };
             if find(id).is_none() && crate::extension::actions::is_action(world, id) {
                 // An extension command (KI-ED-115, ADR-10216): the extension table takes the chord,
                 // refusing the ones a built-in, a fixed key or another extension action holds.
@@ -1942,7 +2313,7 @@ pub fn show(ctx: &egui::Context, world: &mut World, playing: bool) -> Option<Str
         let scope = crate::editor_keymap::active_scope(world, ctx.text_edit_focused());
         let hit = crate::editor_keymap::dispatch_order(&keymap, scope)
             .into_iter()
-            .find(|(_, chord)| ctx.input_mut(|i| i.consume_shortcut(&chord.shortcut())))
+            .find(|(_, chord)| ctx.input_mut(|i| crate::editor_keymap::consume_chord(i, *chord, physical)))
             .map(|(id, _)| id);
         // The global built-in shortcuts (the zoom keys) of commands the user did not rebind.
         // Ctrl+= zooms in too (egui's alternative to Ctrl+Plus on keyboards without a Plus key).
@@ -1954,8 +2325,22 @@ pub fn show(ctx: &egui::Context, world: &mut World, playing: bool) -> Option<Str
                 .find(|id| {
                     let chord = find(id).and_then(|d| KeyChord::parse(d.shortcut));
                     let equals = *id == "view.zoom_in"
-                        && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Equals));
-                    equals || chord.is_some_and(|c| ctx.input_mut(|i| i.consume_shortcut(&c.shortcut())))
+                        && ctx.input_mut(|i| {
+                            crate::editor_keymap::consume_chord(
+                                i,
+                                KeyChord {
+                                    command: true,
+                                    shift: false,
+                                    alt: false,
+                                    key: egui::Key::Equals,
+                                },
+                                physical,
+                            )
+                        });
+                    equals
+                        || chord.is_some_and(|c| {
+                            ctx.input_mut(|i| crate::editor_keymap::consume_chord(i, c, physical))
+                        })
                 })
         };
         if let Some(id) = hit.or_else(builtin) {
@@ -2107,27 +2492,17 @@ fn capture_chord(ctx: &egui::Context, world: &mut World) -> bool {
         world.insert_resource(capture);
         return false;
     }
-    let pressed = ctx.input_mut(|i| {
-        let mut found = None;
-        i.events.retain(|e| match e {
-            egui::Event::Key {
-                key,
-                pressed: true,
-                modifiers,
-                ..
-            } if found.is_none() => {
-                found = Some((*key, *modifiers));
-                false
-            }
-            egui::Event::Text(_) => found.is_none(),
-            _ => true,
-        });
-        found
-    });
-    if let Some((key, modifiers)) = pressed {
+    let physical = crate::editor_keymap::physical_keys(world);
+    let pressed = ctx.input_mut(crate::editor_keymap::take_key_press);
+    if let Some((key, physical_key, modifiers)) = pressed {
         capture.active = false;
         if key != egui::Key::Escape {
-            capture.captured = Some(chord_of(key, modifiers));
+            capture.captured = Some(crate::editor_keymap::recorded_chord(
+                key,
+                physical_key,
+                modifiers,
+                physical,
+            ));
         }
         world.insert_resource(capture);
     }
@@ -2276,13 +2651,30 @@ fn editor_command(world: &mut World, params: &Value) -> Result<Value, RpcError> 
                 "list them with {query: \"\"}",
             )
         })?;
-        let message = run_with_status(world, id, false).ok_or_else(|| {
-            bad(
-                "unknown_command",
-                "no command has that id",
-                "list the ids with {query: \"\"}",
-            )
-        })?;
+        let message = if id == RELOAD_CODE_COMMAND_ID {
+            // An agent's alias must retain the target method's build permission, scoped-method
+            // restrictions, rate limits and audit route.
+            match regia_agent::call_local(world, "editor.launch_reload_code", json!({}), None) {
+                regia_agent::LocalReply::Done(result) => {
+                    result?;
+                    world
+                        .get_resource_or_insert_with::<CommandPalette>(CommandPalette::default)
+                        .note_run(RELOAD_CODE_COMMAND_ID);
+                    "code reload queued".to_owned()
+                }
+                regia_agent::LocalReply::Pending(_) => {
+                    return Err(RpcError::internal("code reload must answer synchronously"));
+                }
+            }
+        } else {
+            run_with_status(world, id, false).ok_or_else(|| {
+                bad(
+                    "unknown_command",
+                    "no command has that id",
+                    "list the ids with {query: \"\"}",
+                )
+            })?
+        };
         ran = json!({ "id": id, "message": message });
     }
     let mut palette = world
@@ -2691,12 +3083,15 @@ fn shell_windows(
     playing: bool,
 ) -> Option<String> {
     let mut status = None;
+    let physical = crate::editor_keymap::physical_keys(world);
     if !playing && keymap.recording.is_none() {
         for id in ["search.everything", "view.favorites"] {
             let Some(chord) = find(id).and_then(|d| KeyChord::parse(d.shortcut)) else {
                 continue;
             };
-            if !keymap.bindings.contains_key(id) && ctx.input_mut(|i| i.consume_shortcut(&chord.shortcut())) {
+            if !keymap.bindings.contains_key(id)
+                && ctx.input_mut(|i| crate::editor_keymap::consume_chord(i, chord, physical))
+            {
                 status = run(world, id);
             }
         }
@@ -2723,6 +3118,29 @@ fn shell_windows(
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    /// Spec 126 § 7.5: ranking reads the titles in the language selected now, so a switch takes
+    /// effect at the next ranking with no rebuild step.
+    #[test]
+    fn command_palette_reindexes_on_switch() {
+        let palette = CommandPalette::default();
+        let has_undo = |query: &str| palette.rank(query).iter().any(|row| row.def.id == "edit.undo");
+        assert_eq!(crate::l10n::language(), "en");
+        assert!(has_undo("Undo"));
+        assert!(
+            !has_undo("Rückgängig"),
+            "the German title must not match in English"
+        );
+
+        assert!(crate::l10n::with(|state| state.set_language("de")));
+        let top = palette.rank("Rückgängig");
+        assert_eq!(top.first().map(|row| row.def.id), Some("edit.undo"));
+        assert!(!has_undo("Undo"), "the English title must not match in German");
+
+        assert!(crate::l10n::with(|state| state.set_language("en")));
+        assert!(has_undo("Undo"));
+        assert!(!has_undo("Rückgängig"));
+    }
 
     #[test]
     fn every_guide_panel_opens_from_the_palette() {
@@ -3113,12 +3531,58 @@ mod tests {
             "Tools ▸ Clear caches…: confirmation open"
         );
         assert!(world.resource::<crate::menus::ClearCachesConfirm>().open);
+        // Export selection to glTF… is enabled only when at least one entity is selected.
+        let selected = world.spawn_empty().id();
+        let mut selection = Selection::default();
+        selection.select(selected, crate::selection::SelectMode::Replace);
+        world.insert_resource(selection);
         for path in SHELL_DIALOG_ITEMS {
             let line = run(&mut world, &format!("{MENU_ENTRY_PREFIX}{path}")).unwrap();
             assert!(line.ends_with("dialog opening"), "{path}: {line}");
             assert_eq!(world.resource::<PendingMenuDialog>().path.as_deref(), Some(*path));
         }
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// File ▸ Export selection to glTF… is grayed in the File menu when the selection is empty
+    /// (`export_glb::menu_entry` passes `has_selection` to `action_enabled`). A grayed palette
+    /// item answers "is not available now" (`book/agents/editor-command.md`) and queues nothing.
+    #[test]
+    fn export_with_an_empty_selection_is_not_available() {
+        let mut world = World::new();
+        let line = run(&mut world, "menu:File/Export selection to glTF…").unwrap();
+        assert_eq!(line, "File ▸ Export selection to glTF… is not available now");
+        let queued = world
+            .get_resource::<PendingMenuDialog>()
+            .and_then(|pending| pending.path.clone());
+        assert_eq!(queued.as_deref(), None, "a grayed export queues no file dialog");
+    }
+
+    /// While a prefab is open the File menu hides Open level… and New level variant…
+    /// (`PrefabEditMode::editing` is `Some`). The palette answers "is not available now" and
+    /// queues no dialog.
+    #[test]
+    fn open_level_while_a_prefab_is_open_is_not_available() {
+        let mut world = World::new();
+        let mut mode = crate::prefab_edit::PrefabEditMode::default();
+        mode.path = Some(std::path::PathBuf::from("assets/hero.prefab.ron"));
+        world.insert_resource(mode);
+        for path in ["File/Open level…", "File/New level variant…"] {
+            let line = run(&mut world, &format!("{MENU_ENTRY_PREFIX}{path}")).unwrap();
+            let shown = path.replace('/', MENU_PATH_SEPARATOR);
+            assert!(
+                !line.ends_with("dialog opening"),
+                "{path}: the menu does not open this dialog while a prefab is open, got {line}"
+            );
+            assert!(
+                line == format!("{shown} is not available now") || line.contains("Close the prefab editor"),
+                "{path}: {line}"
+            );
+            let queued = world
+                .get_resource::<PendingMenuDialog>()
+                .and_then(|pending| pending.path.clone());
+            assert_eq!(queued.as_deref(), None, "{path} queued a dialog");
+        }
     }
 
     /// KI-ED-065: a saved user workspace has a palette command that switches to it.

@@ -109,6 +109,7 @@ mod host;
 mod loss;
 mod migration;
 pub mod net;
+mod pause;
 mod quorum;
 pub mod replay;
 mod rollback;
@@ -133,6 +134,9 @@ mod desync_tests;
 mod migration_tests;
 #[cfg(test)]
 mod save_tests;
+// The lockstep multiplayer pause end to end (spec 124 § 8; ADR-11575).
+#[cfg(test)]
+mod pause_tests;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -142,6 +146,7 @@ pub use migration::{
     HostMigration, MIGRATION_PORT_SPAN, MigrationAction, MigrationConfig, MigrationError, MigrationEvent,
     MigrationRoster, MigrationStatus, RTT_SHARE_MS, RosterSeat, RttMatrix, listen_ports, rank_survivors,
 };
+pub use pause::LockstepPauseStatus;
 pub use quorum::{DesyncVerdict, TiePolicy, VerdictKind, Voter};
 pub use rollback::{RollbackAdvance, RollbackGame, RollbackRunner};
 pub use save::{
@@ -152,6 +157,9 @@ pub use seat::{LockstepSeat, SeatEvent};
 pub use stamp::Stamp;
 // The wire 7 reservations of the multiplayer pause (spec 124 § 17, ADR-10449): control records
 // in frame bodies and `KIND_PAUSE_CTL` payloads, engine sections in a catch-up.
+pub(crate) use pause::{
+    fuzz_records_chunk as fuzz_pause_records, fuzz_records_chunk_fixture as fuzz_pause_records_fixture,
+};
 pub use wire::{
     CONTROL_KIND_PAUSE, ControlRecord, MAX_CONTROL_KIND, MAX_CONTROL_RECORD_BYTES,
     MAX_CONTROL_RECORDS_PER_FRAME, MAX_ENGINE_SECTION_BYTES, MAX_ENGINE_SECTIONS,
@@ -284,6 +292,11 @@ pub struct LockstepFrame<I> {
     /// The match ends with this tick (agreed-tick match end, [`LockstepHost::end_match`]): no
     /// frame follows it.
     pub match_end: bool,
+    /// The host's control records stamped into this tick (wire 7 frame-body control section,
+    /// spec 124 § 8.1), in the frame's order: every peer applies them on this tick's step. The
+    /// pause records are kind [`CONTROL_KIND_PAUSE`]; [`LockstepSeat::next_frame`] already ran
+    /// them through the seat's pause ledger.
+    pub control: Vec<ControlRecord>,
 }
 
 /// Which lane a lockstep payload travels on.
@@ -818,6 +831,10 @@ pub struct LockstepStatus {
     /// last agreed tick (host only).
     #[serde(default)]
     pub last_desync: Option<crate::desync::DesyncReport>,
+    /// The multiplayer pause, while a policy is set (spec 124 § 8, ADR-11575): the ledger's
+    /// phase, the last step it ran on and its digest.
+    #[serde(default)]
+    pub pause: Option<LockstepPauseStatus>,
     /// The rollback window, ticks; 0 in strict mode ([`LockstepMode`]).
     #[serde(default)]
     pub rollback_window_ticks: u16,

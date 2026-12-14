@@ -12,8 +12,16 @@
 //! - [`preview`]: the node preview slot (a swatch, or why there is none).
 //! - [`canvas`]: the `canvas_keys` hookup: a canvas shown with the Nodes list's Enter framing and
 //!   its accessible name, and the Nodes list focus that follows its node when rows move.
+//! - [`layout`]: canvas-local comment frames and ordered wire points with host-owned wire keys.
+//! - [`overlay`]: a [`layout`] on a snarl canvas: recorded pins, frames painted behind the
+//!   nodes, wires drawn through their points, and the grips that edit them.
+//! - [`snarl`]: the node canvas crate the kit draws on, so an extension builds a graph editor
+//!   with the editor's own copy.
 //!
-//! Each panel keeps its own document model and edits; the toolkit draws and measures.
+//! - `clipboard`: box selection, clipboard actions, and relative placement of graph fragments.
+//! - `tabs`: open document slots with stable targets for global undo.
+//!
+//! Each panel keeps its own model and maps its node IDs and connections when a fragment is pasted.
 
 pub mod badges;
 pub mod canvas;
@@ -22,5 +30,13 @@ pub mod preview;
 pub mod reroute;
 pub mod search;
 
+pub mod layout;
+pub mod overlay;
+
+pub use egui_snarl as snarl;
+
 #[cfg(test)]
 mod tests;
+
+pub(crate) mod clipboard;
+pub(crate) mod tabs;

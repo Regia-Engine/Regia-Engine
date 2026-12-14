@@ -149,10 +149,10 @@ pub async fn create(
             Ok(gpu) => Ok(gpu),
             Err(webgpu) if choice.falls_back_to_webgl2(webgpu.took_canvas) => {
                 on_webgl2(canvas, size).await.map_err(|webgl| {
-                    unavailable(format!(
-                        "WebGPU: {}; WebGL2: {}",
-                        webgpu.error.message, webgl.message
-                    ))
+                    WebError::new(
+                        "no_webgpu_or_webgl2",
+                        format!("WebGPU: {}; WebGL2: {}", webgpu.error.message, webgl.message),
+                    )
                 })
             }
             Err(webgpu) if choice == BackendChoice::Auto => Err(unavailable(format!(

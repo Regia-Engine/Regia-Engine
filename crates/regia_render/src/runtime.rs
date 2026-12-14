@@ -808,6 +808,10 @@ pub fn register_render_types(app: &mut App) {
         .register_type::<PointLight>()
         .register_type::<SpotLight>()
         .register_type::<crate::LightSourceSize>()
+        // Light layer masks are level content (ADR-12507, scene format v16).
+        .register_type::<crate::LightLayers>()
+        .register_type::<crate::FogVolumeComponent>()
+        .register_type::<crate::FogVolumeShape>()
         // IES profiles and authored area lights (ADR-2592).
         .register_type::<crate::LightProfile>()
         .register_type::<crate::LightSourceLtc>()
@@ -1099,7 +1103,8 @@ impl RenderSettings {
     /// by this preset, and opting in to one of these must not move water or foliage to another
     /// tier ([`RenderProfile::dense_scenes`] is still its preset's row). The contact calibration
     /// switches ([`RenderProfile::horizon_ao`], [`RenderProfile::angular_sun_penumbra`], ADR-3202)
-    /// are runtime opt-ins too. Runtime [`RenderProfile::temporal_upscaler`] and
+    /// are runtime opt-ins too, as is stochastic PCSS ([`RenderProfile::stochastic_shadows`],
+    /// ADR-10976). Runtime [`RenderProfile::temporal_upscaler`] and
     /// [`RenderProfile::render_scale`] changes also preserve the preset and its gameplay caps.
     /// The quality ladder's Very Low profile
     /// ([`crate::quality::QualityTier::VeryLow`], Desktop Low drawn cheaper, ADR-7882) answers
@@ -1123,6 +1128,8 @@ impl RenderSettings {
         profile.subsurface_scattering = false;
         profile.blue_noise = false;
         profile.order_independent_transparency = false;
+        // Set at runtime by `render.set_oit { mode }` (ADR-10993).
+        profile.oit_mode = crate::OitMode::Weighted;
         profile.radiance_cache = false;
         profile.shadow_occlusion = false;
         profile.visibility_path = crate::visbuffer::VisibilityPath::DEFAULT;
@@ -1136,6 +1143,8 @@ impl RenderSettings {
         // Set at runtime by `render.set_contact_calibration` (ADR-3202).
         profile.horizon_ao = false;
         profile.angular_sun_penumbra = false;
+        // Set at runtime by `render.set_shadow_filter` (stochastic PCSS, ADR-10976).
+        profile.stochastic_shadows = crate::StochasticShadows::OFF;
         profile.restir_gi = false;
         // Ray-traced reflections (ADR-10233): a host's opt-in, masked here and on each row below.
         profile.rt_reflections = false;
@@ -1169,6 +1178,9 @@ impl RenderSettings {
             // CPU masked occlusion changes no pixel (ADR-10072); `render.set_occlusion` sets it at
             // runtime, so each row is compared with the profile's own value.
             candidate.masked_occlusion = profile.masked_occlusion;
+            // Capsule occlusion is a runtime switch (`render.set_capsule_occlusion`, ADR-11270):
+            // each row is compared with the profile's own value.
+            candidate.capsule_occlusion = profile.capsule_occlusion;
             candidate.sun_shadow_trace = profile.sun_shadow_trace;
             // Level of detail by the internal height changes triangle counts, not the tier other
             // systems pick by (ADR-10126): a host may set it with any row.
@@ -1466,6 +1478,10 @@ pub struct ExtractedMesh {
 /// from the ECS by [`extract_frame`].
 #[derive(Default, Resource, Clone)]
 pub struct ExtractedFrame {
+    /// Sparse world-aligned fields, empty when no volume entities exist (ADR-11222).
+    pub sparse_volumes: Vec<crate::sparse_volumes::SparseVolumeInstance>,
+    /// Integration and coarse sun-shadow quality for the sparse fields.
+    pub volume_quality: crate::sparse_volumes::VolumeQuality,
     /// Every extracted camera view (window views first by order, then texture views).
     pub views: Vec<ExtractedView>,
     /// Mesh instances in draw order.
@@ -1534,6 +1550,12 @@ pub struct ExtractedFrame {
     /// Large-mesh occlusion proxies ([`crate::mesh_occluders::extract_mesh_occluders`]; empty
     /// without [`crate::OcclusionProxy`] components).
     pub mesh_occluders: Vec<crate::MeshOccluder>,
+    /// Characters' body capsules ([`crate::capsule_occlusion::extract_character_capsules`]; empty
+    /// without `CharacterCapsules` components). Pass them to
+    /// [`crate::FrameRenderer::set_occlusion_characters`].
+    pub occlusion_characters: Vec<regia_scene::character_capsules::CharacterCapsules>,
+    /// The profile's capsule occlusion column ([`RenderProfile::capsule_occlusion`], ADR-11270).
+    pub capsule_occlusion: bool,
     /// Morphed instances ([`crate::morph::extract_morphs`]; empty without
     /// [`crate::MeshMorphTargets`] + `MorphWeights` entities). Pass them to
     /// [`crate::FrameRenderer::set_morph_instances`].
@@ -1563,6 +1585,13 @@ pub struct ExtractedFrame {
     /// unrestricted. The window paths hand each view its own entry
     /// ([`Self::outdoor_portals_for`]) before drawing it.
     pub outdoor_portal_views: crate::viscells::OutdoorPortalViews,
+    /// Per-instance foliage dynamics shadow inputs extracted by [`extract_frame`] (spec 141 § 8.1,
+    /// § 8.2; empty when the frame has no dynamics plants).
+    pub foliage_shadows: crate::foliage_dynamics::ExtractedFoliageShadows,
+    /// Object keys ([`crate::FrameMesh::object_key`]) of the extracted meshes whose entity carries
+    /// [`crate::UnlitFog`], in mesh order. The render systems hand them to
+    /// [`crate::FrameRenderer::set_unlit_fog`]; a host that renders this frame itself does too.
+    pub unlit_fog_keys: Vec<u64>,
 }
 
 impl ExtractedFrame {
@@ -1620,8 +1649,9 @@ impl ExtractedFrame {
         meshes.extend(
             self.meshes
                 .iter()
-                .filter(|mesh| view.is_none_or(|view| layer_visible(view.layer_mask, mesh.layer)))
-                .map(|mesh| {
+                .enumerate()
+                .filter(|(_, mesh)| view.is_none_or(|view| layer_visible(view.layer_mask, mesh.layer)))
+                .map(|(mesh_index, mesh)| {
                     let indices = match mesh.draw_indices.as_deref() {
                         Some(indices) => indices.as_slice(),
                         None => mesh.mesh.indices.as_slice(),
@@ -1644,10 +1674,13 @@ impl ExtractedFrame {
                             key
                         }
                     };
+                    let object_key = mesh.entity.to_bits() ^ mesh.object_key_xor;
+                    self.foliage_shadows
+                        .publish_for_scene(mesh_index, &mesh.joints, object_key);
                     FrameMesh {
                         mesh_key: crate::mesh_lod::lod_variant_key(mesh_key, mesh.lod_key),
                         material_key,
-                        object_key: mesh.entity.to_bits() ^ mesh.object_key_xor,
+                        object_key,
                         vertices: &mesh.mesh.vertices,
                         indices,
                         material: &mesh.material,
@@ -1817,27 +1850,17 @@ impl ExtractedFrame {
 }
 
 /// Logs once per process when a camera asks for something the 3D frame does not draw yet: an
-/// orthographic projection or a solid clear color (ADR-869). Each is a warning, not an error,
-/// so the view still renders (in perspective, cleared as for a skybox).
+/// orthographic projection (ADR-869). It is a warning, not an error, so the view still renders
+/// (in perspective).
 fn warn_unrendered_camera_fields(camera: &Camera) {
     use std::sync::atomic::{AtomicBool, Ordering};
     static ORTHO: AtomicBool = AtomicBool::new(false);
-    static CLEAR: AtomicBool = AtomicBool::new(false);
     if camera.orthographic && !ORTHO.swap(true, Ordering::Relaxed) {
         tracing::warn!(
             target: "regia_render",
             "Camera::orthographic is not rendered yet: the frame draws this camera in perspective \
              (fov_y {}); picking uses parallel rays (logged once)",
             camera.fov_y
-        );
-    }
-    if let crate::ClearMode::Color(color) = camera.clear
-        && !CLEAR.swap(true, Ordering::Relaxed)
-    {
-        tracing::warn!(
-            target: "regia_render",
-            "ClearMode::Color({color:?}) is not used yet: the frame clears as for ClearMode::Skybox \
-             (logged once)"
         );
     }
 }
@@ -1865,6 +1888,10 @@ pub(crate) fn extract_view(
         post.auto_exposure = false;
         post.exposure_ev = ev;
         post.use_physical_camera = false;
+    }
+    // A solid clear replaces the sky; its alpha is not used (the frame is opaque).
+    if let crate::ClearMode::Color([r, g, b, _]) = camera.clear {
+        post.clear_color = Some([r, g, b]);
     }
     Some(ExtractedView {
         camera: ExtractedCamera {
@@ -1900,6 +1927,8 @@ type ExtractedMeshData = (
     Option<&'static MeshShadowCast>,
     Option<&'static regia_scene::components::Static>,
     crate::visibility::DrawVisibility,
+    Option<&'static crate::foliage_dynamics::shadow_drift::FoliageShadowTrack>,
+    Has<crate::UnlitFog>,
 );
 
 /// The draws [`extract_frame`] reads: the mesh entities, then the host's [`crate::DrawList`]
@@ -1962,6 +1991,7 @@ type ExtractedLocalLights<'w, 's> = (
             Option<&'static crate::LightProfile>,
             Has<crate::LightSourceLtc>,
             Option<&'static crate::PointLightFalloff>,
+            Option<&'static crate::LightLayers>,
             crate::visibility::DrawVisibility,
         ),
         Without<LayerParked>,
@@ -1977,6 +2007,7 @@ type ExtractedLocalLights<'w, 's> = (
             Option<&'static crate::LightProfile>,
             Has<crate::LightSourceLtc>,
             Option<&'static crate::SpotLightLobes>,
+            Option<&'static crate::LightLayers>,
             crate::visibility::DrawVisibility,
         ),
         Without<LayerParked>,
@@ -2009,6 +2040,13 @@ type ExtractedAreaLights<'w, 's> = (
         ),
         Without<LayerParked>,
     >,
+);
+
+/// The fog volumes [`extract_frame`] reads: the code-added [`crate::FogVolumes`] and every
+/// entity's [`crate::FogVolumeComponent`] at its world transform (ADR-12507).
+type ExtractedFogVolumes<'w, 's> = (
+    Option<Res<'w, crate::FogVolumes>>,
+    Query<'w, 's, (&'static crate::FogVolumeComponent, &'static GlobalTransform), Without<LayerParked>>,
 );
 
 /// What [`extract_frame`] reads for the level LUT and the post volumes (ADR-1464): the LUT, every
@@ -2047,6 +2085,21 @@ type ExtractedAirInputs<'w> = (
     Option<Res<'w, regia_scene::weather::SurfaceWeather>>,
     Option<Res<'w, regia_scene::weather::WeatherAir>>,
     Option<Res<'w, crate::fog::FogSunShadowProbe>>,
+);
+
+type ExtractedVolumeInputs<'w, 's> = (
+    Option<Res<'w, crate::CloudSettings>>,
+    Query<
+        'w,
+        's,
+        (
+            Entity,
+            &'static crate::sparse_volumes::SparseVolumeInstance,
+            crate::visibility::DrawVisibility,
+        ),
+        Without<LayerParked>,
+    >,
+    Option<Res<'w, crate::sparse_volumes::VolumeQuality>>,
 );
 
 /// Records the profile of the light about to be pushed onto `extracted.local_lights` (ADR-2592). `lumens` is a
@@ -2095,6 +2148,7 @@ pub(crate) fn apply_frame_settings(
     extracted.two_phase_occlusion = settings.effective_two_phase_occlusion();
     extracted.shadow_occlusion = settings.effective_shadow_occlusion();
     extracted.masked_occlusion = settings.profile.masked_occlusion;
+    extracted.capsule_occlusion = settings.profile.capsule_occlusion;
     extracted.rt_reflections = settings.profile.rt_reflections;
     extracted.temporal_upscaler = settings.profile.temporal_upscaler;
     extracted.fog = settings.fog;
@@ -2128,9 +2182,9 @@ pub fn extract_frame(
     settings: Option<Res<RenderSettings>>,
     time: Option<Res<crate::TimeOfDay>>,
     volumetric_fog: Option<Res<crate::VolumetricFogSettings>>,
-    fog_volumes: Option<Res<crate::FogVolumes>>,
+    (fog_volumes, fog_components): ExtractedFogVolumes<'_, '_>,
     valley_mist: Option<Res<crate::ValleyMist>>,
-    clouds: Option<Res<crate::CloudSettings>>,
+    (clouds, sparse_volumes, volume_quality): ExtractedVolumeInputs<'_, '_>,
     (level, aerosol, scene_wind, surface_weather, weather_air, fog_probe): ExtractedAirInputs<'_>,
     (level_lut, post_volumes, mut volume_scratch, mut volume_luts): ExtractedLookInputs<'_, '_>,
 ) {
@@ -2138,6 +2192,8 @@ pub fn extract_frame(
     extracted.views.clear();
     extracted.view_entities.clear();
     extracted.texture_view_settings.clear();
+    // Drop active foliage shadow leases before recycling/dropping last frame's joint buffers.
+    extracted.foliage_shadows.clear();
     // Keep last frame's skin palettes for this frame's copies (ADR-10803). Taken in place, so a
     // rigid mesh costs one capacity check before the clear drops it as before.
     for mesh in &mut extracted.meshes {
@@ -2146,6 +2202,7 @@ pub fn extract_frame(
         }
     }
     extracted.meshes.clear();
+    extracted.unlit_fog_keys.clear();
     extracted.morphs.clear();
     extracted.local_lights.clear();
     extracted.local_light_entities.clear();
@@ -2266,6 +2323,8 @@ pub fn extract_frame(
         shadow_cast,
         is_static,
         inherited,
+        foliage_track,
+        unlit_fog,
     ) in &meshes
     {
         // A hidden entity (its own or an ancestor's `Visibility::Hidden`) draws nothing: no colour,
@@ -2289,6 +2348,10 @@ pub fn extract_frame(
         } else {
             shadow_cast.map_or(crate::ShadowCast::All, |cast| cast.0)
         };
+        if let Some(track) = foliage_track {
+            let mesh_index = extracted.meshes.len();
+            extracted.foliage_shadows.push(mesh_index, track.clone());
+        }
         extracted.meshes.push(ExtractedMesh {
             entity,
             mesh: Arc::clone(&mesh.mesh),
@@ -2311,6 +2374,10 @@ pub fn extract_frame(
             lod_dither,
             is_static: is_static.is_some(),
         });
+        // An entity mesh's object key is its entity bits (`object_key_xor` 0).
+        if unlit_fog {
+            extracted.unlit_fog_keys.push(entity.to_bits());
+        }
     }
     // Palettes this frame did not need (fewer skins) are freed, not kept.
     joint_pool.clear();
@@ -2387,7 +2454,7 @@ pub fn extract_frame(
     // ADR-3247: the profile's opt-in shades every sized light as if it carried the marker (a light without a size
     // ignores the mark).
     let ltc_all = settings.profile.sized_light_ltc;
-    for (entity, light, transform, source, profile, ltc, falloff, _) in point_rows {
+    for (entity, light, transform, source, profile, ltc, falloff, layers, _) in point_rows {
         if let Some(falloff) = falloff {
             let index = extracted.local_lights.len();
             extracted
@@ -2415,6 +2482,10 @@ pub fn extract_frame(
             cast_shadows: light.cast_shadows,
             source_radius: source.and_then(|s| s.sanitized()),
         }));
+        let index = extracted.local_lights.len() - 1;
+        extracted
+            .light_extras
+            .set_layer_mask(index, crate::LightLayers::mask_of(layers));
         extracted.local_light_entities.push(entity);
         push_fog_candidate(&mut fog_candidates, entity, extracted.local_lights.last());
     }
@@ -2423,7 +2494,7 @@ pub fn extract_frame(
         .filter(|(.., inherited)| crate::visibility::is_drawn(*inherited))
         .collect();
     spot_rows.sort_by_key(|(entity, ..)| entity.to_bits());
-    for (entity, light, transform, source, profile, ltc, lobes, _) in spot_rows {
+    for (entity, light, transform, source, profile, ltc, lobes, layers, _) in spot_rows {
         if let Some(lobes) = lobes {
             let index = extracted.local_lights.len();
             extracted.light_extras.spot_lobes.resize(index + 1, None);
@@ -2455,6 +2526,10 @@ pub fn extract_frame(
             cast_shadows: light.cast_shadows,
             source_radius: source.and_then(|s| s.sanitized()),
         }));
+        let index = extracted.local_lights.len() - 1;
+        extracted
+            .light_extras
+            .set_layer_mask(index, crate::LightLayers::mask_of(layers));
         extracted.local_light_entities.push(entity);
         push_fog_candidate(&mut fog_candidates, entity, extracted.local_lights.last());
     }
@@ -2537,7 +2612,12 @@ pub fn extract_frame(
     extracted.outdoor = crate::OutdoorParams {
         time: time.map(|value| *value),
         fog: volumetric_fog.map(|value| *value).unwrap_or_default(),
-        volumes: fog_volumes.map(|value| value.volumes.clone()).unwrap_or_default(),
+        volumes: fog_volumes
+            .map(|value| value.volumes.clone())
+            .unwrap_or_default()
+            .into_iter()
+            .chain(fog_components.iter().map(|(volume, at)| volume.volume(at)))
+            .collect(),
         lights,
         clouds: clouds.as_deref().copied().unwrap_or_default(),
         interiors: extracted.interiors.clone(),
@@ -2545,6 +2625,19 @@ pub fn extract_frame(
         ..crate::OutdoorParams::default()
     };
     extracted.valley_mist = valley_mist.map(|mist| crate::ValleyMist::clone(&mist));
+    extracted.sparse_volumes.clear();
+    // Entity order, not archetype (query) order: equal-center volumes tie-break on the extracted
+    // index, so an unrelated component change must not swap their premultiplied blend.
+    let mut drawn_volumes: Vec<_> = sparse_volumes
+        .iter()
+        .filter(|(_, _, visibility)| crate::visibility::is_drawn(*visibility))
+        .map(|(entity, instance, _)| (entity.to_bits(), instance))
+        .collect();
+    drawn_volumes.sort_unstable_by_key(|(bits, _)| *bits);
+    extracted
+        .sparse_volumes
+        .extend(drawn_volumes.into_iter().map(|(_, instance)| instance.clone()));
+    extracted.volume_quality = volume_quality.as_deref().copied().unwrap_or_default();
     if let Some(level) = level.as_deref() {
         extracted.outdoor.apply_level(&level.atmosphere, clouds.is_some());
     }
@@ -2747,6 +2840,7 @@ pub struct ViewTables<'a> {
 /// area-light extras): what a view's frame reads and the window frame sets for itself. A host that renders views of its own (XR eyes) calls this first.
 pub fn sync_view_tables(renderer: &mut FrameRenderer, extracted: &ExtractedFrame, tables: ViewTables<'_>) {
     renderer.set_gi_proxy_disabled(extracted.gi_proxy_disabled_keys());
+    renderer.set_unlit_fog(extracted.unlit_fog_keys.iter().copied());
     renderer.release_meshes(&extracted.released_mesh_keys);
     renderer.set_render_overrides(tables.overrides.iter().flat_map(|o| o.keys.iter().copied()));
     renderer.set_material_shading(tables.shading.iter().flat_map(|s| s.entries()));
@@ -2755,6 +2849,7 @@ pub fn sync_view_tables(renderer: &mut FrameRenderer, extracted: &ExtractedFrame
         renderer.set_skinning_options(skinning.keys.iter().cloned());
     }
     renderer.hold_mesh_identities(extracted.emissive_meshes());
+    renderer.set_sparse_volumes(&extracted.sparse_volumes, extracted.volume_quality);
     renderer.set_outdoor(extracted.outdoor.clone());
     renderer.set_outdoor_portals(Some(&extracted.outdoor_portals));
     renderer.set_valley_mist(extracted.valley_mist.clone());
@@ -2767,6 +2862,8 @@ pub fn sync_view_tables(renderer: &mut FrameRenderer, extracted: &ExtractedFrame
     );
     renderer.set_mask_decals(&extracted.mask_decals);
     renderer.set_mesh_occluders(extracted.mesh_occluders.clone());
+    renderer.set_capsule_occlusion_enabled(extracted.capsule_occlusion);
+    renderer.set_occlusion_characters(&extracted.occlusion_characters);
     renderer.set_temporal_upscaler(extracted.temporal_upscaler);
     renderer.set_morph_instances(&extracted.morphs);
     renderer.sync_interior_scene(extracted.enclosure.as_ref());
@@ -2893,6 +2990,7 @@ pub fn render_extracted_into(
     extracted: &ExtractedFrame,
     target: FrameTarget<'_>,
 ) -> Result<(), RenderError> {
+    renderer.set_sparse_volumes(&extracted.sparse_volumes, extracted.volume_quality);
     renderer.set_outdoor(extracted.outdoor.clone());
     renderer.set_outdoor_portals(Some(&extracted.outdoor_portals));
     renderer.set_valley_mist(extracted.valley_mist.clone());
@@ -2904,11 +3002,14 @@ pub fn render_extracted_into(
     renderer.set_morph_instances(&extracted.morphs);
     renderer.set_gizmos(Some(extracted.gizmos.clone()));
     renderer.set_gi_proxy_disabled(extracted.gi_proxy_disabled_keys());
+    renderer.set_unlit_fog(extracted.unlit_fog_keys.iter().copied());
     renderer.set_dynamic_gi_tier(extracted.dynamic_gi_tier);
     renderer.set_radiance_cache(extracted.radiance_cache);
     renderer.set_two_phase_occlusion(extracted.two_phase_occlusion);
     renderer.set_shadow_occlusion(extracted.shadow_occlusion);
     renderer.set_masked_occlusion(extracted.masked_occlusion);
+    renderer.set_capsule_occlusion_enabled(extracted.capsule_occlusion);
+    renderer.set_occlusion_characters(&extracted.occlusion_characters);
     renderer.sync_profile_rt_reflections(extracted.rt_reflections);
     renderer.set_lights_views(&extracted.lights_views);
     renderer.release_meshes(&extracted.released_mesh_keys);
@@ -3710,6 +3811,117 @@ mod tests {
                 .chain(),
         );
         app.update();
+    }
+
+    /// ADR-12507: an entity's `FogVolumeComponent` reaches the frame's fog volumes at its world
+    /// transform, after the code-added `FogVolumes`.
+    #[test]
+    fn extraction_adds_fog_volume_components_after_the_code_added_ones() {
+        let mut app = App::new();
+        app.init_resource::<ExtractedFrame>();
+        let code_added = crate::FogVolume::Sphere {
+            center: [0.0; 3],
+            radius: 1.0,
+            density: 0.5,
+        };
+        app.insert_resource(crate::FogVolumes {
+            volumes: vec![code_added],
+        });
+        let at = Transform {
+            translation: regia_core::math::Vec3::new(4.0, 1.0, -2.0),
+            scale: regia_core::math::Vec3::new(2.0, 1.0, 1.0),
+            ..Transform::default()
+        };
+        app.world_mut().spawn((
+            at,
+            GlobalTransform::IDENTITY.mul_transform(&at),
+            crate::FogVolumeComponent {
+                shape: crate::FogVolumeShape::Box {
+                    half_extents: [1.0, 2.0, 3.0],
+                },
+                density: 0.25,
+            },
+        ));
+        app.world_mut().spawn((Transform::default(), Camera::default()));
+        app.add_systems(
+            Render,
+            (extract_frame, move |world: &mut World| {
+                let extracted = world.resource::<ExtractedFrame>();
+                assert_eq!(
+                    extracted.outdoor.volumes,
+                    vec![
+                        code_added,
+                        crate::FogVolume::Box {
+                            center: [4.0, 1.0, -2.0],
+                            extents: [2.0, 2.0, 3.0],
+                            density: 0.25,
+                        },
+                    ]
+                );
+            })
+                .chain(),
+        );
+        app.update();
+    }
+
+    /// ADR-12507: a light's `LightLayers` reaches the frame as its layer mask, index for index with
+    /// `local_lights`; a light without one reaches every layer, and a frame without masks keeps the
+    /// list empty.
+    #[test]
+    fn extraction_records_each_local_lights_layer_mask() {
+        let mut app = App::new();
+        app.init_resource::<ExtractedFrame>();
+        app.world_mut().spawn((
+            Transform::default(),
+            GlobalTransform::default(),
+            PointLight::default(),
+        ));
+        app.world_mut().spawn((
+            Transform::default(),
+            GlobalTransform::default(),
+            SpotLight::default(),
+            crate::LightLayers { mask: 0b100 },
+        ));
+        app.world_mut().spawn((Transform::default(), Camera::default()));
+        app.add_systems(
+            Render,
+            (extract_frame, move |world: &mut World| {
+                let extracted = world.resource::<ExtractedFrame>();
+                assert_eq!(extracted.local_lights.len(), 2);
+                // Points come before spots.
+                assert!(matches!(
+                    extracted.local_lights[0],
+                    crate::LabLocalLight::Point(_)
+                ));
+                assert_eq!(
+                    extracted.light_extras.layer_mask(0),
+                    u32::MAX,
+                    "no component: every layer"
+                );
+                assert_eq!(extracted.light_extras.layer_mask(1), 0b100);
+                assert_eq!(extracted.light_extras.layer_masks, vec![u32::MAX, 0b100]);
+            })
+                .chain(),
+        );
+        app.update();
+
+        let mut bare = App::new();
+        bare.init_resource::<ExtractedFrame>();
+        bare.world_mut().spawn((
+            Transform::default(),
+            GlobalTransform::default(),
+            PointLight::default(),
+        ));
+        bare.add_systems(
+            Render,
+            (extract_frame, move |world: &mut World| {
+                let extracted = world.resource::<ExtractedFrame>();
+                assert_eq!(extracted.local_lights.len(), 1);
+                assert!(extracted.light_extras.layer_masks.is_empty());
+            })
+                .chain(),
+        );
+        bare.update();
     }
 
     #[test]
@@ -4581,5 +4793,21 @@ mod tests {
         world.run_system_once(extract_frame).expect("extract");
         assert!(renderer.sync_profile_rt_reflections(world.resource::<ExtractedFrame>().rt_reflections));
         assert!(!renderer.rt_reflections().on);
+    }
+
+    /// ADR-10993: the moments OIT mode is a runtime switch (`render.set_oit { mode }`): setting it,
+    /// with or without the knob, never moves a profile off its preset row.
+    #[test]
+    fn preset_roundtrip_keeps_oit_mode() {
+        for preset in RenderProfilePreset::WITH_OFFLINE {
+            let row = RenderSettings::from_profile(preset);
+            assert_eq!(row.profile.oit_mode, crate::OitMode::Weighted, "{preset:?}");
+            for enabled in [false, true] {
+                let mut settings = RenderSettings::from_profile(preset);
+                settings.profile.order_independent_transparency = enabled;
+                settings.profile.oit_mode = crate::OitMode::Moments;
+                assert_eq!(settings.preset(), Some(preset), "{preset:?} {enabled}");
+            }
+        }
     }
 }

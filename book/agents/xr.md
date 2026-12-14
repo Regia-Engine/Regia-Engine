@@ -427,3 +427,16 @@ The crate feature `openxr-loader` is default off and desktop only. It is not bui
 `xr.set_option` `runtime_json` is stored for the next session and is not applied by this build. Reference spaces claimed without a session are `local`, plus `local_floor` when the runtime offers `XR_EXT_local_floor` or the instance API is at least 1.1. `stage` is not claimed here.
 
 The shared Vulkan instance and device, and the swapchain-image wrap, are `regia_render::xr_vulkan` (ADR-10502). This build still does not create a graphics session or a swapchain. The headset work item adopts that device as the render device.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+editor.xr_settings
+editor.xr_simulator
+xr.capture_eye {"eye": "both"}
+xr.layers
+xr.recenter
+```

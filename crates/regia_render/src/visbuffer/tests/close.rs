@@ -339,6 +339,10 @@ fn run(device: &RenderDevice, budget: Option<ClusterResidency>, expect: Expect) 
     const CYCLES: usize = 4;
     const WARM_CYCLES: usize = 2;
     const FRAMES_PER_VIEW: usize = 6;
+    // Every frame complete (ADR-1584, ADR-12248): while another test of this binary runs a warm
+    // queue with workers, a deferred variant that a fresh renderer has not built yet skips its draw
+    // for a frame, and a reference frame or a cut's first frame would be judged without it.
+    let _complete = crate::pipeline_warm::blocking_scope();
     let f = fixture(1);
     let settings = post();
     let (rock, meshlets) = dense_rock();
@@ -438,7 +442,11 @@ fn run(device: &RenderDevice, budget: Option<ClusterResidency>, expect: Expect) 
                 let t = frame as f32 / 30.0;
                 renderer.set_material_clock(t, t - 1.0 / 30.0);
                 let img = render(&mut renderer, device, &s);
-                let at = format!("cycle {cycle} view {view} step {step} (frame {frame})");
+                let at = format!(
+                    "cycle {cycle} view {view} step {step} (frame {frame}; warm workers live: {}, deferred builds pending: {})",
+                    crate::pipeline_warm::background_available(),
+                    crate::pipeline_warm::deferred_pending()
+                );
                 assert_eq!(
                     renderer.visbuffer_active(),
                     expect.path,
@@ -535,6 +543,8 @@ fn run(device: &RenderDevice, budget: Option<ClusterResidency>, expect: Expect) 
 /// A budget that holds the cooked bases and about one mesh's fine bands at the near view, so the
 /// two groups' three meshes cannot all be fine at once: the cuts evict and reload.
 fn tight_budget(device: &RenderDevice) -> ClusterResidency {
+    // Complete frames, as in `run`: the probe's resident bytes follow what its frames drew.
+    let _complete = crate::pipeline_warm::blocking_scope();
     let f = fixture(1);
     let settings = post();
     let (rock, meshlets) = dense_rock();

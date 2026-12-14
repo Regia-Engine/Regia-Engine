@@ -738,7 +738,7 @@ fn seal_sun_casters(
 /// Leaves out the point and spot lights of unreached cells (stage 2, ADR-7673): a light whose
 /// entity resolves to a listed cell no view reaches, and whose range touches no reached cell
 /// ([`light_reaches`]). [`ExtractedFrame::local_lights`] and its index-aligned side tables
-/// ([`ExtractedFrame::local_light_entities`], the light extras' IES and LTC marks) are compacted
+/// ([`ExtractedFrame::local_light_entities`], the light extras' IES and LTC marks and layer masks) are compacted
 /// together; lights without an entity (area stand-ins, particle lights) stay.
 fn cull_lights(
     cells: &VisCells,
@@ -786,6 +786,7 @@ fn cull_lights(
     retain_by(&mut extracted.local_light_entities, keep);
     retain_by(&mut extracted.light_extras.per_light, keep);
     retain_by(&mut extracted.light_extras.ltc_spheres, keep);
+    retain_by(&mut extracted.light_extras.layer_masks, keep);
 }
 
 /// Keeps `list[i]` where `keep[i]` (and every entry past `keep`).

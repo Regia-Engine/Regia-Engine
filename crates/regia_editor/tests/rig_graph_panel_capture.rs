@@ -101,3 +101,80 @@ fn rig_graph_panel_captures_offscreen_and_shows_a_moved_effector() {
         }
     }
 }
+
+/// The trail is visible inside the viewport, beyond the Motion trail checkbox's pixels.
+#[test]
+fn animation_motion_trail_is_drawn_in_the_captured_viewport() {
+    use regia_editor::anim::viewport_tools::{AnimViewportTools, panel_trail};
+
+    let mut app = app();
+    let world = app.world_mut();
+    call(world, "editor.anim_rig", json!({ "source": "demo" })).expect("preview rig");
+    call(world, "riggraph.open", json!({ "create": true })).expect("new rig graph");
+    call(
+        world,
+        "riggraph.pose",
+        json!({ "op": "clip", "clip": "Walk", "time": 0.2 }),
+    )
+    .expect("seed clip");
+    call(
+        world,
+        "editor.anim_selection_set",
+        json!({
+            "action": "create", "name": "left hand", "controls": ["hand_l_ik"]
+        }),
+    )
+    .expect("create selection set");
+    call(
+        world,
+        "editor.anim_selection_set",
+        json!({ "action": "select", "name": "left hand" }),
+    )
+    .expect("select hand");
+    assert!(panel_trail(world).len() > 1, "the selected hand has a trail");
+    let Some(with_trail) = capture(world) else {
+        assert_ne!(
+            std::env::var("REGIA_GPU_STRICT").as_deref(),
+            Ok("1"),
+            "Vulkan is required for this run"
+        );
+        return;
+    };
+    let view = world
+        .resource::<RigGraphEditor>()
+        .ui
+        .view
+        .expect("viewport was drawn");
+    world.resource_mut::<AnimViewportTools>().show_trails = false;
+    let without_trail = capture(world).expect("capture without trail");
+    let decode = |shot: &Value| {
+        let bytes = regia_editor::reference::base64_decode(shot["png_base64"].as_str().expect("png"))
+            .expect("base64");
+        image::load_from_memory(&bytes).expect("decode png").to_rgba8()
+    };
+    let on = decode(&with_trail);
+    let off = decode(&without_trail);
+    assert_eq!(on.dimensions(), (900, 700));
+    assert_eq!(off.dimensions(), on.dimensions());
+    let changed = on
+        .enumerate_pixels()
+        .filter(|(x, y, pixel)| {
+            view.rect.contains(egui::pos2(*x as f32, *y as f32)) && **pixel != *off.get_pixel(*x, *y)
+        })
+        .count();
+    assert!(changed > 0, "the trail changes pixels inside the posing viewport");
+    if let Some(dir) = std::env::var_os("REGIA_RIG_GRAPH_SHOTS") {
+        let dir = std::path::PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).expect("shot dir");
+        for (name, shot) in [
+            ("anim-trail-on.png", &with_trail),
+            ("anim-trail-off.png", &without_trail),
+        ] {
+            let bytes = regia_editor::reference::base64_decode(shot["png_base64"].as_str().expect("png"))
+                .expect("base64");
+            let pending = dir.join(format!("{name}.tmp"));
+            std::fs::write(&pending, bytes).expect("write screenshot");
+            std::fs::rename(&pending, dir.join(name)).expect("publish screenshot");
+        }
+    }
+}

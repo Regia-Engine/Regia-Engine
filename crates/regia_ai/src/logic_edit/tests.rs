@@ -543,3 +543,65 @@ fn p3_set_graph_declares_world_boards() {
     apply_ops(&mut doc, &[set("keep")]).expect("applies");
     assert_eq!(doc.to_def().world, ["keep"], "the list is replaced");
 }
+
+/// KI-ED-077: with the task paths a caller knows, an action naming any other task is an
+/// `unknown_task` error (not the unchecked warning), and a known path is not reported.
+#[test]
+fn an_unknown_task_is_an_error_against_known_task_paths() {
+    let doc = LogicGraphDoc::from_ron(
+        "(format_version: 1, rules: [(name: \"r\", event: Start, actions: [(task: \"game::Known\"), (task: \"game::Nope\")])])",
+        &BTreeMap::new(),
+    )
+    .expect("parses");
+    let known: BTreeSet<String> = ["game::Known".to_string()].into_iter().collect();
+    let issues = validate_with_tasks(&doc, None, &known);
+    assert_eq!(issues.len(), 1, "{issues:?}");
+    assert_eq!(issues[0].code, "unknown_task");
+    assert_eq!(issues[0].severity, LogicSeverity::Error);
+    assert!(issues[0].message.contains("game::Nope"), "{}", issues[0].message);
+    assert_eq!(issues[0].node, Some(doc.chain(doc.rules[0]).actions[1]));
+    assert!(!is_valid(&issues));
+
+    let both: BTreeSet<String> = ["game::Known".to_string(), "game::Nope".to_string()]
+        .into_iter()
+        .collect();
+    assert!(validate_with_tasks(&doc, None, &both).is_empty());
+    // The built-in and integration actions stay known with an empty list.
+    let builtin = LogicGraphDoc::from_ron(
+        "(format_version: 1, rules: [(name: \"r\", event: Start, actions: [(task: \"logic::PlayCue\", set: { \"cue\": Literal(String(\"a\")) }), (task: \"logic::EmitEvent\", set: { \"event\": Literal(String(\"x\")) })])])",
+        &BTreeMap::new(),
+    )
+    .expect("parses");
+    assert!(validate_with_tasks(&builtin, None, &BTreeSet::new()).is_empty());
+    // `validate` keeps its rule: unchecked without a registry.
+    assert_eq!(validate(&doc, None)[0].severity, LogicSeverity::Warning);
+}
+
+/// ADR-13127: with a non-empty registry, a known path the registry lacks (a task written in the
+/// game code after the registry was built) is not reported; an unknown path still is an error.
+#[test]
+fn a_known_task_missing_from_a_nonempty_registry_is_not_an_error() {
+    struct Nop;
+    impl crate::task::BtTask for Nop {
+        fn tick(&mut self, _ctx: &mut crate::task::BtContext<'_>) -> crate::task::BtStatus {
+            crate::task::BtStatus::Running
+        }
+    }
+    let mut registry = BtTaskRegistry::default();
+    registry.register_factory("game::Registered", || Box::new(Nop));
+    let doc = LogicGraphDoc::from_ron(
+        "(format_version: 1, rules: [(name: \"r\", event: Start, actions: [(task: \"game::Registered\"), (task: \"game::Written\")]), (name: \"s\", event: Start, actions: [(task: \"game::Nope\")])])",
+        &BTreeMap::new(),
+    )
+    .expect("parses");
+    let known: BTreeSet<String> = ["game::Registered".to_string(), "game::Written".to_string()]
+        .into_iter()
+        .collect();
+    let issues = validate_with_tasks(&doc, Some(&registry), &known);
+    assert_eq!(issues.len(), 1, "{issues:?}");
+    assert_eq!(issues[0].code, "unknown_task");
+    assert_eq!(issues[0].severity, LogicSeverity::Error);
+    assert_eq!(issues[0].rule.as_deref(), Some("s"));
+    // `validate` with the same registry still reports the unregistered path.
+    assert_eq!(validate(&doc, Some(&registry)).len(), 2);
+}

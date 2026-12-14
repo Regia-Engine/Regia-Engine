@@ -90,3 +90,87 @@ fn child_skips_without_a_device() {
         device.adapter.get_info().name
     );
 }
+
+#[cfg(target_os = "linux")]
+fn lavapipe_icd_path() -> Option<std::path::PathBuf> {
+    [
+        "/usr/share/vulkan/icd.d/lvp_icd.json",
+        "/usr/share/vulkan/icd.d/lvp_icd.x86_64.json",
+        "/usr/share/vulkan/icd.d/lvp_icd.aarch64.json",
+    ]
+    .into_iter()
+    .map(std::path::PathBuf::from)
+    .find(|p| p.is_file())
+}
+
+#[cfg(target_os = "linux")]
+fn child_lavapipe(icd: &std::path::Path, extra: &[(&str, &str)]) -> Output {
+    let exe = std::env::current_exe().expect("test binary");
+    let mut command = Command::new(exe);
+    command.args([
+        "--ignored",
+        "--exact",
+        "child_opens_headless_device",
+        "--test-threads=1",
+    ]);
+    for suffix in ["INDEX", "NAME", "PCI", "UUID", "STRICT"] {
+        command
+            .env_remove(format!("REGIA_GPU_{suffix}"))
+            .env_remove(format!("FERRITE_GPU_{suffix}"));
+    }
+    command
+        .env_remove("REGIA_REQUIRE_ADAPTER")
+        .env_remove("FERRITE_REQUIRE_ADAPTER")
+        .env("VK_ICD_FILENAMES", icd)
+        .env("VK_DRIVER_FILES", icd)
+        .env("VK_LOADER_DRIVERS_SELECT", "*lvp*");
+    for (key, value) in extra {
+        command.env(key, value);
+    }
+    command.output().expect("run child")
+}
+
+/// KI-TD-017 (ADR-12191): forcing the Vulkan ICD to lavapipe while `REGIA_REQUIRE_ADAPTER=1`
+/// asks for a hardware card must fail the run instead of silently passing on software fallback.
+/// `REGIA_REQUIRE_ADAPTER=any` (or unset / `0`) still allows lavapipe.
+#[cfg(target_os = "linux")]
+#[test]
+fn lavapipe_fallback_fails_when_hardware_adapter_is_required() {
+    let Some(icd) = lavapipe_icd_path() else {
+        eprintln!("skipped: no lavapipe ICD file under /usr/share/vulkan/icd.d");
+        return;
+    };
+    let off = child_lavapipe(&icd, &[]);
+    assert!(
+        off.status.success(),
+        "without REGIA_REQUIRE_ADAPTER lavapipe opens normally:\n{}",
+        text(&off)
+    );
+    let allow_any = child_lavapipe(&icd, &[("REGIA_REQUIRE_ADAPTER", "any")]);
+    assert!(
+        allow_any.status.success(),
+        "with REGIA_REQUIRE_ADAPTER=any lavapipe is allowed:\n{}",
+        text(&allow_any)
+    );
+    let fail = child_lavapipe(&icd, &[("REGIA_REQUIRE_ADAPTER", "1")]);
+    let log = text(&fail);
+    assert!(
+        !fail.status.success(),
+        "with ICD forced to lavapipe and REGIA_REQUIRE_ADAPTER=1 device creation must fail:\n{log}"
+    );
+    assert!(
+        log.contains("REGIA_REQUIRE_ADAPTER") && log.to_ascii_lowercase().contains("cpu"),
+        "failure must name REGIA_REQUIRE_ADAPTER and the CPU/lavapipe fallback:\n{log}"
+    );
+}
+
+#[test]
+#[ignore = "run by lavapipe_fallback_fails_when_hardware_adapter_is_required"]
+fn child_opens_headless_device() {
+    let device = regia_render::RenderDevice::headless().expect("lavapipe headless device");
+    eprintln!(
+        "opened adapter: {} ({:?})",
+        device.adapter.get_info().name,
+        device.adapter.get_info().device_type
+    );
+}

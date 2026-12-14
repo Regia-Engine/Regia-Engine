@@ -205,7 +205,8 @@ level's changed-on-disk prompt is `editor.level_reload_resolve`.
   `config/provenance.ron` (ADR-2428); `editor.asset_provenance` reads an asset's record and its policy findings.
 - **Audit log:** `.regia/agent/audit.jsonl` — one JSON object per call with `seq`, `frame`,
   `unix_ms`, `method`, `params_hash`, `outcome`, `error_code`, `duration_us` and `client`.
-  There is no result summary and no undo id.
+  There is no result summary. Hosts with undo history include `undo_entry` when an `edit_scene`
+  call creates an entry (ADR-11271); `editor.undo_to` addresses retained applied entries by that stable session-local id.
 - **Sandbox:** request paths use the project root and each method's documented explicit roots
   (see `book/agents/safety.md`); the shared output/replay rule also allows the system temp directory.
   The working directory is not an additional root (ADR-7871); it is only the project-root fallback
@@ -295,8 +296,10 @@ are not listed; the work report has the full table with test names.
   `gen.texture { recipe }` and `gen.heightfield { recipe }`. Mesh primitives and contours built
   (ADR-8044, `book/agents/gen-mesh.md`): rounded box, chamfered and knurled cylinder, annulus,
   tube, rounded-rectangle sweep and section sweep; marching-squares contours (`gen.contour`).
-  Not built: a union or difference of
-  overlapping solids (the pipeline's generator value noise stays as it is; graph nodes in `regia_procgen`).
+  Booleans of overlapping solids built (ADR-10235, KI-WD-042; acceptance by point membership,
+  ADR-11052): `regia_gen::{union, difference, intersection}` and the `gen.mesh` operations
+  `union { recipe }` and `difference { recipe }`. The pipeline's generator value noise stays as it
+  is; graph nodes in `regia_procgen`.
 - **§ 8:** the 25 tasks and the in-process oracle exist (ADR-2621); the scored model run is owner work.
   rmcp HTTP conformance needs `reqwest` (not approved). The § 3 name table has no unshipped row left
   (`record_input`/`run_recording` ship as `demo.record_start`/`demo.record_stop`/`demo.play`).
@@ -322,3 +325,18 @@ Viewport overlay parity (ADR-8199): `editor.viewport_overlays` shares its schema
 between runtime discovery and the editor extension. Runtime-only hosts return
 `editor_not_running`; the editor dispatches the same layout, preset and selection
 operations as the keyboard menus. Contract: `book/agents/viewport-tools.md`.
+
+### Toolset discovery (ADR-11271)
+
+MCP optionally filters discovery and calls by schema-derived namespace groups and
+curated profiles. `agent.toolsets` changes session selection and sends MCP
+`notifications/tools/list_changed`; `agent.find_methods` searches the complete schema.
+Project `[toolsets]` and `[mcp]` settings are optional; missing keys preserve the
+all-tools behavior. Toolsets never widen permission grants and WebSocket calls stay
+unfiltered. `book/agents/toolsets.md` defines flags, selection, errors and HTTP SSE.
+Hosted panels expose attention on completion, questions and staged calls; details
+and stable audit undo ids are in `book/agents/agent-panel.md`.
+
+### Input and announcer predicate snapshots (ADR-11295)
+
+`play.wait_until` and `play.expect` accept the built-in `InputRebind` snapshot (the same proposal, outcome, override labels and allowed pairs as `input.rebind_state`) and `Announcer` (playing bank/index, queued bank, configured gap and remaining gap). The synthetic protocol test `input_audio_protocol` injects a physical key, waits for a conflict proposal, resolves it and checks the announcer setting through these methods; no screenshot/golden is needed for its state assertions. UI captures remain a separate visual check.

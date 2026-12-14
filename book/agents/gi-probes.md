@@ -87,3 +87,12 @@ Example calls (`regia agent call <method> '<params json>'`; entity ids come from
 ```text
 render.get_gi_mode {}            # { mode, probes, uses_bake, baked, setting, ... }
 ```
+
+<!-- example-calls (ADR-12468) -->
+## More example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+render.set_gi_mode {"mode": "balanced"}
+```

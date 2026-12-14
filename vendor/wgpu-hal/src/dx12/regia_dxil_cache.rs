@@ -34,8 +34,9 @@ static WRITES: AtomicU64 = AtomicU64::new(0);
 static EVICTED: AtomicU64 = AtomicU64::new(0);
 static TEMP: AtomicU64 = AtomicU64::new(0);
 static LIMIT: AtomicU64 = AtomicU64::new(DEFAULT_DXIL_DISK_CACHE_LIMIT);
-/// The directory whose size this process tracks, and that size (bytes of cache files).
-static TRACKED: Mutex<Option<(PathBuf, u64)>> = Mutex::new(None);
+/// Serializes directory size checks and eviction within this process so concurrent stores do not
+/// evict past the target together (ADR-13886).
+static EVICT_LOCK: Mutex<()> = Mutex::new(());
 
 /// v3 (ADR-11044): the key gained the adapter and driver part.
 const MAGIC: &[u8; 16] = b"regia-dxil-v3\0\0\0";
@@ -141,11 +142,9 @@ fn cache_files(dir: &Path) -> Vec<(PathBuf, u64, SystemTime)> {
     .collect()
 }
 
-/// Removes the least recently modified cache files of `dir` (never `keep`) until they take at most
-/// `target` bytes; returns the bytes left.
-fn evict(dir: &Path, keep: &Path, target: u64) -> u64 {
-    let mut files = cache_files(dir);
-    let mut total: u64 = files.iter().map(|(_, len, _)| *len).sum();
+/// Removes the least recently modified cache files (never `keep`) until they take at most `target`
+/// bytes.
+fn evict(mut files: Vec<(PathBuf, u64, SystemTime)>, mut total: u64, keep: &Path, target: u64) {
     files.sort_by(|a, b| a.2.cmp(&b.2).then_with(|| a.0.cmp(&b.0)));
     for (path, len, _) in files {
         if total <= target {
@@ -156,31 +155,19 @@ fn evict(dir: &Path, keep: &Path, target: u64) -> u64 {
             EVICTED.fetch_add(1, Ordering::Relaxed);
         }
     }
-    total
 }
 
-/// Counts `added` bytes written to `kept` in `dir`, and evicts when the directory passes `limit`.
-fn account(dir: &Path, kept: &Path, added: u64, limit: u64) {
-    let mut tracked = TRACKED.lock();
-    let known = match tracked.as_mut() {
-        Some((tracked_dir, total)) if tracked_dir.as_path() == dir => {
-            *total = total.saturating_add(added);
-            Some(*total)
-        }
-        _ => None,
-    };
-    let total = match known {
-        Some(total) => total,
-        // First write to this directory in this process: measure it (the new file included).
-        None => {
-            let total = cache_files(dir).iter().map(|(_, len, _)| *len).sum();
-            *tracked = Some((dir.to_path_buf(), total));
-            total
-        }
-    };
+/// Measures `dir` on disk after writing `kept`, and evicts when the directory passes `limit`
+/// (ADR-13886). Reading the directory instead of trusting a process-local counter captures files
+/// written or removed by other processes and reflects replacements in place.
+fn account(dir: &Path, kept: &Path, limit: u64) {
+    let _guard = EVICT_LOCK.lock();
+    let files = cache_files(dir);
+    let total = files
+        .iter()
+        .fold(0u64, |acc, (_, len, _)| acc.saturating_add(*len));
     if total > limit {
-        let left = evict(dir, kept, limit - limit / 4);
-        *tracked = Some((dir.to_path_buf(), left));
+        evict(files, total, kept, limit - limit / 4);
     }
 }
 
@@ -283,7 +270,7 @@ impl Entry {
         ));
         if std::fs::write(&tmp, &data).is_ok() && std::fs::rename(&tmp, &self.path).is_ok() {
             WRITES.fetch_add(1, Ordering::Relaxed);
-            account(dir, &self.path, size, limit);
+            account(dir, &self.path, limit);
         } else {
             let _ = std::fs::remove_file(&tmp);
         }

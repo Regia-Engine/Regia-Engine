@@ -35,6 +35,24 @@ pub struct NodeCurve<T> {
     pub interpolation: NodeInterpolation,
 }
 
+impl<T: Copy> NodeCurve<T> {
+    /// Multiplies every key time by `scale`; for cubic splines the in and out tangents of each
+    /// key are slopes per second, so they are multiplied by `1 / scale` through `mul`.
+    fn time_scale(&mut self, scale: f32, mul: impl Fn(T, f32) -> T) {
+        for time in &mut self.times {
+            *time *= scale;
+        }
+        if self.interpolation == NodeInterpolation::CubicSpline && scale != 0.0 {
+            let inv = 1.0 / scale;
+            for (index, value) in self.values.iter_mut().enumerate() {
+                if index % 3 != 1 {
+                    *value = mul(*value, inv);
+                }
+            }
+        }
+    }
+}
+
 impl<T> NodeCurve<T> {
     fn validate_shape(&self) -> Result<(), String> {
         let stride = if self.interpolation == NodeInterpolation::CubicSpline {
@@ -363,6 +381,26 @@ impl NodeAnimation {
             });
         }
         Ok(())
+    }
+
+    /// The same body played `scale` times as long: the time range and every key time are
+    /// multiplied by `scale`, and cubic-spline tangents (per-second slopes) divided by it.
+    pub(crate) fn time_scaled(&self, scale: f32) -> Self {
+        let mut scaled = self.clone();
+        scaled.start *= scale;
+        scaled.end *= scale;
+        for node in &mut scaled.nodes {
+            if let Some(curve) = &mut node.translations {
+                curve.time_scale(scale, |v, k| v * k);
+            }
+            if let Some(curve) = &mut node.rotations {
+                curve.time_scale(scale, |q, k| Quat::from_xyzw(q.x * k, q.y * k, q.z * k, q.w * k));
+            }
+            if let Some(curve) = &mut node.scales {
+                curve.time_scale(scale, |v, k| v * k);
+            }
+        }
+        scaled
     }
 
     pub(crate) fn slice(&self, start: f32, end: f32) -> Self {

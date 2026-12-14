@@ -210,7 +210,19 @@ fn byte_and_message_caps_hold_and_checkpoint_loss_refuses_clean() {
     assert!(!text.contains("fits"), "{text}");
     assert!(!text.contains(&long), "{text}");
     assert!(!log.directory().join("world.hash").exists());
+    let directory = log.directory().to_owned();
     drop(log);
+    // `finish` refused the saturated queue without waiting, so the worker can still be inside the
+    // released sink write here; `drop` leaves it holding the session lease until it exits, and
+    // recovery skips a session whose lease is held.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while lease_is_held(&directory) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the detached worker releases the session lease"
+        );
+        thread::sleep(std::time::Duration::from_millis(5));
+    }
     let next = PeerLog::create(&root, "002", 3, SessionOptions::default()).expect("recover");
     let found = next.recovered().expect("checkpoint loss is unclean evidence");
     assert_eq!(found.session, "001-peer3");
@@ -382,4 +394,318 @@ fn an_async_checkpoint_write_failure_preserves_bytes_and_refuses_clean() {
     assert!(log.finish().is_err());
     assert!(!log.directory().join("clean").exists());
     assert!(log.diagnostics().incomplete);
+}
+
+/// KI-CR-001: a full async queue bounds drop/flush/finish on the queued-record counter (not a
+/// clock) and drop records dropped records instead of draining the whole stalled queue.
+#[test]
+fn ki_cr_001_flush_bounds_on_queue_depth() {
+    use std::sync::atomic::AtomicUsize;
+
+    struct CountingStallSink {
+        entered: Mutex<Option<Sender<()>>>,
+        release: Mutex<Option<Receiver<()>>>,
+        writes: Arc<AtomicUsize>,
+        armed: AtomicBool,
+    }
+
+    impl Write for CountingStallSink {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            self.writes.fetch_add(1, Ordering::SeqCst);
+            if !self.armed.swap(true, Ordering::SeqCst) {
+                if let Some(entered) = self.entered.lock().unwrap_or_else(|err| err.into_inner()).take() {
+                    let _ = entered.send(());
+                }
+                if let Some(release) = self.release.lock().unwrap_or_else(|err| err.into_inner()).take() {
+                    let _ = release.recv();
+                }
+            }
+            Ok(data.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let root = TempDir::new("ki-cr-001-queue-bound");
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let writes = Arc::new(AtomicUsize::new(0));
+    let sink = CountingStallSink {
+        entered: Mutex::new(Some(entered_tx)),
+        release: Mutex::new(Some(release_rx)),
+        writes: Arc::clone(&writes),
+        armed: AtomicBool::new(false),
+    };
+    let start_cursor = regia_core::log::ring::recent(&regia_core::log::ring::LogQuery::default()).1;
+    let log = PeerLog::create_with_log_sink(
+        &root,
+        "ki-cr-001",
+        77,
+        bounds(4, 64 * 1024, 4 * 1024),
+        Box::new(sink),
+    )
+    .expect("create");
+    entered_rx.recv().expect("worker entered stalled write");
+    // Fill the remaining 3 queue slots (total queued_records == 4 == max_records) and overflow by 1.
+    for i in 0..4 {
+        log.line_at(i + 1, tracing::Level::INFO, "net", format_args!("msg-{i}"))
+            .expect("enqueue or drop");
+    }
+    let full = log.diagnostics();
+    assert_eq!(full.queued_records, 4, "queue must be full");
+    assert_eq!(full.dropped_lines, 1, "5th line dropped on full queue");
+
+    // Bound flush and finish by a queued-record counter (2 < 4 queued records): both must return
+    // WouldBlock immediately without waiting on the stalled sink.
+    log.set_drain_bound(2);
+    assert_eq!(log.drain_bound(), 2);
+    let flush_err = log
+        .flush()
+        .expect_err("flush must bound wait when queued records exceed drain bound");
+    assert_eq!(flush_err.kind(), io::ErrorKind::WouldBlock);
+    assert_eq!(writes.load(Ordering::SeqCst), 1);
+
+    let finish_err = log
+        .finish()
+        .expect_err("finish must bound wait when queued records exceed drain bound");
+    assert_eq!(finish_err.kind(), io::ErrorKind::WouldBlock);
+    assert_eq!(writes.load(Ordering::SeqCst), 1);
+    assert!(log.diagnostics().incomplete);
+    assert!(!log.directory().join("clean").exists());
+
+    // Drop while the sink is STILL stalled: must return without waiting for release_tx, drop all
+    // remaining queued records + the in-flight record, and publish the dropped count.
+    drop(log);
+    assert_eq!(
+        writes.load(Ordering::SeqCst),
+        1,
+        "drop must not wait on or drain remaining queued records through a stalled sink"
+    );
+    // Now release the detached worker so it exits cleanly before process exit.
+    let _ = release_tx.send(());
+
+    let page = regia_core::log::ring::page(&regia_core::log::ring::LogQuery {
+        since: Some(start_cursor),
+        target: Some(regia_core::log::session::PEER_ASYNC_TARGET.into()),
+        session: Some("ki-cr-001".into()),
+        peer: Some(77),
+        ..regia_core::log::ring::LogQuery::default()
+    });
+    let dropped_reported = page.records.iter().any(|rec| {
+        rec.completeness
+            .as_ref()
+            .and_then(|c| c.dropped_lines)
+            .is_some_and(|n| n >= 4)
+    });
+    assert!(
+        dropped_reported,
+        "drop must publish the dropped record count to peer_async ring: {:?}",
+        page.records
+    );
+    assert_eq!(
+        writes.load(Ordering::SeqCst),
+        1,
+        "detached worker must not process dropped records after unblocking"
+    );
+
+    // When queued records stay within the drain bound, flush and finish succeed normally.
+    let ok_log =
+        PeerLog::create(&root, "ki-cr-001-ok", 78, bounds(4, 64 * 1024, 4 * 1024)).expect("create ok log");
+    ok_log.set_drain_bound(4);
+    ok_log
+        .line_at(1, tracing::Level::INFO, "net", format_args!("fits-bound"))
+        .expect("enqueue");
+    ok_log.flush().expect("flush within drain bound");
+    ok_log.finish().expect("finish within drain bound");
+    assert!(ok_log.directory().join("clean").exists());
+}
+
+/// Stalls its first write until released. Dropping it reports on `dropped`; the worker drops its
+/// writers only after it released the session lease.
+struct LeaseProbeSink {
+    entered: Option<Sender<()>>,
+    release: Option<Receiver<()>>,
+    dropped: Sender<()>,
+    writes: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Write for LeaseProbeSink {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        self.writes.fetch_add(1, Ordering::SeqCst);
+        if let Some(entered) = self.entered.take() {
+            let _ = entered.send(());
+            if let Some(release) = self.release.take() {
+                let _ = release.recv();
+            }
+        }
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Drop for LeaseProbeSink {
+    fn drop(&mut self) {
+        let _ = self.dropped.send(());
+    }
+}
+
+struct LeaseProbe {
+    sink: LeaseProbeSink,
+    entered: Receiver<()>,
+    release: Sender<()>,
+    dropped: Receiver<()>,
+    writes: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+fn lease_probe() -> LeaseProbe {
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let (dropped_tx, dropped_rx) = mpsc::channel();
+    let writes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    LeaseProbe {
+        sink: LeaseProbeSink {
+            entered: Some(entered_tx),
+            release: Some(release_rx),
+            dropped: dropped_tx,
+            writes: Arc::clone(&writes),
+        },
+        entered: entered_rx,
+        release: release_tx,
+        dropped: dropped_rx,
+        writes,
+    }
+}
+
+fn lease_is_held(directory: &std::path::Path) -> bool {
+    let probe = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(directory.join("active.lock"))
+        .expect("open lease file");
+    match probe.try_lock() {
+        Ok(()) => false,
+        Err(std::fs::TryLockError::WouldBlock) => true,
+        Err(std::fs::TryLockError::Error(err)) => panic!("lease probe failed: {err}"),
+    }
+}
+
+/// KI-CR-001: with the default drain bound, `flush` and `finish` refuse a saturated queue behind a
+/// stalled sink instead of waiting for it; `flush_bounded(usize::MAX)` still drains a full queue
+/// once the sink moves.
+#[test]
+fn ki_cr_001_default_flush_refuses_a_saturated_queue_behind_a_stalled_sink() {
+    let root = TempDir::new("ki-cr-001-saturated");
+    let probe = lease_probe();
+    let log = PeerLog::create_with_log_sink(
+        &root,
+        "ki-cr-001-sat",
+        79,
+        bounds(4, 64 * 1024, 4 * 1024),
+        Box::new(probe.sink),
+    )
+    .expect("create");
+    probe
+        .entered
+        .recv()
+        .expect("worker entered the stalled begin-line write");
+    // The begin line is in flight; three more lines fill the queue to max_records.
+    for i in 0..3 {
+        log.line_at(i + 1, tracing::Level::INFO, "net", format_args!("msg-{i}"))
+            .expect("enqueue");
+    }
+    let full = log.diagnostics();
+    assert_eq!(full.queued_records, 4, "queue must be saturated");
+    assert_eq!(full.dropped_lines, 0);
+    assert_eq!(log.drain_bound(), 3, "default bound is one below max_records");
+
+    let flush_err = log
+        .flush()
+        .expect_err("default flush must not wait on a saturated queue behind a stalled sink");
+    assert_eq!(flush_err.kind(), io::ErrorKind::WouldBlock);
+    assert_eq!(probe.writes.load(Ordering::SeqCst), 1);
+    assert!(
+        !log.diagnostics().incomplete,
+        "a refused flush does not mark the session"
+    );
+
+    // The sink moves: an explicit unbounded flush drains the full queue.
+    probe.release.send(()).expect("release");
+    log.flush_bounded(usize::MAX)
+        .expect("unbounded flush drains a full healthy queue");
+    let drained = log.diagnostics();
+    assert_eq!(drained.queued_records, 0);
+    assert_eq!(drained.written_records, 4);
+    assert_eq!(probe.writes.load(Ordering::SeqCst), 4);
+    log.finish().expect("finish once drained");
+    assert!(log.directory().join("clean").exists());
+}
+
+/// KI-CR-001: `finish` with the default bound refuses a saturated stalled queue, marks the session
+/// incomplete and does not publish `clean`.
+#[test]
+fn ki_cr_001_default_finish_refuses_a_saturated_queue_behind_a_stalled_sink() {
+    let root = TempDir::new("ki-cr-001-saturated-finish");
+    let probe = lease_probe();
+    let log = PeerLog::create_with_log_sink(
+        &root,
+        "ki-cr-001-satf",
+        80,
+        bounds(2, 64 * 1024, 4 * 1024),
+        Box::new(probe.sink),
+    )
+    .expect("create");
+    probe
+        .entered
+        .recv()
+        .expect("worker entered the stalled begin-line write");
+    log.line_at(1, tracing::Level::INFO, "net", format_args!("queued"))
+        .expect("enqueue");
+    assert_eq!(log.diagnostics().queued_records, 2);
+    assert_eq!(log.drain_bound(), 1, "default bound is one below max_records");
+    let err = log
+        .finish()
+        .expect_err("default finish must not wait on a saturated queue behind a stalled sink");
+    assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+    assert!(log.diagnostics().incomplete);
+    assert!(!log.directory().join("clean").exists());
+    probe.release.send(()).expect("release");
+}
+
+/// KI-CR-001: dropping a log whose worker is inside a stalled write returns without waiting, and
+/// the session lease (`active.lock`) stays locked until that worker has exited, so recovery cannot
+/// claim a log the detached worker is still writing.
+#[test]
+fn ki_cr_001_drop_keeps_the_session_lease_until_a_detached_worker_exits() {
+    let root = TempDir::new("ki-cr-001-lease");
+    let probe = lease_probe();
+    let log = PeerLog::create_with_log_sink(
+        &root,
+        "ki-cr-001-lease",
+        81,
+        bounds(8, 64 * 1024, 4 * 1024),
+        Box::new(probe.sink),
+    )
+    .expect("create");
+    probe
+        .entered
+        .recv()
+        .expect("worker entered the stalled begin-line write");
+    let directory = log.directory().to_owned();
+    drop(log);
+    assert!(
+        lease_is_held(&directory),
+        "drop released the session lease while the detached worker was still writing"
+    );
+    probe.release.send(()).expect("release");
+    probe.dropped.recv().expect("detached worker exited");
+    assert!(
+        !lease_is_held(&directory),
+        "the detached worker releases the lease when it exits"
+    );
+    assert!(!directory.join("clean").exists());
 }

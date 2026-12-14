@@ -41,8 +41,36 @@ use crate::viewport_agent::Handler;
 /// The egui temp-data key the panels publish [`PaneNav`] under.
 const PANE_NAV_KEY: &str = "regia_editor.spacemouse_pane_nav";
 
-/// The editor's pitch limit, shared with mouse orbit (spec 29 § 5b).
-const PITCH_LIMIT: f32 = 1.45;
+/// Minimum zoom scale enforced on node-graph canvases (matching `egui_snarl`'s default).
+pub const GRAPH_MIN_SCALE: f32 = 0.2;
+
+/// Maximum zoom scale enforced on node-graph canvases (matching `egui_snarl`'s default).
+pub const GRAPH_MAX_SCALE: f32 = 2.0;
+
+/// The egui temp-data key storing a graph canvas's last screen rectangle.
+const GRAPH_RECT_KEY: &str = "regia_editor.spacemouse_graph_rect";
+
+/// The egui temp-data key tracking the last frame each canvas consumed SpaceMouse motion.
+const CANVAS_FRAME_KEY: &str = "regia_editor.spacemouse_canvas_frame";
+
+/// The egui temp-data key listing finite 2D canvas rects drawn in the current or previous frame,
+/// so the 3D viewport does not also orbit/fly when the pointer rests over a 2D graph or designer
+/// canvas.
+const CANVAS_RECTS_KEY: &str = "regia_editor.spacemouse_canvas_rects";
+
+/// Whether the pointer currently rests over a 2D SpaceMouse canvas drawn in the current or
+/// previous egui frame.
+pub(crate) fn pointer_over_canvas(ctx: &egui::Context) -> bool {
+    let Some(pos) = ctx.input(|i| i.pointer.hover_pos()) else {
+        return false;
+    };
+    let min_frame = ctx.cumulative_frame_nr().saturating_sub(1);
+    let key = egui::Id::new(CANVAS_RECTS_KEY);
+    ctx.data(|d| {
+        d.get_temp::<Vec<(u64, egui::Rect)>>(key)
+            .is_some_and(|rects| rects.iter().any(|&(f, r)| f >= min_frame && r.contains(pos)))
+    })
+}
 
 /// SpaceMouse fly mode for the perspective viewports (`editor.spacemouse_panes { fly }` and the
 /// viewport toolbar). Off by default: the cap orbits, and flies only while the fly chord is held.
@@ -95,17 +123,24 @@ fn pane_fit(world: &mut World, frame: u64) -> bool {
     fit
 }
 
+/// The editor's pitch limit, shared with mouse orbit (spec 29 § 5b).
+const PITCH_LIMIT: f32 = 1.45;
+
 impl PaneNav {
-    /// The input in `world`, or `None` without the SpaceMouse plugin.
+    /// The input in `world`, or `None` without the SpaceMouse plugin or when disabled.
     #[must_use]
     pub fn read(world: &World) -> Option<Self> {
         let state = *world.get_resource::<SpaceMouseState>()?;
+        let config = world
+            .get_resource::<regia_input::InputConfig>()
+            .map(|c| c.spacemouse)
+            .unwrap_or_default();
+        if !config.enabled {
+            return None;
+        }
         Some(Self {
             state,
-            config: world
-                .get_resource::<regia_input::InputConfig>()
-                .map(|c| c.spacemouse)
-                .unwrap_or_default(),
+            config,
             toggles: world.get_resource::<SpaceMouseNav>().copied().unwrap_or_default(),
             fit: false,
         })
@@ -256,11 +291,18 @@ pub fn timeline_in_widget(
     Some(playhead)
 }
 
+/// The Fly delta for the editor camera using an explicit fly speed `speed` (for example
+/// `ViewportNav::fly_speed`, which includes distance scaling).
+#[must_use]
+pub fn fly_delta_with_speed(nav: &PaneNav, camera: &EditorCamera, speed: f32, dt: f32) -> NavDelta {
+    nav.step(NavContext::fly(speed).with_pitch(camera.pitch), dt)
+}
+
 /// The Fly delta for the editor camera: [`nav::step`] in fly mode with the camera's fly speed as
 /// the scene scale (so full deflection moves at [`EditorCamera::speed`]) and its pitch.
 #[must_use]
 pub fn fly_delta(nav: &PaneNav, camera: &EditorCamera, dt: f32) -> NavDelta {
-    nav.step(NavContext::fly(camera.speed).with_pitch(camera.pitch), dt)
+    fly_delta_with_speed(nav, camera, camera.speed, dt)
 }
 
 /// Applies a Fly delta to the editor camera: the eye moves by `translate` (view space: x right,
@@ -285,18 +327,246 @@ pub fn apply_fly(camera: &mut EditorCamera, delta: &NavDelta) {
     camera.target = eye - offset * camera.distance;
 }
 
-/// One Fly frame for the editor camera. Returns the delta it applied.
-pub fn fly_step(nav: &PaneNav, camera: &mut EditorCamera, dt: f32) -> NavDelta {
-    let delta = fly_delta(nav, camera, dt);
+/// One Fly frame for the editor camera at effective speed `speed`. Returns the delta it applied.
+pub fn fly_step_with_speed(nav: &PaneNav, camera: &mut EditorCamera, speed: f32, dt: f32) -> NavDelta {
+    let delta = fly_delta_with_speed(nav, camera, speed, dt);
     apply_fly(camera, &delta);
     delta
+}
+
+/// One Fly frame for the editor camera. Returns the delta it applied.
+pub fn fly_step(nav: &PaneNav, camera: &mut EditorCamera, dt: f32) -> NavDelta {
+    fly_step_with_speed(nav, camera, camera.speed, dt)
+}
+
+/// Shared View2D SpaceMouse motion for 2D editor canvases (UI designer and node graphs):
+/// center-anchored zoom and screen-space pan derived from [`nav::step`] in `NavMode::View2D`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CanvasMotion {
+    /// Screen-space content translation in egui points (`+x` right, `+y` down).
+    pub pan: egui::Vec2,
+    /// Extent multiplier from [`nav::step`] (`< 1` zooms in, `> 1` zooms out).
+    pub zoom: f32,
+    /// Screen-space anchor (canvas center) preserved by zoom before panning.
+    pub anchor: egui::Pos2,
+}
+
+impl CanvasMotion {
+    /// No-op motion.
+    pub const IDENTITY: Self = Self {
+        pan: egui::Vec2::ZERO,
+        zoom: 1.0,
+        anchor: egui::Pos2::ZERO,
+    };
+
+    /// Whether this motion changes pan or zoom.
+    #[must_use]
+    pub fn is_active(&self) -> bool {
+        self.pan != egui::Vec2::ZERO || (self.zoom.is_finite() && self.zoom > 0.0 && self.zoom != 1.0)
+    }
+
+    /// Computes canvas motion from `PaneNav` over `rect` for step `dt`.
+    /// Returns [`Self::IDENTITY`] when disabled, while the Object tool is active, or when `rect`
+    /// has non-finite bounds.
+    #[must_use]
+    pub fn from_pane_nav(nav: &PaneNav, rect: egui::Rect, dt: f32) -> Self {
+        if !nav.config.enabled
+            || nav.toggles.object_tool
+            || !rect.is_finite()
+            || rect.width() <= 0.0
+            || rect.height() <= 0.0
+        {
+            return Self::IDENTITY;
+        }
+        let extent = rect.height().max(1.0);
+        let delta = nav.step(NavContext::view2d(extent), dt);
+        Self {
+            pan: egui::vec2(-delta.pan.x, delta.pan.y),
+            zoom: delta.zoom,
+            anchor: rect.center(),
+        }
+    }
+
+    /// Computes canvas motion directly from `world` over `rect` for step `dt`.
+    /// Returns [`Self::IDENTITY`] without a SpaceMouse state, when disabled, or while the Object
+    /// tool is active.
+    #[must_use]
+    pub fn from_world(world: &World, rect: egui::Rect, dt: f32) -> Self {
+        let Some(nav) = PaneNav::read(world) else {
+            return Self::IDENTITY;
+        };
+        Self::from_pane_nav(&nav, rect, dt)
+    }
+
+    /// Reads published SpaceMouse motion for a 2D canvas (`ui_designer` or a node graph) when
+    /// hovered and eligible to navigate. Enforces: enabled UI, non-sizing pass, no text focus, no
+    /// open popup, no covering modal/layer, object tool off, and at most one application per egui
+    /// frame (preventing double-application across repeated passes).
+    #[must_use]
+    pub fn from_published(
+        ui: &egui::Ui,
+        canvas_id: egui::Id,
+        rect: egui::Rect,
+        allow_transformed_sublayer: bool,
+    ) -> Option<Self> {
+        if ui.is_sizing_pass() || !ui.is_enabled() {
+            return None;
+        }
+        let ctx = ui.ctx();
+        let frame = ctx.cumulative_frame_nr();
+        if rect.is_finite() && rect.width() > 0.0 && rect.height() > 0.0 {
+            let min_frame = frame.saturating_sub(1);
+            let rects_key = egui::Id::new(CANVAS_RECTS_KEY);
+            ctx.data_mut(|d| {
+                let mut rects = d
+                    .get_temp::<Vec<(u64, egui::Rect)>>(rects_key)
+                    .unwrap_or_default();
+                rects.retain(|&(f, _)| f >= min_frame);
+                rects.push((frame, rect));
+                d.insert_temp(rects_key, rects);
+            });
+        }
+        if ctx.egui_wants_keyboard_input() || ctx.any_popup_open() {
+            return None;
+        }
+        if !canvas_hovered(ui, rect, allow_transformed_sublayer) {
+            return None;
+        }
+        let nav = PaneNav::published(ctx)?;
+        if !nav.config.enabled || nav.toggles.object_tool || !nav.deflected() {
+            return None;
+        }
+        let dt = ui.input(|i| i.stable_dt);
+        let motion = Self::from_pane_nav(&nav, rect, dt);
+        if !motion.is_active() {
+            return None;
+        }
+        let frame_key = egui::Id::new((CANVAS_FRAME_KEY, canvas_id));
+        let already = ctx.data(|d| d.get_temp::<u64>(frame_key));
+        if already == Some(frame) {
+            return None;
+        }
+        ctx.data_mut(|d| d.insert_temp(frame_key, frame));
+        ctx.request_repaint();
+        Some(motion)
+    }
+
+    /// Reads published SpaceMouse motion for a node-graph canvas identified by `canvas_id`, using
+    /// the screen rectangle `ui` is about to allocate for the canvas (`ui.available_rect_before_wrap()`
+    /// clipped to the visible viewport) and recognizing the widget's transformed sublayer when
+    /// checking hover.
+    #[must_use]
+    pub fn for_graph_canvas(ui: &egui::Ui, canvas_id: egui::Id) -> Option<Self> {
+        let rect = ui
+            .available_rect_before_wrap()
+            .intersect(ui.clip_rect())
+            .intersect(ui.ctx().content_rect());
+        if rect.is_finite() && rect.width() > 0.0 && rect.height() > 0.0 {
+            ui.ctx()
+                .data_mut(|d| d.insert_temp(egui::Id::new((GRAPH_RECT_KEY, canvas_id)), rect));
+        }
+        Self::from_published(ui, canvas_id, rect, true)
+    }
+
+    /// Applies center-anchored zoom (clamped to [`GRAPH_MIN_SCALE`]..=[`GRAPH_MAX_SCALE`]) and
+    /// pan to a node-graph `TSTransform`.
+    pub fn apply_transform(&self, transform: &mut egui::emath::TSTransform) {
+        self.apply_transform_clamped(transform, GRAPH_MIN_SCALE, GRAPH_MAX_SCALE);
+    }
+
+    /// Applies center-anchored zoom clamped to `min_scale..=max_scale` and pan to `transform`.
+    pub fn apply_transform_clamped(
+        &self,
+        transform: &mut egui::emath::TSTransform,
+        min_scale: f32,
+        max_scale: f32,
+    ) {
+        if !self.is_active()
+            || !self.pan.is_finite()
+            || !self.anchor.is_finite()
+            || !transform.scaling.is_finite()
+            || transform.scaling <= 0.0
+            || !transform.translation.is_finite()
+        {
+            return;
+        }
+        if self.zoom.is_finite() && self.zoom > 0.0 && self.zoom != 1.0 {
+            let new_scaling = (transform.scaling / self.zoom).clamp(min_scale, max_scale);
+            let ratio = new_scaling / transform.scaling;
+            let anchor = self.anchor.to_vec2();
+            transform.translation = anchor - (anchor - transform.translation) * ratio;
+            transform.scaling = new_scaling;
+        }
+        transform.translation += self.pan;
+    }
+
+    /// Applies center-anchored zoom and pan to the UI designer's [`crate::ui_designer_canvas::CanvasView`].
+    pub fn apply_designer_view(
+        &self,
+        view: &mut crate::ui_designer_canvas::CanvasView,
+        avail: [f32; 2],
+        frame: [f32; 2],
+    ) {
+        if !self.is_active() {
+            return;
+        }
+        if self.zoom.is_finite() && self.zoom > 0.0 && self.zoom != 1.0 {
+            view.zoom_about(avail, frame, [avail[0] * 0.5, avail[1] * 0.5], 1.0 / self.zoom);
+        }
+        if self.pan != egui::Vec2::ZERO {
+            if view.zoom.is_none() {
+                view.zoom = Some(view.scale(avail, frame));
+            }
+            view.pan[0] += self.pan.x;
+            view.pan[1] += self.pan.y;
+        }
+    }
+}
+
+/// Records the rendered screen rectangle of a graph canvas so callers and tests can query its
+/// last screen bounds.
+pub fn record_graph_canvas(ctx: &egui::Context, canvas_id: egui::Id, rect: egui::Rect) {
+    let rect = rect.intersect(ctx.content_rect());
+    if rect.is_finite() && rect.width() > 0.0 && rect.height() > 0.0 {
+        ctx.data_mut(|d| d.insert_temp(egui::Id::new((GRAPH_RECT_KEY, canvas_id)), rect));
+    }
+}
+
+/// Whether the pointer hovers `rect` on `ui`'s layer (or, for node graphs, on a transformed
+/// sublayer at the same order) without being obscured by a higher layer, popup, or sibling window.
+fn canvas_hovered(ui: &egui::Ui, rect: egui::Rect, allow_transformed_sublayer: bool) -> bool {
+    let ctx = ui.ctx();
+    let Some(pos) = ctx.input(|i| i.pointer.hover_pos()) else {
+        return false;
+    };
+    if !rect.contains(pos) {
+        return false;
+    }
+    let parent = ui.layer_id();
+    match ctx.layer_id_at(pos) {
+        None => true,
+        Some(layer) if layer == parent => true,
+        Some(layer)
+            if allow_transformed_sublayer
+                && layer.order == parent.order
+                && ctx.layer_transform_to_global(layer).is_some() =>
+        {
+            true
+        }
+        Some(_) => false,
+    }
 }
 
 /// The navigation mode of each editor pane that reads the SpaceMouse.
 fn pane_modes(fly: bool) -> Value {
     json!([
         { "pane": "viewport_perspective", "mode": if fly { "fly" } else { "orbit" }, "fly_chord": "fly" },
-        { "pane": "viewport_ortho", "mode": "orbit" },
+        { "pane": "viewport_ortho", "mode": "view2d" },
+        { "pane": "ui_designer", "mode": "view2d" },
+        { "pane": "material_graph", "mode": "view2d" },
+        { "pane": "procedural_graph", "mode": "view2d" },
+        { "pane": "logic_graph", "mode": "view2d" },
+        { "pane": "animation_graph", "mode": "view2d" },
         { "pane": "anim_clip_timeline", "mode": "timeline" },
         { "pane": "anim_clip_curves", "mode": "view2d" },
         { "pane": "sequence_curves", "mode": "view2d" },
@@ -355,6 +625,7 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
     )]
 }
 
+#[cfg(not(target_os = "android"))]
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -583,5 +854,438 @@ mod tests {
             err.data.as_ref().and_then(|d| d["reason"].as_str()),
             Some("spacemouse_bad_fly")
         );
+    }
+
+    #[test]
+    fn spacemouse_recorded_reports_pan_and_zoom_graph_canvases() {
+        use regia_input::spacemouse::report::DeviceDecoder;
+        // Split report shape: right, push away, lift. Rotation has no effect in View2D.
+        let mut decoder = DeviceDecoder::new(None, 0xC635);
+        decoder.feed(&[1, 0x5e, 1, 0xa2, 0xfe, 0xa2, 0xfe]);
+        decoder.feed(&[2, 0x5e, 1, 0x5e, 1, 0x5e, 1]);
+        let mut world = World::new();
+        world.insert_resource(decoder.state());
+        for name in ["material", "procedural", "logic", "animation"] {
+            let rect = egui::Rect::from_min_size(egui::pos2(30.0, 50.0), egui::vec2(800.0, 600.0));
+            let mut transform = egui::emath::TSTransform::IDENTITY;
+            let before_center = transform.inverse() * rect.center();
+            let motion = CanvasMotion::from_world(&world, rect, 0.1);
+            motion.apply_transform(&mut transform);
+            assert!(transform.scaling > 1.0, "{name}: push away zooms in");
+            let expected = rect.center() + egui::vec2(-60.0, 60.0);
+            assert!(
+                (transform * before_center - expected).length() < 0.001,
+                "{name}: right and lift pan the view; center-anchored zoom does not drift"
+            );
+        }
+        // Graph zoom keeps the widget's 0.2..=2.0 bounds.
+        let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
+        let mut zoomed = egui::emath::TSTransform::IDENTITY;
+        let motion = CanvasMotion::from_world(&world, rect, 0.1);
+        for _ in 0..100 {
+            motion.apply_transform(&mut zoomed);
+        }
+        assert!((zoomed.scaling - GRAPH_MAX_SCALE).abs() < 1e-5);
+        let mut out_decoder = DeviceDecoder::new(None, 0xC635);
+        out_decoder.feed(&[1, 0, 0, 0x5e, 1, 0, 0]);
+        world.insert_resource(out_decoder.state());
+        let zoom_out = CanvasMotion::from_world(&world, rect, 0.1);
+        for _ in 0..200 {
+            zoom_out.apply_transform(&mut zoomed);
+        }
+        assert!((zoomed.scaling - GRAPH_MIN_SCALE).abs() < 1e-5);
+    }
+
+    #[test]
+    fn spacemouse_disabled_and_object_tool_leave_canvases_alone() {
+        use regia_input::spacemouse::report::DeviceDecoder;
+        let mut decoder = DeviceDecoder::new(None, 0xC635);
+        decoder.feed(&[1, 0x5e, 1, 0xa2, 0xfe, 0xa2, 0xfe]);
+        let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
+
+        // SpaceMouse disabled in InputConfig.
+        let mut world = World::new();
+        world.insert_resource(decoder.state());
+        let mut cfg = regia_input::InputConfig::default();
+        cfg.spacemouse.enabled = false;
+        world.insert_resource(cfg);
+        assert_eq!(
+            CanvasMotion::from_world(&world, rect, 0.1),
+            CanvasMotion::IDENTITY
+        );
+
+        // Object tool on.
+        let mut world = World::new();
+        world.insert_resource(decoder.state());
+        world.insert_resource(SpaceMouseNav {
+            object_tool: true,
+            ..SpaceMouseNav::default()
+        });
+        assert_eq!(
+            CanvasMotion::from_world(&world, rect, 0.1),
+            CanvasMotion::IDENTITY
+        );
+
+        // Disabled egui widget scope.
+        let mut world = World::new();
+        world.insert_resource(decoder.state());
+        let ctx = egui::Context::default();
+        let mut seen = None;
+        let input = egui::RawInput {
+            screen_rect: Some(rect),
+            events: vec![egui::Event::PointerMoved(rect.center())],
+            predicted_dt: 0.1,
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| {
+            PaneNav::publish(ui.ctx(), &mut world);
+            ui.add_enabled_ui(false, |ui| {
+                seen = CanvasMotion::from_published(ui, egui::Id::new("disabled-canvas"), rect, true);
+            });
+        });
+        out.textures_delta.clear();
+        assert_eq!(seen, None, "disabled controls leave canvases alone");
+    }
+
+    #[test]
+    fn spacemouse_canvas_focus_and_repeated_passes_are_gated() {
+        use regia_input::spacemouse::report::DeviceDecoder;
+        let mut decoder = DeviceDecoder::new(None, 0xC635);
+        decoder.feed(&[1, 0x5e, 1, 0xa2, 0xfe, 0xa2, 0xfe]);
+        let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
+        let mut world = World::new();
+        world.insert_resource(decoder.state());
+        let ctx = egui::Context::default();
+        let canvas_id = egui::Id::new("gated-canvas");
+
+        // Repeated calls in the same frame consume motion at most once.
+        let input = egui::RawInput {
+            screen_rect: Some(rect),
+            events: vec![egui::Event::PointerMoved(rect.center())],
+            predicted_dt: 0.1,
+            ..Default::default()
+        };
+        let (mut first, mut second) = (None, None);
+        let mut out = ctx.run_ui(input.clone(), |ui| {
+            PaneNav::publish(ui.ctx(), &mut world);
+            first = CanvasMotion::from_published(ui, canvas_id, rect, true);
+            second = CanvasMotion::from_published(ui, canvas_id, rect, true);
+        });
+        out.textures_delta.clear();
+        assert!(first.is_some(), "first pass in a frame navigates");
+        assert_eq!(
+            second, None,
+            "repeated pass in the same frame does not double-apply"
+        );
+
+        // Text edit focus blocks canvas navigation.
+        let mut text = String::from("hello");
+        let mut during_text = None;
+        let mut out = ctx.run_ui(input.clone(), |ui| {
+            PaneNav::publish(ui.ctx(), &mut world);
+            let resp = ui.text_edit_singleline(&mut text);
+            resp.request_focus();
+        });
+        out.textures_delta.clear();
+        let mut out = ctx.run_ui(input.clone(), |ui| {
+            PaneNav::publish(ui.ctx(), &mut world);
+            let _ = ui.text_edit_singleline(&mut text);
+            during_text = CanvasMotion::from_published(ui, canvas_id, rect, true);
+        });
+        out.textures_delta.clear();
+        assert_eq!(during_text, None, "text focus blocks canvas navigation");
+
+        // Foreground modal covering the pointer blocks canvas navigation.
+        let ctx2 = egui::Context::default();
+        let draw_with_modal = |world: &mut World| -> Option<CanvasMotion> {
+            let mut got = None;
+            let mut out = ctx2.run_ui(input.clone(), |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    PaneNav::publish(ui.ctx(), world);
+                    got = CanvasMotion::from_published(ui, canvas_id, rect, true);
+                });
+                egui::Modal::new(egui::Id::new("blocking-modal")).show(ui.ctx(), |ui| {
+                    ui.label("Modal");
+                });
+            });
+            out.textures_delta.clear();
+            got
+        };
+        let _ = draw_with_modal(&mut world);
+        let under_modal = draw_with_modal(&mut world);
+        assert_eq!(under_modal, None, "modal layer blocks canvas navigation");
+    }
+
+    #[test]
+    fn spacemouse_agent_injection_reaches_2d_and_fly_adapters() {
+        use regia_agent::{LocalReply, call_local};
+        use regia_app::prelude::App;
+        use regia_input::spacemouse::{FakeSpaceMouse, SpaceMousePlugin};
+
+        let mut app = App::new();
+        app.add_plugins(SpaceMousePlugin::with_backend(
+            FakeSpaceMouse::default().backend(),
+        ));
+        let reply = call_local(
+            app.world_mut(),
+            "input.spacemouse_inject",
+            json!({
+                "translation": [1.0, 0.5, -1.0],
+                "rotation": [0.0, 0.5, 0.0],
+                "frames": 2
+            }),
+            None,
+        );
+        match reply {
+            LocalReply::Done(Ok(_)) => {}
+            other => panic!("inject failed: {other:?}"),
+        }
+        app.update();
+
+        // Orthographic 2D viewport receives the injected state in View2D mode.
+        let mut ortho_cam = EditorCamera {
+            fov_deg: 90.0,
+            distance: 10.0,
+            ..Default::default()
+        };
+        let ortho_delta =
+            crate::viewport::spacemouse_step(app.world(), &mut ortho_cam, crate::views::ViewKind::Front, 0.1);
+        assert!(ortho_delta.pan.x > 0.0 && ortho_delta.pan.y > 0.0);
+        assert!(ortho_delta.zoom < 1.0);
+
+        // Fly adapter receives the injected state.
+        let mut fly_cam = EditorCamera::default();
+        let start_eye = fly_cam.eye();
+        let pane_nav = PaneNav::read(app.world()).expect("pane nav");
+        fly_step(&pane_nav, &mut fly_cam, 0.1);
+        assert!((fly_cam.eye() - start_eye).length() > 0.1);
+
+        // Shared 2D canvas adapter receives the injected state.
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let motion = CanvasMotion::from_world(app.world(), rect, 0.1);
+        assert!(motion.is_active());
+        assert!(motion.pan.x < 0.0 && motion.pan.y > 0.0 && motion.zoom < 1.0);
+    }
+
+    /// Collects the first painted text shape's position and font size from `shapes` (excluding
+    /// toolbar/header widgets above `min_y` and outside `min_x`).
+    fn canvas_text_samples(
+        shapes: &[egui::epaint::ClippedShape],
+        rect: egui::Rect,
+    ) -> Vec<(egui::Pos2, f32, String)> {
+        let mut out = Vec::new();
+        fn visit(shape: &egui::Shape, rect: egui::Rect, out: &mut Vec<(egui::Pos2, f32, String)>) {
+            match shape {
+                egui::Shape::Text(t) => {
+                    if rect.contains(t.pos) {
+                        let size = t
+                            .galley
+                            .job
+                            .sections
+                            .first()
+                            .map_or(0.0, |s| s.format.font_id.size);
+                        out.push((t.pos, size, t.galley.text().to_owned()));
+                    }
+                }
+                egui::Shape::Vec(v) => {
+                    for s in v {
+                        visit(s, rect, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for cs in shapes {
+            visit(&cs.shape, rect, &mut out);
+        }
+        out
+    }
+
+    #[test]
+    fn spacemouse_hid_drives_each_real_node_graph_without_document_edits() {
+        use regia_input::spacemouse::report::DeviceDecoder;
+
+        let window = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 800.0));
+        let mut zoom_out = DeviceDecoder::new(None, 0xC635);
+        zoom_out.feed(&[1, 0, 0, 0x5e, 1, 0, 0]);
+        let mut pan_and_zoom_in = DeviceDecoder::new(None, 0xC635);
+        pan_and_zoom_in.feed(&[1, 0x5e, 1, 0xa2, 0xfe, 0xa2, 0xfe]);
+
+        let run_panel = |name: &str,
+                         canvas_id: egui::Id,
+                         world: &mut World,
+                         draw: &mut dyn FnMut(&mut egui::Ui, &mut World)| {
+            let ctx = egui::Context::default();
+            let mut frame =
+                |world: &mut World, pointer: Option<egui::Pos2>| -> Vec<egui::epaint::ClippedShape> {
+                    let events = pointer.into_iter().map(egui::Event::PointerMoved).collect();
+                    let raw = egui::RawInput {
+                        screen_rect: Some(window),
+                        events,
+                        predicted_dt: 0.1,
+                        ..Default::default()
+                    };
+                    let mut out = ctx.run_ui(raw, |ui| draw(ui, world));
+                    out.textures_delta.clear();
+                    out.shapes
+                };
+            // Warm up two frames so egui-snarl fits and records its canvas rectangle.
+            world.remove_resource::<SpaceMouseState>();
+            let _ = frame(world, None);
+            let _ = frame(world, None);
+            let rect = ctx
+                .data(|d| d.get_temp::<egui::Rect>(egui::Id::new((GRAPH_RECT_KEY, canvas_id))))
+                .unwrap_or_else(|| panic!("{name}: canvas rect must be recorded"));
+            let center = rect.center();
+
+            // Zoom out first from initial maximum fit so zoom-in has room below GRAPH_MAX_SCALE.
+            world.insert_resource(zoom_out.state());
+            let _ = frame(world, Some(center));
+            let _ = frame(world, Some(center));
+            let before_shapes = frame(world, Some(center));
+            let before_text = canvas_text_samples(&before_shapes, rect);
+            assert!(
+                !before_text.is_empty(),
+                "{name}: expected rendered node text inside canvas rect {rect:?}"
+            );
+
+            // Pan right/up and zoom in using recorded HID bytes.
+            world.insert_resource(pan_and_zoom_in.state());
+            let _ = frame(world, Some(center));
+            let after_shapes = frame(world, Some(center));
+            let after_text = canvas_text_samples(&after_shapes, rect);
+            assert!(
+                !after_text.is_empty(),
+                "{name}: node text still rendered after HID move"
+            );
+            let moved = before_text.iter().any(|(bp, bs, bt)| {
+                after_text
+                    .iter()
+                    .any(|(ap, asz, at)| at == bt && ((*ap - *bp).length() > 1.0 || *asz > *bs + 0.01))
+            });
+            let layer_at_center = ctx.layer_id_at(center);
+            assert!(
+                moved,
+                "{name}: HID report must move or enlarge rendered canvas text (rect={rect:?}, center={center:?}, layer_at_center={layer_at_center:?})\nbefore: {before_text:?}\nafter: {after_text:?}"
+            );
+        };
+
+        // 1. Material graph
+        {
+            let mut world = World::new();
+            world.insert_resource(crate::command::UndoStack::new());
+            world.init_resource::<crate::matgraph_editor::MatGraphEditor>();
+            let nodes_before = world
+                .resource::<crate::matgraph_editor::MatGraphEditor>()
+                .doc
+                .graph
+                .nodes
+                .len();
+            run_panel(
+                "material",
+                egui::Id::new("regia_editor.matgraph_canvas"),
+                &mut world,
+                &mut |ui, w| crate::matgraph_editor::panel::matgraph_editor_panel(ui, w, None),
+            );
+            assert_eq!(
+                world
+                    .resource::<crate::matgraph_editor::MatGraphEditor>()
+                    .doc
+                    .graph
+                    .nodes
+                    .len(),
+                nodes_before
+            );
+            assert_eq!(world.resource::<crate::command::UndoStack>().undo_depth(), 0);
+        }
+
+        // 2. Procedural graph
+        {
+            let mut world = World::new();
+            world.insert_resource(crate::command::UndoStack::new());
+            crate::procgen::install_if_missing(&mut world);
+            world.resource_mut::<crate::procgen::ProcGraphDoc>().path = Some("fixture.pgraph.ron".to_owned());
+            let node_ty = regia_procgen::nodes::EDITOR_AIDS[0];
+            crate::procgen::doc::edit(&mut world, "seed", None, |c| {
+                crate::procgen::doc::add_node(c, node_ty, (200.0, 100.0)).map(|_| ())
+            })
+            .expect("seed procgen node");
+            world.insert_resource(crate::command::UndoStack::new());
+            let nodes_before = world.resource::<crate::procgen::ProcGraphDoc>().graph.nodes.len();
+            run_panel(
+                "procedural",
+                egui::Id::new("regia_editor.procgen_canvas"),
+                &mut world,
+                &mut crate::procgen::panel::procgen_graph_panel,
+            );
+            assert_eq!(
+                world.resource::<crate::procgen::ProcGraphDoc>().graph.nodes.len(),
+                nodes_before
+            );
+            assert_eq!(world.resource::<crate::command::UndoStack>().undo_depth(), 0);
+        }
+
+        // 3. Logic graph
+        {
+            let mut world = World::new();
+            world.insert_resource(crate::command::UndoStack::new());
+            let mut ed = crate::logic_graph_editor::LogicEditor::default();
+            ed.new_graph(None);
+            world.insert_resource(ed);
+            crate::logic_graph_editor::edit(
+                &mut world,
+                "seed",
+                None,
+                &[regia_ai::logic_edit::LogicOp::AddEvent {
+                    rule: "go".into(),
+                    event: regia_ai::logic::LogicEvent::Start,
+                    priority: 0,
+                    cooldown_ticks: 0,
+                    id: None,
+                    at: Some([0.0, 0.0]),
+                }],
+            )
+            .expect("seed logic node");
+            world.insert_resource(crate::command::UndoStack::new());
+            let nodes_before = world
+                .resource::<crate::logic_graph_editor::LogicEditor>()
+                .doc
+                .nodes
+                .len();
+            run_panel(
+                "logic",
+                egui::Id::new("regia_editor.logic_canvas"),
+                &mut world,
+                &mut crate::logic_graph_editor::panel::logic_graph_panel,
+            );
+            assert_eq!(
+                world
+                    .resource::<crate::logic_graph_editor::LogicEditor>()
+                    .doc
+                    .nodes
+                    .len(),
+                nodes_before
+            );
+            assert_eq!(world.resource::<crate::command::UndoStack>().undo_depth(), 0);
+        }
+
+        // 4. Animation graph
+        {
+            let mut world = World::new();
+            world.insert_resource(crate::command::UndoStack::new());
+            world.init_resource::<crate::anim::AnimEditor>();
+            let nodes_before = world.resource::<crate::anim::AnimEditor>().docs.graph.nodes.len();
+            run_panel(
+                "animation",
+                egui::Id::new("regia_editor.anim_graph_canvas"),
+                &mut world,
+                &mut |ui, w| crate::anim::graph_panel::anim_graph_panel(ui, w, None),
+            );
+            assert_eq!(
+                world.resource::<crate::anim::AnimEditor>().docs.graph.nodes.len(),
+                nodes_before
+            );
+            assert_eq!(world.resource::<crate::command::UndoStack>().undo_depth(), 0);
+        }
     }
 }

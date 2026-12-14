@@ -386,6 +386,22 @@ impl LogicGraphDef {
         ron::ser::to_string_pretty(self, regia_core::ron_pretty())
             .map_err(|e| LogicGraphError::Write(e.to_string()))
     }
+
+    /// A 64-bit FNV-1a hash of the definition's [`to_ron`](Self::to_ron) text (0 when it does not
+    /// serialize). Equal definitions hash equal in every process built from the same engine
+    /// version, so a debugger can tell which running graphs run an open file without copying
+    /// their definitions (`logic.list`).
+    #[must_use]
+    pub fn fingerprint(&self) -> u64 {
+        const OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+        const PRIME: u64 = 0x0000_0100_0000_01b3;
+        let Ok(text) = self.to_ron() else {
+            return 0;
+        };
+        text.bytes().fold(OFFSET_BASIS, |hash, byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(PRIME)
+        })
+    }
 }
 
 impl Default for LogicGraphDef {

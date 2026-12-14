@@ -135,10 +135,9 @@ fn an_old_bvh_meta_migrates_with_the_switch_off() {
         &std::fs::read(regia_asset::meta_path_for(&source)).expect("meta"),
     )
     .expect("parses");
-    // The chain migrates to the current version: 2 when this test was written, 3 since
-    // f354380713 (fmt-gameplay, `.meta` v3 fracture keys, ADR-10405).
+    // The chain migrates to the current version (v4 since ADR-13956).
     assert_eq!(meta.format_version, regia_asset::META_FORMAT_VERSION);
-    assert_eq!(regia_asset::META_FORMAT_VERSION, 3);
+    assert_eq!(regia_asset::META_FORMAT_VERSION, 4);
     assert!(
         !meta
             .settings

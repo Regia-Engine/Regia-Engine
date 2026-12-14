@@ -1,0 +1,584 @@
+{
+  "format_version": 1,
+  "mode": "model",
+  "passed": 15,
+  "success_rate": 0.6,
+  "tasks": [
+    {
+      "call_budget": 6,
+      "checks": [
+        {
+          "detail": "got true, want true",
+          "name": "reduced motion",
+          "pass": true
+        },
+        {
+          "detail": "got true, want true",
+          "name": "high contrast",
+          "pass": true
+        },
+        {
+          "detail": "got \"compact\", want \"compact\"",
+          "name": "compact density",
+          "pass": true
+        }
+      ],
+      "id": "accessible-ui-profile",
+      "oracle_calls": 6,
+      "pass": true,
+      "title": "Set up an accessible compact UI"
+    },
+    {
+      "call_budget": 10,
+      "checks": [
+        {
+          "detail": "got true, want true",
+          "name": "ball rests on the floor",
+          "pass": true
+        },
+        {
+          "detail": "got 1, want 1",
+          "name": "one dynamic body",
+          "pass": true
+        }
+      ],
+      "error": "the run used 12 calls, over the budget of 10",
+      "id": "ball-lands-on-floor",
+      "oracle_calls": 12,
+      "pass": false,
+      "title": "Drop a ball and let it come to rest"
+    },
+    {
+      "call_budget": 6,
+      "checks": [
+        {
+          "detail": "count 1, want 1..=1",
+          "name": "one emitter",
+          "pass": true
+        },
+        {
+          "detail": "got 30.0, want 30.0",
+          "name": "30 m range",
+          "pass": true
+        },
+        {
+          "detail": "got -6.0, want -6.0",
+          "name": "-6 dB",
+          "pass": true
+        },
+        {
+          "detail": "got true, want true",
+          "name": "looping",
+          "pass": true
+        }
+      ],
+      "id": "campfire-emitter",
+      "oracle_calls": 4,
+      "pass": true,
+      "title": "Give the campfire a looping sound emitter"
+    },
+    {
+      "call_budget": 8,
+      "checks": [
+        {
+          "detail": "got true, want true",
+          "name": "compiles",
+          "pass": true
+        },
+        {
+          "detail": "got 1.0, want 1.0",
+          "name": "full clearcoat",
+          "pass": true
+        },
+        {
+          "detail": "0.800000011920929, want 0.6..=1",
+          "name": "red",
+          "pass": true
+        },
+        {
+          "detail": "0.05000000074505806, want 0..=0.2",
+          "name": "not green",
+          "pass": true
+        },
+        {
+          "detail": "\"rough\"",
+          "name": "has a roughness output",
+          "pass": true
+        }
+      ],
+      "id": "clearcoat-car-paint",
+      "oracle_calls": 8,
+      "pass": true,
+      "title": "Author a red clear-coated car paint material"
+    },
+    {
+      "call_budget": 6,
+      "checks": [
+        {
+          "detail": "null",
+          "name": "no path across",
+          "pass": true
+        },
+        {
+          "detail": "6, want 5.5..=6.5",
+          "name": "a path on one side still exists",
+          "pass": true
+        }
+      ],
+      "error": "the run used 8 calls, over the budget of 6",
+      "id": "close-the-gate",
+      "oracle_calls": 8,
+      "pass": false,
+      "title": "Close the corridor with a navigation obstacle"
+    },
+    {
+      "call_budget": 10,
+      "checks": [
+        {
+          "detail": "got 3, want 3",
+          "name": "three colliders in the zone",
+          "pass": true
+        },
+        {
+          "detail": "got 1, want 1",
+          "name": "the far crate stayed",
+          "pass": true
+        }
+      ],
+      "error": "the run used 13 calls, over the budget of 10",
+      "id": "crates-in-the-zone",
+      "oracle_calls": 13,
+      "pass": false,
+      "title": "Put exactly three crates inside the trigger zone"
+    },
+    {
+      "call_budget": 14,
+      "checks": [
+        {
+          "detail": "got 0, want 0",
+          "name": "no debug markers",
+          "pass": true
+        },
+        {
+          "detail": "got 4, want 4",
+          "name": "spawn points kept",
+          "pass": true
+        }
+      ],
+      "id": "despawn-debug-markers",
+      "oracle_calls": 12,
+      "pass": true,
+      "title": "Remove the debug markers, keep the spawn points"
+    },
+    {
+      "call_budget": 10,
+      "checks": [
+        {
+          "detail": "got true, want true",
+          "name": "door is open",
+          "pass": true
+        },
+        {
+          "detail": "got \"Passed\", want \"Passed\"",
+          "name": "test passed",
+          "pass": true
+        },
+        {
+          "detail": "got \"door_is_open\", want \"door_is_open\"",
+          "name": "the right test",
+          "pass": true
+        }
+      ],
+      "error": "the run used 33 calls, over the budget of 10",
+      "id": "door-functional-test",
+      "oracle_calls": 33,
+      "pass": false,
+      "title": "Open the door and prove it with a functional test"
+    },
+    {
+      "call_budget": 6,
+      "checks": [
+        {
+          "detail": "got -12.0, want -12.0",
+          "name": "music at -12 dB",
+          "pass": true
+        },
+        {
+          "detail": "got true, want true",
+          "name": "ambience muted",
+          "pass": true
+        },
+        {
+          "detail": "got false, want false",
+          "name": "sfx untouched",
+          "pass": true
+        }
+      ],
+      "id": "duck-the-music",
+      "oracle_calls": 4,
+      "pass": true,
+      "title": "Duck the music bus and mute the ambience"
+    },
+    {
+      "call_budget": 8,
+      "checks": [
+        {
+          "detail": "distance 0.000 m from [0.0, 3.0, 0.0], want <= 0.05",
+          "name": "elevator at 3 m",
+          "pass": true
+        },
+        {
+          "detail": "1.5, want 1.45..=1.55",
+          "name": "clock at 1.5 s",
+          "pass": true
+        }
+      ],
+      "error": "the run used 26 calls, over the budget of 8",
+      "id": "elevator-halfway",
+      "oracle_calls": 26,
+      "pass": false,
+      "title": "Park the elevator halfway with a sequence"
+    },
+    {
+      "call_budget": 5,
+      "checks": [
+        {
+          "detail": "got 1.0, want 1.0",
+          "name": "exposure +1 EV",
+          "pass": true
+        },
+        {
+          "detail": "0.800000011920929, want 0.79..=0.81",
+          "name": "saturation 0.8",
+          "pass": true
+        }
+      ],
+      "id": "exposure-and-saturation",
+      "oracle_calls": 2,
+      "pass": true,
+      "title": "Brighten the level look and mute its colors"
+    },
+    {
+      "call_budget": 8,
+      "checks": [
+        {
+          "detail": "got true, want true",
+          "name": "compiles",
+          "pass": true
+        },
+        {
+          "detail": "count 0, want 0..=0",
+          "name": "no errors",
+          "pass": true
+        },
+        {
+          "detail": "got \"tint\", want \"tint\"",
+          "name": "tint kept",
+          "pass": true
+        }
+      ],
+      "id": "fix-the-broken-material",
+      "oracle_calls": 4,
+      "pass": true,
+      "title": "Fix the broken reference in a material graph"
+    },
+    {
+      "call_budget": 8,
+      "checks": [
+        {
+          "detail": "6.000152587890625, want 5.9..=6.1",
+          "name": "pad at 6 m",
+          "pass": true
+        },
+        {
+          "detail": "6.000152587890625, want 5.9..=6.1",
+          "name": "pad at 6 m (second point)",
+          "pass": true
+        },
+        {
+          "detail": "0, want -0.01..=0.01",
+          "name": "far ground unchanged",
+          "pass": true
+        }
+      ],
+      "id": "flatten-a-building-pad",
+      "oracle_calls": 5,
+      "pass": true,
+      "title": "Raise a building pad on the terrain"
+    },
+    {
+      "call_budget": 6,
+      "checks": [
+        {
+          "detail": "-0.20000000298023224, want -0.35..=-0.02",
+          "name": "lower",
+          "pass": true
+        },
+        {
+          "detail": "1, want 0.9..=1",
+          "name": "warmer: red stays high",
+          "pass": true
+        },
+        {
+          "detail": "0.3199999928474426, want 0..=0.5",
+          "name": "warmer: blue drops",
+          "pass": true
+        }
+      ],
+      "id": "golden-hour-sun",
+      "oracle_calls": 5,
+      "pass": true,
+      "title": "Make the sun lower and warmer"
+    },
+    {
+      "call_budget": 8,
+      "checks": [
+        {
+          "detail": "got 400.0, want 400.0",
+          "name": "lamp A at 400",
+          "pass": true
+        },
+        {
+          "detail": "got 400.0, want 400.0",
+          "name": "lamp B at 400",
+          "pass": true
+        },
+        {
+          "detail": "got 400.0, want 400.0",
+          "name": "lamp C at 400",
+          "pass": true
+        },
+        {
+          "detail": "0.699999988079071, want 0.69..=0.71",
+          "name": "color kept",
+          "pass": true
+        }
+      ],
+      "id": "halve-the-lamps",
+      "oracle_calls": 8,
+      "pass": true,
+      "title": "Dim the three lamps to half"
+    },
+    {
+      "call_budget": 8,
+      "checks": [
+        {
+          "detail": "distance 0.000 m from [10.0, 0.0, 0.0], want <= 0.05",
+          "name": "hero arrived",
+          "pass": true
+        },
+        {
+          "detail": "got \"finished\", want \"finished\"",
+          "name": "sequence finished",
+          "pass": true
+        },
+        {
+          "detail": "got 0, want 1",
+          "name": "the marker fired",
+          "pass": false
+        }
+      ],
+      "error": "the run used 24 calls, over the budget of 8",
+      "id": "hero-slides-in",
+      "oracle_calls": 24,
+      "pass": false,
+      "title": "Slide the hero in with a sequence"
+    },
+    {
+      "call_budget": 8,
+      "checks": [
+        {
+          "detail": "got 5, want 5",
+          "name": "five lamps",
+          "pass": true
+        },
+        {
+          "detail": "got 5, want 5",
+          "name": "all in the row",
+          "pass": true
+        },
+        {
+          "detail": "got 1, want 1",
+          "name": "last lamp at 16",
+          "pass": true
+        }
+      ],
+      "error": "the run used 17 calls, over the budget of 8",
+      "id": "lamp-row",
+      "oracle_calls": 17,
+      "pass": false,
+      "title": "Extend one street lamp into a row of five"
+    },
+    {
+      "call_budget": 6,
+      "checks": [
+        {
+          "detail": "got \"regia-light\", want \"regia-light\"",
+          "name": "light theme active",
+          "pass": true
+        },
+        {
+          "detail": "got 1.5, want 1.5",
+          "name": "text scale 1.5",
+          "pass": true
+        }
+      ],
+      "id": "light-theme-large-text",
+      "oracle_calls": 5,
+      "pass": true,
+      "title": "Switch the UI to the light theme with larger text"
+    },
+    {
+      "call_budget": 8,
+      "checks": [
+        {
+          "detail": "distance 0.000 m from [12.0, 0.0, -7.0], want <= 0.05",
+          "name": "at spawn B",
+          "pass": true
+        },
+        {
+          "detail": "got true, want true",
+          "name": "turned 90 degrees",
+          "pass": true
+        }
+      ],
+      "id": "move-player-to-spawn",
+      "oracle_calls": 5,
+      "pass": true,
+      "title": "Put the player at Spawn Point B, facing east"
+    },
+    {
+      "call_budget": 6,
+      "checks": [
+        {
+          "detail": "6, want 5.9..=6.1",
+          "name": "a path exists",
+          "pass": true
+        },
+        {
+          "detail": "count 2, want 2..=20",
+          "name": "the path has waypoints",
+          "pass": true
+        }
+      ],
+      "error": "the run used 12 calls, over the budget of 6",
+      "id": "reopen-the-route",
+      "oracle_calls": 12,
+      "pass": false,
+      "title": "Reopen a blocked route"
+    },
+    {
+      "call_budget": 12,
+      "checks": [
+        {
+          "detail": "got 30, want 30",
+          "name": "thirty rocks",
+          "pass": true
+        },
+        {
+          "detail": "got 0, want 0",
+          "name": "none on the road",
+          "pass": true
+        },
+        {
+          "detail": "got 30, want 30",
+          "name": "all on the ground",
+          "pass": true
+        }
+      ],
+      "error": "the run used 33 calls, over the budget of 12",
+      "id": "scatter-rocks-off-road",
+      "oracle_calls": 33,
+      "pass": false,
+      "title": "Scatter thirty rocks on the terrain, none on the road"
+    },
+    {
+      "call_budget": 12,
+      "checks": [
+        {
+          "detail": "got 5, want 5",
+          "name": "five dynamic bodies",
+          "pass": true
+        },
+        {
+          "detail": "got 0, want 0",
+          "name": "all asleep",
+          "pass": true
+        }
+      ],
+      "error": "the run used 13 calls, over the budget of 12",
+      "id": "settle-the-crates",
+      "oracle_calls": 13,
+      "pass": false,
+      "title": "Drop five crates and let them all fall asleep"
+    },
+    {
+      "call_budget": 5,
+      "checks": [
+        {
+          "detail": "got 3.5, want 3.5",
+          "name": "strength 3.5",
+          "pass": true
+        },
+        {
+          "detail": "1, want 0.99..=1.01",
+          "name": "blowing along Z",
+          "pass": true
+        },
+        {
+          "detail": "0, want -0.01..=0.01",
+          "name": "no X component",
+          "pass": true
+        }
+      ],
+      "id": "storm-wind",
+      "oracle_calls": 1,
+      "pass": true,
+      "title": "Set a strong wind blowing along Z"
+    },
+    {
+      "call_budget": 12,
+      "checks": [
+        {
+          "detail": "got 9, want 9",
+          "name": "nine tiles",
+          "pass": true
+        },
+        {
+          "detail": "got 9, want 9",
+          "name": "tiles inside the grid",
+          "pass": true
+        },
+        {
+          "detail": "got 1, want 1",
+          "name": "far corner",
+          "pass": true
+        }
+      ],
+      "id": "tile-grid",
+      "oracle_calls": 11,
+      "pass": true,
+      "title": "Lay a 3 by 3 floor of tiles"
+    },
+    {
+      "call_budget": 10,
+      "checks": [
+        {
+          "detail": "4.5, want 4..=6",
+          "name": "the ray hits the wall",
+          "pass": true
+        },
+        {
+          "detail": "got 2, want 2",
+          "name": "floor and wall are static bodies",
+          "pass": true
+        }
+      ],
+      "id": "wall-blocks-the-ray",
+      "oracle_calls": 6,
+      "pass": true,
+      "title": "Build a wall in the path of a ray"
+    }
+  ],
+  "total": 25
+}

@@ -189,7 +189,38 @@ fn install_handler(signal: i32, handler: extern "C" fn(c_int)) -> std::io::Resul
     Ok(())
 }
 
+/// Whether thread `tid` of this process blocks `signal` or already has it pending, read from
+/// the `SigBlk` and `SigPnd` masks of `/proc/self/task/<tid>/status`. Real-time signals
+/// queue while blocked instead of coalescing, so a signal sent to such a thread stays pending
+/// and counts against `RLIMIT_SIGPENDING` until the queue is full and `tgkill` fails with
+/// `EAGAIN` for every thread. `None` when the status file cannot be read (the thread exited).
+fn signal_blocked_or_pending(tid: i32, signal: i32) -> Option<bool> {
+    let status = std::fs::read_to_string(format!("/proc/self/task/{tid}/status")).ok()?;
+    Some(status_blocks_or_holds(&status, signal))
+}
+
+/// Whether the `SigBlk` or `SigPnd` hex mask of a `/proc/<pid>/task/<tid>/status` text has the
+/// bit of `signal` (bit `signal - 1`, as in the kernel's `sigset_t`). The process-wide `ShdPnd`
+/// mask is not consulted: a shared pending signal does not stop a thread-directed one.
+fn status_blocks_or_holds(status: &str, signal: i32) -> bool {
+    let Some(bit) = u32::try_from(signal - 1).ok().filter(|bit| *bit < 64) else {
+        return false;
+    };
+    status.lines().any(|line| {
+        ["SigBlk:", "SigPnd:"].iter().any(|key| {
+            line.strip_prefix(key)
+                .and_then(|mask| u64::from_str_radix(mask.trim(), 16).ok())
+                .is_some_and(|mask| mask & (1u64 << bit) != 0)
+        })
+    })
+}
+
 fn sample(tid: i32, settings: &Settings, signal: i32) -> SampleOutcome {
+    // A thread that blocks the sampling signal (watchdogs, see `protect_current_thread`) cannot
+    // run the handler; sending would only queue another pending real-time signal.
+    if signal_blocked_or_pending(tid, signal) == Some(true) {
+        return SampleOutcome::NoResponse;
+    }
     if !SLOT.prepare(tid, settings.max_frames) {
         return SampleOutcome::Busy;
     }
@@ -301,6 +332,32 @@ pub(super) fn install_request_signal(signal: i32) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Keeps a deadline thread out of the sampling handler. Its enumerated identity will have a
+/// `NoResponse` outcome instead, and no signal is sent to it (`sample` reads its mask first, so
+/// repeated captures leave nothing pending); a potentially blocked unwinder must not stop
+/// process exit.
+/// The host installs the sampler before it starts watchdogs, so the signal is stable here.
+pub(super) fn protect_current_thread() -> std::io::Result<()> {
+    let signal = SIGNAL.load(Ordering::Acquire);
+    if signal == 0 {
+        return Ok(());
+    }
+    // SAFETY: sigset_t is plain C storage, initialized by sigemptyset before it is read.
+    let mut mask: libc::sigset_t = unsafe { std::mem::zeroed() };
+    // SAFETY: all pointers are valid; the installed sampling signal is a valid real-time
+    // signal. pthread_sigmask changes only this thread's mask and runs no handler.
+    let error = unsafe {
+        libc::sigemptyset(&mut mask);
+        libc::sigaddset(&mut mask, signal);
+        libc::pthread_sigmask(libc::SIG_BLOCK, &mask, std::ptr::null_mut())
+    };
+    if error == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::from_raw_os_error(error))
+    }
+}
+
 #[cfg(test)]
 fn isolated(test: &str) -> bool {
     if std::env::var("REGIA_PLATFORM_STACK_CHILD").as_deref() == Ok(test) {
@@ -335,6 +392,24 @@ mod tests {
         slot.state.store(DONE, Ordering::Release);
         assert_eq!(slot.read(), Some(vec![123]));
         assert!(slot.prepare(20, 1));
+    }
+
+    #[test]
+    fn status_masks_name_the_blocked_or_pending_signal_bit() {
+        let status = "Name:\tregia-lifeline\nSigQ:\t3/254000\nSigPnd:\t0000000000000000\n\
+                      ShdPnd:\t0000000000000000\nSigBlk:\t0000004000000000\n\
+                      SigIgn:\t0000000000001000\n";
+        // Bit 38 is signal 39 (SIGRTMIN + 5 on glibc, whose SIGRTMIN is 34 after its two reserved).
+        assert!(status_blocks_or_holds(status, 39));
+        assert!(!status_blocks_or_holds(status, 40));
+        // SigIgn is not a reason to skip: the sampler installs a handler, so it is never ignored.
+        assert!(!status_blocks_or_holds(status, 13));
+        let pending = "SigPnd:\t0000008000000000\nShdPnd:\t0000000000000000\nSigBlk:\t0\n";
+        assert!(status_blocks_or_holds(pending, 40));
+        let shared = "SigPnd:\t0\nShdPnd:\t0000000000000001\nSigBlk:\t0\n";
+        assert!(!status_blocks_or_holds(shared, 1));
+        assert!(!status_blocks_or_holds(status, 0));
+        assert!(!status_blocks_or_holds(status, 65));
     }
 
     #[test]
@@ -425,6 +500,74 @@ mod signal_tests {
                 .iter()
                 .all(|thread| thread.outcome == SampleOutcome::Busy)
         );
+    }
+}
+
+#[cfg(test)]
+mod protected_thread_tests {
+    use super::*;
+
+    /// The `SigPnd`/`ShdPnd` masks of thread `tid`, parsed from its status file.
+    fn pending_masks(tid: u32) -> (u64, u64) {
+        let status = std::fs::read_to_string(format!("/proc/self/task/{tid}/status")).expect("task status");
+        let mask = |key: &str| {
+            status
+                .lines()
+                .find_map(|line| line.strip_prefix(key))
+                .and_then(|mask| u64::from_str_radix(mask.trim(), 16).ok())
+                .expect("pending mask")
+        };
+        (mask("SigPnd:"), mask("ShdPnd:"))
+    }
+
+    #[test]
+    fn captures_send_nothing_to_a_protected_thread_and_leave_no_pending_signal() {
+        if isolated(
+            "stack_sampling::imp::protected_thread_tests::captures_send_nothing_to_a_protected_thread_and_leave_no_pending_signal",
+        ) {
+            return;
+        }
+        let _test = SIGNAL_TESTS.lock().expect("serialize signal tests");
+        install(libc::SIGRTMIN() + 6).expect("test fixture");
+        let signal = SIGNAL.load(Ordering::Acquire);
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let worker = std::thread::spawn(move || {
+            protect_current_thread().expect("mask the sampling signal");
+            ready_tx.send(gettid() as u32).expect("test fixture");
+            release_rx.recv().expect("test fixture");
+        });
+        let tid = ready_rx.recv().expect("test fixture");
+        let settings = Settings {
+            sample_wait: Duration::from_millis(1),
+            max_symbol_bytes: 0,
+            ..Settings::default()
+        };
+        for _ in 0..2 {
+            let dump = capture(&settings).expect("test fixture");
+            let protected = dump
+                .threads
+                .iter()
+                .find(|thread| thread.id == tid)
+                .expect("protected thread enumerated");
+            assert_eq!(protected.outcome, SampleOutcome::NoResponse);
+            assert!(
+                dump.threads
+                    .iter()
+                    .any(|thread| thread.is_caller && matches!(thread.outcome, SampleOutcome::Captured(_))),
+                "unprotected threads are still sampled"
+            );
+        }
+        let bit = 1u64 << (signal - 1);
+        let (thread_pending, shared_pending) = pending_masks(tid);
+        release_tx.send(()).expect("test fixture");
+        worker.join().expect("test fixture");
+        assert_eq!(
+            thread_pending & bit,
+            0,
+            "no sampling signal queued on the protected thread"
+        );
+        assert_eq!(shared_pending & bit, 0, "no sampling signal queued process-wide");
     }
 }
 

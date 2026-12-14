@@ -13,6 +13,10 @@ use regia_procgen::nodes::PinSpec;
 use regia_procgen::{DataKind, KindSet, ProcGraph, ProcNodeRegistry, SettingValue};
 use regia_render::RenderDevice;
 
+use crate::graph_kit::clipboard as clip;
+use crate::graph_kit::layout::CanvasLayout;
+use crate::graph_kit::overlay::{self, LayoutDrag, LayoutEvent, PinKey, RecordedPin, SharedPins};
+
 use super::debug_view::{ColorBy, ProcPreview, VisForm, VisualizeStyle};
 use super::doc::{self, ProcGraphDoc};
 use super::inspect::{self, ProcInspect};
@@ -79,6 +83,8 @@ pub struct ProcPanelUi {
     canvas_framed: bool,
     /// The canvas transform observed last frame.
     view_tf: Option<egui::emath::TSTransform>,
+    clipboard_at: clip::Point,
+    clipboard_box: BTreeSet<u32>,
     /// Each drawn node's header rectangle in screen space in the last frame (the canvas is a
     /// transformed layer, so a pointer needs these, not the layer's own coordinates).
     header_rects: Vec<(u32, egui::Rect)>,
@@ -130,6 +136,17 @@ pub struct ProcPanelUi {
     keys_node: Option<u32>,
     /// The node Enter in the Nodes list asked to frame, until the culled canvas holds it.
     frame_id: Option<u32>,
+    /// Notes drawn as frames and folded reroutes drawn as wire points, read once per document
+    /// revision (ADR-13583).
+    legacy: Option<super::legacy_layout::LegacyCanvas>,
+    /// Graph path that `legacy` and `note_boxes` belong to: changing graphs clears view state.
+    legacy_path: Option<String>,
+    /// Note frame boxes (offset + size) set with a resize grip: view state, off the undo stack.
+    note_boxes: BTreeMap<u32, super::legacy_layout::NoteBox>,
+    /// The frame or point grip held, if any.
+    layout_drag: Option<LayoutDrag<usize>>,
+    /// Pin centers the canvas drew this frame: where the guided wires start and end.
+    recorded: SharedPins,
 }
 
 /// What the cached node badges were built from.
@@ -185,8 +202,7 @@ enum PanelEdit {
     Back,
     New(String, Option<String>),
     SetStarter(bool),
-    Clip(String),
-    Paste(String),
+    Clipboard(clip::Action),
     Pin(u32, String, bool),
     Collapse(BTreeSet<u32>, String),
     Expand {
@@ -317,6 +333,20 @@ struct Viewer<'a> {
     seen_tf: &'a mut Option<egui::emath::TSTransform>,
     /// Filled with each drawn node's header rectangle in screen space.
     header_rects: &'a mut Vec<(u32, egui::Rect)>,
+    /// SpaceMouse View2D motion for this frame's canvas pass.
+    spacemouse: Option<crate::spacemouse_panes::CanvasMotion>,
+    /// The note frames and guided wires (`None` when the graph has neither).
+    layout: Option<&'a mut CanvasLayout<usize>>,
+    /// The frame or point grip held.
+    layout_drag: &'a mut Option<LayoutDrag<usize>>,
+    /// What the grips did this frame.
+    layout_events: Vec<LayoutEvent>,
+    /// Where the pins were drawn this frame.
+    recorded: &'a SharedPins,
+    /// The shape slot reserved behind the nodes for the guided wires.
+    wire_slot: Option<(egui::Painter, egui::layers::ShapeIdx)>,
+    /// True when a variant is open (no document edits from layout grips).
+    read_only: bool,
 }
 
 impl Viewer<'_> {
@@ -432,7 +462,11 @@ impl SnarlViewer<u32> for Viewer<'_> {
             .get(&id)
             .and_then(|p| p.inputs.get(pin.id.input))
             .map_or(KindSet::of(&DataKind::ALL), |p| p.kinds);
-        super::badges::StripedPin::new(self.tokens, kinds)
+        RecordedPin::new(
+            super::badges::StripedPin::new(self.tokens, kinds),
+            PinKey::In(pin.id),
+            self.recorded.clone(),
+        )
     }
 
     fn show_output(
@@ -452,7 +486,11 @@ impl SnarlViewer<u32> for Viewer<'_> {
             .get(&id)
             .and_then(|p| p.outputs.get(pin.id.output))
             .map_or(KindSet::of(&DataKind::ALL), |p| p.kinds);
-        super::badges::StripedPin::new(self.tokens, kinds)
+        RecordedPin::new(
+            super::badges::StripedPin::new(self.tokens, kinds),
+            PinKey::Out(pin.id),
+            self.recorded.clone(),
+        )
     }
 
     fn has_body(&mut self, node: &u32) -> bool {
@@ -727,8 +765,78 @@ impl SnarlViewer<u32> for Viewer<'_> {
         if let Some(tf) = self.force_tf {
             *to_global = tf;
         }
+        if let Some(motion) = self.spacemouse.take() {
+            motion.apply_transform(to_global);
+        }
         *self.seen_tf = Some(*to_global);
     }
+
+    fn draw_background(
+        &mut self,
+        background: Option<&egui_snarl::ui::BackgroundPattern>,
+        viewport: &egui::Rect,
+        snarl_style: &SnarlStyle,
+        style: &egui::Style,
+        painter: &egui::Painter,
+        _snarl: &Snarl<u32>,
+    ) {
+        if let Some(background) = background {
+            background.draw(viewport, snarl_style, style, painter);
+        }
+        let Some(layout) = self.layout.as_deref_mut() else {
+            return;
+        };
+        let frame_style = overlay::FrameStyle::of(painter.ctx());
+        overlay::paint_frames(painter, layout, &frame_style, None);
+        // Guided wires go here once snarl has placed the pins: above the frames, behind the
+        // nodes.
+        self.wire_slot = Some((painter.clone(), painter.add(egui::Shape::Noop)));
+        let hint = tr!("ed-procgen-reroute-point-hint", "Drag to move this reroute");
+        self.layout_events = overlay::layout_grips(
+            overlay::GripCanvas {
+                painter,
+                to_global: self.seen_tf.unwrap_or(egui::emath::TSTransform::IDENTITY),
+                salt: egui::Id::new("procgen-canvas-layout"),
+                read_only: self.read_only,
+                point_hint: &hint,
+                point_color: frame_style.point,
+            },
+            layout,
+            self.layout_drag,
+            |_| true,
+        );
+    }
+}
+
+/// Draws the guided wires between the pins the canvas recorded this frame (a wire whose end is
+/// culled is not drawn).
+fn draw_guided(
+    snarl: &Snarl<u32>,
+    pins: &BTreeMap<u32, PinSpec>,
+    canvas: &super::legacy_layout::LegacyCanvas,
+    recorded: &SharedPins,
+    slot: Option<(egui::Painter, egui::layers::ShapeIdx)>,
+) {
+    let _span = tracing::trace_span!("procgen_canvas_guided_wires").entered();
+    let ids: BTreeMap<u32, egui_snarl::NodeId> = snarl.node_ids().map(|(id, n)| (*n, id)).collect();
+    let map = overlay::lock(recorded);
+    overlay::draw_rerouted(
+        slot,
+        &canvas.layout,
+        |i: &usize| {
+            let wire = canvas.aids.guided.get(*i)?;
+            let from = map.output(egui_snarl::OutPinId {
+                node: *ids.get(&wire.from.0)?,
+                output: pins.get(&wire.from.0)?.output(&wire.from.1)?,
+            })?;
+            let to = map.input(egui_snarl::InPinId {
+                node: *ids.get(&wire.to.0)?,
+                input: pins.get(&wire.to.0)?.input(&wire.to.1)?,
+            })?;
+            Some((from.0, from.1, to.0, to.1))
+        },
+        2.0,
+    );
 }
 
 /// A hover text resolved only while its tooltip shows: the node badges draw for every visible
@@ -960,10 +1068,27 @@ pub fn set_culling(world: &mut World, on: bool) {
     world.insert_resource(panel);
 }
 
+/// Pans the canvas to node `id` once the culled canvas holds it (the selection is always in it).
+pub(crate) fn request_frame(world: &mut World, id: u32) {
+    world.get_resource_or_insert_with(ProcPanelUi::default).frame_id = Some(id);
+}
+
+/// The node a pan is pending for (`None` once the canvas framed it).
+#[must_use]
+pub fn pending_frame(world: &World) -> Option<u32> {
+    world.get_resource::<ProcPanelUi>().and_then(|ui| ui.frame_id)
+}
+
 /// Draws the panel against `world` and applies its edits.
 #[tracing::instrument(target = "regia_editor", skip_all, name = "editor.procgen_panel")]
 pub fn procgen_graph_panel(ui: &mut egui::Ui, world: &mut World) {
+    crate::spacemouse_panes::PaneNav::publish(ui.ctx(), world);
     super::install_if_missing(world);
+    egui::CollapsingHeader::new(tr!("ed-procgen-find-usages", "Find usages"))
+        .id_salt("procgen-find-usages")
+        .show(ui, |ui| {
+            crate::graph_usages::find_bar(ui, world, crate::graph_usages::GraphKind::Procgen);
+        });
     let edits = draw(ui, world, CaptureView::Canvas);
     let pointer_down = ui.input(|i| i.pointer.any_down());
     // egui may run the UI twice in one frame (a discarded pass): apply one pass's edits per frame.
@@ -973,7 +1098,7 @@ pub fn procgen_graph_panel(ui: &mut egui::Ui, world: &mut World) {
         return;
     }
     applied.0 = Some(frame);
-    apply(world, edits, pointer_down);
+    apply(ui.ctx(), world, edits, pointer_down);
 }
 
 /// The egui frame whose panel edits were last applied.
@@ -987,6 +1112,12 @@ fn draw(ui: &mut egui::Ui, world: &mut World, view: CaptureView) -> Vec<PanelEdi
         let world: &World = world;
         ui.horizontal(|ui| new_graph_ui(ui, world, &mut panel, &mut edits));
         if let Some(d) = world.get_resource::<ProcGraphDoc>() {
+            if panel.legacy_path.as_deref() != d.path.as_deref() {
+                panel.legacy_path.clone_from(&d.path);
+                panel.note_boxes.clear();
+                panel.layout_drag = None;
+                panel.legacy = None;
+            }
             toolbar(ui, world, d, &mut edits);
             tool_row(ui, world, &mut panel, &mut edits);
             if d.path.is_none() {
@@ -1112,7 +1243,6 @@ fn toolbar(ui: &mut egui::Ui, world: &World, d: &ProcGraphDoc, edits: &mut Vec<P
         if !d.breadcrumb.is_empty() && ui.link(format!("‹ {}", d.breadcrumb.join(" › "))).clicked() {
             edits.push(PanelEdit::Back);
         }
-        ui.weak(&d.toast);
         preview_bar(ui, world, edits);
     });
     if d.conflict.is_some() {
@@ -1614,27 +1744,8 @@ fn body(
             edits.push(PanelEdit::Remove(d.selection.clone()));
         }
     }
-    // Clipboard: copy the selection as a RON fragment, paste one, duplicate (Ctrl+D).
-    if !ui.ctx().egui_wants_keyboard_input() {
-        let (copy, paste, dup) = ui.input(|i| {
-            let copy = i.events.iter().any(|e| matches!(e, egui::Event::Copy));
-            let paste = i.events.iter().find_map(|e| match e {
-                egui::Event::Paste(t) => Some(t.clone()),
-                _ => None,
-            });
-            (copy, paste, i.modifiers.command && i.key_pressed(egui::Key::D))
-        });
-        if copy && !d.selection.is_empty() {
-            let frag = doc::copy_fragment(&d.graph, &d.selection);
-            ui.ctx().copy_text(frag.clone());
-            edits.push(PanelEdit::Clip(frag));
-        }
-        if let Some(text) = paste {
-            edits.push(PanelEdit::Paste(text));
-        }
-        if dup && !d.selection.is_empty() {
-            edits.push(PanelEdit::Duplicate(d.selection.clone()));
-        }
+    if let Some(action) = clip::toolbar(ui, !d.selection.is_empty(), !d.read_only(), panel.clipboard_at) {
+        edits.push(PanelEdit::Clipboard(action));
     }
 
     egui::Panel::left("procgen-nodes")
@@ -1711,8 +1822,19 @@ fn body(
         .inverse()
         .mul_rect(canvas)
         .expand(CULL_MARGIN_PX);
+    if panel.legacy.as_ref().is_none_or(|l| l.revision != d.revision) {
+        panel.legacy = Some(super::legacy_layout::LegacyCanvas::new(
+            &d.graph,
+            d.revision,
+            &panel.note_boxes,
+        ));
+    }
+    let mut legacy = panel.legacy.take().unwrap_or_default();
     panel.visible_buf.clear();
     for (id, n) in &d.graph.nodes {
+        if legacy.aids.hides(*id) {
+            continue;
+        }
         let p = egui::pos2(n.at.0 as f32, n.at.1 as f32);
         // With culling off (`editor.procgen_panel_culling`), every node is in the canvas.
         if panel.no_cull || d.selection.contains(id) || graph_rect.contains(p) {
@@ -1746,6 +1868,7 @@ fn body(
         ))
     };
     let Some(mut snarl) = snarl else {
+        panel.legacy = Some(legacy);
         return;
     };
     // The first frame is 1:1 on the graph origin. Fitting every node would pull the off-screen
@@ -1769,7 +1892,9 @@ fn body(
         d.path.as_deref().unwrap_or(""),
         panel.keys.frame_epoch,
     );
-    let drawn = {
+    let (drawn, response, framed, layout_events) = {
+        let canvas_id = egui::Id::new("regia_editor.procgen_canvas");
+        let spacemouse = crate::spacemouse_panes::CanvasMotion::for_graph_canvas(ui, canvas_id);
         let mut viewer = Viewer {
             graph: &d.graph,
             registry: &registry,
@@ -1787,39 +1912,79 @@ fn body(
             force_tf,
             seen_tf: &mut seen,
             header_rects: &mut header_rects,
+            spacemouse,
+            layout: (!legacy.is_empty()).then_some(&mut legacy.layout),
+            layout_drag: &mut panel.layout_drag,
+            layout_events: Vec::new(),
+            recorded: &panel.recorded,
+            wire_slot: None,
+            read_only: d.read_only(),
         };
         let style = SnarlStyle {
             collapsible: Some(false),
             ..SnarlStyle::new()
         };
-        // Enter in the Nodes list frames its node (graph_kit::canvas).
-        crate::graph_kit::canvas::show(
+        let frame = panel.keys.frame.take();
+        overlay::lock(&panel.recorded).clear();
+        let response = crate::graph_kit::canvas::show(
             ui,
             &SnarlWidget::new().id_salt(salt).style(style),
             &mut snarl,
             &mut viewer,
-            panel.keys.frame.take(),
+            frame,
             &format!("Procedural graph canvas, {} nodes", d.graph.nodes.len()),
         );
-        (viewer.drawn, viewer.culled)
+        let counts = (viewer.drawn, viewer.culled);
+        let slot = viewer.wire_slot.take();
+        let events = std::mem::take(&mut viewer.layout_events);
+        for event in &events {
+            // A note's text is a document setting: a header double-click selects the note so
+            // the settings panel edits it.
+            if let LayoutEvent::RenameFrame(frame) = *event
+                && let Some((_, note)) = legacy.frames.iter().find(|(f, _)| *f == frame)
+            {
+                edits.push(PanelEdit::Select(BTreeSet::from([*note])));
+            }
+        }
+        if slot.is_some() {
+            draw_guided(&snarl, &pins, &legacy, &panel.recorded, slot);
+        }
+        (counts, response, frame.is_some(), events)
     };
+    for (id, at) in legacy.moves(&d.graph, &layout_events, &mut panel.note_boxes) {
+        edits.push(PanelEdit::Move(id, at));
+    }
+    let hidden = legacy.frames.len() + legacy.aids.folded.len();
+    panel.legacy = Some(legacy);
     panel.header_rects = header_rects;
     panel.nodes_drawn = drawn.0;
-    // Culled: nodes outside the visible set (never put in the canvas) plus those the canvas skipped.
-    panel.nodes_culled = drawn.1 + d.graph.nodes.len().saturating_sub(panel.visible_buf.len());
+    // Count nodes outside the visible set as well as those the canvas skipped.
+    // Notes and folded reroutes draw as layout, not as nodes: they are neither drawn nor culled.
+    panel.nodes_culled = drawn.1
+        + d.graph
+            .nodes
+            .len()
+            .saturating_sub(panel.visible_buf.len() + hidden);
     if let Some(tf) = seen {
         panel.view_tf = Some(tf);
+        if let Some(at) = clip::cursor(&response, tf) {
+            panel.clipboard_at = at;
+        }
     }
     panel.canvas_framed = true;
-    // Box select on the canvas becomes the document's selection.
-    let boxed: BTreeSet<u32> = SnarlWidget::new()
-        .id_salt(salt)
-        .get_selected_nodes(ui)
-        .into_iter()
-        .filter_map(|n| snarl.get_node(n).copied())
-        .collect();
-    if boxed.len() > 1 && boxed != d.selection {
-        edits.push(PanelEdit::Select(boxed));
+    if !framed
+        && let Some(nodes) = clip::snarl_box(
+            ui,
+            &SnarlWidget::new().id_salt(salt),
+            &snarl,
+            |id| Some(*id),
+            &mut panel.clipboard_box,
+        )
+    {
+        edits.push(PanelEdit::Select(nodes));
+    }
+    if let Some(action) = clip::shortcut(&response, panel.clipboard_at) {
+        edits.push(PanelEdit::Clipboard(action));
     }
     for (_, pos, id) in snarl.nodes_pos_ids() {
         if let Some(n) = d.graph.nodes.get(id)
@@ -2503,7 +2668,7 @@ fn table_ui(ui: &mut egui::Ui, world: &World, panel: &mut ProcPanelUi, edits: &m
     panel.rows_drawn = drawn;
 }
 
-fn apply(world: &mut World, edits: Vec<PanelEdit>, pointer_down: bool) {
+fn apply(ctx: &egui::Context, world: &mut World, edits: Vec<PanelEdit>, pointer_down: bool) {
     for e in edits {
         let result = match e {
             PanelEdit::Add(ty, at) => {
@@ -2628,25 +2793,19 @@ fn apply(world: &mut World, edits: Vec<PanelEdit>, pointer_down: bool) {
                 }
                 Ok(())
             }
-            PanelEdit::Duplicate(ids) => doc::edit(world, "duplicate", None, |c| {
-                let frag = doc::copy_fragment(c.graph, &ids);
-                doc::paste_fragment(c.graph, &frag, (40.0, 40.0)).map(|_| ())
-            }),
+            PanelEdit::Duplicate(ids) => {
+                world.resource_mut::<ProcGraphDoc>().selection = ids;
+                clip::perform::<ProcGraphDoc>(ctx, world, clip::Action::Duplicate)
+                    .map_err(|err| doc::DocError::new("procgen_paste_invalid", err))
+            }
             PanelEdit::Save => doc::save(world).map(|_| ()),
             PanelEdit::Enter(id) => doc::enter_call(world, id).map(|_| ()),
             PanelEdit::Back => doc::back(world).map(|_| ()),
             PanelEdit::New(path, starter) => doc::new_graph(world, &path, starter.as_deref()),
             PanelEdit::SetStarter(on) => doc::set_starter(world, on),
-            PanelEdit::Clip(frag) => {
-                if let Some(mut d) = world.get_resource_mut::<ProcGraphDoc>() {
-                    d.clipboard = Some(frag);
-                }
-                Ok(())
-            }
+            PanelEdit::Clipboard(action) => clip::perform::<ProcGraphDoc>(ctx, world, action)
+                .map_err(|err| doc::DocError::new("procgen_paste_invalid", err)),
             PanelEdit::Pin(id, name, show) => doc::show_pin(world, id, &name, show),
-            PanelEdit::Paste(text) => doc::edit(world, "paste", None, |c| {
-                doc::paste_fragment(c.graph, &text, (40.0, 40.0)).map(|_| ())
-            }),
             PanelEdit::Resolve(theirs) => doc::resolve_conflict(world, theirs),
             PanelEdit::Collapse(nodes, path) => {
                 apply_panel_action(world, PanelAction::Collapse { nodes, path })
@@ -2842,6 +3001,289 @@ mod cull_tests {
         assert!(
             !names.iter().any(|name| name.contains("the fixture warning")),
             "the error glyph is not announced as an interactive widget: {names:?}"
+        );
+    }
+
+    fn note_test_app(graphs: BTreeMap<String, String>) -> regia_app::prelude::App {
+        use regia_app::prelude::{App, MinimalPlugins};
+        use regia_procgen::world::{ProcGenPlugin, ProcGenSettings, ProcGraphSource};
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins);
+        app.add_plugins(regia_scene::ScenePlugin);
+        app.insert_resource(ProcGenSettings {
+            inline: true,
+            source: ProcGraphSource::Memory(graphs),
+            ..ProcGenSettings::default()
+        });
+        app.add_plugins(ProcGenPlugin);
+        app.init_resource::<crate::command::UndoStack>();
+        super::super::install(app.world_mut());
+        app.finish_plugins();
+        app.update();
+        app
+    }
+
+    fn note_test_graph(note_at: (f64, f64), text: &str) -> ProcGraph {
+        let mut g = ProcGraph::default();
+        let mut n = regia_procgen::graph::NodeEntry::new("in.self");
+        n.at = (0.0, 0.0);
+        g.nodes.insert(1, n);
+        let mut note = regia_procgen::graph::NodeEntry::new("note");
+        note.at = note_at;
+        note.settings
+            .insert("text".into(), regia_procgen::SettingValue::Str(text.into()));
+        g.nodes.insert(20, note);
+        g
+    }
+
+    fn panel_step(ctx: &egui::Context, world: &mut World, frame_nr: &mut usize, events: Vec<egui::Event>) {
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1600.0, 900.0),
+            )),
+            time: Some(*frame_nr as f64 / 60.0),
+            predicted_dt: 1.0 / 60.0,
+            events,
+            ..Default::default()
+        };
+        *frame_nr += 1;
+        let mut out = ctx.run_ui(raw, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| procgen_graph_panel(ui, world));
+        });
+        out.textures_delta.clear();
+    }
+
+    fn drag_pointer(
+        ctx: &egui::Context,
+        world: &mut World,
+        frame_nr: &mut usize,
+        start: egui::Pos2,
+        end: egui::Pos2,
+    ) {
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let mid = egui::pos2(start.x.midpoint(end.x), start.y.midpoint(end.y));
+        panel_step(
+            ctx,
+            world,
+            frame_nr,
+            vec![egui::Event::PointerMoved(start), button(start, true)],
+        );
+        panel_step(ctx, world, frame_nr, vec![egui::Event::PointerMoved(mid)]);
+        panel_step(ctx, world, frame_nr, vec![egui::Event::PointerMoved(end)]);
+        panel_step(ctx, world, frame_nr, vec![button(end, false)]);
+        panel_step(ctx, world, frame_nr, Vec::new());
+    }
+
+    fn note_frame_and_tf(
+        world: &World,
+        note_id: u32,
+    ) -> (egui::emath::TSTransform, crate::graph_kit::layout::CommentFrame) {
+        let ui = world.resource::<ProcPanelUi>();
+        let tf = ui.view_tf.expect("canvas transform");
+        let legacy = ui.legacy.as_ref().expect("legacy layout");
+        let (frame_id, _) = legacy
+            .frames
+            .iter()
+            .find(|(_, n)| *n == note_id)
+            .copied()
+            .expect("note frame");
+        let frame = legacy.layout.frame(frame_id).cloned().expect("frame bounds");
+        (tf, frame)
+    }
+
+    fn grip_center(
+        frame: &crate::graph_kit::layout::CommentFrame,
+        want: crate::graph_kit::frames::FrameGrip,
+    ) -> egui::Pos2 {
+        crate::graph_kit::frames::frame_grips(frame.min, frame.max)
+            .into_iter()
+            .find(|(g, _)| *g == want)
+            .map(|(_, rect)| rect.center())
+            .expect("grip")
+    }
+
+    #[test]
+    fn log_05_procgen_note_left_and_top_resize_stays_view_state_off_undo_stack() {
+        use crate::graph_kit::frames::FrameGrip;
+        let g = note_test_graph((120.0, 200.0), "scatter rocks");
+        let mut app = note_test_app(BTreeMap::from([("notes.pgraph.ron".into(), g.to_ron())]));
+        doc::open(app.world_mut(), "notes.pgraph.ron").expect("open");
+        set_culling(app.world_mut(), false);
+        let ctx = egui::Context::default();
+        let mut frame_nr = 0;
+        for _ in 0..4 {
+            panel_step(&ctx, app.world_mut(), &mut frame_nr, Vec::new());
+            app.update();
+        }
+        let before_ron = app.world().resource::<ProcGraphDoc>().graph.to_ron();
+        let (tf, before_frame) = note_frame_and_tf(app.world(), 20);
+
+        // Drag the left resize grip 40 points left: view state only, no document edit or undo entry.
+        let left_grip = FrameGrip::Resize {
+            left: true,
+            right: false,
+            top: false,
+            bottom: false,
+        };
+        let start = tf * grip_center(&before_frame, left_grip);
+        let end = tf * (grip_center(&before_frame, left_grip) + egui::vec2(-40.0, 0.0));
+        drag_pointer(&ctx, app.world_mut(), &mut frame_nr, start, end);
+        app.update();
+
+        assert_eq!(
+            app.world().resource::<ProcGraphDoc>().graph.to_ron(),
+            before_ron,
+            "left resize must leave .pgraph.ron unchanged"
+        );
+        assert_eq!(
+            app.world().resource::<crate::command::UndoStack>().undo_depth(),
+            0,
+            "left resize must not push an undo entry"
+        );
+        let (tf, after_left) = note_frame_and_tf(app.world(), 20);
+        assert!(
+            after_left.min[0] < before_frame.min[0] - 20.0,
+            "left edge moved left: {:?} -> {:?}",
+            before_frame.min,
+            after_left.min
+        );
+        assert!(
+            (after_left.max[0] - before_frame.max[0]).abs() < 1.0,
+            "right edge stayed put on left resize: {:?} -> {:?}",
+            before_frame.max,
+            after_left.max
+        );
+
+        // Drag the top resize grip 30 points up: still view state only.
+        let top_grip = FrameGrip::Resize {
+            left: false,
+            right: false,
+            top: true,
+            bottom: false,
+        };
+        let start = tf * grip_center(&after_left, top_grip);
+        let end = tf * (grip_center(&after_left, top_grip) + egui::vec2(0.0, -30.0));
+        drag_pointer(&ctx, app.world_mut(), &mut frame_nr, start, end);
+        app.update();
+
+        assert_eq!(
+            app.world().resource::<ProcGraphDoc>().graph.to_ron(),
+            before_ron,
+            "top resize must leave .pgraph.ron unchanged"
+        );
+        assert_eq!(
+            app.world().resource::<crate::command::UndoStack>().undo_depth(),
+            0,
+            "top resize must not push an undo entry"
+        );
+        let (tf, after_top) = note_frame_and_tf(app.world(), 20);
+        assert!(
+            after_top.min[1] < after_left.min[1] - 15.0,
+            "top edge moved up: {:?} -> {:?}",
+            after_left.min,
+            after_top.min
+        );
+        assert!(
+            (after_top.max[1] - after_left.max[1]).abs() < 1.0,
+            "bottom edge stayed put on top resize: {:?} -> {:?}",
+            after_left.max,
+            after_top.max
+        );
+
+        // Dragging the header moves the note node (one undo entry), and undoing restores both the
+        // document position and the left/top resized frame bounds.
+        let start = tf * grip_center(&after_top, FrameGrip::Move);
+        let end = tf * (grip_center(&after_top, FrameGrip::Move) + egui::vec2(50.0, 25.0));
+        drag_pointer(&ctx, app.world_mut(), &mut frame_nr, start, end);
+        app.update();
+        assert_eq!(
+            app.world().resource::<crate::command::UndoStack>().undo_depth(),
+            1,
+            "header drag pushes one undo entry"
+        );
+        let moved_at = app
+            .world()
+            .resource::<ProcGraphDoc>()
+            .graph
+            .nodes
+            .get(&20)
+            .expect("note")
+            .at;
+        assert!(
+            (moved_at.0 - 170.0).abs() < 2.0 && (moved_at.1 - 225.0).abs() < 2.0,
+            "header drag moved note by travel: {moved_at:?}"
+        );
+        assert!(crate::command::undo_world(app.world_mut()));
+        for _ in 0..2 {
+            panel_step(&ctx, app.world_mut(), &mut frame_nr, Vec::new());
+            app.update();
+        }
+        assert_eq!(
+            app.world().resource::<ProcGraphDoc>().graph.to_ron(),
+            before_ron,
+            "undo restores the original .pgraph.ron"
+        );
+        let (_, after_undo) = note_frame_and_tf(app.world(), 20);
+        assert!(
+            (after_undo.min[0] - after_top.min[0]).abs() < 1.0
+                && (after_undo.min[1] - after_top.min[1]).abs() < 1.0
+                && (after_undo.max[0] - after_top.max[0]).abs() < 1.0
+                && (after_undo.max[1] - after_top.max[1]).abs() < 1.0,
+            "undo keeps the resized note frame intact: {after_top:?} -> {after_undo:?}"
+        );
+    }
+
+    #[test]
+    fn log_05_opening_another_procgen_graph_clears_note_frame_view_state() {
+        use crate::graph_kit::frames::FrameGrip;
+        let a = note_test_graph((120.0, 200.0), "first");
+        let b = note_test_graph((120.0, 200.0), "second");
+        let mut app = note_test_app(BTreeMap::from([
+            ("a.pgraph.ron".into(), a.to_ron()),
+            ("b.pgraph.ron".into(), b.to_ron()),
+        ]));
+        doc::open(app.world_mut(), "a.pgraph.ron").expect("open a");
+        set_culling(app.world_mut(), false);
+        let ctx = egui::Context::default();
+        let mut frame_nr = 0;
+        for _ in 0..4 {
+            panel_step(&ctx, app.world_mut(), &mut frame_nr, Vec::new());
+            app.update();
+        }
+        let (tf, before_a) = note_frame_and_tf(app.world(), 20);
+        let right_grip = FrameGrip::Resize {
+            left: false,
+            right: true,
+            top: false,
+            bottom: false,
+        };
+        let start = tf * grip_center(&before_a, right_grip);
+        let end = tf * (grip_center(&before_a, right_grip) + egui::vec2(80.0, 0.0));
+        drag_pointer(&ctx, app.world_mut(), &mut frame_nr, start, end);
+        app.update();
+        let (_, after_a) = note_frame_and_tf(app.world(), 20);
+        assert!(
+            after_a.max[0] - after_a.min[0] > super::super::legacy_layout::NOTE_MIN_WIDTH + 50.0,
+            "note in graph A was resized wider: {after_a:?}"
+        );
+
+        // Opening another graph with the same note id must start with its default fit size.
+        doc::open(app.world_mut(), "b.pgraph.ron").expect("open b");
+        for _ in 0..4 {
+            panel_step(&ctx, app.world_mut(), &mut frame_nr, Vec::new());
+            app.update();
+        }
+        let (_, frame_b) = note_frame_and_tf(app.world(), 20);
+        let width_b = frame_b.max[0] - frame_b.min[0];
+        assert!(
+            (width_b - super::super::legacy_layout::NOTE_MIN_WIDTH).abs() < 1.0,
+            "graph A's note resize must not leak to graph B's note 20: width {width_b}"
         );
     }
 }

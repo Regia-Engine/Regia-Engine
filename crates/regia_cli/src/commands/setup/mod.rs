@@ -15,6 +15,8 @@
 //! interrupted run resumes at the step that did not finish.
 
 pub mod answers;
+pub mod archive;
+pub mod connect;
 pub mod download;
 pub mod host;
 pub mod state;
@@ -65,7 +67,11 @@ pub const ERROR_CODES: &[&str] = &[
     "download_no_space",
     "disk_short",
     "archive_no_tools_for_host",
+    "engine_dir_not_empty",
+    "engine_version_mismatch",
     "path_profile_unknown",
+    "connect_client_unknown",
+    "connect_config_unparsable",
     "licence_not_accepted",
     "licence_changed",
     "licence_needs_user",
@@ -151,6 +157,8 @@ pub enum SetupCommand {
     /// Save or read the plan's answers.
     #[command(subcommand)]
     Answers(AnswersCommand),
+    /// Connect or disconnect a game project's MCP client entry and agent permissions profile.
+    Connect(connect::ConnectArgs),
 }
 
 /// Arguments of `regia setup run`.
@@ -514,6 +522,7 @@ pub fn run_with(
             Some(SetupCommand::Run(r)) => r.json,
             Some(SetupCommand::Status(s)) => s.json,
             Some(SetupCommand::Answers(AnswersCommand::Get { json, .. })) => *json,
+            Some(SetupCommand::Connect(c)) => c.json,
             _ => false,
         };
     if args.plan && args.command.is_some() {
@@ -680,6 +689,16 @@ pub fn run_with(
                 }
             };
             run_steps(r, host, &answers, &mut state, &config, out, terminal)
+        }
+        Some(SetupCommand::Connect(c)) => {
+            let answers = match answers::resolve(host, &state.answers, &args.answers, engine) {
+                Ok(a) => a,
+                Err(err) => {
+                    report_error(out, c.json, &err);
+                    return EXIT_USAGE;
+                }
+            };
+            connect::run_command(c, host, &answers, &mut state, &config, out, terminal)
         }
     }
 }

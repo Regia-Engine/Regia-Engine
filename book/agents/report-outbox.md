@@ -76,11 +76,23 @@ writes no ledger; a remote `http://` endpoint is refused unless `allow_cleartext
   after every confirmed part. A transport error or any other status leaves the part pending,
   stops that log for this flush (later parts would leave a gap) and records `last_error`; the
   next flush sends the same part again. One flush sends at most `max_parts_per_flush` parts (64).
+- **Sanitized-payload manifest.** When `sanitized-payload.manifest` (RON v1,
+  `SanitizedPayloadManifest`, `policy: "regia.recovery.privacy"`, `sanitized: true`, ADR-11557)
+  sits in the logs directory, the outbox validates it (fail-closed on symlinks, wrong policy/version
+  or `sanitized: false`) and uploads only `allowed_fields`, failing closed (ADR-12306): a line
+  that is one JSON object keeps its listed keys, and kept object and array values are filtered
+  the same way, so a nested unlisted key never survives. Any other line keeps only `key=value`
+  tokens with a listed key (a `key={...}` value is filtered as an object), bare JSON objects
+  (filtered) and log level words; free text, paths and unlisted fields are dropped. A line whose
+  object or quote does not parse, or where no listed field survives, is not uploaded. Published `unclean-*` recovery directories verified by
+  `regia_core::log::session::is_published_recovery_report` are discovered alongside `*.log` /
+  `*.jsonl` files.
 - **Crash resend.** A `crash-*.txt` marker (written by `regia_platform::crash`; also a
   quarantined `.rejected` one) not seen before sets its session log back to byte 0 once. The
   session log is the one whose start-time name (`YYYY-MM-DD_HH-MM-SS[_N].log`) is the latest at
-  or before the marker's. The marker's name is kept in the ledger, so the same crash never
-  resends again, even after the reporter removed the report.
+  or before the marker's, plus every log listed in the sanitized-payload manifest's `crash_logs`
+  (even when its file name is not a start-time timestamp). The marker's name is kept in the ledger,
+  so the same crash never resends again, even after the reporter removed the report.
 
 Rust hosts that send from elsewhere use `Outbox::open(ledger, settings)`, `Outbox::flush(&reporter,
 &sources, &mut transport)` and `Outbox::status(&sources)`, with any

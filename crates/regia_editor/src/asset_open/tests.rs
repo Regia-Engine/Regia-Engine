@@ -763,3 +763,70 @@ fn folder_actions_are_scoped_to_the_folder() {
     .expect("audit");
     assert_eq!(audit["rows"], json!(3), "{audit}");
 }
+
+#[test]
+fn asset_open_sniffs_sprite_clip_data_asset_and_routes_to_panel() {
+    let root = project("asset-open-sprite-clip");
+    let clip_rel = "assets/anim/hero_walk.data.ron";
+    let clip_path = root.join(clip_rel);
+    std::fs::create_dir_all(clip_path.parent().expect("parent")).expect("dir");
+    let clip = regia_2d::SpriteClip {
+        sheet: "assets/sprites/hero.png".into(),
+        cell_width: 32,
+        cell_height: 32,
+        frames: vec![regia_2d::ClipFrame::new(0, 0, 100)],
+        ..regia_2d::SpriteClip::default()
+    };
+    let ron = crate::sprite_clip_editor::clip_to_ron(&clip).expect("serialize clip");
+    std::fs::write(&clip_path, ron).expect("write clip");
+
+    // Opening a SpriteClip .data.ron routes to Panel::SpriteClip and opens it in SpriteClipEditor.
+    let mut world = world_at(&root);
+    let opened = open(&mut world, clip_rel).expect("open sprite clip");
+    assert_eq!(opened.kind.name, "sprite_clip");
+    assert_eq!(opened.kind.panel, Some(Panel::SpriteClip));
+    let editor = world.resource::<crate::sprite_clip_editor::SpriteClipEditor>();
+    assert_eq!(editor.doc().expect("active clip").path, clip_rel);
+    let layout_reqs = world.resource::<crate::editor_layout::LayoutRequests>();
+    assert!(
+        layout_reqs
+            .pending
+            .iter()
+            .any(|r| matches!(r, crate::editor_layout::LayoutRequest::Open(Panel::SpriteClip))),
+        "opening a sprite clip must request Panel::SpriteClip"
+    );
+
+    // Double-clicking in the Content Browser uses the same sniffing route.
+    let mut browser_world = world_at(&root);
+    let mut state = ContentBrowserState {
+        project_root: Some(root.clone()),
+        ..ContentBrowserState::default()
+    };
+    let mut level = browser_world.resource::<crate::level_io::OpenLevel>().clone();
+    let toast = open_from_browser(&mut browser_world, &mut state, &mut level, clip_rel);
+    assert_eq!(
+        toast, None,
+        "Content Browser double click must open sprite clip cleanly"
+    );
+    assert_eq!(
+        browser_world
+            .resource::<crate::sprite_clip_editor::SpriteClipEditor>()
+            .doc()
+            .expect("opened clip")
+            .path,
+        clip_rel
+    );
+
+    // Another .data.ron (OpenLoot) still opens in the generic DataAssetEditor.
+    let loot_rel = "assets/data/loot.data.ron";
+    let mut loot_world = world_at(&root);
+    let opened_loot = open(&mut loot_world, loot_rel).expect("open generic data asset");
+    assert_eq!(opened_loot.kind.name, "data_asset");
+    assert!(
+        loot_world
+            .get_resource::<crate::data_asset::DataAssetEditor>()
+            .and_then(|e| e.doc.as_ref())
+            .is_some(),
+        "non-clip data asset must still open in DataAssetEditor"
+    );
+}

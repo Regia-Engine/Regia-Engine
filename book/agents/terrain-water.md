@@ -154,3 +154,15 @@ runs down from the pier's shadow on the surface along the refracted sun; with `s
 the camera still, `passes.history_frames` reaches 16 and the shafts stop crawling; a camera cut (a
 teleport the frame renderer detects) brings `history_frames` back to 1. Above the water with `shafts_from_above` on, shafts show
 in the water in front of the camera and nowhere above it.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+terrain.set_water
+terrain.water
+water.caustics_stats {"depth": 1.0}
+water.set_caustics {"enabled": true, "shaft_steps": 12, "strength": 1.0}
+```

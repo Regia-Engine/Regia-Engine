@@ -23,9 +23,13 @@
 //! arc-length arrays of each distance-matched clip (cumulative ground distance and neighbor
 //! ground speed per frame) and the per-frame clip speed. The runtime reads them when present
 //! and computes the same values when absent (the clip speeds at load, from the stored raw
-//! features; the arc lengths on first use, from the clips). [`migrate_cooked_motiondb`]
-//! rewrites a version-1 or version-2 payload at version 3 with the clip speeds (the arc
-//! lengths need the clips: [`MotionDatabase::bake_arc_lengths`]).
+//! features; the arc lengths on first use, from the clips).
+//!
+//! Cooked version 4 (ADR-13933) adds the indices of clips a cook stored arc lengths for even
+//! when they are not distance-matched (a host named them before cook). A version-3 payload
+//! loads as version 4 with that list empty. [`migrate_cooked_motiondb`] rewrites version 1, 2
+//! or 3 at version 4. Arc lengths that need the clips stay absent until
+//! [`MotionDatabase::bake_arc_lengths`] or [`MotionDatabase::bake_named_distance_clips`].
 
 // Source: the layout is this engine's own (spec 52 § 4); FNV-1a is Fowler, Noll and Vo's public
 // domain hash. Original code; nothing ported.
@@ -46,8 +50,9 @@ use crate::skeleton::Skeleton;
 pub const MOTIONDB_FORMAT_VERSION: u32 = 2;
 
 /// The cooked motion-database payload version (distinct from the cooked container's version).
-/// Version 3 (ADR-7817) adds the optional arc-length and clip-speed arrays.
-pub const COOKED_MOTIONDB_VERSION: u32 = 3;
+/// Version 3 (ADR-7817) adds the optional arc-length and clip-speed arrays. Version 4
+/// (ADR-13933) adds the host distance-clip indices beside those arrays.
+pub const COOKED_MOTIONDB_VERSION: u32 = 4;
 
 /// Normalized rows the cooked payload stores to verify the loader's recomputation.
 const SAMPLE_ROWS: usize = 16;
@@ -337,21 +342,24 @@ pub fn motiondb_schema_fingerprint() -> String {
 }
 
 /// `from` versions the cooked payload loader still reads (`motiondb-cooked` v1 → v2, ADR-2858;
-/// v2 → v3, ADR-7817): [`MotionDatabase::from_cooked_payload`] upgrades a v1 payload in memory
-/// (the contact settings absent, the two new group weights zero) and loads a v1 or v2 payload
-/// without the optional arrays, so an old cache loads as the same database.
-/// [`migrate_cooked_motiondb`] rewrites either at the current version. Cooking writes v3.
+/// v2 → v3, ADR-7817; v3 → v4, ADR-13933): [`MotionDatabase::from_cooked_payload`] upgrades a v1
+/// payload in memory (the contact settings absent, the two new group weights zero), loads a v1 or
+/// v2 payload without the optional arrays, and loads a v3 payload with an empty host distance-clip
+/// list, so an old cache loads as the same database. [`migrate_cooked_motiondb`] rewrites any of
+/// them at the current version. Cooking writes v4.
 #[must_use]
 pub fn cooked_motiondb_migration_sources() -> Vec<u32> {
-    vec![1, 2]
+    vec![1, 2, 3]
 }
 
 /// Rewrite a cooked motion-database payload of any supported version at
-/// [`COOKED_MOTIONDB_VERSION`] (`regia upgrade-project`, ADR-7817): the same database, plus the
-/// per-frame clip-speed array (computed from the stored raw features). The arc-length arrays
-/// need the clips, so a payload without them stays without them (the player samples the clips
-/// on first use, with the same result); a re-cook or [`MotionDatabase::bake_arc_lengths`] adds
-/// them. A current payload comes back byte for byte.
+/// [`COOKED_MOTIONDB_VERSION`] (`regia upgrade-project`, ADR-7817, ADR-13933): the same database,
+/// plus the per-frame clip-speed array (computed from the stored raw features). The arc-length
+/// arrays need the clips, so a payload without them stays without them (the player samples the
+/// clips on first use, with the same result); a re-cook, [`MotionDatabase::bake_arc_lengths`] or
+/// [`MotionDatabase::bake_named_distance_clips`] adds them. A version-3 payload keeps the arc
+/// lengths it stored and gains an empty host distance-clip list. A current payload comes back
+/// byte for byte.
 ///
 /// # Errors
 ///
@@ -370,11 +378,11 @@ pub fn migrate_cooked_motiondb(payload: &[u8]) -> Result<Vec<u8>, MotionMatchErr
 pub fn cooked_motiondb_schema_fingerprint() -> String {
     use regia_core::schema::{join_field_lists, serde_field_names};
     join_field_lists(&[
-        serde_field_names::<CookedBody<CookedSchema, CookedPaths>>(),
+        serde_field_names::<CookedBody<CookedSchema, CookedPathsV4>>(),
         serde_field_names::<CookedSchema>(),
         serde_field_names::<CookedClip>(),
         serde_field_names::<KdParts>(),
-        serde_field_names::<CookedPaths>(),
+        serde_field_names::<CookedPathsV4>(),
         serde_field_names::<CookedArcLengths>(),
     ])
 }
@@ -669,6 +677,15 @@ struct CookedPaths {
     clip_speed: Vec<f32>,
 }
 
+/// The optional arrays of cooked v4 (ADR-7817, ADR-13933). `host_distance_clips` lists clips
+/// that store arc lengths even when `distance_matched` is false. Empty lists mean "not stored".
+#[derive(Serialize, Deserialize, Default)]
+struct CookedPathsV4 {
+    arc_lengths: Vec<CookedArcLengths>,
+    clip_speed: Vec<f32>,
+    host_distance_clips: Vec<u32>,
+}
+
 /// The cooked body; `S` is the schema of the payload's version and `P` its optional arrays
 /// (`()` before v3, which postcard writes as nothing, so v1 and v2 bytes are unchanged).
 #[derive(Serialize, Deserialize)]
@@ -760,7 +777,7 @@ fn sample_rows(frames: usize) -> Vec<u32> {
 }
 
 impl MotionDatabase {
-    fn cooked_body(&self) -> CookedBody<CookedSchema, CookedPaths> {
+    fn cooked_body(&self) -> CookedBody<CookedSchema, CookedPathsV4> {
         let s = &self.schema;
         let w = s.weights;
         let dims = self.dimensions();
@@ -829,7 +846,7 @@ impl MotionDatabase {
             mean: self.mean.clone(),
             scale: self.scale.clone(),
             kd: self.tree.to_parts(),
-            paths: CookedPaths {
+            paths: CookedPathsV4 {
                 arc_lengths: self
                     .arc_lengths
                     .iter()
@@ -843,6 +860,7 @@ impl MotionDatabase {
                     })
                     .collect(),
                 clip_speed: self.clip_speed.clone(),
+                host_distance_clips: self.host_distance_clips.clone(),
             },
             tag_counts: self.tag_counts.to_vec(),
             target_count: self.target_count as u64,
@@ -907,6 +925,27 @@ impl MotionDatabase {
         hashed_payload(&self.cooked_body().convert(2, |s| s, |_| ()))
     }
 
+    /// The payload in the version-3 layout (optional arrays, no host distance-clip list): what a
+    /// build before ADR-13933 cooked. Arc lengths of clips that are not distance matched are
+    /// dropped. Tests only.
+    #[cfg(test)]
+    pub(crate) fn to_cooked_payload_v3(&self) -> Result<Vec<u8>, MotionMatchError> {
+        let flagged: Vec<bool> = self.clips.iter().map(|clip| clip.distance_matched).collect();
+        let v3 = self.cooked_body().convert(
+            3,
+            |schema| schema,
+            |paths| CookedPaths {
+                arc_lengths: paths
+                    .arc_lengths
+                    .into_iter()
+                    .filter(|arrays| flagged.get(arrays.clip as usize).copied().unwrap_or(false))
+                    .collect(),
+                clip_speed: paths.clip_speed,
+            },
+        );
+        hashed_payload(&v3)
+    }
+
     /// The payload's content hash: 64-bit FNV-1a over the cooked bytes before the hash (the
     /// value a cooked file stores in its last eight bytes).
     pub fn content_hash(&self) -> u64 {
@@ -939,16 +978,29 @@ impl MotionDatabase {
     pub fn from_cooked_payload(payload: &[u8]) -> Result<MotionDatabase, MotionMatchError> {
         let version = Self::cooked_payload_version(payload)?;
         let bytes = checked_body(payload)?;
-        let body: CookedBody<CookedSchema, CookedPaths> = match version {
+        let body: CookedBody<CookedSchema, CookedPathsV4> = match version {
             1 => {
                 let old: CookedBody<CookedSchemaV1, ()> =
                     postcard::from_bytes(bytes).map_err(|e| corrupt(e.to_string()))?;
-                old.convert(1, CookedSchemaV1::upgrade, |()| CookedPaths::default())
+                old.convert(1, CookedSchemaV1::upgrade, |()| CookedPathsV4::default())
             }
             2 => {
                 let old: CookedBody<CookedSchema, ()> =
                     postcard::from_bytes(bytes).map_err(|e| corrupt(e.to_string()))?;
-                old.convert(2, |s| s, |()| CookedPaths::default())
+                old.convert(2, |schema| schema, |()| CookedPathsV4::default())
+            }
+            3 => {
+                let old: CookedBody<CookedSchema, CookedPaths> =
+                    postcard::from_bytes(bytes).map_err(|e| corrupt(e.to_string()))?;
+                old.convert(
+                    3,
+                    |schema| schema,
+                    |paths| CookedPathsV4 {
+                        arc_lengths: paths.arc_lengths,
+                        clip_speed: paths.clip_speed,
+                        host_distance_clips: Vec::new(),
+                    },
+                )
             }
             COOKED_MOTIONDB_VERSION => postcard::from_bytes(bytes).map_err(|e| corrupt(e.to_string()))?,
             found => {
@@ -1124,21 +1176,32 @@ impl MotionDatabase {
             .filter_map(|(clip, code)| BuildWarning::from_code(clip as usize, code))
             .collect();
         let paths = body.paths;
+        if paths
+            .host_distance_clips
+            .iter()
+            .any(|index| *index as usize >= clips.len())
+        {
+            return Err(corrupt("a host distance clip is out of range"));
+        }
         if !paths.clip_speed.is_empty()
             && (paths.clip_speed.len() != frames
                 || paths.clip_speed.iter().any(|v| !v.is_finite() || *v < 0.0))
         {
             return Err(corrupt("the clip-speed array does not match the frames"));
         }
+        let host_distance_clips = paths.host_distance_clips;
         let mut arc_lengths: Vec<Option<ArcLengthArrays>> = Vec::new();
         for cooked in paths.arc_lengths {
             let clip = cooked.clip as usize;
-            let range = clips
+            let allowed = clips
                 .get(clip)
-                .filter(|r| r.distance_matched && clip >= arc_lengths.len())
-                .ok_or_else(|| {
-                    corrupt("arc lengths of a clip that is not distance matched, or out of order")
-                })?;
+                .is_some_and(|range| range.distance_matched || host_distance_clips.contains(&(clip as u32)));
+            if !allowed || clip < arc_lengths.len() {
+                return Err(corrupt(
+                    "arc lengths of a clip that is not distance matched, or out of order",
+                ));
+            }
+            let range = &clips[clip];
             let arrays = ArcLengthArrays {
                 distances: cooked.distances,
                 speeds: cooked.speeds,
@@ -1171,6 +1234,7 @@ impl MotionDatabase {
             mirror: body.mirror,
             clip_speed: paths.clip_speed,
             arc_lengths,
+            host_distance_clips,
         };
         if database.clip_speed.is_empty() {
             // Not stored (a payload before v3): the same values from the stored raw features.

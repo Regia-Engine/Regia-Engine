@@ -251,6 +251,7 @@ fn cached_tag(b: &Breadcrumbs, name: &'static str) -> PassTag {
     if let Some(tag) = TAG_CACHE.with(|c| c.borrow().get(&key).copied()) {
         return tag;
     }
+    count_stores(1);
     FRAME_PASS_INTERNS.fetch_add(1, Ordering::Relaxed);
     let tag = b.intern(name);
     TAG_CACHE.with(|c| c.borrow_mut().insert(key, tag));
@@ -515,7 +516,44 @@ impl Default for Breadcrumbs {
 }
 
 fn locked<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    // A lock is two atomic writes: the acquiring read-modify-write and the releasing store.
+    count_stores(2);
     m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+// Spec 54 tests 19 and 21 as counts (ADR-11077): every atomic write this module issues (a
+// `store`, a read-modify-write, two per mutex acquisition) adds to a per-thread counter in
+// `test-hooks` builds. The counter is a plain thread-local cell, so counting adds no atomic store
+// of its own. Without the feature `count_stores` is empty.
+#[cfg(feature = "test-hooks")]
+thread_local! {
+    static ATOMIC_STORES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(feature = "test-hooks")]
+#[inline]
+fn count_stores(n: u64) {
+    ATOMIC_STORES.with(|c| c.set(c.get().wrapping_add(n)));
+}
+
+#[cfg(not(feature = "test-hooks"))]
+#[inline]
+fn count_stores(_n: u64) {}
+
+/// Atomic writes the breadcrumb code has issued on the calling thread so far (`test-hooks`
+/// builds only; spec 54 tests 19 and 21, ADR-11077). Each `store` or read-modify-write on an
+/// atomic counts one, and each mutex acquisition counts two (the acquiring read-modify-write and
+/// the releasing store). Mutex counts model an uncontended acquire/release; platform-specific
+/// contention writes are not measured. A disabled marker path adds nothing. After warm-up an enabled marker adds
+/// at most 2: a [`Breadcrumbs::pass`] open takes the name-table lock, and a cached
+/// [`frame_pass`] or a [`frame_pass_tag`] adds none. The frame path's first use of a name adds 3
+/// (the intern count and the name-table lock).
+/// The counter is independent of heap allocations: a relaxed store that allocates nothing still
+/// moves it.
+#[cfg(feature = "test-hooks")]
+#[must_use]
+pub fn thread_atomic_stores() -> u64 {
+    ATOMIC_STORES.with(std::cell::Cell::get)
 }
 
 impl Breadcrumbs {
@@ -550,11 +588,14 @@ impl Breadcrumbs {
         let frames = config
             .ring_frames
             .clamp(*RING_FRAMES_RANGE.start(), *RING_FRAMES_RANGE.end());
+        count_stores(1);
         self.ring_frames.store(frames, Ordering::Relaxed);
+        count_stores(1);
         self.timestamps.store(
             u8::from(config.timestamps == TimestampMode::WhenSupported),
             Ordering::Relaxed,
         );
+        count_stores(1);
         self.enabled.store(config.enabled, Ordering::Relaxed);
     }
 
@@ -607,6 +648,7 @@ impl Breadcrumbs {
     /// is published.
     pub fn note_submit(&self, lists: &[&CrumbList], frame: u64) -> SubmissionId {
         let _span = tracing::trace_span!("breadcrumbs_publish").entered();
+        count_stores(1);
         let id = self.submitted.fetch_add(1, Ordering::Relaxed) + 1;
         let ring = usize::from(self.ring_frames.load(Ordering::Relaxed));
         {
@@ -653,7 +695,9 @@ impl Breadcrumbs {
     pub fn note_completed(&self, id: SubmissionId) {
         let mut t = locked(&self.tracker);
         t.note_completed(id.0);
+        count_stores(1);
         self.completed.store(t.completed, Ordering::Relaxed);
+        count_stores(1);
         self.acknowledged.store(t.acknowledged_frame, Ordering::Relaxed);
     }
 
@@ -694,6 +738,7 @@ impl Breadcrumbs {
             let Ok(rec) = slot.try_lock() else {
                 continue;
             };
+            count_stores(2);
             if rec.frame == frame && !rec.submissions.is_empty() {
                 opened = Some(rec.markers.iter().filter(|m| m.open).count());
                 break;
@@ -734,6 +779,7 @@ impl Breadcrumbs {
             loop {
                 match slot.try_lock() {
                     Ok(rec) => {
+                        count_stores(2);
                         if !rec.submissions.is_empty() {
                             frames.push(rec.clone());
                         }
@@ -741,6 +787,7 @@ impl Breadcrumbs {
                     }
                     Err(TryLockError::Poisoned(p)) => {
                         let rec = p.into_inner();
+                        count_stores(2);
                         if !rec.submissions.is_empty() {
                             frames.push(rec.clone());
                         }
@@ -787,8 +834,14 @@ impl Breadcrumbs {
         let ring = usize::from(self.ring_frames.load(Ordering::Relaxed));
         for slot in &self.ring.slots[..ring] {
             match slot.try_lock() {
-                Ok(rec) => visit_fresh(&rec, after, &mut visit),
-                Err(TryLockError::Poisoned(p)) => visit_fresh(&p.into_inner(), after, &mut visit),
+                Ok(rec) => {
+                    count_stores(2);
+                    visit_fresh(&rec, after, &mut visit);
+                }
+                Err(TryLockError::Poisoned(p)) => {
+                    count_stores(2);
+                    visit_fresh(&p.into_inner(), after, &mut visit);
+                }
                 Err(TryLockError::WouldBlock) => skipped = skipped.saturating_add(1),
             }
         }
@@ -870,6 +923,7 @@ static CURRENT_FRAME: AtomicU64 = AtomicU64::new(0);
 /// The frame being recorded (the frame path calls this once at frame start). Also clears the
 /// calling thread's list, so passes recorded outside a tracked submit never pile up.
 pub fn begin_frame(frame: u64) {
+    count_stores(1);
     CURRENT_FRAME.store(frame, Ordering::Relaxed);
     FRAME_LIST.with(|l| l.borrow_mut().clear());
     if let Some(observer) = FRAME_OBSERVER.get() {
@@ -1442,7 +1496,7 @@ impl regia_app::Plugin for BreadcrumbsPlugin {
 /// shipped code.
 #[cfg(feature = "test-hooks")]
 pub mod fault {
-    use super::{Ordering, locked};
+    use super::{Ordering, count_stores, locked};
     use std::sync::Mutex;
     use std::sync::atomic::AtomicBool;
 
@@ -1475,15 +1529,19 @@ pub mod fault {
     /// Arms `fault`, replacing an earlier one.
     pub fn arm(fault: Fault) {
         *locked(&PLAN) = Some(fault);
+        count_stores(1);
         ARMED.store(true, Ordering::Release);
     }
 
     /// Forgets any armed fault and lifts a stall.
     pub fn disarm() {
         *locked(&PLAN) = None;
+        count_stores(1);
         ARMED.store(false, Ordering::Release);
+        count_stores(1);
         STALL_FROM.store(0, Ordering::Relaxed);
         *locked(&IN_PASS_PLAN) = None;
+        count_stores(1);
         IN_PASS_ARMED.store(false, Ordering::Release);
         *locked(&IN_PASS_HIT) = None;
     }
@@ -1499,6 +1557,7 @@ pub mod fault {
     /// right after that submit. The report's first suspect is this pass. [`disarm`] forgets it.
     pub fn arm_in_pass(pass: impl Into<String>, at_frame: u64) {
         *locked(&IN_PASS_PLAN) = Some((pass.into(), at_frame));
+        count_stores(1);
         IN_PASS_ARMED.store(true, Ordering::Release);
     }
 
@@ -1514,6 +1573,7 @@ pub mod fault {
             .is_some_and(|(pass, at_frame)| pass == name && frame >= *at_frame);
         if hit {
             *plan = None;
+            count_stores(1);
             IN_PASS_ARMED.store(false, Ordering::Release);
             *locked(&IN_PASS_HIT) = Some(name.to_owned());
         }
@@ -1533,6 +1593,7 @@ pub mod fault {
         let Some(pass) = locked(&IN_PASS_HIT).take() else {
             return;
         };
+        count_stores(1);
         STALL_FROM.store(id.0, Ordering::Relaxed);
         // Canned timestamps: every pass of the frame before the faulting one resolved.
         let snap = b.snapshot();
@@ -1576,12 +1637,14 @@ pub mod fault {
         let Some(fault) = due else {
             return;
         };
+        count_stores(1);
         ARMED.store(false, Ordering::Release);
         match fault.kind {
             FaultKind::DeviceLost => {
                 let _ = crate::gpu_health::mark_device_lost("unknown", "injected device loss (test-hooks)");
             }
             FaultKind::StallAtSubmission(at) => {
+                count_stores(1);
                 STALL_FROM.store(at.max(next_submission), Ordering::Relaxed);
                 let _ = crate::gpu_health::mark_device_lost(
                     "unknown",

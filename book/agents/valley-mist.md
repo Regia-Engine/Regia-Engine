@@ -86,3 +86,13 @@ or an `fps` that is not positive; `F0003` for `terrain: true` when the world has
 To check it: set the mist with `terrain: true`, put the camera low over a hollow with the sun at
 10 degrees (`TimeOfDay` or the directional light), take `seeing.screenshot`, step frames and
 take another: the banks move slowly; `render.out` of the same frame twice gives the same hash.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+render.get_valley_mist
+render.set_valley_mist
+```

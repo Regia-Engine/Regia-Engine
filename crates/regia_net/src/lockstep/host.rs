@@ -7,6 +7,7 @@ use std::hash::BuildHasher;
 use super::delay::{DelayControl, SeatTiming};
 use super::loss::{MAX_RUN, SeqClass};
 use super::migration::{self, MigrationRoster, RTT_SHARE_MS, Resume, RttMatrix};
+use super::pause::{self as lpause, LockstepPause, PauseRecord};
 use super::quorum::{DesyncVerdict, Quorum, QuorumAction, VerdictKind, Voter};
 use super::save::{AiPlacement, StartGate};
 use super::stamp::{Stamp, Stamper};
@@ -26,6 +27,7 @@ use crate::feedback::{InputArrivals, LossMeter};
 use crate::payload::{NetCodec, NetGame};
 use crate::session::PeerId;
 use crate::tick::TickDriver;
+use regia_rules::pause::{IssuedCtl, PauseCtl, PauseEvent, PauseLedger, PausePolicy, PauseRoles};
 
 /// How often a seat gets its input timing record, milliseconds.
 const FEEDBACK_INTERVAL_MS: u64 = 250;
@@ -491,8 +493,26 @@ pub struct LockstepHost<G: NetGame> {
     stream_bytes_sent: u64,
     fp_env_corrections: u64,
     rejected: u64,
-    /// `KIND_PAUSE_CTL` payloads read from seats (wire 7; reserved, spec 124 § 8).
+    /// `KIND_PAUSE_CTL` payloads read from seats (wire 7, spec 124 § 8).
     pause_ctl_received: u64,
+    /// The pause ledger after the newest frame built, while a policy is set (spec 124 § 8.1).
+    pause: Option<LockstepPause>,
+    /// The pause ledger after the tick before the log's first frame (a catch-up rolls it).
+    pause_base: Option<LockstepPause>,
+    /// Control inputs waiting for a frame: the host's own first, then each seat's (at most
+    /// [`lpause::MAX_QUEUED_PER_SEAT`] per seat).
+    pause_queue: BTreeMap<Option<SeatId>, VecDeque<IssuedCtl>>,
+    /// The queue the last frame took its last pause input from: the next frame's round-robin walk
+    /// starts after it, so the slots rotate across frames (`None`: start at the host's own).
+    pause_served: Option<Option<SeatId>>,
+    /// The host's own control-input sequence.
+    pause_seq: u64,
+    /// The restart record the first frame of a re-host carries (spec 124 § 8.5).
+    pause_restart: Option<Option<u16>>,
+    /// Seats whose policy hash is not the host's: refused at the next frame.
+    pause_mismatch: Vec<SeatId>,
+    /// Refusals of the host's own inputs that never reached a frame.
+    pause_local_events: Vec<PauseEvent>,
     rules: Option<InputRules<G::Input>>,
     /// The delta base after the tick before the log's first frame (a catch-up starts from it).
     log_base: FrameState,
@@ -668,6 +688,14 @@ impl<G: NetGame> LockstepHost<G> {
             fp_env_corrections: 0,
             rejected: 0,
             pause_ctl_received: 0,
+            pause: None,
+            pause_base: None,
+            pause_queue: BTreeMap::new(),
+            pause_served: None,
+            pause_seq: 0,
+            pause_restart: None,
+            pause_mismatch: Vec::new(),
+            pause_local_events: Vec::new(),
             rules: None,
             log_base: FrameState::new(config.initial_delay_ticks),
             end_pending: false,
@@ -778,6 +806,21 @@ impl<G: NetGame> LockstepHost<G> {
         host.roster = Some(r.roster);
         host.roster_dirty = true;
         host.matrix_dirty = true;
+        // The ledger steps on from the winner's (spec 124 § 8.5): the election built no frame, so
+        // it charged nothing, and the first frame tells every peer the host changed, which
+        // restarts an interrupted countdown in full. The roll's events are dropped: the winner's
+        // seat handed those frames out already and raised them then; a game that starts a new
+        // process for the host reads the phase from `pause_ledger()` instead.
+        if let Some(base) = r.pause {
+            let mut pause = base.clone();
+            for logged in &host.log {
+                pause.on_frame(logged.tick, &logged.frame.membership, &logged.frame.control);
+            }
+            pause.drain_events();
+            host.pause_base = Some(base);
+            host.pause = Some(pause);
+            host.pause_restart = Some(Some(r.winner.0));
+        }
         Ok(host)
     }
 
@@ -1067,6 +1110,25 @@ impl<G: NetGame> LockstepHost<G> {
         self.seats.insert(seat, hs);
         self.retired.remove(&seat);
         self.roster_dirty = true;
+        // The pause ledger at `state_tick` rides as an engine section after the game's state
+        // (spec 124 § 8.3); a game section of the pause's kind is replaced by it.
+        let mut owned;
+        let mut sections = sections;
+        if let Some(base) = &self.pause_base {
+            let mut ledger = base.clone();
+            for logged in self.log.iter().take_while(|l| l.tick <= state_tick) {
+                ledger.on_frame(logged.tick, &logged.frame.membership, &logged.frame.control);
+            }
+            owned = sections
+                .iter()
+                .filter(|s| s.kind != wire::CONTROL_KIND_PAUSE)
+                .cloned()
+                .collect::<Vec<_>>();
+            if let Some(section) = ledger.to_section() {
+                owned.insert(0, section);
+            }
+            sections = &owned;
+        }
         let engine = wire::encode_engine_sections(sections);
         let mut payloads = vec![wire::encode_catchup(&CatchupHead {
             state_tick,
@@ -1571,10 +1633,237 @@ impl<G: NetGame> LockstepHost<G> {
             }
             SeatStream::ProbeRows { from, hashes } => self.probe_rows(voter, from, hashes),
             SeatStream::SubsystemRows(rows) => self.subsystem_rows_from(voter, rows),
-            // Reserved in wire 7 (spec 124 § 17): read and counted; the pause work items act on it.
-            SeatStream::PauseCtl(_) => self.pause_ctl_received += 1,
+            SeatStream::PauseCtl(record) => {
+                self.pause_ctl_received += 1;
+                self.on_pause_record(seat, &record);
+            }
         }
         Ok(())
+    }
+
+    /// A seat's pause record (spec 124 § 8.1): a control input is queued for the next frame with
+    /// the issuer taken from the seat's link, never from the record; a policy hash that is not the
+    /// host's refuses the seat (`pause_policy_mismatch`).
+    fn on_pause_record(&mut self, seat: SeatId, record: &ControlRecord) {
+        let Ok(decoded) = lpause::decode_record(record) else {
+            self.rejected += 1;
+            return;
+        };
+        match decoded {
+            PauseRecord::Ctl(issued) => {
+                if self.pause.is_none() {
+                    self.refuse_pause(seat, issued.sequence, "pause_policy_off");
+                    return;
+                }
+                let issued = IssuedCtl::seat(seat.0, issued.sequence, issued.ctl);
+                let full = self
+                    .pause_queue
+                    .get(&Some(seat))
+                    .is_some_and(|q| q.len() >= lpause::MAX_QUEUED_PER_SEAT);
+                if full || !self.pause_token_left(&issued) {
+                    self.refuse_pause(seat, issued.sequence, "pause_rate_limited");
+                    return;
+                }
+                self.pause_queue.entry(Some(seat)).or_default().push_back(issued);
+            }
+            PauseRecord::Policy(hash) => {
+                if self.pause.as_ref().map_or(0, LockstepPause::policy_hash) != hash
+                    && !self.pause_mismatch.contains(&seat)
+                {
+                    self.pause_mismatch.push(seat);
+                }
+            }
+            PauseRecord::Refusal { .. } | PauseRecord::Restart { .. } => self.rejected += 1,
+        }
+    }
+
+    /// Tells `seat` its input `sequence` was refused before it reached a frame.
+    fn refuse_pause(&mut self, seat: SeatId, sequence: u64, code: &'static str) {
+        if let Some(record) = lpause::encode_record(&PauseRecord::Refusal { sequence, code })
+            && let Some(hs) = self.seats.get_mut(&seat)
+        {
+            hs.stream_out
+                .push(wire::encode_seat_stream(&SeatStream::PauseCtl(record)));
+        }
+    }
+
+    /// Sets the multiplayer pause policy (spec 124 § 8; `None`, the default, turns it off). Call
+    /// it before [`Self::start`], with the same policy every seat sets
+    /// ([`super::LockstepSeat::set_pause_policy`]): the ledger is resolved at
+    /// [`LockstepConfig::tick_rate_hz`], `roles` is the role table (its `host` is this host's seat
+    /// when unset). Seats that present another policy are refused (`pause_policy_mismatch`).
+    pub fn set_pause_policy(&mut self, policy: Option<&PausePolicy>, mut roles: PauseRoles) {
+        if roles.host.is_none() {
+            roles.host = self.role.local_seat().map(|s| s.0);
+        }
+        self.pause = policy.map(|p| LockstepPause::new(p, self.config.tick_rate_hz, roles));
+        self.pause_base = self.pause.clone();
+        self.pause_queue.clear();
+        self.pause_served = None;
+    }
+
+    /// A control input of the host itself (spec 124 § 6.2): stamped into the next frame built,
+    /// issued as the host (with the host's seat on a listen host). Returns its sequence; `None`
+    /// without a policy or for an input a frame cannot carry (`SetRoles`, `Load`: set them with the
+    /// policy), refused with a [`PauseEvent::Refused`] in [`Self::drain_pause_events`].
+    pub fn pause_ctl(&mut self, ctl: PauseCtl) -> Option<u64> {
+        self.pause_seq += 1;
+        let sequence = self.pause_seq;
+        let issued = IssuedCtl {
+            seat: self.role.local_seat().map(|s| s.0),
+            host: true,
+            sequence,
+            ctl,
+        };
+        let code = if self.pause.is_none() {
+            Some("pause_policy_off")
+        } else if lpause::encode_record(&PauseRecord::Ctl(issued.clone())).is_none() {
+            Some("pause_no_right")
+        } else if self
+            .pause_queue
+            .get(&None)
+            .is_some_and(|q| q.len() >= lpause::MAX_QUEUED_PER_SEAT)
+            || !self.pause_token_left(&issued)
+        {
+            Some("pause_rate_limited")
+        } else {
+            None
+        };
+        if let Some(code) = code {
+            self.pause_local_events.push(PauseEvent::Refused {
+                seat: issued.seat,
+                code,
+            });
+            return None;
+        }
+        self.pause_queue.entry(None).or_default().push_back(issued);
+        Some(sequence)
+    }
+
+    /// The pause ledger after the newest frame built, while a policy is set.
+    pub fn pause_ledger(&self) -> Option<&PauseLedger> {
+        self.pause.as_ref().map(LockstepPause::ledger)
+    }
+
+    /// Whether the world steps on the newest frame built (spec 124 § 8.1: only while the ledger
+    /// runs); always `true` without a policy. The host's own simulation steps the frame
+    /// [`Self::poll_frame`] returned only when this is `true`.
+    pub fn world_ran(&self) -> bool {
+        self.pause.as_ref().is_none_or(LockstepPause::last_ran)
+    }
+
+    /// Whether the world stepped on `tick` (a replay's question); `None` for a tick the pause
+    /// driver no longer holds. Always `Some(true)` without a policy.
+    pub fn world_ran_on(&self, tick: u64) -> Option<bool> {
+        match &self.pause {
+            None => Some(true),
+            Some(pause) => pause.ran_on(tick),
+        }
+    }
+
+    /// The pause ledger after `tick` as an engine section (wire 7, spec 124 § 8.3), for the quorum
+    /// repair's state transfer when the host is the [`HostEvent::ResyncSeat`] source: it goes
+    /// after the host's state, and the repaired seat loads it with
+    /// [`super::LockstepSeat::load_resync_sections`]. `None` without a policy, or for a tick
+    /// outside the frame log.
+    pub fn pause_section_at(&self, tick: u64) -> Option<ControlRecord> {
+        let mut ledger = self.pause_base.clone()?;
+        for logged in self.log.iter().take_while(|l| l.tick <= tick) {
+            ledger.on_frame(logged.tick, &logged.frame.membership, &logged.frame.control);
+        }
+        if ledger.last_tick() != Some(tick) {
+            return None;
+        }
+        ledger.to_section()
+    }
+
+    /// The pause events since the last drain: the ledger's (the same on every peer) and the
+    /// refusals of the host's own inputs.
+    pub fn drain_pause_events(&mut self) -> Vec<PauseEvent> {
+        let mut out = std::mem::take(&mut self.pause_local_events);
+        if let Some(pause) = &mut self.pause {
+            out.extend(pause.drain_events());
+        }
+        out
+    }
+
+    /// The vote hash of the host's world hash at `tick`: mixed with the ledger digest while a
+    /// policy is set (spec 124 § 8.3).
+    fn vote_hash(&self, tick: u64, world: u64) -> u64 {
+        self.pause.as_ref().map_or(world, |p| p.mix(tick, world))
+    }
+
+    /// Whether the ledger's token bucket (spec 124 § 13) still holds a token for `issued` once
+    /// every input of the same issuer already queued has taken one. The host refuses an input
+    /// without one (`pause_rate_limited`) before it is queued, so an input the ledger would refuse
+    /// for rate never holds a frame slot. The count is the tokens the ledger holds after the newest
+    /// frame built: the next frame applies its inputs before it refills, and refills only add.
+    fn pause_token_left(&self, issued: &IssuedCtl) -> bool {
+        let Some(pause) = &self.pause else {
+            return true;
+        };
+        let ledger = pause.ledger();
+        let abuse = &ledger.policy.abuse;
+        if abuse.ctl_per_s == 0 || !lpause::rate_charged(&issued.ctl) {
+            return true;
+        }
+        let tokens = ledger
+            .rate
+            .iter()
+            .find(|bucket| bucket.seat == issued.seat)
+            .map_or(u32::from(abuse.ctl_burst), |bucket| bucket.tokens);
+        let queued = self
+            .pause_queue
+            .values()
+            .flatten()
+            .filter(|q| q.seat == issued.seat && lpause::rate_charged(&q.ctl))
+            .count();
+        u32::try_from(queued).is_ok_and(|queued| queued < tokens)
+    }
+
+    /// The pause records of the next frame: the restart record of a re-host, then the queued
+    /// inputs one per queue in turn, at most [`super::MAX_CONTROL_RECORDS_PER_FRAME`]. The turn
+    /// carries over frames: the walk starts after the queue the last frame took its last input
+    /// from, so a full frame never starves the queues past its sixteenth.
+    fn take_pause_records(&mut self) -> Vec<ControlRecord> {
+        let mut out = Vec::new();
+        if self.pause.is_none() {
+            return out;
+        }
+        if let Some(host) = self.pause_restart.take()
+            && let Some(record) = lpause::encode_record(&PauseRecord::Restart { host })
+        {
+            out.push(record);
+        }
+        let keys: Vec<Option<SeatId>> = match self.pause_served {
+            None => self.pause_queue.keys().copied().collect(),
+            Some(last) => self
+                .pause_queue
+                .range((std::ops::Bound::Excluded(last), std::ops::Bound::Unbounded))
+                .chain(self.pause_queue.range(..=last))
+                .map(|(key, _)| *key)
+                .collect(),
+        };
+        'fill: loop {
+            let mut any = false;
+            for key in &keys {
+                if out.len() >= wire::MAX_CONTROL_RECORDS_PER_FRAME {
+                    break 'fill;
+                }
+                if let Some(issued) = self.pause_queue.get_mut(key).and_then(VecDeque::pop_front) {
+                    any = true;
+                    self.pause_served = Some(*key);
+                    if let Some(record) = lpause::encode_record(&PauseRecord::Ctl(issued)) {
+                        out.push(record);
+                    }
+                }
+            }
+            if !any {
+                break;
+            }
+        }
+        self.pause_queue.retain(|_, q| !q.is_empty());
+        out
     }
 
     /// `KIND_PAUSE_CTL` payloads read from seats (wire 7, spec 124 § 17). The envelope is
@@ -1863,11 +2152,15 @@ impl<G: NetGame> LockstepHost<G> {
             }
         }
 
+        for seat in std::mem::take(&mut self.pause_mismatch) {
+            self.leave_seat(seat, "pause_policy_mismatch", now_ms);
+        }
+        let control = self.take_pause_records();
         let raw = RawFrame {
             tick,
             delay_change,
             membership: membership.clone(),
-            control: Vec::new(),
+            control: control.clone(),
             gap: !carries,
             entries,
             match_end,
@@ -1900,7 +2193,11 @@ impl<G: NetGame> LockstepHost<G> {
             delay_from: self.state.delay_from,
             membership,
             match_end,
+            control,
         };
+        if let Some(pause) = &mut self.pause {
+            pause.on_frame(tick, &frame.membership, &frame.control);
+        }
         if match_end {
             self.ended_at = Some(tick);
             self.events.push_back(HostEvent::MatchEnded { tick });
@@ -2001,6 +2298,9 @@ impl<G: NetGame> LockstepHost<G> {
                 } else {
                     self.log_base_broken = true;
                 }
+                if let Some(pause) = &mut self.pause_base {
+                    pause.on_frame(old.tick, &old.frame.membership, &old.frame.control);
+                }
             }
         }
         let Some(front) = self.log.front().map(|l| l.tick) else {
@@ -2035,6 +2335,12 @@ impl<G: NetGame> LockstepHost<G> {
     /// checkpoint ticks are votes, the rest feed the probe that finds the first diverged tick.
     /// A tick reported again replaces its hash in the probe's ring.
     pub fn report_hash(&mut self, tick: u64, hash: u64) {
+        let hash = self.vote_hash(tick, hash);
+        self.cast_hash(tick, hash);
+    }
+
+    /// Puts a vote hash (already mixed) in the ring and votes it at a checkpoint.
+    fn cast_hash(&mut self, tick: u64, hash: u64) {
         put_ring_hash(&mut self.hash_ring, tick, hash);
         if let Some(voter) = self.role.voter()
             && self.config.hash_every > 0
@@ -2050,18 +2356,38 @@ impl<G: NetGame> LockstepHost<G> {
     /// subsystem rows go into the host's ring for the probe, and the world hash is reported as by
     /// [`Self::report_hash`]. Returns the world hash. Use it instead of `report_hash`.
     pub fn record_state<H: DesyncHash + ?Sized>(&mut self, tick: u64, state: &H) -> u64 {
-        let world = self.rows.record(tick, state);
-        self.report_hash(tick, world);
-        world
+        let Some(pause) = &self.pause else {
+            let world = self.rows.record(tick, state);
+            self.report_hash(tick, world);
+            return world;
+        };
+        let mixed = lpause::Mixed {
+            inner: state,
+            digest: pause.digest_at(tick),
+            plain: std::cell::Cell::new(0),
+        };
+        let vote = self.rows.record(tick, &mixed);
+        self.cast_hash(tick, vote);
+        mixed.plain.get()
     }
 
     /// Hashes the host's simulation after it stepped `tick` again in a replay: the ring's rows from
     /// `tick` on are replaced and the world hash replaces `tick`'s in the probe's hash ring, no
     /// vote is cast. Returns the world hash (for [`Self::revote`]).
     pub fn record_replayed<H: DesyncHash + ?Sized>(&mut self, tick: u64, state: &H) -> u64 {
-        let world = self.rows.record(tick, state);
-        put_ring_hash(&mut self.hash_ring, tick, world);
-        world
+        let Some(pause) = &self.pause else {
+            let world = self.rows.record(tick, state);
+            put_ring_hash(&mut self.hash_ring, tick, world);
+            return world;
+        };
+        let mixed = lpause::Mixed {
+            inner: state,
+            digest: pause.digest_at(tick),
+            plain: std::cell::Cell::new(0),
+        };
+        let vote = self.rows.record(tick, &mixed);
+        put_ring_hash(&mut self.hash_ring, tick, vote);
+        mixed.plain.get()
     }
 
     /// The hash of the host's simulation after it stepped `tick` again in a replay (a
@@ -2070,6 +2396,7 @@ impl<G: NetGame> LockstepHost<G> {
     /// it replaces `tick`'s hash in the probe's ring and casts no vote. Report every replayed tick,
     /// so a later probe compares the history the simulation has now (ADR-10147).
     pub fn report_replayed_hash(&mut self, tick: u64, hash: u64) {
+        let hash = self.vote_hash(tick, hash);
         put_ring_hash(&mut self.hash_ring, tick, hash);
     }
 
@@ -2119,6 +2446,7 @@ impl<G: NetGame> LockstepHost<G> {
     /// `tick`'s in the probe's ring; the replayed ticks around it go in with
     /// [`Self::record_replayed`] or [`Self::report_replayed_hash`].
     pub fn revote(&mut self, tick: u64, hash: u64) {
+        let hash = self.vote_hash(tick, hash);
         put_ring_hash(&mut self.hash_ring, tick, hash);
         if let Some(voter) = self.role.voter() {
             self.quorum.vote(voter, tick, 1, hash);
@@ -2684,6 +3012,7 @@ impl<G: NetGame> LockstepHost<G> {
             catching_up: false,
             desync_reports: self.desync_reports,
             last_desync: self.last_desync.clone(),
+            pause: self.pause.as_ref().map(LockstepPause::status),
             rollback_window_ticks: self.config.mode.window_ticks(),
             start_votes: self.start_votes,
             start_tick: self.start_tick,
@@ -2784,5 +3113,6 @@ fn frame_of<G: NetGame>(
         delay_from: state.delay_from,
         membership: raw.membership.clone(),
         match_end: raw.match_end,
+        control: raw.control.clone(),
     })
 }

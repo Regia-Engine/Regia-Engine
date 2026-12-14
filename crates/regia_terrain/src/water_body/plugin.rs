@@ -158,6 +158,9 @@ impl Plugin for WaterPlugin {
             .init_resource::<WaterClock>()
             .init_resource::<super::SeaWind>()
             .init_resource::<super::WaterDrawnOceans>()
+            // Authored bodies save with the level (scene format v16); terrain-derived ones carry
+            // no `EntityGuid`, so snapshots skip them.
+            .register_type::<WaterBody>()
             .add_systems(FixedUpdate, advance_water_clock)
             // Queries that follow the drawn surface read a cached drawn body (ADR-3251).
             .add_systems(PreUpdate, super::cache_drawn_water)
@@ -413,6 +416,8 @@ fn bake_terrain_shore(map: &crate::TerrainMap, level: f32) -> Option<ShoreField>
 /// shuts down.
 #[derive(Resource)]
 pub struct WaterRendererWarm {
+    /// The [`RenderDevice::device_id`] this warm state tracks.
+    device: Option<u64>,
     slot: WaterSlot,
     /// Jobs queued so far.
     queued: u32,
@@ -421,8 +426,8 @@ pub struct WaterRendererWarm {
     build: fn(&RenderDevice) -> WaterRenderer,
 }
 
-/// Where the warm job leaves the built renderer.
-type WaterSlot = Arc<std::sync::Mutex<Option<WaterRenderer>>>;
+/// Where the warm job leaves the built renderer and the [`RenderDevice::device_id`] it built on.
+type WaterSlot = Arc<std::sync::Mutex<Option<(u64, WaterRenderer)>>>;
 
 /// Times a lost water job is queued again before the frame thread builds the renderer.
 const WATER_JOB_RETRIES: u32 = 1;
@@ -430,6 +435,7 @@ const WATER_JOB_RETRIES: u32 = 1;
 impl Default for WaterRendererWarm {
     fn default() -> Self {
         Self {
+            device: None,
             slot: Arc::default(),
             queued: 0,
             in_flight: Arc::default(),
@@ -451,11 +457,23 @@ impl WaterRendererWarm {
         self.in_flight.load(std::sync::atomic::Ordering::SeqCst)
     }
 
-    fn take(&self) -> Option<WaterRenderer> {
+    /// Detaches any completed or in-flight job from a previous device so its resources are never
+    /// installed onto `device_id`.
+    fn reset_if_device_changed(&mut self, device_id: u64) {
+        if self.device.is_some_and(|previous| previous != device_id) {
+            self.slot = Arc::default();
+            self.queued = 0;
+            self.in_flight = Arc::default();
+        }
+        self.device = Some(device_id);
+    }
+
+    fn take_for(&self, device_id: u64) -> Option<WaterRenderer> {
         self.slot
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take()
+            .and_then(|(built_id, renderer)| (built_id == device_id).then_some(renderer))
     }
 
     fn queue_job(&mut self, queue: &regia_render::PipelineWarmQueue) {
@@ -478,7 +496,8 @@ impl WaterRendererWarm {
                 let _ended = ended;
                 let _span = tracing::info_span!("water_renderer_warm").entered();
                 let renderer = build(device);
-                *slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(renderer);
+                *slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+                    Some((device.device_id(), renderer));
                 Ok(())
             },
         );
@@ -518,23 +537,24 @@ fn ensure_water_renderer(world: &mut World) {
     let Some(device) = world.get_resource::<RenderDevice>().cloned() else {
         return;
     };
+    let device_id = device.device_id();
     let queue = world.get_resource::<regia_render::PipelineWarmQueue>().cloned();
+    let stopping = queue
+        .as_ref()
+        .is_some_and(regia_render::PipelineWarmQueue::is_shutting_down);
+    // Only use a warm queue whose workers were started on the world's current RenderDevice.
+    let matching_queue =
+        queue.filter(|q| q.is_started() && q.live_workers() > 0 && q.device_id() == Some(device_id));
     let mut warm = world.get_resource_or_insert_with(WaterRendererWarm::default);
+    warm.reset_if_device_changed(device_id);
     // Read before the slot: a job that ends between the two left its renderer there first.
     let building = warm.is_building();
-    let renderer = if let Some(renderer) = warm.take() {
+    let renderer = if let Some(renderer) = warm.take_for(device_id) {
         tracing::info!(target: "regia_terrain", "water renderer created (warm worker)");
         renderer
     } else {
-        let step = water_step(
-            queue.as_ref().is_some_and(|q| q.live_workers() > 0),
-            queue
-                .as_ref()
-                .is_some_and(regia_render::PipelineWarmQueue::is_shutting_down),
-            warm.queued,
-            building,
-        );
-        match (step, queue) {
+        let step = water_step(matching_queue.is_some(), stopping, warm.queued, building);
+        match (step, matching_queue) {
             (WaterStep::Queue, Some(queue)) => {
                 if warm.queued > 0 {
                     tracing::warn!(target: "regia_terrain", "water renderer job ended without a renderer: queued again");
@@ -646,6 +666,8 @@ pub fn sync_water(
     if let Some(mut renderer) = renderer {
         // A camera cut restarts the ocean's lingering foam (ADR-2843).
         water.set_camera_cuts(renderer.0.camera_cut_count());
+        // Publish the frame's own water pass GPU time (ADR-11579).
+        water.set_frame_gpu_ms(renderer.0.gpu_timings().water_ms);
         if !renderer
             .0
             .translucent_layers()
@@ -1145,8 +1167,182 @@ mod tests {
         }
     }
 
-    /// One app with a device at a time in the slow tests below (they share [`SLOW_GATE`]).
-    static SERIAL_WATER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    /// One app with a device at a time in the slow tests below (they share [`SLOW_GATE`]); it also
+    /// serializes the tests that open fresh headless devices (ADR-1439).
+    static SERIAL_GPU: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    static REVIEW_BUILT_ON: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    fn review_record_water_device(device: &RenderDevice) -> WaterRenderer {
+        REVIEW_BUILT_ON.store(device.device_id(), std::sync::atomic::Ordering::SeqCst);
+        WaterRenderer::new(device)
+    }
+
+    /// A host may replace its device before replacing its warm queue. The water renderer must
+    /// belong to the current device, as the VFX and game-frame warm paths already require.
+    #[test]
+    fn review_water_build_uses_the_world_device_when_the_queue_belongs_to_another_device() {
+        let _serial = SERIAL_GPU
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let old = RenderDevice::headless().expect("old headless device (lavapipe)");
+        let current = RenderDevice::headless().expect("current headless device (lavapipe)");
+        assert_ne!(old.device_id(), current.device_id());
+        let expected = current.device_id();
+        REVIEW_BUILT_ON.store(0, std::sync::atomic::Ordering::SeqCst);
+        let queue = regia_render::PipelineWarmQueue::new(1);
+        queue.start(&old);
+        let mut app = App::new();
+        app.insert_resource(current)
+            .insert_resource(queue.clone())
+            .insert_resource(WaterRendererWarm {
+                build: review_record_water_device,
+                ..WaterRendererWarm::default()
+            })
+            .add_systems(Update, ensure_water_renderer);
+        app.update();
+        assert!(queue.wait_tier(regia_render::WarmTier::Map, std::time::Duration::from_secs(300)));
+        app.update();
+        queue.shutdown();
+        // Deferring until a matching queue exists is safe too. Normal matching-queue
+        // availability is covered by a_slow_water_renderer_build_runs_on_a_warm_worker.
+        if app.world().contains_resource::<WaterState>() {
+            assert_eq!(
+                REVIEW_BUILT_ON.load(std::sync::atomic::Ordering::SeqCst),
+                expected,
+                "installed water GPU resources must belong to the world's current RenderDevice"
+            );
+        }
+    }
+
+    /// Even when the queue matched at submission, a completed result from before device
+    /// replacement must not be installed into the replacement device's frame renderer.
+    #[test]
+    fn review_water_discards_a_completed_build_from_a_replaced_device() {
+        let _serial = SERIAL_GPU
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let old = RenderDevice::headless().expect("old headless device (lavapipe)");
+        let current = RenderDevice::headless().expect("current headless device (lavapipe)");
+        let expected = current.device_id();
+        assert_ne!(old.device_id(), expected);
+        REVIEW_BUILT_ON.store(0, std::sync::atomic::Ordering::SeqCst);
+        let queue = regia_render::PipelineWarmQueue::new(1);
+        queue.start(&old);
+        let mut app = App::new();
+        app.insert_resource(old)
+            .insert_resource(queue.clone())
+            .insert_resource(WaterRendererWarm {
+                build: review_record_water_device,
+                ..WaterRendererWarm::default()
+            })
+            .add_systems(Update, ensure_water_renderer);
+        app.update();
+        assert!(queue.wait_tier(regia_render::WarmTier::Map, std::time::Duration::from_secs(300)));
+        assert!(!app.world().contains_resource::<WaterState>());
+        queue.shutdown();
+        let replacement = regia_render::PipelineWarmQueue::new(1);
+        replacement.start(&current);
+        app.insert_resource(current).insert_resource(replacement.clone());
+        // Allow separate updates to discard the stale result, queue its replacement,
+        // and install the completed replacement. Each wait synchronizes actual work.
+        for _ in 0..4 {
+            app.update();
+            assert!(replacement.wait_tier(regia_render::WarmTier::Map, std::time::Duration::from_secs(300)));
+            if app.world().contains_resource::<WaterState>() {
+                break;
+            }
+        }
+        replacement.shutdown();
+        assert!(app.world().contains_resource::<WaterState>());
+        assert_eq!(
+            REVIEW_BUILT_ON.load(std::sync::atomic::Ordering::SeqCst),
+            expected,
+            "a completed water job from the old device must be discarded and rebuilt"
+        );
+    }
+
+    /// Replacing the render device while an older warm job is still blocked in flight detaches
+    /// that job's slot and in-flight flag: the replacement device queues immediately, ignores the
+    /// old job's late completion, and installs the renderer built on the new device.
+    #[test]
+    fn water_replaces_an_in_flight_build_when_the_render_device_changes() {
+        let _serial = SERIAL_GPU
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (on_old_worker, release_old) = set_gate();
+        let old = RenderDevice::headless().expect("old headless device (lavapipe)");
+        let current = RenderDevice::headless().expect("current headless device (lavapipe)");
+        let expected = current.device_id();
+        assert_ne!(old.device_id(), expected);
+        REVIEW_BUILT_ON.store(0, std::sync::atomic::Ordering::SeqCst);
+
+        let old_queue = regia_render::PipelineWarmQueue::new(1);
+        old_queue.start(&old);
+        let mut app = App::new();
+        app.insert_resource(old)
+            .insert_resource(old_queue.clone())
+            .insert_resource(WaterRendererWarm {
+                build: slow_water,
+                ..WaterRendererWarm::default()
+            })
+            .add_systems(Update, ensure_water_renderer);
+        app.update();
+        on_old_worker
+            .recv_timeout(std::time::Duration::from_secs(120))
+            .expect("old water job started on worker");
+
+        let replacement = regia_render::PipelineWarmQueue::new(1);
+        let (hold_tx, hold_rx) = std::sync::mpsc::channel();
+        let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+        replacement.push(regia_render::WarmTier::Map, "hold replacement", move |_| {
+            let _ = hold_tx.send(());
+            let _ = resume_rx.recv();
+            Ok(())
+        });
+        replacement.start(&current);
+        hold_rx
+            .recv_timeout(std::time::Duration::from_secs(120))
+            .expect("replacement worker held");
+
+        app.world_mut().resource_mut::<WaterRendererWarm>().build = review_record_water_device;
+        app.insert_resource(current).insert_resource(replacement.clone());
+        app.update();
+        assert_eq!(
+            app.world().resource::<WaterRendererWarm>().jobs_queued(),
+            1,
+            "replacement device resets the warm retry count and queues its own job"
+        );
+        assert!(
+            replacement.jobs().iter().any(|job| job.label == "water renderer"),
+            "replacement water job must be queued even while the old device's job is in flight"
+        );
+
+        // Let the old device's in-flight job finish: it must neither install nor clear `is_building`.
+        assert!(release_old.send(true).is_ok());
+        assert!(old_queue.wait_tier(regia_render::WarmTier::Map, std::time::Duration::from_secs(300)));
+        app.update();
+        assert!(
+            !app.world().contains_resource::<WaterState>(),
+            "late completion from the old device must not be installed"
+        );
+        assert!(
+            app.world().resource::<WaterRendererWarm>().is_building(),
+            "old job completion must not clear the replacement device's in-flight state"
+        );
+
+        assert!(resume_tx.send(()).is_ok());
+        assert!(replacement.wait_tier(regia_render::WarmTier::Map, std::time::Duration::from_secs(300)));
+        app.update();
+        assert!(app.world().contains_resource::<WaterState>());
+        assert_eq!(
+            REVIEW_BUILT_ON.load(std::sync::atomic::Ordering::SeqCst),
+            expected,
+            "water renderer must be built on the replacement device"
+        );
+        old_queue.shutdown();
+        replacement.shutdown();
+    }
 
     /// The slow fake compiler's controls: [`slow_water`] takes them, reports its thread and blocks
     /// until released (`true`: it builds the real renderer; `false`: it panics, a job that ends
@@ -1222,7 +1418,7 @@ mod tests {
     /// turns that into a failure). Needs the headless device (lavapipe).
     #[test]
     fn a_slow_water_renderer_build_runs_on_a_warm_worker() {
-        let _serial = SERIAL_WATER
+        let _serial = SERIAL_GPU
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (on_worker, release) = set_gate();
@@ -1270,7 +1466,7 @@ mod tests {
     /// build is visible to the per-thread pipeline counter the worker test relies on.
     #[test]
     fn without_warm_workers_the_water_renderer_is_built_on_the_first_update() {
-        let _serial = SERIAL_WATER
+        let _serial = SERIAL_GPU
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let Some((mut app, _queue)) = water_app(WaterRenderer::new, false) else {
@@ -1290,7 +1486,7 @@ mod tests {
     /// second job's renderer is installed, and the frame thread built none.
     #[test]
     fn a_water_job_lost_once_is_queued_again() {
-        let _serial = SERIAL_WATER
+        let _serial = SERIAL_GPU
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (on_worker, release) = set_gate();
@@ -1334,7 +1530,7 @@ mod tests {
     /// build no renderer on the frame thread. Needs the headless device (lavapipe).
     #[test]
     fn a_quitting_app_builds_no_water_renderer_on_the_frame_thread() {
-        let _serial = SERIAL_WATER
+        let _serial = SERIAL_GPU
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (on_worker, release) = set_gate();

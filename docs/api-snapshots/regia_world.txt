@@ -239,6 +239,7 @@ WorldStreaming::timing	pub fn timing(&self) -> &StreamTiming
 WorldStreaming::trace	pub fn trace(&self) -> impl Iterator<Item = &TraceEvent> + '_
 WorldStreaming::unpin	pub fn unpin(&mut self, _: PinId) -> bool
 WorldStreaming::vram_bound	pub fn vram_bound(&self) -> bool
+WorldStreaming::wait_for_decodes	pub fn wait_for_decodes(&self, _: Duration) -> bool
 WorldStreaming::waiting_near	pub fn waiting_near(&self, _: &StreamGates, _: [f64; 3], _: f64, _: Readiness, _: usize) -> Vec<CellCoord>
 WorldStreamingPlugin	pub struct WorldStreamingPlugin;
 WorldStreamingPlugin impl Debug	derive(Debug)

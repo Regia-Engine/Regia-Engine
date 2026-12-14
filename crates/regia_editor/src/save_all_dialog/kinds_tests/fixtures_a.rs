@@ -208,6 +208,28 @@ fn sound_cue(app: &mut regia_app::App, root: &Path) -> PathBuf {
     root.join(rel)
 }
 
+/// A new four-frame sprite clip in the sprite clip editor, never saved (its file is written only
+/// by Save all).
+fn sprite_clip(app: &mut regia_app::App, root: &Path) -> PathBuf {
+    let rel = "assets/anim/fixture_walk.data.ron";
+    let world = app.world_mut();
+    let methods = crate::sprite_clip_editor::methods;
+    call(
+        methods(),
+        world,
+        "editor.sprite_clip_edit",
+        json!({ "op": "new", "path": rel, "sheet": "sprites/hero.atlas.ron", "cell_size": [32, 32] }),
+    );
+    call(
+        methods(),
+        world,
+        "editor.sprite_clip_edit",
+        json!({ "op": "add_frames", "row": 1, "count": 4, "duration_ms": 100 }),
+    );
+    level_clean(world);
+    root.join(rel)
+}
+
 /// The fixtures of this file.
 pub(super) fn fixtures() -> Vec<(&'static str, Fixture)> {
     vec![
@@ -218,5 +240,6 @@ pub(super) fn fixtures() -> Vec<(&'static str, Fixture)> {
         ("state_tree", state_tree as Fixture),
         ("table", table as Fixture),
         ("sound_cue", sound_cue as Fixture),
+        ("sprite_clip", sprite_clip as Fixture),
     ]
 }

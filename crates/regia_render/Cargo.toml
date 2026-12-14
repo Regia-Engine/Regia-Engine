@@ -23,7 +23,7 @@ regia_scene = { workspace = true }
 wgpu = { workspace = true, features = ["naga-ir"] }
 wgpu-types = { workspace = true, features = ["serde"] }
 naga_oil = { workspace = true }
-naga = { workspace = true, features = ["deserialize", "hlsl-out", "msl-out", "spv-out", "wgsl-in", "wgsl-out"] }
+naga = { workspace = true, features = ["deserialize", "glsl-out", "hlsl-out", "msl-out", "spv-out", "wgsl-in", "wgsl-out"] }
 bevy_mikktspace = { workspace = true }
 bytemuck = { workspace = true }
 blake3 = { workspace = true }
@@ -111,7 +111,6 @@ regia_asset_pipeline = { workspace = true }
 # already in the graph through wgpu-hal.
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 objc2 = { version = "0.6.4", features = ["disable-encoding-assertions"] }
-
 [target.'cfg(target_os = "linux")'.dependencies]
 # Reuse winit's X11 and Wayland clients for the pre-device splash.
 x11-dl = "2.21"
@@ -120,3 +119,9 @@ wayland-client = { version = "0.31", features = ["system", "dlopen"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+# Single-thread bring-up only. wgpu disables its fragile Send/Sync bridge for atomics builds.
+wgpu = { workspace = true, features = ["webgl", "fragile-send-sync-non-atomic-wasm"] }
+wasm-bindgen = { workspace = true }
+web-sys = { workspace = true, features = ["HtmlCanvasElement", "Node"] }

@@ -43,6 +43,8 @@ pub struct CookOptions {
     pub max_texture_px: u32,
     /// Measure gzip sizes in the report.
     pub gzip: bool,
+    /// Write `.br` Brotli siblings beside each package file and measure their sizes (spec 42 § 8.5).
+    pub brotli: bool,
 }
 
 impl Default for CookOptions {
@@ -53,6 +55,7 @@ impl Default for CookOptions {
             materials: None,
             max_texture_px: 512,
             gzip: true,
+            brotli: true,
         }
     }
 }
@@ -484,6 +487,7 @@ pub fn pack(
     }
     let mut meshes: Vec<MeshData> = Vec::new();
     let mut mesh_of_ref: BTreeMap<String, String> = BTreeMap::new();
+    let mut params_of_ref: BTreeMap<String, Value> = BTreeMap::new();
     let mut glb_cache: BTreeMap<PathBuf, Vec<u8>> = BTreeMap::new();
     let mut textures: Vec<(String, Vec<u8>)> = Vec::new();
     for r in &part_refs {
@@ -546,6 +550,12 @@ pub fn pack(
                 })
                 .collect();
             textures.push((format!("textures/{clean}.{ext}"), bytes));
+        }
+        if let Some(params) = part
+            .get("params")
+            .filter(|v| v.as_array().is_some_and(|a| !a.is_empty()))
+        {
+            params_of_ref.insert(r.clone(), params.clone());
         }
         mesh_of_ref.insert(r.clone(), name);
         meshes.push(mesh);
@@ -642,9 +652,15 @@ pub fn pack(
         let swap = to.get("part_swap").is_some();
         if swap && let Some(map) = to.get_mut("map").and_then(Value::as_object_mut) {
             for v in map.values_mut() {
-                let mesh = v.as_str().and_then(|r| mesh_of_ref.get(r)).cloned();
-                if let Some(m) = mesh {
-                    *v = json!({"part_ref": v.clone(), "mesh": m});
+                let Some(part_ref) = v.as_str().map(str::to_string) else {
+                    continue;
+                };
+                if let Some(m) = mesh_of_ref.get(&part_ref).cloned() {
+                    let mut obj = json!({"part_ref": part_ref, "mesh": m});
+                    if let Some(kp) = params_of_ref.get(&part_ref) {
+                        obj["kit_params"] = kp.clone();
+                    }
+                    *v = obj;
                 }
             }
         }
@@ -713,7 +729,22 @@ pub fn pack(
         .flatten()
         .map(|p| {
             let r = p["part_ref"].as_str().unwrap_or_default();
-            json!({"instance_id": p["instance_id"], "part_ref": r, "mesh": mesh_of_ref.get(r), "at": p["at"]})
+            let mut row = json!({
+                "instance_id": p["instance_id"],
+                "part_ref": r,
+                "mesh": mesh_of_ref.get(r),
+                "at": p["at"],
+            });
+            if let Some(params) = p
+                .get("params")
+                .filter(|v| v.as_object().is_some_and(|m| !m.is_empty()))
+            {
+                row["params"] = params.clone();
+            }
+            if let Some(kp) = params_of_ref.get(r) {
+                row["kit_params"] = kp.clone();
+            }
+            row
         })
         .collect();
     let options = json!({
@@ -756,11 +787,20 @@ pub fn pack(
         files.push((p, "texture", b));
     }
     let mut entries_out = Vec::new();
+    let mut br_sizes: Vec<Option<u64>> = Vec::with_capacity(files.len());
     for (p, kind, bytes) in &files {
         if !safe_path(p) {
             return Err(PackError::new("pack_unsafe_path", format!("{p:?}")));
         }
         write_atomic(&out.join(p), bytes)?;
+        let br_len = if opts.brotli {
+            let compressed = crate::brotli::compress(bytes);
+            write_atomic(&out.join(format!("{p}.br")), &compressed)?;
+            Some(compressed.len() as u64)
+        } else {
+            None
+        };
+        br_sizes.push(br_len);
         entries_out.push(FileEntry {
             path: p.clone(),
             kind: kind.to_string(),
@@ -783,33 +823,49 @@ pub fn pack(
         "recipe_hash": blake3_hex(recipe_text.as_bytes()),
         "kits": kits.iter().map(|k| json!({"kit_id": k.id, "kit_version": k.version, "house": k.house})).collect::<Vec<_>>(),
         "engine_version": env!("CARGO_PKG_VERSION"),
-        "meshes": meshes.iter().map(|m| json!({"name": m.name, "material_slot": m.material_slot,
-            "vertices": m.positions.len(), "triangles": m.triangles()})).collect::<Vec<_>>(),
+        "meshes": meshes.iter().map(|m| {
+            let mut row = json!({
+                "name": m.name,
+                "material_slot": m.material_slot,
+                "vertices": m.positions.len(),
+                "triangles": m.triangles(),
+            });
+            if !m.morph_targets.is_empty() {
+                row["morph_targets"] = json!(m.morph_targets.iter().map(|t| &t.name).collect::<Vec<_>>());
+            }
+            row
+        }).collect::<Vec<_>>(),
         "files": entries_out,
         "package_hash": package_hash(&entries_out),
     });
     let manifest_text = canonical_json(&manifest);
     write_atomic(&out.join(MANIFEST_FILE), manifest_text.as_bytes())?;
+    let manifest_br = if opts.brotli {
+        let compressed = crate::brotli::compress(manifest_text.as_bytes());
+        write_atomic(&out.join(format!("{MANIFEST_FILE}.br")), &compressed)?;
+        Some(compressed.len() as u64)
+    } else {
+        None
+    };
     let gz = |b: &[u8]| opts.gzip.then(|| gzip_size(b));
     let mut rows = vec![SizeRow {
         path: MANIFEST_FILE.into(),
         kind: "manifest".into(),
         bytes: manifest_text.len() as u64,
         gzip_bytes: gz(manifest_text.as_bytes()),
+        brotli_bytes: manifest_br,
     }];
-    rows.extend(files.iter().map(|(p, k, b)| SizeRow {
+    rows.extend(files.iter().zip(br_sizes).map(|((p, k, b), br)| SizeRow {
         path: p.clone(),
         kind: k.to_string(),
         bytes: b.len() as u64,
         gzip_bytes: gz(b),
+        brotli_bytes: br,
     }));
     let tris = meshes.iter().map(|m| m.triangles() as u64).sum();
     let report = SizeReport::new(rows, meshes.len() as u64, tris);
-    if !report.within_budget {
-        warnings.push(format!(
-            "package is {} bytes, over the {} byte budget",
-            report.total_bytes, report.budget_bytes
-        ));
+    for violation in &report.budget_violations {
+        warnings.push(violation.clone());
     }
     Ok(CookResult {
         manifest,

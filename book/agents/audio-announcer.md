@@ -44,3 +44,5 @@ rotates. See [sim bridge](../systems/sim-bridge.md).
 
 Unknown keys are rejected. A negative `line_id`, or one that is not an integer, is
 `audio_announce_bad_params`.
+
+Optional pacing parameters `cooldown_ms` and `minimum_gap_ms` (unsigned 32-bit milliseconds) configure logical-line cooldown and inter-line silence on `audio.announce`; see [Announcer pacing](announcer-pacing.md). Timing and duplicate refusals report `outcome: "rejected"`.

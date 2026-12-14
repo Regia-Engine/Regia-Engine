@@ -314,3 +314,58 @@ To check a modulation by ear-free numbers: audition the same probe once with a g
 modulation is disabled (`enabled: false`; it renders bit for bit as no graph, same `hash`) and
 once with it enabled, and compare the tap figures. A low-pass swept down by an LFO lowers the
 tap's `rms_db`; a bus-volume modulation moves the bus tap and the master but not the other buses.
+
+## The `audio_lab` DSP page
+
+The `audio_lab` sample's DSP page runs a project's graph end to end on the runtime, so an agent can
+check that the graph it saved is the graph the game plays (spec 130 § 12, M5, ADR-12525). It reads
+`<dir>/config/audio.ron` (the default tree when there is none) and `<dir>/config/audio_graph.ron`,
+loops the 440 Hz −6 dBFS probe on the `Ambience` bus and watches the two values the graph writes
+on that bus: `bus_volume(Ambience)` and `bus_filter_cutoff(Ambience)`.
+
+```sh
+audio_lab --headless --project <dir> --exit-after-frames 600
+# INFO audio_lab: dsp page: <moves> bus level moves in <frames> frames
+```
+
+- **Live page** (`audio_lab::dsp_page::DspPagePlugin`): the runtime's `DspGraphPlugin` for the
+  project, on the lab's fixed 16 ms frames. `DspPage::steps` counts the frames since the graph
+  loaded; `DspPage::bus_level_moves` counts the frames on which either Ambience value differed from
+  the previous frame. With no graph, or a graph that does not load, both stay 0. `audio.dsp_state`
+  answers as in [Read the runtime](#read-the-runtime): its `graph_hash` is the saved file's.
+- **Runtime take** (`audio_lab::dsp_page::render_dsp_page(root, frames)`): a fresh headless mixer on
+  the project's tree loads the file through the runtime's loader, loops the probe and renders
+  `frames` stereo frames in the audition's fixed steps of 800 frames at 48 kHz (tick the mixer, step
+  the graph, render the block). Its `hash` is FNV-1a 64 over the interleaved `f32` mix, the
+  audition's `hash`: **`editor.dsp_audition {"frames": F, "bus": "Ambience", "probe": "sine_440"}`
+  of the saved graph equals the runtime take of `F` frames, bit for bit.**
+
+The acceptance test `samples/audio_lab/tests/agent_wind_on_ambience.rs` is the scenario: an agent
+calls `editor.dsp_new`, `editor.dsp_edit` (the wind LFO and the Ambience cutoff modulation of
+[Ops](#ops)), `editor.dsp_save` and `editor.dsp_audition`; the lab loads the file with the saved
+`graph_hash` and its counter moves on fixed frames; the runtime take's hash equals the audition's.
+A patch edit (`set_amount`), save and `dsp_reload` repeats the comparison with a new graph hash and a
+new audio hash.
+
+Runtime take errors (`DspPageError::code()` returned by `render_dsp_page`; the sample binary exits non-zero only for `dsp_page_layout`, and a live run with no loaded graph logs `0 bus level moves in 0 frames` and exits 0):
+
+| Code | When | What to do |
+|---|---|---|
+| `dsp_page_layout` | `config/audio.ron` is there but does not read or parse. | Fix the bus tree file. |
+| `dsp_page_no_bus` | The bus tree has no `Ambience` bus. | Add the bus (the default tree has it). |
+| `dsp_page_graph_off` | `config/audio_graph.ron` is missing or did not load (the load status is in the message). | Save the graph with `editor.dsp_save`; fix what `editor.dsp_compile` reports. |
+| `dsp_page_mixer` | The offline mixer refused the probe or a block. | Read the message; the take is not comparable. |
+| `dsp_page_bad_frames` | `frames` is 0. | Pass at least 1. |
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+editor.dsp_compile
+editor.dsp_get
+editor.dsp_new
+editor.dsp_open
+editor.dsp_save
+```

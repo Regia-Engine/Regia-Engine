@@ -90,3 +90,13 @@ Response:
 ```json
 {"jsonrpc":"2.0","id":5,"error":{"code":-32602,"message":"`entity` must be entity bits from ui.query","data":{"code":"bad_entity","hint":"take entity ids from a ui.query result"}}}
 ```
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+ui.progress_dialog {"entity": 4294967310, "progress": 0.5, "status": "Baking"}
+ui.search_box {"entity": 4294967310, "query": "file"}
+```

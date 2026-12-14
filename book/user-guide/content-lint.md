@@ -206,10 +206,12 @@ at an input limit or a lint budget is recorded too: its row is `incomplete`, a
 raises it, `lint.status` is `warnings`, and the cook goes on to the other sources and
 publishes. `cook: Fail`, and `regia package` when
 `config/validation.ron` does not name `cook`, stop before publication when an unsuppressed
-geometry warning is present or the report is incomplete. A limit refusal under `Fail` stops
-with `content_lint_failed` and the same field and file in the message. Material warnings, including
-`factor_missing` from the compatibility profile, are reported and do not by themselves stop
-cook or package. `regia assets validate --strict` fails on any unsuppressed source warning.
+geometry warning, material warning (including `factor_missing` from the compatibility profile)
+or texture warning is present, or the report is incomplete, matching `regia assets validate
+--strict` (KI-TL-017, ADR-11421). A limit refusal under `Fail` stops with `content_lint_failed`
+and the same field and file in the message. A glTF that omits its metallic or roughness factor therefore
+stops `cook: Fail` and package until the author writes the factor, suppresses the finding with
+a reason, or selects the `standard` material profile for that asset in `config/source_lint.ron`.
 
 A missing cooked registry still prints `validate: no asset registry for <platform>; skipped`
 when the caller is cook and the file is absent. A file that exists but does not decode is an
@@ -266,8 +268,7 @@ file bytes stay as they were.
 
 `cook: Warn` records a texture warning and continues. `cook: Fail`, and package when
 `config/validation.ron` does not name `cook`, also stop on an unsuppressed `texture_*`
-warning or an incomplete texture report. Material warnings still do not stop those steps by
-themselves. The project rationale is the platform policy plus each asset's `.meta`
+warning or an incomplete texture report. Material warnings stop them too (KI-TL-017). The project rationale is the platform policy plus each asset's `.meta`
 (`usage`, `max_size`, `compress`). Those files already exist. `config/source_lint.ron` does
 not grow a texture field.
 
@@ -326,3 +327,8 @@ max_decoded_bytes = 33554432
 ```ron
 (loop_start_secs: Some(0.0), loop_end_secs: Some(1.5))
 ```
+
+To prepare a new source with exact repeated faces removed, use
+`regia assets lint-geometry SOURCE --drop-coincident --output NEW.gltf`.
+The output must be beside the input and must not exist. Distinct attributes, opposite winding and
+near coincidences are retained; see [Geometry repair](../agents/geometry-fix.md).

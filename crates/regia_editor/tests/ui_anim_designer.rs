@@ -568,3 +568,52 @@ fn frame_events_are_authored_through_the_agent_and_save_as_v2() {
     assert!(text.contains("format_version: 2"), "{text}");
     assert!(text.contains("\"end\""), "{text}");
 }
+
+#[test]
+fn scrub_fires_crossed_frame_events() {
+    let dir = project("ui-anim-scrub-events");
+    let mut c = Client::new(&dir);
+    c.call(
+        "editor.ui_anim_open",
+        json!({ "new": true, "path": "assets/ui/ev.uianim.ron" }),
+    );
+    c.call(
+        "editor.ui_anim_edit",
+        json!({ "op": "add_animation", "name": "fade" }),
+    );
+    c.call(
+        "editor.ui_anim_set_key",
+        json!({ "property": "opacity", "time": 1.0, "value": 0.0 }),
+    );
+    c.call(
+        "editor.ui_anim_edit",
+        json!({ "op": "set_event", "time": 0.25, "event": "mid", "payload": "sfx" }),
+    );
+    c.call(
+        "editor.ui_anim_edit",
+        json!({ "op": "set_event", "time": 0.75, "event": "late" }),
+    );
+
+    let first = c.call("editor.ui_anim_scrub", json!({ "time": 0.5 }));
+    let names = |v: &Value, field: &str| -> Vec<String> {
+        v[field]
+            .as_array()
+            .unwrap_or_else(|| panic!("expected `{field}` array in {v}"))
+            .iter()
+            .map(|e| e["name"].as_str().expect("name").to_owned())
+            .collect()
+    };
+    assert_eq!(names(&first, "events"), vec!["mid"]);
+    assert_eq!(names(&first, "fired"), vec!["mid"]);
+    assert_eq!(first["fired"][0]["payload"], "sfx");
+
+    // Re-scrubbing the same time keeps cumulative `events` and fires nothing twice.
+    let same = c.call("editor.ui_anim_scrub", json!({ "time": 0.5 }));
+    assert_eq!(names(&same, "events"), vec!["mid"]);
+    assert!(names(&same, "fired").is_empty(), "{same}");
+
+    // Advancing past 0.75 fires only `late`.
+    let end = c.call("editor.ui_anim_scrub", json!({ "time": 1.0 }));
+    assert_eq!(names(&end, "events"), vec!["mid", "late"]);
+    assert_eq!(names(&end, "fired"), vec!["late"]);
+}

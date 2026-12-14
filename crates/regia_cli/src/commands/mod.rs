@@ -59,13 +59,13 @@ pub mod table;
 pub mod test;
 pub mod tiled_autotile;
 pub mod trace;
-pub mod upgrade_project;
+pub use regia_project_upgrade::upgrade_project;
 // `regia fracture`: pre-fracture a mesh and cook its destruction chunk asset (ADR-1597).
 pub mod fracture;
 // `regia engine info | package | verify`: engine releases and the version policy (spec 94, ADR-1852).
 pub mod engine;
 // Scene-embedded component formats for `regia upgrade-project` (post-volume, physical-camera; ADR-2323).
-pub(crate) mod upgrade_components;
+
 // `regia editor [--headless]` and `regia gen list | run | verify` (specs/21 § 1, specs/23 § 2 and § 6, ADR-2412).
 pub mod editor;
 pub mod r#gen;
@@ -131,3 +131,10 @@ pub mod log_retention;
 // `regia setup`: plan, run and record the install steps (spec 125 §§ 6.3-6.5, ADR-10187).
 pub mod licence; // `regia licence`: read the release licence and record acceptance (spec 125 §8, ADR-10330).
 pub mod setup;
+// `regia anim synth`: motion synthesis from the motion database (ADR-10991).
+pub mod anim;
+
+mod package_parity_proof;
+mod package_parity_trace;
+// `regia foliage adopt|auto-rig`: the foliage auto-rig and the adopt migrator (spec 141 § 9.1, § 11.2, ADR-10995).
+pub mod foliage;

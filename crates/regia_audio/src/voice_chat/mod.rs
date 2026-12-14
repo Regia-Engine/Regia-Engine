@@ -62,7 +62,7 @@ mod speaker;
 mod timescale;
 mod transmit;
 
-pub use aec::{AEC_DOUBLE_TALK_STEP_SCALE, AEC_STEP, AEC_TAIL_MS, AecStats, EchoCanceller};
+pub use aec::{AEC_DOUBLE_TALK_STEP_SCALE, AEC_MAX_DELAY_MS, AEC_STEP, AEC_TAIL_MS, AecStats, EchoCanceller};
 pub use agc::{
     AGC_ATTACK_DB, AGC_GATE_DB, AGC_GATE_MARGIN_DB, AGC_LIMIT, AGC_MAX_GAIN_DB, AGC_MIN_GAIN_DB,
     AGC_RELEASE_DB, AGC_TARGET_DB, AgcStats, AutoGain,

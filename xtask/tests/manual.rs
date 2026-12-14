@@ -566,24 +566,15 @@ fn navigation_output_is_deterministic_and_staleness_is_detected() {
     let mut csv = String::from("name,area,status,documented,kind\n");
     for name in [
         "Spec 24 — Steam integration (`regia_steam`)",
-        "Spec 58: OpenXR (`regia_xr`)",
         "Spec 61: Starter content, the sample game and the project templates",
         "Vendor upscaler DLSS",
         "Vendor upscaler XeSS",
-        "Platform macOS",
-        "Graphics backend Metal",
-        "Graphics backend WebGPU",
-        "Graphics backend WebGL2",
-        "Cursor grab and confinement",
-        "Android lifecycle",
         "Multiple OS windows",
         "Steam sockets",
         "Lobbies",
         "QUIC transport",
         "Steam upload, input manifest and layout",
         "Voxel terrain",
-        "Video playback",
-        "DCC scene feed",
     ] {
         if name.contains([',', '"']) {
             csv.push('"');

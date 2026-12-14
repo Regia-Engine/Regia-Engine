@@ -528,27 +528,14 @@ fn expand_node(
             }
             _ => (repeat.source.clone(), repeat.source.clone()),
         };
-        let count = samples
-            .get(&format!("{any}[]#count"))
-            .and_then(|v| v.trim().parse::<usize>().ok())
-            .unwrap_or(default_count)
-            .min(MAX_REPEAT_COUNT);
+        let count = repeat_sample_count(&any, samples, default_count);
         let per_item: usize = def.children.iter().map(subtree_size).sum();
         // A repeat on a list is virtualized: each item is a row of the list's row height, or of
         // the template's fixed height with `row_height: template` (ADR-7751).
-        let row_height = match def.widget {
-            Some(WidgetDef::List(n, h)) => {
-                let h = match repeat.row_height {
-                    regia_ui::authoring::RepeatRowHeight::Template => {
-                        regia_ui::authoring::RepeatDef::template_row_height(&def.children).unwrap_or(h)
-                    }
-                    regia_ui::authoring::RepeatRowHeight::List => h,
-                };
-                node.widget = Some(WidgetDef::List(n, h));
-                Some(h.max(1.0))
-            }
-            _ => None,
-        };
+        let row_height = list_rows(def.widget.as_ref(), repeat, &def.children).map(|(widget, h)| {
+            node.widget = Some(widget);
+            h
+        });
         let list_index = row_height.map(|h| {
             let key = repeat.key.as_deref().map(|k| k.strip_prefix('.').unwrap_or(k));
             let first_key = match key {
@@ -605,10 +592,43 @@ fn expand_node(
     node
 }
 
+/// How many sample items a repeat host with source pattern `any` generates in the preview.
+pub(crate) fn repeat_sample_count(
+    any: &str,
+    samples: &BTreeMap<String, String>,
+    default_count: usize,
+) -> usize {
+    samples
+        .get(&format!("{any}[]#count"))
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(default_count)
+        .min(MAX_REPEAT_COUNT)
+}
+
 /// Puts a template root where a virtualized list puts row `index`: an absolute box at
 /// `index * row_height`, as wide as the list and a row tall (a fixed authored height stays; lint
 /// `repeat_on_list` reports it).
-fn place_as_row(node: &mut UiNodeDef, index: usize, row_height: f32) {
+/// The rows of a repeat on a `list` host: the host's widget with the resolved row height (the
+/// template's fixed height with `row_height: template`, else the list's own) and the height each row
+/// is placed at (at least 1). `None` when the host is not a list.
+pub(crate) fn list_rows(
+    widget: Option<&WidgetDef>,
+    repeat: &regia_ui::authoring::RepeatDef,
+    template: &[UiNodeDef],
+) -> Option<(WidgetDef, f32)> {
+    let Some(WidgetDef::List(n, h)) = widget else {
+        return None;
+    };
+    let h = match repeat.row_height {
+        regia_ui::authoring::RepeatRowHeight::Template => {
+            regia_ui::authoring::RepeatDef::template_row_height(template).unwrap_or(*h)
+        }
+        regia_ui::authoring::RepeatRowHeight::List => *h,
+    };
+    Some((WidgetDef::List(*n, h), h.max(1.0)))
+}
+
+pub(crate) fn place_as_row(node: &mut UiNodeDef, index: usize, row_height: f32) {
     use regia_ui::{Dimension, Edges, PositionType};
     node.style.position = PositionType::Absolute;
     node.style.inset = Edges {
@@ -625,7 +645,7 @@ fn place_as_row(node: &mut UiNodeDef, index: usize, row_height: f32) {
     }
 }
 
-fn apply_sample(node: &mut UiNodeDef, bind: &BindDef, raw: &str) {
+pub(crate) fn apply_sample(node: &mut UiNodeDef, bind: &BindDef, raw: &str) {
     let is_bool = matches!(
         bind.target,
         BindTargetDef::Checked | BindTargetDef::Visible | BindTargetDef::Enabled

@@ -184,7 +184,7 @@ pub struct PrimitiveData {
     pub material: Option<usize>,
     /// Texture-coordinate sets the material samples (`texCoord` of each texture it uses).
     pub material_uv_sets: BTreeSet<u32>,
-    /// Labels for material data the linter cannot read, such as `khr_texture_transform_unread`.
+    /// Labels for material data the linter cannot read, such as `material_extension_unread`.
     pub material_unread: BTreeSet<String>,
     /// Decoded `TEXCOORD_n` sets this primitive has, keyed by `n`.
     pub tex_coords: BTreeMap<u32, Vec<[f32; 2]>>,

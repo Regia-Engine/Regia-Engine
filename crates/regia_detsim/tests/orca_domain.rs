@@ -9,6 +9,16 @@
 //! Installs a counting global allocator (thread-local counter, opt-in per thread).
 
 #![allow(unsafe_code)]
+// clippy 1.99 reports `missing_const_for_thread_local` on aarch64-linux-android only, at the
+// `thread_local!` below whose initializers are already `const { }` (a false positive in the
+// expansion; Linux and Windows clippy are clean). `expect` fails the build once it stops (ADR-8047).
+#![cfg_attr(
+    target_os = "android",
+    expect(
+        clippy::missing_const_for_thread_local,
+        reason = "false positive on Android: the initializers are already const"
+    )
+)]
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;

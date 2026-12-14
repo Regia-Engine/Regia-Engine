@@ -230,8 +230,9 @@ pub use water::{WaterProbe, WaterShade, WaterShadeInput};
 pub use water_body::{CausticStats, WaterCaustics, WaterSunShadow};
 pub use water_body::{FftOcean, OceanSpectrum, Swell, SwellWave, TerrainWater, WaterHit, WaterSurface};
 pub use water_body::{
-    IceShelf, RibbonPoint, WaterBody, WaterBodyError, WaterClock, WaterLook, WaterObstacle, WaterPlugin,
-    WaterRenderer, WaterRendererWarm, WaterSettings, WaterShape, WaterState, WaterTier,
+    IceShelf, OutlineTriangulation, RibbonPoint, WaterBody, WaterBodyError, WaterClock, WaterLook,
+    WaterObstacle, WaterPlugin, WaterRenderer, WaterRendererWarm, WaterSettings, WaterShape, WaterState,
+    WaterTier, triangulate_outline, validate_outline,
 };
 // Ground variation and late-winter surfaces (ADR-1408).
 pub mod ground_look;
@@ -280,8 +281,8 @@ pub use grass_density::{
 pub use level_terrain::{LevelGround, load_level_ground, meshlayers_source_path};
 pub use level_terrain::{
     LevelTerrainError, LevelTerrainFiles, LevelTerrainLoad, LevelTerrainPlugin, LevelTerrainRoots,
-    LevelTerrainSource, LevelTerrainSpawn, LevelTerrainStatus, despawn_other_levels, load_level_terrain,
-    spawn_level_terrain,
+    LevelTerrainSource, LevelTerrainSpawn, LevelTerrainStatus, UNTITLED_LEVEL_KEY, despawn_other_levels,
+    load_level_terrain, spawn_level_terrain,
 };
 pub use level_terrain::{load_mesh_layers, meshlayers_cooked_path, root_level_for};
 // Mesh-layer seam cook: zipper, collar, ring attach (ADR-8291, spec 26 § 2a).

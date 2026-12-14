@@ -1,0 +1,15 @@
+(
+    format_version: 1,
+    asset: "textures/terrain_soil_height.png",
+    origin: Generated(
+        generator: "regia_templates:texgen/terrain_soil",
+        seed: 32257,
+        params_hash: "b3:449cd19d1ae1e59c6ab9f8ee9cc913cc13867fe7cb47c91b3611ec0caee2a888",
+    ),
+    license: "CC0-1.0",
+    attribution_required: false,
+    attribution_text: None,
+    copyright_holder: Some("Sphenisca Regia LLC"),
+    created: "2026-12-02",
+    content_hash: "b3:52e18f01740812bbe384596bd3bdade1bb939d0f21dd1f8bc856a9aea0804b8f",
+)

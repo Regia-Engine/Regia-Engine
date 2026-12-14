@@ -69,6 +69,21 @@ pub enum DebugViewMode {
     LightmapOnly,
     /// The texels the bake filled from their neighbours, magenta on grey.
     LightmapInvalid,
+    /// Sun shadow-map texels per screen pixel (ADR-10977): blue under-sampled (blocky), green
+    /// matched, red over-sampled (wasted). `render.shadow_diagnose` returns the numbers.
+    ShadowTexelDensity,
+    /// The sun cascade colours, lighter over each cascade's blend band, magenta where neighboring
+    /// pixels read different cascades without a blend (a seam; ADR-10977).
+    ShadowCascadeSeams,
+    /// Wrong-direction shadows (ADR-10977): red where a receiver faces away from the sun yet the
+    /// biased compare passes (leak), cyan where the bias lights a caster's contact (peter-panning),
+    /// yellow where the bias does not cover the receiver's slope (acne).
+    ShadowBiasCheck,
+    /// The sun cascades' page grid (8 × 8 pages per cascade) in the cascade colours (ADR-10977).
+    ShadowPages,
+    /// The sun cascades' depth maps tiled 2 × 2 over the screen, near black to far white
+    /// (ADR-10977).
+    ShadowDepth,
 }
 
 /// One debug line segment.

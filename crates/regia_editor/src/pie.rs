@@ -119,6 +119,9 @@ pub struct PlayOptions {
     pub time_scale: crate::pie_controls::TimeScale,
     /// Start with the play world's audio muted (`editor.play { mute }`).
     pub muted: bool,
+    /// The level the session starts from (`editor.play { level }`, ADR-13224); `None` uses the
+    /// toolbar's [`crate::play_target::PlayTargetChoice`].
+    pub level: Option<crate::play_target::PlayLevel>,
 }
 
 impl Default for PlayOptions {
@@ -131,6 +134,7 @@ impl Default for PlayOptions {
             start: None,
             time_scale: crate::pie_controls::TimeScale::ONE,
             muted: false,
+            level: None,
         }
     }
 }
@@ -310,21 +314,30 @@ pub fn start_play_with(
         tracing::debug!(target: "regia_editor", tagged, "PIE: tagged guid-less user entities");
     }
 
-    let filter = SnapshotFilter {
-        level: None,
-        resources: vec![LEVEL_SETTINGS_PATH.to_string()],
+    // A default or picked level that is not the open one is read from disk (ADR-13224); the open
+    // level is a snapshot of the edit world.
+    let level_file = crate::play_target::resolve(world, crate::play_target::requested_level(world, &options))
+        .map_err(|e| e.to_string())?;
+    let (mut scene, mut level_id) = if level_file.is_none() {
+        let filter = SnapshotFilter {
+            level: None,
+            resources: vec![LEVEL_SETTINGS_PATH.to_string()],
+        };
+        // The sequence preview's values (transforms, a taken-over `VideoPlayer`) are lifted for the
+        // snapshot, so play starts from the authored level.
+        let mut scene = crate::seq_tracks::with_preview_lifted(world, |world| snapshot_scene(world, &filter))
+            .map_err(|e| format!("PIE snapshot: {e}"))?;
+        // The snapshot is the play level's template: its entities are members of the play level, so
+        // a layer that goes absent despawns them and brings them back as in a game (ADR-2161). The
+        // level's layer binding comes along for a later rebuild (a definition asset changed).
+        let level_id = play_level_id(world);
+        if let Some(binding) = edit_level_binding(world, level_id) {
+            scene.resources.insert(LEVEL_LAYERS_PATH.to_owned(), binding);
+        }
+        (scene, level_id)
+    } else {
+        (regia_scene::format::SceneFile::default(), PLAY_LEVEL_FALLBACK)
     };
-    // The sequence preview's values (transforms, a taken-over `VideoPlayer`) are lifted for the
-    // snapshot, so play starts from the authored level.
-    let mut scene = crate::seq_tracks::with_preview_lifted(world, |world| snapshot_scene(world, &filter))
-        .map_err(|e| format!("PIE snapshot: {e}"))?;
-    // The snapshot is the play level's template: its entities are members of the play level, so
-    // a layer that goes absent despawns them and brings them back as in a game (ADR-2161). The
-    // level's layer binding comes along for a later rebuild (a definition asset changed).
-    let level_id = play_level_id(world);
-    if let Some(binding) = edit_level_binding(world, level_id) {
-        scene.resources.insert(LEVEL_LAYERS_PATH.to_owned(), binding);
-    }
 
     let mut app = App::new();
     app.add_plugins(MinimalPlugins);
@@ -382,6 +395,18 @@ pub fn start_play_with(
     if let Some(project) = world.get_resource::<crate::agent_ext::EditorProject>().cloned() {
         app.insert_resource(project);
     }
+    if let Some(paths) = world
+        .get_resource::<crate::editor_prefs::EditorConfigPaths>()
+        .cloned()
+    {
+        app.insert_resource(paths);
+    }
+    if let Some(prefs) = world
+        .get_resource::<crate::editor_prefs::EditorPreferences>()
+        .cloned()
+    {
+        app.insert_resource(prefs);
+    }
     app.insert_resource(crate::render::PlayWorld);
     // The Static-move guard runs on the play world only (the edit world moves statics
     // legitimately; `specs/14` A1).
@@ -423,6 +448,11 @@ pub fn start_play_with(
     if let Some(library) = world.get_resource::<PrefabLibrary>().cloned() {
         app.insert_resource(library);
     }
+    // A level from disk loads into the play world, with the layer definitions it binds, the
+    // levels it places and its prefab templates; the edit world is not touched.
+    if let Some(path) = level_file.as_deref() {
+        (level_id, scene) = crate::play_target::load_play_level(app.world_mut(), path)?;
+    }
 
     // The game's plugins go in before the level is spawned, as in the shipped game (plugins
     // first, then the level loads; ADR-7251): the component types its `register` registers
@@ -446,6 +476,10 @@ pub fn start_play_with(
         unknown_types: UnknownTypePolicyOption::Preserve,
     };
     let spawned = spawn_scene(app.world_mut(), &scene, &opts).map_err(|e| format!("PIE spawn: {e}"))?;
+    // A level from disk binds its own layers: the edit world's library does not hold it.
+    let level_binding = level_file
+        .as_ref()
+        .map(|_| regia_scene::layers::LevelLayers::from_scene(&scene).and_then(Result::ok));
     record_play_level(app.world_mut(), Level::from_scene_file(level_id, scene));
     // The start option (ADR-7829): only the chosen player start keeps its marker in the copy, before
     // the game's `on_load` and the first frame spawn a player.
@@ -464,11 +498,17 @@ pub fn start_play_with(
     if let Err(error) = crate::pie_controls::apply_start(app.world_mut(), start, editor_camera.as_ref()) {
         tracing::warn!(target: "regia_editor", "play start: {error}; starting from the level's player start");
     }
-    if start == crate::pie_controls::PlayStart::Camera {
+    if crate::pie_controls::spawns_start(start) {
         entities += 1;
     }
     // Layers start at the level's initial states, whatever the Layers panel toggled.
-    let mut layers = play_layers(world, level_id);
+    let mut layers = match &level_binding {
+        Some(binding) => world
+            .get_resource::<regia_scene::layers::LayerTable>()
+            .map(|table| table.at_initial_states(binding.as_ref()))
+            .unwrap_or_default(),
+        None => play_layers(world, level_id),
+    };
     layers.bind_to_active_levels(app.world());
     app.insert_resource(layers);
 
@@ -519,8 +559,9 @@ pub fn start_play_with(
     if xr_simulator {
         crate::xr_simulator::begin(&mut app);
     }
-    // With no player after the first frame, the camera start places the play cameras (ADR-7829).
-    if start == crate::pie_controls::PlayStart::Camera {
+    // With no player after the first frame, a camera or point start places the play cameras at the
+    // editor camera (ADR-7829).
+    if crate::pie_controls::spawns_start(start) {
         crate::pie_controls::place_cameras_without_player(app.world_mut(), editor_camera.as_ref());
     }
     crate::pie_controls::set_time_scale(app.world_mut(), options.time_scale);
@@ -1174,6 +1215,11 @@ pub fn apply_request(
                 PieRequest::PlayWith(options) => options,
                 _ => PlayOptions::default(),
             };
+            // The default level asked for and the project has none: the default-level dialog
+            // picks one, then queues this request again (ADR-13224).
+            if crate::play_target::hold_for_default(world, options) {
+                return "pick a default level to play".to_string();
+            }
             if let Some(old) = session.take() {
                 crate::pie_worlds::end_before_restart(world);
                 stop_play(old);
@@ -1185,6 +1231,8 @@ pub fn apply_request(
                         PlayKind::Simulate => format!("▶ simulating ({} entities)", new.entities),
                         PlayKind::Play => format!("▶ playing ({} entities)", new.entities),
                     };
+                    // The Play button repeats how this session started (ADR-13366).
+                    crate::play_memory::note_started(world, &options);
                     *session = Some(new);
                     line
                 }

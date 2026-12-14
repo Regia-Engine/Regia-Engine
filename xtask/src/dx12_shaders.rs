@@ -111,10 +111,20 @@ pub fn plain_sources() -> Vec<(String, String)> {
             "atrous.wgsl",
             include_str!("../../crates/regia_pt/shaders/atrous.wgsl"),
         ),
+        // Sparse-volume ratio tracking (ADR-11222). Plain WGSL, the same text
+        // `regia_pt::sparse_volumes` hands wgpu. The contract row names this file.
+        (
+            "reference.wgsl",
+            include_str!("../../crates/regia_pt/src/sparse_volumes/reference.wgsl"),
+        ),
         // The particle liquid's GPU path (regia_fluid `gpu` feature, ADR-2441).
         (
             "fluid_flip.wgsl",
             include_str!("../../crates/regia_fluid/src/fluid_flip.wgsl"),
+        ),
+        (
+            "grass_trample.wgsl",
+            include_str!("../../crates/regia_terrain/src/gpu/grass_trample.wgsl"),
         ),
     ] {
         out.push((name.to_string(), source.to_string()));
@@ -337,6 +347,7 @@ mod tests {
             "water_ocean.wgsl",
             "water_body.wgsl + PROBE_ENTRY",
             "atrous.wgsl",
+            "grass_trample.wgsl",
         ] {
             assert!(
                 names.iter().any(|name| name == want),

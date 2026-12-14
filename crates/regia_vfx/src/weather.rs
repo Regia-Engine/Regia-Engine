@@ -44,6 +44,8 @@ mod config;
 mod drivers;
 mod model;
 mod surface;
+// Gust fronts and blast sources of the wind field (spec 141 § 5.4, ADR-11450).
+mod wind_gusts;
 
 pub use config::{
     PrecipitationConfig, SurfaceConfig, VisibilityConfig, WEATHER_CONFIG_FORMAT_VERSION, WEATHER_CONFIG_PATH,
@@ -60,6 +62,10 @@ pub use model::{
 };
 pub use surface::{
     SurfaceInputs, gust_factor, gust_turn_rad, step_surface_weather, surface_wind, surface_wind_factor,
+};
+pub use wind_gusts::{
+    GUST_BASE_RATE_PER_S, GUST_MIN_MEAN_M_PER_S, GUST_SPAWN_UPWIND_M, WindFieldWeatherPlugin,
+    blast_fronts_to_wind_sources, draw_gust_front, drive_wind_gusts, gust_peak_vector,
 };
 
 use regia_app::prelude::*;

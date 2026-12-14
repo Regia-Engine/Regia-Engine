@@ -365,10 +365,14 @@ pub struct SessionSummary {
 }
 
 impl SessionSummary {
-    /// Pretty JSON text.
+    /// Pretty JSON text with local network identifiers redacted (ADR-11296).
     #[must_use]
     pub fn to_json(&self) -> String {
-        serde_json::to_string_pretty(self).unwrap_or_else(|_| "{}".into())
+        let Ok(mut value) = serde_json::to_value(self) else {
+            return "{}".into();
+        };
+        regia_core::privacy::redact_local_network_value(&mut value);
+        serde_json::to_string_pretty(&value).unwrap_or_else(|_| "{}".into())
     }
 }
 

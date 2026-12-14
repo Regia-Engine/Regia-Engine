@@ -518,6 +518,8 @@ pub struct TablesPanel {
     pub exchange_path: String,
     /// The last import or export.
     pub last_exchange: Option<exchange::ExchangeOutcome>,
+    /// The file each table was last imported from in this session, by asset path (`exchange`).
+    sources: std::collections::BTreeMap<String, exchange::TableSource>,
     path_input: String,
     shared_depth: Option<usize>,
     history_requested: bool,
@@ -1102,14 +1104,26 @@ impl TablesPanel {
     /// The panel as the agent reads it.
     #[must_use]
     pub fn json(&self) -> Value {
-        json!({
+        let mut value = json!({
             "tab": self.tab.name(),
             "curves": self.curves.as_ref().map(curves_json),
             "chooser": self.chooser.as_ref().map(chooser_json),
             "data": self.data.as_ref().map(DataDoc::json),
             "error": self.error.as_ref().map(PanelError::json),
             "last_saved": self.last_saved,
-        })
+        });
+        let paths = [
+            ("curves", self.curves.as_ref().map(|d| d.path.as_str())),
+            ("data", self.data.as_ref().map(|d| d.path.as_str())),
+        ];
+        for (key, path) in paths {
+            if let Some(path) = path
+                && let Some(table) = value.get_mut(key).and_then(Value::as_object_mut)
+            {
+                table.insert("source".to_owned(), self.source_json(path));
+            }
+        }
+        value
     }
 }
 
@@ -1683,11 +1697,13 @@ fn curve_gestures(
         .map(|k| doc.view.to_screen(egui::vec2(k.x, k.y)))
         .collect();
     let pick = |p: egui::Pos2| screen.iter().position(|s| s.distance(p) < 6.0);
-    if response.hovered() {
+    if response.hovered()
+        && let Some(anchor) = response.hover_pos()
+    {
+        let (pans, _) =
+            crate::os_input::view2d_gesture_from_ui(ui, &mut doc.view, anchor, egui::vec2(1.0, 1.0), true);
         let scroll = ui.input(|i| i.smooth_scroll_delta.y);
-        if scroll != 0.0
-            && let Some(anchor) = response.hover_pos()
-        {
+        if !pans && scroll != 0.0 {
             let k = (1.0 + scroll * 0.002).clamp(0.5, 2.0);
             doc.view.zoom_about(anchor, egui::vec2(k, k));
         }
@@ -2411,11 +2427,12 @@ const fn param(
 }
 
 const STATE: &str = "{ tab, shared_undo_depth, shared_redo_depth, curves: { path, interp, generation, dirty, undo_depth, selected, selected_key, curves: [{ name, \
-    pre, post, interp, keys }], issues }, chooser: { path, mode, generation, dirty, undo_depth, nested, inputs, context, seed, \
-    columns, rows: [{ id, enabled, state, result, cells: [{ column, cell, state, cost, detail, issue }] }], outcome: { row, \
+    pre, post, interp, keys }], issues, source: { file, format, changed, missing } }, chooser: { path, mode, generation, \
+    dirty, undo_depth, nested, inputs, context, seed, columns, rows: [{ id, enabled, state, result, cells: [{ column, cell, state, cost, detail, issue }] }], outcome: { row, \
     used_catch_all, result, outputs, draw }, issues }, data: { path, format, row_type, schema, generation, dirty, undo_depth, \
     columns: [{ name, type_path, text, doc, known }], rows: [{ key, line, state, cells: [{ column, ron, text, state, issue }] }], \
-    issues: [{ code, severity, message, key, column, line }], errors, warnings }, error, last_saved }";
+    issues: [{ code, severity, message, key, column, line }], errors, warnings, source: { file, format, changed, \
+    missing } }, error, last_saved }";
 
 const OPEN_PARAMS: &[ParamSchema] = &[param(
     "path",

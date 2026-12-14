@@ -128,6 +128,9 @@ pub enum NetDemoError {
     SessionActive,
     /// A replay player is already open in this world (ADR-8762): close it first.
     ReplayOpen,
+    /// A `.netdemoset.ron` was refused, or a segment does not match its row (spec 103 § 15.2, ADR-11212). Its code is
+    /// the set's: `netdemo_set_version`, `netdemo_set_parse`, `netdemo_set_invalid` or `netdemo_set_write`.
+    DemoSet(super::demo_set::NetDemoSetError),
     /// The target tick is outside the recording.
     SeekRange {
         /// The tick asked for.
@@ -162,6 +165,7 @@ impl NetDemoError {
             Self::SessionActive => "netdemo_session_active",
             Self::ReplayOpen => "replay_already_open",
             Self::SeekRange { .. } => "replay_seek_range",
+            Self::DemoSet(e) => e.code(),
         }
     }
 }
@@ -200,6 +204,7 @@ impl std::fmt::Display for NetDemoError {
             Self::SeekRange { tick, first, last } => {
                 write!(f, "tick {tick} is outside the recording ({first}..={last})")
             }
+            Self::DemoSet(e) => write!(f, "{e}"),
         }
     }
 }
@@ -924,6 +929,8 @@ pub struct NetDemoReader<R> {
     file_len: u64,
     tick_chunks: u64,
     scratch: Vec<u8>,
+    /// The CRC-32 of the header body (file bytes 16..20): a demo set's row names it (spec 103 § 15.2).
+    header_crc: u32,
 }
 
 impl<R: Read + Seek> NetDemoReader<R> {
@@ -982,6 +989,7 @@ impl<R: Read + Seek> NetDemoReader<R> {
             file_len,
             tick_chunks: 0,
             scratch: Vec::new(),
+            header_crc: body_crc,
         };
         reader.walk()?;
         Ok(reader)
@@ -1217,6 +1225,18 @@ impl<R: Read + Seek> NetDemoReader<R> {
     pub fn file_len(&self) -> u64 {
         self.file_len
     }
+
+    /// The CRC-32 of the header body (file bytes 16..20): what a `.netdemoset.ron` row's `header_crc` holds.
+    #[must_use]
+    pub fn header_crc(&self) -> u32 {
+        self.header_crc
+    }
+
+    /// The file's `format_version`.
+    #[must_use]
+    pub fn version(&self) -> u32 {
+        self.version
+    }
 }
 
 /// A tick chunk's frame against its chunk's tick, by the view's rule ([`RecorderView::frame_fits_chunk`]).
@@ -1313,6 +1333,43 @@ pub fn upgrade_netdemo_bytes(bytes: &[u8]) -> Result<Vec<u8>, NetDemoError> {
     let mut out = bytes.to_vec();
     if let Some(field) = out.get_mut(NETDEMO_MAGIC.len()..NETDEMO_MAGIC.len() + 4) {
         field.copy_from_slice(&NETDEMO_FORMAT_VERSION.to_le_bytes());
+    }
+    Ok(out)
+}
+
+/// The file as the previous version (1) writes it: the same header and chunks, every chunk stored raw, version word 1.
+/// The inverse of [`upgrade_netdemo_bytes`] for a file that version 1 can hold: what a version 1 build would have
+/// recorded, for fixtures and for the old-version playback test (SP-43, ADR-11212). The file must read whole first.
+///
+/// # Errors
+/// The [`read_whole`] error of a damaged file; `netdemo_corrupt` for an own-stream file (view kind `2` is version 2
+/// only, spec 103 § 15.1).
+pub fn netdemo_as_version_1(bytes: &[u8]) -> Result<Vec<u8>, NetDemoError> {
+    read_whole(bytes)?;
+    let mut reader = NetDemoReader::open(std::io::Cursor::new(bytes))?;
+    if matches!(reader.header().view, RecorderView::Own(_)) {
+        return Err(NetDemoError::Corrupt(
+            "an own-stream recording has no version 1 form".to_string(),
+        ));
+    }
+    let mut out = reader.header().encode();
+    if let Some(field) = out.get_mut(NETDEMO_MAGIC.len()..NETDEMO_MAGIC.len() + 4) {
+        field.copy_from_slice(&1u32.to_le_bytes());
+    }
+    let mut at = reader.first_chunk();
+    let mut payload = Vec::new();
+    while at < reader.file_len() {
+        let head = reader.read_chunk(at, &mut payload)?;
+        if head.kind == ChunkKind::End {
+            put_end_chunk(&mut out, &reader.end());
+        } else {
+            let start = begin_chunk(&mut out, head.kind, head.tick);
+            out.extend_from_slice(&payload);
+            if !finish_chunk(&mut out, start) {
+                return Err(NetDemoError::Corrupt("a chunk is over the limit".to_string()));
+            }
+        }
+        at = head.next;
     }
     Ok(out)
 }

@@ -6,7 +6,8 @@
 //! itself into `<internal>/crash/pending.bin`, which was created, zero-filled and opened at
 //! attach time. In the handler: atomics, `clock_gettime`, `prctl(PR_GET_NAME)`, `open`/`read` of
 //! `/proc/self/maps`, `lseek`, `write`, `fsync` and the pipe reads of the frame walk; no
-//! allocation, no locks, no panics. The next launch reads the record back
+//! allocation, no locks, no panics. The record file and its write order (maps text first, header
+//! last) are [`super::inproc::RecordFile`]'s, shared with macOS. The next launch reads the record back
 //! ([`super::record::collect_pending`]): one log line (logcat), a `logs://crash-<time>-native.txt`
 //! report for `diagnostics.crash_reports`, and, with the feedback plugin, a crash bundle.
 //!
@@ -15,24 +16,19 @@
 //! and a fault restores the previous handlers and returns, so the fault repeats into them
 //! (ART's chain and `debuggerd`: the tombstone is still written).
 
-use std::os::fd::IntoRawFd as _;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
 
 use super::NativeCrashError;
-use super::record::{self, Collected, CollectedRecord, CrashRecord, HEADER_SIZE, MAPS_MAX, MapsFilter};
+use super::inproc::{MapsWriter, RecordFile};
+use super::record::{self, Collected, CollectedRecord, MapsFilter};
 
 /// The crashing thread's state, as `crash-handler` delivers it (signal info, registers, pid, tid).
 pub use crash_handler::CrashContext;
 
 static HANDLER: OnceLock<crash_handler::CrashHandler> = OnceLock::new();
-/// The record with the build facts, filled at attach; the handler copies it.
-static TEMPLATE: OnceLock<CrashRecord> = OnceLock::new();
-/// `pending.bin`, open for writing (never closed: it lives as long as the process).
-static RECORD_FD: AtomicI32 = AtomicI32::new(-1);
-static RECORDING: AtomicBool = AtomicBool::new(true);
-static IN_CRASH: AtomicBool = AtomicBool::new(false);
+/// `pending.bin`, prepared at attach, with the build template and the crash-path flags.
+static RECORD: RecordFile = RecordFile::new();
 /// The last run's record, collected at startup, until the feedback plugin takes it.
 static COLLECTED: Mutex<Option<CollectedRecord>> = Mutex::new(None);
 
@@ -113,7 +109,7 @@ pub fn take_collected() -> Option<CollectedRecord> {
 /// Turns recording on or off (the feedback plugin's opt-out). The handler stays installed; when
 /// off it writes no record and the process dies exactly as without it.
 pub fn set_recording(on: bool) {
-    RECORDING.store(on, Ordering::SeqCst);
+    RECORD.set_recording(on);
 }
 
 /// Bounds the crash path: `alarm(seconds)` with `SIGALRM` at its default action (terminate).
@@ -180,35 +176,6 @@ fn end_deliberate_exit(code: i32) -> ! {
     }
 }
 
-/// Writes all of `bytes` to `fd` (retrying short writes and `EINTR`). Async-signal-safe.
-fn write_all(fd: libc::c_int, bytes: &[u8]) {
-    let mut done = 0;
-    while done < bytes.len() {
-        let rest = &bytes[done..];
-        // SAFETY: `rest` is a live slice; `write` reads at most `rest.len()` bytes from it.
-        let n = unsafe { libc::write(fd, rest.as_ptr().cast(), rest.len()) };
-        if n > 0 {
-            done += n.cast_unsigned();
-        } else if n < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
-            continue;
-        } else {
-            return;
-        }
-    }
-}
-
-/// Wall-clock time in ms (`clock_gettime`, async-signal-safe).
-fn realtime_ms() -> u64 {
-    // SAFETY: `clock_gettime` fills the stack value.
-    unsafe {
-        let mut ts: libc::timespec = std::mem::zeroed();
-        if libc::clock_gettime(libc::CLOCK_REALTIME, &mut ts) != 0 {
-            return 0;
-        }
-        (ts.tv_sec.max(0) as u64) * 1000 + (ts.tv_nsec.max(0) as u64) / 1_000_000
-    }
-}
-
 /// The calling thread's name (`prctl(PR_GET_NAME)`: the kernel's 16-byte `comm`).
 fn current_thread_name() -> [u8; 16] {
     let mut name = [0u8; 16];
@@ -238,39 +205,28 @@ fn fault_address(cc: &CrashContext) -> u64 {
     }
 }
 
-/// Copies the executable lines of `/proc/self/maps` to `fd` at [`HEADER_SIZE`], at most
-/// [`MAPS_MAX`] bytes. Returns the bytes written. Async-signal-safe (`open`, `read`, `lseek`,
-/// `write`, `close` on stack buffers).
-fn copy_exec_maps(fd: libc::c_int) -> u32 {
-    // SAFETY: plain syscalls; the path is a static C string, the buffers live on this stack.
+/// Copies the executable lines of `/proc/self/maps` through `maps` (which places them after the
+/// header and stops at the bound). Async-signal-safe (`open`, `read`, `close` on stack buffers, and
+/// the writer's `write`).
+fn copy_exec_maps(maps: &mut MapsWriter) {
+    // SAFETY: plain syscalls; the path is a static C string, the buffer lives on this stack.
     unsafe {
-        let maps = libc::open(c"/proc/self/maps".as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC);
-        if maps < 0 {
-            return 0;
-        }
-        if libc::lseek(fd, HEADER_SIZE as libc::off_t, libc::SEEK_SET) < 0 {
-            libc::close(maps);
-            return 0;
+        let fd = libc::open(c"/proc/self/maps".as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC);
+        if fd < 0 {
+            return;
         }
         let mut filter = MapsFilter::new();
         let mut chunk = [0u8; 1024];
-        let mut written = 0usize;
-        let mut emit = |line: &[u8]| {
-            if written + line.len() <= MAPS_MAX {
-                write_all(fd, line);
-                written += line.len();
-            }
-        };
+        let mut emit = |line: &[u8]| maps.line(line);
         loop {
-            let n = libc::read(maps, chunk.as_mut_ptr().cast(), chunk.len());
+            let n = libc::read(fd, chunk.as_mut_ptr().cast(), chunk.len());
             if n <= 0 {
                 break;
             }
             filter.feed(&chunk[..n.cast_unsigned()], &mut emit);
         }
         filter.finish(&mut emit);
-        libc::close(maps);
-        written as u32
+        libc::close(fd);
     }
 }
 
@@ -326,37 +282,21 @@ mod regs {
     pub(super) fn fill(_cc: &CrashContext, _rec: &mut CrashRecord) {}
 }
 
-/// The handler's work: fills a copy of the template and writes it, maps text first, header last.
+/// The handler's work: the crash's fields on a copy of the template, then the maps text, then the
+/// header ([`RecordFile::write`]).
 fn write_record(cc: &CrashContext) {
-    if !RECORDING.load(Ordering::SeqCst) || IN_CRASH.swap(true, Ordering::SeqCst) {
-        return;
-    }
-    let fd = RECORD_FD.load(Ordering::SeqCst);
-    let Some(template) = TEMPLATE.get() else {
-        return;
-    };
-    if fd < 0 {
-        return;
-    }
-    let mut rec = *template;
-    rec.unix_ms = realtime_ms();
-    rec.signal = cc.siginfo.ssi_signo;
-    rec.code = cc.siginfo.ssi_code;
-    rec.address = fault_address(cc);
-    rec.pid = cc.pid.cast_unsigned();
-    rec.tid = cc.tid.cast_unsigned();
-    rec.thread = current_thread_name();
-    regs::fill(cc, &mut rec);
-    rec.maps_len = copy_exec_maps(fd);
-    let mut head = [0u8; HEADER_SIZE];
-    record::encode(&rec, &mut head);
-    // SAFETY: `lseek` and `fsync` on the record descriptor opened at attach.
-    unsafe {
-        if libc::lseek(fd, 0, libc::SEEK_SET) == 0 {
-            write_all(fd, &head);
-        }
-        libc::fsync(fd);
-    }
+    RECORD.write(
+        |rec| {
+            rec.signal = cc.siginfo.ssi_signo;
+            rec.code = cc.siginfo.ssi_code;
+            rec.address = fault_address(cc);
+            rec.pid = cc.pid.cast_unsigned();
+            rec.tid = cc.tid.cast_unsigned();
+            rec.thread = current_thread_name();
+            regs::fill(cc, rec);
+        },
+        |_, maps| copy_exec_maps(maps),
+    );
 }
 
 /// Installs the handler and prepares `<dir>/pending.bin` (zero-filled, held open). `build` goes
@@ -369,11 +309,10 @@ pub fn attach(dir: &Path, build: &crate::crash::BuildInfo, watchdog_s: u32) -> R
     if HANDLER.get().is_some() {
         return Err(NativeCrashError::AlreadyAttached);
     }
-    let file = record::prepare_pending(dir)
+    RECORD
+        .prepare(dir, build)
         .map_err(|e| NativeCrashError::Install(format!("{}: {e}", dir.display())))?;
-    let _ = TEMPLATE.set(CrashRecord::with_build(build));
     regs::open_pipe();
-    RECORD_FD.store(file.into_raw_fd(), Ordering::SeqCst);
     // SAFETY: `make_crash_event` is unsafe only because the closure runs in a signal handler;
     // everything it calls is async-signal-safe (see the module docs).
     let event = unsafe {

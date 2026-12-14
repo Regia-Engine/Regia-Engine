@@ -15,7 +15,7 @@
 //! closing speed removed).
 
 use regia_detsim::broadphase::{
-    BroadBody, BroadphaseConfig, BroadphaseStats, Contact, DetBroadphase, FloorRule, for_each_contact_n2,
+    BroadBody, BroadphaseConfig, BroadphaseStats, DetBroadphase, DiscContact, FloorRule, for_each_contact_n2,
 };
 use regia_detsim::debug::{DebugCapture, DebugKind, DebugSink, DebugWhat};
 use regia_detsim::ids::{DetHandle, DetIdAllocator};
@@ -177,7 +177,7 @@ impl Crowd {
         let mut visits = Vec::new();
         let motion = &mut self.motion;
         let push_scale = self.push_scale;
-        let mut resolve = |bodies: &mut [BroadBody], c: Contact| {
+        let mut resolve = |bodies: &mut [BroadBody], c: DiscContact| {
             visits.push((c.a, c.b, c.dx.to_bits(), c.dz.to_bits()));
             resolve_scaled(bodies, motion, c, push_scale);
         };
@@ -205,12 +205,12 @@ impl Crowd {
 /// A lockstep game's separation step: fixed bodies never move, two fixed bodies are skipped, a
 /// pair splits the overlap half and half, coincident centres separate along +X, and each moving
 /// body loses its own speed toward the other.
-fn resolve_contact(bodies: &mut [BroadBody], motion: &mut [Motion], c: Contact) {
+fn resolve_contact(bodies: &mut [BroadBody], motion: &mut [Motion], c: DiscContact) {
     resolve_scaled(bodies, motion, c, 1.0);
 }
 
 /// [`resolve_contact`] with the push multiplied by `scale`.
-fn resolve_scaled(bodies: &mut [BroadBody], motion: &mut [Motion], c: Contact, scale: f32) {
+fn resolve_scaled(bodies: &mut [BroadBody], motion: &mut [Motion], c: DiscContact, scale: f32) {
     let (fa, fb) = (motion[c.a].fixed, motion[c.b].fixed);
     if fa && fb {
         return;
@@ -864,7 +864,7 @@ type FullVisit = (usize, usize, u32, u32, u32, u32);
 /// The property test's visitor: depending on the pair and the tick it pushes the pair apart by a
 /// random-looking scale, parks body `b` far outside the map, brings it back next to `a`, or drags
 /// body `a` across the map (past any margin). Pure in its inputs, so both loops do the same thing.
-fn wild_visitor(bodies: &mut [BroadBody], c: Contact, tick: u32, park: f32) {
+fn wild_visitor(bodies: &mut [BroadBody], c: DiscContact, tick: u32, park: f32) {
     let key = (c.a as u64)
         .wrapping_mul(0x9e37_79b9)
         .wrapping_add((c.b as u64).wrapping_mul(0x85eb_ca6b))

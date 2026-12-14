@@ -11,19 +11,51 @@ method answers on the frame it is called.
 |---|---|
 | `title` | Title bar text. |
 | `width`, `height` | Requested size in logical pixels. |
-| `mode` | `windowed` or `borderless_fullscreen`. |
+| `mode` | `windowed`, `borderless_fullscreen` or `exclusive_fullscreen`. |
 | `present_mode` | `vsync`, `vsync_relaxed` or `immediate`. |
 | `resizable`, `decorations` | The user can resize; the OS draws a title bar and borders. |
-| `cursor_visible`, `cursor_grab` | The cursor shows over the window; `none`, `confined` or `locked`. |
+| `cursor_visible`, `cursor_grab` | The cursor shows over the window; requested grab mode (`none`, `confined` or `locked`). |
+| `cursor_grab_effective` | The grab mode actually in effect on the OS window (`none`, `confined`, `locked`, or `null` when headless). |
+| `cursor_grab_backend` | The windowing backend handling cursor grab (`windows`, `x11`, `wayland`, `macos`, `android`, `other`, or `null` when headless). |
+| `cursor_grab_fallback` | Fallback code when the effective mode came from a platform fallback for the current request (`locked_fallback_confined` or `confined_fallback_locked`), else `null`. A failed request whose mode equals `cursor_grab_effective` reports `null`. |
+| `cursor_grab_error` | Typed error object `{ code, requested, attempted, backend, message }` when the last grab attempt failed (`cursor_grab_not_supported`, `cursor_grab_os_error`, `cursor_grab_ignored`), else `null`. |
+| `cursor_grab_held` | `true` while `CursorRelease` (for example a system overlay) holds the cursor free regardless of `cursor_grab`. |
 | `ime_enabled` | IME text input. |
 | `app_id` | The desktop's application id (`null` = `regia.<executable name>`). Set at window creation only. |
 | `physical_width`, `physical_height`, `scale_factor` | The current surface, kept up to date by the platform layer. |
 
+### Cursor grab fallback (ADR-11565)
+
+Every grab request runs through the `platform/<os>.rs` seam and ends in either a working OS grab mode or a typed error (`cursor_grab_error`), never a silent no-op:
+
+| Backend | Requested `locked` | Requested `confined` | Fallback code |
+|---|---|---|---|
+| `windows` | `locked` (`confined` only if winit returns `NotSupported` for `locked`) | `confined` | `locked_fallback_confined` (only after `NotSupported`) |
+| `x11` (incl. Xwayland) | applied as `confined` | `confined` | `locked_fallback_confined` |
+| `wayland` | `locked` (`confined` only if winit returns `NotSupported` for `locked`) | `confined` | see below |
+| `macos` | `locked` | applied as `locked` | `confined_fallback_locked` |
+| `android` | error `cursor_grab_not_supported` (`effective` stays `none`) | error `cursor_grab_not_supported` | — |
+
+A transient refusal (`cursor_grab_os_error`, `cursor_grab_ignored`; for example an unfocused window) never steps to the
+fallback mode: `cursor_grab_error.attempted` names the mode passed to the windowing toolkit (on `x11` a `locked`
+request attempts `confined`; on `macos` a `confined` request attempts `locked`) and the grab is retried on a later frame.
+
+Wayland: winit 0.30.13 answers `locked` and `confined` alike. Without the compositor's `zwp_pointer_constraints_v1`
+both are refused, so `locked` ends in `cursor_grab_not_supported` (`attempted: "confined"`), not in a confine. With it
+both are accepted and winit returns before the compositor confirms the lock, so `cursor_grab_effective` is `locked`
+with `cursor_grab_fallback: null` even if the compositor later refuses the lock. A compositor refusal of the lock alone
+is not reported.
+
+```json
+{ "method": "window.get", "params": {} }
+→ { "title": "Regia Engine", "width": 1280.0, "height": 720.0, "mode": "windowed", "present_mode": "vsync", "resizable": true, "decorations": true, "cursor_visible": false, "cursor_grab": "locked", "cursor_grab_effective": "confined", "cursor_grab_backend": "x11", "cursor_grab_fallback": "locked_fallback_confined", "cursor_grab_error": null, "cursor_grab_held": false, "ime_enabled": false, "app_id": null, "physical_width": 1280, "physical_height": 720, "scale_factor": 1.0 }
+```
+
 `window.set` takes any of `title` (at most 4096 bytes), `width`, `height` (logical pixels, 1 through 16384), `mode`,
 `present_mode`, `resizable`, `decorations`, `cursor_visible`, `cursor_grab` and `ime_enabled`. It checks every given
 field before it applies any, so a refused call changes nothing. It answers like `window.get` with the requested
-values. The platform layer applies them to the OS window in `PostUpdate`, so the physical size changes a frame later:
-wait one frame (`play.step` or `wait_until`) before reading `physical_width`.
+values. The platform layer applies them to the OS window in `PostUpdate`, so `physical_width` and
+`cursor_grab_effective` update a frame later: wait one frame (`play.step` or `wait_until`) before reading them.
 
 ```json
 { "method": "window.set", "params": { "width": 1280, "height": 720, "mode": "windowed", "cursor_grab": "none" } }
@@ -74,5 +106,20 @@ under the allowed roots of [Safety](safety.md) (the project, the temp directory,
 
 ## Rust
 
-`regia_platform::{Window, PrimaryWindow, Vfs, VfsPath, MountPoint, VfsError, install_pak_mount_opener,
-pak_mounts_available}` and `regia_asset::{PakVfsMount, install_vfs_pak_mounts}`.
+`regia_platform::{Window, PrimaryWindow, CursorGrab, CursorGrabState, CursorGrabBackend, CursorGrabApplied,
+CursorGrabError, CursorGrabErrorKind, CursorGrabPlan, CursorRelease, plan_cursor_grab, resolve_cursor_grab,
+apply_cursor_grab, Vfs, VfsPath, MountPoint, VfsError, install_pak_mount_opener, pak_mounts_available}` and
+`regia_asset::{PakVfsMount, install_vfs_pak_mounts}`.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+vfs.exists {"path": "assets://config/net.ron"}
+vfs.list {"path": "assets://"}
+vfs.mount_pak {"mount": "assets", "pak": "content/base.fpak"}
+vfs.mounts
+vfs.read {"max_bytes": 4096, "path": "assets://config/net.ron"}
+```

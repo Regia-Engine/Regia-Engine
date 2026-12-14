@@ -259,6 +259,7 @@ navigation preview bake (`nav_preview:<n>`, [Viewport flags](viewport-flags.md))
 | `keep_nothing_selected` | The keep found no selection and no `guids` (reported in `kept`). |
 | `job_not_found` | `editor.cancel_job` for an id the editor did not start. |
 | `import_failed` | The async import's worker could not start, or the import failed before copying. |
+| `play_default_unknown` | `editor.play_mode`'s `default` is not `viewport`, `window` or `simulate`. Nothing changes. |
 
 See also [PIE with several clients and net stats](pie-net.md) and [Editor surface](editor.md).
 
@@ -298,6 +299,34 @@ In the editor window, the play toolbar's **⚑** menu chooses the start (From pl
 one entry per player start when the level has several); Play, Simulate and Alt+P use it. While a session runs the
 toolbar shows a **Speed** slider and a **Mute** toggle. All of them are reachable with Tab and work with Space or
 Enter.
+
+### Start at a clicked point
+
+ADR-13225. `start: "point"` places the play-only player start on a surface point, like `camera` does at the
+camera's pose: every level start loses its marker in the copy, and the player spawns standing on the point, facing
+the editor camera's heading (yaw only). It never changes the toolbar's start choice.
+
+| Param | Values | What it does |
+|---|---|---|
+| `point` | `[x, y, z]`, three finite numbers | The world point to start on. |
+| `x`, `y` | pane pixels | Without `point`: the surface under this pixel of a viewport pane is cast (terrain, then drawn meshes), the same cast the viewport's context menu uses. |
+| `view` | `perspective` (default), `top`, `front`, `side` | The pane `x`/`y` belong to. |
+| `width`, `height` | pixels, 64..=4096 (default 640×480) | The pane size `x`/`y` are measured in. |
+
+`editor.play`'s answer and `editor.play_state` report the start as `{ "kind": "point", "point": [x, y, z] }`.
+Error code `play_start_no_surface` (in `data.reason`): `point` is not three finite numbers, neither `point` nor
+`x`/`y` was given, or no surface lies under the pixel.
+
+```json
+{"jsonrpc":"2.0","id":3,"method":"editor.play","params":{"start":"point","point":[4.0,0.0,-2.5]}}
+{"jsonrpc":"2.0","id":4,"method":"editor.play","params":{"start":"point","x":320,"y":300,"view":"perspective","width":640,"height":480}}
+```
+
+In the editor window, a right-click on a viewport pane (a click, not the right-drag that flies the camera), or
+Shift+F10 while the pane has keyboard focus, opens the pane's context menu. **Play from here** starts a session on
+the surface under the click (the pane center from the keyboard). It is grayed out, with the reason on hover, when no
+surface is under the click or a session already runs. The point is cast once when the menu opens and is view state:
+nothing goes on the undo stack.
 
 ## Play-mode tint
 
@@ -370,3 +399,85 @@ Wait for `play_window.open` before the live control and poll `held_button` after
 its queued transition. The dispatcher regression exercises that sequence; the
 composed-window pixel check uses lavapipe and compares source and destination
 textures directly, without golden images.
+
+### Device bezel (P-298, ADR-11008)
+
+Selecting a simulated device through `editor.play` or `editor.play_controls` draws a bezel and rounded screen
+corners over the composed play-window picture. The bezel uses the editor theme's strong token; the cutout and
+safe-area outline remain visible. It does not change the game render target, resolution, or input coordinates.
+Selecting no device removes the bezel. The existing device picker and keyboard controls use the same state.
+
+## Play button mode
+
+ADR-13366. The toolbar's **▶ Play**, Alt+P and Play ▸ Play repeat how the last session started: in the viewport,
+in a separate window, or as Simulate (whichever control started it, including `editor.play`). Before any session
+has started they use the `play.default_mode` preference ([Editor preferences](editor-preferences.md)), which Quick
+settings ▸ **Play button default** chooses. Choosing a default also makes the button use it at once. A mode other
+than the viewport is named beside the button. On a host with no window system the `window` mode plays in the
+viewport. The last mode is view state for this editor run: it is not on the undo stack and is not saved. A plain
+`editor.play {}` still plays in the viewport. The `play.play` action and its menu discovery entry use
+`editor.play_mode { "play": true }` to reproduce the button instead.
+
+| Method | Params | Result |
+|---|---|---|
+| `editor.play_mode` | `default?` (`viewport`, `window`, `simulate`), `play?` (bool) | `{ default, last, button, window_available, queued }` |
+
+`default` writes the preference; `last` is the remembered mode (`null` until a session starts or a default is
+selected); `button` is what the Play button starts now on this host; `play: true` queues exactly that request (poll `editor.play_state`). An unknown
+`default` is `play_default_unknown`.
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"editor.play_mode","params":{"default":"simulate"}}
+{"jsonrpc":"2.0","id":2,"method":"editor.play_mode","params":{"play":true}}
+```
+
+## Play target: open, default or picked level
+
+ADR-13224. Play can start from a level other than the one open in the editor. `editor.play` takes `level`:
+
+| `level` | What plays |
+|---|---|
+| `open` | A copy of the edit world: the open level with its unsaved edits. |
+| `default` | The project's default level, `[project] startup_level` in `Regia.toml`, read from disk. |
+| a path under `assets/` | That level (`.level.ron` file or `.level.d` directory), read from disk. It becomes the toolbar's picked level. |
+
+Without `level`, play uses the toolbar's choice (the open level until another is chosen). A default or picked level
+that is the open level plays the edit world, so unsaved edits are not lost. Any other level is loaded from disk into
+the play world; the edit world is not touched. The answer adds `level: { target, path }`, where `target` is `open`,
+`default` or `picked` and `path` is the level file read from disk, relative to `assets/` (`null` when the edit world
+plays).
+
+The default level is a project setting, not an undo step. Set it with
+`editor.project_settings_set { project: { startup_level: "levels/main.level.ron" } }`.
+
+| Error reason | When |
+|---|---|
+| `play_level_no_default` | `level: "default"` (or the toolbar's Default choice) and the project has no default level. Nothing is queued. |
+| `play_level_invalid` | `level` is not a string, is empty, leaves `assets/`, does not end in `.level.ron` or `.level.d`, or Picked has no picked level. |
+| `play_level_not_found` | `level` (or the default level) names nothing on disk. |
+
+With separate processes (the Net tab), the session plays a copy of the target in `assets/.pie/`: the open level is
+saved there as before, and a default or picked `.level.ron` file is copied there, so stopping never deletes the
+project's own file. A `.level.d` directory level is refused with `pie_process_level_dir`.
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"editor.project_settings_set","params":{"project":{"startup_level":"levels/main.level.ron"}}}
+{"jsonrpc":"2.0","id":2,"method":"editor.play","params":{"level":"default"}}
+{"jsonrpc":"2.0","id":3,"method":"editor.play","params":{"level":"levels/arena.level.d","mode":"simulate"}}
+```
+
+In the editor window, the play toolbar's **🗺** menu chooses the target: **Open level**, **Default level** and one
+entry per level file in the project. Play, Simulate and Alt+P use it. Choosing Default level, or playing it, when the
+project has no default opens the **Pick a default level** dialog: pick a level, then **Save and play** saves it as
+the project's default and starts play; **Cancel** or Escape drops the request and goes back to the open level. The
+menu and the dialog are reachable with Tab and work with Space or Enter.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+editor.cancel_job {"id": "<id>"}
+editor.keep_simulation_changes
+```

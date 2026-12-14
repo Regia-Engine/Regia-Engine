@@ -7,7 +7,10 @@
 //! commands on the [`UndoStack`]. Multi-entity edits (drag-and-drop of a selection, group,
 //! duplicate, delete) go through [`crate::hierarchy_ops`], one undo entry each.
 
+mod asset_drop;
+
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use regia_core::id::Guid;
 use regia_core::math::Vec3;
@@ -17,6 +20,7 @@ use regia_scene::prelude::{Name, Transform};
 
 use crate::command::EditorCommand as _;
 use crate::command::{SetProperty, SpawnEntities, UndoStack};
+use crate::dnd::{ContentDrag, DropAction, DropPayload, DropTarget, EntityDrag, drop_verdict};
 use crate::hierarchy_ops::{
     self, CommandBatch, EntityKey, HierarchyError, ReparentEntities, ReparentMove, SelectScope,
 };
@@ -498,6 +502,8 @@ enum OutlinerAction {
         /// The new parent.
         entity: Entity,
     },
+    /// A Content Browser asset applied to a row.
+    DropAsset(asset_drop::Request),
     /// A row click.
     Click {
         /// The clicked entity.
@@ -515,6 +521,24 @@ enum OutlinerAction {
         /// Keep the world pose (false while Alt is held).
         keep_world: bool,
     },
+    /// A drop between rows: put `entities` at `index` among `parent`'s children (ADR-13586).
+    Reorder {
+        /// The moved entities (the drag set).
+        entities: Vec<Entity>,
+        /// The parent whose children are reordered.
+        parent: Entity,
+        /// The place among the parent's current children.
+        index: usize,
+        /// Keep the world pose of entities from another parent (false while Alt is held).
+        keep_world: bool,
+    },
+    /// Alt+Up / Alt+Down: shift entities one place among their siblings.
+    MoveSiblings {
+        /// The entities.
+        entities: Vec<Entity>,
+        /// Up (true) or down.
+        up: bool,
+    },
     /// Rename an entity.
     Rename {
         /// The entity.
@@ -525,6 +549,11 @@ enum OutlinerAction {
     /// Delete entities (and their subtrees).
     Delete {
         /// The entities.
+        entities: Vec<Entity>,
+    },
+    /// Open the Rename selected… dialog on these entities (ADR-13300).
+    RenameMany {
+        /// The entities, in counter order.
         entities: Vec<Entity>,
     },
     /// Ctrl+D style duplicate.
@@ -621,12 +650,14 @@ fn report(result: Result<(), HierarchyError>) {
 /// Folder). `order` is the listed rows; `matched` the rows the search matches (`None` while not
 /// searching): Shift ranges then select only matching rows.
 fn perform(
+    ui: &egui::Ui,
     action: OutlinerAction,
     world: &mut World,
     order: &[Entity],
     matched: Option<&HashSet<Entity>>,
 ) -> Option<RenameTarget> {
     match action {
+        OutlinerAction::DropAsset(request) => asset_drop::begin(ui, world, request),
         OutlinerAction::SelectAll { only } => {
             let mut selection = selection_of(world);
             match only {
@@ -700,6 +731,23 @@ fn perform(
         } => {
             report(hierarchy_ops::reparent_entities(world, &entities, parent, keep_world).map(drop));
         }
+        OutlinerAction::Reorder {
+            entities,
+            parent,
+            index,
+            keep_world,
+        } => {
+            if let Err(err) =
+                crate::outliner_reorder::insert_entities(world, &entities, parent, index, keep_world)
+            {
+                tracing::warn!(target: "regia_editor", "reorder: {err} ({})", err.code());
+            }
+        }
+        OutlinerAction::MoveSiblings { entities, up } => {
+            if let Err(err) = crate::outliner_reorder::move_siblings(world, &entities, up) {
+                tracing::warn!(target: "regia_editor", "move siblings: {err} ({})", err.code());
+            }
+        }
         OutlinerAction::Rename { entity, name } => {
             // A marked entity's name stays unique (ADR-7772).
             if let Some(code) = crate::outliner_columns::rename_refusal(world, entity, &name) {
@@ -709,8 +757,9 @@ fn perform(
             }
         }
         OutlinerAction::Delete { entities } => {
-            report(hierarchy_ops::delete_entities(world, &entities).map(drop));
+            report(crate::delete_refs::request_delete(world, &entities).map(drop));
         }
+        OutlinerAction::RenameMany { entities } => crate::rename_many::open(world, entities),
         OutlinerAction::Extension { id, entities } => {
             let selection = crate::extension::actions::MenuSelection {
                 entities,
@@ -854,10 +903,17 @@ struct DrawState {
     selection: Selection,
     /// The entities the current drag carries (empty when nothing is dragged).
     dragged: Vec<Entity>,
+    /// The source row of an entity drag.
+    entity_drag: Option<Entity>,
+    /// The Content Browser asset in flight.
+    asset_drag: Option<Arc<ContentDrag>>,
     /// A search filter is active: every kept row is drawn open.
     filtering: bool,
     /// The selected entities without a parent (what a folder can hold).
     top_level: HashSet<Entity>,
+    /// Rows list children in sibling order and no search hides rows: drops between rows and the
+    /// move keys reorder siblings (ADR-13586).
+    reorder: bool,
 }
 
 /// One row of the flattened Outliner (ADR-7306): the tree after the search, the grouping and the
@@ -1165,6 +1221,7 @@ struct RowValueQueries {
     names: Option<QueryState<Ref<'static, Name>>>,
     ecs_names: Option<QueryState<Ref<'static, regia_ecs::ecs::name::Name>>>,
     parents: Option<QueryState<Ref<'static, ChildOf>>>,
+    children: Option<QueryState<Ref<'static, Children>>>,
     kinds: Option<QueryState<Ref<'static, regia_scene::kind::KindTag>>>,
     tags: Option<QueryState<Ref<'static, regia_scene::components::Tags>>>,
     folders: Option<QueryState<Ref<'static, regia_scene::components::EditorFolder>>>,
@@ -1212,6 +1269,8 @@ fn row_values_changed(
     any_changed(&mut queries.names, world, since)
         || any_changed(&mut queries.ecs_names, world, since)
         || any_changed(&mut queries.parents, world, since)
+        // A sibling reorder edits `Children` in place (the hierarchy order lists it).
+        || any_changed(&mut queries.children, world, since)
         || any_changed(&mut queries.kinds, world, since)
         // The rows bake each entity's tags for `tag:` (an in-place edit keeps the archetype).
         || any_changed(&mut queries.tags, world, since)
@@ -1361,14 +1420,16 @@ pub struct OutlinerView {
     scroll_to: Option<(usize, bool)>,
     /// The scroll offset and the visible height of the rows at the last draw.
     viewport: (f32, f32),
-    /// The tree was sorted by creation order (ADR-7772).
-    creation_order: bool,
+    /// The row order the tree was sorted in (ADR-7772).
+    row_sort: crate::outliner_columns::RowSort,
     /// The per-level grouping while several documents are open (P-097; `None` with one).
     levels: Option<crate::layers_panel::LevelGrouping>,
     /// Level groups shown closed, by document id.
     collapsed_levels: HashSet<u128>,
     /// The staleness check's kept queries (ADR-10809).
     row_queries: RowValueQueries,
+    /// Rows a live drag opened by resting on them (ADR-13586).
+    hover_open: crate::outliner_reorder::HoverOpen,
 }
 
 impl OutlinerView {
@@ -1578,7 +1639,7 @@ impl OutlinerView {
     /// Brings the tree and the rows up to date with `world`, the search and the grouping.
     fn update(&mut self, world: &mut World, filter: &str, grouped: bool) {
         let signature = structure_signature(world);
-        let creation_order = crate::outliner_columns::sort_by_creation(world);
+        let row_sort = crate::outliner_columns::row_sort(world);
         // A direct write to a component the property search reads (not through the undo stack).
         if let Some(since) = self.since {
             let components = crate::outliner_query::Query::parse(filter)
@@ -1589,7 +1650,7 @@ impl OutlinerView {
             }
         }
         let stale = self.signature != Some(signature)
-            || self.creation_order != creation_order
+            || self.row_sort != row_sort
             || self
                 .since
                 .is_none_or(|since| row_values_changed(&mut self.row_queries, world, since));
@@ -1600,10 +1661,16 @@ impl OutlinerView {
             // The search terms are computed on demand, once per tree generation (`flatten`).
             self.tree = build_tree(world, false);
             self.terms_filled = false;
-            if creation_order {
-                crate::outliner_columns::sort_tree_by_creation(&mut self.tree);
+            match row_sort {
+                crate::outliner_columns::RowSort::Name => {}
+                crate::outliner_columns::RowSort::Creation => {
+                    crate::outliner_columns::sort_tree_by_creation(world, &mut self.tree);
+                }
+                crate::outliner_columns::RowSort::Hierarchy => {
+                    crate::outliner_columns::sort_tree_by_hierarchy(world, &mut self.tree);
+                }
             }
-            self.creation_order = creation_order;
+            self.row_sort = row_sort;
             self.signature = Some(signature);
             self.tree_builds += 1;
             self.collapsed.retain(|entity| world.get_entity(*entity).is_ok());
@@ -1997,9 +2064,10 @@ pub fn outliner_panel(ui: &mut egui::Ui, world: &mut World) {
     let mut toggles: Vec<RowToggle> = Vec::new();
     let mut rows = OutlinerRows::default();
     let selection = selection_of(world);
-    let dragged = egui::DragAndDrop::payload::<crate::dnd::EntityDrag>(ui.ctx())
+    let entity_drag = egui::DragAndDrop::payload::<EntityDrag>(ui.ctx())
         .and_then(|payload| payload.entity())
-        .filter(|entity| world.get_entity(*entity).is_ok())
+        .filter(|entity| world.get_entity(*entity).is_ok());
+    let dragged = entity_drag
         .map(|entity| hierarchy_ops::drag_set(&selection, entity))
         .unwrap_or_default();
     // Each Outliner instance has its own search, grouping, search box and band (P-003): the ids
@@ -2018,15 +2086,21 @@ pub fn outliner_panel(ui: &mut egui::Ui, world: &mut World) {
         .copied()
         .filter(|e| world.get::<ChildOf>(*e).is_none())
         .collect();
+    let filtering = crate::outliner_query::Query::parse(&filter).is_ok_and(|q| !q.is_empty());
+    let group_id = crate::panel_instances::scoped_id(world, "outliner-group-by-category");
+    let mut grouped = ui.ctx().data(|d| d.get_temp::<bool>(group_id)).unwrap_or(false);
     let state = DrawState {
         selection,
         dragged,
-        filtering: crate::outliner_query::Query::parse(&filter).is_ok_and(|q| !q.is_empty()),
+        entity_drag,
+        asset_drag: egui::DragAndDrop::payload::<ContentDrag>(ui.ctx()),
+        filtering,
         top_level,
+        reorder: !filtering
+            && !grouped
+            && crate::outliner_columns::row_sort(world) == crate::outliner_columns::RowSort::Hierarchy,
     };
 
-    let group_id = crate::panel_instances::scoped_id(world, "outliner-group-by-category");
-    let mut grouped = ui.ctx().data(|d| d.get_temp::<bool>(group_id)).unwrap_or(false);
     let mut select_all = false;
     // Wraps at a large text scale instead of running past the panel (ADR-7838).
     ui.horizontal_wrapped(|ui| {
@@ -2130,6 +2204,7 @@ pub fn outliner_panel(ui: &mut egui::Ui, world: &mut World) {
     crate::vcs::outliner_level_row(ui, world);
     // The column header: the Columns menu and the shown columns' titles (ADR-7772).
     crate::outliner_columns::header(ui, world);
+    asset_drop::show_error(ui, world);
 
     let mut view = world.remove_resource::<OutlinerView>().unwrap_or_default();
     view.update(world, &filter, grouped);
@@ -2176,8 +2251,9 @@ pub fn outliner_panel(ui: &mut egui::Ui, world: &mut World) {
     let mut band: Option<egui::Response> = None;
     let output = area.show_rows(ui, row_height, listed, |ui, range| {
         // The rubber band's surface: under every row widget, so it only gets drags that start
-        // on empty space.
-        band = Some(ui.interact(ui.clip_rect(), band_id, egui::Sense::drag()));
+        // on empty space. It takes no keyboard focus: the band is a pointer gesture, and the
+        // keyboard selects through the rows.
+        band = Some(ui.interact(ui.clip_rect(), band_id, egui::Sense::DRAG));
         for row in &view.rows[range] {
             draw_row(
                 ui,
@@ -2192,6 +2268,15 @@ pub fn outliner_panel(ui: &mut egui::Ui, world: &mut World) {
         }
     });
     view.viewport = (output.state.offset.y, output.inner_rect.height());
+    hover_open_frame(
+        ui,
+        world,
+        &mut view,
+        &rows,
+        output.inner_rect,
+        &state,
+        &mut toggles,
+    );
     if let Some(band) = band {
         rubber_band(ui, &band, &rows, view.matched.as_ref(), &mut actions);
     }
@@ -2337,6 +2422,17 @@ pub fn outliner_panel(ui: &mut egui::Ui, world: &mut World) {
                 }
                 if input.consume_key(egui::Modifiers::SHIFT, egui::Key::F10) {
                     menu_key = true;
+                }
+            }
+            // Alt first: egui's NONE pattern also matches a held Alt.
+            if state.reorder && !selected.is_empty() {
+                for (key, up) in [(egui::Key::ArrowUp, true), (egui::Key::ArrowDown, false)] {
+                    if input.consume_key(egui::Modifiers::ALT, key) {
+                        actions.push(OutlinerAction::MoveSiblings {
+                            entities: selected.clone(),
+                            up,
+                        });
+                    }
                 }
             }
             for (key, nav) in [
@@ -2486,7 +2582,7 @@ pub fn outliner_panel(ui: &mut egui::Ui, world: &mut World) {
     let acted = !actions.is_empty();
     let mut rename_next: Option<RenameTarget> = None;
     for action in actions {
-        if let Some(target) = perform(action, world, &order, matched.as_ref()) {
+        if let Some(target) = perform(ui, action, world, &order, matched.as_ref()) {
             rename_next = Some(target);
         }
     }
@@ -2502,8 +2598,9 @@ pub fn outliner_panel(ui: &mut egui::Ui, world: &mut World) {
         }
     }
 
-    create_prefab_dialog(ui.ctx(), world);
+    asset_drop::show_fields(ui, world);
     crate::placed_break::outliner_frame(ui.ctx(), world);
+    crate::mesh_collision::outliner_frame(ui.ctx(), world);
     // Row menu actions, unique names and configuration warnings (on change only, ADR-7772).
     crate::outliner_columns::apply_row_menu_actions(ui.ctx(), world);
 }
@@ -2543,9 +2640,14 @@ fn create_prefab_from_dialog(world: &mut World, dialog: &CreatePrefabDialog) -> 
         .map_err(|err| format!("{err} ({})", err.code()))
 }
 
-/// Draws the Create prefab dialog while it is open.
-fn create_prefab_dialog(ctx: &egui::Context, world: &mut World) {
+/// Draws the Create prefab dialog while it is open (the shell's windows pass calls it every
+/// frame, so the dialog shows whether or not the Outliner is). A pending
+/// [`crate::prefab_menu::CreatePrefabRequest`] (Prefab ▸ Create prefab from selection…) opens it.
+pub(crate) fn create_prefab_dialog(ctx: &egui::Context, world: &mut World) {
     let id = egui::Id::new(CREATE_PREFAB_DIALOG);
+    if let Some(entities) = crate::prefab_menu::take_create_request(world) {
+        open_create_prefab_dialog(ctx, world, &entities);
+    }
     let Some(mut dialog) = ctx.data(|d| d.get_temp::<CreatePrefabDialog>(id)) else {
         return;
     };
@@ -2860,14 +2962,6 @@ fn slow_second_click(ui: &egui::Ui, state: &DrawState, entity: Entity, response:
         && last.is_none_or(|(e, at)| e != entity || now - at >= delay)
 }
 
-/// Whether dropping the drag set on `target` is allowed (no entity would land in its own subtree).
-fn drop_allowed(world: &World, dragged: &[Entity], target: Entity) -> bool {
-    !dragged.is_empty()
-        && dragged
-            .iter()
-            .all(|entity| !reparent_creates_cycle(world, *entity, target))
-}
-
 /// Draws one flat row in a rect of exactly `row_height` (the scroll area's row math relies on it).
 #[allow(clippy::too_many_arguments)] // the per-draw buffers of one panel, split for borrows
 fn draw_row(
@@ -2895,6 +2989,9 @@ fn draw_row(
             .layout(egui::Layout::left_to_right(egui::Align::Center)),
     );
     let ui = &mut ui;
+    if let Some(asset) = &state.asset_drag {
+        asset_drop::row_feedback(ui, world, row.entity(), rect, &state.selection, asset, actions);
+    }
     match row {
         FlatRow::Category { name, count, open } => {
             let heading = format!("{} {name} ({count})", if *open { "\u{25be}" } else { "\u{25b8}" });
@@ -2969,6 +3066,73 @@ fn draw_row(
             actions,
             toggles,
         ),
+    }
+}
+/// Hover-open during an entity or asset drag (ADR-13586): feeds the drag's place over the drawn
+/// rows to the view's [`crate::outliner_reorder::HoverOpen`] and queues the open-state changes it
+/// asks for. Bounded by the rows on screen. A search keeps every row open, so nothing happens
+/// while one is active.
+fn hover_open_frame(
+    ui: &egui::Ui,
+    world: &World,
+    view: &mut OutlinerView,
+    rows: &OutlinerRows,
+    area: egui::Rect,
+    state: &DrawState,
+    toggles: &mut Vec<RowToggle>,
+) {
+    use crate::outliner_reorder::{HOVER_OPEN_SECONDS, HoverRow, Over, row_within};
+    let dragging = state.entity_drag.is_some() || state.asset_drag.is_some();
+    if state.filtering || (!dragging && !view.hover_open.is_dragging()) {
+        return;
+    }
+    let pointer = ui.ctx().pointer_latest_pos().filter(|p| area.contains(*p));
+    let row_under = pointer.and_then(|p| {
+        rows.rows
+            .iter()
+            .find(|row| row.rect.y_range().contains(p.y))
+            .map(|row| HoverRow::Entity(row.entity))
+            .or_else(|| {
+                rows.folders
+                    .iter()
+                    .find(|(_, rect)| rect.y_range().contains(p.y))
+                    .map(|(path, _)| HoverRow::Folder(path.clone()))
+            })
+    });
+    let within = |row: &HoverRow, outer: &HoverRow| row_within(world, row, outer);
+    let released = ui.input(|i| i.pointer.any_released());
+    let changes = if !dragging || released {
+        // Released over a row: a drop there. The payload gone without a release: cancelled.
+        let dropped_on = if released { row_under.as_ref() } else { None };
+        view.hover_open.drag_end(dropped_on, within)
+    } else {
+        let over = match (pointer, row_under) {
+            (None, _) => Over::Outside,
+            (Some(_), None) => Over::Gap,
+            (Some(_), Some(row)) => {
+                let closed = match &row {
+                    HoverRow::Entity(entity) => {
+                        !view.is_open(*entity)
+                            && world.get::<Children>(*entity).is_some_and(|c| !c.is_empty())
+                    }
+                    HoverRow::Folder(path) => !view.is_folder_open(path),
+                };
+                Over::Row { row, closed }
+            }
+        };
+        let changes = view.hover_open.drag_frame(ui.input(|i| i.time), over, within);
+        if view.hover_open.resting_since().is_some() {
+            // The pointer may rest without moving: wake up to open the row on time.
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_secs_f64(HOVER_OPEN_SECONDS / 4.0));
+        }
+        changes
+    };
+    for change in changes {
+        toggles.push(match change.row {
+            HoverRow::Entity(entity) => RowToggle::Entity(entity, change.open),
+            HoverRow::Folder(path) => RowToggle::Folder(path, change.open),
+        });
     }
 }
 
@@ -3170,11 +3334,48 @@ fn draw_entity_row(
 
     // Drag to reparent: carry the row's entity; the drop resolves the drag set (the selection
     // when the row is selected).
-    response.dnd_set_drag_payload(crate::dnd::EntityDrag {
+    response.dnd_set_drag_payload(EntityDrag {
         entity: entity.to_bits(),
     });
-    if !state.dragged.is_empty() && response.contains_pointer() && !state.dragged.contains(&entity) {
-        let color = if drop_allowed(world, &state.dragged, entity) {
+    let target = DropTarget::OutlinerRow {
+        entity,
+        selection: &state.selection,
+    };
+    // In hierarchy order, the top and bottom quarters of a row insert before or after it among
+    // its siblings, drawn as a line; the middle drops onto the row (ADR-13586).
+    let insertion = state
+        .entity_drag
+        .filter(|_| state.reorder && !state.dragged.contains(&entity) && response.contains_pointer())
+        .and_then(|_| ui.ctx().pointer_latest_pos())
+        .filter(|pointer| response.rect.contains(*pointer))
+        .and_then(|pointer| {
+            let slot =
+                crate::outliner_reorder::drop_slot(response.rect.top(), response.rect.bottom(), pointer.y);
+            let point =
+                crate::outliner_reorder::insertion_point(world, entity, slot, row.open && row.has_children)?;
+            Some((slot, point))
+        });
+    if let Some((slot, (parent, index))) = insertion {
+        let allowed =
+            crate::outliner_reorder::plan_insert(world, &state.dragged, parent, index, true).is_ok();
+        let tokens = crate::theme::tokens(world);
+        let color = if allowed { tokens.signal } else { tokens.error };
+        let y = if slot == crate::outliner_reorder::DropSlot::Before {
+            response.rect.top()
+        } else {
+            response.rect.bottom()
+        };
+        let width = ui.visuals().selection.stroke.width.max(1.0) * 1.5;
+        ui.painter().hline(
+            response.rect.left()..=ui.max_rect().right(),
+            y,
+            egui::Stroke::new(width, color),
+        );
+    } else if let Some(dragged) = state.entity_drag
+        && response.contains_pointer()
+        && !state.dragged.contains(&entity)
+    {
+        let color = if drop_verdict(world, target, DropPayload::Entity(dragged)).is_ok() {
             ui.visuals().selection.stroke.color
         } else {
             ui.visuals().error_fg_color
@@ -3186,16 +3387,30 @@ fn draw_entity_row(
             egui::StrokeKind::Middle,
         );
     }
-    if let Some(payload) = response.dnd_release_payload::<crate::dnd::EntityDrag>()
+    if let Some((_, (parent, index))) = insertion
+        && let Some(payload) = response.dnd_release_payload::<EntityDrag>()
         && let Some(dragged) = payload.entity()
     {
-        let entities = hierarchy_ops::drag_set(&state.selection, dragged);
-        if !entities.contains(&entity) {
-            actions.push(OutlinerAction::Reparent {
+        actions.push(OutlinerAction::Reorder {
+            entities: hierarchy_ops::drag_set(&state.selection, dragged),
+            parent,
+            index,
+            keep_world: !ui.input(|i| i.modifiers.alt),
+        });
+    } else if let Some(payload) = response.dnd_release_payload::<EntityDrag>()
+        && let Some(dragged) = payload.entity()
+        && !state.dragged.contains(&entity)
+    {
+        match drop_verdict(world, target, DropPayload::Entity(dragged)) {
+            Ok(DropAction::Reparent(entities)) => actions.push(OutlinerAction::Reparent {
                 entities,
                 parent: Some(entity),
                 keep_world: !ui.input(|i| i.modifiers.alt),
-            });
+            }),
+            Err(error) => {
+                tracing::warn!(target: "regia_editor", "outliner: {} ({})", error.message, error.code)
+            }
+            _ => {}
         }
     }
 
@@ -3248,6 +3463,32 @@ fn draw_entity_row(
             actions.push(OutlinerAction::PasteAsChild { entity });
             ui.close();
         }
+        if let Some(path) = asset_drop::selected_asset(world)
+            && crate::agent_parity::action_menu_item(ui, &crate::agent_parity::OUTLINER_USE_SELECTED_ASSET)
+                .clicked()
+        {
+            actions.push(OutlinerAction::DropAsset(asset_drop::Request {
+                entity,
+                path: path.to_owned(),
+                anchor: response.rect,
+            }));
+            ui.close();
+        }
+        // Shift the targets among their siblings (Alt+Up / Alt+Down; hierarchy order only).
+        if state.reorder && world.get::<ChildOf>(entity).is_some() {
+            for (action, up) in [
+                (&crate::agent_parity::OUTLINER_MOVE_UP, true),
+                (&crate::agent_parity::OUTLINER_MOVE_DOWN, false),
+            ] {
+                if crate::agent_parity::action_menu_item(ui, action).clicked() {
+                    actions.push(OutlinerAction::MoveSiblings {
+                        entities: targets.clone(),
+                        up,
+                    });
+                    ui.close();
+                }
+            }
+        }
         if !many
             && ui
                 .button(tr!("ed-outliner-create-empty-child", "Create empty child"))
@@ -3299,6 +3540,8 @@ fn draw_entity_row(
             });
             ui.close();
         }
+        // Collision from mesh… (ADR-13310): fit, preview and apply colliders on the targets.
+        crate::mesh_collision::outliner_row_menu(ui, &targets);
         // Edit / Break placed level, Create variant… (spec 37 § 6.5, spec 83 § 2.4, ADR-7614).
         if !many {
             crate::placed_break::outliner_row_menu(ui, world, entity);
@@ -3387,6 +3630,12 @@ fn draw_entity_row(
         ui.separator();
         crate::outliner_columns::row_menu(ui, world, entity, &targets);
         ui.separator();
+        if crate::agent_parity::action_menu_item(ui, &crate::agent_parity::OUTLINER_RENAME_MANY).clicked() {
+            actions.push(OutlinerAction::RenameMany {
+                entities: targets.clone(),
+            });
+            ui.close();
+        }
         if ui
             .button(tr!("ed-outliner-delete", "Delete{ $suffix }", suffix = suffix))
             .clicked()
@@ -3560,7 +3809,10 @@ pub fn query_error_json(error: &crate::outliner_query::QueryError) -> serde_json
 }
 
 /// An entity parameter that must be present.
-fn entity_param(params: &serde_json::Value, name: &str) -> Result<Entity, regia_agent::protocol::RpcError> {
+pub(crate) fn entity_param(
+    params: &serde_json::Value,
+    name: &str,
+) -> Result<Entity, regia_agent::protocol::RpcError> {
     params
         .get(name)
         .and_then(serde_json::Value::as_u64)
@@ -3569,7 +3821,7 @@ fn entity_param(params: &serde_json::Value, name: &str) -> Result<Entity, regia_
 }
 
 /// An optional boolean parameter.
-fn bool_param(
+pub(crate) fn bool_param(
     params: &serde_json::Value,
     name: &str,
     default: bool,
@@ -3583,7 +3835,7 @@ fn bool_param(
 }
 
 /// An `F0002`/`F0003` error with a lowercase code in `data.outliner_error`.
-fn outliner_error(found: bool, code: &str, message: String) -> regia_agent::protocol::RpcError {
+pub(crate) fn outliner_error(found: bool, code: &str, message: String) -> regia_agent::protocol::RpcError {
     use regia_agent::protocol::{INVALID_PARAMS, NOT_FOUND, RpcError};
     let mut error = if found {
         RpcError::new(INVALID_PARAMS, "F0002", message, "see book/agents/outliner.md")
@@ -3763,6 +4015,7 @@ fn paste_method(
 pub fn methods() -> Vec<(regia_agent::schema::MethodSchema, crate::viewport_agent::Handler)> {
     use regia_agent::schema::{MethodSchema, ParamSchema, Permission};
     let mut methods = crate::outliner_folders::methods();
+    methods.extend(crate::outliner_reorder::methods());
     methods.extend(vec![
         (
             MethodSchema {
@@ -3925,6 +4178,7 @@ pub fn methods() -> Vec<(regia_agent::schema::MethodSchema, crate::viewport_agen
         },
         outliner_rows_method as crate::viewport_agent::Handler,
     ));
+    methods.push(asset_drop::method());
     methods
 }
 

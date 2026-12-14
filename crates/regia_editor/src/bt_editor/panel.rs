@@ -4,6 +4,8 @@
 //! for the selected node (name, parameters, reorder, connect, remove) with the validation issues.
 //! Edits are collected while drawing and applied through [`super::edit`] afterwards.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use regia_ai::bt_edit::{BtIssue, BtOp, BtSeverity, is_childless, is_decorator};
 use regia_ai::{
     AbortMode, BehaviorTreeDef, BtCompareOp, BtLiteral, BtStatus, BtValueKind, DefKind, ParallelPolicy,
@@ -11,6 +13,8 @@ use regia_ai::{
 use regia_ecs::prelude::*;
 
 use super::{BtEditor, diagnose, edit, palette_tasks, resolve_path};
+use crate::graph_kit::{clipboard as clip, tabs};
+use clip::Editor as _;
 
 /// Every node kind, in palette order.
 pub const KINDS: [DefKind; 12] = [
@@ -31,12 +35,17 @@ pub const KINDS: [DefKind; 12] = [
 /// The panel's own state (not part of the document; not undone).
 #[derive(Default)]
 pub struct PanelState {
+    pub(super) clipboard_selection: BTreeSet<usize>,
+    pub(super) clipboard_layout: BTreeMap<usize, clip::Point>,
+    pub(super) clipboard_at: clip::Point,
     /// Open / save-as path field.
     path_field: String,
     /// The revision at which New or Open warned about unsaved work.
     discard_armed: Option<u64>,
     /// Text buffer of the selected node's name: (node, revision loaded at, text).
     name_text: Option<(usize, u64, String)>,
+    /// Scroll the outline to the selected node on the next draw (a Find usages hit).
+    pub(crate) reveal: bool,
 }
 
 /// What the panel asks for after drawing.
@@ -53,6 +62,9 @@ enum Action {
         select_created: bool,
     },
     Select(Option<usize>),
+    SelectNodes(BTreeSet<usize>),
+    ToggleNode(usize),
+    Clipboard(clip::Action),
     Watch(u64),
 }
 
@@ -71,10 +83,12 @@ fn status_text(status: BtStatus) -> &'static str {
 }
 
 /// Draws the panel.
+#[tracing::instrument(target = "regia_editor", skip_all, name = "bt_editor_panel")]
 pub fn bt_editor_panel(ui: &mut egui::Ui, world: &mut World) {
     if !world.contains_resource::<BtEditor>() {
         world.init_resource::<BtEditor>();
     }
+    let tab_action = tabs::toolbar::<BtEditor>(ui, world);
     let (undo, redo) = world
         .get_resource::<crate::command::UndoStack>()
         .map(|s| (s.next_undo(), s.next_redo()))
@@ -86,8 +100,25 @@ pub fn bt_editor_panel(ui: &mut egui::Ui, world: &mut World) {
         draw(ui, &mut editor, &issues, &tasks, (undo, redo), &mut actions);
     });
     for action in actions {
-        perform(world, action);
+        if let Action::Clipboard(action) = action {
+            if let Err(err) = clip::perform::<BtEditor>(ui.ctx(), world, action) {
+                world.resource_mut::<BtEditor>().toast = err;
+            }
+        } else {
+            perform(world, action);
+        }
     }
+    if let Some(action) = tab_action
+        && let Err(err) = tabs::run::<BtEditor>(world, action)
+    {
+        world.resource_mut::<BtEditor>().toast = err;
+    }
+    ui.separator();
+    egui::CollapsingHeader::new(tr!("ed-bt-editor-find-usages", "Find usages"))
+        .id_salt("bt-find-usages")
+        .show(ui, |ui| {
+            crate::graph_usages::find_bar(ui, world, crate::graph_usages::GraphKind::BehaviorTree);
+        });
 }
 
 fn may_replace_document(editor: &mut BtEditor) -> bool {
@@ -150,9 +181,23 @@ fn perform(world: &mut World, action: Action) {
             Err(e) => Err(e.error.to_string()),
         },
         Action::Select(node) => {
-            world.resource_mut::<BtEditor>().selected = node;
+            world
+                .resource_mut::<BtEditor>()
+                .select(node.into_iter().collect());
             Ok(())
         }
+        Action::SelectNodes(nodes) => {
+            world.resource_mut::<BtEditor>().select(nodes);
+            Ok(())
+        }
+        Action::ToggleNode(node) => {
+            let mut editor = world.resource_mut::<BtEditor>();
+            let mut picked = editor.selected();
+            clip::toggle(&mut picked, node);
+            editor.select(picked);
+            Ok(())
+        }
+        Action::Clipboard(_) => Ok(()),
         Action::Watch(entity) => {
             world.resource_mut::<BtEditor>().watch = Some(entity);
             Ok(())
@@ -236,9 +281,6 @@ fn draw(
                 ),
             );
         }
-        if !editor.toast.is_empty() {
-            ui.weak(&editor.toast);
-        }
     });
     ui.separator();
     if !editor.is_open() {
@@ -251,7 +293,20 @@ fn draw(
     palette_ui(ui, editor, tasks, actions);
     ui.separator();
     live_header(ui, editor, actions);
-    outline_ui(ui, editor, issues, actions);
+    if let Some(action) = clip::toolbar(ui, editor.selected.is_some(), true, editor.ui.clipboard_at) {
+        actions.push(Action::Clipboard(action));
+    }
+    egui::CollapsingHeader::new(tr!("ed-bt-editor-clipboard-node-view", "Node view"))
+        .default_open(true)
+        .show(ui, |ui| {
+            egui::ScrollArea::both()
+                .id_salt(("behavior-tree-canvas", editor.session))
+                .max_height(ui.spacing().interact_size.y * 10.0)
+                .show(ui, |ui| node_view(ui, editor, actions));
+        });
+    let mut reveal = editor.ui.reveal;
+    outline_ui(ui, editor, &mut reveal, issues, actions);
+    editor.ui.reveal = reveal;
     ui.separator();
     inspector_ui(ui, editor, tasks, actions);
     ui.separator();
@@ -410,13 +465,127 @@ fn outline_rows(def: &BehaviorTreeDef) -> (Vec<(usize, usize)>, Vec<usize>) {
     (rows, orphans)
 }
 
-fn outline_ui(ui: &mut egui::Ui, editor: &BtEditor, issues: &[BtIssue], actions: &mut Vec<Action>) {
+pub(super) fn node_positions(editor: &BtEditor) -> BTreeMap<usize, clip::Point> {
+    let (rows, orphans) = outline_rows(&editor.doc);
+    rows.into_iter()
+        .chain(orphans.into_iter().map(|id| (id, 0)))
+        .enumerate()
+        .map(|(row, (id, depth))| {
+            (
+                id,
+                editor
+                    .ui
+                    .clipboard_layout
+                    .get(&id)
+                    .copied()
+                    .unwrap_or_else(|| clip::tree_position(row, depth)),
+            )
+        })
+        .collect()
+}
+
+fn node_view(ui: &mut egui::Ui, editor: &mut BtEditor, actions: &mut Vec<Action>) {
+    let positions = node_positions(editor);
+    let node_size = egui::vec2(ui.spacing().interact_size.x * 3.0, ui.spacing().interact_size.y);
+    let (response, painter, rects, transform) = clip::tree_canvas(ui, &positions, node_size);
+    let tokens = crate::theme::ui_tokens(ui.ctx());
+    let widgets = &ui.visuals().widgets;
+    let line = egui::Stroke::new(widgets.noninteractive.bg_stroke.width, tokens.line);
+    let picked = editor.selected();
+    for (&id, from) in &rects {
+        let node = &editor.doc.nodes[*id];
+        for to in node.children.iter().filter_map(|child| rects.get(child)) {
+            let a = from.right_center();
+            let b = to.left_center();
+            let bend = egui::pos2((a.x + b.x) * 0.5, a.y);
+            let points = [a, bend, egui::pos2(bend.x, b.y), b];
+            if ui.is_rect_visible(egui::Rect::from_two_pos(a, b)) {
+                painter.add(egui::Shape::line(points.to_vec(), line));
+            }
+        }
+    }
+    for (&id, rect) in &rects {
+        if !ui.is_rect_visible(*rect) {
+            continue;
+        }
+        let node = &editor.doc.nodes[*id];
+        let label = if node.name.is_empty() {
+            kind_name(node.kind)
+        } else {
+            node.name.clone()
+        };
+        let selected = picked.contains(id);
+        let response = ui.interact(
+            *rect,
+            ui.id().with(("behavior-tree-node", id)),
+            egui::Sense::click(),
+        );
+        let response = crate::a11y_audit::name(response, egui::WidgetType::Button, &label);
+        let stroke = if selected {
+            ui.visuals().selection.stroke
+        } else {
+            widgets.inactive.bg_stroke
+        };
+        painter.rect_filled(*rect, widgets.inactive.corner_radius, tokens.ground);
+        painter.rect_stroke(
+            *rect,
+            widgets.inactive.corner_radius,
+            stroke,
+            egui::StrokeKind::Inside,
+        );
+        painter.with_clip_rect(*rect).text(
+            rect.left_center() + egui::vec2(ui.spacing().button_padding.x, 0.0),
+            egui::Align2::LEFT_CENTER,
+            label,
+            egui::TextStyle::Body.resolve(ui.style()),
+            tokens.text,
+        );
+        if response.clicked() {
+            actions.push(if ui.input(|input| input.modifiers.shift) {
+                Action::ToggleNode(*id)
+            } else {
+                Action::Select(Some(*id))
+            });
+        }
+        if response.has_focus() {
+            crate::canvas_keys::focus_ring(&painter, *rect);
+        }
+    }
+    if let Some(nodes) = clip::marquee(ui, &response, &painter, &rects) {
+        actions.push(Action::SelectNodes(nodes));
+    }
+    if let Some(at) = clip::cursor(&response, transform) {
+        editor.ui.clipboard_at = at;
+    }
+    if let Some(action) = clip::shortcut(&response, editor.ui.clipboard_at) {
+        actions.push(Action::Clipboard(action));
+    }
+    let name = tr!(
+        "ed-bt-editor-clipboard-behavior-tree-canvas",
+        "Behavior tree canvas, { $count } nodes",
+        count = editor.doc.nodes.len()
+    );
+    crate::canvas_keys::name_canvas(ui.ctx(), response.id, &name);
+}
+
+fn outline_ui(
+    ui: &mut egui::Ui,
+    editor: &BtEditor,
+    reveal: &mut bool,
+    issues: &[BtIssue],
+    actions: &mut Vec<Action>,
+) {
     let accents = crate::theme::ui_tokens(ui.ctx()).accents;
     let (rows, orphans) = outline_rows(&editor.doc);
+    let mut marks = BTreeMap::new();
+    for index in issues.iter().filter_map(|issue| issue.node) {
+        *marks.entry(index).or_insert(0usize) += 1;
+    }
     let live = editor.live.as_ref().filter(|l| l.matches_document);
+    let picked = editor.selected();
     let mut row_ui = |ui: &mut egui::Ui, index: usize, depth: usize| {
         let node = &editor.doc.nodes[index];
-        let marks = issues.iter().filter(|i| i.node == Some(index)).count();
+        let marks = marks.get(&index).copied().unwrap_or_default();
         let mut text = format!(
             "{}{} {}{}",
             "    ".repeat(depth),
@@ -440,35 +609,50 @@ fn outline_ui(ui: &mut egui::Ui, editor: &BtEditor, issues: &[BtIssue], actions:
             };
             label = label.color(color);
         }
-        let response = ui.selectable_label(editor.selected == Some(index), label);
+        let response = ui.selectable_label(picked.contains(&index), label);
+        if *reveal && editor.selected == Some(index) {
+            response.scroll_to_me(Some(egui::Align::Center));
+            *reveal = false;
+        }
         if response.clicked() {
-            actions.push(Action::Select(Some(index)));
+            actions.push(if ui.input(|input| input.modifiers.shift) {
+                Action::ToggleNode(index)
+            } else {
+                Action::Select(Some(index))
+            });
         }
         if let Some(status) = live.and_then(|l| l.node_status.get(index)) {
             response.on_hover_text(status_text(*status));
         }
     };
+    if editor.doc.nodes.is_empty() {
+        ui.weak(tr!(
+            "ed-bt-editor-the-tree-is-empty-add",
+            "The tree is empty: add a node to make the root."
+        ));
+        return;
+    }
+    let orphan_label = usize::from(!orphans.is_empty());
+    let row_height = ui.spacing().interact_size.y;
     egui::ScrollArea::vertical()
         .id_salt("bt-outline")
-        .max_height(240.0)
-        .show(ui, |ui| {
-            if editor.doc.nodes.is_empty() {
-                ui.weak(tr!(
-                    "ed-bt-editor-the-tree-is-empty-add",
-                    "The tree is empty: add a node to make the root."
-                ));
-            }
-            for (index, depth) in rows {
-                row_ui(ui, index, depth);
-            }
-            if !orphans.is_empty() {
-                ui.separator();
-                ui.weak(tr!("ed-bt-editor-unconnected-nodes", "Unconnected nodes"));
-                for index in orphans {
-                    row_ui(ui, index, 0);
+        .max_height(row_height * 12.0)
+        .show_rows(
+            ui,
+            row_height,
+            rows.len() + orphan_label + orphans.len(),
+            |ui, range| {
+                for row in range {
+                    if let Some(&(index, depth)) = rows.get(row) {
+                        row_ui(ui, index, depth);
+                    } else if row == rows.len() {
+                        ui.weak(tr!("ed-bt-editor-unconnected-nodes", "Unconnected nodes"));
+                    } else if let Some(&index) = orphans.get(row - rows.len() - orphan_label) {
+                        row_ui(ui, index, 0);
+                    }
                 }
-            }
-        });
+            },
+        );
 }
 
 /// The fields of a `set_node` op a panel edit changes; the rest stay.

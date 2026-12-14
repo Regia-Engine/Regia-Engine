@@ -356,7 +356,7 @@ beyond the path as ADR-10914 reads it (below); the other eleven do not gate yet.
 
 | Bar | Pass when | Profiles | Owner (spec 120 § 17) |
 |---|---|---|---|
-| `missed_input` | the run's missed input ticks are at most 0.5 % (clean, good-wifi), 2 % (bad-wifi, mobile-4g) or 3 % (asym-bufferbloat) | those | N111 net-input-feedback |
+| `missed_input` | the run's missed input ticks (`input_ticks_missed`, including ticks whose own input missed and was absorbed by the late-input merge; also reported in `input_ticks_late_merged`, ADR-12191) are at most 0.5 % (clean, good-wifi), 2 % (bad-wifi, mobile-4g) or 3 % (asym-bufferbloat) | those | N111 net-input-feedback |
 | `corrections` | corrections are at most 1 % of compared predictions on good-wifi, 3 % on bad-wifi | those | N207 net-clock-filters |
 | `staleness_p99` | the p99 of the settled link-up samples (5 s or more after their connect), each at its true age, beyond the way's physical floor is at most 4 ticks; 8 for congested clients; the joins' world blob p99 is reported beside it ([below](#staleness-the-path-and-what-is-added); ADR-10948, ADR-10914) | every run | N202 net-v2-rate-controller |
 | `rate_vs_bottleneck` | from 5 s after each connect, every whole second's offered wire rate (payload plus 28 bytes per datagram) at each finite bottleneck is at most its rate | congested, bufferbloat, listen-uplink | N202 |
@@ -455,9 +455,62 @@ Pass when all of these hold:
 - the host prints an `upload` line (`payload_bytes`, `datagrams`, `wire_bytes`, `elapsed_ms`, `wire_bps`, `desyncs`).
 
 `verdict FAIL`, a non-zero seat exit, or a missing upload line is a failure. The process still exits 0 when the
-match finishes with `verdict FAIL`: the verdict line is the pass signal, and exit 2 is only the 90 s deadline.
+match finishes with `verdict FAIL`: the verdict line is the pass signal. Exit 2 means the process passed its deadline
+(counted in ticks: the tick count, 3,600 ticks to join and the drain), or, for a seat, that its connection ended
+before the match end.
 A short proof is 4 seats and a few hundred ticks. The 40-seat, 600 s virtual run stays in
 `lockstep_mix_40_seats_desync_zero_10_min` (`cargo test -p regia_net_soak --test lockstep lockstep_mix_40_seats_desync_zero_10_min -- --ignored --exact`).
+
+### Pair soak (ADR-11221)
+
+The release proof of plan § 2.4 is the same match on three OS pairs: Linux-Linux, Linux-Windows and Linux-macOS.
+The host runs on the first OS and the seats on the second. Each pair runs a fixed tick count, and the judge
+counts crashes and divergences. A pair passes when both counters are 0.
+
+How a match ends:
+
+- When the next frame to build is `ticks - 1`, the host calls `end_match`. Every seat steps that last frame, sends
+  its last votes, says goodbye, prints `seat <json>` and exits 0.
+- The host resends unacknowledged frames once per host tick until every seat has left, or for at most
+  `--drain-ticks` (default 300). Then it prints `soak <json>` after `done` and closes.
+- No step waits on a sleep. The processes' tick clocks decide.
+
+The judge counts these:
+
+- **crashes:** the host exited non-zero, printed no soak line, or hit its deadline. A seat counts once if any of
+  these holds: it exited non-zero or was killed, it printed no seat line, it stepped fewer frames than the tick
+  count, or the host saw it leave before the end, never join, or stay connected past the drain.
+- **divergences:** the host's desync verdicts.
+
+The pair also fails if the host built a different number of frames than the tick count, or if fewer checkpoints
+agreed than every checkpoint but the last two. That last bar means a 0 divergence count proves the hashes were
+compared; it cannot pass because no vote arrived.
+
+On one machine:
+
+```text
+net_pair_soak local --pair linux-linux --seats 8 --ticks 36000 --out target/net-pair-soak/linux-linux
+```
+
+Across two machines, start the processes yourself. Append each process's exit code to its log as a last line
+`exit <code>`. Then judge the logs:
+
+```text
+# machine A (host), port 7788 open for UDP:
+lockstep_bot host --bind 0.0.0.0 --port 7788 --seats 8 --ticks 36000 > host.log; echo "exit $?" >> host.log
+# machine B, one process per seat i = 0..7:
+lockstep_bot seat --bind 0.0.0.0 --server A:7788 --seat $i --ticks 36000 --mix bots > seat$i.log; echo "exit $?" >> seat$i.log
+# anywhere, after copying the logs:
+net_pair_soak judge --pair linux-windows --seats 8 --ticks 36000 --out out/linux-windows \
+  --host-log host.log --seat-log 0:windows:seat0.log ... --seat-log 7:windows:seat7.log
+```
+
+Both subcommands write `result.json` (format `regia-net-pair-soak` v1) and `summary.md`. They exit 0 for a pass,
+1 for a failed bar and 2 for a harness error.
+
+A seat's `--crash-at <tick>` makes it exit 101 right after that tick with no goodbye. It proves that the crash
+counter counts (`a_seat_process_that_dies_mid_match_is_one_crash_and_the_match_still_ends`). The recorded runs per
+pair are in `docs/perf/net-pair-soak.md`.
 
 ## Reproducing a failure
 

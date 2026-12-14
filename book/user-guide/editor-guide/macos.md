@@ -22,7 +22,7 @@ every OS (they keep the `Ctrl+…` spelling), so a keymap made on Linux works on
 | Compile game code | Ctrl+Alt+F11 | ⌥⌘F11 |
 | Preferences | Edit ▸ Preferences… | ⌘, |
 | Quit (asks about unsaved changes) | File ▸ Exit | ⌘Q |
-| Close the window (asks about unsaved changes) | the window's close button | ⌘W |
+| Close the window (floated window first, else asks about unsaved changes) | the window's close button | ⌘W |
 | Hide the editor / hide other apps | | ⌘H / ⌥⌘H |
 | Minimize | | ⌘M |
 
@@ -31,9 +31,10 @@ The modifier symbols are ⌘ Command, ⌥ Option, ⇧ Shift and ⌃ Control; ↩
 ## Menu bar
 
 The editor's menus are in the Mac menu bar at the top of the screen: the **Regia Engine** menu (About, Settings…,
-Hide, Hide Others, Show All, Quit), then File, Create, Edit, View, Tools, Sequence, Play, Help and Window. The same
-menus are still in the editor window. Items that need a file name or a confirmation (Open level…, Clear caches…) open
-from the window's menus.
+Hide, Hide Others, Show All, Quit), then File, Create, Edit, View, Tools, Sequence, Play, Help and Window. Disabled
+items are grayed out to match the editor's current state, and Dock Quit / logout route through the unsaved-changes
+prompt. The same menus are still in the editor window. Items that need a file name or a confirmation (Open level…,
+Clear caches…) open from the window's menus.
 
 ## Trackpad
 
@@ -44,9 +45,10 @@ from the window's menus.
 | Two-finger twist | turns the perspective view about its target |
 | ⌘ + two-finger scroll, or a mouse wheel | zooms |
 
-The view stops as soon as the scroll's momentum ends. **Preferences ▸ Camera ▸ Trackpad scroll** changes what
-two-finger scrolling does: `auto` (pan on macOS), `pan`, or `zoom` (as on Linux by default). Pinch and twist also work
-on Linux and Windows trackpads that send them.
+The view stops as soon as the scroll's momentum ends. Pinch zooms toward the pointer when **Zoom to cursor** is on,
+and two-finger pan and pinch also work in 2D curve, table, conversation, and timeline canvases. **Preferences ▸ Camera
+▸ Trackpad scroll** changes what two-finger scrolling does: `auto` (pan on macOS), `pan`, or `zoom` (as on Linux by
+default). Pinch and twist also work on Linux and Windows trackpads that send them.
 
 ## Retina and several displays
 

@@ -8,8 +8,9 @@
 //! `.regia/logic_breakpoints.ron` (keyed by the graph's project-relative path) and never touch the
 //! `.logic.ron`. The pump applies the enabled ones to every play-world graph that runs the open
 //! file through its `LogicGraphDebug` component, next to the entries the agent's `logic.debug` set
-//! (the editor removes only what it added). `LogicGraphDebug` exists in development builds only,
-//! so a shipping build lists and saves breakpoints but never applies them.
+//! (the editor removes only what it added). `LogicGraphDebug` is compiled into every build profile,
+//! so breakpoints pause release-built games too; a game the editor launched as its own process is
+//! reached through its agent server (`remote`).
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

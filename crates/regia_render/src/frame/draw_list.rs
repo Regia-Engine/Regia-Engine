@@ -71,9 +71,6 @@ pub(super) struct DrawList {
     pub(super) opaque_ix: Vec<usize>,
     /// Visible blended draws, sorted back to front.
     pub(super) blend_ix: Vec<usize>,
-    /// Visible sky-layer draws (`LabMaterial::sky_layer`, ADR-10908), in submission order: drawn
-    /// after the sky background, before every other blended draw, never in `blend_ix`.
-    pub(super) sky_ix: Vec<usize>,
     /// Shadow casters, culled ones included.
     pub(super) shadow_ix: Vec<usize>,
     /// The material texture table's group, when the table is in use.
@@ -315,7 +312,10 @@ impl FrameRenderer {
                 .get(&mesh.object_key)
                 .copied()
                 .unwrap_or_default();
-            let over = render_override.pack();
+            let mut over = render_override.pack();
+            if !self.unlit_fog.is_empty() && self.unlit_fog.contains(&mesh.object_key) {
+                over = crate::render_override::with_unlit_fog(over);
+            }
             let over_blend = over[1] & crate::render_override::OVERRIDE_BLEND != 0;
             let material_alpha_mode = crate::hair::effective_alpha_mode(mesh.material);
             let alpha_mode = if over_blend {
@@ -607,13 +607,26 @@ impl FrameRenderer {
             };
             let has_bounds = rest_bounds.is_some();
             let cull_off = material_ds;
+            // Foliage dynamics plant shadow/cull track (spec 141 § 8.1, § 8.2): fast-paths on a
+            // relaxed atomic load when the frame has no dynamics plants.
+            let foliage =
+                crate::foliage_dynamics::shadow_drift::lookup_foliage_shadow(mesh.joints, mesh.object_key);
             // The joint-palette sphere of a skinned draw (counted in `skin_bounds`); the GPU cull
             // tests the same sphere when the draw joins the instanced batches.
             let mut skin_sphere = None;
             // The palette's object-space box this frame: the colour cull's sphere and the
-            // shadow caches' caster bound (ADR-5418) both come from it.
+            // shadow caches' caster bound (ADR-5418) both come from it. For a dynamics plant, the
+            // rest box grown by the exact motion radius from `ClusterMotionTable` replaces the
+            // generic palette box (spec 141 § 8.1).
             let skin_object = if mesh.joints.is_empty() {
                 None
+            } else if let Some(ref track) = foliage {
+                let r = track.radius_m.max(0.0);
+                let (min, max) = track.rest_aabb_local;
+                Some(super::skin_bounds::Box3 {
+                    min: min.map(|x| x - r),
+                    max: max.map(|x| x + r),
+                })
             } else {
                 self.skinned_object_box(submitted.mesh_key, mesh, inflate)
             };
@@ -794,7 +807,8 @@ impl FrameRenderer {
                 .as_ref()
                 .filter(|_| draw_mesh == mesh.mesh_key)
                 .map(super::skin_bounds::object_sphere);
-            if skin_bound.is_some() && self.palette_changed(mesh.object_key, mesh.joints) {
+            if foliage.is_none() && skin_bound.is_some() && self.palette_changed(mesh.object_key, mesh.joints)
+            {
                 animated = true;
             }
             // A vertex-shader-skinned draw with a palette bound joins the GPU-driven batches
@@ -841,6 +855,9 @@ impl FrameRenderer {
                     alpha_mode
                 },
                 transmissive: mesh.material.transmission > 0.0,
+                sky_layer: mesh.material.sky_layer
+                    && alpha_mode >= ALPHA_BLEND
+                    && mesh.material.transmission <= 0.0,
                 // Own-canopy glass never refracts; damaged glass refracts at its cracks even
                 // as a thin wall.
                 refracts: mesh.material.transmission > 0.0
@@ -859,6 +876,7 @@ impl FrameRenderer {
                 rigid: mesh.joints.is_empty(),
                 skin_sphere,
                 skin_bound,
+                foliage,
                 receiver_layer: mesh.receiver_layer,
                 shadow: mesh.shadow,
                 indirect: None,
@@ -959,20 +977,19 @@ impl FrameRenderer {
         // Shadow passes draw every opaque mesh, culled ones included: an
         // off-screen mesh can still cast a visible shadow.
         let mut shadow_ix = self.scratch.shadow_ix.take();
-        // The sky layer (ADR-10908): an empty `Vec` until a material asks, so no frame allocates.
-        let mut sky_ix: Vec<usize> = Vec::new();
-        let mut sky_ignored = 0;
+        // The sky layer (ADR-10908): counted here, drawn by the forward pass from `Draw::sky_layer`.
+        let (mut sky_drawn, mut sky_ignored) = (0, 0);
         for (index, draw) in draws.iter().enumerate() {
-            let sky = scene
-                .meshes
-                .get(draw.src)
-                .is_some_and(|mesh| mesh.material.sky_layer);
-            if sky && draw.visible && (draw.alpha_mode < ALPHA_BLEND || draw.transmissive) {
-                sky_ignored += 1;
+            if draw.visible && !draw.sky_layer {
+                let sky = scene
+                    .meshes
+                    .get(draw.src)
+                    .is_some_and(|mesh| mesh.material.sky_layer);
+                sky_ignored += usize::from(sky);
             }
             if draw.visible {
-                if sky && draw.alpha_mode >= ALPHA_BLEND && !draw.transmissive {
-                    sky_ix.push(index);
+                if draw.sky_layer {
+                    sky_drawn += 1;
                 } else if draw.alpha_mode >= ALPHA_BLEND {
                     blend_ix.push(index);
                 } else if !draw.vis {
@@ -988,7 +1005,7 @@ impl FrameRenderer {
         self.last_shadow_casters = shadow_ix.len();
         if !view_pass {
             self.sky_layer_stats = crate::SkyLayerStats {
-                drawn: sky_ix.len(),
+                drawn: sky_drawn,
                 ignored: sky_ignored,
             };
         }
@@ -1022,7 +1039,6 @@ impl FrameRenderer {
             mask_unsupported,
             opaque_ix,
             blend_ix,
-            sky_ix,
             shadow_ix,
             texture_table_group,
         })

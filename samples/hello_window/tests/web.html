@@ -1,0 +1,8 @@
+<!doctype html><meta charset="utf-8"><title>Regia browser smoke</title>
+<canvas id="game" width="320" height="240"></canvas>
+<script type="module">
+import init, { run_web_smoke } from './hello_window.js';
+const p = new URLSearchParams(location.search);
+try { await init(); await run_web_smoke(document.getElementById('game'), p.get('backend'), p.get('expected'), p.get('fallback') === 'true'); }
+catch (e) { await fetch('/result', { method: 'POST', body: 'failed:' + String(e) }); }
+</script>

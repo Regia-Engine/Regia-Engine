@@ -25,6 +25,8 @@ pub enum PlayGateCommand {
     Check(CheckArgs),
     /// Install a package into a fresh home and drive its physical keys.
     Run(RunArgs),
+    /// Run a packaged executable with real OS keys/pointer on isolated headless sway.
+    Physical(PhysicalArgs),
 }
 
 /// `regia play-gate replay` arguments.
@@ -133,6 +135,7 @@ pub fn run(command: &PlayGateCommand) -> Result<()> {
         PlayGateCommand::Check(args) => check(args),
         PlayGateCommand::Replay(args) => replay(args),
         PlayGateCommand::Run(args) => run_install(args),
+        PlayGateCommand::Physical(args) => physical(args),
     }
 }
 
@@ -310,6 +313,132 @@ fn success_json(played: &Replay) -> Value {
         "matched": matched,
         "notes": notes,
     })
+}
+
+/// Headless OS-input backend; the packaged player does not need the agent feature.
+#[derive(Debug, Args)]
+pub struct PhysicalArgs {
+    /// Packaged player executable (assets resolve from its parent directory).
+    pub executable: PathBuf,
+    /// Existing v1 key track; duration fields are real milliseconds on this backend.
+    pub track: PathBuf,
+    /// New directory for the fresh home, logs, PNG screenshots and JSON report.
+    #[arg(long)]
+    pub out: PathBuf,
+    /// Literal argument passed to the player, repeatable. No shell is used.
+    #[arg(long)]
+    pub player_arg: Vec<String>,
+    /// After the track, hold --until-key until a fresh complete log line matches this regex.
+    #[arg(long)]
+    pub until: Option<String>,
+    /// Named physical key held for --until (default w).
+    #[arg(long, default_value = "w")]
+    pub until_key: String,
+    /// After the track/until, walk to world X Z using JSONL play_pose observations.
+    #[arg(long, num_args = 2, allow_hyphen_values = true)]
+    pub walkto: Vec<f64>,
+    /// Goal tolerance in meters.
+    #[arg(long, default_value_t = 1.0)]
+    pub tolerance_m: f64,
+    /// Signed yaw radians per relative pointer pixel; calibrate for the game.
+    #[arg(long, default_value_t = -0.002, allow_hyphen_values = true)]
+    pub radians_per_pixel: f64,
+    /// Feedback pulse duration, real milliseconds.
+    #[arg(long, default_value_t = 100)]
+    pub pulse_millis: u64,
+    /// Maximum feedback observations per until/walkto phase, at most 10000.
+    #[arg(long, default_value_t = 1000)]
+    pub feedback_steps: u32,
+    /// Total session deadline in milliseconds, at most one hour.
+    #[arg(long, default_value_t = 300_000)]
+    pub max_millis: u64,
+}
+
+fn physical(args: &PhysicalArgs) -> Result<()> {
+    use regia_cli::play_physical;
+    #[cfg(target_os = "linux")]
+    use regia_cli::play_physical::PhysicalHost;
+    let text = std::fs::read_to_string(&args.track)?;
+    let track = PreparedTrack::parse(&text).map_err(usage)?;
+    let until = args.until.as_deref().map(regex::Regex::new).transpose()?;
+    play_physical::key_name(&args.until_key)?;
+    if args.pulse_millis == 0
+        || args.pulse_millis > args.max_millis
+        || !(1..=10000).contains(&args.feedback_steps)
+    {
+        anyhow::bail!("physical_params: invalid feedback budget");
+    }
+    let goal = match args.walkto.as_slice() {
+        [] => None,
+        &[x, z] => {
+            play_physical::steer(
+                play_physical::PlayPose {
+                    x: 0.,
+                    z: 0.,
+                    yaw: 0.,
+                },
+                [x, z],
+                args.tolerance_m,
+                args.radians_per_pixel,
+            )?;
+            Some([x, z])
+        }
+        _ => anyhow::bail!("physical_params: walkto requires X and Z"),
+    };
+    #[cfg(target_os = "linux")]
+    {
+        let mut host = play_physical::platform::SwayHost::launch(
+            &args.executable,
+            &args.player_arg,
+            &args.out,
+            args.max_millis,
+        )?;
+        let result = (|| -> Result<Value> {
+            let steps = play_physical::run_track(&mut host, &track, args.max_millis)?;
+            let until_steps = until
+                .as_ref()
+                .map(|pattern| {
+                    play_physical::until(
+                        &mut host,
+                        pattern,
+                        &args.until_key,
+                        args.pulse_millis,
+                        args.feedback_steps,
+                    )
+                })
+                .transpose()?;
+            let walk_steps = goal
+                .map(|goal| {
+                    play_physical::walk_to(
+                        &mut host,
+                        goal,
+                        args.tolerance_m,
+                        args.radians_per_pixel,
+                        args.pulse_millis,
+                        args.feedback_steps,
+                    )
+                })
+                .transpose()?;
+            host.screenshot(track.track().steps.len() + 1)?;
+            Ok(
+                json!({"ok":true,"backend":"sway","steps":steps,"until_steps":until_steps,"walk_steps":walk_steps}),
+            )
+        })();
+        let report = match &result {
+            Ok(report) => report.clone(),
+            Err(error) => json!({"ok":false,"backend":"sway","error":error.to_string()}),
+        };
+        let temporary = args.out.join("play_gate_physical.json.tmp");
+        std::fs::write(&temporary, serde_json::to_vec_pretty(&report)?)?;
+        std::fs::rename(temporary, args.out.join("play_gate_physical.json"))?;
+        println!("{report}");
+        result.map(|_| ())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (until, goal, track);
+        anyhow::bail!("physical_platform: the sway OS-input backend requires Linux");
+    }
 }
 
 #[cfg(test)]

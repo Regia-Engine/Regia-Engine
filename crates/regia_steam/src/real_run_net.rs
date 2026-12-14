@@ -140,7 +140,11 @@ pub fn verify_net_leg(host: Option<&str>, guest: Option<&str>) -> RealRunVerdict
             ),
         );
     }
-    if !same("commit") {
+    let (host_commit, guest_commit) = (h.field("endpoint", "commit"), g.field("endpoint", "commit"));
+    if host_commit.is_none()
+        || host_commit != guest_commit
+        || host_commit.is_some_and(|c| c.eq_ignore_ascii_case("unknown"))
+    {
         return fail("commit_mismatch", "the machines ran different builds".into());
     }
     let (host_me, guest_me) = (h.field("endpoint", "me"), g.field("endpoint", "me"));

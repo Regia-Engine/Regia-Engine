@@ -188,3 +188,47 @@ fn agent_default_profile_preserves_valid_textured_factors() {
     assert_eq!(again["changed"], false);
     std::fs::remove_dir_all(root).expect("cleanup");
 }
+
+/// KI-TL-019 (ADR-8061, ADR-11421): a source fix through the editor is one undo step. Undo puts
+/// the exact source bytes back, redo writes the fixed bytes again, and a fix that changes nothing
+/// adds no entry.
+#[test]
+fn ki_tl_019_source_fix_is_an_editor_undo_step() {
+    let root = regia_test_utils::unique_temp_dir("material-agent-undo");
+    let before = fixture(&root);
+    let mut c = Client::new(&root);
+    let settings = json!({"path":"mesh.gltf","settings":{"profile":"compatibility"}});
+    let fix = c.call("asset.gltf_material_fix", settings.clone()).expect("fix");
+    assert_eq!(fix["changed"], true);
+    let fixed = std::fs::read(root.join("mesh.gltf")).expect("read");
+    assert_ne!(fixed, before);
+    let history = c.call("editor.history", json!({})).expect("history");
+    let undo = history["undo"].as_array().expect("undo list").clone();
+    assert!(
+        undo.iter().any(|entry| entry
+            .as_str()
+            .or_else(|| entry["description"].as_str())
+            .is_some_and(|text| text.contains("mesh.gltf"))),
+        "the fix is a named history entry: {history}"
+    );
+
+    c.call("editor.undo", json!({})).expect("undo");
+    assert_eq!(
+        std::fs::read(root.join("mesh.gltf")).expect("read"),
+        before,
+        "undo restores the exact source bytes"
+    );
+    c.call("editor.redo", json!({})).expect("redo");
+    assert_eq!(std::fs::read(root.join("mesh.gltf")).expect("read"), fixed);
+
+    let depth = c.call("editor.history", json!({})).expect("history")["undo"]
+        .as_array()
+        .map_or(0, Vec::len);
+    let again = c.call("asset.gltf_material_fix", settings).expect("fix twice");
+    assert_eq!(again["changed"], false);
+    let after = c.call("editor.history", json!({})).expect("history")["undo"]
+        .as_array()
+        .map_or(0, Vec::len);
+    assert_eq!(after, depth, "an unchanged file adds no history entry");
+    std::fs::remove_dir_all(root).expect("cleanup");
+}

@@ -400,3 +400,104 @@ fn a_non_loopback_bind_needs_allow_remote() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("--allow-remote"));
     let _ = std::fs::remove_dir_all(&project);
 }
+
+#[test]
+fn http_toolsets_notify_with_sse_and_keep_sessions_independent() {
+    use std::io::BufRead as _;
+    let project = regia_test_utils::unique_temp_dir("http-toolsets");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_regia"))
+        .args(["mcp", "--project"])
+        .arg(&project)
+        .args([
+            "--http",
+            "127.0.0.1:0",
+            "--toolsets",
+            "core",
+            "--tool-prefix",
+            "project_",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("HTTP child");
+    let mut lines = std::io::BufReader::new(child.stderr.take().expect("stderr")).lines();
+    loop {
+        let line = lines.next().expect("ready output").expect("line");
+        if line.contains("Streamable HTTP on") {
+            break;
+        }
+    }
+    // Keep draining after readiness so protocol logging cannot fill the child's pipe.
+    let stderr = std::thread::spawn(move || {
+        for line in lines {
+            if line.is_err() {
+                break;
+            }
+        }
+    });
+    let advert: Value = serde_json::from_str(
+        &std::fs::read_to_string(endpoint::agent_dir(&project).join("mcp_http.json")).expect("advert"),
+    )
+    .expect("JSON");
+    let server = Server {
+        child,
+        addr: advert["url"]
+            .as_str()
+            .expect("url")
+            .trim_start_matches("http://")
+            .trim_end_matches("/mcp")
+            .into(),
+        token: std::fs::read_to_string(advert["token_file"].as_str().expect("token file"))
+            .expect("token")
+            .trim()
+            .into(),
+    };
+    let a = initialize(&server);
+    let b = initialize(&server);
+    let (status, headers, body) = post(
+        &server,
+        Some(&a),
+        "",
+        &json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"project_toolsets","arguments":{"action":"enable","names":["rendering"]}}}),
+    );
+    assert_eq!(status, 200, "{body}");
+    assert!(
+        headers
+            .iter()
+            .any(|(name, value)| name == "content-type" && value == "text/event-stream")
+    );
+    let messages: Vec<Value> = body
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .map(|data| serde_json::from_str(data).expect("SSE JSON"))
+        .collect();
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[0]["method"], "notifications/tools/list_changed");
+    assert_eq!(messages[1]["id"], 3);
+    for (session, rendering) in [(&a, true), (&b, false)] {
+        let (_, _, body) = post(
+            &server,
+            Some(session),
+            "",
+            &json!({"jsonrpc":"2.0","id":4,"method":"tools/list"}),
+        );
+        let result: Value = serde_json::from_str(&body).expect("list JSON");
+        let tools = result["result"]["tools"].as_array().expect("tools");
+        assert!(
+            tools
+                .iter()
+                .all(|tool| tool["name"].as_str().expect("name").starts_with("project_"))
+        );
+        assert_eq!(
+            tools.iter().any(|tool| tool["name"]
+                .as_str()
+                .expect("name")
+                .starts_with("project_render_")),
+            rendering
+        );
+    }
+    drop(server);
+    stderr.join().expect("stderr reader");
+    std::fs::remove_dir_all(project).expect("cleanup");
+}

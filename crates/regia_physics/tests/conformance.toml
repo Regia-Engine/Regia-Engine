@@ -1,0 +1,1890 @@
+# SPDX-License-Identifier: MPL-2.0
+#
+# Physics backend conformance list: one row per regia_physics test file, per physics test in a
+# dependent crate, and per sample that uses physics. `cargo xtask phys-conformance` validates the
+# list and runs the rows of one tag against a backend, printing "N of M alpha files green".
+#
+# Fields:
+#   path        file (tests) or package directory (samples), relative to the repo root
+#   kind        physics | dependent | sample
+#   package     cargo package that owns the row
+#   run         arguments after `cargo test -p <package>`; absent means the package's whole test run
+#   tag         alpha       runs through the public facade on the alpha capability set
+#               later       needs a capability outside the alpha set
+#               rapier-only reads rapier types or PhysicsWorld's rapier sets directly
+#               2d          the 2D backend (rapier2d), outside the 3D backend seam
+#   needs       capabilities the row exercises, from: bodies, shapes-convex, mesh, heightfield,
+#               compound, queries, events, sensors, ccd, sleeping, joints-core, joints-d6,
+#               ragdoll, character, vehicle, snapshot, debug-draw
+#   owner_lane  work item that makes the row pass on a second backend
+#   pending     true when the file is not on this branch yet; the checker skips its path test
+#   features    cargo features the row's tests need (a `#![cfg(feature = ..)]` file is empty without
+#               them); a row that runs no tests is red
+#   notes       free text
+#
+# The alpha capability set: bodies, shapes-convex, mesh, heightfield, queries, events, sensors,
+# ccd, sleeping, joints-core, snapshot. An `alpha` row needs nothing outside it.
+
+[[row]]
+path = "crates/regia_physics/tests/aircraft.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test aircraft"
+tag = "rapier-only"
+needs = ["bodies", "ccd"]
+owner_lane = "S9a (port the test off rapier types)"
+notes = "reads rapier types or PhysicsWorld's rapier sets directly; uses aero"
+
+[[row]]
+path = "crates/regia_physics/tests/aircraft_alloc.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test aircraft_alloc"
+tag = "rapier-only"
+needs = ["bodies", "queries", "sensors", "ccd", "vehicle"]
+owner_lane = "S9a (port the test off rapier types)"
+notes = "reads rapier types or PhysicsWorld's rapier sets directly; uses cloth, aero, hover"
+
+[[row]]
+path = "crates/regia_physics/tests/backend_parity.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test backend_parity"
+tag = "alpha"
+needs = ["bodies", "shapes-convex", "mesh", "heightfield", "queries", "events", "sensors", "ccd", "joints-core"]
+owner_lane = "phys2-facade-seam"
+notes = "Reference against candidate backend through the public facade; 13 scenes."
+
+[[row]]
+path = "crates/regia_physics/tests/bike_fixture_copy.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test bike_fixture_copy"
+tag = "later"
+needs = ["bodies", "vehicle"]
+owner_lane = "S9b (vehicles)"
+notes = "beyond alpha: vehicle"
+
+[[row]]
+path = "crates/regia_physics/tests/ccd_oracle.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test ccd_oracle"
+tag = "rapier-only"
+needs = ["bodies", "shapes-convex", "queries", "ccd"]
+owner_lane = "S9a (port the test off rapier types)"
+notes = "reads rapier types or PhysicsWorld's rapier sets directly"
+
+[[row]]
+path = "crates/regia_physics/tests/character_alloc.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test character_alloc"
+tag = "later"
+needs = ["bodies", "character"]
+owner_lane = "D4 collide-and-slide / 42037i"
+notes = "beyond alpha: character"
+
+[[row]]
+path = "crates/regia_physics/tests/character_controller.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test character_controller"
+tag = "rapier-only"
+needs = ["bodies", "character"]
+owner_lane = "S9a (port the test off rapier types)"
+notes = "reads rapier types or PhysicsWorld's rapier sets directly"
+
+[[row]]
+path = "crates/regia_physics/tests/cloth.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test cloth"
+tag = "later"
+needs = ["bodies", "queries"]
+owner_lane = "S9b"
+notes = "uses cloth"
+
+[[row]]
+path = "crates/regia_physics/tests/cloth_alloc.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test cloth_alloc"
+tag = "later"
+needs = ["bodies", "snapshot"]
+owner_lane = "S9b"
+notes = "uses cloth"
+
+[[row]]
+path = "crates/regia_physics/tests/cloth_extras.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test cloth_extras"
+tag = "later"
+needs = ["bodies", "snapshot"]
+owner_lane = "S9b"
+notes = "uses cloth"
+
+[[row]]
+path = "crates/regia_physics/tests/cloth_formats.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test cloth_formats"
+tag = "later"
+needs = ["bodies"]
+owner_lane = "S9b"
+notes = "uses cloth"
+
+[[row]]
+path = "crates/regia_physics/tests/cloth_stability.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test cloth_stability"
+tag = "later"
+needs = ["bodies", "snapshot"]
+owner_lane = "S9b"
+notes = "uses cloth"
+
+[[row]]
+path = "crates/regia_physics/tests/crossarch_golden.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test crossarch_golden"
+tag = "rapier-only"
+needs = ["bodies", "ccd", "sleeping", "character", "vehicle"]
+owner_lane = "S9a (port the test off rapier types)"
+notes = "reads rapier types or PhysicsWorld's rapier sets directly"
+
+[[row]]
+path = "crates/regia_physics/tests/destruction.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test destruction"
+tag = "rapier-only"
+needs = ["bodies", "sleeping", "vehicle"]
+owner_lane = "S9a (port the test off rapier types)"
+notes = "reads rapier types or PhysicsWorld's rapier sets directly; uses destruction"
+
+[[row]]
+path = "crates/regia_physics/tests/destruction_falling.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test destruction_falling"
+tag = "later"
+needs = ["bodies", "queries", "sleeping"]
+owner_lane = "phys2-v090-facade-destruction-hooks"
+notes = "uses destruction"
+
+[[row]]
+path = "crates/regia_physics/tests/destruction_impact.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test destruction_impact"
+tag = "rapier-only"
+needs = ["bodies", "ccd", "vehicle"]
+owner_lane = "S9a (port the test off rapier types)"
+notes = "reads rapier types or PhysicsWorld's rapier sets directly; uses destruction"
+
+[[row]]
+path = "crates/regia_physics/tests/destruction_impact_alloc.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test destruction_impact_alloc"
+tag = "later"
+needs = ["bodies"]
+owner_lane = "phys2-v090-facade-destruction-hooks"
+notes = "uses cloth, destruction"
+
+[[row]]
+path = "crates/regia_physics/tests/destruction_load.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test destruction_load"
+tag = "later"
+needs = ["bodies"]
+owner_lane = "S9b"
+notes = "uses destruction"
+
+[[row]]
+path = "crates/regia_physics/tests/determinism.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test determinism"
+tag = "rapier-only"
+needs = ["bodies", "queries", "joints-core", "joints-d6"]
+owner_lane = "S9a (port the test off rapier types)"
+notes = "reads rapier types or PhysicsWorld's rapier sets directly"
+
+[[row]]
+path = "crates/regia_physics/tests/determinism_threads.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test determinism_threads"
+tag = "later"
+needs = ["bodies", "queries", "events", "sensors", "ccd", "joints-core", "joints-d6"]
+owner_lane = "S5b"
+notes = "beyond alpha: joints-d6"
+
+[[row]]
+path = "crates/regia_physics/tests/edge_cases.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test edge_cases"
+tag = "rapier-only"
+needs = ["bodies", "shapes-convex", "mesh", "heightfield", "compound", "queries", "ccd"]
+owner_lane = "S9a (port the test off rapier types)"
+notes = "reads rapier types or PhysicsWorld's rapier sets directly"
+
+[[row]]
+path = "crates/regia_physics/tests/foot_probe_inside.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test foot_probe_inside"
+tag = "alpha"
+needs = ["bodies", "queries"]
+owner_lane = "S9a"
+
+[[row]]
+path = "crates/regia_physics/tests/force_fields.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test force_fields"
+tag = "rapier-only"
+needs = ["bodies", "sensors", "ragdoll", "snapshot"]
+owner_lane = "S9a (port the test off rapier types)"
+notes = "reads rapier types or PhysicsWorld's rapier sets directly; uses force fields"
+
+[[row]]
+path = "crates/regia_physics/tests/force_fields_alloc.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test force_fields_alloc"
+tag = "later"
+needs = ["bodies", "sensors"]
+owner_lane = "S9b"
+notes = "uses cloth, force fields"
+
+[[row]]
+path = "crates/regia_physics/tests/hover.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test hover"
+tag = "rapier-only"
+needs = ["bodies", "ccd", "vehicle", "snapshot"]
+owner_lane = "S9a (port the test off rapier types)"
+notes = "reads rapier types or PhysicsWorld's rapier sets directly; uses hover"
+
+[[row]]
+path = "crates/regia_physics/tests/joint_drive.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test joint_drive"
+tag = "later"
+needs = ["bodies", "joints-core", "joints-d6"]
+owner_lane = "S5b"
+notes = "uses pd controller; beyond alpha: joints-d6"
+
+[[row]]
+path = "crates/regia_physics/tests/layer_table_changes.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test layer_table_changes"
+tag = "alpha"
+needs = ["bodies"]
+owner_lane = "S9a"
+notes = "pure facade (Collider/PhysicsLayers/PhysicsPose); no rapier types; runs green on phys_v2"
+
+[[row]]
+path = "crates/regia_physics/tests/mesh_collider.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test mesh_collider"
+tag = "alpha"
+needs = ["bodies", "shapes-convex", "mesh"]
+owner_lane = "S9a"
+
+[[row]]
+path = "crates/regia_physics/tests/pause_freeze.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test pause_freeze"
+tag = "alpha"
+needs = ["bodies", "joints-core", "snapshot"]
+owner_lane = "S9a"
+
+[[row]]
+path = "crates/regia_physics/tests/perfaud_physics_g_alloc.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test perfaud_physics_g_alloc"
+tag = "later"
+needs = ["bodies"]
+owner_lane = "S9b"
+notes = "uses cloth, destruction"
+
+[[row]]
+path = "crates/regia_physics/tests/properties.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test properties"
+tag = "rapier-only"
+needs = ["bodies", "queries", "joints-core", "ragdoll"]
+owner_lane = "S9a (port the test off rapier types)"
+notes = "reads rapier types or PhysicsWorld's rapier sets directly"
+
+[[row]]
+path = "crates/regia_physics/tests/query_filter_conjunction.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test query_filter_conjunction"
+tag = "alpha"
+needs = ["bodies", "queries", "sensors"]
+owner_lane = "S9a"
+
+[[row]]
+path = "crates/regia_physics/tests/raycast_inside.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test raycast_inside"
+tag = "alpha"
+needs = ["bodies", "queries"]
+owner_lane = "S9a"
+
+[[row]]
+path = "crates/regia_physics/tests/robustness.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test robustness"
+tag = "rapier-only"
+needs = ["bodies", "queries", "events", "sensors", "ccd", "sleeping", "joints-core", "joints-d6"]
+owner_lane = "S9a (port the test off rapier types)"
+notes = "reads rapier types or PhysicsWorld's rapier sets directly"
+
+[[row]]
+path = "crates/regia_physics/tests/soft_plasticity_batch3.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test soft_plasticity_batch3"
+tag = "later"
+needs = ["bodies"]
+owner_lane = "S9b"
+notes = "uses cloth"
+
+[[row]]
+path = "crates/regia_physics/tests/spawn_order.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test spawn_order"
+tag = "alpha"
+needs = ["bodies", "joints-core"]
+owner_lane = "S9a"
+
+[[row]]
+path = "crates/regia_physics/tests/sprint_fix_regressions.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test sprint_fix_regressions"
+tag = "later"
+needs = ["bodies", "shapes-convex", "queries"]
+owner_lane = "S9b"
+notes = "uses cloth, destruction; also has 2d cases (out of scope)"
+
+[[row]]
+path = "crates/regia_physics/tests/stability.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test stability"
+tag = "rapier-only"
+needs = ["bodies", "mesh", "queries", "events", "sensors", "ccd", "sleeping", "joints-core", "joints-d6", "character"]
+owner_lane = "S9a (port the test off rapier types)"
+notes = "reads rapier types or PhysicsWorld's rapier sets directly"
+
+[[row]]
+path = "crates/regia_physics/tests/swing_twist.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test swing_twist"
+tag = "later"
+needs = ["bodies", "joints-core", "joints-d6"]
+owner_lane = "S5b"
+notes = "beyond alpha: joints-d6"
+
+[[row]]
+path = "crates/regia_physics/tests/terrain_tiles.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test terrain_tiles"
+tag = "alpha"
+needs = ["bodies", "heightfield", "queries", "events"]
+owner_lane = "S9a"
+
+[[row]]
+path = "crates/regia_physics/tests/terrain_tiles_alloc.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test terrain_tiles_alloc"
+tag = "alpha"
+needs = ["bodies", "heightfield"]
+owner_lane = "S9a"
+
+[[row]]
+path = "crates/regia_physics/tests/tqs2_sweep.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test tqs2_sweep"
+tag = "later"
+needs = ["bodies", "sensors", "snapshot"]
+owner_lane = "S9b"
+notes = "uses cloth, destruction; also has 2d cases (out of scope)"
+
+[[row]]
+path = "crates/regia_physics/tests/vehicle.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test vehicle"
+tag = "rapier-only"
+needs = ["bodies", "queries", "ccd", "vehicle"]
+owner_lane = "S9a (port the test off rapier types)"
+notes = "reads rapier types or PhysicsWorld's rapier sets directly"
+
+[[row]]
+path = "crates/regia_physics/tests/vehicle_drivetrain.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test vehicle_drivetrain"
+tag = "rapier-only"
+needs = ["bodies", "ccd", "vehicle"]
+owner_lane = "S9a (port the test off rapier types)"
+notes = "reads rapier types or PhysicsWorld's rapier sets directly; uses aero"
+
+[[row]]
+path = "crates/regia_physics/tests/vehicle_proving_course.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test vehicle_proving_course"
+tag = "later"
+needs = ["bodies", "vehicle"]
+owner_lane = "S9b (vehicles)"
+notes = "beyond alpha: vehicle"
+
+[[row]]
+path = "crates/regia_physics/tests/vehicle_set_config.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test vehicle_set_config"
+tag = "rapier-only"
+needs = ["bodies", "vehicle"]
+owner_lane = "S9a (port the test off rapier types)"
+notes = "reads rapier types or PhysicsWorld's rapier sets directly"
+
+[[row]]
+path = "crates/regia_physics/tests/vehicle_snapshot.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test vehicle_snapshot"
+tag = "rapier-only"
+needs = ["bodies", "ccd", "vehicle", "snapshot"]
+owner_lane = "S9a (port the test off rapier types)"
+notes = "reads rapier types or PhysicsWorld's rapier sets directly"
+
+[[row]]
+path = "crates/regia_physics/tests/vehicle_tire.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test vehicle_tire"
+tag = "rapier-only"
+needs = ["bodies", "ccd", "sleeping", "vehicle"]
+owner_lane = "S9a (port the test off rapier types)"
+notes = "reads rapier types or PhysicsWorld's rapier sets directly"
+
+[[row]]
+path = "crates/regia_physics/tests/vehicle_tire_transients.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test vehicle_tire_transients"
+tag = "rapier-only"
+needs = ["bodies", "ccd", "vehicle"]
+owner_lane = "S9a (port the test off rapier types)"
+notes = "reads rapier types or PhysicsWorld's rapier sets directly"
+
+[[row]]
+path = "crates/regia_physics/tests/vehicle_trailer.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test vehicle_trailer"
+tag = "rapier-only"
+needs = ["bodies", "ccd", "vehicle"]
+owner_lane = "S9a (port the test off rapier types)"
+notes = "reads rapier types or PhysicsWorld's rapier sets directly"
+
+[[row]]
+path = "crates/regia_physics/tests/vehicle_trailer_alloc.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test vehicle_trailer_alloc"
+tag = "rapier-only"
+needs = ["bodies", "ccd", "vehicle"]
+owner_lane = "S9a (port the test off rapier types)"
+notes = "reads rapier types or PhysicsWorld's rapier sets directly; uses cloth"
+
+[[row]]
+path = "crates/regia_physics/tests/vehicle_v1_pin.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test vehicle_v1_pin"
+tag = "rapier-only"
+needs = ["bodies", "queries", "sensors", "ccd", "vehicle"]
+owner_lane = "S9a (port the test off rapier types)"
+notes = "reads rapier types or PhysicsWorld's rapier sets directly; uses lockstep detsim"
+
+[[row]]
+path = "crates/regia_physics/tests/suite/audit3_regressions.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test suite audit3_regressions::"
+tag = "later"
+needs = ["bodies", "mesh", "joints-core", "character"]
+owner_lane = "D4 collide-and-slide / 42037i"
+notes = "beyond alpha: character"
+
+[[row]]
+path = "crates/regia_physics/tests/suite/cloth_spec55.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test suite cloth_spec55::"
+tag = "later"
+needs = ["bodies", "snapshot"]
+owner_lane = "S9b"
+notes = "uses cloth, aero"
+
+[[row]]
+path = "crates/regia_physics/tests/suite/concurrency_1103.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test suite concurrency_1103::"
+tag = "alpha"
+needs = ["bodies", "joints-core"]
+owner_lane = "S9a"
+notes = "also has 2d cases (out of scope)"
+
+[[row]]
+path = "crates/regia_physics/tests/suite/contract_queries.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test suite contract_queries::"
+tag = "rapier-only"
+needs = ["bodies", "heightfield", "queries", "character"]
+owner_lane = "S9a (port the test off rapier types)"
+notes = "reads rapier types or PhysicsWorld's rapier sets directly"
+
+[[row]]
+path = "crates/regia_physics/tests/suite/debris_integration.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test suite debris_integration::"
+tag = "rapier-only"
+needs = ["bodies", "heightfield", "ccd", "sleeping"]
+owner_lane = "S9a (port the test off rapier types)"
+notes = "reads rapier types or PhysicsWorld's rapier sets directly; uses destruction"
+
+[[row]]
+path = "crates/regia_physics/tests/suite/destruction_props.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test suite destruction_props::"
+tag = "later"
+needs = ["bodies"]
+owner_lane = "S9b"
+notes = "uses destruction"
+
+[[row]]
+path = "crates/regia_physics/tests/suite/destruction_replica.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test suite destruction_replica::"
+tag = "later"
+needs = ["bodies", "snapshot"]
+owner_lane = "S9b"
+notes = "uses destruction"
+
+[[row]]
+path = "crates/regia_physics/tests/suite/heightfield_holes.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test suite heightfield_holes::"
+tag = "later"
+needs = ["bodies", "heightfield", "queries", "vehicle"]
+owner_lane = "S9b (vehicles)"
+notes = "beyond alpha: vehicle"
+
+[[row]]
+path = "crates/regia_physics/tests/suite/m20_integration.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test suite m20_integration::"
+tag = "rapier-only"
+needs = ["bodies", "queries", "events", "sensors", "ccd", "sleeping", "joints-core", "joints-d6"]
+owner_lane = "S9a (port the test off rapier types)"
+notes = "reads rapier types or PhysicsWorld's rapier sets directly"
+
+[[row]]
+path = "crates/regia_physics/tests/suite/numerics_v035.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test suite numerics_v035::"
+tag = "rapier-only"
+needs = ["bodies", "joints-core", "joints-d6", "character"]
+owner_lane = "S9a (port the test off rapier types)"
+notes = "reads rapier types or PhysicsWorld's rapier sets directly; uses cloth"
+
+[[row]]
+path = "crates/regia_physics/tests/suite/panics_1102.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test suite panics_1102::"
+tag = "later"
+needs = ["bodies", "shapes-convex", "compound"]
+owner_lane = "S9b (compound shapes)"
+notes = "uses cloth; also has 2d cases (out of scope); beyond alpha: compound"
+
+[[row]]
+path = "crates/regia_physics/tests/suite/parked_layers.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test suite parked_layers::"
+tag = "rapier-only"
+needs = ["bodies", "joints-core", "vehicle", "snapshot"]
+owner_lane = "S9a (port the test off rapier types)"
+notes = "reads rapier types or PhysicsWorld's rapier sets directly; also has 2d cases (out of scope)"
+
+[[row]]
+path = "crates/regia_physics/tests/suite/perf_20k.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test suite perf_20k::"
+tag = "rapier-only"
+needs = ["bodies", "sleeping"]
+owner_lane = "S9a (port the test off rapier types)"
+notes = "reads rapier types or PhysicsWorld's rapier sets directly"
+
+[[row]]
+path = "crates/regia_physics/tests/suite/physics2d_removal.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test suite physics2d_removal::"
+features = ["physics2d"]
+tag = "2d"
+needs = ["bodies"]
+owner_lane = "none (2d stays on rapier2d)"
+
+[[row]]
+path = "crates/regia_physics/tests/suite/post05_api.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test suite post05_api::"
+tag = "alpha"
+needs = ["bodies", "mesh", "events", "ccd", "sleeping"]
+owner_lane = "S9a"
+
+[[row]]
+path = "crates/regia_physics/tests/suite/set_order.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test suite set_order::"
+features = ["physics2d"]
+tag = "alpha"
+needs = ["bodies"]
+owner_lane = "S9a"
+notes = "also has 2d cases (out of scope)"
+
+[[row]]
+path = "crates/regia_physics/tests/suite/shape_validation.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test suite shape_validation::"
+tag = "later"
+needs = ["bodies", "mesh", "compound"]
+owner_lane = "S9b (compound shapes)"
+notes = "beyond alpha: compound"
+
+[[row]]
+path = "crates/regia_physics/tests/suite/spawn_order_2d.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test suite spawn_order_2d::"
+features = ["physics2d"]
+tag = "2d"
+needs = ["bodies"]
+owner_lane = "none (2d stays on rapier2d)"
+
+[[row]]
+path = "crates/regia_physics/tests/suite/spec15_conformance.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test suite spec15_conformance::"
+tag = "rapier-only"
+needs = ["bodies", "queries", "joints-core", "joints-d6"]
+owner_lane = "S9a (port the test off rapier types)"
+notes = "reads rapier types or PhysicsWorld's rapier sets directly"
+
+[[row]]
+path = "crates/regia_physics/tests/suite/spec15_finish.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test suite spec15_finish::"
+tag = "later"
+needs = ["bodies", "events", "joints-core", "debug-draw"]
+owner_lane = "S9b"
+notes = "beyond alpha: debug-draw"
+
+[[row]]
+path = "crates/regia_physics/tests/suite/stack2d.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test suite stack2d::"
+features = ["physics2d"]
+tag = "2d"
+needs = ["bodies", "queries", "sleeping"]
+owner_lane = "none (2d stays on rapier2d)"
+
+[[row]]
+path = "crates/regia_physics/tests/suite/swept_ccd.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test suite swept_ccd::"
+tag = "later"
+needs = ["bodies", "ccd", "sleeping", "vehicle"]
+owner_lane = "S9b (vehicles)"
+notes = "beyond alpha: vehicle"
+
+[[row]]
+path = "crates/regia_physics/tests/suite/terrain_collision_parity.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test suite terrain_collision_parity::"
+tag = "alpha"
+needs = ["bodies", "heightfield", "queries"]
+owner_lane = "S9a"
+
+[[row]]
+path = "crates/regia_physics/tests/suite/terrain_runtime_collider.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test suite terrain_runtime_collider::"
+tag = "alpha"
+needs = ["bodies", "heightfield", "queries", "snapshot"]
+owner_lane = "S9a"
+
+[[row]]
+path = "crates/regia_physics/tests/suite/tq_cloth_edges.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test suite tq_cloth_edges::"
+tag = "later"
+needs = ["bodies"]
+owner_lane = "S9b"
+notes = "uses cloth"
+
+[[row]]
+path = "crates/regia_physics/tests/suite/tq_debris_edges.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test suite tq_debris_edges::"
+tag = "rapier-only"
+needs = ["bodies"]
+owner_lane = "S9a (port the test off rapier types)"
+notes = "reads rapier types or PhysicsWorld's rapier sets directly"
+
+[[row]]
+path = "crates/regia_physics/tests/suite/tq_destruction_edges.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test suite tq_destruction_edges::"
+tag = "later"
+needs = ["bodies", "shapes-convex"]
+owner_lane = "S9b"
+notes = "uses destruction"
+
+[[row]]
+path = "crates/regia_physics/tests/suite/tq_layers_convert.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test suite tq_layers_convert::"
+tag = "rapier-only"
+needs = ["bodies", "queries"]
+owner_lane = "S9a (port the test off rapier types)"
+notes = "reads rapier types or PhysicsWorld's rapier sets directly"
+
+[[row]]
+path = "crates/regia_physics/tests/suite/tq_platformer_edges.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test suite tq_platformer_edges::"
+tag = "2d"
+needs = ["bodies", "queries"]
+owner_lane = "none (2d stays on rapier2d)"
+
+[[row]]
+path = "crates/regia_physics/tests/suite/tunnel_trimesh.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test suite tunnel_trimesh::"
+tag = "alpha"
+needs = ["bodies", "mesh", "heightfield", "queries"]
+owner_lane = "S9a"
+
+[[row]]
+path = "crates/regia_fluid/tests/coupling.rs"
+kind = "dependent"
+package = "regia_fluid"
+run = "--test coupling"
+features = ["physics"]
+tag = "rapier-only"
+needs = ["bodies", "mesh", "sleeping"]
+owner_lane = "S9a (port the test off rapier types)"
+notes = "reads rapier types or PhysicsWorld's rapier sets directly; uses fluid"
+
+[[row]]
+path = "crates/regia_fluid/tests/moving_solids.rs"
+kind = "dependent"
+package = "regia_fluid"
+run = "--test moving_solids"
+tag = "later"
+needs = ["bodies", "snapshot"]
+owner_lane = "S9b"
+notes = "uses fluid"
+
+[[row]]
+path = "crates/regia_asset_pipeline/tests/collision_proxies.rs"
+kind = "dependent"
+package = "regia_asset_pipeline"
+run = "--test collision_proxies"
+tag = "alpha"
+needs = ["bodies", "shapes-convex", "mesh", "queries"]
+owner_lane = "S9a"
+
+[[row]]
+path = "crates/regia_asset_pipeline/tests/destructible_cook.rs"
+kind = "dependent"
+package = "regia_asset_pipeline"
+run = "--test destructible_cook"
+tag = "later"
+needs = ["bodies"]
+owner_lane = "S9b"
+notes = "uses destruction"
+
+[[row]]
+path = "crates/regia_asset_pipeline/tests/fracture_cook.rs"
+kind = "dependent"
+package = "regia_asset_pipeline"
+run = "--test fracture_cook"
+tag = "later"
+needs = ["bodies"]
+owner_lane = "S9b"
+notes = "uses destruction"
+
+[[row]]
+path = "crates/regia_asset_pipeline/tests/import_package_acceptance.rs"
+kind = "dependent"
+package = "regia_asset_pipeline"
+run = "--test import_package_acceptance"
+tag = "later"
+needs = ["bodies", "shapes-convex", "compound", "snapshot"]
+owner_lane = "S9b (compound shapes)"
+notes = "beyond alpha: compound"
+
+[[row]]
+path = "crates/regia_asset_pipeline/tests/stream_world.rs"
+kind = "dependent"
+package = "regia_asset_pipeline"
+run = "--test stream_world"
+tag = "alpha"
+needs = ["bodies"]
+owner_lane = "S9a"
+
+[[row]]
+path = "crates/regia/tests/audio_occlusion.rs"
+kind = "dependent"
+package = "regia"
+run = "--test audio_occlusion"
+tag = "later"
+needs = ["bodies", "vehicle"]
+owner_lane = "S9b (vehicles)"
+notes = "beyond alpha: vehicle"
+
+[[row]]
+path = "crates/regia/tests/idle_alloc_sites.rs"
+kind = "dependent"
+package = "regia"
+run = "--test idle_alloc_sites"
+tag = "later"
+needs = ["bodies", "character"]
+owner_lane = "D4 collide-and-slide / 42037i"
+notes = "beyond alpha: character"
+
+[[row]]
+path = "crates/regia/tests/lagcomp_bridge.rs"
+kind = "dependent"
+package = "regia"
+run = "--test lagcomp_bridge"
+tag = "later"
+needs = ["bodies", "queries", "sensors", "character"]
+owner_lane = "D4 collide-and-slide / 42037i"
+notes = "beyond alpha: character"
+
+[[row]]
+path = "crates/regia/tests/lagcomp_pose_alloc.rs"
+kind = "dependent"
+package = "regia"
+run = "--test lagcomp_pose_alloc"
+tag = "alpha"
+needs = ["bodies"]
+owner_lane = "S9a"
+features = ["net"]
+notes = "the test target has required-features = [\"net\"] in crates/regia/Cargo.toml"
+
+[[row]]
+path = "crates/regia/tests/span_audit.rs"
+kind = "dependent"
+package = "regia"
+run = "--test span_audit"
+tag = "alpha"
+needs = ["bodies"]
+owner_lane = "S9a"
+
+[[row]]
+path = "crates/regia/tests/startup_idle_ratchet.rs"
+kind = "dependent"
+package = "regia"
+run = "--test startup_idle_ratchet"
+tag = "later"
+needs = ["bodies", "queries", "character", "vehicle", "snapshot"]
+owner_lane = "S9b (vehicles)"
+notes = "uses cloth, destruction; also has 2d cases (out of scope); beyond alpha: character, vehicle"
+
+[[row]]
+path = "crates/regia_editor/tests/agent_parity_shell.rs"
+kind = "dependent"
+package = "regia_editor"
+run = "--test agent_parity_shell"
+tag = "later"
+needs = ["bodies", "shapes-convex", "heightfield", "queries", "snapshot", "debug-draw"]
+owner_lane = "S9b"
+notes = "beyond alpha: debug-draw"
+
+[[row]]
+path = "crates/regia_editor/tests/bg_nav_bake.rs"
+kind = "dependent"
+package = "regia_editor"
+run = "--test bg_nav_bake"
+tag = "alpha"
+needs = ["bodies"]
+owner_lane = "S9a"
+
+[[row]]
+path = "crates/regia_editor/tests/blockout_agent.rs"
+kind = "dependent"
+package = "regia_editor"
+run = "--test blockout_agent"
+tag = "alpha"
+needs = ["bodies", "mesh", "snapshot"]
+owner_lane = "S9a"
+
+[[row]]
+path = "crates/regia_editor/tests/create_menu_helpers.rs"
+kind = "dependent"
+package = "regia_editor"
+run = "--test create_menu_helpers"
+tag = "alpha"
+needs = ["bodies", "heightfield", "sensors"]
+owner_lane = "S9a"
+
+[[row]]
+path = "crates/regia_editor/tests/editor_creators.rs"
+kind = "dependent"
+package = "regia_editor"
+run = "--test editor_creators"
+tag = "alpha"
+needs = ["bodies", "snapshot"]
+owner_lane = "S9a"
+
+[[row]]
+path = "crates/regia_editor/tests/fracture_tools.rs"
+kind = "dependent"
+package = "regia_editor"
+run = "--test fracture_tools"
+tag = "later"
+needs = ["bodies", "snapshot"]
+owner_lane = "S9b"
+notes = "uses destruction"
+
+[[row]]
+path = "crates/regia_editor/tests/headless_editor/tools_acceptance.rs"
+kind = "dependent"
+package = "regia_editor"
+run = "--test headless_editor tools_acceptance::"
+tag = "alpha"
+needs = ["bodies", "heightfield", "sleeping"]
+owner_lane = "S9a"
+
+[[row]]
+path = "crates/regia_editor/tests/nav_bake_panel.rs"
+kind = "dependent"
+package = "regia_editor"
+run = "--test nav_bake_panel"
+tag = "later"
+needs = ["bodies"]
+owner_lane = "S9b"
+notes = "uses hover"
+
+[[row]]
+path = "crates/regia_editor/tests/nav_link_tools.rs"
+kind = "dependent"
+package = "regia_editor"
+run = "--test nav_link_tools"
+tag = "alpha"
+needs = ["bodies", "sensors", "snapshot"]
+owner_lane = "S9a"
+
+[[row]]
+path = "crates/regia_editor/tests/outliner_rows.rs"
+kind = "dependent"
+package = "regia_editor"
+run = "--test outliner_rows"
+tag = "later"
+needs = ["bodies"]
+owner_lane = "S9b"
+notes = "uses hover"
+
+[[row]]
+path = "crates/regia_editor/tests/physics_matrix.rs"
+kind = "dependent"
+package = "regia_editor"
+run = "--test physics_matrix"
+tag = "alpha"
+needs = ["bodies"]
+owner_lane = "S9a"
+
+[[row]]
+path = "crates/regia_editor/tests/pie_modes.rs"
+kind = "dependent"
+package = "regia_editor"
+run = "--test pie_modes"
+tag = "rapier-only"
+needs = ["bodies", "snapshot"]
+owner_lane = "S9a (port the test off rapier types)"
+notes = "reads rapier types or PhysicsWorld's rapier sets directly"
+
+[[row]]
+path = "crates/regia_editor/tests/pie_template_plugins.rs"
+kind = "dependent"
+package = "regia_editor"
+run = "--test pie_template_plugins"
+tag = "later"
+needs = ["bodies", "character"]
+owner_lane = "D4 collide-and-slide / 42037i"
+notes = "beyond alpha: character"
+
+[[row]]
+path = "crates/regia_editor/tests/viewport_flags_nav.rs"
+kind = "dependent"
+package = "regia_editor"
+run = "--test viewport_flags_nav"
+tag = "alpha"
+needs = ["bodies"]
+owner_lane = "S9a"
+
+[[row]]
+path = "crates/regia_editor/tests/viewport_level_audio.rs"
+kind = "dependent"
+package = "regia_editor"
+run = "--test viewport_level_audio"
+tag = "alpha"
+needs = ["bodies"]
+owner_lane = "S9a"
+
+[[row]]
+path = "crates/regia_editor/tests/viewport_tools.rs"
+kind = "dependent"
+package = "regia_editor"
+run = "--test viewport_tools"
+tag = "alpha"
+needs = ["bodies", "shapes-convex", "heightfield", "snapshot"]
+owner_lane = "S9a"
+
+[[row]]
+path = "crates/regia_agent/tests/ki_tools_diag.rs"
+kind = "dependent"
+package = "regia_agent"
+run = "--test ki_tools_diag"
+tag = "alpha"
+needs = ["bodies", "shapes-convex", "queries"]
+owner_lane = "S9a"
+
+[[row]]
+path = "crates/regia_agent/tests/nav_bake.rs"
+kind = "dependent"
+package = "regia_agent"
+run = "--test nav_bake"
+tag = "alpha"
+needs = ["bodies"]
+owner_lane = "S9a"
+
+[[row]]
+path = "crates/regia_agent/tests/physics_agent_smoke.rs"
+kind = "dependent"
+package = "regia_agent"
+run = "--test physics_agent_smoke"
+tag = "alpha"
+needs = ["bodies", "queries", "sleeping"]
+owner_lane = "S9a"
+
+[[row]]
+path = "crates/regia_agent/tests/seeing_camera_ui_overlays.rs"
+kind = "dependent"
+package = "regia_agent"
+run = "--test seeing_camera_ui_overlays"
+tag = "alpha"
+needs = ["bodies", "sleeping"]
+owner_lane = "S9a"
+
+[[row]]
+path = "crates/regia_ai/tests/ai_perf.rs"
+kind = "dependent"
+package = "regia_ai"
+run = "--test ai_perf"
+tag = "alpha"
+needs = ["bodies", "queries"]
+owner_lane = "S9a"
+
+[[row]]
+path = "crates/regia_ai/tests/concurrency_1103.rs"
+kind = "dependent"
+package = "regia_ai"
+run = "--test concurrency_1103"
+tag = "alpha"
+needs = ["bodies", "queries", "snapshot"]
+owner_lane = "S9a"
+
+[[row]]
+path = "crates/regia_ai/tests/perception_system.rs"
+kind = "dependent"
+package = "regia_ai"
+run = "--test perception_system"
+tag = "alpha"
+needs = ["bodies", "snapshot"]
+owner_lane = "S9a"
+
+[[row]]
+path = "crates/regia_ai/tests/perception_v2.rs"
+kind = "dependent"
+package = "regia_ai"
+run = "--test perception_v2"
+tag = "alpha"
+needs = ["bodies"]
+owner_lane = "S9a"
+
+[[row]]
+path = "crates/regia_ai/tests/spatial_query_conformance.rs"
+kind = "dependent"
+package = "regia_ai"
+run = "--test spatial_query_conformance"
+tag = "alpha"
+needs = ["bodies", "queries", "sensors"]
+owner_lane = "S9a"
+
+[[row]]
+path = "crates/regia_ai/tests/step_order.rs"
+kind = "dependent"
+package = "regia_ai"
+run = "--test step_order"
+tag = "alpha"
+needs = ["bodies"]
+owner_lane = "S9a"
+
+[[row]]
+path = "crates/regia_framework/tests/buoyancy.rs"
+kind = "dependent"
+package = "regia_framework"
+run = "--test buoyancy"
+tag = "later"
+needs = ["bodies", "heightfield", "queries"]
+owner_lane = "S9b"
+notes = "uses fluid"
+
+[[row]]
+path = "crates/regia_framework/tests/buoyancy_swell.rs"
+kind = "dependent"
+package = "regia_framework"
+run = "--test buoyancy_swell"
+tag = "later"
+needs = ["bodies", "heightfield"]
+owner_lane = "S9b"
+notes = "uses fluid"
+
+[[row]]
+path = "crates/regia_framework/tests/camera_driver.rs"
+kind = "dependent"
+package = "regia_framework"
+run = "--test camera_driver"
+tag = "alpha"
+needs = ["bodies"]
+owner_lane = "S9a"
+
+[[row]]
+path = "crates/regia_framework/tests/camera_rail_crane.rs"
+kind = "dependent"
+package = "regia_framework"
+run = "--test camera_rail_crane"
+tag = "alpha"
+needs = ["bodies"]
+owner_lane = "S9a"
+
+[[row]]
+path = "crates/regia_framework/tests/character_physics.rs"
+kind = "dependent"
+package = "regia_framework"
+run = "--test character_physics"
+tag = "rapier-only"
+needs = ["bodies", "character"]
+owner_lane = "S9a (port the test off rapier types)"
+notes = "reads rapier types or PhysicsWorld's rapier sets directly"
+
+[[row]]
+path = "crates/regia_framework/tests/character_polish.rs"
+kind = "dependent"
+package = "regia_framework"
+run = "--test character_polish"
+tag = "later"
+needs = ["bodies", "ragdoll", "character"]
+owner_lane = "D4 collide-and-slide / 42037i"
+notes = "beyond alpha: ragdoll, character"
+
+[[row]]
+path = "crates/regia_framework/tests/character_root_motion.rs"
+kind = "dependent"
+package = "regia_framework"
+run = "--test character_root_motion"
+tag = "later"
+needs = ["bodies", "character"]
+owner_lane = "D4 collide-and-slide / 42037i"
+notes = "beyond alpha: character"
+
+[[row]]
+path = "crates/regia_framework/tests/cloth_cape_render.rs"
+kind = "dependent"
+package = "regia_framework"
+run = "--test cloth_cape_render"
+tag = "later"
+needs = ["bodies", "character"]
+owner_lane = "D4 collide-and-slide / 42037i"
+notes = "uses cloth; beyond alpha: character"
+
+[[row]]
+path = "crates/regia_framework/tests/cloth_sources.rs"
+kind = "dependent"
+package = "regia_framework"
+run = "--test cloth_sources"
+tag = "later"
+needs = ["bodies"]
+owner_lane = "S9b"
+notes = "uses cloth"
+
+[[row]]
+path = "crates/regia_framework/tests/destruction_load_net.rs"
+kind = "dependent"
+package = "regia_framework"
+run = "--test destruction_load_net"
+tag = "later"
+needs = ["bodies"]
+owner_lane = "S9b"
+notes = "uses destruction"
+
+[[row]]
+path = "crates/regia_framework/tests/destruction_net.rs"
+kind = "dependent"
+package = "regia_framework"
+run = "--test destruction_net"
+tag = "later"
+needs = ["bodies", "snapshot"]
+owner_lane = "S9b"
+notes = "uses destruction"
+
+[[row]]
+path = "crates/regia_framework/tests/destruction_net_apps.rs"
+kind = "dependent"
+package = "regia_framework"
+run = "--test destruction_net_apps"
+tag = "later"
+needs = ["bodies", "sleeping", "snapshot"]
+owner_lane = "S9b"
+notes = "uses destruction"
+
+[[row]]
+path = "crates/regia_framework/tests/foliage_breaks.rs"
+kind = "dependent"
+package = "regia_framework"
+run = "--test foliage_breaks"
+tag = "rapier-only"
+needs = ["bodies"]
+owner_lane = "S9a (port the test off rapier types)"
+notes = "reads rapier types or PhysicsWorld's rapier sets directly; uses destruction"
+
+[[row]]
+path = "crates/regia_framework/tests/foliage_contact.rs"
+kind = "dependent"
+package = "regia_framework"
+run = "--test foliage_contact"
+tag = "later"
+needs = ["bodies", "heightfield", "compound", "sensors", "character", "vehicle"]
+owner_lane = "S9b (vehicles)"
+notes = "beyond alpha: compound, character, vehicle"
+
+[[row]]
+path = "crates/regia_framework/tests/foliage_weather_net_review.rs"
+kind = "dependent"
+package = "regia_framework"
+run = "--test foliage_weather_net_review"
+features = ["net"]
+tag = "later"
+needs = ["bodies", "snapshot"]
+owner_lane = "S9b"
+notes = "uses destruction"
+
+[[row]]
+path = "crates/regia_framework/tests/foliage_weather_review.rs"
+kind = "dependent"
+package = "regia_framework"
+run = "--test foliage_weather_review"
+tag = "later"
+needs = ["bodies"]
+owner_lane = "S9b"
+notes = "uses destruction"
+
+[[row]]
+path = "crates/regia_framework/tests/foot_probe_exit_face.rs"
+kind = "dependent"
+package = "regia_framework"
+run = "--test foot_probe_exit_face"
+tag = "alpha"
+needs = ["bodies"]
+owner_lane = "S9a"
+
+[[row]]
+path = "crates/regia_framework/tests/foot_probe_schedule.rs"
+kind = "dependent"
+package = "regia_framework"
+run = "--test foot_probe_schedule"
+tag = "later"
+needs = ["bodies", "character"]
+owner_lane = "D4 collide-and-slide / 42037i"
+notes = "beyond alpha: character"
+
+[[row]]
+path = "crates/regia_framework/tests/host_chunks.rs"
+kind = "dependent"
+package = "regia_framework"
+run = "--test host_chunks"
+features = ["destruction-fx"]
+tag = "later"
+needs = ["bodies"]
+owner_lane = "S9b"
+notes = "uses destruction"
+
+[[row]]
+path = "crates/regia_framework/tests/net_body.rs"
+kind = "dependent"
+package = "regia_framework"
+run = "--test net_body"
+tag = "later"
+needs = ["bodies", "sleeping", "character", "snapshot"]
+owner_lane = "D4 collide-and-slide / 42037i"
+notes = "beyond alpha: character"
+
+[[row]]
+path = "crates/regia_framework/tests/net_character.rs"
+kind = "dependent"
+package = "regia_framework"
+run = "--test net_character"
+tag = "later"
+needs = ["bodies", "character", "snapshot"]
+owner_lane = "D4 collide-and-slide / 42037i"
+notes = "beyond alpha: character"
+
+[[row]]
+path = "crates/regia_framework/tests/net_vehicle.rs"
+kind = "dependent"
+package = "regia_framework"
+run = "--test net_vehicle"
+tag = "rapier-only"
+needs = ["bodies", "character", "vehicle", "snapshot"]
+owner_lane = "S9a (port the test off rapier types)"
+notes = "reads rapier types or PhysicsWorld's rapier sets directly"
+
+[[row]]
+path = "crates/regia_framework/tests/notify_bindings.rs"
+kind = "dependent"
+package = "regia_framework"
+run = "--test notify_bindings"
+tag = "alpha"
+needs = ["bodies", "queries", "sensors"]
+owner_lane = "S9a"
+
+[[row]]
+path = "crates/regia_framework/tests/physics_audio.rs"
+kind = "dependent"
+package = "regia_framework"
+run = "--test physics_audio"
+tag = "later"
+needs = ["bodies", "sleeping", "character"]
+owner_lane = "D4 collide-and-slide / 42037i"
+notes = "uses destruction; beyond alpha: character"
+
+[[row]]
+path = "crates/regia_framework/tests/physics_audio_alloc.rs"
+kind = "dependent"
+package = "regia_framework"
+run = "--test physics_audio_alloc"
+tag = "later"
+needs = ["bodies", "sleeping"]
+owner_lane = "S9b"
+notes = "uses destruction"
+
+[[row]]
+path = "crates/regia_framework/tests/presentation_physics.rs"
+kind = "dependent"
+package = "regia_framework"
+run = "--test presentation_physics"
+tag = "alpha"
+needs = ["bodies", "heightfield", "snapshot"]
+owner_lane = "S9a"
+
+[[row]]
+path = "crates/regia_framework/tests/property_physics_step.rs"
+kind = "dependent"
+package = "regia_framework"
+run = "--test property_physics_step"
+tag = "alpha"
+needs = ["bodies"]
+owner_lane = "S9a"
+
+[[row]]
+path = "crates/regia_framework/tests/ragdoll.rs"
+kind = "dependent"
+package = "regia_framework"
+run = "--test ragdoll"
+tag = "rapier-only"
+needs = ["bodies", "ragdoll", "character"]
+owner_lane = "S9a (port the test off rapier types)"
+notes = "reads rapier types or PhysicsWorld's rapier sets directly"
+
+[[row]]
+path = "crates/regia_framework/tests/ragdoll_active.rs"
+kind = "dependent"
+package = "regia_framework"
+run = "--test ragdoll_active"
+tag = "rapier-only"
+needs = ["bodies", "joints-d6", "ragdoll"]
+owner_lane = "S9a (port the test off rapier types)"
+notes = "reads rapier types or PhysicsWorld's rapier sets directly; uses pd controller"
+
+[[row]]
+path = "crates/regia_framework/tests/ragdoll_polish.rs"
+kind = "dependent"
+package = "regia_framework"
+run = "--test ragdoll_polish"
+tag = "rapier-only"
+needs = ["bodies", "joints-core", "joints-d6", "ragdoll", "snapshot"]
+owner_lane = "S9a (port the test off rapier types)"
+notes = "reads rapier types or PhysicsWorld's rapier sets directly"
+
+[[row]]
+path = "crates/regia_framework/tests/ragdoll_stepping.rs"
+kind = "dependent"
+package = "regia_framework"
+run = "--test ragdoll_stepping"
+tag = "rapier-only"
+needs = ["bodies", "joints-d6", "ragdoll", "character"]
+owner_lane = "S9a (port the test off rapier types)"
+notes = "reads rapier types or PhysicsWorld's rapier sets directly"
+
+[[row]]
+path = "crates/regia_framework/tests/traversal.rs"
+kind = "dependent"
+package = "regia_framework"
+run = "--test traversal"
+tag = "later"
+needs = ["bodies", "heightfield", "queries", "sensors", "character", "snapshot"]
+owner_lane = "D4 collide-and-slide / 42037i"
+notes = "beyond alpha: character"
+
+[[row]]
+path = "crates/regia_framework/tests/traversal_conformance.rs"
+kind = "dependent"
+package = "regia_framework"
+run = "--test traversal_conformance"
+tag = "later"
+needs = ["bodies", "character"]
+owner_lane = "D4 collide-and-slide / 42037i"
+notes = "beyond alpha: character"
+
+[[row]]
+path = "crates/regia_framework/tests/traversal_nav.rs"
+kind = "dependent"
+package = "regia_framework"
+run = "--test traversal_nav"
+tag = "later"
+needs = ["bodies", "character"]
+owner_lane = "D4 collide-and-slide / 42037i"
+notes = "beyond alpha: character"
+
+[[row]]
+path = "crates/regia_framework/tests/traversal_net.rs"
+kind = "dependent"
+package = "regia_framework"
+run = "--test traversal_net"
+tag = "later"
+needs = ["bodies", "queries", "sensors", "character"]
+owner_lane = "D4 collide-and-slide / 42037i"
+notes = "beyond alpha: character"
+
+[[row]]
+path = "crates/regia_framework/tests/vehicle_ai.rs"
+kind = "dependent"
+package = "regia_framework"
+run = "--test vehicle_ai"
+tag = "later"
+needs = ["bodies", "vehicle"]
+owner_lane = "S9b (vehicles)"
+notes = "beyond alpha: vehicle"
+
+[[row]]
+path = "crates/regia_framework/tests/vehicle_ai_alloc.rs"
+kind = "dependent"
+package = "regia_framework"
+run = "--test vehicle_ai_alloc"
+tag = "later"
+needs = ["bodies", "vehicle"]
+owner_lane = "S9b (vehicles)"
+notes = "beyond alpha: vehicle"
+
+[[row]]
+path = "crates/regia_framework/tests/vehicle_feedback.rs"
+kind = "dependent"
+package = "regia_framework"
+run = "--test vehicle_feedback"
+tag = "later"
+needs = ["bodies", "vehicle"]
+owner_lane = "S9b (vehicles)"
+notes = "beyond alpha: vehicle"
+
+[[row]]
+path = "crates/regia_framework/tests/vehicle_fx.rs"
+kind = "dependent"
+package = "regia_framework"
+run = "--test vehicle_fx"
+tag = "later"
+needs = ["bodies", "vehicle"]
+owner_lane = "S9b (vehicles)"
+notes = "beyond alpha: vehicle"
+
+[[row]]
+path = "crates/regia_procgen/tests/runtime_gaps.rs"
+kind = "dependent"
+package = "regia_procgen"
+run = "--test runtime_gaps"
+tag = "later"
+needs = ["bodies", "mesh", "compound", "queries", "sleeping", "snapshot"]
+owner_lane = "S9b (compound shapes)"
+notes = "beyond alpha: compound"
+
+[[row]]
+path = "crates/regia_procgen/tests/world_lifecycle.rs"
+kind = "dependent"
+package = "regia_procgen"
+run = "--test world_lifecycle"
+tag = "alpha"
+needs = ["bodies", "heightfield", "queries", "sleeping", "snapshot"]
+owner_lane = "S9a"
+
+[[row]]
+path = "crates/regia_procgen/tests/world_overlap_exact.rs"
+kind = "dependent"
+package = "regia_procgen"
+run = "--test world_overlap_exact"
+tag = "alpha"
+needs = ["bodies", "queries"]
+owner_lane = "S9a"
+
+[[row]]
+path = "crates/regia_procgen/tests/world_rays_material.rs"
+kind = "dependent"
+package = "regia_procgen"
+run = "--test world_rays_material"
+tag = "alpha"
+needs = ["bodies"]
+owner_lane = "S9a"
+
+[[row]]
+path = "crates/regia_world/tests/guard.rs"
+kind = "dependent"
+package = "regia_world"
+run = "--test guard"
+tag = "later"
+needs = ["bodies", "heightfield", "sleeping", "vehicle"]
+owner_lane = "S9b (vehicles)"
+notes = "beyond alpha: vehicle"
+
+[[row]]
+path = "samples/arena"
+kind = "sample"
+package = "arena"
+tag = "rapier-only"
+needs = ["bodies", "mesh", "heightfield", "queries", "sensors", "ccd", "sleeping", "joints-core", "joints-d6", "character", "snapshot"]
+owner_lane = "S9a (port the test off rapier types)"
+notes = "reads rapier types or PhysicsWorld's rapier sets directly"
+
+[[row]]
+path = "samples/bike_lab"
+kind = "sample"
+package = "bike_lab"
+tag = "later"
+needs = ["bodies", "vehicle"]
+owner_lane = "S9b (vehicles)"
+notes = "beyond alpha: vehicle"
+
+[[row]]
+path = "samples/flight_lab"
+kind = "sample"
+package = "flight_lab"
+tag = "later"
+needs = ["bodies", "sleeping"]
+owner_lane = "S9b"
+notes = "uses aero"
+
+[[row]]
+path = "samples/nav_world_lab"
+kind = "sample"
+package = "nav_world_lab"
+tag = "later"
+needs = ["bodies", "sleeping", "ragdoll", "vehicle", "snapshot"]
+owner_lane = "S9b (vehicles)"
+notes = "beyond alpha: ragdoll, vehicle"
+
+[[row]]
+path = "samples/physics_lab"
+kind = "sample"
+package = "physics_lab"
+tag = "later"
+needs = ["bodies", "queries", "events", "sleeping", "joints-core", "ragdoll", "character", "debug-draw"]
+owner_lane = "D4 collide-and-slide / 42037i"
+notes = "beyond alpha: ragdoll, character, debug-draw"
+
+[[row]]
+path = "samples/sim_bridge"
+kind = "sample"
+package = "sim_bridge"
+tag = "later"
+needs = ["bodies", "heightfield", "sleeping", "snapshot"]
+owner_lane = "S9b"
+notes = "uses hover"
+
+[[row]]
+path = "samples/stream_world"
+kind = "sample"
+package = "stream_world"
+tag = "rapier-only"
+needs = ["bodies", "heightfield", "sleeping", "vehicle"]
+owner_lane = "S9a (port the test off rapier types)"
+notes = "reads rapier types or PhysicsWorld's rapier sets directly"
+
+[[row]]
+path = "samples/third_person"
+kind = "sample"
+package = "third_person"
+tag = "rapier-only"
+needs = ["bodies", "queries", "sensors", "sleeping", "ragdoll", "character", "vehicle", "snapshot"]
+owner_lane = "S9a (port the test off rapier types)"
+notes = "reads rapier types or PhysicsWorld's rapier sets directly; uses cloth"
+
+[[row]]
+path = "samples/vehicle_lab"
+kind = "sample"
+package = "vehicle_lab"
+tag = "rapier-only"
+needs = ["bodies", "sleeping", "vehicle"]
+owner_lane = "S9a (port the test off rapier types)"
+notes = "reads rapier types or PhysicsWorld's rapier sets directly; uses aero, hover"
+
+[[row]]
+path = "samples/vfx_lab"
+kind = "sample"
+package = "vfx_lab"
+tag = "later"
+needs = ["bodies", "shapes-convex", "heightfield", "queries", "sensors", "sleeping", "character"]
+owner_lane = "D4 collide-and-slide / 42037i"
+notes = "uses destruction, hover; beyond alpha: character"
+
+[[row]]
+path = "crates/regia_physics/tests/phys_v2_determinism.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test phys_v2_determinism"
+tag = "alpha"
+needs = ["bodies", "shapes-convex", "joints-core", "snapshot"]
+owner_lane = "S9a"
+features = ["phys_v2"]
+notes = "phys_v2-only determinism golden: 300 steps twice plus a save/restore detour, one StateHash; the file is empty without the feature"
+
+[[row]]
+path = "crates/regia_physics/tests/phys_v2_edits.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test phys_v2_edits"
+tag = "alpha"
+needs = ["bodies", "shapes-convex", "sleeping"]
+owner_lane = "S9a"
+features = ["phys_v2"]
+notes = "phys_v2-only: mid-run add, remove, teleport, mass, shape and sleep/wake edits through the facade sync systems land on one StateHash and facade digest every run (ADR-15083); the file is empty without the feature"
+
+[[row]]
+path = "crates/regia_physics/tests/phys2_repros.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test phys2_repros"
+tag = "later"
+needs = ["bodies", "shapes-convex", "mesh", "heightfield", "queries", "ccd", "character"]
+owner_lane = "S9a (alpha repros), D4 collide-and-slide (character repros)"
+pending = true
+notes = "the A1 repro suite; lands with the repro-suite branch, re-tag per test once it is on the base"
+
+[[row]]
+path = "crates/regia_physics/tests/prediction_facade.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test prediction_facade"
+tag = "alpha"
+needs = ["bodies", "snapshot"]
+owner_lane = "phys2 prediction with rewind (ADR-14720)"
+notes = "drives a Physics v2 world through PhysicsPrediction; the rapier backend answers unsupported_backend"
+
+[[row]]
+path = "crates/regia_physics/tests/prediction_alloc.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test prediction_alloc"
+tag = "alpha"
+needs = ["bodies", "snapshot"]
+owner_lane = "phys2 prediction with rewind (ADR-14720)"
+notes = "counting allocator: a warm Predictor::step allocates no more than World::step"
+
+[[row]]
+path = "crates/regia_physics/tests/ragdoll_v2_bridge.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test ragdoll_v2_bridge"
+tag = "later"
+needs = ["bodies", "joints-core", "ragdoll"]
+owner_lane = "phys2 ragdolls v2 (ADR-14307)"
+notes = "drives the regia_phys_core ragdoll through the skeleton bridge and RON asset, not the PhysicsWorld facade; beyond alpha: ragdoll"
+
+[[row]]
+path = "crates/regia_physics/tests/solver_bench_scenes.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test solver_bench_scenes"
+tag = "rapier-only"
+needs = ["bodies", "shapes-convex", "queries", "sensors", "ccd", "joints-core", "joints-d6", "vehicle"]
+owner_lane = "phys2 baseline bench (ADR-14148)"
+notes = "builds the solver_baseline bench scenes on the rapier backend and reads rapier handles and poses"
+
+[[row]]
+path = "crates/regia_physics/tests/event_step_order.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test event_step_order"
+tag = "alpha"
+needs = ["bodies", "events", "sensors"]
+owner_lane = "phys2 frame-ordered contact events (ADR-14783)"
+notes = "trigger and contact messages keep step order across a multi-step frame"
+
+[[row]]
+path = "crates/regia_physics/tests/multi_step_frame.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test multi_step_frame"
+tag = "alpha"
+needs = ["bodies"]
+owner_lane = "phys2 step ceilings and even split (ADR-14717)"
+notes = "impulses, forces and teleports across zero- and three-step frames; the step policy setting and the even-split pose"
+
+[[row]]
+path = "crates/regia_physics/tests/query_geometry_facade.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test query_geometry_facade"
+tag = "later"
+needs = ["bodies", "shapes-convex", "compound", "queries", "sensors"]
+owner_lane = "phys2 query-only shapes and query geometry (ADR-14719)"
+notes = "query-only colliders with compound query shapes; beyond alpha: compound"
+
+[[row]]
+path = "crates/regia_physics/tests/solver_schedule_allocations.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test solver_schedule_allocations"
+tag = "alpha"
+needs = ["bodies"]
+owner_lane = "phys2 island substep requests (ADR-14464)"
+notes = "counting allocator: island multiplier inspection, stable priority bands and substep batches add no allocations"
+
+[[row]]
+path = "crates/regia_physics/tests/capture_hook_facade.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test capture_hook_facade"
+tag = "rapier-only"
+needs = ["bodies", "joints-core"]
+owner_lane = "S9a (the phys_core backend forwards set_step_observer and reports its own supported set)"
+features = ["capture"]
+notes = "the per-step capture hook through PhysicsCapture; asserts the rapier backend's supported channel set"
+
+[[row]]
+path = "crates/regia_physics/tests/solver_hooks_facade.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test solver_hooks_facade"
+tag = "later"
+needs = ["bodies"]
+owner_lane = "phys2-v090-facade-destruction-hooks"
+notes = "contact filter and pre-solve hooks through the facade, on both backends"
+
+[[row]]
+path = "crates/regia_physics/tests/sleep_mass_facade.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test sleep_mass_facade"
+tag = "rapier-only"
+needs = ["bodies", "events", "sleeping"]
+owner_lane = "S9a (the phys_core backend emits BodySlept/BodyWoke and settles start-asleep bodies at their first-step pose)"
+notes = "sleep and wake messages and start-asleep bodies through the facade; the first-step settle and message timing are measured on the rapier backend (ADR-14877)"
+
+[[row]]
+path = "crates/regia_physics/tests/multibody_joints.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test multibody_joints"
+tag = "rapier-only"
+needs = ["bodies", "joints-core"]
+owner_lane = "phys2-v090-facade-vehicles-joints"
+notes = "reads the raw multibody joint set (FixedJointBuilder); the phys_v2 backend mirrors multibody joints into core joints, so the fixed-joint hold runs green on both backends"
+
+[[row]]
+path = "crates/regia_physics/tests/vehicle_backend.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test vehicle_backend"
+tag = "later"
+needs = ["bodies", "vehicle"]
+owner_lane = "phys2-v090-facade-vehicles-joints"
+notes = "drives a facade ray-cast Vehicle through the ECS on both backends (accelerate and steer); on phys_v2 the ray-cast impulses flow into the core body and the core solver integrates and resolves the chassis-ground contact"

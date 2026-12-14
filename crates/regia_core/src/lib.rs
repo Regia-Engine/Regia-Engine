@@ -35,6 +35,7 @@ pub use glam;
 pub use ron_fmt::ron_pretty;
 
 pub mod brand;
+pub mod clock;
 pub mod editor_formats;
 pub mod engine_version;
 pub mod flash;
@@ -65,3 +66,6 @@ pub mod version;
 /// the client build (`regia_vfx::crash::SHOCK_FRONT_SPEED` re-exports it) and the server build
 /// (`regia_framework::ground_shock::AIR_SPEED_M_S` reads it) see the same value.
 pub const SPEED_OF_SOUND_M_S: f32 = 343.0;
+
+// Browser clock seam is declared above (`pub mod clock`); native builds retain std::time::Instant.
+mod platform;

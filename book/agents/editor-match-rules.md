@@ -12,7 +12,7 @@ section walks through the same tools.
 | `editor.rules_open` | Opens a project `.rules.ron` (`create: true` starts a new one) and brings the panel forward; refuses to drop unsaved edits. |
 | `editor.rules_set_field` | Writes one field of the open rule set as one undo step, then checks and resolves it. |
 | `editor.rules_save` | Writes the open rule set atomically; refused while it has a problem. |
-| `editor.playlist_edit` | Opens, edits (add, remove, move, set a row, looping) and saves a `.playlist.ron`. |
+| `editor.playlist_edit` | Opens, edits (add, remove, move, set a row including rotation fields, looping, order, no_repeat_last) and saves a `.playlist.ron`. |
 | `editor.match_control` | Starts, pauses, resumes, steps, ends the play-in-editor match; bot seats; the next row. |
 
 `editor.capture_panel { panel: "match_rules" }` (or `"world_settings"`) renders the panel offscreen as a PNG,
@@ -92,11 +92,13 @@ text.
 | `op` | Parameters | Effect |
 |---|---|---|
 | `open` | `path`, `create?`, `discard?` | Opens a project `.playlist.ron` (a new, empty one with `create`). Refused with `match_rules_dirty` while the open playlist has unsaved edits, unless `discard: true`. |
-| `add` | `row: { map_id, mode, options }`, `at?` | Inserts a row (at the end by default). |
+| `add` | `row: { map_id, mode, options, weight?, min_players?, max_players? }`, `at?` | Inserts a row (at the end by default). `weight` defaults to `1`; `min_players` and `max_players` default to `null`. |
 | `remove` | `index` | Removes a row. |
 | `move` | `from`, `to` | Moves a row. |
-| `set_row` | `index`, `row` | Merges the given row fields into the row. |
+| `set_row` | `index`, `row` | Merges the given row fields (`map_id`, `mode`, `options`, `weight`, `min_players`, `max_players`; `null` clears `min_players`/`max_players`) into the row. |
 | `set_looping` | `looping` | Starts over after the last row, or not. |
+| `set_order` | `order` | Sets the rotation order (`"in_order"`, `{ "shuffle": { "seed": u64 } }` or `{ "weighted": { "seed": u64 } }`). |
+| `set_no_repeat_last` | `no_repeat_last` | Sets how many recent rows the rotation avoids repeating (`0..=255`). |
 | `save` | | Writes the file atomically; a playlist with no unsaved edits is not rewritten. |
 
 Every edit is one undo step. Each row is validated against the rule set its `mode` names, with the row's
@@ -107,8 +109,7 @@ the level's own rules. A mode that names no rule set and no skeleton is a game's
 blocking }`; `save` answers `playlist_save_blocked` with `data.problems` while a blocking problem is listed
 or the playlist has no row.
 
-The panel's playlist grid edits each row in place: the map, the mode and the options (JSON text, `{"key":
-"text"}`) each commit on focus loss as one `set_row`, the same op and undo step as the agent's.
+The panel's playlist toolbar edits `Loop`, `Order` (with `Seed` for Shuffle/Weighted) and `No repeat` as the same undoable `set_looping`, `set_order` and `set_no_repeat_last` operations. The playlist grid edits each row in place: the map, the mode, the options (JSON text, `{"key": "text"}`), the weight and the optional min/max player bounds each commit on focus loss as one `set_row`, the same op and undo step as the agent's.
 
 ## Play-in-editor Match strip
 
@@ -195,3 +196,15 @@ Rule-set problems keep their `ruleset_*` codes and refused match inputs keep the
 - Hill and zone boxes draw from the session's board; they are not level entities yet, so they have no box
   handles in the viewport. Place and resize them through `rules.match_objective` (follow-up).
 - A step while paused shows `resumed` and `paused` among its events.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+editor.playlist_edit {"op": "open", "from": 4294967301, "to": 4294967301}
+editor.rules_open
+editor.rules_save
+editor.rules_set_field {"field": "<field>"}
+```

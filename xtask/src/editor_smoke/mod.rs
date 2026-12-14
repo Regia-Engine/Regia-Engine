@@ -353,6 +353,12 @@ type GpuEnv = (Vec<(String, String)>, Vec<String>, String, f64);
 
 /// The environment for the GPU choice, the variables to remove, the mode label and the bar.
 fn gpu_env(args: &EditorSmokeArgs) -> Result<GpuEnv> {
+    gpu_env_for_os(args, std::env::consts::OS)
+}
+
+/// [`gpu_env`] parameterized by `target_os` (`std::env::consts::OS` spellings) so macOS's default
+/// Metal mode is tested on every host (ADR-13682).
+fn gpu_env_for_os(args: &EditorSmokeArgs, target_os: &str) -> Result<GpuEnv> {
     let gpu_vars = [
         "REGIA_GPU_UUID",
         "REGIA_GPU_PCI",
@@ -385,6 +391,14 @@ fn gpu_env(args: &EditorSmokeArgs) -> Result<GpuEnv> {
     }
     if args.windowed {
         return Ok((Vec::new(), Vec::new(), "windowed".into(), CARD_BUDGET_MS));
+    }
+    if target_os == "macos" {
+        return Ok((
+            Vec::new(),
+            gpu_vars.iter().map(|v| (*v).to_owned()).collect(),
+            "metal".into(),
+            CARD_BUDGET_MS,
+        ));
     }
     Ok((
         vec![("VK_LOADER_DRIVERS_SELECT".into(), "*lvp*".into())],
@@ -1979,12 +1993,32 @@ mod tests {
             sample: PathBuf::from("samples/third_person"),
             ..Default::default()
         };
-        let (env, remove, mode, budget) = gpu_env(&args).expect("env");
+        let (env, remove, mode, budget) = gpu_env_for_os(&args, "linux").expect("env");
         assert_eq!(mode, "lavapipe");
         assert!((budget - LAVAPIPE_BUDGET_MS).abs() < f64::EPSILON);
         assert!(
             env.iter()
                 .any(|(k, v)| k == "VK_LOADER_DRIVERS_SELECT" && v == "*lvp*")
+        );
+        assert!(remove.iter().any(|k| k == "REGIA_GPU_UUID"));
+        assert_eq!(
+            gpu_env(&args).expect("host env"),
+            gpu_env_for_os(&args, std::env::consts::OS).expect("host os env")
+        );
+    }
+
+    #[test]
+    fn macos_default_device_is_metal_not_lavapipe() {
+        let args = EditorSmokeArgs {
+            sample: PathBuf::from("samples/third_person"),
+            ..Default::default()
+        };
+        let (env, remove, mode, budget) = gpu_env_for_os(&args, "macos").expect("env");
+        assert_eq!(mode, "metal");
+        assert!((budget - CARD_BUDGET_MS).abs() < f64::EPSILON);
+        assert!(
+            !env.iter().any(|(k, _)| k == "VK_LOADER_DRIVERS_SELECT"),
+            "macOS uses Metal, not a Vulkan lavapipe driver filter"
         );
         assert!(remove.iter().any(|k| k == "REGIA_GPU_UUID"));
     }

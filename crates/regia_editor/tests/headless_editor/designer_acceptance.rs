@@ -730,3 +730,233 @@ fn designer_acceptance_interactive_samples_style_sources_and_copy_dispatch() {
     assert_eq!(std::fs::read(f.0.join(MENU)).expect("undo saved"), before);
     shutdown(editor, client, &f);
 }
+
+/// SP-37: over the real editor socket, generated children from a component instance and a repeat
+/// host copy into the document as ordinary editable nodes; undo/redo restores the generated state;
+/// save/reload round-trips with zero lint errors.
+#[test]
+fn designer_acceptance_copy_to_document_for_generated_children() {
+    let f = designer_fixture();
+    let badge_path = f.0.join("assets/ui/badge.ui.ron");
+    std::fs::create_dir_all(badge_path.parent().expect("ui dir")).expect("ui dir");
+    write_atomic(
+        &badge_path,
+        br##"(
+    version: 12,
+    component: (
+        params: [
+            (name: "caption", type: string, default: "New", targets: [(node: "Caption", property: text)]),
+        ],
+    ),
+    root: (
+        name: "Badge",
+        background: "#263B59",
+        style: (padding: (12, 8, 12, 8), size: (220, 44)),
+        children: [
+            (name: "Caption", text: (spans: ["New"])),
+        ],
+    ),
+)
+"##,
+    )
+    .expect("badge component");
+
+    // With REGIA_COPY_DOC_SHOT=<after.png> the editor keeps its GPU, the test writes
+    // <after>-generated.png (the same document before any copy-to-document) and checks that the
+    // reopened materialized document renders exactly like the generated one.
+    let shot_path = std::env::var_os("REGIA_COPY_DOC_SHOT").map(std::path::PathBuf::from);
+    let (editor, mut client) = if shot_path.is_some() {
+        let editor = Editor::start_with(&f, &[], &[]);
+        editor.event("ready", &f);
+        let client = connect(&f);
+        (editor, client)
+    } else {
+        start_designer(&f)
+    };
+    call(
+        &mut client,
+        "editor.ui_designer_open",
+        json!({"new": true, "path": MENU}),
+    );
+    edit(
+        &mut client,
+        json!({
+            "op": "add",
+            "parent": "/",
+            "node": { "use": "ui/badge.ui.ron", "name": "HeroBadge", "params": { "caption": "Champion" } }
+        }),
+    );
+    edit(
+        &mut client,
+        json!({"op": "add", "parent": "/", "preset": "panel"}),
+    );
+    set(&mut client, "/1", "name", json!("Feed"));
+    edit(
+        &mut client,
+        json!({"op": "add", "parent": "/1", "preset": "text"}),
+    );
+    set(&mut client, "/1/0", "name", json!("Entry"));
+    set(&mut client, "/1/0", "bindings", json!([{ "source": ".title" }]));
+    edit(
+        &mut client,
+        json!({"op": "repeat", "node": "#Feed", "source": "FeedVm.entries", "key": "id"}),
+    );
+    call(
+        &mut client,
+        "editor.ui_designer_preview",
+        json!({
+            "repeat_count": 2,
+            "samples": {
+                "FeedVm.entries[0].title": "First",
+                "FeedVm.entries[1].title": "Second"
+            }
+        }),
+    );
+    call(&mut client, "editor.ui_designer_save", json!({}));
+    let generated_bytes = std::fs::read(f.0.join(MENU)).expect("saved generated");
+    let generated_shot = shot_path
+        .as_ref()
+        .map(|out_path| render_shot(&mut client, &beside(out_path, "generated")));
+
+    // Copy component child to document and edit it.
+    let copied_comp = call(
+        &mut client,
+        "editor.ui_designer_copy_to_document",
+        json!({"node": "#HeroBadge", "child": "#Caption"}),
+    );
+    assert_eq!(copied_comp["kind"], "component");
+    assert_eq!(copied_comp["node"], "/0/0");
+    set(&mut client, "/0/0", "text", json!("Legend"));
+    edit(&mut client, json!({"op": "undo"}));
+    edit(&mut client, json!({"op": "undo"}));
+    // Undo restored the component instance.
+    let instances = call(&mut client, "editor.ui_designer_instances", json!({}));
+    assert_eq!(
+        instances["instances"].as_array().expect("instances").len(),
+        1,
+        "undo restored the component instance: {instances}"
+    );
+    edit(&mut client, json!({"op": "redo"}));
+    let instances = call(&mut client, "editor.ui_designer_instances", json!({}));
+    assert!(
+        instances["instances"].as_array().expect("instances").is_empty(),
+        "redo materialized the component instance: {instances}"
+    );
+
+    // Copy repeat host's generated children to document.
+    let copied_rep = call(
+        &mut client,
+        "editor.ui_designer_copy_to_document",
+        json!({"node": "#Feed", "item": 0}),
+    );
+    assert_eq!(copied_rep["kind"], "repeat");
+    assert_eq!(copied_rep["nodes"], json!(["/1/0", "/1/1"]));
+    let (errors, codes) = lint_codes(&mut client);
+    assert_eq!(errors, 0, "lint errors after copy-to-document: {codes:?}");
+
+    // Undo both materializations before saving materialized state -> byte-for-byte identical.
+    edit(&mut client, json!({"op": "undo"}));
+    edit(&mut client, json!({"op": "undo"}));
+    call(&mut client, "editor.ui_designer_save", json!({}));
+    assert_eq!(
+        std::fs::read(f.0.join(MENU)).expect("restored generated before materialized save"),
+        generated_bytes
+    );
+
+    // Redo both and save the materialized document.
+    edit(&mut client, json!({"op": "redo"}));
+    edit(&mut client, json!({"op": "redo"}));
+    call(&mut client, "editor.ui_designer_save", json!({}));
+    let saved_bytes = std::fs::read(f.0.join(MENU)).expect("saved materialized");
+    assert_ne!(saved_bytes, generated_bytes);
+
+    // Undo both again after saving materialized state -> semantic UiFile and canonical save match.
+    edit(&mut client, json!({"op": "undo"}));
+    edit(&mut client, json!({"op": "undo"}));
+    call(&mut client, "editor.ui_designer_save", json!({}));
+    let restored_text = std::fs::read_to_string(f.0.join(MENU)).expect("restored generated text");
+    let expected_file = regia_ui::parse_ui_ron(
+        std::str::from_utf8(&generated_bytes).expect("utf8"),
+        MENU,
+        &regia_ui::UiMigrators::default(),
+    )
+    .expect("expected generated file");
+    let restored_file = regia_ui::parse_ui_ron(&restored_text, MENU, &regia_ui::UiMigrators::default())
+        .expect("restored generated file");
+    assert_eq!(restored_file, expected_file);
+    call(&mut client, "editor.ui_designer_save", json!({"canonical": true}));
+    assert_eq!(
+        std::fs::read(f.0.join(MENU)).expect("restored canonical generated"),
+        generated_bytes
+    );
+
+    // Redo both, save, and reopen in a fresh editor process.
+    edit(&mut client, json!({"op": "redo"}));
+    edit(&mut client, json!({"op": "redo"}));
+    call(&mut client, "editor.ui_designer_save", json!({}));
+    let final_bytes = std::fs::read(f.0.join(MENU)).expect("final saved");
+    shutdown(editor, client, &f);
+
+    let (editor2, mut client2) = if shot_path.is_some() {
+        let editor = Editor::start_with(&f, &[], &[]);
+        editor.event("ready", &f);
+        let client = connect(&f);
+        (editor, client)
+    } else {
+        start_designer(&f)
+    };
+    // `editor.ui_designer_state` puts the node's fields under `node.fields` (the agent module's
+    // `ui_designer_state`); this block indexed the top level and could never pass.
+    let opened = call(&mut client2, "editor.ui_designer_open", json!({"path": MENU}));
+    let state2 = call(&mut client2, "editor.ui_designer_state", json!({"node": "/0/0"}));
+    assert_eq!(
+        state2["node"]["fields"]["name"],
+        "Caption",
+        "reopened /0/0: {state2}\nopen: {opened}\nfile: {}",
+        std::fs::read_to_string(f.0.join(MENU)).unwrap_or_default()
+    );
+    assert_eq!(state2["node"]["fields"]["text"]["spans"], json!(["Champion"]));
+    let row0 = call(&mut client2, "editor.ui_designer_state", json!({"node": "/1/0"}));
+    assert_eq!(row0["node"]["fields"]["text"]["spans"], json!(["First"]));
+    let row1 = call(&mut client2, "editor.ui_designer_state", json!({"node": "/1/1"}));
+    assert_eq!(row1["node"]["fields"]["text"]["spans"], json!(["Second"]));
+    if let Some(out_path) = &shot_path {
+        let (materialized, materialized_drawn) = render_shot(&mut client2, out_path);
+        let (generated, generated_drawn) = generated_shot.expect("the generated render was captured");
+        assert_eq!(
+            materialized_drawn, generated_drawn,
+            "the materialized document draws as many pixels as the generated one"
+        );
+        assert_eq!(
+            materialized, generated,
+            "the materialized document renders byte for byte like the generated one"
+        );
+    }
+    call(&mut client2, "editor.ui_designer_save", json!({}));
+    assert_eq!(std::fs::read(f.0.join(MENU)).expect("roundtrip"), final_bytes);
+    shutdown(editor2, client2, &f);
+}
+
+/// Renders the open document at 640x360 through `editor.ui_designer_render`, writes the PNG
+/// atomically to `out_path` (it must have drawn something) and returns the bytes with the
+/// `drawn_pixels` count.
+fn render_shot(client: &mut Client, out_path: &std::path::Path) -> (Vec<u8>, u64) {
+    let rendered = call(client, "editor.ui_designer_render", json!({"size": [640, 360]}));
+    let drawn = rendered["drawn_pixels"].as_u64().unwrap_or(0);
+    assert!(drawn > 0, "rendered preview drew pixels: {rendered}");
+    let png = regia_editor::reference::base64_decode(rendered["png_base64"].as_str().expect("png_base64"))
+        .expect("decode png_base64");
+    assert!(png.starts_with(b"\x89PNG"), "valid PNG bytes");
+    if let Some(parent) = out_path.parent() {
+        std::fs::create_dir_all(parent).expect("screenshot parent dir");
+    }
+    write_atomic(out_path, &png).expect("write screenshot");
+    (png, drawn)
+}
+
+/// The file `<stem>-<tag>.<ext>` beside `path`.
+fn beside(path: &std::path::Path, tag: &str) -> std::path::PathBuf {
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("shot");
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("png");
+    path.with_file_name(format!("{stem}-{tag}.{ext}"))
+}

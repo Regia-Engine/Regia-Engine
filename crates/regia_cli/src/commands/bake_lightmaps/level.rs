@@ -307,6 +307,7 @@ mod tests {
                 lux: 1000.0,
             }),
             unwrap: UnwrapMode::Atlas,
+            atlas_size: None,
             seam_budget: None,
             out: None,
             density: 2.0,

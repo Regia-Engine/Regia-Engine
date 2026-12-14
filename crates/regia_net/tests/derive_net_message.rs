@@ -71,6 +71,7 @@ mod hand {
         const CHANNEL: Channel = Channel::Unreliable;
         const ALIGN_TO_VIEW: bool = true;
         const SKIP_PREDICTING_OWNER: bool = true;
+        const WHILE_PAUSED: PausedDelivery = PausedDelivery::Deliver;
         const RATE_LIMIT: Option<RateLimit> = Some(RateLimit {
             count: 10,
             per_ticks: 60,
@@ -185,7 +186,7 @@ mod derived {
 
     #[derive(Clone, Debug, PartialEq, NetMessage)]
     #[net(direction = "broadcast", channel = "unreliable", rate = "10/60")]
-    #[net(align_to_view, skip_predicting_owner = true)]
+    #[net(align_to_view, skip_predicting_owner = true, deliver_while_paused)]
     pub struct Aligned {
         pub n: u32,
     }
@@ -246,6 +247,7 @@ fn same_consts<A: NetMessage, B: NetMessage>() {
     assert_eq!(A::ALWAYS_ADMIT, B::ALWAYS_ADMIT, "{a} vs {b}");
     assert_eq!(A::ALIGN_TO_VIEW, B::ALIGN_TO_VIEW, "{a} vs {b}");
     assert_eq!(A::SKIP_PREDICTING_OWNER, B::SKIP_PREDICTING_OWNER, "{a} vs {b}");
+    assert_eq!(A::WHILE_PAUSED, B::WHILE_PAUSED, "{a} vs {b}");
     assert_eq!(A::VERSION, B::VERSION, "{a} vs {b}");
 }
 

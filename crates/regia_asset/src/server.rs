@@ -240,6 +240,8 @@ fn open_source_roots(project_root: &Path) -> crate::overlay_roots::SourceRoots {
 pub struct AssetServer {
     settings: AssetServerSettings,
     cache_dir: PathBuf,
+    #[cfg(feature = "dev-assets")]
+    dev_source: Option<crate::dev_source::RemoteCache>,
     manifest: AssetManifest,
     meshes: Assets<CpuMesh>,
     images: Assets<CookedImage>,
@@ -264,6 +266,9 @@ pub struct AssetServer {
     generations: HashMap<AssetId, u64>,
     /// Ids whose payload another crate decodes ([`Self::track_external`]).
     external: std::collections::HashSet<AssetId>,
+    /// The payload a hot reload already read to probe its kind, handed to the typed loader so the
+    /// file is read once per reload (KI-TL-016). Set and cleared inside [`Self::reload_id`].
+    prefetched: Option<(AssetId, Prefetched)>,
     /// The forms loaded so far ([`Self::load_forms`]), shared with every [`PayloadReader`].
     forms: Arc<crate::cooked_pack::LoadFormCounters>,
     /// Which chunk each cooked asset lives in (spec 40), for [`Self::unavailable_chunk`].
@@ -298,8 +303,8 @@ impl AssetServer {
     /// in filename order (later paks override earlier when the same `AssetId` appears
     /// in more than one).
     pub fn open(settings: AssetServerSettings) -> Result<Self, AssetLoadError> {
+        crate::access_trace::install_vfs_hook();
         let cache_dir = cooked_cache_dir(&settings.project_root, &settings.platform);
-        let source_roots = open_source_roots(&settings.project_root);
         let manifest = AssetManifest::read_from_cache(&cache_dir)
             .map_err(|e| {
                 AssetLoadError::Cooked(crate::cooked_header::CookedIoError::Io(std::io::Error::other(
@@ -307,10 +312,20 @@ impl AssetServer {
                 )))
             })?
             .unwrap_or_default();
+        Self::open_manifest(settings, cache_dir, manifest)
+    }
 
+    fn open_manifest(
+        settings: AssetServerSettings,
+        cache_dir: PathBuf,
+        manifest: AssetManifest,
+    ) -> Result<Self, AssetLoadError> {
+        let source_roots = open_source_roots(&settings.project_root);
         let mut server = Self {
             settings,
             cache_dir,
+            #[cfg(feature = "dev-assets")]
+            dev_source: None,
             manifest,
             meshes: Assets::new(),
             images: Assets::new(),
@@ -326,6 +341,7 @@ impl AssetServer {
             refused_ids: Arc::default(),
             generations: HashMap::new(),
             external: std::collections::HashSet::new(),
+            prefetched: None,
             forms: Arc::default(),
             chunk_map: None,
             warned_unavailable: std::collections::BTreeSet::new(),
@@ -350,6 +366,60 @@ impl AssetServer {
         server.reindex_manifest();
 
         Ok(server)
+    }
+
+    /// Opens a dev source. Remote reads never fall back to stale local cooked files.
+    /// Pushed ids still read their local override before the remote source.
+    ///
+    /// # Errors
+    /// Local open errors, or failure to fetch/decode the remote manifest.
+    #[cfg(feature = "dev-assets")]
+    pub fn open_with_source(
+        settings: AssetServerSettings,
+        source: crate::dev_source::DevSource,
+    ) -> Result<Self, AssetLoadError> {
+        use crate::dev_source::DevSource;
+        let (cache_dir, manifest, remote) = match source {
+            DevSource::Local(path) => {
+                let manifest = AssetManifest::read_from_cache(&path)
+                    .map_err(|e| std::io::Error::other(e.to_string()))?
+                    .unwrap_or_default();
+                (path, manifest, None)
+            }
+            DevSource::Remote(remote) => (
+                cooked_cache_dir(&settings.project_root, &settings.platform),
+                remote.manifest()?,
+                Some(remote),
+            ),
+        };
+        let mut settings = settings;
+        if remote.is_some() {
+            // A content-less APK may replace an older install that extracted paks. They must
+            // never shadow the opted-in host or affect this launch's availability checks.
+            settings.content_dir = None;
+        }
+        let mut server = Self::open_manifest(settings, cache_dir, manifest)?;
+        server.dev_source = remote;
+        server.reindex_manifest();
+        Ok(server)
+    }
+
+    fn read_cache(&self, id: AssetId) -> std::io::Result<Vec<u8>> {
+        #[cfg(feature = "dev-assets")]
+        if !self.pushed.contains(id)
+            && let Some(remote) = &self.dev_source
+        {
+            return remote.read(id);
+        }
+        crate::load_stats::read_file(self.cache_dir.join(cooked_file_name(id)))
+    }
+
+    fn cache_manifest(&self) -> Option<AssetManifest> {
+        #[cfg(feature = "dev-assets")]
+        if let Some(remote) = &self.dev_source {
+            return remote.manifest().ok();
+        }
+        AssetManifest::read_from_cache(&self.cache_dir).ok().flatten()
     }
 
     /// Scan `content_dir` for `*.fpak` files and mount them. A pak the content manifest lists
@@ -561,6 +631,25 @@ impl AssetServer {
         self.reload_rx = Some(Mutex::new(rx));
     }
 
+    /// Whether cooked reads use an explicitly opted-in remote dev cache.
+    #[must_use]
+    pub fn is_remote_dev_source(&self) -> bool {
+        #[cfg(feature = "dev-assets")]
+        {
+            self.dev_source.is_some()
+        }
+        #[cfg(not(feature = "dev-assets"))]
+        {
+            false
+        }
+    }
+
+    /// A snapshot of the current logical path manifest, including mounted content.
+    #[must_use]
+    pub fn manifest_snapshot(&self) -> AssetManifest {
+        self.manifest.clone()
+    }
+
     /// Current load state for an id (mesh or image attempt).
     pub fn state(&self, id: AssetId) -> LoadState {
         self.load_state.get(&id).cloned().unwrap_or(LoadState::NotLoaded)
@@ -654,7 +743,7 @@ impl AssetServer {
         self.load_state.insert(id, LoadState::Loading);
 
         // Try paks first.
-        if let Some((bytes, pak_name)) = self.read_from_paks(id)? {
+        if let Some((bytes, pak_name)) = self.pak_bytes(id)? {
             match load_mesh_bytes(&bytes) {
                 Ok(loaded) => {
                     self.note_mesh_form(&loaded.header, true);
@@ -674,12 +763,10 @@ impl AssetServer {
         if let Some(e) = self.unavailable_error(id) {
             return Err(e);
         }
-        let path = self.cache_dir.join(cooked_file_name(id));
-        let bytes =
-            crate::load_times::timed_read("cache", || crate::load_stats::read_file(&path)).map_err(|e| {
-                self.load_state.insert(id, LoadState::Failed(e.to_string()));
-                AssetLoadError::Cooked(crate::cooked_header::CookedIoError::Io(e))
-            })?;
+        let bytes = self.cache_bytes(id).map_err(|e| {
+            self.load_state.insert(id, LoadState::Failed(e.to_string()));
+            AssetLoadError::Cooked(crate::cooked_header::CookedIoError::Io(e))
+        })?;
         let loaded = load_mesh_bytes(&bytes).inspect_err(|e| {
             self.load_state.insert(id, LoadState::Failed(e.to_string()));
         })?;
@@ -721,7 +808,7 @@ impl AssetServer {
         self.load_state.insert(id, LoadState::Loading);
 
         // Try paks first. The texture's KTX2 bytes stay a view of the pak entry (no copy).
-        if let Some((bytes, pak_name)) = self.read_from_paks(id)? {
+        if let Some((bytes, pak_name)) = self.pak_bytes(id)? {
             match crate::loader::load_texture_shared(&bytes) {
                 Ok((_header, tex)) => {
                     self.forms.note_texture();
@@ -741,12 +828,10 @@ impl AssetServer {
         if let Some(e) = self.unavailable_error(id) {
             return Err(e);
         }
-        let path = self.cache_dir.join(cooked_file_name(id));
-        let bytes =
-            crate::load_times::timed_read("cache", || crate::load_stats::read_file(&path)).map_err(|e| {
-                self.load_state.insert(id, LoadState::Failed(e.to_string()));
-                AssetLoadError::Cooked(crate::cooked_header::CookedIoError::Io(e))
-            })?;
+        let bytes = self.cache_bytes(id).map_err(|e| {
+            self.load_state.insert(id, LoadState::Failed(e.to_string()));
+            AssetLoadError::Cooked(crate::cooked_header::CookedIoError::Io(e))
+        })?;
         let bytes = PakPayload::from(bytes);
         let (_header, tex) = crate::loader::load_texture_shared(&bytes).inspect_err(|e| {
             self.load_state.insert(id, LoadState::Failed(e.to_string()));
@@ -789,7 +874,7 @@ impl AssetServer {
         self.load_state.insert(id, LoadState::Loading);
 
         // Try paks first.
-        if let Some((bytes, pak_name)) = self.read_from_paks(id)? {
+        if let Some((bytes, pak_name)) = self.pak_bytes(id)? {
             match load_image_bytes(&bytes) {
                 Ok((_header, image)) => {
                     self.forms.note_image();
@@ -809,12 +894,10 @@ impl AssetServer {
         if let Some(e) = self.unavailable_error(id) {
             return Err(e);
         }
-        let path = self.cache_dir.join(cooked_file_name(id));
-        let bytes =
-            crate::load_times::timed_read("cache", || crate::load_stats::read_file(&path)).map_err(|e| {
-                self.load_state.insert(id, LoadState::Failed(e.to_string()));
-                AssetLoadError::Cooked(crate::cooked_header::CookedIoError::Io(e))
-            })?;
+        let bytes = self.cache_bytes(id).map_err(|e| {
+            self.load_state.insert(id, LoadState::Failed(e.to_string()));
+            AssetLoadError::Cooked(crate::cooked_header::CookedIoError::Io(e))
+        })?;
         let (_header, image) = load_image_bytes(&bytes).inspect_err(|e| {
             self.load_state.insert(id, LoadState::Failed(e.to_string()));
         })?;
@@ -872,7 +955,7 @@ impl AssetServer {
         let _slow = regia_core::telemetry::SlowLoad::start("material", &id);
         self.load_state.insert(id, LoadState::Loading);
 
-        if let Some((bytes, pak_name)) = self.read_from_paks(id)? {
+        if let Some((bytes, pak_name)) = self.pak_bytes(id)? {
             match load_material_bytes(&bytes) {
                 Ok((_header, material)) => {
                     let handle = self.materials.insert(id, material);
@@ -895,12 +978,10 @@ impl AssetServer {
         if let Some(e) = self.unavailable_error(id) {
             return Err(e);
         }
-        let path = self.cache_dir.join(cooked_file_name(id));
-        let bytes =
-            crate::load_times::timed_read("cache", || crate::load_stats::read_file(&path)).map_err(|e| {
-                self.load_state.insert(id, LoadState::Failed(e.to_string()));
-                AssetLoadError::Cooked(crate::cooked_header::CookedIoError::Io(e))
-            })?;
+        let bytes = self.cache_bytes(id).map_err(|e| {
+            self.load_state.insert(id, LoadState::Failed(e.to_string()));
+            AssetLoadError::Cooked(crate::cooked_header::CookedIoError::Io(e))
+        })?;
         let (_header, material) = load_material_bytes(&bytes).inspect_err(|e| {
             self.load_state.insert(id, LoadState::Failed(e.to_string()));
         })?;
@@ -944,12 +1025,10 @@ impl AssetServer {
         if let Some(e) = self.unavailable_error(id) {
             return Err(e);
         }
-        let path = self.cache_dir.join(cooked_file_name(id));
-        let bytes =
-            crate::load_times::timed_read("cache", || crate::load_stats::read_file(&path)).map_err(|e| {
-                self.load_state.insert(id, LoadState::Failed(e.to_string()));
-                AssetLoadError::Cooked(crate::cooked_header::CookedIoError::Io(e))
-            })?;
+        let bytes = crate::load_times::timed_read("cache", || self.read_cache(id)).map_err(|e| {
+            self.load_state.insert(id, LoadState::Failed(e.to_string()));
+            AssetLoadError::Cooked(crate::cooked_header::CookedIoError::Io(e))
+        })?;
         let (_header, model) = load_model_bytes(&bytes).inspect_err(|e| {
             self.load_state.insert(id, LoadState::Failed(e.to_string()));
         })?;
@@ -990,6 +1069,26 @@ impl AssetServer {
         read
     }
 
+    /// The pak bytes of `id` for a typed loader: the payload a hot reload already read from a
+    /// pak (`prefetched`), else a pak lookup (a lookup that finds no entry reads nothing).
+    fn pak_bytes(&mut self, id: AssetId) -> Result<Option<(PakPayload, String)>, AssetLoadError> {
+        match self.prefetched.take() {
+            Some((pid, Prefetched::Pak(bytes, pak))) if pid == id => return Ok(Some((bytes, pak))),
+            other => self.prefetched = other,
+        }
+        self.read_from_paks(id)
+    }
+
+    /// The dev-cache bytes of `id` for a typed loader: the payload a hot reload already read
+    /// when it came from the cache, else a counted, timed read.
+    fn cache_bytes(&mut self, id: AssetId) -> std::io::Result<Vec<u8>> {
+        match self.prefetched.take() {
+            Some((pid, Prefetched::Cache(bytes))) if pid == id => return Ok(bytes),
+            other => self.prefetched = other,
+        }
+        crate::load_times::timed_read("cache", || self.read_cache(id))
+    }
+
     /// Listed chunks the startup mount refused, with their code, by chunk name:
     /// `chunk_size_mismatch` (the pak's length is not the content manifest's, ADR-8810; a
     /// truncated pak that does not open counts, ADR-8860) or `chunk_unreadable` (the manifest's
@@ -1018,6 +1117,8 @@ impl AssetServer {
                 .map(|m| (Arc::clone(&m.reader), m.name.clone(), m.order))
                 .collect(),
             cache_dir: self.cache_dir.clone(),
+            #[cfg(feature = "dev-assets")]
+            dev_source: self.dev_source.clone(),
             forms: Arc::clone(&self.forms),
             refused_ids: Arc::clone(&self.refused_ids),
             pushed: Arc::clone(&self.pushed),
@@ -1206,7 +1307,7 @@ impl AssetServer {
         if let Some(e) = self.unavailable_error(id) {
             return Err(e);
         }
-        let bytes = crate::load_stats::read_file(self.cache_dir.join(cooked_file_name(id)))?;
+        let bytes = self.read_cache(id)?;
         self.asset_sources.insert(id, AssetSource::DevCache);
         Ok((bytes, AssetSource::DevCache))
     }
@@ -1237,6 +1338,8 @@ impl AssetServer {
         }
         let prior = self.load_state.get(&id).cloned();
         let result = self.reload_decode(id);
+        // A payload the typed loader did not take (a decode error before it) is not kept.
+        self.prefetched = None;
         if result.is_err()
             && self.is_loaded(id)
             && let Some(prior) = prior
@@ -1282,15 +1385,17 @@ impl AssetServer {
             // An image can become a compressed texture when it grows past the minimum size, and
             // back. Paks first, like `load_image` / `load_texture`: a pak-only image has no cache
             // file. On a successful kind change the id leaves the other slab.
-            let bytes = match self.read_from_paks(id)? {
-                Some((bytes, _)) => Some(bytes.into_vec()),
-                None => crate::load_stats::read_file(self.cache_dir.join(cooked_file_name(id))).ok(),
+            // The probe's read is handed to the loader below, so a reload reads once (KI-TL-016).
+            let fetched = match self.read_from_paks(id)? {
+                Some((bytes, pak)) => Some(Prefetched::Pak(bytes, pak)),
+                None => self.read_cache(id).ok().map(Prefetched::Cache),
             };
-            let now_texture = match &bytes {
+            let now_texture = match fetched.as_ref().map(Prefetched::bytes) {
                 Some(bytes) if crate::loader::load_texture_bytes(bytes).is_ok() => true,
                 Some(bytes) if load_image_bytes(bytes).is_ok() => false,
                 _ => was_texture, // undecodable: the slab's own loader reports the error
             };
+            self.prefetched = fetched.map(|f| (id, f));
             if now_texture {
                 self.load_texture(id)?;
                 self.images.remove(id);
@@ -1300,18 +1405,32 @@ impl AssetServer {
             self.textures.remove(id);
             return Ok(Some(LoadedKind::Image));
         }
-        let path = self.cache_dir.join(cooked_file_name(id));
-        if !path.is_file() {
+        if !self.is_remote_dev_source() && !self.cache_dir.join(cooked_file_name(id)).is_file() {
             return Ok(None);
         }
-        let bytes = crate::load_stats::read_file(&path)?;
-        let kind = if load_mesh_bytes(&bytes).is_ok() {
-            self.load_mesh(id)?;
+        let bytes = match self.read_cache(id) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let probe = if load_mesh_bytes(&bytes).is_ok() {
             LoadedKind::Mesh
         } else if crate::loader::load_texture_bytes(&bytes).is_ok() {
-            self.load_texture(id)?;
             LoadedKind::Texture
         } else if load_material_bytes(&bytes).is_ok() {
+            LoadedKind::Material
+        } else {
+            LoadedKind::Image
+        };
+        // The loader below decodes the bytes just read instead of reading the file again.
+        self.prefetched = Some((id, Prefetched::Cache(bytes)));
+        let kind = if probe == LoadedKind::Mesh {
+            self.load_mesh(id)?;
+            LoadedKind::Mesh
+        } else if probe == LoadedKind::Texture {
+            self.load_texture(id)?;
+            LoadedKind::Texture
+        } else if probe == LoadedKind::Material {
             self.load_material(id)?;
             LoadedKind::Material
         } else {
@@ -1555,10 +1674,7 @@ impl AssetServer {
     /// The path manifest: dev-cache entries, then every mounted pak's entries in mount order
     /// (later paks win).
     fn rebuild_pak_manifest(&mut self) {
-        let cache = AssetManifest::read_from_cache(&self.cache_dir)
-            .ok()
-            .flatten()
-            .unwrap_or_default();
+        let cache = self.cache_manifest().unwrap_or_default();
         let mut entries = cache.entries;
         for pak in &self.mounted_paks {
             merge_manifest(&mut entries, &pak.reader.toc.manifest);
@@ -1571,7 +1687,7 @@ impl AssetServer {
     /// Re-reads the dev cache's path manifest (a live cook may have added assets). Pak entries
     /// mounted at startup keep precedence for their paths.
     pub fn refresh_manifest(&mut self) {
-        let Ok(Some(cache)) = AssetManifest::read_from_cache(&self.cache_dir) else {
+        let Some(cache) = self.cache_manifest() else {
             return;
         };
         let pak_paths: std::collections::HashSet<String> = self
@@ -1711,6 +1827,8 @@ impl Plugin for AssetPlugin {
     fn build(&self, app: &mut App) {
         // `Vfs::mount_pak` reads archives through this crate (ADR-7232).
         crate::vfs_pak::install_vfs_pak_mounts();
+        // `REGIA_ASSET_TRACE` covers platform VFS reads and probes (ADR-11555).
+        crate::access_trace::install_vfs_hook();
         app.init_resource::<crate::data_asset::DataAssets>()
             .init_resource::<crate::engine_source::EngineAssets>();
         app.add_message::<AssetReloaded>()
@@ -1747,7 +1865,14 @@ impl Plugin for AssetPlugin {
             Some(over) => over.apply(self.settings.clone()),
             None => self.settings.clone(),
         };
-        let mut server = match AssetServer::open(settings) {
+        #[cfg(feature = "dev-assets")]
+        let opened = match app.world().get_resource::<crate::dev_source::DevSource>() {
+            Some(source) => AssetServer::open_with_source(settings, source.clone()),
+            None => AssetServer::open(settings),
+        };
+        #[cfg(not(feature = "dev-assets"))]
+        let opened = AssetServer::open(settings);
+        let mut server = match opened {
             Ok(s) => s,
             // Installed content that fails its manifest check ends the app with an error exit
             // code at startup, so a damaged install does not run without its content (ADR-7979).
@@ -2355,6 +2480,8 @@ fn read_checked<'a>(
 pub struct PayloadReader {
     paks: Vec<(Arc<PakReader>, String, Option<u32>)>,
     cache_dir: PathBuf,
+    #[cfg(feature = "dev-assets")]
+    dev_source: Option<crate::dev_source::RemoteCache>,
     forms: Arc<crate::cooked_pack::LoadFormCounters>,
     refused_ids: Arc<HashMap<AssetId, RefusedChunk>>,
     pushed: Arc<crate::push::PushedIds>,
@@ -2376,6 +2503,12 @@ impl PayloadReader {
             )?
         {
             return Ok((bytes, AssetSource::Pak(pak)));
+        }
+        #[cfg(feature = "dev-assets")]
+        if !self.pushed.contains(id)
+            && let Some(remote) = &self.dev_source
+        {
+            return Ok((PakPayload::from(remote.read(id)?), AssetSource::DevCache));
         }
         let bytes = crate::load_stats::read_file(self.cache_dir.join(cooked_file_name(id)))
             .map_err(|e| AssetLoadError::Cooked(crate::cooked_header::CookedIoError::Io(e)))?;
@@ -2442,6 +2575,24 @@ fn note_pak_error(error: &crate::pak::PakError, pak: &str, id: AssetId) {
     };
     let label = format!("{pak} entry {id}");
     regia_core::telemetry::note(regia_core::telemetry::NoteKind::PakCorrupt, &label, offset);
+}
+
+/// A cooked payload a hot reload read to probe its kind ([`AssetServer::reload_id`]).
+enum Prefetched {
+    /// The newest mounted pak's entry, with the pak's name.
+    Pak(PakPayload, String),
+    /// The dev-cache file's bytes (no pak holds the id).
+    Cache(Vec<u8>),
+}
+
+impl Prefetched {
+    /// The payload bytes.
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Pak(bytes, _) => bytes,
+            Self::Cache(bytes) => bytes,
+        }
+    }
 }
 
 #[cfg(test)]

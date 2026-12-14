@@ -235,3 +235,104 @@ fn malformed_declarations_and_type_changing_writes_fail_compile() {
         "bad_value"
     );
 }
+
+#[test]
+fn a_kept_hot_reload_seeds_newly_declared_vars_without_overwriting_or_firing_watches() {
+    let before = r#"(format_version: 2, world: ["score"],
+        entity_vars: [(name: "hp", default: Int(100))],
+        world_vars: [(board: "score", name: "red", default: Int(0))],
+        rules: [
+            (name: "watch_armor", event: BlackboardChanged(key: "armor")),
+            (name: "watch_bonus", event: BlackboardChanged(key: "world/score/bonus")),
+            (name: "watch_ext", event: BlackboardChanged(key: "ext")),
+        ])"#;
+    let after = r#"(format_version: 2, world: ["score", "match"],
+        entity_vars: [
+            (name: "hp", default: Int(100)),
+            (name: "armor", default: Int(25)),
+            (name: "shield", default: Int(10)),
+        ],
+        world_vars: [
+            (board: "score", name: "red", default: Int(0)),
+            (board: "score", name: "bonus", default: Int(5)),
+            (board: "match", name: "round", default: Int(1)),
+        ],
+        rules: [
+            (name: "watch_armor", event: BlackboardChanged(key: "armor")),
+            (name: "watch_bonus", event: BlackboardChanged(key: "world/score/bonus")),
+            (name: "watch_shield", event: BlackboardChanged(key: "shield")),
+            (name: "watch_round", event: BlackboardChanged(key: "world/match/round")),
+            (name: "watch_ext", event: BlackboardChanged(key: "ext")),
+        ])"#;
+    let mut world = World::new();
+    let entity = world
+        .spawn((compile(before).expect("before"), LogicInbox::default()))
+        .id();
+    tick_logic_graphs(&mut world);
+    // Modify existing declared values and write an external watched key before reload.
+    world
+        .get_mut::<Blackboard>(entity)
+        .expect("bb")
+        .insert("hp", BbValue::from(75_i64));
+    world
+        .get_mut::<Blackboard>(entity)
+        .expect("bb")
+        .insert("ext", BbValue::from(1_i64));
+    world
+        .resource_mut::<LogicWorldBlackboards>()
+        .boards
+        .get_mut("score")
+        .expect("score")
+        .insert("red", BbValue::from(9_i64));
+
+    let next = compile(after).expect("after");
+    let mut graph = world.entity_mut(entity).take::<LogicGraph>().expect("graph");
+    let outcome = {
+        let mut ctx = BtContext {
+            world: &mut world,
+            entity,
+            dt: 1.0 / 60.0,
+        };
+        graph.reload(next, &mut ctx)
+    };
+    world.entity_mut(entity).insert(graph);
+    assert_eq!(outcome, LogicReloadOutcome::Kept, "no new Start rule");
+
+    // Newly declared entity and world variables are seeded immediately without overwriting existing values.
+    let bb = world.get::<Blackboard>(entity).expect("entity bb");
+    assert_eq!(bb.get("hp"), Some(&BbValue::from(75_i64)), "existing hp kept");
+    assert_eq!(
+        bb.get("armor"),
+        Some(&BbValue::from(25_i64)),
+        "new entity var seeded"
+    );
+    assert_eq!(
+        bb.get("shield"),
+        Some(&BbValue::from(10_i64)),
+        "new entity var seeded"
+    );
+    let boards = world.resource::<LogicWorldBlackboards>();
+    assert_eq!(boards.boards["score"].get("red"), Some(&BbValue::from(9_i64)));
+    assert_eq!(
+        boards.boards["score"].get("bonus"),
+        Some(&BbValue::from(5_i64)),
+        "new world var on existing board seeded"
+    );
+    assert_eq!(
+        boards.boards["match"].get("round"),
+        Some(&BbValue::from(1_i64)),
+        "new world var on newly declared board seeded"
+    );
+
+    // Seeding raises no BlackboardChanged, while the pre-reload external write still fires.
+    tick_logic_graphs(&mut world);
+    assert_eq!(fires(&world, entity, "watch_armor"), 0, "seed raised no watch");
+    assert_eq!(fires(&world, entity, "watch_bonus"), 0, "seed raised no watch");
+    assert_eq!(fires(&world, entity, "watch_shield"), 0, "seed raised no watch");
+    assert_eq!(fires(&world, entity, "watch_round"), 0, "seed raised no watch");
+    assert_eq!(
+        fires(&world, entity, "watch_ext"),
+        1,
+        "external write made before reload still fires its carried watch"
+    );
+}

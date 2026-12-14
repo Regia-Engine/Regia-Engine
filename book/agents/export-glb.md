@@ -110,3 +110,14 @@ keys are sorted, and PNG encoding is fixed.
 ## Checking the file
 
 Open the `.glb` in any glTF viewer, or import it again: `regia cook` cooks it like any `.glb`.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+Host methods outside the runtime schema (the `agent-examples` check does not read this block):
+
+```text
+asset.export_glb {"out": "<out>"}
+```

@@ -35,6 +35,7 @@ media-encode = ["regia_media/media-encode"]
 lightmap-gpu = ["regia_pt/lightmap-gpu"]
 
 [dependencies]
+regia_project_upgrade = { workspace = true }
 regia_terrain = { workspace = true }
 # `regia engine chunk` and `upgrade-project` for `release-chunks.json` (ADR-8404).
 regia_release_chunks = { workspace = true }

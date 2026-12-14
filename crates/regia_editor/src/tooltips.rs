@@ -124,8 +124,8 @@ impl RichTooltip {
     pub fn for_pref(def: &PrefDef) -> Self {
         let default = def.default.value().to_json();
         Self {
-            title: def.label.to_owned(),
-            description: def.description.to_owned(),
+            title: def.label_text(),
+            description: def.description_text(),
             default_value: Some(clip(default.to_string())),
             shortcut: None,
             agent: Some(format!("editor.prefs_set {{ values: {{ \"{}\": … }} }}", def.key)),
@@ -300,7 +300,8 @@ mod tests {
         let mut keymap = CommandKeymap::default();
         let undo = find("edit.undo").unwrap();
         let tip = RichTooltip::for_command(&undo, &keymap);
-        assert_eq!(tip.shortcut.as_deref(), Some("Ctrl+Z"));
+        // The host's glyphs: `Ctrl+Z` on Linux and Windows, `⌘Z` on macOS (ADR-10152).
+        assert_eq!(tip.shortcut, Some(crate::os_input::host_shortcut("Ctrl+Z")));
         assert_eq!(
             tip.agent.as_deref(),
             Some("editor.command { run: \"edit.undo\" }")
@@ -351,10 +352,8 @@ mod tests {
                 }
             }
             assert_eq!(
-                menu_tooltip(ui, &crate::agent_parity::EDIT_UNDO)
-                    .shortcut
-                    .as_deref(),
-                Some("Alt+Z")
+                menu_tooltip(ui, &crate::agent_parity::EDIT_UNDO).shortcut,
+                Some(crate::os_input::host_shortcut("Alt+Z"))
             );
         })
         .textures_delta
@@ -391,7 +390,8 @@ mod tests {
         }
         assert!(text.contains("Agent: editor.command"), "{text}");
         assert!(text.contains("edit.undo"), "{text}");
-        assert!(text.contains("Shortcut: Ctrl+Z"), "{text}");
+        let shortcut = format!("Shortcut: {}", crate::os_input::host_shortcut("Ctrl+Z"));
+        assert!(text.contains(&shortcut), "{text}");
     }
 
     #[test]

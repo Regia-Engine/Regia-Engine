@@ -49,7 +49,38 @@ bake_query::HeadlessScene	pub struct HeadlessScene { pub world: World, pub entit
 bake_query::HeadlessScene impl Debug	derive(Debug)
 bake_query::gi_entities	pub fn gi_entities(_: &mut World) -> Vec<GiEntity>
 bake_query::spawn_headless	pub fn spawn_headless(_: &SceneFile, _: impl FnOnce(&mut TypeRegistry)) -> Result<HeadlessScene, SceneSpawnError>
+character_capsules	pub mod character_capsules
+character_capsules::BodyCapsule	pub struct BodyCapsule { pub a: Vec3, pub b: Vec3, pub radius: f32 }
+character_capsules::BodyCapsule impl Clone	derive(Clone)
+character_capsules::BodyCapsule impl Copy	derive(Copy)
+character_capsules::BodyCapsule impl Debug	derive(Debug)
+character_capsules::BodyCapsule impl Default	derive(Default)
+character_capsules::BodyCapsule impl PartialEq	derive(PartialEq)
+character_capsules::BodyCapsule::is_usable	pub fn is_usable(&self) -> bool
+character_capsules::BodyCapsule::new	pub fn new(_: Vec3, _: Vec3, _: f32) -> Self
+character_capsules::BodyCapsule::segment_distance	pub fn segment_distance(&self, _: Vec3) -> f32
+character_capsules::CharacterCapsules	pub struct CharacterCapsules { pub capsules: Vec<BodyCapsule> }
+character_capsules::CharacterCapsules impl Clone	derive(Clone)
+character_capsules::CharacterCapsules impl Component	derive(Component)
+character_capsules::CharacterCapsules impl Debug	derive(Debug)
+character_capsules::CharacterCapsules impl Default	derive(Default)
+character_capsules::CharacterCapsules impl PartialEq	derive(PartialEq)
+character_capsules::CharacterCapsules::bounds	pub fn bounds(&self) -> Option<(Vec3, f32)>
+character_capsules::CharacterCapsules::push	pub fn push(&mut self, _: BodyCapsule) -> bool
+character_capsules::MAX_CAPSULES_PER_CHARACTER	pub const MAX_CAPSULES_PER_CHARACTER: usize
 components	pub mod components
+components::CreationOrdinal	pub struct CreationOrdinal(pub u64);
+components::CreationOrdinal impl Clone	derive(Clone)
+components::CreationOrdinal impl Component	derive(Component)
+components::CreationOrdinal impl Copy	derive(Copy)
+components::CreationOrdinal impl Debug	derive(Debug)
+components::CreationOrdinal impl Default	derive(Default)
+components::CreationOrdinal impl Eq	derive(Eq)
+components::CreationOrdinal impl Hash	derive(Hash)
+components::CreationOrdinal impl Ord	derive(Ord)
+components::CreationOrdinal impl PartialEq	derive(PartialEq)
+components::CreationOrdinal impl PartialOrd	derive(PartialOrd)
+components::CreationOrdinal impl Reflect	derive(Reflect)
 components::EditorFolder	pub struct EditorFolder { pub path: String }
 components::EditorFolder impl Clone	derive(Clone)
 components::EditorFolder impl Component	derive(Component)
@@ -151,6 +182,71 @@ cooked::SpawnedRange impl Debug	derive(Debug)
 cooked::SpawnedRange impl Default	derive(Default)
 cooked::cook_scene	pub fn cook_scene(_: &World, _: &SceneFile) -> Result<(CookedScene, Vec<String>), SceneSpawnError>
 cooked::round_trip_cooked	pub fn round_trip_cooked(_: &mut World, _: &SceneFile, _: &SpawnOptions) -> Result<(CookedScene, SpawnedScene), SceneSpawnError>
+entity_data	pub mod entity_data
+entity_data::EMBEDDED_PREFIX	pub const EMBEDDED_PREFIX: &str
+entity_data::EmbeddedAsset	pub struct EmbeddedAsset { pub name: String, pub text: String }
+entity_data::EmbeddedAsset impl Clone	derive(Clone)
+entity_data::EmbeddedAsset impl Debug	derive(Debug)
+entity_data::EmbeddedAsset impl Default	derive(Default)
+entity_data::EmbeddedAsset impl PartialEq	derive(PartialEq)
+entity_data::EmbeddedAsset impl Reflect	derive(Reflect)
+entity_data::EmbeddedAssets	pub struct EmbeddedAssets { pub assets: Vec<EmbeddedAsset> }
+entity_data::EmbeddedAssets impl Clone	derive(Clone)
+entity_data::EmbeddedAssets impl Component	derive(Component)
+entity_data::EmbeddedAssets impl Debug	derive(Debug)
+entity_data::EmbeddedAssets impl Default	derive(Default)
+entity_data::EmbeddedAssets impl PartialEq	derive(PartialEq)
+entity_data::EmbeddedAssets impl Reflect	derive(Reflect)
+entity_data::EmbeddedAssets::free_name	pub fn free_name(&self, _: &str) -> String
+entity_data::EmbeddedAssets::get	pub fn get(&self, _: &str) -> Option<&str>
+entity_data::EmbeddedAssets::resolve	pub fn resolve(&self, _: &str) -> Option<&str>
+entity_data::EntityMetadata	pub struct EntityMetadata { pub entries: Vec<MetadataEntry> }
+entity_data::EntityMetadata impl Clone	derive(Clone)
+entity_data::EntityMetadata impl Component	derive(Component)
+entity_data::EntityMetadata impl Debug	derive(Debug)
+entity_data::EntityMetadata impl Default	derive(Default)
+entity_data::EntityMetadata impl PartialEq	derive(PartialEq)
+entity_data::EntityMetadata impl Reflect	derive(Reflect)
+entity_data::EntityMetadata::free_key	pub fn free_key(&self, _: &str) -> String
+entity_data::EntityMetadata::get	pub fn get(&self, _: &str) -> Option<&MetadataValue>
+entity_data::EntityMetadata::index_of	pub fn index_of(&self, _: &str) -> Option<usize>
+entity_data::EntityMetadata::keys	pub fn keys(&self) -> impl Iterator<Item = &str>
+entity_data::EntityMetadata::remove	pub fn remove(&mut self, _: &str) -> Option<MetadataValue>
+entity_data::EntityMetadata::set	pub fn set(&mut self, _: &str, _: MetadataValue) -> Option<MetadataValue>
+entity_data::METADATA_ENTRIES_MAX	pub const METADATA_ENTRIES_MAX: usize
+entity_data::METADATA_KEY_MAX	pub const METADATA_KEY_MAX: usize
+entity_data::METADATA_TEXT_MAX	pub const METADATA_TEXT_MAX: usize
+entity_data::MetadataEntry	pub struct MetadataEntry { pub key: String, pub value: MetadataValue }
+entity_data::MetadataEntry impl Clone	derive(Clone)
+entity_data::MetadataEntry impl Debug	derive(Debug)
+entity_data::MetadataEntry impl Default	derive(Default)
+entity_data::MetadataEntry impl PartialEq	derive(PartialEq)
+entity_data::MetadataEntry impl Reflect	derive(Reflect)
+entity_data::MetadataType	pub enum MetadataType { Bool, Int, Float, Text, Vec3 }
+entity_data::MetadataType impl Clone	derive(Clone)
+entity_data::MetadataType impl Copy	derive(Copy)
+entity_data::MetadataType impl Debug	derive(Debug)
+entity_data::MetadataType impl Eq	derive(Eq)
+entity_data::MetadataType impl Hash	derive(Hash)
+entity_data::MetadataType impl PartialEq	derive(PartialEq)
+entity_data::MetadataType::ALL	pub const ALL: [Self; 5]
+entity_data::MetadataType::from_name	pub fn from_name(_: &str) -> Option<Self>
+entity_data::MetadataType::name	pub fn name(self) -> &'static str
+entity_data::MetadataValue	pub enum MetadataValue { Bool(bool), Int(i64), Float(f64), Text(String), Vec3(Vec3) }
+entity_data::MetadataValue impl Clone	derive(Clone)
+entity_data::MetadataValue impl Debug	derive(Debug)
+entity_data::MetadataValue impl Default	impl Default for MetadataValue
+entity_data::MetadataValue impl PartialEq	derive(PartialEq)
+entity_data::MetadataValue impl Reflect	derive(Reflect)
+entity_data::MetadataValue::converted	pub fn converted(&self, _: MetadataType) -> Self
+entity_data::MetadataValue::default_of	pub fn default_of(_: MetadataType) -> Self
+entity_data::MetadataValue::display	pub fn display(&self) -> String
+entity_data::MetadataValue::invalid_reason	pub fn invalid_reason(&self) -> Option<&'static str>
+entity_data::MetadataValue::ty	pub fn ty(&self) -> MetadataType
+entity_data::embedded_name	pub fn embedded_name(_: &str) -> Option<&str>
+entity_data::embedded_text	pub fn embedded_text<'w>(_: &'w World, _: Entity, _: &str) -> Option<&'w str>
+entity_data::is_embedded	pub fn is_embedded(_: &str) -> bool
+entity_data::metadata_key_problem	pub fn metadata_key_problem(_: &str) -> Option<&'static str>
 entity_kind!	macro_rules! entity_kind
 floating_origin	pub mod floating_origin
 floating_origin::FloatingOrigin	pub struct FloatingOrigin { .. }
@@ -220,12 +316,12 @@ format::PrefabInstanceData impl Deserialize	derive(Deserialize)
 format::PrefabInstanceData impl PartialEq	derive(PartialEq)
 format::PrefabInstanceData impl Serialize	derive(Serialize)
 format::PrefabInstanceData::plain	pub fn plain(_: SceneAssetRef) -> Self
-format::PrefabOverride	pub struct PrefabOverride { pub target: Guid, pub component: String, pub path: String, pub value: Box<ron::value::RawValue> }
+format::PrefabOverride	pub struct PrefabOverride { pub target: Guid, pub component: String, pub path: String, pub value: Box<ron::value::RawValue>, pub via: Vec<Guid> }
 format::PrefabOverride impl Clone	derive(Clone)
 format::PrefabOverride impl Debug	derive(Debug)
 format::PrefabOverride impl Deserialize	derive(Deserialize)
 format::PrefabOverride impl PartialEq	derive(PartialEq)
-format::PrefabOverride impl Serialize	derive(Serialize)
+format::PrefabOverride impl Serialize	impl Serialize for PrefabOverride
 format::SCENE_FORMAT_VERSION	pub const SCENE_FORMAT_VERSION: u32
 format::SceneAssetRef	pub struct SceneAssetRef(pub Guid);
 format::SceneAssetRef impl Clone	derive(Clone)
@@ -275,9 +371,23 @@ format::migrate_to_latest	pub fn migrate_to_latest(_: &mut SceneFile) -> Result<
 format::scene_migration_sources	pub fn scene_migration_sources() -> Vec<u32>
 format::scene_schema_fingerprint	pub fn scene_schema_fingerprint() -> String
 hierarchy	pub mod hierarchy
+hierarchy::CHILD_ORDER_PATH	pub const CHILD_ORDER_PATH: &str
+hierarchy::ChildOrder	pub struct ChildOrder(pub Vec<String>);
+hierarchy::ChildOrder impl Clone	derive(Clone)
+hierarchy::ChildOrder impl Component	derive(Component)
+hierarchy::ChildOrder impl Debug	derive(Debug)
+hierarchy::ChildOrder impl Default	derive(Default)
+hierarchy::ChildOrder impl Eq	derive(Eq)
+hierarchy::ChildOrder impl PartialEq	derive(PartialEq)
+hierarchy::ChildOrder impl Reflect	derive(Reflect)
 hierarchy::HierarchyCommands	pub use prelude::HierarchyCommands
+hierarchy::apply_child_orders	pub fn apply_child_orders(_: &mut World) -> usize
 hierarchy::despawn_tree	pub fn despawn_tree(_: &mut World, _: Entity) -> bool
 hierarchy::local_under_parent	pub fn local_under_parent(_: &World, _: Entity, _: Option<Entity>) -> crate::transform::Transform
+hierarchy::move_to_sibling_index	pub fn move_to_sibling_index(_: &mut World, _: Entity, _: usize) -> bool
+hierarchy::reorder_ranked	pub fn reorder_ranked(_: &[Entity], _: impl Fn(Entity) -> Option<usize>) -> Vec<Entity>
+hierarchy::set_child_order	pub fn set_child_order(_: &mut World, _: Entity, _: &[Entity])
+hierarchy::sibling_index	pub fn sibling_index(_: &World, _: Entity) -> Option<usize>
 hierarchy::would_create_cycle	pub fn would_create_cycle(_: &World, _: Entity, _: Entity) -> bool
 hlod	pub mod hlod
 hlod::CellProxy	pub struct CellProxy { pub cell: CellCoord, pub min_y: f64, pub max_y: f64, pub bytes: u64 }
@@ -1288,6 +1398,21 @@ level_dir::split_level_file	pub fn split_level_file(_: &Path, _: &Path) -> Resul
 level_dir::upgrade_level_dir	pub fn upgrade_level_dir(_: &Path) -> Result<LevelDirWriteReport, LevelDirError>
 level_dir::write_level_dir	pub fn write_level_dir(_: &Path, _: &SceneFile) -> Result<LevelDirWriteReport, LevelDirError>
 level_dir::write_level_dir_dirty	pub fn write_level_dir_dirty(_: &Path, _: &SceneFile, _: &LevelDirtySet) -> Result<LevelDirWriteReport, LevelDirError>
+level_folders	pub mod level_folders
+level_folders::LEVEL_FOLDERS_PATH	pub const LEVEL_FOLDERS_PATH: &str
+level_folders::LevelFolders	pub struct LevelFolders { pub paths: Vec<String> }
+level_folders::LevelFolders impl Clone	derive(Clone)
+level_folders::LevelFolders impl Debug	derive(Debug)
+level_folders::LevelFolders impl Default	derive(Default)
+level_folders::LevelFolders impl Deserialize	derive(Deserialize)
+level_folders::LevelFolders impl Eq	derive(Eq)
+level_folders::LevelFolders impl PartialEq	derive(PartialEq)
+level_folders::LevelFolders impl Reflect	derive(Reflect)
+level_folders::LevelFolders impl Resource	derive(Resource)
+level_folders::LevelFolders impl Serialize	derive(Serialize)
+level_folders::LevelFolders::from_scene	pub fn from_scene(_: &SceneFile) -> Option<Result<Self, SceneFormatError>>
+level_folders::LevelFolders::new	pub fn new<I, S>(_: I) -> Self where I: IntoIterator<Item = S>, S: Into<String>
+level_folders::LevelFolders::write_to	pub fn write_to(&self, _: &mut SceneFile) -> Result<(), SceneFormatError>
 level_variant	pub mod level_variant
 level_variant::EntityMark	pub enum EntityMark { Base, Overridden, Added }
 level_variant::EntityMark impl Clone	derive(Clone)
@@ -1473,7 +1598,7 @@ prefab::MAX_NESTING_DEPTH	pub const MAX_NESTING_DEPTH: u32
 prefab::NestedPrefab	pub struct NestedPrefab { pub asset: Guid, pub instance: PrefabInstanceData }
 prefab::NestedPrefab impl Clone	derive(Clone)
 prefab::NestedPrefab impl Debug	derive(Debug)
-prefab::OverrideEntry	pub struct OverrideEntry { pub target: u128, pub component: String, pub path: String, pub value: String }
+prefab::OverrideEntry	pub struct OverrideEntry { pub target: u128, pub component: String, pub path: String, pub value: String, pub via: Vec<u128> }
 prefab::OverrideEntry impl Clone	derive(Clone)
 prefab::OverrideEntry impl Debug	derive(Debug)
 prefab::OverrideEntry impl Default	derive(Default)
@@ -2609,3 +2734,224 @@ weather::WeatherAir impl Default	derive(Default)
 weather::WeatherAir impl PartialEq	derive(PartialEq)
 weather::WeatherAir impl Reflect	derive(Reflect)
 weather::WeatherAir impl Resource	derive(Resource)
+wind_field	pub mod wind_field
+wind_field::CANOPY_CELL_DEFAULT_M	pub const CANOPY_CELL_DEFAULT_M: f32
+wind_field::CANOPY_EDGE_SOLIDITY	pub const CANOPY_EDGE_SOLIDITY: f32
+wind_field::CanopyMap	pub struct CanopyMap { pub origin_m: [f32; 2], pub cell_m: f32, pub width: u32, pub depth: u32, pub height_m: Vec<f32>, pub density: Vec<f32> }
+wind_field::CanopyMap impl Clone	derive(Clone)
+wind_field::CanopyMap impl Debug	derive(Debug)
+wind_field::CanopyMap impl Default	derive(Default)
+wind_field::CanopyMap impl PartialEq	derive(PartialEq)
+wind_field::CanopyMap::add_plant	pub fn add_plant(&mut self, _: f32, _: f32, _: f32, _: f32)
+wind_field::CanopyMap::at	pub fn at(&self, _: f32, _: f32) -> Option<(f32, f32)>
+wind_field::CanopyMap::is_valid	pub fn is_valid(&self) -> bool
+wind_field::CanopyMap::open	pub fn open(_: [f32; 2], _: f32, _: u32, _: u32) -> Self
+wind_field::GEOMETRY_CELL_DEFAULT_M	pub const GEOMETRY_CELL_DEFAULT_M: f32
+wind_field::GustFront	pub struct GustFront { pub spawn_tick: u64, pub origin_m: [f32; 2], pub direction: [f32; 2], pub speed_m_per_s: f32, pub strength_m_per_s: f32, pub lateral_extent_m: f32, pub rise_m: f32, pub decay_m: f32 }
+wind_field::GustFront impl Clone	derive(Clone)
+wind_field::GustFront impl Copy	derive(Copy)
+wind_field::GustFront impl Debug	derive(Debug)
+wind_field::GustFront impl PartialEq	derive(PartialEq)
+wind_field::GustFront impl Reflect	derive(Reflect)
+wind_field::GustFront::distance_at	pub fn distance_at(&self, _: u64, _: f32) -> Option<f32>
+wind_field::GustFront::peak_tick_at	pub fn peak_tick_at(&self, _: [f32; 2], _: f32) -> Option<u64>
+wind_field::GustFront::spent_tick_at	pub fn spent_tick_at(&self, _: [f32; 2], _: f32, _: f32) -> u64
+wind_field::HeightGrid	pub struct HeightGrid { pub origin_m: [f32; 2], pub cell_m: f32, pub width: u32, pub depth: u32, pub heights_m: Vec<f32> }
+wind_field::HeightGrid impl Clone	derive(Clone)
+wind_field::HeightGrid impl Debug	derive(Debug)
+wind_field::HeightGrid impl Default	derive(Default)
+wind_field::HeightGrid impl PartialEq	derive(PartialEq)
+wind_field::HeightGrid::bilinear	pub fn bilinear(&self, _: f32, _: f32) -> Option<f32>
+wind_field::HeightGrid::centre	pub fn centre(&self, _: u32, _: u32) -> [f32; 2]
+wind_field::HeightGrid::filled	pub fn filled(_: [f32; 2], _: f32, _: u32, _: u32, _: f32) -> Self
+wind_field::HeightGrid::from_fn	pub fn from_fn(_: [f32; 2], _: f32, _: u32, _: u32, _: impl Fn(f32, f32) -> f32) -> Self
+wind_field::HeightGrid::is_valid	pub fn is_valid(&self) -> bool
+wind_field::HeightGrid::nearest	pub fn nearest(&self, _: f32, _: f32) -> Option<f32>
+wind_field::HeightGrid::raise_box	pub fn raise_box(&mut self, _: [f32; 2], _: [f32; 2], _: f32)
+wind_field::PoseNodeQuery	pub type PoseNodeQuery<'w, 's> = Query<'w, 's, (Option<&'static Transform>, Option<&'static GlobalTransform>, Option<&'static ChildOf>)>
+wind_field::RoughnessMap	pub struct RoughnessMap { pub origin_m: [f32; 2], pub cell_m: f32, pub width: u32, pub depth: u32, pub z0_m: Vec<f32>, pub default_m: f32 }
+wind_field::RoughnessMap impl Clone	derive(Clone)
+wind_field::RoughnessMap impl Debug	derive(Debug)
+wind_field::RoughnessMap impl Default	impl Default for RoughnessMap
+wind_field::RoughnessMap impl PartialEq	derive(PartialEq)
+wind_field::RoughnessMap impl Reflect	derive(Reflect)
+wind_field::RoughnessMap::z0_at	pub fn z0_at(&self, _: f32, _: f32) -> f32
+wind_field::SHELTER_ENTRY_FLOATS	pub const SHELTER_ENTRY_FLOATS: usize
+wind_field::SHELTER_HILL_MAX	pub const SHELTER_HILL_MAX: f32
+wind_field::SHELTER_MIN_SPEED	pub const SHELTER_MIN_SPEED: f32
+wind_field::SHELTER_QUIET_END_H	pub const SHELTER_QUIET_END_H: f32
+wind_field::SHELTER_QUIET_SPEED	pub const SHELTER_QUIET_SPEED: f32
+wind_field::SHELTER_RECOVERY_H	pub const SHELTER_RECOVERY_H: f32
+wind_field::SHELTER_SECTORS	pub const SHELTER_SECTORS: usize
+wind_field::SHELTER_WAKE_MAX	pub const SHELTER_WAKE_MAX: f32
+wind_field::ShelterInputs	pub struct ShelterInputs { pub terrain: HeightGrid, pub geometry: Option<HeightGrid>, pub canopy: Option<CanopyMap>, pub settings: ShelterSettings, pub generation: u64 }
+wind_field::ShelterInputs impl Clone	derive(Clone)
+wind_field::ShelterInputs impl Debug	derive(Debug)
+wind_field::ShelterInputs impl Default	derive(Default)
+wind_field::ShelterInputs impl PartialEq	derive(PartialEq)
+wind_field::ShelterInputs impl Resource	derive(Resource)
+wind_field::ShelterInputs::build	pub fn build(&self) -> WindShelter
+wind_field::ShelterJob	pub struct ShelterJob { .. }
+wind_field::ShelterJob impl Default	derive(Default)
+wind_field::ShelterJob impl Resource	derive(Resource)
+wind_field::ShelterJob.builds	pub builds: u64
+wind_field::ShelterJob::running	pub fn running(&self) -> bool
+wind_field::ShelterSettings	pub struct ShelterSettings { pub cell_m: f32, pub scan_min_m: f32, pub scan_max_m: f32, pub step_m: f32 }
+wind_field::ShelterSettings impl Clone	derive(Clone)
+wind_field::ShelterSettings impl Copy	derive(Copy)
+wind_field::ShelterSettings impl Debug	derive(Debug)
+wind_field::ShelterSettings impl Default	impl Default for ShelterSettings
+wind_field::ShelterSettings impl PartialEq	derive(PartialEq)
+wind_field::ShelterTable	pub struct ShelterTable { pub origin_m: [f32; 2], pub cell_m: f32, pub width: u32, pub depth: u32, pub ground_m: Vec<f32>, pub entries: Vec<f32> }
+wind_field::ShelterTable impl Clone	derive(Clone)
+wind_field::ShelterTable impl Debug	derive(Debug)
+wind_field::ShelterTable impl Default	derive(Default)
+wind_field::ShelterTable impl PartialEq	derive(PartialEq)
+wind_field::ShelterTable::build	pub fn build(_: &HeightGrid, _: Option<&HeightGrid>, _: Option<&CanopyMap>, _: ShelterSettings) -> Option<Self>
+wind_field::ShelterTable::corners	pub fn corners(&self, _: f32, _: f32) -> Option<[(usize, f32); 4]>
+wind_field::ShelterTable::entry	pub fn entry(&self, _: usize, _: usize) -> &[f32]
+wind_field::ShelterTable::ground_at	pub fn ground_at(&self, _: f32, _: f32) -> Option<f32>
+wind_field::ShelterTable::is_valid	pub fn is_valid(&self) -> bool
+wind_field::SourceQuery	pub type SourceQuery<'w, 's> = Query<'w, 's, (Entity, &'static WindSource)>
+wind_field::WIND_AIR_DENSITY	pub const WIND_AIR_DENSITY: f32
+wind_field::WIND_BLAST_FRONT_SPEED_M_PER_S	pub const WIND_BLAST_FRONT_SPEED_M_PER_S: f32
+wind_field::WIND_DEFAULT_ROUGHNESS_M	pub const WIND_DEFAULT_ROUGHNESS_M: f32
+wind_field::WIND_DEFAULT_SEED	pub const WIND_DEFAULT_SEED: u64
+wind_field::WIND_GUSTS_MAX	pub const WIND_GUSTS_MAX: usize
+wind_field::WIND_OCTAVE_WAVELENGTH_M	pub const WIND_OCTAVE_WAVELENGTH_M: [f32; 3]
+wind_field::WIND_PACK_GUST_BASE	pub const WIND_PACK_GUST_BASE: usize
+wind_field::WIND_PACK_GUST_WORDS	pub const WIND_PACK_GUST_WORDS: usize
+wind_field::WIND_PACK_HEADER_WORDS	pub const WIND_PACK_HEADER_WORDS: usize
+wind_field::WIND_PACK_MAPS_BASE	pub const WIND_PACK_MAPS_BASE: usize
+wind_field::WIND_PACK_MAPS_WORDS	pub const WIND_PACK_MAPS_WORDS: usize
+wind_field::WIND_PACK_OCTAVE_BASE	pub const WIND_PACK_OCTAVE_BASE: usize
+wind_field::WIND_PACK_OCTAVE_WORDS	pub const WIND_PACK_OCTAVE_WORDS: usize
+wind_field::WIND_PACK_SOURCE_BASE	pub const WIND_PACK_SOURCE_BASE: usize
+wind_field::WIND_PACK_SOURCE_WORDS	pub const WIND_PACK_SOURCE_WORDS: usize
+wind_field::WIND_PACK_WORDS	pub const WIND_PACK_WORDS: usize
+wind_field::WIND_REFERENCE_HEIGHT_M	pub const WIND_REFERENCE_HEIGHT_M: f32
+wind_field::WIND_SOURCES_DEFAULT_LIMIT	pub const WIND_SOURCES_DEFAULT_LIMIT: u32
+wind_field::WIND_SOURCES_HARD_LIMIT	pub const WIND_SOURCES_HARD_LIMIT: u32
+wind_field::WindAutoSources	pub struct WindAutoSources { pub sources: Vec<WindSourceInstance> }
+wind_field::WindAutoSources impl Clone	derive(Clone)
+wind_field::WindAutoSources impl Debug	derive(Debug)
+wind_field::WindAutoSources impl Default	derive(Default)
+wind_field::WindAutoSources impl PartialEq	derive(PartialEq)
+wind_field::WindAutoSources impl Resource	derive(Resource)
+wind_field::WindField	pub struct WindField { pub seed: u64, pub tick_hz: f32, pub tick: u64, pub mean_m_per_s: [f32; 2], pub off: bool, pub gustiness: f32, pub turbulence_override: Option<f32>, pub gustiness_override: Option<f32>, pub ground_height_m: f32, pub canopy_height_m: f32, pub canopy_attenuation: f32, pub roughness: RoughnessMap, pub gusts: Vec<GustFront>, pub dropped_gusts: u64, pub focus_m: [f32; 3], pub max_sources: u32, pub sources: Vec<WindSourceInstance>, pub dropped_sources: u64, pub dropped_sources_last_tick: u32, pub shelter: WindShelter }
+wind_field::WindField impl Clone	derive(Clone)
+wind_field::WindField impl Debug	derive(Debug)
+wind_field::WindField impl Default	impl Default for WindField
+wind_field::WindField impl PartialEq	derive(PartialEq)
+wind_field::WindField impl Reflect	derive(Reflect)
+wind_field::WindField impl Resource	derive(Resource)
+wind_field::WindField::canopy_at	pub fn canopy_at(&self, _: f32, _: f32) -> (f32, f32)
+wind_field::WindField::effective_gustiness	pub fn effective_gustiness(&self) -> f32
+wind_field::WindField::frame	pub fn frame(&self, _: u64) -> WindFrame<'_>
+wind_field::WindField::ground_at	pub fn ground_at(&self, _: f32, _: f32) -> f32
+wind_field::WindField::mean_speed	pub fn mean_speed(&self) -> f32
+wind_field::WindField::pack_maps	pub fn pack_maps(&self) -> Vec<f32>
+wind_field::WindField::push_gust	pub fn push_gust(&mut self, _: GustFront) -> bool
+wind_field::WindField::retire_spent_gusts	pub fn retire_spent_gusts(&mut self)
+wind_field::WindField::sample	pub fn sample(&self, _: [f32; 3], _: u64) -> WindSample
+wind_field::WindField::set_shelter	pub fn set_shelter(&mut self, _: WindShelter)
+wind_field::WindField::set_sources	pub fn set_sources(&mut self, _: Vec<WindSourceInstance>)
+wind_field::WindField::shelter_at	pub fn shelter_at(&self, _: [f32; 3]) -> (f32, f32)
+wind_field::WindField::turbulence_intensity	pub fn turbulence_intensity(&self) -> f32
+wind_field::WindField::with_mean	pub fn with_mean(_: [f32; 2]) -> Self
+wind_field::WindFieldAdvance	pub struct WindFieldAdvance;
+wind_field::WindFieldAdvance impl Clone	derive(Clone)
+wind_field::WindFieldAdvance impl Copy	derive(Copy)
+wind_field::WindFieldAdvance impl Debug	derive(Debug)
+wind_field::WindFieldAdvance impl Eq	derive(Eq)
+wind_field::WindFieldAdvance impl Hash	derive(Hash)
+wind_field::WindFieldAdvance impl PartialEq	derive(PartialEq)
+wind_field::WindFieldAdvance impl SystemSet	derive(SystemSet)
+wind_field::WindFieldPlugin	pub struct WindFieldPlugin;
+wind_field::WindFieldPlugin impl Default	derive(Default)
+wind_field::WindFieldPlugin impl Plugin	impl Plugin for WindFieldPlugin
+wind_field::WindFrame	pub struct WindFrame<'a> { .. }
+wind_field::WindFrame impl Clone	derive(Clone)
+wind_field::WindFrame impl Debug	derive(Debug)
+wind_field::WindFrame.gusts	pub gusts: Vec<WindGustTick>
+wind_field::WindFrame.mean	pub mean: [f32; 2]
+wind_field::WindFrame.octaves	pub octaves: [WindOctave; 3]
+wind_field::WindFrame.off	pub off: bool
+wind_field::WindFrame.shelter_blend	pub shelter_blend: (u32, u32, f32)
+wind_field::WindFrame.sigma	pub sigma: f32
+wind_field::WindFrame.sources	pub sources: Vec<WindSourceTick>
+wind_field::WindFrame.tick	pub tick: u64
+wind_field::WindFrame::pack	impl<'a> WindFrame<'a>: pub fn pack(&self) -> Vec<u32>
+wind_field::WindFrame::sample	impl<'a> WindFrame<'a>: pub fn sample(&self, _: [f32; 3]) -> WindSample
+wind_field::WindFrame::turbulence_unit	impl<'a> WindFrame<'a>: pub fn turbulence_unit(&self, _: [f32; 3]) -> [f32; 3]
+wind_field::WindGustTick	pub struct WindGustTick { pub origin: [f32; 2], pub direction: [f32; 2], pub front_m: f32, pub lateral_m: f32, pub rise_m: f32, pub decay_m: f32, pub strength: f32 }
+wind_field::WindGustTick impl Clone	derive(Clone)
+wind_field::WindGustTick impl Copy	derive(Copy)
+wind_field::WindGustTick impl Debug	derive(Debug)
+wind_field::WindGustTick impl Default	derive(Default)
+wind_field::WindGustTick impl PartialEq	derive(PartialEq)
+wind_field::WindOctave	pub struct WindOctave { pub inv_wavelength: f32, pub weight: f32, pub blend: f32, pub offset: [f32; 3], pub lattice_shift: [i32; 3], pub keys_a: [u32; 3], pub keys_b: [u32; 3] }
+wind_field::WindOctave impl Clone	derive(Clone)
+wind_field::WindOctave impl Copy	derive(Copy)
+wind_field::WindOctave impl Debug	derive(Debug)
+wind_field::WindOctave impl Default	derive(Default)
+wind_field::WindOctave impl PartialEq	derive(PartialEq)
+wind_field::WindSample	pub struct WindSample { pub velocity: [f32; 3], pub turbulence: f32, pub gusting: f32 }
+wind_field::WindSample impl Clone	derive(Clone)
+wind_field::WindSample impl Copy	derive(Copy)
+wind_field::WindSample impl Debug	derive(Debug)
+wind_field::WindSample impl Default	derive(Default)
+wind_field::WindSample impl PartialEq	derive(PartialEq)
+wind_field::WindSample::ZERO	pub const ZERO: Self
+wind_field::WindSample::velocity_vec3	pub fn velocity_vec3(&self) -> Vec3
+wind_field::WindShelter	pub struct WindShelter { pub table: Option<Arc<ShelterTable>>, pub canopy: Option<Arc<CanopyMap>>, pub generation: u64 }
+wind_field::WindShelter impl Clone	derive(Clone)
+wind_field::WindShelter impl Debug	derive(Debug)
+wind_field::WindShelter impl Default	derive(Default)
+wind_field::WindShelter impl PartialEq	derive(PartialEq)
+wind_field::WindShelter::canopy_at	pub fn canopy_at(&self, _: f32, _: f32) -> Option<(f32, f32)>
+wind_field::WindShelter::factors	pub fn factors(&self, _: [f32; 3], _: (u32, u32, f32), _: f32) -> (f32, f32)
+wind_field::WindSource	pub struct WindSource { pub kind: WindSourceKind, pub gameplay: bool }
+wind_field::WindSource impl Clone	derive(Clone)
+wind_field::WindSource impl Component	derive(Component)
+wind_field::WindSource impl Copy	derive(Copy)
+wind_field::WindSource impl Debug	derive(Debug)
+wind_field::WindSource impl Default	derive(Default)
+wind_field::WindSource impl PartialEq	derive(PartialEq)
+wind_field::WindSource impl Reflect	derive(Reflect)
+wind_field::WindSourceInstance	pub struct WindSourceInstance { pub id: u64, pub position: [f32; 3], pub source: WindSource }
+wind_field::WindSourceInstance impl Clone	derive(Clone)
+wind_field::WindSourceInstance impl Copy	derive(Copy)
+wind_field::WindSourceInstance impl Debug	derive(Debug)
+wind_field::WindSourceInstance impl PartialEq	derive(PartialEq)
+wind_field::WindSourceKind	pub enum WindSourceKind { Blast { charge_kg: f32, front_speed_m_per_s: f32, start_tick: u64 }, Rotor { thrust_n: f32, radius_m: f32 }, Vehicle { velocity_m_per_s: Vec3, frontal_area_m2: f32 }, Directional { velocity_m_per_s: Vec3, length_m: f32, radius_m: f32, soft_edge_m: f32 }, Swirl { axis: Vec3, core_radius_m: f32, max_speed_m_per_s: f32, radius_m: f32, half_height_m: f32 }, Radial { strength_m_per_s: f32, radius_m: f32 } }
+wind_field::WindSourceKind impl Clone	derive(Clone)
+wind_field::WindSourceKind impl Copy	derive(Copy)
+wind_field::WindSourceKind impl Debug	derive(Debug)
+wind_field::WindSourceKind impl Default	impl Default for WindSourceKind
+wind_field::WindSourceKind impl PartialEq	derive(PartialEq)
+wind_field::WindSourceKind impl Reflect	derive(Reflect)
+wind_field::WindSourceKind::name	pub fn name(&self) -> &'static str
+wind_field::WindSourceKind::rotor_induced_velocity	pub fn rotor_induced_velocity(_: f32, _: f32) -> f32
+wind_field::WindSourceKind::strength	pub fn strength(&self) -> f32
+wind_field::WindSourceTick	pub struct WindSourceTick { pub kind: u32, pub position: [f32; 3], pub params: [f32; 12] }
+wind_field::WindSourceTick impl Clone	derive(Clone)
+wind_field::WindSourceTick impl Copy	derive(Copy)
+wind_field::WindSourceTick impl Debug	derive(Debug)
+wind_field::WindSourceTick impl Default	derive(Default)
+wind_field::WindSourceTick impl PartialEq	derive(PartialEq)
+wind_field::advance_wind_field	pub fn advance_wind_field(_: Option<Res<FixedTime>>, _: Option<Res<SceneWind>>, _: Option<ResMut<WindField>>, _: Option<ResMut<WindAutoSources>>, _: SourceQuery, _: PoseNodeQuery, _: Commands)
+wind_field::blast_spent_tick	pub fn blast_spent_tick(_: f32, _: f32, _: u64, _: f32) -> u64
+wind_field::canopy_attenuation	pub fn canopy_attenuation(_: f32) -> f32
+wind_field::clamp_z0	pub fn clamp_z0(_: f32) -> f32
+wind_field::entry_factors	pub fn entry_factors(_: &[f32], _: f32) -> (f32, f32)
+wind_field::kaimal_octave_weights	pub fn kaimal_octave_weights() -> [f32; 3]
+wind_field::lowbias32	pub fn lowbias32(_: u32) -> u32
+wind_field::mean_profile_factor	pub fn mean_profile_factor(_: f32, _: f32, _: f32, _: f32) -> f32
+wind_field::rebuild_wind_shelter	pub fn rebuild_wind_shelter(_: Option<Res<ShelterInputs>>, _: Option<ResMut<super::WindField>>, _: ResMut<ShelterJob>)
+wind_field::sector_blend	pub fn sector_blend(_: [f32; 2]) -> (u32, u32, f32)
+wind_field::sector_direction	pub fn sector_direction(_: usize) -> [f32; 2]
+wind_field::value_noise_gradient	pub fn value_noise_gradient(_: [f32; 3], _: u32) -> [f32; 3]
+wind_field::value_noise_gradient_shifted	pub fn value_noise_gradient_shifted(_: [f32; 3], _: [i32; 3], _: u32) -> [f32; 3]
+wind_field::windbreak_speed	pub fn windbreak_speed(_: f32) -> f32
+wind_field::world_translation	pub fn world_translation(_: Entity, _: &PoseNodeQuery<'_, '_>) -> Vec3

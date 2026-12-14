@@ -14,7 +14,7 @@
 //! tracing spans and the standalone runner's measurements.
 
 use crate::broadphase::{
-    BroadBody, BroadphaseConfig, Contact, DetBroadphase, FloorRule, for_each_contact_n2,
+    BroadBody, BroadphaseConfig, DetBroadphase, DiscContact, FloorRule, for_each_contact_n2,
 };
 use crate::float::det_clamp;
 use crate::golden::scenarios::SplitMix64;
@@ -276,7 +276,7 @@ impl ScaleScenario {
         observer.end(SoakPass::Recycling);
         observer.begin(SoakPass::Contacts);
         let contacts = &mut self.contacts;
-        let resolve = |bodies: &mut [BroadBody], contact: Contact| {
+        let resolve = |bodies: &mut [BroadBody], contact: DiscContact| {
             *contacts += 1;
             separate(bodies, contact);
         };
@@ -385,7 +385,7 @@ impl DetScenario for ScaleScenario {
     }
 }
 
-fn separate(bodies: &mut [BroadBody], c: Contact) {
+fn separate(bodies: &mut [BroadBody], c: DiscContact) {
     let distance = math::sqrt(c.dist_sq);
     let (nx, nz) = if distance > 0.0001 {
         (c.dx / distance, c.dz / distance)

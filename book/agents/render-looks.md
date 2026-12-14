@@ -1,12 +1,13 @@
 # Blend order and authored light looks
 
-partner request R59/R62/R68/R69, ADR-11038. These controls are runtime state. The host inserts
+Partner requests R59/R62/R68/R69, ADR-11038. These controls are runtime state. The host inserts
 components after loading a scene; agent changes are not saved into scene files.
 
 `render.looks { entity }` reads the effective inherited `sort_bias`, the entity's
 `spot_lobes` (or null), its `point_falloff` (`mode: physical` or `polynomial` with
-`coefficients` and `reference_distance`) and its material's `fog_mode` (`full`,
-`extinction_only`, `off`, or null without a mesh).
+`coefficients` and `reference_distance`), its material's `fog_mode` (`full`,
+`extinction_only`, `off`, or null without a mesh) and `unlit_fog` (whether the entity
+carries the `UnlitFog` marker).
 
 `render.set_looks` accepts `entity` plus any of:
 
@@ -31,6 +32,14 @@ components after loading a scene; agent changes are not saved into scene files.
   then multiplied by the existing smooth cutoff window. A zero denominator
   saturates at 1e6. `null` restores physical attenuation. The Rust component
   `PointLightFalloff::Polynomial` uses the same fields.
+- `unlit_fog`: boolean (ADR-14510). `true` adds the `UnlitFog` marker to the entity: its mesh
+  draws base × vertex × texture color without lighting, then through the view's fog, so a
+  distant baked-light prop or billboard fades into the haze like the lit world. `fog_mode` then
+  reports the mode a lit surface with that material gets (`full` or `extinction_only`; `off`
+  when the material has `fog: false`), and `material.shading` reports the same. `false` removes
+  the marker. It applies to the entity itself, not its children. On Adreno GPUs the trimmed
+  forward shader leaves the fog out and the surface draws plain unlit (ADR-15016). See
+  [Unlit surfaces in fog](../user-guide/rendering.md#unlit-surfaces-in-fog).
 
 All fields validate before any change. `F0002` means an invalid type, range,
 missing required field, wrong light kind, or feed-owned edit. `F0003` means a
@@ -40,7 +49,12 @@ missing entity. No new error codes are added.
 {"method":"render.set_looks","params":{"entity":4294967301,"sort_bias":-10}}
 {"method":"render.set_looks","params":{"entity":4294967302,"spot_lobes":{"diffuse_color":[1,0.3,0.1],"specular_color":[0.1,0.3,1],"cone_falloff":3}}}
 {"method":"render.set_looks","params":{"entity":4294967303,"point_falloff":{"coefficients":[0,1,0],"reference_distance":1}}}
+{"method":"render.set_looks","params":{"entity":4294967304,"unlit_fog":true}}
 ```
+
+After the `unlit_fog` call, `render.looks {entity}` reports `unlit_fog: true` and, for an
+unlit material with fog on, `fog_mode: full`. With dense fog set (`render.set_fog`), a
+`seeing.screenshot` shows the far surface at the fog color and the near one at its own color.
 
 Check that `render.looks {entity}` reports `sort_bias: -10`, then take a `seeing.screenshot`
 of the overlapping backdrop and letters. A sort-only override keeps its shader
@@ -71,3 +85,12 @@ Offscreen `seeing.screenshot` captures consume these same extracted tables witho
 or texture-target camera (ADR-11067). `render_looks_agent` checks before/edit/reset PNGs for
 blend order, spotlight lobes and point falloff through the dispatcher, with fixed app steps,
 `play.wait_until` and `play.expect`.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One minimal call per method on this page that is not already shown in a fence above:
+
+```json
+render.looks {"entity": 1}
+```

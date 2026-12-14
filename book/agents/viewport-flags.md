@@ -13,11 +13,22 @@ set after every call (no params reads it). Game view hides every helper below.
 |---|---|---|---|
 | Navigation | `navigation` | The world's `regia_nav::NavMesh`: polygon outlines and off-mesh links (ADR-7468) | off |
 | Colliders | `colliders` | Every collider's outline (ADR-7217) | off |
+| Colliders ▸ Selected only | `colliders_selected` | With `colliders` on: only the colliders of the selected entities and their descendants, no contact lines (ADR-13310) | off |
 | Light radii | `light_radii` | Every point light's radius and spot light's cone (ADR-7217) | off |
 | Post volumes | `post_volumes` | Every post volume's shape and blend band (below) | off |
 
 Each entry is registered with the agent-parity scan (`viewport.show_navigation`, `viewport.show_colliders`,
-`viewport.show_light_radii`, `viewport.show_post_volumes`; `editor.actions { panel: "viewport.toolbar" }` lists them).
+`viewport.show_colliders_selected`, `viewport.show_light_radii`, `viewport.show_post_volumes`;
+`editor.actions { panel: "viewport.toolbar" }` lists them).
+
+The collider overlay has three states: none (`colliders: false`), all (`colliders: true`) and selected only
+(`colliders: true, colliders_selected: true`). Selected only reads the selection every frame, so selecting another
+entity moves the outlines with it; with nothing selected it draws nothing. It is view state: it never enters the undo
+stack.
+
+```json
+{ "method": "editor.set_viewport", "params": { "colliders": true, "colliders_selected": true } }
+```
 
 ```json
 { "method": "editor.set_viewport", "params": { "post_volumes": true, "grid": false } }
@@ -181,3 +192,25 @@ row on enables the `ai_debug` gizmo group. Turning the last one off disables tha
 the viewport with every row off does not change layers an agent already set with
 `ai.debug_layers_set`. While the toolbar runs, the editor selection is the overlay's selected
 entity. See [Seeing AI in play](ai.md).
+
+## SP-15 background bake acceptance
+
+The existing async path closes SP-15 (ADR-11154). Queue
+`editor.nav_preview { action: "build", async: true }`, continue issuing editor edits,
+and poll the returned job with `agent.job_status`. The Show menu uses this worker path.
+Omitting `async` keeps the blocking reply. Background builds retain the same
+`nav_preview_too_large` limit; async does not enable larger grids.
+
+`cargo test -p regia_editor --test bg_nav_bake` checks a queued undoable edit before a
+channel-held worker's final counter step, background/blocking public mesh data byte
+equality, and early oversized-input refusal in both async modes. It uses no GPU,
+clock budgets, sleeps, saved mesh format or golden images.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+editor.debug_colors
+```

@@ -106,6 +106,15 @@ pub enum RegistrationKind {
     BuildHook,
     /// A named editor workspace (`<ext>.<workspace>`, ADR-8197).
     EditorWorkspace,
+    /// An editor event handler (`<ext>.<handler>`, ADR-13288).
+    EditorEventHandler,
+    /// An entry that runs once after the editor opens a project (`<ext>.<entry>`, ADR-13288).
+    EditorStartup,
+    /// A localization gather source for the extension's own file format (`<ext>.<source>`,
+    /// ADR-13147).
+    LocGatherSource,
+    /// An asset validator the editor runs with its own (`<ext>.<validator>`, ADR-13370).
+    AssetValidator,
 }
 
 impl RegistrationKind {
@@ -131,6 +140,10 @@ impl RegistrationKind {
             Self::EditorSetting => "editor_setting",
             Self::BuildHook => "build_hook",
             Self::EditorWorkspace => "editor_workspace",
+            Self::EditorEventHandler => "editor_event_handler",
+            Self::EditorStartup => "editor_startup",
+            Self::LocGatherSource => "loc_gather_source",
+            Self::AssetValidator => "asset_validator",
         }
     }
 }
@@ -210,13 +223,16 @@ pub enum ExtensionEvent {
     },
 }
 
-/// A dynamic extension's library and stamp, for `plugin.info`.
+/// A dynamic extension's library, stamp and identity, for `plugin.info`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DynamicRecord {
     /// The unique copy that was loaded.
     pub library: String,
     /// Stamp fields (name, value).
     pub stamp: Vec<(&'static str, String)>,
+    /// Identity record fields (name, value; `identity` is the one-string form
+    /// `<id>@<version>#<hash>`), empty when the host recorded none (ADR-12189).
+    pub identity: Vec<(&'static str, String)>,
 }
 
 /// Content mounts (spec § 3.3.7): read-only roots under `ext://<id>/`.
@@ -1387,6 +1403,18 @@ impl ExtensionRegistry {
         code
     }
 
+    /// Adds an extension created while the host runs (the editor's New extension dialog) to the
+    /// discovered set, so it lists as `available` and `plugin.enable` finds it without a restart.
+    /// Returns `false`, changing nothing, when an extension with the same id was already
+    /// discovered (ADR-13147).
+    pub fn note_discovered(&mut self, found: DiscoveredManifest) -> bool {
+        if self.discovered(&found.manifest.id).is_some() {
+            return false;
+        }
+        self.inputs.discovery.manifests.push(found);
+        true
+    }
+
     /// Removes everything `id` registered; its systems leave at the frame boundary.
     fn withdraw(&mut self, id: &str) {
         let owner = self.owner_for(id);
@@ -1679,6 +1707,7 @@ impl ExtensionRegistry {
             json!({
                 "library": r.library,
                 "stamp": r.stamp.iter().map(|(k, v)| ((*k).to_owned(), Value::String(v.clone()))).collect::<serde_json::Map<_, _>>(),
+                "identity": r.identity.iter().map(|(k, v)| ((*k).to_owned(), Value::String(v.clone()))).collect::<serde_json::Map<_, _>>(),
             })
         });
         let build = match self.build_state(id) {
@@ -2027,11 +2056,15 @@ impl ExtensionPlugin {
 
     /// The plugin a game installs: the project on disk when `project` holds a `Regia.toml` (a
     /// development run), else the set compiled into the binary (a packaged game, every Android
-    /// build).
+    /// build). A development run also discovers the engine's `extensions/` as the editor does,
+    /// under the engine [`discover::dev_engine_dir`] finds (ADR-13370).
     #[must_use]
     pub fn for_game(project: Option<PathBuf>, linked: LinkedExtensions) -> Self {
         match project.filter(|p| p.join("Regia.toml").is_file()) {
-            Some(project) => Self::for_project(project, linked.extensions),
+            Some(project) => {
+                let engine = discover::dev_engine_dir(&project);
+                Self::for_project(project, linked.extensions).with_engine(engine)
+            }
             None => Self::from_inputs(linked.inputs(), linked.extensions.clone()),
         }
     }

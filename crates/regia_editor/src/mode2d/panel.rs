@@ -50,6 +50,7 @@ pub struct PanelState {
 enum Action {
     Active(bool),
     Grid(bool),
+    DimOthers(bool),
     Play(bool),
     ResetClock,
     PickMap,
@@ -313,6 +314,15 @@ fn tile_palette(
             if flips != before {
                 actions.push(Action::Brush(Brush2d::Tile(with_flips(raw, flips))));
             }
+            // Quarter turns rewrite the flip bits, so a scene tile placed with this brush turns too.
+            let left = tr!("ed-mode2d-rotate-brush-left", "Rotate left");
+            if ui.small_button(left).clicked() {
+                actions.push(Action::Brush(Brush2d::Tile(StampOp::RotateCcw.apply_to_gid(raw))));
+            }
+            let right = tr!("ed-mode2d-rotate-brush-right", "Rotate right");
+            if ui.small_button(right).clicked() {
+                actions.push(Action::Brush(Brush2d::Tile(StampOp::RotateCw.apply_to_gid(raw))));
+            }
         });
     }
     let columns = (((ui.available_width() + GAP) / (CELL + GAP)).floor() as u32).max(1);
@@ -324,7 +334,13 @@ fn tile_palette(
     ui.scope(|ui| {
         // Before `show_rows`: it takes its row pitch from the spacing of this `Ui`.
         ui.spacing_mut().item_spacing = egui::vec2(GAP, GAP);
-        let mut area = egui::ScrollArea::vertical().id_salt("mode2d-palette");
+        // The palette takes what is left of the tab: ScrollArea's default 64 px minimum would run
+        // past the tab's bottom edge when the controls above leave less, clipping the last row.
+        // One row stays the floor.
+        let min_height = ui.available_height().clamp(CELL, 64.0);
+        let mut area = egui::ScrollArea::vertical()
+            .id_salt("mode2d-palette")
+            .min_scrolled_height(min_height);
         if let Some(offset) = state.palette_scroll {
             area = area.vertical_scroll_offset(offset);
         }
@@ -388,6 +404,18 @@ fn draw(ui: &mut egui::Ui, mode: &Mode2d, state: &PanelState, actions: &mut Vec<
         let mut grid = mode.grid;
         if ui.checkbox(&mut grid, tr!("ed-mode2d-grid", "Grid")).changed() {
             actions.push(Action::Grid(grid));
+        }
+        // The painted tile layer stands out: the other tile layers draw dimmed.
+        let mut dim = mode.dim_others;
+        if ui
+            .checkbox(&mut dim, tr!("ed-mode2d-dim-other-layers", "Dim other layers"))
+            .on_hover_text(tr!(
+                "ed-mode2d-dim-other-layers-tip",
+                "Draw the tile layers other than the painted one dimmed"
+            ))
+            .changed()
+        {
+            actions.push(Action::DimOthers(dim));
         }
         // Animated tiles: play and pause per pane, back to time zero.
         let mut playing = mode.clock.playing;
@@ -1065,6 +1093,10 @@ fn apply(world: &mut World, action: Action) -> Result<(), Mode2dError> {
             mode.grid = grid;
             Ok(())
         }
+        Action::DimOthers(dim) => {
+            mode.dim_others = dim;
+            Ok(())
+        }
         Action::Play(playing) => {
             mode.clock.playing = playing;
             Ok(())
@@ -1232,7 +1264,8 @@ fn run(ctx: &egui::Context, list: &str, world: &mut World, actions: Vec<Action>)
 
 /// Draws the 2D tab: the map, rules, layer and brush controls, the new-map and tileset-binding
 /// section ([`super::tilemap_new::section_ui`]), the rule editor
-/// ([`super::autotile_editor::section_ui`]), the map cursor and the palette.
+/// ([`super::autotile_editor::section_ui`]), the tileset editor
+/// ([`super::tileset_editor::section_ui`]), the map cursor and the palette.
 pub fn mode2d_panel(ui: &mut egui::Ui, world: &mut World) {
     tiles::sync_textures(ui.ctx(), world);
     world.get_resource_or_insert_with(Mode2d::default);
@@ -1245,9 +1278,12 @@ pub fn mode2d_panel(ui: &mut egui::Ui, world: &mut World) {
         &mut actions,
     );
     run(ui.ctx(), "controls", world, actions);
+    // The front pane's zoom and selection framing (ADR-12771).
+    crate::zoom2d::tab_row(ui, world);
     ui.add_space(4.0);
     super::tilemap_new::section_ui(ui, world);
     super::autotile_editor::section_ui(ui, world);
+    super::tileset_editor::section_ui(ui, world);
     let mut actions = Vec::new();
     let (mode, state) = (world.resource::<Mode2d>(), world.resource::<PanelState>());
     if mode.doc.is_some() {

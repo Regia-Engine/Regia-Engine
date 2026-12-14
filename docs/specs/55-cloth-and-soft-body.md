@@ -567,7 +567,7 @@ fixtures in `regia_test_utils::unique_temp_dir`.
 - **Android aarch64:** same code; `ClothBudget` 8,192 like every other target (ADR-4764) and LOD 0 default substeps 4 on this target; no heap allocation
   while stepping (per-solver arenas); no 64-bit atomics needed; velocities below `1e-12` are clamped to 0 (avoids
   denormals). Surface loss does not affect cloth; an app pause counts as `Paused`.
-- **macOS** (testing only): same as Linux.
+- **macOS** (a shipping platform, ADR-8821; `crates/regia_platform/src/platform/macos.rs`): same as Linux.
 - **Dependencies:** none. The task pool is already pinned (`bevy_tasks`); the voxel tet method needs no crate.
 
 ## 10. Budgets
@@ -597,7 +597,7 @@ GPU solving; learned or baked cloth; garment resizing across body shapes; hair s
 re-meshed tearing; full two-way coupling; continuous collision against thin triangles; a node-graph cloth authoring
 tool; garment pattern tailoring; garment import beyond glTF; automatic skin-weight transfer from a body to a sim mesh;
 SIMD and multithreaded single-solver stepping; an in-place dynamic vertex buffer in the renderer (replaces the
-per-frame `Arc<CpuMesh>` publish); angle-weighted wind splitting; better tet meshing.
+per-frame `Arc<CpuMesh>` publish); angle-weighted wind splitting; better tet meshing. Parked (O-SPECOUT, ADR-10625).
 
 ## 12. Provenance
 

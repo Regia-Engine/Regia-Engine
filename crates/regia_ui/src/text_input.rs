@@ -12,13 +12,14 @@
 //! | Home / End | start / end of the visual line (whole text in a single-line field), drawn at the line's visual start / end edge (right / left in a right-to-left paragraph) |
 //! | Ctrl+Home / Ctrl+End | start / end of the text |
 //! | Shift + any move | extend the selection |
-//! | Backspace / Delete | delete the selection or one grapheme cluster; Ctrl deletes a word; at a bidi run boundary the first press moves the caret next to that grapheme |
+//! | Backspace / Delete | delete the selection or one grapheme cluster; Ctrl deletes a word; at a bidi run boundary the first press moves the caret next to that grapheme. While a composition is open, Backspace and Delete edit that composition and leave the committed text alone |
 //! | Ctrl+A, Ctrl+C, Ctrl+X, Ctrl+V | select all, copy, cut, paste (through [`UiClipboard`]) |
 //! | Ctrl+Z, Ctrl+Shift+Z or Ctrl+Y | undo, redo (typing coalesces per word) |
 //! | Enter | single-line: `Submitted`; multi-line: new line (Ctrl+Enter submits) |
 //!
-//! Pointer: a press places the caret (Shift extends the selection) and focuses the input, dragging
-//! selects, a double click selects the word, a triple click the line (the whole text in a
+//! Pointer: a press places the caret (Shift extends the selection) and focuses the input, unless
+//! the field carries [`crate::focus::FocusMode::None`]. Dragging selects, a double click selects
+//! the word, a triple click the line (the whole text in a
 //! single-line field). Carets and hit tests come from the shaped glyph clusters
 //! ([`crate::text::CaretMap`]). A field with a definite width and height scrolls its content to
 //! keep the caret visible (single-line horizontally; multi-line wraps and scrolls vertically).
@@ -52,7 +53,7 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use crate::clipboard::UiClipboard;
 use crate::color::UiColor;
-use crate::focus::FocusState;
+use crate::focus::{FocusMode, FocusState};
 use crate::interaction::{UiEvent, UiEventKind, UiModifiers, UiPointer, UiValue};
 use crate::layout::LayoutDirty;
 use crate::localization::Localization;
@@ -705,6 +706,31 @@ impl TextInput {
         true
     }
 
+    /// Deletes one grapheme of the open composition. `forward` is Delete; otherwise Backspace.
+    /// The composition cursor stays on the boundary the deletion opened. Returns whether a
+    /// grapheme was removed.
+    fn edit_preedit(&mut self, forward: bool) -> bool {
+        let at = match self.preedit_cursor {
+            Some((_, end)) => char_floor(&self.preedit, end),
+            None => self.preedit.len(),
+        };
+        let (from, to) = if forward {
+            (at, next_grapheme(&self.preedit, at))
+        } else {
+            (prev_grapheme(&self.preedit, at), at)
+        };
+        if from == to {
+            return false;
+        }
+        self.preedit.replace_range(from..to, "");
+        self.preedit_cursor = if self.preedit.is_empty() {
+            None
+        } else {
+            Some((from, from))
+        };
+        true
+    }
+
     /// Applies one pressed key with `mods` held. `map` is the caret map of the displayed text
     /// (vertical moves and line edges use it; without one, logical lines are used).
     pub(crate) fn apply_key(
@@ -770,6 +796,24 @@ impl TextInput {
                     self.hint_line_edge(end, map);
                 }
                 KeyEffect::moved()
+            }
+            // A composition is not committed text. Backspace and Delete edit that composition
+            // and leave the characters on either side of the caret alone. The press is not an
+            // edit of the field, so it does not join the field's undo run.
+            "backspace" | "delete" if !self.preedit.is_empty() => {
+                if self.read_only {
+                    return KeyEffect::default();
+                }
+                if word {
+                    self.preedit.clear();
+                    self.preedit_cursor = None;
+                    return KeyEffect::moved();
+                }
+                if self.edit_preedit(lower == "delete") {
+                    KeyEffect::moved()
+                } else {
+                    KeyEffect::default()
+                }
             }
             "backspace" | "delete" => {
                 let forward = lower == "delete";
@@ -1614,7 +1658,12 @@ pub fn ui_text_inputs(world: &mut World) {
             continue;
         }
         if !was_dragging {
-            focus_node(world, entity);
+            let blocked = world
+                .get::<FocusMode>(entity)
+                .is_some_and(|mode| !mode.accepts_click());
+            if !blocked {
+                focus_node(world, entity);
+            }
         }
         let (Some(place), Some(p)) = (placement(world, entity), cursor) else {
             continue;

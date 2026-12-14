@@ -82,8 +82,8 @@ pub fn touching_contact_points(
         return;
     };
     for &collider in body.colliders() {
-        for pair in world.narrow_phase.contact_pairs_with(collider) {
-            if !pair.has_any_active_contact() {
+        for pair in world.contact_pairs_with(collider) {
+            if !pair.active {
                 continue;
             }
             let ours_first = pair.collider1 == collider;
@@ -102,44 +102,66 @@ pub fn touching_contact_points(
                 continue;
             };
             let (t, r) = from_rapier_pose(own.position());
-            for manifold in pair.manifolds() {
-                for point in &manifold.points {
-                    if point.dist > TOUCH_TOLERANCE {
-                        continue; // predicted, not touching
-                    }
-                    let local = if ours_first {
-                        point.local_p1
-                    } else {
-                        point.local_p2
-                    };
-                    out.push(t + r * from_rapier_vec3(local));
+            for point in pair.points() {
+                if point.dist > TOUCH_TOLERANCE {
+                    continue; // predicted, not touching
                 }
+                let local = if ours_first {
+                    point.local_p1
+                } else {
+                    point.local_p2
+                };
+                out.push(t + r * local);
             }
         }
     }
 }
 
 /// The torque (N·m) of the drive on `entity`'s joint in the last step: the length of the three axes' torques, zero
-/// with no drive. `substep_dt` is the step divided by the solver iterations the joint's bodies ran: rapier writes back
-/// the last substep's impulses.
+/// with no drive. On the rapier backend `substep_dt` is the step divided by the solver iterations, because rapier
+/// writes back the last substep's impulses. On the phys_v2 backend the core already reports N·m for the step, and
+/// `substep_dt` is unused; a joint with no angular motor reports zero.
 pub fn joint_drive_torque(world: &PhysicsWorld, entity: Entity, substep_dt: f32) -> f32 {
-    let Some(joint) = world
-        .joint_handles
-        .get(&entity)
-        .and_then(|handle| world.impulse_joints.get(*handle))
-    else {
-        return 0.0;
-    };
-    if substep_dt <= 0.0 {
-        return 0.0;
+    #[cfg(feature = "phys_v2")]
+    {
+        let _ = substep_dt;
+        let Some(&handle) = world.joint_handles.get(&entity) else {
+            return 0.0;
+        };
+        let Some(joint) = world.impulse_joints.get(handle) else {
+            return 0.0;
+        };
+        let driven = ANGULAR_AXES
+            .into_iter()
+            .any(|axis| joint.data.motor(axis).is_some());
+        if !driven {
+            return 0.0;
+        }
+        world
+            .backend
+            .v2
+            .drive_torque(crate::backend::phys_v2::joint_key(handle))
     }
-    let squared: f32 = ANGULAR_AXES
-        .into_iter()
-        .filter_map(|axis| joint.data.motor(axis))
-        .map(|motor| motor.impulse * motor.impulse)
-        .sum();
-    let torque = squared.sqrt() / substep_dt;
-    if torque.is_finite() { torque } else { 0.0 }
+    #[cfg(not(feature = "phys_v2"))]
+    {
+        let Some(joint) = world
+            .joint_handles
+            .get(&entity)
+            .and_then(|handle| world.impulse_joints.get(*handle))
+        else {
+            return 0.0;
+        };
+        if substep_dt <= 0.0 {
+            return 0.0;
+        }
+        let squared: f32 = ANGULAR_AXES
+            .into_iter()
+            .filter_map(|axis| joint.data.motor(axis))
+            .map(|motor| motor.impulse * motor.impulse)
+            .sum();
+        let torque = squared.sqrt() / substep_dt;
+        if torque.is_finite() { torque } else { 0.0 }
+    }
 }
 
 /// Locks (or frees) every axis of `entity`'s body: the solver treats a locked body as infinitely heavy and it does not
@@ -198,8 +220,8 @@ pub fn on_fixed_ground(world: &PhysicsWorld, entity: Entity, exclude: &[Entity])
     };
     let mut touches = false;
     for &collider in body.colliders() {
-        for pair in world.narrow_phase.contact_pairs_with(collider) {
-            if !pair.has_any_active_contact() {
+        for pair in world.contact_pairs_with(collider) {
+            if !pair.active {
                 continue;
             }
             let other = if pair.collider1 == collider {
@@ -331,8 +353,8 @@ pub fn foot_support(world: &PhysicsWorld, entity: Entity, exclude: &[Entity]) ->
     let mut first_handle = None;
     let mut lowest = (u32::MAX, u32::MAX);
     for &collider in body.colliders() {
-        for pair in world.narrow_phase.contact_pairs_with(collider) {
-            if !pair.has_any_active_contact() {
+        for pair in world.contact_pairs_with(collider) {
+            if !pair.active {
                 continue;
             }
             let other = if pair.collider1 == collider {
@@ -344,10 +366,7 @@ pub fn foot_support(world: &PhysicsWorld, entity: Entity, exclude: &[Entity]) ->
             if owner.is_some_and(|e| exclude.contains(&e)) {
                 continue;
             }
-            let touching = pair
-                .manifolds()
-                .iter()
-                .any(|m| m.points.iter().any(|p| p.dist <= TOUCH_TOLERANCE));
+            let touching = pair.points().any(|p| p.dist <= TOUCH_TOLERANCE);
             if !touching {
                 continue;
             }

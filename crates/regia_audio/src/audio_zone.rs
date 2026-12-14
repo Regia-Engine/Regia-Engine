@@ -268,9 +268,9 @@ impl PortalRoute {
         }
     }
 
-    /// The low-pass cutoff that adds the rest of the diffraction loss, Hz: the cutoff at which a
-    /// 12 dB per octave low-pass (the emitter track's filter) loses the 4 kHz band's extra loss
-    /// over the 250 Hz band at 4 kHz (`|H|² = 1 / (1 + (f/fc)⁴)`), clamped to 200..=20 000 Hz.
+    /// The low-pass cutoff that adds the rest of the diffraction loss, Hz. The emitter track's
+    /// filter is a Simper low-pass at resonance 0 (`|H| = 1 / (1 + (f/fc)²)`, −6 dB at the
+    /// cutoff), so the cutoff is `4000 / sqrt(10^(extra/20) − 1)`, clamped to 200..=20 000 Hz.
     /// `None` when the bands lose the same (no extra high-frequency loss).
     #[must_use]
     pub fn diffraction_cutoff_hz(&self) -> Option<f64> {
@@ -278,7 +278,7 @@ impl PortalRoute {
         if !extra.is_finite() || extra < 0.1 {
             return None;
         }
-        let ratio = (10f64.powf(extra / 10.0) - 1.0).powf(0.25);
+        let ratio = (10f64.powf(extra / 20.0) - 1.0).sqrt();
         Some((4000.0 / ratio).clamp(200.0, 20_000.0))
     }
 }
@@ -841,5 +841,144 @@ mod tests {
         let route = field.portal_route(listener, emitter).expect("routed");
         assert_eq!(route.mouth, east);
         assert!((route.path_length - through_east).abs() < 1e-3);
+    }
+
+    /// Steady-state level of `tone_hz` through the emitter track's low-pass, dB.
+    ///
+    /// `build_emitter_track` adds that low-pass with resonance 0. kira implements it as a Simper
+    /// state-variable filter (`vendor/kira/src/effect/filter.rs`): `k = 2.0 - 1.9 * resonance`,
+    /// so resonance 0 is `k = 2`, and the low-pass output is `v2` at mix 1. `Filter::process` is
+    /// private, so the recurrence is copied. Coefficients stay `f64` and the state stays `f32`,
+    /// matching the casts in that function. At `k = 2` the played magnitude is
+    /// `|H|² = 1 / (1 + u²)²` with `u = tan(π f / fs) / tan(π fc / fs)`, which is −6 dB at the
+    /// cutoff, not the −3 dB of `|H|² = 1 / (1 + (f/fc)⁴)`.
+    fn emitter_filter_loss_db(cutoff_hz: f64, tone_hz: f64) -> f64 {
+        const SAMPLE_RATE: f64 = 48_000.0;
+        let g = (std::f64::consts::PI * (cutoff_hz / SAMPLE_RATE).clamp(0.0001, 0.5)).tan();
+        let k = 2.0;
+        let a1 = 1.0 / (1.0 + (g * (g + k)));
+        let a2 = g * a1;
+        let a3 = g * a2;
+        let mut ic1 = 0.0f32;
+        let mut ic2 = 0.0f32;
+        let omega = std::f64::consts::TAU * tone_hz / SAMPLE_RATE;
+        // 4 kHz is 12 samples per cycle at 48 kHz and 250 Hz is 192, so both counts below are
+        // an integer number of cycles of either tone. Settle, then correlate.
+        let settle = 4_800usize;
+        let measure = 9_600usize;
+        let mut sin_acc = 0.0f64;
+        let mut cos_acc = 0.0f64;
+        for n in 0..(settle + measure) {
+            let x = (omega * n as f64).sin() as f32;
+            let v3 = x - ic2;
+            let v1 = (ic1 * (a1 as f32)) + (v3 * (a2 as f32));
+            let v2 = ic2 + (ic1 * (a2 as f32)) + (v3 * (a3 as f32));
+            ic1 = (v1 * 2.0) - ic1;
+            ic2 = (v2 * 2.0) - ic2;
+            if n >= settle {
+                let s = (omega * n as f64).sin();
+                let c = (omega * n as f64).cos();
+                sin_acc += f64::from(v2) * s;
+                cos_acc += f64::from(v2) * c;
+            }
+        }
+        // A unit sine correlates to `measure / 2` on the matching phase, so the amplitude is
+        // `2 / measure` times the length of the correlation.
+        let gain = (sin_acc * sin_acc + cos_acc * cos_acc).sqrt() * 2.0 / measure as f64;
+        20.0 * gain.log10()
+    }
+
+    /// The cutoff must make the emitter's filter lose the 4 kHz band's extra over the 250 Hz
+    /// band, at 4 kHz. `diffraction_gain` already applies the 250 Hz loss; the track filter is
+    /// what adds the rest (`emitters.rs`, the min with `diffraction_cutoff_hz`).
+    #[test]
+    fn the_diffraction_cutoff_loses_the_extra_4_khz_on_the_emitter_filter() {
+        let mut misses = String::new();
+        // The 1 kHz band is reported and not applied (ADR-10256). 0 dB at 250 Hz makes the
+        // extra the 4 kHz figure itself.
+        for extra in [3.0f32, 6.0] {
+            let route = PortalRoute {
+                mouth: Vec3::ZERO,
+                position: Vec3::ZERO,
+                path_length: 1.0,
+                diffraction_db: [0.0, extra * 0.5, extra],
+            };
+            let cutoff = route
+                .diffraction_cutoff_hz()
+                .expect("a darker 4 kHz band sets a cutoff");
+            let at_4k = emitter_filter_loss_db(cutoff, 4_000.0);
+            let at_250 = emitter_filter_loss_db(cutoff, 250.0);
+            let played = at_4k - at_250;
+            let want = -f64::from(extra);
+            if (played - want).abs() >= 0.5 {
+                misses.push_str(&format!(
+                    "extra {extra} dB at cutoff {cutoff:.1} Hz: the emitter filter loses {played:.2} dB \
+                     at 4 kHz over 250 Hz (4 kHz {at_4k:.2} dB, 250 Hz {at_250:.2} dB), want {want:.1}\n"
+                ));
+            }
+        }
+        assert!(
+            misses.is_empty(),
+            "diffraction_cutoff_hz does not match the emitter track filter (Simper SVF, resonance 0):\n{misses}"
+        );
+    }
+
+    /// Steady-state power gain of the emitter track's low-pass at `hz`, dB.
+    ///
+    /// The track is kira's Simper SVF (`FilterMode::LowPass`, resonance 0): `k = 2`, the same
+    /// recurrence as `vendor/kira/src/effect/filter.rs`.
+    fn track_lowpass_db(hz: f64, cutoff_hz: f64, sample_rate: f64) -> f64 {
+        let g = (std::f64::consts::PI * (cutoff_hz / sample_rate).clamp(0.0001, 0.5)).tan();
+        let k = 2.0;
+        let a1 = 1.0 / (1.0 + g * (g + k));
+        let a2 = g * a1;
+        let a3 = g * a2;
+        let mut ic1 = 0.0f64;
+        let mut ic2 = 0.0f64;
+        let step = std::f64::consts::TAU * hz / sample_rate;
+        let mut power_in = 0.0f64;
+        let mut power_out = 0.0f64;
+        let skip = 2_048u32;
+        let keep = 8_192u32;
+        for i in 0..skip + keep {
+            let x = (step * f64::from(i)).sin();
+            let v3 = x - ic2;
+            let v1 = ic1 * a1 + v3 * a2;
+            let v2 = ic2 + ic1 * a2 + v3 * a3;
+            ic1 = 2.0 * v1 - ic1;
+            ic2 = 2.0 * v2 - ic2;
+            if i >= skip {
+                power_in += x * x;
+                power_out += v2 * v2;
+            }
+        }
+        10.0 * (power_out / power_in).log10()
+    }
+
+    /// KI-AU-025 (ADR-10256): `PortalRoute::diffraction_cutoff_hz` is the cutoff at which the
+    /// emitter track's low-pass loses the 4 kHz band's extra diffraction over the 250 Hz band.
+    #[test]
+    fn diffraction_cutoff_matches_the_emitter_lowpass() {
+        let sample_rate = 48_000.0;
+        for extra in [1.0f32, 6.0] {
+            let route = PortalRoute {
+                mouth: Vec3::ZERO,
+                position: Vec3::X,
+                path_length: 1.0,
+                diffraction_db: [4.0, 4.0 + extra * 0.5, 4.0 + extra],
+            };
+            let cutoff = route
+                .diffraction_cutoff_hz()
+                .expect("an extra high-band loss has a cutoff");
+            let at_4k = track_lowpass_db(4_000.0, cutoff, sample_rate);
+            let at_250 = track_lowpass_db(250.0, cutoff, sample_rate);
+            let got = at_250 - at_4k;
+            let want = f64::from(extra);
+            assert!(
+                (got - want).abs() < 0.5,
+                "extra {extra} dB: cutoff {cutoff:.1} Hz loses {got:.2} dB from 250 Hz to 4 kHz \
+                 on the track low-pass, not {want:.2} dB"
+            );
+        }
     }
 }

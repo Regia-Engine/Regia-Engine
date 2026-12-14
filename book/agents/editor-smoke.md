@@ -116,7 +116,7 @@ are unchanged.
 
 | File | Content |
 |---|---|
-| `result.json` | `format_version` 1, `started`, `mode` (`lavapipe`, `card <n>`, `windowed`), `adapter`, `frame_budget_ms`, `command`, `inventory` (counts), `findings`, `steps` (`area`, `kind`, `name`, `outcome` `PASS`/`FAIL`/`SKIP`, `reason`, `time_ms`, `frame_ms`, `call`, `log_excerpt`, `screenshot`), `totals`. |
+| `result.json` | `format_version` 1, `started`, `mode` (`lavapipe`, `metal`, `card <n>`, `windowed`), `adapter`, `frame_budget_ms`, `command`, `inventory` (counts), `findings`, `steps` (`area`, `kind`, `name`, `outcome` `PASS`/`FAIL`/`SKIP`, `reason`, `time_ms`, `frame_ms`, `call`, `log_excerpt`, `screenshot`), `totals`. |
 | `summary.md` | Counts overall and per kind, every FAIL with its log line, screenshot and reproduction command (`cargo xtask editor-smoke --only '<kind:name>'`), the inventory findings, notes, skips with reasons, and the contact-sheet cell lists. |
 | `panels.png`, `menus.png`, `dialogs.png`, `scale200.png`, `light.png` | Contact sheets, six thumbnails a row in run order, a red frame round a failed step. |
 | `shots/` | Every screenshot. |

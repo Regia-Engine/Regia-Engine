@@ -28,6 +28,120 @@ struct GrassLod {
 @group(2) @binding(26) var<uniform> grass_classes: GrassClasses;
 @group(2) @binding(27) var<uniform> grass_lod: GrassLod;
 
+// The trample field and the wind field's gust fronts (spec 141 § 6.4, § 7, ADR-11174); the CPU
+// mirrors are `regia_terrain::grass::trample` (`bend_envelope`) and `grass::blade_response`
+// (`BladeFront::response`). `window.w == 0` and no fronts leave every blade as it was.
+struct GrassTrampleGpu {
+    // origin x, z (texels), side, on (1/0).
+    window: vec4<i32>,
+    // now (ticks relative to the epoch), previous frame (ticks), ticks per second, texel (m).
+    clock: vec4<f32>,
+    // per grass class: hold (s), recovery (s), blade mode (Hz), unused.
+    classes: array<vec4<f32>, 8>,
+    // crushed hold (s), crushed recovery (s), full bend (rad), crushed full bend (rad).
+    crushed: vec4<f32>,
+    // fronts, unused ×3.
+    fronts_meta: vec4<u32>,
+    // now, previous frame (s relative to the epoch), unused ×2.
+    front_clock: vec4<f32>,
+    // three vec4 per front: origin xz, direction xz; spawn s, speed, strength, lateral; rise, decay.
+    fronts: array<vec4<f32>, 24>,
+}
+
+@group(2) @binding(28) var<uniform> grass_trample: GrassTrampleGpu;
+@group(2) @binding(29) var<storage, read> grass_trample_texels: array<u32>;
+
+fn grass_trample_envelope(age_s: f32, hold: f32, recovery: f32) -> f32 {
+    if (age_s < 0.0) {
+        return 0.0;
+    }
+    if (age_s <= hold) {
+        return 1.0;
+    }
+    let rec = max(recovery, 1.0e-3);
+    if (age_s >= hold + 3.0 * rec) {
+        return 0.0;
+    }
+    let zeta = 0.7;
+    let omega = 3.0 / (zeta * rec);
+    let wd = omega * sqrt(1.0 - zeta * zeta);
+    let tau = age_s - hold;
+    return exp(-zeta * omega * tau) * (cos(wd * tau) + zeta * omega / wd * sin(wd * tau));
+}
+
+fn grass_step_response(tau: f32, hz: f32) -> f32 {
+    if (tau <= 0.0) {
+        return 0.0;
+    }
+    let zeta = 0.3;
+    let omega = GRASS_TAU * max(hz, 1.0e-3);
+    let wd = omega * sqrt(1.0 - zeta * zeta);
+    return 1.0 - exp(-zeta * omega * tau) * (cos(wd * tau) + zeta * omega / wd * sin(wd * tau));
+}
+
+// The blade's lean (radians along the returned XZ direction): the trample texel under its root,
+// plus its single-mode response to the gust fronts in flight. `prev` reads the previous frame's
+// clocks (motion vectors).
+fn grass_field_lean(base: vec3<f32>, kind: u32, prev: bool) -> vec2<f32> {
+    var lean = vec2<f32>(0.0);
+    let cls = grass_trample.classes[min(kind, 7u)];
+    let w = grass_trample.window;
+    if (w.w != 0) {
+        let texel = grass_trample.clock.w;
+        let ix = i32(floor(base.x / texel));
+        let iz = i32(floor(base.z / texel));
+        if (ix >= w.x && ix < w.x + w.z && iz >= w.y && iz < w.y + w.z) {
+            let rx = ix % w.z;
+            let rz = iz % w.z;
+            let i = u32(select(rx, rx + w.z, rx < 0) + select(rz, rz + w.z, rz < 0) * w.z);
+            let v = grass_trample_texels[i];
+            let sb = (v >> 8u) & 0xffu;
+            if ((sb & 0x7fu) != 0u) {
+                let now = select(grass_trample.clock.x, grass_trample.clock.y, prev);
+                let age = (now - f32(v >> 16u)) / max(grass_trample.clock.z, 1.0e-3);
+                let crushed = (sb & 0x80u) != 0u;
+                let hold = select(cls.x, grass_trample.crushed.x, crushed);
+                let rec = select(cls.y, grass_trample.crushed.y, crushed);
+                let full = select(grass_trample.crushed.z, grass_trample.crushed.w, crushed);
+                let a = f32(v & 0xffu) / 256.0 * GRASS_TAU;
+                lean = vec2<f32>(cos(a), sin(a)) * (f32(sb & 0x7fu) / 127.0 * full * grass_trample_envelope(age, hold, rec));
+            }
+        }
+    }
+    let count = min(grass_trample.fronts_meta.x, 8u);
+    if (count > 0u) {
+        let t = select(grass_trample.front_clock.x, grass_trample.front_clock.y, prev);
+        var g = vec2<f32>(0.0);
+        for (var f = 0u; f < count; f = f + 1u) {
+            let o = grass_trample.fronts[3u * f];
+            let m = grass_trample.fronts[3u * f + 1u];
+            let e = grass_trample.fronts[3u * f + 2u];
+            let rel = base.xz - o.xy;
+            let along = dot(rel, o.zw);
+            let across = -rel.x * o.w + rel.y * o.z;
+            let lat = exp(-0.5 * (across / max(m.w, 1.0e-3)) * (across / max(m.w, 1.0e-3)));
+            let speed = max(m.y, 1.0e-3);
+            let tau = t - (m.x + (along + 0.5 * e.x) / speed);
+            let hold = (0.5 * e.x + e.y) / speed;
+            let r = m.z * lat * (grass_step_response(tau, cls.z) - grass_step_response(tau - hold, cls.z));
+            g = g + o.zw * (r * 0.06);
+        }
+        let gl = length(g);
+        if (gl > 1.0) {
+            g = g / gl;
+        }
+        lean = lean + g;
+    }
+    return lean;
+}
+
+// Rotates `v` about the vertical through the root toward the horizontal unit `d` by `angle`.
+fn grass_lean_vec(v: vec3<f32>, d: vec2<f32>, angle: f32) -> vec3<f32> {
+    let k = vec3<f32>(d.y, 0.0, -d.x);
+    let c = cos(angle);
+    return v * c + cross(k, v) * sin(angle) + k * (dot(k, v) * (1.0 - c));
+}
+
 struct GrassVtx {
     world: vec3<f32>,
     // Blade face normal, rounded across the width.
@@ -163,8 +277,19 @@ fn grass_blade(inst: GrassInst, vi: u32, time: f32, front: f32, sway_on: bool) -
     let coarse = segments == 1u;
     let tip_angle = min(lean + bend * 1.2, select(2.0, 0.7, coarse));
     let up = vec3<f32>(0.0, 1.0, 0.0);
-    let p1 = base + (up * cos(lean) + dir * sin(lean)) * height * 0.5;
-    let p2 = p1 + (up * cos(tip_angle) + dir * sin(tip_angle)) * height * 0.5;
+    var p1 = base + (up * cos(lean) + dir * sin(lean)) * height * 0.5;
+    var p2 = p1 + (up * cos(tip_angle) + dir * sin(tip_angle)) * height * 0.5;
+    // Trample and gust fronts (spec 141 § 6.4, § 7.1): the blade leans about its root, so its
+    // length is kept.
+    if (sway_on && (grass_trample.window.w != 0 || grass_trample.fronts_meta.x != 0u)) {
+        let fl = grass_field_lean(base, kind, time != grass_params.eye.w);
+        let angle = min(length(fl), 1.55);
+        if (angle > 1.0e-5) {
+            let d = fl / length(fl);
+            p1 = base + grass_lean_vec(p1 - base, d, angle);
+            p2 = base + grass_lean_vec(p2 - base, d, angle);
+        }
+    }
     var ring = j / 2u;
     var side_sign = select(-1.0, 1.0, (j & 1u) == 1u);
     if (j == 2u * segments) {
@@ -330,9 +455,10 @@ fn fs_grass_velocity(in: GrassVelOut) -> @location(0) vec4<f32> {
 
 // @surface-weather-begin
 // The weather response of the ground layer under a blade (`terrain_weather_response`'s porosity,
-// wet scale and snow scale): the layers' roughness blended by the same band weights the ground
-// uses (times the splat packs on the photoreal path), at the ground normal's slope. The layers'
-// textures are not read, so a textured layer's porosity comes from its authored roughness.
+// wet scale and snow scale): the layers' roughness blended by the same weights the ground uses
+// (authored coverage when `layers.count.w < 0`, else procedural bands times cooked splat packs
+// on the photoreal path), at the ground normal's slope. The layers' textures are not read, so a
+// textured layer's porosity comes from its authored roughness.
 fn grass_ground_response(world: vec3<f32>, ground: vec3<f32>, footprint: f32) -> vec4<f32> {
     let slope = acos(clamp(ground.y, -1.0, 1.0));
     let photoreal = material.params0.x >= 0.5;
@@ -340,33 +466,57 @@ fn grass_ground_response(world: vec3<f32>, ground: vec3<f32>, footprint: f32) ->
     // Plain locals, not a `SplatPacks` var (no function-local struct variables, ADR-026).
     var pack_a = vec4<f32>(1.0);
     var pack_b = vec4<f32>(1.0);
-    if (photoreal) {
+    if (photoreal || layers.count.w < 0.0) {
         let packs = splat_packs(world.xz, footprint);
         pack_a = packs.a;
         pack_b = packs.b;
     }
+    var wa = vec4<f32>(0.0);
+    var wb = vec4<f32>(0.0);
     var total = 0.0;
-    var rough = 0.0;
     for (var i = 0; i < count; i++) {
         let slot = layers.slots[i];
         var w = 0.0;
         if (photoreal) {
             let ws = slope_band(slope, slot.slope_alt.x, slot.slope_alt.y, slot.params.y);
             let wl = altitude_band(world.y, slot.slope_alt.z, slot.slope_alt.w, slot.params.y);
-            w = max(ws * wl, 0.0) * pick_weight(pack_a, pack_b, i);
+            w = max(ws * wl, 0.0) * select(pick_weight(pack_a, pack_b, i), 1.0, layers.count.w < 0.0);
         } else {
             let ws = band(slope, slot.slope_alt.x, slot.slope_alt.y, slot.params.y);
-            let wa = band(world.y, slot.slope_alt.z, slot.slope_alt.w, slot.params.y);
-            w = max(ws * wa, 0.0);
+            let wa_band = band(world.y, slot.slope_alt.z, slot.slope_alt.w, slot.params.y);
+            w = max(ws * wa_band, 0.0);
+        }
+        if (i < 4) {
+            wa = with_lane(wa, i, w);
+        } else {
+            wb = with_lane(wb, i - 4, w);
         }
         total += w;
-        rough += w * slot.albedo_roughness.a;
     }
     if (total <= 1e-5) {
-        rough = layers.slots[0].albedo_roughness.a;
+        wa = vec4<f32>(1.0, 0.0, 0.0, 0.0);
+        wb = vec4<f32>(0.0);
         total = 1.0;
     }
-    return terrain_weather_response(world, slope, rough / total, footprint, photoreal);
+    wa = wa / total;
+    wb = wb / total;
+    if (layers.count.w < 0.0) {
+        let composed = compose_painted_weights(wa, wb, pack_a, pack_b);
+        wa = composed.a;
+        wb = composed.b;
+    }
+    var rough = 0.0;
+    var rough_w = 0.0;
+    for (var i = 0; i < count; i++) {
+        let w = pick_weight(wa, wb, i);
+        rough += w * layers.slots[i].albedo_roughness.a;
+        rough_w += w;
+    }
+    if (rough_w <= 1e-5) {
+        rough = layers.slots[0].albedo_roughness.a;
+        rough_w = 1.0;
+    }
+    return terrain_weather_response(world, slope, rough / rough_w, footprint, photoreal);
 }
 
 // A blade under the weather (spec 99 § 6.4, grass stage 3): wetness darkens and glosses it by

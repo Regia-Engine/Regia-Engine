@@ -106,3 +106,14 @@ To check a tag table against the assets that use it, build a registry with `TagR
 call `check_names`, `check_container` or `check_query`; each returns the undeclared or invalid names with the
 source you gave. Tags counted by stack (two sources granting the same tag) are not modeled: a container is a
 set.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+tags.get {"entity": 4294967296}
+tags.list {"prefix": "Combat"}
+tags.validate
+```

@@ -94,3 +94,15 @@ The sounds in `crates/regia_framework/tests/physics_audio.rs` and the agent test
 code** (a decaying click and plain tones), not recordings; a game supplies its own. A loop voice stays where its
 contact began (voices have no position update); the contact point is reported in `pairs`. Debris chunks spawned by
 destruction do not raise contact-force events yet, so they make no impact sounds (ADR-3270 § 7).
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+audio.impacts_set {
+                    "ron": "(format_version: 1, materials: { \"wood\": (impacts: [\"wood_1\", \"wood_2\"]) })",
+                    "seed": 7
+                  }
+```

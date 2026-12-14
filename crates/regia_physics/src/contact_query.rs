@@ -15,14 +15,17 @@
 //!   from the reduced mass (rapier reports only its last substep's impulse in contact-force
 //!   events, so a short impact shows in the velocities, not in the reported force).
 //!
-//! Nothing here allocates. Provenance: the point-velocity formula is textbook rigid-body
-//! kinematics; the manifold fields are rapier3d's public narrow-phase API (Apache-2.0).
+//! The default build reads rapier's narrow phase in place, so nothing here allocates there; the
+//! `phys_v2` build copies the pairs it reads out of the core world's contacts. Provenance: the point-velocity formula is
+//! textbook rigid-body kinematics; the manifold fields are rapier3d's public narrow-phase API
+//! (Apache-2.0).
 
 use regia_core::math::Vec3;
 use regia_ecs::prelude::Entity;
 
-use rapier3d::geometry::{ColliderHandle, ContactPair};
+use rapier3d::geometry::ColliderHandle;
 
+use crate::contact_view::PairRef;
 use crate::convert::{from_rapier_pose, from_rapier_vec3};
 use crate::world::PhysicsWorld;
 
@@ -128,19 +131,19 @@ pub fn contact_sample(world: &PhysicsWorld, a: Entity, b: Entity) -> Option<Cont
         for manifold in pair.manifolds() {
             // A compound collider's manifold points are local to the touching sub-shape.
             let (st, sr) = manifold
-                .subshape_pos1()
-                .map_or((Vec3::ZERO, regia_core::math::Quat::IDENTITY), from_rapier_pose);
+                .subshape1
+                .unwrap_or((Vec3::ZERO, regia_core::math::Quat::IDENTITY));
             let mut used = false;
-            for point in &manifold.points {
+            for point in manifold.points() {
                 if touching_only && point.dist > CONTACT_TOUCH_TOLERANCE {
                     continue; // predicted, not touching
                 }
-                sum += t + r * (st + sr * from_rapier_vec3(point.local_p1));
+                sum += t + r * (st + sr * point.local_p1);
                 points += 1;
                 used = true;
             }
             if used {
-                normal += from_rapier_vec3(manifold.data.normal);
+                normal += manifold.normal;
             }
         }
         if points > 0 {
@@ -168,43 +171,39 @@ pub fn contact_sample(world: &PhysicsWorld, a: Entity, b: Entity) -> Option<Cont
 /// entity with several colliders and no single handle (a tiled terrain's tiles) is found through
 /// the other entity's pairs (a handle lookup alone answers `None` for every contact with
 /// streamed ground).
-fn pair_of(world: &PhysicsWorld, a: Entity, b: Entity) -> Option<(&ContactPair, bool)> {
+fn pair_of(world: &PhysicsWorld, a: Entity, b: Entity) -> Option<(PairRef<'_>, bool)> {
     match (world.collider_handle_of(a), world.collider_handle_of(b)) {
         (Some(handle_a), Some(handle_b)) => {
-            let pair = world.narrow_phase.contact_pair(handle_a, handle_b)?;
-            Some((pair, pair.collider1 == handle_a))
+            let pair = world.contact_pair(handle_a, handle_b)?;
+            let a_first = pair.collider1 == handle_a;
+            Some((pair, a_first))
         }
-        (Some(handle_a), None) => {
-            pair_with_entity(world, handle_a, b).map(|pair| (pair, pair.collider1 == handle_a))
-        }
-        (None, Some(handle_b)) => {
-            pair_with_entity(world, handle_b, a).map(|pair| (pair, pair.collider1 != handle_b))
-        }
+        (Some(handle_a), None) => pair_with_entity(world, handle_a, b).map(|pair| {
+            let a_first = pair.collider1 == handle_a;
+            (pair, a_first)
+        }),
+        (None, Some(handle_b)) => pair_with_entity(world, handle_b, a).map(|pair| {
+            let a_first = pair.collider1 != handle_b;
+            (pair, a_first)
+        }),
         (None, None) => None,
     }
 }
 
 /// Of `one`'s pairs, the one whose other collider belongs to `other`: the most touching points,
 /// then the most points, the narrow phase's order on ties (deterministic for one history).
-fn pair_with_entity(world: &PhysicsWorld, one: ColliderHandle, other: Entity) -> Option<&ContactPair> {
-    let mut best: Option<(&ContactPair, (usize, usize))> = None;
-    for pair in world.narrow_phase.contact_pairs_with(one) {
-        let far = if pair.collider1 == one {
-            pair.collider2
-        } else {
-            pair.collider1
-        };
-        if world.entity_of_collider(far) != Some(other) {
+fn pair_with_entity(world: &PhysicsWorld, one: ColliderHandle, other: Entity) -> Option<PairRef<'_>> {
+    let mut best: Option<(PairRef<'_>, (usize, usize))> = None;
+    for pair in world.contact_pairs_with(one) {
+        if world.entity_of_collider(pair.other(one)) != Some(other) {
             continue;
         }
         let mut score = (0usize, 0usize);
-        for manifold in pair.manifolds() {
-            for point in &manifold.points {
-                score.0 += usize::from(point.dist <= CONTACT_TOUCH_TOLERANCE);
-                score.1 += 1;
-            }
+        for point in pair.points() {
+            score.0 += usize::from(point.dist <= CONTACT_TOUCH_TOLERANCE);
+            score.1 += 1;
         }
-        if best.is_none_or(|(_, s)| score > s) {
+        if best.as_ref().is_none_or(|(_, s)| score > *s) {
             best = Some((pair, score));
         }
     }
@@ -246,6 +245,66 @@ mod tests {
         let v = motion.velocity_at(Vec3::ZERO);
         assert!((v - Vec3::new(3.0, 0.0, 0.0)).length() < 1e-6, "{v:?}");
         assert_eq!(motion.velocity_at(motion.center_of_mass), motion.linear);
+    }
+
+    /// A ball spawned before a fixed box ground rests on it. The box outranks the ball as a
+    /// contact shape, so on a backend that orders a contact by shape kind the contact's first
+    /// shape is the later body; the sample must still sit on the ground's top face, with the
+    /// normal pointing from the first entity named towards the second.
+    #[test]
+    fn a_ball_spawned_before_its_ground_samples_the_touching_point() {
+        use crate::{Collider, ColliderShape, RigidBody};
+        use regia_scene::Transform;
+
+        let mut app = regia_app::App::new();
+        app.insert_resource(regia_app::TimeUpdateStrategy::ManualDuration(
+            std::time::Duration::from_secs_f64(1.0 / 60.0),
+        ));
+        let mut fixed = regia_app::FixedTime::default();
+        fixed.hz = 60.0;
+        app.insert_resource(fixed).add_plugins(crate::PhysicsPlugin);
+        let ball = app
+            .world_mut()
+            .spawn((
+                Transform::from_translation(Vec3::new(0.0, 0.6, 0.0)),
+                RigidBody::dynamic(),
+                Collider {
+                    shape: ColliderShape::Sphere { radius: 0.5 },
+                    ..Collider::default()
+                },
+            ))
+            .id();
+        let ground = app
+            .world_mut()
+            .spawn((
+                Transform::from_translation(Vec3::new(0.0, -0.5, 0.0)),
+                RigidBody::static_body(),
+                Collider {
+                    shape: ColliderShape::Box {
+                        half_extents: Vec3::new(5.0, 0.5, 5.0),
+                    },
+                    ..Collider::default()
+                },
+            ))
+            .id();
+        for _ in 0..60 {
+            app.update();
+        }
+        let physics = app.world().resource::<PhysicsWorld>();
+        let sample = contact_sample(physics, ball, ground).expect("the ball rests on the ground");
+        assert!(
+            sample.normal.y < -0.9,
+            "ball → ground points down: {:?}",
+            sample.normal
+        );
+        assert!(
+            sample.point.y.abs() < 0.05,
+            "touching on the ground's top face: {:?}",
+            sample.point
+        );
+        let back = contact_sample(physics, ground, ball).expect("either order");
+        assert!(back.normal.y > 0.9, "ground → ball points up: {:?}", back.normal);
+        assert!(back.point.y.abs() < 0.05, "{:?}", back.point);
     }
 
     #[test]

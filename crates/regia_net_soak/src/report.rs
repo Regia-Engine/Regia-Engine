@@ -34,6 +34,7 @@
 //! | `never_kicked_for_ping` | every rtt-extreme peer joins and is never disconnected | rtt-extreme |
 //! | `desync_zero` | 0 desync verdicts, 0 state transfers (seats and host), no seat removed, the votes decided, every simulation in step at the last common tick, and at least one checkpoint agreed | lockstep-mix, lockstep-mix+action, lockstep-mix+bots |
 //! | `lockstep_upload` | the host's upload, IP and UDP headers included: the 95th-percentile whole second <= [`UPLOAD_P95_LIMIT_BPS`] and the busiest second <= [`UPLOAD_PEAK_LIMIT_BPS`] (stated over a 5-minute run; a shorter custom run is judged on its seconds), at up to [`LOCKSTEP_UPLOAD_SEATS_ORDERS`] seats on the orders mix and the bots mix and [`LOCKSTEP_UPLOAD_SEATS_ACTION`] on the action mix (a run with more seats reports the numbers and skips the bar) | lockstep-mix, lockstep-mix+action, lockstep-mix+bots |
+//! | `pause_exercised` | every scripted pause (presses and accepted requests) paused the host's ledger and counted down; no refusal; the host and every seat reported a `pause` row (their ledger in the vote) and every seat held frames. Reported, not gating: `desync_zero` judges the agreement (spec 124 § 15, ADR-11575) | `+pause` runs |
 //! | `tick_p99` | server tick wall time p99 <= the tick period ([`TICK_P99_BUDGET_US`]) | mixed |
 //! | `join_under_flood` | >= 99 % of join attempts connected within 5 s | forged-handshake |
 //!
@@ -846,8 +847,13 @@ pub struct Measures {
     /// Client ticks judged for input (from each client's first input or 1 s after it joined, link
     /// up).
     pub input_ticks_judged: u64,
-    /// Of those, ticks without the client's input at the server.
+    /// Of those, ticks without the client's on-time input at the server (ticks filled only by the
+    /// late-input merge still count as missed, KI-TD-012 / ADR-12191).
     pub input_ticks_missed: u64,
+    /// Of the judged ticks, ticks whose own input missed and was absorbed by the late-input merge
+    /// (KI-TD-012, ADR-12191). These also count in [`Self::input_ticks_missed`].
+    #[serde(default)]
+    pub input_ticks_late_merged: u64,
     /// The worst client's missed fraction.
     pub worst_client_missed: f64,
     /// Where the staleness went, stage by stage, grouped by limit as `staleness` is (ADR-10145).
@@ -1578,6 +1584,9 @@ pub fn evaluate_lockstep(
             m.seats_connected, m.frames_built
         ),
     ));
+    if let Some(p) = &r.pause {
+        bars.push(pause_bar(p));
+    }
     let mut out = ScenarioResult {
         label: s.label(),
         scenario: s.clone(),
@@ -1654,7 +1663,7 @@ fn skipped_bar(id: &str, reason: &str) -> Bar {
     }
 }
 
-/// The profile name without its `+bulk`, `+hostile`, `+action` or `+bots` suffixes.
+/// The profile name without its `+bulk`, `+hostile`, `+action`, `+bots` or `+pause` suffixes.
 pub fn base_name(p: &Profile) -> &str {
     let mut name = p.name.as_str();
     while let Some(base) = VARIANT_SUFFIXES.iter().find_map(|s| name.strip_suffix(s)) {
@@ -1856,8 +1865,10 @@ pub fn measure(r: &RunRecord) -> Measures {
     // Input ticks, a client whose input never arrives included.
     for (c, &judged) in &r.server.input_ticks_judged {
         let arrived = r.server.input_ticks_arrived.get(c).copied().unwrap_or(0);
+        let late_merged = r.server.input_ticks_late_merged.get(c).copied().unwrap_or(0);
         m.input_ticks_judged += judged;
         m.input_ticks_missed += judged - arrived;
+        m.input_ticks_late_merged += late_merged;
         if judged > 0 {
             m.worst_client_missed = m
                 .worst_client_missed
@@ -2116,6 +2127,43 @@ pub fn measure(r: &RunRecord) -> Measures {
 
 fn judged(id: &str, violations: Vec<String>, ok: String) -> Bar {
     bar(id, violations.into_iter().map(|v| (v, None)).collect(), ok)
+}
+
+/// `pause_exercised`: what a `+pause` run's script asked of the pause ledger happened.
+fn pause_bar(p: &super::lockstep::PauseSoakRecord) -> Bar {
+    let mut v = Vec::new();
+    if p.host_paused < p.scheduled {
+        v.push(format!(
+            "the host's ledger paused {} times of the {} scheduled",
+            p.host_paused, p.scheduled
+        ));
+    }
+    if p.host_countdowns < p.host_paused {
+        v.push(format!(
+            "{} resume countdowns for {} pauses",
+            p.host_countdowns, p.host_paused
+        ));
+    }
+    if p.refused > 0 {
+        v.push(format!("{} pause controls refused", p.refused));
+    }
+    if !p.host_has_pause {
+        v.push("the host reported no pause row".into());
+    }
+    if !p.seats_without_pause.is_empty() {
+        v.push(format!("seats {:?} reported no pause row", p.seats_without_pause));
+    }
+    if p.scheduled > 0 && p.min_seat_held == 0 {
+        v.push("a seat never held a paused frame".into());
+    }
+    judged(
+        "pause_exercised",
+        v,
+        format!(
+            "{} pauses of {} scheduled ({} presses, {} requests, {} accepted), {} countdowns, every seat held >= {} frames",
+            p.host_paused, p.scheduled, p.presses, p.requests, p.accepted, p.host_countdowns, p.min_seat_held
+        ),
+    )
 }
 
 /// Frames a lockstep run must have built before "no checkpoint was agreed" is a finding: the

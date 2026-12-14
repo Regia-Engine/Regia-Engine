@@ -497,3 +497,207 @@ pub fn plane_height(tri: [[f32; 3]; 3], x: f32, z: f32) -> Option<f32> {
     }
     Some(a[1] - (nx * (x - a[0]) + nz * (z - a[2])) / ny)
 }
+
+/// The slope `(dy/dx, dy/dz)` of the plane through `tri`, from the same unnormalized normal as
+/// [`plane_height`]: `(-n.x / n.y, -n.z / n.y)`. `None` for a vertical triangle (`|n.y| < 1e-6`).
+fn plane_gradient(tri: [[f32; 3]; 3]) -> Option<[f32; 2]> {
+    let [a, b, c] = tri;
+    let u = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+    let v = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+    let nx = u[1] * v[2] - u[2] * v[1];
+    let ny = u[2] * v[0] - u[0] * v[2];
+    let nz = u[0] * v[1] - u[1] * v[0];
+    if ny.abs() < 1.0e-6 {
+        return None;
+    }
+    Some([-nx / ny, -nz / ny])
+}
+
+/// The lattice ground as the physics core's shared terrain query: the owning triangle's plane
+/// ([`GroundLattice::ground_at`]), `None` where an open mouth cuts it or off the map. The lattice is
+/// never displaced, so its height and base height agree; [`TerrainHeight::above_run`] keeps the
+/// trait's `false` (no peak bound here, so every ray step reads the ground).
+///
+/// [`TerrainHeight::above_run`]: regia_phys_core::geom::TerrainHeight::above_run
+impl regia_phys_core::geom::TerrainHeight for GroundLattice<'_> {
+    fn height(&self, x: f32, z: f32) -> Option<f32> {
+        self.base_height(x, z)
+    }
+
+    fn base_height(&self, x: f32, z: f32) -> Option<f32> {
+        match self.ground_at(x, z) {
+            GroundAt::Ground(y) => Some(y),
+            GroundAt::Cut | GroundAt::OffMap => None,
+        }
+    }
+
+    /// The owning triangle's slope; `None` where it is cut, off the map, or vertical.
+    fn gradient(&self, x: f32, z: f32) -> Option<[f32; 2]> {
+        match self.ground_triangle_at(x, z) {
+            GroundTri::Tri(tri) => plane_gradient(tri),
+            GroundTri::Cut | GroundTri::OffMap => None,
+        }
+    }
+}
+
+impl regia_phys_core::geom::tri_source::TriangleSource for GroundLattice<'_> {
+    /// Visits uncut lattice triangles overlapping `aabb` in strictly ascending cell order
+    /// `row * cells + col`, then triangle `0` (`[v00, v01, v10]`), then triangle `1`
+    /// (`[v10, v01, v11]`). Coarse nested tiles emit each coarse cell once at its origin `(i0, j0)`.
+    fn visit_overlaps(
+        &self,
+        aabb: regia_phys_core::linalg::Aabb,
+        visit: &mut dyn FnMut(regia_phys_core::geom::tri_source::SourceTriangle) -> bool,
+    ) {
+        use regia_phys_core::geom::tri_source::{SourceTriangle, aabb_overlaps_triangle};
+        use regia_phys_core::linalg::Vec3;
+
+        let cells = self.lattice.cells();
+        if cells == 0
+            || !aabb.lower.is_finite()
+            || !aabb.upper.is_finite()
+            || aabb.lower.x > aabb.upper.x
+            || aabb.lower.y > aabb.upper.y
+            || aabb.lower.z > aabb.upper.z
+        {
+            return;
+        }
+        let x_last = vertex_m(&self.lattice, cells);
+        if aabb.upper.x < self.x_first
+            || aabb.lower.x > x_last
+            || aabb.upper.z < self.x_first
+            || aabb.lower.z > x_last
+        {
+            return;
+        }
+        let clamp_cell = |v: f32, pad: i64| -> u32 {
+            let est = ((v - self.x_first) / self.pitch_m).floor() as i64 + pad;
+            est.clamp(0, (cells - 1) as i64) as u32
+        };
+        let i_min = clamp_cell(aabb.lower.x, -1);
+        let i_max = clamp_cell(aabb.upper.x, 1);
+        let j_min = clamp_cell(aabb.lower.z, -1);
+        let j_max = clamp_cell(aabb.upper.z, 1);
+        let per_side = self.lattice.tiles_per_side();
+
+        for j in j_min..=j_max {
+            for i in i_min..=i_max {
+                let tile = self.tile_of_cell(i, j);
+                let level = self.tile_level(tile);
+                if level > 0 {
+                    let step = 1u32 << level;
+                    let (a, b) = (tile % per_side, tile / per_side);
+                    let (tx0, _) = self.lattice.tile_cells(a);
+                    let (tz0, _) = self.lattice.tile_cells(b);
+                    if !((i - tx0).is_multiple_of(step) && (j - tz0).is_multiple_of(step)) {
+                        continue;
+                    }
+                }
+                let Some(tris) = self.cell_triangles(i, j) else {
+                    continue;
+                };
+                let cell_idx = j * cells + i;
+                for (t_idx, (raw, is_cut)) in tris.into_iter().enumerate() {
+                    if is_cut {
+                        continue;
+                    }
+                    let vertices = [
+                        Vec3::new(raw[0][0], raw[0][1], raw[0][2]),
+                        Vec3::new(raw[1][0], raw[1][1], raw[1][2]),
+                        Vec3::new(raw[2][0], raw[2][1], raw[2][2]),
+                    ];
+                    if aabb_overlaps_triangle(aabb, vertices)
+                        && !visit(SourceTriangle {
+                            id: 2 * cell_idx + t_idx as u32,
+                            vertices,
+                            edge_flags: 0,
+                            material: 0,
+                        })
+                    {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    fn triangle_by_id(&self, id: u32) -> Option<regia_phys_core::geom::tri_source::SourceTriangle> {
+        use regia_phys_core::geom::tri_source::SourceTriangle;
+        use regia_phys_core::linalg::Vec3;
+
+        let cells = self.lattice.cells();
+        if cells == 0 {
+            return None;
+        }
+        let cell_idx = id / 2;
+        let t_idx = (id & 1) as usize;
+        let j = cell_idx / cells;
+        let i = cell_idx - j * cells;
+        if j >= cells || i >= cells {
+            return None;
+        }
+        let tile = self.tile_of_cell(i, j);
+        let level = self.tile_level(tile);
+        if level > 0 {
+            let step = 1u32 << level;
+            let per_side = self.lattice.tiles_per_side();
+            let (a, b) = (tile % per_side, tile / per_side);
+            let (tx0, _) = self.lattice.tile_cells(a);
+            let (tz0, _) = self.lattice.tile_cells(b);
+            if !((i - tx0).is_multiple_of(step) && (j - tz0).is_multiple_of(step)) {
+                return None;
+            }
+        }
+        let tris = self.cell_triangles(i, j)?;
+        let (raw, is_cut) = tris[t_idx];
+        if is_cut {
+            return None;
+        }
+        Some(SourceTriangle {
+            id,
+            vertices: [
+                Vec3::new(raw[0][0], raw[0][1], raw[0][2]),
+                Vec3::new(raw[1][0], raw[1][1], raw[1][2]),
+                Vec3::new(raw[2][0], raw[2][1], raw[2][2]),
+            ],
+            edge_flags: 0,
+            material: 0,
+        })
+    }
+
+    fn bounds(&self) -> regia_phys_core::linalg::Aabb {
+        use regia_detsim::float::{det_max, det_min};
+        use regia_phys_core::linalg::{Aabb, Vec3};
+
+        let cells = self.lattice.cells();
+        if cells == 0 {
+            return Aabb {
+                lower: Vec3::ZERO,
+                upper: Vec3::ZERO,
+            };
+        }
+        let x_last = vertex_m(&self.lattice, cells);
+        let mut lo_y = f32::MAX;
+        let mut hi_y = f32::MIN;
+        for block in self.ground_counts {
+            for &c in block {
+                let y = self.lattice.offset_m() + (c as f32) * self.lattice.step_m();
+                lo_y = det_min(lo_y, y);
+                hi_y = det_max(hi_y, y);
+            }
+        }
+        for v in self.ring_pins.iter().chain(self.hanging.iter()) {
+            let y = mm_to_m(0, v.height_mm);
+            lo_y = det_min(lo_y, y);
+            hi_y = det_max(hi_y, y);
+        }
+        if lo_y > hi_y {
+            lo_y = 0.0;
+            hi_y = 0.0;
+        }
+        Aabb {
+            lower: Vec3::new(self.x_first, lo_y, self.x_first),
+            upper: Vec3::new(x_last, hi_y, x_last),
+        }
+    }
+}

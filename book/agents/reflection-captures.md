@@ -240,3 +240,14 @@ No renderer is `F0003`.
 
 See also: [Local captures](local-capture.md) for placing and baking single captures, the format page
 `docs/formats/fcap.md`, and ADR-2860.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+render.get_capture_bake
+render.load_local_captures {"file": "maps/hall.fcap"}
+render.save_local_captures {"file": "maps/hall.fcap"}
+```

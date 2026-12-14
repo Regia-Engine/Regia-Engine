@@ -121,3 +121,26 @@ edits stay `terrain.set_scatter_rule`. Errors: `scatter_class_bad_params` (no `p
 nor `remove`), `scatter_class_bad_path` (absolute or `..`), `scatter_class_unreadable`,
 `scatter_class_unknown` (no such class), `scatter_class_refused` (the name is taken or empty, or the set
 no longer validates).
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+editor.scatter_class {"path": "<path>"}
+terrain.grass_density
+terrain.grass_density_stroke {"path": [[0.0, 0.0], [12.0, 4.0]], "radius": 6.0, "target": 0.0}
+terrain.level_terrain {"level": "maps/arena.level.ron"}
+terrain.load_grass_density {"path": "maps/arena.grassdensity.bin"}
+terrain.redo_grass_density
+terrain.save_grass_density {"path": "maps/arena.level.ron"}
+terrain.scatter_rules {"path": "maps/arena.scatter.ron"}
+terrain.set_scatter_rule {
+                           "class": "rocks",
+                           "field": "density",
+                           "path": "maps/arena.scatter.ron",
+                           "value": 0.5
+                         }
+terrain.undo_grass_density
+```

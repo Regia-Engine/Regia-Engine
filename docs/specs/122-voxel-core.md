@@ -4,6 +4,12 @@ Status: proposed (ADR-8116, design work item do27-voxel-core-design, 2026-11-16)
 or after; DO27 does not need it for its next alpha). The public API is semver-versioned and **DO27 signs off on it and
 on every change** (ADR-8012 A-5, spec 25 § 7.10). Sign-off state: § 18 (not signed yet). Build changes wait for the
 sign-off (§ 19).
+Park or signature (O-VOXEL, ADR-10625 point 4): DO27's
+signature is due by 2026-12-12; without it the voxel core is parked in writing, and no V-lane (§ 19) starts before one
+of the two. The voxel-named code in the tree is not this crate: the cooked voxel far proxies (`.fvox`; cooked by
+`crates/regia_asset_pipeline/src/voxel_far_cook.rs`, drawn by `crates/regia_render/src/visbuffer/voxel_far.rs`; ADR-2445)
+and the HLOD voxel table of a streamed level (`crates/regia_world/src/hlod_voxels.rs`; ADR-3253). `crates/regia_voxel_core`
+does not exist, and `voxel-field` stays in `docs/formats/proposed-formats.ron` until the signature or the park.
 
 Citations of Regia code and docs are `file:line` at `75e59c830` (the world-geometry-design-ff head). Spec 121 is the
 world geometry contract this design extends (signed with exceptions E1-E7, amendment 1 pending DO27's re-sign, ADR-8084).
@@ -889,7 +895,7 @@ size the header and the volume table imply, bounded by the input length (a fuzz 
 - `regia upgrade-project` finds `*.voxfield`, decodes each, and rewrites any file older than the current version
   (atomic: temp file, then rename). At v1 it validates and leaves v1 files untouched, and reports a corrupt file
   without changing it. Its test is modeled on the voxel far one (`upgrade_project_rewrites_v1_voxel_far_proxies`,
-  `crates/regia_cli/src/commands/upgrade_project.rs:5049`): `upgrade_project_knows_voxfield_v1`.
+  `crates/regia_project_upgrade/src/commands/upgrade_project.rs:5049`): `upgrade_project_knows_voxfield_v1`.
 - **Frozen, not a cache.** The cook writes it from the source (§ 11.2), but it is also what an editor sculpt saves
   and what a host may store as a dug world, so it is migrated, never silently recooked. The cooked `<map>.meshlayers`
   stays a cache (spec 121 § 9.2) and holds the `.voxfield`'s hash.
@@ -902,8 +908,8 @@ size the header and the volume table imply, bounded by the input length (a fuzz 
 - A fuzz target `voxfield_decode` (and `oplog_decode`) in `regia_agent --test fuzz_targets`, with corpus fixtures: an
   empty field, one volume with one dense brick, and the 100-op log.
 - The spec 12 § 4a row moves from proposed to live, and the `proposed-formats.ron` row is removed (§ 13.6).
-- `cargo test -p regia_cli --test book_cli_coverage` and `--bin regia upgrade_project`, `cargo test -p regia_agent
-  --test fuzz_targets`, `cargo xtask check-formats` (the cross-cutting coverage tests).
+- `cargo test -p regia_cli --test book_cli_coverage`, `cargo test -p regia_project_upgrade --lib upgrade_project`,
+  `cargo test -p regia_agent --test fuzz_targets`, `cargo xtask check-formats` (the cross-cutting coverage tests).
 
 ### 13.6 Proposed until built
 
@@ -1054,3 +1060,11 @@ The briefs are staged as `queue/staged/do27-adopt/followups/16-0N-<lane>.job` (V
 `do27-voxel-core-field` … V-08 = 16-08 `do27-voxel-memory-gate`). Critical path after DO27's sign-off: V-01, then V-02
 and V-03 (V-04 and V-08 in parallel), then V-05 once spec 121's W-06 and W-10 have merged, V-06 once W-11 and W-12 have
 merged, and V-07 once the mesh-layer work items 15-02 and 15-04 have merged: about 29 serial work hours.
+
+## 20. Volume mesh-layer file source (parked, ADR-13978)
+
+A `LayerSource::Volume` whose `sdf` names a `.voxfield` is a consumer of § 13, specified in
+`docs/design/voxfield-volume-source.md`. It is parked until § 18 is signed and V-02 has registered `voxel-field` v1.
+This section does not change § 13, the proposed-format row, or § 11's `voxel_volumes` field. The consumer decodes
+with V-02's decoder, samples with § 12.1's `VoxelSdf`, and meshes with the existing Volume cook (spec 26 § 2a.9,
+ADR-10071). It does not write the file and it does not add a second layout.

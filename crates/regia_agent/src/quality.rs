@@ -103,6 +103,17 @@ pub(crate) fn get_detected(world: &mut World) -> Result<Value, RpcError> {
         "probe_active": probe_active,
         "adapter": current_adapter(world).as_ref().map(to_json),
         "host": world.get_resource::<HostQualityDetection>().and_then(|h| h.0.clone()),
+        "menu": world.get_resource::<regia_framework::auto_quality::menu_runtime::MenuQuality>().map(|m| json!({
+            "phase": format!("{:?}", m.phase).to_lowercase(), "scene_ready": m.scene_ready,
+            "installed_ceiling": m.installed_ceiling.name(), "benching": m.is_benching(),
+            "windows_done": m.windows_done(), "pending_match_tier": m.pending_match_tier().map(QualityTier::name),
+            "pick": m.last_pick().map(|p| json!({"tier": p.tier.name(), "scale": p.scale})),
+        })),
+        "menu_upload": world.get_resource::<regia_render::RuntimeRenderer>()
+            .and_then(|r| r.0.menu_upload_report()).map(|r| json!({
+                "held_draws": r.held_draws, "meshes": r.meshes, "materials": r.materials,
+                "bytes": r.bytes, "backed_off": r.backed_off, "waiting_for_warm": r.waiting_for_warm,
+            })),
     }))
 }
 
@@ -122,14 +133,16 @@ fn step_down_report(detected: &regia_framework::settings::DetectedQuality) -> Op
             "budget_ms": probe.budget_ms,
             "below_low": below_low,
         })),
-        _ if below_low => Some(json!({
-            "from": detected.detected_tier,
-            "to": detected.tier,
-            "by": "table",
-            "why": detected.reason,
-            "budget_ms": Value::Null,
-            "below_low": true,
-        })),
+        _ if below_low && QualityTier::from_name(&detected.detected_tier) == Some(QualityTier::VeryLow) => {
+            Some(json!({
+                "from": detected.detected_tier,
+                "to": detected.tier,
+                "by": "table",
+                "why": detected.reason,
+                "budget_ms": Value::Null,
+                "below_low": true,
+            }))
+        }
         _ => None,
     }
 }
@@ -227,9 +240,15 @@ pub(crate) fn detect_method(world: &mut World, params: &Value) -> Result<Value, 
         })?;
         auto.enabled = true;
         auto.request_redetect();
+        let probe = auto.confirm;
+        if let Some(mut menu) =
+            world.get_resource_mut::<regia_framework::auto_quality::menu_runtime::MenuQuality>()
+        {
+            menu.request_rebench();
+        }
         out["applied"] = json!("next_frame");
         out["replaces"] = replaces;
-        out["probe"] = json!(auto.confirm);
+        out["probe"] = json!(probe);
     }
     Ok(out)
 }
@@ -338,6 +357,36 @@ mod tests {
     use regia_app::prelude::*;
     use regia_framework::auto_quality::{AdapterOverride, AutoQualityPlugin};
     use regia_framework::settings::{SettingsPath, SettingsPlugin};
+
+    #[test]
+    fn menu_policy_and_prepare_report_have_an_agent_surface() -> Result<(), RpcError> {
+        use regia_framework::auto_quality::menu_runtime::{MenuQuality, MenuQualityPhase};
+        let call = |world: &mut World, method| match crate::call_local(world, method, json!({}), None) {
+            crate::LocalReply::Done(result) => result,
+            crate::LocalReply::Pending(_) => panic!("quality methods must answer immediately"),
+        };
+        let mut app = App::new();
+        app.insert_resource(MenuQuality::default());
+        app.world_mut().resource_mut::<MenuQuality>().phase = MenuQualityPhase::Menu;
+        app.insert_resource(SettingsPath(None))
+            .insert_resource(AdapterOverride(AdapterProfile::named(
+                "NVIDIA GeForce RTX 3080 Ti",
+                0x10de,
+                Some(12_288),
+            )))
+            .init_resource::<regia_render::RuntimeRenderer>()
+            .add_plugins((MinimalPlugins, SettingsPlugin, AutoQualityPlugin));
+        app.update();
+        let report = call(app.world_mut(), "quality.get_detected")?;
+        assert_eq!(report["menu"]["phase"], "menu");
+        assert_eq!(report["menu"]["scene_ready"], false);
+        assert_eq!(report["menu"]["pending_match_tier"], Value::Null);
+        assert_eq!(report["menu_upload"]["held_draws"], 0);
+        let out = call(app.world_mut(), "quality.detect")?;
+        assert_eq!(out["applied"], "next_frame");
+        assert!(app.world().resource::<AutoQuality>().redetect_pending());
+        Ok(())
+    }
 
     #[test]
     fn dry_run_and_redetect() -> Result<(), RpcError> {
@@ -586,6 +635,17 @@ mod tests {
             (Some("High"), Some("Medium"))
         );
         assert_eq!(got["below_low"], false);
+        let governor = DetectedQuality {
+            tier: "VeryLow".into(),
+            detected_tier: "High".into(),
+            reason: "match governor: VeryLow at 33% scale".into(),
+            ..DetectedQuality::default()
+        };
+        assert_eq!(
+            step_down_report(&governor),
+            None,
+            "a governor decision is not a table pick"
+        );
         // get_detected carries it: null without GameSettings.
         let mut world = World::new();
         assert_eq!(

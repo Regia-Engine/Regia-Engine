@@ -74,6 +74,7 @@ pub fn host_check(world: &mut World, params: &Value) -> Result<Value, RpcError> 
 /// One host's check.
 pub fn check_json(label: &str, check: &HostCheckReport, join_code: Option<&str>, relay: &str) -> Value {
     json!({
+        "advice": check.advice,
         "label": label,
         "relay": relay,
         "join_code": join_code,
@@ -123,6 +124,7 @@ mod tests {
             relay: "192.0.2.1:7800".into(),
             join_code: Some("ABCDEF".into()),
             host_check: Some(HostCheckReport {
+                advice: None,
                 mapping: Some(MappingView {
                     mapper: "pcp".into(),
                     external: "198.51.100.20:7777".into(),
@@ -159,6 +161,37 @@ mod tests {
         assert_eq!(h["done"], true);
         let one = host_check(&mut world, &json!({"host": "server_host"})).expect("answers");
         assert_eq!(one["hosts"].as_array().map(Vec::len), Some(1));
+    }
+
+    #[test]
+    fn game_measured_advice_is_visible_in_the_host_report() {
+        use regia_net::host_check::{CpuSample, HostingAdvice};
+        let mut report = checked();
+        report
+            .host_check
+            .as_mut()
+            .expect("fixture carries host check")
+            .advice = Some(HostingAdvice::assess(
+            "slow",
+            &[
+                CpuSample {
+                    name: "slow".into(),
+                    tick_us: 9000,
+                },
+                CpuSample {
+                    name: "fast".into(),
+                    tick_us: 1000,
+                },
+            ],
+            8000,
+            Some("192.168.1.8:7777".parse().expect("valid socket addr")),
+        ));
+        let mut world = world_with(&[("server_host", report)]);
+        let value = host_check(&mut world, &json!({})).expect("answers");
+        let advice = &value["hosts"][0]["advice"];
+        assert_eq!(advice["cpu_ok"], false);
+        assert_eq!(advice["suggested_host"], "fast");
+        assert_eq!(advice["forward_to"], "192.168.1.8:7777");
     }
 
     #[test]

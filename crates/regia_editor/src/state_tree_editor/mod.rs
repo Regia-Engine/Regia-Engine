@@ -14,6 +14,7 @@
 
 pub mod agent;
 pub(crate) mod autosave;
+mod clipboard;
 pub mod panel;
 
 use std::path::{Component, Path, PathBuf};
@@ -151,7 +152,10 @@ impl StEditor {
         }
         self.path = path;
         self.saved = None;
-        self.session += 1;
+        self.session = crate::graph_kit::tabs::new_session();
+        self.ui.clipboard_selection.clear();
+        self.ui.clipboard_layout.clear();
+        self.ui.clipboard_at = [0.0, 0.0];
         self.revision += 1;
         self.selected = (!root.is_empty()).then(|| root.to_string());
         self.reload = None;
@@ -171,7 +175,10 @@ impl StEditor {
         self.doc = doc;
         self.saved = Some(self.doc.clone());
         self.path = Some(path.to_path_buf());
-        self.session += 1;
+        self.session = crate::graph_kit::tabs::new_session();
+        self.ui.clipboard_selection.clear();
+        self.ui.clipboard_layout.clear();
+        self.ui.clipboard_at = [0.0, 0.0];
         self.revision += 1;
         self.selected = None;
         self.reload = None;
@@ -342,32 +349,56 @@ pub struct StEdit {
     session: u64,
     before: StateTreeDef,
     after: StateTreeDef,
+    layout_before: ClipboardLayout,
+    layout_after: ClipboardLayout,
     selected_before: Option<String>,
     selected_after: Option<String>,
 }
 
+type ClipboardLayout = std::collections::BTreeMap<String, [f32; 2]>;
+
 impl StEdit {
-    fn set(world: &mut World, session: u64, doc: &StateTreeDef, selected: Option<&String>) {
-        let mut editor = world.get_resource_or_insert_with(StEditor::default);
-        if editor.session != session {
+    fn set(
+        world: &mut World,
+        session: u64,
+        doc: &StateTreeDef,
+        layout: &ClipboardLayout,
+        selected: Option<&String>,
+    ) {
+        if !crate::graph_kit::tabs::update::<StEditor>(world, session, |editor| {
+            editor.doc = doc.clone();
+            editor.revision += 1;
+            editor.selected = selected
+                .filter(|s| doc.states.iter().any(|st| &st.name == *s))
+                .cloned();
+            editor.ui.clipboard_layout.clone_from(layout);
+            editor.ui.clipboard_selection.clear();
+        }) && let Some(mut editor) = world.get_resource_mut::<StEditor>()
+        {
             editor.toast = "that undo step belongs to a tree that is no longer open".into();
-            return;
         }
-        editor.doc = doc.clone();
-        editor.revision += 1;
-        editor.selected = selected
-            .filter(|s| doc.states.iter().any(|st| &st.name == *s))
-            .cloned();
     }
 }
 
 impl EditorCommand for StEdit {
     fn apply(&mut self, world: &mut World) {
-        Self::set(world, self.session, &self.after, self.selected_after.as_ref());
+        Self::set(
+            world,
+            self.session,
+            &self.after,
+            &self.layout_after,
+            self.selected_after.as_ref(),
+        );
     }
 
     fn revert(&mut self, world: &mut World) {
-        Self::set(world, self.session, &self.before, self.selected_before.as_ref());
+        Self::set(
+            world,
+            self.session,
+            &self.before,
+            &self.layout_before,
+            self.selected_before.as_ref(),
+        );
     }
 
     fn merge(&mut self, next: &dyn EditorCommand) -> bool {
@@ -375,6 +406,7 @@ impl EditorCommand for StEdit {
             return false;
         };
         if self.merge_key.is_some() && self.merge_key == next.merge_key && self.session == next.session {
+            self.layout_after.clone_from(&next.layout_after);
             self.after = next.after.clone();
             self.selected_after.clone_from(&next.selected_after);
             true
@@ -415,9 +447,14 @@ pub fn edit(
     merge_key: Option<String>,
     ops: &[StOp],
 ) -> Result<(), StBatchError> {
-    let (before, session, selected_before) = {
+    let (before, layout_before, session, selected_before) = {
         let editor = world.get_resource_or_insert_with(StEditor::default);
-        (editor.doc.clone(), editor.session, editor.selected.clone())
+        (
+            editor.doc.clone(),
+            editor.ui.clipboard_layout.clone(),
+            editor.session,
+            editor.selected.clone(),
+        )
     };
     let mut after = before.clone();
     state_tree_edit::apply_ops(&mut after, ops)?;
@@ -425,12 +462,24 @@ pub fn edit(
         return Ok(());
     }
     let selected_after = selection_after(selected_before.as_ref(), ops, &after);
+    let mut layout_after = layout_before.clone();
+    for op in ops {
+        if let StOp::RenameState { name, to } = op
+            && let Some(pos) = layout_after.remove(name)
+        {
+            layout_after.insert(to.clone(), pos);
+        }
+    }
+    let live: std::collections::BTreeSet<_> = after.states.iter().map(|state| state.name.as_str()).collect();
+    layout_after.retain(|name, _| live.contains(name.as_str()));
     let mut command = StEdit {
         label: label.to_string(),
         merge_key,
         session,
         before,
         after,
+        layout_before,
+        layout_after,
         selected_before,
         selected_after,
     };
@@ -439,6 +488,25 @@ pub fn edit(
         .get_resource_or_insert_with(UndoStack::new)
         .push(Box::new(command));
     Ok(())
+}
+
+fn commit_clipboard(world: &mut World, label: &str, after: StateTreeDef, layout_after: ClipboardLayout) {
+    let editor = world.resource::<StEditor>();
+    let mut command = StEdit {
+        label: label.to_owned(),
+        merge_key: None,
+        session: editor.session,
+        before: editor.doc.clone(),
+        after,
+        layout_before: editor.ui.clipboard_layout.clone(),
+        layout_after,
+        selected_before: editor.selected.clone(),
+        selected_after: None,
+    };
+    command.apply(world);
+    world
+        .get_resource_or_insert_with(UndoStack::new)
+        .push(Box::new(command));
 }
 
 fn status_name(status: StateTreeRunStatus) -> &'static str {

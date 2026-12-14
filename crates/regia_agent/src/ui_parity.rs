@@ -196,11 +196,12 @@ fn rect_json(r: [f32; 4]) -> Value {
     json!({ "x": r[0], "y": r[1], "w": r[2], "h": r[3] })
 }
 
-/// `ui.debug_overlay { enabled?, outlines?, highlight?: entity | null }`.
+/// `ui.debug_overlay { enabled?, outlines?, highlight?: entity | null, focus_graph?, redraw_regions? }`.
 pub(crate) fn debug_overlay(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     let enabled = flag(params, "enabled")?;
     let outlines = flag(params, "outlines")?;
     let focus_graph = flag(params, "focus_graph")?;
+    let redraw_regions = flag(params, "redraw_regions")?;
     let highlight = match params.get("highlight") {
         None => None,
         Some(Value::Null) => Some(None),
@@ -210,6 +211,12 @@ pub(crate) fn debug_overlay(world: &mut World, params: &Value) -> Result<Value, 
     if let Some(v) = focus_graph {
         world
             .get_resource_or_insert_with(regia_ui::debug_overlay::UiFocusGraphOverlay::default)
+            .enabled = v;
+    }
+    // The redraw regions (ADR-13273) need no rebuild: a forced one would itself light every subtree.
+    if let Some(v) = redraw_regions {
+        world
+            .get_resource_or_insert_with(regia_ui::redraw_regions::UiRedrawRegions::default)
             .enabled = v;
     }
     if changed {
@@ -271,6 +278,18 @@ pub(crate) fn debug_overlay(world: &mut World, params: &Value) -> Result<Value, 
     } else {
         Value::Null
     };
+    let regions = world.get_resource::<regia_ui::redraw_regions::UiRedrawRegions>();
+    let redraw = regions.filter(|r| r.enabled).map(|r| {
+        let shown: Vec<Value> = r
+            .regions()
+            .iter()
+            .map(|region| {
+                let [x, y, w, h] = region.rect;
+                json!({ "x": x, "y": y, "w": w, "h": h, "age": region.age })
+            })
+            .collect();
+        json!({ "marked": r.marked(), "shown": shown })
+    });
     Ok(json!({
         "enabled": o.enabled,
         "outlines": o.outlines,
@@ -278,6 +297,8 @@ pub(crate) fn debug_overlay(world: &mut World, params: &Value) -> Result<Value, 
         "boxes": boxes,
         "focus_graph": graph_on,
         "focus": focus,
+        "redraw_regions": regions.is_some_and(|r| r.enabled),
+        "redraw": redraw,
     }))
 }
 
@@ -1035,6 +1056,35 @@ mod tests {
             .and_then(|d| d.get("code"))
             .and_then(Value::as_str)
             .unwrap_or("")
+    }
+
+    /// ADR-13273: `redraw_regions` switches the region overlay without forcing a rebuild, and the
+    /// report carries the regions shown.
+    #[test]
+    fn debug_overlay_switches_the_redraw_regions() {
+        let mut w = World::new();
+        let out = debug_overlay(&mut w, &json!({})).unwrap();
+        assert_eq!(out["redraw_regions"], false);
+        assert_eq!(out["redraw"], Value::Null);
+        let out = debug_overlay(&mut w, &json!({ "redraw_regions": true })).unwrap();
+        assert_eq!(out["redraw_regions"], true);
+        assert_eq!(out["redraw"], json!({ "marked": 0, "shown": [] }));
+        assert!(
+            w.get_resource::<UiDamage>().is_none_or(|d| !d.0),
+            "no forced rebuild"
+        );
+        w.resource_mut::<regia_ui::redraw_regions::UiRedrawRegions>()
+            .advance(&[[1.0, 2.0, 3.0, 4.0]]);
+        let out = debug_overlay(&mut w, &json!({})).unwrap();
+        assert_eq!(
+            out["redraw"],
+            json!({ "marked": 1, "shown": [{ "x": 1.0, "y": 2.0, "w": 3.0, "h": 4.0, "age": 0 }] })
+        );
+        let err = debug_overlay(&mut w, &json!({ "redraw_regions": "yes" })).unwrap_err();
+        assert_eq!(code(&err), "bad_flag");
+        let out = debug_overlay(&mut w, &json!({ "redraw_regions": false })).unwrap();
+        assert_eq!(out["redraw_regions"], false);
+        assert_eq!(out["redraw"], Value::Null);
     }
 
     #[test]

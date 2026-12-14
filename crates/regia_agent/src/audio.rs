@@ -705,3 +705,87 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 }
+
+/// Offline levels for decoded PCM or a project sound, or finite seeded SFX rendering.
+pub fn offline_tools(world: &mut World, params: &Value) -> Result<Value, RpcError> {
+    use regia_audio::offline_tools::{OneShot, one_shot_wav, pcm_levels};
+    let invalid = |e: String| RpcError::invalid_params(format!("audio_tool_params: {e}"));
+    let threshold: f32 = match params.get("silence_threshold") {
+        Some(v) => serde_json::from_value(v.clone()).map_err(|e| invalid(e.to_string()))?,
+        None => 0.001,
+    };
+    match params.get("operation").and_then(Value::as_str) {
+        Some("levels") => {
+            let levels = if let Some(path) = crate::params::opt_str(params, "path")? {
+                if params.get("samples").is_some() {
+                    return Err(invalid("give path or samples, not both".into()));
+                }
+                let file = project_file(world, path)?;
+                let sound =
+                    regia_audio::SoundAsset::from_file_static(file).map_err(|e| invalid(e.to_string()))?;
+                sound
+                    .offline_levels(threshold)
+                    .map_err(|e| invalid(e.to_string()))?
+            } else {
+                let samples: Vec<f32> =
+                    serde_json::from_value(params.get("samples").cloned().unwrap_or(Value::Null))
+                        .map_err(|e| invalid(e.to_string()))?;
+                let channels: u16 =
+                    serde_json::from_value(params.get("channels").cloned().unwrap_or(json!(1)))
+                        .map_err(|e| invalid(e.to_string()))?;
+                let rate: u32 =
+                    serde_json::from_value(params.get("sample_rate").cloned().unwrap_or(json!(48000)))
+                        .map_err(|e| invalid(e.to_string()))?;
+                pcm_levels(&samples, channels, rate, threshold).map_err(|e| invalid(e.to_string()))?
+            };
+            serde_json::to_value(levels).map_err(|e| RpcError::internal(e.to_string()))
+        }
+        Some("one_shot") => {
+            let settings: OneShot =
+                serde_json::from_value(params.get("settings").cloned().unwrap_or(json!({})))
+                    .map_err(|e| invalid(e.to_string()))?;
+            // Resolve output confinement before doing synthesis or creating anything.
+            let dir = crate::params::opt_str(params, "out_dir")?
+                .map(|d| confined_out_dir(world, d))
+                .transpose()?;
+            let clip = settings.render().map_err(|e| invalid(e.to_string()))?;
+            let levels = pcm_levels(clip.samples(), 1, clip.sample_rate(), threshold)
+                .map_err(|e| invalid(e.to_string()))?;
+            let mut out = json!({"levels": levels, "settings": settings});
+            if let Some(dir) = dir {
+                let bytes = one_shot_wav(&clip).map_err(|e| invalid(e.to_string()))?;
+                let hash = LoopGenCache::content_hash(&format!("{settings:?}"));
+                let file = format!("one-shot-{hash:016x}.wav");
+                let written =
+                    write_atomic(&dir, &file, &bytes).map_err(|e| RpcError::internal(e.to_string()))?;
+                out["wav"] = json!(written);
+            }
+            Ok(out)
+        }
+        _ => Err(invalid("operation must be levels or one_shot".into())),
+    }
+}
+
+#[cfg(test)]
+mod offline_tool_tests {
+    use super::*;
+
+    #[test]
+    fn offline_tools_work_without_an_audio_plugin() {
+        let mut world = World::new();
+        let out =
+            offline_tools(&mut world, &json!({"operation":"levels", "samples":[0, 1, 0]})).expect("levels");
+        assert_eq!(out["clipped_samples"], 1);
+        assert_eq!(out["silent_frames"], 2);
+        let out = offline_tools(&mut world, &json!({"operation":"one_shot"})).expect("render");
+        assert_eq!(out["levels"]["frames"], 12000);
+        for bad in [
+            json!({}),
+            json!({"operation":"one_shot", "settings":{"gain":2}}),
+            json!({"operation":"levels", "samples":[0], "channels":2}),
+            json!({"operation":"one_shot", "out_dir":"../escape"}),
+        ] {
+            assert!(offline_tools(&mut world, &bad).is_err());
+        }
+    }
+}

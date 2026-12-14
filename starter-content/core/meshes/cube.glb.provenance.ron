@@ -1,0 +1,15 @@
+(
+    format_version: 1,
+    asset: "meshes/cube.glb",
+    origin: Generated(
+        generator: "regia_templates:meshgen/cube",
+        seed: 0,
+        params_hash: "b3:9c12a67570c25993d2fed5ec70d3ec3d1d78ee084e3809428d852d384d038bb2",
+    ),
+    license: "CC0-1.0",
+    attribution_required: false,
+    attribution_text: None,
+    copyright_holder: Some("Sphenisca Regia LLC"),
+    created: "2026-12-02",
+    content_hash: "b3:b01d07447cb29b0175c01014e765245d474fa2d46445972d3b7aa5c55eb23eab",
+)

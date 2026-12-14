@@ -84,8 +84,10 @@ history, Shift+Tab moves the focus back out of the line. The history is kept per
 last, 200 lines) and survives a restart.
 
 `editor.console_run { line }` runs a line as typed there (it joins the history). Result:
-`{ line, reply, printed, pending }`: `reply` is the called method's own reply (`{ var, value, previous? }`
-for a variable), `printed` the log line; `pending: true` when the method answers in a later frame (the
+`{ line, reply, printed, pending }`: `reply` is the called method's own reply for a method; for a
+variable, a read is `{ var, value, source, parked }` (where the value came from and whether it is parked,
+see the Console Variables panel section below) and a set
+is `{ var, value, previous }`, `printed` the log line; `pending: true` when the method answers in a later frame (the
 log prints it then). An error of the called method is returned as that error.
 
 `editor.console_complete { prefix }` is Tab: `{ prefix, line, count, completions: [{ text, kind, hint }] }`
@@ -110,5 +112,61 @@ frame?: boolean`, `?` = optional) or the value.
 The main toolbar's Quick settings menu gathers: Snap and its move, rotate and scale steps (the viewport
 toolbar's Snap, `editor.set_snap`), Realtime viewport (`view.toggle_realtime`), the main viewport's Grid,
 Icons, Bounds, Colliders and Stats flags and Preview sun and sky (its Show menu, `editor.set_viewport`),
-and Autosave on or off (Preferences ▸ Autosave interval: off writes 0, on restores the default;
-`editor.prefs_set`). Each entry changes the same state as its home control.
+Autosave on or off (Preferences ▸ Autosave interval: off writes 0, on restores the default;
+`editor.prefs_set`) and the Play button default (`play.default_mode`, `editor.play_mode`, see
+[Play button mode](pie-modes.md)). Each entry changes the same state as its home control.
+
+## Console Variables panel: `editor.console_vars`, `editor.console_var_edit`
+
+The **Console Variables** tab (panel id `console_vars`; View ▸ Panels ▸ Console Variables, or the palette's
+`window.open_console_vars`) lists the project's console variables, the same registry the console line
+reads and sets, as an ordered list. Each row has its list position, up and down buttons that move it, the
+name (hover shows the help text), the value field, a **Park** checkbox and the source of the current value:
+
+| Source | The current value came from |
+|---|---|
+| `registered` | the value the variable was registered with (its default); a parked variable shows this |
+| `console` | a `name value` console line (typed, or sent with `editor.console_run`) |
+| `panel` | the panel's value field |
+| `agent` | `editor.console_var_edit` |
+
+Type a value and press Enter or Tab to set it (Escape drops the typed text). **Park** sets the current
+value aside and puts the registered default in force without removing the variable; clearing it puts the
+set-aside value and its source back. Setting a value of a parked variable (on the console line or by an
+agent) unparks it. The list starts in registration order; registering a name again keeps its place and
+resets it to its new default.
+
+Console variables are session state, not a document: edits here, like `name value` on the console line,
+are not on the undo stack and are not saved.
+
+`editor.console_vars {}` lists the registry in list order: `{ count, vars: [{ index, name, value, default,
+source, parked, parked_value, help }] }` (`parked_value` is the set-aside value, or `null`).
+
+`editor.console_var_edit { name, value?, park?, index? }` does what the panel does, with source `agent`:
+`value` sets the value (unparks), then `park` parks (`true`) or unparks (`false`), then `index` moves the
+variable to that list position (0 = first). At least one of the three is required. The reply is the
+variable's row as `editor.console_vars` lists it, plus `previous` (the value before) when `value` was given.
+
+```json
+{"method": "editor.console_var_edit", "params": {"name": "game.speed", "value": "2.5"}}
+{"index": 0, "name": "game.speed", "value": "2.5", "default": "1.0", "source": "agent", "parked": false, "parked_value": null, "help": "time scale", "previous": "1.0"}
+```
+
+| Code | When |
+|---|---|
+| `console_var_bad_params` | `name` is missing, `value` is not a string, `park` is not a boolean, `index` is not a whole number from 0, or none of `value`, `park`, `index` was given |
+| `console_var_unknown` | no console variable has that name (nothing changes) |
+| `console_var_index_out_of_range` | `index` is not below the number of variables (nothing changes, not even `value`) |
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+editor.console_complete
+editor.console_run {"line": "<line>"}
+editor.drawer {"drawer": "content"}
+editor.status_bar
+editor.console_vars
+```

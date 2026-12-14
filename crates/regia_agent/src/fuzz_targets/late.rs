@@ -1128,6 +1128,23 @@ pub(super) fn targets() -> Vec<FuzzTarget> {
                 },
             },
         },
+        // The read-only prefab of an imported model (the `prefab/model` sub-asset payload,
+        // ADR-12509 (5)).
+        FuzzTarget {
+            name: "model-prefab",
+            format: Some("model-prefab"),
+            format_version: regia_asset::MODEL_PREFAB_FORMAT_VERSION,
+            round_trip: true,
+            input: FuzzInput::Bytes {
+                fixture: model_prefab_fixture,
+                load: |b| {
+                    regia_asset::ModelPrefab::from_postcard(b)
+                        .map_err(e)?
+                        .to_postcard()
+                        .map_err(e)
+                },
+            },
+        },
         // Vehicle configurations (`docs/formats/vehicle.md`, ADR-2301): load, validate, write back.
         text(
             "vehicle",
@@ -1327,6 +1344,16 @@ fn cooked_model_fixture() -> Vec<u8> {
             node("Base", -1.0, -1.0, None),
         ],
     }
+    .to_postcard()
+    .unwrap_or_default()
+}
+
+/// The prefab of a model whose source has the nil id (a fixed, non-nil model id).
+fn model_prefab_fixture() -> Vec<u8> {
+    regia_asset::ModelPrefab::new(regia_asset::AssetId::sub_asset(
+        regia_asset::AssetId::NIL,
+        "model",
+    ))
     .to_postcard()
     .unwrap_or_default()
 }

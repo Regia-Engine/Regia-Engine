@@ -209,3 +209,13 @@ air: pixels whose rays never come near the shaft stay dark
 tests check the lookup against an analytic shadow map: air under a roof slab deeper than the
 cascade resolves reads no sun at five cascade sizes and five places in the square, air above it
 keeps the sun, and lit level ground does not shadow itself.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+render.fog_lights
+render.fog_shadow {"point": [0.0, 2.0, 0.0]}
+```

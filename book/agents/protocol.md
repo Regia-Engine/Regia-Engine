@@ -249,6 +249,7 @@ Methods moved out of `read` by this rule:
 | `editor.tests_panel_open` | `read` | `edit_scene`, mutating | replaces the editor selection |
 | `editor.agent_changes_select` | `read` | `edit_scene`, mutating | sets which change the panel shows |
 | `editor.tests_panel_run` | `play`, not mutating | `play`, mutating | queues a play-in-editor run |
+| `play.physical_plan` | `read` | `play`, mutating | takes an output path for the planned invocation; planning creates no files and launches no process (ADR-14582) |
 
 ## JSON examples in the guide
 
@@ -295,3 +296,14 @@ snapshot mechanically the same way (`preflight` forwards its `--base` to the rat
 fragment diff uses the same merge-base as `--changed`). The failure message of
 `cargo xtask agent-snapshot --check` names the method and the exact fix. The Rust API of the engine crates
 is held the same way by `cargo xtask api-snapshot` (`docs/api-snapshots/README.md`).
+
+## Example blocks for every method
+
+`cargo xtask agent-examples` (run by `book-check`, `cargo xtask preflight` and CI) also holds an *example block*
+for every method of `book/COVERAGE.md`, the method table and the host extension table alike: a fenced block on
+one of the pages the method is mapped to that calls it, as `method.name { params }` (or a bare `method.name`,
+for a method without required params), a JSON-RPC request whose `method` it is, a bare params object under the
+method's own heading, or `regia agent call method.name`. A fence tagged `ignore` is not an example. A method
+with none fails the command and `book-check`, so the merge gate (ADR-12468). A page's `Example calls` block
+near its end lists one call per method, so a new method needs a line there before its lane can pass the book
+checks.

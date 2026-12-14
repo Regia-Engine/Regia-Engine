@@ -369,11 +369,13 @@ fn capsule_axis_and_kinematic_spin_digest_bits_are_stable() {
     // pair cap of 12 (ADR-5313; with `SEPARATE_CELL_CAP` lifted to 1_000_000 the pair hashes to
     // the uncapped solver's digests), and the entity rows of the bodies: every resource entity
     // `PhysicsPlugin` adds above them (`ParentedBodyWarnings`, ADR-8716; `SpawnOrder<MeshCollider>`,
-    // ADR-10569, ADR-11460) moves each body's row by one and the pins with it, with nothing in the
-    // fluid or the coupling changed. Both pins are asserted after both runs, so one run prints both
-    // digests.
-    assert_eq!(capsule_digest, 0x62ee_a017_3cd8_37e9, "capsule digest pin");
-    assert_eq!(digest, 0x20ad_f69e_aaa2_acab, "kinematic spin digest pin");
+    // ADR-10569, ADR-11460; the `PhysicsEvent`, `BodySlept` and `BodyWoke` message queues and
+    // `SleepEventLog`, ADR-14783, ADR-14785; `PhysicsCapture` under the `capture` feature,
+    // ADR-14718, on in this crate's dev-dependency as in the workspace build) moves each body's row
+    // by one and the pins with it, with nothing in the fluid or the coupling changed. Both pins are
+    // asserted after both runs, so one run prints both digests.
+    assert_eq!(capsule_digest, 0x2995_233f_d056_85f2, "capsule digest pin");
+    assert_eq!(digest, 0xff91_0314_66a3_9d90, "kinematic spin digest pin");
 }
 
 /// A paused simulation hands no impulse to its bodies: the coupling only applies

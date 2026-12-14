@@ -431,7 +431,9 @@ height layer for a set layer), a row per layer (top of the stack first) with sel
 Lock/Unlock, Move up, Move down, Delete and Opacity, a Name field and Rename for the active layer,
 Base, and Flatten into base. An owned layer shows `owned by <graph> · <output>` and **Detach procgen**.
 The active layer that is not owned has Procgen graph and Output fields and **Attach procgen**.
-**Paint weight** writes channel 1 at sample (0, 0) and is disabled while the active layer is owned.
+**Paint weight** activates the viewport material brush with the selected material channel.
+It authors nothing until a cursor stroke, and is disabled when the active edit layer refuses
+painting (hidden, locked, zero opacity or procgen-owned).
 The panel shows the folded weights at (0, 0). Every control is reachable with Tab and works with
 Enter, Space or the arrow keys. A level save writes `<map>.terrain.editlayers` version 2 beside the
 level (`docs/formats/terrain-editlayers.md`); opening the level reads it back, including a version 1
@@ -506,3 +508,188 @@ Every parameter is checked before any is applied, so a refused call leaves the b
 | `terrain_brush_bad_strength` | `strength` is outside the range of the current `strength_kind` |
 | `terrain_brush_bad_falloff` | `falloff` is not a number from 0 to 1 |
 | `terrain_brush_bad_curve` | `curve` is not one of the four names |
+
+### Brush sources, pen pressure and Flatten options (ADR-13638)
+
+The same Brush section chooses the brush source, what pen pressure scales and, in Flatten mode,
+how Flatten moves the ground. `editor.terrain_brush_set` takes the same fields, and its result
+lists them after `curve`. Height strokes and material-layer strokes both use the source and the
+pressure; the Flatten options apply to height strokes in Flatten mode.
+
+- **Image stamp** (`source: "image"`): one channel of an image scales the stroke's coverage. The
+  image is centered on the brush and covers its width. It turns with `rotation` and repeats
+  `tiling` times across the brush. A drag lays stamps a quarter of the brush width apart.
+- **World pattern** (`source: "pattern"`): the image repeats every `pattern_scale` meters and stays
+  fixed to the world, so moving the brush reveals more of the same pattern.
+- **Pen pressure**: `pressure_size` scales the brush size and `pressure_strength` scales its strength
+  by the pressure the tablet reports, from 0 to 1. With no pen, strokes use full size and strength.
+  Agents cannot hold a pen, so `pen_pressure` sets the value the next strokes use.
+- **Flatten options**: `flatten_direction` makes Flatten raise only or lower only. `flatten_slope`
+  flattens toward the plane that touches the ground at the stroke start. `terrace_step` snaps
+  heights to steps that far apart through the target. While Flatten is the mode, the viewport
+  draws the target plane under the cursor and keeps it fixed during a stroke.
+
+A source with no image, or the `shape` source, strokes with the plain shape. Strokes that use none
+of these options are unchanged. Each stroke is still one undo step.
+
+```json
+{ "method": "editor.terrain_brush_set", "params": { "source": "pattern", "image": "assets/brushes/rocks.png", "channel": "red", "pattern_scale": 16.0, "pressure_strength": true, "flatten_direction": "raise_only", "terrace_step": 0.5 } }
+→ { "shape": "circle", "size": 12.5, "length": null, "strength": 2.0, "strength_kind": "amount", "falloff": 0.4, "curve": "tip", "source": "pattern", "image": "/project/assets/brushes/rocks.png", "channel": "red", "rotation": 0.0, "tiling": 1.0, "pattern_scale": 16.0, "pressure_size": false, "pressure_strength": true, "pen_pressure": null, "flatten_direction": "raise_only", "flatten_slope": false, "terrace_step": 0.5 }
+```
+
+| Parameter | Meaning |
+|---|---|
+| `source` | `shape` (the plain shape), `image` (a stamp that follows the brush) or `pattern` (fixed to the world) |
+| `image` | Path to the image read as the mask, relative to the project or absolute under the project or the temp directory; larger images are downscaled to 1024 texels. `null` clears it |
+| `channel` | `luminance`, `red`, `green`, `blue` or `alpha`. A new channel re-reads the held image |
+| `rotation` | Mask rotation in degrees, -360 to 360 |
+| `tiling` | Image stamp repeats across the brush, 1 to 16 |
+| `pattern_scale` | Meters one pattern repeat covers, 0.01 to 65536 |
+| `pressure_size`, `pressure_strength` | `true` to scale the size or the strength by pen pressure |
+| `pen_pressure` | The pressure the next strokes use, 0 to 1; `null` means no pen. A mouse press does not clear a value set here |
+| `flatten_direction` | `both`, `raise_only` or `lower_only` |
+| `flatten_slope` | `true` to flatten to the slope under the stroke start |
+| `terrace_step` | Terrace spacing in meters, 0 (off) to 10000 |
+
+| Error `reason` (code `F0002`) | Meaning |
+|---|---|
+| `terrain_brush_bad_source` | `source` is not `shape`, `image` or `pattern` |
+| `terrain_brush_bad_image` | `image` is not a string or `null`, or the file cannot be read as an image |
+| `path_outside_project` | `image` leaves the project and the temp directory |
+| `terrain_brush_bad_channel` | `channel` is not one of the five names |
+| `terrain_brush_bad_rotation` | `rotation` is not a number from -360 to 360 |
+| `terrain_brush_bad_tiling` | `tiling` is not a number from 1 to 16 |
+| `terrain_brush_bad_pattern_scale` | `pattern_scale` is not a number from 0.01 to 65536 |
+| `terrain_brush_bad_pressure` | `pressure_size` or `pressure_strength` is not a boolean |
+| `terrain_brush_bad_pen_pressure` | `pen_pressure` is not a number from 0 to 1 or `null` |
+| `terrain_brush_bad_flatten_direction` | `flatten_direction` is not one of the three names |
+| `terrain_brush_bad_flatten_slope` | `flatten_slope` is not a boolean |
+| `terrain_brush_bad_terrace_step` | `terrace_step` is not a number from 0 to 10000 |
+
+Pen pressure arrives from platforms that report touch or pen force to the editor window. Tablets
+that the platform reports as a plain mouse send no pressure, and their strokes use full size and
+strength.
+
+### Material-weight publication (P-236, ADR-11252)
+
+`terrain.edit_layer_paint_weights`, layer visibility/opacity/delete/flatten and their editor
+undo publish the folded material mix to `TerrainPaint`. The existing editor save writes that
+flattened mix to `<map>.weights.bin`; the edit-layer sidecar retains the editable signed deltas.
+Only authored material samples are changed.
+Samples outside the sparse weight data keep their procedural or painted appearance.
+
+The viewport's Terrain mode `5` paints the selected material channel under the cursor into the
+active edit layer; `,` and `.` step the material channel once mode `5` is active, while `-` and
+`=` scale brush strength. The same brush core is available via
+`terrain.stroke` with a material `layer`. A completed stroke is one undo step; hide/show and
+opacity also republish the material mix. Weight strokes into hidden, transparent, locked or
+procgen-owned layers are refused with the existing `edit_layer_hidden`, `edit_layer_locked`
+or `edit_layer_owned` reasons. No new method or error code is added.
+
+Before a world-backed sample is authored, its existing procedural/painted material mix is
+captured into the sidecar's existing base-weight data. Hiding the new layer or undoing its
+stroke restores that original mix. Capture is sparse, and redo across layer creation retains
+the captured base. A pure stack with no captured or authored base still uses channel 0 at
+weight 1. Older sidecars retain their existing base-weight interpretation.
+
+On a terrain with edit layers, `terrain.stroke { mode: "paint", layer: ... }` and the viewport
+share target validation and paint-map preparation. The map is initialized on demand, including
+on a fresh terrain with no weights file. The selected material channel remains available when
+its current weight is zero. Explicit `edit_layer` overrides on `terrain.stroke` remain reserved
+for height strokes; material strokes use the active edit layer.
+
+The normal editor terrain draw and capture snapshots read the composed painted map
+with the sculpt tool inactive (ADR-11347). Hide/show, opacity and loaded weights update
+the GPU material through the existing methods above. Custom render hosts can install
+`TerrainPaint.0` through `TerrainSharedDraw::set_painted_weights`; this uses authored
+coverage on both material paths. Cooked `set_splat_weights` remains a separate
+band-multiplier API. The process regression captures one static camera before and after
+hiding the material layer, and checks zero opacity and saved-weight reload without goldens.
+Final verification results are recorded in the work report.
+
+## The paint layer list (`editor.terrain_paint_layers`)
+
+The Terrain panel's **Paint layers** list (ADR-13278) has one row per layer of the terrain's layer
+stack and per paint channel past it: a thumbnail of the layer's albedo texture tinted by its color
+(a swatch of the color while the picture loads or when the layer has no texture), the layer name
+(`Channel <n>` for a channel without a layer asset), how much of the terrain it covers, its badges,
+and the **Paint** and **Fill** buttons. Every button is reached with Tab; the thumbnail carries the
+layer name as its accessible name.
+
+- **Badges.** `layer_missing`: the channel holds paint but the terrain has no layer asset at that
+  index, so the paint does not show. `texture_missing`: the layer names an albedo texture that is
+  not a file in the project.
+- **Warnings.** While the brush paints a layer, the list warns above the rows: `no_channel` (a
+  terrain without edit layers has no paint plane for that layer yet, so strokes are refused; Fill
+  creates it), `layer_missing` and `texture_missing` as above.
+- **Paint** selects the terrain, turns the terrain tool on and makes the brush paint that layer
+  (tool state, not an undo entry).
+- **Fill** makes the layer cover the whole terrain: its channel at full weight and every other
+  channel cleared, as one undo entry. Undo restores the original channel count and whether the
+  paint map existed; saving after undo also removes a sidecar created by the undone Fill. With
+  edit layers, Fill changes the active target's material vector, compensating its opacity and
+  the other enabled layers without changing their authored weights. The result counts changed
+  grid samples once each. Fill stages and validates the complete result before publication;
+  paint storage above 256 MiB or edit-layer staging above the import undo limit is refused
+  (`terrain_paint_fill_too_large`) without changing the terrain.
+
+The coverage counts scan every paint plane, so the panel keeps them and recounts only when the paint,
+the layer stack or the terrain changes and no stroke is running; texture files are re-checked every
+120 frames.
+
+| Method | Params | Result |
+|---|---|---|
+| `editor.terrain_paint_layers` | `entity?` | `{ entity, width, height, channels, edit_layers, rows: [{ index, name, tint, albedo_texture, has_layer, has_channel, painted, badges }], brush_layer, warnings }` |
+| `editor.terrain_paint_layer_select` | `layer`, `entity?` | the same |
+| `editor.terrain_paint_layer_fill` | `layer`, `entity?` | the same plus `changed` (samples that changed; 0 adds no undo entry) |
+
+`entity` defaults to the selected terrain, else the first one. `layer` is the channel index, 0 to 7.
+
+```json
+{ "method": "editor.terrain_paint_layer_fill", "params": { "layer": 1 } }
+→ { "entity": 4294967301, "width": 65, "height": 65, "channels": 2, "edit_layers": false,
+    "rows": [ { "index": 0, "name": "grass", "tint": [0.2, 0.5, 0.1], "albedo_texture": null,
+                "has_layer": true, "has_channel": true, "painted": 0, "badges": [] },
+              { "index": 1, "name": "rock", "tint": [0.5, 0.5, 0.5], "albedo_texture": "textures/rock.png",
+                "has_layer": true, "has_channel": true, "painted": 4225, "badges": [] } ],
+    "brush_layer": null, "warnings": [], "changed": 4225 }
+```
+
+| Error `reason` (code `F0002`) | Meaning |
+|---|---|
+| `terrain_paint_no_terrain` | No terrain to paint, or `entity` is not a terrain |
+| `terrain_paint_bad_layer` | `layer` is missing or not 0 to 7 |
+| `terrain_paint_fill_too_large` | The Fill changes more than it can keep for undo |
+| `terrain_paint_refused` | The paint map or the active edit layer refused the change; the terrain is as before |
+
+## Georeferenced DEM creation
+
+`editor.terrain_create` also accepts optional object `georeference` with
+`latitude_deg`, `longitude_deg` and `altitude_m`: the WGS84 ellipsoidal anchor
+of the grid center. Use it with a square north-up 16-bit heightmap, meter-spaced
+`cell_size`, absolute ellipsoidal `height_range`, vertex-centered samples and
+an extent no larger than 20 km. The generated local frame uses X east, Y up,
+and negative Z north; all sample counts and row order are preserved. Its height
+range subtracts the anchor altitude, and the terrain sidecar retains the anchor.
+Omitting `georeference` keeps ordinary local creation unchanged. The New terrain
+dialog exposes the same controls.
+
+See [Georeferenced terrain generation](georeferenced-terrain.md) for the complete
+request, coordinate bounds, `editor.terrain_georeference` preview and `.meta` v3
+migration constraint. Invalid coordinate ranges or unsupported registration/source
+return `terrain_georeference_bad_params`; malformed create parameters retain the
+existing `terrain_create_bad_params` error.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+terrain.edit_layer_delete {"layer": "Hills"}
+terrain.edit_layers
+terrain.load_paint {"path": "maps/arena.weights.bin"}
+terrain.save_paint {"path": "maps/arena.level.ron"}
+editor.terrain_paint_layer_select {"layer": 1}
+editor.terrain_paint_layers
+```

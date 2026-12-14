@@ -137,3 +137,14 @@ These names are `ChunkError` codes, or a verify `check`. Protocol codes from the
 | `release_signature_newer` | A `.sig` has a `format` above 1 (the canonical reader and the fuzz target; `verify` reports `manifest_signature`). |
 | `unsafe_path` | A planned upload name is not a single file name. |
 | `io_error` | A path could not be read or written. |
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+Host methods outside the runtime schema (the `agent-examples` check does not read this block):
+
+```text
+release.sign_status {"dir": "<dir>"}
+```

@@ -202,6 +202,9 @@ pub(crate) fn frame_aov(world: &mut World, params: &Value) -> Result<Value, RpcE
             let view = extracted.window_views().first().map_or(0, |(i, _)| *i);
             runtime.0.set_outdoor(extracted.outdoor.clone());
             runtime.0.set_valley_mist(extracted.valley_mist.clone());
+            runtime
+                .0
+                .set_sparse_volumes(&extracted.sparse_volumes, extracted.volume_quality);
             runtime.0.set_interior_scene(extracted.enclosure.clone());
             let frame = extracted.frame_scene(view, request.width, request.height);
             capture_frame_aov(&mut runtime.0, device, &frame).map_err(|e| {

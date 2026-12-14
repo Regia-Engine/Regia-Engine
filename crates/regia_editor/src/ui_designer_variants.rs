@@ -6,7 +6,7 @@
 //! (`book/agents/ui-designer.md`).
 //!
 //! The active variant is view state of the open document ([`PreviewSettings::variant`]): it is never
-//! written to the file and takes no undo step. Adding, removing and resetting are document edits (one
+//! written to the file and takes no undo step. Adding, changing conditions, removing and resetting are document edits (one
 //! undo step each); while a variant is active a field edit ([`DesignOp::Set`]) changes only that
 //! variant's overrides, so the base stays byte for byte, and a structure edit (add, remove, move,
 //! duplicate) is refused.
@@ -296,6 +296,30 @@ pub fn add_variant(
     Ok(index)
 }
 
+/// Replaces a variant's conditions in one undo step, preserving its overrides and the base.
+///
+/// The preview keeps its size and insets: they are view state outside the undo history, so undo
+/// would leave a moved preview behind. Returns whether the game shows the variant at the current
+/// preview size or at some size [`sample_size`] tries (`false`: an earlier variant matches every
+/// size this one does).
+pub fn set_when(doc: &mut UiDesign, index: usize, when: VariantWhen) -> Result<bool, DesignerError> {
+    if index >= doc.file().variants.len() {
+        return Err(bad_variant(index, doc.file().variants.len()));
+    }
+    if let Some(problem) = when.problem() {
+        return Err(DesignerError::new("bad_when", problem));
+    }
+    if doc.file().variants[index].when != when {
+        let mut file = doc.file().clone();
+        file.variants[index].when = when;
+        let selection = doc.selection.clone().unwrap_or_default();
+        doc.replace_as_step(file, selection);
+    }
+    let variants = &doc.file().variants;
+    Ok(select_variant(variants, doc.preview.size) == Some(index)
+        || sample_size(variants, Some(index)).is_some())
+}
+
 /// Removes variant `index` (one undo step); the active variant follows its position, or goes back to
 /// Base when it was the removed one.
 pub fn remove_variant(doc: &mut UiDesign, index: usize) -> Result<(), DesignerError> {
@@ -438,6 +462,10 @@ fn test_id(ui: &egui::Ui, key: &str, id: egui::Id) {
     ui.data_mut(|d| d.insert_temp(egui::Id::new(("ui-designer-test-id", key)), id));
 }
 
+/// The warning the toolbar and Apply conditions show when no preview size shows the variant.
+const UNREACHABLE_VARIANT: &str =
+    "no preview size shows this variant: an earlier variant matches every size it does";
+
 fn report<T>(error: &mut Option<String>, result: Result<T, DesignerError>) -> Option<T> {
     match result {
         Ok(v) => Some(v),
@@ -450,7 +478,7 @@ fn report<T>(error: &mut Option<String>, result: Result<T, DesignerError>) -> Op
 
 /// The canvas toolbar's variant switcher: Base, then each variant (each a focusable button: Tab and
 /// Space or Enter switch from the keyboard), Add portrait / Add landscape, and Remove for the active
-/// variant. A variant's size bounds are edited through `editor.ui_designer_variant` or the file.
+/// variant. Add resolution creates a width-specific variant; Conditions edits the active conditions.
 pub fn variant_bar(ui: &mut egui::Ui, doc: &mut UiDesign, error: &mut Option<String>) {
     let file = doc.file();
     let current = active(file, &doc.preview);
@@ -464,6 +492,7 @@ pub fn variant_bar(ui: &mut egui::Ui, doc: &mut UiDesign, error: &mut Option<Str
     let mut pick: Option<Option<usize>> = None;
     let mut add: Option<Orientation> = None;
     let mut remove = false;
+    let mut resolution = false;
     ui.horizontal_wrapped(|ui| {
         ui.label(tr!("ed-ui-designer-variants-variant", "Variant"));
         let base = ui
@@ -523,6 +552,10 @@ pub fn variant_bar(ui: &mut egui::Ui, doc: &mut UiDesign, error: &mut Option<Str
         if landscape.clicked() {
             add = Some(Orientation::Landscape);
         }
+        let r = ui.button(tr!("ed-ui-designer-variants-add-resolution", "Add resolution"));
+        #[cfg(test)]
+        test_id(ui, "variant:add-resolution", r.id);
+        resolution = r.clicked();
         if current.is_some() {
             let r = ui
                 .button(tr!("ed-ui-designer-variants-remove-variant", "Remove variant"))
@@ -561,16 +594,126 @@ pub fn variant_bar(ui: &mut egui::Ui, doc: &mut UiDesign, error: &mut Option<Str
     {
         pick = Some(Some(index));
     }
+    if resolution {
+        let width = doc.preview.size[0];
+        if let Some(index) = report(
+            error,
+            add_variant(
+                doc,
+                None,
+                VariantWhen {
+                    min_width: Some(width),
+                    max_width: Some(width),
+                    ..VariantWhen::default()
+                },
+            ),
+        ) {
+            pick = Some(Some(index));
+        }
+    }
     if remove && let Some(i) = current {
         report(error, remove_variant(doc, i));
     }
     if let Some(index) = pick
         && report(error, select(doc, index)) == Some(false)
     {
-        *error = Some(
-            "no preview size shows this variant: an earlier variant matches every size it does".to_owned(),
-        );
+        *error = Some(UNREACHABLE_VARIANT.to_owned());
     }
+    if let Some(index) = active(doc.file(), &doc.preview) {
+        condition_editor(ui, doc, index, error);
+    }
+}
+
+fn condition_editor(ui: &mut egui::Ui, doc: &mut UiDesign, index: usize, error: &mut Option<String>) {
+    let _span = tracing::debug_span!(target: "regia_editor", "ui_designer_variant_conditions").entered();
+    let id = ui.id().with("variant-conditions");
+    let stamp = (doc.serial(), index, doc.revision());
+    let mut when = ui
+        .data_mut(|data| data.get_temp::<((u64, usize, u64), VariantWhen)>(id))
+        .filter(|(cached, _)| *cached == stamp)
+        .map(|(_, when)| when)
+        .unwrap_or_else(|| doc.file().variants[index].when.clone());
+    egui::CollapsingHeader::new(tr!("ed-ui-designer-variants-conditions", "Conditions"))
+        .default_open(true)
+        .show(ui, |ui| {
+            egui::ComboBox::from_id_salt("variant-orientation")
+                .selected_text(match when.orientation {
+                    None => tr!("ed-ui-designer-variants-any-orientation", "Any orientation"),
+                    Some(Orientation::Portrait) => tr!("ed-ui-designer-variants-portrait", "Portrait"),
+                    Some(Orientation::Landscape) => tr!("ed-ui-designer-variants-landscape", "Landscape"),
+                })
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(
+                        &mut when.orientation,
+                        None,
+                        tr!("ed-ui-designer-variants-any-orientation", "Any orientation"),
+                    );
+                    ui.selectable_value(
+                        &mut when.orientation,
+                        Some(Orientation::Portrait),
+                        tr!("ed-ui-designer-variants-portrait", "Portrait"),
+                    );
+                    ui.selectable_value(
+                        &mut when.orientation,
+                        Some(Orientation::Landscape),
+                        tr!("ed-ui-designer-variants-landscape", "Landscape"),
+                    );
+                });
+            for (field, (label, bound)) in [
+                (
+                    tr!("ed-ui-designer-variants-min-width", "Minimum width"),
+                    &mut when.min_width,
+                ),
+                (
+                    tr!("ed-ui-designer-variants-max-width", "Maximum width"),
+                    &mut when.max_width,
+                ),
+                (
+                    tr!("ed-ui-designer-variants-min-aspect", "Minimum aspect"),
+                    &mut when.min_aspect,
+                ),
+                (
+                    tr!("ed-ui-designer-variants-max-aspect", "Maximum aspect"),
+                    &mut when.max_aspect,
+                ),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                // The field index gives the optional controls stable identities when earlier bounds are disabled.
+                ui.push_id(field, |ui| {
+                    ui.horizontal(|ui| {
+                        let mut enabled = bound.is_some();
+                        let toggle = ui.checkbox(&mut enabled, label);
+                        #[cfg(test)]
+                        test_id(ui, &format!("variant:bound:{field}"), toggle.id);
+                        if toggle.changed() {
+                            *bound = enabled.then_some(1.0);
+                        }
+                        if let Some(value) = bound {
+                            ui.add(egui::DragValue::new(value).range(0.0..=f32::MAX).speed(0.1))
+                                .labelled_by(toggle.id);
+                        }
+                    })
+                });
+            }
+            if let Some(problem) = when.problem() {
+                ui.colored_label(ui.visuals().error_fg_color, problem);
+            }
+            let apply = ui.add_enabled(
+                when.problem().is_none(),
+                egui::Button::new(tr!(
+                    "ed-ui-designer-variants-apply-conditions",
+                    "Apply conditions"
+                )),
+            );
+            #[cfg(test)]
+            test_id(ui, "variant:apply-conditions", apply.id);
+            if apply.clicked() && report(error, set_when(doc, index, when.clone())) == Some(false) {
+                *error = Some(UNREACHABLE_VARIANT.to_owned());
+            }
+        });
+    ui.data_mut(|data| data.insert_temp(id, (stamp, when)));
 }
 
 /// The inspector's Overrides section while a variant is active: each overridden field of the node
@@ -708,6 +851,17 @@ fn variant(world: &mut World, params: &Value) -> Result<Value, RpcError> {
             extra.insert("index".into(), json!(index));
             extra.insert("reachable".into(), json!(reachable));
         }
+        "set_when" => {
+            let index = index_param(params)?
+                .ok_or_else(|| RpcError::invalid_params("`index` is required for set_when"))?;
+            let value = params
+                .get("when")
+                .ok_or_else(|| RpcError::invalid_params("`when` is required for set_when"))?;
+            let when = serde_json::from_value(value.clone())
+                .map_err(|e| rpc(DesignerError::new("bad_when", format!("when: {e}"))))?;
+            let reachable = set_when(doc, index, when).map_err(rpc)?;
+            extra.insert("reachable".into(), json!(reachable));
+        }
         "select" => {
             let index = index_param(params)?;
             let reachable = select(doc, index).map_err(rpc)?;
@@ -730,7 +884,7 @@ fn variant(world: &mut World, params: &Value) -> Result<Value, RpcError> {
         }
         other => {
             return Err(RpcError::invalid_params(format!(
-                "action {other:?} is not one of list, add, select, remove, reset"
+                "action {other:?} is not one of list, add, set_when, select, remove, reset"
             )));
         }
     }
@@ -753,19 +907,19 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                 step) and select it. select: edit a variant (index) or the base (no index); the preview \
                 switches to a size that shows it; while a variant is selected, editor.ui_designer_set writes \
                 that variant's overrides only and structure edits are refused. remove: delete a variant (one \
-                undo step). reset: remove the selected variant's override of node's key (or all of node's).",
+                undo step). set_when: replace conditions, preserving overrides (one undo step); the preview keeps its size and reachable says whether any size shows the variant. reset: remove the selected variant's override of node's key (or all of node's).",
             params: &[
                 ParamSchema {
                     name: "action",
                     kind: "string",
                     required: false,
-                    description: "list (default), add, select, remove or reset.",
+                    description: "list (default), add, set_when, select, remove or reset.",
                 },
                 ParamSchema {
                     name: "index",
                     kind: "integer",
                     required: false,
-                    description: "The variant (from 0) for select and remove; select without it edits the base.",
+                    description: "The variant (from 0) for set_when, select and remove; select without it edits the base.",
                 },
                 ParamSchema {
                     name: "name",
@@ -777,7 +931,7 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                     name: "when",
                     kind: "object",
                     required: false,
-                    description: "add: { orientation?: portrait|landscape, min_width?, max_width?, min_aspect?, max_aspect? } (logical px; aspect is width / height; bounds inclusive). Empty matches every window.",
+                    description: "add/set_when: { orientation?: portrait|landscape, min_width?, max_width?, min_aspect?, max_aspect? } (logical px; aspect is width / height; bounds inclusive). Empty matches every window.",
                 },
                 ParamSchema {
                     name: "node",
@@ -840,6 +994,105 @@ mod tests {
         let mut d = UiDesigner::default();
         d.open_text(DOC, None).expect("open");
         d
+    }
+
+    #[test]
+    fn parity_08_p_271() {
+        let (mut d, before) = call(designer(), json!({"action": "list"}));
+        let original = d.doc_mut().expect("doc").file().clone();
+        let when = json!({"min_width": 800.0, "max_width": 1200.0,
+            "min_aspect": 1.0, "max_aspect": 2.0});
+        let (mut d, out) = call(d, json!({"action": "set_when", "index": 0, "when": when}));
+        assert_eq!(out["variants"][0]["when"], when);
+        assert_eq!(out["undo"].as_u64(), before["undo"].as_u64().map(|n| n + 1));
+        assert_eq!(d.doc_mut().expect("doc").file().root, original.root);
+        assert_eq!(
+            d.doc_mut().expect("doc").file().variants[0].overrides,
+            original.variants[0].overrides
+        );
+        let (mut d, err) = call_err(
+            d,
+            json!({"action": "set_when", "index": 0,
+            "when": {"min_width": 1200, "max_width": 800}}),
+        );
+        assert_eq!(data_code(&err), Some("ui_designer_bad_when"));
+        assert_eq!(
+            d.doc_mut().expect("doc").undo_len() as u64,
+            out["undo"].as_u64().expect("undo")
+        );
+        d.doc_mut().expect("doc").undo().expect("undo");
+        assert_eq!(d.doc_mut().expect("doc").file(), &original);
+        d.doc_mut().expect("doc").redo().expect("redo");
+        assert_eq!(
+            serde_json::to_value(&d.doc_mut().expect("doc").file().variants[0].when).expect("when"),
+            when
+        );
+    }
+
+    fn save_parity_shot(name: &str, png: &[u8]) {
+        if std::env::var_os("REGIA_PARITY_08_SHOTS").is_none() {
+            return;
+        }
+        let dir = regia_test_utils::unique_temp_dir("parity-08-variant-shot");
+        std::fs::create_dir_all(&dir).expect("screenshot directory");
+        let path = dir.join(name);
+        regia_test_utils::write_atomic(&path, png).expect("screenshot artifact");
+        eprintln!("PARITY_08_SHOT={}", path.display());
+    }
+
+    /// The registered agent surface produces runtime screenshots that reflect edited conditions.
+    #[test]
+    fn parity_08_p_271_agent_render() {
+        let mut app = regia_app::App::new();
+        let world = app.world_mut();
+        world.insert_resource(regia_render::RenderDevice::shared_headless().expect("headless device"));
+        let invoke = |world: &mut World, name: &str, params: Value| {
+            let table = crate::agent_ext::all_methods();
+            let (_, handler) = table
+                .iter()
+                .find(|(schema, _)| schema.name == name)
+                .expect("registered method");
+            handler(world, &params).unwrap_or_else(|error| panic!("{name}: {error:?}"))
+        };
+        invoke(world, "editor.ui_designer_open", json!({"new": true}));
+        invoke(
+            world,
+            "editor.ui_designer_edit",
+            json!({"op": "add", "parent": "/", "preset": "button"}),
+        );
+        invoke(
+            world,
+            "editor.ui_designer_variant",
+            json!({"action": "add", "when": {"max_width": 100}}),
+        );
+        invoke(
+            world,
+            "editor.ui_designer_edit",
+            json!({"op": "set", "node": "/0", "key": "opacity", "value": 0.1}),
+        );
+        invoke(world, "editor.ui_designer_variant", json!({"action": "select"}));
+        let params = json!({"size": [320, 180], "safe_area": [0, 0, 0, 0]});
+        let before = invoke(world, "editor.ui_designer_render", params.clone());
+        invoke(
+            world,
+            "editor.ui_designer_variant",
+            json!({"action": "set_when", "index": 0, "when": {"max_width": 640}}),
+        );
+        let after = invoke(world, "editor.ui_designer_render", params);
+        for (name, shot) in [("variant-before.png", &before), ("variant-after.png", &after)] {
+            assert_eq!(shot["mime"], "image/png");
+            assert_eq!(shot["width"], 320);
+            assert_eq!(shot["height"], 180);
+            let bytes =
+                crate::reference::base64_decode(shot["png_base64"].as_str().expect("PNG")).expect("base64");
+            assert!(bytes.starts_with(b"\x89PNG"));
+            save_parity_shot(name, &bytes);
+            assert!(shot["drawn_pixels"].as_u64().expect("drawn pixels") > 0);
+        }
+        assert_ne!(
+            before["png_base64"], after["png_base64"],
+            "edited conditions change the runtime rendering at this resolution"
+        );
     }
 
     fn base_text(file: &UiFile) -> String {
@@ -1282,6 +1535,59 @@ mod tests {
         }
     }
 
+    #[test]
+    fn parity_08_p_271_keyboard() {
+        let mut bar = Bar::new();
+        bar.frame(Vec::new());
+        bar.focus("variant:0");
+        bar.press(egui::Key::Space);
+        let before = bar.doc().undo_len();
+        bar.focus("variant:bound:0");
+        bar.press(egui::Key::Space);
+        assert_eq!(
+            bar.doc().file().variants[0].when.min_width,
+            None,
+            "draft is not committed yet"
+        );
+        bar.focus("variant:apply-conditions");
+        bar.press(egui::Key::Enter);
+        assert_eq!(bar.doc().file().variants[0].when.min_width, Some(1.0));
+        assert_eq!(bar.doc().undo_len(), before + 1);
+        bar.doc().undo().expect("undo");
+        assert_eq!(bar.doc().file().variants[0].when.min_width, None);
+        bar.frame(Vec::new());
+        bar.focus("variant:add-resolution");
+        bar.press(egui::Key::Space);
+        assert_eq!(bar.doc().file().variants.len(), 2);
+        let width = bar.doc().preview.size[0];
+        assert_eq!(bar.doc().file().variants[1].when.min_width, Some(width));
+        assert_eq!(bar.doc().file().variants[1].when.max_width, Some(width));
+        assert!(bar.error.is_none(), "{:?}", bar.error);
+    }
+
+    #[test]
+    fn condition_form_keeps_valid_bounds_beyond_preview_limits() {
+        let mut bar = Bar::new();
+        set_when(
+            bar.doc(),
+            0,
+            VariantWhen {
+                orientation: Some(Orientation::Portrait),
+                max_width: Some(1_000_000.0),
+                ..VariantWhen::default()
+            },
+        )
+        .expect("valid runtime bounds");
+        bar.frame(Vec::new());
+        bar.focus("variant:0");
+        bar.press(egui::Key::Space);
+        let before = bar.doc().undo_len();
+        bar.focus("variant:apply-conditions");
+        bar.press(egui::Key::Enter);
+        assert_eq!(bar.doc().file().variants[0].when.max_width, Some(1_000_000.0));
+        assert_eq!(bar.doc().undo_len(), before, "unchanged Apply is a no-op");
+    }
+
     /// The accessibility bar: the switcher, Add, Remove and each override's Reset work from the
     /// keyboard alone (focus, then Space or Enter), with no pointer event.
     #[test]
@@ -1412,5 +1718,72 @@ mod tests {
         assert!(!left.contains(&first), "the pressed one went: {left:?}");
         assert_eq!(bar.doc().undo_len(), undo + 1, "one undo step");
         assert_eq!(bar.error, None);
+    }
+
+    /// Applying new conditions to the active variant leaves the preview's size and insets alone, so
+    /// undo restores everything the step changed, and reports whether any size shows the variant.
+    #[test]
+    fn set_when_keeps_the_preview_and_reports_reachability() {
+        let (mut d, _) = call(designer(), json!({"action": "select", "index": 0}));
+        let doc = d.doc_mut().expect("doc");
+        let (size, insets) = (doc.preview.size, doc.preview.safe_area);
+        assert_eq!(
+            size,
+            [1080.0, 2400.0],
+            "select moved the preview to a portrait size"
+        );
+        let original = doc.file().clone();
+        let (mut d, out) = call(
+            d,
+            json!({"action": "set_when", "index": 0, "when": {"orientation": "landscape"}}),
+        );
+        assert_eq!(out["reachable"], json!(true));
+        let doc = d.doc_mut().expect("doc");
+        assert_eq!(
+            (doc.preview.size, doc.preview.safe_area),
+            (size, insets),
+            "set_when keeps the preview"
+        );
+        assert_eq!(doc.preview.variant, Some(0), "the variant stays active");
+        doc.undo().expect("undo");
+        assert_eq!(doc.file(), &original);
+        assert_eq!(
+            (doc.preview.size, doc.preview.safe_area),
+            (size, insets),
+            "undo leaves no moved preview"
+        );
+
+        // Variant 0 matching every size hides variant 1 at every size.
+        let (d, _) = call(d, json!({"action": "add", "when": {"orientation": "landscape"}}));
+        let (d, out) = call(d, json!({"action": "set_when", "index": 0, "when": {}}));
+        assert_eq!(out["reachable"], json!(true));
+        let (mut d, out) = call(
+            d,
+            json!({"action": "set_when", "index": 1, "when": {"orientation": "portrait"}}),
+        );
+        assert_eq!(out["reachable"], json!(false));
+        let doc = d.doc_mut().expect("doc");
+        let hidden = doc.file().clone();
+        assert_eq!(
+            set_when(
+                doc,
+                1,
+                VariantWhen {
+                    orientation: Some(Orientation::Portrait),
+                    ..VariantWhen::default()
+                }
+            ),
+            Ok(false)
+        );
+
+        // The panel's Apply shows the toolbar's warning for an unreachable variant.
+        let mut bar = Bar::new();
+        bar.designer = d;
+        bar.doc().preview.variant = Some(1);
+        bar.frame(Vec::new());
+        bar.focus("variant:apply-conditions");
+        bar.press(egui::Key::Enter);
+        assert_eq!(bar.doc().file(), &hidden);
+        assert_eq!(bar.error.as_deref(), Some(UNREACHABLE_VARIANT));
     }
 }

@@ -8,8 +8,9 @@
 //! agent method `diagnostics.crash_reports` and the normal opt-in uploader.
 
 pub use regia_platform::stack_sampling::{
-    FRAME_CAPACITY, SampleOutcome, Settings, StackDump, ThreadSample, capture, install,
-    install_request_handler, install_request_signal, install_with_signal, request, take_request,
+    FRAME_CAPACITY, SampleOutcome, Settings, StackDump, ThreadSample, capture, format_frame_label, install,
+    install_request_handler, install_request_signal, install_with_signal, is_mangled_symbol, request,
+    take_request,
 };
 
 /// Captures thread stacks and saves a scrubbed `crash-*.txt` hang report.

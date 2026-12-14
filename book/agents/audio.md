@@ -249,3 +249,12 @@ A looping emitter uses its sound's authored default loop region; a cue emitter u
 selected variation's region. Without one it loops the whole file. Rust positional cue
 plays use the passed emitter's volume as a per-play dB trim and its pitch as a multiplier.
 Live volume setters keep the distance gain of both propagation paths.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+audio.list_emitters
+```

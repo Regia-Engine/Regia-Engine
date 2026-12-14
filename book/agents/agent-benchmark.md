@@ -5,9 +5,10 @@ The benchmark measures how well a model builds and checks things through the age
 tasks). It is a set of 25 tasks in `bench/agent_tasks/`. Each has a prompt for the model, a world to
 start in and machine-checkable success criteria, so a run is scored without a person looking at it.
 
-The model run needs an API key and is yours to start. What ships with the engine is the proof that
-the set itself is sound: every task has an **oracle**, a scripted reference solution, and the tool
-checks that the oracle passes every task and that an empty run fails every task.
+Two things ship with the engine. The first is the proof that the set itself is sound: every task has
+an **oracle**, a scripted reference solution, and the tool checks that the oracle passes every task
+and that an empty run fails every task. The second is a recorded model run, scored against the bar
+(see [Scoring a model run](#scoring-a-model-run) and [The recorded score](#the-recorded-score)).
 
 ```sh
 cargo xtask agent-bench --oracle            # every task, solved by its oracle: 25 of 25 must pass
@@ -29,7 +30,8 @@ cargo xtask agent-bench --serve scatter-rocks-off-road
 ```
 
 1. Register the printed project with your MCP client, for example
-   `claude mcp add bench -- regia mcp --project <project> --attach`.
+   `claude mcp add bench -- regia mcp --project <project> --attach`. Keep the client's tool search
+   on (see [The client's tool list](#the-clients-tool-list)).
 2. Give the model the printed `prompt` and nothing else. The task's `call_budget` is the number of
    protocol calls it may use; count the tool calls of the session.
 3. When the model says it is done, score it from another terminal:
@@ -46,6 +48,76 @@ task.
 `--attach` also takes a `ws://` URL with `--token-file <file>` for an engine you started yourself;
 then no baselines or variables are available: `image_differs` checks fail, and so do checks that
 name a setup variable.
+
+## Scoring a model run
+
+A score covers the whole set: every task, run once, with no human help.
+
+1. For each task, pass the number of protocol calls the model made (its tool calls into `regia mcp`,
+   resource reads included) to the check, and write one report per task into one folder:
+   `cargo xtask agent-bench --check-only --attach <project> --calls <n> --out runs/<id>.json`.
+   More calls than the task's `call_budget` fail the task, whatever its checks say.
+2. Score the folder:
+
+   ```sh
+   cargo xtask agent-bench --score runs/ --out bench/agent_scores/<YYYY-MM-DD>-<model>.json
+   ```
+
+   It prints the table, then one line with the score, the bar (80%) and the failing tasks, and exits
+   with failure below the bar. A task with no report counts as failed ("not run"); a report from an
+   `--oracle` run is refused; the budget is always the task's own. A report's passing task flag
+   cannot override a failed check.
+3. Keep the record in `bench/agent_scores/`, named by the date and the model. The test
+   `agent_benchmark_score_is_recorded` (`cargo test -p xtask agent_benchmark_score_is_recorded`)
+   reads the newest record and checks that it covers exactly the shipped tasks, that every pass stayed
+   in budget and ran every check, and that the totals add up; it prints the score and the failing
+   tasks.
+
+A task the model fails is not removed from the set or made easier. Read its checks and the model's
+calls: a failure that comes from the protocol (a missing method, an error that does not say what to
+do, a guide page that sends the model the wrong way) is a protocol or documentation bug to fix.
+
+### The client's tool list
+
+By default `regia mcp` lists every method as a tool, about 1,500 tools. Their schemas alone take
+roughly 435,000 tokens of a model's context. A client that puts every tool schema into the context
+fills it within a few calls, compacts the conversation away and stops. Run the model with the
+client's own tool search on, so tool schemas load when the model looks them up, or start `regia mcp`
+with `--toolsets core` ([Agent toolsets](toolsets.md)). Calls to the client's tool search are not
+protocol calls and do not count against the budget; `toolsets` and `find_methods` calls do.
+
+## The recorded score
+
+`bench/agent_scores/2026-12-02-claude-opus-5-5.json`: Claude Opus 5.5, one run of the whole set, with
+the client's tool search on and no other client tools. **15 of 25 (60%), below the 80% bar.**
+
+| Failing task | Calls | Budget | Why |
+|---|---|---|---|
+| `ball-lands-on-floor` | 12 | 10 | over budget; checks pass |
+| `close-the-gate` | 8 | 6 | over budget (five `nav.find_path` probes); checks pass |
+| `crates-in-the-zone` | 13 | 10 | over budget; checks pass |
+| `door-functional-test` | 33 | 10 | over budget; 13 `functest.create` tries to find the script shape; checks pass |
+| `elevator-halfway` | 26 | 8 | over budget; 15 `sequence.player` and 6 `guide` calls to find the sequence shape; checks pass |
+| `hero-slides-in` | 24 | 8 | over budget, same sequence shape search; the marker did not fire |
+| `lamp-row` | 17 | 8 | over budget; one `duplicate`, `add_component` and `set_property` per lamp; checks pass |
+| `reopen-the-route` | 12 | 6 | over budget; checks pass |
+| `scatter-rocks-off-road` | 33 | 12 | over budget; one `spawn_primitive` per rock; checks pass |
+| `settle-the-crates` | 13 | 12 | over budget; checks pass |
+
+Nine of the ten failures did the work but used more calls than the task allows. What cost the calls:
+
+- An error about a script or sequence names a book page (`see book/agents/sequence-player.md`), which
+  an MCP client cannot read: `vfs.read` takes `mount://` paths only, and the `guide` topic for the same
+  text (`sequence_player`) is not named. The model guessed topics and probed the parser field by field.
+- Where the oracle makes one batched `scene.apply_edits` call (the rocks, the lamps), the model makes
+  one call per object.
+- Several runs start with `hello` and the `guide` index, which the oracles do not.
+
+A second run of the same model on the same day, with every tool schema in the context (no tool
+search), scored 19 of 25 (76%): ten sessions ran out of context and stopped, and six tasks failed
+(`door-functional-test`, `elevator-halfway` and `hero-slides-in` on their checks; `reopen-the-route` on
+its checks and over budget; `halve-the-lamps` and `scatter-rocks-off-road` over budget). It is not the
+record because the client could not finish its sessions.
 
 ## Adding a task
 

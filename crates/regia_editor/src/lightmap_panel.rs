@@ -613,6 +613,9 @@ pub struct LightmapPanel {
     start_error: Option<BakeFailure>,
     view: Option<AtlasView>,
     args: Vec<String>,
+    /// The open level's bake estimate (ADR-13247), and what it was computed for.
+    estimate: Option<crate::bake_estimate::BakeEstimate>,
+    estimate_key: Option<EstimateKey>,
     /// Where the Bake button was drawn, for the test that clicks it.
     #[cfg(test)]
     bake_button: Option<egui::Pos2>,
@@ -635,6 +638,8 @@ impl Default for LightmapPanel {
             start_error: None,
             view: None,
             args: Vec::new(),
+            estimate: None,
+            estimate_key: None,
             #[cfg(test)]
             bake_button: None,
         }
@@ -650,6 +655,21 @@ impl LightmapPanel {
             (Some(job), None) => job.state().clone(),
             (None, None) => BakeState::Idle,
         }
+    }
+
+    /// The open level's last bake estimate (ADR-13247).
+    #[must_use]
+    pub fn estimate(&self) -> Option<&crate::bake_estimate::BakeEstimate> {
+        self.estimate.as_ref()
+    }
+
+    /// `lightmap_over_budget` when `request` bakes the open level (not a dry run) and its estimate
+    /// is above the `bake.lightmap_budget_mb` preference (ADR-13247).
+    fn budget_refusal(&self, request: &LightmapRequest, open_level: Option<&Path>) -> Option<BakeFailure> {
+        if request.dry_run || open_level.is_none_or(|level| request.source != level.display().to_string()) {
+            return None;
+        }
+        crate::bake_estimate::lightmap_budget_refusal(self.estimate.as_ref()?)
     }
 
     /// Whether a bake is running.
@@ -875,6 +895,37 @@ const BAD: egui::Color32 = egui::Color32::from_rgb(230, 100, 90);
 /// Height of the atlas preview, points.
 const PREVIEW_HEIGHT: f32 = 220.0;
 
+/// What an estimate depends on: the undo revision, the density, the encoding and the budget.
+type EstimateKey = (u64, u32, LightmapTexelEncoding, i64);
+
+/// Recomputes the panel's estimate of the open level when an edit, the density, the encoding or
+/// the budget changed since the last one (ADR-13247).
+fn refresh_estimate(panel: &mut LightmapPanel, world: &World) {
+    let revision = world
+        .get_resource::<crate::command::UndoStack>()
+        .map_or(0, crate::command::UndoStack::revision);
+    let budget = world
+        .get_resource::<crate::editor_prefs::EditorPreferences>()
+        .map_or(0, |prefs| {
+            prefs.int(crate::bake_estimate::PREF_LIGHTMAP_BUDGET_MB)
+        });
+    let key = (
+        revision,
+        panel.fields.density.to_bits(),
+        panel.fields.encoding,
+        budget,
+    );
+    if panel.estimate_key == Some(key) && panel.estimate.is_some() {
+        return;
+    }
+    panel.estimate = Some(crate::bake_estimate::lightmap_estimate(
+        world,
+        panel.fields.density,
+        panel.fields.encoding,
+    ));
+    panel.estimate_key = Some(key);
+}
+
 fn open_level_path(world: &World) -> Option<PathBuf> {
     world
         .get_resource::<crate::level_io::OpenLevel>()
@@ -908,6 +959,9 @@ pub fn lightmap_panel(ui: &mut egui::Ui, world: &mut World) {
     let open_level = open_level_path(world);
     let mut panel = world.remove_resource::<LightmapPanel>().unwrap_or_default();
     panel.poll();
+    if open_level.is_some() {
+        refresh_estimate(&mut panel, world);
+    }
     draw(ui, &mut panel, project.as_deref(), open_level.as_deref());
     if panel.is_running() {
         ui.ctx()
@@ -944,6 +998,13 @@ fn draw(ui: &mut egui::Ui, panel: &mut LightmapPanel, project: Option<&Path>, op
     });
     ui.separator();
     ui.add_enabled_ui(!running, |ui| draw_settings(ui, panel, project, open_level));
+    // The estimate is of the open level, the source an empty Source field bakes.
+    if panel.source.trim().is_empty()
+        && open_level.is_some()
+        && let Some(estimate) = &panel.estimate
+    {
+        crate::bake_estimate::draw_estimate(ui, estimate);
+    }
     ui.horizontal(|ui| {
         let validate = ui
             .add_enabled(
@@ -965,9 +1026,12 @@ fn draw(ui: &mut egui::Ui, panel: &mut LightmapPanel, project: Option<&Path>, op
         }
         if validate.clicked() || bake.clicked() {
             match panel.request(project, open_level, validate.clicked()) {
-                Ok(request) => {
-                    let _ = panel.start(&request, project);
-                }
+                Ok(request) => match panel.budget_refusal(&request, open_level) {
+                    Some(refusal) => panel.start_error = Some(refusal),
+                    None => {
+                        let _ = panel.start(&request, project);
+                    }
+                },
                 Err(e) => panel.start_error = Some(e),
             }
         }
@@ -1488,6 +1552,18 @@ fn lightmap_bake_method(world: &mut World, params: &Value) -> Result<Value, RpcE
         {
             request.out = Some(out);
         }
+        if !dry_run {
+            refresh_estimate(&mut panel, world);
+        }
+        if let Some(refusal) = panel.budget_refusal(&request, open_level.as_deref()) {
+            let error = bake_runner::bake_error(
+                regia_agent::protocol::INVALID_PARAMS,
+                &refusal,
+                "lower the density (editor.bake_estimate reports fitting_density), give the largest objects a LightmapSurface density_scale below 1, or raise bake.lightmap_budget_mb (editor.prefs_set)",
+            );
+            panel.start_error = Some(refusal);
+            return Err(error);
+        }
         panel.start(&request, project.as_deref()).map_err(|e| {
             let (code, hint) = match e.code.as_str() {
                 "lightmap_busy" => (
@@ -1926,6 +2002,65 @@ mod tests {
             .find(|(schema, _)| schema.name == name)
             .expect("registered");
         handler(world, params)
+    }
+
+    /// A bake of the open level past the `bake.lightmap_budget_mb` budget is refused with advice
+    /// (ADR-13247); a dry run of it is not, and a density that fits is not.
+    #[test]
+    fn a_bake_of_the_open_level_over_budget_is_refused_with_advice() {
+        use regia_scene::prelude::{GiMobility, Transform};
+        let mut world = world();
+        world.insert_resource(crate::level_io::OpenLevel {
+            id: regia_scene::level::LevelId(regia_core::id::Guid::new_random()),
+            path: Some(PathBuf::from("/p/levels/yard.level.ron")),
+        });
+        let slab = Transform {
+            scale: regia_core::math::Vec3::new(200.0, 1.0, 200.0),
+            ..Transform::IDENTITY
+        };
+        world.spawn((
+            regia_render::MeshSource::new(regia_render::MeshSource::BUILTIN_CUBE, ""),
+            GiMobility::Static,
+            regia_scene::GlobalTransform(slab.compute_affine()),
+        ));
+        let e =
+            call(&mut world, "editor.lightmap_bake", &json!({ "density": 64.0 })).expect_err("over budget");
+        assert_eq!(e.code, regia_agent::protocol::INVALID_PARAMS);
+        assert_eq!(
+            e.data.as_ref().expect("data")["bake_error"],
+            "lightmap_over_budget"
+        );
+        assert!(e.message.contains("Lower the density to"), "{}", e.message);
+        assert!(matches!(
+            world.resource::<LightmapPanel>().state(),
+            BakeState::Failed(failure) if failure.code == "lightmap_over_budget"
+        ));
+        let estimate = world
+            .resource::<LightmapPanel>()
+            .estimate()
+            .cloned()
+            .expect("estimated");
+        assert!(estimate.over_budget());
+        let dry = call(
+            &mut world,
+            "editor.lightmap_bake",
+            &json!({ "density": 64.0, "dry_run": true, "wait": true }),
+        );
+        if let Err(e) = &dry {
+            assert_ne!(
+                e.data.as_ref().expect("data")["bake_error"],
+                "lightmap_over_budget",
+                "{e:?}"
+            );
+        }
+        let fits = call(&mut world, "editor.lightmap_bake", &json!({ "density": 1.0 }));
+        if let Err(e) = &fits {
+            assert_ne!(
+                e.data.as_ref().expect("data")["bake_error"],
+                "lightmap_over_budget",
+                "{e:?}"
+            );
+        }
     }
 
     /// Runs the panel for one frame with no renderer and returns how many shapes it drew.

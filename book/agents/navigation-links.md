@@ -272,3 +272,15 @@ whose cell count is not exactly representable as f32 (ADR-5007). Nothing changes
 | `nav_grid_growth` | F0002 | `nav.tile_cache_grow` on a streamed cache, with a non-finite box, past 64 Mi cells, or a -X/-Z cell shift that is not exactly an f32 (ADR-5007). |
 | `nav_no_crowd` | F0003 | `nav.link_traversals` without a `NavCrowd`. |
 | `nav_no_tile_cache` | F0003 | `nav.tile_links` or `nav.tile_cache_grow` without a `NavTileCache`. |
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+nav.links
+nav.link_traversals
+nav.tile_cache_grow {"max": [20, 0, 20], "min": [-20, 0, -20], "update": true}
+nav.tile_links
+```

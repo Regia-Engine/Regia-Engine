@@ -41,3 +41,21 @@ Browser: delete the folder there if you do not want them.
 | Export or import the heightmap | **Export**, **Import** | `terrain.export_heights`, `terrain.import_heights` |
 
 The dialog's fields take focus with Tab; it has no keyboard shortcuts.
+
+## Paint layers
+
+The **Paint layers** list shows one row per layer of the terrain: a thumbnail of the layer's texture in its color, the
+layer name, how much of the terrain it covers, and the **Paint** and **Fill** buttons. A row warns with **No layer
+asset** when the terrain holds paint for a layer it has no asset for (that paint does not show), and with **Texture
+missing** when the layer's texture file is gone. While the brush paints a layer, the list says above the rows when
+the strokes will be refused or will not show.
+
+- **Paint** selects the terrain and makes the brush paint that layer.
+- **Fill** makes the layer cover the whole terrain and clears the others, as one undo step (on a terrain with edit
+  layers, into the active edit layer).
+
+| Action | Control | Agent method |
+|---|---|---|
+| Read the paint layers | the list | `editor.terrain_paint_layers` |
+| Paint a layer | **Paint** | `editor.terrain_paint_layer_select { layer }` |
+| Fill a layer over the whole terrain | **Fill** | `editor.terrain_paint_layer_fill { layer }` |

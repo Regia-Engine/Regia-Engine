@@ -29,7 +29,7 @@ use std::collections::VecDeque;
 use std::io::{BufRead, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
@@ -50,6 +50,112 @@ pub const LOG_TAIL_LINES: usize = 40;
 pub const HEALTH_EVERY_FRAMES: u64 = 30;
 /// The Output Log target of the children's lines.
 pub const LOG_TARGET: &str = "regia_editor::pie_process";
+/// Lines kept per instance for its output tab and `editor.pie_instance_log`.
+pub const INSTANCE_LOG_LINES: usize = 2000;
+/// Lines kept for the "All" output tab (every instance, arrival order).
+pub const ALL_LOG_LINES: usize = 4000;
+
+/// The output one instance (or all of them) wrote in the current session, numbered from its start;
+/// only the newest lines up to a capacity are kept.
+#[derive(Debug, Clone)]
+pub struct InstanceLog {
+    lines: VecDeque<String>,
+    total: u64,
+    capacity: usize,
+}
+
+impl InstanceLog {
+    /// An empty log keeping at most `capacity` lines.
+    #[must_use]
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            lines: VecDeque::new(),
+            total: 0,
+            capacity: capacity.max(1),
+        }
+    }
+
+    /// Appends a line, dropping the oldest past the capacity.
+    pub fn push(&mut self, line: String) {
+        self.lines.push_back(line);
+        self.total += 1;
+        while self.lines.len() > self.capacity {
+            self.lines.pop_front();
+        }
+    }
+
+    /// Lines written since the session started (kept or not).
+    #[must_use]
+    pub fn total(&self) -> u64 {
+        self.total
+    }
+
+    /// The number of the oldest kept line.
+    #[must_use]
+    pub fn first(&self) -> u64 {
+        self.total - self.lines.len() as u64
+    }
+
+    /// Lines kept.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.lines.len()
+    }
+
+    /// No line kept.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.lines.is_empty()
+    }
+
+    /// The `i`-th kept line, oldest first.
+    #[must_use]
+    pub fn get(&self, i: usize) -> Option<&String> {
+        self.lines.get(i)
+    }
+
+    /// At most `limit` kept lines from line number `from` on.
+    pub fn range(&self, from: u64, limit: u64) -> impl Iterator<Item = &String> {
+        let skip = usize::try_from(from.saturating_sub(self.first())).unwrap_or(usize::MAX);
+        let take = usize::try_from(limit).unwrap_or(usize::MAX);
+        self.lines.iter().skip(skip).take(take)
+    }
+}
+
+/// Which running instances a console broadcast reached.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BroadcastReport {
+    /// The line was handed to these instances' standard input.
+    pub reached: Vec<ProcessRole>,
+    /// These instances run but their standard input is closed.
+    pub failed: Vec<ProcessRole>,
+}
+
+/// Starts the thread that writes console lines to a child's standard input, so a child that does
+/// not read never blocks the editor. Dropping the sender ends the thread and closes the pipe.
+fn spawn_writer(mut stdin: std::process::ChildStdin, index: usize) -> Option<Sender<String>> {
+    let (tx, rx) = channel::<String>();
+    let spawned = std::thread::Builder::new()
+        .name(format!("pie-child-in-{index}"))
+        .spawn(move || {
+            for line in rx {
+                let written = stdin
+                    .write_all(line.as_bytes())
+                    .and_then(|()| stdin.write_all(b"\n"))
+                    .and_then(|()| stdin.flush());
+                if written.is_err() {
+                    break;
+                }
+            }
+        });
+    match spawned {
+        Ok(_) => Some(tx),
+        Err(e) => {
+            tracing::warn!(target: "regia_editor", "PIE: cannot write a child's console input: {e}");
+            None
+        }
+    }
+}
 
 /// Which process of the session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -118,7 +224,7 @@ pub struct ProcessEntry {
     /// Its last lines (stdout and stderr), oldest first.
     pub tail: VecDeque<String>,
     child: Option<Child>,
-    stdin: Option<ChildStdin>,
+    stdin: Option<Sender<String>>,
 }
 
 /// The session's state.
@@ -165,7 +271,8 @@ pub struct Binaries {
 pub struct ProcessError {
     /// `pie_process_no_project`, `pie_process_no_level`, `pie_process_no_binaries`,
     /// `pie_process_offline`, `pie_process_spawn_failed`, `pie_process_io`; a Game tab's pop-out adds
-    /// `pie_view_no_window` and `pie_view_no_process` (ADR-7831).
+    /// `pie_view_no_window` and `pie_view_no_process` (ADR-7831); the play target adds
+    /// `pie_process_level_dir` and the `play_level_*` codes (ADR-13224).
     pub code: &'static str,
     /// Human text.
     pub message: String,
@@ -216,6 +323,11 @@ pub struct PieProcesses {
     frames: u64,
     error: Option<ProcessError>,
     was_playing: bool,
+    /// The launch bar's debug overlays, as the `REGIA_DEBUG_OVERLAYS` value (ADR-13225).
+    overlay_env: Option<String>,
+    instances: crate::pie_instances::InstancesDoc,
+    logs: Vec<(ProcessRole, InstanceLog)>,
+    all_log: InstanceLog,
 }
 
 impl Default for PieProcesses {
@@ -247,6 +359,10 @@ impl Default for PieProcesses {
             frames: 0,
             error: None,
             was_playing: false,
+            overlay_env: None,
+            instances: crate::pie_instances::InstancesDoc::default(),
+            logs: Vec::new(),
+            all_log: InstanceLog::new(ALL_LOG_LINES),
         }
     }
 }
@@ -462,6 +578,8 @@ impl PieProcesses {
     pub fn start(&mut self, req: &StartRequest, listen_addr: Option<SocketAddr>) -> Result<(), ProcessError> {
         self.stop();
         self.processes.clear();
+        self.logs.clear();
+        self.all_log = InstanceLog::new(ALL_LOG_LINES);
         self.error = None;
         self.state = ProcessState::Failed;
         let result = self.try_start(req, listen_addr);
@@ -549,7 +667,10 @@ impl PieProcesses {
                     // Its agent server answers the Profiler panel's process source (ADR-9740).
                     agent: true,
                 });
+                // Console lines the editor broadcasts arrive on its standard input.
+                cmd.arg("--console");
                 self.extras.apply(&mut cmd);
+                crate::pie_instances::apply(&self.instances.get(ProcessRole::Server), &mut cmd);
                 self.spawn(ProcessRole::Server, cmd)?;
                 self.state = ProcessState::Starting;
                 // A client binary that is missing should fail now, not after the server is up.
@@ -569,6 +690,15 @@ impl PieProcesses {
         // Each child advertises its own agent endpoint, apart from the editor's (ADR-9740).
         if let Some(dir) = &self.server_dir {
             cmd.env("REGIA_AGENT_DIR", agent_dir_in(dir, role));
+        }
+        // Before `extra_env`, so a test or tool can still override the list.
+        match &self.overlay_env {
+            Some(list) => {
+                cmd.env(regia_framework::launch_overlays::ENV, list);
+            }
+            None => {
+                cmd.env_remove(regia_framework::launch_overlays::ENV);
+            }
         }
         for (k, v) in &self.extra_env {
             cmd.env(k, v);
@@ -593,7 +723,7 @@ impl PieProcesses {
         if let Some(err) = child.stderr.take() {
             spawn_reader(err, index, self.lines_tx.clone());
         }
-        let stdin = child.stdin.take();
+        let stdin = child.stdin.take().and_then(|s| spawn_writer(s, index));
         tracing::info!(target: LOG_TARGET, "{} started, pid {}", role.prefix(), child.id());
         self.processes.push(ProcessEntry {
             role,
@@ -603,6 +733,9 @@ impl PieProcesses {
             child: Some(child),
             stdin,
         });
+        if !self.logs.iter().any(|(existing, _)| *existing == role) {
+            self.logs.push((role, InstanceLog::new(INSTANCE_LOG_LINES)));
+        }
         Ok(())
     }
 
@@ -627,8 +760,11 @@ impl PieProcesses {
             });
             if self.windowed {
                 dev_server::make_windowed(&mut cmd, &ProcessRole::Client(k).title());
+            } else {
+                game_tab_client(&mut cmd);
             }
             self.extras.apply(&mut cmd);
+            self.apply_client_instance(k, &mut cmd);
             self.spawn(ProcessRole::Client(k), cmd)?;
         }
         self.state = ProcessState::Running;
@@ -727,10 +863,23 @@ impl PieProcesses {
     }
 
     fn take_line(&mut self, index: usize, line: String) {
+        let Some(role) = self.processes.get(index).map(|e| e.role) else {
+            return;
+        };
+        let prefix = role.prefix();
+        tracing::info!(target: LOG_TARGET, "{prefix} {line}");
+        self.all_log.push(format!("{prefix} {line}"));
+        match self.logs.iter_mut().find(|(r, _)| *r == role) {
+            Some((_, log)) => log.push(line.clone()),
+            None => {
+                let mut log = InstanceLog::new(INSTANCE_LOG_LINES);
+                log.push(line.clone());
+                self.logs.push((role, log));
+            }
+        }
         let Some(entry) = self.processes.get_mut(index) else {
             return;
         };
-        tracing::info!(target: LOG_TARGET, "{} {line}", entry.role.prefix());
         if entry.role == ProcessRole::Server {
             if self.addr.is_none()
                 && let Some(bound) = dev_server::parse_listening_line(&line)
@@ -895,7 +1044,60 @@ impl PieProcesses {
         });
         dev_server::make_windowed(&mut cmd, &role.title());
         self.extras.apply(&mut cmd);
+        self.apply_client_instance(k, &mut cmd);
         self.spawn(role, cmd)
+    }
+
+    /// The per-instance settings the next start (and a Pop out) hands to each child.
+    pub fn set_instance_settings(&mut self, doc: crate::pie_instances::InstancesDoc) {
+        self.instances = doc;
+    }
+
+    fn apply_client_instance(&self, k: u32, cmd: &mut std::process::Command) {
+        cmd.env(dev_server::PIE_CONSOLE_ENV, "1");
+        crate::pie_instances::apply(&self.instances.get(ProcessRole::Client(k)), cmd);
+    }
+
+    /// Each started instance's output in first-spawn order, empty until its first line arrives.
+    pub fn instance_logs(&self) -> impl Iterator<Item = (ProcessRole, &InstanceLog)> {
+        self.logs.iter().map(|(r, l)| (*r, l))
+    }
+
+    /// Every instance's output in arrival order, each line prefixed with its instance.
+    #[must_use]
+    pub fn all_log(&self) -> &InstanceLog {
+        &self.all_log
+    }
+
+    /// Sends one console line to every running child's standard input (the server runs it as a
+    /// server console command; clients read it as console input). Never blocks: each child has its
+    /// own writer thread.
+    pub fn broadcast(&mut self, line: &str) -> BroadcastReport {
+        self.drain_lines();
+        self.reap();
+        let mut report = BroadcastReport::default();
+        for entry in &mut self.processes {
+            if entry.exit.is_some() {
+                continue;
+            }
+            let sent = entry
+                .stdin
+                .as_ref()
+                .is_some_and(|tx| tx.send(line.to_owned()).is_ok());
+            if sent {
+                report.reached.push(entry.role);
+            } else {
+                entry.stdin = None;
+                report.failed.push(entry.role);
+            }
+        }
+        tracing::info!(
+            target: LOG_TARGET,
+            "[console] {line} (sent to {} instances, {} failed)",
+            report.reached.len(),
+            report.failed.len()
+        );
+        report
     }
 
     /// The `editor.pie_processes` view.
@@ -997,6 +1199,49 @@ pub fn write_play_copy(world: &mut World) -> Result<(PathBuf, String), ProcessEr
     Ok((root, rel))
 }
 
+/// Writes the play copy of the play toolbar's level target (ADR-13224): the open level as
+/// [`write_play_copy`] saves it, or a byte copy of a default or picked `.level.ron` file. A default
+/// or picked level that is the open level saves the edit world, unsaved edits included.
+///
+/// # Errors
+///
+/// The [`write_play_copy`] errors, the target's `play_level_*` code, or `pie_process_level_dir`
+/// for a `.level.d` directory level (the play copy is one file).
+pub fn write_target_play_copy(world: &mut World) -> Result<(PathBuf, String), ProcessError> {
+    let level = crate::play_target::requested_level(world, &crate::pie::PlayOptions::default());
+    let file = crate::play_target::resolve(world, level).map_err(|e| ProcessError {
+        code: e.code,
+        message: e.message,
+    })?;
+    let Some(file) = file else {
+        return write_play_copy(world);
+    };
+    if file.is_dir() {
+        return fail(
+            "pie_process_level_dir",
+            format!(
+                "{} is a directory level; separate processes play one level file",
+                file.display()
+            ),
+        );
+    }
+    let Some(root) = world
+        .get_resource::<crate::agent_ext::EditorProject>()
+        .and_then(|p| p.root.clone())
+    else {
+        return fail("pie_process_no_project", "no project is open");
+    };
+    let rel = format!(".pie/play-{}.level.ron", session_tag());
+    let path = root.join("assets").join(&rel);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .or_else(|e| fail("pie_process_io", format!("{}: {e}", parent.display())))?;
+    }
+    std::fs::copy(&file, &path)
+        .or_else(|e| fail("pie_process_io", format!("play copy {}: {e}", path.display())))?;
+    Ok((root, rel))
+}
+
 /// Starts the separate processes from the Net tab's configuration: writes the play copy, hosts
 /// the listen session when the mode is listen, and launches the children.
 ///
@@ -1020,7 +1265,7 @@ pub fn start(world: &mut World) -> Result<(), ProcessError> {
             "the mode is offline; set listen or dedicated",
         )
     } else {
-        write_play_copy(world)
+        write_target_play_copy(world)
     };
     let (project, level_rel) = match prepared {
         Ok(p) => p,
@@ -1060,9 +1305,14 @@ pub fn start(world: &mut World) -> Result<(), ProcessError> {
         preset,
         seed,
     };
-    let result = world
-        .get_resource_or_insert_with::<PieProcesses>(Default::default)
-        .start(&req, listen_addr);
+    let overlays = crate::launch_overlays_ui::selected(world);
+    let instances = crate::pie_instances::doc_for_start(world);
+    let result = {
+        let mut procs = world.get_resource_or_insert_with::<PieProcesses>(Default::default);
+        procs.overlay_env = regia_framework::launch_overlays::env_value(&overlays);
+        procs.set_instance_settings(instances);
+        procs.start(&req, listen_addr)
+    };
     if result.is_err() && listen_addr.is_some() {
         // No client process joins a listen session that has none: stop hosting it.
         world.resource_mut::<PieNet>().stop();
@@ -1101,6 +1351,15 @@ pub fn sync_with_play(world: &mut World, playing: bool) {
     }
     // Game tabs follow a restarted session (ADR-7831).
     crate::pie_process_view::sync(world);
+}
+
+/// Readies an offscreen client for a Game tab: its sound plays but starts muted (the tab's sound
+/// rule unmutes the heard tab, `play.mute`), and it does not read the machine's pads itself (the
+/// focused tab forwards them through `play.inject_input`, so a pad drives one process at a time).
+pub fn game_tab_client(cmd: &mut std::process::Command) {
+    cmd.env_remove("REGIA_AUDIO")
+        .env(regia_agent::play_view::START_MUTED_ENV, "1")
+        .env(regia_input::GAMEPADS_ENV, "off");
 }
 
 /// Draws the processes table under the Net tab's configuration.
@@ -1303,6 +1562,42 @@ mod tests {
         assert!(world.resource::<PieNet>().running());
         crate::pie_net::sync_with_play(&mut world, false);
         assert!(!world.resource::<PieNet>().running());
+    }
+
+    /// An offscreen client is readied for a Game tab: sound on but starting muted, OS pads off.
+    #[test]
+    fn game_tab_clients_start_muted_with_sound_and_without_os_pads() {
+        let dir = std::path::PathBuf::from("project");
+        let manifest = dir.join("net-manifest.ron");
+        let mut cmd = dev_server::client_command(&ClientSpec {
+            binary: Path::new("client"),
+            project: &dir,
+            addr: "127.0.0.1:1",
+            join: None,
+            index: 0,
+            manifest: &manifest,
+        });
+        let env = |cmd: &std::process::Command, key: &str| {
+            cmd.get_envs()
+                .find(|(k, _)| *k == std::ffi::OsStr::new(key))
+                .map(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()))
+        };
+        assert_eq!(
+            env(&cmd, "REGIA_AUDIO"),
+            Some(Some("off".to_owned())),
+            "dev clients start with audio off"
+        );
+        game_tab_client(&mut cmd);
+        assert_eq!(
+            env(&cmd, "REGIA_AUDIO"),
+            Some(None),
+            "the variable is removed for the child"
+        );
+        assert_eq!(
+            env(&cmd, regia_agent::play_view::START_MUTED_ENV),
+            Some(Some("1".to_owned()))
+        );
+        assert_eq!(env(&cmd, regia_input::GAMEPADS_ENV), Some(Some("off".to_owned())));
     }
 
     #[test]

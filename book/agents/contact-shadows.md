@@ -42,3 +42,12 @@ loaded once into workgroup memory). `GpuTimings::contact_shadows_ms` reports it;
 chase prints it as `gpu contact shadows`. Budget: ≤ 0.3 ms at 2560×1440 on Desktop High.
 
 From lookdev: `LOOK_R2_PROFILE=contact=0` turns it off for before/after shots of the DO27 plates.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+render.set_contact_shadows {"enabled": false}
+```

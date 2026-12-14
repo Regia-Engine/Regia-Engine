@@ -45,6 +45,58 @@ pub fn project_roots(project: &Path, config: &ExtensionsConfig, engine: Option<&
     roots
 }
 
+/// The Cargo manifests of a project that name the engine's `regia` crate by path: the project
+/// root's, then the `game/` and `launcher/` crates the templates make.
+const ENGINE_DEP_MANIFESTS: [&str; 3] = ["Cargo.toml", "game/Cargo.toml", "launcher/Cargo.toml"];
+
+/// The engine directory a development run of `project` discovers `<engine>/extensions/` under
+/// (ADR-13370): `REGIA_ENGINE_DIR` when set, else the engine the project's Cargo manifests point at
+/// through their `regia = { path = ".../crates/regia" }` dependency. `None` when neither names a
+/// directory holding `extensions/`. Nothing is compiled in, so a packaged game finds no engine.
+#[must_use]
+pub fn dev_engine_dir(project: &Path) -> Option<PathBuf> {
+    let env = regia_core::brand::env_var_os("REGIA_ENGINE_DIR").map(PathBuf::from);
+    engine_dir_for(project, env.as_deref())
+}
+
+/// [`dev_engine_dir`] with the `REGIA_ENGINE_DIR` value passed in. A non-empty `env` overrides
+/// manifest discovery and must hold `extensions/`; an invalid override returns `None`. Without
+/// an override, uses the first project, game or launcher manifest whose `regia` path
+/// dependency (under `[dependencies]` or `[workspace.dependencies]`) ends in `crates/regia` and
+/// whose engine holds `extensions/`.
+#[must_use]
+pub fn engine_dir_for(project: &Path, env: Option<&Path>) -> Option<PathBuf> {
+    let has_extensions = |dir: &Path| dir.join("extensions").is_dir();
+    if let Some(env) = env.filter(|dir| !dir.as_os_str().is_empty()) {
+        return has_extensions(env).then(|| env.to_path_buf());
+    }
+    ENGINE_DEP_MANIFESTS.iter().find_map(|relative| {
+        let manifest = project.join(relative);
+        let text = std::fs::read_to_string(&manifest).ok()?;
+        let table = text.parse::<toml::Table>().ok()?;
+        let crate_dir = regia_path_dependency(&table)?;
+        let crate_dir = manifest.parent()?.join(crate_dir);
+        let mut tail = crate_dir.components().rev();
+        let is_engine_crate = tail.next().is_some_and(|c| c.as_os_str() == "regia")
+            && tail.next().is_some_and(|c| c.as_os_str() == "crates");
+        let engine = crate_dir.parent()?.parent()?.to_path_buf();
+        (is_engine_crate && has_extensions(&engine)).then_some(engine)
+    })
+}
+
+/// The `path` of the `regia` dependency of a Cargo manifest table.
+fn regia_path_dependency(table: &toml::Table) -> Option<&str> {
+    let in_dependencies = table.get("dependencies").and_then(|d| d.get("regia"));
+    let in_workspace = table
+        .get("workspace")
+        .and_then(|w| w.get("dependencies"))
+        .and_then(|d| d.get("regia"));
+    in_dependencies
+        .into_iter()
+        .chain(in_workspace)
+        .find_map(|dep| dep.get("path").and_then(toml::Value::as_str))
+}
+
 /// Discovers the extensions of `project` (spec § 2.5 step 1 over [`project_roots`]) and applies
 /// the override rule of ADR-9850 (a): a project extension (one found under a project root) wins
 /// over an engine extension (under `<engine>/extensions/`) with the same id. The engine copy leaves

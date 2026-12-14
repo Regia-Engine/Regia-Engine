@@ -22,9 +22,15 @@
 //! [`move_asset`] is all-or-nothing: every check runs before the first change, and when a write
 //! or a rename fails the referencer rewrites, the source rename and any created folders are
 //! rolled back. Undo is the same operation with `from` and `to` swapped.
+//!
+//! Localized variants ([`crate::localized`]) follow their base: moving `<from>` also moves every
+//! `localized/<L>/<from>` to `localized/<L>/<to>` (with its sidecar and the path references to
+//! it) in the same all-or-nothing step, so the runtime keeps resolving them for the new path.
+//! [`localized_variants`] lists them (on the destination, after a move).
 
 use std::path::{Path, PathBuf};
 
+use crate::localized::LOCALIZED_DIR;
 use crate::meta::{MetaSidecar, meta_path_for};
 
 /// What a successful [`move_asset`] changed.
@@ -417,33 +423,88 @@ struct Rewrite {
 /// What [`move_asset`] has changed so far, so a failure can put it back.
 #[derive(Default)]
 struct Applied {
-    /// Folders created for the destination, deepest first.
-    created_dirs: Vec<PathBuf>,
+    /// Folders created for each destination, deepest first within each group.
+    created_dirs: Vec<Vec<PathBuf>>,
     /// Referencers already rewritten (their originals are in the plan).
     rewritten: usize,
-    /// The source moved: (to, from, case_only).
-    source: Option<(PathBuf, PathBuf, bool)>,
+    /// Entries already renamed, in order: (to, from, case_only).
+    renamed: Vec<(PathBuf, PathBuf, bool)>,
 }
 
 impl Applied {
     /// Undoes everything, newest first; returns what could not be restored.
     fn roll_back(self, rewrites: &[Rewrite]) -> Vec<String> {
         let mut failed = Vec::new();
-        if let Some((to, from, case_only)) = &self.source
-            && let Err(e) = rename(to, from, *case_only)
-        {
-            failed.push(format!("{} stays at {}: {e}", from.display(), to.display()));
+        for (to, from, case_only) in self.renamed.iter().rev() {
+            if let Err(e) = rename(to, from, *case_only) {
+                failed.push(format!("{} stays at {}: {e}", from.display(), to.display()));
+            }
         }
         for rewrite in rewrites.iter().take(self.rewritten) {
             if let Err(e) = write_atomic(&rewrite.full, rewrite.original.as_bytes()) {
                 failed.push(format!("{} keeps the new path: {e}", rewrite.rel));
             }
         }
-        for dir in &self.created_dirs {
+        for dir in self.created_dirs.iter().rev().flatten() {
             let _ = std::fs::remove_dir(dir);
         }
         failed
     }
+}
+
+/// Whether `rel` (`assets/`-relative) is the variants folder or lies inside it.
+fn in_localized_dir(rel: &str) -> bool {
+    rel == LOCALIZED_DIR || rel.starts_with(&format!("{LOCALIZED_DIR}/"))
+}
+
+/// The locale folders under `assets/localized/` (hidden entries and symlinks skipped), sorted.
+fn locale_dirs(project_root: &Path) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(project_root.join("assets").join(LOCALIZED_DIR)) else {
+        return Vec::new();
+    };
+    let mut out: Vec<String> = entries
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_type().is_ok_and(|k| k.is_dir()))
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|name| !name.starts_with('.'))
+        .collect();
+    out.sort();
+    out
+}
+
+/// The localized variants of `rel` on disk: `(locale, "assets/localized/<L>/<rel>")` for every
+/// locale folder that holds one, sorted by locale. `rel` is an editor-style path (the `assets/`
+/// prefix is optional); a path that is itself a variant, or an invalid path, has none.
+#[must_use]
+pub fn localized_variants(project_root: &Path, rel: &str) -> Vec<(String, String)> {
+    let Ok(rel) = normalize_rel(rel) else {
+        return Vec::new();
+    };
+    if in_localized_dir(&rel) {
+        return Vec::new();
+    }
+    let assets = project_root.join("assets");
+    locale_dirs(project_root)
+        .into_iter()
+        .filter_map(|locale| {
+            let variant = format!("{LOCALIZED_DIR}/{locale}/{rel}");
+            assets
+                .join(&variant)
+                .symlink_metadata()
+                .is_ok()
+                .then(|| (locale, format!("assets/{variant}")))
+        })
+        .collect()
+}
+
+/// One entry [`move_asset`] renames: the source, or one of its localized variants.
+struct Planned {
+    from: String,
+    to: String,
+    from_full: PathBuf,
+    to_full: PathBuf,
+    case_only: bool,
+    has_meta: bool,
 }
 
 /// Moves (or renames) `from_rel` to `to_rel` inside the project's `assets/` folder, keeping every
@@ -474,13 +535,12 @@ pub fn move_asset(project_root: &Path, from_rel: &str, to_rel: &str) -> Result<M
         )));
     }
     let assets = project_root.join("assets");
-    let from_full = assets.join(&from);
-    let to_full = assets.join(&to);
     let io = |message: String| MoveError::Io {
         from: format!("assets/{from}"),
         to: format!("assets/{to}"),
         message,
     };
+    let from_full = assets.join(&from);
     match from_full.symlink_metadata() {
         Ok(_) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -488,30 +548,68 @@ pub fn move_asset(project_root: &Path, from_rel: &str, to_rel: &str) -> Result<M
         }
         Err(e) => return Err(io(e.to_string())),
     }
-    if from == to || taken(&from_full, &to_full).map_err(|e| io(e.to_string()))? {
+    if from == to {
         return Err(MoveError::DestinationExists(format!("assets/{to}")));
     }
-    let case_only = same_entry_other_case(&from_full, &to_full);
-    let from_meta = meta_path_for(&from_full);
-    let to_meta = meta_path_for(&to_full);
-    let has_meta = from_meta.symlink_metadata().is_ok();
-    // A stale sidecar at the destination would pair with the moved file (and a rename onto a
-    // folder fails after the source moved), so a taken `.meta` place refuses the move.
-    if taken(&from_meta, &to_meta).map_err(|e| io(e.to_string()))? {
-        return Err(MoveError::DestinationExists(format!("assets/{to}.meta")));
+
+    // The source, then its localized variants (only when neither end is inside the variants
+    // folder: a variant moved on its own, or an asset moved into that folder, has none).
+    let mut pairs = vec![(from.clone(), to.clone())];
+    if !in_localized_dir(&from) && !in_localized_dir(&to) {
+        for locale in locale_dirs(project_root) {
+            let variant = format!("{LOCALIZED_DIR}/{locale}/{from}");
+            if assets.join(&variant).symlink_metadata().is_ok() {
+                pairs.push((variant, format!("{LOCALIZED_DIR}/{locale}/{to}")));
+            }
+        }
+    }
+    let mut planned = Vec::with_capacity(pairs.len());
+    for (from, to) in pairs {
+        let from_full = assets.join(&from);
+        let to_full = assets.join(&to);
+        if taken(&from_full, &to_full).map_err(|e| io(e.to_string()))? {
+            return Err(MoveError::DestinationExists(format!("assets/{to}")));
+        }
+        let from_meta = meta_path_for(&from_full);
+        let to_meta = meta_path_for(&to_full);
+        // Derived variant paths and sidecars can pass through nested symlinks too.
+        for path in [&from_full, &to_full, &from_meta, &to_meta] {
+            regia_core::project_path::check_under_root(project_root, path)
+                .map_err(|_| MoveError::InvalidPath(slash(path)))?;
+        }
+        // A stale sidecar at the destination would pair with the moved file (and a rename onto a
+        // folder fails after the source moved), so a taken `.meta` place refuses the move.
+        if taken(&from_meta, &to_meta).map_err(|e| io(e.to_string()))? {
+            return Err(MoveError::DestinationExists(format!("assets/{to}.meta")));
+        }
+        planned.push(Planned {
+            case_only: same_entry_other_case(&from_full, &to_full),
+            has_meta: from_meta.symlink_metadata().is_ok(),
+            from,
+            to,
+            from_full,
+            to_full,
+        });
     }
 
-    // Plan the referencer rewrites in memory first. The file itself can "reference" its own
-    // path (a material naming its texture); skip it.
+    // Plan the referencer rewrites in memory first. A moved file can "reference" its own path
+    // (a material naming its texture); skip it.
     let mut rewrites = Vec::new();
     for full in ron_files(project_root) {
-        if full == from_full {
+        if planned.iter().any(|p| p.from_full == full) {
             continue;
         }
         let Ok(text) = std::fs::read_to_string(&full) else {
             continue;
         };
-        let Some(rewritten) = rewrite_path_references(&text, &from, &to) else {
+        let mut rewritten: Option<String> = None;
+        for p in &planned {
+            let current = rewritten.as_deref().unwrap_or(&text);
+            if let Some(next) = rewrite_path_references(current, &p.from, &p.to) {
+                rewritten = Some(next);
+            }
+        }
+        let Some(rewritten) = rewritten else {
             continue;
         };
         let rel = full.strip_prefix(project_root).map(slash).unwrap_or_default();
@@ -534,7 +632,10 @@ pub fn move_asset(project_root: &Path, from_rel: &str, to_rel: &str) -> Result<M
         io(message)
     };
 
-    if let Some(parent) = to_full.parent() {
+    for p in &planned {
+        let Some(parent) = p.to_full.parent() else {
+            continue;
+        };
         let mut missing = Vec::new();
         let mut probe = parent;
         while probe.symlink_metadata().is_err() && probe != assets {
@@ -544,7 +645,7 @@ pub fn move_asset(project_root: &Path, from_rel: &str, to_rel: &str) -> Result<M
                 None => break,
             }
         }
-        applied.created_dirs = missing;
+        applied.created_dirs.push(missing);
         if let Err(e) = std::fs::create_dir_all(parent) {
             return Err(fail(
                 applied,
@@ -560,16 +661,24 @@ pub fn move_asset(project_root: &Path, from_rel: &str, to_rel: &str) -> Result<M
         }
         applied.rewritten += 1;
     }
-    if let Err(e) = rename(&from_full, &to_full, case_only) {
-        return Err(fail(applied, &rewrites, e.to_string()));
-    }
-    applied.source = Some((to_full.clone(), from_full.clone(), case_only));
-    if has_meta && let Err(e) = rename(&from_meta, &to_meta, case_only) {
-        return Err(fail(
-            applied,
-            &rewrites,
-            format!("cannot move the .meta sidecar: {e}"),
-        ));
+    for p in &planned {
+        if let Err(e) = rename(&p.from_full, &p.to_full, p.case_only) {
+            return Err(fail(applied, &rewrites, e.to_string()));
+        }
+        applied
+            .renamed
+            .push((p.to_full.clone(), p.from_full.clone(), p.case_only));
+        if p.has_meta {
+            let (from_meta, to_meta) = (meta_path_for(&p.from_full), meta_path_for(&p.to_full));
+            if let Err(e) = rename(&from_meta, &to_meta, p.case_only) {
+                return Err(fail(
+                    applied,
+                    &rewrites,
+                    format!("cannot move the .meta sidecar of assets/{}: {e}", p.from),
+                ));
+            }
+            applied.renamed.push((to_meta, from_meta, p.case_only));
+        }
     }
     let mut fixed_referencers: Vec<String> = rewrites.into_iter().map(|r| r.rel).collect();
     fixed_referencers.sort();

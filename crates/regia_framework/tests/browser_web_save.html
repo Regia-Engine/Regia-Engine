@@ -1,0 +1,60 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Regia browser save probe</title>
+<script>
+// The back/forward-cache probe's away page: go straight back to the probe page.
+if (new URLSearchParams(location.search).has('bfcache-away')) history.back();
+</script>
+<script type="module">
+import init, {
+  run_web_save_probe, run_page_lifecycle_probe, start_bfcache_probe, finish_bfcache_probe,
+} from './browser_web_save.js';
+const query = new URLSearchParams(location.search);
+const post = (body) => fetch('/result', { method: 'POST', body });
+
+// A real back/forward-cache trip: leave for the away page (after load, so the navigation adds a
+// history entry instead of replacing this one), come back with history.back(), and let the
+// engine's listeners see what the browser fired. A fresh load after the trip means the browser
+// did not restore the page; report its reasons when it gives them.
+async function bfcacheProbe() {
+  if (sessionStorage.getItem('regia-bfcache-left')) {
+    const nav = performance.getEntriesByType('navigation')[0];
+    const reasons = nav && nav.notRestoredReasons ? JSON.stringify(nav.notRestoredReasons) : 'not reported';
+    await post('nobfcache:' + reasons);
+    return;
+  }
+  start_bfcache_probe();
+  window.addEventListener('pageshow', (event) => {
+    if (!event.persisted) return;
+    setTimeout(async () => {
+      try {
+        await post('ok:' + finish_bfcache_probe());
+      } catch (e) {
+        await post('failed:' + String(e));
+      }
+    }, 0);
+  });
+  if (document.readyState !== 'complete') {
+    await new Promise((resolve) => window.addEventListener('load', resolve, { once: true }));
+  }
+  sessionStorage.setItem('regia-bfcache-left', '1');
+  setTimeout(() => { location.href = '/?bfcache-away'; }, 0);
+}
+
+if (!query.has('bfcache-away')) {
+  try {
+    await init();
+    if (query.has('bfcache')) {
+      await bfcacheProbe();
+    } else if (query.has('lifecycle')) {
+      await post('ok:' + run_page_lifecycle_probe());
+    } else {
+      const idb = await run_web_save_probe(true);
+      const opfs = await run_web_save_probe(false);
+      await post('ok:' + idb + ',' + opfs);
+    }
+  } catch (e) {
+    await post('failed:' + String(e));
+  }
+}
+</script>

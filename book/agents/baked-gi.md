@@ -221,3 +221,30 @@ off for a side-by-side. See [Baked GI and screen-space AO](baked-gi-ao.md).
 
 Maps whose layout needs more than one portable 128 MiB binding bake as split volumes (up to four part files,
 `render.get_gi_mode` `baked.volumes`): see [Split baked GI volumes](baked-gi-split.md).
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+render.set_gi_occluders {
+                          "capsules": [
+                            {
+                              "a": [
+                                0,
+                                0,
+                                0
+                              ],
+                              "b": [
+                                0,
+                                2,
+                                0
+                              ],
+                              "radius": 0.5,
+                              "strength": 1
+                            }
+                          ],
+                          "gizmos": false
+                        }
+```

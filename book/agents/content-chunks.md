@@ -196,7 +196,16 @@ Before any build step the package checks the store limits of `[content]` and fai
 naming the chunks: more packs than `android_pack_limit`, more than one fast-follow pack, a
 fast-follow or on-demand pak larger than `android_pack_max_size` (scope `pack`), or install,
 fast-follow and on-demand paks together larger than `android_total_max_size` (scope `total`;
-`external` chunks come from your own host and do not count).
+`external` chunks come from your own host and do not count). The auto-cook measures exact encoded
+pak bytes before publishing any pak or content manifest (ADR-11226); rejection leaves the output
+directory absent or its previous contents unchanged. Compression, alignment and the table of
+contents count toward those sizes. `regia content dlc --platform android` enforces the same
+`[content]` pack limits before writing the DLC pak. The check counts the frozen base manifest's
+store chunks plus every `<chunk>.chunk.ron` already in `--against` and in `--out` (a later DLC
+sees the packs an earlier DLC published), drops only the chunk being published, and ignores
+`external` chunks. When a published entry names a chunk the frozen manifest (or the other
+directory) already lists, that chunk counts once, with the larger of the two sizes and the stricter
+delivery (`fast_follow`, then `on_demand`, then `install`). Rejections are prefixed with `pack_limit:` or `pack_name_collision:`.
 
 On the device `ContentPlugin` adds the store source (`android_pack` in `content.chunks` `sources`):
 a request asks the store for the pack, the store's byte counts are the transfer progress, waiting for
@@ -555,3 +564,25 @@ Eligibility follows the runtime material residency cap (ADR-8144). UI, HDR/float
 terrain VT, HLOD and voxel assets retain their full bytes, as do textures without a capped
 material reference. A texture chunk may contain both reduced material maps and unchanged
 textures; its name or include glob does not opt those other consumers into reduction.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+assets.pak_diff {"new": "dist/linux/new/content", "old": "dist/linux/old/content"}
+content.approve_metered {"request": 1}
+content.cancel {"request": 1}
+content.check_host {"base_url": "http://127.0.0.1:9/game"}
+content.chunk {"name": "arena"}
+content.inject {"chunk": "arena", "fault": "corrupt"}
+content.mount {"chunk": "arena"}
+content.network
+content.pause {"request": 1}
+content.release {"chunks": ["arena"], "keep": []}
+content.resume {"request": 1}
+content.set_source {"kind": "dir", "path": "dist/linux/chunks"}
+content.unmount {"chunk": "arena", "force": true}
+content.why {"asset": "levels/arena/arena.level.ron"}
+```

@@ -83,3 +83,12 @@ never sleeps (a jittering stack, `can_sleep: false`) shows in `awake` and costs 
 |---|---|
 | `net_bodies_not_installed` | no `NetBodyPlugin` on this process |
 | `limit_out_of_range` | `limit` above 10000 (a `limit` that is not a non-negative integer is `F0002` with `data.param`) |
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+net.bodies {"limit": 8}
+```

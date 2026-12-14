@@ -188,6 +188,8 @@ pub struct HealthInputs {
     pub cli: Option<PathBuf>,
     /// The cooked platform whose import reports are read.
     pub platform: String,
+    /// The switched-on extension validators, run with the built-ins (ADR-13370).
+    pub extension_validators: crate::extension::validators::RunValidators,
 }
 
 fn severity_rank(severity: Severity) -> usize {
@@ -517,7 +519,9 @@ pub fn collect(
                 exclude: file.exclude.clone(),
                 ..RunSettings::default()
             };
-            let validation = ValidatorRegistry::with_rules(&file).run_with(set, &settings);
+            let mut registry = ValidatorRegistry::with_rules(&file);
+            crate::extension::validators::add_to(&mut registry, &inputs.extension_validators.0);
+            let validation = registry.run_with(set, &settings);
             rows.extend(validation_rows(&validation));
             report.sources.push(HealthSource {
                 source: "validators",
@@ -682,6 +686,7 @@ pub fn gather_inputs(world: &World, doctor: bool) -> HealthInputs {
         set: crate::asset_panels::registry_set(world),
         cli: doctor.then(crate::bake_runner::cli_program),
         platform: regia_asset_pipeline::host_platform().to_owned(),
+        extension_validators: crate::extension::validators::RunValidators::enabled(world),
         root,
     }
 }
@@ -1352,6 +1357,7 @@ mod tests {
             rules: Some(Ok(ValidationFile::default())),
             cli: None,
             platform: regia_asset_pipeline::host_platform().to_owned(),
+            extension_validators: crate::extension::validators::RunValidators::default(),
         }
     }
 

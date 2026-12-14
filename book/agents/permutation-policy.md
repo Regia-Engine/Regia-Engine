@@ -271,3 +271,12 @@ reader refuses a `format_version` newer than its own. `target.instanced` and the
 what the profile asks for. A device without GPU-driven draws builds fewer pipelines, and one that
 cannot render `rg11b10` uses `rgba16f`. The guard decides on the graph key only; the sidedness and
 the sample count feed `off_target`.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+render.permutations
+```

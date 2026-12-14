@@ -499,6 +499,9 @@ fn a_parked_function_tab_is_checked_against_the_live_calling_graph() {
 /// hardware and skips with no adapter.
 #[test]
 fn a_function_tabs_nodes_have_swatches() {
+    let _gpu = SERIAL_GPU
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let (dir, mut world) = project("matgraph-ki073-fn-swatches");
     ok(
         &mut world,

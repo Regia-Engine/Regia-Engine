@@ -72,3 +72,12 @@ Check it worked: count blue, green and red pixels in the PNG (a model at its bud
 green), or compare with the `lit` capture. Material names come from the `MaterialLabel`
 component, which `spawn_gltf_hierarchy` sets from the glTF material name; an unlabeled mesh
 shows as `unnamed #rrggbb` (its base color).
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+editor.collision_layer {"path": "<path>"}
+```

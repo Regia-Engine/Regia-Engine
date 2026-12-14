@@ -1,0 +1,15 @@
+(
+    format_version: 1,
+    asset: "textures/terrain_soil_albedo.png",
+    origin: Generated(
+        generator: "regia_templates:texgen/terrain_soil",
+        seed: 32257,
+        params_hash: "b3:962c0d80a3ee5f28141c91f6afffc02bed57648c56e48d61fb1fdacc6cb4abd4",
+    ),
+    license: "CC0-1.0",
+    attribution_required: false,
+    attribution_text: None,
+    copyright_holder: Some("Sphenisca Regia LLC"),
+    created: "2026-12-02",
+    content_hash: "b3:b9c0819741e3712beb4889aee2606f7106452551dd7ef024591983e084b9b664",
+)

@@ -1144,3 +1144,1017 @@ fn collab_local_unidentified_selection_does_not_reset_camera_presence() {
     assert_eq!(presence.camera.yaw, 1.1);
     assert_eq!(world.resource::<Selection>().len(), 2);
 }
+
+// ---------------------------------------------------------------------------------------------
+// Live co-editing on the presence session (spec 127 § 3, § 6.1, § 12)
+// ---------------------------------------------------------------------------------------------
+
+/// The live entity with `guid`, if any.
+fn coedit_entity(world: &mut World, guid: Guid) -> Option<Entity> {
+    world
+        .query::<(Entity, &EntityGuid)>()
+        .iter(world)
+        .find(|(_, g)| g.0 == guid)
+        .map(|(e, _)| e)
+}
+
+fn coedit_digest(world: &mut World) -> String {
+    use coedit::EditWorld as _;
+    coedit::ecs::EcsEditWorld(world).digest()
+}
+
+/// Applies `command` and records it as one undo entry, as an editor panel does.
+fn coedit_record(world: &mut World, mut command: Box<dyn crate::command::EditorCommand>) {
+    command.apply(world);
+    world.resource_mut::<crate::command::UndoStack>().push(command);
+}
+
+/// A plain one-entity spawn command (what a create menu item records).
+fn coedit_spawn_command(
+    world: &World,
+    guid: Guid,
+    name: &str,
+    transform: regia_scene::prelude::Transform,
+) -> crate::command::SpawnEntities {
+    crate::command::SpawnEntities::new_entity(world, guid, name, transform).expect("spawn command")
+}
+
+/// Records a spawn of two records (no request plan); returns the first record's GUID.
+fn coedit_unplanned_spawn(world: &mut World, name: &str) -> Guid {
+    let guid = Guid::new_random();
+    let transform = regia_scene::prelude::Transform::default();
+    let mut spawn = coedit_spawn_command(world, guid, name, transform);
+    let second = coedit_spawn_command(world, Guid::new_random(), "Second", transform);
+    spawn.file.entities.extend(second.file.entities);
+    coedit_record(world, Box::new(spawn));
+    guid
+}
+
+/// The GUID of the live parent of the entity `guid` names.
+fn coedit_parent(world: &mut World, guid: Guid) -> Option<Guid> {
+    let entity = coedit_entity(world, guid)?;
+    coedit::ecs::parent_guid(world, entity)
+}
+
+fn coedit_translation(world: &mut World, guid: Guid) -> [f32; 3] {
+    let entity = coedit_entity(world, guid).expect("entity");
+    world
+        .get::<regia_scene::prelude::Transform>(entity)
+        .expect("transform")
+        .translation
+        .to_array()
+}
+
+/// Runs presence ticks on both editors (each waits until the peer's datagram of the step before
+/// has arrived; bounded) until `done` holds, at most 40 rounds. No time is measured.
+fn coedit_rounds(
+    host: &mut Dispatcher,
+    guest: &mut Dispatcher,
+    clock: &mut u64,
+    mut done: impl FnMut(&mut Dispatcher, &mut Dispatcher) -> bool,
+) -> bool {
+    for _ in 0..40 {
+        if done(host, guest) {
+            return true;
+        }
+        *clock += 1;
+        step_when_delivered(host.app.world_mut(), *clock);
+        step_when_delivered(guest.app.world_mut(), *clock);
+    }
+    done(host, guest)
+}
+
+fn coedit_status(editor: &mut Dispatcher) -> serde_json::Value {
+    editor
+        .call("editor.collab_participants", serde_json::json!({}))
+        .expect("status")
+}
+
+/// Hosts on loopback, joins, accepts, and runs ticks until the participant's edit channel is
+/// welcomed and caught up. Returns the presence address and the clock.
+fn coedit_session(host: &mut Dispatcher, guest: &mut Dispatcher) -> (serde_json::Value, u64) {
+    use serde_json::json;
+    let hosted = host
+        .call(
+            "editor.collab_host",
+            json!({"address":"127.0.0.1:0","name":"Host"}),
+        )
+        .expect("host");
+    step(host.app.world_mut(), 0);
+    let status = coedit_status(host);
+    assert_eq!(
+        status["edit_channel"], hosted["address"],
+        "hosting opens the edit channel on the presence address: {status}"
+    );
+    guest
+        .call(
+            "editor.collab_join",
+            json!({"address":hosted["address"],"name":"Guest"}),
+        )
+        .expect("join");
+    step(guest.app.world_mut(), 0);
+    step_when_delivered(host.app.world_mut(), 1);
+    host.call("editor.collab_host", json!({"action":"accept","participant":2}))
+        .expect("accept");
+    let mut clock = 1;
+    let welcomed = coedit_rounds(host, guest, &mut clock, |_, guest| {
+        let s = coedit_status(guest);
+        s["state"] == "joined" && !s["epoch"].is_null() && s["syncing"] == false
+    });
+    assert!(
+        welcomed,
+        "the participant's edit channel is welcomed: {}",
+        coedit_status(guest)
+    );
+    let (h, g) = (coedit_status(host), coedit_status(guest));
+    assert_eq!(h["epoch"], g["epoch"], "one epoch");
+    assert_eq!(g["edit_channel"], hosted["address"]);
+    assert_eq!(h["observers"], json!([]), "the participant has an open channel");
+    (hosted["address"].clone(), clock)
+}
+
+/// The presence session opens the edit channel (§ 3), local edit calls on either side are
+/// packaged as requests (§ 6.1, § 12: the same `editor.*` methods, unmodified), the participant's
+/// edit lands only when its commit comes back, remote entries carry the author, and leaving ends
+/// the channel with the committed work kept. Two real editors, real loopback UDP (presence) and
+/// TCP (edit channel).
+#[test]
+fn coedit_a_presence_session_carries_the_edit_channel_and_local_calls_replicate() {
+    use serde_json::json;
+    let mut host = Dispatcher::new();
+    let mut guest = Dispatcher::new();
+    let (_, mut clock) = coedit_session(&mut host, &mut guest);
+    assert_eq!(
+        coedit_digest(host.app.world_mut()),
+        coedit_digest(guest.app.world_mut()),
+        "the participant starts from the host's world"
+    );
+
+    // The host's own `editor.spawn`: committed at once through the pipeline, sent to the participant.
+    let spawned = host
+        .call(
+            "editor.spawn",
+            json!({"name":"Crate","translation":[1.0, 0.0, 0.0]}),
+        )
+        .expect("host spawn");
+    assert_eq!(spawned["pending"], false, "{spawned}");
+    assert_eq!(spawned["seq"], 1, "{spawned}");
+    assert!(
+        spawned["entity"].is_u64(),
+        "the host's world has it now: {spawned}"
+    );
+    let guid: Guid = serde_json::from_value(spawned["guid"].clone()).expect("guid");
+    assert!(
+        coedit_rounds(&mut host, &mut guest, &mut clock, |_, g| {
+            coedit_status(g)["sequence"] == 1
+        }),
+        "the commit reached the participant"
+    );
+    assert!(coedit_entity(guest.app.world_mut(), guid).is_some());
+    assert_eq!(
+        coedit_digest(host.app.world_mut()),
+        coedit_digest(guest.app.world_mut())
+    );
+
+    // The participant's `editor.set_property` is a request: nothing applies locally until the
+    // host commits it.
+    let entity = coedit_entity(guest.app.world_mut(), guid).expect("guest entity");
+    let answer = guest
+        .call(
+            "editor.set_property",
+            json!({"entity": entity.to_bits(), "component":"Transform", "path":"translation", "value":[4.0, 5.0, 6.0]}),
+        )
+        .expect("submitted");
+    assert_eq!(answer["pending"], true, "{answer}");
+    assert!(answer["request_id"].is_string(), "{answer}");
+    assert_eq!(
+        coedit_translation(guest.app.world_mut(), guid),
+        [1.0, 0.0, 0.0],
+        "not applied before the commit"
+    );
+    assert!(
+        coedit_rounds(&mut host, &mut guest, &mut clock, |_, g| {
+            coedit_status(g)["sequence"] == 2
+        }),
+        "the participant's edit was committed and came back"
+    );
+    assert_eq!(coedit_translation(host.app.world_mut(), guid), [4.0, 5.0, 6.0]);
+    assert_eq!(coedit_translation(guest.app.world_mut(), guid), [4.0, 5.0, 6.0]);
+    assert_eq!(
+        coedit_digest(host.app.world_mut()),
+        coedit_digest(guest.app.world_mut())
+    );
+    let history = host.call("editor.history", json!({})).expect("history");
+    assert!(
+        history["undo"][0]
+            .as_str()
+            .is_some_and(|label| label.contains("— by Guest (participant 2)")),
+        "the host's undo entry names the remote author: {history}"
+    );
+    assert_eq!(coedit_status(&mut host)["unreplicated_edits"], 0);
+    assert_eq!(coedit_status(&mut guest)["unreplicated_edits"], 0);
+
+    // The host leaves: the channel closes `collab_host_left`; committed work stays everywhere.
+    host.call("editor.collab_leave", json!({})).expect("leave");
+    assert_eq!(coedit_status(&mut host)["edit_channel"], serde_json::Value::Null);
+    clock += 1;
+    step_when_delivered(guest.app.world_mut(), clock);
+    let status = coedit_status(&mut guest);
+    assert_eq!(status["state"], "off", "{status}");
+    assert_eq!(status["error"], "collab_host_left", "{status}");
+    assert_eq!(status["edit_channel"], serde_json::Value::Null, "{status}");
+    assert_eq!(coedit_translation(guest.app.world_mut(), guid), [4.0, 5.0, 6.0]);
+    assert_eq!(coedit_translation(host.app.world_mut(), guid), [4.0, 5.0, 6.0]);
+}
+
+/// A local edit outside the channel that has no request plan (here a spawn of two records, as a
+/// paste or a multi-entity import records) is never silently left out: the host pushes the level
+/// to the participant as a snapshot; a participant's is put back from the host's snapshot. Both are
+/// counted in `unreplicated_edits`, and the worlds converge either way.
+#[test]
+fn coedit_edits_outside_the_channel_never_diverge_silently() {
+    use serde_json::json;
+    let mut host = Dispatcher::new();
+    let mut guest = Dispatcher::new();
+    let (_, mut clock) = coedit_session(&mut host, &mut guest);
+
+    // The host: a local edit outside the pipeline reaches the participant as a snapshot.
+    let host_guid = coedit_unplanned_spawn(host.app.world_mut(), "Host stray");
+    assert!(
+        coedit_rounds(&mut host, &mut guest, &mut clock, |h, g| {
+            coedit_status(h)["unreplicated_edits"] == 1
+                && coedit_entity(g.app.world_mut(), host_guid).is_some()
+        }),
+        "the host's outside edit reached the participant: {}",
+        coedit_status(&mut host)
+    );
+    assert_eq!(
+        coedit_digest(host.app.world_mut()),
+        coedit_digest(guest.app.world_mut())
+    );
+
+    // The participant: a local edit outside the channel is put back from the host's snapshot.
+    let guest_guid = coedit_unplanned_spawn(guest.app.world_mut(), "Guest stray");
+    assert!(coedit_entity(guest.app.world_mut(), guest_guid).is_some());
+    assert!(
+        coedit_rounds(&mut host, &mut guest, &mut clock, |_, g| {
+            coedit_status(g)["unreplicated_edits"] == 1
+                && coedit_entity(g.app.world_mut(), guest_guid).is_none()
+                && coedit_status(g)["syncing"] == false
+        }),
+        "the participant's outside edit was put back: {}",
+        coedit_status(&mut guest)
+    );
+    assert!(
+        coedit_entity(host.app.world_mut(), guest_guid).is_none(),
+        "never sent"
+    );
+    assert!(coedit_entity(guest.app.world_mut(), host_guid).is_some());
+    assert_eq!(
+        coedit_digest(host.app.world_mut()),
+        coedit_digest(guest.app.world_mut())
+    );
+
+    // Edits through the channel still work after both.
+    let entity = coedit_entity(guest.app.world_mut(), host_guid).expect("entity");
+    guest
+        .call("editor.delete", json!({"entity": entity.to_bits()}))
+        .expect("submitted");
+    assert!(
+        coedit_rounds(&mut host, &mut guest, &mut clock, |h, g| {
+            coedit_entity(h.app.world_mut(), host_guid).is_none()
+                && coedit_entity(g.app.world_mut(), host_guid).is_none()
+        }),
+        "the participant's delete committed"
+    );
+    assert_eq!(
+        coedit_digest(host.app.world_mut()),
+        coedit_digest(guest.app.world_mut())
+    );
+    assert_eq!(
+        coedit_status(&mut host)["unreplicated_edits"],
+        1,
+        "the delete came through the channel"
+    );
+    host.call("editor.collab_leave", json!({})).expect("leave");
+}
+
+/// § 3: the joiner refuses a session whose edit channel cannot be reached. A presence "host" that
+/// accepts the join but has no edit channel listening ends the join with
+/// `collab_no_edit_channel`.
+#[test]
+fn coedit_a_joiner_without_a_reachable_edit_channel_leaves_with_collab_no_edit_channel() {
+    use serde_json::json;
+    // A port with no TCP listener: take a free TCP port, bind presence UDP on the same number,
+    // release the TCP port.
+    let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("probe");
+    let port = probe.local_addr().expect("port").port();
+    let fake = std::net::UdpSocket::bind(("127.0.0.1", port)).expect("fake presence host");
+    drop(probe);
+    let mut guest = Dispatcher::new();
+    guest
+        .call(
+            "editor.collab_join",
+            json!({"address": format!("127.0.0.1:{port}"), "name":"Guest"}),
+        )
+        .expect("join");
+    step(guest.app.world_mut(), 0);
+    fake.set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("timeout");
+    let mut bytes = vec![0; 65_536];
+    let (len, from) = fake.recv_from(&mut bytes).expect("hello");
+    let Ok(Envelope {
+        message: Message::Hello { nonce, .. },
+        ..
+    }) = serde_json::from_slice::<Envelope>(&bytes[..len])
+    else {
+        panic!("expected a presence hello");
+    };
+    let participant = |id: u64, name: &str, color: u8| Participant {
+        id,
+        name: name.into(),
+        color,
+        presence: Presence::default(),
+    };
+    let accepted = Envelope {
+        version: 1,
+        message: Message::Snapshot {
+            nonce,
+            epoch: Guid::new_random(),
+            seq: 1,
+            you: 2,
+            participants: vec![participant(1, "Host", 0), participant(2, "Guest", 1)],
+        },
+    };
+    fake.send_to(&serde_json::to_vec(&accepted).expect("encode"), from)
+        .expect("send");
+    step_when_delivered(guest.app.world_mut(), 1);
+    let status = coedit_status(&mut guest);
+    assert_eq!(status["state"], "off", "{status}");
+    assert_eq!(status["error"], "collab_no_edit_channel", "{status}");
+    assert_eq!(status["edit_channel"], serde_json::Value::Null);
+}
+
+/// § 3: the host opens the edit channel's port at Host time; when it cannot, there is no session
+/// (`collab_no_edit_channel`), never a presence-only half-session.
+#[test]
+fn coedit_a_host_whose_edit_port_is_taken_ends_with_collab_no_edit_channel() {
+    use serde_json::json;
+    let blocker = std::net::TcpListener::bind("127.0.0.1:0").expect("blocker");
+    let port = blocker.local_addr().expect("port").port();
+    let mut host = Dispatcher::new();
+    host.call(
+        "editor.collab_host",
+        json!({"address": format!("127.0.0.1:{port}"), "name":"Host"}),
+    )
+    .expect("presence host");
+    step(host.app.world_mut(), 0);
+    let status = coedit_status(&mut host);
+    assert_eq!(status["state"], "off", "{status}");
+    assert_eq!(status["error"], "collab_no_edit_channel", "{status}");
+    drop(blocker);
+}
+
+/// The routed edit methods without a network: outside a session they are the local handlers;
+/// with a host session they commit through the pipeline; with a participant session they are
+/// requests that change nothing locally; calls the request form cannot carry are refused whole.
+#[test]
+fn coedit_routed_edit_methods_package_calls_and_refuse_what_cannot_replicate() {
+    use serde_json::json;
+    let mut editor = Dispatcher::new();
+    let local = editor
+        .call("editor.spawn", json!({"name":"Local"}))
+        .expect("local spawn");
+    assert!(
+        local.get("request_id").is_none(),
+        "no session: the local handler ran: {local}"
+    );
+    let local_entity = local["entity"].as_u64().expect("entity");
+
+    let document = coedit::frame::Document {
+        project: "p".into(),
+        level: "l".into(),
+    };
+    let address: SocketAddr = "127.0.0.1:1".parse().expect("address");
+    editor
+        .app
+        .world_mut()
+        .insert_resource(coedit::CoeditSession::Host {
+            host: coedit::host::EditHost::new(7, 1, document),
+            address,
+        });
+    let committed = editor
+        .call(
+            "editor.spawn",
+            json!({"name":"Committed","translation":[0.0, 2.0, 0.0]}),
+        )
+        .expect("host spawn");
+    assert_eq!(committed["seq"], 1, "{committed}");
+    assert_eq!(committed["pending"], false);
+    assert!(committed["entity"].is_u64());
+    let dry = editor
+        .call("editor.spawn", json!({"name":"Dry","dry_run":true}))
+        .ok();
+    assert!(
+        dry.as_ref().is_none_or(|d| d.get("seq").is_none()),
+        "dry_run is never packaged: {dry:?}"
+    );
+    let code = |error: regia_agent::protocol::RpcError| {
+        error.data.and_then(|d| d["code"].as_str().map(str::to_owned))
+    };
+    for (method, params, expected) in [
+        (
+            "editor.duplicate",
+            json!({"entity": local_entity}),
+            "collab_schema_mismatch",
+        ),
+        (
+            "editor.set_property",
+            json!({"entities":[local_entity],"component":"Transform","path":"translation","value":[0.0, 0.0, 0.0]}),
+            "collab_schema_mismatch",
+        ),
+        (
+            "editor.spawn",
+            json!({"name":"Turned","rotation":[0.0, 0.0, 0.0, 1.0]}),
+            "collab_schema_mismatch",
+        ),
+        (
+            "editor.reparent",
+            json!({"entity": local_entity, "keep_world": false}),
+            "collab_schema_mismatch",
+        ),
+        (
+            "editor.delete",
+            json!({"entities":[u64::from(u32::MAX) << 8]}),
+            "collab_target_gone",
+        ),
+    ] {
+        let error = editor.call(method, params.clone()).expect_err(method);
+        assert_eq!(code(error).as_deref(), Some(expected), "{method} {params}");
+    }
+    let sequence = match editor.app.world().resource::<coedit::CoeditSession>() {
+        coedit::CoeditSession::Host { host, .. } => host.sequence(),
+        coedit::CoeditSession::Client { .. } => unreachable!(),
+    };
+    assert_eq!(sequence, 1, "refusals committed nothing");
+
+    // A participant: the call is a request; the local world does not change.
+    let before = coedit_digest(editor.app.world_mut());
+    editor
+        .app
+        .world_mut()
+        .insert_resource(coedit::CoeditSession::Client {
+            client: coedit::client::EditClient::new(Guid::from_u128(5), None),
+            address,
+        });
+    let pending = editor
+        .call("editor.set_property", json!({"entity": local_entity, "component":"Transform", "path":"translation", "value":[9.0, 9.0, 9.0]}))
+        .expect("queued until welcome");
+    assert_eq!(pending["pending"], true, "{pending}");
+    assert_eq!(
+        before,
+        coedit_digest(editor.app.world_mut()),
+        "nothing applied locally"
+    );
+}
+
+/// § 6.1 / § 6.4: a settled property edit made outside the edit calls (the gizmo's
+/// `editor.set_transform` on the host, the Inspector's `SetProperty` path on a participant) is
+/// packaged as `editor.set_property` requests with its final values: it replicates as a commit,
+/// not as a snapshot or a put-back, and is not counted in `unreplicated_edits`.
+#[test]
+fn coedit_settled_property_edits_outside_the_calls_replicate_as_requests() {
+    use serde_json::json;
+    let mut host = Dispatcher::new();
+    let mut guest = Dispatcher::new();
+    let (_, mut clock) = coedit_session(&mut host, &mut guest);
+    let spawned = host
+        .call("editor.spawn", json!({"name":"Lamp"}))
+        .expect("host spawn");
+    let guid: Guid = serde_json::from_value(spawned["guid"].clone()).expect("guid");
+    assert!(coedit_rounds(&mut host, &mut guest, &mut clock, |_, g| {
+        coedit_status(g)["sequence"] == 1
+    }));
+
+    // The host's gizmo path: not a routed call, so it lands on the undo stack first.
+    let entity = coedit_entity(host.app.world_mut(), guid).expect("host entity");
+    host.call(
+        "editor.set_transform",
+        json!({"entity": entity.to_bits(), "translation":[2.0, 3.0, 4.0]}),
+    )
+    .expect("gizmo edit");
+    assert!(
+        coedit_rounds(&mut host, &mut guest, &mut clock, |_, g| {
+            coedit_status(g)["sequence"] == 2
+        }),
+        "the gizmo edit went out as one commit: {}",
+        coedit_status(&mut host)
+    );
+    assert_eq!(coedit_translation(guest.app.world_mut(), guid), [2.0, 3.0, 4.0]);
+    assert_eq!(coedit_translation(host.app.world_mut(), guid), [2.0, 3.0, 4.0]);
+    let local = host.app.world().resource::<coedit::session::LocalState>();
+    assert_eq!(
+        (local.packaged, local.caught),
+        (1, 0),
+        "packaged, not snapshotted"
+    );
+
+    // The participant's Inspector path: undone locally, sent, and applied with its commit.
+    let entity = coedit_entity(guest.app.world_mut(), guid).expect("guest entity");
+    crate::agent_ext::test_support::set_property(
+        guest.app.world_mut(),
+        &json!({"entity": entity.to_bits(), "component":"Transform", "path":"translation", "value":[7.0, 8.0, 9.0]}),
+    )
+    .expect("inspector edit");
+    assert!(
+        coedit_rounds(&mut host, &mut guest, &mut clock, |h, g| {
+            coedit_status(g)["sequence"] == 3 && coedit_status(h)["sequence"] == 3
+        }),
+        "the inspector edit was committed by the host: {}",
+        coedit_status(&mut guest)
+    );
+    assert_eq!(coedit_translation(host.app.world_mut(), guid), [7.0, 8.0, 9.0]);
+    assert_eq!(coedit_translation(guest.app.world_mut(), guid), [7.0, 8.0, 9.0]);
+    let local = guest.app.world().resource::<coedit::session::LocalState>();
+    assert_eq!((local.packaged, local.caught), (1, 0), "packaged, not put back");
+    assert_eq!(coedit_status(&mut guest)["unreplicated_edits"], 0);
+    assert_eq!(
+        coedit_digest(host.app.world_mut()),
+        coedit_digest(guest.app.world_mut())
+    );
+    host.call("editor.collab_leave", json!({})).expect("leave");
+}
+
+/// § 6.4: structural edits made outside the edit calls (a create menu item that also parents, in
+/// one undo entry; an added and a removed component; an Outliner move that keeps the world pose;
+/// a delete) replicate as requests from the host and from a participant: no snapshot, no
+/// put-back, the same parent GUIDs and the same world on both sides.
+#[test]
+fn coedit_structural_edits_outside_the_calls_replicate_as_requests() {
+    use regia_core::math::{Quat, Vec3};
+    use regia_scene::components::MapLayer;
+    use regia_scene::prelude::Transform;
+    use serde_json::json;
+
+    use crate::command::{
+        AddComponent, CommandGroup, DespawnEntities, EditorCommand as _, RemoveComponent, Reparent,
+    };
+    use crate::hierarchy_dnd::{EntityMove, MoveEntities};
+    let mut host = Dispatcher::new();
+    let mut guest = Dispatcher::new();
+    let (_, mut clock) = coedit_session(&mut host, &mut guest);
+    let same = |h: &mut Dispatcher, g: &mut Dispatcher| {
+        coedit_digest(h.app.world_mut()) == coedit_digest(g.app.world_mut())
+    };
+
+    // The host: spawn a parent (rotated and scaled) and a child, and parent the child.
+    let (parent, child) = (Guid::new_random(), Guid::new_random());
+    {
+        let world = host.app.world_mut();
+        let mut group = CommandGroup::new("Create pair");
+        let posed = Transform {
+            translation: Vec3::new(1.0, 2.0, 3.0),
+            rotation: Quat::from_rotation_y(0.5),
+            scale: Vec3::splat(2.0),
+        };
+        let plain = Transform {
+            translation: Vec3::new(0.0, 1.0, 0.0),
+            ..Transform::default()
+        };
+        for (guid, name, transform) in [(parent, "Pair parent", posed), (child, "Pair child", plain)] {
+            let mut spawn = coedit_spawn_command(world, guid, name, transform);
+            spawn.apply(world);
+            group.push(Box::new(spawn));
+        }
+        let p = coedit_entity(world, parent).expect("parent");
+        let c = coedit_entity(world, child).expect("child");
+        let mut reparent = Reparent::capture(world, c, Some(p));
+        reparent.apply(world);
+        group.push(Box::new(reparent));
+        world
+            .resource_mut::<crate::command::UndoStack>()
+            .push(Box::new(group));
+    }
+    assert!(
+        coedit_rounds(&mut host, &mut guest, &mut clock, |h, g| {
+            coedit_parent(g.app.world_mut(), child) == Some(parent) && same(h, g)
+        }),
+        "the host's create and parent replicated: {}",
+        coedit_status(&mut host)
+    );
+    assert_eq!(coedit_parent(host.app.world_mut(), child), Some(parent));
+    assert_eq!(coedit_translation(guest.app.world_mut(), parent), [1.0, 2.0, 3.0]);
+
+    // The participant: add a component.
+    {
+        let world = guest.app.world_mut();
+        let c = coedit_entity(world, child).expect("child");
+        let add = AddComponent::capture(world, c, "MapLayer", Box::new(MapLayer(3))).expect("add");
+        coedit_record(world, Box::new(add));
+    }
+    assert!(
+        coedit_rounds(&mut host, &mut guest, &mut clock, |h, g| {
+            let c = coedit_entity(h.app.world_mut(), child).expect("child");
+            h.app.world().get::<MapLayer>(c) == Some(&MapLayer(3)) && same(h, g)
+        }),
+        "the participant's added component replicated: {}",
+        coedit_status(&mut guest)
+    );
+
+    // The host: remove it again.
+    {
+        let world = host.app.world_mut();
+        let c = coedit_entity(world, child).expect("child");
+        let remove = RemoveComponent::capture(world, c, "MapLayer").expect("remove");
+        coedit_record(world, Box::new(remove));
+    }
+    assert!(
+        coedit_rounds(&mut host, &mut guest, &mut clock, |h, g| {
+            let c = coedit_entity(g.app.world_mut(), child).expect("child");
+            g.app.world().get::<MapLayer>(c).is_none() && same(h, g)
+        }),
+        "the host's removed component replicated: {}",
+        coedit_status(&mut host)
+    );
+
+    // The participant: an Outliner move to the root that keeps the world pose.
+    {
+        let world = guest.app.world_mut();
+        let c = coedit_entity(world, child).expect("child");
+        let p = coedit_entity(world, parent).expect("parent");
+        let old_local = world.get::<Transform>(c).copied();
+        let new_local = Transform {
+            translation: Vec3::new(5.0, 6.0, 7.0),
+            ..Transform::default()
+        };
+        let moved = MoveEntities {
+            moves: vec![EntityMove {
+                entity: c.to_bits(),
+                old_parent: Some(p.to_bits()),
+                new_parent: None,
+                old_local,
+                new_local: Some(new_local),
+            }],
+            keep_world: true,
+        };
+        coedit_record(world, Box::new(moved));
+    }
+    assert!(
+        coedit_rounds(&mut host, &mut guest, &mut clock, |h, g| {
+            coedit_parent(h.app.world_mut(), child).is_none() && same(h, g)
+        }),
+        "the participant's move replicated: {}",
+        coedit_status(&mut guest)
+    );
+    assert_eq!(coedit_translation(host.app.world_mut(), child), [5.0, 6.0, 7.0]);
+
+    // The host: delete both.
+    {
+        let world = host.app.world_mut();
+        let entities = [parent, child]
+            .map(|guid| coedit_entity(world, guid).expect("entity").to_bits())
+            .to_vec();
+        coedit_record(
+            world,
+            Box::new(DespawnEntities {
+                entities,
+                snapshot: None,
+            }),
+        );
+    }
+    assert!(
+        coedit_rounds(&mut host, &mut guest, &mut clock, |h, g| {
+            coedit_entity(g.app.world_mut(), parent).is_none()
+                && coedit_entity(g.app.world_mut(), child).is_none()
+                && same(h, g)
+        }),
+        "the host's delete replicated: {}",
+        coedit_status(&mut host)
+    );
+
+    for (side, expected) in [(&mut host, 3), (&mut guest, 2)] {
+        let local = side.app.world().resource::<coedit::session::LocalState>();
+        assert_eq!(
+            (local.packaged, local.caught),
+            (expected, 0),
+            "packaged, never snapshotted"
+        );
+        assert_eq!(coedit_status(side)["unreplicated_edits"], 0);
+    }
+    host.call("editor.collab_leave", json!({})).expect("leave");
+}
+
+/// Switching levels on the host updates the session document, pushes a snapshot even when the
+/// undo stack's `state_id` stays 0 (no prior edits), and updates the participant's `OpenLevel`
+/// (clearing the old level's save path) so subsequent edits target the new level and worlds
+/// converge.
+#[test]
+fn coedit_host_level_switch_updates_document_pushes_snapshot_and_updates_guest_open_level() {
+    use std::path::PathBuf;
+
+    use regia_scene::prelude::{LevelMember, Transform};
+    use serde_json::json;
+
+    use crate::command::EditorCommand as _;
+
+    let mut host = Dispatcher::new();
+    let mut guest = Dispatcher::new();
+
+    // Both start on level A with a save path and one entity, undo stack clean (`state_id == 0`).
+    let open_a = crate::level_io::new_level(host.app.world_mut());
+    let level_a = open_a.id;
+    let path_a = PathBuf::from("level_a.level.ron");
+    let ent_a = Guid::new_random();
+    {
+        let world = host.app.world_mut();
+        world.insert_resource(crate::level_io::OpenLevel {
+            id: level_a,
+            path: Some(path_a.clone()),
+        });
+        let mut spawn = coedit_spawn_command(world, ent_a, "LevelAEntity", Transform::default());
+        spawn.apply(world);
+        let entity = coedit_entity(world, ent_a).expect("ent_a");
+        world.entity_mut(entity).insert(LevelMember::from_level(level_a));
+        crate::level_io::reset_edit_state(world);
+    }
+    guest.app.world_mut().insert_resource(crate::level_io::OpenLevel {
+        id: level_a,
+        path: Some(path_a.clone()),
+    });
+    assert_eq!(
+        host.app
+            .world()
+            .resource::<crate::command::UndoStack>()
+            .state_id(),
+        0
+    );
+
+    let (_, mut clock) = coedit_session(&mut host, &mut guest);
+    assert!(coedit_entity(guest.app.world_mut(), ent_a).is_some());
+    assert_eq!(
+        guest.app.world().resource::<crate::level_io::OpenLevel>().id,
+        level_a
+    );
+    assert_eq!(
+        guest.app.world().resource::<crate::level_io::OpenLevel>().path,
+        Some(path_a.clone()),
+        "same-level initial snapshot preserves the guest's save path"
+    );
+
+    // Part A: Host has not edited (`state_id == 0`) and switches to level B (`state_id` stays 0).
+    let open_b = crate::level_io::new_level(host.app.world_mut());
+    let level_b = open_b.id;
+    assert_ne!(level_b, level_a);
+    {
+        let world = host.app.world_mut();
+        world.insert_resource(open_b);
+        crate::level_io::reset_edit_state(world);
+    }
+    assert_eq!(
+        host.app
+            .world()
+            .resource::<crate::command::UndoStack>()
+            .state_id(),
+        0,
+        "state_id stayed 0 across the level switch"
+    );
+    assert!(coedit_entity(host.app.world_mut(), ent_a).is_none());
+
+    assert!(
+        coedit_rounds(&mut host, &mut guest, &mut clock, |h, g| {
+            coedit_entity(g.app.world_mut(), ent_a).is_none()
+                && g.app.world().resource::<crate::level_io::OpenLevel>().id == level_b
+                && coedit_digest(h.app.world_mut()) == coedit_digest(g.app.world_mut())
+        }),
+        "guest did not receive level B snapshot when host state_id stayed 0"
+    );
+    assert_eq!(
+        guest.app.world().resource::<crate::level_io::OpenLevel>().path,
+        None,
+        "switching to level B clears level A's save path so Save cannot overwrite level A"
+    );
+    let host_doc = match host.app.world().resource::<coedit::CoeditSession>() {
+        coedit::CoeditSession::Host { host, .. } => host.document().clone(),
+        coedit::CoeditSession::Client { .. } => unreachable!(),
+    };
+    let guest_doc = match guest.app.world().resource::<coedit::CoeditSession>() {
+        coedit::CoeditSession::Client { client, .. } => client.document().clone(),
+        coedit::CoeditSession::Host { .. } => unreachable!(),
+    };
+    assert_eq!(host_doc.level, level_b.to_string());
+    assert_eq!(guest_doc.level, level_b.to_string());
+
+    // Host creates an entity on level B; both sides commit and converge on level B only.
+    let spawned_b = host
+        .call("editor.spawn", json!({"name":"LevelBEntity"}))
+        .expect("spawn in level B");
+    let ent_b: Guid = serde_json::from_value(spawned_b["guid"].clone()).expect("guid");
+    assert!(
+        coedit_rounds(&mut host, &mut guest, &mut clock, |h, g| {
+            coedit_entity(g.app.world_mut(), ent_b).is_some()
+                && coedit_entity(g.app.world_mut(), ent_a).is_none()
+                && coedit_digest(h.app.world_mut()) == coedit_digest(g.app.world_mut())
+        }),
+        "spawn on level B did not converge"
+    );
+
+    // Part B: Host now has edits (`state_id > 0`) and switches to level C.
+    assert_ne!(
+        host.app
+            .world()
+            .resource::<crate::command::UndoStack>()
+            .state_id(),
+        0
+    );
+    {
+        let world = host.app.world_mut();
+        let entity = coedit_entity(world, ent_b).expect("ent_b");
+        world.entity_mut(entity).insert(LevelMember::from_level(level_b));
+    }
+    let open_c = crate::level_io::new_level(host.app.world_mut());
+    let level_c = open_c.id;
+    assert_ne!(level_c, level_b);
+    {
+        let world = host.app.world_mut();
+        world.insert_resource(open_c);
+        crate::level_io::reset_edit_state(world);
+    }
+    assert!(
+        coedit_rounds(&mut host, &mut guest, &mut clock, |h, g| {
+            coedit_entity(g.app.world_mut(), ent_b).is_none()
+                && g.app.world().resource::<crate::level_io::OpenLevel>().id == level_c
+                && coedit_digest(h.app.world_mut()) == coedit_digest(g.app.world_mut())
+        }),
+        "guest did not switch to level C after host had prior edits"
+    );
+    assert_eq!(
+        guest.app.world().resource::<crate::level_io::OpenLevel>().path,
+        None
+    );
+
+    // Guest edits on level C succeed against the updated session document.
+    let spawned_c = guest
+        .call("editor.spawn", json!({"name":"LevelCEntity"}))
+        .expect("guest spawn in level C");
+    let ent_c: Guid = serde_json::from_value(spawned_c["guid"].clone()).expect("guid");
+    assert!(
+        coedit_rounds(&mut host, &mut guest, &mut clock, |h, g| {
+            coedit_entity(h.app.world_mut(), ent_c).is_some()
+                && coedit_entity(g.app.world_mut(), ent_c).is_some()
+                && coedit_digest(h.app.world_mut()) == coedit_digest(g.app.world_mut())
+        }),
+        "guest spawn on level C did not commit and converge"
+    );
+
+    host.call("editor.collab_leave", json!({})).expect("leave");
+}
+
+/// Switching levels locally on a participant (even with `UndoStack::state_id() == 0`) is caught as
+/// an outside change and put back from the host's snapshot, restoring both the entities and
+/// `OpenLevel`.
+#[test]
+fn coedit_guest_local_level_switch_with_zero_state_id_reverts_to_host_level() {
+    use regia_scene::prelude::{LevelMember, Transform};
+    use serde_json::json;
+
+    use crate::command::EditorCommand as _;
+
+    let mut host = Dispatcher::new();
+    let mut guest = Dispatcher::new();
+
+    let open_a = crate::level_io::new_level(host.app.world_mut());
+    let level_a = open_a.id;
+    let ent_a = Guid::new_random();
+    {
+        let world = host.app.world_mut();
+        world.insert_resource(open_a);
+        let mut spawn = coedit_spawn_command(world, ent_a, "HostA", Transform::default());
+        spawn.apply(world);
+        let entity = coedit_entity(world, ent_a).expect("ent_a");
+        world.entity_mut(entity).insert(LevelMember::from_level(level_a));
+        crate::level_io::reset_edit_state(world);
+    }
+
+    let (_, mut clock) = coedit_session(&mut host, &mut guest);
+    assert_eq!(
+        guest.app.world().resource::<crate::level_io::OpenLevel>().id,
+        level_a
+    );
+    assert!(coedit_entity(guest.app.world_mut(), ent_a).is_some());
+
+    // Guest opens another level locally with state_id staying 0.
+    let open_other = crate::level_io::new_level(guest.app.world_mut());
+    let level_other = open_other.id;
+    assert_ne!(level_other, level_a);
+    {
+        let world = guest.app.world_mut();
+        world.insert_resource(open_other);
+        crate::level_io::reset_edit_state(world);
+    }
+    assert_eq!(
+        guest
+            .app
+            .world()
+            .resource::<crate::command::UndoStack>()
+            .state_id(),
+        0
+    );
+
+    assert!(
+        coedit_rounds(&mut host, &mut guest, &mut clock, |h, g| {
+            coedit_status(g)["unreplicated_edits"] == 1
+                && g.app.world().resource::<crate::level_io::OpenLevel>().id == level_a
+                && coedit_entity(g.app.world_mut(), ent_a).is_some()
+                && coedit_digest(h.app.world_mut()) == coedit_digest(g.app.world_mut())
+        }),
+        "guest local level switch was not reverted to host level: {}",
+        coedit_status(&mut guest)
+    );
+    host.call("editor.collab_leave", json!({})).expect("leave");
+}
+
+/// A participant that switches levels and then calls a routed edit (`editor.spawn`) before the
+/// next pump must still be put back on the host level. The routed call records the undo state
+/// only; it must not mark the switched level as already handled, or the pump skips the snapshot
+/// and later commits apply onto the wrong level.
+#[test]
+fn coedit_guest_level_switch_then_routed_spawn_before_pump_reverts_to_host_level() {
+    use regia_scene::prelude::{LevelMember, Transform};
+    use serde_json::json;
+
+    use crate::command::EditorCommand as _;
+
+    let mut host = Dispatcher::new();
+    let mut guest = Dispatcher::new();
+
+    let open_a = crate::level_io::new_level(host.app.world_mut());
+    let level_a = open_a.id;
+    let ent_a = Guid::new_random();
+    {
+        let world = host.app.world_mut();
+        world.insert_resource(open_a);
+        let mut spawn = coedit_spawn_command(world, ent_a, "HostA", Transform::default());
+        spawn.apply(world);
+        let entity = coedit_entity(world, ent_a).expect("ent_a");
+        world.entity_mut(entity).insert(LevelMember::from_level(level_a));
+        crate::level_io::reset_edit_state(world);
+    }
+
+    let (_, mut clock) = coedit_session(&mut host, &mut guest);
+    assert_eq!(
+        guest.app.world().resource::<crate::level_io::OpenLevel>().id,
+        level_a
+    );
+    assert!(coedit_entity(guest.app.world_mut(), ent_a).is_some());
+
+    // Same outside-channel switch as `editor.open_level`: `OpenLevel` and the saved entities are
+    // replaced and `UndoStack::state_id` stays 0. A snapshot's entities are not level members, so
+    // `new_level` does not unload them; drop them here. No pump runs between this and the spawn.
+    let open_other = crate::level_io::new_level(guest.app.world_mut());
+    let level_other = open_other.id;
+    assert_ne!(level_other, level_a);
+    {
+        let world = guest.app.world_mut();
+        let doomed: Vec<Entity> = world
+            .query::<(Entity, &EntityGuid)>()
+            .iter(world)
+            .map(|(entity, _)| entity)
+            .collect();
+        for entity in doomed {
+            let _ = world.despawn(entity);
+        }
+        world.insert_resource(open_other);
+        crate::level_io::reset_edit_state(world);
+    }
+    assert_eq!(
+        guest
+            .app
+            .world()
+            .resource::<crate::command::UndoStack>()
+            .state_id(),
+        0
+    );
+    assert!(coedit_entity(guest.app.world_mut(), ent_a).is_none());
+
+    let spawned = guest
+        .call("editor.spawn", json!({"name":"SwitchedLevelEntity"}))
+        .expect("spawn after the level switch, before the next pump");
+    assert_eq!(spawned["pending"], json!(true));
+    assert_eq!(
+        guest.app.world().resource::<crate::level_io::OpenLevel>().id,
+        level_other,
+        "the routed spawn runs before the pump and must not itself restore the host level"
+    );
+
+    assert!(
+        coedit_rounds(&mut host, &mut guest, &mut clock, |h, g| {
+            coedit_status(g)["unreplicated_edits"] == 1
+                && g.app.world().resource::<crate::level_io::OpenLevel>().id == level_a
+                && coedit_entity(g.app.world_mut(), ent_a).is_some()
+                && coedit_digest(h.app.world_mut()) == coedit_digest(g.app.world_mut())
+        }),
+        "guest level switch followed by a routed spawn was not reverted to the host level: {}",
+        coedit_status(&mut guest)
+    );
+    host.call("editor.collab_leave", json!({})).expect("leave");
+}

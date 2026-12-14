@@ -25,10 +25,12 @@ changes. The manifest is the committed record of those ids: one row per source.
 
 - `path`: the source path relative to the project's `assets/` folder, `/`-separated. Refused: empty, absolute
   (a leading `/` or a drive `:`), `\`, an empty, `.` or `..` component, a control character, a name ending in
-  `.meta`, a path listed twice, and two paths that differ only in letter case. Paths are case-preserving and
-  case-sensitive on disk, but a case-insensitive checkout (Windows, macOS) holds one file for `Textures/Rock.png` and
-  `textures/rock.png`, so the reader, the export and the import refuse two such rows with an error naming both
-  (`asset_ids_invalid`; ASCII and Unicode simple case folding, no normalization; ADR-8553).
+  `.meta`, a path listed twice, and two paths that differ only in letter case or Unicode normalization. Paths are
+  case-preserving and byte-preserving on disk, but a case-insensitive or normalizing checkout (Windows, macOS) holds
+  one file for `Textures/Rock.png` and `textures/rock.png` (or composed `café.png` and decomposed `cafe\u{0301}.png`),
+  so the reader, the export and the import refuse two such rows with an error naming both
+  (`asset_ids_invalid`; Unicode NFC normalization per UAX #15 plus ASCII and Unicode simple case folding;
+  ADR-8553, ADR-11555).
 - `id`: the source's primary id (the `.meta` `id`); never nil. Sub-asset ids derive from it, so they need no row.
   Two paths may share an id (a JPEG that replaced a PNG keeps the PNG's id). The import refuses a shared id when
   both sources are on disk (the cook names its output `{id}.fckd`, so they would cook to one file; ADR-8553).

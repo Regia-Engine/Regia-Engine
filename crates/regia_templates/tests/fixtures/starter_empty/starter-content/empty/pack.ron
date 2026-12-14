@@ -1,0 +1,13 @@
+(
+    format_version: 1,
+    id: "empty",
+    version: "0.1.0",
+    min_engine: "0.9",
+    budget: (
+        source_mb: 1,
+        cooked_mb: 1,
+        per_class: {},
+    ),
+    classes: {},
+    locales_covered: [],
+)

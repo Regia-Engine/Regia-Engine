@@ -122,3 +122,14 @@ the plane apply to meshes in the forward pass. The Adreno workaround shader
 - **Known limit**: the probes hold smooth L1 light, so a mirror under probe light shows the
   probes' smooth level times the sky's detail, not the exact image of nearby objects. Sharp
   reflections of nearby geometry come from SSR and reflection probes.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+render.get_probe_specular
+render.probe_specular_lobe {"roughness": 0.5}
+render.set_probe_specular {"mode": "lobe"}
+```

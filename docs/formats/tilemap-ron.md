@@ -1,4 +1,4 @@
-# .tilemap.ron — Frozen tilemap v2
+# .tilemap.ron — Frozen tilemap v3
 
 Spec: `docs/specs/22-tier2.md` § T2.10. Code: `regia_2d::tilemap` (`TileMapAsset`). Example:
 [`tilemap.example.ron`](tilemap.example.ron).
@@ -9,8 +9,9 @@ A `.tilemap.ron` is a tile map (orthogonal, isometric, staggered or hexagonal): 
 and object layers. It is exactly what the Tiled importer (`regia_asset_pipeline::tiled_import`)
 produces from a `.tmx` or `.tmj`, so a generator can target it directly, and `regia cook` accepts
 `.tilemap.ron`, `.tmx` and `.tmj` alike (`.tsx`/`.tsj` tilesets are read through the maps that use
-them). Version **2** (v2 added the `Isometric`, `Staggered` and `Hexagonal` orientations, ADR-2597;
-every v1 file reads unchanged and `regia upgrade-project` rewrites its version number); a newer version is rejected before the body is parsed; the loader runs the
+them). Version **3** (v2 added the `Isometric`, `Staggered` and `Hexagonal` orientations, ADR-2597;
+v3 added scene tiles, `TileDef.scene`, ADR-12509; every older file reads unchanged and
+`regia upgrade-project` rewrites its version number); a newer version is rejected before the body is parsed; the loader runs the
 migration chain on older files and `regia upgrade-project` lists the format (`specs/12` § 4a).
 The shape is hashed by `cargo xtask check-formats`.
 
@@ -36,6 +37,15 @@ The shape is hashed by `cargo xtask check-formats`.
   `jump_through`), a bool `solid`/`one_way` property, the tile class, or — `Solid` — any collision
   shape drawn in Tiled.
 - **Animated tiles**: `animation` frames of `(tile, duration_ms)`, looping.
+- **Scene tiles** (v3): a tile with `scene: Some("props/door.prefab.ron")` (a path relative to the
+  map file; not empty, not absolute) places one instance of that scene or prefab per painted cell,
+  its origin at the cell center (`TileMapAsset::scene_tiles`). The cell's flip bits orient it: the
+  eight flip combinations are exactly the four quarter turns, each with or without a mirror
+  (`TileFlags::orientation`: mirror left to right first, then turn clockwise on screen; diagonal +
+  horizontal is a quarter turn clockwise, horizontal + vertical a half turn, diagonal + vertical
+  three quarters). The tile image still draws and is the tile's icon in the palette; leave its
+  cell transparent for a scene-only tile. The editor's tile brush turns in quarter steps and
+  mirrors (ADR-12509).
 - **Objects**: Tiled coordinates (map pixels, +Y down); shapes `Rect`, `Ellipse`, `Point`,
   `Polygon(points)`, `Polyline(points)`, `Tile(gid)`.
 - **Properties**: `Bool`, `Int`, `Float`, `String`, `Color("#AARRGGBB")`, `File`, `Object(id)`.
@@ -44,7 +54,7 @@ The shape is hashed by `cargo xtask check-formats`.
 
 ```
 TileMapAsset {
-    version: u32,                       // 2
+    version: u32,                       // 3
     orientation: Orthogonal | Isometric | Staggered(axis, index)
                | Hexagonal(axis, index, side_length),   // default Orthogonal
                                         // axis: Y | X (default Y); index: Odd | Even (default Odd)
@@ -57,7 +67,8 @@ TileMapAsset {
 }
 TilesetDef { name, first_gid, image, image_width, image_height, tile_width, tile_height,
              columns, tile_count, spacing = 0, margin = 0, tiles: [TileDef] = [] }
-TileDef { id, class = "", collision = Empty, animation: [TileFrame] = [], properties = {} }
+TileDef { id, class = "", collision = Empty, animation: [TileFrame] = [], properties = {},
+          scene: Option<String> = None }    // v3, omitted when None
 TileFrame { tile: u32, duration_ms: u32 }
 TileLayer { name, visible = true, opacity = 1.0, offset = (0, 0), data: [u32], properties = {} }
 ObjectLayer { name, visible = true, objects: [MapObject], properties = {} }
@@ -67,6 +78,11 @@ MapObject { id, name = "", class = "", position: (x, y), size = (0, 0), rotation
 
 Validation: positive sizes, a hexagon side length no larger than the tile size along its axis, every tile layer has `width × height` entries, every GID resolves,
 tilesets sorted and non-overlapping, tile data sorted.
+
+## Migration 2 → 3
+
+v3 only adds the optional `TileDef.scene`, so a v2 file has no scene tile and loads unchanged; the
+step rewrites the version number and an image-only tile writes no `scene` field.
 
 ## Cooked form
 

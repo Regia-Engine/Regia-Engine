@@ -731,8 +731,9 @@ Error codes (`F0002` with `data.reason`, lowercase): `pause_no_right`, `pause_bu
 `pause_too_soon`, `pause_rate_limited`, `pause_policy_off`, `pause_policy_locked`, `pause_policy_mismatch`,
 `pause_no_players`, `pause_no_recipient`, `pause_request_open`, `pause_request_cooldown`, `pause_requests_full`,
 `pause_request_unknown`, `pause_not_recipient`, `pause_vote_none`, `pause_vote_cast`, `pause_resume_denied`,
-`pause_not_paused`, `pause_already`, `pause_countdown_running`, `pause_countdown_locked`, `pause_migrating`, `pause_inject_disabled`; `networked_session` stays
-for apps without `NetPausePlugin`. F0018 during a render-out, as for `game.pause`.
+`pause_not_paused`, `pause_already`, `pause_countdown_running`, `pause_countdown_locked`, `pause_migrating`, `pause_inject_disabled`, and `paused`
+(a game command sent while paused under `while_paused.commands: Refuse`, § 12; `regia_net::pause::NET_REFUSAL_CODES`
+lists the net layer's codes beside `PauseRefusal::CODES`); `networked_session` stays for apps without `NetPausePlugin`. F0018 during a render-out, as for `game.pause`.
 
 User guide: `book/user-guide/multiplayer-pause.md` (setting a policy per mode, DO27's preset as the worked example,
 custom screens with `PauseView`, chat while paused).
@@ -867,3 +868,19 @@ match-save `pause` section, 31's and 32's wire-7 contents.
   network fields and `net.pause_inject`.
 - Spec 14 Part B (game pause): a pointer to this spec (done by this change).
 - ADR-10104 item 5: networked sessions refuse the pause only when `NetPausePlugin` is not installed.
+
+**Built (work item v08-mpause-server-world, ADR-11572).** `regia_net::pause`: the sans-IO `PauseAuthority` and
+`PauseMirror`, the wire 7 `TAG_PAUSE` record bodies (`State`, `Ctl`, `Refused`, `Policy`, `Roles`) with caps checked
+before allocation (fuzz target `net.pause_frames`, selector 7), the `NetPause` resource with `set_policy`, `set_mode`,
+`set_roles`, `set_admins` and `view()`, `NetPauseEvent`, and the paused pump in `NetProcess::tick`
+(`net_pause_before_tick`, `net_pause_paused_pump`, `net_pause_after_tick`), and `NetMessage::WHILE_PAUSED`
+(`PausedDelivery`, default `Hold`, derive flag `#[net(deliver_while_paused)]`): `Deliver` messages go out and are applied
+by the paused pump on the reliable-unordered class. ADR-11572 item 7 is built by ADR-11890 items 7-10 (below).
+Also in ADR-11890: the client pump delivers only `Deliver` messages and moves neither `NetNode::tick` nor
+`local_ticks`; match seats through `NetPause::bind_seat` and `set_auto_seat`; a dormant peer's paused messages are
+held under the outbox bound; a client's `paused_commands` follows the policy; the mode name is cut to `MAX_MODE_BYTES`
+bytes on both ends. Built since (ADR-11890 items 7-10): `NetPausePlugin` (control step in `FixedUpdate`, the pump in `Update` on
+`RealTime`, at most 4 steps a frame), the `game_pause` glue (press to the authority, `PauseSource::Network`, the
+screen's pauser and countdown, `SceneHold::set_follow_pause` once settled), the `InterpClock` hold
+(`set_hold_at`; after the pause `rebase_after_hold` instead of `restart`, which would step the render time backward),
+`ClockFilter::reanchor` (`NetClient::reanchor_clock`) and `clock_control` dropping margin records that span the pause.

@@ -13,10 +13,21 @@
 //! shows a key marker to a person (spec § 7.3).
 
 use std::cell::RefCell;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::{Display, Write as _};
+use std::sync::Arc;
 
+use regia_ui::loc_pseudo::{KEY_LOCALE, PSEUDO_LOCALE};
 use regia_ui::localization::Localization;
+
+pub mod agent;
+pub mod runtime;
+
+pub use agent::methods;
+pub use runtime::{
+    CatalogOrigin, EditorLanguageHints, EditorLanguageRequest, EditorLanguageState, FailedCatalog,
+    LanguageEntry, LanguageError, LanguageSource, MissingKeys, SwitchOutcome, begin_pass,
+};
 
 /// The source locale of every editor string.
 pub const SOURCE_LOCALE: &str = "en";
@@ -28,7 +39,12 @@ pub const LOCALE_NAME_KEY: &str = "locale-name";
 
 /// The catalogs compiled into the editor: `(tag, text of its one `editor.ftl`)` (spec § 4.2).
 /// A test checks the table lists exactly the directories under `crates/regia_editor/l10n/`.
-pub const SHIPPED_CATALOGS: &[(&str, &str)] = &[(SOURCE_LOCALE, include_str!("../l10n/en/editor.ftl"))];
+/// `de` is a machine translation of the English catalog that records each message's English
+/// source hash (spec § 6.3), so `editor.l10n_missing_keys` reports the messages English changed.
+pub const SHIPPED_CATALOGS: &[(&str, &str)] = &[
+    (SOURCE_LOCALE, include_str!("../l10n/en/editor.ftl")),
+    ("de", include_str!("../l10n/de/editor.ftl")),
+];
 
 /// The longest key the catalog accepts, in bytes (spec § 5.3).
 pub const MAX_KEY_LEN: usize = 64;
@@ -144,6 +160,21 @@ pub struct EditorL10n {
     cache_generation: u64,
     fluent_formats: u64,
     unresolved: BTreeSet<String>,
+    /// Keys resolved in this generation by a catalog further down the chain than the selected one
+    /// (a German label that showed the English text), sorted.
+    fell_back: BTreeSet<String>,
+    /// Where each loaded catalog came from.
+    origins: BTreeMap<String, runtime::CatalogOrigin>,
+    /// Shared source snapshots keep world mirrors cheap to clone.
+    catalog_sources: BTreeMap<String, Arc<str>>,
+    /// Catalogs that did not load, sorted by tag.
+    failed: Vec<runtime::FailedCatalog>,
+    /// What chose the current language.
+    source: runtime::LanguageSource,
+    /// Moves by one for each switch or catalog change that took effect.
+    revision: u64,
+    /// The operating system's language, which `system` follows.
+    os_language: Option<String>,
 }
 
 impl Default for EditorL10n {
@@ -157,59 +188,86 @@ impl EditorL10n {
     /// not parse is left out with a warning; `en` always loads (a test generates and checks it).
     #[must_use]
     pub fn new(catalogs: &[(&str, &str)]) -> Self {
+        let mut failed = Vec::new();
         let localization = catalogs
             .iter()
             .find(|(tag, _)| *tag == SOURCE_LOCALE)
-            .and_then(|(tag, text)| load_source_catalog(tag, text))
+            .and_then(|(tag, text)| load_source_catalog(tag, text, &mut failed))
             .unwrap_or_default();
+        let mut origins = BTreeMap::new();
+        if !failed
+            .iter()
+            .any(|f: &runtime::FailedCatalog| f.tag == SOURCE_LOCALE)
+        {
+            origins.insert(SOURCE_LOCALE.to_owned(), runtime::CatalogOrigin::Embedded);
+        }
+        let catalog_sources = localization
+            .available
+            .iter()
+            .filter_map(|tag| {
+                localization
+                    .source_text(tag)
+                    .map(|text| (tag.clone(), Arc::from(text)))
+            })
+            .collect();
         let mut this = Self {
             localization,
+            catalog_sources,
             cache: HashMap::new(),
             args_cache: HashMap::new(),
             args_key: String::new(),
             cache_generation: 0,
             fluent_formats: 0,
             unresolved: BTreeSet::new(),
+            fell_back: BTreeSet::new(),
+            origins,
+            failed,
+            source: runtime::LanguageSource::default(),
+            revision: 0,
+            os_language: None,
         };
         for (tag, text) in catalogs.iter().filter(|(tag, _)| *tag != SOURCE_LOCALE) {
-            this.add_catalog(tag, text);
+            this.add_catalog_from(tag, text, runtime::CatalogOrigin::Embedded);
         }
         this.localization.set_locale(SOURCE_LOCALE);
+        this.revision = 0;
         this
     }
 
     /// Adds or replaces one locale's catalog (an override replaces the shipped one, spec § 4.3).
     /// Returns `false` and logs when the tag or the text does not load.
     pub fn add_catalog(&mut self, tag: &str, text: &str) -> bool {
-        match self.localization.add_locale(tag.to_owned(), text.to_owned()) {
-            Ok(()) => true,
-            Err(err) => {
-                tracing::warn!(target: "regia_editor", "editor catalog `{tag}` left out: {err}");
-                false
-            }
-        }
+        self.add_catalog_from(tag, text, runtime::CatalogOrigin::Embedded)
     }
 
-    /// Selects `tag` (or its nearest loaded parent). Returns whether the selection changed; the
+    /// Selects `tag` (or its nearest loaded parent) as a plain catalog; [`EditorL10n::select`]
+    /// also takes `system` and the test locales. Returns whether the selection changed; the
     /// generation moves and the cache clears on the next resolve.
     pub fn set_language(&mut self, tag: &str) -> bool {
-        self.localization.set_locale(tag)
+        let changed = self.localization.set_locale(tag);
+        if changed {
+            self.revision += 1;
+        }
+        changed
     }
 
-    /// The selected language tag.
+    /// The selected language tag: `en-XD` while labels show their keys, `en-XA` while English is
+    /// pseudo-localized, else the selected catalog's tag.
     #[must_use]
     pub fn language(&self) -> &str {
-        self.localization.locale()
+        if self.localization.key_display() {
+            KEY_LOCALE
+        } else if self.localization.pseudo() && self.localization.locale() == SOURCE_LOCALE {
+            PSEUDO_LOCALE
+        } else {
+            self.localization.locale()
+        }
     }
 
     /// The direction of the selected language.
     #[must_use]
     pub fn direction(&self) -> Direction {
-        if regia_ui::captions::is_rtl_locale(self.language()) {
-            Direction::Rtl
-        } else {
-            Direction::Ltr
-        }
+        runtime::direction_of(self.language())
     }
 
     /// Bumped whenever the selected language or a catalog changes.
@@ -229,6 +287,14 @@ impl EditorL10n {
     #[must_use]
     pub fn unresolved(&self) -> Vec<String> {
         self.unresolved.iter().cloned().collect()
+    }
+
+    /// The keys drawn since the language last changed that the selected catalog lacks and a
+    /// catalog further down its chain supplied (English text under German), sorted. Empty in `en`
+    /// and the test locales built from it.
+    #[must_use]
+    pub fn fell_back(&self) -> Vec<String> {
+        self.fell_back.iter().cloned().collect()
     }
 
     /// The editor's localization (read-only).
@@ -252,6 +318,7 @@ impl EditorL10n {
         if self.cache_generation != self.generation() {
             self.cache.clear();
             self.args_cache.clear();
+            self.fell_back.clear();
             self.cache_generation = self.generation();
         }
         if args.is_empty() {
@@ -287,6 +354,10 @@ impl EditorL10n {
             // A key that fell back earlier and now has a message is no longer missing (spec
             // § 7.3, § 12.3). Only a cache miss reaches here: once per key per generation.
             self.unresolved.remove(key);
+            let selected = self.localization.locale();
+            if selected != SOURCE_LOCALE && !self.localization.has_in(selected, key) {
+                self.fell_back.insert(key.to_owned());
+            }
             self.localization.resolve(key, &owned)
         } else {
             self.unresolved.insert(key.to_owned());
@@ -308,8 +379,13 @@ impl EditorL10n {
     }
 }
 
-/// A `Localization` holding only the source catalog; `None` (with a warning) when it does not load.
-fn load_source_catalog(tag: &str, text: &str) -> Option<Localization> {
+/// A `Localization` holding only the source catalog; `None` (with a warning, and an entry in
+/// `failed`) when it does not load.
+fn load_source_catalog(
+    tag: &str,
+    text: &str,
+    failed: &mut Vec<runtime::FailedCatalog>,
+) -> Option<Localization> {
     match Localization::new(
         vec![(tag.to_owned(), text.to_owned())],
         Some(SOURCE_LOCALE.to_owned()),
@@ -317,6 +393,10 @@ fn load_source_catalog(tag: &str, text: &str) -> Option<Localization> {
         Ok(localization) => Some(localization),
         Err(err) => {
             tracing::warn!(target: "regia_editor", "editor catalog `{tag}` left out: {err}");
+            failed.push(runtime::FailedCatalog {
+                tag: tag.to_owned(),
+                error: err.to_string(),
+            });
             None
         }
     }
@@ -342,6 +422,90 @@ pub fn language() -> String {
 #[must_use]
 pub fn direction() -> Direction {
     with(|state| state.direction())
+}
+
+/// Whether this thread's language reads right to left, so the shell mirrors (spec § 9.2).
+#[must_use]
+pub fn mirrored() -> bool {
+    direction() == Direction::Rtl
+}
+
+/// The arrow that means "forward" or "open" in the reading direction: `▸` (or `→` when `arrow`)
+/// left to right, `◂` (or `←`) right to left (spec § 9.2).
+#[must_use]
+pub fn forward_glyph(arrow: bool) -> &'static str {
+    match (mirrored(), arrow) {
+        (false, false) => "▸",
+        (false, true) => "→",
+        (true, false) => "◂",
+        (true, true) => "←",
+    }
+}
+
+/// The layout of a shell panel's body: top to bottom, left-aligned left to right and
+/// right-aligned right to left. egui lays every `ui.horizontal` inside a right-aligned vertical
+/// layout from the right edge, so rows, labels and toolbars mirror with it (spec § 9.2).
+#[must_use]
+pub fn panel_layout() -> egui::Layout {
+    if mirrored() {
+        egui::Layout::top_down(egui::Align::Max)
+    } else {
+        egui::Layout::top_down(egui::Align::Min)
+    }
+}
+
+/// The layout of a row's leading items: from the left edge left to right, from the right edge
+/// right to left.
+#[must_use]
+pub fn leading_layout() -> egui::Layout {
+    if mirrored() {
+        egui::Layout::right_to_left(egui::Align::Center)
+    } else {
+        egui::Layout::left_to_right(egui::Align::Center)
+    }
+}
+
+/// The layout of a row's trailing items (status text, close buttons): the opposite end from
+/// [`leading_layout`].
+#[must_use]
+pub fn trailing_layout() -> egui::Layout {
+    if mirrored() {
+        egui::Layout::left_to_right(egui::Align::Center)
+    } else {
+        egui::Layout::right_to_left(egui::Align::Center)
+    }
+}
+
+/// Draws `add` mirrored when the language reads right to left: inside [`panel_layout`], so every
+/// `ui.horizontal` row in it starts at the right edge and labels align right. Left to right it
+/// calls `add` on `ui` unchanged (no extra layout scope, so nothing moves).
+pub fn mirror_scope<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    if mirrored() {
+        ui.with_layout(panel_layout(), add).inner
+    } else {
+        add(ui)
+    }
+}
+
+/// `ui.horizontal` whose row starts at the leading edge: under a right-to-left language egui
+/// lays a horizontal row out from the right when its parent is right-aligned top-down.
+pub fn horizontal<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> egui::InnerResponse<R> {
+    mirror_scope(ui, |ui| ui.horizontal(add))
+}
+
+/// `ui.horizontal_wrapped` whose rows start at the leading edge (see [`horizontal`]).
+pub fn horizontal_wrapped<R>(
+    ui: &mut egui::Ui,
+    add: impl FnOnce(&mut egui::Ui) -> R,
+) -> egui::InnerResponse<R> {
+    mirror_scope(ui, |ui| ui.horizontal_wrapped(add))
+}
+
+/// The keys this thread drew since its language last changed that the selected catalog lacks
+/// ([`EditorL10n::fell_back`]).
+#[must_use]
+pub fn fell_back() -> Vec<String> {
+    with(|state| state.fell_back())
 }
 
 /// This thread's localization generation.
@@ -681,5 +845,132 @@ mod tests {
         assert_eq!(escape_pattern("a {b} c"), "a {\"{\"}b{\"}\"} c");
         // A table entry with braces shows as written when no catalog has it.
         assert_eq!(table_text("ed-test-braces", "x {y}"), "x {y}");
+    }
+
+    /// Spec § 11: plural selects choose by each catalog's own CLDR categories (`fr` puts 0 in
+    /// `one`; `pl` has `few` and `many`), and `NUMBER()` groups and separates digits the
+    /// language's way, through `tr!`'s argument path and across a live switch.
+    #[test]
+    fn plural_and_number_follow_the_language() {
+        const EN: &str = "ed-test-files = { $count ->\n    [one] { $count } file\n   *[other] { $count } files\n}\n\
+                          ed-test-size = { NUMBER($size, maximumFractionDigits: 1) } KB\n";
+        const FR: &str = "ed-test-files = { $count ->\n    [one] { $count } fichier\n   *[other] { $count } fichiers\n}\n\
+                          ed-test-size = { NUMBER($size, maximumFractionDigits: 1) } Ko\n";
+        const PL: &str = "ed-test-files = { $count ->\n    [one] { $count } plik\n    [few] { $count } pliki\n    \
+                          [many] { $count } plik\u{f3}w\n   *[other] { $count } pliku\n}\n\
+                          ed-test-size = { NUMBER($size, maximumFractionDigits: 1) } KB\n";
+        let mut state = EditorL10n::new(&[(SOURCE_LOCALE, EN), ("fr", FR), ("pl", PL)]);
+        let files = |state: &mut EditorL10n, n: u32| {
+            let n: &dyn Display = &n;
+            state.resolve("ed-test-files", "{ $count } files", &[("count", n)])
+        };
+        let size = |state: &mut EditorL10n| {
+            let size: &dyn Display = &12345.54_f64;
+            state.resolve("ed-test-size", "{ $size } KB", &[("size", size)])
+        };
+        // The digits with the grouping separator (a space of some width in fr and pl) removed.
+        let digits = |text: &str| -> String { text.chars().filter(|c| !c.is_whitespace()).collect() };
+
+        assert_eq!(files(&mut state, 0), "0 files");
+        assert_eq!(files(&mut state, 1), "1 file");
+        assert_eq!(size(&mut state), "12,345.5 KB");
+
+        assert!(state.set_language("fr"));
+        assert_eq!(files(&mut state, 0), "0 fichier");
+        assert_eq!(files(&mut state, 1), "1 fichier");
+        assert_eq!(files(&mut state, 2), "2 fichiers");
+        let fr = size(&mut state);
+        let fr_number = fr
+            .strip_suffix(" Ko")
+            .unwrap_or_else(|| panic!("fr size: {fr:?}"));
+        assert_eq!(digits(fr_number), "12345,5", "fr size: {fr:?}");
+        assert!(
+            fr_number.chars().any(char::is_whitespace),
+            "fr groups thousands: {fr:?}"
+        );
+
+        assert!(state.set_language("pl"));
+        assert_eq!(files(&mut state, 1), "1 plik");
+        assert_eq!(files(&mut state, 3), "3 pliki");
+        assert_eq!(files(&mut state, 22), "22 pliki");
+        assert_eq!(files(&mut state, 5), "5 plik\u{f3}w");
+        assert_eq!(files(&mut state, 12), "12 plik\u{f3}w");
+        let pl = size(&mut state);
+        let pl_number = pl
+            .strip_suffix(" KB")
+            .unwrap_or_else(|| panic!("pl size: {pl:?}"));
+        assert_eq!(digits(pl_number), "12345,5", "pl size: {pl:?}");
+
+        assert!(state.set_language(SOURCE_LOCALE));
+        assert_eq!(files(&mut state, 2), "2 files");
+    }
+
+    /// The sequence-timeline filter, the filtered track-list heading and the drop-bind undo label
+    /// are in `l10n/de/editor.ftl` with the same `$` placeholders as English, each stamped with
+    /// the FNV-1a hash of that English pattern.
+    #[test]
+    fn german_timeline_filter_messages_match_english_placeholders() {
+        const KEYS: &[&str] = &[
+            "ed-seq-timeline-filter-clear",
+            "ed-seq-timeline-filter-keyed",
+            "ed-seq-timeline-filter-keyed-help",
+            "ed-seq-timeline-filter-kind-audio",
+            "ed-seq-timeline-filter-kind-bool",
+            "ed-seq-timeline-filter-kind-clip",
+            "ed-seq-timeline-filter-kind-event",
+            "ed-seq-timeline-filter-kind-fade",
+            "ed-seq-timeline-filter-kind-float",
+            "ed-seq-timeline-filter-kind-spatial-audio",
+            "ed-seq-timeline-filter-kind-sub",
+            "ed-seq-timeline-filter-kind-transform",
+            "ed-seq-timeline-filter-kind-vec3",
+            "ed-seq-timeline-filter-kind-video",
+            "ed-seq-timeline-filter-kinds",
+            "ed-seq-timeline-filter-options",
+            "ed-seq-timeline-filter-options-active",
+            "ed-seq-timeline-filter-search",
+            "ed-seq-timeline-filter-search-help",
+            "ed-seq-timeline-filter-selected",
+            "ed-seq-timeline-filter-selected-help",
+            "ed-seq-timeline-filter-shown",
+            "ed-seq-tracks-tracks-filtered",
+            "ed-seq-tracks-undo-bind-drop",
+        ];
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let english_text = std::fs::read_to_string(root.join("l10n/en/editor.ftl")).expect("english catalog");
+        let german_path = root.join("l10n/de/editor.ftl");
+        let german_text = std::fs::read_to_string(&german_path).unwrap_or_default();
+        assert!(
+            !german_text.is_empty(),
+            "missing {}: the shipped German catalog",
+            german_path.display()
+        );
+        let report = super::runtime::missing_keys("de", &english_text, &german_text, &[]);
+        let en = regia_ui::loc_po::ftl_blocks(&english_text);
+        let de = regia_ui::loc_po::ftl_blocks(&german_text);
+        for key in KEYS {
+            assert!(
+                !report.missing.iter().any(|k| k == key),
+                "German catalog has no {key}"
+            );
+            assert!(
+                !report.placeholder_mismatch.iter().any(|k| k == key),
+                "{key} placeholders differ from English"
+            );
+            let english = en
+                .iter()
+                .find(|b| b.key == *key)
+                .unwrap_or_else(|| panic!("english {key}"));
+            let german = de
+                .iter()
+                .find(|b| b.key == *key)
+                .unwrap_or_else(|| panic!("german {key}"));
+            let hash = regia_ui::loc_po::source_hash(&english.pattern);
+            assert_eq!(
+                german.source_hash.as_deref(),
+                Some(hash.as_str()),
+                "{key} source hash"
+            );
+        }
     }
 }

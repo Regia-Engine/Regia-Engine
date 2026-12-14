@@ -307,3 +307,116 @@ fn ship_level_drops_boot_and_hitch_targets() {
     let msgs: Vec<&str> = l.iter().filter_map(|x| x["msg"].as_str()).collect();
     assert_eq!(msgs, ["session: kept", "summary: kept", "underrun"], "{msgs:?}");
 }
+
+/// KI-CR-002: at Ship, warnings and errors carry a code, not a project-relative asset path.
+#[test]
+fn ki_cr_002_ship_warnings_carry_code_without_asset_path() {
+    let dir = regia_test_utils::unique_temp_dir("ki-cr-002-ship");
+    let path = dir.join("ship.jsonl");
+    let (layer, guard) = json_layer(
+        &path,
+        JsonLayerOptions {
+            level: TelemetryLevel::Ship,
+            repeat_window: Duration::ZERO,
+            ..JsonLayerOptions::default()
+        },
+    )
+    .expect("json layer");
+    let subscriber = tracing_subscriber::registry().with(layer);
+    tracing::subscriber::with_default(subscriber, || {
+        tracing::warn!(
+            target: "regia::stream",
+            code = "slow_asset_load",
+            path = "assets/levels/secret_map.ron",
+            "slow asset load: assets/levels/secret_map.ron took 240 ms"
+        );
+        tracing::error!(
+            target: "game::content",
+            "missing texture assets/textures/hero_albedo.ktx2"
+        );
+    });
+    drop(guard);
+    let raw = std::fs::read_to_string(&path).expect("read ship jsonl");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        !raw.contains("assets/"),
+        "Ship telemetry leaked a project-relative asset path: {raw}"
+    );
+    let rows = lines(raw.as_bytes());
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!(rows[0]["fields"]["code"], "slow_asset_load", "{rows:?}");
+    assert!(
+        rows[1]["fields"]["code"].as_str().is_some_and(|c| !c.is_empty()),
+        "Ship error must carry a code: {rows:?}"
+    );
+}
+
+#[test]
+fn lan_addresses_are_scrubbed_from_json_messages_fields_and_nested_data() {
+    let out = Shared::default();
+    let rows = event_lines(&out, || {
+        tracing::warn!(
+            peer = "[fd00::1]:7777",
+            data = r#"{"lan":"192.168.1.4","router":"gateway.local"}"#,
+            "host at 10.2.3.4"
+        );
+    });
+    let line = rows[0].to_string();
+    for private in ["fd00::1", "192.168.1.4", "gateway.local", "10.2.3.4"] {
+        assert!(!line.contains(private), "{line}");
+    }
+    assert_eq!(rows[0]["fields"]["data"]["lan"], "[network]");
+    assert_eq!(rows[0]["msg"], "host at [network]");
+}
+
+#[test]
+fn partial_and_final_summary_json_redacts_network_fields_and_stays_json() {
+    let summary = regia_telemetry::SessionSummary {
+        host: Some(
+            serde_json::json!({"network":{"lan":"192.168.1.8:7777","hostname":"private-workstation","public":"203.0.113.5","host":true,"machine":42}}),
+        ),
+        ..Default::default()
+    };
+    let text = summary.to_json();
+    assert!(!text.contains("192.168.1.8"));
+    assert!(!text.contains("private-workstation"));
+    let parsed: Value = serde_json::from_str(&text).expect("test operation");
+    assert_eq!(parsed["host"]["network"]["lan"], "[network]:7777");
+    assert_eq!(parsed["host"]["network"]["hostname"], "[network]");
+    assert_eq!(parsed["host"]["network"]["public"], "203.0.113.5");
+    assert_eq!(parsed["host"]["network"]["host"], true);
+    assert_eq!(parsed["host"]["network"]["machine"], 42);
+}
+
+#[test]
+fn private_addresses_in_target_and_span_metadata_are_scrubbed() {
+    let out = Shared::default();
+    let rows = event_lines(&out, || {
+        let span = tracing::info_span!("fd00::1");
+        let _entered = span.enter();
+        tracing::warn!(target: "192.168.1.8", "metadata privacy");
+    });
+    let text = rows[0].to_string();
+    assert!(!text.contains("192.168.1.8"));
+    assert!(!text.contains("fd00::1"));
+    assert_eq!(rows[0]["target"], "[network]");
+    assert_eq!(rows[0]["span"][0], "[network]");
+}
+
+#[test]
+fn root_hostname_fields_use_context_even_when_the_name_is_not_this_machine() {
+    let out = Shared::default();
+    let rows = event_lines(&out, || {
+        tracing::warn!(
+            hostname = "remote-private-pc",
+            computer_name = "电脑",
+            suggested_host = "Other PC",
+            machine = 42_u64,
+            "host fields"
+        );
+    });
+    assert_eq!(rows[0]["fields"]["hostname"], "[network]");
+    assert_eq!(rows[0]["fields"]["computer_name"], "[network]");
+    assert_eq!(rows[0]["fields"]["suggested_host"], "[network]");
+    assert_eq!(rows[0]["fields"]["machine"], 42);
+}

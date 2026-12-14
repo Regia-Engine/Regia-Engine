@@ -11,9 +11,9 @@ use regia_test_utils::unique_temp_dir;
 fn policy() -> Policy {
     Policy {
         forbidden_strings: vec!["scale-proof-planted-term".into()],
-        // The default name, secret and e-mail rules include unbounded patterns: a file larger than
-        // max_memory_bytes is refused with unbounded_regex (see the next test). These are the
-        // bounded-width rules that stream.
+        // Only bounded-width rules here: this row measures the plain literal stream. The default
+        // secret signatures stream through bounded forms (KI-TL-031, see the next test); the
+        // e-mail rule and owner patterns without a width are refused over max_memory_bytes.
         scan_names: false,
         scan_secrets: false,
         scan_emails: false,
@@ -74,11 +74,25 @@ fn package_stream_over_a_limit_is_never_complete() {
     let row = run_package_stream(size, &capped, &dir, StreamFill::Pattern);
     assert_eq!(row.status, RowStatus::Failed);
     assert_eq!(row.code.as_deref(), Some("package_hygiene_limit"));
-    // The default rule set cannot stream: a stream over its memory cap is refused, never a
-    // silently partial scan.
+    // KI-TL-031 (ADR-11422): the default rule set streams its secret signatures through bounded
+    // forms, so a stream over its memory cap is a complete scan in bounded memory.
     let defaults = Policy::default();
     let over_cap = defaults.max_memory_bytes + (1 << 20);
-    let refused = run_package_stream(over_cap, &defaults, &dir, StreamFill::Pattern);
+    let streamed = run_package_stream(over_cap, &defaults, &dir, StreamFill::Pattern);
+    assert_eq!(
+        streamed.status,
+        RowStatus::Complete,
+        "{} {:?}",
+        streamed.detail,
+        streamed.code
+    );
+    assert!(streamed.counters.peak_charged_bytes <= defaults.max_memory_bytes);
+    // A rule that cannot stream is still refused over the cap, never a silently partial scan.
+    let unbounded = Policy {
+        forbidden_patterns: vec!["START.*END".into()],
+        ..Policy::default()
+    };
+    let refused = run_package_stream(over_cap, &unbounded, &dir, StreamFill::Pattern);
     assert_eq!(refused.status, RowStatus::Failed);
     assert_eq!(refused.code.as_deref(), Some("package_hygiene_limit"));
     let mut ok = run_package_stream(size, &policy(), &dir, StreamFill::Pattern);

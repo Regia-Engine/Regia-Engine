@@ -291,3 +291,246 @@ impl Pulse {
             .map_or(0.0, |left| *left as f32 / PULSE_FRAMES as f32)
     }
 }
+
+/// Which side of a node a pin is on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PinSide {
+    /// The pin the wire from the previous node of the rule chain enters.
+    In,
+    /// The pin the wire to the next node leaves.
+    Out,
+}
+
+impl PinSide {
+    /// `in` or `out`.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::In => "in",
+            Self::Out => "out",
+        }
+    }
+
+    /// Parses [`PinSide::name`].
+    #[must_use]
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "in" => Some(Self::In),
+            "out" => Some(Self::Out),
+            _ => None,
+        }
+    }
+}
+
+/// What a pin (or the wire leaving an out pin) carries on the watched graph: whether the rule's
+/// flow passed it on the newest traced tick, the rule guard up to it evaluated on the snapshot
+/// now, and for an action's in pin each parameter's value now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PinValue {
+    /// The node.
+    pub node: NodeId,
+    /// The pin's side.
+    pub side: PinSide,
+    /// `event`, `condition` or `action`.
+    pub kind: &'static str,
+    /// The rule the node belongs to (`None`: no event reaches it).
+    pub rule: Option<String>,
+    /// The traced tick `flow` is from.
+    pub tick: Option<u64>,
+    /// Whether the rule's flow passed the pin on `tick` (`None`: unknown, e.g. the rule did not
+    /// run on that tick or no graph is watched).
+    pub flow: Option<bool>,
+    /// What the rule did on `tick` (`fired`, `matched`, `rejected`, `failed`).
+    pub activity: Option<&'static str>,
+    /// The rule's fires since the graph started.
+    pub fires: Option<u64>,
+    /// The rule guard up to this pin (the conditions before it; an out pin of a condition
+    /// includes its own) evaluated on the snapshot now, or why it cannot be.
+    pub guard: Option<Result<bool, String>>,
+    /// An action in pin's parameters and their values now (a key binding reads the snapshot).
+    pub bindings: Vec<(String, Result<String, String>)>,
+    /// The snapshot tick the guard and bindings are from.
+    pub snapshot_tick: Option<u64>,
+    /// Whether the snapshot was taken while the graph was paused.
+    pub paused: bool,
+}
+
+impl PinValue {
+    /// The tooltip lines.
+    #[must_use]
+    pub fn lines(&self) -> Vec<String> {
+        let mut lines = vec![format!("#{} {} {}", self.node, self.kind, self.side.name())];
+        match (&self.rule, self.tick, self.activity) {
+            (None, ..) => lines.push("no event reaches this node".into()),
+            (Some(rule), Some(tick), Some(activity)) => {
+                lines.push(format!("rule {rule}: {activity} on tick {tick}"));
+            }
+            (Some(rule), Some(tick), None) => lines.push(format!("rule {rule}: idle on tick {tick}")),
+            (Some(rule), None, _) => lines.push(format!("rule {rule}")),
+        }
+        match self.flow {
+            Some(true) => lines.push("flow: passed".into()),
+            Some(false) => lines.push("flow: did not pass".into()),
+            None => {}
+        }
+        if let Some(fires) = self.fires {
+            lines.push(format!("fires: {fires}"));
+        }
+        let at = match (self.snapshot_tick, self.paused) {
+            (Some(t), true) => format!(" (paused, tick {t})"),
+            (Some(t), false) => format!(" (tick {t})"),
+            (None, _) => String::new(),
+        };
+        match &self.guard {
+            Some(Ok(b)) => lines.push(format!("guard now: {b}{at}")),
+            Some(Err(e)) => lines.push(format!("guard: cannot evaluate: {e}")),
+            None => {}
+        }
+        for (name, value) in &self.bindings {
+            match value {
+                Ok(v) => lines.push(format!("{name} = {v}")),
+                Err(e) => lines.push(format!("{name}: {e}")),
+            }
+        }
+        if self.tick.is_none() && self.snapshot_tick.is_none() {
+            lines.push("no value yet: play the game, then pause the graph or turn Live on".into());
+        }
+        lines
+    }
+}
+
+/// The rule guard of `conditions` (all must hold) on `snapshot`; true when there are none.
+fn guard_of(snapshot: &ScopeSnapshot, doc: &LogicGraphDoc, conditions: &[NodeId]) -> Result<bool, String> {
+    for id in conditions {
+        if let Some(LogicNodeKind::Condition { condition }) = doc.nodes.get(id).map(|n| &n.kind)
+            && !snapshot.evaluate(condition)?
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// The value of `side` of node `id`: what the hover tooltip shows and `editor.logic_hover` answers.
+/// `None` when the node does not exist or has no such pin (an event has no in pin). Reads only
+/// the live view and the snapshot the pump already copied: no play-world access.
+#[must_use]
+pub fn pin_value(
+    doc: &LogicGraphDoc,
+    live: Option<&super::LiveView>,
+    snapshot: Option<&ScopeSnapshot>,
+    id: NodeId,
+    side: PinSide,
+) -> Option<PinValue> {
+    let kind = &doc.nodes.get(&id)?.kind;
+    if matches!(kind, LogicNodeKind::Event { .. }) && side == PinSide::In {
+        return None;
+    }
+    let chain = doc
+        .chains()
+        .into_iter()
+        .find(|c| c.event == id || c.conditions.contains(&id) || c.actions.contains(&id));
+    let rule = chain
+        .as_ref()
+        .and_then(|c| doc.rule_name(c.event))
+        .map(str::to_string);
+    let mut value = PinValue {
+        node: id,
+        side,
+        kind: kind.name(),
+        rule: rule.clone(),
+        tick: None,
+        flow: None,
+        activity: None,
+        fires: None,
+        guard: None,
+        bindings: Vec::new(),
+        snapshot_tick: snapshot.map(|s| s.ticks),
+        paused: snapshot.is_some_and(|s| s.paused),
+    };
+    let (Some(chain), Some(rule)) = (chain, rule) else {
+        return Some(value);
+    };
+    // The conditions the guard at this pin covers.
+    let upto: &[NodeId] = match kind {
+        LogicNodeKind::Event { .. } => &[],
+        LogicNodeKind::Condition { .. } => {
+            let at = chain.conditions.iter().position(|c| *c == id).unwrap_or(0);
+            let end = if side == PinSide::Out { at + 1 } else { at };
+            &chain.conditions[..end.min(chain.conditions.len())]
+        }
+        LogicNodeKind::Action { .. } => &chain.conditions,
+    };
+    if let Some(live) = live {
+        value.tick = live.activity_tick;
+        value.fires = Some(live.fires.get(&rule).copied().unwrap_or(0));
+        let activity = live.activity.get(&rule).copied();
+        value.activity = activity.map(super::RuleActivity::name);
+        let started = live.actions_started.get(&rule).copied();
+        let held = matches!(
+            activity,
+            Some(super::RuleActivity::Fired | super::RuleActivity::Matched | super::RuleActivity::Failed)
+        );
+        value.flow = match (kind, side, activity) {
+            (_, _, None) if live.activity_tick.is_some() => Some(false),
+            (_, _, None) => None,
+            // The event arrived: the flow reaches the first condition, and every condition's in pin
+            // up to the one that rejected (the trace names no single condition: unknown past it).
+            (LogicNodeKind::Event { .. }, ..) => Some(true),
+            (LogicNodeKind::Condition { .. }, PinSide::In, _) if upto.is_empty() => Some(true),
+            // The whole guard was false: the last condition's out pin passed nothing.
+            (LogicNodeKind::Condition { .. }, PinSide::Out, Some(super::RuleActivity::Rejected))
+                if upto.len() == chain.conditions.len() =>
+            {
+                Some(false)
+            }
+            (LogicNodeKind::Condition { .. }, ..) => held.then_some(true),
+            (LogicNodeKind::Action { .. }, PinSide::In, _) => {
+                let at = chain.actions.iter().position(|a| *a == id).unwrap_or(0);
+                Some(started.is_some_and(|last| at <= last))
+            }
+            // The flow left an action once the next one started; the newest started action may
+            // still run (the trace records starts, not ends), so its out pin is unknown.
+            (LogicNodeKind::Action { .. }, PinSide::Out, _) => {
+                let at = chain.actions.iter().position(|a| *a == id).unwrap_or(0);
+                match started {
+                    Some(last) if at == last => None,
+                    started => Some(started.is_some_and(|last| at < last)),
+                }
+            }
+        };
+    }
+    if let Some(snapshot) = snapshot {
+        value.guard = Some(guard_of(snapshot, doc, upto));
+        if let (LogicNodeKind::Action { set, .. }, PinSide::In) = (kind, side) {
+            value.bindings = set
+                .iter()
+                .map(|(name, binding)| {
+                    let v = match binding {
+                        regia_ai::logic::Binding::Literal(l) => Ok(format!("{l:?}")),
+                        regia_ai::logic::Binding::BbRef(key) => {
+                            snapshot.read(key).map(|v| format!("{v} (from {key})"))
+                        }
+                    };
+                    (name.clone(), v)
+                })
+                .collect();
+        }
+    }
+    Some(value)
+}
+
+/// The value the wire `from → to` carries: its source's out pin.
+#[must_use]
+pub fn wire_value(
+    doc: &LogicGraphDoc,
+    live: Option<&super::LiveView>,
+    snapshot: Option<&ScopeSnapshot>,
+    from: NodeId,
+    to: NodeId,
+) -> Option<PinValue> {
+    if doc.wires.get(&from) != Some(&to) {
+        return None;
+    }
+    pin_value(doc, live, snapshot, from, PinSide::Out)
+}

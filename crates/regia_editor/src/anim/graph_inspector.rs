@@ -12,7 +12,10 @@ use regia_animation::graph::{ChainLimits, IkTarget, JointMaskDef, LayerMode, Nam
 use regia_animation::params::ParamValue;
 use regia_animation::state_machine::{CmpOp, Condition, TransitionBlend, TransitionCurve, TransitionDef};
 
-use super::blendspace_view::{FieldAction, blend_field, points_1d, points_2d};
+use super::blend_tools::{
+    BlendDrop, CLIP_FILTER, axes_ui, check_samples, ease_preview_ui, place_error_ui, sample_aids_ui,
+};
+use super::blendspace_view::{FieldAction, FieldView, blend_field_with, points_1d, points_2d};
 use super::model::{
     BodyAimModel, ChainIkModel, LayerMeta, NodeId, NodeKind, OrientationWarpModel, StrideWarpModel,
 };
@@ -136,7 +139,13 @@ pub fn inspector_ui(
                 b.space.param = v;
                 pending.push(set_kind(id, "param", NodeKind::BlendSpace1D(b.clone())));
             }
-            let input = preview.params.float(&b.space.param);
+            let picked = [preview.params.float(&b.space.param), 0.0];
+            let eased = ease_preview_ui(ui, id, picked, &mut ui_state.blend_preview);
+            if eased != picked {
+                preview.params.set_float(&b.space.param, eased[0]);
+            }
+            let input = eased[0];
+            let target = ui_state.blend_preview.target;
             let weights = match debug.get(&id).map(|d| &d.state) {
                 Some(NodeDebugState::BlendSpace { weights, .. }) => weights
                     .iter()
@@ -151,16 +160,23 @@ pub fn inspector_ui(
                 _ => b.space.weights(input),
             };
             let labels: Vec<String> = b.space.samples.iter().map(|s| s.clip.clone()).collect();
-            let action = blend_field(
+            let points = points_1d(&b.space);
+            let problems = check_samples(&points, &labels, &clips, None);
+            let action = blend_field_with(
                 ui,
                 egui::Id::new(("bs1", id)),
-                true,
-                &points_1d(&b.space),
-                &labels,
-                &[],
-                &weights,
-                [input, 0.0],
-                0.1,
+                &FieldView {
+                    one_d: true,
+                    points: &points,
+                    labels: &labels,
+                    triangles: &[],
+                    weights: &weights,
+                    input: [target[0], 0.0],
+                    snap_step: 0.1,
+                    preview: Some([input, 0.0]),
+                    problems: &problems,
+                    drop_filter: Some(CLIP_FILTER),
+                },
             );
             match action {
                 Some(FieldAction::Move(i, p)) => {
@@ -184,7 +200,18 @@ pub fn inspector_ui(
                     b.space.samples.remove(i);
                     pending.push(set_kind(id, "remove-sample", NodeKind::BlendSpace1D(b.clone())));
                 }
-                Some(FieldAction::SetInput(p)) => preview.params.set_float(&b.space.param, p[0]),
+                Some(FieldAction::SetInput(p)) => {
+                    ui_state.blend_preview.set_target([p[0], 0.0]);
+                    ui.ctx().request_repaint();
+                }
+                Some(FieldAction::DropClip { path, kind, point }) => {
+                    ui_state.blend_drop = Some(BlendDrop {
+                        node: id,
+                        path,
+                        kind,
+                        point,
+                    });
+                }
                 None => {}
             }
             ui.weak(tr!(
@@ -192,6 +219,8 @@ pub fn inspector_ui(
                 "Drag points · double-click adds · right-click removes · click sets the preview value"
             ));
             let mut changed = None;
+            let mut placed = None;
+            let current = NodeKind::BlendSpace1D(b.clone());
             for (i, sample) in b.space.samples.iter().enumerate() {
                 ui.horizontal(|ui| {
                     let mut v = sample.value;
@@ -207,7 +236,15 @@ pub fn inspector_ui(
                                 }
                             }
                         });
+                    let problem = problems.get(i).copied().flatten();
+                    if let Some(k) = sample_aids_ui(ui, id, i, &current, problem, (rig, docs), None) {
+                        placed = Some(k);
+                    }
                 });
+            }
+            place_error_ui(ui, id);
+            if let Some(k) = placed {
+                pending.push(set_kind(id, "auto-place", k));
             }
             if let Some((i, v, c)) = changed {
                 if let Some(v) = v {
@@ -238,22 +275,35 @@ pub fn inspector_ui(
             }
             let mut tri = b.space.clone();
             tri.triangulate();
-            let input = [
+            let picked = [
                 preview.params.float(&b.space.param_x),
                 preview.params.float(&b.space.param_y),
             ];
+            let input = ease_preview_ui(ui, id, picked, &mut ui_state.blend_preview);
+            if input != picked {
+                preview.params.set_float(&b.space.param_x, input[0]);
+                preview.params.set_float(&b.space.param_y, input[1]);
+            }
+            let target = ui_state.blend_preview.target;
             let weights = tri.weights(input);
             let labels: Vec<String> = b.space.samples.iter().map(|s| s.clip.clone()).collect();
-            let action = blend_field(
+            let points = points_2d(&b.space);
+            let problems = check_samples(&points, &labels, &clips, Some(&tri.triangles));
+            let action = blend_field_with(
                 ui,
                 egui::Id::new(("bs2", id)),
-                false,
-                &points_2d(&b.space),
-                &labels,
-                &tri.triangles,
-                &weights,
-                input,
-                0.1,
+                &FieldView {
+                    one_d: false,
+                    points: &points,
+                    labels: &labels,
+                    triangles: &tri.triangles,
+                    weights: &weights,
+                    input: target,
+                    snap_step: 0.1,
+                    preview: Some(input),
+                    problems: &problems,
+                    drop_filter: Some(CLIP_FILTER),
+                },
             );
             match action {
                 Some(FieldAction::Move(i, p)) => {
@@ -278,12 +328,24 @@ pub fn inspector_ui(
                     pending.push(set_kind(id, "remove-sample", NodeKind::BlendSpace2D(b.clone())));
                 }
                 Some(FieldAction::SetInput(p)) => {
-                    preview.params.set_float(&b.space.param_x, p[0]);
-                    preview.params.set_float(&b.space.param_y, p[1]);
+                    ui_state.blend_preview.set_target(p);
+                    ui.ctx().request_repaint();
+                }
+                Some(FieldAction::DropClip { path, kind, point }) => {
+                    ui_state.blend_drop = Some(BlendDrop {
+                        node: id,
+                        path,
+                        kind,
+                        point,
+                    });
                 }
                 None => {}
             }
+            axes_ui(ui, id, &mut ui_state.blend_axes);
+            let axes = ui_state.blend_axes;
             let mut changed = None;
+            let mut placed = None;
+            let current = NodeKind::BlendSpace2D(b.clone());
             for (i, sample) in b.space.samples.iter().enumerate() {
                 ui.horizontal(|ui| {
                     ui.monospace(format!("({:.2}, {:.2})", sample.point[0], sample.point[1]));
@@ -296,7 +358,15 @@ pub fn inspector_ui(
                                 }
                             }
                         });
+                    let problem = problems.get(i).copied().flatten();
+                    if let Some(k) = sample_aids_ui(ui, id, i, &current, problem, (rig, docs), axes) {
+                        placed = Some(k);
+                    }
                 });
+            }
+            place_error_ui(ui, id);
+            if let Some(k) = placed {
+                pending.push(set_kind(id, "auto-place", k));
             }
             if let Some((i, c)) = changed {
                 b.space.samples[i].clip = c;

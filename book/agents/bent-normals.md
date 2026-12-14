@@ -111,3 +111,12 @@ for computing it in screen space; Jimenez, Wu, Pesce, Jarabek, "Practical Realti
 Accurate Indirect Occlusion" (SIGGRAPH 2016) § 5 for the visibility cone and the cone specular
 occlusion; Oat and Sander, "Ambient Aperture Lighting" (I3D 2007) for the cap intersection. The CPU
 mirror and its tests are in `crates/regia_render/src/ssao/bent_normal.rs`.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+render.set_bent_normals {"enabled": false}
+```

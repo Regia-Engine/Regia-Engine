@@ -94,7 +94,7 @@ pub struct RunResult {
     pub editor: String,
     /// The sample project that was copied and driven.
     pub sample: String,
-    /// `lavapipe`, `card <n>` or `windowed`.
+    /// `lavapipe`, `metal`, `card <n>` or `windowed`.
     pub mode: String,
     /// The adapter the editor reported, when known.
     pub adapter: String,

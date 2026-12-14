@@ -415,17 +415,32 @@ fn sign_extend(raw: u32, bits: u32) -> i32 {
     ((raw << shift) as i32) >> shift
 }
 
+/// Maps each spec-frame axis `[x, y, z, rx, ry, rz]` from `(device_axis_index, sign)` where
+/// device axes are `[x, y, z, rx, ry, rz]` (+X right, +Y toward the user, +Z down) and spec axes
+/// are (§ 2.1) +X right, +Y up, +Z toward the viewer (`rx` tilt away, `ry` twist CCW from above,
+/// `rz` tilt left).
+pub const DEVICE_AXIS_MAP: [(usize, i32); 6] = [(0, 1), (2, -1), (1, 1), (3, -1), (5, -1), (4, 1)];
+
 /// Maps device-frame raw values (+X right, +Y toward the user, +Z down) to the spec frame
 /// (§ 2.1: +X right, +Y up, +Z toward the viewer; `rx` tilt away, `ry` twist counter-clockwise
-/// from above, `rz` tilt left all positive).
+/// from above, `rz` tilt left all positive) using [`DEVICE_AXIS_MAP`].
 pub fn device_to_spec(translation: [i32; 3], rotation: [i32; 3]) -> ([i32; 3], [i32; 3]) {
-    let [x, y, z] = translation;
-    let [rx, ry, rz] = rotation;
-    // A right-handed rotation about the device's +X tips the cap top toward the user, about
-    // +Z (down) turns it clockwise seen from above, about +Y (toward the user) tilts it left.
+    let input = [
+        translation[0],
+        translation[1],
+        translation[2],
+        rotation[0],
+        rotation[1],
+        rotation[2],
+    ];
+    let mut output = [0i32; 6];
+    for (out, &(src, sign)) in output.iter_mut().zip(&DEVICE_AXIS_MAP) {
+        let raw = input[src];
+        *out = if sign < 0 { raw.saturating_neg() } else { raw };
+    }
     (
-        [x, z.saturating_neg(), y],
-        [rx.saturating_neg(), rz.saturating_neg(), ry],
+        [output[0], output[1], output[2]],
+        [output[3], output[4], output[5]],
     )
 }
 
@@ -603,6 +618,24 @@ pub(crate) mod tests {
         let (t, r) = device_to_spec([100, -200, -300], [10, 20, 30]);
         assert_eq!(t, [100, 300, -200], "x right, lift = +y, push away = −z");
         assert_eq!(r, [-10, -30, 20]);
+    }
+
+    #[test]
+    fn spacemouse_sign_table_pins_each_axis_and_saturates() {
+        assert_eq!(
+            DEVICE_AXIS_MAP,
+            [(0, 1), (2, -1), (1, 1), (3, -1), (5, -1), (4, 1)]
+        );
+        for (output, &(input, sign)) in DEVICE_AXIS_MAP.iter().enumerate() {
+            for raw in [350, -350, i32::MIN, i32::MAX] {
+                let mut axes = [0; 6];
+                axes[input] = raw;
+                let (t, r) = device_to_spec([axes[0], axes[1], axes[2]], [axes[3], axes[4], axes[5]]);
+                let mut expected = [0; 6];
+                expected[output] = if sign < 0 { raw.saturating_neg() } else { raw };
+                assert_eq!([t[0], t[1], t[2], r[0], r[1], r[2]], expected);
+            }
+        }
     }
 
     #[test]

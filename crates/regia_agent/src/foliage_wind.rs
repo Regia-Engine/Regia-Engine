@@ -43,8 +43,9 @@ fn wind_json(renderer: &FrameRenderer) -> Value {
 /// `render.foliage_wind`: `{ wind_m_per_s, speed_m_per_s, max_m_per_s, dynamic_casters: { mode,
 /// cascades, local_lights }, last_frame: { paged, cascade_mask, refreshed_cascades,
 /// local_lights, animated_casters, skinned_casters, shared_boxes, dynamic_pages,
-/// dynamic_atlas_tiles } }`. `skinned_casters` counts the bounded skinned casters among
-/// `animated_casters` (ADR-5418).
+/// dynamic_atlas_tiles, foliage_moving, foliage_still, foliage_pages } }`. `skinned_casters` counts
+/// the bounded skinned casters among `animated_casters` (ADR-5418); the `foliage_*` fields are the
+/// foliage dynamics shadow drift gate's counts (spec 141 § 8.2, ADR-10997).
 pub(crate) fn get(world: &mut World) -> Result<Value, RpcError> {
     let renderer = &world.get_resource::<RuntimeRenderer>().ok_or_else(missing)?.0;
     let report = renderer.dynamic_caster_report();
@@ -60,6 +61,9 @@ pub(crate) fn get(world: &mut World) -> Result<Value, RpcError> {
         "shared_boxes": report.shared_boxes,
         "dynamic_pages": report.dynamic_pages,
         "dynamic_atlas_tiles": report.dynamic_atlas_tiles,
+        "foliage_moving": report.foliage_moving,
+        "foliage_still": report.foliage_still,
+        "foliage_pages": report.foliage_pages,
     });
     Ok(out)
 }
@@ -161,6 +165,9 @@ mod tests {
         assert_eq!(got["last_frame"]["skinned_casters"], 0);
         assert_eq!(got["last_frame"]["dynamic_pages"], 0);
         assert_eq!(got["last_frame"]["shared_boxes"], 0);
+        assert_eq!(got["last_frame"]["foliage_moving"], 0);
+        assert_eq!(got["last_frame"]["foliage_still"], 0);
+        assert_eq!(got["last_frame"]["foliage_pages"], 0);
     }
 
     #[test]

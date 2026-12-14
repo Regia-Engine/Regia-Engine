@@ -516,15 +516,24 @@ fn pump_world(panel: &mut AudioMixerPanel, world: &mut World, source: Source) {
 
 /// Each editor frame: drives the play world's `Audio` while a session runs (else the edit world's)
 /// from the model and refreshes the meters.
-pub fn pump(world: &mut World, session: Option<&mut crate::pie::PieSession>) {
-    let Some(mut panel) = world.remove_resource::<AudioMixerPanel>() else {
-        return;
-    };
-    match session {
-        Some(session) => pump_world(&mut panel, session.app.world_mut(), Source::Play),
-        None => pump_world(&mut panel, world, Source::Edit),
+pub fn pump(world: &mut World, mut session: Option<&mut crate::pie::PieSession>) {
+    if let Some(mut panel) = world.remove_resource::<AudioMixerPanel>() {
+        match session.as_deref_mut() {
+            Some(session) => {
+                pump_world(&mut panel, session.app.world_mut(), Source::Play);
+                // The acoustics section drives the play world too (ADR-11235).
+                crate::audio_acoustics_panel::pump(world, Some(session.app.world_mut()));
+            }
+            None => {
+                pump_world(&mut panel, world, Source::Edit);
+                crate::audio_acoustics_panel::pump(world, None);
+            }
+        }
+        world.insert_resource(panel);
     }
-    world.insert_resource(panel);
+    // Session analysis runs whether or not the dock is open, so a capture an agent started keeps
+    // recording (ADR-13425); it returns at once while capture is off.
+    crate::audio_debug_panel::pump(world, session.map(|s| s.app.world_mut()));
 }
 
 /// Names a slider for screen readers (the a11y audit's named-widget rule) and keeps its value.
@@ -727,6 +736,8 @@ pub fn audio_mixer_panel(ui: &mut egui::Ui, world: &mut World) {
         panel.request_program_reset();
         world.insert_resource(panel);
     }
+    crate::audio_acoustics_panel::acoustics_section(ui, world);
+    crate::audio_debug_panel::debug_section(ui, world);
     let mut requests: Vec<(String, EditRequest)> = Vec::new();
     egui::ScrollArea::vertical()
         .id_salt("audio-mixer-scroll")

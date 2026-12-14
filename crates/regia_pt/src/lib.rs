@@ -140,7 +140,11 @@ pub const LIGHTMAP_GPU_CONTRACT_ROWS: bool = cfg!(feature = "lightmap-gpu");
 pub fn shader_contract_rows() -> Vec<regia_render::ContractRow> {
     let mut rows = pack::contract_rows();
     rows.extend(tracer::contract_rows());
+    rows.extend(sparse_volumes::contract_rows());
     #[cfg(feature = "lightmap-gpu")]
     rows.extend(lightmap::gpu_contract_rows());
     rows
 }
+
+/// GPU ratio-tracking reference for sparse density fields (ADR-11222).
+pub mod sparse_volumes;

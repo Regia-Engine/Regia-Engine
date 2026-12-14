@@ -632,6 +632,7 @@ fn processing_json(s: &VoiceChatSession, reset: bool) -> Value {
         "strong_available": false,
         "echo_reference": match chain.reference_source() {
             EchoReference::Playout => "playout",
+            EchoReference::BusTap => "bus_tap",
             EchoReference::External => "external",
         },
         "reference_attached": chain.reference_attached(),
@@ -648,9 +649,13 @@ fn processing_json(s: &VoiceChatSession, reset: bool) -> Value {
             "erle_db": st.aec.erle_db,
             "ffts": st.aec.ffts,
             "complex_macs": st.aec.complex_macs,
+            "estimated_delay_ms": st.aec.estimated_delay_ms,
+            "delay_changes": st.aec.delay_changes,
+            "residual_suppressed_blocks": st.aec.residual_suppressed_blocks,
             "reference_frames": st.reference_frames,
             "reference_underruns": st.reference_underruns,
             "reference_dropped": st.reference_dropped,
+            "reference_latency_ms": st.reference_latency_ms,
         },
         "noise_suppression": {
             "hops": st.noise.hops,
@@ -694,10 +699,11 @@ pub fn processing(world: &mut World, params: &Value) -> Result<Value, RpcError> 
         let reference = match opt_str(&f, "echo_reference")? {
             None => None,
             Some("playout") => Some(EchoReference::Playout),
+            Some("bus_tap") => Some(EchoReference::BusTap),
             Some("external") => Some(EchoReference::External),
             Some(other) => {
                 return Err(VoiceChatError::InvalidParams(format!(
-                    "`echo_reference` must be playout or external, not \"{other}\""
+                    "`echo_reference` must be playout, bus_tap or external, not \"{other}\""
                 )));
             }
         };
@@ -1293,5 +1299,23 @@ mod tests {
         stats(&mut world, &json!({ "reset": true })).expect("reset");
         let out = stats(&mut world, &json!({})).expect("stats");
         assert_eq!(out["totals"]["events_dropped"], 0);
+    }
+
+    /// Spec 59 § 2.7 / ADR-11571: `voice_chat.processing` accepts `echo_reference: "bus_tap"` and
+    /// reports bulk delay estimation and tap latency counters under `aec`.
+    #[test]
+    fn processing_accepts_bus_tap_and_reports_delay_and_latency() {
+        let mut world = world();
+        let out = processing(
+            &mut world,
+            &json!({ "echo_cancel": true, "echo_reference": "bus_tap" }),
+        )
+        .expect("bus_tap is an accepted echo_reference");
+        assert_eq!(out["echo_reference"], "bus_tap");
+        assert!(out["aec"]["estimated_delay_ms"].is_u64(), "{out}");
+        assert!(out["aec"]["delay_changes"].is_u64(), "{out}");
+        assert!(out["aec"]["residual_suppressed_blocks"].is_u64(), "{out}");
+        assert!(out["aec"]["reference_latency_ms"].is_f64(), "{out}");
+        crate::contract::assert_result_named("voice_chat.processing", &out);
     }
 }

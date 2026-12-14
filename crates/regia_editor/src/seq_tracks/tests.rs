@@ -7,6 +7,7 @@ use regia_app::prelude::{App, MinimalPlugins};
 use regia_framework::sequencer::{SequenceLibrary, SequencerPlugin};
 use regia_scene::prelude::Transform;
 
+use super::drop::seq_drop;
 use super::*;
 use crate::agent_ext::EditorProject;
 use crate::command::{SpawnEntities, redo_world, undo_world};
@@ -515,7 +516,8 @@ fn every_new_wire_name_reaches_its_handler() {
             "editor.seq_binding_edit",
             "editor.seq_new",
             "editor.seq_key",
-            "editor.seq_preview"
+            "editor.seq_preview",
+            "editor.seq_drop"
         ]
     );
 }
@@ -2899,4 +2901,321 @@ fn rewrite_guid_op_needs_a_project_when_files_are_on_and_rejects_a_bad_guid() {
     );
     let err = seq_binding_edit(&mut world, &json!({ "op": "add" })).expect_err("binding still required");
     assert_eq!(code(err), "F0002");
+}
+
+#[test]
+fn track_menu_key_and_rebind_are_targeted_undoable_and_respect_locks() {
+    let (mut world, player, cube) = world_with_cube();
+    seq_track_edit(
+        &mut world,
+        &json!({"op":"add", "kind":"transform", "name":"move", "binding":"cube"}),
+    )
+    .expect("track");
+    seq_track_edit(&mut world, &json!({"op":"duplicate", "track":"move"})).expect("duplicate");
+    world.resource_mut::<SeqCurvePanel>().track = 0;
+    world.get_mut::<Transform>(cube).expect("transform").translation.x = 7.0;
+    world.get_mut::<SequencePlayer>(player).expect("player").seek(1.0);
+    let before = bytes(&mut world);
+    let depth = world.resource::<UndoStack>().undo_depth();
+    seq_track_edit(&mut world, &json!({"op":"key", "track":1})).expect("key second identical property track");
+    let seq = world.get::<SequencePlayer>(player).expect("player").sequence();
+    assert_eq!(seq.tracks[0].keys.len(), 1, "other track is untouched");
+    assert_eq!(seq.tracks[1].keys.sample_component(1.0, 0), Some(7.0));
+    assert_eq!(world.resource::<UndoStack>().undo_depth(), depth + 1);
+    seq_track_edit(&mut world, &json!({"op":"key", "track":1})).expect("unchanged key");
+    assert_eq!(
+        world.resource::<UndoStack>().undo_depth(),
+        depth + 1,
+        "unchanged key is no undo entry"
+    );
+    assert!(undo_world(&mut world));
+    assert_eq!(bytes(&mut world), before);
+    seq_track_edit(&mut world, &json!({"op":"rebind", "track":1, "binding":"other"})).expect("rebind");
+    let seq = world.get::<SequencePlayer>(player).expect("player").sequence();
+    assert_eq!(seq.tracks[0].target, "cube");
+    assert_eq!(seq.tracks[1].target, "other");
+    seq_track_edit(&mut world, &json!({"op":"rebind", "track":1, "binding":"other"}))
+        .expect("unchanged binding");
+    assert_eq!(
+        world.resource::<UndoStack>().undo_depth(),
+        depth + 1,
+        "unchanged binding is no undo entry"
+    );
+    assert!(undo_world(&mut world));
+    assert_eq!(bytes(&mut world), before);
+    seq_track_edit(&mut world, &json!({"op":"lock", "track":1})).expect("lock");
+    let locked = bytes(&mut world);
+    let depth = world.resource::<UndoStack>().undo_depth();
+    for params in [
+        json!({"op":"key", "track":1}),
+        json!({"op":"rebind", "track":1, "binding":"other"}),
+    ] {
+        assert_eq!(
+            code(seq_track_edit(&mut world, &params).expect_err("locked")),
+            "seq_track_locked"
+        );
+        assert_eq!(bytes(&mut world), locked);
+        assert_eq!(world.resource::<UndoStack>().undo_depth(), depth);
+    }
+}
+
+#[test]
+fn track_rebind_preserves_video_target_kinds_and_unbound_sections() {
+    use regia_framework::sequencer::{VideoScreenSlot, VideoSection, VideoTarget};
+    let (mut world, player, _) = world_with_cube();
+    let mut sections = Vec::new();
+    for target in [
+        VideoTarget::Player("cube".into()),
+        VideoTarget::Screen {
+            binding: "cube".into(),
+            slot: VideoScreenSlot::Albedo,
+        },
+        VideoTarget::UiImage("cube".into()),
+        VideoTarget::default(),
+    ] {
+        let mut section = VideoSection::new("movie.webm", 0.0, 2.0);
+        section.target = target;
+        sections.push(section);
+    }
+    add_built_track(
+        &mut world,
+        &mut SeqCurvePanel {
+            player: Some(player),
+            ..Default::default()
+        },
+        regia_framework::sequencer::Track {
+            name: "pictures".into(),
+            target: String::new(),
+            property: String::new(),
+            keys: Channel::Video(sections),
+            enabled: true,
+            locked: false,
+        },
+        None,
+    )
+    .expect("video track");
+    let before = bytes(&mut world);
+    seq_track_edit(
+        &mut world,
+        &json!({"op":"rebind","track":"pictures","binding":"other"}),
+    )
+    .expect("rebind");
+    let Channel::Video(sections) = &world
+        .get::<SequencePlayer>(player)
+        .expect("player")
+        .sequence()
+        .tracks[0]
+        .keys
+    else {
+        panic!("video")
+    };
+    assert_eq!(sections[0].target, VideoTarget::Player("other".into()));
+    assert_eq!(
+        sections[1].target,
+        VideoTarget::Screen {
+            binding: "other".into(),
+            slot: VideoScreenSlot::Albedo
+        }
+    );
+    assert_eq!(sections[2].target, VideoTarget::UiImage("other".into()));
+    assert_eq!(sections[3].target, VideoTarget::default());
+    assert!(undo_world(&mut world));
+    assert_eq!(bytes(&mut world), before);
+}
+
+#[test]
+fn invalid_track_menu_selectors_preserve_content_and_history() {
+    let (mut world, _, _) = world_with_cube();
+    seq_track_edit(
+        &mut world,
+        &json!({"op":"add", "kind":"transform", "name":"move", "binding":"cube"}),
+    )
+    .expect("track");
+    let before = bytes(&mut world);
+    let depth = world.resource::<UndoStack>().undo_depth();
+    for track in [
+        json!(-1),
+        json!(0.5),
+        json!(true),
+        json!([]),
+        json!({}),
+        json!("missing"),
+        json!(1),
+        json!(u64::MAX),
+    ] {
+        for op in ["key", "rebind"] {
+            let error = seq_track_edit(&mut world, &json!({"op":op, "track":track, "binding":"other"}))
+                .expect_err("invalid track selector");
+            let expected = if track.is_string() {
+                "seq_curve_bad_track"
+            } else {
+                "seq_track_bad_index"
+            };
+            assert_eq!(code(error), expected, "{op}: {track}");
+            assert_eq!(bytes(&mut world), before, "{op}: {track}");
+            assert_eq!(world.resource::<UndoStack>().undo_depth(), depth, "{op}: {track}");
+        }
+    }
+}
+
+/// SEQ-01: an Outliner entity dropped on the timeline becomes a binding with position, rotation
+/// and scale tracks keyed at the drop time, and one undo restores the sequence and the table.
+#[test]
+fn seq_drop_entity_binds_a_transform_track_at_the_drop_time_as_one_undo() {
+    let (mut world, player, cube) = world_with_cube();
+    world.insert_resource(UndoStack::new());
+    let lamp = world
+        .spawn((
+            Transform::from_translation(regia_core::math::Vec3::new(1.0, 2.0, 3.0)),
+            EntityGuid(Guid::new_random()),
+            regia_scene::components::Name::new("Lamp"),
+        ))
+        .id();
+    let before = bytes(&mut world);
+    let table = world.get::<SequenceBindings>(player).cloned();
+    let depth = undo_depth(&world);
+    let out = seq_drop(&mut world, &json!({ "entity": lamp.to_bits(), "time": 1.5 })).expect("drop");
+    assert_eq!(out["binding"], json!("Lamp"));
+    assert_eq!(out["created"], json!(true));
+    assert_eq!(out["spawnable"], json!(false));
+    assert_eq!(out["time"], json!(1.5));
+    let keys = out["keys"].as_array().expect("keys");
+    assert_eq!(keys.len(), 3, "position, rotation and scale");
+    for (key, property) in keys.iter().zip(KeyChannel::Transform.properties()) {
+        assert_eq!(key["property"], json!(property));
+        assert_eq!(key["time"], json!(1.5));
+    }
+    assert_eq!(undo_depth(&world), depth + 1, "one undo entry");
+    let guid = world.get::<EntityGuid>(lamp).expect("guid").0;
+    assert_eq!(
+        world.get::<SequenceBindings>(player).and_then(|t| t.get("Lamp")),
+        Some(Binding::Guid(guid))
+    );
+    let sequence = world
+        .get::<SequencePlayer>(player)
+        .expect("player")
+        .sequence()
+        .clone();
+    let lamp_tracks: Vec<_> = sequence.tracks.iter().filter(|t| t.target == "Lamp").collect();
+    assert_eq!(lamp_tracks.len(), 3);
+    assert!(lamp_tracks.iter().all(|t| t.keys.len() == 1));
+    let position = lamp_tracks
+        .iter()
+        .find(|t| t.property == "transform.position")
+        .expect("a position track");
+    match &position.keys {
+        Channel::Vec3(keys) => {
+            assert!((keys[0].time - 1.5).abs() < 1e-6);
+            assert_eq!(
+                keys[0].value,
+                [1.0, 2.0, 3.0],
+                "the key holds the entity's position"
+            );
+        }
+        other => panic!("a vec3 position track, got {other:?}"),
+    }
+
+    // Dropping an entity the player already binds keys its binding instead of binding it twice.
+    let again = seq_drop(&mut world, &json!({ "entity": cube.to_bits(), "time": 2.0 })).expect("bound");
+    assert_eq!(again["binding"], json!("cube"));
+    assert_eq!(again["created"], json!(false));
+    assert_eq!(undo_depth(&world), depth + 2);
+    assert!(undo_world(&mut world));
+
+    assert!(
+        undo_world(&mut world),
+        "one undo removes the dropped binding and its keys"
+    );
+    assert_eq!(bytes(&mut world), before);
+    assert_eq!(world.get::<SequenceBindings>(player).cloned(), table);
+}
+
+/// SEQ-01: a Content Browser prefab dropped on the timeline becomes a spawnable appearing at the
+/// drop time with identity transform keys there; a second drop of the same prefab gets a fresh name.
+#[test]
+fn seq_drop_prefab_spawns_at_the_drop_time_as_one_undo() {
+    let (mut world, player, _) = world_with_cube();
+    world.insert_resource(UndoStack::new());
+    let before = bytes(&mut world);
+    let depth = undo_depth(&world);
+    let out = seq_drop(
+        &mut world,
+        &json!({ "prefab": "props/crate.prefab.ron", "time": 0.75 }),
+    )
+    .expect("drop");
+    assert_eq!(out["binding"], json!("crate"));
+    assert_eq!(out["spawnable"], json!(true));
+    assert_eq!(out["created"], json!(true));
+    assert_eq!(out["keys"].as_array().map(Vec::len), Some(3));
+    assert_eq!(undo_depth(&world), depth + 1);
+    let sequence = world
+        .get::<SequencePlayer>(player)
+        .expect("player")
+        .sequence()
+        .clone();
+    let spawn = sequence
+        .spawnables
+        .iter()
+        .find(|s| s.binding == "crate")
+        .expect("a spawnable");
+    assert_eq!(spawn.prefab, "props/crate.prefab.ron");
+    assert!((spawn.start - 0.75).abs() < 1e-6);
+    assert_eq!(sequence.tracks.iter().filter(|t| t.target == "crate").count(), 3);
+
+    let second = seq_drop(
+        &mut world,
+        &json!({ "prefab": "props/crate.prefab.ron", "time": 1.0 }),
+    )
+    .expect("again");
+    assert_eq!(second["binding"], json!("crate2"));
+    assert!(undo_world(&mut world));
+    assert!(undo_world(&mut world));
+    assert_eq!(bytes(&mut world), before);
+}
+
+/// SEQ-01: refused drops name their code and leave the sequence and the undo stack alone.
+#[test]
+fn seq_drop_refusals_leave_the_sequence_alone() {
+    let (mut world, _, _) = world_with_cube();
+    world.insert_resource(UndoStack::new());
+    let gone = world.spawn(Transform::default()).id();
+    world.despawn(gone);
+    let before = bytes(&mut world);
+    let depth = undo_depth(&world);
+    let refuse = |world: &mut World, params: Value| code(seq_drop(world, &params).expect_err("refused"));
+    assert_eq!(
+        refuse(&mut world, json!({ "entity": gone.to_bits(), "time": 1.0 })),
+        "drop_entity_not_found"
+    );
+    assert_eq!(
+        refuse(&mut world, json!({ "prefab": "textures/a.png", "time": 1.0 })),
+        "drop_asset_filter"
+    );
+    assert_eq!(
+        refuse(
+            &mut world,
+            json!({ "prefab": "props/crate.prefab.ron", "time": -1.0 })
+        ),
+        "seq_drop_bad_time"
+    );
+    let both = seq_drop(
+        &mut world,
+        &json!({ "entity": gone.to_bits(), "prefab": "props/crate.prefab.ron" }),
+    )
+    .expect_err("one item only");
+    assert_eq!(both.code, regia_agent::protocol::INVALID_PARAMS);
+    assert_eq!(bytes(&mut world), before);
+    assert_eq!(undo_depth(&world), depth);
+}
+
+#[test]
+fn unique_binding_names_and_prefab_bases() {
+    assert_eq!(unique_binding_name("crate", |_| false), "crate");
+    assert_eq!(
+        unique_binding_name("crate", |n| n == "crate" || n == "crate2"),
+        "crate3"
+    );
+    assert_eq!(unique_binding_name("", |_| false), "item");
+    assert_eq!(prefab_binding_base("props/crate.prefab.ron"), "crate");
+    assert_eq!(prefab_binding_base("Building.variant.ron"), "Building");
 }

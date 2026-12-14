@@ -7,14 +7,20 @@
 //! thread's [`super::MemoryOwner`] row (0: none); a free reads them back, so the bytes leave the
 //! ledger of the subsystem and owner that took them, whichever thread frees them. A reallocation
 //! keeps the header (the block's contents move with it) and so stays with its owner.
+//!
+//! The 8 header bytes before the owner byte hold the block's allocation-trace key (0: not traced;
+//! see `trace.rs`), written on every allocation so a free never reads uninitialized bytes.
 
 #![allow(unsafe_code)] // a GlobalAlloc impl is unsafe by definition; see each SAFETY note
 
 use std::alloc::{GlobalAlloc, Layout, System};
 
-/// Smallest header: enough for the tag and owner bytes and keeps 16-byte alignment of the
-/// caller's bytes.
+/// Smallest header: enough for the tag and owner bytes and the trace key, and keeps 16-byte
+/// alignment of the caller's bytes.
 const MIN_PREFIX: usize = 16;
+
+/// Offset of the 8-byte trace key from the caller's bytes (it ends at the owner byte).
+const KEY_BACK: usize = 10;
 
 /// A global allocator that forwards to `A` and counts each allocation against the allocating
 /// thread's [`super::Subsystem`] ([`super::enter`]).
@@ -89,13 +95,15 @@ unsafe impl<A: GlobalAlloc> GlobalAlloc for TaggingAllocator<A> {
         let tag = super::current_tag();
         let owner = super::current_owner_tag();
         let pre = prefix(layout.align());
-        // SAFETY: `raw` points to `outer.size() >= pre >= 16` writable bytes; `pre - 1` and
-        // `pre - 2` are in the header.
+        super::record_alloc(tag, owner, layout.size());
+        let key = super::trace::on_alloc(tag, owner, layout.size());
+        // SAFETY: `raw` points to `outer.size() >= pre >= 16` writable bytes; `pre - 1`,
+        // `pre - 2` and the 8 bytes at `pre - KEY_BACK` are in the header.
         unsafe {
             raw.add(pre - 1).write(tag);
             raw.add(pre - 2).write(owner);
+            raw.add(pre - KEY_BACK).cast::<u64>().write_unaligned(key);
         }
-        super::record_alloc(tag, owner, layout.size());
         // SAFETY: `pre <= outer.size()`, so the result stays inside the block.
         unsafe { raw.add(pre) }
     }
@@ -114,12 +122,14 @@ unsafe impl<A: GlobalAlloc> GlobalAlloc for TaggingAllocator<A> {
         let tag = super::current_tag();
         let owner = super::current_owner_tag();
         let pre = prefix(layout.align());
+        super::record_alloc(tag, owner, layout.size());
+        let key = super::trace::on_alloc(tag, owner, layout.size());
         // SAFETY: as in `alloc`.
         unsafe {
             raw.add(pre - 1).write(tag);
             raw.add(pre - 2).write(owner);
+            raw.add(pre - KEY_BACK).cast::<u64>().write_unaligned(key);
         }
-        super::record_alloc(tag, owner, layout.size());
         // SAFETY: as in `alloc`.
         unsafe { raw.add(pre) }
     }
@@ -129,9 +139,16 @@ unsafe impl<A: GlobalAlloc> GlobalAlloc for TaggingAllocator<A> {
         // SAFETY: `ptr` came from `alloc`/`realloc` with this layout, so it is `pre` bytes into a
         // block of `inner`, and the tag byte sits just before it.
         let raw = unsafe { ptr.sub(pre) };
-        // SAFETY: the tag and owner bytes were written when the block was allocated.
-        let (tag, owner) = unsafe { (raw.add(pre - 1).read(), raw.add(pre - 2).read()) };
+        // SAFETY: the tag, owner and key bytes were written when the block was allocated.
+        let (tag, owner, key) = unsafe {
+            (
+                raw.add(pre - 1).read(),
+                raw.add(pre - 2).read(),
+                raw.add(pre - KEY_BACK).cast::<u64>().read_unaligned(),
+            )
+        };
         super::record_free(tag, owner, layout.size());
+        super::trace::on_free(key);
         // SAFETY: the block was allocated with this outer layout, which was valid then (so
         // `from_size_align_unchecked`'s conditions hold).
         unsafe {
@@ -149,8 +166,14 @@ unsafe impl<A: GlobalAlloc> GlobalAlloc for TaggingAllocator<A> {
         }
         // SAFETY: as in `dealloc`.
         let raw = unsafe { ptr.sub(pre) };
-        // SAFETY: the tag and owner bytes were written when the block was allocated.
-        let (tag, owner) = unsafe { (raw.add(pre - 1).read(), raw.add(pre - 2).read()) };
+        // SAFETY: the tag, owner and key bytes were written when the block was allocated.
+        let (tag, owner, key) = unsafe {
+            (
+                raw.add(pre - 1).read(),
+                raw.add(pre - 2).read(),
+                raw.add(pre - KEY_BACK).cast::<u64>().read_unaligned(),
+            )
+        };
         // SAFETY: `raw` was allocated by `inner` with this outer layout (valid then), and the new
         // outer size `new_size + pre` was checked above to form a valid layout.
         let moved = unsafe {
@@ -162,6 +185,7 @@ unsafe impl<A: GlobalAlloc> GlobalAlloc for TaggingAllocator<A> {
             return moved;
         }
         super::record_resize(tag, owner, layout.size(), new_size);
+        super::trace::on_resize(key, new_size);
         // SAFETY: the new block has `new_size + pre` bytes and kept the header (realloc copies
         // the contents), so `pre` bytes in is the caller's data.
         unsafe { moved.add(pre) }
@@ -430,5 +454,163 @@ mod tests {
             outer_layout(10, 64).map(|l| (l.size(), l.align())),
             Some((74, 64))
         );
+    }
+
+    use crate::memory::{
+        AllocationTrace, CallFrame, TraceConfig, arm_trace, disarm_trace, frame, scoped_frame, trace_mark,
+        trace_snapshot, trace_status, untraced,
+    };
+
+    #[test]
+    fn the_trace_holds_the_live_sampled_blocks_with_their_paths() {
+        let _serial = crate::memory::trace::tests::TRACE_TESTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        static KEPT: CallFrame = CallFrame::new("trace_test.kept");
+        static FREED: CallFrame = CallFrame::new("trace_test.freed");
+        let alloc = TaggingAllocator::system();
+        arm_trace(TraceConfig::default());
+        let mark = trace_mark();
+        let layout = Layout::from_size_align(48, 8).expect("valid test layout");
+        let kept = scoped_frame(&KEPT, || {
+            let _scope = enter(Subsystem::Audio);
+            // SAFETY: non-zero size; freed below.
+            unsafe { alloc.alloc(layout) }
+        });
+        let freed = scoped_frame(&FREED, || {
+            // SAFETY: non-zero size; freed right after.
+            unsafe { alloc.alloc_zeroed(layout) }
+        });
+        // SAFETY: `freed` is live with `layout`.
+        unsafe { alloc.dealloc(freed, layout) };
+        let find = |trace: &AllocationTrace, name: &str| {
+            trace
+                .records
+                .iter()
+                .filter(|r| r.seq > mark && r.path.names().any(|n| n == name))
+                .copied()
+                .collect::<Vec<_>>()
+        };
+        let trace = trace_snapshot();
+        assert!(trace.armed);
+        assert!(trace.mark > mark);
+        let rows = find(&trace, "trace_test.kept");
+        assert_eq!(rows.len(), 1, "{trace:?}");
+        assert_eq!(rows[0].bytes, 48);
+        assert_eq!(rows[0].subsystem, Subsystem::Audio);
+        assert!(rows[0].path.names().any(|n| n == "audio"));
+        assert!(
+            find(&trace, "trace_test.freed").is_empty(),
+            "a freed block is gone"
+        );
+        // A reallocation keeps the record and updates its size.
+        // SAFETY: `kept` is live with `layout`; 300 is a valid new size.
+        let grown = unsafe { alloc.realloc(kept, layout, 300) };
+        assert!(!grown.is_null());
+        let rows = find(&trace_snapshot(), "trace_test.kept");
+        assert_eq!((rows.len(), rows[0].bytes), (1, 300));
+        // Disarmed: the table is gone and a free of a traced block is harmless.
+        disarm_trace();
+        assert!(trace_snapshot().records.is_empty());
+        assert!(!trace_status().armed);
+        let grown_layout = Layout::from_size_align(300, 8).expect("valid test layout");
+        // SAFETY: `grown` is live with `grown_layout`.
+        unsafe { alloc.dealloc(grown, grown_layout) };
+    }
+
+    #[test]
+    fn size_floor_sampling_and_capacity_bound_the_table() {
+        let _serial = crate::memory::trace::tests::TRACE_TESTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        static BIG: CallFrame = CallFrame::new("trace_test.big");
+        // Only this test allocates blocks this large through a tagging allocator.
+        const FLOOR: u64 = 3 << 20;
+        let alloc = TaggingAllocator::system();
+        let big = Layout::from_size_align(FLOOR as usize, 16).expect("valid test layout");
+        let small = Layout::from_size_align(64, 16).expect("valid test layout");
+        let _frame = frame(&BIG);
+        let armed = arm_trace(TraceConfig {
+            capacity: 2,
+            min_bytes: FLOOR,
+            sample_every: 1,
+        });
+        assert_eq!(armed.capacity, 2);
+        let mark = trace_mark();
+        // SAFETY: non-zero sizes; all freed below with the same layouts.
+        let blocks = unsafe { [alloc.alloc(big), alloc.alloc(big), alloc.alloc(big)] };
+        // SAFETY: as above.
+        let below = unsafe { alloc.alloc(small) };
+        let mine = |t: &AllocationTrace| {
+            t.records
+                .iter()
+                .filter(|r| r.seq > mark && r.path.names().any(|n| n == "trace_test.big"))
+                .count()
+        };
+        let status = trace_status();
+        assert_eq!((status.records, status.dropped), (2, 1), "{status:?}");
+        assert_eq!(mine(&trace_snapshot()), 2);
+        // A freed slot is reused.
+        // SAFETY: `blocks[0]` is live with `big`.
+        unsafe { alloc.dealloc(blocks[0], big) };
+        // SAFETY: non-zero size; freed below.
+        let again = unsafe { alloc.alloc(big) };
+        assert_eq!(mine(&trace_snapshot()), 2);
+        // Sampling every second eligible allocation.
+        arm_trace(TraceConfig {
+            capacity: 16,
+            min_bytes: FLOOR,
+            sample_every: 2,
+        });
+        let mark2 = trace_mark();
+        // SAFETY: non-zero sizes; freed below.
+        let sampled = unsafe {
+            [
+                alloc.alloc(big),
+                alloc.alloc(big),
+                alloc.alloc(big),
+                alloc.alloc(big),
+            ]
+        };
+        let count = trace_snapshot().records.iter().filter(|r| r.seq > mark2).count();
+        assert_eq!(count, 2);
+        disarm_trace();
+        // SAFETY: every block is live with its layout.
+        unsafe {
+            for block in [blocks[1], blocks[2], again].into_iter().chain(sampled) {
+                alloc.dealloc(block, big);
+            }
+            alloc.dealloc(below, small);
+        }
+    }
+
+    #[test]
+    fn untraced_work_is_left_out_but_its_frees_are_seen() {
+        let _serial = crate::memory::trace::tests::TRACE_TESTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        static QUIET: CallFrame = CallFrame::new("trace_test.quiet");
+        let alloc = TaggingAllocator::system();
+        arm_trace(TraceConfig::default());
+        let layout = Layout::from_size_align(72, 8).expect("valid test layout");
+        let _frame = frame(&QUIET);
+        // SAFETY: non-zero size; freed below.
+        let traced = unsafe { alloc.alloc(layout) };
+        // SAFETY: non-zero size; freed below.
+        let quiet = untraced(|| unsafe { alloc.alloc(layout) });
+        let count = || {
+            trace_snapshot()
+                .records
+                .iter()
+                .filter(|r| r.path.names().any(|n| n == "trace_test.quiet"))
+                .count()
+        };
+        assert_eq!(count(), 1);
+        // SAFETY: `traced` is live with `layout`.
+        untraced(|| unsafe { alloc.dealloc(traced, layout) });
+        assert_eq!(count(), 0);
+        disarm_trace();
+        // SAFETY: `quiet` is live with `layout`.
+        unsafe { alloc.dealloc(quiet, layout) };
     }
 }

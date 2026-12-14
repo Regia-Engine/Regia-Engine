@@ -1,0 +1,15 @@
+(
+    format_version: 1,
+    asset: "meshes/arch.glb",
+    origin: Generated(
+        generator: "regia_templates:meshgen/arch",
+        seed: 0,
+        params_hash: "b3:fb03c404ea0bb2cd2e6835e1c764e4813fba7ac979de880478f218d2aa7ca421",
+    ),
+    license: "CC0-1.0",
+    attribution_required: false,
+    attribution_text: None,
+    copyright_holder: Some("Sphenisca Regia LLC"),
+    created: "2026-12-02",
+    content_hash: "b3:fa6f51220fa9bc6eb40554a7fb2cdeefb9eb10861caa90236a739ba9881b210a",
+)

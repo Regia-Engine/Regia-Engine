@@ -6,9 +6,10 @@
 //! queues one-shots through [`Audio::play`]/[`Audio::play_at`]/[`Audio::play_cue`]; the drain
 //! system hands them to the backend, and the `AudioSync` tick advances everything else.
 
+use regia_core::clock::Instant;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use kira::{
     effect::filter::{FilterBuilder, FilterHandle, FilterMode},
@@ -35,11 +36,13 @@ use crate::sound::{LoopRegion, PlayData, PlaybackParams, SoundAsset};
 use crate::spatial::{AudioEmitter, ListenerFrame, db_to_gain, gain_to_db};
 use crate::voices::{SoundInstanceId, VoiceEntry, VoiceKind, VoiceManager, voice_priority};
 
+mod debug;
 mod emitters;
 mod layout;
 mod mix;
 mod persistent;
 
+pub use debug::{VoiceInfo, voice_kind_name};
 pub(crate) use emitters::EmitterUpdateRef;
 pub use emitters::{EmitterStatus, EmitterUpdate};
 pub use mix::BusStatus;
@@ -150,6 +153,8 @@ pub struct Audio {
     persistent_loops: HashSet<SoundInstanceId>,
     /// Plain voices a stall recovery keeps through its suspend (ADR-10275); empty otherwise.
     recovery_keep: HashSet<SoundInstanceId>,
+    /// Voices a tool silenced for listening tests (`set_voice_debug_mute`); empty otherwise.
+    debug_muted: HashSet<SoundInstanceId>,
     queue: Vec<PlayRequest>,
     played_log: Vec<PlayedOneShot>,
     /// Entries the `played_log` cap has dropped so far: a mark (`played_log_mark`) counts
@@ -166,6 +171,12 @@ pub struct Audio {
     zone_field: crate::audio_zone::ZoneField,
     /// The installed rock field, when it routes sound itself (cooked portals, W-25).
     sound_paths: Option<std::sync::Arc<dyn crate::audio_zone::RockField>>,
+    /// Extended-source placements by emitter, set by the acoustics system (ADR-11235).
+    extended_overrides: HashMap<Entity, crate::acoustics::ExtendedOverride>,
+    /// The geometry-derived room reverb, blended under the authored zones (ADR-11235).
+    room_reverb: Option<crate::reverb_zone::ReverbMix>,
+    /// The room impulse response plays when no authored zone names an IR (ADR-11235).
+    room_ir: bool,
     music: MusicSystem,
     patches: Vec<PatchPlayer>,
     next_patch_id: u64,
@@ -236,6 +247,12 @@ pub struct Audio {
     /// The DSP graph modulation runtime (`crate::dsp`, spec 130 § 6, ADR-10768); idle without a
     /// loaded `config/audio_graph.ron`.
     dsp: crate::dsp::DspRuntime,
+    /// Browser activation hold (spec 141 § 6, ADR-11330): while `activation_locked`, drained
+    /// one-shots wait here, bounded, instead of reaching a suspended output as a later burst.
+    activation_hold: crate::web_unlock::OneShotHold<PlayRequest>,
+    activation_locked: bool,
+    /// Drain calls so far: the hold's age unit (one per frame in an app).
+    drain_frames: u64,
 }
 
 /// The cue picker's seed: at creation, and again when a render-out mixdown starts (ADR-1520).
@@ -309,6 +326,7 @@ impl Audio {
             ),
             persistent_loops: HashSet::new(),
             recovery_keep: HashSet::new(),
+            debug_muted: HashSet::new(),
             duck: DuckEngine::new(&settings.duck_rules),
             duck_rules: settings.duck_rules.clone(),
             bus_layout: settings.buses.clone(),
@@ -336,6 +354,9 @@ impl Audio {
             reverb: emitters::ReverbState::default(),
             zone_field: crate::audio_zone::ZoneField::default(),
             sound_paths: None,
+            extended_overrides: HashMap::new(),
+            room_reverb: None,
+            room_ir: false,
             music: MusicSystem::new(),
             patches: Vec::new(),
             next_patch_id: 1,
@@ -373,7 +394,47 @@ impl Audio {
             ambience_files: ambience_files::AmbienceFiles::default(),
             lowpass: lowpass_voice::LowpassVoices::default(),
             dsp: crate::dsp::DspRuntime::default(),
+            activation_hold: crate::web_unlock::OneShotHold::default(),
+            activation_locked: false,
+            drain_frames: 0,
         }
+    }
+
+    // ------------------------------------------------- browser activation hold (ADR-11330)
+
+    /// Locks or unlocks one-shot playback for browser activation (spec 141 § 6). While locked,
+    /// [`Audio::drain`] moves queued one-shots into a bounded hold instead of starting them on a
+    /// suspended output; the first drain after unlocking starts only the fresh, newest ones
+    /// ([`OneShotHoldBounds`](crate::OneShotHoldBounds)) and discards the rest, so a startup
+    /// burst never plays. The browser glue drives this from
+    /// [`AudioUnlock::audio_locked`](crate::AudioUnlock::audio_locked); native outputs never lock.
+    pub fn set_activation_locked(&mut self, locked: bool) {
+        self.activation_locked = locked;
+    }
+
+    /// True while one-shots are held for browser activation.
+    pub fn activation_locked(&self) -> bool {
+        self.activation_locked
+    }
+
+    /// One-shots waiting in the activation hold.
+    pub fn held_one_shots(&self) -> usize {
+        self.activation_hold.len()
+    }
+
+    /// One-shots the activation hold dropped (capacity, age or release bound) so far.
+    pub fn discarded_held_one_shots(&self) -> u64 {
+        self.activation_hold.discarded()
+    }
+
+    /// The activation hold's bounds.
+    pub fn one_shot_hold_bounds(&self) -> crate::OneShotHoldBounds {
+        self.activation_hold.bounds()
+    }
+
+    /// Replaces the activation hold's bounds (a smaller capacity drops the oldest now).
+    pub fn set_one_shot_hold_bounds(&mut self, bounds: crate::OneShotHoldBounds) {
+        self.activation_hold.set_bounds(bounds);
     }
 
     // --------------------------------------------------------------- one-shots (M3 slice API)
@@ -528,8 +589,23 @@ impl Audio {
     pub fn drain(&mut self) {
         let _span = tracing::info_span!("audio_drain", queued = self.queue.len()).entered();
         let _mem = regia_core::memory::enter(regia_core::memory::Subsystem::Audio);
+        self.backend
+            .set_flame_context(regia_core::profiling::TaskFlameContext::capture_current());
         let mut accepted = 0;
-        let queue: Vec<PlayRequest> = std::mem::take(&mut self.queue);
+        self.drain_frames += 1;
+        if self.activation_locked {
+            // Browser output still locked: hold, bounded, rather than burst on unlock.
+            for request in std::mem::take(&mut self.queue) {
+                self.activation_hold.push(self.drain_frames, request);
+            }
+            return;
+        }
+        let mut queue: Vec<PlayRequest> = if self.activation_hold.is_empty() {
+            Vec::new()
+        } else {
+            self.activation_hold.release(self.drain_frames)
+        };
+        queue.append(&mut self.queue);
         for request in queue {
             let label = request.asset.label().to_string();
             match self.start_request(request) {
@@ -659,6 +735,8 @@ impl Audio {
         asset: &SoundAsset,
         params: &PlaybackParams,
     ) -> Result<SoundInstance, AudioError> {
+        self.backend
+            .set_flame_context(regia_core::profiling::TaskFlameContext::capture_current());
         play_data_on(&mut self.buses, bus, asset.play_data(params)?)
     }
 
@@ -911,6 +989,33 @@ impl Audio {
         )
     }
 
+    /// Plays a seeded positional cue on `bus` for this play only. The registered cue's
+    /// authored bus is unchanged; variation, filters, cooldown, concurrency limits and
+    /// rollback rules still apply.
+    /// Used by data-driven notify rows that supply a bus override.
+    ///
+    /// # Errors
+    /// The same errors as [`Audio::play_cue_seeded_at`], including an unknown cue or bus.
+    #[tracing::instrument(skip_all, name = "audio_cue_bus_override")]
+    pub fn play_cue_seeded_at_with_bus(
+        &mut self,
+        name: &str,
+        seed: u64,
+        position: Vec3,
+        emitter: &AudioEmitter,
+        bus: &str,
+    ) -> Result<Option<SoundInstanceId>, AudioError> {
+        self.play_cue_placed_with_bus(
+            name,
+            Some(seed),
+            CuePlace::At {
+                position,
+                emitter: emitter.clone(),
+            },
+            Some(bus),
+        )
+    }
+
     /// [`Audio::play_cue_seeded_at`] with the seed derived from an event id and sim tick.
     pub fn play_cue_event_at(
         &mut self,
@@ -997,9 +1102,22 @@ impl Audio {
         seed: Option<u64>,
         place: CuePlace,
     ) -> Result<Option<SoundInstanceId>, AudioError> {
-        let Some(pick) = self.prepare_cue(name, seed)? else {
+        self.play_cue_placed_with_bus(name, seed, place, None)
+    }
+
+    fn play_cue_placed_with_bus(
+        &mut self,
+        name: &str,
+        seed: Option<u64>,
+        place: CuePlace,
+        bus_override: Option<&str>,
+    ) -> Result<Option<SoundInstanceId>, AudioError> {
+        let Some(mut pick) = self.prepare_cue(name, seed)? else {
             return Ok(None);
         };
+        if let Some(bus) = bus_override {
+            pick.params.bus = Some(bus.into());
+        }
         let duration_secs = pick.asset.duration_secs();
         let played = self.play_cue_pick(&pick, place);
         match played {
@@ -1755,6 +1873,25 @@ impl Audio {
 
     // --------------------------------------------------------------- announcer
 
+    /// Configures the cooldown of a logical announcer line (all variations in a bank).
+    pub fn set_announcer_line_cooldown(&mut self, id: &str, cooldown: Duration) {
+        self.announcer.set_line_cooldown(id, cooldown);
+    }
+
+    /// Configures silence after a completed line; active-line priority pre-emption is immediate.
+    pub fn set_announcer_minimum_gap(&mut self, gap: Duration) {
+        self.announcer.set_minimum_gap(gap);
+    }
+
+    /// Returns configured line cooldown, configured gap and remaining gap (seconds).
+    pub fn announcer_pacing(&self, id: &str) -> (Duration, Duration, f64) {
+        (
+            self.announcer.line_cooldown(id),
+            self.announcer.minimum_gap(),
+            self.announcer.gap_remaining(),
+        )
+    }
+
     /// Registers a bank of interchangeable announcer lines under `id`.
     pub fn register_announcer_bank(&mut self, id: impl Into<String>, bank: AnnouncerBank) {
         let id = id.into();
@@ -1842,14 +1979,14 @@ impl Audio {
             self.finish_announcer_line();
             return;
         };
-        self.announcer
-            .note_started_line(id, pick.and_then(|index| u32::try_from(index).ok()));
         let params = PlaybackParams {
             bus: Some("Voice".into()),
             ..PlaybackParams::default()
         };
         match self.play_on_bus("Voice", &asset, &params) {
             Ok(instance) => {
+                self.announcer
+                    .note_started_line(id, pick.and_then(|index| u32::try_from(index).ok()));
                 let id = self.register_voice(asset, params, VoiceKind::Announcer, None, 1.0, instance, None);
                 self.announcer_voice = Some(id);
             }
@@ -1928,7 +2065,7 @@ impl Audio {
     /// Pushes decoded voice frames into the loopback stream (the game's own transport decodes
     /// remote voice chat and hands the frames here). `captured_at` timestamps the chunk for the
     /// latency statistics.
-    pub fn push_voice_frames(&mut self, frames: Arc<[f32]>, captured_at: Option<std::time::Instant>) {
+    pub fn push_voice_frames(&mut self, frames: Arc<[f32]>, captured_at: Option<regia_core::clock::Instant>) {
         if let Some(handle) = self.voice_playback.as_ref() {
             handle.push(frames, captured_at);
         }
@@ -2129,6 +2266,16 @@ impl Audio {
         // The emitter tracks died with the old mixer: autoplaying emitters restart on the
         // next sync, reverb zones re-apply.
         self.reset_emitters_after_rebuild();
+        let removed: Vec<crate::SoundInstanceId> = self
+            .voices
+            .entries
+            .iter()
+            .filter(|e| !self.buses.contains(&e.bus))
+            .map(|e| e.id)
+            .collect();
+        for id in removed {
+            self.stop_voice(id, Duration::ZERO);
+        }
         self.restart_persistent_voices();
         true
     }
@@ -2166,8 +2313,11 @@ impl Audio {
     }
 
     /// Pushes the current bus state onto freshly built bus tracks (which start at the layout's
-    /// defaults): the composed volume or mute of every bus and the active snapshot's filter
-    /// cutoffs. Ducking re-applies on the next tick.
+    /// defaults): the composed volume or mute of every bus, then every filter cutoff and send
+    /// level from the active snapshot, falling back to the layout's authored values where the
+    /// snapshot names none. The snapshot can change while no tree exists (a layout replace
+    /// during suspend), so filters and sends are always retargeted here rather than only when
+    /// a snapshot sets them. Ducking re-applies on the next tick.
     fn reapply_bus_state(&mut self) {
         let names: Vec<String> = self.bus_mix.keys().cloned().collect();
         for bus in &names {
@@ -2179,10 +2329,9 @@ impl Audio {
             self.buses.set_volume(bus, db, Duration::ZERO);
             blend.last_applied_db = db;
             blend.volume_revision = blend.volume_revision.wrapping_add(1);
-            if let Some(cutoff) = self.snapshots.target_filter_cutoff(bus) {
-                self.buses.set_filter_cutoffs(bus, cutoff, Duration::ZERO);
-            }
         }
+        self.retarget_filters(Duration::ZERO);
+        self.retarget_sends(Duration::ZERO);
     }
 
     /// Test fault: the next `count` resumes fail as if the device could not be opened (a fake
@@ -2240,6 +2389,14 @@ impl Audio {
         self.suspend_count + self.resume_count + self.bus_rebuild_count + self.mixdown_generation
     }
 
+    /// The actual mixer WebAudio context's activation control, absent for offline/suspended output.
+    /// Reacquire after `output_generation()` changes; an old handle never controls a rebuilt output.
+    /// Call `request_resume` directly in a trusted user event and await its returned Promise.
+    #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+    pub fn web_audio_control(&mut self) -> Option<crate::web::WebAudioControl> {
+        self.backend.web_audio_control()
+    }
+
     /// True when running on the offline backend (no output device).
     pub fn is_headless(&self) -> bool {
         self.backend.is_offline()
@@ -2265,6 +2422,32 @@ impl Audio {
     /// measured block and while suspended.
     pub fn mix_load(&self) -> Option<crate::backend::MixLoad> {
         self.backend.mix_load()
+    }
+
+    /// Enables or disables the lock-free main-track final-mix echo reference tap (spec 59 § 2.7,
+    /// ADR-11571). Off by default so mixers without echo cancellation pay zero cost.
+    pub fn set_echo_reference_tap(&self, enabled: bool) {
+        self.backend.set_echo_reference_tap(enabled);
+    }
+
+    /// True while the main-track echo reference tap is capturing the final mix.
+    #[must_use]
+    pub fn echo_reference_tap_enabled(&self) -> bool {
+        self.backend.echo_reference_tap_enabled()
+    }
+
+    /// Recorded audio output block latency from the main-track echo tap, in milliseconds (0.0
+    /// before the first tapped block).
+    #[must_use]
+    pub fn echo_reference_latency_ms(&self) -> f32 {
+        self.backend.echo_reference_latency_ms()
+    }
+
+    /// Drains all newly rendered mono final-mix samples from the main-track echo reference tap
+    /// into `out` (spec 59 § 2.7, ADR-11571). Returns `None` when no samples are queued or during
+    /// a render-out mixdown.
+    pub fn drain_echo_reference(&self, out: &mut Vec<f32>) -> Option<crate::EchoTapBatch> {
+        self.backend.drain_echo_reference(out)
     }
 
     /// Renders `frames` stereo frames (offline backend only; used by tests and tooling).
@@ -2333,6 +2516,8 @@ impl Audio {
     /// call it directly with a fixed step.
     #[tracing::instrument(target = "regia_audio", skip_all, level = "trace")]
     pub fn tick(&mut self, dt: f64) {
+        self.backend
+            .set_flame_context(regia_core::profiling::TaskFlameContext::capture_current());
         // First: a job started on a paused clock ticks with 0 here, and that is still its first tick.
         if std::mem::take(&mut self.skip_next_tick) {
             return;
@@ -2342,6 +2527,7 @@ impl Audio {
             return;
         }
         self.now_secs += dt;
+        self.announcer.advance(dt);
         // Streams: did one run dry since the last tick? (Before voice bookkeeping moves them.)
         self.watch_streams(dt);
 
@@ -2368,6 +2554,9 @@ impl Audio {
             if let Some(queued) = self.announcer.note_finished() {
                 self.start_announcer_line(&queued.bank, queued.line_id);
             }
+        }
+        if let Some(queued) = self.announcer.take_ready_queued() {
+            self.start_announcer_line(&queued.bank, queued.line_id);
         }
         if self.announcer.is_active() {
             self.voices.bump_activity("Announcer");
@@ -2452,6 +2641,8 @@ impl Audio {
 
         // Patches (world sound: a zero step while the gameplay pause is on).
         self.tick_patches(self.world_step(dt));
+        // Last: tool debug mutes override every volume write above.
+        self.reassert_debug_mutes();
     }
 
     /// Revives a virtualised voice from its cursor.
@@ -2534,6 +2725,7 @@ fn play_data_on(buses: &mut Buses, bus: &str, data: PlayData) -> Result<SoundIns
         PlayData::Static(data) => Ok(SoundInstance::from_static(
             track.play(data).map_err(crate::sound::play_error)?,
         )),
+        #[cfg(not(target_arch = "wasm32"))]
         PlayData::Streaming(data) => Ok(SoundInstance::from_streaming(
             track.play(data).map_err(crate::sound::play_error)?,
         )),
@@ -2546,6 +2738,7 @@ fn play_data_on_track(track: &mut TrackHandle, data: PlayData) -> Result<SoundIn
         PlayData::Static(data) => Ok(SoundInstance::from_static(
             track.play(data).map_err(crate::sound::play_error)?,
         )),
+        #[cfg(not(target_arch = "wasm32"))]
         PlayData::Streaming(data) => Ok(SoundInstance::from_streaming(
             track.play(data).map_err(crate::sound::play_error)?,
         )),
@@ -3986,6 +4179,48 @@ mod interruption_review_tests {
             1,
             "the watchdog must not attempt an output resume during an interruption"
         );
+    }
+}
+
+#[cfg(test)]
+mod notify_cue_bus_tests {
+    use super::*;
+    use crate::cue::{CueEntry, SoundCue};
+
+    #[test]
+    fn positional_cue_bus_override_keeps_authored_routing_and_rolls_back_failures() {
+        let mut audio = Audio::new(&AudioSettings {
+            headless: true,
+            ..Default::default()
+        });
+        let clip = crate::SoundClip::new(vec![0.1; 4800], 48_000).expect("clip");
+        let mut cue = SoundCue::new(
+            "notify",
+            vec![CueEntry {
+                asset: SoundAsset::from_clip(&clip),
+                weight: 1.0,
+            }],
+        );
+        cue.bus = Some("missing_authored_bus".into());
+        audio.register_cue(cue);
+        let emitter = AudioEmitter::default();
+        assert!(
+            audio
+                .play_cue_seeded_at_with_bus("notify", 7, Vec3::ZERO, &emitter, "missing_override")
+                .is_err()
+        );
+        let id = audio
+            .play_cue_seeded_at_with_bus("notify", 7, Vec3::ZERO, &emitter, "Master")
+            .expect("override")
+            .expect("voice");
+        assert_eq!(audio.voices.get(id).expect("voice").bus.as_ref(), "Master");
+        assert_eq!(audio.cues["notify"].bus.as_deref(), Some("missing_authored_bus"));
+        assert!(
+            audio
+                .play_cue_seeded_at("notify", 7, Vec3::ZERO, &emitter)
+                .is_err()
+        );
+        assert_eq!(audio.played_count(), 1);
     }
 }
 

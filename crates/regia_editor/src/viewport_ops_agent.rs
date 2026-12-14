@@ -1,16 +1,21 @@
 // SPDX-License-Identifier: MPL-2.0
 //! The agent surface of [`crate::viewport_ops`] (ADR-7204, `book/agents/viewport-tools.md`):
 //! `editor.view_preset`, `editor.camera_ease`, `editor.set_pivot_mode`, `editor.set_snap`,
-//! `editor.gizmo_drag`, `editor.menu_invoke`, `editor.outliner_set`, `editor.set_tool` and
-//! `editor.rotate_step`.
+//! `editor.gizmo_drag`, `editor.gizmo_drag_session`, `editor.menu_invoke`, `editor.outliner_set`,
+//! `editor.set_tool`, `editor.modal_transform` and `editor.rotate_step`.
 
 use regia_agent::protocol::{INVALID_PARAMS, NOT_FOUND, RpcError};
 use regia_agent::schema::{MethodSchema, ParamSchema, Permission};
 use regia_core::math::{Quat, Vec3};
 use regia_ecs::prelude::*;
+use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::viewport::{EditorCamera, GizmoState};
+use crate::data_panels::{opt_bool, opt_f32, str_param};
+use crate::viewport::{EditorCamera, GizmoMode, GizmoSpace, GizmoState};
+use crate::viewport_ops::drag_session::{
+    Constraint, ConstraintKey, GizmoDragSession, numeric_motion, numeric_scale, tool_delta,
+};
 use crate::viewport_ops::{
     CameraEases, GizmoDelta, GizmoPivot, MAIN_CAMERA, MenuError, PivotMode, ViewPreset, gizmo_drag,
     invoke_menu,
@@ -179,22 +184,61 @@ fn set_snap(world: &mut World, params: &Value) -> Result<Value, RpcError> {
         }
     };
     let (distance, angle, scale) = (step("distance")?, step("angle_deg")?, step("scale")?);
-    if let Some(enabled) = params.get("enabled") {
-        gizmo.snap = enabled
-            .as_bool()
-            .ok_or_else(|| RpcError::invalid_params("`enabled` must be a boolean"))?;
+    let flag = |name: &str| -> Result<Option<bool>, RpcError> {
+        match params.get(name) {
+            None | Some(Value::Null) => Ok(None),
+            Some(v) => v
+                .as_bool()
+                .map(Some)
+                .ok_or_else(|| RpcError::invalid_params(format!("`{name}` must be a boolean"))),
+        }
+    };
+    let grid_step = match params.get("grid_step") {
+        None | Some(Value::Null) => None,
+        Some(v) => match v.as_str() {
+            Some("double") => Some(true),
+            Some("halve") => Some(false),
+            _ => {
+                return Err(RpcError::new(
+                    INVALID_PARAMS,
+                    "grid_step_unknown",
+                    format!("grid_step {v} (double, halve)"),
+                    "pass \"double\" or \"halve\"",
+                ));
+            }
+        },
+    };
+    let power_of_two = flag("power_of_two")?;
+    if let Some(enabled) = flag("enabled")? {
+        gizmo.snap = enabled;
+    }
+    if let Some(on) = flag("grid_snap")? {
+        gizmo.grid_snap = on;
+    }
+    if let Some(on) = flag("angle_snap")? {
+        gizmo.angle_snap = on;
+    }
+    if let Some(on) = flag("scale_snap")? {
+        gizmo.scale_snap = on;
     }
     world.insert_resource(gizmo);
+    let io_error = |e: crate::viewport_ops::SnapStepError| {
+        RpcError::new(
+            regia_agent::protocol::INTERNAL_ERROR,
+            e.code(),
+            e.to_string(),
+            "check that the project's .regia directory is writable",
+        )
+    };
     let mut saved = None;
+    if let Some(on) = power_of_two {
+        saved = crate::viewport_ops::set_grid_power_of_two(world, on).map_err(io_error)?;
+    }
     if distance.is_some() || angle.is_some() || scale.is_some() {
-        saved = crate::viewport_ops::set_snap_steps(world, distance, angle, scale).map_err(|e| {
-            RpcError::new(
-                regia_agent::protocol::INTERNAL_ERROR,
-                e.code(),
-                e.to_string(),
-                "check that the project's .regia directory is writable",
-            )
-        })?;
+        saved = crate::viewport_ops::set_snap_steps(world, distance, angle, scale).map_err(io_error)?;
+    }
+    if let Some(up) = grid_step {
+        saved = crate::viewport_ops::step_grid(world, up).map_err(io_error)?.1;
     }
     let gizmo = world.get_resource_or_insert_with(GizmoState::default).clone();
     Ok(json!({
@@ -202,12 +246,24 @@ fn set_snap(world: &mut World, params: &Value) -> Result<Value, RpcError> {
         "distance": gizmo.snap_distance,
         "angle_deg": gizmo.snap_angle_deg,
         "scale": gizmo.snap_scale,
+        "grid_snap": gizmo.grid_snap,
+        "angle_snap": gizmo.angle_snap,
+        "scale_snap": gizmo.scale_snap,
+        "power_of_two": gizmo.grid_power_of_two,
         "saved": saved.map(|p| p.display().to_string()),
     }))
 }
 
-/// `editor.set_tool`: the viewport tool (Q select, W translate, E rotate, R scale).
+/// `editor.set_tool`: the viewport tool (Q select, W translate, E rotate, R scale; Space cycles).
 fn set_tool(world: &mut World, params: &Value) -> Result<Value, RpcError> {
+    let cycle = opt_bool(params, "cycle")?.unwrap_or(false);
+    if cycle && params.get("tool").is_some_and(|v| !v.is_null()) {
+        return Err(RpcError::invalid_params("pass `tool` or `cycle`, not both"));
+    }
+    if cycle {
+        let mut gizmo = world.get_resource_or_insert_with(GizmoState::default);
+        gizmo.mode = gizmo.mode.next();
+    }
     if let Some(value) = params.get("tool").filter(|v| !v.is_null()) {
         let name = value.as_str().unwrap_or_default();
         let mode = crate::viewport::GizmoMode::from_name(name).ok_or_else(|| {
@@ -323,8 +379,16 @@ fn gizmo_drag_call(world: &mut World, params: &Value) -> Result<Value, RpcError>
     };
     let outcome = gizmo_drag(world, &entities, active, &delta, duplicate, true)
         .map_err(|e| crate::hierarchy_agent::hierarchy_rpc_error(&e))?;
-    let moved: Vec<Value> = outcome
-        .moved
+    Ok(json!({
+        "moved": drag_poses(world, &outcome.moved),
+        "copies": outcome.copies.iter().map(|e| e.to_bits()).collect::<Vec<_>>(),
+        "pivot": outcome.pivot.map(|p| p.to_array()),
+        "pivot_mode": world.get_resource::<GizmoPivot>().copied().unwrap_or_default().0.name(),
+    }))
+}
+
+fn drag_poses(world: &World, entities: &[Entity]) -> Vec<Value> {
+    entities
         .iter()
         .map(|e| {
             let t = world
@@ -338,13 +402,328 @@ fn gizmo_drag_call(world: &mut World, params: &Value) -> Result<Value, RpcError>
                 "scale": t.scale.to_array(),
             })
         })
-        .collect();
-    Ok(json!({
-        "moved": moved,
-        "copies": outcome.copies.iter().map(|e| e.to_bits()).collect::<Vec<_>>(),
-        "pivot": outcome.pivot.map(|p| p.to_array()),
-        "pivot_mode": world.get_resource::<GizmoPivot>().copied().unwrap_or_default().0.name(),
+        .collect()
+}
+
+/// Adds the constraint vocabulary and vector sizes to `agent.schema`.
+pub(crate) fn register_drag_shapes(extension: &mut regia_agent::extension::AgentExtension) {
+    let method = "editor.gizmo_drag_session";
+    extension.register_param_shape(
+        method,
+        "mode",
+        json!({ "type": "string", "enum": ["translate", "rotate", "scale"] }),
+    );
+    extension.register_param_shape(
+        method,
+        "space",
+        json!({ "type": "string", "enum": ["world", "local"] }),
+    );
+    extension.register_param_shape(
+        method,
+        "motion",
+        json!({
+            "type": "array", "minItems": 3, "maxItems": 3, "items": { "type": "number" }
+        }),
+    );
+    let chords = json!({
+        "type": "array", "maxItems": 32, "items": {
+            "type": "object", "required": ["axis"], "additionalProperties": false,
+            "properties": {
+                "axis": { "type": "string", "enum": ["x", "y", "z"] },
+                "plane": { "type": "boolean" }
+            }
+        }
+    });
+    extension.register_param_shape("editor.modal_transform", "constraints", chords.clone());
+    extension.register_param_shape(
+        "editor.modal_transform",
+        "start",
+        json!({ "type": "string", "enum": ["translate", "rotate", "scale"] }),
+    );
+    extension.register_param_shape(
+        "editor.modal_transform",
+        "amount",
+        json!({ "type": ["string", "number"] }),
+    );
+    extension.register_param_shape(method, "constraints", chords);
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum DragAxis {
+    X,
+    Y,
+    Z,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DragChord {
+    axis: DragAxis,
+    #[serde(default)]
+    plane: bool,
+}
+
+fn drag_constraint(params: &Value, space: GizmoSpace) -> Result<Option<Constraint>, RpcError> {
+    Ok(drag_keys(params)?.into_iter().fold(None, |constraint, key| {
+        Some(Constraint::press(constraint, key, space))
     }))
+}
+
+/// The `constraints` chords as axis keys, in order.
+fn drag_keys(params: &Value) -> Result<Vec<ConstraintKey>, RpcError> {
+    let Some(chords) = params.get("constraints").filter(|value| !value.is_null()) else {
+        return Ok(Vec::new());
+    };
+    let chords = chords
+        .as_array()
+        .filter(|chords| chords.len() <= 32)
+        .ok_or_else(|| {
+            RpcError::invalid_params("`constraints` must be an array of at most 32 axis chords")
+        })?;
+    chords
+        .iter()
+        .map(|chord| {
+            let chord = DragChord::deserialize(chord)
+                .map_err(|error| RpcError::invalid_params(format!("invalid constraint chord: {error}")))?;
+            Ok(ConstraintKey {
+                axis: chord.axis as usize,
+                plane: chord.plane,
+            })
+        })
+        .collect()
+}
+
+fn constraint_json(constraint: Option<Constraint>) -> Value {
+    constraint.map_or(Value::Null, |constraint| {
+        let axis = ["x", "y", "z"][constraint.key.axis];
+        json!({
+            "axis": axis,
+            "plane": constraint.key.plane,
+            "space": if constraint.local { "local" } else { "world" },
+        })
+    })
+}
+
+/// `editor.modal_transform`: the Shift+W/E/R keyboard transform. `start` queues it for the active
+/// viewport pane, which starts it from the pointer when it next draws; later calls press axis
+/// keys, type the amount, and confirm or cancel it.
+fn modal_transform_call(world: &mut World, params: &Value) -> Result<Value, RpcError> {
+    use crate::viewport::gizmo_drag::{LevelGizmoDrag, ModalError};
+    let confirm = opt_bool(params, "confirm")?.unwrap_or(false);
+    let cancel = opt_bool(params, "cancel")?.unwrap_or(false);
+    if confirm && cancel {
+        return Err(RpcError::invalid_params("pass `confirm` or `cancel`, not both"));
+    }
+    let keys = drag_keys(params)?;
+    let amount = match params.get("amount").filter(|value| !value.is_null()) {
+        None => None,
+        Some(Value::String(text)) => Some(text.clone()),
+        Some(Value::Number(number)) => Some(number.to_string()),
+        Some(_) => return Err(RpcError::invalid_params("`amount` must be a number or a string")),
+    };
+    let stepping = confirm || cancel || !keys.is_empty() || amount.is_some();
+    let mut committed = false;
+    if let Some(start) = params.get("start").filter(|value| !value.is_null()) {
+        if stepping {
+            return Err(RpcError::invalid_params(
+                "`start` queues the transform; press axes, type and finish in later calls",
+            ));
+        }
+        let mode = start
+            .as_str()
+            .and_then(GizmoMode::from_name)
+            .filter(|mode| *mode != GizmoMode::Select)
+            .ok_or_else(|| RpcError::invalid_params("`start` must be translate, rotate or scale"))?;
+        if world
+            .get_resource::<crate::selection::Selection>()
+            .is_none_or(crate::selection::Selection::is_empty)
+        {
+            return Err(RpcError::new(
+                INVALID_PARAMS,
+                "modal_transform_no_selection",
+                "nothing is selected",
+                "select entities with editor.select first",
+            ));
+        }
+        LevelGizmoDrag::request_modal(world, mode);
+    } else if stepping {
+        let finish = (confirm || cancel).then_some(confirm);
+        committed = LevelGizmoDrag::modal_step(world, &keys, amount.as_deref(), finish)
+            .map_err(|error| match error {
+                ModalError::NotLive => RpcError::new(
+                    INVALID_PARAMS,
+                    "modal_transform_not_live",
+                    "no keyboard transform is running",
+                    "call with `start` and let the viewport draw a frame; `live` then names the tool",
+                ),
+                ModalError::BadAmount => RpcError::invalid_params(
+                    "`amount` must be a finite number of at most 32 characters (positive for scale)",
+                ),
+            })?
+            .1;
+    }
+    let status = LevelGizmoDrag::modal_status(world);
+    Ok(json!({
+        "pending": status.pending.map(GizmoMode::name),
+        "live": status.live.map(GizmoMode::name),
+        "constraint": constraint_json(status.constraint),
+        "typed": status.typed,
+        "committed": committed,
+        "canceled": cancel,
+    }))
+}
+
+fn gizmo_drag_session_call(world: &mut World, params: &Value) -> Result<Value, RpcError> {
+    let mode = GizmoMode::from_name(str_param(params, "mode")?)
+        .filter(|mode| *mode != GizmoMode::Select)
+        .ok_or_else(|| RpcError::invalid_params("`mode` must be translate, rotate or scale"))?;
+    let space = match params.get("space").filter(|value| !value.is_null()) {
+        Some(value) => value
+            .as_str()
+            .and_then(GizmoSpace::from_name)
+            .filter(|space| matches!(space, GizmoSpace::World | GizmoSpace::Local))
+            .ok_or_else(|| RpcError::invalid_params("`space` must be world or local"))?,
+        None => GizmoSpace::World,
+    };
+    let constraint = drag_constraint(params, space)?;
+    let cancel = opt_bool(params, "cancel")?.unwrap_or(false);
+    let duplicate = opt_bool(params, "duplicate")?.unwrap_or(false);
+    let snap = opt_bool(params, "snap")?.unwrap_or(false);
+    let settings = world.get_resource::<GizmoState>().cloned().unwrap_or_default();
+    let mut motion = vec3_param(params, "motion")?.unwrap_or(Vec3::ZERO);
+    let amount = opt_f32(params, "amount")?;
+    let mask = constraint.map_or(Vec3::ONE, Constraint::mask);
+    motion *= mask;
+    let mut stamps = stamp_motions(params)?;
+    if !stamps.is_empty() && !duplicate {
+        return Err(RpcError::invalid_params("`stamps` needs `duplicate: true`"));
+    }
+    for stamp in &mut stamps {
+        *stamp *= mask;
+    }
+    if mode == GizmoMode::Scale
+        && (amount.unwrap_or_else(|| 1.0 + motion.min_element()) <= 0.0
+            || stamps.iter().any(|stamp| 1.0 + stamp.min_element() <= 0.0))
+    {
+        return Err(RpcError::invalid_params("scale factors must be positive"));
+    }
+    let entities = crate::hierarchy_agent::entities_param(world, params)?;
+    let active = entity_param(world, params, "active")?;
+    crate::hierarchy_ops::validate_entities(world, &entities)
+        .map_err(|error| crate::hierarchy_agent::hierarchy_rpc_error(&error))?;
+    crate::viewport::gizmo_drag::LevelGizmoDrag::cancel_preview(world);
+    let mut drag = GizmoDragSession::begin(world, &entities, active, duplicate)
+        .map_err(|error| crate::hierarchy_agent::hierarchy_rpc_error(&error))?;
+    let basis = constraint.map_or_else(
+        || {
+            if space == GizmoSpace::Local {
+                drag.frame.rotation
+            } else {
+                Quat::IDENTITY
+            }
+        },
+        |constraint| constraint.basis(drag.frame.rotation),
+    );
+    if mode == GizmoMode::Rotate {
+        motion *= std::f32::consts::PI / 180.0;
+        for stamp in &mut stamps {
+            *stamp *= std::f32::consts::PI / 180.0;
+        }
+    }
+    let snapped = |motion: Vec3| {
+        if snap {
+            crate::viewport::drag_readout::snap_motion(mode, &settings, motion)
+        } else {
+            (motion, false)
+        }
+    };
+    for stamp in stamps {
+        let (stamp, _) = snapped(stamp);
+        // Snapping rounds the motion, so a factor checked positive above can snap to zero or below.
+        if mode == GizmoMode::Scale && 1.0 + stamp.min_element() <= 0.0 {
+            drag.cancel(world);
+            return Err(RpcError::invalid_params("scale factors must be positive"));
+        }
+        if !drag.preview(world, tool_delta(&drag, mode, basis, stamp, Some(basis))) {
+            drag.cancel(world);
+            return Err(RpcError::invalid_params("a stamp produced a non-finite pose"));
+        }
+        if let Err(error) = drag.stamp(world) {
+            drag.cancel(world);
+            return Err(crate::hierarchy_agent::hierarchy_rpc_error(&error));
+        }
+    }
+    let length = world
+        .get_resource::<crate::viewport::drag_readout::DisplayUnits>()
+        .map(|units| units.length)
+        .unwrap_or_default();
+    let measure = |motion: Vec3, scale: Vec3, snapped: bool| {
+        crate::viewport::drag_readout::DragReadout::measure(mode, motion, scale, snapped, length)
+    };
+    let step = match (amount, mode) {
+        (Some(value), GizmoMode::Scale) => numeric_scale(mask, value, Some(basis))
+            .map(|delta| (delta, measure(Vec3::ZERO, delta.scale, false))),
+        (Some(value), _) => numeric_motion(mode, constraint, mask, motion, value).map(|motion| {
+            (
+                tool_delta(&drag, mode, basis, motion, None),
+                measure(motion, Vec3::ONE + motion, false),
+            )
+        }),
+        (None, _) => {
+            let (motion, snapped) = snapped(motion);
+            if mode == GizmoMode::Scale && 1.0 + motion.min_element() <= 0.0 {
+                drag.cancel(world);
+                return Err(RpcError::invalid_params("scale factors must be positive"));
+            }
+            Some((
+                tool_delta(&drag, mode, basis, motion, Some(basis)),
+                measure(basis * motion, Vec3::ONE + motion, snapped),
+            ))
+        }
+    };
+    let Some((delta, readout)) = step else {
+        drag.cancel(world);
+        return Err(RpcError::invalid_params("`amount` must be positive for scale"));
+    };
+    if !drag.preview(world, delta) {
+        drag.cancel(world);
+        return Err(RpcError::invalid_params("the drag produced a non-finite pose"));
+    }
+    let preview = drag_poses(world, &drag.outcome().moved);
+    let left: Vec<u64> = drag.left().iter().map(|entity| entity.to_bits()).collect();
+    let committed = if cancel {
+        drag.cancel(world);
+        false
+    } else {
+        drag.commit(world, true)
+    };
+    Ok(json!({
+        "canceled": cancel,
+        "committed": committed,
+        "preview": preview,
+        "constraint": constraint_json(constraint),
+        "left": left,
+        "readout": readout.map(|readout| readout.to_json()),
+    }))
+}
+
+/// The `stamps` motions: up to 32 `[x, y, z]` arrays, in the units of `motion`.
+fn stamp_motions(params: &Value) -> Result<Vec<Vec3>, RpcError> {
+    let Some(value) = params.get("stamps").filter(|value| !value.is_null()) else {
+        return Ok(Vec::new());
+    };
+    let items = value
+        .as_array()
+        .filter(|items| items.len() <= 32)
+        .ok_or_else(|| RpcError::invalid_params("`stamps` must be an array of at most 32 motions"))?;
+    items
+        .iter()
+        .map(|item| {
+            vec3_param(&json!({ "stamp": item }), "stamp")?
+                .ok_or_else(|| RpcError::invalid_params("each stamp must be an array of 3 finite numbers"))
+        })
+        .collect()
 }
 
 fn menu_rpc_error(err: &MenuError) -> RpcError {
@@ -541,9 +920,10 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
             MethodSchema {
                 name: "editor.set_snap",
                 tool: "set_snap",
-                description: "The gizmo snap toggle (Ctrl inverts it while held) and its steps: the viewport \
-                    toolbar's Snap toggle and Grid, Angle and Scale menus. Steps are saved to the open \
-                    project's .regia/viewport_snap.ron (saved: its path, or null without a project).",
+                description: "The gizmo's master snap switch (Ctrl inverts it while held), the per-tool switches, \
+                    the power-of-two grid ladder and the steps: the viewport toolbar's Snap toggle and Grid, \
+                    Angle and Scale menus. Steps are saved to the open project's .regia/viewport_snap.ron \
+                    (saved: its path, or null without a project); the switches are session state.",
                 params: &[
                     ParamSchema {
                         name: "enabled",
@@ -569,8 +949,38 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                         required: false,
                         description: "Scale step (> 0).",
                     },
+                    ParamSchema {
+                        name: "grid_snap",
+                        kind: "boolean",
+                        required: false,
+                        description: "Translation drags snap to the grid step while snap is on.",
+                    },
+                    ParamSchema {
+                        name: "angle_snap",
+                        kind: "boolean",
+                        required: false,
+                        description: "Rotation drags snap to the angle step while snap is on.",
+                    },
+                    ParamSchema {
+                        name: "scale_snap",
+                        kind: "boolean",
+                        required: false,
+                        description: "Scale drags snap to the scale step while snap is on.",
+                    },
+                    ParamSchema {
+                        name: "power_of_two",
+                        kind: "boolean",
+                        required: false,
+                        description: "Grid steps move along powers of two; on rounds the grid step to the nearest one.",
+                    },
+                    ParamSchema {
+                        name: "grid_step",
+                        kind: "string",
+                        required: false,
+                        description: "double or halve: the grid step one rung up or down its ladder (saved like a step).",
+                    },
                 ],
-                result: "{ enabled, distance, angle_deg, scale, saved }",
+                result: "{ enabled, distance, angle_deg, scale, grid_snap, angle_snap, scale_snap, power_of_two, saved }",
                 mutating: false,
                 permission: Permission::Read,
             },
@@ -626,6 +1036,80 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                 permission: Permission::EditScene,
             },
             gizmo_drag_call as Handler,
+        ),
+        (
+            MethodSchema {
+                name: "editor.gizmo_drag_session",
+                tool: "gizmo_drag_session",
+                description: "Preview and commit or cancel a level gizmo drag, using the same constraint and undo rules as the viewport.",
+                params: &[
+                    P_ENTITIES,
+                    ParamSchema {
+                        name: "active",
+                        kind: "number",
+                        required: false,
+                        description: "Active entity id; defaults to the primary selection.",
+                    },
+                    ParamSchema {
+                        name: "mode",
+                        kind: "string",
+                        required: true,
+                        description: "translate, rotate or scale.",
+                    },
+                    ParamSchema {
+                        name: "space",
+                        kind: "string",
+                        required: false,
+                        description: "Initial space, world (default) or local.",
+                    },
+                    ParamSchema {
+                        name: "constraints",
+                        kind: "array",
+                        required: false,
+                        description: "Up to 32 successive { axis: x|y|z, plane?: boolean } chords. Repeating a chord toggles World and Local.",
+                    },
+                    ParamSchema {
+                        name: "motion",
+                        kind: "array",
+                        required: false,
+                        description: "[x, y, z] motion in the final basis, in meters, rotation-vector degrees, or scale factors minus one. Defaults to zero.",
+                    },
+                    ParamSchema {
+                        name: "amount",
+                        kind: "number",
+                        required: false,
+                        description: "Exact meters, degrees or positive scale factor. Uses the allowed axes and the motion direction.",
+                    },
+                    ParamSchema {
+                        name: "cancel",
+                        kind: "boolean",
+                        required: false,
+                        description: "Restore the starting poses and preserve history after returning the preview.",
+                    },
+                    ParamSchema {
+                        name: "duplicate",
+                        kind: "boolean",
+                        required: false,
+                        description: "Start the preview with copies, as in an Alt-drag.",
+                    },
+                    ParamSchema {
+                        name: "stamps",
+                        kind: "array",
+                        required: false,
+                        description: "Up to 32 [x, y, z] motions, in the units of motion. At each one the copies are left in place and the drag continues with new copies, as an Alt tap does mid-drag. Needs duplicate: true.",
+                    },
+                    ParamSchema {
+                        name: "snap",
+                        kind: "boolean",
+                        required: false,
+                        description: "Round motion and stamps to the gizmo's snap steps, as dragging with snapping on does.",
+                    },
+                ],
+                result: "{ canceled, committed, preview: [{ entity, translation, rotation, scale }], constraint: { axis, plane, space } | null, left: [entity], readout: { kind: distance|angle|factor, value, unit, snapped, text } | null }",
+                mutating: true,
+                permission: Permission::EditScene,
+            },
+            gizmo_drag_session_call as Handler,
         ),
         (
             MethodSchema {
@@ -697,18 +1181,73 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                 name: "editor.set_tool",
                 tool: "set_tool",
                 description: "The viewport tool (ADR-7756): select (Q, no gizmo: a click picks, a drag \
-                    box-selects), translate (W), rotate (E) or scale (R). Without `tool`, reads it.",
-                params: &[ParamSchema {
-                    name: "tool",
-                    kind: "string",
-                    required: false,
-                    description: "select, translate, rotate or scale.",
-                }],
+                    box-selects), translate (W), rotate (E) or scale (R); `cycle` steps translate, \
+                    rotate, scale (Space). Without `tool` or `cycle`, reads it.",
+                params: &[
+                    ParamSchema {
+                        name: "tool",
+                        kind: "string",
+                        required: false,
+                        description: "select, translate, rotate or scale.",
+                    },
+                    ParamSchema {
+                        name: "cycle",
+                        kind: "boolean",
+                        required: false,
+                        description: "Step to the next tool: translate, rotate, scale, translate (select goes to translate).",
+                    },
+                ],
                 result: "{ tool, gizmo }",
                 mutating: false,
                 permission: Permission::Read,
             },
             set_tool as Handler,
+        ),
+        (
+            MethodSchema {
+                name: "editor.modal_transform",
+                tool: "modal_transform",
+                description: "The keyboard transform (Shift+W/E/R): move, rotate or scale the selection \
+                    from the pointer with no handle grabbed. `start` queues it for the active viewport \
+                    pane, which starts it when it next draws; later calls press axis chords, type the \
+                    amount and confirm (one undo step) or cancel. Without parameters, reads the state.",
+                params: &[
+                    ParamSchema {
+                        name: "start",
+                        kind: "string",
+                        required: false,
+                        description: "translate, rotate or scale. Needs a selection; not with the other parameters.",
+                    },
+                    ParamSchema {
+                        name: "constraints",
+                        kind: "array",
+                        required: false,
+                        description: "Up to 32 successive { axis: x|y|z, plane?: boolean } chords, as the X/Y/Z keys (Shift for a plane). Repeating a chord toggles World and Local.",
+                    },
+                    ParamSchema {
+                        name: "amount",
+                        kind: "string",
+                        required: false,
+                        description: "The typed amount (number or numeric string): meters, degrees, or a scale factor; empty clears it.",
+                    },
+                    ParamSchema {
+                        name: "confirm",
+                        kind: "boolean",
+                        required: false,
+                        description: "Commit the preview as one undo step (Enter or a click).",
+                    },
+                    ParamSchema {
+                        name: "cancel",
+                        kind: "boolean",
+                        required: false,
+                        description: "Restore the starting poses (Esc or a right-click).",
+                    },
+                ],
+                result: "{ pending, live, constraint: { axis, plane, space } | null, typed, committed, canceled }",
+                mutating: true,
+                permission: Permission::EditScene,
+            },
+            modal_transform_call as Handler,
         ),
         (
             MethodSchema {

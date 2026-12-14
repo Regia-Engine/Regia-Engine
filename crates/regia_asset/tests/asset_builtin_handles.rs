@@ -450,3 +450,298 @@ fn a_two_asset_reference_cycle_is_reported() {
     assert_eq!(report.cycles, vec![expected]);
     drop((ha, hc));
 }
+
+/// KI-TL-013: two assets that reference each other drop to zero strong handles and unload once
+/// every outside handle drops and the grace period elapses.
+#[test]
+fn a_two_asset_reference_cycle_unloads_to_zero_strong_handles() {
+    let p = Project::new("builtin-cycle-unload");
+    let (a, b) = (AssetId::new_random(), AssetId::new_random());
+    let tag = AssetTypeTag(TypePathHash::of(LINK_TYPE));
+    p.write(a, tag, b.to_string().as_bytes(), &[b]);
+    p.write(b, tag, a.to_string().as_bytes(), &[a]);
+    let mut server = p.server();
+    server.register_loader(LinkLoader);
+    server.set_unload_grace_frames(0);
+
+    let ha = server.load::<Link>(a).expect("a");
+    server.wait_for_loads();
+    assert!(server.is_generic_loaded(a));
+    assert!(server.is_generic_loaded(b));
+    assert_eq!(server.strong_count(a), 2, "caller + b");
+    assert_eq!(server.strong_count(b), 1, "a");
+
+    // While an outside handle exists, update keeps the cycle alive.
+    server.update();
+    assert!(server.is_generic_loaded(a));
+    assert!(server.is_generic_loaded(b));
+
+    // Once the last outside handle drops, update detects and unloads the unreachable cycle.
+    drop(ha);
+    server.update();
+    assert_eq!(
+        server.strong_count(a),
+        0,
+        "cycle member a must drop to zero strong handles"
+    );
+    assert_eq!(
+        server.strong_count(b),
+        0,
+        "cycle member b must drop to zero strong handles"
+    );
+    assert!(!server.is_generic_loaded(a), "cycle member a must unload");
+    assert!(!server.is_generic_loaded(b), "cycle member b must unload");
+    assert!(server.reference_cycles().is_empty());
+}
+
+/// KI-TL-013: `unload_cycles` immediately unloads unreachable cycles while keeping cycles still
+/// reached by an outside handle or parent asset, and reviving a cycle during its grace cancels
+/// the pending unload for every member.
+#[test]
+fn unload_cycles_collects_unreachable_cycles_and_keeps_reachable_ones() {
+    let p = Project::new("builtin-cycle-explicit");
+    let (a, b, c, d, parent) = (
+        AssetId::new_random(),
+        AssetId::new_random(),
+        AssetId::new_random(),
+        AssetId::new_random(),
+        AssetId::new_random(),
+    );
+    let tag = AssetTypeTag(TypePathHash::of(LINK_TYPE));
+    p.write(a, tag, b.to_string().as_bytes(), &[b]);
+    p.write(b, tag, a.to_string().as_bytes(), &[a]);
+    p.write(c, tag, d.to_string().as_bytes(), &[d]);
+    p.write(d, tag, c.to_string().as_bytes(), &[c]);
+    p.write(parent, tag, c.to_string().as_bytes(), &[c]);
+
+    let mut server = p.server();
+    server.register_loader(LinkLoader);
+    server.set_unload_grace_frames(5);
+
+    let ha = server.load::<Link>(a).expect("a");
+    let hp = server.load::<Link>(parent).expect("parent");
+    server.wait_for_loads();
+    drop(ha);
+
+    // Grace revival: frame 1 schedules a and b; loading a again on frame 2 revives both.
+    server.update();
+    assert!(server.is_pending_unload(a));
+    assert!(server.is_pending_unload(b));
+    let ha2 = server.load::<Link>(a).expect("revive a");
+    server.update();
+    assert!(!server.is_pending_unload(a));
+    assert!(!server.is_pending_unload(b));
+    assert!(server.unload_cycles().is_empty(), "both cycles are reachable");
+
+    // Drop a again: explicit `unload_cycles` collects {a, b} immediately without waiting grace,
+    // while {c, d} stays loaded because `parent` still reaches it.
+    drop(ha2);
+    let collected = server.unload_cycles();
+    let mut want = vec![a, b];
+    want.sort_unstable();
+    assert_eq!(collected, vec![want]);
+    assert_eq!(server.strong_count(a), 0);
+    assert_eq!(server.strong_count(b), 0);
+    assert!(!server.is_generic_loaded(a));
+    assert!(!server.is_generic_loaded(b));
+    assert!(server.is_generic_loaded(c));
+    assert!(server.is_generic_loaded(d));
+
+    // Once `parent` drops and unloads, {c, d} becomes unreachable and unloads too.
+    server.set_unload_grace_frames(0);
+    drop(hp);
+    server.update(); // unloads parent and schedules {c, d}
+    server.update(); // unloads {c, d}
+    assert_eq!(server.strong_count(c), 0);
+    assert_eq!(server.strong_count(d), 0);
+    assert!(!server.is_generic_loaded(c));
+    assert!(!server.is_generic_loaded(d));
+}
+
+/// Counts `asset_cycle_check` spans opened on the current thread.
+#[derive(Clone)]
+struct CycleScanCounter {
+    count: Arc<std::sync::atomic::AtomicUsize>,
+    next_id: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl CycleScanCounter {
+    fn new() -> (Self, Arc<std::sync::atomic::AtomicUsize>) {
+        let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        (
+            Self {
+                count: Arc::clone(&count),
+                next_id: Arc::new(std::sync::atomic::AtomicU64::new(1)),
+            },
+            count,
+        )
+    }
+}
+
+impl tracing::Subscriber for CycleScanCounter {
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        metadata.name() == "asset_cycle_check"
+    }
+
+    fn new_span(&self, attrs: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        if attrs.metadata().name() == "asset_cycle_check" {
+            self.count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        tracing::span::Id::from_u64(self.next_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+    }
+
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, _: &tracing::Event<'_>) {}
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+/// KI-TL-013 steady-state performance regression: a live reachable cycle must scan at most once
+/// per `update` after a graph or strong-count change, and perform zero scans on unchanged steady
+/// frames. Reviving a cycle during grace via `WeakAssetHandle::upgrade` must also be observed.
+#[test]
+fn a_live_reachable_cycle_does_not_rescan_on_steady_updates() {
+    use std::sync::atomic::Ordering;
+
+    let p = Project::new("builtin-cycle-steady");
+    let (a, b) = (AssetId::new_random(), AssetId::new_random());
+    let tag = AssetTypeTag(TypePathHash::of(LINK_TYPE));
+    p.write(a, tag, b.to_string().as_bytes(), &[b]);
+    p.write(b, tag, a.to_string().as_bytes(), &[a]);
+
+    let mut server = p.server();
+    server.register_loader(LinkLoader);
+    server.set_unload_grace_frames(4);
+
+    let ha = server.load::<Link>(a).expect("a");
+    let weak_a = ha.downgrade();
+    server.wait_for_loads();
+    assert_eq!(server.reference_cycles().len(), 1);
+
+    let (subscriber, scans) = CycleScanCounter::new();
+    tracing::subscriber::with_default(subscriber, || {
+        // First update after the load settles: at most one scan (never two).
+        server.update();
+        let after_load = scans.swap(0, Ordering::Relaxed);
+        assert!(
+            after_load <= 1,
+            "first update after loading a cycle ran {after_load} scans; expected at most 1"
+        );
+
+        // Steady frames with no loads, unloads, or handle drops must perform zero cycle scans.
+        for _ in 0..10 {
+            server.update();
+        }
+        assert_eq!(
+            scans.swap(0, Ordering::Relaxed),
+            0,
+            "steady frames with an unchanged live cycle must not rescan"
+        );
+
+        // Dropping the outside handle changes strong counts: exactly one scan schedules the cycle.
+        drop(ha);
+        server.update();
+        assert_eq!(
+            scans.swap(0, Ordering::Relaxed),
+            1,
+            "releasing the outside handle should trigger exactly one cycle scan"
+        );
+        assert!(server.is_pending_unload(a));
+        assert!(server.is_pending_unload(b));
+
+        // Counting down grace without graph changes must not rescan.
+        server.update();
+        assert_eq!(
+            scans.swap(0, Ordering::Relaxed),
+            0,
+            "unchanged grace countdown frame must not rescan"
+        );
+
+        // Reviving through WeakAssetHandle::upgrade (without calling AssetServer::load) must
+        // dirty the scan so both cycle members leave pending unload.
+        let revived = weak_a.upgrade().expect("weak upgrade while cycle holds a");
+        server.update();
+        assert_eq!(
+            scans.swap(0, Ordering::Relaxed),
+            1,
+            "weak-to-strong revival should trigger one cycle scan"
+        );
+        assert!(!server.is_pending_unload(a));
+        assert!(!server.is_pending_unload(b));
+
+        // Back to steady frames: zero scans again.
+        for _ in 0..5 {
+            server.update();
+        }
+        assert_eq!(scans.swap(0, Ordering::Relaxed), 0);
+
+        // Drop for good with zero grace: one scan schedules and unloads both members.
+        server.set_unload_grace_frames(0);
+        drop(revived);
+        server.update();
+        assert_eq!(scans.swap(0, Ordering::Relaxed), 1);
+    });
+
+    assert_eq!(server.strong_count(a), 0);
+    assert_eq!(server.strong_count(b), 0);
+    assert!(!server.is_generic_loaded(a));
+    assert!(!server.is_generic_loaded(b));
+}
+
+/// ADR-11555 follow-up: cloning a handle held inside a cycle member (reached through the public
+/// typed store, with no `load` or weak upgrade) makes the cycle reachable again. The clone must
+/// count as a handle change, so the next update rescans and cancels the cycle's pending unload
+/// instead of unloading an asset an outside handle still holds.
+#[test]
+fn cloning_a_handle_out_of_a_pending_cycle_cancels_its_unload() {
+    let p = Project::new("builtin-cycle-clone");
+    let (a, b) = (AssetId::new_random(), AssetId::new_random());
+    let tag = AssetTypeTag(TypePathHash::of(LINK_TYPE));
+    p.write(a, tag, b.to_string().as_bytes(), &[b]);
+    p.write(b, tag, a.to_string().as_bytes(), &[a]);
+
+    let mut server = p.server();
+    server.register_loader(LinkLoader);
+    server.set_unload_grace_frames(3);
+
+    let ha = server.load::<Link>(a).expect("a");
+    server.wait_for_loads();
+    server.update();
+    drop(ha);
+    server.update();
+    assert!(server.is_pending_unload(a), "the unreachable cycle is scheduled");
+    assert!(server.is_pending_unload(b), "the unreachable cycle is scheduled");
+
+    // b's asset holds a strong handle to a: clone it out through the public store.
+    let outside_a = {
+        let store = server.assets::<Link>().expect("Link store");
+        let slot = store.handle_for_id(b).expect("b is loaded");
+        let link_b = store.get(&slot).expect("b's asset");
+        link_b._deps[0].clone()
+    };
+    assert_eq!(outside_a.id(), a);
+
+    for _ in 0..6 {
+        server.update();
+    }
+    assert!(
+        server.is_generic_loaded(a),
+        "a is held by an outside clone and must stay loaded"
+    );
+    assert!(
+        server.is_generic_loaded(b),
+        "b is reached from a and must stay loaded"
+    );
+    assert!(!server.is_pending_unload(a));
+    assert!(!server.is_pending_unload(b));
+    assert!(server.get(&outside_a).is_some());
+
+    // Dropping the clone makes the cycle unreachable again; it unloads after the grace.
+    drop(outside_a);
+    for _ in 0..6 {
+        server.update();
+    }
+    assert!(!server.is_generic_loaded(a));
+    assert!(!server.is_generic_loaded(b));
+}

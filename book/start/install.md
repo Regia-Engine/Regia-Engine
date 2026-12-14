@@ -32,9 +32,24 @@ the first time you run `cargo` inside the checkout. Rustup also adds the Android
 A distribution `rustc` builds the desktop targets if its version matches, but cannot add
 Android targets.
 
-## 2. A GPU driver with Vulkan (or DX12 on Windows)
+On Linux and macOS, rustup's installer is one command; it installs for your user only, with no
+administrator rights. `--default-toolchain none` skips the default toolchain, because the engine's
+`rust-toolchain.toml` names the one to fetch, and the second line puts `cargo` on `PATH` in this
+terminal (new terminals get it from your shell profile):
 
-The renderer uses Vulkan on Linux and Android, and DX12 or Vulkan on Windows. It never falls back
+```sh,clean-machine=rustup
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none
+. "$HOME/.cargo/env"
+```
+
+The command needs `curl`, which some minimal installs lack (`sudo apt install curl`,
+`sudo dnf install curl` or `sudo pacman -S curl`). On a machine with no C compiler yet, the installer
+warns that no default linker (`cc`) was found; the packages in § 2 install it. On Windows, run
+`rustup-init.exe` from [rustup.rs](https://rustup.rs) instead.
+
+## 2. Native build tools and graphics
+
+The renderer uses Vulkan on Linux and Android, DX12 or Vulkan on Windows, and Metal on macOS. It never falls back
 to OpenGL. On Linux, install your distribution's Vulkan driver (Mesa's RADV/ANV, or the NVIDIA
 driver) and `vulkan-tools` so `vulkaninfo` can confirm it. Without a GPU, Mesa's `lavapipe`
 software driver runs every headless test, slowly; it is what the engine's golden images are
@@ -60,6 +75,20 @@ Optional, for diagnostics: `vulkaninfo` (so `regia doctor` can describe the driv
 | Arch | `sudo pacman -S --needed vulkan-tools spirv-tools` |
 
 To run a game without a display (a server, CI), also install `xvfb` and start it under `xvfb-run`.
+
+On macOS, use Apple Silicon (M1 or later) with macOS 13 or newer. Install the Xcode command-line
+tools for the Apple linker and build utilities, then add the native Rust target from the engine
+folder:
+
+```sh,clean-machine=macos-tools
+xcode-select --install
+rustup target add aarch64-apple-darwin
+```
+
+Metal comes with macOS; no Vulkan driver is needed. Build the tools in § 3 on the Mac itself.
+The packaging step also runs on a Mac and uses the system's `codesign` and `hdiutil`; an Apple
+Developer account is not required for the current ad-hoc-signed packages. See
+[macOS](../user-guide/macos.md) for the package layout and signing status.
 
 ## 3. Build the tools
 
@@ -108,10 +137,22 @@ warning; `target/` is ignored.
 
 ## 4. Check the machine
 
-For desktop development on Linux (on Windows, `--platform windows`):
+For desktop development, choose the command for your host:
 
 ```sh,walkthrough=doctor
 regia doctor --platform linux
+```
+
+On Windows:
+
+```powershell
+regia doctor --platform windows
+```
+
+On the Mac:
+
+```sh,clean-machine=macos-doctor
+regia doctor --platform macos
 ```
 
 Plain `regia doctor` also checks the Android tools of § 5, so on a machine without them it reports
@@ -142,9 +183,9 @@ covered in [Packaging](../user-guide/packaging.md).
 
 ## 6. Windows notes
 
-Windows builds need the MSVC toolchain (Visual Studio Build Tools with the C++ workload). The
-engine is developed on Linux and verified on Windows in a virtual machine; both are supported
-targets, and every change is built for Windows.
+Windows builds need the MSVC toolchain (Visual Studio Build Tools with the C++ workload).
+Use a native Windows machine to verify the packaged game's graphics, input and window behavior;
+a successful cross-build alone does not check those runtime paths.
 
 ## 7. Optional tools
 

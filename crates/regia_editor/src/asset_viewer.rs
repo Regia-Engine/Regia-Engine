@@ -830,6 +830,8 @@ pub struct AssetViewerState {
     pub lightmap_atlas: Option<(LightmapUvPreview, Option<egui::TextureHandle>)>,
     /// Animation playback (clip, time, paused; ADR-7788).
     pub anim: AnimViewerState,
+    /// The texture viewer's Cut into sprites form (`crate::sprite_cut`, ADR-13237).
+    pub sprite_cut: crate::sprite_cut::SpriteCutForm,
 }
 
 impl AssetViewerState {
@@ -1182,6 +1184,7 @@ pub fn asset_viewer_panel(
                     }
                 }
             }
+            crate::sprite_cut::form_ui(ui, &mut state.sprite_cut, base.width, base.height);
         }
         Loaded::Sound(sound) => {
             ui.horizontal(|ui| {
@@ -2190,6 +2193,13 @@ pub fn run_helper_requests(ctx: &egui::Context, state: &mut AssetViewerState, wo
             },
         };
         state.helper_toast = Some(toast);
+    }
+    if std::mem::take(&mut state.sprite_cut.requested) {
+        let toast = match (&state.path, &state.loaded) {
+            (Some(path), Loaded::Texture(_)) => crate::sprite_cut::run_form(world, path, &state.sprite_cut),
+            _ => tr!("ed-asset-viewer-sprite-cut-no-texture", "open a texture first"),
+        };
+        state.sprite_cut.toast = Some(toast);
     }
 }
 

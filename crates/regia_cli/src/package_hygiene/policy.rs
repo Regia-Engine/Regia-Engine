@@ -338,9 +338,40 @@ pub(super) struct Matcher {
     pub regex: Regex,
     pub capture: bool,
     pub kind: MatchKind,
+    /// Bounded streaming form of an unbounded built-in signature (KI-TL-031, ADR-11422).
+    pub form: Option<StreamForm>,
+}
+
+/// A bounded regex that matches at exactly the start offsets of its unbounded signature, for
+/// inputs where `doubt` does not match. `doubt` matches wherever the signature could start a
+/// match the form is too narrow to see; the scan then reports `not_proven`, never absent.
+pub(super) struct StreamForm {
+    pub regex: Regex,
+    pub width: usize,
+    pub doubt: Option<(Regex, usize)>,
 }
 
 impl Matcher {
+    /// Window width when unbounded rules may stream through bounded forms: the rule's own
+    /// stream width, or its form's (and doubt's) width. `None` when it has neither.
+    pub fn form_width(&self) -> Option<usize> {
+        self.stream_width().or_else(|| {
+            let form = self.form.as_ref()?;
+            Some(form.width.max(form.doubt.as_ref().map_or(0, |(_, width)| *width)))
+        })
+    }
+
+    /// First start offset of the bounded form in one window.
+    pub fn find_form(&self, bytes: &[u8]) -> Option<usize> {
+        self.form.as_ref()?.regex.find(bytes).map(|hit| hit.start())
+    }
+
+    /// First start offset of the form's doubt pattern in one window.
+    pub fn find_doubt(&self, bytes: &[u8]) -> Option<usize> {
+        let (doubt, _) = self.form.as_ref()?.doubt.as_ref()?;
+        doubt.find(bytes).map(|hit| hit.start())
+    }
+
     pub fn offset(&self, bytes: &[u8]) -> Option<usize> {
         if self.capture {
             self.regex.captures(bytes)?.get(1).map(|m| m.start())
@@ -510,7 +541,16 @@ fn matcher(budget: &mut Budget, request: MatcherRequest<'_>) -> Result<Matcher, 
     }
     // Charge the reservation before `build`, and do not compile a rule that would pass the
     // aggregate cap. `size_limit` stays the per-rule ceiling.
-    let reserved = if request.literal {
+    // Patterns this module owns charge their computed program size (KI-TL-021); project rules
+    // keep the length-based estimate.
+    let owned = if request.unicode {
+        None
+    } else {
+        owned_reservation(request.pattern, request.insensitive)
+    };
+    let reserved = if let Some(bytes) = owned {
+        budget.reserve(bytes)
+    } else if request.literal {
         budget.reserve_literal(request.pattern.len())
     } else {
         budget.reserve_regex(request.pattern.len())
@@ -534,7 +574,97 @@ fn matcher(budget: &mut Budget, request: MatcherRequest<'_>) -> Result<Matcher, 
         regex,
         capture: request.capture,
         kind: request.kind,
+        form: None,
     })
+}
+
+/// Compiles the bounded form (and doubt pattern) of a built-in signature, charging each
+/// computed reservation (KI-TL-031, KI-TL-021).
+fn stream_form(budget: &mut Budget, id: &str, form: &BuiltinForm) -> Result<StreamForm, AuditError> {
+    let compile = |budget: &mut Budget, pattern: &'static str| -> Result<(Regex, usize), AuditError> {
+        let width = bounded_width(pattern, false).ok_or_else(|| AuditError::config(id))?;
+        let matcher = matcher(
+            budget,
+            MatcherRequest {
+                id: id.to_owned(),
+                pattern,
+                unicode: false,
+                insensitive: form.insensitive,
+                capture: false,
+                kind: MatchKind::Bounded { width },
+                literal: false,
+            },
+        )?;
+        Ok((matcher.regex, width))
+    };
+    let (regex, width) = compile(budget, form.form)?;
+    let doubt = match form.doubt {
+        Some(pattern) => Some(compile(budget, pattern)?),
+        None => None,
+    };
+    Ok(StreamForm { regex, width, doubt })
+}
+
+/// Smallest regex `size_limit` under which `pattern` compiles with this module's builder: the
+/// compiled program's size as the regex crate accounts it. `None` when it does not compile at
+/// the per-rule cap. A binary search over the limit; compilation is monotone in it.
+pub(super) fn program_bytes(pattern: &str, insensitive: bool) -> Option<u64> {
+    let builds = |limit: usize| {
+        RegexBuilder::new(pattern)
+            .unicode(false)
+            .case_insensitive(insensitive)
+            .size_limit(limit)
+            .dfa_size_limit(PER_RULE_SIZE_LIMIT)
+            .build()
+            .is_ok()
+    };
+    if !builds(PER_RULE_SIZE_LIMIT) {
+        return None;
+    }
+    let (mut low, mut high) = (0usize, PER_RULE_SIZE_LIMIT);
+    while high - low > 1 {
+        let mid = low + (high - low) / 2;
+        if builds(mid) {
+            high = mid;
+        } else {
+            low = mid;
+        }
+    }
+    Some(high as u64)
+}
+
+/// Every pattern this module owns (built-in signatures, their forms and doubts, the e-mail and
+/// key-file rules) with its case flag.
+fn owned_patterns() -> Vec<(&'static str, bool)> {
+    let mut out = Vec::new();
+    for (_, pattern) in SECRET_PATTERNS {
+        out.push((*pattern, false));
+    }
+    for (_, form) in SECRET_FORMS {
+        out.push((form.form, form.insensitive));
+        if let Some(doubt) = form.doubt {
+            out.push((doubt, form.insensitive));
+        }
+    }
+    out.push((EMAIL_PATTERN, false));
+    out.push((KEY_FILE_PATTERN, true));
+    out
+}
+
+/// Computed reservation of an owned pattern, cached for the process (KI-TL-021). `None` for a
+/// pattern this module does not own; those keep the length-based estimate.
+pub(super) fn owned_reservation(pattern: &str, insensitive: bool) -> Option<u64> {
+    static TABLE: std::sync::OnceLock<Vec<(&'static str, bool, Option<u64>)>> = std::sync::OnceLock::new();
+    let table = TABLE.get_or_init(|| {
+        owned_patterns()
+            .into_iter()
+            .map(|(pattern, insensitive)| (pattern, insensitive, program_bytes(pattern, insensitive)))
+            .collect()
+    });
+    table
+        .iter()
+        .find(|(owned, flag, _)| *owned == pattern && *flag == insensitive)
+        .and_then(|(_, _, bytes)| *bytes)
 }
 
 fn limit_rejected(value: u64) -> bool {
@@ -888,7 +1018,7 @@ impl Compiled {
         }
         if policy.scan_secrets {
             for (id, pattern) in SECRET_PATTERNS {
-                raw.push(matcher(
+                let mut compiled = matcher(
                     &mut budget,
                     MatcherRequest {
                         id: (*id).into(),
@@ -899,7 +1029,11 @@ impl Compiled {
                         kind: MatchKind::Unbounded,
                         literal: false,
                     },
-                )?);
+                )?;
+                if let Some((_, form)) = SECRET_FORMS.iter().find(|(name, _)| name == id) {
+                    compiled.form = Some(stream_form(&mut budget, id, form)?);
+                }
+                raw.push(compiled);
                 effective_rules.push(builtin_rule(id));
             }
         }
@@ -1026,6 +1160,28 @@ const KEY_FILE_PATTERN: &str = r"(?:^|/)(?:dev\.key|id_(?:rsa|dsa|ecdsa|ed25519)
 struct CompiledRule {
     matcher: Matcher,
     term: bool,
+}
+
+/// Index of the first allowance that would bind a positional legacy rule by list index: the
+/// policy uses the legacy lists (no explicit rules), the allowance stores no `definition` digest,
+/// and it names a positional legacy rule (`forbidden_string_<n>`, `forbidden_pattern_<n>`, or
+/// `deny_term_<n>`) (KI-TL-021).
+pub(super) fn index_bound_allowance(policy: &Policy) -> Option<usize> {
+    if !policy.rules.is_empty() || !lists_present(policy) {
+        return None;
+    }
+    policy
+        .allow
+        .iter()
+        .position(|allowance| allowance.definition.is_none() && is_positional_legacy_id(&allowance.rule))
+}
+
+fn is_positional_legacy_id(id: &str) -> bool {
+    let suffix = id
+        .strip_prefix("forbidden_string_")
+        .or_else(|| id.strip_prefix("forbidden_pattern_"))
+        .or_else(|| id.strip_prefix("deny_term_"));
+    suffix.is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit()))
 }
 
 fn allow_error(index: usize) -> AuditError {
@@ -1302,6 +1458,14 @@ fn policy_digest(policy: &Policy, effective: &EffectivePolicy) -> String {
     format!("b3:{}", hasher.finalize().to_hex())
 }
 
+/// The built-in signatures, for the form-equivalence and reservation tests.
+#[cfg(test)]
+pub(super) const SECRET_PATTERNS_FOR_TESTS: &[(&str, &str)] = SECRET_PATTERNS;
+
+/// The key-file name rule, for the reservation test.
+#[cfg(test)]
+pub(super) const KEY_FILE_PATTERN_FOR_TESTS: &str = KEY_FILE_PATTERN;
+
 // Signatures describe secret-shaped data, not validity or ownership of credentials.
 const SECRET_PATTERNS: &[(&str, &str)] = &[
     (
@@ -1322,6 +1486,79 @@ const SECRET_PATTERNS: &[(&str, &str)] = &[
     (
         "secret_bot_token",
         r"[Bb]ot [A-Za-z0-9_-]{24}\.[A-Za-z0-9_-]{6}\.[A-Za-z0-9_-]+",
+    ),
+];
+
+/// Bounded streaming form of one built-in signature (KI-TL-031, ADR-11422).
+pub(super) struct BuiltinForm {
+    /// Matches at exactly the signature's start offsets whenever `doubt` has no match.
+    pub form: &'static str,
+    /// Matches wherever the signature can start a match wider than `form` covers.
+    pub doubt: Option<&'static str>,
+    /// Compile case-insensitively (the signature's inline `(?i)`).
+    pub insensitive: bool,
+}
+
+/// Forms of `SECRET_PATTERNS`, same ids and order. A trailing `{n,}`, `+` or `*` only extends a
+/// match, so its minimum keeps every start offset. The two signatures with an unbounded run in
+/// the middle cap that run and add a doubt pattern: an uncapped match implies a run longer than
+/// the cap, which the doubt pattern sees (the derivation is in ADR-11422).
+pub(super) const SECRET_FORMS: &[(&str, BuiltinForm)] = &[
+    (
+        "secret_private_key",
+        BuiltinForm {
+            form: r"-----BEGIN (?:[A-Z0-9]{1,64} ){0,32}PRIVATE KEY(?: BLOCK)?-----",
+            doubt: Some(r"-----BEGIN [A-Z0-9 ]{65}"),
+            insensitive: false,
+        },
+    ),
+    (
+        "secret_webhook",
+        BuiltinForm {
+            form: r"(?:https?://)?(?:discord(?:app)?\.com/api/webhooks/[0-9]|hooks\.slack\.com/services/[A-Za-z0-9]{1,64}/[A-Za-z0-9]{1,64}/[A-Za-z0-9])",
+            doubt: Some(r"hooks\.slack\.com/services/(?:[A-Za-z0-9]{65}|[A-Za-z0-9]{1,64}/[A-Za-z0-9]{65})"),
+            insensitive: true,
+        },
+    ),
+    (
+        "secret_aws_access_key",
+        BuiltinForm {
+            form: r"(?:AKIA|ASIA)[A-Z0-9]{16}",
+            doubt: None,
+            insensitive: false,
+        },
+    ),
+    (
+        "secret_github_token",
+        BuiltinForm {
+            form: r"(?:gh[pousr]_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{22})",
+            doubt: None,
+            insensitive: false,
+        },
+    ),
+    (
+        "secret_api_key",
+        BuiltinForm {
+            form: r"sk-[A-Za-z0-9_-]{20}",
+            doubt: None,
+            insensitive: false,
+        },
+    ),
+    (
+        "secret_slack_token",
+        BuiltinForm {
+            form: r"xox[abp]-[A-Za-z0-9-]{10}",
+            doubt: None,
+            insensitive: false,
+        },
+    ),
+    (
+        "secret_bot_token",
+        BuiltinForm {
+            form: r"[Bb]ot [A-Za-z0-9_-]{24}\.[A-Za-z0-9_-]{6}\.[A-Za-z0-9_-]",
+            doubt: None,
+            insensitive: false,
+        },
     ),
 ];
 

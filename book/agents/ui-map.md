@@ -7,25 +7,28 @@ filters (`node`, `name`, `text`, `class`, `type`, `state`) that most methods sha
 
 Guide topic: `agent.guide {"topic": "ui"}`.
 
-## Reads (always allowed)
+## Reads (permission `read`)
+
+These methods do not change state, and their permission is `read`: granted by default, still allowed under
+`read_only = true`, and denied with `F0012` when an explicit `.regia/agent.toml` `permissions` list omits `read`.
+The report actions of `ui.layers` (`list`), `ui.list` (`info`, `items`), `ui.tween` (`query`) and `ui.accessibility`
+(no parameters) are not in this table: those methods need `edit_scene` for every action, so `read_only = true` denies
+them with `F0012` (see Writes).
 
 | Method | Returns | Page |
 |---|---|---|
 | `ui.query` | Matching nodes: rect, clip, text, states, value, `focus_visible` | [Runtime UI](ui.md) |
 | `ui.state` | Focus, input mode, scale, locale, pointer, node count, `focus_ring` | [Runtime UI](ui.md), [focus ring](ui-focus-ring.md) |
-| `ui.layers` (`list`) | The input layer stack | [Input and layers](ui-input.md) |
 | `ui.shortcuts` | Registered shortcuts and their conflicts | [Shortcuts](ui-shortcuts.md) |
 | `ui.menu` | The entries of a menu bar, popup menu, context menu or dropdown | [Popups and menus](ui-menus.md) |
 | `ui.text_state` | Caret, selection, scroll, undo state of a text field | [Text fields](ui-text-input.md) |
 | `ui.theme_list`, `ui.theme_get`, `ui.theme_preview` | Themes, the resolved tokens or widget look, an offscreen screenshot of a page in a theme | [Themes](ui-theme.md) |
 | `ui.theme_lint` | Contrast, unknown keys and touch-size findings | [Themes](ui-theme.md) |
-| `ui.list` (`info`, `items`) | A list's range, rows, selection, headers | [Lists](ui-list.md) |
-| `ui.tween` (`query`) | Running tweens | [Tweens](ui-animation.md) |
-| `ui.accessibility` (no parameters) | Text scale, reduced motion, high contrast, locale | [Accessibility](ui-accessibility.md) |
 | `editor.theme_panel_state`, `editor.theme_panel_lint` | The editor's theme draft | [Theme panel](ui-theme-panel.md) |
 | `ui.nav_graph`, `ui.nav_lint` | The focus graph of the active scope; its unreachable nodes, dead ends and dead links | [Navigation](ui-navigation.md) |
 | `ui.text_shape` | How a text node (or a given string) shapes: lines, direction, glyph runs | [Text shaping](ui-text.md) |
 | `ui.a11y_tree` | The accessibility tree a screen reader sees | [Accessibility tree](ui-a11y.md) |
+| `ui.a11y_platform_tree` | The tree the screen-reader OS bridge sent to the platform (AccessKit roles, actions, states) | [Screen-reader OS bridge](ui-a11y-platform.md) |
 | `ui.icons` | The icon atlas, its sheets and the icon nodes | [Icons](ui-icons.md) |
 | `ui.glyph_atlas` | The glyph atlas: pages, recycles, glyphs not drawn (thrash) | [Glyph atlas](ui-glyph-atlas.md) |
 | `ui.resolve` | One localization message formatted in a locale, touching no node | [Runtime UI](ui.md) |
@@ -51,12 +54,13 @@ Guide topic: `agent.guide {"topic": "ui"}`.
 | `ui.text_select` | Sets caret and selection | [Text fields](ui-text-input.md) |
 | `ui.open_popup`, `ui.close_popup`, `ui.menu_activate` | Popups and menu items | [Popups and menus](ui-menus.md) |
 | `ui.shortcut_trigger`, `ui.shortcut_contexts` | Fire an action; switch contexts | [Shortcuts](ui-shortcuts.md) |
-| `ui.list` (`select`, `scroll_to`), `ui.scroll_to` | Selection and scrolling | [Lists](ui-list.md) |
-| `ui.tween` (`start`, `show`, `hide`, `stop`, `set_transform`) | Animate or move a node | [Tweens](ui-animation.md) |
-| `ui.layers` (`push`, `pop`) | Push or pop an input layer | [Input and layers](ui-input.md) |
-| `ui.accessibility` (with parameters) | Changes the accessibility settings | [Accessibility](ui-accessibility.md) |
+| `ui.list` (`info`, `items`, `select`, `scroll_to`), `ui.scroll_to` | A list's range, rows, selection and headers; selection and scrolling | [Lists](ui-list.md) |
+| `ui.tween` (`query`, `start`, `show`, `hide`, `stop`, `set_transform`) | Running tweens; animate or move a node | [Tweens](ui-animation.md) |
+| `ui.layers` (`list`, `push`, `pop`) | The input layer stack; push or pop an input layer | [Input and layers](ui-input.md) |
+| `ui.accessibility` | Reports (no parameters) or changes the accessibility settings: text scale, reduced motion, high contrast, locale | [Accessibility](ui-accessibility.md) |
 | `ui.theme_set`, `ui.theme_select`, `ui.theme_reload` | Edit, switch, reload themes | [Themes](ui-theme.md) |
 | `editor.theme_panel_open`, `editor.theme_panel_set`, `editor.theme_panel_save` | Edit and save a theme file in the editor | [Theme panel](ui-theme-panel.md) |
+| `editor.theme_panel_generate` | Build a whole theme from base color, accent, contrast, border width and corner radius | [Theme panel](ui-theme-panel.md#generate-a-theme) |
 | `ui.nav_move` | One navigation press through the focus graph | [Navigation](ui-navigation.md) |
 | `ui.scroll` | Read, scroll or fling a scroll view | [Scroll views](ui-scroll.md) |
 | `ui.lobby_list`, `ui.scoreboard`, `ui.radar`, `ui.world_markers`, `ui.target_bracket` | Read or steer the game widgets | [Game widgets](ui-game-widgets.md) |
@@ -66,7 +70,6 @@ Guide topic: `agent.guide {"topic": "ui"}`.
 | `ui.set_locale` | Switch the active locale | [Runtime UI](ui.md) |
 | `ui.a11y_announce` | Say a message through the screen-reader hook (permission `play`) | [Accessibility tree](ui-a11y.md) |
 | `ui.a11y_act` | Do what a screen reader's request would: press, raise, lower, set text, focus, close, scroll (permission `play`) | [Accessibility tree](ui-a11y.md) |
-| `ui.a11y_platform_tree` | The tree the screen-reader OS bridge sent to the platform (AccessKit roles, actions, states) | [Screen-reader OS bridge](ui-a11y-platform.md) |
 | `ui.a11y_platform_connect` | Simulate a screen reader connecting or leaving (permission `play`) | [Screen-reader OS bridge](ui-a11y-platform.md) |
 | `ui.a11y_platform_action` | Queue an AccessKit action request as the OS adapter would (permission `play`) | [Screen-reader OS bridge](ui-a11y-platform.md) |
 | `ui.set_target`, `ui.world_click` | Move a root to a window, camera or world target; click a world panel | [Runtime UI](ui.md) |
@@ -84,8 +87,9 @@ Guide topic: `agent.guide {"topic": "ui"}`.
 | `ui.tree`, `ui.data_grid`, `ui.search_box`, `ui.progress_dialog`, `ui.color_picker` | Drive the tree view, data grid, search box, progress dialog and color picker | [Tree view](ui-tree.md), [Data grid](ui-data-grid.md), [Color picker](ui-color-picker.md) |
 | `ui.set_group`, `ui.set_scale_mode` | Group opacity, clip and mask; how UI pixels map to physical pixels | [Group layers](ui-group-layers.md) |
 
-`ui.scroll`, `ui.drag_drop`, `ui.motion`, `ui.theme_mode` and the game widget methods also report state when called with no
-parameters, but they need `edit_scene` even then. In a read-only session a write is refused with `F0012` before anything is queued. `ui.theme_set` with `persist: true`, and
+`ui.layers`, `ui.list`, `ui.tween`, `ui.accessibility`, `ui.scroll`, `ui.drag_drop`, `ui.motion`, `ui.theme_mode` and the
+game widget methods also report state (with no parameters, or the `list`, `info`, `items` and `query` actions), but
+they need `edit_scene` even then, and `read_only = true` denies those reports too. In a read-only session a write is refused with `F0012` before anything is queued. `ui.theme_set` with `persist: true`, and
 `editor.theme_panel_open` from a file and `editor.theme_panel_save`, also need the `assets` permission.
 
 ## Waiting

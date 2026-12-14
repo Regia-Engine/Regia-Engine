@@ -460,6 +460,20 @@ impl ClockFilter {
         })
     }
 
+    /// A new epoch after a multiplayer pause (spec 124 § 7.5 item 3, ADR-11890 item 9): the
+    /// server steps `tick` at local `at_ms` (the resume instant), so the estimate restarts there.
+    /// The tick samples go (they describe the server before it stood still; the next syncs
+    /// re-anchor as after a connect); the round trip, kept by the connection, stays. Not a counted
+    /// resync, and later times are non-decreasing again from the new epoch.
+    pub(crate) fn reanchor(&mut self, tick: u64, at_ms: u64) {
+        let at = at_ms as f64;
+        let value = tick as f64 * self.tick_ms;
+        self.samples.clear();
+        self.target = Some(value - at);
+        self.base_at = at;
+        self.base_value = value;
+    }
+
     /// Estimated server tick at `now_ms` (the tick an input sent now arrives in).
     pub(crate) fn tick(&self, now_ms: u64) -> u64 {
         self.server_ms(now_ms)
@@ -831,6 +845,49 @@ mod tests {
         let err = c.server_ms(20_000).expect("anchored") - 21_000.0;
         assert!((-tick_ms..=1.0).contains(&err), "{err}");
         assert_eq!(c.resyncs(), 0);
+    }
+
+    /// Spec 124 § 7.5 item 3: after a pause the estimate restarts on the resume tick at the resume
+    /// instant (a new epoch, not a counted resync) and follows the syncs after it with no resync.
+    #[test]
+    fn the_clock_filter_reanchors_after_a_pause() {
+        let n = CLOCK_FILTER_SAMPLES as u64;
+        let mut c = ClockFilter::new(60);
+        let tick_ms = 1000.0 / 60.0;
+        let mut now = 0u64;
+        for i in 0..(n * 4) {
+            now = 250 * i;
+            c.on_sync((now as f64 / tick_ms) as u64, now, 0.0);
+        }
+        let paused_at = (now as f64 / tick_ms) as u64;
+        // Ten seconds paused: the server stood still at `paused_at`; the estimate ran on.
+        let resume_ms = now + 10_000;
+        assert!(
+            c.tick(resume_ms) > paused_at + 500,
+            "the estimate ran on through the pause"
+        );
+        let resyncs = c.resyncs();
+        c.reanchor(paused_at + 1, resume_ms);
+        assert_eq!(
+            c.tick(resume_ms),
+            paused_at + 1,
+            "the resume tick at the resume instant"
+        );
+        let mut last = c.server_ms(resume_ms).expect("anchored");
+        for i in 1..=(n * 4) {
+            let at = resume_ms + 250 * i;
+            let tick = paused_at + 1 + (250.0 * i as f64 / tick_ms) as u64;
+            c.on_sync(tick, at, 0.0);
+            let ms = c.server_ms(at).expect("anchored");
+            assert!(ms >= last, "never backward after the epoch: {ms} < {last}");
+            last = ms;
+            assert!(
+                c.tick(at).abs_diff(tick) <= 1,
+                "on the server's tick: {} vs {tick}",
+                c.tick(at)
+            );
+        }
+        assert_eq!(c.resyncs(), resyncs, "a pause is never a counted resync");
     }
 
     /// ADR-11505 (thin-bloat): the clock anchored while the connect's flight stood in a 2 s

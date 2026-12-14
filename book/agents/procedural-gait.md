@@ -130,9 +130,10 @@ steps. The turn thresholds hold for `settle_period` seconds after the last step 
 under a 60 Hz presentation) turns by the same turn steps as one that updates yaw every step; once
 yaw has not changed for `settle_period`, the feet settle with `settle_distance`. A foot whose
 neutral is refused (steeper than `max_slope` from where it stands, no ground, out of reach) and
-whose nearest valid ring foothold is within `settle_distance` of where it stands stays put and
-counts as settled: it is as close to neutral as the ground allows, and stepping would only step in
-place (ADR-10130 keeps this rule).
+whose nearest valid ring foothold is within `settle_distance` of where it stands (or that has no
+valid foothold at all) stays put and counts as settled: it is as close to neutral as the ground
+allows, and stepping would only step in place (ADR-10130 keeps this rule; see "Accepted gait limits"
+below, ADR-11361).
 
 Settings: `settle_distance` and `turn_step_distance` are nonnegative meters, `settle_period` is
 positive seconds, `turn_step_angle` is in `[0, pi]` radians (`pi` leaves only the distance test).
@@ -614,3 +615,63 @@ planted foot slides more than 0.1 mm, no foot target moves farther in a frame th
 replant, a tripod always down, leg tips within 1 mm of their targets) and `--test locomotion_agent`
 (`locomotion_agent_dogfood`, and `locomotion_agent_screenshot` where a Vulkan device exists). The user
 guide's "Legged units: a worked example" walks through the code.
+
+## Accepted gait limits (KI-AN-005, KI-AN-006)
+
+Project ruling O-BD (2026-11-23, ADR-10625): a by-design known issue leaves the list with a book page
+and a decision. The two gait rows below stay by design under ADR-11361. The gait is presentation
+code: it places feet for a body that something else moves, and nothing it computes feeds a
+simulation or a checksum.
+
+### KI-AN-005: a refused neutral foot counts as settled
+
+By design (ADR-11361, keeping the rule of ADR-10130). At idle a foot steps toward its neutral only when it is off neutral (past `settle_distance`, or
+past the turn thresholds while turning) and it has somewhere to go: the neutral itself is a valid
+foothold, or a ring foothold more than `settle_distance` from where the foot stands is. A neutral
+is refused when it is steeper than `max_slope` from where the foot stands, has no ground inside
+`ground_band`, or is beyond `max_reach`. A foot whose neutral is refused and that has
+no valid foothold in its ring, or whose nearest valid ring foothold is within `settle_distance` of where it
+stands, stays planted where it is and counts as settled: `settled` turns true with that foot off
+neutral, and it does not move again until the body moves or the ground under the ring changes.
+Stepping would only lift the foot and put it down in the same place, every settle period. An agent
+check that needs every foot at neutral must compare `feet[i].position` with the neutral; `settled`
+alone means "no foot can get closer". `regia_animation --test gait_by_design`
+(`ki_an_005_a_refused_neutral_foot_stays_and_counts_as_settled`) pins this: a foot whose neutral
+and ring sit on a ledge steeper than `max_slope` holds its plant, the other five settle to neutral,
+and the gait reports `settled`.
+
+The second half of the row (a body yaw written on only some frames stepped the feet more often) is
+fixed, not by design: the turn thresholds hold for `settle_period` after the last step whose yaw
+changed (ADR-10130, see "Stopping and turning in place").
+`regia_animation --test gait_followups` (`a_yaw_updated_every_third_step_steps_no_more_often`)
+turns a driven body at 0.3, 0.6 and 0.8 rad/s for 600 steps with yaw written every step and every
+third step, and the lower-rate yaw takes at most six more lift-offs (one step of each foot).
+
+### KI-AN-006: gait math is presentation only
+
+By design (ADR-11361). The stepper is not a character controller:
+
+- **A refused footstep does not block body travel.** `step_gait` integrates the body from the
+  controls and `step_gait_driven` copies it from your simulation. A refused landing holds the
+  foot's plant and `refused` counts it (see "Ground: layers, holes, cliff edges and reach"); the
+  body keeps going at the same speed. A held foot the body leaves beyond `max_reach` takes a forced
+  step (`forced_steps`) and, with no valid foothold, hangs under its hip. Feet never feed back into
+  horizontal body position, velocity or yaw. Visual body height follows the stance floor through
+  the feet and is a presentation offset.
+  `regia_animation --test gait_by_design` (`ki_an_006_refused_footsteps_do_not_change_body_travel`)
+  walks the same controls over flat ground and over a ledge that refuses landings, and the
+  horizontal body positions, velocities and yaw match bit for bit on every step. Forced feet may
+  subsequently land on the plateau; those landings also leave body travel unchanged.
+- **No cross-slope limit or cross-slope response.** Nothing refuses travel across a slope. With
+  `GaitPosture::UPRIGHT` the body never tilts; other postures pitch and roll it toward the planted
+  feet (see "Posture: body height and tilt"), which is a look, clamped by `max_pitch` and
+  `max_roll`, not a balance controller.
+- **No collision response.** The stepper reads ground through `GaitGround` only. It never queries
+  collision, and a body your host moves into a wall goes into the wall.
+
+Blocking, sliding and falling belong to your simulation (a character controller, physics or
+navigation). Drive the gait from it with `step_gait_driven`, and never derive gameplay from the
+feet: footsteps that matter to gameplay come from the simulation's own cadence (see "Driven by your
+simulation"). No agent method or error code is added for these rows; the checks above use the
+existing `scene.get_entity`, `play.expect` and `play.wait_until` paths (`settled`, `refused`,
+`feet[i].position`, `position`).

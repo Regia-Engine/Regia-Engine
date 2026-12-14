@@ -119,6 +119,7 @@ AssetServer::is_loaded	pub fn is_loaded(&self, _: AssetId) -> bool
 AssetServer::is_pending_unload	pub fn is_pending_unload(&self, _: AssetId) -> bool
 AssetServer::is_pinned	pub fn is_pinned(&self, _: AssetId) -> bool
 AssetServer::is_pushed	pub fn is_pushed(&self, _: AssetId) -> bool
+AssetServer::is_remote_dev_source	pub fn is_remote_dev_source(&self) -> bool
 AssetServer::load	pub fn load<T: Send + Sync + 'static>(&mut self, _: AssetId) -> Result<StrongHandle<T>, AssetLoadError>
 AssetServer::load_content	pub fn load_content<T: Any + Send>(&mut self, _: &str) -> Result<T, AssetLoadError>
 AssetServer::load_content_any	pub fn load_content_any(&mut self, _: &str) -> Result<Box<dyn Any + Send>, AssetLoadError>
@@ -139,6 +140,7 @@ AssetServer::load_with	pub fn load_with<T: Send + Sync + 'static>(&mut self, _: 
 AssetServer::loads_in_flight	pub fn loads_in_flight(&self) -> usize
 AssetServer::locale_chains	pub fn locale_chains(&self) -> &crate::localized::LocaleChains
 AssetServer::manifest_epoch	pub fn manifest_epoch(&self) -> u64
+AssetServer::manifest_snapshot	pub fn manifest_snapshot(&self) -> AssetManifest
 AssetServer::materials	pub fn materials(&self) -> &Assets<CookedStandardMaterial>
 AssetServer::memory_by_type	pub fn memory_by_type(&self) -> Vec<AssetTypeMemory>
 AssetServer::memory_use	pub fn memory_use<T: Send + Sync + 'static>(&self) -> u64
@@ -149,6 +151,7 @@ AssetServer::mounted_pak_names	pub fn mounted_pak_names(&self) -> Vec<String>
 AssetServer::mounted_pak_summaries	pub fn mounted_pak_summaries(&self, _: bool) -> Vec<crate::cooked_pack::PakSummary>
 AssetServer::note_external_load	pub fn note_external_load(&mut self, _: AssetId, _: AssetSource)
 AssetServer::open	pub fn open(_: AssetServerSettings) -> Result<Self, AssetLoadError>
+AssetServer::open_with_source	#[cfg(feature = "dev-assets")] pub fn open_with_source(_: AssetServerSettings, _: crate::dev_source::DevSource) -> Result<Self, AssetLoadError>
 AssetServer::pak_count	pub fn pak_count(&self) -> usize
 AssetServer::path_for_id	pub fn path_for_id(&self, _: AssetId) -> Option<&str>
 AssetServer::path_lookup_count	pub fn path_lookup_count(&self) -> u64
@@ -187,6 +190,7 @@ AssetServer::take_reloaded_dependents	pub fn take_reloaded_dependents(&mut self)
 AssetServer::textures	pub fn textures(&self) -> &Assets<CookedTexture>
 AssetServer::track_external	pub fn track_external(&mut self, _: AssetId)
 AssetServer::unavailable_chunk	pub fn unavailable_chunk(&self, _: AssetId) -> Option<&str>
+AssetServer::unload_cycles	pub fn unload_cycles(&mut self) -> Vec<Vec<AssetId>>
 AssetServer::unload_grace_frames	pub fn unload_grace_frames(&self) -> u32
 AssetServer::unmount_chunk_pak	pub fn unmount_chunk_pak(&mut self, _: &str) -> bool
 AssetServer::update	pub fn update(&mut self)
@@ -231,6 +235,7 @@ AssetTypeTag::image	pub fn image() -> Self
 AssetTypeTag::mesh	pub fn mesh() -> Self
 AssetTypeTag::mesh_legacy_cpu	pub fn mesh_legacy_cpu() -> Self
 AssetTypeTag::model	pub fn model() -> Self
+AssetTypeTag::model_prefab	pub fn model_prefab() -> Self
 AssetTypeTag::prefab_instances	pub fn prefab_instances() -> Self
 AssetTypeTag::standard_material	pub fn standard_material() -> Self
 AssetTypeTag::texture	pub fn texture() -> Self
@@ -529,6 +534,7 @@ FPAK_MAX_ENTRY_BYTES	pub const FPAK_MAX_ENTRY_BYTES: u64
 FPAK_MIN_VERSION	pub const FPAK_MIN_VERSION: u32
 FPAK_VERSION	pub const FPAK_VERSION: u32
 FRACTURE_SETTINGS_KEY	pub const FRACTURE_SETTINGS_KEY: &str
+GEOREFERENCE_SETTINGS_KEY	pub const GEOREFERENCE_SETTINGS_KEY: &str
 GPU_MESH_EXTRAS_MAGIC	pub const GPU_MESH_EXTRAS_MAGIC: [u8; 4]
 GPU_MESH_MIN_VERSION	pub const GPU_MESH_MIN_VERSION: u32
 GPU_MESH_TYPE_PATH	pub const GPU_MESH_TYPE_PATH: &str
@@ -645,6 +651,7 @@ LOD_METRIC_MIGRATED	pub const LOD_METRIC_MIGRATED: u32
 LOD_SCREEN_REFERENCE_HEIGHT	pub const LOD_SCREEN_REFERENCE_HEIGHT: f32
 LOD_UNSET	pub const LOD_UNSET: u8
 LOSSLESS_CLIPS_KEY	pub const LOSSLESS_CLIPS_KEY: &str
+LOSSLESS_CLIP_NAMES_KEY	pub const LOSSLESS_CLIP_NAMES_KEY: &str
 LoadContext	pub struct LoadContext<'a> { .. }
 LoadContext::dependencies	pub fn dependencies(&self) -> impl Iterator<Item = AssetId> + '_
 LoadContext::header	pub fn header(&self) -> &CookedHeader
@@ -771,6 +778,9 @@ META_V3_DROPPED_FRACTURE_KEYS	pub const META_V3_DROPPED_FRACTURE_KEYS: &[&str]
 META_V3_FRACTURE_KEYS	pub const META_V3_FRACTURE_KEYS: &[&str]
 MIP_STREAM_KEY	pub const MIP_STREAM_KEY: &str
 MIP_STREAM_VERSION	pub const MIP_STREAM_VERSION: u32
+MODEL_PREFAB_FORMAT_VERSION	pub const MODEL_PREFAB_FORMAT_VERSION: u32
+MODEL_PREFAB_SUB_PATH	pub const MODEL_PREFAB_SUB_PATH: &str
+MODEL_PREFAB_TYPE_PATH	pub const MODEL_PREFAB_TYPE_PATH: &str
 ManifestEntry	pub struct ManifestEntry { pub path: String, pub id: AssetId, pub type_path: String }
 ManifestEntry impl Clone	derive(Clone)
 ManifestEntry impl Debug	derive(Debug)
@@ -890,6 +900,22 @@ MipStreamMeta::from_reader	pub fn from_reader<D: AsRef<[u8]>>(_: &ktx2::Reader<D
 MipStreamMeta::from_value	pub fn from_value(_: &[u8]) -> Option<Self>
 MipStreamMeta::new	pub fn new(_: u32) -> Self
 MipStreamMeta::to_value	pub fn to_value(&self) -> Vec<u8>
+ModelPrefab	pub struct ModelPrefab { pub format_version: u32, pub model: AssetId }
+ModelPrefab impl Clone	derive(Clone)
+ModelPrefab impl Debug	derive(Debug)
+ModelPrefab impl Deserialize	derive(Deserialize)
+ModelPrefab impl Eq	derive(Eq)
+ModelPrefab impl PartialEq	derive(PartialEq)
+ModelPrefab impl Serialize	derive(Serialize)
+ModelPrefab::from_postcard	pub fn from_postcard(_: &[u8]) -> Result<Self, ModelPrefabError>
+ModelPrefab::new	pub fn new(_: AssetId) -> Self
+ModelPrefab::root_name_for	pub fn root_name_for(_: &str) -> String
+ModelPrefab::to_postcard	pub fn to_postcard(&self) -> Result<Vec<u8>, postcard::Error>
+ModelPrefab::validate	pub fn validate(&self) -> Result<(), ModelPrefabError>
+ModelPrefabError	pub enum ModelPrefabError { Postcard(postcard::Error), UnsupportedVersion { found: u32, supported: u32 }, Invalid(String), WrongType, Cooked(String) }
+ModelPrefabError impl Debug	derive(Debug)
+ModelPrefabError impl Error	derive(Error)
+ModelPrefabError::code	pub fn code(&self) -> &'static str
 PAK_ENTRY_CORRUPT	pub const PAK_ENTRY_CORRUPT: &str
 PARALLEL_LZ4_MIN_BLOCKS	pub const PARALLEL_LZ4_MIN_BLOCKS: usize
 PREFAB_INSTANCES_FORMAT_VERSION	pub const PREFAB_INSTANCES_FORMAT_VERSION: u32
@@ -902,7 +928,7 @@ PakEntry impl Deserialize	derive(Deserialize)
 PakEntry impl Eq	derive(Eq)
 PakEntry impl PartialEq	derive(PartialEq)
 PakEntry impl Serialize	derive(Serialize)
-PakError	pub enum PakError { BadMagic, UnsupportedVersion { found: u32, supported: u32 }, UnsupportedFlags { flags: u32, supported: u32 }, TocDecode(postcard::Error), NotFound(AssetId), HashMismatch { expected: String, actual: String }, Io(io::Error), Corrupt { path: String, id: AssetId, offset: u64, reason: String }, TocOutOfBounds { toc_offset: u64, toc_len: u64, file_len: u64 }, OutOfBounds { id: AssetId, offset: u64, size: u64, file_len: u64 } }
+PakError	pub enum PakError { BadMagic, UnsupportedVersion { found: u32, supported: u32 }, UnsupportedFlags { flags: u32, supported: u32 }, TocDecode(postcard::Error), NotFound(AssetId), HashMismatch { expected: String, actual: String }, Io(io::Error), Corrupt { path: String, id: AssetId, offset: u64, reason: String }, TocOutOfBounds { toc_offset: u64, toc_len: u64, file_len: u64 }, OutOfBounds { id: AssetId, offset: u64, size: u64, file_len: u64 }, Sealed(crate::pak_seal::SealError) }
 PakError impl Debug	derive(Debug)
 PakError impl Error	derive(Error)
 PakHeader	pub struct PakHeader { pub flags: u32, pub toc_offset: u64, pub toc_len: u64, pub content_hash: [u8; 32] }
@@ -955,6 +981,7 @@ PakReader::is_mapped	pub fn is_mapped(&self) -> bool
 PakReader::len_bytes	pub fn len_bytes(&self) -> u64
 PakReader::manifest	pub fn manifest(&self) -> &[ManifestEntry]
 PakReader::open	pub fn open(_: &Path) -> Result<Self, PakError>
+PakReader::open_with_key	pub fn open_with_key(_: &Path, _: Option<&crate::pak_seal::ContentKey>) -> Result<Self, PakError>
 PakReader::prefetch	pub fn prefetch(&self, _: AssetId) -> Result<u64, PakError>
 PakReader::read_decompressed	pub fn read_decompressed(&self, _: AssetId) -> Result<Vec<u8>, PakError>
 PakReader::read_raw	pub fn read_raw(&self, _: AssetId) -> Result<Cow<'_, [u8]>, PakError>
@@ -1224,6 +1251,15 @@ SubsurfaceProfileKind impl Deserialize	derive(Deserialize)
 SubsurfaceProfileKind impl Eq	derive(Eq)
 SubsurfaceProfileKind impl PartialEq	derive(PartialEq)
 SubsurfaceProfileKind impl Serialize	derive(Serialize)
+TerrainGeoreference	pub struct TerrainGeoreference { pub latitude_deg: f64, pub longitude_deg: f64, pub altitude_m: f64 }
+TerrainGeoreference impl Clone	derive(Clone)
+TerrainGeoreference impl Copy	derive(Copy)
+TerrainGeoreference impl Debug	derive(Debug)
+TerrainGeoreference impl Deserialize	derive(Deserialize)
+TerrainGeoreference impl PartialEq	derive(PartialEq)
+TerrainGeoreference impl Serialize	derive(Serialize)
+TerrainGeoreference::local_frame	pub fn local_frame(&self) -> Result<[[f64; 3]; 4], String>
+TerrainGeoreference::validate	pub fn validate(&self) -> Result<(), String>
 TextureCookUsage	pub enum TextureCookUsage { ColorSrgb, ColorLinear, NormalMap, Mask, Ui }
 TextureCookUsage impl Clone	derive(Clone)
 TextureCookUsage impl Copy	derive(Copy)
@@ -1302,13 +1338,16 @@ access_trace::AccessEvent	pub struct AccessEvent { pub sequence: u64, pub outcom
 access_trace::AccessEvent impl Clone	derive(Clone)
 access_trace::AccessEvent impl Debug	derive(Debug)
 access_trace::AccessEvent impl Serialize	derive(Serialize)
-access_trace::AccessTraceSnapshot	pub struct AccessTraceSnapshot { pub enabled: bool, pub sink_available: bool, pub sink_error: Option<&'static str>, pub total: u64, pub written: u64, pub evicted: u64, pub events: Vec<AccessEvent> }
+access_trace::AccessTraceSnapshot	pub struct AccessTraceSnapshot { pub enabled: bool, pub sink_available: bool, pub sink_error: Option<&'static str>, pub total: u64, pub written: u64, pub evicted: u64, pub rotations: u64, pub max_bytes: u64, pub events: Vec<AccessEvent> }
 access_trace::AccessTraceSnapshot impl Clone	derive(Clone)
 access_trace::AccessTraceSnapshot impl Debug	derive(Debug)
 access_trace::AccessTraceSnapshot impl Default	derive(Default)
 access_trace::AccessTraceSnapshot impl Serialize	derive(Serialize)
+access_trace::DEFAULT_MAX_FILE_BYTES	pub const DEFAULT_MAX_FILE_BYTES: u64
+access_trace::DEFAULT_MAX_ROTATED_FILES	pub const DEFAULT_MAX_ROTATED_FILES: u32
 access_trace::RECENT_CAPACITY	pub const RECENT_CAPACITY: usize
 access_trace::RECENT_PATH_BYTES	pub const RECENT_PATH_BYTES: usize
+access_trace::install_vfs_hook	pub fn install_vfs_hook()
 access_trace::snapshot	pub fn snapshot(_: usize) -> AccessTraceSnapshot
 apply_reload_messages	pub fn apply_reload_messages(_: &mut World, _: Vec<ReloadMessage>)
 asset_collections	pub mod asset_collections
@@ -1781,6 +1820,8 @@ bcn_decode::BcnKind::block_bytes	pub const fn block_bytes(self) -> usize
 bcn_decode::decode_bcn	pub fn decode_bcn(_: BcnKind, _: u32, _: u32, _: &[u8]) -> Result<Vec<u8>, BcnDecodeError>
 bcn_decode::decode_block	pub fn decode_block(_: BcnKind, _: &[u8]) -> [[u8; 4]; 16]
 clip_cook_lossless	pub fn clip_cook_lossless(_: Option<&str>) -> Result<bool, String>
+clip_cooks_lossless	pub fn clip_cooks_lossless(_: Option<&str>, _: &str) -> Result<bool, String>
+clip_skips_key_reduction	pub fn clip_skips_key_reduction(_: Option<&str>, _: &str) -> Result<bool, String>
 collision_set	pub mod collision_set
 collision_set::COLLISION_SET_FORMAT_VERSION	pub use COLLISION_SET_FORMAT_VERSION
 collision_set::COLLISION_SET_SUB_PATH	pub use COLLISION_SET_SUB_PATH
@@ -2833,6 +2874,21 @@ delivery_contract::vendor_report_markdown	pub fn vendor_report_markdown(_: &[Ven
 delivery_contract::vendor_rows	pub fn vendor_rows(_: &str, _: &DeliveryReport) -> Vec<VendorRow>
 delivery_contract::write_vendor_report	pub fn write_vendor_report(_: &std::path::Path, _: &str, _: &DeliveryReport) -> Result<(), std::io::Error>
 detect_project_root	pub fn detect_project_root() -> PathBuf
+dev_source	#[cfg(feature = "dev-assets")] pub mod dev_source
+dev_source::CacheHost	#[cfg(feature = "dev-assets")] pub struct CacheHost { .. }
+dev_source::CacheHost impl Drop	#[cfg(feature = "dev-assets")] impl Drop for CacheHost
+dev_source::CacheHost::remote	#[cfg(feature = "dev-assets")] pub fn remote(&self) -> RemoteCache
+dev_source::CacheHost::start	#[cfg(feature = "dev-assets")] pub fn start(_: &Path, _: String) -> io::Result<Self>
+dev_source::DevSource	#[cfg(feature = "dev-assets")] pub enum DevSource { Local(PathBuf), Remote(RemoteCache) }
+dev_source::DevSource impl Clone	#[cfg(feature = "dev-assets")] derive(Clone)
+dev_source::DevSource impl Resource	#[cfg(feature = "dev-assets")] derive(Resource)
+dev_source::MAX_BYTES	#[cfg(feature = "dev-assets")] pub const MAX_BYTES: u64
+dev_source::RemoteCache	#[cfg(feature = "dev-assets")] pub struct RemoteCache { .. }
+dev_source::RemoteCache impl Clone	#[cfg(feature = "dev-assets")] derive(Clone)
+dev_source::RemoteCache::manifest	#[cfg(feature = "dev-assets")] pub fn manifest(&self) -> io::Result<AssetManifest>
+dev_source::RemoteCache::new	#[cfg(feature = "dev-assets")] pub fn new(_: u16, _: String) -> io::Result<Self>
+dev_source::RemoteCache::port	#[cfg(feature = "dev-assets")] pub fn port(&self) -> u16
+dev_source::RemoteCache::read	#[cfg(feature = "dev-assets")] pub fn read(&self, _: AssetId) -> io::Result<Vec<u8>>
 dialogue	pub mod dialogue
 dialogue::Cue	pub struct Cue { pub at: f32, pub until: Option<f32>, pub text_key: Option<String>, pub text: Option<String> }
 dialogue::Cue impl Clone	derive(Clone)
@@ -3390,7 +3446,7 @@ import_rules::ImportRulesFileError	pub enum ImportRulesFileError { Parse(String)
 import_rules::ImportRulesFileError impl Debug	derive(Debug)
 import_rules::ImportRulesFileError impl Error	derive(Error)
 import_rules::ImportRulesFileError::code	pub fn code(&self) -> &'static str
-import_rules::SettingsObject	pub struct SettingsObject { pub fields: Vec<(String, String)> }
+import_rules::SettingsObject	pub struct SettingsObject { pub fields: Vec<(String, String)>, pub attributes: Vec<String> }
 import_rules::SettingsObject impl Clone	derive(Clone)
 import_rules::SettingsObject impl Debug	derive(Debug)
 import_rules::SettingsObject impl Default	derive(Default)
@@ -3670,6 +3726,7 @@ load_image_bytes	pub fn load_image_bytes(_: &[u8]) -> Result<(CookedHeader, Cook
 load_material_bytes	pub fn load_material_bytes(_: &[u8]) -> Result<(CookedHeader, CookedStandardMaterial), AssetLoadError>
 load_mesh_bytes	pub fn load_mesh_bytes(_: &[u8]) -> Result<LoadedMesh, AssetLoadError>
 load_model_bytes	pub fn load_model_bytes(_: &[u8]) -> Result<(CookedHeader, CookedModel), AssetLoadError>
+load_model_prefab_bytes	pub fn load_model_prefab_bytes(_: &[u8]) -> Result<(CookedHeader, ModelPrefab), ModelPrefabError>
 load_prefab_instances_bytes	pub fn load_prefab_instances_bytes(_: &[u8]) -> Result<(CookedHeader, PrefabInstanceSet), PrefabInstancesError>
 load_stats	pub mod load_stats
 load_stats::AssetLoadStats	pub struct AssetLoadStats { pub loads: u64, pub failed: u64, pub files_read: u64, pub bytes_read: u64 }
@@ -3684,7 +3741,7 @@ load_stats::load_stats	pub fn load_stats() -> AssetLoadStats
 load_texture_bytes	pub fn load_texture_bytes(_: &[u8]) -> Result<(CookedHeader, CookedTexture), AssetLoadError>
 load_texture_shared	pub fn load_texture_shared(_: &crate::pak::PakPayload) -> Result<(CookedHeader, CookedTexture), AssetLoadError>
 load_times	pub mod load_times
-load_times::LoadTime	pub struct LoadTime { pub id: AssetId, pub kind: &'static str, pub bytes: u64, pub read_ns: u64, pub decode_ns: u64, pub upload_ns: u64, pub source: &'static str, pub ok: bool, pub seq: u64 }
+load_times::LoadTime	pub struct LoadTime { pub id: AssetId, pub kind: &'static str, pub bytes: u64, pub read_ns: u64, pub decode_ns: u64, pub upload_ns: u64, pub source: &'static str, pub ok: bool, pub seq: u64, pub start_ns: u64, pub end_ns: u64, pub renderer_upload_ns: u64, pub uploaded_at_ns: u64 }
 load_times::LoadTime impl Clone	derive(Clone)
 load_times::LoadTime impl Debug	derive(Debug)
 load_times::LoadTime impl PartialEq	derive(PartialEq)
@@ -3693,12 +3750,19 @@ load_times::LoadTime::total_ns	pub fn total_ns(&self) -> u64
 load_times::LoadTimes	pub struct LoadTimes { .. }
 load_times::LoadTimes impl Debug	derive(Debug)
 load_times::LoadTimes impl Default	derive(Default)
+load_times::LoadTimes::add_upload	pub fn add_upload(&mut self, _: AssetId, _: u64, _: u64) -> bool
+load_times::LoadTimes::apply_pending_uploads	pub fn apply_pending_uploads(&mut self) -> usize
 load_times::LoadTimes::dropped	pub fn dropped(&self) -> u64
 load_times::LoadTimes::get	pub fn get(&self, _: AssetId) -> Option<&LoadTime>
 load_times::LoadTimes::record	pub fn record(&mut self, _: LoadTime)
 load_times::LoadTimes::recorded	pub fn recorded(&self) -> u64
 load_times::LoadTimes::rows	pub fn rows(&self) -> Vec<LoadTime>
+load_times::LoadTimes::uploads_applied	pub fn uploads_applied(&self) -> u64
 load_times::MAX_LOAD_TIMES	pub const MAX_LOAD_TIMES: usize
+load_times::MAX_PENDING_UPLOADS	pub const MAX_PENDING_UPLOADS: usize
+load_times::PENDING_UPLOAD_UPDATES	pub const PENDING_UPLOAD_UPDATES: u32
+load_times::note_upload	pub fn note_upload(_: AssetId, _: u64)
+load_times::now_ns	pub fn now_ns() -> u64
 local_capture_bake	pub mod local_capture_bake
 local_capture_bake::FCAP_FORMAT_VERSION	pub const FCAP_FORMAT_VERSION: u32
 local_capture_bake::FCAP_MAGIC	pub const FCAP_MAGIC: [u8; 4]
@@ -3759,6 +3823,7 @@ localized::localized_of	pub fn localized_of(_: &str) -> Option<(&str, &str)>
 localized::resolve_localized_with	pub fn resolve_localized_with<'a>(_: &str, _: &[String], _: impl Fn(&str) -> Option<&'a str>) -> String
 lod_at	pub fn lod_at(_: &[f32], _: f32) -> usize
 lod_threshold_scale	pub fn lod_threshold_scale(_: u32) -> f32
+lossless_clip_names	pub fn lossless_clip_names(_: Option<&str>) -> Result<Option<Vec<String>>, String>
 lut_cube	pub mod lut_cube
 lut_cube::CubeLut	pub struct CubeLut { .. }
 lut_cube::CubeLut impl Clone	derive(Clone)
@@ -3815,6 +3880,20 @@ migrate_material_v3_to_v4	pub fn migrate_material_v3_to_v4(_: &mut MaterialAsset
 migrate_material_v4_to_v5	pub fn migrate_material_v4_to_v5(_: &mut MaterialAssetRon) -> Result<(), String>
 migrate_material_v5_to_v6	pub fn migrate_material_v5_to_v6(_: &mut MaterialAssetRon) -> Result<(), String>
 migrate_material_v6_to_v7	pub fn migrate_material_v6_to_v7(_: &mut MaterialAssetRon) -> Result<(), String>
+model_prefab	pub mod model_prefab
+model_prefab::MAX_MODEL_PREFAB_ROOT_NAME_CHARS	pub const MAX_MODEL_PREFAB_ROOT_NAME_CHARS: usize
+model_prefab::MODEL_PREFAB_FORMAT_VERSION	pub use MODEL_PREFAB_FORMAT_VERSION
+model_prefab::MODEL_PREFAB_SUB_PATH	pub use MODEL_PREFAB_SUB_PATH
+model_prefab::MODEL_PREFAB_TYPE_PATH	pub use MODEL_PREFAB_TYPE_PATH
+model_prefab::ModelPrefab	pub use ModelPrefab
+model_prefab::ModelPrefabError	pub use ModelPrefabError
+model_prefab::load_model_prefab_bytes	pub use load_model_prefab_bytes
+model_prefab::model_prefab_file_version	pub use model_prefab_file_version
+model_prefab::model_prefab_migration_sources	pub use model_prefab_migration_sources
+model_prefab::model_prefab_schema_fingerprint	pub use model_prefab_schema_fingerprint
+model_prefab_file_version	pub fn model_prefab_file_version(_: &[u8]) -> Result<Option<u32>, String>
+model_prefab_migration_sources	pub fn model_prefab_migration_sources() -> Vec<u32>
+model_prefab_schema_fingerprint	pub fn model_prefab_schema_fingerprint() -> String
 mods_vfs	pub mod mods_vfs
 mods_vfs::ContentSetHash	pub struct ContentSetHash(pub[u8; 32]);
 mods_vfs::ContentSetHash impl Clone	derive(Clone)
@@ -4106,6 +4185,48 @@ pak_entry_hash	pub fn pak_entry_hash(_: &[u8]) -> u64
 pak_keeps_compressed	pub fn pak_keeps_compressed(_: u64, _: u64, _: f32) -> bool
 pak_migration_sources	pub fn pak_migration_sources() -> Vec<u32>
 pak_schema_fingerprint	pub fn pak_schema_fingerprint() -> String
+pak_seal	pub mod pak_seal
+pak_seal::CONTENT_KEY_EMBED_ENV	pub const CONTENT_KEY_EMBED_ENV: &str
+pak_seal::ContentKey	pub struct ContentKey(_);
+pak_seal::ContentKey impl Clone	derive(Clone)
+pak_seal::ContentKey impl Debug	impl Debug for ContentKey
+pak_seal::ContentKey impl Drop	impl Drop for ContentKey
+pak_seal::ContentKey impl Eq	derive(Eq)
+pak_seal::ContentKey impl PartialEq	derive(PartialEq)
+pak_seal::ContentKey::from_bytes	pub fn from_bytes(_: [u8; 32]) -> Self
+pak_seal::ContentKey::from_hex	pub fn from_hex(_: &str) -> Result<Self, SealError>
+pak_seal::ContentKey::key_id	pub fn key_id(&self) -> [u8; 8]
+pak_seal::ContentKey::key_id_hex	pub fn key_id_hex(&self) -> String
+pak_seal::ContentKey::reveal_hex	pub fn reveal_hex(&self) -> zeroize::Zeroizing<String>
+pak_seal::SEAL_CHUNK_BYTES	pub const SEAL_CHUNK_BYTES: u32
+pak_seal::SEAL_HEADER_LEN	pub const SEAL_HEADER_LEN: usize
+pak_seal::SEAL_MAGIC	pub const SEAL_MAGIC: [u8; 8]
+pak_seal::SEAL_VERSION	pub const SEAL_VERSION: u32
+pak_seal::SealError	pub enum SealError { NoKey, WrongKey { pak: String, active: String }, BadKey(String), BadHeader(String), Length { expected: u64, actual: u64 }, Tampered { chunk: u64 }, TooLarge, Io(io::Error) }
+pak_seal::SealError impl Debug	derive(Debug)
+pak_seal::SealError impl Error	derive(Error)
+pak_seal::SealHeader	pub struct SealHeader { .. }
+pak_seal::SealHeader impl Clone	derive(Clone)
+pak_seal::SealHeader impl Copy	derive(Copy)
+pak_seal::SealHeader impl Debug	derive(Debug)
+pak_seal::SealHeader impl Eq	derive(Eq)
+pak_seal::SealHeader impl PartialEq	derive(PartialEq)
+pak_seal::SealHeader.chunk_bytes	pub chunk_bytes: u32
+pak_seal::SealHeader.key_id	pub key_id: [u8; 8]
+pak_seal::SealHeader.plaintext_len	pub plaintext_len: u64
+pak_seal::SealHeader::chunk_count	pub fn chunk_count(&self) -> u64
+pak_seal::SealHeader::parse	pub fn parse(_: &[u8]) -> Result<Self, SealError>
+pak_seal::SealHeader::sealed_len	pub fn sealed_len(&self) -> Option<u64>
+pak_seal::active_content_key	pub fn active_content_key() -> Option<ContentKey>
+pak_seal::built_in_content_key	pub fn built_in_content_key() -> Option<ContentKey>
+pak_seal::clear_installed_content_key	pub fn clear_installed_content_key()
+pak_seal::install_content_key	pub fn install_content_key(_: ContentKey)
+pak_seal::is_sealed	pub fn is_sealed(_: &[u8]) -> bool
+pak_seal::is_sealed_file	pub fn is_sealed_file(_: &Path) -> bool
+pak_seal::seal	pub fn seal(_: &[u8], _: &ContentKey) -> Result<Vec<u8>, SealError>
+pak_seal::seal_file_in_place	pub fn seal_file_in_place(_: &Path, _: &ContentKey) -> Result<(), SealError>
+pak_seal::unseal	pub fn unseal(_: &[u8], _: &ContentKey) -> Result<Vec<u8>, SealError>
+pak_seal::verify_sealed	pub fn verify_sealed(_: impl Read, _: u64, _: &ContentKey) -> Result<(), SealError>
 pak_stream	pub mod pak_stream
 pak_stream::PakStreamer	pub use PakStreamer
 pak_stream::StreamProgress	pub use StreamProgress
@@ -4171,6 +4292,7 @@ project_ops::MoveOutcome impl PartialEq	derive(PartialEq)
 project_ops::asset_project_path	pub fn asset_project_path(_: &str) -> Result<String, MoveError>
 project_ops::find_path_referencers	pub fn find_path_referencers(_: &Path, _: &str) -> Vec<String>
 project_ops::find_referencers	pub fn find_referencers(_: &Path, _: &str) -> Vec<String>
+project_ops::localized_variants	pub fn localized_variants(_: &Path, _: &str) -> Vec<(String, String)>
 project_ops::move_asset	pub fn move_asset(_: &Path, _: &str, _: &str) -> Result<MoveOutcome, MoveError>
 project_ops::rewrite_path_references	pub fn rewrite_path_references(_: &str, _: &str, _: &str) -> Option<String>
 projected_screen_size	pub fn projected_screen_size(_: f32, _: f32, _: f32) -> f32
@@ -4369,6 +4491,7 @@ screen_size_for_error	pub fn screen_size_for_error(_: f32, _: f32) -> f32
 spawn_pak_verify	pub fn spawn_pak_verify(_: Vec<PathBuf>, _: PakVerifyOptions) -> Option<PakVerifyHandle>
 spawn_pak_verify_gated	pub fn spawn_pak_verify_gated(_: Vec<(PathBuf, Option<ZeroCopyGate>)>, _: PakVerifyOptions) -> Option<PakVerifyHandle>
 step_lod	pub fn step_lod(_: &[f32], _: f32, _: bool, _: bool, _: f32, _: u64, _: u64, _: &mut LodSwitch) -> LodPick
+terrain_georeference	pub fn terrain_georeference(_: Option<&str>) -> Result<Option<TerrainGeoreference>, String>
 texture_sets	pub mod texture_sets
 texture_sets::LeftoverReason	pub enum LeftoverReason { UnknownSuffix, CookOnlySuffix, NoBaseName }
 texture_sets::LeftoverReason impl Clone	derive(Clone)
@@ -4475,3 +4598,293 @@ verify_pak_file	pub fn verify_pak_file(_: &Path) -> Result<PakIntegrity, PakErro
 vfs_pak	pub mod vfs_pak
 vfs_pak::PakVfsMount	pub use PakVfsMount
 vfs_pak::install_vfs_pak_mounts	pub use install_vfs_pak_mounts
+web	pub mod web
+web::BASIS_TRANSCODER_AVAILABLE	pub const BASIS_TRANSCODER_AVAILABLE: bool
+web::VerifiedAsset	pub struct VerifiedAsset { .. }
+web::VerifiedAsset impl Clone	derive(Clone)
+web::VerifiedAsset impl Debug	derive(Debug)
+web::VerifiedAsset impl Eq	derive(Eq)
+web::VerifiedAsset impl PartialEq	derive(PartialEq)
+web::VerifiedAsset::bytes	pub fn bytes(&self) -> &[u8]
+web::VerifiedAsset::id	pub fn id(&self) -> &str
+web::VerifiedAsset::into_bytes	pub fn into_bytes(self) -> Vec<u8>
+web::WEB_CHUNK_INDEX_VERSION	pub const WEB_CHUNK_INDEX_VERSION: u32
+web::WEB_CHUNK_SIZE_DEFAULT	pub const WEB_CHUNK_SIZE_DEFAULT: u32
+web::WEB_CHUNK_SIZE_MAX	pub const WEB_CHUNK_SIZE_MAX: u32
+web::WEB_CHUNK_SIZE_MIN	pub const WEB_CHUNK_SIZE_MIN: u32
+web::WEB_MAX_IN_FLIGHT_DEFAULT	pub const WEB_MAX_IN_FLIGHT_DEFAULT: u8
+web::WEB_STARTUP_PRIORITY	pub const WEB_STARTUP_PRIORITY: u8
+web::WebAssetEntry	pub struct WebAssetEntry { pub id: String, pub pack: String, pub offset: u64, pub len: u64, pub role: WebAssetRole, pub deps: Vec<String>, pub low_variant: Option<String> }
+web::WebAssetEntry impl Clone	derive(Clone)
+web::WebAssetEntry impl Debug	derive(Debug)
+web::WebAssetEntry impl Deserialize	derive(Deserialize)
+web::WebAssetEntry impl Eq	derive(Eq)
+web::WebAssetEntry impl PartialEq	derive(PartialEq)
+web::WebAssetEntry impl Serialize	derive(Serialize)
+web::WebAssetError	pub enum WebAssetError { PlanInvalid(String), HashMismatch { file: String, chunk: u32 }, SizeMismatch { file: String, chunk: u32, expected: u64, got: u64 }, TooLarge { url: String, cap: u64 }, FetchStatus { url: String, status: u16 }, FetchFailed { url: String, reason: String }, OfflineMiss { file: String, chunk: u32 }, StorageFailed(String), GenerationStale { plan: u64, build: String }, UnknownAsset(String), CellBlocked { cell: String, missing: Vec<String> }, TextureUnsupported(String), TextureOverBudget { need: u64, budget: u64 }, BasisUnavailable(String) }
+web::WebAssetError impl Clone	derive(Clone)
+web::WebAssetError impl Debug	derive(Debug)
+web::WebAssetError impl Eq	derive(Eq)
+web::WebAssetError impl Error	derive(Error)
+web::WebAssetError impl PartialEq	derive(PartialEq)
+web::WebAssetError::code	pub fn code(&self) -> &'static str
+web::WebAssetLoader	pub struct WebAssetLoader { .. }
+web::WebAssetLoader impl Debug	derive(Debug)
+web::WebAssetLoader::asset_state	pub fn asset_state(&self, _: &str) -> WebAssetState
+web::WebAssetLoader::cancel	pub fn cancel(&mut self, _: WebRequestHandle, _: &mut dyn WebIo)
+web::WebAssetLoader::cell_entry	pub fn cell_entry(&self, _: &str) -> Result<(), WebAssetError>
+web::WebAssetLoader::counters	pub fn counters(&self) -> &WebLoadCounters
+web::WebAssetLoader::is_playable	pub fn is_playable(&self) -> bool
+web::WebAssetLoader::new	pub fn new(_: WebContentPlan, _: &mut dyn WebIo) -> Result<Self, WebAssetError>
+web::WebAssetLoader::phase	pub fn phase(&self) -> &WebLoaderPhase
+web::WebAssetLoader::plan	pub fn plan(&self) -> &WebContentPlan
+web::WebAssetLoader::previous_generation	pub fn previous_generation(&self) -> Option<&WebPointer>
+web::WebAssetLoader::range_mode	pub fn range_mode(&self) -> WebRangeMode
+web::WebAssetLoader::request	pub fn request(&mut self, _: &[&str], _: u8) -> Result<WebRequestHandle, WebAssetError>
+web::WebAssetLoader::resolve_visual	pub fn resolve_visual(&self, _: &str) -> Option<String>
+web::WebAssetLoader::status	pub fn status(&self) -> WebAssetStatus
+web::WebAssetLoader::step	pub fn step(&mut self, _: &mut dyn WebIo)
+web::WebAssetLoader::take_verified	pub fn take_verified(&self, _: &str) -> Result<VerifiedAsset, WebAssetError>
+web::WebAssetRole	pub enum WebAssetRole { Gameplay, Collision, Visual, Audio, Ui }
+web::WebAssetRole impl Clone	derive(Clone)
+web::WebAssetRole impl Copy	derive(Copy)
+web::WebAssetRole impl Debug	derive(Debug)
+web::WebAssetRole impl Deserialize	derive(Deserialize)
+web::WebAssetRole impl Eq	derive(Eq)
+web::WebAssetRole impl Hash	derive(Hash)
+web::WebAssetRole impl Ord	derive(Ord)
+web::WebAssetRole impl PartialEq	derive(PartialEq)
+web::WebAssetRole impl PartialOrd	derive(PartialOrd)
+web::WebAssetRole impl Serialize	derive(Serialize)
+web::WebAssetRole::gates_cell	pub const fn gates_cell(self) -> bool
+web::WebAssetState	pub enum WebAssetState { Unknown, Idle, Pending(u32), Ready, Failed(WebAssetError) }
+web::WebAssetState impl Clone	derive(Clone)
+web::WebAssetState impl Debug	derive(Debug)
+web::WebAssetState impl Eq	derive(Eq)
+web::WebAssetState impl PartialEq	derive(PartialEq)
+web::WebAssetStatus	pub struct WebAssetStatus { pub phase: String, pub error: Option<String>, pub build: String, pub generation: u64, pub previous: Option<WebPointer>, pub startup_bytes: u64, pub startup_chunks_pending: u32, pub range_mode: WebRangeMode, pub failed: Vec<(String, u32, String)>, pub counters: WebLoadCounters }
+web::WebAssetStatus impl Clone	derive(Clone)
+web::WebAssetStatus impl Debug	derive(Debug)
+web::WebAssetStatus impl Deserialize	derive(Deserialize)
+web::WebAssetStatus impl Eq	derive(Eq)
+web::WebAssetStatus impl PartialEq	derive(PartialEq)
+web::WebAssetStatus impl Serialize	derive(Serialize)
+web::WebCacheKey	pub struct WebCacheKey { pub game_id: String, pub origin: String, pub generation: u64, pub build: String, pub path: String }
+web::WebCacheKey impl Clone	derive(Clone)
+web::WebCacheKey impl Debug	derive(Debug)
+web::WebCacheKey impl Deserialize	derive(Deserialize)
+web::WebCacheKey impl Eq	derive(Eq)
+web::WebCacheKey impl Hash	derive(Hash)
+web::WebCacheKey impl Ord	derive(Ord)
+web::WebCacheKey impl PartialEq	derive(PartialEq)
+web::WebCacheKey impl PartialOrd	derive(PartialOrd)
+web::WebCacheKey impl Serialize	derive(Serialize)
+web::WebCacheKey::request_path	pub fn request_path(&self) -> String
+web::WebCellEntry	pub struct WebCellEntry { pub name: String, pub assets: Vec<String> }
+web::WebCellEntry impl Clone	derive(Clone)
+web::WebCellEntry impl Debug	derive(Debug)
+web::WebCellEntry impl Deserialize	derive(Deserialize)
+web::WebCellEntry impl Eq	derive(Eq)
+web::WebCellEntry impl PartialEq	derive(PartialEq)
+web::WebCellEntry impl Serialize	derive(Serialize)
+web::WebChunkIndex	pub struct WebChunkIndex { pub version: u32, pub file: String, pub size: u64, pub hash: String, pub chunk_size: u32, pub chunks: Vec<String> }
+web::WebChunkIndex impl Clone	derive(Clone)
+web::WebChunkIndex impl Debug	derive(Debug)
+web::WebChunkIndex impl Deserialize	derive(Deserialize)
+web::WebChunkIndex impl Eq	derive(Eq)
+web::WebChunkIndex impl PartialEq	derive(PartialEq)
+web::WebChunkIndex impl Serialize	derive(Serialize)
+web::WebChunkIndex::build	pub fn build(_: &str, _: &[u8], _: u32) -> Result<Self, WebAssetError>
+web::WebChunkIndex::chunk_count	pub fn chunk_count(&self) -> u32
+web::WebChunkIndex::chunk_file_name	pub fn chunk_file_name(&self, _: u32) -> String
+web::WebChunkIndex::chunk_len	pub fn chunk_len(&self, _: u32) -> u64
+web::WebChunkIndex::chunk_range	pub fn chunk_range(&self, _: u32) -> Option<Range<u64>>
+web::WebChunkIndex::chunks_covering	pub fn chunks_covering(&self, _: &Range<u64>) -> Option<Range<u32>>
+web::WebChunkIndex::split_chunk_files	pub fn split_chunk_files<'a>(&self, _: &'a[u8]) -> Result<Vec<(String, &'a[u8])>, WebAssetError>
+web::WebChunkIndex::validate	pub fn validate(&self) -> Result<(), WebAssetError>
+web::WebChunkIndex::verify_chunk	pub fn verify_chunk(&self, _: u32, _: &[u8]) -> Result<(), WebAssetError>
+web::WebContentPlan	pub struct WebContentPlan { pub game_id: String, pub origin: String, pub build: String, pub generation: u64, pub base_url: String, pub range_mode: WebRangeMode, pub max_in_flight: u8, pub packs: Vec<WebChunkIndex>, pub assets: Vec<WebAssetEntry>, pub startup: Vec<String>, pub cells: Vec<WebCellEntry> }
+web::WebContentPlan impl Clone	derive(Clone)
+web::WebContentPlan impl Debug	derive(Debug)
+web::WebContentPlan impl Deserialize	derive(Deserialize)
+web::WebContentPlan impl Eq	derive(Eq)
+web::WebContentPlan impl PartialEq	derive(PartialEq)
+web::WebContentPlan impl Serialize	derive(Serialize)
+web::WebContentPlan::validate	pub fn validate(&self) -> Result<(), WebAssetError>
+web::WebGpuTextureCaps	pub struct WebGpuTextureCaps { pub bc: bool, pub etc2: bool, pub astc: bool, pub rg8: bool }
+web::WebGpuTextureCaps impl Clone	derive(Clone)
+web::WebGpuTextureCaps impl Copy	derive(Copy)
+web::WebGpuTextureCaps impl Debug	derive(Debug)
+web::WebGpuTextureCaps impl Default	derive(Default)
+web::WebGpuTextureCaps impl Eq	derive(Eq)
+web::WebGpuTextureCaps impl PartialEq	derive(PartialEq)
+web::WebIo	pub trait WebIo { fn start(&mut self, _: WebIoOp) -> WebIoId; fn poll(&mut self, _: WebIoId) -> WebIoEvent; fn abort(&mut self, _: WebIoId); .. }
+web::WebIoEvent	pub enum WebIoEvent { Pending, Head { status: u16, content_length: Option<u64>, content_range: Option<(u64, u64, u64)> }, Data(Vec<u8>), Done, Miss, Pointer(Option<WebPointer>), Conflict(Option<WebPointer>), Failed { offline: bool, reason: String } }
+web::WebIoEvent impl Clone	derive(Clone)
+web::WebIoEvent impl Debug	derive(Debug)
+web::WebIoEvent impl Eq	derive(Eq)
+web::WebIoEvent impl PartialEq	derive(PartialEq)
+web::WebIoId	pub struct WebIoId(pub u64);
+web::WebIoId impl Clone	derive(Clone)
+web::WebIoId impl Copy	derive(Copy)
+web::WebIoId impl Debug	derive(Debug)
+web::WebIoId impl Deserialize	derive(Deserialize)
+web::WebIoId impl Eq	derive(Eq)
+web::WebIoId impl Hash	derive(Hash)
+web::WebIoId impl Ord	derive(Ord)
+web::WebIoId impl PartialEq	derive(PartialEq)
+web::WebIoId impl PartialOrd	derive(PartialOrd)
+web::WebIoId impl Serialize	derive(Serialize)
+web::WebIoOp	pub enum WebIoOp { Fetch { url: String, range: Option<Range<u64>>, max_bytes: u64 }, CacheGet { key: WebCacheKey }, CachePut { key: WebCacheKey, bytes: Vec<u8> }, CacheDelete { key: WebCacheKey }, ReadPointer { game_id: String, origin: String }, SwapPointer { game_id: String, origin: String, expected: Option<WebPointer>, new: WebPointer } }
+web::WebIoOp impl Clone	derive(Clone)
+web::WebIoOp impl Debug	derive(Debug)
+web::WebIoOp impl Eq	derive(Eq)
+web::WebIoOp impl PartialEq	derive(PartialEq)
+web::WebLoadCounters	pub struct WebLoadCounters { pub requests: u64, pub cache_gets: u64, pub cache_hits: u64, pub cache_misses: u64, pub cache_evictions: u64, pub cache_put_failures: u64, pub fetches_started: u64, pub fetch_retries: u64, pub hash_mismatches: u64, pub size_mismatches: u64, pub oversize_aborts: u64, pub range_ignored: u64, pub offline_misses: u64, pub cancelled_queued: u64, pub cancelled_in_flight: u64, pub chunks_verified: u64, pub chunks_failed: u64, pub verified_bytes: u64, pub bytes_fetched: u64, pub bytes_from_cache: u64, pub resident_bytes: u64, pub peak_resident_bytes: u64, pub peak_in_flight: u64, pub commits: u64 }
+web::WebLoadCounters impl Clone	derive(Clone)
+web::WebLoadCounters impl Debug	derive(Debug)
+web::WebLoadCounters impl Default	derive(Default)
+web::WebLoadCounters impl Deserialize	derive(Deserialize)
+web::WebLoadCounters impl Eq	derive(Eq)
+web::WebLoadCounters impl PartialEq	derive(PartialEq)
+web::WebLoadCounters impl Serialize	derive(Serialize)
+web::WebLoaderPhase	pub enum WebLoaderPhase { ReadingPointer, Installing, Committing, Playable, Failed(WebAssetError) }
+web::WebLoaderPhase impl Clone	derive(Clone)
+web::WebLoaderPhase impl Debug	derive(Debug)
+web::WebLoaderPhase impl Eq	derive(Eq)
+web::WebLoaderPhase impl PartialEq	derive(PartialEq)
+web::WebLoaderPhase::as_str	pub fn as_str(&self) -> &'static str
+web::WebPakEntryInfo	pub struct WebPakEntryInfo { pub id: AssetId, pub path: String, pub type_path: String, pub offset: u64, pub compressed_size: u64, pub uncompressed_size: u64, pub compressed: bool, pub entry_hash: u64 }
+web::WebPakEntryInfo impl Clone	derive(Clone)
+web::WebPakEntryInfo impl Debug	derive(Debug)
+web::WebPakEntryInfo impl Deserialize	derive(Deserialize)
+web::WebPakEntryInfo impl Eq	derive(Eq)
+web::WebPakEntryInfo impl PartialEq	derive(PartialEq)
+web::WebPakEntryInfo impl Serialize	derive(Serialize)
+web::WebPakEntryInfo::to_asset_entry	pub fn to_asset_entry(&self, _: &str, _: WebAssetRole, _: Vec<String>, _: Option<String>) -> WebAssetEntry
+web::WebPakIndex	pub struct WebPakIndex { pub chunks: WebChunkIndex, pub entries: Vec<WebPakEntryInfo> }
+web::WebPakIndex impl Clone	derive(Clone)
+web::WebPakIndex impl Debug	derive(Debug)
+web::WebPakIndex impl Deserialize	derive(Deserialize)
+web::WebPakIndex impl Eq	derive(Eq)
+web::WebPakIndex impl PartialEq	derive(PartialEq)
+web::WebPakIndex impl Serialize	derive(Serialize)
+web::WebPakIndex::entry_by_id	pub fn entry_by_id(&self, _: AssetId) -> Option<&WebPakEntryInfo>
+web::WebPakIndex::entry_by_path	pub fn entry_by_path(&self, _: &str) -> Option<&WebPakEntryInfo>
+web::WebPakIndex::from_pak_bytes	pub fn from_pak_bytes(_: &str, _: &[u8], _: u32) -> Result<Self, WebAssetError>
+web::WebPointer	pub struct WebPointer { pub generation: u64, pub build: String }
+web::WebPointer impl Clone	derive(Clone)
+web::WebPointer impl Debug	derive(Debug)
+web::WebPointer impl Deserialize	derive(Deserialize)
+web::WebPointer impl Eq	derive(Eq)
+web::WebPointer impl PartialEq	derive(PartialEq)
+web::WebPointer impl Serialize	derive(Serialize)
+web::WebRangeMode	pub enum WebRangeMode { Range, ChunkFiles }
+web::WebRangeMode impl Clone	derive(Clone)
+web::WebRangeMode impl Copy	derive(Copy)
+web::WebRangeMode impl Debug	derive(Debug)
+web::WebRangeMode impl Default	derive(Default)
+web::WebRangeMode impl Deserialize	derive(Deserialize)
+web::WebRangeMode impl Eq	derive(Eq)
+web::WebRangeMode impl PartialEq	derive(PartialEq)
+web::WebRangeMode impl Serialize	derive(Serialize)
+web::WebRequestHandle	pub struct WebRequestHandle(_);
+web::WebRequestHandle impl Clone	derive(Clone)
+web::WebRequestHandle impl Copy	derive(Copy)
+web::WebRequestHandle impl Debug	derive(Debug)
+web::WebRequestHandle impl Eq	derive(Eq)
+web::WebRequestHandle impl Hash	derive(Hash)
+web::WebRequestHandle impl Ord	derive(Ord)
+web::WebRequestHandle impl PartialEq	derive(PartialEq)
+web::WebRequestHandle impl PartialOrd	derive(PartialOrd)
+web::WebResidency	pub struct WebResidency { .. }
+web::WebResidency impl Clone	derive(Clone)
+web::WebResidency impl Debug	derive(Debug)
+web::WebResidency impl Default	derive(Default)
+web::WebResidency impl Eq	derive(Eq)
+web::WebResidency impl PartialEq	derive(PartialEq)
+web::WebResidency::abandon	pub fn abandon(&mut self, _: &str)
+web::WebResidency::confirm_upload	pub fn confirm_upload(&mut self, _: &str, _: &VerifiedAsset) -> bool
+web::WebResidency::pending	pub fn pending(&self, _: &str) -> Option<&str>
+web::WebResidency::propose	pub fn propose(&mut self, _: &str, _: &str)
+web::WebResidency::visible	pub fn visible(&self, _: &str) -> Option<&str>
+web::WebTextureDecode	pub enum WebTextureDecode { Upload, CpuDecode, BasisTranscode }
+web::WebTextureDecode impl Clone	derive(Clone)
+web::WebTextureDecode impl Copy	derive(Copy)
+web::WebTextureDecode impl Debug	derive(Debug)
+web::WebTextureDecode impl Eq	derive(Eq)
+web::WebTextureDecode impl PartialEq	derive(PartialEq)
+web::WebTextureEncoding	pub enum WebTextureEncoding { Etc1s, Uastc, Bc(BcnKind), Etc2(Etc2Format), Astc { block_w: u8, block_h: u8 }, Rgba8, Rg8 }
+web::WebTextureEncoding impl Clone	derive(Clone)
+web::WebTextureEncoding impl Copy	derive(Copy)
+web::WebTextureEncoding impl Debug	derive(Debug)
+web::WebTextureEncoding impl Eq	derive(Eq)
+web::WebTextureEncoding impl Hash	derive(Hash)
+web::WebTextureEncoding impl PartialEq	derive(PartialEq)
+web::WebTextureEncoding::block	pub const fn block(self) -> (u32, u32, u64)
+web::WebTextureEncoding::two_channel	pub const fn two_channel(self) -> bool
+web::WebTextureInfo	pub struct WebTextureInfo { pub encoding: WebTextureEncoding, pub width: u32, pub height: u32, pub levels: u32, pub srgb: bool, pub layers: u32, pub faces: u32 }
+web::WebTextureInfo impl Clone	derive(Clone)
+web::WebTextureInfo impl Copy	derive(Copy)
+web::WebTextureInfo impl Debug	derive(Debug)
+web::WebTextureInfo impl Eq	derive(Eq)
+web::WebTextureInfo impl PartialEq	derive(PartialEq)
+web::WebTextureInfo::level_bytes	pub fn level_bytes(&self, _: u32) -> u64
+web::WebTexturePlan	pub struct WebTexturePlan { pub variant: usize, pub target: WebTextureTarget, pub decode: WebTextureDecode, pub srgb: bool, pub first_level: u32, pub levels: u32, pub width: u32, pub height: u32, pub gpu_bytes: u64, pub staging_bytes: u64 }
+web::WebTexturePlan impl Clone	derive(Clone)
+web::WebTexturePlan impl Copy	derive(Copy)
+web::WebTexturePlan impl Debug	derive(Debug)
+web::WebTexturePlan impl Eq	derive(Eq)
+web::WebTexturePlan impl PartialEq	derive(PartialEq)
+web::WebTextureTarget	pub enum WebTextureTarget { Native(WebTextureEncoding), Rgba8 { srgb: bool }, Rg8 }
+web::WebTextureTarget impl Clone	derive(Clone)
+web::WebTextureTarget impl Copy	derive(Copy)
+web::WebTextureTarget impl Debug	derive(Debug)
+web::WebTextureTarget impl Eq	derive(Eq)
+web::WebTextureTarget impl PartialEq	derive(PartialEq)
+web::WebTextureUsage	pub enum WebTextureUsage { Color, Normal, Data }
+web::WebTextureUsage impl Clone	derive(Clone)
+web::WebTextureUsage impl Copy	derive(Copy)
+web::WebTextureUsage impl Debug	derive(Debug)
+web::WebTextureUsage impl Eq	derive(Eq)
+web::WebTextureUsage impl PartialEq	derive(PartialEq)
+web::decode_level_to_rgba8	pub fn decode_level_to_rgba8(_: WebTextureEncoding, _: bool, _: u32, _: u32, _: &[u8]) -> Result<Vec<u8>, WebAssetError>
+web::decode_verified_ktx2_level	pub fn decode_verified_ktx2_level(_: &VerifiedAsset, _: &WebTexturePlan, _: u32) -> Result<Vec<u8>, WebAssetError>
+web::decode_verified_pak_entry	pub fn decode_verified_pak_entry(_: &VerifiedAsset, _: &WebPakEntryInfo, _: u64) -> Result<Vec<u8>, WebAssetError>
+web::inspect_ktx2	pub fn inspect_ktx2(_: &[u8]) -> Result<WebTextureInfo, WebAssetError>
+web::pack_rgba8_to_rg8	pub fn pack_rgba8_to_rg8(_: &[u8]) -> Result<Vec<u8>, WebAssetError>
+web::plan_web_texture	pub fn plan_web_texture(_: &[WebTextureInfo], _: WebTextureUsage, _: WebGpuTextureCaps, _: u64) -> Result<WebTexturePlan, WebAssetError>
+web::testing	pub mod testing
+web::testing::MemoryServerMode	pub enum MemoryServerMode { Ranges, IgnoresRange }
+web::testing::MemoryServerMode impl Clone	derive(Clone)
+web::testing::MemoryServerMode impl Copy	derive(Copy)
+web::testing::MemoryServerMode impl Debug	derive(Debug)
+web::testing::MemoryServerMode impl Default	derive(Default)
+web::testing::MemoryServerMode impl Eq	derive(Eq)
+web::testing::MemoryServerMode impl PartialEq	derive(PartialEq)
+web::testing::MemoryWebIo	pub struct MemoryWebIo { .. }
+web::testing::MemoryWebIo impl Debug	derive(Debug)
+web::testing::MemoryWebIo impl Default	derive(Default)
+web::testing::MemoryWebIo impl WebIo	impl WebIo for MemoryWebIo
+web::testing::MemoryWebIo.aborted	pub aborted: u64
+web::testing::MemoryWebIo.bytes_served	pub bytes_served: u64
+web::testing::MemoryWebIo.cache	pub cache: BTreeMap<String, Vec<u8>>
+web::testing::MemoryWebIo.cache_heads	pub cache_heads: bool
+web::testing::MemoryWebIo.cache_read_errors	pub cache_read_errors: BTreeSet<String>
+web::testing::MemoryWebIo.corrupt_fetches	pub corrupt_fetches: BTreeMap<String, u32>
+web::testing::MemoryWebIo.fail_puts	pub fail_puts: bool
+web::testing::MemoryWebIo.files	pub files: BTreeMap<String, Vec<u8>>
+web::testing::MemoryWebIo.hold_fetches	pub hold_fetches: bool
+web::testing::MemoryWebIo.log	pub log: Vec<String>
+web::testing::MemoryWebIo.mode	pub mode: MemoryServerMode
+web::testing::MemoryWebIo.no_content_length	pub no_content_length: bool
+web::testing::MemoryWebIo.offline	pub offline: bool
+web::testing::MemoryWebIo.piece	pub piece: usize
+web::testing::MemoryWebIo.pointers	pub pointers: BTreeMap<(String, String), WebPointer>
+web::testing::MemoryWebIo.trailing_garbage	pub trailing_garbage: BTreeMap<String, usize>
+web::testing::MemoryWebIo::damage_cache_entry	pub fn damage_cache_entry(&mut self, _: &str) -> bool
+web::testing::MemoryWebIo::new	pub fn new(_: MemoryServerMode) -> Self
+web::testing::MemoryWebIo::open_ops	pub fn open_ops(&self) -> usize
+web::testing::MemoryWebIo::release	pub fn release(&mut self)
+web::testing::MemoryWebIo::serve	pub fn serve(&mut self, _: impl Into<String>, _: Vec<u8>)
+web::testing::cache_key	pub fn cache_key(_: &str, _: &str, _: u64, _: &str, _: &str) -> WebCacheKey

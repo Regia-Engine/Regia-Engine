@@ -523,9 +523,14 @@ struct FavoriteDrag(usize);
 enum PaneAction {
     Navigate(String),
     ShowCollection(String),
+    /// An asset dropped on a folder row: opens the Move here / Copy here menu (ADR-12736).
     MoveAsset {
         from: String,
         folder: String,
+        /// Ctrl or Cmd held at the drop: Copy here is the focused choice.
+        copy: bool,
+        /// The drop point, where the menu opens.
+        at: egui::Pos2,
     },
     AddToCollection {
         name: String,
@@ -855,6 +860,11 @@ pub fn folder_pane(
                     actions.push(PaneAction::MoveAsset {
                         from: drag.path.clone(),
                         folder: row.path.clone(),
+                        copy: ui.input(|i| i.modifiers.command),
+                        at: ui
+                            .ctx()
+                            .pointer_interact_pos()
+                            .unwrap_or_else(|| response.rect.center()),
                     });
                 }
                 if response.has_focus() {
@@ -918,8 +928,14 @@ pub fn folder_pane(
                 nav.navigate(&path);
             }
             PaneAction::ShowCollection(name) => nav.collection = Some(name),
-            PaneAction::MoveAsset { from, folder } if run_drops => {
-                state.toast = Some(move_into_folder(world, state, &from, &folder));
+            PaneAction::MoveAsset {
+                from,
+                folder,
+                copy,
+                at,
+            } if run_drops => {
+                // The drop asks first: Move here or Copy here, then any name clash (ADR-12736).
+                crate::content_copy::begin_drop(world, &from, &folder, copy, at);
             }
             PaneAction::AddToCollection { name, path } if run_drops => {
                 state.toast = Some(crate::content_collections::add_paths(world, &name, &[path]));

@@ -60,7 +60,12 @@ pub fn run() -> ExitCode {
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
     tracing_subscriber::fmt().with_env_filter(filter).init();
-    match run_lab() {
+    let result = if std::env::args().any(|a| a == "--rig-graph-budget") {
+        rig_graph_budget()
+    } else {
+        run_lab()
+    };
+    match result {
         Ok(report) => {
             println!("{report}");
             ExitCode::SUCCESS
@@ -72,6 +77,28 @@ pub fn run() -> ExitCode {
     }
 }
 
+/// Warm Rig Graph solve passes `--rig-graph-budget` times (spec 104 § 10). The figure is a
+/// measurement printed for the progress doc; nothing asserts on it.
+const RIG_GRAPH_BUDGET_PASSES: u32 = 20_000;
+
+/// Times [`RIG_GRAPH_BUDGET_PASSES`] warm solves of the sample rig and reports the mean per pass.
+fn rig_graph_budget() -> Result<String, String> {
+    let mut rig = anim_lab::rig_graph::BudgetRig::new()?;
+    let mut chain_solves = 0usize;
+    let start = std::time::Instant::now();
+    for _ in 0..RIG_GRAPH_BUDGET_PASSES {
+        chain_solves += rig.solve_once();
+    }
+    let elapsed = start.elapsed();
+    let per_pass_us = elapsed.as_secs_f64() * 1e6 / f64::from(RIG_GRAPH_BUDGET_PASSES);
+    Ok(format!(
+        "anim_lab: rig graph budget: {RIG_GRAPH_BUDGET_PASSES} warm passes, {} chain solves per pass, {per_pass_us:.2} us per pass ({:.3} s total), pose {:016x}",
+        chain_solves / RIG_GRAPH_BUDGET_PASSES as usize,
+        elapsed.as_secs_f64(),
+        rig.hash()
+    ))
+}
+
 fn run_lab() -> Result<String, String> {
     let example = load_example()?;
     // The montage-in-a-graph case needs no downloaded content: it runs first.
@@ -80,6 +107,8 @@ fn run_lab() -> Result<String, String> {
     let reach_line = anim_lab::reach::run()?;
     // The procedural walker case (GaitRig hexapod, FootPlacement biped on stairs) needs none either.
     let locomotion_line = anim_lab::locomotion::summary()?;
+    // The Rig Graph case (spec 104 § 12.6) runs on the demo humanoid: no download either.
+    let rig_graph_line = anim_lab::rig_graph::run()?;
     let cache = cache_dir()?;
     let fox_path = ensure_glb(&cache, "Fox.glb", FOX_URL)?;
     let cesium_path = ensure_glb(&cache, "CesiumMan.glb", CESIUM_URL)?;
@@ -110,7 +139,7 @@ fn run_lab() -> Result<String, String> {
 
     let _ = example.root;
     Ok(format!(
-        "anim_lab: parsed locomotion.animgraph.ron ({} parameters)\n{cesium_line}\n{fox_line}\nanim_lab: turret look-at followed AimTarget\nanim_lab: {slot_line}\n{reach_line}\n{locomotion_line}",
+        "anim_lab: parsed locomotion.animgraph.ron ({} parameters)\n{cesium_line}\n{fox_line}\nanim_lab: turret look-at followed AimTarget\nanim_lab: {slot_line}\n{reach_line}\n{locomotion_line}\n{rig_graph_line}",
         example.parameters.len()
     ))
 }

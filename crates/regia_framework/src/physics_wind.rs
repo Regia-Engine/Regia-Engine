@@ -12,8 +12,10 @@
 //! clamped at zero so the body never overshoots the wind), so a body falling in still air
 //! settles on `sqrt(2 m g / (ρ Cd A))` exactly in the discrete system. The wind is the 10 m
 //! surface wind on world X and Z and is applied at every height; without a [`SceneWind`], or in
-//! `SceneWindMode::Off`, the air is still. Bodies without [`WindDrag`] are untouched, and nothing
-//! runs while no body carries it.
+//! `SceneWindMode::Off`, the air is still. When a [`WindField`] exists (spec 141 § 5.6), each
+//! body reads the field's CPU mirror at its own position on the field's tick instead (profile,
+//! turbulence, gust fronts and local sources included). Bodies without [`WindDrag`] are
+//! untouched, and nothing runs while no body carries it.
 //!
 //! Provenance: quadratic drag is the textbook drag equation (Wikipedia, "Drag (physics)";
 //! "Terminal velocity"); the sea-level air density 1.225 kg/m³ is the International Standard
@@ -24,7 +26,11 @@ use regia_app::prelude::*;
 use regia_core::math::Vec3;
 use regia_physics::convert::{from_rapier_vec3, to_rapier_vec3};
 use regia_physics::{PhysicsStep, PhysicsWorld, RigidBodyHandle, apply_force_fields, step_physics};
+use regia_scene::Transform;
 use regia_scene::weather::{SceneWind, SceneWindMode};
+use regia_scene::wind_field::{
+    WIND_BLAST_FRONT_SPEED_M_PER_S, WindField, WindFieldAdvance, WindFieldPlugin, WindSource, WindSourceKind,
+};
 use tracing::{debug_span, instrument};
 
 /// The sea-level air density of the International Standard Atmosphere (kg/m³).
@@ -94,6 +100,19 @@ pub fn drag_velocity(v: Vec3, wind: Vec3, drag: &WindDrag, density: f32, mass: f
     if out.is_finite() { out } else { v }
 }
 
+/// The wind a body at `position` feels: the [`WindField`]'s mirror on its tick when a field
+/// exists, else [`air_velocity`]. A non-finite sample is still air.
+#[must_use]
+pub fn air_velocity_at(scene: Option<&SceneWind>, field: Option<&WindField>, position: Vec3) -> Vec3 {
+    match field {
+        Some(field) => {
+            let v = field.sample(position.to_array(), field.tick).velocity_vec3();
+            if v.is_finite() { v } else { Vec3::ZERO }
+        }
+        None => air_velocity(scene),
+    }
+}
+
 /// Applies [`WindDrag`] to the bodies that carry it, in rapier handle order.
 ///
 /// The order reaches rapier: every `get_mut` queues the body as modified and a velocity change
@@ -107,6 +126,7 @@ pub fn drag_velocity(v: Vec3, wind: Vec3, drag: &WindDrag, density: f32, mass: f
 pub fn apply_wind_drag(
     fixed: Res<FixedTime>,
     wind: Option<Res<SceneWind>>,
+    field: Option<Res<WindField>>,
     density: Res<AirDensity>,
     mut physics: ResMut<PhysicsWorld>,
     bodies: Query<(&'static RigidBodyHandle, &'static WindDrag)>,
@@ -115,6 +135,7 @@ pub fn apply_wind_drag(
     let _span = debug_span!("apply_wind_drag").entered();
     let dt = fixed.step().as_secs_f32();
     let air = air_velocity(wind.as_deref());
+    let frame = field.as_deref().map(|f| f.frame(f.tick));
     order.clear();
     order.extend(bodies.iter().map(|(handle, drag)| (*handle, *drag)));
     // Live handles are unique, so the unstable sort (which allocates nothing) is repeatable.
@@ -127,6 +148,14 @@ pub fn apply_wind_drag(
             continue;
         }
         let v = from_rapier_vec3(rb.linvel());
+        let air = match &frame {
+            Some(frame) => {
+                let at = from_rapier_vec3(rb.translation());
+                let w = frame.sample(at.to_array()).velocity_vec3();
+                if w.is_finite() { w } else { Vec3::ZERO }
+            }
+            None => air,
+        };
         let next = drag_velocity(v, air, drag, density.0, rb.mass(), dt);
         if next != v {
             rb.set_linvel(to_rapier_vec3(next), true);
@@ -157,6 +186,51 @@ impl Plugin for PhysicsWindPlugin {
                     .before(step_physics)
                     .in_set(PhysicsStep),
             );
+    }
+}
+
+/// `FixedUpdate`: every [`crate::explosion::ExplosionEvent`] with a TNT charge becomes a
+/// `Blast` wind source at its centre (spec 141 § 5.5) while a [`WindField`] exists: the
+/// default visual front speed, the field's current tick. The field's advance despawns it once
+/// it is spent.
+pub fn explosions_to_wind_sources(
+    field: Option<Res<WindField>>,
+    mut events: MessageReader<crate::explosion::ExplosionEvent>,
+    mut commands: Commands,
+) {
+    let Some(field) = field else {
+        events.clear();
+        return;
+    };
+    for crate::explosion::ExplosionEvent(explosion) in events.read() {
+        let charge_kg = explosion.tnt_kg;
+        if !(charge_kg.is_finite() && charge_kg > 0.0 && explosion.center.is_finite()) {
+            continue;
+        }
+        commands.spawn((
+            Transform::from_translation(explosion.center),
+            WindSource {
+                kind: WindSourceKind::Blast {
+                    charge_kg,
+                    front_speed_m_per_s: WIND_BLAST_FRONT_SPEED_M_PER_S,
+                    start_tick: field.tick,
+                },
+                gameplay: false,
+            },
+        ));
+    }
+}
+
+/// Explosions blow the wind field: registers [`explosions_to_wind_sources`] (and the
+/// field's own plugin). Opt-in, like the field.
+#[derive(Default)]
+pub struct ExplosionWindPlugin;
+
+impl Plugin for ExplosionWindPlugin {
+    fn build(&self, app: &mut App) {
+        app.add_plugins(WindFieldPlugin)
+            .add_message::<crate::explosion::ExplosionEvent>()
+            .add_systems(FixedUpdate, explosions_to_wind_sources.after(WindFieldAdvance));
     }
 }
 
@@ -309,6 +383,84 @@ mod tests {
             v,
             "NaN dt must not snap the body to the wind"
         );
+    }
+
+    /// Spec 141 § 5.6: with a `WindField` the body reads the mirror at its position (here a
+    /// directional source the mean wind does not have), and `SceneWind` `Off` stills the field.
+    #[test]
+    fn a_wind_field_drives_the_drag_at_the_body() {
+        use regia_scene::wind_field::{WindFieldPlugin, WindSource, WindSourceKind};
+        let mut app = app(Vec3::ZERO);
+        app.add_plugins(WindFieldPlugin);
+        app.insert_resource(WindField {
+            turbulence_override: Some(0.0),
+            ..WindField::default()
+        });
+        app.insert_resource(SceneWind::manual([0.0, 0.0]));
+        // A vent blowing +Z through the body's position, 5000 m up, long enough that the body
+        // (at most 7 m/s for 10 s) stays inside it.
+        app.world_mut().spawn((
+            Transform::from_translation(Vec3::new(0.0, 5000.0, -5.0)),
+            WindSource {
+                kind: WindSourceKind::Directional {
+                    velocity_m_per_s: Vec3::new(0.0, 0.0, 7.0),
+                    length_m: 1000.0,
+                    radius_m: 10.0,
+                    soft_edge_m: 1.0,
+                },
+                gameplay: false,
+            },
+        ));
+        let e = body(&mut app, 1.0, WindDrag { area: 1.0, cd: 1.0 });
+        for _ in 0..600 {
+            app.update();
+        }
+        let v = velocity(&app, e);
+        assert!(
+            (v.z - 7.0).abs() < 0.2 && v.x.abs() < 0.05,
+            "carried by the vent: {v:?}"
+        );
+        assert_eq!(
+            air_velocity_at(None, None, Vec3::ZERO),
+            Vec3::ZERO,
+            "no field, no scene wind: still air"
+        );
+        app.insert_resource(SceneWind {
+            mode: SceneWindMode::Off,
+            ..SceneWind::CALM
+        });
+        for _ in 0..3000 {
+            app.update();
+        }
+        assert!(velocity(&app, e).length() < 0.05, "Off stills the field too");
+    }
+
+    /// Spec 141 § 5.5: an explosion with a charge becomes a `Blast` source while a field
+    /// exists; without a field, or without a charge, nothing spawns.
+    #[test]
+    fn explosions_become_blast_sources() {
+        use crate::explosion::{Explosion, ExplosionEvent};
+        let mut app = App::new();
+        app.add_plugins(ExplosionWindPlugin);
+        let boom = |tnt_kg: f32| ExplosionEvent(Explosion::from_tnt(Vec3::new(3.0, 1.0, -2.0), tnt_kg));
+        app.world_mut().write_message(boom(5.0));
+        app.world_mut().run_schedule(FixedUpdate);
+        let count = |app: &mut App| app.world_mut().query::<&WindSource>().iter(app.world()).count();
+        assert_eq!(count(&mut app), 0, "no field, no source");
+        app.insert_resource(WindField::default());
+        app.world_mut().write_message(boom(0.0));
+        app.world_mut().write_message(boom(5.0));
+        app.world_mut().run_schedule(FixedUpdate);
+        assert_eq!(count(&mut app), 1, "only the charged one");
+        let source = *app
+            .world_mut()
+            .query::<&WindSource>()
+            .single(app.world())
+            .expect("one");
+        assert!(matches!(
+            source.kind,
+            WindSourceKind::Blast { charge_kg, .. } if charge_kg == 5.0
+        ));
     }
 
     /// A marker that moves an entity into another table.

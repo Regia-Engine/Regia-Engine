@@ -239,8 +239,31 @@ fn vec3_from_value(value: &Value) -> Option<[f64; 3]> {
 }
 
 /// The world-space translation of an entity's `Transform` (f64 for wide dynamic range), or
-/// `None` when the entity has no reflected `Transform`.
+/// `None` when the entity has no `Transform`.
+///
+/// Composes `regia_scene::Transform` up the `ChildOf` chain so parented entities (such as roots
+/// under a beside-level placement frame) resolve to their world draw position even before
+/// `PostUpdate` transform propagation runs.
 pub(crate) fn translation_of(world: &World, registry: &TypeRegistry, entity: Entity) -> Option<[f64; 3]> {
+    if let Some(local) = world.get::<regia_scene::Transform>(entity) {
+        let mut affine = local.compute_affine();
+        if let Some(first_parent) = world.get::<ChildOf>(entity).map(ChildOf::parent) {
+            let mut seen = vec![entity];
+            let mut cursor = Some(first_parent);
+            while let Some(parent) = cursor {
+                if seen.contains(&parent) {
+                    break;
+                }
+                seen.push(parent);
+                if let Some(t) = world.get::<regia_scene::Transform>(parent) {
+                    affine = t.compute_affine() * affine;
+                }
+                cursor = world.get::<ChildOf>(parent).map(ChildOf::parent);
+            }
+        }
+        let t = affine.translation;
+        return Some([f64::from(t.x), f64::from(t.y), f64::from(t.z)]);
+    }
     let value = reflected_value(world, registry, entity, "Transform").ok()??;
     let translation = value.get("translation")?;
     vec3_from_value(translation)
@@ -313,6 +336,12 @@ pub(crate) fn query_entities(world: &mut World, params: &Value) -> Result<Value,
             continue;
         }
         let comps = components_of(world, &registry, entity);
+        // Editor-internal entities (`regia_editor::visibility::EditorHidden`) are omitted from
+        // scene queries (ADR-13821). Matched by component name so `regia_agent` stays free of an
+        // editor dependency.
+        if comps.iter().any(|(short, _, _)| short == "EditorHidden") {
+            continue;
+        }
         if let Some(c) = component
             && !comps.iter().any(|(short, full, _)| short == c || full == c)
         {
@@ -1362,6 +1391,109 @@ mod tests {
 
         let in_box = query_entities(world, &json!({ "component": "Transform", "box": { "min": [9.0, -1.0, -1.0], "max": [11.0, 1.0, 1.0] } })).expect("box");
         assert_eq!(in_box["count"], 1);
+    }
+
+    #[test]
+    fn query_entities_finds_beside_root_at_placement_and_omits_editor_hidden() {
+        #[derive(Component)]
+        struct EditorHidden;
+
+        let mut app = app();
+        let (frame, beside_root, hidden_copy, rotated_child) = {
+            let world = app.world_mut();
+            let frame = world
+                .spawn((
+                    Name::new("BesideFrame"),
+                    Transform::from_translation(Vec3::new(100.0, 0.0, 40.0)),
+                    EditorHidden,
+                ))
+                .id();
+            let beside_root = world
+                .spawn((
+                    Name::new("BesideRoot"),
+                    Transform::from_translation(Vec3::ZERO),
+                    ChildOf(frame),
+                ))
+                .id();
+            let hidden_copy = world
+                .spawn((
+                    Name::new("HiddenCopy"),
+                    Transform::from_translation(Vec3::new(100.0, 0.0, 40.0)),
+                    EditorHidden,
+                ))
+                .id();
+            let rotated_parent = world
+                .spawn((
+                    Name::new("RotatedParent"),
+                    Transform {
+                        translation: Vec3::new(10.0, 0.0, 0.0),
+                        rotation: Quat::from_rotation_y(std::f32::consts::FRAC_PI_2),
+                        scale: Vec3::ONE,
+                    },
+                    EditorHidden,
+                ))
+                .id();
+            let rotated_child = world
+                .spawn((
+                    Name::new("RotatedChild"),
+                    Transform::from_translation(Vec3::new(1.0, 0.0, 0.0)),
+                    ChildOf(rotated_parent),
+                ))
+                .id();
+            (frame, beside_root, hidden_copy, rotated_child)
+        };
+        let world = app.world_mut();
+
+        let at_placement = query_entities(
+            world,
+            &json!({ "near": { "point": [100.0, 0.0, 40.0], "radius": 1.0 } }),
+        )
+        .expect("near placement");
+        assert_eq!(
+            at_placement["count"], 1,
+            "beside root draws at placement and hidden copies are omitted: {at_placement}"
+        );
+        assert_eq!(at_placement["entities"][0]["entity"], beside_root.to_bits());
+        assert_eq!(at_placement["entities"][0]["name"], "BesideRoot");
+        assert_eq!(
+            at_placement["entities"][0]["translation"],
+            json!([100.0, 0.0, 40.0])
+        );
+
+        let at_origin = query_entities(
+            world,
+            &json!({ "near": { "point": [0.0, 0.0, 0.0], "radius": 1.0 } }),
+        )
+        .expect("near origin");
+        assert_eq!(
+            at_origin["count"], 0,
+            "beside root is at its world placement, not its local origin: {at_origin}"
+        );
+
+        let hidden_by_name = query_entities(world, &json!({ "name": "HiddenCopy" })).expect("name");
+        assert_eq!(
+            hidden_by_name["count"], 0,
+            "EditorHidden entity must be omitted: {hidden_by_name}"
+        );
+        let frame_by_name = query_entities(world, &json!({ "name": "BesideFrame" })).expect("name");
+        assert_eq!(
+            frame_by_name["count"],
+            0,
+            "EditorHidden frame {} must be omitted: {frame_by_name}",
+            frame.to_bits()
+        );
+        let _ = hidden_copy;
+
+        let rotated = query_entities(
+            world,
+            &json!({ "near": { "point": [10.0, 0.0, -1.0], "radius": 0.1 } }),
+        )
+        .expect("near rotated child");
+        assert_eq!(
+            rotated["count"], 1,
+            "child of rotated parent uses composed world translation: {rotated}"
+        );
+        assert_eq!(rotated["entities"][0]["entity"], rotated_child.to_bits());
     }
 
     #[test]

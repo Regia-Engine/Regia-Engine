@@ -20,6 +20,7 @@
 //! The tile is made on the GPU every frame (`cs_caustic_tile` in `water_body.wgsl`) from the same
 //! ripple map the surface uses; [`cpu_tile`] is its CPU mirror.
 
+use regia_app::prelude::{Reflect, bevy_reflect};
 use serde::{Deserialize, Serialize};
 
 use super::clock::WaterClock;
@@ -59,7 +60,7 @@ pub const CHROMATIC_SPREAD: f32 = 0.15;
 /// Off by default. The look is not one of the frozen content formats (spec 12 § 4a lists none for
 /// water): the field is additive, read with `serde(default)` and left out of a save while it is
 /// the default, so existing files and their bytes do not change.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Reflect)]
 #[serde(default)]
 pub struct WaterCaustics {
     /// Draw caustics on what lies below the surface and shafts under it. `false` costs nothing.

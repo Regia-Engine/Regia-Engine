@@ -15,6 +15,10 @@ struct Params {
     bank: String,
     #[serde(default)]
     line_id: Option<u32>,
+    #[serde(default)]
+    cooldown_ms: Option<u32>,
+    #[serde(default)]
+    minimum_gap_ms: Option<u32>,
 }
 
 fn bad_params(detail: impl std::fmt::Display) -> RpcError {
@@ -22,7 +26,7 @@ fn bad_params(detail: impl std::fmt::Display) -> RpcError {
         INVALID_PARAMS,
         "audio_announce_bad_params",
         format!("bad `audio.announce` parameters: {detail}"),
-        "pass { bank, line_id? }; bank is a string, line_id is an integer variation index",
+        "pass { bank, line_id?, cooldown_ms?, minimum_gap_ms? }; bank is a string; indices and pacing are unsigned 32-bit integers",
     )
 }
 
@@ -37,11 +41,15 @@ fn outcome_name(outcome: AnnounceOutcome) -> &'static str {
 
 fn snapshot(audio: &Audio, bank: &str, requested: Option<u32>, outcome: AnnounceOutcome) -> Value {
     let playing = audio.announcer_line();
+    let pacing = audio.announcer_pacing(bank);
     json!({
         "outcome": outcome_name(outcome),
         "bank": bank,
         "line_id": requested,
         "queued": audio.announcer_queued(),
+        "cooldown_ms": u64::try_from(pacing.0.as_millis()).unwrap_or(u64::MAX),
+        "minimum_gap_ms": u64::try_from(pacing.1.as_millis()).unwrap_or(u64::MAX),
+        "gap_remaining_ms": pacing.2 * 1000.0,
         "playing_bank": playing.map(|(id, _)| id),
         "playing_line_id": playing.map(|(_, index)| index),
     })
@@ -90,6 +98,12 @@ pub(crate) fn announce(world: &mut World, params: &Value) -> Result<Value, RpcEr
             ));
         }
     }
+    if let Some(ms) = params.cooldown_ms {
+        audio.set_announcer_line_cooldown(&params.bank, std::time::Duration::from_millis(u64::from(ms)));
+    }
+    if let Some(ms) = params.minimum_gap_ms {
+        audio.set_announcer_minimum_gap(std::time::Duration::from_millis(u64::from(ms)));
+    }
     let outcome = match params.line_id {
         Some(line_id) => audio.announce_line(&params.bank, line_id),
         None => audio.announce(&params.bank),
@@ -123,6 +137,44 @@ mod tests {
         let mut world = World::new();
         world.insert_resource(audio);
         world
+    }
+
+    #[test]
+    fn host_duration_readback_saturates_instead_of_panicking() {
+        let mut world = World::new();
+        let mut audio = headless();
+        audio.register_announcer_bank(
+            "callout",
+            AnnouncerBank::new(vec![clip()], AnnouncePriority::Normal),
+        );
+        audio.set_announcer_minimum_gap(std::time::Duration::MAX);
+        audio.set_announcer_line_cooldown("callout", std::time::Duration::MAX);
+        world.insert_resource(audio);
+        let result = announce(&mut world, &json!({"bank":"callout"})).expect("announce");
+        assert_eq!(result["minimum_gap_ms"], json!(u64::MAX));
+        assert_eq!(result["cooldown_ms"], json!(u64::MAX));
+    }
+
+    #[test]
+    fn pacing_parameters_are_applied_and_reported() {
+        let mut world = World::new();
+        let mut audio = headless();
+        audio.register_announcer_bank(
+            "callout",
+            AnnouncerBank::new(vec![clip()], AnnouncePriority::Normal),
+        );
+        world.insert_resource(audio);
+        let result = announce(
+            &mut world,
+            &json!({"bank":"callout", "cooldown_ms":2500, "minimum_gap_ms":300}),
+        )
+        .expect("announce");
+        assert_eq!(result["cooldown_ms"], 2500);
+        assert_eq!(result["minimum_gap_ms"], 300);
+        assert_eq!(
+            announce(&mut world, &json!({"bank":"callout"})).expect("duplicate")["outcome"],
+            "rejected"
+        );
     }
 
     #[test]

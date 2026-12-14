@@ -204,6 +204,19 @@ impl ShotPlayer {
         self.playing = true;
     }
 
+    /// Sets whether the clock is running, without moving it.
+    ///
+    /// [`play`](Self::play) restarts a finished non-looping list at time zero, and that restart
+    /// samples the start, so it can count a cut. This only writes the playing bit. A list already
+    /// parked on its last frame stays there, and a list with nothing loaded stays stopped. The
+    /// next [`advance`](Self::advance) still stops a non-looping list that sits at its duration.
+    pub fn set_playing(&mut self, playing: bool) {
+        if playing && self.sequence.is_none() {
+            return;
+        }
+        self.playing = playing;
+    }
+
     /// Stops the clock where it is.
     pub fn pause(&mut self) {
         self.playing = false;
@@ -604,6 +617,32 @@ mod tests {
         p.play();
         assert_eq!(p.time(), 0.0, "play from the end restarts");
         assert!(p.is_playing());
+    }
+
+    /// Render movie pauses a playing list in place, including one `seek` left on its last frame
+    /// before `advance` stops it. Putting the bit back must not take `play`'s restart.
+    #[test]
+    fn set_playing_leaves_a_finished_non_looping_list_in_place() {
+        let mut p = player(vec![shot("a", 2.0), shot("b", 2.0)]);
+        p.play();
+        let duration = p.sequence().expect("sequence").duration();
+        p.seek(duration);
+        assert!(p.is_playing() && p.is_finished() && !p.is_looping());
+        let cuts = p.cuts();
+        let shot_at_end = p.sample().expect("last frame").shot;
+        p.pause();
+        assert!(!p.is_playing());
+        p.set_playing(true);
+        assert!(p.is_playing());
+        assert_eq!(p.time(), duration);
+        assert_eq!(p.sample().expect("last frame").shot, shot_at_end);
+        assert_eq!(p.cuts(), cuts, "the bit comes back without sampling time zero");
+        p.set_playing(false);
+        assert!(!p.is_playing());
+        assert_eq!(p.time(), duration);
+        p.play();
+        assert_eq!(p.time(), 0.0, "play from the end still restarts");
+        assert!(p.cuts() > cuts, "that restart samples the start and counts a cut");
     }
 
     #[test]

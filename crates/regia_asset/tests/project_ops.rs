@@ -10,6 +10,30 @@ mod tests {
     };
     use regia_asset::{AssetId, META_FORMAT_VERSION, MetaSidecar};
 
+    #[cfg(any(unix, windows))]
+    fn directory_link(target: &Path, link: &Path) {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, link).expect("directory symlink");
+        #[cfg(windows)]
+        {
+            // `mklink` parses a `/` inside a path argument as the start of a switch
+            // (`.../localized/fr` fails with `Invalid switch - "fr"`), so both paths are
+            // rebuilt from their components, which joins them with `\`.
+            let native = |path: &Path| path.components().collect::<PathBuf>();
+            let output = std::process::Command::new("cmd")
+                .args(["/D", "/C", "mklink", "/J"])
+                .arg(native(link))
+                .arg(native(target))
+                .output()
+                .expect("create directory junction");
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
+
     fn temp_project(tag: &str) -> PathBuf {
         let dir = regia_test_utils::unique_temp_dir(&format!("move-{tag}"));
         std::fs::create_dir_all(dir.join("assets")).expect("mkdir");
@@ -418,5 +442,183 @@ mod tests {
             vec!["assets/by_path.ron".to_string()]
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// LOC-01: localized variants (`localized/<L>/<rel>`) move with their base, keep their
+    /// sidecars, have their path references rewritten, and move back on the reverse move (undo).
+    #[test]
+    fn localized_variants_follow_their_base_on_move() {
+        let root = temp_project("variants-follow");
+        source_with_meta(&root, "ui/sign.png", "png");
+        let fr_id = source_with_meta(&root, "localized/fr/ui/sign.png", "png");
+        source_with_meta(&root, "localized/de/ui/sign.png", "png");
+        // A locale folder without a variant of this asset is left alone.
+        source_with_meta(&root, "localized/ja/ui/other.png", "png");
+        std::fs::write(
+            root.join("assets/menu.ron"),
+            "(art: \"ui/sign.png\", fr_art: \"localized/fr/ui/sign.png\")",
+        )
+        .expect("write menu");
+
+        move_asset(&root, "assets/ui/sign.png", "assets/art/board.png").expect("move");
+
+        let a = root.join("assets");
+        assert!(a.join("art/board.png").exists());
+        for locale in ["fr", "de"] {
+            assert!(
+                !a.join(format!("localized/{locale}/ui/sign.png")).exists(),
+                "{locale} variant left behind"
+            );
+            let moved = a.join(format!("localized/{locale}/art/board.png"));
+            assert!(moved.exists(), "{locale} variant did not follow");
+            assert!(meta_path_for(&moved).exists(), "{locale} sidecar did not follow");
+        }
+        let fr_meta = MetaSidecar::from_ron(
+            &std::fs::read(meta_path_for(&a.join("localized/fr/art/board.png"))).expect("fr meta"),
+        )
+        .expect("parse fr meta");
+        assert_eq!(fr_meta.id, fr_id, "a variant keeps its id");
+        assert!(a.join("localized/ja/ui/other.png").exists());
+        assert!(
+            !a.join("localized/ja/art").exists(),
+            "no folder made for a locale without a variant"
+        );
+        let menu = std::fs::read_to_string(a.join("menu.ron")).expect("menu");
+        assert_eq!(
+            menu,
+            "(art: \"art/board.png\", fr_art: \"localized/fr/art/board.png\")"
+        );
+
+        // The reverse move (what undo runs) brings the variants back.
+        move_asset(&root, "art/board.png", "ui/sign.png").expect("move back");
+        assert!(a.join("localized/fr/ui/sign.png").exists());
+        assert!(a.join("localized/de/ui/sign.png").exists());
+        assert!(!a.join("localized/fr/art/board.png").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// LOC-01: a taken variant destination refuses the whole move before anything changes, and a
+    /// variant moved on its own does not drag other locales along.
+    #[test]
+    fn localized_variant_conflicts_refuse_the_move() {
+        let root = temp_project("variants-conflict");
+        source_with_meta(&root, "ui/sign.png", "png");
+        source_with_meta(&root, "localized/fr/ui/sign.png", "png");
+        source_with_meta(&root, "localized/fr/ui/board.png", "png");
+        source_with_meta(&root, "localized/de/ui/sign.png", "png");
+        let a = root.join("assets");
+
+        let err = move_asset(&root, "ui/sign.png", "ui/board.png").expect_err("variant place taken");
+        assert!(
+            matches!(&err, MoveError::DestinationExists(p) if p == "assets/localized/fr/ui/board.png"),
+            "{err:?}"
+        );
+        assert!(a.join("ui/sign.png").exists(), "nothing moved");
+        assert!(a.join("localized/de/ui/sign.png").exists(), "nothing moved");
+
+        move_asset(&root, "localized/de/ui/sign.png", "localized/de/ui/plaque.png").expect("variant alone");
+        assert!(a.join("localized/de/ui/plaque.png").exists());
+        assert!(a.join("localized/fr/ui/sign.png").exists(), "other locales stay");
+        assert!(a.join("ui/sign.png").exists(), "the base stays");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// LOC-01: `localized_variants` lists the variants of a base on disk, per locale.
+    #[test]
+    fn localized_variants_lists_variants_per_locale() {
+        let root = temp_project("variants-list");
+        source_with_meta(&root, "ui/sign.png", "png");
+        source_with_meta(&root, "localized/fr/ui/sign.png", "png");
+        source_with_meta(&root, "localized/de/ui/sign.png", "png");
+        std::fs::create_dir_all(root.join("assets/localized/ja")).expect("ja");
+        assert_eq!(
+            regia_asset::project_ops::localized_variants(&root, "assets/ui/sign.png"),
+            vec![
+                ("de".to_string(), "assets/localized/de/ui/sign.png".to_string()),
+                ("fr".to_string(), "assets/localized/fr/ui/sign.png".to_string()),
+            ]
+        );
+        assert!(regia_asset::project_ops::localized_variants(&root, "localized/fr/ui/sign.png").is_empty());
+        assert!(regia_asset::project_ops::localized_variants(&root, "../x").is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn moving_a_folder_carries_variants_and_refuses_a_stale_variant_sidecar() {
+        let root = temp_project("variants-folder-sidecar");
+        source_with_meta(&root, "ui/sign.png", "png");
+        let id = source_with_meta(&root, "localized/fr/ui/sign.png", "png");
+        let assets = root.join("assets");
+        std::fs::write(
+            assets.join("menu.ron"),
+            "(art: \"ui/sign.png\", translated: \"localized/fr/ui/sign.png\")",
+        )
+        .expect("references");
+        std::fs::write(assets.join("localized/fr/art.meta"), "occupied").expect("stale sidecar");
+        let error = move_asset(&root, "ui", "art").expect_err("sidecar conflict");
+        assert!(
+            matches!(error, MoveError::DestinationExists(path) if path == "assets/localized/fr/art.meta")
+        );
+        assert!(assets.join("ui/sign.png").exists());
+        assert!(assets.join("localized/fr/ui/sign.png").exists());
+        assert!(!assets.join("art").exists());
+        assert_eq!(
+            std::fs::read_to_string(assets.join("menu.ron")).expect("unchanged"),
+            "(art: \"ui/sign.png\", translated: \"localized/fr/ui/sign.png\")"
+        );
+
+        std::fs::remove_file(assets.join("localized/fr/art.meta")).expect("remove conflict");
+        move_asset(&root, "ui", "art").expect("folder move");
+        assert!(!assets.join("localized/fr/ui").exists());
+        let moved = assets.join("localized/fr/art/sign.png");
+        assert!(moved.exists());
+        let meta =
+            MetaSidecar::from_ron(&std::fs::read(meta_path_for(&moved)).expect("sidecar")).expect("parse");
+        assert_eq!(meta.id, id);
+        assert_eq!(
+            std::fs::read_to_string(assets.join("menu.ron")).expect("rewritten"),
+            "(art: \"art/sign.png\", translated: \"localized/fr/art/sign.png\")"
+        );
+        move_asset(&root, "art", "ui").expect("undo folder move");
+        assert!(assets.join("localized/fr/ui/sign.png").exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn localized_variant_moves_refuse_symlinked_escapes_before_writing() {
+        for source_escape in [true, false] {
+            let root = temp_project("variants-symlink-project");
+            let outside = temp_project("variants-symlink-outside");
+            source_with_meta(&root, "ui/sign.png", "png");
+            let assets = root.join("assets");
+            std::fs::create_dir_all(assets.join("localized/fr")).expect("locale");
+            let target = if source_escape {
+                std::fs::write(outside.join("sign.png"), b"outside").expect("outside file");
+                assets.join("localized/fr/ui")
+            } else {
+                source_with_meta(&root, "localized/fr/ui/sign.png", "png");
+                assets.join("localized/fr/art")
+            };
+            directory_link(&outside, &target);
+            let error = move_asset(&root, "ui/sign.png", "art/board.png").expect_err("refuse escape");
+            assert!(matches!(error, MoveError::InvalidPath(_)), "{error:?}");
+            assert!(assets.join("ui/sign.png").exists(), "base unchanged");
+            assert!(!assets.join("art/board.png").exists());
+            assert!(!outside.join("board.png").exists(), "no external write");
+            if source_escape {
+                assert_eq!(
+                    std::fs::read(outside.join("sign.png")).expect("external unchanged"),
+                    b"outside"
+                );
+            } else {
+                assert!(
+                    assets.join("localized/fr/ui/sign.png").exists(),
+                    "variant unchanged"
+                );
+            }
+            let _ = std::fs::remove_dir_all(root);
+            let _ = std::fs::remove_dir_all(outside);
+        }
     }
 }

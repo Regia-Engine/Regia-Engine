@@ -344,3 +344,17 @@ the same seed on the same world answers identical items and scores. Physics and 
 read-only and see the world at evaluation time, so an async request may see a world that changed between
 ticks; use `run_instant` (`ai.query_run`) for an exact snapshot. Wall-clock time appears only in the
 tracing spans `spatial_query_tick`, `spatial_query_generate` and `spatial_query_test`.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+ai.query_abort {"request": 1}
+ai.query_list
+ai.query_poll {"request": 1}
+ai.query_probe {"entity": 4294967296}
+ai.query_stats
+ai.query_submit {"owner": 4294967296, "template": "flank_position"}
+```

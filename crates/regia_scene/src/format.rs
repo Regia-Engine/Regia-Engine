@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! The `.level.ron` / `.prefab.ron` file format. The current scene format is version 15
+//! The `.level.ron` / `.prefab.ron` file format. The current scene format is version 16
 //! ([`SCENE_FORMAT_VERSION`]; `docs/specs/14-scene-and-framework.md` A2; published as
 //! `docs/formats/scene-files.md` + JSON Schema).
 //!
@@ -21,7 +21,7 @@ use serde::ser::SerializeStruct;
 use serde::{Deserialize, Serialize};
 
 /// The scene file format version this build reads and writes.
-pub const SCENE_FORMAT_VERSION: u32 = 15;
+pub const SCENE_FORMAT_VERSION: u32 = 16;
 
 /// Errors from reading, writing or validating a [`SceneFile`].
 #[derive(Debug, thiserror::Error)]
@@ -198,7 +198,7 @@ impl PrefabInstanceData {
 }
 
 /// One field override on one prefab-internal entity.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize)]
 pub struct PrefabOverride {
     /// The target entity's local id (guid) inside the prefab.
     pub target: Guid,
@@ -209,6 +209,31 @@ pub struct PrefabOverride {
     pub path: String,
     /// The override value as raw RON, decoded against the field's type on load.
     pub value: Box<ron::value::RawValue>,
+    /// The override's path through nested prefabs (scene format 16): local ids of the target's
+    /// ancestors in the instantiated subtree, outermost first, each one an ancestor of the next.
+    /// Empty (the default, omitted from the file) applies the override to every entity of
+    /// `target`, which names every copy when a template nests the same prefab more than once.
+    #[serde(default)]
+    pub via: Vec<Guid>,
+}
+
+impl Serialize for PrefabOverride {
+    /// Text (RON) omits an empty `via`, so an override without one saves as it did before format
+    /// 16; binary (postcard) is positional and writes every field.
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let human_readable = serializer.is_human_readable();
+        let mut state = serializer.serialize_struct("PrefabOverride", 5)?;
+        state.serialize_field("target", &self.target)?;
+        state.serialize_field("component", &self.component)?;
+        state.serialize_field("path", &self.path)?;
+        state.serialize_field("value", &self.value)?;
+        if human_readable && self.via.is_empty() {
+            state.skip_field("via")?;
+        } else {
+            state.serialize_field("via", &self.via)?;
+        }
+        state.end()
+    }
 }
 
 /// A component added to a prefab-internal entity by an instance.
@@ -673,6 +698,14 @@ pub(crate) mod bounded_children {
 
     /// Reads the list, rejecting nesting deeper than [`crate::prefab::MAX_NESTING_DEPTH`].
     pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<SceneEntity>, D::Error> {
+        deserialize_entities(deserializer)
+    }
+
+    /// [`deserialize`] for any entity record type, so an older binary layout of [`SceneEntity`]
+    /// shares the same nesting bound.
+    pub fn deserialize_entities<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+        deserializer: D,
+    ) -> Result<Vec<T>, D::Error> {
         let depth = DEPTH.with(|depth| {
             let next = depth.get().saturating_add(1);
             depth.set(next);
@@ -685,7 +718,7 @@ pub(crate) mod bounded_children {
                 crate::prefab::MAX_NESTING_DEPTH
             )));
         }
-        Vec::<SceneEntity>::deserialize(deserializer)
+        Vec::<T>::deserialize(deserializer)
     }
 }
 
@@ -731,7 +764,11 @@ pub struct SceneMigration {
 /// v13 level's terrain samples sit where they did. v15 added `LevelTerrain::grid_origin_m`,
 /// `LevelTerrain::world_depth_m` and `LevelLook::band_bounds_final_exposure` (ADR-10404);
 /// `v14 → v15` re-reads the settings, so a v14 level keeps origin `[0, 0]`, a depth equal to its
-/// width, and the view's band switch (each `None`, not written).
+/// width, and the view's band switch (each `None`, not written). v16 (ADR-12507) added saved
+/// records only: the `LevelFolders` resource (the Outliner's empty folders), the
+/// `CreationOrdinal` component (the Outliner's creation order) and the reflected light layer
+/// mask, water body and fog volume components; `v15 → v16` re-reads the settings, so a v15 level
+/// keeps no empty folder, sorts as it was spawned, and its lights reach every layer.
 pub fn builtin_migrations() -> &'static [SceneMigration] {
     &[
         SceneMigration {
@@ -803,6 +840,11 @@ pub fn builtin_migrations() -> &'static [SceneMigration] {
             from: 14,
             to: 15,
             migrate: migrate_v14_to_v15,
+        },
+        SceneMigration {
+            from: 15,
+            to: 16,
+            migrate: migrate_v15_to_v16,
         },
     ]
 }
@@ -896,6 +938,14 @@ fn migrate_v14_to_v15(file: &mut SceneFile) -> Result<(), SceneFormatError> {
     respell_level_settings(file, 14, 15)
 }
 
+/// v15 → v16 (ADR-12507): new saved records only (`LevelFolders`, `CreationOrdinal`, the light
+/// layer mask, the reflected water body and fog volume). A v15 level has none of them: it keeps no
+/// empty folder, its entities sort in spawn order and its lights reach every layer, so the step
+/// re-reads the settings and changes nothing else.
+fn migrate_v15_to_v16(file: &mut SceneFile) -> Result<(), SceneFormatError> {
+    respell_level_settings(file, 15, 16)
+}
+
 /// Re-reads a level's `LevelSettings` (missing fields take their defaults) and writes it back
 /// in full, so the saved file shows every field of the new version.
 fn respell_level_settings(file: &mut SceneFile, from: u32, to: u32) -> Result<(), SceneFormatError> {
@@ -956,6 +1006,7 @@ pub fn scene_schema_fingerprint() -> String {
         regia_core::schema::serde_field_names::<crate::level::LevelCaptures>(),
         regia_core::schema::serde_field_names::<crate::level::LevelTerrain>(),
         regia_core::schema::serde_field_names::<crate::level::LevelAudioMedium>(),
+        regia_core::schema::serde_field_names::<crate::level_folders::LevelFolders>(),
         regia_core::schema::serde_variant_names::<crate::level::AtmospherePreset>(),
         regia_core::schema::serde_variant_names::<crate::level::TerrainSampleLayout>(),
     ])
@@ -1570,6 +1621,28 @@ SceneFile(
         let bytes = file.to_postcard().expect("postcard");
         let back = SceneFile::from_postcard(&bytes).expect("unpostcard");
         assert_eq!(back, file);
+    }
+
+    /// An override's `via` survives postcard and RON; an empty one is left out of the text only.
+    #[test]
+    fn an_override_via_round_trips_through_postcard_and_ron() {
+        let mut file = SceneFile::from_ron_str(&spec_example_text()).expect("parse");
+        let text = file.to_ron_string().expect("ron");
+        assert!(
+            !text.contains("via"),
+            "an empty via is omitted from the text:\n{text}"
+        );
+        let instance = file
+            .entities
+            .iter_mut()
+            .find_map(|e| e.prefab_instance.as_mut().filter(|p| !p.overrides.is_empty()))
+            .expect("the spec example has an override");
+        instance.overrides[0].via = vec![Guid::from_u128(0x51), Guid::from_u128(0x52)];
+        let bytes = file.to_postcard().expect("postcard");
+        assert_eq!(SceneFile::from_postcard(&bytes).expect("unpostcard"), file);
+        let text = file.to_ron_string().expect("ron");
+        assert!(text.contains("via"), "{text}");
+        assert_eq!(SceneFile::from_ron_str(&text).expect("reparse"), file);
     }
 
     #[test]

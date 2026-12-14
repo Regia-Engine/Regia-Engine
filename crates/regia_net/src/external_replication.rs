@@ -624,6 +624,7 @@ struct Client {
     declared_rate: Option<u32>,
     allowance: Option<u32>,
     carry: f64,
+    // det-scan: allow(hash_iteration): derived Debug of replication-only host state, outside lockstep
     held: FastMap<u32, Held>,
     receipts: Receipts,
     counters: ExternalClientCounters,
@@ -659,6 +660,7 @@ pub struct ExternalReplication<K: ExternalKey> {
     schema: SnapshotSchema,
     grid: InterestGrid,
     rows: Vec<Row<K>>,
+    // det-scan: allow(hash_iteration): derived Debug of replication-only host lookup state, outside lockstep
     slot_of: FastMap<K, u32>,
     free: Vec<u32>,
     world_slots: BTreeSet<u32>,

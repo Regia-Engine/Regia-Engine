@@ -240,4 +240,4 @@ before calling the budget met. The budget also leaves out the occlusion hook, wh
 
 ## 10. Out of scope
 
-As spec 75 § 15, plus the deferrals of § 4 (h).
+As spec 75 § 15, plus the deferrals of § 4 (h). Parked with them (O-SPECOUT, ADR-10625).

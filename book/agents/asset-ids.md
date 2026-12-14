@@ -44,8 +44,8 @@ is the committed record: one row per source with its path under `assets/`, id an
 - Two sources on disk never get one id: two rows with one id whose sources both exist, or a row whose id
   the sidecar of another source on disk already names, are conflicts too (`existing` is `null`,
   `shared_with` is the other path and `reason` says why). A shared id is fine while the replaced source is gone (a JPEG that replaced a PNG).
-- Two rows whose paths differ only in letter case are `asset_ids_invalid`: a Windows or macOS checkout
-  holds one file for both.
+- Two rows whose paths differ only in letter case or Unicode normalization (NFC, UAX #15, ADR-11555)
+  are `asset_ids_invalid`: a Windows or macOS checkout holds one file for both.
 
 To check a recook kept the ids, compare the two builds with `assets.pak_diff` (see
 [Content chunks](content-chunks.md)): unchanged sources read `unchanged`, and only the paks of the

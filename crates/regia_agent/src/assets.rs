@@ -12,6 +12,9 @@ use crate::protocol::RpcError;
 
 /// The manifest of the running server, read from its cooked cache (`asset_manifest.bin`).
 fn manifest(server: &AssetServer) -> Result<AssetManifest, RpcError> {
+    if server.is_remote_dev_source() {
+        return Ok(server.manifest_snapshot());
+    }
     let path = server.cache_dir().join("asset_manifest.bin");
     let bytes = std::fs::read(&path).map_err(|e| {
         tracing::warn!(target: "regia_agent", "cannot read {}: {e}", path.display());
@@ -74,6 +77,10 @@ fn state_name(state: LoadState) -> Value {
 
 /// Size of the cooked file, when it exists.
 fn cooked_size(server: &AssetServer, id: AssetId) -> Option<u64> {
+    if server.is_remote_dev_source() && !server.is_pushed(id) {
+        // Do not fetch a payload merely to show a list row, or report an older install's size.
+        return None;
+    }
     std::fs::metadata(server.cache_dir().join(cooked_file_name(id)))
         .ok()
         .map(|m| m.len())
@@ -115,7 +122,11 @@ pub(crate) fn list(world: &mut World, params: &Value) -> Result<Value, RpcError>
         }
     }
     let count = assets.len();
-    Ok(json!({ "assets": assets, "count": count }))
+    let mut result = json!({ "assets": assets, "count": count });
+    if server.is_remote_dev_source() {
+        result["dev_source"] = json!("remote");
+    }
+    Ok(result)
 }
 
 /// True when the project-relative `rel` lies under `folder`, ignoring ASCII case (the filter
@@ -174,20 +185,28 @@ pub(crate) fn load(world: &mut World, params: &Value) -> Result<Value, RpcError>
         return Err(no_asset_server());
     };
     let (path, id) = resolve_asset(&server, params)?;
-    let cooked = server.cache_dir().join(cooked_file_name(id));
-    if !cooked.is_file() {
-        tracing::warn!(target: "regia_agent", "no cooked file {}", cooked.display());
-        return Err(RpcError::new(
-            crate::protocol::NOT_FOUND,
-            "F0016",
-            format!("no cooked file for {path}"),
-            "the asset was never cooked — run regia cook / assets.import on the pipeline side",
-        ));
-    }
-    let bytes = std::fs::read(&cooked).map_err(|e| {
-        tracing::warn!(target: "regia_agent", "cannot read cooked file {}: {e}", cooked.display());
-        RpcError::internal("cannot read the cooked file")
-    })?;
+    let bytes = if server.is_remote_dev_source() {
+        server
+            .payload_reader()
+            .read(id)
+            .map(|(bytes, _)| bytes.into_vec())
+            .map_err(|e| RpcError::internal(format!("cannot read remote cooked asset: {e}")))?
+    } else {
+        let cooked = server.cache_dir().join(cooked_file_name(id));
+        if !cooked.is_file() {
+            tracing::warn!(target: "regia_agent", "no cooked file {}", cooked.display());
+            return Err(RpcError::new(
+                crate::protocol::NOT_FOUND,
+                "F0016",
+                format!("no cooked file for {path}"),
+                "the asset was never cooked — run regia cook / assets.import on the pipeline side",
+            ));
+        }
+        std::fs::read(&cooked).map_err(|e| {
+            tracing::warn!(target: "regia_agent", "cannot read cooked file {}: {e}", cooked.display());
+            RpcError::internal("cannot read the cooked file")
+        })?
+    };
     let mesh = regia_asset::load_mesh_bytes(&bytes)
         .ok()
         .map(|loaded| mesh_summary(&loaded.mesh));
@@ -256,6 +275,13 @@ pub(crate) fn cooked_bytes(
         )));
     };
     let (path, id) = resolve_asset(server, &json!({ "asset": asset }))?;
+    if server.is_remote_dev_source() {
+        let (bytes, _) = server
+            .payload_reader()
+            .read(id)
+            .map_err(|e| RpcError::internal(format!("cannot read remote cooked asset: {e}")))?;
+        return Ok((path, bytes.into_vec()));
+    }
     let cooked = server.cache_dir().join(cooked_file_name(id));
     let bytes = std::fs::read(&cooked).map_err(|e| {
         tracing::warn!(target: "regia_agent", "cannot read cooked file {}: {e}", cooked.display());

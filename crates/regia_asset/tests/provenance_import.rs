@@ -886,3 +886,111 @@ fn record_folder_links_that_leave_or_dangle_are_refused() {
         std::fs::remove_file(&link).expect("unlink");
     }
 }
+
+/// Migrating provenance into a `.meta` keeps authored RON comments and unknown fields, and a
+/// second run remains idempotent.
+#[test]
+fn import_preserves_ron_comments_and_unknown_fields() {
+    let dir = TempDir::new("prov-import-keep-ron");
+    let assets = dir.join("assets");
+    let source = assets.join("mesh/noted.obj");
+    std::fs::create_dir_all(source.parent().expect("parent")).expect("dir");
+    std::fs::write(&source, b"v 0 0 0\n").expect("source");
+    let sha = file_sha256_hex(&source).expect("hash");
+    let id = AssetId::new_random();
+    let authored = format!(
+        "// authored header comment\n(\n    format_version: 3,\n    id: \"{id}\",\n    // keep this importer note\n    importer: \"obj\",\n    custom_tag: \"preserve-me\",\n)\n"
+    );
+    let meta_path = meta_path_for(&source);
+    std::fs::write(&meta_path, &authored).expect("write authored meta");
+
+    // Also test a `.meta` that already carries an explicit empty `provenance: None` alongside
+    // comments and an unknown field.
+    let source_none = assets.join("mesh/explicit_none.obj");
+    std::fs::write(&source_none, b"v 1 0 0\n").expect("source_none");
+    let sha_none = file_sha256_hex(&source_none).expect("hash_none");
+    let id_none = AssetId::new_random();
+    let authored_none = format!(
+        "/* block header */\n(\n    format_version: 3,\n    id: \"{id_none}\",\n    importer: \"obj\",\n    provenance: None,\n    // trailing comment\n    extra_flag: true,\n)\n"
+    );
+    let meta_none_path = meta_path_for(&source_none);
+    std::fs::write(&meta_none_path, &authored_none).expect("write authored_none meta");
+
+    let rows = format!(
+        "{}{}",
+        mesh_row("mesh/noted.obj", &sha, 8, ""),
+        mesh_row("mesh/explicit_none.obj", &sha_none, 8, "")
+    );
+    let rec = record("provenance/noted.toml", "noted", &rows);
+    let report = import(&assets, std::slice::from_ref(&rec)).expect("import");
+    assert_eq!(report.written, ["mesh/explicit_none.obj", "mesh/noted.obj"]);
+
+    let text = std::fs::read_to_string(&meta_path).expect("read noted meta");
+    assert!(
+        text.contains("// authored header comment"),
+        "header comment was dropped:\n{text}"
+    );
+    assert!(
+        text.contains("// keep this importer note"),
+        "inline comment was dropped:\n{text}"
+    );
+    assert!(
+        text.contains("custom_tag: \"preserve-me\""),
+        "unknown field was dropped:\n{text}"
+    );
+    let parsed = read_meta(&assets, "mesh/noted.obj");
+    assert_eq!(parsed.id, id);
+    assert!(parsed.provenance.is_some());
+
+    let text_none = std::fs::read_to_string(&meta_none_path).expect("read explicit_none meta");
+    assert!(
+        text_none.contains("/* block header */"),
+        "block comment was dropped:\n{text_none}"
+    );
+    assert!(
+        text_none.contains("// trailing comment"),
+        "trailing comment was dropped:\n{text_none}"
+    );
+    assert!(
+        text_none.contains("extra_flag: true"),
+        "unknown field was dropped:\n{text_none}"
+    );
+    let parsed_none = read_meta(&assets, "mesh/explicit_none.obj");
+    assert_eq!(parsed_none.id, id_none);
+    assert!(parsed_none.provenance.is_some());
+
+    // A second run writes nothing and leaves the exact bytes intact.
+    let before = (text.into_bytes(), text_none.into_bytes());
+    let second = import(&assets, &[rec]).expect("second import");
+    assert!(second.written.is_empty(), "{second:?}");
+    assert_eq!(second.kept, ["mesh/explicit_none.obj", "mesh/noted.obj"]);
+    assert_eq!(meta_bytes(&assets, "mesh/noted.obj"), before.0);
+    assert_eq!(meta_bytes(&assets, "mesh/explicit_none.obj"), before.1);
+}
+
+/// Replacing a `.meta` preserves its Unix file mode bits instead of resetting them to the umask.
+#[cfg(unix)]
+#[test]
+fn import_preserves_meta_file_permissions() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = TempDir::new("prov-import-mode");
+    let assets = dir.join("assets");
+    let (sha, len) = put_source(&assets, "mesh/private.obj", b"priv", "obj");
+    let meta_path = meta_path_for(&assets.join("mesh/private.obj"));
+    std::fs::set_permissions(&meta_path, std::fs::Permissions::from_mode(0o600)).expect("chmod 0600");
+
+    let rec = record(
+        "provenance/priv.toml",
+        "priv",
+        &mesh_row("mesh/private.obj", &sha, len, ""),
+    );
+    let report = import(&assets, &[rec]).expect("import");
+    assert_eq!(report.written, ["mesh/private.obj"]);
+
+    let mode = std::fs::metadata(&meta_path).expect("stat").permissions().mode() & 0o777;
+    assert_eq!(
+        mode, 0o600,
+        "expected .meta mode 0o600 to be preserved across atomic replace, got 0o{mode:o}"
+    );
+}

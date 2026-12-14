@@ -33,8 +33,10 @@
 //! (query) triangles ([`regia_world_geom::cook::cook_with_layers`]), and each clip loop the layer
 //! fills is that hole's footprint, so the lattice cut, collar and zipper join it to the ring as
 //! for any layer. Steps 2 to 4 then cut, simplify and write its chunks like any layer's. There is
-//! no volume file format yet (`<map>.voxfield` is proposed, spec 122): a `Volume` layer without a
-//! [`VolumeSource`](crate::terrain_mesh_layers::VolumeSource) is still `cook_not_built`.
+//! no volume file format yet (`<map>.voxfield` is proposed, spec 122): a canonical `Volume` layer
+//! without a [`VolumeSource`](crate::terrain_mesh_layers::VolumeSource) is still `cook_not_built`.
+//! A `render_only` `Volume` layer reads its `sdf` as a shell file first, so a missing path is
+//! `input_missing` and a present one is `cook_not_built` (the shell is not glTF).
 //!
 //! **`Gltf` and `Collision` layers (spec 26 § 2a.9, ADR-10738).** The cook reads the layer's
 //! binary glTF in the map frame: the `collision_node` (else `node`, else the whole scene) for a

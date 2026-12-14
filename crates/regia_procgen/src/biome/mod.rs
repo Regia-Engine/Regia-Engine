@@ -31,7 +31,7 @@ pub use def::{
     BIOME_FORMAT_VERSION, BiomeDef, BiomeDefError, BiomeEntry, BiomeIssue, BiomeLayer, CandidateSource,
     ChildRule, EntryFilter, EntrySpawn,
 };
-pub use water::{WaterField, WaterLevel, WaterSnap};
+pub use water::{WaterField, WaterLevel, WaterOutlineLake, WaterSnap};
 
 /// The starter graph `starter/biomes.pgraph.ron` (spec 65 § 5): `in.self → biome.areas →
 /// biome.layer (+ in.ground) → biome.resolve → biome.exclude → biome.spawn`, and `biome.areas →

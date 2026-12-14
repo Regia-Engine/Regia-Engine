@@ -107,6 +107,10 @@ pub const FORWARD_AXES: &[ForwardAxis] = &[
         what: "weighted blended transparency: the accumulation and revealage targets (ADR-2065)",
     },
     ForwardAxis {
+        name: "OIT_MOMENTS",
+        what: "moment-based transparency: the moments pass, the shading pass and the moments at group 3 (ADR-10993)",
+    },
+    ForwardAxis {
         name: "THIN_FILM",
         what: "thin-film interference over the base specular: its Fresnel and map (group 3, ADR-1977)",
     },
@@ -170,6 +174,14 @@ pub const FORWARD_AXES: &[ForwardAxis] = &[
         name: "FORWARD_NO_PANE_TRACE",
         what: "no pane reflection trace or test in the transmit-add entry: a frame with reflection occlusion off, in per-frame forward variants (ADR-10861)",
     },
+    ForwardAxis {
+        name: "LITE_SHADOW_VIEWS",
+        what: "the lite shader's shadow debug views 11-15, only on a frame that draws one, so the Lit pipelines never contain them (ADR-12168)",
+    },
+    ForwardAxis {
+        name: "LITE_EXTRA_DIR_SHADOW",
+        what: "the Mobile High lite shader's extra directional light shadow lookup, behind a flag that is off; no shipped tier composes it (ADR-12692)",
+    },
 ];
 
 /// Most distinct forward permutations one process should compose. A provisional ceiling until
@@ -181,7 +193,7 @@ pub const FORWARD_PERMUTATION_BUDGET: usize = 256;
 pub const FORWARD_SHADER_FILE: &str = "lab_forward.wgsl";
 
 /// The forward shader and its modules, `(file, source)`.
-pub const FORWARD_SOURCES: [(&str, &str); 9] = [
+pub const FORWARD_SOURCES: [(&str, &str); 10] = [
     (FORWARD_SHADER_FILE, include_str!("../shaders/lab_forward.wgsl")),
     ("forward_ltc.wgsl", include_str!("../shaders/forward_ltc.wgsl")),
     (
@@ -208,6 +220,10 @@ pub const FORWARD_SOURCES: [(&str, &str); 9] = [
     (
         "forward_decals.wgsl",
         include_str!("../shaders/forward_decals.wgsl"),
+    ),
+    (
+        "forward_capsules.wgsl",
+        include_str!("../shaders/forward_capsules.wgsl"),
     ),
 ];
 

@@ -851,6 +851,9 @@ trait DeferredBuild: Send + Sync {
     fn build(&self) -> bool;
     /// Whether the pipeline still exists and is unbuilt.
     fn wanted(&self) -> bool;
+    /// The build was cancelled before it finished (its queue shut down mid-compile): the next
+    /// [`DeferredPipeline::try_get`] queues it again instead of waiting for a build nobody runs.
+    fn cancelled(&self);
 }
 
 impl<P: Send + Sync + 'static> DeferredBuild for std::sync::Weak<DeferredInner<P>> {
@@ -868,6 +871,12 @@ impl<P: Send + Sync + 'static> DeferredBuild for std::sync::Weak<DeferredInner<P
 
     fn wanted(&self) -> bool {
         self.upgrade().is_some_and(|inner| inner.cell.get().is_none())
+    }
+
+    fn cancelled(&self) {
+        if let Some(inner) = self.upgrade() {
+            inner.urgent.store(false, Ordering::Release);
+        }
     }
 }
 
@@ -1200,7 +1209,18 @@ fn run_deferred(shared: &Arc<Shared>, build: &dyn DeferredBuild) {
     // A shutdown mid-build unwinds out with `WarmCancelled` (unbuilt; a frame builds it on use;
     // unwinding builds only, see `cancel_point`). Under the shipping profile's `panic = "abort"` a
     // build that panics ends the process instead of returning unbuilt.
-    let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| build.build())).unwrap_or(false);
+    let built = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| build.build())) {
+        Ok(built) => built,
+        Err(payload) => {
+            // An urgent build taken by a queue that shuts down is in no queue any more; other
+            // queues may still run, so a frame that needs it must be able to queue it again
+            // (ADR-12248).
+            if payload.is::<WarmCancelled>() {
+                build.cancelled();
+            }
+            false
+        }
+    };
     close_site(Instant::now());
     CURRENT_TIER.with(|c| c.set(None));
     DEFERRED_IN_FLIGHT.fetch_sub(1, Ordering::AcqRel);
@@ -3110,12 +3130,15 @@ impl crate::FrameRenderer {
         // The state the window render applies to each frame it draws (ADR-5131): the GI tier sizes
         // the probe volume, so a warm at the default tier left an Ultra frame to rebuild the probes.
         self.set_valley_mist(frame.valley_mist.clone());
+        self.set_sparse_volumes(&frame.sparse_volumes, frame.volume_quality);
         self.set_dynamic_gi_tier(frame.dynamic_gi_tier);
         self.set_radiance_cache(frame.radiance_cache);
         self.set_two_phase_occlusion(frame.two_phase_occlusion);
         self.set_glass(frame.glass.clone());
         self.set_mask_decals(&frame.mask_decals);
         self.set_mesh_occluders(frame.mesh_occluders.clone());
+        self.set_capsule_occlusion_enabled(frame.capsule_occlusion);
+        self.set_occlusion_characters(&frame.occlusion_characters);
         self.set_temporal_upscaler(frame.temporal_upscaler);
         self.set_gizmos(Some(frame.gizmos.clone()));
         self.set_gi_proxy_disabled(frame.gi_proxy_disabled_keys());
@@ -8472,6 +8495,49 @@ mod tests {
         assert!(queue.stalled(WarmTier::Map, Duration::ZERO).is_none());
         assert!(queue.jobs().is_empty());
         queue.shutdown();
+    }
+
+    /// ADR-12248: an urgent deferred build whose queue shuts down mid-compile is in no queue any
+    /// more. While another queue still runs (frames keep skipping unbuilt variants), the next frame
+    /// that needs the variant queues it again and a worker builds it; before, the variant stayed
+    /// marked urgent and its draw was skipped for as long as any queue ran.
+    #[test]
+    fn a_cancelled_urgent_build_is_queued_again_by_the_next_frame() {
+        let device = crate::device::test_device();
+        let live = PipelineWarmQueue::new(1);
+        live.start(&device);
+        assert!(background_available(), "a started queue builds deferred variants");
+        let (built_tx, built_rx) = std::sync::mpsc::channel::<()>();
+        let calls = Arc::new(AtomicU64::new(0));
+        let pipeline = {
+            let calls = calls.clone();
+            DeferredPipeline::on_demand("cancelled urgent build", move || {
+                if calls.fetch_add(1, Ordering::AcqRel) == 0 {
+                    // What `cancel_point` raises on a worker whose queue is shutting down.
+                    std::panic::resume_unwind(Box::new(WarmCancelled));
+                }
+                let _ = built_tx.send(());
+                7u32
+            })
+        };
+        // A frame asked for it, and a worker of a queue that is shutting down took the build.
+        pipeline.0.urgent.store(true, Ordering::Release);
+        let stopping = PipelineWarmQueue::new(1);
+        DEFERRED_IN_FLIGHT.fetch_add(1, Ordering::AcqRel);
+        run_deferred(&stopping.shared, &Arc::downgrade(&pipeline.0));
+        assert_eq!(calls.load(Ordering::Acquire), 1, "the cancelled build ran once");
+        assert!(!pipeline.is_built());
+        // The next frame still skips the draw (the frame thread never compiles) and queues it.
+        assert!(pipeline.try_get().is_none());
+        let rebuilt = built_rx.recv_timeout(Duration::from_secs(120));
+        let described = live.describe();
+        live.shutdown();
+        assert!(
+            rebuilt.is_ok(),
+            "no warm worker built the variant again after its build was cancelled: {described}"
+        );
+        assert_eq!(*pipeline.get(), 7);
+        assert_eq!(calls.load(Ordering::Acquire), 2, "built once more, not twice");
     }
 }
 

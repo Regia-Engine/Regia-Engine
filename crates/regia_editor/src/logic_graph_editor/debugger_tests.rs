@@ -1346,3 +1346,496 @@ fn entity_and_world_variables_take_a_type_and_a_default() {
     assert!(editor(&world).doc.world_vars.iter().all(|v| v.name != "round"));
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// Every label and value text of `update` (headers, labels, buttons).
+fn tree_text(update: &egui::accesskit::TreeUpdate) -> Vec<String> {
+    update
+        .nodes
+        .iter()
+        .flat_map(|(_, n)| [n.label().map(str::to_string), n.value().map(str::to_string)])
+        .flatten()
+        .collect()
+}
+
+fn lines(out: &Value) -> Vec<String> {
+    out["lines"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|l| l.as_str().map(str::to_string)).collect())
+        .unwrap_or_default()
+}
+
+/// LOG-03 (P-179): paused at a breakpoint, every pin type (event out, condition in and out, action
+/// in and out) and a wire answer their live value: whether the rule's flow passed, the rule's
+/// activity and fires, the guard up to the pin on the paused scopes, and an action's parameters
+/// (a key binding reads the paused blackboard). The canvas tooltip, `editor.logic_hover` and the
+/// keyboard-reachable Pin values section show the same lines.
+#[test]
+fn pin_and_wire_hover_values_for_every_pin_type_while_paused() {
+    use super::watch::{PinSide, pin_value, wire_value};
+    let (root, path, mut world) = project("logic-dbg-hover");
+    let doc = editor(&world).doc.clone();
+    let count = doc.find_rule("count").expect("count");
+    let chain = doc
+        .chains()
+        .into_iter()
+        .find(|c| c.event == count)
+        .expect("chain");
+    let (cond, action) = (chain.conditions[0], chain.actions[0]);
+    let blocked = doc.find_rule("blocked").expect("blocked");
+    let blocked_cond = doc
+        .chains()
+        .into_iter()
+        .find(|c| c.event == blocked)
+        .map(|c| c.conditions[0])
+        .expect("blocked condition");
+    // Nothing plays: the value says how to get one.
+    let out = ok(&mut world, "editor.logic_hover", json!({ "node": cond }));
+    assert!(lines(&out).iter().any(|l| l.starts_with("no value yet")), "{out}");
+    assert_eq!(out["flow"], Value::Null);
+    // Paused at the `count` rule breakpoint.
+    let mut app = play_app();
+    let e = spawn(&mut app, &path);
+    step(&mut app);
+    pump_world(&mut world, Some(app.world_mut()));
+    panel::apply(
+        &mut world,
+        vec![PanelEdit::Breakpoint(
+            BreakpointKind::Rule,
+            "count".into(),
+            BreakpointChange::Enable(true),
+        )],
+        false,
+    );
+    pump_world(&mut world, Some(app.world_mut()));
+    emit(&mut app, e, "go");
+    step(&mut app);
+    assert!(paused(&app, e), "the breakpoint paused the graph");
+    pump_world(&mut world, Some(app.world_mut()));
+    let tick = ticks(&app, e);
+    // The event's out pin: the rule fired on the paused tick.
+    let out = ok(&mut world, "editor.logic_hover", json!({ "node": count }));
+    assert_eq!(out["kind"], "event", "{out}");
+    assert_eq!(out["pin"], "out");
+    assert_eq!(out["rule"], "count");
+    assert_eq!(out["activity"], "fired");
+    assert_eq!(out["flow"], true);
+    assert_eq!(out["tick"], tick);
+    assert_eq!(out["fires"], 1);
+    assert_eq!(out["paused"], true);
+    assert_eq!(out["snapshot_tick"], tick);
+    assert_eq!(out["guard"], true, "no condition before the event's out pin");
+    assert_eq!(
+        lines(&out),
+        vec![
+            format!("#{count} event out"),
+            format!("rule count: fired on tick {tick}"),
+            "flow: passed".to_string(),
+            "fires: 1".to_string(),
+            format!("guard now: true (paused, tick {tick})"),
+        ]
+    );
+    // The condition's pins: the flow passed both; the guard up to each holds on the paused scopes.
+    for pin in ["in", "out"] {
+        let out = ok(
+            &mut world,
+            "editor.logic_hover",
+            json!({ "node": cond, "pin": pin }),
+        );
+        assert_eq!(out["kind"], "condition", "{out}");
+        assert_eq!(out["flow"], true, "{pin}: {out}");
+        assert_eq!(out["guard"], true, "{pin}: {out}");
+    }
+    // The action's in pin: started, and its parameters as the task receives them.
+    let out = ok(
+        &mut world,
+        "editor.logic_hover",
+        json!({ "node": action, "pin": "in" }),
+    );
+    assert_eq!(out["kind"], "action", "{out}");
+    assert_eq!(out["flow"], true);
+    let names: Vec<&str> = out["bindings"]
+        .as_array()
+        .expect("bindings")
+        .iter()
+        .filter_map(|b| b["name"].as_str())
+        .collect();
+    assert_eq!(names, vec!["key", "op"], "{out}");
+    assert!(
+        out["bindings"][0]["value"]
+            .as_str()
+            .is_some_and(|v| v.contains("local/n")),
+        "{out}"
+    );
+    // The action's out pin: the newest started action may still run, so its flow is unknown.
+    let out = ok(
+        &mut world,
+        "editor.logic_hover",
+        json!({ "node": action, "pin": "out" }),
+    );
+    assert_eq!(out["flow"], Value::Null, "{out}");
+    assert_eq!(out["activity"], "fired");
+    // The rejected rule: its condition's out pin passed nothing and its guard is false now.
+    let out = ok(
+        &mut world,
+        "editor.logic_hover",
+        json!({ "node": blocked_cond, "pin": "out" }),
+    );
+    assert_eq!(out["rule"], "blocked", "{out}");
+    assert_eq!(out["activity"], "rejected");
+    assert_eq!(out["flow"], false);
+    assert_eq!(out["guard"], false);
+    // A wire carries its source's out pin.
+    let out = ok(&mut world, "editor.logic_hover", json!({ "wire": [count, cond] }));
+    assert_eq!(out["wire"], json!([count, cond]), "{out}");
+    assert_eq!(out["node"], count);
+    assert_eq!(out["flow"], true);
+    let e_view = editor(&world);
+    assert_eq!(
+        wire_value(
+            &e_view.doc,
+            e_view.live.as_ref(),
+            e_view.watches.snapshot.as_ref(),
+            cond,
+            action
+        ),
+        pin_value(
+            &e_view.doc,
+            e_view.live.as_ref(),
+            e_view.watches.snapshot.as_ref(),
+            cond,
+            PinSide::Out
+        )
+    );
+    // A key binding reads the paused blackboard.
+    let mut bound = e_view.doc.clone();
+    if let Some(regia_ai::logic_edit::LogicNodeKind::Action { set, .. }) =
+        bound.nodes.get_mut(&action).map(|n| &mut n.kind)
+    {
+        set.insert("amount".into(), regia_ai::logic::Binding::BbRef("local/n".into()));
+    }
+    let value = pin_value(
+        &bound,
+        e_view.live.as_ref(),
+        e_view.watches.snapshot.as_ref(),
+        action,
+        PinSide::In,
+    )
+    .expect("action in pin");
+    assert!(
+        value.bindings.contains(&(
+            "amount".to_string(),
+            Ok(format!("{:?} (from local/n)", BbValue::Int(1)))
+        )),
+        "{value:?}"
+    );
+    // Refusals.
+    for (params, code) in [
+        (json!({ "node": count, "pin": "in" }), "no_such_pin"),
+        (json!({ "wire": [cond, count] }), "no_such_wire"),
+        (json!({ "node": count, "pin": "sideways" }), "bad_value"),
+        (json!({ "wire": "x" }), "bad_value"),
+        (json!({}), "missing_param"),
+    ] {
+        let err = call(&mut world, "editor.logic_hover", params.clone()).expect_err("refused");
+        assert_eq!(reason(&err), code, "{params}");
+    }
+    // Keyboard: the selected node's Pin values section, reached with Tab and opened with Enter,
+    // shows the same lines.
+    panel::apply(&mut world, vec![PanelEdit::Select(Some(cond))], false);
+    let header = format!("Pin values of #{cond}");
+    let ctx = egui::Context::default();
+    panel_frame(&ctx, &mut world, vec![]);
+    test_input::tab_to(&ctx, [1300.0, 900.0], &header, false, 200, |ui| {
+        panel::logic_graph_panel(ui, &mut world)
+    });
+    panel_frame(
+        &ctx,
+        &mut world,
+        vec![key(egui::Key::Enter, egui::Modifiers::NONE)],
+    );
+    let update = panel_frame(&ctx, &mut world, vec![]);
+    let text = tree_text(&update);
+    for line in [
+        format!("#{cond} condition in"),
+        format!("#{cond} condition out"),
+        "flow: passed".to_string(),
+    ] {
+        assert!(text.contains(&line), "{line} missing from {text:?}");
+    }
+    assert_eq!(crate::a11y_audit::unnamed_widgets(&update), Vec::<String>::new());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// LOG-02 (P-178, KI-ED-076): a launched game (its own process in the field; here its own thread
+/// and world, reached only through its agent server, as a release build ships it) pauses at a
+/// breakpoint set in the editor; Step runs one tick and stays paused, Continue resumes, hover values
+/// read the paused game, and disabling the breakpoint takes it out of the game.
+#[test]
+fn a_breakpoint_pauses_a_launched_game_and_steps_and_continues() {
+    use std::sync::mpsc::TryRecvError;
+    let (root, path, mut world) = project("logic-dbg-remote");
+    let text = std::fs::read_to_string(&path).expect("reads");
+    let game_project = regia_test_utils::unique_temp_dir("logic-dbg-remote-game");
+    std::fs::create_dir_all(&game_project).expect("game dir");
+    let (events_tx, events_rx) = std::sync::mpsc::channel::<&'static str>();
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let thread_project = game_project.clone();
+    let game = std::thread::spawn(move || {
+        let mut app = play_app();
+        app.insert_resource(regia_agent::AgentSettings {
+            project_dir: Some(thread_project),
+        });
+        app.add_plugins(regia_agent::AgentPlugin);
+        app.finish_plugins();
+        app.update();
+        let mut permissions = regia_agent::AgentPermissions::default();
+        permissions.config.rate_limit_per_second = 10_000;
+        app.world_mut().insert_resource(permissions);
+        let def = LogicGraphDef::from_ron(&text).expect("parses");
+        let graph = LogicGraph::compile(&def, &BtTaskRegistry::default()).expect("compiles");
+        let e = app
+            .world_mut()
+            .spawn((graph, Blackboard::new(), LogicInbox::default()))
+            .id();
+        let dir = app
+            .world()
+            .get_resource::<regia_agent::AgentEndpoint>()
+            .map(|endpoint| endpoint.dir.clone());
+        ready_tx.send(dir).expect("ready");
+        // The game's frame loop: one fixed tick per frame; each update answers queued requests.
+        loop {
+            match events_rx.try_recv() {
+                Ok(event) => emit(&mut app, e, event),
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => break,
+            }
+            app.update();
+            step(&mut app);
+            std::thread::yield_now();
+        }
+    });
+    let dir = ready_rx
+        .recv()
+        .expect("the game starts")
+        .expect("the game advertises its agent endpoint");
+    // One editor frame, then wait for the round trip it sent.
+    let frame = |world: &mut World| {
+        pump_world(world, None);
+        world
+            .resource_mut::<LogicEditor>()
+            .remote
+            .wait(std::time::Duration::from_secs(10));
+    };
+    let until = |world: &mut World, what: &str, done: &dyn Fn(&LogicEditor) -> bool| {
+        for _ in 0..400 {
+            frame(world);
+            if done(editor(world)) {
+                return;
+            }
+        }
+        panic!("never: {what}; remote {:?}", editor(world).remote);
+    };
+    // Refusals of the target method.
+    let err = call(
+        &mut world,
+        "editor.logic_debug_target",
+        json!({ "target": "elsewhere" }),
+    )
+    .expect_err("target");
+    assert_eq!(reason(&err), "bad_target");
+    let err = call(&mut world, "editor.logic_debug_target", json!({ "dir": 7 })).expect_err("dir");
+    assert_eq!(reason(&err), "bad_value");
+    // The gutter dot on `count`, then attach to the launched game.
+    panel::apply(
+        &mut world,
+        vec![PanelEdit::Breakpoint(
+            BreakpointKind::Rule,
+            "count".into(),
+            BreakpointChange::Enable(true),
+        )],
+        false,
+    );
+    let out = ok(
+        &mut world,
+        "editor.logic_debug_target",
+        json!({ "target": "launch", "dir": dir.display().to_string() }),
+    );
+    assert_eq!(out["target"], "launch", "{out}");
+    assert_eq!(out["dir_override"], dir.display().to_string());
+    until(&mut world, "the breakpoint reaches the game", &|ed| {
+        ed.remote.connected
+            && ed
+                .remote
+                .graphs
+                .first()
+                .is_some_and(|g| g.pause_on_rule == ["count".to_string()])
+    });
+    let out = ok(&mut world, "editor.logic_debug_target", json!({}));
+    assert_eq!(out["attached"], true, "{out}");
+    assert_eq!(out["graphs"][0]["runs_open_file"], true, "{out}");
+    assert!(
+        out["graphs"][0]["rules"]
+            .as_array()
+            .is_some_and(|r| r.contains(&json!("count"))),
+        "{out}"
+    );
+    assert!(out["watched"].is_u64(), "{out}");
+    // `go` fires `count`: the game pauses at the end of that tick and the editor shows the hit.
+    events_tx.send("go").expect("game runs");
+    until(&mut world, "the game pauses at the breakpoint", &|ed| {
+        ed.live.as_ref().is_some_and(|l| !l.running) && ed.breakpoints.hits == ["rule count".to_string()]
+    });
+    let held = editor(&world).live.as_ref().map(|l| l.ticks).expect("live");
+    // Hover values read the paused game.
+    let count = editor(&world).doc.find_rule("count").expect("count");
+    let out = ok(&mut world, "editor.logic_hover", json!({ "node": count }));
+    assert_eq!(out["activity"], "fired", "{out}");
+    assert_eq!(out["paused"], true);
+    assert_eq!(out["flow"], true);
+    // Paused frames do not move the game.
+    for _ in 0..5 {
+        frame(&mut world);
+    }
+    assert_eq!(editor(&world).live.as_ref().map(|l| l.ticks), Some(held));
+    // Step: exactly one tick, then paused again.
+    panel::apply(&mut world, vec![PanelEdit::Control(LiveControl::Step)], false);
+    until(&mut world, "the step runs one tick", &|ed| {
+        ed.live.as_ref().is_some_and(|l| l.ticks == held + 1)
+    });
+    for _ in 0..5 {
+        frame(&mut world);
+    }
+    let live = editor(&world).live.clone().expect("live");
+    assert_eq!((live.ticks, live.running), (held + 1, false), "stepped and held");
+    // Continue: the game runs on.
+    panel::apply(&mut world, vec![PanelEdit::Control(LiveControl::Resume)], false);
+    until(&mut world, "the game resumes", &|ed| {
+        ed.live.as_ref().is_some_and(|l| l.running && l.ticks > held + 1)
+    });
+    // Disabling the breakpoint takes it out of the game.
+    ok(
+        &mut world,
+        "editor.logic_breakpoint_set",
+        json!({ "kind": "rule", "name": "count", "enabled": false }),
+    );
+    until(&mut world, "the breakpoint leaves the game", &|ed| {
+        ed.remote
+            .graphs
+            .first()
+            .is_some_and(|g| g.pause_on_rule.is_empty())
+    });
+    events_tx.send("go").expect("game runs");
+    for _ in 0..10 {
+        frame(&mut world);
+    }
+    assert!(
+        editor(&world).live.as_ref().is_some_and(|l| l.running),
+        "a disabled breakpoint does not pause the game"
+    );
+    // Back to play-in-editor: detached.
+    let out = ok(
+        &mut world,
+        "editor.logic_debug_target",
+        json!({ "target": "play", "dir": "" }),
+    );
+    assert_eq!(out["dir_override"], Value::Null, "{out}");
+    pump_world(&mut world, None);
+    assert!(!editor(&world).remote.attached());
+    assert!(editor(&world).live.is_none());
+    drop(events_tx);
+    game.join().expect("the game thread ends");
+    let _ = std::fs::remove_dir_all(&game_project);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// ADR-10217 (2): the keymap chord is exactly F9 (no Ctrl, Shift or Alt).
+/// egui's `consume_shortcut` does not treat Ctrl+F9 as that chord (`Modifiers::matches_logically`
+/// still requires Ctrl to match). The panel reads `key_pressed(F9)`, which ignores modifiers, so
+/// Ctrl+F9 toggles a breakpoint while the Logic Graph has focus.
+#[test]
+fn ctrl_f9_is_not_the_breakpoint_chord() {
+    use crate::editor_keymap::FocusedPanel;
+    use crate::shell::Panel;
+    let (root, _path, mut world) = project("logic-dbg-f9-ctrl");
+    let count = editor(&world).doc.find_rule("count").expect("count");
+    let chain = editor(&world)
+        .doc
+        .chains()
+        .into_iter()
+        .find(|c| c.event == count)
+        .expect("chain");
+    world.resource_mut::<LogicEditor>().selected = Some(chain.conditions[0]);
+    let def = crate::command_palette::find(panel::TOGGLE_BREAKPOINT_COMMAND).expect("command");
+    let chord = crate::command_palette::KeyChord::parse(def.shortcut).expect("F9");
+    assert_eq!(chord.key, egui::Key::F9);
+    assert!(
+        !chord.command && !chord.shift && !chord.alt,
+        "published chord is exactly F9, got {}",
+        chord.label()
+    );
+    let rules = |world: &mut World| {
+        ok(world, "editor.logic_breakpoint_list", json!({}))["rules"]
+            .as_array()
+            .map_or(0, Vec::len)
+    };
+    let ctx = egui::Context::default();
+    panel_frame(&ctx, &mut world, vec![]);
+    world.insert_resource(FocusedPanel(Some(Panel::LogicGraph)));
+    panel_frame(
+        &ctx,
+        &mut world,
+        vec![key(egui::Key::F9, egui::Modifiers::COMMAND)],
+    );
+    assert_eq!(rules(&mut world), 0, "Ctrl+F9 is not the F9 keymap chord");
+    panel_frame(&ctx, &mut world, vec![key(egui::Key::F9, egui::Modifiers::NONE)]);
+    assert_eq!(rules(&mut world), 1, "plain F9 still toggles");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Breakpoints and Step to the next fired rule apply in every editor build, including a release
+/// editor compiled without `debug_assertions` (`LogicGraphDebug` is present in every build profile,
+/// ADR-13195). The list reports `applies: true`, a rule breakpoint pauses the graph and Step to the
+/// next fired rule runs.
+#[test]
+fn breakpoints_and_step_to_fire_apply_in_every_editor_build() {
+    let (root, path, mut world) = project("logic-dbg-every-build");
+    let mut app = play_app();
+    let e = spawn(&mut app, &path);
+    step(&mut app);
+    pump_world(&mut world, Some(app.world_mut()));
+    let listed = ok(&mut world, "editor.logic_breakpoint_list", json!({}));
+    assert_eq!(listed["applies"], true, "{listed}");
+    ok(
+        &mut world,
+        "editor.logic_breakpoint_set",
+        json!({ "kind": "rule", "name": "count" }),
+    );
+    pump_world(&mut world, Some(app.world_mut()));
+    emit(&mut app, e, "go");
+    step(&mut app);
+    assert!(paused(&app, e), "the rule breakpoint paused the graph");
+    ok(
+        &mut world,
+        "editor.logic_breakpoint_set",
+        json!({ "kind": "rule", "name": "count", "remove": true }),
+    );
+    ok(
+        &mut world,
+        "editor.logic_edit",
+        json!({ "control": "step_to_fire" }),
+    );
+    pump_world(&mut world, Some(app.world_mut()));
+    assert_eq!(
+        editor(&world).step_fire,
+        Some(e.to_bits()),
+        "{}",
+        editor(&world).toast
+    );
+    let mut ran = 0;
+    while !paused(&app, e) && ran < 16 {
+        step(&mut app);
+        ran += 1;
+    }
+    assert!(paused(&app, e), "Step to the next fired rule paused on a fire");
+    let _ = std::fs::remove_dir_all(&root);
+}

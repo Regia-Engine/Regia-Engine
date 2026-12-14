@@ -180,33 +180,48 @@ pub fn mark_layout_dirty(
     >,
     mut despawned: RemovedComponents<UiNode>,
     resolver: Option<ResMut<crate::theme_resolve::ThemeResolver>>,
+    mut recorder: crate::layout_log::InvalidationRecorder,
 ) {
+    use crate::layout_log as why;
     let _span = tracing::debug_span!("mark_layout_dirty").entered();
+    // Reasons are gathered only while the debugger records; otherwise `reasons` stays empty and
+    // nothing below allocates for it.
+    let recording = recorder.active();
+    let mut reasons = why::FrameReasons::default();
+    if recording && dirty.0 {
+        reasons.full |= why::FULL_REQUESTED;
+    }
     // Theme padding or min/max size moved (ADR-7208): those nodes re-read their layout box.
     if let Some(mut resolver) = resolver {
-        changes
-            .0
-            .extend(resolver.bypass_change_detection().take_layout_changes());
+        let moved = resolver.bypass_change_detection().take_layout_changes();
+        if recording {
+            moved.iter().for_each(|e| reasons.node(*e, why::NODE_THEME));
+        }
+        changes.0.extend(moved);
     }
     if (geometry.size != scales.window_size || geometry.factor != scales.scale_factor) && scales.is_changed()
     {
         geometry.size = scales.window_size;
         geometry.factor = scales.scale_factor;
         dirty.mark();
+        reasons.full |= why::FULL_WINDOW;
     }
     if let Some(safe) = safe
         && safe.is_changed()
     {
         dirty.mark();
+        reasons.full |= why::FULL_SAFE_AREA;
     }
     if let Some(loc) = loc
         && loc.generation.0 != *last_gen
     {
         *last_gen = loc.generation.0;
         dirty.mark();
+        reasons.full |= why::FULL_LOCALIZATION;
     }
     if !structural.is_empty() {
         dirty.mark();
+        reasons.full |= why::FULL_ROOT;
     }
     // The new node and its parent both have to be in the incremental set. The parent is the
     // one whose taffy child list is rewritten; the node itself is built.
@@ -215,6 +230,18 @@ pub fn mark_layout_dirty(
     changes.0.extend(nodes.iter());
     if despawned.read().next().is_some() {
         dirty.mark();
+        reasons.full |= why::FULL_DESPAWN;
+    }
+    if recording {
+        added.iter().for_each(|e| reasons.node(e, why::NODE_ADDED));
+        child_lists
+            .iter()
+            .for_each(|e| reasons.node(e, why::NODE_CHILDREN));
+        for e in nodes.iter() {
+            let bits = recorder.input_reasons(e);
+            reasons.node(e, bits);
+        }
+        recorder.commit(&reasons);
     }
 }
 

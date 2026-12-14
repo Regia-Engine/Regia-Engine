@@ -4,6 +4,10 @@
 //! the server, `REGIA_CLIENT_OFFSCREEN=1` runs without a window, `REGIA_CLIENT_NAME` names the
 //! player, and `REGIA_CLIENT_TITLE` titles a windowed client's window (play-in-editor's separate
 //! processes, ADR-2682). A normal run has none of them and this adds nothing.
+//!
+//! Play-in-editor's per-instance settings (ADR-13432) add `REGIA_WINDOW_SIZE` (`<w>x<h>`, the
+//! window's logical size), `REGIA_FIXED_FPS` (a frame-rate cap) and `REGIA_PIE_CONSOLE=1` (console
+//! lines from standard input, logged as `console <line>` and kept in [`DevConsole`] for the game).
 
 use regia_app::prelude::*;
 use regia_net::session::{ConnectOptions, ConnectTarget, NetSession};
@@ -17,6 +21,93 @@ pub const OFFSCREEN_ENV: &str = "REGIA_CLIENT_OFFSCREEN";
 pub const NAME_ENV: &str = "REGIA_CLIENT_NAME";
 /// The window title of a windowed dev client ("PIE client 2").
 pub const TITLE_ENV: &str = "REGIA_CLIENT_TITLE";
+
+/// A window size, `<width>x<height>` in logical pixels.
+pub const WINDOW_SIZE_ENV: &str = "REGIA_WINDOW_SIZE";
+/// A frame-rate cap in frames per second.
+pub const FIXED_FPS_ENV: &str = "REGIA_FIXED_FPS";
+/// `1`: read console lines from standard input into [`DevConsole`].
+pub const PIE_CONSOLE_ENV: &str = "REGIA_PIE_CONSOLE";
+/// Console lines [`DevConsole`] keeps until the game takes them.
+pub const DEV_CONSOLE_PENDING: usize = 256;
+
+/// Console lines the editor sent to this process (`REGIA_PIE_CONSOLE=1`): each one is logged as
+/// `console <line>` and kept until the game takes it.
+#[derive(Resource, Debug)]
+pub struct DevConsole {
+    inbox: std::sync::Mutex<std::sync::mpsc::Receiver<String>>,
+    pending: Vec<String>,
+}
+
+impl DevConsole {
+    /// Takes the lines received since the last call, oldest first.
+    pub fn take(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.pending)
+    }
+}
+
+/// `PreUpdate`: moves standard-input lines into [`DevConsole`].
+fn drain_console(mut console: ResMut<DevConsole>) {
+    let _span = tracing::trace_span!("dev_console_drain").entered();
+    let lines: Vec<String> = console
+        .inbox
+        .lock()
+        .map(|rx| rx.try_iter().collect())
+        .unwrap_or_default();
+    for line in lines {
+        tracing::info!(target: "regia", "console {line}");
+        console.pending.push(line);
+    }
+    let over = console.pending.len().saturating_sub(DEV_CONSOLE_PENDING);
+    console.pending.drain(..over);
+}
+
+/// Reads `<width>x<height>`.
+fn parse_size(text: &str) -> Option<(f64, f64)> {
+    let (w, h) = text.split_once('x')?;
+    let w: u32 = w.trim().parse().ok()?;
+    let h: u32 = h.trim().parse().ok()?;
+    (w > 0 && h > 0).then_some((f64::from(w), f64::from(h)))
+}
+
+/// Reads a positive frame rate.
+fn parse_fps(text: &str) -> Option<f32> {
+    text.trim()
+        .parse::<u32>()
+        .ok()
+        .filter(|f| *f > 0)
+        .map(|f| f as f32)
+}
+
+fn add_console(app: &mut App, inbox: std::sync::mpsc::Receiver<String>) {
+    app.insert_resource(DevConsole {
+        inbox: std::sync::Mutex::new(inbox),
+        pending: Vec::new(),
+    });
+    app.add_systems(PreUpdate, drain_console);
+}
+
+fn stdin_lines() -> Option<std::sync::mpsc::Receiver<String>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let spawned = std::thread::Builder::new()
+        .name("regia-dev-console".into())
+        .spawn(move || {
+            use std::io::BufRead;
+            for line in std::io::stdin().lock().lines() {
+                let Ok(line) = line else { break };
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+    match spawned {
+        Ok(_) => Some(rx),
+        Err(err) => {
+            tracing::warn!(target: "regia", "dev client: no console input: {err}");
+            None
+        }
+    }
+}
 
 /// The join request of a dev client.
 #[derive(Resource, Debug, Clone, PartialEq, Eq)]
@@ -35,6 +126,20 @@ pub fn install(app: &mut App) {
     }
     if let Some(title) = var(TITLE_ENV) {
         set_title(app, title);
+    }
+    if let Some(size) = var(WINDOW_SIZE_ENV).as_deref().and_then(parse_size) {
+        app.world_mut()
+            .get_resource_or_insert_with::<regia_platform::WindowSettings>(Default::default)
+            .window
+            .logical_size = size;
+    }
+    if let Some(fps) = var(FIXED_FPS_ENV).as_deref().and_then(parse_fps) {
+        app.insert_resource(FramePacing::new(Some(fps)));
+    }
+    if var(PIE_CONSOLE_ENV).as_deref() == Some("1")
+        && let Some(inbox) = stdin_lines()
+    {
+        add_console(app, inbox);
     }
     let Some(address) = var(CONNECT_ENV) else {
         return;
@@ -112,6 +217,30 @@ mod tests {
                 .title,
             "PIE client 2"
         );
+    }
+
+    #[test]
+    fn per_instance_size_and_rate_parse() {
+        assert_eq!(parse_size("800x600"), Some((800.0, 600.0)));
+        assert_eq!(parse_size("0x600"), None);
+        assert_eq!(parse_size("800"), None);
+        assert_eq!(parse_fps("30"), Some(30.0));
+        assert_eq!(parse_fps("0"), None);
+        assert_eq!(parse_fps("fast"), None);
+    }
+
+    #[test]
+    fn console_lines_reach_the_game() {
+        let mut app = App::new();
+        let (tx, rx) = std::sync::mpsc::channel();
+        add_console(&mut app, rx);
+        tx.send("status".to_owned()).expect("send");
+        tx.send("players".to_owned()).expect("send");
+        app.update();
+        let lines = app.world_mut().resource_mut::<DevConsole>().take();
+        assert_eq!(lines, ["status", "players"]);
+        app.update();
+        assert!(app.world_mut().resource_mut::<DevConsole>().take().is_empty());
     }
 
     #[test]

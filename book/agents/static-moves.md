@@ -83,3 +83,12 @@ assert_eq!(warnings.count, 0, "no static moved this session");
 
 See [Editor surface (M10 shell, M11 workflows)](editor.md) for `editor.play` / `editor.play_state`
 and [Levels and play-in-editor](../user-guide/editor.md) for the play lifecycle.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+editor.static_move_warnings
+```

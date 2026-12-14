@@ -1,0 +1,545 @@
+// SPDX-License-Identifier: MPL-2.0
+//! Credit lines for every file the engine ships as starter content: each file of a starter pack
+//! and of the project templates, with its license and who made it, the book page that lists them
+//! (`book/user-guide/starter-credits.md`) and the checker that fails when a file has no line.
+//!
+//! The license of a file follows ADR-10225: starter assets and the pack's own records are
+//! CC0-1.0, template code and project files are MIT-0, and files under a template's `assets/`
+//! folder are CC0-1.0. A pack file is credited only when it is a listed asset, the provenance
+//! sidecar of one, or one of the pack's three record files; anything else in the pack folder has
+//! no credit line.
+
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use super::{
+    ATTRIBUTION_FILE, COPYRIGHT_HOLDER, LICENSES_FILE, Origin, PACK_FILE, PROVENANCE_SUFFIX,
+    STARTER_CONTENT_DIR, StarterError, StarterPack, VerifyProblem, from_ron, portable_asset_id,
+};
+
+/// The credits book page, relative to the engine root.
+pub const CREDITS_PAGE: &str = "book/user-guide/starter-credits.md";
+
+/// The project templates folder, relative to the engine root.
+pub const TEMPLATES_DIR: &str = "crates/regia_templates/templates";
+
+/// The license of the pack's own record files (`pack.ron`, `licenses.ron`, `ATTRIBUTION.md`).
+pub const PACK_RECORD_LICENSE: &str = "CC0-1.0";
+
+/// The license of template code and project files.
+pub const TEMPLATE_CODE_LICENSE: &str = "MIT-0";
+
+/// The license of the files under a template's `assets/` folder.
+pub const TEMPLATE_ASSET_LICENSE: &str = "CC0-1.0";
+
+/// The license column of a license text file: the text grants the license, it is not under it.
+pub const LICENSE_TEXT: &str = "license text";
+
+/// Problem code: a file has no credit line, in the pack or on the credits page.
+pub const CREDIT_MISSING: &str = "starter_credit_missing";
+
+/// Problem code: the credits page names another license or credit for a file.
+pub const CREDIT_MISMATCH: &str = "starter_credit_mismatch";
+
+/// Problem code: the credits page has a line for a file that does not exist.
+pub const CREDIT_STALE: &str = "starter_credit_stale";
+
+/// One file's credit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreditLine {
+    /// The file, relative to the engine root, with `/` separators.
+    pub file: String,
+    /// Its SPDX license id, or [`LICENSE_TEXT`] for a license text file.
+    pub license: String,
+    /// Who holds the copyright and how the file was made.
+    pub credit: String,
+}
+
+/// The credit lines of a set of files and the files that have none.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreditReport {
+    /// One line per credited file, sorted by file.
+    pub lines: Vec<CreditLine>,
+    /// One [`CREDIT_MISSING`] problem per file without a credit line, sorted by file. `asset` is
+    /// the file relative to the engine root.
+    pub uncredited: Vec<VerifyProblem>,
+}
+
+impl CreditReport {
+    /// Appends another report's lines and problems, keeping both sorted by file.
+    pub fn merge(&mut self, other: CreditReport) {
+        self.lines.extend(other.lines);
+        self.lines.sort_by(|a, b| a.file.cmp(&b.file));
+        self.uncredited.extend(other.uncredited);
+        self.uncredited.sort_by(|a, b| a.asset.cmp(&b.asset));
+    }
+}
+
+/// Every regular file under `root`, as `/`-separated paths relative to it, sorted.
+fn walk_files(root: &Path) -> Result<Vec<String>, StarterError> {
+    let mut out = Vec::new();
+    let mut stack: Vec<PathBuf> = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let entries = std::fs::read_dir(&dir).map_err(|source| StarterError::Io {
+            path: dir.display().to_string(),
+            source,
+        })?;
+        for entry in entries {
+            let entry = entry.map_err(|source| StarterError::Io {
+                path: dir.display().to_string(),
+                source,
+            })?;
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            let Ok(relative) = path.strip_prefix(root) else {
+                continue;
+            };
+            let parts: Vec<String> = relative
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                .collect();
+            out.push(parts.join("/"));
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+
+fn holder_of(holder: Option<&str>) -> &str {
+    holder.unwrap_or("No copyright holder")
+}
+
+/// The credit text of an asset from its provenance record.
+fn asset_credit(record: &super::Provenance) -> String {
+    let holder = holder_of(record.copyright_holder.as_deref());
+    let made = match &record.origin {
+        Origin::Generated { generator, seed, .. } => format!("generated by `{generator}` (seed {seed})"),
+        Origin::Authored { author } => format!("authored by {author}"),
+        Origin::Imported { source_url, author } => format!("by {author}, from <{source_url}>"),
+    };
+    let mut credit = format!("{holder}; {made}");
+    if let Some(text) = record
+        .attribution_text
+        .as_deref()
+        .filter(|t| !t.trim().is_empty())
+    {
+        let _ = write!(credit, "; attribution: {text}");
+    }
+    sanitize(&credit)
+}
+
+/// Keeps a credit on one table row: no `|` and no line breaks.
+fn sanitize(text: &str) -> String {
+    text.replace('|', "/").replace(['\n', '\r'], " ")
+}
+
+fn missing(file: String, detail: impl Into<String>) -> VerifyProblem {
+    VerifyProblem {
+        asset: file,
+        code: CREDIT_MISSING.to_owned(),
+        detail: detail.into(),
+    }
+}
+
+/// The credit lines of every file in a pack's folder (`docs/specs/61` § 4.3). An asset is
+/// credited from its provenance record; a sidecar takes its asset's license; `pack.ron`,
+/// `licenses.ron` and `ATTRIBUTION.md` are [`PACK_RECORD_LICENSE`]. An asset whose record does
+/// not read, and any file that is none of these, is reported in
+/// [`CreditReport::uncredited`]. File paths are `starter-content/<id>/<file>`.
+///
+/// # Errors
+///
+/// [`StarterError::Io`] when the pack folder cannot be listed.
+pub fn pack_credits(pack: &StarterPack) -> Result<CreditReport, StarterError> {
+    let _span = tracing::info_span!("starter_pack_credits").entered();
+    let prefix = format!("{STARTER_CONTENT_DIR}/{}/", pack.manifest.id);
+    let mut records = BTreeMap::new();
+    for asset in pack.manifest.classes.values().flatten() {
+        // Check the portable asset-id boundary before reading a sidecar.
+        if !portable_asset_id(asset) {
+            continue;
+        }
+        let sidecar = format!("{asset}{PROVENANCE_SUFFIX}");
+        let record = std::fs::read_to_string(pack.root.join(&sidecar))
+            .ok()
+            .and_then(|text| from_ron::<super::Provenance>(&sidecar, &text).ok());
+        records.insert(asset.as_str(), record);
+    }
+    let mut report = CreditReport::default();
+    for file in walk_files(&pack.root)? {
+        let full = format!("{prefix}{file}");
+        let record_file = match file.as_str() {
+            PACK_FILE => Some("the pack manifest"),
+            LICENSES_FILE => Some("every provenance record and license text of the pack"),
+            ATTRIBUTION_FILE => Some("the pack credits, rendered from `licenses.ron`"),
+            _ => None,
+        };
+        if let Some(what) = record_file {
+            report.lines.push(CreditLine {
+                file: full,
+                license: PACK_RECORD_LICENSE.to_owned(),
+                credit: format!("{COPYRIGHT_HOLDER}; {what}"),
+            });
+            continue;
+        }
+        if let Some(record) = records.get(file.as_str()) {
+            match record {
+                Some(record) => report.lines.push(CreditLine {
+                    file: full,
+                    license: record.license.clone(),
+                    credit: asset_credit(record),
+                }),
+                None => report
+                    .uncredited
+                    .push(missing(full, "asset has no readable provenance record")),
+            }
+            continue;
+        }
+        if let Some(asset) = file.strip_suffix(PROVENANCE_SUFFIX)
+            && let Some(record) = records.get(asset)
+        {
+            let (license, holder) = match record {
+                Some(record) => (
+                    record.license.clone(),
+                    holder_of(record.copyright_holder.as_deref()),
+                ),
+                None => (PACK_RECORD_LICENSE.to_owned(), COPYRIGHT_HOLDER),
+            };
+            report.lines.push(CreditLine {
+                file: full,
+                license,
+                credit: sanitize(&format!("{holder}; provenance record of `{asset}`")),
+            });
+            continue;
+        }
+        report.uncredited.push(missing(
+            full,
+            "not a listed asset, a provenance record of one, or a pack record file",
+        ));
+    }
+    Ok(report)
+}
+
+/// The license id a `LICENSE-<id>.txt` file name holds.
+fn license_text_id(name: &str) -> Option<&str> {
+    name.strip_prefix("LICENSE-")?.strip_suffix(".txt")
+}
+
+/// The credit lines of every file in a project templates folder: `LICENSE-<id>.txt` files are
+/// license texts, files under an `assets/` folder are [`TEMPLATE_ASSET_LICENSE`], and every other
+/// file is template code or a project file under [`TEMPLATE_CODE_LICENSE`]. A `.rs` file is
+/// credited only when its first line is `// SPDX-License-Identifier: MIT-0`. `prefix` is put
+/// before each relative path (normally `crates/regia_templates/templates/`).
+///
+/// # Errors
+///
+/// [`StarterError::Io`] when the folder cannot be listed.
+pub fn template_credits(templates_dir: &Path, prefix: &str) -> Result<CreditReport, StarterError> {
+    let _span = tracing::info_span!("starter_template_credits").entered();
+    let mut report = CreditReport::default();
+    for file in walk_files(templates_dir)? {
+        let full = format!("{prefix}{file}");
+        let name = file.rsplit('/').next().unwrap_or(&file);
+        if let Some(id) = license_text_id(name) {
+            report.lines.push(CreditLine {
+                file: full,
+                license: LICENSE_TEXT.to_owned(),
+                credit: format!("the {id} text that covers the template files"),
+            });
+            continue;
+        }
+        let under_assets = file.starts_with("assets/") || file.contains("/assets/");
+        if under_assets {
+            report.lines.push(CreditLine {
+                file: full,
+                license: TEMPLATE_ASSET_LICENSE.to_owned(),
+                credit: format!("{COPYRIGHT_HOLDER}; template asset"),
+            });
+            continue;
+        }
+        if file.ends_with(".rs") {
+            let spdx = format!("// SPDX-License-Identifier: {TEMPLATE_CODE_LICENSE}");
+            let first = std::fs::read_to_string(templates_dir.join(&file))
+                .ok()
+                .and_then(|text| text.lines().next().map(str::to_owned));
+            if first.as_deref().map(str::trim_end) != Some(spdx.as_str()) {
+                report
+                    .uncredited
+                    .push(missing(full, format!("first line is not `{spdx}`")));
+                continue;
+            }
+            report.lines.push(CreditLine {
+                file: full,
+                license: TEMPLATE_CODE_LICENSE.to_owned(),
+                credit: format!("{COPYRIGHT_HOLDER}; template code"),
+            });
+            continue;
+        }
+        report.lines.push(CreditLine {
+            file: full,
+            license: TEMPLATE_CODE_LICENSE.to_owned(),
+            credit: format!("{COPYRIGHT_HOLDER}; template project file"),
+        });
+    }
+    Ok(report)
+}
+
+/// The credit lines of pack `id` under `engine_root` and, when the engine root holds
+/// [`TEMPLATES_DIR`], of the project templates.
+///
+/// # Errors
+///
+/// As [`super::open_pack`], and [`StarterError::Io`] when a folder cannot be listed.
+pub fn engine_credits(engine_root: &Path, id: &str) -> Result<CreditReport, StarterError> {
+    let pack = super::open_pack(engine_root, id)?;
+    let mut report = pack_credits(&pack)?;
+    let templates = engine_root.join(TEMPLATES_DIR);
+    if templates.is_dir() {
+        report.merge(template_credits(&templates, &format!("{TEMPLATES_DIR}/"))?);
+    }
+    Ok(report)
+}
+
+/// The rows of the credits page: file to (license, credit).
+fn page_rows(page: &str) -> BTreeMap<String, (String, String)> {
+    let mut rows = BTreeMap::new();
+    for line in page.lines() {
+        let Some(rest) = line.strip_prefix("| `") else {
+            continue;
+        };
+        let cells: Vec<&str> = rest.trim_end().trim_end_matches('|').split(" | ").collect();
+        let [file, license, credit] = cells.as_slice() else {
+            continue;
+        };
+        let Some(file) = file.strip_suffix('`') else {
+            continue;
+        };
+        rows.insert(
+            file.to_owned(),
+            (license.trim().to_owned(), credit.trim().to_owned()),
+        );
+    }
+    rows
+}
+
+/// Checks a credits page against the credit lines: every line's file needs a row
+/// ([`CREDIT_MISSING`]) with the same license and credit ([`CREDIT_MISMATCH`]), and every row
+/// must name a credited file ([`CREDIT_STALE`]). A row is `` | `<file>` | <license> | <credit> | ``.
+/// Problems are sorted by file.
+#[must_use]
+pub fn check_credits_page(page: &str, lines: &[CreditLine]) -> Vec<VerifyProblem> {
+    let rows = page_rows(page);
+    let mut problems = Vec::new();
+    let mut known = std::collections::BTreeSet::new();
+    for line in lines {
+        known.insert(line.file.as_str());
+        match rows.get(&line.file) {
+            None => problems.push(missing(line.file.clone(), format!("no line on {CREDITS_PAGE}"))),
+            Some((license, credit)) if *license != line.license || *credit != line.credit => {
+                problems.push(VerifyProblem {
+                    asset: line.file.clone(),
+                    code: CREDIT_MISMATCH.to_owned(),
+                    detail: format!(
+                        "the page says {license:?} / {credit:?}, the file is {:?} / {:?}",
+                        line.license, line.credit
+                    ),
+                });
+            }
+            Some(_) => {}
+        }
+    }
+    for file in rows.keys() {
+        if !known.contains(file.as_str()) {
+            problems.push(VerifyProblem {
+                asset: file.clone(),
+                code: CREDIT_STALE.to_owned(),
+                detail: "the page names a file that has no credit line".into(),
+            });
+        }
+    }
+    problems.sort_by(|a, b| (&a.asset, &a.code).cmp(&(&b.asset, &b.code)));
+    problems
+}
+
+fn push_table(out: &mut String, lines: &[&CreditLine]) {
+    out.push_str("| File | License | Credit |\n|---|---|---|\n");
+    for line in lines {
+        let _ = writeln!(out, "| `{}` | {} | {} |", line.file, line.license, line.credit);
+    }
+}
+
+/// Renders the credits book page from credit lines: a count by license, then one table row per
+/// file, the pack's files first, then the templates'. The output depends only on the lines, so it
+/// is stable.
+#[must_use]
+pub fn render_credits_page(lines: &[CreditLine]) -> String {
+    let mut out = String::from("# Starter content credits\n\n");
+    out.push_str(
+        "Every file the engine ships as starter content, with its license and its credit: each file \
+         of the starter pack under `starter-content/` and of the project templates under \
+         `crates/regia_templates/templates/`. Starter assets and the pack's own records are CC0-1.0; \
+         template code and project files are MIT-0, and the files under a template's `assets/` \
+         folder are CC0-1.0 (ADR-10225). No pack asset comes from a third-party asset pack, scanned data, \
+         or an image or mesh generator model.\n\n",
+    );
+    out.push_str(
+        "This page is generated from the files themselves (`regia_templates::starter::credits`). \
+         `cargo test -p regia_templates --test starter_credits` fails when a file has no line here, \
+         when a line names another license or credit, or when a line names a file that is gone; \
+         `REGIA_UPDATE_STARTER_CREDITS=1` on that command rewrites the page. The agent method \
+         `content.starter_credits` returns the same lines ([Starter content (agents)](../agents/templates.md)).\n\n",
+    );
+    out.push_str("## Licenses\n\n| License | Files |\n|---|---|\n");
+    let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for line in lines {
+        *counts.entry(line.license.as_str()).or_default() += 1;
+    }
+    for (license, count) in &counts {
+        let _ = writeln!(out, "| {license} | {count} |");
+    }
+    out.push_str(
+        "\nThe CC0-1.0 legal code is in each pack's `licenses.ron` and `ATTRIBUTION.md`, and beside the \
+         templates in `LICENSE-CC0-1.0.txt`; the MIT-0 text is beside the templates in \
+         `LICENSE-MIT-0.txt`.\n",
+    );
+    let pack_prefix = format!("{STARTER_CONTENT_DIR}/");
+    let (pack, other): (Vec<&CreditLine>, Vec<&CreditLine>) =
+        lines.iter().partition(|l| l.file.starts_with(&pack_prefix));
+    let mut packs: BTreeMap<&str, Vec<&CreditLine>> = BTreeMap::new();
+    for line in pack {
+        let id = line
+            .file
+            .strip_prefix(&pack_prefix)
+            .and_then(|rest| rest.split('/').next())
+            .unwrap_or_default();
+        packs.entry(id).or_default().push(line);
+    }
+    for (id, rows) in &packs {
+        let _ = write!(out, "\n## Starter pack `{id}`\n\n");
+        push_table(&mut out, rows);
+    }
+    if !other.is_empty() {
+        out.push_str("\n## Project templates\n\n");
+        push_table(&mut out, &other);
+    }
+    out
+}
+
+/// The result of [`check_engine_credits`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreditCheck {
+    /// The credit lines and the uncredited files.
+    pub report: CreditReport,
+    /// Whether the engine root holds [`CREDITS_PAGE`].
+    pub page_present: bool,
+    /// The [`check_credits_page`] problems; empty when the page is absent.
+    pub page_problems: Vec<VerifyProblem>,
+}
+
+impl CreditCheck {
+    /// No uncredited file and no page problem.
+    #[must_use]
+    pub fn ok(&self) -> bool {
+        self.report.uncredited.is_empty() && self.page_problems.is_empty()
+    }
+}
+
+/// [`engine_credits`] plus [`check_credits_page`] of the engine root's [`CREDITS_PAGE`] when it
+/// exists (an engine distribution without the book has none).
+///
+/// # Errors
+///
+/// As [`engine_credits`], and [`StarterError::Io`] when the page exists but cannot be read.
+pub fn check_engine_credits(engine_root: &Path, id: &str) -> Result<CreditCheck, StarterError> {
+    let report = engine_credits(engine_root, id)?;
+    let page_path = engine_root.join(CREDITS_PAGE);
+    let (page_present, page_problems) = if page_path.is_file() {
+        let page = std::fs::read_to_string(&page_path).map_err(|source| StarterError::Io {
+            path: page_path.display().to_string(),
+            source,
+        })?;
+        (true, check_credits_page(&page, &report.lines))
+    } else {
+        (false, Vec::new())
+    };
+    Ok(CreditCheck {
+        report,
+        page_present,
+        page_problems,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn asset_ids_reject_drive_prefixes_and_streams_on_every_platform() {
+        assert!(portable_asset_id("meshes/cube.glb"));
+        for asset in [
+            "",
+            ".",
+            "./meshes/cube.glb",
+            "meshes/./cube.glb",
+            "meshes//cube.glb",
+            "meshes/cube.glb/",
+            "../cube.glb",
+            "/cube.glb",
+            "meshes\\cube.glb",
+            "C:/cube.glb",
+            "C:cube.glb",
+            "notes/read:me.txt",
+            "cube.glb:stream",
+            "meshes/cube\0.glb",
+        ] {
+            assert!(!portable_asset_id(asset), "{asset}");
+        }
+    }
+
+    fn line(file: &str, license: &str, credit: &str) -> CreditLine {
+        CreditLine {
+            file: file.into(),
+            license: license.into(),
+            credit: credit.into(),
+        }
+    }
+
+    #[test]
+    fn rendered_rows_parse_back() {
+        let lines = vec![
+            line(
+                "starter-content/core/a.png",
+                "CC0-1.0",
+                "Holder; generated by `g` (seed 1)",
+            ),
+            line(
+                "crates/regia_templates/templates/x.rs",
+                "MIT-0",
+                "Holder; template code",
+            ),
+        ];
+        let page = render_credits_page(&lines);
+        assert!(check_credits_page(&page, &lines).is_empty(), "{page}");
+        let rows = page_rows(&page);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows["starter-content/core/a.png"].0, "CC0-1.0");
+    }
+
+    #[test]
+    fn license_text_names_are_recognized() {
+        assert_eq!(license_text_id("LICENSE-MIT-0.txt"), Some("MIT-0"));
+        assert_eq!(license_text_id("LICENSE.txt"), None);
+        assert_eq!(license_text_id("README.md"), None);
+    }
+
+    #[test]
+    fn credits_stay_on_one_row() {
+        assert_eq!(sanitize("a | b\nc"), "a / b c");
+    }
+}

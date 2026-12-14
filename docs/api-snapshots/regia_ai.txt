@@ -764,6 +764,7 @@ LogicGraphDef impl Default	impl Default for LogicGraphDef
 LogicGraphDef impl Deserialize	derive(Deserialize)
 LogicGraphDef impl PartialEq	derive(PartialEq)
 LogicGraphDef impl Serialize	derive(Serialize)
+LogicGraphDef::fingerprint	pub fn fingerprint(&self) -> u64
 LogicGraphDef::from_ron	pub fn from_ron(_: &str) -> Result<Self, LogicGraphError>
 LogicGraphDef::new	pub fn new() -> Self
 LogicGraphDef::to_ron	pub fn to_ron(&self) -> Result<String, LogicGraphError>
@@ -1969,6 +1970,7 @@ logic::Binding impl Debug	derive(Debug)
 logic::Binding impl Deserialize	derive(Deserialize)
 logic::Binding impl PartialEq	derive(PartialEq)
 logic::Binding impl Serialize	derive(Serialize)
+logic::ENGINE_TASKS	pub const ENGINE_TASKS: [(&str, &[&str]); 7]
 logic::EntityVarDef	pub struct EntityVarDef { pub name: String, pub default: Literal }
 logic::EntityVarDef impl Clone	derive(Clone)
 logic::EntityVarDef impl Debug	derive(Debug)
@@ -2001,13 +2003,13 @@ logic::LogicEvent impl PartialEq	derive(PartialEq)
 logic::LogicEvent impl Serialize	derive(Serialize)
 logic::LogicEvent::inbox_name	pub fn inbox_name(&self) -> Option<String>
 logic::LogicGraph	pub use LogicGraph
-logic::LogicGraphDebug	#[cfg(debug_assertions)] pub struct LogicGraphDebug { pub pause_on_rule: Vec<String>, pub pause_on_event: Vec<String>, pub disabled: Vec<String> }
-logic::LogicGraphDebug impl Clone	#[cfg(debug_assertions)] derive(Clone)
-logic::LogicGraphDebug impl Component	#[cfg(debug_assertions)] derive(Component)
-logic::LogicGraphDebug impl Debug	#[cfg(debug_assertions)] derive(Debug)
-logic::LogicGraphDebug impl Default	#[cfg(debug_assertions)] derive(Default)
-logic::LogicGraphDebug impl PartialEq	#[cfg(debug_assertions)] derive(PartialEq)
-logic::LogicGraphDebug impl Reflect	#[cfg(debug_assertions)] derive(Reflect)
+logic::LogicGraphDebug	pub struct LogicGraphDebug { pub pause_on_rule: Vec<String>, pub pause_on_event: Vec<String>, pub disabled: Vec<String> }
+logic::LogicGraphDebug impl Clone	derive(Clone)
+logic::LogicGraphDebug impl Component	derive(Component)
+logic::LogicGraphDebug impl Debug	derive(Debug)
+logic::LogicGraphDebug impl Default	derive(Default)
+logic::LogicGraphDebug impl PartialEq	derive(PartialEq)
+logic::LogicGraphDebug impl Reflect	derive(Reflect)
 logic::LogicGraphDef	pub use LogicGraphDef
 logic::LogicGraphError	pub enum LogicGraphError { Parse(String), Write(String), UnsupportedVersion { found: u32, supported: u32 }, TooManyRules(usize), TooManyActions(String), ConditionTooDeep(String), DuplicateName(String), UnknownTask { rule: String, task: String }, UnknownScope { rule: String, key: String }, BadValue { what: String, detail: String }, BadOp { rule: String, op: String }, MissingParam { rule: String, task: String, param: String }, UnsupportedFeature { what: String, feature: String } }
 logic::LogicGraphError impl Clone	derive(Clone)
@@ -2249,6 +2251,7 @@ logic_edit::event_key	pub fn event_key(_: &str) -> String
 logic_edit::is_valid	pub fn is_valid(_: &[LogicIssue]) -> bool
 logic_edit::layout_path	pub fn layout_path(_: &std::path::Path) -> std::path::PathBuf
 logic_edit::validate	pub fn validate(_: &LogicGraphDoc, _: Option<&BtTaskRegistry>) -> Vec<LogicIssue>
+logic_edit::validate_with_tasks	pub fn validate_with_tasks(_: &LogicGraphDoc, _: Option<&BtTaskRegistry>, _: &BTreeSet<String>) -> Vec<LogicIssue>
 logic_edit::with_mode	pub fn with_mode(_: &Condition, _: CondMode) -> Condition
 materialize_object	pub fn materialize_object(_: &mut World, _: Entity, _: &SmartObjectDef)
 migrate_bt_ron	pub fn migrate_bt_ron(_: &str) -> Result<String, String>

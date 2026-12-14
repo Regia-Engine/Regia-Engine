@@ -72,3 +72,12 @@ sample per pixel and renders the point sun. On the 0.1-rough cores that one samp
 disc's mean: the one-sample trace alone is 10.9 % (rel. RMSE) from the converged one, nearly the
 whole 11.3 % the row reported. Against the converged trace, the point sun scores 1.06 % and the disc
 sun 0.45 % (target 1 %). ADR-3190 records the numbers and the proposed suite change.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+render.sun_specular_disc
+```

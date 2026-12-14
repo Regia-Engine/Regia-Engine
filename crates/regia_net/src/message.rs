@@ -143,6 +143,17 @@ impl ValidateContext<'_> {
     }
 }
 
+/// What a message does while a multiplayer pause holds the session (spec 124 § 12).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PausedDelivery {
+    /// Sent and delivered by the paused pump on the reliable-unordered class, and readable in
+    /// `Update` through `NetMessages` (chat).
+    Deliver,
+    /// Kept in the sender's outbox until the first fixed step after the resume (game messages).
+    #[default]
+    Hold,
+}
+
 /// A message type (spec 70 § 6.1). Encoded with [`ReplicateCodec`], so `Entity` fields travel as
 /// `NetId`.
 pub trait NetMessage: ReplicateCodec + Send + Sync + 'static {
@@ -161,6 +172,10 @@ pub trait NetMessage: ReplicateCodec + Send + Sync + 'static {
     /// The schema version (`#[net(version = n)]`, default 1). It feeds the protocol hash, so a
     /// client and a server built with different versions of one message cannot join each other.
     const VERSION: u32 = 1;
+    /// What the message does while the session is paused (spec 124 § 12). The default holds it in
+    /// the sender's outbox until the first fixed step after the resume; a game sets `Deliver` on
+    /// its chat type (`#[net(deliver_while_paused)]`).
+    const WHILE_PAUSED: PausedDelivery = PausedDelivery::Hold;
 
     /// The message's stable id: the name it is registered, hashed and found by. The default is
     /// the type path (`std::any::type_name`); `#[derive(NetMessage)]` writes the module path plus
@@ -328,6 +343,8 @@ pub struct MessageType {
     pub align_to_view: bool,
     /// Not delivered to a predicting owner.
     pub skip_predicting_owner: bool,
+    /// What it does while the session is paused ([`NetMessage::WHILE_PAUSED`]).
+    pub while_paused: PausedDelivery,
     /// The codec layout hash.
     pub layout: u64,
     pub(crate) decode: fn(&mut BitReader, &CodecContext) -> Result<ErasedMessage, DecodeError>,
@@ -420,6 +437,7 @@ impl NetMessageRegistry {
             always_admit: M::ALWAYS_ADMIT,
             align_to_view: M::ALIGN_TO_VIEW,
             skip_predicting_owner: M::SKIP_PREDICTING_OWNER,
+            while_paused: M::WHILE_PAUSED,
             layout: h.finish(),
             decode: decode_erased::<M>,
             validate: validate_erased::<M>,

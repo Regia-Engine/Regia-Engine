@@ -71,6 +71,9 @@ pub struct TimedOptions {
     pub warmup_ms: u64,
     /// The server's mode (dedicated or listen).
     pub mode: NetMode,
+    /// Fixed ticks run per update (1 by default; clamped to at least 1). Each update advances the
+    /// process's clock by `ticks_per_update * TICK_US` (ADR-12191).
+    pub ticks_per_update: u32,
 }
 
 impl Default for TimedOptions {
@@ -80,6 +83,7 @@ impl Default for TimedOptions {
             server_link: LinkSpec::default(),
             warmup_ms: DEFAULT_WARMUP_MS,
             mode: NetMode::DedicatedServer,
+            ticks_per_update: 1,
         }
     }
 }
@@ -338,7 +342,9 @@ struct Member {
     ep: EndpointId,
     spec: LinkSpec,
     phase_us: u64,
+    ticks_per_update: u32,
     updates: u64,
+    ticks: u64,
     track: Track,
     /// The frame digest a captured client writes after each update, and its chain so far.
     digest: Option<(FrameDigest, u64)>,
@@ -357,10 +363,11 @@ fn chain_digest(chain: u64, frame: u64) -> u64 {
 }
 
 impl Member {
-    /// Virtual time of update `k`: the phase plus `k` ticks of this process's clock.
+    /// Virtual time of update `k`: the phase plus `k` update periods of this process's clock.
     fn due_us(&self, k: u64) -> u64 {
         let ppm = i128::from(self.spec.clock_ppm);
-        let scaled = i128::from(k) * i128::from(TICK_US) * 1_000_000 / (1_000_000 + ppm).max(1);
+        let step_us = i128::from(TICK_US) * i128::from(self.ticks_per_update.max(1));
+        let scaled = i128::from(k) * step_us * 1_000_000 / (1_000_000 + ppm).max(1);
         self.phase_us + scaled.clamp(0, i128::from(u64::MAX)) as u64
     }
 
@@ -369,6 +376,7 @@ impl Member {
     }
 
     fn update(&mut self) {
+        let n = self.ticks_per_update.max(1);
         let world = &mut self.proc.world;
         net_link_receive(world);
         // `LinkInterpolationPlugin`'s arrival stamp, on this process's link clock.
@@ -377,9 +385,12 @@ impl Member {
         {
             ni.now_ms = now;
         }
-        self.proc.tick();
+        for _ in 0..n {
+            self.proc.tick();
+        }
         net_link_flush(&mut self.proc.world);
         self.updates += 1;
+        self.ticks += u64::from(n);
         if let Some((digest, chain)) = self.digest.as_mut() {
             *chain = chain_digest(*chain, digest(&mut self.proc.world));
             if let Some(link) = self.proc.world.get_resource::<NetLink>() {
@@ -400,11 +411,11 @@ fn new_world(mode: NetMode, setup: fn(&mut World)) -> World {
     world
 }
 
-fn link_options(start_ms: u64) -> LinkOptions {
+fn link_options(start_ms: u64, ticks_per_update: u32) -> LinkOptions {
     LinkOptions {
         clock: LinkClock::Manual {
             start_ms,
-            step_us: TICK_US,
+            step_us: TICK_US * u64::from(ticks_per_update.max(1)),
         },
         tick_rate_hz: 60,
         ..LinkOptions::default()
@@ -507,11 +518,12 @@ impl TimedHub {
         let ep = net.add_endpoint(addr, options.server_link.clone())?;
         let mut world = new_world(options.mode, setup);
         world.insert_resource(LocalPeer(Some(PeerId::SERVER)));
+        let ticks_per_update = options.ticks_per_update.max(1);
         world.resource_mut::<NetLink>().host::<G>(
             Box::new(net.socket(ep)),
             &LinkOptions {
                 max_peers,
-                ..link_options(0)
+                ..link_options(0, ticks_per_update)
             },
         )?;
         let server = Member {
@@ -524,7 +536,9 @@ impl TimedHub {
             ep,
             spec: options.server_link.clone(),
             phase_us: 0,
+            ticks_per_update,
             updates: 0,
+            ticks: 0,
             track: Track::default(),
             digest: None,
         };
@@ -570,10 +584,11 @@ impl TimedHub {
         // A client's local clock starts at a seeded reading: nothing may assume it matches the
         // server's.
         let start_ms = 1_000 + self.rng.up_to(60_000);
+        let ticks_per_update = self.options.ticks_per_update.max(1);
         world.resource_mut::<NetLink>().connect::<G>(
             Box::new(self.net.socket(ep)),
             SocketAddr::from(TIMED_SERVER_ADDR),
-            &link_options(start_ms),
+            &link_options(start_ms, ticks_per_update),
         )?;
         self.clients.push(Member {
             proc: NetProcess {
@@ -585,7 +600,9 @@ impl TimedHub {
             ep,
             spec: link,
             phase_us: first_update_us.max(self.now_us),
+            ticks_per_update,
             updates: 0,
+            ticks: 0,
             track: Track::default(),
             digest: None,
         });
@@ -679,9 +696,19 @@ impl TimedHub {
         self.server.updates
     }
 
+    /// Fixed ticks the server has run.
+    pub fn server_ticks(&self) -> u64 {
+        self.server.ticks
+    }
+
     /// Updates client `i` has run.
     pub fn client_updates(&self, i: usize) -> u64 {
         self.clients[i].updates
+    }
+
+    /// Fixed ticks client `i` has run.
+    pub fn client_ticks(&self, i: usize) -> u64 {
+        self.clients[i].ticks
     }
 
     /// Client `i`'s transport link counters (`None` before it connected).
@@ -816,7 +843,7 @@ impl TimedHub {
     fn update_client(&mut self, i: usize) {
         let now_us = self.now_us;
         let warmup_us = self.options.warmup_ms * 1000;
-        let server_ticks = self.server.updates;
+        let server_ticks = self.server.ticks;
         let server_tick = self.server_tick();
         let server_spec = self.server.spec.clone();
         let (missing, late) = self.client_peer(i).map_or((0, 0), |peer| {
@@ -897,7 +924,7 @@ impl TimedHub {
             return;
         }
         if let Some(cp) = cp.filter(|cp| cp.started) {
-            t.predicted_ticks += 1;
+            t.predicted_ticks += u64::from(c.ticks_per_update.max(1));
             let tick = cp.client_tick().0;
             if t.last_tick.is_some_and(|last| tick < last) {
                 t.backward_steps += 1;
@@ -945,7 +972,7 @@ impl TimedHub {
             return r;
         };
         r.measured_ms = self.now_us.saturating_sub(b.at_us) / 1000;
-        r.server_ticks = self.server.updates.saturating_sub(b.server_ticks);
+        r.server_ticks = self.server.ticks.saturating_sub(b.server_ticks);
         if let Some(cp) = c.proc.world.get_resource::<ClientPrediction>() {
             let s = &cp.stats;
             r.corrections = s.corrections.saturating_sub(b.stats.corrections);
@@ -1047,7 +1074,7 @@ pub fn replay_client<G: NetGame<Message = NetFrame, JoinData = ()>>(
     let mut world = new_world(NetMode::Client, setup);
     {
         let mut link = world.resource_mut::<NetLink>();
-        link.replay::<G>(feed, &link_options(start_ms))?;
+        link.replay::<G>(feed, &link_options(start_ms, 1))?;
         link.set_capture(Some(tap.clone()));
     }
     let mut member = Member {
@@ -1061,7 +1088,9 @@ pub fn replay_client<G: NetGame<Message = NetFrame, JoinData = ()>>(
         ep: EndpointId(usize::MAX),
         spec: LinkSpec::default(),
         phase_us: 0,
+        ticks_per_update: 1,
         updates: 0,
+        ticks: 0,
         track: Track::default(),
         digest: Some((digest, 0)),
     };
@@ -1139,7 +1168,9 @@ mod tests {
             ep: EndpointId(0),
             spec: LinkSpec::default(),
             phase_us: 500,
+            ticks_per_update: 1,
             updates: 0,
+            ticks: 0,
             track: Track::default(),
             digest: None,
         };

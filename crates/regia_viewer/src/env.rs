@@ -7,6 +7,8 @@
 
 /// The current `.renv` format version.
 pub const ENV_FORMAT_VERSION: u32 = 1;
+/// Hard size cap for a studio package in bytes (spec 42 § 8.5: 1.5 MB).
+pub const STUDIO_BUDGET_BYTES: u64 = 1_500_000;
 const MAGIC: &[u8; 4] = b"RENV";
 const HEADER_BYTES: usize = 4 + 4 + 4 + 4 + 27 * 4;
 const MIN_FACE: u32 = 4;
@@ -247,7 +249,7 @@ impl BakedEnv {
     /// The `.renv` file form.
     #[must_use]
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(HEADER_BYTES + self.texels.len() * 4);
+        let mut out = Vec::with_capacity(self.byte_len());
         out.extend_from_slice(MAGIC);
         out.extend_from_slice(&ENV_FORMAT_VERSION.to_le_bytes());
         out.extend_from_slice(&self.face_size.to_le_bytes());
@@ -259,6 +261,18 @@ impl BakedEnv {
             out.extend_from_slice(&texel.to_le_bytes());
         }
         out
+    }
+
+    /// Serialized size of this environment in bytes.
+    #[must_use]
+    pub fn byte_len(&self) -> usize {
+        HEADER_BYTES + self.texels.len() * 4
+    }
+
+    /// Whether this studio environment fits within [`STUDIO_BUDGET_BYTES`] (1.5 MB, spec 42 § 8.5).
+    #[must_use]
+    pub fn within_studio_budget(&self) -> bool {
+        self.byte_len() as u64 <= STUDIO_BUDGET_BYTES
     }
 }
 

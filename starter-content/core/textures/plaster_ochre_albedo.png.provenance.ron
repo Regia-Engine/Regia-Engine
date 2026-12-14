@@ -1,0 +1,15 @@
+(
+    format_version: 1,
+    asset: "textures/plaster_ochre_albedo.png",
+    origin: Generated(
+        generator: "regia_templates:texgen/plaster_ochre",
+        seed: 24076,
+        params_hash: "b3:d88a1d6731744f20299a61047f7bf126f651b9b1d47169c4c24067341c451b51",
+    ),
+    license: "CC0-1.0",
+    attribution_required: false,
+    attribution_text: None,
+    copyright_holder: Some("Sphenisca Regia LLC"),
+    created: "2026-12-02",
+    content_hash: "b3:53d0002c6f8c4199e79a972bf5c4a0c8e4d4e0a9e1e198d13e657fbc0d08aee2",
+)

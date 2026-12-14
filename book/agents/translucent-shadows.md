@@ -44,3 +44,12 @@ its ship): two draws per caster per cascade. The shadow report (`shadow_cache_re
 `translucent_casters`, `translucent_passes` and `translucent_draws`; the cost lands in the shadow
 GPU bucket. From lookdev: `do27_chase --off translucent-shadows`, and
 `HERO_NO_TRANSLUCENT_SHADOWS=1 hero_ref …`, render the before.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+render.set_translucent_shadows {"cascades": 0, "local": false}
+```

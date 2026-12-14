@@ -232,6 +232,14 @@ impl WorldGeom {
         GeomTriangle::from_cooked(tile.origin_mm, &tile.triangles[(id & 0xffff) as usize])
     }
 
+    /// Checked lookup for [`WorldGeom::tri`], returning `None` if `id` is out of range.
+    #[must_use]
+    pub fn tri_checked(&self, id: u32) -> Option<GeomTriangle> {
+        let tile = self.cooked.tiles.get((id >> 16) as usize)?;
+        let raw = tile.triangles.get((id & 0xffff) as usize)?;
+        Some(GeomTriangle::from_cooked(tile.origin_mm, raw))
+    }
+
     /// Pieces of [`WorldGeom::resident_bytes`], in order: lattice counts, cooked triangles,
     /// runtime triangle mirror (always zero; f32 triangles are rebuilt per candidate), query
     /// index (with the segment tables of ADR-8815; the column directory included), height pyramid,
@@ -301,6 +309,155 @@ impl WorldGeom {
             + self.seg_index.resident_bytes() as u64
             + self.height_pyramid.resident_bytes() as u64;
         bytes
+    }
+}
+
+fn geom_tri_aabb(v: [[f32; 3]; 3]) -> ([f32; 3], [f32; 3]) {
+    use regia_detsim::float::{det_max, det_min};
+    let lo = [
+        det_min(det_min(v[0][0], v[1][0]), v[2][0]),
+        det_min(det_min(v[0][1], v[1][1]), v[2][1]),
+        det_min(det_min(v[0][2], v[1][2]), v[2][2]),
+    ];
+    let hi = [
+        det_max(det_max(v[0][0], v[1][0]), v[2][0]),
+        det_max(det_max(v[0][1], v[1][1]), v[2][1]),
+        det_max(det_max(v[0][2], v[1][2]), v[2][2]),
+    ];
+    (lo, hi)
+}
+
+fn geom_tri_to_source(id: u32, t: &GeomTriangle) -> regia_phys_core::geom::tri_source::SourceTriangle {
+    use regia_phys_core::geom::tri_source::SourceTriangle;
+    use regia_phys_core::linalg::Vec3;
+    SourceTriangle {
+        id,
+        vertices: [
+            Vec3::new(t.v[0][0], t.v[0][1], t.v[0][2]),
+            Vec3::new(t.v[1][0], t.v[1][1], t.v[1][2]),
+            Vec3::new(t.v[2][0], t.v[2][1], t.v[2][2]),
+        ],
+        edge_flags: 0,
+        material: (t.material & 0xff) as u8,
+    }
+}
+
+impl regia_phys_core::geom::tri_index::TriIndex for WorldGeom {
+    /// Candidate packed triangle ids (`tile << 16 | local`, as consumed by [`WorldGeom::tri`])
+    /// whose AABB overlaps `[lo, hi]`, in pinned ascending packed-id order.
+    fn query_box(&self, lo: [f32; 3], hi: [f32; 3], out: &mut Vec<u32>) {
+        use regia_phys_core::geom::tri_index::aabb_overlaps;
+
+        out.clear();
+        if lo[0] > hi[0]
+            || lo[1] > hi[1]
+            || lo[2] > hi[2]
+            || lo.iter().any(|v| v.is_nan())
+            || hi.iter().any(|v| v.is_nan())
+        {
+            return;
+        }
+        #[cfg(feature = "stage_b")]
+        {
+            let cell = self.query_index.columns.cell;
+            if cell > 0.0 && lo[0].is_finite() && hi[0].is_finite() && lo[2].is_finite() && hi[2].is_finite()
+            {
+                let x0 = (lo[0] / cell).floor() as i32;
+                let x1 = (hi[0] / cell).floor() as i32;
+                let z0 = (lo[2] / cell).floor() as i32;
+                let z1 = (hi[2] / cell).floor() as i32;
+                let span_x = i64::from(x1) - i64::from(x0) + 1;
+                let span_z = i64::from(z1) - i64::from(z0) + 1;
+                if span_x > 0 && span_z > 0 && span_x * span_z <= 4096 {
+                    for grid in [&self.query_index.columns, &self.query_index.walls] {
+                        for cz in z0..=z1 {
+                            for cx in x0..=x1 {
+                                for &id in grid.cell_at([cx, cz]) {
+                                    let tri = self.tri(id);
+                                    let (t_lo, t_hi) = geom_tri_aabb(tri.v);
+                                    if aabb_overlaps(t_lo, t_hi, lo, hi) {
+                                        out.push(id);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    out.sort_unstable();
+                    out.dedup();
+                    return;
+                }
+            }
+        }
+        for (tile_i, tile) in self.cooked.tiles.iter().enumerate() {
+            for (local, raw) in tile.triangles.iter().enumerate() {
+                let tri = GeomTriangle::from_cooked(tile.origin_mm, raw);
+                let (t_lo, t_hi) = geom_tri_aabb(tri.v);
+                if aabb_overlaps(t_lo, t_hi, lo, hi) {
+                    out.push(((tile_i as u32) << 16) | (local as u32));
+                }
+            }
+        }
+    }
+}
+
+impl regia_phys_core::geom::tri_source::TriangleSource for WorldGeom {
+    /// Visits canonical cave/tunnel triangles overlapping `aabb` in ascending packed-id order.
+    fn visit_overlaps(
+        &self,
+        aabb: regia_phys_core::linalg::Aabb,
+        visit: &mut dyn FnMut(regia_phys_core::geom::tri_source::SourceTriangle) -> bool,
+    ) {
+        use regia_phys_core::geom::tri_index::TriIndex;
+        use regia_phys_core::geom::tri_source::aabb_overlaps_triangle;
+
+        let mut ids = Vec::new();
+        self.query_box(
+            [aabb.lower.x, aabb.lower.y, aabb.lower.z],
+            [aabb.upper.x, aabb.upper.y, aabb.upper.z],
+            &mut ids,
+        );
+        for id in ids {
+            let tri = self.tri(id);
+            let src = geom_tri_to_source(id, &tri);
+            if aabb_overlaps_triangle(aabb, src.vertices) && !visit(src) {
+                return;
+            }
+        }
+    }
+
+    fn triangle_by_id(&self, id: u32) -> Option<regia_phys_core::geom::tri_source::SourceTriangle> {
+        let tri = self.tri_checked(id)?;
+        Some(geom_tri_to_source(id, &tri))
+    }
+
+    fn bounds(&self) -> regia_phys_core::linalg::Aabb {
+        use regia_detsim::float::{det_max, det_min};
+        use regia_phys_core::linalg::{Aabb, Vec3};
+
+        let mut lo = [f32::MAX; 3];
+        let mut hi = [f32::MIN; 3];
+        let mut any = false;
+        for tile in &self.cooked.tiles {
+            for raw in &tile.triangles {
+                let tri = GeomTriangle::from_cooked(tile.origin_mm, raw);
+                let (t_lo, t_hi) = geom_tri_aabb(tri.v);
+                for k in 0..3 {
+                    lo[k] = det_min(lo[k], t_lo[k]);
+                    hi[k] = det_max(hi[k], t_hi[k]);
+                }
+                any = true;
+            }
+        }
+        if !any {
+            return Aabb {
+                lower: Vec3::ZERO,
+                upper: Vec3::ZERO,
+            };
+        }
+        Aabb {
+            lower: Vec3::new(lo[0], lo[1], lo[2]),
+            upper: Vec3::new(hi[0], hi[1], hi[2]),
+        }
     }
 }
 

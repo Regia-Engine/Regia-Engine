@@ -410,6 +410,12 @@ pub fn shading_view_code(mode: DebugViewMode) -> u32 {
         DebugViewMode::ShadowCascades => 8,
         DebugViewMode::MotionVectors => 9,
         DebugViewMode::MipLevel => 10,
+        // ADR-10977: the shadow views (`shadow_debug_view_color` in `lab_forward.wgsl`).
+        DebugViewMode::ShadowTexelDensity => 11,
+        DebugViewMode::ShadowCascadeSeams => 12,
+        DebugViewMode::ShadowBiasCheck => 13,
+        DebugViewMode::ShadowPages => 14,
+        DebugViewMode::ShadowDepth => 15,
         _ => 0,
     }
 }

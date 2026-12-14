@@ -32,7 +32,8 @@ use crate::closure_roots::{
     RootDecl, RootError, RootEvidence, RootInputs, RootKind, raw_universe, resolve_roots,
 };
 use crate::pak_writer::{
-    PakWriteError, PakWriteOptions, read_cooked_from, write_pak_registry_sibling, write_pak_with,
+    PakWriteError, PakWriteOptions, encode_pak_with, read_cooked_from, write_pak_registry_sibling,
+    write_pak_with,
 };
 
 /// Highest rule priority.
@@ -1725,14 +1726,128 @@ fn input_hash(
     Ok(hasher.finalize().to_hex().to_string())
 }
 
+/// Select precisely the members and TOC shared by size preflight and publication.
+fn chunk_payload_inputs(
+    cache: &Path,
+    assignment: &Assignment,
+    cooked: &AssetManifest,
+    name: &str,
+    only_base: bool,
+    available: &BTreeMap<AssetId, &regia_asset::ManifestEntry>,
+) -> (Vec<AssetId>, AssetManifest) {
+    let ids: Vec<_> = assignment
+        .members(name)
+        .into_iter()
+        .filter(|id| available.contains_key(id) && cache.join(regia_asset::cooked_file_name(*id)).is_file())
+        .collect();
+    let toc = if only_base {
+        cooked.clone()
+    } else {
+        AssetManifest {
+            entries: cooked
+                .entries
+                .iter()
+                .filter(|e| ids.binary_search(&e.id).is_ok())
+                .cloned()
+                .collect(),
+        }
+    };
+    (ids, toc)
+}
+
+/// Measure the exact encoded size one chunk at a time before publishing any Android pak.
+/// Encoding shares the writer's compression, alignment, mesh conversion and TOC serialization.
+/// A second encoding at publication avoids retaining every pack in memory at once.
+/// When `dlc_base` is `Some((dlc, base_manifest))`, that manifest's chunks (the frozen base plus
+/// any `<chunk>.chunk.ron` packs the caller already folded in) are included alongside the encoded
+/// `dlc` chunk. A prior entry named `dlc` is dropped, so a replacement is measured once, and the
+/// dummy empty staging `base` is not added. Count, collision, per-pack and total store caps then
+/// see the real Android bundle.
+fn preflight_android_sizes(
+    cache: &Path,
+    assignment: &Assignment,
+    rules: &ChunkRules,
+    opts: &ChunkWriteOptions,
+    cooked: &AssetManifest,
+    dlc_base: Option<(&str, &ContentManifest)>,
+) -> Result<(), ChunkError> {
+    let _span = tracing::info_span!("content_android_pack_preflight").entered();
+    let limits = rules.android_limits();
+    let chunk_names = assignment.chunk_names();
+    let only_base = chunk_names.len() == 1 && assignment.unshipped.is_empty();
+    let type_of: BTreeMap<_, _> = cooked.entries.iter().map(|e| (e.id, e)).collect();
+    let mut measured = ContentManifest::new(&opts.build_id, "android");
+    let to_measure: Vec<String> = match dlc_base {
+        Some((dlc, base_manifest)) => {
+            measured
+                .chunks
+                .extend(base_manifest.chunks.iter().filter(|c| c.name != dlc).cloned());
+            chunk_names.into_iter().filter(|name| name == dlc).collect()
+        }
+        None => chunk_names,
+    };
+    let measure_start = measured.chunks.len();
+    for name in to_measure {
+        let rule = rules.rule(&name);
+        measured.chunks.push(ChunkEntry {
+            file: format!("{name}.fpak"),
+            delivery: if name == BASE_CHUNK {
+                Delivery::Install
+            } else {
+                rule.delivery
+            },
+            name,
+            size: 0,
+            hash: String::new(),
+            requires: rule.requires.clone(),
+            overrides: rule.overrides,
+            mount_order: 0,
+            assets: 0,
+            blocks: Vec::new(),
+        });
+    }
+    check_android_packs_count(&measured, limits.max_packs)?;
+    for chunk in &mut measured.chunks[measure_start..] {
+        let (ids, toc) = chunk_payload_inputs(cache, assignment, cooked, &chunk.name, only_base, &type_of);
+        let entries: Vec<_> = ids
+            .iter()
+            .filter_map(|id| {
+                type_of
+                    .get(id)
+                    .map(|entry| (*id, TypePathHash::of(&entry.type_path)))
+            })
+            .collect();
+        let rule = rules.rule(&chunk.name);
+        let options = PakWriteOptions {
+            compress: opts.compress && rule.compress,
+            chunk_name: chunk.name.clone(),
+            dependencies: rule
+                .requires
+                .iter()
+                .filter(|r| r.as_str() != BASE_CHUNK)
+                .map(|r| format!("{r}.fpak"))
+                .collect(),
+            min_ratio: opts.min_ratio,
+        };
+        chunk.size =
+            encode_pak_with(&entries, &toc, &options, opts.gpu_meshes, read_cooked_from(cache))?.len() as u64;
+        chunk.assets = entries.len() as u32;
+    }
+    check_android_pack_limits(&measured, &limits)?;
+    Ok(())
+}
+
 /// Writes one pak per chunk (`<chunk>.fpak`, entries in id order), `content-manifest.ron` and
 /// `chunk-map.bin` into `out`. A chunk whose inputs hash and pak hash match the previous write is
 /// kept untouched. With only `base` (no rules), `base.fpak` is byte-identical to
 /// [`crate::pack_cooked_directory`]'s output. This low-level writer also supports partial/DLC
 /// assignments; project publishers must run [`check_assignment_integrity`] before calling it.
 ///
+/// Android sizes are measured with the exact encoder before creating or changing output files.
+///
 /// # Errors
-/// A cooked file is missing, a pak or the manifest cannot be written, or the rules have a cycle.
+/// Android store caps are exceeded (`pack_limit`), a cooked file is missing, a pak or the manifest
+/// cannot be written, or the rules have a cycle.
 pub fn write_chunks(
     cache: &Path,
     out: &Path,
@@ -1740,13 +1855,27 @@ pub fn write_chunks(
     rules: &ChunkRules,
     opts: &ChunkWriteOptions,
 ) -> Result<(ContentManifest, ChunkWriteReport), ChunkError> {
-    std::fs::create_dir_all(out)?;
+    write_chunks_inner(cache, out, a, rules, opts, None)
+}
+
+fn write_chunks_inner(
+    cache: &Path,
+    out: &Path,
+    a: &Assignment,
+    rules: &ChunkRules,
+    opts: &ChunkWriteOptions,
+    dlc_base: Option<(&str, &ContentManifest)>,
+) -> Result<(ContentManifest, ChunkWriteReport), ChunkError> {
     let cache_manifest = AssetManifest::read_from_cache(cache)
         .map_err(|e| ChunkError::Content(e.to_string()))?
         .unwrap_or_default();
     let type_of: BTreeMap<AssetId, &regia_asset::ManifestEntry> =
         cache_manifest.entries.iter().map(|e| (e.id, e)).collect();
     let order = rules.mount_order()?;
+    if opts.platform == "android" {
+        preflight_android_sizes(cache, a, rules, opts, &cache_manifest, dlc_base)?;
+    }
+    std::fs::create_dir_all(out)?;
     let inputs_path = out.join(CHUNK_INPUTS_FILE);
     let previous: ChunkInputs = std::fs::read_to_string(&inputs_path)
         .ok()
@@ -1774,23 +1903,7 @@ pub fn write_chunks(
             .entered();
         let rule = rules.rule(&name);
         // Members whose cooked file exists (as `pack_cooked_directory` does).
-        let ids: Vec<AssetId> = a
-            .members(&name)
-            .into_iter()
-            .filter(|id| type_of.contains_key(id) && cache.join(regia_asset::cooked_file_name(*id)).is_file())
-            .collect();
-        let toc = if only_base {
-            cache_manifest.clone()
-        } else {
-            AssetManifest {
-                entries: cache_manifest
-                    .entries
-                    .iter()
-                    .filter(|e| ids.binary_search(&e.id).is_ok())
-                    .cloned()
-                    .collect(),
-            }
-        };
+        let (ids, toc) = chunk_payload_inputs(cache, a, &cache_manifest, &name, only_base, &type_of);
         let deps: Vec<String> = rule
             .requires
             .iter()
@@ -2083,6 +2196,83 @@ fn check_android_packs_count(manifest: &ContentManifest, limit: usize) -> Result
     Ok(warnings)
 }
 
+/// Folds every `<chunk>.chunk.ron` in `dir` onto `manifest` for Android cap measurement.
+///
+/// The result is for measuring store caps only; do not mount or write it. A chunk the manifest
+/// does not list is added as its entry. A chunk the manifest already lists keeps its row, and that
+/// row takes the larger of the two sizes and the stricter of the two deliveries (`fast_follow`,
+/// then `on_demand`, then `install`, then `external`): the store bundles the published pak, so the
+/// cap must not measure a smaller or laxer copy of it. Only `size` and `delivery` change, so
+/// `requires` and `mount_order` still mark a frozen base row as frozen. Folding the same
+/// directory twice, or two directories in either order, gives the same rows. The chunk being
+/// published is dropped later by name, so its replacement is measured once, from the new pak.
+///
+/// A file that does not parse, names another chunk, records no `base@<build id>`, or (for a new
+/// chunk) fails the manifest checks is not a pack the store would mount; the reason is logged and
+/// the file is left out of the cap.
+pub fn fold_published_dlc_entries(manifest: &mut ContentManifest, dir: &Path) {
+    let listed: BTreeSet<String> = manifest.chunks.iter().map(|c| c.name.clone()).collect();
+    for warning in manifest.add_dlc_entries(dir) {
+        if warning.contains("already listed") {
+            continue;
+        }
+        tracing::warn!(
+            target: "regia_asset_pipeline",
+            dir = %dir.display(),
+            "published DLC entry left out of the Android pack cap: {warning}"
+        );
+    }
+    let Ok(read) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut files: Vec<(String, PathBuf)> = read
+        .filter_map(Result::ok)
+        .filter_map(|e| {
+            let name = e.file_name().to_str()?.to_owned();
+            let stem = name.strip_suffix(CHUNK_ENTRY_SUFFIX)?;
+            listed.contains(stem).then(|| (stem.to_owned(), e.path()))
+        })
+        .collect();
+    files.sort();
+    for (stem, path) in files {
+        // `add_dlc_entries` already logged a file that does not parse or names another chunk.
+        let Some(published) = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|text| ron::from_str::<ChunkEntry>(&text).ok())
+            .filter(|entry| entry.name == stem)
+        else {
+            continue;
+        };
+        if published.base_build().is_none() {
+            tracing::warn!(
+                target: "regia_asset_pipeline",
+                dir = %dir.display(),
+                "published DLC entry left out of the Android pack cap: \
+                 {stem}{CHUNK_ENTRY_SUFFIX}: records no `{BASE_CHUNK}@<build id>`"
+            );
+            continue;
+        }
+        if let Some(row) = manifest.chunks.iter_mut().find(|c| c.name == stem) {
+            row.size = row.size.max(published.size);
+            if store_cap_weight(published.delivery) > store_cap_weight(row.delivery) {
+                row.delivery = published.delivery;
+            }
+        }
+    }
+}
+
+/// Orders deliveries by how much of the Android store caps they consume: `fast_follow` counts
+/// toward the one-pack fast-follow limit, the pack count, the per-pack size and the total;
+/// `on_demand` toward all but the first; `install` toward the total only; `external` toward none.
+fn store_cap_weight(delivery: Delivery) -> u8 {
+    match delivery {
+        Delivery::External => 0,
+        Delivery::Install => 1,
+        Delivery::OnDemand => 2,
+        Delivery::FastFollow => 3,
+    }
+}
+
 /// Cooks chunk `dlc` against a frozen base (spec 40 § 2.4): its members are the assets the rules
 /// put in `dlc`, minus dependencies the base already has. A direct asset whose id is in the base
 /// is [`ChunkError::DlcIdCollision`] unless the rule sets `overrides`. Writes `<dlc>.fpak`,
@@ -2091,8 +2281,18 @@ fn check_android_packs_count(manifest: &ContentManifest, limit: usize) -> Result
 /// `out`. The runtime reads both files next to the base manifest
 /// (`regia_asset::content::ContentManifest::read_from_dir_with_dlc`).
 ///
+/// On Android, store caps count the frozen base manifest's store chunks, every chunk the caller
+/// already added to that manifest (published packs from `--against`), and every
+/// `<chunk>.chunk.ron` already in `out` ([`fold_published_dlc_entries`]: an entry whose chunk is
+/// already listed counts with the larger size and the stricter delivery). The chunk being
+/// published is dropped first, so a replacement is measured from the new pak, once.
+/// `mount_order` on the written entry is the max among manifest chunks that do not record
+/// `base@<build id>` (the frozen base, not a published DLC) plus one. `base@<build id>` on the
+/// written entry is the manifest's build id.
+///
 /// # Errors
-/// Collision, unknown chunk, or a write failure.
+/// Collision, unknown chunk, Android store caps exceeded (`pack_limit` / `pack_name_collision`),
+/// or a write failure.
 pub fn write_dlc(
     cache: &Path,
     out: &Path,
@@ -2129,11 +2329,24 @@ pub fn write_dlc(
         }
         members.insert(id, dlc.to_owned());
     }
+    let measured_base = if opts.platform == "android" {
+        let mut measured = base_manifest.clone();
+        fold_published_dlc_entries(&mut measured, out);
+        Some(measured)
+    } else {
+        None
+    };
+    let preflight_base = measured_base.as_ref().unwrap_or(base_manifest);
     let only = Assignment {
         chunk_of: members,
         ..Assignment::default()
     };
-    let mut dlc_rules = ChunkRules::default();
+    let mut dlc_rules = ChunkRules {
+        android_pack_limit: rules.android_pack_limit,
+        android_pack_max_bytes: rules.android_pack_max_bytes,
+        android_total_max_bytes: rules.android_total_max_bytes,
+        ..ChunkRules::default()
+    };
     let mut dlc_rule = rule.clone();
     dlc_rule.requires.clear();
     dlc_rules.rules.insert(dlc.to_owned(), dlc_rule);
@@ -2142,7 +2355,14 @@ pub fn write_dlc(
     static NEXT_STAGING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = NEXT_STAGING.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let staging = out.join(format!(".{dlc}.{}-{n}.staging", std::process::id()));
-    let (manifest, _) = write_chunks(cache, &staging, &only, &dlc_rules, opts)?;
+    let (manifest, _) = write_chunks_inner(
+        cache,
+        &staging,
+        &only,
+        &dlc_rules,
+        opts,
+        Some((dlc, preflight_base)),
+    )?;
     let mut entry = manifest
         .chunk(dlc)
         .cloned()
@@ -2166,9 +2386,12 @@ pub fn write_dlc(
     entry.requires = std::iter::once(format!("{BASE_CHUNK}@{}", base_manifest.build_id))
         .chain(rule.requires.iter().filter(|r| r.as_str() != BASE_CHUNK).cloned())
         .collect();
+    // Published DLC entries record `base@<build id>`. They must not move this entry's
+    // mount position off the frozen base (a caller folds those entries in for the Android cap).
     entry.mount_order = base_manifest
         .chunks
         .iter()
+        .filter(|c| c.base_build().is_none())
         .map(|c| c.mount_order)
         .max()
         .unwrap_or(0)

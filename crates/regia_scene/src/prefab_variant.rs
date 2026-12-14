@@ -26,7 +26,7 @@ use crate::prefab::{PrefabLibrary, PrefabTemplate};
 use crate::spawn::SceneSpawnError;
 
 /// The `.variant.ron` format version this build reads and writes.
-pub const PREFAB_VARIANT_FORMAT_VERSION: u32 = 1;
+pub const PREFAB_VARIANT_FORMAT_VERSION: u32 = 2;
 
 /// File name suffix of a prefab variant (`rock_mossy.variant.ron`).
 pub const PREFAB_VARIANT_SUFFIX: &str = ".variant.ron";
@@ -132,9 +132,10 @@ impl PrefabVariantFile {
     /// Brings data written by an older engine up to [`PREFAB_VARIANT_FORMAT_VERSION`].
     pub fn migrate(&mut self) -> Result<(), PrefabVariantError> {
         match self.format_version {
-            // Hand-written without a version: the v1 shape.
-            0 => {
-                self.format_version = 1;
+            // Hand-written without a version (the v1 shape), or v1: v2 added the optional override
+            // `via` path, which reads as empty when left out, so neither needs a data change.
+            0 | 1 => {
+                self.format_version = PREFAB_VARIANT_FORMAT_VERSION;
                 Ok(())
             }
             PREFAB_VARIANT_FORMAT_VERSION => Ok(()),
@@ -195,10 +196,10 @@ pub fn prefab_variant_schema_fingerprint() -> String {
     ])
 }
 
-/// The `from` versions of the registered migration steps (`0 → 1`: a file without
-/// `format_version`).
+/// The `from` versions of the registered migration steps (`0 → 2`: a file without
+/// `format_version`; `1 → 2`: the override `via` path, empty when left out).
 pub fn prefab_variant_migration_sources() -> Vec<u32> {
-    vec![0]
+    vec![0, 1]
 }
 
 /// A registered variant: its id, its base and its edits.

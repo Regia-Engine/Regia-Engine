@@ -1,0 +1,15 @@
+(
+    format_version: 1,
+    asset: "materials/stone_cobble.material.ron",
+    origin: Generated(
+        generator: "regia_templates:material",
+        seed: 0,
+        params_hash: "b3:67ec1f4ef7d6f78475aa56b32617f4b420485b65cb6850903a5d1dcb626ec28c",
+    ),
+    license: "CC0-1.0",
+    attribution_required: false,
+    attribution_text: None,
+    copyright_holder: Some("Sphenisca Regia LLC"),
+    created: "2026-12-02",
+    content_hash: "b3:1fdb0d782166e16f266faac2f0fc7de6d7980ea212c9f08862521b40f38307c8",
+)

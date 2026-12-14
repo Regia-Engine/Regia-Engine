@@ -137,3 +137,17 @@ registers it at the `// REGIA:SCRIPTS` marker of `game/src/lib.rs`, the same cod
 Launching the editor without a project shows the template picker: Blank, First Person, Third Person and Top Down
 (the `regia new` ids `blank`, `first_person`, `third_person`, `top_down`). Create project scaffolds the chosen template
 and opens it. `editor.new_project { name, path?, template? }` takes the same ids.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+editor.data_asset_open {"path": "<path>"}
+editor.data_asset_save
+editor.data_asset_set {"value": "<value>"}
+editor.project_localization_edit {"edits": [{}]}
+editor.project_packaging_edit {"packaging": {}}
+editor.script_wizard
+```

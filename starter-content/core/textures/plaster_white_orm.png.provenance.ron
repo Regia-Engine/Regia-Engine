@@ -1,0 +1,15 @@
+(
+    format_version: 1,
+    asset: "textures/plaster_white_orm.png",
+    origin: Generated(
+        generator: "regia_templates:texgen/plaster_white",
+        seed: 24075,
+        params_hash: "b3:66a00347adddb39834b7113202bd1cb9d7f3cb1b67d9d5dc5fbc19f8de0e2c29",
+    ),
+    license: "CC0-1.0",
+    attribution_required: false,
+    attribution_text: None,
+    copyright_holder: Some("Sphenisca Regia LLC"),
+    created: "2026-12-02",
+    content_hash: "b3:fa90e1aa5534b1417380e16b9d953b953203b3d4f0b6dae285d18e17c523455a",
+)

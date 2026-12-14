@@ -10,7 +10,10 @@
 
 include!("support/alloc_count.rs");
 
-use regia_audio::voice_chat::{TestSource, VoiceChatSession, VoiceChatSettings, VoiceChatUserSettings};
+use regia_audio::voice_chat::{
+    EchoCanceller, EchoReference, Pcg32, ProcessingSettings, TestSource, VoiceChatSession, VoiceChatSettings,
+    VoiceChatUserSettings, VoiceQuality,
+};
 
 fn session() -> VoiceChatSession {
     match VoiceChatSession::new(VoiceChatSettings::default(), VoiceChatUserSettings::default()) {
@@ -74,4 +77,63 @@ fn silent_channel_placement_allocates_nothing() {
     let allocs = allocations() - before;
     assert_eq!(allocs, 0, "60 silent placement walks allocated {allocs} times");
     assert_eq!(placed, vec![1, 2, 3, 4]);
+}
+
+#[test]
+fn aec_with_delay_estimation_and_residual_suppression_allocates_nothing() {
+    let rate = 16_000u32;
+    let frame = (rate / 50) as usize;
+    let frames = 200usize;
+    let delay_samples = (rate as usize * 220) / 1000;
+    let mut rng = Pcg32::new(77);
+    let far: Vec<f32> = (0..frame * frames)
+        .map(|_| (rng.next_f32() * 2.0 - 1.0) * 0.2)
+        .collect();
+    let mut mic = vec![0.0f32; far.len()];
+    for i in delay_samples..far.len() {
+        mic[i] = far[i - delay_samples] * 0.5;
+    }
+    let mut aec = EchoCanceller::new(rate);
+    let before = allocations();
+    for (m, f) in mic.chunks_mut(frame).zip(far.chunks(frame)) {
+        aec.process(m, f);
+    }
+    let allocs = allocations() - before;
+    assert_eq!(
+        allocs, 0,
+        "200 frames of AEC with delay estimation and residual suppression allocated {allocs} times"
+    );
+    assert_eq!(aec.stats().blocks, (frames * 2) as u64);
+}
+
+#[test]
+fn bus_tap_push_and_resample_allocates_nothing_in_steady_state() {
+    let settings = VoiceChatSettings {
+        deterministic: true,
+        quality: VoiceQuality::Narrow,
+        processing: ProcessingSettings {
+            echo_cancel: true,
+            ..ProcessingSettings::default()
+        },
+        ..VoiceChatSettings::default()
+    };
+    let mut session = match VoiceChatSession::new(settings, VoiceChatUserSettings::default()) {
+        Ok(session) => session,
+        Err(error) => panic!("session: {error}"),
+    };
+    session.set_echo_reference(EchoReference::BusTap);
+    let batch_a = vec![0.25f32; 768];
+    let batch_b = vec![-0.25f32; 832];
+    // Warm up one batch so the staging ring is prepared.
+    session.push_bus_tap_reference(&batch_a, 48_000, 1.333);
+    let before = allocations();
+    for i in 0u32..120 {
+        let batch = if i.is_multiple_of(2) { &batch_a } else { &batch_b };
+        session.push_bus_tap_reference(batch, 48_000, 1.333);
+    }
+    let allocs = allocations() - before;
+    assert_eq!(
+        allocs, 0,
+        "120 steady bus-tap resampled drains allocated {allocs} times"
+    );
 }

@@ -27,9 +27,10 @@
 //!
 //! Test harnesses that start several copies at once set [`ALLOW_MULTI_INSTANCE_ENV`] to `1`.
 
+use regia_core::clock::Instant;
 use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// Set to anything but empty or `0` to skip the lock (test runs that start several copies).
 pub const ALLOW_MULTI_INSTANCE_ENV: &str = "REGIA_ALLOW_MULTI_INSTANCE";

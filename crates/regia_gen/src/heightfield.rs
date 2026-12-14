@@ -94,7 +94,7 @@ pub struct TerrainExport {
 
 /// The engine's terrain heightmap form of a heightfield that may be a rectangle
 /// ([`Heightfield::to_terrain_rect`]): [`TerrainExport`] plus the world depth, what
-/// `regia_terrain::TerrainMap::from_heights` and `TerrainMap::with_world_depth` take (ADR-8369).
+/// `regia_terrain::TerrainMap::new` and `TerrainMap::with_world_depth` take (ADR-8369).
 #[derive(Clone, Debug, PartialEq)]
 pub struct TerrainRectExport {
     /// 16-bit samples: 0 at the lowest height, 65535 at the highest.
@@ -472,6 +472,17 @@ impl Heightfield {
     pub fn to_terrain_rect(&self) -> Result<TerrainRectExport, GenError> {
         let s = self.stats();
         let scale = s.max - s.min;
+        let world_width = (self.width - 1) as f32 * self.spacing;
+        let world_depth = (self.height - 1) as f32 * self.spacing;
+        if !(world_width.is_finite() && world_width > 0.0 && world_depth.is_finite() && world_depth > 0.0)
+            || !scale.is_finite()
+            || !s.min.is_finite()
+        {
+            return Err(GenError::InvalidInput(format!(
+                "terrain extent {world_width} x {world_depth} m is not finite and positive (height scale {scale}, offset {})",
+                s.min
+            )));
+        }
         let samples = self
             .heights
             .iter()
@@ -489,8 +500,8 @@ impl Heightfield {
                 height: self.height,
                 samples,
             },
-            world_width: (self.width - 1) as f32 * self.spacing,
-            world_depth: (self.height - 1) as f32 * self.spacing,
+            world_width,
+            world_depth,
             height_scale: scale,
             height_offset: s.min,
         })

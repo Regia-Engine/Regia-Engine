@@ -584,22 +584,35 @@ pub fn dialog_window(ctx: &egui::Context, world: &mut World, extra: &[DirtyDoc])
                 return;
             }
             ui.horizontal(|ui| {
-                let save =
-                    crate::agent_parity::action_button(ui, &crate::agent_parity::SAVE_ALL_SAVE_SELECTED);
-                if !dialog.focus_asked {
-                    save.request_focus();
-                    dialog.focus_asked = true;
+                let actions = if crate::window_session::accept_first(world) {
+                    [
+                        SaveDecision::Saved { extra: Vec::new() },
+                        SaveDecision::DontSave,
+                        SaveDecision::Cancel,
+                    ]
+                } else {
+                    [
+                        SaveDecision::DontSave,
+                        SaveDecision::Cancel,
+                        SaveDecision::Saved { extra: Vec::new() },
+                    ]
+                };
+                for action in actions {
+                    let definition = match &action {
+                        SaveDecision::Saved { .. } => &crate::agent_parity::SAVE_ALL_SAVE_SELECTED,
+                        SaveDecision::DontSave => &crate::agent_parity::SAVE_ALL_DONT_SAVE,
+                        SaveDecision::Cancel => &crate::agent_parity::SAVE_ALL_CANCEL,
+                    };
+                    let response = crate::agent_parity::action_button(ui, definition);
+                    if matches!(&action, SaveDecision::Saved { .. }) && !dialog.focus_asked {
+                        response.request_focus();
+                        dialog.focus_asked = true;
+                    }
+                    if response.clicked() {
+                        choice = Some(action);
+                    }
                 }
-                if save.clicked() {
-                    choice = Some(SaveDecision::Saved { extra: Vec::new() });
-                }
-                if crate::agent_parity::action_button(ui, &crate::agent_parity::SAVE_ALL_DONT_SAVE).clicked()
-                {
-                    choice = Some(SaveDecision::DontSave);
-                }
-                if crate::agent_parity::action_button(ui, &crate::agent_parity::SAVE_ALL_CANCEL).clicked()
-                    || ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
-                {
+                if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
                     choice = Some(SaveDecision::Cancel);
                 }
             });

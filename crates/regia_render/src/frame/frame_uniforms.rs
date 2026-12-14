@@ -258,6 +258,19 @@ impl FrameRenderer {
             self.material_time.unwrap_or((0.0, 0.0)),
             self.foliage_wind.unwrap_or([0.0, 0.0]),
         );
+        // Capsule occlusion (ADR-11270): the characters nearest the eye, or zero rows.
+        let mut capsule_rows = crate::capsule_occlusion::CapsuleRows::default();
+        self.capsule_occlusion.report = {
+            let state = &self.capsule_occlusion;
+            let mut report = crate::capsule_occlusion::pack_rows(
+                &state.settings,
+                &state.characters,
+                regia_core::glam::Vec3::from_array([scene.eye[0], scene.eye[1], scene.eye[2]]),
+                &mut capsule_rows,
+            );
+            report.frames = state.report.frames + u64::from(report.capsules > 0);
+            report
+        };
         let frame = LabFrame {
             view_proj: view_proj.to_cols_array_2d(),
             view: view.to_cols_array_2d(),
@@ -308,13 +321,15 @@ impl FrameRenderer {
             prev_view_proj: prev_vp,
             unjittered_view_proj: unjittered_vp.to_cols_array_2d(),
             pcss: {
-                let (search, filter) = scene.quality.pcss_taps();
+                // Mode 5 (stochastic PCSS, ADR-10976) packs the sun / local stochastic taps per
+                // stage with mode 4's search / filter taps (ADR-11322, `pcss_uniform`).
+                let (search, filter) = scene.quality.pcss_uniform();
                 // `z` is the parallax profile gate; `w` is the local-shadow debug
                 // mode (0 off, 1 shadow factor, 2 atlas tile). `quality.w` stays
                 // the noise index.
                 [
-                    search as f32,
-                    filter as f32,
+                    search,
+                    filter,
                     if scene.quality.parallax_occlusion {
                         1.0
                     } else {
@@ -390,6 +405,9 @@ impl FrameRenderer {
             extra_dir: plan.extra_dir_rows(&self.lights_views.extra_dir),
             ambient_box: self.lights_views.ambient_box,
             ambient_rot: self.lights_views.ambient_rot,
+            capsule_head: capsule_rows.head,
+            capsule_chars: capsule_rows.chars,
+            capsules: capsule_rows.capsules,
         };
 
         // ---- Per-frame buffer writes (skipped when the bytes already match) ----

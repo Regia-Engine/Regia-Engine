@@ -536,7 +536,7 @@ Tests and acceptance, all CPU-only (no GPU) unless stated; no wall-clock asserti
 
 ## 9. Platform notes
 
-Pure CPU data code; identical on Linux, Windows, Android aarch64; macOS testing-only. File access goes through
+Pure CPU data code; identical on Linux, Windows, Android aarch64; macOS is a shipping platform (ADR-8821; `crates/regia_platform/src/platform/macos.rs`). File access goes through
 the asset server (`assets://`), so Android reads from the APK pak. The only platform difference is `f32` fused
 multiply-add contraction: forbidden by writing the arithmetic as separate operations and not enabling
 `-ffast-math`-like flags (Rust does not contract by default). Dependencies: none new. CSV parsing reuses the
@@ -564,6 +564,8 @@ As built (ADR-2012): `Row.cells` is a `RowCells`, a sorted exact-size vector wit
 for one cell per row (0.78 MiB, asserted by `chooser_alloc`); 8 filled columns hold 2.6 MiB, about 198 bytes a row plus 66 a cell.
 
 ## 11. Out of scope / follow-ups
+
+Each row below is parked under O-SPECOUT (ADR-10625) unless it names a lane or says it is built:
 
 - Visual graph authoring, expression columns, and arbitrary script predicates (Rust providers cover them).
 - Curve assets of vector and color kinds (three channels = three curves in one table for now; a typed

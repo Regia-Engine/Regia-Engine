@@ -102,6 +102,8 @@ fn detect_static_moves(
             continue; // Warned once already: count only.
         }
         let label = name.map_or_else(|| format!("{entity:?}"), |name| name.as_str().to_owned());
+        #[cfg(test)]
+        tests::WARNS_ON_THIS_THREAD.with(|count| count.set(count.get() + 1));
         tracing::warn!(
             target: "regia_editor",
             entity = label,
@@ -120,29 +122,11 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use super::*;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicU64, Ordering};
 
-    /// Counts `regia_editor` WARN events on the current thread.
-    struct WarnCounter(Arc<AtomicU64>);
-
-    impl tracing::Subscriber for WarnCounter {
-        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
-            true
-        }
-        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-            tracing::span::Id::from_u64(1)
-        }
-        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
-        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
-        fn event(&self, event: &tracing::Event<'_>) {
-            let meta = event.metadata();
-            if *meta.level() == tracing::Level::WARN && meta.target() == "regia_editor" {
-                self.0.fetch_add(1, Ordering::Relaxed);
-            }
-        }
-        fn enter(&self, _: &tracing::span::Id) {}
-        fn exit(&self, _: &tracing::span::Id) {}
+    thread_local! {
+        /// Warnings `detect_static_moves` emitted on this thread (avoids the process-wide
+        /// tracing callsite interest cache race in parallel test runs, ADR-8847 / ADR-13682).
+        pub(super) static WARNS_ON_THIS_THREAD: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     }
 
     fn pose(x: f32) -> GlobalTransform {
@@ -207,31 +191,40 @@ mod tests {
     /// An entity moved every frame warns once and keeps counting.
     #[test]
     fn a_static_moved_every_frame_warns_once() {
-        let warns = Arc::new(AtomicU64::new(0));
-        let dispatch = tracing::Dispatch::new(WarnCounter(Arc::clone(&warns)));
-        tracing::dispatcher::with_default(&dispatch, || {
-            let mut world = World::new();
-            world.init_resource::<StaticMoveWarnings>();
-            world.init_resource::<StaticGuardState>();
-            let guard = world.register_system(detect_static_moves);
-            let statue = world.spawn((Static, pose(0.0), Name::new("Statue"))).id();
-            let column = world.spawn((Static, pose(5.0), Name::new("Column"))).id();
+        let warns_before = WARNS_ON_THIS_THREAD.with(std::cell::Cell::get);
+        let mut world = World::new();
+        world.init_resource::<StaticMoveWarnings>();
+        world.init_resource::<StaticGuardState>();
+        let guard = world.register_system(detect_static_moves);
+        let statue = world.spawn((Static, pose(0.0), Name::new("Statue"))).id();
+        let column = world.spawn((Static, pose(5.0), Name::new("Column"))).id();
+        world.run_system(guard).unwrap();
+        for frame in 1..=10 {
+            *world.get_mut::<GlobalTransform>(statue).unwrap() = pose(frame as f32);
             world.run_system(guard).unwrap();
-            for frame in 1..=10 {
-                *world.get_mut::<GlobalTransform>(statue).unwrap() = pose(frame as f32);
-                world.run_system(guard).unwrap();
-            }
-            *world.get_mut::<GlobalTransform>(column).unwrap() = pose(6.0);
-            world.run_system(guard).unwrap();
-            let warnings = world.resource::<StaticMoveWarnings>();
-            assert_eq!(warnings.count, 11, "every move counts");
-            let names: Vec<&str> = warnings.recent.iter().map(|e| e.entity.as_str()).collect();
-            assert_eq!(names, ["Statue", "Column"], "one recent entry per mover");
-        });
-        assert_eq!(
-            warns.load(Ordering::Relaxed),
-            2,
-            "one warning per moved entity, not one per frame"
-        );
+        }
+        *world.get_mut::<GlobalTransform>(column).unwrap() = pose(6.0);
+        world.run_system(guard).unwrap();
+        let warnings = world.resource::<StaticMoveWarnings>();
+        assert_eq!(warnings.count, 11, "every move counts");
+        let names: Vec<&str> = warnings.recent.iter().map(|e| e.entity.as_str()).collect();
+        assert_eq!(names, ["Statue", "Column"], "one recent entry per mover");
+        let warns = WARNS_ON_THIS_THREAD.with(std::cell::Cell::get) - warns_before;
+        assert_eq!(warns, 2, "one warning per moved entity, not one per frame");
+    }
+
+    /// Running a static move before any subscriber is installed must not break the warning count
+    /// check (the tracing callsite interest cache race in parallel test runs).
+    #[test]
+    fn warning_count_holds_after_an_unsubscribed_move() {
+        let mut world = World::new();
+        world.init_resource::<StaticMoveWarnings>();
+        world.init_resource::<StaticGuardState>();
+        let guard = world.register_system(detect_static_moves);
+        let entity = world.spawn((Static, pose(0.0))).id();
+        world.run_system(guard).unwrap();
+        *world.get_mut::<GlobalTransform>(entity).unwrap() = pose(1.0);
+        world.run_system(guard).unwrap();
+        a_static_moved_every_frame_warns_once();
     }
 }

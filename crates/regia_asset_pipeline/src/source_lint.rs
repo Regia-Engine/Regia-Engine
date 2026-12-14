@@ -1930,7 +1930,7 @@ pub fn findings_from_gltf_report(path: &str, report: &GltfLintReport) -> Vec<Lin
                 row.mesh, row.suspect.primitive, row.suspect.triangle, row.keeper.primitive, row.keeper.triangle
             ),
             format!(
-                "keeper primitive {} triangle {}; agreement {}; separation {:e} m of {:e} m; {}{}; safe_delete_candidate {}; fingerprint {}",
+                "keeper primitive {} triangle {}; agreement {}; separation {:e} m of {:e} m; {}{}; safe_delete_candidate {}; fingerprint {}; uv_sets_compared {:?}",
                 row.keeper.primitive,
                 row.keeper.triangle,
                 match row.agreement {
@@ -1950,7 +1950,8 @@ pub fn findings_from_gltf_report(path: &str, report: &GltfLintReport) -> Vec<Lin
                     format!(" ({})", detail.join(", "))
                 },
                 row.safe_delete_candidate,
-                row.fingerprint
+                row.fingerprint,
+                row.uv_sets_compared
             ),
             if equivalent {
                 FindingSeverity::Warning
@@ -2043,13 +2044,26 @@ fn finding(
     }
 }
 
-/// A geometry report projected back from findings. Examined counts are not recovered.
+/// A geometry report projected back from findings. Examined counts and robust work counters are
+/// not recovered. Robust coincidence and mesh-evidence rows are restored, and `mode` is `robust`
+/// when any robust row is present (KI-TL-018, ADR-11421).
 #[must_use]
 pub fn gltf_report_from_findings(findings: &[LintFinding]) -> GltfLintReport {
     let mut report = GltfLintReport::default();
     for finding in findings {
         let parts: Vec<&str> = finding.location.split('/').collect();
         match finding.rule_id.as_str() {
+            "gltf_coincident_equivalent" | "gltf_coincident_advisory" => {
+                if let Some(row) = robust_row_from_finding(&parts, &finding.message) {
+                    report.robust_coincidences.push(row);
+                    report.mode = crate::gltf_lint::CoincidenceMode::Robust;
+                }
+            }
+            rule @ ("gltf_mesh_nonfinite" | "gltf_mesh_degenerate" | "gltf_mesh_zero_area") => {
+                if evidence_from_finding(&mut report.mesh_evidence, rule, &parts, &finding.message) {
+                    report.mode = crate::gltf_lint::CoincidenceMode::Robust;
+                }
+            }
             "gltf_duplicate_mesh" => {
                 if let (Some(duplicate), Some(original)) = (part_usize(&parts, 2), part_usize(&parts, 4)) {
                     report
@@ -2102,6 +2116,150 @@ pub fn gltf_report_from_findings(findings: &[LintFinding]) -> GltfLintReport {
         }
     }
     report
+}
+
+/// The value after `prefix` of the first `; `-separated message field that starts with it.
+fn field_value<'m>(fields: &[&'m str], prefix: &str) -> Option<&'m str> {
+    fields.iter().find_map(|field| field.strip_prefix(prefix))
+}
+
+/// One robust row from its finding location and message (`findings_from_gltf_report`). A message
+/// written before `uv_sets_compared` was recorded restores an empty list.
+fn robust_row_from_finding(parts: &[&str], message: &str) -> Option<crate::gltf_lint::RobustCoincidence> {
+    use crate::gltf_lint::{Agreement, Equivalence, RobustCoincidence, TriangleRef};
+    let fields: Vec<&str> = message.split("; ").collect();
+    let field = |prefix: &str| field_value(&fields, prefix);
+    let agreement = match field("agreement ")? {
+        "exact" => Agreement::Exact,
+        "tolerance" => Agreement::Tolerance,
+        _ => return None,
+    };
+    let separation = field("separation ")?.strip_suffix(" m")?;
+    let (max, tolerance) = separation.split_once(" m of ")?;
+    let shading = fields.get(3)?;
+    let (equivalence, detail) = match shading.split_once(" (") {
+        Some((word, rest)) => (word, rest.strip_suffix(')')?),
+        None => (*shading, ""),
+    };
+    let equivalence = match equivalence {
+        "equivalent" => Equivalence::Equivalent,
+        "differs" => Equivalence::Differs,
+        "unknown" => Equivalence::Unknown,
+        _ => return None,
+    };
+    let (unavailable, differences): (Vec<String>, Vec<String>) = detail
+        .split(", ")
+        .filter(|d| !d.is_empty())
+        .map(str::to_owned)
+        .partition(|d| d.ends_with("_missing") || d.ends_with("_unread"));
+    let uv_sets_compared = match field("uv_sets_compared ") {
+        Some(list) => {
+            let inner = list.strip_prefix('[')?.strip_suffix(']')?;
+            inner
+                .split(", ")
+                .filter(|v| !v.is_empty())
+                .map(str::parse)
+                .collect::<Result<Vec<u32>, _>>()
+                .ok()?
+        }
+        None => Vec::new(),
+    };
+    Some(RobustCoincidence {
+        mesh: part_usize(parts, 2)?,
+        keeper: TriangleRef {
+            primitive: part_usize(parts, 8)?,
+            triangle: part_usize(parts, 9)?,
+        },
+        suspect: TriangleRef {
+            primitive: part_usize(parts, 4)?,
+            triangle: part_usize(parts, 6)?,
+        },
+        agreement,
+        max_separation_meters: max.parse().ok()?,
+        tolerance_meters: tolerance.parse().ok()?,
+        equivalence,
+        differences,
+        unavailable,
+        uv_sets_compared,
+        safe_delete_candidate: field("safe_delete_candidate ")?.parse().ok()?,
+        fingerprint: field("fingerprint ")?.to_owned(),
+    })
+}
+
+/// One parsed mesh-evidence finding.
+struct EvidenceFinding {
+    mesh: usize,
+    primitive: usize,
+    count: usize,
+    triangles: usize,
+    mode: u32,
+    first: usize,
+}
+
+/// Parses `/meshes/{m}/primitives/{p}/{kind}` and
+/// `"{count} of {triangles} triangles (mode {mode}), first {first}; excluded ..."`.
+fn parse_evidence(parts: &[&str], message: &str) -> Option<EvidenceFinding> {
+    let (count, rest) = message.split_once(" of ")?;
+    let (triangles, rest) = rest.split_once(" triangles (mode ")?;
+    let (mode, rest) = rest.split_once("), first ")?;
+    let first = rest.split(';').next()?;
+    Some(EvidenceFinding {
+        mesh: part_usize(parts, 2)?,
+        primitive: part_usize(parts, 4)?,
+        count: count.parse().ok()?,
+        triangles: triangles.parse().ok()?,
+        mode: mode.parse().ok()?,
+        first: first.parse().ok()?,
+    })
+}
+
+/// Folds one mesh-evidence finding into its `(mesh, primitive)` row. Answers whether it parsed.
+fn evidence_from_finding(
+    rows: &mut Vec<crate::gltf_lint::MeshEvidence>,
+    rule: &str,
+    parts: &[&str],
+    message: &str,
+) -> bool {
+    let Some(found) = parse_evidence(parts, message) else {
+        return false;
+    };
+    let index = match rows
+        .iter()
+        .position(|row| row.mesh == found.mesh && row.primitive == found.primitive)
+    {
+        Some(index) => index,
+        None => {
+            rows.push(crate::gltf_lint::MeshEvidence {
+                mesh: found.mesh,
+                primitive: found.primitive,
+                mode: found.mode,
+                triangles: found.triangles,
+                non_finite: 0,
+                repeated_index: 0,
+                zero_area: 0,
+                first_non_finite: None,
+                first_repeated_index: None,
+                first_zero_area: None,
+            });
+            rows.len() - 1
+        }
+    };
+    let row = &mut rows[index];
+    match rule {
+        "gltf_mesh_nonfinite" => {
+            row.non_finite = found.count;
+            row.first_non_finite = Some(found.first);
+        }
+        "gltf_mesh_degenerate" => {
+            row.repeated_index = found.count;
+            row.first_repeated_index = Some(found.first);
+        }
+        _ => {
+            row.zero_area = found.count;
+            row.first_zero_area = Some(found.first);
+        }
+    }
+    true
 }
 
 fn part_usize(parts: &[&str], index: usize) -> Option<usize> {

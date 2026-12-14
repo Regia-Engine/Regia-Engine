@@ -124,6 +124,7 @@ fn the_scene_tree_lists_meshes_materials_and_takes() {
             triangles: 1,
             key: "body".into(),
             import: true,
+            preserved_ids: Vec::new(),
         }]
     );
     assert_eq!(scene.materials.len(), 1);
@@ -929,6 +930,7 @@ fn part_settings_text_parses_back() {
     let meshes = vec![MeshImportSettings {
         mesh: "body \"1\"".into(),
         skip: true,
+        ids: Vec::new(),
     }];
     let materials = vec![
         MaterialImportSettings {
@@ -1079,5 +1081,163 @@ fn the_preview_of_an_obj_embeds_its_relative_textures() {
     assert_eq!(document.images().count(), 1);
     assert_eq!(buffers.len(), 1);
     assert_eq!((images[0].width, images[0].height), (1, 1));
+    let _ = std::fs::remove_dir_all(&incoming);
+}
+
+/// Minimal two-mesh GLB with configurable node/mesh names so a rename keeps identical vertex data.
+fn named_two_mesh_glb(first_name: &str, second_name: &str) -> Vec<u8> {
+    let f = |values: &[f32]| values.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>();
+    let mut bin = Vec::new();
+    // Mesh 0: triangle at z=0
+    bin.extend(f(&[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0])); // 0..36
+    // Mesh 1: distinct triangle at z=2 so content fingerprints never collide
+    bin.extend(f(&[0.0, 0.0, 2.0, 2.0, 0.0, 2.0, 0.0, 2.0, 2.0])); // 36..72
+    for i in [0u32, 1, 2] {
+        bin.extend_from_slice(&i.to_le_bytes()); // 72..84
+    }
+    let json = format!(
+        r#"{{"asset":{{"version":"2.0"}},"scene":0,"scenes":[{{"nodes":[0,1]}}],
+        "nodes":[{{"name":"{first_name}","mesh":0}},{{"name":"{second_name}","mesh":1}}],
+        "meshes":[
+            {{"name":"{first_name}","primitives":[{{"attributes":{{"POSITION":0}},"indices":2}}]}},
+            {{"name":"{second_name}","primitives":[{{"attributes":{{"POSITION":1}},"indices":2}}]}}],
+        "accessors":[
+            {{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0.0,0.0,0.0],"max":[1.0,1.0,0.0]}},
+            {{"bufferView":1,"componentType":5126,"count":3,"type":"VEC3","min":[0.0,0.0,2.0],"max":[2.0,2.0,2.0]}},
+            {{"bufferView":2,"componentType":5125,"count":3,"type":"SCALAR"}}],
+        "bufferViews":[
+            {{"buffer":0,"byteOffset":0,"byteLength":36}},
+            {{"buffer":0,"byteOffset":36,"byteLength":36}},
+            {{"buffer":0,"byteOffset":72,"byteLength":12}}],
+        "buffers":[{{"byteLength":84}}]}}"#
+    );
+    let mut json = json.into_bytes();
+    while !json.len().is_multiple_of(4) {
+        json.push(b' ');
+    }
+    let mut glb = Vec::new();
+    glb.extend_from_slice(b"glTF");
+    glb.extend_from_slice(&2u32.to_le_bytes());
+    glb.extend_from_slice(&((12 + 8 + json.len() + 8 + bin.len()) as u32).to_le_bytes());
+    glb.extend_from_slice(&(json.len() as u32).to_le_bytes());
+    glb.extend_from_slice(b"JSON");
+    glb.extend_from_slice(&json);
+    glb.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+    glb.extend_from_slice(b"BIN\0");
+    glb.extend_from_slice(&bin);
+    glb
+}
+
+/// KI-ED-049 (ADR-10191, ADR-13685): skipping a mesh whose sub-asset id was preserved across a
+/// rename, then un-skipping it, restores the preserved id instead of deriving a fresh one.
+#[test]
+fn unskipping_a_renamed_mesh_restores_its_preserved_sub_asset_id() {
+    let (mut world, root, incoming) = project("import-dialog-ki-ed-049");
+    let src = incoming.join("actor.glb");
+    std::fs::write(&src, named_two_mesh_glb("torso", "head")).expect("write initial glb");
+
+    // Initial import with names `torso` and `head`.
+    call(
+        &mut world,
+        "editor.import_dialog_open",
+        json!({ "paths": [src.to_string_lossy()], "folder": "models" }),
+    )
+    .expect("open");
+    let imported = call(&mut world, "editor.import_with", json!({})).expect("initial import");
+    assert_eq!(imported["errors"], json!([]), "{imported}");
+
+    let asset = root.join("assets/models/actor.glb");
+    let meta_path = regia_asset::meta_path_for(&asset);
+    let read_sub_id = |sub_path: &str| -> Option<regia_asset::AssetId> {
+        let bytes = std::fs::read(&meta_path).expect("meta");
+        let meta = regia_asset::MetaSidecar::from_ron(&bytes).expect("parse meta");
+        meta.sub_assets.iter().find(|e| e.path == sub_path).map(|e| e.id)
+    };
+    let original_id = read_sub_id("mesh/torso/primitive_0").expect("torso sub-asset");
+
+    // Rename `torso` -> `body` with identical geometry and re-cook: subasset_remap keeps `original_id`.
+    std::fs::write(&asset, named_two_mesh_glb("body", "head")).expect("rename mesh in glb");
+    let recook = call(
+        &mut world,
+        "editor.set_import_settings",
+        json!({ "path": "assets/models/actor.glb", "settings": "(meshes: [])" }),
+    )
+    .expect("recook after rename");
+    assert_eq!(recook["errors"], json!([]), "{recook}");
+    let renamed_id = read_sub_id("mesh/body/primitive_0").expect("body sub-asset");
+    assert_eq!(renamed_id, original_id, "rename preserves original sub-asset id");
+    let parent_id = regia_asset::MetaSidecar::from_ron(&std::fs::read(&meta_path).expect("meta"))
+        .expect("parse")
+        .id;
+    let derived_body = regia_asset::AssetId::sub_asset(parent_id, "mesh/body/primitive_0");
+    assert_ne!(
+        original_id, derived_body,
+        "the preserved id must differ from the derived id for the new name"
+    );
+
+    // Skip `body` via `editor.set_import_settings`: its sub-asset leaves `.meta.sub_assets`.
+    let skipped = call(
+        &mut world,
+        "editor.set_import_settings",
+        json!({ "path": "assets/models/actor.glb", "settings": "(meshes: [(mesh: \"body\", skip: true)])" }),
+    )
+    .expect("skip body");
+    assert_eq!(skipped["errors"], json!([]), "{skipped}");
+    assert_eq!(
+        read_sub_id("mesh/body/primitive_0"),
+        None,
+        "skipped mesh has no sub_assets entry"
+    );
+
+    // Un-skip `body` via `editor.set_import_settings`: original id must return.
+    let unskipped = call(
+        &mut world,
+        "editor.set_import_settings",
+        json!({ "path": "assets/models/actor.glb", "settings": "(meshes: [(mesh: \"body\", skip: false)])" }),
+    )
+    .expect("unskip body");
+    assert_eq!(unskipped["errors"], json!([]), "{unskipped}");
+    assert_eq!(
+        read_sub_id("mesh/body/primitive_0"),
+        Some(original_id),
+        "un-skipping a renamed mesh restores its old sub-asset id"
+    );
+
+    // Repeat the skip -> un-skip round-trip through the Import Dialog re-import flow.
+    call(
+        &mut world,
+        "editor.import_dialog_open",
+        json!({ "reimport": "assets/models/actor.glb" }),
+    )
+    .expect("reimport open skip");
+    let dialog_skip = call(
+        &mut world,
+        "editor.import_with",
+        json!({ "items": [{ "kind": "mesh", "mesh": "body", "import": false }] }),
+    )
+    .expect("dialog skip");
+    assert_eq!(dialog_skip["errors"], json!([]), "{dialog_skip}");
+    assert_eq!(read_sub_id("mesh/body/primitive_0"), None);
+
+    call(
+        &mut world,
+        "editor.import_dialog_open",
+        json!({ "reimport": "assets/models/actor.glb" }),
+    )
+    .expect("reimport open unskip");
+    let dialog_unskip = call(
+        &mut world,
+        "editor.import_with",
+        json!({ "items": [{ "kind": "mesh", "mesh": "body", "import": true }] }),
+    )
+    .expect("dialog unskip");
+    assert_eq!(dialog_unskip["errors"], json!([]), "{dialog_unskip}");
+    assert_eq!(
+        read_sub_id("mesh/body/primitive_0"),
+        Some(original_id),
+        "dialog un-skip also restores the preserved id"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
     let _ = std::fs::remove_dir_all(&incoming);
 }

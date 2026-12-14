@@ -725,7 +725,7 @@ pub fn data_asset_panel(ui: &mut egui::Ui, world: &mut World) {
     let Ok(mut edited) = parse_value(&registry_guard, &type_path, &current) else {
         return;
     };
-    let mut context = InspectorContext::new(&type_path);
+    let mut context = InspectorContext::new(&type_path).with_inspector_preferences(world);
     egui::ScrollArea::vertical().show(ui, |ui| {
         InspectorUi::new(&registry_guard, &mut context).ui_for_reflect_with_options(
             edited.as_partial_reflect_mut(),

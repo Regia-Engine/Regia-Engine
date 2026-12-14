@@ -1,0 +1,15 @@
+(
+    format_version: 1,
+    asset: "textures/wood_planks_orm.png",
+    origin: Generated(
+        generator: "regia_templates:texgen/wood_planks",
+        seed: 24070,
+        params_hash: "b3:7bab39a9971fc34d4fca9ac0a27c4b6b743d18a757a9e12bdd10954391099565",
+    ),
+    license: "CC0-1.0",
+    attribution_required: false,
+    attribution_text: None,
+    copyright_holder: Some("Sphenisca Regia LLC"),
+    created: "2026-12-02",
+    content_hash: "b3:4486da02dba63617421b79cee3d3dbc3dbed55cee43605c93a640f67b69743ec",
+)

@@ -64,6 +64,21 @@ pub const INTEGRATION_ACTIONS: [LogicActionTemplate; 3] = [
     },
 ];
 
+/// The other task paths the engine's plugins register, `(path, parameters)`: the blackboard-driven
+/// move leaf `crate::AiPlugin` registers ([`crate::MOVE_TO_TASK`], ADR-8293; its inputs are
+/// blackboard keys, not parameters), and from `regia::logic_bridge::register_tasks` the Lua call
+/// action (feature `lua`) and the match-rules tasks. An editor that does not run those plugins knows
+/// them by this list; a test in the umbrella crate checks it against a registry they filled.
+pub const ENGINE_TASKS: [(&str, &[&str]); 7] = [
+    (crate::MOVE_TO_TASK, &[]),
+    ("logic::CallLua", &["mod", "function"]),
+    ("rules::AddScore", &["points", "team", "seat", "entity"]),
+    ("rules::EndMatch", &["team", "reason"]),
+    ("rules::SetTeam", &["team", "entity"]),
+    ("rules::SetSpawnEnabled", &["entity", "on"]),
+    ("rules::LockObjective", &["id", "on"]),
+];
+
 /// The integration template for `task`, if it is one.
 #[must_use]
 pub fn integration_action(task: &str) -> Option<&'static LogicActionTemplate> {
@@ -89,6 +104,18 @@ pub(crate) fn integration_stub_registry() -> crate::BtTaskRegistry {
         registry.register_factory(template.task, || Box::new(UncheckedIntegration));
         if template.presentation {
             registry.mark_presentation(template.task);
+        }
+    }
+    registry
+}
+
+/// [`integration_stub_registry`] plus a stand-in for each path of `known` (task paths a caller
+/// found declared elsewhere, such as the editor's scan of the game code): only the path is checked.
+pub(crate) fn known_task_registry<'a>(known: impl IntoIterator<Item = &'a str>) -> crate::BtTaskRegistry {
+    let mut registry = integration_stub_registry();
+    for path in known {
+        if registry.construct(path).is_none() {
+            registry.register_factory(path, || Box::new(UncheckedIntegration));
         }
     }
     registry

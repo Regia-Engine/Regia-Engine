@@ -133,8 +133,9 @@ pub struct FeedbackConfig {
     /// Tell the player about the last session's crash bundle on launch (a toast and a log line).
     pub notify_crash_on_launch: bool,
     /// Maximum saved pipeline-cache attachment bytes (default 32 MiB; 0 disables).
-    /// Also capped to half `bundle::MAX_BUNDLE_BYTES`. Only normal feedback captures
-    /// attach the last saved cache; crash handlers never read it or call the driver.
+    /// Also capped to half `bundle::MAX_BUNDLE_BYTES`. Normal feedback captures unsaved
+    /// pipelines off-thread without blocking on a disk checkpoint; crash bundles attach the last
+    /// saved `.fpc` from disk without calling the GPU driver (ADR-8162, ADR-11555).
     pub pipeline_cache_max_bytes: u64,
 }
 
@@ -386,6 +387,8 @@ pub struct FeedbackRecorder {
     problems_key: Option<(usize, usize)>,
     /// The native crash monitor has the context as of the first frame (GPU facts included).
     native_context_sent: bool,
+    /// The installed pipeline cache path/key has been published to the crash context.
+    pipeline_cache_synced: bool,
 }
 
 /// Builds one [`FrameSample`] per frame: the frame interval, the renderer's CPU and GPU frame
@@ -518,6 +521,8 @@ impl Plugin for FeedbackPlugin {
             c.log_lines = self.config.log_lines;
             c.keep = self.config.keep;
             c.enabled = self.config.crash_bundles;
+            c.pipeline_cache_max_bytes = self.config.pipeline_cache_max_bytes;
+            c.pipeline_cache = None;
         });
         app.insert_resource(self.config.clone())
             .init_resource::<Feedback>()
@@ -531,7 +536,14 @@ impl Plugin for FeedbackPlugin {
                     .run_if(feedback_should_run)
                     .after(regia_ui::widgets::ui_widgets),
             )
-            .add_systems(Last, (record_feedback_frame, join_feedback_writers_on_exit));
+            .add_systems(
+                Last,
+                (
+                    sync_crash_pipeline_cache.before(record_feedback_frame),
+                    record_feedback_frame,
+                    join_feedback_writers_on_exit,
+                ),
+            );
         crash::set_crash_dir(feedback_folder(app.world()));
         if self.config.crash_bundles {
             install_crash_hook();
@@ -649,6 +661,32 @@ pub fn record_feedback_frame(
             }
             _ => recorder.native_context_sent = true,
         }
+    }
+}
+
+/// `Last` (before [`record_feedback_frame`]): publishes the pipeline-cache path and key to the
+/// crash context once (or whenever an external [`PipelineCacheAttachment`] resource changes), so
+/// automatic crash and validation bundles can attach the saved `.fpc` from disk without calling
+/// the GPU driver (ADR-8162, ADR-11555).
+fn sync_crash_pipeline_cache(
+    pipeline_cache: Option<Res<PipelineCacheAttachment>>,
+    mut recorder: ResMut<FeedbackRecorder>,
+) {
+    if let Some(attachment) = pipeline_cache.as_ref()
+        && attachment.is_changed()
+    {
+        let cloned = (*attachment).clone();
+        crash::update_context(|c| c.pipeline_cache = Some(cloned));
+        recorder.pipeline_cache_synced = true;
+    } else if !recorder.pipeline_cache_synced
+        && let Some(cache) = regia_render::pipeline_cache::installed()
+    {
+        let attachment = PipelineCacheAttachment {
+            path: cache.path().to_path_buf(),
+            key: cache.key().clone(),
+        };
+        crash::update_context(|c| c.pipeline_cache = Some(attachment));
+        recorder.pipeline_cache_synced = true;
     }
 }
 

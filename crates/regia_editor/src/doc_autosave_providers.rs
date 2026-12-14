@@ -38,6 +38,7 @@ pub fn register_builtin(registry: &mut DocAutosaveRegistry) {
     registry.register(forms::BIKE);
     registry.register(forms::HOVERHULL);
     registry.register(crate::utility_editor::autosave::PROVIDER);
+    registry.register(crate::sprite_clip_editor::autosave::PROVIDER);
     // P-322 part b: the tables and vehicles kept open behind the shown one.
     registry.register_retained(crate::tables_panel::autosave::RETAINED);
     registry.register_retained(forms::VEHICLE_RETAINED);
@@ -136,6 +137,11 @@ fn register_saves(registry: &mut DocAutosaveRegistry) {
     registry.register_save(
         crate::utility_editor::autosave::KIND,
         crate::utility_editor::autosave::save,
+        false,
+    );
+    registry.register_save(
+        crate::sprite_clip_editor::autosave::KIND,
+        crate::sprite_clip_editor::autosave::save,
         false,
     );
 }

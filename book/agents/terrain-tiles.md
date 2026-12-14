@@ -77,3 +77,12 @@ The call is read-only.
 | `terrain_tiles_not_terrain` | The asset is cooked as something other than a terrain index. |
 | `terrain_tiles_bad_index` | The index does not decode, or its version or slot sizes are not ones this build reads. |
 | `terrain_tiles_unreadable` | A slot tail is not a KTX2 texture, so the encoding cannot be read. |
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+assets.terrain_tiles {"asset": "assets/textures/terrain.layers.ron"}
+```

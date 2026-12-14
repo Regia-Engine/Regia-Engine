@@ -5,7 +5,13 @@
             version: 1,
             file: "v1.ron",
             origin: "frozen copy of the fuzz-target registry fixture",
-            exercises: "the current version: what the loader writes today must stay readable",
+            exercises: "format 1 (no override `via`): migrates to the current version with every `via` empty",
+        ),
+        (
+            version: 2,
+            file: "v2.ron",
+            origin: "frozen copy of the fuzz-target registry fixture at format 2 (ADR-12507)",
+            exercises: "the current version: an override with a `via` path (one nested prefab copy) reloads",
         ),
     ],
 )

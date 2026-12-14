@@ -165,6 +165,7 @@ pub(crate) fn transaction_guard(
     crate::shared_panel_history::before_request(world, method, params)?;
     // An agent request runs until the next drain boundary: its pushes join an agent transaction.
     if let Some(mut stack) = world.get_resource_mut::<UndoStack>() {
+        stack.clear_audit_entry();
         stack.set_agent_request(true);
     }
     if !world
@@ -190,6 +191,7 @@ pub(crate) fn transaction_guard(
             "editor.undo"
                 | "editor.redo"
                 | "editor.history_jump"
+                | "editor.undo_to"
                 | "editor.tables_panel_undo"
                 | "editor.vehicle_tuning_undo"
                 | "editor.vehicle_tuning_redo"
@@ -228,6 +230,27 @@ pub(crate) fn history_error(error: HistoryError) -> RpcError {
         data["reason"] = json!(error.to_string());
     }
     result
+}
+
+fn undo_to(world: &mut World, params: &Value) -> Result<Value, RpcError> {
+    let entry = params
+        .get("entry")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| RpcError::invalid_params("entry must be an undo entry id"))?;
+    let history = world
+        .get_resource_or_insert_with::<UndoStack>(UndoStack::new)
+        .history();
+    let target = history
+        .iter()
+        .find(|row| row.entry == entry && row.applied)
+        .ok_or_else(|| {
+            RpcError::not_found(
+                "undo entry is not in applied history",
+                "call editor.history; pruned or discarded entries cannot be restored",
+            )
+        })?;
+    crate::command::jump_world(world, target.index - 1).map_err(history_error)?;
+    editor_history(world, &Value::Null)
 }
 
 fn history_jump(world: &mut World, params: &Value) -> Result<Value, RpcError> {
@@ -353,15 +376,50 @@ fn editor_delete(world: &mut World, params: &Value) -> Result<Value, RpcError> {
             &HierarchyError::NoEntities,
         ));
     }
+    let clear = match params.get("clear_references") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(clear)) => *clear,
+        Some(_) => return Err(RpcError::wrong_type("clear_references", "a boolean")),
+    };
+    let roots: Vec<Entity> = entities
+        .iter()
+        .filter_map(|bits| resolve_entity(world, *bits))
+        .collect();
+    crate::hierarchy_ops::refuse_parent_cycles(world, &roots)
+        .map_err(|err| crate::hierarchy_agent::hierarchy_rpc_error(&err))?;
+    let referrers = crate::delete_refs::entity_referrers(world, &roots);
+    let referrers_json: Vec<Value> = referrers
+        .iter()
+        .map(|referrer| crate::delete_refs::referrer_json(world, referrer))
+        .collect();
     let deleted = json!(entities);
-    let mut command = DespawnEntities {
+    let mut despawn = DespawnEntities {
         entities,
         snapshot: None,
     };
-    command.apply(world);
-    let undoable = push_discrete(world, Box::new(command));
+    let (command, cleared): (Box<dyn EditorCommand>, usize) = if clear && !referrers.is_empty() {
+        let mut clear_refs = crate::delete_refs::ClearEntityRefs::new(&referrers);
+        let cleared = clear_refs.len();
+        clear_refs.apply(world);
+        despawn.apply(world);
+        let label = format!("Delete {} entities and clear {cleared} references", roots.len());
+        let batch = crate::hierarchy_ops::CommandBatch {
+            label,
+            commands: vec![Box::new(clear_refs), Box::new(despawn)],
+        };
+        (Box::new(batch), cleared)
+    } else {
+        despawn.apply(world);
+        (Box::new(despawn), 0)
+    };
+    let undoable = push_discrete(world, command);
     retain_selection(world);
-    Ok(json!({ "deleted": deleted, "undoable": undoable }))
+    Ok(json!({
+        "deleted": deleted,
+        "referrers": referrers_json,
+        "cleared": cleared,
+        "undoable": undoable,
+    }))
 }
 
 /// `editor.duplicate`: `entity` (one), `entities` or neither (the selection), each subtree
@@ -867,6 +925,23 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
     vec![
         (
             MethodSchema {
+                name: "editor.undo_to",
+                tool: "undo_to",
+                description: "Undo an applied entry by stable id and all later applied entries. See editor.history.",
+                params: &[ParamSchema {
+                    name: "entry",
+                    kind: "integer",
+                    required: true,
+                    description: "Stable undo entry id",
+                }],
+                result: "{ undo, redo, entries, index, transaction, undo_depth, redo_depth, dirty, cap, remapped }",
+                mutating: true,
+                permission: Permission::EditScene,
+            },
+            undo_to as Handler,
+        ),
+        (
+            MethodSchema {
                 name: "editor.history_jump",
                 tool: "undo_history_jump",
                 description: "Move to a history boundary, running each undo or redo. Zero is before the oldest retained entry. Refuses transaction_active or history_index.",
@@ -987,14 +1062,25 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                 tool: "editor_delete",
                 description: "Delete entities with their subtrees as one undoable entry; undo brings \
                     them back with their guids, level, components and place among their siblings. \
-                    Refusals carry data.hierarchy_error (hierarchy_no_entities, hierarchy_entity_missing).",
-                params: &[ParamSchema {
-                    name: "entities",
-                    kind: "array",
-                    required: false,
-                    description: "Entity ids; absent = the editor selection.",
-                }],
-                result: "{ deleted, undoable }",
+                    referrers lists the entity fields of other entities that pointed at a deleted \
+                    entity (as editor.delete_referrers); with clear_references: true those fields \
+                    are cleared in the same undo entry. \
+                    Refusals carry data.hierarchy_error (hierarchy_no_entities, hierarchy_entity_missing, hierarchy_cycle).",
+                params: &[
+                    ParamSchema {
+                        name: "entities",
+                        kind: "array",
+                        required: false,
+                        description: "Entity ids; absent = the editor selection.",
+                    },
+                    ParamSchema {
+                        name: "clear_references",
+                        kind: "boolean",
+                        required: false,
+                        description: "Also clear the entity fields that point at a deleted entity, in the same undo entry (default false).",
+                    },
+                ],
+                result: "{ deleted, referrers: [{ entity, name, component, field, target }], cleared, undoable }",
                 mutating: true,
                 permission: Permission::EditScene,
             },

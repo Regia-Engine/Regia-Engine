@@ -18,6 +18,8 @@ surface](../../agents/editor.md), [Editor § several entities](../editor.md).
 | Set an asset field (mesh, material, sound, ...) | Drop an asset from the Content Browser on the field, or pick one with its 🔍 button (search, thumbnails) | `editor.asset_field_choices`, then `editor.set_property` |
 | Use the Content Browser's selected asset, clear, show in the Content Browser | **Use selected**, **Clear**, **Browse** beside the field | `editor.asset_field_set` (`from_selection`, or `path`) |
 | See whether an asset is shared; give this field its own copy | the link icon and count beside the field; **Make unique** | `editor.asset_referencer_count`, `editor.make_unique` |
+| Give a mesh's material override its own copy stored in the entity (no new file) | **Embed a copy** beside the field; the field then shows **embedded copy** | `editor.make_unique` with `embed: true` |
+| Tag an entity with your own data (quest ids, weights, notes) | **Metadata** at the end of the Inspector: key, type, value, **Remove**; the last row adds one | `editor.metadata_list`, `editor.metadata_set`, `editor.metadata_remove` |
 | Edit the asset a field uses (data asset, material, physics material) in place | the ▶ arrow before the field: the asset's fields under it; each edit is one undo step; **Save** there or File ▸ **Save all** writes the file | `editor.inspect_asset_inline`, `editor.asset_inline_set`, `editor.save_all` |
 | Point an entity field at another entity | **Pick**, then click the entity in the viewport or Outliner (Esc cancels) | `editor.set_property` |
 | Edit a curve or gradient field | click its mini graph (or Enter): canvas, key table, **Add key**, presets | `editor.curve_field_edit` |
@@ -43,9 +45,12 @@ between its fields; Enter commits a numeric text field, and in the **Add compone
 |---|---|---|
 | Find a field | Type in the search box (Ctrl+F): letters in order, not necessarily together (`lgtclr` finds a light's color); matches are highlighted and their components open | `editor.inspect_selection { search }` |
 | See only what you changed | **Modified only**: hides fields equal to their default, or to the prefab's value on a prefab instance | `editor.inspect_selection { modified_only }` |
+| Show rarely used fields | Open **Advanced fields** in the category with a click or Tab and Enter. Search reveals matches. Enable **Always show advanced fields** in **Preferences → Inspector** to keep them visible. | `editor.inspect_selection { show_advanced }` |
 | Keep a field at the top | Right-click its name ▸ **Pin to top** (keyboard: Tab to the name, Shift+F10, Tab to **Pin to top**, Enter); it shows in **Pinned** on every entity with that component (saved for you, not the project) | `editor.inspector_pin` |
 | Keep the Inspector on one entity | 🔒 **Lock**; select other entities freely | `editor.inspector_lock` |
-| Watch several entities | ⧉ **Open pinned inspector**: a floating Inspector for this entity; open more for others | `editor.inspector_open_pinned` |
+| Watch several entities | ⧉ **Open pinned inspector**: a floating Inspector for this entity; open more for others. With floating windows as OS windows (**Edit ▸ Preferences ▸ Appearance ▸ Floating windows**: `os`) each is its own window you can move to another monitor; **Move into the editor window** and **Move to own window** switch one between the two. An OS window reopens where you left it, at its size, for the session; one whose monitor was unplugged comes back onto the editor's monitor | `editor.inspector_open_pinned { os_window, rect }` |
+| Compare two pinned Inspectors | Open two pinned Inspectors and toggle **Compare** on either window: components and fields line up row-for-row with shared collapse and scroll, absent components show placeholder rows (`—`), and differing values are highlighted. Use **Differences only** to hide matching rows | `editor.inspector_compare` |
+| Bring every pinned Inspector back inside | Command palette (Ctrl+Shift+P) ▸ **Move every pinned Inspector into the editor window** | `editor.command { run: "view.pinned_inspectors_into_editor" }` |
 | Add a component | **Add component…**, type to search (grouped by category, recent first; grayed entries say why) | `editor.component_types`, `editor.add_component` |
 
 With several entities selected, the search box and **Modified only** filter the rows too (a field counts as modified when
@@ -62,3 +67,22 @@ Hover a field label, or reach it with Tab, and press F1 to open the component's 
 When no component section exists, F1 opens the Inspector guide. The rendered book navigates to
 the section anchor; a source-only installation opens the Markdown page. Agents use
 `editor.help_context { field: { component, path }, open: true }`.
+
+## Metadata
+
+**Metadata (N)**, the last section, holds your own typed entries on the entity: a key, a type (`bool`, `int`,
+`float`, `text`, `vec3`) and a value. Type a key in the last row, pick a type and press **Add** (or Enter); edit a key
+or value in place (Enter or leaving the field commits); change the type in its menu (the value converts); **Remove**
+deletes the entry. Each of these is one undo step. The entries are saved with the level, and scripts read them with
+`e:metadata("key")` and `e:metadata_keys()`. Keys are unique within the entity (**Add** with a key the entity
+already has is refused and changes nothing), 1 to 128 bytes, with no leading or trailing spaces; an entity holds at
+most 256 entries.
+
+## Embedded copies
+
+**Make unique** writes a new asset file. **Embed a copy**, on a mesh's material override that names a standard
+material (`.material.ron`), instead stores a copy of the material inside the entity and points the field at it
+(`embedded:rock.material.ron`). Nothing is written to the project folder, and nothing else uses the copy; it is saved with
+the level. Undo removes the copy and points the field back. The copy's text is in the entity's **EmbeddedAssets**
+section (one entry per copy: its name and the material text); editing the text there is one undo step and the viewport
+shows the change. The ▶ inline editor does not open an embedded copy yet.

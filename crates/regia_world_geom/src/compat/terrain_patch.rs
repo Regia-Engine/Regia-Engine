@@ -1,27 +1,15 @@
 // SPDX-License-Identifier: MPL-2.0
-// Portions copied from Direct Order 27 (ir-content/src/terrain_patch.rs, commit d6ed37677), ADR-8012.
-// Re-cited by W-02 (ADR-8167) at commit e6c84ba6d (tag regia-absorb-2): the file is unchanged there.
-// Lines all, mark: as-is.
-// Stage A (spec 121 § 4, ADR-8050): arithmetic unchanged. Edits: module paths, doc comments (DO27
-// file and engine names dropped, missing docs added), lint attributes, visibility of helpers the
-// sibling compat modules call.
+// Rectangular height patches for local terrain detail.
 
-//! Terrain patches: the drawn ground where it differs from the heightfield (TUNNELS_FABLE_1013).
+//! Rectangular height patches combined with a base height grid.
 //!
-//! The Switchbacks tunnel mouths are drawn as a hole in the terrain filled by the hero portal
-//! meshes: a funnel of rock 36 to 46 m wide down to the 20 m ramp. The sim heightfield stayed
-//! flat across that hole, so a pilot or a hull on the sim's ground stood in mid-air over the
-//! drawn pit, and a hull crossing the hole edge fell through drawn rock onto the ramp. A patch
-//! is a small grid of heights baked from those meshes (`art/generators/map/mouth_surface.py`)
-//! and stored beside the map (`assets_regia/maps/<map>/mouth_surface.json`). Every peer reads
-//! the same file, and [`crate::compat::sampler::TerrainSampler::height_at_world`] answers from the patch inside
-//! it, so every consumer of terrain height (ground clamp, hover, pathing, camera, pilots,
-//! spawn) sees the drawn surface.
-//!
-//! A patch only lowers the ground: cells above the heightfield are left out at bake time, so
-//! lintels, slabs and kit rocks stay what they were (pilot solids, set-piece decks).
+//! Local sampled surfaces lower the base ground so collision and terrain consumers share the
+//! same height. Upper surfaces remain separate collision geometry.
 use std::path::Path;
 
+use regia_phys_core::geom::height::{
+    DEFAULT_PATCH_EDGE_RADIUS_SQ, HeightPatch, HeightPatchView, sample_patch_slice,
+};
 use serde::Deserialize;
 
 /// File name under `assets_regia/maps/<map>/`.
@@ -69,56 +57,38 @@ struct PatchRow {
 }
 
 impl TerrainPatch {
-    #[inline]
-    fn cell(&self, c: usize, r: usize) -> Option<f32> {
-        let h = *self.heights.get(r * self.cols + c)?;
-        (h > NONE_M + 1.0 && h.is_finite()).then_some(h)
+    /// Convert this patch into the physics core's [`HeightPatch`] with identical samples, sentinel
+    /// and ragged-edge threshold.
+    #[must_use]
+    pub fn to_phys_patch(&self) -> HeightPatch {
+        HeightPatch {
+            origin: self.origin,
+            spacing: self.spacing,
+            cols: self.cols,
+            rows: self.rows,
+            samples: self.heights.clone(),
+            unset_sentinel: NONE_M,
+            edge_radius_sq: DEFAULT_PATCH_EDGE_RADIUS_SQ,
+            is_shaft: self.id.ends_with("_skylight"),
+        }
     }
 
     /// Patched ground at a world point: bilinear where the four cells round it are set, the
     /// nearest set cell at the patch's ragged edge, `None` outside the patch or over unset cells.
     pub fn sample(&self, x: f32, z: f32) -> Option<f32> {
-        if self.cols < 2 || self.rows < 2 || self.spacing <= 0.0 {
-            return None;
-        }
-        let fx = (x - self.origin[0]) / self.spacing;
-        let fz = (z - self.origin[1]) / self.spacing;
-        if fx < 0.0 || fz < 0.0 || fx > (self.cols - 1) as f32 || fz > (self.rows - 1) as f32 {
-            return None;
-        }
-        let c0 = (fx.floor() as usize).min(self.cols - 2);
-        let r0 = (fz.floor() as usize).min(self.rows - 2);
-        let tx = fx - c0 as f32;
-        let tz = fz - r0 as f32;
-        let corners = [
-            self.cell(c0, r0),
-            self.cell(c0 + 1, r0),
-            self.cell(c0, r0 + 1),
-            self.cell(c0 + 1, r0 + 1),
-        ];
-        if let [Some(h00), Some(h10), Some(h01), Some(h11)] = corners {
-            let top = h00 + (h10 - h00) * tx;
-            let bottom = h01 + (h11 - h01) * tx;
-            return Some(top + (bottom - top) * tz);
-        }
-        // Ragged edge: the nearest set corner, so the drawn funnel wall meets the plain without a
-        // gap a body could stand in.
-        let nearest = [
-            (c0, r0, tx, tz),
-            (c0 + 1, r0, 1.0 - tx, tz),
-            (c0, r0 + 1, tx, 1.0 - tz),
-            (c0 + 1, r0 + 1, 1.0 - tx, 1.0 - tz),
-        ];
-        let mut best: Option<(f32, f32)> = None;
-        for (c, r, dx, dz) in nearest {
-            if let Some(h) = self.cell(c, r) {
-                let d = dx * dx + dz * dz;
-                if best.is_none_or(|(bd, _)| d < bd) {
-                    best = Some((d, h));
-                }
-            }
-        }
-        best.filter(|(d, _)| *d <= 0.25).map(|(_, h)| h)
+        sample_patch_slice(
+            &HeightPatchView {
+                origin: self.origin,
+                spacing: self.spacing,
+                cols: self.cols,
+                rows: self.rows,
+                samples: &self.heights,
+                unset_sentinel: NONE_M,
+                edge_radius_sq: DEFAULT_PATCH_EDGE_RADIUS_SQ,
+            },
+            x,
+            z,
+        )
     }
 
     /// The patch's world rectangle `(min_x, min_z, max_x, max_z)`.
@@ -231,6 +201,8 @@ mod tests {
         assert_eq!(p[0].sample(-1.0, 2.0), Some(1.0));
         let bad = r#"{"spacing_m": 0.5, "patches": [{"id": "w", "origin": [0, 0], "cols": 2, "rows": 2, "heights": [1.0]}]}"#;
         assert!(parse_patches(bad).is_err());
-        assert!(load_patches(Path::new("/nonexistent-do27-root"), "switchbacks").is_empty());
+        // A file cannot contain the directory hierarchy needed by a map package.
+        let file_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+        assert!(load_patches(&file_root, "missing-map").is_empty());
     }
 }

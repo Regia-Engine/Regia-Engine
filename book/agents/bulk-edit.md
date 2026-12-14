@@ -125,3 +125,14 @@ extends the range; Tab and Shift+Tab move to the next and previous cell; Enter o
 as text (Enter commits and moves down, Tab commits and moves right, Escape cancels); Ctrl+C and
 Ctrl+V copy and paste the range; Ctrl+D fills down; Alt+Left and Alt+Right narrow and widen the
 cursor's column; Escape leaves the grid.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+editor.bulk_edit_save
+editor.bulk_edit_state {"limit": 100}
+editor.bulk_edit_view
+```

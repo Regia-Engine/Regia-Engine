@@ -60,8 +60,9 @@ use serde::{Deserialize, Serialize};
 /// channels, ADR-1880; v3: spatial sound sections, voice time scale and looping sub-sequences,
 /// ADR-2405; v4: video sections, ADR-2862; v5: spawnable bindings and `restore_on_stop`,
 /// ADR-2948, and Doppler, occlusion and pitch-preserving sound sections, ADR-3197; v6: event
-/// tracks ([`Channel::Event`]) and the track lock ([`Track::locked`]), ADR-8105 row (c)).
-pub const SEQUENCE_FORMAT_VERSION: u32 = 6;
+/// tracks ([`Channel::Event`]) and the track lock ([`Track::locked`]), ADR-8105 row (c); v7: the
+/// explicit sequence length ([`Sequence::length`]), ADR-12509).
+pub const SEQUENCE_FORMAT_VERSION: u32 = 7;
 
 /// Most spawnable bindings one sequence may declare (v5).
 pub const MAX_SPAWNABLES: usize = 256;
@@ -984,6 +985,13 @@ pub struct Sequence {
     /// track's property had before the player first wrote it (v5, ADR-2948). Left out when `false`.
     #[serde(default, skip_serializing_if = "is_false")]
     pub restore_on_stop: bool,
+    /// Explicit length in seconds (v7, ADR-12509): when set, [`Sequence::duration`] is this value
+    /// instead of the latest key, section, marker or spawnable time. Shorter than the content crops
+    /// the sequence (sampling clamps to it, so the rest never plays); longer holds the last values
+    /// until it. Set by dragging the end of the sequence in the editor's timeline. `None` (left out
+    /// of a saved file) keeps the derived length of v6.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub length: Option<f32>,
 }
 
 /// `true` for `false` (a serde skip helper).
@@ -1072,6 +1080,7 @@ impl Default for Sequence {
             duration_cache: DurationCache::default(),
             spawnables: Vec::new(),
             restore_on_stop: false,
+            length: None,
         }
     }
 }
@@ -1151,6 +1160,11 @@ impl Sequence {
                     marker.name, marker.time
                 ));
             }
+        }
+        if let Some(length) = self.length
+            && !(length.is_finite() && length >= 0.0)
+        {
+            return invalid(format!("length {length} must be zero or more"));
         }
         if self.spawnables.len() > MAX_SPAWNABLES {
             return invalid(format!(
@@ -1582,6 +1596,8 @@ fn check_keys(
 /// as it did.
 /// v5 → v6 (ADR-8105) only adds a variant ([`Channel::Event`]) and the optional `locked` (default
 /// `false`), so a v5 document parses unchanged and the step only bumps the version.
+/// v6 → v7 (ADR-12509) only adds the optional `length` (default `None`: the derived length of v6),
+/// so a v6 document parses unchanged, plays the same and the step only bumps the version.
 fn sequence_migrations() -> &'static [VersionStep<Sequence>] {
     &[
         VersionStep {
@@ -1607,6 +1623,11 @@ fn sequence_migrations() -> &'static [VersionStep<Sequence>] {
         VersionStep {
             from: 5,
             to: 6,
+            migrate: |_| Ok(()),
+        },
+        VersionStep {
+            from: 6,
+            to: 7,
             migrate: |_| Ok(()),
         },
     ]
@@ -1710,7 +1731,7 @@ mod tests {
     fn a_v5_file_upgrades_to_v6_unchanged_and_v6_holds_event_tracks_and_locks() {
         let v5 = r#"(version: 5, tracks: [(name: "f", target: "ui", property: "opacity", keys: Float([(time: 0.0, value: 0.0)]))])"#;
         let upgraded = Sequence::from_ron(v5).expect("v5");
-        assert_eq!(upgraded.version, 6);
+        assert_eq!(upgraded.version, 7);
         assert!(!upgraded.tracks[0].locked);
         assert!(
             !upgraded.to_ron().expect("ron").contains("locked"),
@@ -1757,10 +1778,56 @@ mod tests {
             );
         }
         assert_eq!(
-            Sequence::from_ron("(version: 7)").expect_err("newer").code(),
+            Sequence::from_ron("(version: 8)").expect_err("newer").code(),
             "seq_version"
         );
-        assert_eq!(sequence_migration_sources(), [1, 2, 3, 4, 5]);
+        assert_eq!(sequence_migration_sources(), [1, 2, 3, 4, 5, 6]);
+    }
+
+    #[test]
+    fn v7_length_crops_or_extends_and_v6_files_keep_their_derived_length() {
+        let v6 = r#"(version: 6, tracks: [
+            (name: "fade", target: "ui", property: "opacity", keys: Float([(time: 0.0, value: 0.0), (time: 4.0, value: 1.0)])),
+        ], markers: [(name: "m", time: 3.0)])"#;
+        let seq = Sequence::from_ron(v6).expect("v6 loads");
+        assert_eq!(seq.version, 7);
+        assert_eq!(seq.length, None);
+        assert_eq!(seq.duration(), 4.0, "no length: the derived end, as in v6");
+        let text = seq.to_ron().expect("ron");
+        assert!(!text.contains("length"), "an unset length is left out: {text}");
+        let mut as_written: Sequence = ron::from_str(v6).expect("the same body");
+        as_written.version = SEQUENCE_FORMAT_VERSION;
+        assert_eq!(seq, as_written, "the migration changes nothing but the version");
+
+        // A shorter length crops: the duration is the length and sampling clamps to it.
+        let mut cropped = seq.clone();
+        cropped.length = Some(2.0);
+        assert_eq!(cropped.duration(), 2.0);
+        let frame = cropped.sample(3.5);
+        assert_eq!(frame.time, 2.0);
+        assert!(frame.finished);
+        assert_eq!(frame.values[0].value, crate::sequencer::ChannelValue::Float(0.5));
+        let text = cropped.to_ron().expect("ron");
+        assert!(text.contains("length: Some(2.0)"), "{text}");
+        let again = Sequence::from_ron(&text).expect("v7 round trip");
+        assert_eq!(again, cropped);
+        assert_eq!(again.to_ron().expect("ron"), text, "re-saving is byte-identical");
+
+        // A longer length holds the last values until it.
+        let mut longer = seq.clone();
+        longer.length = Some(6.0);
+        assert_eq!(longer.duration(), 6.0);
+        assert!(!longer.sample(5.0).finished);
+
+        for bad in [-1.0, f32::INFINITY, f32::NAN] {
+            let mut invalid = seq.clone();
+            invalid.length = Some(bad);
+            assert_eq!(
+                invalid.validate().expect_err("bad length").code(),
+                "seq_invalid",
+                "{bad}"
+            );
+        }
     }
 
     #[test]
@@ -1867,7 +1934,7 @@ mod tests {
             assert_eq!(TimeScaleMode::parse(mode.name()), Some(mode));
         }
         assert_eq!(TimeScaleMode::parse("tape"), None);
-        assert_eq!(sequence_migration_sources(), [1, 2, 3, 4, 5]);
+        assert_eq!(sequence_migration_sources(), [1, 2, 3, 4, 5, 6]);
     }
 
     #[test]
@@ -1973,8 +2040,8 @@ mod tests {
         assert!(fp.contains("time,value,ease,tangent,weights"), "{fp}");
         assert_eq!(
             sequence_migration_sources(),
-            vec![1, 2, 3, 4, 5],
-            "v1 -> v2 -> v3 -> v4 -> v5 -> v6"
+            vec![1, 2, 3, 4, 5, 6],
+            "v1 -> v2 -> v3 -> v4 -> v5 -> v6 -> v7"
         );
         assert!(
             fp.contains("source,min_distance,max_distance,rolloff,spatial_blend"),
@@ -2006,7 +2073,7 @@ mod tests {
     fn a_v1_file_migrates_to_the_current_version_with_the_same_meaning() {
         let seq = Sequence::from_ron(V1_FIXTURE).expect("v1 loads");
         assert_eq!(seq.version, SEQUENCE_FORMAT_VERSION);
-        assert_eq!(seq.version, 6);
+        assert_eq!(seq.version, 7);
         assert_eq!(seq.fps, 24.0);
         assert_eq!(seq.tracks.len(), 3);
         let Channel::Float(keys) = &seq.tracks[0].keys else {
@@ -2370,7 +2437,7 @@ mod tests {
         assert_eq!(as_written.version, 3);
         as_written.version = SEQUENCE_FORMAT_VERSION;
         assert_eq!(seq, as_written, "the migration changes nothing but the version");
-        assert_eq!(sequence_migration_sources(), vec![1, 2, 3, 4, 5]);
+        assert_eq!(sequence_migration_sources(), vec![1, 2, 3, 4, 5, 6]);
     }
 
     #[test]

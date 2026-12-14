@@ -128,3 +128,13 @@ A set can also store its origin (`.scatter.ron` v3, ADR-10530): `placement_origi
 (x, z), altitude_range: Some((lo, hi)))`. The field, the forest query, the HLOD cook and
 `terrain.scatter_colliders` (when its `anchor` is omitted) start from it; a v2 file reads as
 `MapEdge`.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+terrain.scatter
+terrain.set_scatter {"class": "gravel", "class_enabled": false}
+```

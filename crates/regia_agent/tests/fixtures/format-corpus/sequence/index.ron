@@ -35,7 +35,13 @@
             version: 6,
             file: "v6.seq.ron",
             origin: "handwritten as a v6 shape by work item w13-ui-seq-tracks (ADR-8105 row (c)); also the fuzz fixture seq-events.example.ron",
-            exercises: "the current version: v6 event tracks (with and without a payload, sequence-wide and bound), a locked Float track, a disabled event track",
+            exercises: "v6 event tracks (with and without a payload, sequence-wide and bound), a locked Float track, a disabled event track",
+        ),
+        (
+            version: 7,
+            file: "v7.seq.ron",
+            origin: "the v6 fixture with version 7 and a length; also the fuzz fixture seq-events.example.ron",
+            exercises: "the current version: v7 explicit length (ADR-12509) past the last key and marker, with the v6 shapes",
         ),
     ],
 )

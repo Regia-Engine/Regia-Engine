@@ -257,6 +257,7 @@ fn pass_capture_over_budget_records_what_fits_and_names_the_skipped_passes() {
     let request = PassCaptureRequest {
         passes: Vec::new(),
         budget_bytes: budget,
+        replay: None,
     };
     let session = CaptureSession::arm_with_passes(&mut renderer, &request).expect("arm");
     let expected = control.render_offscreen(&device, &scene).expect("control frame");

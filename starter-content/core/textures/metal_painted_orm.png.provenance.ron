@@ -1,0 +1,15 @@
+(
+    format_version: 1,
+    asset: "textures/metal_painted_orm.png",
+    origin: Generated(
+        generator: "regia_templates:texgen/metal_painted",
+        seed: 24074,
+        params_hash: "b3:034f6a3b39a56ecce8a200a8da6868daedbc7f867cfb3ade80982549baeadcaf",
+    ),
+    license: "CC0-1.0",
+    attribution_required: false,
+    attribution_text: None,
+    copyright_holder: Some("Sphenisca Regia LLC"),
+    created: "2026-12-02",
+    content_hash: "b3:a9a0bd6b9bc953154448e5ad6941a9682aec5024580ee122d9e3fcc488888c2f",
+)

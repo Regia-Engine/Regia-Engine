@@ -193,3 +193,15 @@ Code `F0002` with `data.reason`:
 
 - `net.interp_resync` (info): the clock resynced (fields `error_ms`, `frame_gap_ms`).
 - `net.interpolate_not_replicated` (error): `interpolate::<C>` for a component that is not replicated.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+net.anim_state {"entity": 4294967310}
+net.interpolation
+net.proxy_timeline {"entity": 4294967310}
+net.set_interp_delay {"ms": 100}
+```

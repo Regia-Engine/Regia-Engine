@@ -76,6 +76,10 @@ The gain is 0.9 of the ratio of the two 10–90 % widths. The 0.9 comes from the
 S-shaped ramp comes out narrower than the plain ratio says. The ramp is never narrower than 0.4
 texels, and the 0.5 contour stays where the filter drew it.
 
+Stochastic PCSS (shadow filter mode 5, [stochastic soft shadows](stochastic-soft-shadows.md))
+keeps this floor: its sun filter takes the same steepening, and a frame without temporal AA draws
+mode 4 itself.
+
 The constants were fitted per pixel on a CPU mirror of the filter, at every sub-texel position of
 the edge. The result is within 10 % of the disc's width for a disc radius from 0.6 texels up.
 Where the filter is already narrower than the disc (5 m and 20 m on that wall), mode 4 is mode 3

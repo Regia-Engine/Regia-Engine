@@ -293,12 +293,90 @@ is not affected: its requests come through the OS adapter, not the agent protoco
 | `invalid_value` | `value` is neither a number nor a string |
 | `keep_on_moved` | (`editor.a11y_tree`) a `keep_on` parameter: call `editor.a11y_keep_tree` |
 
+### `editor.a11y_speech`
+
+```json
+{ "method": "editor.a11y_speech", "params": {} }
+{ "method": "editor.a11y_speech", "params": { "since": 14 } }
+```
+
+What a screen reader says at each focus stop (ADR-13109). Whenever the tree's focus moves (a
+Tab, a click, a reader's `focus` request), the editor logs the stop the way the OS adapter hands
+it to the reader: the names of the panes and toolbars focus has just entered, then the focused
+node's spoken name, its role, its value and its states, comma separated. It keeps the last 256
+stops. A stop is logged only while the tree is built (a reader is connected, or
+`editor.a11y_keep_tree { on: true }` ran). Permission `read`; it changes nothing.
+
+```json
+{
+  "focus": { "seq": 15, "frame": 41, "node": 4415, "role": "SpinButton", "name": "translation x",
+             "within": ["Inspector"], "entered": [], "says": "translation x, spin button, 0" },
+  "entries": [
+    { "seq": 14, "frame": 39, "node": 4402, "role": "Button", "name": "Beacon",
+      "within": ["Inspector"], "entered": ["Inspector"], "says": "Inspector, pane. Beacon, button" },
+    { "seq": 15, "frame": 41, "node": 4415, "role": "SpinButton", "name": "translation x",
+      "within": ["Inspector"], "entered": [], "says": "translation x, spin button, 0" }
+  ],
+  "next": 16, "dropped": false
+}
+```
+
+`within` names the panes and toolbars that hold the stop, outermost first; `entered` the ones
+focus has just entered (the reader speaks those first). `since` is the previous answer's `next`: the answer then holds only the newer stops. `dropped`
+is true when stops between `since` and the oldest kept one were dropped. The words follow the
+OS adapters' naming rule (ADR-8587) and the role words readers use: `button`, `check box`,
+`edit text` (a text field; `blank` when empty), `spin button` and `slider` (with the number),
+`combo box` (with its value), `tab`, `menu item`, `pane`, `tool bar`. States: `checked` /
+`not checked` for a check box, `pressed` / `not pressed` for a toggle button, `selected`,
+`expanded` / `collapsed`, `read only`, `unavailable` (disabled).
+
+Password fields always contribute `protected` in place of their value, including when empty
+(ADR-13276). Password content is not copied into the modeled utterance or retained speech log.
+Direct `editor.a11y_tree` reads return `null` for a password node's `value` and `numeric_value`.
+
+| Code | When |
+|---|---|
+| `invalid_since` | `since` is not a whole number of 0 or more |
+
+An agent walks the editor as a reader user does: `editor.a11y_keep_tree { on: true }`, then Tab
+(the smoke harness's key input, or a test's raw input) and `editor.a11y_speech` after each frame.
+It is not speech: the pitch, timing and verbosity settings of a real reader are not modeled, and
+the owner's reader sessions (`docs/accessibility-review.md` § 10) stay the acceptance check.
+
 ### Tests (screen reader)
 
 ```sh
 cargo test -p regia_editor --lib a11y_bridge     # the shell's frame through the bridge, reader actions, names, the methods
 cargo test -p regia_platform --lib accesskit_waker   # the bridge wakes the host for a request
+cargo test -p regia_editor --lib a11y_reader     # the Tab walk through the shell and editor.a11y_speech
+cargo test -p regia_editor --lib linked_vector_toggle_names_follow_the_editor_language
 ```
+
+`a11y_reader_tab_walk_speaks_every_stop_of_the_shell` draws the default shell and presses Tab
+until focus comes back to the first stop, reading each stop from the speech log. It fails on a
+stop with no spoken name, a stop whose role a reader does not voice, two stops in one pane that
+sound the same, a Tab that does not move focus, and a walk that never comes back around; it
+also checks the walk enters the play toolbar, the Outliner, the Inspector and the Content
+browser. `a11y_reader_shift_tab_walks_the_same_stops_backwards` checks Shift+Tab reaches the
+same stops in reverse order, allowing a different starting stop in the cycle.
+`a11y_reader_agent_reports_evicted_stops` checks that an overflowing log reports dropped stops,
+resuming from a retained sequence returns the expected suffix, and idle frames add no stops.
+
+The walk's first run found the stops these names and rules now cover
+(`docs/evidence/editor-a11y-reader-sessions.md`):
+
+- The dock's own controls are named after their tab group's active tab: `Collapse the <group> tab group`,
+  `Close every tab in the <group> tab group`, `Scroll the <group> tabs` (its handle `Drag to scroll the <group>
+  tabs`), `Resize <a> and <b>` for the separator between two groups, and `Resize the <group> sections` for a
+  separator inside a panel (`a11y_bridge::name_dock_chrome`, from where each control sits in the groups
+  `workspaces::TabStrips::groups` records). Each group's **Hidden tabs** and **Add panel** buttons sit in a
+  toolbar named `<group> tab group`.
+- Each viewport overlay group is a toolbar named `<group> overlay`; its `::` drag grip takes drags but no
+  keyboard focus (the Layout menu moves a group from the keyboard).
+- The Outliner's rubber-band surface and the Content browser's box-select surface take the pointer but no
+  keyboard focus.
+- The Inspector's link toggle names its field: `Link scale components (scale together)`, `Unlink scale
+  components` while linked.
 
 `a11y_bridge_reader_operates_the_inspector_and_content_browser` draws the whole shell over a
 project, takes the tree the bridge would send, checks the named roles in the Inspector and
@@ -407,3 +485,96 @@ cargo test -p regia_editor --lib the_eight_tool_windows_open_apart_and_below_the
 cargo xtask editor-smoke --only 'scale200:*'
 cargo xtask editor-smoke --only 'light:*'
 ```
+
+## Keyboard focus ring (ADR-12734)
+
+Every focusable widget of the editor (menu bar entries, toolbar buttons, dock tabs, panel buttons,
+checkboxes, sliders, text fields, modal controls) draws a 2 px ring outside its interaction rectangle
+while it has focus, **only when that focus came from the keyboard**: Tab or Shift+Tab, an arrow key
+that moves focus (outside a text field), or a screen reader's focus request. A pointer press or a touch
+hides it, so a button held down or a text field clicked into shows no ring; the next Tab shows it
+again. Focus a panel gives on opening (no input yet) counts as keyboard. The ring is drawn in every
+look: Signal in a look with control outlines (Piercing Graphite, AMOLED Night, Paper, high contrast,
+the UI themes), the pressed outline `strong` in the classic look. `editor.a11y_contrast` measures that
+color on every surface at 3:1 (the `focus on ...` rows). The ring is `regia_editor::focus_visible`; the
+shell draws it once per frame after the modals (or after the project browser when no project is open),
+on the focused widget's own layer.
+
+### `editor.focus_ring`
+
+Read-only: the ring after the last editor frame.
+
+```json
+{ "method": "editor.focus_ring", "params": {} }
+```
+
+```json
+{
+  "visible": true,
+  "last_input": "keyboard",
+  "focused": { "id": 1234567890, "rect": [8.0, 4.0, 52.0, 28.0], "text_field": false },
+  "ring": { "rect": [8.0, 4.0, 52.0, 28.0], "color": "#ffffffff", "width": 2.0 }
+}
+```
+
+| Key | Meaning |
+|---|---|
+| `visible` | the ring shows for the focused widget |
+| `last_input` | `"keyboard"` or `"pointer"`: how focus last moved |
+| `focused` | the focused widget (egui id, interaction rect `[x0, y0, x1, y1]` in points, `text_field`), or `null` |
+| `ring` | the ring drawn (`rect`, `color` `#rrggbbaa`, `width` points), or `null` when hidden or nothing has focus |
+
+To move focus as a screen reader does, send the `focus` action through `editor.a11y_action` and
+read `editor.focus_ring` after the next frame. A Tab moves focus at the end of the frame that read
+it, so the ring is on the new widget one frame later.
+
+### Tests (focus ring)
+
+```sh
+cargo test -p regia_editor --test focus_ring_keyboard
+cargo test -p regia_editor --lib focus_visible::
+```
+
+`keyboard_focus_shows_the_ring_on_every_focus_stop` tabs through the default layout in six looks
+(at least 20 distinct stops each) and fails on any stop without the ring;
+`pointer_focus_shows_no_ring_and_tab_brings_it_back` presses a control and clicks into a text field
+(no ring) and then tabs (ring).
+
+## Field documentation, shortcut capture and the candidate window (ADR-13934)
+
+An Inspector field's AccessKit description is its property documentation: the `@Tooltip` text when
+that attribute is set, otherwise the first paragraph of the field's doc comment. The field label
+and the value widget (number, checkbox, text) carry that description. A field with neither has no
+description, and a nested field does not keep its parent's. Reading the description does not edit
+the document.
+
+Each node of `editor.a11y_tree` includes `description` (a string, or `null` when the node has
+none). `editor.a11y_speech` appends a non-blank description to `says`, after the states. No new
+method and no new error code. The method list and the parameter snapshot are unchanged.
+
+The shortcut capture button is labeled "Press a key…", and "Press a key… (Escape cancels)" while
+it is listening. While it is listening, its description says that it is listening and that Escape
+leaves without changing the binding.
+
+The editor places the input-method candidate window on the text caret, in physical pixels, at
+least one pixel on each side. A caret that has no height uses the field rectangle. While a
+composition is open, Backspace and Delete edit that composition and leave the committed text
+alone; holding Control or Alt clears the composition. Those presses are not edits of the field.
+
+### Tests (field docs and IME)
+
+```sh
+cargo test -p regia_editor --lib a11_
+cargo test -p regia_ui --test text_input a11_
+```
+
+`a11_inspector_field_documentation_is_the_accessible_description` reads the description of a
+documented number field and of a field with no documentation, and checks that a modeled reader
+speaks the documentation without pushing an undo entry.
+`a11_reader_announces_a_description_after_the_states` checks the spoken order and that a blank
+description is skipped. `a11_shortcut_capture_announces_listening_and_how_to_leave` starts capture
+from the keyboard and reads the focused node's description.
+`a11_ime_candidate_window_uses_the_caret_rect` and
+`a11_ime_candidate_window_uses_the_field_when_the_caret_has_no_height` pin the rectangle.
+`a11_backspace_and_delete_while_composing_leave_the_committed_text` edits a composition with
+Backspace, Delete and Control+Backspace.

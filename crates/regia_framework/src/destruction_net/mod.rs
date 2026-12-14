@@ -84,6 +84,31 @@ pub const MAX_SNAPSHOT_PARTS_PER_TICK: u32 = 16;
 /// for a snapshot.
 const MAX_PENDING_ITEMS: usize = 1 << 16;
 
+/// Pattern tag used by runtime-generated foliage debris assets (spec 141 § 10.3): these are
+/// not pre-cooked on disk, so the server ships their validated definition inline before any
+/// snapshot or stream op referencing their [`asset_key`].
+const FOLIAGE_DEBRIS_PATTERN_ID: &str = "foliage_debris";
+
+/// Whether `asset` is a runtime-generated single-chunk debris asset that the server must ship
+/// inline to clients so their destruction stream does not stall on an unknown key.
+fn is_inline_asset(asset: &DestructibleAsset) -> bool {
+    asset.pattern_id.as_deref() == Some(FOLIAGE_DEBRIS_PATTERN_ID)
+        && asset.source.is_none()
+        && asset.fracture_seed.is_none()
+        && asset.replaces_stage.is_none()
+        && asset.meshes.is_none()
+        && asset.outer_material.is_none()
+        && asset.inner_material.is_none()
+        && asset.bonds.is_empty()
+        && asset.load.is_none()
+        && !asset.chunks.is_empty()
+        && asset.chunks.len() <= wire::MAX_INLINE_ASSET_CHUNKS
+        && asset
+            .chunks
+            .iter()
+            .all(|c| c.lods.len() <= wire::MAX_INLINE_CHUNK_LODS)
+}
+
 /// The name both sides know an asset by: FNV-1a 64 of its `.destructible.ron` text, so equal
 /// content has equal keys on every platform.
 #[must_use]
@@ -249,6 +274,8 @@ struct PeerState {
     gain_id: Option<DestructibleId>,
     /// Pieces of `gain_id` not sent yet.
     gain_rest: VecDeque<WireInstance>,
+    /// Runtime inline asset keys already sent to this peer.
+    sent_assets: BTreeSet<u64>,
 }
 
 /// A snapshot on its way to one peer. Its stream waits on the server until the last part is out.
@@ -311,6 +338,8 @@ pub struct DestructionNet {
     pub config: DestructionNetConfig,
     stats: DestructionNetStats,
     assets: BTreeMap<u64, Arc<DestructibleAsset>>,
+    /// Keys of runtime-generated debris assets that the server ships inline to peers.
+    inline_assets: BTreeSet<u64>,
     /// Keys by `Arc` address, for the `Arc`s in `assets`, which keep those addresses alive.
     key_of: HashMap<usize, u64>,
     server: ServerSide,
@@ -542,6 +571,9 @@ pub fn destruction_net_server(
             continue;
         }
         let asset = net.register_asset(inst.asset().clone());
+        if is_inline_asset(inst.asset()) {
+            net.inline_assets.insert(asset);
+        }
         net.server.announced.insert(
             id,
             Announced {
@@ -662,6 +694,41 @@ pub fn destruction_net_server(
                 (parts, None)
             };
             let next_op = net.server.next_op;
+            let mut missing_inline = Vec::new();
+            {
+                let sent = net.server.peers.entry(peer).or_default();
+                for part in parts.iter() {
+                    for inst in &part.instances {
+                        if net.inline_assets.contains(&inst.asset)
+                            && !sent.sent_assets.contains(&inst.asset)
+                            && !missing_inline.contains(&inst.asset)
+                        {
+                            missing_inline.push(inst.asset);
+                        }
+                    }
+                }
+            }
+            let mut inline_ok = true;
+            for key in missing_inline {
+                if let Some(asset) = net.assets.get(&key).cloned() {
+                    net.stats.messages_sent += 1;
+                    if sender
+                        .send_session_to_peer(peer, DestructionMessage::Asset(asset))
+                        .is_err()
+                    {
+                        net.stats.send_errors += 1;
+                        inline_ok = false;
+                        break;
+                    }
+                    if let Some(state) = net.server.peers.get_mut(&peer) {
+                        state.sent_assets.insert(key);
+                    }
+                }
+            }
+            if !inline_ok {
+                net.server.resync_wanted.insert(peer);
+                continue;
+            }
             let state = net.server.peers.entry(peer).or_default();
             state.sync = state.sync.wrapping_add(1);
             state.cursor = next_op;
@@ -1165,7 +1232,38 @@ fn send_stream(
                 state.last_check_tick = net.server.ticks;
             }
         }
-        for batch in out.finish() {
+        let batches = out.finish();
+        let mut send_assets = Vec::new();
+        for batch in &batches {
+            for op in &batch.ops {
+                let key = match op {
+                    WireOp::Define { asset, .. } => Some(*asset),
+                    WireOp::Instance { instance, .. } => Some(instance.asset),
+                    _ => None,
+                };
+                if let Some(key) = key
+                    && net.inline_assets.contains(&key)
+                    && !state.sent_assets.contains(&key)
+                    && !send_assets.contains(&key)
+                {
+                    send_assets.push(key);
+                }
+            }
+        }
+        for key in send_assets {
+            if let Some(asset) = net.assets.get(&key).cloned() {
+                net.stats.messages_sent += 1;
+                if sender
+                    .send_session_to_peer(peer, DestructionMessage::Asset(asset))
+                    .is_err()
+                {
+                    net.stats.send_errors += 1;
+                } else {
+                    state.sent_assets.insert(key);
+                }
+            }
+        }
+        for batch in batches {
             net.stats.messages_sent += 1;
             if sender
                 .send_session_to_peer(peer, DestructionMessage::Stream(batch))
@@ -1431,6 +1529,10 @@ fn receive(net: &mut DestructionNet, message: &DestructionMessage) {
                 client.phase = ClientPhase::Live;
                 client.pending.push_front(ClientItem::Snapshot(instances, header));
             }
+        }
+        DestructionMessage::Asset(asset) => {
+            net.register_asset(Arc::clone(asset));
+            return;
         }
     }
     if client.pending.len() > MAX_PENDING_ITEMS {

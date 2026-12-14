@@ -994,6 +994,12 @@ pub struct ScatterField {
     /// Bumped by every toggle (whole field or a class): the contact map rebuilds on change.
     state_generation: u64,
     tile_budget: usize,
+    /// Most queued re-sit tiles one [`Self::resit_step`] places again ([`Self::set_resit_budget`]);
+    /// `usize::MAX` (the default) re-sits every touched tile inside [`Self::heights_changed`].
+    resit_budget: usize,
+    /// Resident tiles under a height edit not placed again yet, in (class, row, column) order
+    /// without duplicates.
+    resit_queue: Vec<TileKey>,
     last_eye: Option<[f32; 3]>,
     /// Instances emitted by the last collect (capacity hint).
     last_emitted: std::sync::atomic::AtomicUsize,
@@ -1266,6 +1272,8 @@ impl ScatterField {
             seat_epoch: 0,
             state_generation: 0,
             tile_budget: usize::MAX,
+            resit_budget: usize::MAX,
+            resit_queue: Vec::new(),
             last_eye: None,
             last_emitted: std::sync::atomic::AtomicUsize::new(0),
             scratch_wanted: Vec::new(),
@@ -1350,6 +1358,7 @@ impl ScatterField {
         });
         self.pending.clear();
         self.tiles.clear();
+        self.resit_queue.clear();
         self.order.clear();
         self.order_dirty = true;
         self.state_generation += 1;
@@ -1390,6 +1399,10 @@ impl ScatterField {
         if self.order_dirty {
             let tiles = &self.tiles;
             self.order.retain(|key| tiles.contains_key(key));
+        }
+        if !self.resit_queue.is_empty() {
+            let tiles = &self.tiles;
+            self.resit_queue.retain(|key| tiles.contains_key(key));
         }
         self.painted = next;
         self.state_generation += 1;
@@ -1446,6 +1459,34 @@ impl ScatterField {
     /// first); the rest wait for later updates. Unlimited by default.
     pub fn set_tile_budget(&mut self, tiles: usize) {
         self.tile_budget = tiles.max(1);
+    }
+
+    /// Caps how many tiles one [`Self::resit_step`] places again after height edits (ADR-12625):
+    /// [`Self::heights_changed`] then only writes the heights and queues the resident tiles
+    /// under the edit, and each `resit_step` re-sits at most `tiles` of them (nearest the last
+    /// [`Self::update`] eye first), so an edit touching `T` tiles finishes after `ceil(T / tiles)`
+    /// steps. Until its tile is placed again an instance keeps its old matrix. The instances
+    /// after the last step are the ones an unbudgeted re-sit gives, bit for bit: placement is
+    /// a pure function of the tile and the current heights. `usize::MAX` (the default) re-sits
+    /// every touched tile inside `heights_changed`, as before; 0 reads as 1.
+    pub fn set_resit_budget(&mut self, tiles: usize) {
+        self.resit_budget = tiles.max(1);
+        if self.resit_budget == usize::MAX {
+            self.finish_resit();
+        }
+    }
+
+    /// The re-sit budget in effect ([`Self::set_resit_budget`]).
+    #[must_use]
+    pub fn resit_budget(&self) -> usize {
+        self.resit_budget
+    }
+
+    /// Resident tiles under earlier height edits still waiting for [`Self::resit_step`] (an
+    /// evicted tile leaves the queue: it is placed from the edited heights when it comes back).
+    #[must_use]
+    pub fn resit_queued(&self) -> usize {
+        self.resit_queue.len()
     }
 
     /// Background streaming (default on): tiles one tile side beyond a class's fade range are
@@ -1950,6 +1991,10 @@ impl ScatterField {
         });
         self.order_dirty |= evicted_active;
         stats.evicted_tiles = (before - self.tiles.len()) as u32;
+        if stats.evicted_tiles > 0 && !self.resit_queue.is_empty() {
+            let tiles = &self.tiles;
+            self.resit_queue.retain(|key| tiles.contains_key(key));
+        }
         self.pending.retain(|key, _| keep(key, false));
         if self.background {
             prefetch.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -1995,6 +2040,8 @@ impl ScatterField {
     /// cut, an evidence shot); a moving camera keeps calling [`Self::update`], which never
     /// waits for impostor-only tiles.
     pub fn settle_streaming(&mut self, eye: [f32; 3]) -> ScatterStreamStats {
+        // A still frame shows every queued re-sit done (ADR-12625).
+        self.finish_resit();
         let mut total = self.update(eye);
         while !self.pending.is_empty() {
             for (key, task) in std::mem::take(&mut self.pending) {
@@ -2055,9 +2102,13 @@ impl ScatterField {
     /// samples in place: the whole map is copied once, on the first edit, only while the host
     /// still shares the map the field was built from ([`ScatterResitStats::heights_copied_bytes`]).
     ///
+    /// Under a re-sit budget ([`Self::set_resit_budget`], ADR-12625) the heights are written and
+    /// the touched tiles queued here, and [`Self::resit_step`] places them again over the next
+    /// frames; the returned `tiles_touched`, `tiles_rebuilt` and `instances_resat` are then 0.
+    ///
     /// Called by [`crate::resit_runtime_scatter`] for every [`crate::TerrainHeightsChanged`];
-    /// a host driving its own field calls it per message. A `map` of another grid or an empty
-    /// `rect` does nothing.
+    /// a host driving its own field calls it per message (and, under a budget, `resit_step` once
+    /// per frame). A `map` of another grid or an empty `rect` does nothing.
     pub fn heights_changed(
         &mut self,
         map: &TerrainMap,
@@ -2128,26 +2179,117 @@ impl ScatterField {
         let normal_reach = gx.max(gz);
         self.pending.retain(|key, _| !tile_meets(key, normal_reach));
         stats.pending_dropped = (before - self.pending.len()) as u32;
-        let mut keys: Vec<TileKey> = self
-            .tiles
-            .keys()
-            .copied()
-            .filter(|k| tile_meets(k, normal_reach))
-            .collect();
-        keys.sort_by_key(|k| (k.class, k.tz, k.tx));
+        let queued = self.resit_queue.len();
+        self.resit_queue
+            .extend(self.tiles.keys().copied().filter(|k| tile_meets(k, normal_reach)));
         drop(heights);
+        if self.resit_queue.len() > queued {
+            // A tile under several edits is placed again once, from the latest heights.
+            self.resit_queue.sort_by_key(|k| (k.class, k.tz, k.tx));
+            self.resit_queue.dedup();
+        }
+        if self.resit_budget == usize::MAX {
+            let done = self.finish_resit();
+            stats.tiles_touched = done.tiles_touched;
+            stats.tiles_rebuilt = done.tiles_rebuilt;
+            stats.instances_resat = done.instances_resat;
+        }
+        stats
+    }
+
+    /// Places again up to the re-sit budget's worth of the tiles queued by
+    /// [`Self::heights_changed`] ([`Self::set_resit_budget`], ADR-12625), nearest the last
+    /// [`Self::update`] eye first (ties and a field never updated in (class, row, column)
+    /// order). Call it once per frame while [`Self::resit_queued`] is not 0;
+    /// [`crate::resit_runtime_scatter`] does. With parallel collect on, the tiles of one step are
+    /// placed on the compute pool (the calling thread works too); the result is the same.
+    /// `tiles_touched` counts the tiles placed again; `tiles_resident` the resident tiles.
+    pub fn resit_step(&mut self) -> ScatterResitStats {
+        let budget = self.resit_budget;
+        self.resit_tiles(budget)
+    }
+
+    /// Places again every tile still queued by [`Self::heights_changed`], whatever the budget
+    /// (a level load, a camera cut, a still frame). [`Self::settle_streaming`] calls it.
+    pub fn finish_resit(&mut self) -> ScatterResitStats {
+        self.resit_tiles(usize::MAX)
+    }
+
+    /// Takes up to `limit` resident queued tiles (nearest the last eye first) and places them
+    /// again from the current heights.
+    fn resit_tiles(&mut self, limit: usize) -> ScatterResitStats {
+        let mut stats = ScatterResitStats {
+            tiles_resident: self.tiles.len() as u32,
+            ..ScatterResitStats::default()
+        };
+        {
+            let tiles = &self.tiles;
+            self.resit_queue.retain(|key| tiles.contains_key(key));
+        }
+        if self.resit_queue.is_empty() {
+            return stats;
+        }
+        let _span = tracing::info_span!(target: "regia_terrain", "scatter_resit_step").entered();
+        let keys: Vec<TileKey> = if limit >= self.resit_queue.len() {
+            std::mem::take(&mut self.resit_queue)
+        } else {
+            let mut by_distance: Vec<(f32, TileKey)> = self
+                .resit_queue
+                .iter()
+                .map(|key| {
+                    let d = self.last_eye.map_or(0.0, |eye| {
+                        let ci = usize::from(key.class);
+                        tile_distance(
+                            eye,
+                            key.tx,
+                            key.tz,
+                            self.classes[ci].tile_side,
+                            self.ctx.grids[ci].corner,
+                        )
+                    });
+                    (d, *key)
+                })
+                .collect();
+            by_distance.sort_by(|a, b| {
+                a.0.total_cmp(&b.0)
+                    .then((a.1.class, a.1.tz, a.1.tx).cmp(&(b.1.class, b.1.tz, b.1.tx)))
+            });
+            let mut taken: Vec<TileKey> = by_distance[..limit].iter().map(|(_, k)| *k).collect();
+            taken.sort_by_key(|k| (k.class, k.tz, k.tx));
+            self.resit_queue.retain(|key| {
+                taken
+                    .binary_search_by_key(&(key.class, key.tz, key.tx), |k| (k.class, k.tz, k.tx))
+                    .is_err()
+            });
+            taken
+        };
+        // Placement is pure per tile, so the tiles of one step may be placed on any thread; the
+        // results are merged below in (class, row, column) order.
+        let placed: Vec<Tile> = if self.parallel && keys.len() > 1 {
+            let (ctx, painted) = (&self.ctx, &self.painted);
+            let span = tracing::Span::current();
+            regia_core::tasks::scope(|scope| {
+                for key in &keys {
+                    let span = span.clone();
+                    scope.spawn(async move { span.in_scope(|| place_tile(ctx, painted, *key)) });
+                }
+            })
+        } else {
+            keys.iter()
+                .map(|key| place_tile(&self.ctx, &self.painted, *key))
+                .collect()
+        };
         // KI-WD-005 (ADR-10219): a touched tile is placed again from the edited heights, so every
         // instance in it is what a placement after the edit gives, bit for bit: the contact
         // height, and also the tilt toward the new ground normal and the sink a slope adds (a
         // vertical move kept the old ones), and the placement rules on the new slope. Placement
         // is deterministic per (class, cell), so an instance whose ground did not change keeps
         // its matrix bit for bit; the tile keeps its seat and LOD state for those.
-        for key in keys {
+        for (key, mut fresh) in keys.into_iter().zip(placed) {
             let Some(tile) = self.tiles.get_mut(&key) else {
                 continue;
             };
             stats.tiles_touched += 1;
-            let mut fresh = place_tile(&self.ctx, &self.painted, key);
             let same_set = fresh.instances.len() == tile.instances.len()
                 && fresh
                     .instances
@@ -4136,6 +4278,195 @@ mod tests {
         let again = f.heights_changed(&edited, &band.rect);
         assert_eq!(again.instances_resat, 0);
         assert_eq!(f.instance_models(), after);
+    }
+
+    /// The resident instances' model matrices as raw bits (a bit-for-bit comparison).
+    fn model_bits(f: &ScatterField) -> Vec<u32> {
+        f.instance_models()
+            .iter()
+            .flatten()
+            .flatten()
+            .map(|v| v.to_bits())
+            .collect()
+    }
+
+    /// Two fields on the same map and eye, background placement off: one re-sits at once, the
+    /// other under `budget` tiles a step.
+    fn resit_pair(budget: usize) -> (Arc<TerrainMap>, ScatterField, ScatterField) {
+        let map = crater_field_map();
+        let make = || {
+            let mut f = ScatterField::new(&set(), ScatterSource::new(Arc::clone(&map)), &library(), 1)
+                .expect("field");
+            f.set_background_streaming(false);
+            f.update([0.0, 12.0, 0.0]);
+            f
+        };
+        let (at_once, mut budgeted) = (make(), make());
+        budgeted.set_resit_budget(budget);
+        (map, at_once, budgeted)
+    }
+
+    /// ADR-12625: under a budget of N tiles a step, an edit touching T tiles is placed again
+    /// over ceil(T / N) steps, no step places more than N, the edit call itself places none,
+    /// and the instances after the last step equal the all-at-once re-sit's bit for bit.
+    #[test]
+    fn a_budgeted_resit_spreads_the_tiles_and_lands_on_the_same_instances() {
+        const N: usize = 2;
+        let (map, mut at_once, mut budgeted) = resit_pair(N);
+        let before = budgeted.instance_models();
+        let mut edited = (*map).clone();
+        let band = crater_band(&map, 29, 29);
+        band.apply(&mut edited).expect("same grid");
+        let all = at_once.heights_changed(&edited, &band.rect);
+        let tiles = all.tiles_touched as usize;
+        assert!(
+            tiles > N,
+            "the crater touches more tiles than one step takes: {all:?}"
+        );
+        assert_eq!(at_once.resit_queued(), 0, "unbudgeted: nothing is left queued");
+        let queued = budgeted.heights_changed(&edited, &band.rect);
+        assert_eq!(
+            (queued.tiles_touched, queued.tiles_rebuilt, queued.instances_resat),
+            (0, 0, 0),
+            "the edit only queues: {queued:?}"
+        );
+        assert_eq!(budgeted.resit_queued(), tiles);
+        assert_eq!(budgeted.instance_models(), before, "nothing moves before a step");
+        let (mut steps, mut resat, mut rebuilt) = (0usize, 0u32, 0u32);
+        while budgeted.resit_queued() > 0 {
+            let step = budgeted.resit_step();
+            assert!(step.tiles_touched as usize <= N, "step {steps}: {step:?}");
+            assert!(step.tiles_touched > 0, "a step with tiles queued places some");
+            resat += step.instances_resat;
+            rebuilt += step.tiles_rebuilt;
+            steps += 1;
+            if steps == 1 {
+                assert_ne!(
+                    budgeted.instance_models(),
+                    at_once.instance_models(),
+                    "one step does not finish the crater"
+                );
+            }
+            budgeted.update([0.0, 12.0, 0.0]);
+        }
+        assert_eq!(steps, tiles.div_ceil(N));
+        assert_eq!((resat, rebuilt), (all.instances_resat, all.tiles_rebuilt));
+        assert_eq!(
+            model_bits(&budgeted),
+            model_bits(&at_once),
+            "the final instances, bit for bit"
+        );
+        assert_eq!(budgeted.instance_grounds(), at_once.instance_grounds());
+        assert_eq!(
+            budgeted.resit_step(),
+            ScatterResitStats {
+                tiles_resident: all.tiles_resident,
+                ..ScatterResitStats::default()
+            }
+        );
+    }
+
+    /// ADR-12625: edits that overlap before the queue drains place each tile once, from the
+    /// latest heights, and end on the instances of re-siting after every edit.
+    #[test]
+    fn overlapping_edits_under_a_budget_place_each_tile_once() {
+        let (map, mut at_once, mut budgeted) = resit_pair(1);
+        let mut edited = (*map).clone();
+        let first = crater_band(&map, 29, 29);
+        first.apply(&mut edited).expect("same grid");
+        let one = edited.clone();
+        let second = crater_band(&edited, 31, 30);
+        second.apply(&mut edited).expect("same grid");
+        at_once.heights_changed(&one, &first.rect);
+        at_once.heights_changed(&edited, &second.rect);
+        budgeted.heights_changed(&one, &first.rect);
+        let after_first = budgeted.resit_queued();
+        budgeted.heights_changed(&edited, &second.rect);
+        let queued = budgeted.resit_queued();
+        assert!(queued >= after_first, "{queued} < {after_first}");
+        let mut steps = 0;
+        while budgeted.resit_queued() > 0 {
+            assert_eq!(budgeted.resit_step().tiles_touched, 1);
+            steps += 1;
+        }
+        assert_eq!(steps, queued, "each queued tile is placed once");
+        assert_eq!(budgeted.instance_models(), at_once.instance_models());
+    }
+
+    /// ADR-12625: a queued tile that is evicted leaves the queue (it is placed from the edited
+    /// heights when it streams back in), `settle_streaming` and `finish_resit` drain the queue,
+    /// and setting the budget back to unlimited finishes the queue at once.
+    #[test]
+    fn queued_resits_leave_with_their_tiles_and_drain_on_settle() {
+        let (map, mut at_once, mut budgeted) = resit_pair(1);
+        let mut edited = (*map).clone();
+        let band = crater_band(&map, 29, 29);
+        band.apply(&mut edited).expect("same grid");
+        at_once.heights_changed(&edited, &band.rect);
+        budgeted.heights_changed(&edited, &band.rect);
+        assert!(budgeted.resit_queued() > 1);
+        budgeted.settle_streaming([0.0, 12.0, 0.0]);
+        assert_eq!(budgeted.resit_queued(), 0);
+        assert_eq!(budgeted.instance_models(), at_once.instance_models());
+
+        let (map, mut at_once, mut budgeted) = resit_pair(1);
+        let mut edited = (*map).clone();
+        band.apply(&mut edited).expect("same grid");
+        at_once.heights_changed(&edited, &band.rect);
+        budgeted.heights_changed(&edited, &band.rect);
+        budgeted.set_resit_budget(usize::MAX);
+        assert_eq!(budgeted.resit_queued(), 0);
+        assert_eq!(budgeted.instance_models(), at_once.instance_models());
+
+        // The eye leaves for good: every queued tile is evicted, the queue empties without a
+        // step, and the tiles placed on the way back stand on the edited ground.
+        let (map, mut at_once, mut budgeted) = resit_pair(1);
+        let mut edited = (*map).clone();
+        band.apply(&mut edited).expect("same grid");
+        at_once.heights_changed(&edited, &band.rect);
+        budgeted.heights_changed(&edited, &band.rect);
+        assert!(budgeted.resit_queued() > 0);
+        budgeted.update([0.0, 12.0, 480.0]);
+        assert!(
+            budgeted.instance_grounds().iter().all(|g| g[2] > 100.0),
+            "the crater tiles are evicted"
+        );
+        assert_eq!(budgeted.resit_queued(), 0, "evicted tiles leave the queue");
+        budgeted.update([0.0, 12.0, 0.0]);
+        // Near the crater the returned tiles equal the at-once re-sit of a field that never left.
+        let near = |f: &ScatterField| -> Vec<[[f32; 4]; 4]> {
+            f.instance_grounds()
+                .into_iter()
+                .zip(f.instance_models())
+                .filter(|(g, _)| g[2] < 100.0)
+                .map(|(_, m)| m)
+                .collect()
+        };
+        let home = near(&at_once);
+        assert!(!home.is_empty());
+        assert_eq!(near(&budgeted), home);
+        // The at-once field makes the same trip, so both also hold the same far tiles that are
+        // still resident on the way back.
+        at_once.update([0.0, 12.0, 480.0]);
+        at_once.update([0.0, 12.0, 0.0]);
+        assert_eq!(budgeted.instance_models(), at_once.instance_models());
+    }
+
+    /// ADR-12625: with parallel placement off the step gives the same instances.
+    #[test]
+    fn a_serial_resit_step_matches_the_parallel_one() {
+        let (map, mut parallel, mut serial) = resit_pair(3);
+        serial.set_parallel_collect(false);
+        parallel.set_resit_budget(3);
+        let mut edited = (*map).clone();
+        let band = crater_band(&map, 29, 29);
+        band.apply(&mut edited).expect("same grid");
+        parallel.heights_changed(&edited, &band.rect);
+        serial.heights_changed(&edited, &band.rect);
+        while parallel.resit_queued() > 0 || serial.resit_queued() > 0 {
+            assert_eq!(parallel.resit_step(), serial.resit_step());
+            assert_eq!(model_bits(&parallel), model_bits(&serial));
+        }
     }
 
     /// A tile placed after an edit stands on the edited ground, and an edit far from every

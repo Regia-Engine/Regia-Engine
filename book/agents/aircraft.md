@@ -153,3 +153,14 @@ model takes its sines, cosines, arc functions, powers and exponentials from `reg
 libm, whose last bit differs between glibc, bionic and Apple's libm, so Linux, Windows, macOS and Android runs agree bit
 for bit (ADR-10910; `aero::tests::the_flight_model_calls_no_platform_libm` keeps it that way). Without
 `AircraftPlugin`, nothing in the physics schedule changes.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+physics.aircraft {"entity": 4294967310}
+physics.aircraft_config_check {"ron": "(format_version: 1, name: \"trainer\", config: ())"}
+physics.aircraft_input {"brakes": 0.0, "entity": 4294967310, "pitch": 0.2, "throttle": 1.0}
+```

@@ -479,6 +479,8 @@ impl MappingView {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct HostCheckReport {
+    /// Optional game-measured CPU headroom and manual LAN forwarding advice.
+    pub advice: Option<HostingAdvice>,
     /// The port mapping, once one was granted.
     pub mapping: Option<MappingView>,
     /// Why there is no mapping: `port_map_refused`, `port_map_unavailable`, `port_map_off`, or
@@ -503,6 +505,7 @@ pub struct HostCheckReport {
 impl Default for HostCheckReport {
     fn default() -> Self {
         Self {
+            advice: None,
             mapping: None,
             mapping_error: None,
             reachable: Reachability::NoMapping.as_str().to_owned(),
@@ -530,6 +533,61 @@ impl Default for HostCheckConfig {
         Self {
             per_client_bytes_per_second: 262_144,
             measure_uplink: true,
+        }
+    }
+}
+
+/// A game-measured representative simulation tick cost on one lobby machine.
+/// Measure the same workload on every peer; zero means unavailable. This is advice only,
+/// never an admission or host-migration decision (ADR-11296).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CpuSample {
+    /// The lobby display name (sanitize it for display as other lobby names).
+    pub name: String,
+    /// Representative tick duration, microseconds, measured by the game.
+    pub tick_us: u64,
+}
+
+/// CPU headroom and manual forwarding guidance, optionally published by the game.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostingAdvice {
+    /// Whether the host's measured tick fits the game's CPU budget; `None` means unknown.
+    pub cpu_ok: Option<bool>,
+    /// Strongest measured machine faster than the current host when it is weak.
+    pub suggested_host: Option<String>,
+    /// Concrete LAN endpoint to forward UDP to, never a wildcard address.
+    pub forward_to: Option<String>,
+}
+
+impl HostingAdvice {
+    /// Compares representative tick costs against `budget_us` (including the headroom the
+    /// game wants to reserve). Names break ties in ascending order. Zero budget disables
+    /// CPU advice; unknown samples cannot win. `lan` should be the interface address toward
+    /// the gateway, obtainable with `nat::host_candidate_addrs` using the gateway as target.
+    pub fn assess(host: &str, machines: &[CpuSample], budget_us: u64, lan: Option<SocketAddr>) -> Self {
+        let host_cost = machines
+            .iter()
+            .find(|m| m.name == host && m.tick_us > 0)
+            .map(|m| m.tick_us);
+        let cpu_ok = host_cost.filter(|_| budget_us > 0).map(|cost| cost <= budget_us);
+        let suggested_host = if cpu_ok == Some(false) {
+            machines
+                .iter()
+                .filter(|m| m.name != host && m.tick_us > 0 && host_cost.is_some_and(|cost| m.tick_us < cost))
+                .min_by(|a, b| a.tick_us.cmp(&b.tick_us).then_with(|| a.name.cmp(&b.name)))
+                .map(|m| m.name.clone())
+        } else {
+            None
+        };
+        let forward_to = lan
+            .filter(|a| {
+                a.port() != 0 && !a.ip().is_unspecified() && !a.ip().is_loopback() && !a.ip().is_multicast()
+            })
+            .map(|a| a.to_string());
+        Self {
+            cpu_ok,
+            suggested_host,
+            forward_to,
         }
     }
 }

@@ -11,14 +11,21 @@
 
 pub mod contact_sheet;
 pub mod dcc_feed;
-pub mod distribution;
-pub mod key_track;
+pub use regia_project_upgrade::distribution;
+pub use regia_project_upgrade::key_track;
 pub mod lobby_hub_args;
 pub mod new_project;
 pub mod play_install;
-pub mod session;
+pub use regia_project_upgrade::session;
 
 // Shipping package audit (ADR-8062).
 pub mod package_hygiene;
 // Windows Authenticode signing for `regia package --sign` (ADR-10416).
 pub mod windows_sign;
+// Whether a package links the media codecs: off by default, `media-codecs` opts in (FI-31, ADR-11474).
+pub mod package_codecs;
+
+// Physical input backend and bounded log-driven feedback (ADR-12145).
+pub mod play_physical;
+// The browser game package: `regia.web_package/1`, budgets, header recipes (spec 141 § 2, ADR-11454).
+pub mod web_package;

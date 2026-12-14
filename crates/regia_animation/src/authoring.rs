@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! The `.animedit.ron` authoring sidecar (format v1): what the editor's clip viewer, curve
+//! The `.animedit.ron` authoring sidecar (format v2): what the editor's clip viewer, curve
 //! editor and skeleton viewer author on top of imported animation.
 //!
 //! Clips and skeletons come from glTF import, so editor-authored data — notifies, named float
@@ -18,8 +18,9 @@ use crate::clip::{AnimationClip, NamedCurve, Notify, PropertyTrack, RootMotionMo
 use crate::curve::Curve;
 use crate::skeleton::{Skeleton, SkeletonSocket};
 
-/// The `.animedit.ron` format version. Version 1 is the first freeze.
-pub const ANIMEDIT_FORMAT_VERSION: u32 = 1;
+/// The `.animedit.ron` format version. Version 1 is the first freeze; version 2 adds the
+/// per-clip end crop ([`ClipEdits::trim_end`]) and stretch ([`ClipEdits::time_scale`]).
+pub const ANIMEDIT_FORMAT_VERSION: u32 = 2;
 
 /// A named two-bone IK chain on a skeleton, authored in the skeleton viewer and referenced by
 /// `TwoBoneIK` graph nodes (the graph editor fills the node's joints from it).
@@ -64,7 +65,75 @@ pub struct ClipEdits {
     pub property_tracks: Vec<EditPropertyTrack>,
     /// Root-motion extraction mode override (`None` keeps the import's).
     pub root_motion: Option<RootMotionMode>,
+    /// End crop in imported-clip seconds: the clip plays only `0..trim_end` of the import
+    /// (`None` plays all of it; a value past the import's end is clamped to it). Set by
+    /// dragging the clip end in the editor. Since format v2.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trim_end: Option<f32>,
+    /// Playback stretch applied after the crop: the cropped clip plays `time_scale` times as
+    /// long (`None` or 1.0 is unchanged; non-finite or non-positive values are ignored). Set by
+    /// Alt-dragging the clip end. Since format v2.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_scale: Option<f32>,
 }
+
+impl ClipEdits {
+    /// The stretch factor in effect: [`ClipEdits::time_scale`] when finite and positive, else 1.
+    #[must_use]
+    pub fn effective_time_scale(&self) -> f32 {
+        match self.time_scale {
+            Some(scale) if scale.is_finite() && scale > 0.0 => scale,
+            _ => 1.0,
+        }
+    }
+
+    /// The edited clip's length for an import `source_duration` seconds long: the crop
+    /// (clamped to the import) times the stretch.
+    #[must_use]
+    pub fn edited_duration(&self, source_duration: f32) -> f32 {
+        let source = if source_duration.is_finite() {
+            source_duration.max(0.0)
+        } else {
+            0.0
+        };
+        let cropped = match self.trim_end {
+            Some(end) if end.is_finite() => end.clamp(0.0, source),
+            _ => source,
+        };
+        cropped * self.effective_time_scale()
+    }
+
+    /// Moves the edited clip's end to `new_end` seconds for an import `source_duration` long.
+    /// A crop (`stretch` false) keeps the stretch and cuts or restores import time: the crop
+    /// becomes `new_end / scale`, clamped to the import, and a crop that reaches the import's
+    /// end is cleared. A stretch keeps the crop and sets the scale to `new_end / cropped`,
+    /// clamped to [`MIN_TIME_SCALE`]`..=`[`MAX_TIME_SCALE`]; a scale of 1 is cleared. The edited
+    /// end is held at least [`MIN_CLIP_LENGTH`] seconds. Non-finite input changes nothing.
+    pub fn resize_end(&mut self, source_duration: f32, new_end: f32, stretch: bool) {
+        if !new_end.is_finite() || !source_duration.is_finite() || source_duration <= 0.0 {
+            return;
+        }
+        let new_end = new_end.max(MIN_CLIP_LENGTH);
+        if stretch {
+            let cropped = self.edited_duration(source_duration) / self.effective_time_scale();
+            if cropped <= 0.0 {
+                return;
+            }
+            let scale = (new_end / cropped).clamp(MIN_TIME_SCALE, MAX_TIME_SCALE);
+            self.time_scale = ((scale - 1.0).abs() > 1e-4).then_some(scale);
+        } else {
+            let crop = (new_end / self.effective_time_scale()).min(source_duration);
+            self.trim_end = (source_duration - crop > 1e-4).then_some(crop);
+        }
+    }
+}
+
+/// The shortest edited clip [`ClipEdits::resize_end`] makes, seconds.
+pub const MIN_CLIP_LENGTH: f32 = 1.0 / 60.0;
+/// The smallest stretch [`ClipEdits::resize_end`] sets.
+pub const MIN_TIME_SCALE: f32 = 0.05;
+/// The largest stretch [`ClipEdits::resize_end`] sets.
+pub const MAX_TIME_SCALE: f32 = 20.0;
 
 /// The on-disk document.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -118,10 +187,14 @@ pub struct AnimEditMigration {
     pub apply: fn(&mut AnimEditDocument) -> Result<(), String>,
 }
 
-/// Built-in migrations (empty: v1 is the first version).
+/// Built-in migrations. 1 → 2 only renumbers: the crop and stretch fields it adds are
+/// optional and absent from every v1 file, so a v1 clip plays unchanged.
 #[must_use]
 pub fn animedit_migrations() -> &'static [AnimEditMigration] {
-    &[]
+    &[AnimEditMigration {
+        from: 1,
+        apply: |_| Ok(()),
+    }]
 }
 
 /// `from` versions of the registered migrations (for `cargo xtask check-formats`).
@@ -206,10 +279,22 @@ impl AnimEditDocument {
     }
 
     /// Merges this document's edits of `clip.name` into `clip`. Returns whether anything applied.
+    ///
+    /// The crop ([`ClipEdits::trim_end`]) and stretch ([`ClipEdits::time_scale`]) apply to the
+    /// imported clip first; notifies, curves and property tracks are authored in the edited
+    /// clip's time and are applied after, so they bake over the edited duration.
     pub fn apply_to_clip(&self, clip: &mut AnimationClip) -> bool {
         let Some(edits) = self.clip(&clip.name) else {
             return false;
         };
+        if let Some(end) = edits.trim_end.filter(|end| end.is_finite()) {
+            let name = clip.name.clone();
+            *clip = clip.slice(name, 0.0, end);
+        }
+        let scale = edits.effective_time_scale();
+        if scale != 1.0 {
+            *clip = clip.time_scaled(scale);
+        }
         let mut notifies = edits.notifies.clone();
         notifies.sort_by(|a, b| a.time.total_cmp(&b.time));
         clip.notifies = notifies;
@@ -339,10 +424,10 @@ mod tests {
     fn round_trips_and_rejects_newer_versions() {
         let doc = sample();
         let text = doc.to_ron_string().expect("write");
-        assert!(text.contains("format_version: 1"));
+        assert!(text.contains("format_version: 2"));
         let back = AnimEditDocument::from_ron_str(&text).expect("parse");
         assert_eq!(back, doc);
-        let newer = text.replace("format_version: 1", "format_version: 7");
+        let newer = text.replace("format_version: 2", "format_version: 7");
         assert!(matches!(
             AnimEditDocument::from_ron_str(&newer),
             Err(AnimEditError::UnknownVersion(7))
@@ -354,14 +439,19 @@ mod tests {
     fn migration_chain_runs_and_reports_gaps() {
         let mut doc = sample();
         doc.format_version = 0;
-        let steps = [AnimEditMigration {
+        // A caller step 0 → 1 chains into the built-in steps up to the current version.
+        let mut steps = vec![AnimEditMigration {
             from: 0,
             apply: |d| {
                 d.ik_chains.clear();
                 Ok(())
             },
         }];
-        assert_eq!(migrate_animedit(&mut doc, &steps).expect("migrates"), 1);
+        steps.extend_from_slice(animedit_migrations());
+        assert_eq!(
+            migrate_animedit(&mut doc, &steps).expect("migrates"),
+            ANIMEDIT_FORMAT_VERSION
+        );
         assert!(doc.ik_chains.is_empty());
         assert_eq!(doc.format_version, ANIMEDIT_FORMAT_VERSION);
         let mut gap = sample();
@@ -428,6 +518,157 @@ mod tests {
         for field in ["ik_chains", "pole_param", "property_tracks", "Cubic", "payload"] {
             assert!(fp.contains(field), "{field} missing from {fp}");
         }
-        assert!(animedit_migration_sources().is_empty());
+        for field in ["trim_end", "time_scale"] {
+            assert!(fp.contains(field), "{field} missing from {fp}");
+        }
+        assert_eq!(animedit_migration_sources(), vec![1]);
+    }
+
+    #[test]
+    fn v1_files_migrate_to_v2_unchanged_and_resave_without_the_new_fields() {
+        let doc = sample();
+        let v2 = doc.to_ron_string().expect("write");
+        assert!(
+            !v2.contains("trim_end") && !v2.contains("time_scale"),
+            "unset fields are omitted"
+        );
+        let v1 = v2.replace("format_version: 2", "format_version: 1");
+        let migrated = AnimEditDocument::from_ron_str(&v1).expect("v1 loads");
+        assert_eq!(migrated.format_version, 2);
+        assert_eq!(migrated, doc);
+        assert_eq!(
+            migrated.to_ron_string().expect("rewrite"),
+            v2,
+            "only the version changes"
+        );
+        let walk = migrated.clip("Walk").expect("walk");
+        assert_eq!((walk.trim_end, walk.time_scale), (None, None));
+    }
+
+    fn ramp_clip() -> AnimationClip {
+        use crate::clip::{JointTrack, TrackCurve};
+        use regia_core::math::{Quat, Vec3};
+        let mut clip = AnimationClip::empty("Walk", 2.0);
+        clip.tracks.push(JointTrack {
+            joint: 0,
+            translations: TrackCurve::Animated {
+                times: vec![0.0, 1.0, 2.0],
+                values: vec![Vec3::ZERO, Vec3::X, Vec3::X * 2.0],
+                exact_rotation: false,
+            },
+            rotations: TrackCurve::Static(Quat::IDENTITY),
+            scales: TrackCurve::Static(Vec3::ONE),
+        });
+        clip
+    }
+
+    fn x_at(clip: &AnimationClip, time: f32) -> f32 {
+        clip.tracks[0].translations.sample(time).x
+    }
+
+    #[test]
+    fn trim_end_crops_the_imported_clip() {
+        let mut doc = AnimEditDocument::default();
+        doc.clip_mut("Walk").trim_end = Some(1.0);
+        let mut clip = ramp_clip();
+        assert!(doc.apply_to_clip(&mut clip));
+        assert!((clip.duration - 1.0).abs() < 1e-6, "{}", clip.duration);
+        assert!(
+            (x_at(&clip, 1.0) - 1.0).abs() < 1e-5,
+            "the crop holds the key at its end"
+        );
+        assert!(
+            (x_at(&clip, 0.5) - 0.5).abs() < 1e-5,
+            "the kept part is not retimed"
+        );
+        // A crop past the import's end is clamped to it.
+        doc.clip_mut("Walk").trim_end = Some(9.0);
+        let mut long = ramp_clip();
+        doc.apply_to_clip(&mut long);
+        assert!((long.duration - 2.0).abs() < 1e-6);
+        assert!((doc.clip("Walk").expect("walk").edited_duration(2.0) - 2.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn time_scale_stretches_after_the_crop() {
+        let mut doc = AnimEditDocument::default();
+        let walk = doc.clip_mut("Walk");
+        walk.trim_end = Some(1.0);
+        walk.time_scale = Some(2.0);
+        walk.notifies.push(Notify {
+            time: 1.5,
+            name: "Late".into(),
+            payload: None,
+        });
+        walk.curves.push(EditCurve {
+            name: "Ramp".into(),
+            curve: Curve::from(vec![
+                CurveKey::new(0.0, 0.0, CurveKeyKind::Linear),
+                CurveKey::new(2.0, 1.0, CurveKeyKind::Linear),
+            ]),
+        });
+        assert!((doc.clip("Walk").expect("walk").edited_duration(2.0) - 2.0).abs() < 1e-6);
+        let mut clip = ramp_clip();
+        assert!(doc.apply_to_clip(&mut clip));
+        assert!(
+            (clip.duration - 2.0).abs() < 1e-6,
+            "1 s crop played twice as long"
+        );
+        assert!((x_at(&clip, 2.0) - 1.0).abs() < 1e-5);
+        assert!((x_at(&clip, 1.0) - 0.5).abs() < 1e-5, "keys are retimed");
+        // Authored data is in the edited clip's time: the notify and the curve keep their times.
+        assert_eq!(clip.notifies[0].time, 1.5);
+        assert!((clip.curves[0].curve.sample(1.0) - 0.5).abs() < 1e-3);
+    }
+
+    #[test]
+    fn invalid_crop_and_stretch_values_are_ignored() {
+        let mut doc = AnimEditDocument::default();
+        let walk = doc.clip_mut("Walk");
+        walk.trim_end = Some(f32::NAN);
+        walk.time_scale = Some(-3.0);
+        assert_eq!(walk.effective_time_scale(), 1.0);
+        let mut clip = ramp_clip();
+        assert!(doc.apply_to_clip(&mut clip));
+        assert!((clip.duration - 2.0).abs() < 1e-6);
+        assert!((x_at(&clip, 2.0) - 2.0).abs() < 1e-5);
+        doc.clip_mut("Walk").time_scale = Some(f32::INFINITY);
+        let mut again = ramp_clip();
+        doc.apply_to_clip(&mut again);
+        assert!((again.duration - 2.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn resize_end_crops_or_stretches_the_edited_clip() {
+        let mut walk = ClipEdits::default();
+        // A plain resize crops: 2 s import, end moved to 1.5 s.
+        walk.resize_end(2.0, 1.5, false);
+        assert_eq!((walk.trim_end, walk.time_scale), (Some(1.5), None));
+        assert!((walk.edited_duration(2.0) - 1.5).abs() < 1e-6);
+        // A stretch keeps the crop: 1.5 s played over 3 s is a scale of 2.
+        walk.resize_end(2.0, 3.0, true);
+        assert_eq!(walk.trim_end, Some(1.5));
+        assert!((walk.effective_time_scale() - 2.0).abs() < 1e-6);
+        assert!((walk.edited_duration(2.0) - 3.0).abs() < 1e-5);
+        // A crop under a stretch is in edited time: end 2 s at scale 2 keeps 1 s of the import.
+        walk.resize_end(2.0, 2.0, false);
+        assert!((walk.trim_end.expect("crop") - 1.0).abs() < 1e-6);
+        assert!((walk.edited_duration(2.0) - 2.0).abs() < 1e-6);
+        // Dragging past the import's end restores it and clears the crop.
+        walk.resize_end(2.0, 99.0, false);
+        assert_eq!(walk.trim_end, None);
+        // Stretching back to the cropped length clears the scale.
+        walk.resize_end(2.0, 2.0, true);
+        assert_eq!(walk.time_scale, None);
+        // Clamps: a tiny end holds the minimum length; a huge stretch holds the maximum scale.
+        walk.resize_end(2.0, -5.0, false);
+        assert!((walk.edited_duration(2.0) - MIN_CLIP_LENGTH).abs() < 1e-6);
+        walk.resize_end(2.0, 1.0e6, true);
+        assert_eq!(walk.time_scale, Some(MAX_TIME_SCALE));
+        // Non-finite input changes nothing.
+        let before = walk.clone();
+        walk.resize_end(2.0, f32::NAN, true);
+        walk.resize_end(f32::INFINITY, 1.0, false);
+        assert_eq!(walk, before);
     }
 }

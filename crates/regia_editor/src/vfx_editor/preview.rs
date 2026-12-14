@@ -141,6 +141,18 @@ impl PreviewSession {
         width: u32,
         height: u32,
     ) -> Result<Self, PreviewError> {
+        Self::start_with_meshes(device, def, revision, seed, width, height, &Default::default())
+    }
+
+    fn start_with_meshes(
+        device: &RenderDevice,
+        def: &VfxSystemDef,
+        revision: u64,
+        seed: u64,
+        width: u32,
+        height: u32,
+        meshes: &std::collections::BTreeMap<String, regia_vfx::mesh_shape::VfxMesh>,
+    ) -> Result<Self, PreviewError> {
         let _span = tracing::info_span!("vfx_editor.preview_start", width, height).entered();
         let gpu = |e: regia_vfx::VfxError| PreviewError::Gpu(e.to_string());
         let mut harness = VfxHarness::new(device, VfxProfile::desktop_high()).map_err(gpu)?;
@@ -149,6 +161,14 @@ impl PreviewSession {
         library
             .add(def.clone())
             .map_err(|e| PreviewError::Gpu(format!("the effect does not load: {e}")))?;
+        for emitter in &def.emitters {
+            if let Some(path) = &emitter.render.mesh
+                && library.mesh(path).is_none()
+                && let Some(mesh) = meshes.get(path)
+            {
+                library.add_mesh(path, mesh.clone());
+            }
+        }
         let mut scene = VfxScene::new(library);
         // The backdrop with no instance yet: the coverage reference.
         scene.update(0.0, &lod(&camera), PREVIEW_CAPACITY);
@@ -340,6 +360,25 @@ pub fn render_at<'a>(
     def: &VfxSystemDef,
     request: &PreviewRequest,
 ) -> Result<&'a PreviewFrame, PreviewError> {
+    render_with_meshes(session, device, def, request, &Default::default())
+}
+
+pub(super) fn render_with_meshes<'a>(
+    session: &'a mut Option<PreviewSession>,
+    device: &RenderDevice,
+    def: &VfxSystemDef,
+    request: &PreviewRequest,
+    meshes: &std::collections::BTreeMap<String, regia_vfx::mesh_shape::VfxMesh>,
+) -> Result<&'a PreviewFrame, PreviewError> {
+    for emitter in &def.emitters {
+        if let Some(path) = &emitter.render.mesh
+            && !meshes.contains_key(path)
+        {
+            return Err(PreviewError::BadValue(format!(
+                "preview mesh `{path}` is unavailable; assign a project .gltf/.glb or clear the mesh"
+            )));
+        }
+    }
     let PreviewRequest {
         revision,
         seed,
@@ -352,7 +391,9 @@ pub fn render_at<'a>(
         .as_ref()
         .is_some_and(|s| s.reaches(revision, seed, width, height, steps.max(1)));
     if !reusable {
-        *session = Some(PreviewSession::start(device, def, revision, seed, width, height)?);
+        *session = Some(PreviewSession::start_with_meshes(
+            device, def, revision, seed, width, height, meshes,
+        )?);
     }
     match session.as_mut() {
         Some(s) => s.advance_to(device, steps),

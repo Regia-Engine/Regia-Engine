@@ -1160,3 +1160,48 @@ fn a_v2_report_round_trips() {
     let back = SoakReport::from_json(&text).expect("v2 loads");
     assert_eq!(back, report);
 }
+
+/// KI-TD-012 (ADR-12191): a client with a fixed zero lead on a clean link with a deterministic
+/// 3-tick (100 ms) virtual uplink delay arrives 3 ticks late on every tick (no wall clock, zero
+/// jitter, zero loss). The server's late-input merge absorbs those inputs so the client never
+/// wedges, and `missed_input` must still count the missed ticks (plus `input_ticks_late_merged`)
+/// instead of hiding them.
+#[test]
+fn missed_input_sees_lateness_absorbed_by_late_input_merge() {
+    let mut profile = Profile::named("clean").expect("clean");
+    profile.up.latency_ms = 100;
+    let r = run_with(
+        profile,
+        2,
+        10,
+        1,
+        &Knobs {
+            input_lead: InputLead::Fixed(0),
+            ..Knobs::default()
+        },
+    );
+    let wedged = bar(&r, "no_wedged_client");
+    assert!(
+        wedged.passed,
+        "late-input merge should keep the late client unwedged: {}",
+        wedged.detail
+    );
+    let b = bar(&r, "missed_input");
+    let (miss, judged) = missed(&r);
+    assert!(judged > 2 * 200, "{}", b.detail);
+    assert!(
+        !b.passed && b.skipped.is_none(),
+        "missed_input must fail when every tick is absorbed by the late-input merge: {}",
+        b.detail
+    );
+    assert!(
+        miss * 2 > judged,
+        "at least half of judged ticks must count as missed (got {miss} of {judged}): {}",
+        b.detail
+    );
+    let late_merged = r.measures.as_ref().expect("v2 measures").input_ticks_late_merged;
+    assert!(
+        late_merged * 2 > judged,
+        "late-merged sibling counter must record the absorbed ticks (got {late_merged} of {judged})"
+    );
+}

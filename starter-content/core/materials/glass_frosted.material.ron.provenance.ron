@@ -1,0 +1,15 @@
+(
+    format_version: 1,
+    asset: "materials/glass_frosted.material.ron",
+    origin: Generated(
+        generator: "regia_templates:material",
+        seed: 0,
+        params_hash: "b3:50a09049e1e748dcdfe99a28449576e8d1c7386a25128e985844174e27190b15",
+    ),
+    license: "CC0-1.0",
+    attribution_required: false,
+    attribution_text: None,
+    copyright_holder: Some("Sphenisca Regia LLC"),
+    created: "2026-12-02",
+    content_hash: "b3:424ed0d7f8c923bde412b09fc002ad92b8ffc3e2df44ce975521a5e5a1a9761b",
+)

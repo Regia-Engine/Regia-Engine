@@ -185,10 +185,35 @@ pub(super) fn frame_of(project: &Path, path: &Path) -> Result<ExtractedFrame, St
 fn resolve_meshes(world: &mut World, project: &Path) -> Result<(), String> {
     let quad = Arc::new(stand_in_quad());
     let skinned_quad = Arc::new(skinned(stand_in_quad()));
-    let mut query = world.query_filtered::<&MeshSource, Without<MeshRenderer>>();
+    let mut query = world.query_filtered::<
+        (&MeshSource, Option<&regia_scene::entity_data::EmbeddedAssets>),
+        Without<MeshRenderer>,
+    >();
+    // An `embedded:<name>` material is text stored in its own entity, so two entities can hold the
+    // same name with different text: each distinct text gets its own key.
+    let mut embedded: BTreeMap<String, String> = BTreeMap::new();
     let sources: Vec<(String, String)> = query
         .iter(world)
-        .map(|source| (source.material.clone(), source.mesh.clone()))
+        .map(|(source, assets)| {
+            let material = match regia_scene::entity_data::embedded_name(&source.material) {
+                Some(name) => {
+                    let text = assets.and_then(|a| a.get(name)).unwrap_or_default();
+                    let key = embedded
+                        .iter()
+                        .find(|(key, known)| {
+                            known.as_str() == text
+                                && key.rsplit_once('#').map(|(material, _)| material)
+                                    == Some(source.material.as_str())
+                        })
+                        .map(|(key, _)| key.clone())
+                        .unwrap_or_else(|| format!("{}#{}", source.material, embedded.len()));
+                    embedded.insert(key.clone(), text.to_owned());
+                    key
+                }
+                None => source.material.clone(),
+            };
+            (material, source.mesh.clone())
+        })
         .collect();
     let mut names = std::collections::BTreeSet::new();
     let mut skinned_names = std::collections::BTreeSet::new();
@@ -212,10 +237,11 @@ fn resolve_meshes(world: &mut World, project: &Path) -> Result<(), String> {
         if let Some(m) = materials.get(name) {
             return Ok(Arc::clone(m));
         }
-        let m = Arc::new(if name.is_empty() {
-            LabMaterial::default()
-        } else {
-            load_material(project, name)?
+        let m = Arc::new(match embedded.get(name) {
+            Some(text) if text.is_empty() => LabMaterial::default(),
+            Some(text) => standard_material(name, text.as_bytes())?,
+            None if name.is_empty() => LabMaterial::default(),
+            None => load_material(project, name)?,
         });
         materials.insert(name.to_owned(), Arc::clone(&m));
         Ok(m)
@@ -407,29 +433,35 @@ fn instance_parent_file(project: &Path, naming: &Path, reference: &str) -> PathB
     }
 }
 
+/// A standard material (`.material.ron`) from its text, with stand-in textures; `name` names it
+/// in errors.
+fn standard_material(name: &str, bytes: &[u8]) -> Result<CpuMaterial, String> {
+    let stand_in = |present: bool| present.then(stand_in_texture);
+    let asset =
+        regia_asset::MaterialAssetRon::from_ron(bytes).map_err(|err| format!("material {name}: {err}"))?;
+    let base = ResolvedBaseMaps {
+        albedo: stand_in(asset.base.base_color_map.is_some()),
+        normal: stand_in(asset.base.normal_map.is_some()),
+        occlusion: stand_in(asset.base.orm_map.is_some()),
+        emissive: stand_in(asset.base.emissive_map.is_some()),
+    };
+    let film = asset.thin_film.as_ref();
+    let maps = AuthoredSurfaceMaps {
+        thin_film_coverage: stand_in(film.is_some_and(|f| f.factor_map.is_some())),
+        thin_film_thickness: stand_in(film.is_some_and(|f| f.thickness_map.is_some())),
+        ..AuthoredSurfaceMaps::default()
+    };
+    Ok(LabMaterial::from_authored_resolved(name, &asset, base, maps))
+}
+
 /// A material file as the game draws it, with stand-in textures.
 fn load_material(project: &Path, material: &str) -> Result<CpuMaterial, String> {
     let path = resolve_asset(project, material);
     let name = path.display().to_string();
     let lower = name.to_ascii_lowercase();
     let bytes = std::fs::read(&path).map_err(|err| format!("material {name}: {err}"))?;
-    let stand_in = |present: bool| present.then(stand_in_texture);
     if lower.ends_with(".material.ron") {
-        let asset = regia_asset::MaterialAssetRon::from_ron(&bytes)
-            .map_err(|err| format!("material {name}: {err}"))?;
-        let base = ResolvedBaseMaps {
-            albedo: stand_in(asset.base.base_color_map.is_some()),
-            normal: stand_in(asset.base.normal_map.is_some()),
-            occlusion: stand_in(asset.base.orm_map.is_some()),
-            emissive: stand_in(asset.base.emissive_map.is_some()),
-        };
-        let film = asset.thin_film.as_ref();
-        let maps = AuthoredSurfaceMaps {
-            thin_film_coverage: stand_in(film.is_some_and(|f| f.factor_map.is_some())),
-            thin_film_thickness: stand_in(film.is_some_and(|f| f.thickness_map.is_some())),
-            ..AuthoredSurfaceMaps::default()
-        };
-        return Ok(LabMaterial::from_authored_resolved(&name, &asset, base, maps));
+        return standard_material(&name, &bytes);
     }
     let text = String::from_utf8(bytes).map_err(|err| format!("material {name}: {err}"))?;
     let (graph, instance) = if lower.ends_with(".matgraph.ron") {

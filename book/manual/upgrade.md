@@ -2,6 +2,11 @@
 
 <!-- index: regia upgrade-project -->
 
+v0.9.0 opens the 0.9 line. Run `regia upgrade-project --write` once: eleven content formats move one step
+(each with a migrator) and twelve new formats start at version 1; `motiondb-cooked` 4 needs a re-cook. Regia
+Physics is opt-in (`regia_physics/phys_v2`); rapier stays the default. See
+[v0.9.0](../../docs/releases/v0.9.0.md#upgrade).
+
 v0.8.3 keeps the 0.8 release line and changes no content format: no project changes are needed. It updates `serde_json` from `=1.0.151` to `=1.0.157` for `RUSTSEC-2026-0649` and `RUSTSEC-2026-0650` (downstream workspaces sharing the ADR-8194 pin align to `=1.0.157` with `alloc`, `float_roundtrip`, and `raw_value`). See
 [v0.8.3](../../docs/releases/v0.8.3.md#upgrade).
 

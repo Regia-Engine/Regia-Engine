@@ -22,7 +22,6 @@ When the device cannot be reopened (an unplug race) that thread panics: an abort
 
 Regia's own `AudioStallWatchdog` (ADR-8830) still covers a stream that stops rendering without an error.
 Entries in `docs/decisions.md`: ADR-8830, ADR-8784.
-
 5. `Parameter::set` (ADR-11063, partner request R63): fixed, immediate, zero-duration commands align
    current and previous raw values before retaining the existing tween state. Block-rate
    consumers therefore apply the new value from their first sample instead of adding an
@@ -35,3 +34,8 @@ Entries in `docs/decisions.md`: ADR-8830, ADR-8784.
    thread. `None` (the default) calls nothing; the wasm32 backend ignores it. Regia uses it on Windows, where kira's
    `cpal-realtime` feature is off, to register the thread with MMCSS and revert the registration when the thread
    ends (cpal's own registration is never reverted and leaks one kernel handle per stream).
+
+7. Wasm-only `CpalBackend::output_stream` (ADR-11302): original borrowed stream accessor for the initialized
+   WebAudio output, retaining the existing SendWrapper's creating-thread checks. Lets Regia invoke the actual
+   cpal context's activation/lifecycle promises; does not create a separate mixer or change native output.
+   The original addition uses the fork's MIT OR Apache-2.0 license (used under MIT).

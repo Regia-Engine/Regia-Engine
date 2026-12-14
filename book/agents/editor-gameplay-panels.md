@@ -212,3 +212,22 @@ state tree calls forward the codes of the methods they wrap.
 
 The State Trees panel debugs running trees; to author one, use the State Tree Editor panel
 ([state tree editor](state-tree-editor.md), `editor.statetree_*`).
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+editor.camera_panel_apply
+editor.camera_panel_driver {"op": "<op>", "entity": 4294967301}
+editor.camera_panel_get
+editor.camera_panel_load
+editor.camera_panel_save
+editor.camera_panel_select
+editor.camera_rig_graph
+editor.smart_object_panel_control {"entity": 4294967301, "op": "<op>"}
+editor.smart_object_panel_get
+editor.smart_object_panel_set
+editor.state_tree_panel_select {"entity": 4294967301}
+```

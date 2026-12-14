@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Time resources (`docs/specs/10-core.md` § 3.2).
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+// `std::time::Instant` natively; the browser clock on wasm32 (spec 141 § 4, ADR-11334).
+use regia_core::clock::Instant;
 
 use regia_ecs::prelude::*;
 
@@ -33,6 +36,11 @@ pub(crate) fn sanitize_hz(hz: f64) -> f64 {
     } else {
         60.0
     }
+}
+
+/// A [`StepPolicy::EvenSplit`] `max_step` of at least 1 ns, so the step count is finite.
+fn sanitize_max_step(max_step: Duration) -> Duration {
+    max_step.max(Duration::from_nanos(1))
 }
 
 /// Unscaled wall-clock time, for UI and the editor.
@@ -94,7 +102,8 @@ pub struct Time {
     delta: Duration,
     elapsed: Duration,
     frame_count: u64,
-    /// Gameplay speed multiplier (slow motion). UI uses [`RealTime`].
+    /// Gameplay speed multiplier (slow motion). UI uses [`RealTime`]. An explicit
+    /// [`Self::set_step_override`] bypasses this multiplier.
     pub time_scale: f32,
     /// Gameplay pause set by the game.
     pub paused: bool,
@@ -103,6 +112,8 @@ pub struct Time {
     sim_delta: Duration,
     /// Sum of the simulation deltas.
     sim_elapsed: Duration,
+    /// An explicit gameplay step, independent of scale and `SimStep` (agent frame stepping).
+    step_override: Option<Duration>,
 }
 
 impl Default for Time {
@@ -116,6 +127,7 @@ impl Default for Time {
             suspended: false,
             sim_delta: Duration::ZERO,
             sim_elapsed: Duration::ZERO,
+            step_override: None,
         }
     }
 }
@@ -163,6 +175,8 @@ impl Time {
         self.frame_count += 1;
         self.delta = if self.paused || self.suspended {
             Duration::ZERO
+        } else if let Some(step) = self.step_override {
+            step
         } else {
             // NaN and negative scales freeze time; +inf and huge scales saturate. `0 * inf` and
             // overflowing products would otherwise panic inside `Duration`.
@@ -176,6 +190,34 @@ impl Time {
         self.elapsed = self.elapsed.saturating_add(self.delta);
         self.sim_delta = self.delta;
         self.sim_elapsed = self.sim_elapsed.saturating_add(self.delta);
+    }
+
+    /// Overrides future gameplay and simulation deltas with an unscaled step, returning the
+    /// previous override. `None` restores normal scale and [`SimStep`] handling.
+    ///
+    /// Pause and suspend still freeze both clocks. Real time and the host's [`Self::time_scale`]
+    /// are unchanged. Agent stepping pairs this with restoring the previous override on completion.
+    pub fn set_step_override(&mut self, step: Option<Duration>) -> Option<Duration> {
+        std::mem::replace(&mut self.step_override, step)
+    }
+
+    /// Advances both gameplay clocks by an explicit unscaled step within the current frame.
+    ///
+    /// Sets both deltas to `step` and adds it to both elapsed clocks without incrementing the
+    /// frame count or touching real time. Time already charged this frame stays elapsed. Call
+    /// before the fixed loop, never from `FixedUpdate`; the remaining frame consumes this step.
+    /// Pause or suspend makes the step zero. Used when an agent takes over a running frame
+    /// after the normal clock update.
+    pub fn advance_step(&mut self, step: Duration) {
+        let step = if self.paused || self.suspended {
+            Duration::ZERO
+        } else {
+            step
+        };
+        self.delta = step;
+        self.sim_delta = step;
+        self.elapsed = self.elapsed.saturating_add(step);
+        self.sim_elapsed = self.sim_elapsed.saturating_add(step);
     }
 
     /// Moves both clocks to `elapsed` and `sim_elapsed`; the deltas and the frame count stay. For a
@@ -207,7 +249,7 @@ impl Time {
         let step = if self.paused || self.suspended {
             Duration::ZERO
         } else {
-            step
+            self.step_override.unwrap_or(step)
         };
         self.sim_elapsed = self
             .sim_elapsed
@@ -254,17 +296,51 @@ impl Time {
 /// gameplay) and sim bridges (`read_snapshot`, a replay player) run on it; `Update` systems that read
 /// [`Time::delta`] (VFX, shot players, UI tweens, the material clock) and the render-out shutter
 /// stay on the presentation step. A render-out with a `time_map` sets it per frame (slow motion)
-/// and removes it when the job ends.
+/// and removes it when the job ends. An explicit [`Time::set_step_override`] takes precedence
+/// over this resource until the override is removed.
 #[derive(Resource, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SimStep(pub Duration);
+
+/// How [`FixedTime::accumulate`] turns a frame's simulation delta into `FixedUpdate` steps
+/// (spec 15 § 1, ADR-14717).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StepPolicy {
+    /// Steps of exactly `1 / hz`; time short of a step is banked for the next frame. The default,
+    /// and the only policy for lockstep and Strict-mode simulation: every peer steps the same
+    /// lengths whatever its frame rate.
+    #[default]
+    Fixed,
+    /// The frame's delta split into `n = ceil(delta / max_step)` equal steps (at most
+    /// [`FixedTime::max_substeps`]), so a frame runs no partial step and banks nothing. Step lengths
+    /// are whole nanoseconds: `delta / n`, with the remainder (under `n` ns) spread one nanosecond
+    /// each over the last steps, so they sum exactly to `delta` and none passes `max_step`. When the
+    /// count ceiling clips a frame the steps are `max_step` each and the rest of the delta is
+    /// dropped ([`FixedTime::dropped_time_total`]). For presentation and Fast-mode physics only:
+    /// step lengths follow the frame rate, so two machines do not step alike.
+    EvenSplit {
+        /// Longest step (a zero value counts as 1 ns).
+        max_step: Duration,
+    },
+}
 
 /// Fixed-step accumulator (`FixedUpdate`).
 #[derive(Resource, Debug, Clone)]
 pub struct FixedTime {
-    /// Steps per second (default 60).
+    /// Steps per second (default 60). Sets the step length under [`StepPolicy::Fixed`].
     pub hz: f64,
     /// Most steps run in one frame (spiral-of-death guard).
     pub max_substeps: u32,
+    /// How a frame's delta becomes steps (default [`StepPolicy::Fixed`]).
+    pub policy: StepPolicy,
+    /// Lengths of the steps the last [`FixedTime::accumulate`] scheduled; the first `step_count`
+    /// entries are live.
+    step_lengths: [Duration; MAX_SUBSTEPS_LIMIT as usize],
+    step_count: u32,
+    /// The step `FixedUpdate` is running (set by the frame loop), so [`FixedTime::step`] reports
+    /// that step's length.
+    current_step: Option<u32>,
+    /// Simulation time the substep ceiling discarded since the resource was made.
+    dropped_total: Duration,
     accumulator: Duration,
     /// The (sanitized) rate the bank was accumulated at; a different rate drops the bank.
     banked_hz: f64,
@@ -285,6 +361,11 @@ impl Default for FixedTime {
         Self {
             hz: 60.0,
             max_substeps: 5,
+            policy: StepPolicy::Fixed,
+            step_lengths: [Duration::ZERO; MAX_SUBSTEPS_LIMIT as usize],
+            step_count: 0,
+            current_step: None,
+            dropped_total: Duration::ZERO,
             accumulator: Duration::ZERO,
             banked_hz: 60.0,
             last_step_end: Duration::ZERO,
@@ -294,13 +375,54 @@ impl Default for FixedTime {
 }
 
 impl FixedTime {
-    /// Length of one step (`hz` clamped to 1..=1e9 so the step is at least 1 ns; a non-finite
-    /// `hz` counts as 60).
+    /// Length of the current step. Under [`StepPolicy::Fixed`] every step is `1 / hz` (`hz` clamped
+    /// to 1..=1e9 so the step is at least 1 ns; a non-finite `hz` counts as 60). Under
+    /// [`StepPolicy::EvenSplit`] it is the length of the step `FixedUpdate` is running, and
+    /// `max_step` outside a step.
     pub fn step(&self) -> Duration {
+        match self.policy {
+            StepPolicy::Fixed => self.fixed_step(),
+            StepPolicy::EvenSplit { max_step } => self
+                .current_step
+                .filter(|i| *i < self.step_count)
+                .map_or(sanitize_max_step(max_step), |i| self.step_lengths[i as usize]),
+        }
+    }
+    /// `1 / hz`, the [`StepPolicy::Fixed`] step.
+    fn fixed_step(&self) -> Duration {
         Duration::from_secs_f64(1.0 / sanitize_hz(self.hz))
     }
-    /// Adds `delta` and returns how many steps to run now. Excess time beyond `max_substeps` is dropped.
+    /// The lengths of the steps the last [`FixedTime::accumulate`] scheduled, in run order (empty
+    /// on a zero-step frame). They sum to the simulation time the frame covers.
+    pub fn step_lengths(&self) -> &[Duration] {
+        &self.step_lengths[..self.step_count as usize]
+    }
+    /// Simulation time the substep ceiling has discarded since this resource was made: the
+    /// banked excess a capped [`StepPolicy::Fixed`] frame drops, and the part of a clipped
+    /// [`StepPolicy::EvenSplit`] frame past `max_substeps * max_step`.
+    pub fn dropped_time_total(&self) -> Duration {
+        self.dropped_total
+    }
+    /// Sets the step `FixedUpdate` is about to run (`None` once the frame's steps are done); the
+    /// frame loop calls this so [`FixedTime::step`] reports the running step's length.
+    pub fn set_current_step(&mut self, index: Option<u32>) {
+        self.current_step = index;
+    }
+    /// Adds `delta` and returns how many steps to run now; [`FixedTime::step_lengths`] then holds
+    /// their lengths. Excess time beyond `max_substeps` is dropped. See [`StepPolicy`] for how
+    /// each policy splits the frame.
     pub fn accumulate(&mut self, delta: Duration) -> u32 {
+        self.current_step = None;
+        let max_substeps = self.max_substeps.min(MAX_SUBSTEPS_LIMIT);
+        let steps = match self.policy {
+            StepPolicy::Fixed => self.accumulate_fixed(delta, max_substeps),
+            StepPolicy::EvenSplit { max_step } => self.split_even(delta, max_step, max_substeps),
+        };
+        self.step_count = steps;
+        steps
+    }
+    /// The [`StepPolicy::Fixed`] accumulator.
+    fn accumulate_fixed(&mut self, delta: Duration, max_substeps: u32) -> u32 {
         // Store the rate that is honored, and drop time banked at another step length.
         let hz = sanitize_hz(self.hz);
         self.hz = hz;
@@ -308,19 +430,56 @@ impl FixedTime {
             self.accumulator = Duration::ZERO;
             self.banked_hz = hz;
         }
-        let step = self.step();
+        let step = self.fixed_step();
         // `delta` saturates instead of overflowing; the excess is dropped below anyway.
         self.accumulator = self.accumulator.saturating_add(delta);
-        let max_substeps = self.max_substeps.min(MAX_SUBSTEPS_LIMIT);
         let mut steps = 0;
         while self.accumulator >= step && steps < max_substeps {
             self.accumulator -= step;
+            self.step_lengths[steps as usize] = step;
             steps += 1;
         }
         if steps == max_substeps && self.accumulator >= step {
+            self.dropped_total = self.dropped_total.saturating_add(self.accumulator);
             self.accumulator = Duration::ZERO;
         }
         steps
+    }
+    /// The [`StepPolicy::EvenSplit`] split. Integer nanoseconds throughout, so the same `delta`
+    /// always gives the same lengths.
+    fn split_even(&mut self, delta: Duration, max_step: Duration, max_substeps: u32) -> u32 {
+        // Nothing is banked under this policy; a bank left by `Fixed` is dropped with the switch.
+        self.accumulator = Duration::ZERO;
+        if delta.is_zero() {
+            return 0;
+        }
+        if max_substeps == 0 {
+            self.dropped_total = self.dropped_total.saturating_add(delta);
+            return 0;
+        }
+        let max_ns = sanitize_max_step(max_step).as_nanos();
+        let delta_ns = delta.as_nanos();
+        let needed = delta_ns.div_ceil(max_ns);
+        if needed > u128::from(max_substeps) {
+            // Clipped: `max_substeps` full steps, the rest of the frame dropped.
+            let step = Duration::from_nanos(u64::try_from(max_ns).unwrap_or(u64::MAX));
+            self.step_lengths[..max_substeps as usize].fill(step);
+            let covered = step.saturating_mul(max_substeps);
+            self.dropped_total = self.dropped_total.saturating_add(delta.saturating_sub(covered));
+            return max_substeps;
+        }
+        // `needed` is in 1..=max_substeps (≤ 64), and `delta_ns / needed` fits a step no longer
+        // than `max_step`.
+        let n = needed as u32;
+        let base = delta_ns / needed;
+        let remainder = (delta_ns % needed) as u32;
+        let base = u64::try_from(base).unwrap_or(u64::MAX);
+        for i in 0..n {
+            // The last `remainder` steps take one extra nanosecond each.
+            let extra = u64::from(i >= n - remainder);
+            self.step_lengths[i as usize] = Duration::from_nanos(base.saturating_add(extra));
+        }
+        n
     }
     /// Drops any banked time (the step length changed, or the clock was reset).
     pub fn clear_accumulator(&mut self) {
@@ -350,7 +509,7 @@ impl FixedTime {
     /// not count here either (the [`FixedTime::would_run`] / [`FixedTime::overstep_fraction`]
     /// rule).
     pub(crate) fn banked(&self) -> Duration {
-        if sanitize_hz(self.hz) != self.banked_hz {
+        if self.policy != StepPolicy::Fixed || sanitize_hz(self.hz) != self.banked_hz {
             Duration::ZERO
         } else {
             self.accumulator
@@ -363,6 +522,10 @@ impl FixedTime {
         let max_substeps = self.max_substeps.min(MAX_SUBSTEPS_LIMIT);
         if max_substeps == 0 {
             return false;
+        }
+        if self.policy != StepPolicy::Fixed {
+            // Even splitting runs a step on every non-zero frame.
+            return !delta.is_zero();
         }
         // `accumulate` drops a bank accumulated at another rate (the `hz` changed), so the same
         // bank must not count towards the prediction either: an `hz` edit between frames is
@@ -377,13 +540,22 @@ impl FixedTime {
         banked.saturating_add(delta) >= self.step()
     }
     /// Fraction of a step left in the accumulator, for interpolating rendered transforms.
+    ///
+    /// Consumers render `previous.lerp(current, fraction)`. Under [`StepPolicy::EvenSplit`]
+    /// the simulation ends each frame exactly on the frame's clock (nothing is banked), so the
+    /// fraction is 1: the latest stepped state is the one at the frame's time. A fraction of 0
+    /// there would show the state one step back, and that step's length changes from frame to
+    /// frame, so the rendered time would jitter.
     pub fn overstep_fraction(&self) -> f32 {
+        if self.policy != StepPolicy::Fixed {
+            return 1.0;
+        }
         // A bank accumulated at another rate (a direct `hz` write is honored by the next
         // `accumulate`) is not a fraction of the current step.
         if sanitize_hz(self.hz) != self.banked_hz {
             return 0.0;
         }
-        let step = self.step().as_secs_f64();
+        let step = self.fixed_step().as_secs_f64();
         if step > 0.0 {
             (self.accumulator.as_secs_f64() / step).min(1.0) as f32
         } else {
@@ -413,10 +585,8 @@ pub fn enable_fixed_step(app: &mut crate::App, hz: f64) {
     app.insert_resource(FixedTime {
         hz,
         max_substeps: 1,
-        accumulator: Duration::ZERO,
         banked_hz: hz,
-        last_step_end: Duration::ZERO,
-        last_frame_clock: Duration::ZERO,
+        ..FixedTime::default()
     });
 }
 
@@ -659,6 +829,57 @@ mod tests {
         t.advance(MS16);
         assert_eq!(t.elapsed(), MS16);
         assert_eq!(t.frame_count(), 3);
+    }
+
+    #[test]
+    fn an_explicit_step_advances_both_game_clocks_without_an_extra_frame() {
+        let mut time = Time {
+            time_scale: 2.0,
+            ..Time::default()
+        };
+        time.advance(Duration::from_millis(100));
+        let before = time.elapsed();
+        let step = Duration::from_secs_f64(1.0 / 60.0);
+        time.advance_step(step);
+        assert_eq!((time.delta(), time.sim_delta()), (step, step));
+        assert_eq!(
+            (time.elapsed(), time.sim_elapsed()),
+            (before + step, before + step)
+        );
+        assert_eq!(time.frame_count(), 1);
+        assert_eq!(time.time_scale, 2.0);
+    }
+
+    #[test]
+    fn a_step_override_is_unscaled_restorable_and_respects_pause_and_suspend() {
+        let mut time = Time {
+            time_scale: 0.0,
+            ..Time::default()
+        };
+        let step = Duration::from_millis(20);
+        assert_eq!(time.set_step_override(Some(step)), None);
+        time.advance(Duration::from_secs(1));
+        time.apply_sim_step(Duration::from_secs(3));
+        assert_eq!(
+            (time.delta(), time.sim_delta(), time.elapsed()),
+            (step, step, step)
+        );
+        time.paused = true;
+        time.advance(Duration::from_secs(1));
+        time.advance_step(step);
+        assert_eq!(
+            (time.delta(), time.sim_delta(), time.elapsed()),
+            (Duration::ZERO, Duration::ZERO, step)
+        );
+        time.paused = false;
+        time.set_suspended(true);
+        time.advance(Duration::from_secs(1));
+        time.advance_step(step);
+        assert_eq!(time.elapsed(), step);
+        time.set_suspended(false);
+        assert_eq!(time.set_step_override(None), Some(step));
+        time.advance(Duration::from_secs(1));
+        assert_eq!(time.delta(), Duration::ZERO, "the host's zero time scale is back");
     }
 
     #[test]
@@ -1135,5 +1356,166 @@ mod tests {
             let p = FramePacing::new(Some(fps)).period();
             assert_eq!(p, Some(Duration::from_secs(1)), "fps {fps}");
         }
+    }
+
+    /// Nanoseconds of one core the busy-spin tail of [`sleep_until`] holds per second at `fps`
+    /// capped frames. Arithmetic only: it does not sleep.
+    fn capped_spin_core_ns_per_second(fps: u32) -> u64 {
+        match u64::try_from(SPIN_THRESHOLD.as_nanos()) {
+            Ok(spin_ns) => spin_ns.saturating_mul(u64::from(fps)),
+            Err(_) => u64::MAX,
+        }
+    }
+
+    #[test]
+    fn capped_frame_spin_is_one_millisecond_of_one_core() {
+        // `sleep_until` spins the last `SPIN_THRESHOLD` of every capped wait. Windows has no
+        // display tick, so a set cap always takes this path (`runner::pace_on_display` is false).
+        assert_eq!(SPIN_THRESHOLD, Duration::from_millis(1));
+        assert_eq!(capped_spin_core_ns_per_second(0), 0);
+        assert_eq!(capped_spin_core_ns_per_second(60), 60_000_000);
+        assert_eq!(capped_spin_core_ns_per_second(144), 144_000_000);
+        // The default pacer is uncapped: `pace_frame` returns without sleeping or spinning.
+        assert!(FramePacing::new(None).period().is_none());
+    }
+
+    fn even_split(max_step_ms: u64, max_substeps: u32) -> FixedTime {
+        FixedTime {
+            policy: StepPolicy::EvenSplit {
+                max_step: Duration::from_millis(max_step_ms),
+            },
+            max_substeps,
+            ..FixedTime::default()
+        }
+    }
+
+    #[test]
+    fn even_split_50ms_runs_three_steps_summing_to_the_frame() {
+        let mut fixed = even_split(20, 5);
+        assert_eq!(fixed.accumulate(Duration::from_millis(50)), 3);
+        let lengths = fixed.step_lengths();
+        assert_eq!(lengths.len(), 3);
+        assert_eq!(lengths.iter().sum::<Duration>(), Duration::from_millis(50));
+        assert!(
+            lengths.iter().all(|s| *s <= Duration::from_millis(20)),
+            "{lengths:?}"
+        );
+        // 50 ms / 3 = 16_666_666 ns with 2 ns left over, one each on the last two steps.
+        assert_eq!(
+            lengths,
+            &[
+                Duration::from_nanos(16_666_666),
+                Duration::from_nanos(16_666_667),
+                Duration::from_nanos(16_666_667)
+            ]
+        );
+        assert_eq!(fixed.dropped_time_total(), Duration::ZERO);
+    }
+
+    #[test]
+    fn even_split_500ms_clips_to_the_substep_ceiling() {
+        let mut fixed = even_split(20, 5);
+        assert_eq!(fixed.accumulate(Duration::from_millis(500)), 5);
+        assert_eq!(fixed.step_lengths(), &[Duration::from_millis(20); 5]);
+        assert_eq!(fixed.dropped_time_total(), Duration::from_millis(400));
+        // Dropped time is never carried into the next frame.
+        assert_eq!(fixed.accumulate(Duration::from_millis(10)), 1);
+        assert_eq!(fixed.step_lengths(), &[Duration::from_millis(10)]);
+        assert_eq!(fixed.dropped_time_total(), Duration::from_millis(400));
+    }
+
+    #[test]
+    fn even_split_zero_delta_runs_no_step() {
+        let mut fixed = even_split(20, 5);
+        assert_eq!(fixed.accumulate(Duration::ZERO), 0);
+        assert!(fixed.step_lengths().is_empty());
+        assert!(!fixed.would_run(Duration::ZERO));
+        assert!(fixed.would_run(Duration::from_nanos(1)));
+        // Any non-zero frame runs at least one step, however short.
+        assert_eq!(fixed.accumulate(Duration::from_nanos(1)), 1);
+        assert_eq!(fixed.step_lengths(), &[Duration::from_nanos(1)]);
+        // The frame ends on the clock: the latest stepped state is rendered.
+        assert_eq!(fixed.overstep_fraction(), 1.0);
+    }
+
+    #[test]
+    fn even_split_renders_the_latest_step() {
+        // Previous/current interpolation reads `overstep_fraction`: under even splitting the
+        // simulation ends on the frame's clock, so it must be 1 on every frame (stepping, clipped
+        // or paused), never 0 (which renders one variable-length step back).
+        let mut fixed = even_split(20, 5);
+        assert_eq!(fixed.overstep_fraction(), 1.0, "before any frame");
+        for ms in [50, 10, 500, 0, 7] {
+            fixed.accumulate(Duration::from_millis(ms));
+            assert_eq!(fixed.overstep_fraction(), 1.0, "after a {ms} ms frame");
+        }
+        // Back to fixed steps: the bank was dropped, so the fraction restarts from it.
+        fixed.policy = StepPolicy::Fixed;
+        fixed.accumulate(Duration::ZERO);
+        assert_eq!(fixed.overstep_fraction(), 0.0);
+    }
+
+    #[test]
+    fn even_split_no_step_passes_max_step_near_a_multiple() {
+        // 3 × 20 ms − 1 ns leaves a 2 ns remainder over a 19_999_999 ns base: on one step it
+        // would pass `max_step`.
+        let mut fixed = even_split(20, 5);
+        let delta = Duration::from_nanos(59_999_999);
+        assert_eq!(fixed.accumulate(delta), 3);
+        let lengths = fixed.step_lengths();
+        assert_eq!(lengths.iter().sum::<Duration>(), delta);
+        assert!(
+            lengths.iter().all(|s| *s <= Duration::from_millis(20)),
+            "{lengths:?}"
+        );
+    }
+
+    #[test]
+    fn even_split_drops_a_fixed_bank_and_zero_ceiling_drops_the_frame() {
+        let mut fixed = FixedTime::default();
+        assert_eq!(fixed.accumulate(Duration::from_millis(10)), 0);
+        fixed.policy = StepPolicy::EvenSplit {
+            max_step: Duration::from_millis(20),
+        };
+        assert_eq!(fixed.accumulate(Duration::from_millis(10)), 1);
+        assert_eq!(fixed.step_lengths(), &[Duration::from_millis(10)]);
+        fixed.max_substeps = 0;
+        assert_eq!(fixed.accumulate(Duration::from_millis(10)), 0);
+        assert_eq!(fixed.dropped_time_total(), Duration::from_millis(10));
+        // A zero `max_step` counts as 1 ns, so the count ceiling bounds the frame.
+        let mut zero = even_split(0, 4);
+        assert_eq!(zero.accumulate(Duration::from_millis(1)), 4);
+        assert_eq!(zero.step_lengths(), &[Duration::from_nanos(1); 4]);
+    }
+
+    #[test]
+    fn even_split_fixed_output_is_unchanged() {
+        // The default policy keeps the accumulator: same counts and step as before the policy.
+        let mut fixed = FixedTime::default();
+        assert_eq!(fixed.policy, StepPolicy::Fixed);
+        let step = Duration::from_nanos(16_666_667);
+        let deltas = [16_600_000u64, 33_300_000, 0, 50_000_000, 8_300_000, 400_000_000];
+        let expected = [0u32, 2, 0, 3, 1, 5];
+        for (delta, want) in deltas.into_iter().zip(expected) {
+            let steps = fixed.accumulate(Duration::from_nanos(delta));
+            assert_eq!(steps, want, "delta {delta}");
+            assert_eq!(fixed.step(), step);
+            assert_eq!(fixed.step_lengths(), &vec![step; steps as usize][..]);
+        }
+        // The capped 400 ms frame ran 5 steps and dropped the rest of its bank.
+        assert_eq!(fixed.banked(), Duration::ZERO);
+        assert!(fixed.dropped_time_total() > Duration::ZERO);
+    }
+
+    #[test]
+    fn even_split_step_reports_the_running_step() {
+        let mut fixed = even_split(20, 5);
+        assert_eq!(fixed.accumulate(Duration::from_millis(50)), 3);
+        // Outside a step the reported length is `max_step`.
+        assert_eq!(fixed.step(), Duration::from_millis(20));
+        fixed.set_current_step(Some(2));
+        assert_eq!(fixed.step(), Duration::from_nanos(16_666_667));
+        fixed.set_current_step(None);
+        assert_eq!(fixed.step(), Duration::from_millis(20));
     }
 }

@@ -8,11 +8,12 @@
 //! blocks; the game keeps running and loses console lines instead (the file sink, the in-memory
 //! ring and telemetry still get every record).
 
+use crate::clock::Instant;
 use std::io::{self, Write};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use tracing_subscriber::fmt::MakeWriter;
 

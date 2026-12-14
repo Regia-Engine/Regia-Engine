@@ -1,0 +1,15 @@
+(
+    format_version: 1,
+    asset: "textures/metal_brushed_albedo.png",
+    origin: Generated(
+        generator: "regia_templates:texgen/metal_brushed",
+        seed: 24072,
+        params_hash: "b3:d68e2e3f2b0f6ca7824b3c2e441e403c452417aad5c75516aa823150cfcc6390",
+    ),
+    license: "CC0-1.0",
+    attribution_required: false,
+    attribution_text: None,
+    copyright_holder: Some("Sphenisca Regia LLC"),
+    created: "2026-12-02",
+    content_hash: "b3:485ab05c3330b285bbf0dd41ffbdc86fb4c26d5b41e9023690f8279ebc2dc3b1",
+)

@@ -165,7 +165,10 @@ can send at one `max_packets_per_poll` per tick (7,680 datagrams a second at 30 
 64 datagrams. Over the budget a datagram is dropped unopened (`totals.over_rate`); a peer that stays over it for two
 seconds gets `ServerEvent::Rejected { kind: RejectKind::Flood, .. }` and leaves with `DisconnectReason::Flood`. A short
 burst (a Wi-Fi radio releasing 200 ms of held packets) is fine. Each receive also serves peers fairly: one peer gets at
-most `max(256, 4096 / peers)` datagrams handled per receive, so a flooder cannot push the other players' packets out.
+most `max(256, 4096 / peers)` datagrams handled per receive, so a flooder cannot push the other players' packets out. On Linux and Android the server reads its socket in batches (`recvmmsg`) and reaches up to 32,768
+waiting datagrams per receive, so a flood larger than one receive's old 16,384 does not hold the others back to the next
+one; elsewhere it reads 16,384. Handshakes from one source prefix (/24, /56) get at most a quarter of a receive's
+handshake work, and a full table of half-open handshakes always has room for another prefix (ADR-10562).
 Tune it with `ServerConfig::inbound`:
 
 ```rust
@@ -2130,3 +2133,51 @@ What to know:
 - Dedicated servers do not migrate.
 
 Check a running match with [`net.migration`](../agents/net-migration.md): the `handoff` object of each endpoint.
+
+## Spectators (wire 7, ADR-11576)
+
+A spectator is a connection that watches a match without playing in it. A client joins as one with
+`ClientConfig { role: PeerRole::Spectator, .. }`. The server gives it no seat: the tick driver ignores it, its
+`NetClient::send_input` sends nothing (`inputs_withheld()` counts what it held back), and an input that reaches the
+server anyway is refused as `RejectKind::SpectatorInput`.
+
+- **Its own cap.** `ServerConfig::max_spectators` (default 8) counts spectators apart from `max_peers`: a full
+  match still takes spectators, and full spectator slots never keep a player out. A spectator turned away gets
+  `DenyReason::Full` with the detail `spectator slots are full` (`regia_net::spectator::SPECTATOR_FULL_DETAIL`); a
+  player gets `server is full`. `0` refuses every spectator.
+- **A delayed feed (anti-ghosting).** `ServerConfig::spectator_delay_ticks` holds every game message for a
+  spectator that many server ticks before it reaches the transport: plain sends, broadcasts, the replication
+  frames of the ECS bridge and the lockstep feed. Its tick syncs and its accept carry the tick minus the delay. A
+  spectator that joins after the delay tracks that tick. One accepted while the delayed tick is still 0 keeps the join
+  sample for eight syncs, then slews onto the delayed tick at 5 percent and never steps backward (a delay of 180 ticks
+  takes about 3600 ticks to close). The messages stay held the full delay either way, and its accept says the terms (`NetClient::class()` is
+  `ConnectionClass::Spectator { delay_ticks }`). A watcher sitting next to a player therefore cannot tell them
+  where the other side is now. The hold is bounded (8 MiB per spectator): past it the oldest unreliable messages are
+  shed, and a reliable send that still does not fit is refused as `SendError::Backpressure`, like a full send
+  queue. `0` (the default) holds nothing.
+- **Host migration.** A listen server's hand-off grant lists its spectators after the players. The successor holds
+  their slots as spectator slots (against `max_spectators`, never in the resume quorum), and a spectator that
+  resumes comes back as a spectator with the same delay.
+
+```rust,wrap
+# use regia_net::prelude::*;
+let config = ServerConfig {
+    max_peers: 8,
+    max_spectators: 16,
+    spectator_delay_ticks: 180, // 3 s at 60 Hz
+    ..ServerConfig::default()
+};
+# let _ = config;
+```
+
+**Lockstep spectators.** A lockstep host never advances the tick driver, so it counts the delay in lockstep ticks:
+each pass, give the frames it built to `lockstep::net::send_spectators(&mut server, &frames, host.tick())` before
+`send_host`. Every spectator connection gets them as one reliable message of `.lsreplay` Inputs records, held
+`spectator_delay_ticks` lockstep ticks; it reads them with `lockstep::net::spectator_receive::<G>(&message)` and can
+step its own copy of the match or write the records straight into a replay. A spectator never appears in
+`SeatPeers`, so it holds no seat. One that joins mid-match gets the frames from its join on; send it a Full record
+first (`send_spectator_record`) to step from the current state.
+
+The server's `status().spectators` (and `net.status`, see [Networking (agents)](../agents/net.md)) reports the slots,
+the delay, the joins refused for full slots, the messages and bytes held, and the released, shed and refused
+(backpressure) counts.

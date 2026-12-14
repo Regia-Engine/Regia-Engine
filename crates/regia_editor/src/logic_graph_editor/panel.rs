@@ -5,7 +5,7 @@
 //! frame: every gesture becomes one [`super::edit`] call (one undo step; a node drag coalesces into
 //! one step per node).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use egui_snarl::ui::{AnyPins, PinInfo, SnarlStyle, SnarlViewer, SnarlWidget};
 use egui_snarl::{InPin, InPinId, OutPin, OutPinId, Snarl};
@@ -21,6 +21,10 @@ use super::variables::{VarScope, VarType, VariableEdit};
 use super::watch::{ScopeSnapshot, WatchItem};
 use super::{LiveView, LogicEditor, RuleActivity};
 
+use crate::graph_kit::{clipboard as clip, tabs};
+use clip::Editor as _;
+
+mod binding_ui;
 mod condition_ui;
 
 /// Each wired node's rule name and, for an action, its index in the chain.
@@ -29,6 +33,9 @@ pub type NodeOwners = BTreeMap<NodeId, (String, Option<usize>)>;
 /// Panel UI state (not undoable).
 #[derive(Default)]
 pub struct PanelState {
+    pub(super) clipboard_selection: BTreeSet<NodeId>,
+    pub(super) clipboard_box: BTreeSet<NodeId>,
+    pub(super) clipboard_at: clip::Point,
     snarl: Option<Snarl<NodeId>>,
     /// `(session-independent revision, path)` the canvas was built for.
     snarl_rev: Option<u64>,
@@ -74,6 +81,19 @@ pub struct PanelState {
     keys: crate::canvas_keys::GraphKeys,
     /// The node the Nodes list's focus belongs to (the focus follows it when rows move).
     keys_node: Option<NodeId>,
+    /// Where the canvas drew nodes and pins in the last pass (the wire hover test).
+    geometry: PinGeometry,
+    /// The pickers' lists, for the `(document, binding catalog)` revisions they were built for.
+    bindings: Option<((u64, u64), std::sync::Arc<binding_ui::BindingView>)>,
+    /// The type name typed for "New handler".
+    handler_name: String,
+}
+
+impl PanelState {
+    /// Drops the cached issues (the binding catalog changed, so task checks may differ).
+    pub(super) fn forget_issues(&mut self) {
+        self.issues = None;
+    }
 }
 
 /// The bottom-left tabs of the panel.
@@ -240,6 +260,10 @@ pub enum PanelEdit {
     Ops(String, Option<String>, Vec<LogicOp>),
     /// Select a node (or clear).
     Select(Option<NodeId>),
+    /// Toggle one node in the graph selection.
+    ToggleNode(NodeId),
+    /// Replace the graph selection with the nodes inside the drag rectangle.
+    SelectNodes(BTreeSet<NodeId>),
     /// Watch a play-world graph (entity bits).
     Watch(Option<u64>),
     /// Pause, resume or step the watched graph (applied by the next pump).
@@ -262,12 +286,19 @@ pub enum PanelEdit {
     WatchRemove(WatchItem),
     /// Turn the Watch list's Live refresh on or off.
     WatchLive(bool),
+    /// Where the debugger looks for running graphs (view state, not undoable).
+    DebugTarget(super::remote::DebugTarget),
     /// Evaluate an expression against the paused graph.
     Evaluate(String),
     /// Find usages of an event, key or parameter across the project (P-183).
     FindUsages(super::usages::UsageQuery),
     /// Open row `n` of the last Find usages answer.
     OpenUsage(usize),
+    /// Rescan the binding catalog (the game code's tasks, the project's events; ADR-13127).
+    RescanBindings,
+    /// Write a handler stub named `.1` in the game code, point action `.0` at it and open the code
+    /// editor there (COD-03, ADR-13127).
+    NewHandler(NodeId, String),
 }
 
 /// The pin color of a node kind (events amber, conditions sky, actions green; Okabe-Ito hues).
@@ -604,6 +635,8 @@ struct Viewer<'a> {
     live: Option<&'a LiveView>,
     owners: &'a NodeOwners,
     selected: Option<NodeId>,
+    picked: &'a BTreeSet<NodeId>,
+    transform: egui::emath::TSTransform,
     edits: &'a mut Vec<PanelEdit>,
     /// The open graph's rule and event breakpoints (empty while it has no path).
     breakpoints: &'a super::breakpoints::GraphBreakpoints,
@@ -624,6 +657,144 @@ struct Viewer<'a> {
     focus_color: egui::Color32,
     /// Set to the node whose frame got the ring.
     ring_applied: &'a mut Option<NodeId>,
+    /// Where the canvas drew nodes and pins this pass (the wire hover test).
+    geometry: &'a mut PinGeometry,
+    /// SpaceMouse View2D motion for this frame's canvas pass.
+    spacemouse: Option<crate::spacemouse_panes::CanvasMotion>,
+}
+
+/// Where the canvas drew each node and pin row this pass, in the canvas layer's coordinates, and
+/// the pointer there: the wire hover test reads it after the canvas is drawn (the canvas widget
+/// reports no hovered wire).
+#[derive(Debug, Clone, Default)]
+pub struct PinGeometry {
+    /// The canvas layer and its transform from screen coordinates.
+    layer: Option<(egui::LayerId, egui::emath::TSTransform)>,
+    /// The pointer in the canvas layer.
+    pointer: Option<egui::Pos2>,
+    /// Each node's frame.
+    nodes: BTreeMap<NodeId, egui::Rect>,
+    /// Each node's in pin row (vertical center).
+    inputs: BTreeMap<NodeId, f32>,
+    /// Each node's out pin row (vertical center).
+    outputs: BTreeMap<NodeId, f32>,
+}
+
+/// How far from a wire (canvas points at zoom 1) the pointer still hovers it.
+pub const WIRE_HOVER_DISTANCE: f32 = 6.0;
+
+/// The horizontal run a wire takes out of an out pin and into an in pin before it turns.
+const WIRE_RUN: f32 = 18.0;
+
+/// The distance from `p` to the segment `a`-`b`.
+fn segment_distance(p: egui::Pos2, a: egui::Pos2, b: egui::Pos2) -> f32 {
+    let ab = b - a;
+    let len2 = ab.length_sq();
+    let t = if len2 > 0.0 {
+        ((p - a).dot(ab) / len2).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    (a + ab * t - p).length()
+}
+
+impl PinGeometry {
+    /// Starts a canvas pass.
+    fn begin(&mut self) {
+        self.layer = None;
+        self.pointer = None;
+        self.nodes.clear();
+        self.inputs.clear();
+        self.outputs.clear();
+    }
+
+    /// Records the canvas layer and the pointer in it (from any node callback's `ui`).
+    fn note_layer(&mut self, ui: &egui::Ui) {
+        if self.layer.is_some() {
+            return;
+        }
+        let layer = ui.layer_id();
+        let from_global = ui.ctx().layer_transform_from_global(layer).unwrap_or_default();
+        self.layer = Some((layer, from_global));
+        self.pointer = ui.ctx().pointer_hover_pos().map(|p| from_global * p);
+    }
+
+    /// The wire under the pointer: `(from, to)` of `wires`, nearest first, within
+    /// [`WIRE_HOVER_DISTANCE`] (scaled with the zoom) of the path the wire takes: a run out of the
+    /// out pin, a straight span, a run into the in pin. `None` while the pointer is over a node.
+    #[must_use]
+    pub fn hovered_wire(&self, wires: &BTreeMap<NodeId, NodeId>) -> Option<(NodeId, NodeId)> {
+        let pointer = self.pointer?;
+        if self.nodes.values().any(|r| r.contains(pointer)) {
+            return None;
+        }
+        let scale = self
+            .layer
+            .map_or(1.0, |(_, t)| if t.scaling > 0.0 { 1.0 / t.scaling } else { 1.0 });
+        let reach = WIRE_HOVER_DISTANCE * scale.max(1.0);
+        let mut best: Option<(f32, (NodeId, NodeId))> = None;
+        for (&from, &to) in wires {
+            let (Some(a), Some(b), Some(ya), Some(yb)) = (
+                self.nodes.get(&from),
+                self.nodes.get(&to),
+                self.outputs.get(&from),
+                self.inputs.get(&to),
+            ) else {
+                continue;
+            };
+            let start = egui::pos2(a.right(), *ya);
+            let end = egui::pos2(b.left(), *yb);
+            let path = [
+                start,
+                start + egui::vec2(WIRE_RUN, 0.0),
+                end - egui::vec2(WIRE_RUN, 0.0),
+                end,
+            ];
+            let d = path
+                .windows(2)
+                .map(|w| segment_distance(pointer, w[0], w[1]))
+                .fold(f32::INFINITY, f32::min);
+            if d <= reach && best.is_none_or(|(bd, _)| d < bd) {
+                best = Some((d, (from, to)));
+            }
+        }
+        best.map(|(_, wire)| wire)
+    }
+}
+
+/// The tooltip of the wire under the pointer while a graph is watched: what the wire carries (its
+/// source's out pin value).
+fn wire_hover_ui(ctx: &egui::Context, editor: &LogicEditor, geometry: &PinGeometry) {
+    let (live, snapshot) = (editor.live.as_ref(), editor.watches.snapshot.as_ref());
+    if live.is_none() && snapshot.is_none() {
+        return;
+    }
+    let Some((from, to)) = geometry.hovered_wire(&editor.doc.wires) else {
+        return;
+    };
+    let Some(value) = super::watch::wire_value(&editor.doc, live, snapshot, from, to) else {
+        return;
+    };
+    let Some(at) = ctx.pointer_hover_pos() else {
+        return;
+    };
+    egui::Area::new(egui::Id::new(("logic-wire-hover", from, to)))
+        .order(egui::Order::Tooltip)
+        .fixed_pos(at + egui::vec2(14.0, 14.0))
+        .interactable(false)
+        .show(ctx, |ui| {
+            egui::Frame::popup(ui.style()).show(ui, |ui| {
+                ui.label(format!("#{from} → #{to}"));
+                pin_value_ui(ui, &value);
+            });
+        });
+}
+
+/// A pin or wire value's lines (the canvas tooltips and the Live section's Pin values).
+fn pin_value_ui(ui: &mut egui::Ui, value: &super::watch::PinValue) {
+    for line in value.lines() {
+        ui.label(line);
+    }
 }
 
 /// `a` mixed toward `b` by `t` (0..=1), per channel.
@@ -689,6 +860,19 @@ impl Viewer<'_> {
         self.doc.nodes.get(&id).map(|n| &n.kind)
     }
 
+    /// A pin label's tooltip: the pin's value on the watched graph (only while one is watched).
+    fn pin_hover(&self, label: egui::Response, id: NodeId, side: super::watch::PinSide) {
+        if self.live.is_none() && self.snapshot.is_none() {
+            return;
+        }
+        let (doc, live, snapshot) = (self.doc, self.live, self.snapshot);
+        label.on_hover_ui(|ui| {
+            if let Some(value) = super::watch::pin_value(doc, live, snapshot, id, side) {
+                pin_value_ui(ui, &value);
+            }
+        });
+    }
+
     /// The rule a node belongs to, for live coloring.
     fn rule_of(&self, id: NodeId) -> Option<(&str, Option<usize>)> {
         self.owners
@@ -700,6 +884,19 @@ impl Viewer<'_> {
 impl SnarlViewer<NodeId> for Viewer<'_> {
     fn title(&mut self, node: &NodeId) -> String {
         self.kind(*node).map_or_else(|| "?".into(), node_title)
+    }
+
+    fn final_node_rect(
+        &mut self,
+        node: egui_snarl::NodeId,
+        rect: egui::Rect,
+        ui: &mut egui::Ui,
+        snarl: &mut Snarl<NodeId>,
+    ) {
+        if let Some(id) = snarl.get_node(node).copied() {
+            self.geometry.note_layer(ui);
+            self.geometry.nodes.insert(id, rect);
+        }
     }
 
     fn node_frame(
@@ -785,7 +982,10 @@ impl SnarlViewer<NodeId> for Viewer<'_> {
                 self.debug_edit(PanelEdit::Breakpoint(BreakpointKind::Rule, rule, change));
             }
         }
-        let header = ui.selectable_label(self.selected == Some(id), format!("{title}  #{id}"));
+        let header = ui.selectable_label(
+            self.selected == Some(id) || self.picked.contains(&id),
+            format!("{title}  #{id}"),
+        );
         // A condition's live value while hovered (read from the paused or Live snapshot).
         let header = match (self.snapshot, self.kind(id)) {
             (Some(snapshot), Some(LogicNodeKind::Condition { .. })) => {
@@ -797,12 +997,23 @@ impl SnarlViewer<NodeId> for Viewer<'_> {
             _ => header,
         };
         if header.clicked() {
-            self.edits.push(PanelEdit::Select(Some(id)));
+            self.edits.push(if ui.input(|input| input.modifiers.shift) {
+                PanelEdit::ToggleNode(id)
+            } else {
+                PanelEdit::Select(Some(id))
+            });
         }
         if let Some(err) = self.errors.get(&id) {
             // Spoken as the error, in the theme's error color (graph_kit::badges).
             crate::graph_kit::badges::badge(ui, crate::graph_kit::badges::Severity::Error, err);
         }
+    }
+
+    fn current_transform(&mut self, to_global: &mut egui::emath::TSTransform, _snarl: &mut Snarl<NodeId>) {
+        if let Some(motion) = self.spacemouse.take() {
+            motion.apply_transform(to_global);
+        }
+        self.transform = *to_global;
     }
 
     fn inputs(&mut self, node: &NodeId) -> usize {
@@ -823,7 +1034,9 @@ impl SnarlViewer<NodeId> for Viewer<'_> {
         snarl: &mut Snarl<NodeId>,
     ) -> impl egui_snarl::ui::SnarlPin + 'static {
         let id = snarl.get_node(pin.id.node).copied().unwrap_or(0);
-        ui.label(tr!("ed-logic-graph-editor-in", "in"));
+        let label = ui.label(tr!("ed-logic-graph-editor-in", "in"));
+        self.geometry.inputs.insert(id, label.rect.center().y);
+        self.pin_hover(label, id, super::watch::PinSide::In);
         let color = self.kind(id).map_or(egui::Color32::GRAY, kind_color);
         let info = PinInfo::circle().with_fill(color);
         match self.doc.wire_into(id) {
@@ -839,7 +1052,9 @@ impl SnarlViewer<NodeId> for Viewer<'_> {
         snarl: &mut Snarl<NodeId>,
     ) -> impl egui_snarl::ui::SnarlPin + 'static {
         let id = snarl.get_node(pin.id.node).copied().unwrap_or(0);
-        ui.label(tr!("ed-logic-graph-editor-then", "then"));
+        let label = ui.label(tr!("ed-logic-graph-editor-then", "then"));
+        self.geometry.outputs.insert(id, label.rect.center().y);
+        self.pin_hover(label, id, super::watch::PinSide::Out);
         let color = self.kind(id).map_or(egui::Color32::GRAY, kind_color);
         let info = PinInfo::triangle().with_fill(color);
         match self.doc.wires.get(&id) {
@@ -1055,9 +1270,21 @@ pub fn issue_rows(issues: &[LogicIssue]) -> Vec<(&'static str, &'static str, Opt
 /// Draws the panel against `world` and applies its edits.
 #[tracing::instrument(target = "regia_editor", skip_all, name = "editor.logic_graph_panel")]
 pub fn logic_graph_panel(ui: &mut egui::Ui, world: &mut World) {
-    let edits = draw(ui, world);
+    crate::spacemouse_panes::PaneNav::publish(ui.ctx(), world);
+    let tab_action = tabs::toolbar::<LogicEditor>(ui, world);
+    let (edits, clipboard_action) = draw(ui, world);
     let dragging = ui.input(|i| i.pointer.any_down());
     apply(world, edits, dragging);
+    let result = if let Some(action) = tab_action {
+        tabs::run::<LogicEditor>(world, action).map(|_| ())
+    } else if let Some(action) = clipboard_action {
+        clip::perform::<LogicEditor>(ui.ctx(), world, action)
+    } else {
+        Ok(())
+    };
+    if let Err(err) = result {
+        world.resource_mut::<LogicEditor>().toast = err;
+    }
 }
 
 /// Applies panel edits after a frame (also what the tests drive). A refused op leaves the document
@@ -1072,8 +1299,17 @@ pub fn apply(world: &mut World, edits: Vec<PanelEdit>, _dragging: bool) {
                 }
             }
             PanelEdit::Select(node) => {
-                world.get_resource_or_insert_with(LogicEditor::default).selected = node
+                world
+                    .get_resource_or_insert_with(LogicEditor::default)
+                    .select(node.into_iter().collect());
             }
+            PanelEdit::ToggleNode(node) => {
+                let mut editor = world.get_resource_or_insert_with(LogicEditor::default);
+                let mut picked = editor.selected();
+                clip::toggle(&mut picked, node);
+                editor.select(picked);
+            }
+            PanelEdit::SelectNodes(nodes) => world.resource_mut::<LogicEditor>().select(nodes),
             PanelEdit::Watch(bits) => world.get_resource_or_insert_with(LogicEditor::default).watch = bits,
             PanelEdit::Control(control) => {
                 world
@@ -1137,6 +1373,12 @@ pub fn apply(world: &mut World, edits: Vec<PanelEdit>, _dragging: bool) {
                     .watches
                     .live = on;
             }
+            PanelEdit::DebugTarget(target) => {
+                world
+                    .get_resource_or_insert_with(LogicEditor::default)
+                    .remote
+                    .target = target;
+            }
             PanelEdit::Evaluate(text) => {
                 let mut editor = world.get_resource_or_insert_with(LogicEditor::default);
                 let result = super::watch::evaluate(editor.watches.snapshot.as_ref(), &text);
@@ -1150,6 +1392,36 @@ pub fn apply(world: &mut World, edits: Vec<PanelEdit>, _dragging: bool) {
                     world.get_resource_or_insert_with(LogicEditor::default).toast =
                         format!("{message} ({code})");
                 }
+            }
+            PanelEdit::RescanBindings => {
+                super::bindings::refresh(world);
+                let tasks = world
+                    .get_resource::<super::bindings::LogicBindingCatalog>()
+                    .map_or(0, |c| c.tasks.len());
+                world.get_resource_or_insert_with(LogicEditor::default).toast = tr!(
+                    "ed-logic-graph-editor-binding-rescanned",
+                    "Rescanned: { $n ->\n    [one] { $n } task\n   *[other] { $n } tasks\n} known",
+                    n = tasks
+                );
+            }
+            PanelEdit::NewHandler(node, name) => {
+                let request = super::handlers::HandlerRequest {
+                    node,
+                    name,
+                    open: true,
+                    dry_run: false,
+                };
+                let toast = match super::handlers::new_handler(world, &request) {
+                    Ok(out) => tr!(
+                        "ed-logic-graph-editor-binding-handler-written",
+                        "Handler { $task } written to { $path }:{ $line }",
+                        task = out.task,
+                        path = out.path.display(),
+                        line = out.line
+                    ),
+                    Err((code, message)) => format!("{message} ({code})"),
+                };
+                world.get_resource_or_insert_with(LogicEditor::default).toast = toast;
             }
         }
     }
@@ -1237,8 +1509,12 @@ fn f9_edit(editor: &LogicEditor, key: Option<&str>) -> Option<PanelEdit> {
     Some(PanelEdit::Breakpoint(BreakpointKind::Rule, rule, change))
 }
 
-fn draw(ui: &mut egui::Ui, world: &mut World) -> Vec<PanelEdit> {
+fn draw(ui: &mut egui::Ui, world: &mut World) -> (Vec<PanelEdit>, Option<clip::Action>) {
     let mut edits = Vec::new();
+    let mut clipboard = None;
+    // The catalog is built once (then on Rescan), not per frame.
+    super::bindings::ensure(world);
+    let catalog_revision = super::catalog_revision(world);
     let tasks = super::palette_tasks(world);
     let revision = world.get_resource::<LogicEditor>().map_or(0, |e| e.revision);
     let cached = world
@@ -1274,16 +1550,32 @@ fn draw(ui: &mut egui::Ui, world: &mut World) -> Vec<PanelEdit> {
             owners
         }
     };
+    let view = match &state.bindings {
+        Some((revs, view)) if *revs == (revision, catalog_revision) => view.clone(),
+        _ => {
+            let catalog = world.get_resource::<super::bindings::LogicBindingCatalog>();
+            let view = std::sync::Arc::new(binding_ui::BindingView {
+                events: super::bindings::event_names(catalog, &editor.doc),
+                variables: super::bindings::variables(&editor.doc),
+                handlers: catalog.is_some_and(|c| c.game_crate.is_some()),
+            });
+            state.bindings = Some(((revision, catalog_revision), view.clone()));
+            view
+        }
+    };
     toolbar(ui, &editor, &mut state, &mut edits);
     if editor.is_open()
         && fresh
         && f9_gate(ui, world)
-        && ui.input(|i| i.key_pressed(egui::Key::F9))
+        && ui.ctx().input_mut(|i| {
+            i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::F9))
+        })
         && let Some(edit) = f9_edit(&editor, key.as_deref())
     {
         edits.push(edit);
     }
     if editor.is_open() {
+        clipboard = clip::toolbar(ui, editor.selected.is_some(), true, state.clipboard_at);
         let errors: BTreeMap<NodeId, String> = issues
             .iter()
             .filter_map(|i| i.node.map(|n| (n, format!("{}: {}", i.code, i.message))))
@@ -1306,13 +1598,15 @@ fn draw(ui: &mut egui::Ui, world: &mut World) -> Vec<PanelEdit> {
         egui::Panel::right("logic-inspector")
             .resizable(true)
             .default_size(280.0)
-            .show(ui, |ui| inspector_ui(ui, &editor, &tasks, &mut state, &mut edits));
+            .show(ui, |ui| {
+                inspector_ui(ui, &editor, &tasks, &view, &mut state, &mut edits)
+            });
         egui::Panel::bottom("logic-bottom")
             .resizable(true)
             .default_size(150.0)
             .show(ui, |ui| {
-                ui.columns(2, |cols| {
-                    cols[0].horizontal(|ui| {
+                let tabs_ui = |ui: &mut egui::Ui, state: &mut PanelState, edits: &mut Vec<PanelEdit>| {
+                    ui.horizontal(|ui| {
                         for (tab, label) in BottomTab::ALL {
                             if ui.selectable_label(state.tab == tab, label).clicked() {
                                 state.tab = tab;
@@ -1320,18 +1614,29 @@ fn draw(ui: &mut egui::Ui, world: &mut World) -> Vec<PanelEdit> {
                         }
                     });
                     match state.tab {
-                        BottomTab::Issues => issues_ui(&mut cols[0], &issues, &mut edits),
+                        BottomTab::Issues => issues_ui(ui, &issues, edits),
                         BottomTab::Breakpoints => {
-                            breakpoints_ui(&mut cols[0], &editor, &bps, key.is_some(), &mut edits);
+                            breakpoints_ui(ui, &editor, &bps, key.is_some(), edits);
                         }
-                        BottomTab::Variables => variables_ui(&mut cols[0], &editor, &mut state, &mut edits),
-                        BottomTab::Watch => watch_ui(&mut cols[0], &editor, &mut state, &mut edits),
+                        BottomTab::Variables => variables_ui(ui, &editor, state, edits),
+                        BottomTab::Watch => watch_ui(ui, &editor, state, edits),
                         BottomTab::Usages => {
-                            super::usages::usages_tab(&mut cols[0], usage_answer.as_ref(), &root, &mut edits);
+                            super::usages::usages_tab(ui, usage_answer.as_ref(), &root, edits);
                         }
                     }
-                    live_ui(&mut cols[1], &editor, &mut state, &mut edits);
-                });
+                };
+                // `Ui::columns` gives each column (width - spacing) / 2, which is negative when the
+                // bottom panel is squeezed to nothing between the side panels; egui asserts on a
+                // negative width, so a panel narrower than the spacing stacks the two halves.
+                if ui.available_width() > ui.spacing().item_spacing.x {
+                    ui.columns(2, |cols| {
+                        tabs_ui(&mut cols[0], &mut state, &mut edits);
+                        live_ui(&mut cols[1], &editor, &mut state, &mut edits);
+                    });
+                } else {
+                    tabs_ui(ui, &mut state, &mut edits);
+                    live_ui(ui, &editor, &mut state, &mut edits);
+                }
             });
         if state.snarl_rev != Some(editor.revision) || state.snarl.is_none() {
             state.snarl = Some(build_snarl(&editor.doc));
@@ -1364,6 +1669,8 @@ fn draw(ui: &mut egui::Ui, world: &mut World) -> Vec<PanelEdit> {
                     live: editor.live.as_ref(),
                     owners: &owners,
                     selected: editor.selected,
+                    picked: &state.clipboard_selection,
+                    transform: Default::default(),
                     edits: &mut edits,
                     breakpoints: &bps,
                     snapshot: editor.watches.snapshot.as_ref(),
@@ -1374,20 +1681,38 @@ fn draw(ui: &mut egui::Ui, world: &mut World) -> Vec<PanelEdit> {
                     focused: state.ring,
                     focus_color: crate::canvas_keys::focus_color(ui.ctx()),
                     ring_applied: &mut state.ring_applied,
+                    geometry: &mut state.geometry,
+                    spacemouse: crate::spacemouse_panes::CanvasMotion::for_graph_canvas(
+                        ui,
+                        egui::Id::new("regia_editor.logic_canvas"),
+                    ),
                 };
+                viewer.geometry.begin();
                 let style = SnarlStyle {
                     collapsible: Some(false),
                     ..SnarlStyle::new()
                 };
-                let salt = (
-                    "logic-canvas",
-                    editor.path.clone().unwrap_or_default(),
-                    state.frame_epoch,
+                let salt = ("logic-canvas", editor.session, state.frame_epoch);
+                let name = tr!(
+                    "ed-logic-graph-editor-clipboard-logic-canvas",
+                    "Logic graph canvas, { $count } nodes",
+                    count = editor.doc.nodes.len()
                 );
-                let name = format!("Logic graph canvas, {} nodes", editor.doc.nodes.len());
                 let widget = SnarlWidget::new().id_salt(salt).style(style);
-                crate::graph_kit::canvas::show(ui, &widget, &mut snarl, &mut viewer, framed, &name);
+                let response =
+                    crate::graph_kit::canvas::show(ui, &widget, &mut snarl, &mut viewer, framed, &name);
+                if let Some(at) = clip::cursor(&response, viewer.transform) {
+                    state.clipboard_at = at;
+                }
+                if framed.is_none()
+                    && let Some(nodes) =
+                        clip::snarl_box(ui, &widget, &snarl, |id| Some(*id), &mut state.clipboard_box)
+                {
+                    edits.push(PanelEdit::SelectNodes(nodes));
+                }
+                clipboard = clipboard.or_else(|| clip::shortcut(&response, state.clipboard_at));
                 state.wire_search = wire_search;
+                wire_hover_ui(ui.ctx(), &editor, &state.geometry);
             }
             // Dragged nodes: one coalesced move step per node.
             for (_, pos, id) in snarl.nodes_pos_ids() {
@@ -1423,6 +1748,8 @@ fn draw(ui: &mut egui::Ui, world: &mut World) -> Vec<PanelEdit> {
                 | PanelEdit::Variable(_)
                 | PanelEdit::FindUsages(_)
                 | PanelEdit::OpenUsage(_)
+                | PanelEdit::RescanBindings
+                | PanelEdit::NewHandler(..)
         )
     });
     if !fresh {
@@ -1438,6 +1765,8 @@ fn draw(ui: &mut egui::Ui, world: &mut World) -> Vec<PanelEdit> {
                     | PanelEdit::Variable(_)
                     | PanelEdit::FindUsages(_)
                     | PanelEdit::OpenUsage(_)
+                    | PanelEdit::RescanBindings
+                    | PanelEdit::NewHandler(..)
             )
         });
     } else if debug_edit {
@@ -1445,7 +1774,7 @@ fn draw(ui: &mut egui::Ui, world: &mut World) -> Vec<PanelEdit> {
     }
     editor.ui = state;
     world.insert_resource(editor);
-    edits
+    (edits, clipboard)
 }
 
 /// The Nodes list beside the canvas: the canvas's keyboard route (FU-5, ADR-8628; the pattern of
@@ -1509,7 +1838,11 @@ fn nodes_ui(
         match action {
             GraphAction::Activate(row) => {
                 if let Some(id) = node(row) {
-                    edits.push(PanelEdit::Select(Some(id)));
+                    edits.push(if ui.input(|input| input.modifiers.shift) {
+                        PanelEdit::ToggleNode(id)
+                    } else {
+                        PanelEdit::Select(Some(id))
+                    });
                     state.frame = Some(id);
                 }
             }
@@ -1606,7 +1939,6 @@ fn toolbar(ui: &mut egui::Ui, editor: &LogicEditor, state: &mut PanelState, edit
         if editor.is_open() && ui.button(tr!("ed-logic-graph-editor-save", "Save")).clicked() {
             edits.push(PanelEdit::Save);
         }
-        ui.weak(&editor.toast);
     });
 }
 
@@ -1727,6 +2059,7 @@ fn inspector_ui(
     ui: &mut egui::Ui,
     editor: &LogicEditor,
     tasks: &[String],
+    view: &binding_ui::BindingView,
     state: &mut PanelState,
     edits: &mut Vec<PanelEdit>,
 ) {
@@ -1771,8 +2104,17 @@ fn inspector_ui(
                     },
                 ));
             }
-            ui.label(tr!("ed-logic-graph-editor-event-ron", "Event (RON)"));
-            if let Some(event) = ron_field(ui, state, id, "event", event) {
+            ui.label(tr!("ed-logic-graph-editor-binding-event", "Event"));
+            let picked = binding_ui::event_editor(ui, state, id, event, view);
+            let typed = egui::CollapsingHeader::new(tr!(
+                "ed-logic-graph-editor-binding-advanced-event-as-ron",
+                "Advanced: event as RON"
+            ))
+            .id_salt(("logic-event-ron", id))
+            .show(ui, |ui| ron_field(ui, state, id, "event", event))
+            .body_returned
+            .flatten();
+            if let Some(event) = picked.or(typed) {
                 edits.push(ops(
                     "set event",
                     LogicOp::SetEvent {
@@ -1893,23 +2235,55 @@ fn inspector_ui(
                 egui::WidgetType::ComboBox,
                 &tr!("ed-logic-graph-editor-task", "Task"),
             );
-            ui.label(tr!(
-                "ed-logic-graph-editor-parameters-ron-bindings",
-                "Parameters (RON bindings)"
-            ));
+            ui.horizontal(|ui| {
+                if ui
+                    .button(tr!("ed-logic-graph-editor-binding-rescan-code", "Rescan code"))
+                    .clicked()
+                {
+                    edits.push(PanelEdit::RescanBindings);
+                }
+                if view.handlers {
+                    let field = ui.text_edit_singleline(&mut state.handler_name);
+                    crate::a11y_audit::name(
+                        field,
+                        egui::WidgetType::TextEdit,
+                        &tr!(
+                            "ed-logic-graph-editor-binding-handler-name",
+                            "New handler type name"
+                        ),
+                    );
+                    if ui
+                        .button(tr!("ed-logic-graph-editor-binding-new-handler", "New handler"))
+                        .clicked()
+                        && !state.handler_name.trim().is_empty()
+                    {
+                        let name = std::mem::take(&mut state.handler_name).trim().to_string();
+                        edits.push(PanelEdit::NewHandler(id, name));
+                    }
+                }
+            });
+            let params = super::bindings::task_params(task);
+            let set_binding = |key: &str, b: Binding| {
+                PanelEdit::Ops(
+                    "set parameter".into(),
+                    Some(format!("inspect:{id}:set:{key}")),
+                    vec![LogicOp::SetBinding {
+                        node: id,
+                        key: key.to_string(),
+                        value: Some(b),
+                    }],
+                )
+            };
+            ui.label(tr!("ed-logic-graph-editor-binding-parameters", "Parameters"));
             for (key, binding) in set {
                 ui.horizontal(|ui| {
                     ui.label(key);
-                    if let Some(b) = ron_field::<Binding>(ui, state, id, &format!("set:{key}"), binding) {
-                        edits.push(PanelEdit::Ops(
-                            "set parameter".into(),
-                            None,
-                            vec![LogicOp::SetBinding {
-                                node: id,
-                                key: key.clone(),
-                                value: Some(b),
-                            }],
-                        ));
+                    let kind = params
+                        .iter()
+                        .find(|p| p.name == key)
+                        .map_or(super::bindings::ParamKind::Any, |p| p.kind);
+                    if let Some(b) = binding_ui::binding_editor(ui, state, id, key, binding, kind, view) {
+                        edits.push(set_binding(key, b));
                     }
                     if ui.small_button("\u{1f5d9}").clicked() {
                         edits.push(PanelEdit::Ops(
@@ -1924,6 +2298,67 @@ fn inspector_ui(
                     }
                 });
             }
+            let missing: Vec<_> = params.iter().filter(|p| !set.contains_key(p.name)).collect();
+            if !missing.is_empty() {
+                let combo = egui::ComboBox::from_id_salt(("logic-add-param", id))
+                    .selected_text(tr!(
+                        "ed-logic-graph-editor-binding-add-known-parameter",
+                        "Add a parameter of this task"
+                    ))
+                    .show_ui(ui, |ui| {
+                        for p in &missing {
+                            let label = if p.required {
+                                tr!(
+                                    "ed-logic-graph-editor-binding-param-required",
+                                    "{ $name } ({ $kind }, required)",
+                                    name = p.name,
+                                    kind = p.kind.name()
+                                )
+                            } else {
+                                tr!(
+                                    "ed-logic-graph-editor-binding-param-optional",
+                                    "{ $name } ({ $kind })",
+                                    name = p.name,
+                                    kind = p.kind.name()
+                                )
+                            };
+                            if ui.selectable_label(false, label).clicked() {
+                                edits.push(PanelEdit::Ops(
+                                    "add parameter".into(),
+                                    None,
+                                    vec![LogicOp::SetBinding {
+                                        node: id,
+                                        key: p.name.to_string(),
+                                        value: Some(binding_ui::default_binding(p.kind, &view.variables)),
+                                    }],
+                                ));
+                            }
+                        }
+                    });
+                crate::a11y_audit::name(
+                    combo.response,
+                    egui::WidgetType::ComboBox,
+                    &tr!(
+                        "ed-logic-graph-editor-binding-add-known-parameter",
+                        "Add a parameter of this task"
+                    ),
+                );
+            }
+            egui::CollapsingHeader::new(tr!(
+                "ed-logic-graph-editor-binding-advanced-parameters-as-ron",
+                "Advanced: parameters as RON"
+            ))
+            .id_salt(("logic-params-ron", id))
+            .show(ui, |ui| {
+                for (key, binding) in set {
+                    ui.horizontal(|ui| {
+                        ui.label(key);
+                        if let Some(b) = ron_field::<Binding>(ui, state, id, &format!("set:{key}"), binding) {
+                            edits.push(set_binding(key, b));
+                        }
+                    });
+                }
+            });
             ui.horizontal(|ui| {
                 let field = ui.text_edit_singleline(&mut state.new_key);
                 crate::a11y_audit::name(
@@ -1991,8 +2426,89 @@ fn issues_ui(ui: &mut egui::Ui, issues: &[LogicIssue], edits: &mut Vec<PanelEdit
         });
 }
 
+/// The debug target picker (play-in-editor, the launched game, or whichever runs) and the
+/// launched game's connection state.
+fn debug_target_ui(ui: &mut egui::Ui, editor: &LogicEditor, edits: &mut Vec<PanelEdit>) {
+    use super::remote::DebugTarget;
+    let label = |t: DebugTarget| match t {
+        DebugTarget::Auto => tr!(
+            "ed-logic-graph-editor-debug-target-auto",
+            "Play-in-editor or launched game"
+        ),
+        DebugTarget::Play => tr!("ed-logic-graph-editor-debug-target-play", "Play-in-editor"),
+        DebugTarget::Launch => tr!("ed-logic-graph-editor-debug-target-launch", "Launched game"),
+    };
+    let remote = &editor.remote;
+    let combo = egui::ComboBox::from_id_salt("logic-debug-target")
+        .selected_text(label(remote.target))
+        .show_ui(ui, |ui| {
+            for target in DebugTarget::ALL {
+                if ui
+                    .selectable_label(remote.target == target, label(target))
+                    .clicked()
+                {
+                    edits.push(PanelEdit::DebugTarget(target));
+                }
+            }
+        });
+    crate::a11y_audit::name(
+        combo.response,
+        egui::WidgetType::ComboBox,
+        &tr!("ed-logic-graph-editor-debug-target", "Debug target"),
+    );
+    if let Some(dir) = &remote.dir {
+        if remote.connected {
+            ui.weak(tr!(
+                "ed-logic-graph-editor-debug-attached",
+                "Attached to the launched game ({ $graphs } graphs)",
+                graphs = remote.graphs.len()
+            ))
+            .on_hover_text(dir.display().to_string());
+        } else {
+            ui.colored_label(
+                crate::theme::ui_tokens(ui.ctx()).accents.alert,
+                tr!(
+                    "ed-logic-graph-editor-debug-connecting",
+                    "Connecting to the launched game: { $error }",
+                    error = remote.error.clone().unwrap_or_default()
+                ),
+            )
+            .on_hover_text(dir.display().to_string());
+        }
+    }
+}
+
+/// The selected node's pin values on the watched graph: the canvas hover tooltips' text, reachable
+/// from the keyboard (select the node in the Nodes list).
+fn selected_pins_ui(ui: &mut egui::Ui, editor: &LogicEditor) {
+    let Some(id) = editor.selected else {
+        return;
+    };
+    let (live, snapshot) = (editor.live.as_ref(), editor.watches.snapshot.as_ref());
+    let values: Vec<_> = [super::watch::PinSide::In, super::watch::PinSide::Out]
+        .into_iter()
+        .filter_map(|side| super::watch::pin_value(&editor.doc, live, snapshot, id, side))
+        .collect();
+    if values.is_empty() {
+        return;
+    }
+    egui::CollapsingHeader::new(tr!(
+        "ed-logic-graph-editor-pin-values",
+        "Pin values of #{ $node }",
+        node = id
+    ))
+    .id_salt("logic-pin-values")
+    .show(ui, |ui| {
+        for value in &values {
+            pin_value_ui(ui, value);
+            ui.separator();
+        }
+    });
+}
+
 fn live_ui(ui: &mut egui::Ui, editor: &LogicEditor, state: &mut PanelState, edits: &mut Vec<PanelEdit>) {
     ui.strong(tr!("ed-logic-graph-editor-live", "Live"));
+    debug_target_ui(ui, editor, edits);
     if editor.agents.is_empty() {
         ui.weak(tr!(
             "ed-logic-graph-editor-play-the-game-to-see",
@@ -2077,6 +2593,7 @@ fn live_ui(ui: &mut egui::Ui, editor: &LogicEditor, state: &mut PanelState, edit
         );
     }
     evaluate_ui(ui, editor, state, edits);
+    selected_pins_ui(ui, editor);
     ui.label(tr!(
         "ed-logic-graph-editor-tick",
         "{ $n } · tick { $ticks }{ $n2 }",
@@ -2167,12 +2684,6 @@ fn breakpoints_ui(
     }
     if let Some(error) = &editor.breakpoints.error {
         ui.colored_label(crate::theme::ui_tokens(ui.ctx()).warn, error);
-    }
-    if !cfg!(debug_assertions) {
-        ui.weak(tr!(
-            "ed-logic-graph-editor-breakpoints-apply-in-development-builds",
-            "Breakpoints apply in development builds only."
-        ));
     }
     if bps.rules.is_empty() && bps.events.is_empty() {
         ui.weak(tr!(

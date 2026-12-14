@@ -91,3 +91,12 @@ replayed (with or without a divergence), 1 when the bundle was refused or the ho
 | `desync_replay_no_hook` | No `DesyncReplay` hook is registered for the bundle's game; the message lists the registered ones. |
 | `desync_replay_failed` | The hook could not load the snapshot or step a frame; the message names the tick. |
 | `desync_bundle_io` | The file could not be read or written. |
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+net.desync {"endpoint": "host"}
+```

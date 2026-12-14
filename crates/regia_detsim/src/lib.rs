@@ -79,14 +79,14 @@
 
 // Plan row S-09 (ADR-8152).
 pub mod ai;
-pub mod broadphase;
+pub use regia_phys_core::broadphase;
 pub mod fixed;
-pub mod float;
-pub mod fpu;
+pub use regia_phys_core::float;
+pub use regia_phys_core::fpu;
 pub mod golden;
 pub mod hash;
 pub mod ids;
-pub mod math;
+pub use regia_phys_core::math;
 pub mod rng;
 pub mod tick;
 // Plan row S-16 (ADR-8154).
@@ -103,7 +103,7 @@ pub mod replay;
 pub mod scale_soak;
 pub mod soak;
 
-pub mod spatial;
+pub use regia_phys_core::spatial;
 
 pub mod ballistic;
 pub mod ground_vehicle;
@@ -116,26 +116,28 @@ mod platform;
 
 pub mod aim;
 pub mod projectile;
-pub mod state;
+pub use regia_phys_core::state;
 
 // Contact response for the broadphase bodies (ADR-8563).
 pub mod contact;
 
 // Render-free debug draw of the deterministic indexes, capture off by default (ADR-8562).
-pub mod debug;
+pub use regia_phys_core::debug;
 
 // The `.sight.ron` sight-table file (KI-GP-019, ADR-10405).
 pub mod fog_sight;
 
-/// The version of the bits [`math`] produces (ADR-8876). Lockstep peers compare it with the content hash
-/// (spec 121 § 14, ADR-8084): every change to the bits of a `math` function bumps it, and every det golden
-/// or pin that moves with it names the bump.
-///
-/// - `0`: the regia-absorb copy, every function the bare libm 0.2.16 call (the source game's sim bits,
-///   except its own canonical zero and NaN steps around `atan2f`).
-/// - `1`: [`math::atan2`] is the correctly rounded `atan2` with signed-zero inputs as `+0`, NaN results
-///   canonical and no `-0` result; the old bits are [`math::atan2_libm`]. Every other function is
-///   unchanged.
-pub const MATH_BITS_VERSION: u32 = 1;
+// The version of the bits `math` produces (ADR-8876); defined beside the math in `regia_phys_core`.
+pub use regia_phys_core::MATH_BITS_VERSION;
 
 pub mod walker;
+
+// Browser lockstep: the arithmetic corpus, its trace and the admission gate (spec 141 § 9, ADR-11354).
+pub mod web_lockstep;
+
+// The state container, hit history, correction smoother and world digest hook (ADR-14330); defined in
+// `regia_phys_core` beside the solver world they frame.
+pub use regia_phys_core::container;
+pub use regia_phys_core::digest;
+pub use regia_phys_core::history;
+pub use regia_phys_core::smoothing;

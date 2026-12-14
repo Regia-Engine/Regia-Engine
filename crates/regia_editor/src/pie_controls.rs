@@ -2,13 +2,14 @@
 //! Play start options, time scale and mute (spec addendum § 15.1, ADR-7829).
 //!
 //! - **Start.** A session starts from the level's player start (the default: the game's own spawn
-//!   rules decide), from the **editor camera** or from **one chosen player start**. The play world is
-//!   a copy of the edit world, so the choice is applied to the copy before the game's `on_load`:
-//!   every other `PlayerStart` loses its marker in the copy (a game's spawn rules can only pick the
-//!   chosen one), and for the camera a play-only `PlayerStart` is spawned at the editor camera's
-//!   pose. A play world that has no player after its first frame (a game with no player, or
-//!   Simulate) gets its window cameras placed at the editor camera's pose instead. The edit world is
-//!   never touched.
+//!   rules decide), from the **editor camera**, from **one chosen player start** or from a **clicked
+//!   point** (the viewport's right-click "Play from here": the surface under the cursor). The play
+//!   world is a copy of the edit world, so the choice is applied to the copy before the game's
+//!   `on_load`: every other `PlayerStart` loses its marker in the copy (a game's spawn rules can only
+//!   pick the chosen one), and for the camera or a point a play-only `PlayerStart` is spawned at the
+//!   editor camera's pose or on the point. A play world that has no player after its first frame (a
+//!   game with no player, or Simulate) gets its window cameras placed at the editor camera's pose
+//!   instead. The edit world is never touched.
 //! - **Time scale.** The play world's gameplay [`Time::time_scale`], 0.1..=4 (pause stays the Pause
 //!   button). It is per session: a new session starts at 1 unless the request sets it.
 //! - **Mute.** Mutes the play world's audio (the root bus of the play world's `regia_audio::Audio`,
@@ -37,16 +38,40 @@ pub enum PlayStart {
     Camera,
     /// One player start of the level, by its entity guid.
     Entity(Guid),
+    /// A world point (the surface under a viewport click): the player spawns there, facing the
+    /// editor camera's heading. Never the Play dropdown's choice: one session only.
+    Point(StartPoint),
+}
+
+/// A finite world point kept as its bits, so [`PlayStart`] and play requests stay `Eq`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct StartPoint([u32; 3]);
+
+impl StartPoint {
+    /// `point`, when every coordinate is finite.
+    #[must_use]
+    pub fn new(point: regia_core::math::Vec3) -> Option<Self> {
+        point
+            .is_finite()
+            .then(|| Self(point.to_array().map(f32::to_bits)))
+    }
+
+    /// The point.
+    #[must_use]
+    pub fn get(self) -> regia_core::math::Vec3 {
+        regia_core::math::Vec3::from_array(self.0.map(f32::from_bits))
+    }
 }
 
 impl PlayStart {
-    /// Stable name for the protocol (`player_start`, `camera`, `entity`).
+    /// Stable name for the protocol (`player_start`, `camera`, `entity`, `point`).
     #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
             Self::PlayerStart => "player_start",
             Self::Camera => "camera",
             Self::Entity(_) => "entity",
+            Self::Point(_) => "point",
         }
     }
 }
@@ -112,8 +137,10 @@ pub struct PieAudioMute {
 
 /// Agent and panel error codes of the start option.
 pub mod codes {
-    /// `start` is not `player_start`, `camera` or `entity`.
+    /// `start` is not `player_start`, `camera`, `entity` or `point`.
     pub const START_UNKNOWN: &str = "play_start_unknown";
+    /// `start: point` with no finite `point`, or whose `x`/`y` pixel meets no surface.
+    pub const START_NO_SURFACE: &str = "play_start_no_surface";
     /// `start: entity` with no `entity` guid, or one that is not a player start of the edit world.
     pub const START_NOT_PLAYER_START: &str = "play_start_not_player_start";
     /// `time_scale` outside 0.1..=4.
@@ -161,6 +188,31 @@ pub fn camera_pose(camera: &EditorCamera) -> Transform {
 /// Name of the play-only player start the camera option spawns.
 pub const CAMERA_START_NAME: &str = "pie start (editor camera)";
 
+/// Name of the play-only player start the point option spawns.
+pub const POINT_START_NAME: &str = "pie start (clicked point)";
+
+/// The pose of a point start: on `point`, upright, facing the editor camera's heading (its forward
+/// direction flattened onto the ground plane), so the player looks where the editor was looking.
+#[must_use]
+pub fn point_pose(point: regia_core::math::Vec3, camera: Option<&EditorCamera>) -> Transform {
+    use regia_core::math::{Quat, Vec3};
+    let forward = camera.map_or_else(|| EditorCamera::default().forward(), EditorCamera::forward);
+    let flat = Vec3::new(forward.x, 0.0, forward.z);
+    // A transform looks along its local −Z: yaw turns −Z onto the flattened forward. Straight down
+    // (no heading) keeps the identity rotation.
+    let rotation = if flat.length_squared() > 1e-8 {
+        let flat = flat.normalize();
+        Quat::from_rotation_y((-flat.x).atan2(-flat.z))
+    } else {
+        Quat::IDENTITY
+    };
+    Transform {
+        translation: point,
+        rotation,
+        scale: Vec3::ONE,
+    }
+}
+
 /// Applies `start` to the play world `play` after the level is spawned and before the game's
 /// `on_load`: only the chosen start keeps its `PlayerStart` marker. `camera` is the editor camera
 /// of the edit world.
@@ -172,7 +224,7 @@ pub fn apply_start(play: &mut World, start: PlayStart, camera: Option<&EditorCam
     use regia_framework::player::PlayerStart;
     let keep = match start {
         PlayStart::PlayerStart => return Ok(()),
-        PlayStart::Camera => None,
+        PlayStart::Camera | PlayStart::Point(_) => None,
         PlayStart::Entity(guid) => {
             let found = play
                 .query_filtered::<(Entity, &EntityGuid), With<PlayerStart>>()
@@ -198,10 +250,17 @@ pub fn apply_start(play: &mut World, start: PlayStart, camera: Option<&EditorCam
     for entity in &others {
         play.entity_mut(*entity).remove::<PlayerStart>();
     }
-    if start == PlayStart::Camera {
-        let pose = camera.map_or_else(|| camera_pose(&EditorCamera::default()), camera_pose);
+    let spawned = match start {
+        PlayStart::Camera => Some((
+            CAMERA_START_NAME,
+            camera.map_or_else(|| camera_pose(&EditorCamera::default()), camera_pose),
+        )),
+        PlayStart::Point(point) => Some((POINT_START_NAME, point_pose(point.get(), camera))),
+        PlayStart::PlayerStart | PlayStart::Entity(_) => None,
+    };
+    if let Some((name, pose)) = spawned {
         play.spawn((
-            Name::new(CAMERA_START_NAME),
+            Name::new(name),
             pose,
             GlobalTransform(pose.compute_affine()),
             PlayerStart,
@@ -216,7 +275,14 @@ pub fn apply_start(play: &mut World, start: PlayStart, camera: Option<&EditorCam
     Ok(())
 }
 
-/// After the first frame of a session that started at the camera: when the play world has no
+/// Whether `start` spawns a play-only player start ([`CAMERA_START_NAME`], [`POINT_START_NAME`]):
+/// the session counts it as a play-only entity and places its cameras after the first frame.
+#[must_use]
+pub fn spawns_start(start: PlayStart) -> bool {
+    matches!(start, PlayStart::Camera | PlayStart::Point(_))
+}
+
+/// After the first frame of a session that started at the camera or a point: when the play world has no
 /// player, its window cameras move to the editor camera's pose ("places the play camera"). Answers
 /// how many cameras moved.
 pub fn place_cameras_without_player(play: &mut World, camera: Option<&EditorCamera>) -> usize {
@@ -340,6 +406,7 @@ fn start_label(start: PlayStart, starts: &[(Guid, String)]) -> String {
             || "From player start (gone)".to_owned(),
             |(_, name)| format!("From {name}"),
         ),
+        PlayStart::Point(_) => tr!("ed-pie-controls-from-a-clicked-point", "From a clicked point"),
     }
 }
 
@@ -535,20 +602,25 @@ use serde_json::{Value, json};
 
 use crate::viewport_agent::Handler;
 
-/// `start` as `editor.play_state` answers it: `{ kind, entity? }`.
+/// `start` as `editor.play_state` answers it: `{ kind, entity?, point? }`.
 #[must_use]
 pub fn start_json(start: PlayStart) -> Value {
     match start {
         PlayStart::Entity(guid) => json!({ "kind": start.as_str(), "entity": guid.to_string() }),
-        _ => json!({ "kind": start.as_str() }),
+        PlayStart::Point(point) => json!({ "kind": start.as_str(), "point": point.get().to_array() }),
+        PlayStart::PlayerStart | PlayStart::Camera => json!({ "kind": start.as_str() }),
     }
 }
 
-/// Parses `editor.play`'s `start`, `entity`, `time_scale` and `mute` into `options`.
+/// Parses `editor.play`'s `start`, `entity`, `point` (or `x`/`y` with `view`/`width`/`height`),
+/// `time_scale` and `mute` into `options`. A point given as a pixel is cast into the level the way
+/// the viewport's "Play from here" does ([`crate::surface_tools::surface_at`]); the caller brings
+/// transforms up to date first.
 ///
 /// # Errors
 ///
-/// [`codes::START_UNKNOWN`], [`codes::START_NOT_PLAYER_START`], [`codes::TIME_SCALE_OUT_OF_RANGE`].
+/// [`codes::START_UNKNOWN`], [`codes::START_NOT_PLAYER_START`], [`codes::START_NO_SURFACE`],
+/// [`codes::TIME_SCALE_OUT_OF_RANGE`].
 pub fn play_params(
     world: &World,
     params: &Value,
@@ -572,10 +644,13 @@ pub fn play_params(
                     )
                 })?)
             }
+            "point" => PlayStart::Point(point_param(world, params)?),
             _ => {
                 return Err(play_option_error(
                     codes::START_UNKNOWN,
-                    format!("`start` must be \"player_start\", \"camera\" or \"entity\", not {start}"),
+                    format!(
+                        "`start` must be \"player_start\", \"camera\", \"entity\" or \"point\", not {start}"
+                    ),
                 ));
             }
         });
@@ -587,6 +662,46 @@ pub fn play_params(
         options.muted = mute;
     }
     Ok(())
+}
+
+/// The point of `start: "point"`: `point: [x, y, z]` in world units, else the surface under the
+/// pane pixel `x`/`y`.
+fn point_param(world: &World, params: &Value) -> Result<StartPoint, RpcError> {
+    use crate::agent_ext::play_option_error;
+    if let Some(point) = params.get("point").filter(|v| !v.is_null()) {
+        let coords: Option<Vec<f32>> = point.as_array().filter(|a| a.len() == 3).and_then(|a| {
+            // A coordinate beyond f32 becomes infinite and is refused below.
+            a.iter().map(|v| v.as_f64().map(|v| v as f32)).collect()
+        });
+        return coords
+            .and_then(|c| StartPoint::new(regia_core::math::Vec3::new(c[0], c[1], c[2])))
+            .ok_or_else(|| {
+                play_option_error(
+                    codes::START_NO_SURFACE,
+                    format!("`point` must be three finite numbers [x, y, z], not {point}"),
+                )
+            });
+    }
+    let pixel = |name: &str| params.get(name).and_then(Value::as_f64).map(|v| v as f32);
+    let (Some(x), Some(y)) = (pixel("x"), pixel("y")) else {
+        return Err(play_option_error(
+            codes::START_NO_SURFACE,
+            "`start: \"point\"` needs `point: [x, y, z]` or the pane pixel `x`/`y`",
+        ));
+    };
+    let (view, size) = crate::handles::pane_view(world, params)?;
+    let pointer = regia_core::math::Vec2::new(x, y);
+    crate::surface_tools::surface_at(world, &view, size, pointer, &[])
+        .and_then(|hit| StartPoint::new(hit.position))
+        .ok_or_else(|| {
+            play_option_error(
+                codes::START_NO_SURFACE,
+                format!(
+                    "no surface under the pixel ({x}, {y}) of the {}×{} pane",
+                    size.x, size.y
+                ),
+            )
+        })
 }
 
 /// A `time_scale` parameter.
@@ -729,6 +844,74 @@ mod tests {
         assert_eq!(left, vec![b]);
         let missing = apply_start(&mut world, PlayStart::Entity(a), None).expect_err("a lost its marker");
         assert!(missing.starts_with(codes::START_NOT_PLAYER_START), "{missing}");
+    }
+
+    /// PIE-05: a point start keeps no level start and spawns one play-only start on the point,
+    /// facing the editor camera's heading.
+    #[test]
+    fn the_point_start_spawns_a_play_only_start_on_the_point() {
+        use regia_core::math::Vec3;
+        use regia_framework::player::PlayerStart;
+        let mut world = World::new();
+        world.spawn((EntityGuid(Guid::new_random()), Transform::default(), PlayerStart));
+        let at = Vec3::new(4.0, 1.5, -2.0);
+        let point = StartPoint::new(at).expect("finite");
+        let camera = EditorCamera::default();
+        apply_start(&mut world, PlayStart::Point(point), Some(&camera)).expect("start");
+        let starts: Vec<(String, Transform)> = world
+            .query_filtered::<(&Name, &Transform), With<PlayerStart>>()
+            .iter(&world)
+            .map(|(name, pose)| (name.as_str().to_owned(), *pose))
+            .collect();
+        assert_eq!(starts.len(), 1, "only the point start keeps a marker");
+        assert_eq!(starts[0].0, POINT_START_NAME);
+        assert!(
+            (starts[0].1.translation - at).length() < 1e-5,
+            "{:?}",
+            starts[0].1
+        );
+        let facing = starts[0].1.rotation * Vec3::NEG_Z;
+        let heading = Vec3::new(camera.forward().x, 0.0, camera.forward().z).normalize();
+        assert!((facing - heading).length() < 1e-4, "{facing:?} vs {heading:?}");
+        assert!(spawns_start(PlayStart::Point(point)));
+        assert_eq!(StartPoint::new(Vec3::new(f32::NAN, 0.0, 0.0)), None);
+        assert_eq!(
+            start_json(PlayStart::Point(point)),
+            json!({ "kind": "point", "point": [4.0, 1.5, -2.0] })
+        );
+    }
+
+    /// PIE-05 agent option: `start: "point"` takes `point: [x, y, z]` or a pane pixel; a bad
+    /// point or a pixel over empty space is `play_start_no_surface`.
+    #[test]
+    fn the_point_option_parses_a_point_and_refuses_empty_space() {
+        let world = World::new();
+        let reason = |err: RpcError| {
+            err.data
+                .as_ref()
+                .and_then(|d| d["reason"].as_str().map(str::to_owned))
+                .unwrap_or_default()
+        };
+        let mut options = crate::pie::PlayOptions::default();
+        play_params(
+            &world,
+            &json!({ "start": "point", "point": [1, 2, 3] }),
+            &mut options,
+        )
+        .expect("a point");
+        let want = StartPoint::new(regia_core::math::Vec3::new(1.0, 2.0, 3.0)).expect("finite");
+        assert_eq!(options.start, Some(PlayStart::Point(want)));
+        for bad in [
+            json!({ "start": "point" }),
+            json!({ "start": "point", "point": [1, "a", 3] }),
+            json!({ "start": "point", "point": [1, 2] }),
+            json!({ "start": "point", "point": [1e39, 0, 0] }),
+            json!({ "start": "point", "x": 320, "y": 240 }),
+        ] {
+            let mut options = crate::pie::PlayOptions::default();
+            let err = play_params(&world, &bad, &mut options).expect_err("refused");
+            assert_eq!(reason(err), codes::START_NO_SURFACE, "{bad}");
+        }
     }
 
     /// Keyboard path (accessibility bar): Tab reaches the Mute toggle and Space queues the mute; the

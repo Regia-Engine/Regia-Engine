@@ -152,6 +152,7 @@ fn lock_sim_state_round_trips() {
                 Vec::new()
             },
             match_end: false,
+            control: Vec::new(),
         };
         sim.step(&frame);
     }

@@ -95,3 +95,14 @@ deterministic: sorted lists, project-relative paths, no time stamps.
 `regia describe` writes the same map offline (no systems: the CLI does not link the game) or, with `--live`, from the
 project's running app. `regia preflight` runs the lint and exits 1 on an error finding. `cargo xtask check-kinds`
 runs it over the samples.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+kinds.lint {"strictness": "warn"}
+kinds.list
+kinds.of {"entity": 4294967297}
+```

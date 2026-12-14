@@ -157,7 +157,8 @@ impl BakeMeshLoader for GltfBakeLoader {
                     TextureCookQuality::Low,
                 )
                 .map_err(|e| format!("{}: {e}", path.display()))?;
-                gltf_bake_source(&result.sub_assets).map_err(|e| format!("{}: {e}", path.display()))
+                gltf_bake_source(&result.sub_assets, &result.mesh_uv2)
+                    .map_err(|e| format!("{}: {e}", path.display()))
             }
             _ => Err(format!(
                 "{}: not a glTF (.gltf, .glb) or cooked mesh (.fckd)",
@@ -168,12 +169,16 @@ impl BakeMeshLoader for GltfBakeLoader {
 }
 
 /// The bake parts of an imported glTF: every `model` part (LOD0 and non-LOD nodes) with its
-/// cooked mesh and the factors of its material (white for glTF's default material).
+/// cooked mesh, any authored `TEXCOORD_1` (`mesh_uv2`, SP-50), and the factors of its material
+/// (white for glTF's default material).
 ///
 /// # Errors
 ///
 /// A sub-asset that does not decode, or no `model` sub-asset.
-pub fn gltf_bake_source(sub_assets: &[regia_asset_pipeline::GltfSubCook]) -> Result<BakeMeshSource, String> {
+pub fn gltf_bake_source(
+    sub_assets: &[regia_asset_pipeline::GltfSubCook],
+    mesh_uv2: &HashMap<AssetId, Vec<[f32; 2]>>,
+) -> Result<BakeMeshSource, String> {
     let mut meshes: HashMap<AssetId, CookedMesh> = HashMap::new();
     let mut materials: HashMap<AssetId, MaterialAssetRon> = HashMap::new();
     let mut model: Option<CookedModel> = None;
@@ -206,11 +211,17 @@ pub fn gltf_bake_source(sub_assets: &[regia_asset_pipeline::GltfSubCook]) -> Res
             continue;
         };
         let cpu = mesh.to_cpu_mesh().map_err(|e| format!("{}: {e}", part.node))?;
+        let mut pt_mesh = pt_mesh_from_cpu(&cpu);
+        if let Some(uv2) = mesh_uv2.get(&part.mesh)
+            && uv2.len() == pt_mesh.positions.len()
+        {
+            pt_mesh.uv2.clone_from(uv2);
+        }
         let material = part.material.and_then(|id| materials.get(&id));
         let base = material.map(|m| &m.base);
         let strength = base.map_or(1.0, |b| b.emissive_strength);
         parts.push(BakeMeshPart {
-            mesh: pt_mesh_from_cpu(&cpu),
+            mesh: pt_mesh,
             base_color: base.map_or([1.0; 4], |b| b.base_color),
             metallic: base.map_or(0.0, |b| b.metallic),
             roughness: base.map_or(1.0, |b| b.roughness),

@@ -421,10 +421,20 @@ fn constant_input<'d>(
     default: f32,
     what: &str,
 ) -> f32 {
+    // A connected input may resolve to a varying value the shading block cannot hold: resolve
+    // it on trial and undo every node, texture and parameter it declared when it is not a
+    // constant, so the material neither cooks nor binds what it never reads (KI-TL-016).
+    let saved = shader
+        .input(name)
+        .is_some_and(super::doc::Input::is_connected)
+        .then(|| t.checkpoint());
     let v = t.input(0, shader, name, ValueType::Float, scalar(default));
     match v.constant {
         Some(c) => c[0],
         None => {
+            if let Some(saved) = saved {
+                t.rollback(saved);
+            }
             t.lossy(
                 &format!("{}.{name}", shader.name),
                 format!(

@@ -201,3 +201,17 @@ Errors carry `data.reason`:
 | `nav_cell_version` | a blob from a newer format version |
 | `nav_cell_layout_mismatch` | a blob cooked for another layout or other build parameters |
 | `nav_unknown_cell` | that cell is not loaded |
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+nav.region_status
+nav.stream_begin
+nav.stream_cook_cell {"max": [1, 0, 1], "min": [-1, 0, -1]}
+nav.stream_load_cell {"blob": "00", "cell": 1}
+nav.stream_status
+nav.stream_unload_cell {"cell": 1}
+```

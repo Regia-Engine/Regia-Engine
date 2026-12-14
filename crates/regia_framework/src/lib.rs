@@ -449,3 +449,26 @@ pub mod locomotion_gizmos;
 pub mod game_pause;
 // The visual-log recording file (`.vislog` v1, ADR-10532); the ring itself stays behind `visual-log`.
 pub mod visual_log_file;
+// The network replay's scrub bar: a keyboard-operable seek bar for the open `.netdemo` (spec 103 § 15, ADR-11213).
+#[cfg(all(feature = "net", feature = "client"))]
+pub mod net_replay_scrub;
+// Crowd promotion: crowd agents become full characters near players and go back (ADR-10992).
+pub mod crowd_promotion;
+// Water bodies as extended (line) sound sources: creeks, rivers, lake shores (ADR-11235).
+#[cfg(feature = "client")]
+pub mod water_audio;
+// Animation notify action tables (ADR-11403), independent of frozen clip/montage formats.
+pub mod notify_bindings;
+// Debug overlays chosen at launch (`--debug-overlays`, `REGIA_DEBUG_OVERLAYS`) and the avoidance overlay (ADR-13225).
+#[cfg(feature = "client")]
+pub mod launch_overlays;
+// Browser save storage: OPFS/IndexedDB commit protocol, cross-tab lease, save-flow adapter (spec 141 § 8, ADR-11335).
+pub mod web_save;
+// Automatic foliage pushers from characters and bodies (spec 141 § 6.1, ADR-11019).
+#[cfg(feature = "client")]
+pub mod foliage_contact;
+// Automatic wind wakes of moving bodies (spec 141 § 5.5 `Vehicle`, ADR-11113).
+pub mod wind_wakes;
+// Storm breaks of plants become debris bodies through the destruction system (spec 141 § 10.3, ADR-11116).
+#[cfg(feature = "client")]
+pub mod foliage_breaks;

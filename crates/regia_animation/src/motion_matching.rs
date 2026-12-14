@@ -1126,8 +1126,11 @@ pub struct MotionDatabase {
     // stores it, else computed from the raw root velocity at build or load (the same bits).
     clip_speed: Vec<f32>,
     // Arc-length arrays of distance-matched clips, by clip (spec 52 § 4, ADR-7817); `None` or
-    // a short list = not stored, sampled from the clip on first use.
+    // a short list = not stored, sampled from the clip on first use. A host-named clip
+    // (ADR-13933) stores an array here too, and its index is in `host_distance_clips`.
     arc_lengths: Vec<Option<ArcLengthArrays>>,
+    // Clip indices a cook stored arc lengths for even when `distance_matched` is false.
+    host_distance_clips: Vec<u32>,
 }
 
 /// A frame's clip ground speed from its raw features: the length of the root velocity's ground
@@ -1367,6 +1370,7 @@ impl MotionDatabase {
             mirror: partners,
             clip_speed: Vec::new(),
             arc_lengths: Vec::new(),
+            host_distance_clips: Vec::new(),
         };
         database.bake_clip_speeds();
         Ok(database)
@@ -1389,24 +1393,33 @@ impl MotionDatabase {
     }
 
     /// The per-frame clip-speed array, one entry per frame (ADR-7817): read from a cooked
-    /// payload of version 3, or computed from the stored raw features when the database was
-    /// built or loaded from an older payload (the same values bit for bit).
+    /// payload of version 3 or later, or computed from the stored raw features when the database
+    /// was built or loaded from an older payload (the same values bit for bit).
     pub fn clip_speeds(&self) -> &[f32] {
         &self.clip_speed
     }
 
     /// The stored arc-length arrays of clip `clip` (spec 52 § 4): present for a distance-matched
-    /// clip of a database built from a source, cooked at version 3 or later, or baked with
-    /// [`MotionDatabase::bake_arc_lengths`]. `None` otherwise; the player then samples the clip.
+    /// clip of a database built from a source, cooked at version 3 or later, baked with
+    /// [`MotionDatabase::bake_arc_lengths`], or named in
+    /// [`MotionDatabase::bake_named_distance_clips`]. `None` otherwise; the player then samples
+    /// the clip.
     pub fn cooked_arc_lengths(&self, clip: usize) -> Option<&ArcLengthArrays> {
         self.arc_lengths.get(clip)?.as_ref()
+    }
+
+    /// Clip indices a cook stored arc lengths for even though [`ClipRange::distance_matched`] is
+    /// false (ADR-13933). Empty when every stored array belongs to a distance-matched clip.
+    pub fn host_distance_clips(&self) -> &[u32] {
+        &self.host_distance_clips
     }
 
     /// Store the arc-length arrays of every distance-matched clip ([`ClipRange::distance_matched`])
     /// by sampling the root path at the database frames: `clips` are the build's clips in entry
     /// order ([`ClipRange::source`]), as [`player::MotionMatchPlayer::clips`]. A source build
     /// does this itself; call it to complete a database migrated from an older cooked payload.
-    /// Replaces any stored arrays; clips that are not distance matched get none.
+    /// Replaces any stored arrays and clears [`MotionDatabase::host_distance_clips`]; clips that
+    /// are not distance matched get none.
     ///
     /// # Errors
     ///
@@ -1428,6 +1441,7 @@ impl MotionDatabase {
     ) -> Result<(), MotionMatchError> {
         if !self.clips.iter().any(|c| c.distance_matched) {
             self.arc_lengths.clear();
+            self.host_distance_clips.clear();
             return Ok(());
         }
         self.schema.validate(skeleton)?;
@@ -1453,6 +1467,96 @@ impl MotionDatabase {
             out.push(ArcLengthArrays::from_root_positions(&positions, &times));
         }
         self.arc_lengths = out;
+        self.host_distance_clips.clear();
+        Ok(())
+    }
+
+    /// Store arc-length arrays for every clip whose [`ClipRange::name`] is in `names`, without
+    /// clearing the arrays of distance-matched clips (ADR-13933). `clips` are the build's clips
+    /// in entry order ([`ClipRange::source`]). A name that is empty or matches no range is
+    /// [`MotionMatchError::UnknownClip`], as is a range whose entry clip is missing. A name that
+    /// appears twice is baked once. The database is unchanged on error.
+    ///
+    /// # Errors
+    ///
+    /// A schema error from [`FeatureSchema::validate`] when `skeleton` does not fit, or
+    /// [`MotionMatchError::UnknownClip`].
+    pub fn bake_named_distance_clips(
+        &mut self,
+        skeleton: &Skeleton,
+        clips: &[AnimationClip],
+        names: &[String],
+    ) -> Result<(), MotionMatchError> {
+        if names.is_empty() {
+            return Ok(());
+        }
+        let mut chosen = Vec::new();
+        for name in names {
+            if name.is_empty() {
+                return Err(MotionMatchError::UnknownClip {
+                    entry: clips.len(),
+                    clip: name.clone(),
+                });
+            }
+            let hits: Vec<usize> = self
+                .clips
+                .iter()
+                .enumerate()
+                .filter(|(_, range)| range.name == *name)
+                .map(|(index, _)| index)
+                .collect();
+            if hits.is_empty() {
+                return Err(MotionMatchError::UnknownClip {
+                    entry: clips.len(),
+                    clip: name.clone(),
+                });
+            }
+            for index in hits {
+                let range = &self.clips[index];
+                if clips.get(range.source).is_none() {
+                    return Err(MotionMatchError::UnknownClip {
+                        entry: range.source,
+                        clip: range.name.clone(),
+                    });
+                }
+                chosen.push(index);
+            }
+        }
+        self.schema.validate(skeleton)?;
+        let mut extractor = Extractor::new(skeleton, &self.schema);
+        extractor.partners = self.mirror.clone();
+        let mut baked = Vec::with_capacity(chosen.len());
+        for index in chosen {
+            let range = &self.clips[index];
+            let clip = &clips[range.source];
+            let source = MotionClip {
+                clip,
+                looping: range.looping,
+            };
+            extractor.mirrored = range.mirrored;
+            let times: Vec<f32> = self.frames[range.range()]
+                .iter()
+                .map(|frame| frame.time)
+                .collect();
+            let positions: Vec<Vec3> = times
+                .iter()
+                .map(|&time| extractor.sample(source, time).root)
+                .collect();
+            baked.push((index, ArcLengthArrays::from_root_positions(&positions, &times)));
+        }
+        if self.arc_lengths.len() < self.clips.len() {
+            self.arc_lengths.resize(self.clips.len(), None);
+        }
+        for (index, arrays) in baked {
+            let Some(arrays) = arrays else {
+                continue;
+            };
+            self.arc_lengths[index] = Some(arrays);
+            let stored = index as u32;
+            if !self.clips[index].distance_matched && !self.host_distance_clips.contains(&stored) {
+                self.host_distance_clips.push(stored);
+            }
+        }
         Ok(())
     }
 

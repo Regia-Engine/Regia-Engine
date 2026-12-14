@@ -538,6 +538,96 @@ pub fn render_id_window(
     render_id_region(device, draws, view_proj, eye, (width, height), rect)
 }
 
+/// The clip-space crop that maps pixel window `rect` (`[x, y, width, height]`, top-left origin)
+/// of a `width` x `height` frame onto a whole target of the window's size.
+///
+/// Applied after the frame's projection, it scales and offsets clip x and y by `w`, so each
+/// window pixel center lands where the same pixel center of the full frame does.
+#[must_use]
+pub fn window_crop(width: u32, height: u32, rect: [u32; 4]) -> Mat4 {
+    let (fw, fh) = (width.max(1) as f32, height.max(1) as f32);
+    let left = 2.0 * rect[0] as f32 / fw - 1.0;
+    let right = 2.0 * (rect[0] + rect[2].max(1)) as f32 / fw - 1.0;
+    let top = 1.0 - 2.0 * rect[1] as f32 / fh;
+    let bottom = 1.0 - 2.0 * (rect[1] + rect[3].max(1)) as f32 / fh;
+    let sx = 2.0 / (right - left);
+    let sy = 2.0 / (top - bottom);
+    Mat4::from_cols_array(&[
+        sx,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        sy,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        -(right + left) * 0.5 * sx,
+        -(top + bottom) * 0.5 * sy,
+        0.0,
+        1.0,
+    ])
+}
+
+/// The id buffer of a `width` x `height` frame drawn one window at a time and stitched.
+///
+/// Each of `rects` (`[x, y, width, height]`, together covering the frame) is drawn at its own
+/// size through [`window_crop`] of `view_proj`, so no target is larger than the largest window.
+/// The draws, and so the entity table, are the same for every window.
+///
+/// # Errors
+///
+/// A window outside the frame, or a GPU readback failed.
+#[tracing::instrument(target = "regia_editor", skip_all, name = "viewport_id_tiles")]
+pub fn render_id_tiles(
+    device: &RenderDevice,
+    draws: &[IdDraw],
+    view_proj: Mat4,
+    eye: [f32; 3],
+    width: u32,
+    height: u32,
+    rects: &[[u32; 4]],
+) -> Result<IdBuffer, String> {
+    let (width, height) = (width.max(1), height.max(1));
+    let pixels = width as usize * height as usize;
+    let mut buffer = IdBuffer {
+        width,
+        height,
+        ids: vec![0; pixels],
+        distance: vec![f32::INFINITY; pixels],
+        entities: draws.iter().map(|draw| draw.entity).collect(),
+    };
+    for rect in rects {
+        let [x, y, w, h] = *rect;
+        if w == 0 || h == 0 || x.saturating_add(w) > width || y.saturating_add(h) > height {
+            return Err("id tile outside the frame".into());
+        }
+        let window = render_id_region(
+            device,
+            draws,
+            window_crop(width, height, *rect) * view_proj,
+            eye,
+            (w, h),
+            IdRect {
+                x: 0,
+                y: 0,
+                width: w,
+                height: h,
+            },
+        )?;
+        for row in 0..h as usize {
+            let src = row * w as usize..(row + 1) * w as usize;
+            let start = (y as usize + row) * width as usize + x as usize;
+            buffer.ids[start..start + w as usize].copy_from_slice(&window.ids[src.clone()]);
+            buffer.distance[start..start + w as usize].copy_from_slice(&window.distance[src]);
+        }
+    }
+    Ok(buffer)
+}
+
 /// The id pass over a `size` frame, reading back `rect` (already inside the frame).
 fn render_id_region(
     device: &RenderDevice,
@@ -1168,6 +1258,29 @@ mod tests {
             .at(9, 9),
             None
         );
+    }
+
+    /// A window crop is the identity for the whole frame and puts each window pixel center on
+    /// the full frame's pixel center (ADR-12776).
+    #[test]
+    fn window_crop_maps_window_pixels_onto_frame_pixels() {
+        let identity = window_crop(96, 64, [0, 0, 96, 64]);
+        assert!(identity.abs_diff_eq(Mat4::IDENTITY, 1e-6), "{identity:?}");
+        let (width, height) = (96.0_f32, 64.0_f32);
+        let rect = [32_u32, 32, 32, 32];
+        let crop = window_crop(96, 64, rect);
+        for (px, py) in [(32.5_f32, 32.5_f32), (40.5, 50.5), (63.5, 63.5)] {
+            // Full-frame NDC of the pixel center, as a clip position with w = 2.
+            let ndc = regia_core::math::Vec4::new(2.0 * px / width - 1.0, 1.0 - 2.0 * py / height, 0.5, 1.0);
+            let clip = crop * (ndc * 2.0);
+            let (x, y) = (clip.x / clip.w, clip.y / clip.w);
+            let wx = (x + 1.0) * 0.5 * rect[2] as f32 + rect[0] as f32;
+            let wy = (1.0 - y) * 0.5 * rect[3] as f32 + rect[1] as f32;
+            assert!(
+                (wx - px).abs() < 1e-3 && (wy - py).abs() < 1e-3,
+                "({px}, {py}) -> ({wx}, {wy})"
+            );
+        }
     }
 
     /// A unit box mesh entity centred at `at`.

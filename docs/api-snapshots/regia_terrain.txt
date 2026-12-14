@@ -371,6 +371,7 @@ FftOcean impl Debug	derive(Debug)
 FftOcean impl Default	impl Default for FftOcean
 FftOcean impl Deserialize	derive(Deserialize)
 FftOcean impl PartialEq	derive(PartialEq)
+FftOcean impl Reflect	derive(Reflect)
 FftOcean impl Serialize	derive(Serialize)
 FftOcean::density	pub fn density(&self, _: f64, _: f64) -> f64
 FftOcean::drawn_size	pub fn drawn_size(&self, _: WaterTier) -> u32
@@ -533,7 +534,7 @@ GrassQuality::for_preset	pub const fn for_preset(_: RenderProfilePreset) -> Self
 GrassQuality::from_name	pub fn from_name(_: &str) -> Option<Self>
 GrassQuality::from_terrain_budget	pub fn from_terrain_budget(_: &regia_render::TerrainBudget) -> Self
 GrassQuality::name	pub const fn name(self) -> &'static str
-GrassReport	pub struct GrassReport { pub installed: bool, pub drawing: bool, pub quality: String, pub quality_auto: bool, pub classes: Vec<String>, pub patches: u32, pub patches_per_level: Vec<u32>, pub camera_patches: u32, pub shadow_patches: u32, pub candidates: u64, pub max_instances: u32, pub range_m: f32, pub shadow_m: f32, pub shadow_cascades: u32, pub mask_side: u32, pub mask_generation: u64, pub time_s: f32, pub frames: u64, pub shadow_sway_cascades: u32, pub dynamic_boxes: u32, pub surface_weather: bool, pub weather_frames: u64, pub subsurface: bool, pub gust: Option<GrassGust> }
+GrassReport	pub struct GrassReport { pub installed: bool, pub drawing: bool, pub quality: String, pub quality_auto: bool, pub classes: Vec<String>, pub patches: u32, pub patches_per_level: Vec<u32>, pub camera_patches: u32, pub shadow_patches: u32, pub candidates: u64, pub max_instances: u32, pub range_m: f32, pub shadow_m: f32, pub shadow_cascades: u32, pub mask_side: u32, pub mask_generation: u64, pub time_s: f32, pub frames: u64, pub shadow_sway_cascades: u32, pub dynamic_boxes: u32, pub surface_weather: bool, pub weather_frames: u64, pub subsurface: bool, pub gust: Option<GrassGust>, pub trample: bool, pub trample_stamps: u32, pub gust_fronts: u32 }
 GrassReport impl Clone	derive(Clone)
 GrassReport impl Debug	derive(Debug)
 GrassReport impl Default	derive(Default)
@@ -707,6 +708,7 @@ IceShelf impl Debug	derive(Debug)
 IceShelf impl Default	impl Default for IceShelf
 IceShelf impl Deserialize	derive(Deserialize)
 IceShelf impl PartialEq	derive(PartialEq)
+IceShelf impl Reflect	derive(Reflect)
 IceShelf impl Serialize	derive(Serialize)
 IceShelf::validate	pub fn validate(&self) -> Result<(), WaterBodyError>
 ImpostorAtlas	pub struct ImpostorAtlas { pub settings: ImpostorSettings, pub cards: Vec<ImpostorCard>, pub protos: Vec<ImpostorProto> }
@@ -1101,8 +1103,13 @@ OceanSpectrum impl Deserialize	derive(Deserialize)
 OceanSpectrum impl Eq	derive(Eq)
 OceanSpectrum impl Hash	derive(Hash)
 OceanSpectrum impl PartialEq	derive(PartialEq)
+OceanSpectrum impl Reflect	derive(Reflect)
 OceanSpectrum impl Serialize	derive(Serialize)
 OceanSpectrum::name	pub fn name(self) -> &'static str
+OutlineTriangulation	pub struct OutlineTriangulation { pub vertices: Vec<[f32; 2]>, pub indices: Vec<u32> }
+OutlineTriangulation impl Clone	derive(Clone)
+OutlineTriangulation impl Debug	derive(Debug)
+OutlineTriangulation impl PartialEq	derive(PartialEq)
 PAINTED_FLAG_STILL	pub const PAINTED_FLAG_STILL: u16
 PAINT_TILE_SIZE_M	pub const PAINT_TILE_SIZE_M: f32
 PackedTileAtlas	pub struct PackedTileAtlas { pub side: u32, pub cols: u32, pub rows: u32, pub samples_per_tile: u32, pub index_layers: u32, pub slots: u32, pub stride: u32, pub flags: u8, pub layers: Vec<Rgba8Image> }
@@ -1281,6 +1288,7 @@ RibbonPoint impl Copy	derive(Copy)
 RibbonPoint impl Debug	derive(Debug)
 RibbonPoint impl Deserialize	derive(Deserialize)
 RibbonPoint impl PartialEq	derive(PartialEq)
+RibbonPoint impl Reflect	derive(Reflect)
 RibbonPoint impl Serialize	derive(Serialize)
 RingAttach	pub struct RingAttach { pub position: [f32; 3], pub node: QuadNode, pub corners_gx: [u32; 3], pub corners_gz: [u32; 3], pub bary: [f32; 3], pub morph_t: [f32; 3], pub covered: bool }
 RingAttach impl Clone	derive(Clone)
@@ -1470,6 +1478,7 @@ ScatterField::detail	pub fn detail(&self) -> Option<ScatterDetail>
 ScatterField::enabled	pub fn enabled(&self) -> bool
 ScatterField::extract_meshes	pub fn extract_meshes(&self, _: &ScatterView, _: &mut Vec<ExtractedMesh>) -> ScatterFrameStats
 ScatterField::extract_meshes_through	pub fn extract_meshes_through(&self, _: &ScatterView, _: &regia_render::viscells::OutdoorPortals, _: &mut Vec<ExtractedMesh>) -> ScatterFrameStats
+ScatterField::finish_resit	pub fn finish_resit(&mut self) -> ScatterResitStats
 ScatterField::footprints_in	pub fn footprints_in(&self, _: [f32; 2], _: f32, _: impl FnMut(ContactFootprint))
 ScatterField::heights_changed	pub fn heights_changed(&mut self, _: &TerrainMap, _: &crate::deform::DirtyRect) -> ScatterResitStats
 ScatterField::impostor_generation	pub fn impostor_generation(&self) -> u64
@@ -1492,6 +1501,9 @@ ScatterField::placement_origin	pub fn placement_origin(&self) -> PlacementOrigin
 ScatterField::prepare_height_edits	pub fn prepare_height_edits(&mut self) -> u64
 ScatterField::prewarm_meshes	pub fn prewarm_meshes(&self) -> Vec<FrameMesh<'_>>
 ScatterField::resident_per_class	pub fn resident_per_class(&self) -> Vec<u32>
+ScatterField::resit_budget	pub fn resit_budget(&self) -> usize
+ScatterField::resit_queued	pub fn resit_queued(&self) -> usize
+ScatterField::resit_step	pub fn resit_step(&mut self) -> ScatterResitStats
 ScatterField::restart_lod	pub fn restart_lod(&mut self)
 ScatterField::season_generation	pub fn season_generation(&self) -> u64
 ScatterField::set	pub fn set(&self) -> &ScatterSet
@@ -1511,6 +1523,7 @@ ScatterField::set_painted	pub fn set_painted(&mut self, _: &PaintedScatter)
 ScatterField::set_parallel_collect	pub fn set_parallel_collect(&mut self, _: bool)
 ScatterField::set_placement_origin	pub fn set_placement_origin(&mut self, _: PlacementOrigin)
 ScatterField::set_rendered_surface	pub fn set_rendered_surface(&mut self, _: Option<crate::gpu::RenderedSurface>)
+ScatterField::set_resit_budget	pub fn set_resit_budget(&mut self, _: usize)
 ScatterField::set_shadow_lod_hint	pub fn set_shadow_lod_hint(&mut self, _: Option<regia_render::ShadowLodHint>)
 ScatterField::set_tile_budget	pub fn set_tile_budget(&mut self, _: usize)
 ScatterField::settle_streaming	pub fn settle_streaming(&mut self, _: [f32; 3]) -> ScatterStreamStats
@@ -1812,6 +1825,7 @@ Swell impl Debug	derive(Debug)
 Swell impl Default	impl Default for Swell
 Swell impl Deserialize	derive(Deserialize)
 Swell impl PartialEq	derive(PartialEq)
+Swell impl Reflect	derive(Reflect)
 Swell impl Serialize	derive(Serialize)
 Swell::fold_sum	pub fn fold_sum(&self) -> f32
 Swell::instant	pub fn instant(&self, _: f64, _: [f64; 2], _: usize) -> SwellInstant
@@ -1825,6 +1839,7 @@ SwellWave impl Copy	derive(Copy)
 SwellWave impl Debug	derive(Debug)
 SwellWave impl Deserialize	derive(Deserialize)
 SwellWave impl PartialEq	derive(PartialEq)
+SwellWave impl Reflect	derive(Reflect)
 SwellWave impl Serialize	derive(Serialize)
 SwellWave::amplitude	pub fn amplitude(&self) -> f32
 SwellWave::angular_frequency	pub fn angular_frequency(&self) -> f32
@@ -1932,6 +1947,7 @@ TerrainEditLayers::check_target	pub fn check_target(&self, _: Option<u32>) -> Re
 TerrainEditLayers::compose_into_layer	pub fn compose_into_layer(&mut self, _: u32, _: usize, _: f32) -> Result<LayerSampleWrite, EditLayerError>
 TerrainEditLayers::create	pub fn create(&mut self, _: &str, _: EditLayerBlend) -> Result<u32, EditLayerError>
 TerrainEditLayers::delete	pub fn delete(&mut self, _: u32) -> Result<Option<DirtyRect>, EditLayerError>
+TerrainEditLayers::fill_weight_sample	pub fn fill_weight_sample(&mut self, _: &Terrain, _: Option<&crate::TerrainPaint>, _: usize, _: usize) -> Result<[f32; MAX_LAYERS], EditLayerError>
 TerrainEditLayers::find	pub fn find(&self, _: &str) -> Option<&EditLayer>
 TerrainEditLayers::flatten	pub fn flatten(&self) -> Vec<f32>
 TerrainEditLayers::flatten_into_base	pub fn flatten_into_base(&mut self) -> Result<usize, EditLayerError>
@@ -1947,6 +1963,7 @@ TerrainEditLayers::mark_saved	pub fn mark_saved(&mut self)
 TerrainEditLayers::mark_unsaved	pub fn mark_unsaved(&mut self)
 TerrainEditLayers::new	pub fn new(_: &TerrainMap) -> Self
 TerrainEditLayers::paint_weights	pub fn paint_weights(&mut self, _: Option<u32>, _: usize, _: &[f32]) -> Result<[f32; MAX_LAYERS], EditLayerError>
+TerrainEditLayers::preview_weight_stroke_sample	pub fn preview_weight_stroke_sample(&self, _: &Terrain, _: usize, _: usize, _: u8, _: u8, _: &[u8; MAX_LAYERS]) -> Option<[u8; MAX_LAYERS]>
 TerrainEditLayers::recompute	pub fn recompute(&mut self, _: &mut TerrainMap, _: DirtyRect) -> Result<usize, EditLayerError>
 TerrainEditLayers::recompute_terrain	pub fn recompute_terrain(&mut self, _: &mut Terrain, _: &mut TerrainEdits, _: Option<DirtyRect>) -> Result<usize, EditLayerError>
 TerrainEditLayers::recomputed_samples	pub fn recomputed_samples(&self) -> u64
@@ -1998,12 +2015,16 @@ TerrainGrassHandle::pending_mask	pub fn pending_mask(&self) -> Option<super::Gra
 TerrainGrassHandle::replace_mask	pub fn replace_mask(&self, _: super::GrassMask)
 TerrainGrassHandle::report	pub fn report(&self) -> GrassReport
 TerrainGrassHandle::request	pub fn request(&self) -> GrassRequest
+TerrainGrassHandle::request_trample_resync	pub fn request_trample_resync(&self)
 TerrainGrassHandle::scale_density	pub fn scale_density(&self, _: f32, _: f32, _: f32, _: f32)
 TerrainGrassHandle::set_gust	pub fn set_gust(&self, _: Option<GrassGust>)
 TerrainGrassHandle::set_request	pub fn set_request(&self, _: GrassRequest)
 TerrainGrassHandle::set_time	pub fn set_time(&self, _: f32)
+TerrainGrassHandle::set_trample	pub fn set_trample(&self, _: super::trample_run::GrassTrampleUpload)
 TerrainGrassHandle::set_wake	pub fn set_wake(&self, _: Option<super::GrassWake>)
 TerrainGrassHandle::set_wind	pub fn set_wind(&self, _: crate::wind::TerrainWind)
+TerrainGrassHandle::take_trample	pub fn take_trample(&self) -> Option<super::trample_run::GrassTrampleUpload>
+TerrainGrassHandle::take_trample_resync	pub fn take_trample_resync(&self) -> bool
 TerrainGrassHandle::time	pub fn time(&self) -> f32
 TerrainGrassHandle::wake	pub fn wake(&self) -> Option<super::GrassWake>
 TerrainGrassHandle::wind	pub fn wind(&self) -> crate::wind::TerrainWind
@@ -2338,6 +2359,7 @@ TerrainSharedDraw::set_local_lights_enabled	pub fn set_local_lights_enabled(&mut
 TerrainSharedDraw::set_material	pub fn set_material(&mut self, _: &crate::material::TerrainMaterial, _: &[u32]) -> Result<(), TerrainError>
 TerrainSharedDraw::set_material_cooked	pub fn set_material_cooked<B: AsRef<[u8]>>(&mut self, _: &crate::material::CookedMaterialKtx2<B>, _: crate::material::MaterialParams, _: u32, _: &[u32]) -> Result<(), TerrainError>
 TerrainSharedDraw::set_mouth_bands	pub fn set_mouth_bands(&mut self, _: Option<Arc<crate::mesh_layer::MouthBands>>)
+TerrainSharedDraw::set_painted_weights	pub fn set_painted_weights(&mut self, _: Option<&crate::LayerWeightMap>) -> Result<(), TerrainError>
 TerrainSharedDraw::set_reference_albedo	pub fn set_reference_albedo(&mut self, _: Option<regia_render::LabTexture>)
 TerrainSharedDraw::set_relief	pub fn set_relief(&mut self, _: super::TerrainRelief)
 TerrainSharedDraw::set_screen_space_reflections	pub fn set_screen_space_reflections(&mut self, _: bool)
@@ -2620,6 +2642,7 @@ TunnelMeshOptions impl Debug	derive(Debug)
 TunnelMeshOptions impl Default	derive(Default)
 TunnelMeshOptions impl Eq	derive(Eq)
 TunnelMeshOptions impl PartialEq	derive(PartialEq)
+UNTITLED_LEVEL_KEY	pub const UNTITLED_LEVEL_KEY: &str
 VT_EDIT_RECTS_MAX	pub const VT_EDIT_RECTS_MAX: usize
 VirtualTextureSettings	pub struct VirtualTextureSettings { pub lod0_texel_m: f32, pub page_texels: u32, pub atlas_slots: u32, pub oversample: f32, pub near_m: f32, pub min_normal_y: f32, pub bakes_per_frame: u32, pub rebakes_per_frame: u32, pub stale_threshold: f32, pub cache: VtCache, pub stochastic_lod: bool, pub late_depth_fallback: bool }
 VirtualTextureSettings impl Clone	derive(Clone)
@@ -2670,8 +2693,10 @@ WaterBody	pub struct WaterBody { pub shape: WaterShape, pub look: WaterLook, pub
 WaterBody impl Clone	derive(Clone)
 WaterBody impl Component	derive(Component)
 WaterBody impl Debug	derive(Debug)
+WaterBody impl Default	impl Default for WaterBody
 WaterBody impl Deserialize	derive(Deserialize)
 WaterBody impl PartialEq	derive(PartialEq)
+WaterBody impl Reflect	derive(Reflect)
 WaterBody impl Serialize	derive(Serialize)
 WaterBody::active_ocean	pub fn active_ocean(&self) -> Option<&FftOcean>
 WaterBody::active_swell	pub fn active_swell(&self) -> Option<&Swell>
@@ -2682,6 +2707,8 @@ WaterBody::drawn_for	pub fn drawn_for(&self, _: WaterTier, _: bool) -> Cow<'_, W
 WaterBody::drawn_with	pub fn drawn_with(&self, _: WaterTier, _: bool) -> Cow<'_, WaterBody>
 WaterBody::fallback_swell	pub fn fallback_swell(&self) -> Option<Cow<'_, Swell>>
 WaterBody::length	pub fn length(&self) -> f32
+WaterBody::outline	pub fn outline(_: f32, _: Vec<[f32; 2]>, _: WaterLook) -> Self
+WaterBody::outline_with_holes	pub fn outline_with_holes(_: f32, _: Vec<[f32; 2]>, _: Vec<Vec<[f32; 2]>>, _: WaterLook) -> Self
 WaterBody::plane	pub fn plane(_: [f32; 3], _: [f32; 2], _: WaterLook) -> Self
 WaterBody::point_speeds	pub fn point_speeds(&self) -> Vec<f32>
 WaterBody::probe	pub fn probe(&self, _: f32, _: f32) -> Option<WaterPoint>
@@ -2693,7 +2720,7 @@ WaterBody::surface	pub fn surface(&self, _: f32, _: f32, _: &WaterClock) -> Opti
 WaterBody::surface_on	pub fn surface_on(&self, _: f32, _: f32, _: &WaterClock, _: Option<&ShoreField>) -> Option<WaterSurface>
 WaterBody::validate	pub fn validate(&self) -> Result<(), WaterBodyError>
 WaterBody::wave_mode	pub fn wave_mode(&self) -> Option<WaveMode>
-WaterBodyError	pub enum WaterBodyError { TooFewPoints(usize), NotFinite(&'static str), NotPositive(&'static str), OutOfRange { name: &'static str, value: f32, min: f32, max: f32 }, DuplicatePoint(usize, usize), TooManyWaves { got: usize, max: usize }, SwellFolds(f32), SwellNeedsPlane, OceanNeedsPlane, OceanTiles, OceanGrid(u32), CausticsTier, ShaftSteps(u32) }
+WaterBodyError	pub enum WaterBodyError { TooFewPoints(usize), NotFinite(&'static str), NotPositive(&'static str), OutOfRange { name: &'static str, value: f32, min: f32, max: f32 }, DuplicatePoint(usize, usize), TooManyWaves { got: usize, max: usize }, SwellFolds(f32), SwellNeedsPlane, OceanNeedsPlane, OceanTiles, OceanGrid(u32), CausticsTier, ShaftSteps(u32), OutlineTooFewPoints(usize), OutlineTooManyPoints { got: usize, max: usize }, OutlineTooManyHoles { got: usize, max: usize }, OutlineDegenerate(&'static str), OutlineSelfIntersects, OutlineInvalidHole { index: usize, reason: &'static str } }
 WaterBodyError impl Clone	derive(Clone)
 WaterBodyError impl Debug	derive(Debug)
 WaterBodyError impl Error	derive(Error)
@@ -2705,6 +2732,7 @@ WaterCaustics impl Debug	derive(Debug)
 WaterCaustics impl Default	impl Default for WaterCaustics
 WaterCaustics impl Deserialize	derive(Deserialize)
 WaterCaustics impl PartialEq	derive(PartialEq)
+WaterCaustics impl Reflect	derive(Reflect)
 WaterCaustics impl Serialize	derive(Serialize)
 WaterCaustics::active_at	pub fn active_at(&self, _: WaterTier) -> bool
 WaterCaustics::is_default	pub fn is_default(&self) -> bool
@@ -2736,6 +2764,7 @@ WaterLook impl Debug	derive(Debug)
 WaterLook impl Default	impl Default for WaterLook
 WaterLook impl Deserialize	derive(Deserialize)
 WaterLook impl PartialEq	derive(PartialEq)
+WaterLook impl Reflect	derive(Reflect)
 WaterLook impl Serialize	derive(Serialize)
 WaterLook::clear_stream	pub fn clear_stream() -> Self
 WaterLook::lake	pub fn lake() -> Self
@@ -2747,6 +2776,7 @@ WaterObstacle impl Copy	derive(Copy)
 WaterObstacle impl Debug	derive(Debug)
 WaterObstacle impl Deserialize	derive(Deserialize)
 WaterObstacle impl PartialEq	derive(PartialEq)
+WaterObstacle impl Reflect	derive(Reflect)
 WaterObstacle impl Serialize	derive(Serialize)
 WaterPlane	pub struct WaterPlane { pub level: f32, pub shallow_color: [f32; 3], pub deep_color: [f32; 3], pub foam_color: [f32; 3], pub foam_width: f32, pub max_depth: f32, pub alpha: f32, pub wave_amplitude: f32, pub wave_frequency: f32 }
 WaterPlane impl Clone	derive(Clone)
@@ -2799,6 +2829,7 @@ WaterRenderer::set_camera_cuts	pub fn set_camera_cuts(&self, _: u64)
 WaterRenderer::set_clock	pub fn set_clock(&self, _: WaterClock)
 WaterRenderer::set_debug	pub fn set_debug(&self, _: WaterDebug)
 WaterRenderer::set_enabled	pub fn set_enabled(&self, _: bool)
+WaterRenderer::set_frame_gpu_ms	pub fn set_frame_gpu_ms(&self, _: f32)
 WaterRenderer::set_gpu_timing	pub fn set_gpu_timing(&self, _: u32)
 WaterRenderer::set_ocean_draw	pub fn set_ocean_draw(&self, _: bool)
 WaterRenderer::set_origin_offset	pub fn set_origin_offset(&self, _: [f32; 3])
@@ -2836,11 +2867,12 @@ WaterShadeInput impl Clone	derive(Clone)
 WaterShadeInput impl Copy	derive(Copy)
 WaterShadeInput impl Debug	derive(Debug)
 WaterShadeInput impl PartialEq	derive(PartialEq)
-WaterShape	pub enum WaterShape { Plane { center: [f32; 3], half_extent: [f32; 2], flow: [f32; 2] }, Ribbon { points: Vec<RibbonPoint> } }
+WaterShape	pub enum WaterShape { Plane { center: [f32; 3], half_extent: [f32; 2], flow: [f32; 2] }, Ribbon { points: Vec<RibbonPoint> }, Outline { level: f32, outline: Vec<[f32; 2]>, holes: Vec<Vec<[f32; 2]>>, flow: [f32; 2] } }
 WaterShape impl Clone	derive(Clone)
 WaterShape impl Debug	derive(Debug)
 WaterShape impl Deserialize	derive(Deserialize)
 WaterShape impl PartialEq	derive(PartialEq)
+WaterShape impl Reflect	derive(Reflect)
 WaterShape impl Serialize	derive(Serialize)
 WaterState	pub struct WaterState { pub renderer: WaterRenderer, pub tier: WaterTier }
 WaterState impl Clone	derive(Clone)
@@ -2864,6 +2896,7 @@ WaterTier impl Deserialize	derive(Deserialize)
 WaterTier impl Eq	derive(Eq)
 WaterTier impl Hash	derive(Hash)
 WaterTier impl PartialEq	derive(PartialEq)
+WaterTier impl Reflect	derive(Reflect)
 WaterTier impl Serialize	derive(Serialize)
 WaterTier::composites	pub fn composites(self) -> bool
 WaterTier::from_name	pub fn from_name(_: &str) -> Option<Self>
@@ -3126,6 +3159,100 @@ brush::raster::RectRaster	pub use brush::RectRaster
 brush::raster::SmearPixels	pub use brush::SmearPixels
 brush::raster::StampPixels	pub use brush::StampPixels
 brush::raster::apply_hardness	pub fn apply_hardness(_: f32, _: f32) -> f32
+brush::source	pub mod source
+brush::source::BrushSource	pub struct BrushSource { pub kind: BrushSourceKind, pub mask: Option<StampMask>, pub rotation_deg: f32, pub tiling: f32, pub pattern_scale: f32 }
+brush::source::BrushSource impl Clone	derive(Clone)
+brush::source::BrushSource impl Debug	derive(Debug)
+brush::source::BrushSource impl Default	impl Default for BrushSource
+brush::source::BrushSource impl PartialEq	derive(PartialEq)
+brush::source::BrushSource::is_masked	pub fn is_masked(&self) -> bool
+brush::source::BrushSource::placement	pub fn placement(&self, _: Vec2, _: f32, _: Vec2) -> Option<MaskPlacement<'_>>
+brush::source::BrushSourceKind	pub enum BrushSourceKind { Shape, Image, Pattern }
+brush::source::BrushSourceKind impl Clone	derive(Clone)
+brush::source::BrushSourceKind impl Copy	derive(Copy)
+brush::source::BrushSourceKind impl Debug	derive(Debug)
+brush::source::BrushSourceKind impl Default	derive(Default)
+brush::source::BrushSourceKind impl Deserialize	derive(Deserialize)
+brush::source::BrushSourceKind impl Eq	derive(Eq)
+brush::source::BrushSourceKind impl PartialEq	derive(PartialEq)
+brush::source::BrushSourceKind impl Serialize	derive(Serialize)
+brush::source::BrushSourceKind::ALL	pub const ALL: [BrushSourceKind; 3]
+brush::source::BrushSourceKind::from_name	pub fn from_name(_: &str) -> Option<Self>
+brush::source::BrushSourceKind::name	pub fn name(self) -> &'static str
+brush::source::FlattenDirection	pub enum FlattenDirection { Both, RaiseOnly, LowerOnly }
+brush::source::FlattenDirection impl Clone	derive(Clone)
+brush::source::FlattenDirection impl Copy	derive(Copy)
+brush::source::FlattenDirection impl Debug	derive(Debug)
+brush::source::FlattenDirection impl Default	derive(Default)
+brush::source::FlattenDirection impl Deserialize	derive(Deserialize)
+brush::source::FlattenDirection impl Eq	derive(Eq)
+brush::source::FlattenDirection impl PartialEq	derive(PartialEq)
+brush::source::FlattenDirection impl Serialize	derive(Serialize)
+brush::source::FlattenDirection::ALL	pub const ALL: [FlattenDirection; 3]
+brush::source::FlattenDirection::from_name	pub fn from_name(_: &str) -> Option<Self>
+brush::source::FlattenDirection::name	pub fn name(self) -> &'static str
+brush::source::FlattenOptions	pub struct FlattenOptions { pub direction: FlattenDirection, pub slope: bool, pub terrace_step: f32 }
+brush::source::FlattenOptions impl Clone	derive(Clone)
+brush::source::FlattenOptions impl Copy	derive(Copy)
+brush::source::FlattenOptions impl Debug	derive(Debug)
+brush::source::FlattenOptions impl Default	derive(Default)
+brush::source::FlattenOptions impl Deserialize	derive(Deserialize)
+brush::source::FlattenOptions impl PartialEq	derive(PartialEq)
+brush::source::FlattenOptions impl Serialize	derive(Serialize)
+brush::source::FlattenOptions::is_active	pub fn is_active(&self) -> bool
+brush::source::FlattenPlane	pub struct FlattenPlane { pub origin: Vec2, pub height: f32, pub gradient: Vec2 }
+brush::source::FlattenPlane impl Clone	derive(Clone)
+brush::source::FlattenPlane impl Copy	derive(Copy)
+brush::source::FlattenPlane impl Debug	derive(Debug)
+brush::source::FlattenPlane impl PartialEq	derive(PartialEq)
+brush::source::FlattenPlane::height_at	pub fn height_at(&self, _: Vec2) -> f32
+brush::source::FlattenPlane::level	pub fn level(_: Vec2, _: f32) -> Self
+brush::source::FlattenPlane::tangent	pub fn tangent(_: Vec2, _: f32, _: f32, _: impl Fn(Vec2) -> f32) -> Self
+brush::source::FlattenPlane::target	pub fn target(&self, _: &FlattenOptions, _: IVec2, _: f32) -> Option<f32>
+brush::source::MAX_MASK_SIZE	pub const MAX_MASK_SIZE: u32
+brush::source::MAX_PATTERN_SCALE	pub const MAX_PATTERN_SCALE: f32
+brush::source::MAX_TERRACE_STEP	pub const MAX_TERRACE_STEP: f32
+brush::source::MAX_TILING	pub const MAX_TILING: f32
+brush::source::MIN_PATTERN_SCALE	pub const MIN_PATTERN_SCALE: f32
+brush::source::MIN_PRESSURE_SIZE	pub const MIN_PRESSURE_SIZE: f32
+brush::source::MaskChannel	pub enum MaskChannel { Luminance, Red, Green, Blue, Alpha }
+brush::source::MaskChannel impl Clone	derive(Clone)
+brush::source::MaskChannel impl Copy	derive(Copy)
+brush::source::MaskChannel impl Debug	derive(Debug)
+brush::source::MaskChannel impl Default	derive(Default)
+brush::source::MaskChannel impl Deserialize	derive(Deserialize)
+brush::source::MaskChannel impl Eq	derive(Eq)
+brush::source::MaskChannel impl PartialEq	derive(PartialEq)
+brush::source::MaskChannel impl Serialize	derive(Serialize)
+brush::source::MaskChannel::ALL	pub const ALL: [MaskChannel; 5]
+brush::source::MaskChannel::from_name	pub fn from_name(_: &str) -> Option<Self>
+brush::source::MaskChannel::name	pub fn name(self) -> &'static str
+brush::source::MaskChannel::read	pub fn read(self, _: [u8; 4]) -> f32
+brush::source::MaskPlacement	pub struct MaskPlacement<'a> { .. }
+brush::source::MaskPlacement impl Clone	derive(Clone)
+brush::source::MaskPlacement impl Copy	derive(Copy)
+brush::source::MaskPlacement impl Debug	derive(Debug)
+brush::source::MaskPlacement::weight	pub fn weight(&self, _: IVec2) -> f32
+brush::source::PressureResponse	pub struct PressureResponse { pub size: bool, pub strength: bool }
+brush::source::PressureResponse impl Clone	derive(Clone)
+brush::source::PressureResponse impl Copy	derive(Copy)
+brush::source::PressureResponse impl Debug	derive(Debug)
+brush::source::PressureResponse impl Default	derive(Default)
+brush::source::PressureResponse impl Deserialize	derive(Deserialize)
+brush::source::PressureResponse impl Eq	derive(Eq)
+brush::source::PressureResponse impl PartialEq	derive(PartialEq)
+brush::source::PressureResponse impl Serialize	derive(Serialize)
+brush::source::PressureResponse::is_active	pub fn is_active(self) -> bool
+brush::source::PressureResponse::size_factor	pub fn size_factor(self, _: Option<f32>) -> f32
+brush::source::PressureResponse::strength_factor	pub fn strength_factor(self, _: Option<f32>) -> f32
+brush::source::StampMask	pub struct StampMask { .. }
+brush::source::StampMask impl Clone	derive(Clone)
+brush::source::StampMask impl Debug	derive(Debug)
+brush::source::StampMask impl PartialEq	derive(PartialEq)
+brush::source::StampMask::from_rgba8	pub fn from_rgba8(_: u32, _: u32, _: &[u8], _: MaskChannel) -> Option<Self>
+brush::source::StampMask::new	pub fn new(_: u32, _: u32, _: Vec<f32>) -> Option<Self>
+brush::source::StampMask::sample	pub fn sample(&self, _: Vec2, _: bool) -> f32
+brush::source::StampMask::size	pub fn size(&self) -> (u32, u32)
 brush::stroke_heights	pub fn stroke_heights(_: &mut crate::TerrainMap, _: &Brush, _: &[Vec2], _: u32) -> StrokeRecord<f32>
 brush::union_rect	pub fn union_rect(_: DirtyRect, _: DirtyRect) -> DirtyRect
 brush::world_to_sample	pub fn world_to_sample(_: &crate::TerrainMap, _: f32, _: f32) -> Vec2
@@ -3307,6 +3434,8 @@ edit_layers::edit_layers_schema_fingerprint	pub fn edit_layers_schema_fingerprin
 edit_layers::install_stack	pub use install_stack
 edit_layers::load_edit_layers	pub use load_edit_layers
 edit_layers::migrate_edit_layers_bytes	pub use migrate_edit_layers_bytes
+edit_layers::prepare_weight_stroke	pub fn prepare_weight_stroke(_: &mut World, _: Entity, _: usize) -> Result<(), EditLayerError>
+edit_layers::publish_weights	pub fn publish_weights(_: &mut World, _: Entity, _: Option<&TerrainEditLayers>) -> Result<(), EditLayerError>
 edit_layers::reconcile_world_base	pub fn reconcile_world_base(_: &mut World, _: Entity) -> Result<usize, EditLayerError>
 edit_layers::set_active_layer	pub use set_active_layer
 edit_layers_path	pub fn edit_layers_path(_: &Path) -> PathBuf
@@ -3462,6 +3591,7 @@ gpu::TerrainGpu::set_material	pub fn set_material(&mut self, _: &crate::material
 gpu::TerrainGpu::set_material_cooked	pub fn set_material_cooked<B: AsRef<[u8]>>(&mut self, _: &crate::material::CookedMaterialKtx2<B>, _: MaterialParams, _: u32, _: &[u32]) -> Result<(), TerrainError>
 gpu::TerrainGpu::set_motion_matrices	pub fn set_motion_matrices(&mut self, _: [[f32; 4]; 4], _: [[f32; 4]; 4])
 gpu::TerrainGpu::set_mouth_bands	pub fn set_mouth_bands(&mut self, _: Option<std::sync::Arc<crate::mesh_layer::MouthBands>>)
+gpu::TerrainGpu::set_painted_weights	pub fn set_painted_weights(&mut self, _: Option<&crate::LayerWeightMap>) -> Result<(), TerrainError>
 gpu::TerrainGpu::set_relief	pub fn set_relief(&mut self, _: TerrainRelief)
 gpu::TerrainGpu::set_road	pub fn set_road(&mut self, _: Option<crate::road::RoadDecal>)
 gpu::TerrainGpu::set_scatter	pub fn set_scatter(&mut self, _: &[ScatterInstance], _: f32, _: f32, _: f32)
@@ -3544,6 +3674,7 @@ gpu::grass::GrassLayer	pub use GrassLayer
 gpu::grass::cull_source	pub fn cull_source() -> String
 gpu::grass::draw_source	pub fn draw_source(_: &str) -> String
 gpu::grass::foliage_transmission_words	pub use foliage_transmission_words
+gpu::grass::trample_source	pub fn trample_source() -> &'static str
 gpu::grass::weather_draw_source	pub fn weather_draw_source(_: &str) -> String
 gpu::headless_bcn_device	pub fn headless_bcn_device() -> Result<regia_render::RenderDevice, regia_render::RenderError>
 gpu::hw_height_source	pub fn hw_height_source() -> String
@@ -3715,6 +3846,24 @@ grass::PATCH_M	pub const PATCH_M: f32
 grass::PATCH_NO_CAMERA	pub const PATCH_NO_CAMERA: u32
 grass::PATCH_SHADOW	pub const PATCH_SHADOW: u32
 grass::TerrainGrassHandle	pub use TerrainGrassHandle
+grass::blade_response	pub mod blade_response
+grass::blade_response::BLADE_GUST_MAX_RAD	pub const BLADE_GUST_MAX_RAD: f32
+grass::blade_response::BLADE_GUST_RAD_PER_M_S	pub const BLADE_GUST_RAD_PER_M_S: f32
+grass::blade_response::BLADE_ZETA	pub const BLADE_ZETA: f32
+grass::blade_response::BladeFront	pub struct BladeFront { pub origin: [f32; 2], pub direction: [f32; 2], pub spawn_s: f32, pub speed: f32, pub strength: f32, pub lateral: f32, pub rise: f32, pub decay: f32 }
+grass::blade_response::BladeFront impl Clone	derive(Clone)
+grass::blade_response::BladeFront impl Copy	derive(Copy)
+grass::blade_response::BladeFront impl Debug	derive(Debug)
+grass::blade_response::BladeFront impl PartialEq	derive(PartialEq)
+grass::blade_response::BladeFront::from_gust	pub fn from_gust(_: &GustFront, _: f32, _: u64) -> Self
+grass::blade_response::BladeFront::response	pub fn response(&self, _: [f32; 2], _: f32, _: f32) -> f32
+grass::blade_response::GRASS_MAX_FRONTS	pub const GRASS_MAX_FRONTS: usize
+grass::blade_response::base_excitation_lean	pub fn base_excitation_lean(_: &GroundMotion, _: f32, _: f32) -> [f32; 2]
+grass::blade_response::blade_gust_lean	pub fn blade_gust_lean(_: &[BladeFront], _: [f32; 2], _: f32, _: f32) -> [f32; 2]
+grass::blade_response::blade_mode_hz	pub fn blade_mode_hz(_: f32) -> f32
+grass::blade_response::displaced_blade	pub fn displaced_blade(_: [f32; 3], _: &GroundMotion) -> ([f32; 3], [f32; 3])
+grass::blade_response::gust_words	pub fn gust_words(_: &[BladeFront]) -> [[f32; 4]; 3*GRASS_MAX_FRONTS]
+grass::blade_response::step_response	pub fn step_response(_: f32, _: f32, _: f32) -> f32
 grass::candidate	pub fn candidate(_: u32, _: i32, _: i32, _: u32, _: u32) -> Candidate
 grass::candidates_per_fine_patch	pub fn candidates_per_fine_patch(_: f32, _: f32) -> u32
 grass::control	pub mod control
@@ -3764,6 +3913,181 @@ grass::select::pcg_hash	pub fn pcg_hash(_: u32) -> u32
 grass::select::select_patches	pub use grass::select_patches
 grass::select::walk_slot	pub fn walk_slot(_: [i32; 2], _: u32, _: u32) -> ([i32; 2], u32)
 grass::select_patches	pub fn select_patches(_: &GrassView, _: &TerrainMap, _: &GrassBudget, _: u32, _: ClassRange, _: &mut Vec<GrassPatch>)
+grass::trample	pub mod trample
+grass::trample::COARSE_CAPACITY	pub const COARSE_CAPACITY: usize
+grass::trample::COARSE_CELL_M	pub const COARSE_CELL_M: f32
+grass::trample::CoarseCell	pub struct CoarseCell { pub tick: u64, pub strength: u8 }
+grass::trample::CoarseCell impl Clone	derive(Clone)
+grass::trample::CoarseCell impl Copy	derive(Copy)
+grass::trample::CoarseCell impl Debug	derive(Debug)
+grass::trample::CoarseCell impl PartialEq	derive(PartialEq)
+grass::trample::CoarseCell impl Serialize	derive(Serialize)
+grass::trample::CoarseTrample	pub struct CoarseTrample { .. }
+grass::trample::CoarseTrample impl Clone	derive(Clone)
+grass::trample::CoarseTrample impl Debug	derive(Debug)
+grass::trample::CoarseTrample impl Default	derive(Default)
+grass::trample::CoarseTrample impl PartialEq	derive(PartialEq)
+grass::trample::CoarseTrample::bend_share	pub fn bend_share(&self, _: f32, _: f32, _: u64, _: f32, _: TrampleRecovery) -> f32
+grass::trample::CoarseTrample::cell	pub fn cell(&self, _: f32, _: f32) -> Option<CoarseCell>
+grass::trample::CoarseTrample::is_empty	pub fn is_empty(&self) -> bool
+grass::trample::CoarseTrample::len	pub fn len(&self) -> usize
+grass::trample::TRAIL_CAPACITY	pub const TRAIL_CAPACITY: usize
+grass::trample::TRAIL_MAX_SPAN	pub const TRAIL_MAX_SPAN: u32
+grass::trample::TRAMPLE_BEND_MAX_RAD	pub const TRAMPLE_BEND_MAX_RAD: f32
+grass::trample::TRAMPLE_CRUSH_BEND_RAD	pub const TRAMPLE_CRUSH_BEND_RAD: f32
+grass::trample::TRAMPLE_CRUSH_KG	pub const TRAMPLE_CRUSH_KG: f32
+grass::trample::TRAMPLE_MAX_AGE_TICKS	pub const TRAMPLE_MAX_AGE_TICKS: u32
+grass::trample::TRAMPLE_REACH_M	pub const TRAMPLE_REACH_M: f32
+grass::trample::TRAMPLE_REBASE_AT	pub const TRAMPLE_REBASE_AT: u32
+grass::trample::TRAMPLE_REBASE_STEP	pub const TRAMPLE_REBASE_STEP: u32
+grass::trample::TRAMPLE_SETTLE	pub const TRAMPLE_SETTLE: f32
+grass::trample::TRAMPLE_SPRING_ZETA	pub const TRAMPLE_SPRING_ZETA: f32
+grass::trample::TRAMPLE_TOTAL_RECOVERIES	pub const TRAMPLE_TOTAL_RECOVERIES: f32
+grass::trample::TrailSegment	pub struct TrailSegment { pub pusher: u64, pub capsule: u16, pub first: TrampleStamp, pub ticks: u32 }
+grass::trample::TrailSegment impl Clone	derive(Clone)
+grass::trample::TrailSegment impl Copy	derive(Copy)
+grass::trample::TrailSegment impl Debug	derive(Debug)
+grass::trample::TrailSegment impl PartialEq	derive(PartialEq)
+grass::trample::TrailSegment impl Serialize	derive(Serialize)
+grass::trample::TrailSegment::bounds	pub fn bounds(&self) -> ([f32; 2], [f32; 2])
+grass::trample::TrailSegment::last_tick	pub fn last_tick(&self) -> u64
+grass::trample::TrailSegment::stamp	pub fn stamp(&self, _: u32) -> TrampleStamp
+grass::trample::TrampleCapsule	pub struct TrampleCapsule { pub a: [f32; 3], pub b: [f32; 3], pub radius: f32 }
+grass::trample::TrampleCapsule impl Clone	derive(Clone)
+grass::trample::TrampleCapsule impl Copy	derive(Copy)
+grass::trample::TrampleCapsule impl Debug	derive(Debug)
+grass::trample::TrampleCapsule impl PartialEq	derive(PartialEq)
+grass::trample::TrampleCapsule impl Serialize	derive(Serialize)
+grass::trample::TrampleCounts	pub struct TrampleCounts { pub stamps: u64, pub restamps: u64, pub dropped_trails: u64, pub trails: u32, pub ticks: u64 }
+grass::trample::TrampleCounts impl Clone	derive(Clone)
+grass::trample::TrampleCounts impl Copy	derive(Copy)
+grass::trample::TrampleCounts impl Debug	derive(Debug)
+grass::trample::TrampleCounts impl Default	derive(Default)
+grass::trample::TrampleCounts impl Eq	derive(Eq)
+grass::trample::TrampleCounts impl PartialEq	derive(PartialEq)
+grass::trample::TrampleCounts impl Serialize	derive(Serialize)
+grass::trample::TrampleField	pub struct TrampleField { .. }
+grass::trample::TrampleField impl Clone	derive(Clone)
+grass::trample::TrampleField impl Debug	derive(Debug)
+grass::trample::TrampleField impl PartialEq	derive(PartialEq)
+grass::trample::TrampleField::bend_at	pub fn bend_at(&self, _: f32, _: f32, _: f64, _: f32, _: TrampleRecovery) -> Option<(f32, [f32; 2])>
+grass::trample::TrampleField::clear	pub fn clear(&mut self)
+grass::trample::TrampleField::coarse	pub fn coarse(&self) -> &CoarseTrample
+grass::trample::TrampleField::counts	pub fn counts(&self) -> TrampleCounts
+grass::trample::TrampleField::epoch	pub fn epoch(&self) -> u64
+grass::trample::TrampleField::frame	pub fn frame(&self) -> &TrampleFrame
+grass::trample::TrampleField::new	pub fn new(_: u32, _: f32, _: f32, _: f32) -> Self
+grass::trample::TrampleField::raw_at	pub fn raw_at(&self, _: f32, _: f32) -> u32
+grass::trample::TrampleField::rebase_for	pub fn rebase_for(&mut self, _: u64)
+grass::trample::TrampleField::recenter	pub fn recenter(&mut self, _: [f32; 2])
+grass::trample::TrampleField::resync	pub fn resync(&mut self)
+grass::trample::TrampleField::samples	pub fn samples(&self, _: [f32; 2], _: f32, _: f32, _: usize) -> Vec<([f32; 2], TrampleTexel)>
+grass::trample::TrampleField::stamp_tick	pub fn stamp_tick(&mut self, _: u64, _: f32, _: &[TramplePusher])
+grass::trample::TrampleField::take_frame	pub fn take_frame(&mut self) -> TrampleFrame
+grass::trample::TrampleField::texel_at	pub fn texel_at(&self, _: f32, _: f32) -> Option<TrampleTexel>
+grass::trample::TrampleField::texel_m	pub fn texel_m(&self) -> f32
+grass::trample::TrampleField::texel_of	pub fn texel_of(&self, _: f32, _: f32) -> (i32, i32)
+grass::trample::TrampleField::texels	pub fn texels(&self) -> &[u32]
+grass::trample::TrampleField::trails	pub fn trails(&self) -> impl Iterator<Item = &TrailSegment>
+grass::trample::TrampleField::window	pub fn window(&self) -> TrampleWindow
+grass::trample::TrampleFrame	pub struct TrampleFrame { pub old_window: Option<TrampleWindow>, pub window: TrampleWindow, pub rebase_ticks: u64, pub cleared: bool, pub restamps: Vec<TrampleStamp>, pub stamps: Vec<TrampleStamp> }
+grass::trample::TrampleFrame impl Clone	derive(Clone)
+grass::trample::TrampleFrame impl Debug	derive(Debug)
+grass::trample::TrampleFrame impl Default	derive(Default)
+grass::trample::TrampleFrame impl PartialEq	derive(PartialEq)
+grass::trample::TrampleFrame impl Serialize	derive(Serialize)
+grass::trample::TramplePusher	pub struct TramplePusher { pub key: u64, pub capsules: Vec<TrampleCapsule>, pub velocity: [f32; 3], pub mass_kg: f32, pub strength: f32, pub ground_y: f32 }
+grass::trample::TramplePusher impl Clone	derive(Clone)
+grass::trample::TramplePusher impl Debug	derive(Debug)
+grass::trample::TramplePusher impl PartialEq	derive(PartialEq)
+grass::trample::TramplePusher impl Serialize	derive(Serialize)
+grass::trample::TrampleRecovery	pub struct TrampleRecovery { pub hold_s: f32, pub recovery_s: f32 }
+grass::trample::TrampleRecovery impl Clone	derive(Clone)
+grass::trample::TrampleRecovery impl Copy	derive(Copy)
+grass::trample::TrampleRecovery impl Debug	derive(Debug)
+grass::trample::TrampleRecovery impl PartialEq	derive(PartialEq)
+grass::trample::TrampleRecovery impl Serialize	derive(Serialize)
+grass::trample::TrampleRecovery::CRUSHED	pub const CRUSHED: Self
+grass::trample::TrampleRecovery::LAWN	pub const LAWN: Self
+grass::trample::TrampleRecovery::MEADOW	pub const MEADOW: Self
+grass::trample::TrampleRecovery::TALL_GRASS	pub const TALL_GRASS: Self
+grass::trample::TrampleRecovery::new	pub const fn new(_: f32, _: f32) -> Self
+grass::trample::TrampleRecovery::total_s	pub fn total_s(&self) -> f32
+grass::trample::TrampleStamp	pub struct TrampleStamp { pub prev_a: [f32; 2], pub prev_b: [f32; 2], pub motion: [f32; 2], pub radius: f32, pub velocity: [f32; 2], pub tick: u64, pub strength: u8 }
+grass::trample::TrampleStamp impl Clone	derive(Clone)
+grass::trample::TrampleStamp impl Copy	derive(Copy)
+grass::trample::TrampleStamp impl Debug	derive(Debug)
+grass::trample::TrampleStamp impl PartialEq	derive(PartialEq)
+grass::trample::TrampleStamp impl Serialize	derive(Serialize)
+grass::trample::TrampleStamp::away_at	pub fn away_at(&self, _: [f32; 2]) -> [f32; 2]
+grass::trample::TrampleStamp::bounds	pub fn bounds(&self) -> ([f32; 2], [f32; 2])
+grass::trample::TrampleStamp::current	pub fn current(&self) -> ([f32; 2], [f32; 2])
+grass::trample::TrampleStamp::swept_dist2	pub fn swept_dist2(&self, _: [f32; 2]) -> f32
+grass::trample::TrampleStamp::value_at	pub fn value_at(&self, _: [f32; 2], _: u64) -> Option<u32>
+grass::trample::TrampleTexel	pub struct TrampleTexel { pub tick: u64, pub strength: f32, pub crushed: bool, pub direction: [f32; 2] }
+grass::trample::TrampleTexel impl Clone	derive(Clone)
+grass::trample::TrampleTexel impl Copy	derive(Copy)
+grass::trample::TrampleTexel impl Debug	derive(Debug)
+grass::trample::TrampleTexel impl PartialEq	derive(PartialEq)
+grass::trample::TrampleTexel impl Serialize	derive(Serialize)
+grass::trample::TrampleWindow	pub struct TrampleWindow { pub origin: [i32; 2], pub side: u32 }
+grass::trample::TrampleWindow impl Clone	derive(Clone)
+grass::trample::TrampleWindow impl Copy	derive(Copy)
+grass::trample::TrampleWindow impl Debug	derive(Debug)
+grass::trample::TrampleWindow impl Default	derive(Default)
+grass::trample::TrampleWindow impl Eq	derive(Eq)
+grass::trample::TrampleWindow impl PartialEq	derive(PartialEq)
+grass::trample::TrampleWindow impl Serialize	derive(Serialize)
+grass::trample::TrampleWindow::contains	pub fn contains(&self, _: i32, _: i32) -> bool
+grass::trample::TrampleWindow::index	pub fn index(&self, _: i32, _: i32) -> usize
+grass::trample::bend_envelope	pub fn bend_envelope(_: f32, _: TrampleRecovery) -> f32
+grass::trample::blade_bend_rad	pub fn blade_bend_rad(_: &TrampleTexel, _: f32, _: TrampleRecovery, _: TrampleRecovery) -> f32
+grass::trample::byte_direction	pub fn byte_direction(_: u8) -> [f32; 2]
+grass::trample::decode_texel	pub fn decode_texel(_: u32, _: u64) -> Option<TrampleTexel>
+grass::trample::direction_byte	pub fn direction_byte(_: [f32; 2]) -> u8
+grass::trample::rebase_texel	pub fn rebase_texel(_: u32, _: u64) -> u32
+grass::trample::strength_byte	pub fn strength_byte(_: f32, _: bool) -> u8
+grass::trample::trample_class_name	pub fn trample_class_name<'a>(_: &str, _: f32, _: &'a[(String, TrampleRecovery)]) -> Option<&'a str>
+grass::trample::trample_strength	pub fn trample_strength(_: f32, _: f32) -> f32
+grass::trample_run	pub mod trample_run
+grass::trample_run::GrassTrample	pub struct GrassTrample { .. }
+grass::trample_run::GrassTrample impl Debug	impl Debug for GrassTrample
+grass::trample_run::GrassTrample impl Default	impl Default for GrassTrample
+grass::trample_run::GrassTrample impl Resource	derive(Resource)
+grass::trample_run::GrassTrample.enabled	pub enabled: bool
+grass::trample_run::GrassTrample.field	pub field: TrampleField
+grass::trample_run::GrassTrample::class	pub fn class(&self, _: &str) -> Option<TrampleRecovery>
+grass::trample_run::GrassTrample::classes	pub fn classes(&self) -> &[(String, TrampleRecovery)]
+grass::trample_run::GrassTrample::clear	pub fn clear(&mut self)
+grass::trample_run::GrassTrample::dropped_pushers	pub fn dropped_pushers(&self) -> u64
+grass::trample_run::GrassTrample::from_config	pub fn from_config(_: &FoliageConfig, _: &str) -> Self
+grass::trample_run::GrassTrample::hz	pub fn hz(&self) -> f32
+grass::trample_run::GrassTrample::last_frame	pub fn last_frame(&self) -> Option<&TrampleFrame>
+grass::trample_run::GrassTrample::last_tick	pub fn last_tick(&self) -> Option<u64>
+grass::trample_run::GrassTrample::set_ground	pub fn set_ground(&mut self, _: Option<GroundQuery>)
+grass::trample_run::GrassTramplePlugin	pub struct GrassTramplePlugin;
+grass::trample_run::GrassTramplePlugin impl Plugin	impl Plugin for GrassTramplePlugin
+grass::trample_run::GrassTrampleSet	pub struct GrassTrampleSet;
+grass::trample_run::GrassTrampleSet impl Clone	derive(Clone)
+grass::trample_run::GrassTrampleSet impl Copy	derive(Copy)
+grass::trample_run::GrassTrampleSet impl Debug	derive(Debug)
+grass::trample_run::GrassTrampleSet impl Eq	derive(Eq)
+grass::trample_run::GrassTrampleSet impl Hash	derive(Hash)
+grass::trample_run::GrassTrampleSet impl PartialEq	derive(PartialEq)
+grass::trample_run::GrassTrampleSet impl SystemSet	derive(SystemSet)
+grass::trample_run::GrassTrampleUpload	pub struct GrassTrampleUpload { pub frame: TrampleFrame, pub side: u32, pub texel_m: f32, pub epoch: u64, pub now_ticks: f32, pub prev_ticks: f32, pub hz: f32, pub classes: Vec<(String, TrampleRecovery)>, pub fronts: Vec<BladeFront> }
+grass::trample_run::GrassTrampleUpload impl Clone	derive(Clone)
+grass::trample_run::GrassTrampleUpload impl Debug	derive(Debug)
+grass::trample_run::GrassTrampleUpload impl Default	derive(Default)
+grass::trample_run::GrassTrampleUpload impl PartialEq	derive(PartialEq)
+grass::trample_run::GrassTrampleUpload::absorb	pub fn absorb(&mut self, _: Self)
+grass::trample_run::GrassTrampleUpload::crushed	pub fn crushed(&self) -> TrampleRecovery
+grass::trample_run::GroundQuery	pub type GroundQuery = std::sync::Arc<dyn Fn(f32, f32) -> Option<f32> + Send + Sync>
+grass::trample_run::TRAMPLE_MAX_PUSHERS	pub const TRAMPLE_MAX_PUSHERS: usize
+grass::trample_run::TRAMPLE_MAX_TICKS_PER_FRAME	pub const TRAMPLE_MAX_TICKS_PER_FRAME: u32
+grass::trample_run::max_age_s	pub fn max_age_s(_: f32) -> f32
+grass::trample_run::update_grass_trample	pub fn update_grass_trample(_: ResMut<GrassTrample>, _: Option<Res<FoliagePushers>>, _: Option<Res<FoliageSyntheticPushers>>, _: Option<Res<FoliageClock>>, _: Option<Res<WindField>>, _: Option<Res<super::TerrainGrassHandle>>, _: Query<&GlobalTransform, With<Camera>>)
+grass::trample_run::window_bounds	pub fn window_bounds(_: TrampleWindow, _: f32) -> [f32; 4]
 grass::wake	pub mod wake
 grass::wake::GRASS_WAKE_ROWS	pub use grass::GRASS_WAKE_ROWS
 grass::wake::GrassWake	pub use grass::GrassWake
@@ -3920,6 +4244,7 @@ level_terrain::LevelTerrainRoots	pub use LevelTerrainRoots
 level_terrain::LevelTerrainSource	pub use LevelTerrainSource
 level_terrain::LevelTerrainSpawn	pub use LevelTerrainSpawn
 level_terrain::LevelTerrainStatus	pub use LevelTerrainStatus
+level_terrain::UNTITLED_LEVEL_KEY	pub use UNTITLED_LEVEL_KEY
 level_terrain::apply_block_extent	pub fn apply_block_extent(_: crate::TerrainMap, _: &LevelTerrain) -> Result<crate::TerrainMap, LevelTerrainError>
 level_terrain::despawn_other_levels	pub use despawn_other_levels
 level_terrain::load_level_ground	pub use load_level_ground
@@ -4275,6 +4600,46 @@ ops::noise_field	pub fn noise_field(_: &GridFrame, _: &NoiseParams, _: NoiseKind
 ops::ridged	pub fn ridged(_: &GridFrame, _: &NoiseParams, _: f64) -> Result<Vec<f32>, OpError>
 ops::ridged_at	pub fn ridged_at(_: &NoiseParams, _: f64, _: f64, _: f64) -> Result<f64, OpError>
 ops::terrace	pub fn terrace(_: &GridFrame, _: &[f32], _: &TerraceParams) -> Result<Vec<f32>, OpError>
+ops::tools	pub mod tools
+ops::tools::HeightDiff	pub struct HeightDiff { pub changed_samples: usize, pub max_abs_m: f64, pub max_at: [u32; 2], pub mean_delta_m: f64, pub rms_delta_m: f64 }
+ops::tools::HeightDiff impl Clone	derive(Clone)
+ops::tools::HeightDiff impl Debug	derive(Debug)
+ops::tools::HeightDiff impl PartialEq	derive(PartialEq)
+ops::tools::HeightDiff impl Serialize	derive(Serialize)
+ops::tools::PadCandidate	pub struct PadCandidate { pub rect: [u32; 4], pub center: [f64; 2], pub height_m: f64, pub rms_deviation_m: f64 }
+ops::tools::PadCandidate impl Clone	derive(Clone)
+ops::tools::PadCandidate impl Debug	derive(Debug)
+ops::tools::PadCandidate impl PartialEq	derive(PartialEq)
+ops::tools::PadCandidate impl Serialize	derive(Serialize)
+ops::tools::PadSearch	pub struct PadSearch { pub size: [u32; 2], pub stride: u32, pub limit: usize }
+ops::tools::PadSearch impl Clone	derive(Clone)
+ops::tools::PadSearch impl Copy	derive(Copy)
+ops::tools::PadSearch impl Debug	derive(Debug)
+ops::tools::PadSearch impl Deserialize	derive(Deserialize)
+ops::tools::PadSearch impl PartialEq	derive(PartialEq)
+ops::tools::PadSearch impl Serialize	derive(Serialize)
+ops::tools::SlopeWalkability	pub struct SlopeWalkability { pub degrees: Vec<f32>, pub walkable: Vec<bool> }
+ops::tools::SlopeWalkability impl Clone	derive(Clone)
+ops::tools::SlopeWalkability impl Debug	derive(Debug)
+ops::tools::SlopeWalkability impl PartialEq	derive(PartialEq)
+ops::tools::SlopeWalkability impl Serialize	derive(Serialize)
+ops::tools::height_diff	pub fn height_diff(_: &GridFrame, _: &[f32], _: &[f32], _: f64) -> Result<HeightDiff, OpError>
+ops::tools::rank_pads	pub fn rank_pads(_: &GridFrame, _: &[f32], _: &PadSearch) -> Result<Vec<PadCandidate>, OpError>
+ops::tools::resample	pub fn resample(_: &GridFrame, _: &[f32], _: &GridFrame) -> Result<Vec<f32>, OpError>
+ops::tools::slope_walkability	pub fn slope_walkability(_: &GridFrame, _: &[f32], _: f32) -> Result<SlopeWalkability, OpError>
+ops::tube	pub mod tube
+ops::tube::TubeMesh	pub struct TubeMesh { pub positions: Vec<[f32; 3]>, pub normals: Vec<[f32; 3]>, pub indices: Vec<u32> }
+ops::tube::TubeMesh impl Clone	derive(Clone)
+ops::tube::TubeMesh impl Debug	derive(Debug)
+ops::tube::TubeMesh impl PartialEq	derive(PartialEq)
+ops::tube::TubeMesh impl Serialize	derive(Serialize)
+ops::tube::TubeParams	pub struct TubeParams { pub path: Vec<[f32; 3]>, pub radius_m: f32, pub sides: u32, pub roughness: f32, pub seed: u64 }
+ops::tube::TubeParams impl Clone	derive(Clone)
+ops::tube::TubeParams impl Debug	derive(Debug)
+ops::tube::TubeParams impl Deserialize	derive(Deserialize)
+ops::tube::TubeParams impl PartialEq	derive(PartialEq)
+ops::tube::TubeParams impl Serialize	derive(Serialize)
+ops::tube::lava_tube	pub fn lava_tube(_: &TubeParams) -> Result<TubeMesh, OpError>
 ops::value_noise	pub fn value_noise(_: f64, _: f64, _: u32) -> f64
 overview	pub mod overview
 overview::LETTERBOX_RGB	pub const LETTERBOX_RGB: [u8; 3]
@@ -5483,6 +5848,7 @@ trace_proxy::TraceProxy	pub use TraceProxy
 trace_proxy::TraceProxySettings	pub use TraceProxySettings
 trace_proxy::TraceProxyStats	pub use TraceProxyStats
 trace_proxy::proxy_stride	pub fn proxy_stride(_: &TerrainMap, _: &TraceProxySettings) -> u32
+triangulate_outline	pub fn triangulate_outline(_: &[[f32; 2]], _: &[Vec<[f32; 2]>]) -> Result<OutlineTriangulation, WaterBodyError>
 tunnel	pub mod tunnel
 tunnel::CollisionProvenance	pub use CollisionProvenance
 tunnel::TunnelDetail	pub use TunnelDetail
@@ -5494,6 +5860,7 @@ tunnel_mesh_from_collision_with	pub fn tunnel_mesh_from_collision_with(_: &[[f32
 update_terrain_sun_cover	pub fn update_terrain_sun_cover(_: CoverInputs<'_>, _: Query<(&Terrain, Option<&TerrainMeshLayers>)>, _: ChangedTerrains<'_, '_>, _: Option<ResMut<SunCover>>, _: Option<ResMut<TerrainSunCoverStats>>, _: Commands, _: Local<TerrainSunCoverMemo>)
 upgrade_cooked_mesh_layers	pub fn upgrade_cooked_mesh_layers(_: &[u8]) -> Result<Vec<u8>, String>
 valid_hole_id	pub fn valid_hole_id(_: &str) -> bool
+validate_outline	pub fn validate_outline(_: &[[f32; 2]], _: &[Vec<[f32; 2]>]) -> Result<(), WaterBodyError>
 vertex_mip	pub fn vertex_mip(_: f32, _: f32, _: f32) -> f32
 vertex_morph_t	pub fn vertex_morph_t(_: f32, _: f32, _: f32) -> f32
 visual_sim_delta	pub fn visual_sim_delta(_: &TerrainMap, _: &SimGround, _: f32, _: f32) -> f32
@@ -5579,6 +5946,7 @@ water_body::BodyRef impl Clone	derive(Clone)
 water_body::BodyRef impl Copy	derive(Copy)
 water_body::BodyRef impl Debug	derive(Debug)
 water_body::CausticStats	pub use CausticStats
+water_body::DEFAULT_WATER_HALF_EXTENT	pub const DEFAULT_WATER_HALF_EXTENT: f32
 water_body::DrawnWaterCache	pub struct DrawnWaterCache { .. }
 water_body::DrawnWaterCache impl Clone	derive(Clone)
 water_body::DrawnWaterCache impl Component	derive(Component)
@@ -5628,6 +5996,8 @@ water_body::IceShelf	pub use IceShelf
 water_body::MAX_BODIES	pub const MAX_BODIES: usize
 water_body::MAX_FLOW_SPEED	pub const MAX_FLOW_SPEED: f32
 water_body::MAX_OBSTACLES	pub const MAX_OBSTACLES: usize
+water_body::MAX_OUTLINE_HOLES	pub const MAX_OUTLINE_HOLES: usize
+water_body::MAX_OUTLINE_POINTS	pub const MAX_OUTLINE_POINTS: usize
 water_body::MAX_SLOPE	pub const MAX_SLOPE: f32
 water_body::MIN_FETCH	pub const MIN_FETCH: f32
 water_body::MIN_FLOW_SPEED	pub const MIN_FLOW_SPEED: f32
@@ -5683,6 +6053,7 @@ water_body::OceanTables::band_limits	pub fn band_limits(_: [f32; OCEAN_BANDS]) -
 water_body::OceanTables::new	pub fn new(_: &FftOcean, _: u32) -> Self
 water_body::OceanTables::significant_height	pub fn significant_height(&self) -> f64
 water_body::OceanTables::twiddles	pub fn twiddles(&self) -> (&[f32], &[f32])
+water_body::OutlineTriangulation	pub use OutlineTriangulation
 water_body::RibbonPoint	pub use RibbonPoint
 water_body::SEA_TABLE	pub const SEA_TABLE: [SeaRow; 13]
 water_body::SHAFT_HISTORY_FRAMES	pub const SHAFT_HISTORY_FRAMES: u32
@@ -5773,7 +6144,7 @@ water_body::WaterDrawnOceans impl Eq	derive(Eq)
 water_body::WaterDrawnOceans impl PartialEq	derive(PartialEq)
 water_body::WaterDrawnOceans impl Resource	derive(Resource)
 water_body::WaterDrawnOceans::ocean_drawn	pub fn ocean_drawn(_: Option<&Self>, _: Entity, _: WaterTier, _: bool) -> bool
-water_body::WaterFrameStats	pub struct WaterFrameStats { pub bodies: u32, pub vertices: u32, pub triangles: u32, pub obstacles: u32, pub frames_drawn: u64, pub composite: bool, pub hdr: bool, pub tier: WaterTier, pub tick: u64, pub swell_bodies: u32, pub swell_waves: u32, pub swell_waves_dropped: u32, pub ring_cell_m: f32, pub ring_half_cells: u32, pub rings: u32, pub ring_vertices: u32, pub ring_triangles: u32, pub ring_triangles_drawn: u32, pub ring_chunks: u32, pub ring_chunks_culled: u32, pub ring_origin: [f64; 2], pub shore_fields: u32, pub shore_fields_dropped: u32, pub shore_texels: u64, pub ocean_bodies: u32, pub ocean_dropped: u32, pub ocean_refused: Option<OceanGridError>, pub ocean_size: u32, pub ocean_dispatches: u32, pub ocean_evolves: u64, pub ocean_history_bytes: u64, pub ocean_history_steps: u64, pub ocean_history_restarts: u64, pub gpu_ms: f32, pub gpu_ms_pixels: u32, pub gpu_ms_samples: u64, pub gpu_ms_supported: bool, pub underwater: bool, pub underwater_depth_m: f32, pub portal_restricted: bool, pub bodies_drawn: u32, pub portal_culled_bodies: u32, pub portal_culled_ring_chunks: u32, pub extra_lights: u32, pub extra_light_shadows: u32 }
+water_body::WaterFrameStats	pub struct WaterFrameStats { pub bodies: u32, pub vertices: u32, pub triangles: u32, pub obstacles: u32, pub frames_drawn: u64, pub composite: bool, pub hdr: bool, pub tier: WaterTier, pub tick: u64, pub swell_bodies: u32, pub swell_waves: u32, pub swell_waves_dropped: u32, pub ring_cell_m: f32, pub ring_half_cells: u32, pub rings: u32, pub ring_vertices: u32, pub ring_triangles: u32, pub ring_triangles_drawn: u32, pub ring_chunks: u32, pub ring_chunks_culled: u32, pub ring_origin: [f64; 2], pub shore_fields: u32, pub shore_fields_dropped: u32, pub shore_texels: u64, pub ocean_bodies: u32, pub ocean_dropped: u32, pub ocean_refused: Option<OceanGridError>, pub ocean_size: u32, pub ocean_dispatches: u32, pub ocean_evolves: u64, pub ocean_history_bytes: u64, pub ocean_history_steps: u64, pub ocean_history_restarts: u64, pub gpu_ms: f32, pub frame_gpu_ms: f32, pub gpu_ms_pixels: u32, pub gpu_ms_samples: u64, pub gpu_ms_supported: bool, pub underwater: bool, pub underwater_depth_m: f32, pub portal_restricted: bool, pub bodies_drawn: u32, pub portal_culled_bodies: u32, pub portal_culled_ring_chunks: u32, pub extra_lights: u32, pub extra_light_shadows: u32 }
 water_body::WaterFrameStats impl Clone	derive(Clone)
 water_body::WaterFrameStats impl Copy	derive(Copy)
 water_body::WaterFrameStats impl Debug	derive(Debug)
@@ -6045,6 +6416,17 @@ water_body::ocean_foam::foam_interval	pub fn foam_interval(_: Option<f64>, _: f6
 water_body::ocean_foam::foam_step	pub fn foam_step(_: f32, _: f32, _: FoamRates) -> f32
 water_body::ocean_foam::rescaled_jacobian	pub fn rescaled_jacobian(_: f32, _: f32, _: f32) -> f32
 water_body::ocean_foam::whitecap_coverage	pub fn whitecap_coverage(_: &OceanFrame, _: f32, _: u32) -> f32
+water_body::outline	pub mod outline
+water_body::outline::MAX_OUTLINE_HOLES	pub use water_body::MAX_OUTLINE_HOLES
+water_body::outline::MAX_OUTLINE_POINTS	pub use water_body::MAX_OUTLINE_POINTS
+water_body::outline::OutlineTriangulation	pub use OutlineTriangulation
+water_body::outline::contains	pub fn contains(_: &[[f32; 2]], _: &[Vec<[f32; 2]>], _: f32, _: f32) -> bool
+water_body::outline::distance_to_boundary	pub fn distance_to_boundary(_: &[[f32; 2]], _: &[Vec<[f32; 2]>], _: f32, _: f32) -> f32
+water_body::outline::outline_area	pub fn outline_area(_: &[[f32; 2]], _: &[Vec<[f32; 2]>]) -> f64
+water_body::outline::outline_bounds_xz	pub fn outline_bounds_xz(_: &[[f32; 2]]) -> Option<[f32; 4]>
+water_body::outline::ring_area	pub fn ring_area(_: &[[f32; 2]]) -> f64
+water_body::outline::triangulate_outline	pub use triangulate_outline
+water_body::outline::validate_outline	pub use validate_outline
 water_body::plugin	pub mod plugin
 water_body::plugin::DrawnOceansReport	pub struct DrawnOceansReport<'w, 's> { .. }
 water_body::plugin::DrawnOceansReport impl SystemParam	derive(SystemParam)
@@ -6202,6 +6584,8 @@ water_body::swell::rest_point_by	pub fn rest_point_by(_: f32, _: f32, _: impl Fn
 water_body::swell::ring_fade_cell	pub fn ring_fade_cell(_: [f32; 2], _: f32, _: f32) -> f32
 water_body::terrain_plane_body	pub fn terrain_plane_body(_: &WaterPlane, _: &crate::TerrainMap) -> WaterBody
 water_body::tier_for_preset	pub fn tier_for_preset(_: regia_render::RenderProfilePreset) -> WaterTier
+water_body::triangulate_outline	pub use triangulate_outline
+water_body::validate_outline	pub use validate_outline
 wind	pub mod wind
 wind::SCENE_WIND_REFERENCE_M_PER_S	pub use SCENE_WIND_REFERENCE_M_PER_S
 wind::TerrainWind	pub use TerrainWind

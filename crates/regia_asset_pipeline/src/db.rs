@@ -240,18 +240,35 @@ pub fn cook_lock_holder(project_root: &Path) -> Option<PathBuf> {
 }
 
 /// The project's cook lock (`<project state dir>/cook.lock`) when a cook holds it right now: a
-/// handle of this process or another process. Never waits: the lock is tried and released at
-/// once. `None` when it is free, was never created, or the volume has no file locks.
+/// handle of this process or another process. `None` when it is free, was never created, or the
+/// volume has no file locks. A free lock answers at once. A taken one is retried for up to
+/// `TAKEN_LOCK_RETRY_MS` (about 63 ms) before it counts as held.
+///
+/// A child process this process is spawning shares the released lock's open file description
+/// until its `exec` (ADR-8366), and these systems have no `/proc/locks` to tell that case apart.
+/// The child lets go within milliseconds, while a cook holds the lock for the whole cook, so the
+/// short retry answers `None` for the child and still `Some` for every real holder (ADR-12341).
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
 #[must_use]
 pub fn cook_lock_holder(project_root: &Path) -> Option<PathBuf> {
     let path = regia_core::brand::project_state_dir(project_root).join("cook.lock");
     let file = std::fs::OpenOptions::new().write(true).open(&path).ok()?;
-    match file.try_lock() {
-        Ok(()) | Err(std::fs::TryLockError::Error(_)) => None,
-        Err(std::fs::TryLockError::WouldBlock) => Some(path),
+    let mut waits = TAKEN_LOCK_RETRY_MS.iter();
+    loop {
+        match file.try_lock() {
+            Ok(()) | Err(std::fs::TryLockError::Error(_)) => return None,
+            Err(std::fs::TryLockError::WouldBlock) => match waits.next() {
+                Some(&ms) => std::thread::sleep(std::time::Duration::from_millis(ms)),
+                None => return Some(path),
+            },
+        }
     }
 }
+
+/// The sleeps (ms) between the tries of a taken cook lock where `/proc` cannot tell a spawning
+/// child from a holder (ADR-12341): about 63 ms in all, only while the lock is taken.
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+const TAKEN_LOCK_RETRY_MS: [u64; 6] = [1, 2, 4, 8, 16, 32];
 
 /// Who holds a lock that `try_lock` found taken (see [`cook_lock_holder`]).
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -712,6 +729,49 @@ mod tests {
         );
         assert_eq!(answer, None, "no cook holds it");
         assert_eq!(cook_lock_holder(&root), None, "the child is gone");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// ADR-12341: without `/proc`, a released cook lock that a child still shares when the probe
+    /// starts reads free once the child lets go within the retry window. The child keeps the
+    /// description as its stdin and is killed 5 ms into the probe, so the first try sees the lock
+    /// taken and a later try finds it free (the retry window is about 63 ms).
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_released_cook_lock_a_child_lets_go_of_within_the_retry_window_is_free() {
+        let root = regia_test_utils::unique_temp_dir("db-cook-lock-child-retry");
+        std::fs::create_dir_all(&root).expect("root");
+        let path = regia_core::brand::project_state_dir(&root).join("cook.lock");
+        let lock = CookLock::acquire(&root);
+        let shared = lock
+            ._file
+            .as_ref()
+            .expect("locked")
+            .try_clone()
+            .expect("same description");
+        let mut child = std::process::Command::new("sleep")
+            .arg("600")
+            .stdin(shared)
+            .spawn()
+            .expect("spawn sleep");
+        drop(lock);
+        let probe = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .expect("lock file");
+        let raw = probe.try_lock();
+        let killer = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            let _ = child.kill();
+            let _ = child.wait();
+        });
+        let answer = cook_lock_holder(&root);
+        let _ = killer.join();
+        assert!(
+            matches!(raw, Err(std::fs::TryLockError::WouldBlock)),
+            "the child's copy keeps the flock: {raw:?}"
+        );
+        assert_eq!(answer, None, "no cook holds it");
         let _ = std::fs::remove_dir_all(&root);
     }
 

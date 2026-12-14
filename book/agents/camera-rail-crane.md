@@ -77,3 +77,15 @@ A missing entity is `F0003`; a bad number is `F0002`.
 
 The spline's world transform is the last propagated `GlobalTransform` (one frame behind a moving spline). The curve
 is rebuilt every frame for each driver that has a rail node.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+camera.crane_state
+camera.rail_state
+camera.set_crane {"entity": 4294967300, "length": 5.0, "pitch": 10.0, "yaw": 30.0}
+camera.set_rail {"entity": 4294967300, "position": 12.5}
+```

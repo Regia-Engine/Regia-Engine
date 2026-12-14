@@ -1771,14 +1771,14 @@ regia_xr::space,crate-module,built,NONE,crates/regia_xr,module,Tracking spaces a
 regia_xr::state,crate-module,built,NONE,crates/regia_xr,module,"The app-facing XR state (spec 58 § 2.2): [`XrAppState`], derived from whether an instance exists and the session state, and the [`XrState`] resource `xr.get` reports."
 regia_xr::stereo,crate-module,built,NONE,crates/regia_xr,module,"The two-eye render profile (spec 58 § 2.6, ADR-1918): the stereo strategy, the frustum both eyes cull with, each eye's matrices, and the fixed XR quality set. Spec 58 calls for a fixed XR quality pro…"
 regia_xr::walk,crate-module,built,NONE,crates/regia_xr,module,"Walk mode (ADR-2457): seated or standing locomotion through a scene in a headset. [`XrWalkPlugin`] adds, on top of [`crate::XrPlugin`]'s snap turn and vignette: - **Smooth locomotion**: the `move` st…"
-Consoles,version-ladder,deferred,manual/known-issues.md,docs/versions.md,ladder,docs/versions.md Parked row: not part of complete. No separate spec file.
-General web game target,version-ladder,deferred,manual/known-issues.md,docs/versions.md,ladder,docs/versions.md Parked row: not part of complete. No separate spec file.
-Digital humans,version-ladder,deferred,manual/known-issues.md,docs/versions.md,ladder,docs/versions.md Parked row: not part of complete. No separate spec file.
-Visual-graph code generation,version-ladder,deferred,manual/known-issues.md,docs/versions.md,ladder,docs/versions.md Parked row: not part of complete. No separate spec file.
-Google Play services,version-ladder,deferred,manual/known-issues.md,docs/versions.md,ladder,docs/versions.md Parked row: not part of complete. No separate spec file.
-Mod SDK (WASM),version-ladder,deferred,manual/known-issues.md,docs/versions.md,ladder,docs/versions.md Parked row: not part of complete. No separate spec file.
-iOS release,version-ladder,deferred,manual/known-issues.md,docs/versions.md,ladder,docs/versions.md: owner-gated (iOS) or v1.2 candidate (fracture level 3).
-Destruction and fracture level 3,version-ladder,deferred,manual/known-issues.md,docs/versions.md,ladder,docs/versions.md: owner-gated (iOS) or v1.2 candidate (fracture level 3).
+Consoles,version-ladder,parked,manual/known-issues.md,docs/versions.md,ladder,docs/versions.md Parked row: not part of complete. No separate spec file.
+General web game target,version-ladder,parked,manual/known-issues.md,docs/versions.md,ladder,docs/versions.md Parked row: not part of complete. No separate spec file.
+Digital humans,version-ladder,parked,manual/known-issues.md,docs/versions.md,ladder,docs/versions.md Parked row: not part of complete. No separate spec file.
+Visual-graph code generation,version-ladder,parked,manual/known-issues.md,docs/versions.md,ladder,docs/versions.md Parked row: not part of complete. No separate spec file.
+Google Play services,version-ladder,parked,manual/known-issues.md,docs/versions.md,ladder,docs/versions.md Parked row: not part of complete. No separate spec file.
+Mod SDK (WASM),version-ladder,parked,manual/known-issues.md,docs/versions.md,ladder,docs/versions.md Parked row: not part of complete. No separate spec file.
+iOS release,version-ladder,parked,manual/known-issues.md,docs/versions.md,ladder,docs/versions.md: owner-gated (iOS) or v1.2 candidate (fracture level 3).
+Destruction and fracture level 3,version-ladder,parked,manual/known-issues.md,docs/versions.md,ladder,docs/versions.md: owner-gated (iOS) or v1.2 candidate (fracture level 3).
 "Spec 10 — Core: `regia_core`, `regia_ecs`, `regia_app`",spec,built,NONE,docs/specs/10-core.md,spec,Spec is in docs/specs and the v0.7.0 candidate tree contains the crates the spec names where those crates exist. Acceptance was not re-run. See docs/versions.md. No book page cites this spec's filename. That is a traceability gap. The feature may still have a guide; see the feature rows and book/COVERAGE.md.
 "100 — Water extras: underwater view, ring culling, sea-state table, water GPU time",spec,built,agents/water.md,docs/specs/100-water-extras.md,spec,Spec is in docs/specs and the v0.7.0 candidate tree contains the crates the spec names where those crates exist. Acceptance was not re-run. See docs/versions.md.
 101 — Entity kinds and project map,spec,built,agents/entity-kinds.md,docs/specs/101-entity-kinds-and-project-map.md,spec,Spec is in docs/specs and the v0.7.0 candidate tree contains the crates the spec names where those crates exist. Acceptance was not re-run. See docs/versions.md.
@@ -1827,8 +1827,8 @@ Spec 52: Motion matching,spec,built,NONE,docs/specs/52-motion-matching.md,spec,S
 Spec 54: GPU breadcrumbs and trace markers,spec,built,agents/editor-diagnostics.md; agents/gpu-breadcrumbs-and-trace.md,docs/specs/54-gpu-breadcrumbs-and-trace-markers.md,spec,Spec is in docs/specs and the v0.7.0 candidate tree contains the crates the spec names where those crates exist. Acceptance was not re-run. See docs/versions.md.
 "Spec 55: Cloth, skinned cloth and soft bodies",spec,built,agents/cloth.md; agents/soft-bodies.md; user-guide/cloth.md,docs/specs/55-cloth-and-soft-body.md,spec,Spec is in docs/specs and the v0.7.0 candidate tree contains the crates the spec names where those crates exist. Acceptance was not re-run. See docs/versions.md.
 "Spec 56: Conversations (dialogue), captions and subtitles",spec,built,NONE,docs/specs/56-dialogue-and-subtitles.md,spec,Spec is in docs/specs and the v0.7.0 candidate tree contains the crates the spec names where those crates exist. Acceptance was not re-run. See docs/versions.md. No book page cites this spec's filename. That is a traceability gap. The feature may still have a guide; see the feature rows and book/COVERAGE.md.
-Spec 57: Plugin and extension API,spec,partial,agents/editor-extensions.md,docs/specs/57-plugin-extension-api.md,spec,Spec opening mentions a gap. Acceptance was not re-run.
-Spec 58: OpenXR (`regia_xr`),spec,partial,agents/xr.md,docs/specs/58-openxr.md,spec,"Engine-side XR (config, input, comfort, simulator, stereo render) is in regia_xr. The real loader, instance and swapchains are not in the crate; OpenXr resolves to Off with xr_no_loader. docs/versions.md 2026-11-08. No book page cites this spec's filename. That is a traceability gap. The feature may still have a guide; see the feature rows and book/COVERAGE…"
+Spec 57: Plugin and extension API,spec,partial,agents/plugins.md; agents/editor-extensions.md,docs/specs/57-plugin-extension-api.md,spec,Spec opening mentions a gap. Acceptance was not re-run.
+Spec 58: OpenXR (`regia_xr`),spec,parked,agents/xr.md,docs/specs/58-openxr.md,spec,"Engine-side XR (config, input, comfort, simulator, stereo render) is in regia_xr. The real loader, instance and swapchains are not in the crate; OpenXr resolves to Off with xr_no_loader. docs/versions.md 2026-11-08. No book page cites this spec's filename. That is a traceability gap. The feature may still have a guide; see the feature rows and book/COVERAGE…"
 Spec 59: Voice chat,spec,built,agents/voice-chat.md,docs/specs/59-voice-chat.md,spec,"docs/versions.md truth pass 2026-11-01: capture, Opus, voice-opus. regia_net::voice and regia_media voice-opus exist. No book page cites this spec's filename. That is a traceability gap. The feature may still have a guide; see the feature rows and book/COVERAGE.md."
 Spec 60: DCC scene feed,spec,built,NONE,docs/specs/60-dcc-scene-feed.md,spec,Spec is in docs/specs and the v0.7.0 candidate tree contains the crates the spec names where those crates exist. Acceptance was not re-run. See docs/versions.md. No book page cites this spec's filename. That is a traceability gap. The feature may still have a guide; see the feature rows and book/COVERAGE.md.
 "Spec 61: Starter content, the sample game and the project templates",spec,partial,manual/known-issues.md,docs/specs/61-starter-content-and-sample-game.md,spec,Templates and samples exist. docs/versions.md (ADR-8588): the sample game was dropped; starter content was still thin at the 2026-11-01 truth pass. Not re-audited asset-by-asset here. The limit is stated on manual/known-issues.md.
@@ -5493,8 +5493,8 @@ Temporal upscaler TAAU,quality,built,user-guide/rendering.md,crates/regia_render
 Temporal upscaler TSR,quality,built,user-guide/rendering.md,crates/regia_render,feature,Built-in. Opt-in per the profile tests.
 Temporal upscaler FSR 3,quality,built,user-guide/rendering.md,crates/regia_render,feature,Built-in FSR 3.1 port. Frame generation is a separate Cargo feature.
 Frame generation (FSR 3 interpolator),quality,built,agents/frame-gen.md,crates/regia_render,feature,Cargo feature frame-gen. versions.md 2026-11-02: INTERPOLATOR_PORTED true. Not re-checked by running tests.
-Vendor upscaler DLSS,quality,partial,user-guide/rendering.md,crates/regia_dlss,feature,Optional sdk feature plus external DLSS_SDK. Not bundled. Android and macOS never link. Falls back when not linked.
-Vendor upscaler XeSS,quality,partial,user-guide/rendering.md,crates/regia_xess,feature,"Windows Vulkan, external XESS_SDK 3.0.2. Not bundled. Otherwise not_linked."
+Vendor upscaler DLSS,quality,partial,agents/upscalers.md; agents/dlss-proof.md; agents/vendor-sdk-packaging.md,crates/regia_dlss,feature,Optional sdk feature plus external DLSS_SDK. Not bundled. Android and macOS never link. Falls back when not linked.
+Vendor upscaler XeSS,quality,partial,agents/upscalers.md; agents/xess.md; agents/vendor-sdk-packaging.md,crates/regia_xess,feature,"Windows Vulkan, external XESS_SDK 3.0.2. Not bundled. Otherwise not_linked."
 Software reference upscaler,quality,built,reference/render-profiles.md,crates/regia_render,feature,CPU reference in upscaler::reference.
 Automatic quality detection,quality,built,user-guide/auto-quality.md,crates/regia_render,feature,GPU tier table plus a confirmation probe.
 Dynamic resolution,quality,built,user-guide/dynamic-resolution.md,crates/regia_render,feature,
@@ -5504,13 +5504,13 @@ Present mode Immediate,quality,built,user-guide/rendering.md,docs/specs/11-platf
 Platform Linux,platform,built,start/install.md,crates/regia_platform,feature,Ship platform. Vulkan.
 Platform Windows,platform,built,user-guide/windows.md,crates/regia_platform,feature,Ship platform. Vulkan and DX12. Gate item since v0.2.x.
 Platform Android aarch64,platform,built,user-guide/android.md,crates/regia_platform,feature,Ship platform. API floor is in the Android page and spec 11. Lifecycle acceptance was still open in versions.md on 2026-11-08; not re-tested here.
-Platform macOS,platform,partial,user-guide/macos.md,crates/regia_platform,feature,"Testing only (ADR-009, ADR-264). Metal. Not a package platform for the dedicated server."
+Platform macOS,platform,built,user-guide/macos.md,crates/regia_platform,feature,"Shipping platform (ADR-8821): Apple Silicon, macOS 13+, ad-hoc signed until the developer account exists. Metal. Not a package platform for the dedicated server."
 Platform Steam Deck,platform,built,user-guide/steam-deck.md,crates/regia_render,feature,"A quality preset and a packaging target, not a separate OS."
 Graphics backend Vulkan,platform,built,user-guide/rendering.md,crates/regia_render,feature,Primary desktop and Android backend through wgpu.
 Graphics backend DX12,platform,built,user-guide/windows.md,crates/regia_render,feature,Windows. Optional static DXC (Cargo feature static-dxc).
-Graphics backend Metal,platform,partial,user-guide/macos.md,crates/regia_render,feature,macOS testing builds.
-Graphics backend WebGPU,platform,partial,agents/web-player.md,crates/regia_web,feature,Product-viewer browser build only.
-Graphics backend WebGL2,platform,partial,agents/web-player.md,crates/regia_web,feature,Product-viewer browser fallback. Not a general game target.
+Graphics backend Metal,platform,built,user-guide/macos.md,crates/regia_render,feature,Renders the shipping macOS builds (ADR-8821).
+Graphics backend WebGPU,platform,parked,agents/web-player.md,crates/regia_web,feature,Product-viewer browser build only.
+Graphics backend WebGL2,platform,parked,agents/web-player.md,crates/regia_web,feature,Product-viewer browser fallback. Not a general game target.
 Product viewer web player,platform,built,agents/web-player.md,crates/regia_web,feature,spec 42. wasm32 player. Distinct from the parked general web target.
 Product viewer Android,platform,built,agents/web-player.md,crates/regia_viewer,feature,spec 42. Confirm the Android viewer page.
 Input keyboard and mouse,platform,built,user-guide/input.md,crates/regia_input,feature,
@@ -5518,9 +5518,9 @@ Input touch,platform,built,user-guide/input.md,crates/regia_input,feature,Androi
 Input gamepad,platform,built,user-guide/input.md,crates/regia_input,feature,Desktop gilrs. Android uses android-activity events (AGENTS.md).
 Input SpaceMouse,platform,built,user-guide/spacemouse.md,crates/regia_input,feature,spec 29.
 Input IME,platform,built,user-guide/input.md,crates/regia_platform,feature,spec 11.
-Cursor grab and confinement,platform,partial,user-guide/input.md,docs/specs/11-platform-and-input.md,feature,Locked falls back to Confined on Windows and X11. Confined falls back to Locked on macOS.
+Cursor grab and confinement,platform,built,fundamentals/app-and-plugins.md; agents/window-and-vfs.md,docs/specs/11-platform-and-input.md,feature,"Locked is applied as Confined on X11 and Confined as Locked on macOS, where the OS lacks the mode (spec 11). Every fallback or refusal is reported: `window.get` `cursor_grab_effective`, `cursor_grab_fallback` and a typed `cursor_grab_error` (ADR-11565). The grab probe passed on X11, Wayland, Windows and macOS."
 Windowed and borderless fullscreen,platform,built,user-guide/project-structure.md,docs/specs/11-platform-and-input.md,feature,No exclusive fullscreen in spec 11.
-Android lifecycle,platform,partial,user-guide/android.md,docs/specs/11-platform-and-input.md,feature,Surface drop on suspend is specified. versions.md 2026-11-08 still listed failed lifecycle acceptance.
+Android lifecycle,platform,built,user-guide/android.md,docs/specs/11-platform-and-input.md,feature,"Surfaces drop on suspend and are created again on resume. Acceptance on the TEST Pixel 9 Pro is recorded in `docs/progress.md`: 50 suspend/resume cycles and 10 rotations with a clean surface audit (ADR-4913), and 50 start/stop cycles with crash counter 0 (ADR-11363)."
 Multiple OS windows,platform,partial,user-guide/editor.md,docs/specs/11-platform-and-input.md,feature,Spec 11: only the primary window becomes an OS window today.
 Net client,net,built,user-guide/networking.md,crates/regia_net,feature,spec 70.
 Net listen server,net,built,user-guide/networking.md,crates/regia_net,feature,"v0.5 scope: client, listen, dedicated."
@@ -5604,8 +5604,8 @@ Baked GI,render,built,user-guide/bake-panel.md,crates/regia_pt,feature,v0.2.0 ba
 Lightmaps,render,built,agents/lightmaps.md,crates/regia_pt,feature,v0.3.0. regia bake-lightmaps. Optional GPU baker feature.
 Dynamic GI,render,built,systems/lighting.md,crates/regia_render,feature,spec 79. versions.md names SDF and visibility GI on the v0.2.19 candidate.
 Path tracer reference,render,built,user-guide/render-out.md,crates/regia_pt,feature,regia render --reference. Optional denoise feature.
-Video playback,media,partial,agents/video-playback.md,crates/regia_media,feature,spec 50. Codecs are Cargo features and off by default.
-DCC scene feed,editor,partial,user-guide/editor-guide/dcc-feed.md,crates/regia_agent,feature,"spec 60. Cargo feature dcc-feed, off by default, dev builds."
+Video playback,media,built,agents/video-playback.md; agents/video-codecs.md,crates/regia_media,feature,spec 50. Codecs are Cargo features and off by default.
+DCC scene feed,editor,built,user-guide/editor-guide/dcc-feed.md; agents/dcc-feed.md,crates/regia_agent,feature,"spec 60. Cargo feature dcc-feed, off by default, dev builds."
 Plugin and extension API,editor,built,user-guide/editor-guide/extensions.md,crates/regia_editor,feature,spec 57. No stable binary ABI (versions.md).
 UI designer,editor,built,user-guide/editor-guide/ui-designer.md,crates/regia_editor,feature,spec 81.
 Sequencer,editor,built,user-guide/editor-guide/sequencer.md,crates/regia_editor,feature,The product's sequence editor.

@@ -163,3 +163,12 @@ saves as one undo entry, recomputes the panel and returns its budget. `show` of 
 
 The integration tests are `crates/regia_cli/tests/chunk_project_budgets.rs` and the panel's
 `budget_layers_match_the_cli_resolver_and_set_budget_writes_them`.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+editor.content_chunks_set_budget
+```

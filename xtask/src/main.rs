@@ -38,6 +38,9 @@
 //! - `editor-monkey [--seeds N] [--steps M] [--seed S] [--plant panic@K|nan@K]`: the editor monkey test in release;
 //!   `--seeds 50 --steps 5000` is the nightly soak (ADR-3290).
 //! - `adr-index [--check]`: generate `docs/decisions-index.md` from `docs/decisions.md` and report ADR consistency problems.
+//!   `--check` is a preflight step (ADR-11269).
+//! - `tree-guard snapshot --out FILE` / `tree-guard check --snapshot FILE`: fail a test pass that added or removed
+//!   a path in the source tree (ADR-12442).
 //! - `llms-txt [--check] [--out DIR]`: `llms.txt` and `llms-full.txt` for AI assistants, into `dist/public-root/` (ADR-10135).
 //! - `onboarding-lint`: the user onboarding files agree with the onboarding contract and the `regia` CLI (ADR-10135, ADR-10230).
 //! - `release-notes --from REV --to REV [--tag TAG] [--out FILE]`, `--check`, `--archive`: one note from the fragments a range adds; lint fragments (ADR-2767).
@@ -52,6 +55,7 @@
 //! - `alpha-triage`: turn DO27 alpha session logs (Regia Engine telemetry JSONL and feedback bundles)
 //!   into a triage report (markdown + JSON summary).
 //! - `manual [--check] [--no-mdbook]`: regenerate the reference pages, write `docs/manual/manual.html`, build the mdBook site.
+//!   `--check` is a preflight step (ADR-11269).
 //! - `web-player [--out DIR] [--no-opt] [--json]`: the web player's static files and their size report.
 //! - `check-formats [--update] [--since-tag <tag-or-file>]`: frozen content-format serde shapes vs
 //!   `docs/formats/format-hashes.ron`, and at most one version step per format since the last release (ADR-7724).
@@ -67,6 +71,8 @@
 //!   `--external ROOT --crate NAME` scans selected game packages; `--math-module PATH` names their
 //!   libm boundary and `--with-closure` opts into their closure policy (ADR-8192).
 //!   `--list-rules` generates the rules-and-rationale catalog.
+//!   After the lexical pass the command lints rustc's typed tree of every closure crate and module
+//!   (ADR-11128), so a clean scan is a check of the typed tree; `--lexical-only` skips that pass.
 //! - `check-shaders`: create every engine shader module (render pipelines, plus terrain, UI, VFX and lookdev WGSL) under Vulkan validation, then run the DX12 and MSL checks (`xtask::dx12_shaders`) over the other crates' shaders; `--matrix [--json]` runs the shader permutation matrix (ADR-2644).
 //! - `golden-sheets --from <rev> --to <rev>`: contact sheets of every golden PNG that changed between two revisions.
 //! - `smoke`: engine side of the DO27 alpha smoke list (PASS / FAIL / N-A, JSON and Markdown).
@@ -97,7 +103,7 @@
 //! - `two-tag-upgrade --from TAG --to TAG [--templates all|a,b]`: `regia new` with the old tag's CLI, `upgrade-project` with the new one, `cargo check` (spec 94 § 9, ADR-2610).
 //! - `nightly [--check]`: the nightly and periodic job registry (`docs/ci/nightly-jobs.toml`).
 //! - `walkthrough [--stage S] [--template ID] [--keep] [--list]`: the book's getting-started path as a stranger (ADR-2954).
-//! - `api-snapshot [--update [--breaking "<why>"]]`: the stable crates' public API against `docs/api-snapshots/`; fails on a removed or changed item.
+//! - `api-snapshot [--check | --update [--breaking "<why>"]]`: the stable crates' public API against `docs/api-snapshots/`; fails on a removed or changed item.
 //! - `check-provenance`: source classes, public-page URLs and reader/builder records (ADR-4581).
 //! - `test-costs [--packages a,b] [--out DIR]`: disk, link time, test count and run time of every test binary (ADR-2986).
 //! - `flash-check <dir> --fps N [--json]`: photosensitivity check of a PNG sequence (WCAG 2.2 SC 2.3.1, ADR-3804).
@@ -136,6 +142,7 @@ mod fuzz;
 use xtask::book_coverage;
 use xtask::demo_legal;
 use xtask::editor_monkey;
+use xtask::editor_soak;
 use xtask::graph::Graph;
 use xtask::mac_pass;
 use xtask::net_match;
@@ -332,6 +339,10 @@ enum Cmd {
     /// The editor monkey test (`crates/regia_editor/tests/monkey.rs`, ADR-3290) in a release build at a chosen size:
     /// `--seeds 50 --steps 5000` is the nightly soak; `--plant panic@STEP` proves the driver catches a fault.
     EditorMonkey(editor_monkey::Args),
+    /// The M18 editor stability check (ADR-11339): block 1 replays the fixed editor script
+    /// (`tests/editor_soak.rs`), block 2 runs the monkey's seeds; both run, each is reported with
+    /// its crash counter, and the run passes only when both counters are 0.
+    EditorSoak(editor_soak::Args),
     /// Record and replay N seeds of every replay-soak scene once per compute-thread count and build
     /// profile; fail when a record trace differs between runs or a replay leaves its recording
     /// (`book/agents/replay-soak.md`). Writes `replay-soak.md` and `replay-soak.json` in `--out`.
@@ -572,6 +583,9 @@ enum Cmd {
     /// <serial>`), mac, windows, deck. A run fails unless the clean scenarios hash equal on every
     /// leg and the planted glam SIMD scenario differs on every aarch64 leg.
     DetGolden(xtask::det_golden::Args),
+    /// Validate the physics backend conformance list (`--check`), list one tag's rows (`--list`), or
+    /// run one tag's rows against a backend and print `N of M <tag> files green` (ADR-14239).
+    PhysConformance(xtask::phys_conformance::Args),
     /// Export one revision as the public repository's single-commit snapshot (`--rev REV --out DIR`) and
     /// scan an export for private hosts, paths, names, secrets, large files and missing licence files
     /// (`--check DIR`), under the reviewed manifest `xtask/public-export.toml` (ADR-10229).
@@ -584,6 +598,10 @@ enum Cmd {
     /// process narrative (who decided or asked, which tool, review history, dates, commit SHAs,
     /// release chatter). Exit 0 with the report; `--check` exits 1 on any hit (ADR-12214).
     CommentLint(xtask::comment_lint::Args),
+    /// Fail a test pass that wrote into the source tree: `snapshot --out FILE` lists every path before
+    /// the tests, `check --snapshot FILE` walks again after them and names each added or removed path
+    /// (ADR-12442).
+    TreeGuard(xtask::tree_guard::Args),
     /// Read a sample level-load stamp and print `level_load_ms` (ADR-10505).
     ///
     /// The file is the JSON object `showcase --level-load-steps N --level-load-out FILE` writes.
@@ -1001,6 +1019,7 @@ fn run() -> Result<ExitCode> {
         Cmd::ShuffleCheck(args) => return shuffle_check::run(&root, &args),
         Cmd::ReproCheck(args) => return repro_check::run(&root, &args),
         Cmd::EditorMonkey(args) => return editor_monkey::run(&root, &args),
+        Cmd::EditorSoak(args) => return editor_soak::run(&root, &args),
         Cmd::ReplaySoak(args) => return replay_soak::run(&root, &args),
         Cmd::AdrIndex(args) => return adr_index::run(&root, &args),
         Cmd::ReleaseNotes(args) => return release_notes::run(&root, &args),
@@ -1124,9 +1143,11 @@ fn run() -> Result<ExitCode> {
         Cmd::OnboardingLint => return xtask::onboarding_lint::run(&root),
         Cmd::PackageSmoke(args) => return xtask::package_smoke::run(&args, &root),
         Cmd::DetGolden(args) => return xtask::det_golden::run(&root, &args),
+        Cmd::PhysConformance(args) => return xtask::phys_conformance::run(&root, &args),
         Cmd::PublicExport(args) => return xtask::public_export::run(&root, &args),
         Cmd::TestShard(args) => return xtask::test_shard::run(&root, &args),
         Cmd::CommentLint(args) => return xtask::comment_lint::run(&root, &args),
+        Cmd::TreeGuard(args) => return xtask::tree_guard::run(&root, &args),
         Cmd::LevelLoad { path } => xtask::level_load::run(&path),
     })
 }

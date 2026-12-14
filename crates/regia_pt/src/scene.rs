@@ -16,6 +16,9 @@ pub struct PtMesh {
     pub normals: Vec<[f32; 3]>,
     /// Texture coordinates (empty = all zero).
     pub uvs: Vec<[f32; 2]>,
+    /// Authored second UV set (`TEXCOORD_1`, empty when absent); consumed by `--unwrap uv2`
+    /// lightmap bakes without changing cooked mesh formats (SP-50).
+    pub uv2: Vec<[f32; 2]>,
     /// Linear vertex colours (empty = white).
     pub colors: Vec<[f32; 4]>,
     /// Object-space tangents, xyz and the bitangent sign in w (the runtime's `LabVertex::tangent`;
@@ -1200,6 +1203,7 @@ mod tests {
                 positions: vec![[0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
                 normals: vec![[0.0, 0.0, 1.0]; 3],
                 uvs: vec![[0.0; 2]; 3],
+                uv2: Vec::new(),
                 colors: Vec::new(),
                 tangents: Vec::new(),
                 indices: vec![0, 1, 2],

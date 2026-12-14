@@ -23,7 +23,7 @@ Baseline reused:
   density multiplier per grass class (§ 8); grass blades stay on the GPU path.
 - Streamed forests on the ECS frame (`book/agents/scatter-forest.md`): instance drawing, wind, alpha-tested shadows. Biome
   output uses the same instanced path (spec 62 § 7.3).
-- `regia_terrain::WaterPlane` (the shoreline plane) and `regia_terrain::water_body::WaterBody` (plane or ribbon bodies, ADR-1399) for water-distance filters.
+- `regia_terrain::WaterPlane` (the shoreline plane) and `regia_terrain::water_body::WaterBody` (plane, ribbon or outline-lake bodies, ADR-1399, ADR-11579) for water-distance filters.
 
 ## 2. Regia terms
 
@@ -108,7 +108,7 @@ is removed.
 
 `Altitude(min, max)` meters; `Slope(min_deg, max_deg)` from the ground normal; `Density(min, max)` the candidate's density;
 `WaterDistance(min_m, max_m)` horizontal distance to the nearest terrain cell below the water level (negative inside water;
-from a Euclidean distance transform of the underwater mask at heightfield resolution, computed once per run; a texel is underwater when it lies below the level of a `WaterPlane` or a `WaterBody` plane covering it, or inside a ribbon body's outline);
+from a Euclidean distance transform of the underwater mask at heightfield resolution, computed once per run; a texel is underwater when it lies below the level of a `WaterPlane` or a `WaterBody` plane covering it, inside a ribbon body's outline, or below an outline lake's level inside its outer ring and outside its island holes, ADR-11579);
 `TerrainLayer(name, min, max)` the painted or procedural layer weight; `Mask(asset, channel, min, max)`; `Attr(sel, min,
 max)`; `Graph(graph, attr, min, max)` (calls a graph on the points that writes `attr`, then tests it). An entry may set
 `filters_off: true` to skip all of its filters (fast iteration on placement only).
@@ -360,7 +360,7 @@ serial), ground-grid candidates and placement in element chunks and self spacing
 ## 14. Out of scope
 
 Growing plant meshes procedurally (trees, bushes) from growth rules: spec 68; runtime-only GPU detail tiers are spec 66; ecological simulation (seed spreading over
-time, competition); seasonal changes (a material concern).
+time, competition); seasonal changes (a material concern). Parked (O-SPECOUT, ADR-10625).
 
 ## 15. Provenance
 

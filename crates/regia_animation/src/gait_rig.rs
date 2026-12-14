@@ -5,7 +5,7 @@
 //! host schedules it, converts axes, types hip offsets and solves the legs itself. A rig with a
 //! `GaitRig` is walked by the engine instead:
 //!
-//! 1. [`step_gait_rigs`] (`PostUpdate`, before `apply_animation`) resolves the legs on first use
+//! 1. [`step_gait_rigs`] (`PostUpdate`, before `prepare_pose_foot_placement` and `apply_animation`) resolves the legs on first use
 //!    and after a skeleton or name change, measures the neutral foot offsets from the bind pose
 //!    ([`GaitParams::hip_offsets_from_skeleton`]), steps the gait with the frame time and keeps
 //!    the result in the rig's [`GaitState`] (inserted by the engine; the agent anchor). Ground
@@ -770,7 +770,8 @@ type StepRig = (
     Option<&'static mut GaitRigStatus>,
 );
 
-/// Step every [`GaitRig`] by the frame time. Runs in `PostUpdate` before `apply_animation`.
+/// Step every [`GaitRig`] by the frame time. Runs in `PostUpdate` before
+/// `prepare_pose_foot_placement` and `apply_animation`.
 pub fn step_gait_rigs(
     mut commands: Commands,
     time: Res<regia_app::Time>,
@@ -1260,6 +1261,7 @@ pub(crate) fn register(app: &mut regia_app::App) {
         .add_systems(
             PostUpdate,
             step_gait_rigs
+                .before(crate::systems::prepare_pose_foot_placement)
                 .before(crate::systems::apply_animation)
                 .in_set(PostUpdateSet::AnimationApply),
         );

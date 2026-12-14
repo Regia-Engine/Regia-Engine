@@ -36,3 +36,13 @@ app.insert_resource(regia_render::AerosolSpectrum::default());
 
 The plain look (`--plain` in the showcase) has no bloom, so the sun disc shows as a small,
 hard-edged dot with no glare. The film look adds the bloom around it.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+render.get_aerosol
+render.set_aerosol {"angstrom": 1.3}
+```

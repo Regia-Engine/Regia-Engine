@@ -131,3 +131,12 @@ their squared weights sum to 1.
 - `regia_framework` (`vehicle_audio::tests`): a geared car accelerating from rest raises the rpm and plays
   exactly `upshifts()` shift one-shots; 50 cars keep at most `full_vehicles` full; the listener's own car comes
   first; equal drives give equal digests; despawn releases voices and emitters.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+audio.vehicle_audio
+```

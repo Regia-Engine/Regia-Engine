@@ -95,9 +95,8 @@ is on. With the switch off the graph is the graph without the feature.
 ## Not in this slice
 
 Reflection-probe lookup on a miss (the flat sky stands in), the hit's true normal (hit-vertex
-return), textures at the hit, alpha-masked casters, a denoiser or temporal accumulation, and
-replacing the forward pass's own environment specular instead of blending over it. These are
-parts 2 and 3 of the feature (ADR-10115).
+return), textures at the hit, alpha-masked casters, and
+replacing the forward pass's own environment specular instead of blending over it.
 
 ## Part 2: denoise and composite (ADR-10185)
 

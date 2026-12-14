@@ -51,9 +51,32 @@ block2 = { workspace = true }
 objc2-avf-audio = { workspace = true }
 objc2-foundation = { workspace = true }
 
-[dev-dependencies]
+# Native-only test harnesses: the browser_audio_input probe example builds for wasm32 without them
+# (ADR-11330); native `cargo test` is unchanged.
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 # The portal-sound acceptance tests cook DO27's Switchbacks layout fixture.
 regia_world_geom = { workspace = true, features = ["stage_b", "fixtures"] }
 # The hot-reload test drives the dev source watcher.
 regia_asset = { workspace = true, features = ["dev-assets"] }
 regia_test_utils = { workspace = true }
+# The trusted-activation browser test drives headless Chrome over its DevTools WebSocket (ADR-11330).
+serde_json = { workspace = true }
+tungstenite = { workspace = true }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+js-sys = { workspace = true }
+# The trusted-activation glue (ADR-11330): gesture/visibility listeners and the enable-sound button.
+web-sys = { workspace = true, features = [
+    "AudioContext", "AudioContextState", "BaseAudioContext", "AddEventListenerOptions", "Document", "Element",
+    "Event", "EventTarget", "HtmlButtonElement", "HtmlElement", "Node", "Window",
+] }
+wasm-bindgen = { workspace = true }
+wasm-bindgen-futures = { workspace = true }
+
+# The browser_audio_input probe example dispatches DOM key events and taps the mixer output with an
+# analyser for its trusted phase (ADR-11330).
+[target.'cfg(target_arch = "wasm32")'.dev-dependencies]
+web-sys = { workspace = true, features = [
+    "AnalyserNode", "AudioDestinationNode", "AudioNode", "DomRect", "KeyboardEvent", "KeyboardEventInit", "Location",
+    "Navigator",
+] }

@@ -519,3 +519,19 @@ fn profile_buttons_save_load_and_report() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn physical_pointer_group_controls_shift_and_restore_the_key_group() {
+    let mut app = app_with(full(), None);
+    let original = app.world().resource::<InputConfig>().clone();
+    pointer_click(&mut app, "rebind.Gameplay.shift_right");
+    assert!(
+        app.world().resource::<InputConfig>().contexts["Gameplay"]
+            .bindings
+            .iter()
+            .any(|binding| binding.action == "Move"
+                && binding.input == InputSource::keys2d("KeyE", "KeyD", "KeyS", "KeyF"))
+    );
+    pointer_click(&mut app, "rebind.Gameplay.shift_left");
+    assert_eq!(*app.world().resource::<InputConfig>(), original);
+}

@@ -288,3 +288,22 @@ The squad's `AiFormation.column` (and the `column` of `ai.formation_get`) follow
 `sync_formation_column` in `PostUpdate`, which sets it while any slot member carrying `CrowdSteered` is in the
 crowd's column and clears it once all have re-formed (KI-GP-015, ADR-10140). Without a `NavCrowd` resource the
 flag is left alone.
+
+A follower that is no faster than its leader cannot close a gap to its slot: it matches the leader's speed and has
+nothing left to catch up with. Give the leader a slack with `NavCrowd::set_formation_leader_slack(leader,
+Some(0.2))`: while any agent's group names that leader, its requested steering speed is capped at `(1 - 0.2)` times
+its slowest follower's `max_speed` (and never above its own). Acceleration and avoidance still govern the actual
+velocity. The slack is `0..1`; `None`, the default, leaves the leader's speed request unchanged,
+so existing crowds move exactly as before. `formation_leader_slack(leader)` reads it back (ADR-12576 (2)).
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+ai.formation_get {"squad": 1}
+ai.formation_set {"shape": "line", "squad": 1}
+ai.query_impls
+ai.squads {"squad": 4294967296}
+```

@@ -54,7 +54,13 @@ pub struct PrefabEditMode {
     autosave_text: Option<String>,
     /// Edit in place: the frame entity and the hidden instance (`None` for the isolated mode).
     in_context: Option<InContext>,
+    /// The open prefab is the read-only one a model import generates (`prefab/model`,
+    /// `crate::model_prefab`): never dirty, never saved.
+    read_only: bool,
 }
+
+/// The error code a save of a read-only prefab returns (ADR-12509 (5)).
+pub const PREFAB_READ_ONLY: &str = "prefab_read_only";
 
 /// What an Edit in place session keeps beside the stash.
 #[derive(Debug, Clone)]
@@ -181,10 +187,38 @@ impl PrefabEditMode {
         self.autosave_text.as_deref()
     }
 
+    /// Whether the open prefab is the read-only prefab a model import generates: it is never
+    /// dirty and [`save_prefab`] refuses it ([`PREFAB_READ_ONLY`]).
+    #[must_use]
+    pub fn read_only(&self) -> bool {
+        self.read_only
+    }
+
     /// Whether the open prefab was opened in place ([`enter_prefab_edit_in_context`]).
     #[must_use]
     pub fn in_context(&self) -> bool {
         self.in_context.is_some()
+    }
+
+    /// Points the stashed level's save path at `to` when a move took its file (or a folder above
+    /// it) from `from`, so closing the prefab restores a level that saves at the new place.
+    /// Returns whether the stash changed.
+    pub(crate) fn follow_moved_stash(&mut self, from: &Path, to: &Path) -> bool {
+        let Some(stash) = self.stash.as_mut() else {
+            return false;
+        };
+        let moved = stash
+            .open
+            .path
+            .as_deref()
+            .and_then(|path| crate::content_actions::moved_path(path, from, to));
+        match moved {
+            Some(next) => {
+                stash.open.path = Some(next);
+                true
+            }
+            None => false,
+        }
     }
 
     /// The stashed level as a level (its id, open state and contents), when it had unsaved
@@ -198,6 +232,18 @@ impl PrefabEditMode {
             )
         })
     }
+
+    /// Whether the level parked during prefab editing has unsaved edits, without cloning its scene.
+    #[must_use]
+    pub fn has_dirty_stashed_level(&self) -> bool {
+        self.stash.as_ref().is_some_and(|stash| stash.dirty)
+    }
+
+    /// The level parked during prefab editing, without cloning its scene.
+    #[must_use]
+    pub fn stashed_open_level(&self) -> Option<&OpenLevel> {
+        self.stash.as_ref().map(|stash| &stash.open)
+    }
 }
 
 /// Whether prefab edit mode is active.
@@ -208,13 +254,25 @@ pub fn in_prefab_mode(world: &World) -> bool {
         .is_some_and(|mode| mode.path.is_some())
 }
 
+/// Whether the open prefab is read-only ([`PrefabEditMode::read_only`]).
+#[must_use]
+pub fn prefab_read_only(world: &World) -> bool {
+    world
+        .get_resource::<PrefabEditMode>()
+        .is_some_and(|mode| mode.path.is_some() && mode.read_only)
+}
+
 /// The open prefab's dirty flag (ADR-7382): it has edits a save has not written. Prefab mode
 /// owns the undo history while it is open (it starts empty on entry and is dropped on exit), so
 /// the history's saved mark is the prefab's: every edit pushes an entry, [`save_prefab`] marks the
-/// state saved, undoing back to it is clean again, and a restored autosave starts dirty.
+/// state saved, undoing back to it is clean again, and a restored autosave starts dirty. A
+/// read-only prefab is never dirty: nothing would save its edits, so autosave, Save all and the
+/// close prompts leave it out.
 #[must_use]
 pub fn is_dirty(world: &World) -> bool {
-    in_prefab_mode(world) && world.get_resource::<UndoStack>().is_some_and(UndoStack::is_dirty)
+    in_prefab_mode(world)
+        && !prefab_read_only(world)
+        && world.get_resource::<UndoStack>().is_some_and(UndoStack::is_dirty)
 }
 
 /// The snapshot filter that captures everything (the stash and the prefab save use it).
@@ -232,7 +290,7 @@ fn whole_scene_filter() -> regia_scene::spawn::SnapshotFilter {
 /// scene and be spawned a second time by the restore (the agent-parity finding: a closed
 /// prefab's root in the next prefab, "duplicate entity guids" on reopening it).
 fn clear_world(world: &mut World, keep: &[Entity]) {
-    let open = level_io::new_level(world);
+    let open = level_io::new_level_keeping_documents(world);
     world.insert_resource(open);
     // Content without a guid gets one first, so it is cleared with the rest.
     crate::visibility::ensure_snapshot_identity(world);
@@ -292,12 +350,12 @@ fn without_kept(world: &World, scene: &mut SceneFile, keep: &[Entity]) {
 /// When already editing, play-in-editor is running (the panels would show the play world, not
 /// the isolated prefab scene), or the file cannot be read/parsed/spawned.
 pub fn enter_prefab_edit(world: &mut World, path: &Path) -> Result<(), String> {
-    enter_prefab_edit_with(world, path, None, None)
+    enter_prefab_edit_with(world, path, None, None, None)
 }
 
 /// The level-authored instance root `entity` belongs to: itself when it is one, else the first
 /// ancestor that carries [`PrefabInstance`] and is not prefab-internal.
-fn authored_root_of(world: &World, entity: Entity) -> Option<Entity> {
+pub(crate) fn authored_root_of(world: &World, entity: Entity) -> Option<Entity> {
     let mut cursor = entity;
     for _ in 0..256 {
         if world.get::<PrefabInstance>(cursor).is_some()
@@ -364,7 +422,7 @@ pub fn enter_prefab_edit_in_context(world: &mut World, entity: Entity) -> Result
     let instance = world
         .get::<regia_scene::prelude::EntityGuid>(root)
         .map(|guid| guid.0);
-    enter_prefab_edit_with(world, &path, None, Some((frame, instance)))?;
+    enter_prefab_edit_with(world, &path, None, Some((frame, instance)), None)?;
     Ok(path)
 }
 
@@ -489,14 +547,33 @@ fn refresh_context(world: &mut World) {
 ///
 /// As [`enter_prefab_edit`].
 pub fn enter_prefab_edit_with_text(world: &mut World, path: &Path, text: &str) -> Result<(), String> {
-    enter_prefab_edit_with(world, path, Some(text), None)
+    enter_prefab_edit_with(world, path, Some(text), None, None)
 }
 
+/// Enters prefab edit mode on a generated, read-only prefab: `text` is its contents, `asset` its
+/// sub-asset id and `path` the source it was generated from (`crate::model_prefab`). The session
+/// is never dirty and [`save_prefab`] refuses it.
+///
+/// # Errors
+///
+/// As [`enter_prefab_edit`].
+pub(crate) fn enter_generated_prefab(
+    world: &mut World,
+    path: &Path,
+    asset: Guid,
+    text: &str,
+) -> Result<(), String> {
+    enter_prefab_edit_with(world, path, Some(text), None, Some(asset))
+}
+
+/// `generated` is the asset id of a read-only generated prefab whose contents are `recovered`
+/// ([`enter_generated_prefab`]); `None` for a `.prefab.ron` file.
 fn enter_prefab_edit_with(
     world: &mut World,
     path: &Path,
     recovered: Option<&str>,
     context: Option<(regia_scene::prelude::Transform, Option<Guid>)>,
+    generated: Option<Guid>,
 ) -> Result<(), String> {
     if world
         .get_resource::<PrefabEditMode>()
@@ -521,7 +598,10 @@ fn enter_prefab_edit_with(
         None => std::fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?,
     };
     let file = SceneFile::from_ron_str(&text).map_err(|e| format!("cannot parse {}: {e}", path.display()))?;
-    let asset = prefab_asset_id(path)?.0;
+    let asset = match generated {
+        Some(asset) => asset,
+        None => prefab_asset_id(path)?.0,
+    };
 
     // Stash the current level (contents + state) and clear the undo history: its entries
     // reference entity ids that will not exist after the restore. Content without a guid gets
@@ -534,19 +614,27 @@ fn enter_prefab_edit_with(
     let open = world
         .get_resource::<OpenLevel>()
         .cloned()
-        .unwrap_or_else(|| level_io::new_level(world));
+        .unwrap_or_else(|| level_io::new_level_keeping_documents(world));
     let dirty = world.get_resource::<UndoStack>().is_some_and(UndoStack::is_dirty);
     world.insert_resource(PrefabEditMode {
         path: Some(path.to_path_buf()),
         asset: Some(asset),
         stash: Some(StashedLevel { scene, open, dirty }),
-        toast: format!(
-            "editing {}{} — Save & Close to return (undo history cleared)",
-            path.display(),
-            if context.is_some() { " in place" } else { "" }
-        ),
+        toast: if generated.is_some() {
+            format!(
+                "viewing {}'s generated prefab (read-only) — Create prefab from it to edit a copy",
+                path.display()
+            )
+        } else {
+            format!(
+                "editing {}{} — Save & Close to return (undo history cleared)",
+                path.display(),
+                if context.is_some() { " in place" } else { "" }
+            )
+        },
         autosave_text: None,
         in_context: None,
+        read_only: generated.is_some(),
     });
     let was_dirty = world.get_resource::<UndoStack>().is_some_and(UndoStack::is_dirty);
     crate::activity_panel::retain_commands(world);
@@ -629,7 +717,7 @@ fn enter_prefab_edit_with(
     }
     // Level files store `regia_scene::Name`; `scene.query_entities` reads the ECS `Name`.
     crate::visibility::ensure_scene_identity(world);
-    if recovered.is_some() {
+    if recovered.is_some() && generated.is_none() {
         // Recovered edits are not in the file: dirty until a save.
         world.resource_mut::<UndoStack>().mark_dirty();
     }
@@ -655,6 +743,12 @@ pub fn save_prefab(world: &mut World) -> Result<usize, String> {
     let Some(asset) = mode.asset else {
         return Err("no asset id".to_string());
     };
+    if mode.read_only {
+        return Err(format!(
+            "{PREFAB_READ_ONLY}: {} is the read-only prefab its import generates; Create prefab from it to edit a copy",
+            path.display()
+        ));
+    }
 
     let (scene, text) = prefab_contents(world)?;
     let roots = scene.entities.iter().filter(|e| e.parent.is_none()).count();
@@ -775,13 +869,15 @@ pub(crate) fn prepare_autosave(world: &mut World) {
     }
 }
 
-/// Exits prefab edit mode: optionally saves first, then restores the stashed level.
+/// Exits prefab edit mode: optionally saves first (never a read-only prefab), then restores the
+/// stashed level.
 ///
 /// # Errors
 ///
 /// When not in prefab mode, or the save (requested) failed.
 pub fn exit_prefab_edit(world: &mut World, save: bool) -> Result<(), String> {
-    if save {
+    // A read-only prefab has nothing to save: closing it with a save is a plain close.
+    if save && !prefab_read_only(world) {
         let _ = save_prefab(world)?;
     }
     let mode = world.get_resource::<PrefabEditMode>().cloned();
@@ -823,6 +919,33 @@ pub fn exit_prefab_edit(world: &mut World, save: bool) -> Result<(), String> {
     }
     world.insert_resource(PrefabEditMode::default());
     Ok(())
+}
+
+/// Respawns an isolated prefab session from its file on disk (after a reference rewrite of that
+/// file), keeping the session's undo history: the stashed level goes back and the prefab opens
+/// again. Returns `Ok(false)` without a session, or for an Edit in place session (its context
+/// cannot be rebuilt from the file alone).
+///
+/// The history kept must hold no command that addresses the old entities: callers reload only a
+/// session with no unsaved edits, or from an undo entry that is at the top of the applied history.
+///
+/// # Errors
+///
+/// When the file no longer loads (the level is back and prefab mode is closed).
+pub(crate) fn reload_session_from_disk(world: &mut World) -> Result<bool, String> {
+    let Some(path) = world
+        .get_resource::<PrefabEditMode>()
+        .filter(|mode| mode.in_context.is_none())
+        .and_then(|mode| mode.path.clone())
+    else {
+        return Ok(false);
+    };
+    let stack = world.remove_resource::<UndoStack>();
+    let result = exit_prefab_edit(world, false).and_then(|()| enter_prefab_edit(world, &path));
+    if let Some(stack) = stack {
+        world.insert_resource(stack);
+    }
+    result.map(|()| true)
 }
 
 /// A `.prefab.ron` changed on disk (live reload): re-bake its template under the file's asset id

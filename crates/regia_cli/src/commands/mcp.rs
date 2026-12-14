@@ -87,6 +87,15 @@ pub struct McpArgs {
     /// With --http: read the bearer token from this file instead of minting one per launch.
     #[arg(long, value_name = "FILE", requires = "http")]
     pub token_file: Option<PathBuf>,
+    /// Comma-separated initial toolsets (default: project settings, then every tool).
+    #[arg(long, value_delimiter = ',')]
+    pub toolsets: Option<Vec<String>>,
+    /// Prefix concatenated to every MCP tool name.
+    #[arg(long)]
+    pub tool_prefix: Option<String>,
+    /// Refuse initialize requests newer than this ISO-date protocol version.
+    #[arg(long)]
+    pub max_protocol_version: Option<String>,
 }
 
 /// The helpers of `regia mcp`.
@@ -138,8 +147,20 @@ pub async fn run(args: &McpArgs) -> Result<()> {
 
 /// Serves MCP on the chosen transport until the client goes (stdio) or the process ends (HTTP).
 async fn serve(args: &McpArgs, project_dir: PathBuf) -> Result<()> {
+    let mut settings = regia_agent::toolsets::McpSettings::load(&project_dir).map_err(anyhow::Error::msg)?;
+    if let Some(names) = &args.toolsets {
+        settings.enabled = Some(names.iter().cloned().collect());
+    }
+    if let Some(prefix) = &args.tool_prefix {
+        settings.tool_prefix.clone_from(prefix);
+    }
+    if let Some(version) = &args.max_protocol_version {
+        settings.max_protocol_version = Some(version.clone());
+    }
+    validate_settings(&settings)?;
     if let Some(bind) = args.http {
         let options = super::mcp_http::HttpOptions {
+            settings,
             bind,
             allow_remote: args.allow_remote,
             allowed_origins: args.allow_origins.clone(),
@@ -148,7 +169,7 @@ async fn serve(args: &McpArgs, project_dir: PathBuf) -> Result<()> {
         };
         return super::mcp_http::serve(project_dir, &options).await;
     }
-    let server = McpServer::new(project_dir);
+    let server = McpServer::with_settings(project_dir, settings);
     let (stdin, stdout) = rmcp::transport::io::stdio();
     let running = rmcp::serve_server(server, (stdin, stdout))
         .await
@@ -625,6 +646,8 @@ impl AppConnection {
 pub struct McpServer {
     /// Tool definitions returned by `list_tools`.
     tools: Vec<Tool>,
+    settings: regia_agent::toolsets::McpSettings,
+    selection: Arc<Mutex<regia_agent::toolsets::Selection>>,
     /// Shared mutable connection state.
     conn: Arc<Mutex<AppConnection>>,
     /// The attached app's host tools (tool name → JSON-RPC method) from its last `agent.schema`.
@@ -632,10 +655,16 @@ pub struct McpServer {
 }
 
 impl McpServer {
-    /// Build the server for `project_dir`.
-    pub fn new(project_dir: PathBuf) -> Self {
+    /// Build a session with validated project/CLI settings.
+    pub fn with_settings(project_dir: PathBuf, settings: regia_agent::toolsets::McpSettings) -> Self {
+        let mut enabled = settings.enabled.clone();
+        if let Some(set) = &mut enabled {
+            set.insert("core".into());
+        }
         Self {
             tools: tools(),
+            selection: Arc::new(Mutex::new(regia_agent::toolsets::Selection { enabled })),
+            settings,
             conn: Arc::new(Mutex::new(AppConnection::new(project_dir))),
             host: Arc::new(Mutex::new(std::collections::BTreeMap::new())),
         }
@@ -659,21 +688,81 @@ fn refresh_host_tools(
     Some(tools)
 }
 
+fn validate_settings(settings: &regia_agent::toolsets::McpSettings) -> Result<()> {
+    anyhow::ensure!(
+        settings
+            .tool_prefix
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b)),
+        "tool prefix must use ASCII letters, digits, _, - or ."
+    );
+    if let Some(version) = &settings.max_protocol_version {
+        anyhow::ensure!(
+            version.len() == 10
+                && version.bytes().enumerate().all(|(i, b)| if i == 4 || i == 7 {
+                    b == b'-'
+                } else {
+                    b.is_ascii_digit()
+                }),
+            "max protocol version must be YYYY-MM-DD"
+        );
+    }
+    Ok(())
+}
+
 impl ServerHandler for McpServer {
+    fn supported_protocol_versions(&self) -> std::borrow::Cow<'static, [rmcp::model::ProtocolVersion]> {
+        match &self.settings.max_protocol_version {
+            Some(cap) => std::borrow::Cow::Owned(
+                rmcp::model::ProtocolVersion::KNOWN_VERSIONS
+                    .iter()
+                    .filter(|version| version.to_string() <= *cap)
+                    .cloned()
+                    .collect(),
+            ),
+            None => std::borrow::Cow::Borrowed(rmcp::model::ProtocolVersion::KNOWN_VERSIONS),
+        }
+    }
+    fn initialize(
+        &self,
+        request: rmcp::model::InitializeRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> impl Future<Output = Result<rmcp::model::InitializeResult, McpError>> + MaybeSendFuture + '_ {
+        context.peer.set_peer_info(request.clone());
+        let result = if self
+            .settings
+            .max_protocol_version
+            .as_ref()
+            .is_some_and(|cap| request.protocol_version.to_string() > *cap)
+        {
+            Err(McpError::invalid_request(
+                "protocol_version_too_new: initialize version exceeds configured maximum",
+                Some(
+                    json!({"code":"protocol_version_too_new", "max_protocol_version":self.settings.max_protocol_version}),
+                ),
+            ))
+        } else {
+            self.negotiate_initialize(&request)
+        };
+        std::future::ready(result)
+    }
+
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(
             ServerCapabilities::builder()
                 .enable_tools()
+                .enable_tool_list_changed()
                 .enable_resources()
                 .build(),
         )
-        .with_instructions(
+        .with_instructions(format!(
             "Regia engine agent protocol bridge (specs/23). Attaches to a running Regia Engine app \
-             (`regia mcp --headless` starts a headless editor when none answers). Call agent.hello (tool: hello) to \
+             (`regia mcp --headless` starts a headless editor when none answers). Call agent.hello (tool: {prefix}hello) to \
              see protocol version and capabilities; agent.schema/guide describe every method. \
-             Long operations answer a job id (job_status polls it); review_propose stages file \
+             Long operations answer a job id ({prefix}job_status polls it); {prefix}review_propose stages file \
              changes for the owner's review.",
-        )
+            prefix = self.settings.tool_prefix,
+        ))
         .with_server_info(Implementation::new("regia-mcp", env!("CARGO_PKG_VERSION")))
     }
 
@@ -683,6 +772,8 @@ impl ServerHandler for McpServer {
         _context: RequestContext<RoleServer>,
     ) -> impl Future<Output = Result<ListToolsResult, McpError>> + MaybeSendFuture + '_ {
         let mut tools = self.tools.clone();
+        let selection = self.selection.clone();
+        let prefix = self.settings.tool_prefix.clone();
         let conn = self.conn.clone();
         let host = self.host.clone();
         async move {
@@ -690,7 +781,59 @@ impl ServerHandler for McpServer {
             if let Ok(Some(extra)) = task::spawn_blocking(move || refresh_host_tools(&conn, &host)).await {
                 tools.extend(extra);
             }
-            Ok(ListToolsResult::with_all_items(tools))
+            let selected = selection.lock().unwrap_or_else(PoisonError::into_inner);
+            let live_names: Vec<Value> = self
+                .host
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .values()
+                .map(|name| json!({"name":name}))
+                .collect();
+            let known = regia_agent::toolsets::names(&json!({"methods":live_names}));
+            let unknown: Vec<String> = selected
+                .enabled
+                .as_ref()
+                .map(|enabled| {
+                    enabled
+                        .iter()
+                        .filter(|name| !known.contains(*name))
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default();
+            if !unknown.is_empty() {
+                tracing::warn!(
+                    target: "regia_mcp",
+                    unknown_toolsets = ?unknown,
+                    "ignoring unknown or not-yet-registered toolsets in tools/list"
+                );
+                note(&format!(
+                    "ignoring unknown or not-yet-registered toolset(s): {}",
+                    unknown.join(", ")
+                ));
+            }
+            tools.retain(|tool| {
+                let method = schema::method_by_tool(&tool.name)
+                    .map(|m| m.name.to_string())
+                    .or_else(|| {
+                        self.host
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .get(tool.name.as_ref())
+                            .cloned()
+                    });
+                method.is_some_and(|name| selected.allows(&name))
+            });
+            for tool in &mut tools {
+                tool.name = format!("{prefix}{}", tool.name).into();
+            }
+            let mut result = ListToolsResult::with_all_items(tools);
+            if !unknown.is_empty() {
+                let mut meta = rmcp::model::MetaObject::new();
+                meta.0.insert("unknown_toolsets".to_string(), json!(unknown));
+                result.meta = Some(meta);
+            }
+            Ok(result)
         }
     }
 
@@ -780,15 +923,92 @@ impl ServerHandler for McpServer {
     fn call_tool(
         &self,
         request: CallToolRequestParams,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> impl Future<Output = Result<CallToolResponse, McpError>> + MaybeSendFuture + '_ {
         let conn = self.conn.clone();
         let host = self.host.clone();
-        let tool_name = request.name.to_string();
+        let tool_name = request
+            .name
+            .strip_prefix(&self.settings.tool_prefix)
+            .map(str::to_string);
+        let selection = self.selection.clone();
         let arguments = request.arguments.clone();
         async move {
+            let Some(tool_name) = tool_name else {
+                return Err(McpError::method_not_found::<rmcp::model::CallToolRequestMethod>());
+            };
             let params: Value = arguments.map(Value::Object).unwrap_or(Value::Null);
             let lookup = tool_name.clone();
+            if lookup == "toolsets" || lookup == "find_methods" {
+                let conn = conn.clone();
+                let table = task::spawn_blocking(move || {
+                    let mut guard = conn.lock().unwrap_or_else(PoisonError::into_inner);
+                    match guard.call("agent.schema", &json!({})) {
+                        Ok(table) => Ok(table),
+                        Err(error @ CallFailure::Rpc(_)) => Err(error),
+                        Err(error @ CallFailure::Connection(_)) => Err(error),
+                        Err(CallFailure::NoApp(_)) => {
+                            let permissions = regia_agent::AgentPermissions::load(&guard.project_dir);
+                            if permissions.allows(schema::Permission::Read) {
+                                Ok(schema::schema_json())
+                            } else {
+                                let denied = permissions.denied_error(schema::Permission::Read);
+                                Err(CallFailure::Rpc(json!(denied).to_string()))
+                            }
+                        }
+                    }
+                })
+                .await
+                .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+                let table = match table {
+                    Ok(table) => table,
+                    Err(failure) => {
+                        return Ok(CallToolResponse::Complete(CallToolResult::error(vec![
+                            ContentBlock::text(failure.message()),
+                        ])));
+                    }
+                };
+                let result = if lookup == "toolsets" {
+                    let (value, changed) = selection
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .apply(&params, &table)
+                        .map_err(|e| McpError::invalid_params(e.message, e.data))?;
+                    if changed {
+                        context
+                            .peer
+                            .notify_tool_list_changed()
+                            .await
+                            .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+                    }
+                    value
+                } else {
+                    let query = params
+                        .get("query")
+                        .and_then(Value::as_str)
+                        .filter(|q| !q.trim().is_empty())
+                        .ok_or_else(|| McpError::invalid_params("query must be a nonempty string", None))?;
+                    if query.len() > 1024 {
+                        return Err(McpError::invalid_params(
+                            "query may contain at most 1024 bytes",
+                            None,
+                        ));
+                    }
+                    let limit = match params.get("limit") {
+                        None | Some(Value::Null) => 20,
+                        Some(v) => v
+                            .as_u64()
+                            .ok_or_else(|| {
+                                McpError::invalid_params("limit must be a non-negative integer", None)
+                            })?
+                            .min(100) as usize,
+                    };
+                    json!({"methods": regia_agent::toolsets::find_methods(&table, query, limit)})
+                };
+                return Ok(CallToolResponse::Complete(CallToolResult::success(vec![
+                    ContentBlock::text(result.to_string()),
+                ])));
+            }
             // The protocol client is blocking: run it off the async runtime.
             let joined = task::spawn_blocking(move || {
                 // A built-in tool, else one of the attached app's host tools (read again once
@@ -811,6 +1031,25 @@ impl ServerHandler for McpServer {
                     }
                 };
                 let mut guard = conn.lock().unwrap_or_else(PoisonError::into_inner);
+                if !selection
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .allows(&method)
+                {
+                    if let Err(error) =
+                        guard.call("agent.toolsets", &json!({"action":"list", "check_method":method}))
+                    {
+                        return Some(Err(error));
+                    }
+                    return Some(Err(CallFailure::Rpc(
+                        json!({
+                            "code":"toolset_disabled",
+                            "toolset":regia_agent::toolsets::suggested(&method),
+                            "hint":"enable this toolset with agent.toolsets"
+                        })
+                        .to_string(),
+                    )));
+                }
                 Some(guard.call(&method, &params))
             })
             .await;

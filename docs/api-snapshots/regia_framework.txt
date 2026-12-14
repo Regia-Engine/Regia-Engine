@@ -957,6 +957,60 @@ auto_quality::ProbeDisplay::mode_name	#[cfg(feature = "client")] pub fn mode_nam
 auto_quality::ProbeDisplay::size_mismatch	#[cfg(feature = "client")] pub fn size_mismatch(&self, _: [u32; 2]) -> bool
 auto_quality::current_adapter	#[cfg(feature = "client")] pub fn current_adapter(_: &World) -> Option<AdapterProfile>
 auto_quality::current_display	#[cfg(feature = "client")] pub fn current_display(_: &mut World) -> ProbeDisplay
+auto_quality::menu	#[cfg(feature = "client")] pub mod menu
+auto_quality::menu::MatchGovernor	#[cfg(feature = "client")] pub struct MatchGovernor { .. }
+auto_quality::menu::MatchGovernor impl Clone	#[cfg(feature = "client")] derive(Clone)
+auto_quality::menu::MatchGovernor impl Debug	#[cfg(feature = "client")] derive(Debug)
+auto_quality::menu::MatchGovernor impl Default	#[cfg(feature = "client")] derive(Default)
+auto_quality::menu::MatchGovernor::end_match	#[cfg(feature = "client")] pub fn end_match(&mut self) -> Option<QualityTier>
+auto_quality::menu::MatchGovernor::pending	#[cfg(feature = "client")] pub fn pending(&self) -> Option<QualityTier>
+auto_quality::menu::MatchGovernor::push	#[cfg(feature = "client")] pub fn push(&mut self, _: f32, _: QualityTier)
+auto_quality::menu::MenuBench	#[cfg(feature = "client")] pub struct MenuBench { .. }
+auto_quality::menu::MenuBench impl Clone	#[cfg(feature = "client")] derive(Clone)
+auto_quality::menu::MenuBench impl Debug	#[cfg(feature = "client")] derive(Debug)
+auto_quality::menu::MenuBench::finish_window	#[cfg(feature = "client")] pub fn finish_window(&mut self, _: QualityTier) -> MenuPick
+auto_quality::menu::MenuBench::is_done	#[cfg(feature = "client")] pub fn is_done(&self) -> bool
+auto_quality::menu::MenuBench::measurements	#[cfg(feature = "client")] pub fn measurements(&self) -> (u32, Option<MenuSample>, Option<f32>)
+auto_quality::menu::MenuBench::new	#[cfg(feature = "client")] pub fn new(_: QualityTier, _: f32) -> Self
+auto_quality::menu::MenuBench::pick	#[cfg(feature = "client")] pub fn pick(&self) -> MenuPick
+auto_quality::menu::MenuBench::push	#[cfg(feature = "client")] pub fn push(&mut self, _: MenuSample)
+auto_quality::menu::MenuBench::windows_done	#[cfg(feature = "client")] pub fn windows_done(&self) -> u32
+auto_quality::menu::MenuBench::with_target_fps	#[cfg(feature = "client")] pub fn with_target_fps(mut self, _: f32) -> Self
+auto_quality::menu::MenuPick	#[cfg(feature = "client")] pub struct MenuPick { pub tier: QualityTier, pub scale: f32 }
+auto_quality::menu::MenuPick impl Clone	#[cfg(feature = "client")] derive(Clone)
+auto_quality::menu::MenuPick impl Copy	#[cfg(feature = "client")] derive(Copy)
+auto_quality::menu::MenuPick impl Debug	#[cfg(feature = "client")] derive(Debug)
+auto_quality::menu::MenuPick impl PartialEq	#[cfg(feature = "client")] derive(PartialEq)
+auto_quality::menu::MenuSample	#[cfg(feature = "client")] pub struct MenuSample { pub frame_ms: f32, pub gpu_ms: Option<f32> }
+auto_quality::menu::MenuSample impl Clone	#[cfg(feature = "client")] derive(Clone)
+auto_quality::menu::MenuSample impl Copy	#[cfg(feature = "client")] derive(Copy)
+auto_quality::menu::MenuSample impl Debug	#[cfg(feature = "client")] derive(Debug)
+auto_quality::menu::MenuSample impl PartialEq	#[cfg(feature = "client")] derive(PartialEq)
+auto_quality::menu::cap_installed	#[cfg(feature = "client")] pub fn cap_installed(_: QualityTier, _: QualityTier) -> QualityTier
+auto_quality::menu::evaluate_menu	#[cfg(feature = "client")] pub fn evaluate_menu(_: MenuSample, _: QualityTier, _: QualityTier, _: f32) -> MenuPick
+auto_quality::menu::evaluate_menu_at_fps	#[cfg(feature = "client")] pub fn evaluate_menu_at_fps(_: MenuSample, _: QualityTier, _: QualityTier, _: f32, _: f32) -> MenuPick
+auto_quality::menu_runtime	#[cfg(feature = "client")] pub mod menu_runtime
+auto_quality::menu_runtime::MenuQuality	#[cfg(feature = "client")] pub struct MenuQuality { .. }
+auto_quality::menu_runtime::MenuQuality impl Clone	#[cfg(feature = "client")] derive(Clone)
+auto_quality::menu_runtime::MenuQuality impl Debug	#[cfg(feature = "client")] derive(Debug)
+auto_quality::menu_runtime::MenuQuality impl Default	#[cfg(feature = "client")] impl Default for MenuQuality
+auto_quality::menu_runtime::MenuQuality impl Resource	#[cfg(feature = "client")] derive(Resource)
+auto_quality::menu_runtime::MenuQuality.installed_ceiling	#[cfg(feature = "client")] pub installed_ceiling: QualityTier
+auto_quality::menu_runtime::MenuQuality.phase	#[cfg(feature = "client")] pub phase: MenuQualityPhase
+auto_quality::menu_runtime::MenuQuality.scene_ready	#[cfg(feature = "client")] pub scene_ready: bool
+auto_quality::menu_runtime::MenuQuality.upload_budget	#[cfg(feature = "client")] pub upload_budget: regia_render::menu_upload::MenuUploadBudget
+auto_quality::menu_runtime::MenuQuality::is_benching	#[cfg(feature = "client")] pub fn is_benching(&self) -> bool
+auto_quality::menu_runtime::MenuQuality::last_pick	#[cfg(feature = "client")] pub fn last_pick(&self) -> Option<MenuPick>
+auto_quality::menu_runtime::MenuQuality::pending_match_tier	#[cfg(feature = "client")] pub fn pending_match_tier(&self) -> Option<QualityTier>
+auto_quality::menu_runtime::MenuQuality::request_rebench	#[cfg(feature = "client")] pub fn request_rebench(&mut self)
+auto_quality::menu_runtime::MenuQuality::windows_done	#[cfg(feature = "client")] pub fn windows_done(&self) -> u32
+auto_quality::menu_runtime::MenuQualityPhase	#[cfg(feature = "client")] pub enum MenuQualityPhase { Inactive, Menu, Match }
+auto_quality::menu_runtime::MenuQualityPhase impl Clone	#[cfg(feature = "client")] derive(Clone)
+auto_quality::menu_runtime::MenuQualityPhase impl Copy	#[cfg(feature = "client")] derive(Copy)
+auto_quality::menu_runtime::MenuQualityPhase impl Debug	#[cfg(feature = "client")] derive(Debug)
+auto_quality::menu_runtime::MenuQualityPhase impl Default	#[cfg(feature = "client")] derive(Default)
+auto_quality::menu_runtime::MenuQualityPhase impl Eq	#[cfg(feature = "client")] derive(Eq)
+auto_quality::menu_runtime::MenuQualityPhase impl PartialEq	#[cfg(feature = "client")] derive(PartialEq)
 baked_gi_level	#[cfg(feature = "client")] pub mod baked_gi_level
 baked_gi_level::BAKED_GI_RECOVERY_HOOK	#[cfg(feature = "client")] pub const BAKED_GI_RECOVERY_HOOK: &str
 baked_gi_level::BakedGiLevelPlugin	#[cfg(feature = "client")] pub struct BakedGiLevelPlugin;
@@ -2933,7 +2987,7 @@ cloth::build_cloth_snapshots	#[cfg(feature = "client")] pub fn build_cloth_snaps
 cloth::cloth_scene_wind	#[cfg(feature = "client")] pub fn cloth_scene_wind(_: &SceneWind) -> Option<Vec3>
 cloth::collect_cloth_output	#[cfg(feature = "client")] pub fn collect_cloth_output(_: Res<ClothSet>, _: Res<SoftSet>, _: Query<(&mut ClothGlueState, &mut ClothOutput, Option<&SoftSim>)>, _: Local<(Vec<Vec3>, Vec<Vec3>)>)
 cloth::emit_cloth_messages	#[cfg(feature = "client")] pub fn emit_cloth_messages(_: ResMut<ClothSet>, _: Res<SoftSet>, _: Query<(Entity, &mut ClothGlueState, Has<SoftSim>)>, _: MessageWriter<ClothStateChanged>, _: MessageWriter<ClothTeleported>, _: MessageWriter<ClothTear>, _: Local<Vec<regia_physics::cloth::ClothTorn>>)
-cloth::feed_scene_wind_to_cloth	#[cfg(feature = "client")] pub fn feed_scene_wind_to_cloth(_: Option<Res<SceneWind>>, _: Option<ResMut<ClothSet>>, _: Query<(&ClothSim, &mut ClothGlueState)>)
+cloth::feed_scene_wind_to_cloth	#[cfg(feature = "client")] pub fn feed_scene_wind_to_cloth(_: Option<Res<SceneWind>>, _: Option<Res<WindField>>, _: Option<ResMut<ClothSet>>, _: Query<(Entity, &ClothSim, &mut ClothGlueState)>, _: PoseNodeQuery)
 cloth::load_cloth_asset	#[cfg(feature = "client")] pub fn load_cloth_asset(_: &mut AssetServer, _: &str) -> Result<Arc<ClothAsset>, ClothError>
 cloth::load_soft_asset	#[cfg(feature = "client")] pub fn load_soft_asset(_: &mut AssetServer, _: &str) -> Result<Arc<SoftAsset>, ClothError>
 cloth::publish_cloth_mesh	#[cfg(feature = "client")] pub fn publish_cloth_mesh(_: Option<Res<FixedTime>>, _: Res<ClothSet>, _: Query<PublishInstance>, _: Query<(&mut MeshRenderer, Option<&GlobalTransform>)>, _: Local<(Vec<Vec3>, Vec<Vec3>, Vec<Vec3>)>, _: Local<(Vec<LabVertex>, Vec<u32>)>, _: Option<ResMut<ClothRenderArcs>>)
@@ -3502,6 +3556,174 @@ coroutine::WithWorld	pub struct WithWorld<T> { .. }
 coroutine::WithWorld impl Drop	impl<T> Drop for WithWorld<T>
 coroutine::WithWorld impl Future	impl<T: Send + 'static> Future for WithWorld<T>
 coroutine::start_coroutine	pub use prelude::start_coroutine
+crowd_promotion	pub mod crowd_promotion
+crowd_promotion::CODE_ALREADY_PROMOTED	pub const CODE_ALREADY_PROMOTED: &str
+crowd_promotion::CODE_CAP_REACHED	pub const CODE_CAP_REACHED: &str
+crowd_promotion::CODE_CLIENT_SIDE	pub const CODE_CLIENT_SIDE: &str
+crowd_promotion::CODE_NOT_AGENT	pub const CODE_NOT_AGENT: &str
+crowd_promotion::CODE_NOT_PROMOTED	pub const CODE_NOT_PROMOTED: &str
+crowd_promotion::CODE_NOT_RUNNING	pub const CODE_NOT_RUNNING: &str
+crowd_promotion::CrowdAgentLink	pub struct CrowdAgentLink { pub agent: u32 }
+crowd_promotion::CrowdAgentLink impl Clone	derive(Clone)
+crowd_promotion::CrowdAgentLink impl Component	derive(Component)
+crowd_promotion::CrowdAgentLink impl Copy	derive(Copy)
+crowd_promotion::CrowdAgentLink impl Debug	derive(Debug)
+crowd_promotion::CrowdAgentLink impl Default	derive(Default)
+crowd_promotion::CrowdAgentLink impl Eq	derive(Eq)
+crowd_promotion::CrowdAgentLink impl PartialEq	derive(PartialEq)
+crowd_promotion::CrowdAgentLink impl Replicate	#[cfg(feature = "net")] derive(Replicate)
+crowd_promotion::CrowdBodyOf	pub struct CrowdBodyOf { pub link: Entity, pub agent: u32 }
+crowd_promotion::CrowdBodyOf impl Clone	derive(Clone)
+crowd_promotion::CrowdBodyOf impl Component	derive(Component)
+crowd_promotion::CrowdBodyOf impl Copy	derive(Copy)
+crowd_promotion::CrowdBodyOf impl Debug	derive(Debug)
+crowd_promotion::CrowdBodyOf impl Eq	derive(Eq)
+crowd_promotion::CrowdBodyOf impl PartialEq	derive(PartialEq)
+crowd_promotion::CrowdCharacterBody	pub struct CrowdCharacterBody { pub body: Entity }
+crowd_promotion::CrowdCharacterBody impl Clone	derive(Clone)
+crowd_promotion::CrowdCharacterBody impl Component	derive(Component)
+crowd_promotion::CrowdCharacterBody impl Copy	derive(Copy)
+crowd_promotion::CrowdCharacterBody impl Debug	derive(Debug)
+crowd_promotion::CrowdCharacterBody impl Eq	derive(Eq)
+crowd_promotion::CrowdCharacterBody impl PartialEq	derive(PartialEq)
+crowd_promotion::CrowdDebugRow	pub struct CrowdDebugRow { pub agent: u32, pub position: Vec3, pub tier: usize, pub promoted: bool, pub color: Color }
+crowd_promotion::CrowdDebugRow impl Clone	derive(Clone)
+crowd_promotion::CrowdDebugRow impl Copy	derive(Copy)
+crowd_promotion::CrowdDebugRow impl Debug	derive(Debug)
+crowd_promotion::CrowdDebugRow impl PartialEq	derive(PartialEq)
+crowd_promotion::CrowdDebugView	pub struct CrowdDebugView { pub enabled: bool }
+crowd_promotion::CrowdDebugView impl Clone	derive(Clone)
+crowd_promotion::CrowdDebugView impl Copy	derive(Copy)
+crowd_promotion::CrowdDebugView impl Debug	derive(Debug)
+crowd_promotion::CrowdDebugView impl Default	derive(Default)
+crowd_promotion::CrowdDebugView impl Eq	derive(Eq)
+crowd_promotion::CrowdDebugView impl PartialEq	derive(PartialEq)
+crowd_promotion::CrowdDebugView impl Resource	derive(Resource)
+crowd_promotion::CrowdGaitTable	pub struct CrowdGaitTable { pub archetypes: Vec<Vec<CrowdGaitTarget>> }
+crowd_promotion::CrowdGaitTable impl Clone	derive(Clone)
+crowd_promotion::CrowdGaitTable impl Debug	derive(Debug)
+crowd_promotion::CrowdGaitTable impl Default	derive(Default)
+crowd_promotion::CrowdGaitTable impl PartialEq	derive(PartialEq)
+crowd_promotion::CrowdGaitTable impl Resource	derive(Resource)
+crowd_promotion::CrowdGaitTable::target	pub fn target(&self, _: usize, _: usize) -> Option<&CrowdGaitTarget>
+crowd_promotion::CrowdGaitTarget	pub struct CrowdGaitTarget { pub state: String, pub params: Vec<(String, f32)> }
+crowd_promotion::CrowdGaitTarget impl Clone	derive(Clone)
+crowd_promotion::CrowdGaitTarget impl Debug	derive(Debug)
+crowd_promotion::CrowdGaitTarget impl Default	derive(Default)
+crowd_promotion::CrowdGaitTarget impl PartialEq	derive(PartialEq)
+crowd_promotion::CrowdHandoff	pub struct CrowdHandoff { pub agent: u32, pub position: Vec3, pub velocity: Vec3, pub yaw: f32, pub archetype: u16, pub gait: u16, pub weight: f32, pub phase: f32, pub tier: u8, pub pivot: Vec3 }
+crowd_promotion::CrowdHandoff impl Clone	derive(Clone)
+crowd_promotion::CrowdHandoff impl Component	derive(Component)
+crowd_promotion::CrowdHandoff impl Copy	derive(Copy)
+crowd_promotion::CrowdHandoff impl Debug	derive(Debug)
+crowd_promotion::CrowdHandoff impl Default	derive(Default)
+crowd_promotion::CrowdHandoff impl PartialEq	derive(PartialEq)
+crowd_promotion::CrowdHandoff impl Replicate	#[cfg(feature = "net")] derive(Replicate)
+crowd_promotion::CrowdHiddenByPromotion	pub struct CrowdHiddenByPromotion(pub Visibility);
+crowd_promotion::CrowdHiddenByPromotion impl Clone	derive(Clone)
+crowd_promotion::CrowdHiddenByPromotion impl Component	derive(Component)
+crowd_promotion::CrowdHiddenByPromotion impl Copy	derive(Copy)
+crowd_promotion::CrowdHiddenByPromotion impl Debug	derive(Debug)
+crowd_promotion::CrowdPoseHandoff	pub struct CrowdPoseHandoff { pub pose: Pose, pub globals: Vec<Mat4>, pub blend_s: f32, pub elapsed_s: f32 }
+crowd_promotion::CrowdPoseHandoff impl Clone	derive(Clone)
+crowd_promotion::CrowdPoseHandoff impl Component	derive(Component)
+crowd_promotion::CrowdPoseHandoff impl Debug	derive(Debug)
+crowd_promotion::CrowdPoseHandoff impl Default	derive(Default)
+crowd_promotion::CrowdPoseHandoff::weight	pub fn weight(&self) -> f32
+crowd_promotion::CrowdPromoted	pub struct CrowdPromoted { pub agent: u32, pub reason: u8, pub at_step: u32 }
+crowd_promotion::CrowdPromoted impl Clone	derive(Clone)
+crowd_promotion::CrowdPromoted impl Component	derive(Component)
+crowd_promotion::CrowdPromoted impl Copy	derive(Copy)
+crowd_promotion::CrowdPromoted impl Debug	derive(Debug)
+crowd_promotion::CrowdPromoted impl Default	derive(Default)
+crowd_promotion::CrowdPromoted impl Eq	derive(Eq)
+crowd_promotion::CrowdPromoted impl PartialEq	derive(PartialEq)
+crowd_promotion::CrowdPromoted impl Replicate	#[cfg(feature = "net")] derive(Replicate)
+crowd_promotion::CrowdPromotion	pub struct CrowdPromotion { pub radius_m: f32, pub demote_radius_m: f32, pub demote_after_s: f32, pub max_promoted: usize, pub blend_s: f32, pub archetype_prefab: Option<String> }
+crowd_promotion::CrowdPromotion impl Clone	derive(Clone)
+crowd_promotion::CrowdPromotion impl Debug	derive(Debug)
+crowd_promotion::CrowdPromotion impl Default	impl Default for CrowdPromotion
+crowd_promotion::CrowdPromotion impl PartialEq	derive(PartialEq)
+crowd_promotion::CrowdPromotion impl Resource	derive(Resource)
+crowd_promotion::CrowdPromotionCounters	pub struct CrowdPromotionCounters { pub promotions: u64, pub demotions: u64, pub cap_refusals: u64 }
+crowd_promotion::CrowdPromotionCounters impl Clone	derive(Clone)
+crowd_promotion::CrowdPromotionCounters impl Copy	derive(Copy)
+crowd_promotion::CrowdPromotionCounters impl Debug	derive(Debug)
+crowd_promotion::CrowdPromotionCounters impl Default	derive(Default)
+crowd_promotion::CrowdPromotionCounters impl Eq	derive(Eq)
+crowd_promotion::CrowdPromotionCounters impl PartialEq	derive(PartialEq)
+crowd_promotion::CrowdPromotionError	pub enum CrowdPromotionError { NotRunning, ClientSide, NotAgent(u32), AlreadyPromoted(u32), CapReached(usize), NotPromoted(Entity) }
+crowd_promotion::CrowdPromotionError impl Clone	derive(Clone)
+crowd_promotion::CrowdPromotionError impl Debug	derive(Debug)
+crowd_promotion::CrowdPromotionError impl Display	impl Display for CrowdPromotionError
+crowd_promotion::CrowdPromotionError impl Eq	derive(Eq)
+crowd_promotion::CrowdPromotionError impl Error	impl Error for CrowdPromotionError
+crowd_promotion::CrowdPromotionError impl PartialEq	derive(PartialEq)
+crowd_promotion::CrowdPromotionError::code	pub fn code(&self) -> &'static str
+crowd_promotion::CrowdPromotionHooks	pub struct CrowdPromotionHooks { pub on_promote: Option<fn(&mut World, Entity, &CrowdHandoff)>, pub on_placed: Option<fn(&mut World, Entity, &CrowdHandoff)>, pub on_demote: Option<fn(&mut World, Entity)> }
+crowd_promotion::CrowdPromotionHooks impl Clone	derive(Clone)
+crowd_promotion::CrowdPromotionHooks impl Copy	derive(Copy)
+crowd_promotion::CrowdPromotionHooks impl Debug	derive(Debug)
+crowd_promotion::CrowdPromotionHooks impl Default	derive(Default)
+crowd_promotion::CrowdPromotionHooks impl Resource	derive(Resource)
+crowd_promotion::CrowdPromotionPlayer	pub struct CrowdPromotionPlayer;
+crowd_promotion::CrowdPromotionPlayer impl Clone	derive(Clone)
+crowd_promotion::CrowdPromotionPlayer impl Component	derive(Component)
+crowd_promotion::CrowdPromotionPlayer impl Copy	derive(Copy)
+crowd_promotion::CrowdPromotionPlayer impl Debug	derive(Debug)
+crowd_promotion::CrowdPromotionPlayer impl Default	derive(Default)
+crowd_promotion::CrowdPromotionPlayer impl Eq	derive(Eq)
+crowd_promotion::CrowdPromotionPlayer impl PartialEq	derive(PartialEq)
+crowd_promotion::CrowdPromotionPlugin	pub struct CrowdPromotionPlugin;
+crowd_promotion::CrowdPromotionPlugin impl Default	derive(Default)
+crowd_promotion::CrowdPromotionPlugin impl Plugin	impl Plugin for CrowdPromotionPlugin
+crowd_promotion::CrowdPromotionState	pub struct CrowdPromotionState { .. }
+crowd_promotion::CrowdPromotionState impl Debug	derive(Debug)
+crowd_promotion::CrowdPromotionState impl Default	derive(Default)
+crowd_promotion::CrowdPromotionState impl Resource	derive(Resource)
+crowd_promotion::CrowdPromotionState.counters	pub counters: CrowdPromotionCounters
+crowd_promotion::CrowdPromotionState::body_of	pub fn body_of(&self, _: u32) -> Option<Entity>
+crowd_promotion::CrowdPromotionState::entity_of	pub fn entity_of(&self, _: u32) -> Option<Entity>
+crowd_promotion::CrowdPromotionState::promoted_agents	pub fn promoted_agents(&self) -> impl Iterator<Item = u32> + '_
+crowd_promotion::CrowdPromotionState::request	pub fn request(&mut self, _: u32, _: PromotionReason)
+crowd_promotion::CrowdPromotionState::request_demotion	pub fn request_demotion(&mut self, _: Entity)
+crowd_promotion::CrowdPromotionState::step	pub fn step(&self) -> u64
+crowd_promotion::DEMOTE_RADIUS_COLOR	pub const DEMOTE_RADIUS_COLOR: Color
+crowd_promotion::PROMOTED_COLOR	pub const PROMOTED_COLOR: Color
+crowd_promotion::PromotedRow	pub struct PromotedRow { pub agent: u32, pub entity: Entity, pub body: Option<Entity>, pub reason: PromotionReason, pub at_step: u64, pub outside_s: f32, pub position: Vec3 }
+crowd_promotion::PromotedRow impl Clone	derive(Clone)
+crowd_promotion::PromotedRow impl Copy	derive(Copy)
+crowd_promotion::PromotedRow impl Debug	derive(Debug)
+crowd_promotion::PromotedRow impl PartialEq	derive(PartialEq)
+crowd_promotion::PromotionReason	pub enum PromotionReason { Proximity, Gameplay, Agent }
+crowd_promotion::PromotionReason impl Clone	derive(Clone)
+crowd_promotion::PromotionReason impl Copy	derive(Copy)
+crowd_promotion::PromotionReason impl Debug	derive(Debug)
+crowd_promotion::PromotionReason impl Default	derive(Default)
+crowd_promotion::PromotionReason impl Eq	derive(Eq)
+crowd_promotion::PromotionReason impl Hash	derive(Hash)
+crowd_promotion::PromotionReason impl Ord	derive(Ord)
+crowd_promotion::PromotionReason impl PartialEq	derive(PartialEq)
+crowd_promotion::PromotionReason impl PartialOrd	derive(PartialOrd)
+crowd_promotion::PromotionReason::as_str	pub fn as_str(self) -> &'static str
+crowd_promotion::PromotionReason::code	pub fn code(self) -> u8
+crowd_promotion::PromotionReason::from_code	pub fn from_code(_: u8) -> Self
+crowd_promotion::PromotionStatus	pub struct PromotionStatus { pub settings: CrowdPromotion, pub promoted: Vec<PromotedRow>, pub step: u64, pub counters: CrowdPromotionCounters, pub agents: usize }
+crowd_promotion::PromotionStatus impl Clone	derive(Clone)
+crowd_promotion::PromotionStatus impl Debug	derive(Debug)
+crowd_promotion::PromotionStatus impl PartialEq	derive(PartialEq)
+crowd_promotion::RADIUS_COLOR	pub const RADIUS_COLOR: Color
+crowd_promotion::crowd_debug_rows	pub fn crowd_debug_rows(_: &World) -> Vec<CrowdDebugRow>
+crowd_promotion::crowd_debug_view_on	pub fn crowd_debug_view_on(_: Option<Res<CrowdDebugView>>) -> bool
+crowd_promotion::crowd_promotion_step	pub fn crowd_promotion_step(_: &mut World)
+crowd_promotion::demote_entity	pub fn demote_entity(_: &mut World, _: Entity) -> Result<u32, CrowdPromotionError>
+crowd_promotion::draw_crowd_debug_view	#[cfg(feature = "client")] pub fn draw_crowd_debug_view(_: Option<Res<CrowdAnimation>>, _: Option<Res<CrowdPromotionState>>, _: Option<Res<CrowdPromotion>>, _: Query<&Transform, With<CrowdPromotionPlayer>>, _: regia_render::gizmos::Gizmos)
+crowd_promotion::fade_promoted_poses	pub fn fade_promoted_poses(_: Commands, _: Option<Res<Time>>, _: Query<(Entity, &mut CrowdPoseHandoff, Option<&mut Animator>)>)
+crowd_promotion::promote_agent	pub fn promote_agent(_: &mut World, _: u32, _: PromotionReason) -> Result<Entity, CrowdPromotionError>
+crowd_promotion::promotion_status	pub fn promotion_status(_: &World) -> Option<PromotionStatus>
+crowd_promotion::publish_crowd_links	pub fn publish_crowd_links(_: &mut World)
+crowd_promotion::select_nearest	pub fn select_nearest(_: &[(u32, Vec3)], _: &[Vec3], _: f32, _: usize) -> Vec<(u32, f32)>
+crowd_promotion::tier_color	pub fn tier_color(_: usize) -> Color
 curve_table	pub mod curve_table
 curve_table::CURVE_TABLE_COOKED_VERSION	pub const CURVE_TABLE_COOKED_VERSION: u32
 curve_table::CURVE_TABLE_FORMAT_VERSION	pub const CURVE_TABLE_FORMAT_VERSION: u32
@@ -4162,7 +4384,7 @@ destruction_net	#[cfg(feature = "net")] pub mod destruction_net
 destruction_net::CATCH_UP_FACTOR	#[cfg(feature = "net")] pub const CATCH_UP_FACTOR: u32
 destruction_net::ClientInbox	#[cfg(feature = "net")] pub struct ClientInbox<'w> { .. }
 destruction_net::ClientInbox impl SystemParam	#[cfg(feature = "net")] derive(SystemParam)
-destruction_net::DestructionMessage	#[cfg(feature = "net")] pub enum DestructionMessage { Stream(StreamBatch), Snapshot(SnapshotPart) }
+destruction_net::DestructionMessage	#[cfg(feature = "net")] pub enum DestructionMessage { Stream(StreamBatch), Snapshot(SnapshotPart), Asset(Arc<DestructibleAsset>) }
 destruction_net::DestructionMessage impl Clone	#[cfg(feature = "net")] derive(Clone)
 destruction_net::DestructionMessage impl Debug	#[cfg(feature = "net")] derive(Debug)
 destruction_net::DestructionMessage impl NetMessage	#[cfg(feature = "net")] impl NetMessage for DestructionMessage
@@ -4269,6 +4491,8 @@ destruction_net::wire	#[cfg(feature = "net")] pub mod wire
 destruction_net::wire::DestructionMessage	#[cfg(feature = "net")] pub use destruction_net::DestructionMessage
 destruction_net::wire::DestructionPoses	#[cfg(feature = "net")] pub use destruction_net::DestructionPoses
 destruction_net::wire::DestructionResync	#[cfg(feature = "net")] pub use destruction_net::DestructionResync
+destruction_net::wire::MAX_INLINE_ASSET_CHUNKS	#[cfg(feature = "net")] pub const MAX_INLINE_ASSET_CHUNKS: usize
+destruction_net::wire::MAX_INLINE_CHUNK_LODS	#[cfg(feature = "net")] pub const MAX_INLINE_CHUNK_LODS: usize
 destruction_net::wire::MAX_OPS_PER_MESSAGE	#[cfg(feature = "net")] pub use destruction_net::MAX_OPS_PER_MESSAGE
 destruction_net::wire::MAX_POSES_PER_MESSAGE	#[cfg(feature = "net")] pub use destruction_net::MAX_POSES_PER_MESSAGE
 destruction_net::wire::MAX_SNAPSHOT_BONDS	#[cfg(feature = "net")] pub const MAX_SNAPSHOT_BONDS: usize
@@ -4615,7 +4839,7 @@ dev_launch::DevAgent impl Clone	derive(Clone)
 dev_launch::DevAgent impl Debug	derive(Debug)
 dev_launch::DevAgent impl Eq	derive(Eq)
 dev_launch::DevAgent impl PartialEq	derive(PartialEq)
-dev_launch::DevLaunch	pub struct DevLaunch { pub start_level: Option<String>, pub args: Vec<String>, pub agent: Option<DevAgent> }
+dev_launch::DevLaunch	pub struct DevLaunch { pub start_level: Option<String>, pub args: Vec<String>, pub agent: Option<DevAgent>, pub remote_assets: Option<DevAgent> }
 dev_launch::DevLaunch impl Clone	derive(Clone)
 dev_launch::DevLaunch impl Debug	derive(Debug)
 dev_launch::DevLaunch impl Default	derive(Default)
@@ -4625,7 +4849,7 @@ dev_launch::DevLaunch impl Resource	derive(Resource)
 dev_launch::DevLaunch::decode	pub fn decode(_: &str) -> Result<Self, DevLaunchError>
 dev_launch::DevLaunch::encode	pub fn encode(&self) -> Result<String, DevLaunchError>
 dev_launch::DevLaunch::is_empty	pub fn is_empty(&self) -> bool
-dev_launch::DevLaunchError	pub enum DevLaunchError { TooLong, Version, Field(String), Hex(char), Level, Arguments, Port, Token, AgentIncomplete, Host }
+dev_launch::DevLaunchError	pub enum DevLaunchError { TooLong, Version, Field(String), Hex(char), Level, Arguments, Port, Token, AgentIncomplete, Host, RemoteIncomplete }
 dev_launch::DevLaunchError impl Clone	derive(Clone)
 dev_launch::DevLaunchError impl Debug	derive(Debug)
 dev_launch::DevLaunchError impl Display	impl Display for DevLaunchError
@@ -4887,6 +5111,7 @@ extension::ExtensionContext::manifest	#[cfg(feature = "client")] impl<'a> Extens
 extension::ExtensionContext::mount_content	#[cfg(feature = "client")] impl<'a> ExtensionContext<'a>: pub fn mount_content(&mut self, _: &Path) -> Result<ContentMount, ExtensionError>
 extension::ExtensionContext::register_agent_method	#[cfg(feature = "client")] impl<'a> ExtensionContext<'a>: pub fn register_agent_method(&mut self, _: AgentMethodDesc) -> Result<(), ExtensionError>
 extension::ExtensionContext::register_asset_loader	#[cfg(feature = "client")] impl<'a> ExtensionContext<'a>: pub fn register_asset_loader(&mut self, _: Box<dyn AssetLoaderDesc>) -> Result<(), ExtensionError>
+extension::ExtensionContext::registration_owner	#[cfg(feature = "client")] impl<'a> ExtensionContext<'a>: pub fn registration_owner(&self, _: RegistrationKind, _: &str) -> Option<&str>
 extension::ExtensionContext::require	#[cfg(feature = "client")] impl<'a> ExtensionContext<'a>: pub fn require(&self, _: &'static str, _: impl Into<String>) -> Result<(), ExtensionError>
 extension::ExtensionContext::settings	#[cfg(feature = "client")] impl<'a> ExtensionContext<'a>: pub fn settings<T: DeserializeOwned>(&self) -> Result<T, ExtensionError>
 extension::ExtensionContext::world_mut	#[cfg(feature = "client")] impl<'a> ExtensionContext<'a>: pub fn world_mut(&mut self) -> &mut World
@@ -4955,6 +5180,7 @@ extension::ExtensionRegistry::mark_failed	#[cfg(feature = "client")] pub fn mark
 extension::ExtensionRegistry::mount_content_live	#[cfg(feature = "client")] pub fn mount_content_live(&mut self, _: &str, _: &Path, _: &str) -> Result<ContentMount, String>
 extension::ExtensionRegistry::mount_manifest_content	#[cfg(feature = "client")] pub fn mount_manifest_content(&mut self, _: &ExtensionManifest, _: &Path)
 extension::ExtensionRegistry::mounts	#[cfg(feature = "client")] pub fn mounts(&self) -> &ContentMounts
+extension::ExtensionRegistry::note_discovered	#[cfg(feature = "client")] pub fn note_discovered(&mut self, _: DiscoveredManifest) -> bool
 extension::ExtensionRegistry::note_toggled	#[cfg(feature = "client")] pub fn note_toggled(&mut self, _: &str, _: bool) -> bool
 extension::ExtensionRegistry::owner_of	#[cfg(feature = "client")] pub fn owner_of(&self, _: RegistrationKind, _: &str) -> Option<&str>
 extension::ExtensionRegistry::packs	#[cfg(feature = "client")] pub fn packs(&self) -> &FeaturePacks
@@ -5054,7 +5280,7 @@ extension::Registration impl Eq	#[cfg(feature = "client")] derive(Eq)
 extension::Registration impl Ord	#[cfg(feature = "client")] derive(Ord)
 extension::Registration impl PartialEq	#[cfg(feature = "client")] derive(PartialEq)
 extension::Registration impl PartialOrd	#[cfg(feature = "client")] derive(PartialOrd)
-extension::RegistrationKind	#[cfg(feature = "client")] pub enum RegistrationKind { Plugin, AssetLoader, AgentMethod, Settings, ContentMount, FeaturePack, Importer, EditorPanel, Inspector, RenderPass, SystemSet, EditorAction, AssetTool, ViewportTool, Overlay, EditorSetting, BuildHook, EditorWorkspace }
+extension::RegistrationKind	#[cfg(feature = "client")] pub enum RegistrationKind { Plugin, AssetLoader, AgentMethod, Settings, ContentMount, FeaturePack, Importer, EditorPanel, Inspector, RenderPass, SystemSet, EditorAction, AssetTool, ViewportTool, Overlay, EditorSetting, BuildHook, EditorWorkspace, EditorEventHandler, EditorStartup, LocGatherSource, AssetValidator }
 extension::RegistrationKind impl Clone	#[cfg(feature = "client")] derive(Clone)
 extension::RegistrationKind impl Copy	#[cfg(feature = "client")] derive(Copy)
 extension::RegistrationKind impl Debug	#[cfg(feature = "client")] derive(Debug)
@@ -5172,12 +5398,39 @@ extension::discover::EXTENSION_OVERRIDDEN	#[cfg(feature = "client")] pub const E
 extension::discover::MANIFEST_FILE	#[cfg(feature = "client")] pub const MANIFEST_FILE: &str
 extension::discover::MAX_DEPTH	#[cfg(feature = "client")] pub const MAX_DEPTH: usize
 extension::discover::apply_engine_overrides	#[cfg(feature = "client")] pub fn apply_engine_overrides(_: &mut Discovery, _: &Path)
+extension::discover::dev_engine_dir	#[cfg(feature = "client")] pub fn dev_engine_dir(_: &Path) -> Option<PathBuf>
 extension::discover::discover	#[cfg(feature = "client")] pub fn discover(_: &[PathBuf]) -> Discovery
 extension::discover::discover_cached	#[cfg(feature = "client")] pub fn discover_cached(_: &[PathBuf], _: &Path) -> (Discovery, CacheStats)
 extension::discover::discover_project	#[cfg(feature = "client")] pub fn discover_project(_: &Path, _: &ExtensionsConfig, _: Option<&Path>, _: Option<&Path>) -> Discovery
+extension::discover::engine_dir_for	#[cfg(feature = "client")] pub fn engine_dir_for(_: &Path, _: Option<&Path>) -> Option<PathBuf>
 extension::discover::hash_hex	#[cfg(feature = "client")] pub fn hash_hex(_: &[u8]) -> String
 extension::discover::project_roots	#[cfg(feature = "client")] pub fn project_roots(_: &Path, _: &ExtensionsConfig, _: Option<&Path>) -> Vec<PathBuf>
 extension::discover::read_extension_dir	#[cfg(feature = "client")] pub fn read_extension_dir(_: &Path) -> Result<DiscoveredManifest, Diagnostic>
+extension::identity	#[cfg(feature = "client")] pub mod identity
+extension::identity::ExtensionIdentity	#[cfg(feature = "client")] pub struct ExtensionIdentity { pub magic: [u8; 8], pub identity_version: u32, pub reserved: u32, pub id: [u8; IDENTITY_ID_BYTES], pub version: [u8; IDENTITY_VERSION_BYTES], pub manifest_hash: [u8; 32] }
+extension::identity::ExtensionIdentity impl Clone	#[cfg(feature = "client")] derive(Clone)
+extension::identity::ExtensionIdentity impl Copy	#[cfg(feature = "client")] derive(Copy)
+extension::identity::ExtensionIdentity impl Debug	#[cfg(feature = "client")] impl Debug for ExtensionIdentity
+extension::identity::ExtensionIdentity impl Display	#[cfg(feature = "client")] impl Display for ExtensionIdentity
+extension::identity::ExtensionIdentity impl Eq	#[cfg(feature = "client")] derive(Eq)
+extension::identity::ExtensionIdentity impl PartialEq	#[cfg(feature = "client")] derive(PartialEq)
+extension::identity::ExtensionIdentity::describe	#[cfg(feature = "client")] pub fn describe(&self) -> Vec<(&'static str, String)>
+extension::identity::ExtensionIdentity::from_bytes	#[cfg(feature = "client")] pub fn from_bytes(_: &[u8]) -> Result<Self, StampError>
+extension::identity::ExtensionIdentity::from_manifest	#[cfg(feature = "client")] pub const fn from_manifest(_: &[u8]) -> Self
+extension::identity::ExtensionIdentity::from_object_bytes	#[cfg(feature = "client")] pub fn from_object_bytes(_: &[u8]) -> Result<Self, StampError>
+extension::identity::ExtensionIdentity::id	#[cfg(feature = "client")] pub fn id(&self) -> &str
+extension::identity::ExtensionIdentity::identity_string	#[cfg(feature = "client")] pub fn identity_string(&self) -> String
+extension::identity::ExtensionIdentity::new	#[cfg(feature = "client")] pub const fn new(_: &str, _: &str, _: [u8; 32]) -> Self
+extension::identity::ExtensionIdentity::to_bytes	#[cfg(feature = "client")] pub fn to_bytes(&self) -> [u8; IDENTITY_SIZE]
+extension::identity::ExtensionIdentity::verify	#[cfg(feature = "client")] pub fn verify(&self, _: &str, _: &ExtensionStamp) -> Result<(), StampError>
+extension::identity::ExtensionIdentity::version	#[cfg(feature = "client")] pub fn version(&self) -> &str
+extension::identity::IDENTITY_DATA_SYMBOL	#[cfg(feature = "client")] pub const IDENTITY_DATA_SYMBOL: &str
+extension::identity::IDENTITY_FIELDS	#[cfg(feature = "client")] pub const IDENTITY_FIELDS: [(&str, usize, usize); 6]
+extension::identity::IDENTITY_ID_BYTES	#[cfg(feature = "client")] pub const IDENTITY_ID_BYTES: usize
+extension::identity::IDENTITY_MAGIC	#[cfg(feature = "client")] pub const IDENTITY_MAGIC: [u8; 8]
+extension::identity::IDENTITY_SIZE	#[cfg(feature = "client")] pub const IDENTITY_SIZE: usize
+extension::identity::IDENTITY_VERSION	#[cfg(feature = "client")] pub const IDENTITY_VERSION: u32
+extension::identity::IDENTITY_VERSION_BYTES	#[cfg(feature = "client")] pub const IDENTITY_VERSION_BYTES: usize
 extension::manifest	#[cfg(feature = "client")] pub mod manifest
 extension::manifest::CodeEntry	#[cfg(feature = "client")] pub struct CodeEntry { pub crate_name: Option<String>, pub audience: Vec<String>, pub phase: Phase, pub library: Option<String> }
 extension::manifest::CodeEntry impl Clone	#[cfg(feature = "client")] derive(Clone)
@@ -5320,7 +5573,7 @@ extension::registry::ContentMounts::mount	#[cfg(feature = "client")] pub fn moun
 extension::registry::ContentMounts::resolve	#[cfg(feature = "client")] pub fn resolve(&self, _: &str, _: Option<&Path>) -> Option<ContentHit>
 extension::registry::ContentMounts::unmount	#[cfg(feature = "client")] pub fn unmount(&mut self, _: &str) -> usize
 extension::registry::DEFAULT_RESERVED_IDS	#[cfg(feature = "client")] pub const DEFAULT_RESERVED_IDS: [&str; 16]
-extension::registry::DynamicRecord	#[cfg(feature = "client")] pub struct DynamicRecord { pub library: String, pub stamp: Vec<(&'static str, String)> }
+extension::registry::DynamicRecord	#[cfg(feature = "client")] pub struct DynamicRecord { pub library: String, pub stamp: Vec<(&'static str, String)>, pub identity: Vec<(&'static str, String)> }
 extension::registry::DynamicRecord impl Clone	#[cfg(feature = "client")] derive(Clone)
 extension::registry::DynamicRecord impl Debug	#[cfg(feature = "client")] derive(Debug)
 extension::registry::DynamicRecord impl Eq	#[cfg(feature = "client")] derive(Eq)
@@ -5437,7 +5690,7 @@ feedback::BundleInfo impl Clone	#[cfg(feature = "client")] derive(Clone)
 feedback::BundleInfo impl Debug	#[cfg(feature = "client")] derive(Debug)
 feedback::BundleInfo impl Eq	#[cfg(feature = "client")] derive(Eq)
 feedback::BundleInfo impl PartialEq	#[cfg(feature = "client")] derive(PartialEq)
-feedback::BundleInput	#[cfg(feature = "client")] pub struct BundleInput { pub category: FeedbackCategory, pub note: String, pub unix_ms: u64, pub screenshot: Option<CapturedImage>, pub screenshot_missing: Option<String>, pub frames: Vec<FrameSample>, pub window_s: f64, pub system: SystemInfo, pub settings_ron: Option<String>, pub render_problems: Option<Vec<(String, String)>>, pub log_tail: Vec<LogRecord>, pub build: BuildInfo, pub package_build_info: Option<String>, pub host: Vec<(String, String)>, pub crash: Option<CrashDetails>, pub native_crash: Option<NativeCrash>, pub gpu_errors: Option<u64>, pub gpu_breadcrumbs: Option<GpuBreadcrumbs>, pub pipeline_cache: Option<super::PipelineCacheAttachment>, pub pipeline_cache_max_bytes: u64 }
+feedback::BundleInput	#[cfg(feature = "client")] pub struct BundleInput { pub category: FeedbackCategory, pub note: String, pub unix_ms: u64, pub screenshot: Option<CapturedImage>, pub screenshot_missing: Option<String>, pub frames: Vec<FrameSample>, pub window_s: f64, pub system: SystemInfo, pub settings_ron: Option<String>, pub render_problems: Option<Vec<(String, String)>>, pub log_tail: Vec<LogRecord>, pub build: BuildInfo, pub package_build_info: Option<String>, pub host: Vec<(String, String)>, pub crash: Option<CrashDetails>, pub native_crash: Option<NativeCrash>, pub gpu_errors: Option<u64>, pub gpu_breadcrumbs: Option<GpuBreadcrumbs>, pub pipeline_cache: Option<super::PipelineCacheAttachment>, pub pipeline_cache_max_bytes: u64, pub pipeline_cache_disk_only: bool }
 feedback::BundleInput impl Clone	#[cfg(feature = "client")] derive(Clone)
 feedback::BundleInput impl Debug	#[cfg(feature = "client")] derive(Debug)
 feedback::BundleInput::host_field	#[cfg(feature = "client")] pub fn host_field(&self, _: &str) -> Option<&str>
@@ -5538,13 +5791,19 @@ feedback::PromptNote impl Copy	#[cfg(feature = "client")] derive(Copy)
 feedback::PromptNote impl Debug	#[cfg(feature = "client")] derive(Debug)
 feedback::PromptNote impl Eq	#[cfg(feature = "client")] derive(Eq)
 feedback::PromptNote impl PartialEq	#[cfg(feature = "client")] derive(PartialEq)
-feedback::RenderTimingAbsence	#[cfg(feature = "client")] pub enum RenderTimingAbsence { Hidden, NoScene, RendererIdle, NoRenderer, NoGpuTiming, Pending }
+feedback::RenderTimingAbsence	#[cfg(feature = "client")] #[non_exhaustive] pub enum RenderTimingAbsence { .. }
 feedback::RenderTimingAbsence impl Clone	#[cfg(feature = "client")] derive(Clone)
 feedback::RenderTimingAbsence impl Copy	#[cfg(feature = "client")] derive(Copy)
 feedback::RenderTimingAbsence impl Debug	#[cfg(feature = "client")] derive(Debug)
 feedback::RenderTimingAbsence impl Eq	#[cfg(feature = "client")] derive(Eq)
 feedback::RenderTimingAbsence impl PartialEq	#[cfg(feature = "client")] derive(PartialEq)
 feedback::RenderTimingAbsence impl Serialize	#[cfg(feature = "client")] derive(Serialize)
+feedback::RenderTimingAbsence::Hidden	#[cfg(feature = "client")] Hidden
+feedback::RenderTimingAbsence::NoGpuTiming	#[cfg(feature = "client")] NoGpuTiming
+feedback::RenderTimingAbsence::NoRenderer	#[cfg(feature = "client")] NoRenderer
+feedback::RenderTimingAbsence::NoScene	#[cfg(feature = "client")] NoScene
+feedback::RenderTimingAbsence::Pending	#[cfg(feature = "client")] Pending
+feedback::RenderTimingAbsence::RendererIdle	#[cfg(feature = "client")] RendererIdle
 feedback::RenderTimingSample	#[cfg(feature = "client")] pub struct RenderTimingSample { pub cpu_frame_id: Option<u64>, pub gpu_frame_id: Option<u64>, pub cpu_fresh: bool, pub gpu_fresh: bool, pub cpu_absent: Option<RenderTimingAbsence>, pub gpu_absent: Option<RenderTimingAbsence> }
 feedback::RenderTimingSample impl Clone	#[cfg(feature = "client")] derive(Clone)
 feedback::RenderTimingSample impl Copy	#[cfg(feature = "client")] derive(Copy)
@@ -5652,6 +5911,7 @@ feedback::write_crash_bundle	#[cfg(feature = "client")] pub fn write_crash_bundl
 feedback::write_device_lost_bundle	#[cfg(feature = "client")] pub fn write_device_lost_bundle(_: &regia_render::DeviceLostInfo) -> Option<BundleInfo>
 feedback::write_validation_breadcrumb_bundle	#[cfg(feature = "client")] pub fn write_validation_breadcrumb_bundle(_: &str) -> Option<BundleInfo>
 feedback::zip	#[cfg(feature = "client")] pub mod zip
+feedback::zip::CODE_ZIP_NOT_STORED	#[cfg(feature = "client")] pub const CODE_ZIP_NOT_STORED: &str
 feedback::zip::ZipEntry	#[cfg(feature = "client")] pub struct ZipEntry { pub name: String, pub data: Vec<u8> }
 feedback::zip::ZipEntry impl Clone	#[cfg(feature = "client")] derive(Clone)
 feedback::zip::ZipEntry impl Debug	#[cfg(feature = "client")] derive(Debug)
@@ -5949,6 +6209,83 @@ fog_view::ViewerSnapshot::ghosts	pub fn ghosts(&self) -> &[ViewerGhost]
 fog_view::ViewerSnapshot::is_empty	pub fn is_empty(&self) -> bool
 fog_view::ViewerSnapshot::len	pub fn len(&self) -> usize
 fog_view::widened_sight	pub fn widened_sight(_: &FogRules, _: f32) -> FogRules
+foliage_breaks	#[cfg(feature = "client")] pub mod foliage_breaks
+foliage_breaks::FOLIAGE_DEBRIS_FX_TAG	#[cfg(feature = "client")] pub const FOLIAGE_DEBRIS_FX_TAG: &str
+foliage_breaks::FOLIAGE_DEBRIS_PATTERN_ID	#[cfg(feature = "client")] pub const FOLIAGE_DEBRIS_PATTERN_ID: &str
+foliage_breaks::FoliageBreakError	#[cfg(feature = "client")] pub enum FoliageBreakError { Asset(DestructibleError), Destruction(DestructionError) }
+foliage_breaks::FoliageBreakError impl Debug	#[cfg(feature = "client")] derive(Debug)
+foliage_breaks::FoliageBreakError impl Error	#[cfg(feature = "client")] derive(Error)
+foliage_breaks::FoliageBreakError::code	#[cfg(feature = "client")] pub fn code(&self) -> &'static str
+foliage_breaks::FoliageBreakState	#[cfg(feature = "client")] #[cfg(feature = "net")] pub struct FoliageBreakState { pub net_id: Option<NetId>, pub plant_key: u64, pub hidden_bones: Vec<u16> }
+foliage_breaks::FoliageBreakState impl Clone	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Clone)
+foliage_breaks::FoliageBreakState impl Debug	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Debug)
+foliage_breaks::FoliageBreakState impl Eq	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Eq)
+foliage_breaks::FoliageBreakState impl PartialEq	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(PartialEq)
+foliage_breaks::FoliageBreaksMessage	#[cfg(feature = "client")] #[cfg(feature = "net")] pub struct FoliageBreaksMessage { pub plants: Vec<FoliageBreakState> }
+foliage_breaks::FoliageBreaksMessage impl Clone	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Clone)
+foliage_breaks::FoliageBreaksMessage impl Debug	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Debug)
+foliage_breaks::FoliageBreaksMessage impl Default	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Default)
+foliage_breaks::FoliageBreaksMessage impl Eq	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Eq)
+foliage_breaks::FoliageBreaksMessage impl NetMessage	#[cfg(feature = "client")] #[cfg(feature = "net")] impl NetMessage for FoliageBreaksMessage
+foliage_breaks::FoliageBreaksMessage impl PartialEq	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(PartialEq)
+foliage_breaks::FoliageBreaksMessage impl ReplicateCodec	#[cfg(feature = "client")] #[cfg(feature = "net")] impl ReplicateCodec for FoliageBreaksMessage
+foliage_breaks::FoliageBreaksMessage impl ToOwnerMessage	#[cfg(feature = "client")] #[cfg(feature = "net")] impl ToOwnerMessage for FoliageBreaksMessage
+foliage_breaks::FoliageBreaksNet	#[cfg(feature = "client")] #[cfg(feature = "net")] pub struct FoliageBreaksNet { .. }
+foliage_breaks::FoliageBreaksNet impl Debug	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Debug)
+foliage_breaks::FoliageBreaksNet impl Default	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Default)
+foliage_breaks::FoliageBreaksNet impl Resource	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Resource)
+foliage_breaks::FoliageDebrisDraw	#[cfg(feature = "client")] pub struct FoliageDebrisDraw(pub DestructibleId);
+foliage_breaks::FoliageDebrisDraw impl Clone	#[cfg(feature = "client")] derive(Clone)
+foliage_breaks::FoliageDebrisDraw impl Component	#[cfg(feature = "client")] derive(Component)
+foliage_breaks::FoliageDebrisDraw impl Copy	#[cfg(feature = "client")] derive(Copy)
+foliage_breaks::FoliageDebrisDraw impl Debug	#[cfg(feature = "client")] derive(Debug)
+foliage_breaks::FoliageDebrisDraw impl Eq	#[cfg(feature = "client")] derive(Eq)
+foliage_breaks::FoliageDebrisDraw impl PartialEq	#[cfg(feature = "client")] derive(PartialEq)
+foliage_breaks::FoliageDebrisDraws	#[cfg(feature = "client")] pub struct FoliageDebrisDraws { .. }
+foliage_breaks::FoliageDebrisDraws impl Default	#[cfg(feature = "client")] derive(Default)
+foliage_breaks::FoliageDebrisDraws impl Resource	#[cfg(feature = "client")] derive(Resource)
+foliage_breaks::FoliageWeatherIo	#[cfg(feature = "client")] pub struct FoliageWeatherIo<'w, 's> { .. }
+foliage_breaks::FoliageWeatherIo impl SystemParam	#[cfg(feature = "client")] derive(SystemParam)
+foliage_breaks::FoliageWeatherPlugin	#[cfg(feature = "client")] pub struct FoliageWeatherPlugin;
+foliage_breaks::FoliageWeatherPlugin impl Default	#[cfg(feature = "client")] derive(Default)
+foliage_breaks::FoliageWeatherPlugin impl Plugin	#[cfg(feature = "client")] impl Plugin for FoliageWeatherPlugin
+foliage_breaks::FoliageWeatherTotals	#[cfg(feature = "client")] pub struct FoliageWeatherTotals { pub debris: u64, pub debris_skipped: u64, pub bursts: u64, pub bursts_skipped: u64 }
+foliage_breaks::FoliageWeatherTotals impl Clone	#[cfg(feature = "client")] derive(Clone)
+foliage_breaks::FoliageWeatherTotals impl Copy	#[cfg(feature = "client")] derive(Copy)
+foliage_breaks::FoliageWeatherTotals impl Debug	#[cfg(feature = "client")] derive(Debug)
+foliage_breaks::FoliageWeatherTotals impl Default	#[cfg(feature = "client")] derive(Default)
+foliage_breaks::FoliageWeatherTotals impl Eq	#[cfg(feature = "client")] derive(Eq)
+foliage_breaks::FoliageWeatherTotals impl PartialEq	#[cfg(feature = "client")] derive(PartialEq)
+foliage_breaks::FoliageWeatherTotals impl Resource	#[cfg(feature = "client")] derive(Resource)
+foliage_breaks::MAX_FOLIAGE_BREAK_PLANTS_PER_MESSAGE	#[cfg(feature = "client")] #[cfg(feature = "net")] pub const MAX_FOLIAGE_BREAK_PLANTS_PER_MESSAGE: usize
+foliage_breaks::MAX_FOLIAGE_HIDDEN_BONES	#[cfg(feature = "client")] #[cfg(feature = "net")] pub const MAX_FOLIAGE_HIDDEN_BONES: usize
+foliage_breaks::SNOW_SHED_EFFECT	#[cfg(feature = "client")] pub const SNOW_SHED_EFFECT: &str
+foliage_breaks::debris_asset	#[cfg(feature = "client")] pub fn debris_asset(_: &BreakDebris, _: &str) -> Result<DestructibleAsset, DestructibleError>
+foliage_breaks::debris_asset_name	#[cfg(feature = "client")] pub fn debris_asset_name(_: &BreakDebris, _: u64) -> String
+foliage_breaks::debris_proxy_mesh	#[cfg(feature = "client")] pub fn debris_proxy_mesh(_: [f32; 3], _: [f32; 3]) -> CpuMesh
+foliage_breaks::extract_debris_mesh	#[cfg(feature = "client")] pub fn extract_debris_mesh(_: &CpuMesh, _: &[u16]) -> Option<CpuMesh>
+foliage_breaks::foliage_break_authority	#[cfg(feature = "client")] pub fn foliage_break_authority(_: Option<ResMut<FoliageDynamicsRuntime>>, _: Option<Res<Destruction>>, _: Option<Res<NetMode>>)
+foliage_breaks::foliage_breaks_net_client	#[cfg(feature = "client")] #[cfg(feature = "net")] pub fn foliage_breaks_net_client(_: Option<ResMut<FoliageDynamicsRuntime>>, _: Option<Res<NetMessages<FoliageBreaksMessage>>>, _: Option<Res<NetMode>>, _: Query<(Entity, &NetId)>)
+foliage_breaks::foliage_breaks_net_server	#[cfg(feature = "client")] #[cfg(feature = "net")] pub fn foliage_breaks_net_server(_: ResMut<FoliageBreaksNet>, _: Option<Res<FoliageDynamicsRuntime>>, _: Option<Res<NetMode>>, _: Query<&NetId>, _: NetSender)
+foliage_breaks::foliage_weather_sync	#[cfg(feature = "client")] pub fn foliage_weather_sync(_: FoliageWeatherIo<'_, '_>)
+foliage_breaks::install_foliage_breaks_net	#[cfg(feature = "client")] #[cfg(feature = "net")] pub fn install_foliage_breaks_net(_: &mut World)
+foliage_breaks::spawn_break_debris	#[cfg(feature = "client")] pub fn spawn_break_debris(_: &mut DestructionWorld, _: &mut DestructionPhysics, _: &mut PhysicsWorld, _: &BreakDebris, _: DestructiblePose, _: [f32; 3], _: u64) -> Result<DestructibleId, FoliageBreakError>
+foliage_contact	#[cfg(feature = "client")] pub mod foliage_contact
+foliage_contact::FoliageContactPlugin	#[cfg(feature = "client")] pub struct FoliageContactPlugin;
+foliage_contact::FoliageContactPlugin impl Plugin	#[cfg(feature = "client")] impl Plugin for FoliageContactPlugin
+foliage_contact::FoliagePusherHistory	#[cfg(feature = "client")] pub struct FoliagePusherHistory { .. }
+foliage_contact::FoliagePusherHistory impl Clone	#[cfg(feature = "client")] derive(Clone)
+foliage_contact::FoliagePusherHistory impl Debug	#[cfg(feature = "client")] derive(Debug)
+foliage_contact::FoliagePusherHistory impl Default	#[cfg(feature = "client")] derive(Default)
+foliage_contact::FoliagePusherHistory impl Resource	#[cfg(feature = "client")] derive(Resource)
+foliage_contact::MAX_COMPOUND_CAPSULES	#[cfg(feature = "client")] pub const MAX_COMPOUND_CAPSULES: usize
+foliage_contact::PusherBody	#[cfg(feature = "client")] pub type PusherBody = (Entity, &'static GlobalTransform, Option<&'static Collider>, Option<&'static RigidBody>, Option<&'static CharacterBody>, Option<&'static Velocity>, Option<&'static Mass>, Option<&'static FoliageContact>, Option<&'static Player>, Option<&'static CharacterState>, Option<&'static VehicleInput>)
+foliage_contact::RagdollLimbs	#[cfg(feature = "client")] pub struct RagdollLimbs<'w, 's> { pub ragdolls: Query<'w, 's, (Entity, &'static RagdollBodies)>, pub limbs: Query<'w, 's, (&'static GlobalTransform, &'static Collider)> }
+foliage_contact::RagdollLimbs impl SystemParam	#[cfg(feature = "client")] derive(SystemParam)
+foliage_contact::ReactionBody	#[cfg(feature = "client")] pub type ReactionBody = (Entity, &'static RigidBody, Option<&'static Mass>, Option<&'static Collider>, Option<&'static mut ExternalImpulse>)
+foliage_contact::apply_foliage_reactions	#[cfg(feature = "client")] pub fn apply_foliage_reactions(_: Commands, _: Res<FoliageContactState>, _: Query<ReactionBody>, _: AttachedColliders)
+foliage_contact::collider_proxy	#[cfg(feature = "client")] pub fn collider_proxy(_: &ColliderShape) -> Vec<PusherCapsule>
+foliage_contact::extract_foliage_pushers	#[cfg(feature = "client")] pub fn extract_foliage_pushers(_: ResMut<FoliagePushers>, _: ResMut<FoliagePusherHistory>, _: Option<Res<FoliageClock>>, _: Query<&GlobalTransform, With<Camera>>, _: Query<PusherBody>, _: AttachedColliders, _: RagdollLimbs)
 foot_probe	pub mod foot_probe
 foot_probe::PhysicsGroundProbe	pub struct PhysicsGroundProbe;
 foot_probe::PhysicsGroundProbe impl Clone	derive(Clone)
@@ -5960,7 +6297,7 @@ foot_probe::clear_physics_probe	pub fn clear_physics_probe()
 foot_probe::foot_placement_on_respawn	pub fn foot_placement_on_respawn(_: &mut World)
 foot_probe::install_physics_ground_probe	pub fn install_physics_ground_probe(_: &mut World)
 foot_probe::publish_physics_probe	pub fn publish_physics_probe(_: Option<Res<PhysicsWorld>>)
-foot_probe::sync_foot_grounded	pub fn sync_foot_grounded(_: Query<&CharacterState>, _: Query<(Entity, &mut FootPlacement)>)
+foot_probe::sync_foot_grounded	pub fn sync_foot_grounded(_: Query<&CharacterState>, _: Query<&CrowdCharacterBody>, _: Query<(Entity, &mut FootPlacement)>)
 footsteps	#[cfg(feature = "client")] pub mod footsteps
 footsteps::FootstepPlugin	#[cfg(feature = "client")] pub struct FootstepPlugin;
 footsteps::FootstepPlugin impl Plugin	#[cfg(feature = "client")] impl Plugin for FootstepPlugin
@@ -5978,7 +6315,7 @@ footsteps::FootstepWalker impl Component	#[cfg(feature = "client")] derive(Compo
 footsteps::FootstepWalker impl Debug	#[cfg(feature = "client")] derive(Debug)
 footsteps::FootstepWalker impl Default	#[cfg(feature = "client")] impl Default for FootstepWalker
 footsteps::FootstepWalker impl PartialEq	#[cfg(feature = "client")] derive(PartialEq)
-footsteps::play_footsteps	#[cfg(feature = "client")] pub fn play_footsteps(_: MessageReader<AnimNotify>, _: Res<regia_app::Time>, _: FootstepOutput<'_>, _: Option<Res<FootstepSurfaceProbe>>, _: ResMut<FootstepTracker>, _: Query<(&FootstepWalker, Option<&GlobalTransform>)>, _: Query<&Terrain>)
+footsteps::play_footsteps	#[cfg(feature = "client")] pub fn play_footsteps(_: &mut World, _: Local<MessageCursor<AnimNotify>>)
 footsteps::stride_speed	#[cfg(feature = "client")] pub fn stride_speed(_: Option<(Vec3, f64)>, _: Vec3, _: f64) -> Option<f32>
 footsteps::terrain_layer_at	#[cfg(feature = "client")] pub fn terrain_layer_at<'a>(_: impl IntoIterator<Item = &'a Terrain>, _: f32, _: f32) -> Option<&'a str>
 functional	#[cfg(feature = "functional-tests")] pub mod functional
@@ -6350,6 +6687,7 @@ game_pause::GamePause::counts	#[cfg(feature = "client")] pub fn counts(&self) ->
 game_pause::GamePause::is_enabled	#[cfg(feature = "client")] pub fn is_enabled(&self) -> bool
 game_pause::GamePause::is_paused	#[cfg(feature = "client")] pub fn is_paused(&self) -> bool
 game_pause::GamePause::last_refusal	#[cfg(feature = "client")] pub fn last_refusal(&self) -> Option<PauseRefusal>
+game_pause::GamePause::net_presses	#[cfg(feature = "client")] pub fn net_presses(&self) -> u64
 game_pause::GamePause::new	#[cfg(feature = "client")] pub fn new(_: GamePauseConfig) -> Self
 game_pause::GamePause::pause	#[cfg(feature = "client")] pub fn pause(&mut self)
 game_pause::GamePause::resume	#[cfg(feature = "client")] pub fn resume(&mut self)
@@ -6455,7 +6793,7 @@ game_pause::PauseScreenRoot impl Copy	#[cfg(feature = "client")] derive(Copy)
 game_pause::PauseScreenRoot impl Debug	#[cfg(feature = "client")] derive(Debug)
 game_pause::PauseScreenRoot impl Eq	#[cfg(feature = "client")] derive(Eq)
 game_pause::PauseScreenRoot impl PartialEq	#[cfg(feature = "client")] derive(PartialEq)
-game_pause::PauseSource	#[cfg(feature = "client")] pub enum PauseSource { Input, Screen, Code, Agent }
+game_pause::PauseSource	#[cfg(feature = "client")] pub enum PauseSource { Input, Screen, Code, Agent, Network }
 game_pause::PauseSource impl Clone	#[cfg(feature = "client")] derive(Clone)
 game_pause::PauseSource impl Copy	#[cfg(feature = "client")] derive(Copy)
 game_pause::PauseSource impl Debug	#[cfg(feature = "client")] derive(Debug)
@@ -6469,6 +6807,8 @@ game_pause::add_pause_bindings	#[cfg(feature = "client")] pub fn add_pause_bindi
 game_pause::game_paused	#[cfg(feature = "client")] pub fn game_paused(_: Option<Res<GamePause>>) -> bool
 game_pause::game_running	#[cfg(feature = "client")] pub fn game_running(_: Option<Res<GamePause>>) -> bool
 game_pause::gamepad_button_name	#[cfg(feature = "client")] pub fn gamepad_button_name(_: GamepadButton) -> &'static str
+game_pause::net_pause_installed	#[cfg(feature = "client")] #[cfg(feature = "net")] pub fn net_pause_installed(_: &World) -> bool
+game_pause::net_pause_installed	#[cfg(feature = "client")] #[cfg(not(feature = "net"))] pub fn net_pause_installed(_: &World) -> bool
 game_pause::networked_session	#[cfg(feature = "client")] pub fn networked_session(_: &World) -> bool
 game_pause::parse_gamepad_button	#[cfg(feature = "client")] pub fn parse_gamepad_button(_: &str) -> Option<GamepadButton>
 game_pause::pause_binding_label	#[cfg(feature = "client")] pub fn pause_binding_label(_: &World) -> Option<String>
@@ -6621,6 +6961,54 @@ install_tier::TIER_VERSION	pub const TIER_VERSION: u32
 install_tier::builtin	pub fn builtin(_: &str) -> Result<InstallTier, InstallTierError>
 install_tier::parse_tier	pub fn parse_tier(_: &str) -> Result<InstallTier, InstallTierError>
 install_tier::read_tier	pub fn read_tier(_: &Path) -> Result<InstallTier, InstallTierError>
+launch_overlays	#[cfg(feature = "client")] pub mod launch_overlays
+launch_overlays::ARG	#[cfg(feature = "client")] pub const ARG: &str
+launch_overlays::AVOIDANCE_DESIRED_COLOR	#[cfg(feature = "client")] pub const AVOIDANCE_DESIRED_COLOR: Color
+launch_overlays::AVOIDANCE_RADIUS_COLOR	#[cfg(feature = "client")] pub const AVOIDANCE_RADIUS_COLOR: Color
+launch_overlays::AVOIDANCE_VELOCITY_COLOR	#[cfg(feature = "client")] pub const AVOIDANCE_VELOCITY_COLOR: Color
+launch_overlays::AvoidanceGizmos	#[cfg(feature = "client")] pub struct AvoidanceGizmos;
+launch_overlays::AvoidanceGizmos impl Clone	#[cfg(feature = "client")] derive(Clone)
+launch_overlays::AvoidanceGizmos impl Copy	#[cfg(feature = "client")] derive(Copy)
+launch_overlays::AvoidanceGizmos impl Debug	#[cfg(feature = "client")] derive(Debug)
+launch_overlays::AvoidanceGizmos impl Default	#[cfg(feature = "client")] derive(Default)
+launch_overlays::AvoidanceGizmos impl GizmoConfigGroup	#[cfg(feature = "client")] impl GizmoConfigGroup for AvoidanceGizmos
+launch_overlays::ENV	#[cfg(feature = "client")] pub const ENV: &str
+launch_overlays::LaunchOverlay	#[cfg(feature = "client")] pub enum LaunchOverlay { Colliders, NavPaths, Avoidance, RedrawRegions }
+launch_overlays::LaunchOverlay impl Clone	#[cfg(feature = "client")] derive(Clone)
+launch_overlays::LaunchOverlay impl Copy	#[cfg(feature = "client")] derive(Copy)
+launch_overlays::LaunchOverlay impl Debug	#[cfg(feature = "client")] derive(Debug)
+launch_overlays::LaunchOverlay impl Eq	#[cfg(feature = "client")] derive(Eq)
+launch_overlays::LaunchOverlay impl Hash	#[cfg(feature = "client")] derive(Hash)
+launch_overlays::LaunchOverlay impl Ord	#[cfg(feature = "client")] derive(Ord)
+launch_overlays::LaunchOverlay impl PartialEq	#[cfg(feature = "client")] derive(PartialEq)
+launch_overlays::LaunchOverlay impl PartialOrd	#[cfg(feature = "client")] derive(PartialOrd)
+launch_overlays::LaunchOverlay::ALL	#[cfg(feature = "client")] pub const ALL: [Self; 4]
+launch_overlays::LaunchOverlay::from_name	#[cfg(feature = "client")] pub fn from_name(_: &str) -> Option<Self>
+launch_overlays::LaunchOverlay::gizmo_group	#[cfg(feature = "client")] pub const fn gizmo_group(self) -> Option<&'static str>
+launch_overlays::LaunchOverlay::name	#[cfg(feature = "client")] pub const fn name(self) -> &'static str
+launch_overlays::LaunchOverlays	#[cfg(feature = "client")] pub struct LaunchOverlays { pub list: OverlayList }
+launch_overlays::LaunchOverlays impl Clone	#[cfg(feature = "client")] derive(Clone)
+launch_overlays::LaunchOverlays impl Debug	#[cfg(feature = "client")] derive(Debug)
+launch_overlays::LaunchOverlays impl Default	#[cfg(feature = "client")] derive(Default)
+launch_overlays::LaunchOverlays impl Eq	#[cfg(feature = "client")] derive(Eq)
+launch_overlays::LaunchOverlays impl PartialEq	#[cfg(feature = "client")] derive(PartialEq)
+launch_overlays::LaunchOverlays impl Resource	#[cfg(feature = "client")] derive(Resource)
+launch_overlays::LaunchOverlaysPlugin	#[cfg(feature = "client")] pub struct LaunchOverlaysPlugin;
+launch_overlays::LaunchOverlaysPlugin impl Default	#[cfg(feature = "client")] derive(Default)
+launch_overlays::LaunchOverlaysPlugin impl Plugin	#[cfg(feature = "client")] impl Plugin for LaunchOverlaysPlugin
+launch_overlays::MAX_AVOIDANCE_AGENTS	#[cfg(feature = "client")] pub const MAX_AVOIDANCE_AGENTS: usize
+launch_overlays::OverlayList	#[cfg(feature = "client")] pub struct OverlayList { pub overlays: Vec<LaunchOverlay>, pub unknown: Vec<String> }
+launch_overlays::OverlayList impl Clone	#[cfg(feature = "client")] derive(Clone)
+launch_overlays::OverlayList impl Debug	#[cfg(feature = "client")] derive(Debug)
+launch_overlays::OverlayList impl Default	#[cfg(feature = "client")] derive(Default)
+launch_overlays::OverlayList impl Eq	#[cfg(feature = "client")] derive(Eq)
+launch_overlays::OverlayList impl PartialEq	#[cfg(feature = "client")] derive(PartialEq)
+launch_overlays::OverlayList::extend_from	#[cfg(feature = "client")] pub fn extend_from(&mut self, _: &str)
+launch_overlays::apply_launch_overlays	#[cfg(feature = "client")] pub fn apply_launch_overlays(_: &mut World)
+launch_overlays::apply_list	#[cfg(feature = "client")] pub fn apply_list(_: &mut World, _: OverlayList)
+launch_overlays::env_value	#[cfg(feature = "client")] pub fn env_value(_: &[LaunchOverlay]) -> Option<String>
+launch_overlays::launch_args	#[cfg(feature = "client")] pub fn launch_args(_: &[LaunchOverlay]) -> Vec<String>
+launch_overlays::parse	#[cfg(feature = "client")] pub fn parse(_: &[String], _: Option<&str>) -> OverlayList
 leaderboard	pub mod leaderboard
 leaderboard::BoardInfo	pub struct BoardInfo { pub handle: LeaderboardHandle, pub name: String, pub sort: LeaderboardSort, pub display: LeaderboardDisplay, pub entry_count: u32 }
 leaderboard::BoardInfo impl Clone	derive(Clone)
@@ -7481,6 +7869,14 @@ nav_world::NavAreaZone impl Debug	derive(Debug)
 nav_world::NavAreaZone impl Default	impl Default for NavAreaZone
 nav_world::NavAreaZone impl PartialEq	derive(PartialEq)
 nav_world::NavAreaZone impl Reflect	derive(Reflect)
+nav_world::NavPaintedTriangle	pub struct NavPaintedTriangle { pub triangle: u32, pub area: u8 }
+nav_world::NavPaintedTriangle impl Clone	derive(Clone)
+nav_world::NavPaintedTriangle impl Copy	derive(Copy)
+nav_world::NavPaintedTriangle impl Debug	derive(Debug)
+nav_world::NavPaintedTriangle impl Default	derive(Default)
+nav_world::NavPaintedTriangle impl Eq	derive(Eq)
+nav_world::NavPaintedTriangle impl PartialEq	derive(PartialEq)
+nav_world::NavPaintedTriangle impl Reflect	derive(Reflect)
 nav_world::NavSurface	pub struct NavSurface { pub area: u8 }
 nav_world::NavSurface impl Clone	derive(Clone)
 nav_world::NavSurface impl Component	derive(Component)
@@ -7490,6 +7886,16 @@ nav_world::NavSurface impl Default	derive(Default)
 nav_world::NavSurface impl Eq	derive(Eq)
 nav_world::NavSurface impl PartialEq	derive(PartialEq)
 nav_world::NavSurface impl Reflect	derive(Reflect)
+nav_world::NavTrianglePaint	pub struct NavTrianglePaint { pub triangles: Vec<NavPaintedTriangle> }
+nav_world::NavTrianglePaint impl Clone	derive(Clone)
+nav_world::NavTrianglePaint impl Component	derive(Component)
+nav_world::NavTrianglePaint impl Debug	derive(Debug)
+nav_world::NavTrianglePaint impl Default	derive(Default)
+nav_world::NavTrianglePaint impl Eq	derive(Eq)
+nav_world::NavTrianglePaint impl PartialEq	derive(PartialEq)
+nav_world::NavTrianglePaint impl Reflect	derive(Reflect)
+nav_world::NavTrianglePaint::apply	pub fn apply(&self, _: &mut[u8]) -> Result<(), u32>
+nav_world::NavTrianglePaint::paint	pub fn paint(&mut self, _: u32, _: u8)
 nav_world::NavWorldPlugin	pub struct NavWorldPlugin;
 nav_world::NavWorldPlugin impl Plugin	impl Plugin for NavWorldPlugin
 nav_world::collider_triangles_at	pub fn collider_triangles_at(_: &Collider, _: Affine3A, _: Vec3, _: Vec3, _: &mut Vec<[Vec3; 3]>)
@@ -7808,17 +8214,22 @@ net_replay::NetReplayPlayer::advance	#[cfg(feature = "net")] pub fn advance(&mut
 net_replay::NetReplayPlayer::advance_ticks	#[cfg(feature = "net")] pub fn advance_ticks(&mut self, _: &mut World, _: f64)
 net_replay::NetReplayPlayer::after_apply	#[cfg(feature = "net")] pub fn after_apply(&mut self, _: &mut World)
 net_replay::NetReplayPlayer::after_send	#[cfg(feature = "net")] pub fn after_send(&mut self, _: &mut World)
-net_replay::NetReplayPlayer::close	#[cfg(feature = "net")] pub fn close(self, _: &mut World)
+net_replay::NetReplayPlayer::close	#[cfg(feature = "net")] pub fn close(mut self, _: &mut World)
 net_replay::NetReplayPlayer::error	#[cfg(feature = "net")] pub fn error(&self) -> Option<&NetDemoError>
 net_replay::NetReplayPlayer::header	#[cfg(feature = "net")] pub fn header(&self) -> &NetDemoHeader
 net_replay::NetReplayPlayer::interpolate	#[cfg(feature = "net")] pub fn interpolate(&mut self, _: &mut World)
+net_replay::NetReplayPlayer::keyframe_ticks	#[cfg(feature = "net")] pub fn keyframe_ticks(&self) -> Vec<u32>
+net_replay::NetReplayPlayer::local_player	#[cfg(feature = "net")] pub fn local_player(&self) -> Option<NetId>
 net_replay::NetReplayPlayer::open	#[cfg(feature = "net")] pub fn open(_: &mut World, _: &Path, _: ReplayOptions) -> Result<Self, NetDemoError>
+net_replay::NetReplayPlayer::open_set	#[cfg(feature = "net")] pub fn open_set(_: &mut World, _: &Path, _: ReplayOptions) -> Result<Self, NetDemoError>
 net_replay::NetReplayPlayer::open_source	#[cfg(feature = "net")] pub fn open_source(_: &mut World, _: impl DemoSource + 'static, _: ReplayOptions) -> Result<Self, NetDemoError>
 net_replay::NetReplayPlayer::pause	#[cfg(feature = "net")] pub fn pause(&mut self)
 net_replay::NetReplayPlayer::play	#[cfg(feature = "net")] pub fn play(&mut self)
+net_replay::NetReplayPlayer::predict	#[cfg(feature = "net")] pub fn predict(&mut self, _: &mut World)
 net_replay::NetReplayPlayer::seek	#[cfg(feature = "net")] pub fn seek(&mut self, _: u32) -> Result<(), NetDemoError>
 net_replay::NetReplayPlayer::seek_seconds	#[cfg(feature = "net")] pub fn seek_seconds(&mut self, _: f64) -> Result<(), NetDemoError>
 net_replay::NetReplayPlayer::set_camera	#[cfg(feature = "net")] pub fn set_camera(&mut self, _: ReplayCamera)
+net_replay::NetReplayPlayer::set_local_player	#[cfg(feature = "net")] pub fn set_local_player(&mut self, _: &mut World, _: Option<NetId>)
 net_replay::NetReplayPlayer::set_speed	#[cfg(feature = "net")] pub fn set_speed(&mut self, _: f32)
 net_replay::NetReplayPlayer::state	#[cfg(feature = "net")] pub fn state(&self, _: &World) -> NetReplayState
 net_replay::NetReplayPlugin	#[cfg(feature = "net")] pub struct NetReplayPlugin;
@@ -7827,10 +8238,12 @@ net_replay::NetReplayPlugin impl Copy	#[cfg(feature = "net")] derive(Copy)
 net_replay::NetReplayPlugin impl Debug	#[cfg(feature = "net")] derive(Debug)
 net_replay::NetReplayPlugin impl Default	#[cfg(feature = "net")] derive(Default)
 net_replay::NetReplayPlugin impl Plugin	#[cfg(feature = "net")] impl Plugin for NetReplayPlugin
-net_replay::NetReplayState	#[cfg(feature = "net")] pub struct NetReplayState { pub tick: u32, pub first_tick: u32, pub last_tick: u32, pub tick_hz: f64, pub seconds: f64, pub total_seconds: f64, pub playing: bool, pub ended: bool, pub seeking: bool, pub speed: f32, pub generation: u64, pub camera: ReplayCamera, pub follow_entity: Option<Entity>, pub keyframes: usize, pub resync_unanswered: u64, pub error: Option<String> }
+net_replay::NetReplayState	#[cfg(feature = "net")] pub struct NetReplayState { pub tick: u32, pub first_tick: u32, pub last_tick: u32, pub tick_hz: f64, pub seconds: f64, pub total_seconds: f64, pub playing: bool, pub ended: bool, pub seeking: bool, pub speed: f32, pub generation: u64, pub camera: ReplayCamera, pub follow_entity: Option<Entity>, pub keyframes: usize, pub resync_unanswered: u64, pub error: Option<String>, pub level: String, pub segment: usize, pub segments: usize, pub local_player: Option<NetId>, pub local_entity: Option<Entity>, pub predicted_tick: Option<u32>, pub snapshot_tick: Option<u32>, pub prediction: ReplayPredictionStats }
 net_replay::NetReplayState impl Clone	#[cfg(feature = "net")] derive(Clone)
 net_replay::NetReplayState impl Debug	#[cfg(feature = "net")] derive(Debug)
 net_replay::NetReplayState impl PartialEq	#[cfg(feature = "net")] derive(PartialEq)
+net_replay::REPLAY_PREDICT_HISTORY	#[cfg(feature = "net")] pub const REPLAY_PREDICT_HISTORY: usize
+net_replay::REPLAY_PREDICT_TICKS_PER_STEP	#[cfg(feature = "net")] pub const REPLAY_PREDICT_TICKS_PER_STEP: u32
 net_replay::REPLAY_SPEED_RANGE	#[cfg(feature = "net")] pub const REPLAY_SPEED_RANGE: (f32, f32)
 net_replay::ReplayCamera	#[cfg(feature = "net")] pub enum ReplayCamera { Free, Follow(NetId) }
 net_replay::ReplayCamera impl Clone	#[cfg(feature = "net")] derive(Clone)
@@ -7839,16 +8252,50 @@ net_replay::ReplayCamera impl Debug	#[cfg(feature = "net")] derive(Debug)
 net_replay::ReplayCamera impl Default	#[cfg(feature = "net")] derive(Default)
 net_replay::ReplayCamera impl Eq	#[cfg(feature = "net")] derive(Eq)
 net_replay::ReplayCamera impl PartialEq	#[cfg(feature = "net")] derive(PartialEq)
-net_replay::ReplayOptions	#[cfg(feature = "net")] pub struct ReplayOptions { pub paused: bool, pub interpolate: bool, pub level_restore: Option<fn(&mut World, &str)> }
+net_replay::ReplayOptions	#[cfg(feature = "net")] pub struct ReplayOptions { pub paused: bool, pub interpolate: bool, pub level_restore: Option<fn(&mut World, &str)>, pub local_player: Option<NetId> }
 net_replay::ReplayOptions impl Clone	#[cfg(feature = "net")] derive(Clone)
 net_replay::ReplayOptions impl Copy	#[cfg(feature = "net")] derive(Copy)
 net_replay::ReplayOptions impl Debug	#[cfg(feature = "net")] derive(Debug)
 net_replay::ReplayOptions impl Default	#[cfg(feature = "net")] impl Default for ReplayOptions
+net_replay::ReplayPredictionStats	#[cfg(feature = "net")] pub struct ReplayPredictionStats { pub ticks: u64, pub resimulated: u64, pub checked: u64, pub matched: u64, pub corrections: u64, pub max_error_m: f32, pub last_checked_tick: Option<u32> }
+net_replay::ReplayPredictionStats impl Clone	#[cfg(feature = "net")] derive(Clone)
+net_replay::ReplayPredictionStats impl Copy	#[cfg(feature = "net")] derive(Copy)
+net_replay::ReplayPredictionStats impl Debug	#[cfg(feature = "net")] derive(Debug)
+net_replay::ReplayPredictionStats impl Default	#[cfg(feature = "net")] derive(Default)
+net_replay::ReplayPredictionStats impl PartialEq	#[cfg(feature = "net")] derive(PartialEq)
 net_replay::SEEK_BYTES_PER_APPLY	#[cfg(feature = "net")] pub const SEEK_BYTES_PER_APPLY: usize
 net_replay::SEEK_FRAMES_PER_APPLY	#[cfg(feature = "net")] pub const SEEK_FRAMES_PER_APPLY: usize
 net_replay::close_replay	#[cfg(feature = "net")] pub fn close_replay(_: &mut World)
 net_replay::open_replay	#[cfg(feature = "net")] pub fn open_replay(_: &mut World, _: &Path, _: ReplayOptions) -> Result<(), NetDemoError>
 net_replay::replay_state	#[cfg(feature = "net")] pub fn replay_state(_: &World) -> Option<NetReplayState>
+net_replay_scrub	#[cfg(all(feature = "net", feature = "client"))] pub mod net_replay_scrub
+net_replay_scrub::NetReplayScrubBar	#[cfg(all(feature = "net", feature = "client"))] pub struct NetReplayScrubBar { .. }
+net_replay_scrub::NetReplayScrubBar impl Debug	#[cfg(all(feature = "net", feature = "client"))] derive(Debug)
+net_replay_scrub::NetReplayScrubBar impl Default	#[cfg(all(feature = "net", feature = "client"))] derive(Default)
+net_replay_scrub::NetReplayScrubBar impl Resource	#[cfg(all(feature = "net", feature = "client"))] derive(Resource)
+net_replay_scrub::NetReplayScrubBar.open	#[cfg(all(feature = "net", feature = "client"))] pub open: bool
+net_replay_scrub::NetReplayScrubBar::chosen_tick	#[cfg(all(feature = "net", feature = "client"))] pub fn chosen_tick(&self) -> Option<u32>
+net_replay_scrub::NetReplayScrubBar::label	#[cfg(all(feature = "net", feature = "client"))] pub fn label(&self) -> Option<Entity>
+net_replay_scrub::NetReplayScrubBar::marker_count	#[cfg(all(feature = "net", feature = "client"))] pub fn marker_count(&self) -> usize
+net_replay_scrub::NetReplayScrubBar::play_button	#[cfg(all(feature = "net", feature = "client"))] pub fn play_button(&self) -> Option<Entity>
+net_replay_scrub::NetReplayScrubBar::seek_button	#[cfg(all(feature = "net", feature = "client"))] pub fn seek_button(&self) -> Option<Entity>
+net_replay_scrub::NetReplayScrubBar::seeks	#[cfg(all(feature = "net", feature = "client"))] pub fn seeks(&self) -> u64
+net_replay_scrub::NetReplayScrubBar::slider	#[cfg(all(feature = "net", feature = "client"))] pub fn slider(&self) -> Option<Entity>
+net_replay_scrub::NetReplayScrubPlugin	#[cfg(all(feature = "net", feature = "client"))] pub struct NetReplayScrubPlugin;
+net_replay_scrub::NetReplayScrubPlugin impl Clone	#[cfg(all(feature = "net", feature = "client"))] derive(Clone)
+net_replay_scrub::NetReplayScrubPlugin impl Copy	#[cfg(all(feature = "net", feature = "client"))] derive(Copy)
+net_replay_scrub::NetReplayScrubPlugin impl Debug	#[cfg(all(feature = "net", feature = "client"))] derive(Debug)
+net_replay_scrub::NetReplayScrubPlugin impl Default	#[cfg(all(feature = "net", feature = "client"))] derive(Default)
+net_replay_scrub::NetReplayScrubPlugin impl Plugin	#[cfg(all(feature = "net", feature = "client"))] impl Plugin for NetReplayScrubPlugin
+net_replay_scrub::ScrubKey	#[cfg(all(feature = "net", feature = "client"))] pub enum ScrubKey { PageBack, PageForward, First, Last, Commit }
+net_replay_scrub::ScrubKey impl Clone	#[cfg(all(feature = "net", feature = "client"))] derive(Clone)
+net_replay_scrub::ScrubKey impl Copy	#[cfg(all(feature = "net", feature = "client"))] derive(Copy)
+net_replay_scrub::ScrubKey impl Debug	#[cfg(all(feature = "net", feature = "client"))] derive(Debug)
+net_replay_scrub::ScrubKey impl Eq	#[cfg(all(feature = "net", feature = "client"))] derive(Eq)
+net_replay_scrub::ScrubKey impl PartialEq	#[cfg(all(feature = "net", feature = "client"))] derive(PartialEq)
+net_replay_scrub::ScrubKey::from_key	#[cfg(all(feature = "net", feature = "client"))] pub fn from_key(_: &str) -> Option<Self>
+net_replay_scrub::net_scrub_label	#[cfg(all(feature = "net", feature = "client"))] pub fn net_scrub_label(_: &NetReplayState, _: Option<u32>) -> String
+net_replay_scrub::scrub_key_tick	#[cfg(all(feature = "net", feature = "client"))] pub fn scrub_key_tick(_: ScrubKey, _: u32, _: u32, _: u32, _: f64) -> Option<u32>
 net_session_bridge	#[cfg(feature = "net")] pub mod net_session_bridge
 net_session_bridge::GameRulesSessionRules	#[cfg(feature = "net")] pub struct GameRulesSessionRules;
 net_session_bridge::GameRulesSessionRules impl Clone	#[cfg(feature = "net")] derive(Clone)
@@ -8090,6 +8537,96 @@ net_vehicle::net_vehicle_step	#[cfg(feature = "net")] pub fn net_vehicle_step<I:
 net_vehicle::net_vehicles_installed	#[cfg(feature = "net")] pub fn net_vehicles_installed(_: &World) -> bool
 net_vehicle::spawn_net_vehicle	#[cfg(feature = "net")] pub fn spawn_net_vehicle(_: &mut World, _: &str, _: (Vec3, Quat), _: Option<PeerId>) -> Result<Entity, NetVehicleSpawnError>
 net_vehicle::vehicle_tolerance	#[cfg(feature = "net")] pub fn vehicle_tolerance() -> EntityTolerance
+notify_bindings	pub mod notify_bindings
+notify_bindings::MAX_NOTIFY_ROWS	pub const MAX_NOTIFY_ROWS: usize
+notify_bindings::NOTIFY_MAP_VERSION	pub const NOTIFY_MAP_VERSION: u32
+notify_bindings::NotifyAction	pub enum NotifyAction { Sound { event: String, bus: Option<String> }, Vfx { system: String, attach: bool }, Decal { decal: String, project_down_m: f32 }, CameraShake { preset: String, radius: f32 }, Event { name: String } }
+notify_bindings::NotifyAction impl Clone	derive(Clone)
+notify_bindings::NotifyAction impl Debug	derive(Debug)
+notify_bindings::NotifyAction impl Deserialize	derive(Deserialize)
+notify_bindings::NotifyAction impl PartialEq	derive(PartialEq)
+notify_bindings::NotifyAction impl Serialize	derive(Serialize)
+notify_bindings::NotifyAction::kind	pub fn kind(&self) -> usize
+notify_bindings::NotifyAuthority	pub struct NotifyAuthority(pub bool);
+notify_bindings::NotifyAuthority impl Clone	derive(Clone)
+notify_bindings::NotifyAuthority impl Copy	derive(Copy)
+notify_bindings::NotifyAuthority impl Debug	derive(Debug)
+notify_bindings::NotifyAuthority impl Default	impl Default for NotifyAuthority
+notify_bindings::NotifyAuthority impl Resource	derive(Resource)
+notify_bindings::NotifyBindings	pub struct NotifyBindings { pub map: String }
+notify_bindings::NotifyBindings impl Clone	derive(Clone)
+notify_bindings::NotifyBindings impl Component	derive(Component)
+notify_bindings::NotifyBindings impl Debug	derive(Debug)
+notify_bindings::NotifyBindings impl Default	derive(Default)
+notify_bindings::NotifyBindings impl Eq	derive(Eq)
+notify_bindings::NotifyBindings impl PartialEq	derive(PartialEq)
+notify_bindings::NotifyBindings impl Reflect	derive(Reflect)
+notify_bindings::NotifyBindingsPlugin	pub struct NotifyBindingsPlugin;
+notify_bindings::NotifyBindingsPlugin impl Plugin	impl Plugin for NotifyBindingsPlugin
+notify_bindings::NotifyGameplayEvent	pub struct NotifyGameplayEvent { pub entity: Entity, pub name: String, pub notify: String, pub payload: Option<String> }
+notify_bindings::NotifyGameplayEvent impl Clone	derive(Clone)
+notify_bindings::NotifyGameplayEvent impl Debug	derive(Debug)
+notify_bindings::NotifyGameplayEvent impl Message	derive(Message)
+notify_bindings::NotifyGameplayEvent impl PartialEq	derive(PartialEq)
+notify_bindings::NotifyLod	pub struct NotifyLod(pub usize);
+notify_bindings::NotifyLod impl Clone	derive(Clone)
+notify_bindings::NotifyLod impl Component	derive(Component)
+notify_bindings::NotifyLod impl Copy	derive(Copy)
+notify_bindings::NotifyLod impl Debug	derive(Debug)
+notify_bindings::NotifyLod impl Default	derive(Default)
+notify_bindings::NotifyLod impl Reflect	derive(Reflect)
+notify_bindings::NotifyLog	pub struct NotifyLog { pub frame: u64, pub entity: u64, pub notify: String, pub payload: Option<String>, pub map: String, pub row: Option<usize>, pub action: Option<NotifyAction>, pub outcome: String }
+notify_bindings::NotifyLog impl Clone	derive(Clone)
+notify_bindings::NotifyLog impl Debug	derive(Debug)
+notify_bindings::NotifyLog impl Serialize	derive(Serialize)
+notify_bindings::NotifyMap	pub struct NotifyMap { pub format_version: u32, pub rows: Vec<NotifyRow> }
+notify_bindings::NotifyMap impl Clone	derive(Clone)
+notify_bindings::NotifyMap impl Debug	derive(Debug)
+notify_bindings::NotifyMap impl Deserialize	derive(Deserialize)
+notify_bindings::NotifyMap impl PartialEq	derive(PartialEq)
+notify_bindings::NotifyMap impl Serialize	derive(Serialize)
+notify_bindings::NotifyMap::from_ron	pub fn from_ron(_: &str) -> Result<Self, NotifyMapError>
+notify_bindings::NotifyMap::new	pub fn new(_: Vec<NotifyRow>) -> Self
+notify_bindings::NotifyMap::to_ron	pub fn to_ron(&self) -> Result<String, NotifyMapError>
+notify_bindings::NotifyMap::validate	pub fn validate(&self) -> Result<(), NotifyMapError>
+notify_bindings::NotifyMapError	pub struct NotifyMapError(pub String);
+notify_bindings::NotifyMapError impl Debug	derive(Debug)
+notify_bindings::NotifyMapError impl Error	derive(Error)
+notify_bindings::NotifyMaps	pub struct NotifyMaps { .. }
+notify_bindings::NotifyMaps impl Default	derive(Default)
+notify_bindings::NotifyMaps impl Resource	derive(Resource)
+notify_bindings::NotifyMaps.default	pub default: Option<String>
+notify_bindings::NotifyMaps::get	pub fn get(&self, _: &str) -> Option<&NotifyMap>
+notify_bindings::NotifyMaps::insert	pub fn insert(&mut self, _: impl Into<String>, _: NotifyMap) -> Result<(), NotifyMapError>
+notify_bindings::NotifyMaps::names	pub fn names(&self) -> impl Iterator<Item = &str>
+notify_bindings::NotifyMaps::remove	pub fn remove(&mut self, _: &str)
+notify_bindings::NotifyMaps::undo	pub fn undo(&mut self, _: &str) -> Result<(), NotifyMapError>
+notify_bindings::NotifyRow	pub struct NotifyRow { pub r#match: String, pub action: NotifyAction, pub socket: Option<String>, pub offset: [f32; 3], pub cooldown: f32, pub max_distance: Option<f32>, pub lod_max: Option<usize> }
+notify_bindings::NotifyRow impl Clone	derive(Clone)
+notify_bindings::NotifyRow impl Debug	derive(Debug)
+notify_bindings::NotifyRow impl Deserialize	derive(Deserialize)
+notify_bindings::NotifyRow impl PartialEq	derive(PartialEq)
+notify_bindings::NotifyRow impl Serialize	derive(Serialize)
+notify_bindings::NotifyRow::matches	pub fn matches(&self, _: &str) -> bool
+notify_bindings::NotifyRow::new	pub fn new(_: impl Into<String>, _: NotifyAction) -> Self
+notify_bindings::NotifyRuntime	pub struct NotifyRuntime { .. }
+notify_bindings::NotifyRuntime impl Default	impl Default for NotifyRuntime
+notify_bindings::NotifyRuntime impl Resource	derive(Resource)
+notify_bindings::NotifyRuntime.caps	pub caps: [u32; 5]
+notify_bindings::NotifyRuntime.frame	pub frame: u64
+notify_bindings::NotifyRuntime.log	pub log: VecDeque<NotifyLog>
+notify_bindings::NotifyRuntime.stats	pub stats: NotifyStats
+notify_bindings::NotifyStats	pub struct NotifyStats { pub triggered: [u64; 5], pub cooldown: u64, pub lod: u64, pub distance: u64, pub cap: u64, pub authority: u64, pub unavailable: u64 }
+notify_bindings::NotifyStats impl Clone	derive(Clone)
+notify_bindings::NotifyStats impl Debug	derive(Debug)
+notify_bindings::NotifyStats impl Default	derive(Default)
+notify_bindings::NotifyStats impl Serialize	derive(Serialize)
+notify_bindings::NotifyView	pub struct NotifyView(pub Vec3);
+notify_bindings::NotifyView impl Clone	derive(Clone)
+notify_bindings::NotifyView impl Copy	derive(Copy)
+notify_bindings::NotifyView impl Debug	derive(Debug)
+notify_bindings::NotifyView impl Resource	derive(Resource)
+notify_bindings::notify_map_schema_fingerprint	pub fn notify_map_schema_fingerprint() -> String
 packaged_config	#[cfg(any(feature = "client", feature = "media"))] pub mod packaged_config
 packaged_config::PackagedConfig	#[cfg(any(feature = "client", feature = "media"))] pub struct PackagedConfig { .. }
 packaged_config::PackagedConfig impl Clone	#[cfg(any(feature = "client", feature = "media"))] derive(Clone)
@@ -8104,6 +8641,7 @@ packaged_config::PackagedConfig::location	#[cfg(any(feature = "client", feature 
 packaged_config::PackagedConfig::read_directory	#[cfg(any(feature = "client", feature = "media"))] pub fn read_directory(_: &Path) -> Self
 packaged_config::PackagedConfig::render_profile	#[cfg(any(feature = "client", feature = "media"))] #[cfg(feature = "client")] pub fn render_profile(&self) -> Option<regia_render::RenderProfilePreset>
 packaged_config::PackagedConfig::render_profile_name	#[cfg(any(feature = "client", feature = "media"))] #[cfg(feature = "client")] pub fn render_profile_name(&self) -> Option<regia_render::ProfileName>
+packaged_config::PackagedConfig::runtime	#[cfg(any(feature = "client", feature = "media"))] pub fn runtime(&self) -> Result<Option<&Value>, &str>
 packaged_config::profile_source	#[cfg(any(feature = "client", feature = "media"))] #[cfg(feature = "client")] pub fn profile_source(_: &World) -> &'static str
 path_debug	#[cfg(feature = "client")] pub mod path_debug
 path_debug::MAX_PATH_SEGMENTS	#[cfg(feature = "client")] pub const MAX_PATH_SEGMENTS: usize
@@ -8455,6 +8993,9 @@ physics_wind::AirDensity impl Default	impl Default for AirDensity
 physics_wind::AirDensity impl PartialEq	derive(PartialEq)
 physics_wind::AirDensity impl Reflect	derive(Reflect)
 physics_wind::AirDensity impl Resource	derive(Resource)
+physics_wind::ExplosionWindPlugin	pub struct ExplosionWindPlugin;
+physics_wind::ExplosionWindPlugin impl Default	derive(Default)
+physics_wind::ExplosionWindPlugin impl Plugin	impl Plugin for ExplosionWindPlugin
 physics_wind::PhysicsWindPlugin	pub struct PhysicsWindPlugin;
 physics_wind::PhysicsWindPlugin impl Default	derive(Default)
 physics_wind::PhysicsWindPlugin impl Plugin	impl Plugin for PhysicsWindPlugin
@@ -8468,8 +9009,10 @@ physics_wind::WindDrag impl Default	impl Default for WindDrag
 physics_wind::WindDrag impl PartialEq	derive(PartialEq)
 physics_wind::WindDrag impl Reflect	derive(Reflect)
 physics_wind::air_velocity	pub fn air_velocity(_: Option<&SceneWind>) -> Vec3
-physics_wind::apply_wind_drag	pub fn apply_wind_drag(_: Res<FixedTime>, _: Option<Res<SceneWind>>, _: Res<AirDensity>, _: ResMut<PhysicsWorld>, _: Query<(&'static RigidBodyHandle, &'static WindDrag)>, _: Local<Vec<(RigidBodyHandle, WindDrag)>>)
+physics_wind::air_velocity_at	pub fn air_velocity_at(_: Option<&SceneWind>, _: Option<&WindField>, _: Vec3) -> Vec3
+physics_wind::apply_wind_drag	pub fn apply_wind_drag(_: Res<FixedTime>, _: Option<Res<SceneWind>>, _: Option<Res<WindField>>, _: Res<AirDensity>, _: ResMut<PhysicsWorld>, _: Query<(&'static RigidBodyHandle, &'static WindDrag)>, _: Local<Vec<(RigidBodyHandle, WindDrag)>>)
 physics_wind::drag_velocity	pub fn drag_velocity(_: Vec3, _: Vec3, _: &WindDrag, _: f32, _: f32, _: f32) -> Vec3
+physics_wind::explosions_to_wind_sources	pub fn explosions_to_wind_sources(_: Option<Res<WindField>>, _: MessageReader<crate::explosion::ExplosionEvent>, _: Commands)
 player	pub mod player
 player::AiController	pub struct AiController { pub possessed: Entity, pub view_target: Entity }
 player::AiController impl Clone	derive(Clone)
@@ -9358,6 +9901,7 @@ project_runtime::ProjectRuntimeConfig impl Eq	derive(Eq)
 project_runtime::ProjectRuntimeConfig impl PartialEq	derive(PartialEq)
 project_runtime::ProjectRuntimeConfig::apply	pub fn apply(self, _: &mut World)
 project_runtime::ProjectRuntimeConfig::from_manifest	pub fn from_manifest(_: &str) -> Result<Self, String>
+project_runtime::ProjectRuntimeConfig::from_package	#[cfg(any(feature = "client", feature = "media"))] pub fn from_package(_: &crate::packaged_config::PackagedConfig) -> Result<Option<Self>, String>
 project_runtime::ProjectRuntimeConfig::load	pub fn load(_: &Path) -> Result<Self, String>
 project_runtime::ProjectRuntimePlugin	pub struct ProjectRuntimePlugin { pub project_root: Option<PathBuf>, pub config: Option<ProjectRuntimeConfig> }
 project_runtime::ProjectRuntimePlugin impl Clone	derive(Clone)
@@ -9894,6 +10438,11 @@ replay_sim::nav_cm_to_regia	pub fn nav_cm_to_regia(_: i32, _: i32, _: i32) -> Ve
 replay_sim::role_name	pub fn role_name(_: u8) -> &'static str
 replay_sim::sim_to_regia	pub fn sim_to_regia(_: Vec3) -> Vec3
 report_sources	#[cfg(feature = "client")] pub mod report_sources
+report_sources::PipelineCacheValidationError	#[cfg(feature = "client")] pub struct PipelineCacheValidationError { pub code: &'static str, pub message: String }
+report_sources::PipelineCacheValidationError impl Clone	#[cfg(feature = "client")] derive(Clone)
+report_sources::PipelineCacheValidationError impl Debug	#[cfg(feature = "client")] derive(Debug)
+report_sources::PipelineCacheValidationError impl Eq	#[cfg(feature = "client")] derive(Eq)
+report_sources::PipelineCacheValidationError impl PartialEq	#[cfg(feature = "client")] derive(PartialEq)
 report_sources::ReportArtifact	#[cfg(feature = "client")] pub struct ReportArtifact { pub kind: ReportSourceKind, pub path: PathBuf, pub bytes: u64, pub modified_unix_ms: u64, pub pipeline_key: Option<PipelineCacheKey> }
 report_sources::ReportArtifact impl Clone	#[cfg(feature = "client")] derive(Clone)
 report_sources::ReportArtifact impl Debug	#[cfg(feature = "client")] derive(Debug)
@@ -9935,6 +10484,12 @@ report_sources::ReportSources impl Debug	#[cfg(feature = "client")] derive(Debug
 report_sources::ReportSources impl Default	#[cfg(feature = "client")] derive(Default)
 report_sources::ReportSources impl Eq	#[cfg(feature = "client")] derive(Eq)
 report_sources::ReportSources impl PartialEq	#[cfg(feature = "client")] derive(PartialEq)
+report_sources::ValidatedPipelineCache	#[cfg(feature = "client")] pub struct ValidatedPipelineCache { pub key: PipelineCacheKey, pub payload_bytes: u64, pub blake3_hex: String }
+report_sources::ValidatedPipelineCache impl Clone	#[cfg(feature = "client")] derive(Clone)
+report_sources::ValidatedPipelineCache impl Debug	#[cfg(feature = "client")] derive(Debug)
+report_sources::ValidatedPipelineCache impl Eq	#[cfg(feature = "client")] derive(Eq)
+report_sources::ValidatedPipelineCache impl PartialEq	#[cfg(feature = "client")] derive(PartialEq)
+report_sources::validate_pipeline_cache	#[cfg(feature = "client")] pub fn validate_pipeline_cache(_: &std::path::Path, _: &ReportSourceOptions) -> Result<ValidatedPipelineCache, PipelineCacheValidationError>
 rules	pub mod rules
 rules::DeathCredited	pub struct DeathCredited;
 rules::DeathCredited impl Clone	derive(Clone)
@@ -10407,6 +10962,13 @@ save_flow::run_save_request	pub fn run_save_request(_: &mut World, _: &SaveReque
 save_flow::sanitize_slot_name	pub fn sanitize_slot_name(_: &str) -> String
 save_flow::save_to_store	pub fn save_to_store(_: &mut World, _: &str) -> Result<SaveResult, SaveError>
 save_game	pub mod save_game
+save_game::CODE_RELOAD_SLOT	pub const CODE_RELOAD_SLOT: &str
+save_game::CodeReloaded	pub struct CodeReloaded { pub slot: String }
+save_game::CodeReloaded impl Clone	derive(Clone)
+save_game::CodeReloaded impl Debug	derive(Debug)
+save_game::CodeReloaded impl Eq	derive(Eq)
+save_game::CodeReloaded impl Message	derive(Message)
+save_game::CodeReloaded impl PartialEq	derive(PartialEq)
 save_game::LastSaveLoad	pub struct LastSaveLoad { pub slot: String, pub copy: SaveCopy }
 save_game::LastSaveLoad impl Clone	derive(Clone)
 save_game::LastSaveLoad impl Debug	derive(Debug)
@@ -10955,7 +11517,7 @@ sequencer::ScalarKey impl PartialEq	derive(PartialEq)
 sequencer::ScalarKey impl Serialize	derive(Serialize)
 sequencer::ScalarKey impl TimedKey	impl TimedKey for ScalarKey
 sequencer::ScalarKey::new	pub fn new(_: f32, _: f32, _: Ease) -> Self
-sequencer::Sequence	pub struct Sequence { pub version: u32, pub name: String, pub fps: f32, pub tracks: Vec<Track>, pub markers: Vec<Marker>, pub duration_cache: DurationCache, pub spawnables: Vec<Spawnable>, pub restore_on_stop: bool }
+sequencer::Sequence	pub struct Sequence { pub version: u32, pub name: String, pub fps: f32, pub tracks: Vec<Track>, pub markers: Vec<Marker>, pub duration_cache: DurationCache, pub spawnables: Vec<Spawnable>, pub restore_on_stop: bool, pub length: Option<f32> }
 sequencer::Sequence impl Clone	derive(Clone)
 sequencer::Sequence impl Debug	derive(Debug)
 sequencer::Sequence impl Default	impl Default for Sequence
@@ -11633,6 +12195,7 @@ sequencer::edit::timeline::apply_key_batch	pub fn apply_key_batch(_: &mut Sequen
 sequencer::edit::timeline::apply_mark_move	pub fn apply_mark_move(_: &mut Sequence, _: &[MarkRef], _: f32) -> Result<Vec<MarkRef>, EditError>
 sequencer::edit::timeline::apply_mark_scale	pub fn apply_mark_scale(_: &mut Sequence, _: &[MarkRef], _: f32, _: f32) -> Result<Vec<MarkRef>, EditError>
 sequencer::edit::timeline::apply_mark_scale_stretch	pub fn apply_mark_scale_stretch(_: &mut Sequence, _: &[MarkRef], _: f32, _: f32) -> Result<Vec<MarkRef>, EditError>
+sequencer::edit::timeline::apply_mark_time	pub fn apply_mark_time(_: &mut Sequence, _: MarkRef, _: f32) -> Result<Vec<MarkRef>, EditError>
 sequencer::edit::timeline::copy_keys	pub fn copy_keys(_: &Sequence, _: &[KeyRef]) -> Result<KeyClip, EditError>
 sequencer::edit::timeline::copy_marks	pub fn copy_marks(_: &Sequence, _: &[MarkRef]) -> Result<KeyClip, EditError>
 sequencer::edit::timeline::cut_times	pub fn cut_times(_: &ShotSequence) -> Vec<f32>
@@ -12369,6 +12932,7 @@ shots::ShotPlayer::seek_frame	#[cfg(feature = "client")] pub fn seek_frame(&mut 
 shots::ShotPlayer::sequence	#[cfg(feature = "client")] pub fn sequence(&self) -> Option<&ShotSequence>
 shots::ShotPlayer::set_camera	#[cfg(feature = "client")] pub fn set_camera(&mut self, _: Option<Entity>)
 shots::ShotPlayer::set_looping	#[cfg(feature = "client")] pub fn set_looping(&mut self, _: bool)
+shots::ShotPlayer::set_playing	#[cfg(feature = "client")] pub fn set_playing(&mut self, _: bool)
 shots::ShotPlayer::stop	#[cfg(feature = "client")] pub fn stop(&mut self)
 shots::ShotPlayer::take_pending_cut	#[cfg(feature = "client")] pub fn take_pending_cut(&mut self) -> bool
 shots::ShotPlayer::time	#[cfg(feature = "client")] pub fn time(&self) -> f64
@@ -13808,3 +14372,219 @@ visual_log_file::save_visual_log	pub fn save_visual_log(_: &VisualLogRecording, 
 visual_log_file::visual_log_file_version	pub fn visual_log_file_version(_: &[u8]) -> Option<u32>
 visual_log_file::visual_log_migration_sources	pub fn visual_log_migration_sources() -> Vec<u32>
 visual_log_file::visual_log_schema_fingerprint	pub fn visual_log_schema_fingerprint() -> String
+water_audio	#[cfg(feature = "client")] pub mod water_audio
+water_audio::WaterAudioPlugin	#[cfg(feature = "client")] pub struct WaterAudioPlugin;
+water_audio::WaterAudioPlugin impl Clone	#[cfg(feature = "client")] derive(Clone)
+water_audio::WaterAudioPlugin impl Copy	#[cfg(feature = "client")] derive(Copy)
+water_audio::WaterAudioPlugin impl Debug	#[cfg(feature = "client")] derive(Debug)
+water_audio::WaterAudioPlugin impl Default	#[cfg(feature = "client")] derive(Default)
+water_audio::WaterAudioPlugin impl Plugin	#[cfg(feature = "client")] impl Plugin for WaterAudioPlugin
+water_audio::WaterSound	#[cfg(feature = "client")] pub struct WaterSound { pub reference_m: f32, pub variation_db: f32 }
+water_audio::WaterSound impl Clone	#[cfg(feature = "client")] derive(Clone)
+water_audio::WaterSound impl Component	#[cfg(feature = "client")] derive(Component)
+water_audio::WaterSound impl Copy	#[cfg(feature = "client")] derive(Copy)
+water_audio::WaterSound impl Debug	#[cfg(feature = "client")] derive(Debug)
+water_audio::WaterSound impl Default	#[cfg(feature = "client")] impl Default for WaterSound
+water_audio::WaterSound impl PartialEq	#[cfg(feature = "client")] derive(PartialEq)
+water_audio::water_sound_sync	#[cfg(feature = "client")] pub fn water_sound_sync(_: Commands, _: WaterSoundQuery)
+water_audio::water_source	#[cfg(feature = "client")] pub fn water_source(_: &WaterBody, _: &WaterSound, _: u64) -> Option<ExtendedSource>
+web_save	pub mod web_save
+web_save::BlobName	pub struct BlobName { pub slot: String, pub generation: u64, pub tab: String }
+web_save::BlobName impl Clone	derive(Clone)
+web_save::BlobName impl Debug	derive(Debug)
+web_save::BlobName impl Eq	derive(Eq)
+web_save::BlobName impl PartialEq	derive(PartialEq)
+web_save::BlobRef	pub struct BlobRef { pub key: String, pub len: u64, pub hash: [u8; 32] }
+web_save::BlobRef impl Clone	derive(Clone)
+web_save::BlobRef impl Debug	derive(Debug)
+web_save::BlobRef impl Deserialize	derive(Deserialize)
+web_save::BlobRef impl Eq	derive(Eq)
+web_save::BlobRef impl PartialEq	derive(PartialEq)
+web_save::BlobRef impl Serialize	derive(Serialize)
+web_save::CommitReport	pub struct CommitReport { pub generation: u64, pub key: String, pub deleted: usize }
+web_save::CommitReport impl Clone	derive(Clone)
+web_save::CommitReport impl Debug	derive(Debug)
+web_save::CommitReport impl Eq	derive(Eq)
+web_save::CommitReport impl PartialEq	derive(PartialEq)
+web_save::GenerationPointer	pub struct GenerationPointer { pub generation: u64, pub current: Option<BlobRef>, pub previous: Option<BlobRef>, pub writer: String, pub build_id: String }
+web_save::GenerationPointer impl Clone	derive(Clone)
+web_save::GenerationPointer impl Debug	derive(Debug)
+web_save::GenerationPointer impl Deserialize	derive(Deserialize)
+web_save::GenerationPointer impl Eq	derive(Eq)
+web_save::GenerationPointer impl PartialEq	derive(PartialEq)
+web_save::GenerationPointer impl Serialize	derive(Serialize)
+web_save::GenerationPointer::decode	pub fn decode(_: &[u8]) -> Option<Self>
+web_save::GenerationPointer::encode	pub fn encode(&self) -> Result<Vec<u8>, WebSaveError>
+web_save::LoadedFrom	pub enum LoadedFrom { Current, Previous }
+web_save::LoadedFrom impl Clone	derive(Clone)
+web_save::LoadedFrom impl Copy	derive(Copy)
+web_save::LoadedFrom impl Debug	derive(Debug)
+web_save::LoadedFrom impl Eq	derive(Eq)
+web_save::LoadedFrom impl PartialEq	derive(PartialEq)
+web_save::LoadedSave	pub struct LoadedSave { pub bytes: Vec<u8>, pub generation: u64, pub from: LoadedFrom, pub previous: Option<Vec<u8>> }
+web_save::LoadedSave impl Clone	derive(Clone)
+web_save::LoadedSave impl Debug	derive(Debug)
+web_save::LoadedSave impl Eq	derive(Eq)
+web_save::LoadedSave impl PartialEq	derive(PartialEq)
+web_save::MAX_GAME_ID_LEN	pub const MAX_GAME_ID_LEN: usize
+web_save::MemoryWebSaveBackend	pub struct MemoryWebSaveBackend { .. }
+web_save::MemoryWebSaveBackend impl Clone	derive(Clone)
+web_save::MemoryWebSaveBackend impl Debug	derive(Debug)
+web_save::MemoryWebSaveBackend impl WebSaveBackend	impl WebSaveBackend for MemoryWebSaveBackend
+web_save::MemoryWebSaveBackend::new	pub fn new(_: WebSaveBackendKind) -> Self
+web_save::MemoryWebSaveBackend::state	pub fn state(&self) -> MutexGuard<'_, MemoryWebSaveState>
+web_save::MemoryWebSaveBackend::with_kind	pub fn with_kind(&self, _: WebSaveBackendKind) -> Self
+web_save::MemoryWebSaveState	pub struct MemoryWebSaveState { pub blobs: BTreeMap<String, Vec<u8>>, pub records: BTreeMap<String, Vec<u8>>, pub faults: VecDeque<WebStorageFault>, pub quota_bytes: Option<u64>, pub denied: bool, pub puts: u64, pub swaps: u64 }
+web_save::MemoryWebSaveState impl Debug	derive(Debug)
+web_save::MemoryWebSaveState impl Default	derive(Default)
+web_save::OrphanReport	pub struct OrphanReport { pub deleted: usize, pub remaining: usize, pub kept: usize }
+web_save::OrphanReport impl Clone	derive(Clone)
+web_save::OrphanReport impl Copy	derive(Copy)
+web_save::OrphanReport impl Debug	derive(Debug)
+web_save::OrphanReport impl Default	derive(Default)
+web_save::OrphanReport impl Eq	derive(Eq)
+web_save::OrphanReport impl PartialEq	derive(PartialEq)
+web_save::POINTER_VERSION	pub const POINTER_VERSION: u16
+web_save::SlotDurability	pub enum SlotDurability { Committed { generation: u64 }, Pending, Unsaved { code: String } }
+web_save::SlotDurability impl Clone	derive(Clone)
+web_save::SlotDurability impl Debug	derive(Debug)
+web_save::SlotDurability impl Eq	derive(Eq)
+web_save::SlotDurability impl PartialEq	derive(PartialEq)
+web_save::WebSaveAvailability	pub enum WebSaveAvailability { Loading, Durable, Unsaved { code: String } }
+web_save::WebSaveAvailability impl Clone	derive(Clone)
+web_save::WebSaveAvailability impl Debug	derive(Debug)
+web_save::WebSaveAvailability impl Eq	derive(Eq)
+web_save::WebSaveAvailability impl PartialEq	derive(PartialEq)
+web_save::WebSaveBackend	pub trait WebSaveBackend { fn kind(&self) -> WebSaveBackendKind; fn put_blob(&self, _: &str, _: &[u8]) -> impl Future<Output = Result<(), WebStorageError>>; fn get_blob(&self, _: &str) -> impl Future<Output = Result<Option<Vec<u8>>, WebStorageError>>; fn delete_blob(&self, _: &str) -> impl Future<Output = Result<bool, WebStorageError>>; fn list_blobs(&self) -> impl Future<Output = Result<Vec<String>, WebStorageError>>; fn read_record(&self, _: &str) -> impl Future<Output = Result<Option<Vec<u8>>, WebStorageError>>; fn swap_record(&self, _: &str, _: Option<&[u8]>, _: Option<&[u8]>) -> impl Future<Output = Result<bool, WebStorageError>>; fn list_records(&self) -> impl Future<Output = Result<Vec<String>, WebStorageError>>; .. }
+web_save::WebSaveBackendKind	pub enum WebSaveBackendKind { Opfs, IndexedDb, Memory }
+web_save::WebSaveBackendKind impl Clone	derive(Clone)
+web_save::WebSaveBackendKind impl Copy	derive(Copy)
+web_save::WebSaveBackendKind impl Debug	derive(Debug)
+web_save::WebSaveBackendKind impl Eq	derive(Eq)
+web_save::WebSaveBackendKind impl Hash	derive(Hash)
+web_save::WebSaveBackendKind impl PartialEq	derive(PartialEq)
+web_save::WebSaveBackendKind::storage_kind	pub fn storage_kind(self) -> &'static str
+web_save::WebSaveDriver	pub struct WebSaveDriver<B> { .. }
+web_save::WebSaveDriver::attach	impl<B: WebSaveBackend> WebSaveDriver<B>: pub fn attach(_: WebSaveStore<B>, _: WebSaveStorage) -> Self
+web_save::WebSaveDriver::has_queued	impl<B: WebSaveBackend> WebSaveDriver<B>: pub fn has_queued(&self) -> bool
+web_save::WebSaveDriver::new	impl<B: WebSaveBackend> WebSaveDriver<B>: pub fn new(_: WebSaveStore<B>) -> (Self, WebSaveStorage)
+web_save::WebSaveDriver::pump	impl<B: WebSaveBackend> WebSaveDriver<B>: pub async fn pump(&self, _: impl FnMut() -> u64) -> usize
+web_save::WebSaveDriver::start	impl<B: WebSaveBackend> WebSaveDriver<B>: pub async fn start(&self) -> WebSaveStatus
+web_save::WebSaveDriver::store	impl<B: WebSaveBackend> WebSaveDriver<B>: pub fn store(&self) -> &WebSaveStore<B>
+web_save::WebSaveError	pub enum WebSaveError { Storage(WebStorageError), InvalidId(String), TooLarge { len: u64, max: u64 }, WriterBusy { holder: String }, Conflict(String), WriteNotVerified(String), Corrupt(String), NotASave, Busy, Unsaved(String) }
+web_save::WebSaveError impl Clone	derive(Clone)
+web_save::WebSaveError impl Debug	derive(Debug)
+web_save::WebSaveError impl Eq	derive(Eq)
+web_save::WebSaveError impl Error	derive(Error)
+web_save::WebSaveError impl PartialEq	derive(PartialEq)
+web_save::WebSaveError::code	pub fn code(&self) -> &'static str
+web_save::WebSaveLimits	pub struct WebSaveLimits { pub max_save_bytes: u64, pub orphan_batch: usize, pub lease_ms: u64 }
+web_save::WebSaveLimits impl Clone	derive(Clone)
+web_save::WebSaveLimits impl Copy	derive(Copy)
+web_save::WebSaveLimits impl Debug	derive(Debug)
+web_save::WebSaveLimits impl Default	impl Default for WebSaveLimits
+web_save::WebSaveLimits impl Eq	derive(Eq)
+web_save::WebSaveLimits impl PartialEq	derive(PartialEq)
+web_save::WebSaveNamespace	pub struct WebSaveNamespace { .. }
+web_save::WebSaveNamespace impl Clone	derive(Clone)
+web_save::WebSaveNamespace impl Debug	derive(Debug)
+web_save::WebSaveNamespace impl Eq	derive(Eq)
+web_save::WebSaveNamespace impl Hash	derive(Hash)
+web_save::WebSaveNamespace impl PartialEq	derive(PartialEq)
+web_save::WebSaveNamespace::database_name	pub fn database_name(&self) -> String
+web_save::WebSaveNamespace::game_id	pub fn game_id(&self) -> &str
+web_save::WebSaveNamespace::new	pub fn new(_: &str) -> Result<Self, WebSaveError>
+web_save::WebSaveNamespace::opfs_directory	pub fn opfs_directory(&self) -> String
+web_save::WebSaveStatus	pub struct WebSaveStatus { pub backend: WebSaveBackendKind, pub availability: WebSaveAvailability, pub slots: BTreeMap<String, SlotDurability>, pub pending: usize, pub commits: u64, pub failures: u64, pub persisted: Option<bool> }
+web_save::WebSaveStatus impl Clone	derive(Clone)
+web_save::WebSaveStatus impl Debug	derive(Debug)
+web_save::WebSaveStatus impl Eq	derive(Eq)
+web_save::WebSaveStatus impl PartialEq	derive(PartialEq)
+web_save::WebSaveStatus::all_committed	pub fn all_committed(&self) -> bool
+web_save::WebSaveStorage	pub struct WebSaveStorage { .. }
+web_save::WebSaveStorage impl Clone	derive(Clone)
+web_save::WebSaveStorage impl Debug	derive(Debug)
+web_save::WebSaveStorage impl SaveStorage	impl SaveStorage for WebSaveStorage
+web_save::WebSaveStorage::become_unsaved	pub fn become_unsaved(&self, _: &str)
+web_save::WebSaveStorage::export_slot	pub fn export_slot(&self, _: &str) -> Option<Vec<u8>>
+web_save::WebSaveStorage::has_queued	pub fn has_queued(&self) -> bool
+web_save::WebSaveStorage::import_slot	pub fn import_slot(&self, _: &str, _: &[u8]) -> Result<(), WebSaveError>
+web_save::WebSaveStorage::set_on_queue	pub fn set_on_queue(&self, _: fn())
+web_save::WebSaveStorage::set_persisted	pub fn set_persisted(&self, _: bool)
+web_save::WebSaveStorage::status	pub fn status(&self) -> WebSaveStatus
+web_save::WebSaveStorage::unsaved	pub fn unsaved(_: &str) -> Self
+web_save::WebSaveStore	pub struct WebSaveStore<B> { .. }
+web_save::WebSaveStore::acquire_lease	impl<B: WebSaveBackend> WebSaveStore<B>: pub async fn acquire_lease(&self, _: u64) -> Result<(), WebSaveError>
+web_save::WebSaveStore::backend	impl<B: WebSaveBackend> WebSaveStore<B>: pub fn backend(&self) -> &B
+web_save::WebSaveStore::collect_orphans	impl<B: WebSaveBackend> WebSaveStore<B>: pub async fn collect_orphans(&self) -> Result<OrphanReport, WebSaveError>
+web_save::WebSaveStore::commit	impl<B: WebSaveBackend> WebSaveStore<B>: pub async fn commit(&self, _: &str, _: &[u8], _: u64) -> Result<CommitReport, WebSaveError>
+web_save::WebSaveStore::delete	impl<B: WebSaveBackend> WebSaveStore<B>: pub async fn delete(&self, _: &str, _: u64) -> Result<bool, WebSaveError>
+web_save::WebSaveStore::limits	impl<B: WebSaveBackend> WebSaveStore<B>: pub fn limits(&self) -> WebSaveLimits
+web_save::WebSaveStore::list_slots	impl<B: WebSaveBackend> WebSaveStore<B>: pub async fn list_slots(&self) -> Result<Vec<String>, WebSaveError>
+web_save::WebSaveStore::load	impl<B: WebSaveBackend> WebSaveStore<B>: pub async fn load(&self, _: &str) -> Result<Option<LoadedSave>, WebSaveError>
+web_save::WebSaveStore::namespace	impl<B: WebSaveBackend> WebSaveStore<B>: pub fn namespace(&self) -> &WebSaveNamespace
+web_save::WebSaveStore::new	impl<B: WebSaveBackend> WebSaveStore<B>: pub fn new(_: B, _: WebSaveNamespace, _: &str, _: &str, _: WebSaveLimits) -> Result<Self, WebSaveError>
+web_save::WebSaveStore::release_lease	impl<B: WebSaveBackend> WebSaveStore<B>: pub async fn release_lease(&self) -> Result<bool, WebSaveError>
+web_save::WebSaveStore::tab	impl<B: WebSaveBackend> WebSaveStore<B>: pub fn tab(&self) -> &str
+web_save::WebStorageCaps	pub struct WebStorageCaps { pub opfs: bool, pub indexed_db: bool }
+web_save::WebStorageCaps impl Clone	derive(Clone)
+web_save::WebStorageCaps impl Copy	derive(Copy)
+web_save::WebStorageCaps impl Debug	derive(Debug)
+web_save::WebStorageCaps impl Default	derive(Default)
+web_save::WebStorageCaps impl Eq	derive(Eq)
+web_save::WebStorageCaps impl PartialEq	derive(PartialEq)
+web_save::WebStorageError	pub enum WebStorageError { Unavailable(String), Quota, Interrupted(String), Backend(String) }
+web_save::WebStorageError impl Clone	derive(Clone)
+web_save::WebStorageError impl Debug	derive(Debug)
+web_save::WebStorageError impl Eq	derive(Eq)
+web_save::WebStorageError impl Error	derive(Error)
+web_save::WebStorageError impl PartialEq	derive(PartialEq)
+web_save::WebStorageError::code	pub fn code(&self) -> &'static str
+web_save::WebStorageFault	pub enum WebStorageFault { FailPut(WebStorageError), TornPut, SilentCorruptPut, FailSwap(WebStorageError) }
+web_save::WebStorageFault impl Clone	derive(Clone)
+web_save::WebStorageFault impl Debug	derive(Debug)
+web_save::WebStorageFault impl Eq	derive(Eq)
+web_save::WebStorageFault impl PartialEq	derive(PartialEq)
+web_save::blob_key	pub fn blob_key(_: &str, _: u64, _: &str) -> String
+web_save::browser	#[cfg(target_arch = "wasm32")] pub mod browser
+web_save::browser::BrowserSaveBackend	#[cfg(target_arch = "wasm32")] pub struct BrowserSaveBackend { .. }
+web_save::browser::BrowserSaveBackend impl Clone	#[cfg(target_arch = "wasm32")] derive(Clone)
+web_save::browser::BrowserSaveBackend impl Debug	#[cfg(target_arch = "wasm32")] derive(Debug)
+web_save::browser::BrowserSaveBackend impl WebSaveBackend	#[cfg(target_arch = "wasm32")] impl WebSaveBackend for BrowserSaveBackend
+web_save::browser::BrowserSaveBackend::open	#[cfg(target_arch = "wasm32")] pub async fn open(_: &WebSaveNamespace, _: bool) -> Result<Self, WebStorageError>
+web_save::browser::page_now_ms	#[cfg(target_arch = "wasm32")] pub fn page_now_ms() -> u64
+web_save::browser::random_tab_id	#[cfg(target_arch = "wasm32")] pub fn random_tab_id() -> String
+web_save::browser::request_persistent_storage	#[cfg(target_arch = "wasm32")] pub async fn request_persistent_storage(_: &WebSaveStorage) -> bool
+web_save::browser::start_browser_saves	#[cfg(target_arch = "wasm32")] pub fn start_browser_saves(_: WebSaveNamespace, _: &str, _: bool) -> WebSaveStorage
+web_save::is_valid_tab_id	pub fn is_valid_tab_id(_: &str) -> bool
+web_save::parse_blob_key	pub fn parse_blob_key(_: &str) -> Option<BlobName>
+web_save::select_backend	pub fn select_backend(_: WebStorageCaps) -> WebSaveBackendKind
+wind_wakes	pub mod wind_wakes
+wind_wakes::AttachedColliders	pub struct AttachedColliders<'w, 's> { pub children: Query<'w, 's, ChildCollider, (Without<RigidBody>, Without<CharacterBody>)>, pub parents: Query<'w, 's, &'static ChildOf> }
+wind_wakes::AttachedColliders impl SystemParam	derive(SystemParam)
+wind_wakes::AttachedColliders::owner	pub fn owner(&self, _: Entity, _: impl Fn(Entity) -> bool) -> Option<Entity>
+wind_wakes::ChildCollider	pub type ChildCollider = (Entity, &'static Collider, &'static ChildOf, Option<&'static GlobalTransform>)
+wind_wakes::WAKE_MAX_FRONTAL_AREA_M2	pub const WAKE_MAX_FRONTAL_AREA_M2: f32
+wind_wakes::WAKE_MIN_FRONTAL_AREA_M2	pub const WAKE_MIN_FRONTAL_AREA_M2: f32
+wind_wakes::WAKE_MIN_SPEED_M_PER_S	pub const WAKE_MIN_SPEED_M_PER_S: f32
+wind_wakes::WakeBody	pub type WakeBody = (Entity, &'static RigidBody, Option<&'static Collider>, Option<&'static Transform>, Option<&'static GlobalTransform>, Has<ChildOf>, Option<&'static Velocity>, Option<&'static WindWake>, Has<WindSource>)
+wind_wakes::WindWake	pub enum WindWake { Auto, Off, FrontalArea(f32) }
+wind_wakes::WindWake impl Clone	derive(Clone)
+wind_wakes::WindWake impl Component	derive(Component)
+wind_wakes::WindWake impl Copy	derive(Copy)
+wind_wakes::WindWake impl Debug	derive(Debug)
+wind_wakes::WindWake impl Default	derive(Default)
+wind_wakes::WindWake impl PartialEq	derive(PartialEq)
+wind_wakes::WindWake impl Reflect	derive(Reflect)
+wind_wakes::WindWakeHistory	pub struct WindWakeHistory { .. }
+wind_wakes::WindWakeHistory impl Clone	derive(Clone)
+wind_wakes::WindWakeHistory impl Debug	derive(Debug)
+wind_wakes::WindWakeHistory impl Default	derive(Default)
+wind_wakes::WindWakeHistory impl Resource	derive(Resource)
+wind_wakes::WindWakeHistory::offered	pub fn offered(&self) -> impl Iterator<Item = u64> + '_
+wind_wakes::WindWakePlugin	pub struct WindWakePlugin;
+wind_wakes::WindWakePlugin impl Default	derive(Default)
+wind_wakes::WindWakePlugin impl Plugin	impl Plugin for WindWakePlugin
+wind_wakes::frontal_area	pub fn frontal_area(_: &ColliderShape, _: Vec3) -> f32
+wind_wakes::nearest_body	pub fn nearest_body(_: Entity, _: impl Fn(Entity) -> Option<Entity>, _: impl Fn(Entity) -> bool) -> Option<Entity>
+wind_wakes::offer_wind_wakes	pub fn offer_wind_wakes(_: Option<Res<WindField>>, _: Option<ResMut<WindAutoSources>>, _: ResMut<WindWakeHistory>, _: Query<WakeBody>, _: AttachedColliders, _: Query<&RagdollBodies>)

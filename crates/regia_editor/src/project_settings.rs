@@ -538,6 +538,7 @@ impl ProjectSettingsState {
         let tmp = path.with_extension("toml.new");
         std::fs::write(&tmp, text.as_bytes()).map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
         std::fs::rename(&tmp, &path).map_err(|e| format!("cannot rename to {}: {e}", path.display()))?;
+        crate::closure_settings::notify_manifest_write();
         self.dirty = false;
         self.toast = format!("saved {}", path.display());
         Ok(())
@@ -798,10 +799,6 @@ pub fn project_settings_panel(
             });
 
         ui.separator();
-        if !state.toast.is_empty() {
-            ui.weak(&state.toast);
-            ui.separator();
-        }
     });
 
     ui.horizontal(|ui| {

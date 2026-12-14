@@ -1,0 +1,31 @@
+[package]
+name = "regia_web_game"
+description = "Browser game host: the wasm-bindgen startup/teardown facade, the cooperative task queue, the async source/storage seams and the shared native/browser game fixture (spec 141, ADR-11334)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+# `cdylib` is the browser module; `rlib` lets the native fixture and tests link the same host.
+crate-type = ["cdylib", "rlib"]
+
+# The core ECS/app/platform graph only (spec 141 § 2.1, plan W01 core proof). No renderer, audio, asset,
+# editor or pipeline crate: P2 lanes port those. `regia_platform` without its `window` default, so neither
+# winit nor arboard enters this graph.
+[dependencies]
+regia_core = { workspace = true }
+regia_ecs = { workspace = true }
+regia_app = { workspace = true, default-features = false }
+regia_platform = { path = "../regia_platform", default-features = false }
+tracing = { workspace = true }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+js-sys = { workspace = true }
+wasm-bindgen = { workspace = true }
+wasm-bindgen-futures = { workspace = true }
+web-sys = { workspace = true, features = ["console", "Window"] }

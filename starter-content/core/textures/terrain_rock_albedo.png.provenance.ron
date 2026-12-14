@@ -1,0 +1,15 @@
+(
+    format_version: 1,
+    asset: "textures/terrain_rock_albedo.png",
+    origin: Generated(
+        generator: "regia_templates:texgen/terrain_rock",
+        seed: 32259,
+        params_hash: "b3:4cf6348fdd7600fc99b76789d05b11343eb214dccb4dd9341fe069a66813e823",
+    ),
+    license: "CC0-1.0",
+    attribution_required: false,
+    attribution_text: None,
+    copyright_holder: Some("Sphenisca Regia LLC"),
+    created: "2026-12-02",
+    content_hash: "b3:40679a2022032546c752f6e392e68e0d85121ad9e8f792f0dd7c33237a3981d2",
+)

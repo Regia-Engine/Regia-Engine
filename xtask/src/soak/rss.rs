@@ -43,6 +43,7 @@ pub fn rss_mb(pid: u32) -> Option<f64> {
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
 fn kib_to_mb(kib: u64) -> f64 {
     kib as f64 / 1024.0
 }

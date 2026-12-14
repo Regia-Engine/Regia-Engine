@@ -424,7 +424,7 @@ package_defaults_the_cook_gate_to_fail_unless_the_config_names_it}`; 10-12 `asse
 ## 11. Platform, scope, open points
 
 - Linux and Windows desktop for the pipeline, CLI and editor; the Android aarch64 build must still compile the
-  workspace (the pipeline is already excluded from runtime crates). macOS testing-only, nothing special.
+  workspace (the pipeline is already excluded from runtime crates). macOS is a shipping platform (ADR-8821; `crates/regia_platform/src/platform/macos.rs`), nothing special.
 - **Out of scope:** automatic fixes (validators only report), redirector repair, version-control integration, scripting
   validators, in-memory/GPU size view, soft reference kinds, collections from a graph node, source-reading validators,
   content-hash duplicates, localized-twin checks.

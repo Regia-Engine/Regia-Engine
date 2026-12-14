@@ -118,6 +118,9 @@ fn check(view: &DragView, pivot: Vec3, step: usize, seed: u64) {
         for (p, [lo, hi]) in pan.to_array().into_iter().zip(r.pan_bounds_mm) {
             assert!(p >= lo - 1e-3 && p <= hi + 1e-3, "pan {pan}: {}", ctx());
         }
+        if s.zoom <= 1.0 + 1e-6 {
+            assert!(pan.length() <= 1e-3, "pan {pan} while not zoomed in: {}", ctx());
+        }
         assert!(
             off.dot(r.front_axis).abs() < 1e-3,
             "pan left the front plane: {}",

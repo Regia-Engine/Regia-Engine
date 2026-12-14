@@ -34,6 +34,17 @@ for this tab.
    severity color.
 7. Type the output path and press **Save**. The line `unsaved changes` shows until you do.
 
+## Generate a theme
+
+Under the lint, the **Generate** section builds a whole theme from five inputs: **Base color** (the
+surface), **Accent**, **Contrast** (how far apart the surface levels are), **Border width** and
+**Corner radius**. The swatches under the inputs show the result and **Result lint** counts its
+errors before you apply anything. **Apply to draft** writes the color roles, border widths and corner
+radii into the draft as one undo step; the text and accent colors are moved in lightness until they
+meet their contrast pairs, so the result lints clean. Tokens you set by hand since you opened the
+draft keep their values, listed after **Kept as set by hand**; **reset** on a row puts it back under
+the generator.
+
 ## Actions and agent methods
 
 | Action | Control | Agent method |
@@ -43,6 +54,7 @@ for this tab.
 | Set or reset tokens, rename, set density | Token rows, density buttons | `editor.theme_panel_set` |
 | Lint | The lint section | `editor.theme_panel_lint` |
 | Save | **Save** | `editor.theme_panel_save` |
+| Generate a whole theme from a recipe | **Generate** ▸ **Apply to draft** | `editor.theme_panel_generate` |
 
 ## Keyboard
 
@@ -57,3 +69,7 @@ when it loses focus.
 
 See also: [UI designer](ui-designer.md), [Editor accessibility](accessibility.md),
 [Editor guide](index.md).
+
+At wide **Contrast** settings, derived surfaces stop where further steps would hurt text readability.
+The base stays as entered, and the foreground roles fit all five surfaces. Hand-kept and density-specific
+overrides still keep their values; the lint reports any resulting contrast findings.

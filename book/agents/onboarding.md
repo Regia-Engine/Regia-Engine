@@ -158,7 +158,9 @@ contract `xtask/onboarding/contract.md` (the question ids, consent steps, skills
 | `label_template_missing` | `AGENTS.md` does not state both label templates |
 | `consent_step_unknown` | A `Consent · <step>` label names no step |
 | `command_unknown` | A `regia` command in code is neither a command nor listed as pending |
-| `pending_command_exists` | A command listed as pending exists now: remove it from the list |
+| `flag_unknown` | A `--flag` on a `regia` command in code is not declared by that command |
+| `agent_method_unknown` | An agent protocol method in code is neither registered nor listed as pending |
+| `pending_command_exists` | A command or method listed as pending exists now: remove it from the list |
 | `agents_md_marker_missing` | The user `AGENTS.md` does not start with its marker line |
 | `agents_md_too_long` | The user `AGENTS.md` has more than 200 lines |
 | `agents_md_sections` | The user `AGENTS.md` sections differ from the contract's outline |
@@ -170,6 +172,15 @@ contract `xtask/onboarding/contract.md` (the question ids, consent steps, skills
 | `skill_duplicates_rule` | A skill copies a rule of `AGENTS.md` instead of linking it |
 | `mcp_template_invalid` | The MCP template is not the configuration shape |
 | `prerequisites_differ` | The per-OS prerequisite table differs from the contract's |
+| `prerequisites_code_mismatch` | `regia setup` step code (`DISTRO_PACKAGES`, Windows build tools, Xcode CLT) differs from the documented prerequisites |
 | `install_row_missing` | A distribution the prerequisites name has no row in the install page |
 | `link_missing` | A relative link of a user file resolves nowhere |
 | `forbidden_term` | A user file contains a term from the private forbidden list |
+
+### Optional small-core MCP entry
+
+`regia new "My Game" --mcp-core-toolsets` explicitly opts into writing the new
+project's `.mcp.json` with `--toolsets core`. Without this flag `regia new` keeps
+its existing behavior. The entry uses the current executable's absolute path and
+the created project's absolute path. [Agent toolsets](toolsets.md) explains how
+to discover and enable additional profiles. The default remains a project decision.

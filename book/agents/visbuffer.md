@@ -638,3 +638,14 @@ The dense-scene default (`RenderSettings::visibility_default`) stays off in ever
 band on (`REGIA_VIS_BENCH_RESIDENCY=1`, "Measuring a machine"), an RTX 5090 and an RTX 5080 both cross over at
 1.085 tri/px at 2560x1440 (bracketed), which is 3,999,744 triangles or 1,024 meshes. The path saves 22 to 28 % there.
 Turning the default on is the maintainers' decision.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+render.get_visbuffer
+render.set_visbuffer
+render.vis_lod_hysteresis
+```

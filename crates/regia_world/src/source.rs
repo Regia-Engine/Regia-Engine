@@ -9,7 +9,8 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use crossbeam_channel::Sender;
 use regia_asset::{AssetId, PakPayload, PayloadReader};
@@ -108,6 +109,55 @@ pub(crate) struct CellResult {
     pub(crate) outcome: CellOutcome,
 }
 
+/// Counts the cell decodes a runtime has running on the compute pool, so a caller can wait until
+/// each one has delivered its result.
+#[derive(Debug, Default)]
+pub(crate) struct DecodeCount {
+    running: Mutex<usize>,
+    idle: Condvar,
+}
+
+impl DecodeCount {
+    /// Counts one decode until the returned guard drops.
+    fn begin(self: &Arc<Self>) -> DecodeGuard {
+        *self.running.lock().unwrap_or_else(PoisonError::into_inner) += 1;
+        DecodeGuard(Arc::clone(self))
+    }
+
+    /// Waits until no decode runs, or `cap` passes. Returns whether none runs.
+    pub(crate) fn wait_idle(&self, cap: Duration) -> bool {
+        let deadline = Instant::now() + cap;
+        let mut running = self.running.lock().unwrap_or_else(PoisonError::into_inner);
+        while *running > 0 {
+            let Some(left) = deadline
+                .checked_duration_since(Instant::now())
+                .filter(|d| !d.is_zero())
+            else {
+                return false;
+            };
+            running = self
+                .idle
+                .wait_timeout(running, left)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+        true
+    }
+}
+
+/// One running decode; dropped after the decode's result is on the channel (or the task is gone).
+struct DecodeGuard(Arc<DecodeCount>);
+
+impl Drop for DecodeGuard {
+    fn drop(&mut self) {
+        let mut running = self.0.running.lock().unwrap_or_else(PoisonError::into_inner);
+        *running = running.saturating_sub(1);
+        if *running == 0 {
+            self.0.idle.notify_all();
+        }
+    }
+}
+
 /// Where a [`CellSource`] delivers one read. Cloneable sources keep it until the read finishes.
 #[derive(Debug)]
 pub struct CellSink {
@@ -117,6 +167,7 @@ pub struct CellSink {
     hash: [u8; 32],
     cancel: CancelToken,
     answered: bool,
+    decodes: Arc<DecodeCount>,
     #[cfg(test)]
     decode_barrier: Option<tests::DecodeBarrier>,
 }
@@ -128,6 +179,7 @@ impl CellSink {
         id: AssetId,
         hash: [u8; 32],
         cancel: CancelToken,
+        decodes: Arc<DecodeCount>,
     ) -> Self {
         Self {
             tx,
@@ -136,6 +188,7 @@ impl CellSink {
             hash,
             cancel,
             answered: false,
+            decodes,
             #[cfg(test)]
             decode_barrier: None,
         }
@@ -167,7 +220,10 @@ impl CellSink {
         );
         #[cfg(test)]
         let barrier = self.decode_barrier.take();
+        let running = self.decodes.begin();
         regia_core::tasks::spawn(async move {
+            // Declared first, so it drops last: after the result is on the channel.
+            let _running = running;
             #[cfg(test)]
             if let Some(barrier) = &barrier {
                 barrier.wait(tests::DecodePoint::BeforeDecode);
@@ -972,5 +1028,59 @@ mod tests {
             assert_eq!(h.runtime.stats().failures, 0);
             assert_eq!(h.runtime.stats().loads_issued, 3);
         }
+    }
+
+    /// `wait_for_decodes` reports idle with no decode running, times out while one runs, and
+    /// sees the count drop when the decode's guard drops (after its result is sent).
+    #[test]
+    fn the_decode_count_waits_for_running_decodes_only() {
+        let count = Arc::new(DecodeCount::default());
+        assert!(count.wait_idle(Duration::ZERO), "nothing runs");
+        let first = count.begin();
+        let second = count.begin();
+        assert!(!count.wait_idle(Duration::ZERO), "two decodes run");
+        drop(first);
+        assert!(!count.wait_idle(Duration::ZERO), "one decode still runs");
+        let waiter = {
+            let count = Arc::clone(&count);
+            std::thread::spawn(move || count.wait_idle(HANDSHAKE_LIMIT))
+        };
+        drop(second);
+        assert!(
+            waiter.join().expect("waiter thread"),
+            "the last guard wakes the waiter"
+        );
+        assert!(count.wait_idle(Duration::ZERO));
+    }
+
+    /// A runtime's `wait_for_decodes` returns once a finished read's decode has put its result
+    /// on the channel, so the next `try_recv` sees it.
+    #[test]
+    fn wait_for_decodes_returns_after_the_result_is_sent() {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let decodes = Arc::new(DecodeCount::default());
+        let ticket = Ticket {
+            level: LevelId(Guid::from_u128(7)),
+            cell: CellCoord::new(0, 0),
+            generation: 1,
+        };
+        let sink = CellSink::new(
+            tx,
+            ticket,
+            AssetId(Guid::from_u128(9)),
+            [0; 32],
+            CancelToken::default(),
+            Arc::clone(&decodes),
+        );
+        sink.finish(PakPayload::from(vec![1, 2, 3]));
+        assert!(decodes.wait_idle(HANDSHAKE_LIMIT), "the decode finished");
+        let result = rx
+            .try_recv()
+            .expect("the result is on the channel once the count is idle");
+        assert_eq!(result.ticket, ticket);
+        assert!(
+            matches!(result.outcome, CellOutcome::Failed(_)),
+            "three bytes are no cell blob"
+        );
     }
 }

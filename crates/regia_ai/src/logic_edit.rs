@@ -1192,6 +1192,30 @@ fn blame(doc: &LogicGraphDoc, chain: &RuleChain, err: &LogicGraphError) -> NodeI
 /// rule does not hide another's problems.
 #[must_use]
 pub fn validate(doc: &LogicGraphDoc, registry: Option<&BtTaskRegistry>) -> Vec<LogicIssue> {
+    validate_inner(doc, registry, None)
+}
+
+/// [`validate`] for a caller that knows which task paths exist without holding a game registry
+/// (the editor: built-in, engine and game-code tasks it found declared). With no non-empty
+/// `registry`, a task path that is neither built in, an integration action nor in `known_tasks`
+/// is an `unknown_task` error, not a warning. A non-empty `registry` is used as [`validate`] uses
+/// it, except that a rule failing only because it names a `known_tasks` path the registry lacks (a
+/// task written in the game code since the registry was built) is compiled again with that path
+/// known.
+#[must_use]
+pub fn validate_with_tasks(
+    doc: &LogicGraphDoc,
+    registry: Option<&BtTaskRegistry>,
+    known_tasks: &BTreeSet<String>,
+) -> Vec<LogicIssue> {
+    validate_inner(doc, registry, Some(known_tasks))
+}
+
+fn validate_inner(
+    doc: &LogicGraphDoc,
+    registry: Option<&BtTaskRegistry>,
+    known_tasks: Option<&BTreeSet<String>>,
+) -> Vec<LogicIssue> {
     let mut issues = Vec::new();
     for id in doc.dangling() {
         let kind = doc.nodes.get(&id).map_or("node", |n| n.kind.name());
@@ -1230,12 +1254,24 @@ pub fn validate(doc: &LogicGraphDoc, registry: Option<&BtTaskRegistry>) -> Vec<L
     }
     // Without a game registry (the editor), the integration actions are known as the built-ins are
     // (ADR-10294); every other task path stays an `unknown_task` warning.
-    let unchecked = registry.is_none_or(BtTaskRegistry::is_empty);
+    // With a list of known task paths, every task path is checked: an unknown one is an error.
+    let unchecked = registry.is_none_or(BtTaskRegistry::is_empty) && known_tasks.is_none();
+    // A non-empty registry plus known paths: a rule naming a known path the registry lacks is
+    // compiled again against stand-ins for the registry's paths and the known ones.
+    let widened = match (registry, known_tasks) {
+        (Some(r), Some(known)) if !r.is_empty() => Some(crate::logic::known_task_registry(
+            r.task_paths().chain(known.iter().map(String::as_str)),
+        )),
+        _ => None,
+    };
     let stubs;
     let registry = match registry {
         Some(r) if !r.is_empty() => r,
         _ => {
-            stubs = crate::logic::integration_stub_registry();
+            stubs = match known_tasks {
+                Some(known) => crate::logic::known_task_registry(known.iter().map(String::as_str)),
+                None => crate::logic::integration_stub_registry(),
+            };
             &stubs
         }
     };
@@ -1277,7 +1313,14 @@ pub fn validate(doc: &LogicGraphDoc, registry: Option<&BtTaskRegistry>) -> Vec<L
             rules: vec![rule.clone()],
             ..LogicGraphDef::new()
         };
-        if let Err(err) = LogicGraph::compile(&single, registry) {
+        let mut result = LogicGraph::compile(&single, registry).map(drop);
+        if let (Err(LogicGraphError::UnknownTask { task, .. }), Some(widened), Some(known)) =
+            (&result, &widened, known_tasks)
+            && known.contains(task)
+        {
+            result = LogicGraph::compile(&single, widened).map(drop);
+        }
+        if let Err(err) = result {
             let unregistered = matches!(err, LogicGraphError::UnknownTask { .. }) && unchecked;
             issues.push(LogicIssue {
                 code: err.reason(),

@@ -21,6 +21,8 @@ render-out's writer threads). The run is also the background task `render_movie`
 **Preview in level** (its values go back first), so the edit-world preview never fights the job's player.
 The editor's loaded shot list pauses only after the render job starts. It resumes when the job completes,
 fails, or is cancelled if it was playing before the run; an already paused list stays paused.
+Resume puts the playing bit back on the clock where the pause left it, so a non-looping list already
+on its last frame stays there instead of starting again at the beginning.
 A refused start leaves shot playback unchanged.
 
 The job has one take named `movie`, the game UI off, and a binding table so it plays the sequence itself: the
@@ -36,18 +38,19 @@ written.
 
 - `editor.render_movie { sequence, out?, format?, start?, end?, width?, height?, fps?, dry_run? }` (needs
   `edit_scene`) starts the run the dialog's **Render** starts and returns `{ task, job, job_text, frames, out,
-  state }`: `job` is the render-out job id (`render.out_progress { job }` reads it too), `job_text` the
+  state, unsaved }`: `job` is the render-out job id (`render.out_progress { job }` reads it too), `job_text` the
   `.render_job.ron` it runs, `frames` the frames it renders. `start` is the first timeline frame (default 0) and
   `end` the frame after the last (default: the end of the sequence). With `dry_run: true` it checks the settings
-  and returns `{ dry_run, job_text }` without starting anything.
+  and returns `{ dry_run, job_text, unsaved }` without writing any snapshot or starting anything; `unsaved: true`
+  means `job_text` names a snapshot that is not on disk yet.
 - `editor.render_movie_status` (read-only) returns `{ task, job, state, frame, frames, first_hash, manifest, error,
-  sequence, out, format }`; `state` is `idle`, `running`, `done`, `cancelled` or `failed`, and `first_hash` the
-  first delivered frame's hash (the render-out's, hex).
+  sequence, rendered_sequence, unsaved, out, format }`; `state` is `idle`, `running`, `done`, `cancelled` or
+  `failed`, and `first_hash` the first delivered frame's hash (the render-out's, hex).
 - Progress: each frame the job delivers and its end add a `render_movie` record to `events.read`, whose `data` is
   the status above.
 - Cancel: `editor.cancel_task { id: "render_movie" }` (the dialog's Cancel).
 
-Sending `job_text` to `render.out_job` renders the same frames with the same hashes.
+For a started run, sending `job_text` to `render.out_job` renders the same frames with the same hashes.
 
 ```json
 {"method": "editor.render_movie", "params": {"sequence": "assets/cine/intro.seq.ron", "out": "renders/intro", "width": 1280, "height": 720, "fps": 24}}

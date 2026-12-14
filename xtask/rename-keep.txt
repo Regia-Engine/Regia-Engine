@@ -69,6 +69,8 @@ keep-content crates/regia_editor/tests/headless_editor.rs
 keep-content crates/regia_framework/tests/ragdoll_stepping.rs
 keep-content crates/regia_agent/tests/agent_dir_without_project.rs
 keep-content crates/regia_render/tests/pipeline_cache_from_parts.rs
+keep-content crates/regia_editor/src/large_project_soak.rs
+keep-content crates/regia_framework/tests/feedback_unsaved_pipeline_cache.rs
 keep-content xtask/src/walkthrough.rs
 # Project names still read for one release (`brand::LEGACY_MANIFEST_FILE`, `LEGACY_PROJECT_STATE_DIR`):
 # the old manifest, the old state / cache directory and its scratch-file prefix.

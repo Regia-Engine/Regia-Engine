@@ -4,9 +4,9 @@ The editor's **Create** menu places one entity at the viewport's focus point (th
 selects it and pushes one undo step: **Shape ▸** a greybox primitive, or one of the placeable
 actors **Player start**, **Trigger volume**, **Point light**, **Spot light**, **Directional light**,
 **Camera**, **Reflection capture**, **Audio emitter**, **Rect light**, **Tube light**, **Decal**,
-**Post-process volume**, **Spline**, **Nav link** and **Smart object**. An agent does the same with `editor.create_entity`; both
+**Post-process volume**, **Spline**, **Nav link**, **Smart object**, **Water plane** and **Fog volume**. An agent does the same with `editor.create_entity`; both
 paths call `regia_editor::shapes::create_kind`, so the menu and the method make the same entity.
-Spec 19 § 2 and § 3, ADR-7468, ADR-7592, ADR-7741.
+Spec 19 § 2 and § 3, ADR-7468, ADR-7592, ADR-7741, ADR-12507.
 
 ## `editor.create_entity`
 
@@ -26,11 +26,13 @@ Params: `kind` (required), `translation` (`[x, y, z]`; default the focus point).
 | `spline` | A `regia_scene::spline::Spline` of two points at local X −2 and +2 (an empty spline draws nothing and has no curve to edit); every other field is the default. |
 | `nav_link` | A default `regia_nav::NavLinkAnchor`: lands 2 m ahead along local −Z, both ways, jump. Moving or turning the entity moves the link. |
 | `smart_object` | A default `regia_ai::SmartObject` with no definition (name a `.smartobject.ron` in the Inspector; slots are child entities). |
+| `water_plane` | A still `regia_terrain::water_body::WaterBody` plane, 10 x 10 m (`half_extent` 5), the default `WaterLook`, centered on the entity's translation. The shape is in world space: moving the entity afterwards does not move the water; edit the shape's `center` in the Inspector. |
+| `fog_volume` | A default `regia_render::FogVolumeComponent`: a 4 m box (`half_extents` 2) of density 0.05 around the entity. The box follows the entity's translation and scale (axis-aligned: rotation is ignored); a sphere's radius takes the largest scale axis. |
 | `cuboid`, `sphere`, `capsule`, `cylinder`, `cone`, `conical_frustum`, `plane`, `torus`, `tetrahedron`, `ramp`, `prism` | The default primitive shape (Create ▸ Shape). |
 
 Each new entity is named after its entry (`Audio emitter`, `Post-process volume`, ...), and the menu and the method
-save the same level bytes (the new-entry rows of `shapes::tests`). There is no entry for a water plane or a fog
-volume yet: neither is a saved entity component (ADR-7741), so `water_plane` and `fog_volume` are unknown kinds.
+save the same level bytes (the new-entry rows of `shapes::tests`). `WaterBody` and `FogVolumeComponent` are reflected
+scene components since scene format v16, so a saved level keeps both (ADR-12507).
 
 Returns `{ entity, guid, kind, name, undo_depth }`. An unknown kind is refused with `data.reason`
 `create_unknown_kind` (the message lists the kinds).

@@ -249,3 +249,14 @@ cargo run --release -p regia_terrain --example water_ocean_cost -- --grids 128,2
 `WaterPlugin` does all of this. If you drive `FrameRenderer` yourself, install `WaterRenderer::layer()` as
 for any water and register `WaterRenderer::ocean_pass()` with `FrameRenderer::register_pass`. Without the
 pass the layer still evolves the maps; only the `render.graph` row is missing.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+water.ocean
+water.ocean_check
+water.ocean_cost {"frames": 32, "grids": [256, 512, 1024]}
+```

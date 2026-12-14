@@ -1428,3 +1428,23 @@ mod agent_checks {
         assert!(client.failed(graph).is_empty());
     }
 }
+
+/// KI-ED-077: every task path `AiPlugin` and the bridge register is one the editor knows without
+/// running them (a built-in, an integration template or `regia_ai::logic::ENGINE_TASKS`), and every
+/// `ENGINE_TASKS` path is registered.
+#[cfg(all(feature = "client", feature = "lua"))]
+#[test]
+fn ki_ed_077_the_editor_task_list_matches_the_registered_bridge_tasks() {
+    use regia::ai::logic::{BUILTIN_TASKS, ENGINE_TASKS, INTEGRATION_ACTIONS};
+    let app = app();
+    let registry = app.world().resource::<BtTaskRegistry>();
+    for path in registry.task_paths() {
+        let known = BUILTIN_TASKS.contains(&path)
+            || INTEGRATION_ACTIONS.iter().any(|t| t.task == path)
+            || ENGINE_TASKS.iter().any(|(t, _)| *t == path);
+        assert!(known, "{path} is registered but the editor does not list it");
+    }
+    for (path, _) in ENGINE_TASKS {
+        assert!(registry.task_paths().any(|p| p == path), "{path} is registered");
+    }
+}

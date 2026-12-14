@@ -211,6 +211,7 @@ Codes are in `error.data.code`.
 | `pie_process_no_project` | Separate processes: no project is open. |
 | `pie_process_no_level` | Separate processes: no level is open. |
 | `pie_process_offline` | Separate processes started while the mode is `offline`. |
+| `pie_process_level_dir` | Separate processes with a default or picked `.level.d` directory level as the play target (ADR-13224); the play copy is one file. The `play_level_*` reasons of [the play target](pie-modes.md#play-target-open-default-or-picked-level) can also stop the start. |
 | `pie_process_spawn_failed` | A process could not start, or the listen session could not host. |
 | `pie_process_io` | The play copy, the server directory or an ephemeral port could not be prepared. |
 
@@ -314,7 +315,21 @@ endpoint it advertises in `build/pie/<session>/agent/<role>/`, as the Profiler's
   **Slower** / **Faster** (`play.set_time_scale` through 0.1, 0.25, 0.5, 1, 2, 4 and 8), **Mute**
   (`play.mute`);
 - forwards input while the picture has keyboard focus (`play.inject_input`): every key (Tab and the arrows
-  included), pointer moves, buttons and the wheel over the picture, with positions in the process's own pixels.
+  included), pointer moves, buttons and the wheel over the picture, with positions in the process's own pixels,
+  and the machine's gamepads (ADR-13224).
+
+**Gamepads.** The clients a tab shows start with `REGIA_GAMEPADS=off`, so they do not read the machine's pads
+themselves. While a tab is open the editor reads them and forwards their changes to the process whose picture
+has keyboard focus, as `gamepad_connect`, `gamepad_button`, `gamepad_axis` and `gamepad_disconnect` events
+(injected pads 0 to 15, in the order the pads appeared). When the focus moves to another tab, the tab that had
+the pads is sent a release of every held button and every moved axis, and the new one is told about every pad;
+with no picture focused the pads go nowhere. Clients started in their own window (**Windowed** or **Pop out**)
+read the pads themselves, as before.
+
+**Sound.** The clients a tab shows start with their sound on but muted (`REGIA_PLAY_MUTED=1`). One tab is
+*heard*: the one whose picture has keyboard focus, or with none focused the one heard last (the first open tab at
+the start). Its process is unmuted unless its toolbar **Mute** is checked; every other tab's process is muted.
+The answer's `heard` says which tab that is.
 
 The picture is a focusable widget: click it or reach it with Tab. **Shift+F1** gives the keyboard back to the
 editor (the release key of in-process play). The editor frame never waits on the network; a process that is not
@@ -357,7 +372,7 @@ check that a step or a key arrived.
 
 The answer is the tab's state: `{ process, open, process_running, link, message, frame, width, height,
 latency_ms, frames_received, frame_error, commands_done, last_reply, last_error, paused, speed, muted,
-input_focus, forwarded }`; for a process with no open tab `{ process, open: false, process_running }`.
+input_focus, forwarded, heard }`; for a process with no open tab `{ process, open: false, process_running }`.
 Commands are queued and answered in order; `commands_done` counts the answers and `last_reply` /
 `last_error` hold the last one, so a caller waits for `commands_done` to grow instead of sleeping.
 
@@ -391,3 +406,61 @@ Commands are queued and answered in order; `commands_done` counts the answers an
   shared-memory ring was measured against it and not needed at the tab's rate (ADR-7831).
 - Sound in the tab: the dev clients still start with `REGIA_AUDIO=off` (a popped-out one too), so **Mute**
   matters for a game that turns its audio on anyway; the tab does not play the process's sound.
+
+## Packet view (ADR-13396)
+
+The play world journals every network frame it sends and receives while an in-process PIE session runs:
+its connection (peer), direction, channel, frame kind and size in bits. The editor keeps the newest 512 frames
+(the play world's journal keeps 256). The **Packets** section of the Net tab lists them, filtered by connection,
+direction and entity. Clicking a row opens that frame as a tree of its fields, each with its size in bits. A
+parent's bits are exactly the sum of its children. Message and state-record nodes name their entity. Under the
+list, a per-entity table counts message calls, state records, bits and frames across the kept frames. Capture
+on/off and Clear are view state: nothing goes on the undo stack. A new session starts with an empty journal.
+
+Frame kinds: `tick`, `unreliable_messages`, `client_messages`, `ack`, `input`, `input_ack`, `state`,
+`state_entropy`, `unordered_messages`, `pause`, `unknown`. Tree fields: `frame`, `tag`, `tick`, `seq`,
+`count`, `message`, `message_type`, `has_target`, `target`, `length`, `payload`, `section`, `record`,
+`record_id`, `record_bits`, `record_kind` (`spawn`, `repeat_spawn`, `update`, `far_update`), `body`, `flags`,
+`coded`, `decoded`, `resync`, `resync_id`, `undecoded`, `padding`. The `decoded` node of an entropy-coded state
+frame shows the records before coding, so its bits are not part of the frame's total.
+
+| Method | Params | Returns |
+|---|---|---|
+| `editor.pie_net_packets` | `peer` (integer, optional: one connection), `entity` (integer net id, optional: frames carrying a message targeted at it or a state record about it), `direction` (`sent` or `received`, optional), `limit` (integer, default 100) | `{ running, capture, last_seq, kept, total, count, packets: [{ seq, frame, peer, direction, channel, kind, bits, entities }], entities: [{ entity, calls, records, bits, packets }] }`, newest first; `total` counts every kept frame matching the filters, `count` the frames answered |
+| `editor.pie_net_packet` | `seq` (integer, required: a number from `editor.pie_net_packets`) | `{ seq, frame, peer, direction, channel, kind, bits, entities: [{ entity, calls, records, bits }], tree: { field, bits, value?, entity?, children? } }` |
+| `editor.pie_net_packet_capture` | `on` (boolean, required: `true` records frames, `false` stops), `clear` (boolean, optional, default false: also drop the kept frames) | `{ capture, kept }` |
+
+```json
+{ "method": "editor.pie_net_packets", "params": { "direction": "sent", "entity": 7, "limit": 20 } }
+{ "method": "editor.pie_net_packet", "params": { "seq": 1532 } }
+```
+
+How to check a result: in `editor.pie_net_packet`, `tree.bits` equals `bits`, and each node's `children` add
+up to its own `bits` (a `decoded` child is left out of that sum). An entity's bandwidth is its `entities[]` row in `editor.pie_net_packets` (`bits` over the
+kept frames, `calls` messages targeted at it, `records` state records about it).
+
+### Packet view errors
+
+| Code | Meaning |
+|---|---|
+| `pie_net_packets_direction` | `direction` is not `sent` or `received`. |
+| `pie_net_packet_unknown` | `seq` is not one of the kept frames (it is older than the newest 512, or the journal was cleared). |
+
+### Packet view: not built
+
+- Separate-process sessions: the journal is read from the in-process play world only.
+- Names of message types and component fields inside a payload or a state-record body: the tree shows their
+  sizes and the entity, not the game's field names.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+net.stats
+net.traffic
+play.frame {"max_height": 360, "max_width": 640}
+play.mute {"muted": true}
+editor.pie_net_packet_capture {"on": true}
+```

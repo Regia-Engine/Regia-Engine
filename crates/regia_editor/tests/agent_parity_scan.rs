@@ -58,9 +58,7 @@ struct KnownGap {
 ///
 /// The fracture support plane's clear has its agent path (`editor.fracture_panel_set` takes
 /// `{ below_y: null }`). The Rig Graph panel has no agent methods or allowlist rows yet; its
-/// controls wait for the `riggraph.*` methods (ADR-10810). The Modeling mode's tool strip
-/// (ADR-10879) has no agent path yet; its buttons and typed values wait for the `editor.model_*`
-/// methods (ADR-11458).
+/// controls wait for the `riggraph.*` methods (ADR-10810).
 const KNOWN_GAPS: &[KnownGap] = &[
     KnownGap {
         file: "rig_graph_panel/panel.rs",
@@ -153,26 +151,44 @@ const KNOWN_GAPS: &[KnownGap] = &[
         follow_up: FOLLOW_RIG_GRAPH,
     },
     KnownGap {
-        file: "modeling.rs",
-        text: "if ui.selectable_label(select == m, m.id()).clicked() {",
-        follow_up: FOLLOW_MODELING,
+        file: "anim/dynamics_panel.rs",
+        text: ".checkbox(&mut wind.enabled, \"Enabled\")",
+        follow_up: FOLLOW_DYN_WIND,
     },
     KnownGap {
-        file: "modeling.rs",
-        text: ".selectable_label(mode.tool == t, t.title())",
-        follow_up: FOLLOW_MODELING,
+        file: "anim/dynamics_panel.rs",
+        text: ".checkbox(",
+        follow_up: FOLLOW_DYN_BODY,
     },
     KnownGap {
-        file: "modeling.rs",
-        text: ".button(\"Apply\")",
-        follow_up: FOLLOW_MODELING,
+        file: "anim/dynamics_panel.rs",
+        text: ".checkbox(",
+        follow_up: FOLLOW_DYN_BODY,
+    },
+    KnownGap {
+        file: "anim/dynamics_panel.rs",
+        text: ".selectable_label(",
+        follow_up: FOLLOW_DYN_JOINT,
+    },
+    KnownGap {
+        file: "anim/dynamics_panel.rs",
+        text: ".selectable_label(",
+        follow_up: FOLLOW_DYN_JOINT,
+    },
+    KnownGap {
+        file: "anim/dynamics_panel.rs",
+        text: ".selectable_label(",
+        follow_up: FOLLOW_DYN_JOINT,
     },
 ];
 
-/// The follow-up of the Modeling mode's tool strip `gap` rows (spec 127-polygon-modeling, ADR-10879): the
-/// strip drives the same `ModelKey` path as the keys, and its `editor.model_*` methods come with the agent change.
-const FOLLOW_MODELING: &str = "lane v08-pmodel-agent (spec 127-polygon-modeling § 11): the editor.model_* methods \
-     (select mode, tool, typed values, apply); reclassify when it merges";
+/// Follow-up for dynamics winds that have no update method.
+const FOLLOW_DYN_WIND: &str =
+    "editor.anim_dynamics_set_wind for an existing wind (enabled, strength, turbulence)";
+/// Follow-up for dynamics body props that have no update method.
+const FOLLOW_DYN_BODY: &str = "editor.anim_dynamics_set_body for props of an existing body (collisions, gravity, density, damping, restitution)";
+/// Follow-up for joint and articulation axis motion that has no update method.
+const FOLLOW_DYN_JOINT: &str = "editor.anim_dynamics_set_joint for limits of an existing joint; articulation links need editor.anim_dynamics_set_articulation";
 
 /// The follow-up of the Rig Graph panel's `gap` rows.
 const FOLLOW_RIG_GRAPH: &str =

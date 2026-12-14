@@ -7,9 +7,12 @@
 
 use std::process::ExitCode;
 
+#[cfg(not(target_os = "android"))]
 use regia::prelude::*;
+#[cfg(not(target_os = "android"))]
 use third_person::ThirdPersonSample;
 
+#[cfg(not(target_os = "android"))]
 fn flag(args: &[String], name: &str) -> Result<Option<u64>, String> {
     match args.iter().position(|a| a == name) {
         None => Ok(None),
@@ -21,11 +24,13 @@ fn flag(args: &[String], name: &str) -> Result<Option<u64>, String> {
 }
 
 /// Presence flag (`--split`).
+#[cfg(not(target_os = "android"))]
 fn flag_present(args: &[String], name: &str) -> bool {
     args.iter().any(|arg| arg == name)
 }
 
 /// String-valued flag (`--screenshot PATH`).
+#[cfg(not(target_os = "android"))]
 fn flag_str(args: &[String], name: &str) -> Result<Option<String>, String> {
     match args.iter().position(|a| a == name) {
         None => Ok(None),
@@ -37,6 +42,7 @@ fn flag_str(args: &[String], name: &str) -> Result<Option<String>, String> {
 }
 
 /// Screenshot/exit plan for automated runs (render_lab's proven pattern).
+#[cfg(not(target_os = "android"))]
 #[derive(Resource, Clone, Default)]
 struct CapturePlan {
     exit_after_frames: u64,
@@ -44,10 +50,12 @@ struct CapturePlan {
 }
 
 /// Set when the screenshot PNG has been written.
+#[cfg(not(target_os = "android"))]
 #[derive(Resource, Default)]
 struct ScreenshotTaken(std::sync::Arc<std::sync::atomic::AtomicBool>);
 
 /// `Last`: frame counting, screenshot capture and exit.
+#[cfg(not(target_os = "android"))]
 #[tracing::instrument(skip_all, target = "third_person", name = "frame_tick")]
 fn frame_tick(
     time: Res<Time>,
@@ -100,6 +108,7 @@ fn frame_tick(
 
 /// PNG encode without the `image` crate (samples may not depend on it; the agent protocol
 /// uses the same `png` crate internally).
+#[cfg(not(target_os = "android"))]
 fn encode_png(image: &regia_render::CapturedImage, path: &std::path::Path) -> Result<(), String> {
     let mut bytes = Vec::new();
     {

@@ -20,7 +20,9 @@ The same split holds for the HUD list. `Draw2d::draw_for_window(window)` returns
 
 `OverlayDraw::draw_for_window(window, ...)` is the per-window draw. The default ignores the window and calls `draw`. The draw2d overlay overrides it: it draws that window's handed-over list, or nothing when the window has no list. It does not draw another window's list, and it does not draw the unscoped list in that call.
 
-The window loop still calls `OverlayDraw::draw` once per window. The call is `record_overlay_on` inside `render_windows` in `crates/regia_render/src/surface.rs` (the loop already has the window entity). Until that call passes the entity into `draw_for_window`, the unscoped list is still painted on every window, and a per-window list is not painted. `frame.rs` is not the submit site and is not edited.
+`OverlayDraw::draw_for_window_with_target(window, is_primary, ...)` extends `draw_for_window` with the optional frame target texture (so layers such as the runtime UI's backdrop blur keep receiving the target) and the primary-window flag (ADR-13679). Its default delegates to `draw_for_window`. The window loop (`render_windows` in `crates/regia_render/src/surface.rs`), frame-generation present (`crates/regia_render/src/surface/frame_gen_present.rs`), and hidden/occluded offscreen window captures (`HiddenCapture` via `render_views_offscreen_for_window` and `clear_to_pixels_format_for_window`) call `record_overlay_for_window`, passing `Draw2dWindowId::from_entity(entity)` and `is_primary`.
+
+`Draw2dPass` keeps an isolated `Draw2dLayer` per window. On the primary window it draws the unscoped list and then the primary window's per-window list; on secondary windows it draws only that window's per-window list (never the unscoped list or another window's list). Headless single-camera captures without a window entity (`FrameRenderer::render_offscreen_with_overlay`) continue to draw the unscoped list.
 
 The dirty-tile composite still runs every frame (ADR-8514). The frame under the HUD is new every frame, and the composite reads the painted tile runs.
 

@@ -20,7 +20,7 @@ use crate::gltf_normalize::{
 };
 use crate::gltf_settings::GltfImporterSettings;
 use crate::lod_classes::LodThresholdInputs;
-use crate::mesh_cook::{cook_mesh, pack_cooked_mesh};
+use crate::mesh_cook::{cook_mesh_with_remap, pack_cooked_mesh, scatter_attribute};
 use crate::texture_compress::{TextureCookError, TextureCookQuality};
 use crate::{Forward, ImportError};
 
@@ -71,6 +71,10 @@ pub struct GltfImportResult {
     /// `EXT_mesh_gpu_instancing`: each instanced node's parts and matrices (also written as the
     /// `prefab/instances` sub-asset), or `None` when the file has none (ADR-3016).
     pub instances: Option<PrefabInstanceSet>,
+    /// Authored second UV set (`TEXCOORD_1`) per cooked mesh sub-asset id, reordered to match the
+    /// cooked mesh's vertex order (empty/absent for primitives without `TEXCOORD_1`). Not part of
+    /// any cooked mesh format: consumed by the lightmap CLI (`--unwrap uv2`, SP-50).
+    pub mesh_uv2: HashMap<AssetId, Vec<[f32; 2]>>,
 }
 
 /// Import a `.gltf` or `.glb` from disk (supports external buffers and images).
@@ -1625,6 +1629,27 @@ fn import_document(
             id,
             type_path: "regia_asset::CookedModel".to_string(),
         });
+
+        // The read-only prefab of the whole model (ADR-12509 (5)): it names the model's id, and
+        // depends on it so a pak that ships the prefab ships the model.
+        let prefab = regia_asset::ModelPrefab::new(id);
+        let prefab_path = regia_asset::MODEL_PREFAB_SUB_PATH.to_string();
+        let prefab_id = crate::subasset_remap::sub_id(parent_id, &prefab_path);
+        let payload = prefab
+            .to_postcard()
+            .map_err(|e| ImportError::Gltf(e.to_string()))?;
+        sub_assets.push(GltfSubCook {
+            path: prefab_path.clone(),
+            id: prefab_id,
+            type_path: regia_asset::MODEL_PREFAB_TYPE_PATH.to_string(),
+            payload,
+            dependencies: vec![id],
+        });
+        meta_entries.push(SubAssetEntry {
+            path: prefab_path,
+            id: prefab_id,
+            type_path: regia_asset::MODEL_PREFAB_TYPE_PATH.to_string(),
+        });
     }
 
     let (lod_groups, lod_warnings) = crate::gltf_conventions::build_lod_groups_with(&lod_mesh_entries, lod);
@@ -1760,6 +1785,7 @@ fn import_document(
         collision,
         material_ids: material_names.iter().map(|(_, id)| *id).collect(),
         instances,
+        mesh_uv2: walk.mesh_uv2,
     })
 }
 
@@ -2334,7 +2360,7 @@ fn read_primitive(
     world: &[f32; 16],
     skin: Option<&SkinJointLayout>,
     target_names: &[String],
-) -> Result<CpuMesh, ImportError> {
+) -> Result<(CpuMesh, Vec<[f32; 2]>), ImportError> {
     let reader = primitive.reader(|buffer| {
         let idx = buffer.index();
         buffers.get(idx).map(|b| b.as_slice())
@@ -2359,6 +2385,10 @@ fn read_primitive(
     } else {
         vec![[0.0, 0.0]; positions_raw.len()]
     };
+    let uv2_raw: Vec<[f32; 2]> = match reader.read_tex_coords(1) {
+        Some(uv) => uv.into_f32().map(|t| [t[0], t[1]]).collect(),
+        None => Vec::new(),
+    };
     // Every attribute of a primitive has one entry per vertex (glTF 2.0 § 3.7.2.1): a short
     // `NORMAL` or `TEXCOORD_0` is an error naming it, not a mesh cut to the shorter list.
     for (attribute, count) in [("NORMAL", normals_raw.len()), ("TEXCOORD_0", uvs_raw.len())] {
@@ -2368,6 +2398,13 @@ fn read_primitive(
                 positions_raw.len()
             )));
         }
+    }
+    if !uv2_raw.is_empty() && uv2_raw.len() != positions_raw.len() {
+        return Err(ImportError::Gltf(format!(
+            "TEXCOORD_1 has {} entries for {} vertices",
+            uv2_raw.len(),
+            positions_raw.len()
+        )));
     }
     let mut indices: Vec<u32> = if let Some(idx) = reader.read_indices() {
         idx.into_u32().collect()
@@ -2425,7 +2462,7 @@ fn read_primitive(
     };
     mesh.tangents = generate_mikkt_tangents(&mesh)?;
     mesh.validate()?;
-    Ok(mesh)
+    Ok((mesh, uv2_raw))
 }
 
 /// Reads `JOINTS_0`/`WEIGHTS_0` (and `JOINTS_1`/`WEIGHTS_1` when present) into a [`CpuSkin`].
@@ -2873,6 +2910,8 @@ struct NodeWalk {
     /// Mesh sub-asset paths of the nodes the `meshes` option skipped (ADR-8376): reserved, so a
     /// later node of the same name keeps the path it has when nothing is skipped.
     skipped_paths: Vec<String>,
+    /// Authored `TEXCOORD_1` per cooked mesh sub-asset id (reordered with the cooked vertices).
+    mesh_uv2: HashMap<AssetId, Vec<[f32; 2]>>,
 }
 
 /// One cooked primitive and where it came from.
@@ -3076,14 +3115,21 @@ fn visit_node(
                 Some((layout, bake)) => (bake, Some(layout)),
                 None => (&world, None),
             };
-            let mut cpu = read_primitive(&primitive, buffers, bake, layout, target_names)?;
+            let (mut cpu, uv2_raw) = read_primitive(&primitive, buffers, bake, layout, target_names)?;
             if mesh_ctx.vertex_ao {
                 crate::gltf_settings::clamp_vertex_ao(&mut cpu.colors);
             }
             if mesh_ctx.eight_influences {
                 crate::gltf_settings::opt_into_eight_influences(&mut cpu, name);
             }
-            let cooked = cook_mesh(cpu);
+            let (cooked, remap, unique) = cook_mesh_with_remap(cpu);
+            let uv2 = if uv2_raw.is_empty() {
+                Vec::new()
+            } else if let Some(remap) = remap.as_deref() {
+                scatter_attribute(&uv2_raw, remap, unique)
+            } else {
+                uv2_raw
+            };
             // Authored LOD levels keep their own mesh; only LOD0 (or non-LOD meshes)
             // may receive generated LODs from cook settings.
             let pack_lods = match crate::gltf_conventions::parse_lod_name(name) {
@@ -3103,6 +3149,9 @@ fn visit_node(
                 prim_index,
             );
             let id = crate::subasset_remap::sub_id(parent_id, &sub_path);
+            if !uv2.is_empty() {
+                walk.mesh_uv2.insert(id, uv2);
+            }
             let sub_path_slot = sub_path.strip_prefix("mesh/").unwrap_or(&sub_path).to_string();
             let payload = packed
                 .to_postcard()
@@ -4229,5 +4278,138 @@ mod meta_axis_tests {
             (overridden + 1.0).abs() < 1e-5,
             "an explicit Convert overrides a Keep argument, nose z {overridden}"
         );
+    }
+}
+
+/// SP-50: the authored `TEXCOORD_1` sidecar (`GltfImportResult::mesh_uv2`).
+#[cfg(test)]
+mod texcoord1_tests {
+    use regia_asset::AssetId;
+
+    use crate::texture_compress::TextureCookQuality;
+    use crate::{Forward, ImportError, import_gltf_glb_bytes};
+
+    /// GLB: one upward quad with `TEXCOORD_0` and, when `uv2_count` is `Some(n)`, a `TEXCOORD_1`
+    /// accessor of `n` entries (fewer than the four positions when `n < 4`).
+    fn quad_with_uv2_glb(uv2_count: Option<usize>) -> Vec<u8> {
+        let corners = [
+            [0.0f32, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 0.0, 1.0],
+            [0.0, 0.0, 1.0],
+        ];
+        let uv = [[0.25f32, 0.25], [0.75, 0.25], [0.75, 0.75], [0.25, 0.75]];
+        let mut bin = Vec::new();
+        for p in corners {
+            for c in p {
+                bin.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+        for t in uv {
+            for c in t {
+                bin.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+        let uv2_len = uv2_count.map_or(0, |n| n * 8);
+        if let Some(n) = uv2_count {
+            for t in uv.iter().take(n) {
+                for c in t {
+                    bin.extend_from_slice(&c.to_le_bytes());
+                }
+            }
+        }
+        for i in [0u32, 2, 1, 0, 3, 2] {
+            bin.extend_from_slice(&i.to_le_bytes());
+        }
+        // Accessor and bufferView numbers shift by one when the TEXCOORD_1 stream is there.
+        let (idx_a, idx_v) = if uv2_count.is_some() { (3, 3) } else { (2, 2) };
+        let uv2_accessor = match uv2_count {
+            Some(n) => format!(r#",{{"bufferView":2,"componentType":5126,"count":{n},"type":"VEC2"}}"#),
+            None => String::new(),
+        };
+        let uv2_attribute = if uv2_count.is_some() {
+            r#","TEXCOORD_1":2"#
+        } else {
+            ""
+        };
+        let uv2_view = match uv2_count {
+            Some(n) => format!(r#",{{"buffer":0,"byteOffset":80,"byteLength":{}}}"#, n * 8),
+            None => String::new(),
+        };
+        let json = format!(
+            r#"{{"asset":{{"version":"2.0"}},"scene":0,"scenes":[{{"nodes":[0]}}],"nodes":[{{"mesh":0,"name":"Quad"}}],"meshes":[{{"primitives":[{{"attributes":{{"POSITION":0,"TEXCOORD_0":1{uv2_attribute}}},"indices":{idx_a},"mode":4}}]}}],"accessors":[{{"bufferView":0,"componentType":5126,"count":4,"type":"VEC3","min":[0.0,0.0,0.0],"max":[1.0,0.0,1.0]}},{{"bufferView":1,"componentType":5126,"count":4,"type":"VEC2"}}{uv2_accessor},{{"bufferView":{idx_v},"componentType":5125,"count":6,"type":"SCALAR"}}],"bufferViews":[{{"buffer":0,"byteOffset":0,"byteLength":48}},{{"buffer":0,"byteOffset":48,"byteLength":32}}{uv2_view},{{"buffer":0,"byteOffset":{},"byteLength":24}}],"buffers":[{{"byteLength":{}}}]}}"#,
+            80 + uv2_len,
+            bin.len(),
+        );
+        let mut json_bytes = json.into_bytes();
+        while !json_bytes.len().is_multiple_of(4) {
+            json_bytes.push(b' ');
+        }
+        let total = 12 + 8 + json_bytes.len() + 8 + bin.len();
+        let mut glb = Vec::new();
+        glb.extend_from_slice(&0x4654_6C67u32.to_le_bytes());
+        glb.extend_from_slice(&2u32.to_le_bytes());
+        glb.extend_from_slice(&(total as u32).to_le_bytes());
+        glb.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+        glb.extend_from_slice(b"JSON");
+        glb.extend_from_slice(&json_bytes);
+        glb.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+        glb.extend_from_slice(b"BIN\0");
+        glb.extend_from_slice(&bin);
+        glb
+    }
+
+    fn import(glb: &[u8]) -> Result<crate::GltfImportResult, ImportError> {
+        import_gltf_glb_bytes(
+            glb,
+            AssetId::new_random(),
+            Forward::Keep,
+            "linux",
+            TextureCookQuality::Low,
+        )
+    }
+
+    /// A `TEXCOORD_1` accessor with fewer entries than `POSITION` is an import error naming the
+    /// attribute (the rule every per-vertex attribute follows), never a UV2 stream cut short.
+    #[test]
+    fn a_short_texcoord1_is_an_import_error_naming_the_attribute() {
+        for n in [1usize, 3] {
+            let err = match import(&quad_with_uv2_glb(Some(n))) {
+                Err(err) => err,
+                Ok(_) => panic!("a TEXCOORD_1 of {n} entries must not import"),
+            };
+            let message = match err {
+                ImportError::Gltf(message) => message,
+                other => panic!("expected ImportError::Gltf, got {other:?}"),
+            };
+            assert!(
+                message.contains(&format!("TEXCOORD_1 has {n} entries for 4 vertices")),
+                "{message}"
+            );
+        }
+    }
+
+    /// One entry per primitive that authored `TEXCOORD_1`, as long as the cooked mesh's vertex
+    /// list; none without the attribute.
+    #[test]
+    fn mesh_uv2_registers_one_entry_per_primitive_with_texcoord1() {
+        let with = import(&quad_with_uv2_glb(Some(4))).expect("a full TEXCOORD_1 imports");
+        assert_eq!(with.mesh_uv2.len(), 1);
+        let uv2 = with.mesh_uv2.values().next().expect("one mesh_uv2 entry");
+        assert_eq!(uv2.len(), with.primary_mesh.vertex_count as usize);
+        assert_eq!(uv2.len(), 4);
+        // The same four authored pairs, moved to the cooked vertex order (bit-exact).
+        let bits = |p: &[f32; 2]| p.map(f32::to_bits);
+        let mut sorted: Vec<[u32; 2]> = uv2.iter().map(bits).collect();
+        sorted.sort();
+        let mut want: Vec<[u32; 2]> = [[0.25f32, 0.25], [0.75, 0.25], [0.75, 0.75], [0.25, 0.75]]
+            .iter()
+            .map(bits)
+            .collect();
+        want.sort();
+        assert_eq!(sorted, want);
+
+        let without = import(&quad_with_uv2_glb(None)).expect("no TEXCOORD_1 imports");
+        assert!(without.mesh_uv2.is_empty());
     }
 }

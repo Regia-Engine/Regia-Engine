@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Universal search (P-019, P-020, ADR-7766): one window (Ctrl+T, rebindable as the
 //! `search.everything` palette command, which is also the palette's first row) that searches
-//! assets, scene entities, palette commands (menu items included), settings and agent methods.
+//! assets, scene entities, palette commands (menu items included), settings and agent methods, and
+//! assets by meaning once the user turns meaning search on (`crate::meaning_search`, ADR-13135).
 //!
 //! Results are grouped by [`Provider`], each group with its match count. Prefix tokens limit the
 //! search to providers: `a:` assets, `e:` entities, `c:` commands, `s:` settings, `m:` agent
-//! methods (`e: lamp`, or attached: `e:lamp`); the window's provider toggles do the same. Filter
+//! methods, `d:` assets by meaning (`e: lamp`, or attached: `e:lamp`); the window's provider toggles
+//! do the same. The meaning provider takes part only while the preference
+//! `search.meaning.enabled` is on; named by `d:` while it is off, its group says so. Filter
 //! tokens go to the providers that understand them: `type:`/`t:`, `ext:` and `-word` to assets
 //! (the Content Browser's query, `crate::asset_search`), `kind:`, `tag:` and `type:<Component>` to
 //! entities (the Outliner's query). Commands, settings and methods match plain words only, so a
@@ -20,7 +23,12 @@
 //!
 //! Work is bounded per frame: a [`SearchRun`] examines at most [`PROVIDER_BUDGET`] candidates per
 //! editor frame across its providers and keeps the best [`GROUP_KEEP`] hits per provider; each
-//! examined candidate is one counted step ([`SearchRun::steps`]). A finished run costs nothing
+//! examined candidate is one counted step ([`SearchRun::steps`]), except an asset the meaning
+//! provider has no cached vector for, which counts
+//! [`EMBED_STEPS`](crate::meaning_search::EMBED_STEPS) steps (a frame may go past the budget by
+//! less than that). The meaning provider's `command` provider makes its vectors on a worker
+//! (ADR-13623): its group waits for a vector not made yet, says how far the worker got, and
+//! carries on in a later frame. A finished run costs nothing
 //! per frame. The agent surface is `editor.search` (`book/agents/universal-search.md`); saved
 //! searches are `crate::saved_searches`.
 
@@ -33,9 +41,11 @@ use regia_ecs::prelude::*;
 use regia_ui::fuzzy::fuzzy_match;
 use serde_json::{Value, json};
 
-use crate::asset_search::{AssetQuery, search_key};
+use crate::asset_search::{AssetFacts, AssetQuery, search_key};
 use crate::content_index::{ContentIndex, IndexedAsset};
+use crate::editor_layout::{LayoutRequest, LayoutRequests};
 use crate::kind_icons::SearchQuery;
+use crate::meaning_search::{Lookup, MeaningCache, MeaningJobs, MeaningSource};
 use crate::selection::{Selection, SelectionHistory, SelectionSnapshot};
 use crate::viewport::EditorCamera;
 use crate::viewport_agent::Handler;
@@ -44,6 +54,8 @@ use crate::viewport_agent::Handler;
 pub const PROVIDER_BUDGET: usize = 2048;
 /// Best hits kept per provider (the count still covers every match).
 pub const GROUP_KEEP: usize = 50;
+/// Providers ([`Provider::ALL`]); the length of the provider toggle arrays.
+pub const PROVIDER_COUNT: usize = 6;
 /// Rows the window shows per provider.
 pub const WINDOW_GROUP_ROWS: usize = 8;
 /// Project settings keys read from `Regia.toml`, at most.
@@ -62,19 +74,22 @@ pub enum Provider {
     Settings,
     /// Editor agent methods.
     Methods,
+    /// Assets by meaning (`crate::meaning_search`); only while the user turned it on.
+    Meaning,
 }
 
 impl Provider {
     /// Every provider, in result order.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; PROVIDER_COUNT] = [
         Self::Assets,
         Self::Entities,
         Self::Commands,
         Self::Settings,
         Self::Methods,
+        Self::Meaning,
     ];
 
-    /// The protocol id: `assets`, `entities`, `commands`, `settings`, `methods`.
+    /// The protocol id: `assets`, `entities`, `commands`, `settings`, `methods`, `meaning`.
     #[must_use]
     pub fn id(self) -> &'static str {
         match self {
@@ -83,6 +98,7 @@ impl Provider {
             Self::Commands => "commands",
             Self::Settings => "settings",
             Self::Methods => "methods",
+            Self::Meaning => "meaning",
         }
     }
 
@@ -95,6 +111,21 @@ impl Provider {
             Self::Commands => "Commands",
             Self::Settings => "Settings",
             Self::Methods => "Agent methods",
+            Self::Meaning => "Meaning",
+        }
+    }
+
+    /// The group heading in the editor's language ([`Self::title`] is the English text, which
+    /// the agent method reports).
+    #[must_use]
+    pub fn display_title(self) -> String {
+        match self {
+            Self::Assets => tr!("ed-universal-search-assets-title", "Assets"),
+            Self::Entities => tr!("ed-universal-search-entities-title", "Entities"),
+            Self::Commands => tr!("ed-universal-search-commands-title", "Commands"),
+            Self::Settings => tr!("ed-universal-search-settings-title", "Settings"),
+            Self::Methods => tr!("ed-universal-search-methods-title", "Agent methods"),
+            Self::Meaning => tr!("ed-universal-search-meaning-title", "Meaning"),
         }
     }
 
@@ -107,6 +138,7 @@ impl Provider {
             Self::Commands => "c:",
             Self::Settings => "s:",
             Self::Methods => "m:",
+            Self::Meaning => "d:",
         }
     }
 
@@ -254,8 +286,10 @@ pub struct ProviderGroup {
     pub total: usize,
     /// Whether every candidate was examined.
     pub done: bool,
-    /// Why the provider gave nothing (a query error, no project), if it says.
+    /// Why the provider gave nothing (a query error, no project), or how far its worker got.
     pub note: Option<String>,
+    /// Whether it waits for its provider's worker (the meaning provider's `command` provider).
+    pub waiting: bool,
 }
 
 /// The project settings keys of `Regia.toml` (dotted, sorted, at most 512).
@@ -311,6 +345,8 @@ struct Sources {
     asset_query: Option<AssetQuery>,
     entity_query: SearchQuery,
     project_keys: Arc<Vec<String>>,
+    meaning: Option<MeaningSource>,
+    meaning_facts: Option<Arc<[AssetFacts]>>,
 }
 
 /// One search in progress: [`Self::step`] examines candidates under a budget.
@@ -319,26 +355,37 @@ pub struct SearchRun {
     /// The query text.
     pub query: String,
     /// The provider toggles it ran with.
-    pub enabled: [bool; 5],
+    pub enabled: [bool; PROVIDER_COUNT],
     /// The split query.
     pub parsed: ParsedQuery,
     /// One group per provider the query reaches, in [`Provider::ALL`] order.
     pub groups: Vec<ProviderGroup>,
-    /// Candidates examined so far (each is one step).
+    /// Work steps so far (an uncached meaning vector costs [`crate::meaning_search::EMBED_STEPS`]).
     pub steps: u64,
     cursors: Vec<usize>,
     sources: Sources,
+    meaning_settings: crate::meaning_search::MeaningSettings,
 }
 
 impl SearchRun {
     /// Starts a search of `query` over the providers `enabled` allows (indexed like
     /// [`Provider::ALL`]). Copies the entity ids and takes the asset index's list (no component
-    /// reads, no file reads); `project_keys` are the `Regia.toml` keys.
+    /// reads, no file reads); `project_keys` are the `Regia.toml` keys. The meaning provider
+    /// reaches a query only while meaning search is on, or when `d:` names it.
     #[must_use]
-    pub fn start(world: &World, query: &str, enabled: [bool; 5], project_keys: Arc<Vec<String>>) -> Self {
+    pub fn start(
+        world: &World,
+        query: &str,
+        enabled: [bool; PROVIDER_COUNT],
+        project_keys: Arc<Vec<String>>,
+    ) -> Self {
         let parsed = ParsedQuery::parse(query);
+        let meaning = crate::meaning_search::settings(world);
         let reaches = |p: Provider| -> bool {
             if !enabled[p.index()] || (!parsed.only.is_empty() && !parsed.only.contains(&p)) {
+                return false;
+            }
+            if p == Provider::Meaning && !meaning.enabled && !parsed.only.contains(&p) {
                 return false;
             }
             if parsed.is_blank() {
@@ -362,6 +409,7 @@ impl SearchRun {
                 total: 0,
                 done: false,
                 note: None,
+                waiting: false,
             };
             match provider {
                 Provider::Assets => match AssetQuery::parse(&parsed.asset_text) {
@@ -387,6 +435,46 @@ impl SearchRun {
                         .map(|e| e.id())
                         .collect();
                 }
+                Provider::Meaning => {
+                    let index = world.get_resource::<ContentIndex>();
+                    match (meaning.enabled, meaning.model(), index) {
+                        (false, _, _) => {
+                            group.note = Some(tr!(
+                                "ed-universal-search-meaning-search-off",
+                                "Meaning search is off (Preferences, Search: Meaning search)"
+                            ));
+                        }
+                        (true, None, _) => {
+                            group.note = Some(tr!(
+                                "ed-universal-search-meaning-provider-unavailable",
+                                "Cannot run the meaning provider `{ $provider }`",
+                                provider = meaning.provider
+                            ));
+                        }
+                        _ if parsed.words.is_empty() => {
+                            group.note = Some(tr!(
+                                "ed-universal-search-describe-asset",
+                                "Describe the asset in words"
+                            ));
+                        }
+                        (true, Some(_), None) => {
+                            group.note = Some(tr!(
+                                "ed-universal-search-meaning-no-index",
+                                "No asset index (open a project)"
+                            ));
+                        }
+                        (true, Some(_), Some(index)) => {
+                            sources.meaning_facts = index.ready_facts();
+                            sources.meaning = crate::meaning_search::source_for(
+                                world,
+                                &meaning,
+                                &parsed.words.join(" "),
+                                index.assets(),
+                                sources.meaning_facts.clone(),
+                            );
+                        }
+                    }
+                }
                 _ => {}
             }
             groups.push(group);
@@ -400,6 +488,7 @@ impl SearchRun {
             steps: 0,
             cursors,
             sources,
+            meaning_settings: meaning,
         }
     }
 
@@ -409,28 +498,55 @@ impl SearchRun {
         self.groups.iter().all(|g| g.done)
     }
 
-    /// Examines up to `budget` candidates (providers in order); returns how many it examined.
+    /// Whether a provider waits for its worker (no step can examine it until the worker moves on).
+    #[must_use]
+    pub fn waiting(&self) -> bool {
+        self.groups.iter().any(|g| g.waiting && !g.done)
+    }
+
+    /// The facts the meaning provider read asset tags from when the run started.
+    #[must_use]
+    pub fn meaning_facts(&self) -> Option<&Arc<[AssetFacts]>> {
+        self.sources.meaning_facts.as_ref()
+    }
+
+    /// Whether the meaning provider takes part in this run with a source.
+    #[must_use]
+    pub fn has_meaning_source(&self) -> bool {
+        self.sources.meaning.is_some()
+    }
+
+    /// Examines candidates (providers in order) until `budget` steps are used; returns the steps
+    /// used. A candidate is one step, or [`EMBED_STEPS`](crate::meaning_search::EMBED_STEPS)
+    /// when the meaning provider computes its vector, so the last one may go past `budget`. A
+    /// group waiting for its worker gives up the rest of this call.
     pub fn step(&mut self, world: &World, budget: usize) -> usize {
         let mut used = 0;
         let words = self.parsed.words.join(" ");
         for g in 0..self.groups.len() {
             while used < budget && !self.groups[g].done {
                 let cursor = self.cursors[g];
-                let examined = match self.groups[g].provider {
-                    Provider::Assets => self.asset_step(g, cursor),
-                    Provider::Entities => self.entity_step(world, g, cursor),
-                    Provider::Commands => self.command_step(world, g, cursor, &words),
-                    Provider::Settings => self.setting_step(g, cursor, &words),
-                    Provider::Methods => self.method_step(g, cursor, &words),
+                let cost = match self.groups[g].provider {
+                    Provider::Assets => self.asset_step(g, cursor).then_some(1),
+                    Provider::Entities => self.entity_step(world, g, cursor).then_some(1),
+                    Provider::Commands => self.command_step(world, g, cursor, &words).then_some(1),
+                    Provider::Settings => self.setting_step(g, cursor, &words).then_some(1),
+                    Provider::Methods => self.method_step(g, cursor, &words).then_some(1),
+                    Provider::Meaning => match self.meaning_step(g, cursor) {
+                        MeaningStep::Cost(cost) => Some(cost),
+                        MeaningStep::Wait => break,
+                        MeaningStep::End => None,
+                    },
                 };
-                if !examined {
+                let Some(cost) = cost else {
                     let group = &mut self.groups[g];
                     group.done = true;
+                    group.waiting = false;
                     trim(&mut group.hits);
                     continue;
-                }
+                };
                 self.cursors[g] += 1;
-                used += 1;
+                used += cost;
                 if self.groups[g].hits.len() >= GROUP_KEEP * 4 {
                     trim(&mut self.groups[g].hits);
                 }
@@ -440,12 +556,19 @@ impl SearchRun {
         used
     }
 
-    /// Runs to the end with `budget` per call; returns the number of calls (editor frames).
+    /// Runs to the end with `budget` per call, or until every unfinished group waits for its
+    /// worker (it never blocks on one); returns the number of calls (editor frames).
     pub fn finish(&mut self, world: &World, budget: usize) -> u64 {
         let mut frames = 0;
         while !self.done() {
-            self.step(world, budget.max(1));
+            let used = self.step(world, budget.max(1));
             frames += 1;
+            if used == 0 && self.waiting() {
+                for group in self.groups.iter_mut().filter(|g| !g.done) {
+                    trim(&mut group.hits);
+                }
+                break;
+            }
         }
         frames
     }
@@ -588,6 +711,70 @@ impl SearchRun {
         true
     }
 
+    /// Compares the asset at `cursor` with the query: the steps it cost, a wait for the worker
+    /// (the group's note says how far it got), or the end (past the last asset, or the provider
+    /// failed and the note says why).
+    fn meaning_step(&mut self, g: usize, cursor: usize) -> MeaningStep {
+        let Some(source) = self.sources.meaning.as_ref() else {
+            return MeaningStep::End;
+        };
+        let compared = match source.compare(cursor) {
+            Lookup::Compared(compared) => compared,
+            Lookup::End => return MeaningStep::End,
+            Lookup::Pending => {
+                let (done, total) = source
+                    .job
+                    .as_ref()
+                    .map_or((0, 0), crate::meaning_search::MeaningJob::progress);
+                let group = &mut self.groups[g];
+                group.waiting = true;
+                group.note = Some(tr!(
+                    "ed-universal-search-meaning-computing",
+                    "Computing meaning: { $done } of { $total } assets",
+                    done = done,
+                    total = total
+                ));
+                return MeaningStep::Wait;
+            }
+            Lookup::Failed(reason) => {
+                let group = &mut self.groups[g];
+                group.note = Some(tr!(
+                    "ed-universal-search-meaning-failed",
+                    "The meaning provider failed: { $reason }",
+                    reason = reason
+                ));
+                return MeaningStep::End;
+            }
+        };
+        let group = &mut self.groups[g];
+        if group.waiting {
+            group.waiting = false;
+            group.note = None;
+        }
+        if compared.similarity >= crate::meaning_search::MIN_SIMILARITY {
+            let label = compared
+                .path
+                .rsplit('/')
+                .next()
+                .unwrap_or(&compared.path)
+                .to_owned();
+            self.push(
+                g,
+                Hit {
+                    label,
+                    detail: compared.path.clone(),
+                    item: SearchItem::Asset(compared.path),
+                    score: crate::meaning_search::score(compared.similarity),
+                },
+            );
+        }
+        MeaningStep::Cost(if compared.computed {
+            crate::meaning_search::EMBED_STEPS
+        } else {
+            1
+        })
+    }
+
     fn method_step(&mut self, g: usize, cursor: usize, words: &str) -> bool {
         let Some(&(name, description)) = method_list().get(cursor) else {
             return false;
@@ -614,6 +801,16 @@ impl SearchRun {
         }
         true
     }
+}
+
+/// What one step of the meaning provider did.
+enum MeaningStep {
+    /// Examined an asset at this many steps.
+    Cost(usize),
+    /// Waits for the worker; the group gives up the rest of the call.
+    Wait,
+    /// No more assets (or the provider failed).
+    End,
 }
 
 /// Sorts best first and keeps [`GROUP_KEEP`]. Ties go by label, except between two commands:
@@ -770,7 +967,6 @@ pub fn commit(world: &mut World, item: &SearchItem) -> String {
     world
         .get_resource_or_insert_with(SelectionHistory::default)
         .set_paused(false);
-    use crate::editor_layout::{LayoutRequest, LayoutRequests};
     match item {
         SearchItem::Entity(entity) => {
             if world.get_entity(*entity).is_err() {
@@ -800,22 +996,34 @@ pub fn commit(world: &mut World, item: &SearchItem) -> String {
                 LayoutRequests::push(world, LayoutRequest::Open(crate::shell::Panel::ProjectSettings));
                 format!("Project settings: {key}")
             } else {
-                world
-                    .get_resource_or_insert_with(crate::prefs_panel::PrefsPanelState::default)
-                    .query
-                    .clone_from(key);
-                let mut panel =
-                    world.get_resource_or_insert_with(crate::prefs_panel::PrefsPanelState::default);
-                panel.keymap_tab = false;
-                // Committed while Project Settings shows: the Preferences page comes up.
-                panel.project_tab = false;
-                panel.theme_tab = false;
-                LayoutRequests::push(world, LayoutRequest::Open(crate::shell::Panel::Preferences));
+                open_preferences_at(world, key);
                 format!("Preferences: {key}")
             }
         }
         SearchItem::Method(name) => format!("Agent method {name} (see book/agents)"),
     }
+}
+
+/// Opens the Preferences window's page with `query` in its search field (a view change: no undo
+/// entry, no preference changes).
+pub fn open_preferences_at(world: &mut World, query: &str) {
+    let mut panel = world.get_resource_or_insert_with(crate::prefs_panel::PrefsPanelState::default);
+    query.clone_into(&mut panel.query);
+    panel.keymap_tab = false;
+    // Opened while Project Settings or another tab shows: the Preferences page comes up.
+    panel.project_tab = false;
+    panel.theme_tab = false;
+    LayoutRequests::push(world, LayoutRequest::Open(crate::shell::Panel::Preferences));
+}
+
+/// What the meaning group's "Turn on in Preferences" button does while meaning search is off:
+/// opens Preferences at the meaning search settings and returns the status line.
+pub fn open_meaning_preferences(world: &mut World) -> String {
+    open_preferences_at(world, "search.meaning");
+    tr!(
+        "ed-universal-search-meaning-preferences-opened",
+        "Preferences: meaning search"
+    )
 }
 
 /// Opens an asset the editor can open without a panel's own state; else says where it is shown.
@@ -869,7 +1077,7 @@ pub struct UniversalSearch {
     /// The query text.
     pub query: String,
     /// Provider toggles, indexed like [`Provider::ALL`].
-    pub enabled: [bool; 5],
+    pub enabled: [bool; PROVIDER_COUNT],
     /// The highlighted row (flat index over the shown rows).
     pub selected: usize,
     /// The search for the current query.
@@ -898,7 +1106,7 @@ impl Default for UniversalSearch {
         Self {
             open: false,
             query: String::new(),
-            enabled: [true; 5],
+            enabled: [true; PROVIDER_COUNT],
             selected: 0,
             run: None,
             frames_worked: 0,
@@ -950,18 +1158,20 @@ impl UniversalSearch {
         Some(self.run.as_ref()?.groups.get(g)?.hits.get(h)?.item.clone())
     }
 
-    /// Restarts the search when the query or the toggles changed, then examines up to `budget`
-    /// candidates. Returns the candidates examined (0 once the search is done).
+    /// Restarts when the query, toggles or meaning preferences change, then examines candidates
+    /// under `budget` work steps. Returns the steps used (0 once the search is done).
     pub fn work(&mut self, world: &World, budget: usize) -> usize {
         let root = crate::mesh_source::project_root(world);
         if self.project_keys.as_ref().is_none_or(|(r, _)| *r != root) {
             let keys = root.as_deref().map(project_setting_keys).unwrap_or_default();
             self.project_keys = Some((root, Arc::new(keys)));
         }
-        let stale = self
-            .run
-            .as_ref()
-            .is_none_or(|r| r.query != self.query || r.enabled != self.enabled);
+        let stale = self.run.as_ref().is_none_or(|r| {
+            r.query != self.query
+                || r.enabled != self.enabled
+                || r.meaning_settings != crate::meaning_search::settings(world)
+                || (r.has_meaning_source() && !same_facts(r.meaning_facts(), world))
+        });
         if stale {
             let keys = self
                 .project_keys
@@ -983,6 +1193,19 @@ impl UniversalSearch {
             self.steps_total += used as u64;
         }
         used
+    }
+}
+
+/// Whether the content index's ready facts are still `facts` (a tag edit, or the facts worker
+/// finishing, restarts the meaning provider so its descriptions include the tags).
+fn same_facts(facts: Option<&Arc<[AssetFacts]>>, world: &World) -> bool {
+    let ready = world
+        .get_resource::<ContentIndex>()
+        .and_then(ContentIndex::ready_facts);
+    match (facts, ready.as_ref()) {
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+        (None, None) => true,
+        _ => false,
     }
 }
 
@@ -1025,6 +1248,12 @@ pub fn show(ctx: &egui::Context, world: &mut World, playing: bool) -> Option<Str
         return None;
     }
     crate::saved_searches::ensure_loaded(world);
+    if world.get_resource::<MeaningCache>().is_none() {
+        world.insert_resource(MeaningCache::default());
+    }
+    if world.get_resource::<MeaningJobs>().is_none() {
+        world.insert_resource(MeaningJobs::default());
+    }
     // egui may run a frame's UI twice: input, search work and previews happen once per frame.
     let frame = ctx.cumulative_frame_nr();
     let first_pass = search.last_frame != Some(frame);
@@ -1064,10 +1293,22 @@ pub fn show(ctx: &egui::Context, world: &mut World, playing: bool) -> Option<Str
         }
     }
     if first_pass {
+        // The meaning provider reads asset tags from the index's facts: their worker starts (or is
+        // polled) here, never a read in the frame.
+        if crate::meaning_search::settings(world).enabled {
+            let _span =
+                tracing::debug_span!(target: "regia_editor", "universal_search_meaning_facts").entered();
+            crate::meaning_search::index_facts(world, false);
+        }
         search.work(world, PROVIDER_BUDGET);
     }
-    if search.run.as_ref().is_some_and(|r| !r.done()) {
-        ctx.request_repaint();
+    if let Some(run) = search.run.as_ref().filter(|r| !r.done()) {
+        if run.waiting() {
+            // Waiting for the meaning provider's worker: look again a few times a second.
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        } else {
+            ctx.request_repaint();
+        }
     }
     let rows = search.rows();
     let before = search.selected;
@@ -1090,6 +1331,7 @@ pub fn show(ctx: &egui::Context, world: &mut World, playing: bool) -> Option<Str
         .cloned()
         .unwrap_or_default();
     let mut clicked_row = None;
+    let mut open_meaning_prefs = false;
     // An asset row previews its Content Browser thumbnail.
     let preview_texture = match search.selected_item() {
         Some(SearchItem::Asset(path)) => asset_preview_texture(world, ctx, &path),
@@ -1173,7 +1415,7 @@ pub fn show(ctx: &egui::Context, world: &mut World, playing: bool) -> Option<Str
                             .id(query_id)
                             .hint_text(tr!(
                                 "ed-universal-search-search-assets-entities-commands-settings",
-                                "Search assets, entities, commands, settings, methods (a: e: c: s: m:)"
+                                "Search assets, entities, commands, settings, methods, meaning (a: e: c: s: m: d:)"
                             ))
                             .desired_width(440.0),
                     );
@@ -1185,7 +1427,7 @@ pub fn show(ctx: &egui::Context, world: &mut World, playing: bool) -> Option<Str
                         for provider in Provider::ALL {
                             let mut on = search.enabled[provider.index()];
                             if ui
-                                .checkbox(&mut on, provider.title())
+                                .checkbox(&mut on, provider.display_title())
                                 .on_hover_text(tr!(
                                     "ed-universal-search-prefix-searches-only-these",
                                     "Prefix { $prefix } searches only these",
@@ -1204,15 +1446,32 @@ pub fn show(ctx: &egui::Context, world: &mut World, playing: bool) -> Option<Str
                     if run.groups.is_empty() {
                         ui.weak(tr!(
                             "ed-universal-search-type-to-search-or-start",
-                            "Type to search, or start with a: e: c: s: m: to list one provider"
+                            "Type to search, or start with a: e: c: s: m: d: to list one provider"
                         ));
                     }
                     let mut flat = 0;
                     for group in &run.groups {
                         let more = if group.done { "" } else { "+" };
-                        ui.strong(format!("{} ({}{more})", group.provider.title(), group.total));
+                        ui.strong(format!("{} ({}{more})", group.provider.display_title(), group.total));
                         if let Some(note) = &group.note {
                             ui.weak(note);
+                        }
+                        // While meaning search is off, its group offers the way to turn it on
+                        // (a focusable button: Tab reaches it, Enter or Space presses it).
+                        if group.provider == Provider::Meaning
+                            && !run.meaning_settings.enabled
+                            && ui
+                                .button(tr!(
+                                    "ed-universal-search-meaning-turn-on",
+                                    "Turn on in Preferences"
+                                ))
+                                .on_hover_text(tr!(
+                                    "ed-universal-search-meaning-turn-on-hint",
+                                    "Open Preferences at the meaning search settings"
+                                ))
+                                .clicked()
+                        {
+                            open_meaning_prefs = true;
                         }
                         for hit in group.hits.iter().take(WINDOW_GROUP_ROWS) {
                             let row = ui
@@ -1260,6 +1519,9 @@ pub fn show(ctx: &egui::Context, world: &mut World, playing: bool) -> Option<Str
         });
     }
     search.vocab = Some(vocab);
+    if open_meaning_prefs {
+        status = Some(open_meaning_preferences(world));
+    }
     if let Some(row) = clicked_row {
         search.selected = row;
         commit_item = search.selected_item();
@@ -1341,7 +1603,7 @@ pub fn providers_param(value: &Value) -> Result<Vec<Provider>, RpcError> {
         RpcError::new(
             INVALID_PARAMS,
             "bad_providers",
-            "`providers` must be an array of assets, entities, commands, settings, methods",
+            "`providers` must be an array of assets, entities, commands, settings, methods, meaning",
             "omit it to search every provider",
         )
     };
@@ -1388,7 +1650,7 @@ fn editor_search(world: &mut World, params: &Value) -> Result<Value, RpcError> {
             ));
         }
     };
-    let mut enabled = [true; 5];
+    let mut enabled = [true; PROVIDER_COUNT];
     if let Some(v) = params.get("providers").filter(|v| !v.is_null()) {
         let chosen = providers_param(v)?;
         enabled = Provider::ALL.map(|p| chosen.contains(&p));
@@ -1457,6 +1719,15 @@ fn editor_search(world: &mut World, params: &Value) -> Result<Value, RpcError> {
         index.ensure(Some(root.as_path()));
         world.insert_resource(index);
     }
+    if world.get_resource::<MeaningCache>().is_none() {
+        world.insert_resource(MeaningCache::default());
+    }
+    if world.get_resource::<MeaningJobs>().is_none() {
+        world.insert_resource(MeaningJobs::default());
+    }
+    if crate::meaning_search::settings(world).enabled {
+        crate::meaning_search::index_facts(world, false);
+    }
     let keys = crate::mesh_source::project_root(world)
         .map(|root| project_setting_keys(&root))
         .unwrap_or_default();
@@ -1511,11 +1782,22 @@ fn editor_search(world: &mut World, params: &Value) -> Result<Value, RpcError> {
             })
         })
         .collect();
+    let only: Vec<&'static str> = run.parsed.only.iter().map(|p| p.id()).collect();
+    let steps = run.steps;
+    // When the Search everything popup is open, reflect the query and results in it (ADR-13681).
+    if let Some(mut search) = world.get_resource_mut::<UniversalSearch>()
+        && search.open
+    {
+        search.query = query.clone();
+        search.enabled = enabled;
+        search.selected = 0;
+        search.run = Some(run);
+    }
     Ok(json!({
         "query": query,
-        "only": run.parsed.only.iter().map(|p| p.id()).collect::<Vec<_>>(),
+        "only": only,
         "providers": groups,
-        "steps": run.steps,
+        "steps": steps,
         "frames": frames,
         "budget": PROVIDER_BUDGET,
         "previewed": previewed,
@@ -1532,7 +1814,8 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
             tool: "search",
             description: "Universal search (the Ctrl+T window): one query over assets, level entities, palette commands \
                 (menu items included), settings (preferences and Regia.toml keys) and agent methods, results grouped \
-                by provider with counts. Prefix tokens a: e: c: s: m: limit the providers; type:/t:, ext: and -word \
+                by provider with counts, and assets by meaning while search.meaning.enabled is on (provider meaning, \
+                editor.meaning_search). Prefix tokens a: e: c: s: m: d: limit the providers; type:/t:, ext: and -word \
                 filter assets, kind:, tag: and type:<Component> filter entities. preview selects and frames an entity \
                 without an undo entry (cancel restores); commit does what Enter does in the window.",
             params: &[
@@ -1546,7 +1829,7 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                     name: "providers",
                     kind: "array",
                     required: false,
-                    description: "Provider ids to search (assets, entities, commands, settings, methods); default all.",
+                    description: "Provider ids to search (assets, entities, commands, settings, methods, meaning); default all.",
                 },
                 ParamSchema {
                     name: "limit",
@@ -1712,6 +1995,340 @@ mod tests {
             "assets/props/rock.glb"
         );
         assert_eq!(out["providers"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn meaning_provider_is_opt_in_and_ranks_by_meaning() {
+        use crate::editor_prefs::{EditorPreferences, PrefValue};
+        let mut world = World::new();
+        world.insert_resource(ContentIndex::from_listing(
+            None,
+            [
+                "assets/props/boulder_large.glb",
+                "assets/props/rocket_launcher.glb",
+                "assets/props/oil_lantern.glb",
+                "assets/audio/button_click.ogg",
+            ]
+            .map(String::from),
+        ));
+        world.insert_resource(EditorPreferences::default());
+        let out = call(&mut world, json!({ "query": "a huge rock" })).unwrap();
+        assert!(
+            group(&out, "meaning").is_null(),
+            "off by default: no meaning group"
+        );
+        let out = call(&mut world, json!({ "query": "d: a huge rock" })).unwrap();
+        let meaning = group(&out, "meaning");
+        assert_eq!(meaning["count"], 0);
+        assert!(
+            meaning["note"].as_str().unwrap().contains("off"),
+            "d: names the provider while it is off: {meaning}"
+        );
+        world
+            .resource_mut::<EditorPreferences>()
+            .set(crate::meaning_search::ENABLED_PREF, &PrefValue::Bool(true))
+            .unwrap();
+        let out = call(&mut world, json!({ "query": "a huge rock" })).unwrap();
+        let meaning = group(&out, "meaning");
+        assert_eq!(
+            meaning["hits"][0]["item"],
+            json!({ "type": "asset", "path": "assets/props/boulder_large.glb" })
+        );
+        assert_eq!(
+            meaning["count"], 1,
+            "only the boulder means a huge rock: {meaning}"
+        );
+        let out = call(
+            &mut world,
+            json!({ "query": "something to light a room", "providers": ["meaning"] }),
+        )
+        .unwrap();
+        assert_eq!(out["providers"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            group(&out, "meaning")["hits"][0]["item"]["path"],
+            "assets/props/oil_lantern.glb"
+        );
+        let cached = world.resource::<MeaningCache>().len();
+        assert_eq!(cached, 4, "each asset's vector is computed once and kept");
+        let out = call(&mut world, json!({ "query": "a: d: type:mesh rock" })).unwrap();
+        assert!(
+            group(&out, "meaning").is_null(),
+            "filter tokens are for the assets provider: {out}"
+        );
+    }
+
+    #[test]
+    fn meaning_provider_charges_cold_and_cached_work_against_frame_budget() {
+        use crate::editor_prefs::{EditorPreferences, PrefValue};
+        let mut world = World::new();
+        let mut prefs = EditorPreferences::default();
+        prefs
+            .set(crate::meaning_search::ENABLED_PREF, &PrefValue::Bool(true))
+            .unwrap();
+        world.insert_resource(prefs);
+        world.insert_resource(MeaningCache::default());
+        let candidates = 513;
+        world.insert_resource(ContentIndex::from_listing(
+            None,
+            (0..candidates).map(|i| format!("props/boulder_large_{i:04}.glb")),
+        ));
+        // An odd budget exercises the last cold candidate's permitted overshoot.
+        let budget = 7;
+        for cost in [crate::meaning_search::EMBED_STEPS, 1] {
+            let mut run = SearchRun::start(&world, "d: a huge rock", [true; PROVIDER_COUNT], Arc::default());
+            while !run.done() {
+                let used = run.step(&world, budget);
+                assert!(used < budget + cost);
+                assert!(used.is_multiple_of(cost));
+            }
+            assert_eq!(run.steps, (candidates * cost) as u64);
+            assert_eq!(run.groups.len(), 1);
+            assert_eq!(run.groups[0].total, candidates);
+            assert_eq!(run.groups[0].hits.len(), GROUP_KEEP);
+            assert_eq!(run.step(&world, budget), 0);
+            assert_eq!(world.resource::<MeaningCache>().len(), candidates);
+        }
+    }
+
+    #[test]
+    fn meaning_preference_changes_restart_an_open_search() {
+        use crate::editor_prefs::{EditorPreferences, PrefValue};
+        let mut world = World::new();
+        world.insert_resource(EditorPreferences::default());
+        world.insert_resource(MeaningCache::default());
+        world.insert_resource(ContentIndex::from_listing(
+            None,
+            ["props/boulder.glb", "props/pebble.glb"].map(String::from),
+        ));
+        let mut search = UniversalSearch {
+            query: "d: rock".to_owned(),
+            ..Default::default()
+        };
+        assert_eq!(search.work(&world, 1), 0);
+        assert!(world.resource::<MeaningCache>().is_empty());
+        world
+            .resource_mut::<EditorPreferences>()
+            .set(crate::meaning_search::ENABLED_PREF, &PrefValue::Bool(true))
+            .unwrap();
+        assert_eq!(search.work(&world, 1), crate::meaning_search::EMBED_STEPS);
+        assert_eq!(world.resource::<MeaningCache>().len(), 1);
+        world
+            .resource_mut::<EditorPreferences>()
+            .set(crate::meaning_search::ENABLED_PREF, &PrefValue::Bool(false))
+            .unwrap();
+        assert_eq!(search.work(&world, 1), 0);
+        assert_eq!(
+            world.resource::<MeaningCache>().len(),
+            1,
+            "no more embeddings after opt-out"
+        );
+        let run = search.run.as_ref().unwrap();
+        assert!(run.groups[0].hits.is_empty());
+        assert!(run.groups[0].note.as_ref().unwrap().contains("off"));
+    }
+
+    /// Every provider heading resolves through the editor's catalog: pseudo-localization changes
+    /// all six, not only the meaning provider's.
+    #[test]
+    fn provider_titles_are_localized() {
+        struct ResetL10n;
+        impl Drop for ResetL10n {
+            fn drop(&mut self) {
+                crate::l10n::with(|state| {
+                    let _ = state.localization_mut().set_pseudo(false);
+                    let _ = state.set_language(crate::l10n::SOURCE_LOCALE);
+                });
+            }
+        }
+        let _reset = ResetL10n;
+        for provider in Provider::ALL {
+            assert_eq!(
+                provider.display_title(),
+                provider.title(),
+                "{provider:?} in English"
+            );
+        }
+        crate::l10n::with(|state| {
+            let _ = state.set_language(crate::l10n::SOURCE_LOCALE);
+            let _ = state.localization_mut().set_pseudo(true);
+        });
+        for provider in Provider::ALL {
+            assert_ne!(
+                provider.display_title(),
+                provider.title(),
+                "{provider:?} must come from the catalog"
+            );
+        }
+    }
+
+    /// The meaning group's "Turn on in Preferences" shortcut opens the Preferences page at the
+    /// meaning search settings; it changes no preference and adds no undo entry.
+    #[test]
+    fn off_state_shortcut_opens_meaning_preference() {
+        use crate::editor_prefs::EditorPreferences;
+        let mut world = World::new();
+        world.insert_resource(EditorPreferences::default());
+        world.insert_resource(crate::command::UndoStack::default());
+        world.insert_resource(crate::prefs_panel::PrefsPanelState {
+            theme_tab: true,
+            project_tab: true,
+            ..Default::default()
+        });
+        let status = open_meaning_preferences(&mut world);
+        assert_eq!(status, "Preferences: meaning search");
+        let panel = world.resource::<crate::prefs_panel::PrefsPanelState>();
+        assert_eq!(panel.query, "search.meaning");
+        assert!(!panel.theme_tab && !panel.project_tab && !panel.keymap_tab);
+        assert!(
+            world
+                .resource::<LayoutRequests>()
+                .pending
+                .iter()
+                .any(|r| matches!(r, LayoutRequest::Open(crate::shell::Panel::Preferences))),
+            "the Preferences window opens"
+        );
+        assert!(!crate::meaning_search::settings(&world).enabled);
+        assert_eq!(world.resource::<crate::command::UndoStack>().undo_depth(), 0);
+    }
+
+    /// With the `command` provider the meaning group waits for the worker without blocking a
+    /// frame, shows its progress, and fills in once the vectors are made.
+    #[test]
+    fn command_provider_group_waits_and_reports_progress() {
+        use crate::editor_prefs::{EditorPreferences, PrefValue};
+        use crate::meaning_search::{
+            COMMAND_PREF, COMMAND_PROVIDER, ENABLED_PREF, EmbedRequest, EmbedRunner, PROVIDER_PREF,
+        };
+        let (release, gate) = std::sync::mpsc::channel::<()>();
+        let gate = Arc::new(std::sync::Mutex::new(gate));
+        let runner: EmbedRunner = Arc::new(move |request: &EmbedRequest| {
+            if request.kind == "assets" {
+                gate.lock()
+                    .unwrap()
+                    .recv()
+                    .map_err(|_| "released without an answer".to_owned())?;
+            }
+            Ok(request
+                .texts
+                .iter()
+                .map(|t| {
+                    if t.contains("boulder") || t.contains("rock") {
+                        vec![1.0, 0.0]
+                    } else {
+                        vec![0.0, 1.0]
+                    }
+                })
+                .collect())
+        });
+        let mut world = World::new();
+        let mut prefs = EditorPreferences::default();
+        prefs.set(ENABLED_PREF, &PrefValue::Bool(true)).unwrap();
+        prefs
+            .set(PROVIDER_PREF, &PrefValue::Text(COMMAND_PROVIDER.to_owned()))
+            .unwrap();
+        prefs
+            .set(COMMAND_PREF, &PrefValue::Text("embedder".to_owned()))
+            .unwrap();
+        world.insert_resource(prefs);
+        world.insert_resource(MeaningCache::default());
+        world.insert_resource(MeaningJobs::with_runner(runner));
+        world.insert_resource(ContentIndex::from_listing(
+            None,
+            [
+                "props/boulder_large.glb",
+                "props/oil_lantern.glb",
+                "audio/click.ogg",
+            ]
+            .map(String::from),
+        ));
+        // The agent method's run returns while the group waits, with the progress note.
+        let out = call(&mut world, json!({ "query": "d: a heavy rock" })).unwrap();
+        let meaning = group(&out, "meaning");
+        assert_eq!(meaning["count"], 0);
+        assert!(
+            meaning["note"]
+                .as_str()
+                .unwrap()
+                .contains("Computing meaning: 0 of 3"),
+            "{meaning}"
+        );
+        let mut run = SearchRun::start(&world, "d: a heavy rock", [true; PROVIDER_COUNT], Arc::default());
+        assert_eq!(run.step(&world, PROVIDER_BUDGET), 0);
+        assert!(run.waiting() && !run.done());
+        assert!(run.groups[0].waiting);
+        assert_eq!(
+            world.resource::<MeaningJobs>().started(),
+            1,
+            "the run reuses the worker"
+        );
+        release.send(()).unwrap();
+        let job = run.sources.meaning.as_ref().unwrap().job.clone().unwrap();
+        assert!(job.wait(std::time::Duration::from_secs(30)));
+        run.finish(&world, PROVIDER_BUDGET);
+        assert!(run.done() && !run.waiting());
+        let group = &run.groups[0];
+        assert!(!group.waiting && group.note.is_none(), "{:?}", group.note);
+        assert_eq!(group.total, 1);
+        assert!(
+            matches!(&group.hits[0].item, SearchItem::Asset(path) if path == "props/boulder_large.glb"),
+            "{:?}",
+            group.hits[0].item
+        );
+    }
+
+    /// When the content index's facts arrive on a later frame, an open meaning search restarts
+    /// automatically and ranks using the newly loaded authored tags.
+    #[test]
+    fn meaning_search_refreshes_when_content_facts_arrive() {
+        use crate::editor_prefs::{EditorPreferences, PrefValue};
+        use crate::meaning_search::ENABLED_PREF;
+
+        let root = regia_test_utils::unique_temp_dir("universal_meaning_facts");
+        for rel in [
+            "assets/props/crate_07.glb",
+            "assets/misc/barrel.glb",
+            "config/asset_tags.ron",
+        ] {
+            std::fs::create_dir_all(root.join(rel).parent().unwrap()).unwrap();
+            regia_test_utils::write_atomic(&root.join(rel), b"x").unwrap();
+        }
+        regia_test_utils::write_atomic(
+            &root.join("config/asset_tags.ron"),
+            b"(format_version: 1, rules: [(paths: [\"assets/props/**\"], tags: {\"look\": \"mossy boulder\"})])",
+        )
+        .unwrap();
+        let mut world = World::new();
+        let mut prefs = EditorPreferences::default();
+        prefs.set(ENABLED_PREF, &PrefValue::Bool(true)).unwrap();
+        world.insert_resource(prefs);
+        world.insert_resource(MeaningCache::default());
+        let mut index = ContentIndex::default();
+        index.ensure(Some(&root));
+        world.insert_resource(index);
+
+        let mut search = UniversalSearch {
+            query: "d: a huge rock".to_owned(),
+            ..Default::default()
+        };
+        // First frame: facts are not read yet, so the crate has no tag match.
+        search.work(&world, PROVIDER_BUDGET);
+        let before = search.run.as_ref().unwrap();
+        assert!(before.meaning_facts().is_none());
+        assert_eq!(before.groups[0].total, 0);
+
+        // Once the index's facts finish, the next frame restarts the run and finds the tagged crate.
+        let (facts, reading) = crate::meaning_search::index_facts(&mut world, true);
+        assert!(facts.is_some() && !reading);
+        search.work(&world, PROVIDER_BUDGET);
+        let after = search.run.as_ref().unwrap();
+        assert!(after.meaning_facts().is_some());
+        assert_eq!(after.groups[0].total, 1);
+        assert!(
+            matches!(&after.groups[0].hits[0].item, SearchItem::Asset(path) if path == "assets/props/crate_07.glb"),
+            "{:?}",
+            after.groups[0].hits
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -1914,7 +2531,7 @@ mod tests {
             .iter_entities()
             .filter(|e| !e.contains::<regia_ecs::ecs::resource::IsResource>())
             .count();
-        let mut run = SearchRun::start(&world, "e: needle", [true; 5], Arc::default());
+        let mut run = SearchRun::start(&world, "e: needle", [true; PROVIDER_COUNT], Arc::default());
         let frames = run.finish(&world, PROVIDER_BUDGET);
         assert_eq!(run.groups.len(), 1);
         assert_eq!(run.groups[0].hits[0].item, SearchItem::Entity(needle));

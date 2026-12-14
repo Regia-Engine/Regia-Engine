@@ -16,6 +16,10 @@ const VERSION: u16 = 20;
 /// General-purpose flag bit 11: names are UTF-8.
 const FLAG_UTF8: u16 = 0x0800;
 
+/// Stable error code returned when a ZIP archive uses a compression method other than stored (`0`),
+/// e.g. deflate (`8`) (ADR-11555). Documented on `book/agents/pipeline-cache-harvest.md`.
+pub const CODE_ZIP_NOT_STORED: &str = "zip_not_stored";
+
 const fn crc_table() -> [u32; 256] {
     let mut table = [0u32; 256];
     let mut i = 0;
@@ -259,12 +263,20 @@ fn walk(bytes: &[u8], with_data: bool) -> Result<Vec<ZipEntry>, String> {
             return Err(format!("entry name {name:?} is not allowed"));
         }
         at += 46 + name_len + extra_len + comment_len;
+        if method != 0 {
+            return Err(format!(
+                "{CODE_ZIP_NOT_STORED}: {name}: compression method {method} is not supported (only stored ZIP entries are accepted)"
+            ));
+        }
         let data = if with_data {
-            if method != 0 {
-                return Err(format!("{name}: compressed entries are not supported"));
-            }
             if get32(bytes, local)? != LOCAL_SIG {
                 return Err(format!("{name}: bad local header"));
+            }
+            let local_method = get16(bytes, local + 8)?;
+            if local_method != 0 {
+                return Err(format!(
+                    "{CODE_ZIP_NOT_STORED}: {name}: local header compression method {local_method} is not supported (only stored ZIP entries are accepted)"
+                ));
             }
             let start = local + 30 + get16(bytes, local + 26)? as usize + get16(bytes, local + 28)? as usize;
             let span = bytes
@@ -459,5 +471,28 @@ mod tests {
         assert_eq!((date >> 9) + 1980, 2026);
         assert_eq!((date >> 5) & 0x0F, 10);
         assert_eq!(date & 0x1F, 9);
+    }
+
+    /// KI-TL-015 clause 3: a ZIP whose entry uses a non-stored compression method is refused with
+    /// the documented `zip_not_stored` code.
+    #[test]
+    fn non_stored_zip_is_refused_with_zip_not_stored_code() {
+        let mut zip = ZipWriter::new(0);
+        zip.add("pipelines/a.fpc", b"payload");
+        let mut bytes = zip.finish();
+        // Patch local header compression method (offset 8..10) and central directory method.
+        bytes[8..10].copy_from_slice(&8u16.to_le_bytes()); // Deflate
+        let cd_offset = u32::from_le_bytes([
+            bytes[bytes.len() - 6],
+            bytes[bytes.len() - 5],
+            bytes[bytes.len() - 4],
+            bytes[bytes.len() - 3],
+        ]) as usize;
+        bytes[cd_offset + 10..cd_offset + 12].copy_from_slice(&8u16.to_le_bytes());
+        let err = read_entries(&bytes).expect_err("deflated zip must be refused");
+        assert!(
+            err.contains("zip_not_stored"),
+            "expected documented code `zip_not_stored`; got: {err}"
+        );
     }
 }

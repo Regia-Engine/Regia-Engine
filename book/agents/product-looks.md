@@ -132,3 +132,15 @@ The web player and the Android viewer draw these looks through `regia_web::scene
   picks the pavilion from the cut's name, and a `cabochon` cut draws as a cabochon.
 - **Stand-in cuts:** the stand-in kit takes its gem cuts from `GemCut::to_kit_entry`, the same full facet sets as the board.
   A cut the kits do not have still falls back to the cook's simplified set, which reads as large flat slices.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+looks.cut {"cut_type": "round_brilliant", "width_mm": 3.0}
+looks.list
+looks.material {"material_id": "diamond-white"}
+looks.render_board {"height": 60, "tilt_deg": 22.0, "width": 96}
+```

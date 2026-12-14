@@ -78,6 +78,85 @@ pub enum ShadowFilter {
     PcssLite,
 }
 
+/// Stochastic PCSS, shadow filter mode 5 (ADR-10976, ADR-11322, ADR-11672,
+/// `book/agents/stochastic-soft-shadows.md`).
+///
+/// Local lights run a stochastic PCSS blocker search and filter (`2 * local_taps` per light, up
+/// to 32 texels) redrawn every frame and averaged by the temporal AA history. The sun splits by
+/// penumbra width (ADR-11322): contact edges under 6 texels run mode 4's fixed kernel held still
+/// near contact (capped at 9 texels), wide penumbrae above 8 texels run the stochastic kernel
+/// (up to 16 texels), and pixels between 6 and 8 texels blend both (`search + filter + 2 *
+/// sun_taps` at worst, 44 at the desktop default). The sun keeps mode 4's angular-size floor at
+/// contact. Frames without temporal AA fall back to mode 4 (PCSS-lite with the angular sun
+/// penumbra), so a still stays noise-free. Off in every preset; a host or
+/// `render.set_shadow_filter` turns it on at runtime, which [`crate::RenderSettings::preset`]
+/// ignores.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct StochasticShadows {
+    /// Mode 5 is requested.
+    pub enabled: bool,
+    /// Sun taps per stage (the blocker search and the filter each take this many). 0 = the
+    /// default, [`Self::DESKTOP_TAPS`].
+    pub sun_taps: u8,
+    /// Local-light taps per stage. 0 = the default, [`Self::DESKTOP_TAPS`].
+    pub local_taps: u8,
+}
+
+impl StochasticShadows {
+    /// Off: every preset.
+    pub const OFF: Self = Self {
+        enabled: false,
+        sun_taps: 0,
+        local_taps: 0,
+    };
+    /// Taps per stage on desktop tiers (8 search + 8 filter).
+    pub const DESKTOP_TAPS: u8 = 8;
+    /// Taps per stage on Deck and mobile tiers (4 search + 4 filter).
+    pub const HANDHELD_TAPS: u8 = 4;
+    /// Largest tap count per stage the shaders run.
+    pub const MAX_TAPS: u8 = 16;
+
+    /// Mode 5 on with the tap counts for `preset`: 4 per stage on Deck and the mobile tiers,
+    /// 8 on the others.
+    #[must_use]
+    pub const fn for_preset(preset: RenderProfilePreset) -> Self {
+        let taps = match preset {
+            RenderProfilePreset::Deck | RenderProfilePreset::MobileLow | RenderProfilePreset::MobileHigh => {
+                Self::HANDHELD_TAPS
+            }
+            _ => Self::DESKTOP_TAPS,
+        };
+        Self {
+            enabled: true,
+            sun_taps: taps,
+            local_taps: taps,
+        }
+    }
+
+    /// Sun and local taps per stage, with 0 resolved to [`Self::DESKTOP_TAPS`] and every count
+    /// clamped to `1..=`[`Self::MAX_TAPS`].
+    #[must_use]
+    pub const fn taps(self) -> (u32, u32) {
+        (resolve_taps(self.sun_taps), resolve_taps(self.local_taps))
+    }
+}
+
+/// Mode 5's tap uniform packing (ADR-11322): `stochastic + STOCHASTIC_TAP_PACK × fixed`, with the
+/// stochastic count below it (`StochasticShadows::MAX_TAPS` is 16). `STOCHASTIC_PACK` in
+/// `shadows.wgsl`.
+pub(crate) const STOCHASTIC_TAP_PACK: u32 = 32;
+
+/// A stage's tap count: 0 is the default, at most `StochasticShadows::MAX_TAPS`.
+const fn resolve_taps(n: u8) -> u32 {
+    if n == 0 {
+        StochasticShadows::DESKTOP_TAPS as u32
+    } else if n > StochasticShadows::MAX_TAPS {
+        StochasticShadows::MAX_TAPS as u32
+    } else {
+        n as u32
+    }
+}
+
 /// Diffuse global-illumination tier (`specs/26` § 4–5).
 ///
 /// Mobile and Low presets stay on [`Ambient`](Self::Ambient): the existing
@@ -508,6 +587,12 @@ pub struct RenderProfile {
     /// nothing for it. On, a frame adds three pooled targets, one accumulation pass and one
     /// composite only while such a mesh is visible, and writes the reactive mask its upscaler reads.
     pub order_independent_transparency: bool,
+    /// Which order-independent transparency [`RenderProfile::order_independent_transparency`]
+    /// runs (ADR-10993): [`crate::OitMode::Weighted`] in every preset. [`crate::OitMode::Moments`]
+    /// is the moment-based mode ([`crate::oit_moments`]) for devices that blend 32-bit floats
+    /// (others run weighted); it also takes additive materials. `render.oit` reports the mode the
+    /// frame ran.
+    pub oit_mode: crate::OitMode,
     /// Two-phase occlusion culling of the forward depth prepass (`specs/98`, ADR-1887): the
     /// GPU-driven prepass skips instances last frame's depth pyramid hides and draws the ones a
     /// pyramid of its own first phase does not, so the depth (and the frame) is the unculled
@@ -524,6 +609,14 @@ pub struct RenderProfile {
     /// without the GPU two-phase prepass cull; off elsewhere. Main view only (no texture views,
     /// no stereo eyes). [`crate::FrameRenderer::set_masked_occlusion`] is the renderer's switch.
     pub masked_occlusion: bool,
+    /// Capsule occlusion of the indirect light by characters (ADR-11270,
+    /// [`crate::capsule_occlusion`]): the forward passes darken the sky, probe and baked light
+    /// around every character whose body capsules the host set
+    /// ([`crate::FrameRenderer::set_occlusion_characters`], filled from
+    /// `regia_scene::character_capsules::CharacterCapsules`). On in every preset, the Mobile forward
+    /// path included; a frame without characters is unchanged. A runtime switch that keeps the
+    /// preset ([`crate::RenderSettings::preset`] masks it); `render.set_capsule_occlusion` sets it.
+    pub capsule_occlusion: bool,
     /// Material texture streaming ([`crate::texture_stream`]) and the resident texture budget.
     /// On in every preset ([`TextureStreaming::for_preset`], ADR-130): eager
     /// first use, so frames match the unstreamed ones while the tier's budget has room; over it,
@@ -633,6 +726,13 @@ pub struct RenderProfile {
     /// preset; set at runtime (`render.set_contact_calibration`), ignored by
     /// [`crate::RenderSettings::preset`].
     pub angular_sun_penumbra: bool,
+    /// Stochastic PCSS, shadow filter mode 5 (ADR-10976, ADR-11322, [`StochasticShadows`]):
+    /// stochastic PCSS averaged by the temporal AA history on local lights and wide sun
+    /// penumbrae, with mode 4's fixed kernel held still near sun contact (6-8 texel blend
+    /// between). Frames without temporal AA draw mode 4 on the full shader; resolved lite
+    /// forward tiers keep their fixed kernels. Off in every preset; set at runtime
+    /// (`render.set_shadow_filter`), ignored by [`crate::RenderSettings::preset`].
+    pub stochastic_shadows: StochasticShadows,
     /// Per-pixel indirect diffuse path resampling through hardware ray queries
     /// ([`crate::restir_gi`], spec 27 stage 2b, ADR-3349). Off in every preset. The probe field
     /// stays active as the hit-radiance source and as the fallback when the device lacks ray
@@ -923,8 +1023,10 @@ impl RenderProfile {
                 subsurface_scattering: false,
                 blue_noise: false,
                 order_independent_transparency: false,
+                oit_mode: crate::OitMode::Weighted,
                 two_phase_occlusion: false,
                 masked_occlusion: false,
+                capsule_occlusion: true,
                 texture_streaming: TextureStreaming::for_preset(preset),
                 spatial_upscaler: SpatialUpscaler::Sgsr,
                 motion_blur: false,
@@ -943,6 +1045,7 @@ impl RenderProfile {
                 aerial_from_tables: false,
                 horizon_ao: false,
                 angular_sun_penumbra: false,
+                stochastic_shadows: StochasticShadows::OFF,
                 restir_gi: false,
 
                 cluster_residency: crate::visbuffer::ClusterResidency::OFF,
@@ -1015,8 +1118,10 @@ impl RenderProfile {
                 subsurface_scattering: false,
                 blue_noise: false,
                 order_independent_transparency: false,
+                oit_mode: crate::OitMode::Weighted,
                 two_phase_occlusion: false,
                 masked_occlusion: false,
+                capsule_occlusion: true,
                 texture_streaming: TextureStreaming::for_preset(preset),
                 spatial_upscaler: SpatialUpscaler::Sgsr,
                 motion_blur: false,
@@ -1035,6 +1140,7 @@ impl RenderProfile {
                 aerial_from_tables: false,
                 horizon_ao: false,
                 angular_sun_penumbra: false,
+                stochastic_shadows: StochasticShadows::OFF,
                 restir_gi: false,
 
                 cluster_residency: crate::visbuffer::ClusterResidency::OFF,
@@ -1105,8 +1211,10 @@ impl RenderProfile {
                 subsurface_scattering: false,
                 blue_noise: false,
                 order_independent_transparency: false,
+                oit_mode: crate::OitMode::Weighted,
                 two_phase_occlusion: false,
                 masked_occlusion: true,
+                capsule_occlusion: true,
                 texture_streaming: TextureStreaming::for_preset(preset),
                 spatial_upscaler: SpatialUpscaler::Bilinear,
                 motion_blur: false,
@@ -1125,6 +1233,7 @@ impl RenderProfile {
                 aerial_from_tables: false,
                 horizon_ao: false,
                 angular_sun_penumbra: false,
+                stochastic_shadows: StochasticShadows::OFF,
                 restir_gi: false,
 
                 cluster_residency: crate::visbuffer::ClusterResidency::OFF,
@@ -1196,8 +1305,10 @@ impl RenderProfile {
                 subsurface_scattering: false,
                 blue_noise: false,
                 order_independent_transparency: false,
+                oit_mode: crate::OitMode::Weighted,
                 two_phase_occlusion: true,
                 masked_occlusion: false,
+                capsule_occlusion: true,
                 texture_streaming: TextureStreaming::for_preset(preset),
                 spatial_upscaler: SpatialUpscaler::Bilinear,
                 motion_blur: true,
@@ -1216,6 +1327,7 @@ impl RenderProfile {
                 aerial_from_tables: false,
                 horizon_ao: false,
                 angular_sun_penumbra: false,
+                stochastic_shadows: StochasticShadows::OFF,
                 restir_gi: false,
 
                 cluster_residency: crate::visbuffer::ClusterResidency::OFF,
@@ -1282,8 +1394,10 @@ impl RenderProfile {
                 subsurface_scattering: false,
                 blue_noise: false,
                 order_independent_transparency: false,
+                oit_mode: crate::OitMode::Weighted,
                 two_phase_occlusion: true,
                 masked_occlusion: false,
+                capsule_occlusion: true,
                 texture_streaming: TextureStreaming::for_preset(preset),
                 spatial_upscaler: SpatialUpscaler::Bilinear,
                 motion_blur: true,
@@ -1302,6 +1416,7 @@ impl RenderProfile {
                 aerial_from_tables: false,
                 horizon_ao: false,
                 angular_sun_penumbra: false,
+                stochastic_shadows: StochasticShadows::OFF,
                 restir_gi: false,
 
                 cluster_residency: crate::visbuffer::ClusterResidency::OFF,
@@ -1372,8 +1487,10 @@ impl RenderProfile {
                 subsurface_scattering: false,
                 blue_noise: false,
                 order_independent_transparency: false,
+                oit_mode: crate::OitMode::Weighted,
                 two_phase_occlusion: false,
                 masked_occlusion: true,
+                capsule_occlusion: true,
                 texture_streaming: TextureStreaming::for_preset(preset),
                 spatial_upscaler: SpatialUpscaler::Sgsr,
                 motion_blur: true,
@@ -1392,6 +1509,7 @@ impl RenderProfile {
                 aerial_from_tables: false,
                 horizon_ao: false,
                 angular_sun_penumbra: false,
+                stochastic_shadows: StochasticShadows::OFF,
                 restir_gi: false,
 
                 cluster_residency: crate::visbuffer::ClusterResidency::OFF,
@@ -1612,6 +1730,8 @@ pub struct FrameQuality {
     pub blue_noise: bool,
     /// See [`RenderProfile::order_independent_transparency`]. Off on every baseline.
     pub order_independent_transparency: bool,
+    /// See [`RenderProfile::oit_mode`]. Weighted on every baseline.
+    pub oit_mode: crate::OitMode,
     /// Material texture streaming and the resident texture budget ([`crate::texture_stream`]).
     /// On in every preset ([`RenderProfile::texture_streaming`]); off on the lab and editor
     /// baselines (fixed-content tools and goldens).
@@ -1644,6 +1764,8 @@ pub struct FrameQuality {
     pub horizon_ao: bool,
     /// See [`RenderProfile::angular_sun_penumbra`]. Off on every baseline.
     pub angular_sun_penumbra: bool,
+    /// See [`RenderProfile::stochastic_shadows`]. Off on every baseline.
+    pub stochastic_shadows: StochasticShadows,
     /// See [`RenderProfile::restir_gi`]. Off on every baseline.
     pub restir_gi: bool,
     /// See [`RenderProfile::subsurface_kernel`]: the screen kernel on every baseline.
@@ -1707,6 +1829,7 @@ impl FrameQuality {
         subsurface_scattering: false,
         blue_noise: false,
         order_independent_transparency: false,
+        oit_mode: crate::OitMode::Weighted,
         texture_streaming: TextureStreaming::OFF,
         specular_aa: true,
         smaa: false,
@@ -1719,6 +1842,7 @@ impl FrameQuality {
         aerial_from_tables: false,
         horizon_ao: false,
         angular_sun_penumbra: false,
+        stochastic_shadows: StochasticShadows::OFF,
         restir_gi: false,
         subsurface_kernel: crate::subsurface::SubsurfaceKernel::Screen,
 
@@ -1785,6 +1909,7 @@ impl FrameQuality {
         subsurface_scattering: false,
         blue_noise: false,
         order_independent_transparency: false,
+        oit_mode: crate::OitMode::Weighted,
         texture_streaming: TextureStreaming::OFF,
         specular_aa: true,
         smaa: false,
@@ -1797,6 +1922,7 @@ impl FrameQuality {
         aerial_from_tables: false,
         horizon_ao: false,
         angular_sun_penumbra: false,
+        stochastic_shadows: StochasticShadows::OFF,
         restir_gi: false,
         subsurface_kernel: crate::subsurface::SubsurfaceKernel::Screen,
 
@@ -1874,6 +2000,7 @@ impl FrameQuality {
             subsurface_scattering: profile.subsurface_scattering,
             blue_noise: profile.blue_noise,
             order_independent_transparency: profile.order_independent_transparency,
+            oit_mode: profile.oit_mode,
             texture_streaming: profile.texture_streaming,
             specular_aa: true,
             smaa: matches!(profile.anti_aliasing, AntiAliasing::Smaa),
@@ -1888,6 +2015,7 @@ impl FrameQuality {
             aerial_from_tables: profile.aerial_from_tables,
             horizon_ao: profile.horizon_ao,
             angular_sun_penumbra: profile.angular_sun_penumbra,
+            stochastic_shadows: profile.stochastic_shadows,
             restir_gi: profile.restir_gi,
             subsurface_kernel: profile.subsurface_kernel,
 
@@ -1919,15 +2047,115 @@ impl FrameQuality {
 
     /// Shader selector for [`Self::shadow_filter`]: 0 hardware 2×2, 1 PCF 3×3, 2 PCF, 3 PCSS-lite,
     /// 4 PCSS-lite with the sun penumbra by the sun's angular size ([`Self::angular_sun_penumbra`],
-    /// ADR-3202; the shaders treat it as 3 everywhere else).
+    /// ADR-3202; the shaders treat it as 3 everywhere else), 5 stochastic PCSS
+    /// ([`Self::stochastic_shadows`], ADR-10976) on a temporal AA frame. With
+    /// [`Self::stochastic_shadows`] on, a frame without temporal AA (or with a shadow debug
+    /// view, which turns the temporal AA off) draws mode 4 on any tier, so a still stays
+    /// noise-free.
     #[must_use]
     pub fn shadow_filter_mode(self) -> u32 {
+        if self.stochastic_shadows.enabled {
+            return if self.stochastic_frame() { 5 } else { 4 };
+        }
         match self.shadow_filter {
             ShadowFilter::Hardware2x2 => 0,
             ShadowFilter::Pcf3x3 => 1,
             ShadowFilter::Pcf => 2,
             ShadowFilter::PcssLite if self.angular_sun_penumbra => 4,
             ShadowFilter::PcssLite => 3,
+        }
+    }
+
+    /// The frame runs stochastic PCSS (shadow filter mode 5): [`Self::stochastic_shadows`] is on
+    /// and the frame resolves through the temporal AA (as the frame decides it: `taau` on and no
+    /// shadow debug view).
+    #[must_use]
+    pub fn stochastic_frame(self) -> bool {
+        self.stochastic_shadows.enabled && self.taau && self.shadow_debug == 0
+    }
+
+    /// Shadow-map taps per pixel for one light of each path, `(sun, local)`, on the full forward
+    /// shader (`lab_forward.wgsl`): the filter's taps (each one comparison, bilinear where the
+    /// path filters) plus the PCSS blocker search's loads, at most. The counter
+    /// `render.get_shadow_filter` reports on a non-lite tier (no timing). Modes 0-2 count their
+    /// 1, 3×3 and 5×5 kernels, 3 and 4 the PCSS-lite counts. Mode 5 counts `2 * local_taps` for
+    /// local lights; the sun runs mode 4's search everywhere, mode 4's filter below 8 texels, and
+    /// the stochastic search and filter above 6 texels (ADR-11322, ADR-11672), so the 6-8 texel
+    /// blend runs both kernels (`search + filter + 2 * sun_taps`, 44 at the desktop default).
+    #[must_use]
+    pub fn shadow_taps_per_pixel(self) -> (u32, u32) {
+        let (search, filter) = match self.pcss_taps() {
+            (0, 0) => (12, 16),
+            taps => taps,
+        };
+        match self.shadow_filter_mode() {
+            0 => (1, 1),
+            1 => (9, 9),
+            2 => (25, 25),
+            5 => {
+                let (sun, local) = self.stochastic_shadows.taps();
+                (search + filter + 2 * sun, 2 * local)
+            }
+            _ => (search + filter, search + filter),
+        }
+    }
+
+    /// The shadow filter mode actually drawn for the resolved [`crate::forward_lite::ForwardLite`]
+    /// tier (ADR-11672).
+    ///
+    /// On [`crate::forward_lite::ForwardLite::Off`] (`lab_forward.wgsl`), returns
+    /// [`Self::shadow_filter_mode`]. On [`crate::forward_lite::ForwardLite::Low`]
+    /// (`forward_mobile.wgsl` `FORWARD_LITE_LOW`), returns `0` (one hardware 2×2 compare on the
+    /// sun). On [`crate::forward_lite::ForwardLite::High`] (`FORWARD_LITE_HIGH`), returns `1`
+    /// (four bilinear compares forming the 3×3 box on the sun). Neither lite variant reads
+    /// `quality.x`.
+    #[must_use]
+    pub fn shadow_filter_mode_for_tier(self, tier: crate::forward_lite::ForwardLite) -> u32 {
+        match tier {
+            crate::forward_lite::ForwardLite::Off => self.shadow_filter_mode(),
+            crate::forward_lite::ForwardLite::Low => 0,
+            crate::forward_lite::ForwardLite::High => 1,
+        }
+    }
+
+    /// Whether stochastic PCSS (mode 5) actually runs on the resolved
+    /// [`crate::forward_lite::ForwardLite`] tier (ADR-11672): [`Self::stochastic_frame`] and
+    /// `tier == ForwardLite::Off`.
+    #[must_use]
+    pub fn stochastic_active_for_tier(self, tier: crate::forward_lite::ForwardLite) -> bool {
+        self.stochastic_frame() && tier == crate::forward_lite::ForwardLite::Off
+    }
+
+    /// Worst-case shadow-map taps per pixel `(sun, local)` for the resolved
+    /// [`crate::forward_lite::ForwardLite`] tier (ADR-11672).
+    ///
+    /// On [`crate::forward_lite::ForwardLite::Off`], returns [`Self::shadow_taps_per_pixel`]. On
+    /// [`crate::forward_lite::ForwardLite::Low`], returns `(1, 0)` (one sun hardware compare, no
+    /// local shadows). On [`crate::forward_lite::ForwardLite::High`], returns `(4, 1)` (four sun
+    /// bilinear compares, one local-atlas hardware compare).
+    #[must_use]
+    pub fn shadow_taps_per_pixel_for_tier(self, tier: crate::forward_lite::ForwardLite) -> (u32, u32) {
+        match tier {
+            crate::forward_lite::ForwardLite::Off => self.shadow_taps_per_pixel(),
+            crate::forward_lite::ForwardLite::Low => (1, 0),
+            crate::forward_lite::ForwardLite::High => (4, 1),
+        }
+    }
+
+    /// The forward shaders' `pcss.x` / `pcss.y` tap uniform: [`Self::pcss_taps`], or on a mode 5
+    /// frame the stochastic sun / local taps per stage plus [`STOCHASTIC_TAP_PACK`] times mode 4's
+    /// search / filter taps (ADR-11322; `regia::shadows::stochastic_stage_count` unpacks it).
+    #[must_use]
+    pub(crate) fn pcss_uniform(self) -> (f32, f32) {
+        let (search, filter) = self.pcss_taps();
+        if self.shadow_filter_mode() == 5 {
+            let (sun, local) = self.stochastic_shadows.taps();
+            (
+                (sun + STOCHASTIC_TAP_PACK * search) as f32,
+                (local + STOCHASTIC_TAP_PACK * filter) as f32,
+            )
+        } else {
+            (search as f32, filter as f32)
         }
     }
 
@@ -2000,9 +2228,11 @@ impl FrameQuality {
     ///
     /// Only the probe-GI profiles (SSGI together with paged sun shadows) opt in.
     /// Lab and editor frames keep running every pass, so their goldens stay put.
+    /// Active stochastic shadow frames also keep running: the held-screen key does not
+    /// contain their mutable tap budgets (ADR-11223).
     #[must_use]
     pub fn reuse_static_screen(self) -> bool {
-        self.screen_space_gi && self.paged_sun_shadows
+        self.screen_space_gi && self.paged_sun_shadows && !self.stochastic_frame()
     }
 
     /// A stable name for this quality, used in logs and the agent protocol's
@@ -2454,6 +2684,32 @@ mod tests {
         assert!(FrameQuality::from_profile(&opted).subsurface_scattering);
     }
 
+    /// Every preset and baseline runs weighted blended when it runs OIT (ADR-10993); a profile's
+    /// moments mode reaches the frame's quality.
+    #[test]
+    fn oit_mode_is_weighted_on_every_preset_and_baseline() {
+        for preset in RenderProfilePreset::ALL {
+            let profile = RenderProfile::from_preset(preset);
+            assert_eq!(profile.oit_mode, crate::OitMode::Weighted, "{preset:?}");
+            assert_eq!(
+                FrameQuality::from_profile(&profile).oit_mode,
+                crate::OitMode::Weighted
+            );
+        }
+        assert_eq!(RenderProfile::default().oit_mode, crate::OitMode::Weighted);
+        for baseline in [FrameQuality::LAB, FrameQuality::EDITOR] {
+            assert_eq!(baseline.oit_mode, crate::OitMode::Weighted);
+        }
+        let opted = RenderProfile {
+            oit_mode: crate::OitMode::Moments,
+            ..RenderProfile::default()
+        };
+        assert_eq!(
+            FrameQuality::from_profile(&opted).oit_mode,
+            crate::OitMode::Moments
+        );
+    }
+
     /// No preset and no baseline turns on order-independent transparency; a profile opts in.
     #[test]
     fn order_independent_transparency_is_off_on_every_preset_and_baseline() {
@@ -2732,6 +2988,160 @@ mod tests {
         }
         const { assert!(!FrameQuality::LAB.horizon_ao && !FrameQuality::EDITOR.horizon_ao) };
         const { assert!(!FrameQuality::LAB.angular_sun_penumbra && !FrameQuality::EDITOR.angular_sun_penumbra) };
+    }
+
+    /// ADR-11322: the shaders unpack mode 5's tap uniform with the same constant.
+    #[test]
+    fn stochastic_tap_pack_matches_the_shader() {
+        let shadows = include_str!("../shaders/shadows.wgsl");
+        assert!(
+            shadows.contains(&format!("const STOCHASTIC_PACK: f32 = {STOCHASTIC_TAP_PACK}.0;")),
+            "shadows.wgsl STOCHASTIC_PACK"
+        );
+        const { assert!((StochasticShadows::MAX_TAPS as u32) < STOCHASTIC_TAP_PACK) };
+    }
+
+    /// ADR-10976: stochastic PCSS is off in every preset and baseline, keeps the preset when a host
+    /// turns it on, runs (mode 5) only on a temporal AA frame without a shadow debug view and
+    /// draws mode 4 otherwise, on any tier.
+    #[test]
+    fn stochastic_shadows_are_opt_in_and_fall_back_to_mode_4() {
+        for preset in RenderProfilePreset::WITH_OFFLINE {
+            let profile = RenderProfile::from_preset(preset);
+            assert_eq!(profile.stochastic_shadows, StochasticShadows::OFF, "{preset:?}");
+            let q = FrameQuality::from_profile(&profile);
+            assert!(q.shadow_filter_mode() <= 4 && !q.stochastic_frame(), "{preset:?}");
+            let mut settings = crate::RenderSettings::from_profile(preset);
+            settings.profile.stochastic_shadows = StochasticShadows::for_preset(preset);
+            assert_eq!(settings.preset(), Some(preset), "{preset:?}");
+            let mut on = FrameQuality::from_profile(&settings.profile);
+            on.taau = true;
+            on.shadow_debug = 0;
+            assert_eq!(on.shadow_filter_mode(), 5, "{preset:?}");
+            let handheld = matches!(
+                preset,
+                RenderProfilePreset::Deck | RenderProfilePreset::MobileLow | RenderProfilePreset::MobileHigh
+            );
+            let n = if handheld { 4 } else { 8 };
+            assert_eq!(on.stochastic_shadows.taps(), (n, n), "{preset:?}");
+            let (search, filter) = match on.pcss_taps() {
+                (0, 0) => (12, 16),
+                taps => taps,
+            };
+            assert_eq!(
+                on.shadow_taps_per_pixel(),
+                (search + filter + 2 * n, 2 * n),
+                "{preset:?}"
+            );
+            // The packed uniform unpacks to the stochastic and the fixed counts (ADR-11322).
+            let (x, y) = on.pcss_uniform();
+            let unpack = |p: f32| {
+                let fixed = ((p + 0.5) / STOCHASTIC_TAP_PACK as f32).floor();
+                (p - STOCHASTIC_TAP_PACK as f32 * fixed, fixed)
+            };
+            assert_eq!(unpack(x), (n as f32, on.pcss_taps().0 as f32), "{preset:?}");
+            assert_eq!(unpack(y), (n as f32, on.pcss_taps().1 as f32), "{preset:?}");
+            let still = FrameQuality { taau: false, ..on };
+            assert_eq!(still.shadow_filter_mode(), 4, "{preset:?}");
+            assert_eq!(
+                still.pcss_uniform(),
+                (still.pcss_taps().0 as f32, still.pcss_taps().1 as f32),
+                "{preset:?}"
+            );
+            let debug = FrameQuality {
+                shadow_debug: 1,
+                ..on
+            };
+            assert_eq!(debug.shadow_filter_mode(), 4, "{preset:?}");
+        }
+        const {
+            assert!(
+                !FrameQuality::LAB.stochastic_shadows.enabled
+                    && !FrameQuality::EDITOR.stochastic_shadows.enabled
+            )
+        };
+        let taps = |sun, local| {
+            StochasticShadows {
+                enabled: true,
+                sun_taps: sun,
+                local_taps: local,
+            }
+            .taps()
+        };
+        assert_eq!(taps(0, 0), (8, 8));
+        assert_eq!(taps(1, 200), (1, 16));
+    }
+
+    /// ADR-11672: mode 5's sun hybrid runs the fixed search, the fixed filter, and the stochastic
+    /// search + filter in the 6-8 texel blend band (`shadows.wgsl` `shadow_pcss_sun_hybrid`,
+    /// `lab_forward.wgsl` `csm_pcss_hybrid`), so its worst-case counter is
+    /// `search + filter + 2 * sun_taps`.
+    #[test]
+    fn stochastic_sun_tap_counter_includes_the_hybrid_blend_band() {
+        let mut high =
+            FrameQuality::from_profile(&RenderProfile::from_preset(RenderProfilePreset::DesktopHigh));
+        high.taau = true;
+        high.shadow_debug = 0;
+        high.stochastic_shadows = StochasticShadows::for_preset(RenderProfilePreset::DesktopHigh);
+        assert_eq!(high.shadow_taps_per_pixel(), (12 + 16 + 2 * 8, 16));
+
+        let mut budget = high;
+        budget.render_scale_permille = 670;
+        budget.csm_resolution = 2048;
+        assert_eq!(budget.pcss_taps(), (6, 8));
+        assert_eq!(budget.shadow_taps_per_pixel(), (6 + 8 + 2 * 8, 16));
+
+        let mut deck = FrameQuality::from_profile(&RenderProfile::from_preset(RenderProfilePreset::Deck));
+        deck.taau = true;
+        deck.shadow_debug = 0;
+        deck.stochastic_shadows = StochasticShadows::for_preset(RenderProfilePreset::Deck);
+        assert_eq!(deck.shadow_taps_per_pixel(), (12 + 16 + 2 * 4, 8));
+
+        let mut min_taps = high;
+        min_taps.stochastic_shadows.sun_taps = 1;
+        assert_eq!(min_taps.shadow_taps_per_pixel(), (12 + 16 + 2, 16));
+
+        let mut max_taps = high;
+        max_taps.stochastic_shadows.sun_taps = StochasticShadows::MAX_TAPS;
+        assert_eq!(max_taps.shadow_taps_per_pixel(), (12 + 16 + 2 * 16, 16));
+    }
+
+    /// ADR-11672: tier-aware mode, activity and tap counters match `forward_mobile.wgsl` on lite
+    /// tiers and `lab_forward.wgsl` on desktop previews of Mobile presets.
+    #[test]
+    fn shadow_filter_for_tier_reports_lite_kernels_and_full_preview() {
+        use crate::forward_lite::ForwardLite;
+
+        let mut mobile_high =
+            FrameQuality::from_profile(&RenderProfile::from_preset(RenderProfilePreset::MobileHigh));
+        mobile_high.taau = true;
+        mobile_high.shadow_debug = 0;
+        mobile_high.stochastic_shadows = StochasticShadows::for_preset(RenderProfilePreset::MobileHigh);
+
+        // Desktop preview resolves ForwardLite::Off: full lab shader runs mode 5.
+        assert_eq!(mobile_high.shadow_filter_mode_for_tier(ForwardLite::Off), 5);
+        assert!(mobile_high.stochastic_active_for_tier(ForwardLite::Off));
+        assert_eq!(
+            mobile_high.shadow_taps_per_pixel_for_tier(ForwardLite::Off),
+            (12 + 16 + 2 * 4, 8)
+        );
+
+        // Tile GPU resolves ForwardLite::High: lite shader draws four bilinear sun compares and
+        // one local hardware compare regardless of TAA or mode 5.
+        assert_eq!(mobile_high.shadow_filter_mode_for_tier(ForwardLite::High), 1);
+        assert!(!mobile_high.stochastic_active_for_tier(ForwardLite::High));
+        assert_eq!(
+            mobile_high.shadow_taps_per_pixel_for_tier(ForwardLite::High),
+            (4, 1)
+        );
+
+        // Resolved ForwardLite::Low draws one hardware compare on the sun and no local shadows.
+        assert_eq!(mobile_high.shadow_filter_mode_for_tier(ForwardLite::Low), 0);
+        assert!(!mobile_high.stochastic_active_for_tier(ForwardLite::Low));
+        assert_eq!(
+            mobile_high.shadow_taps_per_pixel_for_tier(ForwardLite::Low),
+            (1, 0)
+        );
     }
 
     /// ADR-3170: the screen kernel and no grass transmission in every preset and baseline; opting

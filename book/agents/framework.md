@@ -298,3 +298,14 @@ sim.set_bridge_settings { "kind": "door", "blend": "hold", "dry_run": true }
 | `sim_bad_delay` | `presentation_delay_ms` is not a number from 0 to 10 000. |
 | `sim_bad_blend` | `blend` is not `lerp`, `snap` or `hold`. |
 | `sim_kind_unknown` | `kind` is not in the bridge's `KindRegistry` (`sim.bridge_settings` lists them). |
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+sim.host_hold {"held": true}
+sim.host_restore
+sim.host_step {"ticks": 60}
+```

@@ -294,6 +294,195 @@ fn a_paint_stroke_equals_cloth_edit_map_and_undoes() {
     assert_eq!(std::fs::read_to_string(&file).expect("read"), original);
 }
 
+#[test]
+fn f10_cloth_paint_stroke_interpolates_pressure_and_undoes_once() {
+    let (mut world, _, _, entity) = fixture(None);
+    open_file(&mut world, REL).expect("open");
+    crate::agent_ext::install(&mut world);
+    let before = world.get::<ClothSim>(entity).expect("sim").asset.clone();
+    let regia_agent::LocalReply::Done(stroke) = regia_agent::call_local(
+        &mut world,
+        "editor.cloth_paint_stroke",
+        json!({
+            "points": [[0.0, -0.1, 0.0], [0.2, -0.1, 0.0]],
+            "pressures": [0.0, 1.0],
+            "map": "reach", "value": 0.0, "radius": 0.01,
+            "falloff": "hard", "spacing": 0.1, "values": true,
+        }),
+        None,
+    ) else {
+        panic!("cloth stroke must reply in the request")
+    };
+    let stroke = stroke.expect("stroke");
+    assert_eq!(stroke["dabs"].as_array().map(Vec::len), Some(3));
+    let values = stroke["values"].as_array().expect("painted values");
+    assert_eq!(
+        [&values[5], &values[6], &values[7]],
+        [&json!(0.3f32), &json!(0.15f32), &json!(0.0)]
+    );
+    assert_eq!(world.resource::<UndoStack>().undo_depth(), 1);
+    assert!(crate::command::undo_world(&mut world));
+    assert_eq!(
+        world.get::<ClothSim>(entity).expect("sim").asset.lods,
+        before.lods
+    );
+    assert_eq!(world.resource::<UndoStack>().undo_depth(), 0);
+}
+
+#[test]
+fn f10_cloth_pane_misses_split_the_stroke_and_zero_pressure_is_a_no_op() {
+    let (mut world, _, _, _) = fixture(None);
+    open_file(&mut world, REL).expect("open");
+    let (view, size) = crate::handles::pane_view(&world, &json!({ "view": "front" })).expect("pane");
+    let project = |x| {
+        view.project(Vec3::new(x, -0.1, 0.0), size)
+            .expect("projected")
+            .to_array()
+    };
+    let stroke = method("editor.cloth_paint_stroke");
+    let empty = stroke(&mut world, &json!({ "points": [] })).expect_err("empty model-space stroke");
+    assert_eq!(empty.data.expect("error data")["reason"], "cloth_panel_bad_value");
+    let params = json!({
+        "pixels": [project(0.1), [0.0, 0.0], project(0.3)], "view": "front",
+        "pressures": [1.0, 1.0, 1.0], "map": "reach", "value": 0.0,
+        "radius": 0.015, "falloff": "hard", "spacing": 0.05, "values": true,
+    });
+    let mut zero = params.clone();
+    zero["pressures"] = json!([0.0, 0.0, 0.0]);
+    let result = stroke(&mut world, &zero).expect("zero pressure");
+    assert_eq!(result["changed"], 0);
+    assert_eq!(result["undo_depth"], 0);
+    zero["pressures"] = json!([0.0, 1.0, 1.1]);
+    assert!(stroke(&mut world, &zero).is_err());
+    assert_eq!(world.resource::<UndoStack>().undo_depth(), 0);
+    let result = stroke(&mut world, &params).expect("stroke");
+    assert_eq!(result["dabs"].as_array().map(Vec::len), Some(2));
+    assert_eq!(result["values"][6], 0.0);
+    assert_eq!(result["values"][7], json!(0.3f32));
+    assert_eq!(result["values"][8], 0.0);
+    assert_eq!(result["undo_depth"], 1);
+    assert!(crate::command::undo_world(&mut world));
+}
+
+#[test]
+fn f10_cloth_viewport_release_publishes_one_undoable_stroke() {
+    let (mut world, _, _, entity) = fixture(None);
+    open_file(&mut world, REL).expect("open");
+    let base = world.get::<ClothSim>(entity).expect("sim").asset.clone();
+    {
+        let mut panel = panel_mut(&mut world);
+        panel.painting = true;
+        panel.brush.value = 0.0;
+        panel.brush.radius = 0.02;
+        panel.brush.falloff = Falloff::Hard;
+        panel.brush.spacing = Some(0.12);
+    }
+    let camera = crate::viewport::EditorCamera {
+        target: Vec3::new(0.2, -0.2, 0.0),
+        yaw: 0.0,
+        pitch: 0.0,
+        distance: 1.0,
+        ..Default::default()
+    };
+    let size = Vec2::new(640.0, 480.0);
+    let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(size.x, size.y));
+    let view = ViewCamera::of(ViewKind::Perspective, &camera);
+    let points = [0.1, 0.3].map(|x| {
+        let pixel = view.project(Vec3::new(x, -0.2, 0.0), size).expect("projected");
+        egui::pos2(pixel.x, pixel.y)
+    });
+    let button = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        pressed,
+        button: egui::PointerButton::Primary,
+        modifiers: egui::Modifiers::NONE,
+    };
+    let ctx = egui::Context::default();
+    let frame = |world: &mut World, events| {
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                events,
+                screen_rect: Some(rect),
+                ..Default::default()
+            },
+            |ui| {
+                let response = ui.interact(
+                    rect,
+                    egui::Id::new("cloth-test-pane"),
+                    egui::Sense::click_and_drag(),
+                );
+                viewport_input(ui, world, &response, &camera, size);
+            },
+        );
+        output.textures_delta.clear();
+    };
+    frame(&mut world, vec![egui::Event::PointerMoved(points[0])]);
+    frame(&mut world, vec![button(points[0], true)]);
+    frame(&mut world, vec![egui::Event::PointerMoved(points[1])]);
+    assert_eq!(world.resource::<UndoStack>().undo_depth(), 0);
+    frame(&mut world, vec![button(points[1], false)]);
+    let state = method("editor.cloth_panel_state")(&mut world, &json!({})).expect("state");
+    let job = state["paint_job"].as_str().expect("job id");
+    world.resource_mut::<PaintJob>().worker.wait();
+    crate::editor_jobs::tick(&mut world);
+    assert!(!world.contains_resource::<PaintJob>());
+    let regia_agent::LocalReply::Done(status) =
+        regia_agent::call_local(&mut world, "agent.job_status", json!({ "job": job }), None)
+    else {
+        panic!("job status must reply in the request")
+    };
+    assert_eq!(status.expect("job status")["state"], "done");
+    let painted = &world.get::<ClothSim>(entity).expect("sim").asset;
+    let values = painted.lod0().maps.get("reach").expect("reach");
+    assert_eq!([values[11], values[12], values[13]], [0.0; 3]);
+    assert_eq!(world.resource::<UndoStack>().undo_depth(), 1);
+    assert!(crate::command::undo_world(&mut world));
+    assert!(Arc::ptr_eq(
+        &world.get::<ClothSim>(entity).expect("sim").asset,
+        &base
+    ));
+}
+
+#[test]
+fn f10_cloth_worker_discards_cancelled_and_stale_strokes() {
+    let (mut world, _, _, entity) = fixture(None);
+    open_file(&mut world, REL).expect("open");
+    let base = world.get::<ClothSim>(entity).expect("sim").asset.clone();
+    let start_job = |world: &mut World| {
+        let stroke = model_stroke(&[[0.1, -0.2, 0.0]], &[]).expect("samples");
+        let brush = ClothBrush {
+            value: 0.0,
+            ..ClothBrush::default()
+        };
+        start_paint_job(world, stroke, brush).expect("queued");
+    };
+    start_job(&mut world);
+    world.resource::<PaintJob>().worker.cancel();
+    world.resource_mut::<PaintJob>().worker.wait();
+    tick_paint_job(&mut world);
+    assert_eq!(world.resource::<UndoStack>().undo_depth(), 0);
+    assert!(Arc::ptr_eq(
+        &world.get::<ClothSim>(entity).expect("sim").asset,
+        &base
+    ));
+
+    start_job(&mut world);
+    edit_file(&mut world, &ClothChange::Param("damping".into(), 0.9)).expect("edit while painting");
+    world.resource_mut::<PaintJob>().worker.wait();
+    tick_paint_job(&mut world);
+    assert_eq!(world.resource::<UndoStack>().undo_depth(), 1);
+    assert!(Arc::ptr_eq(
+        &world.get::<ClothSim>(entity).expect("sim").asset,
+        &base
+    ));
+    let error = world
+        .resource::<ClothPanel>()
+        .error
+        .as_ref()
+        .expect("stale stroke");
+    assert_eq!(error.code, "cloth_panel_paint_stale");
+}
+
 /// Stroke dabs: spaced evenly, deterministic, the points themselves with spacing 0, limits refused.
 #[test]
 fn stroke_dabs_are_spaced_and_bounded() {
@@ -807,14 +996,15 @@ fn a_long_drag_stops_at_the_stroke_cap() {
     open_file(&mut world, REL).expect("open");
     let mut panel = panel_mut(&mut world);
     for i in 0..MAX_STROKE_POINTS + 10 {
-        push_stroke_point(&mut panel, [i as f32 * 1e-4, 0.0, 0.0]);
+        push_stroke_point(&mut panel, Vec3::new(i as f32 * 1e-4, 0.0, 0.0), 1.0);
     }
     assert_eq!(panel.stroke.len(), MAX_STROKE_POINTS);
     assert_eq!(
         panel.error.as_ref().map(|e| e.code.as_str()),
         Some("cloth_panel_bad_value")
     );
-    assert!(stroke_dabs(&panel.stroke, 0.01).is_ok());
+    let brush = Brush::new(1.0, Falloff::Hard, Some(0.01), 1.0).expect("brush");
+    assert!(panel.stroke.dabs(brush).is_ok());
 }
 
 /// A closed 0.4 m cube surface (8 vertices, 12 outward triangles) for cooking a soft body.

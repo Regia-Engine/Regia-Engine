@@ -221,7 +221,10 @@ fn tools_author_save_reopen_undo_cook() {
     println!("tools: author prefab");
     create_variant(&mut client);
     let variant = call(&mut client, "editor.prefab_variant", json!({"path": VARIANT}));
-    assert_eq!(variant["format_version"], 1);
+    assert_eq!(
+        variant["format_version"],
+        regia_scene::prefab_variant::PREFAB_VARIANT_FORMAT_VERSION
+    );
     assert_eq!(variant["chain"].as_array().expect("variant chain").len(), 2);
     let instance = call(&mut client, "editor.spawn_prefab", json!({"path": VARIANT}));
     assert!(instance["entity"].is_u64(), "{instance}");
@@ -272,7 +275,10 @@ fn tools_author_save_reopen_undo_cook() {
     call(&mut client, "editor.save_level", json!({"path": LEVEL}));
     for (path, version) in [
         (LEVEL, regia_scene::format::SCENE_FORMAT_VERSION),
-        (VARIANT, 1),
+        (
+            VARIANT,
+            regia_scene::prefab_variant::PREFAB_VARIANT_FORMAT_VERSION,
+        ),
         (UI, regia_ui::authoring::UI_RON_VERSION),
         (SEQUENCE, regia_framework::sequencer::SEQUENCE_FORMAT_VERSION),
         (MAP, regia_2d::tilemap::TILEMAP_FORMAT_VERSION),

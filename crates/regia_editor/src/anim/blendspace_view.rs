@@ -30,6 +30,9 @@
 
 use regia_animation::blendspace::{BlendSpace1D, BlendSpace2D};
 
+use super::blend_tools::SampleProblem;
+use crate::dnd::{ContentDrag, ContentKind};
+
 /// What the user did on the field this frame.
 #[derive(Clone, Debug, PartialEq)]
 pub enum FieldAction {
@@ -41,6 +44,40 @@ pub enum FieldAction {
     Remove(usize),
     /// The field was clicked/dragged without a point: move the preview input there.
     SetInput([f32; 2]),
+    /// A Content Browser asset was dropped on the field at `point` (snapped): add it as a sample.
+    DropClip {
+        /// The dropped asset's project-relative path.
+        path: String,
+        /// Its Content Browser kind.
+        kind: ContentKind,
+        /// Where it was dropped.
+        point: [f32; 2],
+    },
+}
+
+/// Everything [`blend_field_with`] draws.
+#[derive(Clone, Copy, Debug)]
+pub struct FieldView<'a> {
+    /// A 1D space (points are `[value, 0]`).
+    pub one_d: bool,
+    /// The sample positions.
+    pub points: &'a [[f32; 2]],
+    /// Their clip names.
+    pub labels: &'a [String],
+    /// The triangulation (2D).
+    pub triangles: &'a [[usize; 3]],
+    /// The live weight per sample index.
+    pub weights: &'a [(usize, f32)],
+    /// The picked preview input (the crosshair).
+    pub input: [f32; 2],
+    /// Grid and snap step (0 = no snapping).
+    pub snap_step: f32,
+    /// The point the preview samples at, easing toward `input` (a dot; `None` = not drawn).
+    pub preview: Option<[f32; 2]>,
+    /// Per sample index: why it cannot blend (drawn in the error color, named in its row).
+    pub problems: &'a [Option<SampleProblem>],
+    /// Content Browser assets matching this filter may be dropped on the field (`None` = none).
+    pub drop_filter: Option<&'a str>,
 }
 
 /// Value range shown on each axis: the samples' bounds plus margin (at least `0..1`).
@@ -104,6 +141,42 @@ pub fn blend_field(
     input: [f32; 2],
     snap_step: f32,
 ) -> Option<FieldAction> {
+    blend_field_with(
+        ui,
+        id,
+        &FieldView {
+            one_d,
+            points,
+            labels,
+            triangles,
+            weights,
+            input,
+            snap_step,
+            preview: None,
+            problems: &[],
+            drop_filter: None,
+        },
+    )
+}
+
+/// [`blend_field`] with the authoring aids: the eased preview point, invalid samples in the
+/// error color with their reason in the sample list, and Content Browser drops
+/// ([`FieldAction::DropClip`]).
+pub fn blend_field_with(ui: &mut egui::Ui, id: egui::Id, view: &FieldView<'_>) -> Option<FieldAction> {
+    let FieldView {
+        one_d,
+        points,
+        labels,
+        triangles,
+        weights,
+        input,
+        snap_step,
+        preview,
+        problems,
+        drop_filter,
+    } = *view;
+    let tokens = crate::theme::ui_tokens(ui.ctx());
+    let problem = |i: usize| problems.get(i).copied().flatten();
     let height = if one_d {
         70.0
     } else {
@@ -196,17 +269,27 @@ pub fn blend_field(
             (120.0 + 30.0 * weight) as u8,
             (220.0 - 180.0 * weight) as u8,
         );
-        painter.circle(
-            s,
-            if near { 7.0 } else { 6.0 },
-            fill,
-            egui::Stroke::new(1.0, egui::Color32::WHITE),
-        );
+        let invalid = problem(i).is_some();
+        let outline = if invalid {
+            egui::Stroke::new(2.5, tokens.error)
+        } else {
+            egui::Stroke::new(1.0, egui::Color32::WHITE)
+        };
+        painter.circle(s, if near { 7.0 } else { 6.0 }, fill, outline);
         let label = labels.get(i).map_or("", String::as_str);
         let text = if weight > 0.0 {
             format!("{label} {:.0}%", weight * 100.0)
         } else {
             label.to_string()
+        };
+        let text = match problem(i) {
+            Some(p) => tr!(
+                "ed-anim-bs-invalid-label",
+                "{ $label } (invalid: { $reason })",
+                label = text,
+                reason = p.reason()
+            ),
+            None => text,
         };
         // Labels near the right edge go on the point's left so the field does not clip them.
         let (offset, align) = if s.x > rect.right() - 70.0 {
@@ -219,8 +302,16 @@ pub fn blend_field(
             align,
             text,
             egui::FontId::proportional(crate::brand_motion::MIN_TEXT_POINTS),
-            egui::Color32::from_gray(220),
+            if invalid {
+                tokens.error
+            } else {
+                egui::Color32::from_gray(220)
+            },
         );
+    }
+    // The preview's eased sampling point, under the crosshair once it settles.
+    if let Some(p) = preview.filter(|p| p.iter().all(|v| v.is_finite())) {
+        painter.circle_filled(map(p), 4.0, tokens.accents.select);
     }
     // The sample list's keyboard focus (FU-5).
     let keys_id = id.with("keys");
@@ -231,15 +322,16 @@ pub fn blend_field(
             egui::Rect::from_center_size(map(*p), egui::vec2(12.0, 12.0)),
         );
     }
-    crate::canvas_keys::name_canvas(
-        ui.ctx(),
-        response.id,
-        &format!(
-            "Blend space {} canvas, {} samples",
-            if one_d { "1D" } else { "2D" },
-            points.len()
-        ),
+    let mut canvas_name = format!(
+        "Blend space {} canvas, {} samples",
+        if one_d { "1D" } else { "2D" },
+        points.len()
     );
+    let invalid = (0..points.len()).filter(|i| problem(*i).is_some()).count();
+    if invalid > 0 {
+        canvas_name.push_str(&tr!("ed-anim-bs-invalid-count", ", { $n } invalid", n = invalid));
+    }
+    crate::canvas_keys::name_canvas(ui.ctx(), response.id, &canvas_name);
     // Sampling crosshair (Fyrox draws a 14-point cross at the sampling point).
     let c = map(input);
     let cross = egui::Stroke::new(2.0, crate::theme::ui_tokens(painter.ctx()).accents.active);
@@ -260,10 +352,31 @@ pub fn blend_field(
     } else {
         [(hi[0] - lo[0]) / 20.0, (hi[1] - lo[1]) / 20.0]
     };
-    let keyed = sample_keys(ui, &mut keys, (points, labels), one_d, nudge, snap_step);
+    // A Content Browser drag over the field: outlined in the accent when the asset fits the
+    // filter, in the error color when it does not; a release adds it where it lands.
+    let mut dropped = None;
+    if let Some(filter) = drop_filter {
+        if let Some(drag) = egui::DragAndDrop::payload::<ContentDrag>(ui.ctx())
+            && response.contains_pointer()
+        {
+            let fits = crate::inspector::impls::asset_drop_verdict(filter, &drag.path, drag.kind).is_ok();
+            let color = if fits { tokens.signal } else { tokens.error };
+            painter.rect_stroke(rect, 4.0, egui::Stroke::new(2.0, color), egui::StrokeKind::Inside);
+        }
+        if let Some(drag) = response.dnd_release_payload::<ContentDrag>()
+            && let Some(p) = ui.ctx().pointer_latest_pos()
+        {
+            dropped = Some(FieldAction::DropClip {
+                path: drag.path.clone(),
+                kind: drag.kind,
+                point: to_value(p),
+            });
+        }
+    }
+    let keyed = sample_keys(ui, &mut keys, (points, labels, problems), one_d, nudge, snap_step);
     ui.data_mut(|d| d.insert_temp(keys_id, keys));
-    if keyed.is_some() {
-        return keyed;
+    if let Some(action) = dropped.or(keyed) {
+        return Some(action);
     }
     if response.drag_started() {
         ui.data_mut(|d| d.insert_temp(dragging_id, hovered));
@@ -307,7 +420,7 @@ pub fn blend_field(
 fn sample_keys(
     ui: &mut egui::Ui,
     keys: &mut crate::canvas_keys::ListKeys,
-    (points, labels): (&[[f32; 2]], &[String]),
+    (points, labels, problems): (&[[f32; 2]], &[String], &[Option<SampleProblem>]),
     one_d: bool,
     nudge: [f32; 2],
     snap_step: f32,
@@ -315,10 +428,19 @@ fn sample_keys(
     use crate::canvas_keys::{RowKey, list_rows};
     let name = |i: usize| {
         let label = labels.get(i).map_or("", String::as_str);
-        match points.get(i) {
+        let row = match points.get(i) {
             Some(p) if one_d => format!("Sample {}: {label} at {:.2}", i + 1, p[0]),
             Some(p) => format!("Sample {}: {label} at {:.2}, {:.2}", i + 1, p[0], p[1]),
             None => String::new(),
+        };
+        match problems.get(i).copied().flatten() {
+            Some(p) => tr!(
+                "ed-anim-bs-invalid-row",
+                "{ $row }, invalid: { $reason }",
+                row = row,
+                reason = p.reason()
+            ),
+            None => row,
         }
     };
     let height =
@@ -475,5 +597,53 @@ mod tests {
         draw(vec![], &mut got);
         draw(vec![key(Key::Delete, Modifiers::NONE)], &mut got);
         assert_eq!(got, Some(FieldAction::Remove(0)), "the right-click's Remove");
+    }
+
+    /// ANI-10: an invalid sample is named invalid with its reason on the canvas and in its
+    /// sample-list row, and the eased preview point draws without changing the actions.
+    #[test]
+    fn blend_field_names_invalid_samples_with_the_reason() {
+        use crate::canvas_keys::test_input::{frame, labels_of};
+        let points = [[0.0, 0.0], [1.0, 1.0]];
+        let labels = ["Idle".to_string(), "Ghost".to_string()];
+        let problems = [None, Some(SampleProblem::MissingClip)];
+        let ctx = egui::Context::default();
+        let update = frame(&ctx, [500.0, 700.0], vec![], |ui| {
+            let action = blend_field_with(
+                ui,
+                egui::Id::new("bs"),
+                &FieldView {
+                    one_d: false,
+                    points: &points,
+                    labels: &labels,
+                    triangles: &[],
+                    weights: &[],
+                    input: [0.5, 0.5],
+                    snap_step: 0.25,
+                    preview: Some([0.25, 0.25]),
+                    problems: &problems,
+                    drop_filter: Some(super::super::blend_tools::CLIP_FILTER),
+                },
+            );
+            assert_eq!(action, None);
+        });
+        assert!(
+            labels_of(&update, egui::accesskit::Role::Canvas)
+                .contains(&"Blend space 2D canvas, 2 samples, 1 invalid".to_string())
+        );
+        let all: Vec<String> = update
+            .nodes
+            .iter()
+            .filter_map(|(_, n)| n.label().map(str::to_string))
+            .collect();
+        let row = format!(
+            "Sample 2: Ghost at 1.00, 1.00, invalid: {}",
+            SampleProblem::MissingClip.reason()
+        );
+        assert!(all.contains(&row), "{all:?}");
+        assert!(
+            all.contains(&"Sample 1: Idle at 0.00, 0.00".to_string()),
+            "{all:?}"
+        );
     }
 }

@@ -21,8 +21,30 @@
 //! Unit Vectors", JCGT 2014.
 
 use regia_core::glam::Vec3;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::sdf::{SdfScene, sphere_trace};
+
+static NEXT_GI_REVISION: AtomicU64 = AtomicU64::new(1);
+
+fn next_gi_revision() -> u64 {
+    NEXT_GI_REVISION.fetch_add(1, Ordering::Relaxed)
+}
+
+fn canonical_f32_bits(value: f32) -> u32 {
+    if value == 0.0 { 0 } else { value.to_bits() }
+}
+
+/// Content key for caching irradiance samples drawn from a [`GiField`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct GiAmbientKey {
+    revision: u64,
+    origin: [u32; 3],
+    spacing: [u32; 3],
+    dims: [u32; 3],
+    intensity: u32,
+    normal_bias: u32,
+}
 
 const Y00: f32 = 0.282_094_8;
 const Y1: f32 = 0.488_602_52;
@@ -91,6 +113,7 @@ pub struct GiField {
     pub intensity: f32,
     /// Metres the shade point is pushed along the normal before the lookup.
     pub normal_bias: f32,
+    revision: u64,
     probes: Vec<Probe>,
     /// Previous update's probes. Reused so a later bounce does not allocate a second grid.
     bounce_probes: Vec<Probe>,
@@ -134,9 +157,22 @@ impl GiField {
             dims,
             intensity: 1.0,
             normal_bias: 0.08,
+            revision: next_gi_revision(),
             probes: (0..count).map(|_| Probe::empty(8.0)).collect(),
             bounce_probes: Vec::new(),
         })
+    }
+
+    /// Cheap content key covering probe revision and public grid parameters.
+    pub(crate) fn ambient_key(&self) -> GiAmbientKey {
+        GiAmbientKey {
+            revision: self.revision,
+            origin: self.origin.map(canonical_f32_bits),
+            spacing: self.spacing.map(canonical_f32_bits),
+            dims: self.dims,
+            intensity: canonical_f32_bits(self.intensity),
+            normal_bias: canonical_f32_bits(self.normal_bias),
+        }
     }
 
     /// Number of probes.
@@ -403,6 +439,7 @@ pub fn update_irradiance_with_sky(
     if let Some(prev) = prev_probes {
         field.bounce_probes = prev;
     }
+    field.revision = next_gi_revision();
 }
 
 /// The probe grid from the previous update, in the field's scratch buffer.

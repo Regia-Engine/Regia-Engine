@@ -39,3 +39,12 @@ weight parameter still replaces the way it did before. The angle still reads
 `{input}` from `NodeDriveParams`. When the same entity has an `Animator` and
 the weight or joint name is a float on that animator, the animator's float is
 the one that is used. `anim.node_drivers` is unchanged.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+anim.node_drivers {"entity": 1}
+```

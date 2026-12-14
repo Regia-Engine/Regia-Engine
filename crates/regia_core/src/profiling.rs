@@ -15,13 +15,14 @@
 //! [`crate::log::LogConfig::profiler`] and call [`FrameProfiler::end_frame`] once per frame. With the
 //! `tracy` feature the same spans also stream to Tracy.
 
+use crate::clock::Instant;
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use parking_lot::Mutex;
 use tracing::Subscriber;
@@ -457,10 +458,31 @@ pub fn default_host_span_prefix() -> Option<&'static str> {
 
 thread_local! {
     /// This thread runs `App::update` ([`mark_main_thread`]).
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static IS_MAIN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// This thread records the renderer's frames ([`mark_render_thread`]).
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static IS_RENDER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Host spans open on this thread.
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static HOST_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
@@ -634,12 +656,27 @@ thread_local! {
 /// capacity grows to the deepest nesting once; pushing and removing after that never allocates.
 static FLAME_CONTEXTS: parking_lot::RwLock<Vec<(u64, &'static str)>> = parking_lot::RwLock::new(Vec::new());
 
-/// The token of the next [`FlameContextGuard`].
-static NEXT_FLAME_TOKEN: AtomicU64 = AtomicU64::new(0);
+/// The token of the next [`FlameContextGuard`] or [`TaskFlameContext`]. Starts at 1 so every
+/// active context id is non-zero.
+static NEXT_FLAME_TOKEN: AtomicU64 = AtomicU64::new(1);
 
 thread_local! {
     /// Whether this thread is a compute task-pool worker, read once per thread.
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static TASK_POOL_THREAD: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// Flame contexts created on this thread (`(id, name)`), oldest first (ADR-11557).
+    #[cfg_attr(target_os = "android", allow(clippy::missing_const_for_thread_local))]
+    static THREAD_FLAME_CONTEXTS: RefCell<Vec<(u64, &'static str)>> = const { RefCell::new(Vec::new()) };
+    /// Task-scoped flame contexts active on this worker thread (`(id, name)`), oldest first.
+    /// Overrides the process-wide `FLAME_CONTEXTS` stack while a compute-pool job runs (ADR-11557).
+    #[cfg_attr(target_os = "android", allow(clippy::missing_const_for_thread_local))]
+    static WORKER_FLAME_CONTEXTS: RefCell<Vec<(u64, &'static str)>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Whether a thread name is a compute task-pool worker, where a multi-threaded schedule runs its
@@ -671,6 +708,21 @@ fn on_task_pool_thread() -> bool {
 #[must_use = "the context ends when the guard drops"]
 pub struct FlameContextGuard {
     token: u64,
+    name: &'static str,
+}
+
+impl FlameContextGuard {
+    /// Unique non-zero identifier of this flame context.
+    #[must_use]
+    pub fn id(&self) -> u64 {
+        self.token
+    }
+
+    /// Flame-tree root label of this context.
+    #[must_use]
+    pub fn name(&self) -> &'static str {
+        self.name
+    }
 }
 
 impl Drop for FlameContextGuard {
@@ -679,6 +731,13 @@ impl Drop for FlameContextGuard {
         if let Some(pos) = contexts.iter().rposition(|&(token, _)| token == self.token) {
             contexts.remove(pos);
         }
+        drop(contexts);
+        let _ = THREAD_FLAME_CONTEXTS.try_with(|cell| {
+            let mut local = cell.borrow_mut();
+            if let Some(pos) = local.iter().rposition(|&(token, _)| token == self.token) {
+                local.remove(pos);
+            }
+        });
     }
 }
 
@@ -687,19 +746,233 @@ impl Drop for FlameContextGuard {
 /// entered on its own thread, so an ECS system that a multi-threaded schedule runs on a compute
 /// worker would otherwise show as a root, outside the span that ran the schedule. The editor sets
 /// the context around a play frame (`pie_frame`), so play systems show under play. Roots on the
-/// async-compute and IO pools (asset imports, network polls) are not filed under it. Costs nothing
-/// unless flame capture is on; then one read per root span exit on a compute worker.
-/// Process-wide: every [`FrameProfiler`] sees the same context. Contexts nest: the newest live
-/// guard's name is the context, whatever order the guards drop in.
+/// async-compute and IO pools (asset imports, network polls) are not filed under it. Compute-pool
+/// work queued via `crate::tasks` from a thread that does not hold this context gets its own
+/// [`TaskFlameContext`] instead (ADR-11557). Costs nothing unless flame capture is on; then one
+/// read per root span exit on a compute worker. Contexts nest: the newest live guard's name is
+/// the context, whatever order the guards drop in.
 pub fn flame_context(name: &'static str) -> FlameContextGuard {
     let token = NEXT_FLAME_TOKEN.fetch_add(1, Ordering::Relaxed);
     FLAME_CONTEXTS.write().push((token, name));
-    FlameContextGuard { token }
+    let _ = THREAD_FLAME_CONTEXTS.try_with(|cell| {
+        cell.borrow_mut().push((token, name));
+    });
+    FlameContextGuard { token, name }
 }
 
-/// The context a compute worker's root span is filed under now: the newest live guard's name.
+/// The process-wide context a compute worker's root span falls back to when no task-scoped
+/// [`TaskFlameContext`] is active: the newest live guard's name.
 fn current_flame_context() -> Option<&'static str> {
     FLAME_CONTEXTS.read().last().map(|&(_, name)| name)
+}
+
+/// The flame context owned by the calling thread (a task-scoped context on a worker, or a
+/// [`FlameContextGuard`] created on this thread and still live). Returns `None` when this thread
+/// holds no context of its own, even if another thread holds a play flame context.
+fn current_owned_flame_context() -> Option<(u64, &'static str)> {
+    if let Some(entry) = WORKER_FLAME_CONTEXTS
+        .try_with(|cell| cell.borrow().last().copied())
+        .ok()
+        .flatten()
+    {
+        return Some(entry);
+    }
+    THREAD_FLAME_CONTEXTS
+        .try_with(|cell| {
+            let mut local = cell.borrow_mut();
+            if local.is_empty() {
+                return None;
+            }
+            let global = FLAME_CONTEXTS.read();
+            local.retain(|&(token, _)| global.iter().any(|&(g, _)| g == token));
+            local.last().copied()
+        })
+        .ok()
+        .flatten()
+}
+
+/// Effective flame-context label for a root span exit: an explicitly entered worker
+/// [`TaskFlameContext`] on any thread first, then the process-wide `FLAME_CONTEXTS` stack on
+/// compute task-pool threads only (ADR-7427, ADR-11557, ADR-13707).
+fn root_flame_context() -> Option<&'static str> {
+    if let Some(name) = WORKER_FLAME_CONTEXTS
+        .try_with(|cell| cell.borrow().last().map(|&(_, name)| name))
+        .ok()
+        .flatten()
+    {
+        return Some(name);
+    }
+    if on_task_pool_thread() {
+        return current_flame_context();
+    }
+    None
+}
+
+/// Returns the active `(context_id, context_name)` for the calling thread: a task-scoped
+/// [`TaskFlameContext`] first, then a [`FlameContextGuard`] held on this thread, and finally (on
+/// compute-pool worker threads only) the process-wide play context.
+#[must_use]
+pub fn active_flame_context() -> Option<(u64, &'static str)> {
+    if let Some(entry) = current_owned_flame_context() {
+        return Some(entry);
+    }
+    if on_task_pool_thread() {
+        return FLAME_CONTEXTS.read().last().copied();
+    }
+    None
+}
+
+/// A captured flame context (`id`, `name`) that compute-pool jobs carry onto worker threads so
+/// non-play work started during a play frame is filed under its own context rather than the play
+/// frame's (ADR-11557).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TaskFlameContext {
+    id: u64,
+    name: &'static str,
+}
+
+impl TaskFlameContext {
+    /// Captures the calling thread's own flame context if it holds one, or mints a fresh context
+    /// with a unique id and the current span's name (or `default_name`) when the calling thread
+    /// holds no flame context of its own.
+    #[must_use]
+    pub fn capture_for_compute(default_name: &'static str) -> Self {
+        if let Some((id, name)) = current_owned_flame_context() {
+            return Self { id, name };
+        }
+        let name = tracing::Span::current()
+            .metadata()
+            .map_or(default_name, |m| m.name());
+        let id = NEXT_FLAME_TOKEN.fetch_add(1, Ordering::Relaxed);
+        Self { id, name }
+    }
+
+    /// Captures the calling thread's active flame context, or `None` when none is active.
+    ///
+    /// Used across worker thread hops (asset loaders, render threads, audio command batches) so
+    /// work requested during a play frame is attributed to that context without inventing a
+    /// context for unattributed work (ADR-10212 § 2, ADR-13707).
+    #[must_use]
+    pub fn capture_current() -> Option<Self> {
+        active_flame_context().map(|(id, name)| Self { id, name })
+    }
+
+    /// Unique non-zero identifier of this context.
+    #[must_use]
+    pub fn id(self) -> u64 {
+        self.id
+    }
+
+    /// Flame-tree root label of this context.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        self.name
+    }
+
+    /// Activates this context on the calling worker thread until the returned guard drops.
+    pub fn enter(self) -> TaskFlameContextGuard {
+        let _ = WORKER_FLAME_CONTEXTS.try_with(|cell| {
+            cell.borrow_mut().push((self.id, self.name));
+        });
+        TaskFlameContextGuard { id: self.id }
+    }
+}
+
+/// Ends a [`TaskFlameContext::enter`] scope on a worker thread when dropped.
+#[must_use = "the task flame context ends when the guard drops"]
+pub struct TaskFlameContextGuard {
+    id: u64,
+}
+
+impl Drop for TaskFlameContextGuard {
+    fn drop(&mut self) {
+        let _ = WORKER_FLAME_CONTEXTS.try_with(|cell| {
+            let mut stack = cell.borrow_mut();
+            if let Some(pos) = stack.iter().rposition(|&(id, _)| id == self.id) {
+                stack.remove(pos);
+            }
+        });
+    }
+}
+
+const MAX_ATOMIC_FLAME_NAMES: usize = 64;
+static ATOMIC_FLAME_NAMES: [std::sync::OnceLock<&'static str>; MAX_ATOMIC_FLAME_NAMES] =
+    [const { std::sync::OnceLock::new() }; MAX_ATOMIC_FLAME_NAMES];
+static ATOMIC_FLAME_COUNT: AtomicUsize = AtomicUsize::new(0);
+static ATOMIC_FLAME_REGISTER: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
+fn intern_atomic_flame_name(name: &'static str) -> usize {
+    let count = ATOMIC_FLAME_COUNT.load(Ordering::Acquire);
+    for (i, cell) in ATOMIC_FLAME_NAMES[..count].iter().enumerate() {
+        if cell.get().copied() == Some(name) {
+            return i + 1;
+        }
+    }
+    let _guard = ATOMIC_FLAME_REGISTER.lock();
+    let count = ATOMIC_FLAME_COUNT.load(Ordering::Acquire);
+    for (i, cell) in ATOMIC_FLAME_NAMES[..count].iter().enumerate() {
+        if cell.get().copied() == Some(name) {
+            return i + 1;
+        }
+    }
+    if count >= MAX_ATOMIC_FLAME_NAMES {
+        return 0;
+    }
+    let _ = ATOMIC_FLAME_NAMES[count].set(name);
+    ATOMIC_FLAME_COUNT.store(count + 1, Ordering::Release);
+    count + 1
+}
+
+/// Lock-free, allocation-free handoff of an optional [`TaskFlameContext`] to a real-time worker
+/// thread such as an audio callback (ADR-10212 § 2, ADR-13707).
+#[derive(Debug, Default)]
+pub struct AtomicFlameContext {
+    slot: AtomicUsize,
+    id: AtomicU64,
+}
+
+impl AtomicFlameContext {
+    /// An empty context cell.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            slot: AtomicUsize::new(0),
+            id: AtomicU64::new(0),
+        }
+    }
+
+    /// Publishes `context` for a worker thread to read on its next block.
+    pub fn store(&self, context: Option<TaskFlameContext>) {
+        match context {
+            None => {
+                self.slot.store(0, Ordering::Release);
+                self.id.store(0, Ordering::Relaxed);
+            }
+            Some(ctx) => {
+                let slot = intern_atomic_flame_name(ctx.name);
+                self.id.store(ctx.id, Ordering::Relaxed);
+                self.slot.store(slot, Ordering::Release);
+            }
+        }
+    }
+
+    /// Reads the published context without locking or allocating.
+    #[must_use]
+    pub fn load(&self) -> Option<TaskFlameContext> {
+        let slot = self.slot.load(Ordering::Acquire);
+        if slot == 0 {
+            return None;
+        }
+        let name = *ATOMIC_FLAME_NAMES.get(slot - 1)?.get()?;
+        let id = self.id.load(Ordering::Relaxed).max(1);
+        Some(TaskFlameContext { id, name })
+    }
+
+    /// Enters the published context on the calling worker thread, if any.
+    #[must_use]
+    pub fn enter(&self) -> Option<TaskFlameContextGuard> {
+        self.load().map(TaskFlameContext::enter)
+    }
 }
 
 struct LocalShard {
@@ -1476,6 +1749,31 @@ where
                     let _ = FLAME_PATH.try_with(|buf| {
                         let mut buf = buf.borrow_mut();
                         buf.clear();
+                        let first_visible = stack[..pos]
+                            .iter()
+                            .find(|o| o.profiler == profiler && o.flame_visible())
+                            .map(|o| {
+                                if o.over_cap {
+                                    system_name(o.system).unwrap_or(o.name)
+                                } else {
+                                    o.name
+                                }
+                            });
+                        // A system past the slot cap folds under its own interned name.
+                        let name = if open.over_cap {
+                            system_name(open.system).unwrap_or(open.name)
+                        } else {
+                            open.name
+                        };
+                        // A span inside an explicitly carried worker flame context (loader, render,
+                        // audio, or compute task), or on a compute task-pool thread while a
+                        // process-wide flame context is live, stays rooted under that context.
+                        if let Some(context) = root_flame_context()
+                            && first_visible != Some(context)
+                            && !(first_visible.is_none() && name == context)
+                        {
+                            buf.push(context);
+                        }
                         buf.extend(
                             stack[..pos]
                                 .iter()
@@ -1489,19 +1787,6 @@ where
                                     }
                                 }),
                         );
-                        // A root on a task-pool thread inside a flame context goes under it.
-                        if buf.is_empty()
-                            && on_task_pool_thread()
-                            && let Some(context) = current_flame_context()
-                        {
-                            buf.push(context);
-                        }
-                        // A system past the slot cap folds under its own interned name.
-                        let name = if open.over_cap {
-                            system_name(open.system).unwrap_or(open.name)
-                        } else {
-                            open.name
-                        };
                         self.record_edge(buf.as_slice(), name, elapsed);
                     });
                 }
@@ -1726,6 +2011,65 @@ mod tests {
             .expect("context root");
         let under: Vec<&str> = play.children.iter().map(|n| n.name).collect();
         assert_eq!(under, ["play_system_work"], "only compute work under play");
+    }
+
+    #[test]
+    fn a_carried_task_flame_context_files_non_compute_worker_roots_under_it() {
+        let _serial = CONTEXT_TESTS.lock();
+        let profiler = FrameProfiler::new();
+        profiler.set_flame_enabled(true);
+        let dispatch = tracing::Dispatch::new(tracing_subscriber::registry().with(profiler.clone()));
+        let carried = {
+            let _context = flame_context("pie_frame");
+            TaskFlameContext::capture_for_compute("fallback")
+        };
+        let d = dispatch.clone();
+        std::thread::Builder::new()
+            .name("regia-io (0)".to_owned())
+            .spawn(move || {
+                tracing::dispatcher::with_default(&d, || {
+                    let _guard = carried.enter();
+                    let _span = tracing::info_span!("asset_load").entered();
+                });
+            })
+            .and_then(|h| h.join().map_err(|_| std::io::Error::other("panicked")))
+            .expect("io thread");
+        profiler.end_frame();
+        let graph = profiler.flame_graph(1);
+        let play = graph
+            .roots
+            .iter()
+            .find(|n| n.name == "pie_frame")
+            .unwrap_or_else(|| panic!("expected pie_frame root; got {:?}", graph.roots));
+        assert!(
+            play.children.iter().any(|c| c.name == "asset_load"),
+            "expected asset_load under pie_frame; got {:?}",
+            play.children
+        );
+    }
+
+    #[test]
+    fn atomic_flame_context_stores_loads_and_clears_without_locking() {
+        let _serial = CONTEXT_TESTS.lock();
+        let cell = AtomicFlameContext::new();
+        assert_eq!(cell.load(), None);
+        assert_eq!(TaskFlameContext::capture_current(), None);
+
+        let captured = {
+            let _ctx = flame_context("pie_frame");
+            TaskFlameContext::capture_current().expect("active context")
+        };
+        assert_eq!(captured.name(), "pie_frame");
+        cell.store(Some(captured));
+        assert_eq!(cell.load(), Some(captured));
+        {
+            let _guard = cell.enter().expect("entered");
+            assert_eq!(active_flame_context().map(|(_, n)| n), Some("pie_frame"));
+        }
+        assert_eq!(active_flame_context(), None);
+
+        cell.store(None);
+        assert_eq!(cell.load(), None);
     }
 
     /// ADR-7427 (2): nested guards dropped in order restore each outer context in turn.

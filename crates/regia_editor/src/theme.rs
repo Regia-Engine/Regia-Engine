@@ -1129,10 +1129,9 @@ pub fn visuals(tokens: &ThemeTokens) -> egui::Visuals {
     widgets.open.bg_fill = tokens.ground;
     if w.edge.a() > 0 {
         // The brand looks: every control at rest has its 3:1 outline (buttons, fields,
-        // checkboxes), and a control with keyboard focus (egui draws a focused control in its
-        // `active` style; a click does not focus a button) gets the 2 px Signal focus ring.
+        // checkboxes). The `active` style (pressed, or focused) keeps the pressed outline: the
+        // focus ring is drawn separately, only for keyboard focus (`focus_visible`).
         widgets.inactive.bg_stroke = Stroke::new(1.0, w.edge);
-        widgets.active.bg_stroke = Stroke::new(FOCUS_RING_WIDTH, tokens.signal);
         v.text_cursor.stroke.color = tokens.text;
     }
     if tokens.flat {
@@ -1169,16 +1168,42 @@ pub fn visuals(tokens: &ThemeTokens) -> egui::Visuals {
 
 /// Width of the keyboard focus ring, points (the brand's 2 px).
 pub const FOCUS_RING_WIDTH: f32 = 2.0;
+
+/// The color of the keyboard focus ring (`focus_visible`): Signal in a look with control
+/// outlines (`widgets.edge` visible), else the pressed outline `strong`. The contrast audit
+/// measures this color against every surface at 3:1.
+#[must_use]
+pub fn focus_ring_color(tokens: &ThemeTokens) -> Color32 {
+    if tokens.widgets.edge.a() > 0 {
+        tokens.signal
+    } else {
+        tokens.strong
+    }
+}
 /// Corner radius of controls in the flat looks (`radius.control`).
 pub const CONTROL_RADIUS: u8 = 2;
 /// Corner radius of windows, menus and popups in the flat looks (`radius.container`).
 pub const CONTAINER_RADIUS: u8 = 4;
+/// Opacity (of 255) of an overlay's fill while the backdrop blur shows through it
+/// (`appearance.overlay_blur`): the theme's window fill at 80 %, so the blurred frame only tints
+/// the panel and text stays close to its contrast on the opaque fill.
+pub const FROSTED_OVERLAY_ALPHA: u8 = 204;
 
-/// Paints the 2 px Signal focus ring around a focused text field. Buttons, checkboxes and other
-/// controls get theirs from their `active` style ([`visuals`]); a text field draws its focus frame
-/// with the selection stroke, which in the brand looks is the ground-colored text of the inverted
-/// selection and so does not show on a field. Call once per frame after the panels are drawn. Does
-/// nothing when the theme has no control outline (`widgets.edge` transparent: the classic look).
+/// The window fill ([`ThemeTokens::raised`]) made translucent for the backdrop blur:
+/// the same color at [`FROSTED_OVERLAY_ALPHA`].
+#[must_use]
+pub fn frosted_overlay_fill(fill: Color32) -> Color32 {
+    let [r, g, b, _] = fill.to_srgba_unmultiplied();
+    Color32::from_rgba_unmultiplied(r, g, b, FROSTED_OVERLAY_ALPHA)
+}
+
+/// Paints the 2 px Signal focus ring around a focused text field, however it got focus. A text
+/// field draws its focus frame with the selection stroke, which in the brand looks is the
+/// ground-colored text of the inverted selection and so does not show on a field. Does nothing
+/// when the theme has no control outline (`widgets.edge` transparent: the classic look). The
+/// editor shell draws its ring with `focus_visible::paint` instead, which covers every focusable
+/// widget in every look and shows only for keyboard focus; this is for an egui host that themes
+/// with [`apply`] and wants the text-field ring alone.
 pub fn paint_focus_ring(ctx: &egui::Context) {
     let tokens = ui_tokens(ctx);
     if tokens.widgets.edge.a() == 0 {
@@ -3327,10 +3352,14 @@ mod tests {
             egui::Stroke::new(1.0, rgb(0x7c7c84))
         );
         assert_eq!(
-            v.widgets.active.bg_stroke,
-            egui::Stroke::new(FOCUS_RING_WIDTH, Color32::WHITE),
-            "keyboard focus draws the 2 px Signal ring"
+            v.widgets.active.bg_stroke.color, t.strong,
+            "a pressed or focused control keeps the pressed outline"
         );
+        assert!(
+            v.widgets.active.bg_stroke.width < FOCUS_RING_WIDTH,
+            "the 2 px ring is drawn for keyboard focus only (focus_visible), not by a press"
+        );
+        assert_eq!(focus_ring_color(&t), Color32::WHITE, "the ring is Signal");
         assert_eq!(v.widgets.inactive.corner_radius, egui::CornerRadius::same(2));
         assert_eq!(v.window_corner_radius, egui::CornerRadius::same(4));
         assert_eq!(v.menu_corner_radius, egui::CornerRadius::same(4));

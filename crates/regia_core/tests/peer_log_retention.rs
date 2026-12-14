@@ -419,6 +419,23 @@ fn count_and_byte_caps_hold_exactly_at_the_boundary() {
     assert!(left < total, "left {left} cap {}", total - 1);
 }
 
+/// Sets a file's or directory's modification time. Windows needs a handle with
+/// `FILE_WRITE_ATTRIBUTES` (0x100) and, for a directory, `FILE_FLAG_BACKUP_SEMANTICS`
+/// (0x0200_0000); a read-only `File::open` handle is refused there with `Access is denied`.
+fn set_mtime(path: &Path, time: std::time::SystemTime) -> std::io::Result<()> {
+    #[cfg(windows)]
+    let file = {
+        use std::os::windows::fs::OpenOptionsExt;
+        fs::OpenOptions::new()
+            .access_mode(0x100)
+            .custom_flags(0x0200_0000)
+            .open(path)?
+    };
+    #[cfg(not(windows))]
+    let file = fs::File::open(path)?;
+    file.set_modified(time)
+}
+
 /// A far-future or epoch mtime does not change which session is eligible or wipe the root.
 #[test]
 fn mtime_does_not_choose_victims_or_wipe_the_root() {
@@ -428,18 +445,9 @@ fn mtime_does_not_choose_victims_or_wipe_the_root() {
     let notes = root.join("notes.txt");
     fs::write(&notes, b"keep").expect("test operation");
     let future = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(4_102_444_799);
-    fs::File::open(&oldest)
-        .expect("test operation")
-        .set_modified(future)
-        .expect("test operation");
-    fs::File::open(oldest.join("session.log"))
-        .expect("test operation")
-        .set_modified(future)
-        .expect("test operation");
-    fs::File::open(&newest)
-        .expect("test operation")
-        .set_modified(std::time::SystemTime::UNIX_EPOCH)
-        .expect("test operation");
+    set_mtime(&oldest, future).expect("test operation");
+    set_mtime(&oldest.join("session.log"), future).expect("test operation");
+    set_mtime(&newest, std::time::SystemTime::UNIX_EPOCH).expect("test operation");
     let at_cap = prune(&root, tight(2, u64::MAX)).expect("test operation");
     assert_eq!(at_cap.deleted, 0, "{at_cap:?}");
     assert!(oldest.exists() && newest.exists() && notes.is_file());

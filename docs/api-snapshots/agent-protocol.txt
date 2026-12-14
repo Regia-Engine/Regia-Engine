@@ -259,6 +259,17 @@ method: agent.cook
   result: { job, command } | { dry_run, command, cwd }; the job's result: { ok, exit_code, cancelled, artifact, report (regia cook --json), tail, lines, command }
   errors: F0013 cook_bad_platform cook_bad_quality cook_busy cook_desktop_only cook_no_manifest cook_spawn_failed
 
+method: agent.find_methods
+  permission: read
+  tool: find_methods
+  mutating: false
+  cost: light
+  limit: {"kind":"bytes","max":1024,"param":"query"}
+  param: limit integer optional
+  param: query string required
+  result: { methods: [{ name, summary, toolset, toolsets }] }
+  errors: none
+
 method: agent.golden_test
   permission: build
   tool: golden_test
@@ -383,6 +394,19 @@ method: agent.schema
   result: { protocol, limits, methods: [{ name, tool, description, params, result, mutating, permission, example, errors, limits, cost }] }
   errors: F0003
 
+method: agent.toolsets
+  permission: read
+  tool: toolsets
+  mutating: false
+  cost: light
+  limit: {"kind":"bytes","max":1024,"param":"check_method"}
+  limit: {"kind":"items","max":256,"param":"names"}
+  param: action string optional
+  param: check_method string optional
+  param: names array optional
+  result: { toolsets: [{ name, enabled }] }
+  errors: tool_scope_denied unknown_toolset
+
 method: ai.attitude_set
   permission: play
   tool: ai_attitude_set
@@ -499,6 +523,22 @@ method: ai.goap_validate
   param: text string optional
   result: { path, ok, code, message, name?, bool_facts?, int_facts?, actions?: [{ name, cost, leaf }], goals?: [{ name, priority }] }
   errors: F0003
+
+method: ai.mode_orders
+  permission: read
+  tool: ai_mode_orders
+  mutating: false
+  cost: light
+  param: bots array required
+  param: contacts array optional
+  param: flags array optional
+  param: hill object optional
+  param: mode string required
+  param: pickups array optional
+  param: tick integer optional
+  param: world_seed integer optional
+  result: { mode, orders: [{ id, goal, focus_enemy, koth, ctf }], dead }
+  errors: bad_params
 
 method: ai.perception_get
   permission: read
@@ -715,6 +755,17 @@ method: ai.utility_list
   result: { reasoners: [{ entity, path, interval_ticks, action_key, current_action, decisions, generation, loaded, has_blackboard, actions }], definitions: [{ path, generation, loaded, error }] }
   errors: ai_utility_unavailable
 
+method: ai.wingman_plan
+  permission: read
+  tool: ai_wingman_plan
+  mutating: false
+  cost: light
+  param: command object required
+  param: units array required
+  param: world object required
+  result: { command, stance, plans: [{ id, slot, steer: { point, arrive_m, anchor_vel } | null, fire, fire_target, callout, option_bias, report }], missing }
+  errors: bad_params unknown_command
+
 method: anim.bind_pose_get
   permission: read
   tool: anim_bind_pose_get
@@ -765,6 +816,42 @@ method: anim.crowd_status
   param: agent integer optional
   result: { agents, archetypes: [{ name, joints, hip_height, has_legs, gaits: [{ clip, speed, cycle, planted }] }], step, evaluated_poses, shared_hits, updated, skipped, per_tier, locked_feet, digest, agent: null | { id, archetype, tier, gait, weight, phase, rate, speed, yaw, position, hip_ratio, feet_locked, feet_planted, evaluated } }
   errors: F0003 bad_agent
+
+method: anim.dynamics_bake
+  permission: read
+  tool: anim_dynamics_bake
+  mutating: false
+  cost: light
+  param: clip string optional
+  param: entity integer required
+  param: fps number optional
+  param: from integer optional
+  param: interval integer optional
+  param: mode string optional
+  param: offset integer optional
+  param: to integer optional
+  result: { entity, clip, from, to, fps, key_frame_count, simulated_steps, track_count, canonical_key_bytes, canonical_key_hash }
+  errors: F0003
+
+method: anim.dynamics_list
+  permission: read
+  tool: anim_dynamics_list
+  mutating: false
+  cost: light
+  param: entity integer required
+  result: { entity, count, layers: [{ index, name, kind, enabled, weight, blend_mode, has_world, step_count, world_bodies, world_joints, settings, bodies, articulations, winds, joints }] }
+  errors: F0003
+
+method: anim.dynamics_set_enabled
+  permission: play
+  tool: anim_dynamics_set_enabled
+  mutating: true
+  cost: light
+  param: enabled boolean required
+  param: entity integer required
+  param: layer string|integer required {"type":["string","integer"]}
+  result: { entity, layer }
+  errors: F0003
 
 method: anim.foot_plant_simulate
   permission: read
@@ -1095,6 +1182,37 @@ method: anim.node_drivers
   result: { entity, drives: [{ node, kind, input, primary, secondary, value, axis | yaw_axis, pitch_axis, limits, pitch_value }], params: [{ name, value }] } or { entities: [ that object, ... ] }
   errors: F0003
 
+method: anim.notify_log
+  permission: read
+  tool: anim_notify_log
+  mutating: false
+  cost: light
+  limit: {"kind":"range","max":120.0,"min":0.0,"param":"frames"}
+  param: entity integer optional
+  param: frames integer optional
+  result: { frame, log, stats }
+  errors: notify_map_invalid
+
+method: anim.notify_map_edit
+  permission: assets
+  tool: anim_notify_map_edit
+  mutating: true
+  cost: light
+  param: asset string required
+  param: dry_run boolean optional
+  param: edit object required
+  result: { asset, saved, map, undo_depth? }
+  errors: notify_map_invalid notify_map_io notify_map_missing notify_map_no_undo
+
+method: anim.notify_map_get
+  permission: read
+  tool: anim_notify_map_get
+  mutating: false
+  cost: light
+  param: asset string optional
+  result: { asset?, map?, ron?, maps?, default? }
+  errors: notify_map_invalid notify_map_io notify_map_missing
+
 method: anim.profile_check
   permission: read
   tool: anim_profile_check
@@ -1296,6 +1414,58 @@ method: anim.sync_state
   result: { entity, setup: null | { groups, marked_clips: [{ clip, markers }] }, groups: [{ name, leader: null | { clip, time, speed, looping } }] }
   errors: F0003
 
+method: anim.synthesize
+  permission: assets
+  tool: anim_synthesize
+  mutating: true
+  cost: light
+  limit: {"kind":"bytes","max":128,"param":"name"}
+  limit: {"kind":"items","max":256,"param":"poses"}
+  limit: {"kind":"items","max":4096,"param":"path"}
+  param: database string required
+  param: name string optional
+  param: output string optional
+  param: path array optional
+  param: path_track object optional
+  param: poses array optional
+  param: seed integer optional
+  param: settings object optional
+  result: { job, output }
+  errors: none
+
+method: anim.synthesize_preview
+  permission: read
+  tool: anim_synthesize_preview
+  mutating: false
+  cost: heavy
+  limit: {"kind":"bytes","max":128,"param":"name"}
+  limit: {"kind":"items","max":256,"param":"poses"}
+  limit: {"kind":"items","max":4096,"param":"path"}
+  param: database string required
+  param: name string optional
+  param: path array optional
+  param: path_track object optional
+  param: poses array optional
+  param: seed integer optional
+  param: settings object optional
+  result: { database, path_offset, name, seed, settings, report: { duration, frames, sample_rate, max_path_error, max_search_path_error, mean_search_path_error, max_facing_error, contacts, foot_skate_mean_cm, foot_skate_max_cm, transitions, transition_list: [{ time, from_clip, to_clip, to_time, pose_cost }], cost, median_pose_nn, pose_threshold, top_speed, key_poses: [{ time, target, pose_distance, tag_present, reached }], states_expanded }, clip: { name, duration, sample_rate, tracks }, root_samples: [[t, x, z]], written }
+  errors: none
+
+method: anim.trail
+  permission: read
+  tool: anim_trail
+  mutating: false
+  cost: light
+  limit: {"kind":"items","max":64,"param":"bones"}
+  param: bones array required
+  param: clip string optional
+  param: entity integer required
+  param: from integer optional
+  param: space string optional
+  param: to integer optional
+  result: { entity, clip, fps, from, to, space, bones: [{ name, joint, points: [{ frame, time, position: [x, y, z], key }] }] }
+  errors: F0003
+
 method: anim.warp_state
   permission: read
   tool: anim_warp_state
@@ -1337,7 +1507,7 @@ method: assets.access_trace
   mutating: false
   cost: light
   param: limit number optional
-  result: { enabled, sink_available, sink_error, total, written, evicted, events: [{ sequence, outcome, operation, path, path_truncated }] }
+  result: { enabled, sink_available, sink_error, total, written, evicted, rotations, max_bytes, events: [{ sequence, outcome, operation, path, path_truncated }] }
   errors: none
 
 method: assets.check_contract
@@ -1448,7 +1618,7 @@ method: assets.list
   param: kind string optional
   param: limit number optional
   param: query string optional
-  result: { assets: [{ path, id, type }], count }
+  result: { assets: [{ path, id, type }], count, dev_source?: "remote" }
   errors: F0016
 
 method: assets.load
@@ -1615,6 +1785,53 @@ method: assets.watch_status
   result: { watching, roots, debounce_ms, reloads, errors, last?, recent: [{ path, kind, ms, ok, error? }] }
   errors: none
 
+method: audio.acoustics_info
+  permission: read
+  tool: audio_acoustics_info
+  mutating: false
+  cost: light
+  result: { installed, tier, enabled, geometry, budget, listener, frame, room, room_ir, occlusion, extended }
+  errors: F0013
+
+method: audio.acoustics_probe
+  permission: read
+  tool: audio_acoustics_probe
+  mutating: false
+  cost: light
+  limit: {"kind":"items","max":1024,"param":"area"}
+  limit: {"kind":"items","max":4096,"param":"line"}
+  limit: {"kind":"items","max":512,"param":"primitives"}
+  limit: {"kind":"range","max":100000.0,"min":0.001,"param":"max_distance"}
+  param: area array optional
+  param: closed boolean optional
+  param: emitter array optional
+  param: line array optional
+  param: listener array required
+  param: max_distance number optional
+  param: primitives array optional
+  result: { listener, source, distance, tier, geometry, extended, occlusion, occlusion_queries, room, early_reflections }
+  errors: F0013
+
+method: audio.acoustics_set
+  permission: edit_scene
+  tool: audio_acoustics_set
+  mutating: true
+  cost: light
+  limit: {"kind":"items","max":512,"param":"primitives"}
+  limit: {"kind":"range","max":100000.0,"min":0.0,"param":"queries_per_frame"}
+  limit: {"kind":"range","max":4096.0,"min":0.0,"param":"room_rays_per_frame"}
+  param: enabled boolean optional
+  param: extended boolean optional
+  param: occlusion boolean optional
+  param: primitives array optional
+  param: queries_per_frame number optional
+  param: room boolean optional
+  param: room_ir boolean optional
+  param: room_rays_per_frame number optional
+  param: tier string optional
+  result: { created, tier, enabled, geometry, primitives, budget }
+  errors: F0013
+
 method: audio.ambience
   permission: read
   tool: audio_ambience
@@ -1669,8 +1886,10 @@ method: audio.announce
   cost: light
   limit: {"kind":"bytes","max":128,"param":"bank"}
   param: bank string required
+  param: cooldown_ms integer optional
   param: line_id integer optional
-  result: { outcome: "started" | "preempted" | "queued" | "rejected", bank, line_id, queued, playing_bank, playing_line_id }
+  param: minimum_gap_ms integer optional
+  result: { outcome: "started" | "preempted" | "queued" | "rejected", bank, line_id, queued, playing_bank, playing_line_id, cooldown_ms, minimum_gap_ms, gap_remaining_ms }
   errors: audio_announce_bad_line audio_announce_bad_params audio_announce_no_audio audio_announce_unknown_bank
 
 method: audio.bus_effect_set
@@ -1959,6 +2178,23 @@ method: audio.music_transition
   result: { name, sync, at_secs, at_frame, bar, beat, noop }
   errors: F0013 music_start_failed music_unknown_track
 
+method: audio.offline_tools
+  permission: play
+  tool: audio_offline_tools
+  mutating: true
+  cost: heavy
+  limit: {"kind":"items","max":65536,"param":"samples"}
+  param: channels integer optional
+  param: operation string required
+  param: out_dir string optional
+  param: path string optional
+  param: sample_rate integer optional
+  param: samples array optional
+  param: settings object optional
+  param: silence_threshold number optional
+  result: Levels or { levels, settings, wav? }
+  errors: F0003
+
 method: audio.patch_state
   permission: read
   tool: audio_patch_state
@@ -2158,6 +2394,29 @@ method: audio.set_emitter
   param: spatial_blend number optional
   param: volume_db number optional
   result: { created, before, after }
+  errors: F0003 F0013
+
+method: audio.set_extended_source
+  permission: edit_scene
+  tool: audio_set_extended_source
+  mutating: true
+  cost: light
+  limit: {"kind":"items","max":1024,"param":"area"}
+  limit: {"kind":"items","max":4096,"param":"line"}
+  limit: {"kind":"range","max":1000.0,"min":0.01,"param":"reference_m"}
+  limit: {"kind":"range","max":1000.0,"min":0.1,"param":"variation_cell_m"}
+  limit: {"kind":"range","max":24.0,"min":0.0,"param":"variation_db"}
+  limit: {"kind":"range","max":4294967295.0,"min":0.0,"param":"seed"}
+  param: area array optional
+  param: closed boolean optional
+  param: entity number required
+  param: line array optional
+  param: reference_m number optional
+  param: remove boolean optional
+  param: seed number optional
+  param: variation_cell_m number optional
+  param: variation_db number optional
+  result: { entity, length_m, removed }
   errors: F0003 F0013
 
 method: audio.set_footsteps
@@ -3314,7 +3573,7 @@ method: configurator.resolve
   mutating: false
   cost: light
   param: picks object optional
-  result: { product_key, orderable, variant_key, sku, picks, cart_mode, cart_lines, made_to_order_line, statement, geometry_key, open, reasons: [{ code, group?, value? }], details: [{ code, group?, value?, message }], listing }
+  result: { product_key, orderable, variant_key, sku, picks, cart_mode, cart_lines, made_to_order_line, statement, geometry_key, open, reasons: [{ code, group?, value? }], details: [{ code, group?, value?, message }], caveats: [string], listing }
   errors: configurator_not_open
 
 method: configurator.set_pick
@@ -3623,6 +3882,33 @@ method: coroutines.list
   cost: light
   result: { count, running, coroutines: [{ id, generation, label, owner, started_frame, waiting, seconds_left, frames_left, finished }] }
   errors: F0003
+
+method: crowd.demote
+  permission: play
+  tool: crowd_demote
+  mutating: true
+  cost: light
+  param: entity integer required
+  result: { agent, entity, position }
+  errors: bad_entity crowd_client_side crowd_not_promoted
+
+method: crowd.promote
+  permission: play
+  tool: crowd_promote
+  mutating: true
+  cost: light
+  limit: {"kind":"range","max":4294967295.0,"min":0.0,"param":"agent"}
+  param: agent integer required
+  result: { agent, entity, promoted, max_promoted }
+  errors: bad_agent crowd_already_promoted crowd_cap_reached crowd_client_side crowd_not_agent crowd_not_running
+
+method: crowd.promotion_status
+  permission: read
+  tool: crowd_promotion_status
+  mutating: false
+  cost: light
+  result: { agents, step, radius_m, demote_radius_m, demote_after_s, max_promoted, blend_s, archetype_prefab, promoted: [{ agent, entity, body, reason, at_step, outside_s, position }], promotions, demotions, cap_refusals }
+  errors: crowd_not_running
 
 method: curves.delete
   permission: assets
@@ -4140,6 +4426,23 @@ method: detsim.hover_step
   result: { state: { pos, ...HoverState }, pose: { position, yaw, cushion_pitch, roll, lean_pitch, lean_roll, speed, altitude, aim_altitude, airborne, in_air }, report: { steps, dt, recovered, hops, jumps, floor }, digest }
   errors: hover_bad_input hover_bad_params hover_steps_limit
 
+method: detsim.mount_step
+  permission: read
+  tool: detsim_mount_step
+  mutating: false
+  cost: light
+  param: aim object optional
+  param: dt number optional
+  param: mode string optional
+  param: parent object optional
+  param: provider string optional
+  param: settings object optional
+  param: state object optional
+  param: steps integer optional
+  param: trace boolean optional
+  result: { state: { yaw, pitch, yaw_rate, pitch_rate, target_yaw, target_pitch, frame_rotation, frame_valid }, report: { muzzle: { position, rotation, forward }, reaction_torque, yaw_accel, pitch_accel, yaw_at_limit, pitch_at_limit }, parent: { position, rotation, forward }, state_hash, steps, dt, provider, mode, trace?: [{ tick, yaw, pitch, yaw_rate, pitch_rate, forward }] }
+  errors: mount_bad_params mount_steps_limit
+
 method: detsim.projectile_penetrate
   permission: read
   tool: detsim_projectile_penetrate
@@ -4207,13 +4510,23 @@ method: diagnostics.crash_reports
   result: { reports: [{ name, bytes, modified_unix_ms }], count } or { name, content }
   errors: F0003
 
+method: diagnostics.lifeline
+  permission: read
+  tool: lifeline
+  mutating: false
+  cost: light
+  result: { available, status: null | { heartbeats, polls, loading, paused, quit, stalled, stalls, deep_dumps, reports, dropped } }
+  errors: none
+
 method: diagnostics.report_sources
   permission: read
   tool: report_sources
   mutating: false
   cost: heavy
-  result: { directories: { logs, crashes, feedback, pipeline_cache }, artifacts: [{ kind, path, bytes, modified_unix_ms, pipeline_key }], count, issues: [{ path, code, message }], truncated }
-  errors: none
+  param: authorize_upload boolean optional
+  param: cache_name string optional
+  result: { directories: { logs, crashes, feedback, pipeline_cache }, upload_authorized, artifacts?: [{ kind, path, bytes, modified_unix_ms, pipeline_key, payload_valid?, upload_authorized? }], accepted_cache_keys?: [{ path, payload_bytes, blake3, pipeline_key }], uploaded?, count, issues?: [{ path, code, message }], truncated }
+  errors: report_sources_invalid_payload report_sources_unauthorized
 
 method: dialogue.list
   permission: read
@@ -4552,6 +4865,133 @@ method: fog.texture_stats
   result: { cols, rows, origin, cell_m, dirty_rows, fading_rows, rows_uploaded, upload_bytes, runs, syncs, total_upload_bytes, full_uploads, overlay: { cols, rows, draws, texture_creates, rows_uploaded, bytes_uploaded, last_rows, copies, failures, pending_rows } | null, look: { enabled, strength, explored_darkness, explored_tint, unexplored_darkness, unexplored_tint, softness } | null, debug_view }
   errors: F0003
 
+method: foliage.adopt
+  permission: assets
+  tool: foliage_adopt
+  mutating: true
+  cost: heavy
+  limit: {"kind":"bytes","max":4096,"param":"mesh"}
+  limit: {"kind":"bytes","max":4096,"param":"out_dir"}
+  limit: {"kind":"bytes","max":64,"param":"preset"}
+  limit: {"kind":"range","max":256.0,"min":1.0,"param":"bone_budget"}
+  param: bone_budget integer optional
+  param: entity integer optional
+  param: mesh string required
+  param: out_dir string optional
+  param: preset string optional
+  param: root array optional
+  param: sway object optional
+  result: { mesh, source, cooked, preset, sway: { stiffness, height_m, from }, candidates: [{ preset, tip_deflection_m, sway_offset_m, score }], bone_count, first_mode_hz, modes: [{ hz, zeta }], band: { low_hz, cantilever_hz, high_hz, inside }, band_warning, entity, sway_dropped, report: { bone_count, branches, long_branches, segments_before_budget, pruned_branches, leaf_clusters, leaf_vertices, woody_components, floating_components, unbound_vertices, root, level_step_m, height_m, base_radius_m, hints } }
+  errors: F0003 foliage_no_rig foliage_not_a_plant foliage_unknown_preset plantdyn_cook_eigen plantdyn_cook_input plantdyn_cook_meshlets plantdyn_cook_write
+
+method: foliage.auto_rig
+  permission: read
+  tool: foliage_auto_rig
+  mutating: false
+  cost: heavy
+  limit: {"kind":"bytes","max":4096,"param":"mesh"}
+  limit: {"kind":"range","max":256.0,"min":1.0,"param":"bone_budget"}
+  param: bone_budget integer optional
+  param: mesh string required
+  param: root array optional
+  result: { mesh, vertices, bone_budget, bones: [{ parent, branch, pivot, tip, radius_m }], report: { bone_count, branches, long_branches, segments_before_budget, pruned_branches, leaf_clusters, leaf_vertices, woody_components, floating_components, unbound_vertices, root, level_step_m, height_m, base_radius_m, hints } }
+  errors: F0003 foliage_no_rig foliage_not_a_plant plantdyn_cook_input
+
+method: foliage.break
+  permission: play
+  tool: foliage_break
+  mutating: true
+  cost: light
+  param: bone integer required
+  param: entity integer required
+  result: { entity, bone, tick, bones, mass_kg, centroid }
+  errors: F0003 foliage_not_a_plant foliage_unknown_bone
+
+method: foliage.clear_trample
+  permission: play
+  tool: foliage_clear_trample
+  mutating: true
+  cost: light
+  result: { cleared, trails_removed }
+  errors: F0003
+
+method: foliage.contacts
+  permission: read
+  tool: foliage_contacts
+  mutating: false
+  cost: light
+  param: debug boolean optional
+  result: { tick, counts: { pushers, contacts, dropped_pushers, dropped_contacts, t2, pass_through }, ranked, contacts: [{ pusher, plant, bone, depth_m, force_n, point, tier }], cpu_contacts: [...], reactions: [{ pusher, force_n, energy_j, velocity_change }], synthetic: [{ id, ticks_left }], debug?: [{ plant, residual_m, joints: [{ bone, correction_rad, at_alpha_max }] }] }
+  errors: F0003
+
+method: foliage.dynamics
+  permission: read
+  tool: foliage_dynamics
+  mutating: false
+  cost: light
+  result: { tier, device_tier, budgets: { name, t1_plants, t1_modes, bones, t2_plants, pushers, grass_blades, trample_texels, trample_texel_m, wind_volume, wind_cell_m, wind_every_second_tick, gpu_ms }, counts: { t0, t1, t2, pushers, contacts, dropped_pushers, dropped_contacts, dropped_ticks, pass_through, overflow_t1, promoted, demoted, fading }, gpu_ms: { wind, pushers, modal, bones, trample, bounds }, shadow: { foliage_moving, foliage_still, foliage_pages }, settings: { tier, forced_tier, budgets, t1_distance_m, t0_modes, field_drives_sway } }
+  errors: F0003
+
+method: foliage.plant
+  permission: read
+  tool: foliage_plant
+  mutating: false
+  cost: light
+  limit: {"kind":"bytes","max":4096,"param":"asset"}
+  param: asset string required
+  result: { asset, kind, cooked, format_version, preset, bone_count, bones: [{ parent, depth, pivot, tip, length_m, radius_m, mass_kg, stiffness, drag_area_m2, capsule_radius_m, sample }], modes: [{ hz, zeta }], mass_kg, samples, vertices, clusters, groups, cylinder: { base, radius, height }, breakable, source: { mesh, binding, preset, bone_budget, modes, skeleton_bones, overrides } }
+  errors: F0003 foliage_not_a_plant foliage_rig_too_large foliage_unknown_preset plantdyn_invalid plantdyn_parse plantdyn_version
+
+method: foliage.push
+  permission: play
+  tool: foliage_push
+  mutating: true
+  cost: light
+  limit: {"kind":"range","max":10.0,"min":0.0,"param":"half_height"}
+  limit: {"kind":"range","max":10.0,"min":0.0,"param":"strength"}
+  limit: {"kind":"range","max":10.0,"min":0.01,"param":"radius"}
+  limit: {"kind":"range","max":1000000.0,"min":0.01,"param":"mass"}
+  limit: {"kind":"range","max":3600.0,"min":1.0,"param":"ticks"}
+  param: drive string optional
+  param: half_height number optional
+  param: mass number optional
+  param: position array required
+  param: radius number optional
+  param: rank string optional
+  param: strength number optional
+  param: ticks integer optional
+  param: velocity array optional
+  result: { id, ticks, alive }
+  errors: F0003 foliage_push_limit
+
+method: foliage.set_dynamics
+  permission: edit_scene
+  tool: foliage_set_dynamics
+  mutating: true
+  cost: light
+  param: budgets object optional
+  param: t0_modes integer optional
+  param: t1_distance_m number optional
+  param: tier string optional
+  result: { before: { tier, forced_tier, budgets, t1_distance_m, t0_modes, field_drives_sway }, after: { … }, inserted }
+  errors: foliage_unknown_tier
+
+method: foliage.trample
+  permission: read
+  tool: foliage_trample
+  mutating: false
+  cost: light
+  limit: {"kind":"range","max":16384.0,"min":1.0,"param":"limit"}
+  limit: {"kind":"range","max":64.0,"min":0.0,"param":"radius"}
+  limit: {"kind":"range","max":64.0,"min":0.01,"param":"step"}
+  param: center array required
+  param: class string optional
+  param: limit integer optional
+  param: radius number optional
+  param: step number optional
+  result: { tick, hz, epoch, window: { origin, side, texel_m, bounds }, counts: { stamps, restamps, trails, dropped_trails, ticks, dropped_pushers, coarse_cells }, classes: [{ name, hold_s, recovery_s }], class, coarse_share, samples: [{ x, z, tick, age_s, strength, crushed, direction, bend_deg }] }
+  errors: F0003
+
 method: functest.abort
   permission: play
   tool: functest_abort
@@ -4851,12 +5291,17 @@ method: input.rebind
   tool: input_rebind
   mutating: true
   cost: light
-  param: action string required
-  param: context string required
+  param: action string optional
+  param: actions array optional
+  param: allow_overlap array optional
+  param: choice string optional
+  param: confirm_conflicts boolean optional
+  param: context string optional
   param: mode string optional
+  param: shift string optional
   param: slot string optional
-  result: { context, action, mode, slot, steps }
-  errors: F0003 F0013 input_not_installed rebind_bad_mode rebind_unknown_action rebind_unknown_context
+  result: { context, action, mode, slot, steps, confirm_conflicts } | rebind_state (choice, shift or overlap policy)
+  errors: F0003 F0013 input_not_installed rebind_bad_mode rebind_bad_plan rebind_not_pending rebind_shift_clash rebind_shift_edge rebind_stale_plan rebind_swap_ambiguous rebind_unknown_action rebind_unknown_context
 
 method: input.rebind_axis
   permission: play
@@ -4903,6 +5348,7 @@ method: input.rebind_reset
   mutating: true
   cost: light
   param: action string optional
+  param: actions array optional
   param: context string optional
   result: { context, action, reset } | { reset }
   errors: F0003 F0013 input_not_installed rebind_no_default rebind_unknown_context
@@ -4922,7 +5368,7 @@ method: input.rebind_state
   mutating: false
   cost: light
   param: context string optional
-  result: { pending: { context, action, mode, slot, step, total, prompt, captured } | null, outcome: { context, action, input, conflicts, slot } | null, persist_error, persist_blocked, contexts: { name: [{ action, kind, binding, overridden, modes, slots: { keyboard_mouse, gamepad: { binding, tuning, has_dead_zone } }, conflicts }] } }
+  result: { pending: { context, action, mode, slot, step, total, prompt, captured, confirm_conflicts } | null, planned: { context, action, input, conflicts, can_swap } | null, allowed_overlaps: [{ context, actions }], outcome: { context, action, input, conflicts, slot } | null, persist_error, plan_error, persist_blocked, contexts: { name: [{ action, kind, binding, overridden, modes, slots: { keyboard_mouse, gamepad: { binding, tuning, has_dead_zone } }, conflicts }] } }
   errors: F0003 F0013 input_not_installed rebind_unknown_context
 
 method: input.spacemouse_inject
@@ -5076,7 +5522,7 @@ method: level.export_bake
   mutating: true
   cost: light
   param: path string optional
-  result: { ok, desc, stale, statics, skipped, skipped_by, skipped_entities: [{ entity, reason }], terrain, triangles, bounds, bounds_override, sun_source, sun, sky, sky_bodies, bundle, mesh_layers?: { terrains, chunks, bands, collars }, hash, checkpoint: { exists, resumable, path, kind?, units_done?, units_total?, remaining?, eta_seconds?, code? } | null }
+  result: { ok, desc, stale, statics, skipped, skipped_by, skipped_entities: [{ entity, reason }], terrain, triangles, bounds, bounds_override, sun_source, sun, sky, sky_bodies, extra_suns, extra_suns_dropped, bundle, mesh_layers?: { terrains, chunks, bands, collars }, hash, checkpoint: { exists, resumable, path, kind?, units_done?, units_total?, remaining?, eta_seconds?, code? } | null }
   errors: F0003
 
 method: level.get_baked_gi
@@ -5549,6 +5995,15 @@ method: logic.emit
   result: { queued }
   errors: none
 
+method: logic.list
+  permission: read
+  tool: logic_list
+  mutating: false
+  cost: light
+  param: defs boolean optional
+  result: { graphs: [{ entity, fingerprint, rules, running, paused, ticks, source, debug: { pause_on_rule, pause_on_event, disabled }, def? }] }
+  errors: none
+
 method: logic.reload
   permission: play
   tool: logic_reload
@@ -5566,7 +6021,8 @@ method: logic.status
   mutating: false
   cost: light
   param: entity number required
-  result: { running, paused, ticks, evaluations, rules: [{ name, fires, matches, last_fired_tick, cooldown_remaining, chain_busy }], locals, world, trace }
+  param: scopes boolean optional
+  result: { running, paused, ticks, evaluations, rules: [{ name, fires, matches, last_fired_tick, cooldown_remaining, chain_busy }], locals, world, trace, scopes?: { world, locals, entity, boards } }
   errors: none
 
 method: logic.world
@@ -5627,7 +6083,7 @@ method: logs.read
   param: since number optional
   param: target string optional
   param: tick number optional
-  result: { records: [{ seq, unix_ms, level, target, message, context: { session, peer, tick, sequence }, completeness: { queued_records, queued_bytes, dropped_lines, dropped_bytes, oversize_lines, errors, incomplete, complete, recovered } }], next, overwritten }
+  result: { records: [{ seq, unix_ms, level, target, message, context: { session, peer, tick, sequence }, completeness: { queued_records, queued_bytes, dropped_lines, dropped_bytes, oversize_lines, errors, incomplete, complete, recovered } }], next, overwritten, file_writer: { offered, dropped, oversize, processed, repeated, capped, failures, archived, archive_failures } | null }
   errors: none
 
 method: logs.retention_inspect
@@ -5710,10 +6166,13 @@ method: logs.triage
   mutating: false
   cost: heavy
   limit: {"kind":"items","max":4096,"param":"bundles"}
+  limit: {"kind":"items","max":64,"param":"project_markers"}
   param: bundles array required
   param: include_stitched boolean optional
+  param: mode string optional
+  param: project_markers array optional
   param: settings object optional
-  result: { schema, sessions, files }
+  result: { schema, sessions, files } or crashes: { ok, reports, groups }
   errors: logs_triage_empty logs_triage_input logs_triage_limit logs_triage_overlap logs_triage_path logs_triage_range logs_triage_settings
 
 method: looks.cut
@@ -6391,6 +6850,29 @@ method: nav.crowd_link_queues
   result: { exclusive, timeout_steps, holders: [{ link, user_id, agent }...], queues: [{ link, user_id, agents }...], waits, timeouts }
   errors: F0003
 
+method: nav.crowd_set_air_control
+  permission: play
+  tool: nav_crowd_set_air_control
+  mutating: true
+  cost: light
+  param: acceleration number optional
+  param: collide_agents boolean optional
+  param: enabled boolean required
+  param: max_fall number optional
+  param: max_speed number optional
+  result: { enabled, acceleration, max_speed, collide_agents, max_fall, flight_collisions }
+  errors: F0003
+
+method: nav.crowd_set_air_input
+  permission: play
+  tool: nav_crowd_set_air_input
+  mutating: true
+  cost: light
+  param: id integer required
+  param: input array required
+  result: { id, input, flight: { position, velocity, seconds, steps, collisions, last_hit } | null, state }
+  errors: F0003
+
 method: nav.crowd_set_filter
   permission: play
   tool: nav_crowd_set_filter
@@ -6975,6 +7457,30 @@ method: net.bandwidth
   result: { pipeline, peers: [{ peer, bytes_per_second, rate, declared_rate, budget, budget_used, relevant, spawns_pending, deferred, starved, resyncs, tier_held, tier_sent: { near, mid, far }, by, keys }], interest: { evaluations, grid_marked, held_kept, band_radii_m } }
   errors: none
 
+method: net.bandwidth_components
+  permission: read
+  tool: net_bandwidth_components
+  mutating: false
+  cost: light
+  limit: {"kind":"range","max":3600.0,"min":1.0,"param":"window_ticks"}
+  param: connection integer optional
+  param: window_ticks integer optional
+  result: { on, window_ticks, connections: [{ connection, from_tick, to_tick, send_ticks, wire_bytes, entity_bytes, frame_bytes, spawn_bytes, full_bytes, delta_bytes, despawn_bytes, full_ratio, starved_events, truncated, components: [{ component, type_name, bits, bytes, share, spawn_bytes, full_bytes, delta_bytes, despawn_bytes }] }] }
+  errors: none
+
+method: net.bandwidth_entities
+  permission: read
+  tool: net_bandwidth_entities
+  mutating: false
+  cost: light
+  limit: {"kind":"range","max":1000.0,"min":1.0,"param":"top"}
+  limit: {"kind":"range","max":3600.0,"min":1.0,"param":"window_ticks"}
+  param: connection integer optional
+  param: top integer optional
+  param: window_ticks integer optional
+  result: { on, window_ticks, connections: [{ connection, from_tick, to_tick, send_ticks, wire_bytes, entity_bytes, frame_bytes, spawn_bytes, full_bytes, delta_bytes, despawn_bytes, full_ratio, starved_events, truncated, entities: [{ net_id, entity, bits, bytes, spawn_bytes, full_bytes, delta_bytes, despawn_bytes, starved_ticks, components }], starved: [{ net_id, starved_ticks, reason, last_starved_tick, ticks_since_sent }], starved_truncated }] }
+  errors: none
+
 method: net.bodies
   permission: read
   tool: net_bodies
@@ -7213,7 +7719,7 @@ method: net.lockstep
   mutating: false
   cost: light
   param: endpoint string optional
-  result: { endpoints: [{ label, role, tick, delay_ticks, delay_from, delay_target_ticks, delay_raises, delay_lowers, calm_windows, gap_ticks, datagrams_sent, datagram_bytes_sent, stream_bytes_sent, checkpoints_agreed, last_agreed_tick, desyncs, resyncs, host_resyncs, ties, fp_env_corrections, late_stamp_suspects, seats: [{ seat, frame_lag_ticks, frame_lag_max_ticks, inputs_missing, inputs_late, inputs_too_far_ahead, lateness_p99_us, loss_run_p99, delay_need_ticks, extra_lead_ticks, resyncs, self_heals, resyncing, stream_frames, hole_repairs, lagging, member, silent_ms, interrupted, catching_up, inputs_late_merged, inputs_held, late_stamp_suspect, late_stamp_flags, input_hold_p10_us, input_margin_p50_us, hold_released }], frames_repaired, repair_ticks_max, datagrams_lost, single_losses, single_loss_repair_ticks_max, desync_reports, last_desync: { checkpoint, voter, reference, first_diverged_tick, last_agreed_tick, subsystem, subsystems }, match_end_tick, seats_timed_out, seats_left, catchups, member, catching_up, rollback_window_ticks, rollbacks, rollback_ticks_max, rollback_ticks_replayed, ticks_predicted, predictions_confirmed, window_stalls, ahead_ticks, local_input_lag_ticks, clock_lead_ticks, migration: { phase, epoch, current_host, candidate, ranking, migrations, last_resume_tick, refused, last_refusal, matrix_version, roster } }] }
+  result: { endpoints: [{ label, role, tick, delay_ticks, delay_from, delay_target_ticks, delay_raises, delay_lowers, calm_windows, gap_ticks, datagrams_sent, datagram_bytes_sent, stream_bytes_sent, checkpoints_agreed, last_agreed_tick, desyncs, resyncs, host_resyncs, ties, fp_env_corrections, late_stamp_suspects, seats: [{ seat, frame_lag_ticks, frame_lag_max_ticks, inputs_missing, inputs_late, inputs_too_far_ahead, lateness_p99_us, loss_run_p99, delay_need_ticks, extra_lead_ticks, resyncs, self_heals, resyncing, stream_frames, hole_repairs, lagging, member, silent_ms, interrupted, catching_up, inputs_late_merged, inputs_held, late_stamp_suspect, late_stamp_flags, input_hold_p10_us, input_margin_p50_us, hold_released }], frames_repaired, repair_ticks_max, datagrams_lost, single_losses, single_loss_repair_ticks_max, desync_reports, last_desync: { checkpoint, voter, reference, first_diverged_tick, last_agreed_tick, subsystem, subsystems }, match_end_tick, seats_timed_out, seats_left, catchups, member, catching_up, rollback_window_ticks, rollbacks, rollback_ticks_max, rollback_ticks_replayed, ticks_predicted, predictions_confirmed, window_stalls, ahead_ticks, local_input_lag_ticks, clock_lead_ticks, migration: { phase, epoch, current_host, candidate, ranking, migrations, last_resume_tick, refused, last_refusal, matrix_version, roster }, pause?: { phase, step, ledger_digest } }] }
   errors: lockstep_unknown_endpoint
 
 method: net.messages
@@ -7294,6 +7800,17 @@ method: net.prediction_history
   param: entity integer required
   param: ticks integer optional
   result: { ticks: [{ tick, values: { component: value }, confirmed }] }
+  errors: none
+
+method: net.profile_bytes
+  permission: play
+  tool: net_profile_bytes
+  mutating: true
+  cost: light
+  limit: {"kind":"range","max":3600.0,"min":1.0,"param":"window_ticks"}
+  param: on boolean required
+  param: window_ticks integer optional
+  result: { on, window_ticks, event_capacity, connections }
   errors: none
 
 method: net.profiles
@@ -7395,10 +7912,11 @@ method: net.replay_open
   mutating: true
   cost: light
   param: interpolate boolean optional
+  param: local_player integer optional
   param: path string required
   param: paused boolean optional
   result: { header: { protocol_hash, level, engine_version, view, send_every_ticks, keyframe_every_ticks, components, messages }, player: <as net.replay_state> }
-  errors: net_not_running netdemo_corrupt netdemo_io netdemo_not_a_demo netdemo_protocol_mismatch netdemo_session_active netdemo_truncated netdemo_version
+  errors: net_not_running netdemo_corrupt netdemo_io netdemo_not_a_demo netdemo_protocol_mismatch netdemo_session_active netdemo_set_invalid netdemo_set_parse netdemo_set_version netdemo_truncated netdemo_version
 
 method: net.replay_play
   permission: play
@@ -7406,10 +7924,12 @@ method: net.replay_play
   mutating: true
   cost: light
   param: follow integer optional
+  param: local_player integer optional
   param: playing boolean optional
+  param: scrub_bar boolean optional
   param: speed number optional
   result: <as net.replay_state player>
-  errors: net_not_running replay_closed
+  errors: net_not_running replay_closed replay_scrub_bar_missing
 
 method: net.replay_record_start
   permission: play
@@ -7435,7 +7955,7 @@ method: net.replay_record_stop
   cost: light
   param: target string optional
   result: { file?: { path, bytes, ticks, keyframes, first_tick, last_tick, reason }, ring?: { max_bytes, used_bytes, peak_bytes, segments, first_tick, last_tick, overflows } }
-  errors: net_not_running netdemo_exists netdemo_io recorder_idle ring_idle
+  errors: net_not_running netdemo_exists netdemo_io netdemo_set_invalid netdemo_set_write recorder_config_invalid recorder_idle ring_idle
 
 method: net.replay_ring_export
   permission: play
@@ -7464,7 +7984,7 @@ method: net.replay_state
   tool: net_replay_state
   mutating: false
   cost: light
-  result: { recorder: { running, view, view_peer_gone, file?, ring?, keyframes_skipped, ticks_skipped, scratch_grows, ticks }, player: null | { tick, first_tick, last_tick, tick_hz, seconds, total_seconds, playing, ended, seeking, speed, generation, camera, follow_entity, keyframes, resync_unanswered, error } }
+  result: { recorder: { running, view, view_peer_gone, file?, ring?, keyframes_skipped, ticks_skipped, scratch_grows, ticks }, player: null | { tick, first_tick, last_tick, tick_hz, seconds, total_seconds, playing, ended, seeking, speed, generation, camera, follow_entity, keyframes, resync_unanswered, error, level, segment, segments, local_player, local_entity, predicted_tick, snapshot_tick, prediction: { ticks, resimulated, checked, matched, corrections, max_error_m, last_checked_tick }, scrub_bar: null | { open, chosen_tick, seeks } } }
   errors: net_not_running
 
 method: net.replays
@@ -7606,7 +8126,7 @@ method: net.status
   tool: net_status
   mutating: false
   cost: light
-  result: { bridge, endpoints: [{ label, role, state, local_addr, remote_addr, peer_id, tick, tick_rate_hz, peer_count, max_peers, password_required?, conditioner, conditioner_stats, totals, link, crypto, resume_refusals?, reconnect?: { attempt, since_ms, next_in_ms, window_left_ms } }], mode?, local_peer?, tick?, peers?, players?: [{ peer, local }], rejections?: { total, dropped, recent: [{ peer, kind, detail, tick }] } }
+  result: { bridge, endpoints: [{ label, role, state, local_addr, remote_addr, peer_id, tick, tick_rate_hz, peer_count, max_peers, password_required?, conditioner, conditioner_stats, totals, link, crypto, resume_refusals?, reconnect?: { attempt, since_ms, next_in_ms, window_left_ms }, spectators?: { connected, max_spectators, delay_ticks, refused_full, held_messages, held_bytes, released, shed, refused } }], mode?, local_peer?, tick?, peers?, players?: [{ peer, local }], rejections?: { total, dropped, recent: [{ peer, kind, detail, tick }] } }
   errors: none
 
 method: net.traffic
@@ -7660,7 +8180,7 @@ method: pacing.get
   tool: pacing_get
   mutating: false
   cost: light
-  result: { mode, interval, cost, hint, source, available, ticks, refresh_hz, swap_interval, slot_ms, frames, late, late_pct, held, probes, drains, grid_moves, timeouts, interval_changes, refresh_changes, frame_rate_hint, max_fps, perf_hint: { enabled, active, unavailable, target_ms, reports, failures }, wake_ahead_ms, wake_ahead_polled, wake_ahead_predicted, steady_start: { release, grid_releases, grid_follow, start_offset_ms, drain_run }, frame_thread_priority, render_thread_priority }
+  result: { mode, interval, cost, hint, source, available, ticks, refresh_hz, swap_interval, slot_ms, frames, late, late_pct, held, probes, drains, grid_moves, timeouts, interval_changes, refresh_changes, frame_rate_hint, max_fps, perf_hint: { enabled, active, unavailable, target_ms, reports, failures }, wake_ahead_ms, wake_ahead_polled, wake_ahead_predicted, steady_start: { release, grid_releases, grid_follow, start_offset_ms, drain_run, auto_offset, tuned_offset_ms }, frame_thread_priority, render_thread_priority }
   errors: none
 
 method: pacing.set
@@ -7668,6 +8188,7 @@ method: pacing.set
   tool: pacing_set
   mutating: true
   cost: light
+  param: auto_offset boolean optional
   param: cost string optional
   param: drain_run integer optional
   param: grid_follow boolean optional
@@ -7730,18 +8251,31 @@ method: package.parity
   permission: read
   tool: package_parity
   mutating: false
-  cost: light
+  cost: heavy
+  limit: {"kind":"bytes","max":4096,"param":"dev_bin"}
   limit: {"kind":"bytes","max":4096,"param":"dev_root"}
+  limit: {"kind":"bytes","max":4096,"param":"dev_stills"}
   limit: {"kind":"bytes","max":4096,"param":"dev_trace"}
   limit: {"kind":"bytes","max":4096,"param":"package_root"}
+  limit: {"kind":"bytes","max":4096,"param":"package_stills"}
   limit: {"kind":"bytes","max":4096,"param":"package_trace"}
+  limit: {"kind":"bytes","max":4096,"param":"player_bin"}
+  limit: {"kind":"items","max":4096,"param":"rules"}
+  limit: {"kind":"range","max":1.0,"min":0.0,"param":"threshold"}
+  param: dev_bin string optional
   param: dev_root string optional
+  param: dev_stills string optional
   param: dev_trace string optional
   param: dry_run boolean optional
+  param: mode string optional
   param: package_root string optional
+  param: package_stills string optional
   param: package_trace string optional
-  result: { ok, dry_run?, exit_code, missing, drift, dieted, cooked, never_touched, lines, markdown }
-  errors: parity_bad_params parity_not_a_directory parity_trace_missing
+  param: player_bin string optional
+  param: rules array optional
+  param: threshold number optional
+  result: Mode-specific result (see guide); trace result: { ok, dry_run?, exit_code, missing, drift, dieted, cooked, never_touched, lines, markdown }
+  errors: parity_bad_params parity_image_invalid parity_image_missing parity_image_size parity_not_a_directory parity_trace_missing player_rules_invalid
 
 method: perf_overlay.get
   permission: read
@@ -7874,6 +8408,14 @@ method: physics.aircraft_trim
   result: { name, mode, speed, altitude, pitch_deg, alpha_deg, flight_path_deg, pitch_input, throttle, flaps, cl, cd, lift_to_drag, stalled, iterations, residual, gravity }
   errors: F0003 aircraft_invalid_config aircraft_no_surfaces aircraft_parse aircraft_too_many_parts aircraft_trim_failed aircraft_trim_invalid_target aircraft_trim_unreachable aircraft_version
 
+method: physics.backend
+  permission: read
+  tool: physics_backend
+  mutating: false
+  cost: light
+  result: { present, name, mode, core_version, unsupported, unsupported_hits }
+  errors: none
+
 method: physics.bike_state
   permission: read
   tool: physics_bike_state
@@ -7896,6 +8438,27 @@ method: physics.bike_step
   param: steer number optional
   result: { present, lean, steer, speed, drive, front_contact, rear_contact, fallen, digest }
   errors: bike_bad_input
+
+method: physics.body_mass
+  permission: read
+  tool: physics_body_mass
+  mutating: false
+  cost: light
+  param: entity integer required
+  result: { entity, source, rescale, mass, center_of_mass, inertia, scale }
+  errors: F0003
+
+method: physics.capture_probe
+  permission: read
+  tool: physics_capture_probe
+  mutating: false
+  cost: light
+  limit: {"kind":"range","max":600.0,"min":1.0,"param":"steps"}
+  param: channels array optional
+  param: solver_substeps boolean optional
+  param: steps integer optional
+  result: { steps, steps_seen, solver_substeps_seen, channels, supported, records, bytes, total_bytes, state_hash, hash_matches_uncaptured }
+  errors: capture_probe_bad_input
 
 method: physics.character_traversal
   permission: read
@@ -7931,9 +8494,10 @@ method: physics.closest_point
   tool: physics_closest_point
   mutating: false
   cost: light
+  param: geometry string optional
   param: max_distance number optional
   param: point array required
-  result: { hit: { entity, point, is_inside, normal, distance } | null }
+  result: { hit: { entity, point, is_inside, normal, distance, used_complex } | null }
   errors: F0003
 
 method: physics.cloth_edit_map
@@ -8091,6 +8655,26 @@ method: physics.debris_budget
   param: reset_frame boolean optional
   result: { installed, per_break, per_frame, frame_spawned, frame_remaining, dropped, spawned, break_id, break_spawned, digest }
   errors: F0003 debris_budget_bad_cap
+
+method: physics.debris_replay
+  permission: read
+  tool: physics_debris_replay
+  mutating: false
+  cost: light
+  param: age integer required
+  param: floor_normal array required
+  param: floor_point array required
+  param: gravity array required
+  param: max_impacts integer required
+  param: max_ticks integer required
+  param: normal_tolerance number required
+  param: origin array required
+  param: rest_speed number required
+  param: restitution number required
+  param: tick_hz integer required
+  param: velocity array required
+  result: { position, velocity, tumble, landed, present, state_hash, integration, collision, mode }
+  errors: debris_collision_budget debris_invalid_input debris_overflow debris_tick_budget debris_unsupported_sweep
 
 method: physics.debug_draw
   permission: play
@@ -8251,6 +8835,41 @@ method: physics.destruction_state
   result: { authority, tick, structure_hash, state_hash, queued_damage, pending_spawns, event_count, counters, last_tick, messages, instances: [{ id, name, fx_tag, position, chunks, attached, bonds, broken, supports, detached_chunks?, debris_chunks? }], events: [{ seq, tick, id, seed, kind, bond?, a?, b?, chunk?, cause?, position, linvel?, angvel? }] }
   errors: F0003 destruction_unknown_id
 
+method: physics.det_debris_state
+  permission: read
+  tool: physics_det_debris_state
+  mutating: false
+  cost: light
+  result: { present, tick, mode, quantize, active_chunks, awake_rigid, sleeping_rigid, last_removed, max_static_penetration, spawn_outcome, state_hash }
+  errors: none
+
+method: physics.det_debris_step
+  permission: play
+  tool: physics_det_debris_step
+  mutating: true
+  cost: light
+  param: dt number optional
+  param: floor_y number optional
+  param: lifetime number optional
+  param: max_chunks integer optional
+  param: mode string optional
+  param: quantize boolean optional
+  param: reset boolean optional
+  param: spawn object optional
+  param: steps integer optional
+  result: { present, tick, mode, quantize, active_chunks, awake_rigid, sleeping_rigid, last_removed, max_static_penetration, spawn_outcome, state_hash }
+  errors: det_debris_bad_input
+
+method: physics.events
+  permission: read
+  tool: physics_events
+  mutating: false
+  cost: light
+  param: kinds array optional
+  param: since_step integer optional
+  result: { events: [{ step, seq, kind, entity_a, entity_b, point, normal, impulse }], latest_step, truncated }
+  errors: F0003
+
 method: physics.field_probe
   permission: read
   tool: physics_field_probe
@@ -8324,9 +8943,10 @@ method: physics.overlap
   mutating: false
   cost: light
   param: exclude_sensors boolean optional
+  param: geometry string optional
   param: position array required
   param: shape object required
-  result: { entities: [id...], count }
+  result: { entities: [id...], count, used_complex: [id...] }
   errors: F0003
 
 method: physics.parented_bodies
@@ -8337,6 +8957,25 @@ method: physics.parented_bodies
   result: { count, bodies: [{ entity, parent }] }
   errors: F0003
 
+method: physics.prediction_inject
+  permission: play
+  tool: physics_prediction_inject
+  mutating: true
+  cost: light
+  param: entity integer required
+  param: position_offset array required
+  param: ticks_ago integer optional
+  result: { report: { kind, from_tick?, ticks?, tick?, oldest?, needed_ticks?, max_error?, bodies_corrected? }, stats }
+  errors: prediction_bad_input prediction_dev_only prediction_off prediction_refused
+
+method: physics.prediction_stats
+  permission: read
+  tool: physics_prediction_stats
+  mutating: false
+  cost: light
+  result: { present, backend?, tick?, bound_entities?, window_ticks?, reconciles?, within?, resims?, resim_ticks_total?, max_error_last?, too_old?, budget_exceeded?, history_mismatches?, smoother_snaps?, smoother_active?, over_budget?, last_report? }
+  errors: none
+
 method: physics.raycast
   permission: read
   tool: physics_raycast
@@ -8346,9 +8985,29 @@ method: physics.raycast
   param: all boolean optional
   param: direction array required
   param: exclude_sensors boolean optional
+  param: geometry string optional
   param: max_distance number optional
   param: origin array required
-  result: { hit: { entity, point, normal, distance } | null } or { hits: [...], count }
+  result: { hit: { entity, point, normal, distance, used_complex } | null } or { hits: [...], count }
+  errors: F0003
+
+method: physics.settings
+  permission: play
+  tool: physics_settings
+  mutating: true
+  cost: light
+  param: max_substeps integer optional
+  param: step_policy any optional {}
+  result: { step_policy, max_substeps, fixed_hz, lockstep }
+  errors: F0003 F0011
+
+method: physics.sleep_events
+  permission: read
+  tool: physics_sleep_events
+  mutating: false
+  cost: light
+  param: since_step integer optional
+  result: { events: [{ entity, step, kind }], steps, dropped }
   errors: F0003
 
 method: physics.stats
@@ -8356,7 +9015,7 @@ method: physics.stats
   tool: physics_stats
   mutating: false
   cost: light
-  result: { bodies, dynamic, kinematic, fixed, awake, sleeping, ccd_bodies, colliders, sensors, joints, contact_pairs, steps, last_step_ms, non_finite_inputs, solver_iterations, ccd_substeps, digest }
+  result: { bodies, dynamic, kinematic, fixed, awake, sleeping, bodies_awake, bodies_asleep, ccd_bodies, colliders, sensors, query_only_shapes, complex_query_shapes, joints, contact_pairs, steps, last_step_ms, non_finite_inputs, events_last_frame, solver_iterations, ccd_substeps, digest, steps_last_frame, step_lengths_ms_last_frame, dropped_time_ms_total, capture_attached, capture_channels }
   errors: F0003
 
 method: physics.teleport
@@ -8455,6 +9114,22 @@ method: physics.trailers
   param: entity integer optional
   result: { trailers: [{ entity, coupled, tow, front, train_position, coupling: { kind, yaw_limit, pitch_limit, roll_limit, jackknife_warning_angle, capture_radius }, brakes, has_stand, rear_hitch, last_error, articulation_angle, articulation_angle_deg, articulation_rate, relative_pitch, jackknife_ratio, jackknife_warning, brake, coupling_gap, forward_speed, position, forward, grounded_wheels, error }], count }
   errors: F0003
+
+method: physics.v2_vehicle_simulate
+  permission: read
+  tool: physics_v2_vehicle_simulate
+  mutating: false
+  cost: heavy
+  limit: {"kind":"items","max":3600,"param":"inputs"}
+  param: brush_enabled boolean optional
+  param: inputs array optional
+  param: kind string required
+  param: maneuver string optional
+  param: steps integer optional
+  param: substeps integer optional
+  param: trace_stride integer optional
+  result: { kind, maneuver, steps, substeps, brush_enabled, state_hash, summary, trace }
+  errors: none
 
 method: physics.vehicle_config_check
   permission: read
@@ -8636,7 +9311,7 @@ method: play.inject_input
   param: actions array optional
   param: events array optional
   result: { injected, scheduled, frame }
-  errors: F0003 F0013 play_gate_text
+  errors: F0003 F0013 play_gate_text play_inject_no_gamepads
 
 method: play.input_latency
   permission: read
@@ -8665,6 +9340,22 @@ method: play.pause
   cost: light
   result: { paused, frame }
   errors: F0018
+
+method: play.physical_plan
+  permission: play
+  tool: play_physical_plan
+  mutating: true
+  cost: light
+  limit: {"kind":"items","max":2,"param":"walkto"}
+  limit: {"kind":"range","max":3600000.0,"min":1.0,"param":"max_millis"}
+  param: executable string required
+  param: max_millis integer optional
+  param: out string required
+  param: track string required
+  param: until string optional
+  param: walkto array optional
+  result: { argv, platform, tools, target_agent_required: false, executed: false }
+  errors: F0003
 
 method: play.resume
   permission: play
@@ -9102,6 +9793,17 @@ method: profiler.compare
   result: { frame_ms_a, frame_ms_b, frame_ms_delta, total_spans, spans: [{ path, inclusive_a, inclusive_b, inclusive_delta, self_a, self_b, self_delta, calls_a, calls_b, presence }], gpu: [{ pass, ms_a, ms_b, delta }] }
   errors: F0003
 
+method: profiler.counters
+  permission: read
+  tool: profiler_counters
+  mutating: false
+  cost: light
+  param: modules boolean optional
+  param: names array optional
+  param: since_mark integer optional
+  result: { names, dropped_names, series: [{ name, samples: [{ frame, value }], total }], unknown, marks: [{ seq, name, kind, frame, at_ns }], next_mark, newest_frame, modules?: { audio, physics, ui, rendering } }
+  errors: none
+
 method: profiler.frame
   permission: read
   tool: profiler_frame
@@ -9236,6 +9938,15 @@ method: ragdoll.active_set
   result: the ragdoll.state result
   errors: F0003 ragdoll_bad_gain ragdoll_bad_recovery ragdoll_bad_strength ragdoll_not_found ragdoll_unknown_joint
 
+method: ragdoll.part_poses
+  permission: read
+  tool: ragdoll_part_poses
+  mutating: false
+  cost: light
+  param: id integer required
+  result: { id, mode, part_count, state_hash, solver: {substep_multiplier, effective_multiplier, joint_priorities, overflow_constraints}, parts: [{ name, part_index, depth, position, rotation, linear_velocity, angular_velocity, awake, strength }] }
+  errors: F0003 ragdoll_v2_bad_solver ragdoll_v2_not_found
+
 method: ragdoll.push
   permission: play
   tool: ragdoll_push
@@ -9246,6 +9957,34 @@ method: ragdoll.push
   param: joint string optional
   result: { entity, body, joint, impulse }
   errors: F0003 ragdoll_bad_impulse ragdoll_not_built ragdoll_not_found ragdoll_unknown_joint
+
+method: ragdoll.set_strength
+  permission: play
+  tool: ragdoll_set_strength
+  mutating: true
+  cost: light
+  limit: {"kind":"range","max":600.0,"min":0.0,"param":"steps"}
+  param: id integer required
+  param: mode string optional
+  param: solver object optional
+  param: steps integer optional
+  param: strength number|object optional {"type":["number","object"]}
+  result: { id, mode, strengths: [{ name, strength }], solver: {substep_multiplier, effective_multiplier, joint_priorities, overflow_constraints}, state_hash }
+  errors: F0003 ragdoll_v2_bad_mode ragdoll_v2_bad_solver ragdoll_v2_bad_steps ragdoll_v2_bad_strength ragdoll_v2_not_found ragdoll_v2_unknown_bone
+
+method: ragdoll.spawn_from_skeleton
+  permission: play
+  tool: ragdoll_spawn_from_skeleton
+  mutating: true
+  cost: light
+  limit: {"kind":"bytes","max":262144,"param":"asset_ron"}
+  limit: {"kind":"items","max":3,"param":"position"}
+  param: asset_ron string optional
+  param: bones array optional
+  param: position array optional
+  param: stabilize boolean optional
+  result: { id, part_count, parts, mode, stabilized, state_hash }
+  errors: ragdoll_v2_bad_asset ragdoll_v2_bad_position ragdoll_v2_bad_skeleton ragdoll_v2_spawn_failed
 
 method: ragdoll.state
   permission: read
@@ -9414,6 +10153,14 @@ method: render.canopy_glass
   result: { shading, nearest_layer_only, stored: { shading, nearest_layer_only }, env_full, env, eye_margin_m, last_frame: { cheap, full, eye_outside } | null }
   errors: none
 
+method: render.capsule_occlusion
+  permission: read
+  tool: render_capsule_occlusion
+  mutating: false
+  cost: light
+  result: { enabled, preset, characters_in_world, capsules_in_world, max_characters, max_capsules, draw_capsules, pass, pass_ms, renderer: { enabled, strength, max_distance, debug_view, characters_set, characters, capsules, characters_dropped, frames } | null }
+  errors: F0003
+
 method: render.capture_plan
   permission: read
   tool: render_capture_plan
@@ -9552,7 +10299,7 @@ method: render.foliage_wind
   tool: render_foliage_wind
   mutating: false
   cost: light
-  result: { wind_m_per_s, speed_m_per_s, max_m_per_s, dynamic_casters: { mode, cascades, local_lights }, last_frame: { paged, cascade_mask, refreshed_cascades, local_lights, animated_casters, skinned_casters, shared_boxes, dynamic_pages, dynamic_atlas_tiles } }
+  result: { wind_m_per_s, speed_m_per_s, max_m_per_s, dynamic_casters: { mode, cascades, local_lights }, last_frame: { paged, cascade_mask, refreshed_cascades, local_lights, animated_casters, skinned_casters, shared_boxes, dynamic_pages, dynamic_atlas_tiles, foliage_moving, foliage_still, foliage_pages } }
   errors: F0003
 
 method: render.forward_studio
@@ -9796,6 +10543,14 @@ method: render.get_rt_reflections
   result: { settings: { on, roughness_cutoff, half_res, denoise }, reason: string | null, device: { probed, ray_query } | null, frame: { active, reason, message, dispatches, composites, size: { width, height }, resource_builds, last_error, denoise_dispatches, history_frames }, tier: { preset: string | null, placement: off | opt_in | default | null, offered, preset_default, profile_request, applied_request } | null }
   errors: F0003
 
+method: render.get_shadow_filter
+  permission: read
+  tool: render_get_shadow_filter
+  mutating: false
+  cost: light
+  result: { mode, taa_mode, still_mode, kernel_mode, stochastic, stochastic_active, sun_taps, local_taps, taps_per_pixel: { sun, local } }
+  errors: F0003
+
 method: render.get_ssgi_gather
   permission: read
   tool: render_get_ssgi_gather
@@ -9973,6 +10728,18 @@ method: render.hair_set
   result: { before, after }
   errors: F0003
 
+method: render.headless_draw
+  permission: edit_scene
+  tool: render_headless_draw
+  mutating: true
+  cost: light
+  param: height integer optional
+  param: on boolean optional
+  param: overlay boolean optional
+  param: width integer optional
+  result: { drawing, width, height, overlay, frames, error } | { before, after }
+  errors: F0003
+
 method: render.hwrt
   permission: read
   tool: render_hwrt
@@ -10041,7 +10808,7 @@ method: render.looks
   mutating: false
   cost: light
   param: entity integer required
-  result: { entity, sort_bias, spot_lobes: { diffuse_color, specular_color, cone_falloff } | null, point_falloff: { mode, coefficients?, reference_distance? }, fog_mode: full | extinction_only | off | null }
+  result: { entity, sort_bias, spot_lobes: { diffuse_color, specular_color, cone_falloff } | null, point_falloff: { mode, coefficients?, reference_distance? }, fog_mode: full | extinction_only | off | null, unlit_fog }
   errors: F0003
 
 method: render.many_light_stats
@@ -10122,7 +10889,7 @@ method: render.oit
   tool: render_oit
   mutating: false
   cost: light
-  result: { enabled, frame: { requested, drawn, fallback, sorted, passes, covered_permille, reactive_mask, reason } | null }
+  result: { enabled, mode, frame: { requested, drawn, fallback, sorted, passes, covered_permille, reactive_mask, reason, mode_requested, mode, mode_fallback, moments_capable, skipped_fragments } | null }
   errors: none
 
 method: render.out_cancel
@@ -10541,6 +11308,19 @@ method: render.set_canopy_glass
   result: { before, after }
   errors: none
 
+method: render.set_capsule_occlusion
+  permission: edit_scene
+  tool: render_set_capsule_occlusion
+  mutating: true
+  cost: light
+  param: debug_view boolean optional
+  param: draw_capsules boolean optional
+  param: max_distance number optional
+  param: mode string optional
+  param: strength number optional
+  result: { before, after, note }
+  errors: F0003
+
 method: render.set_clouds
   permission: edit_scene
   tool: render_set_clouds
@@ -10900,6 +11680,7 @@ method: render.set_looks
   param: point_falloff object optional
   param: sort_bias integer optional
   param: spot_lobes object optional
+  param: unlit_fog boolean optional
   result: Same as render.looks.
   errors: F0003
 
@@ -10961,7 +11742,8 @@ method: render.set_oit
   mutating: true
   cost: light
   param: enabled boolean required
-  result: { before, after, note }
+  param: mode string optional
+  result: { before, after, mode: { before, after }, note }
   errors: F0003
 
 method: render.set_output_dither
@@ -11161,6 +11943,17 @@ method: render.set_scene_wind
   param: wind_m_per_s array optional
   result: { before, after }
   errors: none
+
+method: render.set_shadow_filter
+  permission: edit_scene
+  tool: render_set_shadow_filter
+  mutating: true
+  cost: light
+  param: local_taps integer optional
+  param: mode integer required
+  param: sun_taps integer optional
+  result: { before, after }
+  errors: F0003
 
 method: render.set_shadow_lod_hint
   permission: edit_scene
@@ -11482,6 +12275,18 @@ method: render.set_viscells
   result: { loaded, cell_count, portal_count, cull, debug_draw, shadow_views, sun_cover: { cells: [id], sun_direction } | null, terrain_sun_cover: { grow_m, fills, cells_tested, cells_covered, last_grow_m } | null }
   errors: F0003 viscells_bad_box viscells_cell_no_bounds viscells_duplicate_cell viscells_outdoor_bounds viscells_outdoor_not_zero viscells_parse viscells_portal_not_convex viscells_portal_not_finite viscells_portal_not_planar viscells_portal_not_quad viscells_self_portal viscells_too_many viscells_unknown_cell viscells_version_newer viscells_version_zero
 
+method: render.set_volume_quality
+  permission: edit_scene
+  tool: render_set_volume_quality
+  mutating: true
+  cost: light
+  limit: {"kind":"range","max":64.0,"min":1.0,"param":"shadow_res"}
+  limit: {"kind":"range","max":8192.0,"min":1.0,"param":"steps"}
+  param: shadow_res integer optional
+  param: steps integer optional
+  result: { count, bricks, bytes, march_ms: number | null, steps, shadow_res }
+  errors: none
+
 method: render.set_weather
   permission: edit_scene
   tool: render_set_weather
@@ -11501,6 +12306,29 @@ method: render.set_weather
   param: wind_m_per_s array optional
   result: { before, after, aerial_from_tables? }
   errors: none
+
+method: render.shadow_diagnose
+  permission: read
+  tool: render_shadow_diagnose
+  mutating: false
+  cost: light
+  param: blend_band number optional
+  param: depth_bias_texels number optional
+  param: eye array optional
+  param: far number optional
+  param: fov_y_deg number optional
+  param: height integer optional
+  param: light string optional
+  param: near number optional
+  param: normal_offset_texels number optional
+  param: receiver_plane boolean optional
+  param: samples integer optional
+  param: sun array optional
+  param: target array optional
+  param: view string optional
+  param: width integer optional
+  result: { lights: [{ light, samples, stride, receivers, outside_pixels, resolution, texels_per_pixel: { p5, p50, p95 }, undersampled_pct, oversampled_pct, seam_pixels, leak_pixels, peter_pan_pixels, acne_pixels, normal_offset_leaks, depth_bias_leaks, cascades: [{ cascade, split_m, texel_m, pixels, texels_per_pixel }], dirty_pages, resident_pages, pages, hints, preset, view }] }
+  errors: F0003
 
 method: render.shadow_lod_hints
   permission: read
@@ -11671,6 +12499,14 @@ method: render.visible_entities
   param: limit integer optional
   result: { scope: "view_visibility" | "camera", camera, visible, listed, truncated, limit, entities: [id], frame: { runs, views, draws, visible, entities, writes, occluded }, occlusion: null | { recorded, dropped, read, stale, cleared, published, occluded, result_seq, pyramid_bytes }, views: [{ view, target: "window" | "texture", asset_id, occlusion_folded, in_view, occluded, pyramid_bytes, occlusion: null | { recorded, dropped, read, stale, cleared, published, occluded, result_seq, pyramid_bytes } }] }
   errors: F0003
+
+method: render.volumes
+  permission: read
+  tool: render_volumes
+  mutating: false
+  cost: light
+  result: { count, bricks, bytes, march_ms: number | null, steps, shadow_res }
+  errors: none
 
 method: render.voxel_far_stats
   permission: read
@@ -12039,6 +12875,27 @@ method: rules.vote_status
   result: { open, closed, options, tally, winner, winner_map, opened_tick, close_tick, vote_count }
   errors: match_rules_unavailable
 
+method: safe_area.get
+  permission: read
+  tool: safe_area_get
+  mutating: false
+  cost: light
+  result: { insets: { left, top, right, bottom }, override: { left, top, right, bottom } | null, safe_rect: [x, y, w, h] | null }
+  errors: none
+
+method: safe_area.set_override
+  permission: play
+  tool: safe_area_set_override
+  mutating: true
+  cost: light
+  param: bottom integer optional
+  param: clear boolean optional
+  param: left integer optional
+  param: right integer optional
+  param: top integer optional
+  result: { before, after } (each as safe_area.get)
+  errors: none
+
 method: save.delete
   permission: play
   tool: delete_save
@@ -12331,6 +13188,18 @@ method: scene.stream_plan
   result: { loads: [{ cell: { x, z }, distance, bytes, priority }], unloads: [{ cell, distance, bytes, reason: Distance | OverBudget | MakeRoom }], deferred: [{ cell, reason: RateLimited | TooLarge | OverBudget }], resident_bytes_before, resident_bytes_after, memory_budget_bytes }
   errors: none
 
+method: scene.volume_from_fluid
+  permission: edit_scene
+  tool: scene_volume_from_fluid
+  mutating: true
+  cost: heavy
+  limit: {"kind":"range","max":4294967295.0,"min":1.0,"param":"fluid_entity"}
+  limit: {"kind":"range","max":99999.0,"min":0.0,"param":"frame"}
+  param: fluid_entity integer required
+  param: frame integer required
+  result: { entity, fluid_entity, frame, liquid_particles, total_density, bricks, bytes }
+  errors: none
+
 method: scripts.get
   permission: read
   tool: scripts_get
@@ -12569,8 +13438,10 @@ method: seeing.screenshot
   param: hud boolean optional
   param: layout string optional
   param: name string optional
+  param: overlay_depth_test boolean optional
   param: overlays array optional
   param: path string optional
+  param: safe_area array optional
   param: selection array optional
   param: size array optional
   param: target string optional
@@ -13895,9 +14766,10 @@ method: terrain.analyze
   param: kind string required
   param: max_slope number optional
   param: max_slope_deg number optional
+  param: params object optional
   param: rect array optional
   param: start array optional
-  result: { kind, rect, slope_deg?: { min, max, mean }, samples_over?, share_over?, curvature_per_m?, max_slope_deg?, count?, largest?: [{ label, samples }], connected?, length_m?, reason?, points?, truncated?, path?: [[x, z]] }
+  result: { kind, rect, slope_deg?: { min, max, mean }, samples_over?, share_over?, curvature_per_m?, max_slope_deg?, count?, largest?: [{ label, samples }], connected?, length_m?, reason?, points?, truncated?, path?: [[x, z]], pads?: [{rect,center,height_m,rms_deviation_m}] }
   errors: F0003 op_bad_grid op_bad_param op_non_finite op_unknown
 
 method: terrain.apply_operator
@@ -14358,6 +15230,24 @@ method: terrain.mesh_layers
   param: section integer optional
   result: { loaded, map, layers: [{ id, chunks, lods, triangles, map_layer, cast_shadows, collider, material, material_id }], chunks, grid: { chunk_level, chunk_m, root_level, span_m, range_factor } | null, mouths, sections, portals, blockers, resident_bytes, content_hash, generation, geom_generation, stream: { resident, pending, bytes, budget_bytes, coarsest_bytes, resident_bytes, coarsest_resident_bytes, drawn, wanted, loads, evictions, failed, visible_radius, fade_frames, fading } | null, layer_reports: [{ id, triangles, welded_vertices, trimmed_triangles, degenerate_triangles, render_triangles, sections, plug_triangles, skylight_segments_opened }], mouth_reports: [{ id, layer, cut_triangles, collar_triangles }], section_rows: [{ id, source, covered, blocker, portals, triangles }], portal_rows: [{ id, sides, mouth, nav_mm, blocker }], blocker_rows: [{ id, section, active }], shells: [{ id, size, cell_m, origin, hide, hidden_nodes }], cover_windows }
   errors: F0003 layers_loading unknown_section
+
+method: terrain.offline_tools
+  permission: read
+  tool: terrain_offline_tools
+  mutating: false
+  cost: heavy
+  limit: {"kind":"items","max":65536,"param":"after"}
+  limit: {"kind":"items","max":65536,"param":"heights"}
+  param: after array optional
+  param: frame object optional
+  param: heights array optional
+  param: max_slope_deg number optional
+  param: operation string required
+  param: settings object optional
+  param: target object optional
+  param: tolerance_m number optional
+  result: Diff statistics, {frame, heights}, {pads}, {degrees, walkable}, or {positions, normals, indices}
+  errors: op_bad_grid op_bad_param op_non_finite
 
 method: terrain.parity
   permission: read
@@ -15235,7 +16125,8 @@ method: ui.debug_overlay
   param: focus_graph boolean optional
   param: highlight integer optional
   param: outlines boolean optional
-  result: { enabled, outlines, highlight, boxes: { margin, border, padding, content } | null, focus_graph, focus: { focused, candidates, edges: [{ direction, entity }] } | null }
+  param: redraw_regions boolean optional
+  result: { enabled, outlines, highlight, boxes: { margin, border, padding, content } | null, focus_graph, focus: { focused, candidates, edges: [{ direction, entity }] } | null, redraw_regions, redraw: { marked, shown: [{ x, y, w, h, age }] } | null }
   errors: bad_entity bad_flag unknown_entity
 
 method: ui.drag_drop
@@ -15369,6 +16260,14 @@ method: ui.keyboard
   result: { mode, wanted, window_ime }
   errors: bad_mode
 
+method: ui.last_click
+  permission: read
+  tool: ui_last_click
+  mutating: false
+  cost: light
+  result: { click: { node, frame, kind, alive, path: [{ id, name, type, alive }], path_text } | null }
+  errors: none
+
 method: ui.layer_stats
   permission: read
   tool: ui_layer_stats
@@ -15387,6 +16286,16 @@ method: ui.layers
   param: mode string optional
   result: { layers: [{ entity, mode, previous_mode, restore_focus }], depth, mode, focused, popped? }
   errors: already_layer no_layers not_a_layer unknown_entity
+
+method: ui.layout_invalidations
+  permission: edit_scene
+  tool: ui_layout_invalidations
+  mutating: true
+  cost: light
+  param: frames integer optional
+  param: record boolean optional
+  result: { recording, logged, capacity, frames: [{ frame, full, nodes_total, nodes: [{ node, name, alive, reasons }] }] }
+  errors: none
 
 method: ui.list
   permission: edit_scene
@@ -15974,10 +16883,11 @@ method: ui.text_shape
   param: family string optional
   param: font_px number optional
   param: overflow string optional
+  param: subpixel_positioning boolean optional
   param: text string optional
   param: width number optional
   param: wrap string optional
-  result: { text, size: [w, h], lines: [{ text, rtl, width, baseline, glyphs, ellipsized }], glyphs, missing_glyphs, truncated, fonts, default_family, entity?, scale? }
+  result: { text, size: [w, h], lines: [{ text, rtl, width, baseline, glyphs, ellipsized }], glyphs, missing_glyphs, truncated, fonts, default_family, subpixel_positioning, subpixel_bins, entity?, scale? }
   errors: ui_not_installed
 
 method: ui.text_state
@@ -17033,7 +17943,7 @@ method: viewer.capabilities
   tool: viewer_capabilities
   mutating: false
   cost: light
-  result: { families, material_kinds, pipelines, lookup_rows, lookup_width, env_format_version, default_env: { face_size, mips }, limits }
+  result: { families, material_kinds, pipelines, lookup_rows, lookup_width, max_uniform_buffer_bytes, env_format_version, default_env: { face_size, mips }, limits }
   errors: none
 
 method: viewer.env_info
@@ -17042,7 +17952,7 @@ method: viewer.env_info
   mutating: false
   cost: light
   param: path string required
-  result: { ok, format_version, face_size, mips, bytes } | { ok: false, error, bytes }
+  result: { ok, format_version, face_size, mips, bytes, studio_budget_bytes, within_studio_budget } | { ok: false, error, bytes }
   errors: viewer_env_unreadable
 
 method: viewer.pack_verify
@@ -17051,7 +17961,7 @@ method: viewer.pack_verify
   mutating: false
   cost: light
   param: dir string required
-  result: { ok, package_id, package_hash, format_version, meshes: [{ name, material_slot, vertices, triangles }], groups: [{ group, visual, values }], view_range, report } | { ok: false, reason, message }
+  result: { ok, package_id, package_hash, format_version, meshes: [{ name, material_slot, vertices, triangles, morph_targets? }], groups: [{ group, visual, values }], view_range, report } | { ok: false, reason, message }
   errors: none
 
 method: viewer.render_still
@@ -17064,11 +17974,13 @@ method: viewer.render_still
   param: exposure number optional
   param: height integer optional
   param: materials object optional
+  param: package string optional
   param: path string optional
+  param: picks object optional
   param: view object optional
   param: width integer optional
-  result: { width, height, hash, adapter: { name, backend, type }, sample_count, pipelines, stats: { pipelines_created, frames_drawn, draw_calls, instances_drawn, triangles_drawn, material_writes }, path, bytes }
-  errors: F0003 viewer_bad_env viewer_bad_material viewer_bad_size viewer_bad_value viewer_env_unreadable viewer_no_adapter viewer_render_failed viewer_unknown_field viewer_write_failed
+  result: { width, height, hash, adapter: { name, backend, type }, sample_count, pipelines, stats: { pipelines_created, frames_drawn, draw_calls, instances_drawn, triangles_drawn, material_writes }, path, bytes, shown_view?, clamped_params? }
+  errors: F0003 viewer_bad_env viewer_bad_material viewer_bad_package viewer_bad_size viewer_bad_value viewer_env_unreadable viewer_no_adapter viewer_render_failed viewer_unknown_field viewer_write_failed
 
 method: viewer.view_simulate
   permission: read
@@ -17136,7 +18048,7 @@ method: voice_chat.processing
   param: echo_reference string optional
   param: noise_suppression string optional
   param: reset_stats boolean optional
-  result: { requested: { noise_suppression, echo_cancel, agc }, effective, strong_available, echo_reference, reference_attached, rate, nonfinite_samples, frame_mismatches, stages: [{ name, frames, bypassed, mean_us, max_us }], aec: { blocks, adapted_blocks, double_talk_blocks, transfers, resets, erle_db, ffts, complex_macs, reference_frames, reference_underruns, reference_dropped }, noise_suppression: { hops, ffts, noise_floor_db, mean_gain_db }, agc: { frames, gated_frames, limited_frames, gain_db, applied_db, noise_floor_db, gate_open }, reset }
+  result: { requested: { noise_suppression, echo_cancel, agc }, effective, strong_available, echo_reference, reference_attached, rate, nonfinite_samples, frame_mismatches, stages: [{ name, frames, bypassed, mean_us, max_us }], aec: { blocks, adapted_blocks, double_talk_blocks, transfers, resets, erle_db, ffts, complex_macs, estimated_delay_ms, delay_changes, residual_suppressed_blocks, reference_frames, reference_underruns, reference_dropped, reference_latency_ms }, noise_suppression: { hops, ffts, noise_floor_db, mean_gain_db }, agc: { frames, gated_frames, limited_frames, gain_db, applied_db, noise_floor_db, gate_open }, reset }
   errors: F0013
 
 method: voice_chat.relay
@@ -17328,6 +18240,7 @@ method: water.set
   param: look object optional
   param: ocean any optional {}
   param: ocean_draw boolean optional
+  param: outline object optional
   param: queries_follow_tier boolean optional
   param: ring_culling boolean optional
   param: ring_snap boolean optional
@@ -17383,7 +18296,7 @@ method: water.state
   tool: water_state
   mutating: false
   cost: light
-  result: { plugin, enabled, tier, forced_tier, debug, clock: { tick, step_seconds, seconds, running }, renderer, renderer_building, last_frame: { bodies, vertices, triangles, obstacles, frames_drawn, composite, hdr, tier, tick }, bodies: [{ entity, shape, obstacles, ice, manning_n, look }] }
+  result: { plugin, enabled, tier, forced_tier, debug, clock: { tick, step_seconds, seconds, running }, renderer, renderer_building, last_frame: { bodies, vertices, triangles, obstacles, frames_drawn, composite, hdr, tier, tick, gpu_ms, frame_gpu_ms }, bodies: [{ entity, shape, obstacles, ice, manning_n, look }] }
   errors: none
 
 method: water.surface
@@ -17397,12 +18310,93 @@ method: water.surface
   result: { shore, bodies, tick, seconds, points: [{ at, body, height, normal, velocity, crest_foam, rest, miss_m, depth_m, shore_m, breaking, shore_foam }] }
   errors: none
 
+method: wind.add_source
+  permission: edit_scene
+  tool: wind_add_source
+  mutating: true
+  cost: light
+  param: axis array optional
+  param: charge_kg number optional
+  param: core_radius_m number optional
+  param: front_speed_m_per_s number optional
+  param: frontal_area_m2 number optional
+  param: gameplay boolean optional
+  param: half_height_m number optional
+  param: kind string required
+  param: length_m number optional
+  param: max_speed_m_per_s number optional
+  param: position array required
+  param: radius_m number optional
+  param: soft_edge_m number optional
+  param: start_tick integer optional
+  param: strength_m_per_s number optional
+  param: thrust_n number optional
+  param: velocity_m_per_s array optional
+  result: { id, position, gameplay, source: { kind, … }, source_entities }
+  errors: F0003 wind_source_limit
+
+method: wind.field
+  permission: read
+  tool: wind_field
+  mutating: false
+  cost: light
+  result: { tick, tick_hz, off, layers: { mean, profile, shelter, turbulence }, gusts: [{ spawn_tick, origin_m, direction, speed_m_per_s, strength_m_per_s, lateral_extent_m, rise_m, decay_m }], dropped_gusts, max_gusts, sources: [{ id, position, gameplay, source, auto }], source_entities, max_sources, dropped_sources, dropped_sources_last_tick, settings, at_focus }
+  errors: F0003
+
+method: wind.gust
+  permission: play
+  tool: wind_gust
+  mutating: true
+  cost: light
+  param: amplitude number required
+  param: decay_m number optional
+  param: direction array optional
+  param: distance_m number optional
+  param: extent number optional
+  param: rise_m number optional
+  param: speed_m_per_s number optional
+  result: { gust: { spawn_tick, origin_m, direction, speed_m_per_s, strength_m_per_s, lateral_extent_m, rise_m, decay_m }, peak_tick_at_focus, gusts_in_flight }
+  errors: F0003 wind_gust_limit
+
+method: wind.remove_source
+  permission: edit_scene
+  tool: wind_remove_source
+  mutating: true
+  cost: light
+  param: id integer required
+  result: { removed }
+  errors: F0003
+
+method: wind.sample
+  permission: read
+  tool: wind_sample
+  mutating: false
+  cost: light
+  limit: {"kind":"items","max":4096,"param":"points"}
+  param: points array required
+  param: tick integer optional
+  result: { tick, samples: [{ velocity: [x, y, z], turbulence, gusting }] }
+  errors: F0003
+
+method: wind.set_field
+  permission: edit_scene
+  tool: wind_set_field
+  mutating: true
+  cost: light
+  param: focus array optional
+  param: gustiness number optional
+  param: max_sources integer optional
+  param: seed integer optional
+  param: turbulence number optional
+  result: { before: { seed, turbulence, gustiness, turbulence_intensity, effective_gustiness, max_sources, focus_m }, after: { … }, inserted }
+  errors: none
+
 method: window.get
   permission: read
   tool: window_get
   mutating: false
   cost: light
-  result: { title, width, height, mode: windowed|borderless_fullscreen, present_mode: vsync|vsync_relaxed|immediate, resizable, decorations, cursor_visible, cursor_grab: none|confined|locked, ime_enabled, app_id, physical_width, physical_height, scale_factor }
+  result: { title, width, height, mode: windowed|borderless_fullscreen|exclusive_fullscreen, present_mode: vsync|vsync_relaxed|immediate, resizable, decorations, cursor_visible, cursor_grab: none|confined|locked, cursor_grab_effective: none|confined|locked|null, cursor_grab_backend: windows|x11|wayland|macos|android|other|null, cursor_grab_fallback: string|null, cursor_grab_error: { code, requested, attempted, backend, message }|null, cursor_grab_held: boolean, ime_enabled, app_id, physical_width, physical_height, scale_factor }
   errors: window_none
 
 method: window.set

@@ -1,0 +1,11 @@
+(
+    format: "phys-hit-history",
+    entries: [
+        (
+            version: 1,
+            file: "v1.bin",
+            origin: "original v1 fixture with three sphere poses and raw negative-zero bits",
+            exercises: "current layout round trip and future-version rejection",
+        ),
+    ],
+)

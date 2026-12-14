@@ -24,12 +24,12 @@ use std::path::PathBuf;
 use regia_asset_pipeline::ui_anim_validate::{TARGET_SEPARATOR, target_of, validate_ui_anim};
 use regia_ecs::prelude::*;
 use regia_ui::anim_timeline::{AnimEvent, AnimKey, AnimValue, LoopMode, UiAnimDef};
-use regia_ui::tween::{Ease, TweenProperty, TweenValue};
+use regia_ui::tween::{Ease, TweenEvent, TweenProperty, TweenValue};
 
 use crate::anim::curve_view::KEY_SIZE;
 use crate::anim::view2d::View2d;
 use crate::ui_anim_doc::{
-    AnimOp, UiAnimDoc, UiAnimEditor, UiAnimError, apply_to_file, node_facts, sample_def,
+    AnimOp, UiAnimDoc, UiAnimEditor, UiAnimError, apply_to_file, emit_scrub_events, node_facts, sample_def,
 };
 use crate::ui_designer::UiDesigner;
 use crate::ui_designer_preview::preview;
@@ -303,6 +303,7 @@ pub fn ui_anim_panel(ui: &mut egui::Ui, world: &mut World) {
     let preview_data = designer
         .and_then(UiDesigner::doc)
         .map(|d| (d.file().clone(), d.preview.clone()));
+    let mut fired = Vec::new();
     draw(
         ui,
         &mut editor,
@@ -310,9 +311,11 @@ pub fn ui_anim_panel(ui: &mut egui::Ui, world: &mut World) {
         root,
         facts.as_deref(),
         preview_data.as_ref(),
+        &mut fired,
     );
     world.insert_resource(editor);
     world.insert_resource(state);
+    emit_scrub_events(world, &fired);
 }
 
 fn report(editor: &mut UiAnimEditor, result: Result<(), UiAnimError>) {
@@ -331,6 +334,7 @@ fn draw(
         regia_ui::authoring::UiFile,
         crate::ui_designer_preview::PreviewSettings,
     )>,
+    fired: &mut Vec<TweenEvent>,
 ) {
     let _span = tracing::debug_span!(target: "regia_editor", "ui_anim_panel").entered();
     toolbar(ui, editor, state, project.as_ref());
@@ -373,7 +377,7 @@ fn draw(
     };
     ui.columns(3, |cols| {
         animation_list(&mut cols[0], editor, state, nodes);
-        tracks_view(&mut cols[1], editor, state, step);
+        tracks_view(&mut cols[1], editor, state, step, fired);
         side_view(&mut cols[2], editor, nodes, designer);
     });
 }
@@ -590,9 +594,19 @@ fn animation_list(
     report(editor, result);
 }
 
-fn tracks_view(ui: &mut egui::Ui, editor: &mut UiAnimEditor, state: &mut UiAnimPanelState, step: f32) {
+fn tracks_view(
+    ui: &mut egui::Ui,
+    editor: &mut UiAnimEditor,
+    state: &mut UiAnimPanelState,
+    step: f32,
+    fired: &mut Vec<TweenEvent>,
+) {
     ui.heading(tr!("ed-ui-anim-panel-tracks", "Tracks"));
+    let (prev_time, prev_reverse) = (editor.time, editor.reverse);
     let (mut time, mut reverse, mut playing) = (editor.time, editor.reverse, editor.playing);
+    let mut restarted = false;
+    let mut scrubbed = false;
+    let mut active_anim: Option<(String, UiAnimDef)> = None;
     let mut result = Ok(());
     {
         let Ok(doc) = editor.doc_mut() else {
@@ -678,6 +692,7 @@ fn tracks_view(ui: &mut egui::Ui, editor: &mut UiAnimEditor, state: &mut UiAnimP
                 playing = !playing;
                 if playing && time >= duration {
                     time = 0.0;
+                    restarted = true;
                 }
             }
         });
@@ -686,11 +701,28 @@ fn tracks_view(ui: &mut egui::Ui, editor: &mut UiAnimEditor, state: &mut UiAnimP
             if time >= duration {
                 playing = false;
             }
+            scrubbed = true;
             ui.ctx().request_repaint();
         }
+        if let Some(latest) = doc.library().animations.get(&name).cloned() {
+            active_anim = Some((name, latest));
+        }
     }
-    editor.time = time;
-    editor.reverse = reverse;
+    if restarted {
+        editor.reset_scrub_cursor();
+        editor.clear_fired_events();
+    }
+    if (scrubbed || time != prev_time || reverse != prev_reverse)
+        && let Some((name, def)) = active_anim
+    {
+        match editor.advance_scrub(&name, &def, time, reverse, None) {
+            Ok(events) => fired.extend(events),
+            Err(err) => result = result.and(Err(err)),
+        }
+    } else {
+        editor.time = time;
+        editor.reverse = reverse;
+    }
     editor.playing = playing;
     report(editor, result);
 }
@@ -1204,6 +1236,16 @@ fn key_editor(
         [egui::pos2(x, rect.top()), egui::pos2(x, rect.bottom())],
         egui::Stroke::new(1.5, crate::theme::ui_tokens(painter.ctx()).accents.alert),
     );
+    if response.hovered()
+        && let Some(anchor) = response.hover_pos()
+    {
+        let (pans, _) = crate::os_input::view2d_gesture_from_ui(ui, view, anchor, egui::vec2(1.0, 1.0), true);
+        let scroll = ui.input(|i| i.smooth_scroll_delta.y);
+        if !pans && scroll != 0.0 {
+            let k = (1.0 + scroll * 0.002).clamp(0.5, 2.0);
+            view.zoom_about(anchor, egui::vec2(k, k));
+        }
+    }
     if response.dragged_by(egui::PointerButton::Secondary) || response.dragged_by(egui::PointerButton::Middle)
     {
         view.pan(response.drag_delta());
@@ -1374,6 +1416,7 @@ fn side_view(
     )>,
 ) {
     ui.heading(tr!("ed-ui-anim-panel-preview", "Preview"));
+    let fired_snapshot: Vec<TweenEvent> = editor.fired_events().to_vec();
     let (time, reverse) = (editor.time, editor.reverse);
     let Ok(doc) = editor.doc_mut() else {
         return;
@@ -1396,6 +1439,18 @@ fn side_view(
                 crate::theme::tone(ui.ctx(), crate::theme::Tone::Error, egui::Color32::LIGHT_RED),
                 e.to_string(),
             );
+        }
+    }
+    if !fired_snapshot.is_empty() {
+        ui.separator();
+        ui.strong(tr!("ed-ui-anim-panel-fired-events", "Fired events"));
+        for event in fired_snapshot.iter().rev().take(8).rev() {
+            let line = if event.payload.is_empty() {
+                format!("{} @ {:.2}s", event.name, event.at)
+            } else {
+                format!("{} ({}) @ {:.2}s", event.name, event.payload, event.at)
+            };
+            ui.label(line);
         }
     }
     // The target node laid out with the sampled values, on a copy of the designer's document.
@@ -1931,5 +1986,95 @@ mod tests {
         };
         assert_eq!(times(&doc, "opacity"), [0.0, 0.25]);
         assert_eq!(times(&doc, "translate_x"), [0.25]);
+    }
+
+    #[test]
+    fn panel_scrub_playback_fires_crossed_events_once_each() {
+        let mut doc = UiAnimDoc::new_document(None);
+        doc.apply(AnimOp::AddAnimation {
+            name: "fade".into(),
+            property: Some("opacity".into()),
+        })
+        .expect("anim");
+        doc.apply(AnimOp::SetKey {
+            name: "fade".into(),
+            property: "opacity".into(),
+            key: AnimKey {
+                time: 1.0,
+                value: AnimValue::Number(0.0),
+                ease: None,
+            },
+        })
+        .expect("key");
+        doc.apply(AnimOp::SetEvent {
+            name: "fade".into(),
+            index: None,
+            event: AnimEvent {
+                time: 0.25,
+                name: "mid".into(),
+                payload: "chime".into(),
+            },
+        })
+        .expect("event");
+        doc.apply(AnimOp::SetEvent {
+            name: "fade".into(),
+            index: None,
+            event: AnimEvent {
+                time: 0.75,
+                name: "late".into(),
+                payload: String::new(),
+            },
+        })
+        .expect("event");
+
+        let mut world = World::new();
+        let mut ed = UiAnimEditor::default();
+        ed.set_doc(doc);
+        world.insert_resource(ed);
+        world.insert_resource(UiAnimPanelState::default());
+
+        let ctx = egui::Context::default();
+        let mut now = 0.0_f64;
+        let mut frame = |world: &mut World, dt: f64| {
+            now += dt;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(960.0, 600.0),
+                )),
+                time: Some(now),
+                predicted_dt: dt as f32,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    ui_anim_panel(ui, world);
+                });
+            });
+            out.textures_delta.clear();
+        };
+
+        // Warm-up frame (frame 0 sets `last_frame`), then start playback.
+        frame(&mut world, 0.0);
+        world.resource_mut::<UiAnimEditor>().playing = true;
+
+        // Advance ~0.5 s in 0.1 s steps (egui caps `stable_dt` at 0.1 s): crosses `mid` only.
+        for _ in 0..5 {
+            frame(&mut world, 0.1);
+        }
+        let log = world.resource::<regia_ui::UiAnimEventLog>();
+        let names: Vec<&str> = log.recent.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["mid"]);
+        assert_eq!(log.recent[0].payload, "chime");
+        assert_eq!(world.resource::<UiAnimEditor>().fired_events().len(), 1);
+
+        // Advance past 1.0 s: crosses `late`, stops playing, never duplicates `mid`.
+        for _ in 0..6 {
+            frame(&mut world, 0.1);
+        }
+        let log = world.resource::<regia_ui::UiAnimEventLog>();
+        let names: Vec<&str> = log.recent.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["mid", "late"]);
+        assert!(!world.resource::<UiAnimEditor>().playing);
     }
 }

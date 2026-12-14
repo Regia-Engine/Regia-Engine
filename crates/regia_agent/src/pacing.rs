@@ -94,6 +94,8 @@ fn steady_start_json(world: &World) -> Value {
         "grid_follow": s.grid_follow,
         "start_offset_ms": s.start_offset_ns as f64 / 1e6,
         "drain_run": s.drain_run,
+        "auto_offset": s.auto_offset,
+        "tuned_offset_ms": s.tuned_offset_ns as f64 / 1e6,
     })
 }
 
@@ -196,7 +198,7 @@ pub(crate) fn pacing_set(world: &mut World, params: &Value) -> Result<Value, Rpc
         }
     };
     // ADR-5946: `release` grid | tick, `grid_follow` a boolean, `start_offset_ms` a number,
-    // `drain_run` 1..=1024.
+    // `drain_run` 1..=1024. `auto_offset` a boolean (the start offset tuner).
     let release = match params.get("release").filter(|v| !v.is_null()) {
         None => None,
         Some(v) => Some(match v.as_str() {
@@ -227,6 +229,13 @@ pub(crate) fn pacing_set(world: &mut World, params: &Value) -> Result<Value, Rpc
             Some((offset * 1e6).round() as i64)
         }
     };
+    let auto_offset = match params.get("auto_offset").filter(|v| !v.is_null()) {
+        None => None,
+        Some(v) => Some(
+            v.as_bool()
+                .ok_or_else(|| RpcError::invalid_params("`auto_offset` must be a boolean"))?,
+        ),
+    };
     let drain_run = match params.get("drain_run").filter(|v| !v.is_null()) {
         None => None,
         Some(v) => Some(
@@ -245,9 +254,10 @@ pub(crate) fn pacing_set(world: &mut World, params: &Value) -> Result<Value, Rpc
         && grid_follow.is_none()
         && start_offset.is_none()
         && drain_run.is_none()
+        && auto_offset.is_none()
     {
         return Err(RpcError::invalid_params(
-            "`mode` (auto | off | interval), `cost` (work | frame), `hint` (double | slot | off), `perf_hint` (true | false), `wake_ahead_ms`, `release` (grid | tick), `grid_follow` (true | false), `start_offset_ms` or `drain_run` is required",
+            "`mode` (auto | off | interval), `cost` (work | frame), `hint` (double | slot | off), `perf_hint` (true | false), `wake_ahead_ms`, `release` (grid | tick), `grid_follow` (true | false), `start_offset_ms`, `drain_run` or `auto_offset` (true | false) is required",
         ));
     }
     let before = pacing_json(world);
@@ -269,7 +279,12 @@ pub(crate) fn pacing_set(world: &mut World, params: &Value) -> Result<Value, Rpc
     if let Some(lead_ns) = wake_ahead {
         world.get_resource_or_insert_with(FrameWakeAhead::default).lead_ns = lead_ns;
     }
-    if release.is_some() || grid_follow.is_some() || start_offset.is_some() || drain_run.is_some() {
+    if release.is_some()
+        || grid_follow.is_some()
+        || start_offset.is_some()
+        || drain_run.is_some()
+        || auto_offset.is_some()
+    {
         let mut steady = world.get_resource_or_insert_with(FrameSteadyStart::default);
         if let Some(grid) = release {
             steady.grid = grid;
@@ -282,6 +297,9 @@ pub(crate) fn pacing_set(world: &mut World, params: &Value) -> Result<Value, Rpc
         }
         if let Some(run) = drain_run {
             steady.drain_run = run;
+        }
+        if let Some(on) = auto_offset {
+            steady.auto_offset = on;
         }
     }
     Ok(json!({ "before": before, "after": pacing_json(world) }))
@@ -895,6 +913,7 @@ mod tests {
             json!({
                 "release": "grid", "grid_releases": 0, "grid_follow": true,
                 "start_offset_ms": defaults.start_offset_ns as f64 / 1e6, "drain_run": 2,
+                "auto_offset": true, "tuned_offset_ms": 0.0,
             })
         );
         assert_eq!(got["grid_moves"], 0);
@@ -927,6 +946,7 @@ mod tests {
             json!({ "drain_run": 0 }),
             json!({ "drain_run": 1025 }),
             json!({ "drain_run": 2.5 }),
+            json!({ "auto_offset": "on" }),
         ] {
             assert!(pacing_set(&mut world, &bad).is_err(), "{bad}");
         }
@@ -939,6 +959,14 @@ mod tests {
         world.resource_mut::<FrameSteadyStart>().grid_releases = 480;
         let got = pacing_get(&mut world).expect("get");
         assert_eq!(got["steady_start"]["grid_releases"], 480);
+        // The start offset tuner: switched by `auto_offset`, its offset written back by the runner.
+        let got = pacing_set(&mut world, &json!({ "auto_offset": false })).expect("auto_offset alone");
+        assert_eq!(got["before"]["steady_start"]["auto_offset"], true);
+        assert_eq!(got["after"]["steady_start"]["auto_offset"], false);
+        assert!(!world.resource::<FrameSteadyStart>().auto_offset);
+        world.resource_mut::<FrameSteadyStart>().tuned_offset_ns = 3_000_000;
+        let got = pacing_get(&mut world).expect("get");
+        assert_eq!(got["steady_start"]["tuned_offset_ms"], 3.0);
     }
 
     #[test]

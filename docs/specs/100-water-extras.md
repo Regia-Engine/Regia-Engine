@@ -107,15 +107,26 @@ plane answers its FFT surface (the CPU mirror), not the drawn stand-in swell.
 
 ## 5. Water GPU time
 
-The water is drawn inside the frame's translucent passes, which belong to the frame renderer, so
-the layer cannot bracket its own draw there. `WaterGpu::time_draw` draws the armed water once
-more into a private `Rgba16Float` target (the viewport, each side clamped to 2048) with the frame's
-depth bound, bracketed by pass timestamps, resolves and reads back. It costs the water alone (no
-scene copy, so a composite tier is timed as a blend). `WaterSettings::gpu_timing = N` times every
-N frames (0 off, the default; each timing waits for the GPU, so it is a diagnostic);
-`WaterRenderer::measure_gpu_ms(depth, camera)` times one draw now. Stats `gpu_ms`,
-`gpu_ms_pixels`, `gpu_ms_samples`, `gpu_ms_supported` (needs `TIMESTAMP_QUERY`; lavapipe has
-none: the value stays 0 and `measure_gpu_ms` answers `None`).
+`WaterLayer` marks itself as a dedicated water pass (`TranslucentLayer::is_water_pass`, ADR-11579).
+When GPU timing is on, `FrameRenderer` records the water in its own `"water"` render pass inside
+`translucent_hdr` (HDR frames) or `translucent_layers` (display frames), bracketed by node-owned
+timestamps (`WATER_HDR_QUERY_BASE` 51..53 or `WATER_LDR_QUERY_BASE` 53..55). The resolved duration
+appears in `GpuTimings::water_ms` (inside `post_ms`), `GpuTimings::passes()`,
+`GpuTimings::node_passes()`, `GpuTimings::report()`, the frame profiler (`profiler.frame`,
+`profiler.capture`), `render.graph`, `play.hitch_report` (`gpu_passes.water_ms`), telemetry
+(`gpu_pass_ms.water`), `regia bench` (`gpu_passes_p50_ms.water`), and `water.state`
+(`last_frame.frame_gpu_ms`). The split keeps the layer order and draws each layer's decals before
+it, as the unsplit pass does. Only the first contiguous run of water layers in a frame is
+timestamped: a later run (water layers with another layer between them) still draws in its own
+`"water"` pass, but its time is not in `water_ms`.
+
+For isolated diagnostics without frame GPU timing enabled, `WaterGpu::time_draw` still draws the
+armed water once more into a private `Rgba16Float` target (the viewport, each side clamped to 2048)
+with the frame's depth bound, bracketed by pass timestamps, resolves and reads back. It costs the
+water alone (no scene copy, so a composite tier is timed as a blend). `WaterSettings::gpu_timing = N`
+times every N frames (0 off, the default; each timing waits for the GPU, so it is a diagnostic);
+`WaterRenderer::measure_gpu_ms(depth, camera)` times one draw now. Stats `gpu_ms`, `frame_gpu_ms`,
+`gpu_ms_pixels`, `gpu_ms_samples`, `gpu_ms_supported` (needs `TIMESTAMP_QUERY`).
 
 ## 6. Per-ring snap
 
@@ -163,8 +174,8 @@ compares bytes.
 
 ## 9. Not yet
 
-Ribbons under water (no fog, caustics or shafts for them; § 10 covers planes only); an ocean body seen from below beyond its
-rectangle; a GPU time inside the frame's own translucent pass (needs a `frame.rs` hook).
+Ribbons under water (no fog, caustics or shafts for them; § 10 covers planes and outline lakes); an
+ocean body seen from below beyond its rectangle. Parked (O-SPECOUT, ADR-10625). (In-frame water GPU timing landed with ADR-11579.)
 
 ## 10. Caustics and sun shafts (ADR-2432)
 

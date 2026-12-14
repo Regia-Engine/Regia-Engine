@@ -353,6 +353,111 @@ pub fn decode<'a>(bytes: &'a [u8], key: &PipelineCacheKey) -> Result<&'a [u8], D
     Ok(payload)
 }
 
+/// Validates an entire `FPCH` stream without buffering the whole payload in memory (ADR-11556).
+///
+/// Checks the size cap ([`FPCH_MAX_BYTES`]), `max_header_bytes` header cap, magic, version,
+/// canonical [`PipelineCacheKey`], exact declared payload length, streaming `blake3` checksum
+/// over `payload_len` bytes, and that no trailing bytes follow the payload.
+///
+/// Returns `(key, payload_len, blake3_hex)` on success.
+///
+/// # Errors
+///
+/// [`DiscardReason`] when any check fails or the stream cannot be read.
+pub fn validate_reader<R: std::io::Read>(
+    mut reader: R,
+    file_len: u64,
+    max_header_bytes: usize,
+) -> Result<(PipelineCacheKey, u64, String), DiscardReason> {
+    if file_len > FPCH_MAX_BYTES {
+        return Err(DiscardReason::TooLarge);
+    }
+    if max_header_bytes < PREFIX_LEN {
+        return Err(DiscardReason::Truncated);
+    }
+    let mut prefix = [0u8; PREFIX_LEN];
+    if let Err(err) = reader.read_exact(&mut prefix) {
+        return Err(if err.kind() == std::io::ErrorKind::UnexpectedEof {
+            DiscardReason::Truncated
+        } else {
+            DiscardReason::Io(err.to_string())
+        });
+    }
+    if prefix[..4] != FPCH_MAGIC {
+        return Err(DiscardReason::BadMagic);
+    }
+    let version = u32::from_le_bytes([prefix[4], prefix[5], prefix[6], prefix[7]]);
+    if version != FPCH_VERSION {
+        return Err(DiscardReason::Version(version));
+    }
+    let key_len = u32::from_le_bytes([prefix[8], prefix[9], prefix[10], prefix[11]]) as usize;
+    let header_len = PREFIX_LEN.checked_add(key_len).ok_or(DiscardReason::Truncated)?;
+    if header_len > max_header_bytes {
+        return Err(DiscardReason::Truncated);
+    }
+    let mut key_bytes = vec![0u8; key_len];
+    if let Err(err) = reader.read_exact(&mut key_bytes) {
+        return Err(if err.kind() == std::io::ErrorKind::UnexpectedEof {
+            DiscardReason::Truncated
+        } else {
+            DiscardReason::Io(err.to_string())
+        });
+    }
+    let key = std::str::from_utf8(&key_bytes)
+        .ok()
+        .and_then(PipelineCacheKey::parse_canonical)
+        .ok_or(DiscardReason::KeyMismatch)?;
+
+    let mut len_and_hash = [0u8; 40];
+    if let Err(err) = reader.read_exact(&mut len_and_hash) {
+        return Err(if err.kind() == std::io::ErrorKind::UnexpectedEof {
+            DiscardReason::Truncated
+        } else {
+            DiscardReason::Io(err.to_string())
+        });
+    }
+    let mut len_buf = [0u8; 8];
+    len_buf.copy_from_slice(&len_and_hash[..8]);
+    let payload_len = u64::from_le_bytes(len_buf);
+    let expected_hash = &len_and_hash[8..40];
+
+    let expected_total = (header_len as u64)
+        .checked_add(40)
+        .and_then(|v| v.checked_add(payload_len))
+        .ok_or(DiscardReason::Length)?;
+    if expected_total != file_len {
+        return Err(DiscardReason::Length);
+    }
+
+    let mut hasher = blake3::Hasher::new();
+    let mut remaining = payload_len;
+    let mut chunk = [0u8; 64 * 1024];
+    while remaining > 0 {
+        let want = remaining.min(chunk.len() as u64) as usize;
+        let read = reader
+            .read(&mut chunk[..want])
+            .map_err(|err| DiscardReason::Io(err.to_string()))?;
+        if read == 0 {
+            return Err(DiscardReason::Length);
+        }
+        hasher.update(&chunk[..read]);
+        remaining -= read as u64;
+    }
+    // Reject files that grew concurrently past `payload_len`.
+    let mut trailing = [0u8; 1];
+    let extra = reader
+        .read(&mut trailing)
+        .map_err(|err| DiscardReason::Io(err.to_string()))?;
+    if extra != 0 {
+        return Err(DiscardReason::Length);
+    }
+    let digest = hasher.finalize();
+    if digest.as_bytes() != expected_hash {
+        return Err(DiscardReason::Checksum);
+    }
+    Ok((key, payload_len, digest.to_hex().to_string()))
+}
+
 /// What happened when the cache was opened.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CacheLoad {
@@ -391,6 +496,8 @@ pub fn initial_payload(
     let local = match read_capped(path) {
         Ok(Some(bytes)) => match decode(&bytes, key) {
             Ok(payload) => {
+                // Only a validated local hit is recent; shipped and corrupt blobs stay untouched.
+                let _ = regia_platform::cache_cap::touch(path);
                 let n = payload.len() as u64;
                 return (Some(payload.to_vec()), CacheLoad::Loaded(n), None);
             }
@@ -546,6 +653,13 @@ impl PersistentPipelineCache {
         self.shipped.as_ref()
     }
 
+    /// Whether pipelines have been created since the last save (or no save has run yet).
+    #[must_use]
+    pub fn has_unsaved_pipelines(&self) -> bool {
+        let creates = pipelines_created();
+        self.saves.load(Ordering::Relaxed) == 0 || creates != self.creates_at_save.load(Ordering::Relaxed)
+    }
+
     /// Writes the cache atomically (temporary file + rename) when pipelines were created since
     /// the last save. Returns the bytes written (`0`: nothing new or no data from the backend).
     ///
@@ -652,6 +766,13 @@ impl PendingCacheSave {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.bytes.is_empty()
+    }
+
+    /// Consumes the pending save and returns the encoded FPCH bytes (used by feedback capture to
+    /// attach unsaved pipelines off-thread without waiting for a disk checkpoint, ADR-11555).
+    #[must_use]
+    pub fn into_bytes(self) -> Vec<u8> {
+        self.bytes
     }
 
     /// Writes the cache file (atomically, like [`PersistentPipelineCache::save`]); returns its size.
@@ -1348,7 +1469,10 @@ pub(crate) fn configure_dxil_cache(backend: wgpu::Backend) -> Option<PathBuf> {
     let env = regia_core::brand::env_var(DXIL_CACHE_ENV).ok();
     let dir = dxil_cache_dir_from(backend, env.as_deref(), directory());
     #[cfg(all(windows, regia_vendored_wgpu_hal))]
-    wgpu::hal::dx12::set_dxil_disk_cache_dir(dir.clone());
+    {
+        wgpu::hal::dx12::set_dxil_disk_cache_dir(dir.clone());
+        wgpu::hal::dx12::set_dxil_disk_cache_limit(regia_platform::cache_cap::cap_bytes().0);
+    }
     match &dir {
         Some(dir) => {
             tracing::info!(target: "regia_render", "DX12 shader cache: {} (ADR-10973)", dir.display())
@@ -1577,6 +1701,61 @@ mod tests {
             key()
                 .shipped_file_name()
                 .starts_with("pipelines-vulkan-10de-2b85-")
+        );
+    }
+
+    #[test]
+    fn only_a_valid_local_payload_updates_disk_recency() {
+        use std::time::{Duration, SystemTime};
+        let root = regia_test_utils::TempDir::new("pipeline-cache-recency");
+        let local = root.path().join("local.fpc");
+        let shipped = root.path().join("shipped");
+        std::fs::create_dir_all(&shipped).expect("create shipped dir");
+        let shipped_file = shipped.join(key().shipped_file_name());
+        let old = SystemTime::UNIX_EPOCH + Duration::from_secs(1);
+        let set_old = |path: &Path| {
+            std::fs::File::options()
+                .write(true)
+                .open(path)
+                .expect("open cache file")
+                .set_modified(old)
+                .expect("set old mtime");
+        };
+        std::fs::write(&shipped_file, encode(&key(), b"valid")).expect("write shipped");
+        set_old(&shipped_file);
+        assert!(matches!(
+            initial_payload(&local, Some(&shipped), &key()).1,
+            CacheLoad::Seeded(_)
+        ));
+        assert_eq!(
+            std::fs::metadata(&shipped_file)
+                .expect("shipped metadata")
+                .modified()
+                .expect("shipped mtime"),
+            old
+        );
+        std::fs::write(&local, b"invalid").expect("write corrupt local");
+        set_old(&local);
+        let _ = initial_payload(&local, Some(&shipped), &key());
+        assert_eq!(
+            std::fs::metadata(&local)
+                .expect("corrupt local metadata")
+                .modified()
+                .expect("corrupt local mtime"),
+            old
+        );
+        std::fs::write(&local, encode(&key(), b"valid")).expect("write valid local");
+        set_old(&local);
+        assert!(matches!(
+            initial_payload(&local, Some(&shipped), &key()).1,
+            CacheLoad::Loaded(_)
+        ));
+        assert!(
+            std::fs::metadata(&local)
+                .expect("valid local metadata")
+                .modified()
+                .expect("valid local mtime")
+                > old
         );
     }
 

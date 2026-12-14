@@ -92,6 +92,11 @@ pub(in crate::frame) struct FrameModes {
     pub(in crate::frame) frustum: Frustum,
     /// Previous frame's unjittered view-projection.
     pub(in crate::frame) prev_vp: [[f32; 4]; 4],
+    /// The view clears to a solid color (`PostSettings::clear_color`): no sky draws behind
+    /// the geometry.
+    pub(in crate::frame) solid_clear: bool,
+    /// The color attachment's clear value (the background where no sky draws).
+    pub(in crate::frame) clear_color: wgpu::Color,
 }
 
 /// What the modes step reads from the frame's opening.
@@ -301,6 +306,14 @@ impl FrameRenderer {
             1.0
         };
         self.prev_pre_exposure = pre_exposure;
+        let solid = scene.post.and_then(|post| post.clear_color);
+        let clear_color = crate::frame::forward_pass::background_clear(
+            solid,
+            linear_hdr,
+            post_exposure,
+            pre_exposure,
+            encode_target,
+        );
         // Indirect object storage needs single-sample colour. MSAA stays on the
         // uniform path so the resolve and the golden pixels stay unchanged.
         let samples_early = if scene.quality.msaa_samples >= 4 { 4 } else { 1 };
@@ -473,6 +486,8 @@ impl FrameRenderer {
             view_proj,
             frustum,
             prev_vp,
+            solid_clear: solid.is_some(),
+            clear_color,
         }
     }
 }

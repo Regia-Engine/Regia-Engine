@@ -368,6 +368,10 @@ pub(crate) fn screenshot(world: &mut World, params: &Value, id: Value, reply: Se
     };
     // Overlays are projected through the primary view as extracted now; the picture is the
     // next present's (one frame later at most).
+    let depth_test = match overlay_depth_test(params) {
+        Ok(value) => value,
+        Err(error) => return Outcome::Done(Err(error)),
+    };
     let overlay = if overlays.is_empty() {
         None
     } else {
@@ -376,7 +380,19 @@ pub(crate) fn screenshot(world: &mut World, params: &Value, id: Value, reply: Se
             .and_then(regia_render::runtime::ExtractedFrame::primary_view)
             .map(|view| crate::seeing_overlays::OverlayView::of(&view.camera));
         match view {
-            Some(view) => Some((view, crate::seeing_overlays::segments_for(world, &overlays))),
+            Some(view) => {
+                let segments = crate::seeing_overlays::segments_for(world, &overlays);
+                let labels = crate::seeing_overlays::labels_for(world, &overlays);
+                let depth = depth_test
+                    .then(|| read_window_scene_depth(world, window))
+                    .flatten();
+                Some(OverlayPlan {
+                    view,
+                    segments,
+                    labels,
+                    depth,
+                })
+            }
             None => return Outcome::Done(Err(no_view_for_overlays())),
         }
     };
@@ -397,14 +413,8 @@ pub(crate) fn screenshot(world: &mut World, params: &Value, id: Value, reply: Se
                 return;
             }
             let result = result.map(|mut img| {
-                if let Some((view, segments)) = &overlay {
-                    crate::seeing_overlays::draw_segments(
-                        &mut img.rgba,
-                        img.width,
-                        img.height,
-                        view,
-                        segments,
-                    );
+                if let Some(plan) = &overlay {
+                    plan.draw(&mut img.rgba, img.width, img.height);
                 }
                 img
             });
@@ -460,14 +470,8 @@ fn finish_capture(
         calibration.apply_sdr_rgba8(&mut img.rgba);
     }
     let mut overlay_pixels = None;
-    if let Some((view, segments)) = &overlays {
-        overlay_pixels = Some(crate::seeing_overlays::draw_segments(
-            &mut img.rgba,
-            img.width,
-            img.height,
-            view,
-            segments,
-        ));
+    if let Some(plan) = &overlays {
+        overlay_pixels = Some(plan.draw(&mut img.rgba, img.width, img.height));
     }
     let b64 = crate::image::png_base64(&img).map_err(RpcError::internal)?;
     let (width, height) = (img.width, img.height);
@@ -480,6 +484,90 @@ fn finish_capture(
         object.extend(extra);
     }
     Ok(out)
+}
+
+/// Optional `overlay_depth_test` parameter of `seeing.screenshot` (default `true`, ADR-11556).
+fn overlay_depth_test(params: &Value) -> Result<bool, RpcError> {
+    Ok(crate::params::opt_bool(params, "overlay_depth_test")?.unwrap_or(true))
+}
+
+/// Optional `safe_area` parameter (`[left, top, right, bottom]` physical pixels, ADR-11556).
+fn safe_area_param(params: &Value, width: u32, height: u32) -> Result<Option<[u32; 4]>, RpcError> {
+    let Some(raw) = params.get("safe_area").filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let arr = raw.as_array().filter(|a| a.len() == 4).ok_or_else(|| {
+        RpcError::invalid_params("`safe_area` must be [left, top, right, bottom] integers >= 0")
+    })?;
+    let mut insets = [0u32; 4];
+    for (slot, item) in insets.iter_mut().zip(arr) {
+        let val = item
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .ok_or_else(|| RpcError::invalid_params("`safe_area` entries must be non-negative integers"))?;
+        *slot = val;
+    }
+    let [left, top, right, bottom] = insets;
+    if left.saturating_add(right) >= width || top.saturating_add(bottom) >= height {
+        return Err(RpcError::invalid_params(
+            "`safe_area` insets must leave a positive width and height",
+        ));
+    }
+    Ok(Some(insets))
+}
+
+/// Best-effort read of the window's scene depth attachment for depth-tested window overlays.
+fn read_window_scene_depth(world: &World, window: Option<Entity>) -> Option<(Vec<f32>, u32, u32)> {
+    let device = world.get_resource::<regia_render::RenderDevice>()?;
+    let runtime = world.get_resource::<regia_render::runtime::RuntimeRenderer>()?;
+    let (w, h) = window
+        .and_then(|e| world.get::<regia_platform::Window>(e))
+        .map(|win| win.physical_size)?;
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let (dw, dh) = runtime
+        .0
+        .last_extent()
+        .filter(|extent| extent.output == (w, h))
+        .map(|extent| extent.internal)
+        .unwrap_or((w, h));
+    runtime
+        .0
+        .read_scene_depth(device, dw, dh)
+        .ok()
+        .map(|depth| (depth, dw, dh))
+}
+
+/// Resolves the internal depth attachment dimensions for an offscreen render at `output`.
+///
+/// Prefers the renderer's recorded [`regia_render::FrameExtent::internal`] when its `output`
+/// matches (capturing both `FrameQuality::scaled_extent` and any vendor upscaler `render_extent`),
+/// falling back to `quality.scaled_extent(output.0, output.1)`.
+fn resolve_offscreen_depth_extent(
+    last_extent: Option<regia_render::FrameExtent>,
+    quality: regia_render::FrameQuality,
+    output: (u32, u32),
+) -> (u32, u32) {
+    last_extent
+        .filter(|extent| extent.output == output)
+        .map(|extent| extent.internal)
+        .unwrap_or_else(|| quality.scaled_extent(output.0, output.1))
+}
+
+/// Reads the scene depth attachment produced by the just-completed offscreen render, surfacing
+/// readback errors instead of silently falling back to x-ray overlays.
+fn read_offscreen_scene_depth(
+    runtime: &regia_render::FrameRenderer,
+    device: &regia_render::RenderDevice,
+    quality: regia_render::FrameQuality,
+    output: (u32, u32),
+) -> Result<(Vec<f32>, u32, u32), RpcError> {
+    let (dw, dh) = resolve_offscreen_depth_extent(runtime.last_extent(), quality, output);
+    let buf = runtime
+        .read_scene_depth(device, dw, dh)
+        .map_err(|e| RpcError::internal(format!("scene depth read failed: {e}")))?;
+    Ok((buf, dw, dh))
 }
 
 /// Headless offscreen capture: no window, no compositor. Renders the extracted ECS
@@ -498,70 +586,162 @@ fn screenshot_offscreen(
     let window_layers = crate::params::opt_bool(params, "window_layers")?.unwrap_or(false);
     // The game HUD is part of a render-out: laid out for this output size and orientation.
     let hud = crate::params::opt_bool(params, "hud")?.unwrap_or(true);
-    let (pixels, view) = render_with_hud(world, params, width, height, window_layers, hud, None)?;
-    let overlays = overlay_segments(world, overlays, view)?;
+    let depth_test = overlay_depth_test(params)?;
+    let read_depth = !overlays.is_empty() && depth_test;
+    let rendered = render_with_hud(
+        world,
+        params,
+        OffscreenCapture {
+            width,
+            height,
+            window_layers,
+            hud,
+            view_index: None,
+            read_depth,
+        },
+    )?;
+    let overlays = overlay_plan(world, overlays, rendered.view, rendered.depth)?;
     let img = CapturedImage {
         width,
         height,
-        rgba: pixels,
+        rgba: rendered.pixels,
     };
     finish_capture(world, img, options, overlays, Value::Null)
 }
 
-/// The view overlays are projected through and their world-space segments.
-type OverlayPlan = (
-    crate::seeing_overlays::OverlayView,
-    Vec<crate::seeing_overlays::OverlaySegment>,
-);
+/// The view overlays are projected through, their world-space segments/labels, and optional
+/// scene depth for depth testing (ADR-11556).
+struct OverlayPlan {
+    view: crate::seeing_overlays::OverlayView,
+    segments: Vec<crate::seeing_overlays::OverlaySegment>,
+    labels: Vec<crate::seeing_overlays::OverlayLabel>,
+    depth: Option<(Vec<f32>, u32, u32)>,
+}
 
-/// The overlay segments and the view to draw them through, or `None` without overlays.
-fn overlay_segments(
-    world: &mut World,
+impl OverlayPlan {
+    fn draw(&self, rgba: &mut [u8], width: u32, height: u32) -> u64 {
+        let depth = self
+            .depth
+            .as_ref()
+            .and_then(|(buf, dw, dh)| crate::seeing_overlays::OverlayDepth::new(buf, *dw, *dh));
+        let seg_pixels = crate::seeing_overlays::draw_segments_with_depth(
+            rgba,
+            width,
+            height,
+            &self.view,
+            &self.segments,
+            depth.as_ref(),
+        );
+        let label_pixels = crate::seeing_overlays::draw_labels_with_depth(
+            rgba,
+            width,
+            height,
+            &self.view,
+            &self.labels,
+            depth.as_ref(),
+        );
+        seg_pixels.saturating_add(label_pixels)
+    }
+}
+
+/// The overlay segments, labels, view and depth to draw them through, or `None` without overlays.
+fn overlay_plan(
+    world: &World,
     overlays: &[&str],
     view: Option<crate::seeing_overlays::OverlayView>,
+    depth: Option<(Vec<f32>, u32, u32)>,
 ) -> Result<Option<OverlayPlan>, RpcError> {
     if overlays.is_empty() {
         return Ok(None);
     }
     let view = view.ok_or_else(no_view_for_overlays)?;
-    Ok(Some((
+    Ok(Some(OverlayPlan {
         view,
-        crate::seeing_overlays::segments_for(world, overlays),
-    )))
+        segments: crate::seeing_overlays::segments_for(world, overlays),
+        labels: crate::seeing_overlays::labels_for(world, overlays),
+        depth,
+    }))
 }
 
-/// Lays the HUD out for the output (when `hud` and the app has a [`regia_render::RenderOutHud`]),
-/// renders the extracted view `view_index` (`None`: the primary window view) offscreen, and
-/// answers the pixels with the view they were rendered from.
-fn render_with_hud(
+/// Pixels, camera view, and optional depth readback from one offscreen render.
+struct OffscreenRenderOutput {
+    pixels: Vec<u8>,
+    view: Option<crate::seeing_overlays::OverlayView>,
+    depth: Option<(Vec<f32>, u32, u32)>,
+}
+
+/// Applies an optional safe-area override to `UiOutput` for the duration of a render-out HUD
+/// capture, returning the saved previous value to restore after `hook.end`.
+fn push_safe_area(
     world: &mut World,
-    params: &Value,
+    safe_area: Option<[u32; 4]>,
+) -> Option<Option<regia_platform::SafeArea>> {
+    let [left, top, right, bottom] = safe_area?;
+    let mut output = world.get_resource_mut::<regia_ui::UiOutput>()?;
+    let previous = output.safe_area;
+    output.safe_area = Some(regia_platform::SafeArea {
+        left,
+        top,
+        right,
+        bottom,
+    });
+    Some(previous)
+}
+
+fn pop_safe_area(world: &mut World, saved: Option<Option<regia_platform::SafeArea>>) {
+    if let Some(previous) = saved
+        && let Some(mut output) = world.get_resource_mut::<regia_ui::UiOutput>()
+    {
+        output.safe_area = previous;
+    }
+}
+
+/// Options for one offscreen HUD-aware capture.
+#[derive(Clone, Copy)]
+struct OffscreenCapture {
     width: u32,
     height: u32,
     window_layers: bool,
     hud: bool,
     view_index: Option<usize>,
-) -> Result<(Vec<u8>, Option<crate::seeing_overlays::OverlayView>), RpcError> {
+    read_depth: bool,
+}
+
+/// Lays the HUD out for the output (when `hud` and the app has a [`regia_render::RenderOutHud`]),
+/// renders the extracted view `view_index` (`None`: the primary window view) offscreen, and
+/// answers the pixels with the view and optional depth they were rendered from.
+fn render_with_hud(
+    world: &mut World,
+    params: &Value,
+    capture: OffscreenCapture,
+) -> Result<OffscreenRenderOutput, RpcError> {
     let layout = hud_layout(params)?;
-    let out_spec = regia_render::RenderOutSpec::new(width, height, layout);
-    let hud_hook = hud
+    let safe_area = safe_area_param(params, capture.width, capture.height)?;
+    let out_spec = regia_render::RenderOutSpec::new(capture.width, capture.height, layout);
+    let hud_hook = capture
+        .hud
         .then(|| world.get_resource::<regia_render::RenderOutHud>().cloned())
         .flatten();
+    let saved_safe_area = if hud_hook.is_some() {
+        push_safe_area(world, safe_area)
+    } else {
+        None
+    };
     if let Some(hook) = &hud_hook {
         hook.begin(world, &out_spec);
     }
-    let pixels = offscreen_render(
+    let rendered = offscreen_render(
         world,
-        width,
-        height,
-        window_layers,
-        hud_hook.is_some(),
-        view_index,
+        OffscreenCapture {
+            hud: hud_hook.is_some(),
+            ..capture
+        },
     );
     if let Some(hook) = &hud_hook {
         hook.end(world, &out_spec);
     }
-    pixels
+    pop_safe_area(world, saved_safe_area);
+    rendered
 }
 
 /// The `layout` parameter: the HUD layout of an offscreen or UI capture.
@@ -643,12 +823,25 @@ fn screenshot_camera(
         })?;
     let window_layers = crate::params::opt_bool(params, "window_layers")?.unwrap_or(false);
     let hud = crate::params::opt_bool(params, "hud")?.unwrap_or(false);
-    let (pixels, view) = render_with_hud(world, params, width, height, window_layers, hud, Some(index))?;
-    let overlays = overlay_segments(world, overlays, view)?;
+    let depth_test = overlay_depth_test(params)?;
+    let read_depth = !overlays.is_empty() && depth_test;
+    let rendered = render_with_hud(
+        world,
+        params,
+        OffscreenCapture {
+            width,
+            height,
+            window_layers,
+            hud,
+            view_index: Some(index),
+            read_depth,
+        },
+    )?;
+    let overlays = overlay_plan(world, overlays, rendered.view, rendered.depth)?;
     let img = CapturedImage {
         width,
         height,
-        rgba: pixels,
+        rgba: rendered.pixels,
     };
     finish_capture(
         world,
@@ -660,10 +853,11 @@ fn screenshot_camera(
 }
 
 /// `target: "ui"`: the runtime UI layer alone (window overlay layer `"ui"`), laid out for
-/// `width`×`height` (default 1280×720) and `layout`, over transparent black with no scene under
-/// it (ADR-7217). Safe-area previews are the editor's (`editor.ui_designer_*`).
+/// `width`×`height` (default 1280×720), `layout` and optional `safe_area: [left, top, right,
+/// bottom]` (ADR-11556), over transparent black with no scene under it (ADR-7217).
 fn screenshot_ui(world: &mut World, params: &Value, options: ScreenshotOptions) -> Result<Value, RpcError> {
     let (width, height) = capture_size(params, (1280, 720), "ui")?;
+    let safe_area = safe_area_param(params, width, height)?;
     let has_ui = world
         .get_resource::<regia_render::WindowOverlay>()
         .is_some_and(|overlay| overlay.layer_names().contains(&"ui"));
@@ -680,6 +874,11 @@ fn screenshot_ui(world: &mut World, params: &Value, options: ScreenshotOptions) 
     let layout = hud_layout(params)?;
     let out_spec = regia_render::RenderOutSpec::new(width, height, layout);
     let hud_hook = world.get_resource::<regia_render::RenderOutHud>().cloned();
+    let saved_safe_area = if hud_hook.is_some() {
+        push_safe_area(world, safe_area)
+    } else {
+        None
+    };
     if let Some(hook) = &hud_hook {
         hook.begin(world, &out_spec);
     }
@@ -699,12 +898,17 @@ fn screenshot_ui(world: &mut World, params: &Value, options: ScreenshotOptions) 
     if let Some(hook) = &hud_hook {
         hook.end(world, &out_spec);
     }
+    pop_safe_area(world, saved_safe_area);
     let img = CapturedImage {
         width,
         height,
         rgba: pixels?,
     };
-    finish_capture(world, img, options, None, Value::Null)
+    let extra = match safe_area {
+        Some(insets) => json!({ "safe_area": insets }),
+        None => Value::Null,
+    };
+    finish_capture(world, img, options, None, extra)
 }
 
 /// Opens the headless device when the app has none (unless the host inserted [`GpuDisabled`])
@@ -851,19 +1055,31 @@ pub(crate) fn offscreen_pixels(
     window_layers: bool,
     ui: bool,
 ) -> Result<Vec<u8>, RpcError> {
-    offscreen_render(world, width, height, window_layers, ui, None).map(|(pixels, _)| pixels)
+    offscreen_render(
+        world,
+        OffscreenCapture {
+            width,
+            height,
+            window_layers,
+            hud: ui,
+            view_index: None,
+            read_depth: false,
+        },
+    )
+    .map(|out| out.pixels)
 }
 
-/// [`offscreen_pixels`] for the extracted view `view_index` (`None`: the primary window view),
-/// answering the view the pixels were rendered from (for overlays).
-fn offscreen_render(
-    world: &mut World,
-    width: u32,
-    height: u32,
-    window_layers: bool,
-    ui: bool,
-    view_index: Option<usize>,
-) -> Result<(Vec<u8>, Option<crate::seeing_overlays::OverlayView>), RpcError> {
+/// [`offscreen_pixels`] for the extracted view `capture.view_index` (`None`: the primary window
+/// view), answering the pixels, view, and optional depth buffer they were rendered from.
+fn offscreen_render(world: &mut World, capture: OffscreenCapture) -> Result<OffscreenRenderOutput, RpcError> {
+    let OffscreenCapture {
+        width,
+        height,
+        window_layers,
+        hud: ui,
+        view_index,
+        read_depth,
+    } = capture;
     ensure_device(world)?;
     world.resource_scope(
         |world, mut runtime: Mut<regia_render::runtime::RuntimeRenderer>| {
@@ -898,7 +1114,7 @@ fn offscreen_render(
                 .map(|view| crate::seeing_overlays::OverlayView::of(&view.camera));
             // A headless capture may be the only render of this frame. Consume the same side
             // tables as texture views, including authored order/light looks (ADR-11067), mist
-            // (ADR-1453) and the eye-matched outdoor portals (ADR-10158).
+            // (ADR-1453), sparse volumes and the eye-matched outdoor portals (ADR-10158).
             regia_render::runtime::sync_view_tables(
                 &mut runtime.0,
                 extracted,
@@ -910,6 +1126,7 @@ fn offscreen_render(
                 },
             );
             let scene = extracted.frame_scene(view_index, width, height);
+            let quality = scene.quality;
             // A visible shot fade is part of the picture: render-out and plain captures draw it
             // too (ADR-1522), after the UI.
             let fading = world
@@ -918,7 +1135,7 @@ fn offscreen_render(
             let layers = (window_layers || ui || fading)
                 .then(|| world.get_resource::<regia_render::WindowOverlay>())
                 .flatten();
-            match layers {
+            let frame = match layers {
                 Some(overlay) if window_layers => {
                     runtime.0.render_offscreen_with_overlay(device, &scene, overlay)
                 }
@@ -929,8 +1146,22 @@ fn offscreen_render(
                     }),
                 None => runtime.0.render_offscreen(device, &scene),
             }
-            .map(|frame| (frame.pixels, view))
-            .map_err(|e| RpcError::internal(format!("offscreen render failed: {e}")))
+            .map_err(|e| RpcError::internal(format!("offscreen render failed: {e}")))?;
+            let depth = if read_depth {
+                Some(read_offscreen_scene_depth(
+                    &runtime.0,
+                    device,
+                    quality,
+                    (width, height),
+                )?)
+            } else {
+                None
+            };
+            Ok(OffscreenRenderOutput {
+                pixels: frame.pixels,
+                view,
+                depth,
+            })
         },
     )
 }
@@ -2246,5 +2477,56 @@ mod tests {
         assert_eq!(report["passed"], json!(false));
         assert!(report["max_flashes"].as_u64().expect("count") > 3);
         assert_eq!(report["frames"], json!(60));
+    }
+
+    #[test]
+    fn resolve_offscreen_depth_extent_matches_scaled_and_vendor_extents() {
+        // 670-permille 1080p: FrameQuality::scaled_extent rounds half up to 1286x724.
+        let mut p = regia_render::RenderProfile::from_preset(regia_render::RenderProfilePreset::DesktopHigh);
+        p.render_scale = 0.67;
+        let q_670 = regia_render::FrameQuality::from_profile(&p);
+        assert_eq!(
+            resolve_offscreen_depth_extent(None, q_670, (1920, 1080)),
+            (1286, 724)
+        );
+
+        // UpscaleQuality::Quality at 3840x2160 uses the mode's exact render_size (2560x1440).
+        let mut p_4k =
+            regia_render::RenderProfile::from_preset(regia_render::RenderProfilePreset::DesktopHigh);
+        p_4k.upscale_quality = Some(regia_render::UpscaleQuality::Quality);
+        let q_4k = regia_render::FrameQuality::from_profile(&p_4k);
+        assert_eq!(
+            resolve_offscreen_depth_extent(None, q_4k, (3840, 2160)),
+            (2560, 1440)
+        );
+
+        // Matching FrameExtent honors a vendor-overridden render extent.
+        let vendor = regia_render::FrameExtent {
+            output: (3840, 2160),
+            internal: (2564, 1442),
+            upscaler: "TAAU",
+        };
+        assert_eq!(
+            resolve_offscreen_depth_extent(Some(vendor), q_4k, (3840, 2160)),
+            (2564, 1442)
+        );
+
+        // A stale FrameExtent from another output size falls back to scaled_extent.
+        assert_eq!(
+            resolve_offscreen_depth_extent(Some(vendor), q_670, (1920, 1080)),
+            (1286, 724)
+        );
+    }
+
+    #[test]
+    fn read_offscreen_scene_depth_surfaces_missing_target_error() {
+        let device = regia_render::RenderDevice::shared_headless().expect("headless GPU (lavapipe)");
+        let renderer = regia_render::FrameRenderer::new();
+        let err = read_offscreen_scene_depth(&renderer, &device, regia_render::FrameQuality::LAB, (160, 120))
+            .expect_err("missing depth target must surface an error instead of returning None");
+        assert!(
+            err.message.contains("scene depth read failed"),
+            "unexpected error: {err:?}"
+        );
     }
 }

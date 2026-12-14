@@ -6,6 +6,7 @@
 //! The main GUI and headless loops call [`tick`]; all limits apply before accepting peer state.
 
 mod agent;
+pub mod coedit;
 mod indicators;
 mod transport;
 mod ui;
@@ -666,6 +667,8 @@ fn tick_at(world: &mut World, now: Duration) {
     if session.transport.is_some() {
         let _span = tracing::info_span!(target: "regia_editor", "collab_presence").entered();
         session.update(Presence::capture(world), now);
+        // The edit channel runs with the presence tick (spec 127 § 3, § 4.1).
+        coedit::session::pump(world, &mut session);
     }
     world.insert_resource(session);
 }

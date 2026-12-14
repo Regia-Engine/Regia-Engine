@@ -223,6 +223,7 @@ digest equality, and an agent dogfood test.
 
 Ladders are static (a moved ladder applies at the next attach); no moving-platform ledges during a curve; no lateral movement on a
 ladder; no breath, no wading speed change, no crouch-mantle; swell water under prediction (§ 8); animation assets and IK.
+Parked (O-SPECOUT, ADR-10625).
 
 ## 13. Platforms and budget
 

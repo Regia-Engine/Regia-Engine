@@ -6,7 +6,7 @@
 //! [`ScreenReaderBackend`]:
 //!
 //! - [`build_a11y_tree`] walks every [`UiRoot`] and infers a role, an accessible name, a value and
-//!   states for each node from the widget components ([`Button`], [`Toggle`], [`Slider`], …). A
+//!   states for each node from the widget components ([`Button`], [`Toggle`], [`Checkbox`], [`Slider`], …). A
 //!   childless [`Text`] that labels its parent is folded into the parent's name, and an unnamed
 //!   plain container is flattened (its children move up), so the tree reads like the screen.
 //!   [`Accessible`] overrides the inferred role, name and description, hides a node, or marks it a
@@ -72,7 +72,7 @@ use crate::radial::RadialMenu;
 use crate::scroll::{ListView, ScrollView};
 use crate::style::Display;
 use crate::text::{Text, TextContent};
-use crate::widgets::{Button, Dropdown, Modal, ProgressBar, Slider, TabBar, TextInput, Toggle};
+use crate::widgets::{Button, Checkbox, Dropdown, Modal, ProgressBar, Slider, TabBar, TextInput, Toggle};
 
 /// What a node is, as assistive technology sees it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -676,7 +676,7 @@ fn inferred_role(world: &World, e: Entity) -> Option<A11yRole> {
         A11yRole::Window
     } else if world.get::<Button>(e).is_some() {
         A11yRole::Button
-    } else if world.get::<Toggle>(e).is_some() {
+    } else if world.get::<Checkbox>(e).is_some() || world.get::<Toggle>(e).is_some() {
         A11yRole::CheckBox
     } else if world.get::<Slider>(e).is_some() {
         A11yRole::Slider
@@ -911,7 +911,10 @@ fn visit(
         disabled: crate::node::is_disabled(world, e),
         selected: world.get::<Selected>(e).is_some(),
         invalid: world.get::<Invalid>(e).is_some(),
-        checked: world.get::<Toggle>(e).map(|t| t.checked),
+        checked: world
+            .get::<Checkbox>(e)
+            .map(|c| c.checked)
+            .or_else(|| world.get::<Toggle>(e).map(|t| t.checked)),
         expanded: world
             .get::<Dropdown>(e)
             .map(|d| d.open)

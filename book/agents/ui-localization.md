@@ -49,9 +49,12 @@ turns the tables into a runtime `Localization`. Errors: `no_locales`, `unknown_d
 `regia_ui::subtitles::SubtitleQueue` (a resource, inserted by `UiPlugin`). A `SubtitleLine` has a speaker, text or a
 localization key, a start time, a duration and a priority. A line is active from `start` to `start + duration`. At most
 `max_concurrent` active lines show: highest priority first, then earlier start, then push order. Shown lines list in
-display order (earlier start first). The queue has no clock: `advance_to(now)` takes the time and returns
-`SubtitleEvent`s (`Shown`, or `Hidden` with `expired`, `preempted` or `removed`). Time cannot go backwards. Expired lines
-are dropped. The game must call `advance_to` from its own clock; `UiPlugin` does not tick the queue.
+display order (earlier start first). The queue has no clock of its own: `advance_to(now)` takes an absolute time and
+`advance(dt)` advances by a non-negative delta, returning `SubtitleEvent`s (`Shown`, or `Hidden` with `expired`,
+`preempted` or `removed`). Time cannot go backwards. Expired lines are dropped. `UiPlugin` installs
+`regia_ui::tick_subtitles` in `FixedUpdate` (ADR-12171), advancing the queue from gameplay `Time` (pausing when
+`Time::paused` or suspended and scaling with `Time::time_scale`); headless callers or agents without a running `Time`
+clock can still drive it directly via `advance_to` / `ui.subtitles { action: "advance" }`.
 
 ## `ui.localization`
 
@@ -76,6 +79,13 @@ all keys any locale defines:
 `ui.subtitles { action?, ... }` (`play` permission). Actions: `list` (default, answers `applied: false`), `push`
 (`speaker`, `text` and/or `key` with `args`, `duration` required, `start` defaults to the queue's `now`, `priority`),
 `advance` (`to` or `by`, exactly one; answers `events`), `cancel` (`id`), `clear` and `limit` (`max_concurrent`, 1 to 64).
+While the game runs with `UiPlugin` and `Time`, `tick_subtitles` already moves `now` by the game's `sim_delta` every
+fixed step, so do not call `advance` at all unless you mean to skip ahead: any `advance` (`by`, or a `to` past the
+game clock) leaves the queue's `now` ahead of game time for the rest of the session, and a line pushed with an
+absolute game-time `start` then shows and expires early by that much. A `to` must be the queue's current `now` or
+later (read `now` from any answer); one behind it answers `subtitle_bad_time`. Without `Time` (tools, tests), the
+queue moves only when you call `advance`.
+The `events` of an `advance` list only what that call changed, not what earlier fixed steps showed or hid.
 Every answer is the queue after the call: `now`, `max_concurrent`, `count`, `queued` (push order, with `visible` and the
 resolved `text`) and `visible` (ids in display order).
 

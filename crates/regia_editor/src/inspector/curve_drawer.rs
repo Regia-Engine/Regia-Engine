@@ -12,10 +12,8 @@
 //! * a `color` field (`[f32; 3]`, `[f32; 4]` linear, or a `String` hex color): a **gradient**.
 //!
 //! The field draws a mini graph (a curve's line, a gradient's strip). Clicking it, or Enter when
-//! it has keyboard focus, opens the editor under it: for a curve, the animation curve canvas
-//! (`crate::anim::curve_view`, read through this module's adapter: drag keys, double-click to
-//! add, scroll to zoom, so values beyond 0-1 fit), and for both, a key table (time, value or
-//! color, tangents) with **Add key**, **Remove** and presets: every key is a focusable field.
+//! it has keyboard focus, opens the editor under it. Curves use the shared curve widget.
+//! Curves and gradients both offer exact values, **Add key**, **Remove** and presets.
 //!
 //! The agent surface is `editor.curve_field_edit` ([`super::picker_agent`]).
 
@@ -24,6 +22,9 @@ use std::any::TypeId;
 use regia_animation::curve::{Curve, CurveKey, CurveKeyKind};
 use regia_ecs::reflect::list::List;
 use regia_ecs::reflect::{PartialReflect, ReflectMut, ReflectRef, TypeInfo, TypeRegistry};
+
+use crate::anim::curve_view::{CurveAction, action_of, apply_action_report};
+use crate::curve_widget::{self, Action, KeyList, Options};
 
 use super::reflect_ui::{InspectorContext, clone_value, default_value};
 
@@ -435,24 +436,7 @@ fn paint_mini(ui: &egui::Ui, rect: egui::Rect, keys: &Keys, focused: bool) {
     let visuals = ui.visuals();
     painter.rect_filled(rect, 2.0, visuals.extreme_bg_color);
     match keys {
-        Keys::Curve(points) => {
-            let curve = to_canvas(points);
-            let b = curve.bounds();
-            let (t0, t1) = (b[0], b[2].max(b[0] + 1e-3));
-            let (v0, v1) = (b[1].min(0.0), b[3].max(b[1] + 1e-3).max(1.0));
-            let steps = (rect.width() / 3.0).max(8.0) as usize;
-            let line: Vec<egui::Pos2> = (0..=steps)
-                .map(|i| {
-                    let t = t0 + (t1 - t0) * i as f32 / steps as f32;
-                    let v = if points.is_empty() { 0.0 } else { curve.value_at(t) };
-                    egui::pos2(
-                        egui::lerp(rect.left()..=rect.right(), (t - t0) / (t1 - t0)),
-                        egui::lerp(rect.bottom() - 2.0..=rect.top() + 2.0, (v - v0) / (v1 - v0)),
-                    )
-                })
-                .collect();
-            painter.add(egui::Shape::line(line, visuals.selection.stroke));
-        }
+        Keys::Curve(points) => curve_widget::paint_preview(&painter, rect, &to_canvas(points)),
         Keys::Gradient(stops) => {
             let columns = (rect.width() / 2.0).max(4.0) as usize;
             let w = rect.width() / columns as f32;
@@ -495,6 +479,7 @@ pub fn curve_field_ui(
     context: &mut InspectorContext,
 ) -> Option<bool> {
     let shape = shape_of(registry, value)?;
+    let _span = tracing::info_span!(target: "regia_editor", "curve_field").entered();
     let ReflectMut::List(list) = value.reflect_mut() else {
         return None;
     };
@@ -504,28 +489,36 @@ pub fn curve_field_ui(
         path.rsplit_once('.').map_or(path, |(_, last)| last).to_owned()
     };
     let name = if field.is_empty() {
-        "Curve".to_owned()
+        tr!("ed-inspector-curve-field-name", "Curve")
     } else {
         field
     };
     let open_id = id.with(("curve_field_open", context.path().to_owned()));
     let mut open = ui.data(|d| d.get_temp::<bool>(open_id)).unwrap_or(false);
     let kind_word = match shape.kind {
-        ShapeKind::Curve { .. } => "curve",
-        ShapeKind::Gradient(_) => "gradient",
+        ShapeKind::Curve { .. } => tr!("ed-inspector-curve-field-curve", "curve"),
+        ShapeKind::Gradient(_) => tr!("ed-inspector-curve-field-gradient", "gradient"),
     };
     let mut edited: Option<(Keys, bool)> = None;
     ui.vertical(|ui| {
         let height = ui.spacing().interact_size.y * 1.4;
         let width = ui.available_width().clamp(120.0, 260.0);
         let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::click());
-        let response =
-            crate::a11y_audit::name(response, egui::WidgetType::Button, &format!("{name} {kind_word}"))
-                .on_hover_text(tr!(
-                    "ed-inspector-keys-click-or-enter-to",
-                    "{ $len } keys; click (or Enter) to edit",
-                    len = list.len()
-                ));
+        let response = crate::a11y_audit::name(
+            response,
+            egui::WidgetType::Button,
+            &tr!(
+                "ed-inspector-curve-field-control",
+                "{ $name } { $kind }",
+                name = name,
+                kind = kind_word
+            ),
+        )
+        .on_hover_text(tr!(
+            "ed-inspector-keys-click-or-enter-to",
+            "{ $len } keys; click (or Enter) to edit",
+            len = list.len()
+        ));
         paint_mini(ui, rect, &keys, response.has_focus());
         if response.clicked() {
             open = !open;
@@ -542,7 +535,7 @@ pub fn curve_field_ui(
         }
     });
     ui.data_mut(|d| d.insert_temp(open_id, open));
-    let Some((new_keys, structural)) = edited else {
+    let Some((new_keys, discrete)) = edited else {
         return Some(false);
     };
     if new_keys == keys {
@@ -550,7 +543,7 @@ pub fn curve_field_ui(
     }
     match write_keys(registry, list, &shape, &new_keys) {
         Ok(()) => {
-            context.record(structural);
+            context.record(discrete);
             Some(true)
         }
         Err(err) => {
@@ -561,8 +554,7 @@ pub fn curve_field_ui(
 }
 
 /// The open editor: the canvas (curves), the key table, **Add key** and presets. Returns the new
-/// keys and whether the edit was structural (a key added or removed, a preset) when anything
-/// changed.
+/// keys and whether the edit should start its own undo entry.
 fn editor_body(
     ui: &mut egui::Ui,
     id: egui::Id,
@@ -572,7 +564,7 @@ fn editor_body(
     context: &mut InspectorContext,
 ) -> Option<(Keys, bool)> {
     let mut out = keys.clone();
-    let mut structural = false;
+    let mut discrete = false;
     let mut changed = false;
     egui::Frame::group(ui.style()).show(ui, |ui| {
         if let (Keys::Curve(points), ShapeKind::Curve { tangents, .. }) = (&mut out, shape.kind) {
@@ -580,101 +572,106 @@ fn editor_body(
             let mut state = ui
                 .data(|d| d.get_temp::<CanvasState>(state_id))
                 .unwrap_or_default();
-            let canvas = to_canvas(points);
+            let mut canvas = to_canvas(points);
             let size = egui::vec2(
                 ui.available_width().clamp(160.0, 320.0),
-                120.0 * ui.ctx().zoom_factor().max(1.0),
+                ui.spacing().interact_size.y * (120.0 / 18.0),
             );
-            let action = ui
+            let color = crate::theme::ui_tokens(ui.ctx()).accents.select;
+            let output = ui
                 .allocate_ui(size, |ui| {
-                    crate::anim::curve_view::curve_editor(
+                    curve_widget::show(
                         ui,
                         state_id,
                         &canvas,
                         &mut state.view,
                         &mut state.selected,
-                        None,
+                        Options {
+                            playhead: None,
+                            background: &[],
+                            list: KeyList::Animation,
+                            color,
+                            display: None,
+                            cleanup: true,
+                        },
                     )
                 })
                 .inner;
+            if output.started {
+                context.seal_curve_undo();
+            }
+            let numeric = curve_widget::numeric_rows(ui, state_id, name, &canvas);
+            let action = numeric
+                .map(|(key, continuous)| (Action::Edit(key), continuous))
+                .or_else(|| output.action.map(|action| (action, output.gesture.is_some())));
+            let error_id = state_id.with("cleanup-error");
+            if let Some((edit @ (Action::Edit(_) | Action::Cleanup { .. } | Action::Retime(_)), continuous)) =
+                action
+                && let Some(action) = action_of(edit)
+            {
+                match apply_action_report(&mut canvas, &action) {
+                    Ok((selected, report)) => {
+                        ui.data_mut(|d| d.remove::<String>(error_id));
+                        if let (CurveAction::Cleanup { tool, span }, Some(report)) = (&action, report) {
+                            curve_widget::record_cleanup(ui.ctx(), state_id, *tool, *span, report);
+                        }
+                        let new_points = from_canvas(&canvas, tangents);
+                        if *points != new_points {
+                            *points = new_points;
+                            state.selected = selected;
+                            discrete = !continuous;
+                            changed = true;
+                        }
+                    }
+                    Err(err) => {
+                        ui.data_mut(|d| d.insert_temp(error_id, err));
+                    }
+                }
+            }
+            if let Some(error) = ui.data(|d| d.get_temp::<String>(error_id)) {
+                ui.colored_label(
+                    crate::theme::tone(ui.ctx(), crate::theme::Tone::Error, ui.visuals().error_fg_color),
+                    error,
+                );
+            }
             ui.data_mut(|d| d.insert_temp(state_id, state));
-            if let Some(action) = action {
-                let mut moved = canvas.clone();
-                if crate::anim::curve_view::apply_action(&mut moved, &action).is_ok() && moved != canvas {
-                    structural |= !matches!(action, crate::anim::curve_view::CurveAction::Move(..));
-                    *points = from_canvas(&moved, tangents);
-                    changed = true;
-                }
-            }
         }
-        // The key table: every key is a row of focusable fields.
-        let mut remove = None;
-        match &mut out {
-            Keys::Curve(points) => {
-                for (index, point) in points.iter_mut().enumerate() {
-                    ui.horizontal(|ui| {
-                        let row = format!("{name} key {}", index + 1);
-                        changed |= number(ui, &mut point.time, "t", &row);
-                        changed |= number(ui, &mut point.value, "v", &row);
-                        if let Some((left, right)) = &mut point.tangents {
-                            changed |= number(ui, left, "in", &row);
-                            changed |= number(ui, right, "out", &row);
-                        }
-                        let button = ui.small_button(tr!("ed-inspector-remove", "Remove"));
-                        if crate::a11y_audit::name(
-                            button,
-                            egui::WidgetType::Button,
-                            &tr!("ed-inspector-remove-2", "Remove { $row }", row = row),
-                        )
-                        .clicked()
-                        {
-                            remove = Some(index);
-                        }
-                    });
-                }
+        // Gradient rows use the color picker in place of a scalar value.
+        if let Keys::Gradient(stops) = &mut out {
+            let mut remove = None;
+            for (index, stop) in stops.iter_mut().enumerate() {
+                ui.horizontal(|ui| {
+                    let row = format!("{name} stop {}", index + 1);
+                    changed |= number(ui, &mut stop.time, "t", &row);
+                    let picker_id = id.with(("stop", index));
+                    super::color::picker_toggle(ui, picker_id, stop.color, &row);
+                    let button = ui.small_button(tr!("ed-inspector-remove", "Remove"));
+                    if crate::a11y_audit::name(
+                        button,
+                        egui::WidgetType::Button,
+                        &tr!("ed-inspector-remove-2", "Remove { $row }", row = row),
+                    )
+                    .clicked()
+                    {
+                        remove = Some(index);
+                    }
+                });
+                let outcome = super::color::picker_panel(
+                    ui,
+                    id.with(("stop", index)),
+                    &mut stop.color,
+                    true,
+                    false,
+                    &format!("{name} stop {}", index + 1),
+                    Some(&mut context.pickers),
+                );
+                changed |= outcome.changed;
             }
-            Keys::Gradient(stops) => {
-                for (index, stop) in stops.iter_mut().enumerate() {
-                    ui.horizontal(|ui| {
-                        let row = format!("{name} stop {}", index + 1);
-                        changed |= number(ui, &mut stop.time, "t", &row);
-                        let picker_id = id.with(("stop", index));
-                        super::color::picker_toggle(ui, picker_id, stop.color, &row);
-                        let button = ui.small_button(tr!("ed-inspector-remove", "Remove"));
-                        if crate::a11y_audit::name(
-                            button,
-                            egui::WidgetType::Button,
-                            &tr!("ed-inspector-remove-2", "Remove { $row }", row = row),
-                        )
-                        .clicked()
-                        {
-                            remove = Some(index);
-                        }
-                    });
-                    let outcome = super::color::picker_panel(
-                        ui,
-                        id.with(("stop", index)),
-                        &mut stop.color,
-                        true,
-                        false,
-                        &format!("{name} stop {}", index + 1),
-                        Some(&mut context.pickers),
-                    );
-                    changed |= outcome.changed;
-                }
+            if let Some(index) = remove {
+                stops.remove(index);
+                changed = true;
+                discrete = true;
             }
-        }
-        if let Some(index) = remove {
-            match &mut out {
-                Keys::Curve(points) => {
-                    points.remove(index);
-                }
-                Keys::Gradient(stops) => {
-                    stops.remove(index);
-                }
-            }
-            changed = true;
-            structural = true;
         }
         ui.horizontal_wrapped(|ui| {
             let add = ui.button(tr!("ed-inspector-add-key", "Add key"));
@@ -687,11 +684,12 @@ fn editor_body(
             {
                 add_key(&mut out);
                 changed = true;
-                structural = true;
+                discrete = true;
             }
             ui.weak(tr!("ed-inspector-presets", "Presets:"));
             for preset_name in preset_names(shape) {
-                let button = ui.small_button(preset_name);
+                let label = preset_label(preset_name);
+                let button = ui.small_button(&label);
                 if crate::a11y_audit::name(
                     button,
                     egui::WidgetType::Button,
@@ -699,7 +697,7 @@ fn editor_body(
                         "ed-inspector-preset",
                         "{ $name } preset { $preset_name }",
                         name = name,
-                        preset_name = preset_name
+                        preset_name = label
                     ),
                 )
                 .clicked()
@@ -707,12 +705,29 @@ fn editor_body(
                 {
                     out = keys;
                     changed = true;
-                    structural = true;
+                    discrete = true;
                 }
             }
         });
+        if changed {
+            ui.data_mut(|d| d.remove::<String>(id.with("canvas").with("cleanup-error")));
+        }
     });
-    changed.then_some((out, structural))
+    changed.then_some((out, discrete))
+}
+
+fn preset_label(name: &str) -> String {
+    match name {
+        "Constant" => tr!("ed-inspector-curve-preset-constant", "Constant"),
+        "Linear up" => tr!("ed-inspector-curve-preset-linear-up", "Linear up"),
+        "Linear down" => tr!("ed-inspector-curve-preset-linear-down", "Linear down"),
+        "Ease in-out" => tr!("ed-inspector-curve-preset-ease", "Ease in-out"),
+        "Bell" => tr!("ed-inspector-curve-preset-bell", "Bell"),
+        "White to black" => tr!("ed-inspector-gradient-preset-white-black", "White to black"),
+        "Black to white" => tr!("ed-inspector-gradient-preset-black-white", "Black to white"),
+        "Fade out" => tr!("ed-inspector-gradient-preset-fade-out", "Fade out"),
+        _ => name.to_owned(),
+    }
 }
 
 /// A key field: a drag value (arrow keys step it; typing sets it) with an accessible name.
@@ -762,5 +777,233 @@ pub fn add_key(keys: &mut Keys) {
             let color = stops.last().map_or([1.0; 4], |s| s.color);
             stops.push(GradientStop { time, color });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::canvas_keys::test_input::{frame, key, tab_to};
+    use egui::{Event, Key, Modifiers, PointerButton};
+    use regia_ecs::reflect::ReflectPath as _;
+
+    fn draw_curve_field(
+        ctx: &egui::Context,
+        registry: &TypeRegistry,
+        curve: &mut Curve,
+        id: egui::Id,
+        events: Vec<Event>,
+    ) -> egui::FullOutput {
+        let mut out = None;
+        let output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 600.0),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let mut context = InspectorContext::new("TestCurve");
+                    let keys = "keys".reflect_element_mut(curve).expect("keys field");
+                    out = curve_field_ui(keys, ui, id, registry, &mut context);
+                });
+            },
+        );
+        assert!(out.is_some(), "curve_field_ui recognized the curve");
+        output
+    }
+
+    fn collect_text(shape: &egui::Shape, out: &mut Vec<String>) {
+        match shape {
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| collect_text(s, out)),
+            egui::Shape::Text(text) => out.push(text.galley.text().to_string()),
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn inspector_curve_cleanup_rewrites_range_after_remove_redundant_and_bake() {
+        let mut registry = TypeRegistry::default();
+        registry.register::<Curve>();
+        let mut curve = Curve::from(
+            [
+                (0.0, 0.0),
+                (1.0, 1.0),
+                (2.0, 2.0),
+                (3.0, 3.0),
+                (4.0, 10.0),
+                (5.0, 0.0),
+            ]
+            .into_iter()
+            .map(|(t, v)| CurveKey::new(t, v, CurveKeyKind::Linear))
+            .collect::<Vec<_>>(),
+        );
+        let ctx = egui::Context::default();
+        let id = egui::Id::new("inspector-curve-range-test");
+        let open_id = id.with(("curve_field_open", String::new()));
+        let state_id = id.with(("curve_field", String::new())).with("canvas");
+        ctx.data_mut(|d| d.insert_temp(open_id, true));
+
+        let size = [800.0, 600.0];
+        let draw = |curve: &mut Curve, events| {
+            frame(&ctx, size, events, |ui| {
+                let mut context = InspectorContext::new("TestCurve");
+                let keys = "keys".reflect_element_mut(curve).expect("keys field");
+                let _ = curve_field_ui(keys, ui, id, &registry, &mut context);
+            });
+        };
+        let click = |curve: &mut Curve, pos, modifiers: Modifiers| {
+            draw(
+                curve,
+                vec![Event::ModifiersChanged(modifiers), Event::PointerMoved(pos)],
+            );
+            draw(
+                curve,
+                vec![Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers,
+                }],
+            );
+            draw(
+                curve,
+                vec![Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed: false,
+                    modifiers,
+                }],
+            );
+            draw(curve, vec![Event::ModifiersChanged(Modifiers::NONE)]);
+        };
+
+        draw(&mut curve, vec![]);
+        let view = ctx
+            .data(|d| d.get_temp::<CanvasState>(state_id))
+            .expect("canvas state")
+            .view;
+        let k1 = view.to_screen(egui::vec2(1.0, 1.0));
+        let k3 = view.to_screen(egui::vec2(3.0, 3.0));
+        click(&mut curve, k1, Modifiers::NONE);
+        click(&mut curve, k3, Modifiers::SHIFT);
+        assert_eq!(
+            ctx.data(|d| d.get_temp::<(usize, usize)>(state_id.with("span"))),
+            Some((1, 3))
+        );
+
+        let click_cleanup_tool = |curve: &mut Curve, label: &str| {
+            draw(curve, vec![key(Key::Escape, Modifiers::NONE)]);
+            draw(curve, vec![]);
+            tab_to(&ctx, size, "Clean up", false, 80, |ui| {
+                let mut context = InspectorContext::new("TestCurve");
+                let keys = "keys".reflect_element_mut(curve).expect("keys field");
+                let _ = curve_field_ui(keys, ui, id, &registry, &mut context);
+            });
+            draw(curve, vec![key(Key::Enter, Modifiers::NONE)]);
+            draw(curve, vec![]);
+            tab_to(&ctx, size, label, false, 60, |ui| {
+                let mut context = InspectorContext::new("TestCurve");
+                let keys = "keys".reflect_element_mut(curve).expect("keys field");
+                let _ = curve_field_ui(keys, ui, id, &registry, &mut context);
+            });
+            draw(curve, vec![key(Key::Enter, Modifiers::NONE)]);
+            draw(curve, vec![]);
+        };
+
+        click_cleanup_tool(&mut curve, "Remove redundant keys");
+        let after_remove = curve.keys.clone();
+        assert_eq!(after_remove.len(), 5, "{after_remove:?}");
+        assert_eq!(
+            ctx.data(|d| d.get_temp::<(usize, usize)>(state_id.with("span"))),
+            Some((1, 2)),
+            "span must track the post-edit range"
+        );
+        assert_eq!(
+            ctx.data(|d| d.get_temp::<CanvasState>(state_id))
+                .and_then(|s| s.selected),
+            Some(1)
+        );
+
+        // Smooth on the rewritten 1..=2 range must not touch key 2 (3.0, 3.0) or old key 4 (4.0, 10.0).
+        click_cleanup_tool(&mut curve, "Smooth");
+        assert_eq!(
+            curve.keys, after_remove,
+            "smooth on rewritten span 1..=2 must not edit outside selection"
+        );
+
+        // Bake grows the span to 1..=61.
+        click_cleanup_tool(&mut curve, "Bake");
+        assert_eq!(curve.keys.len(), 64);
+        assert_eq!(
+            ctx.data(|d| d.get_temp::<(usize, usize)>(state_id.with("span"))),
+            Some((1, 61)),
+            "span must grow to cover the baked keys"
+        );
+        assert_eq!(
+            ctx.data(|d| d.get_temp::<CanvasState>(state_id))
+                .and_then(|s| s.selected),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn inspector_curve_cleanup_surfaces_refusal_error() {
+        let mut registry = TypeRegistry::default();
+        registry.register::<Curve>();
+        let mut curve = Curve::from(vec![
+            CurveKey::new(0.0, 0.0, CurveKeyKind::Linear),
+            CurveKey::new(1000.0, 1.0, CurveKeyKind::Linear),
+        ]);
+        let before = curve.keys.clone();
+        let ctx = egui::Context::default();
+        let id = egui::Id::new("inspector-curve-error-test");
+        let open_id = id.with(("curve_field_open", String::new()));
+        let state_id = id.with(("curve_field", String::new())).with("canvas");
+        ctx.data_mut(|d| {
+            d.insert_temp(open_id, true);
+            d.insert_temp(
+                state_id.with("cleanup-params"),
+                crate::curve_views::CleanupParams {
+                    rate: 1000.0,
+                    ..Default::default()
+                },
+            );
+        });
+        let size = [800.0, 600.0];
+        let draw_a11y = |curve: &mut Curve, events| {
+            frame(&ctx, size, events, |ui| {
+                let mut context = InspectorContext::new("TestCurve");
+                let keys = "keys".reflect_element_mut(curve).expect("keys field");
+                let _ = curve_field_ui(keys, ui, id, &registry, &mut context);
+            });
+        };
+        draw_a11y(&mut curve, vec![]);
+        tab_to(&ctx, size, "Clean up", false, 80, |ui| {
+            let mut context = InspectorContext::new("TestCurve");
+            let keys = "keys".reflect_element_mut(&mut curve).expect("keys field");
+            let _ = curve_field_ui(keys, ui, id, &registry, &mut context);
+        });
+        draw_a11y(&mut curve, vec![key(Key::Enter, Modifiers::NONE)]);
+        draw_a11y(&mut curve, vec![]);
+        tab_to(&ctx, size, "Bake", false, 60, |ui| {
+            let mut context = InspectorContext::new("TestCurve");
+            let keys = "keys".reflect_element_mut(&mut curve).expect("keys field");
+            let _ = curve_field_ui(keys, ui, id, &registry, &mut context);
+        });
+        draw_a11y(&mut curve, vec![key(Key::Enter, Modifiers::NONE)]);
+        let output = draw_curve_field(&ctx, &registry, &mut curve, id, vec![]);
+        assert_eq!(curve.keys, before, "refused bake leaves keys unchanged");
+        let mut texts = Vec::new();
+        for clipped in &output.shapes {
+            collect_text(&clipped.shape, &mut texts);
+        }
+        assert!(
+            texts.as_slice().iter().any(|t| t.contains("100000")),
+            "refused bake must display its error message, got {texts:?}"
+        );
     }
 }

@@ -2489,9 +2489,15 @@ mod tests {
         app.world_mut().write_message(regia_physics::CollisionEnded {
             entity_a: other,
             entity_b: me,
+            step: 1,
+            seq: 0,
         });
-        app.world_mut()
-            .write_message(regia_physics::TriggerExit { trigger: me, other });
+        app.world_mut().write_message(regia_physics::TriggerExit {
+            trigger: me,
+            other,
+            step: 1,
+            seq: 1,
+        });
         app.update();
         let log = app.world_mut().remove_resource::<Log>().unwrap_or_default();
         assert_eq!(log.0, vec!["collision_ended", "trigger_exit"]);
@@ -2751,6 +2757,8 @@ mod tests {
         app.world_mut().write_message(regia_physics::TriggerEnter {
             trigger: sensor,
             other: walker,
+            step: 1,
+            seq: 0,
         });
         app.update();
 
@@ -2797,6 +2805,9 @@ mod tests {
         app.world_mut().write_message(regia_physics::CollisionStarted {
             entity_a: a,
             entity_b: b,
+            step: 1,
+            seq: 0,
+            closing_speed: 0.0,
         });
         app.update();
 
@@ -2875,6 +2886,8 @@ mod tests {
             entity_a: a,
             entity_b: b,
             total_force: 250.0,
+            step: 1,
+            seq: 0,
         });
         app.update();
 

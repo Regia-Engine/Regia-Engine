@@ -149,7 +149,7 @@ impl InputOverrides {
     }
 
     /// Sets (or replaces) what one action binds on the devices of `slot`.
-    /// [`RebindSlot::All`] is not a device slot: use [`Self::set`].
+    /// [`RebindSlot::All`] stores a whole-action vector, including an empty vector to unbind it.
     pub fn set_slot(
         &mut self,
         context: impl Into<String>,
@@ -346,10 +346,32 @@ pub struct InputRebinder {
     /// write path, or a failed save); `None` when it was saved. The rebind itself still applies
     /// for the session.
     pub persist_error: Option<String>,
+    /// Why the most recent conflicting capture could not be planned for a choice (a stable
+    /// `rebind_*` code from [`crate::plan_bind`]): the captured source was dropped and no
+    /// binding changed. `None` once a later capture plans, and after every start.
+    pub plan_error: Option<String>,
     persist_blocked: bool,
+    confirm_conflicts: bool,
+    planned: Option<crate::BindPlan>,
 }
 
 impl InputRebinder {
+    /// Requests an explicit choice on the next conflicting capture. Direct API captures keep
+    /// their historical immediate-apply behavior unless this is enabled after starting.
+    pub fn confirm_conflicts(&mut self, enabled: bool) {
+        self.confirm_conflicts = enabled;
+    }
+
+    /// Whether the current capture requires a choice before applying a conflict.
+    pub fn confirmation_enabled(&self) -> bool {
+        self.confirm_conflicts
+    }
+
+    /// The captured proposal waiting for Swap, Replace or Cancel.
+    pub fn planned(&self) -> Option<&crate::BindPlan> {
+        self.planned.as_ref()
+    }
+
     /// Stops [`apply_rebinding`] from writing the overrides file (set when the existing file
     /// failed to load, so a corrupt file is not replaced by a one-binding map).
     pub fn block_persist(&mut self) {
@@ -387,6 +409,8 @@ impl InputRebinder {
         mode: RebindMode,
         slot: RebindSlot,
     ) {
+        self.planned = None;
+        self.confirm_conflicts = false;
         self.pending = Some((context.into(), action.into()));
         self.mode = mode;
         self.slot = slot;
@@ -396,11 +420,13 @@ impl InputRebinder {
         self.held_axes = None;
         self.outcome = None;
         self.applied.clear();
+        self.plan_error = None;
     }
 
     /// Cancels a pending rebind (anything captured so far by a multi-step capture is dropped).
     pub fn cancel(&mut self) {
         self.pending = None;
+        self.planned = None;
         self.captured.clear();
         self.held_axes = None;
     }
@@ -821,7 +847,7 @@ fn button_order(button: regia_platform::MouseButton) -> u32 {
 
 /// Whether two sources would fire on a shared physical input: equal sources, or key groups that
 /// share a key.
-fn sources_overlap(a: &InputSource, b: &InputSource) -> bool {
+pub(crate) fn sources_overlap(a: &InputSource, b: &InputSource) -> bool {
     fn keys(source: &InputSource) -> Vec<&str> {
         match source {
             InputSource::Key(key) => vec![key.as_str()],
@@ -858,7 +884,7 @@ fn sources_overlap(a: &InputSource, b: &InputSource) -> bool {
 }
 
 /// The modifier source a binding's chord waits for, when it has a [`Trigger::Chord`].
-fn chord_modifier<'a>(bindings: &'a [Binding], binding: &Binding) -> Option<&'a InputSource> {
+pub(crate) fn chord_modifier<'a>(bindings: &'a [Binding], binding: &Binding) -> Option<&'a InputSource> {
     binding.triggers.iter().find_map(|t| match t {
         Trigger::Chord(helper) => bindings.iter().find(|b| &b.action == helper).map(|b| &b.input),
         _ => None,
@@ -1001,6 +1027,9 @@ fn persist_overrides(
 /// [`InputRebinder`], writes it to the [`InputOverrides`] resource, merges it into the live
 /// [`InputConfig`] and persists the overrides through the [`Vfs`] when one is mounted. A
 /// multi-step mode ([`RebindMode`]) collects one input per press and rebinds after the last.
+///
+/// [`crate::InputPlugin`] schedules an internal wrapper that also passes any installed
+/// [`crate::BindPolicy`] resource; this standalone function retains its seven-parameter signature.
 #[tracing::instrument(target = "regia_input", level = "trace", skip_all)]
 pub fn apply_rebinding(
     mut rebinder: ResMut<InputRebinder>,
@@ -1011,14 +1040,87 @@ pub fn apply_rebinding(
     gamepads: Res<Gamepads>,
     vfs: Option<Res<Vfs>>,
 ) {
-    rebinder.update_guard(&keyboard, &mouse, &gamepads);
+    apply_rebinding_inner(
+        RebindState {
+            rebinder: &mut rebinder,
+            overrides: &mut overrides,
+            config: &mut config,
+        },
+        RebindDevices {
+            keyboard: &keyboard,
+            mouse: &mouse,
+            gamepads: &gamepads,
+        },
+        vfs.as_deref(),
+        None,
+    );
+}
+
+/// Internal `PreUpdate` system scheduled by [`crate::InputPlugin`] so captures honor any installed
+/// [`crate::BindPolicy`] resource without widening [`apply_rebinding`]'s public signature.
+#[tracing::instrument(target = "regia_input", level = "trace", skip_all)]
+pub(crate) fn apply_rebinding_with_policy(
+    (mut rebinder, mut overrides, mut config): (
+        ResMut<InputRebinder>,
+        ResMut<InputOverrides>,
+        ResMut<InputConfig>,
+    ),
+    (keyboard, mouse, gamepads): (Res<Keyboard>, Res<Mouse>, Res<Gamepads>),
+    vfs: Option<Res<Vfs>>,
+    policy: Option<Res<crate::BindPolicy>>,
+) {
+    apply_rebinding_inner(
+        RebindState {
+            rebinder: &mut rebinder,
+            overrides: &mut overrides,
+            config: &mut config,
+        },
+        RebindDevices {
+            keyboard: &keyboard,
+            mouse: &mouse,
+            gamepads: &gamepads,
+        },
+        vfs.as_deref(),
+        policy.as_deref(),
+    );
+}
+
+struct RebindState<'a> {
+    rebinder: &'a mut InputRebinder,
+    overrides: &'a mut InputOverrides,
+    config: &'a mut InputConfig,
+}
+
+struct RebindDevices<'a> {
+    keyboard: &'a Keyboard,
+    mouse: &'a Mouse,
+    gamepads: &'a Gamepads,
+}
+
+fn apply_rebinding_inner(
+    state: RebindState<'_>,
+    devices: RebindDevices<'_>,
+    vfs: Option<&Vfs>,
+    policy: Option<&crate::BindPolicy>,
+) {
+    let RebindState {
+        rebinder,
+        overrides,
+        config,
+    } = state;
+    let RebindDevices {
+        keyboard,
+        mouse,
+        gamepads,
+    } = devices;
+    rebinder.update_guard(keyboard, mouse, gamepads);
     let Some((context, action)) = rebinder.pending.clone() else {
         return;
     };
     if let Some(cancel) = rebinder
         .cancel_inputs
         .iter()
-        .find(|input| press_edge(input, &keyboard, &gamepads))
+        .find(|input| press_edge(input, keyboard, gamepads))
         .cloned()
     {
         rebinder.cancel();
@@ -1026,16 +1128,16 @@ pub fn apply_rebinding(
         return;
     }
     // Axes held through `start` stay ignored until they drop below the threshold.
-    let now = deflected_axes(&gamepads);
+    let now = deflected_axes(gamepads);
     let held = match rebinder.held_axes.take() {
         Some(previous) => previous.intersection(&now).copied().collect(),
         None => now,
     };
     let slot = rebinder.slot;
     let captured = match slot {
-        RebindSlot::All => capture_source(&keyboard, &mouse, &gamepads, &held),
-        RebindSlot::KeyboardMouse => capture_source(&keyboard, &mouse, &Gamepads::default(), &held),
-        RebindSlot::Gamepad => capture_source(&Keyboard::default(), &Mouse::default(), &gamepads, &held),
+        RebindSlot::All => capture_source(keyboard, mouse, gamepads, &held),
+        RebindSlot::KeyboardMouse => capture_source(keyboard, mouse, &Gamepads::default(), &held),
+        RebindSlot::Gamepad => capture_source(&Keyboard::default(), &Mouse::default(), gamepads, &held),
     };
     rebinder.held_axes = Some(held);
     let kind = config.kind(&action);
@@ -1052,7 +1154,7 @@ pub fn apply_rebinding(
     let Some(input) = captured else {
         return;
     };
-    let input = refine_analog(input, kind, &gamepads);
+    let input = refine_analog(input, kind, gamepads);
     let mode = rebinder.mode;
     let before = rebinder.captured.len();
     let finished = rebinder.accept(input.clone());
@@ -1068,10 +1170,26 @@ pub fn apply_rebinding(
     let Some(main) = bindings.first_mut() else {
         return;
     };
-    inherit_from_previous(main, &config, &context, slot, kind);
+    inherit_from_previous(main, config, &context, slot, kind);
     let main = main.clone();
     let modifier = bindings.get(1).map(|b| b.input.clone());
-    let conflicts = conflicts_of(&config, &context, &action, &main.input, modifier.as_ref());
+    let policy = policy.cloned().unwrap_or_default();
+    let conflicts: Vec<_> = conflicts_of(config, &context, &action, &main.input, modifier.as_ref())
+        .into_iter()
+        .filter(|other| !policy.allows(&context, &action, other))
+        .collect();
+    if rebinder.confirm_conflicts && !conflicts.is_empty() {
+        match crate::plan_bind(config, &context, &action, slot, bindings, &policy) {
+            Ok(plan) => {
+                rebinder.planned = Some(plan);
+                rebinder.plan_error = None;
+                // The save state of an earlier rebind no longer describes the current one.
+                rebinder.persist_error = None;
+            }
+            Err(err) => rebinder.plan_error = Some(err.to_string()),
+        }
+        return;
+    }
     if !conflicts.is_empty() {
         tracing::warn!(
             target: "regia_input",
@@ -1093,7 +1211,7 @@ pub fn apply_rebinding(
             ),
         }
     }
-    config.merge_overrides(&overrides);
+    config.merge_overrides(overrides);
     rebinder.outcome = Some(RebindOutcome {
         context,
         action: action.clone(),
@@ -1102,12 +1220,7 @@ pub fn apply_rebinding(
         slot,
     });
     rebinder.applied = bindings;
-    persist_overrides(
-        &overrides,
-        vfs.as_deref(),
-        &mut rebinder,
-        &format!("rebinding {action:?}"),
-    );
+    persist_overrides(overrides, vfs, rebinder, &format!("rebinding {action:?}"));
 }
 
 /// Whether `input` (a key or a pad button) was pressed this frame.
@@ -1365,9 +1478,14 @@ pub fn start_rebind_slot(
         .contexts
         .get(context)
         .ok_or_else(|| RebindError::UnknownContext(context.to_string()))?;
+    let belongs = ctx.bindings.iter().any(|b| b.action == action)
+        || world
+            .get_resource::<InputDefaults>()
+            .and_then(|d| d.0.contexts.get(context))
+            .is_some_and(|c| c.bindings.iter().any(|b| b.action == action));
     let kind = config
         .kind(action)
-        .filter(|_| !is_chord_helper(action) && ctx.bindings.iter().any(|b| b.action == action))
+        .filter(|_| !is_chord_helper(action) && belongs)
         .ok_or_else(|| RebindError::UnknownAction(action.to_string()))?;
     if !mode.fits(kind) || !slot.fits(mode) {
         return Err(RebindError::BadMode {
@@ -1388,7 +1506,7 @@ pub fn cancel_rebind(world: &mut World) -> Result<(), RebindError> {
     let mut rebinder = world
         .get_resource_mut::<InputRebinder>()
         .ok_or(RebindError::NotInstalled)?;
-    if rebinder.pending().is_none() {
+    if rebinder.pending().is_none() && rebinder.planned().is_none() {
         return Err(RebindError::NotPending);
     }
     rebinder.cancel();
@@ -1443,6 +1561,7 @@ pub fn reset_action(world: &mut World, context: &str, action: &str) -> Result<bo
             config.actions.entry(name.clone()).or_insert(*kind);
         }
     }
+    cancel_in_context(world, context);
     save_overrides(world, &format!("reset of {action:?}"));
     Ok(removed)
 }
@@ -1477,6 +1596,9 @@ pub fn reset_all(world: &mut World) -> Result<usize, RebindError> {
         for (name, kind) in &defaults.actions {
             config.actions.entry(name.clone()).or_insert(*kind);
         }
+    }
+    if let Some(mut rebinder) = world.get_resource_mut::<InputRebinder>() {
+        rebinder.cancel();
     }
     save_overrides(world, "reset of all bindings");
     Ok(count)
@@ -1777,7 +1899,16 @@ pub fn list_profiles(world: &World) -> Vec<String> {
 }
 
 /// Saves the live [`InputOverrides`] through the world's [`Vfs`], if any.
-fn save_overrides(world: &mut World, what: &str) {
+pub(crate) fn cancel_in_context(world: &mut World, context: &str) {
+    if let Some(mut rebinder) = world.get_resource_mut::<InputRebinder>()
+        && (rebinder.pending().is_some_and(|(c, _)| c == context)
+            || rebinder.planned().is_some_and(|p| p.context() == context))
+    {
+        rebinder.cancel();
+    }
+}
+
+pub(crate) fn save_overrides(world: &mut World, what: &str) {
     let Some(overrides) = world.get_resource::<InputOverrides>().cloned() else {
         return;
     };

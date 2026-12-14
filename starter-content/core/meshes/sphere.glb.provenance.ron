@@ -1,0 +1,15 @@
+(
+    format_version: 1,
+    asset: "meshes/sphere.glb",
+    origin: Generated(
+        generator: "regia_templates:meshgen/sphere",
+        seed: 0,
+        params_hash: "b3:b22ce801dc9c687571f65a288b188bd27014cb5fcf8e56cdeabac6003ff61f5e",
+    ),
+    license: "CC0-1.0",
+    attribution_required: false,
+    attribution_text: None,
+    copyright_holder: Some("Sphenisca Regia LLC"),
+    created: "2026-12-02",
+    content_hash: "b3:9d2a152b3d6c38757281f8c5c34a97beeba1f438d290b8567e29212ae696f7e6",
+)

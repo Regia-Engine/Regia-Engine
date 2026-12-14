@@ -16,7 +16,7 @@ use crate::math;
 use crate::tick::TickRate;
 
 use super::rate_gate::RateModel;
-use super::{DetRun, DetScenario, InputLogScenario, ScenarioFactory, StateHasher};
+use super::{DetRun, DetScenario, FieldReader, InputLogScenario, ScenarioFactory, StateHasher};
 use crate::arena::{ArenaOrder, ArenaScenario, ArenaSettings};
 use crate::replay::{self, InputLog, ReplayError, TickInputs};
 use crate::state::{self, DetReadLimits, DetReader, DetState, DetStateError, DetWriter};
@@ -161,6 +161,28 @@ impl Vehicle {
         h.f32("yaw_rate", self.yaw_rate);
     }
 
+    /// Read back what [`Vehicle::hash`] wrote.
+    fn restore(&mut self, r: &mut FieldReader<'_>) {
+        self.pos[0] = r.f32("pos_x");
+        self.pos[1] = r.f32("pos_z");
+        self.vel[0] = r.f32("vel_x");
+        self.vel[1] = r.f32("vel_z");
+        self.yaw = r.f32("yaw");
+        self.yaw_rate = r.f32("yaw_rate");
+    }
+
+    /// Read back what [`Vehicle::hash_params`] wrote.
+    fn restore_params(&mut self, r: &mut FieldReader<'_>) {
+        let p = &mut self.params;
+        p.accel = r.f32("accel");
+        p.strafe_accel = r.f32("strafe_accel");
+        p.max_speed = r.f32("max_speed");
+        p.grip = r.f32("grip");
+        p.drag = r.f32("drag");
+        p.turn_rate = r.f32("turn_rate");
+        p.turn_response = r.f32("turn_response");
+    }
+
     /// The tuning, in [`VehicleParams`] declaration order (what `step` reads besides the pose).
     fn hash_params(&self, h: &mut StateHasher) {
         let p = &self.params;
@@ -287,6 +309,24 @@ impl DetScenario for SteerScenario {
         h.item("run", 0);
         h.u64("rng", self.rng.0);
         h.f32("dt", self.dt);
+    }
+
+    fn restore_state(&mut self, r: &mut FieldReader<'_>) -> bool {
+        for (i, car) in self.cars.iter_mut().enumerate() {
+            r.item("car", i as u32);
+            car.restore(r);
+            car.restore_params(r);
+        }
+        for (i, input) in self.inputs.iter_mut().enumerate() {
+            r.item("input", i as u32);
+            input[0] = r.f32("throttle");
+            input[1] = r.f32("strafe");
+            input[2] = r.f32("steer");
+        }
+        r.item("run", 0);
+        self.rng.0 = r.u64("rng");
+        self.dt = r.f32("dt");
+        true
     }
 
     fn flip_bit(&mut self, bit: u32) -> bool {

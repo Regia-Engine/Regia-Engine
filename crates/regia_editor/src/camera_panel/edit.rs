@@ -100,7 +100,7 @@ fn rig_position(asset: &CameraAsset, rig: &str) -> Result<usize, EditError> {
 
 /// The node list at `parent`: the rig's root for an empty path, else the nested list of the
 /// `Group` or `When` there.
-fn list_mut<'a>(rig: &'a mut RigDef, parent: &[usize]) -> Result<&'a mut Vec<Node>, EditError> {
+pub(super) fn list_mut<'a>(rig: &'a mut RigDef, parent: &[usize]) -> Result<&'a mut Vec<Node>, EditError> {
     let name = rig.name.clone();
     let mut list = &mut rig.root;
     for (depth, step) in parent.iter().enumerate() {

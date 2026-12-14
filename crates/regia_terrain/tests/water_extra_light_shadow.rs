@@ -7,7 +7,8 @@
 //! No golden image: every check compares frames of the same run. The texel at the far plane leaves
 //! the light on the water (the frame equals the frame with the light bound unshadowed); the texel
 //! at the near plane shadows the water everywhere (the frame equals the frame without the light,
-//! byte for byte, since a shadowed light adds nothing).
+//! byte for byte, since a shadowed light adds nothing). The frame's own atlas is `Depth32Float`
+//! (`depth_target`), and that view has to take the same path.
 
 mod water_scene;
 
@@ -24,7 +25,7 @@ const SUN: [f32; 3] = [0.35, -0.65, -0.55];
 const EXTRA: [f32; 3] = [-0.3, -0.9, 0.3];
 
 fn device() -> RenderDevice {
-    match RenderDevice::headless() {
+    match RenderDevice::shared_headless() {
         Ok(device) => device,
         Err(err) => panic!("no headless GPU (lavapipe?): {err}"),
     }
@@ -81,6 +82,59 @@ fn fake_lights(device: &RenderDevice, tile: ExtraLightTile, depth: f32) -> Engin
     let mut lights = EngineLights::stand_in(d, view);
     let tiles = d.create_buffer(&wgpu::BufferDescriptor {
         label: Some("fake extra-light tiles"),
+        size: size_of::<ExtraLightTile>() as u64,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    device.queue.write_buffer(&tiles, 0, bytemuck::bytes_of(&tile));
+    lights.tiles = tiles;
+    lights
+}
+
+/// The frame's shadow atlas, as `depth_target` builds it: `Depth32Float`, a render attachment
+/// and a texture binding, copy source, no other view formats, cleared to `depth`. The default
+/// view is what `EngineLights::atlas` holds.
+fn depth_lights(device: &RenderDevice, tile: ExtraLightTile, depth: f32) -> EngineLights {
+    let d = &device.device;
+    let atlas = d.create_texture(&wgpu::TextureDescriptor {
+        label: Some("frame shadow atlas"),
+        size: wgpu::Extent3d {
+            width: 1,
+            height: 1,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Depth32Float,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+            | wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let view = atlas.create_view(&wgpu::TextureViewDescriptor::default());
+    let mut encoder = d.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("clear frame shadow atlas"),
+    });
+    drop(encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some("clear frame shadow atlas"),
+        color_attachments: &[],
+        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+            view: &view,
+            depth_ops: Some(wgpu::Operations {
+                load: wgpu::LoadOp::Clear(depth),
+                store: wgpu::StoreOp::Store,
+            }),
+            stencil_ops: None,
+        }),
+        timestamp_writes: None,
+        occlusion_query_set: None,
+        multiview_mask: None,
+    }));
+    device.queue.submit([encoder.finish()]);
+    let mut lights = EngineLights::stand_in(d, view);
+    let tiles = d.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("frame shadow tiles"),
         size: size_of::<ExtraLightTile>() as u64,
         usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
@@ -172,5 +226,35 @@ fn water_receives_the_extra_light_shadow_through_the_layer() {
         differing(&shadowed, &none),
         0,
         "a near-plane texel shadows the water: the frame is the frame without the light"
+    );
+}
+
+/// The atlas the frame actually binds is `Depth32Float` (`depth_target`: a render attachment and
+/// a texture binding, copy source, no other view formats). `EngineLights` holds that view. wgpu
+/// accepts a depth view on the unfilterable-float binding the water uses, and `textureLoad`
+/// returns the depth. A tile code of 0 must still light the water, and a near-plane clear must
+/// shadow it the same way the `R32Float` near texel does. The stand-in above never builds this
+/// texture.
+#[test]
+fn the_frame_depth_atlas_shadows_the_water() {
+    let device = device();
+    let scene = stream_scene();
+    let atlas = depth_lights(&device, scene_tile(), 0.0);
+    let (none, _) = render(&device, &scene, None);
+
+    let (unshadowed, stats) = render(&device, &scene, Some((&atlas, 0.0)));
+    assert_eq!((stats.extra_lights, stats.extra_light_shadows), (1, 0));
+    let changed = differing(&none, &unshadowed);
+    assert!(
+        changed > (W * H / 50) as usize,
+        "a zero tile code on the frame's depth atlas must still light the water: {changed} pixels changed"
+    );
+
+    let (shadowed, stats) = render(&device, &scene, Some((&atlas, 1.0)));
+    assert_eq!((stats.extra_lights, stats.extra_light_shadows), (1, 1));
+    assert_eq!(
+        differing(&shadowed, &none),
+        0,
+        "a near-plane clear of the frame's depth atlas must shadow the water"
     );
 }

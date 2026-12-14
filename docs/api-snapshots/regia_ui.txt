@@ -182,6 +182,14 @@ CaretMap::visual_step	pub fn visual_step(&self, _: usize, _: f32, _: bool) -> Op
 CaretMap::visual_stops	pub fn visual_stops(&self, _: usize) -> Vec<(f32, usize)>
 CaretMap::visual_word_step	pub fn visual_word_step(&self, _: usize, _: f32, _: bool) -> Option<(f32, usize)>
 CaretMap::width	pub fn width(&self) -> f32
+Checkbox	pub struct Checkbox { pub checked: bool, pub indeterminate: bool }
+Checkbox impl Clone	derive(Clone)
+Checkbox impl Component	derive(Component)
+Checkbox impl Copy	derive(Copy)
+Checkbox impl Debug	derive(Debug)
+Checkbox impl Default	derive(Default)
+Checkbox impl Eq	derive(Eq)
+Checkbox impl PartialEq	derive(PartialEq)
 Chord	pub struct Chord { pub modifiers: UiModifiers, pub key: String }
 Chord impl Clone	derive(Clone)
 Chord impl Debug	derive(Debug)
@@ -436,6 +444,16 @@ FocusMemory::last	pub fn last(&self) -> Option<(Entity, [f32; 4])>
 FocusMemory::record	pub fn record(&mut self, _: Entity, _: [f32; 4])
 FocusMemory::remember	pub fn remember(&mut self, _: Entity, _: Entity)
 FocusMemory::remembered	pub fn remembered(&self, _: Entity) -> Option<Entity>
+FocusMode	pub enum FocusMode { All, Click, None }
+FocusMode impl Clone	derive(Clone)
+FocusMode impl Component	derive(Component)
+FocusMode impl Copy	derive(Copy)
+FocusMode impl Debug	derive(Debug)
+FocusMode impl Default	derive(Default)
+FocusMode impl Eq	derive(Eq)
+FocusMode impl PartialEq	derive(PartialEq)
+FocusMode::accepts_click	pub fn accepts_click(self) -> bool
+FocusMode::accepts_navigation	pub fn accepts_navigation(self) -> bool
 FocusRingGeometry	pub struct FocusRingGeometry { pub rect: [f32; 4], pub radius: f32, pub width: f32 }
 FocusRingGeometry impl Clone	derive(Clone)
 FocusRingGeometry impl Copy	derive(Copy)
@@ -1401,6 +1419,10 @@ RepeatStats impl Debug	derive(Debug)
 RepeatStats impl Default	derive(Default)
 RepeatStats impl Eq	derive(Eq)
 RepeatStats impl PartialEq	derive(PartialEq)
+ResolvedMarkupIcon	pub struct ResolvedMarkupIcon { pub span: usize, pub name: String, pub variant: IconVariant }
+ResolvedMarkupIcon impl Clone	derive(Clone)
+ResolvedMarkupIcon impl Debug	derive(Debug)
+ResolvedMarkupIcon impl PartialEq	derive(PartialEq)
 Reveal	pub enum Reveal { Fade, Slide([f32; 2]) }
 Reveal impl Clone	derive(Clone)
 Reveal impl Copy	derive(Copy)
@@ -1779,6 +1801,7 @@ SubtitleQueue impl Clone	derive(Clone)
 SubtitleQueue impl Debug	derive(Debug)
 SubtitleQueue impl Default	impl Default for SubtitleQueue
 SubtitleQueue impl Resource	derive(Resource)
+SubtitleQueue::advance	pub fn advance(&mut self, _: f64) -> Result<Vec<SubtitleEvent>, SubtitleError>
 SubtitleQueue::advance_to	pub fn advance_to(&mut self, _: f64) -> Result<Vec<SubtitleEvent>, SubtitleError>
 SubtitleQueue::cancel	pub fn cancel(&mut self, _: SubtitleId) -> Option<SubtitleLine>
 SubtitleQueue::cancel_speaker	pub fn cancel_speaker(&mut self, _: &str) -> usize
@@ -1932,7 +1955,10 @@ TextSystem::load_font	pub fn load_font(&mut self, _: Arc<[u8]>)
 TextSystem::locale	pub fn locale(&self) -> &str
 TextSystem::set_default_family	pub fn set_default_family(&mut self, _: Option<&str>) -> Result<bool, DefaultFontError>
 TextSystem::set_locale	pub fn set_locale(&mut self, _: &str) -> bool
+TextSystem::set_subpixel_positioning	pub fn set_subpixel_positioning(&mut self, _: bool) -> bool
 TextSystem::shape	pub fn shape(&mut self, _: &Text, _: f32, _: Option<f32>, _: &Localization) -> ShapedText
+TextSystem::shape_with_subpixel	pub fn shape_with_subpixel(&mut self, _: &Text, _: f32, _: Option<f32>, _: &Localization, _: bool) -> ShapedText
+TextSystem::subpixel_positioning	pub fn subpixel_positioning(&self) -> bool
 TextSystem::with_system_fonts	pub fn with_system_fonts() -> Self
 TextureRef	pub enum TextureRef { Rect, MonoAtlas(u32), ColorAtlas(u32), Image(u64), Backdrop, GlyphEffect(u32), Material, SdfGlyph(u32), LayerBegin, LayerMask { image: Option<u64>, tile: bool }, LayerComposite }
 TextureRef impl Clone	derive(Clone)
@@ -1958,11 +1984,12 @@ ThemeColors impl Deserialize	derive(Deserialize)
 ThemeColors impl PartialEq	derive(PartialEq)
 ThemeColors impl Serialize	derive(Serialize)
 ThemeColors::from_hex	pub fn from_hex(_: &str, _: &str, _: &str, _: &str, _: &str, _: &str, _: &str, _: &str, _: &str, _: &str) -> Option<Self>
-ThemeError	pub enum ThemeError { Parse { path: String, message: String }, UnsupportedVersion { path: String, found: u32, supported: u32 }, Value { theme: String, key: String, message: String }, UnknownReference { theme: String, key: String, reference: String }, Cycle { theme: String, chain: String }, UnknownTheme { theme: String }, UnknownParent { theme: String, parent: String }, ExtendsCycle { chain: String }, Variation { theme: String, key: String, message: String } }
+ThemeError	pub enum ThemeError { Parse { path: String, message: String }, UnsupportedVersion { path: String, found: u32, supported: u32 }, Value { theme: String, key: String, message: String }, UnknownReference { theme: String, key: String, reference: String }, Cycle { theme: String, chain: String }, UnknownTheme { theme: String }, UnknownParent { theme: String, parent: String }, ExtendsCycle { chain: String }, Variation { theme: String, key: String, message: String }, UnknownKey { path: String, key: String } }
 ThemeError impl Clone	derive(Clone)
 ThemeError impl Debug	derive(Debug)
 ThemeError impl Error	derive(Error)
 ThemeError impl PartialEq	derive(PartialEq)
+ThemeError::code	pub fn code(&self) -> &'static str
 ThemeFile	pub struct ThemeFile { pub format_version: u32, pub name: String, pub extends: Option<String>, pub scheme: Option<Scheme>, pub density: Option<Density>, pub tokens: BTreeMap<String, TokenValue>, pub densities: BTreeMap<String, BTreeMap<String, TokenValue>>, pub fonts: BTreeMap<String, FontDef>, pub types: BTreeMap<String, TypeDef>, pub variations: BTreeMap<String, TypeDef>, pub sounds: BTreeMap<String, String>, pub rules: Vec<StyleRule> }
 ThemeFile impl Clone	derive(Clone)
 ThemeFile impl Debug	derive(Debug)
@@ -4161,6 +4188,7 @@ captions::sync_caption_rows	pub fn sync_caption_rows(_: &mut World)
 captions::sync_set	pub fn sync_set(_: &mut World, _: CaptionId, _: f32) -> Result<Option<SyncOutcome>, String>
 captions::wrap	pub fn wrap(_: &str, _: f32, _: usize, _: bool, _: f32, _: &mut dyn TextMeasure) -> Wrapped
 captions::wrap	pub use wrap::wrap
+check_theme_schema	pub fn check_theme_schema(_: &str, _: &str) -> Result<(), ThemeError>
 choice	pub mod choice
 choice::CLASS_DISABLED	pub const CLASS_DISABLED: &str
 choice::CLASS_FOCUSED	pub const CLASS_FOCUSED: &str
@@ -4433,6 +4461,7 @@ focus::DirectionRepeat impl Debug	derive(Debug)
 focus::DirectionRepeat impl Default	derive(Default)
 focus::DirectionRepeat impl PartialEq	derive(PartialEq)
 focus::DirectionRepeat::step	pub fn step(&mut self, _: Option<NavDirection>, _: Duration, _: &GamepadNavConfig) -> Option<NavDirection>
+focus::FocusMode	pub use FocusMode
 focus::FocusRingGeometry	pub use FocusRingGeometry
 focus::FocusRingPolicy	pub use FocusRingPolicy
 focus::FocusScope	pub use FocusScope
@@ -4476,6 +4505,7 @@ focus::UiNavActions impl Debug	derive(Debug)
 focus::UiNavActions impl Default	derive(Default)
 focus::UiNavActions impl Resource	derive(Resource)
 focus::UiNavActions::clear	pub fn clear(&mut self)
+focus::focus_mode_clicks	pub fn focus_mode_clicks(_: &mut World)
 focus::focus_ring_geometry	pub use focus_ring_geometry
 focus::in_scope	pub fn in_scope(_: &Query<&ChildOf>, _: Entity, _: Entity) -> bool
 focus::menu_context_active	pub use menu_context_active
@@ -5335,10 +5365,12 @@ icons::IconVariant impl Copy	derive(Copy)
 icons::IconVariant impl Debug	derive(Debug)
 icons::IconVariant impl PartialEq	derive(PartialEq)
 icons::MAX_PAGE_SIDE	pub const MAX_PAGE_SIDE: u32
+icons::ResolvedMarkupIcon	pub use ResolvedMarkupIcon
 icons::flush_icon_pages	pub fn flush_icon_pages(_: Option<ResMut<IconAtlas>>, _: Option<Res<SharedUiRenderer>>)
 icons::parse_icon_name	pub fn parse_icon_name(_: &str) -> Option<(&str, Option<u32>)>
 icons::pick_variant	pub fn pick_variant(_: &[IconVariant], _: f32) -> Option<IconPick>
 icons::resolve_icons	pub fn resolve_icons(_: Option<Res<IconAtlas>>, _: Option<Res<ThemeResolver>>, _: Query<(Entity, &Icon, Option<&ComputedNode>, Option<&mut UiImage>, Option<&mut NodeStyle>, Option<&mut IconState>)>, _: Query<&Themed>, _: Query<&ChildOf>, _: Commands)
+icons::resolve_markup_icons	pub use resolve_markup_icons
 input_glyphs	pub mod input_glyphs
 input_glyphs::ANY_GAMEPAD	pub const ANY_GAMEPAD: &str
 input_glyphs::GlyphLookup	pub struct GlyphLookup { pub glyph: String, pub source: GlyphSource }
@@ -5371,6 +5403,11 @@ inspect::InspectedProperty	pub struct InspectedProperty { pub name: String, pub 
 inspect::InspectedProperty impl Clone	derive(Clone)
 inspect::InspectedProperty impl Debug	derive(Debug)
 inspect::InspectedProperty impl PartialEq	derive(PartialEq)
+inspect::LastClick	pub struct LastClick { pub node: Entity, pub frame: u64, pub kind: &'static str, pub path: Vec<(Entity, Option<String>)> }
+inspect::LastClick impl Clone	derive(Clone)
+inspect::LastClick impl Debug	derive(Debug)
+inspect::LastClick impl Eq	derive(Eq)
+inspect::LastClick impl PartialEq	derive(PartialEq)
 inspect::SourceKind	pub enum SourceKind { Default, Theme, Inline, Animation, Binding }
 inspect::SourceKind impl Clone	derive(Clone)
 inspect::SourceKind impl Copy	derive(Copy)
@@ -5382,10 +5419,12 @@ inspect::UiEventLog	pub struct UiEventLog { .. }
 inspect::UiEventLog impl Default	derive(Default)
 inspect::UiEventLog impl Resource	derive(Resource)
 inspect::UiEventLog::commands	pub fn commands(&self) -> Vec<Value>
+inspect::UiEventLog::last_click	pub fn last_click(&self) -> Option<&LastClick>
 inspect::VISUAL_PROPERTIES	pub const VISUAL_PROPERTIES: [&str; 22]
 inspect::inspect	pub fn inspect(_: &mut World, _: Entity) -> Value
 inspect::inspect_events	pub fn inspect_events(_: &World, _: Entity) -> Value
 inspect::is_ui_node	pub fn is_ui_node(_: &World, _: Entity) -> bool
+inspect::last_click	pub fn last_click(_: &World) -> Value
 inspect::node_path	pub fn node_path(_: &World, _: Entity) -> Vec<Value>
 inspect::pick_at	pub fn pick_at(_: &mut World, _: [f32; 2], _: bool) -> Option<Entity>
 inspect::pick_stack	pub fn pick_stack(_: &mut World, _: [f32; 2], _: bool) -> Vec<Entity>
@@ -5440,7 +5479,7 @@ interaction::pick_topmost	pub fn pick_topmost(_: impl Iterator<Item = HitCandida
 interaction::sync_pointer_gate	pub fn sync_pointer_gate(_: Res<UiPointer>, _: Option<Res<regia_input::PointerClaims>>, _: Option<ResMut<regia_input::UiPointerGate>>)
 interaction::ui_interaction	pub fn ui_interaction(_: ResMut<UiPointer>, _: MessageWriter<UiEvent>, _: HitNodes, _: Query<Entity, (Added<Interactable>, With<UiNode>)>, _: Commands, _: Res<crate::layers::InputLayers>, _: Query<&ChildOf>, _: Query<(), With<crate::node::DisabledSubtree>>, _: Query<(Option<&LongPressable>, Option<&RepeatOnHold>)>, _: Res<regia_app::RealTime>, _: Res<UiInputConfig>, _: ResMut<UiClickState>, _: Option<Res<crate::render::SharedUiRenderer>>, _: Option<ResMut<UiInputState>>)
 interaction::ui_pointer_prepass	pub use ui_pointer_prepass
-interaction::update_pointer	pub fn update_pointer(_: ResMut<UiPointer>, _: MessageReader<regia_platform::CursorMoved>, _: MessageReader<regia_platform::MouseButtonInput>, _: MessageReader<regia_platform::TouchInput>, _: MessageReader<regia_platform::MouseWheel>, _: ResMut<crate::focus::UiInputMode>, _: MessageReader<regia_platform::KeyboardInput>, _: Local<Option<(u64, [f32; 2])>>, _: Local<[bool; 3]>)
+interaction::update_pointer	pub fn update_pointer(_: ResMut<UiPointer>, _: MessageReader<regia_platform::CursorMoved>, _: MessageReader<regia_platform::MouseButtonInput>, _: MessageReader<regia_platform::TouchInput>, _: MessageReader<regia_platform::MouseWheel>, _: ResMut<crate::focus::UiInputMode>, _: MessageReader<regia_platform::KeyboardInput>, _: Local<Option<(u64, [f32; 2])>>, _: Local<[bool; 3]>, _: Local<Vec<(u64, regia_platform::TouchPhase, [f32; 2])>>)
 interaction::window_rects	pub fn window_rects(_: [f32; 4], _: [f32; 4], _: Option<&crate::world_target::UiTargetNode>) -> Option<([f32; 4], [f32; 4])>
 is_disabled	pub fn is_disabled(_: &World, _: Entity) -> bool
 keyboard	pub mod keyboard
@@ -5513,9 +5552,34 @@ layout::UiHotPathCounts	pub use UiHotPathCounts
 layout::UiLayoutContext	pub use UiLayoutContext
 layout::UiLayoutStats	pub use UiLayoutStats
 layout::log_layout_error	pub fn log_layout_error(_: In<Result<(), taffy::TaffyError>>)
-layout::mark_layout_dirty	pub fn mark_layout_dirty(_: ResMut<LayoutDirty>, _: Local<LastGeometry>, _: Local<u64>, _: Res<UiScales>, _: Option<Res<regia_platform::SafeArea>>, _: Option<Res<crate::localization::Localization>>, _: ResMut<LayoutChanges>, _: Query<(), Or<(Added<UiRoot>, Changed<UiRoot>)>>, _: Query<Entity, Added<UiNode>>, _: Query<Entity, Changed<Children>>, _: Query<Entity, Or<(Changed<NodeStyle>, Changed<Text>, Changed<Border>, Changed<crate::scroll::ListView>, Changed<crate::scroll::ListItems>)>>, _: RemovedComponents<UiNode>, _: Option<ResMut<crate::theme_resolve::ThemeResolver>>)
+layout::mark_layout_dirty	pub fn mark_layout_dirty(_: ResMut<LayoutDirty>, _: Local<LastGeometry>, _: Local<u64>, _: Res<UiScales>, _: Option<Res<regia_platform::SafeArea>>, _: Option<Res<crate::localization::Localization>>, _: ResMut<LayoutChanges>, _: Query<(), Or<(Added<UiRoot>, Changed<UiRoot>)>>, _: Query<Entity, Added<UiNode>>, _: Query<Entity, Changed<Children>>, _: Query<Entity, Or<(Changed<NodeStyle>, Changed<Text>, Changed<Border>, Changed<crate::scroll::ListView>, Changed<crate::scroll::ListItems>)>>, _: RemovedComponents<UiNode>, _: Option<ResMut<crate::theme_resolve::ThemeResolver>>, _: crate::layout_log::InvalidationRecorder)
 layout::resolved_rtl	pub fn resolved_rtl(_: &World, _: Entity, _: bool) -> bool
 layout::run_ui_layout	pub use run_ui_layout
+layout_log	pub mod layout_log
+layout_log::FULL_REASONS	pub const FULL_REASONS: [&str; 6]
+layout_log::InvalidationRecorder	pub struct InvalidationRecorder<'w, 's> { .. }
+layout_log::InvalidationRecorder impl SystemParam	derive(SystemParam)
+layout_log::LAYOUT_LOG_FRAMES	pub const LAYOUT_LOG_FRAMES: usize
+layout_log::LAYOUT_LOG_NODES_PER_FRAME	pub const LAYOUT_LOG_NODES_PER_FRAME: usize
+layout_log::LayoutInvalidation	pub struct LayoutInvalidation { pub frame: u64, pub full: Vec<&'static str>, pub nodes: Vec<NodeInvalidation>, pub nodes_total: usize }
+layout_log::LayoutInvalidation impl Clone	derive(Clone)
+layout_log::LayoutInvalidation impl Debug	derive(Debug)
+layout_log::LayoutInvalidation impl Eq	derive(Eq)
+layout_log::LayoutInvalidation impl PartialEq	derive(PartialEq)
+layout_log::LayoutInvalidationLog	pub struct LayoutInvalidationLog { .. }
+layout_log::LayoutInvalidationLog impl Debug	derive(Debug)
+layout_log::LayoutInvalidationLog impl Default	derive(Default)
+layout_log::LayoutInvalidationLog impl Resource	derive(Resource)
+layout_log::LayoutInvalidationLog::frames	pub fn frames(&self) -> impl ExactSizeIterator<Item = &LayoutInvalidation>
+layout_log::LayoutInvalidationLog::recording	pub fn recording(&self) -> bool
+layout_log::LayoutInvalidationLog::set_recording	pub fn set_recording(&mut self, _: bool)
+layout_log::NODE_REASONS	pub const NODE_REASONS: [&str; 8]
+layout_log::NodeInvalidation	pub struct NodeInvalidation { pub node: Entity, pub reasons: Vec<&'static str> }
+layout_log::NodeInvalidation impl Clone	derive(Clone)
+layout_log::NodeInvalidation impl Debug	derive(Debug)
+layout_log::NodeInvalidation impl Eq	derive(Eq)
+layout_log::NodeInvalidation impl PartialEq	derive(PartialEq)
+layout_log::layout_invalidations	pub fn layout_invalidations(_: &mut World, _: Option<bool>, _: Option<usize>) -> Value
 layout_variants	pub mod layout_variants
 layout_variants::ActiveLayoutVariant	pub struct ActiveLayoutVariant { pub index: Option<usize>, pub name: Option<String>, pub nodes: Vec<String>, pub problems: Vec<String> }
 layout_variants::ActiveLayoutVariant impl Clone	derive(Clone)
@@ -5976,6 +6040,10 @@ loc_format::parse_offset	pub fn parse_offset(_: &str) -> Option<i32>
 loc_format::register_functions	pub fn register_functions(_: &mut FluentBundle<FluentResource>, _: &str, _: Arc<AtomicI32>) -> Result<(), FluentError>
 loc_gather	pub mod loc_gather
 loc_gather::GATHERED_FILE	pub const GATHERED_FILE: &str
+loc_gather::GatherFormat	pub struct GatherFormat<'a> { pub suffix: &'a str, pub scan: &'a(dyn Fn(&str) -> Vec<(String, u32)> + Send + Sync) }
+loc_gather::GatherFormat impl Clone	derive(Clone)
+loc_gather::GatherFormat impl Copy	derive(Copy)
+loc_gather::GatherFormat impl Debug	impl Debug for GatherFormat<'_>
 loc_gather::Gathered	pub struct Gathered { pub keys: BTreeMap<String, Vec<KeyUse>>, pub bad_keys: Vec<(KeyUse, String)>, pub notes: BTreeMap<String, Vec<String>>, pub files_scanned: usize }
 loc_gather::Gathered impl Clone	derive(Clone)
 loc_gather::Gathered impl Debug	derive(Debug)
@@ -5997,6 +6065,7 @@ loc_gather::PlannedFile impl Debug	derive(Debug)
 loc_gather::PlannedFile impl Eq	derive(Eq)
 loc_gather::PlannedFile impl PartialEq	derive(PartialEq)
 loc_gather::gather_project	pub fn gather_project(_: &Path, _: &GatherConfig) -> std::io::Result<Gathered>
+loc_gather::gather_project_with	pub fn gather_project_with(_: &Path, _: &GatherConfig, _: &[GatherFormat<'_>]) -> std::io::Result<Gathered>
 loc_gather::is_message_id	pub fn is_message_id(_: &str) -> bool
 loc_gather::plan	pub fn plan(_: &Gathered, _: &[(ParsedLocale, Vec<(String, String)>)], _: &str, _: &str, _: &BTreeMap<String, String>) -> Vec<PlannedFile>
 loc_gather::scan_ron	pub fn scan_ron(_: &str) -> Vec<(String, u32)>
@@ -6239,6 +6308,7 @@ loc_po::shadowed_by_later_files	pub fn shadowed_by_later_files(_: &str, _: Optio
 loc_po::source_hash	pub fn source_hash(_: &str) -> String
 loc_po::write_po	pub fn write_po(_: &PoFile) -> String
 loc_pseudo	pub mod loc_pseudo
+loc_pseudo::BIDI_PSEUDO_LOCALE	pub const BIDI_PSEUDO_LOCALE: &str
 loc_pseudo::KEY_CLOSE	pub const KEY_CLOSE: char
 loc_pseudo::KEY_LOCALE	pub const KEY_LOCALE: &str
 loc_pseudo::KEY_OPEN	pub const KEY_OPEN: char
@@ -6256,6 +6326,7 @@ loc_pseudo::accent_char	pub fn accent_char(_: char) -> char
 loc_pseudo::debug_locales	pub fn debug_locales(_: &CompileOutput, _: &str, _: &PseudoOptions) -> Vec<(String, String)>
 loc_pseudo::key_display	pub fn key_display(_: &str, _: &[(String, String)]) -> String
 loc_pseudo::key_display_table	pub fn key_display_table(_: &CompileOutput) -> CompiledTable
+loc_pseudo::pseudo_bidi_source	pub fn pseudo_bidi_source(_: &str) -> Result<String, crate::UiError>
 loc_pseudo::pseudo_localize	pub fn pseudo_localize(_: &str, _: &PseudoOptions) -> String
 loc_pseudo::pseudo_localize_ftl	pub fn pseudo_localize_ftl(_: &str, _: &PseudoOptions) -> String
 loc_pseudo::pseudo_table	pub fn pseudo_table(_: &CompileOutput, _: &str, _: &PseudoOptions) -> Option<CompiledTable>
@@ -6846,6 +6917,7 @@ prelude::Background	pub use Background
 prelude::Bind	pub use Bind
 prelude::Border	pub use Border
 prelude::Button	pub use Button
+prelude::Checkbox	pub use Checkbox
 prelude::Classes	pub use Classes
 prelude::ClipChildren	pub use ClipChildren
 prelude::ComputedNode	pub use ComputedNode
@@ -6854,6 +6926,7 @@ prelude::Disabled	pub use Disabled
 prelude::Display	pub use Display
 prelude::Dropdown	pub use Dropdown
 prelude::Edges	pub use Edges
+prelude::FocusMode	pub use FocusMode
 prelude::FocusScope	pub use FocusScope
 prelude::Focusable	pub use Focusable
 prelude::Interactable	pub use Interactable
@@ -6971,6 +7044,28 @@ rebind_panel::RebindProfileStatus	pub use RebindProfileStatus
 rebind_panel::RebindReset	pub use RebindReset
 rebind_panel::RebindResetAll	pub use RebindResetAll
 rebind_panel::RebindStatus	pub use RebindStatus
+redraw_regions	pub mod redraw_regions
+redraw_regions::DEFAULT_HOLD_FRAMES	pub const DEFAULT_HOLD_FRAMES: u32
+redraw_regions::MAX_REGIONS	pub const MAX_REGIONS: usize
+redraw_regions::RedrawRegion	pub struct RedrawRegion { pub rect: [f32; 4], pub age: u32 }
+redraw_regions::RedrawRegion impl Clone	derive(Clone)
+redraw_regions::RedrawRegion impl Copy	derive(Copy)
+redraw_regions::RedrawRegion impl Debug	derive(Debug)
+redraw_regions::RedrawRegion impl PartialEq	derive(PartialEq)
+redraw_regions::UiRedrawRegions	pub struct UiRedrawRegions { .. }
+redraw_regions::UiRedrawRegions impl Clone	derive(Clone)
+redraw_regions::UiRedrawRegions impl Debug	derive(Debug)
+redraw_regions::UiRedrawRegions impl Default	impl Default for UiRedrawRegions
+redraw_regions::UiRedrawRegions impl PartialEq	derive(PartialEq)
+redraw_regions::UiRedrawRegions impl Resource	derive(Resource)
+redraw_regions::UiRedrawRegions.enabled	pub enabled: bool
+redraw_regions::UiRedrawRegions.hold_frames	pub hold_frames: u32
+redraw_regions::UiRedrawRegions::advance	pub fn advance(&mut self, _: &[[f32; 4]])
+redraw_regions::UiRedrawRegions::marked	pub fn marked(&self) -> u64
+redraw_regions::UiRedrawRegions::on	pub fn on() -> Self
+redraw_regions::UiRedrawRegions::quads	pub fn quads(&self) -> Vec<UiQuad>
+redraw_regions::UiRedrawRegions::regions	pub fn regions(&self) -> &[RedrawRegion]
+redraw_regions::bounds	pub fn bounds(_: &[UiQuad]) -> Option<[f32; 4]>
 render	pub mod render
 render::DEFAULT_BLEND_GAMMA	pub const DEFAULT_BLEND_GAMMA: f32
 render::OutputEncoding	pub use OutputEncoding
@@ -7003,6 +7098,7 @@ repeat::agent_collection_state	pub fn agent_collection_state(_: &World, _: &Valu
 repeat::item_key_of	pub fn item_key_of(_: &World, _: Entity) -> Option<&str>
 repeat::plan_keyed_diff	pub fn plan_keyed_diff(_: &[&str], _: &[&str]) -> KeyedPlan
 repeat::unique_keys	pub fn unique_keys(_: &mut[String]) -> usize
+resolve_markup_icons	pub fn resolve_markup_icons(_: &[TextSpan], _: &IconAtlas) -> Vec<ResolvedMarkupIcon>
 resolve_window_size	pub fn resolve_window_size(_: &World, _: Entity, _: &UiScales) -> ([f32; 2], [f32; 4])
 ron_merge	pub mod ron_merge
 ron_merge::FuzzFailure	pub enum FuzzFailure { Rejected(String), Bug(String) }
@@ -7315,6 +7411,7 @@ subtitles::SubtitleId impl PartialEq	derive(PartialEq)
 subtitles::SubtitleId impl PartialOrd	derive(PartialOrd)
 subtitles::SubtitleLine	pub use SubtitleLine
 subtitles::SubtitleQueue	pub use SubtitleQueue
+subtitles::tick_subtitles	pub use tick_subtitles
 text	pub mod text
 text::CaretCluster	pub use CaretCluster
 text::CaretLine	pub use CaretLine
@@ -7737,6 +7834,8 @@ theme_runtime::follow_theme_mode	pub fn follow_theme_mode(_: Option<Res<ThemeMod
 theme_runtime::report_theme_changes	pub fn report_theme_changes(_: Res<ThemeResolver>, _: Local<ThemeChangeWatch>, _: MessageWriter<ThemeChanged>, _: MessageWriter<ThemeFadeFinished>)
 theme_runtime::sync_theme_accessibility	pub fn sync_theme_accessibility(_: Option<Res<UiAccessibility>>, _: ResMut<ActiveTheme>, _: Local<bool>)
 theme_runtime::sync_theme_transition	pub fn sync_theme_transition(_: Option<Res<ThemeTransition>>, _: ResMut<ThemeResolver>)
+theme_schema	pub mod theme_schema
+theme_schema::check_theme_schema	pub use check_theme_schema
 theme_schema_fingerprint	pub fn theme_schema_fingerprint() -> String
 theme_tokens	pub mod theme_tokens
 theme_tokens::Easing	pub enum Easing { Linear, CubicBezier([f32; 4]) }
@@ -7793,6 +7892,7 @@ theme_tokens::Value::as_text	pub fn as_text(&self) -> Option<&str>
 theme_tokens::Value::kind	pub fn kind(&self) -> &'static str
 theme_tokens::parse_duration	pub fn parse_duration(_: &str) -> Option<f32>
 theme_tokens::parse_hex_color	pub fn parse_hex_color(_: &str) -> Option<UiColor>
+tick_subtitles	pub fn tick_subtitles(_: ResMut<SubtitleQueue>, _: Option<Res<Time>>)
 tree	pub mod tree
 tree::DataGrid	pub struct DataGrid { pub columns: Vec<GridColumn>, pub rows: Vec<Vec<String>>, pub sort: Option<(usize, bool)> }
 tree::DataGrid impl Clone	derive(Clone)
@@ -8196,6 +8296,7 @@ widget_style::UiDensity	pub use UiDensity
 widget_style::WidgetSize	pub use WidgetSize
 widgets	pub mod widgets
 widgets::Button	pub use Button
+widgets::Checkbox	pub use Checkbox
 widgets::Dropdown	pub use Dropdown
 widgets::Modal	pub use Modal
 widgets::ProgressBar	pub use ProgressBar

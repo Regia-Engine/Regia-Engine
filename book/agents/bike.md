@@ -116,3 +116,12 @@ A bike ships as a `.bike.ron` v1 (`regia_physics::vehicle_bike::asset::BikeAsset
 above) and an optional note. A bad value loads as `bike_bad_input` naming the field. The editor's Vehicle Tuning
 panel opens, edits, saves and rides one (`asset: "bike"`, `editor.vehicle_tuning_ride`; see
 [Vehicle tuning](vehicle-tuning.md#bikes-and-hover-hulls)).
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+physics.bike_state
+```

@@ -21,9 +21,11 @@ pub enum RenderTarget {
 #[derive(Reflect, Debug, Clone, Copy, PartialEq)]
 #[reflect(Clone)]
 pub enum ClearMode {
-    /// Solid colour. The 3D frame does not use the color yet: it clears as for
-    /// [`Self::Skybox`] (sky where the profile draws one, near-black elsewhere), and the first
-    /// camera found with it logs a warning (ADR-869).
+    /// Solid color `[r, g, b, a]` in place of the sky: linear display-referred RGB, like
+    /// [`crate::FogSettings::color`]. The background reads this color after the exposure, at
+    /// any exposure, and the display transform (tonemap, look, grade) prints it like every other
+    /// pixel; alpha is not used. Carried to the frame as [`crate::PostSettings::clear_color`]
+    /// (ADR-14510).
     Color([f32; 4]),
     /// Sky pass fills the background.
     Skybox,

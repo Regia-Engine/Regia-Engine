@@ -272,6 +272,19 @@ impl AppAction {
             Self::Minimize => "minimize",
         }
     }
+
+    /// Human-readable description of the macOS system/app chord for keymap conflict notices.
+    #[must_use]
+    pub const fn mac_conflict_label(self) -> &'static str {
+        match self {
+            Self::Quit => "macOS app shortcut (Quit)",
+            Self::CloseWindow => "macOS app shortcut (Close window)",
+            Self::Settings => "macOS app shortcut (Settings)",
+            Self::Hide => "macOS app shortcut (Hide)",
+            Self::HideOthers => "macOS app shortcut (Hide Others)",
+            Self::Minimize => "macOS app shortcut (Minimize)",
+        }
+    }
 }
 
 /// One standard shortcut: the chord (written the table's way) and the OS it applies on.
@@ -361,6 +374,49 @@ impl AppActionRequests {
             .get_resource_mut::<Self>()
             .map(|mut queue| std::mem::take(&mut queue.0))
             .unwrap_or_default()
+    }
+}
+
+/// Floated OS windows that requested closing via Cmd+W (`AppAction::CloseWindow`) while focused
+/// (ADR-13682), drained by the editor binary to dock the floated group or close a pinned Inspector
+/// instead of closing the whole editor.
+#[derive(Resource, Debug, Clone, Default, PartialEq, Eq)]
+pub struct OsWindowCloseRequests(pub Vec<egui::ViewportId>);
+
+impl OsWindowCloseRequests {
+    /// Queues a floated OS window close request.
+    pub fn push(world: &mut World, viewport: egui::ViewportId) {
+        world.get_resource_or_insert_with(Self::default).0.push(viewport);
+    }
+
+    /// Takes every queued floated-window close request.
+    pub fn take(world: &mut World) -> Vec<egui::ViewportId> {
+        world
+            .get_resource_mut::<Self>()
+            .map(|mut queue| std::mem::take(&mut queue.0))
+            .unwrap_or_default()
+    }
+}
+
+/// Consumes standard OS shortcuts pressed in a floated panel's OS window (`viewport`): Cmd+W
+/// queues closing that floated window ([`OsWindowCloseRequests`]) instead of quitting the editor;
+/// Settings, Quit, Hide, Hide Others and Minimize route as in the main window (ADR-13682).
+pub fn os_window_app_shortcuts_frame(
+    ctx: &egui::Context,
+    viewport: egui::ViewportId,
+    world: &mut World,
+    os: KeyOs,
+) {
+    for (chord, action) in app_shortcuts(os) {
+        if ctx.input_mut(|i| i.consume_shortcut(&chord.shortcut())) {
+            match action {
+                AppAction::CloseWindow => OsWindowCloseRequests::push(world, viewport),
+                AppAction::Settings => {
+                    crate::command_palette::run(world, "window.preferences");
+                }
+                other => AppActionRequests::push(world, other),
+            }
+        }
     }
 }
 
@@ -584,6 +640,19 @@ pub fn apply_view_gesture(
     gesture: &ViewGesture,
     ortho: Option<(regia_core::math::Vec3, regia_core::math::Vec3, f32)>,
 ) -> GestureApplied {
+    apply_view_gesture_anchored(camera, nav, gesture, ortho, None)
+}
+
+/// [`apply_view_gesture`] with an optional world-space `anchor` (from
+/// [`crate::camera_nav::cursor_anchor`]) so pinch and gesture wheel zoom pull toward the hovered
+/// pointer when `camera.zoom_to_cursor` is on (ADR-13682).
+pub fn apply_view_gesture_anchored(
+    camera: &mut EditorCamera,
+    nav: &CameraNav,
+    gesture: &ViewGesture,
+    ortho: Option<(regia_core::math::Vec3, regia_core::math::Vec3, f32)>,
+    anchor: Option<regia_core::math::Vec3>,
+) -> GestureApplied {
     let mut applied = GestureApplied {
         zoom: 1.0,
         ..GestureApplied::default()
@@ -597,14 +666,18 @@ pub fn apply_view_gesture(
         applied.pan = d;
     }
     let before = camera.distance;
+    let zoom_step = |camera: &mut EditorCamera, factor: f32| match anchor {
+        Some(point) => crate::camera_nav::zoom_toward(camera, factor, point),
+        None => camera.zoom(factor),
+    };
     if gesture.wheel_lines != 0.0 {
         let steps = gesture.wheel_lines.abs().round().max(1.0) as i32;
         for _ in 0..steps.min(20) {
-            camera.zoom(nav.wheel_factor(gesture.wheel_lines));
+            zoom_step(camera, nav.wheel_factor(gesture.wheel_lines));
         }
     }
     if gesture.pinch.is_finite() && gesture.pinch > 0.0 && gesture.pinch != 1.0 {
-        camera.zoom(1.0 / gesture.pinch);
+        zoom_step(camera, 1.0 / gesture.pinch);
     }
     applied.zoom = camera.distance / before.max(1e-6);
     if ortho.is_none() && gesture.rotate != 0.0 {
@@ -612,6 +685,84 @@ pub fn apply_view_gesture(
         applied.yaw = gesture.rotate;
     }
     applied
+}
+
+/// Applies trackpad gestures (two-finger pixel pan, wheel lines, pinch zoom) to a 2D canvas
+/// [`crate::anim::view2d::View2d`] anchored at `anchor` (ADR-13682). `zoom_axes` selects which
+/// axes zoom (`vec2(1.0, 1.0)` for both axes, `vec2(1.0, 0.0)` for time-only); `pan_y` enables
+/// vertical panning. Returns `true` if any gesture updated `view`.
+pub fn apply_view2d_gesture(
+    view: &mut crate::anim::view2d::View2d,
+    gesture: &ViewGesture,
+    anchor: egui::Pos2,
+    zoom_axes: egui::Vec2,
+    pan_y: bool,
+) -> bool {
+    let mut moved = false;
+    if gesture.pan != Vec2::ZERO {
+        let delta = egui::vec2(gesture.pan.x, if pan_y { gesture.pan.y } else { 0.0 });
+        if delta != egui::Vec2::ZERO {
+            view.pan(delta);
+            moved = true;
+        }
+    }
+    let axis_factor = |k: f32| {
+        egui::vec2(
+            if zoom_axes.x > 0.0 { k } else { 1.0 },
+            if zoom_axes.y > 0.0 { k } else { 1.0 },
+        )
+    };
+    if gesture.wheel_lines != 0.0 {
+        let k = 1.1_f32.powf(gesture.wheel_lines.clamp(-20.0, 20.0));
+        view.zoom_about(anchor, axis_factor(k));
+        moved = true;
+    }
+    if gesture.pinch.is_finite() && gesture.pinch > 0.0 && gesture.pinch != 1.0 {
+        view.zoom_about(anchor, axis_factor(gesture.pinch));
+        moved = true;
+    }
+    moved
+}
+
+fn trackpad_pans_key() -> egui::Id {
+    egui::Id::new("regia_editor::os_input::trackpad_pans")
+}
+
+/// Publishes the current `camera.trackpad_scroll` panning mode onto `ctx` so 2D canvases without
+/// direct `&World` access follow the same preference.
+pub fn sync_trackpad_ctx(ctx: &egui::Context, world: &World) {
+    let pans = trackpad_pans(world);
+    if ctx.data(|d| d.get_temp::<bool>(trackpad_pans_key())) != Some(pans) {
+        ctx.data_mut(|d| d.insert_temp(trackpad_pans_key(), pans));
+    }
+}
+
+/// Whether pixel scroll pans in 2D canvases on `ctx` (reads the cached preference synced by
+/// [`sync_trackpad_ctx`], falling back to the host OS default).
+#[must_use]
+pub fn trackpad_pans_ctx(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp::<bool>(trackpad_pans_key()))
+        .unwrap_or_else(|| TrackpadScroll::default().pans(KeyOs::host()))
+}
+
+/// Reads raw trackpad/wheel events from `ui` and applies them to `view` about `anchor`. Returns
+/// `(pans, gesture_applied)`: when `pans` is `true`, callers should skip `smooth_scroll_delta`
+/// wheel zoom so two-finger panning does not also zoom.
+pub fn view2d_gesture_from_ui(
+    ui: &egui::Ui,
+    view: &mut crate::anim::view2d::View2d,
+    anchor: egui::Pos2,
+    zoom_axes: egui::Vec2,
+    pan_y: bool,
+) -> (bool, bool) {
+    let pans = trackpad_pans_ctx(ui.ctx());
+    let gesture = ui.input(|i| gesture_from_events(&i.events, pans));
+    let applied = if gesture.is_active() {
+        apply_view2d_gesture(view, &gesture, anchor, zoom_axes, pan_y)
+    } else {
+        false
+    };
+    (pans, applied)
 }
 
 /// What `camera.trackpad_scroll` is set to this session.
@@ -825,6 +976,72 @@ pub fn install_native_menu_bar(wake: Option<std::sync::Arc<dyn Fn() + Send + Syn
     {
         let _ = wake;
         false
+    }
+}
+
+/// Enabled state of every native menu item in `menus`, in the flat tag order assigned by
+/// `os_input_macos::install` (ADR-13682). App-menu items (`app:*`) are always enabled; editor
+/// items mirror [`crate::menus::item_enabled`].
+#[must_use]
+pub fn native_menu_enabled(
+    world: &World,
+    menus: &[NativeMenu],
+    items: &[crate::menus::MenuItem],
+) -> Vec<bool> {
+    menus
+        .iter()
+        .flat_map(|menu| menu.items.iter())
+        .map(|entry| {
+            if entry.path.starts_with("app:") {
+                true
+            } else {
+                items
+                    .iter()
+                    .find(|item| item.path() == entry.path)
+                    .is_some_and(|item| crate::menus::item_enabled(world, item))
+            }
+        })
+        .collect()
+}
+
+/// Refreshes the native macOS menu bar's enabled/greyed state from `world` (`NSMenuItemValidation`,
+/// ADR-13682). No-op off macOS.
+pub fn sync_native_menu_enabled(world: &World) {
+    #[cfg(target_os = "macos")]
+    {
+        use std::cell::RefCell;
+        use std::sync::OnceLock;
+        static ITEMS: OnceLock<(Vec<NativeMenu>, Vec<crate::menus::MenuItem>)> = OnceLock::new();
+        thread_local! {
+            static BUF: RefCell<Vec<bool>> = const { RefCell::new(Vec::new()) };
+        }
+        let (menus, items) = ITEMS.get_or_init(|| {
+            let items = crate::menus::menu_tree();
+            let menus = native_menus(&items, KeyOs::Mac, "Regia Engine");
+            (menus, items)
+        });
+        BUF.with(|buf| {
+            let mut flags = buf.borrow_mut();
+            flags.clear();
+            for menu in menus {
+                for entry in &menu.items {
+                    let on = if entry.path.starts_with("app:") {
+                        true
+                    } else {
+                        items
+                            .iter()
+                            .find(|item| item.path() == entry.path)
+                            .is_some_and(|item| crate::menus::item_enabled(world, item))
+                    };
+                    flags.push(on);
+                }
+            }
+            crate::os_input_macos::set_enabled(&flags);
+        });
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = world;
     }
 }
 
@@ -1757,5 +1974,132 @@ mod tests {
         assert!(other["app_menu"].is_null());
         let err = os_conventions(&mut world, &json!({ "os": "beos" })).unwrap_err();
         assert_eq!(err.data.unwrap()["code"], "os_unknown");
+    }
+
+    #[test]
+    fn native_menu_enabled_tracks_disabled_editor_items() {
+        let items = crate::menus::menu_tree();
+        let menus = native_menus(&items, KeyOs::Mac, "Regia Engine");
+        let mut world = World::new();
+        let flags = native_menu_enabled(&world, &menus, &items);
+        let flat: Vec<&str> = menus
+            .iter()
+            .flat_map(|m| m.items.iter().map(|i| i.path.as_str()))
+            .collect();
+        assert_eq!(flags.len(), flat.len());
+        let quit_idx = flat.iter().position(|p| *p == "app:quit").expect("app:quit");
+        let undo_idx = flat.iter().position(|p| *p == "Edit/Undo").expect("Edit/Undo");
+        let delete_idx = flat
+            .iter()
+            .position(|p| *p == "Edit/Delete")
+            .expect("Edit/Delete");
+        assert!(flags[quit_idx], "app menu Quit stays enabled");
+        assert!(
+            !flags[undo_idx],
+            "Edit/Undo is disabled when the undo stack is empty"
+        );
+        assert!(!flags[delete_idx], "Edit/Delete is disabled with no selection");
+
+        let e = world.spawn_empty().id();
+        let mut sel = crate::selection::Selection::default();
+        sel.select(e, crate::selection::SelectMode::Replace);
+        world.insert_resource(sel);
+        let flags_after = native_menu_enabled(&world, &menus, &items);
+        assert!(
+            flags_after[delete_idx],
+            "Edit/Delete becomes enabled once an entity is selected"
+        );
+    }
+
+    #[test]
+    fn apply_view_gesture_anchored_pulls_target_toward_anchor() {
+        let mut camera = EditorCamera::default();
+        let nav = CameraNav::default();
+        let before_target = camera.target;
+        let anchor = regia_core::math::Vec3::new(10.0, 2.0, -5.0);
+        let gesture = ViewGesture {
+            pinch: 2.0,
+            ..ViewGesture::default()
+        };
+        let applied = apply_view_gesture_anchored(&mut camera, &nav, &gesture, None, Some(anchor));
+        assert!(applied.zoom < 1.0);
+        assert!(
+            (camera.target - before_target).length() > 1e-3,
+            "anchored pinch shifts target toward anchor"
+        );
+        assert!(
+            camera.target.distance(anchor) < before_target.distance(anchor),
+            "target moved closer to anchor"
+        );
+    }
+
+    #[test]
+    fn view2d_gesture_pans_and_pinches_about_anchor() {
+        let mut view = crate::anim::view2d::View2d {
+            rect: egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 200.0)),
+            position: egui::vec2(2.0, 1.0),
+            scale: egui::vec2(100.0, 100.0),
+        };
+        let anchor = egui::pos2(300.0, 60.0);
+        let before_pos = view.position;
+        let pan = ViewGesture {
+            pan: Vec2::new(50.0, -20.0),
+            ..ViewGesture::default()
+        };
+        assert!(apply_view2d_gesture(
+            &mut view,
+            &pan,
+            anchor,
+            egui::vec2(1.0, 1.0),
+            true
+        ));
+        assert_ne!(view.position, before_pos, "two-finger pan shifted the 2D view");
+
+        let value_under_anchor = view.to_value(anchor);
+        let pinch = ViewGesture {
+            pinch: 1.5,
+            ..ViewGesture::default()
+        };
+        assert!(apply_view2d_gesture(
+            &mut view,
+            &pinch,
+            anchor,
+            egui::vec2(1.0, 1.0),
+            true
+        ));
+        assert!((view.scale.x - 150.0).abs() < 1e-3);
+        assert!(
+            (view.to_value(anchor) - value_under_anchor).length() < 1e-3,
+            "pinch kept the value under the pointer fixed"
+        );
+    }
+
+    #[test]
+    fn cmd_w_in_a_floated_os_window_requests_closing_that_window_not_the_editor() {
+        let ctx = egui::Context::default();
+        let mut world = World::new();
+        let viewport = egui::ViewportId::from_hash_of("floated-outliner");
+        let raw = egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: egui::Key::W,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers {
+                    command: true,
+                    ..egui::Modifiers::NONE
+                },
+            }],
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |ui| {
+            os_window_app_shortcuts_frame(ui.ctx(), viewport, &mut world, KeyOs::Mac);
+        });
+        out.textures_delta.clear();
+        assert_eq!(OsWindowCloseRequests::take(&mut world), vec![viewport]);
+        assert!(
+            AppActionRequests::take(&mut world).is_empty(),
+            "Cmd+W in a floated window must not queue closing the whole editor"
+        );
     }
 }

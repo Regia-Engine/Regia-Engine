@@ -248,7 +248,7 @@ impl PauseFrame {
 }
 
 /// Selectors of [`fuzz_reserved`]'s chunks, one per wire 7 reservation.
-const FUZZ_SELECTORS: u8 = 6;
+const FUZZ_SELECTORS: u8 = 8;
 /// The first bytes of a [`fuzz_reserved`] input.
 const FUZZ_MAGIC: [u8; 4] = *b"RGW7";
 /// Chunks one [`fuzz_reserved`] input carries at most.
@@ -268,6 +268,8 @@ fn fuzz_one(selector: u8, bytes: &[u8]) -> Result<Vec<u8>, String> {
         5 => crate::handshake::Accept::decode(bytes)
             .map(|accept| accept.to_body())
             .map_err(|e| e.to_string()),
+        6 => crate::lockstep::fuzz_pause_records(bytes),
+        7 => crate::pause::fuzz_records(bytes),
         _ => Err(format!("selector {selector}")),
     }
 }
@@ -286,7 +288,10 @@ fn put_chunk(out: &mut Vec<u8>, selector: u8, bytes: &[u8]) {
 /// decodes is encoded again into the same framing (a decoded value must round-trip). Selectors: 0 a pause frame, 1 a lockstep frame
 /// body (at tick 10 against a two-seat chain), 2 a `KIND_PAUSE_CTL` payload, 3 a catch-up head
 /// (varint-length-prefixed) and its engine sections, 4 a journal control record, 5 an accept
-/// body. Untrusted bytes: an error, never a panic.
+/// body, 6 lockstep pause records and ledger sections (`count u8` and that many `length u16 |
+/// bytes` items), 7 a run of server-run pause record bodies, `kind u8 | length u16 (little-endian)
+/// | body` each, through `crate::pause`'s record decoders (ADR-11572). Untrusted bytes: an error,
+/// never a panic.
 pub fn fuzz_reserved(bytes: &[u8]) -> Result<Vec<u8>, String> {
     let (magic, rest) = bytes
         .split_first_chunk::<4>()
@@ -361,6 +366,8 @@ pub fn fuzz_fixture() -> Vec<u8> {
         class: crate::handshake::ConnectionClass::Spectator { delay_ticks: 180 },
     };
     put_chunk(&mut out, 5, &accept.to_body());
+    put_chunk(&mut out, 6, &crate::lockstep::fuzz_pause_records_fixture());
+    put_chunk(&mut out, 7, &crate::pause::fuzz_records_fixture());
     out
 }
 
@@ -582,7 +589,16 @@ mod tests {
             "a trailing byte"
         );
         assert!(fuzz_reserved(b"RGW7\x00").is_err(), "no chunk");
-        assert!(fuzz_reserved(b"RGW7\x01\x06\x00\x00").is_err(), "selector 6");
+        // Selector 7 is the server-run pause records (ADR-11572); the first unassigned selector is
+        // refused.
+        assert!(
+            fuzz_reserved(b"RGW7\x01\x08\x00\x00").is_err(),
+            "an unknown selector (8)"
+        );
+        let records = crate::pause::fuzz_records_fixture();
+        let mut one = b"RGW7\x01".to_vec();
+        put_chunk(&mut one, 7, &records);
+        assert_eq!(fuzz_reserved(&one), Ok(one.clone()), "selector 7 round-trips");
         assert!(
             fuzz_reserved(b"RGW7\x01\x00\x09\x00\x01").is_err(),
             "a chunk past the input"

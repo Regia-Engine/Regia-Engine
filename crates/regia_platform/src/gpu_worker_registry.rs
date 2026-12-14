@@ -29,10 +29,11 @@
 //! ends when its [`GpuWorker`] drops, which also happens while a panic unwinds in an unwinding
 //! build; in an aborting build the process is gone.
 
+use regia_core::clock::Instant;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::thread::{JoinHandle, Thread};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// How long the end of the process waits in all for registered GPU workers (ADR-287), counted
 /// from the start of the clean exit ([`note_exit_started`]). The same 30 s rule as the

@@ -87,3 +87,15 @@ These names appear in a verify report's `problems` (`check`). They are not proto
 `regia release verify` also accepts `--require-signature` and repeatable `--trust-key`.
 A signature that is present is checked either way. Signing and filesystem upload are in
 [Release sign and upload](release-sign.md) (ADR-8687).
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+Host methods outside the runtime schema (the `agent-examples` check does not read this block):
+
+```text
+release.diff {"old": "<old>", "new": "<new>"}
+release.verify {"dir": "<dir>"}
+```

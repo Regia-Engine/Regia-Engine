@@ -130,3 +130,12 @@ These hold for every graph (ADR-871):
 2. `anim.set_param` to the blend you want to see, `play.step`, and read `root_motion.delta`
    from `anim.get_state`: it changes smoothly as you sweep the parameter.
 3. `seeing.screenshot` to judge the pose by eye.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+anim.clip_report {"compression": true, "entity": 4294967301}
+```

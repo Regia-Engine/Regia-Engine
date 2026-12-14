@@ -999,6 +999,359 @@ fn agent_guide_topics_pass_the_default_secret_scan() -> Result {
     Ok(())
 }
 
+// ---- v09-ki-tools-package (ADR-11422): KI-TL-021, KI-TL-022, KI-TL-031 ----
+
+/// Deterministic bytes with no secret signature in them (an LCG over a byte set that has no
+/// `-`, letters only in lower case, so no signature prefix can form).
+fn clean_binary(len: usize) -> Vec<u8> {
+    const SET: &[u8] = b"\0\x01\x02\x7f\x80\xfe\xffabcdefghjkmnpqrtuvwyz0123456789";
+    let mut out = Vec::with_capacity(len);
+    out.extend_from_slice(b"\x7fELF");
+    let mut state = 0x2545_f491_4f6c_dd1du64;
+    while out.len() < len {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        out.push(SET[(state >> 33) as usize % SET.len()]);
+    }
+    out
+}
+
+fn new_project_manifest() -> anyhow::Result<String> {
+    let template = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../regia_templates/templates/blank/Regia.toml"),
+    )?;
+    Ok(template
+        .replace("{{name}}", "fresh")
+        .replace("{{id}}", "com.example.fresh")
+        .replace("{{engine_line}}", "0.9"))
+}
+
+#[test]
+fn ki_tl_031_default_project_packages_a_binary_over_32_mib() -> Result {
+    let manifest = new_project_manifest()?;
+    assert!(
+        !manifest.contains("max_memory_bytes"),
+        "a new project leaves the memory ceiling at the default"
+    );
+    let project = Tree::new();
+    project.write("Regia.toml", manifest.as_bytes())?;
+    let policy = Policy::from_project(project.root())?;
+    assert_eq!(policy.max_memory_bytes, Policy::DEFAULT_MAX_MEMORY_BYTES);
+    assert_eq!(policy.max_memory_bytes, 32 << 20);
+    assert!(policy.scan_secrets, "secret scanning stays on");
+
+    // 40 MiB shipping binary: over the 32 MiB budget, under the documented bound
+    // (`max_file_bytes`, 1 GiB by default).
+    let size = 40usize << 20;
+    let staging = Tree::new();
+    staging.write("player", &clean_binary(size))?;
+    let report = check_project_tree(project.root(), staging.root())?;
+    assert!(report.complete, "{}", report.incomplete_reason);
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+    assert_eq!(report.bytes_scanned, size as u64);
+    assert!(
+        report.peak_memory_bytes <= policy.max_memory_bytes,
+        "bounded scan: peak {} over the budget",
+        report.peak_memory_bytes
+    );
+
+    // The bounded scan still sees a signature past 32 MiB, at the offset a whole scan reports.
+    let mut planted = clean_binary(size);
+    let at = (39usize << 20) + 7;
+    let token = format!("sk-{}", "Q".repeat(24));
+    planted[at..at + token.len()].copy_from_slice(token.as_bytes());
+    let hit = Tree::new();
+    hit.write("player", &planted)?;
+    let error = check_project_tree(project.root(), hit.root()).expect_err("planted key");
+    let report = error.report.expect("report");
+    assert!(report.complete);
+    let finding = report
+        .findings
+        .iter()
+        .find(|finding| finding.rule == "secret_api_key")
+        .expect("secret_api_key finding");
+    assert_eq!(finding.offset, at);
+    assert_eq!(finding.source, "content");
+    assert!(report.peak_memory_bytes <= policy.max_memory_bytes);
+
+    // An old project that set the ceiling keeps it.
+    let old = Tree::new();
+    old.write("Regia.toml", b"[package_hygiene]\nmax_memory_bytes = 536870912\n")?;
+    assert_eq!(Policy::from_project(old.root())?.max_memory_bytes, 536_870_912);
+    Ok(())
+}
+
+#[test]
+fn ki_tl_031_forms_keep_the_signature_start_offsets() -> Result {
+    let samples: &[&[u8]] = &[
+        b"..-----BEGIN RSA PRIVATE KEY-----..",
+        b"x-----BEGIN ENCRYPTED PRIVATE KEY BLOCK-----",
+        b"see https://discord.com/api/webhooks/12345/abc def",
+        b"HOOKS.SLACK.COM/services/T000/B000/XYZ and more",
+        b"key AKIAABCDEFGHIJKLMNOP end",
+        b"ghp_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa github_pat_bbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        b"sk-sk-0123456789abcdefghijklmnop",
+        b"xoxb-0123456789-more",
+        b"Bot aaaaaaaaaaaaaaaaaaaaaaaa.bbbbbb.cccc",
+        b"no secret here at all",
+    ];
+    for (id, original) in super::policy::SECRET_PATTERNS_FOR_TESTS {
+        let (_, form) = super::policy::SECRET_FORMS
+            .iter()
+            .find(|(name, _)| name == id)
+            .expect("every signature has a form");
+        let whole = regex::bytes::RegexBuilder::new(original).unicode(false).build()?;
+        let bounded = regex::bytes::RegexBuilder::new(form.form)
+            .unicode(false)
+            .case_insensitive(form.insensitive)
+            .build()?;
+        let doubt = form
+            .doubt
+            .map(|pattern| {
+                regex::bytes::RegexBuilder::new(pattern)
+                    .unicode(false)
+                    .case_insensitive(form.insensitive)
+                    .build()
+            })
+            .transpose()?;
+        for sample in samples {
+            if doubt.as_ref().is_some_and(|doubt| doubt.is_match(sample)) {
+                continue;
+            }
+            assert_eq!(
+                whole.find(sample).map(|hit| hit.start()),
+                bounded.find(sample).map(|hit| hit.start()),
+                "{id} on {:?}",
+                String::from_utf8_lossy(sample)
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn ki_tl_021_not_proven() -> Result {
+    let policy = Policy {
+        max_memory_bytes: 1 << 16,
+        scan_window_bytes: 1 << 14,
+        ..Policy::default()
+    };
+    // A header whose middle word is wider than the bounded form covers: the whole signature
+    // matches, the form cannot see it, so the scan must not call the key absent.
+    let mut data = clean_binary(200_000);
+    let at = 100_000;
+    let wide = format!("-----BEGIN {} PRIVATE KEY-----", "A".repeat(70));
+    data[at..at + wide.len()].copy_from_slice(wide.as_bytes());
+    let tree = Tree::new();
+    tree.write("player", &data)?;
+    let report = audit_tree(tree.root(), &policy)?;
+    assert!(report.complete);
+    let finding = report
+        .findings
+        .iter()
+        .find(|finding| finding.rule == "secret_private_key")
+        .expect("not proven is reported, not absent");
+    assert_eq!(finding.source, super::scan::NOT_PROVEN);
+    assert_eq!(finding.offset, at);
+
+    // A header the form covers is an ordinary finding at its exact offset.
+    let mut data = clean_binary(200_000);
+    let plain = b"-----BEGIN RSA PRIVATE KEY-----";
+    data[at..at + plain.len()].copy_from_slice(plain);
+    let tree = Tree::new();
+    tree.write("player", &data)?;
+    let report = audit_tree(tree.root(), &policy)?;
+    let finding = report
+        .findings
+        .iter()
+        .find(|finding| finding.rule == "secret_private_key")
+        .expect("finding");
+    assert_eq!(finding.source, "content");
+    assert_eq!(finding.offset, at);
+
+    // Clean input over the budget: complete, nothing reported.
+    let tree = Tree::new();
+    tree.write("player", &clean_binary(200_000))?;
+    let report = audit_tree(tree.root(), &policy)?;
+    assert!(
+        report.complete && report.findings.is_empty(),
+        "{:?}",
+        report.findings
+    );
+    Ok(())
+}
+
+#[test]
+fn ki_tl_021_reservation_is_computed() -> Result {
+    let mut owned: Vec<(&str, bool)> = super::policy::SECRET_PATTERNS_FOR_TESTS
+        .iter()
+        .map(|(_, pattern)| (*pattern, false))
+        .collect();
+    for (_, form) in super::policy::SECRET_FORMS {
+        owned.push((form.form, form.insensitive));
+        if let Some(doubt) = form.doubt {
+            owned.push((doubt, form.insensitive));
+        }
+    }
+    owned.push((super::policy::KEY_FILE_PATTERN_FOR_TESTS, true));
+    let mut expected = 0u64;
+    for (pattern, insensitive) in &owned {
+        let bytes = super::policy::owned_reservation(pattern, *insensitive).expect("owned pattern");
+        assert_eq!(Some(bytes), super::policy::program_bytes(pattern, *insensitive));
+        let build = |limit: u64| {
+            regex::bytes::RegexBuilder::new(pattern)
+                .unicode(false)
+                .case_insensitive(*insensitive)
+                .size_limit(limit as usize)
+                .dfa_size_limit(2 << 20)
+                .build()
+                .is_ok()
+        };
+        assert!(build(bytes), "compiles at its reservation");
+        assert!(
+            !build(bytes - 1),
+            "the reservation is the smallest limit that compiles"
+        );
+        expected += bytes;
+    }
+    let tree = Tree::new();
+    let report = audit_tree(tree.root(), &Policy::default())?;
+    assert_eq!(report.matcher_bytes, expected);
+    assert_eq!(report.matchers_compiled as usize, owned.len());
+    assert!(report.matcher_bytes <= Policy::default().max_matcher_bytes);
+    Ok(())
+}
+
+#[test]
+fn ki_tl_021_legacy_allowance_is_refused() -> Result {
+    let legacy = "[package_hygiene]\nforbidden_strings = ['legacy-term-one', 'legacy-term-two']\n\
+                  [[package_hygiene.allow]]\nrule = 'forbidden_string_1'\npath = 'kept.txt'\nreason = 'Reviewed'\n";
+    let project = Tree::new();
+    project.write("Regia.toml", legacy.as_bytes())?;
+    let error = Policy::from_project(project.root()).expect_err("index-bound allowance");
+    assert_eq!(error.code, LEGACY_ALLOWANCE_CODE);
+    assert_eq!(error.location, "allow_1");
+    assert!(
+        !error.to_string().contains("legacy-term"),
+        "the refusal does not echo rules"
+    );
+    // The same file still parses for migration, and the migrated shape loads.
+    assert!(Policy::from_manifest(legacy).is_ok());
+    let explicit = "[[package_hygiene.rules]]\nid = 'forbidden_string_1'\nkind = 'string'\nbody = 'legacy-term-one'\n\
+                    [[package_hygiene.allow]]\nrule = 'forbidden_string_1'\npath = 'kept.txt'\nreason = 'Reviewed'\n";
+    let moved = Tree::new();
+    moved.write("Regia.toml", explicit.as_bytes())?;
+    assert!(Policy::from_project(moved.root()).is_ok());
+    // A built-in allowance binds by its stable id and is not refused.
+    let builtin = Tree::new();
+    builtin.write(
+        "Regia.toml",
+        b"[package_hygiene]\nforbidden_strings = ['x-term']\n[[package_hygiene.allow]]\nrule = 'secret_api_key'\npath = 'kept.txt'\nreason = 'Reviewed'\n",
+    )?;
+    assert!(Policy::from_project(builtin.root()).is_ok());
+    let page = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../book/agents/package-hygiene.md"),
+    )?;
+    assert!(page.contains(LEGACY_ALLOWANCE_CODE), "the code is documented");
+    assert!(page.contains(super::scan::NOT_PROVEN), "not_proven is documented");
+    Ok(())
+}
+
+#[test]
+fn ki_tl_021_non_positional_allowance_is_config_error_not_legacy_allowance() -> Result {
+    // Non-positional rule ids (such as stage rule `build_path`, custom ids, or non-digit
+    // suffixes) without a definition digest fail as `package_hygiene_config`, not
+    // `package_hygiene_legacy_allowance`, even when a legacy list is present.
+    for rule in [
+        "build_path",
+        "custom_rule",
+        "forbidden_string_foo",
+        "forbidden_string_",
+    ] {
+        let project = Tree::new();
+        let manifest = format!(
+            "[package_hygiene]\nforbidden_strings = ['x']\n\
+             [[package_hygiene.allow]]\nrule = '{rule}'\npath = 'kept.txt'\nreason = 'Reviewed'\n"
+        );
+        project.write("Regia.toml", manifest.as_bytes())?;
+        let error = Policy::from_project(project.root())
+            .expect_err("non-positional allowance without digest is rejected");
+        assert_eq!(
+            error.code, "package_hygiene_config",
+            "rule `{rule}` must fail as package_hygiene_config, not {LEGACY_ALLOWANCE_CODE}"
+        );
+        assert_eq!(error.location, "allow_1");
+    }
+
+    // All three positional prefixes followed by ASCII digits are refused as legacy allowances.
+    for (list_key, rule) in [
+        ("forbidden_strings", "forbidden_string_1"),
+        ("forbidden_patterns", "forbidden_pattern_1"),
+        ("deny_terms", "deny_term_1"),
+    ] {
+        let project = Tree::new();
+        let manifest = format!(
+            "[package_hygiene]\n{list_key} = ['x']\n\
+             [[package_hygiene.allow]]\nrule = '{rule}'\npath = 'kept.txt'\nreason = 'Reviewed'\n"
+        );
+        project.write("Regia.toml", manifest.as_bytes())?;
+        let error = Policy::from_project(project.root()).expect_err("positional legacy allowance");
+        assert_eq!(error.code, LEGACY_ALLOWANCE_CODE, "{rule}");
+        assert_eq!(error.location, "allow_1", "{rule}");
+    }
+
+    // A stage allowance with a stored digest still loads beside a legacy list.
+    let stored = Tree::new();
+    let digest = definition_digest("stage", "build_path");
+    let manifest = format!(
+        "[package_hygiene]\nforbidden_strings = ['x']\n\
+         [[package_hygiene.allow]]\nrule = 'build_path'\npath = 'kept.txt'\nreason = 'Reviewed'\n\
+         definition = '{digest}'\n"
+    );
+    stored.write("Regia.toml", manifest.as_bytes())?;
+    assert!(Policy::from_project(stored.root()).is_ok());
+    Ok(())
+}
+
+/// The sorted `(location id, path)` pairs and the findings of one located audit run.
+type LocatedRun = (Vec<(String, String)>, Vec<Finding>);
+
+#[test]
+fn ki_tl_022_location_ids_survive_a_directory_reorder() -> Result {
+    let files = [
+        ("b/two.txt", "forbidden-term"),
+        ("a/one.txt", "clean"),
+        ("c/deep/three.txt", "forbidden-term"),
+        ("a/zero.txt", "forbidden-term"),
+        ("root.txt", "clean"),
+    ];
+    let policy = Policy {
+        forbidden_strings: vec!["forbidden-term".into()],
+        ..Policy::default()
+    };
+    let ids = |order: &[(&str, &str)]| -> anyhow::Result<LocatedRun> {
+        let tree = Tree::new();
+        for (path, body) in order {
+            tree.write(path, body.as_bytes())?;
+        }
+        let mut seen = Vec::new();
+        let report = audit_tree_with_locations(tree.root(), &policy, &mut |id, path| {
+            seen.push((id.to_owned(), path.to_owned()));
+        })?;
+        seen.sort();
+        Ok((seen, report.findings))
+    };
+    let forward = ids(&files)?;
+    let mut reversed = files;
+    reversed.reverse();
+    let backward = ids(&reversed)?;
+    assert_eq!(forward.0, backward.0, "same tree, same ids");
+    assert_eq!(forward.1, backward.1, "same findings, same location ids");
+    assert_eq!(forward.1.len(), 3);
+    Ok(())
+}
+
 /// ADR-12065: an unstripped Mach-O keeps the linker's debug map (`N_OSO` stabs naming every object by
 /// absolute path, under any builder's home); the gate rejects it whatever the account is called,
 /// and accepts the same image once `strip -S` has removed the stabs.

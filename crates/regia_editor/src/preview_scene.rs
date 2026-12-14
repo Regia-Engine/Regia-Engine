@@ -271,7 +271,47 @@ pub struct SunBase {
     pub color: [f32; 3],
 }
 
-/// The open level's sun, as the `level` preset reads it.
+/// The level's atmosphere settings read by the `level` preview preset (ADR-10191).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LevelSky {
+    /// Planet preset (`Earth`, `Mars`, `Airless`).
+    pub preset: regia_render::AtmospherePreset,
+    /// Ground haze density (m⁻¹; 0 is clear air).
+    pub haze_density: f32,
+    /// Ground haze vertical scale height (m).
+    pub haze_scale_height_m: f32,
+}
+
+impl Default for LevelSky {
+    fn default() -> Self {
+        Self {
+            preset: regia_render::AtmospherePreset::Earth,
+            haze_density: 0.0,
+            haze_scale_height_m: 120.0,
+        }
+    }
+}
+
+impl LevelSky {
+    /// Extracts the preview-relevant sky parameters from a level's atmosphere settings.
+    #[must_use]
+    pub fn from_atmosphere(atmosphere: &regia_scene::level::LevelAtmosphere) -> Self {
+        Self {
+            preset: atmosphere.preset,
+            haze_density: atmosphere.haze.density,
+            haze_scale_height_m: atmosphere.haze.scale_height_m,
+        }
+    }
+
+    /// True when the sky is clear Earth (reproducing the historical outdoor sky unchanged).
+    #[must_use]
+    pub fn is_clear_earth(&self) -> bool {
+        self.preset == regia_render::AtmospherePreset::Earth
+            && (!self.haze_density.is_finite() || self.haze_density <= 0.0)
+    }
+}
+
+/// The open level's sun and atmosphere sky summary, as the `level` preset reads it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LevelLighting {
     /// Direction of light travel.
@@ -280,12 +320,19 @@ pub struct LevelLighting {
     pub color: [f32; 3],
     /// Illuminance, lux.
     pub illuminance: f32,
+    /// Atmosphere preset and ground haze used to tint the sky gradient and ambient light.
+    pub sky: LevelSky,
 }
 
-/// The level's sun: the directional light the renderer picks as the sun (the lowest entity bits,
-/// `regia_render::lights_views::pick_directional`), or `None` when the world has none.
+/// The level's sun and atmosphere: the directional light the renderer picks as the sun (the
+/// lowest entity bits, `regia_render::lights_views::pick_directional`) paired with
+/// `LevelSettings::atmosphere`, or `None` when the world has no directional light.
 #[must_use]
 pub fn level_lighting(world: &mut World) -> Option<LevelLighting> {
+    let sky = world
+        .get_resource::<regia_scene::level::LevelSettings>()
+        .map(|s| LevelSky::from_atmosphere(&s.atmosphere))
+        .unwrap_or_default();
     let mut query = world.query::<(Entity, &DirectionalLight)>();
     let rows: Vec<(u64, LevelLighting)> = query
         .iter(world)
@@ -296,6 +343,7 @@ pub fn level_lighting(world: &mut World) -> Option<LevelLighting> {
                     direction: light.direction,
                     color: light.color,
                     illuminance: light.illuminance,
+                    sky,
                 },
             )
         })
@@ -387,7 +435,40 @@ impl PreviewSceneSettings {
         match self.lighting {
             PreviewLighting::Outdoor => outdoor(sun.direction, sun.color, 100_000.0, false),
             PreviewLighting::Level => match level {
-                Some(level) => outdoor(level.direction, level.color, level.illuminance, false),
+                Some(level) if level.sky.is_clear_earth() => {
+                    outdoor(level.direction, level.color, level.illuminance, false)
+                }
+                Some(level) => {
+                    let (mut gradient, base_ambient) = regia_render::atmosphere_preview_sky(
+                        level.sky.preset,
+                        level.sky.haze_density,
+                        level.sky.haze_scale_height_m,
+                        level.direction,
+                    );
+                    let hazy_horizon = gradient.horizon.map(|v| (v / SKY_IBL_SCALE).clamp(0.0, 1.0));
+                    let scale = |c: [f32; 3]| c.map(|v| v * intensity);
+                    gradient.zenith = scale(gradient.zenith);
+                    gradient.horizon = scale(gradient.horizon);
+                    gradient.ground = scale(gradient.ground);
+                    let backdrop = match level.sky.preset {
+                        regia_render::AtmospherePreset::Airless => Backdrop::Flat([0.0; 3]),
+                        regia_render::AtmospherePreset::Mars => Backdrop::Flat([0.36, 0.24, 0.16]),
+                        regia_render::AtmospherePreset::Earth => Backdrop::Flat(hazy_horizon),
+                    };
+                    PreviewRig {
+                        directional: DirectionalLightUniform::new(
+                            level.direction,
+                            level.color,
+                            level.illuminance,
+                        ),
+                        ambient_lux: base_ambient * intensity,
+                        ibl: true,
+                        environment: EnvLight::Gradient(gradient),
+                        local_lights: Vec::new(),
+                        backdrop,
+                        fallback: false,
+                    }
+                }
                 None => outdoor(sun.direction, sun.color, 100_000.0, true),
             },
             PreviewLighting::Studio => {
@@ -531,7 +612,7 @@ pub struct PreviewContext {
 pub struct PreviewContextKey {
     settings: PreviewSceneKey,
     spin: u32,
-    level: Option<[u32; 7]>,
+    level: Option<[u32; 10]>,
 }
 
 impl PreviewContext {
@@ -545,6 +626,11 @@ impl PreviewContext {
                 .level
                 .filter(|_| self.settings.lighting == PreviewLighting::Level)
                 .map(|l| {
+                    let preset = match l.sky.preset {
+                        regia_render::AtmospherePreset::Earth => 0u32,
+                        regia_render::AtmospherePreset::Mars => 1u32,
+                        regia_render::AtmospherePreset::Airless => 2u32,
+                    };
                     [
                         l.direction[0].to_bits(),
                         l.direction[1].to_bits(),
@@ -553,6 +639,9 @@ impl PreviewContext {
                         l.color[1].to_bits(),
                         l.color[2].to_bits(),
                         l.illuminance.to_bits(),
+                        preset,
+                        l.sky.haze_density.to_bits(),
+                        l.sky.haze_scale_height_m.to_bits(),
                     ]
                 }),
         }
@@ -1185,6 +1274,7 @@ mod tests {
             direction: [0.0, -1.0, 0.0],
             color: [1.0, 0.5, 0.25],
             illuminance: 64_000.0,
+            sky: LevelSky::default(),
         };
         let s = PreviewSceneSettings {
             lighting: PreviewLighting::Level,
@@ -1490,5 +1580,84 @@ mod tests {
             let now = *settings.borrow();
             assert_eq!((now.floor, now.auto_rotate), (floor, rotate), "Space on {name}");
         }
+    }
+
+    /// KI-ED-052 (ADR-10191, ADR-13685): the `level` preset reads `LevelSettings::atmosphere`
+    /// (preset and haze) to tint the sky gradient and ambient light, not only the sun.
+    #[test]
+    fn the_level_preset_tints_sky_and_ambient_from_level_atmosphere() {
+        let mut world = World::new();
+        world.spawn(DirectionalLight {
+            direction: [0.3, -0.8, -0.5],
+            color: [1.0, 0.95, 0.9],
+            illuminance: 80_000.0,
+            cast_shadows: false,
+            static_shadow: false,
+        });
+        let settings = PreviewSceneSettings {
+            lighting: PreviewLighting::Level,
+            ..Default::default()
+        };
+
+        // Mars preset: warm butterscotch gradient (red > blue) and reduced Mars ambient.
+        let mut mars_level = regia_scene::level::LevelSettings::default();
+        mars_level.atmosphere.preset = regia_render::AtmospherePreset::Mars;
+        world.insert_resource(mars_level);
+        let mars = level_lighting(&mut world).expect("mars level lighting");
+        let mars_rig = settings.rig(SUN, 1.0, Some(&mars));
+        let EnvLight::Gradient(mars_grad) = mars_rig.environment else {
+            panic!(
+                "Mars level preset must build a tinted gradient environment, got {:?}",
+                mars_rig.environment
+            );
+        };
+        mars_grad.validate().expect("valid Mars gradient");
+        assert!(
+            mars_grad.horizon[0] > mars_grad.horizon[2] && mars_grad.zenith[0] > mars_grad.zenith[2],
+            "Mars sky gradient should be warmer (R > B): {mars_grad:?}"
+        );
+        assert!(
+            mars_rig.ambient_lux < AMBIENT_LUX,
+            "Mars ambient should be lower than Earth clear noon: {}",
+            mars_rig.ambient_lux
+        );
+
+        // Airless preset: black sky (zero zenith/horizon, zero sky ambient, flat black backdrop).
+        let mut airless_level = regia_scene::level::LevelSettings::default();
+        airless_level.atmosphere.preset = regia_render::AtmospherePreset::Airless;
+        world.insert_resource(airless_level);
+        let airless = level_lighting(&mut world).expect("airless level lighting");
+        let airless_rig = settings.rig(SUN, 1.0, Some(&airless));
+        let EnvLight::Gradient(airless_grad) = airless_rig.environment else {
+            panic!(
+                "Airless level preset must build a dark gradient environment, got {:?}",
+                airless_rig.environment
+            );
+        };
+        airless_grad.validate().expect("valid Airless gradient");
+        assert_eq!(airless_grad.zenith, [0.0; 3]);
+        assert_eq!(airless_grad.horizon, [0.0; 3]);
+        assert_eq!(airless_rig.ambient_lux, 0.0);
+        assert_eq!(airless_rig.backdrop, Backdrop::Flat([0.0; 3]));
+
+        // Hazy Earth preset: ground haze tints the sky gradient compared to clear Earth.
+        let mut hazy_level = regia_scene::level::LevelSettings::default();
+        hazy_level.atmosphere.preset = regia_render::AtmospherePreset::Earth;
+        hazy_level.atmosphere.haze.density = 0.01;
+        hazy_level.atmosphere.haze.scale_height_m = 120.0;
+        world.insert_resource(hazy_level);
+        let hazy = level_lighting(&mut world).expect("hazy level lighting");
+        let hazy_rig = settings.rig(SUN, 1.0, Some(&hazy));
+        let EnvLight::Gradient(hazy_grad) = hazy_rig.environment else {
+            panic!(
+                "Hazy Earth level preset must tint the sky gradient, got {:?}",
+                hazy_rig.environment
+            );
+        };
+        hazy_grad.validate().expect("valid hazy Earth gradient");
+        assert!(
+            hazy_grad.zenith[0] > 0.15 * SKY_IBL_SCALE,
+            "Haze should lift zenith red/warmth above clear Earth: {hazy_grad:?}"
+        );
     }
 }

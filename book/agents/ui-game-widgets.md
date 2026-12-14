@@ -125,3 +125,13 @@ call changes nothing: no anchor is spawned and no marker or lock moves.
 real frame: `seeing.screenshot { "target": "offscreen", "window_layers": true }` draws the HUD, and
 `samples/net_game/tests/render_smoke.rs` compares it with the same frame without the UI layers, at the places these methods
 report, so it needs no golden image.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+ui.radar {"action": "set", "range": 75.0}
+ui.scoreboard {"action": "sort", "column": 0}
+```

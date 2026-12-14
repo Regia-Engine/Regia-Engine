@@ -167,9 +167,12 @@ enum Request {
 pub fn rig_graph_panel(ui: &mut egui::Ui, world: &mut World) {
     let _span = tracing::debug_span!(target: "regia_editor", "rig_graph_panel").entered();
     let mut requests = Vec::new();
+    // The animator tools row and the selected control's motion trail (ADR-11447).
+    crate::anim::viewport_tools::tools_row(ui, world);
+    let trail = crate::anim::viewport_tools::panel_trail(world);
     {
         let mut editor = world.get_resource_or_insert_with(RigGraphEditor::default);
-        draw(ui, &mut editor, &mut requests);
+        draw(ui, &mut editor, &mut requests, &trail);
     }
     if requests.is_empty()
         || !crate::canvas_keys::first_in_this_frame(ui, egui::Id::new("rig_graph_panel_requests"))
@@ -333,7 +336,7 @@ fn binding_text(editor: &RigGraphEditor, control: usize) -> String {
     }
 }
 
-fn draw(ui: &mut egui::Ui, editor: &mut RigGraphEditor, requests: &mut Vec<Request>) {
+fn draw(ui: &mut egui::Ui, editor: &mut RigGraphEditor, requests: &mut Vec<Request>, trail: &[(Vec3, bool)]) {
     ui.horizontal_wrapped(|ui| {
         ui.label(tr!("ed-rig-graph-panel-file", "File"));
         ui.add(
@@ -361,9 +364,6 @@ fn draw(ui: &mut egui::Ui, editor: &mut RigGraphEditor, requests: &mut Vec<Reque
             ui.weak(tr!("ed-rig-graph-panel-unsaved", "(unsaved)"));
         }
     });
-    if !editor.toast.is_empty() {
-        ui.weak(editor.toast.clone());
-    }
     if !editor.is_open() {
         ui.label(tr!(
             "ed-rig-graph-panel-open-a-riggraph-ron-or",
@@ -491,7 +491,7 @@ fn draw(ui: &mut egui::Ui, editor: &mut RigGraphEditor, requests: &mut Vec<Reque
         ui.vertical(|ui| inspector(ui, editor, requests));
     });
     ui.separator();
-    viewport(ui, editor, requests);
+    viewport(ui, editor, requests, trail);
 }
 
 /// The document's chains and constraints, read-only (editing them is the agent change's).
@@ -626,7 +626,12 @@ fn fit(editor: &RigGraphEditor, rect: Rect, axis: ViewAxis) -> ViewXform {
     }
 }
 
-fn viewport(ui: &mut egui::Ui, editor: &mut RigGraphEditor, requests: &mut Vec<Request>) {
+fn viewport(
+    ui: &mut egui::Ui,
+    editor: &mut RigGraphEditor,
+    requests: &mut Vec<Request>,
+    trail: &[(Vec3, bool)],
+) {
     let width = ui.available_width().max(160.0);
     let height = ui.available_height().max(240.0);
     let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), Sense::click_and_drag());
@@ -675,6 +680,20 @@ fn viewport(ui: &mut egui::Ui, editor: &mut RigGraphEditor, requests: &mut Vec<R
                     ],
                     bone,
                 );
+            }
+        }
+    }
+
+    // The selected control's motion trail (ADR-11447): the path, a tick per frame, a dot per key.
+    if trail.len() > 1 {
+        let path = Stroke::new(1.5, visuals.selection.bg_fill.gamma_multiply(0.8));
+        let points: Vec<Pos2> = trail.iter().map(|(p, _)| view.to_screen(*p)).collect();
+        painter.add(egui::Shape::line(points.clone(), path));
+        for (pos, (_, key)) in points.iter().zip(trail) {
+            if *key {
+                painter.circle_filled(*pos, 3.5, visuals.selection.bg_fill);
+            } else {
+                painter.circle_filled(*pos, 1.5, visuals.weak_text_color());
             }
         }
     }

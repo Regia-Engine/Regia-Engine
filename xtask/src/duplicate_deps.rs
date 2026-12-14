@@ -20,9 +20,15 @@ pub const BASELINE: &str = "docs/ci/duplicate-deps.txt";
 /// The `cargo tree` invocation the baseline mirrors. `--locked` keeps the check on the
 /// committed `Cargo.lock`; `--all-features` and the four shipping `--target`s (the `deny.toml`
 /// list, as `Graph::tree` uses) keep Windows/Android-only and optional-feature duplicates
-/// visible to the ratchet.
+/// visible to the ratchet. `--color never` keeps the output plain when `CARGO_TERM_COLOR=always`
+/// is set (cargo dims the tree glyphs with ANSI codes, which the parser would read as crate
+/// names), and `--charset utf8` pins the glyphs the parser skips.
 const TREE_ARGS: &[&str] = &[
     "tree",
+    "--color",
+    "never",
+    "--charset",
+    "utf8",
     "-d",
     "--workspace",
     "-e",
@@ -66,10 +72,13 @@ pub struct Duplicate {
 /// start at column 0 too, so they are skipped by their first byte. A duplicate name
 /// appears once per resolved version; `cargo tree -d` can also list a name twice at the
 /// same version (two trees with different feature sets) — that is not a duplicate and
-/// drops out with the fewer-than-two-versions filter.
+/// drops out with the fewer-than-two-versions filter. ANSI escape sequences are removed
+/// first, so coloured output parses the same as plain output.
 pub fn parse_tree_duplicates(text: &str) -> Vec<Duplicate> {
     let mut names: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for line in text.lines() {
+        let line = strip_ansi(line);
+        let line = line.as_str();
         let first = line.chars().next().unwrap_or(' ');
         if first.is_whitespace() || matches!(first, '├' | '└' | '│' | '(') {
             continue;
@@ -97,6 +106,28 @@ pub fn parse_tree_duplicates(text: &str) -> Vec<Duplicate> {
             Duplicate { name, versions }
         })
         .collect()
+}
+
+/// `line` without ANSI CSI escape sequences (`ESC [` parameters, then one final byte in
+/// `@`..=`~`).
+fn strip_ansi(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        if c != '\u{1b}' {
+            out.push(c);
+            continue;
+        }
+        if chars.clone().next() == Some('[') {
+            chars.next();
+            for c in chars.by_ref() {
+                if ('@'..='~').contains(&c) {
+                    break;
+                }
+            }
+        }
+    }
+    out
 }
 
 /// One baseline row.
@@ -305,6 +336,31 @@ glam v0.33.12
                 .all(|d| !d.name.contains("└") && !d.name.contains('├')),
             "{dupes:?}"
         );
+    }
+
+    /// `CARGO_TERM_COLOR=always` output: cargo dims the tree glyphs with `ESC[2m` .. `ESC[0m`.
+    #[test]
+    fn parse_reads_coloured_tree_output_like_plain_output() {
+        let coloured = "\
+bitflags v1.3.2
+\u{1b}[2m└──\u{1b}[0m some crate
+\u{1b}[1mbitflags\u{1b}[0m v2.4.1
+\u{1b}[2m├──\u{1b}[0m other crate
+\u{1b}[2m│\u{1b}[0m   \u{1b}[2m└──\u{1b}[0m deeper crate
+\u{1b}[2m└──\u{1b}[0m third crate
+glam v0.30.9
+\u{1b}[2m└──\u{1b}[0m nalgebra
+glam v0.33.12
+\u{1b}[2m└──\u{1b}[0m bevy_ecs
+";
+        assert_eq!(parse_tree_duplicates(coloured), parse_tree_duplicates(TREE));
+    }
+
+    #[test]
+    fn the_tree_command_asks_for_plain_utf8_output() {
+        let args = TREE_ARGS.join(" ");
+        assert!(args.contains("--color never"), "{args}");
+        assert!(args.contains("--charset utf8"), "{args}");
     }
 
     #[test]

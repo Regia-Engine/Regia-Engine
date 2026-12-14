@@ -339,6 +339,7 @@ fn pt_mesh(vertices: &[LabVertex], indices: &[u32], joints: &[JointMatrix]) -> P
         positions,
         normals,
         uvs: vertices.iter().map(|v| v.uv).collect(),
+        uv2: Vec::new(),
         colors: vertices.iter().map(|v| v.color).collect(),
         tangents,
         indices: indices.to_vec(),

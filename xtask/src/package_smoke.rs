@@ -9,6 +9,11 @@
 //! makes a missing KVM device a failure (the GitHub job). `--windows` on Linux prints the
 //! commands for a Windows host and does not build.
 //!
+//! Each Linux package is also handed to `regia play-gate run --fresh-home` (ADR-8452) after
+//! extraction ([`run_play_gate`], ADR-11422, KI-TL-011). The command line is printed, the verdict
+//! is recorded in the package's `play_gate` field, and [`play_gate_verdict`] decides whether it
+//! fails the smoke.
+//!
 //! The JSON report (`format_version` 1) is a CI artifact, not a content format: nothing migrates
 //! it and `cargo xtask check-formats` does not hash it.
 
@@ -517,6 +522,140 @@ pub fn kvm_device_usable(path: &Path) -> bool {
     fs::OpenOptions::new().read(true).write(true).open(path).is_ok()
 }
 
+/// Key track the smoke drives through `regia play-gate run` (format `key-track` v1): one confirm
+/// tap, no required expect, so the step checks the fresh-home install and the driver.
+pub const PLAY_GATE_TRACK: &str = r#"(
+    format_version: 1,
+    steps: [
+        Tap(target: "input.confirm", millis: 1),
+    ],
+)"#;
+
+/// Keymap the smoke passes to `regia play-gate run` (`input.confirm` is Enter, scancode 28).
+pub const PLAY_GATE_KEYMAP: &str = "input.confirm = 28\n";
+
+/// The `regia play-gate run` command line for one extracted package.
+#[must_use]
+pub fn play_gate_argv(regia: &Path, package: &Path, track: &Path, keymap: &Path, out: &Path) -> Vec<String> {
+    vec![
+        regia.display().to_string(),
+        "play-gate".to_string(),
+        "run".to_string(),
+        package.display().to_string(),
+        track.display().to_string(),
+        "--fresh-home".to_string(),
+        "--out".to_string(),
+        out.display().to_string(),
+        "--keymap".to_string(),
+        keymap.display().to_string(),
+        "--json".to_string(),
+    ]
+}
+
+/// What `regia play-gate run --json` reported.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlayGateOutcome {
+    /// Process exit code (0 pass, 1 failed play or install, 2 refused request).
+    pub exit_code: i32,
+    /// The report's stable code, `None` on a pass.
+    pub code: Option<String>,
+    /// The report's short reason.
+    pub message: String,
+}
+
+/// Parses the JSON object `regia play-gate run --json` prints on stdout.
+///
+/// # Errors
+/// The text is not one JSON object.
+pub fn parse_play_gate_json(stdout: &str, exit_code: i32) -> Result<PlayGateOutcome, String> {
+    let value: serde_json::Value = serde_json::from_str(stdout.trim())
+        .map_err(|err| format!("play-gate printed no JSON object: {err}"))?;
+    Ok(PlayGateOutcome {
+        exit_code,
+        code: value
+            .get("code")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string),
+        message: value
+            .get("message")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+    })
+}
+
+/// The `play_gate` status of a package, or the reason the gate fails the smoke.
+///
+/// `pass` on exit 0. Two exit-1 outcomes are recorded and do not fail: `no_agent`
+/// (`play_gate_no_agent`, a shipping build without the agent feature, by design in ADR-8452) and
+/// `no_player_layout` (`play_gate_install` because the package has no `player` file: the gate
+/// drives its stand-in player, which `regia package` does not write yet). Any other exit 1, and
+/// every exit 2 (the gate refused the smoke's own request), fails.
+///
+/// # Errors
+/// The failure text for the report.
+pub fn play_gate_verdict(outcome: &PlayGateOutcome) -> Result<&'static str, String> {
+    let code = outcome.code.as_deref().unwrap_or("");
+    match outcome.exit_code {
+        0 => Ok("pass"),
+        1 if code == "play_gate_no_agent" => Ok("no_agent"),
+        1 if code == "play_gate_install" && outcome.message.contains("no player file") => {
+            Ok("no_player_layout")
+        }
+        2 => Err(format!(
+            "play-gate refused the smoke's request: {code}: {}",
+            outcome.message
+        )),
+        other => Err(format!(
+            "play-gate failed (exit {other}): {code}: {}",
+            outcome.message
+        )),
+    }
+}
+
+/// Runs `regia play-gate run --fresh-home` on an extracted package. Writes the track and keymap
+/// under `out`, prints `package-smoke: play-gate: <command>` to `log` before it runs, then the
+/// verdict line.
+///
+/// # Errors
+/// The track could not be written, the command could not start, or it printed no JSON.
+pub fn run_play_gate(
+    regia: &Path,
+    package: &Path,
+    out: &Path,
+    log: &mut dyn Write,
+) -> Result<PlayGateOutcome> {
+    fs::create_dir_all(out)?;
+    let track = out.join("smoke.track.ron");
+    let keymap = out.join("smoke.keymap");
+    write_file_atomic(&track, PLAY_GATE_TRACK.as_bytes())?;
+    write_file_atomic(&keymap, PLAY_GATE_KEYMAP.as_bytes())?;
+    let gate_out = out.join("gate");
+    let argv = play_gate_argv(regia, package, &track, &keymap, &gate_out);
+    writeln!(log, "package-smoke: play-gate: {}", format_command(&argv))?;
+    let output = Command::new(&argv[0])
+        .args(&argv[1..])
+        .stdin(Stdio::null())
+        .output()
+        .with_context(|| format!("failed to start {}", format_command(&argv)))?;
+    let exit_code = output.status.code().unwrap_or(-1);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let outcome = parse_play_gate_json(&stdout, exit_code).map_err(|err| anyhow::anyhow!(err))?;
+    let status = match play_gate_verdict(&outcome) {
+        Ok(status) => status.to_string(),
+        Err(err) => err,
+    };
+    writeln!(log, "package-smoke: play-gate: {status}")?;
+    Ok(outcome)
+}
+
+fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
+    fs::write(&tmp, bytes)?;
+    fs::rename(&tmp, path)?;
+    Ok(())
+}
+
 /// Command-line options of `cargo xtask package-smoke`.
 #[derive(clap::Args, Debug)]
 pub struct Args {
@@ -577,6 +716,9 @@ struct PackageReport {
     bytes: u64,
     smoke: String,
     errors: Vec<String>,
+    /// `regia play-gate run` status (`pass`, `no_agent`, `no_player_layout`, `fail`), or
+    /// `not_run` when the package was not built or is not a Linux tar.
+    play_gate: String,
 }
 
 #[derive(Serialize)]
@@ -772,7 +914,7 @@ fn linux_packages(
         let playback = abs_path(&playback);
         for profile in ["dev", "shipping"] {
             match smoke_one_linux(args, &regia, name, &project, profile, &playback, out) {
-                Ok((bytes, errors)) => {
+                Ok((bytes, errors, play_gate)) => {
                     rows.push(SizeRow {
                         name: name.to_string(),
                         profile: profile.to_string(),
@@ -789,6 +931,7 @@ fn linux_packages(
                         bytes,
                         smoke: smoke.to_string(),
                         errors,
+                        play_gate,
                     });
                 }
                 Err(err) => {
@@ -800,6 +943,7 @@ fn linux_packages(
                         bytes: 0,
                         smoke: "fail".to_string(),
                         errors: vec![format!("{err:#}")],
+                        play_gate: "not_run".to_string(),
                     });
                 }
             }
@@ -817,7 +961,7 @@ fn smoke_one_linux(
     profile: &str,
     playback: &Path,
     out: &Path,
-) -> Result<(u64, Vec<String>)> {
+) -> Result<(u64, Vec<String>, String)> {
     let dest = out.join("linux").join(name).join(profile);
     let archive = package_project(
         regia,
@@ -843,7 +987,22 @@ fn smoke_one_linux(
     } else if !status.success() {
         errors.push(format!("process exited with {status}"));
     }
-    Ok((bytes, errors))
+    // KI-TL-011 (ADR-11422): the package just built goes through the fresh-home play gate too.
+    let mut stdout = std::io::stdout();
+    let play_gate = match run_play_gate(regia, &extracted, &dest.join("play-gate"), &mut stdout) {
+        Ok(outcome) => match play_gate_verdict(&outcome) {
+            Ok(status) => status.to_string(),
+            Err(err) => {
+                errors.push(err);
+                "fail".to_string()
+            }
+        },
+        Err(err) => {
+            errors.push(format!("play-gate: {err:#}"));
+            "fail".to_string()
+        }
+    };
+    Ok((bytes, errors, play_gate))
 }
 
 fn android_packages(
@@ -870,6 +1029,7 @@ fn android_packages(
                         bytes: 0,
                         smoke: "fail".to_string(),
                         errors: vec![format!("{err:#}")],
+                        play_gate: "not_run".to_string(),
                     });
                     None
                 }
@@ -911,6 +1071,7 @@ fn android_packages(
                 bytes,
                 smoke: "not_run".to_string(),
                 errors: Vec::new(),
+                play_gate: "not_run".to_string(),
             });
             if profile == "dev" && format == "apk" {
                 debug_apk = Some(archive);
@@ -1143,6 +1304,7 @@ fn run_windows(args: &Args, root: &Path) -> Result<ExitCode> {
             bytes,
             smoke: smoke.to_string(),
             errors,
+            play_gate: "not_run".to_string(),
         });
     }
     let table = format_size_table(&rows);
@@ -2094,5 +2256,110 @@ sim_bridge   shipping   android    apk       150000001 OVER 150 MB
             "echo 60 > files/regia-smoke-seconds".into(),
         ]);
         assert_eq!(rendered, "adb sh -c 'echo 60 > files/regia-smoke-seconds'");
+    }
+
+    /// A stand-in `regia` that records its argv and answers like `play-gate run --json`.
+    #[cfg(unix)]
+    fn fake_regia(dir: &Path, json: &str, exit: i32) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join("regia");
+        let script = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"{}\"\nprintf '%s\\n' '{json}'\nexit {exit}\n",
+            dir.join("argv.txt").display()
+        );
+        fs::write(&path, script).unwrap_or_else(|err| panic!("{err}"));
+        let mut perms = fs::metadata(&path)
+            .unwrap_or_else(|err| panic!("{err}"))
+            .permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&path, perms).unwrap_or_else(|err| panic!("{err}"));
+        path
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ki_tl_011_smoke_invokes_play_gate_run_on_the_package_it_built() {
+        let tmp = regia_test_utils::TempDir::new("package-smoke-play-gate");
+        let package = tmp.join("extracted");
+        fs::create_dir_all(&package).unwrap_or_else(|err| panic!("{err}"));
+        fs::write(package.join("player"), b"player\n").unwrap_or_else(|err| panic!("{err}"));
+        fs::write(package.join("features.json"), br#"{"features":["agent"]}"#)
+            .unwrap_or_else(|err| panic!("{err}"));
+        let regia = fake_regia(&tmp, r#"{"ok":true,"code":null,"exit_code":0,"message":""}"#, 0);
+        let mut log = Vec::new();
+        let outcome = run_play_gate(&regia, &package, &tmp.join("play-gate"), &mut log)
+            .unwrap_or_else(|err| panic!("{err:#}"));
+        let text = String::from_utf8(log).unwrap_or_else(|err| panic!("{err}"));
+        assert!(
+            text.contains("package-smoke: play-gate: ") && text.contains(" play-gate run "),
+            "{text}"
+        );
+        assert!(text.contains(&package.display().to_string()), "{text}");
+        assert!(text.contains("--fresh-home"), "{text}");
+        assert!(text.contains("package-smoke: play-gate: pass"), "{text}");
+        assert_eq!(play_gate_verdict(&outcome), Ok("pass"));
+        let argv = fs::read_to_string(tmp.join("argv.txt")).unwrap_or_else(|err| panic!("{err}"));
+        let argv: Vec<&str> = argv.lines().collect();
+        assert_eq!(
+            &argv[..3],
+            &["play-gate", "run", package.display().to_string().as_str()]
+        );
+        assert!(
+            argv.contains(&"--fresh-home") && argv.contains(&"--json"),
+            "{argv:?}"
+        );
+        let track = fs::read_to_string(tmp.join("play-gate").join("smoke.track.ron"))
+            .unwrap_or_else(|err| panic!("{err}"));
+        assert_eq!(track, PLAY_GATE_TRACK);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ki_tl_011_a_refused_play_gate_request_fails_the_package() {
+        let tmp = regia_test_utils::TempDir::new("package-smoke-play-gate-refused");
+        let regia = fake_regia(
+            &tmp,
+            r#"{"ok":false,"code":"play_gate_keymap","exit_code":2,"message":"bad keymap"}"#,
+            2,
+        );
+        let mut log = Vec::new();
+        let outcome = run_play_gate(&regia, &tmp, &tmp.join("play-gate"), &mut log)
+            .unwrap_or_else(|err| panic!("{err:#}"));
+        assert_eq!(outcome.exit_code, 2);
+        assert!(play_gate_verdict(&outcome).is_err());
+    }
+
+    #[test]
+    fn ki_tl_011_play_gate_verdicts() {
+        let outcome = |exit_code: i32, code: Option<&str>, message: &str| PlayGateOutcome {
+            exit_code,
+            code: code.map(str::to_string),
+            message: message.to_string(),
+        };
+        assert_eq!(play_gate_verdict(&outcome(0, None, "")), Ok("pass"));
+        assert_eq!(
+            play_gate_verdict(&outcome(1, Some("play_gate_no_agent"), "no agent")),
+            Ok("no_agent")
+        );
+        assert_eq!(
+            play_gate_verdict(&outcome(
+                1,
+                Some("play_gate_install"),
+                "no package: the archive has no player file"
+            )),
+            Ok("no_player_layout")
+        );
+        // The installer's entry refusal (ADR-8452, 256 MiB) and a missed expect still fail.
+        assert!(
+            play_gate_verdict(&outcome(
+                1,
+                Some("play_gate_install"),
+                "archive entry `player` is larger than the limit"
+            ))
+            .is_err()
+        );
+        assert!(play_gate_verdict(&outcome(1, Some("play_gate_expect_missed"), "x")).is_err());
+        assert!(play_gate_verdict(&outcome(2, Some("track_parse"), "x")).is_err());
+        assert!(parse_play_gate_json("not json", 1).is_err());
     }
 }

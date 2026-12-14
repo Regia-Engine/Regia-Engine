@@ -5,7 +5,7 @@ A level variant is a level defined as another level plus differences: a `.levelv
 it adds, base entities it removes (with their descendants), field overrides by entity guid, component and field
 path (the prefab instance override record), components it adds or removes, record edits (an entity's name, parent
 or prefab instance record) and resources it sets or drops. Design: ADR-7823. File format:
-[`level-variant` v1](../../docs/formats/level-variant-v1.md).
+[`level-variant` v2](../../docs/formats/level-variant-v1.md) (v1 files load as v2).
 
 What the variant's level is, in order:
 
@@ -88,3 +88,14 @@ Restore opens that variant (the edit is in the world, the open path is the origi
 (`<stem>.level.ron`). Outliner and Inspector marks still refresh at most every 15 frames while
 edits keep coming. The version kept beside that autosave is the resolved level text, because
 `editor.version_restore` parses a level version as a `.level.ron`.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+editor.level_variant_revert {"entity": "<entity>"}
+editor.level_variant_state
+editor.new_level_variant {"base": "<base>", "path": "<path>"}
+```

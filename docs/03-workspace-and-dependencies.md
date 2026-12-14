@@ -10,7 +10,7 @@ All versions are pinned in the root `Cargo.toml` `[workspace.dependencies]`; mem
 |---|---|---|---|
 | bevy_ecs | =0.20.0 | ecs | Archetype ECS, parallel scheduler, change detection, relationships (hierarchy). Facade: `regia_ecs`. Feature `trace` (v0.1.4, ADR on frame telemetry): one span per system run, timed per system by `FrameProfiler` for telemetry's `top_systems`. Stable 0.20.0 since ADR-258. |
 | bevy_reflect | =0.20.0 | ecs | Reflection, type registry, reflect-driven serde. Features `glam`, `uuid`, `smallvec`, `reflect_documentation` (doc comments for `describe_type`, `specs/23` § 1; enabled in M2). |
-| bevy_tasks | =0.20.0 | core | Thread pools used by bevy_ecs; reused for engine jobs. |
+| bevy_tasks | =0.20.0 | core, phys_core (optional `parallel` feature) | Thread pools used by bevy_ecs; reused for engine jobs and `Mode::Fast` scoped physics solving (off by default in `regia_phys_core`, ADR-14317). |
 | bevy_state | =0.20.0 | ecs, app | Game states: `States`/`SubStates`/`ComputedStates`, `OnEnter`/`OnExit`/`OnTransition`, `in_state`, `DespawnOnExit` (MIT/Apache, adopted 2026-10-08, port catalogue G1). `default-features = false`, features `std`, `bevy_reflect` (no `bevy_app`: `regia_app` runs the `StateTransition` schedule itself). Facade: `regia_ecs::state`. **Version-locked with `bevy_ecs`; bump together.** Pulls `bevy_state_macros` and `variadics_please`. |
 | glam | 0.33.12 | all | Math. **Must** match bevy_reflect's, glamx's (rapier) and kira's glam. |
 | bytemuck | 1.25 | core, render | GPU buffer packing (`#[repr(C)]` + `Pod`). No encase — layouts are hand-written with static size asserts. |
@@ -64,7 +64,7 @@ All versions are pinned in the root `Cargo.toml` `[workspace.dependencies]`; mem
 | resvg, usvg | 0.45.1 (Apache-2.0 OR MIT) | pipeline, xtask | SVG import at cook time (ADR-3350): `usvg` builds the render tree from a document `roxmltree` has already parsed and checked, `resvg` draws it with `tiny-skia`. `default-features = false`: no `text`, no `system-fonts`, no `raster-images`, so the renderer reads no font, file or network resource. Forbidden in runtime crates (check-layers). `cargo xtask editor-icons` draws the editor's app icon set from its one SVG with the same renderer (ADR-20000). Pulls `svgtypes`, `simplecss`, `kurbo`, `data-url`, `imagesize` and similar small pure-Rust crates, all MIT or Apache-2.0. |
 | tiny-skia, roxmltree | 0.11.4, 0.20 (BSD-3-Clause, MIT OR Apache-2.0) | pipeline | The pixmap and transform types the SVG import draws into, and the XML parse with a node limit and no DTD that runs before `usvg`. Both were already in the lockfile (winit's Wayland decorations, `fontconfig-parser`); one version of each. |
 | tungstenite | 0.30 | agent | Agent-protocol WebSocket server on its own thread, loopback only, no TLS (ADR-014). |
-| snow | 0.10.3 (Apache-2.0 OR MIT) | net | Noise Protocol Framework for transport encryption (ADR-1901, ADR-13670): `Noise_NX_25519_ChaChaPoly_BLAKE2s`. `default-features = false` with `use-chacha20poly1305`, `use-blake2`, `use-curve25519`, `use-getrandom` only; the `std` feature stays off because it names `ring/std` as a hard edge. Pulls `chacha20poly1305` 0.11, `chacha20` 0.10, `poly1305` 0.9, `blake2` 0.11, `curve25519-dalek` 5.1 (with `fiat-crypto` 0.3 on some targets), `cmov` 0.5, `ctutils` 0.4, `getrandom` 0.3, `subtle`, `zeroize`. Pure Rust; no `ring`, no AES. **Audit status:** `chacha20poly1305` documents an NCC Group audit; `snow` states it has had no formal audit, and `curve25519-dalek` and `blake2` document none. Open item for the pre-release security review. |
+| snow | 0.10.3 (Apache-2.0 OR MIT) | net | Noise Protocol Framework for transport encryption (ADR-1901, ADR-13670): `Noise_NX_25519_ChaChaPoly_BLAKE2s`. `default-features = false` with `use-chacha20poly1305`, `use-blake2`, `use-curve25519`, `use-getrandom` only; the `std` feature stays off because it names `ring/std` as a hard edge. Pulls `chacha20poly1305` 0.11, `chacha20` 0.10, `poly1305` 0.9, `blake2` 0.11, `curve25519-dalek` 5.1 (with `fiat-crypto` 0.3 on some targets), `cmov` 0.5, `ctutils` 0.4, `getrandom` 0.4, `subtle`, `zeroize`. Pure Rust; no `ring`, no AES. **Audit status:** `chacha20poly1305` documents an NCC Group audit; `snow` states it has had no formal audit, and `curve25519-dalek` and `blake2` document none. Open item for the pre-release security review. |
 | semver | 1.0 (MIT OR Apache-2.0) | framework | Extension manifests: dependency version ranges and engine version bounds (`regia_framework::extension`, specs/57, ADR-1669). Already in the lockfile; now a workspace dependency. `toml` and `blake3` (both already workspace dependencies) join it in `regia_framework`. |
 | png | 0.18 | agent, editor, render, framework, regia_procgen, regia_vfx (dev), xtask, viewer (feature `tools`, dev), looks (dev: evidence stills) | PNG encoding of agent screenshots in dev builds and of `editor.capture_viewport`; the screenshot in a feedback bundle (`regia_framework::feedback`, shipped builds too); decoding a level's colour-LUT strip (`regia_render::ColorLut`); 16-bit heightfield PNG encode/decode in `regia_terrain` tests; decal evidence PNGs in `regia_vfx` tests (`image` stays pipeline/test-only). `cargo xtask smoke` writes the GPU session's frame. |
 | exr | 1.74 (BSD-3-Clause) | agent | OpenEXR writer of render-out: the scene-linear frames of `format: "exr"` and the EXR AOV files (depth, ids, motion; ADR-1521). Pure Rust, builds for Android; `default-features = false` (no rayon). Already in the lockfile through `image`'s `exr` importer feature, so no new crate enters the graph. |
@@ -104,6 +104,9 @@ All versions are pinned in the root `Cargo.toml` `[workspace.dependencies]`; mem
 | openxr | 0.22.0 (MIT OR Apache-2.0) | xr (`regia_xr` feature `openxr-loader`, default off, desktop only) | Dynamic OpenXR loader (`features = ["loaded"]`, which pulls `libloading` 0.9 already in the workspace). Never `linked` or `static`. Not built for Android. ADR-10428. |
 | objc2-game-controller (new), objc2, objc2-foundation, objc2-avf-audio, block2 | 0.3, 0.6, 0.3, 0.3, 0.6 (MIT OR Apache-2.0, as the rest of the objc2 family; only `objc2-game-controller` is new to the tree: the others come through winit 0.30 and cpal 0.18 on Apple targets) | input (ios), audio (ios) | iOS only (ADR-10925, spec 140 § 6.3, § 6.4): `regia_input`'s GameController backend reads `GCController` / `GCExtendedGamepad` (gilrs has no iOS backend); `regia_audio` sets the `AVAudioSession` category and observes interruptions (cpal sets no category). Features are listed in the workspace `Cargo.toml` (no default features). |
 | wgpu-hal | 30.0.1 (MIT OR Apache-2.0, used under MIT; the version wgpu 30 resolves, no new crate in the graph) | render (through wgpu and wgpu-core; also a direct non-wasm32 dependency of `regia_render`, read only by its `build.rs`, ADR-12561) | **Vendored and patched** at `vendor/wgpu-hal` (ADR-10973, ADR-11044), the crates.io 30.0.1 archive wired through `[patch.crates-io]`: a bounded disk cache of the DX12 shader compiler's output (DXIL/DXBC), keyed by adapter and driver, compiler build, flags, target, entry point and HLSL text, so a warm DX12 launch does not run DXC again; see `vendor/wgpu-hal/REGIA-PATCHES.md`. GPU/UI coupling group (§ 2): at the next wgpu bump the patch is upstreamed or dropped, not re-applied (ADR-11044 § 4). The archive's four GLSL programs are Rust constants (AGENTS.md rule 2). The copy declares `links = "regia_wgpu_hal"` and prints `cargo:api=1`, so `regia_render`'s build script sees `DEP_REGIA_WGPU_HAL_API` only when the vendored copy is in the build; a game whose root `Cargo.toml` lacks the engine's `[patch.crates-io]` builds upstream wgpu-hal and `regia_render` compiles without the calls into the patched API (ADR-12561). |
+| web-time | 1.1.0 (MIT OR Apache-2.0; already in the lockfile through winit and quinn, no new crate in the graph) | core (wasm32 only) | The browser `Instant` behind `regia_core::clock` (spec 141 § 4, ADR-11334): `performance.now()` on wasm32, a plain re-export of `std::time::Instant` elsewhere, so native code sees no change. Pure Rust. |
+| wasm-bindgen, wasm-bindgen-futures, js-sys, web-sys; uuid `js`, bevy_reflect `web` (existing rows and features, no new crate in the graph) | as above | web_game (wasm32 only); core (`uuid/js`), ecs (`bevy_reflect/web`), both wasm32 only | The browser game host (`regia_web_game`, ADR-11334): async startup/teardown exports, `requestAnimationFrame`, browser timers. `uuid`'s `js` feature draws v4 ids from `crypto.getRandomValues`; `bevy_reflect`'s `web` feature turns on `bevy_platform/web` (its `Instant` through `web-time`). Target-scoped, so no native build sees them. |
+| chacha20poly1305, zeroize, getrandom | 0.11.0, 1.9.1, 0.3.4 (Apache-2.0 OR MIT; the versions `snow` already resolves, no new crate in the graph) | asset, asset_pipeline | Sealed paks (ADR-13430): XChaCha20-Poly1305 over 64 KiB chunks of a packaged `.fpak` when a build profile sets `encrypt_content`, wiping of the content key and its hex text on drop, and the OS random source for a new project content key (`regia_asset_pipeline::content_key`). `default-features = false` on all three; `zeroize` adds `alloc` (wiping a `String`); `chacha20poly1305` needs neither `getrandom` nor `alloc` (the in-place detached API, synthetic nonces). Pure Rust, no C. **Audit status:** `chacha20poly1305` documents an NCC Group audit (the § 1 `snow` row); `zeroize` and `getrandom` document none. |
 
 ### Added in later milestones (not in the skeleton yet)
 
@@ -118,6 +121,7 @@ All versions are pinned in the root `Cargo.toml` `[workspace.dependencies]`; mem
 | rerecast / landmass | T2 navigation | Currently on glam 0.32 / 0.30 — **not used**: `regia_nav` implements the Recast-style pipeline in-house (no new external dependency), see `docs/provenance.md`. |
 | bvh | T2 lightmap baker | |
 | cargo-mutants 27.1 (tool, `cargo install --locked`; MIT) | ADR-3389 | `cargo xtask mutants`: mutation testing of named crates (`docs/06` § 20). A tool, never a crate dependency; installed privately (`CARGO_INSTALL_ROOT=<repo>/tools`). |
+| wasm-bindgen-cli 0.2.129 (official release binary; MIT OR Apache-2.0), Chrome for Testing headless shell 158 and Firefox 161 (tools, privately, never committed) | spec 141 § 12 (ADR-11334) | Browser checks of `regia_web_game`: `wasm-bindgen --target web` of the module (the CLI must equal the `wasm-bindgen` crate pin) and the headless browsers `tests/browser_web_game.rs` drives (`REGIA_WEB_GAME_CHROME`, `REGIA_WEB_GAME_FIREFOX`, `REGIA_WEB_GAME_PKG`). Not installed system-wide; a lane keeps them in its own tools directory. |
 
 ## 2. Version coupling groups
 
@@ -219,7 +223,7 @@ New duplicate versions since v0.2.4 (all from the same new subtrees; `multiple-v
 
 | Crate | Versions | Why |
 |---|---|---|
-| digest, block-buffer, crypto-common, cpufeatures, chacha20 | 0.10 / 0.12 (digest 0.10.7 / 0.11.3, block-buffer 0.10.4 / 0.12.1, crypto-common 0.1.7 / 0.2.2, cpufeatures 0.2.17 / 0.3.1, chacha20 0.9.1 / 0.10.2) | `snow` 0.10 uses the RustCrypto 0.10 generation; the older tree uses the 0.11/0.12 generation. Resolves when `snow` moves to it. |
+| digest, block-buffer, crypto-common, cpufeatures, chacha20 | one each since snow 0.10.3 | Resolved when `snow` moved to 0.10.3 and the RustCrypto 0.11/0.12 generation (ADR-13670). |
 | zerocopy (and `-derive`) | 0.7.35 / 0.8.59 | `rav1d`; already a reviewed duplicate (§ 1 `rav1d` row). |
 | accesskit_consumer | 0.35.0 / 0.36.0 / 0.38.0 | One per AccessKit platform adapter (upstream release set). |
 | nom, rand, rand_core | 7.1.3 / 8.0.0; 0.9.5 / 0.10.x | `rav1e` 0.8 (`media-encode`, ADR-3369): nom 8 through av1-grain; rand 0.9 only under `cfg(fuzzing)`, never compiled. |
@@ -303,7 +307,7 @@ move of a dependency; ADR-2052 (3) and `cargo deny` propose no patch-level bump,
 | base64 | 0.13.1 / 0.22.1 / 0.23.1 | gltf; regia_asset_pipeline, regia_cli, tiled, ureq; pem, rmcp | Pipeline-only (0.13); rest with upstream |
 | minidump-common, scroll, scroll_derive, num-derive | two each | minidump-writer (0.26) against minidump 0.27 (cli-polish-crash moves the minidump crates) | Re-check after that change |
 | quick-xml | 0.31.0 / 0.41.0 | tiled 0.16 (pipeline only, advisory ignores); wayland-scanner | Waits for a newer tiled (ADR-2052) |
-| digest, block-buffer, crypto-common, cpufeatures, chacha20 | two each | `snow` 0.10 (RustCrypto 0.10 generation) against blake3, sha1, rand | When `snow` moves (ADR-2052 (3)) |
+| digest, block-buffer, crypto-common, cpufeatures, chacha20 | one each since snow 0.10.3 | `snow` 0.10.0 was on the RustCrypto 0.10 generation | Resolved: snow 0.10.3 (ADR-13670) |
 | zerocopy | 0.7.35 / 0.8.59 | rav1d (media-codecs, off by default) | With rav1d 1.1.1 on crates.io |
 | accesskit_consumer | 0.35 / 0.36 / 0.38 | one per platform adapter | Upstream release set |
 | webpki-roots | 0.26.11 / 1.0.10 | ureq (shim over 1.x) in `regia_crash/tls` | With ureq |
@@ -510,7 +514,7 @@ of them (ADR-8012 A-5):
 | Crate | Layer | Depends on | New external dependency | Notes |
 |---|---|---|---|---|
 | `regia_detsim` | 0a (Foundation, beside `regia_core`; no ECS, GPU or platform crate) | no Regia crate; `libm` only (`serde`/`tracing` when a module needs them) | `libm = "=0.2.16"` direct, exact pin (MIT OR Apache-2.0; already in the tree via glam and i_float, so the lockfile does not change) | `math` (transcendentals with DO27's exact bits), tick constants, the desync hash, deterministic ids and broadphase, the hover step; the `cargo xtask det-scan` lockstep-closure list starts with it. Semver API, DO27 signs off on changes |
-| `regia_world_geom` | 0a (Foundation; no ECS, GPU or platform crate) | `regia_detsim`, `serde`, `tracing` | none | GPU-free, ECS-free world-geometry query and cooked storage in i32 mm (shape: work item D-03's spec). Semver API, DO27 signs off on changes |
+| `regia_world_geom` | 0a (Foundation; no ECS, GPU or platform crate) | `regia_detsim`, `regia_phys_core` (the `geom::TerrainHeight` impl, ADR-14207), `serde`, `tracing` | none | GPU-free, ECS-free world-geometry query and cooked storage in i32 mm (shape: work item D-03's spec). Semver API, the partner games sign off on changes |
 | `regia_rules` | 0a (Foundation; no ECS, GPU or platform crate) | `regia_detsim`, `serde`, `thiserror`, `tracing`; dev-only `serde_json` for the existing round-trip test | none; existing serde/thiserror/serde_json are MIT OR Apache-2.0 and tracing is MIT; internal crate uses the workspace license | S-14 match modes, objectives, CTF, KOTH, match flow, playlists and sessions, moved without computation changes (ADR-8239); re-exported by `regia_framework::rules` |
 | `regia_nav_det` | 0a (Foundation; no ECS, GPU or platform crate) | `regia_detsim`, `regia_world_geom`, `serde`, `thiserror`, `tracing`; dev-only `ron` and `regia_world_geom` `fixtures` | none; all existing workspace entries (serde, thiserror, ron MIT OR Apache-2.0, tracing MIT); internal crate uses the workspace license | The deterministic navigation (grid, search, flow fields, navmesh, layered tunnels, agents, crowds), moved out of `regia_nav::det` without computation changes so a headless lockstep sim links it without bevy_ecs (ADR-8877); re-exported by `regia_nav` as `det`; a `[[crate]]` row of the lockstep closure |
 
@@ -534,6 +538,15 @@ with it the `serde` and `tracing` dependencies (workspace entries, no new crate 
 Gap AI-7 (ADR-8609) adds `ron` (workspace entry, MIT OR Apache-2.0, already in the tree through every RON format
 crate) to `regia_detsim` for `UtilityCatalogue::from_ron_str`, the `.detutility.ron` parser a headless sim calls
 without an asset system.
+
+### `regia_phys_core`: the physics v2 deterministic core (ADR-14144)
+
+| Crate | Layer | Depends on | New external dependency | Notes |
+|---|---|---|---|---|
+| `regia_phys_core` | 0a (Foundation; no ECS, GPU, platform or engine crate, no bevy, no rapier) | `libm` (exact pin), `serde`, `tracing`, all workspace entries | none | `Mode::{Strict, Fast}`, the `DetMath` providers (`PinnedLibm`, `PortableTrig`), and `float`, `fpu`, `math`, `state` and the word mix of `hash` moved out of `regia_detsim` with their bits unchanged; `regia_detsim` depends on it and re-exports those modules at their old paths. A lockstep-closure crate. Spec 142. |
+
+`regia_detsim`'s `fp-test-hooks` feature forwards to `regia_phys_core/fp-test-hooks`. The det-golden bundle
+vendors the crate beside `regia_rules` (`cargo xtask det-golden stage`).
 
 `regia_world_geom` exists since work item W-01 (ADR-8050): Stage A `compat` (DO27's tunnel layout, meshers, floor query,
 heightfield sampler and loaders, copied as-is). Its dependencies are `serde`, `serde_json` (the baked `do27-tunnels/1`
@@ -610,6 +623,32 @@ workspace consumers. The lockstep runtime closure resolves `alloc,default,float_
 No dependency is added. Explicit `alloc` and `raw_value` retain features already enabled by the
 integrated build. Both DO27 workspaces must use the same version/features with float_roundtrip ON.
 
+### Optional standard-log archival (ADR-11291)
+
+`regia_core::log::AsyncFileOptions::zstd` reuses the installed `zstd` program already used by
+`regia_release_chunks`; no crate dependency or linked native library is added. The zstd project's
+permissive license option is BSD-3-Clause (https://github.com/facebook/zstd/blob/dev/LICENSE).
+This is opt-in: standard logging does not require the program. Missing or failed compression
+preserves the original session log and increments `archive_failures`. Compression runs on the
+file worker with one zstd thread, outside event producers.
+
+### Optional parity diagnostic executable (ADR-11298)
+
+`regia package parity --system-trace` invokes an installed Linux `strace` with descriptor-path
+and kill-on-exit support. It is an optional external program, not a Cargo dependency, linked
+library or bundled executable. The [project](https://strace.io/) identifies its executable as
+LGPL-2.1-or-later; no implementation is incorporated. Only its
+[user-facing manual](https://man7.org/linux/man-pages/man1/strace.1.html) defines the invocation.
+Without it, process tracing fails closed; ordinary asset tracing and PNG parity remain available.
+
+ADR-11497: `regia_project_upgrade` (workspace code, MPL-2.0) shares existing project
+migrators and source-backup selection between desktop tools. It adds no third-party
+package; dependencies are existing workspace packages. Its source modules and their inline
+regression tests moved from `regia_cli/src` into `crates/regia_project_upgrade/src` (ADR-1485).
+
+ADR-11497 verification: `regia_release_chunks` uses the already-approved workspace
+`tracing` (MIT) for the source archive span; no registry crate or version is added.
+
 Audio timing patch (ADR-11063): the existing vendored kira 0.12.5 (MIT OR Apache-2.0,
 used under MIT) additionally applies fixed immediate zero-duration parameter changes to
 both interpolation endpoints. This removes an implicit chunk ramp from no-fade bus levels;
@@ -630,4 +669,126 @@ The scene prepare record uses the renderer's existing `wgpu-types 30` (MIT OR Ap
 - **`pin-project-lite` 0.2.17 → 0.2.19** (`Apache-2.0 OR MIT`): replaces yanked `0.2.17` (pulled via `zbus`/`async-broadcast` and async crates).
 - **Removed duplicates:** upgrading `snow` eliminates five older RustCrypto 0.10 duplicate versions (`block-buffer` 0.10.4, `chacha20` 0.9.1, `cpufeatures` 0.2.17, `crypto-common` 0.1.7, `digest` 0.10.7) plus `generic-array` 0.14.7 and `opaque-debug` 0.3.1, clearing their five `deny.toml` `[bans] skip` entries and `docs/ci/duplicate-deps.txt` rows.
 - **`deny.toml` unmaintained scope:** `[advisories]` explicitly sets `unmaintained = "workspace"` (matching cargo-deny 0.22's default) and drops the five unmatched transitive `unmaintained` ignores (`RUSTSEC-2024-0436` `paste`, `RUSTSEC-2026-0192` `ttf-parser`, `RUSTSEC-2026-0370` `zvariant`, `RUSTSEC-2026-0371` `zbus_names`, `RUSTSEC-2026-0372` `zvariant_derive`). All five crates remain transitive-only dependencies in `Cargo.lock` (none is a direct workspace dependency). Vulnerabilities and yanked crates remain denied across the entire transitive graph.
+
+ADR-13300: `regia_editor` reuses the workspace's existing `regex` dependency (MIT OR Apache-2.0) for the Outliner's
+batch rename (regular-expression search and replace). No new resolved third-party package or version is introduced;
+patterns compile with a 1 MiB size limit. Editor only, never a runtime crate's dependency.
+
+### Optional physical-play proof host (ADR-12145)
+
+`regia play-gate physical` checks these Linux host tools before creating its output directory.
+Install them separately on the proof host; they are not vendored, linked, or bundled with Regia
+or a shipped player. Other CLI commands do not require them. A standard system XKB include
+database must also be available to Sway. The native virtual keyboard uses the existing `libc`
+dependency; no Cargo dependency or lockfile change is introduced.
+
+| Host tool | Purpose | License / source |
+|---|---|---|
+| Sway | Owned headless Wayland compositor with pixman rendering. | [MIT](https://raw.githubusercontent.com/swaywm/sway/master/LICENSE) |
+| wlrctl | Relative pointer motion, vertical wheel axis and mouse clicks. | [MIT, upstream license distributed by Debian](https://sources.debian.org/src/wlrctl/0.2.2-2/LICENSE/) |
+| grim | PNG capture of the private compositor output. | [MIT](https://raw.githubusercontent.com/emersion/grim/master/LICENSE) |
+
+Browser game foundation (ADR-11302): `regia_core` reuses the workspace-pinned
+`wasm-bindgen =0.2.129` (MIT OR Apache-2.0) for the browser performance-clock import,
+and enables the existing UUID dependency's `js` entropy feature on wasm only.
+`regia_ecs` enables the existing Bevy reflection `web` feature on wasm, which enables
+`bevy_platform/web` for browser time and task integration. No new crate, version,
+license, native feature or toolchain is introduced. The browser clock is original
+Rust code; native `clock::Instant` is exactly `std::time::Instant`.
+`regia_platform` also reuses the same wasm-only workspace `wasm-bindgen` and
+`web-sys` bindings (MIT OR Apache-2.0) for browser URL/locale/canvas services.
+Its native-only arboard dependency is excluded from wasm. The platform seam does
+not reinterpret synchronous filesystem mounts as network fetches.
+The native Rust driver for the `regia_app` browser_frames fixture uses its existing
+regia_test_utils dev dependency. Criterion and that native harness are target-scoped
+to non-wasm builds: they pull the native game/editor test closure, not browser runtime
+code. The wasm example reuses workspace wasm-bindgen and wasm-bindgen-futures only;
+its browser driver is a native Rust integration test. No dependency version changes.
+The wasm renderer reuses wgpu 30's existing `webgl` and
+`fragile-send-sync-non-atomic-wasm` features (MIT OR Apache-2.0), target-scoped to
+wasm. This is the upstream single-thread ECS resource compatibility bridge, not
+permission to transfer browser GPU handles to workers. Native wgpu features are
+unchanged, and browser rendering remains unaccepted until runtime/capability tests.
+The hello_window and arena wasm dependency recipes reuse `regia` with native
+agent defaults disabled and `client` enabled; native recipes retain defaults.
+hello_window reuses the existing pinned bindings for its Rust async export and
+CustomEvent capture notifications. The clear-surface module also reuses those
+bindings for canvas ownership. No new external crate is introduced. The shared
+native browser driver uses std and the existing regia_test_utils unique profile
+helper. Browser streaming refusal is a Kira target limitation, not a dependency bump.
+
+Browser asset preload (ADR-11302) reuses workspace js-sys/wasm-bindgen-futures (MIT/Apache-2.0) and web-sys's existing URL/Response/ReadableStream bindings only on wasm; no external crate/version is added. PreloadedMount is original std-only read-only VFS storage.
+
+The hello_window Rust browser probe reuses js-sys plus web-sys DOM/input/canvas bindings (MIT/Apache-2.0) on wasm only. Its HTML is a minimal platform loader; test algorithms and synthetic Gamepad objects are built in Rust.
+
+WebAudio activation controls (ADR-11302) reuse wasm-bindgen/js-sys/web-sys (MIT/Apache-2.0) on wasm only. The existing Kira MIT/Apache-2.0 fork gains a 13-line wasm output-stream accessor, retaining its SendWrapper thread checks. No external version, native backend or codec is changed.
+
+The wasm reflection/platform feature activates the already locked web-time crate (MIT OR Apache-2.0) for Bevy's own browser task timing. Cargo.lock was resolved on the test machine; this bring-up changes dependency edges only, with no external version bump. The regia_ui browser fallback uses existing embedded Inter/Noto assets and adds no font dependency.
+
+Browser audio activation and input (ADR-11330): `regia_audio` adds wasm-only edges to the existing
+workspace `wasm-bindgen-futures` (MIT OR Apache-2.0) to await `AudioContext.resume()`, and more
+`web-sys` features (DOM events, document, button) on its existing wasm `web-sys` edge. `regia_input`
+adds wasm-only edges to the existing workspace `wasm-bindgen`, `js-sys` and `web-sys` (all MIT OR
+Apache-2.0) for page listeners and the Gamepad API. No new crate, version, license or native
+dependency; on wasm the input plugin gives gilrs an empty context instead of polling the browser.
+Its trusted browser test adds native-only `regia_audio` dev-dependency edges to the existing workspace
+`tungstenite` 0.30 (MIT OR Apache-2.0, `handshake` only, loopback DevTools WebSocket client, no TLS) and
+`serde_json` (MIT OR Apache-2.0) to drive headless Chrome's DevTools protocol; nothing ships in the
+engine, and the probe example's extra wasm `web-sys` features (`AnalyserNode`, `AudioNode`,
+`AudioDestinationNode`, `DomRect`, `Location`) are dev-only.
+
+Browser game packaging host tools (ADR-11454, spec 141 § 2): no new Cargo dependency.
+The existing workspace-locked `wasm-bindgen-cli` (MIT OR Apache-2.0) must match the
+wasm-bindgen library; Binaryen `wasm-opt` version_133 (Apache-2.0) optimizes shipping
+modules; the `brotli` command (MIT) supplies quality-11 transfer measurements and
+encodings. Shipping startup validation uses externally installed Chromium
+(main-project BSD-3-Clause, with its own third-party notices), or a user-supplied
+Chrome installation under its vendor terms, via `REGIA_HEADLESS_CHROME`.
+No browser, optimizer, encoder binary or third-party source is redistributed in the
+package or added to the Rust dependency graph. Generated HTML/module resources
+remain the narrow platform-resource exception of ADR-11301.
+
+**getrandom 0.3 `wasm_js` feature for `regia_net` on wasm32 (ADR-11331).** `regia_net` enables
+`getrandom` 0.3's `wasm_js` feature (dependency alias `getrandom_03`, target `cfg(all(target_arch = "wasm32",
+target_os = "unknown"))` only), so snow's Noise handshake draws browser entropy from `crypto.getRandomValues`
+(MIT OR Apache-2.0; same 0.3.4 snow already locks; no new crate). Cargo.lock gains the `js-sys` and `wasm-bindgen`
+edges of getrandom 0.3.4, both already in the graph. Native targets are unchanged. A denied `getRandomValues`
+returns an error and the handshake fails closed.
+
+**`regia_net` browser and gateway edges (ADR-11331, ADR-11350).** No new crate. On
+`cfg(all(target_arch = "wasm32", target_os = "unknown"))` only: `wasm-bindgen`, `js-sys` and `web-sys` (workspace
+pins; features `BinaryType`, `CloseEvent`, `Event`, `EventTarget`, `MessageEvent`, `WebSocket`) for the browser
+WebSocket binding, and `uuid`'s `js` feature (the same uuid regia_core links; uuid 1.27 refuses to build for
+wasm32-unknown-unknown without a randomness source). The optional `web-gateway` feature adds the workspace
+`tungstenite` (default features off, `handshake`), the same crate and pin the agent server links. Dev-only:
+`rustls` 0.23 (`ring`, `std`, `tls12`, default features off) and `rcgen` 0.14 for the TLS-terminated WSS gateway test,
+the same pins and features as `regia_asset`'s and `regia_crash`'s TLS tests; the workspace `ring` (SHA-256 of the
+test certificate key for Chrome's SPKI pin) and `serde_json` (the `web.network_status` shape check).
+
+**`wtransport` 0.7.2 for `regia_net`'s `web-transport` feature (ADR-11331 item 5, ADR-11350).** New
+crate, optional, off by default, never on wasm32: the browser gateway's HTTP/3 WebTransport endpoint
+(`regia_net::web::WtEndpoint`). `wtransport` and `wtransport-proto` are MIT OR Apache-2.0, pure Rust, no build script;
+`default-features = false, features = ["ring"]` (no `self-signed`, no aws-lc). It runs on the quinn 0.11 and rustls
+0.23 already in the graph (it adds quinn's `runtime-tokio` beside `runtime-smol`) and on the workspace `tokio`
+(MIT; until now regia_cli only), which the feature also enables. New crates in Cargo.lock: `wtransport`,
+`wtransport-proto`, `octets` 0.3 (BSD-2-Clause), `httlib-huffman` 0.3 (MIT), `rustls-native-certs` 0.8
+(Apache-2.0 OR ISC OR MIT; with its platform helpers `openssl-probe` on Linux, `security-framework` on macOS,
+`schannel` on Windows, all Rust) and a second `pem` major (3.x, MIT, beside 4.0). The audit (session 1) is in
+ADR-11331 item 5. `cargo deny check` is owed to the lead (no build host has cargo-deny); the `pem` 3.x duplicate needs
+its `[bans] skip` line in deny.toml with the exact locked version.
+
+Physics v2 ragdoll facade (ADR-14307, ADR-14403): `regia_physics` depends on the existing workspace
+crates `regia_phys_core` and `regia_animation`. The core remains independent of engine types and has
+no `regia_core` development dependency. These edges add no external library or license; the Jolt-ported
+files retain MIT notices, and the engine facade retains the workspace license.
+
+### Animation dynamics core dependency (ADR-14316, ADR-14419)
+
+| Internal edge | Purpose | License and version impact |
+|---|---|---|
+| `regia_animation` → `regia_phys_core` | Independent Strict animation-layer worlds, scalar transforms, public body/joint control, deterministic wind sampling and existing inertia conditioning | Existing workspace package under the workspace MPL-2.0 license; its permissive source notices remain intact. No new external crate or version change. |
+
+The isolated numeric verifier in `docs/evidence/animation-dynamics/verify` directly uses the existing internal `regia_animation`, `regia_app`, `regia_core`, `regia_phys_core`, and `regia_scene` crates (MPL-2.0). It references the committed example and acceptance-test files, adds no registry dependency or version, and does not change any engine crate dependency.
 - **`serde_json` `=1.0.151` → `=1.0.157`** (`MIT OR Apache-2.0`, ADR-13973 amending ADR-8194): fixes **RUSTSEC-2026-0649** (`RawValue` deserialization from `Map` skipping JSON validation) and **RUSTSEC-2026-0650** (`Value` parsing stack overflow via nested `$serde_json::private::RawValue`), keeping features `alloc`, `float_roundtrip`, `raw_value` unchanged with no other lockfile changes. Both DO27 workspaces must align to `=1.0.157` with the same feature set.
+
+ADR-15217: `regia_templates` depends directly on `miniz_oxide` `=0.9.1` (MIT OR Zlib OR Apache-2.0) and `crc32fast` `=1.5.2` (MIT OR Apache-2.0). Both packages and versions were already in the lock (`miniz_oxide` 0.9.1 through `flate2`, `crc32fast` 1.5.2 through `png`). No new resolved package. The direct edge writes starter-pack PNG IDAT bytes with `miniz_oxide` zlib level 9 instead of `flate2`, whose backend changes with crate features.

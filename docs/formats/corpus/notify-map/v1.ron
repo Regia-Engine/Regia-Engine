@@ -1,0 +1,11 @@
+(
+    format_version: 1,
+    rows: [
+        (match: "Swing*", action: Sound(event: "sword_whoosh", bus: None)),
+        (match: "Dust", action: Vfx(system: "dust", attach: true), socket: Some("heel_l"), offset: (0.0, 0.01, 0.0), cooldown: 0.1, max_distance: Some(40.0), lod_max: Some(1)),
+        (match: "Mark", action: Decal(decal: "scuff", project_down_m: 0.5)),
+        (match: "Impact", action: CameraShake(preset: "impact", radius: 10.0)),
+        (match: "Hit", action: Event(name: "weapon_hit")),
+        (match: "Footstep*", action: Sound(event: "footstep_bank", bus: None)),
+    ],
+)

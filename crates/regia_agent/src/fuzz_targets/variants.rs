@@ -22,8 +22,9 @@ fn e<E: Display>(err: E) -> String {
     err.to_string()
 }
 
-/// A variant of a lamp prefab with one override, one added component, one removed component and
-/// one removed child (every edit kind but an added child, whose entity the scene fuzz covers).
+/// A variant of a lamp prefab with one override (reached through one nested copy, a `via` path),
+/// one added component, one removed component and one removed child (every edit kind but an added
+/// child, whose entity the scene fuzz covers).
 fn prefab_variant_fixture() -> String {
     let base = Guid::from_u128(0x3f7a_1c2e_8b64_4a35_9d20_6f1e_2b3c_4d5a);
     let light = Guid::from_u128(0x9b2e_6f0a_1e42_4c11_8d5a_3c2f_7e10_d0aa);
@@ -33,7 +34,7 @@ fn prefab_variant_fixture() -> String {
     format_version: {version},
     base: (
         prefab: "asset:{base}",
-        overrides: [(target: "{light}", component: "game::Lamp", path: ".intensity", value: 250.0)],
+        overrides: [(target: "{light}", component: "game::Lamp", path: ".intensity", value: 250.0, via: ["{knob}"])],
         added_components: [(target: "{light}", component: "game::Flicker", value: (rate: 2.5))],
         removed_components: [(target: "{knob}", component: "game::Tags")],
         removed_children: ["{knob}"],
@@ -49,8 +50,9 @@ fn prefab_variant_load(s: &str) -> Result<String, String> {
         .map_err(e)
 }
 
-/// A level variant with every kind of difference (ADR-7823): an override, a component added and
-/// one removed, a record edit, an added and a removed entity, a resource set and one dropped.
+/// A level variant with every kind of difference (ADR-7823): an override (with a `via` path,
+/// ADR-12507), a component added and one removed, a record edit, an added and a removed entity, a
+/// resource set and one dropped.
 fn level_variant_fixture() -> String {
     let base = Guid::from_u128(0x3f7a_1c2e_8b64_4a35_9d20_6f1e_2b3c_4d5b);
     let gate = Guid::from_u128(0x9b2e_6f0a_1e42_4c11_8d5a_3c2f_7e10_d0ab);
@@ -59,7 +61,7 @@ fn level_variant_fixture() -> String {
         r#"LevelVariant(
     format_version: {version},
     base: "asset:{base}",
-    overrides: [(target: "{gate}", component: "regia_scene::transform::Transform", path: ".translation", value: (5.0, 0.0, 0.0))],
+    overrides: [(target: "{gate}", component: "regia_scene::transform::Transform", path: ".translation", value: (5.0, 0.0, 0.0), via: ["{crate_id}"])],
     added_components: [(target: "{gate}", component: "game::Flicker", value: (rate: 2.5))],
     removed_components: [(target: "{gate}", component: "game::Tags")],
     record_edits: [(target: "{gate}", field: "name", value: Some("Night gate"))],

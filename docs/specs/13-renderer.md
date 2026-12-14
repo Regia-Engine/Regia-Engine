@@ -12,7 +12,7 @@
 |---|---|
 | Windows | Vulkan → DX12 (DX12 only when Vulkan has no hardware adapter; ADR-201) |
 | Linux | Vulkan |
-| macOS (testing only, ADR-264; release deferred, ADR-009) | Metal |
+| macOS (a shipping platform, ADR-8821: Apple Silicon, macOS 13 or later; `crates/regia_render/src/platform/macos.rs`) | Metal |
 | Android | Vulkan (required; no GL fallback) |
 
 - `RenderDevice` resource wraps `wgpu::Device` + `Queue` + adapter info + `Capabilities` (features and
@@ -636,7 +636,7 @@ The ownership and resize/cache audit is recorded in ADR-8065.
   `.bake.ron` description (one sun; a format change). Built (ADR-7818): `.bake.ron` v3 lists up to four suns
   (`suns: [..]`; the first is the scene's sun, the rest `PtScene::extra_suns`), so bakes from a description take
   every sun; v0-v2 `sun` migrates to a one-element list in memory and on disk (`regia upgrade-project`), byte-identical
-  bakes; still one sun: the level export (`level.export_bake`) and the editor's bake panel. Built (ADR-10214): on Desktop
+  bakes. The level export (`level.export_bake`) and the editor's bake panel write every drawn sun (ADR-10204). Built (ADR-10214): on Desktop
   High and Ultra (`RenderProfile::extra_directional_shadows` = 1; 0 elsewhere) the first casting extra light gets two
   orthographic cascades (2048², to 30 m and 200 m) in the shared local shadow atlas, read by the forward,
   visibility-buffer resolve, terrain ground, grass and scatter impostors (which now shade the extra lights); water
@@ -943,3 +943,50 @@ extraction can call `FrameRenderer::publish_texture_streaming_policy` with the s
 Publication applies known adapter and memory-pressure limits. Frame begin uses the extracted
 scene policy and advances the upload and backoff counters. Agent controls are
 `render.get_texture_streaming_policy` and `render.set_texture_streaming_policy`.
+
+## Live-menu quality and budgeted uploads (ADR-11293, v0.9 change)
+
+The opt-in `regia_framework::auto_quality::menu_runtime::MenuQuality` policy measures real,
+warmed menu scene frames, in four five-second windows. It replaces the optional offscreen
+confirmation probe for hosts that install it; hosts without it keep the GPU table/three-second
+probe behavior. The host marks menu/match/inactive phases, actual scene readiness and installed
+content ceiling. Automatic decisions never override player presets or packaged profile selection.
+Median wall time controls the target and median fresh GPU time chooses whether reducing pixels
+can help: aim for 60 fps, with a 40 fps fallback and 75% menu scale floor. Existing lower scales
+are preserved; tier reductions also carry the cheaper tier's default scale where lower.
+
+A GPU name/PCI identity/driver or physical-output change restarts automatic evaluation; saved
+matching menu results are adopted. Sustained match windows above 50 ms median queue cheaper
+presets, consumed when leaving the match before another starts. No preset switch occurs in a
+match. Existing settings/probe diagnostics carry the result without changing a frozen format.
+
+`regia_render::menu_upload::MenuUploadRamp` filters the borrowed `FrameScene` at prepare,
+under configurable byte, mesh-count and material-count budgets. Payload accounting covers RGBA,
+compressed mip and graph textures, vertices, indices and secondary UVs. A single oversize draw
+can land alone; already admitted draws stay. Four slow-frame backoffs are followed by one
+admission frame, bounding starvation. Warm workers and explicit blocking scopes bypass live
+admission. `FrameRenderer::configure_menu_uploads` connects this to `render_into`; ECS hosts
+with `MenuQuality` configure `RuntimeRenderer` automatically. Callers rebuild the full draw
+list each frame and reset admitted stable keys after a map/cache/device replacement. The
+budget is per call/view, independent of the existing pipeline and mesh `FrameLoadBudget`.
+The renderer seeds admission from its actual caches, so warm handoff draws resident payloads
+immediately and evicted payloads spend the budget again.
+The borrowed-scene filter is the prepare seam for a later R66 ActiveFrame (absent from the v0.8 base).
+
+Agent diagnostics extend `quality.get_detected` with `menu` and `menu_upload`;
+`quality.detect` also requests a live rebench. Details and deterministic checks:
+`book/agents/menu-quality.md`. No new agent methods, error codes, dependencies or image goldens.
+
+### Browser game bring-up prerequisite (ADR-11302, proposed)
+
+The owner requested games in browsers on 2026-11-27. An explicit browser backend
+set opens wgpu WebGPU plus WebGL2, without changing any native row in § 2. The
+browser platform seam never queries native driver/process facilities. Existing
+wgpu webgl and single-thread, non-atomic Send/Sync compatibility features permit
+compilation of ECS GPU resources. They do not implement a worker ownership model.
+
+This backend selection is not renderer acceptance: the native compute/storage
+minimum in § 2 cannot run on WebGL2. A capability-selected low raster path and
+asynchronous adapter/device startup are still required. The implementation audit
+is in `docs/plans/web-games/bringup-audit.md`; spec 141 on the web-games-spec lane
+sets the fuller proposed browser contract. No native golden or minimum is relaxed.

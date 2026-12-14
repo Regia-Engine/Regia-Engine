@@ -41,6 +41,11 @@ Just before it exits, the editor prints the exit line:
 `cause` is `agent.shutdown`, `quit.request`, `signal`, `exit_after_frames` or `parent_exit`. The exit status is 0,
 or 1 when a document with edits could not be saved (`failed` says which and why).
 
+A `--project` that does not open (it needs an upgrade, needs a newer engine, or is refused) ends the editor before
+the ready line with exit status 2 and `regia-editor: --project did not open: <code>: …` on stderr, where `<code>` is
+one of the upgrade error codes in [editor-autosave.md](editor-autosave.md) (`upgrade_required` when the project only
+needs a confirmed upgrade). The headless editor never migrates a project: run `regia upgrade-project --write` first.
+
 ## Ending a headless editor
 
 | How | What is saved | Exit |

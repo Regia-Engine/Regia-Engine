@@ -1023,10 +1023,20 @@ fn generate_set(
                 .map_err(|e| {
                     unreadable = true;
                     unreadable_meta.get_or_insert_with(|| meta_path.clone());
-                    warnings.push(format!(
-                        "{}: existing .meta ignored ({e}); the cook's defaults apply",
-                        member.path.display()
-                    ));
+                    // A write run skips the member (its material write is deferred, see
+                    // below); saying the cook's defaults apply there contradicts the
+                    // "material not written" warning (fixrev4-asset-owners-k).
+                    warnings.push(if write_members {
+                        format!(
+                            "{}: existing .meta ignored ({e}); member skipped, fix it and rerun",
+                            member.path.display()
+                        )
+                    } else {
+                        format!(
+                            "{}: existing .meta ignored ({e}); the cook's defaults apply",
+                            member.path.display()
+                        )
+                    });
                 })
                 .ok()
         });
@@ -1187,9 +1197,14 @@ fn write_new_atomic(path: &Path, bytes: &[u8]) -> Result<bool, TextureSetError> 
             .create_new(true)
             .open(path)
         {
-            Ok(mut file) => {
-                if let Err(e) = file.write_all(bytes) {
-                    drop(file);
+            Ok(file) => {
+                // The file closes at the end of its block, before the cleanup (a block, not `drop`:
+                // on wasm32 `File` has no `Drop` impl and clippy's `drop_non_drop` rejects the call).
+                let written = {
+                    let mut file = file;
+                    file.write_all(bytes)
+                };
+                if let Err(e) = written {
                     let _ = std::fs::remove_file(path);
                     return Err(io_error(path, &e));
                 }
@@ -1450,6 +1465,21 @@ mod tests {
         assert!(
             out[0].warnings.iter().any(|w| w.contains("material not written")),
             "{:?}",
+            out[0].warnings
+        );
+        // fixrev4-asset-owners-k: in a write run the member is skipped, not defaulted —
+        // the "defaults apply" wording is only right for a dry run.
+        assert!(
+            out[0].warnings.iter().any(|w| w.contains("member skipped")),
+            "{:?}",
+            out[0].warnings
+        );
+        assert!(
+            !out[0]
+                .warnings
+                .iter()
+                .any(|w| w.contains("the cook's defaults apply")),
+            "a write run skips the member instead of applying defaults: {:?}",
             out[0].warnings
         );
         assert_eq!(std::fs::read(&normal_meta).expect("read"), b"garbage");

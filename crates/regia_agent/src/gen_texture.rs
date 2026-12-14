@@ -201,6 +201,24 @@ mod tests {
         assert_eq!(sq["terrain_rect"]["world_depth"], sq["terrain"]["world_width"]);
     }
 
+    /// Review (ADR-10620): a finite spacing whose `(side − 1) · spacing` is not a finite world
+    /// extent used to make `terrain` null on a rectangle and still return the mesh. `terrain_rect`
+    /// is now always serialized, and a non-finite extent becomes JSON null inside a successful
+    /// answer (`world_width` and `world_depth` null; the schema says numbers). That must be
+    /// `gen_invalid_input`. A square grid hits the same `json!` path; the refusal belongs in
+    /// `to_terrain_rect`, which both answers share.
+    #[test]
+    fn a_huge_spacing_on_a_rectangle_is_an_error_not_a_panic() {
+        let caught = std::panic::catch_unwind(|| {
+            gen_heightfield(&json!({
+                "recipe": { "width": 9, "height": 5, "spacing": 1.0e38 }
+            }))
+        });
+        let out = caught.expect("gen.heightfield panicked on a finite rectangular spacing");
+        let err = out.expect_err("a non-finite world extent is refused");
+        assert_eq!(code(&err), "gen_invalid_input", "{err:?}");
+    }
+
     #[test]
     fn every_error_code_is_in_the_contract() {
         let texture_cases = [

@@ -15,14 +15,19 @@
 //! control targets, so `editor.undo` and Ctrl+Z restore the previous pose hash exactly.
 //!
 //! The working pose is never written into level entities (spec 104 § 7). Agent methods
-//! (`riggraph.*`, [`agent`]) drive this same state headless.
+//! (`riggraph.*`, [`agent`]) drive this same state headless. [`viewport`] places the
+//! controls in the level as pickable gizmos; [`key`] keys the working pose into a clip.
 
 pub mod agent;
 #[cfg(test)]
 mod agent_tests;
+pub mod key;
 pub mod panel;
 #[cfg(test)]
 mod tests;
+pub mod viewport;
+#[cfg(test)]
+mod viewport_tests;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -249,6 +254,8 @@ pub struct RigGraphEditor {
     pub toast: String,
     /// Panel view state (path field, view axis, last canvas mapping).
     pub ui: panel::PanelState,
+    /// The level-viewport posing tool's view state (on/off, where the rig stands).
+    pub viewport: viewport::ViewportPosing,
 }
 
 impl RigGraphEditor {
@@ -958,6 +965,49 @@ pub fn save_preset(world: &mut World, name: &str) -> Result<(), RigPanelError> {
             doc.poses.push(preset);
         }
         editor.recompile();
+        editor.revision += 1;
+        before
+    };
+    commit(world, &format!("save preset {name}"), before);
+    Ok(())
+}
+
+/// Adds `preset` (captured elsewhere, e.g. from a clip by the pose library) to the open
+/// document's presets. One undo entry; the document becomes dirty.
+///
+/// # Errors
+///
+/// `rig_not_open`; `bad_setting` for an empty name; `duplicate_pose` when a preset of that name
+/// exists; a Rig Graph compile error (such as `unknown_joint`) when the preset breaks compilation
+/// against the open document's skeleton.
+pub fn add_preset(world: &mut World, mut preset: PosePreset) -> Result<(), RigPanelError> {
+    preset.name = preset.name.trim().to_string();
+    let name = preset.name.clone();
+    let before = {
+        let mut guard = editor_mut(world);
+        let editor = &mut *guard;
+        let before = editor.snapshot().ok_or_else(not_open)?;
+        if name.is_empty() {
+            return Err(RigPanelError::new("bad_setting", "a preset needs a name"));
+        }
+        if before.doc.poses.iter().any(|p| p.name == name) {
+            return Err(RigPanelError::new(
+                "duplicate_pose",
+                format!("a preset named {name:?} exists"),
+            ));
+        }
+        let had_error = editor.compile_error.is_some();
+        if let Some(doc) = editor.doc.as_mut() {
+            doc.poses.push(preset);
+        }
+        editor.recompile();
+        if !had_error && let Some((code, message)) = editor.compile_error.clone() {
+            if let Some(doc) = editor.doc.as_mut() {
+                doc.poses.pop();
+            }
+            editor.recompile();
+            return Err(RigPanelError::new(&code, message));
+        }
         editor.revision += 1;
         before
     };

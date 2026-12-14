@@ -448,6 +448,30 @@ impl ModWorld for EcsModWorld<'_> {
             self.world.entities().len() as u64
         }
     }
+
+    fn metadata(&mut self, entity: u64, key: &str) -> Option<ScriptValue> {
+        use regia_scene::entity_data::{EntityMetadata, MetadataValue};
+        let entity = self.entity(entity)?;
+        let value = self.world.get::<EntityMetadata>(entity)?.get(key)?;
+        Some(match value {
+            MetadataValue::Bool(b) => ScriptValue::Bool(*b),
+            // Lua 5.1 numbers are doubles: integers past 2^53 lose their low bits.
+            MetadataValue::Int(i) => ScriptValue::Number(*i as f64),
+            MetadataValue::Float(f) => ScriptValue::Number(*f),
+            MetadataValue::Text(s) => ScriptValue::String(s.clone()),
+            MetadataValue::Vec3(v) => ScriptValue::Vec3([v.x, v.y, v.z]),
+        })
+    }
+
+    fn metadata_keys(&mut self, entity: u64) -> Vec<String> {
+        let Some(entity) = self.entity(entity) else {
+            return Vec::new();
+        };
+        self.world
+            .get::<regia_scene::entity_data::EntityMetadata>(entity)
+            .map(|metadata| metadata.keys().map(str::to_owned).collect())
+            .unwrap_or_default()
+    }
 }
 
 impl EcsModWorld<'_> {

@@ -22,6 +22,7 @@
 pub mod anim;
 pub mod echo;
 pub mod geom;
+pub mod phys_history;
 pub mod window;
 
 use std::cell::{OnceCell, RefCell};

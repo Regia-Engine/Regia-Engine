@@ -2,6 +2,9 @@
 //! UI layout live reload (`docs/specs/12-assets.md` § 8): editing a `.ui.ron` on disk updates the
 //! [`UiLibrary`] template and respawns every root spawned from it, keeping the root's settings,
 //! within one second. A file that does not parse keeps the old layout and the live root.
+// `regia_asset::hot_reload` (the file watcher) is not built on Android, so neither is this test
+// (`cargo ndk -t arm64-v8a check --workspace --tests`, v09-owed-runs-android-1 leftover v09-po-and1-03).
+#![cfg(not(target_os = "android"))]
 
 use std::path::Path;
 use std::time::{Duration, Instant};

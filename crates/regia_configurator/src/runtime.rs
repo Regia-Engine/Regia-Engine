@@ -436,6 +436,33 @@ pub struct ZoneLook {
     pub finishes: Vec<String>,
 }
 
+fn unit_scale() -> [f32; 3] {
+    [1.0, 1.0, 1.0]
+}
+
+fn is_unit_scale(s: &[f32; 3]) -> bool {
+    *s == [1.0, 1.0, 1.0]
+}
+
+/// A part parameter clamped to the range declared by its kit part (spec 42 § 5.3).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ClampedParam {
+    /// The recipe part instance.
+    pub instance_id: String,
+    /// The parameter name.
+    pub param: String,
+    /// The value requested by the recipe or drive.
+    pub requested: f64,
+    /// The value after clamping to `[min, max]`.
+    pub clamped: f64,
+    /// The lower bound declared by the kit part, when set.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min: Option<f64>,
+    /// The upper bound declared by the kit part, when set.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max: Option<f64>,
+}
+
 /// One part of a [`Look`].
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct PartLook {
@@ -449,6 +476,15 @@ pub struct PartLook {
     pub glb: Option<String>,
     /// The node in the glTF file.
     pub node: Option<String>,
+    /// Resolved numeric part parameters after range clamping (spec 42 § 5.3).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub params: BTreeMap<String, f64>,
+    /// Morph target weights to blend on the CPU at pick time (spec 42 § 5.3).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub morph_weights: BTreeMap<String, f32>,
+    /// Per-axis scale factor `[x, y, z]` from `bone_scale` parameters (spec 42 § 5.3).
+    #[serde(default = "unit_scale", skip_serializing_if = "is_unit_scale")]
+    pub bone_scale: [f32; 3],
 }
 
 /// One gem slot of a [`Look`].
@@ -487,6 +523,9 @@ pub struct Look {
     /// `group=label` picks the recipe drives but nothing maps (no material, no map entry), and
     /// parts or cuts no loaded kit has; a viewer shows its fallback for them.
     pub unmapped: Vec<String>,
+    /// Part parameters clamped to their kit ranges (spec 42 § 5.3).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub clamped_params: Vec<ClampedParam>,
 }
 
 /// What [`Configurator::build`] needs besides the picks.
@@ -1224,12 +1263,115 @@ impl Configurator {
             if found.is_none() && !self.content.kits.is_empty() {
                 look.unmapped.push(format!("part:{part_ref}"));
             }
+            let mut raw_params: BTreeMap<String, f64> = BTreeMap::new();
+            for (k, v) in &p.params {
+                let resolved = match v {
+                    Value::Number(n) => n.as_f64(),
+                    Value::String(s) => s
+                        .strip_prefix('$')
+                        .and_then(|name| look.values.get(name).copied()),
+                    _ => None,
+                };
+                if let Some(x) = resolved.filter(|x| x.is_finite()) {
+                    raw_params.insert(k.clone(), x);
+                }
+            }
+            let mut params = raw_params.clone();
+            let mut morph_weights = BTreeMap::new();
+            let mut bone_scale = unit_scale();
+            if let Some((_, kit_part)) = found {
+                for kp in &kit_part.params {
+                    let requested = raw_params.get(&kp.name).copied().unwrap_or(kp.default);
+                    let requested = if requested.is_finite() {
+                        requested
+                    } else {
+                        kp.default
+                    };
+                    let mut clamped = requested;
+                    if let Some(lo) = kp.min.filter(|v| v.is_finite()) {
+                        clamped = clamped.max(lo);
+                    }
+                    if let Some(hi) = kp.max.filter(|v| v.is_finite()) {
+                        clamped = clamped.min(hi);
+                    }
+                    if (clamped - requested).abs() > 1e-12 {
+                        look.clamped_params.push(ClampedParam {
+                            instance_id: p.instance_id.clone(),
+                            param: kp.name.clone(),
+                            requested,
+                            clamped,
+                            min: kp.min,
+                            max: kp.max,
+                        });
+                    }
+                    params.insert(kp.name.clone(), clamped);
+                    match kp.realized_by.as_str() {
+                        "morph" => {
+                            let target = kp.target.as_deref().filter(|s| !s.is_empty()).unwrap_or(&kp.name);
+                            let weight = if (clamped - kp.default).abs() <= 1e-12 {
+                                0.0_f32
+                            } else if clamped > kp.default {
+                                let denom = kp
+                                    .max
+                                    .filter(|&m| m.is_finite() && m > kp.default)
+                                    .map_or(1.0, |m| m - kp.default);
+                                ((clamped - kp.default) / denom) as f32
+                            } else {
+                                let denom = kp
+                                    .min
+                                    .filter(|&m| m.is_finite() && m < kp.default)
+                                    .map_or(1.0, |m| kp.default - m);
+                                ((clamped - kp.default) / denom) as f32
+                            };
+                            if weight.is_finite() && weight.abs() > 1e-6 {
+                                morph_weights.insert(target.to_string(), weight);
+                            }
+                        }
+                        "bone_scale" => {
+                            let ratio = if kp.default.is_finite() && kp.default.abs() > 1e-9 {
+                                (clamped / kp.default) as f32
+                            } else {
+                                clamped as f32
+                            };
+                            if ratio.is_finite() && ratio > 0.0 {
+                                let axis = kp.target.as_deref().unwrap_or("uniform").to_ascii_lowercase();
+                                match axis.as_str() {
+                                    "x" | "scale_x" => bone_scale[0] *= ratio,
+                                    "y" | "scale_y" => bone_scale[1] *= ratio,
+                                    "z" | "scale_z" => bone_scale[2] *= ratio,
+                                    "xy" | "scale_xy" => {
+                                        bone_scale[0] *= ratio;
+                                        bone_scale[1] *= ratio;
+                                    }
+                                    "xz" | "scale_xz" => {
+                                        bone_scale[0] *= ratio;
+                                        bone_scale[2] *= ratio;
+                                    }
+                                    "yz" | "scale_yz" => {
+                                        bone_scale[1] *= ratio;
+                                        bone_scale[2] *= ratio;
+                                    }
+                                    _ => {
+                                        bone_scale[0] *= ratio;
+                                        bone_scale[1] *= ratio;
+                                        bone_scale[2] *= ratio;
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
             look.parts.push(PartLook {
                 instance_id: p.instance_id.clone(),
                 kind: found.map(|(_, k)| k.kind.clone()),
                 glb: found.and_then(|(_, k)| k.glb.clone()),
                 node: found.and_then(|(_, k)| k.node.clone()),
                 part_ref,
+                params,
+                morph_weights,
+                bone_scale,
             });
         }
         for slot in &recipe.gem_slots {
@@ -1299,14 +1441,11 @@ impl Configurator {
             .build_id
             .clone()
             .unwrap_or_else(|| id_from_hash(&build_hash));
-        // spec 42 § 3.2: an incomplete listing carries the caveat in the build's resolution
-        // reasons (next to any refusals); it is not a refusal — the build can be orderable.
-        let mut resolution = self.resolve().to_build_json();
-        if product.is_incomplete()
-            && let Some(reasons) = resolution["reasons"].as_array_mut()
-        {
-            reasons.push(json!({ "code": crate::resolve::BUILD_CAVEAT_INCOMPLETE }));
-        }
+        // spec 42 § 3.2: an incomplete listing records `BUILD_CAVEAT_INCOMPLETE` on the
+        // resolution's caveat side channel (ADR-11555), and `to_build_json()` emits it in
+        // `resolution.reasons` (next to any refusals); it is not a refusal — the build can be
+        // orderable.
+        let resolution = self.resolve().to_build_json();
         let build = json!({
             "schema": "jewelry.build/1",
             "build_id": build_id,
@@ -1728,5 +1867,128 @@ mod tests {
             (k.focal_length_mm, k.sensor_mm, k.focus_distance_mm, k.f_stop),
             (100.0, 36.0, 60.0, 11.0)
         );
+    }
+
+    #[test]
+    fn part_params_map_to_morph_weights_bone_scale_and_clamped_report() {
+        let product = ProductRecord::from_value(json!({
+            "schema": "jewelry.option_graph/1",
+            "product_key": "house-a/pin",
+            "title": "Pin",
+            "status": "orderable",
+            "snapshot_id": "2026-11-29-000000000000",
+            "cart": {"platform": "test", "mode": "shopify_lines"},
+            "axes": [{
+                "group": "Length",
+                "kind": "size",
+                "values": [
+                    {"value_key": "Length=Short", "label": "Short", "available": true},
+                    {"value_key": "Length=Long", "label": "Long", "available": true},
+                    {"value_key": "Length=Oversize", "label": "Oversize", "available": true}
+                ]
+            }],
+            "variants": [
+                {"variant_key": "1000", "sku": "S0", "picks": {"Length": "Short"}},
+                {"variant_key": "1001", "sku": "S1", "picks": {"Length": "Long"}},
+                {"variant_key": "1002", "sku": "S2", "picks": {"Length": "Oversize"}}
+            ],
+            "addons": []
+        }))
+        .expect("product");
+        let recipe = Recipe::from_value(json!({
+            "schema": "jewelry.piece_recipe/1",
+            "house": "house-a",
+            "design_key": "house-a/pin",
+            "values": {"post_len": 6.0, "flare_mm": 3.0},
+            "parts": [{
+                "instance_id": "p0",
+                "part_ref": "shared/post@1",
+                "params": {"length_mm": "$post_len", "flare_mm": "$flare_mm"}
+            }],
+            "drives": [
+                {
+                    "group": "Length",
+                    "to": {"value": "post_len", "map": {"Short": 6.0, "Long": 9.0, "Oversize": 20.0}}
+                },
+                {
+                    "group": "Length",
+                    "to": {"value": "flare_mm", "map": {"Short": 3.0, "Long": 4.0, "Oversize": 7.0}}
+                }
+            ]
+        }))
+        .expect("recipe");
+        let kit = crate::content::PartKit::from_json(
+            br#"{
+                "schema": "jewelry.part_kit/1",
+                "kit_id": "shared",
+                "kit_version": 1,
+                "house": "shared",
+                "parts": [{
+                    "part_id": "post",
+                    "kind": "post",
+                    "params": [
+                        {
+                            "name": "length_mm",
+                            "default": 6.0,
+                            "min": 4.0,
+                            "max": 12.0,
+                            "realized_by": "bone_scale",
+                            "target": "z"
+                        },
+                        {
+                            "name": "flare_mm",
+                            "default": 3.0,
+                            "min": 2.0,
+                            "max": 5.0,
+                            "realized_by": "morph",
+                            "target": "flare"
+                        }
+                    ]
+                }]
+            }"#,
+        )
+        .expect("kit");
+        let mut config = Configurator::open(
+            ProductContent {
+                product,
+                recipe: Some(recipe),
+                kits: vec![kit],
+                library: None,
+                read: Vec::new(),
+            },
+            Tenant::new("house:house-a", Vec::new()),
+        )
+        .expect("open");
+
+        // Default ("Short"): scale 1, no morph weight, nothing clamped.
+        let look = config.look();
+        assert_eq!(look.parts[0].bone_scale, [1.0, 1.0, 1.0]);
+        assert!(look.parts[0].morph_weights.is_empty());
+        assert!(look.clamped_params.is_empty());
+
+        // In-range ("Long"): z scale = 9/6 = 1.5, morph weight = (4 - 3)/(5 - 3) = 0.5.
+        config
+            .set_pick("Length", Some(Pick::One("Long".into())), SetMode::Strict)
+            .expect("long");
+        let look = config.look();
+        assert_eq!(look.parts[0].bone_scale, [1.0, 1.0, 1.5]);
+        assert!((look.parts[0].morph_weights["flare"] - 0.5).abs() < 1e-6);
+        assert!(look.clamped_params.is_empty());
+
+        // Out-of-range ("Oversize"): clamped to 12.0 (z scale = 2.0) and 5.0 (morph weight = 1.0),
+        // with both clamps reported.
+        config
+            .set_pick("Length", Some(Pick::One("Oversize".into())), SetMode::Strict)
+            .expect("oversize");
+        let look = config.look();
+        assert_eq!(look.parts[0].bone_scale, [1.0, 1.0, 2.0]);
+        assert!((look.parts[0].morph_weights["flare"] - 1.0).abs() < 1e-6);
+        assert_eq!(look.clamped_params.len(), 2);
+        assert_eq!(look.clamped_params[0].param, "length_mm");
+        assert_eq!(look.clamped_params[0].requested, 20.0);
+        assert_eq!(look.clamped_params[0].clamped, 12.0);
+        assert_eq!(look.clamped_params[1].param, "flare_mm");
+        assert_eq!(look.clamped_params[1].requested, 7.0);
+        assert_eq!(look.clamped_params[1].clamped, 5.0);
     }
 }

@@ -11,8 +11,8 @@ use serde_json::{Value, json};
 
 use crate::ui_designer::{DesignerError, UiDesign, UiDesigner, path_string, resolve_node};
 use crate::ui_designer_component::{
-    Exposed, assets_root, instances, make_component, palette_components, resolve_instance,
-    set_instance_param, set_instance_slot,
+    CopyGeneratedMode, CopyGeneratedRequest, Exposed, assets_root, copy_generated_to_document, instances,
+    make_component, palette_components, resolve_instance, set_instance_param, set_instance_slot,
 };
 use crate::viewport_agent::Handler;
 
@@ -30,6 +30,9 @@ pub const COMPONENT_ERROR_CODES: [&str; 10] = [
     "ui_designer_dirty",
     "ui_designer_unknown_slot",
 ];
+
+/// Additional error codes returned by `editor.ui_designer_copy_to_document` (SP-37).
+pub const COPY_GENERATED_ERROR_CODES: [&str; 1] = ["ui_designer_not_generated"];
 
 fn rpc(e: DesignerError) -> RpcError {
     let (code, hint) = match e.code {
@@ -62,6 +65,10 @@ fn rpc(e: DesignerError) -> RpcError {
         "dirty" => (
             INVALID_PARAMS,
             "save the component with editor.ui_designer_save (or undo its edits) before returning",
+        ),
+        "not_generated" => (
+            INVALID_PARAMS,
+            "pass a component instance (`use`) or repeat host (`repeat`) node; editor.ui_designer_state lists the tree",
         ),
         "io" => (INTERNAL_ERROR, "check the path and its permissions"),
         _ => (INVALID_PARAMS, "the message names the field; nothing was changed"),
@@ -230,6 +237,78 @@ fn list(world: &mut World, _params: &Value) -> Result<Value, RpcError> {
     }))
 }
 
+fn opt_usize_param(params: &Value, key: &str) -> Result<Option<usize>, RpcError> {
+    match params.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .map(Some)
+            .ok_or_else(|| {
+                rpc(DesignerError::new(
+                    "bad_value",
+                    format!("`{key}` must be a non-negative integer"),
+                ))
+            }),
+    }
+}
+
+fn opt_str_param<'a>(params: &'a Value, key: &str) -> Result<Option<&'a str>, RpcError> {
+    match params.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.as_str())),
+        Some(_) => Err(rpc(DesignerError::new(
+            "bad_value",
+            format!("`{key}` must be a string"),
+        ))),
+    }
+}
+
+/// `editor.ui_designer_copy_to_document`.
+fn copy_to_document(world: &mut World, params: &Value) -> Result<Value, RpcError> {
+    let doc = doc(world)?;
+    let node = resolve_node(&doc.file().root, str_param(params, "node")?).map_err(rpc)?;
+    let child = opt_str_param(params, "child")?.map(str::to_owned);
+    let item = opt_usize_param(params, "item")?;
+    let mode = match opt_str_param(params, "mode")? {
+        None | Some("replace") => CopyGeneratedMode::Replace,
+        Some("copy") => CopyGeneratedMode::Copy,
+        Some(other) => {
+            return Err(rpc(DesignerError::new(
+                "bad_value",
+                format!("mode {other:?} is not \"replace\" or \"copy\""),
+            )));
+        }
+    };
+    let parent = match opt_str_param(params, "parent")? {
+        Some(p) => Some(resolve_node(&doc.file().root, p).map_err(rpc)?),
+        None => None,
+    };
+    let index = opt_usize_param(params, "index")?;
+    let copied = copy_generated_to_document(
+        doc,
+        &CopyGeneratedRequest {
+            node,
+            child,
+            item,
+            mode,
+            parent,
+            index,
+        },
+    )
+    .map_err(rpc)?;
+    Ok(json!({
+        "kind": copied.kind,
+        "node": path_string(&copied.node),
+        "nodes": copied.nodes.iter().map(|p| path_string(p)).collect::<Vec<_>>(),
+        "count": copied.count,
+        "warnings": copied.warnings,
+        "revision": doc.revision(),
+        "undo": doc.undo_len(),
+        "redo": doc.redo_len(),
+    }))
+}
+
 const NODE: ParamSchema = ParamSchema {
     name: "node",
     kind: "string",
@@ -365,6 +444,53 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
             },
             list as Handler,
         ),
+        (
+            MethodSchema {
+                name: "editor.ui_designer_copy_to_document",
+                tool: "ui_designer_copy_to_document",
+                description: "Copy generated children of a component instance (`use`) or repeat host (`repeat`) \
+                    into the open UI document as ordinary editable nodes in one undo step (SP-37). Default \
+                    mode `replace` materializes the generator in place (undo restores the generated state); \
+                    mode `copy` inserts standalone copied node(s) while leaving the generator intact.",
+                params: &[
+                    NODE,
+                    ParamSchema {
+                        name: "child",
+                        kind: "string",
+                        required: false,
+                        description: "Optional relative path (\"/0\", \"/0/1\") or \"#name\" of a generated child inside the expanded component or chosen repeat item.",
+                    },
+                    ParamSchema {
+                        name: "item",
+                        kind: "integer",
+                        required: false,
+                        description: "For a repeat host: 0-based sample item index to select (`replace`) or copy (`copy`).",
+                    },
+                    ParamSchema {
+                        name: "mode",
+                        kind: "string",
+                        required: false,
+                        description: "\"replace\" (default: materialize the generator in place) or \"copy\" (insert ordinary copy while keeping the generator).",
+                    },
+                    ParamSchema {
+                        name: "parent",
+                        kind: "string",
+                        required: false,
+                        description: "Destination parent path or \"#name\" in `copy` mode (defaults to the generator's parent).",
+                    },
+                    ParamSchema {
+                        name: "index",
+                        kind: "integer",
+                        required: false,
+                        description: "Insertion index in `copy` mode (defaults to right after the generator).",
+                    },
+                ],
+                result: "{ kind, node, nodes, count, warnings, revision, undo, redo }",
+                mutating: true,
+                permission: Permission::EditScene,
+            },
+            copy_to_document as Handler,
+        ),
     ]
 }
 
@@ -431,7 +557,10 @@ mod tests {
                 schema.name
             );
         }
-        for c in COMPONENT_ERROR_CODES {
+        for c in COMPONENT_ERROR_CODES
+            .iter()
+            .chain(COPY_GENERATED_ERROR_CODES.iter())
+        {
             assert!(
                 c.bytes()
                     .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_'),
@@ -613,6 +742,235 @@ mod tests {
         let expected: std::collections::BTreeSet<String> =
             COMPONENT_ERROR_CODES.iter().map(|c| (*c).to_owned()).collect();
         assert_eq!(seen, expected);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// SP-37: copying generated component and repeat children into the document turns them into
+    /// ordinary editable nodes in one undo step; undo/redo restores the generated state; save/load
+    /// round-trips.
+    #[test]
+    fn copy_to_document_materializes_component_and_repeat_with_undo_redo_and_save_roundtrip() {
+        let dir = project();
+        let ui = dir.join("assets/ui");
+        let doc_path = ui.join("generated.ui.ron");
+        let initial = r##"(
+    version: 12,
+    root: (
+        name: "Hud",
+        children: [
+            (use: "ui/bar.ui.ron", name: "P1", params: {"label": "Hero"}),
+            (
+                name: "Rows",
+                repeat: (source: "InventoryVm.items", key: "id"),
+                children: [
+                    (
+                        name: "Row",
+                        children: [
+                            (name: "Title", text: (spans: ["-"]), bindings: [(source: ".name")]),
+                        ],
+                    ),
+                ],
+            ),
+            (name: "Plain", text: (spans: ["Static"])),
+        ],
+    ),
+)
+"##;
+        std::fs::write(&doc_path, initial).expect("write generated doc");
+        let mut app = regia_app::App::new();
+        let w = app.world_mut();
+        designer(w).open(&doc_path).expect("open");
+        {
+            let d = designer(w).doc_mut().expect("doc");
+            d.preview.repeat_count = 2;
+            d.preview
+                .samples
+                .insert("InventoryVm.items[0].name".into(), "Sword".into());
+            d.preview
+                .samples
+                .insert("InventoryVm.items[1].name".into(), "Shield".into());
+        }
+
+        // Plain node is refused as not generated.
+        let err = call(
+            w,
+            "editor.ui_designer_copy_to_document",
+            json!({ "node": "#Plain" }),
+        )
+        .expect_err("plain node");
+        assert_eq!(code(&err), "ui_designer_not_generated");
+
+        // Mode "copy" copies a single generated component child alongside the instance.
+        let copied_single = call(
+            w,
+            "editor.ui_designer_copy_to_document",
+            json!({ "node": "#P1", "child": "#Label", "mode": "copy" }),
+        )
+        .expect("copy single generated child");
+        assert_eq!(copied_single["kind"], "component");
+        assert_eq!(copied_single["node"], "/1");
+        assert_eq!(
+            designer(w).doc().expect("doc").file().root.children[0]
+                .use_component
+                .as_deref(),
+            Some("ui/bar.ui.ron"),
+            "copy mode keeps the original component instance"
+        );
+        assert_eq!(
+            designer(w).doc().expect("doc").file().root.children[1]
+                .name
+                .as_deref(),
+            Some("Label")
+        );
+        designer(w)
+            .doc_mut()
+            .expect("doc")
+            .undo()
+            .expect("undo copy single");
+        assert_eq!(designer(w).doc().expect("doc").file().root.children.len(), 3);
+
+        // Default mode ("replace") materializes the component instance and selects the target child.
+        let before_comp = designer(w).doc().expect("doc").file().clone();
+        let mat = call(
+            w,
+            "editor.ui_designer_copy_to_document",
+            json!({ "node": "#P1", "child": "#Label" }),
+        )
+        .expect("materialize component");
+        assert_eq!(mat["kind"], "component");
+        assert_eq!(mat["node"], "/0/0");
+        assert_eq!(mat["undo"], 1);
+        {
+            let d = designer(w).doc().expect("doc");
+            assert_eq!(d.selection.as_deref(), Some(&[0, 0][..]));
+            let p1 = &d.file().root.children[0];
+            assert!(p1.use_component.is_none(), "instance is now an ordinary node");
+            assert_eq!(p1.name.as_deref(), Some("P1"));
+            assert_eq!(p1.children[0].name.as_deref(), Some("Label"));
+            assert_eq!(
+                p1.children[0].text.as_ref().expect("text").spans,
+                vec![regia_ui::authoring::TextSpanDef::Lit("Hero".into())]
+            );
+        }
+        // The copied child is now ordinary and editable.
+        designer(w)
+            .doc_mut()
+            .expect("doc")
+            .apply(crate::ui_designer::DesignOp::Set {
+                node: vec![0, 0],
+                key: "text".into(),
+                value: json!("Edited Hero"),
+            })
+            .expect("edit copied child");
+        designer(w)
+            .doc_mut()
+            .expect("doc")
+            .undo()
+            .expect("undo text edit");
+        designer(w)
+            .doc_mut()
+            .expect("doc")
+            .undo()
+            .expect("undo materialize");
+        assert_eq!(
+            designer(w).doc().expect("doc").file(),
+            &before_comp,
+            "undo restores the generated component instance"
+        );
+        designer(w)
+            .doc_mut()
+            .expect("doc")
+            .redo()
+            .expect("redo materialize");
+        assert!(
+            designer(w).doc().expect("doc").file().root.children[0]
+                .use_component
+                .is_none()
+        );
+
+        // Repeat host materialization bakes samples, strips item bindings, and round-trips undo/redo.
+        let before_repeat = designer(w).doc().expect("doc").file().clone();
+        let rep = call(
+            w,
+            "editor.ui_designer_copy_to_document",
+            json!({ "node": "#Rows", "item": 1, "child": "#Title" }),
+        )
+        .expect("materialize repeat");
+        assert_eq!(rep["kind"], "repeat");
+        assert_eq!(rep["node"], "/1/1/0");
+        {
+            let d = designer(w).doc().expect("doc");
+            let rows = &d.file().root.children[1];
+            assert!(rows.repeat.is_none(), "repeat cleared");
+            assert_eq!(rows.children.len(), 2, "two sample items materialized");
+            assert_eq!(
+                rows.children[0].children[0].text.as_ref().expect("text").spans,
+                vec![regia_ui::authoring::TextSpanDef::Lit("Sword".into())]
+            );
+            assert_eq!(
+                rows.children[1].children[0].text.as_ref().expect("text").spans,
+                vec![regia_ui::authoring::TextSpanDef::Lit("Shield".into())]
+            );
+            assert!(
+                rows.children[0].children[0].bindings.is_empty(),
+                "item-relative bindings stripped so ordinary nodes lint clean"
+            );
+            let findings = crate::ui_designer::lint(d.file(), None);
+            assert!(
+                findings.iter().all(|f| f.severity != "error"),
+                "no lint errors after materialization: {findings:?}"
+            );
+        }
+        designer(w).doc_mut().expect("doc").undo().expect("undo repeat");
+        assert_eq!(
+            designer(w).doc().expect("doc").file(),
+            &before_repeat,
+            "undo restores the repeat generator"
+        );
+        designer(w).doc_mut().expect("doc").redo().expect("redo repeat");
+
+        // Save and reload round-trips cleanly.
+        designer(w).doc_mut().expect("doc").save(None).expect("save");
+        let saved_file = designer(w).doc().expect("doc").file().clone();
+        let mut reopened = UiDesigner::default();
+        reopened.open(&doc_path).expect("reopen");
+        assert_eq!(reopened.doc().expect("reopened").file(), &saved_file);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// SP-37: malformed wire parameters are refused with a named code before anything is
+    /// materialized, and the document does not move.
+    #[test]
+    fn copy_to_document_rejects_malformed_params() {
+        let dir = project();
+        let doc_path = dir.join("assets/ui/hud.ui.ron");
+        let mut app = regia_app::App::new();
+        let w = app.world_mut();
+        designer(w).open(&doc_path).expect("open");
+        let revision = designer(w).doc().expect("doc").revision();
+        for (params, want) in [
+            (
+                json!({ "node": "#P1", "mode": "extract" }),
+                "ui_designer_bad_value",
+            ),
+            (json!({ "node": "#P1", "item": "0" }), "ui_designer_bad_value"),
+            (json!({ "node": "#P1", "item": -1 }), "ui_designer_bad_value"),
+            (json!({ "node": "#P1", "child": 3 }), "ui_designer_bad_value"),
+            (json!({ "node": "#P1", "mode": 1 }), "ui_designer_bad_value"),
+            (json!({ "node": "#Nope" }), "ui_designer_bad_node"),
+            (
+                json!({ "node": "#P1", "mode": "copy", "parent": "/9" }),
+                "ui_designer_bad_node",
+            ),
+        ] {
+            let err = call(w, "editor.ui_designer_copy_to_document", params).expect_err("refused");
+            assert_eq!(code(&err), want);
+        }
+        assert_eq!(
+            designer(w).doc().expect("doc").revision(),
+            revision,
+            "a refused call adds no undo step"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

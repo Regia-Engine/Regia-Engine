@@ -188,6 +188,17 @@ impl Plugin for GizmoPlugin {
                 crate::post_volume_gizmos::draw_post_volumes
                     .run_if(gizmo_group_enabled::<PostVolumeGizmos>)
                     .after(regia_app::PostUpdateSet::TransformPropagate),
+            )
+            // Characters' body capsules (ADR-11270); idle until `CapsuleGizmos` is on.
+            // Runs in `Render` before gizmo collection so `PostUpdate` (`pose_character_capsules`
+            // and its command flush for newly attached `CharacterCapsules`) has already written
+            // this frame's capsules.
+            .init_resource::<crate::capsule_occlusion::CapsuleGizmos>()
+            .add_systems(
+                Render,
+                crate::capsule_occlusion::draw_capsule_gizmos
+                    .run_if(|on: Res<crate::capsule_occlusion::CapsuleGizmos>| on.0)
+                    .before(GizmoSystems::Collect),
             );
     }
 }
@@ -724,5 +735,102 @@ mod tests {
 
     fn retained_segments(app: &App) -> Arc<[GizmoSegment]> {
         Arc::clone(&retained_batch(app).segments)
+    }
+
+    /// Capsule gizmos draw this frame's posed capsules (matching `extract_character_capsules`),
+    /// including on the first frame when `pose_character_capsules` inserts `CharacterCapsules`
+    /// via `Commands` in `PostUpdate`, regardless of plugin registration order.
+    #[test]
+    fn capsule_gizmos_match_this_frames_posed_capsules() {
+        use regia_scene::character_capsules::{BodyCapsule, CharacterCapsules};
+
+        #[derive(Resource, Default)]
+        struct PoseX(f32);
+
+        fn pose_capsules(
+            mut commands: Commands,
+            pose_x: Res<PoseX>,
+            mut entities: Query<(Entity, Option<&mut CharacterCapsules>), With<GlobalTransform>>,
+        ) {
+            let mut posed = CharacterCapsules::default();
+            posed.push(BodyCapsule::new(
+                Vec3::new(pose_x.0, 0.2, 0.0),
+                Vec3::new(pose_x.0, 1.2, 0.0),
+                0.1,
+            ));
+            for (entity, capsules) in &mut entities {
+                match capsules {
+                    Some(mut existing) => *existing = posed.clone(),
+                    None => {
+                        commands.entity(entity).insert(posed.clone());
+                    }
+                }
+            }
+        }
+
+        for plugin_first in [true, false] {
+            let mut app = App::new();
+            app.init_resource::<crate::ExtractedFrame>()
+                .init_resource::<crate::runtime::RuntimeRenderer>()
+                .insert_resource(PoseX(3.0))
+                .add_systems(
+                    Render,
+                    (
+                        crate::runtime::extract_frame,
+                        crate::capsule_occlusion::extract_character_capsules,
+                    )
+                        .chain(),
+                )
+                .add_systems(Render, crate::runtime::render_texture_views);
+            if plugin_first {
+                app.add_plugins(GizmoPlugin).add_systems(
+                    regia_app::PostUpdate,
+                    pose_capsules.after(regia_app::PostUpdateSet::TransformPropagate),
+                );
+            } else {
+                app.add_systems(
+                    regia_app::PostUpdate,
+                    pose_capsules.after(regia_app::PostUpdateSet::TransformPropagate),
+                )
+                .add_plugins(GizmoPlugin);
+            }
+            app.world_mut()
+                .resource_mut::<crate::capsule_occlusion::CapsuleGizmos>()
+                .0 = true;
+            app.world_mut().spawn(GlobalTransform::IDENTITY);
+
+            // Frame 1: `pose_capsules` inserts `CharacterCapsules` via `Commands` at x = 3.0.
+            app.update();
+            let extracted = app.world().resource::<crate::ExtractedFrame>();
+            assert_eq!(
+                extracted.occlusion_characters.len(),
+                1,
+                "plugin_first={plugin_first}: extracted capsules missing on frame 1"
+            );
+            assert!(
+                !extracted.gizmos.is_empty(),
+                "plugin_first={plugin_first}: capsule gizmos missed frame-1 command-inserted capsules"
+            );
+            let axis_x = extracted.gizmos.batches[0].segments[0].a[0];
+            assert!(
+                (axis_x - 3.0).abs() < 1e-5,
+                "plugin_first={plugin_first}: frame 1 gizmo at x={axis_x}, expected 3.0"
+            );
+
+            // Frame 2: `pose_capsules` updates `CharacterCapsules` in place to x = 7.0.
+            app.world_mut().resource_mut::<PoseX>().0 = 7.0;
+            app.update();
+            let extracted = app.world().resource::<crate::ExtractedFrame>();
+            let shaded_x = extracted.occlusion_characters[0].capsules[0].a.x;
+            let gizmo_x = extracted.gizmos.batches[0].segments[0].a[0];
+            assert!(
+                (shaded_x - 7.0).abs() < 1e-5,
+                "plugin_first={plugin_first}: frame 2 extracted capsule at x={shaded_x}, expected 7.0"
+            );
+            assert!(
+                (gizmo_x - shaded_x).abs() < 1e-5,
+                "plugin_first={plugin_first}: frame 2 gizmo lagged at x={gizmo_x} while shading used x={shaded_x}"
+            );
+        }
     }
 }

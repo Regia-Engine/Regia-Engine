@@ -120,6 +120,115 @@ pub fn despawn_tree(world: &mut World, root: Entity) -> bool {
     true
 }
 
+/// Type path of [`ChildOrder`] in a scene file's `components` map.
+pub const CHILD_ORDER_PATH: &str = "regia_scene::hierarchy::ChildOrder";
+
+/// Saved sibling order: the guids of the children a scene file lists under this parent, in the
+/// order they sit in the parent's `Children`.
+///
+/// A snapshot writes it on a parent record only when that order differs from guid order, which is
+/// the order a load gives the children without it, so a file whose children were never reordered
+/// saves byte-identically. Loading applies it to `Children` and removes it
+/// ([`apply_child_orders`]): the live order is always `Children`, never this component. Serializes
+/// as a list of guid strings: `(["…", "…"])`.
+#[derive(Component, Reflect, Clone, Default, Debug, PartialEq, Eq)]
+#[reflect(Component, Default)]
+pub struct ChildOrder(pub Vec<String>);
+
+/// `current` reordered so the entries `rank` places fill the positions they already hold, in rank
+/// order (ties keep their current order); entries without a rank stay where they are. Linear in
+/// `current` plus the sort of the ranked entries.
+pub fn reorder_ranked(current: &[Entity], rank: impl Fn(Entity) -> Option<usize>) -> Vec<Entity> {
+    let mut slots: Vec<usize> = Vec::new();
+    let mut ranked: Vec<(usize, Entity)> = Vec::new();
+    for (position, entity) in current.iter().enumerate() {
+        if let Some(rank) = rank(*entity) {
+            slots.push(position);
+            ranked.push((rank, *entity));
+        }
+    }
+    ranked.sort_by_key(|(rank, _)| *rank);
+    let mut out = current.to_vec();
+    for (slot, (_, entity)) in slots.into_iter().zip(ranked) {
+        out[slot] = entity;
+    }
+    out
+}
+
+/// Applies every [`ChildOrder`] in `world` to its entity's `Children`, then removes it. Children
+/// the list does not name (prefab-internal ones, ones another file added) keep their positions;
+/// names that match no child are ignored. Returns how many parents changed order.
+pub fn apply_child_orders(world: &mut World) -> usize {
+    let mut query = world.query::<(Entity, &ChildOrder)>();
+    let pending: Vec<(Entity, Vec<String>)> = query
+        .iter(world)
+        .map(|(entity, order)| (entity, order.0.clone()))
+        .collect();
+    let mut changed = 0;
+    for (parent, order) in pending {
+        world.entity_mut(parent).remove::<ChildOrder>();
+        let Some(children) = world.get::<Children>(parent) else {
+            continue;
+        };
+        let current = children.to_vec();
+        let rank: std::collections::HashMap<regia_core::id::Guid, usize> = order
+            .iter()
+            .enumerate()
+            .filter_map(|(index, text)| text.parse().ok().map(|guid| (guid, index)))
+            .collect();
+        let target = reorder_ranked(&current, |child| {
+            world
+                .get::<crate::components::EntityGuid>(child)
+                .and_then(|guid| rank.get(&guid.0).copied())
+        });
+        if target != current {
+            set_child_order(world, parent, &target);
+            changed += 1;
+        }
+    }
+    changed
+}
+
+/// Puts `parent`'s children in the order of `order`. Every entry must already be a child of
+/// `parent`; entries that are not are skipped, and children `order` leaves out end up after the
+/// listed ones.
+pub fn set_child_order(world: &mut World, parent: Entity, order: &[Entity]) {
+    let Ok(mut parent_mut) = world.get_entity_mut(parent) else {
+        return;
+    };
+    let mut index = 0;
+    for child in order {
+        let is_child = parent_mut
+            .world()
+            .get::<ChildOf>(*child)
+            .is_some_and(|link| link.parent() == parent);
+        if is_child {
+            parent_mut.insert_child(index, *child);
+            index += 1;
+        }
+    }
+}
+
+/// Moves `child` to `index` among its parent's children (clamped to the last place). `false`
+/// when `child` has no parent.
+pub fn move_to_sibling_index(world: &mut World, child: Entity, index: usize) -> bool {
+    let Some(parent) = world.get::<ChildOf>(child).map(|link| link.parent()) else {
+        return false;
+    };
+    let Ok(mut parent_mut) = world.get_entity_mut(parent) else {
+        return false;
+    };
+    parent_mut.insert_child(index, child);
+    true
+}
+
+/// `child`'s position among its parent's children; `None` for a root.
+pub fn sibling_index(world: &World, child: Entity) -> Option<usize> {
+    let parent = world.get::<ChildOf>(child)?.parent();
+    let children: &[Entity] = world.get::<Children>(parent)?;
+    children.iter().position(|e| *e == child)
+}
+
 /// Entity-command helpers for the transform hierarchy: `set_parent` / `remove_parent` (plain) and
 /// the `*_keep_world_transform` variants that recompute the local transform so the entity does not
 /// visually move.

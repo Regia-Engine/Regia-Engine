@@ -5,7 +5,8 @@
 //! The steps: the gate's conflict-marker refusal, `cargo fmt --all --check`, the book's fast fence
 //! pre-check, `cargo clippy ... -D warnings`, `cargo doc --no-deps` with `RUSTDOCFLAGS=-D warnings`,
 //! then the xtask checks in the build machines gate's order (`check-versions`, `notices --check`, `spdx --check`,
-//! `check-formats`, `book-check`, `llms-txt --check` and `onboarding-lint` (ADR-10135, ADR-10230), `check-shaders`, `check-unwraps`, `det-scan` (the lockstep scan, ADR-8013),
+//! `check-formats`, `book-check`, `adr-index --check` and `manual --check` (the generated ADR index and manual
+//! are current, ADR-11269), `llms-txt --check` and `onboarding-lint` (ADR-10135, ADR-10230), `check-shaders`, `check-unwraps`, `det-scan` (the lockstep scan, ADR-8013),
 //! `check-layers`, `check-server-build`, `check-net-core` (the ECS-free regia_net core, ADR-8501), `check-packaging`), `check-kinds` (the kind lint over the samples, spec 101), `api-snapshot`,
 //! `doc-examples` (the compiled doc examples of the stable crates),
 //! `agent-snapshot` (the agent protocol surface ratchet, ADR-3335), the
@@ -241,13 +242,19 @@ pub fn plan(scope: &Scope, build: bool, features: bool, base: &str) -> Vec<Step>
         ("spdx", &["spdx", "--check"]),
         ("check-formats", &["check-formats"]),
         ("book-check", &["book-check"]),
+        // The documentation checks that were green and ran in no gate (ADR-11269): the
+        // generated ADR index, then the generated reference pages with the manual, are current. Seconds,
+        // no build. The lead regenerates both on the integration branch.
+        ("adr-index", &["adr-index", "--check"]),
+        ("manual", &["manual", "--check"]),
         // ADR-10135, ADR-10230: the assistant index is current and the onboarding files agree
         // with the contract and the CLI. Seconds, no build.
         ("llms-txt", &["llms-txt", "--check"]),
         ("onboarding-lint", &["onboarding-lint"]),
         ("check-shaders", &["check-shaders"]),
         ("check-unwraps", &["check-unwraps"]),
-        // The lockstep determinism scan (ADR-8013): seconds, no build.
+        // The lockstep determinism scan (ADR-8013): the lexical pass is seconds; the typed pass
+        // (ADR-11128) then compiles each closure crate to rustc's typed tree.
         ("det-scan", &["det-scan"]),
         ("check-layers", &["check-layers"]),
         ("check-server-build", &["check-server-build"]),
@@ -289,6 +296,15 @@ pub fn plan(scope: &Scope, build: bool, features: bool, base: &str) -> Vec<Step>
         }
         if name == "doc-examples" {
             step.fix = Some("cargo xtask doc-examples --update");
+        }
+        if name == "adr-index" {
+            // docs/decisions-index.md is generated.
+            step.fix =
+                Some("cargo xtask adr-index (the lead regenerates the index on the integration branch)");
+        }
+        if name == "manual" {
+            // book/reference/*.md and docs/manual/manual.html are generated.
+            step.fix = Some("cargo xtask manual (the lead regenerates it on the integration branch)");
         }
         steps.push(step);
     }
@@ -585,6 +601,12 @@ fn cargo_bin() -> std::ffi::OsString {
     std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into())
 }
 
+fn cargo_xtask_command() -> Command {
+    let mut c = Command::new(cargo_bin());
+    c.args(["run", "--quiet", "--package", "xtask", "--"]);
+    c
+}
+
 /// The command that runs an xtask step (ADR-11168). Normally the running xtask binary `exe`. A
 /// preflight's workspace test build relinks `target/debug/xtask` (xtask's integration tests need
 /// the bin), so by the later steps the running binary's path can be gone (Linux reports it as
@@ -594,9 +616,44 @@ fn xtask_command(exe: &Path) -> Command {
     if exe.is_file() {
         Command::new(exe)
     } else {
-        let mut c = Command::new(cargo_bin());
-        c.args(["run", "--quiet", "--package", "xtask", "--"]);
-        c
+        cargo_xtask_command()
+    }
+}
+
+/// Spawn errors caused by a concurrent build unlinking or rewriting `target/debug/xtask`
+/// between `is_file()` and `exec` (ADR-13717): `NotFound` (`ENOENT`) and `ExecutableFileBusy`
+/// (`ETXTBSY`). Falling back to `cargo run --quiet --package xtask --` acquires Cargo's
+/// target-directory lock and executes the relinked binary.
+fn is_relinked_exe_spawn_error(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::ExecutableFileBusy
+    )
+}
+
+/// Runs an xtask subcommand through `run_cmd`, spawning `exe` directly while its file exists and
+/// falling back to `cargo run --quiet --package xtask --` if `exe` cannot be located, is gone on
+/// disk, or disappears or is busy at spawn time under concurrent target-directory writes
+/// (ADR-11168, ADR-13717).
+fn run_xtask_step_with<T>(
+    root: &Path,
+    exe: Option<&Path>,
+    args: &[String],
+    mut run_cmd: impl FnMut(&mut Command) -> std::io::Result<T>,
+) -> std::io::Result<T> {
+    let mut cmd = match exe {
+        Some(path) => xtask_command(path),
+        None => cargo_xtask_command(),
+    };
+    let tried_direct = exe.is_some_and(|path| cmd.get_program() == path.as_os_str());
+    cmd.args(args).current_dir(root).stdin(Stdio::null());
+    match run_cmd(&mut cmd) {
+        Err(err) if tried_direct && is_relinked_exe_spawn_error(&err) => {
+            let mut fallback = cargo_xtask_command();
+            fallback.args(args).current_dir(root).stdin(Stdio::null());
+            run_cmd(&mut fallback)
+        }
+        other => other,
     }
 }
 
@@ -966,25 +1023,21 @@ fn run_step(root: &Path, step: &Step) -> Result<(bool, String)> {
             crate::perf_budgets::run_cargo(root, command, log)
         });
     }
-    let mut cmd = match &step.kind {
-        StepKind::Cargo { args, env } => {
-            let mut c = Command::new(cargo_bin());
-            c.args(args).envs(env.iter().cloned());
-            c
-        }
+    let out = match &step.kind {
+        StepKind::Cargo { args, env } => Command::new(cargo_bin())
+            .args(args)
+            .envs(env.iter().cloned())
+            .current_dir(root)
+            .stdin(Stdio::null())
+            .output()
+            .with_context(|| format!("running {}", step.display()))?,
         StepKind::Xtask(args) => {
-            let exe = std::env::current_exe().context("locating the xtask binary")?;
-            let mut c = xtask_command(&exe);
-            c.args(args);
-            c
+            let exe = std::env::current_exe().ok();
+            run_xtask_step_with(root, exe.as_deref(), args, Command::output)
+                .with_context(|| format!("running {}", step.display()))?
         }
         StepKind::ConflictMarkers => return conflict_markers(root),
     };
-    let out = cmd
-        .current_dir(root)
-        .stdin(Stdio::null())
-        .output()
-        .with_context(|| format!("running {}", step.display()))?;
     let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
     text.push_str(&String::from_utf8_lossy(&out.stderr));
     Ok((out.status.success(), text))
@@ -1384,6 +1437,8 @@ mod tests {
                 "spdx",
                 "check-formats",
                 "book-check",
+                "adr-index",
+                "manual",
                 "llms-txt",
                 "onboarding-lint",
                 "check-shaders",
@@ -1429,24 +1484,34 @@ mod tests {
         assert_eq!(steps[9].fix, Some("cargo xtask spdx --write"));
         assert_eq!(steps[10].display(), "cargo xtask check-formats");
         assert_eq!(steps[11].display(), "cargo xtask book-check");
-        assert_eq!(steps[12].display(), "cargo xtask llms-txt --check");
-        assert_eq!(steps[12].fix, Some("cargo xtask llms-txt"));
-        assert_eq!(steps[13].display(), "cargo xtask onboarding-lint");
-        assert_eq!(steps[15].display(), "cargo xtask check-unwraps");
-        assert_eq!(steps[16].display(), "cargo xtask det-scan");
-        assert_eq!(steps[19].display(), "cargo xtask check-net-core");
-        assert_eq!(steps[21].display(), "cargo xtask check-kinds");
-        assert_eq!(steps[22].display(), "cargo xtask api-snapshot");
-        assert_eq!(steps[23].display(), "cargo xtask agent-examples");
-        assert_eq!(steps[24].display(), "cargo xtask doc-examples");
-        assert_eq!(steps[24].fix, Some("cargo xtask doc-examples --update"));
-        assert_eq!(steps[25].display(), "cargo xtask agent-snapshot");
-        assert_eq!(steps[25].fix, Some("cargo xtask agent-snapshot --update"));
-        assert_eq!(steps[26].display(), "cargo xtask comment-lint --check");
-        assert_eq!(steps[27].display(), "cargo xtask check-features");
-        assert_eq!(steps[28].display(), "cargo test --workspace --no-run");
+        assert_eq!(steps[12].display(), "cargo xtask adr-index --check");
         assert_eq!(
-            steps[29].display(),
+            steps[12].fix,
+            Some("cargo xtask adr-index (the lead regenerates the index on the integration branch)")
+        );
+        assert_eq!(steps[13].display(), "cargo xtask manual --check");
+        assert_eq!(
+            steps[13].fix,
+            Some("cargo xtask manual (the lead regenerates it on the integration branch)")
+        );
+        assert_eq!(steps[14].display(), "cargo xtask llms-txt --check");
+        assert_eq!(steps[14].fix, Some("cargo xtask llms-txt"));
+        assert_eq!(steps[15].display(), "cargo xtask onboarding-lint");
+        assert_eq!(steps[17].display(), "cargo xtask check-unwraps");
+        assert_eq!(steps[18].display(), "cargo xtask det-scan");
+        assert_eq!(steps[21].display(), "cargo xtask check-net-core");
+        assert_eq!(steps[23].display(), "cargo xtask check-kinds");
+        assert_eq!(steps[24].display(), "cargo xtask api-snapshot");
+        assert_eq!(steps[25].display(), "cargo xtask agent-examples");
+        assert_eq!(steps[26].display(), "cargo xtask doc-examples");
+        assert_eq!(steps[26].fix, Some("cargo xtask doc-examples --update"));
+        assert_eq!(steps[27].display(), "cargo xtask agent-snapshot");
+        assert_eq!(steps[27].fix, Some("cargo xtask agent-snapshot --update"));
+        assert_eq!(steps[28].display(), "cargo xtask comment-lint --check");
+        assert_eq!(steps[29].display(), "cargo xtask check-features");
+        assert_eq!(steps[30].display(), "cargo test --workspace --no-run");
+        assert_eq!(
+            steps[31].display(),
             "cargo xtask perf-budgets --counts-only --enforce"
         );
     }
@@ -1454,10 +1519,10 @@ mod tests {
     #[test]
     fn the_agent_snapshot_step_forwards_the_base() {
         let steps = plan(&Scope::Workspace, true, true, "main");
-        assert_eq!(steps[25].display(), "cargo xtask agent-snapshot");
+        assert_eq!(steps[27].display(), "cargo xtask agent-snapshot");
         let steps = plan(&Scope::Workspace, true, true, "integ/v044");
         assert_eq!(
-            steps[25].display(),
+            steps[27].display(),
             "cargo xtask agent-snapshot --base integ/v044",
             "the ratchet diffs fragments against the same merge-base --changed uses"
         );
@@ -1476,14 +1541,14 @@ mod tests {
     #[test]
     fn no_build_drops_only_the_test_build() {
         let steps = plan(&Scope::Workspace, false, true, "main");
-        assert_eq!(steps.len(), 29);
+        assert_eq!(steps.len(), 31);
         assert!(steps.iter().all(|s| s.name != "test build"));
     }
 
     #[test]
     fn no_features_drops_only_the_feature_matrix() {
         let steps = plan(&Scope::Workspace, true, false, "main");
-        assert_eq!(steps.len(), 29);
+        assert_eq!(steps.len(), 31);
         assert!(steps.iter().all(|s| s.name != "features"));
         assert_eq!(steps.last().map(|s| s.name.as_str()), Some("perf budget counts"));
     }
@@ -2157,6 +2222,111 @@ mod tests {
         assert_eq!(gone.get_program(), cargo_bin());
         let args: Vec<_> = gone.get_args().collect();
         assert_eq!(args, ["run", "--quiet", "--package", "xtask", "--"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// ADR-13717: when a concurrent build sharing the target directory unlinks `target/debug/xtask`
+    /// between `is_file()` and `exec`, spawning `exe` returns `NotFound` (ENOENT). Falling back to
+    /// `cargo run --quiet --package xtask --` acquires Cargo's target lock and runs the relinked bin.
+    #[test]
+    fn an_xtask_step_falls_back_to_cargo_when_exe_vanishes_before_spawn() {
+        let dir = temp_dir("xtask_toctou");
+        let exe = dir.join("xtask");
+        std::fs::write(&exe, b"").expect("write the stand-in binary");
+        let step_args = vec!["check-versions".to_string()];
+        let mut seen: Vec<(std::ffi::OsString, Vec<std::ffi::OsString>)> = Vec::new();
+        let outcome = run_xtask_step_with(&dir, Some(&exe), &step_args, |cmd| {
+            let prog = cmd.get_program().to_os_string();
+            let argv: Vec<_> = cmd.get_args().map(std::ffi::OsStr::to_os_string).collect();
+            seen.push((prog.clone(), argv));
+            if prog == exe.as_os_str() {
+                std::fs::remove_file(&exe).expect("simulate concurrent unlink");
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "No such file or directory",
+                ))
+            } else {
+                Ok("ok")
+            }
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(outcome.expect("fallback succeeds"), "ok");
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0].0, exe.as_os_str());
+        assert_eq!(seen[0].1, ["check-versions"]);
+        assert_eq!(seen[1].0, cargo_bin());
+        assert_eq!(
+            seen[1].1,
+            ["run", "--quiet", "--package", "xtask", "--", "check-versions"]
+        );
+    }
+
+    /// ADR-13717: `ExecutableFileBusy` (`ETXTBSY`) during a concurrent relink and an unlocatable
+    /// `current_exe()` also fall back to `cargo xtask`, while unrelated errors propagate and an
+    /// already-fallback invocation never retries twice.
+    #[test]
+    fn an_xtask_step_falls_back_to_cargo_when_exe_is_busy_or_unlocatable() {
+        let dir = temp_dir("xtask_busy_and_none");
+        let exe = dir.join("xtask");
+        std::fs::write(&exe, b"").expect("write the stand-in binary");
+        let step_args = vec!["check-layers".to_string()];
+
+        let mut busy_calls = 0usize;
+        let busy = run_xtask_step_with(&dir, Some(&exe), &step_args, |cmd| {
+            busy_calls += 1;
+            if cmd.get_program() == exe.as_os_str() {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::ExecutableFileBusy,
+                    "Text file busy",
+                ))
+            } else {
+                assert_eq!(cmd.get_program(), cargo_bin());
+                Ok("recovered")
+            }
+        });
+        assert_eq!(busy.expect("ETXTBSY recovers via cargo"), "recovered");
+        assert_eq!(busy_calls, 2);
+
+        let mut none_calls = 0usize;
+        let missing_exe = run_xtask_step_with(&dir, None, &step_args, |cmd| {
+            none_calls += 1;
+            assert_eq!(cmd.get_program(), cargo_bin());
+            let argv: Vec<_> = cmd.get_args().collect();
+            assert_eq!(
+                argv,
+                ["run", "--quiet", "--package", "xtask", "--", "check-layers"]
+            );
+            Ok("from-cargo")
+        });
+        assert_eq!(missing_exe.expect("None exe uses cargo"), "from-cargo");
+        assert_eq!(none_calls, 1);
+
+        let mut perm_calls = 0usize;
+        let denied = run_xtask_step_with(&dir, Some(&exe), &step_args, |_| {
+            perm_calls += 1;
+            Err::<(), _>(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "permission denied",
+            ))
+        });
+        assert_eq!(
+            denied.expect_err("unrelated error propagates").kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(perm_calls, 1);
+
+        let deleted = dir.join("xtask (deleted)");
+        let mut deleted_calls = 0usize;
+        let cargo_missing = run_xtask_step_with(&dir, Some(&deleted), &step_args, |_| {
+            deleted_calls += 1;
+            Err::<(), _>(std::io::Error::new(std::io::ErrorKind::NotFound, "cargo missing"))
+        });
+        assert_eq!(
+            cargo_missing.expect_err("fallback failure does not loop").kind(),
+            std::io::ErrorKind::NotFound
+        );
+        assert_eq!(deleted_calls, 1);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

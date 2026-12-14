@@ -166,8 +166,9 @@ fn morph_channels_without_targets_warn() {
 
 #[test]
 fn unsupported_topology_is_explicit_and_never_a_partial_duplicate() {
+    // Lines stay unsupported; strips and fans are visited since KI-TL-019 (ADR-11421).
     let mut f = Fixture::stretched();
-    f.json["meshes"][0]["primitives"][0]["mode"] = json!(5);
+    f.json["meshes"][0]["primitives"][0]["mode"] = json!(1);
     let copy = f.json["meshes"][0].clone();
     f.json["meshes"].as_array_mut().expect("meshes").push(copy);
     let report = lint(&f);

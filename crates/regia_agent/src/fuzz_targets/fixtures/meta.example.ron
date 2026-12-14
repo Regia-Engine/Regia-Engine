@@ -1,5 +1,5 @@
 (
-    format_version: 3,
+    format_version: 4,
     id: "67e55044-10b1-426f-9247-bb680e5fe0c8",
     importer: "gltf",
     settings: "(forward: Convert, lossless_clips: true, fracture: Some((chunks: 12, seed: 5, support_box: Some((min: (0.3, -1.0, -1.0), max: (1.0, 1.0, 1.0))), sites: Some(impact(at: (0.5, 0.0, 0.0), bias: 2.0)))))",

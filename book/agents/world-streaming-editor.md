@@ -14,7 +14,9 @@ What it needs:
   every other cell keep their bytes.
 - A **cooked world index** in the cooked cache (`regia cook`). The index is the manifest: the grid,
   the world bounds and one record per non-empty cell. A cell's members are the guids of its cooked
-  blob, so an entity placed after the last cook joins a cell at the next cook.
+  blob, so an entity placed after the last cook joins a cell at the next cook. **Check cells**
+  (`editor.world_membership`, below) shows what the next cook would make of the edit world without
+  cooking.
 
 The map draws the manifest's cells (+X right, +Z down), shaded by each cell's recorded content
 height, loaded cells in the accent color, cells the runtime would refuse outlined in the error color
@@ -25,7 +27,16 @@ Enter or Space selects or deselects the row's cell. Every button is reached with
 
 Entities whose guid is already in the edit world (the level was opened in full with File ▸ Open
 level) are not adopted by a cell: loading skips them (`skipped`) and unloading never removes them.
-Unloading clears the undo history, as opening a level does.
+Unloading clears the undo history, as opening a level does. This is by design (ADR-13278): the
+unloaded entities are despawned and their ids are reused by the next spawn, so an undo entry naming
+one of them could change another entity, and the edit world cannot tell which entries touch only the
+unloaded cells. Save or undo what you need before unloading; loading never clears the history.
+
+The map shades each cell by the content height the last cook recorded. After **Check cells** it
+shades by the live height range instead and outlines the cells that changed since the last cook in
+the warning color; the cell list names them (`<cell>, changed since the last cook`) and the status
+line counts the changed cells and the moved members. A load, an unload or opening a world drops the
+check, so the map never shows a stale one.
 
 ## Open a world: `editor.world_open`
 
@@ -47,7 +58,38 @@ loaded is refused (`world_cells_loaded`).
 ## Read the map: `editor.world_cells`
 
 No parameters; answers the state above. `unsaved` counts the members of a loaded cell whose record
-changed or that were deleted since the load. `job` is `{ id, cells }` while a load runs.
+changed or that were deleted since the load. `job` is `{ id, cells }` while a load runs; `check_job`
+is `"world_check:<n>"` while a live-membership check runs.
+
+## Check cells against the edit world: `editor.world_membership`
+
+The panel's **Check cells** button (Tab-reachable, enabled while no load or check runs). It runs
+the cook's own partition rule (spec 78 § 5.3) over the level's entity files with the edit world's
+entities of the level in their place: an edited member counts where it is now, a deleted one is
+gone and an entity placed in the editor joins the cell it stands in. Nothing is written and nothing
+joins the undo history. In the panel, **Check cells** runs on a cancellable worker job
+(`world_check:<n>`, with progress and a **Cancel check** button); pass `async: true` to run
+`editor.world_membership` on the same worker job (`{ "job": "world_check:<n>" }`, poll
+`agent.job_status { job }` or cancel with `editor.cancel_job { id }`). Without `async: true`,
+`editor.world_membership` answers synchronously:
+
+```json
+{}
+→ { "cells": [ { "cell": "0_0", "cooked": 1, "live": 0, "min_y": null, "max_y": null },
+               { "cell": "1_0", "cooked": 1, "live": 2, "min_y": 0.0, "max_y": 1.0 }, … ],
+    "always": 0,
+    "moved": [ { "guid": "…", "cooked": "0_0", "live": "1_0" },
+               { "guid": "…", "cooked": null, "live": "2_2" } ],
+    "stale": ["0_0", "1_0", "2_2"] }
+```
+
+`cooked` is the cell's member count in the manifest and `live` the count the next cook would give
+it; `min_y` and `max_y` are its live height range (`null` for a cell left empty). `always` counts
+the level's entities that stay in the always-loaded part. `moved` lists the members of the edit world
+that the next cook puts in another cell (`cooked` is the cell they were loaded from, `null` for an
+entity placed in the editor). `stale` is every cell that differs from the last cook: another count,
+a cell the manifest does not have, or a cell a moved member left or joined. Cook the project to
+apply them.
 
 ## Load cells: `editor.world_load`
 
@@ -103,10 +145,12 @@ Refusals answer `INVALID_PARAMS` with `data.reason` and `data.cells`:
 | `world_cell_unknown` | The manifest has no such cell. |
 | `world_cell_error` | The cell is marked with a runtime reason and cannot load. |
 | `world_load_running` | A load is running: cancel it or wait. |
+| `world_check_running` | A live-membership check is running: cancel it or wait. |
 | `world_cell_not_loaded` | The cell to unload is not loaded. |
 | `world_unsaved` | The cell has unsaved edits: pass `save: true` or `save: false`. |
 | `world_save_failed` | An entity file could not be written or removed; nothing was unloaded. |
-| `job_start_failed` | The load worker could not start. |
+| `job_start_failed` | The load or cell-check worker could not start. |
+| `world_partition_failed` | Check cells: the level's entity files or the edit world's entities could not be partitioned with the cook's rule (the message names why). |
 | `path_outside_project` | `path` (or the panel's Streamed level field) is not relative to the project or an absolute path under the project or the temp directory, or holds `..` or a symlink leading out. |
 
 Job failures (`agent.job_status`, the cell's `reason`, `last`): the runtime's cell reasons
@@ -124,4 +168,19 @@ edit world with new entity ids keeps every loaded cell and its unsaved edits.
 edit in one is refused without a choice and saved with `save: true` changing only that cell's entity
 file; a cancel before the apply spawns nothing; missing and damaged blobs show and fail with the
 runtime's reasons; discard writes nothing; Load around camera picks the cells in reach; the keyboard
-alone selects and loads a cell; the prompt's Discard and unload drops the edit.
+alone selects and loads a cell; the prompt's Discard and unload drops the edit; Check cells follows
+a member moved to another cell and an entity placed in the editor before the next cook
+(`live_membership_follows_a_moved_member_and_a_placed_entity_before_the_cook`).
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+editor.world_cells
+editor.world_load
+editor.world_open {"path": "<path>"}
+editor.world_unload {"cells": [[0, 0]]}
+editor.world_membership
+```

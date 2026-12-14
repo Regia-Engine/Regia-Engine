@@ -1,0 +1,58 @@
+# clang-cl, lld-link and llvm-lib for cargo-xwin builds of x86_64-pc-windows-msvc. The MSVC CRT headers
+# cargo-xwin downloads stop every C++ compile below Clang 19 (yvals_core.h STL1000), and Ubuntu 24.04's
+# default clang is 18, so this installs the versioned clang-19, lld-19 and llvm-19 packages where apt can,
+# then takes the newest LLVM bin dir that really holds clang-cl (a libllvm-only /usr/lib/llvm-N has no bin
+# tools), or clang-cl on PATH. It fails with the reason when no Clang 19 or newer clang-cl is found.
+# With `isa-wrapper: "true"` it also puts a same-named clang-cl wrapper first on PATH that adds
+# -msse4.1 -mpopcnt -mf16c: ctt-astcenc builds its SSE4.1 variant with no MSVC flags; cl.exe accepts the
+# intrinsics, clang-cl rejects them without the GNU ISA flags. The flags go before "$@" because cc-rs puts
+# -- before assembly inputs, after which flags are file names.
+name: clang-cl 19 or newer
+description: Install or locate clang-cl (Clang 19 or newer), lld-link and llvm-lib for cargo-xwin
+inputs:
+  isa-wrapper:
+    description: Put a clang-cl wrapper that adds -msse4.1 -mpopcnt -mf16c first on PATH
+    default: "false"
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        ISA_WRAPPER: ${{ inputs.isa-wrapper }}
+      run: |
+        set -euo pipefail
+        if command -v apt-get >/dev/null; then
+          sudo apt-get update
+          if ! sudo apt-get install -y --no-install-recommends clang-19 lld-19 llvm-19; then
+            echo "::warning::apt could not install clang-19, lld-19 and llvm-19; looking for an installed clang-cl"
+          fi
+        fi
+        real=""
+        for dir in $(printf '%s\n' /usr/lib/llvm-*/bin | sort -rV); do
+          if [ -x "$dir/clang-cl" ]; then real="$dir/clang-cl"; break; fi
+        done
+        if [ -z "$real" ]; then real=$(command -v clang-cl || true); fi
+        if [ -z "$real" ]; then
+          echo "::error::no clang-cl in /usr/lib/llvm-*/bin or on PATH: install clang-19, lld-19 and llvm-19 (Debian/Ubuntu) or clang, lld and llvm (Arch) on the runner"
+          exit 1
+        fi
+        major=$("$real" --version | sed -n 's/.*clang version \([0-9][0-9]*\).*/\1/p' | head -n 1)
+        if [ -z "$major" ] || [ "$major" -lt 19 ]; then
+          echo "::error::$real is Clang ${major:-of unknown version}; the MSVC CRT headers need Clang 19 or newer (STL1000): install clang-19, lld-19 and llvm-19 on the runner"
+          exit 1
+        fi
+        llvm_bin=$(dirname "$real")
+        for tool in lld-link llvm-lib; do
+          if [ ! -x "$llvm_bin/$tool" ] && ! command -v "$tool" >/dev/null; then
+            echo "::error::no $tool next to $real or on PATH: install lld-19 and llvm-19 on the runner"
+            exit 1
+          fi
+        done
+        echo "clang-cl: $real (Clang $major)"
+        echo "$llvm_bin" >> "$GITHUB_PATH"
+        if [ "$ISA_WRAPPER" = "true" ]; then
+          mkdir -p "$HOME/clang-cl-wrap"
+          printf '#!/bin/sh\nexec %s -msse4.1 -mpopcnt -mf16c "$@"\n' "$real" > "$HOME/clang-cl-wrap/clang-cl"
+          chmod +x "$HOME/clang-cl-wrap/clang-cl"
+          echo "$HOME/clang-cl-wrap" >> "$GITHUB_PATH"
+        fi

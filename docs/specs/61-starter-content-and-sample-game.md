@@ -382,7 +382,7 @@ add, inspect and verify the licensed starter pack (`book/agents/templates.md`)";
 - **Android aarch64**: the pack cooks to ASTC textures and Opus/Vorbis audio; the sample's touch layout is the template of record
   for the Android UI row; smoke on device via `adb forward`; the `templates` job runs `cargo ndk` check, device runs are nightly.
   The pack size ceiling matters for the APK: the full sample must fit the store-size guideline the packaging spec states.
-- **macOS**: testing-only; the template contract runs there when the Mac is available, never gating.
+- **macOS**: a shipping platform (ADR-8821; `crates/regia_platform/src/platform/macos.rs`); the template contract runs there in the Mac pass, which gates (ADR-8821 item 6).
 - Dependencies: none new (**Decision, ADR-1585**). `blake3` and `walkdir` are workspace dependencies already (desktop crates); `regia_templates::starter` adds them to its own `Cargo.toml` as `workspace = true`. Licence ids are checked against a fixed allow list of SPDX id strings in code (no `spdx` crate); atomic generation writes into a sibling temp directory named with pid and an atomic counter and renames it (no `tempfile` crate); the procedural texture writers use `image`, already a workspace dependency of the pipeline. The repo's own generators and loopgen are preferred over any external asset source.
 
 ## 12. Performance budget
@@ -403,10 +403,12 @@ a frame-time percentile from a recorded run, not a wall-clock wait.
 
 ## 13. Out of scope / follow-ups
 
+Each row below is parked under O-SPECOUT (ADR-10625) unless it names a lane or says it is built:
+
 - Asset marketplace or store, in-editor purchase, paid packs.
 - A second game (deferred by the owner until all other plan features are complete); a finished external demo is a separate effort
   that starts from the `sample` template.
-- Multiplayer template (waits for `regia_net`); VR/XR templates; console templates.
+- VR/XR templates; console templates. (The multiplayer template is built since: `net-game`, ADR-2039.)
 - Additional packs (themed environments, sci-fi, characters) and a pack manager with versioned updates and a diff view; here a
   pack update is a manual `content.starter_install { overwrite }`.
 - Voice acting; the sample's dialogue is text with subtitles.

@@ -33,6 +33,8 @@ use crate::server::Inbound;
 /// Every method, in schema order. Each entry is its own string literal on purpose.
 const CALLED: &[&str] = &[
     "agent.hello",
+    "agent.toolsets",
+    "agent.find_methods",
     "agent.guide",
     "agent.schema",
     "agent.changes",
@@ -277,6 +279,10 @@ const CALLED: &[&str] = &[
     "anim.bind_pose_get",
     "anim.bind_pose_set",
     "anim.clip_report",
+    "anim.trail",
+    "anim.dynamics_list",
+    "anim.dynamics_set_enabled",
+    "anim.dynamics_bake",
     "anim.motion_match",
     "anim.motion_match_set",
     "anim.motion_match_database",
@@ -286,6 +292,10 @@ const CALLED: &[&str] = &[
     "physics.overlap",
     "physics.closest_point",
     "physics.stats",
+    "physics.settings",
+    "physics.events",
+    "physics.sleep_events",
+    "physics.body_mass",
     "physics.convex_decompose",
     "physics.vehicles",
     "physics.vehicle_input",
@@ -331,6 +341,7 @@ const CALLED: &[&str] = &[
     "logic.emit",
     "logic.reload",
     "logic.status",
+    "logic.list",
     "logic.debug",
     "logic.world",
     "logic.world_set",
@@ -517,6 +528,10 @@ const CALLED: &[&str] = &[
     "audio.list_zones",
     "audio.set_zone",
     "audio.probe_zones",
+    "audio.acoustics_info",
+    "audio.acoustics_set",
+    "audio.acoustics_probe",
+    "audio.set_extended_source",
     "loop.get",
     "loop.set",
     "quit.request",
@@ -597,6 +612,7 @@ const CALLED: &[&str] = &[
     "render.set_mask_decals",
     "render.hair_get",
     "render.hair_set",
+    "render.headless_draw",
     "render.skinning",
     "render.set_skinning",
     "render.draw_integrity",
@@ -618,6 +634,7 @@ const CALLED: &[&str] = &[
     "render.frame_gen",
     "render.set_frame_gen",
     "render.shadow_stability",
+    "render.shadow_diagnose",
     "render.material_clock",
     "seeing.gi_denoise_check",
     "render.get_probe_specular",
@@ -929,6 +946,9 @@ const CALLED: &[&str] = &[
     "net.relevance",
     "net.why_not_relevant",
     "net.bandwidth",
+    "net.profile_bytes",
+    "net.bandwidth_entities",
+    "net.bandwidth_components",
     "net.set_client_rate",
     "net.profiles",
     "net.grant_relevance",
@@ -1056,6 +1076,8 @@ const CALLED: &[&str] = &[
     "render.get_occlusion",
     "render.set_occlusion",
     "render.set_shadow_occlusion",
+    "render.capsule_occlusion",
+    "render.set_capsule_occlusion",
     "render.get_radiance_cache",
     "render.set_radiance_cache",
     "lobby.status",
@@ -1120,6 +1142,7 @@ const CALLED: &[&str] = &[
     "profiler.capture",
     "profiler.compare",
     "profiler.timeline",
+    "profiler.counters",
     "world.hlod_proxy",
     "render.set_light_profile",
     "seeing.temporal_chart",
@@ -1264,6 +1287,7 @@ const CALLED: &[&str] = &[
     "fluid.sleep_mask",
     "physics.bike_step",
     "physics.bike_state",
+    "physics.backend",
     "app.startup_work",
     "memory.idle_ledger",
     "platform.power_state",
@@ -1347,6 +1371,8 @@ const CALLED: &[&str] = &[
     "nav.raycast",
     "nav.random_point",
     "nav.crowd_set_stuck",
+    "nav.crowd_set_air_control",
+    "nav.crowd_set_air_input",
     "assets.texpack_dry_run",
     "physics.track_step",
     "physics.track_state",
@@ -1357,6 +1383,8 @@ const CALLED: &[&str] = &[
     "audio.patch_trigger",
     "audio.dsp_state",
     "audio.dsp_set",
+    "anim.synthesize",
+    "anim.synthesize_preview",
     "render.visible_entities",
     "gen.mesh",
     "gen.contour",
@@ -1404,6 +1432,8 @@ const CALLED: &[&str] = &[
     "ai.senses",
     "ai.formation_get",
     "ai.formation_set",
+    "ai.wingman_plan",
+    "ai.mode_orders",
     "sim_bridge.presentation_stats",
     "terrain.seam_report",
     "assets.check_contract",
@@ -1489,10 +1519,28 @@ const CALLED: &[&str] = &[
     "platform.cache_cap",
     "detsim.projectile_penetrate",
     "detsim.hover_fleet_collide",
+    "detsim.mount_step",
     "logs.sharing_status",
     "logs.sharing_set",
     "logs.send",
     "seeing.hdr_check",
+    "foliage.plant",
+    "safe_area.get",
+    "safe_area.set_override",
+    "crowd.promote",
+    "crowd.demote",
+    "crowd.promotion_status",
+    "wind.field",
+    "wind.sample",
+    "wind.set_field",
+    "wind.gust",
+    "wind.add_source",
+    "wind.remove_source",
+    "render.get_shadow_filter",
+    "render.set_shadow_filter",
+    "anim.notify_map_get",
+    "anim.notify_map_edit",
+    "anim.notify_log",
     "render.looks",
     "render.set_looks",
     "diagnostics.alloc_failures",
@@ -1504,6 +1552,34 @@ const CALLED: &[&str] = &[
     "stage.request",
     "material.graph_fallback",
     "material.set_graph_fallback",
+    "ui.last_click",
+    "ui.layout_invalidations",
+    "render.volumes",
+    "render.set_volume_quality",
+    "scene.volume_from_fluid",
+    "audio.offline_tools",
+    "terrain.offline_tools",
+    "play.physical_plan",
+    "diagnostics.lifeline",
+    "foliage.dynamics",
+    "foliage.set_dynamics",
+    "foliage.auto_rig",
+    "foliage.adopt",
+    "foliage.contacts",
+    "foliage.push",
+    "foliage.trample",
+    "foliage.clear_trample",
+    "foliage.break",
+    "physics.debris_replay",
+    "physics.capture_probe",
+    "physics.det_debris_step",
+    "physics.det_debris_state",
+    "physics.prediction_stats",
+    "physics.prediction_inject",
+    "ragdoll.spawn_from_skeleton",
+    "ragdoll.set_strength",
+    "ragdoll.part_poses",
+    "physics.v2_vehicle_simulate",
 ];
 
 /// Parameters that keep a call on the immediate path.
@@ -1514,6 +1590,10 @@ const CALLED: &[&str] = &[
 /// a GPU trace when that feature is on.
 fn params_for(method: &str) -> Value {
     match method {
+        "audio.offline_tools" => json!({"operation":"levels","samples":[0,1,0]}),
+        "terrain.offline_tools" => {
+            json!({"operation":"diff","frame":{"cols":2,"rows":2,"cell_m":[1,1],"origin":[0,0]},"heights":[0,0,0,0],"after":[0,1,0,0]})
+        }
         "renderer.minspec_explain" => json!({ "profile": "pascal" }),
         // Never write into the crate folder: an `out` outside the project is refused, and a
         // missing `file` is a parameter error.
@@ -1536,7 +1616,9 @@ fn params_for(method: &str) -> Value {
         "detsim.hover_step" => json!({ "input": { "throttle": 1.0 }, "steps": 1 }),
         "detsim.hover_probe" => json!({ "script": "hop" }),
         "detsim.ground_vehicle_simulate" => json!({ "model": "wheeled", "steps": 10 }),
+        "physics.v2_vehicle_simulate" => json!({ "kind": "wheeled", "maneuver": "launch", "steps": 10 }),
         "detsim.projectile_penetrate" => json!({ "launch": { "vel": [300.0, 0.0, 0.0] }, "steps": 10 }),
+        "detsim.mount_step" => json!({ "aim": { "yaw": 0.5, "pitch": 0.2 }, "steps": 10 }),
         "detsim.hover_fleet_collide" => json!({ "hulls": [{ "pos": [0.0, 0.0] }], "steps": 2 }),
         "anim.gait_simulate" | "anim.foot_plant_simulate" => json!({ "steps": 10 }),
         "camera.blend_to" => json!({ "translation": [0.0, 0.0, 0.0], "duration": 0.0 }),
@@ -2075,6 +2157,7 @@ const FUZZ_SKIP: &[&str] = &[
     "logs.send",
     // One extra frame on the GPU with the HDR copy (ADR-10908).
     "seeing.hdr_check",
+    "audio.offline_tools",
 ];
 
 /// A small deterministic generator (xorshift64*, Vigna 2016), so the fuzz needs no dependency and
@@ -2447,13 +2530,18 @@ fn authored_looks_dispatch_round_trips_and_read_only_refuses_edits() {
         json!({
             "entity":entity.to_bits(), "sort_bias": -12,
             "spot_lobes": { "diffuse_color":[1,0,0], "specular_color":[0,0,1], "cone_falloff":4 },
-            "point_falloff": { "coefficients":[0,1,0], "reference_distance":2 }
+            "point_falloff": { "coefficients":[0,1,0], "reference_distance":2 },
+            "unlit_fog": true
         }),
     )
     .expect("dispatch");
     assert!(set.error.is_none(), "{set:?}");
     let get = call(&mut app, "render.looks", json!({"entity":entity.to_bits()})).expect("read");
     assert_eq!(set.result, get.result);
+    assert_eq!(
+        get.result.as_ref().and_then(|r| r.get("unlit_fog")),
+        Some(&json!(true))
+    );
     app.world_mut()
         .resource_mut::<AgentPermissions>()
         .config
@@ -2469,4 +2557,84 @@ fn authored_looks_dispatch_round_trips_and_read_only_refuses_edits() {
     assert_eq!(get.result, still.result);
     let guide = call(&mut app, "agent.guide", json!({"topic":"render-looks"})).expect("guide");
     assert!(guide.error.is_none(), "{guide:?}");
+}
+
+#[test]
+fn ai_orders_wingman_dispatch_returns_plans_and_documented_errors() {
+    let mut app = app();
+    let mut params = json!({
+        "world": { "units": [{ "id": 7, "team": 1, "pos": [1, 0, 2] }] },
+        "command": { "kind": "hold" },
+        "units": [7, 50]
+    });
+    let response = call_nowait(&mut app, "ai.wingman_plan", params.clone()).expect("immediate reply");
+    let result = response
+        .result
+        .unwrap_or_else(|| panic!("error: {:?}", response.error));
+    assert_eq!(result["plans"][0]["id"], 7);
+    assert_eq!(result["plans"][0]["steer"]["point"], json!([1.0, 0.0, 2.0]));
+    assert_eq!(result["missing"], json!([50]));
+
+    params["command"]["kind"] = json!("dance");
+    let response = call_nowait(&mut app, "ai.wingman_plan", params).expect("immediate reply");
+    let error = response.error.expect("unknown command");
+    let data = error.data.expect("error data");
+    assert_eq!(data["code"], "unknown_command");
+    assert!(
+        data["known"]
+            .as_array()
+            .expect("known commands")
+            .contains(&json!("hold"))
+    );
+}
+
+#[test]
+fn ai_orders_mode_dispatch_returns_orders_and_excludes_dead_bots() {
+    let mut app = app();
+    let params = json!({
+        "mode": "koth",
+        "bots": [
+            { "id": 7, "team": 1, "pos": [0, 0, 0] },
+            { "id": 8, "team": 1, "pos": [1, 0, 0], "hull_pct": 0 }
+        ],
+        "hill": { "min": [20, -5, -5], "max": [30, 5, 5] }
+    });
+    let response = call_nowait(&mut app, "ai.mode_orders", params).expect("immediate reply");
+    let result = response
+        .result
+        .unwrap_or_else(|| panic!("error: {:?}", response.error));
+    assert_eq!(result["orders"].as_array().expect("orders").len(), 1);
+    assert_eq!(result["orders"][0]["id"], 7);
+    assert!(result["orders"][0]["koth"].is_string());
+    assert_eq!(result["dead"], json!([8]));
+}
+
+#[test]
+fn debris_replay_dispatch_reports_state_and_budget_error() {
+    let mut app = app();
+    let request = crate::contract::contract("physics.debris_replay")
+        .expect("valid replay response")
+        .example_json();
+    let result =
+        call_nowait(&mut app, "physics.debris_replay", request.clone()).expect("valid replay response");
+    assert!(result.error.is_none(), "{result:?}");
+    let value = result.result.expect("valid replay response");
+    assert_eq!(value["position"], json!([0.0, 0.0, 0.0]));
+    assert_eq!(value["landed"], 1);
+    assert_eq!(value["integration"], "semi_implicit_euler");
+    let again =
+        call_nowait(&mut app, "physics.debris_replay", request.clone()).expect("valid replay response");
+    assert_eq!(
+        again.result.expect("valid replay response")["state_hash"],
+        value["state_hash"]
+    );
+    let mut invalid = request;
+    invalid["age"] = json!(11);
+    let result = call_nowait(&mut app, "physics.debris_replay", invalid).expect("valid replay response");
+    let error = result.error.expect("valid replay response");
+    assert!(
+        serde_json::to_string(&error)
+            .expect("valid replay response")
+            .contains("debris_tick_budget")
+    );
 }

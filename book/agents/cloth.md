@@ -832,9 +832,9 @@ the file's `sim_mesh` / `surface` at another glTF. Unsaved edits in this panel a
 
 | Method | Class | Params | Result |
 |---|---|---|---|
-| `editor.cloth_panel_state` | read | `entity?` | `{ open, path, dirty, source: { kind, name, preset?, params, tether?, self_collision?, wind_model?, maps }, sim_mesh, sim_error, instance, paint, simulate, preview, gizmos, selected, gizmo_shapes: { proxy, snapshot, reach, standoff }, undo_depth, redo_depth, error }` |
+| `editor.cloth_panel_state` | read | `entity?` | `{ open, path, dirty, source: { kind, name, preset?, params, tether?, self_collision?, wind_model?, maps }, sim_mesh, sim_error, instance, paint, simulate, preview, gizmos, selected, gizmo_shapes: { proxy, snapshot, reach, standoff }, undo_depth, redo_depth, paint_job, error }` |
 | `editor.cloth_panel_edit` | assets | `path?`, `entity?`, `params?: { name: number }`, `preset?`, `tether?`, `self_collision?: { mode, radius }`, `wind_model?: { mode, drag, lift, gain }`, `blend?`, `lod_distances?`, `gizmos?`, `selected?`, `paint?: { on, map, value, radius, falloff, strength, spacing, ramp }`, `simulate?`, `preview_steps?: 1..=600`, `undo?`, `redo?`, `save?` | the state plus `written` |
-| `editor.cloth_paint_stroke` | assets | `points: [[x, y, z]]` (model space, rest pose), `path?`, `entity?`, `map?`, `value?`, `radius?`, `falloff?`, `strength?`, `spacing?`, `values?` | `{ dabs, changed, instances, map, undo_depth, values? }` |
+| `editor.cloth_paint_stroke` | assets | `points: [[x, y, z]]` (model space, rest pose) or `pixels: [[x, y]]` (pane-local), `pressures?`, `view?`, `width?`, `height?`, `path?`, `entity?`, `map?`, `value?`, `radius?`, `falloff?`, `strength?`, `spacing?`, `values?` | `{ dabs, changed, instances, map, undo_depth, values? }` |
 
 `editor.cloth_panel_edit` applies the file changes all or nothing (one bad name refuses the call), then the instance
 fields, the brush, gizmos, selection, the preview, undo / redo and the save, in that order.
@@ -854,7 +854,36 @@ edit's own reasons from `physics.cloth_edit_map` (`cloth_bad_param`, `cloth_part
 - **One field, one line:** `editor.cloth_panel_edit { path, params: { damping: 1.25 }, save: true }`; the file differs
   from the original in the `damping` line only.
 - **Paint equals the headless edit:** `editor.cloth_paint_stroke { points, map, value, radius, falloff, strength }`,
-  then replay its `dabs` as `physics.cloth_edit_map` `sphere` edits on another instance: the maps are equal.
+  then replay its `dabs` as `physics.cloth_edit_map` `sphere` edits on another instance with the same full-pressure
+  brush. See [Brush strokes on meshes](mesh-brush.md) for pressure, gap handling and viewport job status.
 - **Undo restores the file:** edit, save, `{ undo: true }` per step, `{ save: true }`: the file has its original bytes.
 - **Gizmos:** `{ gizmos: true, selected: [i, j, k] }`: `gizmo_shapes.reach` and `gizmo_shapes.standoff` are 3; with
   `gizmos: false` (the default) every count is 0.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+editor.cloth_paint_stroke {
+                            "points": [
+                              [
+                                0.0,
+                                0.0,
+                                0.0
+                              ],
+                              [
+                                1.0,
+                                0.0,
+                                0.0
+                              ]
+                            ],
+                            "entity": 4294967301,
+                            "radius": 1.0,
+                            "falloff": "linear"
+                          }
+editor.cloth_panel_edit {"entity": 4294967301}
+editor.cloth_panel_state {"entity": 4294967301}
+physics.cloth_health {"target": {"name": "banner"}}
+```

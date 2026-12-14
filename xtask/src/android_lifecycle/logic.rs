@@ -4,11 +4,16 @@
 //!
 //! Nothing here touches a device, so every rule is unit-tested on fixture text.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 
 use serde::Serialize;
 
+/// Logged by the engine once per process, just before the first `Resumed` (a cold start).
+pub const MARK_STARTED: &str = "regia lifecycle: Started";
+/// Logged by the engine when the event loop exits (the activity finished), just before the process
+/// ends itself (ADR-013).
+pub const MARK_WILL_TERMINATE: &str = "regia lifecycle: WillTerminate";
 /// Logged by the engine after every resume, including the first.
 pub const MARK_RESUMED: &str = "regia lifecycle: Resumed";
 /// Logged by the engine on suspend.
@@ -52,6 +57,17 @@ pub struct SurfaceAuditLine {
     /// Broken surface rules so far (surface kept while suspended, missing after resume, counts
     /// that do not add up).
     pub violations: u64,
+}
+
+/// Retains the latest audit with the highest violation count across processes (ADR-11363).
+/// A cold start resets the platform counters, but must not erase an earlier failing audit.
+pub fn record_surface_audit(selected: &mut Option<SurfaceAuditLine>, observed: SurfaceAuditLine) {
+    if selected
+        .as_ref()
+        .is_none_or(|previous| observed.violations >= previous.violations)
+    {
+        *selected = Some(observed);
+    }
 }
 
 /// Parses a `regia surface audit: suspends=… resumes=… created=… dropped=… live=… windows=…
@@ -205,7 +221,10 @@ pub enum Crash {
 /// tag `RustPanic`, `ANR in <package>`, and the engine's device-lost exit
 /// ([`MARK_DEVICE_LOST`]). A signal belongs to the app when it carries the tag `RustPanic`, is
 /// the app's ANR, comes from one of the app's pids, or names the package. A tombstone header
-/// naming the package also claims the rest of that tombstone (same pid).
+/// naming the package (or one of the app's pids) also claims the rest of that tombstone (same
+/// writer pid) and remembers the crashed app pid from its `pid: N` header. Seeing
+/// `regia lifecycle: Started` also registers the emitting pid, so a process that crashes during
+/// cold start before `am start -W` returns still attributes its `Fatal signal` lines.
 ///
 /// One more line fails the run without being a crash marker: Zygote's `Process <pid> exited
 /// cleanly (<status>)` for one of the app's pids with a status other than 0. The engine leaves
@@ -215,7 +234,7 @@ pub enum Crash {
 pub struct CrashTracker {
     package: String,
     app_pids: HashSet<u32>,
-    tombstone_pids: HashSet<u32>,
+    tombstone_pids: HashMap<u32, Option<u32>>,
 }
 
 impl CrashTracker {
@@ -224,7 +243,7 @@ impl CrashTracker {
         Self {
             package: package.to_owned(),
             app_pids: HashSet::new(),
-            tombstone_pids: HashSet::new(),
+            tombstone_pids: HashMap::new(),
         }
     }
 
@@ -235,9 +254,21 @@ impl CrashTracker {
 
     /// Classifies one raw logcat line; `None` when it is not a crash signal.
     pub fn check(&mut self, line: &str) -> Option<Crash> {
+        self.check_with_pid(line).map(|(crash, _)| crash)
+    }
+
+    /// Classifies one raw logcat line and, for an app crash, returns the crashed app pid when
+    /// known (the line's writer pid, or the crashed pid parsed from a tombstone's `pid: N` header
+    /// and carried across its `F DEBUG` continuation lines).
+    pub fn check_with_pid(&mut self, line: &str) -> Option<(Crash, Option<u32>)> {
         let parsed = parse_log_line(line);
+        if line.contains(MARK_STARTED)
+            && let Some(pid) = parsed.pid
+        {
+            self.app_pids.insert(pid);
+        }
         if let Some((pid, status)) = parse_process_exit(parsed.message) {
-            return (status != 0 && self.app_pids.contains(&pid)).then_some(Crash::App);
+            return (status != 0 && self.app_pids.contains(&pid)).then_some((Crash::App, Some(pid)));
         }
         let tombstone = (parsed.priority == Some('F') && parsed.tag == "DEBUG")
             || line.contains(" F DEBUG")
@@ -256,19 +287,62 @@ impl CrashTracker {
         }
         let names_app = line.contains(&self.package);
         let from_app = parsed.pid.is_some_and(|p| self.app_pids.contains(&p));
-        let continues_tombstone = tombstone && parsed.pid.is_some_and(|p| self.tombstone_pids.contains(&p));
+        let header_pid = tombstone.then(|| parse_tombstone_pid(parsed.message)).flatten();
+        let header_from_app = header_pid.is_some_and(|p| self.app_pids.contains(&p));
         if tombstone
-            && names_app
-            && let Some(pid) = parsed.pid
+            && header_pid.is_some()
+            && !names_app
+            && !header_from_app
+            && let Some(writer_pid) = parsed.pid
         {
-            self.tombstone_pids.insert(pid);
+            self.tombstone_pids.remove(&writer_pid);
         }
-        Some(if panic || anr || names_app || from_app || continues_tombstone {
-            Crash::App
+        let continues_tombstone =
+            tombstone && parsed.pid.is_some_and(|p| self.tombstone_pids.contains_key(&p));
+        // On Android 12+, `crash_dump64` logs `Cmdline: <package>` on the line immediately before
+        // `pid: <N>, tid: ... >>> <package> <<<`. Wait for the `pid:` header before claiming the
+        // tombstone so the crashed app pid is known for cycle attribution (ADR-12156).
+        if tombstone
+            && !from_app
+            && !continues_tombstone
+            && parsed.message.trim_start().starts_with("Cmdline:")
+        {
+            return None;
+        }
+        if tombstone
+            && (names_app || header_from_app)
+            && let Some(writer_pid) = parsed.pid
+        {
+            let existing = self.tombstone_pids.get(&writer_pid).copied().flatten();
+            let crashed_pid = header_pid.or(existing).or_else(|| from_app.then_some(writer_pid));
+            self.tombstone_pids.insert(writer_pid, crashed_pid);
+        }
+        if panic || anr || names_app || from_app || header_from_app || continues_tombstone {
+            let crashed_pid = if tombstone {
+                header_pid
+                    .or_else(|| {
+                        parsed
+                            .pid
+                            .and_then(|p| self.tombstone_pids.get(&p).copied().flatten())
+                    })
+                    .or_else(|| parsed.pid.filter(|_| from_app))
+            } else if anr {
+                parsed.pid.filter(|_| from_app)
+            } else {
+                parsed.pid
+            };
+            Some((Crash::App, crashed_pid))
         } else {
-            Crash::Foreign
-        })
+            Some((Crash::Foreign, None))
+        }
     }
+}
+
+/// Parses the crashed app pid from an Android tombstone header (`pid: 8012, tid: ...`).
+fn parse_tombstone_pid(message: &str) -> Option<u32> {
+    let rest = message.trim_start().strip_prefix("pid:")?.trim_start();
+    let end = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
+    rest[..end].parse().ok()
 }
 
 /// Total PSS in KB from `dumpsys meminfo <package>` output, or `None` when the output has
@@ -513,7 +587,7 @@ pub fn leak_verdict(baseline: u64, final_kb: u64, tolerance: f64) -> (f64, bool)
 pub fn rotation_sequence(count: u32, current: Option<u32>) -> Vec<u32> {
     let first = if current == Some(1) { 3 } else { 1 };
     (0..count)
-        .map(|i| if i % 2 == 0 { first } else { 4 - first })
+        .map(|i| if i.is_multiple_of(2) { first } else { 4 - first })
         .collect()
 }
 
@@ -741,8 +815,12 @@ pub struct Report {
     pub crash_lines: Vec<String>,
     /// Crash signal lines from other processes (reported, not failed).
     pub foreign_crash_lines: Vec<String>,
-    /// The last `regia surface audit:` line (`None` from engine builds before ADR-527).
+    /// The latest audit with the highest violation count (`None` before ADR-527), so a clean
+    /// cold start cannot hide an earlier process's violation (ADR-11363).
     pub surface_audit: Option<SurfaceAuditLine>,
+    /// The `--start-stop-cycles` phase's counters and per-cycle records (`None` when the phase did
+    /// not run; ADR-11363).
+    pub start_stop: Option<super::start_stop::CycleCounter>,
     /// Why the run stopped early, if it did.
     pub aborted: Option<String>,
     /// The verdict's reasons; empty means PASS.
@@ -796,6 +874,9 @@ impl Report {
                 }
             }
             _ => failures.push("no PSS measurement pair (baseline and final)".into()),
+        }
+        if let Some(counter) = &self.start_stop {
+            failures.extend(counter.failures());
         }
         self.verdict = if failures.is_empty() { "pass" } else { "fail" }.into();
         self.failures = failures;
@@ -866,6 +947,9 @@ impl Report {
             ),
             None => "  surfaces     no surface audit line (engine before ADR-527)".to_owned(),
         });
+        if let Some(counter) = &self.start_stop {
+            lines.extend(counter.summary());
+        }
         lines.extend(self.failures.iter().map(|f| format!("  FAIL: {f}")));
         lines
     }
@@ -1207,6 +1291,50 @@ Uptime: 5120934 Realtime: 5120934
         assert_eq!(
             t.check("F/DEBUG   ( 8100):       #01 pc 0000000000012399"),
             Some(Crash::App)
+        );
+    }
+
+    #[test]
+    fn tombstone_check_with_pid_carries_crashed_pid_across_debuggerd_lines() {
+        let mut t = CrashTracker::new(PKG);
+        t.add_app_pid(8012);
+        assert_eq!(
+            t.check_with_pid(&format!(
+                "10-04 12:00:01.000  8100  8100 F DEBUG   : Cmdline: {PKG}"
+            )),
+            None,
+            "Cmdline preamble waits for the pid header so the crashed app pid is known"
+        );
+        assert_eq!(
+            t.check_with_pid(&format!(
+                "10-04 12:00:01.001  8100  8100 F DEBUG   : pid: 8012, tid: 8040, name: GameThread  >>> {PKG} <<<"
+            )),
+            Some((Crash::App, Some(8012)))
+        );
+        assert_eq!(
+            t.check_with_pid(&format!(
+                "10-04 12:00:01.002  8100  8100 F DEBUG   :       #00 pc 0000000000012345  /data/app/~~x/{PKG}-y/lib/arm64/libmain.so"
+            )),
+            Some((Crash::App, Some(8012)))
+        );
+        assert_eq!(
+            t.check_with_pid("F/DEBUG   ( 8100):       #01 pc 0000000000012399"),
+            Some((Crash::App, Some(8012)))
+        );
+    }
+
+    #[test]
+    fn started_marker_registers_app_pid_for_subsequent_fatal_signal() {
+        let mut t = CrashTracker::new(PKG);
+        assert_eq!(
+            t.check_with_pid("10-04 12:00:00.000  8012  8012 I regia   : regia lifecycle: Started"),
+            None
+        );
+        assert_eq!(
+            t.check_with_pid(
+                "10-04 12:00:00.001  8012  8040 F libc    : Fatal signal 11 (SIGSEGV), code 1, fault addr 0x0 in tid 8040 (GameThread), pid 8012 (o.hello_window)"
+            ),
+            Some((Crash::App, Some(8012)))
         );
     }
 
@@ -1644,5 +1772,69 @@ Uptime: 5120934 Realtime: 5120934
             "a missing audit line is not a failure"
         );
         assert!(old_engine.summary().join("\n").contains("no surface audit line"));
+    }
+
+    #[test]
+    fn surface_audit_failure_survives_a_cold_restart() {
+        let dirty = SurfaceAuditLine {
+            resumes: 5,
+            created: 5,
+            dropped: 4,
+            live: 1,
+            windows: 1,
+            violations: 2,
+            ..SurfaceAuditLine::default()
+        };
+        let restarted = SurfaceAuditLine {
+            resumes: 1,
+            created: 1,
+            live: 1,
+            windows: 1,
+            ..SurfaceAuditLine::default()
+        };
+        let mut report = passing_report();
+        for audit in [
+            dirty,
+            SurfaceAuditLine {
+                violations: 1,
+                ..restarted
+            },
+            restarted,
+        ] {
+            record_surface_audit(&mut report.surface_audit, audit);
+        }
+        report.evaluate();
+        assert_eq!(
+            report.verdict, "fail",
+            "a clean new process must not hide a violation"
+        );
+        assert_eq!(report.surface_audit, Some(dirty));
+        assert!(
+            report
+                .failures
+                .iter()
+                .any(|f| f.starts_with("surface audit: 2 violation(s)"))
+        );
+    }
+
+    #[test]
+    fn clean_surface_audits_still_report_the_latest_snapshot() {
+        let first = SurfaceAuditLine {
+            resumes: 1,
+            created: 1,
+            live: 1,
+            windows: 1,
+            ..SurfaceAuditLine::default()
+        };
+        let latest = SurfaceAuditLine {
+            resumes: 2,
+            created: 2,
+            dropped: 1,
+            ..first
+        };
+        let mut selected = None;
+        record_surface_audit(&mut selected, first);
+        record_surface_audit(&mut selected, latest);
+        assert_eq!(selected, Some(latest));
     }
 }

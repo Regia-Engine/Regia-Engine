@@ -162,3 +162,14 @@ simulated clients).
 - Player state is read from the player entity and the pawn named at join; state on other owned entities is the game's
   to mirror onto one of those, or to read from `player_record`.
 - One world per level folder; two server processes must not share a `[persistence] dir`.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+server.persistence_status
+server.restore {"confirm": true, "slot": 12}
+server.save_now
+```

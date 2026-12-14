@@ -90,7 +90,7 @@ fn reason(error: &RpcError) -> &str {
 }
 
 /// Interns a panel id or title for the `Copy` [`Panel`] tab key (one leak per distinct string).
-fn intern(text: &str) -> &'static str {
+pub(crate) fn intern(text: &str) -> &'static str {
     static NAMES: std::sync::OnceLock<std::sync::Mutex<BTreeSet<&'static str>>> = std::sync::OnceLock::new();
     let names = NAMES.get_or_init(Default::default);
     let mut names = names.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -383,6 +383,40 @@ pub fn open(world: &mut World, id: &str) -> Result<Panel, RpcError> {
     panels.open.insert(id.to_owned(), panel);
     world.insert_non_send(panels);
     Ok(tab)
+}
+
+/// Loads the utility panels whose tabs a restored layout placed
+/// ([`crate::editor_layout::RestoreReport::utility`], layout version 4): each placeholder tab
+/// becomes the loaded panel's tab (its title from the sidecar); the tab of a panel that no longer
+/// loads is removed. Returns the ids removed.
+pub fn resolve_restored_tabs(
+    world: &mut World,
+    dock: &mut egui_dock::DockState<Panel>,
+    ids: &[String],
+) -> Vec<String> {
+    let mut removed = Vec::new();
+    for id in ids {
+        let key = intern(id);
+        let placeholder = Panel::UtilityPanel(key, key);
+        let Some(path) = dock.find_tab(&placeholder) else {
+            continue;
+        };
+        match open(world, id) {
+            Ok(tab) => {
+                if let Ok(leaf) = dock.leaf_mut(path.node_path())
+                    && let Some(slot) = leaf.tabs.get_mut(path.tab.0)
+                {
+                    *slot = tab;
+                }
+            }
+            Err(err) => {
+                tracing::warn!(target: "regia_editor", "utility panel {id:?} not restored: {}", err.message);
+                dock.remove_tab(path);
+                removed.push(id.clone());
+            }
+        }
+    }
+    removed
 }
 
 /// Whether a panel may run `call` (the module docs' safe subset); the refusal message otherwise.

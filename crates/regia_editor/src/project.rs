@@ -85,6 +85,25 @@ pub struct OpenedProject {
 
 /// Draws the browser. Returns the button the user pressed this frame.
 pub fn browser_panel(ui: &mut egui::Ui, state: &mut ProjectBrowserState) -> Option<BrowserAction> {
+    draw_browser(ui, state, None)
+}
+
+/// Draws the browser with the editor world, as the shell does: adds the Quick settings section
+/// (language, theme, UI scale, default layout; [`crate::quick_settings`]), which writes the user
+/// preferences in `world`. Returns the button the user pressed this frame.
+pub fn browser_panel_with_world(
+    ui: &mut egui::Ui,
+    state: &mut ProjectBrowserState,
+    world: &mut World,
+) -> Option<BrowserAction> {
+    draw_browser(ui, state, Some(world))
+}
+
+fn draw_browser(
+    ui: &mut egui::Ui,
+    state: &mut ProjectBrowserState,
+    world: Option<&mut World>,
+) -> Option<BrowserAction> {
     let mut action = None;
     egui::CentralPanel::default().show(ui, |ui| {
         ui.heading(tr!("ed-project-projects", "Projects"));
@@ -92,6 +111,9 @@ pub fn browser_panel(ui: &mut egui::Ui, state: &mut ProjectBrowserState) -> Opti
             "ed-project-open-a-project-or-create",
             "Open a project, or create one from a template."
         ));
+        if let Some(world) = world {
+            crate::quick_settings::quick_settings_section(ui, world);
+        }
         ui.separator();
         // Thumbnails, tags, search and per-project actions (`recent_meta`).
         if let Some(path) = crate::recent_meta::recent_section(ui) {
@@ -167,9 +189,11 @@ pub fn open_project(world: &mut World, root: &Path) -> Result<OpenedProject, Str
         ));
     }
     let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    crate::project_upgrade::prepare(world, &root)?;
     world.insert_resource(EditorProject {
         root: Some(root.clone()),
     });
+    world.remove_resource::<crate::window_state::ReopenQueue>();
     if !crate::safe_mode::enabled(world) {
         crate::extension::host::project_opened(world, &root);
     }
@@ -189,7 +213,7 @@ pub fn open_project(world: &mut World, root: &Path) -> Result<OpenedProject, Str
         let fresh = level_io::new_level(world);
         world.insert_resource(fresh);
     }
-    let startup = if crate::safe_mode::enabled(world) {
+    let startup = if !crate::window_session::automatic_reopen_allowed(world) {
         None
     } else {
         startup_level(&root)
@@ -207,6 +231,7 @@ pub fn open_project(world: &mut World, root: &Path) -> Result<OpenedProject, Str
         },
         None => None,
     };
+    crate::window_session::prepare_offer(world, &root);
     remember_recent(&root);
     if world
         .get_resource::<crate::asset_watch::LiveAssetReload>()
@@ -288,6 +313,24 @@ pub fn startup_level(root: &Path) -> Option<PathBuf> {
 /// Recent project roots that still contain a `Regia.toml`, newest first.
 #[must_use]
 pub fn load_recents() -> Vec<PathBuf> {
+    load_recent_list()
+        .into_iter()
+        .filter(|path| regia_core::brand::is_project_root(path))
+        .take(RECENT_UNPINNED_CAP)
+        .collect()
+}
+
+/// Most unpinned projects the recent list keeps; pinned ones are kept on top of these.
+pub const RECENT_UNPINNED_CAP: usize = 12;
+
+/// Most lines read from the recent-projects file, so a hand-edited list cannot make the browser
+/// stat thousands of folders every frame.
+pub const RECENT_LIST_MAX: usize = 64;
+
+/// Every project on the recent list, newest first, including ones whose folder is gone (the
+/// browser marks those missing). Duplicates are dropped; at most [`RECENT_LIST_MAX`] entries.
+#[must_use]
+pub fn load_recent_list() -> Vec<PathBuf> {
     let file = recent_file();
     // Until this editor writes its own list, read the one kept before the rename (ADR-1429) or
     // before the recents file joined the shared config resolution; the next `remember_recent`
@@ -295,13 +338,21 @@ pub fn load_recents() -> Vec<PathBuf> {
     let Some(text) = read_recents_text(&file, |key| regia_core::brand::env_var_os(key), cfg!(windows)) else {
         return Vec::new();
     };
-    text.lines()
+    let mut list: Vec<PathBuf> = Vec::new();
+    for path in text
+        .lines()
         .map(str::trim)
         .filter(|line| !line.is_empty())
         .map(PathBuf::from)
-        .filter(|path| regia_core::brand::is_project_root(path))
-        .take(12)
-        .collect()
+    {
+        if !list.contains(&path) {
+            list.push(path);
+        }
+        if list.len() == RECENT_LIST_MAX {
+            break;
+        }
+    }
+    list
 }
 
 /// Reads the recent-projects list, falling back across the locations an older build wrote:
@@ -362,12 +413,26 @@ fn legacy_launch_recent_files(
     out
 }
 
-/// Remembers `root` at the front of the recent-projects list (at most 12, dead entries dropped).
+/// Remembers `root` at the front of the recent-projects list. Pinned projects are always kept;
+/// of the others the newest [`RECENT_UNPINNED_CAP`] are, including ones whose folder is gone, so
+/// the browser can show them as missing.
 pub fn remember_recent(root: &Path) {
-    let mut list = load_recents();
+    let mut list = load_recent_list();
     list.retain(|path| path != root);
     list.insert(0, root.to_path_buf());
-    list.truncate(12);
+    // Only cap unpinned entries when the sidecar loaded cleanly: on a torn or newer-version
+    // sidecar we cannot tell which entries are pinned, so keep the reordered list uncapped.
+    if let Ok(meta) = crate::recent_meta::load_meta() {
+        let mut unpinned = 0;
+        list.retain(|path| {
+            let key = path.display().to_string();
+            if meta.projects.get(&key).is_some_and(|entry| entry.pinned) {
+                return true;
+            }
+            unpinned += 1;
+            unpinned <= RECENT_UNPINNED_CAP
+        });
+    }
     let file = recent_file();
     if let Some(parent) = file.parent()
         && let Err(err) = std::fs::create_dir_all(parent)

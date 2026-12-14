@@ -284,7 +284,13 @@ pub fn save_doc(world: &mut World, key: &DocKey) -> Result<(), String> {
         .get_resource::<DocAutosaveRegistry>()
         .and_then(|registry| registry.save_hook(&key.kind))
         .ok_or_else(|| format!("{} documents are saved from their editor", key.kind))?;
-    (hook.save)(world, key)
+    (hook.save)(world, key)?;
+    // An untitled document has no file path to report.
+    if let Some(original) = &key.original {
+        let path = crate::extension::events::shown_path(world, original);
+        crate::extension::events::emit(world, crate::extension::events::EditorEvent::AssetSaved { path });
+    }
+    Ok(())
 }
 
 /// The dirty documents of every registered editor: the open ones, then the retained ones
@@ -1403,6 +1409,12 @@ pub fn tick(world: &mut World, input: TickInput<'_>) -> TickReport {
         let finished = state.worker.poll();
         state.absorb(finished);
     }
+    if crate::viewport::gizmo_drag::LevelGizmoDrag::previewing(world) {
+        if !input.force {
+            return report;
+        }
+        crate::viewport::gizmo_drag::LevelGizmoDrag::cancel_preview(world);
+    }
 
     // A document this session autosaved and that is clean now was saved (or reverted): its
     // autosave goes, behind any write still queued for it.
@@ -1457,6 +1469,11 @@ pub fn tick(world: &mut World, input: TickInput<'_>) -> TickReport {
     }
     if !due {
         return report;
+    }
+    // The open modeling document rewrites the asset its own export created (spec 127 § 6); it
+    // writes nothing when clean or before its first export.
+    if let Err(e) = crate::modeling_export::autosave(world) {
+        tracing::warn!(target: "regia_editor", "modeling autosave: {}", e.message);
     }
     // The last tick is still queued or running: this one waits (the timer is not reset, so the
     // first frame after the worker reports back writes the latest snapshot). Ticks are
@@ -1566,6 +1583,8 @@ fn level_write(
     if variant_doc {
         return variant_level_write(world, open.id, path, target);
     }
+    // The Outliner's creation order is saved with the entities (scene format v16, ADR-12507).
+    crate::outliner_columns::stamp_creation_ordinals(world, open.id);
     // The recovery copy is what a save writes: no `EditorOnly` entities (ADR-7205), no running
     // sequence preview's values (ADR-9710), the level's layer binding kept (ADR-7203). Only the
     // entities that changed since the last tick are reflected (ADR-7748).

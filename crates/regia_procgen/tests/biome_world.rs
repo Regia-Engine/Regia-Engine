@@ -705,3 +705,81 @@ fn capture_scatter_follows_lowest_terrain_guid() {
         "the sloped high-guid map alone places differently (the test can tell them apart)"
     );
 }
+
+/// Biome water capture of an outline lake (ADR-11579) agrees with `WaterBody::probe`: the wet arm
+/// of a concave L is water, the concave bay and an island hole are dry, and terrain inside the
+/// outer ring but above the lake level is dry (capturing only the outer ring would leave the
+/// island and elevated hill wet for `WaterDistance`).
+#[test]
+fn outline_lake_capture_honors_holes_and_level() {
+    use regia_procgen::biome::WaterField;
+    use regia_procgen::biome::ecs::capture_biomes;
+    use regia_procgen::data::GroundData;
+    use regia_terrain::{WaterBody, WaterLook};
+
+    // 129 × 129 samples 1 m apart over [-64, 64]: flat at 0 with a 10 m plateau inside the arm.
+    let n = 129u32;
+    let hill = |x: f32, z: f32| (18.0..=36.0).contains(&x) && (-36.0..=-12.0).contains(&z);
+    let heights: Vec<f32> = (0..n * n)
+        .map(|i| {
+            let (x, z) = ((i % n) as f32 - 64.0, (i / n) as f32 - 64.0);
+            if hill(x, z) { 10.0 } else { 0.0 }
+        })
+        .collect();
+    let map = regia_terrain::TerrainMap::from_heights(n, n, heights, 128.0, 1.0, 0.0).expect("map");
+
+    let mut app = app(&[]);
+    let outline = vec![
+        [-40.0, -40.0],
+        [40.0, -40.0],
+        [40.0, 0.0],
+        [0.0, 0.0],
+        [0.0, 40.0],
+        [-40.0, 40.0],
+    ];
+    let island = vec![[-32.0, -32.0], [-18.0, -32.0], [-18.0, -18.0], [-32.0, -18.0]];
+    let lake = WaterBody::outline_with_holes(5.0, outline, vec![island], WaterLook::lake());
+    lake.validate().expect("valid outline lake");
+    // The body's own queries: the ground truth the biome capture must match.
+    assert!(lake.probe(5.0, -20.0).is_some(), "arm is wet");
+    assert!(lake.probe(20.0, 20.0).is_none(), "bay is dry");
+    assert!(lake.probe(-25.0, -25.0).is_none(), "island is dry");
+    app.world_mut().spawn((lake, EntityGuid(Guid(0x3000))));
+
+    let mut deps = Vec::new();
+    let (bw, problems) = capture_biomes(app.world_mut(), [-60.0, -60.0, 60.0, 60.0], &mut deps);
+    assert!(problems.is_empty(), "{problems:?}");
+    assert!(!bw.water.is_empty(), "the outline lake was captured");
+    let ground = GroundData::capture(&map, [-60.0, -60.0, 60.0, 60.0], 2);
+    let field = WaterField::build(&ground, &bw.water).expect("water field");
+
+    for (x, z, what) in [
+        (5.0, -20.0, "the wet arm"),
+        (-20.0, 20.0, "the left arm"),
+        (-10.0, -36.0, "beside the island"),
+    ] {
+        assert!(
+            field.at(x, z) < 0.0,
+            "{what} ({x}, {z}) should be wet: {}",
+            field.at(x, z)
+        );
+    }
+    for (x, z, what) in [
+        (20.0, 20.0, "the concave bay"),
+        (-25.0, -25.0, "the island hole"),
+        (27.0, -24.0, "the plateau above the lake level"),
+        (50.0, 50.0, "outside the outline"),
+    ] {
+        assert!(
+            field.at(x, z) > 0.0,
+            "{what} ({x}, {z}) should be dry: {}",
+            field.at(x, z)
+        );
+    }
+    // A dry island is a shore: its center is about 7 m from the nearest water.
+    let island_d = field.at(-25.0, -25.0);
+    assert!(
+        (5.0..=9.0).contains(&island_d),
+        "island center distance {island_d}"
+    );
+}

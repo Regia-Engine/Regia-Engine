@@ -4,14 +4,23 @@
 //! structures. Decoders read untrusted bytes: every length is capped before anything is reserved
 //! and a non-finite number is refused, so nothing a peer sends reaches rapier as a NaN.
 
+use std::sync::Arc;
+
 use regia_net::bits::{BitReader, BitWriter, DecodeError};
 use regia_net::codec::{CodecContext, LayoutHasher, ReplicateCodec};
 use regia_net::message::{Channel, Direction, NetMessage, ToOwnerMessage, ToServerMessage};
 use regia_net::settings::RateLimit;
 use regia_physics::destruction::{
-    BreakEvent, BreakKind, CompactBreak, DestructibleId, DestructiblePose, DestructionSnapshot, DetachCause,
-    InstanceSnapshot, MAX_DESTRUCTIBLE_CHUNKS,
+    BreakEvent, BreakKind, CompactBreak, DESTRUCTIBLE_FORMAT_VERSION, DestructibleAsset, DestructibleChunk,
+    DestructibleId, DestructiblePose, DestructionMaterial, DestructionSnapshot, DetachCause, FallingSettings,
+    InstanceSnapshot, MAX_DESTRUCTIBLE_CHUNKS, MAX_DESTRUCTIBLE_STRING, MAX_HULL_POINTS, MAX_HULLS_PER_CHUNK,
 };
+
+/// Most chunks one inline runtime destructible asset message may carry.
+pub const MAX_INLINE_ASSET_CHUNKS: usize = 16;
+
+/// Most LOD mesh references one inline runtime destructible chunk may carry.
+pub const MAX_INLINE_CHUNK_LODS: usize = 8;
 
 /// Ops one stream message may carry (a full break is about 60 bytes: 64 KiB holds these).
 pub const MAX_OPS_PER_MESSAGE: usize = 1024;
@@ -131,6 +140,9 @@ pub enum DestructionMessage {
     Stream(StreamBatch),
     /// A piece of a snapshot.
     Snapshot(SnapshotPart),
+    /// A runtime-generated debris asset (e.g. a foliage storm break, spec 141 § 10.3) shipped
+    /// before any snapshot or stream op that references its [`super::asset_key`].
+    Asset(Arc<DestructibleAsset>),
 }
 
 impl NetMessage for DestructionMessage {
@@ -532,6 +544,213 @@ pub(crate) fn join_piece(into: &mut WireInstance, piece: &WireInstance) -> bool 
     fits
 }
 
+fn write_str(w: &mut BitWriter, s: &str) {
+    let bytes = s.as_bytes();
+    w.write_varint(bytes.len() as u64);
+    for &b in bytes {
+        w.write_bits(u64::from(b), 8);
+    }
+}
+
+fn read_str(r: &mut BitReader, max_bytes: usize) -> Result<String, DecodeError> {
+    let len = r.read_len(max_bytes)?;
+    if len > r.remaining_bits() / 8 {
+        return Err(DecodeError::Invalid(
+            "destruction string is longer than its message",
+        ));
+    }
+    let mut bytes = Vec::with_capacity(len);
+    for _ in 0..len {
+        bytes.push(r.read_bits(8)? as u8);
+    }
+    String::from_utf8(bytes).map_err(|_| DecodeError::Invalid("non-utf8 destruction string"))
+}
+
+fn write_opt_str(w: &mut BitWriter, s: Option<&str>) {
+    match s {
+        Some(s) => {
+            w.write_bool(true);
+            write_str(w, s);
+        }
+        None => w.write_bool(false),
+    }
+}
+
+fn read_opt_str(r: &mut BitReader, max_bytes: usize) -> Result<Option<String>, DecodeError> {
+    if r.read_bool()? {
+        Ok(Some(read_str(r, max_bytes)?))
+    } else {
+        Ok(None)
+    }
+}
+
+fn write_opt_f32(w: &mut BitWriter, v: Option<f32>) {
+    match v {
+        Some(v) => {
+            w.write_bool(true);
+            w.write_f32(v);
+        }
+        None => w.write_bool(false),
+    }
+}
+
+fn read_opt_finite(r: &mut BitReader) -> Result<Option<f32>, DecodeError> {
+    if r.read_bool()? {
+        Ok(Some(read_finite(r)?))
+    } else {
+        Ok(None)
+    }
+}
+
+fn write_inline_asset(w: &mut BitWriter, asset: &DestructibleAsset) {
+    write_str(w, &asset.name);
+    write_opt_str(w, asset.pattern_id.as_deref());
+    write_str(w, &asset.material.fx_tag);
+    w.write_f32(asset.material.damage_scale);
+    w.write_f32(asset.material.min_impulse);
+    w.write_f32(asset.material.decay_per_second);
+    w.write_f32(asset.material.detach_spin);
+    w.write_varint(asset.chunks.len() as u64);
+    for chunk in &asset.chunks {
+        write_str(w, &chunk.name);
+        write_opt_str(w, chunk.parent.as_deref());
+        write_f3(w, chunk.centroid);
+        w.write_f32(chunk.mass);
+        match chunk.inertia {
+            Some(inertia) => {
+                w.write_bool(true);
+                write_f3(w, inertia);
+            }
+            None => w.write_bool(false),
+        }
+        w.write_varint(chunk.hulls.len() as u64);
+        for hull in &chunk.hulls {
+            w.write_varint(hull.len() as u64);
+            for &p in hull {
+                write_f3(w, p);
+            }
+        }
+        write_f3(w, chunk.bounds_min);
+        write_f3(w, chunk.bounds_max);
+        w.write_bool(chunk.support);
+        w.write_varint(chunk.lods.len() as u64);
+        for lod in &chunk.lods {
+            write_str(w, lod);
+        }
+        write_opt_str(w, chunk.fx_tag.as_deref());
+        w.write_bool(chunk.small);
+        write_opt_f32(w, chunk.lifetime_secs);
+        write_opt_f32(w, chunk.edge_heat);
+    }
+    match &asset.falling {
+        Some(f) => {
+            w.write_bool(true);
+            w.write_varint(u64::from(f.min_section_chunks));
+            w.write_bool(f.free_body);
+        }
+        None => w.write_bool(false),
+    }
+}
+
+fn read_inline_asset(r: &mut BitReader) -> Result<Arc<DestructibleAsset>, DecodeError> {
+    let name = read_str(r, MAX_DESTRUCTIBLE_STRING)?;
+    let pattern_id = read_opt_str(r, MAX_DESTRUCTIBLE_STRING)?;
+    let material = DestructionMaterial {
+        fx_tag: read_str(r, MAX_DESTRUCTIBLE_STRING)?,
+        damage_scale: read_finite(r)?,
+        min_impulse: read_finite(r)?,
+        decay_per_second: read_finite(r)?,
+        detach_spin: read_finite(r)?,
+    };
+    let chunk_count = r.read_len(MAX_INLINE_ASSET_CHUNKS)?;
+    if chunk_count == 0 || chunk_count > r.remaining_bits() / 64 {
+        return Err(DecodeError::Invalid("invalid inline destructible chunk count"));
+    }
+    let mut chunks = Vec::with_capacity(chunk_count);
+    for _ in 0..chunk_count {
+        let cname = read_str(r, MAX_DESTRUCTIBLE_STRING)?;
+        let parent = read_opt_str(r, MAX_DESTRUCTIBLE_STRING)?;
+        let centroid = read_f3(r)?;
+        let mass = read_finite(r)?;
+        let inertia = if r.read_bool()? { Some(read_f3(r)?) } else { None };
+        let hull_count = r.read_len(MAX_HULLS_PER_CHUNK)?;
+        if hull_count == 0 || hull_count > r.remaining_bits() / 32 {
+            return Err(DecodeError::Invalid("invalid inline destructible hull count"));
+        }
+        let mut hulls = Vec::with_capacity(hull_count);
+        for _ in 0..hull_count {
+            let point_count = r.read_len(MAX_HULL_POINTS)?;
+            if point_count < 4 || point_count > r.remaining_bits() / (3 * 32) {
+                return Err(DecodeError::Invalid("invalid inline destructible hull points"));
+            }
+            let mut pts = Vec::with_capacity(point_count);
+            for _ in 0..point_count {
+                pts.push(read_f3(r)?);
+            }
+            hulls.push(pts);
+        }
+        let bounds_min = read_f3(r)?;
+        let bounds_max = read_f3(r)?;
+        let support = r.read_bool()?;
+        let lod_count = r.read_len(MAX_INLINE_CHUNK_LODS)?;
+        if lod_count > r.remaining_bits() / 8 {
+            return Err(DecodeError::Invalid("invalid inline destructible lod count"));
+        }
+        let mut lods = Vec::with_capacity(lod_count);
+        for _ in 0..lod_count {
+            lods.push(read_str(r, MAX_DESTRUCTIBLE_STRING)?);
+        }
+        let fx_tag = read_opt_str(r, MAX_DESTRUCTIBLE_STRING)?;
+        let small = r.read_bool()?;
+        let lifetime_secs = read_opt_finite(r)?;
+        let edge_heat = read_opt_finite(r)?;
+        chunks.push(DestructibleChunk {
+            name: cname,
+            parent,
+            centroid,
+            mass,
+            inertia,
+            hulls,
+            bounds_min,
+            bounds_max,
+            support,
+            lods,
+            fx_tag,
+            small,
+            lifetime_secs,
+            edge_heat,
+        });
+    }
+    let falling = if r.read_bool()? {
+        Some(FallingSettings {
+            min_section_chunks: read_u32(r)?,
+            free_body: r.read_bool()?,
+        })
+    } else {
+        None
+    };
+    let asset = DestructibleAsset {
+        format_version: DESTRUCTIBLE_FORMAT_VERSION,
+        name,
+        source: None,
+        pattern_id,
+        fracture_seed: None,
+        replaces_stage: None,
+        meshes: None,
+        outer_material: None,
+        inner_material: None,
+        material,
+        chunks,
+        bonds: Vec::new(),
+        load: None,
+        falling,
+    };
+    asset
+        .validate()
+        .map_err(|_| DecodeError::Invalid("inline destructible asset failed validation"))?;
+    Ok(Arc::new(asset))
+}
+
 impl ReplicateCodec for DestructionMessage {
     fn encode(&self, w: &mut BitWriter, _cx: &CodecContext) {
         match self {
@@ -546,6 +765,7 @@ impl ReplicateCodec for DestructionMessage {
             }
             Self::Snapshot(part) => {
                 w.write_bool(true);
+                w.write_bool(false);
                 w.write_varint(u64::from(part.sync));
                 w.write_varint(u64::from(part.index));
                 w.write_varint(u64::from(part.total));
@@ -557,6 +777,11 @@ impl ReplicateCodec for DestructionMessage {
                 for i in &part.instances {
                     write_instance(w, i);
                 }
+            }
+            Self::Asset(asset) => {
+                w.write_bool(true);
+                w.write_bool(true);
+                write_inline_asset(w, asset);
             }
         }
     }
@@ -575,6 +800,9 @@ impl ReplicateCodec for DestructionMessage {
                 base_tick,
                 ops,
             }));
+        }
+        if r.read_bool()? {
+            return Ok(Self::Asset(read_inline_asset(r)?));
         }
         let sync = read_u32(r)?;
         let index = u16::try_from(r.read_varint()?).map_err(|_| DecodeError::Invalid("part index"))?;
@@ -604,7 +832,7 @@ impl ReplicateCodec for DestructionMessage {
     }
 
     fn layout(h: &mut LayoutHasher) {
-        h.write_str("regia_framework::destruction_net::DestructionMessage/2");
+        h.write_str("regia_framework::destruction_net::DestructionMessage/3");
     }
 }
 
@@ -977,6 +1205,58 @@ mod tests {
             base_tick: 40,
             ops: every_op(),
         }));
+        for n in 0..bytes.len() {
+            let _ = decoded(&bytes[..n]);
+        }
+    }
+
+    #[test]
+    fn an_inline_asset_round_trips_bit_exact() {
+        let asset = Arc::new(DestructibleAsset {
+            format_version: DESTRUCTIBLE_FORMAT_VERSION,
+            name: "foliage_debris_test".into(),
+            source: None,
+            pattern_id: Some("foliage_debris".into()),
+            fracture_seed: None,
+            replaces_stage: None,
+            meshes: None,
+            outer_material: None,
+            inner_material: None,
+            material: DestructionMaterial {
+                fx_tag: "wood".into(),
+                ..DestructionMaterial::default()
+            },
+            chunks: vec![DestructibleChunk {
+                name: "foliage_debris_test_bone1".into(),
+                parent: None,
+                centroid: [0.1, 0.9, -0.2],
+                mass: 1.75,
+                inertia: None,
+                hulls: vec![vec![
+                    [0.0, 0.0, 0.0],
+                    [0.2, 0.0, 0.0],
+                    [0.0, 0.2, 0.0],
+                    [0.0, 0.0, 0.2],
+                ]],
+                bounds_min: [-0.1, 0.7, -0.4],
+                bounds_max: [0.3, 1.1, 0.0],
+                support: false,
+                lods: vec!["foliage_debris_test#chunk_0".into()],
+                fx_tag: None,
+                small: false,
+                lifetime_secs: None,
+                edge_heat: None,
+            }],
+            bonds: Vec::new(),
+            load: None,
+            falling: Some(FallingSettings {
+                min_section_chunks: 2,
+                free_body: true,
+            }),
+        });
+        let msg = DestructionMessage::Asset(Arc::clone(&asset));
+        let bytes = encoded(&msg);
+        assert_eq!(decoded(&bytes), Ok(msg));
         for n in 0..bytes.len() {
             let _ = decoded(&bytes[..n]);
         }

@@ -10,9 +10,14 @@
 //!
 //! Draws (ADR-8224): the captured frame's draw records (`regia_render::DrawRecord`) are listed
 //! under their pass. Selecting one (`editor.frame_draw`, the panel's draw list, Previous draw /
-//! Next draw) shows its record and selects its entity in the Outliner. No pass replays its draws
-//! one by one, so a draw has no partial image (`draw_replay_unsupported`); its pass's copied
-//! output is the image after all of the pass's draws.
+//! Next draw) shows its record and selects its entity in the Outliner.
+//!
+//! Partial images (ADR-12474): a capture started with `replay` (one draw's stable identity)
+//! replays that draw's pass up to and including it into a scratch target and copies the result;
+//! the draw's row then carries the partial image. Replay is pass-specific: the depth prepass
+//! replays its draws on a single-sample frame (`replay_on_request`); a draw of any other pass has
+//! no partial image (`draw_replay_unsupported`), and its pass's copied output is the image after
+//! all of the pass's draws.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -252,7 +257,10 @@ pub(crate) fn pending(world: &World, pane: usize) -> bool {
         .is_some_and(|s| s.source == Source::Viewport && s.pending == Some(pane))
 }
 
-pub(crate) fn complete(world: &mut World, capture: CapturedFrame) {
+pub(crate) fn complete(world: &mut World, mut capture: CapturedFrame) {
+    if capture.draws.iter().any(|draw| draw.identity == 0) {
+        regia_render::assign_draw_identities(&mut capture.draws);
+    }
     let mut state = world.get_resource_or_insert_with(FrameDebugger::default);
     state.pending = None;
     state.selected = (!capture.graph.graph.order.is_empty()).then_some(0);
@@ -279,6 +287,40 @@ fn counts(capture: &CapturedFrame, name: &str) -> Option<PassDrawCounts> {
     }
 }
 
+/// Counted draws for one graph pass row (ADR-11724): `FrameDrawCounts` folds `subsurface_draws`
+/// into `opaque` and `oit_accum` into `translucent`. On captures with pass-copy draw records,
+/// derive those two passes' counts from their recorded draws and subtract them from `forward` so
+/// each recorded pass row reports its own draw count rather than `null` or double-counting.
+fn pass_draw_count(capture: &CapturedFrame, name: &str) -> Option<u64> {
+    let subsurface = capture
+        .draws
+        .iter()
+        .filter(|draw| draw.pass == "subsurface_draws")
+        .count() as u64;
+    let oit = capture
+        .draws
+        .iter()
+        .filter(|draw| draw.pass == "oit_accum")
+        .count() as u64;
+    match name {
+        "shadows" => Some(capture.counts.shadow.draws),
+        "depth_prepass" => Some(capture.counts.depth_prepass.draws),
+        "visbuffer_resolve" => Some(capture.counts.visbuffer_resolve.draws),
+        "forward" => {
+            let opaque = capture.counts.opaque.draws;
+            let translucent = capture.counts.translucent.draws;
+            if capture.pass_copies {
+                Some(opaque.saturating_sub(subsurface) + translucent.saturating_sub(oit))
+            } else {
+                Some(opaque + translucent)
+            }
+        }
+        "subsurface_draws" if capture.pass_copies => Some(subsurface),
+        "oit_accum" if capture.pass_copies => Some(oit),
+        _ => None,
+    }
+}
+
 fn target_indices(capture: &CapturedFrame, name: &str) -> Vec<usize> {
     capture
         .targets
@@ -294,7 +336,7 @@ fn limitations(capture: Option<&CapturedFrame>) -> Value {
         Some(c) if c.pass_copies && !c.draws.is_empty() => json!([
             "pass_internal_resources_not_copied",
             "draw_records_listed_passes_only",
-            "draw_replay_unsupported"
+            "draw_replay_pass_specific"
         ]),
         Some(c) if c.pass_copies => {
             json!(["pass_internal_resources_not_copied", "draw_details_not_recorded"])
@@ -345,7 +387,9 @@ fn draw_json(world: &World, capture: &CapturedFrame, index: usize) -> Value {
         .iter()
         .filter(|d| d.pass == draw.pass)
         .count();
-    json!({"index":index, "pass":draw.pass, "counted":draw.counted,
+    let slot = draw.target_slot();
+    let partial = capture.partial_image(index);
+    json!({"index":index, "identity":draw.identity_hex(), "pass":draw.pass, "counted":draw.counted,
         "pass_index":capture.graph.graph.order.iter().position(|n| n == draw.pass),
         "draw_in_pass":in_pass, "draws_in_pass":capture.draws.iter().filter(|d| d.pass == draw.pass).count(),
         "pipeline":draw.pipeline, "mesh":draw.mesh, "material":draw.material, "objects":draw.objects,
@@ -354,7 +398,42 @@ fn draw_json(world: &World, capture: &CapturedFrame, index: usize) -> Value {
             .map(|entity| crate::outliner::display_name(world, entity)),
         "vertex_count":draw.vertex_count, "index_count":draw.index_count,
         "instance_count":draw.instance_count, "indirect":draw.indirect, "target":draw.target,
-        "partial_image":null, "partial_image_unavailable":"draw_replay_unsupported"})
+        "targets":draw.target_list(), "target_intermediate":slot.intermediate,
+        "target_after_slot":slot.after_slot, "target_before_slot":slot.before_slot,
+        "partial_image":partial.ok().map(partial_image_json),
+        "partial_image_unavailable":partial.err()})
+}
+
+/// A partial image's description, without its pixels.
+fn partial_image_json(image: &regia_render::frame_capture::CapturedTarget) -> Value {
+    json!({"pass":image.checkpoint, "resource":image.resource, "frame":image.frame,
+        "width":image.size[0], "height":image.size[1], "format":format!("{:?}", image.format),
+        "encoding":image.encoding})
+}
+
+/// The capture's single-draw replay (ADR-12474), or null when none was requested.
+fn replay_json(capture: &CapturedFrame) -> Value {
+    capture.replay.as_ref().map_or(Value::Null, |replay| {
+        json!({"identity":format!("{:016x}", replay.identity), "draw":replay.draw,
+            "unavailable":replay.unavailable,
+            "width":replay.image.as_ref().map(|image| image.size[0]),
+            "height":replay.image.as_ref().map(|image| image.size[1])})
+    })
+}
+
+/// `target`'s pixels as a base64 PNG, or null without pixels.
+fn target_png(target: &regia_render::frame_capture::CapturedTarget) -> Result<Option<String>, RpcError> {
+    target
+        .pixels
+        .as_ref()
+        .map(|pixels| {
+            let image = egui::ColorImage::from_rgba_unmultiplied(
+                [target.size[0] as usize, target.size[1] as usize],
+                pixels,
+            );
+            crate::render::viewport_png_base64(&image).map_err(|m| error("frame_image_encode", m))
+        })
+        .transpose()
 }
 
 fn skipped_json(capture: &CapturedFrame, name: &str) -> Value {
@@ -372,7 +451,12 @@ fn pass_json(capture: &CapturedFrame, index: usize) -> Value {
     let recorded = records_draws(name) && capture.pass_copies;
     row["draws"] = json!(pass_draws(capture, name));
     row["draw_details"] = json!(if recorded { "recorded" } else { "not_recorded" });
-    row["partial_images"] = json!(if recorded {
+    let replayable = pass_draws(capture, name)
+        .into_iter()
+        .any(|draw| capture.replayable.iter().any(|range| range.contains(&draw)));
+    row["partial_images"] = json!(if replayable {
+        "replay_on_request"
+    } else if recorded {
         "draw_replay_unsupported"
     } else {
         "no_draw_records"
@@ -399,7 +483,7 @@ fn pass_row(capture: &CapturedFrame, index: usize) -> Value {
         "inputs": node.map(|n| &n.reads), "outputs":node.map(|n| &n.writes),
         "declared_pipelines":node.map(|n| &n.pipelines),
         "gpu_ms": (recorded && capture.graph.gpu_timing && !timing.is_empty()).then(|| timing.iter().map(|p| p.ms).sum::<f32>()),
-        "draw_count":count.map(|c| c.draws), "pipeline_switches":count.map(|c| c.pipeline_switches),
+        "draw_count":pass_draw_count(capture, name), "pipeline_switches":count.map(|c| c.pipeline_switches),
         "bind_group_switches":count.map(|c| c.bind_group_switches),
         "target_indices": target_indices(capture, name),
         "skipped": skipped_json(capture, name),
@@ -413,8 +497,9 @@ pub fn state(world: &World) -> Value {
         return json!({"state":"idle", "open":false, "pane":null, "selected":null,
             "completed":0, "error":null, "passes":[], "frame":null, "recorded":null,
             "copies":0, "staging_bytes":0, "pass_copies":false, "skipped":[],
-            "request":{"passes":[], "budget_bytes":regia_render::frame_capture::DEFAULT_PASS_CAPTURE_BYTES},
-            "draws":[], "draw_selected":null, "source":"viewport",
+            "request":{"passes":[], "budget_bytes":regia_render::frame_capture::DEFAULT_PASS_CAPTURE_BYTES,
+                "replay":null},
+            "draws":[], "draw_selected":null, "replay":null, "source":"viewport",
             "limitations":limitations(None)});
     };
     let capture = view.capture.as_deref();
@@ -439,14 +524,16 @@ pub fn state(world: &World) -> Value {
         "skipped":capture.map(|c| c.skipped.iter()
             .map(|skip| json!({"pass":skip.pass, "resource":skip.resource, "reason":skip.reason}))
             .collect::<Vec<_>>()).unwrap_or_default(),
-        "request":{"passes":view.request.passes, "budget_bytes":view.request.budget_bytes},
+        "request":{"passes":view.request.passes, "budget_bytes":view.request.budget_bytes,
+            "replay":view.request.replay.map(|identity| format!("{identity:016x}"))},
         "draws":capture.map(|c| (0..c.draws.len()).map(|i| draw_json(world, c, i)).collect::<Vec<_>>())
             .unwrap_or_default(),
-        "draw_selected":view.draw, "source":view.source.name(),
+        "draw_selected":view.draw, "replay":capture.map_or(Value::Null, replay_json),
+        "source":view.source.name(),
         "limitations":limitations(capture)})
 }
 
-/// The optional `passes` / `budget_bytes` of a start request.
+/// The optional `passes` / `budget_bytes` / `replay` of a start request.
 fn request_params(params: &Value) -> Result<PassCaptureRequest, RpcError> {
     let mut request = PassCaptureRequest::all();
     match params.get("passes") {
@@ -478,6 +565,21 @@ fn request_params(params: &Value) -> Result<PassCaptureRequest, RpcError> {
                     "budget_bytes must be a nonnegative integer",
                 )
             })?;
+        }
+    }
+    match params.get("replay") {
+        None | Some(Value::Null) => {}
+        Some(value) => {
+            let identity = value
+                .as_str()
+                .and_then(regia_render::DrawRecord::parse_identity)
+                .ok_or_else(|| {
+                    error(
+                        "frame_draw_identity",
+                        "replay must be a 16-character lowercase hexadecimal draw identity",
+                    )
+                })?;
+            request.replay = Some(identity);
         }
     }
     Ok(request)
@@ -536,17 +638,7 @@ fn pass_method(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     let mut images = Vec::new();
     for i in target_indices(&capture, &capture.graph.graph.order[index]) {
         let target = &capture.targets[i];
-        let png = target
-            .pixels
-            .as_ref()
-            .map(|pixels| {
-                let image = egui::ColorImage::from_rgba_unmultiplied(
-                    [target.size[0] as usize, target.size[1] as usize],
-                    pixels,
-                );
-                crate::render::viewport_png_base64(&image).map_err(|m| error("frame_image_encode", m))
-            })
-            .transpose()?;
+        let png = target_png(target)?;
         images.push(
             json!({"checkpoint":target.checkpoint, "resource":target.resource, "version":target.version, "after_pass":target.after_pass, "frame":target.frame,
             "width":target.size[0], "height":target.size[1], "format":format!("{:?}", target.format),
@@ -604,6 +696,9 @@ fn select_draw(world: &mut World, index: usize, select_entity: bool) -> Result<V
     };
     row["selected_entity"] = json!(selected);
     row["pass_targets"] = json!(target_indices(&capture, capture.draws[index].pass));
+    if let Ok(image) = capture.partial_image(index) {
+        row["partial_image"]["png_base64"] = json!(target_png(image)?);
+    }
     Ok(row)
 }
 
@@ -624,21 +719,51 @@ fn step_draw(world: &mut World, delta: isize, select_entity: bool) -> Result<Val
     select_draw(world, next, select_entity)
 }
 
+/// Selects the draw with stable 64-bit identity `identity` of the capture (ADR-11559).
+fn select_draw_by_identity(
+    world: &mut World,
+    identity: &Value,
+    select_entity: bool,
+) -> Result<Value, RpcError> {
+    let capture = world
+        .get_resource::<FrameDebugger>()
+        .ok_or_else(|| error("frame_capture_missing", "Capture a frame first"))?
+        .capture
+        .clone()
+        .ok_or_else(|| error("frame_capture_missing", "No completed capture"))?;
+    let parsed = identity
+        .as_str()
+        .and_then(regia_render::DrawRecord::parse_identity)
+        .ok_or_else(|| {
+            error(
+                "frame_draw_identity",
+                "identity must be a 16-character lowercase hexadecimal draw identity",
+            )
+        })?;
+    let (index, _) = capture.draw_by_identity(parsed).ok_or_else(|| {
+        error(
+            "frame_draw_identity",
+            format!("No recorded draw in this capture has identity `{parsed:016x}`"),
+        )
+    })?;
+    select_draw(world, index, select_entity)
+}
+
 fn draw_method(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     let select_entity = match params.get("select") {
         None | Some(Value::Null) => true,
         Some(Value::Bool(select)) => *select,
         Some(_) => return Err(error("frame_draw_index", "select must be a boolean")),
     };
-    match (params.get("index"), params.get("step")) {
-        (Some(index), None) => {
+    match (params.get("index"), params.get("step"), params.get("identity")) {
+        (Some(index), None, None) => {
             let index = index
                 .as_u64()
                 .and_then(|n| usize::try_from(n).ok())
                 .ok_or_else(|| error("frame_draw_index", "index must be a nonnegative integer"))?;
             select_draw(world, index, select_entity)
         }
-        (None, Some(step)) => {
+        (None, Some(step), None) => {
             let delta = match step.as_str() {
                 Some("next") => 1,
                 Some("previous") => -1,
@@ -646,9 +771,10 @@ fn draw_method(world: &mut World, params: &Value) -> Result<Value, RpcError> {
             };
             step_draw(world, delta, select_entity)
         }
+        (None, None, Some(identity)) => select_draw_by_identity(world, identity, select_entity),
         _ => Err(error(
             "frame_draw_index",
-            "give index (a nonnegative integer) or step (next or previous)",
+            "give one of index (a nonnegative integer), step (next or previous), or identity (16-char hex)",
         )),
     }
 }
@@ -687,8 +813,14 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                         required: false,
                         description: "start: viewport (default, the main viewport's active pane) or play_window (the in-process play window).",
                     },
+                    ParamSchema {
+                        name: "replay",
+                        kind: "string",
+                        required: false,
+                        description: "start: a draw's 16-character hex identity (from a previous capture's draws) to replay alone; its row then carries a partial image when its pass replays draws.",
+                    },
                 ],
-                result: "{ state, open, pane?, frame?, passes, recorded?, selected?, completed, copies, staging_bytes, pass_copies, skipped, request, draws, draw_selected?, source, limitations, error? }",
+                result: "{ state, open, pane?, frame?, passes, recorded?, selected?, completed, copies, staging_bytes, pass_copies, skipped, request, draws, draw_selected?, replay?, source, limitations, error? }",
                 mutating: false,
                 permission: Permission::Read,
             },
@@ -715,19 +847,25 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
             MethodSchema {
                 name: "editor.frame_draw",
                 tool: "frame_draw",
-                description: "Select a recorded draw of the captured frame (by index, or step next/previous), read its record, and select its entity in the Outliner.",
+                description: "Select a recorded draw of the captured frame (by index, step next/previous, or stable identity), read its record, and select its entity in the Outliner.",
                 params: &[
                     ParamSchema {
                         name: "index",
                         kind: "integer",
                         required: false,
-                        description: "Zero-based index in editor.frame_capture state draws (give index or step).",
+                        description: "Zero-based index in editor.frame_capture state draws (give index, step or identity).",
                     },
                     ParamSchema {
                         name: "step",
                         kind: "string",
                         required: false,
-                        description: "next or previous: moves from the selected draw (give index or step).",
+                        description: "next or previous: moves from the selected draw (give index, step or identity).",
+                    },
+                    ParamSchema {
+                        name: "identity",
+                        kind: "string",
+                        required: false,
+                        description: "16-character lowercase hex stable draw identity from editor.frame_capture state draws (give index, step or identity).",
                     },
                     ParamSchema {
                         name: "select",
@@ -736,7 +874,7 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                         description: "Select the draw's entity in the Outliner (default true).",
                     },
                 ],
-                result: "{ index, pass, counted, pass_index, draw_in_pass, draws_in_pass, pipeline, mesh, material, objects, entities, entity?, entity_name?, vertex_count?, index_count?, instance_count?, indirect, target, partial_image, partial_image_unavailable, selected_entity?, pass_targets }",
+                result: "{ index, identity, pass, counted, pass_index, draw_in_pass, draws_in_pass, pipeline, mesh, material, objects, entities, entity?, entity_name?, vertex_count?, index_count?, instance_count?, indirect, target, targets, target_intermediate, target_after_slot?, target_before_slot?, partial_image, partial_image_unavailable, selected_entity?, pass_targets }",
                 mutating: false,
                 permission: Permission::Read,
             },
@@ -989,6 +1127,11 @@ fn draws_ui(ui: &mut egui::Ui, world: &mut World, capture: &CapturedFrame, name:
         len = capture.draws.len()
     ));
     ui.label(tr!(
+        "ed-frame-debugger-identity",
+        "Identity: { $id }",
+        id = row["identity"].as_str().unwrap_or_default()
+    ));
+    ui.label(tr!(
         "ed-frame-debugger-pass",
         "Pass: { $n } ({ $n2 })",
         n = row["pass"],
@@ -1019,6 +1162,11 @@ fn draws_ui(ui: &mut egui::Ui, world: &mut World, capture: &CapturedFrame, name:
         "Target: { $n }",
         n = row["target"]
     ));
+    ui.label(tr!(
+        "ed-frame-debugger-targets",
+        "Targets: { $targets }",
+        targets = row["targets"]
+    ));
     match row["entity_name"].as_str() {
         Some(entity) => ui.label(tr!(
             "ed-frame-debugger-entity",
@@ -1030,7 +1178,9 @@ fn draws_ui(ui: &mut egui::Ui, world: &mut World, capture: &CapturedFrame, name:
             "Entity: none in the edited level"
         )),
     };
-    ui.label(tr!("ed-frame-debugger-no-partial-image-this-pass", "No partial image: this pass does not replay its draws one by one; the pass output below is the image after all its draws."));
+    if row["partial_image_unavailable"] == "draw_replay_unsupported" {
+        ui.label(tr!("ed-frame-debugger-no-partial-image-this-pass", "No partial image: this pass does not replay its draws one by one; the pass output below is the image after all its draws."));
+    }
 }
 
 /// Draws the inspector when open. Closed panels perform no graph reads or image work.
@@ -1113,6 +1263,8 @@ mod tests {
             }],
             pass_copies: true,
             draws: Vec::new(),
+            replay: None,
+            replayable: Vec::new(),
         }
     }
 
@@ -1146,6 +1298,65 @@ mod tests {
             ..Default::default()
         });
         capture
+    }
+
+    /// ADR-12474: a pass whose draws replay says `replay_on_request`; the replayed draw carries
+    /// its partial image (metadata plus a PNG), another draw of the same pass says
+    /// `draw_replay_not_requested`, and a draw outside the replayable range keeps
+    /// `draw_replay_unsupported`.
+    #[test]
+    fn replayed_draw_carries_its_partial_image_and_the_others_name_why_not() {
+        let mut world = World::new();
+        let entities: Vec<Entity> = (0..3).map(|_| world.spawn_empty().id()).collect();
+        let mut capture = draw_fixture(&entities);
+        for (i, draw) in capture.draws.iter_mut().enumerate() {
+            draw.identity = 0x1000 + i as u64;
+        }
+        capture.replayable.push(0..3);
+        capture.replay = Some(regia_render::frame_capture::DrawReplay {
+            identity: 0x1001,
+            draw: Some(1),
+            image: Some(regia_render::frame_capture::CapturedTarget {
+                checkpoint: "forward",
+                after_pass: Some("forward".into()),
+                version: None,
+                resource: "depth",
+                frame: 7,
+                size: [2, 2],
+                format: wgpu::TextureFormat::Depth32Float,
+                encoding: "depth_ramp",
+                pixels: Some(vec![255; 16]),
+                unavailable: None,
+            }),
+            unavailable: None,
+        });
+        super::complete(&mut world, capture);
+        let state = super::state(&world);
+        assert_eq!(state["replay"]["identity"], "0000000000001001");
+        assert_eq!(state["replay"]["draw"], 1);
+        assert_eq!(state["replay"]["unavailable"], Value::Null);
+        assert_eq!(state["replay"]["width"], 2);
+        let forward = forward_index(&world);
+        assert_eq!(state["passes"][forward]["partial_images"], "replay_on_request");
+
+        let picked = super::draw_method(&mut world, &json!({"index":1})).expect("draw 1");
+        assert_eq!(picked["partial_image_unavailable"], Value::Null);
+        let image = &picked["partial_image"];
+        assert_eq!(image["resource"], "depth");
+        assert_eq!(image["encoding"], "depth_ramp");
+        assert_eq!(
+            (image["width"].clone(), image["height"].clone()),
+            (json!(2), json!(2))
+        );
+        assert!(
+            image["png_base64"].as_str().is_some_and(|png| !png.is_empty()),
+            "{image}"
+        );
+        let other = super::draw_method(&mut world, &json!({"index":0})).expect("draw 0");
+        assert_eq!(other["partial_image"], Value::Null);
+        assert_eq!(other["partial_image_unavailable"], "draw_replay_not_requested");
+        let outside = super::draw_method(&mut world, &json!({"index":3})).expect("draw 3");
+        assert_eq!(outside["partial_image_unavailable"], "draw_replay_unsupported");
     }
 
     fn forward_index(world: &World) -> usize {
@@ -1182,7 +1393,7 @@ mod tests {
             json!([
                 "pass_internal_resources_not_copied",
                 "draw_records_listed_passes_only",
-                "draw_replay_unsupported"
+                "draw_replay_pass_specific"
             ])
         );
         let forward = forward_index(&world);
@@ -1194,7 +1405,31 @@ mod tests {
             .as_array()
             .and_then(|rows| rows.iter().find(|row| row["name"] == "shadows"))
             .expect("shadows");
-        assert_eq!(shadows["draw_details"], "not_recorded");
+        assert_eq!(shadows["draw_details"], "recorded");
+        let post_stack = state["passes"]
+            .as_array()
+            .and_then(|rows| rows.iter().find(|row| row["name"] == "post_stack"))
+            .expect("post_stack");
+        assert_eq!(post_stack["draw_details"], "not_recorded");
+
+        // Each draw has a stable 16-char hex identity and intermediate target metadata (ADR-11559).
+        let id1 = draws[1]["identity"].as_str().expect("draw 1 identity");
+        assert_eq!(id1.len(), 16);
+        assert_eq!(draws[1]["targets"], json!(["hdr_color"]));
+        assert_eq!(draws[1]["target_intermediate"], true);
+        assert_eq!(draws[1]["target_after_slot"], Value::Null);
+        assert_eq!(draws[1]["target_before_slot"], "after_opaque");
+        let by_id = super::draw_method(&mut world, &json!({"identity": id1})).expect("by identity");
+        assert_eq!(by_id["index"], 1);
+        assert_eq!(by_id["identity"], id1);
+        assert_eq!(by_id["selected_entity"], entities[1].to_bits());
+        let draw_contract = regia_agent::contract::contract("editor.frame_draw").expect("contract");
+        for bad_id in [json!("not-hex"), json!("0000000000000001"), json!(42)] {
+            let err = super::draw_method(&mut world, &json!({"identity": bad_id})).expect_err("bad id");
+            let code = err.data.as_ref().expect("code")["code"].clone();
+            assert_eq!(code, "frame_draw_identity", "{bad_id}");
+            assert!(draw_contract.errors.contains(&"frame_draw_identity"));
+        }
 
         let picked = super::draw_method(&mut world, &json!({"index":1})).expect("draw 1");
         assert_eq!(picked["selected_entity"], entities[1].to_bits());
@@ -1576,5 +1811,233 @@ mod tests {
         let before = super::state(&world)["selected"].clone();
         assert!(super::pass_method(&mut world, &json!({"index":u64::MAX})).is_err());
         assert_eq!(super::state(&world)["selected"], before);
+    }
+
+    /// Regression (ADR-11724): `subsurface_draws` and `oit_accum` pass rows report their own
+    /// draw counts rather than `null`, and `forward` excludes those draws from its `draw_count`.
+    #[test]
+    fn frame_debugger_subsurface_and_oit_pass_rows_report_their_draw_counts_outside_forward() {
+        let mut capture = snapshot_fixture();
+        // Matches FrameRenderer: subsurface tallies fold into `opaque`, OIT tallies into `translucent`.
+        capture.counts.opaque.draws = 4;
+        capture.counts.translucent.draws = 4;
+        for i in 0..2u64 {
+            capture.draws.push(regia_render::DrawRecord {
+                pass: "subsurface_draws",
+                counted: "opaque",
+                pipeline: "subsurface",
+                mesh: Some(10 + i),
+                material: Some(20 + i),
+                objects: vec![100 + i],
+                index_count: Some(6),
+                instance_count: Some(1),
+                target: "hdr_color",
+                targets: &["hdr_color", "subsurface_light", "subsurface_albedo", "depth"],
+                ..Default::default()
+            });
+        }
+        for i in 0..2u64 {
+            capture.draws.push(regia_render::DrawRecord {
+                pass: "forward",
+                counted: "opaque",
+                pipeline: "standard",
+                mesh: Some(30 + i),
+                material: Some(40 + i),
+                objects: vec![200 + i],
+                index_count: Some(6),
+                instance_count: Some(1),
+                target: "hdr_color",
+                targets: &["hdr_color", "depth"],
+                ..Default::default()
+            });
+        }
+        for i in 0..3u64 {
+            capture.draws.push(regia_render::DrawRecord {
+                pass: "oit_accum",
+                counted: "translucent",
+                pipeline: "oit",
+                mesh: Some(50 + i),
+                material: Some(60 + i),
+                objects: vec![300 + i],
+                index_count: Some(6),
+                instance_count: Some(1),
+                target: "oit_accum",
+                targets: &["oit_accum", "oit_revealage"],
+                ..Default::default()
+            });
+        }
+        capture.draws.push(regia_render::DrawRecord {
+            pass: "forward",
+            counted: "translucent",
+            pipeline: "blend",
+            mesh: Some(70),
+            material: Some(80),
+            objects: vec![400],
+            index_count: Some(6),
+            instance_count: Some(1),
+            target: "hdr_color",
+            targets: &["hdr_color"],
+            ..Default::default()
+        });
+
+        let mut world = World::new();
+        super::complete(&mut world, capture);
+        let state = super::state(&world);
+        let row = |name: &str| {
+            state["passes"]
+                .as_array()
+                .expect("passes")
+                .iter()
+                .find(|r| r["name"] == name)
+                .unwrap_or_else(|| panic!("missing pass row {name}"))
+                .clone()
+        };
+
+        let sss = row("subsurface_draws");
+        assert_eq!(sss["draw_details"], "recorded");
+        assert_eq!(sss["draws"].as_array().map(Vec::len), Some(2));
+        assert_eq!(sss["draw_count"], 2, "subsurface_draws row: {sss}");
+
+        let oit = row("oit_accum");
+        assert_eq!(oit["draw_details"], "recorded");
+        assert_eq!(oit["draws"].as_array().map(Vec::len), Some(3));
+        assert_eq!(oit["draw_count"], 3, "oit_accum row: {oit}");
+
+        let forward = row("forward");
+        assert_eq!(forward["draw_details"], "recorded");
+        assert_eq!(forward["draws"].as_array().map(Vec::len), Some(3));
+        assert_eq!(
+            forward["draw_count"], 3,
+            "forward row must exclude subsurface_draws and oit_accum draws: {forward}"
+        );
+
+        // Without pass copies (no per-draw records), subsurface_draws/oit_accum stay null and
+        // forward retains the raw opaque + translucent tally.
+        let mut checkpoint_only = snapshot_fixture();
+        checkpoint_only.pass_copies = false;
+        checkpoint_only.counts.opaque.draws = 4;
+        checkpoint_only.counts.translucent.draws = 4;
+        super::complete(&mut world, checkpoint_only);
+        let state = super::state(&world);
+        let row = |name: &str| {
+            state["passes"]
+                .as_array()
+                .expect("passes")
+                .iter()
+                .find(|r| r["name"] == name)
+                .unwrap_or_else(|| panic!("missing pass row {name}"))
+                .clone()
+        };
+        assert_eq!(row("subsurface_draws")["draw_count"], Value::Null);
+        assert_eq!(row("oit_accum")["draw_count"], Value::Null);
+        assert_eq!(row("forward")["draw_count"], 8);
+    }
+
+    /// Regression (ADR-11724), lavapipe: a real renderer capture containing opaque, subsurface,
+    /// and OIT draws reports matching per-pass `draw_count` and recorded draw list lengths on
+    /// `subsurface_draws`, `oit_accum`, and `forward`.
+    #[test]
+    fn frame_debugger_real_subsurface_and_oit_capture_counts_match_recorded_draws() {
+        use regia_render::frame_capture::{CaptureSession, PassCaptureRequest};
+        use regia_render::{
+            ALPHA_BLEND, DirectionalLightUniform, FrameQuality, FrameRenderer, LabMaterial, LabMesh,
+            LabScene, LabVertex, PostSettings, RenderDevice, SubsurfaceFactors, SubsurfaceProfile,
+        };
+        let device = RenderDevice::shared_headless().expect("lavapipe device");
+        let normal = [0.0, 0.0, 1.0];
+        let tri = |x: f32, z: f32, material: usize| LabMesh {
+            vertices: vec![
+                LabVertex::from_pos_normal_uv([x - 0.35, -0.35, z], normal, [0.0, 0.0]),
+                LabVertex::from_pos_normal_uv([x + 0.35, -0.35, z], normal, [1.0, 0.0]),
+                LabVertex::from_pos_normal_uv([x, 0.35, z], normal, [0.5, 1.0]),
+            ],
+            indices: vec![0, 1, 2],
+            material,
+            ..LabMesh::unskinned()
+        };
+        let lab = LabScene {
+            width: 64,
+            height: 48,
+            eye: [0.0, 0.0, 4.0],
+            target: [0.0; 3],
+            fov_y: 0.9,
+            near: 0.1,
+            far: 100.0,
+            depth_prepass: true,
+            directional_shadows: false,
+            ibl: false,
+            exposure_ev: 14.5,
+            ambient_lux: 10_000.0,
+            double_sided: true,
+            post: Some(PostSettings {
+                exposure_ev: 14.5,
+                ..PostSettings::golden_deterministic()
+            }),
+            directional: DirectionalLightUniform::new([0.0, 0.0, -1.0], [1.0; 3], 5.0),
+            local_lights: vec![],
+            materials: vec![
+                LabMaterial {
+                    base_color: [0.6, 0.5, 0.4, 1.0],
+                    ..Default::default()
+                },
+                LabMaterial {
+                    base_color: [0.8, 0.6, 0.5, 1.0],
+                    roughness: 1.0,
+                    subsurface: SubsurfaceFactors::new(SubsurfaceProfile::Skin),
+                    ..Default::default()
+                },
+                LabMaterial {
+                    base_color: [0.1, 0.8, 0.2, 0.5],
+                    alpha_mode: ALPHA_BLEND,
+                    unlit: true,
+                    ..Default::default()
+                },
+            ],
+            meshes: vec![tri(-0.9, 0.0, 0), tri(0.0, 0.0, 1), tri(0.9, 0.3, 2)],
+        };
+        let quality = FrameQuality {
+            subsurface_scattering: true,
+            order_independent_transparency: true,
+            specular_aa: false,
+            ..FrameQuality::LAB
+        };
+        let scene = lab.as_frame_scene_with_quality(quality);
+        let mut renderer = FrameRenderer::new();
+        for _ in 0..2 {
+            renderer.render_offscreen(&device, &scene).expect("warm");
+        }
+        let session =
+            CaptureSession::arm_with_passes(&mut renderer, &PassCaptureRequest::all()).expect("arm");
+        renderer.render_offscreen(&device, &scene).expect("capture");
+        assert_eq!(renderer.subsurface_stats().drawn, 1, "subsurface pass must draw");
+        assert_eq!(renderer.oit_stats().drawn, 1, "oit pass must draw");
+        let capture = session.finish(&mut renderer, &device).expect("finish");
+
+        let mut world = World::new();
+        super::complete(&mut world, capture);
+        let state = super::state(&world);
+        let row = |name: &str| {
+            state["passes"]
+                .as_array()
+                .expect("passes")
+                .iter()
+                .find(|r| r["name"] == name)
+                .unwrap_or_else(|| panic!("missing pass row {name}"))
+                .clone()
+        };
+
+        for name in ["subsurface_draws", "oit_accum", "forward"] {
+            let pass_row = row(name);
+            let recorded_len = pass_row["draws"]
+                .as_array()
+                .unwrap_or_else(|| panic!("draws array missing on {name}: {pass_row}"))
+                .len() as u64;
+            assert_eq!(recorded_len, 1, "{name} expected 1 recorded draw: {pass_row}");
+            assert_eq!(
+                pass_row["draw_count"],
+                json!(recorded_len),
+                "{name} draw_count must match recorded draws: {pass_row}"
+            );
+        }
     }
 }

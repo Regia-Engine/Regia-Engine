@@ -1,0 +1,15 @@
+(
+    format_version: 1,
+    asset: "textures/stone_slate_normal.png",
+    origin: Generated(
+        generator: "regia_templates:texgen/stone_slate",
+        seed: 24066,
+        params_hash: "b3:fd08c152a04ebd622e838080e5567e1c05d7027ef942e501fc1ea80f7e3858bc",
+    ),
+    license: "CC0-1.0",
+    attribution_required: false,
+    attribution_text: None,
+    copyright_holder: Some("Sphenisca Regia LLC"),
+    created: "2026-12-02",
+    content_hash: "b3:3c946cf5b15857019a9f2971ab4c7142627b8912b1f623507171dda4bd1b12f9",
+)

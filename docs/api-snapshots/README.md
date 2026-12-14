@@ -4,7 +4,9 @@
 `specs/57` § 11.1: every public crate (`STABLE_CRATES` in `xtask/src/api_snapshot.rs`, 32 crates, ADR-2527) and the
 module-scoped `regia_editor.extension.txt` (`SCOPED_SURFACES`: the module third-party editor tools compile
 against). What counts as public is in `docs/api-review.md` "API policy". `cargo xtask api-snapshot` compares them with the sources. It runs in
-`cargo xtask preflight` and in CI (ADR-1942).
+`cargo xtask preflight` and in CI (ADR-1942). `cargo xtask api-snapshot --check` is the same check with the mode
+spelled out, and the test `api_snapshot_matches_the_tree` (`xtask/tests/api_snapshot.rs`) runs it in
+`cargo test -p xtask` (ADR-12409).
 
 ## What fails
 

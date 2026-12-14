@@ -73,3 +73,13 @@ Errors: `F0002` when `roughness` is not a number in `0..=1`; `F0003` when the en
 `crates/regia_pt/tests/rough_transmission_parity.rs` compares the forward pass with the path tracer
 on a frosted plate in front of a checkered emissive wall, across roughness, IOR and tilt.
 `ROUGH_TRANSMISSION_PLATES=<dir>` writes both images of every case.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+material.rough_transmission {"entity": 4294967301}
+material.set_rough_transmission {"entity": 4294967301, "roughness": 0.4}
+```

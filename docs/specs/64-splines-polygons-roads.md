@@ -391,7 +391,7 @@ lead runs `cargo xtask check-formats --update` after registration.
 
 Traffic lanes, lane graphs and traffic simulation (a later crowds/traffic item); bridges and tunnels generated from roads
 (roads simply span gaps beyond the flatten limits); rivers with flow simulation (a river is a spline with a water material
-ribbon today, using these nodes); spline physics (ropes, cables); 3D polygon booleans.
+ribbon today, using these nodes); spline physics (ropes, cables); 3D polygon booleans. Parked (O-SPECOUT, ADR-10625).
 
 ## 13. Guide pages
 

@@ -25,6 +25,7 @@ use regia_agent::plugins::{diagnostics_json, dry_run, reserved_namespaces};
 use regia_asset_pipeline::extension_cook::{ExtensionCookOptions, ExtensionRoot, cook_extension_content};
 use regia_framework::extension::cooked::{COOKED_ASSET_PATH, COOKED_FILE, CookedExtensions};
 use regia_framework::extension::discover::{self, MANIFEST_FILE};
+use regia_framework::extension::identity::ExtensionIdentity;
 use regia_framework::extension::manifest::{CodeEntry, IMPLICIT_CAPABILITIES, KNOWN_CAPABILITIES};
 use regia_framework::extension::project::{self, ExtensionsConfig};
 use regia_framework::extension::registry::{content_root, host_platform};
@@ -712,7 +713,8 @@ fn rustc_version() -> Result<String> {
 ///
 /// # Errors
 ///
-/// Unknown id, no crate to build, Android, or a failed cargo run.
+/// Unknown id, no crate to build, Android, a manifest whose identity the library could not carry
+/// (`manifest_invalid`, ADR-12189), or a failed cargo run.
 pub fn build(project: &Path, id: &str, release: bool, target_dir: Option<&Path>) -> Result<Value> {
     if cfg!(target_os = "android") {
         bail!("not_supported: dynamic extensions do not exist on Android");
@@ -722,6 +724,7 @@ pub fn build(project: &Path, id: &str, release: bool, target_dir: Option<&Path>)
         .discovered(id)
         .with_context(|| format!("no extension `{id}` was discovered"))?;
     let dir = PathBuf::from(&found.path);
+    let identity = library_identity(&dir, id)?;
     let target = target_dir.map_or_else(|| project.join("target"), Path::to_path_buf);
     let profile = if release { "release" } else { "debug" };
     let abi_hash = stamp::abi_hash_for(&rustc_version()?, BUILD_TARGET, profile);
@@ -777,7 +780,32 @@ pub fn build(project: &Path, id: &str, release: bool, target_dir: Option<&Path>)
     if libraries.is_empty() {
         bail!("`{id}` has no source crate to build (no [[code]] crate with a Cargo.toml)");
     }
-    Ok(json!({ "libraries": libraries, "abi_hash": abi_hash, "profile": profile }))
+    Ok(json!({
+        "libraries": libraries, "abi_hash": abi_hash, "profile": profile,
+        "identity": identity.identity_string(),
+    }))
+}
+
+/// The identity record `regia::extension!` will build from the manifest in `dir` (spec 57 § 2.8.1).
+/// Checked before cargo runs: a library whose identity does not name `id` is refused by every host,
+/// so building it would only waste the build.
+///
+/// # Errors
+///
+/// The manifest cannot be read, or its top-level `id` line is not one the compile-time reader
+/// takes (`manifest_invalid`).
+fn library_identity(dir: &Path, id: &str) -> Result<ExtensionIdentity> {
+    let path = dir.join(MANIFEST_FILE);
+    let bytes = std::fs::read(&path).with_context(|| path.display().to_string())?;
+    let identity = ExtensionIdentity::from_manifest(&bytes);
+    if identity.id() != id {
+        bail!(
+            "manifest_invalid: {}: the library's identity would name `{}`, not `{id}`; write `id = \"{id}\"` and `version = \"...\"` as plain one-line strings before the first [table] (ADR-12189)",
+            path.display(),
+            identity.id()
+        );
+    }
+    Ok(identity)
 }
 
 /// Writes `extensions.ron` into `pak_dir` for `platform` when the project resolves any extension
@@ -897,117 +925,46 @@ pub fn run_tool(project: &Path, id: &str, name: &str, args: Vec<String>) -> Resu
     Ok(regia_agent::plugins::tool_json(&output))
 }
 
-fn engine_dependency(project: &Path) -> String {
-    let dependency = crate_table(project).and_then(|table| table.get("dependencies")?.get("regia").cloned());
-    if let Some(toml::Value::Table(mut table)) = dependency {
-        // The new crate sits two directories below the project.
-        if let Some(path) = table.get("path").and_then(toml::Value::as_str).map(str::to_owned)
-            && Path::new(&path).is_relative()
-        {
-            table.insert("path".into(), toml::Value::String(format!("../../{path}")));
-        }
-        let fields: Vec<String> = table
-            .iter()
-            .map(|(key, value)| format!("{key} = {value}"))
-            .collect();
-        return format!("{{ {} }}", fields.join(", "));
-    }
-    format!("\"{}\"", stamp::ENGINE_VERSION)
-}
-
-fn dylib_dependency(regia: &str) -> String {
-    if regia.contains("path") {
-        // The engine's path dependency names `crates/regia`; the dylib crate sits beside it.
-        format!(
-            "{}, optional = true }}",
-            regia
-                .replace("crates/regia\"", "crates/regia_dylib\"")
-                .trim_end_matches(" }")
-        )
-    } else {
-        format!("{{ version = {regia}, optional = true }}")
-    }
-}
-
-fn manifest_template(id: &str, content: bool) -> String {
-    let mut text = format!(
-        "format_version = 1\nid = \"{id}\"\nname = \"{id}\"\nversion = \"0.1.0\"\npublisher = \"\"\nlicence = \"LicenseRef-Proprietary\"\ndescription = \"\"\n"
-    );
-    text.push_str(if content {
-        "\n[[content]]\nroot = \"content\"\n"
-    } else {
-        "capabilities = [\"systems\"]\n\n[[code]]\n"
-    });
-    if !content {
-        text.push_str(&format!("crate = \"{id}\"\naudience = [\"game\"]\n"));
-    }
-    text
-}
-
-fn cargo_template(id: &str, regia: &str) -> String {
-    format!(
-        "[package]\nname = \"{id}\"\nversion = \"0.1.0\"\nedition = \"2024\"\ninclude = [\"src/**\", \"Cargo.toml\", \"{MANIFEST_FILE}\"]\n\n\
-         [package.metadata.regia]\nid = \"{id}\"\n\n[features]\n\
-         # `regia plugin build` turns this on: the stamp and entry symbols (specs/57 § 2.8).\n\
-         dynamic-extension = [\"dep:regia_dylib\"]\n\n[dependencies]\nregia = {regia}\nregia_dylib = {}\n",
-        dylib_dependency(regia)
-    )
-}
-
-fn source_template(id: &str) -> String {
-    let ty: String = id
-        .split('_')
-        .map(|part| {
-            let mut chars = part.chars();
-            chars
-                .next()
-                .map(|c| c.to_ascii_uppercase().to_string() + chars.as_str())
-                .unwrap_or_default()
-        })
-        .collect();
-    format!(
-        "//! The `{id}` extension.\n\nuse regia::extension::prelude::*;\n\n/// Registers this extension's content.\n#[derive(Default)]\npub struct {ty};\n\n\
-         impl RegiaExtension for {ty} {{\n    fn id(&self) -> &str {{\n        \"{id}\"\n    }}\n\n    \
-         fn build(&self, _cx: &mut ExtensionContext<'_>) -> Result<(), ExtensionError> {{\n        Ok(())\n    }}\n}}\n\n\
-         regia::extension!({ty});\n"
-    )
-}
-
-/// `plugin new`: scaffolds `extensions/<id>` and returns the directory.
+/// `plugin new`: scaffolds `extensions/<id>` and returns the directory (the checks and templates
+/// the editor's New extension dialog shares, `regia_agent::extension_scaffold`).
 ///
 /// # Errors
 ///
-/// A bad id, or the directory exists.
+/// A bad or reserved id, or the directory exists.
 pub fn new_extension(project: &Path, id: &str, content: bool) -> Result<PathBuf> {
-    if !regia_framework::extension::manifest::valid_id(id) {
-        bail!("`{id}` is not an extension id: lowercase, 2-32 of a-z, 0-9 and _, starting with a letter");
-    }
-    if reserved_namespaces().iter().any(|reserved| reserved == id) {
-        bail!("reserved_id: `{id}` is an engine namespace");
-    }
-    let dir = project.join("extensions").join(id);
-    if dir.exists() {
-        bail!("{} already exists", dir.display());
-    }
-    std::fs::create_dir_all(&dir).with_context(|| dir.display().to_string())?;
-    std::fs::write(dir.join(MANIFEST_FILE), manifest_template(id, content))?;
-    if content {
-        std::fs::create_dir_all(dir.join("content"))?;
+    use regia_agent::extension_scaffold::{ScaffoldKind, ScaffoldRequest, scaffold};
+    let kind = if content {
+        ScaffoldKind::Content
     } else {
-        std::fs::create_dir_all(dir.join("src"))?;
-        std::fs::write(
-            dir.join("Cargo.toml"),
-            cargo_template(id, &engine_dependency(project)),
-        )?;
-        std::fs::write(dir.join("src/lib.rs"), source_template(id))?;
-    }
-    Ok(dir)
+        ScaffoldKind::Code
+    };
+    scaffold(project, &ScaffoldRequest::new(id, kind), &[], &[]).map_err(|error| anyhow::anyhow!(error))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use regia_framework::extension::{ExtensionPlugin, LinkedExtensions};
+
+    /// ADR-12189: `plugin build` names the identity the library will carry, and refuses before cargo
+    /// a manifest whose `id` the compile-time reader cannot take.
+    #[test]
+    fn build_checks_the_identity_before_cargo() {
+        let dir = regia_test_utils::unique_temp_dir("plugin-build-identity");
+        write(
+            &dir.join(MANIFEST_FILE),
+            "format_version = 1\nid = \"chatter\"\nversion = \"1.2.0\"\n",
+        );
+        let identity = library_identity(&dir, "chatter").expect("readable");
+        assert!(identity.identity_string().starts_with("chatter@1.2.0#"));
+        write(
+            &dir.join(MANIFEST_FILE),
+            "format_version = 1\n\"id\" = \"chatter\"\nversion = \"1.2.0\"\n",
+        );
+        let error = library_identity(&dir, "chatter").expect_err("a quoted key");
+        assert!(error.to_string().starts_with("manifest_invalid:"), "{error}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     fn write(path: &Path, text: &str) {
         std::fs::create_dir_all(path.parent().expect("parent")).expect("dir");

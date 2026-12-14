@@ -57,6 +57,7 @@ pub fn quad(p: [[f32; 3]; 4]) -> PtMesh {
         positions: p.to_vec(),
         normals: vec![n; 4],
         uvs: vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
+        uv2: Vec::new(),
         colors: Vec::new(),
         tangents: Vec::new(),
         indices: vec![0, 1, 2, 0, 2, 3],

@@ -437,3 +437,32 @@ fn utility_panel_keyboard_reaches_the_panel_button() {
     assert_eq!(name_of(world, a), "Kb_Crate", "{state}");
     assert_eq!(name_of(world, b), "Kb_Barrel");
 }
+
+#[test]
+fn a_restored_layout_loads_its_utility_panels_and_drops_the_missing_one() {
+    let mut app = app(None);
+    let world = app.world_mut();
+    let doc = crate::editor_layout::LayoutDoc::from_text(&format!(
+        "(format_version: 4, root: Tabs(tabs: [\"viewport\", \"utility:{STARTER_ID}\", \"utility:gone/panel\"], active: 1))"
+    ))
+    .expect("layout");
+    let (mut dock, report) = doc.to_dock().expect("dock");
+    assert_eq!(report.utility, [STARTER_ID, "gone/panel"]);
+    let removed = resolve_restored_tabs(world, &mut dock, &report.utility);
+    assert_eq!(removed, ["gone/panel"]);
+    let titles: Vec<&str> = dock.iter_all_tabs().map(|(_, tab)| tab.title()).collect();
+    assert!(titles.contains(&"Rename selection with prefix"), "{titles:?}");
+    assert!(!titles.contains(&"gone/panel"), "{titles:?}");
+    assert!(
+        world
+            .get_non_send::<UtilityPanels>()
+            .is_some_and(|p| p.open.contains_key(STARTER_ID))
+    );
+    // Saved again, the loaded tab keeps its id.
+    let again = crate::editor_layout::LayoutDoc::from_dock(&dock);
+    assert!(
+        again
+            .panel_ids()
+            .contains(&format!("utility:{STARTER_ID}").as_str())
+    );
+}

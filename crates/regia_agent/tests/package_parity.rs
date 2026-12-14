@@ -127,3 +127,56 @@ fn file_missing_from_package_is_in_the_result() {
     assert_eq!(result["exit_code"], 1);
     assert_eq!(result["missing"], json!(["assets/needed.txt"]));
 }
+
+#[test]
+fn readonly_agent_compares_seven_png_pairs_without_changing_them() {
+    let dir = regia_test_utils::unique_temp_dir("agent-pixel-proof");
+    let dev = dir.join("dev");
+    let pkg = dir.join("pkg");
+    std::fs::create_dir(&dev).expect("dev");
+    std::fs::create_dir(&pkg).expect("pkg");
+    for view in regia_agent::release_tools::VIEWS {
+        image::RgbImage::from_pixel(2, 2, image::Rgb([100; 3]))
+            .save(dev.join(format!("{view}.png")))
+            .expect("dev png");
+        image::RgbImage::from_pixel(2, 2, image::Rgb([108; 3]))
+            .save(pkg.join(format!("{view}.png")))
+            .expect("pkg png");
+    }
+    let sentinel = std::fs::read(pkg.join("chase.png")).expect("before");
+    let report = call(
+        &mut world(),
+        json!({"mode":"pixels","dev_stills":dev,"package_stills":pkg}),
+    )
+    .expect("pixel RPC");
+    assert_eq!(report["ok"], false);
+    assert_eq!(report["views"].as_array().expect("views").len(), 7);
+    assert_eq!(std::fs::read(pkg.join("chase.png")).expect("after"), sentinel);
+    std::fs::remove_dir_all(dir).expect("cleanup");
+}
+
+#[test]
+fn readonly_agent_reports_player_rule_liveness_and_explains_the_new_codes() {
+    let dir = regia_test_utils::unique_temp_dir("agent-player-proof");
+    let player = dir.join("player");
+    let dev = dir.join("dev");
+    std::fs::write(&player, b"clean player").expect("player");
+    std::fs::write(&dev, b"glued--dev-consolemore").expect("dev");
+    let report = call(
+        &mut world(),
+        json!({"mode":"player","player_bin":player,"dev_bin":dev,"rules":["--dev-console","--renamed"]}),
+    )
+    .expect("player RPC");
+    assert_eq!(report["forbidden_hits"], json!([]));
+    assert_eq!(report["dead_rules"], json!([1]));
+    for code in [
+        "parity_image_missing",
+        "parity_image_invalid",
+        "parity_image_size",
+        "player_rules_invalid",
+    ] {
+        let reply = call_local(&mut world(), "errors.explain", json!({"code":code}), None);
+        assert!(matches!(reply, LocalReply::Done(Ok(_))), "{code}: {reply:?}");
+    }
+    std::fs::remove_dir_all(dir).expect("cleanup");
+}

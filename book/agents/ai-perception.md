@@ -178,3 +178,12 @@ perceived lists, decisions and plans. A GOAP search runs on the task pool, and i
 then runs on the fixed step's thread instead, with the same result. `GoapStats.searches_run_inline` counts those, and it is the
 one number here that depends on the machine. A hot reload lands on the next frame: it is a dev-time event. The tracing spans are
 `perception_tick`, `utility_tick`, `utility_sync` and `goap_tick`.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+ai.senses {"name": "scent"}
+```

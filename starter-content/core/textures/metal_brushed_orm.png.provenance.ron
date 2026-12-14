@@ -1,0 +1,15 @@
+(
+    format_version: 1,
+    asset: "textures/metal_brushed_orm.png",
+    origin: Generated(
+        generator: "regia_templates:texgen/metal_brushed",
+        seed: 24072,
+        params_hash: "b3:eff4d603125bdc0d902d9995dee8dfeedf1532ae2b57afe17622f100a40fa610",
+    ),
+    license: "CC0-1.0",
+    attribution_required: false,
+    attribution_text: None,
+    copyright_holder: Some("Sphenisca Regia LLC"),
+    created: "2026-12-02",
+    content_hash: "b3:29d7cbd8ff3b62ae076ccf0d66fe5b1440ab0eba4228e08ab3d78b8052277826",
+)

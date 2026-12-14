@@ -99,12 +99,82 @@ grazing a blade gets through less than light crossing it. The report's `subsurfa
 the last frame used it. Off, the grass renders byte-identical to a build without it.
 `debug_view: 4` shows the transmission itself, raw (not lit, not fogged).
 
+## Trampling
+
+Every foliage pusher tramples the grass (spec 141 § 6.4, § 7.2, ADR-11174): characters, dynamic
+and kinematic bodies (`regia_framework`'s `FoliageContactPlugin`, which also adds
+`GrassTramplePlugin`), and the synthetic pushers of `foliage.push`. Each simulation tick a pusher
+stamps the swept footprint of each of its capsules (the hull of where it was and where it is,
+grown by the radius) into a camera-centred trample field: 512² texels of 0.125 m on Desktop High,
+256² of 0.25 m on the lower tiers (`config/foliage.ron` tier rows `trample_texels`,
+`trample_texel_m`). A body at 30 m/s leaves no gap. Each texel keeps the stamp tick, the strength
+and the bend direction; the newest stamp wins.
+
+- **Strength**: `clamp((mass / 70 kg)^(1/3) · (0.5 + 0.5 · min(speed / 2 m/s, 1)), 0, 1)`, times the
+  pusher's `FoliageContact::Strength`. A full stamp bends a blade 80° about its root, away from the
+  capsule's axis and blended with its velocity, so a walker parts the grass.
+- **Recovery**: the blade holds for its class's hold time, then springs back (a damped spring with
+  a slight overshoot) over the recovery time. Classes come from `config/foliage.ron`
+  `trample_classes`: `lawn` 0.5 s / 1.5 s, `meadow` 2 s / 8 s, `tall_grass` 5 s / 30 s. A grass
+  class takes the trample class its name contains, else the one its tallest blade suggests (up to
+  0.15 m lawn, up to 0.6 m meadow, taller tall grass).
+- **Crushing**: a pusher above 500 kg crushes: 86° and the `crushed` class (30 s / 120 s) whatever
+  the grass, so a vehicle's track is still more than half bent a minute later.
+- **Trails come back**: the field scrolls in whole texels with the camera. Trails outside it are
+  kept as a CPU list of at most 4096 swept segments (oldest dropped; a straight run at a constant
+  speed is one segment) and re-stamped when the camera returns. A coarse 1 m grid keeps every
+  trail for gameplay (what an AI can see), independent of the camera.
+- **Deterministic**: the field is a pure function of the pusher history and the ticks. The CPU
+  field is the authority; the GPU applies the same stamps with an atomic max
+  (`grass_trample.wgsl`). Motion vectors evaluate the trample at the previous frame's tick.
+
+`foliage.trample { center, radius?, step?, class?, limit? }` samples the texels around a point.
+For example, this request returns the field state and samples below:
+
+```json
+foliage.trample { "center": [0, 0], "radius": 1, "class": "meadow" }
+→ { "tick": 1260, "hz": 60, "epoch": 0, "window": { "origin": [-256, -256], "side": 512, "texel_m": 0.125,
+  "bounds": [-32, -32, 32, 32] }, "counts": { "stamps": 1201, "restamps": 0, "trails": 1, "dropped_trails": 0,
+  "ticks": 1201, "dropped_pushers": 0, "coarse_cells": 60 }, "classes": [{ "name": "lawn", "hold_s": 0.5,
+  "recovery_s": 1.5 }, "..."], "class": "meadow", "coarse_share": 0.87,
+  "samples": [{ "x": 0.0, "z": 0.125, "tick": 1201, "age_s": 0.98, "strength": 0.874, "crushed": false,
+  "direction": [0.6, 0.8], "bend_deg": 69.9 }] }
+```
+
+`radius` 0..=64 m (default 4), `step` at least the texel size (default it), `class` a trample class
+name (default `meadow`), `limit` 1..=16384 samples (default 1024). `foliage.clear_trample {}`
+clears the texels, the trail list and the coarse grid (`{ cleared, trails_removed }`); the blades
+stand up on the next frame. A walk to check by eye: `foliage.push { position: [0, 0.9, -5],
+half_height: 0.6, velocity: [0, 0, 1.5], ticks: 400 }`, then `seeing.screenshot` and
+`foliage.trample { center: [0, 0], radius: 1 }`.
+
+```json
+foliage.clear_trample {}
+→ { "cleared": true, "trails_removed": 1 }
+```
+
+`terrain.grass` reports `trample` (the blades read the field this frame), `trample_stamps` and
+`gust_fronts`.
+
+## Gust fronts across a meadow
+
+With a wind field (`regia_scene::wind_field::WindField`, spec 141 § 5), each blade also responds
+to the gust fronts in flight (at most 8) as a single-mode blade (5 Hz for a lawn blade down to 2 Hz
+for tall grass, damping 0.3): the closed-form step response to the front's arrival at the blade,
+and to its passing one decay length later. Every blade peaks the same time after its own arrival,
+so the front is seen sweeping across the meadow at its speed. Without a wind field (or with it
+off) the blades sway in the `TerrainWind` exactly as before. The shared world displacement field
+(spec 141 § 5.7) reaches grass through `grass::blade_response::displaced_blade` and
+`base_excitation_lean` on the CPU; it is zero until that field lands, so nothing moves.
+
 ## Errors
 
 | Code | When |
 |---|---|
 | `F0003` | No `TerrainGrassHandle` resource, or it is not linked to a grass layer (insert `GrassLayer::handle()` or `TerrainSharedDraw::grass_handle()`). |
 | `F0002` | An unknown parameter, a tier name that does not exist, a value of the wrong type, `debug_view` above 4, a `clear` without `at: [x, z]` or with a radius outside (0, 10000] m or a factor outside 0..1. |
+| `F0003` (`foliage.trample`, `foliage.clear_trample`) | No trample field: add `regia_terrain::grass::trample_run::GrassTramplePlugin` (`FoliageContactPlugin` adds it). |
+| `F0002` (`foliage.trample`) | `center` missing or not `[x, z]` / `[x, y, z]`, `radius` outside 0..=64, `step` outside 0.01..=64, `limit` outside 1..=16384, or a `class` that is not a trample class (the message lists them). |
 
 ## Host contract
 
@@ -155,5 +225,17 @@ shared forward, prepass, shadow and frame GPU times (`GRASS_COST_SIZE`, `GRASS_C
 - Nothing is drawn into the decal receiver: a scorch decal over grass darkens the blades.
 - Clumps root on the base heightfield, sunk a little with distance (up to 0.2 m) where the
   terrain's distant LOD can sit off it.
-- Grass does not bend under characters or vehicles yet; `scale_density` is the tool for
-  trampled or burnt ground.
+- Trampled blades bend in the colour, depth, velocity and swayed-shadow passes; the rest-pose
+  sun cascades keep the upright blade. `scale_density` stays the tool for burnt ground.
+- The blades do not read the camera wind volume yet (two samples per blade, spec 141 § 7.1); they
+  read the gust fronts and the `TerrainWind`.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+terrain.grass
+terrain.set_grass {"quality": "high", "shadows": true}
+```

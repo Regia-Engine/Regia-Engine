@@ -776,11 +776,21 @@ pub fn dialog_window(ctx: &egui::Context, world: &mut World) {
                     ui.colored_label(ui.visuals().error_fg_color, &dialog.status);
                 }
                 ui.horizontal(|ui| {
-                    create = ui
-                        .button(tr!("ed-level-templates-create-level", "Create level"))
-                        .clicked()
-                        || enter;
-                    cancel = ui.button(tr!("ed-level-templates-cancel", "Cancel")).clicked() || escape;
+                    for accepting in if crate::window_session::accept_first(world) {
+                        [true, false]
+                    } else {
+                        [false, true]
+                    } {
+                        if accepting {
+                            create = ui
+                                .button(tr!("ed-level-templates-create-level", "Create level"))
+                                .clicked()
+                                || enter;
+                        } else {
+                            cancel =
+                                ui.button(tr!("ed-level-templates-cancel", "Cancel")).clicked() || escape;
+                        }
+                    }
                 });
             });
         dialog.open &= open && !cancel;

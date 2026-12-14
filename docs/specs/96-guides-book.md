@@ -195,9 +195,9 @@ Built after the first version (ADR-2648, 2026-11-05):
 
 Still out of scope:
 
-- `tool.<id>.<name>` methods of tools installed by a user (dynamic, from manifests).
+- `tool.<id>.<name>` methods of tools installed by a user (dynamic, from manifests). Parked (O-SPECOUT, ADR-10625).
 - An outside-tester run of the book (master plan § 3.7): it needs a person who has not seen the engine; the lead
-  schedules it.
+  schedules it. Work item `v09-clean-machine-linux-person`.
 - A `page_does_not_mention` check for Cargo features (ADR-5660): at the 2026-11-10 audit 84 of the 219 feature-to-page
   links named a page that does not name the feature as a whole token (most are the `regia_dylib` mirror features mapped
   to `user-guide/hot-reload.md`). Enforcing it needs those pages or rows fixed first; v0.5.x.

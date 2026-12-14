@@ -711,11 +711,13 @@ impl GaitState {
         self.body_height_target - params.clearance
     }
 
-    /// Replace non-finite posture outputs so a step can run (ADR-10053): a scene file can
-    /// store a NaN or an infinity in these reflected fields. Pitch or roll become 0, an
-    /// attitude with a non-finite component becomes the identity, and a non-finite height
-    /// target becomes the body height when that is finite. The step then rebuilds them.
-    fn heal_posture(&mut self) {
+    /// Replace non-finite posture outputs so a step can run (ADR-10053, ADR-13820): a scene
+    /// file can store a NaN or an infinity in these reflected fields. Pitch or roll become 0,
+    /// an attitude with a non-finite component becomes the identity, and a non-finite height
+    /// target is rebuilt from the feet's floor plus clearance (or `fallback_height`, then a
+    /// finite `position[1]` when no foot stands on or swings over ground) so a lagging visual
+    /// body does not pull `expected_floor` off planted feet. The step then rebuilds them.
+    fn heal_posture(&mut self, params: &GaitParams, fallback_height: Option<f32>) {
         if !self.pitch.is_finite() {
             self.pitch = 0.0;
         }
@@ -725,8 +727,53 @@ impl GaitState {
         if !self.attitude.iter().all(|v| v.is_finite()) {
             self.attitude = posture::IDENTITY;
         }
-        if !self.body_height_target.is_finite() && self.position[1].is_finite() {
-            self.body_height_target = self.position[1];
+        if !self.body_height_target.is_finite() {
+            let from_feet = self
+                .healed_floor(params)
+                .map(|floor| floor + params.clearance)
+                .filter(|y| y.is_finite());
+            if let Some(target) = from_feet
+                .or_else(|| fallback_height.filter(|y| y.is_finite()))
+                .or_else(|| self.position[1].is_finite().then_some(self.position[1]))
+            {
+                self.body_height_target = target;
+            }
+        }
+    }
+
+    /// Floor height under the feet for healing a non-finite `body_height_target`: matches the
+    /// posture's weighted floor of planted and grounded swing feet, falling back to the mean
+    /// of grounded swing feet when no foot is planted and `swing_weight == 0`.
+    fn healed_floor(&self, params: &GaitParams) -> Option<f32> {
+        let weight = if (0.0..=1.0).contains(&params.posture.swing_weight) {
+            params.posture.swing_weight
+        } else {
+            0.0
+        };
+        let mut sum = 0.0_f32;
+        let mut count = 0.0_f32;
+        let mut swing_sum = 0.0_f32;
+        let mut swing_count = 0.0_f32;
+        for i in 0..self.leg_count() {
+            let foot = &self.feet[i];
+            if foot.planted {
+                sum += foot.position[1];
+                count += 1.0;
+            } else if self.swing_grounded[i] && (self.swinging[i] || self.foot_modes[i] == FootMode::Forced) {
+                swing_sum += self.swing_floor[i];
+                swing_count += 1.0;
+                if weight > 0.0 {
+                    sum += weight * self.swing_floor[i];
+                    count += weight;
+                }
+            }
+        }
+        if count > 0.0 {
+            Some(sum / count)
+        } else if swing_count > 0.0 {
+            Some(swing_sum / swing_count)
+        } else {
+            None
         }
     }
 
@@ -859,7 +906,7 @@ pub fn step_gait(
         return Err(GaitError::Input);
     }
     let mut next = *state;
-    next.heal_posture();
+    next.heal_posture(params, None);
     check(params, &next)?;
     advance(params, &mut next, input.map(|v| v.clamp(-1.0, 1.0)), dt, &ground)?;
     next.report();
@@ -965,7 +1012,7 @@ pub fn step_gait_driven(
     }
     body_speed(body)?;
     let mut next = *state;
-    next.heal_posture();
+    next.heal_posture(params, Some(body.position[1]));
     check(params, &next)?;
     let dx = body.position[0] - next.position[0];
     let dz = body.position[2] - next.position[2];

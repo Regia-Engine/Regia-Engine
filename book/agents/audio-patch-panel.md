@@ -61,3 +61,13 @@ Agent `data.code` is `F0002`, or `F0003` when the code ends in `_not_found`. The
 
 A body that has a version and does not deserialize is not `audio_patch_parse`: the open succeeds and
 `body_error` is set.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+editor.audio_patch_open {"path": "<path>"}
+editor.audio_patch_state
+```

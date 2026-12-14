@@ -86,6 +86,7 @@ pub mod convert;
 mod debris;
 pub mod debug_draw;
 pub mod events;
+pub mod floor_map;
 pub mod joints;
 pub mod layers;
 pub mod material;
@@ -102,11 +103,13 @@ pub use terrain_tiles::{TerrainColliderPiece, TerrainLayerColliders};
 mod sync;
 pub mod world;
 
+pub use backend::{BackendInfo, BackendSnapshot, BackendSnapshotError};
 pub use ccd::{
     ConvexDistance, ConvexInput, ToiFailure, ToiResult, convex_distance, sphere_sweep,
     swept_box_vs_thin_wall, time_of_impact, time_of_impact_angular,
 };
 pub use character::{CharacterMove, capsule_has_headroom, move_character};
+pub use components::ColliderRole;
 pub use components::{
     ActiveEvents, BodyKind, BodyMarker, CharacterBody, CharacterGround, Collider, ColliderHandle,
     ColliderShape, CollisionLayer, CombineRule, DebrisTag, ExternalForce, ExternalImpulse, Joint,
@@ -115,7 +118,12 @@ pub use components::{
     Velocity,
 };
 pub use debris::{ChunkDesc, DebrisSpawner, SpawnConfig, SpawnResult};
-pub use events::{CollisionEnded, CollisionStarted, ContactForce, JointBroken, TriggerEnter, TriggerExit};
+pub use events::{
+    BodySlept, BodyWoke, CollisionEnded, CollisionStarted, ContactForce, EventLog, JointBroken, LoggedEvent,
+    PhysicsEvent, RECENT_EVENT_CAPACITY, SleepEventLog, SleepLogEntry, TriggerEnter, TriggerExit,
+    close_physics_event_frame,
+};
+pub use floor_map::{FloorHit, FloorMap};
 pub use joints::{check_joint_breaks, sync_joints};
 pub use layers::{
     LAYER_CONFIG_PATH, LAYER_FILE_FORMAT_VERSION, LayerConfigError, LayerEntry, LayerFile, MAX_LAYERS,
@@ -123,7 +131,10 @@ pub use layers::{
 };
 pub use material::{PhysicsMaterial, PhysicsMaterialError, PhysicsMaterialRef, PhysicsMaterials};
 pub use parent_warning::{ParentedBodyWarning, ParentedBodyWarnings, warn_parented_bodies};
-pub use plugin::{PhysicsPlugin, PhysicsSpawnOrderError, PhysicsStep, track_physics_spawn_order};
+pub use plugin::{
+    PhysicsPlugin, PhysicsPostUpdateWriters, PhysicsSpawnOrderError, PhysicsStep, track_physics_spawn_order,
+};
+pub use queries::QueryGeometry;
 pub use queries::{
     ClosestPointResult, PhysicsQuery, QueryFilter, RaycastHit, ShapeCastHitInfo, WorldQueries,
 };
@@ -135,7 +146,7 @@ pub use step::{
 pub use sync::{
     despawn_expired_debris, enforce_body_budget, init_debris_spawn_times, interpolate_transforms,
 };
-pub use world::{BodyBudget, Gravity, PhysicsSettings, PhysicsStats, PhysicsWorld};
+pub use world::{BodyBudget, BodyMassInfo, Gravity, PhysicsSettings, PhysicsStats, PhysicsWorld};
 
 pub mod cloth;
 pub mod convex_decomposition;
@@ -172,6 +183,8 @@ pub mod aero;
 pub mod vehicle_bike;
 // Read-only contact geometry for contact sounds (ADR-3270).
 pub mod contact_query;
+// The last step's contact pairs from either backend.
+mod contact_view;
 // Gameplay force fields: directional, radial, vortex, gravity, drag, impulse pads (ADR-3348).
 pub mod fields;
 pub use fields::{
@@ -189,3 +202,13 @@ mod alloc_count;
 pub mod vehicle_track;
 // The vehicle tuning proving ground: scripted accel and skid-pad runs (ADR-9760).
 pub mod vehicle_proving;
+// Physics v2 ragdoll skeleton bridge, editor-free asset, and animation blending (ADR-14307).
+pub mod ragdoll_v2;
+// The internal backend seam: the facade reaches the simulation through traits with rapier as the one implementation (ADR-14239).
+mod backend;
+// Client-side prediction with rewind over a Physics v2 world; rapier answers unsupported_backend (ADR-14720).
+pub mod prediction;
+
+/// The per-step capture hook for a physics recorder (spec 15 "Capture hook").
+#[cfg(feature = "capture")]
+pub mod capture;

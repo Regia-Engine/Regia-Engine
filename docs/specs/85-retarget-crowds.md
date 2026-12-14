@@ -167,7 +167,7 @@ The editor's Retarget panel (`regia_editor::anim::retarget_panel`, agent methods
   into place only when all are baked, so a cancel writes none. A baked clip's end pose matches `retarget_pose` of the
   same setup within the compression tolerances.
 - **Not built.** Writing the map into a BVH `.meta` (`BvhRetarget.bone_map` cannot hold roles or rest offsets). It
-  needs a `BvhRetarget.setup` field and waits for a format step.
+  needs a `BvhRetarget.setup` field and waits for a format step. Parked (O-SPECOUT, ADR-10625).
 
 ## 3. Crowds (`regia_animation::crowd`)
 
@@ -364,7 +364,7 @@ The crowd sample checks two runs, and a serial run against a chunked run, for a 
 - The sample's `--cesium` mode reads the cooked cache that `anim_lab` makes on the desktop (`anim_lab` imports
   with `regia_asset_pipeline`; the sample itself needs only `regia_asset`) and is desktop-only. On Android it prints a
   message and exits 0, like `anim_lab`.
-- macOS: testing only.
+- macOS: a shipping platform (ADR-8821; `crates/regia_platform/src/platform/macos.rs`).
 
 ## 8. Performance budget
 
@@ -376,9 +376,11 @@ The crowd sample checks two runs, and a serial run against a chunked run, for a 
 
 ## 9. Out of scope
 
+Each row below is parked under O-SPECOUT (ADR-10625) unless it names a lane or says it is built:
+
 - Full-body IK retargeting (chain IK on the target after transfer), finger curl mapping, and retargeting additive
   clips.
 - GPU animation (vertex-animation textures).
 - Crowd-specific rendering. The palette feeds the existing skinned path and skinned instancing (ADR-1368).
-- Crowd graphs beyond the gait blend: crowd agents that need montages use a full `Animator`.
+- Crowd graphs beyond the gait blend: built since (ADR-10992): a crowd agent becomes a full character near a player and returns to the crowd.
 - A crowd editor panel. The retargeting part has one: § 2.5 (ADR-7801).

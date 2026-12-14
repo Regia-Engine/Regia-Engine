@@ -16,7 +16,7 @@ use regia_ecs::prelude::*;
 use regia_ecs::reflect::{AppTypeRegistry, PartialReflect, ReflectComponent, ReflectPath, ReflectRef};
 
 use crate::command::EditorCommand as _;
-use crate::command::{AddComponent, RemoveComponent, SetProperty, UndoStack};
+use crate::command::{AddComponent, RemoveComponent, SetProperty, UndoStack, apply_and_push};
 use crate::dnd::ContentKind;
 use crate::selection::Selection;
 
@@ -26,16 +26,19 @@ pub mod categories;
 pub mod clipboard;
 pub mod color;
 pub mod color_eyedropper;
+pub mod compare;
 pub mod condition;
 pub mod curve_drawer;
 pub mod defaults;
 pub mod dropdown;
 pub mod egui_utils;
 pub mod expr;
+mod field_doc;
 pub mod flags;
 pub mod impls;
 pub mod inline_asset;
 pub mod make_unique;
+pub mod metadata;
 pub mod multi;
 pub mod options;
 pub mod picker_agent;
@@ -43,6 +46,7 @@ pub mod picker_links;
 pub mod pinned;
 pub mod reflect_ui;
 pub mod search;
+pub mod status;
 pub mod tooltip;
 
 pub use multi::{
@@ -290,7 +294,11 @@ pub fn inspector_panel(ui: &mut egui::Ui, world: &mut World) {
     if ui.ctx().cumulative_frame_nr().is_multiple_of(16) {
         let _ = inline_asset::poll_disk(world);
     }
+    // The localization keys text fields pick from (cached; ADR-13389).
+    crate::loc_panel::keys::publish(ui.ctx(), world);
     draw_inspector(ui, world);
+    // New keys a text field made this pass join that field's undo step.
+    crate::loc_panel::keys::drain(ui.ctx(), world);
     // The pinned windows once per pass, however many Inspector instances draw (P-003).
     let pass = ui.ctx().cumulative_pass_nr();
     let pinned_pass = egui::Id::new("inspector-pinned-windows-pass");
@@ -310,6 +318,13 @@ pub const SEARCH_BOX_ID: &str = "inspector_property_search";
 
 /// Entities with more components than this get a component filter box.
 pub const COMPONENT_FILTER_MIN: usize = 6;
+
+fn show_advanced_by_default(world: &World) -> bool {
+    use crate::editor_prefs::{EditorPreferences, SHOW_ADVANCED_PREF};
+    world
+        .get_resource::<EditorPreferences>()
+        .is_some_and(|prefs| prefs.bool(SHOW_ADVANCED_PREF))
+}
 
 /// [`inspector_panel`]'s drawing.
 fn draw_inspector(ui: &mut egui::Ui, world: &mut World) {
@@ -506,6 +521,11 @@ pub(crate) fn draw_entity(ui: &mut egui::Ui, world: &mut World, entity: Entity, 
     let registry = world.resource::<AppTypeRegistry>().clone();
     let registry = registry.read();
     let components = component_names(world, &registry, entity);
+    // Type-level @EditorStatus, read once per draw for the listed components.
+    let statuses: std::collections::HashMap<String, regia_ecs::attrs::EditorStatus> = components
+        .iter()
+        .filter_map(|(_, full)| status::component_status(&registry, full).map(|s| (full.clone(), s)))
+        .collect();
     drop(registry);
     let mut search = if window {
         search::InspectorSearch::default()
@@ -543,6 +563,10 @@ pub(crate) fn draw_entity(ui: &mut egui::Ui, world: &mut World, entity: Entity, 
         .get_resource::<clipboard::InspectorRawView>()
         .is_some_and(|raw| raw.0);
     for (short, full) in &components {
+        // Drawn as its own section after the components.
+        if *full == <regia_scene::entity_data::EntityMetadata as regia_ecs::reflect::TypePath>::type_path() {
+            continue;
+        }
         if is_structural(full) {
             // Structural; edited through the outliner / level flows. The raw view shows it
             // read-only (P-120).
@@ -585,8 +609,14 @@ pub(crate) fn draw_entity(ui: &mut egui::Ui, world: &mut World, entity: Entity, 
             header
         };
         let shown = header.show(ui, |ui| {
+            if let Some(status) = statuses.get(full) {
+                status::status_banner(ui, *status, short);
+            }
             ui.horizontal(|ui| {
                 clipboard::component_tools_row(ui, world, entity, full, short);
+                if status::manual_button(ui, short) {
+                    crate::about::open_component_manual(world, full);
+                }
                 if removable && remove_component_button(ui, short) {
                     remove = Some(full.clone());
                 }
@@ -623,6 +653,10 @@ pub(crate) fn draw_entity(ui: &mut egui::Ui, world: &mut World, entity: Entity, 
             if clipboard::component_menu_items(ui, world, entity, full) {
                 ui.close();
             }
+            if status::manual_menu_item(ui, short) {
+                crate::about::open_component_manual(world, full);
+                ui.close();
+            }
             if removable && remove_component_menu_item(ui, short) {
                 remove = Some(full.clone());
                 ui.close();
@@ -639,6 +673,9 @@ pub(crate) fn draw_entity(ui: &mut egui::Ui, world: &mut World, entity: Entity, 
     if let Some(full) = remove {
         remove_single_component(world, entity, &full);
     }
+
+    ui.separator();
+    metadata::section(ui, world, entity);
 
     // Add components (each component's header removes it).
     if !window {
@@ -911,7 +948,7 @@ fn inspector_panel_multi(ui: &mut egui::Ui, world: &mut World, selection: &Selec
 }
 
 /// `(short, full)` names of the entity's components, sorted.
-fn component_names(
+pub(super) fn component_names(
     world: &World,
     registry: &regia_ecs::reflect::TypeRegistry,
     entity: Entity,
@@ -1254,6 +1291,7 @@ fn component_ui_with(
             None => clipboard::FieldTools::for_component(world, entity, full, value.as_ref()),
         };
     let mut context = InspectorContext::new(component)
+        .with_inspector_preferences(world)
         .with_assets(assets)
         .with_thumbnails(world.remove_resource::<crate::thumb_cache::ThumbCache>())
         .with_overrides(multi::overridden_field_paths(world, entity, component))
@@ -1262,6 +1300,7 @@ fn component_ui_with(
         .with_linked(linked_vectors(world))
         .with_pickers(picker_links::links(world, Some(entity), component))
         .with_field_tools(field_tools);
+    context.enable_fill_down();
     context.project_root = world
         .get_resource::<crate::agent_ext::EditorProject>()
         .and_then(|p| p.root.clone());
@@ -1289,8 +1328,18 @@ fn component_ui_with(
     if !ui.ctx().will_discard() {
         picker_links::run_requests(world, entity, component, requests);
     }
+    context.prepare_curve_undo(world);
     let changes = context.take_changes();
     apply_changes(world, entity, component, value.as_ref(), &changes);
+    fill_down::controls(ui, world, entity, component);
+    if !ui.ctx().will_discard() {
+        for (source, through) in context.take_fill_down_requests() {
+            if let Err(error) = fill_down::apply_range(world, entity, component, &source, &through) {
+                clipboard::notify(world, error.message, true);
+            }
+        }
+    }
+
     // A marker's menu picked Revert or Apply (ADR-7744); egui's discarded first pass must not act.
     let requests = context.take_override_requests();
     if !ui.ctx().will_discard() {
@@ -1325,6 +1374,14 @@ fn component_ui_with(
         for action in requests {
             if let Err(e) = actions::run_component_action(world, entity, component, &action) {
                 tracing::warn!(target: "regia_editor", "component action {component}.{action}: {}", e.message);
+            }
+        }
+    }
+    let api_requests = context.take_api_reference_requests();
+    if !discard {
+        for path in api_requests {
+            if crate::api_reference_panel::open_field(world, full, &path).is_none() {
+                tracing::debug!(target: "regia_editor", "api reference: no page for {full}");
             }
         }
     }
@@ -1452,10 +1509,7 @@ pub fn apply_changes(
         match SetProperty::capture(world, entity, component, &change.path, new_value) {
             Ok(mut command) => {
                 command.coalesce = !change.discrete;
-                command.apply(world);
-                world
-                    .get_resource_or_insert_with::<UndoStack>(UndoStack::new)
-                    .push(Box::new(command));
+                apply_and_push(world, command);
             }
             Err(err) => tracing::warn!(target: "regia_editor", "inspector edit: {err}"),
         }
@@ -2017,3 +2071,6 @@ mod field_tools_tests;
 mod finish_tests;
 #[cfg(test)]
 mod values_tests;
+
+/// Atomic numeric field fill-down controls and protocol.
+pub mod fill_down;

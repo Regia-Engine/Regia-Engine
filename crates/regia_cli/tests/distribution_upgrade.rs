@@ -5,19 +5,21 @@
 //!
 //! The releases are small engine-shaped trees (a workspace `Cargo.toml` with a version and one
 //! `crates/<name>/Cargo.toml` per engine crate), packaged by `regia engine package`: the test
-//! checks what the commands write. `every_template_compiles_against_this_engine` is the cargo build
-//! of a result (slow, `--ignored`, nightly); § 9 of the spec gives the two-tag build check.
+//! checks what the commands write. `every_template_compiles_against_this_engine` is the `cargo check`
+//! of a generated project of every template against a packaged copy of this checkout (runs by
+//! default, ADR-12416); § 9 of the spec gives the two-tag build check.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::time::Instant;
 
-use regia_test_utils::unique_temp_dir;
+use regia_test_utils::{TempDir, unique_temp_dir};
 use serde_json::Value;
 
 const TEMPLATES: &[&str] = regia_templates::TEMPLATE_IDS;
 
-/// Templates the nightly compile job generates and checks. The net-game template splits into three
+/// Templates the compile test generates and checks. The net-game template splits into three
 /// crates (ADR-2039) and its server is not a default member: it is checked on its own, because
 /// `regia` built with both `client` and `server` hosts a server.
 const COMPILED_TEMPLATES: &[&str] = regia_templates::TEMPLATE_IDS;
@@ -401,22 +403,47 @@ fn a_vendored_release_is_pinned_relatively_and_not_scanned() {
     std::fs::remove_dir_all(&releases).ok();
 }
 
+/// `cargo check --manifest-path <manifest>` with `target` as its target directory. Every template
+/// shares `target`, so the engine graph is checked once per engine feature set in a run (the
+/// editor workspaces, `quick` and the `net_game` server differ) and the other templates only
+/// check their own crates. Setting the directory also keeps the nested cargo off any
+/// `CARGO_TARGET_DIR` inherited from the outer `cargo test`, whose build lock may still be held.
+/// The elapsed time is printed as a measurement (`--nocapture`); nothing asserts on it.
+fn cargo_check(label: &str, manifest: &Path, target: &Path) -> Output {
+    let start = Instant::now();
+    let out = Command::new(env!("CARGO"))
+        .args(["check", "--manifest-path"])
+        .arg(manifest)
+        .env("CARGO_TARGET_DIR", target)
+        .output()
+        .expect("spawn cargo");
+    eprintln!(
+        "templates-compile: {label}: cargo check {:.1} s (exit {:?})",
+        start.elapsed().as_secs_f64(),
+        out.status.code()
+    );
+    out
+}
+
 /// Every template compiles against this engine: `regia new`, then `cargo check` of the project
-/// (`docs/06` `templates`, spec 94 § 8). A cold check takes minutes, so the nightly job runs it:
-/// `cargo test -p regia_cli --test distribution_upgrade -- --ignored`. The first real run of this
-/// found that the First Person template did not compile on v0.2.5.
+/// (`docs/06` `templates`, spec 94 § 8). It runs in the default test set (ADR-12416): a cold run
+/// checks the engine graph once per engine feature set in a shared target dir (minutes each),
+/// and each template's own crates. The first real run of this found that the First Person template did not compile on
+/// v0.2.5. The check times print with `--nocapture`; `docs/perf-log.md` records them.
 #[test]
-#[ignore = "runs cargo check on a generated project of each template (minutes)"]
 fn every_template_compiles_against_this_engine() {
-    // Use a real packaged copy, rather than accidentally proving only checkout dependencies.
-    let releases = unique_temp_dir("dist_compile_release");
+    // Use a real packaged copy, rather than accidentally proving only checkout dependencies. The
+    // directories remove themselves on drop, also when an assert unwinds, so a failed run leaves
+    // no release copy or check target behind.
+    let releases = TempDir::new("dist_compile_release");
+    let parent = TempDir::new("dist_e2e_compile");
+    let target = TempDir::new("dist_compile_target");
     let packaged = regia(&["engine", "package", "--out", s(&releases), "--json"]);
     assert!(packaged.status.success(), "{}", stderr(&packaged));
     let engine = PathBuf::from(json(&packaged)["dir"].as_str().expect("release dir"));
     let verified = regia(&["engine", "verify", s(&engine), "--json"]);
     assert!(verified.status.success(), "{}", stderr(&verified));
     let source = format!("path:{}", s(&engine));
-    let parent = unique_temp_dir("dist_e2e_compile");
     for template in COMPILED_TEMPLATES {
         let created = regia(&[
             "new",
@@ -430,24 +457,14 @@ fn every_template_compiles_against_this_engine() {
         ]);
         assert!(created.status.success(), "{template}: {}", stderr(&created));
         let project = PathBuf::from(String::from_utf8_lossy(&created.stdout).trim());
-        let check = Command::new(env!("CARGO"))
-            .args(["check", "--manifest-path"])
-            .arg(project.join("Cargo.toml"))
-            .output()
-            .expect("spawn cargo");
+        let check = cargo_check(template, &project.join("Cargo.toml"), &target);
         assert!(check.status.success(), "{template}: {}", stderr(&check));
         let server = project.join("server").join("Cargo.toml");
         if server.is_file() {
-            let check = Command::new(env!("CARGO"))
-                .args(["check", "--manifest-path"])
-                .arg(&server)
-                .output()
-                .expect("spawn cargo");
+            let check = cargo_check(&format!("{template} server"), &server, &target);
             assert!(check.status.success(), "{template} server: {}", stderr(&check));
         }
     }
-    std::fs::remove_dir_all(&parent).ok();
-    std::fs::remove_dir_all(&releases).ok();
 }
 
 /// A game may be called `regia_something`: its launcher's dependency on it stays a local path.

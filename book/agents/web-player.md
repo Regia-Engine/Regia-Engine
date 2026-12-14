@@ -170,3 +170,98 @@ The player draws the `regia_looks` shaders through `regia_web::scene::player_con
 the Android viewer ([Product looks](product-looks.md), ADR-2615). `stats().looks` is `true` when every shader family is
 the looks' version, so a page can tell it from a build on the renderer's starting-point shaders. A stone's size comes
 from its mesh, and a size pick rewrites the material along with the mesh.
+
+## Startup overlay and offline installation (ADR-11224)
+
+`RegiaViewer.create(canvas, {overlay: true})` now supplies a startup failure overlay inside the
+canvas's parent container. Give that container the desired viewer size. The default is `true`;
+`overlay: false` leaves error events available for a host's own UI. Startup failures during creation dispatch one
+`regia-error` on the canvas even though no viewer instance exists yet. Listen on the canvas before
+calling `create`. Automatic no-backend failure now uses `no_webgpu_or_webgl2`; explicitly requested backends retain `backend_unavailable`.
+
+The overlay's `data-regia-startup-error` is a presentation category, separate from the error code:
+
+| Event code | Overlay category | Recovery |
+|---|---|---|
+| `no_webgpu_or_webgl2`, `backend_unavailable` | `no_webgpu_or_webgl2` | Enable graphics support or use another browser |
+| `device_lost` | `device_lost` | Automatic restore; Retry reloads the page |
+| `out_of_memory` | `out_of_memory` | Close other tabs, then Retry |
+| `offline` | `offline` | Reconnect, then Retry |
+| `package_fetch_failed`, `studio_fetch_failed`, bootstrap `fetch_failed` | `fetch_failed` | Check the connection, then Retry |
+| `package_invalid`, `studio_invalid`, `package_hash_mismatch`, bootstrap `package_damaged` | `package_damaged` | Publish complete, valid files, then Retry |
+| `package_version_unsupported` | `package_version_unsupported` | Update the viewer to one that reads this package |
+| `render_failed` from a first frame (generated application only) | `render_failed` | Retry |
+
+The table is `regia_viewer_pack::STARTUP_CATEGORIES`. The generated application's bootstrap uses an
+`open` rejection's own `code` when it has a category; only a rejection without one is classified by
+its JavaScript error type.
+
+`no_webgpu_or_webgl2` means an automatic backend attempt could start neither API.
+`out_of_memory` means a fallible wasm download-buffer reservation or a GPU allocation failed.
+The generated application's bootstrap also classifies initialization `RangeError` (including wasm
+memory growth failure) as `out_of_memory`. Invalid JS/wasm or mismatched wasm bindings at
+initialization report bootstrap `package_damaged`. An arbitrary Rust allocation abort after initialization
+is not recoverable by this API. `offline` and `fetch_failed` can also come from the generated
+bootstrap before wasm loads. A bootstrap error fires once on the canvas.
+
+Source text is the Fluent-compatible US English table
+`crates/regia_viewer_pack/web/locales/en-US.ftl` (spec 36), exported for Rust hosts as
+`regia_viewer_pack::STARTUP_MESSAGES`. Hosts resolve those message keys through
+their locale/fallback table, then pass plain resolved strings in
+`messages: {"viewer-startup-retry": "Try again", ...}`. Missing entries use US English. Text is
+inserted as text, so translated strings cannot inject HTML. The overlay is an alert with a native
+keyboard/touch button, at least 44 by 44 CSS pixels. A successful first frame removes it; `destroy`
+removes a live viewer's overlay. Retry reloads the current page. In the generated PWA, an online
+Retry for damaged files also clears this application scope's cache and fetches fresh bytes. An
+offline Retry retains cached files.
+
+Build the player separately, then package an application:
+
+```sh
+regia viewer pack KIT RECIPE --option-graph OPTIONS --materials LIBRARY \
+  -o site --pwa --web-player dist/web-player
+# Optional: --studio STUDIO_DIRECTORY (contains env.renv; otherwise uses the built-in studio)
+```
+
+`--web-player` names matching `regia_web.js` and `regia_web_bg.wasm` from a wasm-bindgen web build.
+When `--web-player` is omitted, `--pwa` reads those player files from the output folder. Output adds `index.html`, `manifest.webmanifest`, `sw.js`, `startup-error.html`,
+192 and 512 pixel PNG icons, the player files, and optional `studio/env.renv`. It preserves the
+product's existing `manifest.json` and format. Serve the whole output directory at a stable HTTPS
+URL (localhost also works); publish each complete deployment atomically. `--pwa` itself writes every
+file to a temporary name first and renames the set into place, `sw.js` last, only after all of them are
+written; a failed write or rename leaves the previous files as they were. The manifest uses relative
+scope and standalone display, so a subdirectory deployment works. Installation UI belongs to the
+browser; use its Install or Add to Home Screen command when available.
+
+The worker installs a complete generation keyed by the hashes of all shipped assets, caches the
+shell/JS/wasm/product/studio, and serves known assets cache-first. Unchanged hashed responses are
+reused across generations; changed files are downloaded once at installation. A failed installation
+keeps the previous generation. Activation deletes only older Regia viewer caches in this exact
+URL scope, then reloads controlled pages. An online return visit checks the worker for changes;
+an offline return visit needs no network for viewer assets. Storage eviction, private browsing,
+and browser installation policy can remove or restrict offline data. This is a viewer application;
+general web gameplay packaging remains parked.
+
+The shell exposes `window.regiaViewer` after creation and `window.regiaReady === true` after its
+first product frame for automation. An acceptance build can enable `regia_web/test-hooks` and use
+`{testAllocationFailure: true}` to force a fallible allocation refusal. That option is absent from
+shipping builds. Do not deploy builds with `test-hooks` enabled.
+
+Acceptance commands on the approved build host (no xtask is needed for the wasm build):
+
+```sh
+cargo build -p regia_web --target wasm32-unknown-unknown --profile web-release --features test-hooks
+wasm-bindgen --target web --no-typescript --out-dir target/web-player \
+  target/wasm32-unknown-unknown/web-release/regia_web.wasm
+REGIA_WEB_DIST=target/web-player REGIA_JW_REQUIRE_BROWSER=1 \
+  cargo test -p regia_web --test browser_smoke viewer_ -- --nocapture
+cargo test -p regia_viewer_pack --features cook --test pwa
+```
+
+`viewer_overlay_no_gpu` and `viewer_overlay_damaged_package` also run inside
+`the_player_runs_in_a_browser`; `viewer_overlay_touch_retry` taps Retry through DevTools touch input; `viewer_oom_code`, `viewer_pwa_offline_return_visit`, and
+`viewer_pwa_new_hash_replaces` are separate Rust browser tests. Offline emulation uses Chrome
+DevTools, a private browser profile, disabled HTTP caching, and actual server request counters.
+It uses ordinary reload; a hard reload intentionally bypasses the service worker. The replacement check
+verifies a changed package hash, one changed-file fetch and removal of the previous cache.
+Fairphone/Pixel installation and Safari Add to Home Screen remain physical-device report rows.

@@ -109,3 +109,22 @@ use the lowercase profile names `pascal` and `mobile`.
 when `configuration.source` is `packaged`. A package suppresses automatic detection, including a
 saved detected preset. Player settings win; explicit `quality.detect` overrides the package for
 this launch. A new launch uses the package again unless the player saved a preset.
+
+
+## Live-menu policy (ADR-11293)
+
+Hosts can opt into [live-menu quality and upload admission](menu-quality.md) with
+`auto_quality::menu_runtime::MenuQuality`. This replaces the offscreen confirmation probe
+with real menu frames, caps automatic choices by installed content, re-detects after GPU or
+output changes, and queues slow-match reductions for the next match. `quality.get_detected`
+adds `menu` and `menu_upload` diagnostics; `quality.detect` requests a new menu run. Hosts
+without the resource keep the behavior above.
+
+<!-- example-calls (ADR-12468) -->
+## More example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+renderer.minspec_explain {"profile": "pascal"}
+```

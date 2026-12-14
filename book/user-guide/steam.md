@@ -205,7 +205,8 @@ the staged depots, and runs `+run_app_build`. Credentials come from the environm
 on its command line, which other local users can read while it runs: upload from a dedicated build account, on a
 machine or mount with `hidepid=2` when others can log in to it.
 `--branch default` publishes to the branch players get and needs `--live` plus a confirmation
-(`--yes` in CI); `--dry-run` prints the steamcmd invocation without uploading.
+(`--yes` in CI); `--dry-run` prints the steamcmd invocation without uploading and needs no login (with none set it
+prints `+login [STEAM_USERNAME unset]`, ADR-11314).
 `input-manifest` writes the in-game actions file from `config/input.ron`.
 `layout --check` exits 1 when an action has no gamepad binding. Families are `xbox`,
 `playstation`, `switch`, and `deck`. What Steam Input does not cover yet is in the Steam Input

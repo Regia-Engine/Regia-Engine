@@ -96,6 +96,7 @@ fn reference_hash(seats: u16, seed: u64, delay: u64, through: u64) -> u64 {
             delay_from: 0,
             membership,
             match_end: false,
+            control: Vec::new(),
         });
     }
     sim.hash()

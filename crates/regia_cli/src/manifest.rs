@@ -50,6 +50,10 @@ pub struct Manifest {
     /// packaged game without a loose `Regia.toml` keeps it.
     #[serde(default)]
     pub game: Option<toml::Table>,
+    /// The optional `[runtime]` table (`pause_on_focus_loss`, `keep_screen_on`, ADR-7070),
+    /// preserved in package metadata so a packaged game without a loose `Regia.toml` keeps it.
+    #[serde(default)]
+    pub runtime: Option<toml::Table>,
 }
 
 /// The `[cook]` table's keys the CLI manifest reads (spec 21 § 2, ADR-7217).
@@ -141,7 +145,8 @@ pub struct ProcgenConfig {
 ///
 /// The profile ships exactly the dependency closure of its `entry_levels` (cooked assets through the
 /// cooked files' dependency lists, raw files through the strings the levels contain) plus the
-/// `include` globs, minus the `exclude` globs. It does **not** obfuscate or encrypt anything.
+/// `include` globs, minus the `exclude` globs. Nothing is obfuscated, and the pak is not encrypted
+/// unless the profile opts in with `encrypt_content` (ADR-13430).
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(default)]
 pub struct BuildProfile {
@@ -171,6 +176,12 @@ pub struct BuildProfile {
     /// pak by `regia_asset_pipeline::texture_tiers::write_texture_tier_paks_with`. `None` (the key
     /// absent) ships the ordinary profile pak, byte for byte. A server profile ignores it.
     pub texture_tier: Option<String>,
+    /// Seal the package's pak with the project content key (XChaCha20-Poly1305,
+    /// `regia_asset::pak_seal`, ADR-13430); the game decrypts it with the key built into it. Off by
+    /// default. The key comes from `REGIA_CONTENT_KEY`, `REGIA_CONTENT_KEY_FILE` or the per-user key
+    /// file (`regia_asset_pipeline::content_key`), never from the project. A key shipped inside a
+    /// game deters casual extraction; it is not copy protection. Older tools ignore the key.
+    pub encrypt_content: bool,
 }
 
 impl Default for BuildProfile {
@@ -186,6 +197,7 @@ impl Default for BuildProfile {
             target: None,
             lightmap_tier: None,
             texture_tier: None,
+            encrypt_content: false,
         }
     }
 }
@@ -1467,6 +1479,20 @@ windows = 480002
             assert!(text.contains("texture_tier_invalid"), "{bad}: {text}");
             assert!(text.contains("[profiles.low] texture_tier"), "{bad}: {text}");
         }
+        Ok(())
+    }
+
+    /// `[profiles.<name>] encrypt_content` (ADR-13430): off unless the profile sets it, and a
+    /// non-boolean value fails the manifest.
+    #[test]
+    fn profile_encrypt_content_defaults_off_and_parses() -> Result<()> {
+        let profile = |extra: &str| {
+            format!("{MINIMAL}\n[profiles.low]\nentry_levels = [\"levels/main.level.ron\"]\n{extra}")
+        };
+        assert!(!Manifest::parse(&profile(""))?.profiles["low"].encrypt_content);
+        assert!(!BuildProfile::default().encrypt_content);
+        assert!(Manifest::parse(&profile("encrypt_content = true\n"))?.profiles["low"].encrypt_content);
+        assert!(Manifest::parse(&profile("encrypt_content = \"yes\"\n")).is_err());
         Ok(())
     }
 }

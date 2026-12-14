@@ -152,6 +152,8 @@ accesskit = ["ui", "regia_ui/accesskit"]
 net-quic = ["net", "regia_net/net-quic"]
 
 [dev-dependencies]
+# Spec 54 test 20 arms the renderer fault seam in an isolated `-p regia` test (ADR-11117).
+regia_render = { workspace = true, features = ["test-hooks"] }
 # `tests/startup_idle_ratchet.rs` (ADR-2987): the tagging-allocator helper and the child process
 # bound, the committed RON table, the child's JSON result line. All already in the workspace graph.
 regia_test_utils = { workspace = true }
@@ -205,6 +207,13 @@ required-features = ["client"]
 # A lost GPU device exits with code 3 and a crash bundle (ADR-171); same child-process shape.
 [[test]]
 name = "device_lost_exit"
+harness = false
+required-features = ["client"]
+
+# Spec 54 test 20 (ADR-11077): the destroy injection at an armed frame takes the loss path, writes
+# the bundle with `gpu_breadcrumbs.json` naming that frame, and exits with 3; same child-process shape.
+[[test]]
+name = "breadcrumb_test_20_destroy_injection"
 harness = false
 required-features = ["client"]
 

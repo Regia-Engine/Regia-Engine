@@ -1,0 +1,15 @@
+(
+    format_version: 1,
+    asset: "materials/brick_red.material.ron",
+    origin: Generated(
+        generator: "regia_templates:material",
+        seed: 0,
+        params_hash: "b3:82768062007facb6dd7992811e87c89182a3e2357767302f20b5307b90676114",
+    ),
+    license: "CC0-1.0",
+    attribution_required: false,
+    attribution_text: None,
+    copyright_holder: Some("Sphenisca Regia LLC"),
+    created: "2026-12-02",
+    content_hash: "b3:ced4b7f20c7e2c2c301fee6f993cabd6b637b8d64e6a835143bc82340207daf1",
+)

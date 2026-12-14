@@ -256,6 +256,7 @@ additive reflected component, so no migrator is needed before the freeze.
 
 Rewinding physics or doors; rewinding for melee arcs beyond `overlap_sphere` (games compose it); server-side "favor the victim" modes
 other than the rewind limit; client hit markers before server confirmation (a game may show them predictively with `first_time()`, spec 73).
+Parked (O-SPECOUT, ADR-10625).
 
 ## 16. Provenance
 

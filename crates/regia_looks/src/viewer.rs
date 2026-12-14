@@ -103,14 +103,15 @@ pub fn viewer_material(look: &LookMaterial, stone: StoneSize, lut: Option<LutHan
 /// Creates a material slot for a look, uploading its anodize table first when it has one.
 ///
 /// # Errors
-/// [`ViewerError::LutFull`] or [`ViewerError::BadLut`] from the table upload.
+/// [`ViewerError::LutFull`] or [`ViewerError::BadLut`] from the table upload, or
+/// [`ViewerError::MaterialBufferFull`] when the 16 KiB material uniform buffer cap is reached.
 pub fn create_material(
     renderer: &mut ViewerRenderer,
     look: &LookMaterial,
     stone: StoneSize,
 ) -> Result<MaterialHandle, ViewerError> {
     let lut = look.anodize_lut().map(|t| renderer.add_lut(t)).transpose()?;
-    Ok(renderer.create_material(&viewer_material(look, stone, lut)))
+    renderer.create_material(&viewer_material(look, stone, lut))
 }
 
 /// A look mesh as viewer mesh data (no texture coordinates).

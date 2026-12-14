@@ -14,7 +14,7 @@ fn window() -> Result<web_sys::Window, WebError> {
 
 /// One file's bytes. `code` is the error code to report on failure.
 pub async fn fetch_bytes(url: &str, code: &'static str) -> Result<Vec<u8>, WebError> {
-    let fail = |what: String| WebError::new(code, format!("{url}: {what}"));
+    let fail = |what: String| WebError::new(network_code(code), format!("{url}: {what}"));
     let response = JsFuture::from(window()?.fetch_with_str(url))
         .await
         .map_err(|e| fail(describe(&e)))?;
@@ -24,7 +24,7 @@ pub async fn fetch_bytes(url: &str, code: &'static str) -> Result<Vec<u8>, WebEr
     }
     let buffer = response.array_buffer().map_err(|e| fail(describe(&e)))?;
     let buffer = JsFuture::from(buffer).await.map_err(|e| fail(describe(&e)))?;
-    Ok(js_sys::Uint8Array::new(&buffer).to_vec())
+    copy_bytes(&buffer)
 }
 
 /// Several files, fetched in parallel, in the order of `urls`.
@@ -36,7 +36,7 @@ pub async fn fetch_all(urls: &[String], code: &'static str) -> Result<Vec<Vec<u8
     }
     let responses = JsFuture::from(js_sys::Promise::all(&promises))
         .await
-        .map_err(|e| WebError::new(code, describe(&e)))?;
+        .map_err(|e| WebError::new(network_code(code), describe(&e)))?;
     let responses: js_sys::Array = responses.unchecked_into();
     let buffers = js_sys::Array::new();
     for (i, url) in urls.iter().enumerate() {
@@ -49,15 +49,28 @@ pub async fn fetch_all(urls: &[String], code: &'static str) -> Result<Vec<Vec<u8
         }
         let buffer = response
             .array_buffer()
-            .map_err(|e| WebError::new(code, describe(&e)))?;
+            .map_err(|e| WebError::new(network_code(code), describe(&e)))?;
         buffers.push(&buffer);
     }
     let buffers = JsFuture::from(js_sys::Promise::all(&buffers))
         .await
-        .map_err(|e| WebError::new(code, describe(&e)))?;
+        .map_err(|e| WebError::new(network_code(code), describe(&e)))?;
     let buffers: js_sys::Array = buffers.unchecked_into();
-    Ok(buffers
-        .iter()
-        .map(|b| js_sys::Uint8Array::new(&b).to_vec())
-        .collect())
+    buffers.iter().map(|b| copy_bytes(&b)).collect()
+}
+
+/// Reserve wasm memory before copying browser-owned bytes, so memory.grow failure is a coded refusal.
+fn copy_bytes(buffer: &JsValue) -> Result<Vec<u8>, WebError> {
+    let source = js_sys::Uint8Array::new(buffer);
+    let mut bytes = crate::error::download_buffer(source.length() as usize)?;
+    source.copy_to(&mut bytes);
+    Ok(bytes)
+}
+
+fn network_code(code: &'static str) -> &'static str {
+    if web_sys::window().is_some_and(|window| !window.navigator().on_line()) {
+        "offline"
+    } else {
+        code
+    }
 }

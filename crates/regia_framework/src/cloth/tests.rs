@@ -2386,6 +2386,127 @@ fn the_scene_wind_adds_to_the_host_wind_and_leaves_with_the_resource() {
     );
 }
 
+/// Spec 141 § 5.6: with a `WindField` the cloth receives the field's mirror at its own position
+/// (the boundary-layer profile, the sources), and an off field gives it nothing.
+#[test]
+fn a_wind_field_reaches_the_cloth_at_its_position() {
+    use regia_scene::wind_field::{WindField, WindSource, WindSourceInstance, WindSourceKind};
+    let (_, _, e, mut app) = flag_in_wind(Some(SceneWind::manual([0.0, 5.0])), None, 3);
+    let at = app
+        .world()
+        .get::<GlobalTransform>(e)
+        .map_or(Vec3::ZERO, GlobalTransform::translation);
+    let mut field = WindField::with_mean([0.0, 5.0]);
+    field.turbulence_override = Some(0.0);
+    field.set_sources(vec![WindSourceInstance {
+        id: 1,
+        position: (at + Vec3::new(-3.0, 0.0, 0.0)).to_array(),
+        source: WindSource {
+            kind: WindSourceKind::Radial {
+                strength_m_per_s: 6.0,
+                radius_m: 20.0,
+            },
+            gameplay: false,
+        },
+    }]);
+    let expected = field.sample(at.to_array(), field.tick).velocity_vec3();
+    app.insert_resource(field);
+    run(&mut app, 2);
+    let received = app.world().get::<ClothGlueState>(e).expect("glue").scene_wind();
+    assert_eq!(received, expected, "the mirror at the cloth");
+    assert!(received.x > 1.0, "the radial source reaches it: {received:?}");
+    app.world_mut().resource_mut::<WindField>().off = true;
+    run(&mut app, 2);
+    assert_eq!(
+        app.world().get::<ClothGlueState>(e).expect("glue").scene_wind(),
+        Vec3::ZERO,
+        "an off field gives nothing"
+    );
+}
+
+/// `feed_scene_wind_to_cloth` must sample the `WindField` at a root or
+/// child cloth's current world pose on the spawn frame (before `PostUpdate` propagation) and
+/// immediately after a `FixedUpdate` move, rather than at `GlobalTransform::IDENTITY` or last
+/// frame's pose.
+#[test]
+fn cloth_samples_wind_field_at_current_world_pose_before_post_update() {
+    use regia_scene::wind_field::{WindField, WindSource, WindSourceInstance, WindSourceKind};
+    let mut app = app();
+    let far = Vec3::new(100.0, 2.0, 0.0);
+    let mut field = WindField::with_mean([0.0, 0.0]);
+    field.turbulence_override = Some(0.0);
+    field.set_sources(vec![WindSourceInstance {
+        id: 1,
+        position: (far + Vec3::new(-3.0, 0.0, 0.0)).to_array(),
+        source: WindSource {
+            kind: WindSourceKind::Radial {
+                strength_m_per_s: 8.0,
+                radius_m: 15.0,
+            },
+            gameplay: false,
+        },
+    }]);
+    let expected = field.sample(far.to_array(), field.tick).velocity_vec3();
+    assert!(expected.x > 1.0, "source reaches `far`: {expected:?}");
+    assert_eq!(
+        field.sample(Vec3::ZERO.to_array(), field.tick).velocity_vec3(),
+        Vec3::ZERO,
+        "origin is calm"
+    );
+    app.insert_resource(field);
+
+    // Spawn with `Transform` only: `GlobalTransform` stays `IDENTITY` (no `ScenePlugin` / before `PostUpdate`).
+    let root_cloth = app
+        .world_mut()
+        .spawn((ClothSim::new(flag_asset()), Transform::from_translation(far)))
+        .id();
+    let parent = app.world_mut().spawn(Transform::from_translation(far)).id();
+    let child_cloth = app
+        .world_mut()
+        .spawn((ClothSim::new(flag_asset()), Transform::IDENTITY, ChildOf(parent)))
+        .id();
+    run(&mut app, 2);
+
+    let root_received = app
+        .world()
+        .get::<ClothGlueState>(root_cloth)
+        .expect("glue")
+        .scene_wind();
+    let child_received = app
+        .world()
+        .get::<ClothGlueState>(child_cloth)
+        .expect("glue")
+        .scene_wind();
+    assert_eq!(
+        root_received, expected,
+        "root cloth spawned this frame must sample at its Transform, not GlobalTransform::IDENTITY"
+    );
+    assert_eq!(
+        child_received, expected,
+        "child cloth spawned this frame must sample at parent*local, not GlobalTransform::IDENTITY"
+    );
+
+    // Plant a stale `GlobalTransform` at `far`, then move the parent to the calm origin in `FixedUpdate`.
+    let stale = GlobalTransform(Affine3A::from_translation(far));
+    app.world_mut().entity_mut(parent).insert(stale);
+    app.world_mut().entity_mut(child_cloth).insert(stale);
+    app.world_mut()
+        .get_mut::<Transform>(parent)
+        .expect("parent transform")
+        .translation = Vec3::new(0.0, 2.0, 0.0);
+    run(&mut app, 1);
+    let moved_received = app
+        .world()
+        .get::<ClothGlueState>(child_cloth)
+        .expect("glue")
+        .scene_wind();
+    assert_eq!(
+        moved_received,
+        Vec3::ZERO,
+        "child cloth whose parent moved this frame must not sample last frame's stale GlobalTransform"
+    );
+}
+
 /// `wind_scale` is optional in a `.cloth.ron`: absent reads as 1 and 1 is never written, so a
 /// file without it round-trips byte-identically and cooks to the same bytes.
 #[test]

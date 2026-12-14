@@ -42,3 +42,12 @@ edits included, under the same level id; its undo history starts over and its un
 Up and Down move the highlighted template, Enter creates the level, Escape closes the dialog; **Create level** and
 **Cancel** are buttons, and every row is a focusable widget (Tab). When the open level has unsaved changes, the dialog
 shows **Discard unsaved changes in the open level**; Create is refused until it is ticked.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+editor.new_level
+```

@@ -1137,6 +1137,101 @@ fn an_override_nested_inside_a_variant_instance_applies_to_the_variant() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `editor.set_property` on a nested member of a variant instance records the override on the
+/// outer instance so `editor.prefab_overrides` lists it and `editor.prefab_apply_override`
+/// writes it to the variant file; one undo reverts both the field and the override (ADR-13685).
+#[test]
+fn set_property_on_a_nested_variant_member_records_and_applies_the_override() {
+    let (mut app, dir) = app_with_project("set-property-variant-nested-override");
+    crate::agent_ext::install(app.world_mut());
+    let (_inner, outer) = write_stack(&mut app, &dir);
+    let variant = dir.join("assets/props/stack_tall.variant.ron");
+    crate::prefab_variant_edit::create_prefab_variant(app.world_mut(), &outer, &variant, None)
+        .expect("variant");
+    let a = crate::content::spawn_prefab_asset(app.world_mut(), &variant, Vec3::ZERO).expect("a");
+    let lid = member(app.world_mut(), a, LID);
+
+    let call = |app: &mut App, method: &str, params: Value| -> Result<Value, RpcError> {
+        let (_, handler) = app
+            .world()
+            .resource::<regia_agent::extension::AgentExtension>()
+            .method(method)
+            .unwrap_or_else(|| panic!("{method} registered"));
+        handler(app.world_mut(), &params)
+    };
+
+    call(
+        &mut app,
+        "editor.set_property",
+        json!({
+            "entity": lid.to_bits(),
+            "component": "Transform",
+            "path": "translation",
+            "value": [0.0, 3.0, 0.0],
+        }),
+    )
+    .expect("set_property whole translation");
+    let listed = call(
+        &mut app,
+        "editor.prefab_overrides",
+        json!({ "entity": lid.to_bits() }),
+    )
+    .expect("prefab_overrides");
+    let rows = listed["rows"].as_array().expect("rows array");
+    assert!(
+        rows.iter().any(
+            |r| r["component"].as_str().is_some_and(|c| c.ends_with("Transform"))
+                && r["field"] == "translation"
+        ),
+        "expected translation override row after editor.set_property, got: {listed}"
+    );
+    let applied = call(
+        &mut app,
+        "editor.prefab_apply_override",
+        json!({ "entity": lid.to_bits(), "component": "Transform", "field": "translation" }),
+    )
+    .expect("prefab_apply_override");
+    assert_eq!(applied["file"], json!("assets/props/stack_tall.variant.ron"));
+
+    // Expression sub-field edits (`translation.y`) record an override too and undo cleanly.
+    call(
+        &mut app,
+        "editor.set_property",
+        json!({
+            "entity": lid.to_bits(),
+            "component": "Transform",
+            "path": "translation.y",
+            "expr": "5",
+        }),
+    )
+    .expect("set_property expr");
+    let listed_expr = call(
+        &mut app,
+        "editor.prefab_overrides",
+        json!({ "entity": lid.to_bits() }),
+    )
+    .expect("prefab_overrides after expr");
+    let expr_rows = listed_expr["rows"].as_array().expect("rows array");
+    assert!(
+        expr_rows.iter().any(|r| r["field"] == "translation.y"),
+        "expected translation.y override row after expr edit, got: {listed_expr}"
+    );
+    assert!(undo_world(app.world_mut()), "undo expr edit");
+    assert_eq!(translation(app.world_mut(), a, LID).y, 3.0);
+    let after_undo = call(
+        &mut app,
+        "editor.prefab_overrides",
+        json!({ "entity": lid.to_bits() }),
+    )
+    .expect("prefab_overrides after undo");
+    assert_eq!(
+        after_undo["rows"].as_array().map(Vec::len),
+        Some(0),
+        "undo removes the recorded override: {after_undo}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// KI-ED-033 boundary: when the base nests the same prefab twice, a variant override of the
 /// shared local id would set both copies, so the variant is not offered for that override and
 /// the default Apply still refuses (with a reason that says why); nothing is written.
@@ -1200,13 +1295,211 @@ fn a_prefab_nested_twice_in_a_variant_keeps_the_variant_out_of_the_choices() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// The menu bar has no top-level Prefab menu (ADR-10179 (7), ADR-10465).
+/// The menu bar's Prefab menu groups the prefab actions (ADR-13419): Create prefab from
+/// selection…, Open prefab, Apply all overrides, Revert all overrides, Break prefab link and
+/// Create variant…, in that order, each the palette command `editor.command { run }` runs.
 #[test]
-fn the_menu_bar_has_no_top_level_prefab_menu() {
+fn the_prefab_menu_groups_the_prefab_actions() {
     assert!(
-        crate::menus::menu_tree().iter().all(|item| item.menu != "Prefab"),
-        "a top-level Prefab menu is not part of this window"
+        crate::menus::MENUS.contains(&"Prefab"),
+        "Prefab is a menu of the menu bar"
     );
+    let listed: Vec<(String, &str, serde_json::Value)> = crate::menus::menu_tree()
+        .iter()
+        .filter(|item| item.menu == "Prefab")
+        .map(|item| (item.label.clone(), item.method, item.params.clone()))
+        .collect();
+    let expected = [
+        ("Create prefab from selection\u{2026}", "prefab.create"),
+        ("Open prefab", "prefab.open"),
+        ("Apply all overrides", "prefab.apply_all"),
+        ("Revert all overrides", "prefab.revert_all"),
+        ("Break prefab link", "prefab.break_link"),
+        ("Create variant\u{2026}", "prefab.create_variant"),
+    ];
+    assert_eq!(listed.len(), expected.len(), "{listed:?}");
+    for ((label, method, params), (want_label, run)) in listed.iter().zip(expected) {
+        assert_eq!(label, want_label);
+        assert_eq!(*method, "editor.command", "{label}");
+        assert_eq!(params, &json!({ "run": run }), "{label}");
+        assert!(
+            crate::command_palette::find(run).is_some(),
+            "{run} is a palette command"
+        );
+    }
+}
+
+/// The selection's prefab instance with one added component (the Marker on the lid of `one`).
+fn crates_with_an_added_component(app: &mut App, dir: &Path) -> (PathBuf, Entity, Entity) {
+    app.register_type::<Marker>();
+    let (path, one, two) = two_crates(app, dir);
+    let lid = member(app.world_mut(), one, LID);
+    app.world_mut()
+        .get_entity_mut(lid)
+        .expect("lid")
+        .insert(Marker { value: 7.0 });
+    app.world_mut()
+        .get_mut::<PrefabInstance>(one)
+        .expect("instance")
+        .added_components
+        .push(AddedComponentEntry {
+            target: LID,
+            component: "Marker".to_string(),
+            value: "(value: 7.0)".to_string(),
+        });
+    (path, one, two)
+}
+
+fn select(world: &mut World, entities: &[Entity]) {
+    world
+        .get_resource_or_insert_with(crate::selection::Selection::default)
+        .select_only(entities);
+}
+
+fn prefab_item_enabled(world: &World, run: &str) -> bool {
+    let items = crate::menus::menu_tree();
+    let item = items
+        .iter()
+        .find(|item| item.menu == "Prefab" && item.params["run"] == run)
+        .expect("a Prefab menu item");
+    crate::menus::item_enabled(world, item)
+}
+
+/// KI-ED-034 through the Prefab menu (ADR-13419): Apply all overrides on the selected instance
+/// writes its structural row (an added component) into the prefab and the other instance follows,
+/// as one undo step that restores the file bytes; Revert all overrides removes it from the
+/// instance and leaves the file. Both are greyed out while the instance has no overrides.
+#[test]
+fn prefab_menu_apply_all_and_revert_all_take_structural_rows() {
+    let (mut app, dir) = app_with_project("prefab-menu-apply-all");
+    let (path, one, two) = crates_with_an_added_component(&mut app, &dir);
+    let before = std::fs::read(&path).expect("before");
+    let world = app.world_mut();
+    select(world, &[]);
+    assert!(
+        !prefab_item_enabled(world, "prefab.apply_all"),
+        "nothing selected"
+    );
+    let lid = member(world, one, LID);
+    select(world, &[lid]);
+    assert!(prefab_item_enabled(world, "prefab.apply_all"));
+    assert!(prefab_item_enabled(world, "prefab.revert_all"));
+    let depth = world.resource::<UndoStack>().undo_depth();
+    let message = crate::command_palette::run(world, "prefab.apply_all").expect("a palette command");
+    assert_eq!(message, "Applied 1 override", "{message}");
+    assert_eq!(
+        world.resource::<UndoStack>().undo_depth(),
+        depth + 1,
+        "one undo step"
+    );
+    assert!(
+        std::fs::read_to_string(&path)
+            .expect("written")
+            .contains("Marker")
+    );
+    let other = member(world, two, LID);
+    assert_eq!(
+        world.get::<Marker>(other).map(|m| m.value),
+        Some(7.0),
+        "the other instance follows"
+    );
+    assert!(
+        !prefab_item_enabled(world, "prefab.apply_all"),
+        "no overrides left to apply"
+    );
+    assert_eq!(
+        crate::command_palette::run(world, "prefab.apply_all").as_deref(),
+        Some("The selected prefab instance has no overrides")
+    );
+    assert!(undo_world(world));
+    assert_eq!(std::fs::read(&path).expect("restored"), before);
+
+    // A fresh pair: Revert all removes the component here and leaves the file.
+    let (path, one, _) = crates_with_an_added_component(&mut app, &dir);
+    let before = std::fs::read(&path).expect("before revert");
+    let world = app.world_mut();
+    select(world, &[one]);
+    let message = crate::command_palette::run(world, "prefab.revert_all").expect("a palette command");
+    assert_eq!(message, "Reverted 1 override", "{message}");
+    let lid = member(world, one, LID);
+    assert!(world.get::<Marker>(lid).is_none());
+    assert_eq!(std::fs::read(&path).expect("file"), before);
+    assert!(undo_world(world));
+    assert_eq!(
+        world.get::<Marker>(lid).map(|m| m.value),
+        Some(7.0),
+        "undo puts it back"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The other Prefab menu items on the selection (ADR-13419): Break prefab link unlinks the
+/// instance as one undo step, Open prefab opens the instance's prefab file in prefab edit mode,
+/// Create prefab from selection… opens the Create prefab dialog for the selection, and Create
+/// variant… opens the variant dialog for one selected instance. With a plain entity selected the
+/// instance items are greyed out and answer a hint.
+#[test]
+fn prefab_menu_break_open_create_and_variant_act_on_the_selection() {
+    let (mut app, dir) = app_with_project("prefab-menu-break-open");
+    let (path, one, _) = two_crates(&mut app, &dir);
+    let world = app.world_mut();
+    let plain = world.spawn(Transform::default()).id();
+    select(world, &[plain]);
+    for run in [
+        "prefab.open",
+        "prefab.apply_all",
+        "prefab.revert_all",
+        "prefab.break_link",
+    ] {
+        assert!(!prefab_item_enabled(world, run), "{run} on a plain entity");
+        assert_eq!(
+            crate::command_palette::run(world, run).as_deref(),
+            Some("Select a prefab instance first"),
+            "{run}"
+        );
+    }
+    assert!(prefab_item_enabled(world, "prefab.create"));
+    let message = crate::command_palette::run(world, "prefab.create").expect("a palette command");
+    assert_eq!(message, "Create prefab from 1 entity", "{message}");
+    assert_eq!(
+        crate::prefab_menu::take_create_request(world),
+        Some(vec![plain]),
+        "the dialog opens for the selection"
+    );
+
+    select(world, &[one]);
+    assert!(prefab_item_enabled(world, "prefab.create_variant"));
+    let depth = world.resource::<UndoStack>().undo_depth();
+    let message = crate::command_palette::run(world, "prefab.break_link").expect("a palette command");
+    assert_eq!(
+        message, "Prefab link broken (2 entities unlinked)",
+        "the instance's Crate and Lid: {message}"
+    );
+    assert!(world.get::<PrefabInstance>(one).is_none());
+    assert_eq!(
+        world.resource::<UndoStack>().undo_depth(),
+        depth + 1,
+        "one undo step"
+    );
+    assert!(undo_world(world));
+    assert!(world.get::<PrefabInstance>(one).is_some(), "undo relinks");
+
+    assert!(prefab_item_enabled(world, "prefab.open"));
+    let message = crate::command_palette::run(world, "prefab.open").expect("a palette command");
+    assert!(message.starts_with("Editing "), "{message}");
+    let editing = world
+        .get_resource::<crate::prefab_edit::PrefabEditMode>()
+        .and_then(|mode| mode.editing().map(Path::to_path_buf));
+    assert_eq!(
+        editing.and_then(|p| p.canonicalize().ok()),
+        path.canonicalize().ok(),
+        "the instance's prefab file is open"
+    );
+    assert!(
+        !prefab_item_enabled(world, "prefab.open"),
+        "already editing a prefab"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Apply of an added component writes it into the prefab and onto the other instance. Undo
@@ -1616,5 +1909,242 @@ fn apply_and_revert_a_removed_child() {
     assert_eq!(std::fs::read(&path).expect("file"), before);
     assert!(find_member(app.world_mut(), two, LID).is_some());
     assert_no_tmp(&dir);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// PO-238: Revert of a removed component on a variant instance puts back the value the variant
+/// resolves to (its own override over the base), and leaves both files as they were.
+#[test]
+fn po_238_revert_of_a_removed_component_on_a_variant_instance_reads_the_resolved_variant() {
+    let (mut app, dir) = app_with_project("po238-variant-revert");
+    let base = write_crate(&dir);
+    let variant = dir.join("assets/props/crate_tall.variant.ron");
+    crate::prefab_variant_edit::create_prefab_variant(app.world_mut(), &base, &variant, None)
+        .expect("variant");
+    crate::prefab_variant_edit::set_variant_override(
+        app.world_mut(),
+        &variant,
+        Guid::from_u128(LID),
+        "regia_scene::transform::Transform",
+        "translation",
+        Some("(0.0, 2.0, 0.0)"),
+    )
+    .expect("variant override");
+    let variant_before = std::fs::read(&variant).expect("variant");
+    let base_before = std::fs::read(&base).expect("base");
+    let one = crate::content::spawn_prefab_asset(app.world_mut(), &variant, Vec3::ZERO).expect("one");
+    assert_eq!(
+        translation(app.world_mut(), one, LID).y,
+        2.0,
+        "the variant's value"
+    );
+    let lid = member(app.world_mut(), one, LID);
+    app.world_mut()
+        .get_entity_mut(lid)
+        .expect("lid")
+        .remove::<Transform>();
+    app.world_mut()
+        .get_mut::<PrefabInstance>(one)
+        .expect("instance")
+        .removed_components
+        .push(RemovedComponentEntry {
+            target: LID,
+            component: "regia_scene::transform::Transform".to_string(),
+        });
+    // Resolve the component using the variant's own edits over its base.
+    let reverted = revert_rows(
+        app.world_mut(),
+        &[RowRef {
+            entity: lid,
+            component: "Transform".into(),
+            path: String::new(),
+            target: None,
+        }],
+    );
+    assert!(
+        reverted.is_ok(),
+        "revert of a removed component on a variant instance: {:?}",
+        reverted.err().map(|err| (err.code, err.message))
+    );
+    assert_eq!(
+        translation(app.world_mut(), one, LID).y,
+        2.0,
+        "the restored Transform is the variant's resolved value, not the base's 1.0"
+    );
+    assert!(
+        app.world()
+            .get::<PrefabInstance>(one)
+            .expect("instance")
+            .removed_components
+            .is_empty()
+    );
+    assert_eq!(std::fs::read(&variant).expect("variant"), variant_before);
+    assert_eq!(std::fs::read(&base).expect("base"), base_before);
+    assert!(undo_world(app.world_mut()), "the revert is one undo step");
+    let lid = member(app.world_mut(), one, LID);
+    assert!(
+        app.world().get::<Transform>(lid).is_none(),
+        "undo removes it again"
+    );
+    assert_eq!(
+        app.world()
+            .get::<PrefabInstance>(one)
+            .expect("instance")
+            .removed_components
+            .len(),
+        1,
+        "undo puts the removal back on the instance"
+    );
+    assert_no_tmp(&dir);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// PO-238: the structural Apply rules (ADR-12418). An added child that instantiates a prefab is
+/// refused with `prefab_child_nested`; a child under an entity the prefab does not own (the
+/// instance root, or another added child) is refused with `prefab_child_parent`. Neither writes
+/// the file or changes the instance, and Revert of the same row still works.
+#[test]
+fn po_238_structural_apply_refuses_nested_prefab_children_and_non_prefab_parents() {
+    let (mut app, dir) = app_with_project("po238-apply-rules");
+    let (path, one, _two) = two_crates(&mut app, &dir);
+    let before = std::fs::read(&path).expect("before");
+    let lid = member(app.world_mut(), one, LID);
+    let apply_child = |world: &mut World, child: Entity| {
+        apply_rows(
+            world,
+            &[RowRef {
+                entity: child,
+                component: String::new(),
+                path: String::new(),
+                target: None,
+            }],
+        )
+    };
+
+    let knob = app
+        .world_mut()
+        .spawn((
+            regia_scene::prelude::Name::new("Knob"),
+            Transform::default(),
+            EntityGuid(Guid::from_u128(KNOB)),
+            ChildOf(lid),
+        ))
+        .id();
+
+    // An added scene child whose subtree holds a prefab instance.
+    let holder = app
+        .world_mut()
+        .spawn((
+            regia_scene::prelude::Name::new("Holder"),
+            Transform::default(),
+            EntityGuid(Guid::from_u128(KNOB + 1)),
+            ChildOf(lid),
+        ))
+        .id();
+    let held = crate::content::spawn_prefab_asset(app.world_mut(), &path, Vec3::Y).expect("held");
+    app.world_mut()
+        .get_entity_mut(held)
+        .expect("held")
+        .insert(ChildOf(holder));
+    let err = apply_child(app.world_mut(), holder).expect_err("a child holding a prefab instance");
+    assert_eq!(err.code, "prefab_child_nested", "{}", err.message);
+    assert_eq!(std::fs::read(&path).expect("file"), before);
+
+    // A child of another added child: Apply the added parent, which takes the child with it.
+    let grandchild = app
+        .world_mut()
+        .spawn((
+            regia_scene::prelude::Name::new("Grip"),
+            Transform::default(),
+            EntityGuid(Guid::from_u128(KNOB + 2)),
+            ChildOf(knob),
+        ))
+        .id();
+    let err = apply_child(app.world_mut(), grandchild).expect_err("a child of an added child");
+    assert_eq!(err.code, "prefab_child_parent", "{}", err.message);
+    assert_eq!(std::fs::read(&path).expect("file"), before);
+
+    // A child of the instance root: the prefab's own root is a child of that entity, and a
+    // prefab file has exactly one root.
+    let beside_root = app
+        .world_mut()
+        .spawn((
+            regia_scene::prelude::Name::new("Tag"),
+            Transform::default(),
+            EntityGuid(Guid::from_u128(KNOB + 3)),
+            ChildOf(one),
+        ))
+        .id();
+    let err = apply_child(app.world_mut(), beside_root).expect_err("a child of the instance root");
+    assert_eq!(err.code, "prefab_child_parent", "{}", err.message);
+    assert_eq!(std::fs::read(&path).expect("file"), before);
+    assert!(app.world().get::<PrefabLink>(beside_root).is_none());
+
+    // Revert of a refused row still removes the child from this instance.
+    revert_rows(
+        app.world_mut(),
+        &[RowRef {
+            entity: beside_root,
+            component: String::new(),
+            path: String::new(),
+            target: None,
+        }],
+    )
+    .expect("revert");
+    assert!(app.world().get_entity(beside_root).is_err());
+    assert_eq!(std::fs::read(&path).expect("file"), before);
+    assert_no_tmp(&dir);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// PO-238: there is no session-only structural Apply. Apply writes a prefab document or is
+/// refused; with no prefab file in the project it is refused (`prefab_apply_failed`) and the
+/// instance keeps its override.
+#[test]
+fn po_238_structural_apply_without_a_prefab_file_is_refused_and_keeps_the_override() {
+    let (mut app, dir) = app_with_project("po238-no-session-apply");
+    let (path, one, _two) = two_crates(&mut app, &dir);
+    let lid = member(app.world_mut(), one, LID);
+    app.world_mut()
+        .get_entity_mut(lid)
+        .expect("lid")
+        .remove::<Transform>();
+    app.world_mut()
+        .get_mut::<PrefabInstance>(one)
+        .expect("instance")
+        .removed_components
+        .push(RemovedComponentEntry {
+            target: LID,
+            component: "regia_scene::transform::Transform".to_string(),
+        });
+    std::fs::remove_file(&path).expect("remove the prefab file");
+    let _ = std::fs::remove_file(regia_asset::meta_path_for(&path));
+    let depth = app.world().resource::<UndoStack>().undo_depth();
+    let err = apply_rows(
+        app.world_mut(),
+        &[RowRef {
+            entity: lid,
+            component: "Transform".into(),
+            path: String::new(),
+            target: None,
+        }],
+    )
+    .expect_err("no file to write");
+    assert_eq!(err.code, "prefab_apply_failed", "{}", err.message);
+    assert_eq!(
+        app.world()
+            .get::<PrefabInstance>(one)
+            .expect("instance")
+            .removed_components
+            .len(),
+        1,
+        "the instance keeps its override"
+    );
+    assert_eq!(
+        app.world().resource::<UndoStack>().undo_depth(),
+        depth,
+        "no undo step"
+    );
+    assert!(!path.exists());
     let _ = std::fs::remove_dir_all(&dir);
 }

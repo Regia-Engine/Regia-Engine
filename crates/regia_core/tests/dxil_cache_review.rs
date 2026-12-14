@@ -466,3 +466,170 @@ fn the_debug_projection_matches_each_compiler() {
     assert!(cache::emits_debug_info(true, true, false));
     assert!(!cache::emits_debug_info(false, false, true));
 }
+
+/// ADR-11255: an editor and a player can share the per-user cache directory. Both writers
+/// use the real cache implementation, with a process boundary so their size trackers differ.
+/// The parent writes before and after the child: no concurrent I/O or clock synchronization.
+#[test]
+fn review_shared_directory_growth_is_counted_before_eviction() {
+    const CHILD_DIR: &str = "REGIA_REVIEW_SHARED_DXIL_DIR";
+    const LIMIT: u64 = 4096;
+    let _lock = CACHE_TEST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _limit = Limit::set(LIMIT);
+    let code = [0x55; 1024];
+    if let Some(dir) = std::env::var_os(CHILD_DIR) {
+        cache::set_dxil_disk_cache_dir(Some(dir.into()));
+        source_entry("b").store(&code);
+        source_entry("c").store(&code);
+        return;
+    }
+    let dir = CacheDir::new();
+    source_entry("a").store(&code);
+    let child = std::process::Command::new(std::env::current_exe().expect("test executable"))
+        .args([
+            "--exact",
+            "review_shared_directory_growth_is_counted_before_eviction",
+            "--nocapture",
+        ])
+        .env(CHILD_DIR, dir.0.path())
+        .output()
+        .expect("run independent cache writer");
+    assert!(child.status.success(), "child writer: {child:?}");
+    let last = source_entry("d");
+    last.store(&code);
+    assert!(last.load().is_some(), "keep the shader just written");
+    let size: u64 = std::fs::read_dir(dir.0.path())
+        .expect("shared cache directory")
+        .map(|entry| entry.expect("entry").metadata().expect("metadata").len())
+        .sum();
+    assert!(
+        size <= LIMIT,
+        "shared cache grew to {size} bytes after a write, past its {LIMIT}-byte directory limit"
+    );
+}
+
+/// ADR-11255: rewriting one entry replaces its bytes; it must not charge the whole file
+/// again and evict unrelated shaders while the directory still fits inside its budget.
+#[test]
+fn review_replacing_an_entry_does_not_evict_a_cache_that_fits() {
+    let _lock = CACHE_TEST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let dir = CacheDir::new();
+    let _limit = Limit::set(4096);
+    let code = [0x55; 1024];
+    let (a, b, c) = (source_entry("a"), source_entry("b"), source_entry("c"));
+    a.store(&code);
+    b.store(&code);
+    c.store(&code);
+    let path = cache_path(dir.0.path(), &[]);
+    let actual_size = std::fs::metadata(path).expect("entry size").len() * 3;
+    assert!(actual_size < cache::dxil_disk_cache_limit());
+    assert!(actual_size > cache::dxil_disk_cache_limit() * 3 / 4);
+    let before = cache::dxil_disk_cache_stats();
+    // A racing cold compilation or repair can replace an already stored key.
+    for _ in 0..4 {
+        a.store(&code);
+    }
+    assert_eq!(
+        cache::dxil_disk_cache_stats().evicted,
+        before.evicted,
+        "replacement bytes were counted as new files and caused unnecessary eviction"
+    );
+    assert!(b.load().is_some(), "the unrelated shader still fits");
+}
+
+/// ADR-11255: cleanroom section 2 and the provenance gate require a declared primary source
+/// class. Isolate the reviewed lane's new row so unrelated historical rows cannot mask it.
+#[test]
+fn review_dxil_bound_provenance_declares_its_primary_source_class() {
+    let log = include_str!("../../../docs/provenance.md");
+    let row = log
+        .lines()
+        .find(|line| line.starts_with("| Render / DX12 shader cache bound and identity ("))
+        .expect("ADR-11044 provenance row");
+    let source = row.split('|').nth(3).expect("Source cell").trim();
+    assert!(
+        source.starts_with("[class: "),
+        "ADR-11044 has no primary cleanroom source declaration; check-provenance rejects it \
+         with source_class: {source}"
+    );
+}
+
+/// ADR-13886: another process removing a cache entry frees disk space; a subsequent write that
+/// still fits inside the directory limit must not evict unrelated entries based on a stale
+/// process-local total.
+#[test]
+fn external_removal_is_reconciled_before_eviction() {
+    let _lock = CACHE_TEST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let dir = CacheDir::new();
+    let _limit = Limit::set(4096);
+    let code = [0x55; 1024];
+    let mut seen = Vec::new();
+    let (a, b, c) = (source_entry("a"), source_entry("b"), source_entry("c"));
+    for (entry, secs) in [(&a, 10), (&b, 20), (&c, 30)] {
+        entry.store(&code);
+        let path = cache_path(dir.0.path(), &seen);
+        set_mtime(&path, secs);
+        seen.push(path);
+    }
+    // Remove `a` directly to simulate eviction or cleanup by another process.
+    std::fs::remove_file(&seen[0]).expect("remove first entry");
+    let before = cache::dxil_disk_cache_stats();
+    let d = source_entry("d");
+    d.store(&code);
+    assert_eq!(
+        cache::dxil_disk_cache_stats().evicted,
+        before.evicted,
+        "stale directory total caused unnecessary eviction after an external removal"
+    );
+    let size: u64 = std::fs::read_dir(dir.0.path())
+        .expect("cache directory")
+        .map(|entry| entry.expect("entry").metadata().expect("metadata").len())
+        .sum();
+    assert!(size < cache::dxil_disk_cache_limit());
+    assert!(size > cache::dxil_disk_cache_limit() * 3 / 4);
+    assert!(b.load().is_some(), "b still fits after external removal");
+    assert!(c.load().is_some(), "c still fits after external removal");
+    assert!(d.load().is_some(), "newly stored d is readable");
+}
+
+/// ADR-13886: replacing an existing key with larger bytecode that pushes the directory past its
+/// limit evicts the oldest other entries down to target and keeps the replaced entry.
+#[test]
+fn growing_replacement_evicts_oldest_and_keeps_replaced_entry() {
+    let _lock = CACHE_TEST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let dir = CacheDir::new();
+    let _limit = Limit::set(4096);
+    let small = [0x55; 1024];
+    let large = [0xaa; 2048];
+    let mut seen = Vec::new();
+    let (a, b, c) = (source_entry("a"), source_entry("b"), source_entry("c"));
+    for (entry, secs) in [(&b, 10), (&c, 20), (&a, 30)] {
+        entry.store(&small);
+        let path = cache_path(dir.0.path(), &seen);
+        set_mtime(&path, secs);
+        seen.push(path);
+    }
+    let before = cache::dxil_disk_cache_stats();
+    a.store(&large);
+    let evicted = cache::dxil_disk_cache_stats().evicted - before.evicted;
+    assert!(evicted >= 1, "expected eviction when replacement exceeds limit");
+    assert_eq!(
+        a.load().as_deref(),
+        Some(large.as_slice()),
+        "replaced entry must be kept with its new bytecode"
+    );
+    assert!(b.load().is_none(), "oldest other entry must be evicted first");
+    let size: u64 = std::fs::read_dir(dir.0.path())
+        .expect("cache directory")
+        .map(|entry| entry.expect("entry").metadata().expect("metadata").len())
+        .sum();
+    assert!(size <= cache::dxil_disk_cache_limit(), "{size} bytes");
+}

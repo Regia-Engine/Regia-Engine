@@ -12,9 +12,16 @@
 //!   schema error is refused and changes nothing. A curve table is replaced through the same operation as
 //!   the CSV paste box.
 //!
-//! A chooser has no tabular form and refuses both.
+//! - **Re-import** reads the file the open table was last imported from again, with the same format and
+//!   the same rules as Import. The panel remembers that file per table for the editor session (a table
+//!   closed and opened again keeps it); the link is not a table edit and stays off the undo history. The
+//!   panel compares the file's length and modification time with those read at import (at most once a
+//!   second while drawn) and offers the re-import when they differ.
+//!
+//! A chooser has no tabular form and refuses all three.
 
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use regia_agent::protocol::RpcError;
 use regia_agent::schema::{MethodSchema, ParamSchema, Permission};
@@ -91,7 +98,113 @@ pub struct ExchangeOutcome {
     pub imported: bool,
 }
 
+/// The length and modification time of a file, as read at import.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FileStamp {
+    len: u64,
+    modified: Option<SystemTime>,
+}
+
+impl FileStamp {
+    fn of(file: &Path) -> Option<Self> {
+        std::fs::metadata(file).ok().map(|m| Self {
+            len: m.len(),
+            modified: m.modified().ok(),
+        })
+    }
+}
+
+/// What a check of a table's source file found.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SourceState {
+    /// The file's length or modification time differs from the import's (or the file is gone).
+    pub changed: bool,
+    /// The file no longer exists or cannot be read.
+    pub missing: bool,
+}
+
+/// The file a table was last imported from: editor session state, not a table edit.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TableSource {
+    /// The file.
+    pub file: PathBuf,
+    /// The form it was read as.
+    pub format: ExchangeFormat,
+    stamp: Option<FileStamp>,
+    /// The drawn panel's last check: the `egui` time and what it found.
+    polled: Option<(f64, SourceState)>,
+}
+
+/// Seconds between the drawn panel's checks of the source file.
+const POLL_SECONDS: f64 = 1.0;
+
+impl TableSource {
+    /// Compares the file with the length and modification time read at import.
+    #[must_use]
+    pub fn check(&self) -> SourceState {
+        let _span = tracing::trace_span!(target: "regia_editor", "table_source_check").entered();
+        let now = FileStamp::of(&self.file);
+        SourceState {
+            changed: now != self.stamp,
+            missing: now.is_none(),
+        }
+    }
+
+    /// [`Self::check`], at most once per [`POLL_SECONDS`] of `time`.
+    fn poll(&mut self, time: f64) -> SourceState {
+        match self.polled {
+            Some((at, state)) if time >= at && time - at < POLL_SECONDS => state,
+            _ => {
+                let state = self.check();
+                self.polled = Some((time, state));
+                state
+            }
+        }
+    }
+
+    fn json(&self) -> Value {
+        let state = self.check();
+        json!({
+            "file": self.file.display().to_string(),
+            "format": self.format.name(),
+            "changed": state.changed,
+            "missing": state.missing,
+        })
+    }
+}
+
 impl TablesPanel {
+    /// The asset path of the open table of `tab`.
+    fn exchange_table_path(&self, tab: TablesTab) -> Result<&str, PanelError> {
+        match tab {
+            TablesTab::Data => self
+                .data
+                .as_ref()
+                .map(|d| d.path.as_str())
+                .ok_or_else(|| err("no_table", "open a data table first")),
+            TablesTab::Curves => self
+                .curves
+                .as_ref()
+                .map(|d| d.path.as_str())
+                .ok_or_else(|| err("no_table", "open a curve table first")),
+            TablesTab::Chooser => Err(err("not_exchangeable", "a chooser has no CSV or JSON form")),
+        }
+    }
+
+    /// The file the open table of `tab` was last imported from in this editor session.
+    #[must_use]
+    pub fn table_source(&self, tab: TablesTab) -> Option<&TableSource> {
+        self.exchange_table_path(tab)
+            .ok()
+            .and_then(|path| self.sources.get(path))
+    }
+
+    /// The `source` object of the open table at `path` in the panel's state: `{ file, format, changed,
+    /// missing }`, or `null` when it was not imported from a file.
+    pub(super) fn source_json(&self, path: &str) -> Value {
+        self.sources.get(path).map_or(Value::Null, TableSource::json)
+    }
+
     fn exchange_format(format: Option<ExchangeFormat>, file: &Path) -> Result<ExchangeFormat, PanelError> {
         format.or_else(|| ExchangeFormat::of_path(file)).ok_or_else(|| {
             err(
@@ -177,6 +290,8 @@ impl TablesPanel {
     ) -> Result<ExchangeOutcome, PanelError> {
         let tab = tab.unwrap_or(self.tab);
         let format = Self::exchange_format(format, file)?;
+        // Stamped before the read: a write racing the read leaves the source reported changed.
+        let stamp = FileStamp::of(file);
         let text = std::fs::read_to_string(file)
             .map_err(|e| err("file_not_found", format!("{}: {e}", file.display())))?;
         let rows = match tab {
@@ -208,6 +323,16 @@ impl TablesPanel {
                 return Err(err("not_exchangeable", "a chooser has no CSV or JSON form"));
             }
         };
+        let path = self.exchange_table_path(tab)?.to_owned();
+        self.sources.insert(
+            path,
+            TableSource {
+                file: file.to_path_buf(),
+                format,
+                stamp,
+                polled: None,
+            },
+        );
         Ok(ExchangeOutcome {
             tab,
             format,
@@ -215,6 +340,30 @@ impl TablesPanel {
             rows,
             imported: true,
         })
+    }
+
+    /// Imports the open table of `tab` (the shown tab by default) again from the file it was last imported
+    /// from, as that format: [`Self::import_table`]'s one undo step and rules. A refused re-import changes
+    /// nothing and keeps the source.
+    ///
+    /// # Errors
+    ///
+    /// `tables_panel_no_source` for a table not imported from a file in this session, or an error of
+    /// [`Self::import_table`].
+    pub(super) fn reimport_table(
+        &mut self,
+        tab: Option<TablesTab>,
+        lookup: &SchemaLookup<'_>,
+    ) -> Result<ExchangeOutcome, PanelError> {
+        let tab = tab.unwrap_or(self.tab);
+        let path = self.exchange_table_path(tab)?;
+        let source = self.sources.get(path).cloned().ok_or_else(|| {
+            err(
+                "no_source",
+                format!("{path} was not imported from a file in this editor session; use Import… first"),
+            )
+        })?;
+        self.import_table(Some(tab), Some(source.format), &source.file, lookup)
     }
 }
 
@@ -321,6 +470,9 @@ pub(super) fn draw_exchange(
             }
         }
     });
+    if open && let Some(reimport) = draw_source(ui, panel, project, lookup) {
+        result = Some(reimport);
+    }
     if let Some(Ok(outcome)) = &result {
         panel.last_exchange = Some(outcome.clone());
     }
@@ -335,6 +487,69 @@ pub(super) fn draw_exchange(
         ));
     }
     result
+}
+
+/// The source row of the open table: the file it was imported from, a notice when the file changed or is
+/// gone, and **Re-import**. Returns the re-import's outcome or error when the button was used.
+fn draw_source(
+    ui: &mut egui::Ui,
+    panel: &mut TablesPanel,
+    project: Option<&Path>,
+    lookup: &SchemaLookup<'_>,
+) -> Option<Result<ExchangeOutcome, PanelError>> {
+    let path = panel.exchange_table_path(panel.tab).ok()?.to_owned();
+    let time = ui.input(|i| i.time);
+    let source = panel.sources.get_mut(&path)?;
+    let state = source.poll(time);
+    let assets = project.map(|p| p.join("assets"));
+    let shown = assets
+        .as_deref()
+        .and_then(|assets| source.file.strip_prefix(assets).ok())
+        .unwrap_or(&source.file)
+        .display()
+        .to_string();
+    let mut clicked = false;
+    ui.horizontal_wrapped(|ui| {
+        ui.weak(tr!(
+            "ed-tables-panel-source-file",
+            "Source: { $file }",
+            file = shown
+        ));
+        let warn = ui.visuals().warn_fg_color;
+        if state.missing {
+            ui.colored_label(
+                warn,
+                tr!("ed-tables-panel-source-missing", "The source file is missing"),
+            );
+        } else if state.changed {
+            ui.colored_label(
+                warn,
+                tr!(
+                    "ed-tables-panel-source-changed",
+                    "The source file changed since it was imported"
+                ),
+            );
+        }
+        let button = ui
+            .add_enabled(
+                !state.missing,
+                egui::Button::new(tr!("ed-tables-panel-reimport", "Re-import")),
+            )
+            .on_hover_text(tr!(
+                "ed-tables-panel-reimport-hover",
+                "Replace the open table with the rows of its source file again (one undo step)"
+            ));
+        #[cfg(test)]
+        ui.data_mut(|d| {
+            d.insert_temp(egui::Id::new("tables-exchange-test-reimport"), button.id);
+            d.insert_temp(
+                egui::Id::new("tables-exchange-test-source-changed"),
+                state.changed,
+            );
+        });
+        clicked = button.clicked();
+    });
+    clicked.then(|| panel.reimport_table(None, lookup))
 }
 
 // --------------------------------------------------------------------------------------- agent surface
@@ -387,6 +602,13 @@ fn panel_import(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     Ok(outcome_json(world, &outcome))
 }
 
+/// `editor.tables_panel_reimport`.
+fn panel_reimport(world: &mut World, params: &Value) -> Result<Value, RpcError> {
+    let tab = tab_param(params)?;
+    let outcome = with_panel_lookup(world, |panel, _, lookup| panel.reimport_table(tab, lookup))?;
+    Ok(outcome_json(world, &outcome))
+}
+
 /// `editor.tables_panel_export`.
 fn panel_export(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     let tab = tab_param(params)?;
@@ -418,6 +640,13 @@ const EXCHANGE_PARAMS: &[ParamSchema] = &[
     },
 ];
 
+const REIMPORT_PARAMS: &[ParamSchema] = &[ParamSchema {
+    name: "tab",
+    kind: "string",
+    required: false,
+    description: "curves | data; default the shown tab.",
+}];
+
 const RESULT: &str = "{ tab, format, file, rows, imported, undo_depth }";
 
 /// The import and export methods (appended to [`super::methods`]).
@@ -436,6 +665,21 @@ pub(super) fn methods() -> Vec<(MethodSchema, Handler)> {
                 permission: Permission::Assets,
             },
             panel_import as Handler,
+        ),
+        (
+            MethodSchema {
+                name: "editor.tables_panel_reimport",
+                tool: "tables_panel_reimport",
+                description: "Import the open data table or curve table again from the file it was last imported from \
+                    in this editor session, as the same format, with the rules of `editor.tables_panel_import`: one undo \
+                    step, the row type and text columns kept, a schema error refused with nothing changed. The panel's \
+                    `source` shows the file and whether it changed; a table without one is `tables_panel_no_source`.",
+                params: REIMPORT_PARAMS,
+                result: RESULT,
+                mutating: true,
+                permission: Permission::Assets,
+            },
+            panel_reimport as Handler,
         ),
         (
             MethodSchema {

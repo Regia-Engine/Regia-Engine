@@ -208,7 +208,7 @@ reads the previous tick's meter), and the panel draws such loops with a badge.
 
 | Format | Change | Migrator | `upgrade-project` | Status |
 |---|---|---|---|---|
-| `dsp-graph` (`config/audio_graph.ron`) | new v1: control-rate modulators and modulations over the mixer and patches, plus the DSP graph canvas layout (spec 130, ADR-10313) | none (first version); a newer file is refused | yes (recognizes v1, refuses other versions) | proposed (ADR-10313; `docs/formats/proposed-formats.ron`) |
+| `dsp-graph` (`config/audio_graph.ron`) | new v1: control-rate modulators and modulations over the mixer and patches, plus the DSP graph canvas layout (spec 130, ADR-10313) | none (first version); a newer file is refused | yes (recognizes v1, refuses other versions) | built (ADR-10313) |
 
 The row starts in `docs/formats/proposed-formats.ron`; the format change registers the live format (its
 `format-hashes.ron` row, `docs/formats/audio-graph-ron.md` with the JSON schema and an example, a corpus fixture
@@ -331,6 +331,8 @@ M2 needs M1; M3 and M4 may run in parallel once M2 lands; M5 last. About 20 work
 | M5 `v08-dsp-e2e` | 3-4 | M3, M4 | § 8 end to end through the agent (build a wind-on-Ambience graph and a patch edit, save, reload, PIE meter deltas counted in editor ticks), the `samples/audio_lab` DSP page, guide page, the v0.8 acceptance rows recorded in `docs/progress.md` |
 
 ## 13. Out of scope / follow-ups
+
+Each row below is parked under O-SPECOUT (ADR-10625) unless it names a lane or says it is built:
 
 - Per-voice or per-layer DSP chains *inside* a patch (a patch layer's own effect chain) — needs an `audiopatch` v3
   and audio-thread work; not in v0.8.

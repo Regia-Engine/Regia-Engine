@@ -4,6 +4,8 @@
 #                   tanh, cbrt, mul_add; min, max, clamp for their zero/NaN sign), in method,
 #                   `f32::`/`f64::` or `Float::` form, also used as a value (`.map(f32::sin)`)
 #   direct_libm     a `libm::` call outside the math module named below
+#   math_bypass     a `math::` path in the math module's crate outside the math module and the provider file
+#                   named below (Strict code takes its transcendentals from the world's DetMath provider)
 #   fast_math       `*_fast` float intrinsics and `algebraic_*` methods (reassociation)
 #   f64_parse       text parsed as f64 (narrowed to f32 later it is rounded twice)
 #   hash_iteration  a HashMap/HashSet (iteration order differs per process)
@@ -30,13 +32,32 @@
 # whole: the line rules apply to its sources; the crate's dependencies and clippy.toml are not checked.
 #
 # ADR-8146: a file that a `#[cfg(test)] mod name;` line of a listed directory declares is left out.
+#
+# ADR-14147: a `planned` table row reserves a crate that will be lockstep code but is not in the workspace yet.
+# While its directory has no Cargo.toml the scan only lists it as pending; once the crate lands, the row is
+# checked exactly like a crate row (sources, clippy.toml, workspace dependencies), so a Strict crate is never
+# merged unscanned. The change that lands the crate also turns the row into a crate row: until it does, det-scan
+# reports the landed planned row as a closure problem (ADR-14269). regia_world_geom's parser_policy test reads
+# crate rows and landed planned rows. That test splits the file on the opening double bracket, so a comment never
+# writes a table header itself.
 
 # The one module allowed to call `libm` directly.
-math_module = "crates/regia_detsim/src/math.rs"
+math_module = "crates/regia_phys_core/src/math.rs"
+
+# The one file of the math module's crate that calls the math module: the DetMath providers (ADR-14144). Every
+# other file of crates/regia_phys_core/src outside math.rs and math/ takes its transcendentals from the world's
+# provider; det-scan's `math_bypass` rule flags a `math::` path there (ADR-14219).
+math_provider = "crates/regia_phys_core/src/det_math.rs"
 
 [[crate]]
 path = "crates/regia_detsim"
-why = "the lockstep kit itself: math, tick constants, the FTZ/DAZ guard"
+why = "the lockstep kit itself: tick constants, the desync hash and golden harness; its math, float rules, FTZ/DAZ guard and state codec are regia_phys_core's, re-exported (ADR-14144)"
+
+# ADR-14144: the deterministic physics core. The math module, float rules, FTZ/DAZ guard, state codec and word
+# mix moved here from regia_detsim (re-exported there), and `portable` is libm-free trig (+ - * /, floor, sqrt).
+[[crate]]
+path = "crates/regia_phys_core"
+why = "the deterministic physics core: Strict/Fast modes, the DetMath providers, the lockstep math module, state codec and state hash (ADR-14144)"
 
 
 # S-04, ADR-8150: the as-is helper's scalar u128 binding was named `v128`, which det-scan reads as a WebAssembly
@@ -102,3 +123,12 @@ why = "the lockstep sample simulation the cross-architecture golden steps (ADR-8
 [[crate]]
 path = "crates/regia_rules"
 why = "the match rules core (objectives, CTF, KOTH, pause, ready-up, playlist; ADR-8102): extracted as a closure crate by ADR-8239; plain data a lockstep sim steps on every peer; imports only serde, thiserror, tracing and regia_detsim"
+
+# ADR-11128 (KI-GP-002): after this text pass, `cargo xtask det-scan` lints rustc's typed tree of every crate row and
+# of the crate that holds each module row (the typed pass, `xtask::det_scan::typed`; `--lexical-only` skips it). For a
+# module row, a body is lockstep code when most of its own spans are under the module path; a body a macro wrote
+# whole is kept and reported on the macro's line. A crate that does not compile is a closure problem.
+
+[[module]]
+path = "crates/regia_animation/src/dynamics_layer"
+why = "Strict animation dynamics worlds, scalar FK and deterministic bake scheduling; animation quaternion storage converts components only (ADR-14419)"

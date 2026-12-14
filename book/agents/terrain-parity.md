@@ -61,3 +61,12 @@ Errors use the standard protocol codes ([protocol](protocol.md)):
 - `F0002` (invalid params): `entity` is not an entity id, or `eye` is not `[x, z]` with finite
   numbers.
 - `F0003` (not found): there is no terrain in the world, or the entity has no `Terrain`.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+terrain.parity {"eye": [0.0, 0.0]}
+```

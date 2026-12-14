@@ -11,7 +11,7 @@
 //! - [`InputSource`]: a seeded input script per seat ([`InputMix`] says how often inputs change).
 //! - [`run_lockstep`]: one run; [`LockstepRecord`] holds what the bars read.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::net::SocketAddr;
 
@@ -29,6 +29,7 @@ use regia_net::{
     ClientConfig, ClientEvent, NetClient, NetCodec, NetGame, NetServer, PeerId, ServerConfig, ServerEvent,
     WireError, WireReader, WireWriter,
 };
+use regia_rules::pause::{PauseCtl, PauseEvent, PausePolicy, PauseRoles};
 use serde::{Deserialize, Serialize};
 
 use crate::impair::{IP_UDP_OVERHEAD, ImpairedNet, ImpairedSocket, SoakRng};
@@ -457,8 +458,15 @@ fn wrap_angle(a: f32) -> f32 {
 }
 
 impl LockSim {
-    /// Steps one frame.
-    pub fn step(&mut self, frame: &LockstepFrame<LockInput>) {
+    /// Takes a frame the world does not step on (a paused frame, spec 124 § 8.1): only the
+    /// frame's membership changes and the tick count move, so every peer that holds the frame
+    /// holds it the same way.
+    pub fn hold(&mut self, frame: &LockstepFrame<LockInput>) {
+        self.apply_membership(frame);
+        self.tick = frame.tick + 1;
+    }
+
+    fn apply_membership(&mut self, frame: &LockstepFrame<LockInput>) {
         for change in &frame.membership {
             match change.kind {
                 MembershipKind::Join => {
@@ -471,6 +479,11 @@ impl LockSim {
                 }
             }
         }
+    }
+
+    /// Steps one frame.
+    pub fn step(&mut self, frame: &LockstepFrame<LockInput>) {
+        self.apply_membership(frame);
         let dt = regia_detsim::tick::tick_dt();
         let blend = 1.0 - math::exp(-ACCEL * dt);
         for (seat, input) in &frame.inputs {
@@ -827,6 +840,7 @@ impl DesyncReplay for LockReplay {
                 .collect(),
             // The replay record carries no match end; it never changes a step.
             match_end: false,
+            control: Vec::new(),
         };
         self.sim.step(&frame);
         Ok(())
@@ -846,6 +860,11 @@ pub struct Track {
     pub stepped: u64,
     /// Whether every stepped tick followed the one before it and every replay was whole.
     pub in_order: bool,
+    /// The ticks the world did not step on (paused frames, [`Self::hold`]) the track can still
+    /// replay over: a replay holds them again.
+    pub frozen: BTreeSet<u64>,
+    /// Frames held in all (paused frames, spec 124 § 8.1).
+    pub held: u64,
 }
 
 /// Per-tick hashes a [`Track`] keeps.
@@ -874,6 +893,20 @@ impl Track {
         hash
     }
 
+    /// Holds `frame` (the world does not step on it: a paused frame) and returns the hash after it.
+    pub fn hold(&mut self, frame: &LockstepFrame<LockInput>, hash_every: u32) -> u64 {
+        if frame.tick != self.sim.tick {
+            self.in_order = false;
+        }
+        self.sim.hold(frame);
+        self.frozen.insert(frame.tick);
+        self.held += 1;
+        self.stepped += 1;
+        let hash = self.sim.hash();
+        self.note(frame.tick, hash, hash_every);
+        hash
+    }
+
     fn note(&mut self, tick: u64, hash: u64, hash_every: u32) {
         self.hashes.insert(tick, hash);
         while self.hashes.len() > TRACK_HASHES {
@@ -881,8 +914,14 @@ impl Track {
         }
         if hash_every > 0 && tick.is_multiple_of(u64::from(hash_every)) {
             self.snapshots.insert(tick, self.sim.clone());
+            let mut popped = false;
             while self.snapshots.len() > TRACK_SNAPSHOTS {
                 self.snapshots.pop_first();
+                popped = true;
+            }
+            // No replay starts before the oldest snapshot, so older frozen ticks are not needed.
+            if popped && let Some(first) = self.snapshots.keys().next().copied() {
+                self.frozen = self.frozen.split_off(&first);
             }
         }
     }
@@ -923,7 +962,11 @@ impl Track {
                 self.in_order = false;
                 return false;
             }
-            self.sim.step(frame);
+            if self.frozen.contains(&frame.tick) {
+                self.sim.hold(frame);
+            } else {
+                self.sim.step(frame);
+            }
             let hash = self.sim.hash();
             self.note(frame.tick, hash, hash_every);
         }
@@ -996,6 +1039,75 @@ pub struct LockstepScenario {
     /// Record the host's `.lsreplay` with these settings (`None`: no recording; a relay host has
     /// no simulation and records nothing). The bytes land in [`LockstepRecord::replay`].
     pub replay: Option<LsReplaySettings>,
+    /// The multiplayer pause (`lockstep-mix+pause`, spec 124 § 15, ADR-11575): every peer sets
+    /// [`PausePolicy::network_default`] with seat 0 as the host role, and the run scripts a pause
+    /// cycle every [`PAUSE_CYCLE_MS`] ([`pause_cycle`]). The results land in
+    /// [`LockstepRecord::pause`].
+    pub pause: bool,
+}
+
+/// Virtual milliseconds between two scripted pause cycles of a `+pause` run.
+pub const PAUSE_CYCLE_MS: u64 = 20_000;
+/// When the first pause cycle starts, virtual milliseconds after the frame clock starts: past
+/// the network policy's `min_running_s` (5 s).
+pub const PAUSE_FIRST_MS: u64 = 8_000;
+/// How long a scripted pause holds before the holder resumes it, virtual milliseconds.
+pub const PAUSE_HOLD_MS: u64 = 5_000;
+
+/// What happens at `ms` after the frame clock started in a `+pause` run of `seats` seats (spec 124
+/// § 15's presses and requests): even cycles, the holder (seat 0, the host role) pauses; odd
+/// cycles, another seat (in turn) asks the holder, which accepts; [`PAUSE_HOLD_MS`] after each
+/// start the holder resumes. `None` on every other millisecond.
+pub fn pause_cycle(ms: u64, seats: usize) -> Option<PauseStep> {
+    let since = ms.checked_sub(PAUSE_FIRST_MS)?;
+    let cycle = since / PAUSE_CYCLE_MS;
+    match since % PAUSE_CYCLE_MS {
+        0 if cycle.is_multiple_of(2) || seats < 2 => Some(PauseStep::HolderPause),
+        0 => {
+            let others = (seats - 1) as u64;
+            Some(PauseStep::Request((1 + (cycle / 2) % others) as u16))
+        }
+        PAUSE_HOLD_MS => Some(PauseStep::HolderResume),
+        _ => None,
+    }
+}
+
+/// One scripted step of a `+pause` run ([`pause_cycle`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PauseStep {
+    /// The holder (seat 0) pauses.
+    HolderPause,
+    /// That seat asks for a pause; the holder accepts when the request reaches it.
+    Request(u16),
+    /// The holder resumes (the 3 s countdown follows).
+    HolderResume,
+}
+
+/// What a `+pause` run measured (spec 124 § 15 `lockstep-mix+pause`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PauseSoakRecord {
+    /// Pauses the script asked for (presses and requests) that had time to start and resume.
+    pub scheduled: u32,
+    /// Presses the holder sent.
+    pub presses: u32,
+    /// Requests seats sent.
+    pub requests: u32,
+    /// Requests the holder saw and accepted.
+    pub accepted: u32,
+    /// `Paused` events the host's ledger raised.
+    pub host_paused: u32,
+    /// `CountdownStarted` events the host's ledger raised.
+    pub host_countdowns: u32,
+    /// Refusals the peers' ledgers raised.
+    pub refused: u32,
+    /// Frames the host's simulation held (paused); `None` for a relay host.
+    pub host_held: Option<u64>,
+    /// The fewest frames a remote seat held.
+    pub min_seat_held: u64,
+    /// Seats whose `net.lockstep` status had no `pause` row at the end.
+    pub seats_without_pause: Vec<u16>,
+    /// The host's `pause` row: whether its ledger was in the vote at the end.
+    pub host_has_pause: bool,
 }
 
 impl LockstepScenario {
@@ -1014,6 +1126,7 @@ impl LockstepScenario {
             drift: None,
             catch_up_lagging: true,
             replay: None,
+            pause: false,
         }
     }
 
@@ -1183,6 +1296,9 @@ pub struct LockstepRecord {
     /// The host's `.lsreplay` when the scenario asked for one (not serialized).
     #[serde(skip)]
     pub replay: Option<Vec<u8>>,
+    /// What the multiplayer pause did (`+pause` runs only).
+    #[serde(default)]
+    pub pause: Option<PauseSoakRecord>,
 }
 
 /// The host transport's totals over a lockstep run (see `LockstepRecord::host_link`).
@@ -1272,6 +1388,14 @@ pub fn run_lockstep(s: &LockstepScenario) -> io::Result<LockstepRecord> {
     if rollback {
         host.set_input_rules(lock_input_rules());
     }
+    // The multiplayer pause: one policy on every peer, seat 0 holds the host role.
+    let pause_policy = s.pause.then(PausePolicy::network_default);
+    let pause_roles = PauseRoles {
+        host: Some(0),
+        ..PauseRoles::default()
+    };
+    host.set_pause_policy(pause_policy.as_ref(), pause_roles.clone());
+    let mut pause_rec = s.pause.then(PauseSoakRecord::default);
     let mut host_track = (s.host != SoakHost::Relay).then(Track::new);
     let mut host_input = listen.then(|| InputSource::new(s.seed, 0, s.mix));
     let first_remote = usize::from(listen);
@@ -1301,6 +1425,7 @@ pub fn run_lockstep(s: &LockstepScenario) -> io::Result<LockstepRecord> {
         if rollback {
             core.set_input_rules(lock_input_rules());
         }
+        core.set_pause_policy(pause_policy.as_ref(), pause_roles.clone());
         nodes.push(SeatNode {
             seat,
             client,
@@ -1372,6 +1497,7 @@ pub fn run_lockstep(s: &LockstepScenario) -> io::Result<LockstepRecord> {
         common_tick: None,
         common_hash: None,
         replay: None,
+        pause: None,
     };
     // The host's replay (ADR-8513): its own simulation's frames, Fulls and checkpoint hashes.
     let mut replay = match (&s.replay, host_track.is_some()) {
@@ -1448,7 +1574,11 @@ pub fn run_lockstep(s: &LockstepScenario) -> io::Result<LockstepRecord> {
                         }
                     }
                     while let Some(frame) = node.core.next_frame() {
-                        let mut hash = node.track.step(&frame, hash_every);
+                        let mut hash = if node.core.world_ran() {
+                            node.track.step(&frame, hash_every)
+                        } else {
+                            node.track.hold(&frame, hash_every)
+                        };
                         if s.drifts(node.seat.0, frame.tick) {
                             perturb(&mut node.track.sim);
                             hash = node.track.sim.hash();
@@ -1513,6 +1643,9 @@ pub fn run_lockstep(s: &LockstepScenario) -> io::Result<LockstepRecord> {
                         }
                         _ => {}
                     }
+                }
+                if let Some(p) = pause_rec.as_mut() {
+                    seat_pause_script(node, rec.started_ms, now, s.seats, listen, p);
                 }
                 let report = send_seat(&mut node.client, &mut node.core, now);
                 rec.transport_refused += u64::from(report.datagrams_refused + report.stream_refused);
@@ -1590,7 +1723,11 @@ pub fn run_lockstep(s: &LockstepScenario) -> io::Result<LockstepRecord> {
                 replay = None;
             }
             if let Some(track) = host_track.as_mut() {
-                let mut hash = track.step(&frame, hash_every);
+                let mut hash = if host.world_ran() {
+                    track.step(&frame, hash_every)
+                } else {
+                    track.hold(&frame, hash_every)
+                };
                 if s.drifts(u16::MAX, frame.tick) {
                     perturb(&mut track.sim);
                     hash = track.sim.hash();
@@ -1620,6 +1757,9 @@ pub fn run_lockstep(s: &LockstepScenario) -> io::Result<LockstepRecord> {
                     rec.host_inputs_refused += 1;
                 }
             }
+        }
+        if let Some(p) = pause_rec.as_mut() {
+            host_pause_script(&mut host, rec.started_ms, now, s.seats, listen, p);
         }
         while let Some(event) = host.poll_event() {
             match event {
@@ -1690,6 +1830,16 @@ pub fn run_lockstep(s: &LockstepScenario) -> io::Result<LockstepRecord> {
                 rec.transfers_skipped += 1;
                 continue;
             };
+            // The pause ledger rides the transfer as an engine section after the state (spec 124
+            // § 8.3). The host keeps its own: it is the frame authority.
+            let pause_section = if source == host_voter {
+                host.pause_section_at(tick)
+            } else {
+                nodes
+                    .iter()
+                    .find(|n| Voter::Seat(n.seat) == source)
+                    .and_then(|n| n.core.pause_section_at(tick))
+            };
             if target == host_voter {
                 if let Some(track) = host_track.as_mut() {
                     let frames: Vec<_> = host.frames_since(tick + 1).cloned().collect();
@@ -1700,6 +1850,15 @@ pub fn run_lockstep(s: &LockstepScenario) -> io::Result<LockstepRecord> {
                     host.revote(tick, hash);
                 }
             } else if let Some(node) = nodes.iter_mut().find(|n| Voter::Seat(n.seat) == target) {
+                if let Some(section) = &pause_section
+                    && node
+                        .core
+                        .load_resync_sections(tick, std::slice::from_ref(section))
+                        .is_err()
+                {
+                    rec.transfers_skipped += 1;
+                    continue;
+                }
                 node.rec.resyncs += 1;
                 let frames: Vec<_> = node.core.frames_since(tick + 1).cloned().collect();
                 let hash = node.track.adopt(tick, state, frames.iter(), hash_every);
@@ -1802,6 +1961,28 @@ pub fn run_lockstep(s: &LockstepScenario) -> io::Result<LockstepRecord> {
     rec.delay_mean_milliticks = (delay_sum * 1000).checked_div(rec.frames_built).unwrap_or(0);
     rec.host = host.status(s.duration_ms);
     rec.unresolved |= host.unresolved();
+    if let Some(p) = pause_rec.as_mut() {
+        p.host_held = host_track.as_ref().map(|t| t.held);
+        p.host_has_pause = rec.host.pause.is_some();
+        p.min_seat_held = nodes.iter().map(|n| n.track.held).min().unwrap_or(0);
+        p.seats_without_pause = nodes
+            .iter()
+            .filter(|n| n.core.status().pause.is_none())
+            .map(|n| n.seat.0)
+            .collect();
+        let run_ms = s
+            .duration_ms
+            .saturating_sub(rec.started_ms.unwrap_or(s.duration_ms));
+        p.scheduled = (0..run_ms.saturating_sub(PAUSE_HOLD_MS))
+            .filter(|ms| {
+                matches!(
+                    pause_cycle(*ms, s.seats),
+                    Some(PauseStep::HolderPause | PauseStep::Request(_))
+                )
+            })
+            .count() as u32;
+    }
+    rec.pause = pause_rec;
     let rows = server.peer_rows();
     for mut node in nodes {
         if let Some(row) = peer_of
@@ -1820,6 +2001,96 @@ pub fn run_lockstep(s: &LockstepScenario) -> io::Result<LockstepRecord> {
         rec.seats.push(node.rec);
     }
     Ok(rec)
+}
+
+/// A remote seat's part of the pause script: seat 0 (the holder, on a dedicated host) presses,
+/// resumes and accepts the requests that reach it; the seat the script names asks.
+fn seat_pause_script(
+    node: &mut SeatNode,
+    started_ms: Option<u64>,
+    now: u64,
+    seats: usize,
+    listen: bool,
+    p: &mut PauseSoakRecord,
+) {
+    let holder = !listen && node.seat.0 == 0;
+    // A seat runs every `FRAME_MS`; the script's step is taken on the seat's first pass at or
+    // after its millisecond.
+    if let Some(started) = started_ms {
+        let since = now.saturating_sub(started);
+        for ms in since.saturating_sub(FRAME_MS - 1)..=since {
+            match pause_cycle(ms, seats) {
+                Some(PauseStep::HolderPause) if holder => {
+                    node.core.send_pause_ctl(PauseCtl::Pause { name: "soak".into() });
+                    p.presses += 1;
+                }
+                Some(PauseStep::HolderResume) if holder => {
+                    node.core.send_pause_ctl(PauseCtl::Resume);
+                }
+                Some(PauseStep::Request(seat)) if seat == node.seat.0 => {
+                    node.core.send_pause_ctl(PauseCtl::Request);
+                    p.requests += 1;
+                }
+                _ => {}
+            }
+        }
+    }
+    for event in node.core.drain_pause_events() {
+        match event {
+            PauseEvent::Requested {
+                id,
+                recipients,
+                resume: false,
+                ..
+            } if holder && recipients.contains(&0) => {
+                node.core.send_pause_ctl(PauseCtl::Answer { id, accept: true });
+                p.accepted += 1;
+            }
+            PauseEvent::Refused { .. } => p.refused += 1,
+            _ => {}
+        }
+    }
+}
+
+/// The host's part of the pause script: on a listen host seat 0 is the host's own player, so the
+/// host presses, resumes and accepts; every host counts its ledger's pauses and countdowns.
+fn host_pause_script(
+    host: &mut LockstepHost<LockGame>,
+    started_ms: Option<u64>,
+    now: u64,
+    seats: usize,
+    listen: bool,
+    p: &mut PauseSoakRecord,
+) {
+    if listen && let Some(started) = started_ms {
+        match now.checked_sub(started).and_then(|ms| pause_cycle(ms, seats)) {
+            Some(PauseStep::HolderPause) => {
+                host.pause_ctl(PauseCtl::Pause { name: "soak".into() });
+                p.presses += 1;
+            }
+            Some(PauseStep::HolderResume) => {
+                host.pause_ctl(PauseCtl::Resume);
+            }
+            _ => {}
+        }
+    }
+    for event in host.drain_pause_events() {
+        match event {
+            PauseEvent::Requested {
+                id,
+                recipients,
+                resume: false,
+                ..
+            } if listen && recipients.contains(&0) => {
+                host.pause_ctl(PauseCtl::Answer { id, accept: true });
+                p.accepted += 1;
+            }
+            PauseEvent::Paused { .. } => p.host_paused += 1,
+            PauseEvent::CountdownStarted { .. } => p.host_countdowns += 1,
+            PauseEvent::Refused { .. } => p.refused += 1,
+            _ => {}
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1857,6 +2128,7 @@ mod tests {
                 Vec::new()
             },
             match_end: false,
+            control: Vec::new(),
         }
     }
 
@@ -1905,6 +2177,60 @@ mod tests {
         let (mut track, frames) = stepped(70);
         assert!(!track.replay(Some(45), frames.iter().skip(46), HASH_EVERY));
         assert!(track.in_order);
+    }
+
+    /// A held frame (a paused step) moves the tick and nothing else, and a replay over it holds it
+    /// again: the replayed hashes are the live ones.
+    #[test]
+    fn a_held_frame_moves_only_the_tick_and_replays_held() {
+        let frames: Vec<_> = (0..70).map(frame).collect();
+        let mut track = Track::new();
+        for f in &frames {
+            if (40..52).contains(&f.tick) {
+                let before = track.sim.body_hash();
+                track.hold(f, HASH_EVERY);
+                assert_eq!(
+                    track.sim.body_hash(),
+                    before,
+                    "tick {}: a held frame moves no hull",
+                    f.tick
+                );
+                assert_eq!(track.sim.tick, f.tick + 1);
+            } else {
+                track.step(f, HASH_EVERY);
+            }
+        }
+        assert_eq!(track.held, 12);
+        assert!(track.in_order);
+        let live = track.hashes.clone();
+        let live_sim = track.sim.clone();
+        assert!(track.replay(Some(30), frames.iter().skip(31), HASH_EVERY));
+        assert_eq!(track.hashes, live);
+        assert_eq!(track.sim, live_sim);
+        // Stepping the same frames instead ends elsewhere: the hold is not a no-op.
+        let (stepped_track, _) = stepped(70);
+        assert_ne!(stepped_track.sim.body_hash(), live_sim.body_hash());
+    }
+
+    /// The `+pause` script: the first cycle is a press, the next a request by seat 1, then a
+    /// press, then a request by seat 2; each start is resumed `PAUSE_HOLD_MS` later.
+    #[test]
+    fn the_pause_script_alternates_presses_and_requests() {
+        let at = |cycle: u64, off: u64| PAUSE_FIRST_MS + cycle * PAUSE_CYCLE_MS + off;
+        assert_eq!(pause_cycle(0, 8), None);
+        assert_eq!(pause_cycle(at(0, 0), 8), Some(PauseStep::HolderPause));
+        assert_eq!(
+            pause_cycle(at(0, PAUSE_HOLD_MS), 8),
+            Some(PauseStep::HolderResume)
+        );
+        assert_eq!(pause_cycle(at(0, 1), 8), None);
+        assert_eq!(pause_cycle(at(1, 0), 8), Some(PauseStep::Request(1)));
+        assert_eq!(pause_cycle(at(2, 0), 8), Some(PauseStep::HolderPause));
+        assert_eq!(pause_cycle(at(3, 0), 8), Some(PauseStep::Request(2)));
+        // Requests go round the other seats.
+        assert_eq!(pause_cycle(at(15, 0), 8), Some(PauseStep::Request(1)));
+        // One seat has no one to ask: every cycle is a press.
+        assert_eq!(pause_cycle(at(1, 0), 1), Some(PauseStep::HolderPause));
     }
 
     /// The state hash folds the tick, so it differs between two ticks even when no hull moved;

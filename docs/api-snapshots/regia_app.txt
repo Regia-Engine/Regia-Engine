@@ -97,10 +97,14 @@ FixedTime impl Default	impl Default for FixedTime
 FixedTime impl Resource	derive(Resource)
 FixedTime.hz	pub hz: f64
 FixedTime.max_substeps	pub max_substeps: u32
+FixedTime.policy	pub policy: StepPolicy
 FixedTime::accumulate	pub fn accumulate(&mut self, _: Duration) -> u32
 FixedTime::clear_accumulator	pub fn clear_accumulator(&mut self)
+FixedTime::dropped_time_total	pub fn dropped_time_total(&self) -> Duration
 FixedTime::overstep_fraction	pub fn overstep_fraction(&self) -> f32
+FixedTime::set_current_step	pub fn set_current_step(&mut self, _: Option<u32>)
 FixedTime::step	pub fn step(&self) -> Duration
+FixedTime::step_lengths	pub fn step_lengths(&self) -> &[Duration]
 FixedTime::would_run	pub fn would_run(&self, _: Duration) -> bool
 FixedUpdate	pub struct FixedUpdate;
 FixedUpdate impl Clone	derive(Clone)
@@ -319,13 +323,18 @@ ResidencyPlugin impl Copy	derive(Copy)
 ResidencyPlugin impl Debug	derive(Debug)
 ResidencyPlugin impl Default	derive(Default)
 ResidencyPlugin impl Plugin	impl Plugin for ResidencyPlugin
-RunnerState	pub struct RunnerState { pub focused: bool, pub occluded: bool, pub stalled: bool, pub surface_refused: bool, pub throttle_ms: f32 }
+RunnerState	#[non_exhaustive] pub struct RunnerState { .. }
 RunnerState impl Clone	derive(Clone)
 RunnerState impl Copy	derive(Copy)
 RunnerState impl Debug	derive(Debug)
 RunnerState impl Default	derive(Default)
 RunnerState impl PartialEq	derive(PartialEq)
 RunnerState impl Resource	derive(Resource)
+RunnerState.focused	pub focused: bool
+RunnerState.occluded	pub occluded: bool
+RunnerState.stalled	pub stalled: bool
+RunnerState.surface_refused	pub surface_refused: bool
+RunnerState.throttle_ms	pub throttle_ms: f32
 RunnerState::new	pub const fn new(_: bool, _: bool, _: bool, _: bool, _: f32) -> Self
 SPIN_THRESHOLD	pub const SPIN_THRESHOLD: Duration
 ScheduleExecutor	pub enum ScheduleExecutor { MultiThreaded, SingleThreaded }
@@ -364,6 +373,13 @@ Startup impl Eq	derive(Eq)
 Startup impl Hash	derive(Hash)
 Startup impl PartialEq	derive(PartialEq)
 Startup impl ScheduleLabel	derive(ScheduleLabel)
+StepPolicy	pub enum StepPolicy { Fixed, EvenSplit { max_step: Duration } }
+StepPolicy impl Clone	derive(Clone)
+StepPolicy impl Copy	derive(Copy)
+StepPolicy impl Debug	derive(Debug)
+StepPolicy impl Default	derive(Default)
+StepPolicy impl Eq	derive(Eq)
+StepPolicy impl PartialEq	derive(PartialEq)
 SystemPacingClock	pub struct SystemPacingClock;
 SystemPacingClock impl Clone	derive(Clone)
 SystemPacingClock impl Copy	derive(Copy)
@@ -378,6 +394,7 @@ Time impl Resource	derive(Resource)
 Time.paused	pub paused: bool
 Time.time_scale	pub time_scale: f32
 Time::advance	pub fn advance(&mut self, _: Duration)
+Time::advance_step	pub fn advance_step(&mut self, _: Duration)
 Time::delta	pub fn delta(&self) -> Duration
 Time::delta_secs	pub fn delta_secs(&self) -> f32
 Time::elapsed	pub fn elapsed(&self) -> Duration
@@ -385,6 +402,7 @@ Time::elapsed_secs	pub fn elapsed_secs(&self) -> f32
 Time::frame_count	pub fn frame_count(&self) -> u64
 Time::is_suspended	pub fn is_suspended(&self) -> bool
 Time::set_clocks	pub fn set_clocks(&mut self, _: Duration, _: Duration)
+Time::set_step_override	pub fn set_step_override(&mut self, _: Option<Duration>) -> Option<Duration>
 Time::set_suspended	pub fn set_suspended(&mut self, _: bool)
 Time::sim_delta	pub fn sim_delta(&self) -> Duration
 Time::sim_elapsed	pub fn sim_elapsed(&self) -> Duration

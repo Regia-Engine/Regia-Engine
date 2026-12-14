@@ -74,6 +74,9 @@ pub mod vectors;
 mod input_log;
 pub use input_log::InputLogScenario;
 
+mod restore;
+pub use restore::{FieldReader, RestoreError, check_restore, restore_ticks};
+
 #[cfg(test)]
 mod fp_env_tests;
 
@@ -125,7 +128,7 @@ impl DetRun {
 /// Rules for an implementation (the same as for lockstep code, ADR-8012 A-4): transcendentals
 /// through [`crate::math`], no hash-container iteration, no SIMD vector types, no threads, inputs
 /// only from the seed. [`DetScenario::hash_state`] must feed every word that a later tick reads, in
-/// a fixed order.
+/// a fixed order; [`DetScenario::restore_state`] and [`check_restore`] are the test of that.
 pub trait DetScenario {
     /// Stable name: lowercase ASCII letters, digits and `_`, at most [`MAX_NAME_LEN`] bytes. It is
     /// the golden file's stem.
@@ -155,6 +158,16 @@ pub trait DetScenario {
     /// `false` if the scenario does not support it (the default).
     fn flip_bit(&mut self, bit: u32) -> bool {
         let _ = bit;
+        false
+    }
+
+    /// Overwrite the state with the fields `hash_state` logged, read through `r` in the same order
+    /// and under the same names. Called on an instance that was just [`DetScenario::reset`] for the
+    /// same run, so data the reset derives from the seed and no tick changes need not be hashed.
+    /// Return `false` if the scenario does not support it (the default). [`check_restore`] uses it to
+    /// prove that the hashed fields are every word a later tick reads.
+    fn restore_state(&mut self, r: &mut FieldReader<'_>) -> bool {
+        let _ = r;
         false
     }
 }
@@ -230,6 +243,14 @@ impl StateHasher {
         self.note(name, u64::from(bits));
     }
 
+    /// Hash an `f64` by its bits, NaNs folded to one pattern ([`canonical_f64_bits`]). For
+    /// double-precision state such as large-world positions.
+    pub fn f64(&mut self, name: &'static str, v: f64) {
+        let bits = canonical_f64_bits(v);
+        self.bytes(&bits.to_le_bytes());
+        self.note(name, bits);
+    }
+
     /// Hash a `u32`.
     pub fn u32(&mut self, name: &'static str, v: u32) {
         self.bytes(&v.to_le_bytes());
@@ -278,6 +299,17 @@ impl StateHasher {
 /// not see them. `-0.0` and `0.0` stay distinct.
 pub const fn canonical_f32_bits(v: f32) -> u32 {
     if v.is_nan() { 0x7fc0_0000 } else { v.to_bits() }
+}
+
+/// The bits an `f64` is hashed with: its own bits, except that every NaN becomes
+/// `0x7ff8_0000_0000_0000` (the same reason as [`canonical_f32_bits`]). `-0.0` and `0.0` stay
+/// distinct.
+pub const fn canonical_f64_bits(v: f64) -> u64 {
+    if v.is_nan() {
+        0x7ff8_0000_0000_0000
+    } else {
+        v.to_bits()
+    }
 }
 
 /// The hash after every tick of one run.

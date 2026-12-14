@@ -1,0 +1,15 @@
+(
+    format_version: 1,
+    asset: "textures/terrain_gravel_height.png",
+    origin: Generated(
+        generator: "regia_templates:texgen/terrain_gravel",
+        seed: 32261,
+        params_hash: "b3:2c84110ccb49c889b7e9f2d71dd51aa815d5ac475f0942f79a5ea111cfe7711e",
+    ),
+    license: "CC0-1.0",
+    attribution_required: false,
+    attribution_text: None,
+    copyright_holder: Some("Sphenisca Regia LLC"),
+    created: "2026-12-02",
+    content_hash: "b3:c052b0275153c20a3dcca012777c430d8ae7535f17a45841df7f29bb7820927c",
+)

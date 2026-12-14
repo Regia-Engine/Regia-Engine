@@ -232,6 +232,8 @@ struct GrassGpu {
     classes_cache: Vec<u8>,
     lod_cache: Vec<u8>,
     args_cache: Vec<u8>,
+    /// The trample field's mirror and the blades' field uniform (spec 141 § 7.2, ADR-11174).
+    trample: super::grass_trample::TrampleGpu,
 }
 
 /// The grass field's GPU resources and per-frame state (see the module docs). Build it with
@@ -292,6 +294,12 @@ pub struct GrassLayer {
     frame_cache: GrassFrameCache,
     /// The camera-body wake of this frame ([`TerrainGrassHandle::set_wake`], ADR-1502).
     wake: Option<crate::grass::GrassWake>,
+    /// The trample field's frame ([`TerrainGrassHandle::set_trample`], ADR-11174).
+    trample_upload: Option<crate::grass::trample_run::GrassTrampleUpload>,
+    /// The field has stamped since the layer was bound: the blades read its texels.
+    trample_on: bool,
+    /// Trample stamps applied this frame.
+    trample_stamps: u32,
 }
 
 /// Whether a frame needs the surface-weather variant: the terrain's own rule
@@ -474,6 +482,9 @@ impl GrassLayer {
             weather_frames: 0,
             frame_cache: GrassFrameCache::new(),
             wake: None,
+            trample_upload: None,
+            trample_on: false,
+            trample_stamps: 0,
         };
         layer.upload_mask();
         Ok(layer)
@@ -640,6 +651,8 @@ impl GrassLayer {
                 storage(25, true, wgpu::ShaderStages::VERTEX),
                 uniform(26, vf, false),
                 uniform(27, vf, true),
+                uniform(28, vf, false),
+                storage(29, true, wgpu::ShaderStages::VERTEX),
             ],
         });
         let cull = cull_source();
@@ -712,6 +725,7 @@ impl GrassLayer {
             classes_cache: Vec::new(),
             lod_cache: Vec::new(),
             args_cache: Vec::new(),
+            trample: super::grass_trample::TrampleGpu::new(d),
         });
     }
 
@@ -1051,6 +1065,10 @@ impl GrassLayer {
         self.time = self.handle.time();
         self.clock_moved |= self.time.to_bits() != self.prev_time.to_bits();
         self.gust = self.handle.gust();
+        self.trample_upload = self.handle.take_trample();
+        if let Some(u) = &self.trample_upload {
+            self.trample_on |= !u.frame.stamps.is_empty() || !u.frame.restamps.is_empty();
+        }
         let (quality, budget, cascades) = Self::resolve(&request, info, &gpu.device);
         self.budget = budget;
         self.shadow_cascades = cascades;
@@ -1229,6 +1247,15 @@ impl GrassLayer {
         if let Some(wake) = &self.wake {
             content = fnv(content, bytemuck::cast_slice(&wake.gpu_rows()));
         }
+        if let Some(u) = self
+            .trample_upload
+            .as_ref()
+            .filter(|u| self.trample_on || !u.fronts.is_empty())
+        {
+            // The trample field and the gust fronts move the blades (ADR-11174).
+            content = fnv(content, &u.now_ticks.to_bits().to_le_bytes());
+            content = fnv(content, &(u.frame.stamps.len() as u64).to_le_bytes());
+        }
         if swaying {
             content = fnv(content, &self.time.to_bits().to_le_bytes());
             content = fnv(content, bytemuck::cast_slice(&self.gpu_wind));
@@ -1275,6 +1302,9 @@ impl GrassLayer {
         let shadow_m = budget.shadow_m;
         let quality_auto = request.quality.is_none();
         let reported_patches = self.patch_count;
+        let trample_on = self.trample_on && self.trample_upload.is_some();
+        let trample_stamps = self.trample_stamps;
+        let gust_fronts = self.trample_upload.as_ref().map_or(0, |u| u.fronts.len() as u32);
         let handle = &self.handle;
         let names_unchanged = handle.update_report(quality_name, &class_names[..class_count], |report| {
             report.installed = true;
@@ -1300,6 +1330,9 @@ impl GrassLayer {
             report.shadow_sway_cascades = shadow_sway_cascades;
             report.dynamic_boxes = dynamic_boxes;
             report.gust = gust;
+            report.trample = trample_on;
+            report.trample_stamps = trample_stamps;
+            report.gust_fronts = gust_fronts;
         });
         self.frame_cache.note_report_names(names_unchanged);
     }
@@ -1360,6 +1393,21 @@ impl GrassLayer {
                     .write_buffer(&g.index, 0, bytemuck::cast_slice(&index_scratch));
                 g.index_shape = shape;
             }
+            // The trample mirror (ADR-11174): a new texel buffer rebinds the draw and asks the CPU
+            // field to re-send every texel.
+            let uniform = super::grass_trample::trample_uniform(
+                self.trample_upload.as_ref(),
+                &self.set,
+                self.trample_on,
+            );
+            let (texels_new, stamps) =
+                g.trample
+                    .upload(&gpu.device, &self.queue, self.trample_upload.as_ref(), &uniform);
+            self.trample_stamps = stamps;
+            if texels_new {
+                rebind = true;
+                self.handle.request_trample_resync();
+            }
             if rebind {
                 let d = &gpu.device;
                 fn buf(binding: u32, buffer: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> {
@@ -1407,6 +1455,8 @@ impl GrassLayer {
                                 size: wgpu::BufferSize::new(size_of::<GrassLod>() as u64),
                             }),
                         },
+                        buf(28, &g.trample.uniform),
+                        buf(29, &g.trample.texels),
                     ],
                 }));
             }
@@ -1519,6 +1569,8 @@ impl GrassLayer {
         let Some(g) = self.gpu.as_ref() else {
             return;
         };
+        // The trample field first (the blades read it in this frame's draws).
+        g.trample.encode(encoder);
         let Some(bind) = g.cull_bind.as_ref().filter(|_| self.patch_count > 0) else {
             return;
         };
@@ -1629,6 +1681,12 @@ pub fn cull_source() -> String {
         include_str!("grass_place.wgsl"),
         include_str!("grass_cull.wgsl")
     )
+}
+
+/// WGSL of the trample field's GPU mirror (`grass_trample.wgsl`, spec 141 § 7.2, ADR-11174).
+#[must_use]
+pub fn trample_source() -> &'static str {
+    super::grass_trample::trample_source()
 }
 
 /// Composed WGSL of the blade draw: `terrain` (the terrain shader source the draw was built

@@ -795,6 +795,11 @@ impl BakePanelState {
         }
         self.volume.validate()?;
         self.settings.validate()?;
+        // A bake whose estimate is above `bake.gi_budget_mb` is refused with advice (ADR-13247);
+        // a dry run writes nothing, so it is not.
+        if !dry_run && let Some(advice) = crate::bake_estimate::gi_estimate(world, &self.volume).advice() {
+            return Err(BakeError::new("bake_over_budget", advice));
+        }
         let paths = bake_paths(world, self.out.as_deref())?;
         let (meshes, sun) = level_inputs(world, self.sun);
         let extra = level_extra_suns(world);
@@ -1302,6 +1307,8 @@ fn draw(ui: &mut egui::Ui, state: &mut BakePanelState, world: &mut World) {
                 n3 = counts[2],
                 probes = probes
             ));
+            let estimate = crate::bake_estimate::cached_gi_estimate(world, &state.volume);
+            crate::bake_estimate::draw_estimate(ui, &estimate);
         }
         Err(err) => {
             ui.colored_label(

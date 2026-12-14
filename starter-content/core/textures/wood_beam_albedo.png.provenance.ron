@@ -1,0 +1,15 @@
+(
+    format_version: 1,
+    asset: "textures/wood_beam_albedo.png",
+    origin: Generated(
+        generator: "regia_templates:texgen/wood_beam",
+        seed: 24071,
+        params_hash: "b3:9abfeb67500d220c2d35afe91ff9e27ab55ac7b736a32d42946bb8d689e38d7b",
+    ),
+    license: "CC0-1.0",
+    attribution_required: false,
+    attribution_text: None,
+    copyright_holder: Some("Sphenisca Regia LLC"),
+    created: "2026-12-02",
+    content_hash: "b3:ef53c57b955451f3c806dfab39af3325897a188b2131eb4bf5920cfb22472da6",
+)

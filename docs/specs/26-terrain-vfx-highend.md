@@ -438,6 +438,13 @@ Every source cooks to canonical triangles first; render, cut, sections, zones, p
   `meshlayers_volume_mouths` when they do not match or a loop is not star-shaped). `cook_with_layers` makes the
   clipped LOD-0 mesh the canonical triangles (kinds by normal, 45 degrees); chunks and LODs are § 2a.5's.
 
+  *Parked (ADR-13978):* a `.voxfield` file named by `sdf` is not read for a canonical Volume layer. The string stays a
+  host key, and a canonical layer with no `VolumeSource` stays `cook_not_built`. A render-only Volume layer already
+  passes `sdf` to `read_file`; a missing path is `input_missing`. The file format remains the proposed `voxel-field`
+  row (spec 122 § 13). The reader contract, which starts only after spec 122 § 18 is signed and that family is
+  registered, is `docs/design/voxfield-volume-source.md`. This park is the reader only. It is not the O-VOXEL park.
+  V-01 through V-08 still wait on § 18. It does not change this document's version or the cooked file.
+
 *As built (ADR-10738), `Gltf` and `Collision`:* `cook_mesh_layers` reads the binary glTF in the map frame (no axis
 conversion, node transforms in `f64`, a mirror keeps the winding) and hands its triangles to `cook_with_layers` (kinds
 by normal, as for a volume): the `collision_node` subtree, else `node`, else the whole default scene for `Gltf`; the

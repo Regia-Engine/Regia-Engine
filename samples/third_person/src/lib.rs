@@ -17,6 +17,9 @@
 //! `Camera.viewport` (the renderer composites one view per camera) and mirrored onto the
 //! reflected [`camera::SplitViewport`] anchor.
 //!
+//! A row of shrubs in front of the start bends as the character brushes through it and springs
+//! back after it ([`foliage_fx`], foliage contact, spec 141 § 6).
+//!
 //! The Fox glTF is fetched (CC0, Khronos sample models) and cooked at startup through the
 //! CLI, then the skeleton, clips and mesh are loaded from the cooked cache.
 
@@ -38,6 +41,7 @@ pub mod collectible;
 pub mod combat;
 pub mod demo_fx;
 pub mod enemy;
+pub mod foliage_fx;
 pub mod hud;
 pub mod input;
 pub mod level;
@@ -145,6 +149,15 @@ impl Plugin for ThirdPersonSample {
         {
             app.add_plugins(regia_framework::cloth::ClothGluePlugin);
         }
+        // Shrubs the character brushes through (spec 141 § 6): the foliage run time, unless the
+        // host added it, and automatic pushers from every character and moving body.
+        if !app
+            .world()
+            .contains_resource::<regia_render::foliage_dynamics::system::FoliageDynamicsRuntime>()
+        {
+            app.add_plugins(regia_render::foliage_dynamics::FoliageDynamicsPlugin);
+        }
+        app.add_plugins(regia_framework::foliage_contact::FoliageContactPlugin);
         demo_fx::add_plugins(app);
         app.add_plugins(GameFlowPlugin)
             .add_plugins(regia_framework::settings::SettingsPlugin)
@@ -177,6 +190,7 @@ impl Plugin for ThirdPersonSample {
             .register_type::<npc::TalkState>()
             .register_type::<cloth_fx::Cape>()
             .register_type::<cloth_fx::SoftProp>()
+            .register_type::<foliage_fx::Shrub>()
             .register_saveable_resource::<checkpoint::CombatProgress>()
             .init_resource::<checkpoint::CombatProgress>()
             .init_resource::<checkpoint::CheckpointToast>()
@@ -206,6 +220,7 @@ impl Plugin for ThirdPersonSample {
                     enemy::setup,
                     npc::setup,
                     cloth_fx::setup,
+                    foliage_fx::setup,
                 )
                     .chain(),
             )

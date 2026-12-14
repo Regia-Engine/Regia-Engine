@@ -100,6 +100,8 @@ source joints to target joints. A source joint with no target is reported once i
 ## Reference client
 
 `regia dcc-feed send file.glb` streams a glTF file as an add-on would: one item per node, a skeleton per skin, textures by bytes.
+An external texture URI must name a file inside the glTF's folder (subfolders are fine): a `..` segment, an absolute
+path, a drive name or a symbolic link that resolves outside the folder skips that texture with a stderr line.
 
 ```sh
 regia dcc-feed send hull.glb --watch            # re-reads the file and sends what differs

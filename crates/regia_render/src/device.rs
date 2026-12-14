@@ -299,28 +299,105 @@ pub fn instance_creation_count() -> u64 {
     INSTANCE_CREATIONS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// The variable a run that expects a GPU sets (ADR-7613): with it, a device creation that finds
-/// no adapter, or whose `REGIA_GPU_*` selection is refused, panics instead of returning the error.
+/// The variable a run that expects a GPU sets (ADR-7613, KI-TD-017 / ADR-12191): with it, a
+/// device creation that finds no adapter, whose `REGIA_GPU_*` selection is refused, or that falls
+/// back to a CPU/software adapter (such as lavapipe) when a hardware GPU is requested panics
+/// instead of returning an error or silently running on software.
 const REQUIRE_ADAPTER_ENV: &str = "REGIA_REQUIRE_ADAPTER";
 
+/// Policy parsed from `REGIA_REQUIRE_ADAPTER` (and its legacy env-var spelling via `regia_core::brand`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RequireAdapterMode {
+    /// Unset, empty or `0`: errors return to the caller.
+    Off,
+    /// `any` or `software`: missing/refused adapter panics, CPU/lavapipe adapters allowed.
+    Any,
+    /// `1`, `hardware`, `card`, or any other active value: missing/refused adapter OR a silent
+    /// CPU/lavapipe fallback panics.
+    Hardware,
+}
+
+/// Parses `REGIA_REQUIRE_ADAPTER`.
+fn require_adapter_mode_of(value: Option<&std::ffi::OsStr>) -> RequireAdapterMode {
+    let Some(value) = value else {
+        return RequireAdapterMode::Off;
+    };
+    if value.is_empty() || value == "0" {
+        return RequireAdapterMode::Off;
+    }
+    if value
+        .to_str()
+        .is_some_and(|s| s.eq_ignore_ascii_case("any") || s.eq_ignore_ascii_case("software"))
+    {
+        return RequireAdapterMode::Any;
+    }
+    RequireAdapterMode::Hardware
+}
+
+/// Current `REGIA_REQUIRE_ADAPTER` mode from the process environment.
+pub(crate) fn require_adapter_mode() -> RequireAdapterMode {
+    require_adapter_mode_of(regia_core::brand::env_var_os(REQUIRE_ADAPTER_ENV).as_deref())
+}
+
 /// Whether a `REGIA_REQUIRE_ADAPTER` value asks for the guard: set, not empty and not `0`.
+#[cfg(test)]
 fn adapter_required(value: Option<&std::ffi::OsStr>) -> bool {
-    value.is_some_and(|value| !value.is_empty() && value != "0")
+    require_adapter_mode_of(value) != RequireAdapterMode::Off
+}
+
+/// True when `REGIA_GPU_NAME` explicitly asked for a software/CPU adapter.
+fn gpu_name_requests_software(name: Option<&str>) -> bool {
+    let Some(name) = name else {
+        return false;
+    };
+    let lower = name.to_ascii_lowercase();
+    ["llvmpipe", "lavapipe", "swiftshader", "software", "basic render"]
+        .iter()
+        .any(|needle| lower.contains(needle))
 }
 
 /// Hands back `error` (no adapter, or a refused selection), unless the run expects a GPU
-/// (`REGIA_REQUIRE_ADAPTER`, ADR-7613): then it panics. A GPU test that skips on a missing
-/// device (`let Ok(device) = RenderDevice::headless() else { return }`) counts as passed. A card
-/// run that lost its card would then report every later test as passed, as one test
-/// binary did after about 18 device creations. The panic turns each such skip into a failed test.
-fn require_adapter(error: RenderError) -> RenderError {
-    if adapter_required(regia_core::brand::env_var_os(REQUIRE_ADAPTER_ENV).as_deref()) {
+/// (`REGIA_REQUIRE_ADAPTER`, ADR-7613, ADR-12191): then it panics. A GPU test that skips on a
+/// missing device (`let Ok(device) = RenderDevice::headless() else { return }`) counts as passed.
+/// A card run that lost its card would then report every later test as passed, as one test
+/// binary did after about 18 device creations. The panic turns each such skip into a failed
+/// test.
+pub(crate) fn require_adapter(error: RenderError) -> RenderError {
+    if require_adapter_mode() != RequireAdapterMode::Off {
         panic!(
             "{REQUIRE_ADAPTER_ENV} is set (this run expects a GPU) and no device could be opened: \
              {error}"
         );
     }
     error
+}
+
+/// Panics when `mode` requires a hardware GPU (`RequireAdapterMode::Hardware`) and the chosen
+/// adapter is a CPU/software fallback (`wgpu::DeviceType::Cpu`, e.g. lavapipe), unless
+/// `REGIA_GPU_NAME` explicitly asked for a software renderer (KI-TD-017, ADR-12191).
+fn check_hardware_adapter_with(
+    mode: RequireAdapterMode,
+    requested_name: Option<&str>,
+    info: &wgpu::AdapterInfo,
+    selection: &crate::AdapterSelection,
+) {
+    if mode == RequireAdapterMode::Hardware
+        && info.device_type == wgpu::DeviceType::Cpu
+        && !gpu_name_requests_software(requested_name)
+    {
+        panic!(
+            "{REQUIRE_ADAPTER_ENV} is set (this run expects a hardware GPU) but adapter selection \
+             fell back to CPU/software adapter `{}` ({:?}, driver {} {}; selection {selection:?}). \
+             Set {REQUIRE_ADAPTER_ENV}=any to allow software adapters such as lavapipe.",
+            info.name, info.backend, info.driver, info.driver_info
+        );
+    }
+}
+
+/// Checks `info` against the process environment's `REGIA_REQUIRE_ADAPTER` policy.
+pub(crate) fn require_hardware_adapter(info: &wgpu::AdapterInfo, selection: &crate::AdapterSelection) {
+    let requested_name = regia_core::brand::env_var(crate::gpu_select::GPU_NAME_ENV).ok();
+    check_hardware_adapter_with(require_adapter_mode(), requested_name.as_deref(), info, selection);
 }
 
 /// Creates a new instance under the loader-list lock (the body of [`create_instance`]), with the
@@ -466,13 +543,21 @@ fn vendor_instance(descriptor: wgpu::InstanceDescriptor) -> wgpu::Instance {
 /// Vulkan first and DX12 only when Vulkan has no hardware adapter
 /// ([`crate::gpu_select::pick_default_adapter`]).
 ///
-/// GL is never instantiated. Besides the spec's "no GL fallback", creating the
-/// GL/EGL backend enumerates every DRM device on the machine at instance
+/// Native targets never instantiate GL. Browsers open WebGPU plus WebGL2 (ADR-11302).
+/// Besides the native spec's "no GL fallback", creating the native GL/EGL backend enumerates
+/// every DRM device on the machine at instance
 /// creation, which wedges the whole process on hardware with a dead discrete GPU
 /// on the bus (observed: amdgpu `device lost from bus` made every new Vulkan
 /// client hang inside `drm_sched_entity_flush` before an adapter was chosen).
 pub fn instance_backends() -> wgpu::Backends {
-    crate::backend_policy::instance_backends_for_os(std::env::consts::OS)
+    #[cfg(target_arch = "wasm32")]
+    {
+        crate::platform::browser_backends()
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        crate::backend_policy::instance_backends_for_os(std::env::consts::OS)
+    }
 }
 
 /// [`crate::backend_policy::dx12_compiler`] for this build and process: wgpu-hal links DXC with
@@ -575,6 +660,9 @@ pub fn baseline_optional_features(adapter_features: wgpu::Features) -> wgpu::Fea
         wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES,
         // Filtered 32-bit float reads (the terrain budget's hardware-filtered height pyramid).
         wgpu::Features::FLOAT32_FILTERABLE,
+        // Blended 32-bit float targets: the moments of moment-based order-independent transparency
+        // (`oit_moments`, ADR-10993). Without it that mode runs weighted blended.
+        wgpu::Features::FLOAT32_BLENDABLE,
         // wgpu 30 has no separate MULTI_DRAW_INDIRECT bit: multi-draw is available wherever
         // `DownlevelFlags::INDIRECT_EXECUTION` is; the count buffer is this feature.
         wgpu::Features::MULTI_DRAW_INDIRECT_COUNT,
@@ -804,6 +892,7 @@ impl RenderDevice {
         let adapter = picked.map_err(|err| require_adapter(RenderError::NoAdapter(err)))?;
         crate::boot::mark_named("adapter");
         let info = adapter.get_info();
+        require_hardware_adapter(&info, &selection);
         tracing::info!(
             target: "regia_render",
             "GPU: {} ({:?}, {:?}, driver {} {}; selection {:?})",
@@ -1242,6 +1331,9 @@ impl TrackedDevice {
     /// Creates a buffer and counts it (and its bytes).
     pub fn create_buffer(&self, desc: &wgpu::BufferDescriptor<'_>) -> wgpu::Buffer {
         crate::frame_stats::note_buffer(desc.label, desc.size);
+        if let Some(label) = desc.label {
+            crate::resource_inspector::track_buffer(label, desc.usage, desc.size);
+        }
         self.inner.create_buffer(desc)
     }
 
@@ -1834,8 +1926,9 @@ mod tests {
         assert!(default(memory_hints_for(false, true, false)));
     }
 
-    /// ADR-7613: `REGIA_REQUIRE_ADAPTER` is on when set to anything but empty or `0`; unset leaves
-    /// the error to the caller (the process-level panic is `tests/require_adapter.rs`).
+    /// ADR-7613 / ADR-12191: `REGIA_REQUIRE_ADAPTER` is on when set to anything but empty or `0`;
+    /// `any` / `software` allows CPU adapters (lavapipe) while `1` / `hardware` / `card` rejects
+    /// silent CPU fallbacks unless `REGIA_GPU_NAME` explicitly requests software.
     #[test]
     fn the_require_adapter_flag_reads_set_empty_and_zero() {
         use std::ffi::OsStr;
@@ -1844,6 +1937,79 @@ mod tests {
         assert!(!adapter_required(Some(OsStr::new("0"))));
         assert!(adapter_required(Some(OsStr::new("1"))));
         assert!(adapter_required(Some(OsStr::new("yes"))));
+        assert_eq!(require_adapter_mode_of(None), RequireAdapterMode::Off);
+        assert_eq!(
+            require_adapter_mode_of(Some(OsStr::new(""))),
+            RequireAdapterMode::Off
+        );
+        assert_eq!(
+            require_adapter_mode_of(Some(OsStr::new("0"))),
+            RequireAdapterMode::Off
+        );
+        assert_eq!(
+            require_adapter_mode_of(Some(OsStr::new("any"))),
+            RequireAdapterMode::Any
+        );
+        assert_eq!(
+            require_adapter_mode_of(Some(OsStr::new("SOFTWARE"))),
+            RequireAdapterMode::Any
+        );
+        assert_eq!(
+            require_adapter_mode_of(Some(OsStr::new("1"))),
+            RequireAdapterMode::Hardware
+        );
+        assert_eq!(
+            require_adapter_mode_of(Some(OsStr::new("card"))),
+            RequireAdapterMode::Hardware
+        );
+
+        let cpu = wgpu::AdapterInfo {
+            name: "llvmpipe (LLVM 19.1, 256 bits)".into(),
+            device_type: wgpu::DeviceType::Cpu,
+            ..wgpu::AdapterInfo::new(wgpu::DeviceType::Cpu, wgpu::Backend::Vulkan)
+        };
+        let gpu = wgpu::AdapterInfo {
+            name: "RTX 5080".into(),
+            device_type: wgpu::DeviceType::DiscreteGpu,
+            ..wgpu::AdapterInfo::new(wgpu::DeviceType::DiscreteGpu, wgpu::Backend::Vulkan)
+        };
+        // Hardware mode accepts a real card, allows explicit software name, rejects silent CPU.
+        check_hardware_adapter_with(
+            RequireAdapterMode::Hardware,
+            None,
+            &gpu,
+            &crate::AdapterSelection::Default,
+        );
+        check_hardware_adapter_with(
+            RequireAdapterMode::Hardware,
+            Some("llvmpipe"),
+            &cpu,
+            &crate::AdapterSelection::Name("llvmpipe".into()),
+        );
+        check_hardware_adapter_with(
+            RequireAdapterMode::Any,
+            None,
+            &cpu,
+            &crate::AdapterSelection::Default,
+        );
+        check_hardware_adapter_with(
+            RequireAdapterMode::Off,
+            None,
+            &cpu,
+            &crate::AdapterSelection::Default,
+        );
+        let caught = std::panic::catch_unwind(|| {
+            check_hardware_adapter_with(
+                RequireAdapterMode::Hardware,
+                None,
+                &cpu,
+                &crate::AdapterSelection::Default,
+            );
+        });
+        assert!(
+            caught.is_err(),
+            "CPU fallback must panic under RequireAdapterMode::Hardware"
+        );
     }
 
     /// ADR-13503: a process cargo starts gets the workspace's own NVIDIA shader cache from
@@ -2165,6 +2331,7 @@ mod baseline_feature_tests {
             | wgpu::Features::INDIRECT_FIRST_INSTANCE
             | wgpu::Features::RG11B10UFLOAT_RENDERABLE
             | wgpu::Features::FLOAT32_FILTERABLE
+            | wgpu::Features::FLOAT32_BLENDABLE
             | wgpu::Features::SHADER_EARLY_DEPTH_TEST;
         assert_eq!(
             baseline_optional_features(offered | wgpu::Features::PIPELINE_CACHE),

@@ -125,7 +125,7 @@ fn seq_ron_hostile_inputs_are_errors() {
         // v6 is current since ADR-8105 (event tracks, the track lock); the next version is the
         // future one (also checked against `SEQUENCE_FORMAT_VERSION` below, so the next bump cannot
         // turn this case into a valid file).
-        ("future version minimal", "(version: 7)"),
+        ("future version minimal", "(version: 8)"),
         ("future version", "(version: 4294967295, tracks: [])"),
         (
             "nan key time",

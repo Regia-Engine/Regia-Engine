@@ -33,6 +33,35 @@ pub struct Focusable {
     pub nav: NavLinks,
 }
 
+/// How a focusable node takes focus.
+///
+/// The component is opt-in. A focusable node without it keeps the previous rules: keyboard and
+/// gamepad navigation can land on it, a click focuses a text field, and a click does not focus
+/// a button. Inserting this component replaces both rules. [`Self::default`] is [`Self::All`],
+/// which is not the same as leaving the component off.
+#[derive(Component, Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FocusMode {
+    /// Keyboard, gamepad and a click can focus the node.
+    #[default]
+    All,
+    /// A click can focus the node. Navigation skips it.
+    Click,
+    /// Neither a click nor navigation focuses the node.
+    None,
+}
+
+impl FocusMode {
+    /// Keyboard and gamepad navigation may move focus to this node.
+    pub fn accepts_navigation(self) -> bool {
+        matches!(self, Self::All)
+    }
+
+    /// A click may move focus to this node.
+    pub fn accepts_click(self) -> bool {
+        matches!(self, Self::All | Self::Click)
+    }
+}
+
 /// Opts a [`crate::widgets::Slider`] out of the generic left/right value stepping of focus navigation
 /// (a screen that steps its slider itself, with its own increments, adds this).
 #[derive(Component, Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -892,6 +921,35 @@ pub fn set_focus(
         events.write(UiEvent::new(n, UiEventKind::FocusChanged(true)));
     }
     state.focused = next;
+}
+
+/// `Update`, after pointer interaction and before keyboard navigation.
+///
+/// A click focuses `event.target` only when that entity carries [`FocusMode`] and
+/// [`FocusMode::accepts_click`] is true. A node with no [`FocusMode`] is left alone, so buttons
+/// stay unfocused on click and text fields still focus through their own path.
+///
+/// Exclusive: the click is read from the same [`UiEvent`] queue that [`set_focus`] writes
+/// `FocusChanged` into, and a system cannot hold a reader and a writer of one message.
+pub fn focus_mode_clicks(world: &mut World) {
+    let clicks: Vec<Entity> = world
+        .get_resource_mut::<Messages<UiEvent>>()
+        .map(|messages| {
+            messages
+                .iter_current_update_messages()
+                .filter(|event| event.kind == UiEventKind::Click)
+                .map(|event| event.target)
+                .collect()
+        })
+        .unwrap_or_default();
+    for target in clicks {
+        let accepts = world
+            .get::<FocusMode>(target)
+            .is_some_and(|mode| mode.accepts_click());
+        if accepts {
+            crate::layers::set_focus_world(world, Some(target));
+        }
+    }
 }
 
 #[cfg(test)]

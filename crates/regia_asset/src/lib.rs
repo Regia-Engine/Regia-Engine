@@ -196,6 +196,9 @@ pub use overlay_roots::{ResolvedSource, SourceRoots};
 // The read-only `engine://` mount: listing and the `asset_engine_readonly` write guard (ADR-10497).
 pub mod engine_mount;
 
+#[cfg(feature = "dev-assets")]
+pub mod dev_source;
+
 // Streaming `.fpak` writer: entries go to disk as they are added, in bounded memory, plus a
 // size-capped sharding helper (ADR-13215).
 pub mod pak_writer;
@@ -204,3 +207,18 @@ pub use pak_writer::{
 };
 // Opaque blob descriptors (`.blob.ron`): project files carried into a chunk pak as they are (ADR-13213).
 pub mod opaque_blob;
+
+// Browser game content: verified progressive chunk fetch, Cache API generations, web texture
+// variants (spec 141 § 5, ADR-11329).
+pub mod web;
+
+// Sealed (encrypted) paks and the project content key (ADR-13430).
+pub mod pak_seal;
+
+// The read-only prefab a model import generates, the `prefab/model` sub-asset (ADR-12509 (5)).
+pub mod model_prefab;
+pub use model_prefab::{
+    MODEL_PREFAB_FORMAT_VERSION, MODEL_PREFAB_SUB_PATH, MODEL_PREFAB_TYPE_PATH, ModelPrefab,
+    ModelPrefabError, load_model_prefab_bytes, model_prefab_file_version, model_prefab_migration_sources,
+    model_prefab_schema_fingerprint,
+};

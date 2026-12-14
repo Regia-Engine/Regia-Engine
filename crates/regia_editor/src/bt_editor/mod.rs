@@ -12,6 +12,7 @@
 
 pub mod agent;
 pub(crate) mod autosave;
+mod clipboard;
 pub mod panel;
 
 use std::path::{Path, PathBuf};
@@ -91,7 +92,10 @@ impl BtEditor {
         self.doc = BehaviorTreeDef::default();
         self.path = path;
         self.saved = None;
-        self.session += 1;
+        self.session = crate::graph_kit::tabs::new_session();
+        self.ui.clipboard_selection.clear();
+        self.ui.clipboard_layout.clear();
+        self.ui.clipboard_at = [0.0, 0.0];
         self.revision += 1;
         self.selected = None;
         self.toast = "new tree".into();
@@ -109,7 +113,10 @@ impl BtEditor {
         self.doc = doc;
         self.saved = Some(self.doc.clone());
         self.path = Some(path.to_path_buf());
-        self.session += 1;
+        self.session = crate::graph_kit::tabs::new_session();
+        self.ui.clipboard_selection.clear();
+        self.ui.clipboard_layout.clear();
+        self.ui.clipboard_at = [0.0, 0.0];
         self.revision += 1;
         self.selected = None;
         self.toast = format!("opened {}", path.display());
@@ -202,31 +209,37 @@ pub struct BtEdit {
     session: u64,
     before: BehaviorTreeDef,
     after: BehaviorTreeDef,
+    layout_before: ClipboardLayout,
+    layout_after: ClipboardLayout,
 }
 
+type ClipboardLayout = std::collections::BTreeMap<usize, [f32; 2]>;
+
 impl BtEdit {
-    fn set(world: &mut World, session: u64, doc: &BehaviorTreeDef) {
-        let mut editor = world.get_resource_or_insert_with(BtEditor::default);
-        if editor.session != session {
+    fn set(world: &mut World, session: u64, doc: &BehaviorTreeDef, layout: &ClipboardLayout) {
+        if !crate::graph_kit::tabs::update::<BtEditor>(world, session, |editor| {
+            editor.doc = doc.clone();
+            editor.revision += 1;
+            let count = editor.doc.nodes.len();
+            if editor.selected.is_some_and(|s| s >= count) {
+                editor.selected = None;
+            }
+            editor.ui.clipboard_layout.clone_from(layout);
+            editor.ui.clipboard_selection.clear();
+        }) && let Some(mut editor) = world.get_resource_mut::<BtEditor>()
+        {
             editor.toast = "that undo step belongs to a tree that is no longer open".into();
-            return;
-        }
-        editor.doc = doc.clone();
-        editor.revision += 1;
-        let count = editor.doc.nodes.len();
-        if editor.selected.is_some_and(|s| s >= count) {
-            editor.selected = None;
         }
     }
 }
 
 impl EditorCommand for BtEdit {
     fn apply(&mut self, world: &mut World) {
-        Self::set(world, self.session, &self.after);
+        Self::set(world, self.session, &self.after, &self.layout_after);
     }
 
     fn revert(&mut self, world: &mut World) {
-        Self::set(world, self.session, &self.before);
+        Self::set(world, self.session, &self.before, &self.layout_before);
     }
 
     fn merge(&mut self, next: &dyn EditorCommand) -> bool {
@@ -234,6 +247,7 @@ impl EditorCommand for BtEdit {
             return false;
         };
         if self.merge_key.is_some() && self.merge_key == next.merge_key && self.session == next.session {
+            self.layout_after.clone_from(&next.layout_after);
             self.after = next.after.clone();
             true
         } else {
@@ -259,27 +273,55 @@ pub fn edit(
     merge_key: Option<String>,
     ops: &[BtOp],
 ) -> Result<Vec<Option<usize>>, bt_edit::BtBatchError> {
-    let (before, session) = {
+    let (before, layout_before, session) = {
         let editor = world.get_resource_or_insert_with(BtEditor::default);
-        (editor.doc.clone(), editor.session)
+        (
+            editor.doc.clone(),
+            editor.ui.clipboard_layout.clone(),
+            editor.session,
+        )
     };
     let mut after = before.clone();
     let created = bt_edit::apply_ops(&mut after, ops)?;
     if after == before {
         return Ok(created);
     }
+    let layout_after = if ops.iter().any(|op| matches!(op, BtOp::RemoveNode { .. })) {
+        ClipboardLayout::new()
+    } else {
+        layout_before.clone()
+    };
     let mut command = BtEdit {
         label: label.to_string(),
         merge_key,
         session,
         before,
         after,
+        layout_before,
+        layout_after,
     };
     command.apply(world);
     world
         .get_resource_or_insert_with(UndoStack::new)
         .push(Box::new(command));
     Ok(created)
+}
+
+fn commit_clipboard(world: &mut World, label: &str, after: BehaviorTreeDef, layout_after: ClipboardLayout) {
+    let editor = world.resource::<BtEditor>();
+    let mut command = BtEdit {
+        label: label.to_owned(),
+        merge_key: None,
+        session: editor.session,
+        before: editor.doc.clone(),
+        after,
+        layout_before: editor.ui.clipboard_layout.clone(),
+        layout_after,
+    };
+    command.apply(world);
+    world
+        .get_resource_or_insert_with(UndoStack::new)
+        .push(Box::new(command));
 }
 
 /// Editor-loop hook, once per frame: while the game plays, finds the agents with a behavior tree

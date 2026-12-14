@@ -41,6 +41,14 @@ pub(crate) fn crash_reports(params: &Value) -> Result<Value, RpcError> {
     }
 }
 
+/// Live watchdog status; reading never injects a stall or requests quit.
+pub(crate) fn lifeline(world: &regia_app::prelude::World) -> Result<Value, RpcError> {
+    Ok(match world.get_resource::<regia_platform::lifeline::Lifeline>() {
+        Some(watch) => json!({ "available": true, "status": watch.handle().status() }),
+        None => json!({ "available": false, "status": null }),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -108,6 +116,38 @@ mod tests {
             "crash-\u{0}.txt",
         ] {
             assert!(crash_reports(&json!({ "name": name })).is_err(), "{name:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod lifeline_tests {
+    use super::*;
+    use regia_app::prelude::*;
+
+    #[test]
+    fn status_reads_real_progress_without_changing_it() {
+        let mut app = App::new();
+        assert_eq!(lifeline(app.world()).expect("status")["available"], false);
+        let watch = regia_platform::lifeline::Lifeline::start(regia_platform::lifeline::Settings {
+            stall_after: std::time::Duration::MAX,
+            loading_after: std::time::Duration::MAX,
+            deep_after: std::time::Duration::MAX,
+            ..Default::default()
+        })
+        .expect("watchdog");
+        let handle = watch.handle();
+        handle.heartbeat();
+        handle.set_loading(true);
+        handle.set_paused(true);
+        app.insert_resource(watch);
+        for _ in 0..2 {
+            let result = lifeline(app.world()).expect("status");
+            assert_eq!(result["available"], true);
+            assert_eq!(result["status"]["heartbeats"], 1);
+            assert_eq!(result["status"]["loading"], true);
+            assert_eq!(result["status"]["paused"], true);
+            assert_eq!(result["status"]["quit"], false);
         }
     }
 }

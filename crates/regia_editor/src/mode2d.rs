@@ -18,7 +18,11 @@
 //!
 //! Hotkeys with the viewport focused: `B` toggles the mode (and frames the map in the front
 //! pane); with it on, `,` / `.` previous / next tile layer, `[` / `]` previous / next terrain. The
-//! 2D tab ([`panel`]) opens maps and rule sets, and picks the layer and the brush.
+//! layer keys are the commands `mode2d.layer_prev` / `mode2d.layer_next` (rebindable in the
+//! keymap; a user binding replaces the built-in key), next to `mode2d.toggle_dim_layers` (the
+//! tile layers other than the painted one draw dimmed, [`Mode2d::dim_others`]) and
+//! `mode2d.toggle_grid`. The 2D tab ([`panel`]) opens maps and rule sets, and picks the layer and
+//! the brush.
 //!
 //! Agent methods (`book/agents/editor-2d.md`): `editor.mode2d_get`, `editor.mode2d_set`,
 //! `editor.tile_stroke`, `editor.tilemap_save`; new maps and tileset binding in [`tilemap_new`],
@@ -31,7 +35,8 @@ use std::path::{Path, PathBuf};
 use regia_2d::autotile::{AutoTileSet, TerrainBrush, TileChange, apply_changes, revert_changes};
 use regia_2d::stamp::{Stamp, StampOp};
 use regia_2d::tilemap::{
-    FLIP_DIAGONAL_BIT, FLIP_X_BIT, FLIP_Y_BIT, GID_MASK, MapLayer, TileMapAsset, split_gid,
+    FLIP_DIAGONAL_BIT, FLIP_X_BIT, FLIP_Y_BIT, GID_MASK, MapLayer, TileFlags, TileMapAsset, TileOrientation,
+    split_gid,
 };
 use regia_agent::protocol::RpcError;
 use regia_agent::schema::{MethodSchema, ParamSchema, Permission};
@@ -56,6 +61,9 @@ pub mod panel;
 pub mod patterns;
 pub mod tilemap_new;
 pub mod tiles;
+pub mod tileset_edit;
+pub mod tileset_editor;
+pub mod tileset_image;
 pub mod tools;
 
 pub use tools::{AutotileMode, RandomBrush, RandomTile, Tool2d};
@@ -225,6 +233,9 @@ pub struct Mode2d {
     pub brush: Brush2d,
     /// Draw the tile grid.
     pub grid: bool,
+    /// Draw the tile layers other than the painted one at [`tiles::DIM_OTHER_LAYERS`] of their
+    /// opacity, so the active layer stands out (view state, never undone).
+    pub dim_others: bool,
     /// World position of the map's bottom-left corner.
     pub origin: Vec3,
     /// The cell under the pointer.
@@ -277,6 +288,7 @@ impl Default for Mode2d {
             layer: 0,
             brush: Brush2d::Tile(1),
             grid: true,
+            dim_others: true,
             origin: Vec3::ZERO,
             hover: None,
             pending_frame: false,
@@ -1525,7 +1537,43 @@ fn guide_input(
     true
 }
 
-/// Per-pane frame hook: `B` toggles the mode, `,` `.` `[` `]` step layer and terrain, and a
+/// Runs a 2D layer-focus command (`mode2d.layer_next`, `mode2d.layer_prev`,
+/// `mode2d.toggle_dim_layers`, `mode2d.toggle_grid`) and answers its status line. All four change
+/// view state only, so none is an undo entry. The layer steps need the mode on and a map open.
+pub fn run_layer_command(world: &mut World, id: &str) -> String {
+    let mut mode = world.get_resource_or_insert_with::<Mode2d>(Mode2d::default);
+    let on_off = |on: bool| if on { "on" } else { "off" };
+    match id {
+        "mode2d.layer_next" | "mode2d.layer_prev" => {
+            if !mode.active || mode.doc.is_none() {
+                return "Tile layer: the 2D mode is off or has no map".to_owned();
+            }
+            mode.cycle_layer(if id == "mode2d.layer_next" { 1 } else { -1 });
+            // Stepping the tile layer leaves the object layer the tree targeted.
+            mode.object_layer = None;
+            mode.selected_object = None;
+            let layer = mode.layer;
+            let name = mode
+                .doc
+                .as_ref()
+                .and_then(|d| d.map.layers.get(layer))
+                .map_or_else(String::new, |l| l.name().to_owned());
+            format!("Tile layer {layer}: {name}")
+        }
+        "mode2d.toggle_dim_layers" => {
+            mode.dim_others = !mode.dim_others;
+            format!("Dim other tile layers {}", on_off(mode.dim_others))
+        }
+        "mode2d.toggle_grid" => {
+            mode.grid = !mode.grid;
+            format!("Tile grid {}", on_off(mode.grid))
+        }
+        _ => format!("Unknown 2D command {id}"),
+    }
+}
+
+/// Per-pane frame hook: `B` toggles the mode, `,` `.` (the built-in keys of the rebindable
+/// `mode2d.layer_prev` / `mode2d.layer_next` commands) and `[` `]` step layer and terrain, and a
 /// pending frame request switches the layout to its front pane and frames the map there.
 ///
 /// The keys run when `has_keys` (the pane is the active pane of the panel that has the hotkeys)
@@ -1551,13 +1599,20 @@ pub fn viewport_frame(
                 open_level_map(world);
             }
         }
+        // The layer keys are rebindable commands: the built-in key acts only while the user has
+        // not bound the command (a user chord runs it through the palette's dispatcher).
+        let active = world.get_resource::<Mode2d>().is_some_and(|m| m.active);
+        if active {
+            for (key, id) in [
+                (egui::Key::Comma, "mode2d.layer_prev"),
+                (egui::Key::Period, "mode2d.layer_next"),
+            ] {
+                if pressed(key) && !crate::command_palette::user_bound(world, id) {
+                    run_layer_command(world, id);
+                }
+            }
+        }
         if let Some(mut mode) = world.get_resource_mut::<Mode2d>().filter(|m| m.active) {
-            if pressed(egui::Key::Comma) {
-                mode.cycle_layer(-1);
-            }
-            if pressed(egui::Key::Period) {
-                mode.cycle_layer(1);
-            }
             if pressed(egui::Key::OpenBracket) {
                 mode.cycle_terrain(-1);
             }
@@ -1705,10 +1760,15 @@ fn open_level_map(world: &mut World) {
 
 fn brush_json(brush: &Brush2d) -> Value {
     match brush {
-        Brush2d::Tile(raw) => json!({
-            "tile": raw & GID_MASK,
-            "flip": { "x": raw & FLIP_X_BIT != 0, "y": raw & FLIP_Y_BIT != 0, "diagonal": raw & FLIP_DIAGONAL_BIT != 0 },
-        }),
+        Brush2d::Tile(raw) => {
+            let orientation = split_gid(*raw).1.orientation();
+            json!({
+                "tile": raw & GID_MASK,
+                "flip": { "x": raw & FLIP_X_BIT != 0, "y": raw & FLIP_Y_BIT != 0, "diagonal": raw & FLIP_DIAGONAL_BIT != 0 },
+                "quarter_turns": orientation.quarter_turns,
+                "mirrored": orientation.mirrored,
+            })
+        }
         Brush2d::Terrain(name) => json!({ "terrain": name }),
         Brush2d::Erase => json!({ "erase": true }),
         Brush2d::Stamp => json!({ "stamp": true }),
@@ -1790,7 +1850,7 @@ fn bool_param(params: &Value, key: &str) -> Result<Option<bool>, Mode2dError> {
 
 fn state_json(world: &World) -> Value {
     let Some(mode) = world.get_resource::<Mode2d>() else {
-        return json!({ "active": false, "map": null, "rules": null, "layer": null, "brush": null, "grid": true, "hover": null, "origin": [0.0, 0.0, 0.0], "view": { "tiles": 0, "stride": 1 }, "undo_depth": 0 });
+        return json!({ "active": false, "map": null, "rules": null, "layer": null, "brush": null, "grid": true, "dim_others": true, "hover": null, "origin": [0.0, 0.0, 0.0], "view": { "tiles": 0, "stride": 1 }, "undo_depth": 0 });
     };
     let map = mode.doc.as_ref().map(|d| {
         json!({
@@ -1835,6 +1895,7 @@ fn state_json(world: &World) -> Value {
         "layer": layer,
         "brush": brush_json(&mode.brush),
         "grid": mode.grid,
+        "dim_others": mode.dim_others,
         "hover": mode.hover.map(|(x, y)| [x, y]),
         "origin": [mode.origin.x, mode.origin.y, mode.origin.z],
         "view": { "tiles": mode.view.0, "stride": mode.view.1 },
@@ -1863,6 +1924,30 @@ fn parse_brush(params: &Value) -> Result<Brush2d, RpcError> {
             .filter(|g| g & !GID_MASK == 0)
             .ok_or_else(|| bad("`brush.tile` is a gid without flag bits (flips go in `brush.flip`)"))?;
         let flip = brush.get("flip");
+        if brush.get("quarter_turns").is_some() || brush.get("mirrored").is_some() {
+            if flip.is_some() {
+                return Err(bad(
+                    "`brush` takes `flip` or `quarter_turns`/`mirrored`, not both (both set the flip bits)",
+                ));
+            }
+            let quarter_turns = match brush.get("quarter_turns") {
+                None => 0,
+                Some(v) => v
+                    .as_u64()
+                    .filter(|t| *t < 4)
+                    .and_then(|t| u8::try_from(t).ok())
+                    .ok_or_else(|| bad("`brush.quarter_turns` is 0, 1, 2 or 3 (clockwise)"))?,
+            };
+            let mirrored = match brush.get("mirrored") {
+                None => false,
+                Some(v) => v.as_bool().ok_or_else(|| bad("`brush.mirrored` is a boolean"))?,
+            };
+            let flags = TileFlags::from_orientation(TileOrientation {
+                quarter_turns,
+                mirrored,
+            });
+            return Ok(Brush2d::Tile(gid | flags.bits()));
+        }
         let bit = |key: &str, bit: u32| {
             if flip
                 .and_then(|f| f.get(key))
@@ -1987,6 +2072,9 @@ fn apply_set(mode: &mut Mode2d, request: &SetRequest, params: &Value) -> Result<
     }
     if let Some(grid) = params.get("grid").and_then(Value::as_bool) {
         mode.grid = grid;
+    }
+    if let Some(dim) = bool_param(params, "dim_others")? {
+        mode.dim_others = dim;
     }
     if let Some(tool) = params.get("tool") {
         mode.tool = parse_tool(tool)?;
@@ -2281,6 +2369,33 @@ fn tilemap_save(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     Ok(json!({ "path": path.display().to_string(), "bytes": bytes }))
 }
 
+/// `editor.tile_scene_tiles`: the scene tiles of the 2D mode's map (`TileMapAsset::scene_tiles`).
+fn tile_scene_tiles(world: &mut World, _params: &Value) -> Result<Value, RpcError> {
+    let mode = world.get_resource::<Mode2d>();
+    let map = mode
+        .and_then(|m| m.doc.as_ref())
+        .map(|d| &d.map)
+        .ok_or_else(|| mode2d_error(&Mode2dError::NoMap))?;
+    let tiles: Vec<Value> = map
+        .scene_tiles()
+        .into_iter()
+        .map(|t| {
+            json!({
+                "layer": t.layer,
+                "x": t.x,
+                "y": t.y,
+                "tile": t.raw_gid & GID_MASK,
+                "scene": t.scene,
+                "quarter_turns": t.orientation.quarter_turns,
+                "mirrored": t.orientation.mirrored,
+                "rotation": t.orientation.world_rotation(),
+                "center": t.center,
+            })
+        })
+        .collect();
+    Ok(json!({ "count": tiles.len(), "tiles": tiles }))
+}
+
 const fn param(
     name: &'static str,
     kind: &'static str,
@@ -2321,9 +2436,16 @@ const SET_PARAMS: &[ParamSchema] = &[
         "brush",
         "object",
         false,
-        "{tile: gid, flip?}, {terrain: name}, {erase: true} or {stamp: true}.",
+        "{tile: gid, flip?} or {tile: gid, quarter_turns?: 0-3 (clockwise), mirrored?} (a scene tile \
+        turns with its flip bits), {terrain: name}, {erase: true} or {stamp: true}.",
     ),
     param("grid", "boolean", false, "Draw the tile grid."),
+    param(
+        "dim_others",
+        "boolean",
+        false,
+        "Draw the tile layers other than the painted one dimmed (view state, not undone).",
+    ),
     param(
         "clock",
         "object",
@@ -2435,6 +2557,8 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
     methods.extend(layers::methods());
     methods.extend(guides::methods());
     methods.extend(patterns::methods());
+    methods.extend(tileset_edit::methods());
+    methods.extend(tileset_editor::methods());
     methods
 }
 
@@ -2446,10 +2570,10 @@ fn core_methods() -> Vec<(MethodSchema, Handler)> {
                 tool: "mode2d_get",
                 description: "The editor's 2D mode: on/off, the map document (path, size, tile size, layers, \
                     tilesets with their first gid and image state, unsaved edits), the rule set (path, terrains), \
-                    layer, brush, grid, hover cell, map origin, the tiles the front pane drew last frame and the \
-                    undo depth.",
+                    layer, brush, grid, dim_others (the other tile layers draw dimmed), hover cell, map origin, \
+                    the tiles the front pane drew last frame and the undo depth.",
                 params: &[],
-                result: "{ active, map, rules, layer, brush, grid, hover, origin, view, stamp, clock, tool, rect_filled, bucket_contiguous, random, autotile_mode, undo_depth }",
+                result: "{ active, map, rules, layer, brush, grid, dim_others, hover, origin, view, stamp, clock, tool, rect_filled, bucket_contiguous, random, autotile_mode, undo_depth }",
                 mutating: false,
                 permission: Permission::Read,
             },
@@ -2521,6 +2645,23 @@ fn core_methods() -> Vec<(MethodSchema, Handler)> {
             },
             tilemap_save as Handler,
         ),
+        (
+            MethodSchema {
+                name: "editor.tile_scene_tiles",
+                tool: "tile_scene_tiles",
+                description: "The scene tiles of the 2D mode's map: every painted cell of a visible tile layer whose \
+                    tile names a `scene` (tilemap v3), with the scene path, the orientation its flip bits give \
+                    (`quarter_turns` clockwise after an optional left-right `mirrored`), the instance's `rotation` \
+                    (radians, counter-clockwise, map space) and the cell `center` it is placed at. Turn the tile \
+                    brush with editor.mode2d_set `brush.quarter_turns` / `brush.mirrored` before painting. Errors \
+                    in data.mode2d_error: mode2d_no_map.",
+                params: &[],
+                result: "{ count, tiles: [{ layer, x, y, tile, scene, quarter_turns, mirrored, rotation, center }] }",
+                mutating: false,
+                permission: Permission::Read,
+            },
+            tile_scene_tiles as Handler,
+        ),
     ]
 }
 
@@ -2528,6 +2669,8 @@ fn core_methods() -> Vec<(MethodSchema, Handler)> {
 mod input_tests;
 #[cfg(test)]
 mod keys_tests;
+#[cfg(test)]
+mod layer_focus_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

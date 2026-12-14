@@ -269,3 +269,33 @@ A sequence can play a video on its own clock, fullscreen, on a screen in the wor
 in render-out: see video sections in [Sequence players](sequence-player.md). Its session is an ordinary player
 entity on the `External` clock, so `video.status` and `video.frame_hash` read it; the sequence owns its transport.
 
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+video.close {"player": "intro"}
+video.create_player {"clock": "lockstep", "name": "intro", "source": "movies/intro.video.ron"}
+video.frame_hash {"player": "intro", "region": {"h": 64, "w": 64, "x": 0, "y": 0}}
+video.list
+video.open {
+             "autoplay": false,
+             "clock": "lockstep",
+             "player": "intro",
+             "source": "movies/intro.video.ron"
+           }
+video.pause {"player": "intro"}
+video.play {"player": "intro"}
+video.probe {"source": "movies/intro.video.ron"}
+video.seek {"mode": "accurate", "player": "intro", "time": 2.5}
+video.select_track {"index": 1, "kind": "audio", "player": "intro"}
+video.set_latency {"latency": 0.016, "player": "intro"}
+video.set_loop {"count": 2, "mode": "count", "player": "intro"}
+video.set_rate {"player": "intro", "rate": 0.5}
+video.set_volume {"player": "intro", "volume": 0.8}
+video.skip {"player": "intro"}
+video.status {"player": "intro"}
+video.step {"frames": 30, "player": "intro"}
+```

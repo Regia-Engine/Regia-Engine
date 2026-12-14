@@ -300,18 +300,18 @@ pub fn carry_comments(original: &str, canonical: &str) -> Carried {
         match place {
             Place::Above(t) => {
                 let at = line_start(canonical, ctoks[t].start);
-                let indent: String = canonical[at..]
-                    .chars()
-                    .take_while(|ch| matches!(ch, ' ' | '\t'))
-                    .collect();
+                let indent = line_indent(canonical, at);
                 inserts.push((at, 0, seq, format!("{indent}{}\n", c.text)));
             }
             Place::Before(t) => inserts.push((ctoks[t].start, 1, seq, format!("{} ", c.text))),
             Place::Eol(t) => {
                 let at = line_end(canonical, ctoks[t].end);
-                // Block comments first, a `//` comment last (it swallows the rest of the line).
-                let rank = if c.line { 3 } else { 2 };
-                inserts.push((at, rank, seq, format!(" {}", c.text)));
+                // Block comments first, `//` comments last (each swallows the rest of its line).
+                if c.line {
+                    inserts.push((at, 3, seq, c.text.to_owned()));
+                } else {
+                    inserts.push((at, 2, seq, format!(" {}", c.text)));
+                }
             }
             Place::End => {
                 let lead = if canonical.is_empty() || canonical.ends_with('\n') {
@@ -324,11 +324,29 @@ pub fn carry_comments(original: &str, canonical: &str) -> Carried {
         }
     }
     inserts.sort_by_key(|(at, rank, seq, _)| (*at, *rank, *seq));
-    let mut text = String::with_capacity(canonical.len() + inserts.iter().map(|i| i.3.len()).sum::<usize>());
+    let mut text =
+        String::with_capacity(canonical.len() + inserts.iter().map(|i| i.3.len() + 1).sum::<usize>());
     let mut done = 0;
-    for (at, _, _, s) in &inserts {
+    let mut last_eol_line: Option<usize> = None;
+    for (at, rank, _, s) in &inserts {
         text.push_str(&canonical[done..*at]);
-        text.push_str(s);
+        if *rank == 3 {
+            // Only the first `//` at an end-of-line offset stays inline; each additional `//` at
+            // that offset starts on its own indented line so it is not swallowed by the first
+            // (ADR-13951).
+            if last_eol_line == Some(*at) {
+                let indent = line_indent(canonical, line_start(canonical, *at));
+                text.push('\n');
+                text.push_str(indent);
+                text.push_str(s);
+            } else {
+                text.push(' ');
+                text.push_str(s);
+                last_eol_line = Some(*at);
+            }
+        } else {
+            text.push_str(s);
+        }
         done = *at;
     }
     text.push_str(&canonical[done..]);
@@ -406,6 +424,16 @@ pub fn pending_moved(path: &std::path::Path, canonical: &str) -> usize {
 /// The offset of the start of the line that holds `at`.
 fn line_start(text: &str, at: usize) -> usize {
     text[..at].rfind('\n').map_or(0, |n| n + 1)
+}
+
+/// The leading spaces and tabs of the line starting at `start`.
+fn line_indent(text: &str, start: usize) -> &str {
+    let bytes = text.as_bytes();
+    let mut end = start;
+    while end < bytes.len() && matches!(bytes[end], b' ' | b'\t') {
+        end += 1;
+    }
+    &text[start..end]
 }
 
 /// The offset of the end of the line that holds `at` (before its `\r\n` or `\n`).
@@ -536,5 +564,114 @@ mod tests {
         let r = carry_comments(&original, &edited);
         assert_eq!(comment_count(&r.text), 2);
         assert_eq!(r.comments, 2);
+    }
+
+    /// ADR-10209: a comment whose anchor an edit removed is kept as its own comment, not folded into
+    /// another `//` comment. Both notes here are trailing line comments. Removing `height` leaves
+    /// `// meters` with no surviving anchor, so it moves to the comma on the `name` line, which
+    /// already carries `// the name`. A `//` comment runs to the end of the line, so the second
+    /// marker has to be written on its own line or the next save no longer sees it.
+    #[test]
+    fn two_trailing_line_comments_stay_separate_when_a_field_is_removed() {
+        let original = "(\n    name: \"oak\", // the name\n    height: 2.5, // meters\n)\n";
+        let edited = "(\n    name: \"oak\",\n)\n";
+        let r = carry_comments(original, edited);
+        assert!(r.text.contains("// the name"), "{}", r.text);
+        assert!(r.text.contains("// meters"), "{}", r.text);
+        assert_eq!(
+            comment_count(&r.text),
+            r.comments,
+            "a moved // comment was written into another // comment:\n{}",
+            r.text
+        );
+        assert_eq!(
+            r.text.lines().filter(|line| line.contains("//")).count(),
+            2,
+            "each // comment stays on its own line:\n{}",
+            r.text
+        );
+        let again = carry_comments(&r.text, edited);
+        assert_eq!(
+            comment_count(&again.text),
+            2,
+            "the next save still has both comments:\n{}",
+            again.text
+        );
+    }
+
+    #[test]
+    fn block_comment_stays_inline_while_colliding_line_comments_split() {
+        let original = "(\n    name: \"oak\", // the name\n    height: 2.5, /* tall */\n    weight: 10.0, // kg\n    age: 40, // years\n)\n";
+        let edited = "(\n    name: \"oak\",\n)\n";
+        let r = carry_comments(original, edited);
+        assert_eq!(r.comments, 4);
+        assert_eq!(comment_count(&r.text), 4, "{}", r.text);
+        assert!(
+            r.text
+                .lines()
+                .any(|line| line.contains("name: \"oak\", /* tall */ // the name")),
+            "block comment should stay inline before the first // comment:\n{}",
+            r.text
+        );
+        assert!(r.text.contains("\n    // kg\n"), "{}", r.text);
+        assert!(r.text.contains("\n    // years\n"), "{}", r.text);
+        assert_eq!(
+            r.text.lines().filter(|line| line.contains("//")).count(),
+            3,
+            "each // comment stays on its own line:\n{}",
+            r.text
+        );
+        let again = carry_comments(&r.text, edited);
+        assert_eq!(comment_count(&again.text), 4, "{}", again.text);
+    }
+
+    #[test]
+    fn huge_unaligned_middle_keeps_every_trailing_line_comment_separate() {
+        let mut original = String::from("(\n");
+        let mut edited = String::from("(\n");
+        for i in 0..2500 {
+            let suffix = match i {
+                0 => " // first",
+                1250 => " // middle",
+                2499 => " // last",
+                _ => "",
+            };
+            original.push_str(&format!("    a{i}: {i},{suffix}\n"));
+            edited.push_str(&format!("    b{i}: {i},\n"));
+        }
+        original.push_str(")\n");
+        edited.push_str(")\n");
+        let r = carry_comments(&original, &edited);
+        assert_eq!(r.comments, 3);
+        assert_eq!(comment_count(&r.text), 3, "{}", &r.text[..r.text.len().min(300)]);
+        assert_eq!(
+            r.text.lines().filter(|line| line.contains("//")).count(),
+            3,
+            "every trailing // comment in an unaligned middle stays on its own line"
+        );
+        let again = carry_comments(&r.text, &edited);
+        assert_eq!(comment_count(&again.text), 3);
+    }
+
+    #[test]
+    fn colliding_line_comments_without_trailing_newline_stay_separate() {
+        let original = "(a: 1, // one\n b: 2, // two\n)\n// end\n";
+        let edited = "(a: 1)";
+        let r = carry_comments(original, edited);
+        assert_eq!(r.comments, 3);
+        assert_eq!(comment_count(&r.text), 3, "{}", r.text);
+        assert_eq!(
+            r.text.lines().filter(|line| line.contains("//")).count(),
+            3,
+            "{}",
+            r.text
+        );
+        let strip = |s: &str| {
+            let (toks, _) = scan(s);
+            toks.iter().map(|t| t.text.to_owned()).collect::<Vec<_>>()
+        };
+        assert_eq!(strip(&r.text), strip(edited), "{}", r.text);
+        let again = carry_comments(&r.text, edited);
+        assert_eq!(comment_count(&again.text), 3, "{}", again.text);
     }
 }

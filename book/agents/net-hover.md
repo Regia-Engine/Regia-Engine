@@ -119,3 +119,12 @@ correction stats and `net.force_correction` moves a hull on the server.
 `cargo test -p regia_framework --features net --test net_hover` (150 ms round trip with 2 % loss, a clean link, a
 server push, re-runs across a hop, an unlisted hull, the offline plugin) and `cargo test -p regia_framework --features net
 --lib net_hover` (codecs, the tolerance, the hull key, restore-then-step, the cross-target pin).
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+net.hovers
+```

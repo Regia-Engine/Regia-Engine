@@ -48,6 +48,7 @@ JsonLayerOptions	pub use serde_json::json::JsonLayerOptions
 JsonLayerOptions impl Clone	derive(Clone)
 JsonLayerOptions impl Debug	derive(Debug)
 JsonLayerOptions impl Default	impl Default for JsonLayerOptions
+JsonLayerOptions::with_env	pub fn with_env(mut self) -> Self
 JsonLayerStats	pub struct JsonLayerStats { pub dropped: u64, pub written_lines: u64, pub written_bytes: u64, pub capped: bool, pub failed: bool }
 JsonLayerStats	pub use serde_json::json::JsonLayerStats
 JsonLayerStats impl Clone	derive(Clone)
@@ -218,11 +219,13 @@ counters::CounterSample	pub struct CounterSample { pub frame: u64, pub value: f6
 counters::CounterSample impl Clone	derive(Clone)
 counters::CounterSample impl Copy	derive(Copy)
 counters::CounterSample impl Debug	derive(Debug)
+counters::CounterSample impl Deserialize	derive(Deserialize)
 counters::CounterSample impl PartialEq	derive(PartialEq)
 counters::CounterSample impl Serialize	derive(Serialize)
 counters::CounterSeries	pub struct CounterSeries { pub name: String, pub samples: Vec<CounterSample>, pub total: u64 }
 counters::CounterSeries impl Clone	derive(Clone)
 counters::CounterSeries impl Debug	derive(Debug)
+counters::CounterSeries impl Deserialize	derive(Deserialize)
 counters::CounterSeries impl PartialEq	derive(PartialEq)
 counters::CounterSeries impl Serialize	derive(Serialize)
 counters::CounterSeries::summary	pub fn summary(&self) -> Option<Summary>
@@ -232,6 +235,7 @@ counters::MAX_NAME_BYTES	pub const MAX_NAME_BYTES: usize
 counters::MarkEntry	pub struct MarkEntry { pub seq: u64, pub name: String, pub kind: String, pub frame: u64, pub at_ns: u64 }
 counters::MarkEntry impl Clone	derive(Clone)
 counters::MarkEntry impl Debug	derive(Debug)
+counters::MarkEntry impl Deserialize	derive(Deserialize)
 counters::MarkEntry impl PartialEq	derive(PartialEq)
 counters::MarkEntry impl Serialize	derive(Serialize)
 counters::SAMPLES_PER_COUNTER	pub const SAMPLES_PER_COUNTER: usize
@@ -248,6 +252,7 @@ counters::listing	pub fn listing() -> CounterListing
 counters::marks_since	pub fn marks_since(_: u64) -> Vec<MarkEntry>
 counters::note_counter	pub fn note_counter(_: &str, _: f64)
 counters::note_mark	pub fn note_mark(_: &str, _: &str)
+counters::note_mark_on	pub fn note_mark_on(_: &regia_core::profiling::FrameProfiler, _: &str, _: &str)
 counters::series	pub fn series(_: &str) -> Option<CounterSeries>
 counters::summarize	pub fn summarize(_: impl IntoIterator<Item = f64>) -> Option<Summary>
 detect_previous_exit	pub fn detect_previous_exit(_: &SummaryPaths) -> Option<PreviousExit>

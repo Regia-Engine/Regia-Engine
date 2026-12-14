@@ -631,11 +631,8 @@ fn despawning_an_occupant_raises_trigger_exit() {
         entered.extend(read_new(&app, &mut enter));
     }
     assert_eq!(
-        entered,
-        vec![TriggerEnter {
-            trigger,
-            other: occupant
-        }]
+        entered.iter().map(|e| (e.trigger, e.other)).collect::<Vec<_>>(),
+        vec![(trigger, occupant)]
     );
 
     app.world_mut().entity_mut(occupant).despawn();
@@ -645,11 +642,8 @@ fn despawning_an_occupant_raises_trigger_exit() {
         exited.extend(read_new(&app, &mut exit));
     }
     assert_eq!(
-        exited,
-        vec![TriggerExit {
-            trigger,
-            other: occupant
-        }],
+        exited.iter().map(|e| (e.trigger, e.other)).collect::<Vec<_>>(),
+        vec![(trigger, occupant)],
         "the despawned occupant left the trigger exactly once"
     );
 }
@@ -667,11 +661,8 @@ fn despawning_a_trigger_raises_trigger_exit_for_its_occupant() {
         exited.extend(read_new(&app, &mut exit));
     }
     assert_eq!(
-        exited,
-        vec![TriggerExit {
-            trigger,
-            other: occupant
-        }],
+        exited.iter().map(|e| (e.trigger, e.other)).collect::<Vec<_>>(),
+        vec![(trigger, occupant)],
         "the removed sensor is still the trigger side of the exit"
     );
 }

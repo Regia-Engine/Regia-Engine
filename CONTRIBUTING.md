@@ -2,6 +2,46 @@
 
 Thank you for helping. This page says how a contribution gets in and what you agree to when you send one.
 
+New to open source? The [Open Source Guides](https://opensource.guide/) explain how projects like this one work and
+how to make your first contribution.
+
+Everyone who takes part follows the [Code of Conduct](CODE_OF_CONDUCT.md).
+
+## Questions, ideas, bugs and features
+
+| You have | Where it goes |
+|---|---|
+| A question about using Regia | [Discussions → Q&A](https://github.com/Regia-Engine/Regia-Engine/discussions/categories/q-a) |
+| An early idea for a feature | [Discussions → Ideas](https://github.com/Regia-Engine/Regia-Engine/discussions/categories/ideas) |
+| A confirmed bug | An issue, from the **Bug report** template |
+| A feature the maintainers have agreed to | An issue, from the **Feature request** template |
+| A security problem | A private report, never an issue: see [`SECURITY.md`](SECURITY.md) |
+
+Issues are for confirmed bugs and agreed features. Anything else starts in
+[Discussions](https://github.com/Regia-Engine/Regia-Engine/discussions), where it can turn into an issue once it is
+clear.
+
+### Reporting a bug
+
+Open a [new issue](https://github.com/Regia-Engine/Regia-Engine/issues/new/choose) and pick **Bug report**. Search
+the existing issues first. The form asks for:
+
+- the Regia version (`regia --version`);
+- the operating system, the GPU and its driver version;
+- the steps to reproduce, what you expected and what happened;
+- the output of `regia doctor --redact` and any log lines around the failure. `--redact` replaces your home
+  directory, your user name and UUID-shaped IDs (such as GPU adapter UUIDs), but not everything private: device IDs
+  in check names (an iOS device's UDID), SDK paths outside your home directory and a remote display host stay. Read
+  the output and remove anything you do not want public before you post it.
+
+A small project or file that shows the bug is the fastest way to a fix.
+
+### Asking for a feature
+
+Start in [Discussions → Ideas](https://github.com/Regia-Engine/Regia-Engine/discussions/categories/ideas): describe
+the problem you want solved before the solution. When the maintainers agree on it, open an issue with the **Feature
+request** template and link the discussion.
+
 ## Licences
 
 | Part | Licence |
@@ -39,9 +79,11 @@ Before we can merge your first pull request we need a signed contributor licence
 3. Every new `.rs` or `.wgsl` file starts with its SPDX line (`// SPDX-License-Identifier: MPL-2.0`, or `MIT-0` in
    `samples/` and the templates). `cargo xtask spdx --write` adds it.
 4. Format, lint and test: `cargo fmt --all`, then `cargo xtask preflight --changed`.
-5. Open a pull request with what changed and why. Decisions that change a spec go in `docs/decisions.md`.
+5. Open a pull request with what changed and why. Decisions that change a spec go in `docs/decisions.md`. The
+   pull request template lists the checks; fill it in.
 
 ## Reporting a security problem
 
-Do not open a public issue. Write to the maintainers privately (see the repository's security policy once it is
-published) with the steps to reproduce.
+Do not open a public issue. Report it privately, by email to
+[contact@regiaengine.com](mailto:contact@regiaengine.com) or through GitHub's **Report a vulnerability** button on the
+Security tab, as [`SECURITY.md`](SECURITY.md) describes, with the steps to reproduce.

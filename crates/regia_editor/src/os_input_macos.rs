@@ -16,7 +16,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use objc2::rc::Retained;
-use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, Sel};
+use objc2::runtime::{AnyClass, AnyObject, Imp, NSObject, NSObjectProtocol, Sel};
 use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{NSApplication, NSEventModifierFlags, NSMenu, NSMenuItem};
 use objc2_foundation::NSString;
@@ -27,8 +27,13 @@ use crate::os_input::NativeMenu;
 /// Wakes the editor's event loop after a click (the idle loop runs at 1 Hz).
 type Wake = Arc<dyn Fn() + Send + Sync>;
 
+/// `NSApplicationTerminateReply::TerminateCancel` (0): cancels AppKit's immediate `terminate:` so
+/// the editor's close-request / unsaved-changes prompt decides whether to exit (ADR-13682).
+const NS_TERMINATE_CANCEL: usize = 0;
+
 static CLICKS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static WAKE: Mutex<Option<Wake>> = Mutex::new(None);
+static ENABLED: Mutex<Vec<bool>> = Mutex::new(Vec::new());
 
 thread_local! {
     /// The path of each item, by tag. AppKit calls the target on the main thread only.
@@ -53,6 +58,13 @@ define_class!(
         fn clicked(&self, sender: &NSMenuItem) {
             on_click(sender.tag());
         }
+
+        // SAFETY: AppKit `NSMenuItemValidation` informal protocol (`- (BOOL)validateMenuItem:`),
+        // called on the main thread before showing a menu to enable or grey out each item.
+        #[unsafe(method(validateMenuItem:))]
+        fn validate_menu_item(&self, item: &NSMenuItem) -> bool {
+            is_enabled(item.tag())
+        }
     }
 );
 
@@ -64,6 +76,14 @@ impl MenuTarget {
     }
 }
 
+fn queue_path(path: String) {
+    CLICKS.lock().unwrap_or_else(PoisonError::into_inner).push(path);
+    let wake = WAKE.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    if let Some(wake) = wake {
+        wake();
+    }
+}
+
 fn on_click(tag: isize) {
     let path = PATHS.with(|paths| {
         usize::try_from(tag)
@@ -71,12 +91,78 @@ fn on_click(tag: isize) {
             .and_then(|i| paths.borrow().get(i).cloned())
     });
     if let Some(path) = path {
-        CLICKS.lock().unwrap_or_else(PoisonError::into_inner).push(path);
-        let wake = WAKE.lock().unwrap_or_else(PoisonError::into_inner).clone();
-        if let Some(wake) = wake {
-            wake();
-        }
+        queue_path(path);
     }
+}
+
+/// Updates the per-tag enabled flags read by `validateMenuItem:` (ADR-13682).
+pub(crate) fn set_enabled(flags: &[bool]) {
+    let mut guard = ENABLED.lock().unwrap_or_else(PoisonError::into_inner);
+    guard.clear();
+    guard.extend_from_slice(flags);
+}
+
+fn is_enabled(tag: isize) -> bool {
+    let Ok(index) = usize::try_from(tag) else {
+        return true;
+    };
+    let guard = ENABLED.lock().unwrap_or_else(PoisonError::into_inner);
+    guard.get(index).copied().unwrap_or(true)
+}
+
+/// Objective-C callback for `-[WinitApplicationDelegate applicationShouldTerminate:]`: routes Dock
+/// Quit and logout `terminate:` into the editor's close-request / unsaved-changes prompt instead
+/// of terminating immediately (ADR-13682).
+///
+/// # Safety
+/// Registered as the Objective-C implementation of `applicationShouldTerminate:` on the
+/// application delegate class and invoked only by AppKit on the main thread; the arguments are
+/// ignored and only mutex-guarded Rust state is touched.
+unsafe extern "C-unwind" fn application_should_terminate(
+    _this: *mut AnyObject,
+    _cmd: Sel,
+    _sender: *mut AnyObject,
+) -> usize {
+    queue_path("app:quit".to_owned());
+    NS_TERMINATE_CANCEL
+}
+
+/// Adds `applicationShouldTerminate:` to winit's existing `NSApplicationDelegate` class without
+/// replacing the delegate instance (winit asserts `delegate.is_kind_of::<ApplicationDelegate>()`
+/// on every event). Re-assigns the delegate while holding a strong reference so AppKit refreshes
+/// its cached selector flags.
+fn install_terminate_hook(app: &NSApplication) -> bool {
+    let Some(delegate) = app.delegate() else {
+        return false;
+    };
+    let obj: &AnyObject = (*delegate).as_ref();
+    let cls: *const AnyClass = obj.class();
+    // SAFETY: `application_should_terminate` matches Objective-C's
+    // `- (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)sender`
+    // (`NSUInteger` = `usize` on 64-bit macOS, encoding `"Q@:@"`). `class_addMethod` is a safe
+    // no-op returning `false` when the class already implements that selector.
+    let imp: Imp = unsafe {
+        std::mem::transmute::<unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject) -> usize, Imp>(
+            application_should_terminate,
+        )
+    };
+    // SAFETY: `cls` is the valid Objective-C class of `app.delegate()`; `imp` and `"Q@:@"` match
+    // `applicationShouldTerminate:`.
+    let added = unsafe {
+        objc2::ffi::class_addMethod(
+            cls.cast_mut(),
+            sel!(applicationShouldTerminate:),
+            imp,
+            c"Q@:@".as_ptr(),
+        )
+        .as_bool()
+    };
+    if added {
+        // Refresh AppKit's cached delegate selector flags while keeping `delegate` strongly alive.
+        app.setDelegate(None);
+        app.setDelegate(Some(&delegate));
+    }
+    added
 }
 
 /// Takes the clicked paths since the last call.
@@ -190,7 +276,9 @@ pub(crate) fn install(menus: &[NativeMenu], wake: Option<Wake>) -> bool {
         bar.addItem(&top);
     }
     PATHS.with(|cell| *cell.borrow_mut() = paths);
-    NSApplication::sharedApplication(mtm).setMainMenu(Some(&bar));
+    let app = NSApplication::sharedApplication(mtm);
+    app.setMainMenu(Some(&bar));
+    let _ = install_terminate_hook(&app);
     // A menu item does not retain its target: the target lives for the rest of the process.
     std::mem::forget(target);
     true

@@ -16,13 +16,15 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 use regia_viewer_pack::cook::{self, CookOptions};
 use regia_viewer_pack::standin;
 use serde_json::Value;
+
+#[path = "common/cdp.rs"]
+mod cdp;
 
 const SMOKE_PAGE: &str = include_str!("smoke.html");
 /// The demo page `regia viewer standin --pack` writes; the test proves it really drives this player.
@@ -48,16 +50,12 @@ await report(r);
 </script>"##;
 const WATCHDOG: Duration = Duration::from_secs(600);
 
+// Share the canonical helper without importing the full native engine into the lean wasm harness.
+#[path = "../../regia_test_utils/src/temp.rs"]
+pub mod regia_test_utils;
+
 fn temp_dir(tag: &str) -> PathBuf {
-    static N: AtomicU32 = AtomicU32::new(0);
-    let d = std::env::temp_dir().join(format!(
-        "regia-web-{tag}-{}-{}",
-        std::process::id(),
-        N.fetch_add(1, Ordering::Relaxed)
-    ));
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).expect("temp dir");
-    d
+    regia_test_utils::unique_temp_dir(tag)
 }
 
 fn find_chrome() -> Option<PathBuf> {
@@ -91,6 +89,7 @@ struct Site {
     damaged: PathBuf,
     evidence: Option<PathBuf>,
     result: Mutex<Option<mpsc::Sender<String>>>,
+    requests: Mutex<BTreeMap<String, usize>>,
 }
 
 fn respond(stream: &mut TcpStream, status: &str, kind: &str, body: &[u8]) {
@@ -107,6 +106,8 @@ fn kind_of(path: &str) -> &'static str {
         Some("js") => "text/javascript",
         Some("wasm") => "application/wasm",
         Some("json") => "application/json",
+        Some("webmanifest") => "application/manifest+json",
+        Some("png") => "image/png",
         Some("html") => "text/html",
         _ => "application/octet-stream",
     }
@@ -157,7 +158,23 @@ fn handle(mut stream: TcpStream, site: &Site) {
     let mut words = head.split_whitespace();
     let method = words.next().unwrap_or("");
     let target = words.next().unwrap_or("").split('?').next().unwrap_or("");
+    if method == "GET" {
+        *site
+            .requests
+            .lock()
+            .expect("request counters")
+            .entry(target.to_owned())
+            .or_default() += 1;
+    }
     match (method, target) {
+        ("GET", t) if t.starts_with("/pwa/") => {
+            let rel = &t["/pwa/".len()..];
+            serve_file(
+                &mut stream,
+                &site.packages.parent().expect("site root").join("pwa"),
+                if rel.is_empty() { "index.html" } else { rel },
+            );
+        }
         ("GET", "/smoke.html") => respond(&mut stream, "200 OK", "text/html", SMOKE_PAGE.as_bytes()),
         ("GET", "/demo/index.html") => {
             let page = DEMO_PAGE.replace("</body>", &format!("{DEMO_PROBE}</body>"));
@@ -256,6 +273,7 @@ fn run_browser(chrome: &Path, site: &Arc<Site>, port: u16, query: &str, flags: &
         .arg(format!("--user-data-dir={}", profile.display()))
         .env_remove("VK_ICD_FILENAMES")
         .env_remove("VK_DRIVER_FILES")
+        .env_remove("VK_LOADER_DRIVERS_SELECT")
         .args(flags)
         .arg(format!("http://127.0.0.1:{port}/{query}"));
     run_page(command, site, &profile, query)
@@ -359,6 +377,7 @@ fn stand_up_site(dist: PathBuf) -> (Arc<Site>, u16, String, PathBuf) {
         damaged,
         evidence,
         result: Mutex::new(None),
+        requests: Mutex::new(BTreeMap::new()),
     });
     let port = start_site(site.clone());
     (site, port, product, root)
@@ -665,4 +684,484 @@ fn on_a_phone() {
     let text = got.expect("the page reported back");
     let results: Vec<Value> = serde_json::from_str(&text).expect("JSON");
     assert_all(&format!("phone {backend}"), &results);
+}
+
+const PWA_READY: &str = r#"new Promise((resolve,reject)=>{
+  const check=()=>{
+    if(!['http:','https:'].includes(location.protocol))return reject(new Error('viewer navigation did not reach the static application'));
+    if(window.regiaReady)return resolve(true);
+    const error=document.querySelector('[data-regia-startup-error]');
+    if(error)return reject(new Error(error.textContent));
+    requestAnimationFrame(check);
+  };check();
+})"#;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PwaCase {
+    Offline,
+    Update,
+    FailedInstall,
+    BootstrapOom,
+    BootstrapDamaged,
+    DamagedCache,
+    FallbackRetry,
+    TooNew,
+}
+
+fn pwa_browser(case: PwaCase) {
+    let required = std::env::var("REGIA_JW_REQUIRE_BROWSER").as_deref() == Ok("1");
+    let (Some(dist), Some(chrome)) = (
+        std::env::var("REGIA_WEB_DIST").ok().map(PathBuf::from),
+        find_chrome(),
+    ) else {
+        assert!(!required, "PWA browser test needs REGIA_WEB_DIST and Chromium");
+        println!("skipped: PWA browser test needs REGIA_WEB_DIST and Chromium");
+        return;
+    };
+    let (site, port, product, root) = stand_up_site(dist.clone());
+    let app = root.join("pwa");
+    std::fs::create_dir_all(&app).expect("app");
+    for entry in std::fs::read_dir(site.packages.join(&product))
+        .expect("package")
+        .flatten()
+    {
+        if entry.path().is_file() {
+            std::fs::copy(entry.path(), app.join(entry.file_name())).expect("fixture copy");
+        }
+    }
+    let player = if matches!(case, PwaCase::BootstrapOom | PwaCase::BootstrapDamaged) {
+        let player = root.join("bootstrap-oom-player");
+        std::fs::create_dir_all(&player).expect("fake player");
+        std::fs::copy(dist.join("regia_web_bg.wasm"), player.join("regia_web_bg.wasm"))
+            .expect("wasm fixture");
+        if case == PwaCase::BootstrapOom {
+            std::fs::write(
+                player.join("regia_web.js"),
+                b"export default async function(){new WebAssembly.Memory({initial:1,maximum:1}).grow(1);}",
+            )
+            .expect("memory.grow refusal fixture");
+        } else {
+            std::fs::copy(dist.join("regia_web.js"), player.join("regia_web.js")).expect("glue fixture");
+            std::fs::write(player.join("regia_web_bg.wasm"), b"damaged wasm")
+                .expect("damaged module fixture");
+        }
+        player
+    } else {
+        dist.clone()
+    };
+    let studio = if case == PwaCase::Offline {
+        let studio = root.join("offline-studio");
+        std::fs::create_dir_all(&studio).expect("studio fixture");
+        std::fs::write(
+            studio.join("env.renv"),
+            regia_viewer::BakedEnv::studio_default().to_bytes(),
+        )
+        .expect("studio environment");
+        Some(studio)
+    } else {
+        None
+    };
+    regia_viewer_pack::pwa::write(&app, &player, studio.as_deref()).expect("PWA output");
+    if case == PwaCase::FailedInstall {
+        std::fs::remove_file(app.join("icon-512.png")).expect("broken cache install");
+    }
+    if case == PwaCase::TooNew {
+        // A package cooked by a newer build: the shell installs, then the player refuses to open it.
+        let path = app.join("manifest.json");
+        let mut manifest: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).expect("manifest")).expect("manifest JSON");
+        manifest["format_version"] = serde_json::json!(99);
+        std::fs::write(&path, serde_json::to_vec(&manifest).expect("manifest bytes"))
+            .expect("too-new manifest");
+    }
+    let mut browser = cdp::Chrome::launch(&chrome);
+    browser.call(
+        "Network.setCacheDisabled",
+        serde_json::json!({"cacheDisabled":true}),
+    );
+    browser.call("Page.addScriptToEvaluateOnNewDocument",serde_json::json!({"source":"window.startupErrors=[];document.addEventListener('regia-error',e=>window.startupErrors.push(e.detail),true);"}));
+    let entry = if case == PwaCase::FallbackRetry {
+        "startup-error.html"
+    } else {
+        "index.html"
+    };
+    browser.navigate(&format!("http://127.0.0.1:{port}/pwa/{entry}"));
+    if case == PwaCase::FallbackRetry {
+        browser.events_clear_for_reload();
+        browser.eval("document.querySelector('button').click();void 0");
+        browser.loaded();
+        assert_eq!(
+            browser.eval(PWA_READY),
+            true,
+            "the standalone failure page returns to the viewer"
+        );
+        drop(browser);
+        std::fs::remove_dir_all(root).expect("cleanup");
+        return;
+    }
+    if matches!(
+        case,
+        PwaCase::FailedInstall | PwaCase::BootstrapOom | PwaCase::BootstrapDamaged | PwaCase::TooNew
+    ) {
+        let expected = match case {
+            PwaCase::BootstrapOom => "out_of_memory",
+            PwaCase::BootstrapDamaged => "package_damaged",
+            PwaCase::TooNew => "package_version_unsupported",
+            _ => "fetch_failed",
+        };
+        assert_eq!(browser.eval("new Promise(resolve=>{const check=()=>{const error=document.querySelector('[data-regia-startup-error]');if(error)resolve(error.dataset.regiaStartupError);else requestAnimationFrame(check);};check();})"),expected);
+        let errors = browser.eval("window.startupErrors");
+        assert_eq!(
+            errors.as_array().expect("errors").len(),
+            1,
+            "bootstrap reports once"
+        );
+        assert_eq!(errors[0]["code"], expected);
+        if case == PwaCase::TooNew {
+            let english = |key: &str| {
+                regia_viewer_pack::STARTUP_MESSAGES
+                    .lines()
+                    .find_map(|line| line.strip_prefix(key)?.strip_prefix(" = "))
+                    .expect("English message")
+                    .to_owned()
+            };
+            let banner = browser.eval("document.querySelector('[data-regia-startup-error] p').textContent");
+            assert_eq!(banner, english("viewer-startup-package-version-unsupported"));
+            assert_ne!(
+                banner,
+                english("viewer-startup-fetch-failed"),
+                "not the download message"
+            );
+        }
+        if case == PwaCase::FailedInstall {
+            assert!(
+                browser
+                    .eval("caches.keys()")
+                    .as_array()
+                    .expect("cache names")
+                    .is_empty(),
+                "failed generation deleted"
+            );
+        }
+        drop(browser);
+        std::fs::remove_dir_all(root).expect("cleanup");
+        return;
+    }
+    assert_eq!(browser.eval(PWA_READY), true, "first online visit ready");
+    assert_eq!(browser.eval("(async()=>{await navigator.serviceWorker.ready;if(!navigator.serviceWorker.controller)await new Promise(r=>navigator.serviceWorker.addEventListener('controllerchange',r,{once:true}));return true;})()"), true);
+    if case == PwaCase::DamagedCache {
+        assert_eq!(browser.eval("(async()=>{const cache=await caches.open((await caches.keys())[0]);const key=(await cache.keys()).find(r=>new URL(r.url).pathname.endsWith('/recipe.json'));await cache.put(key,new Response('damaged',{headers:{'Content-Type':'application/json'}}));return true;})()"),true);
+        browser.events_clear_for_reload();
+        browser.call("Page.reload", serde_json::json!({}));
+        browser.loaded();
+        assert_eq!(browser.eval("new Promise(resolve=>{const check=()=>{const e=document.querySelector('[data-regia-startup-error]');if(e)resolve(e.dataset.regiaStartupError);else requestAnimationFrame(check);};check();})"),"package_damaged");
+        let before = site
+            .requests
+            .lock()
+            .expect("counts")
+            .get("/pwa/recipe.json")
+            .copied()
+            .unwrap_or(0);
+        browser.events_clear_for_reload();
+        browser.eval("document.querySelector('[data-regia-startup-error] button').click();void 0");
+        browser.loaded();
+        assert_eq!(
+            browser.eval(PWA_READY),
+            true,
+            "Retry repaired damaged cached bytes"
+        );
+        assert_eq!(
+            site.requests
+                .lock()
+                .expect("counts")
+                .get("/pwa/recipe.json")
+                .copied()
+                .unwrap_or(0)
+                - before,
+            1
+        );
+        drop(browser);
+        std::fs::remove_dir_all(root).expect("cleanup");
+        return;
+    }
+    if case == PwaCase::Update {
+        let old = browser.eval("caches.keys()");
+        let file = app.join("recipe.json");
+        let mut bytes = std::fs::read(&file).expect("recipe");
+        bytes.push(b'\n');
+        // Repack identical semantic JSON with changed source bytes and a new package hash, without touching
+        // the frozen format's shape. Publish each file atomically, the manifest last.
+        let tmp = file.with_extension("tmp");
+        std::fs::write(&tmp, &bytes).expect("changed recipe");
+        std::fs::rename(tmp, &file).expect("publish recipe");
+        let mut manifest: Value =
+            serde_json::from_slice(&std::fs::read(app.join("manifest.json")).expect("manifest"))
+                .expect("JSON");
+        let mut files = regia_viewer_pack::read_dir(&site.packages.join(&product))
+            .expect("original")
+            .manifest
+            .files;
+        let entry = files
+            .iter_mut()
+            .find(|file| file.path == "recipe.json")
+            .expect("recipe entry");
+        entry.bytes = bytes.len() as u64;
+        entry.blake3 = regia_viewer_pack::blake3_hex(&bytes);
+        manifest["files"] = serde_json::to_value(&files).expect("files");
+        manifest["package_hash"] = serde_json::json!(regia_viewer_pack::package_hash(&files));
+        let tmp = app.join("manifest.tmp");
+        std::fs::write(&tmp, serde_json::to_vec(&manifest).expect("manifest JSON")).expect("write");
+        std::fs::rename(tmp, app.join("manifest.json")).expect("publish manifest");
+        let before = site
+            .requests
+            .lock()
+            .expect("counts")
+            .get("/pwa/recipe.json")
+            .copied()
+            .unwrap_or(0);
+        regia_viewer_pack::pwa::write(&app, &dist, None).expect("repack PWA");
+        // The shell reloads when the new worker controls it. Wait for a concrete browser load event.
+        browser.call("Runtime.evaluate", serde_json::json!({"expression":"navigator.serviceWorker.getRegistration().then(r=>r.update());void 0"}));
+        browser.loaded();
+        assert_eq!(browser.eval(PWA_READY), true, "updated viewer ready");
+        let new = browser.eval("caches.keys()");
+        assert_ne!(old, new, "new hash installed");
+        assert_eq!(
+            new.as_array().expect("caches").len(),
+            1,
+            "old scope cache deleted"
+        );
+        assert_eq!(
+            site.requests
+                .lock()
+                .expect("counts")
+                .get("/pwa/recipe.json")
+                .copied()
+                .unwrap_or(0)
+                - before,
+            1,
+            "changed bytes fetched once"
+        );
+    } else {
+        let before: BTreeMap<_, _> = site
+            .requests
+            .lock()
+            .expect("counts")
+            .iter()
+            .filter(|(path, _)| path.starts_with("/pwa/"))
+            .map(|(path, count)| (path.clone(), *count))
+            .collect();
+        browser.offline(true);
+        browser.events_clear_for_reload();
+        browser.call("Page.reload", serde_json::json!({}));
+        browser.loaded();
+        assert_eq!(browser.eval(PWA_READY), true, "offline return visit ready");
+        assert_eq!(
+            site.requests
+                .lock()
+                .expect("counts")
+                .iter()
+                .filter(|(path, _)| path.starts_with("/pwa/"))
+                .map(|(path, count)| (path.clone(), *count))
+                .collect::<BTreeMap<_, _>>(),
+            before,
+            "zero requests reached the network"
+        );
+    }
+    drop(browser);
+    std::fs::remove_dir_all(root).expect("cleanup");
+}
+
+#[test]
+fn viewer_pwa_offline_return_visit() {
+    pwa_browser(PwaCase::Offline);
+}
+
+#[test]
+fn viewer_pwa_new_hash_replaces() {
+    pwa_browser(PwaCase::Update);
+}
+
+#[test]
+fn viewer_oom_code() {
+    let required = std::env::var("REGIA_JW_REQUIRE_BROWSER").as_deref() == Ok("1");
+    let (Some(dist), Some(chrome)) = (
+        std::env::var("REGIA_WEB_DIST").ok().map(PathBuf::from),
+        find_chrome(),
+    ) else {
+        assert!(
+            !required,
+            "OOM browser test requires wasm built with --features test-hooks and Chromium"
+        );
+        return;
+    };
+    let (site, port, _, root) = stand_up_site(dist);
+    let results = run_browser(&chrome, &site, port, "smoke.html?oom=1", &["--disable-gpu"]);
+    assert_all("viewer_oom_code", &results);
+    std::fs::remove_dir_all(root).expect("cleanup");
+}
+
+fn overlay_browser(damaged: bool, disabled: bool, translated: bool) {
+    let required = std::env::var("REGIA_JW_REQUIRE_BROWSER").as_deref() == Ok("1");
+    let (Some(dist), Some(chrome)) = (
+        std::env::var("REGIA_WEB_DIST").ok().map(PathBuf::from),
+        find_chrome(),
+    ) else {
+        assert!(!required, "overlay test requires browser and wasm build");
+        return;
+    };
+    let (site, port, _, root) = stand_up_site(dist);
+    let (query, flags) = if damaged {
+        (
+            "smoke.html?backend=webgl2&damageOnly=1",
+            vec![
+                "--use-gl=angle",
+                "--use-angle=swiftshader",
+                "--enable-unsafe-swiftshader",
+                "--ignore-gpu-blocklist",
+            ],
+        )
+    } else {
+        (
+            if disabled {
+                "smoke.html?backend=auto&expect=none&noOverlay=1"
+            } else if translated {
+                "smoke.html?backend=auto&expect=none&translated=1"
+            } else {
+                "smoke.html?backend=auto&expect=none"
+            },
+            vec![
+                "--disable-gpu",
+                "--disable-software-rasterizer",
+                "--disable-webgl",
+                "--disable-webgl2",
+                "--disable-features=WebGPU",
+            ],
+        )
+    };
+    let results = run_browser(&chrome, &site, port, query, &flags);
+    assert_all(query, &results);
+    std::fs::remove_dir_all(root).expect("cleanup");
+}
+
+#[test]
+fn viewer_overlay_no_gpu() {
+    overlay_browser(false, false, false);
+}
+
+#[test]
+fn viewer_overlay_damaged_package() {
+    overlay_browser(true, false, false);
+}
+
+#[test]
+fn viewer_overlay_disabled_keeps_event() {
+    overlay_browser(false, true, false);
+}
+
+#[test]
+fn viewer_overlay_touch_retry() {
+    let required = std::env::var("REGIA_JW_REQUIRE_BROWSER").as_deref() == Ok("1");
+    let (Some(dist), Some(chrome)) = (
+        std::env::var("REGIA_WEB_DIST").ok().map(PathBuf::from),
+        find_chrome(),
+    ) else {
+        assert!(!required, "touch overlay test needs wasm and Chromium");
+        return;
+    };
+    let (site, port, _, root) = stand_up_site(dist);
+    let mut browser = cdp::Chrome::launch_with(
+        &chrome,
+        &[
+            "--disable-gpu",
+            "--disable-software-rasterizer",
+            "--disable-webgl",
+            "--disable-webgl2",
+            "--disable-features=WebGPU",
+        ],
+    );
+    browser.call(
+        "Emulation.setTouchEmulationEnabled",
+        serde_json::json!({"enabled":true}),
+    );
+    browser.navigate(&format!(
+        "http://127.0.0.1:{port}/smoke.html?backend=auto&expect=none"
+    ));
+    let button=browser.eval(r#"new Promise(resolve=>{const check=()=>{const button=document.querySelector('[data-regia-startup-error] button');if(button){const r=button.getBoundingClientRect();resolve({x:r.x+r.width/2,y:r.y+r.height/2,width:r.width,height:r.height});}else requestAnimationFrame(check);};check();})"#);
+    assert!(
+        button["width"].as_f64().expect("width") >= 44.0
+            && button["height"].as_f64().expect("height") >= 44.0
+    );
+    if let Some(dir) = &site.evidence {
+        let screenshot = browser.call("Page.captureScreenshot", serde_json::json!({"format":"png"}));
+        let url = format!(
+            "data:image/png;base64,{}",
+            screenshot["data"].as_str().expect("screenshot")
+        );
+        save_data_url(&dir.join("viewer-overlay-touch.png"), url.as_bytes());
+    }
+    let before = site
+        .requests
+        .lock()
+        .expect("counts")
+        .get("/smoke.html")
+        .copied()
+        .unwrap_or(0);
+    browser.events_clear_for_reload();
+    browser.call(
+        "Input.dispatchTouchEvent",
+        serde_json::json!({"type":"touchStart","touchPoints":[{"x":button["x"],"y":button["y"]}]}),
+    );
+    browser.call(
+        "Input.dispatchTouchEvent",
+        serde_json::json!({"type":"touchEnd","touchPoints":[]}),
+    );
+    browser.loaded();
+    assert_eq!(
+        site.requests
+            .lock()
+            .expect("counts")
+            .get("/smoke.html")
+            .copied()
+            .unwrap_or(0),
+        before + 1,
+        "a real touch activates Retry and reloads"
+    );
+    drop(browser);
+    std::fs::remove_dir_all(root).expect("cleanup");
+}
+
+#[test]
+fn viewer_overlay_translation_is_text() {
+    overlay_browser(false, false, true);
+}
+
+#[test]
+fn viewer_pwa_failed_install_shows_error() {
+    pwa_browser(PwaCase::FailedInstall);
+}
+
+#[test]
+fn viewer_bootstrap_memory_grow_failure_is_coded() {
+    pwa_browser(PwaCase::BootstrapOom);
+}
+
+#[test]
+fn viewer_pwa_retry_repairs_damaged_cache() {
+    pwa_browser(PwaCase::DamagedCache);
+}
+
+#[test]
+fn viewer_bootstrap_damaged_wasm_is_coded() {
+    pwa_browser(PwaCase::BootstrapDamaged);
+}
+
+#[test]
+fn viewer_fallback_retry_opens_the_viewer() {
+    pwa_browser(PwaCase::FallbackRetry);
+}
+
+#[test]
+fn viewer_pwa_too_new_package_is_coded() {
+    pwa_browser(PwaCase::TooNew);
 }

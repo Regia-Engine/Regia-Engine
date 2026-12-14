@@ -29,7 +29,7 @@ use regia_scene::streaming::{
 use thiserror::Error;
 
 use crate::format::{CellBlob, CellRecord, WorldFormatError, WorldIndex};
-use crate::source::{CancelToken, CellOutcome, CellResult, CellSink, CellSource, Ticket};
+use crate::source::{CancelToken, CellOutcome, CellResult, CellSink, CellSource, DecodeCount, Ticket};
 
 /// The most sources and pins at once (spec 78 § 7.2), the limit of the stateless planner method too.
 pub const MAX_STREAM_SOURCES: usize = 64;
@@ -783,6 +783,8 @@ pub struct WorldStreaming {
     timing: StreamTiming,
     tx: Sender<CellResult>,
     rx: Receiver<CellResult>,
+    /// Decodes of this runtime's reads still running on the compute pool.
+    decodes: Arc<DecodeCount>,
     log: Log,
     /// Results that arrived before their step (lockstep).
     arrived: HashMap<Ticket, CellOutcome>,
@@ -916,6 +918,7 @@ impl Default for WorldStreaming {
             timing: StreamTiming::default(),
             tx,
             rx,
+            decodes: Arc::default(),
             log: Log::default(),
             arrived: HashMap::new(),
             issued: VecDeque::new(),
@@ -1591,6 +1594,11 @@ impl WorldStreaming {
             }
         }
         if timing == StreamTiming::Async {
+            // A result already on the channel was held back as much as one in `arrived`: it joins
+            // the issue order instead of landing later in channel order.
+            while let Ok(result) = self.rx.try_recv() {
+                self.arrived.insert(result.ticket, result.outcome);
+            }
             // Reads the old order held back land the async way, in the order they were issued,
             // then any others by (level, cell, generation). `arrived` is a hash map: draining it
             // directly accepted them in a per-process order, so which cell went live first and
@@ -1611,6 +1619,16 @@ impl WorldStreaming {
         self.replay_due.clear();
         self.replay_release.clear();
         self.timing = timing;
+    }
+
+    /// Blocks until every cell decode this runtime started on the compute pool has put its result
+    /// on the runtime's channel, or `cap` passes; returns whether they all did. The next step's
+    /// completion then sees every read whose bytes arrived before this call, so async timing
+    /// applies a read after a fixed number of steps instead of whenever the shared pool got to
+    /// it. Reads a source still holds are not waited for. For tests and harnesses that need
+    /// repeatable async runs; a game never needs to call it.
+    pub fn wait_for_decodes(&self, cap: Duration) -> bool {
+        self.decodes.wait_idle(cap)
     }
 
     /// The timing mode.
@@ -2548,7 +2566,14 @@ impl WorldStreaming {
                         stalled: false,
                     });
                 }
-                let sink = CellSink::new(self.tx.clone(), ticket, blob, hash, cancel.clone());
+                let sink = CellSink::new(
+                    self.tx.clone(),
+                    ticket,
+                    blob,
+                    hash,
+                    cancel.clone(),
+                    Arc::clone(&self.decodes),
+                );
                 level.source.read(blob, ticket, cancel, sink);
             }
         }

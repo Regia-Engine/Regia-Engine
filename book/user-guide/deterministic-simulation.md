@@ -149,8 +149,13 @@ finding line or immediately above it. A reasonless waiver fails with `allow_with
 keeps the original finding. Files copied as-is use an exact-line `[[pin]]` row in the closure
 policy; never change their bytes just to insert a comment.
 
+After the text pass, the engine closure scan lints rustc's typed tree of every closure crate
+([the typed pass](../agents/det-scan-typed.md), ADR-11128): a float `a.max(b)` on a line with no float
+token, a token a macro wrote, a generated file and a definition an import hid are findings too. The
+external scan of a game's tree stays a text scan.
+
 Use the lockstep `clippy.toml` too: it resolves std methods and types through imports. Scanner
-waivers and clippy expectations are separate reviews. Neither source scanning nor clippy proves
+waivers and clippy expectations are separate reviews. Neither the scan nor clippy proves
 determinism: run the same recorded inputs and numerical pins on every supported platform.
 
 ## Hover hulls from user content

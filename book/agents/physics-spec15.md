@@ -71,3 +71,14 @@ drives it over this protocol.
 { "method": "play.step", "params": { "frames": 3 } }
 { "method": "physics.debug_draw", "params": {} }
 ```
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+physics.material_check {"ron": "(format_version: 1, name: \"ice\", friction: 0.02)"}
+physics.material_register {"ron": "(format_version: 1, name: \"ice\", friction: 0.02)"}
+physics.parented_bodies
+```

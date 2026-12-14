@@ -3,7 +3,7 @@
 //! (`editor_prefs.ron`), `editor.keymap` (`editor_keymap.ron`) and `editor.layout`
 //! (`editor_layout.ron`); since ADR-7902 also `editor.window_state` (`editor_window_state.ron`),
 //! `editor.inspector_pins` (`inspector_pins.ron`), `editor.profile` (`.editor_profile.ron`),
-//! `editor.view_state` (`.regia/editor_view.ron`), `editor.snap_steps` (`.regia/viewport_snap.ron`), `editor.saved_searches` (`saved_searches.ron`), `editor.theme` (`themes/<name>.editor_theme.ron`) and `editor.panel` (`*.editorpanel.ron`, ADR-8189),
+//! `editor.view_state` (`.regia/editor_view.ron`), `editor.snap_steps` (`.regia/viewport_snap.ron`), `editor.saved_searches` (`saved_searches.ron`), `editor.render_layers` (`config/render_layers.ron`, ADR-13580), `editor.theme` (`themes/<name>.editor_theme.ron`) and `editor.panel` (`*.editorpanel.ron`, ADR-8189),
 //! the fuzz coverage of those frozen formats (`COVERED_ELSEWHERE` in `regia_agent`'s fuzz test). Each loader parses, consumes (validates every value; builds the dock for a
 //! layout) and re-encodes, so `fuzz.run` checks the round-trip property on them. The editor adds
 //! them to the agent's `FuzzTargetExtensions` beside the importer targets (`crate::import_fuzz`).
@@ -190,6 +190,22 @@ fn saved_searches_load(text: &str) -> Result<String, String> {
     Ok(crate::saved_searches::to_text(&read.searches, &read.favorites))
 }
 
+fn render_layers_fixture() -> String {
+    r#"(
+    format_version: 1,
+    layers: [
+        (bit: 0, name: "World"),
+        (bit: 3, name: "Interior"),
+    ],
+)"#
+    .to_owned()
+}
+
+fn render_layers_load(text: &str) -> Result<String, String> {
+    let read = crate::render_layers::parse(text).map_err(|e| e.to_string())?;
+    Ok(crate::render_layers::to_text(&read))
+}
+
 fn theme_fixture() -> String {
     r##"(
     format_version: 1,
@@ -235,8 +251,8 @@ fn text_target(
     }
 }
 
-/// The eleven targets.
-pub fn targets() -> [FuzzTarget; 11] {
+/// The twelve targets.
+pub fn targets() -> [FuzzTarget; 12] {
     [
         FuzzTarget {
             name: "editor.prefs",
@@ -303,6 +319,12 @@ pub fn targets() -> [FuzzTarget; 11] {
             crate::saved_searches::SAVED_SEARCHES_FORMAT_VERSION,
             saved_searches_fixture,
             saved_searches_load,
+        ),
+        text_target(
+            "editor.render_layers",
+            crate::render_layers::RENDER_LAYERS_FORMAT_VERSION,
+            render_layers_fixture,
+            render_layers_load,
         ),
         text_target(
             "editor.theme",

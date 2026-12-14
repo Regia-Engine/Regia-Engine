@@ -454,6 +454,12 @@ pub struct NetClient<G: NetGame, S: DatagramSocket> {
     /// When the game last handed this client an input (`send_input`), for the idle check of
     /// the quality grade (ADR-10518).
     last_input_ms: Option<u64>,
+    /// The wire 7 class the server's accept gave this client (N-27, ADR-11576).
+    class: crate::handshake::ConnectionClass,
+    /// Inputs [`NetClient::send_input`] held back because this client is a spectator.
+    inputs_withheld: u64,
+    /// Whether a spectator's input is held back ([`NetClient::set_spectator_input_withheld`]).
+    withhold_spectator_input: bool,
     /// The loss-aware copy count of the last input send (ADR-8312).
     input_copies: u8,
     /// Input redundancy held to what the uplink carries (ADR-11022).
@@ -573,6 +579,7 @@ impl<G: NetGame, S: DatagramSocket> NetClient<G, S> {
             server,
             inputs: InputHistory::new(config.input_redundancy),
             conditioner: NetConditioner::new(config.conditioner.clone()),
+            class: crate::handshake::ConnectionClass::for_role(config.role),
             config,
             join_data,
             client_nonce,
@@ -608,6 +615,8 @@ impl<G: NetGame, S: DatagramSocket> NetClient<G, S> {
             last_due_tick: None,
             late_spells: 0,
             last_input_ms: None,
+            inputs_withheld: 0,
+            withhold_spectator_input: true,
             input_copies: 0,
             uplink_trim: crate::tick::UplinkTrim::default(),
             input_cadence: crate::tick::InputCadence::default(),
@@ -830,6 +839,27 @@ impl<G: NetGame, S: DatagramSocket> NetClient<G, S> {
         self.totals
     }
 
+    /// The wire 7 class the server's accept gave this client (N-27, ADR-11576): a player, or a
+    /// spectator and the delay its feed runs at. Before the accept, the class of the configured
+    /// role with no delay.
+    pub fn class(&self) -> crate::handshake::ConnectionClass {
+        self.class
+    }
+
+    /// Inputs [`Self::send_input`] held back because this client is a spectator (N-27,
+    /// ADR-11576).
+    pub fn inputs_withheld(&self) -> u64 {
+        self.inputs_withheld
+    }
+
+    /// Whether [`Self::send_input`] holds a spectator's input back: on from the start (N-27,
+    /// ADR-11576). Off, a spectator's input is sent the way a client of another build, or a
+    /// modified one, sends it, and the server refuses, scores and names it (`spectator_input`,
+    /// ADR-7984); the tests of that defense turn it off. A game leaves it on.
+    pub fn set_spectator_input_withheld(&mut self, withhold: bool) {
+        self.withhold_spectator_input = withhold;
+    }
+
     /// Replaces the outbound conditioner configuration.
     pub fn set_conditioner(&mut self, config: ConditionerConfig) {
         self.conditioner.set_config(config);
@@ -854,6 +884,16 @@ impl<G: NetGame, S: DatagramSocket> NetClient<G, S> {
     /// (ADR-10096), so the estimate is on the server's tick from the first frame on any path.
     pub fn estimated_server_tick(&self, now_ms: u64) -> u64 {
         self.clock.as_ref().map_or(0, |c| c.tick(now_ms))
+    }
+
+    /// Restarts the tick estimate after a multiplayer pause (spec 124 § 7.5 item 3, ADR-11890
+    /// item 9): the server steps `resume_tick` (the agreed tick plus one) at local `now_ms`, the
+    /// resume instant of the countdown. A new epoch: the tick samples go, the round trip stays,
+    /// and it is not counted in [`NetClient::clock_resyncs`]. Does nothing before the first sync.
+    pub fn reanchor_clock(&mut self, resume_tick: u64, now_ms: u64) {
+        if let Some(clock) = self.clock.as_mut() {
+            clock.reanchor(resume_tick, now_ms);
+        }
     }
 
     /// Times the tick estimate stepped forward over 8 ticks instead of slewing (a resync, spec
@@ -1052,8 +1092,22 @@ impl<G: NetGame, S: DatagramSocket> NetClient<G, S> {
     /// channel instead (`tick u64 | input`, at most [`crate::tick::MAX_RELIABLE_INPUT_BYTES`]
     /// encoded bytes): on loss it arrives a resend later, but intact and on its tick. A send that
     /// fails leaves the history as it was, so one refused input never blocks the next.
+    ///
+    /// A spectator sends no gameplay input (wire 7 N-27, ADR-11576): for a client that joined as
+    /// [`PeerRole::Spectator`], or that the server's accept classed as one, the input is held back,
+    /// nothing is queued and [`Self::inputs_withheld`] counts it; the call still returns `Ok` once
+    /// connected, so a game loop shared by players and spectators needs no branch.
     pub fn send_input(&mut self, tick: u64, input: G::Input) -> Result<(), SendError> {
         let _span = tracing::trace_span!("regia_net::client_send_input").entered();
+        if self.withhold_spectator_input
+            && (self.config.role == PeerRole::Spectator || self.class.role() == PeerRole::Spectator)
+        {
+            if self.conn.is_none() {
+                return Err(SendError::NotConnected);
+            }
+            self.inputs_withheld += 1;
+            return Ok(());
+        }
         self.last_input_ms = Some(self.now_ms);
         let header_bytes = self.header_bytes();
         if self.capture.is_some()
@@ -2336,6 +2390,7 @@ impl<G: NetGame, S: DatagramSocket> NetClient<G, S> {
         });
         self.token = acc.session_token;
         self.ticket = acc.resume_ticket;
+        self.class = acc.class;
         // The ticket is opaque here; the PSK is this link's own (never sent, ADR-8858 A7).
         self.resumption = match (&self.keys, acc.resumption) {
             (ClientKeys::Sealed(link), Some(ticket)) => {
@@ -2907,6 +2962,7 @@ impl<G: NetGame, S: DatagramSocket> NetClient<G, S> {
             socket: self.socket.socket_report(),
             resume_refusals: std::collections::BTreeMap::new(),
             quality: self.quality(),
+            spectators: None,
         }
     }
 

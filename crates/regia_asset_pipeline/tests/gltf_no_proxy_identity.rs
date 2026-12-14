@@ -3,7 +3,9 @@
 //! every output (the primary mesh, each sub-asset's path, id, type, payload and dependencies, and the
 //! `.meta` entries) is pinned. The pin was taken before ADR-2341 with this same file, which uses
 //! no API that ADR added. Re-pinned when cooked models gained their node table (cooked-model v2,
-//! ADR-13214): the model sub-asset's payload carries it; the vertices are unchanged.
+//! ADR-13214): the model sub-asset's payload carries it; the vertices are unchanged. Re-pinned
+//! when the importer began writing the read-only model prefab (`prefab/model`, ADR-12509 (5)): one
+//! more sub-asset and `.meta` entry; every earlier output is unchanged.
 
 #[path = "support/collision_glb.rs"]
 mod collision_glb;
@@ -12,8 +14,9 @@ use collision_glb::{Node, cuboid, glb, octahedron};
 use regia_asset::AssetId;
 use regia_asset_pipeline::{Forward, TextureCookQuality, import_gltf_glb_bytes};
 
-/// The digest of the import of a two-mesh prop with a socket and no proxies (cooked-model v2).
-const PINNED: &str = "67c646e3f1fcdf38efbf750d344664cc466cac299cbd423786eb9571f2e468fa/f5e4baa735bfee1ea69e1fcbe92181f411238f472058be8d35e8a3d7bb5cfa47";
+/// The digest of the import of a two-mesh prop with a socket and no proxies (cooked-model v2, with
+/// the model prefab).
+const PINNED: &str = "e59910430532a2ca41a54d130bf7f79bfa56f0ca1ef652600405398f33770d4b/ef00192fe18c7182390d92157b52482f612be78db36421e7b20f906ca1cd7f74";
 
 fn digest(forward: Forward) -> String {
     let bytes = glb(&[

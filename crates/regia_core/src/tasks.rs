@@ -18,7 +18,9 @@
 //! in `index`; the frame profiler and Tracy then see the work on the pool threads (ADR-1378).
 //! [`spawn`] and [`spawn_io`] run their future inside an `async_task` or `io_task` span (entered on
 //! every poll), parented and named the same way. Inside [`scope`] each spawned task opens its own
-//! span.
+//! span. [`scope`], [`par_chunks`], [`par_chunks_mut`] and [`spawn_compute`] run their tasks in
+//! the caller's flame context (a fresh non-play one when the caller holds none), so pool work a
+//! non-play thread queues during a play frame is not filed under the play context (ADR-11557).
 //!
 //! # Locks
 //!
@@ -199,29 +201,127 @@ pub fn spawn<T: Send + 'static>(future: impl Future<Output = T> + Send + 'static
     AsyncComputePool::get().spawn(tracing::Instrument::instrument(future, span))
 }
 
-/// Spawns an IO future on the [`IoPool`].
+/// Spawns an IO future on the [`IoPool`]. Carries the caller's active flame context when one is
+/// held (for example, a play frame loading assets), leaving unattributed work unfiled (ADR-10212
+/// § 2, ADR-13707).
 pub fn spawn_io<T: Send + 'static>(future: impl Future<Output = T> + Send + 'static) -> Task<T> {
     let caller = tracing::Span::current();
     let of = caller.metadata().map_or("", |m| m.name());
     let span = tracing::info_span!(parent: &caller, "io_task", of);
-    IoPool::get().spawn(tracing::Instrument::instrument(future, span))
+    let flame = crate::profiling::TaskFlameContext::capture_current();
+    IoPool::get().spawn(OptionalFlameContextFuture {
+        flame,
+        inner: Box::pin(tracing::Instrument::instrument(future, span)),
+    })
+}
+
+/// Spawns a future on the [`ComputePool`] carrying the caller's own flame context, or a fresh
+/// non-play flame context when the caller does not hold a play frame context (ADR-11557).
+pub fn spawn_compute<T: Send + 'static>(future: impl Future<Output = T> + Send + 'static) -> Task<T> {
+    let caller = tracing::Span::current();
+    let of = caller.metadata().map_or("", |m| m.name());
+    let span = tracing::info_span!(parent: &caller, "compute_task", of);
+    let flame = crate::profiling::TaskFlameContext::capture_for_compute("compute_task");
+    ComputePool::get().spawn(FlameContextFuture {
+        flame,
+        inner: Box::pin(tracing::Instrument::instrument(future, span)),
+    })
+}
+
+/// Wraps a compute-pool future so every poll runs inside its captured [`crate::profiling::TaskFlameContext`].
+struct FlameContextFuture<F> {
+    flame: crate::profiling::TaskFlameContext,
+    inner: std::pin::Pin<Box<F>>,
+}
+
+impl<F: Future> Future for FlameContextFuture<F> {
+    type Output = F::Output;
+
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        let _guard = self.flame.enter();
+        self.inner.as_mut().poll(cx)
+    }
+}
+
+/// Wraps an IO-pool future so every poll enters the caller's captured flame context when one was
+/// active at spawn time.
+struct OptionalFlameContextFuture<F> {
+    flame: Option<crate::profiling::TaskFlameContext>,
+    inner: std::pin::Pin<Box<F>>,
+}
+
+impl<F: Future> Future for OptionalFlameContextFuture<F> {
+    type Output = F::Output;
+
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        let _guard = self.flame.map(crate::profiling::TaskFlameContext::enter);
+        self.inner.as_mut().poll(cx)
+    }
+}
+
+/// The scope [`scope`] passes to its closure: a [`Scope`] on the [`ComputePool`] that enters the
+/// flame context captured by [`scope`] around every poll of every task it spawns, so pool work a
+/// non-play thread queues during a play frame is not filed under the play context (ADR-11557).
+///
+/// It is `Copy`: a task can move a copy in and spawn children on the same scope.
+pub struct FlameScope<'scope, 'env: 'scope, T> {
+    inner: &'scope Scope<'scope, 'env, T>,
+    flame: crate::profiling::TaskFlameContext,
+}
+
+impl<T> Clone for FlameScope<'_, '_, T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T> Copy for FlameScope<'_, '_, T> {}
+
+impl<'scope, T: Send + 'scope> FlameScope<'scope, '_, T> {
+    /// Spawns `future` on the scope (as `bevy_tasks::Scope::spawn`); its result is returned by
+    /// [`scope`]. Every poll runs inside the captured flame context.
+    pub fn spawn<Fut: Future<Output = T> + 'scope + Send>(&self, future: Fut) {
+        self.inner.spawn(FlameContextFuture {
+            flame: self.flame,
+            inner: Box::pin(future),
+        });
+    }
+
+    /// The flame context the scope's tasks run in: the caller's own, or a fresh non-play one.
+    #[must_use]
+    pub fn flame_context(&self) -> crate::profiling::TaskFlameContext {
+        self.flame
+    }
 }
 
 /// Runs `f` with a scope on the [`ComputePool`] whose tasks may borrow from the caller; returns every
 /// task's result once all have finished. Results are in spawn order only for tasks spawned from the
-/// `f` closure itself; a task that calls `Scope::spawn` from inside another task races other workers,
-/// so such children must return `(index, value)` and be sorted by the caller.
+/// `f` closure itself; a task that calls [`FlameScope::spawn`] from inside another task races other
+/// workers, so such children must return `(index, value)` and be sorted by the caller.
+///
+/// The calling thread's flame context is captured once (a fresh non-play context when the caller
+/// holds none) and entered around every task the scope runs, on whichever thread runs it.
 pub fn scope<'env, F, T>(f: F) -> Vec<T>
 where
-    F: for<'scope> FnOnce(&'scope Scope<'scope, 'env, T>),
+    F: for<'scope> FnOnce(FlameScope<'scope, 'env, T>),
     T: Send + 'static,
 {
-    ComputePool::get().scope(f)
+    let flame = crate::profiling::TaskFlameContext::capture_for_compute("compute_pool");
+    // bevy_tasks' wasm32 pool is single-threaded and hands the callback `&mut Scope`; it coerces to
+    // the shared reference `FlameScope` holds, as on native (spec 141 § 4, ADR-11334).
+    ComputePool::get().scope(move |inner| f(FlameScope { inner, flame }))
 }
 
 /// Calls `f(chunk_index, chunk)` for each `chunk_size`-element chunk of `slice` in parallel on the
 /// [`ComputePool`] and returns the results in chunk order. A `chunk_size` of 0 is treated as 1.
-/// Each chunk runs inside a `par_chunk` span (see the module docs).
+/// Each chunk runs inside a `par_chunk` span (see the module docs) and carries the caller's own
+/// flame context (or a fresh non-play context when queued outside a play frame, ADR-11557).
 pub fn par_chunks<T, R, F>(slice: &[T], chunk_size: usize, f: F) -> Vec<R>
 where
     T: Sync,
@@ -229,7 +329,9 @@ where
     F: Fn(usize, &[T]) -> R + Send + Sync,
 {
     let caller = tracing::Span::current();
+    let flame = crate::profiling::TaskFlameContext::capture_for_compute("compute_pool");
     slice.par_chunk_map(ComputePool::get(), chunk_size.max(1), |index, chunk| {
+        let _flame = flame.enter();
         let _span = chunk_span(&caller, index).entered();
         f(index, chunk)
     })
@@ -243,7 +345,9 @@ where
     F: Fn(usize, &mut [T]) -> R + Send + Sync,
 {
     let caller = tracing::Span::current();
+    let flame = crate::profiling::TaskFlameContext::capture_for_compute("compute_pool");
     slice.par_chunk_map_mut(ComputePool::get(), chunk_size.max(1), |index, chunk| {
+        let _flame = flame.enter();
         let _span = chunk_span(&caller, index).entered();
         f(index, chunk)
     })

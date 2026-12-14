@@ -183,6 +183,7 @@ struct GridBand {
     /// The query radius of this band, in metres (the profiles' `radius`, without hysteresis: a
     /// held entity is evaluated through the held list, so the query only finds newcomers).
     radius: f32,
+    // det-scan: allow(hash_iteration): derived Debug/Clone of the host replication interest grid, outside lockstep
     cells: FastMap<(i32, i32), Vec<u32>>,
 }
 

@@ -142,6 +142,17 @@ impl PackagedConfig {
             None => Ok(self.data.get("game")),
         }
     }
+
+    /// The optional `[runtime]` object (`pause_on_focus_loss`, `keep_screen_on`, ADR-7070).
+    ///
+    /// # Errors
+    /// The report could not be read or was not a JSON object.
+    pub fn runtime(&self) -> Result<Option<&Value>, &str> {
+        match self.read_error.as_deref() {
+            Some(error) => Err(error),
+            None => Ok(self.data.get("runtime")),
+        }
+    }
 }
 
 #[cfg(not(target_os = "android"))]

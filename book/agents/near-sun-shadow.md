@@ -48,3 +48,12 @@ is a step at 3.2–4 m. Report the screenshot.
 When a mesh is in range, each pixel within 4 m pays a second filter: a 3×3 lookup of cascade 0
 for the terrain on top of the tile's PCSS. The tile also needs one more atlas draw of the
 casters over it whenever it is dirty. Measured numbers are in ADR-164.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+render.set_near_sun_shadow {"tile": 2048}
+```

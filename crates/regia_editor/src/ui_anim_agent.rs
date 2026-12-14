@@ -12,7 +12,8 @@ use regia_ui::anim_timeline::{AnimEvent, AnimKey, AnimValue, LoopMode, UiAnimDef
 use serde_json::{Value, json};
 
 use crate::ui_anim_doc::{
-    AnimOp, UiAnimDoc, UiAnimEditor, UiAnimError, apply_to_file, node_facts, sample_def, values_json,
+    AnimOp, UiAnimDoc, UiAnimEditor, UiAnimError, apply_to_file, emit_scrub_events, events_json, node_facts,
+    sample_def, sample_events, values_json,
 };
 use crate::ui_designer::UiDesigner;
 use crate::ui_designer_agent::{project_root, resolve_path};
@@ -379,14 +380,18 @@ fn ui_anim_scrub(world: &mut World, params: &Value) -> Result<Value, RpcError> {
         (name, def)
     };
     let values = sample_def(&def, time, reverse, speed).map_err(rpc)?;
-    let ed = editor(world);
-    ed.time = time;
-    ed.reverse = reverse;
+    let events = sample_events(&def, time, reverse, speed).map_err(rpc)?;
+    let fired = editor(world)
+        .advance_scrub(&name, &def, time, reverse, speed)
+        .map_err(rpc)?;
+    emit_scrub_events(world, &fired);
     let mut out = json!({
         "animation": name,
         "time": time,
         "duration": def.playback_duration(speed),
         "values": values_json(&values),
+        "events": events_json(&events),
+        "fired": events_json(&fired),
     });
     if want_preview {
         let target = match opt_str_param(params, "node")? {
@@ -675,7 +680,8 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
             MethodSchema {
                 name: "editor.ui_anim_scrub",
                 tool: "ui_anim_scrub",
-                description: "Sample an animation at `time` through UiAnimDef::compile and TweenPlan::sample without changing the library or any document. \
+                description: "Sample an animation at `time` through UiAnimDef::compile and TweenPlan::sample without changing the library or any document, \
+                    and fire any frame events crossed since the previous scrub position into UiAnimEventFired and UiAnimEventLog. \
                     With preview: true the target node of the designer's open .ui.ron is laid out with the sampled values (on a copy).",
                 params: &[
                     ANIMATION,
@@ -705,7 +711,7 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                         description: "preview: the node name (default: the animation's `node::` prefix).",
                     },
                 ],
-                result: "{ animation, time, duration, values: { property: number | [r,g,b,a] }, preview?: { node, rect, visible, not_in_layout } }",
+                result: "{ animation, time, duration, values: { property: number | [r,g,b,a] }, events: [{ name, payload, at }], fired: [{ name, payload, at }], preview?: { node, rect, visible, not_in_layout } }",
                 mutating: false,
                 permission: Permission::Read,
             },

@@ -350,8 +350,11 @@ Behavior:
   is mirrored only for alignment, not position.
 - `speaker` is drawn as `Name: ` before the first line when the setting is on.
 - Neither the queue nor the sets read a clock: `advance`, `sync` and the injected measurer are the only inputs. A
-  system `tick_subtitles` (FixedUpdate) calls `advance(dt)`; the dialogue player calls `sync` each frame (the system
-  that ticks the queue from game time was not built by ADR-1570; this spec asks for it).
+  system `tick_subtitles` (`FixedUpdate`, installed by `UiPlugin`, ADR-12171 / SP-25) calls
+  `SubtitleQueue::advance(dt)` from gameplay `Time` (freezing while paused or suspended and scaling with
+  `Time::time_scale`); the dialogue player calls `sync` each frame. Tests:
+  `crates/regia_ui/tests/subtitle_game_time.rs` (`subtitle_queue_pauses_and_advances_from_game_time`,
+  `subtitle_queue_honors_time_scale_and_suspend`, `caption_board_honors_pause_and_time_scale`).
 
 ### 8.3 Drawing
 
@@ -455,7 +458,7 @@ starts after the sound's known duration; warning). Built in ADR-2755: `regia_ass
 editor and the save trigger report them. (The codes were first spelled `validate_dialogue_*` here; the code and the book use the
 names above.) `loc_*` codes from the content-data spec stay as they are.
 
-## 12. Determinism, performance, platforms, out of scope
+## 12. Determinism, performance, platforms
 
 - All selection, timing and layout results are pure functions of their inputs plus the injected clock and measurer;
   no wall clock, no environment access in tests.
@@ -464,7 +467,12 @@ names above.) `loc_*` codes from the content-data spec stay as they are.
   messages ≤ 3 s. `tracing` spans: `subtitles_update`, `subtitle_layout`.
 - Linux, Windows, Android aarch64: pure Rust; locale detection per platform in `regia_platform` behind the seam;
   tools are desktop-only.
-- **Out of scope:** machine translation or crowd-platform variants of PO (only the plain format; XLIFF 2.0 is a second wire format since ADR-2550), number/date/
+
+### 12.1 Out of scope
+
+Each row below is parked under O-SPECOUT (ADR-10625) unless it names a lane or says it is built:
+
+- Machine translation or crowd-platform variants of PO (only the plain format; XLIFF 2.0 is a second wire format since ADR-2550), number/date/
   currency formatting by locale beyond Fluent's built-ins, text-to-speech, lip sync, subtitle tracks inside video
   files (belongs to video playback, spec 50; `SubtitleRequest.owner` is the hook), voice recording tools, content
   rating policy, character-level bidirectional editing, per-line audio ducking rules, replication of dialogue.

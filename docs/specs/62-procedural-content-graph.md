@@ -657,8 +657,11 @@ one polygon library under the conditions of ADR-1596.
 
 ## 14. Out of scope
 
+Each row below is parked under O-SPECOUT (ADR-10625) unless it names a lane or says it is built:
+
 - GPU execution of nodes (compute kernels per node). The seam is `NodeKind::eval`; a later ADR may add GPU variants for
   sampling and spawning. Dense GPU ground cover already exists (`regia_terrain::grass`).
+  Work item `v09-c59-gpu-procgen-tiers` builds the fine-tier node set.
 - A scripting node that runs user code from data. Game code adds node types in Rust through the registry
   (`ProcNodeRegistry::register::<T>()`), which is the extension point (Rust only, AGENTS.md rule 2).
 - Network replication of generation. Clients generate locally from the same seed (that is the point of determinism);

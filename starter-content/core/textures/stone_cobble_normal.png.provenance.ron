@@ -1,0 +1,15 @@
+(
+    format_version: 1,
+    asset: "textures/stone_cobble_normal.png",
+    origin: Generated(
+        generator: "regia_templates:texgen/stone_cobble",
+        seed: 24065,
+        params_hash: "b3:462b8838c86bd6ba434295e9732e572991070fa721b544cd52faf61efa965bf0",
+    ),
+    license: "CC0-1.0",
+    attribution_required: false,
+    attribution_text: None,
+    copyright_holder: Some("Sphenisca Regia LLC"),
+    created: "2026-12-02",
+    content_hash: "b3:da6ff61ebb2110f57f63a1fa3dead8ac2b65e1c75f5f4610f51725e299c8a68e",
+)

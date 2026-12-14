@@ -112,6 +112,10 @@ skip = [
     # openusd 0.8 (desktop pipeline only, the USD importer) uses strum 0.28; the rest of the tree is on 0.27.
     { crate = "strum@0.28.0", reason = "openusd 0.8 (pipeline-only USD importer) uses strum 0.28; the tree is on 0.27 (ADR-3235)" },
     { crate = "strum_macros@0.28.0", reason = "openusd 0.8 (pipeline-only USD importer) uses strum_macros 0.28 (ADR-3235)" },
+    # wtransport 0.7 (regia_net `web-transport`, off by default, native gateway hosts only) pins pem 3 and, through
+    # rustls-native-certs 0.8 on macOS, security-framework 3 with core-foundation 0.10; the tree is on pem 4 and 0.9.
+    { crate = "pem@3.0.6", reason = "wtransport 0.7 (regia_net web-transport feature) uses pem 3; the tree is on 4.0 (ADR-11350)" },
+    { crate = "core-foundation@0.10.1", reason = "rustls-native-certs 0.8 via wtransport (regia_net web-transport) uses core-foundation 0.10 on macOS; the tree is on 0.9 (ADR-11350)" },
 ]
 
 [sources]

@@ -40,6 +40,7 @@ pub const RELEASE_LINES: &[ReleaseLine] = &[
     ReleaseLine::pre_1_0(6),
     ReleaseLine::pre_1_0(7),
     ReleaseLine::pre_1_0(8),
+    ReleaseLine::pre_1_0(9),
 ];
 
 /// Compile-time parse of `MAJOR.MINOR.PATCH` (a `-pre` or `+build` suffix is ignored).

@@ -106,6 +106,26 @@ every menu open and compares), and the Play menu draws Compile.
   bookmarks and undo stack stay shared. Agent surface: `editor.viewport_instances`,
   `editor.viewport_instance_set`, `editor.viewport_link`, `editor.capture_viewport_instance`,
   `editor.viewport_instance_remove` (`book/agents/viewports.md`).
+- Box select modes (ADR-13223, `regia_editor::region_select`): Preferences ▸ Viewport ▸ Box select mode
+  (`viewport.box_select_mode`) picks what a box or lasso selects. `touching` (the default) selects every object
+  with an id-buffer pixel inside. `enclosed` selects only objects whose footprint lies wholly inside. The footprint
+  is the convex hull of the eight projected bounding-box corners, rasterized at pixel centers, and an object with a
+  corner behind the eye is never enclosed. `direction` encloses for a drag to the right and touches for a drag to
+  the left; a lasso's direction is its first horizontal move of 4 px or more. The
+  `viewport.box_select_occluded` setting also counts objects hidden behind others by their footprint: any
+  footprint pixel inside when touching, and the footprint wholly inside when enclosing. Locked entities never
+  count. `editor.box_select` and `editor.lasso_select` take `select_mode`, `occluded` and `cpu`. The CPU path
+  (`cpu`, or no adapter) has no id buffer, so it always counts hidden-behind objects.
+- Keyboard box select (ADR-13223): the `selection.keyboard_box` command (Edit ▸ Select ▸ Box select with the
+  keyboard) arms a box that the active pane takes, and focuses it. The arrows move a cursor by half a control
+  height, Space drops the anchor, and the arrows then extend the box. Enter selects with the drag's modifiers
+  (Shift adds, Ctrl+Shift subtracts, Ctrl toggles, none replaces) under the same box select mode. Escape cancels.
+  The pane's spoken name lists these keys while the box runs. Agent surface: `editor.keyboard_box`.
+- Invert selection and select descendants (ADR-13223): Edit ▸ Select ▸ Invert selection (`selection.invert`,
+  `editor.select_invert`) selects every entity of the open level that is not selected. It leaves out hidden
+  ones (the Outliner eye, a parked layer, the editor-only hide), locked ones, editor-internal ones and part
+  entities. Select descendants (`selection.descendants`, `editor.select_descendants`) adds every such
+  descendant of the selection and keeps the primary. All three are selection changes, not undo steps.
 
 ## 4. Play in editor
 - **Play** (Alt+P / toolbar): serialize edit world (in-memory postcard via reflection) → build play world
@@ -191,9 +211,14 @@ Calls the same code as `regia new`.
 
 ### Status (ADR-5615, conformance audit 2026-11-10)
 
-Not built yet; each is a v0.5.x gap, not a change of intent:
-- § 1: dirty tracking is one level stack plus a dirty flag per asset panel. (The `EditorOnly` save filter is built,
-  ADR-7205: `EditorOnly` and `GltfEditorOnly` entities and their descendants are left out of saves and exports.)
+The v0.5.x gaps the audit listed; each is built since:
+- Built since the audit (ADR-7792, ADR-7382; SP-13 acceptance audit ADR-11280): § 1 has per-document
+  save points for open levels and layer files, per-player sequence saved copies, and separate saved copies for
+  material-graph tabs. Editing or saving one document preserves the others' dirty states; undo follows its
+  originating document. The named regressions and existing agent surface are documented in
+  `book/agents/document-dirty-tracking.md`. This does not add tabs to single-document panels. The `EditorOnly`
+  save filter is built (ADR-7205): `EditorOnly` and `GltfEditorOnly` entities and their descendants are left out
+  of saves and exports.
 - Built (ADR-7468, ADR-7475, ADR-7744): § 2's **Create prefab from selection** in the Outliner
   (`prefab_create.rs`, `editor.create_prefab`); the File ▸ Package for platform, Tools, Play and Help menus
   (`menus.rs:69` `MENUS`, `editor.menu_list`, `package_job.rs`); and the viewport resolution preview (toolbar
@@ -310,6 +335,9 @@ Amended (ADR-7741): the Create menu also places an **Audio emitter**, **Rect lig
 (`NavLinkAnchor`) and **Smart object** (no definition), each with its runtime component's default, at the focus
 point in one undo step (`editor.create_entity { kind }`). Not built: a water plane and a fog volume, which are not
 saved entity components (ADR-7741 deferred them).
+Amended (ADR-12507): `WaterBody` and `FogVolumeComponent` are reflected scene components (scene format v16), and
+the Create menu places a **Water plane** (a still 10 x 10 m world-space plane centered on the focus point) and a
+**Fog volume** (a 4 m box of density 0.05 that follows the entity's translation and scale) the same way.
 
 ### As built (ADR-7306, large projects)
 
@@ -365,9 +393,12 @@ with the level's `LevelStreaming.nav` settings (else the `regia_nav` defaults) i
 Navigation draws, and turn that flag on; it is never saved and is no undo step, and a game's own `NavMesh` is never
 replaced. Box select and camera drags that start away from the transform gizmo's handles now work with the gizmo shown.
 Agent page: `book/agents/viewport-flags.md`. The preview belongs to the level it was baked from: once another level
-opens it no longer draws and the method drops it, and a level whose terrain alone is too big for one nav build is refused
-before any geometry is read (`nav_preview_too_large`, ADR-7630). Not built: a background (non-blocking) bake for big
-levels.
+opens it no longer draws and the method drops it, and a level whose terrains and static box, triangle-mesh and
+heightfield colliders together span too many grid cells for one nav build is refused before any geometry is read
+(`nav_preview_too_large`, ADR-7630, ADR-7664). Background baking within this same size
+budget is built (ADR-7664/8594): the Show menu starts a worker job, and agent callers use
+`editor.nav_preview { action: "build", async: true }`. The blocking call remains available.
+SP-15 acceptance and the retained size limit are recorded in ADR-11154.
 
 ### As built (ADR-7664, editor worker jobs: import settings Apply, navigation preview)
 
@@ -524,6 +555,63 @@ agent page. Rules for all of it:
 - **Live ghost preview** while dragging an asset into the viewport; a **measure tool** for distances and angles (3210).
   `editor.measure` (planned).
 
+#### Level viewport transform drag
+
+A primary press on a move, rotate, or scale handle starts a session for the top-level selection.
+The session holds the starting poses, pivot, active entity's basis, and pane. An unconstrained drag
+uses the grabbed handle and the existing snap settings. While dragging, X, Y or Z selects an axis.
+Shift with that key selects the other two axes. The initial constraint uses the current World or
+Local space (World when the handle is in Parent or View space). Repeating the same chord toggles
+World and Local for that constraint. These keys leave the toolbar's reference space as it was.
+The pane draws guidelines along the allowed axes through the starting pivot.
+
+Constrained movement projects camera-plane pointer motion onto the specified axes. Moving on an
+axis seen end-on uses vertical pointer motion and a matching screen guide. Constrained rotation uses a rotation vector projected into
+the same axis or plane. Constrained scale uses one pointer-driven factor along the allowed axes,
+using the editor's existing shear-free basis scaling. A constraint change recomputes the preview
+from the starting poses. Grid, angle and factor snap apply to pointer motion after constraint.
+
+Digits, decimal point, minus and Backspace edit a scalar in the drag. Translation takes meters,
+rotation takes degrees and scale takes a factor. The scalar sets the amount along the constrained
+axis or the direction of the pointer motion in the allowed plane. With no usable direction, use the
+first allowed axis. Without a constraint, translation and rotation follow the grabbed handle's
+motion, and scale follows its affected axes. Exact typed values bypass snapping. Enter or primary
+release commits the latest valid preview as one undo command. A drag with no effective change adds
+no command. Escape, secondary press, or loss of the owning pane cancels the preview, including an
+Alt-drag duplicate, and preserves both branches of undo history.
+
+#### Keyboard transform, tool cycle and pane gizmo toggle (ADR-13596, proposed)
+
+**Keyboard transform (GIZ-09).** Shift+W, Shift+E and Shift+R (`gizmo.modal_translate`,
+`gizmo.modal_rotate`, `gizmo.modal_scale`) move, rotate or scale the selection in the active pane
+with no handle grabbed. They run with any toolbar tool, including Select, and in a pane that hides
+its gizmo; they leave the toolbar tool as it was. The key queues the transform and the pane starts a
+transform drag session (above) on its next draw, from the pointer when it is over the pane and
+otherwise from a point one handle length right of the projected pivot. The pane takes keyboard focus.
+
+Without a constraint, translation follows camera-plane pointer motion at the pivot's depth. Rotation
+turns about the view axis by the angle the pointer sweeps around the projected pivot. Scale is
+uniform, by the ratio of the pointer's current to starting distance from the projected pivot. When
+the pivot is off screen or within 8 points of the pointer, rotation uses horizontal pointer motion
+and scale uses `1 + (dx - dy) / handle length`, at least 0.001. Snapping does not apply. The axis
+keys, typed amounts and Backspace work as in a handle drag. A typed amount with no constraint moves
+along the pointer motion (X when there is none), turns about the view axis, or scales uniformly.
+Enter or a primary click confirms the latest preview as one undo command; the confirming click does
+not pick. Escape, a secondary press, loss of focus, or a tool change cancels it. Rotate and scale draw
+a line from the pivot to the pointer, and the pane labels the running transform.
+
+**Tool cycle (GIZ-14).** Space (`gizmo.cycle_tool`) steps the tool translate, rotate, scale and back
+to translate; from Select it steps to translate. **Pane gizmo toggle (GIZ-14).** `gizmo.toggle_pane`
+(no default key) hides or shows the transform gizmo in the active pane. The flag is view state per
+pane (`PaneDisplay::gizmo_hidden`), off by default, never saved and never on the undo stack. While it
+is set the pane draws no handles and shows a "Gizmo hidden" badge; clicking the badge shows the gizmo
+again. Each key yields to a user binding of its command.
+
+Agent surface: `editor.modal_transform { start?, constraints?, amount?, confirm?, cancel? }` queues,
+steps and ends the keyboard transform; `editor.set_tool { cycle }` steps the tool;
+`editor.set_viewport { gizmo_hidden }` and `editor.viewport_badges { show_gizmo }` set and clear the
+pane flag. See book/agents/gizmo-drag-session.md.
+
 ### 10.5 Viewport display and debug
 
 - A per-pane **view-mode menu** (lit, unlit, wireframe, lit plus wireframe, lighting only, light complexity, overdraw,
@@ -555,10 +643,54 @@ agent page. Rules for all of it:
   entity's kind in place keeping matching fields (3214). `editor.change_kind`, `editor.tag_selection` (planned).
 - A **unique-name** marker with a runtime lookup by name (3214).
 
+**Asset drops (ADR-13141, OUT-01).** An entity row takes a prefab, mesh, or sound as a new child
+at the row's local origin, in the row's level. For other assets it offers writable string fields
+marked with a matching `@AssetFilter` on the row's reflected components, including nested struct
+fields. A single match assigns immediately. Several matches open a keyboard-operable choice of
+component and field paths. Cancel leaves the scene unchanged. Rows that refuse the drag are dimmed
+and show the reason on hover. A refused release also shows the reason in the panel.
+
+The row menu's **Use selected asset** command applies the Content Browser's single selected asset
+through the same operation and is reachable with Shift+F10. The agent can preview the decision and
+pass the component and field chosen from the same list. The commit rechecks the target and source
+file, and each successful placement or assignment has one global undo entry.
+
+The shared drop model takes a Content Browser asset or Outliner entity and a typed target zone.
+The same target verdict supplies feedback and the operation a consumer may apply. Asset matching
+reuses the Inspector's extension and kind rules. Row feedback inspects the visible rows' authored
+components and performs no file reads. Graph and timeline panels can use the model's target
+verdicts at their own drop locations.
+
+**Sibling order and hover-open (ADR-13586, OUT-02, OUT-08).** In the **Sort by hierarchy order** row
+sort (Columns menu), with no search active, a drop in a row's top or bottom quarter inserts the
+dragged entities before or after that row among its siblings, reparenting them first when they come
+from elsewhere; a line marks the place, in the error color when the drop is refused. The middle of a
+row still reparents onto it. Alt+Up and Alt+Down, and the row menu's **Move up** and **Move down**,
+move the selection one place among its siblings, contiguous selected siblings as a block. Each edit
+is one undo entry. The order is saved in the level (only for parents whose children are not in guid
+order), applied on load and cooked spawn, and used by UI layout and by 2D draw order for sprites at
+equal depth. While an entity or asset drag rests on a closed row or folder, the row opens after 0.6
+s; rows opened that way close again when the drag leaves them or ends without a drop inside them.
+`editor.outliner_reorder`, `editor.outliner_move_siblings`, `editor.outliner_drag_hover`.
+
 ### 10.7 Inspector
 
 - **Property search** (fuzzy) and a modified-only filter (3215). `editor.inspect_selection` takes `query`, `modified`.
 - Field **categories** from `@Category`; **pinned fields** per component type (a user file) (3215).
+- **Advanced fields** (ADR-13428). On named fields of a reflected struct, `@Advanced` puts the
+  field in a closed **Advanced fields** disclosure at the end of its category. Uncategorized
+  fields share a disclosure. Each disclosure is independent Inspector view state. Property search
+  and **Modified only** show their matching rows directly, preserving the disclosure state.
+  **Preferences → Inspector → Always show advanced fields** and the Inspector's raw view show
+  these rows inline. Hidden fields and edit conditions retain their usual precedence. A pinned
+  field remains available in the pinned section.
+- The `inspector.show_advanced` preference defaults to false and stores a bool in the existing
+  preference map. `editor.inspect_selection` accepts a per-call `show_advanced` bool and defaults
+  to the preference. A search, **Modified only**, or raw request includes advanced matches.
+  Neither a disclosure change nor a preference change records a document edit.
+- F7 also defines `@EditorStatus::Experimental` and `@EditorStatus::Deprecated` for component
+  and field metadata, and `@VectorHandle` for a reflected `Vec3` field. The badge and viewport
+  consumers belong to their own features.
 - **Lock** to an entity; pinned inspector windows; a searchable, categorized add-component picker; a component filter
   (3215). `editor.inspector_lock` (planned), `editor.add_component`.
 - **Field context menu**: copy and paste value, copy as RON, copy agent path, reset to default; component copy and
@@ -649,6 +781,43 @@ exposes those actions. Typed search and filter chips narrow a shown collection.
 - A shared **graph toolkit** for search popups, comments, reroutes, badges and previews (3231); the panels' behavior and
   tests do not change.
 
+#### Graph clipboard and selection
+
+A Shift-drag on the graph canvas selects a group of nodes. The keyboard can select a node from
+the node list or select all on the active canvas. Copy, Cut, Paste and Duplicate operate on
+the current selection. Paste places the selection's top-left node bounds at the cursor in
+graph coordinates and preserves relative positions. When there is no pointer on the canvas,
+keyboard and toolbar paste use the last canvas position, or the origin if none has been recorded.
+Duplicate offsets the group from its original location using the current selection. Copy and
+Cut write the new fragment to the clipboard. A failed Cut leaves the graph and clipboard intact.
+Camera pipelines use the cursor to choose an insertion slot in their evaluation order.
+
+A fragment belongs to its originating graph kind and keeps the connections with both endpoints
+in the fragment.
+Paste allocates fresh IDs or names and remaps those connections. Destination declarations and
+connections to other nodes remain independent. Node payloads retain their references to
+parameters, assets and registered tasks. Each Cut, Paste and Duplicate is one global undo
+command. Document tabs retain unsaved work and allow same-kind clipboard transfer. A global
+undo can target an inactive tab. Clipboard data and temporary tree canvas positions live in
+the editor session. Asset layouts and runtime formats keep their existing shapes.
+
+#### Canvas annotations (LOG-05)
+
+- The graph toolkit holds comment frames and ordered wire points for one canvas. A frame has a stable
+  canvas-local ID, a title and minimum/maximum corners in canvas coordinates. Frame bounds use the
+  shared minimum size. Wire points are keyed by the host graph's stable connection identity. Drag
+  and resize use the toolkit's frame geometry. Hosts own their graph edits and their storage.
+- Animation keeps annotation layout for the open editing session, with separate canvases for the
+  root and each state's pose graph. Opening or creating a graph clears this layout. A wire point
+  belongs to the actual wire, including its source and the named destination or canvas output.
+  Removing a connection drops its points. Removing a scope drops its annotations. Undo can restore
+  a graph connection or scope, and its annotation layout starts empty. Saving retains the session
+  layout in memory. The animation asset, its position sidecar, dirty tracking and undo history are
+  independent of annotation changes. Agents use `editor.anim_canvas_layout` to inspect or change them.
+- The procedural graph's existing notes and reroutes must load from the existing document
+  representation and retain the same execution semantics. The panel presents them as layout.
+  The extension example uses the public toolkit with its own document and wire identities.
+
 ### 10.11 Animation, sequences, effects, audio
 
 - Live parameter writes to the watched animator in play; a record-and-scrub animation debugger (3232).
@@ -680,6 +849,46 @@ exposes those actions. Typed search and filter chips narrow a shown collection.
   as tree rows, editable object layers, 2D rulers and guides with smart alignment (3239). `editor.tile_stroke`, `editor.tile_stamp`.
 - **Blockout brushes** combined by constructive solid geometry and baked to a mesh (3240). `editor.blockout_edit`
   (planned).
+
+#### Brush strokes on meshes (ADR-12726)
+
+A brush sample comes from the nearest eligible mesh under a pane pixel. Scene tools cast against
+drawn geometry and can exclude the entities being moved. Cloth paints its target-placed simulation
+rest mesh, in its model space. A miss breaks a paint segment so dabs do not interpolate across it.
+Cloth's existing model-space point input remains available for exact replay.
+
+A stroke retains each hit. Within a segment, it evenly subdivides the line between hits into dabs
+separated by at most the configured spacing, interpolating pressure on the same segment. Zero spacing
+uses the hits as supplied. Cloth defaults to spacing of one quarter of the radius. Radius and radial
+falloff set the dab footprint, and normalized pressure multiplies its strength. Input without a
+pressure reading uses full strength. The limits are 4,096 points and 16,384 dabs. Tools that place
+objects on mesh faces can use the hit triangle and its normal to place their dabs on the surface.
+
+Surface snapping uses exact hits, including the existing terrain fallback, to move the gizmo's
+pivot. `editor.surface_snap_stroke` replays exact pane hits for one entity and commits its resulting
+pose to the global undo stack. A cloth drag prepares the complete map edit on a worker and publishes
+it after release as one undo command. The worker discards a result if its source document or map
+changed before publication. A stroke with no document change pushes no command.
+
+#### Mesh painting (WLD-05)
+
+Vertex painting writes per-vertex colors or blend weights onto a placed mesh. The paint is a reflected
+`MeshPaint` component on the placed entity (one packed RGBA8 layer per drawn part, in part order), saved with
+the level; the shared mesh asset is never changed, so every placement has its own paint. At the end of each mesh
+resolve, the editor swaps each painted part's drawn mesh for a per-instance copy with the layer's colors and
+restores the shared mesh when the paint is removed. A layer whose vertex count no longer matches its mesh is
+stale and is not applied.
+
+A stroke takes brush dabs from the mesh-brush path above (pane pixels picked onto the target, or world points).
+Each dab adds coverage `c += (1 - c) * w` to the vertices in reach, where `w` is falloff times flow times pressure.
+Front faces only unless the backface option is on. At the end of the stroke every vertex moves from its starting
+color toward the target by `c * strength`, in floating point, and is quantized once. Modes: color on chosen
+channels, erase toward the mesh's own colors (or an erase color), swap of the two colors, and weight painting that
+keeps 2-4 channels summing to one. A stroke that changes the paint is one command on the global undo stack. The
+extra memory (saved bytes plus painted copies) is reported by every method. Agent methods:
+`editor.mesh_paint_stroke`, `editor.mesh_paint_state`, `editor.mesh_paint_clear`
+([book](../../book/agents/mesh-paint.md)). Texture color painting and writing the paint back into the mesh asset
+are planned.
 
 ### 10.13 Play, devices, live editing
 
@@ -777,19 +986,47 @@ Up/Down + Enter/Space path operate it; Resume releases the capture. The public
 FramePass slots supply color and depth previews labeled by their actual checkpoint
 and last recorded pass. Unsupported targets remain explicitly unavailable. The
 forward renderer has a base-color debug mode, no albedo G-buffer. Per-draw identities
-and targets between the public slots remain deferred pending renderer hooks reviewed
-by the lead. No frame/graph core edits or persistent format changes are part of this
+and targets between the public slots were originally deferred in ADR-7824 and shipped in
+ADR-11559 below. No frame/graph core edits or persistent format changes are part of this
 slice. Agent: `editor.frame_capture`, `editor.frame_pass`; book: `agents/frame-debugger.md`.
 
 Draw records (ADR-8224, amends ADR-7824): a capture with pass copies also records its frame's
 draws one by one in the depth prepass and forward draw loops (pass, named pipeline,
 mesh/material/object keys, index/vertex/instance counts, indirect, target). The inspector
 lists them under their pass with Previous draw / Next draw and a keyboard draw list;
-selecting a draw shows its record and selects its entity in the Outliner. No pass replays
-its draws, so a draw has no partial image (`draw_replay_unsupported`). Frames without a
+selecting a draw shows its record and selects its entity in the Outliner. Partial images
+come from single-draw replay below (ADR-12474). Frames without a
 capture record nothing. The in-process play window is a capture source (`source:
 "play_window"`; its draws name play-world objects, not edited entities). Agent:
 `editor.frame_draw`, `editor.frame_capture` `source` and state `draws`.
+
+Stable per-draw identities and intermediate targets (ADR-11559, amends ADR-7824 and ADR-8224;
+SP-17): each recorded draw carries a deterministic 64-bit `identity` (16-char lowercase hex in
+agent JSON, invariant across captures of the same scene and independent of frame index or array
+order) and names its actual written target attachments (`target`, `targets`,
+`target_intermediate`, `target_after_slot`, `target_before_slot`) across `shadows`,
+`depth_prepass` (including `msaa_depth`, instanced batch objects, and phase 2),
+`visbuffer_resolve` (`vis_material_depth` and `hdr_color`), `subsurface_draws`
+(`hdr_color`, `subsurface_light`, `subsurface_albedo`, `depth`), `forward` (opaque,
+`glass_front_layer` targeting `glass_front_transmittance` / `glass_front_depth`, and
+translucent), and `oit_accum` (`oit_accum`, `oit_revealage`). `editor.frame_draw` also accepts
+`identity` (error `frame_draw_identity`). Partial images: single-draw replay below.
+
+Single-draw replay (ADR-12474, amends ADR-8224 and ADR-11559; SP-17): `editor.frame_capture`
+`start` takes `replay`, a draw identity. On the captured frame a pass that implements replay
+logs the encoder calls of its draw loop (pipeline, bind groups, vertex/index buffers, draws)
+and, right after its own pass and on the same encoder, records one extra render pass into a
+capture-owned scratch target shaped like the pass's target: clear, replay the logged calls up
+to and including the requested draw, copy to staging within `budget_bytes`. Live targets,
+pass order and pass results are unchanged; without a `replay` request no log is kept outside
+the capture frame and no replay pass, scratch or copy is made. The depth prepass implements
+it for its phase-1 draws on single-sample, single-layer frames (image: the depth target, `depth_ramp`).
+State `replay` and the draw's `partial_image` (`png_base64` from `editor.frame_draw`) carry
+the result; a pass row's `partial_images` is `replay_on_request` for a replaying pass. Codes:
+`draw_replay_not_requested` (another draw of a replaying pass), `draw_replay_not_found`
+(identity not in the capture), and `draw_replay_unsupported`, which stays pass-specific for
+`shadows`, `visbuffer_resolve`, `subsurface_draws`, `forward`, `oit_accum`, depth prepass
+phase 2, multisampled frames and layered depth targets. No format or wire change.
 
 ### Build and launch parity (w12 § 19, ADR-7843)
 
@@ -854,7 +1091,7 @@ lock acquisition, revision preconditions, deduplication, refusal/rollback, undo 
 host-loss behavior. Edits travel through host agent dispatch and are replicated only after commit.
 This wave implements none of those edit operations, and a presence packet cannot invoke dispatch.
 Remote selection colors occupy an outer silhouette ring; co-selected entities alternate their
-remote participants' colors, while the existing local selection outline stays visible inside it.
+remote participants' colors, while the existing local selection outline stays visible inside it. The later wave's design is spec 127 (`docs/specs/127-live-co-editing.md`, ADR-10314): its edit channel, request pipeline, commit stream and resync are built behind the lease and crypto seams (ADR-10744, `book/agents/co-editing.md`).
 
 As built (ADR-7860, proposed): Capture frame also asks the renderer for read-only copies at
 every built-in pass boundary of the captured frame only, so each pass row shows the frame
@@ -899,3 +1136,106 @@ session state, a project question recorded there). It builds on the blockout bru
 ADR-7809), not instead of them: brushes stay the solid-composition path, modeling edits the resulting
 triangle document. Rig posing in the level viewport, the procedural audio graph and editor UI localization
 remain deferred pending their own specs.
+
+### Shared scalar curve editor (ADR-13144)
+
+The Clip panel, Sequence Curves, and Inspector curve fields use the same scalar curve canvas.
+A key selection follows a moved key when its position in the time-sorted list changes. Each key
+can show an incoming or outgoing tangent handle. The document supplies the resolved slopes,
+interpolation choices, and sampled values. In particular, sequence channels draw weighted
+segments using the sequence sampler and commit all components of a vector key together.
+
+The key list and **Key options** menu provide keyboard access to curve edits. Ctrl+Shift+A
+adds a key after the focused row using the curve's current value at the new time. The Inspector
+also has exact-value fields. Selection, pan, zoom, and scrubbing are view state. A key or tangent
+drag groups its changes into one global undo entry. Each discrete edit gets its own entry.
+The document adapters keep their existing validation, saved formats, and agent operations.
+
+### Window identity and session restore (ADR-13200)
+
+The main OS title contains the project manifest's name, the open level file name
+(or a localized untitled label), and `*` while any level, asset-editor or shell
+document has unsaved changes. Floating OS titles contain their panel names and
+project name. The host and `editor.window_state` share the same title composer.
+The composer checks open documents only; it does not scan project files per frame.
+
+The startup marker is evaluated before opening project documents. A clean previous
+exit permits automatic session restore. An unclean previous exit suppresses both
+the configured startup level and saved session documents, and offers Reopen or
+Skip for the saved session. Reopen uses the normal document routes; it refuses
+while documents have unsaved edits. Skip preserves the saved files. Safe mode
+continues to suppress restores, including explicit session reopening. Session
+choices are process state and do not change a saved format. The existing marker
+stays set until orderly process teardown, including during an accepted reopen.
+
+Preferences `window.start_monitor` (`last_used`, `primary`, `fixed`) and
+`window.fixed_monitor` (the exact OS display name) apply at the next start. A
+missing fixed display falls back to the primary display, then an available display.
+Moving to another display centers and clamps the saved window; without saved
+placement the host uses its default size. `ui.dialog_button_order` is `platform`,
+`accept_first` or `accept_last`; platform defaults put acceptance last on Linux
+and macOS and first on Windows. The setting applies to the next editor-owned
+confirmation button row, including session recovery and Save all. Native file
+pickers retain the system's button order.
+
+### Timeline track commands and exact time entry (ADR-13438, proposed)
+
+The timeline name column uses focusable track controls. Right-click or Shift+F10
+opens the same command menu as an authoring track row: rename, duplicate, delete,
+lock/unlock, mute/unmute, solo, reorder, select keys, key at the playhead and
+rebind. Key reads the bound scene entity's property into that specific property
+track. Section and event tracks disable that action because they need additional
+content. Rebind changes the selected track's binding (or its spatial-audio/video
+section bindings); tracks without a binding disable it. Lock checks and existing
+validation apply. Each document command uses the editor's global undo stack.
+Selection, expansion and solo remain session state.
+
+A named text field seeks the playhead. A selected key has a time field; a selected
+section has start and end fields. Enter or leaving a changed field commits once;
+Escape discards its draft. Invalid input stays visible with an error and changes
+neither the document nor history. Switching player, selection or display mode
+starts a fresh field. The syntax is decimal seconds with an optional `s`, whole
+frames with `f`, or `hh:mm:ss:ff`. Bare values use seconds in timecode display and
+whole frames in frames display. Minutes and seconds are 0..59; the frame component
+is below the rounded frame rate. Frame conversion divides by the actual sequence
+frame rate, matching the existing non-drop-frame display. Non-finite, negative,
+fractional-frame and overflowing input is refused. Explicit exact values bypass
+frame snap. Seeking remains transport state; each key or section endpoint edit is
+one validated, atomic global undo command. Section endpoint edits trim the section
+and use the existing trim rules for offsets and ramps. No saved format changes.
+
+The registered methods are `editor.seq_track_edit` (`key`, `rebind`),
+`editor.seq_transport` (`seek` with `text` instead of numeric `time`) and
+`editor.seq_keys` (`set_time` with exactly one key or section endpoint and `text`
+or numeric `time`). Supplying both `text` and `time` is refused.
+
+Focused timeline track names use Up/Down and Home/End to navigate the whole track
+list. A requested track scrolls into view before taking focus, so virtualization
+does not remove its keyboard menu path. Navigation remains session state.
+
+### 10.23 Editor radial context menu (P-031, ADR-12513)
+
+The editor offers a transient radial context menu using `regia_ui::radial`'s geometry and input
+state machine. Shift+F10 opens it at the pointer (or the window center); arrow keys step through
+enabled entries, Enter invokes the highlighted command, Escape cancels. Mouse pointing highlights
+an entry and a primary click confirms. Undo, redo, duplicate, delete, copy and frame selection use
+the existing editor operations and their enablement checks. Opening, hovering and cancelling never
+dirty the document or enter undo. The menu scales with the editor UI and uses egui theme tokens
+for surfaces, text, selection and disabled text. `editor.radial_menu` exposes the same operations
+and reports the entries and selection. No saved format changes.
+
+### 10.24 Numeric field fill-down and effect mesh drops (P-127, P-176)
+
+A single component Inspector supports Shift-dragging a top-level numeric label down to a later
+numeric label. Its Fill down section also offers drag handles and a keyboard From/Through picker
+and Apply button. The source value is copied through fields of the same concrete numeric type;
+protected, disabled or out-of-range targets reject the entire operation. The commit uses the
+shared prefab-aware undo stack as one step. Transient ranges retain field names; hiding a chosen
+field disables Apply until a visible range is chosen. `editor.field_fill_down` exposes explicit targets.
+
+The effect editor's Mesh asset field accepts Content Browser mesh drops and a typed project-relative
+path with an Assign mesh button. Assignment selects mesh rendering, stores the existing mesh field,
+and registers the loaded visible geometry with the preview library. Agent `editor.vfx_edit` operation
+`assign_mesh` shares that validation and edit path. Mesh drafts follow the selected document/emitter
+and reset to the authored path when the document revision changes. Both features use theme tokens, keyboard controls
+and existing frozen formats; no shape or version changes.

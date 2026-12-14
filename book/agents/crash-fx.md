@@ -132,3 +132,12 @@ both tiers from the showcase's shot-4 camera (3.3 km) and from 1.2 km; `--crash-
 [quick]` times the VFX passes at 1440p and 4K. The GPU test `crates/regia_vfx/tests/crash_fx.rs`
 checks that two runs give identical frames, the fireball's screen extent from 1.2 km, no white
 clipping, no fire left at 6 s, and the cap's height on screen from 3.3 km at 60 s.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+vfx.crashes
+```

@@ -21,8 +21,13 @@ use crate::format::{PrefabInstanceData, SceneFile};
 use crate::spawn::{SceneResourceHooks, SceneSpawnError, SpawnOptions, SpawnedScene};
 use crate::transform::Transform;
 
-/// The cooked scene format version (independent bump cadence from the text format; both are v1).
-pub const COOKED_SCENE_VERSION: u32 = 1;
+mod layout_v1;
+
+/// The cooked scene format version (independent bump cadence from the text format).
+///
+/// Version 2 adds the `via` list to each prefab override record (text scene format 16); version 1
+/// files are still read, through the old record layout.
+pub const COOKED_SCENE_VERSION: u32 = 2;
 
 /// A cooked component (or resource) value.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -158,12 +163,20 @@ impl CookedScene {
     }
 
     /// Parses postcard bytes, rejecting newer format versions and version 0 (the format starts
-    /// at 1, so a zero version is damage).
+    /// at 1, so a zero version is damage). A version 1 file is read through its own layout and
+    /// returned at [`COOKED_SCENE_VERSION`], so writing it back produces a current file.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, CookedSceneError> {
-        let cooked: CookedScene = postcard::from_bytes(bytes)?;
-        if cooked.format_version == 0 || cooked.format_version > COOKED_SCENE_VERSION {
-            return Err(CookedSceneError::UnsupportedVersion(cooked.format_version));
+        // The version is the first field, so it can be read before choosing the layout.
+        let (version, _) = postcard::take_from_bytes::<u32>(bytes)?;
+        if version == 0 || version > COOKED_SCENE_VERSION {
+            return Err(CookedSceneError::UnsupportedVersion(version));
         }
+        let mut cooked = if version == 1 {
+            postcard::from_bytes::<layout_v1::SceneV1>(bytes)?.into_current()
+        } else {
+            postcard::from_bytes::<CookedScene>(bytes)?
+        };
+        cooked.format_version = COOKED_SCENE_VERSION;
         Ok(cooked)
     }
 
@@ -420,7 +433,13 @@ impl CookedScene {
             .map(|(_, cooked)| resolve(cooked).map(|(_, row)| row))
             .collect();
         let closes_cycle = crate::spawn::cycle_closing_links(&anchors);
-        for (row, (entity_id, cooked)) in rows.iter().enumerate() {
+        // Link in guid order so a cooked scene without `ChildOrder` restores deterministic
+        // guid-ordered `Children` regardless of record order (ADR-13586); explicit `ChildOrder`
+        // entries then apply on top.
+        let mut link_order: Vec<usize> = (0..rows.len()).collect();
+        link_order.sort_by_key(|&row| rows[row].1.guid);
+        for row in link_order {
+            let (entity_id, cooked) = &rows[row];
             if cooked.parent.is_none() {
                 continue;
             }
@@ -439,6 +458,9 @@ impl CookedScene {
                     .push(format!("entity {}: cooked parent not found", cooked.guid)),
             }
         }
+
+        // Saved sibling order, now that every child is linked.
+        crate::hierarchy::apply_child_orders(world);
 
         for entity_id in rows.iter().map(|(entity, _)| *entity) {
             if world.get::<ChildOf>(entity_id).is_none() {

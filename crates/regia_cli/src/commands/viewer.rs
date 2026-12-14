@@ -50,6 +50,15 @@ pub struct PackArgs {
     /// Print the manifest, the size report and the warnings as one JSON object.
     #[arg(long)]
     pub json: bool,
+    /// Also write an installable offline viewer application beside the package.
+    #[arg(long)]
+    pub pwa: bool,
+    /// Prebuilt wasm-bindgen web output containing regia_web.js and regia_web_bg.wasm (default: output folder).
+    #[arg(long, requires = "pwa")]
+    pub web_player: Option<PathBuf>,
+    /// Studio folder containing env.renv to include in the offline application.
+    #[arg(long, requires = "pwa")]
+    pub studio: Option<PathBuf>,
     /// Exit 1 when the package is over the size budget.
     #[arg(long)]
     pub strict_budget: bool,
@@ -91,8 +100,14 @@ pub fn run(command: &ViewerCommand) -> Result<()> {
                 materials: a.materials.clone(),
                 max_texture_px: a.max_texture_px,
                 gzip: true,
+                brotli: true,
             };
             let r = cook::pack(&a.kit, &a.recipe, &a.out, &opts).map_err(|e| anyhow::anyhow!("{e}"))?;
+            if a.pwa {
+                let player = a.web_player.as_deref().unwrap_or(a.out.as_path());
+                regia_viewer_pack::pwa::write(&a.out, player, a.studio.as_deref())
+                    .map_err(|e| anyhow::anyhow!("{e}"))?;
+            }
             if a.json {
                 let doc = serde_json::json!({"manifest": r.manifest, "report": r.report.to_json(), "warnings": r.warnings});
                 println!("{}", serde_json::to_string_pretty(&doc)?);
@@ -104,18 +119,25 @@ pub fn run(command: &ViewerCommand) -> Result<()> {
                 );
                 for f in &r.report.files {
                     let gz = f.gzip_bytes.map(kib).unwrap_or_default();
+                    let br = f.brotli_bytes.map(kib).unwrap_or_default();
                     println!(
-                        "  {:<28} {:<10} {:>12}  gzip {:>12}",
+                        "  {:<28} {:<10} {:>12}  gzip {:>12}  br {:>12}",
                         f.path,
                         f.kind,
                         kib(f.bytes),
-                        gz
+                        gz,
+                        br
                     );
                 }
                 println!(
-                    "  total {} (gzip {}), {} meshes, {} triangles; budget {}: {}",
+                    "  total {} (gzip {}, br {}), mesh {} / {}, json {} / {}, {} meshes, {} triangles; budget {}: {}",
                     kib(r.report.total_bytes),
                     r.report.total_gzip_bytes.map(kib).unwrap_or_default(),
+                    r.report.total_brotli_bytes.map(kib).unwrap_or_default(),
+                    kib(r.report.mesh_bytes),
+                    kib(r.report.mesh_budget_bytes),
+                    kib(r.report.json_compressed_bytes.unwrap_or(r.report.json_bytes)),
+                    kib(r.report.json_budget_bytes),
                     r.report.meshes,
                     r.report.triangles,
                     kib(r.report.budget_bytes),
@@ -126,7 +148,12 @@ pub fn run(command: &ViewerCommand) -> Result<()> {
                 }
             }
             if a.strict_budget && !r.report.within_budget {
-                bail!("package is over the size budget");
+                let detail = if r.report.budget_violations.is_empty() {
+                    "package is over the size budget".to_string()
+                } else {
+                    r.report.budget_violations.join("; ")
+                };
+                bail!("{detail}");
             }
             Ok(())
         }

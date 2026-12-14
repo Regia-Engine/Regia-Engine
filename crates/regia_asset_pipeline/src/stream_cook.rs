@@ -732,6 +732,8 @@ pub fn register_cook_types(registry: &mut TypeRegistry) {
     registry.register::<MeshSource>();
     registry.register::<regia_framework::nav_world::NavAreaZone>();
     registry.register::<regia_framework::nav_world::NavSurface>();
+    registry.register::<regia_framework::nav_world::NavPaintedTriangle>();
+    registry.register::<regia_framework::nav_world::NavTrianglePaint>();
     registry.register::<regia_framework::nav_world::NavAreaCostTable>();
     registry.register::<regia_scene::streaming::TerrainTileCollision>();
 }
@@ -1831,13 +1833,20 @@ struct CookedNav {
 /// Every triangle of the level's static colliders, in world meters, in guid order.
 #[cfg(test)]
 fn static_collider_triangles(scene: &SceneFile, registry: &TypeRegistry) -> Vec<[Vec3; 3]> {
-    static_collider_surface(scene, registry).0
+    static_collider_surface(scene, registry)
+        .map(|s| s.0)
+        .unwrap_or_default()
 }
 
 /// [`static_collider_triangles`] and, per triangle, the nav area id of its collider's
-/// `NavSurface` (0 without one), for `NavTileCache::build_with_triangle_areas` (ADR-2788).
-fn static_collider_surface(scene: &SceneFile, registry: &TypeRegistry) -> (Vec<[Vec3; 3]>, Vec<u8>) {
-    use regia_framework::nav_world::NavSurface;
+/// `NavSurface` (0 without one), for `NavTileCache::build_with_triangle_areas` (ADR-2788), with
+/// the collider's `NavTrianglePaint` rows applied over it (ADR-11424). Errors: a `NavTrianglePaint`
+/// component that fails to decode, or a painted triangle number past its collider's triangle count.
+fn static_collider_surface(
+    scene: &SceneFile,
+    registry: &TypeRegistry,
+) -> Result<(Vec<[Vec3; 3]>, Vec<u8>), StreamCookError> {
+    use regia_framework::nav_world::{NavSurface, NavTrianglePaint};
     let mut areas: Vec<u8> = Vec::new();
     let mut codec = ReflectCodec::new(registry);
     let (entities, world_of) = scene_poses(scene, registry, &mut codec);
@@ -1863,6 +1872,7 @@ fn static_collider_surface(scene: &SceneFile, registry: &TypeRegistry) -> (Vec<[
             continue;
         }
         // Heightfields too, with the collider's diagonal: the same triangles in the same order.
+        let first = triangles.len();
         regia_framework::nav_world::collider_triangles_at(&collider, world_of(i), -far, far, &mut triangles);
         let area = entity
             .components
@@ -1870,8 +1880,20 @@ fn static_collider_surface(scene: &SceneFile, registry: &TypeRegistry) -> (Vec<[
             .and_then(|raw| decode::<NavSurface>(&mut codec, registry, raw.get_ron()).ok())
             .map_or(0, |surface| surface.area);
         areas.resize(triangles.len(), area);
+        if let Some(raw) = entity.components.get(NavTrianglePaint::type_path()) {
+            let paint = decode::<NavTrianglePaint>(&mut codec, registry, raw.get_ron()).map_err(|err| {
+                StreamCookError::Settings(format!("nav triangle paint on entity {}: {err}", entity.guid))
+            })?;
+            let own = triangles.len() - first;
+            paint.apply(&mut areas[first..]).map_err(|triangle| {
+                StreamCookError::Settings(format!(
+                    "nav triangle paint on entity {}: triangle {triangle} is past the collider's {own} triangles",
+                    entity.guid
+                ))
+            })?;
+        }
     }
-    (triangles, areas)
+    Ok((triangles, areas))
 }
 
 /// The level's `NavAreaZone`s as nav area volumes, in guid order (the paint order), at their world
@@ -1946,7 +1968,7 @@ fn cook_nav_tiles(
         return Ok(None);
     };
     let _span = tracing::info_span!("stream_cook_nav").entered();
-    let (mut triangles, mut triangle_areas) = static_collider_surface(scene, registry);
+    let (mut triangles, mut triangle_areas) = static_collider_surface(scene, registry)?;
     // The terrain surfaces after the colliders, as the run-time geometry source orders them
     // differently but a tile is built from the set, not the order of its triangles.
     for terrain in terrains {

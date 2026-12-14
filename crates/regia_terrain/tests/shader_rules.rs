@@ -36,9 +36,11 @@ fn impostor_modules() -> Vec<(&'static str, String)> {
 
 /// The composed grass modules (generator; blade draw over both terrain variants, ADR-1400).
 fn grass_modules() -> Vec<(&'static str, String)> {
-    use regia_terrain::gpu::grass::{cull_source, draw_source, weather_draw_source};
+    use regia_terrain::gpu::grass::{cull_source, draw_source, trample_source, weather_draw_source};
     vec![
         ("grass_cull.wgsl", cull_source()),
+        // The trample field's stamp passes (spec 141 § 7.2, ADR-11174).
+        ("grass_trample.wgsl", trample_source().to_owned()),
         ("grass.wgsl", draw_source(SHADERS[0].1)),
         (
             "grass.wgsl (hw height)",

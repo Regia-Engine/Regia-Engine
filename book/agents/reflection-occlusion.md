@@ -57,3 +57,12 @@ resolution on Desktop High; the blur fills the rest), inside the SSAO dispatch. 
 AO texture, so compare `scene_ms` with it on and off. Budget: ≤ 0.1 ms at 2560×1440 on Desktop High.
 
 From lookdev: `LOOK_R2_PROFILE=reflocc=0` turns it off for before/after shots.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+render.set_reflection_occlusion {"enabled": false}
+```

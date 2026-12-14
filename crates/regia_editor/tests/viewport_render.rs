@@ -826,3 +826,161 @@ fn a_selected_visual_log_label_is_in_the_viewport_capture() {
         "only around the label's anchor {anchor:?}"
     );
 }
+
+/// Interior mean and worst seam difference (per channel, 0-255) between two equally sized
+/// pictures. The seam band is the 4 pixels around every tile edge of a `tile`-pixel grid
+/// (`side - 2 ..= side + 1`); the interior is every other pixel.
+fn tile_diff(a: &egui::ColorImage, b: &egui::ColorImage, tile: usize) -> (f64, u8) {
+    assert_eq!(a.size, b.size);
+    let [w, h] = a.size;
+    let on_seam = |v: usize, len: usize| {
+        (1..len.div_ceil(tile)).any(|edge| {
+            let side = edge * tile;
+            v + 2 >= side && v <= side + 1
+        })
+    };
+    let (mut sum, mut n, mut seam) = (0u64, 0u64, 0u8);
+    for y in 0..h {
+        for x in 0..w {
+            let (p, q) = (a.pixels[y * w + x], b.pixels[y * w + x]);
+            for (l, r) in [(p.r(), q.r()), (p.g(), q.g()), (p.b(), q.b())] {
+                let d = l.abs_diff(r);
+                if on_seam(x, w) || on_seam(y, h) {
+                    seam = seam.max(d);
+                } else {
+                    sum += u64::from(d);
+                    n += 1;
+                }
+            }
+        }
+    }
+    (sum as f64 / n.max(1) as f64, seam)
+}
+
+/// KI-ED-017 (ADR-12776): on a lit editor scene (sun, point light, red sphere, floor), a capture
+/// stitched from a 3x2 tile grid matches the one-window capture of the same size, both with the
+/// editor helpers. The stitch carries the proxy cube of the empty entity, the backdrop sky and
+/// the selected sphere's outline, read from a stitched id buffer.
+#[test]
+fn a_tiled_screenshot_matches_one_window_with_proxies_sky_and_outline() {
+    use regia_editor::screenshot;
+    let _gpu = SERIAL_GPU
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let device = device();
+    let dir = regia_test_utils::unique_temp_dir("viewport-tiled-lit");
+    let (mut world, sphere, empty) = mesh_world(&dir);
+    world.spawn(regia_render::DirectionalLight {
+        direction: [-0.4, -1.0, -0.3],
+        illuminance: 20_000.0,
+        ..regia_render::DirectionalLight::default()
+    });
+    let mut selection = Selection::default();
+    selection.select(sphere, SelectMode::Replace);
+    world.insert_resource(selection);
+    world.insert_resource(EditorCamera {
+        target: Vec3::new(0.0, 1.0, 0.0),
+        distance: 7.0,
+        ..EditorCamera::default()
+    });
+    let size = [192, 128];
+    let tile = 64;
+    let (whole, one) =
+        screenshot::render_stitched(&device, &mut world, size, true, 4096).expect("one window");
+    let (tiled, tiles) =
+        screenshot::render_stitched(&device, &mut world, size, true, tile).expect("stitched");
+    assert_eq!(one, 1, "the reference is one window");
+    assert_eq!(tiles, 6, "a 3x2 grid");
+    assert_eq!(tiled.size, [192, 128]);
+    save(&whole, "tiled_lit_whole.png");
+    save(&tiled, "tiled_lit_stitched.png");
+    let (mean, seam) = tile_diff(&tiled, &whole, tile as usize);
+    assert!(mean <= 0.5, "interior mean {mean:.3} (bar 0.5)");
+    assert!(seam <= 3, "seam {seam} (bar 3)");
+
+    let report = viewport::measure_viewport(&tiled);
+    assert!(
+        report.sky_visible(),
+        "the stitch has the backdrop sky: {report:?}"
+    );
+    assert!(
+        report.selection_highlight,
+        "the stitch has the selection outline: {report:?}"
+    );
+
+    // The proxy cube: the same stitch without the empty entity loses pixels where it stood.
+    world.despawn(empty);
+    let (no_proxy, _) =
+        screenshot::render_stitched(&device, &mut world, size, true, tile).expect("stitched, no proxy");
+    let changed = tiled
+        .pixels
+        .iter()
+        .zip(&no_proxy.pixels)
+        .filter(|(a, b)| a.r().abs_diff(b.r()) > 8 || a.g().abs_diff(b.g()) > 8 || a.b().abs_diff(b.b()) > 8)
+        .count();
+    assert!(
+        changed >= 20,
+        "the proxy cube draws in the stitch: {changed} pixels"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The id pass drawn window by window (ADR-12776) names the same entity at every pixel as the
+/// whole-frame pass, so the outline painted on a stitch sits where the one-window outline does.
+#[test]
+fn a_tiled_id_buffer_matches_the_whole_frame_id_pass() {
+    use regia_editor::picking::{IdDraw, render_id_buffer, render_id_tiles};
+    use std::sync::Arc;
+    let _gpu = SERIAL_GPU
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let device = device();
+    let mut world = World::new();
+    let (vertices, indices) = regia_render::box_mesh([0.5; 3]);
+    let mesh = Arc::new(regia_render::CpuMesh { vertices, indices });
+    let draws: Vec<IdDraw> = [
+        Vec3::new(0.0, 0.5, 0.0),
+        Vec3::new(1.2, 0.3, -0.8),
+        Vec3::new(-1.4, 0.8, 0.6),
+    ]
+    .into_iter()
+    .map(|at| IdDraw {
+        mesh: Arc::clone(&mesh),
+        model: regia_core::math::Mat4::from_translation(at),
+        entity: world.spawn_empty().id(),
+    })
+    .collect();
+    let view = regia_editor::views::ViewCamera::of(
+        ViewKind::Perspective,
+        &EditorCamera {
+            target: Vec3::new(0.0, 0.5, 0.0),
+            distance: 5.0,
+            ..EditorCamera::default()
+        },
+    );
+    let (w, h) = (96u32, 64u32);
+    let view_proj = view.view_projection(w as f32 / h as f32);
+    let eye = view.eye.to_array();
+    let whole = render_id_buffer(&device, &draws, view_proj, eye, w, h).expect("whole");
+    let rects: Vec<[u32; 4]> = [[0, 0, 40, 40], [40, 0, 56, 40], [0, 40, 40, 24], [40, 40, 56, 24]].to_vec();
+    let tiled = render_id_tiles(&device, &draws, view_proj, eye, w, h, &rects).expect("tiled");
+    assert_eq!((tiled.width, tiled.height), (w, h));
+    assert_eq!(tiled.entities, whole.entities);
+    let covered = whole.ids.iter().filter(|id| **id != 0).count();
+    assert!(covered > 300, "the boxes cover the frame: {covered}");
+    let mismatched = whole.ids.iter().zip(&tiled.ids).filter(|(a, b)| a != b).count();
+    // Edge pixels whose center lies on a triangle edge may resolve either way under the crop.
+    assert!(
+        mismatched * 200 <= covered,
+        "{mismatched} of {covered} ids differ"
+    );
+    for (index, (a, b)) in whole.ids.iter().zip(&tiled.ids).enumerate() {
+        if a == b && *a != 0 {
+            let (da, db) = (whole.distance[index], tiled.distance[index]);
+            assert!(
+                (da - db).abs() <= 1e-3 * da.max(1.0),
+                "pixel {index}: {da} vs {db}"
+            );
+        }
+    }
+}

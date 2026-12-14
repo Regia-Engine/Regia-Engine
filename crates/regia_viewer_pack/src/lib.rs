@@ -19,6 +19,7 @@
 //!
 //! Page: `book/agents/viewer-pack.md`. Format: `docs/formats/viewer-package.md`.
 
+pub mod brotli;
 pub mod geom;
 pub mod mesh;
 
@@ -29,16 +30,20 @@ pub mod glb;
 #[cfg(feature = "cook")]
 pub mod standin;
 
+#[cfg(feature = "cook")]
+pub mod pwa;
+
 use std::collections::BTreeMap;
 
 use serde_json::{Value, json};
 
-pub use mesh::MeshData;
+pub use mesh::{MeshData, MorphTarget};
 
 /// The manifest's `schema` field.
 pub const SCHEMA: &str = "regia.viewer_package/1";
-/// The package format version this build writes and reads.
-pub const FORMAT_VERSION: u32 = 1;
+/// The package format version this build writes (reads v1 and v2; v2 adds sparse morph targets
+/// in `mesh.rvm` and optional part `params` / `morph_targets` metadata).
+pub const FORMAT_VERSION: u32 = 2;
 /// The manifest file name.
 pub const MANIFEST_FILE: &str = "manifest.json";
 /// The cooked mesh file name.
@@ -60,6 +65,46 @@ pub const MAX_FILES: usize = 512;
 /// The size budget of a typical product (mesh + textures + data), bytes on the wire before HTTP
 /// compression. The size report flags a package over it.
 pub const BUDGET_BYTES: u64 = 3_000_000;
+/// Hard cap for `mesh.rvm` (spec 42 § 8.5): 2 MB.
+pub const MESH_BUDGET_BYTES: u64 = 2_000_000;
+/// Hard cap for package JSON (`manifest.json`, `recipe.json`, `options.json`, `materials.json`,
+/// spec 42 § 8.5): 0.6 MB (measured after HTTP compression when available, else uncompressed).
+pub const JSON_BUDGET_BYTES: u64 = 600_000;
+/// Hard cap for a shared studio package (spec 42 § 8.5): 1.5 MB.
+pub const STUDIO_BUDGET_BYTES: u64 = 1_500_000;
+
+/// Fluent-compatible source messages for the viewer's dependency-free startup shell (US English).
+pub const STARTUP_MESSAGES: &str = include_str!("../web/locales/en-US.ftl");
+
+/// The startup overlay category of each player error code that can keep a viewer from starting:
+/// `viewer-startup-<category>` in [`STARTUP_MESSAGES`] is its text. The overlay's
+/// `data-regia-startup-error` is the category with `_` for `-` (`no_webgpu_or_webgl2` for `no-gpu`).
+/// Codes not listed show no overlay.
+pub const STARTUP_CATEGORIES: &[(&str, &str)] = &[
+    ("backend_unavailable", "no-gpu"),
+    ("no_webgpu_or_webgl2", "no-gpu"),
+    ("device_lost", "device-lost"),
+    ("out_of_memory", "out-of-memory"),
+    ("offline", "offline"),
+    ("fetch_failed", "fetch-failed"),
+    ("package_fetch_failed", "fetch-failed"),
+    ("studio_fetch_failed", "fetch-failed"),
+    // A byte-flipped package is damaged; the event keeps the precise hash error.
+    ("package_damaged", "package-damaged"),
+    ("package_invalid", "package-damaged"),
+    ("studio_invalid", "package-damaged"),
+    ("package_hash_mismatch", "package-damaged"),
+    ("hash_mismatch", "hash-mismatch"),
+    ("package_version_unsupported", "package-version-unsupported"),
+];
+
+/// The overlay category of a player error code (see [`STARTUP_CATEGORIES`]).
+#[must_use]
+pub fn startup_category(code: &str) -> Option<&'static str> {
+    STARTUP_CATEGORIES
+        .iter()
+        .find_map(|(c, category)| (*c == code).then_some(*category))
+}
 
 /// A refused package or cook input: a stable error code plus a message.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -118,6 +163,10 @@ pub const ERROR_CODES: &[(&str, &str)] = &[
     (
         "pack_bad_recipe",
         "the recipe is malformed or names a part or cut the kit lacks",
+    ),
+    (
+        "pack_bad_brotli",
+        "a .br brotli sibling is malformed, truncated, or uses an unsupported stream feature",
     ),
 ];
 
@@ -248,11 +297,11 @@ impl Manifest {
             .get("format_version")
             .and_then(Value::as_u64)
             .ok_or_else(|| bad("no format_version"))?;
-        if v != FORMAT_VERSION as u64 {
+        if v == 0 || v > FORMAT_VERSION as u64 {
             return Err(PackError::new(
                 "pack_version",
                 format!(
-                    "format_version {v}; this build reads {FORMAT_VERSION} (run `regia viewer pack` again)"
+                    "format_version {v}; this build reads 1..={FORMAT_VERSION} (run `regia viewer pack` again)"
                 ),
             ));
         }
@@ -330,25 +379,38 @@ pub struct Package {
 
 impl Package {
     /// Verify and decode a package from its files. `get` returns a file's bytes by path (`None`
-    /// when missing). Every listed file's size and BLAKE3 is checked before it is parsed.
+    /// when missing). If `<path>` is absent, `get` is also queried for `<path>.br` (Brotli sibling,
+    /// spec 42 § 8.5), decompressed within the manifest's listed byte cap, and checked against the
+    /// manifest's size and BLAKE3 before it is parsed.
     pub fn from_files<'a>(
         manifest_bytes: &[u8],
         mut get: impl FnMut(&str) -> Option<&'a [u8]>,
     ) -> Result<Package, PackError> {
+        use std::borrow::Cow;
+
         let _span = tracing::info_span!("viewer_package_load", bytes = manifest_bytes.len()).entered();
         let manifest = Manifest::parse(manifest_bytes)?;
-        let mut content: BTreeMap<String, &'a [u8]> = BTreeMap::new();
+        let mut content: BTreeMap<String, Cow<'a, [u8]>> = BTreeMap::new();
         for f in &manifest.files {
-            let bytes = get(&f.path)
-                .ok_or_else(|| PackError::new("pack_missing_file", format!("{} is missing", f.path)))?;
-            if bytes.len() as u64 != f.bytes || blake3_hex(bytes) != f.blake3 {
+            let bytes: Cow<'a, [u8]> = if let Some(raw) = get(&f.path) {
+                Cow::Borrowed(raw)
+            } else if let Some(br) = get(&format!("{}.br", f.path)) {
+                let decoded = brotli::decompress(br, f.bytes.saturating_add(1))?;
+                Cow::Owned(decoded)
+            } else {
+                return Err(PackError::new(
+                    "pack_missing_file",
+                    format!("{} is missing", f.path),
+                ));
+            };
+            if bytes.len() as u64 != f.bytes || blake3_hex(&bytes) != f.blake3 {
                 return Err(PackError::new(
                     "pack_hash_mismatch",
                     format!(
                         "{}: {} bytes, {}; the manifest says {} bytes, {}",
                         f.path,
                         bytes.len(),
-                        blake3_hex(bytes),
+                        blake3_hex(&bytes),
                         f.bytes,
                         f.blake3
                     ),
@@ -357,10 +419,10 @@ impl Package {
             content.insert(f.path.clone(), bytes);
         }
         let json = |name: &str| -> Result<Value, PackError> {
-            let b = content.get(name).copied().unwrap_or_default();
+            let b = content.get(name).map_or(&[][..], |c| c.as_ref());
             serde_json::from_slice(b).map_err(|e| PackError::new("pack_bad_json", format!("{name}: {e}")))
         };
-        let meshes = mesh::decode(content.get(MESH_FILE).copied().unwrap_or_default())?;
+        let meshes = mesh::decode(content.get(MESH_FILE).map_or(&[][..], |c| c.as_ref()))?;
         let recipe = json(RECIPE_FILE)?;
         let options = json(OPTIONS_FILE)?;
         let materials = json(MATERIALS_FILE)?;
@@ -459,17 +521,28 @@ pub fn read_dir(dir: &std::path::Path) -> Result<Package, PackError> {
             }
         }
     };
-    let manifest_bytes = read(MANIFEST_FILE, MAX_MANIFEST_BYTES)?.ok_or_else(|| {
-        PackError::new(
-            "pack_missing_file",
-            format!("{} has no manifest.json", dir.display()),
-        )
-    })?;
+    let manifest_bytes = match read(MANIFEST_FILE, MAX_MANIFEST_BYTES)? {
+        Some(raw) => raw,
+        None => match read(&format!("{MANIFEST_FILE}.br"), MAX_MANIFEST_BYTES)? {
+            Some(br) => brotli::decompress(&br, MAX_MANIFEST_BYTES)?,
+            None => {
+                return Err(PackError::new(
+                    "pack_missing_file",
+                    format!("{} has no manifest.json", dir.display()),
+                ));
+            }
+        },
+    };
     let manifest = Manifest::parse(&manifest_bytes)?;
     let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
     for f in &manifest.files {
         if let Some(b) = read(&f.path, MAX_FILE_BYTES)? {
             files.insert(f.path.clone(), b);
+        } else {
+            let br_path = format!("{}.br", f.path);
+            if let Some(br) = read(&br_path, MAX_FILE_BYTES)? {
+                files.insert(br_path, br);
+            }
         }
     }
     Package::from_files(&manifest_bytes, |p| files.get(p).map(Vec::as_slice))
@@ -486,9 +559,16 @@ pub struct SizeRow {
     pub bytes: u64,
     /// Bytes after gzip level 9 (what a static host with compression sends), when measured.
     pub gzip_bytes: Option<u64>,
+    /// Bytes of the `.br` Brotli sibling (spec 42 § 8.5), when written or measured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brotli_bytes: Option<u64>,
 }
 
-/// The size report of a package: per file, totals, and the budget check.
+fn is_json_kind(kind: &str) -> bool {
+    matches!(kind, "manifest" | "recipe" | "options" | "materials" | "json")
+}
+
+/// The size report of a package: per file, totals, sub-caps (spec 42 § 8.5), and the budget check.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct SizeReport {
     /// Every file including the manifest.
@@ -497,9 +577,30 @@ pub struct SizeReport {
     pub total_bytes: u64,
     /// Sum of `gzip_bytes` when every row has one.
     pub total_gzip_bytes: Option<u64>,
-    /// `BUDGET_BYTES`.
+    /// Sum of `brotli_bytes` when every row has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_brotli_bytes: Option<u64>,
+    /// `BUDGET_BYTES` (3 MB total package cap).
     pub budget_bytes: u64,
-    /// Whether `total_bytes` is within the budget.
+    /// `mesh.rvm` size in bytes.
+    pub mesh_bytes: u64,
+    /// `MESH_BUDGET_BYTES` (2 MB mesh sub-cap).
+    pub mesh_budget_bytes: u64,
+    /// Whether `mesh_bytes <= MESH_BUDGET_BYTES`.
+    pub mesh_within_budget: bool,
+    /// Sum of raw JSON file bytes (`manifest`, `recipe`, `options`, `materials`).
+    pub json_bytes: u64,
+    /// Sum of compressed JSON bytes (Brotli when available, else gzip) when measured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub json_compressed_bytes: Option<u64>,
+    /// `JSON_BUDGET_BYTES` (0.6 MB JSON sub-cap).
+    pub json_budget_bytes: u64,
+    /// Whether JSON size (compressed when measured, else raw) is within `JSON_BUDGET_BYTES`.
+    pub json_within_budget: bool,
+    /// Human-readable description of every exceeded budget or sub-cap (empty when all pass).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub budget_violations: Vec<String>,
+    /// Whether `total_bytes`, `mesh_bytes` and JSON bytes are all within their caps.
     pub within_budget: bool,
     /// Triangles over every mesh.
     pub triangles: u64,
@@ -508,34 +609,79 @@ pub struct SizeReport {
 }
 
 impl SizeReport {
-    /// A report from rows (gzip sizes optional) and mesh counts.
+    /// A report from rows (gzip/brotli sizes optional) and mesh counts.
     pub fn new(files: Vec<SizeRow>, meshes: u64, triangles: u64) -> Self {
-        let total_bytes = files.iter().map(|f| f.bytes).sum();
+        let total_bytes: u64 = files.iter().map(|f| f.bytes).sum();
         let total_gzip_bytes = files.iter().map(|f| f.gzip_bytes).sum::<Option<u64>>();
+        let total_brotli_bytes = files.iter().map(|f| f.brotli_bytes).sum::<Option<u64>>();
+        let mesh_bytes: u64 = files.iter().filter(|f| f.kind == "mesh").map(|f| f.bytes).sum();
+        let mesh_within_budget = mesh_bytes <= MESH_BUDGET_BYTES;
+        let json_rows: Vec<&SizeRow> = files.iter().filter(|f| is_json_kind(&f.kind)).collect();
+        let json_bytes: u64 = json_rows.iter().map(|f| f.bytes).sum();
+        let json_compressed_bytes = if json_rows.is_empty() {
+            None
+        } else {
+            json_rows
+                .iter()
+                .map(|f| f.brotli_bytes)
+                .sum::<Option<u64>>()
+                .or_else(|| json_rows.iter().map(|f| f.gzip_bytes).sum::<Option<u64>>())
+        };
+        let effective_json_bytes = json_compressed_bytes.unwrap_or(json_bytes);
+        let json_within_budget = effective_json_bytes <= JSON_BUDGET_BYTES;
+        let total_within_budget = total_bytes <= BUDGET_BYTES;
+        let mut budget_violations = Vec::new();
+        if !total_within_budget {
+            budget_violations.push(format!(
+                "package total {total_bytes} bytes exceeds {BUDGET_BYTES} byte budget"
+            ));
+        }
+        if !mesh_within_budget {
+            budget_violations.push(format!(
+                "mesh.rvm {mesh_bytes} bytes exceeds {MESH_BUDGET_BYTES} byte mesh sub-cap"
+            ));
+        }
+        if !json_within_budget {
+            budget_violations.push(format!(
+                "JSON {effective_json_bytes} bytes exceeds {JSON_BUDGET_BYTES} byte JSON sub-cap"
+            ));
+        }
+        let within_budget = total_within_budget && mesh_within_budget && json_within_budget;
         SizeReport {
             files,
             total_bytes,
             total_gzip_bytes,
+            total_brotli_bytes,
             budget_bytes: BUDGET_BYTES,
-            within_budget: total_bytes <= BUDGET_BYTES,
+            mesh_bytes,
+            mesh_budget_bytes: MESH_BUDGET_BYTES,
+            mesh_within_budget,
+            json_bytes,
+            json_compressed_bytes,
+            json_budget_bytes: JSON_BUDGET_BYTES,
+            json_within_budget,
+            budget_violations,
+            within_budget,
             triangles,
             meshes,
         }
     }
 
-    /// The report of a verified package (no gzip sizes; the cook adds them).
+    /// The report of a verified package (no gzip/brotli sizes; the cook adds them).
     pub fn of(package: &Package, manifest_bytes: u64) -> Self {
         let mut rows = vec![SizeRow {
             path: MANIFEST_FILE.into(),
             kind: "manifest".into(),
             bytes: manifest_bytes,
             gzip_bytes: None,
+            brotli_bytes: None,
         }];
         rows.extend(package.manifest.files.iter().map(|f| SizeRow {
             path: f.path.clone(),
             kind: f.kind.clone(),
             bytes: f.bytes,
             gzip_bytes: None,
+            brotli_bytes: None,
         }));
         SizeReport::new(rows, package.meshes.len() as u64, package.triangles() as u64)
     }
@@ -546,6 +692,57 @@ impl SizeReport {
     }
 }
 
+/// Size report for a shared studio package against [`STUDIO_BUDGET_BYTES`] (spec 42 § 8.5: 1.5 MB).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct StudioSizeReport {
+    /// Total bytes across the studio package files (excluding `.br` siblings).
+    pub total_bytes: u64,
+    /// `STUDIO_BUDGET_BYTES` (1.5 MB).
+    pub budget_bytes: u64,
+    /// Whether `total_bytes <= STUDIO_BUDGET_BYTES`.
+    pub within_budget: bool,
+    /// Human-readable violation when over the studio sub-cap.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub violation: Option<String>,
+}
+
+/// Evaluate a studio package's file sizes against [`STUDIO_BUDGET_BYTES`] (1.5 MB, spec 42 § 8.5).
+#[must_use]
+pub fn check_studio_bytes(files: &[(&str, u64)]) -> StudioSizeReport {
+    let total_bytes: u64 = files
+        .iter()
+        .filter(|(name, _)| !name.ends_with(".br"))
+        .map(|(_, bytes)| *bytes)
+        .sum();
+    let within_budget = total_bytes <= STUDIO_BUDGET_BYTES;
+    let violation = (!within_budget).then(|| {
+        format!("studio package {total_bytes} bytes exceeds {STUDIO_BUDGET_BYTES} byte studio sub-cap")
+    });
+    StudioSizeReport {
+        total_bytes,
+        budget_bytes: STUDIO_BUDGET_BYTES,
+        within_budget,
+        violation,
+    }
+}
+
+/// Measure a studio package folder on disk against [`STUDIO_BUDGET_BYTES`] (spec 42 § 8.5).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn check_studio_dir(dir: &std::path::Path) -> Result<StudioSizeReport, PackError> {
+    let io = |e: std::io::Error| PackError::new("pack_io", format!("{}: {e}", dir.display()));
+    let mut entries = Vec::new();
+    for entry in std::fs::read_dir(dir).map_err(io)? {
+        let entry = entry.map_err(io)?;
+        let meta = entry.metadata().map_err(io)?;
+        if meta.is_file() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            entries.push((name, meta.len()));
+        }
+    }
+    let borrowed: Vec<(&str, u64)> = entries.iter().map(|(n, s)| (n.as_str(), *s)).collect();
+    Ok(check_studio_bytes(&borrowed))
+}
+
 /// The format fingerprint `cargo xtask check-formats` hashes: the manifest's fields, the file
 /// kinds and the `mesh.rvm` layout. Any change to one of them must bump `FORMAT_VERSION` (or
 /// `mesh::MESH_FORMAT_VERSION`) and re-record the hash.
@@ -553,20 +750,38 @@ pub fn schema_fingerprint() -> String {
     format!(
         "{SCHEMA} v{FORMAT_VERSION}; manifest: schema format_version package_id house design_key product_keys \
          recipe_version recipe_hash kits[kit_id kit_version house] engine_version meshes[name material_slot vertices \
-         triangles] files[path kind bytes blake3] package_hash; kinds: mesh recipe options materials texture; \
+         triangles morph_targets] files[path kind bytes blake3] package_hash; kinds: mesh recipe options materials texture; \
          required: {MESH_FILE} {RECIPE_FILE} {OPTIONS_FILE} {MATERIALS_FILE}; hash: blake3 of sorted path TAB bytes \
          TAB blake3 LF; rvm v{}: magic RVM1 u32 version u32 count u32 0; mesh: u16 name u16 slot pad4 u32 flags(1 uv, \
-         2 idx32) u32 vertices u32 indices f32x3 min f32x3 max [f32x4 uv bounds] u16x3 positions pad4 i16x2 octahedral \
-         normals [u16x2 uvs] u16|u32 indices pad4",
+         2 idx32, 4 morphs) u32 vertices u32 indices f32x3 min f32x3 max [f32x4 uv bounds] u16x3 positions pad4 i16x2 octahedral \
+         normals [u16x2 uvs] u16|u32 indices pad4 [u32 morph_count (u16 name pad4 u32 sparse f32x3 scale u16|u32 ids pad4 i16x3 deltas pad4)]",
         mesh::MESH_FORMAT_VERSION
     )
 }
 
-/// Migration sources of the package format: none. A package is cooked data; a version change is
-/// handled by cooking again (`regia viewer pack`), and the reader refuses other versions with
-/// `pack_version`.
+/// Migration sources of the package format: v1 migrates to v2 ([`migrate_v1_to_v2`]).
 pub fn migration_sources() -> Vec<u32> {
-    Vec::new()
+    vec![1]
+}
+
+/// Migrate a v1 `viewer-package` file (`manifest.json` or `mesh.rvm`) to v2 (`FORMAT_VERSION`).
+pub fn migrate_v1_to_v2(bytes: &[u8]) -> Result<Vec<u8>, String> {
+    if bytes.starts_with(mesh::MAGIC.as_slice()) {
+        return mesh::migrate_v1_to_v2(bytes).map_err(|e| e.to_string());
+    }
+    let mut doc: Value = serde_json::from_slice(bytes).map_err(|e| format!("manifest.json: {e}"))?;
+    if doc.get("schema").and_then(Value::as_str) != Some(SCHEMA) {
+        return Err("not a regia.viewer_package/1 manifest".into());
+    }
+    let v = doc
+        .get("format_version")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| "manifest.json has no format_version".to_string())?;
+    if v != 1 {
+        return Err(format!("expected manifest format_version 1, got {v}"));
+    }
+    doc["format_version"] = json!(FORMAT_VERSION);
+    Ok(canonical_json(&doc).into_bytes())
 }
 
 /// `regia upgrade-project`'s probe: the format version of a package's `manifest.json` or
@@ -705,6 +920,7 @@ mod tests {
             normals: vec![[0.0, 0.0, 1.0]; 3],
             uvs: None,
             indices: vec![0, 1, 2],
+            morph_targets: Vec::new(),
         }])
         .expect("mesh");
         let recipe = canonical_json(&json!({})).into_bytes();
@@ -760,5 +976,137 @@ mod tests {
         assert_eq!(err.code, "pack_unsafe_path", "{err}");
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    /// Spec 42 § 8.5: mesh (2 MB), JSON (0.6 MB) and studio (1.5 MB) sub-caps are enforced at their
+    /// exact boundaries, even when total package size is under 3 MB.
+    #[test]
+    fn sub_caps_enforced_for_mesh_json_and_studio_at_boundaries() {
+        let row = |path: &str, kind: &str, bytes: u64, br: Option<u64>| SizeRow {
+            path: path.into(),
+            kind: kind.into(),
+            bytes,
+            gzip_bytes: None,
+            brotli_bytes: br,
+        };
+        // Exactly at the mesh (2 MB) and JSON (0.6 MB) sub-caps: within budget.
+        let ok = SizeReport::new(
+            vec![
+                row("mesh.rvm", "mesh", MESH_BUDGET_BYTES, None),
+                row("options.json", "options", 900_000, Some(JSON_BUDGET_BYTES)),
+            ],
+            1,
+            10,
+        );
+        assert!(ok.within_budget, "{ok:?}");
+        assert!(ok.mesh_within_budget);
+        assert!(ok.json_within_budget);
+        assert!(ok.budget_violations.is_empty());
+
+        // One byte past the 2 MB mesh sub-cap (total still under 3 MB): fails.
+        let mesh_over = SizeReport::new(
+            vec![
+                row("mesh.rvm", "mesh", MESH_BUDGET_BYTES + 1, None),
+                row("options.json", "options", 10_000, Some(2_000)),
+            ],
+            1,
+            10,
+        );
+        assert!(!mesh_over.mesh_within_budget);
+        assert!(!mesh_over.within_budget);
+        assert!(mesh_over.budget_violations.iter().any(|v| v.contains("mesh")));
+
+        // One byte past the 0.6 MB JSON sub-cap (total still under 3 MB): fails.
+        let json_over = SizeReport::new(
+            vec![
+                row("mesh.rvm", "mesh", 100_000, None),
+                row("options.json", "options", 900_000, Some(JSON_BUDGET_BYTES + 1)),
+            ],
+            1,
+            10,
+        );
+        assert!(!json_over.json_within_budget);
+        assert!(!json_over.within_budget);
+        assert!(json_over.budget_violations.iter().any(|v| v.contains("JSON")));
+
+        // Studio sub-cap (1.5 MB): ignores .br siblings when summing raw studio files.
+        let studio_ok = check_studio_bytes(&[("env.renv", STUDIO_BUDGET_BYTES), ("env.renv.br", 500_000)]);
+        assert!(studio_ok.within_budget);
+        assert!(studio_ok.violation.is_none());
+
+        let studio_over = check_studio_bytes(&[("env.renv", STUDIO_BUDGET_BYTES - 10), ("shadow.png", 11)]);
+        assert!(!studio_over.within_budget);
+        assert!(studio_over.violation.is_some());
+    }
+
+    /// Spec 42 § 8.5: `Package::from_files` transparently decompresses `.br` siblings when the raw
+    /// file is absent, and still verifies exact byte length and BLAKE3 against the manifest.
+    #[test]
+    fn from_files_loads_brotli_siblings_and_verifies_blake3() {
+        let mesh = mesh::encode(&[MeshData {
+            name: "part:x".into(),
+            material_slot: "body".into(),
+            positions: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+            normals: vec![[0.0, 0.0, 1.0]; 3],
+            uvs: None,
+            indices: vec![0, 1, 2],
+            ..MeshData::default()
+        }])
+        .expect("mesh");
+        let recipe = canonical_json(&json!({"schema": "jewelry.piece_recipe/1"})).into_bytes();
+        let options = canonical_json(&json!({"schema": "regia.viewer_options/1"})).into_bytes();
+        let materials = canonical_json(&json!({"schema": "regia.viewer_materials/1"})).into_bytes();
+
+        let files = vec![
+            FileEntry {
+                path: MESH_FILE.into(),
+                kind: "mesh".into(),
+                bytes: mesh.len() as u64,
+                blake3: blake3_hex(&mesh),
+            },
+            FileEntry {
+                path: RECIPE_FILE.into(),
+                kind: "recipe".into(),
+                bytes: recipe.len() as u64,
+                blake3: blake3_hex(&recipe),
+            },
+            FileEntry {
+                path: OPTIONS_FILE.into(),
+                kind: "options".into(),
+                bytes: options.len() as u64,
+                blake3: blake3_hex(&options),
+            },
+            FileEntry {
+                path: MATERIALS_FILE.into(),
+                kind: "materials".into(),
+                bytes: materials.len() as u64,
+                blake3: blake3_hex(&materials),
+            },
+        ];
+        let manifest = canonical_json(&json!({
+            "schema": SCHEMA,
+            "format_version": FORMAT_VERSION,
+            "files": files,
+            "package_hash": package_hash(&files),
+        }))
+        .into_bytes();
+
+        // Store ONLY `.br` siblings (no plain files).
+        let mut br_map: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+        br_map.insert(format!("{MESH_FILE}.br"), brotli::compress(&mesh));
+        br_map.insert(format!("{RECIPE_FILE}.br"), brotli::compress(&recipe));
+        br_map.insert(format!("{OPTIONS_FILE}.br"), brotli::compress(&options));
+        br_map.insert(format!("{MATERIALS_FILE}.br"), brotli::compress(&materials));
+
+        let pkg = Package::from_files(&manifest, |p| br_map.get(p).map(Vec::as_slice))
+            .expect("loads from .br siblings");
+        assert_eq!(pkg.meshes.len(), 1);
+        assert_eq!(pkg.meshes[0].name, "part:x");
+
+        // Tampering with a `.br` sibling (valid brotli of wrong content) fails with hash mismatch.
+        br_map.insert(format!("{RECIPE_FILE}.br"), brotli::compress(b"{}"));
+        let err = Package::from_files(&manifest, |p| br_map.get(p).map(Vec::as_slice))
+            .expect_err("tampered .br refused");
+        assert_eq!(err.code, "pack_hash_mismatch");
     }
 }

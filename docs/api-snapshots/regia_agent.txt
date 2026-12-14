@@ -37,7 +37,7 @@ AgentSettings impl Resource	derive(Resource)
 AgentTimeControl	pub struct AgentTimeControl { .. }
 AgentTimeControl impl Default	derive(Default)
 AgentTimeControl impl Resource	derive(Resource)
-AuditEntry	pub struct AuditEntry<'a> { pub frame: u64, pub unix_ms: u64, pub method: &'a str, pub params_hash: u64, pub outcome: &'a str, pub error_code: Option<&'a str>, pub duration_us: u64, pub client: &'a str }
+AuditEntry	pub struct AuditEntry<'a> { pub undo_entry: Option<u64>, pub frame: u64, pub unix_ms: u64, pub method: &'a str, pub params_hash: u64, pub outcome: &'a str, pub error_code: Option<&'a str>, pub duration_us: u64, pub client: &'a str }
 AuditEntry impl Debug	derive(Debug)
 AuditLog	pub struct AuditLog { .. }
 AuditLog impl Default	derive(Default)
@@ -50,6 +50,10 @@ AuditObserver	pub struct AuditObserver { pub ready: fn(&mut regia_ecs::prelude::
 AuditObserver impl Clone	derive(Clone)
 AuditObserver impl Copy	derive(Copy)
 AuditObserver impl Resource	derive(Resource)
+AuditUndoSource	pub struct AuditUndoSource { pub current: fn(&World) -> Option<u64> }
+AuditUndoSource impl Clone	derive(Clone)
+AuditUndoSource impl Copy	derive(Copy)
+AuditUndoSource impl Resource	derive(Resource)
 BOARD_ANSWER_AFTER	pub const BOARD_ANSWER_AFTER: Duration
 BakedZoneList	pub struct BakedZoneList { pub zones: Vec<regia_world_geom::zones::SectionVolumes> }
 BakedZoneList impl Clone	derive(Clone)
@@ -73,6 +77,12 @@ ChangeLog impl Default	derive(Default)
 ChangeLog impl Resource	derive(Resource)
 ChangeLog.records	pub records: Vec<ChangeRecord>
 ChangeLog::push	pub fn push(&mut self, _: u64, _: &str, _: String, _: Value, _: &AgentSession) -> u64
+FoliageAdoptFn	pub type FoliageAdoptFn = fn(&Path, &str, Option<&str>, Option<[f32; 2]>, Option<[f32; 3]>, u32, Option<&Path>) -> FoliageHookAnswer
+FoliageHookAnswer	pub type FoliageHookAnswer = Result<Value, (&'static str, String)>
+FoliageRigHook	pub struct FoliageRigHook { pub auto_rig: fn(&Path, Option<[f32; 3]>, u32) -> FoliageHookAnswer, pub adopt: FoliageAdoptFn }
+FoliageRigHook impl Clone	derive(Clone)
+FoliageRigHook impl Copy	derive(Copy)
+FoliageRigHook impl Resource	derive(Resource)
 GUIDE_TOPICS	pub const GUIDE_TOPICS: &[GuideTopic]
 GpuDisabled	pub struct GpuDisabled { pub code: String, pub reason: String, pub hint: String }
 GpuDisabled impl Clone	derive(Clone)
@@ -97,6 +107,8 @@ HostQualityDetection impl Debug	derive(Debug)
 HostQualityDetection impl Default	derive(Default)
 HostQualityDetection impl PartialEq	derive(PartialEq)
 HostQualityDetection impl Resource	derive(Resource)
+INJECTED_PADS	pub const INJECTED_PADS: u64
+INJECTED_PAD_DEVICE	pub const INJECTED_PAD_DEVICE: u64
 LocalReply	pub enum LocalReply { Done(Result<Value, RpcError>), Pending(Receiver<Response>) }
 LocalReply impl Debug	derive(Debug)
 MAX_AUDIT_ENTITIES	pub const MAX_AUDIT_ENTITIES: usize
@@ -106,6 +118,7 @@ MontageEditHistory	pub struct MontageEditHistory { .. }
 MontageEditHistory impl Default	derive(Default)
 MontageEditHistory impl Resource	derive(Resource)
 MontageEditHistory::depth	pub fn depth(&self, _: &str) -> usize
+PROFILER_COUNTER_NAMES	pub const MAX_COUNTER_NAMES: usize
 PlantExportHook	pub struct PlantExportHook { pub write: fn(&regia_procgen::plant::ExportJob, &std::path::Path) -> Result<regia_procgen::plant::WrittenPlant, regia_procgen::plant::PlantBuildError>, pub load_mesh: fn(&std::path::Path, &str) -> Result<regia_procgen::data::MeshData, String> }
 PlantExportHook impl Clone	derive(Clone)
 PlantExportHook impl Copy	derive(Copy)
@@ -182,6 +195,27 @@ UiHostError	pub type UiHostError = (&'static str, &'static str, String, String)
 abilities	pub mod abilities
 abilities::METHODS	pub const METHODS: &[&str]
 abilities::install_ability_methods	pub fn install_ability_methods(_: &mut World)
+anim_dynamics	pub mod anim_dynamics
+anim_dynamics::DYNAMICS_AGENT_ERROR_CODES	pub const DYNAMICS_AGENT_ERROR_CODES: [&str; 12]
+anim_dynamics::bake	pub fn bake(_: &mut World, _: &Value) -> Result<Value, RpcError>
+anim_dynamics::list	pub fn list(_: &mut World, _: &Value) -> Result<Value, RpcError>
+anim_dynamics::set_enabled	pub fn set_enabled(_: &mut World, _: &Value) -> Result<Value, RpcError>
+anim_notify_bindings	pub mod anim_notify_bindings
+anim_notify_bindings::edit	pub fn edit(_: &mut World, _: &Value) -> Result<Value, RpcError>
+anim_notify_bindings::get	pub fn get(_: &mut World, _: &Value) -> Result<Value, RpcError>
+anim_notify_bindings::log	pub fn log(_: &mut World, _: &Value) -> Result<Value, RpcError>
+anim_synth	pub mod anim_synth
+anim_synth::SYNTH_PATH_PROPERTY	pub const SYNTH_PATH_PROPERTY: &str
+anim_synth::SynthWorkers	pub struct SynthWorkers { .. }
+anim_synth::SynthWorkers impl Default	derive(Default)
+anim_synth::SynthWorkers impl Resource	derive(Resource)
+anim_synth::SynthWorkers::join	pub fn join(&self, _: &str)
+anim_synth::parse_request	pub fn parse_request(_: &std::path::Path, _: &Value) -> Result<(String, SynthRequest, Option<f32>), RpcError>
+anim_synth::report_json	pub fn report_json(_: &SynthReport) -> Value
+anim_trail	pub mod anim_trail
+anim_trail::MAX_TRAIL_BONES	pub const MAX_TRAIL_BONES: usize
+anim_trail::TRAIL_ERROR_CODES	pub const TRAIL_ERROR_CODES: [&str; 6]
+anim_trail::trail	pub fn trail(_: &mut World, _: &Value) -> Result<Value, RpcError>
 audit_targets	pub fn audit_targets(_: &Value) -> (Vec<u64>, Vec<String>)
 bake_export	pub mod bake_export
 bake_export::AUTO_BRICK_MARGIN_M	pub const AUTO_BRICK_MARGIN_M: f32
@@ -399,7 +433,9 @@ contract::DEFAULT_MAX_BYTES	pub const DEFAULT_MAX_BYTES: usize
 contract::DEFAULT_MAX_ITEMS	pub const DEFAULT_MAX_ITEMS: usize
 contract::EDITOR_HISTORY_CONTRACTS	pub const EDITOR_HISTORY_CONTRACTS: &[MethodContract]
 contract::EXTENSION_CONTRACTS	pub const EXTENSION_CONTRACTS: &[MethodContract]
+contract::GEOMETRY_FIX_HOST_CONTRACT	pub const GEOMETRY_FIX_HOST_CONTRACT: MethodContract
 contract::HOSTED_AGENT_CONTRACT	pub const HOSTED_AGENT_CONTRACT: MethodContract
+contract::HOSTED_PANEL_CONTRACT	pub const HOSTED_PANEL_CONTRACT: MethodContract
 contract::Limit	pub enum Limit { Range { param: &'static str, min: f64, max: f64 }, Items { param: &'static str, max: usize }, Bytes { param: &'static str, max: usize } }
 contract::Limit impl Clone	derive(Clone)
 contract::Limit impl Copy	derive(Copy)
@@ -1232,6 +1268,44 @@ extension::DeferredReply::id	pub fn id(&self) -> &Value
 extension::DeferredReply::new	pub fn new(_: Value, _: Sender<Response>) -> Self
 extension::DeferredReply::send	pub fn send(self, _: Result<Value, RpcError>) -> bool
 extension::type_registry	pub fn type_registry(_: &World) -> AppTypeRegistry
+extension_scaffold	pub mod extension_scaffold
+extension_scaffold::DEFAULT_FOLDER	pub const DEFAULT_FOLDER: &str
+extension_scaffold::NAME_MAX	pub const NAME_MAX: usize
+extension_scaffold::ScaffoldError	pub struct ScaffoldError { pub code: &'static str, pub field: Option<ScaffoldField>, pub message: String }
+extension_scaffold::ScaffoldError impl Clone	derive(Clone)
+extension_scaffold::ScaffoldError impl Debug	derive(Debug)
+extension_scaffold::ScaffoldError impl Display	impl Display for ScaffoldError
+extension_scaffold::ScaffoldError impl Eq	derive(Eq)
+extension_scaffold::ScaffoldError impl Error	impl Error for ScaffoldError
+extension_scaffold::ScaffoldError impl PartialEq	derive(PartialEq)
+extension_scaffold::ScaffoldField	pub enum ScaffoldField { Id, Name, Folder }
+extension_scaffold::ScaffoldField impl Clone	derive(Clone)
+extension_scaffold::ScaffoldField impl Copy	derive(Copy)
+extension_scaffold::ScaffoldField impl Debug	derive(Debug)
+extension_scaffold::ScaffoldField impl Eq	derive(Eq)
+extension_scaffold::ScaffoldField impl PartialEq	derive(PartialEq)
+extension_scaffold::ScaffoldField::name	pub fn name(self) -> &'static str
+extension_scaffold::ScaffoldKind	pub enum ScaffoldKind { Code, Content }
+extension_scaffold::ScaffoldKind impl Clone	derive(Clone)
+extension_scaffold::ScaffoldKind impl Copy	derive(Copy)
+extension_scaffold::ScaffoldKind impl Debug	derive(Debug)
+extension_scaffold::ScaffoldKind impl Default	derive(Default)
+extension_scaffold::ScaffoldKind impl Eq	derive(Eq)
+extension_scaffold::ScaffoldKind impl PartialEq	derive(PartialEq)
+extension_scaffold::ScaffoldKind::name	pub fn name(self) -> &'static str
+extension_scaffold::ScaffoldKind::parse	pub fn parse(_: &str) -> Option<Self>
+extension_scaffold::ScaffoldRequest	pub struct ScaffoldRequest { pub id: String, pub name: String, pub kind: ScaffoldKind, pub folder: String }
+extension_scaffold::ScaffoldRequest impl Clone	derive(Clone)
+extension_scaffold::ScaffoldRequest impl Debug	derive(Debug)
+extension_scaffold::ScaffoldRequest impl Eq	derive(Eq)
+extension_scaffold::ScaffoldRequest impl PartialEq	derive(PartialEq)
+extension_scaffold::ScaffoldRequest::display_name	pub fn display_name(&self) -> &str
+extension_scaffold::ScaffoldRequest::new	pub fn new(_: &str, _: ScaffoldKind) -> Self
+extension_scaffold::check	pub fn check(_: &Path, _: &ScaffoldRequest, _: &[String], _: &[String]) -> Vec<ScaffoldError>
+extension_scaffold::check_folder	pub fn check_folder(_: &str, _: &[String]) -> Result<PathBuf, ScaffoldError>
+extension_scaffold::check_id	pub fn check_id(_: &str, _: &[String]) -> Result<(), ScaffoldError>
+extension_scaffold::check_name	pub fn check_name(_: &str) -> Result<(), ScaffoldError>
+extension_scaffold::scaffold	pub fn scaffold(_: &Path, _: &ScaffoldRequest, _: &[String], _: &[String]) -> Result<PathBuf, ScaffoldError>
 fluid	pub mod fluid
 fluid::MAX_SOLIDS_PER_CALL	pub const MAX_SOLIDS_PER_CALL: usize
 fluid::MAX_STEPS_PER_CALL	pub const MAX_STEPS_PER_CALL: u64
@@ -1418,6 +1492,15 @@ local::MAX_FRAME_BYTES	pub const MAX_FRAME_BYTES: usize
 local::MAX_HANDSHAKE_BYTES	pub const MAX_HANDSHAKE_BYTES: usize
 local::start	pub fn start(_: String, _: &Path, _: Option<RenderOutBoard>) -> io::Result<Option<LocalServer>>
 log_triage	pub mod log_triage
+log_triage::OverlapPolicy	pub enum OverlapPolicy { Reject, Split }
+log_triage::OverlapPolicy impl Clone	derive(Clone)
+log_triage::OverlapPolicy impl Copy	derive(Copy)
+log_triage::OverlapPolicy impl Debug	derive(Debug)
+log_triage::OverlapPolicy impl Default	derive(Default)
+log_triage::OverlapPolicy impl Eq	derive(Eq)
+log_triage::OverlapPolicy impl PartialEq	derive(PartialEq)
+log_triage::OverlapPolicy::as_str	pub const fn as_str(self) -> &'static str
+log_triage::OverlapPolicy::parse	pub fn parse(_: &str) -> Option<Self>
 log_triage::Settings	pub struct Settings { pub bucket_seconds: f64, pub gap_seconds: f64, pub storm_factor: f64, pub storm_min_count: u64, pub top: usize, pub max_bytes: usize, pub max_files: usize, pub slow_frame_ms: f64, pub slow_rtt_ms: f64, pub loss_percent: f64 }
 log_triage::Settings impl Clone	derive(Clone)
 log_triage::Settings impl Debug	derive(Debug)
@@ -1517,6 +1600,7 @@ open_in_editor::code_editor_command	pub fn code_editor_command(_: &Path, _: &Pat
 open_in_editor::parse_target	pub fn parse_target(_: &World, _: &Value) -> Result<OpenTarget, RpcError>
 overview_markers	pub fn overview_markers(_: Option<&World>, _: &Value) -> Result<Vec<OverviewMarker>, RpcError>
 overview_settings	pub fn overview_settings(_: &Value) -> Result<OverviewSettings, RpcError>
+package_parity_proof	pub fn package_parity_proof(_: &serde_json::Value) -> Result<serde_json::Value, protocol::RpcError>
 panel_calls	pub mod panel_calls
 panel_calls::PANEL_METHODS	pub const PANEL_METHODS: &[&str]
 panel_calls::call	pub fn call(_: &mut World, _: &str, _: &Value) -> Result<Value, RpcError>
@@ -1536,6 +1620,9 @@ perf_gate::TraceRequest impl Debug	derive(Debug)
 perf_gate::perf_gate	pub fn perf_gate(_: &Value) -> Result<Value, RpcError>
 perf_gate::summary_main	pub fn summary_main(_: &SummaryRequest) -> CommandOutput
 perf_gate::trace_main	pub fn trace_main(_: &TraceRequest) -> CommandOutput
+perf_gate::trace_main_with_thresholds	pub fn trace_main_with_thresholds(_: &TraceRequest, _: Option<&str>) -> CommandOutput
+physical_play	pub mod physical_play
+physical_play::plan	pub fn plan(_: &mut World, _: &Value) -> Result<Value, RpcError>
 play_view	pub mod play_view
 play_view::DEFAULT_MAX_HEIGHT	pub const DEFAULT_MAX_HEIGHT: u32
 play_view::DEFAULT_MAX_WIDTH	pub const DEFAULT_MAX_WIDTH: u32
@@ -1553,9 +1640,11 @@ play_view::PlayMute impl Debug	derive(Debug)
 play_view::PlayMute impl Default	derive(Default)
 play_view::PlayMute impl Resource	derive(Resource)
 play_view::PlayMute.muted	pub muted: bool
+play_view::START_MUTED_ENV	pub const START_MUTED_ENV: &str
 play_view::box_downscale	pub fn box_downscale(_: &[u8], _: u32, _: u32, _: u32, _: u32) -> Vec<u8>
 play_view::fast_png	pub fn fast_png(_: &[u8], _: u32, _: u32) -> Result<Vec<u8>, String>
 play_view::fit_size	pub fn fit_size(_: u32, _: u32, _: u32, _: u32) -> (u32, u32)
+play_view::keep_muted	pub fn keep_muted(_: Option<ResMut<PlayMute>>, _: Option<ResMut<regia_audio::Audio>>)
 plugins	pub mod plugins
 plugins::ExtensionMethodSchemas	pub struct ExtensionMethodSchemas(_);
 plugins::ExtensionMethodSchemas impl Default	derive(Default)
@@ -1570,6 +1659,7 @@ plugins::info	pub fn info(_: &mut World, _: &Value) -> Result<Value, RpcError>
 plugins::list	pub fn list(_: &mut World, _: &Value) -> Result<Value, RpcError>
 plugins::method_names	pub fn method_names(_: &World) -> Vec<String>
 plugins::prepare_tool	pub fn prepare_tool(_: &ExtensionRegistry, _: &str, _: &str, _: Vec<String>, _: Vec<u8>) -> Result<ToolRun, RpcError>
+plugins::project_extension_plugin	pub fn project_extension_plugin(_: &std::path::Path) -> regia_framework::extension::ExtensionPlugin
 plugins::reload	pub fn reload(_: &mut World, _: &Value) -> Result<Value, RpcError>
 plugins::reserved_namespaces	pub fn reserved_namespaces() -> Vec<String>
 plugins::route_extension	pub fn route_extension(_: &mut World, _: &str, _: &Value) -> Option<Result<Value, RpcError>>
@@ -1580,6 +1670,30 @@ plugins::unavailable	pub fn unavailable(_: &World, _: &str) -> Option<RpcError>
 process_hosted_request	pub fn process_hosted_request(_: &mut World, _: crate::scope::ScopedInbound, _: Option<&[Permission]>, _: impl Fn(&schema::MethodSchema) -> Result<(), RpcError>)
 profiler_archetype_rows	pub fn profiler_archetype_rows(_: &regia_app::prelude::World, _: usize) -> Vec<(u64, Vec<String>)>
 profiler_entity_counts	pub fn profiler_entity_counts(_: &regia_app::prelude::World, _: usize) -> (u32, usize, Vec<(String, u64)>)
+profiler_modules	pub mod profiler_modules
+profiler_modules::Metric	pub struct Metric { pub key: &'static str, pub label: &'static str, pub source: &'static str }
+profiler_modules::Metric impl Clone	derive(Clone)
+profiler_modules::Metric impl Copy	derive(Copy)
+profiler_modules::Metric impl Debug	derive(Debug)
+profiler_modules::Metric impl Eq	derive(Eq)
+profiler_modules::Metric impl PartialEq	derive(PartialEq)
+profiler_modules::Module	pub enum Module { Audio, Physics, Ui, Rendering }
+profiler_modules::Module impl Clone	derive(Clone)
+profiler_modules::Module impl Copy	derive(Copy)
+profiler_modules::Module impl Debug	derive(Debug)
+profiler_modules::Module impl Eq	derive(Eq)
+profiler_modules::Module impl Hash	derive(Hash)
+profiler_modules::Module impl PartialEq	derive(PartialEq)
+profiler_modules::Module::ALL	pub const ALL: [Self; 4]
+profiler_modules::Module::from_key	pub fn from_key(_: &str) -> Option<Self>
+profiler_modules::Module::index	pub fn index(self) -> usize
+profiler_modules::Module::key	pub fn key(self) -> &'static str
+profiler_modules::Module::label	pub fn label(self) -> &'static str
+profiler_modules::Module::metrics	pub fn metrics(self) -> &'static[Metric]
+profiler_modules::ModuleSample	pub type ModuleSample = Vec<Option<f64>>
+profiler_modules::sample	pub fn sample(_: &World, _: Module, _: Option<&FrameProfiler>) -> ModuleSample
+profiler_modules::sample_from_json	pub fn sample_from_json(_: &Value, _: Module) -> ModuleSample
+profiler_modules::sample_json	pub fn sample_json(_: &World, _: Option<&FrameProfiler>) -> Value
 protocol	pub mod protocol
 protocol::Endpoint	pub struct Endpoint { pub url: String, pub pid: u32, pub protocol: String, pub token_file: String, pub app: String }
 protocol::Endpoint impl Clone	derive(Clone)
@@ -1627,6 +1741,11 @@ publish_project_overview	pub fn publish_project_overview(_: &Path, _: ImportLimi
 publish_source_asset	pub fn publish_source_asset(_: &Path, _: ImportLimits, _: &Value, _: &str, _: bool, _: bool) -> Result<Value, RpcError>
 read_project_source	pub fn read_project_source(_: &Path, _: ImportLimits, _: &Value) -> Result<ProjectSource, RpcError>
 read_project_source_observed	pub fn read_project_source_observed(_: &Path, _: ImportLimits, _: &Value, _: &mut dyn FnMut(u64, usize) -> std::ops::ControlFlow<()>) -> Result<ProjectSource, RpcError>
+release_tools	pub mod release_tools
+release_tools::VIEWS	pub const VIEWS: [&str; 7]
+release_tools::compare_stills	pub fn compare_stills(_: &Path, _: &Path, _: f64) -> Result<Value, &'static str>
+release_tools::crash_bundles	pub fn crash_bundles(_: &Value) -> Result<Value, &'static str>
+release_tools::player_bytes	pub fn player_bytes(_: &[u8], _: &[u8], _: &[String]) -> Result<Value, &'static str>
 render_job	pub mod render_job
 render_job::AudioSettings	pub struct AudioSettings { pub sample_rate: Option<u32>, pub format: Option<String>, pub stems: Vec<String>, pub timeline: Option<String> }
 render_job::AudioSettings impl Clone	derive(Clone)
@@ -1745,6 +1864,7 @@ req_path::project_path	pub fn project_path(_: &World, _: &str, _: &str) -> Resul
 req_path::project_path_in	pub fn project_path_in(_: &Path, _: &str, _: &str) -> Result<PathBuf, RpcError>
 req_path::project_root	pub fn project_root(_: &World) -> PathBuf
 req_path::read_file_capped	pub fn read_file_capped(_: &Path, _: u64) -> std::io::Result<Vec<u8>>
+req_path::write_new_temp	pub fn write_new_temp(_: &Path, _: &[u8]) -> std::io::Result<()>
 require_not_feed_owned	pub fn require_not_feed_owned(_: &World, _: Entity) -> Result<(), RpcError>
 resolve_project_path	pub fn resolve_project_path(_: &Path, _: &str) -> Result<PathBuf, RpcError>
 review	pub mod review
@@ -1970,6 +2090,17 @@ seeing_overlays::EDITOR_ONLY_OVERLAYS	pub const EDITOR_ONLY_OVERLAYS: &[&str]
 seeing_overlays::GRID_COLOR	pub const GRID_COLOR: [u8; 4]
 seeing_overlays::LIGHT_COLOR	pub const LIGHT_COLOR: [u8; 4]
 seeing_overlays::MAX_SEGMENTS	pub const MAX_SEGMENTS: usize
+seeing_overlays::OVERLAY_DEPTH_BIAS	pub const OVERLAY_DEPTH_BIAS: f32
+seeing_overlays::OverlayDepth	pub struct OverlayDepth<'a> { pub depth: &'a[f32], pub width: u32, pub height: u32 }
+seeing_overlays::OverlayDepth impl Clone	derive(Clone)
+seeing_overlays::OverlayDepth impl Copy	derive(Copy)
+seeing_overlays::OverlayDepth impl Debug	derive(Debug)
+seeing_overlays::OverlayDepth::new	impl<'a> OverlayDepth<'a>: pub fn new(_: &'a[f32], _: u32, _: u32) -> Option<Self>
+seeing_overlays::OverlayDepth::sample_at_output	impl<'a> OverlayDepth<'a>: pub fn sample_at_output(&self, _: u32, _: u32, _: u32, _: u32) -> f32
+seeing_overlays::OverlayLabel	pub struct OverlayLabel { pub at: [f32; 3], pub text: String }
+seeing_overlays::OverlayLabel impl Clone	derive(Clone)
+seeing_overlays::OverlayLabel impl Debug	derive(Debug)
+seeing_overlays::OverlayLabel impl PartialEq	derive(PartialEq)
 seeing_overlays::OverlaySegment	pub struct OverlaySegment { pub a: [f32; 3], pub b: [f32; 3], pub color: [u8; 4] }
 seeing_overlays::OverlaySegment impl Clone	derive(Clone)
 seeing_overlays::OverlaySegment impl Copy	derive(Copy)
@@ -1986,8 +2117,14 @@ seeing_overlays::SENSOR_COLOR	pub const SENSOR_COLOR: [u8; 4]
 seeing_overlays::bounds_segments	pub fn bounds_segments(_: &World) -> Vec<OverlaySegment>
 seeing_overlays::collider_segments	pub fn collider_segments(_: &World) -> Vec<OverlaySegment>
 seeing_overlays::collider_segments_colored	pub fn collider_segments_colored(_: &World, _: impl Fn(Entity, bool) -> [u8; 4]) -> Vec<OverlaySegment>
+seeing_overlays::collider_segments_filtered	pub fn collider_segments_filtered(_: &World, _: impl Fn(Entity) -> bool, _: impl Fn(Entity, bool) -> [u8; 4]) -> Vec<OverlaySegment>
+seeing_overlays::collider_shape_segments	pub fn collider_shape_segments(_: &ColliderShape, _: Affine3A, _: [u8; 4]) -> Vec<OverlaySegment>
+seeing_overlays::draw_labels_with_depth	pub fn draw_labels_with_depth(_: &mut[u8], _: u32, _: u32, _: &OverlayView, _: &[OverlayLabel], _: Option<&OverlayDepth<'_>>) -> u64
 seeing_overlays::draw_segments	pub fn draw_segments(_: &mut[u8], _: u32, _: u32, _: &OverlayView, _: &[OverlaySegment]) -> u64
+seeing_overlays::draw_segments_with_depth	pub fn draw_segments_with_depth(_: &mut[u8], _: u32, _: u32, _: &OverlayView, _: &[OverlaySegment], _: Option<&OverlayDepth<'_>>) -> u64
 seeing_overlays::grid_segments	pub fn grid_segments() -> Vec<OverlaySegment>
+seeing_overlays::hull_labels	pub fn hull_labels(_: &World) -> Vec<OverlayLabel>
+seeing_overlays::labels_for	pub fn labels_for(_: &World, _: &[&str]) -> Vec<OverlayLabel>
 seeing_overlays::light_radius_segments	pub fn light_radius_segments(_: &World) -> Vec<OverlaySegment>
 seeing_overlays::segments_for	pub fn segments_for(_: &World, _: &[&str]) -> Vec<OverlaySegment>
 seeing_overlays::sensor_segments	pub fn sensor_segments(_: &World, _: impl Fn(Entity) -> bool) -> Vec<OverlaySegment>
@@ -2071,6 +2208,10 @@ shot_list::shot_list_schema_fingerprint	pub fn shot_list_schema_fingerprint() ->
 shot_list::valid_shot_name	pub fn valid_shot_name(_: &str) -> bool
 source_inputs_digest	pub fn source_inputs_digest(_: &Path, _: ImportLimits, _: &Value) -> Result<String, RpcError>
 source_summary	pub fn source_summary(_: &TerrainSource, _: ImportLimits) -> Value
+sparse_volumes	pub mod sparse_volumes
+sparse_volumes::from_fluid	pub fn from_fluid(_: &mut World, _: &Value) -> Result<Value, RpcError>
+sparse_volumes::get	pub fn get(_: &mut World, _: &Value) -> Result<Value, RpcError>
+sparse_volumes::set_quality	pub fn set_quality(_: &mut World, _: &Value) -> Result<Value, RpcError>
 startup_idle	pub mod startup_idle
 startup_idle::GpuLiveObjects	pub struct GpuLiveObjects { pub shader_modules: u64, pub bind_group_layouts: u64, pub pipeline_layouts: u64, pub render_pipelines: u64, pub compute_pipelines: u64, pub bind_groups: u64, pub buffers: u64, pub textures: u64, pub texture_views: u64, pub samplers: u64 }
 startup_idle::GpuLiveObjects impl Clone	derive(Clone)
@@ -2149,6 +2290,27 @@ terrain_mesh_layers::TerrainMeshLayersLoading impl Debug	derive(Debug)
 terrain_mesh_layers::TerrainMeshLayersLoading impl Resource	derive(Resource)
 terrain_mesh_layers::set_shell_settings	pub fn set_shell_settings(_: &mut World, _: &Value) -> Result<Value, RpcError>
 terrain_mesh_layers::shell_settings	pub fn shell_settings(_: &mut World, _: &Value) -> Result<Value, RpcError>
+terrain_offline	pub mod terrain_offline
+terrain_offline::run	pub fn run(_: &mut World, _: &Value) -> Result<Value, RpcError>
+toolsets	pub mod toolsets
+toolsets::McpSettings	pub struct McpSettings { pub enabled: Option<BTreeSet<String>>, pub tool_prefix: String, pub max_protocol_version: Option<String> }
+toolsets::McpSettings impl Clone	derive(Clone)
+toolsets::McpSettings impl Debug	derive(Debug)
+toolsets::McpSettings impl Default	derive(Default)
+toolsets::McpSettings impl Deserialize	derive(Deserialize)
+toolsets::McpSettings::load	pub fn load(_: &Path) -> Result<Self, String>
+toolsets::NAMESPACE_MEMBERSHIPS	pub static NAMESPACE_MEMBERSHIPS: [&str; schema::METHODS.len()]
+toolsets::Selection	pub struct Selection { pub enabled: Option<BTreeSet<String>> }
+toolsets::Selection impl Clone	derive(Clone)
+toolsets::Selection impl Debug	derive(Debug)
+toolsets::Selection impl Default	derive(Default)
+toolsets::Selection impl Resource	derive(Resource)
+toolsets::Selection::allows	pub fn allows(&self, _: &str) -> bool
+toolsets::Selection::apply	pub fn apply(&mut self, _: &Value, _: &Value) -> Result<(Value, bool), RpcError>
+toolsets::find_methods	pub fn find_methods(_: &Value, _: &str, _: usize) -> Vec<Value>
+toolsets::memberships	pub fn memberships(_: &str) -> Vec<String>
+toolsets::names	pub fn names(_: &Value) -> BTreeSet<String>
+toolsets::suggested	pub fn suggested(_: &str) -> String
 trace	pub mod trace
 trace::MAX_NAME_CHARS	pub const MAX_NAME_CHARS: usize
 trace::MAX_SHOT_SIDE	pub const MAX_SHOT_SIDE: u32

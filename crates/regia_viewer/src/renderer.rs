@@ -20,6 +20,8 @@ use crate::mesh::{VERTEX_STRIDE, ViewerBounds, ViewerMeshData, ViewerVertex};
 pub const LUT_WIDTH: u32 = 64;
 /// How many lookups the atlas holds.
 pub const LUT_ROWS: u32 = 64;
+/// Maximum byte size of any uniform buffer in the viewer (WebGL2 16 KiB cap, spec 42 § 4.1).
+pub const MAX_UNIFORM_BUFFER_BYTES: u64 = 16 * 1024;
 /// Width and height of the split-sum table.
 pub const DFG_SIZE: u32 = 32;
 /// The split-sum table baked by `regia_viewer_bake_env --dfg`.
@@ -257,6 +259,10 @@ impl<T> Slots<T> {
             items: Vec::new(),
             free: Vec::new(),
         }
+    }
+
+    fn peek_next_slot(&self) -> u32 {
+        self.free.last().copied().unwrap_or(self.items.len() as u32)
     }
 
     fn insert(&mut self, value: T) -> (u32, u32) {
@@ -527,6 +533,25 @@ fn material_stride(device: &wgpu::Device) -> u32 {
     (MATERIAL_BLOCK_SIZE as u32).div_ceil(align) * align
 }
 
+/// How many material slots fit inside [`MAX_UNIFORM_BUFFER_BYTES`] at `stride` bytes per slot.
+pub(crate) fn max_material_slots_for_stride(stride: u32) -> u32 {
+    let stride = u64::from(stride.max(1));
+    (MAX_UNIFORM_BUFFER_BYTES / stride) as u32
+}
+
+/// Checks whether `needed_slots` at `stride` bytes per slot stays within [`MAX_UNIFORM_BUFFER_BYTES`].
+pub(crate) fn check_material_uniform_cap(needed_slots: u32, stride: u32) -> Result<(), ViewerError> {
+    let bytes = u64::from(needed_slots) * u64::from(stride.max(1));
+    if bytes > MAX_UNIFORM_BUFFER_BYTES {
+        return Err(ViewerError::MaterialBufferFull {
+            slots: max_material_slots_for_stride(stride),
+            bytes,
+            cap: MAX_UNIFORM_BUFFER_BYTES,
+        });
+    }
+    Ok(())
+}
+
 /// Pops a validation error scope without an executor (native only).
 ///
 /// `wgpu`'s native backend resolves the pop future immediately (the captured error is read back
@@ -712,8 +737,9 @@ impl ViewerRenderer {
 
         let look_views = [white_texture(&device, &queue), white_texture(&device, &queue)];
 
-        let material_capacity = 16;
         let stride = material_stride(&device);
+        let max_slots = max_material_slots_for_stride(stride);
+        let material_capacity = 16u32.min(max_slots);
         let material_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("viewer materials"),
             size: u64::from(material_capacity) * u64::from(stride),
@@ -890,14 +916,33 @@ impl ViewerRenderer {
             .ok_or(ViewerError::StaleHandle("mesh"))
     }
 
+    /// Maximum material slots that fit inside the 16 KiB uniform buffer cap at this device's
+    /// uniform buffer offset alignment.
+    #[must_use]
+    pub fn max_material_slots(&self) -> u32 {
+        max_material_slots_for_stride(self.material_stride)
+    }
+
+    /// Current byte size of the material uniform buffer (always at most [`MAX_UNIFORM_BUFFER_BYTES`]).
+    #[must_use]
+    pub fn material_buffer_bytes(&self) -> u64 {
+        u64::from(self.material_capacity) * u64::from(self.material_stride)
+    }
+
     /// Creates a material slot.
-    pub fn create_material(&mut self, material: &ViewerMaterial) -> MaterialHandle {
+    ///
+    /// # Errors
+    /// [`ViewerError::MaterialBufferFull`] when adding another slot would push the material
+    /// uniform buffer past the 16 KiB WebGL2 cap ([`MAX_UNIFORM_BUFFER_BYTES`]).
+    pub fn create_material(&mut self, material: &ViewerMaterial) -> Result<MaterialHandle, ViewerError> {
+        let next_slot = self.materials.peek_next_slot();
+        check_material_uniform_cap(next_slot + 1, self.material_stride)?;
         let (slot, generation) = self.materials.insert(MaterialSlot { value: *material });
         self.ensure_material_capacity(slot + 1);
         self.write_material(slot, material);
         self.batches_dirty = true;
         self.dirty = true;
-        MaterialHandle { slot, generation }
+        Ok(MaterialHandle { slot, generation })
     }
 
     /// Switches a material: one block write, and at most another prebuilt pipeline. An identical value
@@ -1579,7 +1624,8 @@ impl ViewerRenderer {
         if needed <= self.material_capacity {
             return;
         }
-        let capacity = needed.next_power_of_two();
+        let max_slots = self.max_material_slots().max(1);
+        let capacity = needed.next_power_of_two().min(max_slots);
         self.material_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("viewer materials"),
             size: u64::from(capacity) * u64::from(self.material_stride),
@@ -1952,5 +1998,32 @@ mod tests {
         // Non-finite components are zeroed, never NaN in the encoder.
         let clear = clear_value([f32::NAN, 0.0, 0.0, 1.0], true);
         assert!(clear[0].is_finite() && clear.iter().all(|v| *v >= 0.0));
+    }
+
+    /// Spec 42 § 4.1: whole uniform buffers are capped at 16 KiB (`MAX_UNIFORM_BUFFER_BYTES`).
+    #[test]
+    fn uniform_cap_enforced_at_exact_16kb_boundary() {
+        use super::{
+            MAX_UNIFORM_BUFFER_BYTES, ViewerError, check_material_uniform_cap, max_material_slots_for_stride,
+        };
+        assert_eq!(MAX_UNIFORM_BUFFER_BYTES, 16_384);
+        assert_eq!(max_material_slots_for_stride(256), 64);
+        assert_eq!(check_material_uniform_cap(64, 256), Ok(()));
+        let err = check_material_uniform_cap(65, 256).expect_err("slot 65 exceeds 16 KiB");
+        assert_eq!(
+            err,
+            ViewerError::MaterialBufferFull {
+                slots: 64,
+                bytes: 65 * 256,
+                cap: 16_384,
+            }
+        );
+        // Non-power-of-two slot counts (e.g. 384-byte stride -> 42 slots = 16,128 bytes <= 16,384).
+        assert_eq!(max_material_slots_for_stride(384), 42);
+        assert_eq!(check_material_uniform_cap(42, 384), Ok(()));
+        assert!(matches!(
+            check_material_uniform_cap(43, 384),
+            Err(ViewerError::MaterialBufferFull { slots: 42, .. })
+        ));
     }
 }

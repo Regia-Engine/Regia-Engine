@@ -675,6 +675,37 @@ impl AnimationClip {
         }
     }
 
+    /// The clip played `scale` times as long (2.0 plays at half speed over twice the duration):
+    /// the duration and every key, notify, curve and node-track time are multiplied by `scale`.
+    /// A non-finite or non-positive `scale` returns an unchanged copy.
+    #[must_use]
+    pub fn time_scaled(&self, scale: f32) -> Self {
+        let mut out = self.clone();
+        if !scale.is_finite() || scale <= 0.0 || scale == 1.0 {
+            return out;
+        }
+        out.duration = crate::num::finite_or(self.duration, 0.0).max(0.0) * scale;
+        for track in &mut out.tracks {
+            scale_curve_times(&mut track.translations, scale);
+            scale_curve_times(&mut track.rotations, scale);
+            scale_curve_times(&mut track.scales, scale);
+        }
+        for track in &mut out.morph_tracks {
+            scale_curve_times(&mut track.weights, scale);
+        }
+        for notify in &mut out.notifies {
+            notify.time *= scale;
+        }
+        for curve in &mut out.curves {
+            scale_curve_times(&mut curve.curve, scale);
+        }
+        for track in &mut out.property_tracks {
+            scale_curve_times(&mut track.curve, scale);
+        }
+        out.node_animation = self.node_animation.as_ref().map(|nodes| nodes.time_scaled(scale));
+        out
+    }
+
     /// Advance a clip-local time by `delta`, wrapping at `duration` when `looping` (a negative
     /// `delta` plays in reverse and wraps at 0). A clip that does not loop clamps to
     /// `0..=duration`. Returns the new time and whether it wrapped; [`ClipStep::advance`] also
@@ -816,6 +847,14 @@ fn quat_pow(q: Quat, k: i32) -> Quat {
     let s = det_sin(half);
     let axis = v / length;
     Quat::from_xyzw(axis.x * s, axis.y * s, axis.z * s, det_cos(half))
+}
+
+fn scale_curve_times<T>(curve: &mut TrackCurve<T>, scale: f32) {
+    if let TrackCurve::Animated { times, .. } = curve {
+        for time in times {
+            *time *= scale;
+        }
+    }
 }
 
 fn slice_curve_vec3(curve: &TrackCurve<Vec3>, start: f32, end: f32) -> TrackCurve<Vec3> {

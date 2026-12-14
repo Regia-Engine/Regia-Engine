@@ -63,6 +63,8 @@ pub enum ThumbSource {
     /// A material the GPU renders on the built-in sphere (`.material.ron`, `.matgraph.ron`,
     /// `.matinst.ron`).
     Material,
+    /// A procedural plant graph whose preview mesh the GPU renders (`.pgraph.ron`).
+    Procgen,
 }
 
 impl ThumbSource {
@@ -80,6 +82,8 @@ impl ThumbSource {
             .any(|ext| lower.ends_with(ext))
         {
             Some(Self::Material)
+        } else if lower.ends_with(".pgraph.ron") {
+            Some(Self::Procgen)
         } else {
             None
         }
@@ -211,6 +215,7 @@ pub struct ThumbStats {
 enum Job {
     /// Read the cached picture, or make one from a texture (meshes come back as `NeedsGpu`).
     Load {
+        root: PathBuf,
         rel: String,
         key: u64,
         source: PathBuf,
@@ -226,7 +231,7 @@ enum Job {
 
 enum Outcome {
     Image(egui::ColorImage, ThumbOrigin),
-    NeedsGpu,
+    NeedsGpu(Option<Arc<LoadedModel>>),
     Failed(String),
 }
 
@@ -270,6 +275,7 @@ fn spawn_worker() -> Option<Worker> {
 fn run_job(job: Job) -> Option<Reply> {
     match job {
         Job::Load {
+            root,
             rel,
             key,
             source,
@@ -278,7 +284,7 @@ fn run_job(job: Job) -> Option<Reply> {
             px,
         } => {
             let _span = tracing::info_span!(target: "regia_editor", "thumb_load").entered();
-            let outcome = load_or_make(&source, &file, kind, px);
+            let outcome = load_or_make(&root, &rel, &source, &file, kind, px);
             Some(Reply::Loaded { rel, key, outcome })
         }
         Job::Store { file, rgba, px } => {
@@ -291,12 +297,16 @@ fn run_job(job: Job) -> Option<Reply> {
     }
 }
 
-fn load_or_make(source: &Path, file: &Path, kind: ThumbSource, px: u32) -> Outcome {
+fn load_or_make(root: &Path, rel: &str, source: &Path, file: &Path, kind: ThumbSource, px: u32) -> Outcome {
     if let Some(image) = read_cached(file, px) {
         return Outcome::Image(image, ThumbOrigin::Disk);
     }
     match kind {
-        ThumbSource::Mesh | ThumbSource::Material => Outcome::NeedsGpu,
+        ThumbSource::Mesh | ThumbSource::Material => Outcome::NeedsGpu(None),
+        ThumbSource::Procgen => match crate::procgen::plant_preview::plant_thumbnail_model(root, rel, 0) {
+            Ok(model) => Outcome::NeedsGpu(Some(model)),
+            Err(err) => Outcome::Failed(err),
+        },
         ThumbSource::Texture => match make_texture_thumb(source, px) {
             Ok(rgba) => {
                 if let Err(err) = store_png(file, &rgba, px) {
@@ -498,7 +508,7 @@ pub struct ThumbCache {
     queued: HashMap<String, u64>,
     /// Outstanding (path, source key) pairs, including superseded versions awaiting replies.
     in_flight: HashSet<(String, u64)>,
-    gpu_wait: VecDeque<(String, u64)>,
+    gpu_wait: VecDeque<(String, u64, Option<Arc<LoadedModel>>)>,
     gpu_waiting: HashSet<String>,
     worker: Option<Worker>,
     worker_started: bool,
@@ -877,6 +887,7 @@ impl ThumbCache {
                     root.join(&rel)
                 },
                 file: cache_file(&root, key),
+                root,
                 rel,
                 key,
                 kind,
@@ -947,9 +958,9 @@ impl ThumbCache {
                 }
                 self.insert(rel, key, image, origin);
             }
-            Outcome::NeedsGpu => {
+            Outcome::NeedsGpu(prebuilt) => {
                 if self.gpu_waiting.insert(rel.clone()) {
-                    self.gpu_wait.push_back((rel, key));
+                    self.gpu_wait.push_back((rel, key, prebuilt));
                 }
             }
             Outcome::Failed(message) => {
@@ -1022,7 +1033,7 @@ impl ThumbCache {
         let _span = tracing::info_span!(target: "regia_editor", "thumb_render_meshes").entered();
         let mut done = 0;
         while done < budget {
-            let Some((rel, key)) = self.gpu_wait.pop_front() else {
+            let Some((rel, key, prebuilt)) = self.gpu_wait.pop_front() else {
                 break;
             };
             self.gpu_waiting.remove(&rel);
@@ -1031,9 +1042,15 @@ impl ThumbCache {
                 self.stats.stale_results += 1;
                 continue;
             }
-            let subject = match ThumbSource::of(&rel) {
-                Some(ThumbSource::Material) => material_sphere(library, &root, &rel),
-                _ => library.model(Some(root.as_path()), &rel),
+            let subject = match prebuilt {
+                Some(model) => Ok(model),
+                None => match ThumbSource::of(&rel) {
+                    Some(ThumbSource::Material) => material_sphere(library, &root, &rel),
+                    Some(ThumbSource::Procgen) => {
+                        crate::procgen::plant_preview::plant_thumbnail_model(&root, &rel, 0)
+                    }
+                    _ => library.model(Some(root.as_path()), &rel),
+                },
             };
             let rendered = subject.and_then(|model| {
                 let mut guard = self
@@ -1801,6 +1818,10 @@ mod tests {
             ThumbSource::of("assets/g.matgraph.ron"),
             Some(ThumbSource::Material)
         );
+        assert_eq!(
+            ThumbSource::of("assets/plants/bush.pgraph.ron"),
+            Some(ThumbSource::Procgen)
+        );
         assert_eq!(ThumbSource::of("assets/x.ktx2"), None, "no decoder: icon");
     }
 
@@ -2210,6 +2231,63 @@ mod tests {
             world.resource::<crate::content::ContentView>().grid,
             "a refused call changes nothing"
         );
+    }
+
+    #[test]
+    fn procgen_plant_graph_renders_a_lit_thumbnail_and_caches_it_on_disk() {
+        let starter =
+            regia_procgen::plant::starter("starter/plant_bush.pgraph.ron").expect("built-in plant starter");
+        let root = project(
+            "thumb_procgen_plant",
+            &[("assets/plants/bush.pgraph.ron", starter.as_bytes().to_vec())],
+        );
+        let path = rel("assets/plants/bush.pgraph.ron");
+        let mut cache = ThumbCache::new(48, 16);
+        cache.set_root(Some(&root));
+        cache.begin_frame();
+        assert_eq!(
+            cache.request(&path),
+            ThumbState::Pending,
+            "plant .pgraph.ron should be queued for a thumbnail"
+        );
+        cache.finish();
+        assert_eq!(cache.state(&path), ThumbState::NeedsGpu);
+
+        let device = RenderDevice::shared_headless().expect("headless GPU (lavapipe)");
+        let library = MeshLibrary::default();
+        assert_eq!(cache.render_meshes(&device, &library, 4), 1);
+        assert_eq!(cache.state(&path), ThumbState::Ready);
+        assert_eq!(cache.origin(&path), Some(ThumbOrigin::Rendered));
+        let image = cache.image(&path).expect("rendered plant thumbnail");
+        assert_eq!(image.size, [48, 48]);
+        assert!(
+            image.pixels.iter().any(|p| *p != image.pixels[0]),
+            "lit plant thumbnail should not be a single flat color"
+        );
+
+        // Flush the store job and confirm a fresh cache loads it from disk.
+        drop(cache);
+        let mut again = ThumbCache::new(48, 16);
+        again.set_root(Some(&root));
+        again.begin_frame();
+        assert_eq!(again.request(&path), ThumbState::Pending);
+        again.finish();
+        assert_eq!(again.state(&path), ThumbState::Ready);
+        assert_eq!(again.origin(&path), Some(ThumbOrigin::Disk));
+
+        // Non-Plant procedural graphs fail cleanly so the browser falls back to an icon.
+        let non_plant = regia_procgen::ProcGraph::default().to_ron();
+        let non_plant_path = rel("assets/plants/scatter.pgraph.ron");
+        std::fs::write(root.join(&non_plant_path), non_plant.as_bytes()).expect("write scatter");
+        again.begin_frame();
+        assert_eq!(again.request(&non_plant_path), ThumbState::Pending);
+        again.finish();
+        assert!(
+            matches!(again.state(&non_plant_path), ThumbState::Failed(msg) if msg.contains("Plant")),
+            "expected clean failure for non-Plant graph; got {:?}",
+            again.state(&non_plant_path)
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
 

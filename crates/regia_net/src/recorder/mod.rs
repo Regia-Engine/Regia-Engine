@@ -15,6 +15,7 @@
 
 pub mod demo_set;
 pub mod format;
+pub mod own;
 pub mod playback;
 pub mod ring;
 pub mod sink;
@@ -34,6 +35,7 @@ use crate::session::{NetSession, PeerId};
 pub use format::{
     EndReason, NETDEMO_FORMAT_VERSION, NetDemoError, NetDemoHeader, NetDemoReader, RecorderView,
 };
+pub use own::NetClientRecorder;
 pub use playback::NetReplayClock;
 pub use ring::RingStatus;
 
@@ -183,6 +185,92 @@ struct FileRecording {
     keyframes: u64,
     first_tick: Option<NetTick>,
     last_tick: Option<NetTick>,
+    /// The header body's CRC-32 once the header is written (a demo set's row names it).
+    header_crc: Option<u32>,
+    /// The header's level.
+    level: String,
+    /// In a demo set: the segment's path relative to the manifest's folder. Empty otherwise.
+    set_file: String,
+}
+
+impl FileRecording {
+    fn new(
+        sink: sink::FileSink,
+        path: PathBuf,
+        config: &RecorderConfig,
+        keyframe_every_ticks: u32,
+        header: NetDemoHeader,
+        set_file: String,
+    ) -> Self {
+        Self {
+            sink,
+            path,
+            max_bytes: config.max_bytes,
+            max_seconds: config.max_seconds,
+            keyframe_every_ticks,
+            level: header.level.clone(),
+            header: Some(header),
+            ticks: 0,
+            keyframes: 0,
+            first_tick: None,
+            last_tick: None,
+            header_crc: None,
+            set_file,
+        }
+    }
+}
+
+/// A demo that spans level changes (spec 103 § 15.2, ADR-11212): one segment file per level and, at the stop, the
+/// `.netdemoset.ron` manifest that lists them.
+#[derive(Debug)]
+struct SetRecording {
+    manifest: PathBuf,
+    /// The segments' folder, relative to the manifest's folder: the manifest's name without its suffix.
+    folder: String,
+    config: RecorderConfig,
+    /// The header every segment shares but for its level and first tick.
+    template: NetDemoHeader,
+    /// Closed segments, in play order; the writer threads may still be syncing them.
+    done: Vec<SetSegment>,
+    /// The number of the newest segment file.
+    index: u32,
+    /// Why the set ended, when something other than travel closed its segment (a cap, a slow disk).
+    ended: Option<EndReason>,
+}
+
+#[derive(Debug)]
+struct SetSegment {
+    closing: sink::ClosingSink,
+    summary: RecordingSummary,
+    file: String,
+    level: String,
+    header_crc: u32,
+}
+
+/// A finished demo set (spec 103 § 15.2).
+#[derive(Debug, Clone, PartialEq)]
+pub struct DemoSetSummary {
+    /// Where the manifest is.
+    pub manifest: PathBuf,
+    /// Its segments in play order, one per level.
+    pub segments: Vec<RecordingSummary>,
+}
+
+impl DemoSetSummary {
+    /// The set as one recording: the manifest's path, the segments' bytes, ticks and keyframes summed, the first
+    /// segment's first tick, the last segment's last tick and end reason.
+    #[must_use]
+    pub fn as_recording(&self) -> RecordingSummary {
+        RecordingSummary {
+            path: self.manifest.clone(),
+            bytes: self.segments.iter().map(|s| s.bytes).sum(),
+            ticks: self.segments.iter().map(|s| s.ticks).sum(),
+            keyframes: self.segments.iter().map(|s| s.keyframes).sum(),
+            first_tick: self.segments.first().map(|s| s.first_tick).unwrap_or_default(),
+            last_tick: self.segments.last().map(|s| s.last_tick).unwrap_or_default(),
+            reason: self.segments.last().map(|s| s.reason).unwrap_or_default(),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -212,6 +300,8 @@ pub struct NetRecorder {
     /// A file ended by a cap or a failure, waiting for `stop_recording`.
     finished: Option<Finished>,
     ring: Option<RingRecording>,
+    /// A demo set: travel closes the segment and opens the next (spec 103 § 15.2).
+    set: Option<SetRecording>,
     /// The session's level: travel ends a file and starts the ring over. Apart from a file's header label.
     session_level: String,
     hz: f64,
@@ -241,6 +331,14 @@ pub struct NetRecorder {
 
 impl Drop for NetRecorder {
     fn drop(&mut self) {
+        if let Some(set) = self.set.take() {
+            let current = self.file.take();
+            let failed = self.finished.take();
+            if let Err(e) = close_set(set, current, failed) {
+                tracing::warn!(target: "net", error = %e, "net.recording_lost_at_exit");
+            }
+            return;
+        }
         if let Some(f) = self.file.take()
             && let Err(e) = close_file(f, EndReason::Stopped)
         {
@@ -375,6 +473,13 @@ impl NetRecorder {
             h.first_tick = tick;
             h.encode()
         });
+        if let Some(crc) = header
+            .as_deref()
+            .and_then(|h| h.get(16..20))
+            .and_then(|b| b.try_into().ok())
+        {
+            f.header_crc = Some(u32::from_le_bytes(crc));
+        }
         let incoming = header.as_ref().map_or(0, Vec::len) + key.len() + self.file_chunk.len();
         if f.max_bytes > 0 && f.sink.written() + (incoming + format::END_CHUNK_BYTES) as u64 > f.max_bytes {
             self.finish_file(EndReason::SizeCap);
@@ -424,6 +529,9 @@ impl NetRecorder {
             let path = f.path.clone();
             // The write that failed already stopped the writer: this does not wait on the disk.
             f.sink.abandon();
+            if let Some(set) = self.set.as_mut() {
+                set.ended = Some(EndReason::Stopped);
+            }
             self.finished = Some(Finished::Failed { path, error });
         }
     }
@@ -433,6 +541,29 @@ impl NetRecorder {
         let Some(f) = self.file.take() else {
             return;
         };
+        if let Some(set) = self.set.as_mut() {
+            let (file, level, header_crc) = (
+                f.set_file.clone(),
+                f.level.clone(),
+                f.header_crc.unwrap_or_default(),
+            );
+            // A segment with nothing in it (travel twice before a send tick) is left out of the set.
+            if let Ok((closing, summary)) = begin_close(f, reason) {
+                set.done.push(SetSegment {
+                    closing,
+                    summary,
+                    file,
+                    level,
+                    header_crc,
+                });
+            }
+            if reason == EndReason::LevelChanged {
+                self.open_next_segment();
+            } else {
+                set.ended = Some(reason);
+            }
+            return;
+        }
         self.finished = Some(match begin_close(f, reason) {
             Ok((closing, summary)) => Finished::Closing { closing, summary },
             Err((path, error)) => Finished::Failed { path, error },
@@ -454,6 +585,34 @@ impl NetRecorder {
                 r.ring.restart();
             }
             self.force_keyframe = true;
+        }
+    }
+
+    /// The next segment of a demo set, on the session's new level. Only at travel: the file is created here and its
+    /// writer thread started.
+    fn open_next_segment(&mut self) {
+        let level = self.session_level.clone();
+        let Some(set) = self.set.as_mut() else {
+            return;
+        };
+        set.index += 1;
+        let file = format!("{}/{:03}.netdemo", set.folder, set.index);
+        let path = set
+            .manifest
+            .parent()
+            .map_or_else(|| PathBuf::from(&file), |d| d.join(&file));
+        let mut header = set.template.clone();
+        header.level = level;
+        match sink::FileSink::create(&path, set.config.overwrite, &[]) {
+            Ok(sink) => {
+                let every = set.template.keyframe_every_ticks;
+                self.file = Some(FileRecording::new(sink, path, &set.config, every, header, file));
+            }
+            Err(error) => {
+                tracing::warn!(target: "net", error = %error, "net.recorder_set_segment_failed");
+                set.ended = Some(EndReason::Stopped);
+                self.finished = Some(Finished::Failed { path, error });
+            }
         }
     }
 
@@ -495,6 +654,21 @@ impl NetRecorder {
                 });
             }
             None => {}
+        }
+        if file.is_none()
+            && let Some(set) = self.set.as_ref()
+            && let Some(last) = set.done.last()
+        {
+            file = Some(FileStatus {
+                path: last.summary.path.clone(),
+                bytes: last.summary.bytes,
+                ticks: last.summary.ticks,
+                keyframes: last.summary.keyframes,
+                first_tick: Some(last.summary.first_tick),
+                last_tick: Some(last.summary.last_tick),
+                ended: set.ended,
+                error: None,
+            });
         }
         RecorderStatus {
             view: self.view,
@@ -656,9 +830,14 @@ fn release_connection(world: &mut World) {
 /// `net_not_server`, `recorder_busy`, `recorder_view_conflict`, `recorder_view_invalid`, `recorder_config_invalid`,
 /// `netdemo_exists`, `netdemo_io`.
 pub fn start_recording(world: &mut World, path: &Path, config: RecorderConfig) -> Result<(), NetDemoError> {
+    if let RecorderView::Own(peer) = config.view
+        && world.get_resource::<NetMode>().copied().unwrap_or_default() == NetMode::Client
+    {
+        return own::start(world, path, peer, &config);
+    }
     require_server(world)?;
     if let Some(rec) = world.get_resource::<NetRecorder>()
-        && (rec.file.is_some() || rec.finished.is_some())
+        && (rec.file.is_some() || rec.finished.is_some() || rec.set.is_some())
     {
         return Err(NetDemoError::Busy("file"));
     }
@@ -689,18 +868,237 @@ pub fn start_recording(world: &mut World, path: &Path, config: RecorderConfig) -
     };
     let header = make_header(world, every, config.view, &level);
     let mut rec = world.resource_mut::<NetRecorder>();
-    rec.file = Some(FileRecording {
+    rec.file = Some(FileRecording::new(
         sink,
-        path: path.to_path_buf(),
-        max_bytes: config.max_bytes,
-        max_seconds: config.max_seconds,
-        keyframe_every_ticks: every,
-        header: Some(header),
-        ticks: 0,
-        keyframes: 0,
-        first_tick: None,
-        last_tick: None,
+        path.to_path_buf(),
+        &config,
+        every,
+        header,
+        String::new(),
+    ));
+    Ok(())
+}
+
+/// Starts recording this server's stream as a demo set that spans level changes (spec 103 § 15.2, ADR-11212). `manifest`
+/// ends in `.netdemoset.ron`; each level goes to its own `.netdemo` in the folder named like the manifest without its
+/// suffix (`demos/match.netdemoset.ron` → `demos/match/001.netdemo`, `002.netdemo`, ...). Session travel closes the
+/// segment with `level_changed` and opens the next on the new level, from a keyframe. A cap or a slow disk ends the set.
+/// [`stop_recording_set`] (or [`stop_recording`]) writes the manifest atomically. Each segment's level is the session's;
+/// `config.level` names the level only while no session names one. The caps apply per segment.
+///
+/// # Errors
+/// As [`start_recording`], plus `recorder_config_invalid` for a path that does not end in `.netdemoset.ron`, or no level
+/// name (no session level and an empty `config.level`); `netdemo_exists` when the manifest exists and `overwrite` is
+/// off.
+pub fn start_recording_set(
+    world: &mut World,
+    manifest: &Path,
+    config: RecorderConfig,
+) -> Result<(), NetDemoError> {
+    require_server(world)?;
+    if let Some(rec) = world.get_resource::<NetRecorder>()
+        && (rec.file.is_some() || rec.finished.is_some() || rec.set.is_some())
+    {
+        return Err(NetDemoError::Busy("file"));
+    }
+    let name = manifest.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+    let Some(folder) = name
+        .strip_suffix(demo_set::NETDEMO_SET_SUFFIX)
+        .filter(|f| !f.is_empty())
+    else {
+        return Err(NetDemoError::ConfigInvalid(
+            "a demo set's path ends in .netdemoset.ron",
+        ));
+    };
+    let first_file = format!("{folder}/001.netdemo");
+    let probe = demo_set::NetDemoSet {
+        format_version: demo_set::NETDEMO_SET_FORMAT_VERSION,
+        segments: vec![demo_set::NetDemoSegment {
+            file: first_file.clone(),
+            level: "probe".to_string(),
+            first_tick: 0,
+            last_tick: 0,
+            header_crc: 0,
+        }],
+    };
+    if probe.validate().is_err() {
+        return Err(NetDemoError::ConfigInvalid(
+            "a demo set's name must make a plain folder name",
+        ));
+    }
+    if config.max_seconds < 0.0 || !config.max_seconds.is_finite() {
+        return Err(NetDemoError::ConfigInvalid("max_seconds"));
+    }
+    if config.max_bytes > 0 && config.max_bytes < 4096 {
+        return Err(NetDemoError::ConfigInvalid(
+            "max_bytes must be 0 or at least 4096",
+        ));
+    }
+    let hz = runtime::tick_hz(world);
+    let every = keyframe_ticks(config.keyframe_every_s, hz)?;
+    if let RecorderView::Own(p) = config.view {
+        return Err(NetDemoError::ViewOwnOnServer(p.0));
+    }
+    if world
+        .get_resource::<NetRecorder>()
+        .and_then(|r| r.view)
+        .is_some_and(|v| v != config.view)
+    {
+        return Err(NetDemoError::ViewConflict);
+    }
+    let session = session_level(world);
+    let level = if session.is_empty() {
+        config.level.clone()
+    } else {
+        session
+    };
+    if level.is_empty() {
+        return Err(NetDemoError::ConfigInvalid(
+            "a demo set names each segment's level: host a session with a level, or set RecorderConfig::level",
+        ));
+    }
+    if manifest.exists() && !config.overwrite {
+        return Err(NetDemoError::Exists(manifest.display().to_string()));
+    }
+    let dir = manifest.parent().map(Path::to_path_buf).unwrap_or_default();
+    std::fs::create_dir_all(dir.join(folder))
+        .map_err(|e| NetDemoError::Io(format!("{}: {e}", dir.join(folder).display())))?;
+    let path = dir.join(&first_file);
+    let sink = sink::FileSink::create(&path, config.overwrite, &[])?;
+    ensure_connection(world, config.view)?;
+    let template = make_header(world, every, config.view, &level);
+    let mut rec = world.resource_mut::<NetRecorder>();
+    rec.file = Some(FileRecording::new(
+        sink,
+        path,
+        &config,
+        every,
+        template.clone(),
+        first_file,
+    ));
+    rec.set = Some(SetRecording {
+        manifest: manifest.to_path_buf(),
+        folder: folder.to_string(),
+        config,
+        template,
+        done: Vec::new(),
+        index: 1,
+        ended: None,
     });
+    Ok(())
+}
+
+/// Stops a demo set: closes its current segment, waits for every segment's sync and rename, and writes the
+/// `.netdemoset.ron` manifest atomically (spec 103 § 15.2). A segment that recorded nothing is left out. When a later
+/// segment failed, the manifest is still written for every segment that committed before returning that error.
+///
+/// # Errors
+/// `recorder_idle` when no set runs; what a segment's close reports (`netdemo_io`, `netdemo_exists`); `netdemo_io`
+/// when no segment recorded anything; `netdemo_exists` when a manifest appeared meanwhile and `overwrite` is off.
+pub fn stop_recording_set(world: &mut World) -> Result<DemoSetSummary, NetDemoError> {
+    let _span = tracing::trace_span!("net_recorder_set_stop").entered();
+    let Some(mut rec) = world.get_resource_mut::<NetRecorder>() else {
+        return Err(NetDemoError::Idle);
+    };
+    let Some(set) = rec.set.take() else {
+        return Err(NetDemoError::Idle);
+    };
+    let current = rec.file.take();
+    let failed = rec.finished.take();
+    release_connection(world);
+    close_set(set, current, failed)
+}
+
+/// Shared close path for [`stop_recording_set`] and [`NetRecorder`]'s drop: closes any open segment, waits for every
+/// segment's sync and rename, writes `<name>.netdemoset.ron` for every segment that committed, and then returns the
+/// first segment or manifest error.
+fn close_set(
+    mut set: SetRecording,
+    current: Option<FileRecording>,
+    failed: Option<Finished>,
+) -> Result<DemoSetSummary, NetDemoError> {
+    if let Some(f) = current {
+        let (file, level, header_crc) = (
+            f.set_file.clone(),
+            f.level.clone(),
+            f.header_crc.unwrap_or_default(),
+        );
+        if let Ok((closing, summary)) = begin_close(f, EndReason::Stopped) {
+            set.done.push(SetSegment {
+                closing,
+                summary,
+                file,
+                level,
+                header_crc,
+            });
+        }
+    }
+    let mut segments = Vec::with_capacity(set.done.len());
+    let mut rows = Vec::with_capacity(set.done.len());
+    let mut first_error = None;
+    for seg in set.done {
+        match collect(seg.closing, seg.summary) {
+            Ok(summary) => {
+                rows.push(demo_set::NetDemoSegment {
+                    file: seg.file,
+                    level: seg.level,
+                    first_tick: summary.first_tick.0,
+                    last_tick: summary.last_tick.0,
+                    header_crc: seg.header_crc,
+                });
+                segments.push(summary);
+            }
+            Err(e) => {
+                first_error.get_or_insert(e);
+            }
+        }
+    }
+    if let Some(Finished::Failed { error, .. }) = failed {
+        first_error.get_or_insert(error);
+    }
+    let manifest_err = if rows.is_empty() {
+        None
+    } else {
+        write_set_manifest(&set.manifest, set.config.overwrite, rows).err()
+    };
+    if let Some(e) = first_error {
+        if let Some(me) = manifest_err {
+            tracing::warn!(target: "net", error = %me, "net.recording_set_manifest_failed");
+        }
+        return Err(e);
+    }
+    if let Some(me) = manifest_err {
+        return Err(me);
+    }
+    if segments.is_empty() {
+        return Err(NetDemoError::Io(
+            "nothing was recorded: no send tick ran since the start".to_string(),
+        ));
+    }
+    tracing::info!(
+        target: "net",
+        path = %set.manifest.display(),
+        segments = segments.len(),
+        "net.recording_set_closed"
+    );
+    Ok(DemoSetSummary {
+        manifest: set.manifest,
+        segments,
+    })
+}
+
+fn write_set_manifest(
+    path: &Path,
+    overwrite: bool,
+    segments: Vec<demo_set::NetDemoSegment>,
+) -> Result<(), NetDemoError> {
+    let manifest = demo_set::NetDemoSet {
+        format_version: demo_set::NETDEMO_SET_FORMAT_VERSION,
+        segments,
+    };
+    manifest.validate().map_err(NetDemoError::DemoSet)?;
+    let text = manifest.to_ron_string().map_err(NetDemoError::DemoSet)?;
+    sink::write_atomic(path, overwrite, &[text.as_bytes()])?;
     Ok(())
 }
 
@@ -732,6 +1130,18 @@ fn make_header(world: &World, every: u32, view: RecorderView, level: &str) -> Ne
 /// `recorder_idle`, or what ended it: `netdemo_io`, or `netdemo_exists` when a file appeared at the path meanwhile (both
 /// name where a whole recording stays).
 pub fn stop_recording(world: &mut World) -> Result<RecordingSummary, NetDemoError> {
+    if world
+        .get_resource::<NetClientRecorder>()
+        .is_some_and(NetClientRecorder::is_busy)
+    {
+        return own::stop(world);
+    }
+    if world
+        .get_resource::<NetRecorder>()
+        .is_some_and(|r| r.set.is_some())
+    {
+        return stop_recording_set(world).map(|s| s.as_recording());
+    }
     let Some(mut rec) = world.get_resource_mut::<NetRecorder>() else {
         return Err(NetDemoError::Idle);
     };
@@ -866,6 +1276,11 @@ pub fn export_ring(
 /// What the recorder is doing.
 #[must_use]
 pub fn recorder_status(world: &World) -> RecorderStatus {
+    if let Some(own) = world.get_resource::<NetClientRecorder>()
+        && own.is_busy()
+    {
+        return own.status();
+    }
     world
         .get_resource::<NetRecorder>()
         .map(NetRecorder::status)
@@ -874,23 +1289,45 @@ pub fn recorder_status(world: &World) -> RecorderStatus {
 
 // ---- the hooks of `runtime::server_send` ---------------------------------------------------------
 
-/// Before a send tick's gather: a due keyframe's connection joins, for this gather.
+/// Before a send tick's gather: a level change on a file or demo set closes the previous segment first so the travel
+/// tick starts the next segment from a forced keyframe; then a due keyframe's connection joins, for this gather.
 pub(crate) fn before_gather(world: &mut World, tick: NetTick) {
-    let Some(mut rec) = world.get_resource_mut::<NetRecorder>() else {
-        return;
-    };
-    let Some(view) = rec.view else {
-        return;
-    };
-    if !rec.keyframe_due(tick) {
+    if world
+        .get_resource::<NetRecorder>()
+        .is_none_or(|r| r.view.is_none())
+    {
         return;
     }
-    rec.keyframe_wanted = true;
-    rec.force_keyframe = false;
-    rec.last_keyframe = Some(tick);
-    world
-        .resource_mut::<ServerReplication>()
-        .add_recorder_conn(KEYFRAME_PEER, view);
+    let mut release = false;
+    let mut add_keyframe = None;
+    world.resource_scope(|world, mut rec: Mut<NetRecorder>| {
+        if (rec.file.is_some() || rec.set.is_some())
+            && let Some(s) = world.get_resource::<NetSession>().and_then(|s| s.server())
+        {
+            rec.follow_session_level(s.level());
+        }
+        if rec.release_ready() {
+            release = true;
+            return;
+        }
+        let Some(view) = rec.view else {
+            return;
+        };
+        if !rec.keyframe_due(tick) {
+            return;
+        }
+        rec.keyframe_wanted = true;
+        rec.force_keyframe = false;
+        rec.last_keyframe = Some(tick);
+        add_keyframe = Some(view);
+    });
+    if release {
+        release_connection(world);
+    } else if let Some(view) = add_keyframe {
+        world
+            .resource_mut::<ServerReplication>()
+            .add_recorder_conn(KEYFRAME_PEER, view);
+    }
 }
 
 /// After the gather: the keyframe connection's section becomes the keyframe, and the connection goes.
@@ -945,6 +1382,11 @@ pub(crate) fn after_send(world: &mut World, tick: NetTick) {
                 true
             }
         });
+        if (rec.file.is_some() || rec.set.is_some())
+            && let Some(s) = world.get_resource::<NetSession>().and_then(|s| s.server())
+        {
+            rec.follow_session_level(s.level());
+        }
         if rec.frames_this_tick == 0 {
             return;
         }
@@ -957,4 +1399,83 @@ pub(crate) fn after_send(world: &mut World, tick: NetTick) {
         }
     });
     release_connection(world);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime::{net_apply, net_receive, net_send};
+    use crate::session::lifecycle::HostOptions;
+    use crate::settings::{NetSettings, StateChannel};
+
+    #[test]
+    fn fail_file_during_set_marks_set_ended_and_writes_committed_manifest() {
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "netdemo-set-fail-file-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let manifest = dir.join("disk_fail.netdemoset.ron");
+
+        let mut world = World::new();
+        world.insert_resource(NetMode::DedicatedServer);
+        let mut settings = NetSettings::default();
+        settings.replication.send_every_ticks = 1;
+        settings.replication.state_channel = StateChannel::Reliable;
+        world.insert_resource(settings);
+        runtime::ensure_resources(&mut world);
+        let mut session = NetSession::default();
+        session
+            .host_local(
+                HostOptions {
+                    level: "map1".to_string(),
+                    ..Default::default()
+                },
+                true,
+            )
+            .expect("hosts");
+        world.insert_resource(session);
+
+        start_recording_set(&mut world, &manifest, RecorderConfig::default()).expect("starts");
+        for _ in 0..4 {
+            net_receive(&mut world);
+            net_apply(&mut world);
+            net_send(&mut world);
+        }
+        world
+            .resource_mut::<NetSession>()
+            .travel("map2")
+            .expect("travels");
+        for _ in 0..3 {
+            net_receive(&mut world);
+            net_apply(&mut world);
+            net_send(&mut world);
+        }
+
+        world
+            .resource_mut::<NetRecorder>()
+            .fail_file(NetDemoError::Io("simulated disk full".to_string()));
+        assert!(
+            world
+                .resource::<NetRecorder>()
+                .set
+                .as_ref()
+                .and_then(|s| s.ended)
+                .is_some(),
+            "fail_file during a set must mark the set ended"
+        );
+        let err = stop_recording_set(&mut world).expect_err("returns the segment write error");
+        assert_eq!(err.code(), "netdemo_io");
+        assert!(
+            manifest.is_file(),
+            "manifest must be written for segment 1 even when segment 2 failed with fail_file"
+        );
+        let set = demo_set::NetDemoSet::from_ron_str(&std::fs::read_to_string(&manifest).expect("reads"))
+            .expect("valid manifest");
+        assert_eq!(set.segments.len(), 1);
+        assert_eq!(set.segments[0].level, "map1");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

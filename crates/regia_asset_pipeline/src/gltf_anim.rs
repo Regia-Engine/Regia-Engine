@@ -421,6 +421,122 @@ fn checked_trs(matrix: Mat4) -> Option<LocalBind> {
     (bind.translation.is_finite() && bind.rotation.is_finite() && bind.scale.is_finite()).then_some(bind)
 }
 
+/// [`checked_trs`], or for a singular matrix (a zero scale axis somewhere in its chain) a
+/// column-wise decomposition: each nonzero column gives a scale and, orthonormalized in x, y, z
+/// order, a rotation axis; the axes a zero column leaves undetermined complete a right-handed
+/// basis (KI-TL-016). The result reproduces the matrix exactly when it has no shear, so a joint
+/// scaled to zero keeps its rotation and its zero axis. `None` only for a non-finite matrix.
+fn robust_trs(matrix: Mat4) -> Option<LocalBind> {
+    if let Some(bind) = checked_trs(matrix) {
+        return Some(bind);
+    }
+    if !matrix.is_finite() {
+        return None;
+    }
+    let cols = [
+        matrix.x_axis.truncate(),
+        matrix.y_axis.truncate(),
+        matrix.z_axis.truncate(),
+    ];
+    let mut axes: [Option<Vec3>; 3] = [None; 3];
+    for (i, col) in cols.iter().enumerate() {
+        let mut v = *col;
+        for axis in axes.iter().flatten() {
+            v -= *axis * v.dot(*axis);
+        }
+        let len = v.length();
+        if len.is_normal() && len > 1e-6 * col.length() {
+            axes[i] = Some(v / len);
+        }
+    }
+    let basis = match axes {
+        [Some(x), Some(y), Some(z)] => [x, y, z],
+        [Some(x), Some(y), None] => [x, y, x.cross(y)],
+        [Some(x), None, Some(z)] => [x, z.cross(x), z],
+        [None, Some(y), Some(z)] => [y.cross(z), y, z],
+        [Some(x), None, None] => {
+            let y = x.any_orthonormal_vector();
+            [x, y, x.cross(y)]
+        }
+        [None, Some(y), None] => {
+            let z = y.any_orthonormal_vector();
+            [y.cross(z), y, z]
+        }
+        [None, None, Some(z)] => {
+            let x = z.any_orthonormal_vector();
+            [x, z.cross(x), z]
+        }
+        [None, None, None] => [Vec3::X, Vec3::Y, Vec3::Z],
+    };
+    let rotation =
+        Quat::from_mat3(&regia_core::math::Mat3::from_cols(basis[0], basis[1], basis[2])).normalize();
+    let scale = Vec3::new(
+        cols[0].dot(basis[0]),
+        cols[1].dot(basis[1]),
+        cols[2].dot(basis[2]),
+    );
+    let bind = LocalBind {
+        translation: matrix.w_axis.truncate(),
+        rotation,
+        scale,
+    };
+    (bind.translation.is_finite() && bind.rotation.is_finite() && bind.scale.is_finite()).then_some(bind)
+}
+
+/// `inverse(world[ancestor]) * world[node]` computed without an inverse: the product of the local
+/// matrices on the path below `ancestor` down to `node` (`None` when `ancestor` is not above it).
+/// Defined even when a node on or above the path has a zero scale (KI-TL-016).
+fn chain_local(
+    locals: &[Mat4],
+    parents: &[Option<usize>],
+    ancestor: Option<usize>,
+    node: usize,
+) -> Option<Mat4> {
+    let mut matrix = *locals.get(node)?;
+    let mut cursor = parents.get(node).copied().flatten();
+    let mut guard = 0;
+    while cursor != ancestor {
+        let at = cursor?;
+        matrix = *locals.get(at)? * matrix;
+        cursor = parents.get(at).copied().flatten();
+        guard += 1;
+        if guard > locals.len() {
+            return None;
+        }
+    }
+    Some(matrix)
+}
+
+/// The static local matrix of every node (identity past the last node).
+fn node_locals(gltf: &gltf::Document, len: usize) -> Vec<Mat4> {
+    let mut locals = vec![Mat4::IDENTITY; len];
+    for node in gltf.nodes() {
+        if let Some(slot) = locals.get_mut(node.index()) {
+            *slot = matrix_of(node.transform());
+        }
+    }
+    locals
+}
+
+/// The inverse of `matrix`, or for a singular one the pseudo-inverse of its [`robust_trs`]
+/// decomposition (`S⁺ · Rᵀ · T⁻¹`, a zero scale axis inverting to zero), so an inverse bind
+/// matrix of a zero-scale joint collapses what it skins instead of turning it to NaN.
+fn robust_inverse(matrix: Mat4) -> Mat4 {
+    if invertible(&matrix) {
+        return matrix.inverse();
+    }
+    let Some(bind) = robust_trs(matrix) else {
+        return Mat4::ZERO;
+    };
+    let inv_scale = bind
+        .scale
+        .to_array()
+        .map(|s| if s.is_normal() { 1.0 / s } else { 0.0 });
+    Mat4::from_diagonal(Vec4::new(inv_scale[0], inv_scale[1], inv_scale[2], 1.0))
+        * Mat4::from_quat(bind.rotation.inverse())
+        * Mat4::from_translation(-bind.translation)
+}
+
 struct BuiltSkin {
     skeleton: Skeleton,
     /// glTF node index → joint id.
@@ -430,6 +546,54 @@ struct BuiltSkin {
     /// split for separate translation, rotation and scale channels.
     root_frames: Vec<(u32, LocalBind)>,
     mesh_node: Option<usize>,
+    vertex_basis: Mat4,
+}
+
+/// The skeleton and vertex basis for an uncooked skinned glTF mesh.
+pub struct GltfSkinBinding {
+    /// Skeleton in the coordinate space used by the animation importer.
+    pub skeleton: Skeleton,
+    /// Transform to apply to input mesh positions before using the skeleton palette.
+    pub vertex_basis: Mat4,
+    /// The skeleton joint index for each glTF skin joint slot.
+    pub slot_joints: Vec<u32>,
+}
+
+/// Reads the binding for a skin from a checked glTF document and its buffers, without loading
+/// animation channels or images. Callers that read raw mesh attributes apply the vertex basis
+/// because the imported inverse bind matrices already account for that transform.
+///
+/// # Errors
+/// Returns a glTF animation error if the node hierarchy or the skin is unusable.
+pub fn import_skin_binding(
+    document: &gltf::Document,
+    skin: gltf::Skin<'_>,
+    buffers: &[gltf::buffer::Data],
+    settings: &GltfAnimSettings,
+) -> Result<GltfSkinBinding, GltfAnimError> {
+    let worlds = node_worlds(document)?;
+    let parents = node_parents(document, worlds.len());
+    let buffers: Vec<&[u8]> = buffers.iter().map(|buffer| buffer.0.as_slice()).collect();
+    let built = build_skeleton(document, skin.clone(), &worlds, &parents, &buffers, settings)?;
+    let slot_joints = skin
+        .joints()
+        .map(|joint| {
+            built
+                .node_to_joint
+                .get(joint.index())
+                .copied()
+                .flatten()
+                .ok_or_else(|| GltfAnimError::Skin {
+                    index: skin.index(),
+                    reason: format!("node {} has no joint index", joint.index()),
+                })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(GltfSkinBinding {
+        skeleton: built.skeleton,
+        vertex_basis: built.vertex_basis,
+        slot_joints,
+    })
 }
 
 /// The matrix the mesh importer bakes into a skinned primitive of `skin_index` (cooked mesh v2,
@@ -599,7 +763,7 @@ pub(crate) fn skin_joint_layout(
 }
 
 fn build_skeleton(
-    gltf: &gltf::Gltf,
+    gltf: &gltf::Document,
     skin: gltf::Skin<'_>,
     worlds: &[Mat4],
     parents: &[Option<usize>],
@@ -639,6 +803,7 @@ fn build_skeleton(
         );
     }
 
+    let locals = node_locals(gltf, worlds.len());
     let mut names = Vec::with_capacity(order.len());
     let mut skel_parents = Vec::with_capacity(order.len());
     let mut bind = Vec::with_capacity(order.len());
@@ -648,22 +813,26 @@ fn build_skeleton(
         let node = joint_nodes[old];
         let name = layout_names[new_id].clone();
         let parent_new = parent_index[old].map(|p| order.iter().position(|o| *o == p).unwrap_or(0) as u32);
-        // A zero scale axis on the joint or on a node above it leaves no rotation to decompose and
-        // no inverse: glam returns NaN there (its asserts are off), and that rest pose would skin
-        // every vertex to NaN. Refuse the skin instead.
+        // A zero scale axis on the joint or on a node above it leaves no rotation for glam to
+        // decompose and no inverse (glam returns NaN there, its asserts are off), and that rest
+        // pose would skin every vertex to NaN. Such a joint takes the
+        // product of the local matrices below its parent joint instead of an inverse, decomposed
+        // column-wise (KI-TL-016): a bone scaled to zero cooks with its rotation and its zero
+        // axis. Only a non-finite transform is refused.
         let unusable = || GltfAnimError::Skin {
             index: skin_index,
             reason: format!(
-                "joint `{name}` (node {node}) has no usable rest pose: it or a node above it has a zero \
-                 or non-finite scale"
+                "joint `{name}` (node {node}) has no usable rest pose: it or a node above it has a \
+                 non-finite transform"
             ),
         };
         let local_matrix = match joint_parent_node[old] {
             Some(parent_node) => {
-                if !invertible(&worlds[parent_node]) {
-                    return Err(unusable());
+                if invertible(&worlds[parent_node]) {
+                    worlds[parent_node].inverse() * worlds[node]
+                } else {
+                    chain_local(&locals, parents, Some(parent_node), node).ok_or_else(unusable)?
                 }
-                worlds[parent_node].inverse() * worlds[node]
             }
             None => {
                 // A root joint lives in scene space: its glTF parent chain (armature node,
@@ -674,7 +843,7 @@ fn build_skeleton(
                     .flatten()
                     .and_then(|p| worlds.get(p).copied())
                     .unwrap_or(Mat4::IDENTITY);
-                let frame = checked_trs(axis * parent_world).ok_or_else(unusable)?;
+                let frame = robust_trs(axis * parent_world).ok_or_else(unusable)?;
                 if frame.scale.max_element() - frame.scale.min_element()
                     > 1e-4 * frame.scale.abs().max_element()
                 {
@@ -689,7 +858,7 @@ fn build_skeleton(
                 axis * worlds[node]
             }
         };
-        let local = checked_trs(local_matrix).ok_or_else(unusable)?;
+        let local = robust_trs(local_matrix).ok_or_else(unusable)?;
         names.push(name);
         skel_parents.push(parent_new);
         bind.push(local);
@@ -719,6 +888,25 @@ fn build_skeleton(
                 index: skin_index,
                 reason: e.to_string(),
             })?;
+        // A zero-scale joint has no inverse: its bind matrix is the pseudo-inverse instead of the
+        // NaN `from_local_bind` computed (KI-TL-016). Invertible joints keep their exact values.
+        if skeleton.inverse_bind_matrices.iter().any(|m| !m.is_finite()) {
+            let mut globals: Vec<Mat4> = Vec::with_capacity(skeleton.len());
+            for (joint, local) in skeleton.bind_pose.iter().enumerate() {
+                let matrix =
+                    Mat4::from_scale_rotation_translation(local.scale, local.rotation, local.translation);
+                let global = match skeleton.parents[joint] {
+                    Some(p) => globals.get(p as usize).copied().unwrap_or(Mat4::IDENTITY) * matrix,
+                    None => matrix,
+                };
+                globals.push(global);
+            }
+            for (ibm, global) in skeleton.inverse_bind_matrices.iter_mut().zip(&globals) {
+                if !ibm.is_finite() {
+                    *ibm = robust_inverse(*global);
+                }
+            }
+        }
     } else {
         skeleton.validate().map_err(|e| GltfAnimError::Skin {
             index: skin_index,
@@ -737,6 +925,7 @@ fn build_skeleton(
         root_joints,
         root_frames,
         mesh_node,
+        vertex_basis: bake,
     })
 }
 
@@ -799,6 +988,7 @@ fn collect_sockets(
     parents: &[Option<usize>],
     built: &BuiltSkin,
 ) -> Vec<ImportedSocket> {
+    let locals = node_locals(gltf, worlds.len());
     let mut sockets = Vec::new();
     for node in gltf.nodes() {
         let Some(raw_name) = node.name() else {
@@ -819,7 +1009,14 @@ fn collect_sockets(
             .position(|id| *id == Some(joint))
             .unwrap_or(node.index());
         let offset = if joint_node < worlds.len() && node.index() < worlds.len() {
-            trs_of(worlds[joint_node].inverse() * worlds[node.index()])
+            if invertible(&worlds[joint_node]) {
+                trs_of(worlds[joint_node].inverse() * worlds[node.index()])
+            } else {
+                // Under a zero-scale joint: the path's local matrices, no inverse (KI-TL-016).
+                chain_local(&locals, parents, Some(joint_node), node.index())
+                    .and_then(robust_trs)
+                    .unwrap_or_default()
+            }
         } else {
             LocalBind::default()
         };
@@ -2225,53 +2422,5 @@ mod tests {
                 "{keys:?}"
             );
         }
-    }
-
-    /// A zero scale axis on a joint, on the root joint (every other
-    /// joint's ancestor), or on a non-joint node above the root joint decomposed to a NaN rest rotation that cooked as `Ok`.
-    /// Each is a skin error now.
-    #[test]
-    fn a_zero_scale_joint_or_parent_is_a_skin_error_not_a_nan_rest_pose() {
-        let (json, bin) = sample_json_and_bin();
-        let swap = |from: &str, to: &str| {
-            let out = json.replace(from, to);
-            assert_ne!(out, json, "fixture text `{from}` not found");
-            out
-        };
-        let zero_bone = swap(
-            r#"{"name": "bone", "translation": [0.0, 1.0, 0.0], "children": [2]}"#,
-            r#"{"name": "bone", "translation": [0.0, 1.0, 0.0], "scale": [0.0, 1.0, 1.0], "children": [2]}"#,
-        );
-        // The root joint, which is also the bone's parent joint.
-        let zero_root = swap(
-            r#"{"name": "root", "translation": [1.0, 0.0, 0.0], "children": [1]}"#,
-            r#"{"name": "root", "translation": [1.0, 0.0, 0.0], "scale": [1.0, 0.0, 1.0], "children": [1]}"#,
-        );
-        let zero_armature = swap(
-            r#"{"name": "socket_muzzle", "translation": [0.0, 0.0, -0.2]}"#,
-            r#"{"name": "socket_muzzle", "translation": [0.0, 0.0, -0.2]},
-                {"name": "armature", "scale": [0.0, 0.0, 0.0], "children": [0]}"#,
-        )
-        .replace(r#""scenes": [{"nodes": [0]}]"#, r#""scenes": [{"nodes": [3]}]"#);
-        for (what, text) in [
-            ("joint", zero_bone),
-            ("root joint", zero_root),
-            ("armature", zero_armature),
-        ] {
-            for settings in [keep(), GltfAnimSettings::default()] {
-                match import_gltf_animation(&glb(&text, &bin), &settings) {
-                    Err(GltfAnimError::Skin { reason, .. }) => {
-                        assert!(reason.contains("no usable rest pose"), "{what}: {reason}");
-                    }
-                    Ok(import) => panic!(
-                        "{what}: a zero scale imported as {:?}",
-                        import.skins[0].skeleton.bind_pose
-                    ),
-                    Err(other) => panic!("{what}: expected a skin error, got {other}"),
-                }
-            }
-        }
-        // The unmodified fixture still imports.
-        import_gltf_animation(&glb(&json, &bin), &keep()).expect("sample");
     }
 }

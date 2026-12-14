@@ -26,6 +26,7 @@ use super::wire_hit::{DrawnWire, WireShape};
 use super::{
     Diagnostics, DocMode, MatGraphDoc, MatGraphEditor, PendingEdit, Target, apply_pending, resolve_path,
 };
+use crate::graph_kit::clipboard as clip;
 
 /// A node on the canvas: a graph node by name, or the surface sink.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -89,7 +90,8 @@ pub struct PanelState {
     /// The canvas transform (graph to screen) of the last frame.
     to_global: Option<egui::emath::TSTransform>,
     /// The canvas's box selection as last seen (names), to notice a new one.
-    box_seen: Vec<String>,
+    box_seen: BTreeSet<String>,
+    clipboard_at: clip::Point,
     /// Copy the editor clipboard to the system clipboard on the next draw.
     export_clipboard: bool,
     /// Texture thumbnails by file path (`None`: it does not load).
@@ -118,7 +120,7 @@ pub struct PanelState {
     yank: Option<WireYank>,
     /// A node to select and pan the canvas to on its next draw (a Problems or error-list link,
     /// KI-ED-072): resolved once the canvas is built.
-    frame_node: Option<String>,
+    pub(crate) frame_node: Option<String>,
     /// The keyboard route: the Nodes list, its palette and connect form (ADR-7383).
     pub keys: crate::canvas_keys::GraphKeys,
     /// The node the Nodes list's focus belongs to (rows move when nodes are added or removed).
@@ -255,6 +257,12 @@ impl PanelState {
     pub fn invalidate_canvas(&mut self) {
         self.snarl_revision = None;
     }
+
+    /// Whether the panel holds an uploaded preview image (of any revision) to draw.
+    #[must_use]
+    pub fn shows_preview(&self) -> bool {
+        self.preview.is_some()
+    }
 }
 
 /// A non-document action requested by the panel (applied after drawing).
@@ -273,6 +281,8 @@ enum Action {
     Fix(Option<String>),
     /// Open the function file a `Call` node calls in its own tab.
     OpenFunction(String),
+    /// Open a Find usages hit at its node.
+    OpenUsage(super::usages::UsageOpen),
     /// Make a tab active.
     SelectTab(usize),
     /// Close the active tab.
@@ -303,6 +313,7 @@ enum Action {
     Paste([f32; 2]),
     /// Paste clipboard text (from the system clipboard) at a graph position.
     PasteText(String, [f32; 2]),
+    Clipboard(clip::Action),
     /// Align or distribute the picked nodes.
     Arrange(Arrange),
     /// Frame the picked nodes (or a default rectangle) with a comment.
@@ -319,6 +330,16 @@ enum Action {
     ListUsers,
     /// Open a graph from the Function users list in a tab of its own, keeping the function tab.
     OpenUser(std::path::PathBuf),
+    /// Drive (or clear) a sink slot, then give a texture sample wired into a data slot its
+    /// defaults as a second undo step (ADR-13418).
+    SetOutput {
+        /// The sink slot.
+        slot: String,
+        /// The driving node (`None`: unwire).
+        from: Option<String>,
+    },
+    /// Remove the nodes no sink slot reads (ADR-13418).
+    Cleanup,
 }
 
 /// The nodes an action on "the selection" takes: the selected node and the multi-selection.
@@ -648,6 +669,10 @@ struct Viewer<'a> {
     /// The rerouted wires drawn last frame: a right-click on one disconnects it, so the canvas
     /// menu does not open there.
     rerouted_last: Vec<DrawnWire>,
+    /// The surface outputs the shading leaves unused, dimmed on the sink (ADR-13418).
+    ignored: Vec<(&'static str, super::tidy::IgnoredBy)>,
+    /// SpaceMouse View2D motion for this frame's canvas pass.
+    spacemouse: Option<crate::spacemouse_panes::CanvasMotion>,
 }
 
 impl Viewer<'_> {
@@ -752,9 +777,7 @@ impl Viewer<'_> {
                 }));
             }
             (CanvasNode::Surface, from) => {
-                self.pending.push(PendingEdit::new("set output", None, move |d| {
-                    d.set_output(&slot, from.as_deref())
-                }));
+                self.actions.push(Action::SetOutput { slot, from });
             }
         }
     }
@@ -1046,17 +1069,30 @@ impl SnarlViewer<CanvasNode> for Viewer<'_> {
                     .is_some_and(|sig| !sig.inputs.iter().any(|i| i.name == name)),
                 _ => false,
             });
+        // A surface output the shading does not read is dimmed, with the reason (ADR-13418).
+        let ignored = if matches!(value, Some(CanvasNode::Surface)) {
+            self.ignored
+                .iter()
+                .find(|(slot, _)| *slot == name)
+                .map(|(_, why)| *why)
+        } else {
+            None
+        };
         if stale {
             ui.colored_label(
                 self.accents.log_warn,
                 tr!("ed-matgraph-editor-stale", "{ $name } (stale)", name = name),
             );
+        } else if let Some(why) = ignored {
+            ui.weak(&name).on_hover_text(why.reason());
         } else {
             ui.label(&name);
         }
         let rerouted =
             matches!(&value, Some(CanvasNode::Node(n)) if self.rerouted.contains(&(n.clone(), name.clone())));
-        let fill = if !pin.remotes.is_empty() || rerouted {
+        let fill = if ignored.is_some() {
+            ui.visuals().weak_text_color()
+        } else if !pin.remotes.is_empty() || rerouted {
             self.accents.ok
         } else if optional {
             egui::Color32::from_gray(120)
@@ -1321,6 +1357,9 @@ impl SnarlViewer<CanvasNode> for Viewer<'_> {
         to_global: &mut egui::emath::TSTransform,
         _snarl: &mut Snarl<CanvasNode>,
     ) {
+        if let Some(motion) = self.spacemouse.take() {
+            motion.apply_transform(to_global);
+        }
         *self.to_global = Some(*to_global);
     }
 
@@ -1455,10 +1494,10 @@ impl SnarlViewer<CanvasNode> for Viewer<'_> {
         ui.menu_button(tr!("ed-matgraph-editor-drive-output", "Drive output"), |ui| {
             for slot in slots {
                 if ui.button(slot.as_str()).clicked() {
-                    let from = name.clone();
-                    self.pending.push(PendingEdit::new("set output", None, move |d| {
-                        d.set_output(&slot, Some(&from))
-                    }));
+                    self.actions.push(Action::SetOutput {
+                        slot,
+                        from: Some(name.clone()),
+                    });
                     ui.close();
                 }
             }
@@ -1518,6 +1557,7 @@ impl SnarlViewer<CanvasNode> for Viewer<'_> {
 /// Draws the Material Graph panel against the world's [`MatGraphEditor`].
 #[tracing::instrument(target = "regia_editor", skip_all, name = "matgraph_editor_panel")]
 pub fn matgraph_editor_panel(ui: &mut egui::Ui, world: &mut World, device: Option<&RenderDevice>) {
+    crate::spacemouse_panes::PaneNav::publish(ui.ctx(), world);
     if !world.contains_resource::<MatGraphEditor>() {
         world.init_resource::<MatGraphEditor>();
     }
@@ -1730,6 +1770,11 @@ fn perform(world: &mut World, action: Action) {
             editor.ui.search = None;
         }),
         Action::SetField { node, field, value } => super::set_node_field(world, &node, field, value),
+        Action::Clipboard(action) => clip::run::<MatGraphEditor>(world, action).map(|out| {
+            if out.text.is_some() {
+                world.resource_mut::<MatGraphEditor>().ui.export_clipboard = true;
+            }
+        }),
         Action::Copy => {
             let names = picked(world.resource::<MatGraphEditor>());
             super::copy_selection(world, &names).map(|_| {
@@ -1787,6 +1832,9 @@ fn perform(world: &mut World, action: Action) {
             super::hierarchy::perform(world, vec![action]);
             Ok(())
         }
+        Action::OpenUsage(hit) => {
+            super::usages::open_usage(world, &hit.path, hit.node.as_deref()).map(|_| ())
+        }
         Action::ListUsers => {
             let users = function_users_view(world);
             let mut editor = world.resource_mut::<MatGraphEditor>();
@@ -1806,6 +1854,30 @@ fn perform(world: &mut World, action: Action) {
         Action::ApplyToSelection => super::apply_to_selection(world).map(|report| {
             world.resource_mut::<MatGraphEditor>().toast =
                 format!("applied {} to {} mesh(es)", report.path, report.owners);
+        }),
+        Action::SetOutput { slot, from } => {
+            let result = super::tidy::set_output(world, &slot, from.as_deref());
+            let mut editor = world.resource_mut::<MatGraphEditor>();
+            match result {
+                Ok(Some(done)) => {
+                    editor.toast = super::tidy::defaults_toast(&done);
+                    Ok(())
+                }
+                Ok(None) => Ok(()),
+                Err(e) => {
+                    // The canvas already drew the wire: rebuild it from the document.
+                    editor.ui.invalidate_canvas();
+                    Err(e)
+                }
+            }
+        }
+        Action::Cleanup => super::tidy::cleanup(world).map(|gone| {
+            let mut editor = world.resource_mut::<MatGraphEditor>();
+            if editor.ui.selected.as_ref().is_some_and(|s| gone.contains(s)) {
+                editor.ui.selected = None;
+            }
+            editor.ui.multi.retain(|n| !gone.contains(n));
+            editor.toast = super::tidy::cleanup_toast(gone.len());
         }),
     };
     if let Err(err) = result {
@@ -1930,6 +2002,19 @@ fn draw(
         {
             actions.push(Action::Redo);
         }
+        if ui
+            .add_enabled(
+                !matches!(editor.doc.mode, DocMode::Instance(_)),
+                egui::Button::new(tr!("ed-matgraph-editor-clean-up", "Clean up")),
+            )
+            .on_hover_text(tr!(
+                "ed-matgraph-editor-clean-up-hint",
+                "Remove the nodes no output reads (one undo step)\nAgent: editor.matgraph_cleanup"
+            ))
+            .clicked()
+        {
+            actions.push(Action::Cleanup);
+        }
         ui.separator();
         let before = editor.ui.node_previews;
         ui.checkbox(
@@ -1979,9 +2064,6 @@ fn draw(
             // The glyph alone carries no meaning: the spoken name is the warning text (FU-7).
             crate::a11y_audit::warning_glyph(ui, accents.log_warn, warning);
         }
-        if !editor.toast.is_empty() {
-            ui.weak(&editor.toast);
-        }
     });
     ui.separator();
 
@@ -2014,7 +2096,7 @@ fn draw(
                 // ADR-7851: Find usages answers and the Hierarchy view.
                 let mut open = None;
                 super::usages::usages_ui(ui, editor, &mut open);
-                actions.extend(open.map(|p| Action::Hier(super::hierarchy::HierarchyAction::Open(p.into()))));
+                actions.extend(open.map(Action::OpenUsage));
                 let mut hier = Vec::new();
                 super::hierarchy::hierarchy_ui(ui, editor, &mut hier);
                 actions.extend(hier.into_iter().map(Action::Hier));
@@ -2041,7 +2123,7 @@ fn draw(
     egui::Panel::left("matgraph-nodes")
         .resizable(true)
         .default_size(200.0)
-        .show(ui, |ui| nodes_ui(ui, editor, pending));
+        .show(ui, |ui| nodes_ui(ui, editor, pending, actions));
     egui::CentralPanel::default().show(ui, |ui| {
         canvas_ui(ui, editor, device, &diag, accents, pending, actions)
     });
@@ -2063,7 +2145,12 @@ pub fn palette_kinds(function: bool, filter: &str) -> Vec<String> {
 
 /// The Nodes list beside the canvas: the keyboard route to add, wire, move, delete and select
 /// nodes (ADR-7383). Its edits are the ones `editor.matgraph_edit` makes.
-fn nodes_ui(ui: &mut egui::Ui, editor: &mut MatGraphEditor, pending: &mut Vec<PendingEdit>) {
+fn nodes_ui(
+    ui: &mut egui::Ui,
+    editor: &mut MatGraphEditor,
+    pending: &mut Vec<PendingEdit>,
+    panel_actions: &mut Vec<Action>,
+) {
     use crate::canvas_keys::{GraphAction, GraphRows, graph_keys_ui};
     let names: Vec<String> = editor.doc.graph.nodes.keys().cloned().collect();
     // The focus follows its node when rows move.
@@ -2152,9 +2239,10 @@ fn nodes_ui(ui: &mut egui::Ui, editor: &mut MatGraphEditor, pending: &mut Vec<Pe
                 let target = form.target.trim().to_string();
                 let slot = form.input.trim().to_string();
                 if target == sink {
-                    pending.push(PendingEdit::new("set output", None, move |d| {
-                        d.set_output(&slot, Some(&from))
-                    }));
+                    panel_actions.push(Action::SetOutput {
+                        slot,
+                        from: Some(from),
+                    });
                 } else {
                     pending.push(PendingEdit::new("connect", None, move |d| {
                         d.connect(&from, &target, &slot)
@@ -2215,10 +2303,16 @@ fn canvas_ui(
     let mut wire_query = std::mem::take(&mut editor.ui.wire_query);
     let mut to_global = editor.ui.to_global;
     let rerouted = rerouted_inputs(&editor.doc);
+    let ignored = {
+        let _span = tracing::trace_span!(target: "regia_editor", "matgraph_ignored_outputs").entered();
+        super::tidy::doc_ignored_outputs(&editor.doc)
+    };
     let pins = Arc::new(Mutex::new(PinMap::default()));
     let mut drag = editor.ui.drag.take();
     let mut comment_text = editor.ui.comment_text.take();
     let (response, wire_slot, visible) = {
+        let canvas_id = egui::Id::new("regia_editor.matgraph_canvas");
+        let spacemouse = crate::spacemouse_panes::CanvasMotion::for_graph_canvas(ui, canvas_id);
         let mut viewer = Viewer {
             doc: &editor.doc,
             diag,
@@ -2232,6 +2326,7 @@ fn canvas_ui(
             to_global: &mut to_global,
             swatches: editor.ui.node_previews.then_some(&editor.ui.node_cache),
             rerouted: &rerouted,
+            ignored,
             pins: Arc::clone(&pins),
             drag: &mut drag,
             comment_text: &mut comment_text,
@@ -2245,6 +2340,7 @@ fn canvas_ui(
                 .filter(|w| matches!(w.shape, WireShape::Rerouted(_)))
                 .cloned()
                 .collect(),
+            spacemouse,
         };
         // Plain wires are cubic Béziers with a fixed frame, so the canvas's wire hit test
         // (`wire_hit::wire_curve`) measures the curve snarl draws (ADR-7730).
@@ -2266,28 +2362,29 @@ fn canvas_ui(
             DocMode::Graph => "Material graph canvas",
         };
         // Enter in the Nodes list frames its node (graph_kit::canvas).
+        let framed = editor.ui.keys.frame.take();
         let response = crate::graph_kit::canvas::show(
             ui,
             &widget,
             &mut snarl,
             &mut viewer,
-            editor.ui.keys.frame.take(),
+            framed,
             &format!("{what}, {} nodes", editor.doc.graph.nodes.len()),
         );
-        // A box selection (Shift+drag on the canvas) becomes the multi-selection.
-        let boxed: Vec<String> = widget
-            .get_selected_nodes(ui)
-            .into_iter()
-            .filter_map(|id| match snarl.get_node(id) {
-                Some(CanvasNode::Node(name)) => Some(name.clone()),
-                _ => None,
-            })
-            .collect();
-        if boxed != editor.ui.box_seen {
-            if boxed.len() > 1 {
-                *viewer.multi = boxed.iter().cloned().collect();
-            }
-            editor.ui.box_seen = boxed;
+        if framed.is_none()
+            && let Some(boxed) = clip::snarl_box(
+                ui,
+                &widget,
+                &snarl,
+                |node| match node {
+                    CanvasNode::Node(name) => Some(name.clone()),
+                    CanvasNode::Surface => None,
+                },
+                &mut editor.ui.box_seen,
+            )
+        {
+            *viewer.selected = boxed.first().cloned();
+            *viewer.multi = boxed;
         }
         let wire_slot = viewer.wire_slot.take();
         editor.ui.node_rects = std::mem::take(&mut viewer.node_rects);
@@ -2317,6 +2414,9 @@ fn canvas_ui(
     editor.ui.wire_query = wire_query;
     editor.ui.to_global = to_global;
     wire_clicks(ui, editor, &response, pending);
+    if let Some(at) = clip::cursor(&response, editor.ui.to_global.unwrap_or_default()) {
+        editor.ui.clipboard_at = at;
+    }
     canvas_keys(ui, editor, &response, actions);
     search_popup(ui, editor, actions);
     editor.ui.multi = multi;
@@ -2790,17 +2890,7 @@ fn canvas_keys(
         .input(|i| i.pointer.hover_pos())
         .unwrap_or_else(|| response.rect.center());
     let at = editor.ui.to_global.map_or(pointer, |t| t.inverse() * pointer);
-    let (open, copy, cut, paste) = ctx.input(|i| {
-        (
-            i.key_pressed(egui::Key::Space) || i.key_pressed(egui::Key::Tab),
-            i.events.iter().any(|e| matches!(e, egui::Event::Copy)),
-            i.events.iter().any(|e| matches!(e, egui::Event::Cut)),
-            i.events.iter().find_map(|e| match e {
-                egui::Event::Paste(text) => Some(text.clone()),
-                _ => None,
-            }),
-        )
-    });
+    let open = ctx.input(|i| i.key_pressed(egui::Key::Space) || i.key_pressed(egui::Key::Tab));
     if open && !read_only && editor.ui.search.is_none() {
         editor.ui.search = Some(SearchState {
             query: String::new(),
@@ -2809,19 +2899,20 @@ fn canvas_keys(
             screen: [pointer.x, pointer.y],
         });
     }
-    if copy {
-        actions.push(Action::Copy);
-    }
-    if cut && !read_only {
-        actions.push(Action::Cut);
-    }
-    if let Some(text) = paste
-        && !read_only
-    {
-        if text.contains("format_version") && text.contains("offsets") {
-            actions.push(Action::PasteText(text, [at.x, at.y]));
-        } else {
-            actions.push(Action::Paste([at.x, at.y]));
+    if let Some(action) = clip::shortcut(response, [at.x, at.y]) {
+        match action {
+            clip::Action::Paste { text: Some(text), at } if !read_only => {
+                if text.contains("format_version") && text.contains("offsets") {
+                    actions.push(Action::PasteText(text, at));
+                } else {
+                    actions.push(Action::Paste(at));
+                }
+            }
+            clip::Action::Copy | clip::Action::SelectAll => actions.push(Action::Clipboard(action)),
+            clip::Action::Cut | clip::Action::Duplicate if !read_only => {
+                actions.push(Action::Clipboard(action))
+            }
+            _ => {}
         }
     }
 }
@@ -2937,6 +3028,10 @@ fn node_previews_frame(ctx: &egui::Context, editor: &mut MatGraphEditor, device:
 /// Shift+click).
 fn arrange_ui(ui: &mut egui::Ui, editor: &MatGraphEditor, actions: &mut Vec<Action>) {
     let picked = picked(editor);
+    let editable = !matches!(editor.doc.mode, DocMode::Instance(_));
+    if let Some(action) = clip::toolbar(ui, !picked.is_empty(), editable, editor.ui.clipboard_at) {
+        actions.push(Action::Clipboard(action));
+    }
     if picked.len() < 2 {
         return;
     }
@@ -2962,22 +3057,13 @@ fn arrange_ui(ui: &mut egui::Ui, editor: &MatGraphEditor, actions: &mut Vec<Acti
             }
         });
     }
-    ui.horizontal(|ui| {
-        if ui.button(tr!("ed-matgraph-editor-copy", "Copy")).clicked() {
-            actions.push(Action::Copy);
-        }
-        if !matches!(editor.doc.mode, DocMode::Instance(_)) {
-            if ui.button(tr!("ed-matgraph-editor-cut", "Cut")).clicked() {
-                actions.push(Action::Cut);
-            }
-            if ui
-                .button(tr!("ed-matgraph-editor-comment-selection", "Comment selection"))
-                .clicked()
-            {
-                actions.push(Action::AddComment);
-            }
-        }
-    });
+    if editable
+        && ui
+            .button(tr!("ed-matgraph-editor-comment-selection", "Comment selection"))
+            .clicked()
+    {
+        actions.push(Action::AddComment);
+    }
 }
 
 /// The canvas's comment frames and reroutes (layout sidecar v2): rename, resize, remove.

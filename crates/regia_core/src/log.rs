@@ -8,12 +8,14 @@
 //! launcher may never read), console lines go through [`console::NonBlockingConsole`], a bounded
 //! lossy queue with its own writer thread.
 
+pub mod async_file;
 pub mod console;
 pub mod devenv;
 pub mod export;
 mod file;
 #[cfg(target_os = "android")]
 mod logcat;
+mod platform;
 pub mod retention;
 pub mod ring;
 pub mod session;
@@ -28,8 +30,12 @@ use tracing_subscriber::registry::Registry;
 use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::{EnvFilter, Layer, fmt};
 
+pub use async_file::{AsyncFileOptions, AsyncFileSink, AsyncFileStats};
 pub use console::NonBlockingConsole;
 pub use file::{FileSink, civil_date_time};
+#[cfg(target_arch = "wasm32")]
+mod browser;
+
 pub use tick::{TickFormat, set_tick, tick};
 
 use crate::profiling::FrameProfiler;
@@ -138,7 +144,7 @@ pub const CONSOLE_FLUSH_TIMEOUT: Duration = Duration::from_millis(250);
 /// Keeps the file sink alive; flushes it when dropped. Hold it for the lifetime of the app.
 #[derive(Debug, Clone)]
 pub struct LogGuard {
-    file: Option<FileSink>,
+    file: Option<AsyncFileSink>,
     console: Option<NonBlockingConsole>,
 }
 
@@ -172,7 +178,7 @@ impl LogGuard {
 
     /// Path of this session's log file, if the file sink is enabled.
     pub fn file_path(&self) -> Option<&std::path::Path> {
-        self.file.as_ref().map(FileSink::path)
+        self.file.as_ref().map(AsyncFileSink::path)
     }
 }
 
@@ -183,6 +189,15 @@ impl Drop for LogGuard {
 }
 
 static INSTALLED: OnceLock<LogGuard> = OnceLock::new();
+
+/// Current standard file-worker counters, or `None` before logging or when files are disabled.
+/// Does not read the disk. Exposed through the existing `logs.read` agent result.
+#[must_use]
+pub fn file_stats() -> Option<AsyncFileStats> {
+    INSTALLED
+        .get()
+        .and_then(|guard| guard.file.as_ref().map(AsyncFileSink::stats))
+}
 
 /// Longest [`flush`] waits for each sink: the process exits after it, so it may wait longer than
 /// the panic hook's [`CONSOLE_FLUSH_TIMEOUT`], but a blocked stderr pipe or disk must not hold
@@ -195,8 +210,8 @@ pub const EXIT_FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
 /// (the fast exit, the exit watchdog, a deliberate exit) call it. Returns `true` when both sinks
 /// are drained, or when logging was never installed.
 ///
-/// Session-file lines are already in the OS when their event ends (the file sink writes
-/// through), so this matters most for console lines still queued for stderr.
+/// Session-file and piped-console lines are queued. This call drains earlier accepted events;
+/// a process killed without a flush may lose queued events.
 pub fn flush() -> bool {
     flush_within(EXIT_FLUSH_TIMEOUT)
 }
@@ -227,6 +242,21 @@ pub fn init(config: LogConfig) -> Result<LogGuard, LogError> {
 /// The extra layer is attached before the filter and the console and file sinks. A later call in
 /// the same process returns the first guard and does not install `extra`.
 pub fn init_with_layer(config: LogConfig, extra: Option<ExtraLogLayer>) -> Result<LogGuard, LogError> {
+    init_configured(config, extra, AsyncFileOptions::default())
+}
+
+/// Initializes standard logging with custom worker bounds, optional JSONL and archival.
+/// The first logging initialization in the process wins, as with [`init`].
+/// File options apply only when `config.file_dir` is present. Keep the returned guard until exit.
+pub fn init_with_file_options(config: LogConfig, options: AsyncFileOptions) -> Result<LogGuard, LogError> {
+    init_configured(config, None, options)
+}
+
+fn init_configured(
+    config: LogConfig,
+    extra: Option<ExtraLogLayer>,
+    options: AsyncFileOptions,
+) -> Result<LogGuard, LogError> {
     if let Some(guard) = INSTALLED.get() {
         return Ok(guard.clone());
     }
@@ -247,7 +277,7 @@ pub fn init_with_layer(config: LogConfig, extra: Option<ExtraLogLayer>) -> Resul
 
     let file = match &config.file_dir {
         Some(dir) => Some(
-            FileSink::create(dir, config.max_files).map_err(|source| LogError::File {
+            AsyncFileSink::create(dir, config.max_files, options).map_err(|source| LogError::File {
                 dir: dir.clone(),
                 source,
             })?,
@@ -262,18 +292,18 @@ pub fn init_with_layer(config: LogConfig, extra: Option<ExtraLogLayer>) -> Resul
             .with_writer(sink)
             .boxed()
     });
-    #[cfg(not(target_os = "android"))]
+    #[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
     let stderr_is_terminal = std::io::IsTerminal::is_terminal(&std::io::stderr());
     // Not a terminal: possibly a pipe nobody drains. Never let a full pipe block the frame.
-    #[cfg(not(target_os = "android"))]
+    #[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
     let console = if stderr_is_terminal {
         None
     } else {
         NonBlockingConsole::spawn(std::io::stderr(), console::CONSOLE_QUEUE_LINES).ok()
     };
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", target_arch = "wasm32"))]
     let console: Option<NonBlockingConsole> = None;
-    #[cfg(not(target_os = "android"))]
+    #[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
     let console_layer = match &console {
         Some(writer) => fmt::layer()
             .with_ansi(false)
@@ -297,6 +327,13 @@ pub fn init_with_layer(config: LogConfig, extra: Option<ExtraLogLayer>) -> Resul
                 .with_target(false),
         ))
         .with_writer(logcat::Logcat)
+        .boxed();
+
+    #[cfg(target_arch = "wasm32")]
+    let console_layer = fmt::layer()
+        .with_ansi(false)
+        .event_format(TickFormat(fmt::format().without_time().with_ansi(false)))
+        .with_writer(browser::BrowserConsole)
         .boxed();
 
     #[cfg(feature = "tracy")]

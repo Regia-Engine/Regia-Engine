@@ -127,10 +127,15 @@ pub mod __export {
 /// library never equals the editor's value, so the editor refuses it; the fallback does not
 /// detect a rustc, target or feature difference by itself (ADR-2237).
 ///
-/// `const` so [`export_game!`](crate::export_game) can initialise the exported
-/// `REGIA_ABI_HASH` static with it (a static's initialiser cannot call a runtime function).
+/// It never reads `REGIA_ABI_HASH` itself. An `option_env!` here would make cargo record the
+/// variable as an input of this crate, so a game build that sets the pin would recompile the
+/// framework and relink `regia_dylib` under a running host, which moves the engine fingerprint
+/// and makes the host refuse an unchanged library. Games read the pin in their own crate through
+/// [`abi_hash_from`].
+///
+/// `const` so a static's initialiser can call it.
 pub const fn abi_hash() -> u64 {
-    abi_hash_from(option_env!("REGIA_ABI_HASH"))
+    abi_hash_from(None)
 }
 
 /// [`abi_hash`] with the pin read by the caller: [`export_game!`](crate::export_game) passes
@@ -264,11 +269,16 @@ mod tests {
 
     #[test]
     fn abi_hash_is_stable_and_env_pinnable() {
-        // Not pinned in this build (no REGIA_ABI_HASH in CI's test env): the value must at least
-        // be stable across calls and non-zero.
+        // The framework's value is the unpinned fallback whatever the build environment holds: it
+        // must be stable across calls and non-zero.
         let a = abi_hash();
         assert_ne!(a, 0, "FNV over a version string never hashes to 0");
         assert_eq!(a, abi_hash());
+        assert_eq!(
+            a,
+            abi_hash_from(None),
+            "the framework's own value never reads the pin"
+        );
     }
 
     #[test]
@@ -292,9 +302,9 @@ mod tests {
 
     /// The regression test for the documented form (`book/user-guide/hot-reload.md`): the macro
     /// must compile as written, including the `REGIA_ABI_HASH` static — its initialiser calls
-    /// `abi_hash()`, which only works because that function is `const fn`.
+    /// `abi_hash_from()`, which only works because that function is `const fn`.
     mod export_game_compiles {
-        use super::super::{GamePlugin, abi_hash};
+        use super::super::{GamePlugin, abi_hash_from};
         use regia_app::prelude::*;
 
         struct MacroGame;
@@ -314,7 +324,10 @@ mod tests {
         /// The table exports the current hash and forwards to the game's own `GamePlugin` impl.
         #[test]
         fn the_macro_exports_the_current_abi_hash_and_forwards() {
-            assert_eq!(REGIA_ABI_HASH, abi_hash());
+            assert_eq!(
+                REGIA_ABI_HASH,
+                abi_hash_from(::core::option_env!("REGIA_ABI_HASH"))
+            );
             assert!(!regia_game_entry().is_null());
             let mut app = App::new();
             (__REGIA_GAME_EXPORTS.register)(&mut app);

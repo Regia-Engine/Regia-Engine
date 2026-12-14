@@ -209,3 +209,44 @@ fn node_tracks_corpus_loads_round_trips_and_refuses_future() {
         format_corpus_support::check_format_with("node-tracks", NODE_TRACKS_VERSION, &load, &read, &patch);
     assert!(problems.is_empty(), "{problems:#?}");
 }
+
+#[test]
+fn time_scaled_clips_stretch_node_tracks_and_cubic_tangents() {
+    let mut clip = AnimationClip::empty("door", 1.0);
+    let mut nodes = fixture();
+    nodes.nodes[0].scales = Some(NodeCurve {
+        times: vec![0.0, 1.0],
+        // in-tangent, value, out-tangent per key: a straight ramp from 1 to 2 with slope 1/s.
+        values: vec![
+            Vec3::ONE,
+            Vec3::ONE,
+            Vec3::ONE,
+            Vec3::ONE,
+            Vec3::ONE * 2.0,
+            Vec3::ONE,
+        ],
+        interpolation: NodeInterpolation::CubicSpline,
+    });
+    clip.node_animation = Some(nodes);
+    let original = clip.clone();
+    let slow = clip.time_scaled(2.0);
+    assert!((slow.duration - 2.0).abs() < 1e-6);
+    let (mut before, mut after) = (Vec::new(), Vec::new());
+    let original_nodes = original.node_animation.as_ref().expect("nodes");
+    let slow_nodes = slow.node_animation.as_ref().expect("nodes");
+    slow_nodes.validate().expect("scaled body stays valid");
+    for t in [0.0f32, 0.25, 0.5, 0.75, 1.0] {
+        original_nodes.sample(t, &mut before).expect("sample");
+        slow_nodes.sample(t * 2.0, &mut after).expect("sample");
+        let (a, b) = (before[0].local, after[0].local);
+        assert!(a.abs_diff_eq(b, 1e-4), "t={t}: {a:?} vs {b:?}");
+    }
+    // The cubic tangents are slopes per second, so playing twice as long halves them.
+    let scales = slow_nodes.nodes[0].scales.as_ref().expect("scales");
+    assert_eq!(scales.times, vec![0.0, 2.0]);
+    assert!((scales.values[0].x - 0.5).abs() < 1e-6);
+    assert!((scales.values[1].x - 1.0).abs() < 1e-6, "values are not tangents");
+    // Invalid factors leave the clip as it was.
+    assert_eq!(clip.time_scaled(0.0), original);
+    assert_eq!(clip.time_scaled(f32::NAN), original);
+}

@@ -12,7 +12,7 @@
 use regia_app::prelude::*;
 use regia_ecs::query_cache::with_query;
 
-use crate::focus::{DefaultFocus, FocusState, Focusable};
+use crate::focus::{DefaultFocus, FocusMode, FocusState, Focusable};
 use crate::interaction::{UiEvent, UiEventKind, UiInputState};
 use crate::node::{ComputedNode, Disabled, Focused};
 use crate::widgets::Modal;
@@ -214,6 +214,13 @@ fn default_focus(world: &mut World, root: Entity) -> Option<Entity> {
     });
     for (entity, is_default, at) in candidates {
         if !within(world, root, entity) || crate::node::is_disabled(world, entity) {
+            continue;
+        }
+        // A click-only or unfocusable node is not a layer's default. No mode keeps the old pick.
+        if world
+            .get::<FocusMode>(entity)
+            .is_some_and(|mode| !mode.accepts_navigation())
+        {
             continue;
         }
         let key = (!is_default, at, entity.to_bits(), entity);

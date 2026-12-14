@@ -544,6 +544,7 @@ impl LutProduct {
             normals: vec![[0.0, 0.0, 1.0]; 4],
             uvs: None,
             indices: vec![0, 1, 2, 0, 2, 3],
+            morph_targets: Vec::new(),
         };
         LutProduct {
             serial,
@@ -577,9 +578,11 @@ impl ProductModel for LutProduct {
                 mesh: "square".into(),
                 zone: "body".into(),
                 transforms: vec![glam::Affine3A::IDENTITY],
+                morph_weights: std::collections::BTreeMap::new(),
             }],
             materials: [("body".to_string(), planned)].into_iter().collect(),
             problems: Vec::new(),
+            clamped_params: Vec::new(),
         })
     }
 
@@ -698,4 +701,172 @@ fn opening_product_after_product_never_runs_out_of_lookup_rows() {
             .unwrap_or_else(|e| panic!("product {serial}: {e}"));
         assert_eq!(scene.renderer().lut_rows(), 1, "product {serial}");
     }
+}
+
+#[test]
+fn morph_target_and_bone_scale_change_rendered_pixels_without_new_pipelines() {
+    let Some((mut scene, last)) = lut_scene() else {
+        return;
+    };
+    use regia_web::seams::SceneBackend;
+
+    let root = temp_dir("morph-scale");
+    let set = standin::write(&root.join("in")).expect("stand-ins");
+    let mut part = regia_viewer_pack::geom::ball("morph_ball", 3.0, regia_viewer_pack::geom::Detail::Cheap);
+    // Elongate vertices in +y/-y so the silhouette visibly grows when the morph applies.
+    let vertices: Vec<u32> = (0..part.positions.len() as u32).collect();
+    let position_deltas: Vec<[f32; 3]> = part.positions.iter().map(|p| [0.0, p[1] * 0.8, 0.0]).collect();
+    part.morph_targets.push(regia_viewer_pack::MorphTarget {
+        name: "elongate".into(),
+        vertices,
+        position_deltas,
+    });
+    let glb = regia_viewer_pack::glb::write(std::slice::from_ref(&part), "test").expect("glb");
+    std::fs::write(set.kit_dir.join("morph.glb"), glb).expect("glb");
+
+    let kit_path = set.kit_dir.join("kit.json");
+    let mut kit: Value = serde_json::from_slice(&std::fs::read(&kit_path).expect("kit")).expect("kit json");
+    kit["parts"].as_array_mut().expect("parts").push(json!({
+        "part_id": "morph_ball",
+        "kind": "end_base",
+        "glb": "morph.glb",
+        "node": "morph_ball",
+        "material_slots": ["body"],
+        "params": [
+            {
+                "name": "height_mm",
+                "default": 3.0,
+                "min": 2.0,
+                "max": 6.0,
+                "realized_by": "morph",
+                "target": "elongate"
+            },
+            {
+                "name": "width_mm",
+                "default": 3.0,
+                "min": 2.0,
+                "max": 6.0,
+                "realized_by": "bone_scale",
+                "target": "x"
+            }
+        ]
+    }));
+    std::fs::write(&kit_path, serde_json::to_vec(&kit).expect("json")).expect("write kit");
+
+    let og_path = root.join("og.json");
+    std::fs::write(
+        &og_path,
+        serde_json::to_vec(&json!({
+            "schema": "jewelry.option_graph/1",
+            "product_key": "shared/morph_demo",
+            "title": "Morph Demo",
+            "status": "orderable",
+            "snapshot_id": "2026-11-29-000000000000",
+            "cart": {"platform": "test", "mode": "shopify_lines"},
+            "axes": [
+                {
+                    "group": "Material",
+                    "kind": "metal",
+                    "values": [{"value_key": "Material=14K Yellow Gold", "label": "14K Yellow Gold", "available": true}]
+                },
+                {
+                    "group": "Shape",
+                    "kind": "size",
+                    "values": [
+                        {"value_key": "Shape=Round", "label": "Round", "available": true},
+                        {"value_key": "Shape=Tall", "label": "Tall", "available": true},
+                        {"value_key": "Shape=Wide", "label": "Wide", "available": true}
+                    ]
+                }
+            ],
+            "variants": [
+                {"variant_key": "1000", "sku": "M0", "picks": {"Material": "14K Yellow Gold", "Shape": "Round"}},
+                {"variant_key": "1001", "sku": "M1", "picks": {"Material": "14K Yellow Gold", "Shape": "Tall"}},
+                {"variant_key": "1002", "sku": "M2", "picks": {"Material": "14K Yellow Gold", "Shape": "Wide"}}
+            ],
+            "addons": []
+        }))
+        .expect("og"),
+    )
+    .expect("write og");
+
+    let recipe_path = root.join("recipe.json");
+    std::fs::write(
+        &recipe_path,
+        serde_json::to_vec(&json!({
+            "schema": "jewelry.piece_recipe/1",
+            "house": "shared",
+            "design_key": "shared/morph_demo",
+            "product_keys": ["shared/morph_demo"],
+            "recipe_version": 1,
+            "values": {"h": 3.0, "w": 3.0},
+            "parts": [{
+                "instance_id": "head",
+                "part_ref": "shared/morph_ball@1",
+                "at": {"origin_mm": [0.0, 0.0, 0.0]},
+                "params": {"height_mm": "$h", "width_mm": "$w"}
+            }],
+            "material_zones": [{"zone": "body", "kind": "metal"}],
+            "drives": [
+                {"group": "Material", "to": {"material_zone": "body"}},
+                {"group": "Shape", "to": {"value": "h", "map": {"Round": 3.0, "Tall": 6.0, "Wide": 3.0}}},
+                {"group": "Shape", "to": {"value": "w", "map": {"Round": 3.0, "Tall": 3.0, "Wide": 5.4}}}
+            ],
+            "view_range": {"front_axis": [0.0, 0.0, 1.0], "tilt_max_deg": 30.0, "spin": "none"}
+        }))
+        .expect("recipe"),
+    )
+    .expect("write recipe");
+
+    let out = root.join("pkg");
+    let opts = CookOptions {
+        option_graph: Some(og_path),
+        materials: Some(set.library),
+        ..CookOptions::default()
+    };
+    cook::pack(&set.kit_dir, &recipe_path, &out, &opts).expect("cook");
+    let pkg = regia_viewer_pack::read_dir(&out).expect("read_dir");
+    let mut product = PackageProduct::open(pkg, "studio-default").expect("open");
+
+    let pipelines_before = scene.pipelines();
+    let pose = square_pose();
+    scene.sync_product(&product, true).expect("sync round");
+    assert_eq!(scene.draw(&pose).expect("draw round"), DrawOutcome::Drawn);
+    let round_px = last.borrow().clone();
+
+    // Morph target pick changes rendered pixels without creating new pipelines.
+    let applied = product
+        .set_pick("Shape", &json!("Tall"), false)
+        .expect("pick tall");
+    assert!(applied.geometry_changed);
+    scene
+        .sync_product(&product, applied.geometry_changed)
+        .expect("sync tall");
+    assert_eq!(scene.draw(&pose).expect("draw tall"), DrawOutcome::Drawn);
+    let tall_px = last.borrow().clone();
+    assert!(
+        differing(&round_px, &tall_px) > 50,
+        "morph target must change rendered pixels"
+    );
+
+    // bone_scale pick changes rendered pixels without creating new pipelines.
+    let applied = product
+        .set_pick("Shape", &json!("Wide"), false)
+        .expect("pick wide");
+    assert!(applied.geometry_changed);
+    scene
+        .sync_product(&product, applied.geometry_changed)
+        .expect("sync wide");
+    assert_eq!(scene.draw(&pose).expect("draw wide"), DrawOutcome::Drawn);
+    let wide_px = last.borrow().clone();
+    assert!(
+        differing(&round_px, &wide_px) > 50,
+        "bone_scale must change rendered pixels"
+    );
+    assert_eq!(
+        scene.pipelines(),
+        pipelines_before,
+        "morph and bone_scale must not create new pipelines"
+    );
+    std::fs::remove_dir_all(&root).ok();
 }

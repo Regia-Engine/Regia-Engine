@@ -656,6 +656,64 @@ fn oversized_text_is_refused_before_parsing() {
     assert_eq!(err.code(), codes::PARSE_FAILED);
 }
 
+/// Spec 130 caps a modulator name at 64 bytes with no control character (`char::is_control`,
+/// Unicode Cc, which includes the C1 block). The published JSON schema must describe that
+/// rule: `maxLength` counts characters, and the pattern excludes only C0 and DEL.
+#[test]
+fn the_name_schema_matches_the_readers_byte_and_control_rules() {
+    let c1 = base_with("name: \"trim\"", "name: \"a\u{0085}b\"");
+    assert_eq!(invalid_codes(&c1), vec![codes::BAD_NAME]);
+    // 17 emoji are 17 characters and 68 UTF-8 bytes, so a character cap of 64 would allow them.
+    let wide = "\u{1F600}".repeat(17);
+    assert_eq!(wide.chars().count(), 17);
+    assert!(wide.len() > MAX_NAME_BYTES);
+    let overlong = base_with("name: \"trim\"", &format!("name: \"{wide}\""));
+    assert_eq!(invalid_codes(&overlong), vec![codes::BAD_NAME]);
+
+    let doc = include_str!("../../../../docs/formats/audio-graph-ron.md");
+    let json = doc
+        .split("```json")
+        .nth(1)
+        .and_then(|rest| rest.split("```").next())
+        .expect("audio-graph-ron.md has a JSON schema");
+    let name_obj = json
+        .split("\"name\": {")
+        .nth(1)
+        .and_then(|rest| rest.split("},").next())
+        .expect("the schema has a name definition");
+    let pattern = name_obj
+        .split("\"pattern\":")
+        .nth(1)
+        .expect("the name definition has a pattern");
+    assert!(
+        pattern.contains("\\u0080") || pattern.contains("\\u0000-\\u009f"),
+        "the name pattern does not exclude C1 controls (U+0080..=U+009F), which the reader rejects: {name_obj}"
+    );
+    assert!(
+        !name_obj.contains("\"maxLength\""),
+        "the name definition must not use maxLength (characters) for a UTF-8 byte cap: {name_obj}"
+    );
+    assert!(
+        name_obj.contains("byte"),
+        "the name definition must state the UTF-8 byte cap ({MAX_NAME_BYTES}): {name_obj}"
+    );
+}
+
+/// Spec 12 § 4a says `dsp-graph` is built. Spec 130 § 4 still marks the same row proposed and
+/// cites `docs/formats/proposed-formats.ron`, which no longer lists it.
+#[test]
+fn spec_130_marks_dsp_graph_built() {
+    let spec = include_str!("../../../../docs/specs/130-audio-dsp-graph.md");
+    let row = spec
+        .lines()
+        .find(|line| line.contains("`dsp-graph` (`config/audio_graph.ron`)"))
+        .expect("spec 130 § 4 has the dsp-graph format row");
+    assert!(
+        row.contains("built"),
+        "spec 130 still says the format is proposed (spec 12 says built, and the proposed register no longer has the row): {row}"
+    );
+}
+
 #[test]
 fn the_fingerprint_lists_every_struct_and_enum() {
     let fingerprint = dsp_graph_schema_fingerprint();

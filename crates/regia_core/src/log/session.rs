@@ -12,22 +12,30 @@
 //! Dropping it flushes buffers but deliberately does not mark the session clean.
 //!
 //! Writes run on the caller unless [`SessionOptions::with_async_writer`] installs one ordered
-//! worker. [`PeerLog::flush`] and [`PeerLog::finish`] drain records accepted before the call,
-//! and drop joins that worker. A human line that does not fit the line or file cap is
+//! worker. [`PeerLog::flush`] and [`PeerLog::finish`] bound their wait by the queued-record
+//! counter: they return `WouldBlock` without waiting on the sink when more records are queued than
+//! the drain bound. The default bound is one below [`AsyncWriterBounds::max_records`], so a
+//! saturated queue (the state a stalled sink leaves behind) is refused without waiting;
+//! [`PeerLog::set_drain_bound`], [`PeerLog::flush_bounded`] and [`PeerLog::finish_bounded`] set
+//! another bound (`usize::MAX` drains a full queue of a sink the caller knows is healthy).
+//! Drop never waits on a write or sync in progress: it drops unstarted queued records, accounts
+//! for an in-flight record, publishes the dropped count to [`PEER_ASYNC_TARGET`], leaves a busy
+//! worker to exit on its own while it still holds the session lease, and does not publish
+//! `clean`. A human line that does not fit the line or file cap is
 //! truncated and counted. A human line that does not fit an async queue is counted and
 //! dropped. A checkpoint that cannot be queued or written marks the session incomplete, so
 //! `finish` does not publish `clean`.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt::Arguments;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, SyncSender, TrySendError, sync_channel};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc;
 use std::thread::{self, JoinHandle, ThreadId};
 
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 
 use super::retention::{self, HashSlot, SegmentIndex};
 
@@ -220,20 +228,35 @@ struct Waiter {
     ack: mpsc::Sender<io::Result<()>>,
 }
 
+struct QueueState {
+    jobs: VecDeque<Job>,
+    wake: bool,
+    in_flight: bool,
+    /// The worker is inside `persist` (flush + sync) for a waiter. `Drop` does not join it then.
+    persisting: bool,
+    dropped: bool,
+    worker_done: bool,
+}
+
 struct Shared {
     gate: Mutex<()>,
     diag: Mutex<Diag>,
+    queue: Mutex<QueueState>,
+    queue_cv: Condvar,
     last_enqueue: Mutex<HashMap<ThreadId, PeerEnqueue>>,
     waiters: Mutex<Vec<Waiter>>,
     bounds: AsyncWriterBounds,
+    drain_bound: AtomicUsize,
     max_hash_traces: usize,
     session: String,
     peer: u32,
     rotations: AtomicU64,
+    /// The session lease, moved here by `Drop`. The worker releases it after its last write, so
+    /// `active.lock` stays locked while a detached worker can still touch the session files.
+    lease: Mutex<Option<File>>,
 }
 
 enum Job {
-    Wake,
     Line {
         sequence: u64,
         nbytes: u64,
@@ -283,7 +306,6 @@ struct SessionIo {
 
 struct AsyncPeer {
     shared: std::sync::Arc<Shared>,
-    tx: Mutex<Option<SyncSender<Job>>>,
     worker: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -295,9 +317,12 @@ enum PeerInner {
 /// A peer's session directory, log, and checkpoint files.
 ///
 /// The default writer runs on the caller, under one mutex. [`SessionOptions::with_async_writer`]
-/// moves accepted records to a single worker owned by this value. `flush` and `finish` wait
-/// until that worker has drained the records accepted before the call. Drop joins the worker
-/// and still does not publish `clean`.
+/// moves accepted records to a single worker owned by this value. `flush` and `finish` bound
+/// their wait by the queued-record counter and return `WouldBlock` when more records are queued
+/// than [`PeerLog::drain_bound`] (default one below [`AsyncWriterBounds::max_records`], so a
+/// saturated queue is refused). Drop drops unstarted queued records, accounts for an in-flight
+/// record without waiting on the sink, publishes the dropped count, keeps the session lease until
+/// a busy worker exits, and still does not publish `clean`.
 pub struct PeerLog {
     directory: PathBuf,
     session: String,
@@ -306,9 +331,9 @@ pub struct PeerLog {
     policy: super::retention::RetentionPolicy,
     truncated_lines: AtomicU64,
     rotations: AtomicU64,
-    // Kept open and locked for the entire lifetime, including after finish.
-    // The mutex lets producers on other threads share the handle; the file is not used again.
-    _lease: Mutex<File>,
+    // Kept open and locked for the entire lifetime, including after finish. The async writer's
+    // `Drop` moves it to the worker so the lock outlives a write that is still in progress.
+    lease: Mutex<Option<File>>,
     recovered: Option<UncleanSession>,
     inner: PeerInner,
 }
@@ -343,8 +368,9 @@ impl PeerLog {
     /// [`Self::create`] with the session log bytes written to `sink` by the async worker.
     ///
     /// `options.async_writer` is required. Checkpoint files still go to the session directory.
-    /// The worker owns `sink`. `flush`, `finish` and drop run until the sink returns, so a
-    /// stuck sink stalls those calls and not `line` or `hash_trace`.
+    /// The worker owns `sink`. `flush` and `finish` bound their wait by the queued-record count
+    /// ([`Self::set_drain_bound`], [`Self::flush_bounded`], [`Self::finish_bounded`]), and drop
+    /// records dropped counts instead of waiting on a write or flush in progress.
     pub fn create_with_log_sink(
         root: &Path,
         session: &str,
@@ -468,7 +494,7 @@ impl PeerLog {
             policy,
             truncated_lines: AtomicU64::new(0),
             rotations: AtomicU64::new(0),
-            _lease: Mutex::new(lease),
+            lease: Mutex::new(Some(lease)),
             recovered,
             inner,
         };
@@ -516,7 +542,8 @@ impl PeerLog {
         }
     }
 
-    /// Writes one event, escaping control characters so every physical line has a tick.
+    /// Writes one event, redacting local network identifiers and escaping control characters
+    /// so every physical line has a tick.
     /// The same message is visible through the existing `logs.read` protocol method after
     /// a synchronous write, or after [`Self::flush`] when the async worker is enabled.
     /// A human line that does not fit an async queue is dropped, counted and returns `Ok`.
@@ -548,7 +575,7 @@ impl PeerLog {
         let _span = tracing::trace_span!("peer_hash_trace").entered();
         validate_name(name)?;
         let row = format!("{tick} {hash:016x}\n");
-        let (text, truncated) = retention::fit_human_line(
+        let (text, truncated) = fit_private_human_line(
             &format!(
                 "t={tick} peer={} hash_trace name={name} hash={hash:016x}",
                 self.peer
@@ -618,11 +645,49 @@ impl PeerLog {
         diag
     }
 
+    /// Sets the queued-record drain bound used by [`Self::flush`] and [`Self::finish`] on the
+    /// async writer (default `max_records - 1`, see [`Self::drain_bound`]). When queued records
+    /// exceed this bound, `flush` and `finish` return [`io::ErrorKind::WouldBlock`] without
+    /// waiting on the sink. No-op for the synchronous writer.
+    pub fn set_drain_bound(&self, max_records: usize) {
+        if let PeerInner::Async(async_peer) = &self.inner {
+            async_peer
+                .shared
+                .drain_bound
+                .store(max_records, Ordering::Release);
+        }
+    }
+
+    /// Current queued-record drain bound for [`Self::flush`] and [`Self::finish`] (`0` for the
+    /// synchronous writer).
+    ///
+    /// The default is one below [`AsyncWriterBounds::max_records`]. The record count includes the
+    /// write in progress, and the producer drops records once it reaches `max_records`, so a
+    /// queue at that depth behind a stalled sink stays there: the default refuses it instead of
+    /// waiting for the sink to move.
+    #[must_use]
+    pub fn drain_bound(&self) -> usize {
+        match &self.inner {
+            PeerInner::Sync(_) => 0,
+            PeerInner::Async(async_peer) => async_peer.shared.drain_bound.load(Ordering::Acquire),
+        }
+    }
+
     /// Flushes and syncs all files. A failure prevents a later clean marker.
     ///
-    /// The async worker drains records accepted before this call, then syncs. It does not
-    /// publish `clean`.
+    /// On the async writer, waits only when queued records do not exceed [`Self::drain_bound`]
+    /// (by default a saturated queue exceeds it); otherwise returns
+    /// [`io::ErrorKind::WouldBlock`] without waiting on the sink. Does not publish `clean`.
     pub fn flush(&self) -> io::Result<()> {
+        self.flush_bounded(self.drain_bound())
+    }
+
+    /// [`Self::flush`] with an explicit queued-record wait bound (a counter, not a clock).
+    ///
+    /// On the async writer, if the number of queued records exceeds `max_records`, returns
+    /// [`io::ErrorKind::WouldBlock`] immediately without waiting on the sink. `usize::MAX` waits
+    /// for every accepted record, including a full queue, for a caller whose sink cannot stall.
+    pub fn flush_bounded(&self, max_records: usize) -> io::Result<()> {
         let _span = tracing::trace_span!("peer_log_flush").entered();
         match &self.inner {
             PeerInner::Sync(state) => {
@@ -636,7 +701,7 @@ impl PeerLog {
                 result
             }
             PeerInner::Async(async_peer) => {
-                let result = drain_async(async_peer, false);
+                let result = drain_async(async_peer, false, max_records);
                 if result.is_err() {
                     let _ = self.publish_diagnostics();
                 }
@@ -648,13 +713,25 @@ impl PeerLog {
     /// Syncs all evidence, then atomically publishes `clean`. Idempotent after success;
     /// further lines/checkpoints are rejected. Never call this from a panic handler.
     ///
-    /// The async worker drains first. A dropped human line does not by itself refuse the
-    /// marker. A lost checkpoint or a failed write does.
+    /// On the async writer, waits only when queued records do not exceed [`Self::drain_bound`]
+    /// (by default a saturated queue exceeds it); otherwise marks the session incomplete,
+    /// refuses `clean`, and returns [`io::ErrorKind::WouldBlock`] without waiting on the sink.
+    /// A dropped human line does not by itself refuse the marker. A lost checkpoint or a failed
+    /// write does.
     pub fn finish(&self) -> io::Result<()> {
+        self.finish_bounded(self.drain_bound())
+    }
+
+    /// [`Self::finish`] with an explicit queued-record wait bound (a counter, not a clock).
+    ///
+    /// On the async writer, if the number of queued records exceeds `max_records`, marks the
+    /// session incomplete, refuses `clean`, and returns [`io::ErrorKind::WouldBlock`] immediately
+    /// without waiting on the sink.
+    pub fn finish_bounded(&self, max_records: usize) -> io::Result<()> {
         let _span = tracing::trace_span!("peer_log_finish").entered();
         match &self.inner {
             PeerInner::Sync(state) => self.finish_sync(state),
-            PeerInner::Async(async_peer) => self.finish_async(async_peer),
+            PeerInner::Async(async_peer) => self.finish_async(async_peer, max_records),
         }
     }
 
@@ -693,7 +770,7 @@ impl PeerLog {
                         }
                         diag.tick
                     };
-                    let (text, truncated) = retention::fit_human_line(
+                    let (text, truncated) = fit_private_human_line(
                         &format!(
                             "t={stamped} peer={} {level} {} {}",
                             self.peer,
@@ -722,7 +799,7 @@ impl PeerLog {
         message: &str,
     ) -> io::Result<()> {
         ensure_open(state)?;
-        let (text, truncated) = retention::fit_human_line(
+        let (text, truncated) = fit_private_human_line(
             &format!(
                 "t={} peer={} {level} {} {}",
                 state.tick,
@@ -869,11 +946,11 @@ impl PeerLog {
         Ok(())
     }
 
-    fn finish_async(&self, async_peer: &AsyncPeer) -> io::Result<()> {
+    fn finish_async(&self, async_peer: &AsyncPeer, max_records: usize) -> io::Result<()> {
         if async_peer.shared.diag.lock().finished {
             return Ok(());
         }
-        let result = drain_async(async_peer, true);
+        let result = drain_async(async_peer, true, max_records);
         if result.is_err() {
             let _ = self.publish_diagnostics();
             return result;
@@ -945,11 +1022,56 @@ impl Drop for PeerLog {
                 }
             }
             PeerInner::Async(async_peer) => {
-                {
-                    let mut tx = async_peer.tx.lock();
-                    *tx = None;
+                // The worker releases the lease after its last touch of the session files. Field
+                // drop order would unlock it here, while a detached worker can still be writing.
+                if let Some(lease) = self.lease.get_mut().take() {
+                    *async_peer.shared.lease.lock() = Some(lease);
                 }
-                if let Some(handle) = async_peer.worker.lock().take() {
+                let (busy, snap) = {
+                    let _gate = async_peer.shared.gate.lock();
+                    let mut diag = async_peer.shared.diag.lock();
+                    let mut queue = async_peer.shared.queue.lock();
+                    diag.closing = true;
+                    queue.dropped = true;
+                    let mut dropped_now = 0u64;
+                    while let Some(job) = queue.jobs.pop_front() {
+                        let (nbytes, is_hash) = match job {
+                            Job::Line { nbytes, .. } => (nbytes, false),
+                            Job::Hash { nbytes, .. } => (nbytes, true),
+                        };
+                        diag.queued_records = diag.queued_records.saturating_sub(1);
+                        diag.queued_bytes = diag.queued_bytes.saturating_sub(nbytes);
+                        diag.dropped_lines += 1;
+                        diag.dropped_bytes += nbytes;
+                        dropped_now += 1;
+                        if is_hash {
+                            diag.incomplete = true;
+                            diag.errors += 1;
+                        }
+                    }
+                    if queue.in_flight {
+                        diag.queued_records = diag.queued_records.saturating_sub(1);
+                        diag.dropped_lines += 1;
+                        diag.incomplete = true;
+                        dropped_now += 1;
+                    }
+                    // A worker inside a write or a persist can stay there as long as the sink
+                    // does. It is not joined: it sees `dropped` when that call returns and exits,
+                    // releasing the lease it now holds.
+                    let busy = queue.in_flight || queue.persisting;
+                    for waiter in async_peer.shared.waiters.lock().drain(..) {
+                        let _ = waiter.ack.send(Err(io::Error::other("peer log dropped")));
+                    }
+                    async_peer.shared.queue_cv.notify_all();
+                    let snap = (dropped_now > 0 || busy).then(|| async_diagnostics(&diag));
+                    (busy, snap)
+                };
+                if let Some(snap) = snap {
+                    publish_async_diag(&self.session, self.peer, &snap, true);
+                }
+                if let Some(handle) = async_peer.worker.lock().take()
+                    && !busy
+                {
                     let _ = handle.join();
                 }
             }
@@ -1176,48 +1298,34 @@ fn decide_enqueue(
     }
     let sequence = diag.next_sequence;
     let job = build(sequence);
-    let sender = async_peer.tx.lock().as_ref().cloned();
-    let Some(sender) = sender else {
-        diag.failed = true;
-        diag.incomplete = true;
-        diag.errors += 1;
-        let snap = async_diagnostics(&diag);
-        return EnqueueOutcome {
-            result: Err(io::Error::other("peer log worker stopped")),
-            diag: Some(snap),
-            warn: true,
-        };
-    };
-    match sender.try_send(job) {
-        Ok(()) => {
-            diag.queued_records += 1;
-            diag.queued_bytes += nbytes;
-            diag.next_sequence += 1;
-            let receipt = PeerEnqueue { tick, sequence };
-            drop(diag);
-            async_peer
-                .shared
-                .last_enqueue
-                .lock()
-                .insert(thread::current().id(), receipt);
-            EnqueueOutcome::ok(Some(receipt))
-        }
-        Err(TrySendError::Full(job)) => {
-            drop(job);
-            reject_enqueue(&mut diag, lossy, nbytes, false)
-        }
-        Err(TrySendError::Disconnected(_)) => {
+    {
+        let mut queue = async_peer.shared.queue.lock();
+        if queue.dropped || queue.worker_done {
+            drop(queue);
             diag.failed = true;
             diag.incomplete = true;
             diag.errors += 1;
             let snap = async_diagnostics(&diag);
-            EnqueueOutcome {
+            return EnqueueOutcome {
                 result: Err(io::Error::other("peer log worker stopped")),
                 diag: Some(snap),
                 warn: true,
-            }
+            };
         }
+        queue.jobs.push_back(job);
+        async_peer.shared.queue_cv.notify_one();
     }
+    diag.queued_records += 1;
+    diag.queued_bytes += nbytes;
+    diag.next_sequence += 1;
+    let receipt = PeerEnqueue { tick, sequence };
+    drop(diag);
+    async_peer
+        .shared
+        .last_enqueue
+        .lock()
+        .insert(thread::current().id(), receipt);
+    EnqueueOutcome::ok(Some(receipt))
 }
 
 fn reject_enqueue(diag: &mut Diag, lossy: bool, nbytes: u64, oversize: bool) -> EnqueueOutcome {
@@ -1250,33 +1358,44 @@ fn reject_enqueue(diag: &mut Diag, lossy: bool, nbytes: u64, oversize: bool) -> 
     }
 }
 
-fn drain_async(async_peer: &AsyncPeer, closing: bool) -> io::Result<()> {
-    let through = {
+fn drain_async(async_peer: &AsyncPeer, closing: bool, max_wait_records: usize) -> io::Result<()> {
+    let (ack_tx, ack_rx) = mpsc::channel();
+    {
         let _gate = async_peer.shared.gate.lock();
         let mut diag = async_peer.shared.diag.lock();
         if diag.finished {
             return Ok(());
         }
+        let mut queue = async_peer.shared.queue.lock();
+        if queue.dropped || queue.worker_done {
+            return Err(io::Error::other("peer log worker stopped"));
+        }
+        let queued = diag.queued_records;
+        if queued > max_wait_records as u64 {
+            if closing {
+                diag.closing = true;
+                diag.incomplete = true;
+                diag.errors += 1;
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                format!("async writer queue depth {queued} exceeds drain bound {max_wait_records}"),
+            ));
+        }
         if closing {
             diag.closing = true;
         }
-        diag.next_sequence.saturating_sub(1)
-    };
-    let (ack_tx, ack_rx) = mpsc::channel();
-    async_peer
-        .shared
-        .waiters
-        .lock()
-        .push(Waiter { through, ack: ack_tx });
-    let sender = async_peer.tx.lock().as_ref().cloned();
-    let Some(sender) = sender else {
-        return Err(io::Error::other("peer log worker stopped"));
-    };
-    match sender.try_send(Job::Wake) {
-        Ok(()) | Err(TrySendError::Full(_)) => {}
-        Err(TrySendError::Disconnected(_)) => {
-            return Err(io::Error::other("peer log worker stopped"));
-        }
+        let through = diag
+            .next_sequence
+            .saturating_sub(1)
+            .min(diag.written_through.saturating_add(max_wait_records as u64));
+        async_peer
+            .shared
+            .waiters
+            .lock()
+            .push(Waiter { through, ack: ack_tx });
+        queue.wake = true;
+        async_peer.shared.queue_cv.notify_one();
     }
     match ack_rx.recv() {
         Ok(result) => result,
@@ -1285,38 +1404,74 @@ fn drain_async(async_peer: &AsyncPeer, closing: bool) -> io::Result<()> {
 }
 
 /// Starts the peer's writer thread over `io` (the open log, its segment index and limits).
+/// One below `max_records`: a queue at `max_records` is saturated (the producer drops the next
+/// record), which is where a stalled sink leaves it.
+fn default_drain_bound(bounds: AsyncWriterBounds) -> usize {
+    bounds.max_records.saturating_sub(1)
+}
+
 fn spawn_async(session: &str, peer: u32, bounds: AsyncWriterBounds, io: SessionIo) -> io::Result<AsyncPeer> {
     let max_hash_traces = io.max_hash_traces;
     let shared = std::sync::Arc::new(Shared {
         gate: Mutex::new(()),
         diag: Mutex::new(Diag::new()),
+        queue: Mutex::new(QueueState {
+            jobs: VecDeque::with_capacity(bounds.max_records),
+            wake: false,
+            in_flight: false,
+            persisting: false,
+            dropped: false,
+            worker_done: false,
+        }),
+        queue_cv: Condvar::new(),
         last_enqueue: Mutex::new(HashMap::new()),
         waiters: Mutex::new(Vec::new()),
         bounds,
+        drain_bound: AtomicUsize::new(default_drain_bound(bounds)),
         max_hash_traces,
         session: session.to_owned(),
         peer,
         rotations: AtomicU64::new(0),
+        lease: Mutex::new(None),
     });
-    let (tx, rx) = sync_channel(bounds.max_records.saturating_add(8));
     let thread_shared = std::sync::Arc::clone(&shared);
     let worker = thread::Builder::new()
         .name("regia-peer-log".into())
         .spawn(move || {
-            worker_loop(rx, thread_shared, io);
+            worker_loop(thread_shared, io);
         })?;
     Ok(AsyncPeer {
         shared,
-        tx: Mutex::new(Some(tx)),
         worker: Mutex::new(Some(worker)),
     })
 }
 
-fn worker_loop(rx: mpsc::Receiver<Job>, shared: std::sync::Arc<Shared>, mut io: SessionIo) {
-    while let Ok(job) = rx.recv() {
-        match job {
-            Job::Wake => poke(&shared, &mut io),
-            Job::Line {
+fn worker_loop(shared: std::sync::Arc<Shared>, mut io: SessionIo) {
+    loop {
+        enum Next {
+            Job(Job),
+            Wake,
+            Exit,
+        }
+        let next = {
+            let mut queue = shared.queue.lock();
+            while !queue.dropped && !queue.wake && queue.jobs.is_empty() {
+                shared.queue_cv.wait(&mut queue);
+            }
+            if queue.dropped {
+                Next::Exit
+            } else if let Some(job) = queue.jobs.pop_front() {
+                queue.in_flight = true;
+                Next::Job(job)
+            } else {
+                queue.wake = false;
+                Next::Wake
+            }
+        };
+        match next {
+            Next::Exit => break,
+            Next::Wake => poke(&shared, &mut io),
+            Next::Job(Job::Line {
                 sequence,
                 nbytes,
                 line,
@@ -1324,12 +1479,14 @@ fn worker_loop(rx: mpsc::Receiver<Job>, shared: std::sync::Arc<Shared>, mut io: 
                 target,
                 ring,
                 context,
-            } => {
+            }) => {
                 let result = write_human(&mut io, &line);
                 if let Ok(added) = result {
                     shared.rotations.fetch_add(added, Ordering::Relaxed);
                 }
-                account(&shared, sequence, nbytes, result.is_ok());
+                if account(&shared, sequence, nbytes, result.is_ok()) {
+                    break;
+                }
                 if result.is_ok() {
                     super::ring::push_with(&level, &target, ring, context, None);
                 } else {
@@ -1338,7 +1495,7 @@ fn worker_loop(rx: mpsc::Receiver<Job>, shared: std::sync::Arc<Shared>, mut io: 
                 }
                 poke(&shared, &mut io);
             }
-            Job::Hash {
+            Next::Job(Job::Hash {
                 sequence,
                 nbytes,
                 name,
@@ -1346,14 +1503,16 @@ fn worker_loop(rx: mpsc::Receiver<Job>, shared: std::sync::Arc<Shared>, mut io: 
                 line,
                 ring,
                 context,
-            } => {
+            }) => {
                 let result = append_hash(&mut io, &name, &row).and_then(|hash_added| {
                     write_human(&mut io, &line).map(|human_added| hash_added + human_added)
                 });
                 if let Ok(added) = result {
                     shared.rotations.fetch_add(added, Ordering::Relaxed);
                 }
-                account(&shared, sequence, nbytes, result.is_ok());
+                if account(&shared, sequence, nbytes, result.is_ok()) {
+                    break;
+                }
                 if result.is_ok() {
                     super::ring::push_with("INFO", "regia_core::log::hash_trace", ring, context, None);
                 } else {
@@ -1364,19 +1523,38 @@ fn worker_loop(rx: mpsc::Receiver<Job>, shared: std::sync::Arc<Shared>, mut io: 
             }
         }
     }
-    if persist(&mut io).is_err() {
+    {
         let _gate = shared.gate.lock();
-        let mut diag = shared.diag.lock();
-        diag.failed = true;
-        diag.incomplete = true;
-        diag.errors += 1;
+        let mut queue = shared.queue.lock();
+        queue.in_flight = false;
+        queue.worker_done = true;
+        for waiter in shared.waiters.lock().drain(..) {
+            let _ = waiter.ack.send(Err(io::Error::other("peer log worker stopped")));
+        }
     }
-    poke(&shared, &mut io);
+    // Hand buffered bytes to the OS while the lease is still held, then release the lease, then
+    // drop the writers. No sync and no sink flush: `Drop` may be waiting in `join`, and a sink
+    // already flushes after every line.
+    if let LogOut::File(writer) = &mut io.log {
+        let _ = writer.flush();
+    }
+    for slot in io.hashes.values_mut() {
+        let _ = slot.writer.flush();
+    }
+    drop(shared.lease.lock().take());
+    drop(io);
 }
 
-fn account(shared: &Shared, sequence: u64, nbytes: u64, ok: bool) {
+/// Accounts for one completed worker write and returns `true` when `Drop` already detached the
+/// worker while the write was in flight.
+fn account(shared: &Shared, sequence: u64, nbytes: u64, ok: bool) -> bool {
     let _gate = shared.gate.lock();
     let mut diag = shared.diag.lock();
+    let mut queue = shared.queue.lock();
+    queue.in_flight = false;
+    if queue.dropped {
+        return true;
+    }
     diag.queued_records = diag.queued_records.saturating_sub(1);
     diag.queued_bytes = diag.queued_bytes.saturating_sub(nbytes);
     diag.written_through = sequence;
@@ -1388,6 +1566,7 @@ fn account(shared: &Shared, sequence: u64, nbytes: u64, ok: bool) {
         diag.failed = true;
         diag.incomplete = true;
     }
+    false
 }
 
 fn append_hash(io: &mut SessionIo, name: &str, row: &[u8]) -> io::Result<u64> {
@@ -1488,7 +1667,20 @@ fn poke(shared: &Shared, io: &mut SessionIo) {
     if due.is_empty() {
         return;
     }
+    {
+        // Set under the queue lock so `Drop` sees either `dropped` here or `persisting` there.
+        let mut queue = shared.queue.lock();
+        if queue.dropped {
+            drop(queue);
+            for waiter in due {
+                let _ = waiter.ack.send(Err(io::Error::other("peer log dropped")));
+            }
+            return;
+        }
+        queue.persisting = true;
+    }
     let persist_result = persist(io);
+    shared.queue.lock().persisting = false;
     let failed = {
         let mut diag = shared.diag.lock();
         if persist_result.is_err() {
@@ -2138,6 +2330,13 @@ fn publish_report(root: &Path, found: &UncleanSession, prepared: &PreparedReport
     result
 }
 
+// Centralize redaction before every human-line budget, including targets and hash-trace
+// labels. The separately written exact checkpoint row never goes through this helper.
+fn fit_private_human_line(text: &str, max_line_bytes: u64, max_file_bytes: u64) -> (String, bool) {
+    let text = crate::privacy::redact_local_network(text);
+    retention::fit_human_line(&text, max_line_bytes, max_file_bytes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2196,5 +2395,105 @@ mod tests {
         let tail = fs::read_to_string(found.directory.join("lastlines.log")).expect("test operation");
         assert!(tail.ends_with("t=9 peer=0 INFO net last buffered event\n"));
         assert!(!root.join("001-peer0/clean").exists());
+    }
+
+    /// Flushes stall until released once `armed` is set; writes never stall. Dropping it reports
+    /// on `dropped`, which the worker does only after it released the lease.
+    struct StallFlushSink {
+        armed: std::sync::Arc<AtomicBool>,
+        entered: Option<mpsc::Sender<()>>,
+        release: Option<mpsc::Receiver<()>>,
+        dropped: mpsc::Sender<()>,
+    }
+
+    impl Write for StallFlushSink {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            Ok(data.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            if self.armed.load(Ordering::SeqCst) {
+                if let Some(entered) = self.entered.take() {
+                    let _ = entered.send(());
+                }
+                if let Some(release) = self.release.take() {
+                    let _ = release.recv();
+                }
+            }
+            Ok(())
+        }
+    }
+
+    impl Drop for StallFlushSink {
+        fn drop(&mut self) {
+            let _ = self.dropped.send(());
+        }
+    }
+
+    fn lease_is_held(directory: &Path) -> bool {
+        let probe = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(directory.join("active.lock"))
+            .expect("open lease file");
+        match probe.try_lock() {
+            Ok(()) => false,
+            Err(TryLockError::WouldBlock) => true,
+            Err(TryLockError::Error(err)) => panic!("lease probe failed: {err}"),
+        }
+    }
+
+    /// KI-CR-001: a worker inside `persist` (a waiter's flush + sync) is not joined by `Drop`,
+    /// and the session lease stays locked until that worker has exited.
+    #[test]
+    fn ki_cr_001_drop_does_not_join_a_worker_inside_persist() {
+        let _serial = crate::log::ring::RING_TESTS.lock();
+        let root = TempDir::new("peer-drop-persist");
+        let armed = std::sync::Arc::new(AtomicBool::new(false));
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let (dropped_tx, dropped_rx) = mpsc::channel();
+        let sink = StallFlushSink {
+            armed: std::sync::Arc::clone(&armed),
+            entered: Some(entered_tx),
+            release: Some(release_rx),
+            dropped: dropped_tx,
+        };
+        let options = SessionOptions::default().with_async_writer(AsyncWriterBounds::default());
+        let log =
+            PeerLog::create_with_log_sink(&root, "001", 5, options, Box::new(sink)).expect("test operation");
+        log.flush()
+            .expect("the begin line drains before the flush stalls");
+        let directory = log.directory().to_owned();
+        let PeerInner::Async(async_peer) = &log.inner else {
+            panic!("a log sink needs the async writer");
+        };
+        // A waiter for records already written sends the worker straight into `persist`.
+        armed.store(true, Ordering::SeqCst);
+        let (ack_tx, _ack_rx) = mpsc::channel();
+        let through = async_peer.shared.diag.lock().written_through;
+        async_peer
+            .shared
+            .waiters
+            .lock()
+            .push(Waiter { through, ack: ack_tx });
+        async_peer.shared.queue.lock().wake = true;
+        async_peer.shared.queue_cv.notify_one();
+        entered_rx
+            .recv()
+            .expect("worker stalled in the sink flush of persist");
+
+        drop(log);
+        assert!(
+            lease_is_held(&directory),
+            "the lease must outlive a worker still inside persist"
+        );
+        release_tx.send(()).expect("release the sink flush");
+        dropped_rx.recv().expect("worker exited and dropped the sink");
+        assert!(
+            !lease_is_held(&directory),
+            "the worker releases the lease when it exits"
+        );
+        assert!(!directory.join("clean").exists());
     }
 }

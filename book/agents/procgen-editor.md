@@ -620,3 +620,20 @@ the last panel frame did:
 `{ "enabled": false }` turns culling off (every node and row is drawn, for a before and after
 measurement); `true` turns it back on. The counts are those of the last frame the panel drew. Error:
 `procgen_bad_param` (`F0002`): `enabled` is not a boolean.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+editor.procgen_capture {"panel": "<panel>", "width": 640, "height": 360}
+editor.procgen_palette
+editor.procgen_panel_culling
+editor.procgen_pin {"node": 4294967301, "setting": "<setting>", "show": true}
+editor.procgen_reload
+editor.procgen_seed {"action": "<action>", "from": 4294967301}
+editor.procgen_select {"nodes": []}
+editor.procgen_starters
+editor.procgen_state
+```

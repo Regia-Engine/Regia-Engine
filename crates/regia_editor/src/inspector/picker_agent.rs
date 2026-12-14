@@ -98,11 +98,22 @@ fn make_unique(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     let entity = crate::undo_agent::live_entity(world, params, "entity")?;
     let component = text(params, "component")?;
     let path = text(params, "path")?;
-    let made = super::make_unique::make_unique(world, entity, component, path).map_err(|e| e.rpc(HINT))?;
+    let embed = match params.get("embed") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(embed)) => *embed,
+        Some(_) => return Err(RpcError::invalid_params("`embed` is a boolean")),
+    };
+    let made = if embed {
+        super::make_unique::make_unique_embedded(world, entity, component, path)
+    } else {
+        super::make_unique::make_unique(world, entity, component, path)
+    }
+    .map_err(|e| e.rpc(HINT))?;
     Ok(json!({
         "from": made.from,
         "to": made.to,
         "value": made.value,
+        "embedded": made.embedded,
         "undoable": made.undoable,
     }))
 }
@@ -360,6 +371,13 @@ const UNIQUE_PARAMS: &[ParamSchema] = &[
         required: true,
         description: "The asset field's reflect path (`material`).",
     },
+    ParamSchema {
+        name: "embed",
+        kind: "boolean",
+        required: false,
+        description: "Store the copy inside the entity (`embedded:<name>`, saved with the level, no file) \
+            instead of a new file. A mesh's material override holding a .material.ron embeds. Default false.",
+    },
 ];
 
 const COUNT_PARAMS: &[ParamSchema] = &[ParamSchema {
@@ -438,9 +456,11 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                 tool: "make_unique",
                 description: "Make unique: copies the asset an inspector asset field holds to a new file next to the \
                     open level (next to the asset when the level is unsaved), without its .meta, and points the field \
-                    at the copy (one undo step; the file stays on undo).",
+                    at the copy (one undo step; the file stays on undo). With `embed` the copy is stored inside \
+                    the entity instead (no file; `to` is its embedded name, the field holds `embedded:<name>`, and \
+                    undo removes it).",
                 params: UNIQUE_PARAMS,
-                result: "{ from, to, value, undoable }",
+                result: "{ from, to, value, embedded, undoable }",
                 mutating: true,
                 permission: Permission::Assets,
             },

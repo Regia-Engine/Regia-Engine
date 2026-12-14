@@ -31,6 +31,7 @@ mod descriptor;
 mod device;
 mod drm;
 mod instance;
+mod regia_read_only_depth_store;
 mod sampler;
 mod semaphore_list;
 mod swapchain;
@@ -428,6 +429,11 @@ struct PrivateCapabilities {
     /// The data size parameter is just this * the group count, so we store this to not
     /// require an unnecessary parameter.
     ray_tracing_pipeline_group_data_size: u32,
+
+    /// Regia patch (ADR-13716): true when `VK_ATTACHMENT_STORE_OP_NONE` is valid on this device
+    /// (Vulkan 1.3+ core, or one of the `load_store_op_none` / `dynamic_rendering` / `qcom`
+    /// extensions enabled on Vulkan < 1.3).
+    attachment_store_op_none: bool,
 }
 
 bitflags::bitflags!(

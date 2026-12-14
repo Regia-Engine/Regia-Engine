@@ -100,7 +100,7 @@ impl FramePhases {
 /// Timing state the app keeps between updates (not a resource: the app owns it).
 #[derive(Debug, Default)]
 pub(crate) struct PhaseClock {
-    pub(crate) last_update_end: Option<std::time::Instant>,
+    pub(crate) last_update_end: Option<regia_core::clock::Instant>,
     pub(crate) host_schedules: std::time::Duration,
     pub(crate) pacing: std::time::Duration,
     pub(crate) event_wait: std::time::Duration,
@@ -114,6 +114,20 @@ pub(crate) fn ms(d: std::time::Duration) -> f32 {
 
 /// Window runner state sampled before an update. Focus starts false until an OS focus event.
 /// Occlusion includes zero-sized windows; stalled and surface refusal are independent signals.
+///
+/// Construct outside `regia_app` with [`RunnerState::new`]; struct literals are rejected because
+/// the type is `#[non_exhaustive]`:
+///
+/// ```compile_fail,E0639
+/// let _ = regia_app::RunnerState {
+///     focused: true,
+///     occluded: false,
+///     stalled: false,
+///     surface_refused: false,
+///     throttle_ms: 0.0,
+/// };
+/// ```
+#[non_exhaustive]
 #[derive(Resource, Clone, Copy, Debug, Default, PartialEq)]
 pub struct RunnerState {
     /// The primary window has received focus from the OS.
@@ -129,9 +143,8 @@ pub struct RunnerState {
 }
 
 impl RunnerState {
-    /// A runner state from its five signals. Construct it this way outside `regia_app`: the
-    /// struct is to become `#[non_exhaustive]` (ADR-10193), and a struct literal will then stop
-    /// compiling outside the crate.
+    /// A runner state from its five signals. Construct it this way outside `regia_app` because
+    /// the struct is `#[non_exhaustive]` (ADR-10193, ADR-13716).
     #[must_use]
     pub const fn new(
         focused: bool,
@@ -152,7 +165,7 @@ impl RunnerState {
 
 impl PhaseClock {
     /// Attribute only the measured wait within this between-update interval, exactly once.
-    pub(crate) fn begin(&mut self, start: std::time::Instant, phases: &mut FramePhases) {
+    pub(crate) fn begin(&mut self, start: regia_core::clock::Instant, phases: &mut FramePhases) {
         if let Some(end) = self.last_update_end {
             let between = start.saturating_duration_since(end);
             let host = self.host_schedules.min(between);
@@ -172,7 +185,8 @@ impl PhaseClock {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{Duration, Instant};
+    use regia_core::clock::Instant;
+    use std::time::Duration;
 
     #[test]
     fn runner_state_new_sets_every_signal() {

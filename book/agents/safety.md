@@ -8,7 +8,7 @@ with provenance and listed for review.
 
 ```toml
 # .regia/agent.toml
-read_only = false                     # true: every mutating call is denied (F0012)
+read_only = false                     # true: every class except read is denied (F0012)
 permissions = ["read", "edit_scene", "assets", "play"]
 rate_limit_per_second = 50            # mutating calls (1..=10000)
 heavy_rate_limit_per_second = 60      # cost "heavy" calls, read-only ones too (1..=10000)
@@ -16,20 +16,35 @@ output_roots = ["/srv/capture"]       # extra directories render.out_start may w
 replay_roots = ["/srv/replay-store"]  # extra directories replay.load may read from (never written)
 ```
 
-- `read` — every query method (always allowed).
-- `edit_scene` — scene edits and live settings writes.
-- `assets` — loading and reloading assets.
-- `play` — pause/step/resume, time scale, input injection.
+| Permission | Allows | Granted by default | Available to scoped tools |
+|---|---|---|---|
+| `read` | Queries and discovery | Yes | Yes |
+| `edit_scene` | Scene edits and live settings writes | Yes | Yes |
+| `assets` | Loading, reloading and editing assets | Yes | Yes |
+| `play` | Pause/step/resume, time scale, input injection | Yes | Yes |
+| `tools` | Launching, stopping and driving editor tools | No | No |
+| `build` | Compiling/running project code and changing loaded native code | No | No |
+| `review` | Accepting staged changes into the project | No | No |
 
-Default (no file): the full working set above. A file that exists but does not parse or cannot be read fails closed (logged as an error, never fatal): `read_only` with the `read` permission only. A denied call
+An explicit `permissions` list replaces the default grants. Each class can be denied by
+omitting its name, including `read`: `permissions = []` denies every class, including
+`agent.hello` and `agent.schema`. A grant never implies another class. Unknown names
+(including `edit_assets`, `cook`, `package`, `delete`, `bless`, `READ` and `*`) grant nothing.
+`read_only = true` removes every class except `read`; it does not add a missing `read` grant.
+The method's `permission` in `agent.schema` controls admission, independently of its
+`mutating` flag. A scoped tool needs both the project grant and its own permission and
+method-pattern grants; its token cannot grant `tools`, `build` or `review`.
+
+Default (no file): `read`, `edit_scene`, `assets` and `play`. A file that exists but does not parse or cannot be read fails closed (logged as an error, never fatal): `read_only` with the `read` permission only. A denied call
 answers `PERMISSION_DENIED` with `error.data.code = "F0012"` and a hint that names the permission.
 `output_roots` lists absolute directories that `render.out_start` may write under, in addition to the project root, the
 system temp dir (see [Render-out](render-out.md)). The same roots bound the files `demo.inspect`,
 `demo.seek_plan` and `replay.load` read (ADR-1769). `replay_roots` lists absolute directories `replay.load` may
 read from on top of those (ADR-1965): a replay store kept outside the project goes here, not in `output_roots`,
 because `output_roots` also says where the engine may write. A host adds replay roots of its own with the
-`regia_agent::ReplayRoots` resource (the showcase host's `--replay-root DIR` flag). Unknown keys are ignored for forward compatibility. The editor-side confirmations (`package`,
-`delete`, `bless`) arrive with the editor surface.
+`regia_agent::ReplayRoots` resource (the showcase host's `--replay-root DIR` flag). Unknown keys are ignored for forward compatibility. Permission grants do not bypass method-specific
+confirmations. Golden proposals are accepted at a terminal with `regia golden accept`;
+there is no `bless` permission (see [Golden images](goldens.md)).
 
 ## Request paths
 
@@ -147,3 +162,24 @@ this rule.
 The token is the outer gate, and `build`/`play` amount to code execution (specs/23 § 5): grant them
 only to agents you would trust with a shell on the machine, or run the app in a container. Mutating
 calls are rate-limited per second (`F0007`).
+
+## Permission proof checks
+
+Run `cargo test -p regia_agent --test permission_classes`. The acceptance test
+`each_permission_class_has_an_allow_and_a_deny_test` checks singleton grants and
+omitted grants for all seven classes, with synchronous and deferred extension handlers.
+Denied calls leave the handler's counter unchanged. The same suite checks every built-in
+schema row for denial before parameter validation and admission to validation with its
+matching grant, plus read-only overrides, scoped-token and hosted-session intersections, profile loading
+and one success and denial audit record per class. The built-in sweep deliberately
+uses invalid parameters so it does not execute project code, launch tools or render.
+These are permission admission proofs; each method's functional tests cover its work.
+
+The suite also checks that the live `agent.guide` safety topic names all seven
+classes and explains that an explicit profile can omit `read`.
+
+Toolset selection is independent of permission grants. The MCP adapter's
+`toolset_disabled` refusal follows the attached host's permission check; enabling
+a profile cannot grant its methods' permission classes. See [Agent toolsets](toolsets.md).
+Editor `edit_scene` audit rows include `undo_entry` when a call creates undo history;
+[Hosted Agent panel](agent-panel.md#attention-and-undo-audit-links) explains undo by id.

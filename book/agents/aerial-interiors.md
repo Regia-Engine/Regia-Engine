@@ -105,3 +105,13 @@ For an exact parent-shader comparison, the aerial integration test and table-ent
 the second writes five linear HDR controls and the existing four sky-golden views as raw pixel bytes.
 Run each variant in a fresh process. The parent intentionally fails the interior assertions after
 writing the outdoor controls. Compare the controls byte for byte; these files are evidence, not goldens.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+render.aerial_interiors {"direction": [1.0, 0.0, 0.0], "distance": 100.0}
+render.set_aerial_interiors {"enabled": false}
+```

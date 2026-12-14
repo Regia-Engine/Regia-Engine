@@ -70,13 +70,21 @@ impl DragView {
     /// A pointer lifted.
     pub fn pointer_up(&mut self, id: u64, t_ms: f64) -> bool {
         let i = self.gestures.pointer_up(id, t_ms);
-        self.apply(i)
+        let changed = self.apply(i);
+        if self.gestures.active() == 0 {
+            self.controller.end_drag();
+        }
+        changed || self.controller.is_animating()
     }
 
     /// A pointer was cancelled.
     pub fn pointer_cancel(&mut self, id: u64) -> bool {
         let i = self.gestures.pointer_cancel(id);
-        self.apply(i)
+        let changed = self.apply(i);
+        if self.gestures.active() == 0 {
+            self.controller.end_drag();
+        }
+        changed || self.controller.is_animating()
     }
 
     /// A wheel scroll in lines.
@@ -459,5 +467,48 @@ mod tests {
         assert_eq!(e.code, "view_bad_event", "{e}");
         let e = simulate(&json!({"viewport": [0.0, 600.0]})).expect_err("viewport");
         assert_eq!(e.code, "view_bad_event", "{e}");
+    }
+
+    #[test]
+    fn simulate_enforces_pan_past_zoom_one_and_rock_spring_back() {
+        // Pan at zoom 1.0 stays at [0, 0].
+        let at_one = simulate(&json!({
+            "events": [
+                {"set_view": {"pan_mm": [2.0, -1.0], "zoom": 1.0, "immediate": true}}
+            ]
+        }))
+        .expect("ok");
+        assert_eq!(at_one["shown"]["pan_mm"], json!([0.0, 0.0]));
+
+        // Pan at zoom 1.5 succeeds within pan_bounds_mm.
+        let zoomed = simulate(&json!({
+            "events": [
+                {"set_view": {"pan_mm": [2.0, -1.0], "zoom": 1.5, "immediate": true}}
+            ]
+        }))
+        .expect("ok");
+        assert_eq!(zoomed["shown"]["pan_mm"], json!([2.0, -1.0]));
+
+        // Rock mode drags out horizontally and springs back to 0 when the finger lifts.
+        let rock = simulate(&json!({
+            "view_range": {"spin": "rock", "rock_max_deg": 45.0, "tilt_max_deg": 30.0},
+            "viewport": [800, 600],
+            "events": [
+                {"down": {"id": 1, "x": 100, "y": 300, "t": 0}},
+                {"move": {"id": 1, "x": 500, "y": 300, "t": 16}},
+                {"frames": [10, 16.7]},
+                {"up": {"id": 1, "t": 500}},
+                {"settle": true}
+            ]
+        }))
+        .expect("ok");
+        assert!(
+            rock["widest_angle_deg"].as_f64().unwrap_or(0.0) > 20.0,
+            "rocked during drag: {rock}"
+        );
+        assert!(
+            rock["shown"]["tilt_deg"][0].as_f64().unwrap_or(99.0).abs() < 1e-3,
+            "sprang back to 0 after release: {rock}"
+        );
     }
 }

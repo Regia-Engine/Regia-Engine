@@ -80,6 +80,20 @@ const ENCODE_SCRATCH_MAX_BYTES: usize = 64 * 1024;
 /// budget: a datagram over its peer's rate or slice is dropped after a header parse and one lookup,
 /// so reading past a flood is cheap and the other peers' datagrams behind it are reached (ADR-8181).
 pub const MAX_DATAGRAMS_READ_PER_RECEIVE: usize = 4 * MAX_DATAGRAMS_PER_RECEIVE;
+/// Datagrams one `receive` call reads at most from a socket that reads several per system call
+/// ([`DatagramSocket::batches_receive`]; `recvmmsg` on Linux and Android): twice
+/// [`MAX_DATAGRAMS_READ_PER_RECEIVE`]. A batched read costs about 0.56-0.68 us a datagram on the
+/// test host against 0.95-1.01 us for single reads, so the wider read stays near the old read's time
+/// (about 18 ms against 16 ms at the cap), and the datagrams of
+/// other peers behind a flood of that size are reached in the same receive (KI-NT-020,
+/// ADR-10562).
+pub const MAX_DATAGRAMS_READ_PER_BATCHED_RECEIVE: usize = 2 * MAX_DATAGRAMS_READ_PER_RECEIVE;
+/// Datagrams one batched read asks the socket for.
+const RECV_BATCH: usize = 64;
+/// The part of a receive's unattributed work budget (`MAX_DATAGRAMS_PER_RECEIVE`: handshakes,
+/// rebinds, unknown sources) one source prefix (IPv4 /24, IPv6 /56) may take, so a flood from one
+/// prefix leaves three quarters of it to the others (SP-48, ADR-10562).
+pub const MAX_UNATTRIBUTED_PER_PREFIX: u32 = (MAX_DATAGRAMS_PER_RECEIVE / 4) as u32;
 /// The least per-receive slice of a connected peer: [`MAX_DATAGRAMS_READ_PER_RECEIVE`]'s work
 /// budget is split evenly between peers, but never below this many datagrams each (four full polls
 /// of the default link).
@@ -118,7 +132,8 @@ pub const SEALED_PEER_QUIET_MS: u64 = 2_000;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ServerConfig {
-    /// Peer capacity (players and spectators).
+    /// Player capacity: players and dormant holds. Spectators have slots of their own,
+    /// [`Self::max_spectators`] (wire 7 N-27, ADR-11576).
     pub max_peers: usize,
     /// Authoritative tick rate.
     pub tick_rate_hz: u32,
@@ -200,6 +215,17 @@ pub struct ServerConfig {
     /// charged before the AEAD open, and removal with `DisconnectReason::Flood` after two seconds
     /// over them. The default derives the rates from `tick_rate_hz` and `link`.
     pub inbound: InboundRateConfig,
+    /// Spectator slots, apart from the players' [`Self::max_peers`] (wire 7 N-27, ADR-11576):
+    /// a spectator never takes a player's slot nor a player a spectator's. `0` refuses every
+    /// spectator join (`full`, detail [`crate::spectator::SPECTATOR_FULL_DETAIL`]). Default
+    /// [`crate::spectator::DEFAULT_MAX_SPECTATORS`].
+    pub max_spectators: usize,
+    /// Server ticks every game message for a spectator is held before it reaches the transport
+    /// (anti-ghosting, wire 7 N-27, ADR-11576); its tick syncs carry the tick minus the delay
+    /// and its accept's class says it (`ConnectionClass::Spectator { delay_ticks }`). `0` (the
+    /// default) holds nothing. The ECS bridge's frames, plain sends, broadcasts and the lockstep
+    /// spectator feed are all held; handshake, keepalive and disconnect packets are not.
+    pub spectator_delay_ticks: u16,
 }
 
 /// Most of [`ServerConfig::reassembly_budget_bytes`] when it is derived: 64 MiB.
@@ -253,6 +279,8 @@ impl Default for ServerConfig {
             uplink_bytes_per_second: 0,
             server_buffer_bytes: 0,
             inbound: InboundRateConfig::default(),
+            max_spectators: crate::spectator::DEFAULT_MAX_SPECTATORS,
+            spectator_delay_ticks: 0,
         }
     }
 }
@@ -583,6 +611,9 @@ struct PeerConn {
     inbound: PeerInbound,
     /// Candidate addresses of an address change, waiting for path validation (ADR-8299).
     path: PathState,
+    /// A spectator's delay queue (wire 7 N-27, ADR-11576); `None` for a player, or with
+    /// [`ServerConfig::spectator_delay_ticks`] at 0.
+    delay: Option<Box<crate::spectator::SpectatorDelay>>,
     /// Validated moves to a new address.
     rebinds: u64,
     /// Records from a new address that were not let in (budget, ban, stale, key).
@@ -628,6 +659,9 @@ struct Dormant {
     /// The connection grade last shown for the player (`Interrupted` after the silence that
     /// timed it out): a resume shows the change back to the new connection's grade (ADR-8889).
     grade: LinkGrade,
+    /// The role the hold is for (N-27, ADR-11576): the resume comes back in it, whatever role its
+    /// join asks for, so a spectator's ticket never buys a seat.
+    role: PeerRole,
 }
 
 /// Trial opens one candidate address may cost per peer per second: each is one AEAD attempt.
@@ -696,6 +730,87 @@ impl AdmittedNonces {
     }
 }
 
+/// The connection send a held message of `class` goes to: `Some(channel)` for `send`, `None` for
+/// `send_essential` ([`crate::connection::Connection::admits`]).
+fn held_channel(class: crate::spectator::HeldClass) -> Option<Channel> {
+    match class {
+        crate::spectator::HeldClass::Channel(channel) => Some(channel),
+        crate::spectator::HeldClass::Essential => None,
+    }
+}
+
+/// Holds a spectator's game message for `delay_ticks` (wire 7 N-27, ADR-11576). A message the
+/// spectator's link could never take is refused now, as a player's send is (`TooLarge`,
+/// `UnknownStream`), not admitted and dropped at its tick.
+fn hold_for_spectator(
+    pc: &mut PeerConn,
+    totals: &mut SpectatorTotals,
+    tick: u64,
+    delay_ticks: u16,
+    class: crate::spectator::HeldClass,
+    bytes: Vec<u8>,
+) -> Result<(), SendError> {
+    pc.conn
+        .admits(held_channel(class), bytes.len(), pc.header_bytes(), false)?;
+    let Some(delay) = pc.delay.as_mut() else {
+        return Err(SendError::NotConnected);
+    };
+    let shed = delay.shed;
+    let refused = delay.refused;
+    let result = delay.hold(tick.saturating_add(u64::from(delay_ticks)), class, bytes);
+    totals.shed += delay.shed - shed;
+    totals.refused += delay.refused - refused;
+    result
+}
+
+/// Hands a spectator's held messages that are due at `tick` to its transport, oldest first,
+/// while its send queues take them. The first one a full queue refuses (`Backpressure`) stops the
+/// pass and stays at the front of the hold for the next flush, with everything after it: nothing
+/// admitted is dropped for a burst that comes due at once. Only a message the link now refuses for
+/// good (a size limit that shrank under it, PMTU) is shed.
+fn release_held(pc: &mut PeerConn, tick: u64, totals: &mut SpectatorTotals) {
+    let header_bytes = pc.header_bytes();
+    let Some(delay) = pc.delay.as_mut() else {
+        return;
+    };
+    if delay.peek_due(tick).is_none() {
+        return;
+    }
+    let _span = tracing::trace_span!("regia_net::spectator_release", held = delay.len()).entered();
+    while let Some(next) = delay.peek_due(tick) {
+        let channel = held_channel(next.class);
+        match pc.conn.admits(channel, next.bytes.len(), header_bytes, true) {
+            Ok(()) => {}
+            Err(SendError::Backpressure(_)) => break,
+            Err(_) => {
+                delay.shed_front();
+                totals.shed += 1;
+                continue;
+            }
+        }
+        let Some(held) = delay.pop_due(tick) else {
+            break;
+        };
+        let sent = match channel {
+            Some(channel) => pc.conn.send(channel, held.bytes, header_bytes),
+            None => pc.conn.send_essential(held.bytes, header_bytes),
+        };
+        match sent {
+            Ok(()) => totals.released += 1,
+            Err(_) => totals.shed += 1,
+        }
+    }
+}
+
+/// Server-wide spectator counters (wire 7 N-27, ADR-11576).
+#[derive(Debug, Clone, Copy, Default)]
+struct SpectatorTotals {
+    refused_full: u64,
+    released: u64,
+    shed: u64,
+    refused: u64,
+}
+
 impl PeerConn {
     fn header_bytes(&self) -> usize {
         if self.link.is_some() {
@@ -710,6 +825,11 @@ impl PeerConn {
 pub struct NetServer<G: NetGame, S: DatagramSocket> {
     socket: S,
     config: ServerConfig,
+    /// Spectator counters for `net.status` (wire 7 N-27, ADR-11576).
+    spectators: SpectatorTotals,
+    /// The tick the spectator delay counts in when the application steps its own (a lockstep
+    /// host, [`NetServer::set_spectator_tick`]); `None`: the tick driver's.
+    spectator_tick: Option<u64>,
     /// Relay IPs (spec 120 § 10.6): every client relayed by one relay shares its IP, each on its
     /// own allocation port, so the per-IP caps count these by address instead.
     relay_ips: Vec<std::net::IpAddr>,
@@ -764,6 +884,13 @@ pub struct NetServer<G: NetGame, S: DatagramSocket> {
     peer_slice: u32,
     /// Datagrams of this receive not attributed to a connected peer that got real work.
     unattributed: usize,
+    /// The same, per source prefix (`version_probe::probe_prefix`), for this receive only.
+    unattributed_by_prefix: HashMap<std::net::IpAddr, u32>,
+    /// Storage of a batched read (`RECV_BATCH` datagrams), kept between receives.
+    rx_batch: Vec<u8>,
+    /// Peer-record AEAD opens of this receive (`open_peer_record`), good or failed: a batched read
+    /// stops at [`MAX_DATAGRAMS_READ_PER_RECEIVE`] of them (KI-NT-018 (d), ADR-10562).
+    peer_opens: usize,
     /// Storage [`NetServer::send`] encodes into before it copies the message at its exact size
     /// (ADR-10081).
     encode_scratch: Vec<u8>,
@@ -863,10 +990,10 @@ impl<G: NetGame, S: DatagramSocket> NetServer<G, S> {
             minter,
             gate,
             identity,
-            pending: PendingTable::new(config.max_peers),
+            pending: PendingTable::new(config.max_peers.saturating_add(config.max_spectators)),
             key_governor: HandshakeGovernor::new(config.max_handshakes_per_s),
             answer_governor: crate::answer_share::AnswerShare::new(config.pre_proof_answers_per_s),
-            session: Session::new(config.max_peers, config.health),
+            session: Session::with_spectator_cap(config.max_peers, config.max_spectators, config.health),
             joins: SourceLimiter::new(
                 config.handshakes_per_ip_per_s,
                 MAX_HANDSHAKE_SOURCES,
@@ -905,6 +1032,9 @@ impl<G: NetGame, S: DatagramSocket> NetServer<G, S> {
             ),
             peer_slice: MIN_PEER_SLICE,
             unattributed: 0,
+            unattributed_by_prefix: HashMap::new(),
+            rx_batch: Vec::new(),
+            peer_opens: 0,
             encode_scratch: Vec::new(),
             flush_order: Vec::new(),
             events: VecDeque::new(),
@@ -917,7 +1047,9 @@ impl<G: NetGame, S: DatagramSocket> NetServer<G, S> {
             ticket_counter: 0,
             ticket_keys: TicketKeys::new(&secret, config.resume_grace_ms),
             last_resume_refusal: None,
-            resumes: ResumeRegister::new(config.max_peers),
+            resumes: ResumeRegister::new(config.max_peers.saturating_add(config.max_spectators)),
+            spectators: SpectatorTotals::default(),
+            spectator_tick: None,
             resume_refusals: [0; ResumeRefusal::ALL.len()],
             now_ms: 0,
             unix_base_s,
@@ -1112,18 +1244,26 @@ impl<G: NetGame, S: DatagramSocket> NetServer<G, S> {
         let share = MAX_DATAGRAMS_PER_RECEIVE / self.conns.len().max(1);
         self.peer_slice = u32::try_from(share).unwrap_or(u32::MAX).max(MIN_PEER_SLICE);
         self.unattributed = 0;
-        let mut buf = [0u8; MAX_DATAGRAM_BYTES];
-        for _ in 0..MAX_DATAGRAMS_READ_PER_RECEIVE {
-            match self.socket.recv_from(&mut buf) {
-                Ok(Some((n, from))) => {
-                    self.totals.datagrams_in += 1;
-                    self.handle_datagram(&buf[..n], from);
-                }
-                Ok(None) => break,
-                Err(e) => {
-                    self.totals.socket_errors += 1;
-                    tracing::debug!(error = %e, "regia_net server receive error");
-                    break;
+        self.peer_opens = 0;
+        if !self.unattributed_by_prefix.is_empty() {
+            self.unattributed_by_prefix.clear();
+        }
+        if self.socket.batches_receive() {
+            self.read_batched();
+        } else {
+            let mut buf = [0u8; MAX_DATAGRAM_BYTES];
+            for _ in 0..MAX_DATAGRAMS_READ_PER_RECEIVE {
+                match self.socket.recv_from(&mut buf) {
+                    Ok(Some((n, from))) => {
+                        self.totals.datagrams_in += 1;
+                        self.handle_datagram(&buf[..n], from);
+                    }
+                    Ok(None) => break,
+                    Err(e) => {
+                        self.totals.socket_errors += 1;
+                        tracing::debug!(error = %e, "regia_net server receive error");
+                        break;
+                    }
                 }
             }
         }
@@ -1180,6 +1320,47 @@ impl<G: NetGame, S: DatagramSocket> NetServer<G, S> {
         self.apply_ticket_refusals();
     }
 
+    /// Reads up to [`MAX_DATAGRAMS_READ_PER_BATCHED_RECEIVE`] datagrams, `RECV_BATCH` per call
+    /// (KI-NT-020, ADR-10562), and handles each in arrival order, as the one-at-a-time read does.
+    /// The read also stops once [`MAX_DATAGRAMS_READ_PER_RECEIVE`] datagrams cost a peer-record
+    /// AEAD open: a forger with a copied token at a peer's validated address makes every datagram
+    /// an open (ADR-8666 (3)), and the wider read must not raise that work above the single-read
+    /// bound (KI-NT-018 (d)). The rest waits in the socket for the next receive, as before.
+    fn read_batched(&mut self) {
+        let mut storage = std::mem::take(&mut self.rx_batch);
+        storage.resize(RECV_BATCH * MAX_DATAGRAM_BYTES, 0);
+        let unspecified = SocketAddr::from(([0, 0, 0, 0], 0));
+        let mut meta = [(0usize, unspecified); RECV_BATCH];
+        let mut read = 0;
+        while read < MAX_DATAGRAMS_READ_PER_BATCHED_RECEIVE
+            && self.peer_opens < MAX_DATAGRAMS_READ_PER_RECEIVE
+        {
+            let want = RECV_BATCH.min(MAX_DATAGRAMS_READ_PER_BATCHED_RECEIVE - read);
+            match self
+                .socket
+                .recv_batch(&mut storage, MAX_DATAGRAM_BYTES, &mut meta[..want])
+            {
+                Ok(n) => {
+                    for (i, &(len, from)) in meta[..n].iter().enumerate() {
+                        self.totals.datagrams_in += 1;
+                        let at = i * MAX_DATAGRAM_BYTES;
+                        self.handle_datagram(&storage[at..at + len.min(MAX_DATAGRAM_BYTES)], from);
+                    }
+                    read += n;
+                    if n < want {
+                        break; // The queue is empty.
+                    }
+                }
+                Err(e) => {
+                    self.totals.socket_errors += 1;
+                    tracing::debug!(error = %e, "regia_net server receive error");
+                    break;
+                }
+            }
+        }
+        self.rx_batch = storage;
+    }
+
     /// Feeds each peer's flood timer with this receive and removes the peers that stayed over
     /// their inbound rate for `flood_disconnect_ms` (spec 120 § 11.3, ADR-8181).
     fn end_inbound_receive(&mut self) {
@@ -1222,12 +1403,23 @@ impl<G: NetGame, S: DatagramSocket> NetServer<G, S> {
         &self.rejections_by_peer
     }
 
-    /// True when a datagram that no connected peer owns may still get real work this receive.
-    fn take_unattributed(&mut self) -> bool {
+    /// True when a datagram from `from` that no connected peer owns may still get real work this
+    /// receive: inside the receive's budget, and inside its source prefix's part of it
+    /// ([`MAX_UNATTRIBUTED_PER_PREFIX`], SP-48).
+    fn take_unattributed(&mut self, from: SocketAddr) -> bool {
         if self.unattributed >= MAX_DATAGRAMS_PER_RECEIVE {
             self.totals.over_rate += 1;
             return false;
         }
+        let prefix = self
+            .unattributed_by_prefix
+            .entry(crate::version_probe::probe_prefix(from.ip()))
+            .or_insert(0);
+        if *prefix >= MAX_UNATTRIBUTED_PER_PREFIX {
+            self.totals.over_rate += 1;
+            return false;
+        }
+        *prefix += 1;
         self.unattributed += 1;
         true
     }
@@ -1317,7 +1509,18 @@ impl<G: NetGame, S: DatagramSocket> NetServer<G, S> {
             return Err(SendError::NotConnected);
         }
         let bytes = self.encode_game_message(message)?;
+        let release = self.hold_tick();
         let pc = self.conns.get_mut(&peer).ok_or(SendError::NotConnected)?;
+        if pc.delay.is_some() {
+            return hold_for_spectator(
+                pc,
+                &mut self.spectators,
+                release,
+                self.config.spectator_delay_ticks,
+                crate::spectator::HeldClass::Essential,
+                bytes,
+            );
+        }
         pc.conn.send_essential(bytes, pc.header_bytes())
     }
 
@@ -1340,7 +1543,18 @@ impl<G: NetGame, S: DatagramSocket> NetServer<G, S> {
             self.totals.rate_limited += 1;
             return Err(SendError::RateLimited);
         }
+        let release = self.hold_tick();
         let pc = self.conns.get_mut(&peer).ok_or(SendError::NotConnected)?;
+        if pc.delay.is_some() {
+            return hold_for_spectator(
+                pc,
+                &mut self.spectators,
+                release,
+                self.config.spectator_delay_ticks,
+                crate::spectator::HeldClass::Channel(channel),
+                bytes,
+            );
+        }
         let header_bytes = pc.header_bytes();
         pc.conn.send(channel, bytes, header_bytes)
     }
@@ -1541,6 +1755,7 @@ impl<G: NetGame, S: DatagramSocket> NetServer<G, S> {
                     epochs: pc.epochs,
                     until_ms: self.now_ms.saturating_add(self.config.resume_grace_ms),
                     grade: pc.quality.quality().grade,
+                    role: PeerRole::Player,
                 },
             );
             self.totals.dormant += 1;
@@ -1645,6 +1860,18 @@ impl<G: NetGame, S: DatagramSocket> NetServer<G, S> {
         peer: PeerId,
         ticket: [u8; RESUME_TICKET_BYTES],
     ) -> Result<(), AdoptError> {
+        self.adopt_dormant_as(peer, ticket, PeerRole::Player)
+    }
+
+    /// [`Self::adopt_dormant`] for a peer of `role` (N-27, ADR-11576): a spectator of the lost
+    /// host is held against [`ServerConfig::max_spectators`], and its resume comes back as a
+    /// spectator with this server's delay, whatever role its join asks for.
+    pub fn adopt_dormant_as(
+        &mut self,
+        peer: PeerId,
+        ticket: [u8; RESUME_TICKET_BYTES],
+        role: PeerRole,
+    ) -> Result<(), AdoptError> {
         if self.closed {
             return Err(AdoptError::Closed);
         }
@@ -1667,7 +1894,7 @@ impl<G: NetGame, S: DatagramSocket> NetServer<G, S> {
         if self.ticket_owner(&ticket).is_some() {
             return Err(AdoptError::TicketInUse);
         }
-        self.session.reserve(peer);
+        self.session.reserve_as(peer, role);
         self.dormant.insert(
             peer,
             Dormant {
@@ -1682,6 +1909,7 @@ impl<G: NetGame, S: DatagramSocket> NetServer<G, S> {
                 epochs: ResumeEpochs::default(),
                 until_ms: self.now_ms.saturating_add(self.config.resume_grace_ms),
                 grade: LinkGrade::Interrupted,
+                role,
             },
         );
         self.totals.dormant += 1;
@@ -1982,7 +2210,7 @@ impl<G: NetGame, S: DatagramSocket> NetServer<G, S> {
             | PacketKind::ChallengeResponse
             | PacketKind::KeyInit
             | PacketKind::ResumeInit
-                if !self.take_unattributed() => {}
+                if !self.take_unattributed(from) => {}
             PacketKind::ResumeInit => self.on_resume_init(body, from),
             PacketKind::ConnectRequest => self.on_connect_request(body, from),
             PacketKind::ChallengeResponse => self.on_challenge_response(body, from),
@@ -2188,15 +2416,19 @@ impl<G: NetGame, S: DatagramSocket> NetServer<G, S> {
         if let ResumeTarget::Peer(peer) = target {
             self.set_resume_epochs(peer, epochs);
         }
+        let role = match target {
+            ResumeTarget::Peer(peer) => self.held_role(peer).unwrap_or(hello.role),
+            ResumeTarget::HeldSlot(_) => hello.role,
+        };
         let accept = Accept {
             client_nonce: init.client_nonce,
             session_token,
             peer_id: u16::try_from(peer.0).unwrap_or(u16::MAX),
             tick_rate_hz: self.config.tick_rate_hz.min(u32::from(u16::MAX)) as u16,
-            server_tick: self.driver.tick(),
+            server_tick: self.tick_for(role),
             resume_ticket: ticket,
             resumption,
-            class: crate::handshake::ConnectionClass::for_role(hello.role),
+            class: self.class_for(role),
         };
         let reply = link
             .seal(SealedKind::Accept, &accept.to_body())
@@ -2663,7 +2895,7 @@ impl<G: NetGame, S: DatagramSocket> NetServer<G, S> {
             self.on_peer_record(peer, kind, &plain, from);
             return;
         }
-        if !self.take_unattributed() {
+        if !self.take_unattributed(from) {
             return;
         }
         if self.resumes.has_token(header.token) {
@@ -2795,6 +3027,7 @@ impl<G: NetGame, S: DatagramSocket> NetServer<G, S> {
     /// [`MALFORMED_WEIGHT`] here ([`Opened::UnknownKind`]). A record that failed its open is
     /// counted by its error and charged to no one.
     fn open_peer_record(&mut self, peer: PeerId, header: SealedHeader<'_>) -> Opened {
+        self.peer_opens += 1;
         let Some(link) = self.conns.get_mut(&peer).and_then(|pc| pc.link.as_mut()) else {
             self.totals.auth_failed += 1;
             return Opened::Failed;
@@ -3385,7 +3618,10 @@ impl<G: NetGame, S: DatagramSocket> NetServer<G, S> {
             self.drop_peer(existing, DisconnectReason::Timeout, false);
         }
         let name = join_token.name.clone();
-        let role = join_token.role;
+        // A resume comes back in the role its peer or hold has (N-27, ADR-11576).
+        let role = resume_target
+            .and_then(|target| self.held_role(target))
+            .unwrap_or(join_token.role);
         if self.per_address_refuses(from.ip(), resume_target, held_return) {
             let detail = "too many connections from this address";
             self.deny_join(from, nonce, DenyReason::Full, detail, sealed);
@@ -3406,8 +3642,16 @@ impl<G: NetGame, S: DatagramSocket> NetServer<G, S> {
                 self.end_dormancy(peer, DisconnectReason::Timeout);
             }
         }
-        if resume_target.is_none() && self.session.is_full() {
-            self.deny_join(from, nonce, DenyReason::Full, "server is full", sealed);
+        if resume_target.is_none() && self.session.is_full_for(role) {
+            // Spectators have slots of their own (wire 7 N-27, ADR-11576); the code stays `full`.
+            let detail = match role {
+                PeerRole::Spectator => {
+                    self.spectators.refused_full += 1;
+                    crate::spectator::SPECTATOR_FULL_DETAIL
+                }
+                PeerRole::Player => "server is full",
+            };
+            self.deny_join(from, nonce, DenyReason::Full, detail, sealed);
             return;
         }
         // A resume that presents the store ticket its peer already holds keeps that session: the
@@ -3587,6 +3831,8 @@ impl<G: NetGame, S: DatagramSocket> NetServer<G, S> {
                 accept_resent: false,
                 inbound: PeerInbound::new(&self.inbound_rates, self.now_ms),
                 path: PathState::default(),
+                delay: (role == PeerRole::Spectator && self.config.spectator_delay_ticks > 0)
+                    .then(Box::default),
                 rebinds: 0,
                 rebinds_refused: 0,
                 ticket,
@@ -3636,13 +3882,48 @@ impl<G: NetGame, S: DatagramSocket> NetServer<G, S> {
         }
     }
 
+    /// The wire 7 class a join of `role` gets (N-27, ADR-11576).
+    fn class_for(&self, role: PeerRole) -> crate::handshake::ConnectionClass {
+        match role {
+            PeerRole::Player => crate::handshake::ConnectionClass::Player,
+            PeerRole::Spectator => crate::handshake::ConnectionClass::Spectator {
+                delay_ticks: self.config.spectator_delay_ticks,
+            },
+        }
+    }
+
+    /// The server tick a peer of `role` is told: a spectator's is
+    /// [`ServerConfig::spectator_delay_ticks`] behind (N-27, ADR-11576).
+    fn tick_for(&self, role: PeerRole) -> u64 {
+        match role {
+            PeerRole::Player => self.driver.tick(),
+            PeerRole::Spectator => self
+                .driver
+                .tick()
+                .saturating_sub(u64::from(self.config.spectator_delay_ticks)),
+        }
+    }
+
+    /// The tick the spectator hold stamps and releases in.
+    fn hold_tick(&self) -> u64 {
+        self.spectator_tick.unwrap_or_else(|| self.driver.tick())
+    }
+
+    /// The role a resume of `peer` comes back in: its live connection's or its hold's.
+    fn held_role(&self, peer: PeerId) -> Option<PeerRole> {
+        self.session
+            .peer(peer)
+            .map(|p| p.role)
+            .or_else(|| self.dormant.get(&peer).map(|d| d.role))
+    }
+
     fn send_accept(&mut self, peer: PeerId, to: SocketAddr) {
         let tick_rate_hz = self.config.tick_rate_hz.min(u32::from(u16::MAX)) as u16;
-        let server_tick = self.driver.tick();
-        // Wire 7 (N-27): the class the join's role gets; the spectator lane sets its terms.
-        let class = self.session.peer(peer).map_or_else(Default::default, |p| {
-            crate::handshake::ConnectionClass::for_role(p.role)
-        });
+        // Wire 7 (N-27, ADR-11576): a spectator's class carries its delay, and its clock starts on
+        // the delayed timeline.
+        let role = self.session.peer(peer).map_or(PeerRole::Player, |p| p.role);
+        let class = self.class_for(role);
+        let server_tick = self.tick_for(role);
         let Some(pc) = self.conns.get_mut(&peer) else {
             return;
         };
@@ -3674,7 +3955,7 @@ impl<G: NetGame, S: DatagramSocket> NetServer<G, S> {
 
     fn on_payload(&mut self, body: &[u8], from: SocketAddr) {
         let Some((peer, skip)) = self.connected_peer(body, from) else {
-            if !self.take_unattributed() {
+            if !self.take_unattributed(from) {
                 return;
             }
             if !(self.session.peer_by_addr(from).is_none() && self.on_plain_rebind(body, from)) {
@@ -4009,6 +4290,7 @@ impl<G: NetGame, S: DatagramSocket> NetServer<G, S> {
         self.stamp_unix_clock();
         let now = self.now_ms;
         let tick = self.driver.tick();
+        let hold_tick = self.hold_tick();
         self.share_uplink(now);
         let mut order = std::mem::take(&mut self.flush_order);
         let losing = self.conns.iter().map(|(id, pc)| {
@@ -4031,8 +4313,13 @@ impl<G: NetGame, S: DatagramSocket> NetServer<G, S> {
             let Some(pc) = self.conns.get_mut(peer) else {
                 continue;
             };
-            let Some(addr) = self.session.peer(*peer).map(|p| p.addr) else {
+            let Some((addr, role)) = self.session.peer(*peer).map(|p| (p.addr, p.role)) else {
                 continue;
+            };
+            // A spectator's clock runs on the delayed timeline (wire 7 N-27, ADR-11576).
+            let sync_tick = match role {
+                PeerRole::Player => tick,
+                PeerRole::Spectator => tick.saturating_sub(u64::from(self.config.spectator_delay_ticks)),
             };
             let inputs = pc.arrivals.active().then(|| {
                 let (late, missing) = pc.arrivals.totals();
@@ -4055,7 +4342,7 @@ impl<G: NetGame, S: DatagramSocket> NetServer<G, S> {
             {
                 let mut w = WireWriter::with_capacity(13);
                 w.u8(LANE_TICK_SYNC);
-                w.u64(tick);
+                w.u64(sync_tick);
                 // The server's clock stamp for the client's downstream jitter (ADR-8182).
                 w.u32(now as u32);
                 // Cannot exceed the unreliable limit: thirteen bytes.
@@ -4071,6 +4358,7 @@ impl<G: NetGame, S: DatagramSocket> NetServer<G, S> {
                 // A late or missing input: tell the client now, not at the next sync (§ 6.4).
                 queue_feedback(pc, tick, now, self.config.input_buffer_ticks);
             }
+            release_held(pc, hold_tick, &mut self.spectators);
             self.transmit_due(*peer, addr, now);
             let Some(pc) = self.conns.get_mut(peer) else {
                 continue;
@@ -4420,6 +4708,34 @@ impl<G: NetGame, S: DatagramSocket> NetServer<G, S> {
                 .map(|why| (why.as_str().to_owned(), self.resume_refusals[why.index()]))
                 .collect(),
             quality: None,
+            spectators: Some(self.spectator_status()),
+        }
+    }
+
+    /// Counts the spectator delay in `tick` from now on instead of the tick driver's: a lockstep
+    /// host steps its own frames and never advances the driver, so it passes its tick
+    /// ([`LockstepHost::tick`](crate::lockstep::LockstepHost::tick)) every pass, before it sends.
+    /// A message to a spectator then leaves [`ServerConfig::spectator_delay_ticks`] of these ticks
+    /// after it was sent (N-27, ADR-11576). The clock never runs backward: a smaller `tick` than
+    /// the last is ignored.
+    pub fn set_spectator_tick(&mut self, tick: u64) {
+        self.spectator_tick = Some(self.spectator_tick.map_or(tick, |t| t.max(tick)));
+    }
+
+    /// The spectator side of this server (wire 7 N-27, ADR-11576), as `net.status` reports it in
+    /// `spectators`.
+    pub fn spectator_status(&self) -> crate::spectator::SpectatorStatus {
+        let held = || self.conns.values().filter_map(|pc| pc.delay.as_deref());
+        crate::spectator::SpectatorStatus {
+            connected: self.session.spectator_count(),
+            max_spectators: self.session.max_spectators().unwrap_or(0),
+            delay_ticks: self.config.spectator_delay_ticks,
+            refused_full: self.spectators.refused_full,
+            held_messages: held().map(|d| d.len()).sum(),
+            held_bytes: held().map(|d| d.bytes()).sum(),
+            released: self.spectators.released,
+            shed: self.spectators.shed,
+            refused: self.spectators.refused,
         }
     }
 
@@ -5151,6 +5467,89 @@ mod tests {
         assert_eq!(asked, 8);
         assert_eq!(answered, asked, "every real request answered under the flood");
         assert!(r.server.totals().pre_proof_shed > 40_000, "the flood was shed");
+    }
+
+    /// KI-NT-020 (ADR-10562): a flood of 20,000 datagrams waits in the socket queue ahead of a
+    /// real client's `ConnectRequest`. One receive read 16,384 of them and left the client's request
+    /// (and every other peer's datagrams behind the flood) for a later receive; a socket that reads
+    /// in batches now reaches it in the same receive, and the flood still costs no answer.
+    #[test]
+    fn a_flood_past_the_single_read_cap_does_not_hold_a_real_client_back() {
+        let mut r = rig(ServerConfig::default());
+        let server_addr = addr(1, 7000);
+        let mut flooder = r.net.bind(SocketAddr::from(([30, 1, 2, 3], 999))).expect("bind");
+        // Garbage of an unknown packet kind: dropped after one byte, as a flood is.
+        for _ in 0..20_000 {
+            flooder.send_to(&[0xEE; 48], server_addr).expect("send");
+        }
+        let real = SocketAddr::from(([10, 9, 0, 5], 1000));
+        let mut socket = r.net.bind(real).expect("bind");
+        let request = ConnectRequest {
+            protocol_id: crate::payload::protocol_id::<Mini>(),
+            client_nonce: 7,
+            crypto_version: CRYPTO_VERSION,
+            crypto_required: false,
+        }
+        .to_datagram();
+        socket.send_to(&request, server_addr).expect("send");
+        let before = r.server.totals().datagrams_in;
+        let now = r.server.now_ms + 1;
+        r.server.receive(now);
+        assert!(
+            r.server.totals().datagrams_in - before >= 20_001,
+            "the whole queue was read in one receive"
+        );
+        assert!(
+            !drain_kinds(&mut socket).is_empty(),
+            "the real client was answered in the same receive"
+        );
+        let mut buf = [0u8; 64];
+        assert!(
+            flooder.recv_from(&mut buf).expect("io").is_none(),
+            "the flood got nothing back"
+        );
+    }
+
+    /// SP-48 (ADR-10562): the receive's work budget for datagrams no connected peer owns
+    /// (`MAX_DATAGRAMS_PER_RECEIVE`) was first come, first served: 5,000 `ConnectRequest`s from one
+    /// /24 ahead of a real client from another prefix spent it, and the real client's request was
+    /// dropped unread. One prefix now takes at most a quarter of it.
+    #[test]
+    fn one_prefix_cannot_spend_the_whole_unattributed_budget_of_a_receive() {
+        let mut r = rig(ServerConfig::default());
+        let server_addr = addr(1, 7000);
+        let request = ConnectRequest {
+            protocol_id: crate::payload::protocol_id::<Mini>(),
+            client_nonce: 7,
+            crypto_version: CRYPTO_VERSION,
+            crypto_required: false,
+        }
+        .to_datagram();
+        let mut flooders: Vec<LoopbackSocket> = (0..250u8)
+            .map(|host| {
+                r.net
+                    .bind(SocketAddr::from(([30, 1, 2, host], 999)))
+                    .expect("bind")
+            })
+            .collect();
+        for i in 0..5_000usize {
+            let n = flooders.len();
+            flooders[i % n].send_to(&request, server_addr).expect("send");
+        }
+        let real = SocketAddr::from(([10, 9, 0, 5], 1000));
+        let mut socket = r.net.bind(real).expect("bind");
+        socket.send_to(&request, server_addr).expect("send");
+        let now = r.server.now_ms + 1;
+        r.server.receive(now);
+        assert!(
+            !drain_kinds(&mut socket).is_empty(),
+            "the real client's request got real work"
+        );
+        assert!(
+            r.server.totals().over_rate >= 5_000 - u64::from(MAX_UNATTRIBUTED_PER_PREFIX),
+            "the flood's prefix was held to its part: {}",
+            r.server.totals().over_rate
+        );
     }
 
     fn drain_kinds(socket: &mut LoopbackSocket) -> Vec<PacketKind> {
@@ -6553,4 +6952,6 @@ mod tests {
         flush_order(peers(&[2, 4, 6]).into_iter(), true, &mut order);
         assert_eq!(order, ids(&[2, 4, 6, 1, 3, 5]));
     }
+
+    mod hostile_residuals;
 }

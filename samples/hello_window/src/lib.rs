@@ -280,3 +280,7 @@ mod tests {
         }
     }
 }
+
+/// Browser entry and deterministic capture fixture (ADR-11302).
+#[cfg(target_arch = "wasm32")]
+pub mod web;

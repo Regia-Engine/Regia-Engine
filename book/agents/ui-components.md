@@ -91,12 +91,14 @@ every layout that uses it, and a pack that ships a layout ships its components.
 | `editor.ui_designer_return` | write | back to the document that entered (save the component first) |
 | `editor.ui_designer_instances` | read | the open document's instances (parameters with types, defaults and values, slots, the inherited read-only nodes, diagnostics) and the project's components |
 | `editor.ui_designer_set_instance_slot` | write | `{node, slot, content?}`: set the content of a slot the component declares (`content`: nodes in the form `editor.ui_designer_edit` adds); null or absent clears it so the component's default content shows; `[]` stores an empty slot, which hides the default (the inspector row says `empty (hides the default)`, and Clear removes it like any other content). One undo step; the inspector's slot rows call the same function (ADR-7677) |
+| `editor.ui_designer_copy_to_document` | write | `{node, child?, item?, mode?, parent?, index?}`: copy generated children of a component instance (`use`) or repeat host (`repeat`) into the open document as ordinary editable nodes in one undo step (SP-37, ADR-12124). `mode` is `"replace"` (default: materializes the generator in place so undo restores the component instance or repeat host) or `"copy"` (inserts standalone copied node(s) at `parent` / `index`, defaulting right after the generator, leaving the generator intact; a `parent` that is the generator or inside it is refused with `ui_designer_bad_move`, so a generator at the document root takes `"replace"` only). `child` names a generated child by relative path (`"/0"`, `"/0/1"`) or `"#name"` (selected in `"replace"` mode, extracted in `"copy"` mode). `item` picks a 0-based repeat sample item index. Returns `{kind, node, nodes, count, warnings, revision, undo, redo}` |
 
 The designer's own error codes for these methods: `ui_designer_no_assets` (the document is not under a project's
 `assets/`), `ui_designer_exists` (the component path is taken), `ui_designer_not_instance`,
 `ui_designer_component_missing`, `ui_designer_component_invalid`, `ui_designer_unknown_param`,
 `ui_designer_param_type`, `ui_designer_not_entered` (return without enter), `ui_designer_dirty` (return with unsaved
-component edits) and `ui_designer_unknown_slot` (the component declares no such slot). The shared `editor.ui_designer_*` codes (`ui_designer_bad_node`, `ui_designer_bad_value`, ...) are on
+component edits), `ui_designer_unknown_slot` (the component declares no such slot) and `ui_designer_not_generated`
+(`editor.ui_designer_copy_to_document` called on a node that is neither a component instance nor a repeat host). The shared `editor.ui_designer_*` codes (`ui_designer_bad_node`, `ui_designer_bad_value`, ...) are on
 the [UI designer](ui-designer.md) page.
 
 ## In the designer
@@ -104,7 +106,11 @@ the [UI designer](ui-designer.md) page.
 - The hierarchy's **Components** row lists the project's components; drag one onto a row (or click it) to add an
   instance. **Rescan** reads `assets/` again.
 - An instance's own nodes are listed under it, dimmed and marked `(inherited)`: they come from the component and are
-  edited there.
+  edited there, or press **Copy to document** on an inherited row (or in the Component inspector header beside
+  **Enter**) to materialize the instance into ordinary editable nodes and select that child (one undo step; undo
+  restores the component instance). Repeat hosts expose the same **Copy to document** button in the **Repeat**
+  inspector section, baking preview sample values and stripping item-relative bindings so the materialized nodes
+  lint clean and round-trip through save/load.
 - The inspector of an instance shows its component (with **Enter**), `bind_root` and each parameter with its type and
   default; an empty field resets the parameter. **Return** in the toolbar comes back.
 - Under **Slots** the inspector lists each slot the component declares and what fills it (`component default` when the
@@ -125,6 +131,19 @@ the [UI designer](ui-designer.md) page.
 {"method": "editor.ui_designer_edit", "params": {"op": "add", "parent": "/", "node": {"use": "ui/health_bar.ui.ron", "name": "P2Health", "bind_root": "Party.p2"}}}
 {"method": "editor.ui_designer_set_instance_param", "params": {"node": "#P2Health", "name": "label", "value": "P2"}}
 {"method": "editor.ui_designer_set_instance_slot", "params": {"node": "#P2Health", "slot": "badge", "content": [{"name": "Crown", "text": {"spans": ["*"]}}]}}
+{"method": "editor.ui_designer_copy_to_document", "params": {"node": "#P2Health", "child": "#Label"}}
+{"method": "editor.ui_designer_copy_to_document", "params": {"node": "#Rows", "item": 0, "mode": "copy", "parent": "/", "index": 2}}
 {"method": "editor.ui_designer_save", "params": {}}
 {"method": "ui.components", "params": {}}
+```
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+editor.ui_designer_enter_component {"node": "<node>"}
+editor.ui_designer_instances
+editor.ui_designer_return
 ```

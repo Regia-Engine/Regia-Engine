@@ -149,6 +149,14 @@ pub mod gait_asset;
 pub mod ik_lod;
 // Rig Graph: posing controls, compile and the deterministic FK/IK/constraint/mirror solve (spec 104).
 pub mod rig_graph;
+// Body capsules posed from the skeleton for capsule occlusion and foliage contact (ADR-11270).
+pub mod capsule_rig;
+// Motion trails, the tween key and selection sets over a clip's joint keys (ADR-11447).
+pub mod anim_tools;
+// Constraint-driven motion synthesis from a motion database (gap C59-ML1, ADR-10991).
+pub mod motion_synthesis;
+// Secondary-motion animation dynamics layer on regia_phys_core (ADR-14316).
+pub mod dynamics_layer;
 
 use regia_app::prelude::*;
 
@@ -171,6 +179,13 @@ pub use crowd::{
 pub use driver::{
     CompiledRig, DRIVERS_FORMAT_VERSION, Driver, DriverError, DriverSet, MorphNames, NamedMorphs, RigDrivers,
     RigState, drivers_migration_sources, drivers_schema_fingerprint,
+};
+pub use dynamics_layer::{
+    AnimLayer, AnimLayerKind, AnimLayerStack, ArticulationLinkSpec, ArticulationSpec, AxisMotion,
+    BakeOptions, BakeResult, DynamicsBodyKind, DynamicsBodyProps, DynamicsBodyRef, DynamicsBodySpec,
+    DynamicsGizmo, DynamicsJointSpec, DynamicsLayer, DynamicsLayerError, DynamicsLayerSettings,
+    DynamicsLayerSpec, DynamicsLayers, DynamicsShape, DynamicsSwingType, DynamicsWindSpec, FlattenMode,
+    JointAxisLimits, JointDriveConfig, KeyframeLayer, LayerBlendMode, LocalFrame,
 };
 pub use eval::{ClipLibrary, EvalContext, GraphInstance};
 pub use gaze::{Gaze, GazeMorphSink, GazeRig, GazeTarget};
@@ -257,6 +272,7 @@ impl Plugin for AnimationPlugin {
         gait_rig::register(app);
         gait_asset::register(app);
         ik_lod::register(app);
+        capsule_rig::register(app);
         // After the fixed-step rebase and before any animation work reads the stored targets.
         // FixedUpdate always precedes the presentation animator stage (ADR-2396, ADR-4477).
         app.add_message::<regia_scene::streaming::OriginShifted>()

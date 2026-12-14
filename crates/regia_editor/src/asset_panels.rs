@@ -534,6 +534,18 @@ impl AssetPanels {
     /// Runs the validators of `file` over `set` with `scope`: the panel's *Validate* and
     /// *Re-run*. A manual run; the report fills the Problems panel.
     pub fn validate(&mut self, set: &AssetSet, file: &ValidationFile, scope: Scope) {
+        self.validate_with(set, file, scope, &[]);
+    }
+
+    /// [`Self::validate`] with extension validators run after the built-ins (ADR-13370;
+    /// [`crate::extension::validators::enabled`]).
+    pub fn validate_with(
+        &mut self,
+        set: &AssetSet,
+        file: &ValidationFile,
+        scope: Scope,
+        extensions: &[std::sync::Arc<dyn regia_asset_pipeline::validators::Validator>],
+    ) {
         let _span = tracing::info_span!("validate_run", trigger = "panel").entered();
         let settings = RunSettings {
             scope: scope.clone(),
@@ -541,7 +553,9 @@ impl AssetPanels {
             exclude: file.exclude.clone(),
             ..RunSettings::default()
         };
-        let report = ValidatorRegistry::with_rules(file).run_with(set, &settings);
+        let mut registry = ValidatorRegistry::with_rules(file);
+        crate::extension::validators::add_to(&mut registry, extensions);
+        let report = registry.run_with(set, &settings);
         self.problems.set_report(report);
         self.problems.last_scope = Some(scope);
     }
@@ -672,6 +686,7 @@ pub fn run_action(world: &mut World, action: AssetAction) -> String {
         Err(err) => return err,
     };
     let root = crate::mesh_source::project_root(world);
+    let extensions = crate::extension::validators::enabled(world);
     let mut panels = world.get_resource_or_insert_with(AssetPanels::default);
     panels.source = PanelSource::Registry;
     panels.error = None;
@@ -685,15 +700,15 @@ pub fn run_action(world: &mut World, action: AssetAction) -> String {
                     recursive: true,
                 }
             };
-            panels.validate(&set, &rules, scope);
+            panels.validate_with(&set, &rules, scope, &extensions);
             problems_toast(&panels)
         }
         AssetAction::ValidateWithDependencies(path) => {
-            panels.validate(&set, &rules, Scope::WithDependencies(vec![path]));
+            panels.validate_with(&set, &rules, Scope::WithDependencies(vec![path]), &extensions);
             problems_toast(&panels)
         }
         AssetAction::ValidateProject => {
-            panels.validate(&set, &rules, Scope::Project);
+            panels.validate_with(&set, &rules, Scope::Project, &extensions);
             problems_toast(&panels)
         }
         AssetAction::ReferenceGraph(path) => {
@@ -1050,13 +1065,14 @@ pub fn rerun_problems(world: &mut World) {
         return;
     };
     let rules = project_rules(world);
+    let extensions = crate::extension::validators::enabled(world);
     let mut panels = world.get_resource_or_insert_with(AssetPanels::default);
     match rules {
         Ok(rules) => {
             let scope = panels.problems.last_scope.clone().unwrap_or(Scope::Project);
             panels.source = PanelSource::Registry;
             panels.error = None;
-            panels.validate(&set, &rules, scope);
+            panels.validate_with(&set, &rules, scope, &extensions);
         }
         Err(err) => panels.error = Some(err),
     }
@@ -1448,10 +1464,11 @@ pub fn validate_paths(world: &mut World, paths: &[String]) -> String {
         Ok(rules) => rules,
         Err(err) => return err,
     };
+    let extensions = crate::extension::validators::enabled(world);
     let mut panels = world.get_resource_or_insert_with(AssetPanels::default);
     panels.source = PanelSource::Registry;
     panels.error = None;
-    panels.validate(&set, &rules, Scope::Assets(paths.to_vec()));
+    panels.validate_with(&set, &rules, Scope::Assets(paths.to_vec()), &extensions);
     problems_toast(&panels)
 }
 

@@ -146,6 +146,7 @@ Every tab of the dock has a row here, and `cargo xtask book-check` fails when a 
 | `StateTreeEditor` | State Tree Editor | [State trees](state-trees.md) |
 | `AudioMixer` | Audio Mixer | [Audio Mixer](audio-mixer.md) |
 | `CueEditor` | Cue Editor | [Cue Editor](cue-editor.md) |
+| `DspGraph` | DSP Graph | [DSP Graph](dsp-graph.md) |
 | `AgentChanges` | Agent Changes | [Agent Changes](agent-changes.md) |
 | `BehaviorTree` | Behavior Tree | [Behavior tree](behavior-tree.md) |
 | `UiInspector` | UI Inspector | [UI Inspector](ui-inspector.md) |
@@ -171,6 +172,15 @@ Every tab of the dock has a row here, and `cargo xtask book-check` fails when a 
 | `Biome` | Biome | [Biome](biome.md) |
 | `UtilityAi` | Utility AI | [Utility AI](utility-ai.md) |
 | `RigGraph` | Rig Graph | [Animation: posing with a Rig Graph](../animation.md#posing-with-a-rig-graph) |
+| `ConsoleVars` | Console Variables | [Console Variables](console-variables.md) |
+| `ApiReference` | API Reference | [API Reference](api-reference.md) |
+| `Cameras` | Cameras | [Cameras](cameras.md) |
+| `SmartObjects` | Smart Objects | [Smart objects](smart-objects.md#watch-claims) |
+| `SmartObjectDef` | Smart Object Definition | [Smart objects](smart-objects.md#edit-a-definition) |
+| `MotionMatching` | Motion Matching | [Motion matching](motion-matching.md) |
+| `Mode2d` | 2D | [2D](mode-2d.md) |
+| `SpriteClip` | Sprite Clip | [2D](../2d.md) |
+| `MatchRules` | Match Rules | [Match rules](match-rules.md) |
 
 ### Panels without a page of their own
 
@@ -178,16 +188,9 @@ These variants are not a built-in panel id of their own. Each row says where the
 
 | Panel variant | Why it has no page of its own |
 |---|---|
-| `Cameras` | The camera rig editor is in, but its guide page is not written yet; [Gameplay panels (agents)](../../agents/editor-gameplay-panels.md) covers it |
-| `SmartObjects` | The guide page is not written yet; [Smart objects (agents)](../../agents/smart-objects.md) covers the runtime this tab inspects |
-| `SmartObjectDef` | The definition editor is in, but its guide page is not written yet; [Smart object editor (agents)](../../agents/smart-object-editor.md) covers it |
-| `MotionMatching` | The motion database editor window is in (ADR-7740), but the guide page is not written yet; [Motion database editor (agents)](../../agents/motion-database-editor.md) covers it |
-| `Mode2d` | The 2D tab and its rule editor are in, but the guide page is not written yet; [2D editing (agents)](../../agents/editor-2d.md) covers them |
 | `Instance` | A second or later copy of the Outliner, Inspector or Content Browser (Window ▸ New Inspector and the palette commands); the guide page is not written yet; [Editor layouts (agents)](../../agents/editor-layouts.md) covers `editor.panel_new_instance` |
 | `UtilityPanel` | A panel a project builds from a `.ui.ron` document and a driver (Window ▸ Utility Panels); the guide page is not written yet; [Utility panels (agents)](../../agents/utility-panels.md) covers it |
-| `MatchRules` | The Match Rules panel (rule sets, playlists and the World Settings Game Rules picker, ADR-8738) is in, but its guide page is not written yet; [Editor match rules (agents)](../../agents/editor-match-rules.md) covers it |
 | `Goap` | The GOAP editor (`.goap.ron` facts, actions, goals and the plan-from-state preview, gap BA-1) is in, but its editor guide page is not written yet; [GOAP](../goap.md) and [GOAP editor (agents)](../../agents/goap-editor.md) cover it |
-| `DspGraph` | The DSP Graph panel (`config/audio_graph.ron` modulators and modulations, compile and Write targets, spec 130, ADR-10788) is in as a list view, but its editor guide page is not written yet; [DSP graph (agents)](../../agents/dsp-graph.md) covers it |
 
 ### Features with no tab of their own
 

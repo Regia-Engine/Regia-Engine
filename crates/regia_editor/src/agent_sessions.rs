@@ -47,6 +47,7 @@ const UNSTAGEABLE: &[&str] = &[
     "editor.undo",
     "editor.redo",
     "editor.history_jump",
+    "editor.undo_to",
     "editor.tables_panel_undo",
     "editor.vehicle_tuning_undo",
     "editor.vehicle_tuning_redo",
@@ -198,6 +199,7 @@ impl Staged {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum Output {
     Message { text: String },
+    Question { text: String },
     Plan { steps: Vec<String> },
 }
 
@@ -264,12 +266,14 @@ struct Session {
     staged: Vec<Staged>,
     /// The id the next staged call gets.
     next_staged: u64,
+    attention: bool,
+    notification: bool,
 }
 
 impl Session {
     fn snapshot(&self) -> Value {
         json!({"id": self.id, "name": self.name, "mode": self.mode,
-            "running": self.process.is_some(), "messages": self.messages,
+            "running": self.process.is_some(), "attention": self.attention || !self.staged.is_empty(), "messages": self.messages,
             "plan": self.plan, "history": self.history.to_string_lossy(), "history_error": self.history_error,
             "staged": self.staged.iter().map(Staged::snapshot).collect::<Vec<_>>()})
     }
@@ -339,6 +343,8 @@ impl Session {
         Some(bytes)
     }
     fn stop(&mut self) {
+        self.attention = true;
+        self.notification = true;
         self.process.take();
         self.output_backlog = false;
         // The queue is session-only: a stopped agent's staged calls never run.
@@ -567,7 +573,10 @@ fn spawn(
                             Err(_) => {
                                 let known_kind =
                                     serde_json::from_slice::<Value>(&line).ok().is_some_and(|value| {
-                                        matches!(value["kind"].as_str(), Some("message" | "plan"))
+                                        matches!(
+                                            value["kind"].as_str(),
+                                            Some("message" | "plan" | "question")
+                                        )
                                     });
                                 if known_kind {
                                     notify(&event_tx, ChildEvent::Fault, &wake, &reader_failed);
@@ -706,6 +715,8 @@ fn start(world: &mut World, name: &str, mode: Mode) -> Result<Value, RpcError> {
         output_backlog: false,
         staged: Vec::new(),
         next_staged: 1,
+        attention: false,
+        notification: false,
     };
     if let Err(error) = session.send(json!({"kind":"mode", "mode":mode})) {
         sessions.tokens.revoke(id);
@@ -757,6 +768,16 @@ pub fn agent_sessions(world: &mut World, params: &Value) -> Result<Value, RpcErr
         .get("session")
         .and_then(Value::as_u64)
         .ok_or_else(|| error("session_not_found", "session is a session id"))?;
+    if action == "acknowledge" {
+        let mut sessions = world.resource_mut::<AgentSessions>();
+        let session = sessions
+            .sessions
+            .get_mut(&id)
+            .ok_or_else(|| error("session_not_found", "No such agent session"))?;
+        session.attention = false;
+        session.notification = false;
+        return Ok(session.snapshot());
+    }
     if action == "staged" {
         return decide_staged(world, id, params);
     }
@@ -813,7 +834,7 @@ pub fn agent_sessions(world: &mut World, params: &Value) -> Result<Value, RpcErr
         _ => {
             return Err(error(
                 "session_bad_action",
-                "action is list, start, stop, send, mode, or staged",
+                "action is list, start, stop, send, mode, staged, or acknowledge",
             ));
         }
     }
@@ -826,6 +847,7 @@ pub fn agent_sessions(world: &mut World, params: &Value) -> Result<Value, RpcErr
 fn stageable(world: &World, name: &str) -> bool {
     name.starts_with("editor.")
         && name != "editor.agent_sessions"
+        && name != "agent.panel"
         && !UNSTAGEABLE.contains(&name)
         && world
             .get_resource::<regia_agent::extension::AgentExtension>()
@@ -1164,6 +1186,7 @@ fn run_staged(world: &mut World, calls: &[Staged]) -> Result<(), StagedRun> {
             |method| {
                 if method.name.starts_with("editor.")
                     && method.name != "editor.agent_sessions"
+                    && method.name != "agent.panel"
                     && !UNSTAGEABLE.contains(&method.name)
                     && matches!(method.permission, Permission::EditScene | Permission::Assets)
                 {
@@ -1218,7 +1241,7 @@ fn abort_staged(world: &mut World) {
 }
 
 fn guard(mode: Mode, plan_pending: bool, stage: bool, method: &MethodSchema) -> Result<(), RpcError> {
-    if method.name == "editor.agent_sessions"
+    if matches!(method.name, "editor.agent_sessions" | "agent.panel")
         || (mode == Mode::Propose && method.permission == Permission::Review)
     {
         return Err(denied(
@@ -1330,6 +1353,7 @@ fn dispatch_or_stage(world: &mut World, inbound: regia_agent::scope::ScopedInbou
         ));
         return;
     }
+    session.notification = true;
     let staged_id = session.next_staged;
     session.next_staged += 1;
     let preview = preview.unwrap_or_else(|| json!({"summary":"", "touches":["editor state"]}));
@@ -1382,6 +1406,7 @@ pub fn tick(world: &mut World) {
                 tokens.revoke(session.id);
                 session.record("system", "Agent stopped: project changed");
                 session.stop();
+                wake_next_frame = true;
                 continue;
             }
             if session
@@ -1393,6 +1418,7 @@ pub fn tick(world: &mut World) {
                 session.history_error = true;
                 session.record("system", "Agent stopped: output queue overflow");
                 session.stop();
+                wake_next_frame = true;
                 continue;
             }
             let mut drained = 0;
@@ -1403,6 +1429,15 @@ pub fn tick(world: &mut World) {
                     .and_then(|p| p.events.lock().ok()?.try_recv().ok());
                 drained += usize::from(event.is_some());
                 match event {
+                    Some(ChildEvent::Output(Output::Question { text })) if text.len() <= MAX_TEXT => {
+                        if text.trim().is_empty() {
+                            continue;
+                        }
+                        session.record("agent", &text);
+                        wake_next_frame = true;
+                        session.attention = true;
+                        session.notification = true;
+                    }
                     Some(ChildEvent::Output(Output::Message { text })) if text.len() <= MAX_TEXT => {
                         session.record("agent", &text)
                     }
@@ -1428,18 +1463,21 @@ pub fn tick(world: &mut World) {
                         {
                             tokens.revoke(session.id);
                             session.stop();
+                            wake_next_frame = true;
                         }
                     }
                     Some(ChildEvent::End | ChildEvent::Fault) => {
                         tokens.revoke(session.id);
                         session.record("system", "Agent ended");
                         session.stop();
+                        wake_next_frame = true;
                         break;
                     }
                     Some(_) => {
                         tokens.revoke(session.id);
                         session.record("system", "Agent stopped: invalid message or plan limits");
                         session.stop();
+                        wake_next_frame = true;
                         break;
                     }
                     None => break,
@@ -1490,6 +1528,8 @@ pub fn tick(world: &mut World) {
             && stageable(world, &inbound.request.method)
         {
             dispatch_or_stage(world, inbound, plan_pending);
+            // Staging happens after UI drawing; request one more frame for attention.
+            wake_next_frame = true;
         } else if let Some((mode, plan_pending, _)) = state {
             let permissions: Option<&[Permission]> = match mode {
                 Mode::Ask => Some(&[Permission::Read]),
@@ -1518,7 +1558,7 @@ pub fn tick(world: &mut World) {
 
 /// Schema and handler for the panel's complete session operation surface.
 pub fn methods() -> Vec<(MethodSchema, crate::viewport_agent::Handler)> {
-    vec![(
+    let mut methods = vec![(
         MethodSchema {
             name: "editor.agent_sessions",
             tool: "editor_agent_sessions",
@@ -1528,7 +1568,7 @@ pub fn methods() -> Vec<(MethodSchema, crate::viewport_agent::Handler)> {
                     name: "action",
                     kind: "string",
                     required: false,
-                    description: "list (default), start, stop, send, mode, or staged.",
+                    description: "list (default), start, stop, send, mode, staged, or acknowledge.",
                 },
                 ParamSchema {
                     name: "command",
@@ -1573,12 +1613,47 @@ pub fn methods() -> Vec<(MethodSchema, crate::viewport_agent::Handler)> {
                     description: "For staged: staged call ids to decide (default: all of them).",
                 },
             ],
-            result: "{commands,sessions} for list; session snapshot otherwise, with staged: [{id, method, params, preview}]. Tokens and command arguments are never returned.",
+            result: "{commands,sessions} for list; session snapshot otherwise, with attention: bool and staged: [{id, method, params, preview}]. Tokens and command arguments are never returned.",
             mutating: true,
             permission: Permission::Tools,
         },
-        agent_sessions,
-    )]
+        agent_sessions as crate::viewport_agent::Handler,
+    )];
+    // Written as a struct literal so the source scan of `MethodSchema { name: .. }` literals
+    // (`cargo xtask book-check`) sees the alias as a registered extension method.
+    let alias = MethodSchema {
+        name: "agent.panel",
+        tool: "agent_panel",
+        ..methods[0].0.clone()
+    };
+    methods.push((alias, agent_sessions));
+    methods
+}
+
+/// Number of hosted sessions with a question, finished run, or staged calls.
+#[must_use]
+pub fn attention_count(world: &World) -> usize {
+    world.get_resource::<AgentSessions>().map_or(0, |sessions| {
+        sessions
+            .sessions
+            .values()
+            .filter(|s| s.attention || !s.staged.is_empty())
+            .count()
+    })
+}
+
+/// Consume one bounded, redacted editor notification; idle frames do no work beyond 16 flags.
+pub fn take_notification(world: &mut World) -> Option<String> {
+    let mut sessions = world.get_resource_mut::<AgentSessions>()?;
+    let session = sessions.sessions.values_mut().find(|s| s.notification)?;
+    session.notification = false;
+    let text = tr!(
+        "ed-agent-sessions-attention",
+        "Agent { $name } needs attention (session { $id })",
+        name = session.name,
+        id = session.id
+    );
+    Some(session.redact(&text))
 }
 
 #[cfg(test)]
@@ -1763,6 +1838,23 @@ pub(crate) mod tests {
             }
             let text = value["text"].as_str().expect("message text");
             let request: Value = serde_json::from_str(text).expect("fixture request");
+            if request["fixture"] == "question" {
+                emit(json!({"kind":"question", "text":"Which level?"}));
+                continue;
+            }
+            if request["fixture"] == "blank_question" {
+                emit(json!({"kind":"question", "text":""}));
+                emit(json!({"kind":"question", "text":" \t "}));
+                emit(json!({"kind":"message", "text":"still alive"}));
+                continue;
+            }
+            if request["fixture"] == "oversized_question" {
+                emit(json!({"kind":"question", "text":"x".repeat(MAX_TEXT + 1)}));
+                continue;
+            }
+            if request["fixture"] == "finish" {
+                break;
+            }
             if request["fixture"] == "plan" {
                 let mut steps = vec![
                     "Select the test entity".to_owned(),
@@ -1804,6 +1896,16 @@ pub(crate) mod tests {
                 emit(json!({"kind":"message", "text":format!("descendant:{}", descendant.id())}));
                 // Keep the child handle alive until the parent is killed; the session owns the group.
                 descendants.push(descendant);
+                continue;
+            }
+            if request["fixture"] == "env" {
+                // X-05 (ADR-11306): all variable names, including platform bootstrap names.
+                // Values never leave the fixture.
+                let mut names: Vec<_> = std::env::vars_os()
+                    .map(|(key, _)| key.to_string_lossy().into_owned())
+                    .collect();
+                names.sort();
+                emit(json!({"kind":"message", "text":format!("env:{}", json!(names))}));
                 continue;
             }
             if request["fixture"] == "credential" {
@@ -2006,6 +2108,117 @@ pub(crate) mod tests {
         loop {
             std::thread::park();
         }
+    }
+
+    /// The four variables a hosted agent needs from the editor (X-05, ADR-11306); the book's
+    /// agent-panel page tells a sandbox launcher to pass exactly these through.
+    const SESSION_ENV: [&str; 4] = [
+        "REGIA_AGENT_LINE_PROTOCOL",
+        regia_agent::scope::ENDPOINT_ENV,
+        regia_agent::scope::ID_ENV,
+        regia_agent::scope::TOKEN_ENV,
+    ];
+
+    /// A stand-in for a platform sandbox launcher configured as the agent command (X-05): it
+    /// starts the real agent fixture with a cleared environment that keeps only `SESSION_ENV`
+    /// (plus `SystemRoot` on Windows, which its socket stack needs) and shares its stdin and
+    /// stdout, as a launcher must.
+    #[test]
+    #[ignore = "child-process fixture, launched by the X-05 wrapper test"]
+    fn fake_sandbox_launcher() {
+        if std::env::var_os("REGIA_AGENT_LINE_PROTOCOL").is_none() {
+            return;
+        }
+        let kept: Vec<_> = std::env::vars_os()
+            .filter(|(key, _)| {
+                let key = key.to_string_lossy();
+                SESSION_ENV
+                    .iter()
+                    .any(|name| key == *name || (cfg!(windows) && key.eq_ignore_ascii_case(name)))
+                    || (cfg!(windows) && key.eq_ignore_ascii_case("SystemRoot"))
+            })
+            .collect();
+        // The session stops the whole process group or job, so this launcher and the agent end
+        // together; the exit status of a stopped agent says nothing here.
+        let _ = ProcessCommand::new(std::env::current_exe().expect("test binary"))
+            .args([
+                "--exact",
+                "agent_sessions::tests::fake_agent",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            // A negative control: removing env_clear must expose this extra REGIA_* name,
+            // even when the test runner happens to have a minimal environment itself.
+            .env("REGIA_X05_LAUNCHER_CANARY", "must_be_cleared")
+            .env_clear()
+            .envs(kept)
+            .status();
+    }
+
+    /// X-05 (ADR-11306): modes constrain the agent connection, not the OS, and the book tells a
+    /// user who wants OS confinement to configure a sandbox launcher as the command. This proves
+    /// that recipe's contract: a launcher that clears the environment down to the four session
+    /// variables still reaches the private loopback endpoint, and Ask and Act still decide what
+    /// the agent may do through Regia.
+    #[test]
+    fn x05_a_launcher_that_clears_the_environment_keeps_the_connection_and_the_modes() {
+        let mut h = Harness::new();
+        let executable = std::env::current_exe().expect("test binary");
+        h.app
+            .world_mut()
+            .resource_mut::<EditorPreferences>()
+            .set(
+                "agents.commands",
+                &PrefValue::Text(
+                    json!([{
+                        "name":"Fixture", "command":[executable, "--exact", "agent_sessions::tests::fake_sandbox_launcher", "--ignored", "--nocapture", "--test-threads=1"]
+                    }])
+                    .to_string(),
+                ),
+            )
+            .expect("preference");
+        let entity = h.app.world_mut().spawn_empty().id();
+        let id = h.start(Mode::Ask);
+
+        h.send(id, json!({"fixture":"env"}));
+        h.wait_for(id, "env:");
+        let env = h.app.world().resource::<AgentSessions>().sessions[&id]
+            .messages
+            .iter()
+            .find_map(|m| m.text.strip_prefix("env:").map(str::to_owned))
+            .expect("env report");
+        let mut actual: Vec<String> = serde_json::from_str(&env).expect("environment name list");
+        let mut expected: Vec<String> = SESSION_ENV.iter().map(|name| (*name).to_owned()).collect();
+        if cfg!(target_os = "macos") {
+            // CoreFoundation supplies this startup variable after the environment is cleared.
+            expected.push("__CF_USER_TEXT_ENCODING".to_owned());
+        }
+        if cfg!(windows) {
+            expected.push("SystemRoot".to_owned());
+            // Windows environment names are case-insensitive; check every name, including
+            // SystemRoot, without depending on the parent process's spelling.
+            actual.iter_mut().for_each(|name| name.make_ascii_lowercase());
+            expected.iter_mut().for_each(|name| name.make_ascii_lowercase());
+        }
+        actual.sort_unstable();
+        expected.sort_unstable();
+        assert_eq!(actual, expected, "the agent saw {env}");
+
+        let refused = h.child_call(id, "editor.select", json!({"entities":[entity.to_bits()]}));
+        assert!(
+            refused.contains("F0012"),
+            "Ask still refuses a selection: {refused}"
+        );
+        assert!(h.app.world().resource::<Selection>().is_empty());
+        h.call(json!({"action":"mode", "session":id, "mode":"act"}));
+        let selected = h.child_call(id, "editor.select", json!({"entities":[entity.to_bits()]}));
+        assert!(selected.starts_with("reply:"), "Act runs it: {selected}");
+        assert!(!h.app.world().resource::<Selection>().is_empty());
+
+        let stopped = h.call(json!({"action":"stop", "session":id}));
+        assert_eq!(stopped["running"], false);
+        assert!(!h.app.world().resource::<AgentSessions>().tokens.is_live(id));
     }
 
     #[test]
@@ -2249,6 +2462,187 @@ pub(crate) mod tests {
         );
         assert!(h.app.world().resource::<Selection>().is_empty());
         assert!(h.app.world().resource::<AgentSessions>().held.is_none());
+    }
+
+    #[test]
+    fn audit_row_links_approved_staged_calls_to_the_group_entry() {
+        let mut h = Harness::new();
+        let session = h.start(Mode::Propose);
+        h.child_call(session, "editor.spawn", json!({"name":"Audited proposal one"}));
+        h.child_call(session, "editor.spawn", json!({"name":"Audited proposal two"}));
+        h.call(json!({"action":"staged", "session":session, "approve":true}));
+        let entry = h
+            .app
+            .world()
+            .resource::<crate::command::UndoStack>()
+            .top_entry_id()
+            .expect("group entry");
+        let text = std::fs::read_to_string(h.root.join(".regia/agent/audit.jsonl")).expect("audit");
+        let rows: Vec<Value> = text
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("JSON"))
+            .filter(|row: &Value| row["method"] == "editor.spawn" && row["outcome"] == "ok")
+            .collect();
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|row| row["undo_entry"] == entry), "{rows:?}");
+        match regia_agent::call_local(h.app.world_mut(), "editor.undo_to", json!({"entry":entry}), None) {
+            regia_agent::LocalReply::Done(Ok(_)) => {}
+            other => panic!("cannot undo the audited proposal: {other:?}"),
+        }
+        assert_eq!(named(h.app.world_mut(), "Audited proposal one"), 0);
+        assert_eq!(named(h.app.world_mut(), "Audited proposal two"), 0);
+    }
+
+    #[test]
+    fn audit_row_has_undo_entry_and_undo_to_reverts_that_call() {
+        let mut h = Harness::new();
+        let call = |h: &mut Harness, method: &str, params: Value| match regia_agent::call_local(
+            h.app.world_mut(),
+            method,
+            params,
+            Some("toolset-audit-test"),
+        ) {
+            regia_agent::LocalReply::Done(result) => result.expect("agent call"),
+            regia_agent::LocalReply::Pending(_) => panic!("unexpected deferred call"),
+        };
+        let before = undo_depth(h.app.world());
+        let created = call(&mut h, "editor.spawn", json!({"name":"Audit crate"}));
+        let entry = h
+            .app
+            .world()
+            .resource::<crate::command::UndoStack>()
+            .top_entry_id()
+            .expect("entry");
+        let text = std::fs::read_to_string(h.root.join(".regia/agent/audit.jsonl")).expect("audit");
+        let rows: Vec<Value> = text
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("JSON"))
+            .collect();
+        let row = rows
+            .iter()
+            .rev()
+            .find(|row| row["method"] == "editor.spawn")
+            .expect("spawn audit");
+        assert_eq!(row["undo_entry"], entry);
+        let history = call(&mut h, "editor.history", json!({}));
+        assert!(
+            history["entries"]
+                .as_array()
+                .expect("history")
+                .iter()
+                .any(|row| row["entry"] == entry)
+        );
+        call(&mut h, "editor.undo_to", json!({"entry":entry}));
+        assert_eq!(undo_depth(h.app.world()), before);
+        let entity = created["entity"].as_u64().expect("entity");
+        assert!(
+            h.app
+                .world()
+                .get_entity(regia_ecs::ecs::entity::Entity::from_bits(entity))
+                .is_err()
+        );
+        let next = call(&mut h, "editor.spawn", json!({"name":"New branch"}));
+        assert!(next["entity"].is_number());
+        assert!(
+            h.app
+                .world()
+                .resource::<crate::command::UndoStack>()
+                .top_entry_id()
+                .expect("new id")
+                > entry
+        );
+        h.app
+            .world_mut()
+            .insert_resource(crate::command::UndoStack::new());
+        call(&mut h, "editor.spawn", json!({"name":"Fresh history"}));
+        assert!(
+            h.app
+                .world()
+                .resource::<crate::command::UndoStack>()
+                .top_entry_id()
+                .expect("fresh id")
+                > entry
+        );
+        match regia_agent::call_local(h.app.world_mut(), "editor.undo_to", json!({"entry":entry}), None) {
+            regia_agent::LocalReply::Done(Err(error)) => {
+                assert_eq!(error.data.expect("data")["code"], "F0003")
+            }
+            other => panic!("old audit id resolved in a replaced history: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn agent_panel_question_attention_is_notified_once_and_acknowledged() {
+        let mut h = Harness::new();
+        let id = h.start(Mode::Ask);
+        h.send(id, json!({"fixture":"question"}));
+        h.wait_for(id, "Which level?");
+        assert_eq!(attention_count(h.app.world()), 1);
+        assert!(take_notification(h.app.world_mut()).is_some());
+        assert!(take_notification(h.app.world_mut()).is_none());
+        h.call(json!({"action":"acknowledge", "session":id}));
+        assert_eq!(attention_count(h.app.world()), 0);
+        h.send(id, json!({"fixture":"finish"}));
+        h.wait_for(id, "Agent ended");
+        assert_eq!(attention_count(h.app.world()), 1);
+        assert!(take_notification(h.app.world_mut()).is_some());
+    }
+
+    #[test]
+    fn agent_sessions_blank_question_is_ignored_and_keeps_session_alive() {
+        let mut h = Harness::new();
+        let id = h.start(Mode::Ask);
+        h.send(id, json!({"fixture":"blank_question"}));
+        h.wait_for(id, "still alive");
+        {
+            let sessions = h.app.world().resource::<AgentSessions>();
+            let session = &sessions.sessions[&id];
+            assert!(
+                session.process.is_some(),
+                "blank question must not stop the session: {}",
+                session.snapshot()
+            );
+            assert!(
+                sessions.tokens.is_live(id),
+                "blank question must not revoke the session token"
+            );
+            assert!(
+                !session
+                    .messages
+                    .iter()
+                    .any(|m| m.role == "agent" && m.text.trim().is_empty()),
+                "blank question must not be recorded: {}",
+                session.snapshot()
+            );
+        }
+        assert_eq!(attention_count(h.app.world()), 0);
+        assert!(take_notification(h.app.world_mut()).is_none());
+
+        // Oversized questions still fault and revoke the token, matching oversized messages.
+        h.send(id, json!({"fixture":"oversized_question"}));
+        loop {
+            tick(h.app.world_mut());
+            let sessions = h.app.world().resource::<AgentSessions>();
+            if sessions.sessions[&id].process.is_none() {
+                assert!(!sessions.tokens.is_live(id));
+                break;
+            }
+            h.events
+                .recv_timeout(HANG_GUARD)
+                .expect("oversized question fault wake");
+        }
+    }
+
+    #[test]
+    fn agent_panel_attention_on_staged_calls() {
+        let mut h = Harness::new();
+        let id = h.start(Mode::Propose);
+        assert_eq!(
+            h.call(json!({"action":"list"}))["sessions"][0]["attention"],
+            false
+        );
+        h.child_call(id, "editor.spawn", json!({"name":"Attention crate"}));
+        assert_eq!(h.call(json!({"action":"list"}))["sessions"][0]["attention"], true);
     }
 
     /// P-369 (ADR-8375): a Propose session's live `editor.spawn` is staged with a preview of

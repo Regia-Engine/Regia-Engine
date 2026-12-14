@@ -1620,35 +1620,33 @@ fn the_instance_filter_watches_the_second_of_two_instances() {
     emit(&mut app, first, "go");
     emit(&mut app, second, "go");
     step(&mut app);
-    if cfg!(debug_assertions) {
-        assert!(paused(&app, second), "the breakpoint hit the watched instance");
-        assert!(!paused(&app, first), "the other instance runs on");
-        pump_world(&mut world, Some(app.world_mut()));
-        let editor = world.resource::<LogicEditor>();
-        assert_eq!(editor.breakpoints.hits, vec!["rule count".to_string()]);
-        assert_eq!(editor.live.as_ref().map(|l| l.entity), Some(second.to_bits()));
-        // The filter moves to the first: the breakpoint follows it.
-        panel::apply(&mut world, vec![PanelEdit::Control(LiveControl::Resume)], false);
-        pump_world(&mut world, Some(app.world_mut()));
-        panel::apply(&mut world, vec![PanelEdit::Watch(Some(first.to_bits()))], false);
-        pump_world(&mut world, Some(app.world_mut()));
-        let debug = |app: &App, e: Entity| {
-            app.world()
-                .get::<regia_ai::logic::LogicGraphDebug>(e)
-                .map(|d| d.pause_on_rule.clone())
-                .unwrap_or_default()
-        };
-        assert_eq!(debug(&app, first), vec!["count".to_string()]);
-        assert_eq!(debug(&app, second), Vec::<String>::new());
-        // Resume (the watched second, before the filter moved) and fire both again: only the
-        // first pauses now.
-        assert!(!paused(&app, second));
-        emit(&mut app, first, "go");
-        emit(&mut app, second, "go");
-        step(&mut app);
-        assert!(paused(&app, first));
-        assert!(!paused(&app, second));
-    }
+    assert!(paused(&app, second), "the breakpoint hit the watched instance");
+    assert!(!paused(&app, first), "the other instance runs on");
+    pump_world(&mut world, Some(app.world_mut()));
+    let editor = world.resource::<LogicEditor>();
+    assert_eq!(editor.breakpoints.hits, vec!["rule count".to_string()]);
+    assert_eq!(editor.live.as_ref().map(|l| l.entity), Some(second.to_bits()));
+    // The filter moves to the first: the breakpoint follows it.
+    panel::apply(&mut world, vec![PanelEdit::Control(LiveControl::Resume)], false);
+    pump_world(&mut world, Some(app.world_mut()));
+    panel::apply(&mut world, vec![PanelEdit::Watch(Some(first.to_bits()))], false);
+    pump_world(&mut world, Some(app.world_mut()));
+    let debug = |app: &App, e: Entity| {
+        app.world()
+            .get::<regia_ai::logic::LogicGraphDebug>(e)
+            .map(|d| d.pause_on_rule.clone())
+            .unwrap_or_default()
+    };
+    assert_eq!(debug(&app, first), vec!["count".to_string()]);
+    assert_eq!(debug(&app, second), Vec::<String>::new());
+    // Resume (the watched second, before the filter moved) and fire both again: only the
+    // first pauses now.
+    assert!(!paused(&app, second));
+    emit(&mut app, first, "go");
+    emit(&mut app, second, "go");
+    step(&mut app);
+    assert!(paused(&app, first));
+    assert!(!paused(&app, second));
     let _ = std::fs::remove_dir_all(&root);
 }
 

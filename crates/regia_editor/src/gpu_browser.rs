@@ -4,8 +4,9 @@
 //!
 //! It lists the renderer's textures and render targets (the `regia_render::resource_inspector`
 //! registry: size, format, usage, mips, layers, bytes) and every other live GPU allocation of the
-//! allocator report by label (buffers and textures the registry does not track: bytes and count),
-//! each with its owner (the engine subsystem and memory category of its label), largest first.
+//! allocator report by label (bytes and count): a label the renderer's buffer table knows
+//! ([`regia_render::list_buffers`]) is a buffer row with its usage flags, any other an allocation
+//! row (a buffer created outside the tracked device, or an unregistered texture), each with its owner (the engine subsystem and memory category of its label), largest first.
 //! Selecting a texture or render target of an in-process session shows a preview: the chosen mip
 //! and layer copied back from the GPU ([`regia_render::read_texels`]) and point-sampled down to at
 //! most [`gpu_browser::PREVIEW_MAX`] texels on its longer side, all channels or one as gray (values clamped to
@@ -37,9 +38,12 @@ pub enum RowKind {
     Texture,
     /// A registered texture the renderer draws into (`RENDER_ATTACHMENT`).
     RenderTarget,
-    /// Allocator-report allocations under one label the registry does not track: buffers, and
-    /// textures created without registering.
+    /// Allocator-report allocations under one label neither the texture registry nor the buffer
+    /// table knows: buffers created outside the tracked device, and textures created without
+    /// registering.
     Allocation,
+    /// Allocator-report allocations under one label the renderer's buffer table knows.
+    Buffer,
 }
 
 impl RowKind {
@@ -50,6 +54,7 @@ impl RowKind {
             Self::Texture => "texture",
             Self::RenderTarget => "render_target",
             Self::Allocation => "allocation",
+            Self::Buffer => "buffer",
         }
     }
 }
@@ -63,7 +68,8 @@ pub struct GpuRow {
     pub kind: RowKind,
     /// The texel format (`Rgba8Unorm`); `None` for an allocation row.
     pub format: Option<String>,
-    /// The usage flags (`RENDER_ATTACHMENT | TEXTURE_BINDING`); `None` for an allocation row.
+    /// The usage flags (`RENDER_ATTACHMENT | TEXTURE_BINDING`, `VERTEX | COPY_DST`); `None` for an
+    /// allocation row.
     pub usage: Option<String>,
     /// Width, height, layers and mips of a texture.
     pub extent: Option<(u32, u32, u32, u32)>,
@@ -100,18 +106,35 @@ impl GpuRow {
                 )
             }
             _ => format!(
-                "{}, allocation x{}, {size}, {}",
-                self.label, self.count, self.owner
+                "{}, {} x{}, {size}, {}",
+                self.label,
+                self.kind.name(),
+                self.count,
+                self.owner
             ),
         }
     }
 }
 
 /// The browser's rows: every registered texture (render target when drawn into) and every other
-/// allocator-report label, largest first (ties by label).
+/// allocator-report label, largest first (ties by label). [`gpu_rows_with_buffers`] with no buffer
+/// table: every other label is an allocation row.
 #[must_use]
 pub fn gpu_rows(
     textures: &[(ResourceInfo, wgpu::TextureUsages)],
+    report: Option<&MemoryReport>,
+) -> Vec<GpuRow> {
+    gpu_rows_with_buffers(textures, &[], report)
+}
+
+/// The browser's rows: every registered texture (render target when drawn into) and every other
+/// allocator-report label, largest first (ties by label). A label in `buffers` is a buffer row
+/// with the usage of its newest buffer; the rest are allocation rows. Buffer rows come from the
+/// allocator report only (live allocations), so without a report there are none.
+#[must_use]
+pub fn gpu_rows_with_buffers(
+    textures: &[(ResourceInfo, wgpu::TextureUsages)],
+    buffers: &[regia_render::BufferInfo],
     report: Option<&MemoryReport>,
 ) -> Vec<GpuRow> {
     let owner = |label: &str| regia_render::memory::gpu_subsystem(label).name().to_owned();
@@ -142,11 +165,19 @@ pub fn gpu_rows(
         if textures.iter().any(|(t, _)| t.label == l.label) {
             continue;
         }
+        let buffer = buffers
+            .binary_search_by(|b| b.label.as_str().cmp(&l.label))
+            .ok()
+            .map(|i| &buffers[i]);
         rows.push(GpuRow {
             label: l.label.clone(),
-            kind: RowKind::Allocation,
+            kind: if buffer.is_some() {
+                RowKind::Buffer
+            } else {
+                RowKind::Allocation
+            },
             format: None,
-            usage: None,
+            usage: buffer.map(|b| regia_render::buffer_usage_names(b.usage)),
             extent: None,
             bytes: l.bytes,
             count: l.count,
@@ -362,7 +393,10 @@ pub fn current_rows(world: &World) -> (Vec<GpuRow>, Option<String>) {
         .get_resource::<regia_render::RenderDevice>()
         .map(regia_render::memory_report);
     let backend = report.as_ref().map(|r| r.backend.clone());
-    (gpu_rows(&registered(), report.as_ref()), backend)
+    (
+        gpu_rows_with_buffers(&registered(), &regia_render::list_buffers(), report.as_ref()),
+        backend,
+    )
 }
 
 /// The preview the browser shows and what it was read from.
@@ -493,6 +527,14 @@ fn rows_ui(ui: &mut egui::Ui, world: &mut World, rows: &[GpuRow], backend: Optio
         owner = row.owner,
         category = row.category
     ));
+    if !row.previewable && row.kind == RowKind::Buffer {
+        ui.weak(tr!(
+            "ed-gpu-browser-no-preview-buffer",
+            "No preview: a buffer has no texels to show."
+        ));
+        world.insert_resource(b);
+        return;
+    }
     if !row.previewable {
         ui.weak(match row.kind {
             RowKind::Allocation => "No preview: an allocation the texture registry does not track (a buffer, or an unregistered texture).",
@@ -692,7 +734,7 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
         MethodSchema {
             name: "editor.gpu_resources",
             tool: "gpu_resources",
-            description: "The editor Profiler's GPU resource browser: list answers every registered texture and render target (format, usage, size, mips, layers, bytes) and every other live GPU allocation by label (buffers and untracked textures: bytes, count), each with its owner subsystem and memory category, largest first; preview reads one mip and layer of a texture back from the GPU, point-sampled to at most max_size texels on its longer side, and shows it in the panel.",
+            description: "The editor Profiler's GPU resource browser: list answers every registered texture and render target (format, usage, size, mips, layers, bytes) and every other live GPU allocation by label (a buffer row with usage when the renderer's buffer table knows the label, otherwise an allocation row: bytes, count), each with its owner subsystem and memory category, largest first; preview reads one mip and layer of a texture back from the GPU, point-sampled to at most max_size texels on its longer side, and shows it in the panel.",
             params: &[
                 ParamSchema {
                     name: "action",
@@ -827,6 +869,69 @@ mod tests {
             rows[0].row_name()
         );
         assert_eq!(gpu_rows(&textures, None).len(), 2, "no report: the registry only");
+    }
+
+    #[test]
+    fn allocator_labels_the_buffer_table_knows_are_buffer_rows() {
+        let textures = [info(
+            "hdr color",
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            4 << 20,
+        )];
+        let buffer = |label: &str, usage| regia_render::BufferInfo {
+            label: label.to_owned(),
+            usage,
+            size: 1 << 20,
+            creates: 2,
+        };
+        let buffers = [
+            buffer(
+                "frame uniforms",
+                wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            ),
+            buffer(
+                "mesh vertices",
+                wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            ),
+        ];
+        let report = MemoryReport::from_allocations(
+            "Vulkan",
+            [
+                ("hdr color", 4 << 20),
+                ("mesh vertices", 2 << 20),
+                ("mesh vertices", 1 << 20),
+                ("frame uniforms", 256),
+                ("loose texture", 512),
+            ],
+            16 << 20,
+        );
+        let rows = gpu_rows_with_buffers(&textures, &buffers, Some(&report));
+        let summary: Vec<(&str, RowKind, Option<&str>)> = rows
+            .iter()
+            .map(|r| (r.label.as_str(), r.kind, r.usage.as_deref()))
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                (
+                    "hdr color",
+                    RowKind::RenderTarget,
+                    Some("TEXTURE_BINDING | RENDER_ATTACHMENT")
+                ),
+                ("mesh vertices", RowKind::Buffer, Some("COPY_DST | VERTEX")),
+                ("loose texture", RowKind::Allocation, None),
+                ("frame uniforms", RowKind::Buffer, Some("COPY_DST | UNIFORM")),
+            ]
+        );
+        assert_eq!(rows[1].count, 2);
+        assert!(!rows[1].previewable);
+        assert_eq!(rows[1].row_name(), "mesh vertices, buffer x2, 3.00 MiB, render");
+        assert_eq!(row_json(&rows[1])["kind"], "buffer");
+        assert_eq!(
+            gpu_rows_with_buffers(&textures, &buffers, None).len(),
+            1,
+            "no report: no live buffer rows"
+        );
     }
 
     #[test]

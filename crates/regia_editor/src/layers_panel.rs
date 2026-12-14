@@ -1382,7 +1382,11 @@ fn separated_of_host(world: &mut World) -> BTreeSet<String> {
 
 fn levels_error(err: level_io::LevelsError) -> RpcError {
     let kind = match err.code {
-        "level_not_open" | "document_unknown" | "layer_unknown" | "level_not_found" => NOT_FOUND,
+        "level_not_open"
+        | "document_unknown"
+        | "layer_unknown"
+        | "level_not_found"
+        | "placement_not_found" => NOT_FOUND,
         _ => INVALID_PARAMS,
     };
     RpcError::new(
@@ -1778,11 +1782,28 @@ fn layer_file_method(world: &mut World, params: &Value) -> Result<Value, RpcErro
 fn levels_open_method(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     let op = params.get("op").and_then(Value::as_str).unwrap_or("list");
     let mut written: Vec<String> = Vec::new();
+    let mut opened = Value::Null;
     match op {
         "list" => {}
         "open" => {
             let path = project_path(world, required_str(params, "path")?);
-            level_io::open_level_document(world, &path).map_err(levels_error)?;
+            let placement = match params.get("placement").and_then(Value::as_str) {
+                Some(text) => Some(text.parse::<Guid>().map_err(|_| {
+                    RpcError::invalid_params(format!(
+                        "`placement` must be the guid of an inline placement in the host level, not `{text}`"
+                    ))
+                })?),
+                None => None,
+            };
+            let (document, placements) =
+                level_io::open_level_document_at(world, &path, placement).map_err(levels_error)?;
+            opened = json!({
+                "document": document.id_text(),
+                "level": document.level.0.to_string(),
+                "placements": placements.placements.len(),
+                "placement_guids": placements.placements.iter().map(ToString::to_string).collect::<Vec<_>>(),
+                "framed_at": placements.framed_at.map(|guid| guid.to_string()),
+            });
         }
         "close" => {
             let text = required_str(params, "level")?.to_owned();
@@ -1817,6 +1838,9 @@ fn levels_open_method(world: &mut World, params: &Value) -> Result<Value, RpcErr
     let mut out = levels_json(world);
     if op == "save" {
         out["written"] = json!(written);
+    }
+    if op == "open" {
+        out["opened"] = opened;
     }
     Ok(out)
 }
@@ -1891,7 +1915,7 @@ fn levels_methods() -> Vec<(MethodSchema, Handler)> {
             MethodSchema {
                 name: "editor.levels_open",
                 tool: "levels_open",
-                description: "The open documents: the host level, levels opened beside it and layer files, each with its own unsaved state and Save. op list (default), open (a level beside the host), close (a level beside the host; its unsaved edits refuse unless discard), save (one document: writes only its file).",
+                description: "The open documents: the host level, levels opened beside it and layer files, each with its own unsaved state and Save. op list (default), open (a level beside the host; the answer's opened names the host's inline placements of it and the one it is framed at), close (a level beside the host; its unsaved edits refuse unless discard), save (one document: writes only its file).",
                 params: &[
                     ParamSchema {
                         name: "op",
@@ -1904,6 +1928,12 @@ fn levels_methods() -> Vec<(MethodSchema, Handler)> {
                         kind: "string",
                         required: false,
                         description: "open: the level (.level.ron or .level.d), project-relative or absolute.",
+                    },
+                    ParamSchema {
+                        name: "placement",
+                        kind: "string",
+                        required: false,
+                        description: "open: the guid of the host's inline placement of the level to frame it at. Omitted: the one placement when there is exactly one, otherwise the level's own coordinates.",
                     },
                     ParamSchema {
                         name: "level",
@@ -1924,7 +1954,7 @@ fn levels_methods() -> Vec<(MethodSchema, Handler)> {
                         description: "close: drop the level's unsaved edits (default false).",
                     },
                 ],
-                result: "{ host, active, documents: [{ id, level, kind, layer, path, file, dirty, active }], locked_layers, written? }",
+                result: "{ host, active, documents: [{ id, level, kind, layer, path, file, dirty, active }], locked_layers, written?, opened?: { document, level, placements, placement_guids, framed_at } }",
                 mutating: true,
                 permission: Permission::EditScene,
             },

@@ -12,7 +12,8 @@
 //!
 //! The other tests: ADR-10517 cites the rulings of ADR-10625 instead of
 //! waiting on them, and the old draft name of the Rig Graph feature appears
-//! in no doc, book page or in-repo brief except the rename ADR.
+//! in no doc, book page or in-repo brief except the rename ADR and the http(s)
+//! address a `docs/provenance.md` row cites in its Source column (ADR-14059).
 
 use std::path::{Path, PathBuf};
 
@@ -120,6 +121,7 @@ fn scan(dir: &Path, hits: &mut Vec<String>, root: &Path, decisions_without_renam
             decisions_without_rename_adr.to_owned()
         } else {
             match std::fs::read_to_string(&path) {
+                Ok(t) if rel == "docs/provenance.md" => without_cited_urls(&t),
                 Ok(t) => t,
                 Err(_) => continue,
             }
@@ -134,6 +136,92 @@ fn scan(dir: &Path, hits: &mut Vec<String>, root: &Path, decisions_without_renam
             hits.push(rel);
         }
     }
+}
+
+/// `provenance` with every http(s) URL in the Source column of a table row removed. A row cites
+/// a third-party page by its real address, and an address can carry the old draft name; the name
+/// stays banned everywhere else, including the prose of the same cell and the other columns.
+fn without_cited_urls(provenance: &str) -> String {
+    let mut out = String::with_capacity(provenance.len());
+    for line in provenance.split_inclusive('\n') {
+        if !line.trim_start().starts_with('|') {
+            out.push_str(line);
+            continue;
+        }
+        // Cell boundaries are the pipes that are not escaped as `\|`.
+        let bytes = line.as_bytes();
+        let pipes: Vec<usize> = (0..bytes.len())
+            .filter(|&i| bytes[i] == b'|' && (i == 0 || bytes[i - 1] != b'\\'))
+            .collect();
+        // Columns: Area | What | Source | Notes; the Source cell lies between the third and
+        // fourth pipe.
+        let (Some(&start), Some(&end)) = (pipes.get(2), pipes.get(3)) else {
+            out.push_str(line);
+            continue;
+        };
+        out.push_str(&line[..start]);
+        let mut cell = &line[start..end];
+        while let Some(at) = ["https://", "http://"].iter().filter_map(|s| cell.find(s)).min() {
+            out.push_str(&cell[..at]);
+            let rest = &cell[at..];
+            let len = rest.find(char::is_whitespace).unwrap_or(rest.len());
+            let url = rest[..len].trim_end_matches([')', ']', '>', ',', '.', ';']);
+            cell = &rest[url.len()..];
+        }
+        out.push_str(cell);
+        out.push_str(&line[end..]);
+    }
+    out
+}
+
+#[test]
+fn only_a_url_in_a_provenance_citation_may_carry_the_old_name() {
+    let row = |what: &str, source: &str, notes: &str| format!("| Area | {what} | {source} | {notes} |\n");
+    let has_old_name = |text: &str| {
+        let lower = without_cited_urls(text).to_lowercase();
+        OLD_NAME_SPELLINGS.iter().any(|s| lower.contains(s))
+    };
+    let url = "https://docs.example.com/animating-with-control-rig-in-an-engine";
+    assert!(!has_old_name(&row(
+        "Posing",
+        &format!("[class: public-documentation] {url} (workflow only)"),
+        "Original"
+    )));
+    assert!(!has_old_name(&row(
+        "Posing",
+        &format!("<{url}>, read 2026"),
+        "Original"
+    )));
+    // Prose keeps failing: in the citation cell, in another column, or outside a table.
+    assert!(has_old_name(&row(
+        "Posing",
+        &format!("Control Rig docs at {url}"),
+        "Original"
+    )));
+    assert!(has_old_name(&row(
+        "Posing",
+        "[class: regia-design]",
+        "like control rig posing"
+    )));
+    assert!(has_old_name(&row(
+        &format!("Posing ({url})"),
+        "[class: regia-design]",
+        "Original"
+    )));
+    assert!(has_old_name(&format!(
+        "Every row follows control-rig rules.\n{}",
+        row("a", url, "b")
+    )));
+    assert!(has_old_name(&format!("See {url} for the workflow.\n")));
+    // An escaped pipe inside a cell does not move the Source column.
+    assert!(
+        !has_old_name(&row("a \\| b", url, "c")),
+        "the URL is the citation"
+    );
+    assert!(
+        has_old_name(&row(&format!("a \\| {url}"), "[class: regia-design]", "c")),
+        "the URL is in the What cell"
+    );
 }
 
 #[test]

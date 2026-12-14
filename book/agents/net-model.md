@@ -242,3 +242,13 @@ never moves that peer's `inbound.over_rate_drops`, `flood_ms` or `malformed_poin
 `auth_failed` (or `replayed`). A plain packet from an address the peer never validated is counted in `totals.malformed` and
 raises no `Rejected` for the peer. So a peer whose `malformed_points` climb sent the bad traffic itself. Check it:
 `cargo test -p regia_net --test malformed_attribution`.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+net.peer_flood {"peer": 1}
+net.set_owner {"entity": 4294967310, "peer": 1}
+```

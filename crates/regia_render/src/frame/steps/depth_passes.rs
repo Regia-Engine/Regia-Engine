@@ -177,7 +177,7 @@ impl FrameRenderer {
                 depth_base: two_phase.map_or(0, |plan| plan.depth_base),
                 eye_mask: self.stereo.mask.as_ref(),
             };
-            prepass::record_depth_prepass(
+            let replay = prepass::record_depth_prepass(
                 prepass::PrepassFields {
                     entries: &mut self.entries,
                     materials: &mut self.materials,
@@ -193,6 +193,29 @@ impl FrameRenderer {
                     shared_depth_stamped,
                 },
             );
+            // A frame-debugger single-draw replay (ADR-12474): here, before phase 2 and every
+            // later pass, so the buffers the replayed draws read hold what the prepass read.
+            if let (Some(log), Some(copies)) =
+                (replay.as_ref(), self.extension_passes.pass_copies.as_deref_mut())
+            {
+                let mask = self.stereo.mask.as_ref();
+                crate::draw_replay::replay_depth_draw(
+                    copies,
+                    d,
+                    encoder,
+                    crate::draw_replay::DepthReplay {
+                        log,
+                        like: depth_view.texture(),
+                        pass: "depth_prepass",
+                        frame: self.frame_index,
+                    },
+                    |pass| {
+                        if let Some(mask) = mask {
+                            mask.record(pass);
+                        }
+                    },
+                );
+            }
             // Phase 2: the pyramid from phase 1's depth, the cull of what phase 1 skipped, and
             // a second depth pass for the instances it finds visible.
             if let Some(plan) = two_phase

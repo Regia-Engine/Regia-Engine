@@ -38,14 +38,14 @@ Baseline (exists today) versus new:
 | Piece | State |
 |---|---|
 | `regia_app::Plugin` (`build`, `finish`, `cleanup`, `name`; duplicate names skipped with a warning), tuple `Plugins` | baseline |
-| Hot reload of game code as a salted dylib, never unloaded (`specs/20`): `regia_editor::hot_reload::load` checks the `REGIA_ABI_HASH` static (FNV-1a 64 of the engine build inputs, `regia_editor/build.rs`), fingerprints the engine dylib, calls `regia_game_entry`; unique file name per load | built (implemented, spec records gaps: no per-extension identity, no stamp record) |
+| Hot reload of game code as a salted dylib, never unloaded (`specs/20`): `regia_editor::hot_reload::load` checks the `REGIA_ABI_HASH` static (FNV-1a 64 of the engine build inputs, `regia_editor/build.rs`), fingerprints the engine dylib, calls `regia_game_entry`; unique file name per load | built. The game dylib itself carries no per-extension identity and no stamp record; dynamic extensions carry both (§ 2.8, § 2.8.1, ADR-12189) |
 | `regia_dylib` force-link of one engine copy, `hot-reload` feature anchor | baseline |
 | `settings.get` / `settings.set` agent methods and `regia_framework::settings` | baseline (extension settings reuse them, § 3.3.5) |
 | `Regia.toml` project manifest (`specs/21` § 2), `toml` workspace dependency | baseline |
 | `regia_agent` method registry, guide pages, coverage table (`specs/23`) | baseline |
 | Extension manifest, resolver, registry resource, enable/disable, capability grants | new |
 | Extension points beyond `Plugin`: importers, editor panels, agent methods, render pass hook, content mounts, feature packs | new (each says whether a seam exists) |
-| Prebuilt dynamic extensions with ABI stamp | new (v1.0) |
+| Prebuilt dynamic extensions with ABI stamp | built for the editor host (§ 2.8, ADR-1885, ADR-2844); the per-extension identity record is built (§ 2.8.1, ADR-12189); loading in a shipping player is v1.0 |
 | `plugin.*` agent methods, `regia plugin` CLI | new |
 
 ## 2. Regia terms and model
@@ -137,8 +137,9 @@ the target audience and the profile. Output: the resolved set or a list of diagn
    whose `id` was already found is a duplicate (rule 4), except across the two sides (ADR-9850 (a)): a manifest
    under `<engine>/extensions/` whose `id` a project root also declares is **overridden**: it leaves the
    discovery with the info diagnostic `extension_overridden` and is neither loaded nor a duplicate. The editor
-   passes its engine directory (`REGIA_ENGINE_DIR`, else the checkout it was built from); a game's development
-   run passes none.
+   passes its engine directory (`REGIA_ENGINE_DIR`, else the checkout it was built from). A game's development
+   run discovers the engine through `REGIA_ENGINE_DIR`, else a `regia` path dependency ending in `crates/regia`
+   in its root, `game/` or `launcher/` Cargo manifest (ADR-13370). Packaged games carry their linked set.
 2. **Select roots**: the extensions named `enabled` for this platform/profile, plus every extension whose
    manifest sets `auto_enable = true` and is not named in `disabled`. Engine-shipped extensions marked
    `auto_enable` are enabled for every project unless the project lists them in `disabled`.
@@ -252,6 +253,40 @@ swaps registrations (§ 3.4) without unmapping the old one. Dynamic extensions m
 there is one engine copy (statics, type registry, allocator). Panics must not unwind across the symbol
 boundary; the entry point is `extern "C"` and catches unwinds (the `regia::extension!` macro emits `#[unsafe(no_mangle)]` under a local `#[allow(unsafe_code)]`, the same precedent as `regia::android_main!` in `docs/04` § 5, so extension crates need no opt-out), turning them into `load_failed`.
 
+### 2.8.1 Extension identity record (ADR-12189)
+
+The stamp says that a library matches this engine build; it does not say *which* extension the library is. Every
+dynamic extension therefore exports a second fixed-layout record next to the stamp, the data symbol
+`REGIA_EXTENSION_IDENTITY` (`regia_framework::extension::identity::ExtensionIdentity`, `#[repr(C)]`, 160 bytes,
+little-endian, no padding):
+
+| Field | Offset | Bytes | Meaning |
+|---|---|---|---|
+| `magic` | 0 | 8 | constant `REGIAEID` |
+| `identity_version` | 8 | 4 | u32, 1 |
+| `reserved` | 12 | 4 | u32, 0 |
+| `id` | 16 | 48 | the extension id from the manifest, NUL padded (at least one NUL) |
+| `version` | 64 | 64 | the extension version text from the manifest, NUL padded (at least one NUL) |
+| `manifest_hash` | 128 | 32 | the stamp's `manifest_hash` of the same embedded manifest |
+
+`regia::extension!` builds it at compile time from the manifest bytes it already embeds for the stamp: the `id` and
+`version` are the top-level `id = "..."` and `version = "..."` lines before the manifest's first `[table]` header (a
+basic or literal one-line string without escapes, as `regia plugin new` writes them). A value the compile-time reader
+cannot take is left all zero. The **identity string** is `<id>@<version>#<the first 8 bytes of manifest_hash in
+hex>`, for example `dialogue@1.4.2#0123456789abcdef`: two extensions never share it, and two builds of one extension
+from one manifest do (the build is told apart by the stamp and by the library path, not by the identity).
+
+The host reads the record from the **file** with the same symbol readers as the stamp (never by searching for the
+magic), after the stamp passed, in the library and again in the unique copy the loader opens. It refuses the load
+with `not_an_extension` when the symbol is missing, short, has a bad magic or an `identity_version` the host does not
+read, when the `id` is empty or is not the id of the manifest the host resolved, or when `manifest_hash` differs from
+the stamp's. The record adds no protocol code: a missing stamp stays `not_an_extension` and a stamp built against
+another `REGIA_ABI_HASH` stays `abi_mismatch` naming `abi_hash` (§ 5.3). `plugin.info` reports the record under
+`dynamic.identity` (`identity`, `identity_version`, `id`, `version`, `manifest_hash`). The record is a statement the
+library makes about itself, checked for consistency; it is not a signature and not a trust boundary (§ 2.7). Its
+layout has its own `identity_version`; a change bumps it, and the stamp's `stamp_version` and `abi_epoch` are not
+changed by its introduction (no type reachable from the extension API changed).
+
 A dynamic extension may use the facade's Rust types because the stamp guarantees the same build; this is
 an engineering guarantee for developer and studio use, not a distribution format for third parties across
 engine versions. A cross-version, vendor-neutral plugin ABI (a C interface or a versioned boundary built on
@@ -298,6 +333,7 @@ pub trait RegiaExtension: Send + Sync + 'static {
 pub struct ExtensionContext<'a> { /* app handle, manifest, grants, diagnostics sink */ }
 impl ExtensionContext<'_> {
     pub fn id(&self) -> &str;
+    pub fn registration_owner(&self, kind: RegistrationKind, name: &str) -> Option<&str>; // read-only claim lookup
     pub fn settings<T: DeserializeOwned>(&self) -> Result<T, ExtensionError>;      // from [extensions.settings.<id>]
     pub fn add_systems<M>(&mut self, s: impl ScheduleLabel, sys: impl IntoScheduleConfigs<ScheduleSystem, M> + Send + Sync + 'static) -> Result<(), ExtensionError>; // needs `systems`
     pub fn add_plugin(&mut self, p: impl Plugin) -> Result<(), ExtensionError>;     // needs `systems`; `restart_required` during a reload
@@ -315,6 +351,7 @@ impl ToolExtensionContext<'_, '_> {
     pub fn register_importer(&mut self, i: Box<dyn Importer>) -> Result<(), ExtensionError>;       // `asset_importer`
     pub fn register_editor_panel(&mut self, p: PanelDesc) -> Result<(), ExtensionError>;            // `editor_panel`
     pub fn register_inspector<T: Reflect>(&mut self, c: InspectorCustomization) -> Result<(), ExtensionError>;
+    pub fn register_asset_validator(&mut self, v: Box<dyn Validator>) -> Result<(), ExtensionError>; // `editor_panel`
 }
 ```
 
@@ -393,6 +430,12 @@ reports `manifest_not_linked` (manifest enabled, crate absent) and `linked_not_e
    disabled through a run condition, not removed from the schedule. Packs are the only mechanism by which
    an extension modifies entities it did not spawn, and every such modification is listed by
    `plugin.info` under `packs`.
+
+Asset validators (ADR-13370): `register_asset_validator` names a check `<extension id>.<name>` with
+a lowercase ASCII, digit and underscore name. It registers the project bool setting
+`<extension id>.validate_<name>` (default on), shown in Project Settings. Live, switched-on validators
+join the built-ins on save, on demand, in Project Health and before commit; findings appear in Problems.
+The switch uses the existing `[extensions.settings.<id>]` table, with no format change.
 
 ### 3.4 Reload of a dynamic extension
 
@@ -487,7 +530,8 @@ manifests it finds in the project; the loader of version N reads N-1 with a depr
 minor release. A manifest with a `format_version` higher than the host knows is `manifest_too_new`
 (never partially read). The ABI stamp has its own `stamp_version`. Content formats an extension introduces
 are the extension's responsibility, but must carry `format_version` and a migrator hook
-(`register_migrator`, a follow-up) to join `regia upgrade-project`.
+(`register_migrator`, a follow-up) to join `regia upgrade-project`. The identity record (§ 2.8.1) has its own
+`identity_version`.
 
 ### 4.4 Cook
 
@@ -516,6 +560,7 @@ an Android pak (§ 9).
 | `editor.extension_asset_tool` | edit_scene | `{ id, path }` | `{ id, path, owner, result }` |
 | `editor.extension_panel` | read | `{ id }` | `{ id, title, dock, owner, text: [string] }`: the panel drawn once off screen |
 | `plugin.tool_run` | write (`build`) | `{ id, name, args?, stdin? }` | `{ status, stdout, stderr }`; a `[[tool]]` helper as a bounded child process (ADR-1885) |
+| `editor.extension_validators` | edit_scene | `{ id?, enabled? }` | `{ validators: [{ id, description, owner, extension, switch, enabled }] }` or one such row; `extension_validator_not_found`, `no_project`, `extension_setting_write_failed` (ADR-13370) |
 
 `state` values: `active` (built), `failed` (resolution or build error, reason in `diagnostics`),
 `filtered` (disabled by platform/profile/audience scope), `disabled` (project lists it), `available`
@@ -609,7 +654,11 @@ resolver), and the dynamic extension is the `samples/ext_fixture` crate built by
     each stamp field in turn on a copy and asserts `abi_mismatch` naming that field and that no entry
     symbol was called (a counter static in the host proves it); (b) truncates the library: `not_an_extension`;
     (c) loads a valid copy: success. A library with a corrupt `magic` is rejected before any entry is called (the
-    file check, or for a damaged static the second comparison after the open; ADR-1885).
+    file check, or for a damaged static the second comparison after the open; ADR-1885). Identity (ADR-12189): the
+    valid copy reports `ext_fixture@1.0.0#...` from the file and in `plugin.info`; a damaged identity magic or id is
+    `not_an_extension` before any copy; unit tests `ext_identity_round_trips`, `ext_stamp_required` and
+    `ext_abi_mismatch_refuses` (`regia_editor::extension::load`) cover two extensions' identities, a library with an
+    identity but no stamp, and a stamp built against another `REGIA_ABI_HASH`.
 12. **Reload**: `plugin.reload` twice increments `generation`, removes old registrations, preserves
     reflected state across `on_unload`/`on_load`; a failing `build` after removal restores the previous
     registrations (`reload_failed`). The old library stays mapped (the unique-file-name rule).
@@ -638,7 +687,7 @@ the render hook exists.
   Content-only extensions are packed in the pak. Helper `[[tool]]` entries are editor-time only and are
   ignored on device. The dev build over `adb` may mount an extension content directory from the host.
 - Any platform without run-time code loading follows the Android rule through `platform.dynamic_code = false`, consulted by the resolver.
-- **macOS** (testing-only): source extensions and dev dynamic extensions work as on Linux (`.dylib`); no
+- **macOS** (a shipping platform, ADR-8821; `crates/regia_platform/src/platform/macos.rs`): source extensions and dev dynamic extensions work as on Linux (`.dylib`); no
   gating, no notarization work.
 - Dependencies (Decision ADR-1585): `semver` (MIT OR Apache-2.0; already in `Cargo.lock` through cargo-adjacent crates,
   but not a workspace dependency yet) for version ranges, in `regia_framework`; `toml` is already a workspace
@@ -667,9 +716,13 @@ asserted with counters and synthetic fixtures, not wall time.
 
 ## 11. Out of scope / follow-ups
 
+Each row below is parked under O-SPECOUT (ADR-10625) unless it names a lane or says it is built:
+
 - Cross-version binary ABI for third-party prebuilt extensions (C interface or versioned boundary).
+  Work item `v09-plugin-dynamic-ext-a` and `v09-plugin-dynamic-ext-b`.
 - A registry/marketplace, signing and update checks; the manifest carries `publisher`, `licence` and
   `version` so one can be added.
+  Signing is work item `v09-plugin-dynamic-ext-b`; the marketplace is parked (O-SPECOUT, ADR-10625).
 - True sandboxing of in-process code (for example WebAssembly components), to be a separate ADR and a
   separate extension kind; nothing here may be read as promising it.
 - Live code unload; schedules cannot remove systems at run time.
@@ -835,3 +888,35 @@ URLs were transcribed from the external set.
 - <<public engine documentation>>
 - <<public engine documentation>>
 - <<public engine documentation>>
+
+## Optional HTTP endpoint for external extensions (P-354, ADR-12514)
+
+`editor.extension_http` controls a separate, off-by-default listener. `action: start`
+requires `methods`, 1–64 exact registered agent names. The editor binds only
+127.0.0.1 on a fresh ephemeral port and mints a token per start. It returns the
+URL, bearer token and effective method list once. Status omits the token;
+`action: stop` closes the listener and its clients. Starting an active endpoint
+refuses rather than silently replacing a grant.
+
+POST `/extension` takes one JSON-RPC 2.0 request with a string/integer id and object params.
+Every request passes the shared HTTP parser and admission policy (Host, Origin,
+bearer, JSON media type, Content-Length) and the exact method list before normal
+agent dispatch. Endpoint-management methods are never grantable. Project permissions,
+parameter validation, rate limits, audit and provenance still apply. No remote
+bind, wildcard grants, CORS, batches, notifications or event stream is supported.
+The endpoint allows 16 connections, 64 KiB bodies, a 16 KiB head, at most four
+accepts and four dispatches per update, and a 30-second connection lifetime.
+Partial reads/writes are nonblocking. An idle connection cannot block an update.
+Deferred replies are polled on later updates. Dropping the endpoint revokes all
+outstanding calls' transport replies; already committed work is not rolled back.
+
+Acceptance: dispatch a real loopback request to a granted read method, preserve
+its id, deny an ungranted edit before its handler, refuse bad token/Host/Origin,
+refuse malformed/oversized bodies, and show that restart invalidates the old
+credential. Tests use fixed pump steps and socket events, without sleeps or
+wall-time assertions. The endpoint is editor-only and adds no player code.
+
+The windowed host schedules a 16 ms repaint while this explicitly enabled
+listener is active, so HTTP requests also progress when the editor was idle.
+Custom egui hosts can use `regia_editor::extension_http::frame_tick`; other hosts
+call `tick` at their chosen update cadence. Stopping removes this polling work.

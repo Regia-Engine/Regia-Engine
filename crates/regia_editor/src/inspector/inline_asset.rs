@@ -1758,6 +1758,87 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn make_unique_embedded_keeps_the_copy_in_the_entity_as_one_undo_step() {
+        use regia_scene::entity_data::EmbeddedAssets;
+        let (dir, rel) = project("inline-make-unique-embedded");
+        let mut app = app(&dir);
+        let world = app.world_mut();
+        let entity = world
+            .spawn((
+                Name::new("Rock"),
+                Transform::default(),
+                MeshSource::new("builtin:cube", &rel),
+            ))
+            .id();
+        let files = |dir: &Path| {
+            std::fs::read_dir(dir.join("assets/materials"))
+                .map(|entries| entries.count())
+                .unwrap_or_default()
+        };
+        let before_files = files(&dir);
+        let original = std::fs::read_to_string(dir.join(&rel)).expect("read the original");
+        let depth = undo_depth(world);
+        let made =
+            crate::inspector::make_unique::make_unique_embedded(world, entity, "MeshSource", "material")
+                .expect("make unique (embedded)");
+        assert!(made.embedded);
+        assert_eq!(made.to, "rock.material.ron");
+        assert_eq!(made.value, "embedded:rock.material.ron");
+        assert_eq!(files(&dir), before_files, "no file is written");
+        assert_eq!(made.undoable, depth + 1, "one undo step");
+        let field = |world: &World| world.get::<MeshSource>(entity).map(|m| m.material.clone());
+        assert_eq!(field(world).as_deref(), Some(made.value.as_str()));
+        assert_eq!(
+            world
+                .get::<EmbeddedAssets>(entity)
+                .and_then(|e| e.get("rock.material.ron")),
+            Some(original.as_str()),
+            "the entity holds the file's text"
+        );
+        // The editor draws the mesh with the embedded copy.
+        crate::mesh_source::resolve_mesh_sources(world);
+        let resolved = world
+            .get::<crate::mesh_source::ResolvedMesh>(entity)
+            .expect("resolved");
+        assert!(resolved.error.is_none(), "{:?}", resolved.error);
+        assert!(resolved.material.is_some(), "the embedded material loads");
+        // A second copy on the same entity takes a free name; an embedded value is refused.
+        let again =
+            crate::inspector::make_unique::make_unique_embedded(world, entity, "MeshSource", "material")
+                .expect_err("already embedded");
+        assert_eq!(again.code, "make_unique_embedded");
+        let file_copy = crate::inspector::make_unique::make_unique(world, entity, "MeshSource", "material")
+            .expect_err("an embedded copy has no file to copy");
+        assert_eq!(file_copy.code, "make_unique_embedded");
+        // Undo removes the entry and points back, in one step; redo restores both.
+        assert!(crate::command::undo_world(world));
+        assert_eq!(field(world).as_deref(), Some(rel.as_str()), "undo points back");
+        assert!(
+            world.get::<EmbeddedAssets>(entity).is_none(),
+            "undo removes the copy"
+        );
+        assert_eq!(undo_depth(world), depth);
+        assert!(crate::command::redo_world(world));
+        assert_eq!(
+            field(world).as_deref(),
+            Some(made.value.as_str()),
+            "redo repoints"
+        );
+        assert!(
+            world
+                .get::<EmbeddedAssets>(entity)
+                .is_some_and(|e| e.get("rock.material.ron").is_some()),
+            "redo restores the copy"
+        );
+        // Only a mesh's material reads embedded copies.
+        let other = world.spawn(Name::new("Other")).id();
+        let refused = crate::inspector::make_unique::make_unique_embedded(world, other, "Name", "")
+            .expect_err("not an asset");
+        assert_eq!(refused.code, "make_unique_not_asset");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     fn call(app: &mut regia_app::App, method: &str, params: Value) -> Result<Value, RpcError> {
         let handler = crate::agent_ext::all_methods()
             .into_iter()

@@ -675,6 +675,100 @@ pub fn plan_set(project: &LocProject, key: &str, locale: &str, text: &str) -> Re
     })
 }
 
+/// Plans adding a new message `key = text` to the source locale (ADR-13389): appended to the source locale's
+/// `main.ftl` when it has one, else to its first file, else to a new `main.ftl`. Every other byte of the file
+/// is kept.
+///
+/// # Errors
+///
+/// `loc_panel_bad_key`, `loc_panel_key_exists` when the source locale already defines `key`,
+/// `loc_panel_empty_text`, `loc_panel_bad_text`.
+pub fn plan_new_key(project: &LocProject, key: &str, text: &str) -> Result<PlannedSet, PanelError> {
+    if !is_message_id(key) {
+        return Err(err("bad_key", format!("`{key}` is not a Fluent message id")));
+    }
+    let source = project.source.clone();
+    let source_files = project.files(&source).unwrap_or(&[]);
+    if effective_blocks(source_files).contains_key(key) {
+        return Err(err(
+            "key_exists",
+            format!("the source locale `{source}` already defines `{key}`"),
+        ));
+    }
+    let text = text.trim_end_matches(['\n', '\r']).replace("\r\n", "\n");
+    let warnings = check_text(project, key, &source, &text)?;
+    let main = format!("{LOCALIZATION_DIR}/{source}/main.ftl");
+    let path = if source_files.iter().any(|(p, _)| *p == main) {
+        main
+    } else {
+        source_files.first().map_or(main, |(p, _)| p.clone())
+    };
+    let before = source_files
+        .iter()
+        .find(|(p, _)| *p == path)
+        .map(|(_, t)| t.clone());
+    let existing = before.clone().unwrap_or_default();
+    let nl = newline_of(&existing);
+    let mut after = existing;
+    if !after.is_empty() {
+        if !after.ends_with('\n') {
+            after.push_str(nl);
+        }
+        after.push_str(nl);
+    }
+    after.push_str(&message_lines(key, &text, nl));
+    Ok(PlannedSet {
+        change: FileChange {
+            path,
+            locale: source,
+            before,
+            after,
+        },
+        warnings,
+    })
+}
+
+/// A message id made from `text` (ADR-13389): its first words in lowercase ASCII letters and digits joined
+/// by `-`, at most 32 characters, starting with a letter (`text-` is put in front otherwise); `-2`, `-3`, ...
+/// is added while `taken` says the id is in use.
+#[must_use]
+pub fn suggest_key(text: &str, taken: impl Fn(&str) -> bool) -> String {
+    const MAX: usize = 32;
+    let mut base = String::new();
+    let mut gap = false;
+    for c in text.chars() {
+        if c.is_ascii_alphanumeric() {
+            if gap && !base.is_empty() {
+                if base.len() + 1 >= MAX {
+                    break;
+                }
+                base.push('-');
+            }
+            gap = false;
+            if base.len() >= MAX {
+                break;
+            }
+            base.push(c.to_ascii_lowercase());
+        } else {
+            gap = true;
+        }
+    }
+    if !base.starts_with(|c: char| c.is_ascii_alphabetic()) {
+        base = if base.is_empty() {
+            "text".to_owned()
+        } else {
+            format!("text-{base}")
+        };
+    }
+    if !taken(&base) {
+        return base;
+    }
+    (2_u64..)
+        .map(|n| format!("{base}-{n}"))
+        .find(|candidate| !taken(candidate))
+        .unwrap_or(base)
+}
+
 /// `text` with `block`'s value replaced by `value` (see [`plan_set`]); every other line keeps its bytes.
 fn rewrite_block(text: &str, block: &FtlBlock, key: &str, value: &str, hash: Option<&str>) -> String {
     // `ftl_blocks` counts lines as `str::lines` does; `split_inclusive` keeps the terminators and has

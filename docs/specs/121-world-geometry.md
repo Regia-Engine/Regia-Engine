@@ -1395,7 +1395,7 @@ One postcard file (`.fckd` envelope), three parts in this order:
    The head is the version 2 head (`CanonicalHead`) and then `pages_len` (`u32`) and `pages_hashes` (one BLAKE3
    per block of the pages body). The count body is unchanged (`2 * sum(count_lens)` bytes, hashed in blocks of
    65,536). The pages body is `pages_len` bytes immediately after it, also hashed in blocks of 65,536, and the
-   loader checks those hashes even when the count-body check is deferred. `content_hash` is still the BLAKE3 of
+   loader checks those hashes even when the count-body check runs later. `content_hash` is still the BLAKE3 of
    the hashed prefix (version, `head_len`, head). The prefix's hashes cover both bodies, so every byte a query
    reads stays under `content_hash`.
 

@@ -66,6 +66,12 @@ pub mod spacemouse;
 mod touch;
 mod touch_controls;
 mod ui_routing;
+// Browser input rules (spec 141 § 6, ADR-11330): platform-neutral, tested everywhere.
+mod web_input;
+// The browser input backend (DOM listeners, Gamepad API poll); wasm32 only.
+#[cfg(target_arch = "wasm32")]
+#[path = "platform/web.rs"]
+pub mod web;
 
 pub use actions::{
     ActionPhase, ActionState, Actions, DeviceAssignment, InputContexts, PlayerActions, PlayerInputs,
@@ -82,15 +88,17 @@ pub use device::{
     Devices, InputDevice, KeyCode, Keyboard, LastUsedDevice, Mouse, PIXELS_PER_WHEEL_LINE, update_keyboard,
     update_mouse,
 };
+#[cfg(all(feature = "devices", not(target_os = "android")))]
+pub use gamepad::PadReader;
 pub use gamepad::{
-    BUTTON_THRESHOLD, Gamepads, MAX_QUEUED_RUMBLE, Pad, PadButton, PhoneVibration, update_gamepads,
+    BUTTON_THRESHOLD, Gamepads, MAX_QUEUED_RUMBLE, Pad, PadButton, PadEvent, PhoneVibration, update_gamepads,
 };
 pub use injection::{InputInjection, ScheduledInjection};
 // The iOS GameController seam: snapshots → gamepad messages (spec 140 § 6.3, ADR-10925).
 pub use gamepad_ios::{
     ExtendedGamepadState, FIRST_IOS_GAMEPAD_ID, GamepadSnapshot, GamepadSnapshotTracker, SnapshotMessages,
 };
-pub use plugin::{InputPlugin, InputSet};
+pub use plugin::{GAMEPADS_ENV, InputPlugin, InputSet, gamepads_off};
 pub use pointer_claims::{GameMouse, GameTouches, PointerClaims, mouse_button_name};
 pub use rebind::{
     AxisTuning, BUTTON_AXIS_DEAD_ZONE, DEFAULT_DEAD_ZONE, MAX_DEAD_ZONE, MOUSE_CAPTURE_TRAVEL,
@@ -155,3 +163,17 @@ pub mod prelude {
 
 mod keyboard_layout;
 pub use keyboard_layout::KeyboardLayout;
+
+mod bind_plan;
+pub use bind_plan::{
+    BindPlan, BindPlanError, BindPolicy, ConflictChoice, apply_planned_bind, plan_bind, shift_home_row,
+};
+pub use bind_plan::{ShiftClash, home_row_shift_clashes};
+pub use bind_plan::{reset_group, resolve_planned_bind, shift_home_row_world};
+
+pub use web_input::{
+    CanvasMetrics, FIRST_WEB_GAMEPAD_ID, GuardOutcome, KeyModifiers, KeyRoute, PageGesture,
+    PointerLockRefusal, PointerLockState, RawWebGamepad, RemapAssignment, RemapCapture, RemapSlot,
+    STANDARD_BUTTONS, SafeArea, WebActivation, WebGamepadRemap, WebGamepads, WebInputGuard, WebInputStatus,
+    WebSignal, apply_web_input_guard, route_key, scroll_suppressed, standard_layout,
+};

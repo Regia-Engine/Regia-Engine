@@ -95,13 +95,23 @@ pub const ACTION_SUFFIX: &str = "+action";
 /// Suffix that switches the lockstep profile to the wander-fire bot mix (`lockstep-mix+bots`;
 /// ADR-8409). Only [`LOCKSTEP_MIX`] takes it.
 pub const BOTS_SUFFIX: &str = "+bots";
+/// Suffix that adds the multiplayer pause to the lockstep profile (`lockstep-mix+pause`; spec 124
+/// § 15, ADR-11575): the order-driven mix with a pause policy set and scripted presses and
+/// requests ([`Profile::lockstep_pause`]). Only [`LOCKSTEP_MIX`] takes it.
+pub const PAUSE_SUFFIX: &str = "+pause";
 /// Suffix that adds one hostile peer (the `hostile` profile's) to any profile: `mixed+hostile` is
 /// the scale run's "one hostile peer" (spec 120 § 1.1 "It scales", N215, ADR-8454). The hostile
 /// peer rides the good-wifi link of client 0's network position and is judged by the harness's
 /// `hostile_dropped`, `others_unaffected` and `no_hijack` bars.
 pub const HOSTILE_SUFFIX: &str = "+hostile";
 /// Every variant suffix, in the order [`Profile::named`] strips them from the end of a name.
-pub const VARIANT_SUFFIXES: [&str; 4] = [BOTS_SUFFIX, ACTION_SUFFIX, BULK_SUFFIX, HOSTILE_SUFFIX];
+pub const VARIANT_SUFFIXES: [&str; 5] = [
+    PAUSE_SUFFIX,
+    BOTS_SUFFIX,
+    ACTION_SUFFIX,
+    BULK_SUFFIX,
+    HOSTILE_SUFFIX,
+];
 
 /// The downstream rate the sample game needs per client at full detail, bits per second: about
 /// 140 entities of 12 bytes at 30 snapshots per second plus headers (`book/agents/net-soak.md`).
@@ -289,9 +299,22 @@ impl Profile {
     /// with [`Profile::fit_to`]); `<profile>+hostile` adds one hostile peer ([`HOSTILE_SUFFIX`]).
     /// `lockstep-mix+action` is the lockstep profile on the same links
     /// with the action input mix; `lockstep-mix+bots` is the same profile on the wander-fire bot
-    /// mix (ADR-8409). No other profile takes either suffix, a lockstep profile takes no bulk
-    /// transfer, and the two suffixes do not stack.
+    /// mix (ADR-8409), and `lockstep-mix+pause` the order-driven mix with the multiplayer pause
+    /// (ADR-11575). No other profile takes these suffixes, a lockstep profile takes no bulk
+    /// transfer, and the suffixes do not stack.
     pub fn named(name: &str) -> Option<Self> {
+        if let Some(base) = name.strip_suffix(PAUSE_SUFFIX) {
+            if base != LOCKSTEP_MIX {
+                return None;
+            }
+            let mut p = Self::named(base)?;
+            p.name = name.to_string();
+            p.summary = format!(
+                "{} with the multiplayer pause: scripted presses, requests and resumes",
+                p.summary
+            );
+            return Some(p);
+        }
         if let Some(base) = name.strip_suffix(BOTS_SUFFIX) {
             if base != LOCKSTEP_MIX {
                 return None;
@@ -818,20 +841,29 @@ impl Profile {
         }
     }
 
-    /// Whether a run of this profile is a lockstep match (`lockstep-mix` and its `+action` and
-    /// `+bots` variants): the plan hands it to the lockstep soak instead of the replication
+    /// Whether a run of this profile is a lockstep match (`lockstep-mix` and its `+action`,
+    /// `+bots` and `+pause` variants): the plan hands it to the lockstep soak instead of the replication
     /// workload, and its clients are the match's seats. One suffix only.
     pub fn is_lockstep(&self) -> bool {
         let base = self
             .name
             .strip_suffix(BOTS_SUFFIX)
             .or_else(|| self.name.strip_suffix(ACTION_SUFFIX))
+            .or_else(|| self.name.strip_suffix(PAUSE_SUFFIX))
             .unwrap_or(&self.name);
         base == LOCKSTEP_MIX
     }
 
+    /// Whether a run of this profile is a lockstep match with the multiplayer pause
+    /// (`lockstep-mix+pause`, ADR-11575): a pause policy is set and the run scripts presses,
+    /// requests and resumes.
+    pub fn lockstep_pause(&self) -> bool {
+        self.is_lockstep() && self.name.ends_with(PAUSE_SUFFIX)
+    }
+
     /// The input mix of a lockstep profile by name: `bots` for the `+bots` variant, `action` for
-    /// the `+action` variant, else `orders`; `None` for a replication profile.
+    /// the `+action` variant, else `orders` (the `+pause` variant too); `None` for a replication
+    /// profile.
     pub fn lockstep_mix(&self) -> Option<&'static str> {
         if !self.is_lockstep() {
             None

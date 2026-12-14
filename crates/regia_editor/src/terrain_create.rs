@@ -99,6 +99,7 @@ pub struct TerrainCreateSpec {
     /// Metres per cell ([`ALLOWED_CELL_SIZES`]).
     pub cell_size: f32,
     /// The heights of sample 0 and sample 65535, metres (`min < max`).
+    /// With a georeference these are absolute WGS84 ellipsoidal source elevations.
     pub height_range: [f32; 2],
     /// Layer names, bottom first (`None`: [`default_layers`]).
     pub layers: Option<Vec<String>>,
@@ -109,6 +110,8 @@ pub struct TerrainCreateSpec {
     /// sample at its cell's center, for a heightmap whose pixels are areas. The level's block
     /// gets the layout and the cells' extent `size · cell_size` as its width.
     pub sample_layout: TerrainSampleLayout,
+    /// Optional WGS84 center anchor for a north-up meter-spaced DEM.
+    pub georeference: Option<regia_asset::TerrainGeoreference>,
 }
 
 impl Default for TerrainCreateSpec {
@@ -122,6 +125,7 @@ impl Default for TerrainCreateSpec {
             layers: None,
             source: HeightSource::Flat,
             sample_layout: TerrainSampleLayout::VertexCentered,
+            georeference: None,
         }
     }
 }
@@ -309,6 +313,8 @@ pub struct TerrainCreatePlan {
     pub block: LevelTerrain,
     /// The staging folder the worker writes and cooks in before the move into `assets/`.
     pub staging: PathBuf,
+    /// Optional WGS84 center anchor retained in the layer sidecar.
+    pub georeference: Option<regia_asset::TerrainGeoreference>,
 }
 
 impl TerrainCreatePlan {
@@ -381,6 +387,17 @@ fn heightmap_size(path: &Path, format: HeightmapFormat) -> Result<(u32, u32), Te
 /// `terrain_create_bad_params` (the height range or the layer list),
 /// `terrain_create_bad_heightmap` (a missing, oversize or unreadable heightmap).
 pub fn plan(root: &Path, spec: &TerrainCreateSpec) -> Result<TerrainCreatePlan, TerrainCreateError> {
+    let geo_bad = |message| TerrainCreateError::new("terrain_georeference_bad_params", message);
+    if let Some(anchor) = spec.georeference {
+        anchor.validate().map_err(geo_bad)?;
+        if matches!(spec.source, HeightSource::Flat)
+            || spec.sample_layout != TerrainSampleLayout::VertexCentered
+        {
+            return Err(geo_bad(
+                "georeference requires a north-up DEM with vertex-centered samples".into(),
+            ));
+        }
+    }
     check_name(&spec.name, "the terrain name")?;
     let folder = assets_folder(&spec.folder)?;
     let dir = if folder.is_empty() {
@@ -484,10 +501,14 @@ pub fn plan(root: &Path, spec: &TerrainCreateSpec) -> Result<TerrainCreatePlan, 
             }
         }
     }
+    let altitude = spec.georeference.map_or(0.0, |anchor| anchor.altitude_m as f32);
     let layers = TerrainLayers {
         version: TERRAIN_LAYERS_FORMAT_VERSION,
         wetness_default: 0.0,
-        layers: names.iter().map(|n| layer_desc(n, spec.height_range)).collect(),
+        layers: names
+            .iter()
+            .map(|n| layer_desc(n, [min - altitude, max - altitude]))
+            .collect(),
         puddles: true,
     };
     layers
@@ -498,12 +519,15 @@ pub fn plan(root: &Path, spec: &TerrainCreateSpec) -> Result<TerrainCreatePlan, 
         TerrainSampleLayout::VertexCentered => (size - 1) as f32 * spec.cell_size,
         TerrainSampleLayout::CellCentered => size as f32 * spec.cell_size,
     };
+    if spec.georeference.is_some() && world_width > 20_000.0 {
+        return Err(geo_bad("georeferenced terrain must span at most 20 km".into()));
+    }
     let block = LevelTerrain {
         layers: format!("{dir}/{}.terrain.layers.ron", spec.name),
         map: format!("{dir}/{}", spec.name),
         world_width_m: Some(world_width),
         height_scale_m: max - min,
-        height_offset_m: min,
+        height_offset_m: min - altitude,
         sample_layout: spec.sample_layout,
         ..LevelTerrain::default()
     };
@@ -516,7 +540,8 @@ pub fn plan(root: &Path, spec: &TerrainCreateSpec) -> Result<TerrainCreatePlan, 
         dir,
         size,
         cell_size: spec.cell_size,
-        height_range: spec.height_range,
+        height_range: [min - altitude, max - altitude],
+        georeference: spec.georeference,
         layers,
         heightmap,
         detail,
@@ -710,10 +735,13 @@ pub fn run_create(
         let layer_path = staged.join(plan.layer_file_name());
         std::fs::write(&layer_path, sources.layers_ron.as_bytes()).map_err(|e| io(&layer_path, e))?;
         let map_id = AssetId::new_random();
-        let meta =
-            regia_asset::MetaSidecar::new(regia_asset_pipeline::terrain_cook::TERRAIN_IMPORTER, map_id)
-                .to_ron_string()
-                .map_err(|e| failed(e.to_string()))?;
+        let mut sidecar =
+            regia_asset::MetaSidecar::new(regia_asset_pipeline::terrain_cook::TERRAIN_IMPORTER, map_id);
+        if let Some(anchor) = plan.georeference {
+            let value = ron::to_string(&anchor).map_err(|e| failed(e.to_string()))?;
+            sidecar.settings = Some(format!("(georeference:{value})"));
+        }
+        let meta = sidecar.to_ron_string().map_err(|e| failed(e.to_string()))?;
         let meta_path = regia_asset::meta_path_for(&layer_path);
         std::fs::write(&meta_path, meta.as_bytes()).map_err(|e| io(&meta_path, e))?;
         for (name, bytes) in [
@@ -1136,6 +1164,10 @@ pub struct TerrainCreateDialog {
     pub big_endian: bool,
     /// The samples sit at cell centers ([`TerrainSampleLayout::CellCentered`], ADR-10079).
     pub cell_centered: bool,
+    /// Whether the source is a north-up, WGS84-anchored DEM.
+    pub georeferenced: bool,
+    /// Anchor latitude, longitude and ellipsoidal altitude.
+    pub geo_anchor: [f64; 3],
     /// The last result or error.
     pub message: String,
 }
@@ -1156,6 +1188,8 @@ impl Default for TerrainCreateDialog {
             heightmap: "assets/maps/heights.png".into(),
             big_endian: false,
             cell_centered: false,
+            georeferenced: false,
+            geo_anchor: [0.0; 3],
             message: String::new(),
         }
     }
@@ -1191,6 +1225,11 @@ impl TerrainCreateDialog {
             } else {
                 HeightSource::Flat
             },
+            georeference: self.georeferenced.then_some(regia_asset::TerrainGeoreference {
+                latitude_deg: self.geo_anchor[0],
+                longitude_deg: self.geo_anchor[1],
+                altitude_m: self.geo_anchor[2],
+            }),
             sample_layout: if self.cell_centered {
                 TerrainSampleLayout::CellCentered
             } else {
@@ -1355,6 +1394,14 @@ pub fn dialog_window(ctx: &egui::Context, world: &mut World) {
                 };
                 ui.weak(tr!("ed-terrain-create-m-m-flat", "{ $cell_size } m × { $cell_size } m, flat", cell_size = format!("{:.0}", cells as f32 * dialog.cell_size)));
             }
+            ui.checkbox(&mut dialog.georeferenced, tr!("ed-terrain-create-georeferenced", "Georeferenced north-up DEM (WGS84)"));
+            if dialog.georeferenced {
+                ui.label(tr!("ed-terrain-create-geo-center", "Grid center: latitude / longitude (degrees), ellipsoidal altitude (m)"));
+                for value in &mut dialog.geo_anchor {
+                    ui.add(egui::DragValue::new(value).speed(0.01));
+                }
+                ui.weak(tr!("ed-terrain-create-geo-range", "Square meter-spaced DEM; height range is absolute ellipsoidal elevation."));
+            }
             ui.separator();
             match &running {
                 Some((id, fraction)) => {
@@ -1473,6 +1520,12 @@ fn spec_from_params(params: &Value) -> Result<(TerrainCreateSpec, bool), Terrain
             layers,
             source,
             sample_layout,
+            georeference: params
+                .get("georeference")
+                .filter(|v| !v.is_null())
+                .map(|v| serde_json::from_value(v.clone()))
+                .transpose()
+                .map_err(|e| bad(format!("georeference: {e}")))?,
         },
         asynchronous,
     ))
@@ -1559,6 +1612,12 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                     kind: "array",
                     required: false,
                     description: "Layer names, bottom first (default grass, rock, dirt with starter content, else ground).",
+                },
+                ParamSchema {
+                    name: "georeference",
+                    kind: "object",
+                    required: false,
+                    description: "WGS84 grid center {latitude_deg, longitude_deg, altitude_m} for a north-up meter-spaced DEM.",
                 },
                 ParamSchema {
                     name: "heightmap",
@@ -2109,5 +2168,174 @@ mod tests {
         assert_eq!(flat_sample([-100.0, 100.0]), 32768);
         assert_eq!(flat_sample([10.0, 20.0]), 0);
         assert_eq!(flat_sample([-20.0, -10.0]), 65535);
+    }
+
+    /// KI-ED-050 (ADR-10191, ADR-13685): creating a terrain in an untitled level builds the
+    /// entity immediately, lets the user sculpt it, and preserves the entity and its unsaved
+    /// sculpt edits across Save As.
+    #[test]
+    fn untitled_level_terrain_builds_sculpts_and_survives_save_as() {
+        let root = project("terrain_create_untitled");
+        let mut world = World::new();
+        world.insert_resource(crate::agent_ext::EditorProject {
+            root: Some(root.clone()),
+        });
+        world.insert_resource(crate::level_io::OpenLevel {
+            id: regia_scene::level::LevelId::default(),
+            path: None,
+        });
+        world.insert_resource(LevelSettings::default());
+        world.insert_resource(UndoStack::new());
+
+        let made = created(&mut world, &spec("untitled_hills"));
+        let entity = made
+            .entity
+            .expect("terrain entity is built immediately in an untitled level");
+        assert!(
+            world
+                .get::<crate::terrain_tool::TerrainCookTarget>(entity)
+                .is_some(),
+            "untitled terrain gets a cook target"
+        );
+
+        let before = samples(&world, entity);
+        assert!(crate::terrain_tool::begin_stroke(
+            &mut world,
+            entity,
+            regia_core::math::Vec2::ZERO,
+            false
+        ));
+        crate::terrain_tool::end_stroke(&mut world);
+        crate::terrain_tool::pump(&mut world, true);
+        let sculpted = samples(&world, entity);
+        assert_ne!(
+            sculpted, before,
+            "the sculpt stroke modified the untitled terrain"
+        );
+
+        // Save As assigns a level path under `assets/maps/` and reloads open-level terrain state.
+        let saved_path = root.join("assets/maps/saved_from_untitled.level.ron");
+        world.resource_mut::<crate::level_io::OpenLevel>().path = Some(saved_path.clone());
+        crate::terrain_panel::load_open_level_terrain(&mut world);
+
+        assert!(
+            world.get_entity(entity).is_ok(),
+            "Save As keeps the sculpted untitled terrain entity alive"
+        );
+        assert_eq!(
+            samples(&world, entity),
+            sculpted,
+            "Save As keeps the unsaved sculpt edits"
+        );
+        let source = world
+            .get::<LevelTerrainSource>(entity)
+            .expect("level terrain source");
+        assert_eq!(source.level, "maps/saved_from_untitled.level.ron");
+        let edits = world.get::<regia_terrain::TerrainEdits>(entity).expect("edits");
+        assert!(
+            !edits.unsaved_tiles().is_empty(),
+            "unsaved tile dirty state survives Save As"
+        );
+        assert_eq!(
+            world.resource::<crate::terrain_panel::EditorLevelTerrain>().level,
+            Some(saved_path)
+        );
+        assert_eq!(
+            world
+                .resource::<crate::terrain_panel::EditorLevelTerrain>()
+                .entity,
+            Some(entity)
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod georeference_acceptance {
+    use super::*;
+
+    #[test]
+    fn georeference_generation_preserves_north_up_rows_and_publishes_its_anchor() {
+        let root = regia_test_utils::unique_temp_dir("georeferenced_terrain");
+        std::fs::create_dir_all(root.join("assets")).expect("assets");
+        let hf = Heightfield {
+            width: 129,
+            height: 129,
+            samples: (0..129)
+                .flat_map(|row| std::iter::repeat_n(row as u16, 129))
+                .collect(),
+        };
+        std::fs::write(
+            root.join("assets/dem.png"),
+            crate::terrain_panel::encode_png16(&hf).expect("png"),
+        )
+        .expect("write");
+        let anchor = regia_asset::TerrainGeoreference {
+            latitude_deg: 45.0,
+            longitude_deg: -73.0,
+            altitude_m: 20.0,
+        };
+        let spec = TerrainCreateSpec {
+            name: "anchored".into(),
+            size: None,
+            height_range: [10.0, 110.0],
+            georeference: Some(anchor),
+            source: HeightSource::Heightmap {
+                path: "assets/dem.png".into(),
+                endian: RawEndian::Little,
+            },
+            ..TerrainCreateSpec::default()
+        };
+        let plan = plan(&root, &spec).expect("plan");
+        assert_eq!(plan.block.height_offset_m, -10.0);
+        let sources = build_sources(&plan).expect("sources");
+        let generated = crate::terrain_panel::decode_png16(&sources.heightfield_png).expect("decode");
+        assert_eq!(
+            generated.samples, hf.samples,
+            "north-up rows stay in minimum-Z-first order"
+        );
+        let files = run_create(&plan, &|_| false, &|_, _| {}).expect("publish and cook");
+        assert!(files.cooked > 0);
+        let source = plan.target().join(plan.layer_file_name());
+        let sidecar = regia_asset::MetaSidecar::from_ron(
+            &std::fs::read(regia_asset::meta_path_for(&source)).expect("meta"),
+        )
+        .expect("parse meta");
+        assert_eq!(
+            regia_asset::terrain_georeference(sidecar.settings.as_deref()).expect("anchor"),
+            Some(anchor)
+        );
+        let anchored_hash = regia_asset_pipeline::terrain_cook::terrain_settings_hash(&source).expect("hash");
+        let mut local = sidecar;
+        local.settings = None;
+        std::fs::write(
+            regia_asset::meta_path_for(&source),
+            local.to_ron_string().expect("meta"),
+        )
+        .expect("write");
+        assert_ne!(
+            anchored_hash,
+            regia_asset_pipeline::terrain_cook::terrain_settings_hash(&source).expect("local hash")
+        );
+        std::fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    #[test]
+    fn georeference_generation_rejects_flat_sources_before_creating_files() {
+        let root = regia_test_utils::unique_temp_dir("georeferenced_refusal");
+        let spec = TerrainCreateSpec {
+            georeference: Some(regia_asset::TerrainGeoreference {
+                latitude_deg: 0.0,
+                longitude_deg: 0.0,
+                altitude_m: 0.0,
+            }),
+            ..TerrainCreateSpec::default()
+        };
+        assert_eq!(
+            plan(&root, &spec).expect_err("flat source").code,
+            "terrain_georeference_bad_params"
+        );
+        assert!(!root.join("assets").exists());
+        std::fs::remove_dir_all(root).expect("cleanup");
     }
 }

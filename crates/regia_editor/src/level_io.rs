@@ -27,6 +27,7 @@ pub struct OpenLevel {
 /// `bake_level_changed` (`crate::capture_bake::cancel_for_level_change`).
 pub fn reset_edit_state(world: &mut World) {
     crate::capture_bake::cancel_for_level_change(world);
+    crate::seq_curve_panel::clear_preview_players(world);
     crate::activity_panel::retain_commands(world);
     world.insert_resource(crate::command::UndoStack::new());
     // `Err` only for a game's mesh, which is not the editor's to drop.
@@ -37,7 +38,18 @@ pub fn reset_edit_state(world: &mut World) {
 }
 
 /// Creates a fresh untitled level in `world` (unloading the current one) and returns its state.
+/// The editor-only sequence previews of the previous level close with it
+/// (`crate::seq_curve_panel::clear_preview_players`).
 pub fn new_level(world: &mut World) -> OpenLevel {
+    let open = new_level_keeping_documents(world);
+    crate::seq_curve_panel::clear_preview_players(world);
+    open
+}
+
+/// [`new_level`] that leaves the editor documents living in the edit world open (the sequence
+/// players the Sequence Curves panel opened). Prefab mode swaps levels under them and keeps them
+/// out of the stash, so a preview close there would drop an open document.
+pub(crate) fn new_level_keeping_documents(world: &mut World) -> OpenLevel {
     let id = LevelId(Guid::new_random());
     // The `Replace` open below unloads the current level itself. An unload here first would make
     // the manager promote a level opened beside the host to current, and the open would then
@@ -76,6 +88,7 @@ pub fn open_level_file(world: &mut World, path: &Path) -> Result<OpenLevel, Stri
     open_level(world, id, LoadMode::Replace).map_err(|e| format!("{}", e))?;
     // The replace unloaded every other level. Session frames are not level members (ADR-10467).
     reap_unloaded_beside_sessions(world);
+    crate::seq_curve_panel::clear_preview_players(world);
     // From here on the edits to this level feed its dirty set (spec 37 § 3.4, ADR-7203).
     crate::level_dirty::begin_tracking(world, id, path);
     // The per-document feed starts from what is open now (ADR-7792).
@@ -145,12 +158,29 @@ pub fn free_untitled_level_path(dir: &Path) -> PathBuf {
 /// # Errors
 /// When the snapshot or the write fails.
 pub fn save_level_file(world: &mut World, open: &OpenLevel, path: &Path) -> Result<(), String> {
+    crate::viewport::gizmo_drag::LevelGizmoDrag::cancel_preview(world);
     // Runtime spawns (`scene.spawn`) join the open level before it is written (ADR-7382).
     adopt_runtime_spawns(world, open.id);
     // A level variant saves only its differences from the base (ADR-7823).
     if regia_scene::level_variant::is_level_variant_path(path) {
         return crate::level_variant::save_variant(world, open, path);
     }
+    // Capture the dirty set before the stamp so an entity that already has a
+    // CreationOrdinal is not rewritten just because the stamp ran (spec 37 § 3.4, ADR-7203).
+    // Entities that receive an ordinal on this save are added after the snapshot: the feed
+    // already ran, and restarting tracking moves the cursor past those inserts.
+    let dir_dirty = if is_level_dir(path) {
+        crate::level_dirty::dirty_set_for_save(world, open.id, path)
+    } else {
+        None
+    };
+    let stamped = if dir_dirty.is_some() {
+        crate::outliner_columns::guids_missing_creation_ordinal(world, open.id)
+    } else {
+        std::collections::BTreeSet::new()
+    };
+    // The Outliner's creation order is saved with the entities (scene format v16, ADR-12507).
+    crate::outliner_columns::stamp_creation_ordinals(world, open.id);
     // A running sequence preview's values never reach the file (ADR-9710).
     let mut level =
         crate::seq_tracks::with_preview_lifted(world, |world| snapshot_saved_level(world, open.id))
@@ -160,8 +190,21 @@ pub fn save_level_file(world: &mut World, open: &OpenLevel, path: &Path) -> Resu
     if is_level_dir(path) {
         // Only the editor's dirty set is written when the tracking is complete for this
         // directory; otherwise every entity file whose bytes changed (spec 37 § 3.4, ADR-7203).
-        match crate::level_dirty::dirty_set_for_save(world, open.id, path) {
-            Some(dirty) => regia_scene::level_dir::write_level_dir_dirty(path, &level.scene, &dirty),
+        // Empty outliner folders live in session state rather than an undo-tracked resource, so
+        // include the header whenever its saved `LevelFolders` differs from disk (ADR-12507).
+        match dir_dirty {
+            Some(mut dirty) => {
+                // Only guids the snapshot still contains. A dirty guid absent from the
+                // scene deletes its file, so a stamped entity the snapshot does not write
+                // must stay out of the set.
+                let saved: std::collections::BTreeSet<Guid> =
+                    level.scene.entities.iter().map(|entity| entity.guid).collect();
+                dirty.entities.extend(stamped.intersection(&saved).copied());
+                if !dirty.header && header_folders_changed(path, &level.scene) {
+                    dirty.header = true;
+                }
+                regia_scene::level_dir::write_level_dir_dirty(path, &level.scene, &dirty)
+            }
             None => regia_scene::level_dir::write_level_dir(path, &level.scene),
         }
         .map_err(|e| format!("{e}"))?;
@@ -187,6 +230,34 @@ pub fn save_level_file(world: &mut World, open: &OpenLevel, path: &Path) -> Resu
     }
     restart_tracking_after_save(world, open, path);
     Ok(())
+}
+
+/// Whether `scene`'s saved [`regia_scene::level_folders::LevelFolders`] differs from the
+/// `level.ron` header on disk under `path` (or the header cannot be read or parsed).
+fn header_folders_changed(path: &Path, scene: &regia_scene::prelude::SceneFile) -> bool {
+    let want = match regia_scene::level_folders::LevelFolders::from_scene(scene) {
+        None => None,
+        Some(Ok(folders)) => Some(folders),
+        Some(Err(_)) => return true,
+    };
+    let header_path = path.join(regia_scene::level_dir::HEADER_FILE);
+    let Ok(text) = std::fs::read_to_string(&header_path) else {
+        return true;
+    };
+    let Ok(header) = regia_scene::level_dir::parse_header(&header_path, &text) else {
+        return true;
+    };
+    let on_disk = match header
+        .resources
+        .get(regia_scene::level_folders::LEVEL_FOLDERS_PATH)
+    {
+        None => None,
+        Some(raw) => match ron::from_str::<regia_scene::level_folders::LevelFolders>(raw.get_ron()) {
+            Ok(folders) => Some(folders),
+            Err(_) => return true,
+        },
+    };
+    want != on_disk
 }
 
 /// The layers of `open` stored in their own files when `path` is its own path.
@@ -273,7 +344,8 @@ fn restart_tracking_after_save(world: &mut World, open: &OpenLevel, path: &Path)
 }
 
 /// The level as it is saved: [`snapshot_level`] without the `EditorOnly` and `GltfEditorOnly`
-/// entities and their descendants (`specs/19` § 1, [`crate::editor_only`]).
+/// entities and their descendants (`specs/19` § 1, [`crate::editor_only`]), with the Outliner's
+/// empty folders ([`crate::outliner_folders::keep_saved_folders`], scene format v16).
 ///
 /// Roots of a level opened beside the host that hang under that open's session frame are detached
 /// for the snapshot and reattached after it, including when the snapshot fails, so the file keeps
@@ -290,6 +362,7 @@ pub fn snapshot_saved_level(
     reattach_beside_roots(world, &detached);
     let mut level = result?;
     crate::editor_only::strip_scene(world, &mut level.scene);
+    crate::outliner_folders::keep_saved_folders(world, &mut level.scene);
     Ok(level)
 }
 
@@ -319,6 +392,7 @@ pub fn save_level_and_terrain(
     let saved = crate::terrain_tool::save_terrain_files(world, path)?;
     // The save trigger of the asset validators: a queue insert; the run happens on a later tick.
     crate::save_validation::note_saved(world, path);
+    crate::extension::events::level_saved(world, path);
     Ok(saved)
 }
 
@@ -718,14 +792,19 @@ fn suppress_inline_copy(
     (Vec::new(), hidden)
 }
 
-/// When the host places `opened` exactly once, inline, parent that level's roots under a frame at
-/// the placement's world transform. Any other count leaves the level at its own coordinates.
-fn attach_beside_placement(world: &mut World, host: LevelId, opened: LevelId) {
-    let placements = inline_host_placements(world, host, opened);
-    let [instance] = placements.as_slice() else {
+/// Parents `opened`'s roots under a frame at `instance`'s world transform: the host's one inline
+/// placement of that level, or the one the open named. `None` leaves the level at its own
+/// coordinates. With a frame, every one of `placements` (the host's inline placements of the
+/// level) has its inline copy held back for the session, so no copy draws beside the open level.
+fn attach_beside_placement(
+    world: &mut World,
+    instance: Option<Entity>,
+    placements: &[Entity],
+    opened: LevelId,
+) {
+    let Some(instance) = instance else {
         return;
     };
-    let instance = *instance;
     let affine = crate::hierarchy_ops::world_affine(world, instance);
     let roots = opened_level_roots(world, opened);
     let frame = world
@@ -740,7 +819,18 @@ fn attach_beside_placement(world: &mut World, host: LevelId, opened: LevelId) {
             entity.insert(ChildOf(frame));
         }
     }
-    let (suppressed, hidden) = suppress_inline_copy(world, instance, opened);
+    let mut suppressed = Vec::new();
+    let mut hidden = Vec::new();
+    let held_back = if placements.contains(&instance) {
+        placements.to_vec()
+    } else {
+        vec![instance]
+    };
+    for placement in held_back {
+        let (held, covered) = suppress_inline_copy(world, placement, opened);
+        suppressed.extend(held);
+        hidden.extend(covered);
+    }
     let mut sessions = world.remove_resource::<BesideLevelSessions>().unwrap_or_default();
     sessions.sessions.insert(
         opened,
@@ -1090,6 +1180,32 @@ fn reattach_beside_roots(world: &mut World, detached: &[(Entity, Entity)]) {
 /// # Errors
 /// `no_host_level`, `level_already_open`, or the reader's reason when the level cannot be read.
 pub fn open_level_document(world: &mut World, path: &Path) -> Result<LevelDocument, LevelsError> {
+    open_level_document_at(world, path, None).map(|(document, _)| document)
+}
+
+/// What an open beside the host did with the host's inline placements of the opened level.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BesidePlacements {
+    /// Guids of the host's inline placements of the level, in entity order.
+    pub placements: Vec<Guid>,
+    /// The placement whose world transform frames the level, if any.
+    pub framed_at: Option<Guid>,
+}
+
+/// [`open_level_document`], with `placement` naming which of the host's inline placements of
+/// the level frames it. `None` frames at the one placement when there is exactly one, and
+/// otherwise leaves the level at its own coordinates. A named placement frames the level even
+/// when the host places it more than once; while the level is open every inline copy of it is
+/// held back, as the one copy is when the host places it once.
+///
+/// # Errors
+/// As [`open_level_document`], plus `placement_not_found` when `placement` is not one of the
+/// host's inline placements of the level. That refusal leaves nothing open.
+pub fn open_level_document_at(
+    world: &mut World,
+    path: &Path,
+    placement: Option<Guid>,
+) -> Result<(LevelDocument, BesidePlacements), LevelsError> {
     sync_open_levels(world);
     let host = world
         .get_resource::<OpenLevel>()
@@ -1121,7 +1237,43 @@ pub fn open_level_document(world: &mut World, path: &Path) -> Result<LevelDocume
     // One inline placement: the spawn's roots will hang under a frame at that placement's
     // world transform, which already includes the host's floating-origin shift. Leave the
     // roots in file meters or the offset is applied twice (ADR-10522).
-    let beside_frame = inline_host_placements(world, host, id).len() == 1;
+    let placements = inline_host_placements(world, host, id);
+    let placement_guids: Vec<Guid> = placements
+        .iter()
+        .filter_map(|entity| {
+            world
+                .get::<regia_scene::prelude::EntityGuid>(*entity)
+                .map(|g| g.0)
+        })
+        .collect();
+    let frame_at = match placement {
+        Some(wanted) => Some(
+            placements
+                .iter()
+                .copied()
+                .find(|entity| {
+                    world
+                        .get::<regia_scene::prelude::EntityGuid>(*entity)
+                        .is_some_and(|g| g.0 == wanted)
+                })
+                .ok_or_else(|| {
+                    LevelsError::new(
+                        "placement_not_found",
+                        format!(
+                            "{wanted} is not an inline placement of {} in the host level",
+                            path.display()
+                        ),
+                    )
+                })?,
+        ),
+        None => match placements.as_slice() {
+            [only] => Some(*only),
+            _ => None,
+        },
+    };
+    let framed_at =
+        frame_at.and_then(|entity| world.get::<regia_scene::prelude::EntityGuid>(entity).map(|g| g.0));
+    let beside_frame = frame_at.is_some();
     if beside_frame {
         world
             .get_resource_or_insert_with(regia_scene::level::UnshiftedLevelSpawn::default)
@@ -1138,14 +1290,20 @@ pub fn open_level_document(world: &mut World, path: &Path) -> Result<LevelDocume
         model.extra.push((id, path.to_path_buf()));
         model.separated.insert(id, separated_on_disk(path));
     }
-    attach_beside_placement(world, host, id);
+    attach_beside_placement(world, frame_at, &placements, id);
     crate::level_dirty::resync_documents(world);
-    Ok(LevelDocument {
-        id: id.0.as_u128(),
-        level: id,
-        path: Some(path.to_path_buf()),
-        kind: DocumentKind::Level,
-    })
+    Ok((
+        LevelDocument {
+            id: id.0.as_u128(),
+            level: id,
+            path: Some(path.to_path_buf()),
+            kind: DocumentKind::Level,
+        },
+        BesidePlacements {
+            placements: placement_guids,
+            framed_at,
+        },
+    ))
 }
 
 /// Whether any document of `level` has unsaved edits.
@@ -1252,6 +1410,7 @@ fn level_text_for_save(world: &mut World, level: LevelId, host: bool) -> Result<
     if host {
         adopt_runtime_spawns(world, level);
     }
+    crate::outliner_columns::stamp_creation_ordinals(world, level);
     let mut snapshot =
         crate::seq_tracks::with_preview_lifted(world, |world| snapshot_saved_level(world, level))
             .map_err(|e| LevelsError::new("level_invalid", e.to_string()))?;
@@ -1269,6 +1428,7 @@ fn level_text_for_save(world: &mut World, level: LevelId, host: bool) -> Result<
 /// `prefab_in_place` / `prefab_open` while a prefab is open, `document_unknown`,
 /// `level_untitled`, or a write error (`level_io_error`).
 pub fn save_level_document(world: &mut World, document: u128) -> Result<Vec<PathBuf>, LevelsError> {
+    crate::viewport::gizmo_drag::LevelGizmoDrag::cancel_preview(world);
     // A prefab open (in place or on its own): the world holds the session, not the level.
     if let Some((reason, refusal)) = crate::prefab_edit::level_save_refusal_reason(world) {
         return Err(LevelsError::new(reason, refusal));
@@ -1324,6 +1484,7 @@ pub fn save_level_document(world: &mut World, document: u128) -> Result<Vec<Path
         stack.mark_saved();
     }
     crate::level_dirty::resync_documents(world);
+    crate::extension::events::level_saved(world, &path);
     Ok(written)
 }
 
@@ -1534,6 +1695,178 @@ mod tests {
         assert!(reopened.path.is_some());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn empty_folders_and_creation_order_survive_a_save_and_reopen() {
+        let (mut app, dir) = app_with_scene();
+        let open = OpenLevel {
+            id: app.world().resource::<LevelManager>().current().expect("level"),
+            path: None,
+        };
+        let world = app.world_mut();
+        world.spawn((
+            regia_scene::prelude::Name::new("Added"),
+            regia_scene::prelude::Transform::default(),
+            regia_scene::prelude::LevelMember::from_level(open.id),
+            regia_scene::prelude::EntityGuid(Guid::new_random()),
+        ));
+        crate::outliner_folders::create_folder(world, "Empty/Inner").expect("folder");
+        let path = dir.join("folders.level.ron");
+        save_level_file(world, &open, &path).expect("save");
+
+        let mut other = regia_app::App::new();
+        other.add_plugins(regia_scene::ScenePlugin);
+        open_level_file(other.world_mut(), &path).expect("reopen");
+        let reopened = other.world_mut();
+        assert!(
+            crate::outliner_folders::all_folders(reopened).contains("Empty/Inner"),
+            "the empty folder is back"
+        );
+        let mut ordinals = std::collections::BTreeMap::new();
+        let mut query = reopened.query::<(
+            &regia_scene::prelude::Name,
+            &regia_scene::components::CreationOrdinal,
+        )>();
+        for (name, ordinal) in query.iter(reopened) {
+            ordinals.insert(name.as_str().to_string(), ordinal.0);
+        }
+        let origin = ordinals.get("Origin").copied().expect("Origin stamped");
+        let added = ordinals.get("Added").copied().expect("Added stamped");
+        assert!(
+            origin < added,
+            "made first sorts first after reload: {ordinals:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn empty_folders_survive_tracked_level_dir_save_and_reopen() {
+        let root = regia_test_utils::unique_temp_dir("level-dir-empty-folders");
+        let level_dir = root.join("forest.level.d");
+        let initial_text = format!(
+            r#"SceneFile(format_version: {v}, entities: [
+                (guid: "8b6f2a11-0000-4000-8000-000000000001", name: "Origin",
+                 components: {{ "regia_scene::transform::Transform": () }}),
+            ], resources: {{}})"#,
+            v = regia_scene::format::SCENE_FORMAT_VERSION,
+        );
+        let initial = regia_scene::prelude::SceneFile::from_ron_str(&initial_text).expect("scene");
+        regia_scene::level_dir::write_level_dir(&level_dir, &initial).expect("write initial");
+
+        let mut app = regia_app::App::new();
+        app.add_plugins(regia_scene::ScenePlugin);
+        app.insert_resource(crate::command::UndoStack::new());
+        let open = open_level_file(app.world_mut(), &level_dir).expect("open");
+        assert!(
+            app.world()
+                .resource::<crate::level_dirty::LevelDirtyFeed>()
+                .tracks(open.id, &level_dir),
+            "open_level_file begins dirty tracking on the directory level"
+        );
+
+        crate::outliner_folders::create_folder(app.world_mut(), "Scratch").expect("create folder");
+        // An undo-driven feed pass between folder creation and save must not lose the folder.
+        app.world_mut()
+            .resource_mut::<crate::command::UndoStack>()
+            .mark_dirty();
+        crate::level_dirty::feed_on_history_change(app.world_mut());
+
+        // Origin has no CreationOrdinal on disk. Saving a second entity must still write
+        // Origin's ordinal: the stamp runs after the dirty feed, and a tracked save that
+        // skips Origin leaves the ordinal in memory only.
+        let lamp_guid = Guid::from_u128(0x8b6f_2a11_0000_4000_8000_0000_0000_0002);
+        app.world_mut().spawn((
+            regia_scene::prelude::Name::new("Lamp"),
+            regia_scene::prelude::Transform::default(),
+            regia_scene::prelude::LevelMember::from_level(open.id),
+            regia_scene::prelude::EntityGuid(lamp_guid),
+        ));
+
+        save_level_file(app.world_mut(), &open, &level_dir).expect("save");
+        let header_path = level_dir.join(regia_scene::level_dir::HEADER_FILE);
+        let header_text = std::fs::read_to_string(&header_path).expect("read level.ron");
+        assert!(
+            header_text.contains("Scratch"),
+            "level.ron must contain the empty folder after tracked save: {header_text}"
+        );
+        let origin_guid = Guid::from_u128(0x8b6f_2a11_0000_4000_8000_0000_0000_0001);
+        let origin_file = level_dir.join(regia_scene::level_dir::entity_rel_path(origin_guid));
+        let origin_text = std::fs::read_to_string(&origin_file).expect("origin entity file");
+        assert!(
+            origin_text.contains("CreationOrdinal"),
+            "Origin's creation ordinal is on disk after a tracked save of another entity: {origin_text}"
+        );
+        let lamp_file = level_dir.join(regia_scene::level_dir::entity_rel_path(lamp_guid));
+        let lamp_text = std::fs::read_to_string(&lamp_file).expect("lamp entity file");
+        assert!(
+            lamp_text.contains("CreationOrdinal"),
+            "the entity saved in the same pass is stamped: {lamp_text}"
+        );
+
+        let mut reopened = regia_app::App::new();
+        reopened.add_plugins(regia_scene::ScenePlugin);
+        reopened.insert_resource(crate::command::UndoStack::new());
+        let open2 = open_level_file(reopened.world_mut(), &level_dir).expect("reopen");
+        assert!(
+            crate::outliner_folders::all_folders(reopened.world()).contains("Scratch"),
+            "empty folder survives tracked .level.d save and reopen"
+        );
+        let mut ordinals = std::collections::BTreeMap::new();
+        {
+            let world = reopened.world_mut();
+            let mut query = world.query::<(
+                &regia_scene::prelude::Name,
+                &regia_scene::components::CreationOrdinal,
+            )>();
+            for (name, ordinal) in query.iter(world) {
+                ordinals.insert(name.as_str().to_string(), ordinal.0);
+            }
+        }
+        let origin = ordinals
+            .get("Origin")
+            .copied()
+            .expect("Origin ordinal after reopen");
+        let lamp = ordinals.get("Lamp").copied().expect("Lamp ordinal after reopen");
+        assert!(
+            origin < lamp,
+            "the entity that was already in the level sorts before the one saved with it: {ordinals:?}"
+        );
+
+        // Renaming and deleting empty folders on subsequent tracked saves update level.ron too.
+        crate::outliner_folders::rename_folder(reopened.world_mut(), "Scratch", "Archive").expect("rename");
+        crate::outliner_folders::create_folder(reopened.world_mut(), "Extra/Inner").expect("create nested");
+        save_level_file(reopened.world_mut(), &open2, &level_dir).expect("save renamed");
+        let header_text = std::fs::read_to_string(&header_path).expect("read level.ron 2");
+        assert!(
+            header_text.contains("Archive")
+                && header_text.contains("Extra/Inner")
+                && !header_text.contains("Scratch"),
+            "level.ron must reflect renamed and added empty folders: {header_text}"
+        );
+
+        crate::outliner_folders::delete_folder(reopened.world_mut(), "Archive").expect("delete 1");
+        crate::outliner_folders::delete_folder(reopened.world_mut(), "Extra/Inner").expect("delete 2");
+        save_level_file(reopened.world_mut(), &open2, &level_dir).expect("save cleared");
+        let header_text = std::fs::read_to_string(&header_path).expect("read level.ron 3");
+        assert!(
+            !header_text.contains("Archive")
+                && !header_text.contains("Extra")
+                && !header_text.contains("LevelFolders"),
+            "level.ron drops LevelFolders once all empty folders are deleted: {header_text}"
+        );
+
+        let mut final_app = regia_app::App::new();
+        final_app.add_plugins(regia_scene::ScenePlugin);
+        open_level_file(final_app.world_mut(), &level_dir).expect("reopen cleared");
+        assert!(
+            crate::outliner_folders::all_folders(final_app.world()).is_empty(),
+            "deleted empty folders stay gone on reopen: {:?}",
+            crate::outliner_folders::all_folders(final_app.world())
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -1826,6 +2159,188 @@ mod tests {
             "an unplaced level opens where its file puts it",
         );
         assert_eq!(world.query::<&BesideLevelFrame>().iter(world).count(), 0);
+    }
+
+    /// The host and the beside level on disk, the host open, the beside level not yet open.
+    fn host_with_beside_file(
+        tag: &str,
+        host_records: &str,
+        beside_records: &str,
+    ) -> (regia_app::App, regia_test_utils::TempDir, std::path::PathBuf) {
+        let root = regia_test_utils::TempDir::new(tag);
+        let assets = root.join("assets");
+        std::fs::create_dir_all(&assets).expect("assets");
+        let host = assets.join("host.level.ron");
+        let beside = assets.join("beside.level.ron");
+        write_level(&host, HOST_ID, host_records);
+        write_level(&beside, BESIDE_ID, beside_records);
+        let mut app = regia_app::App::new();
+        app.add_plugins(regia_scene::ScenePlugin);
+        let open = open_level_file(app.world_mut(), &host).expect("open host");
+        app.world_mut().insert_resource(open);
+        (app, root, beside)
+    }
+
+    fn levels_open(
+        world: &mut World,
+        params: &serde_json::Value,
+    ) -> Result<serde_json::Value, regia_agent::protocol::RpcError> {
+        let (_, handler) = crate::layers_panel::methods()
+            .into_iter()
+            .find(|(schema, _)| schema.name == "editor.levels_open")
+            .expect("editor.levels_open is registered");
+        handler(world, params)
+    }
+
+    /// PO-237: the agent's beside-open answer says how many inline placements of the level the
+    /// host has and which one, if any, the level was framed at; `placement` picks one of many.
+    #[test]
+    fn po_237_the_beside_open_answer_reports_the_host_placements() {
+        let guid = |id: u128| Guid::from_u128(id).to_string();
+        let beside = level_record(MARKER, "marker", None, (0.0, 0.0, 0.0), "");
+        // (tag, host placements RON, picked placement, expected count, expected framing, expected origin)
+        type Case = (&'static str, String, Option<u128>, usize, Option<u128>, Vec3);
+        let cases: [Case; 4] = [
+            (
+                "po237-none",
+                level_record(0x8210_0003, "host_thing", None, (0.0, 0.0, 0.0), ""),
+                None,
+                0,
+                None,
+                Vec3::ZERO,
+            ),
+            (
+                "po237-one",
+                placement_record(PLACEMENT, (100.0, 0.0, 40.0)),
+                None,
+                1,
+                Some(PLACEMENT),
+                Vec3::new(100.0, 0.0, 40.0),
+            ),
+            (
+                "po237-two",
+                format!(
+                    "{}{}",
+                    placement_record(PLACEMENT, (100.0, 0.0, 40.0)),
+                    placement_record(PLACEMENT_2, (3.0, 0.0, 0.0))
+                ),
+                None,
+                2,
+                None,
+                Vec3::ZERO,
+            ),
+            (
+                "po237-two-pick",
+                format!(
+                    "{}{}",
+                    placement_record(PLACEMENT, (100.0, 0.0, 40.0)),
+                    placement_record(PLACEMENT_2, (3.0, 0.0, 0.0))
+                ),
+                Some(PLACEMENT_2),
+                2,
+                Some(PLACEMENT_2),
+                Vec3::new(3.0, 0.0, 0.0),
+            ),
+        ];
+        for (tag, host, pick, count, framed, at) in cases {
+            let (mut app, _root, beside_path) = host_with_beside_file(tag, &host, &beside);
+            let world = app.world_mut();
+            let mut params = serde_json::json!({ "op": "open", "path": beside_path.display().to_string() });
+            if let Some(pick) = pick {
+                params["placement"] = serde_json::json!(guid(pick));
+            }
+            let out = levels_open(world, &params).unwrap_or_else(|e| panic!("{tag}: open: {e:?}"));
+            // The open answer reports the placement count alongside the document list.
+            assert_eq!(
+                out["opened"]["placements"],
+                serde_json::json!(count),
+                "{tag}: the answer counts the host's inline placements: {out}"
+            );
+            assert_eq!(
+                out["opened"]["framed_at"],
+                framed.map_or(serde_json::Value::Null, |id| serde_json::json!(guid(id))),
+                "{tag}: the answer names the placement the level was framed at: {out}"
+            );
+            assert_eq!(
+                out["opened"]["level"],
+                serde_json::json!(guid(BESIDE_ID)),
+                "{tag}: {out}"
+            );
+            let reported = out["opened"]["placement_guids"]
+                .as_array()
+                .expect("placement guids");
+            assert_eq!(reported.len(), count, "{tag}: every placement is listed");
+            let expected: Vec<u128> = [PLACEMENT, PLACEMENT_2].into_iter().take(count).collect();
+            for id in &expected {
+                assert!(
+                    reported.contains(&serde_json::json!(guid(*id))),
+                    "{tag}: missing {id}"
+                );
+            }
+            let marker = entity_by_guid(world, MARKER);
+            assert_near(world_translation(world, marker), at, tag);
+            if framed.is_some() {
+                for id in &expected {
+                    let entity = entity_by_guid(world, *id);
+                    assert!(
+                        world
+                            .get::<regia_scene::placed::PlacedFillStandIn>(entity)
+                            .is_some(),
+                        "{tag}: every inline placement stays suppressed while framed open"
+                    );
+                }
+            }
+            levels_open(
+                world,
+                &serde_json::json!({ "op": "close", "level": guid(BESIDE_ID), "discard": true }),
+            )
+            .expect("close the beside document");
+            for id in expected {
+                let entity = entity_by_guid(world, id);
+                assert!(
+                    world
+                        .get::<regia_scene::placed::PlacedFillStandIn>(entity)
+                        .is_none(),
+                    "{tag}: closing releases every inline placement for its next fill"
+                );
+            }
+            assert_eq!(world.query::<&BesideLevelFrame>().iter(world).count(), 0);
+        }
+
+        let host = format!(
+            "{}{}",
+            placement_record(PLACEMENT, (100.0, 0.0, 40.0)),
+            placement_record(PLACEMENT_2, (3.0, 0.0, 0.0))
+        );
+        let (mut app, _root, beside_path) = host_with_beside_file("po237-unknown", &host, &beside);
+        let world = app.world_mut();
+        let err = levels_open(
+            world,
+            &serde_json::json!({
+                "op": "open",
+                "path": beside_path.display().to_string(),
+                "placement": guid(0x8210_0099),
+            }),
+        )
+        .expect_err("a placement that is not an inline placement of the level is refused");
+        assert_eq!(
+            err.data.as_ref().and_then(|d| d["code"].as_str()),
+            Some("placement_not_found"),
+            "{err:?}"
+        );
+        let listed = levels_open(world, &serde_json::json!({})).expect("list");
+        assert_eq!(
+            listed["documents"].as_array().map(Vec::len),
+            Some(1),
+            "the refused open leaves only the host open: {listed}"
+        );
+        assert!(
+            world
+                .query::<&regia_scene::prelude::EntityGuid>()
+                .iter(world)
+                .all(|g| g.0 != Guid::from_u128(MARKER)),
+            "the refused open spawns nothing"
+        );
     }
 
     /// The open inserts `PlacedSpawned { entities: 0 }` so the inline fill skips the instance.

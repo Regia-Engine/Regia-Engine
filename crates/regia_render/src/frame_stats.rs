@@ -1013,16 +1013,41 @@ impl FrameDrawCounts {
     }
 }
 
-/// One draw call a frame-debugger capture recorded (ADR-8224): the pass it belongs to, what the
-/// draw loop bound for it, and its counts. Recorded only on the main-view frame an armed pass
+/// Where a draw's target image sits relative to the public [`crate::GraphSlot`] extension
+/// checkpoints (ADR-11559).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DrawTargetSlot {
+    /// The public extension slot immediately before this draw's pass (`None` before
+    /// `after_opaque`).
+    pub after_slot: Option<&'static str>,
+    /// The public extension slot immediately after this draw's pass (`None` after `overlay`).
+    pub before_slot: Option<&'static str>,
+    /// True when the draw writes an intermediate image (such as `shadow_cascade_0`..`3`,
+    /// `shadow_atlas`, `depth`, `msaa_depth`, `vis_material_depth`, `subsurface_light`,
+    /// `subsurface_albedo`, `hdr_color`, `msaa_color`, `glass_front_transmittance`,
+    /// `glass_front_depth`, `oit_accum`, `oit_revealage`) rather than only the final display
+    /// `output`.
+    pub intermediate: bool,
+}
+
+/// One draw call a frame-debugger capture recorded (ADR-8224, ADR-11559): its stable identity,
+/// the pass it belongs to, what the draw loop bound for it, its target attachments between the
+/// public extension slots, and its counts. Recorded only on the main-view frame an armed pass
 /// capture copies ([`crate::frame_capture::PassCaptureRequest`]) and only by the draw loops that
 /// name their pass ([`DRAW_RECORD_PASSES`]); every other frame records nothing.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DrawRecord {
-    /// The frame graph node the draw belongs to (`forward`, `depth_prepass`, `shadows`).
+    /// Stable 64-bit identity of this draw within a frame (ADR-11559): deterministic across
+    /// captures of the same scene and independent of frame index or array position. Derived with
+    /// BLAKE3 from pass, counted bucket, target, target attachment list, pipeline, mesh/material
+    /// keys, sorted object keys, indirect flag, and per-key occurrence within the frame. Zero only
+    /// before [`assign_draw_identities`] has run.
+    pub identity: u64,
+    /// The frame graph node the draw belongs to (`shadows`, `depth_prepass`,
+    /// `visbuffer_resolve`, `subsurface_draws`, `forward`, `oit_accum`).
     pub pass: &'static str,
-    /// The [`FrameDrawCounts`] pass that counted it (`opaque`, `translucent`, `depth_prepass`,
-    /// `shadow`).
+    /// The [`FrameDrawCounts`] pass that counted it (`shadow`, `depth_prepass`,
+    /// `visbuffer_resolve`, `opaque`, `translucent`).
     pub counted: &'static str,
     /// What the draw loop bound as its pipeline, named by the loop (`standard`, `mask`,
     /// `material_graph`, `lightmap`, ...); `unnamed` when the loop bound one without a name.
@@ -1032,7 +1057,7 @@ pub struct DrawRecord {
     /// The material cache key (`FrameMesh::material_key`), when the loop knows it.
     pub material: Option<u64>,
     /// Object keys (`FrameMesh::object_key`) the draw drew: one for a direct draw, every member
-    /// of a GPU-driven batch for an instanced indirect draw. For the runtime and editor
+    /// of a GPU-driven or instanced batch for an instanced draw. For the runtime and editor
     /// extraction a mesh entity's object key is its `Entity::to_bits`.
     pub objects: Vec<u64>,
     /// Vertices of a non-indexed draw.
@@ -1044,17 +1069,177 @@ pub struct DrawRecord {
     pub instance_count: Option<u32>,
     /// The counts come from a GPU buffer (`draw_indexed_indirect`, multi-draw).
     pub indirect: bool,
-    /// The color (or, for a depth-only pass, depth) target the pass draws into (`hdr_color`,
-    /// `msaa_color`, `output`, `depth`, `shadow_atlas`).
+    /// The primary color (or, for a depth-only pass, depth) target image the pass draws into
+    /// (`shadow_cascade_0`..`shadow_cascade_3`, `shadow_cascade_0_static`..`shadow_cascade_3_static`,
+    /// `shadow_atlas`, `depth`, `msaa_depth`, `vis_material_depth`, `hdr_color`, `msaa_color`,
+    /// `glass_front_transmittance`, `oit_accum`, `output`).
     pub target: &'static str,
+    /// Every attachment image the draw's render pass writes into, in attachment order (color
+    /// attachments, then the resolve image when the pass resolves, then depth when stored),
+    /// naming intermediate images between the public [`crate::GraphSlot`] extension checkpoints
+    /// (ADR-11559, ADR-11724).
+    pub targets: &'static [&'static str],
+}
+
+fn is_intermediate_target(name: &str) -> bool {
+    !name.is_empty() && name != "output"
+}
+
+fn pass_slot_span(pass: &str) -> (Option<&'static str>, Option<&'static str>) {
+    let mut last_slot: Option<&'static str> = None;
+    let mut found = false;
+    for step in crate::FRAME_STEPS {
+        match step {
+            crate::FrameStep::Slot(slot) => {
+                let name = crate::slot_name(*slot);
+                if found {
+                    return (last_slot, Some(name));
+                }
+                last_slot = Some(name);
+            }
+            crate::FrameStep::Builtin { name, .. } if *name == pass => {
+                found = true;
+            }
+            crate::FrameStep::Builtin { .. } => {}
+        }
+    }
+    if found { (last_slot, None) } else { (None, None) }
+}
+
+impl DrawRecord {
+    /// Stable 16-character lowercase hexadecimal representation of [`Self::identity`].
+    #[must_use]
+    pub fn identity_hex(&self) -> String {
+        format!("{:016x}", self.identity)
+    }
+
+    /// Parses a 16-character lowercase hexadecimal draw identity produced by
+    /// [`Self::identity_hex`].
+    #[must_use]
+    pub fn parse_identity(hex: &str) -> Option<u64> {
+        if hex.len() != 16 || !hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+            return None;
+        }
+        u64::from_str_radix(hex, 16).ok()
+    }
+
+    /// Every attachment image written by this draw, falling back to `[self.target]` when
+    /// [`Self::targets`] was left empty on a synthetic record.
+    #[must_use]
+    pub fn target_list(&self) -> Vec<&'static str> {
+        if !self.targets.is_empty() {
+            self.targets.to_vec()
+        } else if !self.target.is_empty() {
+            vec![self.target]
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Where this draw's target sits relative to the public [`crate::GraphSlot`] checkpoints and
+    /// whether it writes an intermediate image (ADR-11559).
+    #[must_use]
+    pub fn target_slot(&self) -> DrawTargetSlot {
+        let (after_slot, before_slot) = pass_slot_span(self.pass);
+        let intermediate =
+            is_intermediate_target(self.target) || self.targets.iter().any(|t| is_intermediate_target(t));
+        DrawTargetSlot {
+            after_slot,
+            before_slot,
+            intermediate,
+        }
+    }
+}
+
+fn hash_str(h: &mut blake3::Hasher, value: &str) {
+    let bytes = value.as_bytes();
+    h.update(&(bytes.len() as u32).to_le_bytes());
+    h.update(bytes);
+}
+
+fn hash_opt_u64(h: &mut blake3::Hasher, value: Option<u64>) {
+    match value {
+        Some(v) => {
+            h.update(&[1]);
+            h.update(&v.to_le_bytes());
+        }
+        None => {
+            h.update(&[0]);
+        }
+    }
+}
+
+fn draw_base_hash(record: &DrawRecord, scratch: &mut Vec<u64>) -> u64 {
+    let mut h = blake3::Hasher::new();
+    h.update(b"regia.frame_debugger.draw_identity.v1\0");
+    hash_str(&mut h, record.pass);
+    hash_str(&mut h, record.counted);
+    hash_str(&mut h, record.target);
+    let targets: &[&str] = if record.targets.is_empty() && !record.target.is_empty() {
+        std::slice::from_ref(&record.target)
+    } else {
+        record.targets
+    };
+    h.update(&(targets.len() as u32).to_le_bytes());
+    for &t in targets {
+        hash_str(&mut h, t);
+    }
+    hash_str(&mut h, record.pipeline);
+    hash_opt_u64(&mut h, record.mesh);
+    hash_opt_u64(&mut h, record.material);
+    scratch.clear();
+    scratch.extend_from_slice(&record.objects);
+    scratch.sort_unstable();
+    h.update(&(scratch.len() as u32).to_le_bytes());
+    for &obj in scratch.iter() {
+        h.update(&obj.to_le_bytes());
+    }
+    h.update(&[u8::from(record.indirect)]);
+    let digest = h.finalize();
+    let bytes = digest.as_bytes();
+    u64::from_le_bytes([
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+    ])
+}
+
+/// Assigns deterministic per-draw stable identities to every [`DrawRecord`] of a captured frame
+/// (ADR-11559). Called automatically when a capture frame's draw log closes.
+///
+/// Draws sharing the same `(pass, counted, target, targets, pipeline, mesh, material,
+/// sorted objects, indirect)` tuple are disambiguated by their zero-based occurrence within
+/// `draws`, so capturing the same scene twice yields the same identity for the same draw and
+/// every draw in a capture receives a distinct non-zero identity.
+pub fn assign_draw_identities(draws: &mut [DrawRecord]) {
+    let mut seen: std::collections::BTreeMap<u64, u32> = std::collections::BTreeMap::new();
+    let mut scratch: Vec<u64> = Vec::new();
+    for record in draws.iter_mut() {
+        let base = draw_base_hash(record, &mut scratch);
+        let occurrence = seen.entry(base).or_insert(0);
+        let occ = *occurrence;
+        *occurrence = occurrence.saturating_add(1);
+        let mut h = blake3::Hasher::new();
+        h.update(b"regia.frame_debugger.draw_identity_final.v1\0");
+        h.update(&base.to_le_bytes());
+        h.update(&occ.to_le_bytes());
+        let digest = h.finalize();
+        let bytes = digest.as_bytes();
+        let id = u64::from_le_bytes([
+            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+        ]);
+        record.identity = if id == 0 { 1 } else { id };
+    }
 }
 
 /// The draw loops that record [`DrawRecord`]s while a capture is armed, as
-/// `(graph pass, counted pass)`. Draws of other loops are counted ([`FrameDrawCounts`]) but
-/// not recorded one by one.
+/// `(graph pass, counted pass)`. Draws of other loops are counted ([`FrameDrawCounts`]) or
+/// omitted, not recorded one by one.
 pub const DRAW_RECORD_PASSES: &[(&str, &str)] = &[
+    ("shadows", "shadow"),
     ("depth_prepass", "depth_prepass"),
+    ("visbuffer_resolve", "visbuffer_resolve"),
+    ("subsurface_draws", "opaque"),
     ("forward", "opaque"),
+    ("oit_accum", "translucent"),
     ("forward", "translucent"),
 ];
 
@@ -1126,34 +1311,49 @@ pub(crate) fn open_draw_log(on: bool) {
     });
 }
 
-/// Closes this thread's draw log and returns what it recorded, or `None` (nothing to do) when it
-/// was off.
+/// Closes this thread's draw log and returns what it recorded (with stable identities assigned,
+/// ADR-11559), or `None` (nothing to do) when it was off.
 pub(crate) fn close_draw_log() -> Option<Vec<DrawRecord>> {
     if !DRAW_LOG_ON.with(|flag| flag.replace(false)) {
         return None;
     }
-    Some(DRAW_LOG.with(|log| {
+    let mut records = DRAW_LOG.with(|log| {
         log.try_borrow_mut()
             .map(|mut log| std::mem::take(&mut *log))
             .unwrap_or_default()
-    }))
+    });
+    assign_draw_identities(&mut records);
+    Some(records)
 }
 
-fn push_draw_record(record: DrawRecord) {
+/// Pushes `record` and returns its index in the frame's log (`None` when the log is busy).
+fn push_draw_record(record: DrawRecord) -> Option<usize> {
     DRAW_LOG.with(|log| {
-        if let Ok(mut log) = log.try_borrow_mut() {
-            log.push(record);
-            DRAW_LOG_RECORDS.with(|count| count.set(count.get().saturating_add(1)));
-        }
-    });
+        let mut log = log.try_borrow_mut().ok()?;
+        log.push(record);
+        DRAW_LOG_RECORDS.with(|count| count.set(count.get().saturating_add(1)));
+        Some(log.len() - 1)
+    })
+}
+
+/// The index in this thread's open draw log of the draw with stable identity `identity`
+/// (ADR-11559), among the draws recorded so far. Identities depend only on the records before
+/// and at a draw, so a draw's identity here is the one the closed log gives it (ADR-12474).
+pub(crate) fn draw_log_position(identity: u64) -> Option<usize> {
+    if !DRAW_LOG_ON.with(Cell::get) {
+        return None;
+    }
+    let mut records = DRAW_LOG.with(|log| log.try_borrow().map(|log| log.clone()).ok())?;
+    assign_draw_identities(&mut records);
+    records.iter().position(|record| record.identity == identity)
 }
 
 /// Counts one render pass's encoder calls as they are recorded: the draw loops call these
 /// instead of the pass methods (one helper, no counter bumps at the call sites). A new pass
 /// starts a new tally (pass state does not carry over); [`Self::finish`] returns its counts.
 ///
-/// A loop that names its pass ([`Self::recording`]) also pushes one [`DrawRecord`] per draw
-/// while a frame-debugger capture armed the draw log (ADR-8224).
+/// A loop that names its pass ([`Self::recording_targets`]) also pushes one [`DrawRecord`] per draw
+/// while a frame-debugger capture armed the draw log (ADR-8224, ADR-11559).
 #[derive(Default)]
 pub(crate) struct DrawTally {
     counts: PassDrawCounts,
@@ -1168,12 +1368,17 @@ pub(crate) struct DrawTally {
     table_bound: bool,
     /// The draw log is armed and this loop named its pass: every draw is recorded.
     log: bool,
-    /// `(graph pass, counted pass, target)` of a recording loop.
+    /// `(graph pass, counted pass, primary target)` of a recording loop.
     names: (&'static str, &'static str, &'static str),
+    /// All target attachments written by draws in this recording loop (ADR-11559).
+    targets: &'static [&'static str],
     /// The named pipeline bound now (recording loops only).
     pipeline_name: &'static str,
     /// The draw the loop is about to record (recording loops only).
     next: DrawIdentity,
+    /// The encoder calls of a replaying loop on a capture frame ([`Self::replaying`],
+    /// ADR-12474).
+    replay: Option<crate::draw_replay::ReplayLog>,
 }
 
 impl DrawTally {
@@ -1186,19 +1391,62 @@ impl DrawTally {
         }
     }
 
-    /// Names this loop's pass (a [`DRAW_RECORD_PASSES`] row) and `target`, so its draws are
-    /// recorded while a capture armed the draw log. One thread-local read; nothing else when off.
-    pub(crate) fn recording(
+    /// Names this loop's pass (a [`DRAW_RECORD_PASSES`] row), primary `target`, and the full list
+    /// of attachment target images written by this pass (color attachments in order, then the
+    /// resolve image when the pass resolves, then depth when stored; ADR-11559, ADR-11724), so
+    /// its draws are recorded while a capture armed the draw log. One thread-local read; nothing
+    /// else when off.
+    pub(crate) fn recording_targets(
         mut self,
         pass: &'static str,
         counted: &'static str,
         target: &'static str,
+        targets: &'static [&'static str],
     ) -> Self {
         debug_assert!(DRAW_RECORD_PASSES.contains(&(pass, counted)));
         self.log = DRAW_LOG_ON.with(Cell::get);
         self.names = (pass, counted, target);
+        self.targets = targets;
         self.pipeline_name = "unnamed";
         self
+    }
+
+    /// Also logs this loop's encoder calls while the draw log is armed, so the frame debugger can
+    /// replay one of its draws alone (ADR-12474). Call after [`Self::recording_targets`]; the
+    /// loop must bind its vertex and index buffers through [`Self::replay_vertex`] and
+    /// [`Self::replay_mesh`].
+    pub(crate) fn replaying(mut self) -> Self {
+        self.replay = self.log.then(crate::draw_replay::ReplayLog::default);
+        self
+    }
+
+    /// Logs that the loop bound all of `buffer` at vertex slot `slot` (a replaying loop; call
+    /// even when the bind itself was skipped as redundant).
+    pub(crate) fn replay_vertex(&mut self, slot: u32, buffer: &wgpu::Buffer) {
+        if let Some(replay) = self.replay.as_mut() {
+            replay.vertex(slot, buffer);
+        }
+    }
+
+    /// Logs that the loop bound all of `vertices` at slot 0 and all of `indices` as the `u32`
+    /// index buffer (a replaying loop; call even when the binds were skipped as redundant).
+    pub(crate) fn replay_mesh(&mut self, vertices: &wgpu::Buffer, indices: &wgpu::Buffer) {
+        if let Some(replay) = self.replay.as_mut() {
+            replay.vertex(0, vertices);
+            replay.index(indices);
+        }
+    }
+
+    /// The logged encoder calls of a replaying loop on a capture frame.
+    pub(crate) fn take_replay(&mut self) -> Option<crate::draw_replay::ReplayLog> {
+        self.replay.take()
+    }
+
+    /// Updates the target image(s) named on subsequent draws in this render pass (for example
+    /// `visbuffer_resolve` writing `vis_material_depth` before shading `hdr_color`).
+    pub(crate) fn set_target(&mut self, target: &'static str, targets: &'static [&'static str]) {
+        self.names.2 = target;
+        self.targets = targets;
     }
 
     /// Whether this loop records draws now (a capture frame; the loop named its pass).
@@ -1231,9 +1479,10 @@ impl DrawTally {
         index_count: Option<u32>,
         instances: Option<u32>,
         indirect: bool,
-    ) {
+    ) -> Option<usize> {
         let (pass, counted, target) = self.names;
         push_draw_record(DrawRecord {
+            identity: 0,
             pass,
             counted,
             pipeline: self.pipeline_name,
@@ -1245,7 +1494,8 @@ impl DrawTally {
             instance_count: if indirect { self.next.instances } else { instances },
             indirect,
             target,
-        });
+            targets: self.targets,
+        })
     }
 
     /// `pass.set_pipeline`, counted when the pipeline changes.
@@ -1255,6 +1505,9 @@ impl DrawTally {
             self.pipeline = Some(pipeline.clone());
         }
         self.pipeline_name = "unnamed";
+        if let Some(replay) = self.replay.as_mut() {
+            replay.pipeline(pipeline);
+        }
         pass.counted_set_pipeline(pipeline);
     }
 
@@ -1267,12 +1520,18 @@ impl DrawTally {
         offsets: &[u32],
     ) {
         self.note_bind_group(index, group, offsets.first().copied());
+        if let Some(replay) = self.replay.as_mut() {
+            replay.bind_group(index, group, offsets);
+        }
         pass.counted_set_bind_group(index, group, offsets);
         if index as usize == MATERIAL_GROUP
             && !self.table_bound
             && let Some(table) = self.table.as_ref()
         {
             // Not a counted group: the table is bound once per pass, whatever the materials.
+            if let Some(replay) = self.replay.as_mut() {
+                replay.bind_group(crate::texture_table::TEXTURE_TABLE_GROUP, table, &[]);
+            }
             pass.counted_set_bind_group(crate::texture_table::TEXTURE_TABLE_GROUP, table, &[]);
             self.table_bound = true;
         }
@@ -1287,12 +1546,15 @@ impl DrawTally {
     ) {
         self.note_draw();
         if self.logging() {
-            self.record(
+            let record = self.record(
                 Some(vertices.len() as u32),
                 None,
                 Some(instances.len() as u32),
                 false,
             );
+            if let Some(replay) = self.replay.as_mut() {
+                replay.draw(vertices.clone(), instances.clone(), record);
+            }
         }
         pass.counted_draw(vertices, instances);
     }
@@ -1307,12 +1569,15 @@ impl DrawTally {
     ) {
         self.note_draw();
         if self.logging() {
-            self.record(
+            let record = self.record(
                 None,
                 Some(indices.len() as u32),
                 Some(instances.len() as u32),
                 false,
             );
+            if let Some(replay) = self.replay.as_mut() {
+                replay.draw_indexed(indices.clone(), base_vertex, instances.clone(), record);
+            }
         }
         pass.counted_draw_indexed(indices, base_vertex, instances);
     }
@@ -1326,7 +1591,10 @@ impl DrawTally {
     ) {
         self.note_draw();
         if self.logging() {
-            self.record(None, None, None, true);
+            let record = self.record(None, None, None, true);
+            if let Some(replay) = self.replay.as_mut() {
+                replay.draw_indexed_indirect(buffer, offset, record);
+            }
         }
         pass.counted_draw_indexed_indirect(buffer, offset);
     }
@@ -1342,7 +1610,10 @@ impl DrawTally {
     ) {
         self.note_draw();
         if self.logging() {
-            self.record(None, None, None, true);
+            let record = self.record(None, None, None, true);
+            if let Some(replay) = self.replay.as_mut() {
+                replay.multi_draw_indexed_indirect(buffer, offset, count, record);
+            }
         }
         pass.counted_multi_draw_indexed_indirect(buffer, offset, count);
     }
@@ -1350,6 +1621,8 @@ impl DrawTally {
     /// Another module recorded into the pass (the visibility-buffer rasters, the shared terrain
     /// draw): what is bound is unknown, so the next bind of each slot counts.
     pub(crate) fn forget_state(&mut self) {
+        // The replay log no longer holds every call the pass's later draws depend on.
+        self.replay = None;
         self.pipeline = None;
         self.groups = Default::default();
         self.batch = None;
@@ -1622,7 +1895,8 @@ mod draw_record_tests {
     fn frame_stats_draw_tally_records_only_while_the_log_is_on() {
         open_draw_log(false);
         let before = draw_log_counters();
-        let mut off = DrawTally::default().recording("forward", "opaque", "hdr_color");
+        let mut off =
+            DrawTally::default().recording_targets("forward", "opaque", "hdr_color", &["hdr_color"]);
         assert!(!off.logging());
         off.identify(|| unreachable!("the identity is built only while recording"));
         off.note_draw();
@@ -1630,7 +1904,7 @@ mod draw_record_tests {
         assert_eq!(draw_log_counters().since(before), DrawLogCounters::default());
 
         open_draw_log(true);
-        let mut on = DrawTally::default().recording("forward", "opaque", "hdr_color");
+        let mut on = DrawTally::default().recording_targets("forward", "opaque", "hdr_color", &["hdr_color"]);
         // An unnamed loop records nothing even while the log is on.
         let unnamed = DrawTally::default();
         assert!(on.logging() && !unnamed.logging());
@@ -1643,22 +1917,27 @@ mod draw_record_tests {
         });
         on.record(None, Some(36), Some(1), false);
         let records = close_draw_log().expect("the log was on");
-        assert_eq!(
-            records,
-            vec![DrawRecord {
-                pass: "forward",
-                counted: "opaque",
-                pipeline: "standard",
-                mesh: Some(7),
-                material: Some(9),
-                objects: vec![11],
-                vertex_count: None,
-                index_count: Some(36),
-                instance_count: Some(1),
-                indirect: false,
-                target: "hdr_color",
-            }]
+        let mut expected = vec![DrawRecord {
+            identity: 0,
+            pass: "forward",
+            counted: "opaque",
+            pipeline: "standard",
+            mesh: Some(7),
+            material: Some(9),
+            objects: vec![11],
+            vertex_count: None,
+            index_count: Some(36),
+            instance_count: Some(1),
+            indirect: false,
+            target: "hdr_color",
+            targets: &["hdr_color"],
+        }];
+        assign_draw_identities(&mut expected);
+        assert_ne!(
+            records[0].identity, 0,
+            "close_draw_log assigns a non-zero identity"
         );
+        assert_eq!(records, expected);
         assert_eq!(
             draw_log_counters().since(before),
             DrawLogCounters {
@@ -1816,5 +2095,477 @@ mod draw_record_tests {
             "an unarmed frame opened the draw log or pushed a record"
         );
         DRAW_LOG.with(|log| assert_eq!(log.borrow().capacity(), 0, "the log never allocated"));
+    }
+
+    /// ADR-11559: `assign_draw_identities` is deterministic, invariant to object ordering inside a
+    /// batch, disambiguates duplicate tuples by occurrence, and `target_slot` maps intermediate
+    /// targets between the public `GraphSlot` checkpoints.
+    #[test]
+    fn draw_identity_is_deterministic_order_invariant_and_maps_intermediate_targets() {
+        let base = DrawRecord {
+            pass: "forward",
+            counted: "opaque",
+            pipeline: "standard_instanced",
+            mesh: Some(11),
+            material: Some(22),
+            objects: vec![100, 200, 300],
+            indirect: true,
+            target: "hdr_color",
+            targets: &["hdr_color", "depth"],
+            ..Default::default()
+        };
+        let mut a = vec![base.clone(), base.clone()];
+        let mut b = vec![
+            DrawRecord {
+                objects: vec![300, 100, 200],
+                ..base.clone()
+            },
+            DrawRecord {
+                objects: vec![200, 300, 100],
+                ..base
+            },
+        ];
+        assign_draw_identities(&mut a);
+        assign_draw_identities(&mut b);
+        assert_ne!(a[0].identity, 0);
+        assert_ne!(a[0].identity, a[1].identity, "duplicate tuples disambiguate");
+        assert_eq!(
+            a[0].identity, b[0].identity,
+            "object order does not alter identity"
+        );
+        assert_eq!(a[1].identity, b[1].identity);
+        let hex = a[0].identity_hex();
+        assert_eq!(hex.len(), 16);
+        assert_eq!(DrawRecord::parse_identity(&hex), Some(a[0].identity));
+        assert_eq!(DrawRecord::parse_identity("not-hex"), None);
+        assert_eq!(DrawRecord::parse_identity(&hex.to_uppercase()), None);
+
+        for (pass, target, targets, intermediate) in [
+            ("shadows", "shadow_cascade_0", &["shadow_cascade_0"][..], true),
+            ("shadows", "shadow_atlas", &["shadow_atlas"][..], true),
+            ("depth_prepass", "msaa_depth", &["msaa_depth"][..], true),
+            (
+                "visbuffer_resolve",
+                "vis_material_depth",
+                &["vis_material_depth"][..],
+                true,
+            ),
+            (
+                "subsurface_draws",
+                "hdr_color",
+                &["hdr_color", "subsurface_light", "subsurface_albedo", "depth"][..],
+                true,
+            ),
+            (
+                "oit_accum",
+                "oit_accum",
+                &["oit_accum", "oit_revealage"][..],
+                true,
+            ),
+            (
+                "forward",
+                "glass_front_transmittance",
+                &["glass_front_transmittance", "glass_front_depth"][..],
+                true,
+            ),
+            ("forward", "output", &["output"][..], false),
+        ] {
+            let rec = DrawRecord {
+                pass,
+                target,
+                targets,
+                ..Default::default()
+            };
+            let slot = rec.target_slot();
+            assert_eq!(slot.after_slot, None, "{pass}");
+            assert_eq!(slot.before_slot, Some("after_opaque"), "{pass}");
+            assert_eq!(slot.intermediate, intermediate, "{pass} {target}");
+        }
+    }
+
+    /// SP-17 (ADR-11559), lavapipe: two captures of the same scene with directional shadows,
+    /// depth prepass and HDR post produce identical stable draw identities for every draw, and
+    /// every shadow, depth and HDR draw names its intermediate target between the public slots.
+    #[test]
+    fn frame_stats_draw_identity_stable_across_two_captures_and_targets_intermediate_images() {
+        use std::collections::BTreeSet;
+        let device = crate::device::test_device();
+        let mut lab = three_meshes();
+        lab.directional_shadows = true;
+        lab.post = Some(crate::PostSettings {
+            exposure_ev: 14.5,
+            ..crate::PostSettings::golden_deterministic()
+        });
+        let scene = lab.as_frame_scene();
+        let mut renderer = FrameRenderer::new();
+        for _ in 0..2 {
+            renderer.render_offscreen(&device, &scene).expect("warm");
+        }
+        let s1 = CaptureSession::arm_with_passes(&mut renderer, &PassCaptureRequest::all()).expect("arm 1");
+        renderer.render_offscreen(&device, &scene).expect("capture 1");
+        let c1 = s1.finish(&mut renderer, &device).expect("finish 1");
+        // Intervening live frame so frame numbers advance.
+        renderer.render_offscreen(&device, &scene).expect("live");
+        let s2 = CaptureSession::arm_with_passes(&mut renderer, &PassCaptureRequest::all()).expect("arm 2");
+        renderer.render_offscreen(&device, &scene).expect("capture 2");
+        let c2 = s2.finish(&mut renderer, &device).expect("finish 2");
+
+        assert!(!c1.draws.is_empty());
+        let ids1: Vec<u64> = c1.draws.iter().map(|d| d.identity).collect();
+        let ids2: Vec<u64> = c2.draws.iter().map(|d| d.identity).collect();
+        assert_eq!(ids1, ids2, "identical scene must keep identical draw identities");
+        let unique: BTreeSet<u64> = ids1.iter().copied().collect();
+        assert_eq!(unique.len(), ids1.len(), "distinct identity per draw");
+        for (i, draw) in c1.draws.iter().enumerate() {
+            assert_ne!(draw.identity, 0);
+            assert_eq!(c1.draw_by_identity(draw.identity), Some((i, draw)));
+        }
+
+        let shadows: Vec<_> = c1.draws.iter().filter(|d| d.pass == "shadows").collect();
+        assert!(!shadows.is_empty(), "shadow draws recorded");
+        assert_eq!(shadows.len() as u64, c1.counts.shadow.draws);
+        for d in &shadows {
+            assert!(
+                d.target.starts_with("shadow_cascade_") || d.target == "shadow_atlas",
+                "{d:?}"
+            );
+            assert!(d.target_slot().intermediate, "{d:?}");
+            assert_eq!(d.target_slot().before_slot, Some("after_opaque"), "{d:?}");
+            assert!(!d.targets.is_empty(), "{d:?}");
+        }
+        let forward: Vec<_> = c1.draws.iter().filter(|d| d.pass == "forward").collect();
+        assert!(!forward.is_empty());
+        for d in &forward {
+            assert_eq!(d.target, "hdr_color", "{d:?}");
+            assert!(d.targets.contains(&"hdr_color"), "{d:?}");
+            assert!(d.target_slot().intermediate, "{d:?}");
+        }
+    }
+
+    /// Regression (ADR-11724): instanced shadow draw identities must key each batch's object list
+    /// on the real shadow pack key `(mesh, cull_off, packed_material)`, so adding an unrelated
+    /// masked caster sharing the same mesh and cull mode leaves the opaque instanced shadow
+    /// batch's objects and stable identity unchanged.
+    #[test]
+    fn frame_stats_instanced_shadow_identity_stable_when_masked_same_mesh_caster_added() {
+        let device = crate::device::test_device();
+        assert!(
+            crate::gpu_driven::IndirectStrategy::select(&device.capabilities).uses_gpu_objects(),
+            "test device must exercise the instanced shadow path"
+        );
+        let shared_mesh_key = 0x5A0D_0001_u64;
+        let opaque_object_key = 0x0A00_0001_u64;
+        let masked_object_key = 0x0A00_0002_u64;
+        let normal = [0.0, 0.0, 1.0];
+        let tri = |x: f32, material: usize| LabMesh {
+            vertices: vec![
+                LabVertex::from_pos_normal_uv([x - 0.4, -0.4, 0.0], normal, [0.0, 0.0]),
+                LabVertex::from_pos_normal_uv([x + 0.4, -0.4, 0.0], normal, [1.0, 0.0]),
+                LabVertex::from_pos_normal_uv([x, 0.4, 0.0], normal, [0.5, 1.0]),
+            ],
+            indices: vec![0, 1, 2],
+            material,
+            ..LabMesh::unskinned()
+        };
+        let capture_scene = |with_masked: bool| -> crate::frame_capture::CapturedFrame {
+            let mut meshes = vec![tri(-0.6, 0)];
+            if with_masked {
+                meshes.push(tri(0.6, 1));
+            }
+            let lab = LabScene {
+                width: 64,
+                height: 48,
+                eye: [0.0, 0.0, 4.0],
+                target: [0.0; 3],
+                fov_y: 0.9,
+                near: 0.1,
+                far: 100.0,
+                depth_prepass: false,
+                directional_shadows: true,
+                ibl: false,
+                exposure_ev: 14.5,
+                ambient_lux: 10_000.0,
+                double_sided: false,
+                post: None,
+                directional: DirectionalLightUniform::new([0.2, -0.85, -0.3], [1.0; 3], 100_000.0),
+                local_lights: vec![],
+                materials: vec![
+                    LabMaterial {
+                        base_color: [0.6, 0.5, 0.4, 1.0],
+                        alpha_mode: crate::ALPHA_OPAQUE,
+                        double_sided: false,
+                        ..Default::default()
+                    },
+                    LabMaterial {
+                        base_color: [0.3, 0.8, 0.3, 1.0],
+                        alpha_mode: crate::ALPHA_MASK,
+                        alpha_cutoff: 0.5,
+                        double_sided: false,
+                        ..Default::default()
+                    },
+                ],
+                meshes,
+            };
+            let quality = crate::FrameQuality {
+                gpu_driven: true,
+                ..crate::FrameQuality::LAB
+            };
+            let mut scene = lab.as_frame_scene_with_quality(quality);
+            scene.meshes[0].mesh_key = shared_mesh_key;
+            scene.meshes[0].object_key = opaque_object_key;
+            if with_masked {
+                scene.meshes[1].mesh_key = shared_mesh_key;
+                scene.meshes[1].object_key = masked_object_key;
+            }
+            let mut renderer = FrameRenderer::new();
+            renderer.set_alpha_tested_shadows(true);
+            renderer.render_offscreen(&device, &scene).expect("warm");
+            let session =
+                CaptureSession::arm_with_passes(&mut renderer, &PassCaptureRequest::all()).expect("arm");
+            renderer.render_offscreen(&device, &scene).expect("capture");
+            session.finish(&mut renderer, &device).expect("finish")
+        };
+
+        let before = capture_scene(false);
+        let after = capture_scene(true);
+
+        let opaque_before: Vec<_> = before
+            .draws
+            .iter()
+            .filter(|d| d.pass == "shadows" && d.pipeline == "shadow_instanced")
+            .collect();
+        let opaque_after: Vec<_> = after
+            .draws
+            .iter()
+            .filter(|d| d.pass == "shadows" && d.pipeline == "shadow_instanced")
+            .collect();
+        assert!(
+            !opaque_before.is_empty(),
+            "instanced opaque shadow draws must be recorded: {:#?}",
+            before.draws
+        );
+        assert_eq!(opaque_before.len(), opaque_after.len());
+        for draw in &opaque_before {
+            assert_eq!(draw.objects, vec![opaque_object_key], "{draw:?}");
+            assert_eq!(draw.material, None, "{draw:?}");
+        }
+        for draw in &opaque_after {
+            assert_eq!(
+                draw.objects,
+                vec![opaque_object_key],
+                "opaque instanced shadow batch must exclude same-mesh masked caster: {draw:?}"
+            );
+            assert_eq!(draw.material, None, "{draw:?}");
+        }
+        let ids_before: Vec<(&str, u64)> = opaque_before.iter().map(|d| (d.target, d.identity)).collect();
+        let ids_after: Vec<(&str, u64)> = opaque_after.iter().map(|d| (d.target, d.identity)).collect();
+        assert_eq!(
+            ids_before, ids_after,
+            "adding an unrelated masked same-mesh caster must not change opaque shadow draw identities"
+        );
+
+        let masked_after: Vec<_> = after
+            .draws
+            .iter()
+            .filter(|d| d.pass == "shadows" && d.pipeline == "shadow_mask_instanced")
+            .collect();
+        assert!(
+            !masked_after.is_empty(),
+            "alpha-tested instanced masked shadow draws must be recorded: {:#?}",
+            after.draws
+        );
+        for draw in &masked_after {
+            assert_eq!(
+                draw.objects,
+                vec![masked_object_key],
+                "masked instanced shadow batch must include only the masked caster: {draw:?}"
+            );
+            assert!(draw.material.is_some(), "{draw:?}");
+        }
+    }
+
+    /// Regression (ADR-11724): MSAA forward records name the resolve target alongside `msaa_color`
+    /// and `msaa_depth`, non-refraction translucent draws in the original forward pass include the
+    /// stored depth attachment, and refraction translucent draws in the replacement pass omit depth.
+    #[test]
+    fn frame_stats_msaa_opaque_includes_resolve_and_translucent_tracks_depth_attachment() {
+        // Every frame complete (ADR-1584): while another test of this binary runs a warm queue
+        // with workers, the translucent triangle's blend variant not built yet would skip its
+        // draw in the captured frame and leave no translucent record to check.
+        let _complete = crate::pipeline_warm::blocking_scope();
+        let device = crate::device::test_device();
+        let normal = [0.0, 0.0, 1.0];
+        let tri = |x: f32, z: f32, material: usize| LabMesh {
+            vertices: vec![
+                LabVertex::from_pos_normal_uv([x - 0.4, -0.4, z], normal, [0.0, 0.0]),
+                LabVertex::from_pos_normal_uv([x + 0.4, -0.4, z], normal, [1.0, 0.0]),
+                LabVertex::from_pos_normal_uv([x, 0.4, z], normal, [0.5, 1.0]),
+            ],
+            indices: vec![0, 1, 2],
+            material,
+            ..LabMesh::unskinned()
+        };
+        let capture_forward = |post: Option<crate::PostSettings>,
+                               quality: crate::FrameQuality,
+                               translucent_mat: LabMaterial| {
+            let lab = LabScene {
+                width: 64,
+                height: 48,
+                eye: [0.0, 0.0, 4.0],
+                target: [0.0; 3],
+                fov_y: 0.9,
+                near: 0.1,
+                far: 100.0,
+                depth_prepass: true,
+                directional_shadows: false,
+                ibl: false,
+                exposure_ev: 14.5,
+                ambient_lux: 10_000.0,
+                double_sided: true,
+                post,
+                directional: DirectionalLightUniform::new([0.2, -0.85, -0.3], [1.0; 3], 100_000.0),
+                local_lights: vec![],
+                materials: vec![
+                    LabMaterial {
+                        base_color: [0.6, 0.5, 0.4, 1.0],
+                        ..Default::default()
+                    },
+                    translucent_mat,
+                ],
+                meshes: vec![tri(-0.5, 0.0, 0), tri(0.5, 0.2, 1)],
+            };
+            let scene = lab.as_frame_scene_with_quality(quality);
+            let mut renderer = FrameRenderer::new();
+            renderer.render_offscreen(&device, &scene).expect("warm");
+            let session =
+                CaptureSession::arm_with_passes(&mut renderer, &PassCaptureRequest::all()).expect("arm");
+            renderer.render_offscreen(&device, &scene).expect("capture");
+            session.finish(&mut renderer, &device).expect("finish")
+        };
+
+        let hdr_post = || {
+            Some(crate::PostSettings {
+                exposure_ev: 14.5,
+                ..crate::PostSettings::golden_deterministic()
+            })
+        };
+        let alpha_blend = || LabMaterial {
+            base_color: [0.2, 0.5, 0.9, 0.5],
+            alpha_mode: crate::ALPHA_BLEND,
+            ..Default::default()
+        };
+
+        // 1. MSAA 4x + HDR: opaque and in-pass translucent resolve to `hdr_color` and store `msaa_depth`.
+        let msaa_hdr = capture_forward(
+            hdr_post(),
+            crate::FrameQuality {
+                msaa_samples: 4,
+                ..crate::FrameQuality::LAB
+            },
+            alpha_blend(),
+        );
+        let msaa_hdr_opaque: Vec<_> = msaa_hdr
+            .draws
+            .iter()
+            .filter(|d| d.pass == "forward" && d.counted == "opaque")
+            .collect();
+        assert!(!msaa_hdr_opaque.is_empty());
+        for d in &msaa_hdr_opaque {
+            assert_eq!(d.target, "msaa_color", "{d:?}");
+            assert_eq!(d.targets, &["msaa_color", "hdr_color", "msaa_depth"], "{d:?}");
+        }
+        let msaa_hdr_blend: Vec<_> = msaa_hdr
+            .draws
+            .iter()
+            .filter(|d| d.pass == "forward" && d.counted == "translucent")
+            .collect();
+        assert!(!msaa_hdr_blend.is_empty());
+        for d in &msaa_hdr_blend {
+            assert_eq!(d.target, "msaa_color", "{d:?}");
+            assert_eq!(d.targets, &["msaa_color", "hdr_color", "msaa_depth"], "{d:?}");
+        }
+
+        // 2. MSAA 4x + LDR: opaque and in-pass translucent resolve to `output` and store `msaa_depth`.
+        let msaa_ldr = capture_forward(
+            None,
+            crate::FrameQuality {
+                msaa_samples: 4,
+                ..crate::FrameQuality::LAB
+            },
+            alpha_blend(),
+        );
+        let msaa_ldr_opaque: Vec<_> = msaa_ldr
+            .draws
+            .iter()
+            .filter(|d| d.pass == "forward" && d.counted == "opaque")
+            .collect();
+        assert!(!msaa_ldr_opaque.is_empty());
+        for d in &msaa_ldr_opaque {
+            assert_eq!(d.target, "msaa_color", "{d:?}");
+            assert_eq!(d.targets, &["msaa_color", "output", "msaa_depth"], "{d:?}");
+        }
+        let msaa_ldr_blend: Vec<_> = msaa_ldr
+            .draws
+            .iter()
+            .filter(|d| d.pass == "forward" && d.counted == "translucent")
+            .collect();
+        assert!(!msaa_ldr_blend.is_empty());
+        for d in &msaa_ldr_blend {
+            assert_eq!(d.target, "msaa_color", "{d:?}");
+            assert_eq!(d.targets, &["msaa_color", "output", "msaa_depth"], "{d:?}");
+        }
+
+        // 3. Single-sample HDR without refraction/OIT/physical sky: translucent stays in the
+        //    depth-storing forward pass and includes `depth`.
+        let non_refract = capture_forward(hdr_post(), crate::FrameQuality::LAB, alpha_blend());
+        let non_refract_blend: Vec<_> = non_refract
+            .draws
+            .iter()
+            .filter(|d| d.pass == "forward" && d.counted == "translucent")
+            .collect();
+        assert!(!non_refract_blend.is_empty());
+        for d in &non_refract_blend {
+            assert_eq!(d.target, "hdr_color", "{d:?}");
+            assert_eq!(d.targets, &["hdr_color", "depth"], "{d:?}");
+        }
+
+        // 4. Single-sample HDR with screen-space refraction: translucent runs in the replacement
+        //    pass (`depth_ops: None`), so it omits `depth`.
+        let refract = capture_forward(
+            hdr_post(),
+            crate::FrameQuality {
+                screen_space_refraction: true,
+                ..crate::FrameQuality::LAB
+            },
+            LabMaterial {
+                base_color: [0.9, 0.95, 1.0, 1.0],
+                roughness: 0.05,
+                transmission: 0.85,
+                transmission_thickness: 0.2,
+                ..Default::default()
+            },
+        );
+        let glass_front: Vec<_> = refract
+            .draws
+            .iter()
+            .filter(|d| d.pass == "forward" && d.target == "glass_front_transmittance")
+            .collect();
+        assert!(!glass_front.is_empty(), "{:#?}", refract.draws);
+        for d in &glass_front {
+            assert_eq!(
+                d.targets,
+                &["glass_front_transmittance", "glass_front_depth"],
+                "{d:?}"
+            );
+        }
+        let refract_blend: Vec<_> = refract
+            .draws
+            .iter()
+            .filter(|d| d.pass == "forward" && d.counted == "translucent" && d.target == "hdr_color")
+            .collect();
+        assert!(!refract_blend.is_empty(), "{:#?}", refract.draws);
+        for d in &refract_blend {
+            assert_eq!(d.targets, &["hdr_color"], "{d:?}");
+        }
     }
 }

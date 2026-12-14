@@ -709,11 +709,13 @@ fn strip_widget(
         egui::Stroke::new(1.5, tokens.accents.alert),
     );
 
-    if response.hovered() {
+    if response.hovered()
+        && let Some(anchor) = response.hover_pos()
+    {
+        let (pans, _) =
+            crate::os_input::view2d_gesture_from_ui(ui, view, anchor, egui::vec2(1.0, 0.0), false);
         let scroll = ui.input(|i| i.smooth_scroll_delta.y);
-        if scroll != 0.0
-            && let Some(anchor) = response.hover_pos()
-        {
+        if !pans && scroll != 0.0 {
             let k = (1.0 + scroll * 0.002).clamp(0.5, 2.0);
             view.zoom_about(anchor, egui::vec2(k, 1.0));
         }
@@ -2789,10 +2791,12 @@ mod tests {
 
         fn frame(&mut self, world: &mut World, events: Vec<egui::Event>) {
             self.time += 0.1;
+            // Tall enough that every strip row lies on screen below the authoring rows and the
+            // timeline the panel draws above the strip: egui ignores presses outside the screen.
             let raw = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,
-                    egui::vec2(800.0, 600.0),
+                    egui::vec2(800.0, 1200.0),
                 )),
                 events,
                 time: Some(self.time),

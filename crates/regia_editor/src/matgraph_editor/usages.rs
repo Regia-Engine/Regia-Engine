@@ -2,8 +2,8 @@
 //! Find usages (P-173, P-183, P-029; ADR-7851): from a parameter, texture, switch,
 //! function-call or constant node, the project's graphs, functions and instances that use the
 //! same parameter name, texture, switch, function or constant. The node context menu's "Find
-//! usages" lists them in the side column (a click opens the file); the agent twin is
-//! `editor.matgraph_find_usages`.
+//! usages" lists them in the side column (a click opens the file, selects the node and pans the
+//! canvas to it, [`open_usage`]); the agent twin is `editor.matgraph_find_usages`.
 
 use std::path::{Path, PathBuf};
 
@@ -319,8 +319,63 @@ pub fn find_usages(root: &Path, project: Option<&Path>, query: &UsageQuery) -> V
     out
 }
 
-/// The side-column list of the last Find usages answer; a click on a row opens the file.
-pub fn usages_ui(ui: &mut egui::Ui, editor: &mut super::MatGraphEditor, open: &mut Option<String>) {
+/// A Find usages row to open: the file, and the node to select and pan to (`None`: the file only).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UsageOpen {
+    /// The file.
+    pub path: PathBuf,
+    /// The node the canvas pans to.
+    pub node: Option<String>,
+}
+
+/// Opens a Find usages hit: activates the file's tab when it is open, otherwise opens it in a tab
+/// of its own (the active document stays open); then selects `node` and pans the canvas to it on
+/// its next draw, and opens the Material Graph panel. Returns the node selected.
+///
+/// # Errors
+///
+/// The file does not open, or `node` is not in it.
+pub fn open_usage(
+    world: &mut regia_ecs::prelude::World,
+    path: &Path,
+    node: Option<&str>,
+) -> Result<Option<String>, String> {
+    let tab = world.get_resource::<super::MatGraphEditor>().and_then(|editor| {
+        editor.tabs().iter().position(|t| {
+            t.path
+                .as_deref()
+                .is_some_and(|p| crate::logic_graph_editor::usages::same_file(p, path))
+        })
+    });
+    match tab {
+        Some(index) => world
+            .get_resource_mut::<super::MatGraphEditor>()
+            .ok_or_else(|| "the material graph editor is not open".to_string())?
+            .select_tab(index)?,
+        None => {
+            if !world.contains_resource::<super::MatGraphEditor>() {
+                world.init_resource::<super::MatGraphEditor>();
+            }
+            super::panel::open_path(world, &path.display().to_string())?;
+        }
+    }
+    let mut editor = world.resource_mut::<super::MatGraphEditor>();
+    if let Some(node) = node {
+        if !editor.doc.view_graph().nodes.contains_key(node) {
+            return Err(format!("node `{node}` is not in {}", path.display()));
+        }
+        editor.select_and_frame(node);
+    }
+    crate::editor_layout::LayoutRequests::push(
+        world,
+        crate::editor_layout::LayoutRequest::Open(crate::shell::Panel::MaterialGraph),
+    );
+    Ok(node.map(str::to_string))
+}
+
+/// The side-column list of the last Find usages answer. A row opens its file at its first node;
+/// a row with several nodes lists each as a button of its own.
+pub fn usages_ui(ui: &mut egui::Ui, editor: &mut super::MatGraphEditor, open: &mut Option<UsageOpen>) {
     let Some((query, result)) = &editor.ui.parity.usages else {
         return;
     };
@@ -356,8 +411,37 @@ pub fn usages_ui(ui: &mut egui::Ui, editor: &mut super::MatGraphEditor, open: &m
                         format!(": {}", usage.nodes.join(", "))
                     }
                 );
-                if ui.link(label).clicked() {
-                    *open = Some(usage.path.display().to_string());
+                let row = ui
+                    .add(egui::Button::new(label).frame(false))
+                    .on_hover_text(tr!("ed-matgraph-editor-usage-open-hint", "Open it at the node"));
+                if row.clicked() {
+                    *open = Some(UsageOpen {
+                        path: usage.path.clone(),
+                        node: usage.nodes.first().cloned(),
+                    });
+                }
+                if usage.nodes.len() > 1 {
+                    ui.indent(("matgraph-usage-nodes", usage.path.display().to_string()), |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            for node in &usage.nodes {
+                                let button = crate::a11y_audit::name(
+                                    ui.small_button(node),
+                                    egui::WidgetType::Button,
+                                    &tr!(
+                                        "ed-matgraph-editor-usage-open-node",
+                                        "Open at node { $name }",
+                                        name = node.clone()
+                                    ),
+                                );
+                                if button.clicked() {
+                                    *open = Some(UsageOpen {
+                                        path: usage.path.clone(),
+                                        node: Some(node.clone()),
+                                    });
+                                }
+                            }
+                        });
+                    });
                 }
             }
         }

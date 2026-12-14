@@ -562,3 +562,45 @@ fn a_cell_centered_level_loads_its_heights_at_cell_centers() {
         );
     }
 }
+
+/// `despawn_other_levels` removes another level's terrain even when it carries unsaved sculpt or
+/// paint edits, while leaving the requested level's own terrain intact.
+#[test]
+fn despawn_other_levels_removes_other_level_even_with_unsaved_edits() {
+    let p = project("despawn-removes-other-unsaved");
+    let roots = LevelTerrainRoots {
+        assets: p.assets.clone(),
+        cooked: p.cooked.clone(),
+        level: regia_terrain::UNTITLED_LEVEL_KEY.to_owned(),
+    };
+    let mut world = World::new();
+    let settings = LevelSettings {
+        terrain: Some(arena_terrain()),
+        ..LevelSettings::default()
+    };
+    let spawn = spawn_level_terrain(&mut world, &roots, &settings).expect("spawn");
+    let entity = spawn.entity.expect("terrain entity");
+    world
+        .get_mut::<regia_terrain::TerrainEdits>(entity)
+        .expect("edits")
+        .note_paint(regia_terrain::DirtyRect {
+            col_start: 0,
+            col_end: 1,
+            row_start: 0,
+            row_end: 1,
+        });
+    assert_eq!(
+        regia_terrain::despawn_other_levels(&mut world, regia_terrain::UNTITLED_LEVEL_KEY),
+        0,
+        "same level key is kept"
+    );
+    assert!(world.get_entity(entity).is_ok());
+
+    assert_eq!(
+        regia_terrain::despawn_other_levels(&mut world, "maps/saved.level.ron"),
+        1,
+        "another level's terrain is despawned even with unsaved edits"
+    );
+    assert!(world.get_entity(entity).is_err());
+    let _ = std::fs::remove_dir_all(&p.root);
+}

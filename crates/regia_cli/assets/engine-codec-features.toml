@@ -1,0 +1,30 @@
+# The codec path of the engine's feature tables, compiled into `regia_cli::package_codecs` (ADR-11474).
+# A crate copy: compiled code reads nothing outside its crate folder (ADR-1485, `cargo xtask check-packaging`).
+# `[regia]` and `[regia_dylib]` keep only the features whose expansion reaches `regia_media`; `[regia_media]` is
+# whole. The test `package_codecs::tests::the_built_in_tables_match_the_engine_manifests` recomputes these
+# tables from crates/regia/Cargo.toml, crates/regia_dylib/Cargo.toml and crates/regia_media/Cargo.toml and
+# prints the expected text when they drift.
+
+[regia]
+"media" = ["dep:regia_media", "regia_framework/media"]
+"media-codecs" = ["media", "regia_media/video"]
+"media-codecs-asm" = ["media-codecs", "regia_media/av1-nasm"]
+"media-encode" = ["media", "regia_media/media-encode", "regia_agent?/media-encode"]
+"voice-opus" = ["media", "regia_media/voice-opus"]
+
+[regia_dylib]
+"media" = ["regia/media"]
+"media-codecs" = ["regia/media-codecs"]
+"media-codecs-asm" = ["regia/media-codecs-asm"]
+"media-encode" = ["regia/media-encode"]
+"voice-opus" = ["regia/voice-opus"]
+
+[regia_media]
+"av1" = ["dep:rav1d"]
+"av1-nasm" = ["av1", "rav1d?/asm"]
+"default" = []
+"media-encode" = ["dep:rav1e", "dep:unsafe-libopus"]
+"opus" = ["dep:unsafe-libopus"]
+"video" = ["av1", "opus", "vorbis"]
+"voice-opus" = ["dep:unsafe-libopus"]
+"vorbis" = ["dep:lewton"]

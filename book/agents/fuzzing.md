@@ -92,7 +92,7 @@ Besides one target per frozen format, the registry has:
 | `net.input_bundle_budget` | An input bundle of large legal samples (600 and 280 B), decoded whole and encoded again; it must fit one datagram (ADR-8468). |
 | `net.link_pair_impaired` | A script (`NPAR`) of one impaired link (seeded delay, jitter, loss, duplicates, reordering, one two-way outage of up to 6 s, each read inside the envelope of the seeded link test) and up to 48 reliable messages of up to 20 KB sent by either end. Two real connections poll every 10 ms through a `NetConditioner` per direction, so the senders' own loss detection, probe timeouts, outage recovery and pacing do the resending. Any link failure (an honest sender stalled out by the reassembly deadline was the case it was written for), a message out of order or twice, or one still missing after 120 s of virtual time is a finding (ADR-8521). |
 | `net.lobby_hub_msg` | The self-hosted lobby hub's requests and events (`lobby::hub::HubMessage`, one of every kind): decoded with the hub's bounded decoder (a count or length over its cap is refused before anything is read, trailing bytes are an error), re-encoded, and decoded again; a message that does not round-trip is a `bug` (ADR-8559). |
-| `net.pause_frames` | Every wire 7 reservation (spec 124 § 17, ADR-10449) as a run of chunks, `selector u8 \| length u16 \| bytes`: 0 the replication runtime's pause frame (`TAG_PAUSE`, records `State`, `Ctl`, `Refused`, `Policy`, `Roles` and the reserved kinds), 1 a lockstep frame body with its control section, 2 a `KIND_PAUSE_CTL` payload, 3 a catch-up head and its engine sections, 4 a journal control record, 5 an accept with the spectator connection class. Each chunk is decoded and encoded again; what decodes must round-trip. |
+| `net.pause_frames` | Every wire 7 reservation (spec 124 § 17, ADR-10449) as a run of chunks, `selector u8 \| length u16 \| bytes`: 0 the replication runtime's pause frame (`TAG_PAUSE`, records `State`, `Ctl`, `Refused`, `Policy`, `Roles` and the reserved kinds), 1 a lockstep frame body with its control section, 2 a `KIND_PAUSE_CTL` payload, 3 a catch-up head and its engine sections, 4 a journal control record, 5 an accept with the spectator connection class, 6 lockstep pause control records and the ledger section (`regia_net::lockstep`, `count u8` and that many `length u16 \| bytes` items), 7 a pause record body of the server-run pause (`regia_net::pause`: the `State`, `Ctl`, `Refused`, `Policy` and `Roles` decoders, every count checked against its cap before anything is allocated, ADR-11572). Each chunk is decoded and encoded again; what decodes must round-trip. |
 | `net.lobby_hub_policy` | Hostile request sequences against a lobby hub core holding a request policy (`GameProtocolPolicy`: game `partner`, protocol `17`, a display-text check): framed records of a session byte and a hub request, applied in order with the directory flushed and drained after each. A listed lobby or a flushed card that fails the policy, or a refusal by the policy that changed the directory generation or a room, is a `bug` (partner request R75, ADR-11065). |
 
 Crates above the agent add their own targets (`source: "extension"`): with the Lua host installed, `lua.luamod` (the
@@ -266,8 +266,14 @@ lock first, as `xtask fuzz build` does for `fuzz/`:
 
 ```text
 cp Cargo.lock crates/regia_media/fuzz/Cargo.lock
-cd crates/regia_media/fuzz && mkdir -p corpus/decode && cargo +nightly fuzz run decode corpus/decode ../tests/fixtures -- -max_total_time=1200
+cd crates/regia_media/fuzz && mkdir -p corpus/decode && RUSTFLAGS="--cfg sanitizer_compat" cargo +nightly fuzz run decode corpus/decode ../tests/fixtures -- -max_total_time=1200
+cd crates/regia_media/fuzz && mkdir -p corpus/opus_packet && RUSTFLAGS="--cfg sanitizer_compat" cargo +nightly fuzz run opus_packet corpus/opus_packet seeds/opus_packet -- -max_total_time=1200
 ```
+
+`opus_packet` feeds untrusted Opus packets through the video path's packet gate and the decoder (ADR-1911, ADR-2306);
+its seeds are in `seeds/opus_packet/`. `--cfg sanitizer_compat` is what every sanitizer build of the workspace needs
+(`docs/06-testing-and-ci.md` § 14): without it `crash-handler`'s `pthread_create` hides threads from ASan, which then aborts at
+the first thread join. `cargo xtask fuzz build` adds it to the registry build by itself.
 
 Its findings go in `crates/regia_media/fuzz/findings/decode/` by hand, and `tests/fuzz.rs` replays them
 (`committed_decode_findings_stay_fixed`). The Vorbis comment count of ADR-2723 is the first; `tests/vorbis_hostile_headers.rs`
@@ -285,8 +291,8 @@ Its seed matches `docs/formats/shot.example.ron`. Select it with `fuzz.run { "ta
 
 `editor.prefs`, `editor.keymap` and `editor.layout` are `fuzz.run` targets in a running editor, and since ADR-7902 so are
 `editor.window_state`, `editor.inspector_pins`, `editor.profile`, `editor.view_state`, `editor.snap_steps`,
-`editor.saved_searches` and `editor.theme` (the editor's other persisted files; `regia_editor::baseline_fuzz`'s test
-runs all ten). Because `regia_editor` is not
+`editor.saved_searches`, `editor.render_layers` and `editor.theme` (the editor's other persisted files;
+`regia_editor::baseline_fuzz`'s test runs all of them). Because `regia_editor` is not
 in xtask's graph, the guided fuzzer does not reach them; `crates/regia_editor/tests/editor_files_fuzz.rs` (ADR-3290) covers
 them and `Regia.toml` as Project Settings reads it: 12 seeds of 600 mutations per file with the engine's mutator, every
 truncation of a rich fixture, hostile inputs (deep nesting, NaN split fractions, huge lines, invalid UTF-8), and the same bytes
@@ -358,9 +364,59 @@ Their fixtures are the schema examples, also frozen as corpus v1.
 { "method": "fuzz.run", "params": { "target": "terrain.source_tiles", "iterations": 200 } }
 ```
 
+### The nightly run
+
+The nightly workflow (`.github/workflows/nightly.yml`, job `fuzz`; registered as `fuzz` in `docs/ci/nightly-jobs.toml`) runs
+`cargo xtask fuzz run-all --seconds-per-target 60 --parallel 4`, then both `crates/regia_media/fuzz` targets for 600 s each.
+Since ADR-11215 it fuzzes every cargo-fuzz target in the tree: `xtask`'s `the_nightly_fuzzes_every_cargo_fuzz_target` fails when
+a crate's cargo-fuzz `[[bin]]` has no nightly step. Before its first build the job sets `CARGO_BUILD_JOBS` from the memory the
+runner can really use (`scripts/ci-build-jobs.sh`: the smaller of `MemAvailable` and the cgroup's free room, 3 GiB per job, at
+most one job per core); the job log prints what it read. From 11-21 to 11-27 every night on the dev repository's runners ended
+with rustc killed by the out-of-memory killer before a target ran. The sanitizer subsets of `docs/06-testing-and-ci.md` § 14
+run beside it, in the job `sanitizers` (`scripts/tsan-subset.sh`, `scripts/asan-subset.sh`).
+
+A night is green when the `fuzz` and `sanitizers` jobs both pass. A failed `fuzz` night leaves its findings and logs in the
+`fuzz-findings` artifact: minimize-and-commit as above, or read the build log first when `fuzz/logs/summary.json` is missing
+(the job stopped before any target ran).
+
 ## a partner game network admission sequences (ADR-11098)
 
 | Target | Invariant |
 |---|---|
 | `net.hub_admission` | Up to 256 four-byte operations across 16 sessions in four source blocks: create, join, ask, approve, leave, report, heartbeat, handoff and proven-source changes. An independent allocation model keeps each pending charge at its original source despite reconnect churn. No block exceeds its two lobby allocations or four pending asks; ownership handoff keeps the creating charge; all pending asks expire after a final step of the longest pending lifetime (ADR-12289). |
 | `net.client_poll_gap` | Up to 32 two-byte polling gaps after a sealed loopback handshake. Server traffic queues while the client does not read; a local gap of at least the 20000 ms timeout, once the startup grace from admission has passed (no game data arrives), cannot leave a connected client alive after receiving stale backlog; inside the grace the link is kept, as the server keeps the peer. |
+
+## Solver-world rollback codecs (ADR-14405)
+
+| Target | Input and checks |
+|---|---|
+| `phys_world_snapshot` | Raw `phyworld` v4 payload, up to 1 MiB and 4096 elements per collection. Decodes without an integrity barrier, validates all body contact lists including unreachable cycles and counter ceilings, steps a clone once, and re-encodes the original for canonical round-trip. |
+| `phys_world_snapshot_frame` | Integrity-framed World v2. Checks the envelope before the same world validation and one-step consumer. |
+| `phys_world_command_log` | Raw `phycmdlg` v1 body under the same limits. Checks ordered entries and next-sequence validity and re-encodes. |
+| `phys_world_capture` | Raw `phycapt` v1 body under the same limits. Decodes its nested command log and checkpoints and re-encodes; it does not replay arbitrary commands. |
+
+These are transient, build/schema-specific rollback and diagnostic codecs, with `format: null`.
+They are not frozen project-content formats and have no content-format hash row, migrator or
+`upgrade-project` entry. Unsupported versions are rejected. Durable game/project saves need a
+separately registered content format. The global `RGPHYS01` seed describes primitive folding;
+World's field schema is identified by `(phyworld, 4)` when comparing state hashes.
+
+```json
+{ "jsonrpc": "2.0", "id": 1, "method": "fuzz.run",
+  "params": { "target": "phys_world_snapshot", "seed": 14304, "iterations": 200 } }
+```
+
+Use the raw target for a project-relative `path` containing `state::to_bytes(&world)` output.
+Use `phys_world_snapshot_frame` for `World::save_snapshot()` output. The four original hostile
+counter/cycle/sequence inputs have deterministic rejection regressions in
+`crates/regia_phys_core/tests/world_snapshot_hostile.rs`; the agent target tests also prove that
+mutated step and command-sequence fields reach the underlying decoders.
+
+## Physics v2 ragdoll authoring
+
+`ragdoll-v2` fuzzes `.ragdoll_v2.ron` version 1: the loader parses the asset, instantiates it against
+a fixed two-bone skeleton through `RagdollV2World::spawn_from_skeleton`, and re-encodes it. This covers
+part shapes, masses, limits, skeleton references and atomic creation validation as well as RON syntax.
+Use `fuzz.run { "target": "ragdoll-v2", "seed": 1, "iterations": 100 }` and inspect `fuzz.targets` for
+the registry descriptor. Its frozen format-corpus fixture is generated with the initial format hash
+at integration; no existing corpus fixture changes.

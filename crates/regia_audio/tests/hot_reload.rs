@@ -3,6 +3,9 @@
 //! [`SoundAssets::add_file`] replaces the sound in place within one second (its handle stays
 //! valid; the next play uses the new sound). A file that no longer decodes keeps the previous
 //! sound.
+// `regia_asset::hot_reload` (the file watcher) is not built on Android, so neither is this test
+// (`cargo ndk -t arm64-v8a check --workspace --tests`, v09-owed-runs-android-1 leftover v09-po-and1-03).
+#![cfg(not(target_os = "android"))]
 
 use std::path::Path;
 use std::time::{Duration, Instant};

@@ -800,7 +800,7 @@ mod tests {
         let speech = speech_like(10.0);
         let asset = stereo_asset(&speech, &speech);
         for rate in [0.5f32, 0.75, 1.5, 2.0] {
-            let started = std::time::Instant::now();
+            let started = regia_core::clock::Instant::now();
             let out = stretch_asset(&asset, 0.0, 10.0, rate).expect("stretch");
             let took = started.elapsed().as_secs_f64();
             let secs = out.duration_secs();

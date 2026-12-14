@@ -83,7 +83,10 @@ Deletes the entities with their subtrees. One undo entry; undo brings them back 
 their guids, so earlier undo entries still find them) and redo deletes them again. Entities without an
 `EntityGuid` are deleted but cannot come back.
 
-Returns `{ deleted, undoable }`.
+Params: `entities`, `clear_references` (default false). Returns `{ deleted, referrers, cleared, undoable }`:
+`referrers` lists the entity fields of other entities that pointed at a deleted entity, and with
+`clear_references: true` those fields are cleared in the same undo entry (`cleared` counts them). See
+[Outliner batch edits](outliner-batch-edits.md).
 
 ## `editor.select_hierarchy`
 
@@ -131,3 +134,15 @@ that drive the panel with synthetic pointer input. `seeing.screenshot` shows the
 
 During a multi-client play-in-editor session, `editor.hierarchy { client }` answers for that client's world
 (`client` is the 0-based index of `editor.pie_net_clients`).
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+editor.delete
+editor.duplicate {"entity": 4294967301}
+editor.group
+editor.select_hierarchy {"scope": "subtree", "mode": "set"}
+```

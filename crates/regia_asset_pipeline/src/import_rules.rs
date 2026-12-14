@@ -233,6 +233,7 @@ pub fn known_fields(importer: &str) -> Option<&'static [&'static str]> {
         "forward",
         "scale",
         "lossless_clips",
+        "lossless_clip_names",
         "clips",
         // Cooked foot contact curves (ADR-8308).
         "contact_curves",
@@ -247,6 +248,7 @@ pub fn known_fields(importer: &str) -> Option<&'static [&'static str]> {
         "uv_set",
         "limits",
         "lossless_clips",
+        "lossless_clip_names",
     ];
     const OBJ: &[&str] = &["scale", "limits"];
     const BVH: &[&str] = &[
@@ -262,6 +264,7 @@ pub fn known_fields(importer: &str) -> Option<&'static [&'static str]> {
         "retarget",
         "limits",
         "lossless_clips",
+        "lossless_clip_names",
         "contact_curves",
     ];
     const AUDIO: &[&str] = &[

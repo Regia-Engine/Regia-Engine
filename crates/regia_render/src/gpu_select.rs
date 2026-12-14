@@ -516,12 +516,33 @@ pub fn adapter_for_surface(
 ) -> Result<(Option<wgpu::Adapter>, AdapterSelection), crate::RenderError> {
     let (chosen, selection) = select_for_surface(instance, Some(surface));
     if let AdapterSelection::Refused(reason) = &selection {
-        return Err(refused(reason));
+        return Err(crate::device::require_adapter(refused(reason)));
     }
-    Ok((
-        chosen.or_else(|| default_adapter(instance, Some(surface))),
-        selection,
-    ))
+    let picked = chosen.or_else(|| default_adapter(instance, Some(surface)));
+    if let Some(adapter) = picked {
+        crate::device::require_hardware_adapter(&adapter.get_info(), &selection);
+        return Ok((Some(adapter), selection));
+    }
+    if crate::device::require_adapter_mode() != crate::device::RequireAdapterMode::Off {
+        let fallback = regia_core::tasks::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            force_fallback_adapter: false,
+            compatible_surface: Some(surface),
+            ..Default::default()
+        }))
+        .or_else(|_| {
+            regia_core::tasks::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                force_fallback_adapter: true,
+                compatible_surface: Some(surface),
+                ..Default::default()
+            }))
+        })
+        .map_err(|err| crate::device::require_adapter(crate::RenderError::NoAdapter(err)))?;
+        crate::device::require_hardware_adapter(&fallback.get_info(), &selection);
+        return Ok((Some(fallback), selection));
+    }
+    Ok((None, selection))
 }
 
 #[cfg(test)]

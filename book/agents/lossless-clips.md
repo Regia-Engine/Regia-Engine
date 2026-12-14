@@ -14,6 +14,12 @@ them to 0 to keep every authored key). On dense clips a compressed payload is un
 lossless one, so lossless clips cost four times the disk and pak space or more; in memory both are ordinary
 `f32` clips.
 
+In `.meta` v4 (ADR-13933, ADR-13956), importer settings may also set `lossless_clip_names: ["take"]` to opt in individual
+clips by name without switching the whole source. Each named clip cooks lossless when `lossless_clips` is false,
+and the BVH importer treats that clip's reduction tolerances as 0. A missing list leaves the source-wide
+`lossless_clips` bool in control (the bool still does not skip import-time key reduction). Upgrading a `.meta` v3
+file drops `lossless_clip_names` so older files cook unchanged.
+
 ## Setting it
 
 Through the agent protocol, on a source that has been cooked once:

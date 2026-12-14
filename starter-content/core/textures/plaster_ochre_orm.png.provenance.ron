@@ -1,0 +1,15 @@
+(
+    format_version: 1,
+    asset: "textures/plaster_ochre_orm.png",
+    origin: Generated(
+        generator: "regia_templates:texgen/plaster_ochre",
+        seed: 24076,
+        params_hash: "b3:0c0379d68be234a373193dfaeb2c08aecef2847fedc91122c0494664a33225a9",
+    ),
+    license: "CC0-1.0",
+    attribution_required: false,
+    attribution_text: None,
+    copyright_holder: Some("Sphenisca Regia LLC"),
+    created: "2026-12-02",
+    content_hash: "b3:708148b1af0b7377db134f4b20839c69c74e9f857efe42c6df6c8c04c2b77624",
+)

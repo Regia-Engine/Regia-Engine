@@ -28,10 +28,11 @@
 //! Where the host has no platform runner (a headless loop), it calls [`poll_fast_exit`] after each
 //! update, as the runner does.
 
+use regia_core::clock::Instant;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::mpsc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use regia_app::prelude::*;
 
@@ -201,6 +202,7 @@ pub fn request_fast_exit(world: &mut World, code: i32, reason: &str, delay_frame
         .get_resource::<FastExitSettings>()
         .cloned()
         .unwrap_or_default();
+    crate::lifeline::begin_exit(world, settings.hard_deadline, settings.deadline_exit_code);
     if let Some(deadline) = settings.hard_deadline {
         // Never disarmed: it also covers a flush job or an exit that blocks.
         let _ = crate::exit::arm_exit_watchdog(deadline, settings.deadline_exit_code);

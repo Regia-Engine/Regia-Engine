@@ -9,6 +9,11 @@
 //!
 //! Diagnostics use source-local meters, before import scale or axis conversion.
 //! They never rewrite geometry. Repeated instances of a mesh are not duplicates.
+//! Triangle lists, strips and fans are visited in both modes; strips and fans expand with the
+//! glTF 2.0 § 3.7.2.1 formulas (KI-TL-019, ADR-11421). Robust mode reads the `texCoord` of
+//! every texture a material samples from the raw JSON, honoring a `KHR_texture_transform`
+//! `texCoord` override, across the core material and the ratified `KHR_materials_*`
+//! extensions (KI-TL-018, ADR-11421).
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -156,14 +161,15 @@ pub struct RigChannelWarning {
     pub node: usize,
 }
 
-/// A non-triangle-list primitive excluded from geometry comparison.
+/// A point or line primitive excluded from geometry comparison (triangle strips and fans are
+/// expanded and compared, KI-TL-019).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SkippedPrimitive {
     /// Source mesh index.
     pub mesh: usize,
     /// Source primitive index.
     pub primitive: usize,
-    /// glTF primitive mode (0–3, 5 or 6).
+    /// glTF primitive mode (0–3).
     pub mode: u32,
 }
 
@@ -181,7 +187,7 @@ pub struct GltfLintReport {
     pub input_usage: crate::content_lint::ContentUsage,
     /// Number of mesh definitions examined, including unused definitions.
     pub meshes: usize,
-    /// Number of triangle-list primitives examined.
+    /// Number of triangle primitives (lists, strips and fans) examined.
     pub primitives: usize,
     /// Number of triangles examined, including duplicate copies.
     pub triangles: usize,
@@ -234,8 +240,8 @@ fn charge(total: &mut usize, amount: usize, limit: usize, name: &str) -> Result<
 
 type TriangleKey = [[u32; 3]; 3];
 
-/// One triangle-list primitive kept so a later threshold change can rerun geometry checks
-/// without opening the glTF again (ADR-8390).
+/// One triangle primitive (strips and fans expanded) kept so a later threshold change can rerun
+/// geometry checks without opening the glTF again (ADR-8390).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CapturedPrimitive {
     /// Source mesh index.
@@ -246,7 +252,7 @@ pub struct CapturedPrimitive {
     pub positions_bits: Vec<[u32; 3]>,
     /// TEXCOORD_0 components as IEEE-754 bit patterns, when the primitive has them.
     pub uv_bits: Option<Vec<[u32; 2]>>,
-    /// Triangle index triples.
+    /// Triangle index triples, after strip and fan expansion.
     pub triangles: Vec<[u32; 3]>,
 }
 
@@ -255,9 +261,9 @@ pub struct CapturedPrimitive {
 pub struct CapturedMesh {
     /// Source mesh index.
     pub index: usize,
-    /// True when every primitive was a triangle list.
+    /// True when every primitive was triangle topology (list, strip or fan).
     pub complete: bool,
-    /// Triangle-list primitives in document order.
+    /// Triangle primitives in document order.
     pub primitives: Vec<CapturedPrimitive>,
 }
 
@@ -270,7 +276,7 @@ pub struct CapturedMesh {
 pub struct CapturedGeometry {
     /// Meshes in document order.
     pub meshes: Vec<CapturedMesh>,
-    /// Non-triangle primitives.
+    /// Point and line primitives.
     pub skipped_primitives: Vec<SkippedPrimitive>,
     /// Rig warnings from the parse.
     pub rig_channels: Vec<RigChannelWarning>,
@@ -330,7 +336,7 @@ pub fn lint_gltf_captured(
     budget: &mut crate::content_lint::ContentBudget<'_>,
 ) -> Result<(GltfLintReport, CapturedGeometry), GltfLintError> {
     settings.validate()?;
-    let (document, buffers) = crate::open_gltf_bounded(path, budget)?;
+    let (document, buffers, raw) = crate::content_lint::loader::open_with_raw(path, budget)?;
     let mut report = GltfLintReport {
         input_limits: budget.limits().clone(),
         mode: settings.mode,
@@ -340,7 +346,6 @@ pub fn lint_gltf_captured(
     let robust = settings.mode == CoincidenceMode::Robust;
     let mut candidates = 0_usize;
     let mut attribute_elements = 0_usize;
-    let unread = unread_material_labels(&document);
     let mut captured_meshes = Vec::new();
     // Exact keys, not hash-only equality: attribute/accessor packing and index order do not matter.
     let mut mesh_keys = BTreeMap::<Vec<TriangleKey>, usize>::new();
@@ -352,7 +357,7 @@ pub fn lint_gltf_captured(
         let mut robust_primitives = Vec::new();
         let mesh_uv_sets = mesh
             .primitives()
-            .flat_map(|p| material_uv_sets(&p.material()))
+            .flat_map(|p| material_uv_sets(&raw, p.material().index()))
             .collect::<std::collections::BTreeSet<_>>();
         let mut captured_prims = Vec::new();
         for primitive in mesh.primitives() {
@@ -361,10 +366,10 @@ pub fn lint_gltf_captured(
             if robust && matches!(mode, 4..=6) {
                 let context = || format!("mesh {} primitive {}", mesh.index(), primitive.index());
                 let data = read_robust_primitive(
-                    &primitive,
+                    (mesh.index(), &primitive),
                     &buffers,
                     &mesh_uv_sets,
-                    &unread,
+                    &raw,
                     settings,
                     (&mut vertices, &mut report.triangles, &mut attribute_elements),
                     &context,
@@ -379,7 +384,7 @@ pub fn lint_gltf_captured(
                 report.primitives += 1;
                 continue;
             }
-            if primitive.mode() != gltf::mesh::Mode::Triangles {
+            if !matches!(mode, 4..=6) {
                 complete = false;
                 report.skipped_primitives.push(SkippedPrimitive {
                     mesh: mesh.index(),
@@ -402,15 +407,12 @@ pub fn lint_gltf_captured(
             let index_count = primitive
                 .indices()
                 .map_or(position_accessor.count(), |a| a.count());
-            if !index_count.is_multiple_of(3) {
-                return Err(GltfLintError::Geometry(format!(
-                    "{} has an incomplete triangle",
-                    context()
-                )));
-            }
+            let triangle_count = topology_triangle_count(mode, index_count).ok_or_else(|| {
+                GltfLintError::Geometry(format!("{} has an incomplete triangle", context()))
+            })?;
             charge(
                 &mut report.triangles,
-                index_count / 3,
+                triangle_count,
                 settings.max_triangles,
                 "max_triangles",
             )?;
@@ -445,13 +447,9 @@ pub fn lint_gltf_captured(
                     )));
                 }
             };
-            let (triangles, tail) = indices.as_chunks::<3>();
-            if !tail.is_empty() {
-                return Err(GltfLintError::Geometry(format!(
-                    "{} has an incomplete triangle",
-                    context()
-                )));
-            }
+            let expanded = expand_topology(mode, &indices)
+                .map_err(|e| GltfLintError::Geometry(format!("{}: {e}", context())))?;
+            let triangles = expanded.as_slice();
             let pairs = coincident_pairs(&positions, uvs.as_deref(), triangles, &settings.geometry)
                 .map_err(|e| GltfLintError::Geometry(format!("{}: {e}", context())))?;
             for pair in pairs {
@@ -631,47 +629,104 @@ pub fn evaluate_captured(
     Ok(report)
 }
 
-/// Document-wide labels for material data this build cannot read (ADR-8347).
-fn unread_material_labels(document: &gltf::Document) -> std::collections::BTreeSet<String> {
-    const READ: [&str; 4] = [
-        "KHR_materials_emissive_strength",
-        "KHR_materials_ior",
-        "KHR_materials_transmission",
-        "KHR_materials_volume",
-    ];
-    let mut labels = std::collections::BTreeSet::new();
-    for name in document.extensions_used() {
-        if name == "KHR_texture_transform" {
-            labels.insert("khr_texture_transform_unread".to_owned());
-        } else if name.starts_with("KHR_materials_") && !READ.contains(&name) {
-            labels.insert("material_extension_unread".to_owned());
-        }
-    }
-    labels
+/// Ratified `KHR_materials_*` extensions this lint reads (KI-TL-018). Every texture-info field
+/// of these objects (a key ending in `Texture`) contributes its `texCoord`; the rest are scalar
+/// properties of the material index, which the comparison already keys on.
+const READ_MATERIAL_EXTENSIONS: [&str; 13] = [
+    "KHR_materials_anisotropy",
+    "KHR_materials_clearcoat",
+    "KHR_materials_diffuse_transmission",
+    "KHR_materials_dispersion",
+    "KHR_materials_emissive_strength",
+    "KHR_materials_ior",
+    "KHR_materials_iridescence",
+    "KHR_materials_pbrSpecularGlossiness",
+    "KHR_materials_sheen",
+    "KHR_materials_specular",
+    "KHR_materials_transmission",
+    "KHR_materials_unlit",
+    "KHR_materials_volume",
+];
+
+fn raw_material(raw: &serde_json::Value, index: Option<usize>) -> Option<&serde_json::Value> {
+    raw.get("materials")?.as_array()?.get(index?)
 }
 
-/// `texCoord` of every texture the material samples. The default material samples none.
-fn material_uv_sets(material: &gltf::Material<'_>) -> Vec<u32> {
-    let pbr = material.pbr_metallic_roughness();
+/// The set a texture-info object samples: a `KHR_texture_transform` `texCoord` override wins
+/// over the texture's own `texCoord` (default 0).
+fn texture_info_set(info: &serde_json::Value) -> Option<u32> {
+    info.get("index")?;
+    let own = info
+        .get("texCoord")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    let set = info
+        .pointer("/extensions/KHR_texture_transform/texCoord")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(own);
+    u32::try_from(set).ok()
+}
+
+fn texture_fields(object: &serde_json::Value, sets: &mut Vec<u32>) {
+    if let Some(fields) = object.as_object() {
+        for (key, value) in fields {
+            if key.ends_with("Texture")
+                && let Some(set) = texture_info_set(value)
+            {
+                sets.push(set);
+            }
+        }
+    }
+}
+
+/// `texCoord` of every texture the material samples (core slots and read extensions, after
+/// `KHR_texture_transform`). The default material samples none.
+fn material_uv_sets(raw: &serde_json::Value, index: Option<usize>) -> Vec<u32> {
     let mut sets = Vec::new();
-    sets.extend(pbr.base_color_texture().map(|t| t.tex_coord()));
-    sets.extend(pbr.metallic_roughness_texture().map(|t| t.tex_coord()));
-    sets.extend(material.normal_texture().map(|t| t.tex_coord()));
-    sets.extend(material.occlusion_texture().map(|t| t.tex_coord()));
-    sets.extend(material.emissive_texture().map(|t| t.tex_coord()));
-    sets.extend(
-        material
-            .transmission()
-            .and_then(|t| t.transmission_texture())
-            .map(|t| t.tex_coord()),
-    );
-    sets.extend(
-        material
-            .volume()
-            .and_then(|v| v.thickness_texture())
-            .map(|t| t.tex_coord()),
-    );
+    let Some(material) = raw_material(raw, index) else {
+        return sets;
+    };
+    if let Some(pbr) = material.get("pbrMetallicRoughness") {
+        texture_fields(pbr, &mut sets);
+    }
+    texture_fields(material, &mut sets);
+    if let Some(extensions) = material.get("extensions").and_then(serde_json::Value::as_object) {
+        for (name, body) in extensions {
+            if READ_MATERIAL_EXTENSIONS.contains(&name.as_str()) {
+                texture_fields(body, &mut sets);
+            }
+        }
+    }
     sets
+}
+
+/// Labels for material data of one primitive this build cannot read (ADR-8347): a
+/// `KHR_materials_*` extension outside [`READ_MATERIAL_EXTENSIONS`] on its material, or a
+/// `KHR_materials_variants` mapping on the primitive (variant materials are not compared).
+fn material_unread_labels(
+    raw: &serde_json::Value,
+    mesh: usize,
+    primitive: usize,
+    material: Option<usize>,
+) -> std::collections::BTreeSet<String> {
+    let mut labels = std::collections::BTreeSet::new();
+    let unknown = raw_material(raw, material)
+        .and_then(|m| m.get("extensions"))
+        .and_then(serde_json::Value::as_object)
+        .is_some_and(|extensions| {
+            extensions.keys().any(|name| {
+                name.starts_with("KHR_materials_") && !READ_MATERIAL_EXTENSIONS.contains(&name.as_str())
+            })
+        });
+    let variants = raw
+        .pointer(&format!(
+            "/meshes/{mesh}/primitives/{primitive}/extensions/KHR_materials_variants"
+        ))
+        .is_some();
+    if unknown || variants {
+        labels.insert("material_extension_unread".to_owned());
+    }
+    labels
 }
 
 type RobustCounters<'c> = (&'c mut usize, &'c mut usize, &'c mut usize);
@@ -679,10 +734,10 @@ type RobustCounters<'c> = (&'c mut usize, &'c mut usize, &'c mut usize);
 /// Reads one triangle, strip or fan primitive for the robust diagnostic. Every budget is
 /// charged and every count checked before the accessor is decoded.
 fn read_robust_primitive(
-    primitive: &gltf::Primitive<'_>,
+    (mesh, primitive): (usize, &gltf::Primitive<'_>),
     buffers: &[gltf::buffer::Data],
     mesh_uv_sets: &std::collections::BTreeSet<u32>,
-    unread: &std::collections::BTreeSet<String>,
+    raw: &serde_json::Value,
     settings: &GltfLintSettings,
     (vertices, triangles, attribute_elements): RobustCounters<'_>,
     context: &dyn Fn() -> String,
@@ -710,8 +765,8 @@ fn read_robust_primitive(
         )
     };
     let material = primitive.material();
-    let material_uv_sets: std::collections::BTreeSet<u32> = material_uv_sets(&material).into_iter().collect();
-    let has_textures = !material_uv_sets.is_empty();
+    let material_uv_sets: std::collections::BTreeSet<u32> =
+        material_uv_sets(raw, material.index()).into_iter().collect();
     let mut sets = Vec::new();
     for &set in mesh_uv_sets {
         if let Some(accessor) = primitive.get(&gltf::Semantic::TexCoords(set)) {
@@ -806,17 +861,13 @@ fn read_robust_primitive(
         triangles: expanded,
         material: material.index(),
         material_uv_sets,
-        material_unread: unread
-            .iter()
-            .filter(|label| {
-                material.index().is_some()
-                    && (label.as_str() != "khr_texture_transform_unread" || has_textures)
-            })
-            .cloned()
-            .collect(),
+        material_unread: material_unread_labels(raw, mesh, primitive.index(), material.index()),
         tex_coords,
         normals,
         skin,
         morph_targets,
     })
 }
+
+// Explicit source geometry repair (ADR-12145); cook and lint remain read-only.
+pub mod fix;

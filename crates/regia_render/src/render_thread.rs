@@ -52,8 +52,14 @@ const KEPT_ERRORS: usize = 16;
 type RendererCall<'env> = Box<dyn FnOnce(&mut FrameRenderer) + Send + 'env>;
 
 enum Command<'env> {
-    Frame(Box<(FrameScene<'env>, FrameTarget<'env>)>),
-    Call(RendererCall<'env>),
+    Frame(
+        Box<(FrameScene<'env>, FrameTarget<'env>)>,
+        Option<regia_core::profiling::TaskFlameContext>,
+    ),
+    Call(
+        RendererCall<'env>,
+        Option<regia_core::profiling::TaskFlameContext>,
+    ),
 }
 
 /// [`with_render_thread`]'s settings.
@@ -139,7 +145,8 @@ impl<'env> RenderThreadHost<'env> {
         scene: FrameScene<'env>,
         target: FrameTarget<'env>,
     ) -> Result<(), RenderThreadError> {
-        self.send_timed(Command::Frame(Box::new((scene, target))))?;
+        let flame = regia_core::profiling::TaskFlameContext::capture_current();
+        self.send_timed(Command::Frame(Box::new((scene, target)), flame))?;
         self.frames += 1;
         Ok(())
     }
@@ -155,11 +162,15 @@ impl<'env> RenderThreadHost<'env> {
         &mut self,
         call: impl FnOnce(&mut FrameRenderer) -> T + Send + 'env,
     ) -> Result<T, RenderThreadError> {
+        let flame = regia_core::profiling::TaskFlameContext::capture_current();
         let (reply, result) = mpsc::sync_channel(1);
-        self.send_timed(Command::Call(Box::new(move |renderer| {
-            // The host waits below; if it stopped waiting there is nobody to tell.
-            let _ = reply.send(call(renderer));
-        })))?;
+        self.send_timed(Command::Call(
+            Box::new(move |renderer| {
+                // The host waits below; if it stopped waiting there is nobody to tell.
+                let _ = reply.send(call(renderer));
+            }),
+            flame,
+        ))?;
         result.recv().map_err(|_| RenderThreadError::Stopped)
     }
 
@@ -178,7 +189,8 @@ impl<'env> RenderThreadHost<'env> {
         &mut self,
         call: impl FnOnce(&mut FrameRenderer) + Send + 'env,
     ) -> Result<(), RenderThreadError> {
-        self.send_timed(Command::Call(Box::new(call)))
+        let flame = regia_core::profiling::TaskFlameContext::capture_current();
+        self.send_timed(Command::Call(Box::new(call), flame))
     }
 
     /// The oldest frame error not read yet (a frame that failed does not stop the thread). Holds
@@ -284,7 +296,8 @@ fn render_loop<'env>(
     let mut failed = 0;
     for command in receive {
         match command {
-            Command::Frame(frame) => {
+            Command::Frame(frame, flame) => {
+                let _flame = flame.map(regia_core::profiling::TaskFlameContext::enter);
                 let _span = tracing::info_span!("render_thread_frame").entered();
                 let (scene, target) = *frame;
                 if let Err(err) = renderer.render_into(device, &scene, target) {
@@ -313,7 +326,10 @@ fn render_loop<'env>(
                     tracing::warn!(target: "regia_render", "render thread: the wait for a frame failed");
                 }
             }
-            Command::Call(call) => call(renderer),
+            Command::Call(call, flame) => {
+                let _flame = flame.map(regia_core::profiling::TaskFlameContext::enter);
+                call(renderer);
+            }
         }
     }
     failed

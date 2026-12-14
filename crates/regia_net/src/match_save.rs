@@ -1272,19 +1272,22 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), MatchSaveError> {
         std::process::id(),
         TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
     ));
-    let mut file = File::create(&temp).map_err(|source| MatchSaveError::Io {
-        path: temp.clone(),
-        source,
-    })?;
-    if let Err(source) = file.write_all(bytes) {
-        let _ = std::fs::remove_file(&temp);
-        return Err(MatchSaveError::Io { path: temp, source });
+    // The file closes at the end of this block, before the rename (a block, not `drop`: `File`
+    // has no `Drop` impl on wasm32, where clippy's `drop_non_drop` fires).
+    {
+        let mut file = File::create(&temp).map_err(|source| MatchSaveError::Io {
+            path: temp.clone(),
+            source,
+        })?;
+        if let Err(source) = file.write_all(bytes) {
+            let _ = std::fs::remove_file(&temp);
+            return Err(MatchSaveError::Io { path: temp, source });
+        }
+        if let Err(source) = file.sync_all() {
+            let _ = std::fs::remove_file(&temp);
+            return Err(MatchSaveError::Io { path: temp, source });
+        }
     }
-    if let Err(source) = file.sync_all() {
-        let _ = std::fs::remove_file(&temp);
-        return Err(MatchSaveError::Io { path: temp, source });
-    }
-    drop(file);
     if let Err(source) = std::fs::rename(&temp, path) {
         let _ = std::fs::remove_file(&temp);
         return Err(MatchSaveError::Io { path: temp, source });

@@ -76,7 +76,7 @@ pub use state::ReflectedState;
 pub use state_pacing::{PacingCaps, PacingState};
 pub use time::{
     DISCONTINUITY_GAP, FixedTime, FramePacing, MAX_DELTA, MAX_FIXED_HZ, MAX_PACING_FPS, MAX_SUBSTEPS_LIMIT,
-    MAX_TIME_SCALE, MIN_PACING_FPS, RealTime, SPIN_THRESHOLD, SimStep, Time, TimeUpdateStrategy,
+    MAX_TIME_SCALE, MIN_PACING_FPS, RealTime, SPIN_THRESHOLD, SimStep, StepPolicy, Time, TimeUpdateStrategy,
     enable_fixed_step, sleep_until,
 };
 pub use time::{PacingClock, SystemPacingClock, tighter_cap};

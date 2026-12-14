@@ -106,3 +106,12 @@ The measurement harness: `CHASE_UNITS=170 CHASE_SKINNED=1 do27_chase` skins the 
 two joints and gives every copy one mesh key; `CHASE_SKINNED_INSTANCING=0` draws them one by one.
 It prints the units' counters at the end of warm-up and the usual `cpu render_into` and
 `cpu encode` rows ([performance and benches](../user-guide/perf-benches.md)).
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+render.stats
+```

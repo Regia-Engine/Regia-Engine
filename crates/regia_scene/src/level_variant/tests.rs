@@ -122,6 +122,7 @@ fn an_override_wins_over_a_base_change_to_the_same_field_only() {
         component: LAMP.into(),
         path: ".intensity".into(),
         value: raw("7.0").expect("raw"),
+        via: Vec::new(),
     });
     let resolved = resolve_with(file, base(250.0)).expect("resolves");
     let lamp = resolved
@@ -163,6 +164,7 @@ fn a_chain_of_variants_applies_base_most_first_and_stops_at_the_limit() {
         component: T.into(),
         path: ".translation".into(),
         value: raw("(6.0, 0.0, 0.0)").expect("raw"),
+        via: Vec::new(),
     });
     v2.record_edits.push(LevelRecordEdit {
         target: g(C),
@@ -218,6 +220,7 @@ fn removing_an_entity_removes_its_descendants_and_missing_targets_warn() {
         component: T.into(),
         path: ".translation".into(),
         value: raw("(1.0, 1.0, 1.0)").expect("raw"),
+        via: Vec::new(),
     });
     let resolved = resolve_with(file, scene).expect("resolves");
     let left: Vec<Guid> = resolved.scene.entities.iter().map(|e| e.guid).collect();
@@ -246,19 +249,20 @@ fn the_file_round_trips_and_newer_or_broken_files_are_refused() {
             .expect("ron"),
         text
     );
-    let newer = text.replace("format_version: 1", "format_version: 9");
+    let current = format!("format_version: {LEVEL_VARIANT_FORMAT_VERSION}");
+    let newer = text.replace(&current, "format_version: 9");
     assert_eq!(
         LevelVariantFile::from_ron_str(&newer)
             .expect_err("newer")
             .reason(),
         "newer_version"
     );
-    let versionless = text.replace("format_version: 1,", "");
+    let versionless = text.replace(&format!("{current},"), "");
     assert_eq!(
         LevelVariantFile::from_ron_str(&versionless)
             .expect("v0")
             .format_version,
-        1
+        LEVEL_VARIANT_FORMAT_VERSION
     );
     let nil = text.replace(&g(BASE_ID).to_string(), &Guid::from_u128(0).to_string());
     assert_eq!(
@@ -316,6 +320,7 @@ fn revert_drops_entity_and_field_differences() {
         component: T.into(),
         path: ".scale".into(),
         value: raw("(2.0, 2.0, 2.0)").expect("raw"),
+        via: Vec::new(),
     });
     assert_eq!(file.mark(g(A)), EntityMark::Overridden);
     assert_eq!(file.mark(g(D)), EntityMark::Added);
@@ -477,5 +482,38 @@ fn the_fingerprint_names_the_document_fields() {
     ] {
         assert!(fingerprint.contains(field), "{field}: {fingerprint}");
     }
-    assert_eq!(level_variant_migration_sources(), vec![0]);
+    assert_eq!(level_variant_migration_sources(), vec![0, 1]);
+}
+
+/// Format 2 (ADR-12507): a v1 file (no override `via`) loads at v2 with every override's `via`
+/// empty, and a `via` path survives a save and reload.
+#[test]
+fn a_v1_level_variant_migrates_to_v2_and_an_override_via_round_trips() {
+    assert_eq!(LEVEL_VARIANT_FORMAT_VERSION, 2);
+    let text = variant().to_ron_string().expect("ron");
+    let v1 = text.replace(
+        &format!("format_version: {LEVEL_VARIANT_FORMAT_VERSION}"),
+        "format_version: 1",
+    );
+    assert!(v1.contains("format_version: 1,"), "{v1}");
+    let migrated = LevelVariantFile::from_ron_str(&v1).expect("v1 loads");
+    assert_eq!(migrated.format_version, 2);
+    assert!(migrated.overrides.iter().all(|o| o.via.is_empty()));
+
+    let mut file = variant();
+    file.overrides.push(PrefabOverride {
+        target: g(C),
+        component: LAMP.into(),
+        path: ".intensity".into(),
+        value: raw("9.0").expect("raw"),
+        via: vec![g(0xD1), g(0xD2)],
+    });
+    let saved = file.to_ron_string().expect("ron");
+    assert!(saved.contains("via:"), "{saved}");
+    let back = LevelVariantFile::from_ron_str(&saved).expect("reload");
+    assert_eq!(back, file);
+    assert_eq!(
+        back.overrides.last().map(|o| o.via.clone()),
+        Some(vec![g(0xD1), g(0xD2)])
+    );
 }

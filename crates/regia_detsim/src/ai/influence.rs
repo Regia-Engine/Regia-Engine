@@ -1,17 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
-// Portions copied from Direct Order 27 (ir-sim/src/ai/influence.rs lines 1-21, 55-306 and 308-440, commit
-// c9513623f, tag regia-absorb-4), ADR-8012. Mark: adapt (plan row S-10, ADR-8395). The grid, `flank_bearing` and
-// `line_of_fire` are DO27's code apart from rustfmt, doc comments and these named changes:
-// - line of sight goes through the `LineOfSight` trait (`los: L` where DO27 took `Option<&TerrainSampler>`; the
-//   heightfield rule moved to `los.rs`, same bits);
-// - std float `min`/`max`/`clamp` are `crate::float::det_*` (ADR-8085: the same bits away from a zero or NaN
-//   result), and `sin`/`cos`/`atan2`/`sqrt` are `crate::math` (libm 0.2.16, DO27's bits);
-// - DO27's re-export of its cover and salvage helpers (game code) is dropped, and its design-doc and map names
-//   are dropped from the comments;
-// - test fix: DO27's `#[test] #[test]` above `resize_covering_keeps_stamps_on_the_alpha_square` and the missing
-//   `#[test]` on `flank_bearing_returns_a_finite_bearing` (the bearing test never ran) are one misplaced
-//   attribute, put back on the bearing test.
-// The read accessors `cell_m`, `origin`, `threat_cells` and `control_cells` are new.
+// Plan row S-10, ADR-8395. The grid, `flank_bearing` and `line_of_fire` keep their arithmetic; line of sight goes
+// through the `LineOfSight` trait (the heightfield rule lives in `los.rs`, same bits); float `min`/`max`/`clamp`
+// are `crate::float::det_*` (ADR-8085: the same bits away from a zero or NaN result), and `sin`/`cos`/`atan2`/
+// `sqrt` are `crate::math`. The read accessors `cell_m`, `origin`, `threat_cells` and `control_cells` expose
+// the grid for tests and tools.
 
 //! Influence map and cover / line-of-sight queries.
 //!
@@ -35,8 +27,8 @@ pub const CELL_DECAY: f32 = 0.9;
 pub const DECAY_CYCLE_CELLS: usize = 160 * 160;
 
 /// True when nothing in `los` blocks the straight line from `from` to `to`: [`LineOfSight::clear`] as a
-/// function, for code written against Direct Order 27's `los_clear(terrain, from, to)` (pass the terrain
-/// `Option` as it is).
+/// function, for code written against a `los_clear(terrain, from, to)` call (pass the terrain `Option` as it
+/// is).
 pub fn los_clear<L: LineOfSight>(los: L, from: [f32; 3], to: [f32; 3]) -> bool {
     los.clear(from, to)
 }
@@ -323,14 +315,14 @@ mod tests {
     use super::*;
     use crate::ai::los::{HeightfieldLos, OpenField};
 
-    /// DO27's flat 64² sampler over 1280 m: zero everywhere.
+    /// A flat 64² sampler over 1280 m: zero everywhere.
     fn flat_sampler() -> HeightfieldLos<impl Fn(f32, f32) -> f32> {
         HeightfieldLos(|_: f32, _: f32| 0.0)
     }
 
-    /// DO27's ridge: a 20 m band across the map at world z ≈ 160 m (sample rows 37-43 of 64 over 1280 m,
-    /// 20 m apart, so 100..220 m with bilinear shoulders). The same test against DO27's own sampler type runs
-    /// in `regia_world_geom`'s `los_adapters` test.
+    /// A ridge: a 20 m band across the map at world z ≈ 160 m (sample rows 37-43 of 64 over 1280 m, 20 m
+    /// apart, so 100..220 m with bilinear shoulders). The same test against the terrain sampler type runs in
+    /// `regia_world_geom`'s `los_adapters` test.
     fn ridge_sampler() -> HeightfieldLos<impl Fn(f32, f32) -> f32> {
         HeightfieldLos(|_: f32, z: f32| if (100.0..=220.0).contains(&z) { 20.0 } else { 0.0 })
     }

@@ -42,6 +42,8 @@ const FORWARD_UTIL: &str = include_str!("../shaders/forward_util.wgsl");
 const FORWARD_SURFACE_WEATHER: &str = include_str!("../shaders/forward_surface_weather.wgsl");
 // Forward decals' pure helpers (ADR-3255).
 const FORWARD_DECALS: &str = include_str!("../shaders/forward_decals.wgsl");
+// Capsule occlusion by characters (ADR-11270).
+const FORWARD_CAPSULES: &str = include_str!("../shaders/forward_capsules.wgsl");
 
 fn add_module(
     composer: &mut Composer,
@@ -101,6 +103,7 @@ fn base_composer(overrides: Option<&OverrideMap>) -> Result<Composer, RenderErro
         (FORWARD_UTIL, "forward_util.wgsl"),
         (FORWARD_SURFACE_WEATHER, "forward_surface_weather.wgsl"),
         (FORWARD_DECALS, "forward_decals.wgsl"),
+        (FORWARD_CAPSULES, "forward_capsules.wgsl"),
     ] {
         add_module(&mut composer, source, file, overrides)?;
     }

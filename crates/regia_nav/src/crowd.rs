@@ -81,6 +81,8 @@
 //! When that slot is off the mesh, or the leader's corridor is narrower than the shape, the
 //! follower queues in a column behind the leader and returns to the slot once the corridor is
 //! wide enough.
+//! A follower no faster than its leader cannot close a gap; [`NavCrowd::set_formation_leader_slack`]
+//! caps the leader below its slowest follower so it can (opt-in, ADR-12576).
 
 use regia_app::prelude::*;
 use regia_core::math::{Vec3, det_atan2, det_sin_cos};
@@ -93,6 +95,9 @@ use crate::links::{LinkTable, NavLinkArc, NavLinkArcConfig, NavLinkKind, NavQuer
 use crate::mesh::{NavMesh, OffMeshLink};
 use crate::query::{NavQuery, find_nearest_allowed, find_nearest_on, funnel_into, portal_between};
 use crate::tile_cache::{NavPathOutcome, NavTileCache};
+
+mod air;
+pub use air::{NavAirControl, NavFlight, NavFlightHit};
 
 /// Catch-up gain for a formation follower: metres per second added per metre the slot is ahead.
 pub const FORMATION_CATCH_UP: f32 = 1.0;
@@ -751,6 +756,16 @@ pub struct CrowdAgent {
     facing: Vec3,
     /// Progress toward the next corner, for stuck detection.
     stuck: StuckTracker,
+    /// The body in flight under air control (ADR-11424).
+    flight: Option<NavFlight>,
+    /// Whether the current link traversal started under air control (latched at take-off,
+    /// ADR-11424).
+    air_traversal: bool,
+    /// The lateral input for flights (ADR-11424).
+    air_input: Vec3,
+    /// As a formation leader, the speed margin left to its slowest follower (`0..1`); `None`
+    /// walks at the agent's own `max_speed`.
+    leader_slack: Option<f32>,
 }
 
 /// One agent's progress record for stuck detection (NM-2).
@@ -838,6 +853,19 @@ impl CrowdAgent {
     /// The link the agent is crossing, if any.
     pub fn link_traversal(&self) -> Option<&NavLinkTraversal> {
         self.traversal.as_ref()
+    }
+
+    /// The body in flight when the crossing is under air control ([`NavAirControl`],
+    /// ADR-11424): its position, velocity and collisions. `None` on the ground, on the walk to
+    /// the take-off point, and for a crossing without air control (whose path is
+    /// [`NavLinkTraversal::position`]).
+    pub fn flight(&self) -> Option<&NavFlight> {
+        self.flight.as_ref()
+    }
+
+    /// The lateral input for flights ([`NavCrowd::set_air_input`]).
+    pub fn air_input(&self) -> Vec3 {
+        self.air_input
     }
 
     /// The reserved link the agent queues for, if any ([`CrowdAgentState::LinkQueued`]).
@@ -983,6 +1011,10 @@ pub struct NavCrowd {
     /// Buffers reused by every step. Taken out for the step so the agents and the buffers can
     /// be borrowed together.
     scratch: CrowdScratch,
+    /// In-flight control of ballistic crossings (ADR-11424).
+    air: NavAirControl,
+    /// Flight collisions so far (ADR-11424).
+    flight_collisions: u64,
 }
 
 impl NavCrowd {
@@ -1004,6 +1036,8 @@ impl NavCrowd {
             next_ticket: 0,
             stuck_events: Vec::new(),
             scratch: CrowdScratch::default(),
+            air: NavAirControl::default(),
+            flight_collisions: 0,
         })
     }
 
@@ -1198,6 +1232,10 @@ impl NavCrowd {
             slot_target: None,
             facing: Vec3::NEG_Z,
             stuck: StuckTracker::default(),
+            flight: None,
+            air_traversal: false,
+            air_input: Vec3::ZERO,
+            leader_slack: None,
         });
         Ok(id)
     }
@@ -1228,6 +1266,37 @@ impl NavCrowd {
         self.agents[i].column = false;
         self.agents[i].slot_target = None;
         Ok(())
+    }
+
+    /// Caps formation leader `leader`'s requested steering speed at `max_speed * (1 - slack)`
+    /// of its slowest follower, so followers as fast as the leader can still close a gap to their
+    /// slots. The cap applies only while some other agent's [`CrowdGroup`] names `leader`, and never
+    /// raises the request above the leader's own `max_speed`. `None` (the default) turns it off. Errors: a slack outside `0..1` or not
+    /// finite, or an unknown agent.
+    pub fn set_formation_leader_slack(
+        &mut self,
+        leader: CrowdAgentId,
+        slack: Option<f32>,
+    ) -> Result<(), NavCrowdError> {
+        if let Some(slack) = slack
+            && !(0.0..1.0).contains(&slack)
+        {
+            return Err(NavCrowdError::InvalidInput(
+                "formation leader slack must be in 0..1",
+            ));
+        }
+        let Some(i) = self.index_of(leader) else {
+            return Err(NavCrowdError::UnknownAgent(leader));
+        };
+        self.agents[i].leader_slack = slack;
+        Ok(())
+    }
+
+    /// The leader slack set on `leader`. Errors: an unknown id.
+    pub fn formation_leader_slack(&self, leader: CrowdAgentId) -> Result<Option<f32>, NavCrowdError> {
+        self.agent(leader)
+            .map(|agent| agent.leader_slack)
+            .ok_or(NavCrowdError::UnknownAgent(leader))
     }
 
     /// The formation membership of `id`. Errors: an unknown id.
@@ -1549,6 +1618,8 @@ impl NavCrowd {
             }
             let agent = &mut self.agents[i];
             agent.traversal = None;
+            agent.flight = None;
+            agent.air_traversal = false;
             agent.position = t.start;
             agent.velocity = Vec3::ZERO;
             agent.corners.clear();
@@ -1640,6 +1711,10 @@ impl NavCrowd {
                     arc.end += delta;
                     arc.apex += delta;
                 }
+            }
+            if let Some(f) = &mut agent.flight {
+                f.position += delta;
+                f.floor += delta.y;
             }
             agent.needs_replan = true;
             agent.walls_valid = false;
@@ -2356,6 +2431,8 @@ impl NavCrowd {
         agent.walls_valid = false;
         agent.state = CrowdAgentState::OffMeshLink;
         agent.link_wait = None;
+        agent.flight = None;
+        agent.air_traversal = self.air.enabled && arc.is_some();
         if self.config.link_queue.exclusive {
             self.link_holders.insert(landing.link as usize, agent.id);
         }
@@ -2394,6 +2471,10 @@ impl NavCrowd {
     /// Moves agent `i` one step along its link; on the last step it lands and walks on (or
     /// stands, when its target was cleared meanwhile).
     fn advance_traversal(&mut self, mesh: &NavMesh, i: usize) {
+        // An air-controlled flight integrates its own body (ADR-11424).
+        if self.advance_flight(mesh, i) {
+            return;
+        }
         let extents = self.config.snap_extents;
         let agent = &mut self.agents[i];
         let Some(mut t) = agent.traversal else {
@@ -2413,6 +2494,7 @@ impl NavCrowd {
             t.end
         };
         agent.traversal = None;
+        agent.air_traversal = false;
         agent.walls_valid = false;
         let id = agent.id;
         if self.link_holders.get(&t.link) == Some(&id) {
@@ -2762,7 +2844,7 @@ impl NavCrowd {
         } else {
             1.0
         };
-        let speed = agent.params.max_speed;
+        let speed = self.leader_speed(i);
         let mut dvel = dir * (speed * scale);
 
         if agent.params.separation && agent.params.separation_weight > 0.0 {
@@ -2795,6 +2877,27 @@ impl NavCrowd {
         // let an agent near its goal still move at up to `max_speed * (1 - velocity_bias)`.
         self.agents[i].desired_speed = (speed * scale).max(dvel.length());
         dvel
+    }
+
+    /// Agent `i`'s requested steering speed: its `max_speed`, capped by its slack against its slowest
+    /// follower when it leads a formation.
+    fn leader_speed(&self, i: usize) -> f32 {
+        let agent = &self.agents[i];
+        let max_speed = agent.params.max_speed;
+        let Some(slack) = agent.leader_slack else {
+            return max_speed;
+        };
+        let id = agent.id;
+        let slowest = self
+            .agents
+            .iter()
+            .filter(|other| other.id != id && other.group.is_some_and(|group| group.leader == id))
+            .map(|other| other.params.max_speed)
+            .reduce(f32::min);
+        match slowest {
+            Some(slowest) => max_speed.min(slowest * (1.0 - slack)),
+            None => max_speed,
+        }
     }
 
     /// Follower `i` matches its leader and pulls toward the slot (or the column point).

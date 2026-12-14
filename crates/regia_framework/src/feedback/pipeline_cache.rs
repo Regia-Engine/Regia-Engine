@@ -20,10 +20,36 @@ pub struct PipelineCacheAttachment {
 }
 
 impl PipelineCacheAttachment {
-    /// Reads an intact saved cache within `max_bytes`, also capped to half the bundle
-    /// reader's size limit. Missing, stale, invalid or oversized files are omitted by
-    /// the bundle writer with this error as its diagnostic; the feedback itself survives.
-    pub(super) fn read(&self, max_bytes: u64) -> Result<Vec<u8>, String> {
+    /// Reads an intact cache within `max_bytes`, also capped to half the bundle reader's size
+    /// limit. When `allow_live_snapshot` is true (normal feedback on the feedback worker, never
+    /// crash capture, validation breadcrumbs, or after device loss) and the attachment names the
+    /// installed cache with unsaved pipelines, snapshots the live cache off-thread so unsaved
+    /// pipelines do not wait for a disk checkpoint (ADR-11555). If the live snapshot exceeds the
+    /// budget or fails validation, falls back to reading the saved file on disk. Missing, stale,
+    /// invalid or oversized data is omitted by the bundle writer with this error as its
+    /// diagnostic; the feedback itself survives.
+    pub(super) fn read(&self, max_bytes: u64, allow_live_snapshot: bool) -> Result<Vec<u8>, String> {
+        self.read_with_live(max_bytes, allow_live_snapshot, || {
+            if regia_render::gpu_health::device_lost() {
+                return None;
+            }
+            let installed = pipeline_cache::installed()?;
+            if installed.path() != self.path
+                || installed.key() != &self.key
+                || !installed.has_unsaved_pipelines()
+            {
+                return None;
+            }
+            Some(installed.snapshot()?.into_bytes())
+        })
+    }
+
+    fn read_with_live(
+        &self,
+        max_bytes: u64,
+        allow_live_snapshot: bool,
+        live_snapshot: impl FnOnce() -> Option<Vec<u8>>,
+    ) -> Result<Vec<u8>, String> {
         let cap = max_bytes.min(super::bundle::MAX_BUNDLE_BYTES / 2);
         if cap == 0 {
             return Err("pipeline cache attachment disabled".into());
@@ -33,6 +59,24 @@ impl PipelineCacheAttachment {
         if self.key.backend != "Vulkan" {
             return Err("pipeline cache backend is not Vulkan".into());
         }
+        let mut live_err: Option<String> = None;
+        if allow_live_snapshot && let Some(bytes) = live_snapshot() {
+            if bytes.len() as u64 > cap {
+                live_err = Some("live cache exceeds the attachment budget".into());
+            } else {
+                match pipeline_cache::decode(&bytes, &self.key) {
+                    Ok(_) => return Ok(bytes),
+                    Err(e) => live_err = Some(format!("live cache rejected: {e}")),
+                }
+            }
+        }
+        self.read_saved(cap).map_err(|disk_err| match live_err {
+            Some(live) => format!("{live}; {disk_err}"),
+            None => disk_err,
+        })
+    }
+
+    fn read_saved(&self, cap: u64) -> Result<Vec<u8>, String> {
         let file = std::fs::File::open(&self.path).map_err(|e| format!("saved cache unavailable: {e}"))?;
         let meta = file
             .metadata()
@@ -127,6 +171,65 @@ mod tests {
             assert!(meta["pipeline_cache"].is_null());
             assert!(meta["pipeline_cache_missing"].is_string());
         }
+        std::fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    #[test]
+    fn over_cap_or_rejected_live_snapshot_falls_back_to_saved_file() {
+        let root = regia_test_utils::unique_temp_dir("feedback-fpc-fallback");
+        let key = PipelineCacheKey {
+            backend: "Vulkan".into(),
+            vendor: 1,
+            device: 2,
+            driver: "test".into(),
+            driver_info: "1".into(),
+            wgpu_version: pipeline_cache::WGPU_VERSION.into(),
+            shader_hash: "test-fallback".into(),
+        };
+        let path = root.join("saved.fpc");
+        let saved = pipeline_cache::encode(&key, &[0x2A; 64]);
+        let oversized_live = pipeline_cache::encode(&key, &[0x99; 4096]);
+        let mut corrupt_live = pipeline_cache::encode(&key, &[0x77; 32]);
+        *corrupt_live.last_mut().expect("payload") ^= 0xFF;
+        regia_test_utils::write_atomic(&path, &saved).expect("saved cache");
+
+        let attachment = PipelineCacheAttachment {
+            path: path.clone(),
+            key,
+        };
+        let cap = saved.len() as u64;
+
+        // Over-cap live snapshot falls through to the small valid saved file.
+        let got = attachment
+            .read_with_live(cap, true, || Some(oversized_live.clone()))
+            .expect("falls back to saved file when live exceeds cap");
+        assert_eq!(got, saved);
+
+        // Rejected/corrupt live snapshot falls through to the valid saved file.
+        let got = attachment
+            .read_with_live(cap + 1024, true, || Some(corrupt_live))
+            .expect("falls back to saved file when live decode fails");
+        assert_eq!(got, saved);
+
+        // Disk-only mode never invokes the live snapshot closure.
+        let mut live_called = false;
+        let got = attachment
+            .read_with_live(cap, false, || {
+                live_called = true;
+                Some(oversized_live.clone())
+            })
+            .expect("reads saved file in disk-only mode");
+        assert!(!live_called, "disk-only read must not call live snapshot");
+        assert_eq!(got, saved);
+
+        // When both live and saved fail, the error reports both causes.
+        std::fs::remove_file(&path).expect("remove saved");
+        let err = attachment
+            .read_with_live(cap, true, || Some(oversized_live))
+            .expect_err("fails when live exceeds cap and no saved file exists");
+        assert!(err.contains("live cache exceeds the attachment budget"), "{err}");
+        assert!(err.contains("saved cache unavailable"), "{err}");
+
         std::fs::remove_dir_all(root).expect("cleanup");
     }
 }

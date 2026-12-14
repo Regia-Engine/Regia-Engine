@@ -63,8 +63,43 @@ Mutating, permission `build`. Params: `target` (`"standalone"`, the default, `"a
 device" below), `device` (Android: an adb serial from `editor.launch_devices`; default the only
 usable device. iOS: a UDID from `editor.launch_devices` with the same `target`),
 `wait` (wait up to 1 s for the launch to run or fail; default false), `timeout_ms` (with `wait`:
-at most this long; default and maximum 1000, larger values are clamped). Returns the status plus
-`pending`.
+at most this long; default and maximum 1000, larger values are clamped), `debug_overlays` (an
+array of `"colliders"`, `"nav_paths"`, `"avoidance"` and `"redraw_regions"`: replaces the launch bar's overlay choice
+before the launch, an empty array clears it, absent keeps it; see "Debug overlays" below). Returns
+the status plus `pending`.
+
+### Debug overlays
+
+ADR-13225, ADR-13273. The launch bar's **Overlays** toggles (Colliders, Nav paths, Avoidance,
+Redraw regions) choose debug
+drawing the launched game turns on at startup. The choice is view state of the editor session: never
+saved, never on the undo stack, and it stays for the next launch. A launch passes it as one
+application argument after the profile's own arguments, `--debug-overlays=colliders,avoidance`
+(names sorted in the order colliders, nav_paths, avoidance, redraw_regions); on Android and iOS the argument rides
+in the dev-launch payload of the start intent. Separate-process play
+(the Net tab's "Separate processes", `editor.pie_net_run start`, `book/agents/pie-net.md`) sets the
+environment variable `REGIA_DEBUG_OVERLAYS` (the same comma list)
+on every child it spawns.
+
+The game side is `regia_framework::launch_overlays`, which the framework's debug gizmo plugin
+installs. At `Startup` it reads `--debug-overlays=<list>` or `--debug-overlays <list>` from the
+launch arguments and `REGIA_DEBUG_OVERLAYS`, and enables the matching gizmo groups (and, for
+`redraw_regions`, the UI overlay):
+
+| Name | Gizmo group | Draws |
+|---|---|---|
+| `colliders` | `physics` | Collider outlines. |
+| `nav_paths` | `paths` | Each navigation agent's remaining path. |
+| `avoidance` | `avoidance` | Every crowd agent (`regia_nav::NavCrowd`, at most 2048): its radius as a flat circle, its velocity and its desired velocity. |
+| `redraw_regions` | none (UI) | Each UI subtree the game redraws, outlined in magenta and fading over 12 frames (`regia_ui::redraw_regions::UiRedrawRegions`; `ui.debug_overlay`, `book/agents/ui-debug-overlay.md`). A steady UI draws nothing. |
+
+Unknown names are logged as a warning and skipped; a game built without gizmos (a headless server)
+logs and ignores the list. The resource `LaunchOverlays` records what was turned on. A game can
+still toggle the groups itself through the gizmo config store.
+
+```json
+{ "method": "editor.launch", "params": { "target": "standalone", "debug_overlays": ["colliders", "avoidance"] } }
+```
 
 ```json
 { "method": "editor.launch", "params": { "target": "android", "device": "TESTPHONE0001H" } }
@@ -249,11 +284,10 @@ always using `dev`.
 **Android options (ADR-8472):** `start_level` and `extra_arguments` reach the device game in the
 launch intent (see "Device transport" below): the game opens that level (read out of the APK's
 assets) instead of its packaged startup level, and reads its arguments with
-`regia_framework::dev_launch::launch_arguments(world)` (the command line on desktop). Package-off
-Android is still refused: starting whatever APK the device has may run content older than the
-project, and the fast-iterate dev APK that would define what is reused is not built. Such a recipe
-can be stored, but launching it returns `launch_profile_unsupported` **before any adb call**; use
-`package: true`.
+`regia_framework::dev_launch::launch_arguments(world)` (the command line on desktop). Android
+package-off profiles require `build_profile: "dev"` and an installed `--no-content` APK that
+acknowledges host-served cooked assets (ADR-11360; see Android dev APK reuse below). Other build
+profiles return `launch_profile_unsupported` before adb work; use `package: true` for those.
 
 ## Device transport (P-301, P-302/P-303 device half, ADR-8472)
 
@@ -288,7 +322,7 @@ refuses a malformed extra and logs one of these codes (the launch then runs with
 Window → Platforms shows the selected platform's toolchain, SDK and other doctor checks.
 **Re-check** starts a cancellable editor job; fixes are displayed as text and are never
 executed. A failed check for the launch target shows a warning on the launch bar. Switching
-projects invalidates cached results. macOS checks are for testing only.
+projects invalidates cached results. macOS is a shipping platform (ADR-8821); its checks are the macOS toolchain checks of `regia doctor --platform macos` (`crates/regia_cli/src/commands/doctor.rs`).
 
 `editor.platform_check` takes `op` (`status`, default; `recheck`), `platform` (for recheck:
 `standalone` resolves to the host, or `linux`, `windows`, `android`, `macos`), and `open`
@@ -366,7 +400,7 @@ execution retains the existing launch stop/process-tree contract.
 | `launch_profiles_bad_op` | `op` is not list/save/delete. |
 | `launch_profile_not_found` | No recipe has the exact requested name. |
 | `launch_profile_invalid` | Profile execution could not resolve its build/start-level settings, or overrides conflict. |
-| `launch_profile_unsupported` | A package-off Android profile (no artifact-reuse policy; ADR-8472). |
+| `launch_profile_unsupported` | A package-off Android profile whose build profile is not dev (ADR-11360). |
 | `platform_no_project` | Re-check needs an open project. |
 | `platform_bad_target` | Unknown platform. |
 | `platform_bad_op` | `op` is not status/recheck. |
@@ -420,3 +454,111 @@ Not yet on iOS (known gaps): saved launch profiles (their `target` is `standalon
 asset push and fast iterate into an iOS launch (they need an `ios` cook on the push path; fast iterate
 answers its no-transport code), the remote Outliner and Inspector (they follow standalone and Android
 launches only), and the device screen mirror (Android only).
+
+### Android dev APK reuse (ADR-11360)
+
+A saved Android profile with `build_profile: "dev"` and `package: false` now skips packaging and
+installation. It cooks the Android cache according to the profile, creates a launch-owned
+loopback cache host and an adb reverse mapping, and passes an explicit remote-assets capability
+in the dev-launch intent. Prepare the installed `--no-content` APK as described in
+[Fast iterate](fast-iterate.md#host-served-cooked-assets-adr-11360-p-300p-342). Other Android
+package-off build profiles still answer `launch_profile_unsupported`. The transient intent's
+new error `dev_launch_remote_incomplete` means a remote port and token did not come together.
+
+Native process cancellation acceptance (P-342): `cargo test -p regia_editor --test parity16_process_cancel` runs on Linux, Windows, and macOS. It drives the dispatcher, waits for real child/grandchild readiness, calls `editor.launch_stop`, then tests both `editor.cancel_task` and `editor.cancel_job` against package jobs. Closed lifetime sockets prove both processes ended; private staging is removed without publishing unfinished output. No GPU or Android device is needed. A cross-compiled executable must still run on Windows to establish the Windows result.
+
+`cargo test -p regia_editor --test headless_editor parity16_launch_profiles_agent_smoke` exercises saved dev Android Package-off profiles through a real editor process, `play.wait_until`, `play.expect`, and an offscreen viewport screenshot. Run with an adapter (lavapipe works). This smoke does not launch an Android app or prove the windowed Launch Profiles layout.
+
+The portable acceptance also simulates endpoint publication failure: an allocated forward must be removed before Stop, with no advertised agent/transport or device remote source. It uses only self-executable adb replies and private temporary files; it does not contact a device.
+
+## Code reload into the launched game (`editor.launch_reload_code`, P-301, ADR-12506)
+
+A launched game is its own process with the game linked in statically, so the in-editor dylib
+swap ([hot reload](hot-reload.md)) cannot reach it. Its code reload is a relaunch that carries the
+game's state through the save system (spec 20 § 7). The same request runs from the launch bar's
+**Reload code** button, the palette command `launch.reload_code` (Launch category, Ctrl+Alt+R)
+and this method.
+
+Mutating, permission `build`. No params. Returns the `editor.launch_status` object plus
+`queued: true`. The request only queues the reload; the launch worker runs it while the game keeps
+running, in this order:
+
+1. Rebuild: standalone, the launch's own `cargo build` of the launcher; Android, the launch's
+   `regia package --platform android` of the dev APK. A failed build leaves the old game running
+   and sets `code_reload.error`.
+2. Save: `save.save { slot: "code-reload" }` over the launch's agent transport (on Android the
+   forwarded endpoint). A game without `SavePlugin` or without the agent feature carries nothing:
+   `code_reload.carried` is `false` and the restore is skipped; the reload goes on.
+3. Stop the old game: standalone, its process tree; Android, logcat, `am force-stop`, the old
+   forward, then `adb install -r` of the new APK (the app's data, and the slot, survive `-r`; a
+   failed install fails the launch).
+4. Start the new build with the same environment (Android: the same intent options and agent token,
+   a new device port and forward).
+5. Restore: wait up to 60 s for the new game's agent endpoint, `save.load` the slot, `save.delete`
+   it. The game's `SavePlugin` then writes `regia_framework::save_game::CodeReloaded { slot }`: game
+   code that restarts threads or rebuilds caches after a reload reads that message.
+
+On Windows cargo cannot replace a running `.exe`, so the save and the stop run before the build;
+a failed build starts the previous binary again and restores the slot into it.
+
+`editor.launch_status` gains `code_reload: { phase, reloads, failed, carried, ms, error }`:
+
+Before any launch starts, `code_reload` is `null`.
+
+- `phase`: `idle`, `queued`, `building`, `saving`, `restarting` or `restoring`.
+- `reloads` / `failed`: reloads finished and reloads that ended with an error, for this launch.
+- `carried`: `true` when the state was saved and restored, `false` when nothing was carried,
+  `null` before the first reload or when no state-carry outcome completed (including a fatal
+  reinstall or restart failure).
+- `ms`: the last reload's wall time, from the worker starting the rebuild to the end of the restore.
+- `error`: the last reload's error message, else `null`.
+
+A failed restore increments `failed` and sets `error` while the new game keeps running. The saved
+slot is retained when `save.load` fails, so it can be inspected or loaded again.
+Fatal reinstall or restart errors also update the reload's failure count and error message.
+
+The agent alias `editor.command { "run": "launch.reload_code" }` requires both `edit_scene` and
+`build`. It forwards through the reload method's dispatcher, preserving the caller's scope, rate
+limits and audit. Launch refusals use the same JSON-RPC errors as the direct method; a denied
+permission answers `F0012`, and a tool scope that cannot call the method answers `tool_scope_denied`.
+
+The launch stays `running` through a reload; Stop during a reload stops the launch as at any other
+time.
+
+| Code | When |
+|---|---|
+| `launch_reload_not_running` | No launched game is running (none started, it exited, it failed, or Stop was asked). |
+| `launch_reload_busy` | A code reload of this launch is already queued or running (`code_reload.phase`). |
+| `launch_reload_unsupported` | An iOS launch, or an Android launch with `package: false` (no APK to rebuild). |
+
+Tests: `cargo test -p regia_editor --test editor_launch code_reload` drives the method through the
+dispatcher against fake cargo, `regia` and adb tools and a fake game agent (standalone save, stop,
+restart and restore; a failed build that keeps the old game; a game without an agent; the Windows
+order with a failed build; the Android repackage, reinstall and restart).
+
+`cargo test -p regia_editor --test headless_editor parity17_launch_code_reload_agent_smoke`
+checks the real editor process: direct/palette refusal parity, unchanged idle status, `play.wait_until`,
+`play.expect`, a screenshot and clean shutdown. It requires an adapter; lavapipe is sufficient.
+`cargo test -p regia_framework --lib a_code_reload_slot_load_raises_code_reloaded_once` covers the
+hook.
+
+Packaged Android games store pushed cooked assets and UI source overrides in app-private storage,
+including dev launches that use the packaged content instead of remote asset streaming.
+
+Saveable state uses collision-safe component identifiers (ADR-13106), including when the platform
+and scene both register a type named `Name`. See [colliding component names](save-entity-refs.md#colliding-component-names).
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+editor.device_mirror
+editor.launch_devices {"target": "android"}
+editor.launch_status
+editor.launch_stop
+editor.package_size_report
+editor.platform_check
+editor.launch_reload_code
+```

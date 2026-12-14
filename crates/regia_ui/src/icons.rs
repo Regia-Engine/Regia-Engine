@@ -12,6 +12,8 @@
 //! - An [`Icon`] component names an icon, a size ([`IconSize`]: the theme's `size.icon.sm/md/lg`
 //!   tokens, or pixels) and a tint ([`IconTint`]). [`resolve_icons`] turns it into the node's
 //!   [`UiImage`] and size every frame something changed, and reports the outcome in [`IconState`].
+//! - [`resolve_markup_icons`] looks up a parsed `<icon=name>` span (font family `icon-<name>`) in
+//!   the atlas. It does not change the spans or the shaped text.
 //!
 //! Scaling rules ([`pick_variant`]), for a target of `t` physical pixels:
 //! 1. a variant within one pixel of `t` draws at its own size (crisp: texels map 1:1);
@@ -34,6 +36,7 @@ use crate::color::UiColor;
 use crate::node::{ComputedNode, NodeStyle, UiImage};
 use crate::render::SharedUiRenderer;
 use crate::style::Dimension;
+use crate::text::TextSpan;
 use crate::theme::Themed;
 use crate::theme_resolve::ThemeResolver;
 
@@ -514,6 +517,50 @@ fn tint_of(
         .and_then(ThemeResolver::resolved_theme)
         .and_then(|t| t.color("color.text"))
         .unwrap_or(UiColor::WHITE)
+}
+
+/// One `<icon=name>` span that named a drawing in an [`IconAtlas`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResolvedMarkupIcon {
+    /// Index of the span in the parsed list.
+    pub span: usize,
+    /// Icon name, the part after `icon-` in the span's font family.
+    pub name: String,
+    /// Drawing chosen for the span's font size.
+    pub variant: IconVariant,
+}
+
+/// Looks up each markup span whose font family is `icon-<name>` in `atlas`.
+///
+/// Unknown names, an empty name (`<icon=>`) and spans that are not icon markup are left out.
+/// The span list is not changed: the family marker stays `icon-<name>` for shaping.
+pub fn resolve_markup_icons(spans: &[TextSpan], atlas: &IconAtlas) -> Vec<ResolvedMarkupIcon> {
+    let mut out = Vec::new();
+    for (span_i, span) in spans.iter().enumerate() {
+        let Some(family) = span.style.family.as_deref() else {
+            continue;
+        };
+        let Some(name) = family.strip_prefix("icon-") else {
+            continue;
+        };
+        if name.is_empty() || !atlas.contains(name) {
+            continue;
+        }
+        let target = if span.style.font_px.is_finite() && span.style.font_px > 0.0 {
+            span.style.font_px
+        } else {
+            16.0
+        };
+        let Some(pick) = pick_variant(atlas.variants(name), target) else {
+            continue;
+        };
+        out.push(ResolvedMarkupIcon {
+            span: span_i,
+            name: name.to_owned(),
+            variant: pick.variant,
+        });
+    }
+    out
 }
 
 /// `PostUpdate`, before layout: for every [`Icon`], pick the drawing for its size at the node's UI

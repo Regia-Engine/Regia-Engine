@@ -119,6 +119,15 @@ fn part(path: &Path) -> Result<Option<(PathBuf, u64, u64)>> {
 }
 
 pub(super) fn load(paths: &[PathBuf], max_bytes: usize, max_files: usize) -> Result<Vec<Value>> {
+    load_mode(paths, max_bytes, max_files, false)
+}
+
+pub(super) fn load_mode(
+    paths: &[PathBuf],
+    max_bytes: usize,
+    max_files: usize,
+    crashes: bool,
+) -> Result<Vec<Value>> {
     let mut budget = Budget {
         bytes: max_bytes,
         files: max_files,
@@ -135,7 +144,7 @@ pub(super) fn load(paths: &[PathBuf], max_bytes: usize, max_files: usize) -> Res
             candidates.insert(fs::canonicalize(path).map_err(io_error)?);
         } else if meta.is_dir() {
             let root = fs::canonicalize(path).map_err(io_error)?;
-            if root.join("manifest.txt").is_file() {
+            if root.join("manifest.txt").is_file() || (crashes && crash_directory(&root)) {
                 folders.insert(root);
             } else {
                 let mut entries = WalkDir::new(&root).follow_links(false).into_iter();
@@ -146,12 +155,16 @@ pub(super) fn load(paths: &[PathBuf], max_bytes: usize, max_files: usize) -> Res
                     if entry.file_type().is_symlink() {
                         return Err(fail("logs_triage_path", "input directory contains a symlink"));
                     }
-                    if entry.file_type().is_dir() && entry.path().join("manifest.txt").is_file() {
+                    if entry.file_type().is_dir()
+                        && (entry.path().join("manifest.txt").is_file()
+                            || (crashes && crash_directory(entry.path())))
+                    {
                         folders.insert(entry.path().to_owned());
                         entries.skip_current_dir();
                     } else if entry.file_type().is_file()
                         && (entry.path().extension().is_some_and(|e| e == "zip")
-                            || useful(&entry.file_name().to_string_lossy()))
+                            || (useful(&entry.file_name().to_string_lossy())
+                                || (crashes && crash_member(&entry.file_name().to_string_lossy()))))
                     {
                         candidates.insert(entry.path().to_owned());
                     }
@@ -186,7 +199,7 @@ pub(super) fn load(paths: &[PathBuf], max_bytes: usize, max_files: usize) -> Res
             if !safe_member(&name) {
                 return Err(fail("logs_triage_path", "unsafe input member"));
             }
-            if useful(&name) {
+            if useful(&name) || (crashes && crash_member(&name)) {
                 files.insert(name, payload(budget.path(entry.path())?));
             }
         }
@@ -203,17 +216,29 @@ pub(super) fn load(paths: &[PathBuf], max_bytes: usize, max_files: usize) -> Res
             }
         } else if path.extension().is_some_and(|e| e == "zip") {
             let bytes = budget.path(&path)?;
-            bundles.push(archive(&path, bytes, &mut budget)?);
+            bundles.push(archive(&path, bytes, &mut budget, crashes)?);
         } else {
             let name = path
                 .file_name()
                 .and_then(|n| n.to_str())
                 .ok_or_else(|| fail("logs_triage_path", "non-UTF-8 input name"))?;
+            let bytes = budget.path(&path)?;
+            if crashes {
+                let text = String::from_utf8_lossy(&bytes);
+                let value: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+                if value.get("panic").is_some()
+                    || value.get("message").is_some()
+                    || (name.starts_with("crash-") && name.ends_with(".txt"))
+                {
+                    bundles.push(json!({"name":name,"files":{name:payload(bytes)}}));
+                    continue;
+                }
+            }
             let parent = path.parent().unwrap_or(Path::new("."));
             loose
                 .entry(parent.to_owned())
                 .or_default()
-                .insert(name.to_owned(), payload(budget.path(&path)?));
+                .insert(name.to_owned(), payload(bytes));
         }
     }
     for (folder, files) in loose {
@@ -230,7 +255,7 @@ pub(super) fn load(paths: &[PathBuf], max_bytes: usize, max_files: usize) -> Res
         for path in parts.values() {
             bytes.extend(budget.path(path)?);
         }
-        bundles.push(archive(&stem, bytes, &mut budget)?);
+        bundles.push(archive(&stem, bytes, &mut budget, crashes)?);
     }
     Ok(bundles)
 }
@@ -369,7 +394,7 @@ fn member_bytes(bytes: &[u8], member: &Member, budget: &mut Budget) -> Result<Ve
     Ok(content)
 }
 
-fn archive(path: &Path, bytes: Vec<u8>, budget: &mut Budget) -> Result<Value> {
+fn archive(path: &Path, bytes: Vec<u8>, budget: &mut Budget, crashes: bool) -> Result<Value> {
     let entries = members(&bytes)?;
     let mut names = BTreeSet::new();
     let mut expanded = 0u64;
@@ -387,7 +412,7 @@ fn archive(path: &Path, bytes: Vec<u8>, budget: &mut Budget) -> Result<Value> {
     let mut files = BTreeMap::new();
     for entry in entries
         .iter()
-        .filter(|e| !e.name.ends_with('/') && useful(&e.name))
+        .filter(|e| !e.name.ends_with('/') && (useful(&e.name) || (crashes && crash_member(&e.name))))
     {
         let content = member_bytes(&bytes, entry, budget)?;
         files.insert(entry.name.clone(), payload(content));
@@ -468,4 +493,28 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     file.sync_all().map_err(io_error)?;
     drop(file);
     fs::rename(temp, path).map_err(io_error)
+}
+
+fn crash_member(name: &str) -> bool {
+    [".txt", ".json", ".toml", ".cfg", ".info", ".ini"]
+        .iter()
+        .any(|ext| name.to_ascii_lowercase().ends_with(ext))
+}
+
+fn crash_directory(path: &Path) -> bool {
+    // Only recognize explicit sections at this level. Other entries remain subject to
+    // the existing bounded walk; do not perform a second unbounded directory scan.
+    [
+        "panic.txt",
+        "panic.log",
+        "panic.json",
+        "crash.txt",
+        "crash.log",
+        "crash.json",
+        "backtrace.txt",
+        "backtrace.log",
+        "backtrace.json",
+    ]
+    .iter()
+    .any(|name| path.join(name).is_file())
 }

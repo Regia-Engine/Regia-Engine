@@ -1,4 +1,4 @@
-# Scene file formats — `.level.ron` and `.prefab.ron` (current format version 15)
+# Scene file formats — `.level.ron` and `.prefab.ron` (current format version 16)
 
 Published in M6 (`specs/14` § A2). **Format version 1 is frozen**: after the first shipped content
 build, loaders keep accepting files in this exact shape; new fields get defaults and a version bump
@@ -16,12 +16,17 @@ the same version rules.
 
 ```ron
 SceneFile(
-    // Required. The current version is 15 (`SCENE_FORMAT_VERSION`). Loaders reject a newer
+    // Required. The current version is 16 (`SCENE_FORMAT_VERSION`). Loaders reject a newer
     // version and run registered migrators for an older one; a change ships with a migrator
     // (`docs/specs/12-assets.md` § 4a; `regia upgrade-project` runs them).
     // Version 15 adds optional `terrain.grid_origin_m`, `terrain.world_depth_m` and
     // `look.band_bounds_final_exposure`. Each absent field keeps the pre-v15 behavior.
-    format_version: 15,
+    // Version 16 (ADR-12507) adds the editor's `regia_scene::level_folders::LevelFolders`
+    // resource (Outliner folders with no entity in them) and the per-entity
+    // `regia_scene::components::CreationOrdinal` component (the Outliner's creation order); both
+    // are optional, no runtime system reads them, and a v15 file loads unchanged. It also adds
+    // the optional prefab override `via` path (below).
+    format_version: 16,
 
     // Required. Entity records. Order is irrelevant: parents may be declared after children.
     entities: [
@@ -122,12 +127,22 @@ prefab_instance: (
     // entity's local id (guid) **inside the prefab** — never a name. `path` is a reflection
     // field path with a leading dot (`.intensity`, `.0`, `.color.x`); `""` (or `"."`) replaces
     // the whole component. `value` is one RON value decoded against the field's type.
+    // `via` (optional, version 16, ADR-12507) picks one copy when the prefab nests the same
+    // prefab more than once: local ids of the target's ancestors, outermost first (here: the
+    // nested lamp instance whose light is set). Absent or `[]` sets every entity of `target`.
     overrides: [
         (
             target: "0f1e8a44-90d3-4f2e-b7c5-6a2d0e4f8b11",
             component: "regia_render::PointLight",
             path: ".intensity",
             value: 800.0,
+        ),
+        (
+            target: "0f1e8a44-90d3-4f2e-b7c5-6a2d0e4f8b11",
+            component: "regia_render::PointLight",
+            path: ".color",
+            value: (1.0, 0.8, 0.6),
+            via: ["5a6b7c8d-0e1f-4a2b-9c3d-4e5f6a7b8c9d"],
         ),
     ],
 
@@ -162,8 +177,11 @@ prefab_instance: (
 - **Nested prefabs** compose *outer-wins*: a prefab file may itself contain `prefab_instance`
   records; when the outer instance instantiates, the inner subtree is created first and the outer
   overrides (and structural edits) apply afterwards, over everything the inner prefab set up.
-- An override target that does not exist in the instantiated subtree (pruned, or a typo) is a
-  warning, not an error: the rest of the instance still spawns.
+- When a prefab nests the same prefab more than once, one local id names an entity in every copy,
+  so an override sets them all. An override's `via` (version 16) narrows it to the copies whose
+  ancestors carry those local ids in order, outermost first (other ancestors may sit between them).
+- An override target that does not exist in the instantiated subtree (pruned, a typo, or a `via`
+  that names no ancestor of it) is a warning, not an error: the rest of the instance still spawns.
 - Nesting is depth-limited (64 levels; a deeper chain means a cycle).
 
 ## Rules

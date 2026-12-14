@@ -662,6 +662,16 @@ from that export, and leaves its full content list to the maintainers' release d
    GitHub-hosted image label: a self-hosted or custom label, a runner group, or a matrix value or expression it cannot
    resolve. The export also re-runs rustfmt on the Rust files a `code` scrub changed, and `--check` runs
    `cargo fmt --all -- --check` on the export, the public CI's first step.
+5. **The snapshot commit** (ADR-12412). `--commit --author "Name <email>"` makes the export a local git repository
+   holding one commit with no parent, whose tree is the export byte for byte, at the source revision's commit time.
+   It refuses (and makes no repository) when the manifest's checks or the built-in credential rules find anything:
+   credential file names, key stores and signing files, PEM private keys with a key body, nested `.git` directories.
+   The repository has no remote and no reflog; publishing it is a separate manual step.
+6. **The alpha handout** (ADR-12456). `--commit --handout` makes the snapshot the alpha testers' package: the start
+   page `xtask/public-export/handout/ALPHA-HANDOUT.md` is written to the export root (its source folder is exported
+   too), and the page and both alpha intake pages (the tester page and the agent page, ADR-12414) are required files. Every
+   relative link on the start page must name a file of the export, without leaving the root, and it must link both
+   intake pages; otherwise no repository is made. Sending the handout is a separate manual step.
 
 ## 12. Acceptance: the fresh-machine onboarding run (v0.9 exit bar)
 

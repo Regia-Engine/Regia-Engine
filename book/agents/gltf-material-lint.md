@@ -194,8 +194,11 @@ symlink source fixes are refused. Unchanged files retain their exact bytes.
 Fix modifies material JSON and the `extensionsUsed` list. It retains unknown
 fields and extensions, GLB non-JSON chunks, accessor declarations and external
 URIs. It never reads or writes external buffer or image files. JSON formatting
-may change on repair. Source fixes are file operations, outside the editor undo
-stack; keep authored sources in version control.
+may change on repair. In the editor, `asset.gltf_material_fix` is one undo step
+(KI-TL-019, ADR-11421): `editor.undo` writes the exact source bytes back and `editor.redo`
+writes the fixed bytes again, both atomically; the entry is file-only, so it does not mark the
+level dirty, and a fix that changes nothing adds no entry. `regia assets lint-materials --fix`
+outside the editor has no undo; keep authored sources in version control.
 
 Rust hosts use `regia_asset_pipeline::gltf_material_lint::{lint_materials,
 lint_material_file, MaterialLintSettings, MaterialLintProfile, MaterialNameRule,
@@ -275,3 +278,15 @@ RPC error. This check still does not advance the play clock. Assert `ok`,
 CLI JSON is `{ok, profile, policy, importer, files:[{path, ok, report}]}`.
 Text output prints `compatible:` and one `extension` line per name.
 `ok` for the process and for each file is `remaining` empty and `compatible`.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+Host methods outside the runtime schema (the `agent-examples` check does not read this block):
+
+```text
+asset.gltf_material_fix {"path": "<path>"}
+asset.gltf_material_lint {"path": "<path>"}
+```

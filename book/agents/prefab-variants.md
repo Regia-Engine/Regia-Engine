@@ -3,7 +3,7 @@
 A prefab variant is a prefab defined as another prefab plus edits: a `.variant.ron` file names its base (a
 `.prefab.ron` or another variant) and stores only what differs, as the same edit lists an instance has (field
 overrides, added and removed components, added and removed children). Design: `docs/specs/83-prefab-profiler-volumes.md`
-§ 2 (ADR-2323). File format: `prefab-variant` v1, below.
+§ 2 (ADR-2323). File format: `prefab-variant` v2, below.
 
 What an instance of a variant gets, in order:
 
@@ -77,11 +77,11 @@ Results:
 | `io_failed` | F0001 | A file or `.meta` could not be written. |
 | `instance_update_failed` | F0002 | `editor.set_variant_override`: the live instances cannot spawn with the edit (a template that nests itself); the file is put back and the instances keep the old variant. |
 
-## The file (`prefab-variant` v1)
+## The file (`prefab-variant` v2)
 
 ```ron
 PrefabVariant(
-    format_version: 1,
+    format_version: 2,
     base: (
         prefab: "asset:8b6f2a11-0000-4000-8000-000000000001",
         overrides: [(target: "8b6f2a11-0000-4000-8000-000000000002", component: "regia_scene::components::Tags", path: ".", value: (["red"]))],
@@ -90,8 +90,10 @@ PrefabVariant(
 )
 ```
 
-A file without `format_version` loads as v1; a newer one is refused before its body is read. The `.meta` kind is
-`prefab_variant_ron`.
+A file without `format_version`, or a v1 file, loads as v2; a newer one is refused before its body is read. An
+override may carry `via: [<guid>, …]`, the local ids of the nested prefab copies (outermost first) that reach its
+target, to set one copy of a prefab nested twice; it is left out when empty, and the editor commands do not write
+it yet. The `.meta` kind is `prefab_variant_ron`.
 
 ## Example: a red lamp
 
@@ -132,7 +134,10 @@ Two instance edits work on plain prefabs too (spec 14 § A3, ADR-7203):
   step's override reaches the nested entity of that local id, after the nested record's own overrides, and
   `variant` is the default target for it. When the base nests that prefab more than once, the local id names
   every copy, so `variant` is not offered for that override and the default Apply is refused
-  (`prefab_apply_failed`; apply it to the nested prefab or the base).
+  (`prefab_apply_failed`; apply it to the nested prefab or the base). Scene format 16 (ADR-12507) gives an
+  override a `via` path (local ids of the target's ancestors, outermost first) that picks one copy, and the
+  loader honors it in files written by hand or by an agent; the editor's Apply
+  does not write `via` yet, so this refusal stays until it does.
 
 `editor.prefab_apply_override` answers errors with `data.reason`: `not_prefab_instance`, `override_absent`
 (`NOT_FOUND`, `F0003`: the entity is not in an instance, or that field has no override), and
@@ -155,3 +160,13 @@ dot; a hollow one marks a field with an override inside it) and its right-click 
 to prefab** (`editor.prefab_override`). Every override without such a marker keeps its row with Revert and Apply under the
 component (ADR-7794): an override of the whole component, of a list element or vector lane (its field shows only the
 hollow dot), and any override of a component an extension or a Lua declaration draws.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+editor.prefab_break_link {"entity": 4294967301}
+editor.prefab_variant {"path": "<path>"}
+```

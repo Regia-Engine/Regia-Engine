@@ -6,13 +6,19 @@
 //! The runtime `seeing.screenshot` draws them after the frame is read back (and after the
 //! display calibration, so the overlay colors are exact); the editor's viewport capture pushes
 //! the same segments through its own overlay painter (`editor.set_viewport`
-//! `colliders` / `light_radii`). Overlays are drawn on top of the picture without a depth test
-//! (an x-ray view: a collider inside a wall still shows).
+//! `colliders` / `light_radii`). When a scene depth buffer is supplied ([`OverlayDepth`]), each
+//! projected segment and label is depth-tested against the scene (ADR-11556); without a depth
+//! buffer (or when `overlay_depth_test: false`), overlays draw x-ray on top of the picture.
 //!
 //! Algorithms (docs/provenance.md): the segment is clipped to the view's near plane in view
 //! space, projected with a right-handed perspective, clipped to the image rectangle with the
-//! Liang–Barsky parametric test, and stepped with Bresenham's integer line algorithm. Both are
-//! textbook public algorithms (Liang and Barsky 1984; Bresenham 1965).
+//! Liang–Barsky parametric test, and stepped with Bresenham's integer line algorithm while
+//! linearly interpolating NDC depth (invariant under projective line mapping). Convex hulls use
+//! `regia_physics::convex_decomposition::convex_hull_of_points` and keep non-coplanar ridge
+//! edges. Both line algorithms are textbook public algorithms (Liang and Barsky 1984; Bresenham
+//! 1965).
+
+use std::collections::BTreeMap;
 
 use regia_app::prelude::*;
 use regia_core::math::{Affine3A, Mat4, Quat, Vec3, Vec4};
@@ -29,6 +35,60 @@ pub struct OverlaySegment {
     /// Straight RGBA8 color.
     pub color: [u8; 4],
 }
+
+/// One world-space text label drawn over an overlay (for example, a convex hull's label,
+/// ADR-11556).
+#[derive(Debug, Clone, PartialEq)]
+pub struct OverlayLabel {
+    /// World-space anchor point (the label is drawn centered above its projection).
+    pub at: [f32; 3],
+    /// Label text (truncated to [`crate::seeing_marks::MAX_LABEL_CHARS`] when drawn).
+    pub text: String,
+}
+
+/// Depth buffer for testing overlay pixels against rendered scene geometry (`Depth32Float`,
+/// row-major, 0 at near, 1 at far; ADR-11556).
+#[derive(Debug, Clone, Copy)]
+pub struct OverlayDepth<'a> {
+    /// Row-major NDC depth samples (`width * height` entries).
+    pub depth: &'a [f32],
+    /// Width of the depth buffer in pixels.
+    pub width: u32,
+    /// Height of the depth buffer in pixels.
+    pub height: u32,
+}
+
+impl<'a> OverlayDepth<'a> {
+    /// Wraps `depth` when `width` and `height` are positive and `depth` holds at least
+    /// `width * height` samples.
+    #[must_use]
+    pub fn new(depth: &'a [f32], width: u32, height: u32) -> Option<Self> {
+        let needed = (width as usize).checked_mul(height as usize)?;
+        (width > 0 && height > 0 && depth.len() >= needed).then_some(Self { depth, width, height })
+    }
+
+    /// Nearest-neighbor sample mapped from output pixel `(x, y)` in `out_w`×`out_h`.
+    #[must_use]
+    pub fn sample_at_output(&self, x: u32, y: u32, out_w: u32, out_h: u32) -> f32 {
+        let sx = if self.width == out_w {
+            x.min(self.width - 1)
+        } else {
+            ((u64::from(x) * u64::from(self.width)) / u64::from(out_w.max(1))).min(u64::from(self.width - 1))
+                as u32
+        };
+        let sy = if self.height == out_h {
+            y.min(self.height - 1)
+        } else {
+            ((u64::from(y) * u64::from(self.height)) / u64::from(out_h.max(1)))
+                .min(u64::from(self.height - 1)) as u32
+        };
+        self.depth[(sy as usize) * (self.width as usize) + (sx as usize)]
+    }
+}
+
+/// Small NDC depth bias so an overlay flush with a mesh surface passes the depth test without
+/// z-fighting while geometry behind an occluder is still rejected (ADR-11556).
+pub const OVERLAY_DEPTH_BIAS: f32 = 1e-4;
 
 /// Collider outline color (solid colliders).
 pub const COLLIDER_COLOR: [u8; 4] = [64, 255, 96, 255];
@@ -185,12 +245,7 @@ fn shape_segments(shape: &ColliderShape, to_world: Affine3A, color: [u8; 4], out
                 sink.line(apex, base + side * r);
             }
         }
-        ColliderShape::ConvexHull { points } => {
-            // The hull's bounding box (computing the hull's faces is the physics backend's job).
-            if let Some((min, max)) = point_bounds(points.iter().copied()) {
-                sink.cuboid(min, max);
-            }
-        }
+        ColliderShape::ConvexHull { points } => convex_hull_segments(&mut sink, points),
         ColliderShape::TriMesh { vertices, indices } => {
             for tri in indices {
                 let corner = |i: u32| vertices.get(i as usize).copied();
@@ -256,6 +311,102 @@ fn heightfield_segments(sink: &mut Sink<'_>, nx: usize, nz: usize, heights: &[f3
     }
 }
 
+/// Draws the non-coplanar ridge edges of a 3D convex hull (`convex_hull_of_points`, ADR-11556).
+/// Degenerate point sets (fewer than four non-coplanar points) fall back to their triangle,
+/// segment or bounding box so nothing disappears silently.
+fn convex_hull_segments(sink: &mut Sink<'_>, points: &[Vec3]) {
+    if let Some(hull) = regia_physics::convex_decomposition::convex_hull_of_points(points, 0) {
+        let mut edges: BTreeMap<(u32, u32), Vec<Vec3>> = BTreeMap::new();
+        for &[i0, i1, i2] in &hull.triangles {
+            let (Some(&v0), Some(&v1), Some(&v2)) = (
+                hull.vertices.get(i0 as usize),
+                hull.vertices.get(i1 as usize),
+                hull.vertices.get(i2 as usize),
+            ) else {
+                continue;
+            };
+            let normal = (v1 - v0).cross(v2 - v0).normalize_or_zero();
+            for (u, v) in [(i0, i1), (i1, i2), (i2, i0)] {
+                let key = if u <= v { (u, v) } else { (v, u) };
+                edges.entry(key).or_default().push(normal);
+            }
+        }
+        // Keep boundary edges and dihedral ridges (skip internal diagonals of coplanar faces).
+        const COPLANAR_COS: f32 = 0.9999;
+        let mut emitted = 0usize;
+        for ((u, v), normals) in edges {
+            let keep = match normals.as_slice() {
+                [] => false,
+                [_] => true,
+                [n0, n1, ..] => n0.dot(*n1) < COPLANAR_COS,
+            };
+            if keep
+                && let (Some(&a), Some(&b)) = (hull.vertices.get(u as usize), hull.vertices.get(v as usize))
+            {
+                sink.line(a, b);
+                emitted += 1;
+            }
+        }
+        if emitted > 0 {
+            return;
+        }
+    }
+    let finite: Vec<Vec3> = points.iter().copied().filter(|p| p.is_finite()).collect();
+    match finite.as_slice() {
+        [] | [_] => {}
+        [a, b] => sink.line(*a, *b),
+        [a, b, c] => {
+            sink.line(*a, *b);
+            sink.line(*b, *c);
+            sink.line(*c, *a);
+        }
+        _ => {
+            if let Some((min, max)) = point_bounds(finite.into_iter()) {
+                sink.cuboid(min, max);
+            }
+        }
+    }
+}
+
+/// Collects world-space labels for any `ConvexHull` inside `shape` (including inside compounds).
+fn shape_hull_labels(
+    shape: &ColliderShape,
+    to_world: Affine3A,
+    entity_name: Option<&str>,
+    out: &mut Vec<OverlayLabel>,
+) {
+    match shape {
+        ColliderShape::ConvexHull { points } => {
+            if out.len() >= crate::seeing_marks::MAX_LABELS {
+                return;
+            }
+            let Some((min, max)) = point_bounds(points.iter().copied()) else {
+                return;
+            };
+            let local_anchor = Vec3::new((min.x + max.x) * 0.5, max.y, (min.z + max.z) * 0.5);
+            let world_anchor = to_world.transform_point3(local_anchor);
+            if !world_anchor.is_finite() {
+                return;
+            }
+            let raw = match entity_name.filter(|s| !s.trim().is_empty()) {
+                Some(name) => format!("{name} (hull)"),
+                None => "hull".to_owned(),
+            };
+            let text: String = raw.chars().take(crate::seeing_marks::MAX_LABEL_CHARS).collect();
+            out.push(OverlayLabel {
+                at: world_anchor.to_array(),
+                text,
+            });
+        }
+        ColliderShape::Compound { shapes } => {
+            for (local, child) in shapes {
+                shape_hull_labels(child, to_world * local.compute_affine(), entity_name, out);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// The bounds of a point set (`None` when empty or not finite).
 fn point_bounds(points: impl Iterator<Item = Vec3>) -> Option<(Vec3, Vec3)> {
     let mut bounds: Option<(Vec3, Vec3)> = None;
@@ -285,25 +436,41 @@ pub fn collider_segments_colored(
     world: &World,
     color: impl Fn(Entity, bool) -> [u8; 4],
 ) -> Vec<OverlaySegment> {
+    collider_segments_filtered(world, |_| true, color)
+}
+
+/// Collider outlines of the entities `keep` accepts, with a host-selected color per entity and
+/// sensor state. Rejected entities' shapes are never cloned, so a filter that keeps a few entities
+/// costs only their shapes. Geometry, ordering and the segment cap are those of
+/// [`collider_segments`].
+pub fn collider_segments_filtered(
+    world: &World,
+    keep: impl Fn(Entity) -> bool,
+    color: impl Fn(Entity, bool) -> [u8; 4],
+) -> Vec<OverlaySegment> {
     let _span = tracing::trace_span!("collider_overlay_segments").entered();
     let mut out = Vec::new();
     let mut found: Vec<(Entity, Affine3A, ColliderShape, bool)> = Vec::new();
+    let mut with_collider = std::collections::HashSet::new();
     if let Some(mut colliders) = world.try_query::<(Entity, &GlobalTransform, &Collider)>() {
-        found.extend(colliders.iter(world).map(|(entity, global, collider)| {
-            (
-                entity,
-                global.0 * collider.offset.compute_affine(),
-                collider.shape.clone(),
-                collider.sensor,
-            )
-        }));
+        for (entity, global, collider) in colliders.iter(world) {
+            // A bare shape on an entity that has a `Collider` never draws, kept or not.
+            with_collider.insert(entity);
+            if keep(entity) {
+                found.push((
+                    entity,
+                    global.0 * collider.offset.compute_affine(),
+                    collider.shape.clone(),
+                    collider.sensor,
+                ));
+            }
+        }
     }
-    let with_collider: std::collections::HashSet<Entity> = found.iter().map(|(index, ..)| *index).collect();
     if let Some(mut shapes) = world.try_query::<(Entity, &GlobalTransform, &ColliderShape)>() {
         found.extend(
             shapes
                 .iter(world)
-                .filter(|(entity, ..)| !with_collider.contains(entity))
+                .filter(|(entity, ..)| !with_collider.contains(entity) && keep(*entity))
                 .map(|(entity, global, shape)| (entity, global.0, shape.clone(), false)),
         );
     }
@@ -315,6 +482,19 @@ pub fn collider_segments_colored(
             break;
         }
     }
+    out
+}
+
+/// The outline of one collider shape placed by `to_world`, in `color`: the same wireframe the
+/// collider overlay draws, for shapes that are not on an entity yet (a collision preview).
+#[must_use]
+pub fn collider_shape_segments(
+    shape: &ColliderShape,
+    to_world: Affine3A,
+    color: [u8; 4],
+) -> Vec<OverlaySegment> {
+    let mut out = Vec::new();
+    shape_segments(shape, to_world, color, &mut out);
     out
 }
 
@@ -455,6 +635,42 @@ pub fn grid_segments() -> Vec<OverlaySegment> {
     out
 }
 
+/// Labels for every convex hull collider in the world (including hulls inside compound shapes,
+/// ADR-11556), visited in deterministic entity order.
+pub fn hull_labels(world: &World) -> Vec<OverlayLabel> {
+    let mut out = Vec::new();
+    let mut found: Vec<(Entity, Affine3A, ColliderShape)> = Vec::new();
+    if let Some(mut colliders) = world.try_query::<(Entity, &GlobalTransform, &Collider)>() {
+        found.extend(colliders.iter(world).map(|(entity, global, collider)| {
+            (
+                entity,
+                global.0 * collider.offset.compute_affine(),
+                collider.shape.clone(),
+            )
+        }));
+    }
+    let with_collider: std::collections::HashSet<Entity> = found.iter().map(|(entity, ..)| *entity).collect();
+    if let Some(mut shapes) = world.try_query::<(Entity, &GlobalTransform, &ColliderShape)>() {
+        found.extend(
+            shapes
+                .iter(world)
+                .filter(|(entity, ..)| !with_collider.contains(entity))
+                .map(|(entity, global, shape)| (entity, global.0, shape.clone())),
+        );
+    }
+    found.sort_by_key(|(entity, ..)| entity.index_u32());
+    for (entity, to_world, shape) in &found {
+        let name = world
+            .get::<regia_scene::components::Name>(*entity)
+            .map(regia_scene::components::Name::as_str);
+        shape_hull_labels(shape, *to_world, name, &mut out);
+        if out.len() >= crate::seeing_marks::MAX_LABELS {
+            break;
+        }
+    }
+    out
+}
+
 /// The segments of the named runtime overlays ([`RUNTIME_OVERLAYS`]), in the order given.
 /// Unknown names are the caller's to refuse first.
 pub fn segments_for(world: &World, names: &[&str]) -> Vec<OverlaySegment> {
@@ -468,6 +684,22 @@ pub fn segments_for(world: &World, names: &[&str]) -> Vec<OverlaySegment> {
             _ => Vec::new(),
         };
         out.extend(more.into_iter().take(MAX_SEGMENTS.saturating_sub(out.len())));
+    }
+    out
+}
+
+/// The labels produced by the named runtime overlays ([`RUNTIME_OVERLAYS`]), in order
+/// (currently convex hull labels for `"colliders"`, ADR-11556).
+pub fn labels_for(world: &World, names: &[&str]) -> Vec<OverlayLabel> {
+    let mut out = Vec::new();
+    for name in names {
+        if *name == "colliders" {
+            let more = hull_labels(world);
+            out.extend(
+                more.into_iter()
+                    .take(crate::seeing_marks::MAX_LABELS.saturating_sub(out.len())),
+            );
+        }
     }
     out
 }
@@ -529,8 +761,9 @@ fn clip_near(a: Vec3, b: Vec3, near: f32) -> Option<(Vec3, Vec3)> {
     }
 }
 
-/// Liang–Barsky: clips the screen segment `p0..p1` to `[0, w) × [0, h)`.
-fn clip_rect(p0: [f32; 2], p1: [f32; 2], w: f32, h: f32) -> Option<([f32; 2], [f32; 2])> {
+/// Liang–Barsky: clips the screen segment `p0..p1` to `[0, w) × [0, h)`, returning the clipped
+/// screen endpoints and their parametric coordinates `(t0, t1)` in `[0, 1]`.
+fn clip_rect(p0: [f32; 2], p1: [f32; 2], w: f32, h: f32) -> Option<([f32; 2], [f32; 2], f32, f32)> {
     let (dx, dy) = (p1[0] - p0[0], p1[1] - p0[1]);
     let mut t0 = 0.0_f32;
     let mut t1 = 1.0_f32;
@@ -564,27 +797,63 @@ fn clip_rect(p0: [f32; 2], p1: [f32; 2], w: f32, h: f32) -> Option<([f32; 2], [f
     Some((
         [p0[0] + t0 * dx, p0[1] + t0 * dy],
         [p0[0] + t1 * dx, p0[1] + t1 * dy],
+        t0,
+        t1,
     ))
 }
 
-/// Bresenham's line between two in-bounds pixels.
-fn bresenham(rgba: &mut [u8], width: usize, a: (i64, i64), b: (i64, i64), color: [u8; 4]) -> u64 {
-    let (mut x, mut y) = a;
-    let dx = (b.0 - a.0).abs();
-    let dy = -(b.1 - a.1).abs();
-    let sx = if a.0 < b.0 { 1 } else { -1 };
-    let sy = if a.1 < b.1 { 1 } else { -1 };
+/// Screen-space endpoints, NDC depth endpoints and color for one clipped overlay segment.
+struct ScreenLine {
+    a: (i64, i64),
+    b: (i64, i64),
+    z: (f32, f32),
+    color: [u8; 4],
+}
+
+/// Bresenham's line between two in-bounds pixels, optionally depth-tested against `depth`
+/// using linearly interpolated NDC depth `z.0..z.1` (projective lines map to NDC lines).
+fn bresenham(
+    rgba: &mut [u8],
+    width: u32,
+    height: u32,
+    line: ScreenLine,
+    depth: Option<&OverlayDepth<'_>>,
+) -> u64 {
+    let (mut x, mut y) = line.a;
+    let dx = (line.b.0 - line.a.0).abs();
+    let dy = -(line.b.1 - line.a.1).abs();
+    let sx = if line.a.0 < line.b.0 { 1 } else { -1 };
+    let sy = if line.a.1 < line.b.1 { 1 } else { -1 };
     let mut err = dx + dy;
+    let total_steps = dx.max(-dy) as f32;
+    let mut step = 0i64;
     let mut drawn = 0;
+    let w = width as usize;
     loop {
-        let index = (y as usize * width + x as usize) * 4;
-        if let Some(pixel) = rgba.get_mut(index..index + 4) {
-            pixel.copy_from_slice(&color);
-            drawn += 1;
+        let visible = match depth {
+            None => true,
+            Some(buf) => {
+                let u = if total_steps > 0.0 {
+                    (step as f32 / total_steps).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let z_ndc = line.z.0 + (line.z.1 - line.z.0) * u;
+                let scene_z = buf.sample_at_output(x as u32, y as u32, width, height);
+                z_ndc.is_finite() && (0.0..=1.0).contains(&z_ndc) && z_ndc <= scene_z + OVERLAY_DEPTH_BIAS
+            }
+        };
+        if visible {
+            let index = (y as usize * w + x as usize) * 4;
+            if let Some(pixel) = rgba.get_mut(index..index + 4) {
+                pixel.copy_from_slice(&line.color);
+                drawn += 1;
+            }
         }
-        if x == b.0 && y == b.1 {
+        if x == line.b.0 && y == line.b.1 {
             return drawn;
         }
+        step += 1;
         let e2 = 2 * err;
         if e2 >= dy {
             err += dy;
@@ -599,7 +868,7 @@ fn bresenham(rgba: &mut [u8], width: usize, a: (i64, i64), b: (i64, i64), color:
 
 /// Draws `segments` over the tightly packed RGBA8 image `rgba` (`width`×`height`) as seen from
 /// `view`; answers how many pixels were written. Segments behind the camera or outside the image
-/// draw nothing; no depth test.
+/// draw nothing; no depth test. Use [`draw_segments_with_depth`] for depth-tested overlays.
 pub fn draw_segments(
     rgba: &mut [u8],
     width: u32,
@@ -607,17 +876,36 @@ pub fn draw_segments(
     view: &OverlayView,
     segments: &[OverlaySegment],
 ) -> u64 {
-    let _span = tracing::info_span!("seeing_overlays_draw", segments = segments.len()).entered();
+    draw_segments_with_depth(rgba, width, height, view, segments, None)
+}
+
+/// Draws `segments` over the tightly packed RGBA8 image `rgba` (`width`×`height`) as seen from
+/// `view`, depth-testing each pixel against `depth` when supplied (`z_ndc <= scene_z +
+/// OVERLAY_DEPTH_BIAS`, ADR-11556); answers how many pixels were written.
+pub fn draw_segments_with_depth(
+    rgba: &mut [u8],
+    width: u32,
+    height: u32,
+    view: &OverlayView,
+    segments: &[OverlaySegment],
+    depth: Option<&OverlayDepth<'_>>,
+) -> u64 {
+    let _span = tracing::info_span!(
+        "seeing_overlays_draw",
+        segments = segments.len(),
+        depth_tested = depth.is_some()
+    )
+    .entered();
     if width == 0 || height == 0 || rgba.len() < width as usize * height as usize * 4 {
         return 0;
     }
     let (view_m, projection, near) = view.clip_from_world(width, height);
     let (w, h) = (width as f32, height as f32);
-    let to_screen = |p: Vec3| -> Option<[f32; 2]> {
+    let to_screen = |p: Vec3| -> Option<([f32; 2], f32)> {
         let clip: Vec4 = projection * p.extend(1.0);
         (clip.w > 0.0).then(|| {
             let ndc = clip.truncate() / clip.w;
-            [(ndc.x * 0.5 + 0.5) * w, (0.5 - ndc.y * 0.5) * h]
+            ([(ndc.x * 0.5 + 0.5) * w, (0.5 - ndc.y * 0.5) * h], ndc.z)
         })
     };
     let mut drawn = 0;
@@ -627,22 +915,130 @@ pub fn draw_segments(
         let Some((a, b)) = clip_near(a, b, near) else {
             continue;
         };
-        let (Some(pa), Some(pb)) = (to_screen(a), to_screen(b)) else {
+        let (Some((pa, za)), Some((pb, zb))) = (to_screen(a), to_screen(b)) else {
             continue;
         };
-        if !(pa.iter().chain(pb.iter()).all(|v| v.is_finite())) {
+        if !(pa.iter().chain(pb.iter()).all(|v| v.is_finite()) && za.is_finite() && zb.is_finite()) {
             continue;
         }
-        let Some((pa, pb)) = clip_rect(pa, pb, w, h) else {
+        let Some((pa, pb, t0, t1)) = clip_rect(pa, pb, w, h) else {
             continue;
         };
+        let z0 = za + (zb - za) * t0;
+        let z1 = za + (zb - za) * t1;
         let pixel = |p: [f32; 2]| {
             (
                 (p[0].floor() as i64).clamp(0, i64::from(width) - 1),
                 (p[1].floor() as i64).clamp(0, i64::from(height) - 1),
             )
         };
-        drawn += bresenham(rgba, width as usize, pixel(pa), pixel(pb), segment.color);
+        drawn += bresenham(
+            rgba,
+            width,
+            height,
+            ScreenLine {
+                a: pixel(pa),
+                b: pixel(pb),
+                z: (z0, z1),
+                color: segment.color,
+            },
+            depth,
+        );
+    }
+    drawn
+}
+
+/// Draws world-space `labels` over `rgba` (`width`×`height`) using the built-in 5×7 pixel font,
+/// depth-testing each label's anchor pixel against `depth` when supplied (ADR-11556). Answers
+/// how many pixels were written.
+pub fn draw_labels_with_depth(
+    rgba: &mut [u8],
+    width: u32,
+    height: u32,
+    view: &OverlayView,
+    labels: &[OverlayLabel],
+    depth: Option<&OverlayDepth<'_>>,
+) -> u64 {
+    let _span = tracing::info_span!(
+        "seeing_overlays_labels",
+        labels = labels.len(),
+        depth_tested = depth.is_some()
+    )
+    .entered();
+    if width == 0 || height == 0 || rgba.len() < width as usize * height as usize * 4 {
+        return 0;
+    }
+    let (view_m, projection, near) = view.clip_from_world(width, height);
+    let (w, h) = (width as f32, height as f32);
+    let scale = (width / 512).clamp(1, 4) as i64;
+    let mut drawn = 0u64;
+    for label in labels {
+        let view_pos = view_m.transform_point3(Vec3::from_array(label.at));
+        if !view_pos.is_finite() || view_pos.z > -near {
+            continue;
+        }
+        let clip: Vec4 = projection * view_pos.extend(1.0);
+        if !clip.is_finite() || clip.w <= 0.0 {
+            continue;
+        }
+        let ndc = clip.truncate() / clip.w;
+        let sx = (ndc.x * 0.5 + 0.5) * w;
+        let sy = (0.5 - ndc.y * 0.5) * h;
+        if !(sx.is_finite() && sy.is_finite() && ndc.z.is_finite()) {
+            continue;
+        }
+        if let Some(buf) = depth {
+            if !(0.0..=1.0).contains(&ndc.z) {
+                continue;
+            }
+            let ax = (sx.floor() as i64).clamp(0, i64::from(width) - 1) as u32;
+            let ay = (sy.floor() as i64).clamp(0, i64::from(height) - 1) as u32;
+            let scene_z = buf.sample_at_output(ax, ay, width, height);
+            if ndc.z > scene_z + OVERLAY_DEPTH_BIAS {
+                continue;
+            }
+        }
+        let chars: Vec<char> = label
+            .text
+            .chars()
+            .take(crate::seeing_marks::MAX_LABEL_CHARS)
+            .collect();
+        if chars.is_empty() {
+            continue;
+        }
+        let rows: Vec<[u8; 7]> = chars
+            .iter()
+            .map(|c| regia_render::boot::font_5x7_rows(*c))
+            .collect();
+        let cols = chars.len() as i64 * 6 + 1;
+        let lines = 9i64;
+        let left = (sx.clamp(-1.0e6, 1.0e6) as i64) - cols * scale / 2;
+        let top = (sy.clamp(-1.0e6, 1.0e6) as i64) - (lines + 2) * scale;
+        let glyph_at = |fx: i64, fy: i64| -> bool {
+            let (gx, gy) = (fx - 1, fy - 1);
+            if gx < 0 || !(0..7).contains(&gy) || gx % 6 == 5 {
+                return false;
+            }
+            let Some(bits) = rows.get((gx / 6) as usize) else {
+                return false;
+            };
+            bits[gy as usize] & (0b10000 >> (gx % 6)) != 0
+        };
+        for py in top.max(0)..(top + lines * scale).min(i64::from(height)) {
+            for px in left.max(0)..(left + cols * scale).min(i64::from(width)) {
+                let (fx, fy) = ((px - left) / scale, (py - top) / scale);
+                let color = if glyph_at(fx, fy) {
+                    crate::seeing_marks::LABEL_COLOR
+                } else {
+                    crate::seeing_marks::LABEL_BACKING
+                };
+                let index = (py as usize * width as usize + px as usize) * 4;
+                if let Some(pixel) = rgba.get_mut(index..index + 4) {
+                    pixel.copy_from_slice(&color);
+                    drawn += 1;
+                }
+            }
+        }
     }
     drawn
 }

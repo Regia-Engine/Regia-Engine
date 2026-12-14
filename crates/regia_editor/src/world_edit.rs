@@ -26,7 +26,16 @@
 //! Entities whose guid is already in the edit world (the level opened in full through File ▸ Open
 //! level) are left alone: the cell does not adopt them, so unloading it never removes entities the
 //! open level owns. Unloading clears the undo history, as opening a level does: its commands
-//! address entities that are gone.
+//! address entities that are gone, and entity ids are reused.
+//!
+//! **Live membership** ([`live_membership`], [`start_check_membership`], `editor.world_membership`,
+//! the panel's Check cells): the manifest's members are those of the last cook. On demand, the
+//! cook's own partition rule (`regia_asset_pipeline::stream_cook::partition`, spec 78 § 5.3) runs
+//! over the level's entity files with the edit world's entities of the level in their place, and
+//! answers the cells as the next cook would make them: each cell's member count and height range,
+//! the members that moved to another cell or were placed in the editor, and the cells that differ
+//! from the last cook. It reads every entity file of the level, so it never runs per frame; the
+//! panel runs it on a cancellable [`WorkerJob`] (`world_check:<n>`).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -34,6 +43,7 @@ use std::path::{Path, PathBuf};
 use regia::world::format::{CellBlob, WorldIndex, cell_blob_id, world_index_id};
 use regia_agent::protocol::{INVALID_PARAMS, RpcError};
 use regia_agent::schema::{MethodSchema, ParamSchema, Permission};
+use regia_asset_pipeline::stream_cook::{CacheAssets, partition, register_cook_types};
 use regia_core::id::Guid;
 use regia_scene::components::EntityGuid;
 use regia_scene::format::{SceneEntity, SceneFile};
@@ -169,16 +179,20 @@ pub struct OpenWorld {
     pub loaded: BTreeMap<CellCoord, LoadedCell>,
 }
 
-/// The World Map's model: the open world, the running load and the last outcome. A world resource,
-/// so the panel and the agent see the same state.
+/// The World Map's model: the open world, the running load or check and the last outcome. A world
+/// resource, so the panel and the agent see the same state.
 #[derive(Resource, Debug, Default)]
 pub struct WorldEdit {
     /// The open world, if any.
     pub world: Option<OpenWorld>,
     /// The running load job.
     job: Option<WorldLoadJob>,
-    /// The last load's outcome, for the panel's status line.
+    /// The running live-membership check job.
+    check_job: Option<WorldCheckJob>,
+    /// The last load or check outcome, for the panel's status line.
     pub last: Option<String>,
+    /// The last live membership check, cleared when the world opens or cells load or unload.
+    live: Option<LiveMembership>,
 }
 
 /// A running load: its worker and the cells it asked for.
@@ -186,6 +200,14 @@ pub struct WorldEdit {
 struct WorldLoadJob {
     worker: WorkerJob<Result<Vec<ReadCell>, WorldEditError>>,
     cells: Vec<CellCoord>,
+}
+
+/// A running live-membership check: its worker and the level it started on.
+#[derive(Debug)]
+struct WorldCheckJob {
+    worker: WorkerJob<Result<Option<LiveMembership>, WorldEditError>>,
+    dir: PathBuf,
+    level: LevelId,
 }
 
 /// What the worker read for one cell.
@@ -201,6 +223,27 @@ pub struct WorldCellMember(pub CellCoord);
 
 fn cache_file(cache_dir: &Path, id: regia_asset::AssetId) -> PathBuf {
     cache_dir.join(regia_asset::cooked_file_name(id))
+}
+
+/// The cooked world index of `level` in `cache_dir`.
+fn read_index(cache_dir: &Path, level: LevelId) -> Result<WorldIndex, WorldEditError> {
+    let index_path = cache_file(cache_dir, world_index_id(level));
+    let bytes = std::fs::read(&index_path).map_err(|e| {
+        let code = if e.kind() == std::io::ErrorKind::NotFound {
+            "world_not_cooked"
+        } else {
+            "world_index_corrupt"
+        };
+        WorldEditError::new(code, format!("{}: {e}", index_path.display()))
+    })?;
+    WorldIndex::from_bytes(&bytes, level).map_err(|e| {
+        let code = match e {
+            regia::world::format::WorldFormatError::Corrupt(_) => "world_index_corrupt",
+            regia::world::format::WorldFormatError::Newer { .. } => "world_format_newer",
+            regia::world::format::WorldFormatError::Decode(_) => "world_index_decode",
+        };
+        WorldEditError::new(code, e.to_string())
+    })
 }
 
 impl OpenWorld {
@@ -230,23 +273,7 @@ impl OpenWorld {
             Err(e) => return Err(WorldEditError::new("level_not_found", e.to_string())),
         }
         let level = regia_framework::level_assets::level_id_of(&dir);
-        let index_path = cache_file(cache_dir, world_index_id(level));
-        let bytes = std::fs::read(&index_path).map_err(|e| {
-            let code = if e.kind() == std::io::ErrorKind::NotFound {
-                "world_not_cooked"
-            } else {
-                "world_index_corrupt"
-            };
-            WorldEditError::new(code, format!("{}: {e}", index_path.display()))
-        })?;
-        let index = WorldIndex::from_bytes(&bytes, level).map_err(|e| {
-            let code = match e {
-                regia::world::format::WorldFormatError::Corrupt(_) => "world_index_corrupt",
-                regia::world::format::WorldFormatError::Newer { .. } => "world_format_newer",
-                regia::world::format::WorldFormatError::Decode(_) => "world_index_decode",
-            };
-            WorldEditError::new(code, e.to_string())
-        })?;
+        let index = read_index(cache_dir, level)?;
         index
             .settings
             .validate()
@@ -366,12 +393,18 @@ impl WorldEdit {
     ///
     /// # Errors
     ///
-    /// As [`OpenWorld::open`]; `world_cells_loaded`, `world_load_running`.
+    /// As [`OpenWorld::open`]; `world_cells_loaded`, `world_load_running`, `world_check_running`.
     pub fn open(&mut self, path: &Path, cache_dir: &Path) -> Result<(), WorldEditError> {
         if self.job.is_some() {
             return Err(WorldEditError::new(
                 "world_load_running",
                 "a load is running; cancel it first",
+            ));
+        }
+        if self.check_job.is_some() {
+            return Err(WorldEditError::new(
+                "world_check_running",
+                "a cell check is running; cancel it first",
             ));
         }
         if let Some(open) = &self.world
@@ -385,7 +418,15 @@ impl WorldEdit {
         }
         self.world = Some(OpenWorld::open(path, cache_dir)?);
         self.last = None;
+        self.live = None;
         Ok(())
+    }
+
+    /// The last live membership check ([`check_membership`]); `None` before one, or after the
+    /// world opened or cells loaded or unloaded since.
+    #[must_use]
+    pub fn live(&self) -> Option<&LiveMembership> {
+        self.live.as_ref()
     }
 
     /// The running load's job id.
@@ -406,6 +447,20 @@ impl WorldEdit {
             job.worker.cancel();
         }
     }
+
+    /// The running live-membership check's job id.
+    #[must_use]
+    pub fn check_job_id(&self) -> Option<&str> {
+        self.check_job.as_ref().map(|job| job.worker.id.as_str())
+    }
+
+    /// Asks the running live-membership check to stop; [`tick`] then ends it `cancelled` without
+    /// changing the kept check result.
+    pub fn cancel_check(&self) {
+        if let Some(job) = &self.check_job {
+            job.worker.cancel();
+        }
+    }
 }
 
 fn open_world(world: &World) -> Result<&OpenWorld, WorldEditError> {
@@ -422,14 +477,21 @@ fn open_world(world: &World) -> Result<&OpenWorld, WorldEditError> {
 ///
 /// `world_not_open`, `world_cells_empty`, `world_too_many_cells`, `world_cell_unknown` (not in the
 /// manifest), `world_cell_error` (marked with a runtime reason), `world_load_running`,
-/// `job_start_failed`.
+/// `world_check_running`, `job_start_failed`.
 pub fn start_load(world: &mut World, cells: &[CellCoord]) -> Result<String, WorldEditError> {
     check_cells(cells)?;
     let open = open_world(world)?;
-    if world.resource::<WorldEdit>().job.is_some() {
+    let edit = world.resource::<WorldEdit>();
+    if edit.job.is_some() {
         return Err(WorldEditError::new(
             "world_load_running",
             "a load is running; cancel it or wait",
+        ));
+    }
+    if edit.check_job.is_some() {
+        return Err(WorldEditError::new(
+            "world_check_running",
+            "a cell check is running; cancel it or wait",
         ));
     }
     let unknown: Vec<CellCoord> = cells
@@ -509,10 +571,29 @@ pub fn wait_load(world: &mut World) {
     }
 }
 
+/// Waits for the running live-membership check's worker (tests); [`tick`] then applies it.
+pub fn wait_check(world: &mut World) {
+    if let Some(job) = world
+        .get_resource_mut::<WorldEdit>()
+        .and_then(|mut e| e.check_job.take())
+    {
+        let mut job = job;
+        job.worker.wait();
+        world.resource_mut::<WorldEdit>().check_job = Some(job);
+    }
+}
+
+/// Applies an ended load or live-membership check on the editor thread. Runs every frame from
+/// `editor_jobs::tick` and from the panel.
+pub fn tick(world: &mut World) {
+    tick_load(world);
+    tick_check(world);
+}
+
 /// Applies an ended load on the editor thread: spawns the cells it read, or, when a cancel was
 /// asked for at any time before this apply, nothing at all. A failed read marks its cell with the
-/// reason and spawns nothing. Runs every frame from `editor_jobs::tick` and from the panel.
-pub fn tick(world: &mut World) {
+/// reason and spawns nothing.
+fn tick_load(world: &mut World) {
     let Some(mut edit) = world.get_resource_mut::<WorldEdit>() else {
         return;
     };
@@ -573,6 +654,88 @@ pub fn tick(world: &mut World) {
     }
 }
 
+/// Applies an ended live-membership check on the editor thread: stores the result for the World
+/// Map and finishes its job, or discards it when canceled before apply.
+fn tick_check(world: &mut World) {
+    let Some(mut edit) = world.get_resource_mut::<WorldEdit>() else {
+        return;
+    };
+    let Some(job) = edit.check_job.as_mut() else {
+        return;
+    };
+    let Some(outcome) = job.worker.take() else {
+        let fraction = job.worker.context().fraction();
+        let message = job.worker.context().message();
+        let Some(job) = edit.check_job.take() else {
+            return;
+        };
+        job.worker.sync_row(world, &message, fraction);
+        world.resource_mut::<WorldEdit>().check_job = Some(job);
+        return;
+    };
+    let Some(job) = edit.check_job.take() else {
+        return;
+    };
+    let _span = tracing::info_span!("world_edit_check_apply").entered();
+    if job.worker.context().cancelled() {
+        job.worker.end(world, Ok((json!({ "cancelled": true }), true)));
+        world.resource_mut::<WorldEdit>().last = Some("Cell check canceled".into());
+        return;
+    }
+    match outcome {
+        Err(panic) => {
+            job.worker
+                .end(world, Err(("world_partition_failed", panic.clone())));
+            let mut edit = world.resource_mut::<WorldEdit>();
+            edit.live = None;
+            edit.last = Some(panic);
+        }
+        Ok(Err(error)) => {
+            job.worker.end(world, Err((error.code, error.message.clone())));
+            let mut edit = world.resource_mut::<WorldEdit>();
+            edit.live = None;
+            edit.last = Some(error.to_string());
+        }
+        Ok(Ok(None)) => {
+            job.worker.end(world, Ok((json!({ "cancelled": true }), true)));
+            world.resource_mut::<WorldEdit>().last = Some("Cell check canceled".into());
+        }
+        Ok(Ok(Some(live))) => {
+            let result = {
+                let mut edit = world.resource_mut::<WorldEdit>();
+                let matches = edit
+                    .world
+                    .as_ref()
+                    .is_some_and(|open| open.dir == job.dir && open.level == job.level);
+                if !matches {
+                    edit.live = None;
+                    edit.last = Some("Cell check discarded: the open world changed".into());
+                    None
+                } else {
+                    let open = edit.world.as_ref();
+                    let stale = open.map_or(0, |open| live.stale(open).len());
+                    let summary = if stale == 0 {
+                        "Checked cells: matches the last cook".to_string()
+                    } else {
+                        format!(
+                            "Checked cells: {stale} cells differ from the last cook ({} moved or placed)",
+                            live.moved.len()
+                        )
+                    };
+                    let json = open.map(|open| membership_json(open, &live));
+                    edit.live = Some(live);
+                    edit.last = Some(summary);
+                    json
+                }
+            };
+            match result {
+                Some(json) => job.worker.end(world, Ok((json, false))),
+                None => job.worker.end(world, Ok((json!({ "cancelled": true }), true))),
+            }
+        }
+    }
+}
+
 /// Spawns what the worker read and records each member's captured text.
 fn apply_read(world: &mut World, read: Vec<ReadCell>) -> Value {
     let Ok(level) = open_world(world).map(|open| open.level) else {
@@ -618,7 +781,9 @@ fn apply_read(world: &mut World, read: Vec<ReadCell>) -> Value {
     // The captured text: a record as the editor would save it right after the spawn, so a save
     // writes only what an edit changed (a spawn may add defaulted components).
     let captured = capture_members(world, level);
-    if let Some(open) = world.resource_mut::<WorldEdit>().world.as_mut() {
+    let mut edit = world.resource_mut::<WorldEdit>();
+    edit.live = None;
+    if let Some(open) = edit.world.as_mut() {
         for (cell, members, skipped) in loaded {
             let members = members
                 .into_iter()
@@ -650,6 +815,316 @@ fn capture_members(world: &mut World, level: LevelId) -> BTreeMap<Guid, String> 
             BTreeMap::new()
         }
     }
+}
+
+/// One non-empty cell as the next cook would make it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LiveCell {
+    /// Entities in it (every member of each hierarchy, as the manifest counts them).
+    pub entities: u32,
+    /// Lowest point of its content, meters.
+    pub min_y: f64,
+    /// Highest point of its content, meters.
+    pub max_y: f64,
+}
+
+/// An edit-world entity of the streamed level that the next cook would put somewhere other than
+/// where the last cook put it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MovedMember {
+    /// The entity's guid.
+    pub guid: Guid,
+    /// The loaded cell it came from; `None`: placed in the editor (no entity file yet).
+    pub cooked: Option<CellCoord>,
+    /// The cell the next cook would put it in; `None`: the always-loaded set.
+    pub live: Option<CellCoord>,
+}
+
+/// The cells of the streamed level as the next cook would make them ([`live_membership`]).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct LiveMembership {
+    /// The non-empty cells.
+    pub cells: BTreeMap<CellCoord, LiveCell>,
+    /// Entities in the always-loaded set.
+    pub always: usize,
+    /// Edit-world members whose cell changed, and entities placed in the editor, in guid order.
+    pub moved: Vec<MovedMember>,
+}
+
+impl LiveMembership {
+    /// The cells that differ from the last cook, in cell order: another member count than the
+    /// manifest's, a cell the manifest does not have (or lost), or the cell a moved member left
+    /// or joined.
+    #[must_use]
+    pub fn stale(&self, open: &OpenWorld) -> Vec<CellCoord> {
+        let mut out = BTreeSet::new();
+        for (coord, cell) in &open.cells {
+            if self.cells.get(coord).map_or(0, |c| c.entities) != cell.entity_count {
+                out.insert(*coord);
+            }
+        }
+        out.extend(self.cells.keys().filter(|c| !open.cells.contains_key(c)));
+        for member in &self.moved {
+            out.extend(member.cooked);
+            out.extend(member.live);
+        }
+        out.into_iter().collect()
+    }
+}
+
+/// Inputs captured on the editor thread before a live-membership check runs its file reads and
+/// partition (on the worker thread for [`start_check_membership`], or inline for
+/// [`live_membership`]).
+struct MembershipInput {
+    dir: PathBuf,
+    cache_dir: PathBuf,
+    level: LevelId,
+    loaded: BTreeMap<Guid, CellCoord>,
+    live: SceneFile,
+    project_root: Option<PathBuf>,
+}
+
+/// Captures the edit world's entities for a live-membership check without touching level files.
+fn prepare_membership_check(world: &mut World) -> Result<MembershipInput, WorldEditError> {
+    let open = open_world(world)?;
+    let (dir, cache_dir, level) = (open.dir.clone(), open.cache_dir.clone(), open.level);
+    let loaded: BTreeMap<Guid, CellCoord> = open
+        .loaded
+        .iter()
+        .flat_map(|(cell, l)| l.members.keys().map(move |guid| (*guid, *cell)))
+        .collect();
+    let filter = SnapshotFilter {
+        level: Some(level),
+        resources: Vec::new(),
+    };
+    let live = snapshot_scene(world, &filter)
+        .map_err(|e| WorldEditError::new("world_partition_failed", e.to_string()))?;
+    let project_root = world
+        .get_resource::<crate::agent_ext::EditorProject>()
+        .and_then(|p| p.root.clone());
+    Ok(MembershipInput {
+        dir,
+        cache_dir,
+        level,
+        loaded,
+        live,
+        project_root,
+    })
+}
+
+/// Runs the file reads and cook partition for a live-membership check. Off the editor thread when
+/// called from [`start_check_membership`].
+fn run_membership_check(
+    input: MembershipInput,
+    cx: Option<&WorkerContext>,
+) -> Result<Option<LiveMembership>, WorldEditError> {
+    let cancelled = || cx.is_some_and(WorkerContext::cancelled);
+    let progress = |fraction: f64, message: &str| {
+        if let Some(cx) = cx {
+            cx.progress(Some(fraction), message);
+        }
+    };
+    if cancelled() {
+        return Ok(None);
+    }
+    progress(0.1, "reading world index");
+    let settings = read_index(&input.cache_dir, input.level)?.settings;
+    if cancelled() {
+        return Ok(None);
+    }
+    progress(0.25, "reading level entity files");
+    let mut scene = regia_scene::level_dir::read_level_source(&input.dir)
+        .map_err(|e| WorldEditError::new("level_not_found", e.to_string()))?;
+    if cancelled() {
+        return Ok(None);
+    }
+    progress(0.65, "partitioning cells");
+    let on_disk: BTreeSet<Guid> = scene.entities.iter().map(|e| e.guid).collect();
+    let live_guids: BTreeSet<Guid> = input.live.entities.iter().map(|e| e.guid).collect();
+    // A loaded member is either in the edit world (its record replaces the file) or was deleted.
+    scene
+        .entities
+        .retain(|e| !live_guids.contains(&e.guid) && !input.loaded.contains_key(&e.guid));
+    scene.entities.extend(input.live.entities);
+    scene.entities.sort_by_key(|e| e.guid);
+    let mut registry = regia_ecs::reflect::TypeRegistry::default();
+    register_cook_types(&mut registry);
+    let mut assets = CacheAssets::new(&input.cache_dir);
+    if let Some(root) = input.project_root {
+        assets = assets.with_project_root(root);
+    }
+    let split = partition(&scene, settings, &registry, &assets)
+        .map_err(|e| WorldEditError::new("world_partition_failed", e.to_string()))?;
+    if cancelled() {
+        return Ok(None);
+    }
+    progress(0.95, "collecting results");
+    let mut cell_of: BTreeMap<Guid, CellCoord> = BTreeMap::new();
+    let mut cells = BTreeMap::new();
+    for (coord, cell) in &split.cells {
+        cell_of.extend(cell.entities.iter().map(|e| (e.guid, *coord)));
+        cells.insert(
+            *coord,
+            LiveCell {
+                entities: u32::try_from(cell.entities.len()).unwrap_or(u32::MAX),
+                min_y: cell.min_y,
+                max_y: cell.max_y,
+            },
+        );
+    }
+    let moved = live_guids
+        .iter()
+        .filter_map(|guid| {
+            let cooked = match input.loaded.get(guid) {
+                Some(cell) => Some(*cell),
+                // In the files but not loaded through a cell (the level opened in full): the
+                // manifest's member lists are not read, so its cooked cell is not known here.
+                None if on_disk.contains(guid) => return None,
+                None => None,
+            };
+            let live = cell_of.get(guid).copied();
+            (cooked.is_none() || cooked != live).then_some(MovedMember {
+                guid: *guid,
+                cooked,
+                live,
+            })
+        })
+        .collect();
+    Ok(Some(LiveMembership {
+        cells,
+        always: split.always.entities.len(),
+        moved,
+    }))
+}
+
+/// Partitions the open streamed level as the next cook would (spec 78 § 5.3, the cook's own
+/// `partition`): its entity files, with the edit world's entities of the level in their place
+/// (loaded members as edited, members deleted in the editor left out, entities placed in the
+/// editor added), under the settings of the cooked index. It reads every entity file of the
+/// level, so it runs on request only (for UI callers, prefer [`start_check_membership`]).
+///
+/// # Errors
+///
+/// `world_not_open`, `level_not_found` (the entity files did not read), the index codes of
+/// [`OpenWorld::open`] (the index is read again for its settings), `world_partition_failed`.
+pub fn live_membership(world: &mut World) -> Result<LiveMembership, WorldEditError> {
+    let _span = tracing::info_span!("world_edit_membership").entered();
+    let input = prepare_membership_check(world)?;
+    run_membership_check(input, None)?
+        .ok_or_else(|| WorldEditError::new("world_partition_failed", "membership check canceled"))
+}
+
+/// Starts a live-membership check on a cancellable worker thread (`world_check:<n>`), reporting
+/// progress to the background-task list and the agent job registry. [`tick`] stores the result
+/// on [`WorldEdit::live`] when it finishes.
+///
+/// # Errors
+///
+/// `world_not_open`, `world_load_running`, `world_check_running`, `world_partition_failed`,
+/// `job_start_failed`.
+pub fn start_check_membership(world: &mut World) -> Result<String, WorldEditError> {
+    let _span = tracing::info_span!("world_edit_check_start").entered();
+    let _ = open_world(world)?;
+    let edit = world.resource::<WorldEdit>();
+    if edit.job.is_some() {
+        return Err(WorldEditError::new(
+            "world_load_running",
+            "a load is running; cancel it or wait",
+        ));
+    }
+    if edit.check_job.is_some() {
+        return Err(WorldEditError::new(
+            "world_check_running",
+            "a cell check is running; cancel it or wait",
+        ));
+    }
+    let input = prepare_membership_check(world)?;
+    let (dir, level) = (input.dir.clone(), input.level);
+    let worker = WorkerJob::spawn(
+        world,
+        "world_check",
+        "world_check",
+        "Check world cells".to_string(),
+        "regia-world-check",
+        move |cx| run_membership_check(input, Some(&cx)),
+    )
+    .map_err(|e| WorldEditError::new("job_start_failed", e))?;
+    let id = worker.id.clone();
+    let mut edit = world.resource_mut::<WorldEdit>();
+    edit.check_job = Some(WorldCheckJob { worker, dir, level });
+    edit.last = None;
+    Ok(id)
+}
+
+/// Runs [`live_membership`] synchronously and keeps the result for the World Map
+/// ([`WorldEdit::live`]).
+///
+/// # Errors
+///
+/// As [`live_membership`], plus `world_load_running` or `world_check_running` when a world job
+/// already runs; the kept result is cleared on an error.
+pub fn check_membership(world: &mut World) -> Result<(), WorldEditError> {
+    if let Some(edit) = world.get_resource::<WorldEdit>() {
+        if edit.job.is_some() {
+            return Err(WorldEditError::new(
+                "world_load_running",
+                "a load is running; cancel it or wait",
+            ));
+        }
+        if edit.check_job.is_some() {
+            return Err(WorldEditError::new(
+                "world_check_running",
+                "a cell check is running; cancel it or wait",
+            ));
+        }
+    }
+    let live = live_membership(world);
+    let mut edit = world.get_resource_or_insert_with::<WorldEdit>(Default::default);
+    match live {
+        Ok(live) => {
+            edit.live = Some(live);
+            Ok(())
+        }
+        Err(e) => {
+            edit.live = None;
+            Err(e)
+        }
+    }
+}
+
+/// The agent answer of a membership check.
+fn membership_json(open: &OpenWorld, live: &LiveMembership) -> Value {
+    let coords: BTreeSet<CellCoord> = open.cells.keys().chain(live.cells.keys()).copied().collect();
+    let cells: Vec<Value> = coords
+        .iter()
+        .map(|coord| {
+            let now = live.cells.get(coord);
+            json!({
+                "cell": coord.label(),
+                "cooked": open.cells.get(coord).map_or(0, |c| c.entity_count),
+                "live": now.map_or(0, |c| c.entities),
+                "min_y": now.map(|c| c.min_y),
+                "max_y": now.map(|c| c.max_y),
+            })
+        })
+        .collect();
+    let moved: Vec<Value> = live
+        .moved
+        .iter()
+        .map(|m| {
+            json!({
+                "guid": m.guid.to_string(),
+                "cooked": m.cooked.map(|c| c.label()),
+                "live": m.live.map(|c| c.label()),
+            })
+        })
+        .collect();
+    json!({
+        "cells": cells,
+        "always": live.always,
+        "moved": moved,
+        "stale": labels(&live.stale(open)),
+    })
 }
 
 /// What a save of one cell would do: the members whose record changed (with the new text) and the
@@ -736,8 +1211,8 @@ pub struct UnloadReport {
 ///
 /// # Errors
 ///
-/// `world_not_open`, `world_cells_empty`, `world_load_running`, `world_cell_not_loaded`,
-/// `world_unsaved`, `world_save_failed` (no cell was unloaded).
+/// `world_not_open`, `world_cells_empty`, `world_load_running`, `world_check_running`,
+/// `world_cell_not_loaded`, `world_unsaved`, `world_save_failed` (no cell was unloaded).
 pub fn unload(
     world: &mut World,
     cells: &[CellCoord],
@@ -745,10 +1220,17 @@ pub fn unload(
 ) -> Result<UnloadReport, WorldEditError> {
     check_cells(cells)?;
     let open = open_world(world)?;
-    if world.resource::<WorldEdit>().job.is_some() {
+    let edit = world.resource::<WorldEdit>();
+    if edit.job.is_some() {
         return Err(WorldEditError::new(
             "world_load_running",
             "a load is running; cancel it or wait",
+        ));
+    }
+    if edit.check_job.is_some() {
+        return Err(WorldEditError::new(
+            "world_check_running",
+            "a cell check is running; cancel it or wait",
         ));
     }
     let not_loaded: Vec<CellCoord> = cells
@@ -808,7 +1290,9 @@ pub fn unload(
     let _span = tracing::info_span!("world_edit_unload", cells = cells.len()).entered();
     let mut gone = BTreeSet::new();
     let mut level = None;
-    if let Some(open) = world.resource_mut::<WorldEdit>().world.as_mut() {
+    let mut edit = world.resource_mut::<WorldEdit>();
+    edit.live = None;
+    if let Some(open) = edit.world.as_mut() {
         level = Some(open.level);
         for cell in cells {
             if let Some(loaded) = open.loaded.remove(cell) {
@@ -866,8 +1350,9 @@ pub fn state_json(world: &mut World) -> Value {
     let job = edit
         .job_id()
         .map(|id| json!({ "id": id, "cells": labels(edit.job_cells()) }));
+    let check_job = edit.check_job_id();
     let Some(open) = &edit.world else {
-        return json!({ "open": false, "job": job, "last": edit.last });
+        return json!({ "open": false, "job": job, "check_job": check_job, "last": edit.last });
     };
     let cells: Vec<Value> = open
         .cells
@@ -910,6 +1395,7 @@ pub fn state_json(world: &mut World) -> Value {
         "loaded": labels(&open.loaded.keys().copied().collect::<Vec<_>>()),
         "camera": camera,
         "job": job,
+        "check_job": check_job,
         "last": edit.last,
     })
 }
@@ -1008,6 +1494,26 @@ fn world_open(world: &mut World, params: &Value) -> Result<Value, RpcError> {
         .map(|c| project_path(world, c));
     open_path(world, &path, cache.as_deref()).map_err(|e| e.rpc())?;
     Ok(state_json(world))
+}
+
+/// `editor.world_membership { async? }`.
+fn world_membership(world: &mut World, params: &Value) -> Result<Value, RpcError> {
+    tick(world);
+    let async_mode = match params.get("async") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err(RpcError::wrong_type("async", "true or false")),
+    };
+    if async_mode {
+        let id = start_check_membership(world).map_err(|e| e.rpc())?;
+        return Ok(json!({ "job": id }));
+    }
+    check_membership(world).map_err(|e| e.rpc())?;
+    let edit = world.resource::<WorldEdit>();
+    match (edit.world.as_ref(), edit.live()) {
+        (Some(open), Some(live)) => Ok(membership_json(open, live)),
+        _ => Err(WorldEditError::new("world_not_open", "no world is open in the World Map").rpc()),
+    }
 }
 
 /// `editor.world_cells`.
@@ -1127,9 +1633,16 @@ const UNLOAD_PARAMS: &[ParamSchema] = &[
     },
 ];
 
+const MEMBERSHIP_PARAMS: &[ParamSchema] = &[ParamSchema {
+    name: "async",
+    kind: "boolean",
+    required: false,
+    description: "Run on a cancellable worker job (world_check:<n>; poll agent.job_status or cancel with editor.cancel_job). Default false: answer synchronously.",
+}];
+
 const STATE: &str = "{ open, path, level, cell_size_m, bounds, cells: [{ cell, x, z, entities, min_y, max_y, \
     terrain, status: ready|error, reason, loaded, spawned, skipped, unsaved }], loaded, camera: { x, z, cell }, \
-    job: { id, cells }, last }";
+    job: { id, cells }, check_job, last }";
 
 /// The World Map's agent methods.
 #[must_use]
@@ -1206,6 +1719,21 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                 true,
             ),
             world_unload as Handler,
+        ),
+        (
+            row(
+                "editor.world_membership",
+                "world_membership",
+                "Check the cells against the edit world: the cook's partition rule over the level's entity \
+                 files with the edit world's entities in their place. Answers each cell's cooked and live \
+                 member counts, the members that moved or were placed, and the cells that differ from the \
+                 last cook (cook the project to apply them). With async: true, starts a cancellable worker \
+                 job (world_check:<n>) and answers { job }.",
+                MEMBERSHIP_PARAMS,
+                "{ cells: [{ cell, cooked, live, min_y, max_y }], always, moved: [{ guid, cooked, live }], stale } or { job }",
+                false,
+            ),
+            world_membership as Handler,
         ),
     ]
 }
@@ -1738,6 +2266,166 @@ pub(crate) mod tests {
 
     /// Bad input answers stable codes: no world, a single-file level, an uncooked level, unknown
     /// cells, bad labels.
+    /// KI-ED-097: a member moved into another cell and an entity placed in the editor show in the
+    /// cells the next cook would make, before any cook and without writing a file.
+    #[test]
+    fn live_membership_follows_a_moved_member_and_a_placed_entity_before_the_cook() {
+        let fx = fixture("world-edit-live");
+        let mut app = editor_app();
+        let world = app.world_mut();
+        let err = call(world, "editor.world_membership", json!({})).expect_err("no world");
+        assert_eq!(reason(&err), "world_not_open");
+        open(world, &fx);
+        let check = call(world, "editor.world_membership", json!({})).expect("check");
+        assert_eq!(
+            check["stale"],
+            json!([]),
+            "the files match the last cook: {check}"
+        );
+        assert_eq!(check["moved"], json!([]));
+        assert_eq!(check["cells"].as_array().map(Vec::len), Some(9));
+
+        call(
+            world,
+            "editor.world_load",
+            json!({ "cells": ["0_0"], "wait": true }),
+        )
+        .expect("load");
+        assert!(
+            world.resource::<WorldEdit>().live().is_none(),
+            "a load clears the check"
+        );
+        let before = tree_bytes(&fx.dir);
+        let moved = guid_of(CellCoord::new(0, 0));
+        let a = entity_of(world, moved).expect("0_0 member");
+        world
+            .get_mut::<regia_scene::Transform>(a)
+            .expect("transform")
+            .translation
+            .x = 150.0;
+        let placed = Guid::from_u128(0xf00d_0000_0000_0001);
+        let mut at = regia_scene::Transform::default();
+        at.translation.x = 250.0;
+        at.translation.z = 250.0;
+        world.spawn((
+            EntityGuid(placed),
+            regia_scene::level::LevelMember::from_level(fx.level),
+            at,
+        ));
+
+        let check = call(world, "editor.world_membership", json!({})).expect("check");
+        assert_eq!(check["stale"], json!(["0_0", "1_0", "2_2"]), "{check}");
+        let moves = check["moved"].as_array().cloned().unwrap_or_default();
+        let find = |guid: Guid| {
+            moves
+                .iter()
+                .find(|m| m["guid"] == guid.to_string())
+                .cloned()
+                .unwrap_or_else(|| panic!("{guid} in moved: {check}"))
+        };
+        assert_eq!(
+            find(moved),
+            json!({ "guid": moved.to_string(), "cooked": "0_0", "live": "1_0" })
+        );
+        assert_eq!(
+            find(placed),
+            json!({ "guid": placed.to_string(), "cooked": null, "live": "2_2" })
+        );
+        assert_eq!(moves.len(), 2, "unmoved members are not listed");
+        let cell = |label: &str| {
+            check["cells"]
+                .as_array()
+                .and_then(|cells| cells.iter().find(|c| c["cell"] == label).cloned())
+                .unwrap_or_else(|| panic!("cell {label}"))
+        };
+        assert_eq!(
+            (cell("0_0")["cooked"].clone(), cell("0_0")["live"].clone()),
+            (json!(1), json!(0))
+        );
+        assert_eq!(
+            (cell("1_0")["cooked"].clone(), cell("1_0")["live"].clone()),
+            (json!(1), json!(2))
+        );
+        assert_eq!(
+            (cell("2_2")["cooked"].clone(), cell("2_2")["live"].clone()),
+            (json!(1), json!(2))
+        );
+        let edit = world.resource::<WorldEdit>();
+        let open_world = edit.world.as_ref().expect("open");
+        assert_eq!(
+            edit.live().map(|live| live.stale(open_world)),
+            Some(vec![
+                CellCoord::new(0, 0),
+                CellCoord::new(1, 0),
+                CellCoord::new(2, 2)
+            ]),
+            "the panel reads the same check"
+        );
+        assert_eq!(tree_bytes(&fx.dir), before, "a check writes nothing");
+        let _ = std::fs::remove_dir_all(&fx.root);
+    }
+
+    /// Check cells can run on its cancellable worker job: cancelling before apply discards the
+    /// result, and a finished job updates `WorldEdit::live` and answers the same membership JSON.
+    #[test]
+    fn live_membership_worker_job_updates_world_and_cancels_cleanly() {
+        let fx = fixture("world-edit-check-worker");
+        let mut app = editor_app();
+        let world = app.world_mut();
+        open(world, &fx);
+        call(
+            world,
+            "editor.world_load",
+            json!({ "cells": ["0_0"], "wait": true }),
+        )
+        .expect("load");
+        let moved = guid_of(CellCoord::new(0, 0));
+        let entity = entity_of(world, moved).expect("0_0 member");
+        world
+            .get_mut::<regia_scene::Transform>(entity)
+            .expect("transform")
+            .translation
+            .x = 150.0;
+
+        let started = call(world, "editor.world_membership", json!({ "async": true })).expect("async check");
+        let id = started["job"].as_str().expect("job id").to_string();
+        assert!(id.starts_with("world_check:"), "{started}");
+        let dup = start_check_membership(world).expect_err("duplicate check refused");
+        assert_eq!(dup.code, "world_check_running");
+        crate::editor_jobs::cancel_job(world, &json!({ "id": id })).expect("cancel check");
+        wait_check(world);
+        tick(world);
+        assert!(
+            world.resource::<WorldEdit>().live().is_none(),
+            "canceled check leaves live unset"
+        );
+        let status = regia_agent::jobs::job_status(world, &json!({ "job": id }), &mut |_, _, _| {
+            Err(RpcError::internal("no provider"))
+        })
+        .expect("job status");
+        assert_eq!(status["state"], "cancelled", "{status}");
+
+        let started =
+            call(world, "editor.world_membership", json!({ "async": true })).expect("async check 2");
+        let id = started["job"].as_str().expect("job id").to_string();
+        wait_check(world);
+        tick(world);
+        assert!(world.resource::<WorldEdit>().check_job_id().is_none());
+        let edit = world.resource::<WorldEdit>();
+        let open_world = edit.world.as_ref().expect("open");
+        assert_eq!(
+            edit.live().map(|live| live.stale(open_world)),
+            Some(vec![CellCoord::new(0, 0), CellCoord::new(1, 0)])
+        );
+        let status = regia_agent::jobs::job_status(world, &json!({ "job": id }), &mut |_, _, _| {
+            Err(RpcError::internal("no provider"))
+        })
+        .expect("job status");
+        assert_eq!(status["state"], "done", "{status}");
+        assert_eq!(status["result"]["stale"], json!(["0_0", "1_0"]), "{status}");
+        let _ = std::fs::remove_dir_all(&fx.root);
+    }
+
     #[test]
     fn refusals_have_stable_codes() {
         let fx = fixture("world-edit-refusals");

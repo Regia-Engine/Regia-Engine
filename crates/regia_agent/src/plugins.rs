@@ -118,6 +118,21 @@ pub fn reserved_namespaces() -> Vec<String> {
     out.into_iter().collect()
 }
 
+/// The extension plugin the agent host installs for `project` when the game installed none: the
+/// project's extensions and the engine's `extensions/` ([`discover::dev_engine_dir`]), no linked
+/// code, every engine namespace reserved. `plugin.*` read the registry it builds.
+///
+/// [`discover::dev_engine_dir`]: regia_framework::extension::discover::dev_engine_dir
+#[must_use]
+pub fn project_extension_plugin(project: &std::path::Path) -> regia_framework::extension::ExtensionPlugin {
+    let engine = regia_framework::extension::discover::dev_engine_dir(project);
+    let mut plugin =
+        regia_framework::extension::ExtensionPlugin::for_project(project.to_path_buf(), Vec::new())
+            .with_engine(engine);
+    plugin.reserved_ids = Some(reserved_namespaces());
+    plugin
+}
+
 /// `plugin.list`.
 ///
 /// # Errors

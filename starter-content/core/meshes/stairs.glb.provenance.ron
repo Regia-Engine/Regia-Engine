@@ -1,0 +1,15 @@
+(
+    format_version: 1,
+    asset: "meshes/stairs.glb",
+    origin: Generated(
+        generator: "regia_templates:meshgen/stairs",
+        seed: 0,
+        params_hash: "b3:110478b8d53770e0c50ba2eb77063a503fe5f068dd3b0d16d7e64f1469b38a83",
+    ),
+    license: "CC0-1.0",
+    attribution_required: false,
+    attribution_text: None,
+    copyright_holder: Some("Sphenisca Regia LLC"),
+    created: "2026-12-02",
+    content_hash: "b3:036995939cadd9e13280f39886961c5fd6b7a163712e4e3527cb19f14565271d",
+)

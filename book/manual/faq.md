@@ -37,9 +37,13 @@ Open `docs/manual/manual.html` and use the browser's print command.
 
 ## Why does macOS not match Linux and Windows?
 
-macOS builds and tests on Metal. It is testing only (ADR-009, ADR-264), not a package target
-for the dedicated server, and the editor is not verified there. The row is on
-[Known issues and limits](known-issues.md). [macOS](../user-guide/macos.md) is the platform page.
+macOS is a shipping platform on Apple Silicon (`aarch64-apple-darwin`, macOS 13+) on Metal for the
+runtime, editor, and CLI (ADR-8821, superseding ADR-009 and ADR-264). The remaining differences
+from Linux and Windows are scope limits: there is no Intel or universal binary, macOS is not a
+package target for the dedicated server, packages are ad-hoc signed with no Developer ID signing
+or notarization yet (see `docs/releases/v0.8.0.md` lines 466–467), and confined cursor grab falls
+back to locked. The row is on [Known issues and limits](known-issues.md).
+[macOS](../user-guide/macos.md) is the platform page.
 
 ## Where is the sample game?
 
@@ -139,7 +143,7 @@ Weather is `assets/config/weather.ron`.
 ## Which renderer opens?
 
 The renderer opens Vulkan and DX12 on Windows (Vulkan is the default pick), Metal on macOS
-testing builds, and Vulkan on Linux and Android. The product viewer uses WebGPU or WebGL2.
+(Apple Silicon, a shipping platform), and Vulkan on Linux and Android. The product viewer uses WebGPU or WebGL2.
 VeryLow is a quality tier. It does not appear as its own column on the generated
 render-profile table. Cinematic is an offline profile.
 [Quality and upscalers](../how-to/picture/quality-and-upscalers.md).

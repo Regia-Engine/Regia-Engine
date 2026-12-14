@@ -53,7 +53,8 @@ is). A material graph can read the wind directly too: slot 0 `zw` is the vector.
     "last_frame": { "paged": true, "cascade_mask": 3, "refreshed_cascades": 2,
                     "local_lights": true, "animated_casters": 148, "skinned_casters": 20,
                     "shared_boxes": 9,
-                    "dynamic_pages": 11, "dynamic_atlas_tiles": 1 } }
+                    "dynamic_pages": 11, "dynamic_atlas_tiles": 1,
+                    "foliage_moving": 0, "foliage_still": 0, "foliage_pages": 0 } }
 ```
 
 - `wind_m_per_s` is `null` until a wind is set; then graphs keep what their material carries in
@@ -65,7 +66,12 @@ is). A material graph can read the wind directly too: slot 0 `zw` is the vector.
   stage, or a bounded skinned pose); `skinned_casters` how many of those are skinned;
   `dynamic_pages` the sun pages and `dynamic_atlas_tiles` the local-light tiles they made the frame
   redraw. `shared_boxes` counts the boxes of swaying shared-draw content (the terrain grass,
-  `SharedPassDraw::dynamic_shadow_boxes`) that joined the class.
+  `SharedPassDraw::dynamic_shadow_boxes`) that joined the class. `foliage_moving`, `foliage_still`
+  and `foliage_pages` are the foliage dynamics plants' shadow drift gate (spec 141 § 8.2): plants
+  that moved more than half a texel of the finest refreshed cascade since their pages were drawn
+  (in the class this frame), plants under it (cached like static casters), and the sun pages the
+  moving ones redrew (part of `dynamic_pages`). They are 0 until dynamics plants are drawn; see
+  [Foliage dynamics](foliage-dynamics.md#motion-bounds-and-shadows).
 
 ## Skinned casters
 
@@ -242,3 +248,12 @@ a taller plant (`height_m`), a phase that varies across space, and a flutter ban
 and height. `classic` is the default and the stage's classic branch is unchanged. `material.sway` reports `style`;
 a wrong name answers F0002. The material clock wraps every hour (ADR-1238), and the natural field is not
 periodic, so it jumps once at the wrap.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+render.foliage_wind
+```

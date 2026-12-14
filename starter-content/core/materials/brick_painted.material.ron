@@ -1,0 +1,19 @@
+(
+    format_version: 7,
+    name: "M_BrickPainted",
+    shader: Standard,
+    base: (
+        base_color: (1.0, 1.0, 1.0, 1.0),
+        metallic: 1.0,
+        roughness: 1.0,
+        normal_map: Some("starter/textures/brick_painted_normal.png"),
+        orm_map: Some("starter/textures/brick_painted_orm.png"),
+        base_color_map: Some("starter/textures/brick_painted_albedo.png"),
+        emissive: (0.0, 0.0, 0.0),
+        emissive_strength: 1.0,
+        orm_packed: true,
+        ior: 1.5,
+    ),
+    hard_surface: (multi_scatter: true, specular_occlusion: true),
+    render_state: (alpha_mode: opaque, queue_offset: 0, alpha_cutoff: 0.5),
+)

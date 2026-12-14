@@ -107,6 +107,15 @@ fn plain_entities(world: &mut World, wanted: &HashSet<Guid>) -> Vec<(Entity, Gui
         .collect()
 }
 
+/// `(member guid, guid of the member's internal entity under instance)` for each member in
+/// `guids` that has one: where a guid binding to that member points after Create prefab.
+pub(super) fn member_guid_moves(world: &World, instance: Entity, guids: &[Guid]) -> Vec<(Guid, Guid)> {
+    internal_entities(world, instance, guids)
+        .into_iter()
+        .filter_map(|(member, entity)| Some((member, world.get::<EntityGuid>(entity)?.0)))
+        .collect()
+}
+
 /// The prefab-internal entities of `instance` whose local id is one of `guids`.
 fn internal_entities(world: &World, instance: Entity, guids: &[Guid]) -> Vec<(Guid, Entity)> {
     let wanted: HashSet<u128> = guids.iter().map(|g| g.as_u128()).collect();

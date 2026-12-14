@@ -501,6 +501,9 @@ pub fn quick_settings(ui: &mut egui::Ui, world: &mut World) {
             Err(err) => tracing::warn!(target: "regia_editor", "quick settings: {err}"),
         }
     }
+    ui.separator();
+    // The Play button's default mode: Preferences ▸ Play button default (ADR-13366).
+    crate::play_memory::quick_settings_row(ui, world);
 }
 
 // ---------------------------------------------------------------------------------------------

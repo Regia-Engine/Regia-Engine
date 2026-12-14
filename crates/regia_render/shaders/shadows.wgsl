@@ -429,3 +429,280 @@ fn shadow_pcss_atlas(
     }
     return lit / n;
 }
+
+// BEGIN stochastic PCSS (shadow filter mode 5, ADR-10976; mirrored by
+// `regia_render/tests/stochastic_soft_shadows.rs`). PCSS (Fernando 2005; Bavoil 2008) with a few
+// taps per pixel whose pattern is redrawn every frame from a per-pixel noise pair (interleaved
+// gradient noise, Jimenez 2014, or the frame's blue noise: Georgiev and Fajardo 2016, Heitz and
+// Belcour 2019), so the temporal AA history (Karis 2014) averages many patterns into the filter.
+// The tap count does not grow with the penumbra, so the filter radius is capped far wider than the
+// fixed kernels' (`STOCHASTIC_*_MAX_RADIUS_TEXELS`); the search disc covers that cap. Frames
+// without temporal AA never run this (the frame draws mode 4 instead).
+const STOCHASTIC_SUN_SEARCH_TEXELS: f32 = 16.0;
+const STOCHASTIC_SUN_MAX_RADIUS_TEXELS: f32 = 16.0;
+const STOCHASTIC_LOCAL_SEARCH_TEXELS: f32 = 32.0;
+const STOCHASTIC_LOCAL_MAX_RADIUS_TEXELS: f32 = 32.0;
+// Most taps per stage the loops run (`StochasticShadows::MAX_TAPS`).
+const STOCHASTIC_MAX_TAPS: u32 = 16u;
+
+// Tap `i` of `n` on the unit disc for the noise pair `u` (each in [0, 1)): a golden-angle spiral
+// turned by `u.x` whose radial index is offset by `u.y`. Over frames each tap sweeps its own
+// equal-area annulus at every angle, so the average is the uniform disc.
+fn stochastic_disc(i: u32, n: u32, u: vec2<f32>) -> vec2<f32> {
+    let k = f32(i) + u.y;
+    let r = sqrt(k / f32(n));
+    let a = k * 2.399963 + u.x * 6.2831853;
+    return vec2<f32>(cos(a), sin(a)) * r;
+}
+
+// The pixel's noise pair on frame `k` (the frame's temporal noise index, 0 without temporal AA):
+// interleaved gradient noise (Jimenez 2014) at two pixel offsets, each moved by Jimenez's
+// per-frame offset (5.588238 pixels a frame), so neighbours differ the way a blue-noise mask's do
+// and every frame draws a new pattern. (An R2 walk per frame instead flickered more under a moving
+// sun: 499 events against 480, mode 4 446.)
+fn stochastic_noise(pix: vec2<f32>, k: f32) -> vec2<f32> {
+    let c = vec2<f32>(0.06711056, 0.00583715);
+    let p = pix + 5.588238 * k;
+    return vec2<f32>(
+        fract(52.9829189 * fract(dot(p, c))),
+        fract(52.9829189 * fract(dot(p + vec2<f32>(47.0, 17.0), c))),
+    );
+}
+
+// Filter tap `i` of `n` as antithetic pairs: taps 2j and 2j + 1 are a spiral point and its
+// mirror through the center (`stochastic_disc` over the `ceil(n / 2)` pairs). The pair's linear
+// variation across a straight edge cancels, so a frame's estimate varies far less than with `n`
+// independent points (flicker under a moving sun 480 events -> 455, mode 4 446).
+fn stochastic_pair_disc(i: u32, n: u32, u: vec2<f32>) -> vec2<f32> {
+    let o = stochastic_disc(i / 2u, (n + 1u) / 2u, u);
+    return select(o, -o, (i & 1u) == 1u);
+}
+
+// The filter stage's noise pair: the search's rotation moved by an irrational offset (sqrt 2 - 1)
+// so the stages do not repeat each other's pattern, and the radial index at the ring centers
+// (0.5): the filter's pairs only turn from frame to frame. Its per-frame estimate then varies the
+// least under the temporal history (a radial jitter on top flickered more under a moving sun:
+// 455 events against mode 4's 446); the blocker search keeps the radial jitter.
+fn stochastic_filter_noise(u: vec2<f32>) -> vec2<f32> {
+    return vec2<f32>(fract(u.x + 0.4142136), 0.5);
+}
+
+// The live tap count for a stage: the frame's count, 1 to `STOCHASTIC_MAX_TAPS`.
+fn stochastic_taps(n: f32) -> u32 {
+    return clamp(u32(max(n, 0.0) + 0.5), 1u, STOCHASTIC_MAX_TAPS);
+}
+
+// Mode 5's packed tap uniform (ADR-11322): `pcss.x` = sun taps + 32 × mode 4's search taps and
+// `pcss.y` = local taps + 32 × mode 4's filter taps (each 0 = the historical 12 / 16).
+// `stochastic_stage_count` is the stochastic count, `stochastic_fixed_count` mode 4's.
+const STOCHASTIC_PACK: f32 = 32.0;
+fn stochastic_fixed_count(packed: f32) -> f32 {
+    return floor((max(packed, 0.0) + 0.5) / STOCHASTIC_PACK);
+}
+fn stochastic_stage_count(packed: f32) -> f32 {
+    return max(packed, 0.0) - STOCHASTIC_PACK * stochastic_fixed_count(packed);
+}
+
+// The sun's hybrid (ADR-11322): where mode 4's fixed kernel reaches the whole penumbra (its
+// estimated radius below `STOCHASTIC_SUN_FIXED_FROM_TEXELS`, under its 9-texel cap and 7-texel
+// search) mode 5 draws mode 4's result; above `STOCHASTIC_SUN_FIXED_TO_TEXELS`, or where mode 4's
+// search finds no blocker, the stochastic kernel; a smoothstep between. A narrow (contact)
+// penumbra gains nothing from the stochastic kernel and its per-frame variance flickered under a
+// moving sun (458 events against mode 4's 446); the wide ones are where mode 4 clips.
+const STOCHASTIC_SUN_FIXED_FROM_TEXELS: f32 = 6.0;
+const STOCHASTIC_SUN_FIXED_TO_TEXELS: f32 = 8.0;
+// Inside that range mode 5's fixed kernel holds still at the contact floor: its blocker search
+// never turns, and its filter's per-frame turn fades in from the 1-texel floor to
+// `STOCHASTIC_SUN_TURN_TEXELS`. A 16-tap kernel one texel wide needs no temporal averaging, and
+// its turn only adds frame-to-frame change on a moving edge.
+const STOCHASTIC_SUN_TURN_TEXELS: f32 = 3.0;
+const STOCHASTIC_SUN_SEARCH_TURNS: f32 = 0.0;
+
+// The fixed filter's rotation for the frame's `rot` and the estimated radius `true_radius`.
+fn stochastic_sun_fixed_rot(rot: f32, true_radius: f32) -> f32 {
+    return 1.3 + rot * smoothstep(SUN_PCSS_MIN_RADIUS_TEXELS, STOCHASTIC_SUN_TURN_TEXELS, true_radius);
+}
+
+// The stochastic share for a mode 4 search that found `count` blockers giving `true_radius`.
+fn stochastic_sun_weight(count: f32, true_radius: f32) -> f32 {
+    if (count < 0.5) {
+        return 1.0;
+    }
+    return smoothstep(STOCHASTIC_SUN_FIXED_FROM_TEXELS, STOCHASTIC_SUN_FIXED_TO_TEXELS, true_radius);
+}
+
+// Mode 5 on the near sun tile: `shadow_pcss_sun`'s kernel (angular; held still near contact,
+// `stochastic_sun_fixed_rot`) and `shadow_pcss_sun_stochastic` (`u`) blended by
+// `stochastic_sun_weight`.
+fn shadow_pcss_sun_hybrid(
+    map: texture_depth_2d,
+    samp: sampler,
+    uv: vec2<f32>,
+    compare_z: f32,
+    penumbra_per_depth: f32,
+    slope: vec2<f32>,
+    bend: f32,
+    rot: f32,
+    u: vec2<f32>,
+    sun_packed: f32,
+    local_packed: f32,
+) -> f32 {
+    let dims_i = vec2<i32>(textureDimensions(map, 0));
+    let hi = dims_i - vec2<i32>(1);
+    let dims = vec2<f32>(dims_i);
+    let uv_px = uv * dims;
+    let search = 7.0;
+    let search_n = stochastic_fixed_count(sun_packed);
+    let filter_n = stochastic_fixed_count(local_packed);
+    let search_taps = min(select(12u, u32(search_n + 0.5), search_n > 0.5), 12u);
+    let filter_taps = min(select(16u, u32(filter_n + 0.5), filter_n > 0.5), 16u);
+    var blocker = 0.0;
+    var count = 0.0;
+    for (var i: u32 = 0u; i < 12u; i = i + 1u) {
+        if (i < search_taps) {
+            let o = vogel_disc(i, search_taps, rot * STOCHASTIC_SUN_SEARCH_TURNS) * search;
+            let c = clamp(vec2<i32>(floor(uv_px + o)), vec2<i32>(0), hi);
+            let d = textureLoad(map, c, 0);
+            if (d < plane_depth(compare_z, slope, 0.0, vec2<f32>(c) + vec2<f32>(0.5) - uv_px)) {
+                blocker += d;
+                count += 1.0;
+            }
+        }
+    }
+    let avg = blocker / max(count, 1.0);
+    let w = stochastic_sun_weight(count, (compare_z - avg) * penumbra_per_depth);
+    var fixed_lit = 1.0;
+    if (w < 1.0) {
+        let radius = clamp((compare_z - avg) * penumbra_per_depth, SUN_PCSS_MIN_RADIUS_TEXELS, 9.0);
+        let fixed_rot = stochastic_sun_fixed_rot(rot, (compare_z - avg) * penumbra_per_depth);
+        var lit = 0.0;
+        for (var i: u32 = 0u; i < 16u; i = i + 1u) {
+            if (i < filter_taps) {
+                let o = vogel_disc(i, filter_taps, fixed_rot) * radius;
+                lit += plane_bilinear(map, samp, 1.0 / dims, uv_px + o, uv_px, compare_z, slope, bend);
+            }
+        }
+        let gain = sun_penumbra_gain((compare_z - avg) * penumbra_per_depth, radius);
+        fixed_lit = sun_penumbra_steepen(lit / f32(filter_taps), gain);
+    }
+    if (w <= 0.0) {
+        return fixed_lit;
+    }
+    let stochastic_lit = shadow_pcss_sun_stochastic(
+        map, samp, uv, compare_z, penumbra_per_depth, slope, bend, u,
+        stochastic_stage_count(sun_packed),
+    );
+    return mix(fixed_lit, stochastic_lit, w);
+}
+
+// Stochastic sun PCSS on one map (the wide branch of `shadow_pcss_sun_hybrid` on the near sun
+// tile; the cascades enter `csm_pcss_hybrid` in `lab_forward.wgsl`, whose wide branch is
+// `csm_pcss_stochastic` tap for tap). Same receiver plane and bilinear taps as `shadow_pcss_sun`,
+// same angular-size floor as mode 4 (`sun_penumbra_gain`), so the contact edge keeps its
+// calibration. `taps` per stage, `u` the pixel's noise pair this frame.
+fn shadow_pcss_sun_stochastic(
+    map: texture_depth_2d,
+    samp: sampler,
+    uv: vec2<f32>,
+    compare_z: f32,
+    penumbra_per_depth: f32,
+    slope: vec2<f32>,
+    bend: f32,
+    u: vec2<f32>,
+    taps: f32,
+) -> f32 {
+    let dims_i = vec2<i32>(textureDimensions(map, 0));
+    let hi = dims_i - vec2<i32>(1);
+    let dims = vec2<f32>(dims_i);
+    let uv_px = uv * dims;
+    let n = stochastic_taps(taps);
+    var blocker = 0.0;
+    var count = 0.0;
+    for (var i: u32 = 0u; i < STOCHASTIC_MAX_TAPS; i = i + 1u) {
+        if (i < n) {
+            let o = stochastic_disc(i, n, u) * STOCHASTIC_SUN_SEARCH_TEXELS;
+            let c = clamp(vec2<i32>(floor(uv_px + o)), vec2<i32>(0), hi);
+            let d = textureLoad(map, c, 0);
+            if (d < plane_depth(compare_z, slope, 0.0, vec2<f32>(c) + vec2<f32>(0.5) - uv_px)) {
+                blocker += d;
+                count += 1.0;
+            }
+        }
+    }
+    if (count < 0.5) {
+        return 1.0;
+    }
+    let true_radius = (compare_z - blocker / count) * penumbra_per_depth;
+    let radius = clamp(true_radius, SUN_PCSS_MIN_RADIUS_TEXELS, STOCHASTIC_SUN_MAX_RADIUS_TEXELS);
+    let uf = stochastic_filter_noise(u);
+    var lit = 0.0;
+    for (var i: u32 = 0u; i < STOCHASTIC_MAX_TAPS; i = i + 1u) {
+        if (i < n) {
+            let o = stochastic_pair_disc(i, n, uf) * radius;
+            lit += plane_bilinear(map, samp, 1.0 / dims, uv_px + o, uv_px, compare_z, slope, bend);
+        }
+    }
+    return sun_penumbra_steepen(lit / f32(n), sun_penumbra_gain(true_radius, radius));
+}
+
+// Stochastic local-light PCSS in one atlas tile: `shadow_pcss_atlas` with `taps` per stage drawn
+// from `u`, the filter radius capped at `STOCHASTIC_LOCAL_MAX_RADIUS_TEXELS` instead of 10 and
+// the same 2.5-texel contact floor. A search tap outside the tile is skipped and a filter tap
+// outside it is dropped and the rest renormalized (the border guard), as there.
+fn shadow_pcss_atlas_stochastic(
+    map: texture_depth_2d,
+    samp: sampler_comparison,
+    uv: vec2<f32>,
+    compare_z: f32,
+    texel: f32,
+    tile_min: vec2<f32>,
+    tile_max: vec2<f32>,
+    penumbra_per_depth: f32,
+    slope_per_texel: f32,
+    u: vec2<f32>,
+    taps: f32,
+) -> f32 {
+    let dims = vec2<f32>(textureDimensions(map, 0));
+    let tile_min_px = tile_min * dims;
+    let tile_max_px = max(tile_max * dims - vec2<f32>(1.0), tile_min_px);
+    let n = stochastic_taps(taps);
+    var blocker = 0.0;
+    var count = 0.0;
+    for (var i: u32 = 0u; i < STOCHASTIC_MAX_TAPS; i = i + 1u) {
+        if (i < n) {
+            let o = stochastic_disc(i, n, u) * STOCHASTIC_LOCAL_SEARCH_TEXELS;
+            let p = uv * dims + o;
+            let inside = p.x >= tile_min_px.x && p.y >= tile_min_px.y && p.x <= tile_max_px.x && p.y <= tile_max_px.y;
+            if (inside) {
+                let d = textureLoad(map, vec2<i32>(p), 0);
+                if (d < compare_z - length(o) * slope_per_texel) {
+                    blocker += d;
+                    count += 1.0;
+                }
+            }
+        }
+    }
+    if (count < 0.5) {
+        return 1.0;
+    }
+    let avg = blocker / count;
+    let radius = clamp((compare_z - avg) * penumbra_per_depth, 2.5, STOCHASTIC_LOCAL_MAX_RADIUS_TEXELS);
+    let uf = stochastic_filter_noise(u);
+    var lit = 0.0;
+    var m = 0.0;
+    for (var i: u32 = 0u; i < STOCHASTIC_MAX_TAPS; i = i + 1u) {
+        if (i < n) {
+            let o = stochastic_pair_disc(i, n, uf) * radius;
+            let p = uv + o * texel;
+            if (!atlas_tap_lit(p, tile_min, tile_max)) {
+                lit += textureSampleCompareLevel(map, samp, p, compare_z - length(o) * slope_per_texel);
+                m += 1.0;
+            }
+        }
+    }
+    if (m < 0.5) {
+        return 1.0;
+    }
+    return lit / m;
+}
+// END stochastic PCSS

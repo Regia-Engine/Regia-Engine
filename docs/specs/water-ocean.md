@@ -253,4 +253,4 @@ with the band; `whitecap_rescale` restores the coverage, § 7a, not the shape); 
 wave refraction; more than one spectrum per frame; a swell on the ocean's own stand-in that stays
 coherent with the ocean on Low (by default a floater on Low rides the ocean's surface, which Low does not
 draw; `queries_follow_tier` makes it ride the stand-in instead, § 7a); lingering foam on the swell; foam
-advected by currents (`flow`).
+advected by currents (`flow`). Parked (O-SPECOUT, ADR-10625).

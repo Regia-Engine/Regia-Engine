@@ -272,10 +272,19 @@ fn strip_parity_and_fan_expansion_match_equivalent_lists() {
 
     let f = quad_topologies();
     let legacy = lint(&f, &GltfLintSettings::default());
+    // KI-TL-019: legacy mode visits strips and fans too (it used to skip all four).
+    assert!(
+        legacy.skipped_primitives.is_empty(),
+        "{:?}",
+        legacy.skipped_primitives
+    );
     assert_eq!(
-        legacy.skipped_primitives.len(),
-        4,
-        "legacy still skips strips and fans"
+        legacy
+            .duplicate_meshes
+            .iter()
+            .map(|d| (d.original, d.duplicate))
+            .collect::<Vec<_>>(),
+        vec![(0, 1), (2, 3)]
     );
     let report = lint(&f, &robust());
     assert!(report.skipped_primitives.is_empty());
@@ -436,11 +445,16 @@ fn uv1_dependent_materials_are_not_judged_solely_by_uv0() {
     assert_eq!(row.equivalence, Equivalence::Equivalent);
     assert!(row.safe_delete_candidate);
 
+    // KI-TL-018: `KHR_texture_transform` is read. Without a `texCoord` override the texture
+    // keeps its own set, so the copies stay equivalent and nothing is unavailable.
     let mut transformed = uv1_material(Some(same));
     transformed.json["extensionsUsed"] = json!(["KHR_texture_transform"]);
+    transformed.json["materials"][0]["pbrMetallicRoughness"]["baseColorTexture"]["extensions"] =
+        json!({"KHR_texture_transform": {"offset": [0.25, 0.0]}});
     let row = lint(&transformed, &robust()).robust_coincidences[0].clone();
-    assert_eq!(row.unavailable, vec!["khr_texture_transform_unread".to_owned()]);
-    assert!(!row.safe_delete_candidate);
+    assert!(row.unavailable.is_empty(), "{:?}", row.unavailable);
+    assert_eq!(row.uv_sets_compared, vec![1]);
+    assert!(row.safe_delete_candidate);
 }
 
 fn advisory_only(report: &GltfLintReport, difference: &str) {
@@ -711,4 +725,356 @@ fn default_settings_keep_the_legacy_report() {
     );
     assert!(row.uv_sets_compared.is_empty());
     assert!(!row.safe_delete_candidate);
+}
+
+// ---------------------------------------------------------------------------------------------
+// KI-TL-018 and KI-TL-019 (v0.6.0 known issues; ADR-8347, ADR-8226, ADR-8068, ADR-11421).
+// ---------------------------------------------------------------------------------------------
+
+/// Two exact copies of one triangle in one primitive with equal UV0 and, when `uv1_differs`,
+/// different UV1, sampled through `material`.
+fn copies_with_material(material: Value, uv1_differs: bool) -> Fixture {
+    let mut f = empty();
+    let tri = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+    let p = positions(&mut f, &[tri, tri].concat());
+    let uv0 = f.accessor(&[0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0], 2);
+    let uv1: [f32; 12] = if uv1_differs {
+        [0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.5, 0.5, 0.9, 0.5, 0.5, 0.9]
+    } else {
+        [0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0]
+    };
+    let uv1 = f.accessor(&uv1, 2);
+    let image = raw(&mut f, &[0x89, b'P', b'N', b'G'], 5121, "SCALAR", 4);
+    let view = f.json["accessors"][image]["bufferView"].clone();
+    f.json["accessors"].as_array_mut().expect("accessors").pop();
+    f.json["images"] = json!([{"bufferView": view, "mimeType": "image/png"}]);
+    f.json["textures"] = json!([{"source": 0}]);
+    f.json["materials"] = json!([material]);
+    mesh(
+        &mut f,
+        json!([{"attributes": {"POSITION": p, "TEXCOORD_0": uv0, "TEXCOORD_1": uv1}, "material": 0}]),
+    );
+    f
+}
+
+#[test]
+fn ki_tl_018_texture_transform_and_material_extensions_are_read() {
+    // KHR_texture_transform's texCoord override moves the sampled set from 0 to 1.
+    let mut f = copies_with_material(
+        json!({"pbrMetallicRoughness": {"baseColorTexture": {"index": 0, "texCoord": 0,
+            "extensions": {"KHR_texture_transform": {"texCoord": 1, "scale": [2.0, 2.0]}}}}}),
+        true,
+    );
+    f.json["extensionsUsed"] = json!(["KHR_texture_transform"]);
+    let row = lint(&f, &robust()).robust_coincidences[0].clone();
+    assert_eq!(row.uv_sets_compared, vec![1], "the override's set is compared");
+    assert_eq!(row.differences, vec!["texcoord_1".to_owned()]);
+    assert!(
+        row.unavailable.is_empty(),
+        "the transform is read: {:?}",
+        row.unavailable
+    );
+    assert_eq!(row.equivalence, Equivalence::Differs);
+    // Without an override, the transform keeps the texture's own set and is not a blocker.
+    let mut f = copies_with_material(
+        json!({"pbrMetallicRoughness": {"baseColorTexture": {"index": 0, "texCoord": 1,
+            "extensions": {"KHR_texture_transform": {"offset": [0.5, 0.0]}}}}}),
+        false,
+    );
+    f.json["extensionsUsed"] = json!(["KHR_texture_transform"]);
+    let row = lint(&f, &robust()).robust_coincidences[0].clone();
+    assert_eq!(row.uv_sets_compared, vec![1]);
+    assert!(row.unavailable.is_empty(), "{:?}", row.unavailable);
+    assert_eq!(row.equivalence, Equivalence::Equivalent);
+    assert!(row.safe_delete_candidate);
+
+    // Every ratified KHR_materials_* texture is read with its texCoord (and transform).
+    for (extension, body) in [
+        (
+            "KHR_materials_clearcoat",
+            json!({"clearcoatFactor": 1.0, "clearcoatNormalTexture": {"index": 0, "texCoord": 1}}),
+        ),
+        (
+            "KHR_materials_sheen",
+            json!({"sheenColorTexture": {"index": 0, "texCoord": 1}}),
+        ),
+        (
+            "KHR_materials_specular",
+            json!({"specularColorTexture": {"index": 0, "texCoord": 1}}),
+        ),
+        (
+            "KHR_materials_iridescence",
+            json!({"iridescenceThicknessTexture": {"index": 0, "texCoord": 1}}),
+        ),
+        (
+            "KHR_materials_anisotropy",
+            json!({"anisotropyTexture": {"index": 0, "texCoord": 1}}),
+        ),
+        (
+            "KHR_materials_diffuse_transmission",
+            json!({"diffuseTransmissionColorTexture": {"index": 0, "texCoord": 1}}),
+        ),
+        (
+            "KHR_materials_pbrSpecularGlossiness",
+            json!({"specularGlossinessTexture": {"index": 0, "texCoord": 1}}),
+        ),
+        (
+            "KHR_materials_transmission",
+            json!({"transmissionTexture": {"index": 0, "texCoord": 1}}),
+        ),
+        (
+            "KHR_materials_volume",
+            json!({"thicknessTexture": {"index": 0, "texCoord": 1}}),
+        ),
+    ] {
+        let mut f = copies_with_material(json!({"extensions": {extension: body}}), true);
+        f.json["extensionsUsed"] = json!([extension]);
+        let row = lint(&f, &robust()).robust_coincidences[0].clone();
+        assert_eq!(row.uv_sets_compared, vec![1], "{extension}");
+        assert_eq!(row.differences, vec!["texcoord_1".to_owned()], "{extension}");
+        assert!(row.unavailable.is_empty(), "{extension}: {:?}", row.unavailable);
+    }
+    // Scalar-only extensions are read too: nothing is unavailable.
+    for extension in [
+        "KHR_materials_unlit",
+        "KHR_materials_dispersion",
+        "KHR_materials_emissive_strength",
+        "KHR_materials_ior",
+    ] {
+        let mut f = copies_with_material(
+            json!({"pbrMetallicRoughness": {"baseColorTexture": {"index": 0}}, "extensions": {extension: {}}}),
+            false,
+        );
+        f.json["extensionsUsed"] = json!([extension]);
+        let row = lint(&f, &robust()).robust_coincidences[0].clone();
+        assert!(row.unavailable.is_empty(), "{extension}: {:?}", row.unavailable);
+        assert!(row.safe_delete_candidate, "{extension}");
+    }
+    // An extension this build does not know stays labeled, never assumed equivalent.
+    let mut f = copies_with_material(
+        json!({"pbrMetallicRoughness": {"baseColorTexture": {"index": 0}},
+            "extensions": {"KHR_materials_not_ratified": {"someTexture": {"index": 0, "texCoord": 1}}}}),
+        false,
+    );
+    f.json["extensionsUsed"] = json!(["KHR_materials_not_ratified"]);
+    let row = lint(&f, &robust()).robust_coincidences[0].clone();
+    assert_eq!(row.unavailable, vec!["material_extension_unread".to_owned()]);
+    assert!(!row.safe_delete_candidate);
+}
+
+#[test]
+fn ki_tl_018_report_from_findings_restores_robust_rows() {
+    // Coincidences of every kind: exact/equivalent, tolerance/differs (three_primitives) ...
+    let reference = lint(&three_primitives([0, 1, 2]), &robust());
+    assert!(!reference.robust_coincidences.is_empty());
+    // ... unavailable labels and compared UV sets ...
+    let labeled = lint(&uv1_material(None), &robust());
+    let compared = lint(
+        &uv1_material(Some([0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.5, 0.5, 0.9, 0.5, 0.5, 0.9])),
+        &robust(),
+    );
+    for report in [&reference, &labeled, &compared] {
+        let findings = source_lint::findings_from_gltf_report("m.glb", report);
+        let restored = source_lint::gltf_report_from_findings(&findings);
+        assert_eq!(restored.mode, CoincidenceMode::Robust);
+        assert_eq!(restored.robust_coincidences, report.robust_coincidences);
+    }
+    // ... and mesh evidence rows.
+    let mut f = empty();
+    let p = positions(
+        &mut f,
+        &[
+            [f32::NAN, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [2.0, 0.0, 0.0],
+            [3.0, 0.0, 0.0],
+            [4.0, 0.0, 0.0],
+        ],
+    );
+    let i = indices(&mut f, &[0, 1, 2, 1, 1, 2, 3, 4, 5, 1, 2, 3]);
+    mesh(&mut f, json!([{"attributes": {"POSITION": p}, "indices": i}]));
+    let evidence = lint(&f, &robust());
+    assert_eq!(evidence.mesh_evidence.len(), 1);
+    let restored =
+        source_lint::gltf_report_from_findings(&source_lint::findings_from_gltf_report("m.glb", &evidence));
+    assert_eq!(restored.mesh_evidence, evidence.mesh_evidence);
+    // A legacy report restores as legacy.
+    let legacy = lint(&Fixture::stretched(), &GltfLintSettings::default());
+    let restored =
+        source_lint::gltf_report_from_findings(&source_lint::findings_from_gltf_report("m.glb", &legacy));
+    assert_eq!(restored.mode, CoincidenceMode::Legacy);
+    assert_eq!(restored.coincident_triangles, legacy.coincident_triangles);
+}
+
+/// Lint cancellation is observed between units: a counter-driven probe that cancels at its
+/// `k`-th call stops the lint at that call, for every `k`, in both modes. No sleep, no clock.
+#[test]
+fn ki_tl_018_cancellation_is_observed_between_units_by_a_counter() {
+    use regia_asset_pipeline::content_lint::{ContentBudget, ContentLimits};
+    use regia_asset_pipeline::gltf_lint::lint_gltf_bounded;
+    use std::cell::Cell;
+    let dir = unique_temp_dir("ki-tl-018-cancel");
+    let path = dir.join("model.glb");
+    regia_test_utils::write_atomic(&path, &three_primitives([0, 1, 2]).glb()).expect("fixture");
+    for settings in [GltfLintSettings::default(), robust()] {
+        let calls = Cell::new(0_usize);
+        let count = || {
+            calls.set(calls.get() + 1);
+            false
+        };
+        let mut budget = ContentBudget::new(ContentLimits::default(), &count);
+        let report = lint_gltf_bounded(&path, &settings, &mut budget).expect("uncancelled");
+        let total = calls.get();
+        assert!(
+            total > report.meshes + report.primitives,
+            "a checkpoint per mesh and per primitive at least: {total}"
+        );
+        for cancel_at in 1..=total {
+            let step = Cell::new(0_usize);
+            let cancel = || {
+                step.set(step.get() + 1);
+                step.get() >= cancel_at
+            };
+            let mut budget = ContentBudget::new(ContentLimits::default(), &cancel);
+            let error = lint_gltf_bounded(&path, &settings, &mut budget).expect_err("cancelled");
+            assert_eq!(error.code(), "content_lint_cancelled", "cancel at {cancel_at}");
+            assert_eq!(step.get(), cancel_at, "no unit runs after the observed cancel");
+        }
+    }
+    std::fs::remove_dir_all(dir).expect("cleanup");
+}
+
+/// ADR-8068 requires source-local space: two meshes that coincide only after their node
+/// transforms are neither coincident nor duplicate, in either mode, and a mesh instanced twice
+/// is not a duplicate definition.
+#[test]
+fn ki_tl_019_coincidence_uses_the_source_local_space_adr_8068_requires() {
+    let mut f = empty();
+    let a = positions(&mut f, &[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]);
+    let b = positions(&mut f, &[[1.0, 0.0, 0.0], [2.0, 0.0, 0.0], [1.0, 1.0, 0.0]]);
+    mesh(&mut f, json!([{"attributes": {"POSITION": a}}]));
+    mesh(&mut f, json!([{"attributes": {"POSITION": b}}]));
+    f.json["nodes"] = json!([
+        {"mesh": 0},
+        {"mesh": 1, "translation": [-1.0, 0.0, 0.0]},
+        {"mesh": 0, "translation": [5.0, 0.0, 0.0]},
+    ]);
+    f.json["scenes"][0]["nodes"] = json!([0, 1, 2]);
+    for settings in [GltfLintSettings::default(), robust()] {
+        let report = lint(&f, &settings);
+        assert!(report.coincident_triangles.is_empty(), "{report:?}");
+        assert!(report.robust_coincidences.is_empty(), "{report:?}");
+        assert!(report.duplicate_meshes.is_empty(), "{report:?}");
+    }
+}
+
+/// Legacy mode visits triangle strips and fans (glTF 2.0 § 3.7.2.1 expansion) instead of
+/// skipping them; points and lines stay explicit skipped primitives.
+#[test]
+fn ki_tl_019_legacy_mode_visits_strips_and_fans() {
+    let f = quad_topologies();
+    let legacy = lint(&f, &GltfLintSettings::default());
+    assert!(
+        legacy.skipped_primitives.is_empty(),
+        "{:?}",
+        legacy.skipped_primitives
+    );
+    assert_eq!(legacy.primitives, 8);
+    assert_eq!(legacy.triangles, 16);
+    let duplicates: Vec<(usize, usize)> = legacy
+        .duplicate_meshes
+        .iter()
+        .map(|d| (d.original, d.duplicate))
+        .collect();
+    assert_eq!(
+        duplicates,
+        vec![(0, 1), (2, 3)],
+        "a strip equals its list, a fan its list"
+    );
+
+    // A strip whose two triangles repeat each other's corners is a coincident pair.
+    let mut f = empty();
+    let p = positions(&mut f, &[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]);
+    let uv = f.accessor(&[0.0, 0.0, 1.0, 0.0, 0.0, 1.0], 2);
+    let i = indices(&mut f, &[0, 1, 2, 0, 1, 2]);
+    mesh(
+        &mut f,
+        json!([{"attributes": {"POSITION": p, "TEXCOORD_0": uv}, "indices": i, "mode": 4}]),
+    );
+    let list = lint(&f, &GltfLintSettings::default());
+    assert_eq!(list.coincident_triangles.len(), 1);
+    // The same two triangles as a fan: [1, 2, 0] then [2, 1, 0]... use 0,1,2,1 so the fan
+    // yields {1,2,0} and {2,1,0}: the same corners.
+    let mut f = empty();
+    let p = positions(&mut f, &[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]);
+    let uv = f.accessor(&[0.0, 0.0, 1.0, 0.0, 0.0, 1.0], 2);
+    let i = indices(&mut f, &[0, 1, 2, 1]);
+    mesh(
+        &mut f,
+        json!([{"attributes": {"POSITION": p, "TEXCOORD_0": uv}, "indices": i, "mode": 6}]),
+    );
+    let fan = lint(&f, &GltfLintSettings::default());
+    assert!(fan.skipped_primitives.is_empty());
+    assert_eq!(fan.triangles, 2);
+    assert_eq!(fan.coincident_triangles.len(), 1, "{fan:?}");
+
+    // Lines are still skipped, explicitly.
+    let mut f = empty();
+    let p = positions(&mut f, &[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]]);
+    mesh(&mut f, json!([{"attributes": {"POSITION": p}, "mode": 1}]));
+    let lines = lint(&f, &GltfLintSettings::default());
+    assert_eq!(lines.skipped_primitives.len(), 1);
+    assert_eq!(lines.skipped_primitives[0].mode, 1);
+}
+
+/// The whole-file refusal stays: a source larger than the encoded ceiling (64 MiB here, set
+/// explicitly) is refused with `content_lint_limit`, before its payload is allocated. The cap is
+/// not raised.
+#[test]
+fn ki_tl_019_a_file_over_the_64_mib_ceiling_is_refused() {
+    use regia_asset_pipeline::content_lint::{ContentBudget, ContentLimits};
+    use regia_asset_pipeline::gltf_lint::lint_gltf_bounded;
+    use std::io::Write;
+    let dir = unique_temp_dir("ki-tl-019-64mib");
+    let path = dir.join("huge.glb");
+    // A valid GLB whose BIN chunk is just over 64 MiB; the tail is sparse zeros.
+    let mut f = Fixture::stretched();
+    let big: u64 = (64 << 20) + 4;
+    f.json["buffers"][0]["byteLength"] = json!(big);
+    let mut text = serde_json::to_vec(&f.json).expect("json");
+    text.resize(text.len().next_multiple_of(4), b' ');
+    let total = 12 + 8 + text.len() as u64 + 8 + big;
+    let mut head = Vec::new();
+    head.extend_from_slice(b"glTF");
+    head.extend_from_slice(&2u32.to_le_bytes());
+    head.extend_from_slice(&u32::try_from(total).expect("fits").to_le_bytes());
+    head.extend_from_slice(&u32::try_from(text.len()).expect("fits").to_le_bytes());
+    head.extend_from_slice(b"JSON");
+    head.extend_from_slice(&text);
+    head.extend_from_slice(&u32::try_from(big).expect("fits").to_le_bytes());
+    head.extend_from_slice(b"BIN\0");
+    head.extend_from_slice(&f.bin);
+    let tmp = dir.join("huge.glb.tmp");
+    let mut file = std::fs::File::create(&tmp).expect("create");
+    file.write_all(&head).expect("write");
+    file.set_len(total).expect("extend");
+    drop(file);
+    std::fs::rename(&tmp, &path).expect("rename");
+    let limits = ContentLimits {
+        max_encoded_bytes: 64 << 20,
+        ..ContentLimits::default()
+    };
+    let never = || false;
+    let mut budget = ContentBudget::new(limits.clone(), &never);
+    let error =
+        lint_gltf_bounded(&path, &GltfLintSettings::default(), &mut budget).expect_err("over the ceiling");
+    assert_eq!(error.code(), "content_lint_limit", "{error}");
+    assert!(budget.usage().encoded_bytes <= limits.max_encoded_bytes);
+    assert_eq!(
+        budget.usage().buffer_bytes_allocated,
+        0,
+        "refused before the payload is allocated"
+    );
+    std::fs::remove_dir_all(dir).expect("cleanup");
 }

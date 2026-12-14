@@ -790,6 +790,103 @@ fn a_dropping_ripple_trim_resolves_what_the_plain_ripple_refuses() {
     );
 }
 
+/// Review of v08-ki-sequencer: `drop_removed` is documented as default false (the param schema
+/// and `book/agents/seq-curve-panel.md`), and `ripple` already works that way: omitted means
+/// false, and the call does not read the toolbar. With Drop checked, a call that leaves
+/// `drop_removed` out must still refuse the shortening ripple. An explicit false does that
+/// today; the omission does not.
+#[test]
+fn omitted_drop_removed_does_not_follow_the_toolbar() {
+    let (mut world, player) = ripple_world();
+    ripple_shots(&mut world, player);
+    let mut with_key = sequence(&world, player);
+    with_key.tracks[0].keys = Channel::Float(vec![
+        ScalarKey::new(0.5, 0.0, Ease::Bezier),
+        ScalarKey::new(1.0, 2.0, Ease::Bezier),
+        ScalarKey::new(3.8, 4.0, Ease::Bezier),
+        ScalarKey::new(4.5, 1.0, Ease::Bezier),
+        ScalarKey::new(5.5, 3.0, Ease::Bezier),
+    ]);
+    if let Some(mut p) = world.get_mut::<SequencePlayer>(player) {
+        p.replace_sequence(with_key);
+    }
+    let keep = sequence(&world, player);
+    let timeline = SeqTimeline {
+        ripple_drop: true,
+        ..SeqTimeline::default()
+    };
+    world.insert_resource(timeline);
+    // Explicit false still refuses while the checkbox stays on.
+    let err = seq_cut_edit(
+        &mut world,
+        &json!({ "op": "trim", "shot": 1, "duration": 1.5, "ripple": true, "drop_removed": false }),
+    )
+    .expect_err("drop_removed false refuses");
+    assert_eq!(code(err), "seq_ripple_keys_in_span");
+    assert_eq!(sequence(&world, player), keep);
+    assert!(world.resource::<SeqTimeline>().ripple_drop);
+    // Omitted must be the same default, not the checkbox.
+    let err = seq_cut_edit(
+        &mut world,
+        &json!({ "op": "trim", "shot": 1, "duration": 1.5, "ripple": true }),
+    )
+    .expect_err("omitted drop_removed is false even when Drop is checked");
+    assert_eq!(code(err), "seq_ripple_keys_in_span");
+    assert_eq!(
+        sequence(&world, player),
+        keep,
+        "Drop checked must not delete keys a call did not ask to drop"
+    );
+    assert!(
+        world.resource::<SeqTimeline>().ripple_drop,
+        "the call leaves the toolbar's Drop alone"
+    );
+}
+
+/// `stretch` defaults to false in the param schema and `book/agents/seq-curve-panel.md`: even
+/// with Stretch checked on the toolbar, a scale that omits `stretch` keeps the section's rate.
+#[test]
+fn omitted_stretch_does_not_follow_the_toolbar() {
+    let (mut world, player) = world_with(Sequence {
+        tracks: vec![audio_track("music", &[(1.0, 2.0)])],
+        ..Sequence::default()
+    });
+    let timeline = SeqTimeline {
+        scale_stretch: true,
+        ..SeqTimeline::default()
+    };
+    world.insert_resource(timeline);
+    let ends = json!([
+        { "track": "music", "index": 0, "end": "start" },
+        { "track": "music", "index": 0, "end": "end" },
+    ]);
+    let rate = |world: &World| match &sequence(world, player).tracks[0].keys {
+        Channel::Audio(list) => list[0].time_scale,
+        _ => panic!("audio track"),
+    };
+    seq_keys(
+        &mut world,
+        &json!({ "op": "scale", "factor": 2.0, "pivot": 0.0, "stretch": false, "keys": ends }),
+    )
+    .expect("explicit stretch false");
+    assert_eq!(rate(&world), 1.0, "stretch false keeps the rate");
+    assert!(undo_world(&mut world));
+    seq_keys(
+        &mut world,
+        &json!({ "op": "scale", "factor": 2.0, "pivot": 0.0, "keys": ends }),
+    )
+    .expect("omitted stretch");
+    assert_eq!(
+        rate(&world),
+        1.0,
+        "omitted stretch is false even when Stretch is checked"
+    );
+    assert!(
+        world.resource::<SeqTimeline>().scale_stretch,
+        "the call leaves the toolbar's Stretch alone"
+    );
+}
+
 /// A player sequence with a keyed track and a clip section track, for the dope-sheet rows.
 fn sections_world() -> (World, Entity) {
     let mut sequence = three_tracks();
@@ -1699,4 +1796,1033 @@ fn the_marks_list_moves_and_deletes_a_key_by_keyboard() {
     marks_frame(&ctx, &mut world, vec![]);
     marks_frame(&ctx, &mut world, vec![key(Key::Delete, Modifiers::NONE)]);
     assert_eq!(track_a_times(&world, player).len(), 2);
+}
+
+/// Track names expose the authoring commands through Shift+F10, with one global undo entry.
+#[test]
+fn timeline_track_name_menu_has_keyboard_commands_and_undo() {
+    use crate::canvas_keys::test_input::{frame, key, labels_of, tab_to};
+    use egui::{Key, Modifiers};
+    let (mut world, player) = world_with(three_tracks());
+    let ctx = egui::Context::default();
+    let size = [1000.0, 1600.0];
+    let draw = |ui: &mut egui::Ui, world: &mut World| {
+        egui::CentralPanel::default().show(ui, |ui| seq_timeline_panel(ui, world));
+    };
+    frame(&ctx, size, vec![], |ui| draw(ui, &mut world));
+    tab_to(&ctx, size, "a (Float)", false, 160, |ui| draw(ui, &mut world));
+    let tree = frame(&ctx, size, vec![key(Key::F10, Modifiers::SHIFT)], |ui| {
+        draw(ui, &mut world)
+    });
+    let buttons = labels_of(&tree, egui::accesskit::Role::Button);
+    for item in [
+        "Duplicate",
+        "Delete",
+        "Lock",
+        "Mute",
+        "Solo",
+        "Move down",
+        "Select all keys",
+        "Key at playhead",
+    ] {
+        assert!(buttons.iter().any(|b| b == item), "missing {item}: {buttons:?}");
+    }
+    let labels: Vec<_> = tree.nodes.iter().filter_map(|(_, n)| n.label()).collect();
+    assert!(labels.contains(&"Rename track"), "{labels:?}");
+    assert!(labels.contains(&"Rebind track"), "{labels:?}");
+    tab_to(&ctx, size, "Mute", false, 30, |ui| draw(ui, &mut world));
+    frame(&ctx, size, vec![key(Key::Enter, Modifiers::NONE)], |ui| {
+        draw(ui, &mut world)
+    });
+    assert!(!sequence(&world, player).tracks[0].enabled);
+    assert_eq!(depth(&world), 1);
+    assert!(undo_world(&mut world));
+    assert!(sequence(&world, player).tracks[0].enabled);
+}
+
+#[test]
+fn exact_time_parser_checks_frames_timecode_and_numeric_edges() {
+    for (text, fps, display, expected) in [
+        ("1.25", 30.0, TimeDisplay::Timecode, 1.25),
+        ("45", 30.0, TimeDisplay::Frames, 1.5),
+        (" 1.25s ", 30.0, TimeDisplay::Frames, 1.25),
+        ("00:01:00:00", 29.97, TimeDisplay::Timecode, 1800.0 / 29.97),
+    ] {
+        assert_eq!(parse_time_text(text, fps, display).expect(text), expected);
+    }
+    for text in [
+        "",
+        "NaN",
+        "inf",
+        "-1",
+        "1.2f",
+        "00:00:00:30",
+        "00:60:00:00",
+        "1e300s",
+        "1:2",
+        "18446744073709551616:00:00:00",
+    ] {
+        assert_eq!(
+            parse_time_text(text, 30.0, TimeDisplay::Timecode)
+                .expect_err(text)
+                .code,
+            "seq_time_bad_text"
+        );
+    }
+    assert!(parse_time_text("1s", 0.0, TimeDisplay::Timecode).is_err());
+}
+
+#[test]
+fn exact_time_fields_commit_once_and_escape_cancels() {
+    use crate::canvas_keys::test_input::{frame, key, tab_to};
+    use egui::{Key, Modifiers};
+    let (mut world, player) = world_with(three_tracks());
+    seq_keys(&mut world, &json!({"op":"select","keys":[{"track":0,"index":1}]})).expect("select");
+    let ctx = egui::Context::default();
+    let size = [1000.0, 1600.0];
+    let draw = |ui: &mut egui::Ui, world: &mut World| {
+        egui::CentralPanel::default().show(ui, |ui| seq_timeline_panel(ui, world));
+    };
+    frame(&ctx, size, vec![], |ui| draw(ui, &mut world));
+    tab_to(&ctx, size, "Playhead time", false, 160, |ui| draw(ui, &mut world));
+    frame(
+        &ctx,
+        size,
+        vec![
+            key(Key::A, Modifiers::COMMAND),
+            egui::Event::Text("45f".into()),
+            key(Key::Enter, Modifiers::NONE),
+        ],
+        |ui| draw(ui, &mut world),
+    );
+    assert_eq!(world.get::<SequencePlayer>(player).expect("player").time(), 1.5);
+    assert_eq!(depth(&world), 0);
+    tab_to(&ctx, size, "Key time", false, 160, |ui| draw(ui, &mut world));
+    frame(
+        &ctx,
+        size,
+        vec![
+            key(Key::A, Modifiers::COMMAND),
+            egui::Event::Text("1.25s".into()),
+            key(Key::Enter, Modifiers::NONE),
+        ],
+        |ui| draw(ui, &mut world),
+    );
+    assert_eq!(
+        key_times(&sequence(&world, player), 0).expect("times"),
+        vec![0.0, 1.25, 2.0]
+    );
+    assert_eq!(depth(&world), 1);
+    frame(&ctx, size, vec![], |ui| draw(ui, &mut world));
+    frame(&ctx, size, vec![], |ui| draw(ui, &mut world));
+    assert_eq!(depth(&world), 1, "commits once");
+    tab_to(&ctx, size, "Key time", false, 160, |ui| draw(ui, &mut world));
+    frame(
+        &ctx,
+        size,
+        vec![
+            key(Key::A, Modifiers::COMMAND),
+            egui::Event::Text("1.75s".into()),
+            key(Key::Escape, Modifiers::NONE),
+        ],
+        |ui| draw(ui, &mut world),
+    );
+    frame(&ctx, size, vec![], |ui| draw(ui, &mut world));
+    assert_eq!(
+        key_times(&sequence(&world, player), 0).expect("times"),
+        vec![0.0, 1.25, 2.0]
+    );
+    assert_eq!(depth(&world), 1, "Escape cancels");
+    assert!(undo_world(&mut world));
+    assert_eq!(
+        key_times(&sequence(&world, player), 0).expect("times"),
+        vec![0.0, 1.0, 2.0]
+    );
+}
+
+#[test]
+fn exact_time_preserves_absolute_bits_reorders_and_refuses_collision_or_lock() {
+    let (mut world, player) = world_with(Sequence {
+        tracks: vec![float_track("late", &[(0.0, 1.0), (1.0, 2.0), (1000.0, 3.0)])],
+        ..Sequence::default()
+    });
+    let out = seq_keys(
+        &mut world,
+        &json!({"op":"set_time", "text":"0.1s", "keys":[{"track":0,"index":2}]}),
+    )
+    .expect("exact move");
+    assert_eq!(
+        key_times(&sequence(&world, player), 0).expect("times"),
+        vec![0.0, 0.1, 1.0]
+    );
+    assert_eq!(out["selection"][0]["index"], json!(1));
+    assert_eq!(out["selection"][0]["time"], json!(0.1_f32));
+    assert_eq!(depth(&world), 1);
+    let before = sequence(&world, player);
+    let err = seq_keys(&mut world, &json!({"op":"set_time", "text":"1s"})).expect_err("collision");
+    assert_eq!(code(err), "seq_keys_time_taken");
+    assert_eq!(sequence(&world, player), before);
+    assert_eq!(depth(&world), 1);
+    assert!(undo_world(&mut world));
+    assert_eq!(
+        key_times(&sequence(&world, player), 0).expect("times"),
+        vec![0.0, 1.0, 1000.0]
+    );
+    world
+        .get_mut::<SequencePlayer>(player)
+        .expect("player")
+        .replace_sequence(Sequence {
+            tracks: vec![Track {
+                locked: true,
+                ..float_track("late", &[(0.0, 1.0), (1000.0, 3.0)])
+            }],
+            ..Sequence::default()
+        });
+    let err = seq_keys(
+        &mut world,
+        &json!({"op":"set_time", "time":1.0,"keys":[{"track":0,"index":1}]}),
+    )
+    .expect_err("locked");
+    assert_eq!(code(err), "seq_track_locked");
+    assert_eq!(depth(&world), 0);
+}
+
+#[test]
+fn timeline_track_name_opens_commands_on_secondary_click() {
+    use crate::canvas_keys::test_input::{frame, labels_of};
+    let (mut world, _) = world_with(three_tracks());
+    let ctx = egui::Context::default();
+    let size = [1000.0, 1600.0];
+    let draw = |ui: &mut egui::Ui, world: &mut World| {
+        egui::CentralPanel::default().show(ui, |ui| seq_timeline_panel(ui, world));
+    };
+    let tree = frame(&ctx, size, vec![], |ui| draw(ui, &mut world));
+    let rect = tree
+        .nodes
+        .iter()
+        .find_map(|(_, node)| {
+            if node.label() == Some("a (Float)") {
+                node.bounds()
+            } else {
+                None
+            }
+        })
+        .expect("track name bounds");
+    let pos = egui::pos2(
+        ((rect.x0 + rect.x1) * 0.5) as f32,
+        ((rect.y0 + rect.y1) * 0.5) as f32,
+    );
+    let pointer = |pos, button, pressed, modifiers| egui::Event::PointerButton {
+        pos,
+        button,
+        pressed,
+        modifiers,
+    };
+    frame(
+        &ctx,
+        size,
+        vec![
+            egui::Event::PointerMoved(pos),
+            pointer(pos, egui::PointerButton::Secondary, true, egui::Modifiers::NONE),
+        ],
+        |ui| draw(ui, &mut world),
+    );
+    let tree = frame(
+        &ctx,
+        size,
+        vec![pointer(
+            pos,
+            egui::PointerButton::Secondary,
+            false,
+            egui::Modifiers::NONE,
+        )],
+        |ui| draw(ui, &mut world),
+    );
+    let buttons = labels_of(&tree, egui::accesskit::Role::Button);
+    assert!(
+        buttons.iter().any(|label| label == "Key at playhead"),
+        "{buttons:?}"
+    );
+    assert!(buttons.iter().any(|label| label == "Mute"), "{buttons:?}");
+}
+
+#[test]
+fn timeline_track_menu_keyboard_reaches_virtualized_last_track() {
+    use crate::canvas_keys::test_input::{focused_name, frame, key, labels_of, tab_to};
+    use egui::{Key, Modifiers};
+    let (mut world, player) = world_with(Sequence {
+        tracks: (0..200)
+            .map(|index| float_track(&format!("t{index:03}"), &[(0.0, 0.0)]))
+            .collect(),
+        ..Sequence::default()
+    });
+    let ctx = egui::Context::default();
+    let size = [1000.0, 1600.0];
+    let draw = |ui: &mut egui::Ui, world: &mut World| {
+        egui::CentralPanel::default().show(ui, |ui| seq_timeline_panel(ui, world));
+    };
+    frame(&ctx, size, vec![], |ui| draw(ui, &mut world));
+    tab_to(&ctx, size, "t000 (Float)", false, 160, |ui| draw(ui, &mut world));
+    frame(&ctx, size, vec![key(Key::End, Modifiers::NONE)], |ui| {
+        draw(ui, &mut world)
+    });
+    let tree = frame(&ctx, size, vec![], |ui| draw(ui, &mut world));
+    assert_eq!(focused_name(&tree).as_deref(), Some("t199 (Float)"));
+    assert!(world.resource::<SeqTimeline>().rows_drawn < 200);
+    let tree = frame(&ctx, size, vec![key(Key::F10, Modifiers::SHIFT)], |ui| {
+        draw(ui, &mut world)
+    });
+    assert!(
+        labels_of(&tree, egui::accesskit::Role::Button)
+            .iter()
+            .any(|label| label == "Mute")
+    );
+    tab_to(&ctx, size, "Mute", false, 30, |ui| draw(ui, &mut world));
+    frame(&ctx, size, vec![key(Key::Enter, Modifiers::NONE)], |ui| {
+        draw(ui, &mut world)
+    });
+    let seq = sequence(&world, player);
+    assert!(!seq.tracks[199].enabled);
+    assert!(seq.tracks[0].enabled);
+    assert_eq!(depth(&world), 1);
+}
+
+#[test]
+fn timeline_track_names_follow_themed_font_height_without_overlap() {
+    use crate::canvas_keys::test_input::frame;
+    let (mut world, _) = world_with(three_tracks());
+    let ctx = egui::Context::default();
+    ctx.all_styles_mut(|style| {
+        for role in [egui::TextStyle::Body, egui::TextStyle::Button] {
+            if let Some(font) = style.text_styles.get_mut(&role) {
+                font.size = 32.0;
+            }
+        }
+    });
+    let tree = frame(&ctx, [1000.0, 1800.0], vec![], |ui| {
+        egui::CentralPanel::default().show(ui, |ui| seq_timeline_panel(ui, &mut world));
+    });
+    let bounds = |label| {
+        tree.nodes
+            .iter()
+            .find_map(|(_, node)| {
+                if node.label() == Some(label) {
+                    node.bounds()
+                } else {
+                    None
+                }
+            })
+            .expect("named track control")
+    };
+    let (a, b) = (bounds("a (Float)"), bounds("b (Vec3)"));
+    assert!(
+        a.y1 - a.y0 >= 32.0,
+        "the themed text fits the name control: {a:?}"
+    );
+    assert!(a.y1 <= b.y0, "adjacent track names do not overlap: {a:?} {b:?}");
+}
+
+#[test]
+fn timeline_track_name_controls_leave_zero_time_keys_selectable() {
+    for spacing in [0.0, 8.0] {
+        let (mut world, _) = world_with(three_tracks());
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|style| style.spacing.item_spacing.x = spacing);
+        frame(&ctx, &mut world, vec![], egui::Modifiers::NONE);
+        frame(&ctx, &mut world, vec![], egui::Modifiers::NONE);
+        let key = KeyRef { track: 0, index: 0 };
+        let pos = key_point(&world, key);
+        let press = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(
+            &ctx,
+            &mut world,
+            vec![egui::Event::PointerMoved(pos), press(true)],
+            egui::Modifiers::NONE,
+        );
+        frame(&ctx, &mut world, vec![press(false)], egui::Modifiers::NONE);
+        assert_eq!(
+            world.resource::<SeqTimeline>().selection,
+            vec![MarkRef::Key(key)],
+            "spacing {spacing}"
+        );
+        assert_eq!(depth(&world), 0, "selection stays off history");
+    }
+}
+
+fn close(a: &[f32], b: &[f32]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-4)
+}
+
+fn with_marker(mut sequence: Sequence) -> Sequence {
+    sequence.markers.push(Marker {
+        name: "door".into(),
+        time: 1.0,
+        payload: String::new(),
+    });
+    sequence
+}
+
+/// A crop sets the explicit length and leaves every time alone; a stretch scales keys and markers
+/// about 0 so the content ends at the new end; an end that is not positive, or a stretch of an
+/// empty sequence, is refused.
+#[test]
+fn resizing_a_sequence_crops_the_length_or_stretches_every_time() {
+    let origin = with_marker(three_tracks());
+    assert!((origin.duration() - 3.0).abs() < 1e-6);
+    let cropped = resize_sequence(&origin, 2.0, false).expect("crop");
+    assert_eq!(cropped.length, Some(2.0));
+    assert!((cropped.duration() - 2.0).abs() < 1e-6);
+    assert_eq!(cropped.tracks, origin.tracks, "a crop moves no key");
+    let stretched = resize_sequence(&origin, 6.0, true).expect("stretch");
+    assert_eq!(stretched.length, None, "no explicit length to keep");
+    assert!(close(&key_times(&stretched, 0).expect("a"), &[0.0, 2.0, 4.0]));
+    assert!(close(&key_times(&stretched, 1).expect("b"), &[0.0, 3.0, 6.0]));
+    assert!(close(&key_times(&stretched, 2).expect("c"), &[1.0, 5.0]));
+    assert!((stretched.markers[0].time - 2.0).abs() < 1e-4);
+    assert!((stretched.duration() - 6.0).abs() < 1e-4);
+    // A stretch of a cropped sequence scales by its explicit length and keeps one at the end.
+    let again = resize_sequence(&cropped, 4.0, true).expect("stretch cropped");
+    assert_eq!(again.length, Some(4.0));
+    assert!(close(&key_times(&again, 0).expect("a"), &[0.0, 2.0, 4.0]));
+    for bad in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+        let err = resize_sequence(&origin, bad, false).expect_err("bad end");
+        assert_eq!(err.code, "seq_length_bad");
+    }
+    let err = resize_sequence(&Sequence::default(), 2.0, true).expect_err("empty");
+    assert_eq!(err.code, "seq_length_bad");
+}
+
+/// Stretching a sequence with no tracks scales its markers and duration without failing on an
+/// empty key mark list.
+#[test]
+fn stretching_a_marker_only_sequence_scales_markers_and_duration() {
+    let origin = with_marker(Sequence::default());
+    assert!((origin.duration() - 1.0).abs() < 1e-6);
+    let stretched = resize_sequence(&origin, 2.0, true).expect("stretch marker-only sequence");
+    assert!((stretched.markers[0].time - 2.0).abs() < 1e-4);
+    assert!((stretched.duration() - 2.0).abs() < 1e-4);
+    assert_eq!(stretched.length, None);
+}
+
+/// Stretching a spawnable-only sequence scales its spawnable range and preserves an explicit
+/// length when set.
+#[test]
+fn stretching_a_spawnable_only_sequence_scales_range_and_duration() {
+    let mut origin = Sequence::default();
+    let mut spawnable = regia_framework::sequencer::Spawnable::new("hero", "hero.prefab.ron", 0.25);
+    spawnable.end = Some(1.0);
+    origin.spawnables.push(spawnable);
+    assert!((origin.duration() - 1.0).abs() < 1e-6);
+
+    let stretched = resize_sequence(&origin, 2.0, true).expect("stretch spawnable-only sequence");
+    assert!((stretched.spawnables[0].start - 0.5).abs() < 1e-4);
+    assert_eq!(stretched.spawnables[0].end, Some(2.0));
+    assert!((stretched.duration() - 2.0).abs() < 1e-4);
+
+    let mut explicit = origin.clone();
+    explicit.length = Some(1.0);
+    let stretched_explicit = resize_sequence(&explicit, 3.0, true).expect("stretch explicit length");
+    assert_eq!(stretched_explicit.length, Some(3.0));
+    assert!((stretched_explicit.spawnables[0].start - 0.75).abs() < 1e-4);
+    assert_eq!(stretched_explicit.spawnables[0].end, Some(3.0));
+}
+
+/// `editor.seq_length`: an end crops, `stretch` scales, no end clears the saved length; each is
+/// one undo entry and undo restores the sequence; a bad end or a stretch without an end is
+/// refused without an undo entry. The first edit goes through the installed method table.
+#[test]
+fn seq_length_crops_stretches_and_clears_through_the_handler() {
+    let (mut world, player) = world_with(with_marker(three_tracks()));
+    let (_, installed) = crate::agent_ext::all_methods()
+        .into_iter()
+        .find(|(schema, _)| schema.name == "editor.seq_length")
+        .expect("editor.seq_length is installed");
+    let cropped = installed(&mut world, &json!({ "end": 2.0 })).expect("crop");
+    assert_eq!(cropped["length"], json!(2.0));
+    assert_eq!(cropped["duration"], json!(2.0));
+    assert_eq!(cropped["player"], json!(player.to_bits()));
+    assert_eq!(track_a_times(&world, player), vec![0.0, 1.0, 2.0]);
+    let stretched = seq_length(&mut world, &json!({ "end": 4.0, "stretch": true })).expect("stretch");
+    assert_eq!(stretched["length"], json!(4.0));
+    assert!(close(&track_a_times(&world, player), &[0.0, 2.0, 4.0]));
+    assert!((sequence(&world, player).markers[0].time - 2.0).abs() < 1e-4);
+    let cleared = seq_length(&mut world, &json!({})).expect("clear");
+    assert_eq!(cleared["length"], Value::Null);
+    let derived = cleared["duration"].as_f64().expect("duration");
+    assert!(
+        (derived - 6.0).abs() < 1e-4,
+        "the stretched content ends at 6 s, got {derived}"
+    );
+    assert_eq!(depth(&world), 3, "one undo entry per edit");
+    let err = seq_length(&mut world, &json!({ "end": -1.0 })).expect_err("negative");
+    assert_eq!(code(err), "seq_length_bad");
+    seq_length(&mut world, &json!({ "stretch": true })).expect_err("stretch without end");
+    assert_eq!(depth(&world), 3, "a refused edit adds no undo entry");
+    for _ in 0..3 {
+        assert!(undo_world(&mut world));
+    }
+    assert_eq!(sequence(&world, player), with_marker(three_tracks()));
+}
+
+/// Three keyed tracks, a music track, an empty float track, and `cube` bound to a selectable
+/// entity, for the filter acceptance.
+fn filter_world() -> (World, Entity, Entity) {
+    let mut sequence = three_tracks();
+    sequence.tracks.push(audio_track("music", &[(0.0, 2.0)]));
+    sequence.tracks.push(float_track("empty", &[]));
+    let (mut world, player) = world_with(sequence);
+    let cube = world.spawn(regia_scene::prelude::Transform::default()).id();
+    let mut table = regia_framework::sequencer::SequenceBindings::default();
+    table.bind("cube", regia_framework::sequencer::Binding::Entity(cube));
+    world.entity_mut(player).insert(table);
+    world.init_resource::<crate::selection::Selection>();
+    (world, player, cube)
+}
+
+fn shown(out: &Value) -> Vec<u64> {
+    out["tracks"]
+        .as_array()
+        .expect("tracks")
+        .iter()
+        .filter_map(|t| t["track"].as_u64())
+        .collect()
+}
+
+/// The tracks whose keys or section ends the last frame drew.
+fn drawn_tracks(world: &World) -> BTreeSet<usize> {
+    world
+        .resource::<SeqTimeline>()
+        .key_points
+        .iter()
+        .map(|(m, _)| match m {
+            MarkRef::Key(k) => k.track,
+            MarkRef::SectionEnd { track, .. } => *track,
+        })
+        .collect()
+}
+
+/// SEQ-02: the filter narrows the track list by name or binding, by kind, to keyed tracks and to
+/// the selected entities' tracks; the sequence bytes and the undo stack never change.
+#[test]
+fn the_track_filter_narrows_the_rows_without_changing_the_sequence() {
+    let (mut world, player, cube) = filter_world();
+    let before = sequence(&world, player).to_ron().expect("ron");
+    let edits = depth(&world);
+    let filter = |world: &mut World, params: Value| filter::seq_track_filter(world, &params).expect("filter");
+
+    let out = filter(&mut world, json!({ "text": "CUB" }));
+    assert_eq!(shown(&out), [1], "the binding name matches, case-insensitively");
+    assert_eq!(out["total"], json!(5));
+    let out = filter(&mut world, json!({ "text": "", "kinds": ["float"] }));
+    assert_eq!(shown(&out), [0, 2, 4]);
+    let out = filter(&mut world, json!({ "kinds": ["transform", "audio"] }));
+    assert_eq!(
+        shown(&out),
+        [1, 3],
+        "a vec3 track on transform.* is a transform track"
+    );
+    assert_eq!(out["filter"]["kinds"], json!(["transform", "audio"]));
+    let out = filter(&mut world, json!({ "clear": true, "keyed_only": true }));
+    assert_eq!(shown(&out), [0, 1, 2, 3], "the empty track is hidden");
+    let out = filter(&mut world, json!({ "clear": true, "selected_only": true }));
+    assert!(shown(&out).is_empty(), "nothing is selected");
+    world
+        .resource_mut::<crate::selection::Selection>()
+        .select_only(&[cube]);
+    let out = filter(&mut world, json!({}));
+    assert_eq!(shown(&out), [1], "the selected cube's track");
+    // A selected key shows its track too.
+    world
+        .resource_mut::<SeqTimeline>()
+        .selection
+        .push(MarkRef::Key(KeyRef { track: 2, index: 0 }));
+    assert_eq!(shown(&filter(&mut world, json!({}))), [1, 2]);
+
+    for kind in ["fade", "nope"] {
+        let e = filter::seq_track_filter(&mut world, &json!({ "kinds": [kind] })).expect_err("refused");
+        assert_eq!(code(e), "seq_filter_bad_kind");
+    }
+    assert_eq!(sequence(&world, player).to_ron().expect("ron"), before);
+    assert_eq!(
+        depth(&world),
+        edits,
+        "the filter is view state, never an undo entry"
+    );
+}
+
+/// SEQ-02: the timeline draws only the rows the filter shows, and clearing it brings them back.
+#[test]
+fn the_timeline_draws_only_the_filtered_rows() {
+    let (mut world, player, _) = filter_world();
+    let before = sequence(&world, player).to_ron().expect("ron");
+    let ctx = egui::Context::default();
+    frame(&ctx, &mut world, vec![], egui::Modifiers::NONE);
+    assert!(
+        drawn_tracks(&world).is_superset(&BTreeSet::from([0, 1, 2, 3])),
+        "every keyed track is drawn"
+    );
+    filter::seq_track_filter(&mut world, &json!({ "kinds": ["float"] })).expect("filter");
+    frame(&ctx, &mut world, vec![], egui::Modifiers::NONE);
+    assert_eq!(
+        drawn_tracks(&world),
+        BTreeSet::from([0, 2]),
+        "only the float tracks' keys are drawn"
+    );
+    filter::seq_track_filter(&mut world, &json!({ "text": "c" })).expect("filter");
+    frame(&ctx, &mut world, vec![], egui::Modifiers::NONE);
+    assert_eq!(drawn_tracks(&world), BTreeSet::from([2]));
+    filter::seq_track_filter(&mut world, &json!({ "clear": true })).expect("clear");
+    frame(&ctx, &mut world, vec![], egui::Modifiers::NONE);
+    assert!(drawn_tracks(&world).is_superset(&BTreeSet::from([0, 1, 2, 3])));
+    assert_eq!(sequence(&world, player).to_ron().expect("ron"), before);
+}
+
+fn ramp(frames: usize) -> Vec<f32> {
+    (0..frames)
+        .map(|i| {
+            if i.is_multiple_of(2) {
+                i as f32 / frames as f32
+            } else {
+                -(i as f32) / frames as f32
+            }
+        })
+        .collect()
+}
+
+/// SEQ-03: the pyramid's range over any span equals the brute-force min and max of the samples.
+#[test]
+fn waveform_peaks_match_the_samples_at_every_level() {
+    let samples = ramp(48_000);
+    let peaks = waveform::WavePeaks::from_mono(&samples, 48_000);
+    assert_eq!(peaks.frames, 48_000);
+    assert!((peaks.duration() - 1.0).abs() < 1e-9);
+    assert!(peaks.level_count() > 8, "{} levels", peaks.level_count());
+    for (from, to) in [(0.0, 1.0), (0.25, 0.5), (0.1, 0.1013), (0.9, 2.0)] {
+        let (lo, hi) = peaks.range(from, to).expect("inside the sound");
+        let extreme = |a: usize, b: usize| {
+            samples[a..b]
+                .iter()
+                .fold((f32::MAX, f32::MIN), |(l, h), s| (l.min(*s), h.max(*s)))
+        };
+        let a = (from * 48_000.0) as usize;
+        let b = ((to.min(1.0) * 48_000.0) as usize).min(samples.len());
+        let exact = extreme(a, b);
+        assert!(
+            lo <= exact.0 && hi >= exact.1,
+            "{from}..{to}: {lo},{hi} vs {exact:?}"
+        );
+        // The level read has blocks no longer than the span, so it reaches at most one span (or
+        // one finest block) past each end.
+        let reach = (b - a) + waveform::BLOCK;
+        let wide = extreme(a.saturating_sub(reach), (b + reach).min(samples.len()));
+        assert!(
+            lo >= wide.0 && hi <= wide.1,
+            "{from}..{to}: {lo},{hi} vs {wide:?}"
+        );
+    }
+    assert_eq!(peaks.range(1.5, 2.0), None, "past the end");
+    assert_eq!(peaks.range(0.5, 0.5), None, "an empty span");
+    let flat = waveform::WavePeaks::from_interleaved(&[0.5, -0.5, f32::NAN, 0.0], 2, 8_000);
+    assert_eq!(flat.frames, 2);
+    assert_eq!(
+        flat.range(0.0, 1.0),
+        Some((0.0, 0.0)),
+        "stereo mixdown, a non-finite sample is silence"
+    );
+}
+
+/// SEQ-03: a section's columns follow the zoom (twice the pixels per second, twice the columns)
+/// and its offset and time scale, and stop at the end of the sound.
+#[test]
+fn waveform_columns_scale_with_zoom() {
+    let peaks = waveform::WavePeaks::from_mono(&ramp(48_000), 48_000);
+    let section = regia_framework::sequencer::AudioSection::new("chime", 1.0, 3.0);
+    let columns = |pps: f32| {
+        let view = TimeView {
+            start: 0.0,
+            pixels_per_second: pps,
+        };
+        waveform::section_columns(&peaks, &section, &view, 10.0, (0.0, 10_000.0), 1.0)
+    };
+    let (near, far) = (columns(200.0), columns(100.0));
+    // The sound is 1 s long, the section 2 s: columns stop where the sound ends.
+    assert_eq!(near.len(), 200);
+    assert_eq!(far.len(), 100);
+    assert!((near[0].x - 210.0).abs() < 1e-3, "the section starts at 1 s");
+    assert!(
+        near.iter()
+            .all(|c| c.min <= c.max && (-1.0..=1.0).contains(&c.min))
+    );
+    let mut offset = section.clone();
+    offset.offset = 0.5;
+    let view = TimeView {
+        start: 0.0,
+        pixels_per_second: 100.0,
+    };
+    assert_eq!(
+        waveform::section_columns(&peaks, &offset, &view, 0.0, (0.0, 10_000.0), 1.0).len(),
+        50,
+        "half the sound is left after a 0.5 s offset"
+    );
+    // A clip narrower than the section draws only what is in view.
+    assert_eq!(
+        waveform::section_columns(&peaks, &section, &view, 0.0, (120.0, 140.0), 1.0).len(),
+        20
+    );
+}
+
+/// SEQ-03: drawing audio rows decodes each sound once and keeps it while the zoom changes; the
+/// agent method reads the same cache and its column count follows the zoom.
+#[test]
+fn the_waveform_cache_decodes_each_sound_once_and_follows_the_zoom() {
+    let mut seq = three_tracks();
+    seq.tracks.push(audio_track("music", &[(0.0, 1.0), (2.0, 3.0)]));
+    let mut spatial_section = regia_framework::sequencer::AudioSection::new("chime", 1.0, 2.0);
+    spatial_section.spatial = Some(regia_framework::sequencer::AudioSpatial::new(
+        regia_framework::sequencer::SoundSource::Position([1.0, 2.0, 3.0]),
+    ));
+    seq.tracks.push(Track {
+        name: "spatial_music".into(),
+        target: "emitter".into(),
+        property: String::new(),
+        keys: Channel::Audio(vec![spatial_section]),
+        enabled: true,
+        locked: false,
+    });
+    assert_eq!(
+        track_kind(&seq.tracks[4]),
+        regia_framework::sequencer::edit::tracks::TrackKind::SpatialAudio
+    );
+    let (mut world, player) = world_with(seq);
+    let before = sequence(&world, player).to_ron().expect("ron");
+    let ctx = egui::Context::default();
+    frame(&ctx, &mut world, vec![], egui::Modifiers::NONE);
+    // The edit world has no sound "chime": it is looked up once and drawn without a waveform.
+    let decodes = world.resource::<SeqTimeline>().waveforms.decodes;
+    assert_eq!(decodes, 1, "one lookup for the one sound three sections use");
+    for _ in 0..3 {
+        frame(&ctx, &mut world, vec![], egui::Modifiers::NONE);
+    }
+    assert_eq!(world.resource::<SeqTimeline>().waveforms.decodes, 1);
+    let e = waveform::seq_waveform(&mut world, &json!({ "track": "music" })).expect_err("no sound");
+    assert_eq!(code(e), "seq_waveform_no_sound");
+
+    world
+        .resource_mut::<SeqTimeline>()
+        .waveforms
+        .insert("chime", waveform::WavePeaks::from_mono(&ramp(48_000), 48_000));
+    world.resource_mut::<SeqTimeline>().view.pixels_per_second = 100.0;
+    let out =
+        waveform::seq_waveform(&mut world, &json!({ "track": "music", "section": 1 })).expect("waveform");
+    assert_eq!(out["cached"], json!(true));
+    assert_eq!(out["columns"], json!(100));
+    assert_eq!(out["peaks"].as_array().map(Vec::len), Some(100));
+    world.resource_mut::<SeqTimeline>().view.pixels_per_second = 400.0;
+    let out = waveform::seq_waveform(&mut world, &json!({ "track": "music", "max_columns": 300 }))
+        .expect("waveform");
+    assert_eq!(out["columns"], json!(400));
+    assert_eq!(out["truncated"], json!(true));
+    assert_eq!(out["peaks"].as_array().map(Vec::len), Some(300));
+    let spatial_out = waveform::seq_waveform(
+        &mut world,
+        &json!({ "track": "spatial_music", "max_columns": 500 }),
+    )
+    .expect("spatial waveform");
+    assert_eq!(spatial_out["cached"], json!(true));
+    assert_eq!(spatial_out["columns"], json!(400));
+    assert_eq!(spatial_out["peaks"].as_array().map(Vec::len), Some(400));
+    frame(&ctx, &mut world, vec![], egui::Modifiers::NONE);
+    assert_eq!(
+        world.resource::<SeqTimeline>().waveforms.decodes,
+        1,
+        "zooming never decodes again"
+    );
+
+    for (params, want) in [
+        (json!({ "track": "a" }), "seq_waveform_not_audio"),
+        (json!({ "track": "nope" }), "seq_waveform_bad_track"),
+        (
+            json!({ "track": "music", "section": 2 }),
+            "seq_waveform_bad_section",
+        ),
+    ] {
+        assert_eq!(
+            code(waveform::seq_waveform(&mut world, &params).expect_err("refused")),
+            want
+        );
+    }
+    assert!(waveform::seq_waveform(&mut world, &json!({ "track": "music", "max_columns": 0 })).is_err());
+    assert_eq!(sequence(&world, player).to_ron().expect("ron"), before);
+}
+
+/// SEQ-03: a sound the edit world holds is decoded off the frame: the frame queues it and
+/// starts a worker, the result lands in the cache, and later frames draw it without decoding
+/// again.
+#[test]
+fn the_waveform_cache_decodes_a_loaded_sound_on_a_worker() {
+    let mut seq = three_tracks();
+    seq.tracks.push(audio_track("music", &[(0.0, 1.0)]));
+    let (mut world, _player) = world_with(seq);
+    let clip = regia_audio::SoundClip::new(ramp(48_000), 48_000).expect("clip");
+    let mut sounds = regia_audio::SoundAssets::default();
+    sounds.add("chime", regia_audio::SoundAsset::from_clip(&clip));
+    world.insert_resource(sounds);
+    let ctx = egui::Context::default();
+    frame(&ctx, &mut world, vec![], egui::Modifiers::NONE);
+    {
+        let waves = &mut world.resource_mut::<SeqTimeline>().waveforms;
+        assert_eq!(waves.decodes, 0, "the frame never decodes");
+        assert_eq!(waves.queued(), 1, "the sound is on the worker");
+        assert!(waves.wait_pending());
+        assert_eq!(waves.decodes, 1);
+        assert!(waves.contains("chime"));
+    }
+    let peaks = world
+        .resource_mut::<SeqTimeline>()
+        .waveforms
+        .get_or_queue("chime")
+        .expect("decoded");
+    assert_eq!(peaks.frames, 48_000);
+    assert_eq!(
+        peaks.range(0.0, 1.0),
+        Some((-(47_999.0 / 48_000.0), 47_998.0 / 48_000.0))
+    );
+    for _ in 0..3 {
+        frame(&ctx, &mut world, vec![], egui::Modifiers::NONE);
+    }
+    let waves = &world.resource::<SeqTimeline>().waveforms;
+    assert_eq!(waves.decodes, 1);
+    assert_eq!(waves.queued(), 0);
+}
+
+/// The frame that stores the only queued sound still asks for another frame: the rows of this
+/// frame already drew while the sound was pending, so the next frame is the one that paints the
+/// peaks. The call after that finds an empty queue and stops.
+#[test]
+fn a_landed_waveform_still_requests_the_frame_that_draws_it() {
+    let peaks = waveform::WavePeaks::from_mono(&ramp(8_000), 8_000);
+    let track = audio_track("music", &[(0.0, 1.0)]);
+    let view = TimeView {
+        start: 0.0,
+        pixels_per_second: 100.0,
+    };
+    let mut cache = waveform::WaveCache::default();
+    assert_eq!(
+        painted_waveform_shapes(&mut cache, &track, &view),
+        0,
+        "the row draws nothing while the sound is still queued"
+    );
+    assert_eq!(cache.queued(), 1);
+    cache.plant_ready_reply("chime", Some(peaks));
+    let world = World::new();
+    assert!(
+        cache.decode_next(&world),
+        "storing the only sound still needs the frame that draws the peaks"
+    );
+    assert!(
+        painted_waveform_shapes(&mut cache, &track, &view) > 0,
+        "the following draw reads the stored peaks"
+    );
+    let stored = cache.get_or_queue("chime").expect("stored peaks");
+    assert_eq!(stored.frames, 8_000);
+    assert!(
+        !cache.decode_next(&world),
+        "the frame after the peaks are stored has nothing left to decode"
+    );
+}
+
+/// Columns `draw_track` would paint for `track` at `view`, as the number of egui shapes that draw adds.
+fn painted_waveform_shapes(cache: &mut waveform::WaveCache, track: &Track, view: &TimeView) -> usize {
+    let ctx = egui::Context::default();
+    let raw = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1000.0, 80.0),
+        )),
+        ..Default::default()
+    };
+    let mut output = ctx.run_ui(raw, |ui| {
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 40.0));
+        waveform::draw_track(ui.painter(), rect, 0.0, view, track, cache, egui::Color32::WHITE);
+    });
+    // The context allocates a font atlas. Dropping an unapplied delta panics.
+    output.textures_delta.clear();
+    output.shapes.len()
+}
+
+/// SEQ-01: an Outliner entity dragged over the rows shows the drop time; released there it binds
+/// with transform keys at that time, as one undo entry.
+#[test]
+fn an_outliner_entity_dropped_on_the_rows_binds_at_the_drop_time() {
+    let (mut world, player) = world_with(three_tracks());
+    let lamp = world
+        .spawn((
+            regia_scene::prelude::Transform::default(),
+            regia_scene::components::Name::new("Lamp"),
+        ))
+        .id();
+    let before = sequence(&world, player).to_ron().expect("ron");
+    let ctx = egui::Context::default();
+    frame(&ctx, &mut world, vec![], egui::Modifiers::NONE);
+    let at = key_point(&world, KeyRef { track: 1, index: 1 });
+    let edits = depth(&world);
+    egui::DragAndDrop::set_payload(
+        &ctx,
+        crate::dnd::EntityDrag {
+            entity: lamp.to_bits(),
+        },
+    );
+    frame(
+        &ctx,
+        &mut world,
+        vec![egui::Event::PointerMoved(at)],
+        egui::Modifiers::NONE,
+    );
+    let (time, refusal) = world
+        .resource::<SeqTimeline>()
+        .drop_hover
+        .clone()
+        .expect("the drop time shows while the entity hovers");
+    assert!(
+        (time - 1.5).abs() < 1e-4,
+        "the drop time is under the pointer: {time}"
+    );
+    assert_eq!(refusal, None);
+    assert_eq!(depth(&world), edits, "hovering changes nothing");
+    frame(
+        &ctx,
+        &mut world,
+        vec![egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+        egui::Modifiers::NONE,
+    );
+    assert_eq!(depth(&world), edits + 1, "one undo entry");
+    let after = sequence(&world, player);
+    let lamp_tracks: Vec<_> = after.tracks.iter().filter(|t| t.target == "Lamp").collect();
+    assert_eq!(lamp_tracks.len(), 3, "position, rotation and scale");
+    assert!(lamp_tracks.iter().all(|t| t.keys.len() == 1));
+    assert!(
+        world
+            .get::<regia_framework::sequencer::SequenceBindings>(player)
+            .and_then(|t| t.get("Lamp"))
+            .is_some()
+    );
+    assert!(undo_world(&mut world));
+    assert_eq!(sequence(&world, player).to_ron().expect("ron"), before);
+
+    // A Content Browser prefab dropped on the rows spawns and keys at the drop time as one undo.
+    egui::DragAndDrop::set_payload(
+        &ctx,
+        crate::dnd::ContentDrag {
+            path: "props/crate.prefab.ron".into(),
+            kind: crate::dnd::kind_of_path("props/crate.prefab.ron"),
+        },
+    );
+    frame(
+        &ctx,
+        &mut world,
+        vec![egui::Event::PointerMoved(at)],
+        egui::Modifiers::NONE,
+    );
+    let (time, refusal) = world
+        .resource::<SeqTimeline>()
+        .drop_hover
+        .clone()
+        .expect("prefab hover shows drop time");
+    assert!((time - 1.5).abs() < 1e-4, "prefab drop time: {time}");
+    assert_eq!(refusal, None);
+    frame(
+        &ctx,
+        &mut world,
+        vec![egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+        egui::Modifiers::NONE,
+    );
+    assert_eq!(depth(&world), edits + 1, "one undo entry for prefab drop");
+    let after_prefab = sequence(&world, player);
+    assert!(
+        after_prefab
+            .spawnables
+            .iter()
+            .any(|s| s.binding == "crate" && s.prefab == "props/crate.prefab.ron")
+    );
+    assert_eq!(
+        after_prefab.tracks.iter().filter(|t| t.target == "crate").count(),
+        3
+    );
+    assert!(undo_world(&mut world));
+    assert_eq!(sequence(&world, player).to_ron().expect("ron"), before);
+
+    // A texture is refused while it hovers, and a release binds nothing.
+    egui::DragAndDrop::set_payload(
+        &ctx,
+        crate::dnd::ContentDrag {
+            path: "assets/A.png".into(),
+            kind: crate::dnd::kind_of_path("assets/A.png"),
+        },
+    );
+    frame(
+        &ctx,
+        &mut world,
+        vec![egui::Event::PointerMoved(at)],
+        egui::Modifiers::NONE,
+    );
+    assert!(
+        world
+            .resource::<SeqTimeline>()
+            .drop_hover
+            .as_ref()
+            .is_some_and(|(_, refusal)| refusal.is_some())
+    );
+    frame(
+        &ctx,
+        &mut world,
+        vec![egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+        egui::Modifiers::NONE,
+    );
+    assert_eq!(sequence(&world, player).to_ron().expect("ron"), before);
+}
+
+#[test]
+fn filter_and_waveform_wire_names_reach_their_handlers() {
+    let (mut world, _, _) = filter_world();
+    world.init_resource::<SeqTimeline>();
+    world
+        .resource_mut::<SeqTimeline>()
+        .waveforms
+        .insert("chime", waveform::WavePeaks::from_mono(&ramp(48_000), 48_000));
+    let list = methods();
+    let call = |world: &mut World, name: &str, params: Value| {
+        let (_, handler) = list
+            .iter()
+            .find(|(schema, _)| schema.name == name)
+            .unwrap_or_else(|| panic!("missing method {name}"));
+        handler(world, &params).expect(name)
+    };
+    let filtered = call(
+        &mut world,
+        "editor.seq_track_filter",
+        json!({ "kinds": ["audio"] }),
+    );
+    assert_eq!(shown(&filtered), [3]);
+    let wave = call(&mut world, "editor.seq_waveform", json!({ "track": "music" }));
+    assert_eq!(wave["sound"], json!("chime"));
 }

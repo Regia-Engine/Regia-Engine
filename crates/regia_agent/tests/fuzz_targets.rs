@@ -204,6 +204,11 @@ const COVERED_ELSEWHERE: &[(&str, &str, &str)] = &[
         "crates/regia_editor/src/baseline_fuzz.rs",
         "the_baseline_targets_run_clean",
     ),
+    (
+        "render-layers",
+        "crates/regia_editor/src/baseline_fuzz.rs",
+        "the_baseline_targets_run_clean",
+    ),
     // The asset package manifest (`.regia_assetpkg.ron`, ADR-7788).
     (
         "assetpkg",
@@ -229,6 +234,11 @@ const COVERED_ELSEWHERE: &[(&str, &str, &str)] = &[
         "key-track",
         "crates/regia_cli/tests/fuzz.rs",
         "key_track_ron_never_panics",
+    ),
+    (
+        "web-package",
+        "crates/regia_cli/tests/fuzz.rs",
+        "web_package_manifest_never_panics",
     ),
     (
         "source-lint",
@@ -275,6 +285,8 @@ const HEADERLESS: &[&str] = &[
     "net.vehicle_seat_request",
     // An input bundle starts with its free first tick (ADR-8468).
     "net.input_bundle_budget",
+    // The next sequence is a free u32; u32::MAX denotes an exhausted command log.
+    "phys_world_command_log",
 ];
 
 /// Targets that drive a datagram handler rather than a decoder: the relay server answers malformed requests with an
@@ -402,6 +414,10 @@ const FORMAT_DOCS: &[(&str, Doc)] = &[
     ("drivers-ron", Doc::Target("drivers")),
     // Rig Graph documents (`.riggraph.ron` v1, spec 104).
     ("riggraph-ron", Doc::Target("riggraph")),
+    // Foliage dynamics (`.plantdyn.ron` and `.plantdyn.bin` v1, spec 141 § 11.2, ADR-10974).
+    ("plantdyn", Doc::Target("plantdyn-ron")),
+    // Foliage dynamics settings (`config/foliage.ron` v1, spec 141 § 11.2, ADR-10994).
+    ("foliage-config", Doc::Target("foliage-config")),
     ("effect-ron", Doc::Target("effect")),
     ("expected-ron", Doc::Target("expected-values")),
     ("extensions-ron", Doc::Target("extension.cooked")),
@@ -497,6 +513,7 @@ const FORMAT_DOCS: &[(&str, Doc)] = &[
     ("profile-capture-v2", Doc::Target("profile-capture")),
     ("primitive-v1", Doc::Target("primitive")),
     ("ragdoll-ron", Doc::Target("ragdoll")),
+    ("ragdoll-v2-ron", Doc::Target("ragdoll-v2")),
     ("regia-plugin-manifest", Doc::Target("extension.manifest")),
     ("regiademo", Doc::Target("demo")),
     ("regiatrace-v1", Doc::Target("telemetry.regiatrace")),
@@ -577,6 +594,12 @@ const FORMAT_DOCS: &[(&str, Doc)] = &[
     ("prefab-instances", Doc::Target("prefab-instances")),
     // A glTF's cooked parts and node table (ADR-13214).
     ("cooked-model", Doc::Target("cooked-model")),
+    // The read-only prefab of an imported model (ADR-12509 (5)).
+    ("model-prefab", Doc::Target("model-prefab")),
+    // The deterministic convex collision model codec (ADR-14206).
+    ("collision-model", Doc::Target("collision_model")),
+    // Offline fracture pieces codec (ADR-14320).
+    ("fracture-pieces", Doc::Target("fracture_pieces")),
     // Pages added by the format-registry sweep (ADR-2316).
     ("bt-ron", Doc::Target("bt")),
     ("convc", Doc::Target("convc")),
@@ -769,6 +792,13 @@ const FORMAT_DOCS: &[(&str, Doc)] = &[
             "the_baseline_targets_run_clean",
         ),
     ),
+    (
+        "render-layers-ron",
+        Doc::Test(
+            "crates/regia_editor/src/baseline_fuzz.rs",
+            "the_baseline_targets_run_clean",
+        ),
+    ),
     // The asset package manifest (ADR-7788).
     (
         "assetpkg-ron",
@@ -796,6 +826,13 @@ const FORMAT_DOCS: &[(&str, Doc)] = &[
     (
         "key-track-ron",
         Doc::Test("crates/regia_cli/tests/fuzz.rs", "key_track_ron_never_panics"),
+    ),
+    (
+        "web-package",
+        Doc::Test(
+            "crates/regia_cli/tests/fuzz.rs",
+            "web_package_manifest_never_panics",
+        ),
     ),
     (
         "source-lint-ron",
@@ -862,6 +899,8 @@ const FORMAT_DOCS: &[(&str, Doc)] = &[
             "modeling_document_ron_never_panics",
         ),
     ),
+    // Separate animation notify tables (`.notifymap.ron` v1, ADR-11403).
+    ("notify-map", Doc::Target("notify_map_ron")),
 ];
 
 /// Mutations per target through the time-boxed harness (one thread per call).
@@ -1429,6 +1468,7 @@ fn newer_foreign_bodies_name_their_version() {
         "opaque-blob",
         "ruleset_ron",
         "dsp_graph_ron",
+        "notify_map_ron",
     ] {
         let Some(t) = fuzz_targets::target(name) else {
             problems.push(format!("{name}: not registered"));

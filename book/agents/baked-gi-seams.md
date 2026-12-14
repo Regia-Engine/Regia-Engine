@@ -162,3 +162,13 @@ irradiance by one quarter of the difference between the two volumes. The determi
 `baked_gi::blend::tests::stacked_cubes_shader_matches_analytic_weights_and_cpu_light` test
 executes this fixture in the production shader on lavapipe, then repeats it in X and with a
 zero blend distance. No reference image is needed.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+level.get_baked_gi_stream
+level.set_baked_gi_stream
+```

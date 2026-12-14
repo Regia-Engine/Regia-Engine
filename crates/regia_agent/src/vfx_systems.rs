@@ -573,7 +573,7 @@ pub fn spawn(world: &mut World, params: &Value) -> Result<Value, RpcError> {
         if loaded_name {
             refused(
                 "refused_by_cap",
-                format!("the per-system cap of `{name}` refused the spawn (vfx.significance)"),
+                format!("a per-system cap or the scene flash-start cap refused `{name}` (see book/agents/photosensitivity.md)"),
             )
         } else {
             RpcError::not_found(format!("no vfx system `{name}` is loaded"), "use vfx.systems")
@@ -685,6 +685,7 @@ fn set_emitter_param(
 
 /// `vfx.set_param`: changes a live `instance` (scale, intensity, origin, forward) or a loaded
 /// `system` + `emitter` (wind_response, wind_drag, drag, count_scale, alpha_scale, emissive).
+/// Without either target, `flash_window_frames` configures the scene-wide start gate.
 /// Returns `{ param, before, after }`.
 pub fn set_param(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     let param = string_param(params, "param")?.to_string();
@@ -695,6 +696,30 @@ pub fn set_param(world: &mut World, params: &Value) -> Result<Value, RpcError> {
         .get_resource_mut::<VfxScene>()
         .ok_or_else(|| no_scene("vfx.set_param"))?;
     let (before, after) = match (params.get("instance"), params.get("system")) {
+        (None, None) if param == "flash_window_frames" => {
+            let frames = if value.is_null() {
+                None
+            } else {
+                Some(
+                    value
+                        .as_u64()
+                        .and_then(|n| u32::try_from(n).ok())
+                        .and_then(std::num::NonZeroU32::new)
+                        .ok_or_else(|| {
+                            refused(
+                                "value_out_of_range",
+                                "`flash_window_frames` must be null or an integer in 1..=4294967295",
+                            )
+                        })?,
+                )
+            };
+            let before = scene.flash_window_frames().map(std::num::NonZeroU32::get);
+            scene.set_flash_window_frames(frames);
+            (
+                json!(before),
+                json!(scene.flash_window_frames().map(std::num::NonZeroU32::get)),
+            )
+        }
         (Some(id), None) => {
             let id = id
                 .as_u64()
@@ -1107,6 +1132,116 @@ mod tests {
             .expect("add");
         app.insert_resource(VfxScene::new(library));
         app
+    }
+
+    fn call_vfx_sync(world: &mut World, method: &str, params: Value) -> Result<Value, RpcError> {
+        crate::dispatch::call_in_process(world, method, params).expect("synchronous VFX method")
+    }
+
+    /// ADR-11146: ten requested VFX starts per 60 frames are capped at three.
+    #[test]
+    fn photosensitivity_limiter_caps_flashes() {
+        let mut app = app();
+        let result = call_vfx_sync(
+            app.world_mut(),
+            "vfx.set_param",
+            json!({ "param": "flash_window_frames", "value": 60 }),
+        )
+        .expect("enable the frame-counted limiter");
+        crate::contract::assert_result_named("vfx.set_param", &result);
+        assert_eq!(result["before"], Value::Null);
+        assert_eq!(result["after"], 60);
+        let mut accepted = Vec::new();
+        let mut refused = 0;
+        for frame in 0u32..180 {
+            if frame.is_multiple_of(6) {
+                let spawn = call_vfx_sync(
+                    app.world_mut(),
+                    "vfx.spawn",
+                    json!({ "system": "sparks", "origin": [0.0, 0.0, 0.0], "seed": frame }),
+                );
+                match spawn {
+                    Ok(result) => {
+                        crate::contract::assert_result_named("vfx.spawn", &result);
+                        accepted.push(frame);
+                    }
+                    Err(error) => {
+                        assert_eq!(
+                            error.data.as_ref().and_then(|d| d.get("reason")),
+                            Some(&json!("refused_by_cap")),
+                            "{error:?}"
+                        );
+                        refused += 1;
+                    }
+                }
+            }
+            step(&mut app, 1);
+        }
+        assert_eq!(accepted, [0, 6, 12, 60, 66, 72, 120, 126, 132]);
+        assert_eq!(refused, 21);
+        println!("window_frames=60 requested=30 admitted_frames={accepted:?} refused={refused}");
+        for end in 0..180 {
+            let count = accepted.iter().filter(|&&f| f <= end && end - f < 60).count();
+            assert!(count <= 3, "frame {end}: {count} starts in 60 frames");
+        }
+    }
+
+    #[test]
+    fn flash_window_agent_validation_preserves_history_and_null_disables() {
+        let mut app = app();
+        let configure = |app: &mut App, value: Value| {
+            call_vfx_sync(
+                app.world_mut(),
+                "vfx.set_param",
+                json!({ "param": "flash_window_frames", "value": value }),
+            )
+        };
+        configure(&mut app, json!(60)).expect("enable");
+        for _ in 0..3 {
+            call_vfx_sync(
+                app.world_mut(),
+                "vfx.spawn",
+                json!({ "system": "sparks", "origin": [0.0, 0.0, 0.0] }),
+            )
+            .expect("three starts");
+        }
+        for value in [
+            json!(0),
+            json!(-1),
+            json!(1.5),
+            json!("60"),
+            json!(4_294_967_296u64),
+        ] {
+            let error = configure(&mut app, value).expect_err("invalid frame window");
+            assert_eq!(
+                error.data.as_ref().and_then(|d| d.get("reason")),
+                Some(&json!("value_out_of_range")),
+                "{error:?}"
+            );
+        }
+        let unchanged = configure(&mut app, json!(60)).expect("same window");
+        assert_eq!(unchanged["before"], 60);
+        assert_eq!(unchanged["after"], 60);
+        let error = call_vfx_sync(
+            app.world_mut(),
+            "vfx.spawn",
+            json!({ "system": "sparks", "origin": [0.0, 0.0, 0.0] }),
+        )
+        .expect_err("history retained");
+        assert_eq!(
+            error.data.as_ref().and_then(|d| d.get("reason")),
+            Some(&json!("refused_by_cap"))
+        );
+        let off = configure(&mut app, Value::Null).expect("disable");
+        crate::contract::assert_result_named("vfx.set_param", &off);
+        assert_eq!(off["before"], 60);
+        assert_eq!(off["after"], Value::Null);
+        call_vfx_sync(
+            app.world_mut(),
+            "vfx.spawn",
+            json!({ "system": "sparks", "origin": [0.0, 0.0, 0.0] }),
+        )
+        .expect("uncapped");
     }
 
     fn step(app: &mut App, frames: u32) {

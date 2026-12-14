@@ -32,12 +32,15 @@
 //!   (never saved): while any track is soloed, the preview evaluates only the soloed ones.
 //! - **Event keys** (`.seq.ron` v6): an event track's keys (time, event name, payload) are listed
 //!   under the track list when it is the selected track; add one at the playhead, edit or remove.
+//! - **Drop to bind** (ADR-13620): an Outliner entity or a Content Browser prefab dropped on the
+//!   timeline is bound (a prefab as a spawnable that appears at the drop time) and its transform is
+//!   keyed at the drop time, as one undo entry (`drop`).
 //!
 //! Every edit goes through `regia_framework::sequencer::edit::tracks` on a copy of the sequence,
 //! so a refused edit changes nothing, and is one undo entry (the sequence and the player's
 //! binding table before and after). The agent methods `editor.seq_track_edit`,
-//! `editor.seq_binding_edit`, `editor.seq_new`, `editor.seq_key` and `editor.seq_preview` run the
-//! same code.
+//! `editor.seq_binding_edit`, `editor.seq_new`, `editor.seq_key`, `editor.seq_preview` and
+//! `editor.seq_drop` run the same code.
 
 use std::any::TypeId;
 use std::collections::{BTreeMap, BTreeSet};
@@ -181,13 +184,20 @@ impl SeqPreview {
     }
 }
 
+// Drop an entity or a prefab on the timeline to bind and key it (`editor.seq_drop`, ADR-13620).
+mod drop;
 mod media;
 // The sequence properties' Restore on stop row (`editor.seq_restore_on_stop`, ADR-7726).
 pub mod restore;
 
+pub use drop::{DropBound, DroppedItem, bind_dropped, check_drop, prefab_binding_base, unique_binding_name};
 pub use media::{
     PreviewFrame, VIDEO_BUDGET, hold_sounds, hold_sounds_at, mark_play_step, mark_reverse_step,
     paint_preview_overlay, preview_overlay_frame,
+};
+// The edit world's occlusion mirror and audio output, shared with the viewport's level audio.
+pub(crate) use media::{
+    OcclusionMirror, ensure_mirror, entity_pose, mirrored_ancestors, obstacles, with_output,
 };
 
 fn refuse<T>(code: &'static str, message: impl Into<String>) -> Result<T, EditError> {
@@ -242,7 +252,12 @@ impl EditorCommand for SeqAuthorEdit {
     }
 
     fn description(&self) -> String {
-        self.label.to_string()
+        match self.label {
+            "Key sequence track" => tr!("ed-seq-tracks-undo-key", "Key sequence track"),
+            "Rebind sequence track" => tr!("ed-seq-tracks-undo-rebind", "Rebind sequence track"),
+            drop::DROP_LABEL => tr!("ed-seq-tracks-undo-bind-drop", "Bind dropped item"),
+            _ => self.label.to_string(),
+        }
     }
 }
 
@@ -719,32 +734,74 @@ pub fn rewrite_sequence_binding_guids(
     to: Guid,
     root: Option<&Path>,
 ) -> Result<BindingGuidRewriteReport, EditError> {
-    if from == to {
-        return Ok(BindingGuidRewriteReport {
-            bindings: 0,
-            files: Vec::new(),
-        });
+    let (report, command) = apply_binding_guid_moves(world, &[(from, to)], root, &[])?;
+    if let Some(command) = command {
+        push_guid_rewrite(world, command);
+    }
+    Ok(report)
+}
+
+/// As [`rewrite_sequence_binding_guids`] for several `(from, to)` moves at once (applied in
+/// order to each table and file), without pushing an undo entry: the returned command (none when
+/// nothing changed) is already applied, and its revert restores the tables and the old file
+/// bytes, so the caller folds it into its own undo step. Files in `skip` (and the files under
+/// each skipped `<stem>.level.d` layer folder) are not opened: an open level's own file is
+/// written by the level save, from its rewritten table.
+pub(crate) fn rewrite_binding_guid_moves(
+    world: &mut World,
+    moves: &[(Guid, Guid)],
+    root: Option<&Path>,
+    skip: &[PathBuf],
+) -> Result<(BindingGuidRewriteReport, Option<Box<dyn EditorCommand>>), EditError> {
+    let (report, command) = apply_binding_guid_moves(world, moves, root, skip)?;
+    Ok((
+        report,
+        command.map(|command| Box::new(command) as Box<dyn EditorCommand>),
+    ))
+}
+
+fn apply_binding_guid_moves(
+    world: &mut World,
+    moves: &[(Guid, Guid)],
+    root: Option<&Path>,
+    skip: &[PathBuf],
+) -> Result<(BindingGuidRewriteReport, Option<BindingGuidRewrite>), EditError> {
+    let moves: Vec<(Guid, Guid)> = moves.iter().copied().filter(|(from, to)| from != to).collect();
+    if moves.is_empty() {
+        return Ok((
+            BindingGuidRewriteReport {
+                bindings: 0,
+                files: Vec::new(),
+            },
+            None,
+        ));
     }
     let mut tables = Vec::new();
     let mut bindings = 0usize;
     for (bits, before) in snapshot_binding_tables(world) {
         let mut after = before.clone();
-        let changed = rewrite_binding_guid(&mut after, from, to);
+        let changed: usize = moves
+            .iter()
+            .map(|(from, to)| rewrite_binding_guid(&mut after, *from, *to))
+            .sum();
         if changed > 0 {
             bindings += changed;
             tables.push(TableRewrite { bits, before, after });
         }
     }
     let mut planned = match root {
-        Some(root) => plan_binding_files(root, from, to)?,
+        Some(root) => plan_binding_files(root, &moves, skip)?,
         None => Vec::new(),
     };
     planned.sort_by(|a, b| a.relative.cmp(&b.relative));
     if tables.is_empty() && planned.is_empty() {
-        return Ok(BindingGuidRewriteReport {
-            bindings: 0,
-            files: Vec::new(),
-        });
+        return Ok((
+            BindingGuidRewriteReport {
+                bindings: 0,
+                files: Vec::new(),
+            },
+            None,
+        ));
     }
     write_planned(&planned)?;
     for table in &tables {
@@ -759,14 +816,11 @@ pub fn rewrite_sequence_binding_guids(
             bindings: file.count,
         })
         .collect();
-    push_guid_rewrite(
-        world,
-        BindingGuidRewrite {
-            tables,
-            files: planned.into_iter().map(|file| file.bytes).collect(),
-        },
-    );
-    Ok(BindingGuidRewriteReport { bindings, files })
+    let command = BindingGuidRewrite {
+        tables,
+        files: planned.into_iter().map(|file| file.bytes).collect(),
+    };
+    Ok((BindingGuidRewriteReport { bindings, files }, Some(command)))
 }
 
 /// The scene entity binding `name` resolves to through `player`'s table (a guid or an entity).
@@ -1775,7 +1829,8 @@ pub fn authoring_rows(
             // Every track as a focusable row with its menu (right-click or Shift+F10), and the
             // selected event track's keys (`.seq.ron` v6, ADR-8105).
             let solo = state.solo.get(&player).cloned().unwrap_or_default();
-            for action in track_list(ui, panel, &sequence, &solo, player) {
+            let visible = crate::seq_timeline::filter::visible_tracks_in(world, player, &sequence);
+            for action in track_list(ui, panel, &sequence, &solo, player, &visible) {
                 world.insert_resource(std::mem::take(&mut state));
                 keep(run_track_row_action(world, panel, action));
                 state = world.remove_resource::<SeqAuthoring>().unwrap_or_default();
@@ -1976,6 +2031,10 @@ pub enum TrackRowAction {
     MoveDown(usize),
     /// Select every key of it in the timeline.
     SelectKeys(usize),
+    /// Key this property track from its bound scene entity at the playhead.
+    Key(usize),
+    /// Change this track's binding, including spatial or video section bindings.
+    Rebind(usize, String),
 }
 
 /// Runs a track row action through the same edits as `editor.seq_track_edit` (one undo entry each;
@@ -2018,22 +2077,161 @@ pub fn run_track_row_action(
             edit_track_list(world, panel, TrackEdit::Move { index, to: index + 1 }).map(|_| ())
         }
         TrackRowAction::SelectKeys(index) => select_track_keys(world, panel, index).map(|_| ()),
+        TrackRowAction::Key(index) => key_track(world, panel, index),
+        TrackRowAction::Rebind(index, binding) => rebind_track(world, panel, index, &binding),
     }
+}
+
+/// The binding a track's command menu edits; section-only unbound tracks have none.
+fn track_binding(track: &regia_framework::sequencer::Track) -> Option<&str> {
+    match &track.keys {
+        Channel::Float(_) | Channel::Vec3(_) | Channel::Bool(_) | Channel::Clip(_) | Channel::Event(_) => {
+            Some(&track.target)
+        }
+        Channel::Audio(sections) => sections.iter().find_map(|s| {
+            s.spatial.as_ref().and_then(|sp| match &sp.source {
+                regia_framework::sequencer::SoundSource::Binding(name) => Some(name.as_str()),
+                _ => None,
+            })
+        }),
+        Channel::Video(sections) => sections.iter().find_map(|s| s.target.binding()),
+        _ => None,
+    }
+}
+
+fn key_track(world: &mut World, panel: &mut SeqCurvePanel, index: usize) -> Result<(), EditError> {
+    let Some(player) = player_of(world, panel) else {
+        return refuse(
+            "seq_curve_no_player",
+            tr!("ed-seq-tracks-no-player", "no sequence player exists"),
+        );
+    };
+    let Some((track, time)) = world.get::<SequencePlayer>(player).and_then(|p| {
+        p.sequence()
+            .tracks
+            .get(index)
+            .map(|t| (t.clone(), p.time() as f32))
+    }) else {
+        return refuse(
+            "seq_track_bad_index",
+            tr!("ed-seq-tracks-no-index", "no track at this index"),
+        );
+    };
+    if track.locked {
+        return refuse(
+            "seq_track_locked",
+            tr!("ed-seq-tracks-key-locked", "unlock the track before keying it"),
+        );
+    }
+    if !matches!(
+        track.keys,
+        Channel::Float(_) | Channel::Vec3(_) | Channel::Bool(_)
+    ) {
+        return refuse(
+            "seq_keys_not_keyed",
+            tr!(
+                "ed-seq-tracks-key-property",
+                "key at playhead needs a property track"
+            ),
+        );
+    }
+    let Some(entity) = resolve_binding(world, player, &track.target) else {
+        return refuse(
+            "seq_key_unbound",
+            tr!(
+                "ed-seq-tracks-key-unbound",
+                "bind this track to a scene entity before keying it"
+            ),
+        );
+    };
+    let value = read_property(world, entity, &track.property)?;
+    let (_, command) = author(world, panel, "Key sequence track", |seq, _| {
+        tracks::set_key(&mut seq.tracks[index].keys, time, value)
+    })?;
+    if command.before != command.after {
+        push(world, command);
+    }
+    Ok(())
+}
+
+fn rebind_track(
+    world: &mut World,
+    panel: &mut SeqCurvePanel,
+    index: usize,
+    binding: &str,
+) -> Result<(), EditError> {
+    let binding = binding.trim();
+    if binding.is_empty() {
+        return refuse(
+            "seq_binding_empty",
+            tr!("ed-seq-tracks-binding-empty", "binding names must not be empty"),
+        );
+    }
+    let (_, command) = author(world, panel, "Rebind sequence track", |seq, _| {
+        let Some(track) = seq.tracks.get_mut(index) else {
+            return refuse(
+                "seq_track_bad_index",
+                tr!("ed-seq-tracks-no-index", "no track at this index"),
+            );
+        };
+        if track_binding(track).is_none() {
+            return refuse(
+                "seq_track_no_binding",
+                tr!(
+                    "ed-seq-tracks-no-binding",
+                    "this track has no entity binding to replace"
+                ),
+            );
+        }
+        match &mut track.keys {
+            Channel::Audio(sections) => {
+                for section in sections {
+                    if let Some(spatial) = &mut section.spatial
+                        && matches!(
+                            spatial.source,
+                            regia_framework::sequencer::SoundSource::Binding(_)
+                        )
+                    {
+                        spatial.source =
+                            regia_framework::sequencer::SoundSource::Binding(binding.to_string());
+                    }
+                }
+            }
+            Channel::Video(sections) => {
+                for section in sections {
+                    if let Some(target) = section.target.binding_mut() {
+                        *target = binding.to_string();
+                    }
+                }
+            }
+            _ => track.target = binding.to_string(),
+        }
+        Ok(())
+    })?;
+    if command.before != command.after {
+        push(world, command);
+    }
+    Ok(())
 }
 
 /// The accessible name (and text) of a track row: the name, the kind, and its lock, mute and solo
 /// state.
 #[must_use]
 pub fn track_row_name(track: &regia_framework::sequencer::Track, soloed: bool) -> String {
-    let mut text = format!("{} ({})", track.name, track.keys.kind());
+    let mut text = tr!(
+        "ed-seq-tracks-row-name",
+        "{ $name } ({ $kind })",
+        name = track.name,
+        kind = track.keys.kind()
+    );
     for (on, word) in [
-        (track.locked, "locked"),
-        (!track.enabled, "muted"),
-        (soloed, "solo"),
+        (track.locked, tr!("ed-seq-tracks-status-locked", "locked")),
+        (!track.enabled, tr!("ed-seq-tracks-status-muted", "muted")),
+        (soloed, tr!("ed-seq-tracks-status-solo", "solo")),
     ] {
         if on {
             text.push_str(", ");
-            text.push_str(word);
+            text.push_str(&word);
         }
     }
     text
@@ -2056,6 +2254,156 @@ fn row_menu(response: &egui::Response, add: impl FnOnce(&mut egui::Ui)) {
     let _ = popup.show(add);
 }
 
+/// The authoring and timeline name columns share these commands and keyboard popup behavior.
+pub(crate) fn track_menu(
+    response: &egui::Response,
+    player: Entity,
+    i: usize,
+    track: &regia_framework::sequencer::Track,
+    soloed: bool,
+    count: usize,
+) -> Vec<TrackRowAction> {
+    let mut out = Vec::new();
+    let mut pick = |ui: &mut egui::Ui, action: TrackRowAction, salt: &str| {
+        if crate::canvas_keys::first_in_this_frame(ui, egui::Id::new(("seq_track_menu", player, i, salt))) {
+            out.push(action);
+        }
+        ui.close();
+    };
+    row_menu(response, |ui| {
+        ui.label(tr!("ed-seq-tracks-track-2", "Track { $name }", name = track.name));
+        ui.label(tr!("ed-seq-tracks-rename-track", "Rename track"));
+        let id = egui::Id::new(("seq_track_rename", player, i));
+        let mut text = ui
+            .data(|d| d.get_temp::<String>(id))
+            .unwrap_or_else(|| track.name.clone());
+        let field = ui.add_enabled(
+            !track.locked,
+            egui::TextEdit::singleline(&mut text).desired_width(ui.spacing().interact_size.x * 8.0),
+        );
+        let field = crate::a11y_audit::name(
+            field,
+            egui::WidgetType::TextEdit,
+            &tr!("ed-seq-tracks-rename-track", "Rename track"),
+        );
+        ui.data_mut(|d| d.insert_temp(id, text.clone()));
+        if field.lost_focus()
+            && ui.input(|i| i.key_pressed(egui::Key::Enter))
+            && !text.trim().is_empty()
+            && text.trim() != track.name
+        {
+            ui.data_mut(|d| d.remove::<String>(id));
+            pick(ui, TrackRowAction::Rename(i, text.trim().to_string()), "rename");
+        }
+        ui.separator();
+        if ui.button(tr!("ed-seq-tracks-duplicate", "Duplicate")).clicked() {
+            pick(ui, TrackRowAction::Duplicate(i), "duplicate");
+        }
+        if ui
+            .add_enabled(
+                !track.locked,
+                egui::Button::new(tr!("ed-seq-tracks-delete", "Delete")),
+            )
+            .clicked()
+        {
+            pick(ui, TrackRowAction::Delete(i), "delete");
+        }
+        if ui
+            .button(if track.locked {
+                tr!("ed-seq-tracks-unlock", "Unlock")
+            } else {
+                tr!("ed-seq-tracks-lock", "Lock")
+            })
+            .clicked()
+        {
+            pick(ui, TrackRowAction::Lock(i, !track.locked), "lock");
+        }
+        if ui
+            .button(if track.enabled {
+                tr!("ed-seq-tracks-mute", "Mute")
+            } else {
+                tr!("ed-seq-tracks-unmute", "Unmute")
+            })
+            .clicked()
+        {
+            pick(ui, TrackRowAction::Mute(i, track.enabled), "mute");
+        }
+        if ui
+            .button(if soloed {
+                tr!("ed-seq-tracks-unsolo", "Unsolo")
+            } else {
+                tr!("ed-seq-tracks-solo", "Solo")
+            })
+            .clicked()
+        {
+            pick(ui, TrackRowAction::Solo(i, !soloed), "solo");
+        }
+        if ui
+            .add_enabled(
+                i > 0 && !track.locked,
+                egui::Button::new(tr!("ed-seq-tracks-move-up", "Move up")),
+            )
+            .clicked()
+        {
+            pick(ui, TrackRowAction::MoveUp(i), "up");
+        }
+        if ui
+            .add_enabled(
+                i + 1 < count && !track.locked,
+                egui::Button::new(tr!("ed-seq-tracks-move-down", "Move down")),
+            )
+            .clicked()
+        {
+            pick(ui, TrackRowAction::MoveDown(i), "down");
+        }
+        if ui
+            .button(tr!("ed-seq-tracks-select-all-keys", "Select all keys"))
+            .clicked()
+        {
+            pick(ui, TrackRowAction::SelectKeys(i), "select_keys");
+        }
+
+        let property_track = matches!(
+            track.keys,
+            Channel::Float(_) | Channel::Vec3(_) | Channel::Bool(_)
+        );
+        if ui
+            .add_enabled(
+                !track.locked && property_track,
+                egui::Button::new(tr!("ed-seq-tracks-key-playhead", "Key at playhead")),
+            )
+            .on_hover_text(tr!(
+                "ed-seq-tracks-key-help",
+                "Read the bound scene property into this track at the playhead"
+            ))
+            .clicked()
+        {
+            pick(ui, TrackRowAction::Key(i), "key");
+        }
+        ui.label(tr!("ed-seq-tracks-rebind", "Rebind track"));
+        let id = egui::Id::new(("seq_track_rebind", player, i));
+        let binding = track_binding(track);
+        let mut text = ui
+            .data(|d| d.get_temp::<String>(id))
+            .unwrap_or_else(|| binding.unwrap_or_default().to_string());
+        let field = ui.add_enabled(
+            !track.locked && binding.is_some(),
+            egui::TextEdit::singleline(&mut text).desired_width(ui.spacing().interact_size.x * 8.0),
+        );
+        let field = crate::a11y_audit::name(
+            field,
+            egui::WidgetType::TextEdit,
+            &tr!("ed-seq-tracks-rebind", "Rebind track"),
+        );
+        ui.data_mut(|d| d.insert_temp(id, text.clone()));
+        if field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && !text.trim().is_empty() {
+            ui.data_mut(|d| d.remove::<String>(id));
+            pick(ui, TrackRowAction::Rebind(i, text.trim().to_string()), "rebind");
+        }
+    });
+    out
+}
+
 /// The track rows: one focusable row per track (click, Enter or Space selects it) with its menu.
 fn track_list(
     ui: &mut egui::Ui,
@@ -2063,18 +2411,32 @@ fn track_list(
     sequence: &Sequence,
     solo: &BTreeSet<String>,
     player: Entity,
+    visible: &[bool],
 ) -> Vec<TrackRowAction> {
     let mut out = Vec::new();
     if sequence.tracks.is_empty() {
         return out;
     }
-    ui.label(tr!(
-        "ed-seq-tracks-tracks",
-        "Tracks ({ $len })",
-        len = sequence.tracks.len()
-    ));
+    let shown = visible.iter().filter(|v| **v).count();
+    if shown == sequence.tracks.len() {
+        ui.label(tr!(
+            "ed-seq-tracks-tracks",
+            "Tracks ({ $len })",
+            len = sequence.tracks.len()
+        ));
+    } else {
+        ui.label(tr!(
+            "ed-seq-tracks-tracks-filtered",
+            "Tracks ({ $shown } of { $len }, filtered on the timeline)",
+            shown = shown,
+            len = sequence.tracks.len()
+        ));
+    }
     let count = sequence.tracks.len();
     for (i, track) in sequence.tracks.iter().enumerate() {
+        if !visible.get(i).copied().unwrap_or(true) {
+            continue;
+        }
         let soloed = solo.contains(&track.name);
         let name = track_row_name(track, soloed);
         let row = egui::UiBuilder::new().id(egui::Id::new(("seq_track_row", player, i)));
@@ -2084,84 +2446,7 @@ fn track_list(
         if response.clicked() && crate::canvas_keys::first_in_this_frame(ui, response.id.with("select")) {
             out.push(TrackRowAction::Select(i));
         }
-        let mut pick = |ui: &mut egui::Ui, action: TrackRowAction, salt: &str| {
-            if crate::canvas_keys::first_in_this_frame(ui, egui::Id::new(("seq_track_menu", player, i, salt)))
-            {
-                out.push(action);
-            }
-            ui.close();
-        };
-        row_menu(&response, |ui| {
-            ui.label(tr!("ed-seq-tracks-track-2", "Track { $name }", name = track.name));
-            let id = egui::Id::new(("seq_track_rename", player, i));
-            let mut text = ui
-                .data(|d| d.get_temp::<String>(id))
-                .unwrap_or_else(|| track.name.clone());
-            let field = ui.add_enabled(
-                !track.locked,
-                egui::TextEdit::singleline(&mut text).desired_width(140.0),
-            );
-            let field = crate::a11y_audit::name(
-                field,
-                egui::WidgetType::TextEdit,
-                &tr!("ed-seq-tracks-rename-track", "Rename track"),
-            );
-            ui.data_mut(|d| d.insert_temp(id, text.clone()));
-            if field.lost_focus()
-                && ui.input(|i| i.key_pressed(egui::Key::Enter))
-                && !text.trim().is_empty()
-                && text.trim() != track.name
-            {
-                ui.data_mut(|d| d.remove::<String>(id));
-                pick(ui, TrackRowAction::Rename(i, text.trim().to_string()), "rename");
-            }
-            ui.separator();
-            if ui.button(tr!("ed-seq-tracks-duplicate", "Duplicate")).clicked() {
-                pick(ui, TrackRowAction::Duplicate(i), "duplicate");
-            }
-            if ui
-                .add_enabled(
-                    !track.locked,
-                    egui::Button::new(tr!("ed-seq-tracks-delete", "Delete")),
-                )
-                .clicked()
-            {
-                pick(ui, TrackRowAction::Delete(i), "delete");
-            }
-            if ui.button(if track.locked { "Unlock" } else { "Lock" }).clicked() {
-                pick(ui, TrackRowAction::Lock(i, !track.locked), "lock");
-            }
-            if ui.button(if track.enabled { "Mute" } else { "Unmute" }).clicked() {
-                pick(ui, TrackRowAction::Mute(i, track.enabled), "mute");
-            }
-            if ui.button(if soloed { "Unsolo" } else { "Solo" }).clicked() {
-                pick(ui, TrackRowAction::Solo(i, !soloed), "solo");
-            }
-            if ui
-                .add_enabled(
-                    i > 0 && !track.locked,
-                    egui::Button::new(tr!("ed-seq-tracks-move-up", "Move up")),
-                )
-                .clicked()
-            {
-                pick(ui, TrackRowAction::MoveUp(i), "up");
-            }
-            if ui
-                .add_enabled(
-                    i + 1 < count && !track.locked,
-                    egui::Button::new(tr!("ed-seq-tracks-move-down", "Move down")),
-                )
-                .clicked()
-            {
-                pick(ui, TrackRowAction::MoveDown(i), "down");
-            }
-            if ui
-                .button(tr!("ed-seq-tracks-select-all-keys", "Select all keys"))
-                .clicked()
-            {
-                pick(ui, TrackRowAction::SelectKeys(i), "select_keys");
-            }
-        });
+        out.extend(track_menu(&response, player, i, track, soloed, count));
     }
     out
 }
@@ -2408,11 +2693,17 @@ fn quoted_guid(bytes: &[u8], mut index: usize) -> Option<QuotedGuid> {
     None
 }
 
-fn plan_binding_files(root: &Path, from: Guid, to: Guid) -> Result<Vec<PlannedFile>, EditError> {
+fn plan_binding_files(
+    root: &Path,
+    moves: &[(Guid, Guid)],
+    skip: &[PathBuf],
+) -> Result<Vec<PlannedFile>, EditError> {
     let mut paths = Vec::new();
     let mut errors = Vec::new();
     walk_binding_files(root, root, &mut paths, &mut errors);
     paths.sort();
+    let skipped = skipped_binding_files(skip);
+    paths.retain(|path| !skipped.is_skipped(path));
     let mut planned = Vec::new();
     let mut readonly = Vec::new();
     for path in paths {
@@ -2429,7 +2720,13 @@ fn plan_binding_files(root: &Path, from: Guid, to: Guid) -> Result<Vec<PlannedFi
         let Ok(text) = std::str::from_utf8(&bytes) else {
             continue;
         };
-        let (rewritten, count) = rewrite_binding_guid_text(text, from, to);
+        let mut rewritten = text.to_owned();
+        let mut count = 0usize;
+        for (from, to) in moves {
+            let (next, changed) = rewrite_binding_guid_text(&rewritten, *from, *to);
+            rewritten = next;
+            count += changed;
+        }
         if count == 0 {
             continue;
         }
@@ -2458,6 +2755,33 @@ fn plan_binding_files(root: &Path, from: Guid, to: Guid) -> Result<Vec<PlannedFi
         return refuse("prefab_create_refs_io", parts.join("; "));
     }
     Ok(planned)
+}
+
+/// The level files a binding rewrite leaves alone, compared by canonical path.
+struct SkippedBindingFiles {
+    /// The skipped files.
+    files: Vec<PathBuf>,
+    /// Their `<stem>.level.d` layer folders.
+    folders: Vec<PathBuf>,
+}
+
+impl SkippedBindingFiles {
+    fn is_skipped(&self, path: &Path) -> bool {
+        if self.files.is_empty() {
+            return false;
+        }
+        let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        self.files.contains(&path) || self.folders.iter().any(|folder| path.starts_with(folder))
+    }
+}
+
+/// `skip` canonicalized (a path that does not resolve is kept as given), with each level file's
+/// layer folder (`foo.level.ron` → `foo.level.d`).
+fn skipped_binding_files(skip: &[PathBuf]) -> SkippedBindingFiles {
+    let canonical = |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let files: Vec<PathBuf> = skip.iter().map(|path| canonical(path)).collect();
+    let folders = files.iter().map(|file| file.with_extension("d")).collect();
+    SkippedBindingFiles { files, folders }
 }
 
 fn walk_binding_files(root: &Path, dir: &Path, paths: &mut Vec<PathBuf>, errors: &mut Vec<String>) {
@@ -2664,7 +2988,19 @@ fn track_index(world: &mut World, panel: &SeqCurvePanel, params: &Value) -> Resu
             message: format!("no track named `{name}`"),
         });
     }
-    Ok(panel.track)
+    match params.get("track") {
+        None | Some(Value::Null) => Ok(panel.track),
+        Some(value) => value
+            .as_u64()
+            .and_then(|index| usize::try_from(index).ok())
+            .ok_or_else(|| EditError {
+                code: "seq_track_bad_index",
+                message: tr!(
+                    "ed-seq-tracks-index-type",
+                    "Track must be a name or a nonnegative integer index"
+                ),
+            }),
+    }
 }
 
 fn marker_index(world: &mut World, panel: &SeqCurvePanel, params: &Value) -> Result<usize, EditError> {
@@ -2706,7 +3042,13 @@ fn vec3_value(params: &Value) -> Result<Option<[f32; 3]>, RpcError> {
 fn seq_track_edit(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     let op = need_text(params, "op", "(add, remove, rename or move)")?.to_string();
     let kind = text(params, "kind").unwrap_or("").to_string();
-    with_panel(world, params, |world, panel| {
+    let mut selection = params.clone();
+    if let Some(fields) = selection.as_object_mut()
+        && fields.get("track").is_some_and(|track| !track.is_string())
+    {
+        fields.remove("track");
+    }
+    with_panel(world, &selection, |world, panel| {
         let index = if kind == "marker" {
             let edit = match op.as_str() {
                 "add" => MarkerEdit::Add {
@@ -2767,6 +3109,16 @@ fn seq_track_edit(world: &mut World, params: &Value) -> Result<Value, RpcError> 
                         }
                     }
                     add_built_track(world, panel, track, index_of(params, "at")?).map_err(rpc)?
+                }
+                "key" | "rebind" => {
+                    let index = track_index(world, panel, params).map_err(rpc)?;
+                    if op == "key" {
+                        key_track(world, panel, index).map_err(rpc)?;
+                    } else {
+                        rebind_track(world, panel, index, need_text(params, "binding", "for rebind")?)
+                            .map_err(rpc)?;
+                    }
+                    index
                 }
                 "duplicate" => {
                     let index = track_index(world, panel, params).map_err(rpc)?;
@@ -3144,7 +3496,7 @@ const TRACK_EDIT_PARAMS: &[ParamSchema] = &[
         "op",
         "string",
         true,
-        "add, remove, rename or move; tracks only: duplicate, lock, mute, solo (with `on`), select_keys, event_key.",
+        "add, remove, rename or move; tracks only: duplicate, lock, mute, solo (with `on`), select_keys, event_key, key, rebind.",
     ),
     param(
         "kind",
@@ -3154,9 +3506,9 @@ const TRACK_EDIT_PARAMS: &[ParamSchema] = &[
     ),
     param(
         "track",
-        "string",
+        "integer|string",
         false,
-        "remove, rename, move: the track name (default: the panel's track).",
+        "The track name or index (default: the panel's track), including key and rebind.",
     ),
     param(
         "name",
@@ -3169,7 +3521,7 @@ const TRACK_EDIT_PARAMS: &[ParamSchema] = &[
         "binding",
         "string",
         false,
-        "add: the binding (target, spatial emitter or video player).",
+        "add or rebind: the binding (target, spatial emitter or video player).",
     ),
     param(
         "property",
@@ -3327,6 +3679,29 @@ const KEY_PARAMS: &[ParamSchema] = &[
     ),
 ];
 
+const DROP_PARAMS: &[ParamSchema] = &[
+    PLAYER,
+    param(
+        "entity",
+        "number",
+        false,
+        "The dropped Outliner entity (give this or prefab).",
+    ),
+    param(
+        "prefab",
+        "string",
+        false,
+        "The dropped Content Browser prefab: a project-relative .prefab.ron or .variant.ron path, \
+         bound as a spawnable that appears at the drop time.",
+    ),
+    param(
+        "time",
+        "number",
+        false,
+        "The drop time, seconds (default: the playhead).",
+    ),
+];
+
 const PREVIEW_PARAMS: &[ParamSchema] = &[
     PLAYER,
     param(
@@ -3429,6 +3804,23 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                 permission: Permission::EditScene,
             },
             seq_preview as Handler,
+        ),
+        (
+            MethodSchema {
+                name: "editor.seq_drop",
+                tool: "seq_drop",
+                description: "Drop an Outliner entity or a Content Browser prefab on the sequence timeline: binds it \
+                    in the panel's player (an entity by its guid when it has one, under its name; a prefab as a \
+                    spawnable that appears at the drop time, under its file name; an entity the player already \
+                    binds keeps its binding) and keys its position, rotation and scale at the drop time, \
+                    creating the tracks. One undo entry. Refusals use the drop codes (drop_entity_not_found, \
+                    drop_asset_filter, drop_incompatible_payload) and seq_drop_bad_time.",
+                params: DROP_PARAMS,
+                result: "{ binding, created, spawnable, time, track, keys: [{ track, property, time, created }] }",
+                mutating: true,
+                permission: Permission::EditScene,
+            },
+            drop::seq_drop as Handler,
         ),
     ]
 }

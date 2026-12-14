@@ -24,6 +24,21 @@ AuthoredCollisionStatus impl Component	derive(Component)
 AuthoredCollisionStatus impl Debug	derive(Debug)
 AuthoredCollisionStatus impl Eq	derive(Eq)
 AuthoredCollisionStatus impl PartialEq	derive(PartialEq)
+BackendInfo	pub struct BackendInfo { pub name: &'static str, pub mode: &'static str, pub core_version: &'static str, pub unsupported: Vec<&'static str>, pub unsupported_hits: Vec<(&'static str, u64)> }
+BackendInfo impl Clone	derive(Clone)
+BackendInfo impl Debug	derive(Debug)
+BackendInfo impl Eq	derive(Eq)
+BackendInfo impl PartialEq	derive(PartialEq)
+BackendSnapshot	pub struct BackendSnapshot { .. }
+BackendSnapshot impl Clone	derive(Clone)
+BackendSnapshot impl Debug	derive(Debug)
+BackendSnapshotError	pub enum BackendSnapshotError { Unsupported, Failed(String) }
+BackendSnapshotError impl Clone	derive(Clone)
+BackendSnapshotError impl Debug	derive(Debug)
+BackendSnapshotError impl Display	impl Display for BackendSnapshotError
+BackendSnapshotError impl Eq	derive(Eq)
+BackendSnapshotError impl Error	impl Error for BackendSnapshotError
+BackendSnapshotError impl PartialEq	derive(PartialEq)
 BodyBudget	pub struct BodyBudget { .. }
 BodyBudget impl Debug	derive(Debug)
 BodyBudget impl Default	derive(Default)
@@ -43,11 +58,30 @@ BodyKind impl Eq	derive(Eq)
 BodyKind impl PartialEq	derive(PartialEq)
 BodyKind impl Reflect	derive(Reflect)
 BodyMarker	pub type BodyMarker = RigidBodyHandle
+BodyMassInfo	pub struct BodyMassInfo { pub mass: f32, pub center_of_mass: Vec3, pub principal_inertia: Vec3 }
+BodyMassInfo impl Clone	derive(Clone)
+BodyMassInfo impl Copy	derive(Copy)
+BodyMassInfo impl Debug	derive(Debug)
+BodyMassInfo impl PartialEq	derive(PartialEq)
 BodySample	pub struct BodySample { pub position: Vec3, pub velocity: Vec3, pub angular_velocity: Vec3, pub mass: f32, pub inertia: f32 }
 BodySample impl Clone	derive(Clone)
 BodySample impl Copy	derive(Copy)
 BodySample impl Debug	derive(Debug)
 BodySample impl PartialEq	derive(PartialEq)
+BodySlept	pub struct BodySlept { pub entity: Entity, pub step: u64 }
+BodySlept impl Clone	derive(Clone)
+BodySlept impl Copy	derive(Copy)
+BodySlept impl Debug	derive(Debug)
+BodySlept impl Eq	derive(Eq)
+BodySlept impl Message	derive(Message)
+BodySlept impl PartialEq	derive(PartialEq)
+BodyWoke	pub struct BodyWoke { pub entity: Entity, pub step: u64 }
+BodyWoke impl Clone	derive(Clone)
+BodyWoke impl Copy	derive(Copy)
+BodyWoke impl Debug	derive(Debug)
+BodyWoke impl Eq	derive(Eq)
+BodyWoke impl Message	derive(Message)
+BodyWoke impl PartialEq	derive(PartialEq)
 CharacterBody	pub struct CharacterBody { pub offset: f32, pub autostep_min_width: f32, pub autostep_include_dynamic: bool, pub min_slope_slide_angle: f32, pub slide: bool, pub mass: f32, pub ground: CharacterGround }
 CharacterBody impl Clone	derive(Clone)
 CharacterBody impl Component	derive(Component)
@@ -73,13 +107,15 @@ ClosestPointResult impl Clone	derive(Clone)
 ClosestPointResult impl Copy	derive(Copy)
 ClosestPointResult impl Debug	derive(Debug)
 ClosestPointResult impl PartialEq	derive(PartialEq)
-Collider	pub struct Collider { pub shape: ColliderShape, pub offset: Transform, pub sensor: bool, pub friction: f32, pub restitution: f32, pub density: f32, pub friction_combine: CombineRule, pub restitution_combine: CombineRule, pub layer: CollisionLayer, pub active_events: ActiveEvents, pub contact_force_threshold: f32 }
+Collider	pub struct Collider { pub shape: ColliderShape, pub offset: Transform, pub sensor: bool, pub role: ColliderRole, pub query_shape: Option<ColliderShape>, pub friction: f32, pub restitution: f32, pub density: f32, pub friction_combine: CombineRule, pub restitution_combine: CombineRule, pub layer: CollisionLayer, pub active_events: ActiveEvents, pub contact_force_threshold: f32 }
 Collider impl Clone	derive(Clone)
 Collider impl Component	derive(Component)
 Collider impl Debug	derive(Debug)
 Collider impl Default	impl Default for Collider
 Collider impl PartialEq	derive(PartialEq)
 Collider impl Reflect	derive(Reflect)
+Collider::effective_role	pub fn effective_role(&self) -> Option<ColliderRole>
+Collider::sim_grid_heightfield	pub fn sim_grid_heightfield(_: usize, _: usize, _: Vec<f32>, _: f32) -> Option<Self>
 ColliderHandle	pub struct ColliderHandle { pub raw: u32, pub generation: u32 }
 ColliderHandle impl Clone	derive(Clone)
 ColliderHandle impl Component	derive(Component)
@@ -88,6 +124,14 @@ ColliderHandle impl Debug	derive(Debug)
 ColliderHandle::from_rapier	pub fn from_rapier(_: rapier3d::geometry::ColliderHandle) -> Self
 ColliderHandle::from_raw	pub fn from_raw(_: u32) -> Self
 ColliderHandle::to_handle	pub fn to_handle(&self) -> rapier3d::geometry::ColliderHandle
+ColliderRole	pub enum ColliderRole { Solid, Sensor, QueryOnly }
+ColliderRole impl Clone	derive(Clone)
+ColliderRole impl Copy	derive(Copy)
+ColliderRole impl Debug	derive(Debug)
+ColliderRole impl Default	derive(Default)
+ColliderRole impl Eq	derive(Eq)
+ColliderRole impl PartialEq	derive(PartialEq)
+ColliderRole impl Reflect	derive(Reflect)
 ColliderShape	pub enum ColliderShape { Box { half_extents: Vec3 }, Sphere { radius: f32 }, Capsule { half_height: f32, radius: f32, axis: ShapeAxis }, Cylinder { half_height: f32, radius: f32, axis: ShapeAxis }, Cone { half_height: f32, radius: f32, axis: ShapeAxis }, ConvexHull { points: Vec<Vec3> }, TriMesh { vertices: Vec<Vec3>, indices: Vec<[u32; 3]> }, HeightField { nx: usize, nz: usize, heights: Vec<f32>, scale: Vec3 }, Compound { shapes: Vec<(Transform, ColliderShape)> } }
 ColliderShape impl Clone	derive(Clone)
 ColliderShape impl Component	derive(Component)
@@ -96,7 +140,7 @@ ColliderShape impl Default	impl Default for ColliderShape
 ColliderShape impl PartialEq	derive(PartialEq)
 ColliderShape impl Reflect	derive(Reflect)
 ColliderShape::trimesh_from_triangles	pub fn trimesh_from_triangles(_: &[[f32; 3]], _: &[u32]) -> Option<Self>
-CollisionEnded	pub struct CollisionEnded { pub entity_a: Entity, pub entity_b: Entity }
+CollisionEnded	pub struct CollisionEnded { pub entity_a: Entity, pub entity_b: Entity, pub step: u64, pub seq: u32 }
 CollisionEnded impl Clone	derive(Clone)
 CollisionEnded impl Copy	derive(Copy)
 CollisionEnded impl Debug	derive(Debug)
@@ -112,7 +156,7 @@ CollisionLayer impl Eq	derive(Eq)
 CollisionLayer impl PartialEq	derive(PartialEq)
 CollisionLayer impl Reflect	derive(Reflect)
 CollisionLayer::new	pub fn new(_: u16) -> Self
-CollisionStarted	pub struct CollisionStarted { pub entity_a: Entity, pub entity_b: Entity }
+CollisionStarted	pub struct CollisionStarted { pub entity_a: Entity, pub entity_b: Entity, pub step: u64, pub seq: u32, pub closing_speed: f32 }
 CollisionStarted impl Clone	derive(Clone)
 CollisionStarted impl Copy	derive(Copy)
 CollisionStarted impl Debug	derive(Debug)
@@ -129,7 +173,7 @@ CombineRule impl PartialEq	derive(PartialEq)
 CombineRule impl Reflect	derive(Reflect)
 CombineRule impl Serialize	derive(Serialize)
 CombineRule::to_rapier	pub fn to_rapier(self) -> rapier3d::dynamics::CoefficientCombineRule
-ContactForce	pub struct ContactForce { pub entity_a: Entity, pub entity_b: Entity, pub total_force: f32 }
+ContactForce	pub struct ContactForce { pub entity_a: Entity, pub entity_b: Entity, pub total_force: f32, pub step: u64, pub seq: u32 }
 ContactForce impl Clone	derive(Clone)
 ContactForce impl Copy	derive(Copy)
 ContactForce impl Debug	derive(Debug)
@@ -159,6 +203,13 @@ DebrisTag impl Component	derive(Component)
 DebrisTag impl Debug	derive(Debug)
 DebrisTag impl Default	derive(Default)
 DebrisTag impl Reflect	derive(Reflect)
+EventLog	pub struct EventLog { .. }
+EventLog impl Clone	derive(Clone)
+EventLog impl Debug	derive(Debug)
+EventLog impl Default	impl Default for EventLog
+EventLog::dropped_through_step	pub fn dropped_through_step(&self) -> u64
+EventLog::events_last_frame	pub fn events_last_frame(&self) -> u64
+EventLog::recent	pub fn recent(&self) -> impl DoubleEndedIterator<Item = &LoggedEvent> + ExactSizeIterator
 ExternalForce	pub struct ExternalForce { pub force: Vec3, pub torque: Vec3 }
 ExternalForce impl Clone	derive(Clone)
 ExternalForce impl Component	derive(Component)
@@ -225,6 +276,19 @@ FieldVolume impl Default	derive(Default)
 FieldVolume impl PartialEq	derive(PartialEq)
 FieldVolume impl Reflect	derive(Reflect)
 FieldVolume::contains	pub fn contains(&self, _: &FieldPose, _: Vec3) -> bool
+FloorHit	pub struct FloorHit { pub height: f32, pub entity: Entity, pub normal: Vec3 }
+FloorHit impl Clone	derive(Clone)
+FloorHit impl Copy	derive(Copy)
+FloorHit impl Debug	derive(Debug)
+FloorHit impl PartialEq	derive(PartialEq)
+FloorMap	pub struct FloorMap { .. }
+FloorMap impl Clone	derive(Clone)
+FloorMap impl Debug	impl Debug for FloorMap
+FloorMap impl Default	derive(Default)
+FloorMap::floor_hit	pub fn floor_hit(&self, _: f32, _: f32, _: f32) -> Option<FloorHit>
+FloorMap::floor_under	pub fn floor_under(&self, _: f32, _: f32, _: f32) -> Option<f32>
+FloorMap::is_empty	pub fn is_empty(&self) -> bool
+FloorMap::len	pub fn len(&self) -> usize
 ForceField	pub struct ForceField { pub kind: FieldKind, pub volume: FieldVolume, pub mode: FieldMode, pub mask: u32, pub enabled: bool, pub priority: i32 }
 ForceField impl Clone	derive(Clone)
 ForceField impl Component	derive(Component)
@@ -256,7 +320,7 @@ JointBreakTorque impl Debug	derive(Debug)
 JointBreakTorque impl Default	derive(Default)
 JointBreakTorque impl PartialEq	derive(PartialEq)
 JointBreakTorque impl Reflect	derive(Reflect)
-JointBroken	pub struct JointBroken { pub entity: Entity, pub connected: Entity }
+JointBroken	pub struct JointBroken { pub entity: Entity, pub connected: Entity, pub step: u64, pub seq: u32 }
 JointBroken impl Clone	derive(Clone)
 JointBroken impl Copy	derive(Copy)
 JointBroken impl Debug	derive(Debug)
@@ -331,6 +395,11 @@ LockedAxes impl PartialEq	derive(PartialEq)
 LockedAxes impl Reflect	derive(Reflect)
 LockedAxes::FREE	pub const FREE: Self
 LockedAxes::to_rapier	pub fn to_rapier(self) -> rapier3d::dynamics::LockedAxes
+LoggedEvent	pub struct LoggedEvent { pub event: PhysicsEvent, pub impulse: Option<f32> }
+LoggedEvent impl Clone	derive(Clone)
+LoggedEvent impl Copy	derive(Copy)
+LoggedEvent impl Debug	derive(Debug)
+LoggedEvent impl PartialEq	derive(PartialEq)
 MAX_LAYERS	pub const MAX_LAYERS: usize
 Mass	pub enum Mass { Auto, Explicit { mass: f32, center_of_mass: Vec3, principal_inertia: Vec3 } }
 Mass impl Clone	derive(Clone)
@@ -374,6 +443,17 @@ ParentedBodyWarnings impl Resource	derive(Resource)
 ParentedBodyWarnings.entries	pub entries: Vec<ParentedBodyWarning>
 ParentedBodyWarnings::clear	pub fn clear(&mut self)
 ParentedBodyWarnings::count	pub fn count(&self) -> usize
+PhysicsEvent	pub enum PhysicsEvent { CollisionStarted(CollisionStarted), CollisionEnded(CollisionEnded), TriggerEnter(TriggerEnter), TriggerExit(TriggerExit), ContactForce(ContactForce), JointBroken(JointBroken) }
+PhysicsEvent impl Clone	derive(Clone)
+PhysicsEvent impl Copy	derive(Copy)
+PhysicsEvent impl Debug	derive(Debug)
+PhysicsEvent impl Message	derive(Message)
+PhysicsEvent impl PartialEq	derive(PartialEq)
+PhysicsEvent::KIND_NAMES	pub const KIND_NAMES: [&'static str; 6]
+PhysicsEvent::entities	pub fn entities(&self) -> (Entity, Entity)
+PhysicsEvent::kind_name	pub fn kind_name(&self) -> &'static str
+PhysicsEvent::seq	pub fn seq(&self) -> u32
+PhysicsEvent::step	pub fn step(&self) -> u64
 PhysicsLayers	pub struct PhysicsLayers { pub names: Vec<String>, pub collision_rows: [u32; MAX_LAYERS], pub query_rows: [u32; MAX_LAYERS] }
 PhysicsLayers impl Clone	derive(Clone)
 PhysicsLayers impl Debug	derive(Debug)
@@ -431,6 +511,14 @@ PhysicsPose impl Clone	derive(Clone)
 PhysicsPose impl Component	derive(Component)
 PhysicsPose impl Copy	derive(Copy)
 PhysicsPose impl Debug	derive(Debug)
+PhysicsPostUpdateWriters	pub struct PhysicsPostUpdateWriters;
+PhysicsPostUpdateWriters impl Clone	derive(Clone)
+PhysicsPostUpdateWriters impl Copy	derive(Copy)
+PhysicsPostUpdateWriters impl Debug	derive(Debug)
+PhysicsPostUpdateWriters impl Eq	derive(Eq)
+PhysicsPostUpdateWriters impl Hash	derive(Hash)
+PhysicsPostUpdateWriters impl PartialEq	derive(PartialEq)
+PhysicsPostUpdateWriters impl SystemSet	derive(SystemSet)
 PhysicsQuery	pub struct PhysicsQuery<'w> { .. }
 PhysicsQuery impl SystemParam	derive(SystemParam)
 PhysicsQuery::closest_point	pub fn closest_point(&self, _: Vec3, _: f32, _: QueryFilter<'_>) -> Option<ClosestPointResult>
@@ -439,7 +527,7 @@ PhysicsQuery::point_velocity	pub fn point_velocity(&self, _: Entity, _: Vec3) ->
 PhysicsQuery::raycast	pub fn raycast(&self, _: Vec3, _: Vec3, _: f32, _: QueryFilter<'_>) -> Option<RaycastHit>
 PhysicsQuery::raycast_all	pub fn raycast_all(&self, _: Vec3, _: Vec3, _: f32, _: QueryFilter<'_>) -> Vec<RaycastHit>
 PhysicsQuery::shapecast	pub fn shapecast(&self, _: &ColliderShape, _: Transform, _: Vec3, _: f32, _: QueryFilter<'_>) -> Option<ShapeCastHitInfo>
-PhysicsSettings	pub struct PhysicsSettings { pub gravity: Vec3, pub max_debris_bodies: u32, pub fixed_hz: f64, pub solver_iterations: usize, pub ccd_substeps: usize }
+PhysicsSettings	pub struct PhysicsSettings { pub gravity: Vec3, pub max_debris_bodies: u32, pub fixed_hz: f64, pub solver_iterations: usize, pub ccd_substeps: usize, pub step_policy: Option<StepPolicy> }
 PhysicsSettings impl Clone	derive(Clone)
 PhysicsSettings impl Debug	derive(Debug)
 PhysicsSettings impl Default	impl Default for PhysicsSettings
@@ -452,7 +540,7 @@ PhysicsSpawnOrderError impl Display	impl Display for PhysicsSpawnOrderError
 PhysicsSpawnOrderError impl Eq	derive(Eq)
 PhysicsSpawnOrderError impl Error	impl Error for PhysicsSpawnOrderError
 PhysicsSpawnOrderError impl PartialEq	derive(PartialEq)
-PhysicsStats	pub struct PhysicsStats { pub bodies: usize, pub dynamic: usize, pub kinematic: usize, pub fixed: usize, pub awake_dynamic: usize, pub sleeping_dynamic: usize, pub ccd_bodies: usize, pub colliders: usize, pub sensors: usize, pub joints: usize, pub contact_pairs: usize, pub steps: u64, pub last_step_ms: f64, pub non_finite_inputs: u64 }
+PhysicsStats	pub struct PhysicsStats { pub bodies: usize, pub dynamic: usize, pub kinematic: usize, pub fixed: usize, pub awake_dynamic: usize, pub sleeping_dynamic: usize, pub ccd_bodies: usize, pub colliders: usize, pub sensors: usize, pub joints: usize, pub contact_pairs: usize, pub steps: u64, pub last_step_ms: f64, pub non_finite_inputs: u64, pub query_only_shapes: usize, pub complex_query_shapes: usize, pub events_last_frame: u64 }
 PhysicsStats impl Clone	derive(Clone)
 PhysicsStats impl Copy	derive(Copy)
 PhysicsStats impl Debug	derive(Debug)
@@ -467,8 +555,14 @@ PhysicsStep impl Hash	derive(Hash)
 PhysicsStep impl PartialEq	derive(PartialEq)
 PhysicsStep impl SystemSet	derive(SystemSet)
 PhysicsWorld	pub struct PhysicsWorld { .. }
+PhysicsWorld impl BodyOps	impl BodyOps for PhysicsWorld
 PhysicsWorld impl Default	impl Default for PhysicsWorld
+PhysicsWorld impl EventSource	impl EventSource for PhysicsWorld
+PhysicsWorld impl JointOps	impl JointOps for PhysicsWorld
+PhysicsWorld impl QueryOps	impl QueryOps for PhysicsWorld
 PhysicsWorld impl Resource	derive(Resource)
+PhysicsWorld impl ShapeOps	impl ShapeOps for PhysicsWorld
+PhysicsWorld impl WorldBackend	impl WorldBackend for PhysicsWorld
 PhysicsWorld.accumulator	pub accumulator: f64
 PhysicsWorld.bodies	pub bodies: RigidBodySet
 PhysicsWorld.broad_phase	pub broad_phase: BroadPhaseBvh
@@ -480,15 +574,25 @@ PhysicsWorld.multibody_joints	pub multibody_joints: MultibodyJointSet
 PhysicsWorld.narrow_phase	pub narrow_phase: NarrowPhase
 PhysicsWorld.pipeline	pub pipeline: PhysicsPipeline
 PhysicsWorld.soft_bodies	pub soft_bodies: SoftBodySet
+PhysicsWorld::backend_info	pub fn backend_info(&self) -> BackendInfo
+PhysicsWorld::backend_state_hash	pub fn backend_state_hash(&self) -> Option<u64>
+PhysicsWorld::body_mass_info	pub fn body_mass_info(&self, _: Entity) -> Option<BodyMassInfo>
 PhysicsWorld::entity_of_body	pub fn entity_of_body(&self, _: RigidBodyHandle) -> Option<Entity>
 PhysicsWorld::entity_of_collider	pub fn entity_of_collider(&self, _: ColliderHandle) -> Option<Entity>
+PhysicsWorld::event_log	pub fn event_log(&self) -> &crate::events::EventLog
 PhysicsWorld::fixed_elapsed_secs	pub fn fixed_elapsed_secs(&self) -> f64
+PhysicsWorld::floor_map	pub fn floor_map(&self) -> FloorMap
+PhysicsWorld::has_query_shape	pub fn has_query_shape(&self, _: Entity) -> bool
+PhysicsWorld::is_query_only	pub fn is_query_only(&self, _: Entity) -> bool
 PhysicsWorld::query_pipeline	pub fn query_pipeline<'a>(&'a self, _: QueryFilter<'a>) -> QueryPipeline<'a>
 PhysicsWorld::query_pipeline_mut	pub fn query_pipeline_mut<'a>(&'a mut self, _: QueryFilter<'a>) -> QueryPipelineMut<'a>
 PhysicsWorld::remove_body	pub fn remove_body(&mut self, _: RigidBodyHandle)
 PhysicsWorld::remove_collider	pub fn remove_collider(&mut self, _: ColliderHandle)
+PhysicsWorld::restore_backend_state	pub fn restore_backend_state(&mut self, _: &BackendSnapshot) -> Result<(), BackendSnapshotError>
+PhysicsWorld::save_backend_state	pub fn save_backend_state(&self) -> Result<BackendSnapshot, BackendSnapshotError>
 PhysicsWorld::state_digest	pub fn state_digest(&self) -> u64
 PhysicsWorld::stats	pub fn stats(&self) -> PhysicsStats
+PhysicsWorld::step_count	pub fn step_count(&self) -> u64
 PreviousPhysicsPose	pub struct PreviousPhysicsPose { pub translation: Vec3, pub rotation: Quat }
 PreviousPhysicsPose impl Clone	derive(Clone)
 PreviousPhysicsPose impl Component	derive(Component)
@@ -499,15 +603,25 @@ QueryFilter impl Default	derive(Default)
 QueryFilter::exclude_entities	impl<'a> QueryFilter<'a>: pub fn exclude_entities(mut self, _: &'a[Entity]) -> Self
 QueryFilter::exclude_sensors	impl<'a> QueryFilter<'a>: pub fn exclude_sensors(mut self) -> Self
 QueryFilter::from_layer	impl<'a> QueryFilter<'a>: pub fn from_layer(mut self, _: CollisionLayer) -> Self
+QueryFilter::geometry	impl<'a> QueryFilter<'a>: pub fn geometry(mut self, _: QueryGeometry) -> Self
+QueryFilter::is_complex	impl<'a> QueryFilter<'a>: pub fn is_complex(&self) -> bool
 QueryFilter::layers	impl<'a> QueryFilter<'a>: pub fn layers(mut self, _: u32) -> Self
 QueryFilter::new	impl<'a> QueryFilter<'a>: pub const fn new() -> Self
 QueryFilter::predicate	impl<'a> QueryFilter<'a>: pub fn predicate(mut self, _: &'a dyn Fn(Entity) -> bool) -> Self
+QueryGeometry	pub enum QueryGeometry { Simple, Complex }
+QueryGeometry impl Clone	derive(Clone)
+QueryGeometry impl Copy	derive(Copy)
+QueryGeometry impl Debug	derive(Debug)
+QueryGeometry impl Default	derive(Default)
+QueryGeometry impl Eq	derive(Eq)
+QueryGeometry impl PartialEq	derive(PartialEq)
+RECENT_EVENT_CAPACITY	pub const RECENT_EVENT_CAPACITY: usize
 RaycastHit	pub struct RaycastHit { pub entity: Entity, pub point: Vec3, pub normal: Vec3, pub distance: f32 }
 RaycastHit impl Clone	derive(Clone)
 RaycastHit impl Copy	derive(Copy)
 RaycastHit impl Debug	derive(Debug)
 RaycastHit impl PartialEq	derive(PartialEq)
-RigidBody	pub struct RigidBody { pub kind: BodyKind, pub linear_damping: f32, pub angular_damping: f32, pub gravity_scale: f32, pub ccd: bool, pub can_sleep: bool, pub locked_axes: LockedAxes, pub dominance_group: i8 }
+RigidBody	pub struct RigidBody { pub kind: BodyKind, pub linear_damping: f32, pub angular_damping: f32, pub gravity_scale: f32, pub ccd: bool, pub can_sleep: bool, pub locked_axes: LockedAxes, pub dominance_group: i8, pub start_asleep: bool }
 RigidBody impl Clone	derive(Clone)
 RigidBody impl Component	derive(Component)
 RigidBody impl Debug	derive(Debug)
@@ -547,6 +661,20 @@ ShapeCastHitInfo impl Clone	derive(Clone)
 ShapeCastHitInfo impl Copy	derive(Copy)
 ShapeCastHitInfo impl Debug	derive(Debug)
 ShapeCastHitInfo impl PartialEq	derive(PartialEq)
+SleepEventLog	pub struct SleepEventLog { .. }
+SleepEventLog impl Clone	derive(Clone)
+SleepEventLog impl Debug	derive(Debug)
+SleepEventLog impl Default	derive(Default)
+SleepEventLog impl Resource	derive(Resource)
+SleepEventLog::CAPACITY	pub const CAPACITY: usize
+SleepEventLog::dropped	pub fn dropped(&self) -> u64
+SleepEventLog::since	pub fn since(&self, _: u64) -> impl Iterator<Item = &SleepLogEntry>
+SleepLogEntry	pub struct SleepLogEntry { pub entity: Entity, pub step: u64, pub slept: bool }
+SleepLogEntry impl Clone	derive(Clone)
+SleepLogEntry impl Copy	derive(Copy)
+SleepLogEntry impl Debug	derive(Debug)
+SleepLogEntry impl Eq	derive(Eq)
+SleepLogEntry impl PartialEq	derive(PartialEq)
 SpawnConfig	pub struct SpawnConfig<'a> { pub chunks: &'a[ChunkDesc], pub origin: Vec3, pub impulse_strength: f32 }
 SpawnResult	pub struct SpawnResult { pub spawned: u32, pub skipped: u32, pub evicted: Vec<Entity> }
 SpawnResult impl Clone	derive(Clone)
@@ -619,13 +747,13 @@ ToiResult impl Clone	derive(Clone)
 ToiResult impl Copy	derive(Copy)
 ToiResult impl Debug	derive(Debug)
 ToiResult impl PartialEq	derive(PartialEq)
-TriggerEnter	pub struct TriggerEnter { pub trigger: Entity, pub other: Entity }
+TriggerEnter	pub struct TriggerEnter { pub trigger: Entity, pub other: Entity, pub step: u64, pub seq: u32 }
 TriggerEnter impl Clone	derive(Clone)
 TriggerEnter impl Copy	derive(Copy)
 TriggerEnter impl Debug	derive(Debug)
 TriggerEnter impl Message	derive(Message)
 TriggerEnter impl PartialEq	derive(PartialEq)
-TriggerExit	pub struct TriggerExit { pub trigger: Entity, pub other: Entity }
+TriggerExit	pub struct TriggerExit { pub trigger: Entity, pub other: Entity, pub step: u64, pub seq: u32 }
 TriggerExit impl Clone	derive(Clone)
 TriggerExit impl Copy	derive(Copy)
 TriggerExit impl Debug	derive(Debug)
@@ -891,6 +1019,42 @@ authored_collision::kind_counts	pub fn kind_counts(_: &CookedCollisionSet) -> [(
 authored_collision::load_authored_collision	pub fn load_authored_collision(_: &mut AssetServer, _: &str) -> Result<Option<CookedCollisionSet>, (&'static str, String)>
 authored_collision::shape_from_cooked	pub fn shape_from_cooked(_: &CookedCollisionShape, _: bool) -> (Transform, ColliderShape, bool)
 capsule_has_headroom	pub fn capsule_has_headroom(_: &PhysicsWorld, _: f32, _: f32, _: Vec3, _: f32, _: f32, _: Option<rapier3d::dynamics::RigidBodyHandle>) -> bool
+capture	#[cfg(feature = "capture")] pub mod capture
+capture::BodyRecord	#[cfg(feature = "capture")] pub use regia_phys_core::capture::BodyRecord
+capture::CONTACT_RECORD_POINTS	#[cfg(feature = "capture")] pub use regia_phys_core::capture::CONTACT_RECORD_POINTS
+capture::CaptureChannels	#[cfg(feature = "capture")] pub use regia_phys_core::capture::CaptureChannels
+capture::CharacterMoveRecord	#[cfg(feature = "capture")] pub use regia_phys_core::capture::CharacterMoveRecord
+capture::ContactPointRecord	#[cfg(feature = "capture")] pub use regia_phys_core::capture::ContactPointRecord
+capture::ContactRecord	#[cfg(feature = "capture")] pub use regia_phys_core::capture::ContactRecord
+capture::FilterRecord	#[cfg(feature = "capture")] pub use regia_phys_core::capture::FilterRecord
+capture::JointRecord	#[cfg(feature = "capture")] pub use regia_phys_core::capture::JointRecord
+capture::PhysicsCapture	#[cfg(feature = "capture")] pub struct PhysicsCapture { .. }
+capture::PhysicsCapture impl Debug	#[cfg(feature = "capture")] impl Debug for PhysicsCapture
+capture::PhysicsCapture impl Default	#[cfg(feature = "capture")] impl Default for PhysicsCapture
+capture::PhysicsCapture impl Resource	#[cfg(feature = "capture")] derive(Resource)
+capture::PhysicsCapture::attach	#[cfg(feature = "capture")] pub fn attach(&mut self, _: Box<dyn StepObserver>)
+capture::PhysicsCapture::channels	#[cfg(feature = "capture")] pub fn channels(&self) -> CaptureChannels
+capture::PhysicsCapture::detach	#[cfg(feature = "capture")] pub fn detach(&mut self)
+capture::PhysicsCapture::is_attached	#[cfg(feature = "capture")] pub fn is_attached(&self) -> bool
+capture::ProxyRecord	#[cfg(feature = "capture")] pub use regia_phys_core::capture::ProxyRecord
+capture::QueryHitRecord	#[cfg(feature = "capture")] pub use regia_phys_core::capture::QueryHitRecord
+capture::QueryKind	#[cfg(feature = "capture")] pub use regia_phys_core::capture::QueryKind
+capture::QueryRecord	#[cfg(feature = "capture")] pub use regia_phys_core::capture::QueryRecord
+capture::RAPIER_SUPPORTED	#[cfg(feature = "capture")] pub const RAPIER_SUPPORTED: CaptureChannels
+capture::Records	#[cfg(feature = "capture")] pub use regia_phys_core::capture::Records
+capture::ShapeRecord	#[cfg(feature = "capture")] pub use regia_phys_core::capture::ShapeRecord
+capture::Shapes	#[cfg(feature = "capture")] pub use regia_phys_core::capture::Shapes
+capture::StepInfo	#[cfg(feature = "capture")] pub use regia_phys_core::capture::StepInfo
+capture::StepObserver	#[cfg(feature = "capture")] pub use regia_phys_core::capture::StepObserver
+capture::StepSource	#[cfg(feature = "capture")] pub use regia_phys_core::capture::StepSource
+capture::StepView	#[cfg(feature = "capture")] pub use regia_phys_core::capture::StepView
+capture::UserDraw	#[cfg(feature = "capture")] pub use regia_phys_core::capture::UserDraw
+capture::UserShape	#[cfg(feature = "capture")] pub use regia_phys_core::capture::UserShape
+capture::draw_arrow	#[cfg(feature = "capture")] pub fn draw_arrow(_: &str, _: [f32; 4], _: Option<Entity>, _: Vec3, _: Vec3)
+capture::draw_box	#[cfg(feature = "capture")] pub fn draw_box(_: &str, _: [f32; 4], _: Option<Entity>, _: Vec3, _: Vec3, _: Quat)
+capture::draw_line	#[cfg(feature = "capture")] pub fn draw_line(_: &str, _: [f32; 4], _: Option<Entity>, _: Vec3, _: Vec3)
+capture::draw_sphere	#[cfg(feature = "capture")] pub fn draw_sphere(_: &str, _: [f32; 4], _: Option<Entity>, _: Vec3, _: f32)
+capture::draw_text	#[cfg(feature = "capture")] pub fn draw_text(_: &str, _: [f32; 4], _: Option<Entity>, _: Vec3, _: &str)
 ccd	pub mod ccd
 ccd::ConvexDistance	pub use ConvexDistance
 ccd::ConvexInput	pub use ConvexInput
@@ -913,6 +1077,7 @@ character::capsule_has_headroom	pub use capsule_has_headroom
 character::move_anchored_character	pub fn move_anchored_character(_: &mut PhysicsWorld, _: &CharacterBody, _: f32, _: f32, _: (Vec3, Quat), _: Vec3, _: f32, _: f32, _: f32, _: Option<rapier3d::dynamics::RigidBodyHandle>, _: f32, _: f32) -> CharacterMove
 character::move_character	pub use move_character
 check_joint_breaks	pub fn check_joint_breaks(_: Res<FixedTime>, _: Res<crate::world::PhysicsSettings>, _: ResMut<PhysicsWorld>, _: Query<(Entity, &'static Joint, Option<&'static JointBreakTorque>)>, _: Commands)
+close_physics_event_frame	pub fn close_physics_event_frame(_: Option<ResMut<crate::world::PhysicsWorld>>)
 cloth	pub mod cloth
 cloth::ATTACHMENT_SPEED_MAX	pub const ATTACHMENT_SPEED_MAX: f32
 cloth::ClothAsset	pub struct ClothAsset { pub name: String, pub proxies: Vec<String>, pub lods: Vec<ClothLod>, pub dirty: bool }
@@ -1616,6 +1781,7 @@ cloth::maps::Falloff impl Deserialize	derive(Deserialize)
 cloth::maps::Falloff impl Eq	derive(Eq)
 cloth::maps::Falloff impl PartialEq	derive(PartialEq)
 cloth::maps::Falloff impl Serialize	derive(Serialize)
+cloth::maps::Falloff::weight	pub fn weight(self, _: f32) -> f32
 cloth::maps::MapEdit	pub use cloth::MapEdit
 cloth::maps::REACH_UNSET	pub const REACH_UNSET: f32
 cloth::maps::apply_map_edit	pub use cloth::apply_map_edit
@@ -1668,6 +1834,7 @@ components::CharacterBody	pub use CharacterBody
 components::CharacterGround	pub use CharacterGround
 components::Collider	pub use Collider
 components::ColliderHandle	pub use ColliderHandle
+components::ColliderRole	pub use ColliderRole
 components::ColliderShape	pub use ColliderShape
 components::CollisionLayer	pub use CollisionLayer
 components::CombineRule	pub use CombineRule
@@ -2417,12 +2584,21 @@ destruction::write_back_destruction	pub fn write_back_destruction(_: Res<Destruc
 destruction::write_back_free_roots	pub fn write_back_free_roots(_: Res<Destruction>, _: Option<Res<PhysicsWorld>>, _: Query<(&DestructibleRoot, &mut Transform), Without<DestructionChunk>>)
 enforce_body_budget	pub fn enforce_body_budget(_: Res<PhysicsSettings>, _: ResMut<BodyBudget>, _: Option<ResMut<PhysicsWorld>>, _: Query<&RigidBodyHandle, With<DebrisTag>>, _: Commands)
 events	pub mod events
+events::BodySlept	pub use BodySlept
+events::BodyWoke	pub use BodyWoke
 events::CollisionEnded	pub use CollisionEnded
 events::CollisionStarted	pub use CollisionStarted
 events::ContactForce	pub use ContactForce
+events::EventLog	pub use EventLog
 events::JointBroken	pub use JointBroken
+events::LoggedEvent	pub use LoggedEvent
+events::PhysicsEvent	pub use PhysicsEvent
+events::RECENT_EVENT_CAPACITY	pub use RECENT_EVENT_CAPACITY
+events::SleepEventLog	pub use SleepEventLog
+events::SleepLogEntry	pub use SleepLogEntry
 events::TriggerEnter	pub use TriggerEnter
 events::TriggerExit	pub use TriggerExit
+events::close_physics_event_frame	pub use close_physics_event_frame
 fields	pub mod fields
 fields::BodySample	pub use BodySample
 fields::Falloff	pub use Falloff
@@ -2442,7 +2618,10 @@ fields::field_pose	pub fn field_pose(_: Option<&GlobalTransform>, _: Option<&Tra
 fields::localize_under_parent	pub use localize_under_parent
 fields::probe_fields	pub use probe_fields
 fields::world_field_pose	pub use world_field_pose
-flush_physics_events	pub fn flush_physics_events(_: ResMut<PhysicsWorld>, _: ResMut<Messages<CollisionStarted>>, _: ResMut<Messages<CollisionEnded>>, _: ResMut<Messages<TriggerEnter>>, _: ResMut<Messages<TriggerExit>>, _: ResMut<Messages<ContactForce>>, _: ResMut<Messages<JointBroken>>)
+floor_map	pub mod floor_map
+floor_map::FloorHit	pub use FloorHit
+floor_map::FloorMap	pub use FloorMap
+flush_physics_events	pub fn flush_physics_events(_: ResMut<PhysicsWorld>, _: Res<FixedTime>, _: ResMut<Messages<PhysicsEvent>>, _: ResMut<Messages<CollisionStarted>>, _: ResMut<Messages<CollisionEnded>>, _: ResMut<Messages<TriggerEnter>>, _: ResMut<Messages<TriggerExit>>, _: ResMut<Messages<ContactForce>>, _: ResMut<Messages<JointBroken>>, _: SleepMessages)
 hover	pub mod hover
 hover::HoverConfig	pub struct HoverConfig { pub chassis_half_extents: Vec3, pub chassis_mass: f32, pub center_of_mass: Vec3, pub thrusters: Vec<Vec3>, pub hover_height: f32, pub stiffness: f32, pub damping: f32, pub max_thruster_force: f32, pub max_drive_force: f32, pub max_brake_force: f32, pub max_yaw_torque: f32, pub lateral_grip: f32, pub angular_damping: f32, pub ground_layers: Option<u32>, pub query_layer: Option<u16> }
 hover::HoverConfig impl Clone	derive(Clone)
@@ -2775,14 +2954,136 @@ platformer2d::move_platformer_actors	pub fn move_platformer_actors(_: Res<FixedT
 platformer2d::move_platformer_solids	pub fn move_platformer_solids(_: Res<FixedTime>, _: ResMut<PlatformerWorld>, _: Query<(&Solid, &PlatformerSolid, &mut Transform)>)
 platformer2d::park_platformer_bodies	pub fn park_platformer_bodies(_: ResMut<PlatformerWorld>, _: Query<Entity, (With<Actor>, With<LayerParked>)>, _: Query<Entity, (With<Solid>, With<LayerParked>)>)
 platformer2d::register_platformer_bodies	pub fn register_platformer_bodies(_: Commands, _: ResMut<PlatformerWorld>, _: Query<(Entity, &PlatformerActor, &Transform), (Without<Actor>, Without<LayerParked>)>, _: Query<(Entity, &PlatformerSolid, &Transform), (Without<Solid>, Without<LayerParked>)>, _: (Query<&Actor>, Query<&Solid>), _: Local<(HashMap<Entity, Actor>, HashMap<Entity, Solid>)>, _: (Option<Res<regia_ecs::spawn_order::SpawnOrder<PlatformerActor>>>, Option<Res<regia_ecs::spawn_order::SpawnOrder<PlatformerSolid>>>))
+prediction	pub mod prediction
+prediction::PhysicsPrediction	pub struct PhysicsPrediction { .. }
+prediction::PhysicsPrediction impl Resource	derive(Resource)
+prediction::PhysicsPrediction.world	pub world: World
+prediction::PhysicsPrediction::advance_presentation	pub fn advance_presentation(&mut self, _: f32)
+prediction::PhysicsPrediction::bind	pub fn bind(&mut self, _: Entity, _: BodyId) -> Result<(), PredictionFacadeError>
+prediction::PhysicsPrediction::bindings	pub fn bindings(&self) -> &[(Entity, BodyId)]
+prediction::PhysicsPrediction::body_of	pub fn body_of(&self, _: Entity) -> Option<BodyId>
+prediction::PhysicsPrediction::display	pub fn display(&self, _: Entity) -> Option<Transform>
+prediction::PhysicsPrediction::entity_of	pub fn entity_of(&self, _: BodyId) -> Option<Entity>
+prediction::PhysicsPrediction::inject_error	pub fn inject_error(&mut self, _: Entity, _: u64, _: Vec3) -> Result<ReconcileReport, PredictionFacadeError>
+prediction::PhysicsPrediction::last_report	pub fn last_report(&self) -> Option<ReconcileReport>
+prediction::PhysicsPrediction::new	pub fn new(_: PredictionBackend, _: World, _: PredictionSettings, _: SmoothingSettings) -> Result<Self, PredictionFacadeError>
+prediction::PhysicsPrediction::predictor	pub fn predictor(&self) -> &Predictor
+prediction::PhysicsPrediction::reconcile	pub fn reconcile(&mut self, _: u64, _: Authority<'_>) -> Result<ReconcileReport, PredictionFacadeError>
+prediction::PhysicsPrediction::stats	pub fn stats(&self) -> PredictionFacadeStats
+prediction::PhysicsPrediction::step	pub fn step(&mut self, _: &[WorldCommand]) -> Result<(), PredictionFacadeError>
+prediction::PhysicsPrediction::unbind	pub fn unbind(&mut self, _: Entity) -> Option<BodyId>
+prediction::PredictionBackend	pub enum PredictionBackend { PhysCore, Rapier }
+prediction::PredictionBackend impl Clone	derive(Clone)
+prediction::PredictionBackend impl Copy	derive(Copy)
+prediction::PredictionBackend impl Debug	derive(Debug)
+prediction::PredictionBackend impl Eq	derive(Eq)
+prediction::PredictionBackend impl PartialEq	derive(PartialEq)
+prediction::PredictionBackend::name	pub const fn name(self) -> &'static str
+prediction::PredictionFacadeError	pub enum PredictionFacadeError { UnsupportedBackend(PredictionBackend), InvalidSmoothing, UnboundEntity(Entity), BodyAlreadyBound(BodyId), NoRecordedState { tick: u64 }, Predict(PredictError) }
+prediction::PredictionFacadeError impl Clone	derive(Clone)
+prediction::PredictionFacadeError impl Debug	derive(Debug)
+prediction::PredictionFacadeError impl Display	impl Display for PredictionFacadeError
+prediction::PredictionFacadeError impl Error	impl Error for PredictionFacadeError
+prediction::PredictionFacadeError impl From	impl From<PredictError> for PredictionFacadeError
+prediction::PredictionFacadeError impl PartialEq	derive(PartialEq)
+prediction::PredictionFacadeError::code	pub const fn code(&self) -> &'static str
+prediction::PredictionFacadeStats	pub struct PredictionFacadeStats { pub window_ticks: u32, pub core: PredictionStats, pub max_error_last: f32, pub smoothing: SmoothingStats }
+prediction::PredictionFacadeStats impl Clone	derive(Clone)
+prediction::PredictionFacadeStats impl Copy	derive(Copy)
+prediction::PredictionFacadeStats impl Debug	derive(Debug)
+prediction::PredictionFacadeStats impl Default	derive(Default)
+prediction::PredictionFacadeStats impl PartialEq	derive(PartialEq)
 probe_fields	pub fn probe_fields<'a>(_: impl IntoIterator<Item = (Entity, &'a ForceField, FieldPose)>, _: &BodySample, _: u16, _: Vec3) -> FieldProbe
 queries	pub mod queries
 queries::ClosestPointResult	pub use ClosestPointResult
 queries::PhysicsQuery	pub use PhysicsQuery
 queries::QueryFilter	pub use QueryFilter
+queries::QueryGeometry	pub use QueryGeometry
 queries::RaycastHit	pub use RaycastHit
 queries::ShapeCastHitInfo	pub use ShapeCastHitInfo
 queries::WorldQueries	pub use WorldQueries
+ragdoll_v2	pub mod ragdoll_v2
+ragdoll_v2::RAGDOLL_V2_FORMAT	pub const RAGDOLL_V2_FORMAT: &str
+ragdoll_v2::RAGDOLL_V2_FORMAT_VERSION	pub const RAGDOLL_V2_FORMAT_VERSION: u32
+ragdoll_v2::RagdollV2Asset	pub struct RagdollV2Asset { pub format_version: u32, pub stabilize: bool, pub self_collision: bool, pub substeps: u32, pub constraint_hertz: f32, pub constraint_damping_ratio: f32, pub parts: Vec<RagdollV2PartAsset> }
+ragdoll_v2::RagdollV2Asset impl Clone	derive(Clone)
+ragdoll_v2::RagdollV2Asset impl Debug	derive(Debug)
+ragdoll_v2::RagdollV2Asset impl Default	impl Default for RagdollV2Asset
+ragdoll_v2::RagdollV2Asset impl Deserialize	derive(Deserialize)
+ragdoll_v2::RagdollV2Asset impl PartialEq	derive(PartialEq)
+ragdoll_v2::RagdollV2Asset impl Serialize	derive(Serialize)
+ragdoll_v2::RagdollV2Asset::from_ron_str	pub fn from_ron_str(_: &str) -> Result<Self, RagdollV2Error>
+ragdoll_v2::RagdollV2Asset::from_skeleton_defaults	pub fn from_skeleton_defaults(_: &Skeleton) -> Self
+ragdoll_v2::RagdollV2Asset::to_ron_string	pub fn to_ron_string(&self) -> Result<String, RagdollV2Error>
+ragdoll_v2::RagdollV2Error	pub enum RagdollV2Error { AssetParse(String), UnsupportedVersion(u32), EmptyAsset, UnknownBone(String), DuplicateBone(String), InvalidSkeleton(String), NotFound(u64), Core(RagdollError), Schedule(ScheduleError) }
+ragdoll_v2::RagdollV2Error impl Clone	derive(Clone)
+ragdoll_v2::RagdollV2Error impl Debug	derive(Debug)
+ragdoll_v2::RagdollV2Error impl Display	impl Display for RagdollV2Error
+ragdoll_v2::RagdollV2Error impl Eq	derive(Eq)
+ragdoll_v2::RagdollV2Error impl Error	impl Error for RagdollV2Error
+ragdoll_v2::RagdollV2Error impl From	impl From<RagdollError> for RagdollV2Error
+ragdoll_v2::RagdollV2Error impl PartialEq	derive(PartialEq)
+ragdoll_v2::RagdollV2LimitsAsset	pub struct RagdollV2LimitsAsset { pub twist_axis: [f32; 3], pub plane_axis: [f32; 3], pub normal_half_cone_deg: f32, pub plane_half_cone_deg: f32, pub twist_min_deg: f32, pub twist_max_deg: f32, pub max_friction_torque: f32, pub motor_frequency_hz: f32, pub motor_damping_ratio: f32, pub max_motor_torque: f32 }
+ragdoll_v2::RagdollV2LimitsAsset impl Clone	derive(Clone)
+ragdoll_v2::RagdollV2LimitsAsset impl Copy	derive(Copy)
+ragdoll_v2::RagdollV2LimitsAsset impl Debug	derive(Debug)
+ragdoll_v2::RagdollV2LimitsAsset impl Default	impl Default for RagdollV2LimitsAsset
+ragdoll_v2::RagdollV2LimitsAsset impl Deserialize	derive(Deserialize)
+ragdoll_v2::RagdollV2LimitsAsset impl PartialEq	derive(PartialEq)
+ragdoll_v2::RagdollV2LimitsAsset impl Serialize	derive(Serialize)
+ragdoll_v2::RagdollV2Mode	pub enum RagdollV2Mode { Full, Powered, Kinematic, GetUp }
+ragdoll_v2::RagdollV2Mode impl Clone	derive(Clone)
+ragdoll_v2::RagdollV2Mode impl Copy	derive(Copy)
+ragdoll_v2::RagdollV2Mode impl Debug	derive(Debug)
+ragdoll_v2::RagdollV2Mode impl Eq	derive(Eq)
+ragdoll_v2::RagdollV2Mode impl PartialEq	derive(PartialEq)
+ragdoll_v2::RagdollV2PartAsset	pub struct RagdollV2PartAsset { pub bone: String, pub shape: RagdollV2ShapeAsset, pub mass: f32, pub limits: Option<RagdollV2LimitsAsset> }
+ragdoll_v2::RagdollV2PartAsset impl Clone	derive(Clone)
+ragdoll_v2::RagdollV2PartAsset impl Debug	derive(Debug)
+ragdoll_v2::RagdollV2PartAsset impl Deserialize	derive(Deserialize)
+ragdoll_v2::RagdollV2PartAsset impl PartialEq	derive(PartialEq)
+ragdoll_v2::RagdollV2PartAsset impl Serialize	derive(Serialize)
+ragdoll_v2::RagdollV2PartPose	pub struct RagdollV2PartPose { pub name: String, pub part_index: usize, pub depth: u32, pub position: [f32; 3], pub rotation: [f32; 4], pub linear_velocity: [f32; 3], pub angular_velocity: [f32; 3], pub awake: bool, pub strength: f32 }
+ragdoll_v2::RagdollV2PartPose impl Clone	derive(Clone)
+ragdoll_v2::RagdollV2PartPose impl Debug	derive(Debug)
+ragdoll_v2::RagdollV2PartPose impl PartialEq	derive(PartialEq)
+ragdoll_v2::RagdollV2Rig	pub struct RagdollV2Rig { pub anim_skeleton: CoreSkeleton, pub ragdoll_settings: RagdollSettings, pub mapper: CoreSkeletonMapper, pub part_names: Vec<String>, pub rest_anim_model: Vec<Transform> }
+ragdoll_v2::RagdollV2Rig impl Clone	derive(Clone)
+ragdoll_v2::RagdollV2Rig impl Debug	derive(Debug)
+ragdoll_v2::RagdollV2ShapeAsset	pub enum RagdollV2ShapeAsset { Sphere { radius: f32 }, Capsule { half_length: f32, radius: f32, axis: [f32; 3] }, Box { half_extents: [f32; 3] } }
+ragdoll_v2::RagdollV2ShapeAsset impl Clone	derive(Clone)
+ragdoll_v2::RagdollV2ShapeAsset impl Copy	derive(Copy)
+ragdoll_v2::RagdollV2ShapeAsset impl Debug	derive(Debug)
+ragdoll_v2::RagdollV2ShapeAsset impl Deserialize	derive(Deserialize)
+ragdoll_v2::RagdollV2ShapeAsset impl PartialEq	derive(PartialEq)
+ragdoll_v2::RagdollV2ShapeAsset impl Serialize	derive(Serialize)
+ragdoll_v2::RagdollV2ShapeAsset::to_core_shape	pub fn to_core_shape(self) -> Shape
+ragdoll_v2::RagdollV2SolverState	pub struct RagdollV2SolverState { pub substep_multiplier: SubstepMultiplier, pub effective_multiplier: SubstepMultiplier, pub joint_priorities: Vec<u8>, pub overflow_constraints: usize }
+ragdoll_v2::RagdollV2SolverState impl Clone	derive(Clone)
+ragdoll_v2::RagdollV2SolverState impl Debug	derive(Debug)
+ragdoll_v2::RagdollV2SolverState impl Eq	derive(Eq)
+ragdoll_v2::RagdollV2SolverState impl PartialEq	derive(PartialEq)
+ragdoll_v2::RagdollV2World	pub struct RagdollV2World { .. }
+ragdoll_v2::RagdollV2World impl Default	impl Default for RagdollV2World
+ragdoll_v2::RagdollV2World impl Resource	derive(Resource)
+ragdoll_v2::RagdollV2World.world	pub world: World
+ragdoll_v2::RagdollV2World::mode_name	pub fn mode_name(&self, _: u64) -> Result<&'static str, RagdollV2Error>
+ragdoll_v2::RagdollV2World::part_names	pub fn part_names(&self, _: u64) -> Result<&[String], RagdollV2Error>
+ragdoll_v2::RagdollV2World::part_poses	pub fn part_poses(&self, _: u64) -> Result<Vec<RagdollV2PartPose>, RagdollV2Error>
+ragdoll_v2::RagdollV2World::set_solver_schedule	pub fn set_solver_schedule(&mut self, _: u64, _: Option<SubstepMultiplier>, _: Option<bool>) -> Result<(), RagdollV2Error>
+ragdoll_v2::RagdollV2World::set_strength	pub fn set_strength(&mut self, _: u64, _: Option<f32>, _: &[(String, f32)], _: Option<RagdollV2Mode>) -> Result<(), RagdollV2Error>
+ragdoll_v2::RagdollV2World::solver_schedule	pub fn solver_schedule(&self, _: u64) -> Result<RagdollV2SolverState, RagdollV2Error>
+ragdoll_v2::RagdollV2World::spawn_from_skeleton	pub fn spawn_from_skeleton(&mut self, _: &Skeleton, _: &RagdollV2Asset, _: GlamVec3) -> Result<u64, RagdollV2Error>
+ragdoll_v2::RagdollV2World::state_hash	pub fn state_hash(&self) -> u64
+ragdoll_v2::RagdollV2World::step	pub fn step(&mut self, _: f32)
+ragdoll_v2::RagdollV2World::strengths	pub fn strengths(&self, _: u64) -> Result<&[f32], RagdollV2Error>
+ragdoll_v2::anim_pose_to_core_ragdoll_pose	pub fn anim_pose_to_core_ragdoll_pose(_: &RagdollV2Rig, _: &Skeleton, _: &Pose, _: GlamVec3) -> CoreSkeletonPose
+ragdoll_v2::animation_to_core_skeleton	pub fn animation_to_core_skeleton(_: &Skeleton) -> CoreSkeleton
+ragdoll_v2::build_ragdoll_from_skeleton	pub fn build_ragdoll_from_skeleton(_: &Skeleton, _: &RagdollV2Asset, _: GlamVec3) -> Result<RagdollV2Rig, RagdollV2Error>
+ragdoll_v2::core_ragdoll_to_anim_pose	pub fn core_ragdoll_to_anim_pose(_: &RagdollV2Rig, _: &World, _: &Ragdoll, _: &Skeleton, _: &Pose, _: f32) -> Pose
+ragdoll_v2::ragdoll_v2_migration_sources	pub fn ragdoll_v2_migration_sources() -> Vec<u32>
+ragdoll_v2::ragdoll_v2_schema_fingerprint	pub fn ragdoll_v2_schema_fingerprint() -> String
+ragdoll_v2::skeleton_bind_model_poses	pub fn skeleton_bind_model_poses(_: &Skeleton) -> Vec<Transform>
 shape_axis_rotation	pub fn shape_axis_rotation(_: &ColliderShape) -> Quat
 shape_to_shared_shape	pub fn shape_to_shared_shape(_: &ColliderShape) -> Option<SharedShape>
 sphere_sweep	pub fn sphere_sweep(_: Vec3, _: Vec3, _: f32, _: &ConvexInput, _: Isometry, _: Isometry, _: f32, _: f32, _: u32) -> ToiResult
@@ -2795,6 +3096,8 @@ step::ParkedPhysics impl Debug	derive(Debug)
 step::ParkedPhysics impl Default	derive(Default)
 step::ParkedPhysics impl Eq	derive(Eq)
 step::ParkedPhysics impl PartialEq	derive(PartialEq)
+step::SleepMessages	pub struct SleepMessages<'w> { .. }
+step::SleepMessages impl SystemParam	derive(SystemParam)
 step::flush_physics_events	pub use flush_physics_events
 step::shape_axis_rotation	pub use shape_axis_rotation
 step::shape_to_shared_shape	pub use shape_to_shared_shape
@@ -3596,10 +3899,13 @@ vehicle_trailer_asset::trailer_schema_fingerprint	pub fn trailer_schema_fingerpr
 warn_parented_bodies	pub fn warn_parented_bodies(_: ResMut<ParentedBodyWarnings>, _: &Entities, _: Query<(Entity, &ChildOf, &RigidBody)>, _: Query<(), With<RigidBody>>)
 world	pub mod world
 world::BodyBudget	pub use BodyBudget
+world::BodyMassInfo	pub use BodyMassInfo
 world::Gravity	pub use Gravity
+world::LOCKSTEP_REFUSES_EVEN_SPLIT	pub const LOCKSTEP_REFUSES_EVEN_SPLIT: bool
 world::MAX_CCD_SUBSTEPS	pub const MAX_CCD_SUBSTEPS: usize
 world::MAX_SOLVER_ITERATIONS	pub const MAX_SOLVER_ITERATIONS: usize
 world::PhysicsSettings	pub use PhysicsSettings
 world::PhysicsStats	pub use PhysicsStats
 world::PhysicsWorld	pub use PhysicsWorld
+world::resolve_step_policy	pub fn resolve_step_policy(_: StepPolicy) -> (StepPolicy, bool)
 world_field_pose	pub fn world_field_pose(_: Entity, _: &dyn Fn(Entity) -> Option<Entity>, _: &dyn Fn(Entity) -> Option<Transform>) -> FieldPose

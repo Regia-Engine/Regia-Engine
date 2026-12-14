@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use glam::{Affine3A, Mat3A, Vec3, Vec3A};
-use regia_configurator::content::{MaterialLibrary, Recipe};
+use regia_configurator::content::{GemCut, KitParam, KitPart, MaterialLibrary, PartKit, Recipe};
 use regia_configurator::graph::ProductRecord;
 use regia_configurator::resolve::Pick;
 use regia_configurator::runtime::{
@@ -134,6 +134,94 @@ fn same_size(row: &Value, size: &[f64]) -> bool {
     close(row.first(), l) && close(row.get(1).or_else(|| row.first()), w)
 }
 
+/// Synthesize minimal [`PartKit`] records from `options.json` when any part carries `kit_params`
+/// (morph targets or `bone_scale` declarations). Includes every packaged part and gem cut so
+/// `Configurator::look` evaluates part parameters without flagging unrelated packaged parts as
+/// unmapped.
+fn synthesized_kits(options: &Value) -> Vec<PartKit> {
+    let mut has_any_params = false;
+    let mut parts_by_house: BTreeMap<String, BTreeMap<String, KitPart>> = BTreeMap::new();
+    let mut record_part = |part_ref: &str, kp_val: Option<&Value>| {
+        let Some((house, rest)) = part_ref.split_once('/') else {
+            return;
+        };
+        let part_id = rest.split_once('@').map_or(rest, |(p, _)| p);
+        let params: Vec<KitParam> = kp_val
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+        if !params.is_empty() {
+            has_any_params = true;
+        }
+        let by_id = parts_by_house.entry(house.to_string()).or_default();
+        let entry = by_id.entry(part_id.to_string()).or_insert_with(|| KitPart {
+            part_id: part_id.to_string(),
+            kind: String::new(),
+            glb: None,
+            node: None,
+            params: Vec::new(),
+        });
+        if entry.params.is_empty() && !params.is_empty() {
+            entry.params = params;
+        }
+    };
+    for part in options["parts"].as_array().into_iter().flatten() {
+        if let Some(r) = part["part_ref"].as_str() {
+            record_part(r, part.get("kit_params"));
+        }
+    }
+    for group in options["groups"].as_array().into_iter().flatten() {
+        for drive in group["drives"].as_array().into_iter().flatten() {
+            if drive.get("part_swap").is_none() {
+                continue;
+            }
+            for target in drive["map"].as_object().into_iter().flat_map(|m| m.values()) {
+                if let Some(r) = target["part_ref"].as_str() {
+                    record_part(r, target.get("kit_params"));
+                }
+            }
+        }
+    }
+    if !has_any_params {
+        return Vec::new();
+    }
+    let mut gem_cuts = Vec::new();
+    for slot in options["gem_slots"].as_array().into_iter().flatten() {
+        let Some(cut_type) = slot["cut"].as_str() else {
+            continue;
+        };
+        for row in slot["sizes"].as_array().into_iter().flatten() {
+            let size_mm: Vec<f64> = row["size_mm"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_f64)
+                .collect();
+            if !size_mm.is_empty() {
+                gem_cuts.push(GemCut {
+                    cut_id: row["mesh"].as_str().unwrap_or(cut_type).to_string(),
+                    cut_type: cut_type.to_string(),
+                    size_mm,
+                });
+            }
+        }
+    }
+    let mut kits: Vec<PartKit> = parts_by_house
+        .into_iter()
+        .map(|(house, by_id)| PartKit {
+            schema: regia_configurator::content::PART_KIT_SCHEMA.to_string(),
+            kit_id: format!("packaged-{house}"),
+            kit_version: json!(1),
+            house,
+            parts: by_id.into_values().collect(),
+            gem_cuts: Vec::new(),
+        })
+        .collect();
+    if let Some(first) = kits.first_mut() {
+        first.gem_cuts = gem_cuts;
+    }
+    kits
+}
+
 /// The entries of a JSON array by the string field `key`; the first entry of a repeated id wins.
 fn first_by<'a>(list: &'a Value, key: &str) -> BTreeMap<&'a str, &'a Value> {
     let mut out = BTreeMap::new();
@@ -209,11 +297,12 @@ impl PackageProduct {
             .and_then(Value::as_str)
             .map_or_else(|| format!("house:{house}"), str::to_string);
         let tenant = Tenant::new(tenant_id, vec![house]);
+        let kits = synthesized_kits(&package.options);
         let config = Configurator::open(
             ProductContent {
                 product,
                 recipe: Some(recipe),
-                kits: Vec::new(),
+                kits,
                 library: Some(library),
                 read: Vec::new(),
             },
@@ -305,7 +394,13 @@ impl PackageProduct {
             let Some(mesh) = self.mesh(&draw.mesh) else {
                 continue;
             };
-            let (lo, hi) = mesh.bounds();
+            let (lo, hi) = if draw.morph_weights.is_empty() || mesh.morph_targets.is_empty() {
+                mesh.bounds()
+            } else {
+                let weights: Vec<(&str, f32)> =
+                    draw.morph_weights.iter().map(|(k, &v)| (k.as_str(), v)).collect();
+                mesh.apply_morphs(&weights).bounds()
+            };
             for t in &draw.transforms {
                 for corner in 0..8u32 {
                     let p = Vec3::new(
@@ -435,10 +530,18 @@ impl ProductModel for PackageProduct {
                     part.instance_id, at["socket"]
                 ));
             }
+            let base = transform_of(&at);
+            let scale = Vec3::from(part.bone_scale);
+            let transform = if scale == Vec3::ONE {
+                base
+            } else {
+                base * Affine3A::from_scale(scale)
+            };
             plan.draws.push(PlannedDraw {
                 mesh: mesh_name.clone(),
                 zone: mesh.material_slot.clone(),
-                transforms: vec![transform_of(&at)],
+                transforms: vec![transform],
+                morph_weights: part.morph_weights.clone(),
             });
         }
 
@@ -476,8 +579,10 @@ impl ProductModel for PackageProduct {
                 mesh: mesh_name.to_string(),
                 zone,
                 transforms: vec![transform_of(&slot["at"])],
+                morph_weights: BTreeMap::new(),
             });
         }
+        plan.clamped_params = look.clamped_params;
 
         let zones: BTreeSet<String> = plan.draws.iter().map(|d| d.zone.clone()).collect();
         for zone in zones {
@@ -586,6 +691,7 @@ impl ProductModel for PackageProduct {
         let pick = pick_of(value)?;
         let mode = if adjust { SetMode::Adjust } else { SetMode::Strict };
         let before = self.config.geometry_key();
+        let before_parts = self.config.look().parts;
         // A pick the package cannot draw (an offered size it has no mesh for) is refused and changes nothing:
         // the configurator is put back, so the player's build, options and picture stay as they were.
         let saved = self.config.clone();
@@ -602,9 +708,10 @@ impl ProductModel for PackageProduct {
             outcome.filled.keys().map(String::as_str),
             group,
         );
+        let parts_changed = before_parts != self.config.look().parts;
         Ok(PickApplied {
             adjusted,
-            geometry_changed: before != self.config.geometry_key(),
+            geometry_changed: before != self.config.geometry_key() || parts_changed,
         })
     }
 
@@ -702,6 +809,7 @@ mod tests {
             normals: Vec::new(),
             uvs: None,
             indices: Vec::new(),
+            morph_targets: Vec::new(),
         };
         let size = stone_of_mesh(&mesh, "round");
         assert!(

@@ -5,7 +5,13 @@
             version: 1,
             file: "v1.ron",
             origin: "frozen copy of the fuzz-target registry fixture",
-            exercises: "the current version: what the loader writes today must stay readable",
+            exercises: "v1 baseline: sockets, IK chains, notifies, curves, root-motion override (v2 adds the optional per-clip trim_end and time_scale)",
+        ),
+        (
+            version: 2,
+            file: "v2.ron",
+            origin: "frozen copy of the fuzz-target registry fixture",
+            exercises: "the current version: v2 per-clip end crop (trim_end) and stretch (time_scale)",
         ),
     ],
 )

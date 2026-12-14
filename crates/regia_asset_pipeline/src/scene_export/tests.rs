@@ -1566,3 +1566,70 @@ fn a_hostile_source_gltf_is_refused() {
     assert!(err.contains("own child"), "{err}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn an_embedded_material_exports_from_its_own_entity() {
+    let root = temp_project("scene_export_embedded");
+    let material = |name: &str, red: f32| {
+        let mut m = regia_asset::MaterialAssetRon::default_standard();
+        m.name = Some(name.to_owned());
+        m.base.base_color = [red, 0.5, 0.5, 1.0];
+        m.to_ron_string().expect("material text")
+    };
+    let embedded = |text: String| {
+        format!(
+            "(assets: [(name: \"rock.material.ron\", text: {})])",
+            ron::to_string(&text).expect("quoted")
+        )
+    };
+    // Two entities embed the same name with different text; a third names a copy it lacks.
+    let text = format!(
+        r#"SceneFile(format_version: 1, entities: [
+            (guid: "{a}", name: "Red", components: {{
+                "regia_render::runtime::MeshSource": (mesh: "builtin:cube", material: "embedded:rock.material.ron"),
+                "regia_scene::entity_data::EmbeddedAssets": {red},
+            }}),
+            (guid: "{b}", name: "Blue", components: {{
+                "regia_render::runtime::MeshSource": (mesh: "builtin:cube", material: "embedded:rock.material.ron"),
+                "regia_scene::entity_data::EmbeddedAssets": {blue},
+            }}),
+            (guid: "{c}", name: "Lost", components: {{
+                "regia_render::runtime::MeshSource": (mesh: "builtin:cube", material: "embedded:gone.material.ron"),
+            }}),
+        ])"#,
+        a = guid(1),
+        b = guid(2),
+        c = guid(3),
+        red = embedded(material("RedRock", 0.9)),
+        blue = embedded(material("BlueRock", 0.1)),
+    );
+    let scene = SceneFile::from_ron_str(&text).expect("scene");
+    let (glb, report) = export_scene(&scene, &root, &ExportOptions::default()).expect("export");
+    check_structure(&glb).expect("structure");
+    let r = read(&glb);
+    let mut colors: Vec<(String, f32)> = r
+        .document
+        .materials()
+        .map(|m| {
+            (
+                m.name().unwrap_or_default().to_owned(),
+                m.pbr_metallic_roughness().base_color_factor()[0],
+            )
+        })
+        .collect();
+    colors.sort_by(|x, y| x.0.cmp(&y.0));
+    assert_eq!(
+        colors,
+        vec![("BlueRock".to_owned(), 0.1), ("RedRock".to_owned(), 0.9)],
+        "{:?}",
+        report.warnings
+    );
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|w| w.starts_with("material_missing") && w.contains("gone.material.ron")),
+        "{:?}",
+        report.warnings
+    );
+}

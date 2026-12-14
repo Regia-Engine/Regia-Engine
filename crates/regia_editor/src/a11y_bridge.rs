@@ -173,7 +173,7 @@ pub fn spoken_name(update: &TreeUpdate, node: &Node) -> String {
 }
 
 /// [`spoken_name`] over any node lookup (a tree update or the bridge's platform tree).
-fn os_name<'a>(node: &Node, lookup: impl Fn(NodeId) -> Option<&'a Node>) -> String {
+pub(crate) fn os_name<'a>(node: &Node, lookup: impl Fn(NodeId) -> Option<&'a Node>) -> String {
     if node.role() == Role::Label {
         return node.value().unwrap_or_default().to_owned();
     }
@@ -432,13 +432,21 @@ mod bridge {
     /// the bridge and drives the OS adapter with the window's focus.
     pub fn after_frame(ctx: &egui::Context, world: &mut World, output: &mut egui::PlatformOutput) {
         let _span = tracing::trace_span!("editor_a11y_frame").entered();
+        let groups = if output.accesskit_update.is_some() {
+            world
+                .get_resource::<crate::workspaces::TabStrips>()
+                .map(|strips| strips.groups.clone())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         let Some(mut state) = world.get_resource_mut::<EditorA11y>() else {
             output.accesskit_update = None;
             return;
         };
         if let Some(mut update) = output.accesskit_update.take() {
             name_root(&mut update);
-            name_dock_chrome(&mut update);
+            name_dock_chrome(&mut update, &groups);
             advertise_text_set_value(&mut update);
             state.frames_sent += 1;
             if let Err(error) = state.bridge.push_update(update) {
@@ -446,36 +454,176 @@ mod bridge {
             }
         }
         let bridge = state.bridge.clone();
+        let frame = state.frames_sent;
         let focused = ctx.input(|i| i.focused);
         if let Some(mut adapter) = world.get_non_send_mut::<WindowAdapter>() {
             adapter.drive(&bridge, focused);
         }
+        crate::a11y_reader::observe(world, &bridge, frame);
     }
 
-    /// Names the dock's own click areas that `egui_dock` draws with no hook for a name (KI-ED-108):
-    /// a thin strip is a pane separator (role `Splitter`), a button-sized square in a tab bar is a
-    /// tab bar button (the add-tab and close-all buttons). Tabs and their close buttons are named
-    /// at the source (`name_dock_tab`); a node that already has a name or a role keeps it.
-    pub(super) fn name_dock_chrome(update: &mut TreeUpdate) {
+    /// Names the dock's own controls that `egui_dock` draws with no hook for a name (KI-ED-108),
+    /// by where they sit among the tab `groups` the dock drew: in a tab bar, the button at its left
+    /// end collapses the group, the one at its right end closes every tab, and a thin strip is the
+    /// bar's scroll bar (its handle takes drags only); outside the tab bars, a thin strip between
+    /// two groups resizes them, and one inside a group's body resizes that panel's sections. Each
+    /// name carries the group's active tab, so the same control of two groups sounds different.
+    /// Tabs and their close buttons are named at the source (`name_dock_tab`); a node that already
+    /// has a name or a role keeps it.
+    pub(super) fn name_dock_chrome(update: &mut TreeUpdate, groups: &[crate::workspaces::GroupChrome]) {
         use egui::accesskit::{Action, Role};
         for (_, node) in &mut update.nodes {
+            let clickable = node.supports_action(Action::Click);
             if node.role() != Role::Unknown
-                || !node.supports_action(Action::Click)
+                || !(clickable || node.supports_action(Action::Focus))
                 || node.label().is_some()
                 || node.value().is_some()
             {
                 continue;
             }
             let Some(bounds) = node.bounds() else { continue };
-            let (width, height) = (bounds.x1 - bounds.x0, bounds.y1 - bounds.y0);
-            if (width <= 8.0 && height >= 16.0) || (height <= 8.0 && width >= 16.0) {
-                node.set_role(Role::Splitter);
-                node.set_label("Pane separator");
-            } else if (16.0..=32.0).contains(&width) && (16.0..=32.0).contains(&height) {
-                node.set_role(Role::Button);
-                node.set_label("Tab bar button");
+            let rect = egui::Rect::from_min_max(
+                egui::pos2(bounds.x0 as f32, bounds.y0 as f32),
+                egui::pos2(bounds.x1 as f32, bounds.y1 as f32),
+            );
+            if let Some((role, name)) = dock_control(rect, clickable, groups) {
+                node.set_role(role);
+                node.set_label(name);
             }
         }
+    }
+
+    /// The role and spoken name of the dock control at `rect` (`clickable`: it takes clicks, not
+    /// only drags), or `None` when it is not one.
+    fn dock_control(
+        rect: egui::Rect,
+        clickable: bool,
+        groups: &[crate::workspaces::GroupChrome],
+    ) -> Option<(egui::accesskit::Role, String)> {
+        use egui::accesskit::Role;
+        let (width, height) = (rect.width(), rect.height());
+        let across = height <= 8.0 && width >= 16.0;
+        let strip = (width <= 8.0 && height >= 16.0) || across;
+        let square = (16.0..=32.0).contains(&width) && (16.0..=32.0).contains(&height);
+        let center = rect.center();
+        // A tab bar's controls: the bar itself, and the scroll bar `egui_dock` lays out just under
+        // its tabs. The band starts inside the bar's edges so that a separator meeting the bar is
+        // not taken for one of its controls.
+        let in_bar = |g: &&crate::workspaces::GroupChrome| {
+            egui::Rect::from_min_max(
+                egui::pos2(g.bar.min.x + 1.0, g.bar.min.y + 1.0),
+                egui::pos2(g.bar.max.x - 1.0, g.bar.max.y + 10.0),
+            )
+            .contains(center)
+        };
+        if let Some(group) = groups.iter().find(in_bar) {
+            let name = group.name.as_str();
+            return if across && clickable {
+                Some((
+                    Role::ScrollBar,
+                    tr!(
+                        "ed-a11y-bridge-dock-scroll-tabs",
+                        "Scroll the { $group } tabs",
+                        group = name
+                    ),
+                ))
+            } else if across {
+                Some((
+                    Role::ScrollBar,
+                    tr!(
+                        "ed-a11y-bridge-dock-scroll-tabs-handle",
+                        "Drag to scroll the { $group } tabs",
+                        group = name
+                    ),
+                ))
+            } else if square && clickable && center.x < group.bar.center().x {
+                Some((
+                    Role::Button,
+                    tr!(
+                        "ed-a11y-bridge-dock-collapse-group",
+                        "Collapse the { $group } tab group",
+                        group = name
+                    ),
+                ))
+            } else if square && clickable {
+                Some((
+                    Role::Button,
+                    tr!(
+                        "ed-a11y-bridge-dock-close-group",
+                        "Close every tab in the { $group } tab group",
+                        group = name
+                    ),
+                ))
+            } else {
+                None
+            };
+        }
+        // Outside a tab bar only clickable controls are the dock's; a drag-only node is not.
+        if !clickable {
+            return None;
+        }
+        if strip {
+            // Well inside a group's body (not at its edge, where the dock's separators are).
+            if let Some(group) = groups.iter().find(|g| g.rect.shrink(8.0).contains(center)) {
+                return Some((
+                    Role::Splitter,
+                    tr!(
+                        "ed-a11y-bridge-dock-resize-sections",
+                        "Resize the { $group } sections",
+                        group = group.name.as_str()
+                    ),
+                ));
+            }
+            let name = match neighbors(rect, groups) {
+                Some((a, b)) => tr!(
+                    "ed-a11y-bridge-dock-resize-between",
+                    "Resize { $first } and { $second }",
+                    first = a,
+                    second = b
+                ),
+                None => tr!("ed-a11y-bridge-dock-pane-separator", "Pane separator"),
+            };
+            return Some((Role::Splitter, name));
+        }
+        square.then(|| {
+            (
+                Role::Button,
+                tr!("ed-a11y-bridge-dock-tab-bar-button", "Tab bar button"),
+            )
+        })
+    }
+
+    /// The groups on either side of the separator `rect` (left then right, or above then below):
+    /// on each side the group on the same surface whose edge meets the separator over the longest
+    /// stretch.
+    fn neighbors(rect: egui::Rect, groups: &[crate::workspaces::GroupChrome]) -> Option<(String, String)> {
+        const REACH: f32 = 8.0;
+        let vertical = rect.height() > rect.width();
+        let overlap = |g: &egui::Rect| {
+            if vertical {
+                (g.max.y.min(rect.max.y) - g.min.y.max(rect.min.y)).max(0.0)
+            } else {
+                (g.max.x.min(rect.max.x) - g.min.x.max(rect.min.x)).max(0.0)
+            }
+        };
+        let side = |before: bool, surface: Option<usize>| {
+            groups
+                .iter()
+                .filter(|g| surface.is_none_or(|s| s == g.surface))
+                .filter(|g| {
+                    let gap = match (vertical, before) {
+                        (true, true) => rect.min.x - g.rect.max.x,
+                        (true, false) => g.rect.min.x - rect.max.x,
+                        (false, true) => rect.min.y - g.rect.max.y,
+                        (false, false) => g.rect.min.y - rect.max.y,
+                    };
+                    gap.abs() <= REACH && overlap(&g.rect) > 0.0
+                })
+                .max_by(|a, b| overlap(&a.rect).total_cmp(&overlap(&b.rect)))
+        };
+        let first = side(true, None)?;
+        let second = side(false, Some(first.surface))?;
+        Some((first.name.clone(), second.name.clone()))
     }
 
     /// Gives egui's root window node the editor's name when it has none.
@@ -499,6 +647,7 @@ mod bridge {
     /// One node of the platform tree, as the agent answers it.
     fn node_json(tree: &PlatformTree, id: NodeId, parent: Option<NodeId>) -> Option<Value> {
         let node = tree.get(id)?;
+        let protected = node.role() == accesskit::Role::PasswordInput;
         let actions: Vec<&str> = PlatformTree::actions(node)
             .into_iter()
             .map(regia_platform::accessibility::action_name)
@@ -508,12 +657,13 @@ mod bridge {
             "parent": parent.map(|p| p.0),
             "role": format!("{:?}", node.role()),
             "name": platform_name(tree, node),
-            "value": node.value(),
-            "numeric_value": node.numeric_value(),
+            "value": if protected { None } else { node.value() },
+            "numeric_value": if protected { None } else { node.numeric_value() },
             "toggled": node.toggled().map(|t| format!("{t:?}").to_lowercase()),
             "disabled": node.is_disabled(),
             "focused": tree.focus == Some(id),
             "actions": actions,
+            "description": node.description(),
         }))
     }
 
@@ -715,7 +865,7 @@ mod bridge {
                             description: "Only nodes with exactly this spoken name.",
                         },
                     ],
-                    result: "{ adapter, adapter_error, active, keep_on, tree_on, frames_sent, actions_injected, actions_queued, invalid_updates, nodes: [{ id, parent, role, name, value, numeric_value, toggled, disabled, focused, actions }] }",
+                    result: "{ adapter, adapter_error, active, keep_on, tree_on, frames_sent, actions_injected, actions_queued, invalid_updates, nodes: [{ id, parent, role, name, value, numeric_value, toggled, disabled, focused, actions, description }] }",
                     mutating: false,
                     permission: Permission::Read,
                 },

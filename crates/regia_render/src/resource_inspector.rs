@@ -317,6 +317,89 @@ pub fn resource_usage(label: &str) -> Option<wgpu::TextureUsages> {
     registry().iter().find(|e| e.info.label == label).map(|e| e.usage)
 }
 
+/// Most buffer labels [`track_buffer`] keeps; later new labels are counted in
+/// [`buffer_labels_dropped`], not kept, so a renderer that labels per-instance buffers with
+/// unique names cannot grow the table without bound.
+pub const MAX_BUFFER_LABELS: usize = 4096;
+
+/// What the renderer created under one buffer label ([`list_buffers`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BufferInfo {
+    /// The wgpu label.
+    pub label: String,
+    /// The usage flags of the newest buffer created under it.
+    pub usage: wgpu::BufferUsages,
+    /// Bytes of the newest buffer created under it.
+    pub size: u64,
+    /// Buffers created under it since start-up (live or released).
+    pub creates: u64,
+}
+
+struct BufferTable {
+    rows: std::collections::BTreeMap<String, BufferInfo>,
+    dropped: u64,
+}
+
+static BUFFERS: Mutex<BufferTable> = Mutex::new(BufferTable {
+    rows: std::collections::BTreeMap::new(),
+    dropped: 0,
+});
+
+fn buffers() -> std::sync::MutexGuard<'static, BufferTable> {
+    // A poisoned lock only means a thread panicked while holding it; the table is still valid.
+    BUFFERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Notes a buffer created under `label` with `usage` and `size` bytes: the allocator report names
+/// a buffer's memory by its label only, so this table is what tells a buffer from an unregistered
+/// texture. Cheap (one lock, one map lookup). The renderer's tracked device calls it for every
+/// labeled buffer; code creating buffers on a plain `wgpu::Device` may call it too.
+pub fn track_buffer(label: &str, usage: wgpu::BufferUsages, size: u64) {
+    let mut table = buffers();
+    if let Some(row) = table.rows.get_mut(label) {
+        row.usage = usage;
+        row.size = size;
+        row.creates = row.creates.saturating_add(1);
+        return;
+    }
+    if table.rows.len() >= MAX_BUFFER_LABELS {
+        table.dropped = table.dropped.saturating_add(1);
+        return;
+    }
+    table.rows.insert(
+        label.to_owned(),
+        BufferInfo {
+            label: label.to_owned(),
+            usage,
+            size,
+            creates: 1,
+        },
+    );
+}
+
+/// Every noted buffer label, sorted by label.
+#[must_use]
+pub fn list_buffers() -> Vec<BufferInfo> {
+    buffers().rows.values().cloned().collect()
+}
+
+/// New buffer labels [`track_buffer`] did not keep because the table held [`MAX_BUFFER_LABELS`].
+#[must_use]
+pub fn buffer_labels_dropped() -> u64 {
+    buffers().dropped
+}
+
+/// The names of a buffer's usage flags joined by ` | ` (`VERTEX | COPY_DST`; empty when none is
+/// set).
+#[must_use]
+pub fn buffer_usage_names(usage: wgpu::BufferUsages) -> String {
+    usage
+        .iter_names()
+        .map(|(name, _)| name)
+        .collect::<Vec<_>>()
+        .join(" | ")
+}
+
 /// Why a dump failed. [`Self::code`] is the agent protocol's lowercase error code.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum InspectError {
@@ -809,6 +892,26 @@ fn encode_png(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn buffer_labels_keep_the_newest_usage_and_count_creates() {
+        let label = "inspector test buffer table";
+        track_buffer(label, wgpu::BufferUsages::UNIFORM, 64);
+        track_buffer(
+            label,
+            wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            256,
+        );
+        let row = list_buffers().into_iter().find(|b| b.label == label);
+        assert_eq!(
+            row.map(|b| (b.usage, b.size, b.creates)),
+            Some((wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST, 256, 2))
+        );
+        assert_eq!(
+            buffer_usage_names(wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST),
+            "COPY_DST | VERTEX"
+        );
+    }
 
     #[test]
     fn formats_map_to_writers() {

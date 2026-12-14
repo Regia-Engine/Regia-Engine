@@ -108,6 +108,16 @@ pub struct NamedSnapshot {
     pub components: Option<Vec<CountRow>>,
     /// Loaded assets per kind; `None` without an asset server.
     pub assets: Option<Vec<AssetRow>>,
+    /// The traced allocations live when it was taken, with their callstacks; `None` with the
+    /// allocation trace off or for a process source (ADR-13385). Shared, so cloning a snapshot (the
+    /// Memory tab clones the browser each frame) does not copy a table of up to a million records;
+    /// serialized as the plain table.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "crate::memory_callstacks::shared_table"
+    )]
+    pub allocations: Option<std::sync::Arc<crate::memory_callstacks::AllocationTable>>,
 }
 
 /// One category's change between two snapshots.
@@ -170,12 +180,14 @@ pub struct SnapshotDiff {
     pub assets: Option<Vec<CountDelta>>,
 }
 
-/// Which half of the Memory tab is shown.
+/// Which section of the Memory tab is shown.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum MemoryView {
     /// Categories with current and peak bytes, snapshots and their diff.
     #[default]
     Snapshots,
+    /// Allocation queries with callstacks between two marks (PRF-11, ADR-13705).
+    Allocations,
     /// The GPU resource browser ([`crate::gpu_browser`]).
     GpuResources,
 }
@@ -350,6 +362,7 @@ pub fn snapshot_from_report(
         archetypes,
         components,
         assets: assets_of(report),
+        allocations: None,
     }
 }
 
@@ -509,8 +522,16 @@ fn source_report(world: &mut World) -> Result<(String, Value, bool), SnapshotErr
 /// # Errors
 ///
 /// A bad or taken name, or a process source with no report yet.
+///
+/// With the allocation trace on, a snapshot of an in-process source carries the live traced
+/// allocations ([`crate::memory_callstacks::AllocationTable`]). The snapshot's own allocations are
+/// left out of the trace, so a later query does not list them as leaks.
 pub fn take(world: &mut World, name: Option<&str>) -> Result<NamedSnapshot, SnapshotError> {
     let _span = tracing::info_span!("memory_snapshot_take").entered();
+    regia_core::memory::untraced(|| take_untraced(world, name))
+}
+
+fn take_untraced(world: &mut World, name: Option<&str>) -> Result<NamedSnapshot, SnapshotError> {
     world.get_resource_or_insert_with(MemoryBrowser::default);
     let browser = world.resource::<MemoryBrowser>();
     let index = browser.taken + 1;
@@ -534,7 +555,10 @@ pub fn take(world: &mut World, name: Option<&str>) -> Result<NamedSnapshot, Snap
         )));
     }
     let (source, report, local) = source_report(world)?;
-    let snapshot = snapshot_from_report(&name, index, &source, &report, local.then_some(&*world));
+    let mut snapshot = snapshot_from_report(&name, index, &source, &report, local.then_some(&*world));
+    if local {
+        snapshot.allocations = crate::memory_callstacks::AllocationTable::capture().map(std::sync::Arc::new);
+    }
     let mut browser = world.resource_mut::<MemoryBrowser>();
     browser.taken = index;
     browser.snapshots.push(snapshot.clone());
@@ -705,24 +729,38 @@ fn short_names(name: &str) -> String {
         .join(", ")
 }
 
-/// Draws the Memory tab: the view switch, then the snapshot half or the GPU resource browser.
+/// Draws the Memory tab: the view switch, then the snapshot view, the allocation query view,
+/// or the GPU resource browser.
 pub fn memory_tab(ui: &mut egui::Ui, world: &mut World, report: Option<&Value>) {
     use crate::agent_parity::{PROFILER_MEMORY_VIEW, action_selectable};
     let view = world.get_resource_or_insert_with(MemoryBrowser::default).view;
-    ui.horizontal(|ui| {
-        for (v, text) in [
-            (MemoryView::Snapshots, "Categories and snapshots"),
-            (MemoryView::GpuResources, "GPU resources"),
-        ] {
-            // View-only switch; `editor.memory_snapshot` and `editor.gpu_resources` read each half.
-            if action_selectable(ui, &PROFILER_MEMORY_VIEW, text, view == v).clicked() {
-                world.resource_mut::<MemoryBrowser>().view = v;
+    let views = [
+        (
+            MemoryView::Snapshots,
+            tr!("ed-memory-browser-view-snapshots", "Categories and snapshots"),
+        ),
+        (
+            MemoryView::Allocations,
+            tr!("ed-memory-browser-view-allocations", "Allocation queries"),
+        ),
+        (
+            MemoryView::GpuResources,
+            tr!("ed-memory-browser-view-gpu", "GPU resources"),
+        ),
+    ];
+    ui.horizontal_wrapped(|ui| {
+        for (v, text) in &views {
+            // View-only switch; `editor.memory_snapshot`, `editor.memory_allocations` and
+            // `editor.gpu_resources` read each view.
+            if action_selectable(ui, &PROFILER_MEMORY_VIEW, text, view == *v).clicked() {
+                world.resource_mut::<MemoryBrowser>().view = *v;
             }
         }
     });
     ui.separator();
     match view {
         MemoryView::Snapshots => snapshots_ui(ui, world, report),
+        MemoryView::Allocations => crate::memory_callstacks::allocations_ui(ui, world),
         MemoryView::GpuResources => crate::gpu_browser::browser_ui(ui, world),
     }
 }
@@ -965,7 +1003,10 @@ fn memory_snapshot(world: &mut World, params: &Value) -> Result<Value, RpcError>
     let text = |key: &str| params.get(key).and_then(Value::as_str);
     match action {
         "take" => {
-            let s = take(world, text("name")).map_err(|e| refused(&e))?;
+            let mut s = take(world, text("name")).map_err(|e| refused(&e))?;
+            // The allocation table can hold a million rows: `editor.memory_allocations` queries
+            // it and `export` writes it.
+            s.allocations = None;
             Ok(json!({ "snapshot": s }))
         }
         "list" => {

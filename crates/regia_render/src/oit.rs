@@ -171,8 +171,8 @@ pub struct OitStats {
     /// are still building, or the frame cannot run it (`reason`).
     pub fallback: usize,
     /// Visible blended draws that keep the sorted run on a frame that ran the pass: glass and other
-    /// transmissive draws, additive materials, x-ray overrides, masked instances, thin films and
-    /// hair.
+    /// transmissive draws, additive materials in the weighted mode (the moments mode takes them),
+    /// x-ray overrides, masked instances, thin films and hair.
     pub sorted: usize,
     /// Frames this renderer has composited.
     pub passes: u64,
@@ -185,6 +185,19 @@ pub struct OitStats {
     /// blend draw order requires sorted transparency) or `no_visible_draw`. `None`
     /// when it ran.
     pub reason: Option<&'static str>,
+    /// The mode the profile asks for ([`crate::RenderProfile::oit_mode`], ADR-10993).
+    pub mode_requested: crate::OitMode,
+    /// The mode the frame is set up for (`reason` says whether the pass ran).
+    pub mode: crate::OitMode,
+    /// Why that is not the requested mode: `moments_unsupported` (the device cannot blend 32-bit
+    /// floats). `None` when it is.
+    pub mode_fallback: Option<&'static str>,
+    /// The device can run [`crate::OitMode::Moments`] ([`crate::oit_moments::moments_supported`]).
+    pub moments_capable: bool,
+    /// Fragments the moments shading pass skipped behind opaque layers last frame
+    /// ([`crate::oit_moments::EARLY_OUT_TRANSMITTANCE`]). 0 for now: the frame's early-out is not
+    /// counted yet (ADR-10993 item 8).
+    pub skipped_fragments: u64,
 }
 
 #[cfg(test)]

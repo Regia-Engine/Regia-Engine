@@ -37,6 +37,10 @@ pub mod mask;
 pub mod quality;
 pub mod select;
 pub mod wake;
+// The trample field and the blades in the wind field (spec 141 § 6.4, § 7, ADR-11174).
+pub mod blade_response;
+pub mod trample;
+pub mod trample_run;
 
 pub use control::{GrassGust, GrassReport, GrassRequest, TerrainGrassHandle};
 pub use mask::{GrassMask, GrassMaskInputs, GrassMultipliers, MultiplierImage};

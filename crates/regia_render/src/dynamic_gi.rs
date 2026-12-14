@@ -472,7 +472,7 @@ mod tests {
         // ADR-10722 adds the crease gradients: 288 words for each of the finest cascade's 4 800 probes, 5 529 600 bytes
         // on every tier (43 841 540, 43 984 900 and 60 134 400 before).
         // ADR-10745 sizes the scratch's queue by its rows: a queue slot a row and two words (the count `relocate`
-        // visits and the young count), for two words a probe and one: 140 740 bytes less on Low and Medium.
+        // visits and the young count), for two words a probe and one: 140 740 bytes less on Low and 140 180 on Medium.
         assert_eq!(
             low.probe_bytes,
             19_200 * 526 * 4 + 3_214 * 64 * 16 + (3_214 + 2) * 4 + 4_800 * 288 * 4
@@ -868,5 +868,59 @@ mod tests {
         assert_eq!(scratch, 43_700_800);
         assert_eq!(ROW_PER_PROBE - scratch, 16_433_600);
         assert_eq!(low.queue_words(), low.ray_rows() + 2);
+    }
+
+    /// ADR-10133's queue was two words a probe and one more on every budgeted tier (one probe count).
+    /// ADR-10745's queue is `ray_rows + 2`. Medium keeps 140 more rows than Low, so it keeps 140 more
+    /// queue words and saves 560 bytes less: Low 140 740, Medium 140 180. The absolute buffer sizes in
+    /// this file are the Medium figure. `specs/79` § 7, ADR-10745 decision 2, the probe-seed release
+    /// note's Upgrade line, and the comment on `the_budget_numbers_are_the_ones_the_spec_quotes` still
+    /// charge both tiers Low's saving.
+    #[test]
+    fn medium_queue_saves_140_180_bytes_not_lows_140_740() {
+        fn legacy_queue_words(probes: u64) -> u64 {
+            2 * probes + 1
+        }
+        let saved = |tier: DynamicGiTier| {
+            let settings = tier.settings();
+            (legacy_queue_words(settings.probe_count()) - settings.queue_words()) * 4
+        };
+        let low = saved(DynamicGiTier::Low);
+        let medium = saved(DynamicGiTier::Medium);
+        assert_eq!(low, 140_740, "Low, against two queue words a probe and one more");
+        assert_eq!(
+            medium, 140_180,
+            "Medium keeps 140 more rows, 140 fewer words saved"
+        );
+        assert_eq!(low - medium, 140 * 4);
+
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let read = |rel: &str| {
+            let path = root.join(rel);
+            std::fs::read_to_string(&path).unwrap_or_else(|err| panic!("read {}: {err}", path.display()))
+        };
+        let spec = read("docs/specs/79-dynamic-gi.md");
+        let note = read("docs/releases/v0.1.28-v08-dgi-probe-seed.md");
+        let adr = read("docs/decisions.md");
+        let source = read("crates/regia_render/src/dynamic_gi.rs");
+        // The last needle is split so this test's own source is not what the scan matches.
+        let comment = ["140 740 bytes less on ", "Low and Medium"].concat();
+        let mut wrong = Vec::new();
+        if spec.contains("140 740 bytes more on each tier") {
+            wrong.push("specs/79 § 7");
+        }
+        if note.contains("Medium gets 140 740 bytes less") {
+            wrong.push("v08-dgi-probe-seed release Upgrade");
+        }
+        if adr.contains("140 740 bytes less on each budgeted tier") {
+            wrong.push("ADR-10745 decision 2");
+        }
+        if source.contains(&comment) {
+            wrong.push("the_budget_numbers comment");
+        }
+        assert!(
+            wrong.is_empty(),
+            "these charge Medium Low's 140 740 queue saving; Medium saves {medium}: {wrong:?}"
+        );
     }
 }

@@ -115,6 +115,17 @@ pub(super) fn owner_subsystem(owner: u8) -> Option<Subsystem> {
         .map(|(subsystem, _)| *subsystem)
 }
 
+/// The name of owner row `owner` (`None` for 0 and unknown ids).
+pub(super) fn owner_name(owner: u8) -> Option<&'static str> {
+    if owner == 0 {
+        return None;
+    }
+    OWNER_INFO
+        .get(usize::from(owner))
+        .and_then(OnceLock::get)
+        .map(|(_, name)| *name)
+}
+
 /// Counts this thread's heap allocations against `owner` (and its subsystem) until the guard
 /// drops. Nests like [`super::enter`].
 pub fn enter_owner(owner: &'static MemoryOwner) -> super::MemoryScope {

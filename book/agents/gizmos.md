@@ -88,3 +88,12 @@ A crowd cannot grow the overlay without bound: a frame stops starting new draws 
 (ADR-8800). A frame passes the budget by at most the one draw in progress. What each sub-toggle draws: [Procedural
 gait](procedural-gait.md#see-it-the-locomotion-overlay) and [Foot
 planting](foot-planting.md#see-it-the-locomotion-overlay).
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+debug.gizmos
+```

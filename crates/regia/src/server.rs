@@ -72,6 +72,7 @@ impl Plugin for SimulationPlugins {
             regia_scene::ScenePlugin,
             regia_physics::PhysicsPlugin,
             regia_animation::AnimationPlugin,
+            regia_framework::notify_bindings::NotifyBindingsPlugin,
         ));
         app.add_plugins((
             regia_framework::script::ScriptPlugin,

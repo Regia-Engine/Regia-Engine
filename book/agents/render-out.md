@@ -51,6 +51,12 @@ the window and the output size.
   - `calibration` is `neutral` (default: before the player's display calibration) or `applied`.
   - `timings` (boolean, default false): record the wall milliseconds of each delivered frame's render and
     readback in the manifest as `render_ms` (one number per delivered frame, in order; `null` when off).
+    It also records `gpu_ms`: each delivered frame's GPU-timestamp frame time, the renderer's whole frame
+    encoder from first stamp to last (one entry per delivered frame, in order; an entry is `null` when that
+    frame published no GPU sample, for example on an adapter without `TIMESTAMP_QUERY`; the whole field is
+    `null` when `timings` is off). The job turns the renderer's GPU timing on while it runs and hands it
+    back as it found it. A frame-time budget is judged on `gpu_ms` (specs/27 § 2.5): `render_ms` also holds
+    the CPU encode, the blocking readback and host scheduling.
     It times the one-render 8-bit path (no `subframes`, no `bit_depth` 16, no `exr`): the other paths leave
     the list empty. PNG encoding runs on the writer threads and is not in the number. The showcase
     performance table ([Showcase performance table](showcase-perf-table.md)) reads it.

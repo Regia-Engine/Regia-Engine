@@ -29,6 +29,13 @@ project's `config/import_rules.ron` (see the
   that set it.
 - `settings` is the merged object exactly as the importer's `from_meta_string` would parse it —
   pass it to nothing; it is the report of what the next cook uses.
+- A `.meta` `settings` string may name its struct (`TextureSettings(...)`), hold raw strings
+  (`r"C:\dir\"`, `r#"..."#`) and start with RON attributes (`#![enable(implicit_some)]`): its
+  fields merge like any other, and the attributes lead the merged `settings`. A valid RON
+  string the merge still cannot split is never dropped for a rule's values: the cook uses it as
+  written, the rules skip that source with a warning, and this method answers
+  `meta_settings_invalid` (KI-TL-016). Text that is not RON at all is ignored by the cook with a
+  warning (the rules apply), and this method answers `meta_settings_invalid` for it too.
 
 Project health (every source at once, plus `import_rule_unused` / `import_rule_unknown_field`
 findings and unparseable values) is `regia assets import-rules check [--json]` — prefer it over

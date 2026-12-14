@@ -192,18 +192,18 @@ pub fn collect_lines(
     let mut dropped = 0;
     let to_vec = crate::convert::from_rapier_vec3;
     if kinds.contacts {
-        for pair in world.narrow_phase.contact_pairs() {
+        for pair in world.contact_pair_views() {
             let Some(collider) = world.colliders.get(pair.collider1) else {
                 continue;
             };
             let (t, r) = from_rapier_pose(collider.position());
-            for manifold in pair.manifolds() {
-                let normal = to_vec(manifold.data.normal);
+            for manifold in &pair.manifolds {
+                let normal = manifold.normal;
                 for point in &manifold.points {
                     if point.dist > 0.0 {
                         continue; // predicted, not touching
                     }
-                    let at = t + r * to_vec(point.local_p1);
+                    let at = t + r * point.local_p1;
                     push(
                         lines,
                         &mut dropped,

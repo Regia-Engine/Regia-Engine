@@ -1324,6 +1324,15 @@ impl PhysicalDeviceProperties {
             if self.supports_extension(khr::shader_integer_dot_product::NAME) {
                 extensions.push(khr::shader_integer_dot_product::NAME);
             }
+
+            // Regia patch (ADR-13716): optional `VK_ATTACHMENT_STORE_OP_NONE` on Vulkan < 1.3.
+            if self.supports_extension(khr::load_store_op_none::NAME) {
+                extensions.push(khr::load_store_op_none::NAME);
+            } else if self.supports_extension(ext::load_store_op_none::NAME) {
+                extensions.push(ext::load_store_op_none::NAME);
+            } else if self.supports_extension(ash::qcom::render_pass_store_ops::NAME) {
+                extensions.push(ash::qcom::render_pass_store_ops::NAME);
+            }
         }
 
         // Optional `VK_KHR_swapchain_mutable_format`
@@ -2459,6 +2468,17 @@ impl super::Instance {
                 .unwrap_or(0),
             scratch_buffer_alignment: alignments.ray_tracing_scratch_buffer_alignment,
             ray_tracing_pipeline_group_data_size: alignments.ray_tracing_pipeline_group_data_size,
+            // Regia patch (ADR-13716): `VK_ATTACHMENT_STORE_OP_NONE` support.
+            attachment_store_op_none: super::regia_read_only_depth_store::supports_store_op_none(
+                phd_capabilities
+                    .device_api_version
+                    .min(self.shared.instance_api_version),
+                vk::API_VERSION_1_3,
+                phd_capabilities.supports_extension(khr::load_store_op_none::NAME)
+                    || phd_capabilities.supports_extension(ext::load_store_op_none::NAME)
+                    || phd_capabilities.supports_extension(khr::dynamic_rendering::NAME)
+                    || phd_capabilities.supports_extension(ash::qcom::render_pass_store_ops::NAME),
+            ),
         };
         let capabilities = crate::Capabilities {
             limits: phd_capabilities.to_wgpu_limits(),
@@ -2902,6 +2922,21 @@ impl super::Adapter {
                 .map_err(super::map_host_device_oom_err)?
         };
 
+        // Regia patch (ADR-13716): re-evaluate `attachment_store_op_none` against the device's
+        // actually enabled extensions so `device_from_raw` callers never emit an unsupported op.
+        let mut private_caps = self.private_caps.clone();
+        private_caps.attachment_store_op_none =
+            super::regia_read_only_depth_store::supports_store_op_none(
+                self.phd_capabilities
+                    .device_api_version
+                    .min(self.instance.instance_api_version),
+                vk::API_VERSION_1_3,
+                enabled_extensions.contains(&khr::load_store_op_none::NAME)
+                    || enabled_extensions.contains(&ext::load_store_op_none::NAME)
+                    || enabled_extensions.contains(&khr::dynamic_rendering::NAME)
+                    || enabled_extensions.contains(&ash::qcom::render_pass_store_ops::NAME),
+            );
+
         let shared = Arc::new(super::DeviceShared {
             raw: raw_device,
             family_index,
@@ -2923,7 +2958,7 @@ impl super::Adapter {
             pipeline_cache_validation_key,
             vendor_id: self.phd_capabilities.properties.vendor_id,
             timestamp_period: self.phd_capabilities.properties.limits.timestamp_period,
-            private_caps: self.private_caps.clone(),
+            private_caps,
             features,
             workarounds: self.workarounds,
             render_passes: Mutex::new(Default::default()),

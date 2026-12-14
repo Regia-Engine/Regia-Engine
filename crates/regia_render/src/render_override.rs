@@ -45,6 +45,44 @@ pub(crate) const OVERRIDE_XRAY: u32 = 4;
 pub(crate) const OVERRIDE_BLEND: u32 = 8;
 /// Object `skin.w` bit: bits 8–31 hold an emissive colour (unorm8 R, G, B).
 pub(crate) const OVERRIDE_EMISSIVE: u32 = 16;
+/// Object `skin.w` bit: shade unlit and fog the result ([`UnlitFog`]). Set with
+/// [`OVERRIDE_UNLIT`] and [`OVERRIDE_ACTIVE`].
+pub(crate) const OVERRIDE_UNLIT_FOG: u32 = 32;
+// The flags share `skin.w` with the emissive color in bits 8–31.
+const _: () = assert!(OVERRIDE_UNLIT_FOG < 256);
+
+/// Marks a mesh entity to draw unlit but fogged: base color × vertex color × base-color
+/// texture, with no lighting, then the view's fog or aerial perspective (and falling weather's
+/// extinction) like a lit surface at that distance. The look of baked (vertex-lit) scenes that
+/// recede into the fog.
+///
+/// - Near the eye the surface reads its color as an unlit material does (`CpuMaterial::unlit`):
+///   linear, not exposed or tonemapped. Deep in the fog it reads what the view's fog reads on a
+///   lit surface there, the display transform of [`crate::FogSettings::color`], which is also
+///   what a [`crate::ClearMode::Color`] of the same color reads (ADR-14510).
+/// - It applies to the entity it is on only, not to its children. It combines with a
+///   [`RenderOverride`] (tint, ghost, x-ray, emissive).
+/// - A material with its fog off ([`crate::CpuMaterial`] `fog: false`) stays unfogged.
+/// - A marked instance draws through the forward pass, like any overridden instance (not the
+///   visibility buffer), and without subsurface scattering.
+/// - In a linear HDR frame (post stack or temporal upscaler on) the fog's far end reads as in a
+///   lit frame; the near color keeps the unlit path's existing HDR behavior (exposed and
+///   tonemapped by the post stack).
+/// - On Adreno GPUs the trimmed forward shader (`FORWARD_TRIM`) compiles the fog out: the
+///   surface draws as a plain unlit one, because the fogged path does not fit the shader size
+///   that links there (ADR-15016). The lite forward shader of the Mobile tiers keeps it.
+#[derive(Component, Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct UnlitFog;
+
+/// `pack` lanes with [`UnlitFog`] added: unlit and fogged, an identity tint when the instance
+/// has no other override.
+pub(crate) fn with_unlit_fog(over: [u32; 2]) -> [u32; 2] {
+    let tint = if over == [0, 0] { u32::MAX } else { over[0] };
+    [
+        tint,
+        over[1] | OVERRIDE_ACTIVE | OVERRIDE_UNLIT | OVERRIDE_UNLIT_FOG,
+    ]
+}
 
 /// How one entity draws, on top of its material (see the module docs).
 #[derive(Component, Debug, Clone, Copy, PartialEq, Default)]
@@ -422,6 +460,41 @@ pub fn extract_render_overrides(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unlit_fog_sets_unlit_and_keeps_the_other_lanes() {
+        let alone = with_unlit_fog(RenderOverride::default().pack());
+        assert_eq!(alone[0], u32::MAX, "identity tint without another override");
+        assert_eq!(alone[1], OVERRIDE_ACTIVE | OVERRIDE_UNLIT | OVERRIDE_UNLIT_FOG);
+        let ghost = RenderOverride::ghost(0.5).pack();
+        let both = with_unlit_fog(ghost);
+        assert_eq!(both[0], ghost[0]);
+        assert_eq!(both[1], ghost[1] | OVERRIDE_UNLIT | OVERRIDE_UNLIT_FOG);
+        let glow = RenderOverride {
+            emissive: Some([1.0, 0.5, 0.0]),
+            ..RenderOverride::default()
+        }
+        .pack();
+        assert_eq!(
+            with_unlit_fog(glow)[1] >> 8,
+            glow[1] >> 8,
+            "the emissive color bits stay"
+        );
+    }
+
+    #[test]
+    fn unlit_fog_bit_matches_the_forward_shaders() {
+        let line = format!("const OVERRIDE_UNLIT_FOG: u32 = {OVERRIDE_UNLIT_FOG}u;");
+        for (name, source) in [
+            ("lab_forward.wgsl", include_str!("../shaders/lab_forward.wgsl")),
+            (
+                "forward_mobile.wgsl",
+                include_str!("../shaders/forward_mobile.wgsl"),
+            ),
+        ] {
+            assert!(source.contains(&line), "{name} declares `{line}`");
+        }
+    }
 
     #[test]
     fn identity_packs_to_zero_and_reads_as_no_override() {

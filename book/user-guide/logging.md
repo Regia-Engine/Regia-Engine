@@ -40,8 +40,12 @@ let options = SessionOptions::default().with_async_writer(AsyncWriterBounds {
 ```
 
 Each session then has one worker. Producers enqueue. `flush` and `finish` drain what was
-accepted and sync. Drop joins the worker. There is no background thread left running after
-the handle is gone.
+accepted and sync, unless the queue is saturated (`max_records` records, the state a stalled
+sink leaves behind): then they return `WouldBlock` instead of waiting, and `finish` marks the
+session incomplete. `flush_bounded(usize::MAX)` drains a full queue when you know the sink is
+healthy. Drop joins an idle worker. A worker still inside a write or a sync is left to finish
+it: it keeps the session lock until it exits, so a later launch does not recover a log that is
+still being written.
 
 The queue is capped by record count and by bytes. A human line that is too long or does
 not fit is dropped and counted (`dropped_lines`, `dropped_bytes`, `oversize_lines`). The

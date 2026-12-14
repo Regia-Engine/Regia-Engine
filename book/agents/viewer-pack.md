@@ -6,12 +6,12 @@ folder of static files: no server, no stream (ADR-2540). The format is `regia.vi
 
 ```text
 <package>/
-  manifest.json     ids, every file with its size and BLAKE3, package_hash
-  mesh.rvm          every mesh, quantized (parts, part-swap alternatives, gem cuts per size)
-  recipe.json       the piece recipe (view_range, drives, gem slots)
-  options.json      option groups and values, layout, gem slots, the option record without cost
-  materials.json    the material entries the options can pick
-  textures/...      optional: small PNG or JPEG (KTX2 passed through)
+  manifest.json     ids, every file with its size and BLAKE3, package_hash (plus manifest.json.br)
+  mesh.rvm          every mesh, quantized, v2 with optional sparse morph targets (plus mesh.rvm.br)
+  recipe.json       the piece recipe (view_range, drives, gem slots) (plus recipe.json.br)
+  options.json      option groups and values, layout, kit_params, gem slots, option record without cost (plus .br)
+  materials.json    the material entries the options can pick (plus materials.json.br)
+  textures/...      optional: small PNG or JPEG (KTX2 passed through) (plus .br siblings)
 ```
 
 ## Cook one: `regia viewer pack`
@@ -39,8 +39,15 @@ What the cook writes:
 - **cheap hidden parts**: posts, threadless pins and end bases take the kit's last LOD;
 - **textures** scaled to `--max-texture-px` and re-encoded: color maps as JPEG quality 85,
   normals and masks as PNG; KTX2 passes through;
-- **the size report**, per file with gzip level-9 sizes (what a static host with compression
-  sends), against the budget of 3 MB (`--strict-budget` exits 1 over it).
+- **sparse morph targets and part parameters**: glTF 2.0 morph targets on kit parts are quantized into
+  `mesh.rvm` v2 and blended on the CPU once at pick time (never per frame); `bone_scale` and `morph`
+  `params` from `kit.json` are copied into `options.json` and clamped to their declared ranges;
+- **`.br` Brotli siblings**: each file (including `manifest.json`) is also written as `<file>.br`
+  (RFC 7932); `Package::from_files`, `read_dir` and the sample loader transparently fall back to `.br`
+  when an uncompressed file is absent, verifying decompressed size and BLAKE3;
+- **the size report**, per file with gzip level-9 and Brotli sizes, against the 3 MB total cap plus
+  the 2 MB mesh (`mesh.rvm`) and 0.6 MB compressed JSON sub-caps (`--strict-budget` exits 1 over any
+  cap). Studio `.renv` environments carry a 1.5 MB cap (`check_studio_bytes` / `viewer.env_info`).
 
 Output is byte-identical for identical inputs, so a host can cache by `package_hash`.
 
@@ -68,11 +75,11 @@ allocated; every index against the vertex count) and parse the JSON files.
 
 ```json
 { "ok": true, "package_id": "house-b/standin-round-prong", "package_hash": "blake3:…",
-  "format_version": 1,
+  "format_version": 2,
   "meshes": [{ "name": "gem:s1@2.25x2.25", "material_slot": "gem:s1", "vertices": 1061, "triangles": 802 }],
   "groups": [{ "group": "Material", "visual": true, "values": 4 }],
   "view_range": { "tilt_max_deg": 30, "spin": "none" },
-  "report": { "total_bytes": 73320, "budget_bytes": 3000000, "within_budget": true } }
+  "report": { "total_bytes": 73320, "budget_bytes": 3000000, "mesh_bytes": 62771, "mesh_budget_bytes": 2000000, "mesh_within_budget": true, "json_bytes": 10549, "json_compressed_bytes": 4120, "json_budget_bytes": 600000, "json_within_budget": true, "within_budget": true } }
 ```
 
 A damaged package is a result, not a call error: `{ "ok": false, "reason": "pack_hash_mismatch",
@@ -117,6 +124,7 @@ Which combinations are sold is the configurator's job (`regia_configurator`, the
 | `pack_too_large` | a file (64 MiB), the manifest (1 MiB) or the package (256 MiB, 512 files) is over its cap |
 | `pack_hash_mismatch` | a file's size or BLAKE3, or the `package_hash`, does not match |
 | `pack_bad_mesh` | `mesh.rvm` is damaged or a mesh is malformed |
+| `pack_bad_brotli` | a `.br` sibling is malformed or uses an unsupported Brotli feature |
 | `pack_bad_json` | `recipe.json`, `options.json`, `materials.json` or an input is not JSON |
 | `pack_bad_kit` | the part kit is malformed (kit.json, a GLB, a node, a gem cut that does not close) |
 | `pack_bad_recipe` | the recipe is malformed, names a part or cut no kit has, belongs to another house, or has a view_range the drag view refuses |

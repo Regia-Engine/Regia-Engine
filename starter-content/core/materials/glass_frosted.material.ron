@@ -1,0 +1,18 @@
+(
+    format_version: 7,
+    name: "M_GlassFrosted",
+    shader: Standard,
+    base: (
+        base_color: (0.92, 0.95, 0.98, 1.0),
+        metallic: 0.0,
+        roughness: 0.25,
+        emissive: (0.0, 0.0, 0.0),
+        emissive_strength: 1.0,
+        orm_packed: true,
+        ior: 1.5,
+    ),
+    hard_surface: (multi_scatter: true, specular_occlusion: true),
+    transmission: (factor: 0.9),
+    transmission_roughness: 0.45,
+    render_state: (alpha_mode: opaque, queue_offset: 0, alpha_cutoff: 0.5),
+)

@@ -14,8 +14,12 @@ and permissions are unchanged; an omitted cache does not fail feedback capture.
 Wait for the capture reply, then call `feedback.list` with the returned `name`.
 Check that `feedback.pipeline_cache` names an entry and
 `feedback.pipeline_cache_missing` is null. No renderer or saved cache means no
-attachment. Feedback never forces a driver snapshot; pipelines compiled since
-the last normal cache checkpoint are absent. Automatic crash bundles omit caches.
+attachment. For normal feedback captures, when the installed cache has unsaved
+pipelines and the GPU device is healthy, the feedback worker snapshots the live
+cache off-thread without blocking the frame thread or waiting for a disk cache
+checkpoint (ADR-11555). Automatic crash bundles attach the last saved `.fpc` from
+disk (reading only the saved file, never calling the GPU driver) so a crash report
+keeps the saved cache without risking a call into a faulted driver.
 
 Hosts can set `FeedbackConfig::pipeline_cache_max_bytes` (32 MiB by default,
 0 disables; capped to half the 256 MiB bundle reader limit). Hosts with an external
@@ -52,8 +56,10 @@ unsalted engine hash and can be false for a valid game-salted reference.
 Invalid CRC/checksum/key, unsafe archive names, symlink cache inputs, unreadable
 inputs and oversized files fail packaging. File reads are capped to the existing
 512 MiB FPCH limit and 256 MiB feedback-ZIP limit. ZIP entries are never extracted
-by their names. Compressed ZIPs and ZIP64 are unsupported; Regia feedback uses
-stored entries. Repack third-party archives outside this tool if necessary.
+by their names. Compressed ZIPs (any compression method other than stored `0`) are
+refused with the documented error code `zip_not_stored` (`CODE_ZIP_NOT_STORED`,
+ADR-11555); ZIP64 is unsupported. Regia feedback uses stored entries. Repack
+third-party archives outside this tool if necessary.
 
 Only package caches from trusted testers. Checksums detect corruption; they do
 not authenticate driver payloads. Runtime seeding still requires an exact GPU,

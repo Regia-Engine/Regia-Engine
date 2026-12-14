@@ -738,6 +738,10 @@ pub struct TextSystem {
     /// [`crate::scale::UiAccessibility::text_scale`]); `1.0` = as authored. The floor
     /// [`Self::min_font_px`] still applies after it.
     pub text_scale: f32,
+    /// Whether glyphs keep fractional sub-pixel atlas bins (`specs/18` § 2). Defaults to `false`
+    /// on Android so the glyph atlas caches one integer-snapped bitmap per glyph instead of up to
+    /// four horizontal sub-pixel variants; desktop defaults to `true`.
+    subpixel_positioning: bool,
 }
 
 impl Default for TextSystem {
@@ -756,11 +760,15 @@ impl TextSystem {
     }
 
     /// A `TextSystem` over the desktop system font database plus the embedded default set.
+    /// Browsers use the embedded set without querying host font files.
     ///
     /// System font files the font database cannot parse are skipped. Its per-file warnings
     /// (which name a user's font paths) are counted instead of logged: one `debug` line per
     /// process names how many were skipped (v0.5.1, [`count_font_scan_warnings`]).
     pub fn with_system_fonts() -> Self {
+        if cfg!(target_arch = "wasm32") {
+            return Self::embedded_only();
+        }
         let mut db = ct::fontdb::Database::new();
         let ((), skipped) = count_font_scan_warnings(|| db.load_system_fonts());
         note_skipped_system_fonts(skipped);
@@ -787,7 +795,28 @@ impl TextSystem {
             fonts_changed: false,
             min_font_px: 0.0,
             text_scale: 1.0,
+            subpixel_positioning: !cfg!(target_os = "android"),
         }
+    }
+
+    /// Whether shaped glyphs keep fractional sub-pixel positioning bins (`specs/18` § 2).
+    /// Defaults to `false` on Android and `true` on desktop.
+    #[must_use]
+    pub fn subpixel_positioning(&self) -> bool {
+        self.subpixel_positioning
+    }
+
+    /// Enables or disables sub-pixel glyph positioning (`specs/18` § 2). Returns whether the
+    /// setting changed. When `false`, baselines are rounded and every glyph's sub-pixel bins are
+    /// snapped to [`ct::SubpixelBin::Zero`] at the nearest integer pen position, cutting atlas
+    /// memory on mobile. `UiPlugin` invalidates layout and shaping before its next layout pass.
+    pub fn set_subpixel_positioning(&mut self, enabled: bool) -> bool {
+        if self.subpixel_positioning == enabled {
+            return false;
+        }
+        self.subpixel_positioning = enabled;
+        self.fonts_changed = true;
+        true
     }
 
     /// Loads a font from bytes (project fonts / `Font` assets).
@@ -863,6 +892,24 @@ impl TextSystem {
     /// Rasterizes one glyph bitmap (monochrome mask or color emoji) on demand.
     pub fn glyph_image(&mut self, cache_key: ct::CacheKey) -> Option<ct::SwashImage> {
         self.swash.get_image(&mut self.font_system, cache_key).clone()
+    }
+
+    /// Shapes `text` like [`Self::shape`], temporarily using `subpixel` instead of
+    /// [`Self::subpixel_positioning`] without changing the text system's setting or invalidating
+    /// live nodes.
+    pub fn shape_with_subpixel(
+        &mut self,
+        text: &Text,
+        scale: f32,
+        max_width: Option<f32>,
+        loc: &Localization,
+        subpixel: bool,
+    ) -> ShapedText {
+        let prev = self.subpixel_positioning;
+        self.subpixel_positioning = subpixel;
+        let shaped = self.shape(text, scale, max_width, loc);
+        self.subpixel_positioning = prev;
+        shaped
     }
 
     /// Shapes `text` into placed glyphs at `scale` (UI px → physical px), wrapped to at most
@@ -1164,7 +1211,7 @@ impl TextSystem {
         let mut missing_glyphs = 0u32;
         let mut truncated = false;
         let mut decorations = Vec::new();
-        let snap = cfg!(target_os = "android"); // sub-pixel positioning off on mobile
+        let snap = !self.subpixel_positioning; // sub-pixel positioning off on mobile
         let fallback_color = text.spans.first().map(|s| s.style.color).unwrap_or_default();
         for run in buffer.layout_runs() {
             if !run.decorations.is_empty() {
@@ -1217,7 +1264,11 @@ impl TextSystem {
                 } else {
                     (0.0, run.line_y)
                 };
-                let physical = glyph.physical(offset, 1.0);
+                let physical = if snap {
+                    snap_physical_glyph(glyph.physical(offset, 1.0))
+                } else {
+                    glyph.physical(offset, 1.0)
+                };
                 let color = glyph.color_opt.map_or(fallback_color, decoded_color);
                 glyphs.push(PlacedGlyph {
                     cache_key: physical.cache_key,
@@ -1281,6 +1332,26 @@ impl ShapedText {
         }
         true
     }
+}
+
+/// Snaps a cosmic-text [`ct::PhysicalGlyph`] to whole pixels by folding `x_bin`/`y_bin` into
+/// the integer pen position and resetting both bins to [`ct::SubpixelBin::Zero`].
+fn snap_physical_glyph(mut physical: ct::PhysicalGlyph) -> ct::PhysicalGlyph {
+    if matches!(
+        physical.cache_key.x_bin,
+        ct::SubpixelBin::Two | ct::SubpixelBin::Three
+    ) {
+        physical.x = physical.x.saturating_add(1);
+    }
+    if matches!(
+        physical.cache_key.y_bin,
+        ct::SubpixelBin::Two | ct::SubpixelBin::Three
+    ) {
+        physical.y = physical.y.saturating_add(1);
+    }
+    physical.cache_key.x_bin = ct::SubpixelBin::Zero;
+    physical.cache_key.y_bin = ct::SubpixelBin::Zero;
+    physical
 }
 
 /// How far (physical px) layout's pixel rounding can leave a node narrower than the text it was
@@ -2077,6 +2148,12 @@ impl HanVariant {
     }
 }
 
+#[cfg(any(target_arch = "wasm32", test))]
+#[path = "platform/web.rs"]
+mod web_platform;
+#[cfg(target_arch = "wasm32")]
+use web_platform::{ARABIC, COMMON, HANGUL, han};
+
 #[cfg(all(unix, not(any(target_os = "android", target_os = "macos"))))]
 mod han {
     pub(super) const SIMPLIFIED: &[&str] = &[
@@ -2487,12 +2564,13 @@ pub fn shape_text(
                 }
         });
         if current {
-            // Colors are not part of the digest: a color-only change recolors in place.
-            if !unchanged
-                && let Some(s) = shaped.as_mut()
-                && s.colors_digest != colors_digest(&text)
-            {
-                s.recolor(&text);
+            // Colors are not part of the digest: a color-only change recolors in place against
+            // the same expanded spans that `shape` digested.
+            if !unchanged && let Some(s) = shaped.as_mut() {
+                let expanded = markup_expanded(&text, &loc);
+                if s.colors_digest != colors_digest(&expanded) {
+                    s.recolor(&expanded);
+                }
             }
             continue;
         }
@@ -3400,6 +3478,302 @@ mod tests {
             assert!(
                 sys.shape(&unmarked, 1.0, None, &loc).glyphs.len() > plain.glyphs.len(),
                 "{label}: without markup the tags are shaped"
+            );
+        }
+    }
+
+    #[test]
+    fn subpixel_positioning_defaults_off_on_android_and_on_elsewhere() {
+        let sys = TextSystem::embedded_only();
+        assert_eq!(sys.subpixel_positioning(), !cfg!(target_os = "android"));
+    }
+
+    #[test]
+    fn subpixel_positioning_off_zeroes_bins_and_reduces_atlas_keys() {
+        use std::collections::HashSet;
+
+        let loc = Localization::default();
+        let sample = Text::new(
+            "The quick brown fox jumps over the lazy dog. Pack my box with five dozen liquor jugs.",
+        )
+        .with_style(TextStyle {
+            font_px: 17.0,
+            ..Default::default()
+        });
+        let mut sys = TextSystem::embedded_only();
+        sys.set_subpixel_positioning(true);
+        let subpixel = sys.shape(&sample, 1.0, None, &loc);
+        let subpixel_bins: HashSet<(ct::SubpixelBin, ct::SubpixelBin)> = subpixel
+            .glyphs
+            .iter()
+            .map(|g| (g.cache_key.x_bin, g.cache_key.y_bin))
+            .collect();
+        let subpixel_keys: HashSet<ct::CacheKey> = subpixel.glyphs.iter().map(|g| g.cache_key).collect();
+        assert!(
+            subpixel_bins.len() > 1,
+            "with sub-pixel positioning on, a Latin sentence must span multiple sub-pixel bins: {subpixel_bins:?}"
+        );
+
+        assert!(sys.set_subpixel_positioning(false));
+        assert!(!sys.set_subpixel_positioning(false));
+        let snapped = sys.shape(&sample, 1.0, None, &loc);
+        assert_eq!(snapped.glyphs.len(), subpixel.glyphs.len());
+        for (a, b) in subpixel.glyphs.iter().zip(&snapped.glyphs) {
+            assert_eq!(
+                (b.cache_key.x_bin, b.cache_key.y_bin),
+                (ct::SubpixelBin::Zero, ct::SubpixelBin::Zero),
+                "every glyph must use SubpixelBin::Zero when sub-pixel positioning is off"
+            );
+            assert!(
+                (b.pen[0] - a.pen[0]).abs() <= 1 && (b.pen[1] - a.pen[1]).abs() <= 1,
+                "snapped pen {:?} drifted more than 1 px from sub-pixel pen {:?}",
+                b.pen,
+                a.pen
+            );
+        }
+        let snapped_keys: HashSet<ct::CacheKey> = snapped.glyphs.iter().map(|g| g.cache_key).collect();
+        assert!(
+            snapped_keys.len() < subpixel_keys.len(),
+            "integer snapping must reduce distinct atlas keys ({} vs {})",
+            snapped_keys.len(),
+            subpixel_keys.len()
+        );
+    }
+
+    #[test]
+    fn set_subpixel_positioning_invalidates_shaping_generation() {
+        let mut app = App::new();
+        app.insert_resource(Localization::default())
+            .insert_resource(TextSystem::embedded_only())
+            .add_systems(Update, sync_font_locale);
+        app.update();
+        let before = app.world().resource::<Localization>().generation.0;
+        let current = app.world().resource::<TextSystem>().subpixel_positioning();
+        assert!(
+            app.world_mut()
+                .resource_mut::<TextSystem>()
+                .set_subpixel_positioning(!current)
+        );
+        app.update();
+        let after = app.world().resource::<Localization>().generation.0;
+        assert_eq!(after, before.wrapping_add(1));
+    }
+
+    /// A `<color>` run in bound or localized markup keeps its color across a base-color edit
+    /// (which marks [`Text`] changed without changing [`text_digest`]) and on later cached
+    /// [`shape_text`] frames. A plain red span (markup off) is the control.
+    #[test]
+    fn markup_color_survives_the_next_shape_text_frame() {
+        let red = decoded_color(cosmic_color(UiColor::from_hex("#FF0000").expect("hex")));
+        let blue = UiColor::from_hex("#0000FF").expect("hex");
+        let mut app = App::new();
+        app.insert_resource(TextSystem::embedded_only())
+            .insert_resource(
+                Localization::new(
+                    vec![("en".to_owned(), "greet = <color=#FF0000>Hi</color>\n".to_owned())],
+                    Some("en".to_owned()),
+                )
+                .expect("loads"),
+            )
+            .add_systems(Update, shape_text);
+        let bound = app
+            .world_mut()
+            .spawn((
+                Text::new("<color=#FF0000>Hi</color>").with_markup(true),
+                ShapedText::default(),
+            ))
+            .id();
+        let localized = app
+            .world_mut()
+            .spawn((
+                Text {
+                    spans: vec![TextSpan::loc("greet")],
+                    ..Text::default()
+                }
+                .with_markup(true),
+                ShapedText::default(),
+            ))
+            .id();
+        let plain = app
+            .world_mut()
+            .spawn((
+                Text::new("Hi").with_style(TextStyle {
+                    color: UiColor::from_hex("#FF0000").expect("hex"),
+                    ..TextStyle::default()
+                }),
+                ShapedText::default(),
+            ))
+            .id();
+        let color_of = |app: &App, entity: Entity| {
+            app.world()
+                .get::<ShapedText>(entity)
+                .expect("shaped")
+                .glyphs
+                .first()
+                .expect("glyph")
+                .color
+        };
+        app.update();
+        assert_eq!(color_of(&app, plain), red, "plain red span, shaped frame");
+        assert_eq!(color_of(&app, bound), red, "bound markup color, shaped frame");
+        assert_eq!(
+            color_of(&app, localized),
+            red,
+            "localized markup color, shaped frame"
+        );
+        // Write the source span color so `Text` is marked changed while `text_digest` is unchanged.
+        for entity in [bound, localized] {
+            app.world_mut().get_mut::<Text>(entity).expect("text").spans[0]
+                .style
+                .color = blue;
+        }
+        app.update();
+        assert_eq!(
+            color_of(&app, plain),
+            red,
+            "plain red span, after base-color edit"
+        );
+        assert_eq!(
+            color_of(&app, bound),
+            red,
+            "bound markup color survives base-color edit"
+        );
+        assert_eq!(
+            color_of(&app, localized),
+            red,
+            "localized markup color survives base-color edit"
+        );
+        app.update();
+        assert_eq!(color_of(&app, plain), red, "plain red span, cached frame");
+        assert_eq!(color_of(&app, bound), red, "bound markup color, cached frame");
+        assert_eq!(
+            color_of(&app, localized),
+            red,
+            "localized markup color, cached frame"
+        );
+    }
+
+    /// Editing the base span color of mixed markup recolors uncolored runs and their decorations
+    /// in place without reshaping, while preserving explicit `<color>` tags.
+    #[test]
+    fn markup_base_color_edit_recolors_plain_runs_and_keeps_tag_color() {
+        let white = decoded_color(cosmic_color(UiColor::WHITE));
+        let red = decoded_color(cosmic_color(UiColor::from_hex("#FF0000").expect("hex")));
+        let blue_src = UiColor::from_hex("#0000FF").expect("hex");
+        let blue = decoded_color(cosmic_color(blue_src));
+        let mut app = App::new();
+        app.insert_resource(TextSystem::embedded_only())
+            .insert_resource(
+                Localization::new(
+                    vec![(
+                        "en".to_owned(),
+                        "mixed = <u>Ok</u> <s><color=#FF0000>Hi</color></s>\n".to_owned(),
+                    )],
+                    Some("en".to_owned()),
+                )
+                .expect("loads"),
+            )
+            .add_systems(Update, shape_text);
+        let bound = app
+            .world_mut()
+            .spawn((
+                Text::new("<u>Ok</u> <s><color=#FF0000>Hi</color></s>").with_markup(true),
+                ShapedText::default(),
+            ))
+            .id();
+        let localized = app
+            .world_mut()
+            .spawn((
+                Text {
+                    spans: vec![TextSpan::loc("mixed")],
+                    ..Text::default()
+                }
+                .with_markup(true),
+                ShapedText::default(),
+            ))
+            .id();
+        app.update();
+        let mut before = Vec::new();
+        for (label, entity) in [("bound", bound), ("localized", localized)] {
+            let shaped = app.world().get::<ShapedText>(entity).expect("shaped").clone();
+            assert_eq!(
+                shaped.glyphs.first().expect("first glyph").color,
+                white,
+                "{label}: plain run starts white"
+            );
+            assert_eq!(
+                shaped.glyphs.last().expect("last glyph").color,
+                red,
+                "{label}: tagged run starts red"
+            );
+            let underline = shaped
+                .decorations
+                .iter()
+                .find(|d| !d.strike)
+                .expect("plain underline decoration");
+            let strike = shaped
+                .decorations
+                .iter()
+                .find(|d| d.strike)
+                .expect("tagged strikethrough decoration");
+            assert_eq!(underline.color, white, "{label}: plain underline starts white");
+            assert_eq!(strike.color, red, "{label}: tagged strikethrough starts red");
+            before.push((
+                label,
+                entity,
+                shaped.digest,
+                shaped
+                    .glyphs
+                    .iter()
+                    .map(|g| (g.cache_key, g.pen))
+                    .collect::<Vec<_>>(),
+            ));
+        }
+        for entity in [bound, localized] {
+            app.world_mut().get_mut::<Text>(entity).expect("text").spans[0]
+                .style
+                .color = blue_src;
+        }
+        app.update();
+        for (label, entity, digest, layout) in before {
+            let shaped = app.world().get::<ShapedText>(entity).expect("shaped");
+            assert_eq!(shaped.digest, digest, "{label}: recolored without reshape");
+            assert_eq!(
+                shaped
+                    .glyphs
+                    .iter()
+                    .map(|g| (g.cache_key, g.pen))
+                    .collect::<Vec<_>>(),
+                layout,
+                "{label}: glyph positions unchanged"
+            );
+            assert_eq!(
+                shaped.glyphs.first().expect("first glyph").color,
+                blue,
+                "{label}: plain run follows base color edit"
+            );
+            assert_eq!(
+                shaped.glyphs.last().expect("last glyph").color,
+                red,
+                "{label}: tagged run keeps markup color"
+            );
+            let underline = shaped
+                .decorations
+                .iter()
+                .find(|d| !d.strike)
+                .expect("plain underline decoration");
+            let strike = shaped
+                .decorations
+                .iter()
+                .find(|d| d.strike)
+                .expect("tagged strikethrough decoration");
+            assert_eq!(
+                underline.color, blue,
+                "{label}: plain underline follows base color edit"
+            );
+            assert_eq!(
+                strike.color, red,
+                "{label}: tagged strikethrough keeps markup color"
             );
         }
     }

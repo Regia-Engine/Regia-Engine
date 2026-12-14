@@ -69,8 +69,15 @@ The gate runs on two kinds of host:
 - a fast pre-check for bare `rust` fences in `book/` that cannot compile;
 - clippy and rustdoc;
 - the xtask checks in the build machines gate's order: `check-versions`, `notices --check`, `check-formats`, `book-check`,
-  `check-shaders`, `check-unwraps`, `check-layers`, `check-packaging`, `api-snapshot` (a removed or changed public
-  item of a stable crate; `docs/api-snapshots/README.md` says how to update the snapshots, the deprecation window and the `freeze` switch);
+  `adr-index --check`, `manual --check`, `check-shaders`, `check-unwraps`, `check-layers`, `check-packaging`,
+  `api-snapshot` (a removed or changed public item of a stable crate; `docs/api-snapshots/README.md` says how to
+  update the snapshots, the deprecation window and the `freeze` switch). `adr-index --check` (the generated
+  `docs/decisions-index.md` is current) and `manual --check` (the generated `book/reference/*.md` pages and
+  `docs/manual/manual.html` are current) are the documentation checks that were green on the v0.9 base and ran in no
+  gate before ADR-11269. Both files are regenerated on the integration branch before the gate, so in a tree that
+  appended an ADR or edited a page under `book/` they are red until then, and preflight stops there, before
+  `check-shaders`. CI runs the same two commands, and the build machines gate's CPU runner names them in its explicit check
+  loop;
 - `doc-examples` (the compiled doc examples of the stable crates may not drop; `docs/ci/doc-examples.toml` holds the floors and `docs/04-conventions.md` § 14 the rule);
 - the feature matrix (`cargo xtask check-features`, below; `--no-features` skips it);
 - a test build (`cargo test --workspace --no-run`; `--no-build` skips it).
@@ -157,3 +164,10 @@ non-reference build.
 | `REGIA_PLATE_DIR=<dir>` | every golden compare records a plate there, also under `REGIA_SKIP_GOLDENS=1`: the frame as a PNG and its PSNR against the golden as a `.plate` line. `cargo xtask plate-floors check` holds them to the per-vendor floors in `docs/ci/plate-floors.toml` (`docs/06-testing-and-ci.md` section 13). |
 | `REGIA_SPIRV_VAL_FALLBACK=1` | when `spirv-val` is **not installed**, `check-shaders` and the shader tests run naga validation and the explicit-layout scan alone. Without the variable a missing `spirv-val` is an error. Only a gate host without SPIRV-Tools sets it, and a warning is printed. The scan (`regia_render::spirv_explicit_layout_violations`, ADR-026's rule) runs on every host anyway, because older `spirv-val` releases (the build server's 2025.1) do not check that rule. An explicit layout on Function or Private storage is an error; `ArrayStride` on a Workgroup array is naga 30's known output and is reported as a warning (ADR-135), as is `spirv-val`'s VUID-10684 for it. |
 | `CARGO_TARGET_DIR` | followed by the terrain cook test (finds `regia` beside its own executable) and by `regia package` (looks there first for the binary it built). |
+
+## What `book-check` fails on
+
+Besides `agent-coverage` (above), `book-check` fails when a method of `book/COVERAGE.md` has no example block
+(ADR-12468: a fenced call on one of its pages) and when a `json` example in the agent guide is not a request the
+schema accepts (`cargo xtask agent-examples`). The rule of the agent guide is in
+[Example blocks for every method](../agents/protocol.md#example-blocks-for-every-method).

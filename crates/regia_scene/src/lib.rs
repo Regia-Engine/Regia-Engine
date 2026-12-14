@@ -81,6 +81,14 @@ pub mod unique_name;
 pub mod layer_file;
 // Level variants: a level as a base level plus differences (ADR-7823).
 pub mod level_variant;
+// A character's body as world-space capsules: capsule occlusion and foliage contact (ADR-11270).
+pub mod character_capsules;
+// The seeded 3D wind field and its CPU mirror (spec 141 § 5, ADR-11450).
+pub mod wind_field;
+// Entity metadata and assets embedded in an entity (ADR-13349).
+pub mod entity_data;
+// The Outliner's empty folders saved with a level (scene format v16, ADR-12507).
+pub mod level_folders;
 
 // Root paths for the transform types: several crates (framework, samples, editor) use
 // `regia_scene::Transform` directly and predate the module split.
@@ -133,6 +141,8 @@ impl Plugin for ScenePlugin {
             .register_type::<components::EntityGuid>()
             .register_type::<components::Tags>()
             .register_type::<components::EditorFolder>()
+            .register_type::<hierarchy::ChildOrder>()
+            .register_type::<components::CreationOrdinal>()
             .register_type::<unique_name::UniqueName>()
             .register_type::<components::Layers>()
             .register_type::<components::MapLayer>()
@@ -152,6 +162,7 @@ impl Plugin for ScenePlugin {
             .register_type::<level::Persistent>()
             .register_type::<layers::LayerMembership>()
             .register_type::<layers::LevelLayers>()
+            .register_type::<level_folders::LevelFolders>()
             .register_type::<layers::LayerEntry>()
             .register_type::<layers::LayerState>()
             .register_type::<layers::LayerPeers>()
@@ -184,6 +195,7 @@ impl Plugin for ScenePlugin {
             .register_type::<weather::SurfaceWeatherMode>()
             .register_type::<weather::WeatherAir>();
         kind::add_to_app(app);
+        entity_data::register(app);
 
         app.init_resource::<prefab::PrefabLibrary>()
             .init_resource::<level::LevelLibrary>()

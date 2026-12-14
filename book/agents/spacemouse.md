@@ -90,8 +90,10 @@ editor panes that read the cap and the navigation mode each uses, through the sa
 
 | Pane | Mode | What the cap does |
 |---|---|---|
-| `viewport_perspective` | `orbit`, or `fly` | Orbit around the target; Fly while the fly chord (right mouse button) is held over the pane, or always with `fly: true` (the eye moves at the camera's fly speed and the view turns about the eye; pitch stays within ±1.45 rad, no roll) |
-| `viewport_ortho` | `orbit` | Pan and zoom in the view plane |
+| `viewport_perspective` | `orbit`, or `fly` | Orbit around the target; Fly while the fly chord (right mouse button) is held over the pane, or always with `fly: true` (the eye moves at the effective camera fly speed, including distance scaling, and the view turns about the eye; pitch stays within ±1.45 rad, no roll) |
+| `viewport_ortho` | `view2d` | Pan by a share of the orthographic visible height and zoom in all six orthographic view directions (including the Front view used by the 2D tab); rotation is ignored |
+| `ui_designer` | `view2d` | Pan and center-anchored zoom over the UI canvas without editing the document |
+| `material_graph`, `procedural_graph`, `logic_graph`, `animation_graph` | `view2d` | Pan and center-anchored zoom within 0.2..=2.0 over the node canvas (including hovered nodes on its transformed sublayer) without editing the graph |
 | `anim_clip_timeline` | `timeline` | Twist scrubs the playhead by a share of the visible span; push and pull zoom the time axis about the playhead |
 | `anim_clip_curves`, `sequence_curves` | `view2d` | Pan by a share of the visible extent per axis; push away zooms in |
 

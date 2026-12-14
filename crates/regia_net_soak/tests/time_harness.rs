@@ -690,3 +690,68 @@ fn the_predicted_tick_never_steps_backward_on_jittery_paths() {
         );
     }
 }
+
+/// KI-TD-013 (ADR-12191): the time harness runs `ticks_per_update` fixed ticks per update while
+/// keeping `TICK_US` (16,667 us) as the default period. `N = 3` advances the server and client
+/// tick counters by 3 in a single update.
+#[test]
+fn time_harness_runs_n_fixed_ticks_per_update() {
+    assert_eq!(TICK_US, 16_667);
+    let default_opts = TimedOptions::default();
+    assert_eq!(default_opts.ticks_per_update, 1);
+
+    // Default N = 1: one server update advances the tick counter by 1.
+    let mut one = TimedHub::new::<Game>(default_opts, setup).expect("server");
+    assert_eq!(one.server_tick(), 0);
+    one.step();
+    assert_eq!(one.server_updates(), 1);
+    assert_eq!(one.server_tick(), 1);
+
+    // N = 3: one server update advances the tick counter by 3, and the next server update is due
+    // at 3 * TICK_US.
+    let mut three = TimedHub::new::<Game>(
+        TimedOptions {
+            ticks_per_update: 3,
+            ..TimedOptions::default()
+        },
+        setup,
+    )
+    .expect("server");
+    let link = named_link("clean", 0, 10_000);
+    let c = three.add_client_at::<Game>(link, TICK_US).expect("client");
+    assert_eq!(three.server_tick(), 0);
+    assert_eq!(
+        three
+            .client_world(c)
+            .resource::<regia_net::runtime::NetNode>()
+            .tick
+            .0,
+        0
+    );
+
+    // t = 0: server's first update runs 3 fixed ticks.
+    three.step();
+    assert_eq!(three.server_updates(), 1);
+    assert_eq!(three.server_ticks(), 3);
+    assert_eq!(
+        three.server_tick(),
+        3,
+        "N = 3 must advance server_tick by 3 per update"
+    );
+
+    // t = TICK_US: client's first update runs 3 fixed ticks (NetNode.tick stays 0 until connected).
+    three.step();
+    assert_eq!(three.client_updates(c), 1);
+    assert_eq!(
+        three.client_ticks(c),
+        3,
+        "N = 3 must advance client fixed ticks by 3 per update"
+    );
+
+    // t = 3 * TICK_US: server's second update advances server_tick from 3 to 6.
+    three.step();
+    assert_eq!(three.now_us(), 3 * TICK_US);
+    assert_eq!(three.server_updates(), 2);
+    assert_eq!(three.server_ticks(), 6);
+    assert_eq!(three.server_tick(), 6);
+}

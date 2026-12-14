@@ -639,8 +639,19 @@ impl FastIterate {
         self.job.is_some()
     }
 
-    /// Takes a finished push's result, waiting at most `wait` for it.
+    /// Makes a finished baseline scan the known state, so `baseline` reads `ready` before any push
+    /// (a push joins the scan itself; without this, status said `scanning` until the first push).
+    fn settle_baseline(&mut self) {
+        if matches!(&self.known, Known::Scanning(handle) if handle.is_finished())
+            && let Known::Scanning(handle) = std::mem::take(&mut self.known)
+        {
+            self.known = Known::Ready(handle.join().unwrap_or_default());
+        }
+    }
+
+    /// Takes a finished push's result, waiting at most `wait` for it (and a finished baseline scan).
     fn collect(&mut self, wait: Duration) {
+        self.settle_baseline();
         let Some(job) = &self.job else {
             return;
         };
@@ -1167,6 +1178,54 @@ mod tests {
         let status = editor_fast_iterate_status(&mut world, &json!({})).expect("status");
         assert_eq!(status["runs"], 0);
         assert_eq!(status["running"], Value::Null);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The status reads `scanning` while the baseline scan runs and `ready` once it has finished,
+    /// with no push (on the Pixel round, `baseline` stayed `scanning` for 120 s until a push joined
+    /// the scan). The scan is the real `scan_cooked` over a one-file cache; it starts only when the
+    /// test releases the gate, so the `scanning` read is deterministic.
+    #[test]
+    fn a_finished_baseline_scan_reads_ready_without_a_push() {
+        let root = regia_test_utils::unique_temp_dir("fast-iterate-baseline");
+        let cache = root.join("cache");
+        cooked(&cache, AssetId::new_random(), b"one cooked file");
+        let mut world = World::new();
+        let (gate, wait) = channel::<()>();
+        let scan = std::thread::spawn(move || {
+            let _ = wait.recv();
+            scan_cooked(&cache, &CookedManifest::default())
+                .map_or_else(|_| CookedManifest::default(), |(m, _)| m)
+        });
+        world.insert_resource(FastIterate {
+            launch: Some(3),
+            known: Known::Scanning(scan),
+            ..FastIterate::default()
+        });
+        let status = editor_fast_iterate_status(&mut world, &json!({})).expect("status");
+        assert_eq!(status["baseline"], "scanning", "{status}");
+        gate.send(()).expect("release the scan");
+        // Hang guard only: the scan of one file ends long before it; the read below decides.
+        let guard = Instant::now() + Duration::from_secs(120);
+        let status = loop {
+            let status = editor_fast_iterate_status(&mut world, &json!({})).expect("status");
+            if status["baseline"] != "scanning" || Instant::now() > guard {
+                break status;
+            }
+            std::thread::yield_now();
+        };
+        assert_eq!(
+            status["baseline"], "ready",
+            "a finished scan is the baseline before any push: {status}"
+        );
+        assert_eq!(
+            (status["runs"].clone(), status["running"].clone()),
+            (json!(0), Value::Null)
+        );
+        match &world.resource::<FastIterate>().known {
+            Known::Ready(manifest) => assert_eq!(manifest.len(), 1, "the scan's manifest is kept"),
+            _ => panic!("the baseline is ready"),
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 }

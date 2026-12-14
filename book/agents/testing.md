@@ -191,12 +191,30 @@ Inject raw input events and/or action values (deterministic, replayable).
 
 | Param | Type | Required | Default and limit |
 |---|---|---|---|
-| `events` | array | no | Raw events: { type: key/mouse_button/cursor/wheel/touch/back, ... }. |
+| `events` | array | no | Raw events: { type: key/mouse_button/cursor/wheel/touch/back/gamepad_button/gamepad_axis/gamepad_connect/gamepad_disconnect, ... }. |
 | `actions` | array | no | { action, value, at_frame?, duration_frames? } — values: number, [x,y(,z)] or {x,y,z}. |
 
 Result: `{ injected, scheduled, frame }`.
 
-Errors besides the universal codes: `F0003`, `F0013`, `play_gate_text`.
+Errors besides the universal codes: `F0003`, `F0013`, `play_gate_text`, `play_inject_no_gamepads`.
+
+Gamepad events drive injected pads `0` to `15` (`pad`, default 0); the game sees each as a connected pad with
+the device id `regia_agent::INJECTED_PAD_DEVICE + pad`, read through `regia_input::Gamepads` like a real one:
+
+| Event | Fields |
+|---|---|
+| `gamepad_button` | `button` (`South`, `East`, `West`, `North`, `LeftShoulder`, `RightShoulder`, `LeftTrigger`, `RightTrigger`, `LeftStick`, `RightStick`, `DPadUp`, `DPadDown`, `DPadLeft`, `DPadRight`, `Start`, `Select`, `Mode`; `dpad_up` spelling works too), `state` (`pressed` or `released`), `value` (0..=1; without `state`, past the press threshold is pressed; without both, pressed is 1). |
+| `gamepad_axis` | `axis` (`LeftStickX`, `LeftStickY`, `RightStickX`, `RightStickY`, `LeftTrigger`, `RightTrigger`, `DPadX`, `DPadY`), `value` (required; triggers 0..=1, the rest -1..=1, stick y up is +1). |
+| `gamepad_connect` | `name` (default `gamepad`). |
+| `gamepad_disconnect` | none. |
+
+A bad field is `F0003` and the batch writes nothing. A gamepad event in an app without `regia_input::InputPlugin`
+is `play_inject_no_gamepads` (no window is needed for gamepad events). The editor's Game tabs forward the
+machine's pads this way (`book/agents/pie-net.md` § Game tabs).
+
+```json
+play.inject_input {"events": [{"type": "gamepad_connect", "pad": 0, "name": "pad"}, {"type": "gamepad_button", "pad": 0, "button": "South", "state": "pressed"}, {"type": "gamepad_axis", "pad": 0, "axis": "LeftStickX", "value": 0.5}]}
+```
 
 A key event may set `scancode` (a physical key: a non-negative integer that fits in `u32`). The player sees `physical_key` `scancode:N` and an empty `logical_key`. A scancode together with non-empty `text` is `play_gate_text` and that batch writes nothing. A key that omits `scancode` still uses `key`. An omitted `text` on that name copies the name into `logical_key`.
 

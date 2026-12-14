@@ -34,6 +34,8 @@ regia_asset = { workspace = true }
 regia_asset_pipeline = { workspace = true }
 regia_core = { workspace = true }
 regia_physics = { workspace = true }
+# `check-formats` hashes the convex collision model layout (`regia_phys_core::geom`, ADR-14206).
+regia_phys_core = { workspace = true }
 # The window messages the code-only UI target registers (`agent-bench`, ADR-2621).
 regia_platform = { workspace = true }
 regia_procgen = { workspace = true }

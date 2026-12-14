@@ -17,6 +17,14 @@ Adding a token key or widget property is additive and never bumps the version; r
 changing its meaning or unit, needs a version bump, a migrator and `regia upgrade-project` support
 (`docs/specs/12-assets.md` § 4a).
 
+## Structural schema
+
+[`theme.schema.json`](theme.schema.json) names the structural keys. `regia_ui::check_theme_schema` rejects an unknown
+structural key (`ThemeError::UnknownKey`, code `theme_unknown_key`) on the document, a font, a type or variation, and a
+style rule. Token maps and property maps stay open. `parse_theme_ron` does not use that check: unknown top-level fields
+are still ignored on load, and unknown token and property keys still round-trip (ADR-277). The serde field list hashed
+as `theme` in `format-hashes.ron` is unchanged by the checker.
+
 ## File shape
 
 ```ron

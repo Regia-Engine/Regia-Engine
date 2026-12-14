@@ -39,6 +39,14 @@
 //! ([`PanelInstanceState`]) by tab id. Instance 0 is the bare id, so a version 1 or 2 file reads as
 //! version 3 with instance 0 of each panel (the migration is the version number only).
 //!
+//! Version 4 (ADR-12507, KI-ED-117 (i)) saves utility panel tabs ([`crate::utility_panel`]) as
+//! `utility:<panel id>` ([`UTILITY_TAB_PREFIX`]). [`LayoutDoc::to_dock`] places such a tab by its
+//! id and lists it in [`RestoreReport::utility`]; the shell then loads the panel
+//! ([`crate::utility_panel::resolve_restored_tabs`]) and drops the tab when the panel is gone. A
+//! version 1 to 3 file has no such id and reads as version 4 unchanged (the migration is the
+//! version number only); an editor that reads up to version 3 refuses a version 4 file as newer
+//! and leaves it untouched.
+//!
 //! The agent surface is `editor.layout_get`, `editor.layout_save`, `editor.layout_apply` and
 //! `editor.layout_reset` (`book/agents/editor-preferences.md`).
 
@@ -51,8 +59,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::shell::Panel;
 
-/// Current version of `editor_layout.ron`.
-pub const EDITOR_LAYOUT_FORMAT_VERSION: u32 = 3;
+/// Current version of `editor_layout.ron` (4: utility panel tabs, [`UTILITY_TAB_PREFIX`]).
+pub const EDITOR_LAYOUT_FORMAT_VERSION: u32 = 4;
+/// The tab id prefix of a utility panel in a saved layout: `utility:<panel id>` (version 4).
+pub const UTILITY_TAB_PREFIX: &str = "utility:";
+/// The longest utility panel id a saved tab may name.
+pub const MAX_UTILITY_TAB_ID: usize = 256;
 /// The deepest split nesting a layout may have.
 pub const MAX_DEPTH: usize = 10;
 /// The most tabs a layout may name.
@@ -139,6 +151,9 @@ pub const BUILT_IN_PANELS: &[Panel] = &[
     Panel::Goap,
     Panel::RigGraph,
     Panel::DspGraph,
+    Panel::ConsoleVars,
+    Panel::ApiReference,
+    Panel::SpriteClip,
 ];
 
 impl Panel {
@@ -227,6 +242,9 @@ impl Panel {
             Self::Goap => "goap",
             Self::RigGraph => "rig_graph",
             Self::DspGraph => "dsp_graph",
+            Self::ConsoleVars => "console_vars",
+            Self::ApiReference => "api_reference",
+            Self::SpriteClip => "sprite_clip",
         }
     }
 
@@ -312,15 +330,32 @@ const DEFAULT_BOTTOM: &[Panel] = &[
     Panel::VisualLog,
 ];
 
-/// The built-in layout: `[outliner | viewport over bottom(content, log, …) | inspector]`.
-/// Preferences and World Settings are not in it; the Edit menu opens them as tabs.
+/// The built-in layout: `[outliner | viewport over bottom(content, log, …) | inspector]`, built
+/// mirrored (`[inspector | … | outliner]`) when the editor's language reads right to left
+/// ([`default_dock_for`]). Preferences and World Settings are not in it; the Edit menu opens them
+/// as tabs.
 #[must_use]
 pub fn default_dock() -> DockState<Panel> {
+    default_dock_for(crate::l10n::direction())
+}
+
+/// The built-in layout for a reading direction: right to left swaps the side panels, so the
+/// Outliner is on the right and the Inspector on the left at the same widths (spec 126 § 9.2).
+/// Only the built-in layout mirrors; a saved or user layout keeps its own sides.
+#[must_use]
+pub fn default_dock_for(direction: crate::l10n::Direction) -> DockState<Panel> {
     let mut dock = DockState::new(vec![Panel::Viewport]);
     let tree = dock.main_surface_mut();
     // The splits return [old, new] and `fraction` is the left/top child's share.
-    let [viewport, _outliner] = tree.split_left(NodeIndex::root(), 0.17, vec![Panel::Outliner]);
-    let [viewport, _inspector] = tree.split_right(viewport, 0.76, vec![Panel::Inspector]);
+    let viewport = if direction == crate::l10n::Direction::Rtl {
+        let [viewport, _outliner] = tree.split_right(NodeIndex::root(), 0.83, vec![Panel::Outliner]);
+        let [viewport, _inspector] = tree.split_left(viewport, 0.24, vec![Panel::Inspector]);
+        viewport
+    } else {
+        let [viewport, _outliner] = tree.split_left(NodeIndex::root(), 0.17, vec![Panel::Outliner]);
+        let [viewport, _inspector] = tree.split_right(viewport, 0.76, vec![Panel::Inspector]);
+        viewport
+    };
     let [_, _bottom] = tree.split_below(viewport, 0.68, DEFAULT_BOTTOM.to_vec());
     dock
 }
@@ -596,12 +631,44 @@ impl std::fmt::Display for LayoutError {
 impl std::error::Error for LayoutError {}
 
 /// The `from` versions of the registered `editor_layout.ron` migration steps (1 -> 2 added
-/// `floating`, 2 -> 3 added panel instances).
+/// `floating`, 2 -> 3 added panel instances, 3 -> 4 added utility panel tab ids).
 #[must_use]
 pub fn layout_migration_sources() -> Vec<u32> {
     // 1 -> 2: `floating` is new and defaults to none, so a version 1 file reads as it is.
     // 2 -> 3: `instances` is new and defaults to none, and every bare id is instance 0.
-    vec![1, 2]
+    // 3 -> 4: a tab id may be `utility:<panel id>`; no older file has one, so it reads as it is.
+    vec![1, 2, 3]
+}
+
+/// The saved tab id of `panel`: `utility:<panel id>` for a utility panel, else [`Panel::id`].
+#[must_use]
+pub fn tab_id(panel: &Panel) -> String {
+    match panel {
+        Panel::UtilityPanel(id, _) => format!("{UTILITY_TAB_PREFIX}{id}"),
+        other => other.id().to_owned(),
+    }
+}
+
+/// The panel a saved tab id names: a built-in panel ([`Panel::from_id`]) or, for
+/// `utility:<panel id>`, a utility panel tab whose title is its id until the shell loads it.
+/// `None` for an unknown id, an empty or over-long utility id, or one with a control character.
+#[must_use]
+pub fn panel_of_tab(id: &str) -> Option<Panel> {
+    let Some(utility) = id.strip_prefix(UTILITY_TAB_PREFIX) else {
+        return Panel::from_id(id);
+    };
+    let valid = !utility.trim().is_empty()
+        && utility.len() <= MAX_UTILITY_TAB_ID
+        && !utility.chars().any(char::is_control);
+    valid.then(|| {
+        let id = crate::utility_panel::intern(utility);
+        Panel::UtilityPanel(id, id)
+    })
+}
+
+/// Whether a dock tab is saved in a layout (extension panels and game views are not).
+fn saved_tab(panel: &Panel) -> bool {
+    !matches!(panel, Panel::ExtensionPanel(..) | Panel::GameView(_))
 }
 
 /// The serde shape of `editor_layout.ron` and the named layouts (ADR-7902: the `editor-layout`
@@ -648,10 +715,10 @@ impl LayoutNode {
     fn resolve(&self, seen: &mut Vec<Panel>, dropped: &mut Vec<String>) -> Option<Resolved> {
         match self {
             Self::Tabs { tabs, active } => {
-                let shown = tabs.get(*active).and_then(|id| Panel::from_id(id));
+                let shown = tabs.get(*active).and_then(|id| panel_of_tab(id));
                 let mut panels = Vec::new();
                 for id in tabs {
-                    match Panel::from_id(id) {
+                    match panel_of_tab(id) {
                         Some(panel) if !seen.contains(&panel) => {
                             seen.push(panel);
                             panels.push(panel);
@@ -746,6 +813,9 @@ pub struct RestoreReport {
     pub dropped: Vec<String>,
     /// Panels added because the saving editor did not have them.
     pub added: Vec<&'static str>,
+    /// Utility panel ids whose tabs were placed (version 4): the shell loads each one and drops
+    /// the tab of a panel that no longer loads.
+    pub utility: Vec<String>,
 }
 
 impl LayoutDoc {
@@ -881,7 +951,7 @@ impl LayoutDoc {
         for window in &self.floating {
             let mut panels = Vec::new();
             for id in &window.tabs {
-                match Panel::from_id(id) {
+                match panel_of_tab(id) {
                     Some(panel) if !seen.contains(&panel) => {
                         seen.push(panel);
                         panels.push(panel);
@@ -895,7 +965,7 @@ impl LayoutDoc {
             let shown = window
                 .tabs
                 .get(window.active)
-                .and_then(|id| Panel::from_id(id))
+                .and_then(|id| panel_of_tab(id))
                 .and_then(|p| panels.iter().position(|q| *q == p))
                 .unwrap_or(0);
             let first = panels.first().copied();
@@ -919,12 +989,19 @@ impl LayoutDoc {
                     .set_size(egui::vec2(size[0], size[1]));
             }
         }
+        report.utility = seen
+            .iter()
+            .filter_map(|panel| match panel {
+                Panel::UtilityPanel(id, _) => Some((*id).to_owned()),
+                _ => None,
+            })
+            .collect();
         Ok((dock, report))
     }
 }
 
 /// The saved floating windows of `dock`: each window's panels flattened into one tab group (an
-/// extension panel is not saved), with its rectangle when it has been shown.
+/// extension panel or game view is not saved), with its rectangle when it has been shown.
 fn floating_of(dock: &DockState<Panel>, rects: &WindowRects) -> Vec<FloatingWindow> {
     dock.iter_surfaces_indexed()
         .filter_map(|(index, surface)| {
@@ -937,13 +1014,8 @@ fn floating_of(dock: &DockState<Panel>, rects: &WindowRects) -> Vec<FloatingWind
                     Node::Leaf(leaf) => leaf.tabs.clone(),
                     _ => Vec::new(),
                 })
-                .filter(|p| {
-                    !matches!(
-                        p,
-                        Panel::ExtensionPanel(..) | Panel::GameView(_) | Panel::UtilityPanel(..)
-                    )
-                })
-                .map(|p| p.id().to_owned())
+                .filter(saved_tab)
+                .map(|p| tab_id(&p))
                 .collect();
             if tabs.is_empty() {
                 return None;
@@ -952,7 +1024,7 @@ fn floating_of(dock: &DockState<Panel>, rects: &WindowRects) -> Vec<FloatingWind
                 Node::Leaf(leaf) => leaf
                     .tabs
                     .get(leaf.active.0)
-                    .and_then(|p| tabs.iter().position(|id| id == p.id()))
+                    .and_then(|p| tabs.iter().position(|id| *id == tab_id(p)))
                     .unwrap_or(0),
                 _ => 0,
             };
@@ -970,20 +1042,10 @@ fn node_at(tree: &egui_dock::Tree<Panel>, index: NodeIndex, depth: usize) -> Opt
     match &tree[index] {
         Node::Empty => None,
         Node::Leaf(leaf) => {
-            let tabs: Vec<String> = leaf
-                .tabs
-                .iter()
-                .filter(|p| {
-                    !matches!(
-                        p,
-                        Panel::ExtensionPanel(..) | Panel::GameView(_) | Panel::UtilityPanel(..)
-                    )
-                })
-                .map(|p| p.id().to_owned())
-                .collect();
+            let tabs: Vec<String> = leaf.tabs.iter().filter(|p| saved_tab(p)).map(tab_id).collect();
             let shown = leaf.tabs.get(leaf.active.0).copied();
             let active = shown
-                .and_then(|p| tabs.iter().position(|id| id == p.id()))
+                .and_then(|p| tabs.iter().position(|id| *id == tab_id(&p)))
                 .unwrap_or(0);
             (!tabs.is_empty()).then_some(LayoutNode::Tabs { tabs, active })
         }
@@ -1083,9 +1145,10 @@ pub struct LayoutSnapshot {
     pub report: RestoreReport,
 }
 
-/// Read-only observations of the last UI pass, never persisted in a layout file (ADR-7955).
+/// Read-only observations of the last UI pass, never persisted in a layout file (ADR-7955). Public so a
+/// test outside the crate can record a dock body the same way the shell does.
 #[derive(Resource, Debug, Default)]
-pub(crate) struct LayoutObservation {
+pub struct LayoutObservation {
     /// Visible panel bodies in logical points, `[x, y, width, height]`, excluding dock chrome.
     pub panel_regions: std::collections::BTreeMap<String, [f32; 4]>,
     /// Scale from logical points to screenshot pixels.
@@ -1247,6 +1310,70 @@ mod tests {
         assert_eq!(dock_fingerprint(&back), dock_fingerprint(&dock));
         let text = doc.to_text();
         assert_eq!(LayoutDoc::from_text(&text).unwrap(), doc);
+    }
+
+    /// The right-to-left default layout is the left-to-right one mirrored: every side-by-side
+    /// split swaps its children and keeps each child's width; stacked splits are unchanged.
+    #[test]
+    fn rtl_default_dock_mirrors_the_side_panels() {
+        fn mirror(node: &LayoutNode) -> LayoutNode {
+            match node {
+                LayoutNode::Split {
+                    axis: SplitAxis::Horizontal,
+                    fraction,
+                    first,
+                    second,
+                } => LayoutNode::Split {
+                    axis: SplitAxis::Horizontal,
+                    fraction: 1.0 - fraction,
+                    first: Box::new(mirror(second)),
+                    second: Box::new(mirror(first)),
+                },
+                LayoutNode::Split {
+                    axis,
+                    fraction,
+                    first,
+                    second,
+                } => LayoutNode::Split {
+                    axis: *axis,
+                    fraction: *fraction,
+                    first: Box::new(mirror(first)),
+                    second: Box::new(mirror(second)),
+                },
+                tabs @ LayoutNode::Tabs { .. } => tabs.clone(),
+            }
+        }
+        /// The tree with every fraction rounded to 1/1000, so `1 - 0.17` and `0.83` compare equal.
+        fn rounded(node: &LayoutNode) -> LayoutNode {
+            match node {
+                LayoutNode::Split {
+                    axis,
+                    fraction,
+                    first,
+                    second,
+                } => LayoutNode::Split {
+                    axis: *axis,
+                    fraction: (fraction * 1000.0).round() / 1000.0,
+                    first: Box::new(rounded(first)),
+                    second: Box::new(rounded(second)),
+                },
+                tabs @ LayoutNode::Tabs { .. } => tabs.clone(),
+            }
+        }
+        let ltr = LayoutDoc::from_dock(&default_dock_for(crate::l10n::Direction::Ltr)).root;
+        let rtl = LayoutDoc::from_dock(&default_dock_for(crate::l10n::Direction::Rtl)).root;
+        assert_ne!(rounded(&ltr), rounded(&rtl), "the right-to-left layout differs");
+        assert_eq!(rounded(&mirror(&ltr)), rounded(&rtl));
+        // The Outliner is the rightmost group right to left.
+        let LayoutNode::Split { second, .. } = &rtl else {
+            panic!("the root is a split: {rtl:?}");
+        };
+        assert!(
+            matches!(second.as_ref(), LayoutNode::Tabs { tabs, .. } if tabs.len() == 1 && tabs[0] == Panel::Outliner.id()),
+            "{second:?}"
+        );
+        // The thread's language is English, so the plain default is the left-to-right layout.
+        assert_eq!(LayoutDoc::from_dock(&default_dock()).root, ltr);
     }
 
     // ----- floating windows (ADR-2771) -----
@@ -1583,11 +1710,11 @@ mod tests {
 )";
 
     #[test]
-    fn a_v2_layout_upgrades_to_v3() {
-        assert_eq!(EDITOR_LAYOUT_FORMAT_VERSION, 3);
-        assert_eq!(layout_migration_sources(), [1, 2]);
+    fn a_v2_layout_upgrades_to_the_current_version() {
+        assert_eq!(EDITOR_LAYOUT_FORMAT_VERSION, 4);
+        assert_eq!(layout_migration_sources(), [1, 2, 3]);
         let doc = LayoutDoc::from_text(V2_LAYOUT).unwrap();
-        assert_eq!(doc.format_version, 3);
+        assert_eq!(doc.format_version, EDITOR_LAYOUT_FORMAT_VERSION);
         assert!(doc.instances.is_empty(), "a version 2 file has no instance state");
         let (dock, report) = doc.to_dock().unwrap();
         assert!(report.dropped.is_empty(), "{report:?}");
@@ -1601,9 +1728,12 @@ mod tests {
                 .all(|(_, tab)| !matches!(tab, Panel::Instance(..))),
             "no instance appears from a version 2 file"
         );
-        // Saved again it is a version 3 file with the same tree and no `instances` field.
+        // Saved again it is a current-version file with the same tree and no `instances` field.
         let text = doc.to_text();
-        assert!(text.contains("format_version: 3"), "{text}");
+        assert!(
+            text.contains(&format!("format_version: {EDITOR_LAYOUT_FORMAT_VERSION}")),
+            "{text}"
+        );
         assert!(!text.contains("instances"), "{text}");
         let back = LayoutDoc::from_text(&text).unwrap();
         assert_eq!(back.root, doc.root);
@@ -1670,5 +1800,46 @@ mod tests {
         assert_eq!(again.instances["outliner#1"].columns, ["type", "tags"]);
         assert_eq!(again.instances["content#3"].folder, "assets/textures");
         assert_eq!(again.instances["content#3"].locked, None);
+    }
+
+    #[test]
+    fn utility_panel_tabs_save_as_utility_ids_and_come_back_as_placeholders() {
+        let rename = Panel::UtilityPanel("tools/rename", "Rename with prefix");
+        let mut dock = DockState::new(vec![Panel::Viewport, rename]);
+        let _ = dock.add_window(vec![Panel::UtilityPanel("tools/align", "Align")]);
+        let doc = LayoutDoc::from_dock(&dock);
+        assert_eq!(
+            doc.root,
+            LayoutNode::Tabs {
+                tabs: vec!["viewport".to_owned(), "utility:tools/rename".to_owned()],
+                active: 0,
+            }
+        );
+        assert_eq!(doc.floating[0].tabs, ["utility:tools/align"]);
+        let text = doc.to_text();
+        assert!(text.contains("format_version: 4"), "{text}");
+        let (back, report) = LayoutDoc::from_text(&text).unwrap().to_dock().unwrap();
+        assert_eq!(report.utility, ["tools/rename", "tools/align"]);
+        assert!(
+            back.find_tab(&Panel::UtilityPanel("tools/rename", "tools/rename"))
+                .is_some()
+        );
+        assert!(
+            back.find_tab(&Panel::UtilityPanel("tools/align", "tools/align"))
+                .is_some()
+        );
+        // An empty or control-character id is unknown and dropped; a repeated one keeps one tab.
+        let odd = LayoutDoc::from_text(
+            "(format_version: 4, root: Tabs(tabs: [\"viewport\", \"utility:\", \"utility:a\\u{7}\", \"utility:x\", \"utility:x\"], active: 0))",
+        )
+        .unwrap();
+        let (_, report) = odd.to_dock().unwrap();
+        assert_eq!(report.dropped, ["utility:", "utility:a\u{7}", "utility:x"]);
+        assert_eq!(report.utility, ["x"]);
+        // A version 3 file reads as version 4 (the step is the version number only).
+        let old =
+            LayoutDoc::from_text("(format_version: 3, root: Tabs(tabs: [\"viewport\"], active: 0))").unwrap();
+        assert_eq!(old.format_version, EDITOR_LAYOUT_FORMAT_VERSION);
+        assert_eq!(layout_migration_sources(), [1, 2, 3]);
     }
 }

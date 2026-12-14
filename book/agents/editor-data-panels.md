@@ -19,13 +19,14 @@ Each table keeps 32 undo steps.
 | Method | What it does |
 |---|---|
 | `editor.tables_panel_open { path }` | Open a table; a chooser shows on the Chooser tab, a curve table on the Curves tab. Tables a chooser reaches through `Chooser("...")` results are read too (`chooser.nested`). |
-| `editor.tables_panel_get` | The panel: `curves` (curves, keys, selection, issues) and `chooser` (columns, rows with each cell's `state`, the test context, the `outcome`, issues). |
+| `editor.tables_panel_get` | The panel: `curves` (curves, keys, selection, issues, `source`) and `chooser` (columns, rows with each cell's `state`, the test context, the `outcome`, issues). |
 | `editor.tables_panel_curve_edit { op, ... }` | `set_key { name, x, y, interp?, in_tangent?, out_tangent? }`, `move_key { name, from_x, x, y }` (a graph drag), `remove_key { name, x }`, `set_tangent { name, x, side?, slope }` (a tangent handle: `side` is `in`, `out` or `both`, the default; `slope: null` returns to the derived tangent), `set_curve { name, pre?, post?, interp?, rename? }` (the **Add curve**, **Rename** and **Delete curve** buttons: creates the curve with one key at `(0, 0)` when absent, renames, deletes), `delete { name }`, `select { name, x? }`, `import_csv { csv, interp? }` (the paste box: replaces the table). Edits that carry the same `gesture` id (the steps of one drag) are one undo step. |
 | `editor.tables_panel_chooser_edit { op, ... }` | `set_cell { row, column, value \| text }` (`value` in `chooser.set_cell`'s JSON forms, `text` as RON, `null`/`"Any"` clears), `set_row { row, enabled?, result?, cells?, note?, before? }` (creates when absent; the grid's result box and the **Add row** button; `result` in `chooser.set_row`'s JSON forms, `{ ron: "..." }` parses RON), `move_row { row, before? }`, `remove_row { row }` (the row's **✕**), `set_column { column: id, disabled? }` or `set_column { column: { id, kind, input? \| output?, disabled? }, before? }` (the header toggle and **✕**, the **Add column** bar), `remove_column { column }`, `set_options { mode?, result?, catch_all?, near_best?, recency? }` (the options bar). The `set_row`, `remove_row`, `set_column`, `remove_column` and `set_options` ops run the very edit functions `chooser.set_row`, `chooser.remove_row`, `chooser.set_column`, `chooser.remove_column` and `chooser.set_options` run, so a change through the panel writes the same file bytes the agent method writes. |
 | `editor.tables_panel_set_context { context?, seed?, replace? }` | The chooser's **test context** (`{ input: value \| null }`, the JSON forms of `chooser.evaluate`) and the seed of a weighted draw. |
 | `editor.tables_panel_undo { tab? }` | Undo the last edit of the curve table, the chooser or the data table (`tab`: `curves`, `chooser` or `data`; default: the shown tab). |
 | `editor.tables_panel_save { tab? }` | Write it back. Answers `{ written }`. |
 | `editor.tables_panel_import { path, format?, tab? }` | Replace the open data table or curve table with the rows of a file: `format` `csv`, `json` (an array of row objects keyed by `key`) or, for a data table, `ron` (a `.table.ron`); default from the file's extension; `tab` `curves` or `data` (default: the shown tab). One undo step; the table is then unsaved. A data table keeps its row type and its text columns (the cell rules of `regia table to-ron --into`); an import that would add a schema error is refused with that error's code and changes nothing. A curve table is replaced like the CSV paste box. Answers `{ tab, format, file, rows, imported, undo_depth }`. |
+| `editor.tables_panel_reimport { tab? }` | Import the open data table or curve table again from the file it was last imported from in this editor session, as the same format, with the rules of `editor.tables_panel_import` (one undo step; the row type and text columns kept; an import that would add a schema error is refused and changes nothing, and the source is kept). `tab` `curves` or `data` (default: the shown tab). Answers as `editor.tables_panel_import`. `tables_panel_no_source` when the table was not imported from a file. |
 | `editor.tables_panel_export { path, format?, tab? }` | Write the open data table or curve table to a file, atomically: `csv` (`regia table to-csv`), `json` (`regia table to-json`), or for a data table `ron` (`regia table to-ron`, the canonical `.table.ron`). A curve table is written in the layout of its CSV form (a curve per row, an x per column). The table is not marked saved. Answers `{ tab, format, file, rows, imported, undo_depth }`. |
 
 The **Add column** bar offers every column kind; `FloatDistance` shows its parameters there (influence, max
@@ -53,11 +54,19 @@ string cell its text, any other RON value its RON text; a column a row does not 
 CSV cell rules: a JSON string that reads as a RON value is a value unless its column is a text column of the open table.
 The chooser has no tabular form and refuses both (`tables_panel_not_exchangeable`).
 
+**Re-import** (ADR-13148): the panel remembers, per table, the file it was last imported from and its format for the
+editor session; a table closed and opened again keeps it, and the link is not an edit, so it is not on the undo
+history. `editor.tables_panel_get` shows it as `curves.source` and `data.source`: `{ file, format, changed, missing }`
+(`null` for a table not imported from a file), where `changed` means the file's length or modification time differs
+from the import's and `missing` that it can no longer be read. Under the **Exchange** row the panel shows the file,
+a notice when it changed or is missing (checked at most once a second while the panel is drawn), and **Re-import**,
+which is `editor.tables_panel_reimport`. The link does not outlive the editor session.
+
 Codes: `tables_panel_no_project`, `tables_panel_bad_path`, `tables_panel_file_not_found`, `tables_panel_no_table`,
 `tables_panel_bad_op`, `tables_panel_bad_value`, `tables_panel_row_not_found`, `tables_panel_column_not_found`,
 `tables_panel_unknown_input`, `tables_panel_bad_context`, `tables_panel_nothing_to_undo`, `tables_panel_io_failed`,
 `tables_panel_bad_format` (an unknown `format`, or none and no known extension), `tables_panel_not_exchangeable` (a
-chooser, or a curve table as `ron`), the reader's `table_bad_file` and `table_bad_record` for an import that does not
+chooser, or a curve table as `ron`), `tables_panel_no_source` (a re-import of a table not imported from a file), the reader's `table_bad_file` and `table_bad_record` for an import that does not
 parse, `bad_value`, `row_not_found` and `column_not_found` (the shared `chooser.*` edit functions' own reasons), and the
 library's `curve_*` and `chooser_*` codes for a file that does not load or an edit that would
 make the table invalid (the table is unchanged).
@@ -362,3 +371,28 @@ own `ragdoll_bad_limits`.
 - The montage pose preview samples the main track only (other tracks' slot masks are not applied).
 - Curve colors kept in the editor layout file (colors follow the curve's index).
 - Golden images of the four panels: the smoke tests are headless (they check the drawn fills, not pixels).
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+editor.abilities_panel_get
+editor.abilities_panel_select {"entity": 4294967301}
+editor.montage_panel_edit {"edit": {}}
+editor.montage_panel_get
+editor.montage_panel_open {"asset": "<asset>"}
+editor.montage_panel_preview
+editor.montage_panel_select {"index": 0.0}
+editor.montage_panel_slot_edit {"op": {}}
+editor.ragdoll_panel_get
+editor.ragdoll_panel_open {"path": "<path>"}
+editor.ragdoll_panel_save
+editor.ragdoll_panel_set_rig {"entity": 4294967301}
+editor.tables_panel_curve_edit {"op": "<op>", "x": 0.0, "y": 1.0}
+editor.tables_panel_export {"path": "<path>"}
+editor.tables_panel_import {"path": "<path>"}
+editor.tables_panel_undo
+editor.tables_panel_reimport
+```

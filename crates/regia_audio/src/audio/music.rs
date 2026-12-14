@@ -43,6 +43,7 @@ fn start_voice(
         PlayData::Static(inner) => Ok(SoundInstance::from_static(
             track.play(MusicVoiceData { inner, link }).map_err(play_error)?,
         )),
+        #[cfg(not(target_arch = "wasm32"))]
         PlayData::Streaming(inner) => Ok(SoundInstance::from_streaming(
             track.play(MusicVoiceData { inner, link }).map_err(play_error)?,
         )),

@@ -357,13 +357,14 @@ fn run_validation(
     rules: &ValidationFile,
     scope: Option<Scope>,
 ) {
+    let extensions = crate::extension::validators::enabled(world);
     let mut panels = panels_mut(world);
     let scope = scope
         .or_else(|| panels.problems.last_scope.clone())
         .unwrap_or(Scope::Project);
     panels.source = source;
     panels.error = None;
-    panels.validate(set, rules, scope);
+    panels.validate_with(set, rules, scope, &extensions);
 }
 
 fn side_param(params: &Value) -> Result<Side, RpcError> {

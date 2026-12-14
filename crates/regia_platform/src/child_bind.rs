@@ -101,13 +101,39 @@ pub fn kill_process_group(pgid: u32) -> std::io::Result<()> {
     imp_kill::kill_process_group(pgid)
 }
 
+/// Whether any live (non-zombie) process of the process group `pgid` still exists (Unix;
+/// ADR-11634). Pass only the group of a child you own and have **not yet reaped**: while the
+/// leader is unreaped (even as a zombie), the OS cannot reuse its pid as another process group's
+/// id, and the zombie leader itself is ignored. After [`kill_process_group`] and before
+/// `child.wait()`, poll this (bounded) until every member is dead, then reap the leader. `pgid` 0
+/// or 1 and ids outside `pid_t` are `false`; always `false` where process groups are not used
+/// (Windows).
+#[must_use]
+pub fn process_group_has_live_members(pgid: u32) -> bool {
+    imp_kill::process_group_has_live_members(pgid)
+}
+
+/// Takes a listening TCP socket out of the listen state for every descriptor copy, waking any
+/// blocked `accept` (ADR-11360). On Linux and Android this calls `shutdown(2)` on a cloned
+/// descriptor; on macOS, where `shutdown(2)` returns `ENOTCONN` on an unconnected listener, it
+/// calls `disconnectx(2)` (`SAE_ASSOCID_ANY`, `SAE_CONNID_ANY`). On Windows sockets are not
+/// inherited across `Command::spawn`, so this is a no-op.
+///
+/// # Errors
+///
+/// The OS refused the teardown call (or cloning the descriptor failed on Linux/Android).
+pub fn shutdown_listener(listener: &std::net::TcpListener) -> std::io::Result<()> {
+    imp_listener::shutdown_listener(listener)
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android"))]
 mod imp_kill {
+    fn group(pgid: u32) -> Option<libc::pid_t> {
+        libc::pid_t::try_from(pgid).ok().filter(|&g| g > 1)
+    }
+
     pub fn kill_process_group(pgid: u32) -> std::io::Result<()> {
-        let group = libc::pid_t::try_from(pgid)
-            .ok()
-            .filter(|&g| g > 1)
-            .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+        let group = group(pgid).ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
         // SAFETY: `killpg` takes plain integers and touches no memory of this process; a positive
         // group id above 1 never names this process's own group (0) or init.
         if unsafe { libc::killpg(group, libc::SIGKILL) } == -1 {
@@ -116,12 +142,151 @@ mod imp_kill {
             Ok(())
         }
     }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn proc_stat_live_in_group(stat: &str, pgid: u32) -> bool {
+        let Some((_, rest)) = stat.rsplit_once(") ") else {
+            return false;
+        };
+        let mut fields = rest.split_ascii_whitespace();
+        let Some(state) = fields.next().and_then(|s| s.as_bytes().first().copied()) else {
+            return false;
+        };
+        if state == b'Z' || state == b'X' {
+            return false;
+        }
+        let Some(_ppid) = fields.next() else {
+            return false;
+        };
+        fields.next().and_then(|s| s.parse::<u32>().ok()) == Some(pgid)
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    pub fn process_group_has_live_members(pgid: u32) -> bool {
+        if group(pgid).is_none() {
+            return false;
+        }
+        let Ok(entries) = std::fs::read_dir("/proc") else {
+            return false;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            if name.is_empty() || !name.bytes().all(|b| b.is_ascii_digit()) {
+                continue;
+            }
+            let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
+                continue;
+            };
+            if proc_stat_live_in_group(&stat, pgid) {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn process_group_has_live_members(pgid: u32) -> bool {
+        let Some(group) = group(pgid) else {
+            return false;
+        };
+        // SAFETY: `proc_listpgrppids` with a null buffer returns the count of pids needed for
+        // sizing the buffer without writing memory.
+        let needed = unsafe { libc::proc_listpgrppids(group, std::ptr::null_mut(), 0) };
+        if needed <= 0 {
+            return false;
+        }
+        let pid_size = std::mem::size_of::<libc::pid_t>();
+        let count = usize::try_from(needed).unwrap_or(0).saturating_add(16);
+        let mut pids = vec![0 as libc::pid_t; count];
+        let Ok(buf_bytes) = libc::c_int::try_from(count.saturating_mul(pid_size)) else {
+            return false;
+        };
+        // SAFETY: `pids` is valid for `buf_bytes` bytes; `proc_listpgrppids` writes at most
+        // `count` pids and returns the number of pids written (or <= 0 on error/empty).
+        let written = unsafe { libc::proc_listpgrppids(group, pids.as_mut_ptr().cast(), buf_bytes) };
+        if written <= 0 {
+            return false;
+        }
+        let n = usize::try_from(written).unwrap_or(0).min(pids.len());
+        let info_size = libc::c_int::try_from(std::mem::size_of::<libc::proc_bsdshortinfo>()).unwrap_or(0);
+        for &pid in &pids[..n] {
+            if pid <= 0 {
+                continue;
+            }
+            // SAFETY: `proc_bsdshortinfo` is a plain C struct; zero-initialization is sound.
+            let mut info: libc::proc_bsdshortinfo = unsafe { std::mem::zeroed() };
+            // SAFETY: `info` is valid for `info_size` bytes; `proc_pidinfo(PROC_PIDT_SHORTBSDINFO)`
+            // writes at most `info_size` bytes and returns 0 with `ESRCH` for zombies.
+            let got = unsafe {
+                libc::proc_pidinfo(
+                    pid,
+                    libc::PROC_PIDT_SHORTBSDINFO,
+                    0,
+                    (&raw mut info).cast(),
+                    info_size,
+                )
+            };
+            if got >= info_size {
+                if info.pbsi_status != libc::SZOMB {
+                    return true;
+                }
+            } else if std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM) {
+                return true;
+            }
+        }
+        false
+    }
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "android")))]
 mod imp_kill {
     pub fn kill_process_group(_pgid: u32) -> std::io::Result<()> {
         Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+    }
+
+    pub fn process_group_has_live_members(_pgid: u32) -> bool {
+        false
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+mod imp_listener {
+    use std::net::{Shutdown, TcpListener, TcpStream};
+    use std::os::fd::OwnedFd;
+
+    pub fn shutdown_listener(listener: &TcpListener) -> std::io::Result<()> {
+        let closer = TcpStream::from(OwnedFd::from(listener.try_clone()?));
+        closer.shutdown(Shutdown::Both)
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod imp_listener {
+    use std::net::TcpListener;
+    use std::os::fd::AsRawFd as _;
+
+    pub fn shutdown_listener(listener: &TcpListener) -> std::io::Result<()> {
+        // SAFETY: `listener` is a live socket descriptor borrowed for this call; `disconnectx`
+        // takes plain integers and touches no memory of this process.
+        if unsafe { libc::disconnectx(listener.as_raw_fd(), libc::SAE_ASSOCID_ANY, libc::SAE_CONNID_ANY) }
+            == -1
+        {
+            Err(std::io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+mod imp_listener {
+    use std::net::TcpListener;
+
+    pub fn shutdown_listener(_listener: &TcpListener) -> std::io::Result<()> {
+        Ok(())
     }
 }
 
@@ -435,6 +600,167 @@ mod tests {
             let err = kill_process_group(pgid).expect_err("refused");
             assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput, "{pgid}");
         }
+    }
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos", target_os = "android")))]
+mod unix_group_tests {
+    use super::*;
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn is_zombie(pid: u32) -> bool {
+        std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            .ok()
+            .and_then(|stat| {
+                stat.rsplit_once(") ")
+                    .map(|(_, rest)| rest.starts_with('Z') || rest.starts_with('X'))
+            })
+            .unwrap_or(false)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn is_zombie(pid: u32) -> bool {
+        let Ok(pid) = libc::c_int::try_from(pid) else {
+            return false;
+        };
+        let info_size = libc::c_int::try_from(std::mem::size_of::<libc::proc_bsdshortinfo>()).unwrap_or(0);
+        // SAFETY: `proc_bsdshortinfo` is a plain C struct; zero-initialization is sound.
+        let mut info: libc::proc_bsdshortinfo = unsafe { std::mem::zeroed() };
+        // SAFETY: `info` is valid for `info_size` bytes; for an unreaped child we own,
+        // `proc_pidinfo` returns 0 with `ESRCH` once it becomes a zombie (or `SZOMB`).
+        let got = unsafe {
+            libc::proc_pidinfo(
+                pid,
+                libc::PROC_PIDT_SHORTBSDINFO,
+                0,
+                (&raw mut info).cast(),
+                info_size,
+            )
+        };
+        if got >= info_size {
+            info.pbsi_status == libc::SZOMB
+        } else {
+            std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+        }
+    }
+
+    /// Sampling the process group while the leader is still an unreaped zombie
+    /// (so its pid cannot be reused by a stranger) must report no live members once only the
+    /// zombie leader remains.
+    #[test]
+    fn a_zombie_leader_with_no_other_members_is_reported_gone_before_reap() {
+        use std::os::unix::process::CommandExt as _;
+
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "exit 0"]).process_group(0);
+        let mut child = cmd.spawn().expect("spawn sh");
+        let leader = child.id();
+        let became_zombie = (0..24_000).any(|_| {
+            if is_zombie(leader) {
+                true
+            } else {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                false
+            }
+        });
+        assert!(became_zombie, "child became an unreaped zombie");
+        let reported_live = process_group_has_live_members(leader);
+        let status = child.wait().expect("reap");
+        assert!(status.success(), "{status}");
+        assert!(
+            !reported_live,
+            "an unreaped zombie leader with no other members must be reported gone before reap"
+        );
+    }
+
+    /// `process_group_has_live_members` (ADR-11634) sees a live group, still sees a live
+    /// grandchild while the leader is an unreaped zombie, and reports the group gone once every
+    /// member has died — all **before** the leader is reaped, so its pid cannot be reused.
+    #[test]
+    fn a_killed_group_is_reported_gone_before_reaping_its_leader() {
+        use std::io::BufRead as _;
+        use std::os::unix::process::CommandExt as _;
+
+        for pgid in [0, 1, u32::MAX] {
+            assert!(!process_group_has_live_members(pgid), "{pgid}");
+        }
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "sleep 100000 & echo $!; wait"])
+            .stdout(std::process::Stdio::piped())
+            .process_group(0);
+        let mut child = cmd.spawn().expect("spawn sh");
+        let mut reader = std::io::BufReader::new(child.stdout.take().expect("piped stdout"));
+        let mut grandchild = String::new();
+        reader.read_line(&mut grandchild).expect("the grandchild's pid");
+        let leader = child.id();
+        assert!(process_group_has_live_members(leader), "the group runs");
+
+        // Leader exits and becomes an unreaped zombie while its orphan grandchild still runs.
+        let mut leader_only = Command::new("sh");
+        leader_only
+            .args(["-c", "sleep 100000 & echo $!"])
+            .stdout(std::process::Stdio::piped())
+            .process_group(0);
+        let mut short = leader_only.spawn().expect("spawn short sh");
+        let mut orphan = String::new();
+        std::io::BufReader::new(short.stdout.take().expect("piped stdout"))
+            .read_line(&mut orphan)
+            .expect("the orphan's pid");
+        let short_group = short.id();
+        let short_zombie = (0..24_000).any(|_| {
+            if is_zombie(short_group) {
+                true
+            } else {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                false
+            }
+        });
+        assert!(short_zombie, "short leader became an unreaped zombie");
+        assert!(
+            process_group_has_live_members(short_group),
+            "an unreaped zombie leader's group still has a live orphan"
+        );
+        kill_process_group(short_group).expect("killpg the orphan's group");
+        kill_process_group(leader).expect("killpg");
+
+        let gone = |group: u32| {
+            (0..24_000).any(|_| {
+                if process_group_has_live_members(group) {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    false
+                } else {
+                    true
+                }
+            })
+        };
+        assert!(
+            gone(leader),
+            "the killed group is reported gone before reaping its leader"
+        );
+        assert!(
+            gone(short_group),
+            "the orphan's killed group is reported gone before reaping its leader"
+        );
+        // Reap both leaders only after polling finished so their pids could never be reused.
+        child.wait().expect("reap");
+        short.wait().expect("reap short");
+    }
+
+    /// ADR-11360: `shutdown_listener` stops a listening socket from accepting
+    /// connections even while a cloned descriptor (as held by a concurrently forked child before
+    /// `exec`) is still open — on Linux, Android and macOS.
+    #[test]
+    fn shutdown_listener_stops_accepting_while_a_descriptor_copy_lives() {
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).expect("bind");
+        let addr = listener.local_addr().expect("local addr");
+        let forked_copy = listener.try_clone().expect("clone listener");
+        shutdown_listener(&listener).expect("shutdown_listener");
+        drop(listener);
+        assert!(
+            std::net::TcpStream::connect(addr).is_err(),
+            "a live descriptor copy does not keep a shut-down listener accepting"
+        );
+        drop(forked_copy);
     }
 }
 

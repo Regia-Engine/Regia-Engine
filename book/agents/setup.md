@@ -5,8 +5,8 @@ it did in a state file; `regia licence` reads the release licence. This page is 
 (spec 125 §§ 6.3 to 6.5 and § 8; ADR-10187, ADR-10330, ADR-10811). The flow an assistant follows with the user, its
 questions and its rules are on [Onboarding: setting Regia up (agents)](onboarding.md) and in the user `AGENTS.md`;
 this page never overrides them. `regia setup` never runs an administrator command and never accepts a licence: it
-prints those for the user to run. It does not write the editor connection yet: write the project's MCP entry as the
-onboarding page's "Connecting" section says.
+prints those for the user to run. Use `regia setup connect` (or the `connect` step) to write or remove the project's
+MCP entry and `.regia/agent.toml` permissions profile.
 
 ## The plan
 
@@ -39,8 +39,8 @@ The steps, in plan order: `licence`, `system_packages`, `diagnostic_tools`, `gpu
 
 ### The steps this version runs
 
-`regia setup` plans the steps below (the plan leaves out the ones that do not exist on the OS; `targets` and
-`install_from` mark the others `skipped`). `editor_prefs` and `connect` are not in the plan yet.
+`regia setup` plans the steps below (the plan leaves out the ones that do not exist on the OS; `targets`, `mode` and
+`install_from` mark the others `skipped`).
 
 | Id | OS | Consent | Admin | Done when | What `run` does |
 |---|---|---|---|---|---|
@@ -51,16 +51,19 @@ The steps, in plan order: `licence`, `system_packages`, `diagnostic_tools`, `gpu
 | `windows_build_tools` | Windows | `admin` | yes | `vswhere` finds the C++ build tools | never runs: prints the installer command |
 | `xcode_clt` | macOS | `admin` | yes | `xcode-select -p` succeeds | never runs: prints `xcode-select --install` |
 | `rust_toolchain` | all | `download` | no | rustup has the pinned toolchain and every target `rust-toolchain.toml` lists plus the `targets` answer's; or a distribution `rustc` of the pinned version (desktop only) | installs rustup at user level when there is neither (from `rustup-init` checked against its `.sha256`, `--no-modify-path`), then `rustup toolchain install <pin> --profile minimal` with the components and targets |
-| `engine_archive` | all | `download` | no | the engine folder has the source and `bin/regia` | reports `archive_no_tools_for_host`: this version does not download release archives yet |
+| `engine_archive` | all | `download` | no | the engine folder has the source and `bin/regia` | verifies local archives by BLAKE3+size (deleting mismatches), downloads missing ones from `REGIA_RELEASE_BASE_URL` when set, refuses a non-empty folder (`engine_dir_not_empty`), unpacks source into `engine_dir` and tools into `engine_dir/bin`, and checks version match (`engine_version_mismatch`); without archives or `REGIA_RELEASE_BASE_URL`, reports `archive_no_tools_for_host` |
 | `build_tools` | all | `download` | no | `regia` and `regia-editor` are in the target's `release/` folder | `cargo build --release -p regia_cli -p regia_editor` in the engine folder |
-| `path` | all | `write_outside` | no | the tools folder is on `PATH`, or the shell profile has the line | bash (`~/.bashrc`, macOS `~/.bash_profile`), zsh (`$ZDOTDIR/.zshrc`), fish (`~/.config/fish/conf.d/regia.fish`): one line ending in `# added by regia setup`; Windows and other shells: `path_profile_unknown` with the command to run |
-| `android_sdk`, `platform_tools`, `android_ndk`, `jdk`, `gradle` | all | `download` | no | the doctor's Android checks | `setup_step_manual`: install by hand ([Installing Regia Engine](../start/install.md) § 5) |
+| `path` | all | `write_outside` | no | the tools folder is on `PATH`, in the shell profile, or in the Windows user `Path` | bash (`~/.bashrc`, macOS `~/.bash_profile`), zsh (`$ZDOTDIR/.zshrc`), fish (`~/.config/fish/conf.d/regia.fish`): one line ending in `# added by regia setup`; Windows: updates the user `Path` via PowerShell without elevation; other shells: `path_profile_unknown` with the line to add |
+| `platform_tools`, `android_ndk` | all | `download` | no | the doctor's Android checks | runs `sdkmanager` to install `platform-tools` or `ndk;27.0.12077973` when `sdkmanager` is present, else `setup_step_manual` |
+| `android_sdk`, `jdk`, `gradle` | all | `download` | no | the doctor's Android checks | `setup_step_manual`: install by hand ([Installing Regia Engine](../start/install.md) § 5) |
 | `cargo_ndk` | all | `download` | no | `cargo ndk --version` | `cargo install cargo-ndk --locked` |
 | `android_targets` | all | `download` | no | rustup lists both Android targets | `rustup target add` (blocked without rustup) |
 | `windows_cross` | Linux | `download` | no | `cargo xwin` and `clang-cl` answer | `cargo install cargo-xwin --locked`; clang-cl is the user's package command |
 | `deck` | Linux | `download` | no | `cargo zigbuild` and `zig` answer | `cargo install cargo-zigbuild --locked`; zig is installed by hand (`setup_step_manual`) |
+| `editor_prefs` | all | `none` | no | `editor_prefs.ron` is absent or has a valid `"render.quality_tier"` key (`auto` by default) | resets an invalid `"render.quality_tier"` key back to `auto` while keeping other keys |
 | `project` | all | `none` | no | `<projects_dir>/<crate name>/Regia.toml` exists | `<regia> new <name> --template <t> --path <projects_dir> --engine-source path:<engine_dir>` |
 | `warm_build` | all | `download` (`none` once `build_tools` ran) | no | the state file records it for this project and the launcher binary `regia run` starts is in cargo's target folder (`CARGO_TARGET_DIR`, then `CARGO_BUILD_TARGET_DIR`, else the project's `target/`; the target folder itself for a project without `launcher/`) | `cargo build` in the project (the workspace, for the editor), then `cargo build --manifest-path <project>/Cargo.toml -p <launcher>`: exactly what `regia run` builds |
+| `connect` | all | `write_outside` | no | `mode` is `local` (skipped), or the project's `.mcp.json` and `.regia/agent.toml` match `client` and `mode` | merges `"regia"` into `<project>/.mcp.json` byte-preserving sibling servers (`claude-code`) or prints the snippet (`generic-stdio` / `generic-http`), and writes `.regia/agent.toml` for `copilot` or `orchestrate` |
 | `verify` | all | `none` | no | the state file records it for this project | `regia doctor`, the launcher build of `warm_build` (in the foreground; a no-op when warm), then `regia run` (under `xvfb-run` without a display), `agent.hello` (retried), `play.wait_until` the template's ready condition (First Person: the gate), `seeing.screenshot` (not one flat color), `quit.request`; see [The verify step](#the-verify-step) |
 
 A step also waits (`blocked`) for the steps it builds on: `build_tools` for the prerequisites and `rust_toolchain`;
@@ -226,6 +229,8 @@ Find the code in the failed step's event, `regia setup status --json` or the `re
 | `engine_dir_not_empty` | The engine folder holds other files | Choose an empty or new folder |
 | `engine_version_mismatch` | The tools and source archives are different versions | Download both archives of the same release |
 | `path_profile_unknown` | No shell profile the `path` step knows | Show the user the printed line to add |
+| `connect_client_unknown` | `--client` named an unsupported MCP client | Use `claude-code`, `generic-stdio`, or `generic-http` |
+| `connect_config_unparsable` | Existing `.mcp.json` is not a valid JSON object; nothing was written | Fix the syntax of `.mcp.json` and run `regia setup connect` again |
 | `licence_not_accepted` | No license record for this release | The user runs `regia licence accept` in their terminal |
 | `licence_needs_user` | `regia licence accept` was not run by a person at a terminal | The user runs it themselves |
 | `licence_changed` | This release's license differs from the accepted one | Show the new summary; the user accepts again |

@@ -119,8 +119,10 @@ player-facing settings (graphics preset, resolution, audio volumes, language) li
 
 `run_with` (and `run`) returns the `AppExit` value. A system ends the app by writing
 `AppExit::Success` (or `AppExit::Error(code)`) through a `MessageWriter<AppExit>`. The launcher
-`regia new` generates ignores the value, so its process exits with 0 either way; when a CI job or
-a script must see a failure, make the launcher return it:
+`regia new` generates returns the game's exit code: success becomes 0 and `AppExit::Error(code)`
+becomes that nonzero process status, including when using `--exit-after-frames`. Older launchers
+or custom mains that discard the return value should return it when CI or scripts need to see
+a failure:
 
 <!-- ignore-reason: `my_game::Game` is the reader's own crate -->
 ```rust,ignore
@@ -173,6 +175,7 @@ cargo ndk -t arm64-v8a check -p my_game_android
 $ regia package --platform linux
 $ regia package --platform windows
 $ regia package --platform android --format apk
+$ regia package --platform macos    # run on a Mac
 ```
 
 Packaging cooks the assets into `.fpak` archives, builds the launcher, and writes a
@@ -182,6 +185,10 @@ part of the `regia` crate's default `agent` feature, so it is compiled into ship
 unless every crate of the build depends on `regia` with `default-features = false` (keep `"ui"`
 if you use the runtime UI). It listens on loopback only and requires the per-run token. Details, signing
 and Steam: [Packaging](../user-guide/packaging.md) and [Steam](../user-guide/steam.md).
+
+On Apple Silicon, macOS packaging writes a `.app` and a `.dmg`; the native build and bundle tools
+require a Mac. See [Package a Mac game](../user-guide/macos.md#package-a-game) and
+[Installing a game on a Mac](../user-guide/install-macos.md) for the ad-hoc signature and approval steps.
 
 ## After an engine update
 

@@ -14,7 +14,7 @@ Regia Engine's content formats are **frozen**: a format's serde shape may only c
 | `ai-goap` | — | `—` | 1 | — | — |
 | `aircraft` | — | `—` | 1 | — | — |
 | `ambience` | — | `—` | 1 | — | — |
-| `animedit` | — | `—` | 1 | — | — |
+| `animedit` | — | `—` | 2 | v1 → v2 | — |
 | `animgraph` | `.animgraph.ron` | `regia_animation` | 5 | v1 → v2, v2 → v3, v3 → v4, v4 → v5 | `docs/formats/animgraph.schema.json`, [Animation](../user-guide/animation.md) |
 | `asset-collections` | — | `—` | 1 | — | — |
 | `asset-ids` | — | `—` | 1 | — | — |
@@ -41,6 +41,7 @@ Regia Engine's content formats are **frozen**: a format's serde shape may only c
 | `chunk-map` | — | `—` | 1 | — | — |
 | `chunk-why` | — | `—` | 1 | — | — |
 | `cloth` | — | `—` | 1 | — | — |
+| `collision-model` | — | `—` | 1 | — | — |
 | `collision-set` | — | `—` | 1 | — | — |
 | `content-host` | — | `—` | 1 | — | — |
 | `content-manifest` | — | `—` | 1 | — | — |
@@ -77,12 +78,12 @@ Regia Engine's content formats are **frozen**: a format's serde shape may only c
 | `dsp-graph` | `config/audio_graph.ron` | `regia_audio` | 1 | — | `docs/formats/audio-graph-ron.md`, [Audio](../user-guide/audio.md) |
 | `ecology` | — | `—` | 1 | — | — |
 | `editor-keymap` | `editor_keymap.ron` (user config) | `regia_editor` | 1 | — | `docs/formats/editor-keymap-ron.md` |
-| `editor-layout` | `editor_layout.ron` (user config), `.regia/editor_layout.ron`, `layouts/*.editor_layout.ron` | `regia_editor` | 3 | v1 → v2, v2 → v3 | `docs/formats/editor-layout-ron.md` |
+| `editor-layout` | `editor_layout.ron` (user config), `.regia/editor_layout.ron`, `layouts/*.editor_layout.ron` | `regia_editor` | 4 | v1 → v2, v2 → v3, v3 → v4 | `docs/formats/editor-layout-ron.md` |
 | `editor-panel` | `assets/**/*.editorpanel.ron` | `regia_editor` | 1 | — | `docs/formats/editor-panel-ron.md` |
 | `editor-prefs` | `editor_prefs.ron` (user config) | `regia_editor` | 1 | — | `docs/formats/editor-prefs-ron.md` |
 | `editor-profile` | `.regia/editor_profile.ron`, `profiles/*.editor_profile.ron` | `regia_editor` | 1 | — | `docs/formats/editor-profile-ron.md` |
 | `editor-theme` | `themes/*.editor_theme.ron` (user config) | `regia_editor` | 1 | — | `docs/formats/editor-theme-ron.md` |
-| `editor-view-state` | `.regia/editor_view.ron` | `regia_editor` | 1 | — | `docs/formats/editor-view-state-ron.md` |
+| `editor-view-state` | `.regia/editor_view.ron` | `regia_editor` | 2 | v1 → v2 | `docs/formats/editor-view-state-ron.md` |
 | `editor-window-state` | `editor_window_state.ron` (user config) | `regia_editor` | 1 | — | `docs/formats/editor-window-state-ron.md` |
 | `effect` | — | `—` | 1 | — | — |
 | `engine-release` | — | `—` | 1 | — | — |
@@ -91,7 +92,9 @@ Regia Engine's content formats are **frozen**: a format's serde shape may only c
 | `fcap` | — | `—` | 1 | — | — |
 | `fluidcache` | — | `—` | 1 | — | — |
 | `fog-sight` | — | `—` | 1 | v0 → v1 | — |
+| `foliage-config` | — | `—` | 1 | — | — |
 | `fracture` | — | `—` | 2 | v1 → v2 | — |
+| `fracture-pieces` | — | `—` | 1 | — | — |
 | `frec` | — | `—` | 1 | — | — |
 | `functest-script` | `.functest.ron` | `regia_framework` | 1 | — | `docs/formats/functest-ron.md`, [Functional tests](../agents/functional-tests.md) |
 | `functional-test` | `FunctionalTest` component in `.level.ron` | `regia_framework` | 1 | — | `docs/formats/functional-test.md`, [Functional tests](../agents/functional-tests.md) |
@@ -127,7 +130,7 @@ Regia Engine's content formats are **frozen**: a format's serde shape may only c
 | `layers` | — | `—` | 1 | — | — |
 | `lens-effects` | — | `—` | 1 | v0 → v1 | — |
 | `level-dir` | — | `—` | 1 | — | — |
-| `level-variant` | — | `—` | 1 | v0 → v1 | — |
+| `level-variant` | — | `—` | 2 | v0 → v1, v1 → v2 | — |
 | `lightmap` | — | `—` | 7 | v1 → v2, v2 → v3, v3 → v4, v4 → v5, v5 → v6, v6 → v7 | — |
 | `lightmap-cells` | — | `—` | 1 | — | — |
 | `lobby-keys` | — | `—` | 2 | v1 → v2 | — |
@@ -144,12 +147,13 @@ Regia Engine's content formats are **frozen**: a format's serde shape may only c
 | `matfunc` | `.matfunc.ron` | `regia_matgraph` | 5 | v1 → v2, v2 → v3, v3 → v4, v4 → v5 | `docs/formats/matgraph-ron.md`, [Material graphs](../systems/material-graph.md) |
 | `matgraph` | `.matgraph.ron` | `regia_matgraph` | 6 | v1 → v2, v2 → v3, v3 → v4, v4 → v5, v5 → v6 | `docs/formats/matgraph-ron.md`, [Material graphs](../systems/material-graph.md) |
 | `matinst` | `.matinst.ron` | `regia_matgraph` | 3 | v1 → v2, v2 → v3 | `docs/formats/matgraph-ron.md`, [Material graphs](../systems/material-graph.md) |
-| `meta` | `<asset>.meta` | `regia_asset` | 3 | v1 → v2, v2 → v3 | `docs/formats/meta.schema.json` |
+| `meta` | `<asset>.meta` | `regia_asset` | 4 | v1 → v2, v2 → v3, v3 → v4 | `docs/formats/meta.schema.json` |
+| `model-prefab` | — | `—` | 1 | — | — |
 | `modeling-document` | `.model.ron` | `regia_asset_pipeline` | 1 | — | `docs/formats/model-ron.md` |
 | `montage` | `.montage.ron` | `regia_animation` | 2 | v1 → v2 | `docs/formats/montage-ron.md`, [Montages](../user-guide/montages.md) |
 | `montage-variant` | `.montagevar.ron` | `regia_animation` | 1 | — | `docs/formats/montage-variant-ron.md`, [Montages](../user-guide/montages.md) |
 | `motiondb` | `.motiondb.ron` | `regia_animation` | 2 | v1 → v2 | `docs/formats/motiondb-ron.md`, [Motion matching](../user-guide/motion-matching.md) |
-| `motiondb-cooked` | — | `—` | 3 | v1 → v2, v2 → v3 | — |
+| `motiondb-cooked` | — | `—` | 4 | v1 → v2, v2 → v3, v3 → v4 | — |
 | `music` | `.music.ron` | `regia_audio` | 2 | v1 → v2 | `docs/formats/music-ron.md`, [Audio](../user-guide/audio.md) |
 | `nav-cell` | — | `—` | 3 | v1 → v2, v2 → v3 | — |
 | `nav-det-navmesh` | — | `—` | 2 | — | — |
@@ -163,6 +167,7 @@ Regia Engine's content formats are **frozen**: a format's serde shape may only c
 | `netdemo-set` | — | `—` | 1 | — | — |
 | `netprofile` | — | `—` | 2 | v1 → v2 | — |
 | `node-tracks` | — | `—` | 1 | — | — |
+| `notify-map` | — | `—` | 1 | — | — |
 | `opaque-blob` | — | `—` | 1 | — | — |
 | `pak` | `.fpak` | `regia_asset` | 2 | v1 → v2 | `docs/formats/pak.md`, [Packaging](../user-guide/packaging.md) |
 | `perf-budgets` | — | `—` | 2 | v1 → v2 | — |
@@ -170,14 +175,18 @@ Regia Engine's content formats are **frozen**: a format's serde shape may only c
 | `pgout` | `.pgout` | `regia_procgen` | 4 | v1 → v2, v2 → v3, v3 → v4 | [Procedural generators](../agents/procgen.md#bake-and-verify) |
 | `pgraph` | `.pgraph.ron` | `regia_procgen` | 1 | — | [Procedural generators](../agents/procgen.md) |
 | `pgvar` | `.pgvar.ron` | `regia_procgen` | 1 | — | [Procedural generators](../agents/procgen.md) |
+| `phys-hit-history` | — | `—` | 1 | — | — |
+| `phys-state-container` | — | `—` | 1 | — | — |
 | `physical-camera` | — | `—` | 1 | v0 → v1 | — |
 | `physics-layers` | — | `—` | 2 | v1 → v2 | — |
 | `physmat` | — | `—` | 1 | — | — |
+| `plantdyn-bin` | — | `—` | 1 | — | — |
+| `plantdyn-ron` | — | `—` | 1 | — | — |
 | `plants-index` | `<name>.plants.ron` | `regia_procgen` | 1 | — | [Procedural generators](../agents/procgen.md#plants) |
 | `playlist-ron` | — | `—` | 2 | v1 → v2 | — |
 | `post-volume` | — | `—` | 3 | v0 → v1, v1 → v2, v2 → v3 | — |
 | `prefab-instances` | — | `—` | 1 | — | — |
-| `prefab-variant` | — | `—` | 1 | v0 → v1 | — |
+| `prefab-variant` | — | `—` | 2 | v0 → v1, v1 → v2 | — |
 | `primitive` | — | `—` | 1 | v0 → v1 | — |
 | `procgen-anchor` | `ProcGenAnchor` in `.level.ron` | `regia_procgen` | 1 | — | [Procedural generators](../agents/procgen.md#tiles-and-anchors) |
 | `procgen-generator` | `ProcGenerator` in `.level.ron` | `regia_procgen` | 2 | v1 → v2 | [Procedural generators](../agents/procgen.md) |
@@ -186,11 +195,13 @@ Regia Engine's content formats are **frozen**: a format's serde shape may only c
 | `profile-capture` | — | `—` | 2 | v0 → v1, v1 → v2 | — |
 | `provenance-policy` | — | `—` | 1 | — | — |
 | `ragdoll` | — | `—` | 4 | v1 → v2, v2 → v3, v3 → v4 | — |
+| `ragdoll-v2` | — | `—` | 1 | — | — |
 | `regia-det-golden-1` | — | `—` | 1 | — | — |
 | `regiatrace` | — | `—` | 1 | — | — |
 | `release-chunks` | — | `—` | 1 | — | — |
 | `release-signature` | — | `—` | 1 | — | — |
 | `render-job` | `.render_job.ron` | `regia_agent` | 4 | v1 → v2, v2 → v3, v3 → v4 | `docs/formats/render-job-ron.md`, [Render jobs](../agents/render-jobs.md) |
+| `render-layers` | `config/render_layers.ron` | `regia_editor` | 1 | — | `docs/formats/render-layers-ron.md` |
 | `retarget` | — | `—` | 2 | v1 → v2 | — |
 | `rig-graph` | — | `—` | 1 | — | — |
 | `road` | — | `—` | 1 | — | — |
@@ -200,8 +211,8 @@ Regia Engine's content formats are **frozen**: a format's serde shape may only c
 | `saved-searches` | `saved_searches.ron` (user config), `config/saved_searches.ron` | `regia_editor` | 1 | — | `docs/formats/saved-searches-ron.md` |
 | `scatter` | `.scatter.ron` | `regia_terrain` | 3 | v1 → v2, v2 → v3 | `docs/formats/terrain.md`, [Terrain scatter](../agents/terrain-scatter.md) |
 | `scatter-paint` | `<map>.scatterpaint.bin` | `regia_terrain` | 1 | — | `docs/formats/terrain.md`, [Painted scatter](../agents/terrain-scatter-paint.md) |
-| `scene` | `.level.ron`, `.prefab.ron` | `regia_scene` | 15 | v1 → v2, v2 → v3, v3 → v4, v4 → v5, v5 → v6, v6 → v7, v7 → v8, v8 → v9, v9 → v10, v10 → v11, v11 → v12, v12 → v13, v13 → v14, v14 → v15 | `docs/formats/scene-files.md`, [Scenes](../user-guide/scenes.md) |
-| `sequence` | — | `—` | 6 | v1 → v2, v2 → v3, v3 → v4, v4 → v5, v5 → v6 | — |
+| `scene` | `.level.ron`, `.prefab.ron` | `regia_scene` | 16 | v1 → v2, v2 → v3, v3 → v4, v4 → v5, v5 → v6, v6 → v7, v7 → v8, v8 → v9, v9 → v10, v10 → v11, v11 → v12, v12 → v13, v13 → v14, v14 → v15, v15 → v16 | `docs/formats/scene-files.md`, [Scenes](../user-guide/scenes.md) |
+| `sequence` | — | `—` | 7 | v1 → v2, v2 → v3, v3 → v4, v4 → v5, v5 → v6, v6 → v7 | — |
 | `server-key` | — | `—` | 1 | — | — |
 | `server-players` | the section `regia_framework::server_persistence::players` in a dedicated server's world save | `regia_framework` | 1 | — | `docs/formats/server-players.md`, [Server world persistence](../agents/net-server-persistence.md) |
 | `server-toml` | — | `—` | 4 | v1 → v2, v2 → v3, v3 → v4 | — |
@@ -236,7 +247,7 @@ Regia Engine's content formats are **frozen**: a format's serde shape may only c
 | `test-report` | `TestReport` JSON | `regia_framework` | 2 | v1 → v2 | `docs/formats/test-report.md`, [Functional tests](../agents/functional-tests.md) |
 | `texpack` | — | `—` | 1 | — | — |
 | `theme` | `.theme.ron` | `regia_ui` | 2 | v0 → v1, v1 → v2 | `docs/formats/theme-ron.md`, [UI](../user-guide/ui.md) |
-| `tilemap` | — | `—` | 2 | v1 → v2 | — |
+| `tilemap` | — | `—` | 3 | v1 → v2, v2 → v3 | — |
 | `tilepatterns` | — | `—` | 1 | — | — |
 | `trailer` | — | `—` | 2 | v1 → v2 | — |
 | `traversal-jump-point` | — | `—` | 1 | — | — |
@@ -255,7 +266,7 @@ Regia Engine's content formats are **frozen**: a format's serde shape may only c
 | `video` | — | `—` | 1 | — | — |
 | `videolist` | — | `—` | 1 | — | — |
 | `viewer-env` | — | `—` | 1 | — | — |
-| `viewer-package` | product viewer packages (`manifest.json`, `mesh.rvm`) | `regia_viewer_pack` | 1 | — | `docs/formats/viewer-package.md`, [Product viewer packages](../agents/viewer-pack.md) |
+| `viewer-package` | product viewer packages (`manifest.json`, `mesh.rvm`) | `regia_viewer_pack` | 2 | v1 → v2 | `docs/formats/viewer-package.md`, [Product viewer packages](../agents/viewer-pack.md) |
 | `viewport-snap` | `.regia/viewport_snap.ron` | `regia_editor` | 1 | — | `docs/formats/viewport-snap-ron.md` |
 | `viscells` | — | `—` | 1 | — | — |
 | `visual-log` | `<name>.vislog` | `regia_framework` | 1 | — | `docs/formats/visual-log.md` |
@@ -263,6 +274,7 @@ Regia Engine's content formats are **frozen**: a format's serde shape may only c
 | `voice-chat` | — | `—` | 1 | — | — |
 | `voxel-far` | — | `—` | 4 | v1 → v2, v2 → v3, v3 → v4 | — |
 | `weather` | `config/weather.ron` | `regia_vfx` | 1 | — | `docs/formats/weather-ron.md`, `docs/formats/weather.ron.schema.json`, [Rain, snow and wet surfaces](../agents/weather-precipitation.md) |
+| `web-package` | — | `—` | 1 | — | — |
 | `world-index` | — | `—` | 2 | v1 → v2 | — |
 | `xr-actions` | — | `—` | 1 | — | — |
 | `xr-config` | — | `—` | 1 | — | — |

@@ -79,6 +79,10 @@ pub const SCOPED_SURFACES: &[(&str, &str)] = &[("regia_editor", "extension")];
 /// Command-line options of `cargo xtask api-snapshot`.
 #[derive(clap::Args, Clone, Debug, Default)]
 pub struct Args {
+    /// Only check (what a run without `--update` or `--rotate` does); accepted so scripts can spell
+    /// the mode out.
+    #[arg(long, conflicts_with_all = ["update", "breaking", "rotate"])]
+    pub check: bool,
     /// Rewrite the snapshots from the sources instead of checking them.
     #[arg(long)]
     pub update: bool,

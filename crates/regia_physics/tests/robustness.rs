@@ -1098,11 +1098,8 @@ fn despawning_inside_or_as_a_sensor_reports_trigger_exit() {
             .despawn(if despawn_sensor { sensor } else { visitor });
         let exits = steps_collecting(&mut app, &mut exit, 2);
         assert_eq!(
-            exits,
-            vec![TriggerExit {
-                trigger: sensor,
-                other: visitor
-            }],
+            exits.iter().map(|e| (e.trigger, e.other)).collect::<Vec<_>>(),
+            vec![(sensor, visitor)],
             "one exit when the {} is despawned",
             if despawn_sensor { "sensor" } else { "visitor" }
         );

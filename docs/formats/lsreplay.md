@@ -43,4 +43,6 @@ a whole tick; the abort record is always written (at most 4 KiB past the cap).
 
 Versions: 1 only. A reader refuses a newer version by name before reading its header
 (`replay_version_newer`). A recording belongs to its game build, so `regia upgrade-project` reports
-`.lsreplay` files and rewrites none.
+`.lsreplay` files and rewrites none. The frame record has no match-end flag. A replay builds
+`LockstepFrame::match_end` as `false`, a step never reads it, and the last record in the file is the
+end of the match (ADR-8892, ADR-13931). There is no v2.

@@ -42,6 +42,9 @@ pub const TRIGGER_VOLUME: egui::Color32 = egui::Color32::from_rgb(255, 60, 200);
 pub const NAVIGATION: egui::Color32 = egui::Color32::from_rgb(26, 191, 255);
 /// Navigation mesh off-mesh links.
 pub const NAVIGATION_LINK: egui::Color32 = egui::Color32::from_rgb(255, 102, 230);
+/// Color of the nav tiles an edit made dirty and of the tiles a rebuild while editing covers
+/// ([`crate::nav_auto_rebuild::tile_outlines`]).
+pub const NAVIGATION_REBUILD: egui::Color32 = egui::Color32::from_rgb(255, 170, 40);
 
 /// Most navigation segments one pane draws (a huge baked mesh draws its first polygons).
 pub const MAX_NAVIGATION_SEGMENTS: usize = 50_000;
@@ -252,68 +255,65 @@ pub(crate) fn push_world_circle(
     }
 }
 
-/// The reference grid for a pane: the XZ plane for perspective and top panes, XY for front,
-/// ZY for side; centred on the camera target, with a spacing that keeps lines ≥ 8 px apart.
-fn grid(out: &mut Vec<OverlayShape>, view: &ViewCamera, kind: ViewKind, size: Vec2, colors: &OverlayTokens) {
-    for (a, b, color) in grid_lines(view, kind, size, colors) {
-        push_line(out, view, size, a, b, color);
-    }
-}
+/// Sub-segments each grid line is split into on the egui shape path, so the distance fade varies
+/// along the line.
+const GRID_SHAPE_PIECES: usize = 8;
 
-/// The grid's world-space segments and colours (see [`grid`]).
-fn grid_lines(
+/// The adaptive reference grid for a pane as egui shapes (VPD-01, ADR-13190): the
+/// [`crate::grid_display::GridLayout`] of `spec`, each line split into pieces whose color alpha is
+/// the grid's fade at the piece's middle. Pieces faded out are left out.
+fn grid(
+    out: &mut Vec<OverlayShape>,
     view: &ViewCamera,
     kind: ViewKind,
     size: Vec2,
     colors: &OverlayTokens,
-) -> Vec<(Vec3, Vec3, egui::Color32)> {
-    let mut out = Vec::new();
-    let (u, v) = match kind {
-        ViewKind::Perspective | ViewKind::Top | ViewKind::Bottom => (Vec3::X, Vec3::Z),
-        ViewKind::Front | ViewKind::Back => (Vec3::X, Vec3::Y),
-        ViewKind::Side | ViewKind::OppositeSide => (Vec3::Z, Vec3::Y),
-    };
-    let mut step = 1.0_f32;
-    if view.ortho {
-        let per_px = view.units_per_pixel(size.y);
-        while step / per_px < 8.0 {
-            step *= 10.0;
-        }
-        while step / per_px > 80.0 && step > 0.01 {
-            step /= 10.0;
-        }
-    }
-    let lines = 20;
-    let extent = step * lines as f32;
-    // Snap the grid centre to the step so lines do not swim while panning.
-    let center = view.target;
-    let cu = (center.dot(u) / step).round() * step;
-    let cv = (center.dot(v) / step).round() * step;
-    let base = if kind == ViewKind::Perspective {
-        Vec3::ZERO
-    } else {
-        center - u * center.dot(u) - v * center.dot(v)
-    };
-    for i in -lines..=lines {
-        let offset = i as f32 * step;
-        for (axis, other, c_axis, c_other) in [(u, v, cu, cv), (v, u, cv, cu)] {
-            let along = c_axis + offset;
-            let major = along.abs() < step * 0.01;
-            let a = base + axis * along + other * (c_other - extent);
-            let b = base + axis * along + other * (c_other + extent);
-            out.push((
-                a,
-                b,
-                if major {
-                    colors.grid_major
-                } else {
-                    colors.grid_minor
-                },
-            ));
+    spec: &crate::grid_display::GridSpec,
+) {
+    let layout = crate::grid_display::GridLayout::new(view, kind, size, spec);
+    for line in layout.lines(colors) {
+        for piece in 0..GRID_SHAPE_PIECES {
+            let a = line.a.lerp(line.b, piece as f32 / GRID_SHAPE_PIECES as f32);
+            let b = line.a.lerp(line.b, (piece + 1) as f32 / GRID_SHAPE_PIECES as f32);
+            let middle = (a + b) * 0.5;
+            let alpha = layout.alpha(line.level, middle, (middle - view.eye).length());
+            if alpha <= 1.0 / 64.0 {
+                continue;
+            }
+            let color = if alpha >= 1.0 {
+                line.color
+            } else {
+                line.color.gamma_multiply(alpha)
+            };
+            push_line(out, view, size, a, b, color);
         }
     }
-    out
 }
+
+/// The world-origin marker (Show ▸ World origin, VPD-01): short arms along +X, +Y and +Z in the
+/// gizmo axis colors, a constant [`ORIGIN_MARKER_PX`] pixels long on screen.
+fn origin_marker(out: &mut Vec<OverlayShape>, view: &ViewCamera, size: Vec2, colors: &OverlayTokens) {
+    let per_px = if view.ortho {
+        view.units_per_pixel(size.y)
+    } else {
+        let depth = (Vec3::ZERO - view.eye).dot(view.forward());
+        if depth <= view.near {
+            return;
+        }
+        depth * 2.0 * (view.fov_y * 0.5).tan() / size.y.max(1.0)
+    };
+    let length = ORIGIN_MARKER_PX * per_px;
+    for (axis, color) in [
+        (Vec3::X, colors.gizmo_x),
+        (Vec3::Y, colors.gizmo_y),
+        (Vec3::Z, colors.gizmo_z),
+    ] {
+        push_line(out, view, size, Vec3::ZERO, axis * length, color);
+    }
+}
+
+/// On-screen length of the world-origin marker's arms, pixels.
+pub const ORIGIN_MARKER_PX: f32 = 40.0;
 
 /// Stamps the reference grid into the picture, hidden behind geometry.
 ///
@@ -321,30 +321,36 @@ fn grid_lines(
 /// comes from perspective-correct interpolation (1/depth is linear in screen space), and the
 /// pixel is painted only where the point is no farther than the id buffer's eye distance
 /// (plus a tolerance, so a ground mesh lying on the grid plane does not hide it). Without an
-/// id buffer the grid is painted unoccluded.
+/// id buffer the grid is painted unoccluded. The grid's fade (see [`crate::grid_display`]) is an
+/// ordered dither, so every painted pixel has the exact grid color.
 pub fn paint_grid(frame: &mut PaneFrame, kind: ViewKind) {
     paint_grid_with(frame, kind, &OverlayTokens::regia_default());
 }
 
 /// [`paint_grid`] with the theme's grid colors.
 pub fn paint_grid_with(frame: &mut PaneFrame, kind: ViewKind, colors: &OverlayTokens) {
+    paint_grid_spec(frame, kind, colors, &crate::grid_display::GridSpec::default());
+}
+
+/// [`paint_grid_with`] for a given grid (the snap step, major interval and plane; use
+/// [`crate::grid_display::GridSpec::of`] for the world's).
+pub fn paint_grid_spec(
+    frame: &mut PaneFrame,
+    kind: ViewKind,
+    colors: &OverlayTokens,
+    spec: &crate::grid_display::GridSpec,
+) {
+    let _span = tracing::trace_span!("viewport_grid_stamp").entered();
     let width = frame.image.width();
     let height = frame.image.height();
     let size = Vec2::new(width as f32, height as f32);
     let view = frame.view;
-    let lines = grid_lines(&view, kind, size, colors);
-    let Some(ids) = frame
+    let layout = crate::grid_display::GridLayout::new(&view, kind, size, spec);
+    let distances = frame
         .ids
         .as_ref()
         .filter(|ids| ids.width as usize == width && ids.height as usize == height)
-    else {
-        let mut shapes = Vec::new();
-        for (a, b, color) in lines {
-            push_line(&mut shapes, &view, size, a, b, color);
-        }
-        paint_shapes(&mut frame.image, &shapes);
-        return;
-    };
+        .map(|ids| ids.distance.as_slice());
     let forward = view.forward();
     let near = if view.ortho {
         view.near * 0.5
@@ -352,8 +358,9 @@ pub fn paint_grid_with(frame: &mut PaneFrame, kind: ViewKind, colors: &OverlayTo
         view.near * 2.5
     };
     let ortho_tolerance = view.units_per_pixel(size.y) * 4.0 + 0.02;
-    for (a, b, color) in lines {
-        let Some((a, b)) = crate::viewport::clip_segment_to_near(view.eye, forward, near, a, b) else {
+    for line in layout.lines(colors) {
+        let Some((a, b)) = crate::viewport::clip_segment_to_near(view.eye, forward, near, line.a, line.b)
+        else {
             continue;
         };
         let (Some(pa), Some(pb)) = (view.project(a, size), view.project(b, size)) else {
@@ -368,17 +375,28 @@ pub fn paint_grid_with(frame: &mut PaneFrame, kind: ViewKind, colors: &OverlayTo
             if px.x < 0.0 || px.y < 0.0 || px.x >= size.x || px.y >= size.y {
                 continue;
             }
-            let t = (s / wb) / ((1.0 - s) / wa + s / wb);
-            let distance = (a + (b - a) * t - view.eye).length();
-            let index = px.y as usize * width + px.x as usize;
-            let occluder = ids.distance.get(index).copied().unwrap_or(f32::INFINITY);
+            let t = if view.ortho {
+                s
+            } else {
+                (s / wb) / ((1.0 - s) / wa + s / wb)
+            };
+            let point = a + (b - a) * t;
+            let distance = (point - view.eye).length();
+            let (x, y) = (px.x as usize, px.y as usize);
+            if !crate::grid_display::dither_keep(x, y, layout.alpha(line.level, point, distance)) {
+                continue;
+            }
+            let index = y * width + x;
+            let occluder = distances
+                .and_then(|d| d.get(index).copied())
+                .unwrap_or(f32::INFINITY);
             let tolerance = if view.ortho {
                 ortho_tolerance
             } else {
                 distance * 0.02 + 0.02
             };
             if distance <= occluder + tolerance {
-                frame.image.pixels[index] = color;
+                frame.image.pixels[index] = line.color;
             }
         }
     }
@@ -575,17 +593,24 @@ fn player_start_helper(
 /// runtime's nav gizmo draws it) in [`NAVIGATION`], and every off-mesh link as a line with an arrow
 /// head at its end (both ends when bidirectional) in [`NAVIGATION_LINK`]. At most
 /// [`MAX_NAVIGATION_SEGMENTS`]. The editor's preview of another level than the open one
-/// ([`crate::nav_preview::is_stale`]) draws nothing.
+/// ([`crate::nav_preview::is_stale`]) draws nothing. The outlines of the nav tiles waiting for or
+/// covered by a rebuild while editing ([`crate::nav_auto_rebuild::tile_outlines`]) come first, in
+/// [`NAVIGATION_REBUILD`], also before the first preview exists.
 #[must_use]
 pub fn navigation_segments(world: &World) -> Vec<(Vec3, Vec3, egui::Color32)> {
     let _span = tracing::debug_span!(target: "regia_editor", "navigation_overlay").entered();
-    let Some(mesh) = world.get_resource::<regia_nav::NavMesh>() else {
-        return Vec::new();
-    };
     // The editor's preview of the level that was open before.
     if crate::nav_preview::is_stale(world) {
         return Vec::new();
     }
+    let mut out: Vec<(Vec3, Vec3, egui::Color32)> = crate::nav_auto_rebuild::tile_outlines(world)
+        .into_iter()
+        .take(MAX_NAVIGATION_SEGMENTS)
+        .map(|(a, b)| (a, b, NAVIGATION_REBUILD))
+        .collect();
+    let Some(mesh) = world.get_resource::<regia_nav::NavMesh>() else {
+        return out;
+    };
     let nav_color = crate::debug_colors::override_color(world, "nav")
         .map(color32)
         .unwrap_or(NAVIGATION);
@@ -593,7 +618,6 @@ pub fn navigation_segments(world: &World) -> Vec<(Vec3, Vec3, egui::Color32)> {
         .map(color32)
         .unwrap_or(NAVIGATION_LINK);
     let lift = Vec3::Y * 0.05;
-    let mut out = Vec::new();
     'polys: for poly in &mesh.polys {
         let count = poly.vertices.len();
         for (i, vertex) in poly.vertices.iter().enumerate() {
@@ -760,7 +784,11 @@ pub fn build_overlays_for(
     out.extend(crate::debug_overlay_selected::overlays(world, view, size));
     out.extend(crate::visual_log_panel::overlays(world, view, size));
     if show.grid {
-        grid(&mut out, view, kind, size, colors);
+        let spec = crate::grid_display::GridSpec::of(world);
+        grid(&mut out, view, kind, size, colors, &spec);
+    }
+    if show.origin {
+        origin_marker(&mut out, view, size, colors);
     }
     if show.icons {
         // Show ▸ Icons by kind, size and opacity (ADR-7770).
@@ -869,11 +897,17 @@ pub fn build_overlays_for(
     // Every collider and every light's reach (ADR-7217; the runtime screenshot's overlays).
     let mut shared = Vec::new();
     if show.colliders {
-        shared.extend(project_collider_segments(world));
+        shared.extend(project_collider_segments(world, show.colliders_selected));
     }
     if show.light_radii {
         shared.extend(regia_agent::seeing_overlays::light_radius_segments(world));
     }
+    // The collision-from-mesh preview (ADR-13310) draws whatever the Colliders flag says: it is
+    // what the user asked to see before applying.
+    shared.extend(crate::mesh_collision::preview_segments(
+        world,
+        colors.selection_outline.to_array(),
+    ));
     for segment in shared {
         let [r, g, b, a] = segment.color;
         push_line(
@@ -1029,7 +1063,8 @@ pub fn paint_capture_overlays_for(
     }
     let mut show = layout.effective_show();
     if show.grid {
-        paint_grid_with(frame, kind, &crate::theme::tokens(world).overlay);
+        let spec = crate::grid_display::GridSpec::of(world);
+        paint_grid_spec(frame, kind, &crate::theme::tokens(world).overlay, &spec);
         show.grid = false;
     }
     if show.outline {
@@ -1599,8 +1634,34 @@ fn color32(color: regia_core::math::Color) -> egui::Color32 {
     egui::Color32::from_rgba_unmultiplied(r, g, b, a)
 }
 
-fn project_collider_segments(world: &World) -> Vec<regia_agent::seeing_overlays::OverlaySegment> {
+/// The entities whose colliders the selected-only collider mode draws: every selected entity and
+/// its descendants (a selected parent shows the colliders of its child parts).
+fn selected_collider_owners(world: &World) -> std::collections::HashSet<Entity> {
+    world
+        .get_resource::<Selection>()
+        .map(|selection| {
+            selection
+                .entities()
+                .iter()
+                .flat_map(|root| crate::outliner::subtree_of(world, *root))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Every collider's outline (or, with `selected_only`, the outlines of the selection's colliders
+/// from [`selected_collider_owners`]) in the project's debug colors, followed by the physics
+/// contact lines when every collider is drawn.
+fn project_collider_segments(
+    world: &World,
+    selected_only: bool,
+) -> Vec<regia_agent::seeing_overlays::OverlaySegment> {
     let _span = tracing::trace_span!("project_collider_segments").entered();
+    let owners = if selected_only {
+        Some(selected_collider_owners(world))
+    } else {
+        None
+    };
     let sleeping = if crate::debug_colors::override_color(world, "sleeping_body").is_some()
         || crate::debug_colors::override_color(world, "collider").is_some()
     {
@@ -1608,24 +1669,31 @@ fn project_collider_segments(world: &World) -> Vec<regia_agent::seeing_overlays:
     } else {
         std::collections::HashSet::new()
     };
-    let mut segments = regia_agent::seeing_overlays::collider_segments_colored(world, |entity, sensor| {
-        let name = if sensor {
-            "trigger"
-        } else if sleeping.contains(&entity) {
-            "sleeping_body"
-        } else {
-            "collider"
-        };
-        crate::debug_colors::override_color(world, name).map_or(
-            if sensor {
-                regia_agent::seeing_overlays::SENSOR_COLOR
+    let keep = |entity: Entity| owners.as_ref().is_none_or(|owners| owners.contains(&entity));
+    let mut segments =
+        regia_agent::seeing_overlays::collider_segments_filtered(world, keep, |entity, sensor| {
+            let name = if sensor {
+                "trigger"
+            } else if sleeping.contains(&entity) {
+                "sleeping_body"
             } else {
-                regia_agent::seeing_overlays::COLLIDER_COLOR
-            },
-            |c| c.to_srgb_u8(),
-        )
-    });
-    if let Some(draw) = world.get_resource::<regia_physics::debug_draw::PhysicsDebugDraw>() {
+                "collider"
+            };
+            crate::debug_colors::override_color(world, name).map_or(
+                if sensor {
+                    regia_agent::seeing_overlays::SENSOR_COLOR
+                } else {
+                    regia_agent::seeing_overlays::COLLIDER_COLOR
+                },
+                |c| c.to_srgb_u8(),
+            )
+        });
+    // Contact lines belong to pairs of bodies, not to one entity: the selected-only mode leaves
+    // them out.
+    if let Some(draw) = world
+        .get_resource::<regia_physics::debug_draw::PhysicsDebugDraw>()
+        .filter(|_| owners.is_none())
+    {
         for line in draw.lines() {
             let c = if line.color == regia_physics::debug_draw::CONTACT_COLOR {
                 crate::debug_colors::override_color(world, "contact").unwrap_or_else(|| {
@@ -1651,7 +1719,7 @@ fn selected_debug_segments(
     let _span = tracing::trace_span!("play_debug_segments").entered();
     let mut out = Vec::new();
     if show.colliders {
-        out.extend(project_collider_segments(world));
+        out.extend(project_collider_segments(world, show.colliders_selected));
     }
     if show.navigation {
         out.extend(navigation_segments(world).into_iter().map(|(a, b, c)| {
@@ -1863,7 +1931,14 @@ mod tests {
         for kind in ViewKind::ALL {
             let view = ViewCamera::of(kind, &camera);
             let mut shapes = Vec::new();
-            grid(&mut shapes, &view, kind, size, &OverlayTokens::regia_default());
+            grid(
+                &mut shapes,
+                &view,
+                kind,
+                size,
+                &OverlayTokens::regia_default(),
+                &crate::grid_display::GridSpec::default(),
+            );
             let on_screen = shapes
                 .iter()
                 .filter(|s| match s {
@@ -1873,6 +1948,80 @@ mod tests {
                 .count();
             assert!(on_screen > 10, "{kind:?}: {on_screen}");
         }
+    }
+
+    /// Show ▸ World origin draws the axis arms with its own flag, grid on or off; game view hides it.
+    #[test]
+    fn origin_marker_has_its_own_show_flag() {
+        let world = World::new();
+        let view = ViewCamera::of(ViewKind::Perspective, &EditorCamera::default());
+        let size = Vec2::new(320.0, 240.0);
+        let arms = |show: ShowFlags| {
+            build_overlays_for(&world, &view, ViewKind::Perspective, size, show, true)
+                .iter()
+                .filter(|s| {
+                    matches!(s, OverlayShape::Line { color, .. }
+                        if *color == GIZMO_X || *color == GIZMO_Y || *color == GIZMO_Z)
+                })
+                .count()
+        };
+        let base = ShowFlags {
+            icons: false,
+            bounds: false,
+            ..ShowFlags::default()
+        };
+        assert!(!base.origin, "off by default");
+        assert_eq!(arms(base), 0);
+        let on = ShowFlags { origin: true, ..base };
+        assert_eq!(arms(on), 3, "one arm per axis");
+        assert_eq!(
+            arms(ShowFlags { grid: false, ..on }),
+            3,
+            "independent of the grid flag"
+        );
+        let layout = ViewportLayout {
+            show: on,
+            game_view: true,
+            ..ViewportLayout::default()
+        };
+        assert!(!layout.effective_show().origin, "game view hides it");
+    }
+
+    /// The faded grid stamp paints only the exact theme grid colors (the viewport measurement counts
+    /// them), and on the XY plane its lines leave the ground.
+    #[test]
+    fn grid_stamp_keeps_exact_colors() {
+        let camera = EditorCamera::default();
+        let (w, h) = (200_usize, 150_usize);
+        let stamp = |spec: &crate::grid_display::GridSpec| {
+            let mut frame = PaneFrame {
+                image: egui::ColorImage::new([w, h], vec![egui::Color32::TRANSPARENT; w * h]),
+                view: ViewCamera::of(ViewKind::Perspective, &camera),
+                ids: None,
+                info: crate::render::PaneInfo::default(),
+            };
+            paint_grid_spec(
+                &mut frame,
+                ViewKind::Perspective,
+                &OverlayTokens::regia_default(),
+                spec,
+            );
+            frame.image
+        };
+        let ground = stamp(&crate::grid_display::GridSpec::default());
+        let painted: Vec<_> = ground
+            .pixels
+            .iter()
+            .filter(|p| **p != egui::Color32::TRANSPARENT)
+            .collect();
+        assert!(painted.len() > 200, "{}", painted.len());
+        assert!(painted.iter().all(|p| **p == GRID_MAJOR || **p == GRID_MINOR));
+        assert!(painted.iter().any(|p| **p == GRID_MAJOR) && painted.iter().any(|p| **p == GRID_MINOR));
+        let front = stamp(&crate::grid_display::GridSpec {
+            plane: crate::grid_display::GridPlane::Xy,
+            ..crate::grid_display::GridSpec::default()
+        });
+        assert_ne!(front.pixels, ground.pixels, "the plane setting moves the grid");
     }
 
     #[test]
@@ -2206,6 +2355,84 @@ mod tests {
         };
         let hidden = layout.effective_show();
         assert!(!hidden.colliders && !hidden.light_radii, "game view hides them");
+    }
+
+    /// The collider overlay's selected-only mode (ADR-13310) outlines the selection's colliders and
+    /// its descendants' only; all draws every collider; none draws nothing.
+    #[test]
+    fn collider_overlay_selected_only_mode_draws_only_the_selection() {
+        let mut world = World::new();
+        let boxed = |x: f32| {
+            let at = Transform::from_translation(Vec3::new(x, 0.0, 0.0));
+            (
+                at,
+                regia_scene::GlobalTransform(at.compute_affine()),
+                regia_physics::Collider {
+                    shape: regia_physics::ColliderShape::Box {
+                        half_extents: Vec3::splat(0.25),
+                    },
+                    ..regia_physics::Collider::default()
+                },
+            )
+        };
+        let selected = world.spawn(boxed(-5.0)).id();
+        let child = world.spawn(boxed(-3.0)).id();
+        world.entity_mut(child).insert(ChildOf(selected));
+        let other = world.spawn(boxed(5.0)).id();
+        let mut selection = Selection::default();
+        selection.select(selected, crate::selection::SelectMode::Replace);
+        world.insert_resource(selection);
+
+        // A box outline is 12 edges.
+        let all = project_collider_segments(&world, false);
+        assert_eq!(all.len(), 3 * 12, "every collider");
+        let only = project_collider_segments(&world, true);
+        assert_eq!(only.len(), 2 * 12, "the selected entity and its child");
+        assert!(
+            only.iter().all(|s| s.a[0] < 0.0 && s.b[0] < 0.0),
+            "nothing of the unselected collider at x = 5"
+        );
+
+        // Through the viewport's overlay pass and the play pass.
+        let show_all = ShowFlags {
+            grid: false,
+            icons: false,
+            bounds: false,
+            colliders: true,
+            ..ShowFlags::default()
+        };
+        assert!(!show_all.colliders_selected, "off by default: every collider");
+        let show_selected = ShowFlags {
+            colliders_selected: true,
+            ..show_all
+        };
+        let none = ShowFlags {
+            colliders: false,
+            ..show_selected
+        };
+        assert_eq!(selected_debug_segments(&world, show_all).len(), all.len());
+        assert_eq!(selected_debug_segments(&world, show_selected).len(), only.len());
+        assert!(
+            selected_debug_segments(&world, none).is_empty(),
+            "none draws nothing"
+        );
+        let view = ViewCamera::of(ViewKind::Top, &EditorCamera::default());
+        let size = Vec2::new(400.0, 300.0);
+        let lines = |show| build_overlays(&world, &view, ViewKind::Top, size, show).len();
+        assert!(
+            lines(show_selected) < lines(show_all),
+            "fewer outlines with selected only"
+        );
+
+        // Selecting another entity moves the outlines with it; an empty selection draws none.
+        world
+            .resource_mut::<Selection>()
+            .select(other, crate::selection::SelectMode::Replace);
+        let moved = project_collider_segments(&world, true);
+        assert_eq!(moved.len(), 12);
+        assert!(moved.iter().all(|s| s.a[0] > 0.0 && s.b[0] > 0.0));
+        world.insert_resource(Selection::default());
+        assert!(project_collider_segments(&world, true).is_empty());
     }
 }
 

@@ -320,7 +320,7 @@ No golden, GPU or wall clock is needed.
 
 Time-sliced generation inside one generator; learning-based scoring; asset-graph editor UI (the asset is RON; the
 editor shows it in the inspector and previews it with a probe); a navigation-area cost model beyond what `regia_nav`
-already answers; network replication of queries; querying other worlds.
+already answers; network replication of queries; querying other worlds. Parked (O-SPECOUT, ADR-10625).
 
 Custom generators and tests registered from Rust through a trait were out of scope for format v1 and are built (ADR-2709,
 format v2, `book/agents/spatial-queries.md`): `GeneratorImpl` (`Generator::Custom`) and `TestImpl` (`Test::Custom`),

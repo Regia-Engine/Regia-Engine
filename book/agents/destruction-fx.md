@@ -79,3 +79,12 @@ plain tints. `lab.report` shows each process's `fx` counters.
 
 For a host-owned simulation, `physics.destruction_fx_table` can queue a plain break with
 `audition`. The same table serves both sources. [Host break moments and moving sockets](host-chunks.md)
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+physics.destruction_fx_table
+```

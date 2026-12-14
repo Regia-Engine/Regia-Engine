@@ -236,7 +236,7 @@ fn a_damaged_or_incomplete_package_is_refused() {
     .expect_err("refused");
     assert_eq!(e.code, "pack_bad_manifest");
     let e = Package::from_files(
-        text.replace("\"format_version\":1", "\"format_version\":2")
+        text.replace("\"format_version\":2", "\"format_version\":3")
             .as_bytes(),
         |_| None,
     )
@@ -479,5 +479,98 @@ fn corr_a_file_that_cannot_be_examined_is_an_io_error_not_missing() {
         let e = result.expect_err("refused");
         assert_eq!(e.code, "pack_io", "{e}");
     }
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn cook_writes_brotli_siblings_and_read_dir_loads_brotli_only_folder() {
+    let root = unique_temp_dir("brotli-e2e");
+    let (dir, result) = cook_all(&root).remove(0);
+    assert!(
+        result
+            .report
+            .total_brotli_bytes
+            .is_some_and(|b| b > 0 && b < result.report.total_bytes),
+        "{:?}",
+        result.report
+    );
+    let raw_pkg = read_dir(&dir).expect("raw package");
+    // Copy only the `.br` siblings into a fresh directory and verify `read_dir` decodes and
+    // checks BLAKE3 hashes cleanly without any uncompressed files present.
+    let br_only = root.join("br-only");
+    std::fs::create_dir_all(&br_only).expect("mkdir");
+    for f in [
+        MANIFEST_FILE,
+        MESH_FILE,
+        "recipe.json",
+        "options.json",
+        "materials.json",
+    ] {
+        let src = dir.join(format!("{f}.br"));
+        assert!(src.is_file(), "missing brotli sibling {}", src.display());
+        std::fs::copy(&src, br_only.join(format!("{f}.br"))).expect("copy .br");
+    }
+    let br_pkg = read_dir(&br_only).expect("brotli-only package verifies");
+    assert_eq!(br_pkg.manifest.package_hash, raw_pkg.manifest.package_hash);
+    assert_eq!(br_pkg.meshes.len(), raw_pkg.meshes.len());
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn cook_preserves_morph_targets_and_kit_params() {
+    let root = unique_temp_dir("morph-cook");
+    let set = standin::write(&root.join("in")).expect("stand-ins");
+    // Build a part GLB with a morph target and add it to kit.json with a `params` declaration.
+    let mut part = geom::ball("morph_ball", 3.0, geom::Detail::Cheap);
+    part.morph_targets.push(regia_viewer_pack::MorphTarget {
+        name: "elongate".into(),
+        vertices: vec![0, 1, 2],
+        position_deltas: vec![[0.0, 0.5, 0.0], [0.0, 0.5, 0.0], [0.0, 0.5, 0.0]],
+    });
+    let glb = regia_viewer_pack::glb::write(std::slice::from_ref(&part), "test").expect("glb");
+    std::fs::write(set.kit_dir.join("morph.glb"), glb).expect("write glb");
+
+    let kit_path = set.kit_dir.join("kit.json");
+    let mut kit = read_json(&kit_path);
+    kit["parts"].as_array_mut().expect("parts").push(json!({
+        "part_id": "morph_ball",
+        "kind": "end_base",
+        "glb": "morph.glb",
+        "node": "morph_ball",
+        "material_slots": ["body"],
+        "params": [{
+            "name": "height_mm",
+            "default": 3.0,
+            "min": 2.0,
+            "max": 5.0,
+            "realized_by": "morph",
+            "target": "elongate"
+        }]
+    }));
+    std::fs::write(&kit_path, serde_json::to_vec(&kit).expect("json")).expect("write kit");
+
+    let mut recipe = read_json(&set.recipes[2]);
+    recipe["parts"][0]["part_ref"] = json!("shared/morph_ball@1");
+    recipe["parts"][0]["params"] = json!({"height_mm": 4.0});
+    let recipe_path = root.join("morph_recipe.json");
+    std::fs::write(&recipe_path, serde_json::to_vec(&recipe).expect("json")).expect("write recipe");
+
+    let out = root.join("out");
+    let opts = CookOptions {
+        option_graph: Some(set.option_graphs[2].clone()),
+        materials: Some(set.library.clone()),
+        ..CookOptions::default()
+    };
+    cook::pack(&set.kit_dir, &recipe_path, &out, &opts).expect("cook");
+    let pkg = read_dir(&out).expect("package");
+    let mesh = pkg.mesh("part:shared/morph_ball@1").expect("morph mesh");
+    assert_eq!(mesh.morph_targets.len(), 1);
+    assert_eq!(mesh.morph_targets[0].name, "elongate");
+    assert_eq!(mesh.morph_targets[0].vertices, vec![0, 1, 2]);
+    assert_eq!(pkg.options["parts"][0]["params"]["height_mm"], json!(4.0));
+    assert_eq!(
+        pkg.options["parts"][0]["kit_params"][0]["target"],
+        json!("elongate")
+    );
     std::fs::remove_dir_all(&root).ok();
 }

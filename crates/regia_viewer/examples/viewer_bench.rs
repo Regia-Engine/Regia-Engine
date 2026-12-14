@@ -44,7 +44,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut first_stone = None;
     for part in stud() {
         let mesh = viewer.upload_mesh(&part.mesh)?;
-        let material = viewer.create_material(&part.material);
+        let material = viewer.create_material(&part.material)?;
         if matches!(part.material, ViewerMaterial::Metal(_)) && first_metal.is_none() {
             first_metal = Some(material);
         }

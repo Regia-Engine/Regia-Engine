@@ -477,11 +477,13 @@ impl HygieneLimits {
     pub const DEFAULT_MAX_MATCHER_BYTES: u64 = 8 << 20;
 
     /// Reads effective limits. Absent keys use the defaults. A present non-positive or
-    /// non-integer value reads as `0` so validation can show it.
+    /// non-integer numeric limit reads as `0` (or `u64::MAX` for `max_container_depth`) so
+    /// validation can show it.
     ///
     /// # Errors
     ///
-    /// `bad_settings` when `[package_hygiene]` is present and is not a table.
+    /// `bad_settings` when `[package_hygiene]` is present and is not a table, or when
+    /// `strict_containers` is present and is not a boolean.
     pub fn read(state: &ProjectSettingsState) -> Result<Self, PanelError> {
         let Some(root) = state.manifest() else {
             return Ok(Self::default());
@@ -492,6 +494,16 @@ impl HygieneLimits {
         let table = value
             .as_table()
             .ok_or_else(|| err("bad_settings", "`[package_hygiene]` in Regia.toml is not a table"))?;
+        let strict_containers = match table.get("strict_containers") {
+            None => false,
+            Some(toml::Value::Boolean(value)) => *value,
+            Some(_) => {
+                return Err(err(
+                    "bad_settings",
+                    "`package_hygiene.strict_containers` in Regia.toml must be true or false",
+                ));
+            }
+        };
         Ok(Self {
             max_memory_bytes: read_limit(table, "max_memory_bytes", Self::DEFAULT_MAX_MEMORY_BYTES),
             max_file_bytes: read_limit(table, "max_file_bytes", Self::DEFAULT_MAX_FILE_BYTES),
@@ -505,10 +517,7 @@ impl HygieneLimits {
                 Some(toml::Value::Integer(value)) => u64::try_from(*value).unwrap_or(u64::MAX),
                 Some(_) => u64::MAX,
             },
-            strict_containers: table
-                .get("strict_containers")
-                .and_then(toml::Value::as_bool)
-                .unwrap_or(false),
+            strict_containers,
         })
     }
 
@@ -784,11 +793,16 @@ pub fn pages_json(state: &ProjectSettingsState, root: &Path) -> Value {
         Ok(limits) => limits.json(),
         Err(error) => error.json(),
     };
+    let game = match GamePage::read(state) {
+        Ok(page) => page.json(),
+        Err(error) => error.json(),
+    };
     json!({
         "physics": physics,
         "localization": localization,
         "packaging": PackagingPage::read(state).json(),
         "package_hygiene": package_hygiene,
+        "game": game,
         "audio": audio,
     })
 }
@@ -835,6 +849,9 @@ pub fn project_settings_pages(
                 &mut scratch.status,
             );
         });
+    egui::CollapsingHeader::new(tr!("ed-creators-game", "Game ([game])"))
+        .default_open(false)
+        .show(ui, |ui| game_page_ui(ui, state, &mut scratch));
     egui::CollapsingHeader::new(tr!("ed-creators-audio-buses", "Audio buses"))
         .default_open(false)
         .show(ui, |ui| match audio_buses(root) {
@@ -1323,6 +1340,244 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
             script_wizard_method as Handler,
         ),
     ]
+}
+
+// ---------------------------------------------------------------------------------------------
+// Project Settings → Game ([game]) page
+// ---------------------------------------------------------------------------------------------
+
+/// Gamepad button names accepted by `[game] pause_gamepad` (`"none"` binds no button).
+pub const GAMEPAD_BUTTON_CHOICES: &[&str] = &[
+    "none",
+    "South",
+    "East",
+    "West",
+    "North",
+    "LeftShoulder",
+    "RightShoulder",
+    "LeftTrigger",
+    "RightTrigger",
+    "LeftStick",
+    "RightStick",
+    "DPadUp",
+    "DPadDown",
+    "DPadLeft",
+    "DPadRight",
+    "Start",
+    "Select",
+    "Mode",
+];
+
+/// Pause key and pause-screen settings stored in `[game]` of `Regia.toml` (ADR-10104).
+///
+/// Saving writes only these four keys and leaves other keys in `[game]` (such as
+/// `[game.pause_policy]`) untouched.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GamePage {
+    /// Whether the pause key is enabled (`[game] pause`).
+    pub pause: bool,
+    /// Physical keyboard key name for `TogglePause`, or `"none"` (`[game] pause_key`).
+    pub pause_key: String,
+    /// Gamepad button name for `TogglePause`, or `"none"` (`[game] pause_gamepad`).
+    pub pause_gamepad: String,
+    /// `"default"`, `"none"`, or a `.ui.ron` asset path (`[game] pause_screen`).
+    pub pause_screen: String,
+}
+
+impl Default for GamePage {
+    fn default() -> Self {
+        Self {
+            pause: false,
+            pause_key: regia_framework::game_pause::DEFAULT_PAUSE_KEY.to_owned(),
+            pause_gamepad: "none".to_owned(),
+            pause_screen: "default".to_owned(),
+        }
+    }
+}
+
+impl GamePage {
+    /// Reads effective `[game]` settings from a loaded manifest, with engine defaults for absent keys.
+    ///
+    /// # Errors
+    ///
+    /// `bad_settings` when `[game]` is present and is not a table.
+    pub fn read(state: &ProjectSettingsState) -> Result<Self, PanelError> {
+        let Some(root) = state.manifest() else {
+            return Ok(Self::default());
+        };
+        let Some(value) = root.get("game") else {
+            return Ok(Self::default());
+        };
+        let table = value
+            .as_table()
+            .ok_or_else(|| err("bad_settings", "`[game]` in Regia.toml is not a table"))?;
+        let defaults = Self::default();
+        Ok(Self {
+            pause: table
+                .get("pause")
+                .and_then(toml::Value::as_bool)
+                .unwrap_or(defaults.pause),
+            pause_key: table
+                .get("pause_key")
+                .and_then(toml::Value::as_str)
+                .map_or(defaults.pause_key, str::to_owned),
+            pause_gamepad: table
+                .get("pause_gamepad")
+                .and_then(toml::Value::as_str)
+                .map_or(defaults.pause_gamepad, str::to_owned),
+            pause_screen: table
+                .get("pause_screen")
+                .and_then(toml::Value::as_str)
+                .map_or(defaults.pause_screen, str::to_owned),
+        })
+    }
+
+    /// Validates `pause_gamepad` against the buttons `GamePauseConfig` accepts.
+    ///
+    /// # Errors
+    ///
+    /// `bad_settings` when `pause_gamepad` is neither `"none"`/empty nor a known gamepad button.
+    pub fn validate(&self) -> Result<(), PanelError> {
+        let pad = self.pause_gamepad.trim();
+        if !pad.is_empty()
+            && pad != "none"
+            && regia_framework::game_pause::parse_gamepad_button(pad).is_none()
+        {
+            return Err(err(
+                "bad_settings",
+                format!(
+                    "`game.pause_gamepad` `{pad}` is not one of {}",
+                    GAMEPAD_BUTTON_CHOICES.join(", ")
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Applies a partial `{ pause?, pause_key?, pause_gamepad?, pause_screen? }` JSON object.
+    ///
+    /// # Errors
+    ///
+    /// `bad_settings` for an unknown key, wrong type, or unknown `pause_gamepad`.
+    pub fn apply(&mut self, patch: &Value) -> Result<(), PanelError> {
+        let object = patch.as_object().ok_or_else(|| {
+            err(
+                "bad_settings",
+                "`game` must be an object ({ pause?, pause_key?, pause_gamepad?, pause_screen? })",
+            )
+        })?;
+        for (key, value) in object {
+            match (key.as_str(), value) {
+                ("pause", Value::Bool(on)) => self.pause = *on,
+                ("pause_key", Value::String(s)) => self.pause_key = s.trim().to_owned(),
+                ("pause_gamepad", Value::String(s)) => self.pause_gamepad = s.trim().to_owned(),
+                ("pause_screen", Value::String(s)) => self.pause_screen = s.trim().to_owned(),
+                _ => {
+                    return Err(err(
+                        "bad_settings",
+                        format!("`game.{key}` is not a field this method sets, or has the wrong type"),
+                    ));
+                }
+            }
+        }
+        self.validate()
+    }
+
+    /// Writes the four `[game]` keys into the manifest (leaving other keys such as
+    /// `[game.pause_policy]` untouched) and marks it dirty.
+    ///
+    /// # Errors
+    ///
+    /// [`Self::validate`], or `bad_settings` when no manifest is loaded or `[game]` is not a table.
+    pub fn write(&self, state: &mut ProjectSettingsState) -> Result<(), PanelError> {
+        self.validate()?;
+        let table = state
+            .manifest_mut()
+            .ok_or_else(|| err("bad_settings", "no manifest is loaded"))?;
+        if !table.contains_key("game") {
+            table.insert("game".to_owned(), toml::Value::Table(toml::Table::new()));
+        }
+        let section = table
+            .get_mut("game")
+            .and_then(toml::Value::as_table_mut)
+            .ok_or_else(|| err("bad_settings", "`[game]` is not a table"))?;
+        let key = self.pause_key.trim();
+        let pad = self.pause_gamepad.trim();
+        let screen = self.pause_screen.trim();
+        section.insert("pause".to_owned(), toml::Value::Boolean(self.pause));
+        section.insert(
+            "pause_key".to_owned(),
+            toml::Value::String(if key.is_empty() { "none" } else { key }.to_owned()),
+        );
+        section.insert(
+            "pause_gamepad".to_owned(),
+            toml::Value::String(if pad.is_empty() { "none" } else { pad }.to_owned()),
+        );
+        section.insert(
+            "pause_screen".to_owned(),
+            toml::Value::String(if screen.is_empty() { "default" } else { screen }.to_owned()),
+        );
+        state.mark_dirty();
+        Ok(())
+    }
+
+    /// The JSON view of the `[game]` page.
+    #[must_use]
+    pub fn json(&self) -> Value {
+        json!({
+            "pause": self.pause,
+            "pause_key": self.pause_key,
+            "pause_gamepad": self.pause_gamepad,
+            "pause_screen": self.pause_screen,
+        })
+    }
+}
+
+fn game_page_ui(ui: &mut egui::Ui, state: &mut ProjectSettingsState, scratch: &mut PagesUiState) {
+    if !state.is_loaded() {
+        ui.weak(tr!(
+            "ed-creators-load-the-project-settings-first",
+            "Load the project settings first."
+        ));
+        return;
+    }
+    let before = match GamePage::read(state) {
+        Ok(page) => page,
+        Err(error) => {
+            scratch.status = format!("{} ({})", error.message, error.code);
+            return;
+        }
+    };
+    let mut page = before.clone();
+    egui::Grid::new("game-settings").num_columns(2).show(ui, |ui| {
+        ui.label(tr!("ed-creators-pause", "Pause"));
+        ui.checkbox(
+            &mut page.pause,
+            tr!("ed-creators-enable-pause-key", "Enable pause key"),
+        );
+        ui.end_row();
+        ui.label(tr!("ed-creators-pause-key", "Pause key"));
+        ui.text_edit_singleline(&mut page.pause_key);
+        ui.end_row();
+        ui.label(tr!("ed-creators-pause-gamepad", "Pause gamepad"));
+        egui::ComboBox::from_id_salt("game-pause-gamepad")
+            .selected_text(page.pause_gamepad.clone())
+            .show_ui(ui, |ui| {
+                for choice in GAMEPAD_BUTTON_CHOICES {
+                    ui.selectable_value(&mut page.pause_gamepad, (*choice).to_owned(), *choice);
+                }
+            });
+        ui.end_row();
+        ui.label(tr!("ed-creators-pause-screen", "Pause screen"));
+        ui.text_edit_singleline(&mut page.pause_screen);
+        ui.end_row();
+    });
+    if page != before {
+        scratch.status = match page.write(state) {
+            Ok(()) => "game settings changed; Save writes Regia.toml".to_owned(),
+            Err(error) => format!("{} ({})", error.message, error.code),
+        };
+    }
 }
 
 #[cfg(test)]

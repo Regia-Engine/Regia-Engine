@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 //! The frame profiler through the agent protocol (`docs/specs/83-prefab-profiler-volumes.md`
 //! § 4.3, ADR-2323, `book/agents/profiler.md`): `profiler.set_capture`, `profiler.frame`,
-//! `profiler.capture`, `profiler.compare` (ADR-9740) and `profiler.timeline` (ADR-7325).
+//! `profiler.capture`, `profiler.compare` (ADR-9740), `profiler.timeline` (ADR-7325) and
+//! `profiler.counters` (ADR-10212 § 7, ADR-12505).
 //!
 //! The data is the process frame profiler (`regia_telemetry::SpanProfiler`, fed by the logging
 //! layer): its flame graph (span call tree, the per-frame mean over a window of frames; flame
@@ -9,7 +10,7 @@
 //! device has timestamp queries and GPU timing is on.
 //!
 //! Error reasons (`data.reason`): `no_profiler`, `bad_flame`, `bad_frames`, `bad_depth`, `bad_max_nodes`,
-//! `bad_path`, `no_project_root`, `path_outside_project`, `golden_path_denied`, `write_failed`, `bad_top`, `bad_capture`, `bad_timeline`, `timeline_off`, `bad_frame`, `bad_threads`, `bad_max_spans`, `bad_since_frame`, `bad_entities`.
+//! `bad_path`, `no_project_root`, `path_outside_project`, `golden_path_denied`, `write_failed`, `bad_top`, `bad_capture`, `bad_timeline`, `timeline_off`, `bad_frame`, `bad_threads`, `bad_max_spans`, `bad_since_frame`, `bad_entities`, `bad_names`, `bad_since_mark`, `bad_modules`.
 
 use std::path::PathBuf;
 
@@ -600,6 +601,386 @@ pub fn compare(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     }))
 }
 
+/// The Profiler's subsystem modules (P-307): Audio, Physics, UI and Rendering, each a table of
+/// metrics read from counters the subsystem already keeps. The editor's module tabs and the
+/// runtime's `profiler.counters { modules: true }` sample through [`modules::sample`], so an
+/// in-process source and a launched game answer the same metrics.
+pub mod modules {
+    use regia_app::prelude::*;
+    use regia_core::profiling::FrameProfiler;
+    use serde_json::{Map, Value};
+
+    /// A subsystem module tab.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub enum Module {
+        /// Voices, streaming.
+        Audio,
+        /// Bodies, contacts, step time, islands.
+        Physics,
+        /// Runtime UI nodes, layout time, draw batches.
+        Ui,
+        /// GPU passes, draws, pipelines.
+        Rendering,
+    }
+
+    /// One metric of a module.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Metric {
+        /// Key (`step_ms`); the telemetry counter is `<module>.<key>`.
+        pub key: &'static str,
+        /// Label in the details table.
+        pub label: &'static str,
+        /// Where the value comes from.
+        pub source: &'static str,
+    }
+
+    const fn metric(key: &'static str, label: &'static str, source: &'static str) -> Metric {
+        Metric { key, label, source }
+    }
+
+    const AUDIO: &[Metric] = &[
+        metric("voices", "Voices playing", "regia_audio::Audio::real_voice_count"),
+        metric(
+            "virtual_voices",
+            "Virtual voices",
+            "regia_audio::Audio::virtual_voice_count",
+        ),
+        metric(
+            "streaming",
+            "Streaming voices",
+            "regia_audio::Audio::stream_stats().streaming_voices",
+        ),
+        metric(
+            "starved",
+            "Starved streams",
+            "regia_audio::Audio::stream_stats().starved_voices",
+        ),
+        metric(
+            "underruns",
+            "Stream underruns",
+            "regia_audio::Audio::stream_stats().underruns",
+        ),
+        // ADR-10217 (5): the mixer's render time per block over the block's play time, in percent.
+        metric(
+            "mix_load",
+            "Mix time (% of the block)",
+            "regia_audio::Audio::mix_load().percent",
+        ),
+    ];
+
+    const PHYSICS: &[Metric] = &[
+        metric(
+            "step_ms",
+            "Step time (ms)",
+            "regia_physics::PhysicsWorld::stats().last_step_ms",
+        ),
+        metric("bodies", "Bodies", "regia_physics::PhysicsWorld::bodies"),
+        metric(
+            "contacts",
+            "Contact pairs",
+            "regia_physics::PhysicsWorld::stats().contact_pairs",
+        ),
+        metric(
+            "islands",
+            "Islands",
+            "distinct IslandManager::persistent_island_of over the dynamic bodies",
+        ),
+        metric(
+            "active_bodies",
+            "Awake bodies",
+            "regia_physics::PhysicsWorld::islands.num_active_bodies()",
+        ),
+    ];
+
+    const UI: &[Metric] = &[
+        metric("nodes", "Nodes laid out", "regia_ui::UiLayoutStats::nodes_walked"),
+        metric(
+            "layout_ms",
+            "Layout time (ms)",
+            "the frame profiler's ui_layout span",
+        ),
+        metric(
+            "draw_batches",
+            "Draw batches",
+            "regia_ui::SharedUiRenderer::batch_count",
+        ),
+    ];
+
+    const RENDERING: &[Metric] = &[
+        metric("gpu_ms", "GPU frame (ms)", "regia_render::GpuTimings::frame_ms"),
+        metric(
+            "passes",
+            "GPU passes",
+            "regia_render::GpuTimings::passes (timed, > 0 ms)",
+        ),
+        metric(
+            "draws",
+            "Draw calls",
+            "regia_render::FrameDrawCounts::total().draws",
+        ),
+        metric(
+            "pipeline_switches",
+            "Pipeline switches",
+            "regia_render::FrameDrawCounts::total().pipeline_switches",
+        ),
+        metric("meshes_drawn", "Meshes drawn", "regia_render::DrawStats::drawn"),
+        metric(
+            "meshes_culled",
+            "Meshes culled",
+            "regia_render::DrawStats::culled",
+        ),
+        metric(
+            "graph_pipelines",
+            "Material pipelines ready",
+            "regia_render::GraphPipelineStats::ready",
+        ),
+        metric(
+            "pipelines_created",
+            "Pipelines created (total)",
+            "regia_render::frame_path_counters_all_threads().pipelines",
+        ),
+    ];
+
+    impl Module {
+        /// Every module, in tab order.
+        pub const ALL: [Self; 4] = [Self::Audio, Self::Physics, Self::Ui, Self::Rendering];
+
+        /// The tab label.
+        #[must_use]
+        pub fn label(self) -> &'static str {
+            match self {
+                Self::Audio => "Audio",
+                Self::Physics => "Physics",
+                Self::Ui => "UI",
+                Self::Rendering => "Rendering",
+            }
+        }
+
+        /// The key agents name it by (`audio`, `physics`, `ui`, `rendering`).
+        #[must_use]
+        pub fn key(self) -> &'static str {
+            match self {
+                Self::Audio => "audio",
+                Self::Physics => "physics",
+                Self::Ui => "ui",
+                Self::Rendering => "rendering",
+            }
+        }
+
+        /// The module for `key`.
+        #[must_use]
+        pub fn from_key(key: &str) -> Option<Self> {
+            Self::ALL.into_iter().find(|m| m.key() == key)
+        }
+
+        /// Its metrics, the charted one by default first.
+        #[must_use]
+        pub fn metrics(self) -> &'static [Metric] {
+            match self {
+                Self::Audio => AUDIO,
+                Self::Physics => PHYSICS,
+                Self::Ui => UI,
+                Self::Rendering => RENDERING,
+            }
+        }
+
+        /// Its position in [`Module::ALL`].
+        #[must_use]
+        pub fn index(self) -> usize {
+            match self {
+                Self::Audio => 0,
+                Self::Physics => 1,
+                Self::Ui => 2,
+                Self::Rendering => 3,
+            }
+        }
+    }
+
+    /// One sample of a module: a value per metric (`None` when the subsystem is not in the world).
+    pub type ModuleSample = Vec<Option<f64>>;
+
+    /// Samples `module`'s metrics from `world` (in [`Module::metrics`] order). Reads only counters
+    /// the subsystems keep; a missing subsystem reads `None`. `profiler` is the frame profiler whose
+    /// last frame holds the `ui_layout` span.
+    #[must_use]
+    pub fn sample(world: &World, module: Module, profiler: Option<&FrameProfiler>) -> ModuleSample {
+        let n = |v: usize| Some(v as f64);
+        match module {
+            Module::Audio => match world.get_resource::<regia_audio::Audio>() {
+                Some(audio) => {
+                    let streams = audio.stream_stats();
+                    vec![
+                        n(audio.real_voice_count()),
+                        n(audio.virtual_voice_count()),
+                        n(streams.streaming_voices),
+                        n(streams.starved_voices),
+                        Some(streams.underruns as f64),
+                        audio.mix_load().map(regia_audio::MixLoad::percent),
+                    ]
+                }
+                None => vec![None; AUDIO.len()],
+            },
+            Module::Physics => match world.get_resource::<regia_physics::PhysicsWorld>() {
+                Some(physics) => {
+                    let stats = physics.stats();
+                    let islands: std::collections::HashSet<u32> = physics
+                        .bodies
+                        .iter()
+                        .filter(|(_, body)| body.is_dynamic())
+                        .filter_map(|(handle, _)| {
+                            physics.islands.persistent_island_of(&physics.bodies, handle)
+                        })
+                        .collect();
+                    vec![
+                        Some(stats.last_step_ms),
+                        n(stats.bodies),
+                        n(stats.contact_pairs),
+                        n(islands.len()),
+                        n(physics.islands.num_active_bodies()),
+                    ]
+                }
+                None => vec![None; PHYSICS.len()],
+            },
+            Module::Ui => {
+                let nodes = world
+                    .get_resource::<regia_ui::UiLayoutStats>()
+                    .map(|s| s.nodes_walked as f64);
+                let layout_ms = profiler.and_then(|p| {
+                    p.last_frame()
+                        .into_iter()
+                        .find(|(name, _)| *name == "ui_layout")
+                        .map(|(_, d)| d.as_secs_f64() * 1000.0)
+                });
+                let batches = world
+                    .get_resource::<regia_ui::SharedUiRenderer>()
+                    .map(|r| r.lock().batch_count() as f64);
+                vec![nodes, layout_ms.or(nodes.map(|_| 0.0)), batches]
+            }
+            Module::Rendering => match world.get_resource::<regia_render::RuntimeRenderer>() {
+                Some(renderer) => {
+                    let timings = renderer.0.gpu_timings();
+                    let passes = timings.passes().iter().filter(|(_, ms)| *ms > 0.0).count();
+                    let draws = renderer.0.draw_counts().total();
+                    let stats = renderer.0.draw_stats();
+                    vec![
+                        Some(f64::from(timings.frame_ms)),
+                        n(passes),
+                        Some(draws.draws as f64),
+                        Some(draws.pipeline_switches as f64),
+                        n(stats.drawn),
+                        n(stats.culled),
+                        n(renderer.0.material_graph_stats().ready),
+                        Some(regia_render::frame_path_counters_all_threads().pipelines as f64),
+                    ]
+                }
+                None => vec![None; RENDERING.len()],
+            },
+        }
+    }
+
+    /// Every module's sample as `profiler.counters` answers it: `{ "<module>": { "<metric>": value
+    /// | null } }`. A reader maps the values by key, so a build with more or fewer metrics still
+    /// reads.
+    #[must_use]
+    pub fn sample_json(world: &World, profiler: Option<&FrameProfiler>) -> Value {
+        let mut out = Map::new();
+        for module in Module::ALL {
+            let values = sample(world, module, profiler);
+            let row: Map<String, Value> = module
+                .metrics()
+                .iter()
+                .zip(values)
+                .map(|(m, v)| (m.key.to_owned(), v.map_or(Value::Null, Value::from)))
+                .collect();
+            out.insert(module.key().to_owned(), Value::Object(row));
+        }
+        Value::Object(out)
+    }
+
+    /// `module`'s sample read back from a [`sample_json`] answer (`None` for a metric the answer
+    /// lacks, and for every metric when the module is missing).
+    #[must_use]
+    pub fn sample_from_json(answer: &Value, module: Module) -> ModuleSample {
+        module
+            .metrics()
+            .iter()
+            .map(|m| {
+                answer
+                    .get(module.key())
+                    .and_then(|row| row.get(m.key))
+                    .and_then(Value::as_f64)
+            })
+            .collect()
+    }
+}
+
+/// Most counters one `profiler.counters` call may name.
+pub const MAX_COUNTER_NAMES: usize = 16;
+
+/// `profiler.counters { names?, since_mark?, modules? }` (ADR-10212 § 7): the telemetry counter
+/// listing (every name and the dropped count), the samples of each counter in `names` (at most
+/// [`MAX_COUNTER_NAMES`]; a name that never reported is listed in `unknown`), the marks recorded at
+/// or after mark number `since_mark` with `next_mark` (the cursor of the next call), the frame
+/// profiler's newest frame number, and with `modules` one sample of every subsystem module
+/// ([`modules::sample_json`]). Attaches the frame profiler to the listing when none is, so counter
+/// samples and marks carry this process's frame numbers.
+pub fn counters(world: &mut World, params: &Value) -> Result<Value, RpcError> {
+    use regia_telemetry::counters as board;
+    let names: Vec<String> = match params.get("names") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(items)) if items.len() <= MAX_COUNTER_NAMES => items
+            .iter()
+            .map(|v| v.as_str().map(str::to_owned))
+            .collect::<Option<Vec<String>>>()
+            .ok_or_else(|| invalid("bad_names", "`names` must be an array of counter names"))?,
+        Some(_) => {
+            return Err(invalid(
+                "bad_names",
+                format!("`names` must be an array of at most {MAX_COUNTER_NAMES} counter names"),
+            ));
+        }
+    };
+    let since = match params.get("since_mark") {
+        None | Some(Value::Null) => 0,
+        Some(v) => v.as_u64().ok_or_else(|| {
+            invalid(
+                "bad_since_mark",
+                "`since_mark` must be a mark number (0 or the last answer's next_mark)",
+            )
+        })?,
+    };
+    let with_modules = optional_bool(params, "modules", "bad_modules")?.unwrap_or(false);
+    let profiler = world
+        .get_resource::<regia_telemetry::SpanProfiler>()
+        .map(|p| p.0.clone());
+    if let Some(p) = &profiler
+        && !board::frame_profiler_attached()
+    {
+        board::attach_frame_profiler(p);
+    }
+    let listing = board::listing();
+    let series: Vec<board::CounterSeries> = names.iter().filter_map(|n| board::series(n)).collect();
+    let unknown: Vec<&String> = names
+        .iter()
+        .filter(|n| !series.iter().any(|s| &s.name == *n))
+        .collect();
+    let marks = board::marks_since(since);
+    let next_mark = marks.last().map_or(since, |m| m.seq + 1);
+    let mut answer = json!({
+        "names": listing.names,
+        "dropped_names": listing.dropped_names,
+        "series": series,
+        "unknown": unknown,
+        "marks": marks,
+        "next_mark": next_mark,
+        "newest_frame": profiler.as_ref().and_then(FrameProfiler::newest_frame_number),
+    });
+    if with_modules && let Some(map) = answer.as_object_mut() {
+        map.insert("modules".into(), modules::sample_json(world, profiler.as_ref()));
+    }
+    Ok(answer)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1163,6 +1544,96 @@ mod tests {
         assert_eq!(reason(&err), "bad_frame");
     }
 
+    /// P-307, P-312, P-318 (ADR-10212 § 7): `profiler.counters` through the dispatcher answers a
+    /// game counter's samples and a mark at this profiler's frame numbers, the module metrics with
+    /// `modules`, only the newer marks from `next_mark`, and refuses bad parameters by reason.
+    #[test]
+    fn the_counters_method_answers_listing_series_marks_and_modules_through_the_dispatcher() {
+        use regia_telemetry::counters as board;
+        let (mut world, profiler) = world_with_profiler();
+        board::attach_frame_profiler(&profiler);
+        profiler.end_frame();
+        profiler.end_frame();
+        let frame = profiler.frame_in_progress().0;
+        let name = "agent_counters_test.enemies_alive";
+        board::counter(name, 3.0);
+        board::counter(name, 5.0);
+        board::note_mark("agent_counters_test wave 2", "trace");
+        world.insert_resource(regia_ui::UiLayoutStats {
+            nodes_walked: 7,
+            ..Default::default()
+        });
+        let call = |world: &mut World, params: Value| match crate::dispatch::call_local(
+            world,
+            "profiler.counters",
+            params,
+            None,
+        ) {
+            crate::dispatch::LocalReply::Done(answer) => answer,
+            crate::dispatch::LocalReply::Pending(_) => panic!("profiler.counters answers at once"),
+        };
+        let answer = call(
+            &mut world,
+            json!({ "names": [name, "agent_counters_test.never"], "since_mark": 0, "modules": true }),
+        )
+        .unwrap_or_else(|e| panic!("{e:?}"));
+        assert!(
+            answer["names"]
+                .as_array()
+                .is_some_and(|n| n.iter().any(|v| v == name)),
+            "{answer:#}"
+        );
+        let series = &answer["series"][0];
+        assert_eq!(series["name"], name);
+        let values: Vec<f64> = series["samples"]
+            .as_array()
+            .map(|s| s.iter().filter_map(|s| s["value"].as_f64()).collect())
+            .unwrap_or_default();
+        assert_eq!(values, [3.0, 5.0]);
+        assert_eq!(series["samples"][0]["frame"], frame);
+        assert_eq!(answer["unknown"], json!(["agent_counters_test.never"]));
+        let marks = answer["marks"].as_array().cloned().unwrap_or_default();
+        let wave = marks
+            .iter()
+            .find(|m| m["name"] == "agent_counters_test wave 2")
+            .unwrap_or_else(|| panic!("the mark is listed: {answer:#}"));
+        assert_eq!(wave["kind"], "trace");
+        assert_eq!(
+            wave["frame"], frame,
+            "the mark carries the process's frame number"
+        );
+        let next = answer["next_mark"].as_u64().expect("next_mark");
+        assert!(wave["seq"].as_u64().is_some_and(|s| s < next));
+        assert_eq!(answer["newest_frame"], frame - 1);
+        assert_eq!(answer["modules"]["ui"]["nodes"], 7.0);
+        assert_eq!(answer["modules"]["ui"]["layout_ms"], 0.0);
+        assert_eq!(answer["modules"]["audio"]["voices"], Value::Null);
+        assert_eq!(answer["modules"]["rendering"]["draws"], Value::Null);
+        assert_eq!(
+            modules::sample_from_json(&answer["modules"], modules::Module::Ui),
+            [Some(7.0), Some(0.0), None]
+        );
+        let later = call(&mut world, json!({ "since_mark": next })).unwrap_or_else(|e| panic!("{e:?}"));
+        assert!(
+            later["marks"]
+                .as_array()
+                .is_some_and(|m| m.iter().all(|m| m["seq"].as_u64() >= Some(next))),
+            "{later:#}"
+        );
+        assert!(later.get("modules").is_none(), "modules only when asked");
+        let many: Vec<String> = (0..=MAX_COUNTER_NAMES).map(|i| format!("c{i}")).collect();
+        for (params, expected) in [
+            (json!({ "names": "enemies" }), "bad_names"),
+            (json!({ "names": [1] }), "bad_names"),
+            (json!({ "names": many }), "bad_names"),
+            (json!({ "since_mark": -1 }), "bad_since_mark"),
+            (json!({ "modules": 1 }), "bad_modules"),
+        ] {
+            let err = call(&mut world, params.clone()).expect_err("refused");
+            assert_eq!(reason(&err), expected, "{params}");
+        }
+    }
+
     /// Spec 83 § 6: the agent page names every `profiler.*` method and every error reason this
     /// module can return (the list in the module docs).
     #[test]
@@ -1207,6 +1678,7 @@ mod tests {
             "profiler.capture",
             "profiler.compare",
             "profiler.timeline",
+            "profiler.counters",
         ]) {
             assert!(
                 book.contains(&format!("`{name}`")),

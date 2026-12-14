@@ -87,3 +87,12 @@ error: method call failed: 0 is not an entity id (-32602): {"code":"F0002","hint
 
 The numeric proof lives in `crates/regia_animation/tests/character_rig.rs`: the largest roll step along a forearm drops from
 90 to 30 degrees with twist joints, and pose-space correctives reproduce their authored weights at the example pose.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+anim.rig_state {"entity": 4294967310}
+```

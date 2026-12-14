@@ -296,4 +296,4 @@ table lookup per component name. The agent plugin adds one `Last` system that do
 
 Kind-specific inspector layouts, a kind picker in the spawn menu, auto-adding a data kind's required
 components, and kinds on non-scene entities. A kind assignment UI (beyond adding the marker or
-`KindTag` component) is a later step.
+`KindTag` component) is a later step. Parked (O-SPECOUT, ADR-10625).

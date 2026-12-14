@@ -9,6 +9,10 @@
 //!   fills itself (a headless tool, a test game).
 //! - `play.mute` silences the game's output (its root audio bus) and puts back the bus's own mute
 //!   when unmuted; in an app without audio it only records the state.
+//! - [`START_MUTED_ENV`] set to `1` starts the game muted, as if `play.mute { muted: true }` had
+//!   been called before the first frame. While muted, [`keep_muted`] mutes the root bus again
+//!   when the game builds its audio later or unmutes the bus itself (the editor starts its Game
+//!   tab clients this way and unmutes the focused one).
 //!
 //! The time scale is `play.set_time_scale`; pause and step are `play.pause`, `play.resume` and
 //! `play.step`; input is `play.inject_input`.
@@ -58,6 +62,54 @@ pub struct PlayMute {
     pub muted: bool,
     /// The root bus was already muted before `play.mute` muted it (it stays muted on unmute).
     pub(crate) bus_was_muted: bool,
+    /// The root bus's own mute is known: `bus_was_muted` holds it. False while a start-muted
+    /// game has no audio yet; [`keep_muted`] records it when the bus appears.
+    pub(crate) bus_seen: bool,
+}
+
+/// Environment variable: `1` starts the game muted (see the module docs).
+pub const START_MUTED_ENV: &str = "REGIA_PLAY_MUTED";
+
+/// Inserts a muted [`PlayMute`] when `value` (the [`START_MUTED_ENV`] value) is `1`. Called by
+/// the agent plugin at build time.
+pub(crate) fn install_start_muted(world: &mut World, value: Option<&str>) {
+    if value.map(str::trim) == Some("1") {
+        world.insert_resource(PlayMute {
+            muted: true,
+            bus_was_muted: false,
+            bus_seen: false,
+        });
+    }
+}
+
+/// Run condition of [`keep_muted`]: `play.mute` (or [`START_MUTED_ENV`]) muted the game.
+pub(crate) fn play_muted(state: Option<Res<PlayMute>>) -> bool {
+    state.is_some_and(|s| s.muted)
+}
+
+/// `Last`, while muted: mutes the root bus again when it is not muted (audio built after the
+/// mute, or the game unmuted the bus). Records the bus's own mute the first time it is seen.
+/// One bus-status read per frame while muted; nothing otherwise.
+pub fn keep_muted(state: Option<ResMut<PlayMute>>, audio: Option<ResMut<regia_audio::Audio>>) {
+    let (Some(mut state), Some(mut audio)) = (state, audio) else {
+        return;
+    };
+    if !state.muted {
+        return;
+    }
+    let Some((name, bus_muted)) = root_bus(&audio) else {
+        return;
+    };
+    if !state.bus_seen {
+        state.bus_seen = true;
+        state.bus_was_muted = bus_muted;
+    }
+    if bus_muted {
+        return;
+    }
+    if let Err(error) = audio.set_bus_mute(&name, true) {
+        tracing::warn!(target: "regia_agent", "play mute: {error}");
+    }
 }
 
 /// The size an image of `width` x `height` gets to fit inside `max_w` x `max_h`: the same aspect,
@@ -305,8 +357,11 @@ pub(crate) fn mute(world: &mut World, params: &Value) -> Result<Value, RpcError>
     if let Some(mut audio) = world.get_resource_mut::<regia_audio::Audio>()
         && let Some((name, bus_muted)) = root_bus(&audio)
     {
-        if muted && !state.muted {
+        // Before this call muted the bus (or while a start-muted game's bus was never touched),
+        // its mute is the game's own.
+        if (muted && !state.muted) || !state.bus_seen {
             state.bus_was_muted = bus_muted;
+            state.bus_seen = true;
         }
         let want = muted || state.bus_was_muted;
         match audio.set_bus_mute(&name, want) {
@@ -320,6 +375,7 @@ pub(crate) fn mute(world: &mut World, params: &Value) -> Result<Value, RpcError>
     }
     if !muted {
         state.bus_was_muted = false;
+        state.bus_seen = false;
     }
     state.muted = muted;
     world.insert_resource(state);
@@ -431,6 +487,54 @@ mod tests {
             mute(world, &json!({})).expect_err("required").code,
             protocol::INVALID_PARAMS
         );
+    }
+
+    fn root_muted(world: &World) -> bool {
+        let audio = world.resource::<regia_audio::Audio>();
+        root_bus(audio).is_some_and(|(_, muted)| muted)
+    }
+
+    /// PIE-02: a game started with `REGIA_PLAY_MUTED=1` is muted from its first frame, stays
+    /// muted when it unmutes its own root bus, and `play.mute { muted: false }` makes it heard.
+    #[test]
+    fn a_start_muted_game_stays_muted_until_play_mute_unmutes_it() {
+        let mut plain = World::new();
+        install_start_muted(&mut plain, Some("0"));
+        install_start_muted(&mut plain, None);
+        assert!(plain.get_resource::<PlayMute>().is_none());
+
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins);
+        app.insert_resource(regia_audio::AudioSettings {
+            headless: true,
+            ..Default::default()
+        });
+        app.add_plugins(regia_audio::AudioPlugin);
+        install_start_muted(app.world_mut(), Some("1"));
+        app.add_systems(Last, keep_muted.run_if(play_muted));
+        app.update();
+        assert!(app.world().resource::<PlayMute>().muted);
+        assert!(root_muted(app.world()), "muted from the first frame");
+
+        // The game unmutes its own root bus: muted again on the next frame.
+        let root = root_bus(app.world().resource::<regia_audio::Audio>())
+            .expect("root bus")
+            .0;
+        app.world_mut()
+            .resource_mut::<regia_audio::Audio>()
+            .set_bus_mute(&root, false)
+            .expect("unmute");
+        app.update();
+        assert!(root_muted(app.world()), "kept muted");
+
+        let out = mute(app.world_mut(), &json!({ "muted": false })).expect("unmute");
+        assert_eq!(out["before"], true);
+        assert_eq!(out["bus"], json!(root));
+        app.update();
+        assert!(!root_muted(app.world()), "heard after play.mute false");
+        mute(app.world_mut(), &json!({ "muted": true })).expect("mute");
+        app.update();
+        assert!(root_muted(app.world()));
     }
 
     /// The cost the Game tab's stream pays per frame (ADR-7831): run by hand with

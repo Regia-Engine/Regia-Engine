@@ -8,8 +8,11 @@ users.
 
 A dev build of any Regia Engine game runs a small server. An agent (or a script, or CI) connects and
 inspects and drives the running app — query the world, edit entities, capture screenshots, play and
-step deterministically, assert results, build and reload. Everything an agent authors is diffable
-text (RON), and every agent action is observable, undoable and attributable.
+step deterministically, assert results, build and reload. Authored scene and graph documents are
+diffable text (RON); imported and cooked assets can be binary. Editor edits that support undo
+land on the shared undo stack, as described on each method's guide page. Runtime actions such
+as advancing the simulation or requesting quit are not undone by undoing an editor edit.
+[Shared undo history](../agents/undo.md) lists supported edits and external-side-effect limits.
 
 ## Driving it yourself
 

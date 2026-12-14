@@ -28,8 +28,9 @@
 //! 4. **Cancel** ([`cancel`], `editor.terrain_source_cancel`): before apply, at any time. A running
 //!    worker stops at its next check; a staged import is dropped. Nothing was written either way.
 //!
-//! An applied import is recorded (source parameters and conversions, by terrain) in
-//! `<state>/terrain_sources.json`; **reimport** ([`reimport`], `editor.terrain_source_reimport`)
+//! An applied import is recorded (source parameters and conversions, by terrain): a level terrain
+//! in `<project>/config/terrain_sources.json`, kept with the project in version control, a terrain
+//! with no level file in `<state>/terrain_sources.json` (its key is a session entity id). **Reimport** ([`reimport`], `editor.terrain_source_reimport`)
 //! starts the same import again from the record, through the same preview and guards. A save
 //! then re-cooks only the tiles the import changed (`crate::terrain_tool::save_terrain_edits`,
 //! atomic writes), so no other cooked output is touched.
@@ -1213,11 +1214,32 @@ fn apply_staged(
 // Records and reimport
 // ---------------------------------------------------------------------------------------------
 
-/// The file applied imports are recorded in, under the project's state directory.
+/// The file applied imports are recorded in: `<project>/config/` for a level terrain (kept with the
+/// project in version control), the project's state directory for a terrain keyed by its entity
+/// id (meaningful only in the session that applied it).
 pub const RECORDS_FILE: &str = "terrain_sources.json";
 
-fn records_path(root: &Path) -> PathBuf {
+/// The project's record of level-terrain imports, `<project>/config/terrain_sources.json`.
+#[must_use]
+pub fn project_records_path(root: &Path) -> PathBuf {
+    root.join("config").join(RECORDS_FILE)
+}
+
+/// The session record of entity-keyed imports under the project's state directory (also read as a
+/// fallback for a level record kept there).
+#[must_use]
+pub fn state_records_path(root: &Path) -> PathBuf {
     regia_core::brand::project_state_dir(root).join(RECORDS_FILE)
+}
+
+/// Where a record with `key` is kept: entity keys are session ids, everything else is a level
+/// terrain path relative to `assets/`.
+fn records_path_for(root: &Path, key: &str) -> PathBuf {
+    if key.starts_with("entity:") {
+        state_records_path(root)
+    } else {
+        project_records_path(root)
+    }
 }
 
 /// The record key of a terrain: its level terrain's layers path, else `entity:<bits>`.
@@ -1225,20 +1247,41 @@ fn record_key(world: &World, entity: Entity) -> String {
     world
         .get::<regia_terrain::LevelTerrainSource>(entity)
         .and_then(|s| s.terrain.as_ref().map(|t| t.layers.clone()))
+        .filter(|layers| !layers.is_empty())
         .unwrap_or_else(|| format!("entity:{}", entity.to_bits()))
 }
 
-fn read_records(root: &Path) -> serde_json::Map<String, Value> {
-    std::fs::read(records_path(root))
+fn read_records_at(path: &Path) -> serde_json::Map<String, Value> {
+    std::fs::read(path)
         .ok()
         .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
         .and_then(|v| v.get("terrains").and_then(Value::as_object).cloned())
         .unwrap_or_default()
 }
 
+fn write_records_at(path: &Path, records: serde_json::Map<String, Value>) -> Result<(), String> {
+    let doc = json!({ "version": 1, "terrains": records });
+    path.parent()
+        .map_or(Ok(()), std::fs::create_dir_all)
+        .map_err(|e| e.to_string())
+        .and_then(|()| {
+            let text = serde_json::to_vec_pretty(&doc).map_err(|e| e.to_string())?;
+            crate::level_io::write_atomic(path, &text)
+        })
+}
+
+/// The record of `key`: the file it belongs in, then (for a level terrain) the state directory's
+/// file, read as a fallback so a level record already kept there still reimports.
+fn read_record(root: &Path, key: &str) -> Option<Value> {
+    read_records_at(&records_path_for(root, key))
+        .remove(key)
+        .or_else(|| read_records_at(&state_records_path(root)).remove(key))
+}
+
 fn record(world: &mut World, import: &TerrainSourceImport, conversion: Conversion) {
     let key = record_key(world, import.destination.entity);
-    let mut records = read_records(&import.root);
+    let path = records_path_for(&import.root, &key);
+    let mut records = read_records_at(&path);
     let chosen = Conversion {
         registration: conversion.registration || import.request.conversion.registration,
         clamp_heights: conversion.clamp_heights || import.request.conversion.clamp_heights,
@@ -1246,21 +1289,22 @@ fn record(world: &mut World, import: &TerrainSourceImport, conversion: Conversio
         resample: import.request.conversion.resample,
     };
     records.insert(
-        key,
+        key.clone(),
         json!({ "source": import.request.source, "conversion": chosen.to_json() }),
     );
-    let doc = json!({ "version": 1, "terrains": records });
-    let path = records_path(&import.root);
-    let written = path
-        .parent()
-        .map_or(Ok(()), std::fs::create_dir_all)
-        .map_err(|e| e.to_string())
-        .and_then(|()| {
-            let text = serde_json::to_vec_pretty(&doc).map_err(|e| e.to_string())?;
-            crate::level_io::write_atomic(&path, &text)
-        });
-    if let Err(e) = written {
+    if let Err(e) = write_records_at(&path, records) {
         tracing::warn!(target: "regia_editor", "terrain source record {}: {e}", path.display());
+        return;
+    }
+    // A level terrain's older entry in the state directory would shadow nothing but go stale.
+    let state = state_records_path(&import.root);
+    if state != path {
+        let mut legacy = read_records_at(&state);
+        if legacy.remove(&key).is_some()
+            && let Err(e) = write_records_at(&state, legacy)
+        {
+            tracing::warn!(target: "regia_editor", "terrain source record {}: {e}", state.display());
+        }
     }
 }
 
@@ -1269,7 +1313,7 @@ fn record(world: &mut World, import: &TerrainSourceImport, conversion: Conversio
 pub fn recorded(world: &mut World, entity: Entity) -> Option<SourceImportRequest> {
     let root = project_root(world).ok()?;
     let key = record_key(world, entity);
-    let entry = read_records(&root).remove(&key)?;
+    let entry = read_record(&root, &key)?;
     Some(SourceImportRequest {
         source: entry.get("source")?.clone(),
         entity: Some(entity),

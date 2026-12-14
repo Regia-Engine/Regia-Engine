@@ -111,3 +111,13 @@ car and trailer in about 23 m with follow brakes against 32 m without; in revers
 ball holds its 50° stop to within 0.01°.
 
 The file format is in `docs/formats/trailer.md`.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+physics.trailer_config_check {"ron": "(format_version: 1, name: \"box trailer\", config: ())"}
+physics.trailer_uncouple {"trailer": 4294967310}
+```

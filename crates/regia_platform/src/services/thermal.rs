@@ -5,7 +5,8 @@
 //! changes and changes back inside that gap is not stored. Desktop reports [`ThermalStatus::None`]
 //! with no headroom.
 
-use std::time::{Duration, Instant};
+use regia_core::clock::Instant;
+use std::time::Duration;
 
 use regia_app::prelude::*;
 

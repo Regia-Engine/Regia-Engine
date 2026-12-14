@@ -118,3 +118,13 @@ Malformed JSON is `F0002`; a missing `entity` is `F0003`. A value a field cannot
   resting on a wall still gets the push and the solver resolves it.
 - The pinned determinism digest of 500 bodies in four fields is in
   `crates/regia_physics/tests/force_fields.rs` (Linux x86_64).
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+physics.field_probe {"mass": 2, "point": [1, 0, 0]}
+physics.fields
+```

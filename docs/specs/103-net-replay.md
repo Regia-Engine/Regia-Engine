@@ -234,10 +234,12 @@ Codes: `net_not_server`, `net_not_running`, `recorder_busy`, `recorder_idle`, `r
 
 ## 11. Out of scope (deferred)
 
-Playing a recording of an older protocol; prediction or a local player in playback; a UI scrub bar widget (the `demo_scrub` maths apply, `state()` gives what a bar needs). Compression of chunks is no
+Playing a recording of an older protocol. Compression of chunks is no
 longer deferred: `.netdemo` v2 stores keyframe and tick payloads lz4-compressed when that is smaller (SP-43, ADR-10748,
 `docs/formats/netdemo.md`). Recording a client's own stream and a demo spanning a level change are kept by the owner (O-SPECOUT, ADR-10868): their
-file shapes are frozen in § 15 and the features build in v0.9.
+file shapes are frozen in § 15 and the features are built in v0.9 (§ 15.3, ADR-11212). A `.netdemo` version 1 file plays
+as written and through its migrator alike; a recording of an older wire protocol stays refused (§ 5). (Prediction of a
+local player in playback and a scrub bar widget were deferred here and are built: § 15.4, ADR-11213.)
 
 ## 12. Acceptance
 
@@ -334,3 +336,52 @@ recordings of one session in play order:
   segments (§ 8.1), and plays them as one timeline. All segments share one view kind.
 - Frozen like every content format: `check-formats` row `netdemo-set`, `regia upgrade-project` recognizes v1 and
   rewrites nothing, corpus `netdemo-set/v1.ron`, fuzz target `netdemoset`.
+
+### 15.3 As built in v0.9 (ADR-11212)
+
+- **Own stream.** `start_recording` on a client world with `RecorderView::Own(<its peer>)` installs
+  `regia_net::recorder::NetClientRecorder`; `net_receive` hands it every delivered frame, in order, before the client
+  path reads it. It starts before the join frame (later: `recorder_config_invalid`), records the stream wire only (a
+  state-channel frame ends it with `recorder_config_invalid`) and skips reserved pause frames. What the client sends
+  is not stored: its messages come back into its stream as the server returns them. `stop_recording` closes it;
+  `recorder_status` reports it. Agent: `net.replay_record_start { path, view: "own" }`.
+- **Demo set recording.** `start_recording_set(world, "<dir>/<name>.netdemoset.ron", config)` writes
+  `<dir>/<name>/001.netdemo`, `002.netdemo`, ...: travel closes a segment with `level_changed` and opens the next from
+  a forced keyframe on the session's new level; a cap or a slow disk ends the set; caps apply per segment.
+  `stop_recording_set` (or `stop_recording`, which sums the set into one summary) writes the manifest atomically.
+  Agent: `net.replay_record_start { path, set: true }`.
+- **Demo set playback.** `NetReplayPlayer::open_set` (and `open` of a `.netdemoset.ron`) checks every segment at the
+  open as above, plus one view kind and rising ticks, then plays one timeline: the segment switch comes one step after
+  a segment's last tick applied, resets the world and runs `level_restore` with the new level. A seek may cross
+  segments; a tick between two segments lands on the next one's first tick. `NetReplayState::{level, segment,
+  segments}` report where the playhead is.
+
+### 15.4 Extension: a local player in playback and a scrub bar (ADR-11213)
+
+**Local player.** `ReplayOptions::local_player` / `NetReplayPlayer::set_local_player(world, Option<NetId>)` (agent: `local_player` on
+`net.replay_open` and `net.replay_play`) plays one copy as the local player. Every other copy stays a proxy.
+
+- Each fixed step, before `NetSet::Apply` (`NetReplayPlayer::predict`, run by `NetReplayPlugin`), the player runs the world's predicted schedule
+  (spec 73 § 6.1) for that copy once per tick from its predicted tick up to the playhead's whole tick, at most `REPLAY_PREDICT_TICKS_PER_STEP` (32)
+  ticks per step, and stores the predicted components per tick (at most `REPLAY_PREDICT_HISTORY`, 128). The copy is `NetRole::Predicted` only for the
+  run, and `PredictionState::local_peer` is the copy's owner. The live pipeline (lead, input stream, rollback) never sees it.
+- The recording holds no input (§ 3.2): predicted systems read the `InputCommand` the world holds. Motion that follows from replicated state predicts
+  exactly; a change of input is one correction at the next snapshot.
+- When a snapshot is about to apply, the copy first takes the previous snapshot's values back (spec 73 § 6.3's rewind), so a delta that omits a
+  component does not keep a predicted value. After the apply (`after_apply`) the stored prediction for that tick is compared with the recorded
+  values under the registered tolerances: `prediction.matched` or `prediction.corrections` (with `max_error_m`). Ticks already predicted past the
+  snapshot are re-run from it (`prediction.resimulated`). Corrections snap; playback keeps no visual offset.
+- The copy carries `NetOwnedLocally` while it is the local player, so interpolation leaves it alone. A seek, a restart or another copy starts the
+  prediction over at the next snapshot. `state()` gives `local_player`, `local_entity`, `predicted_tick`, `snapshot_tick` and `prediction`.
+- No format change: a `.netdemo` is played as recorded.
+
+**Scrub bar.** `regia_framework::net_replay_scrub::NetReplayScrubPlugin` adds `NetReplayScrubBar` (set `open`, or `net.replay_play { scrub_bar }`;
+without the plugin that call is `replay_scrub_bar_missing`). A strip holds a play/pause button, a slider over `first_tick..=last_tick` with a
+mark at every keyframe, a Seek button and a label. The slider chooses a tick without seeking; a commit seeks once. Pointer: releasing the slider
+(click or drag end) commits. Keyboard (no mouse-only path): Tab moves the focus through the three controls; on the slider the arrows step one tick,
+Page Up/Down one second, Home/End the ends, Enter commits; Enter on the Seek button commits; Enter on the play button runs or pauses.
+`net.replay_state` reports `player.scrub_bar: { open, chosen_tick, seeks }`.
+
+Acceptance: `playback_local_player_predicts` (the local player is at the server's value on every tick, between snapshots too, and matches the
+recorded tick at each next snapshot; the one snapshot after a recorded speed change is a correction); `scrub_bar_seeks_to_tick` (a widget event with
+tick T leaves the playback cursor at T; the same from Tab, arrows, Page Down and Enter, and from the Seek button).

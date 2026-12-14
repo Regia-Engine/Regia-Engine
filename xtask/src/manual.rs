@@ -23,7 +23,9 @@
 //! There is no PDF generator in the workspace dependency list. Open `docs/manual/manual.html` and
 //! use the browser's print dialog (the print style shows every chapter) to save a PDF.
 //!
-//! `--check` writes nothing and fails when a generated page or `manual.html` is out of date.
+//! `--check` writes nothing and fails when a generated page or `manual.html` is out of date. It is
+//! a `preflight` step (ADR-11269): generated pages are regenerated on the integration branch, so a
+//! work tree that edited a page under `book/` is red there until then.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -767,6 +769,11 @@ fn format_facts(name: &str) -> (&'static str, &'static str, &'static str) {
             "`inspector_pins.ron` (user config)",
             "regia_editor",
             "`docs/formats/inspector-pins-ron.md`",
+        ),
+        "render-layers" => (
+            "`config/render_layers.ron`",
+            "regia_editor",
+            "`docs/formats/render-layers-ron.md`",
         ),
         "saved-searches" => (
             "`saved_searches.ron` (user config), `config/saved_searches.ron`",
@@ -2185,31 +2192,23 @@ const CATALOG_KINDS: &[(&str, &str)] = &[
     ("ladder", "Version ladder"),
 ];
 
-/// Names the plan treats as partial even when a later inventory edit says `built`.
+/// Names the catalog prints as `partial` when an inventory edit says `built`.
 ///
-/// A name that is absent from the CSV fails `generated_pages`. WebGPU and WebGL2 are two rows.
-/// Human-check specs are not in this list: they keep the inventory status until a correction
-/// is recorded.
+/// Each name is an open row of `docs/plans/feature-inventory-alpha.md`, and the inventory holds it
+/// as `partial`; closing one of these rows removes it here too. A `parked` row is never
+/// overridden. A name that is absent from the CSV fails `generated_pages`. Human-check specs are not
+/// in this list: they keep the inventory status until a correction is recorded.
 const TRUSTED_PARTIALS: &[&str] = &[
     "Spec 24 \u{2014} Steam integration (`regia_steam`)",
-    "Spec 58: OpenXR (`regia_xr`)",
     "Spec 61: Starter content, the sample game and the project templates",
     "Vendor upscaler DLSS",
     "Vendor upscaler XeSS",
-    "Platform macOS",
-    "Graphics backend Metal",
-    "Graphics backend WebGPU",
-    "Graphics backend WebGL2",
-    "Cursor grab and confinement",
-    "Android lifecycle",
     "Multiple OS windows",
     "Steam sockets",
     "Lobbies",
     "QUIC transport",
     "Steam upload, input manifest and layout",
     "Voxel terrain",
-    "Video playback",
-    "DCC scene feed",
 ];
 
 /// One inventory row the catalog might print.
@@ -2323,10 +2322,11 @@ fn parse_csv_records(text: &str) -> Result<Vec<Vec<String>>, String> {
     Ok(records)
 }
 
-/// Forces every [`TRUSTED_PARTIALS`] row to `partial`. Errors when a name is missing.
+/// Sets every `built` [`TRUSTED_PARTIALS`] row to `partial`; a `parked` row keeps its status.
+/// Errors when a name is missing.
 fn apply_trusted_partials(rows: &mut [InventoryRow]) -> Result<(), String> {
     for row in rows.iter_mut() {
-        if TRUSTED_PARTIALS.contains(&row.name.as_str()) {
+        if row.status == "built" && TRUSTED_PARTIALS.contains(&row.name.as_str()) {
             row.status = "partial".to_string();
         }
     }
@@ -2352,7 +2352,7 @@ fn catalog_markdown(rows: &[InventoryRow]) -> String {
     out.push_str("# Feature catalog\n\n");
     out.push_str(
         "The rows below are the inventory's features, specifications, commands, editor panels, \
-         and version ladder. Status is `built`, `partial`, or `deferred`. A partial row works \
+         and version ladder. Status is `built`, `partial`, or `parked`. A partial row works \
          with the limit named in [Known issues and limits](known-issues.md). Module rows, crate \
          rows, and per-flag rows stay in the inventory and are not listed here.\n\n",
     );
@@ -2992,10 +2992,36 @@ Plain,net,built,NONE,crates/x,feature,plain
         let err = apply_trusted_partials(&mut [row("Only one", "net", "built", "NONE", "feature")])
             .expect_err("missing names");
         assert!(err.contains("Vendor upscaler DLSS"), "{err}");
-        assert!(
-            err.contains("Graphics backend WebGPU") && err.contains("Graphics backend WebGL2"),
-            "{err}"
-        );
+        assert!(err.contains("Steam sockets") && err.contains("Lobbies"), "{err}");
+    }
+
+    #[test]
+    fn trusted_partials_leave_a_parked_row_parked() {
+        let mut rows = TRUSTED_PARTIALS
+            .iter()
+            .map(|name| row(name, "platform", "parked", "NONE", "feature"))
+            .collect::<Vec<_>>();
+        apply_trusted_partials(&mut rows).expect("every trusted name is present");
+        assert!(rows.iter().all(|row| row.status == "parked"));
+    }
+
+    #[test]
+    fn trusted_partials_are_open_rows_of_the_inventory() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../docs/manual/feature-inventory.csv");
+        let text = std::fs::read_to_string(&path)
+            .unwrap_or_else(|error| panic!("reading {}: {error}", path.display()));
+        let rows = parse_inventory_csv(&text).expect("the inventory parses");
+        for name in TRUSTED_PARTIALS {
+            let status = rows
+                .iter()
+                .find(|row| row.name == *name)
+                .map(|row| row.status.as_str());
+            assert_eq!(
+                status,
+                Some("partial"),
+                "{name}: a closed or parked row leaves TRUSTED_PARTIALS"
+            );
+        }
     }
 
     #[test]

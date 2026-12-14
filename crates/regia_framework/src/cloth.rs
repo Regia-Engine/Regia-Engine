@@ -65,6 +65,7 @@ use regia_render::{Camera, CpuMesh, LabVertex, MeshRenderer};
 use regia_scene::GlobalTransform;
 use regia_scene::components::InheritedVisibility;
 use regia_scene::weather::{SceneWind, SceneWindMode};
+use regia_scene::wind_field::{PoseNodeQuery, WindField, world_translation};
 use tracing::{debug_span, warn};
 
 /// Default margin around a cloth's particle bounds for its world snapshot (meters).
@@ -770,10 +771,17 @@ pub fn cloth_scene_wind(scene: &SceneWind) -> Option<Vec3> {
 /// `SceneWindMode::Off`, or with a zero product, the term is the set's value alone, bit for bit
 /// what it was before this bridge. Solvers no [`ClothSim`] owns (a host's own, an agent's) and
 /// soft bodies are left alone. [`ClothGlueState::scene_wind`] records what each cloth received.
+///
+/// When a [`WindField`] exists (spec 141 § 5.6), `w` is the field's CPU mirror at the cloth
+/// entity's current world position (composed from local `Transform` components up its `ChildOf`
+/// chain, falling back to `GlobalTransform`) on the field's tick instead (zero while the field is
+/// off); the rest is unchanged, so without a field every bit is as before.
 pub fn feed_scene_wind_to_cloth(
     scene: Option<Res<SceneWind>>,
+    field: Option<Res<WindField>>,
     set: Option<ResMut<ClothSet>>,
-    mut sims: Query<(&ClothSim, &mut ClothGlueState)>,
+    mut sims: Query<(Entity, &ClothSim, &mut ClothGlueState)>,
+    nodes: PoseNodeQuery,
 ) {
     let Some(mut set) = set else {
         return;
@@ -783,8 +791,17 @@ pub fn feed_scene_wind_to_cloth(
     }
     let _span = debug_span!("cloth_scene_wind").entered();
     let host = set.global_wind();
-    let wind = scene.as_deref().and_then(cloth_scene_wind);
-    for (sim, mut state) in &mut sims {
+    let scene_wind = scene.as_deref().and_then(cloth_scene_wind);
+    let frame = field.as_deref().map(|f| f.frame(f.tick));
+    for (entity, sim, mut state) in &mut sims {
+        let wind = match &frame {
+            Some(frame) if !frame.off => {
+                let p = world_translation(entity, &nodes);
+                Some(frame.sample(p.to_array()).velocity_vec3()).filter(|v| v.is_finite())
+            }
+            Some(_) => None,
+            None => scene_wind,
+        };
         let scale = sim
             .params
             .as_ref()

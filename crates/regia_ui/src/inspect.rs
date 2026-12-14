@@ -847,7 +847,25 @@ pub const INSPECT_EVENT_CAPACITY: usize = 1024;
 pub struct UiEventLog {
     records: std::collections::VecDeque<Value>,
     sequence: u64,
+    last_click: Option<LastClick>,
 }
+
+/// The most recent click on any UI node, with its ancestor chain captured when it happened, so
+/// a control that closed its own panel still reports where it was.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LastClick {
+    /// The clicked node.
+    pub node: Entity,
+    /// Simulation frame of the click.
+    pub frame: u64,
+    /// `click`, `double_click`, `context_click`, `middle_click` or `long_press`.
+    pub kind: &'static str,
+    /// Root first, ending with the node: each entity and its `NodeName` at click time.
+    pub path: Vec<(Entity, Option<String>)>,
+}
+
+/// Ancestors walked when a click's path is captured.
+const CLICK_PATH_DEPTH: usize = 64;
 
 impl UiEventLog {
     /// Recent command records across the UI, oldest first. Reading does not drain the log.
@@ -858,6 +876,12 @@ impl UiEventLog {
             .filter(|event| event["kind"] == "command")
             .cloned()
             .collect()
+    }
+
+    /// The most recent click, if any.
+    #[must_use]
+    pub fn last_click(&self) -> Option<&LastClick> {
+        self.last_click.as_ref()
     }
 
     fn push(&mut self, node: Entity, frame: u64, kind: &str, value: Value) {
@@ -875,11 +899,38 @@ pub(crate) fn record_events(
     mut commands: MessageReader<crate::UiCommand>,
     time: Res<regia_app::Time>,
     inputs: Query<&crate::TextInput>,
+    hierarchy: Query<(Option<&NodeName>, Option<&ChildOf>)>,
     mut log: ResMut<UiEventLog>,
 ) {
     let _span = tracing::trace_span!("ui_inspect_events").entered();
     use crate::UiEventKind as K;
     for event in events.read() {
+        let click = match &event.kind {
+            K::Click => Some("click"),
+            K::DoubleClick => Some("double_click"),
+            K::ContextClick => Some("context_click"),
+            K::MiddleClick => Some("middle_click"),
+            K::LongPress => Some("long_press"),
+            _ => None,
+        };
+        if let Some(kind) = click {
+            let mut path = Vec::new();
+            let mut cur = Some(event.target);
+            while let Some(e) = cur
+                && path.len() < CLICK_PATH_DEPTH
+            {
+                let (name, parent) = hierarchy.get(e).unwrap_or((None, None));
+                path.push((e, name.map(|n| n.0.clone())));
+                cur = parent.map(ChildOf::parent);
+            }
+            path.reverse();
+            log.last_click = Some(LastClick {
+                node: event.target,
+                frame: time.frame_count(),
+                kind,
+                path,
+            });
+        }
         let masked = inputs.get(event.target).is_ok_and(|input| input.secret.is_some());
         let (kind, value) = match &event.kind {
             K::Click => ("click", Value::Null),
@@ -910,6 +961,45 @@ pub(crate) fn record_events(
             json!(bounded_text(&command.name)),
         );
     }
+}
+
+/// `ui.last_click`: the most recent click and the clicked control's path, root first. Each
+/// segment carries the name captured at click time; `type` and `alive` are read now (a closed
+/// panel's nodes report `alive: false` and no type). `path_text` joins segment labels (name,
+/// else type, else `#id`) with " / ".
+#[must_use]
+pub fn last_click(world: &World) -> Value {
+    let Some(click) = world
+        .get_resource::<UiEventLog>()
+        .and_then(|log| log.last_click.clone())
+    else {
+        return json!({ "click": Value::Null });
+    };
+    let mut labels = Vec::with_capacity(click.path.len());
+    let path: Vec<Value> = click
+        .path
+        .iter()
+        .map(|(e, name)| {
+            let alive = world.get_entity(*e).is_ok();
+            let kind = alive.then(|| crate::agent_bridge::node_kind(world, *e));
+            labels.push(match (name, kind) {
+                (Some(name), _) => name.clone(),
+                (None, Some(kind)) => kind.to_owned(),
+                (None, None) => format!("#{}", e.to_bits()),
+            });
+            json!({ "id": e.to_bits(), "name": name, "type": kind, "alive": alive })
+        })
+        .collect();
+    json!({
+        "click": {
+            "node": click.node.to_bits(),
+            "frame": click.frame,
+            "kind": click.kind,
+            "alive": world.get_entity(click.node).is_ok(),
+            "path": path,
+            "path_text": labels.join(" / "),
+        }
+    })
 }
 
 fn bounded_text(text: &str) -> String {
@@ -1353,6 +1443,57 @@ mod live_inspection_tests {
         assert_eq!(events.len(), 2);
         assert!(events.iter().all(|event| event["value"].is_null()));
         assert!(!out.to_string().contains("private value"));
+    }
+
+    #[test]
+    fn the_last_click_keeps_the_controls_path_after_its_panel_closes() {
+        let mut app = App::new();
+        app.add_message::<crate::UiEvent>()
+            .add_message::<crate::UiCommand>()
+            .init_resource::<UiEventLog>()
+            .add_systems(Last, record_events);
+        assert_eq!(last_click(app.world()), json!({ "click": Value::Null }));
+        let root = app.world_mut().spawn((UiNode, UiRoot::default())).id();
+        let panel = app
+            .world_mut()
+            .spawn((UiNode, NodeName("Settings".into()), ChildOf(root)))
+            .id();
+        let row = app.world_mut().spawn((UiNode, ChildOf(panel))).id();
+        let button = app
+            .world_mut()
+            .spawn((UiNode, crate::Button, NodeName("Close".into()), ChildOf(row)))
+            .id();
+        // Hover and focus events are not clicks; the click wins.
+        app.world_mut()
+            .write_message(crate::UiEvent::new(button, crate::UiEventKind::Click));
+        app.world_mut()
+            .write_message(crate::UiEvent::new(button, crate::UiEventKind::PointerLeave));
+        app.update();
+        let out = last_click(app.world());
+        let click = &out["click"];
+        assert_eq!(click["node"], button.to_bits());
+        assert_eq!(click["kind"], "click");
+        assert_eq!(click["alive"], true);
+        assert_eq!(click["path_text"], "Root / Settings / Node / Close");
+        let path = click["path"].as_array().expect("path");
+        assert_eq!(path.len(), 4);
+        assert_eq!(path[3]["type"], "Button");
+        // The control closes its panel: the path is the one captured at click time.
+        app.world_mut().entity_mut(panel).despawn();
+        let out = last_click(app.world());
+        assert_eq!(out["click"]["alive"], false);
+        assert_eq!(out["click"]["path"][0]["alive"], true);
+        assert_eq!(
+            out["click"]["path_text"],
+            format!("Root / Settings / #{} / Close", row.to_bits())
+        );
+        // A later context click replaces it.
+        app.world_mut()
+            .write_message(crate::UiEvent::new(root, crate::UiEventKind::ContextClick));
+        app.update();
+        let out = last_click(app.world());
+        assert_eq!(out["click"]["kind"], "context_click");
+        assert_eq!(out["click"]["path_text"], "Root");
     }
 
     #[test]

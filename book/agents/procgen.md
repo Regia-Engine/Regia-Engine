@@ -713,7 +713,9 @@ neutral tint per slot kind.
 
 The `envelope` pins of `plant.grow` and `plant.grow_envelope` take shapes and closed meshes; a point inside any of them
 is inside. `plant.envelope_mesh { asset }` is the mesh source: the host's mesh library, else the glTF file through
-`PlantExportHook` or the CLI. A point is in a mesh by ray parity along +X, and a point on the surface is inside. Vertices
+`PlantExportHook` or the CLI. `regia procgen plant` resolves it in the same order: its library is the built-in
+primitives (`builtin:cube`, `builtin:sphere`, `builtin:plane`, the editor's sizes), then the project file, and a mesh
+neither has fails the run with `envelope_empty`, as `procgen.plant_build` does. A point is in a mesh by ray parity along +X, and a point on the surface is inside. Vertices
 at one position count as one; winding order is not read. A node is tested where it lands, not along its segment.
 From a glTF file the default scene's triangles are read, except nodes named `<name>_LOD<n>` with n ≥ 1, so an exported
 plant contributes its LOD 0 only; an index past its primitive's vertices fails the run (`procgen_run_failed`).
@@ -1035,3 +1037,29 @@ on the handle, and the grass layer takes it on its next frame. A re-baked mask o
 ADR-7262). A map missing there fails the re-bake (`GrassRebake::last_error`, warning `procgen_grass_rebake_failed`), and
 the mask keeps its old bake. `terrain.grass` reports
 the uploaded `mask_generation`, which moves on each re-bake the layer takes.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+procgen.anchors
+procgen.bake
+procgen.cancel {"entity": 4294967301}
+procgen.clear {"entity": 4294967301}
+procgen.detach {"entity": 4294967301}
+procgen.graph_get {"path": "procgen/rocks.pgraph.ron"}
+procgen.load_report
+procgen.node_types {"category": "sample"}
+procgen.plant_build {
+                      "graph": "starter/plant_bush.pgraph.ron",
+                      "out": "generated/plants",
+                      "variants": 2
+                    }
+procgen.plant_stats {"graph": "starter/plant_bush.pgraph.ron", "seed": 3}
+procgen.report {"entity": 4294967301}
+procgen.set_debug {"tiles": true}
+procgen.tiles_rebuild {"entity": 4294967301}
+procgen.tiles_set {"build_m": 200, "entity": 4294967301, "tier": 0}
+```

@@ -70,7 +70,7 @@ jni = { workspace = true }
 # and do not mix those types with the workspace `jni` 0.22 above.
 accesskit_android = { workspace = true, optional = true }
 
-[target.'cfg(not(target_os = "android"))'.dependencies]
+[target.'cfg(not(any(target_os = "android", target_arch = "wasm32")))'.dependencies]
 arboard = { workspace = true, optional = true }
 
 [target.'cfg(windows)'.dependencies]
@@ -82,3 +82,9 @@ crash-handler = { workspace = true }
 
 [dev-dependencies]
 regia_test_utils = { workspace = true }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen = { workspace = true }
+web-sys = { workspace = true, features = ["Window", "Navigator", "HtmlCanvasElement", "HtmlElement", "CssStyleDeclaration", "Event", "EventTarget", "Url", "Location", "Response", "ReadableStream", "ReadableStreamDefaultReader", "RequestInit", "RequestMode", "RequestRedirect", "Document", "VisibilityState", "PageTransitionEvent"] }
+wasm-bindgen-futures = { workspace = true }
+js-sys = { workspace = true }

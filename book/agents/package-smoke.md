@@ -16,6 +16,16 @@ By default, on Linux:
 4. Wait for the first update and all recorded steps to complete, then run for 60 more seconds and exit.
 5. Fail if the JSON log contains an `ERROR` record, if playback did not start, or if `summary.json` is missing,
    partial, not a clean exit, or reports a GPU, device-lost, surface, or panic count above zero.
+6. Run `regia play-gate run <extracted> <out>/play-gate/smoke.track.ron --fresh-home --out <out>/play-gate/gate
+   --keymap <out>/play-gate/smoke.keymap --json` on the extracted package ([Play gate](play-gate.md), ADR-8452,
+   ADR-11422). The command line is printed as `package-smoke: play-gate: <command>` before it runs, and the verdict
+   as `package-smoke: play-gate: <status>`. The track taps `input.confirm` (scancode 28) once and has no required
+   expect. The package's `play_gate` field in the report is `pass`, `no_agent` (`play_gate_no_agent`: a build
+   without the agent feature, by design), `no_player_layout` (`play_gate_install` because the package has no
+   `player` file; `regia package` does not write the gate's stand-in layout yet), `fail`, or `not_run` (Android,
+   Windows, or a package that was not built). `no_agent` and `no_player_layout` are recorded and do not fail. Any
+   other play-gate failure, and a refused request (exit 2), fails the package. The installer still refuses an
+   archive entry over 256 MiB.
 
 `--android` also builds the sim_bridge APK and AAB for the ABIs in the project manifest (arm64-v8a and x86_64)
 and records the sizes. A shipping APK at or above 150,000,000 bytes fails. A dev APK over that size is recorded and does not fail.

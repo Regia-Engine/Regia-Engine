@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Contact response for the lockstep broadphase (ADR-8563): mass-weighted pushes, restitution and
+//! DiscContact response for the lockstep broadphase (ADR-8563): mass-weighted pushes, restitution and
 //! friction impulses, rams, and the grid pass against the all-pairs loop, bit for bit.
 
-use regia_detsim::broadphase::{BroadBody, BroadphaseConfig, Contact, DetBroadphase, FloorRule, contact};
+use regia_detsim::broadphase::{BroadBody, BroadphaseConfig, DetBroadphase, DiscContact, FloorRule, contact};
 use regia_detsim::contact::{
     self, ContactBody, ContactConfig, ContactPile, ContactStats, Ram, resolve, resolve_all, resolve_all_n2,
 };
@@ -521,7 +521,7 @@ fn rams_come_out_in_pair_order_and_respect_the_threshold() {
         regia_detsim::broadphase::for_each_contact_n2(
             &mut copy_bodies,
             FloorRule::Bands,
-            |bodies, c: Contact| {
+            |bodies, c: DiscContact| {
                 let closing = closing_speed(&copy_vel, &c);
                 let ram = resolve(bodies, &crowd.props, &mut copy_vel, c, &cfg);
                 assert_eq!(ram.is_some(), closing > 3.0, "{c:?} closing {closing}");
@@ -552,7 +552,7 @@ fn rams_come_out_in_pair_order_and_respect_the_threshold() {
 }
 
 /// Closing speed of a contact as the solver measures it (the same steps).
-fn closing_speed(vel: &[[f32; 3]], c: &Contact) -> f32 {
+fn closing_speed(vel: &[[f32; 3]], c: &DiscContact) -> f32 {
     let dist = math::sqrt(c.dist_sq);
     let (nx, nz) = if dist >= contact::DEGENERATE_DIST_M {
         (c.dx / dist, c.dz / dist)

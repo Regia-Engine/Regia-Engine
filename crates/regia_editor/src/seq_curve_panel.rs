@@ -29,9 +29,11 @@ use regia_framework::sequencer::{
 use serde_json::{Value, json};
 
 use crate::agent_ext::EditorProject;
-use crate::anim::curve_view::{KEY_SIZE, handle_position, slope_from_handle};
+#[cfg(test)]
+use crate::anim::curve_view::handle_position;
 use crate::anim::view2d::View2d;
-use crate::command::{EditorCommand, UndoStack, downcast_to, resolve_entity};
+use crate::command::{EditorCommand, UndoStack, apply_and_push, downcast_to, resolve_entity};
+use crate::curve_widget::{self, Action, Key, Side, Source, Tangents};
 use crate::viewport_agent::Handler;
 
 /// The panel's selection and view; one resource shared by the egui panel and the agent methods.
@@ -155,56 +157,106 @@ pub fn curve_points(channel: &Channel, component: usize) -> Option<Vec<(f32, f32
     }
 }
 
-/// The ease of every key of a curve's channel.
-fn eases(channel: &Channel) -> Vec<Ease> {
-    match channel {
-        Channel::Float(keys) => keys.iter().map(|k| k.ease).collect(),
-        Channel::Vec3(keys) => keys.iter().map(|k| k.ease).collect(),
-        _ => Vec::new(),
+#[derive(Clone, Copy)]
+struct SequenceCurve<'a> {
+    channel: &'a Channel,
+    component: usize,
+}
+
+impl SequenceCurve<'_> {
+    fn ease(&self, i: usize) -> Option<Ease> {
+        match self.channel {
+            Channel::Float(keys) => keys.get(i).map(|k| k.ease),
+            Channel::Vec3(keys) => keys.get(i).map(|k| k.ease),
+            _ => None,
+        }
     }
+
+    fn shows_handle(&self, i: usize, side: Side) -> bool {
+        match side {
+            Side::In => i.checked_sub(1).and_then(|prev| self.ease(prev)) == Some(Ease::Bezier),
+            Side::Out => self.ease(i) == Some(Ease::Bezier) && i + 1 < self.len(),
+        }
+    }
+}
+
+impl Source for SequenceCurve<'_> {
+    fn len(&self) -> usize {
+        match self.channel {
+            Channel::Float(keys) if self.component == 0 => keys.len(),
+            Channel::Vec3(keys) if self.component < 3 => keys.len(),
+            _ => 0,
+        }
+    }
+
+    fn key(&self, i: usize) -> Option<Key> {
+        let (time, value, ease, broken) = match self.channel {
+            Channel::Float(keys) if self.component == 0 => {
+                let k = keys.get(i)?;
+                (k.time, k.value, k.ease, matches!(k.tangent, Tangent::Broken(..)))
+            }
+            Channel::Vec3(keys) if self.component < 3 => {
+                let k = keys.get(i)?;
+                (
+                    k.time,
+                    k.value[self.component],
+                    k.ease,
+                    matches!(k.tangent, Tangent::Broken(..)),
+                )
+            }
+            _ => return None,
+        };
+        let tangent = self
+            .channel
+            .tangent_slopes(i, self.component)
+            .map(|slopes| Tangents {
+                slopes,
+                visible: (self.shows_handle(i, Side::In), self.shows_handle(i, Side::Out)),
+                broken,
+            });
+        Some(Key {
+            time,
+            value,
+            ease,
+            tangent,
+        })
+    }
+
+    fn time(&self, index: usize) -> f32 {
+        match self.channel {
+            Channel::Float(keys) => keys[index].time,
+            Channel::Vec3(keys) => keys[index].time,
+            _ => 0.0,
+        }
+    }
+
+    fn sample(&self, time: f32) -> Option<f32> {
+        self.channel.sample_component(time, self.component)
+    }
+}
+
+fn handle_side(outgoing: bool) -> Side {
+    if outgoing { Side::Out } else { Side::In }
 }
 
 /// `true` when key `i` has a handle on that side: the Bezier segment on that side uses it.
 #[must_use]
 pub fn shows_handle(channel: &Channel, i: usize, outgoing: bool) -> bool {
-    let eases = eases(channel);
-    if outgoing {
-        i + 1 < eases.len() && eases[i] == Ease::Bezier
-    } else {
-        i > 0 && eases.get(i - 1) == Some(&Ease::Bezier)
+    SequenceCurve {
+        channel,
+        component: 0,
     }
+    .shows_handle(i, handle_side(outgoing))
 }
 
 /// What `pos` hits (keys first, then handles).
 #[must_use]
 pub fn pick(channel: &Channel, component: usize, view: &View2d, pos: egui::Pos2) -> Option<CurvePick> {
-    let points = curve_points(channel, component)?;
-    for (i, &(t, v)) in points.iter().enumerate() {
-        let s = view.to_screen(egui::vec2(t, v));
-        if egui::Rect::from_center_size(s, egui::vec2(KEY_SIZE, KEY_SIZE))
-            .expand(2.0)
-            .contains(pos)
-        {
-            return Some(CurvePick::Key(i));
-        }
-    }
-    for (i, &(t, v)) in points.iter().enumerate() {
-        let s = view.to_screen(egui::vec2(t, v));
-        let Some((incoming, outgoing)) = channel.tangent_slopes(i, component) else {
-            continue;
-        };
-        if shows_handle(channel, i, false)
-            && handle_position(view, s, incoming, -1.0).distance(pos) <= KEY_SIZE * 0.75
-        {
-            return Some(CurvePick::In(i));
-        }
-        if shows_handle(channel, i, true)
-            && handle_position(view, s, outgoing, 1.0).distance(pos) <= KEY_SIZE * 0.75
-        {
-            return Some(CurvePick::Out(i));
-        }
-    }
-    None
+    curve_widget::pick(&SequenceCurve { channel, component }, view, pos).map(|hit| match hit {
+        curve_widget::Hit::Key(i) => CurvePick::Key(i),
+        curve_widget::Hit::Tangent(i, Side::In) => CurvePick::In(i),
+        curve_widget::Hit::Tangent(i, Side::Out) => CurvePick::Out(i),
+    })
 }
 
 /// The tangent edit a handle drag means: one slope on both sides, or (with `broken`, or when the
@@ -218,22 +270,11 @@ pub fn handle_edit(
     slope: f32,
     broken: bool,
 ) -> Option<KeyEdit> {
-    let (incoming, out) = channel.tangent_slopes(key, component)?;
-    let already_broken = match channel {
-        Channel::Float(keys) => matches!(keys.get(key)?.tangent, Tangent::Broken(..)),
-        Channel::Vec3(keys) => matches!(keys.get(key)?.tangent, Tangent::Broken(..)),
-        _ => return None,
-    };
-    let tangent = if broken || already_broken {
-        if outgoing {
-            TangentEdit::Broken(incoming, slope)
-        } else {
-            TangentEdit::Broken(slope, out)
-        }
-    } else {
-        TangentEdit::Aligned(slope)
-    };
-    Some(KeyEdit::Tangent { index: key, tangent })
+    let tangent = SequenceCurve { channel, component }.key(key)?.tangent?;
+    Some(KeyEdit::Tangent {
+        index: key,
+        tangent: tangent.drag(handle_side(outgoing), slope, broken),
+    })
 }
 
 /// The panel's player: the selected one when it still exists, else the lowest entity with a
@@ -268,6 +309,36 @@ pub fn edit_selected(world: &mut World, panel: &mut SeqCurvePanel, edit: KeyEdit
     edit_track(world, panel, |channel| apply_key_edit(channel, component, edit))
 }
 
+/// Runs a clean-up tool or a retime on the panel's curve as one undo entry (merged by the panel's
+/// gesture like any key drag). Returns the key counts and whether the curve changed; an edit that
+/// changes nothing leaves no undo entry.
+pub(crate) fn cleanup_selected(
+    world: &mut World,
+    panel: &mut SeqCurvePanel,
+    op: crate::curve_cleanup::CleanupOp,
+) -> Result<(crate::curve_cleanup::CleanupReport, bool), EditError> {
+    let Some(entity) = player_of(world, panel) else {
+        return refuse("seq_curve_no_player", "no sequence player exists");
+    };
+    let Some(channel) = world
+        .get::<SequencePlayer>(entity)
+        .and_then(|p| p.sequence().tracks.get(panel.track))
+        .map(|t| t.keys.clone())
+    else {
+        return refuse("seq_curve_bad_track", format!("no track {}", panel.track));
+    };
+    let mut keys = channel.clone();
+    let report = op.run(&mut keys, panel.component)?;
+    if keys == channel {
+        return Ok((report, false));
+    }
+    edit_track(world, panel, move |track| {
+        *track = keys;
+        Ok(Some(report.first))
+    })?;
+    Ok((report, true))
+}
+
 /// Applies `edit` to the channel of the panel's track of the panel's player, the way
 /// [`edit_selected`] does (a copy, validated, swapped in, one undo entry per gesture); the section
 /// strip (`crate::seq_sections`) edits through it too. `edit` returns the index to select.
@@ -279,7 +350,7 @@ pub(crate) fn edit_track(
     let Some(entity) = player_of(world, panel) else {
         return refuse("seq_curve_no_player", "no sequence player exists");
     };
-    let Some(mut player) = world.get_mut::<SequencePlayer>(entity) else {
+    let Some(player) = world.get::<SequencePlayer>(entity) else {
         return refuse("seq_curve_no_player", "no sequence player exists");
     };
     let mut sequence = player.sequence().clone();
@@ -297,19 +368,20 @@ pub(crate) fn edit_track(
     // A locked track keeps its keys and sections (`.seq.ron` v6, ADR-8105).
     regia_framework::sequencer::edit::tracks::check_locked(player.sequence(), &sequence)?;
     let before = player.sequence().clone();
-    player.replace_sequence(sequence.clone());
+    apply_and_push(
+        world,
+        SeqCurveEdit {
+            player: entity.to_bits(),
+            before,
+            after: sequence,
+            gesture: panel.gesture,
+            bindings: None,
+        },
+    );
     panel.player = Some(entity);
     panel.selected = selected;
-    let mut undo = world.get_resource_or_insert_with::<UndoStack>(UndoStack::new);
-    undo.push(Box::new(SeqCurveEdit {
-        player: entity.to_bits(),
-        before,
-        after: sequence,
-        gesture: panel.gesture,
-        bindings: None,
-    }));
     if panel.gesture.is_none() {
-        undo.seal();
+        world.resource_mut::<UndoStack>().seal();
     }
     Ok(())
 }
@@ -423,6 +495,34 @@ pub(crate) fn project_file_with(world: &World, path: &str, suffix: &str) -> Resu
         return refuse("seq_curve_bad_path", format!("`{path}` leads out of the project"));
     }
     Ok(target)
+}
+
+/// Despawns editor-only sequence preview players opened by [`open_sequence`] (ADR-13681) and clears
+/// their references on [`SeqCurvePanel`]. Level-authored players are managed by level unload.
+pub fn clear_preview_players(world: &mut World) {
+    let players: Vec<Entity> = world
+        .query_filtered::<Entity, (With<SequencePlayer>, With<crate::editor_only::EditorOnly>)>()
+        .iter(world)
+        .collect();
+    if players.is_empty() {
+        return;
+    }
+    for entity in &players {
+        world.despawn(*entity);
+    }
+    if let Some(mut panel) = world.get_resource_mut::<SeqCurvePanel>() {
+        for entity in &players {
+            panel.paths.remove(entity);
+            if panel.player == Some(*entity) {
+                panel.player = None;
+                panel.selected = None;
+                panel.gesture = None;
+            }
+            if panel.path_player == Some(*entity) {
+                panel.path_player = None;
+            }
+        }
+    }
 }
 
 /// Opens a project `.seq.ron`: its sub-sequences join the [`SequenceLibrary`], a stopped player
@@ -670,7 +770,14 @@ fn draw(ui: &mut egui::Ui, panel: &mut SeqCurvePanel, world: &mut World, play: O
         );
         return;
     }
-    let Some(points) = curve_points(&track.keys, panel.component) else {
+    let source = SequenceCurve {
+        channel: &track.keys,
+        component: panel.component,
+    };
+    if !matches!(
+        (&track.keys, panel.component),
+        (Channel::Float(_), 0) | (Channel::Vec3(_), 0..=2)
+    ) {
         ui.label(tr!(
             "ed-seq-curve-panel-track-is-a-track-it",
             "Track `{ $name }` is a { $kind } track: it has no curve.",
@@ -679,39 +786,87 @@ fn draw(ui: &mut egui::Ui, panel: &mut SeqCurvePanel, world: &mut World, play: O
         ));
         return;
     };
-    // An undo can leave the selection past the end of the keys.
-    if panel.selected.is_some_and(|i| i >= points.len()) {
-        panel.selected = None;
-    }
-    let listed = egui::Panel::left("seq-curve-keys")
-        .resizable(true)
-        .default_size(220.0)
-        .show(ui, |ui| {
-            keys_list(ui, panel, &track.name, &track.keys, &points, sequence.fps)
-        })
-        .inner;
     let was_dragging = panel.gesture.is_some();
     let tokens = crate::theme::ui_tokens(ui.ctx());
     let edited_key = seq_curve_key(panel.track, panel.component);
-    let others: Vec<BackgroundCurve<'_>> = all_curves
+    let curves: Vec<_> = all_curves
         .iter()
         .enumerate()
         .filter_map(|(i, (t, c, _))| {
             let key = seq_curve_key(*t, *c);
-            (key != edited_key && panel.curves.visible(&key)).then(|| BackgroundCurve {
-                channel: &sequence.tracks[*t].keys,
-                component: *c,
-                color: crate::anim::curve_view::curve_color(&tokens, i),
-                locked: panel.curves.is_locked(&key),
-            })
+            if key == edited_key || !panel.curves.visible(&key) {
+                return None;
+            }
+            Some((
+                SequenceCurve {
+                    channel: &sequence.tracks[*t].keys,
+                    component: *c,
+                },
+                curve_widget::curve_color(&tokens, i),
+                panel.curves.is_locked(&key),
+            ))
         })
         .collect();
-    let drawn = curve_widget(ui, &track.keys, panel, &points, playhead, &others);
-    let mut action = listed.or(drawn);
-    // A locked curve scrubs but does not edit (P-208).
-    if panel.curves.is_locked(&edited_key) && matches!(action, Some(WidgetAction::Edit(_))) {
+    let others: Vec<_> = curves
+        .iter()
+        .map(|(source, color, locked)| curve_widget::Background {
+            source,
+            color: *color,
+            locked: *locked,
+        })
+        .collect();
+    let id = ui.id().with("seq_curve_panel");
+    // The widget is shared by every curve of the panel: a different curve takes a new ghost
+    // and clears any selected key span from the previous curve.
+    let ghost_curve = id.with("ghost-curve");
+    if ui.data(|d| d.get_temp::<String>(ghost_curve)).as_deref() != Some(edited_key.as_str()) {
+        panel.curves.display.reset_ghost();
+        ui.data_mut(|d| {
+            d.insert_temp(ghost_curve, edited_key.clone());
+            d.remove::<(usize, usize)>(id.with("span"));
+        });
+    }
+    let output = curve_widget::show(
+        ui,
+        id,
+        &source,
+        &mut panel.view,
+        &mut panel.selected,
+        curve_widget::Options {
+            playhead: Some(playhead),
+            background: &others,
+            list: curve_widget::KeyList::Sequence {
+                track: &track.name,
+                step: frame_step(sequence.fps),
+                keys: &mut panel.keys,
+            },
+            color: [
+                tokens.overlay.gizmo_x,
+                tokens.overlay.gizmo_y,
+                tokens.overlay.gizmo_z,
+            ][panel.component.min(2)],
+            display: Some(&mut panel.curves.display),
+            cleanup: true,
+        },
+    );
+    if output.started {
+        panel.gestures += 1;
+        panel.gesture = Some(panel.gestures);
+    } else if output.gesture.is_none() {
+        panel.gesture = None;
+    }
+    let mut action = output.action;
+    if panel.curves.is_locked(&edited_key)
+        && matches!(
+            action,
+            Some(Action::Edit(_) | Action::Cleanup { .. } | Action::Retime(_))
+        )
+    {
         action = None;
-        panel.error = Some("this curve is locked: unlock it in the curve list to edit it".into());
+        panel.error = Some(tr!(
+            "ed-seq-curve-panel-unlock-curve",
+            "This curve is locked. Unlock it in the curve list to edit it."
+        ));
     }
     if was_dragging && panel.gesture.is_none() {
         world
@@ -721,14 +876,29 @@ fn draw(ui: &mut egui::Ui, panel: &mut SeqCurvePanel, world: &mut World, play: O
     if let Some(action) = action {
         panel.error = None;
         match action {
-            WidgetAction::Edit(edit) => {
+            Action::Edit(edit) => {
                 if let Err(e) = edit_selected(world, panel, edit) {
                     panel.error = Some(e.message);
                 }
             }
-            WidgetAction::Scrub(time) => {
+            Action::Scrub(time) => {
                 if let Some(mut player) = world.get_mut::<SequencePlayer>(entity) {
                     player.seek(f64::from(time));
+                }
+            }
+            Action::Cleanup { tool, span } => {
+                match cleanup_selected(world, panel, crate::curve_cleanup::CleanupOp::Tool { tool, span }) {
+                    Ok((report, _)) => {
+                        curve_widget::record_cleanup(ui.ctx(), id, tool, span, report);
+                    }
+                    Err(e) => panel.error = Some(e.message),
+                }
+            }
+            Action::Retime(retime) => {
+                if let Err(e) =
+                    cleanup_selected(world, panel, crate::curve_cleanup::CleanupOp::Retime(retime))
+                {
+                    panel.error = Some(e.message);
                 }
             }
         }
@@ -741,27 +911,10 @@ fn draw(ui: &mut egui::Ui, panel: &mut SeqCurvePanel, world: &mut World, play: O
     }
 }
 
-/// What the widget did this frame.
-enum WidgetAction {
-    Edit(KeyEdit),
-    Scrub(f32),
-}
-
-fn bounds(points: &[(f32, f32)]) -> [f32; 4] {
-    let mut b = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
-    for &(t, v) in points {
-        b = [b[0].min(t), b[1].min(v), b[2].max(t), b[3].max(v)];
-    }
-    if points.is_empty() {
-        b = [0.0, 0.0, 1.0, 1.0];
-    }
-    [b[0], b[1], b[2].max(b[0] + 1.0), b[3].max(b[1] + 0.5)]
-}
-
 /// The row (and accessible) name of key `i` of `track`, at `time` seconds.
 #[must_use]
 pub fn key_row_name(track: &str, i: usize, time: f32) -> String {
-    format!("{track} key {i} at {time:.3} s")
+    curve_widget::sequence_key_name(track, i, time)
 }
 
 /// One frame of the sequence, seconds (1/30 when the sequence has no rate).
@@ -770,99 +923,11 @@ pub fn frame_step(fps: f32) -> f32 {
     if fps > 0.0 { 1.0 / fps } else { 1.0 / 30.0 }
 }
 
-/// The focusable list of the curve's keys (ADR-7383): Enter selects, Left / Right move the key by
-/// one frame and Delete removes it, each press one undo entry through [`edit_selected`] (the
-/// `editor.seq_curve_edit` path).
-fn keys_list(
-    ui: &mut egui::Ui,
-    panel: &mut SeqCurvePanel,
-    track: &str,
-    channel: &Channel,
-    points: &[(f32, f32)],
-    fps: f32,
-) -> Option<WidgetAction> {
-    use crate::canvas_keys::{RowKey, list_rows};
-    if panel.selected.is_some() {
-        panel.keys.retarget(panel.selected);
-    }
-    ui.strong(tr!(
-        "ed-seq-curve-panel-keys-of",
-        "Keys of { $track }",
-        track = track
-    ));
-    ui.weak(tr!(
-        "ed-seq-curve-panel-left-right-one-frame-alt",
-        "Left / Right: one frame · Alt+Up / Down: tangent slope · Delete"
-    ));
-    let name = |i: usize| {
-        points
-            .get(i)
-            .map(|(t, _)| key_row_name(track, i, *t))
-            .unwrap_or_default()
-    };
-    let height = ui.available_height().max(60.0);
-    let selected = panel.selected;
-    let events = list_rows(
-        ui,
-        "seq-curve-keys",
-        &mut panel.keys,
-        points.len(),
-        height,
-        selected,
-        &name,
-    );
-    let mut action = None;
-    for event in events {
-        match event {
-            RowKey::Activate(i) => panel.selected = Some(i),
-            RowKey::Delete(i) => action = Some(WidgetAction::Edit(KeyEdit::Remove { index: i })),
-            RowKey::Arrow {
-                row, dx, alt: false, ..
-            } if dx != 0 => {
-                if let Some(&(t, value)) = points.get(row) {
-                    panel.selected = Some(row);
-                    action = Some(WidgetAction::Edit(KeyEdit::Move {
-                        index: row,
-                        time: (t + dx as f32 * frame_step(fps)).max(0.0),
-                        value,
-                    }));
-                }
-            }
-            // The tangent handle by keyboard (KI-ED-107): Alt+Up / Alt+Down raises or lowers the
-            // key's slope on both sides (an aligned tangent, the handle drag's edit) by
-            // `TANGENT_KEY_STEP`, Shift by `TANGENT_KEY_COARSE`.
-            RowKey::Arrow {
-                row,
-                dy,
-                alt: true,
-                coarse,
-                ..
-            } if dy != 0 => {
-                if let Some((incoming, outgoing)) = channel.tangent_slopes(row, panel.component) {
-                    panel.selected = Some(row);
-                    let step = if coarse {
-                        TANGENT_KEY_COARSE
-                    } else {
-                        TANGENT_KEY_STEP
-                    };
-                    let slope = 0.5 * (incoming + outgoing) - dy as f32 * step;
-                    action = Some(WidgetAction::Edit(KeyEdit::Tangent {
-                        index: row,
-                        tangent: TangentEdit::Aligned(slope),
-                    }));
-                }
-            }
-            _ => {}
-        }
-    }
-    action
-}
-
 /// How far Alt+Up / Alt+Down changes a key's tangent slope, value units per second.
-pub const TANGENT_KEY_STEP: f32 = 0.25;
+pub const TANGENT_KEY_STEP: f32 = curve_widget::TANGENT_KEY_STEP;
 
 /// How far Alt+Shift+Up / Alt+Shift+Down changes it.
-pub const TANGENT_KEY_COARSE: f32 = 1.0;
+pub const TANGENT_KEY_COARSE: f32 = curve_widget::TANGENT_KEY_COARSE;
 
 /// The multi-curve key of component `component` of track `track` (P-208).
 #[must_use]
@@ -956,253 +1021,6 @@ fn curves_row(
             );
         }
     });
-}
-
-/// A curve drawn behind the edited one.
-struct BackgroundCurve<'a> {
-    channel: &'a Channel,
-    component: usize,
-    color: egui::Color32,
-    locked: bool,
-}
-
-fn curve_widget(
-    ui: &mut egui::Ui,
-    channel: &Channel,
-    panel: &mut SeqCurvePanel,
-    points: &[(f32, f32)],
-    playhead: f32,
-    others: &[BackgroundCurve<'_>],
-) -> Option<WidgetAction> {
-    let id = ui.id().with("seq_curve_panel");
-    let size = ui.available_size().max(egui::vec2(120.0, 80.0));
-    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click_and_drag());
-    crate::canvas_keys::name_canvas(
-        ui.ctx(),
-        response.id,
-        &format!("Sequence curve, {} keys", points.len()),
-    );
-    let view = &mut panel.view;
-    let fresh = view.rect.width() < 2.0 || ui.data(|d| d.get_temp::<bool>(id.with("fitted"))).is_none();
-    view.rect = rect;
-    if fresh {
-        view.zoom_to_fit(bounds(points), 0.1);
-        ui.data_mut(|d| d.insert_temp(id.with("fitted"), true));
-    }
-    // SpaceMouse View2D pan and zoom while the pointer is over the curves (spec 29 § 2.3); the
-    // fit and home buttons fit the curve.
-    if crate::spacemouse_panes::view2d_in_widget(ui, &response, view).is_some_and(|step| step.fit) {
-        view.zoom_to_fit(bounds(points), 0.1);
-    }
-    let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 0.0, egui::Color32::from_gray(22));
-    view.paint_grid(&painter, |x| format!("{x:.2}s"), true);
-    // The other visible curves, behind the edited one (P-208).
-    for other in others {
-        crate::anim::curve_view::paint_background_curve(
-            &painter,
-            view,
-            &|t| other.channel.sample_component(t, other.component),
-            &curve_points(other.channel, other.component).unwrap_or_default(),
-            other.color,
-            other.locked,
-        );
-    }
-    let component = panel.component;
-    // The curve, sampled per two pixels with the engine's own sampling.
-    let steps = (rect.width() / 2.0).max(8.0) as usize;
-    let line: Vec<egui::Pos2> = (0..=steps)
-        .filter_map(|i| {
-            let sx = rect.left() + rect.width() * i as f32 / steps as f32;
-            let t = view.to_value(egui::pos2(sx, 0.0)).x;
-            channel
-                .sample_component(t, component)
-                .map(|v| view.to_screen(egui::vec2(t, v)))
-        })
-        .collect();
-    let color = [
-        egui::Color32::from_rgb(235, 110, 100),
-        egui::Color32::from_rgb(120, 220, 120),
-        egui::Color32::from_rgb(110, 160, 255),
-    ][component.min(2)];
-    painter.add(egui::Shape::line(line, egui::Stroke::new(2.0, color)));
-    for (i, &(t, v)) in points.iter().enumerate() {
-        let s = view.to_screen(egui::vec2(t, v));
-        if let Some((incoming, outgoing)) = channel.tangent_slopes(i, component) {
-            for (show, slope, side) in [
-                (shows_handle(channel, i, false), incoming, -1.0),
-                (shows_handle(channel, i, true), outgoing, 1.0),
-            ] {
-                if show {
-                    let h = handle_position(view, s, slope, side);
-                    painter.line_segment([s, h], egui::Stroke::new(1.0, egui::Color32::from_gray(160)));
-                    painter.circle_filled(h, 3.5, egui::Color32::from_rgb(230, 200, 90));
-                }
-            }
-        }
-        let fill = if panel.selected == Some(i) {
-            crate::theme::ui_tokens(painter.ctx()).accents.active
-        } else {
-            egui::Color32::WHITE
-        };
-        painter.rect_filled(
-            egui::Rect::from_center_size(s, egui::vec2(KEY_SIZE, KEY_SIZE)),
-            1.0,
-            fill,
-        );
-    }
-    let x = view.to_screen(egui::vec2(playhead, 0.0)).x;
-    painter.line_segment(
-        [egui::pos2(x, rect.top()), egui::pos2(x, rect.bottom())],
-        egui::Stroke::new(1.5, crate::theme::ui_tokens(painter.ctx()).accents.alert),
-    );
-
-    if response.hovered() {
-        let (scroll, shift, ctrl) =
-            ui.input(|i| (i.smooth_scroll_delta.y, i.modifiers.shift, i.modifiers.ctrl));
-        if scroll != 0.0
-            && let Some(anchor) = response.hover_pos()
-        {
-            let k = (1.0 + scroll * 0.002).clamp(0.5, 2.0);
-            let factor = if shift {
-                egui::vec2(k, 1.0)
-            } else if ctrl {
-                egui::vec2(1.0, k)
-            } else {
-                egui::vec2(k, k)
-            };
-            view.zoom_about(anchor, factor);
-        }
-    }
-    if response.dragged_by(egui::PointerButton::Secondary) || response.dragged_by(egui::PointerButton::Middle)
-    {
-        view.pan(response.drag_delta());
-        return None;
-    }
-    let drag_id = id.with("drag");
-    if response.drag_started_by(egui::PointerButton::Primary) {
-        // Where the button went down: a drag only starts once the pointer has left that spot.
-        let hit = ui
-            .input(|i| i.pointer.press_origin())
-            .or(response.interact_pointer_pos())
-            .and_then(|p| pick(channel, component, view, p));
-        ui.data_mut(|d| d.insert_temp(drag_id, hit));
-        if let Some(CurvePick::Key(i) | CurvePick::In(i) | CurvePick::Out(i)) = hit {
-            panel.selected = Some(i);
-            panel.gestures += 1;
-            panel.gesture = Some(panel.gestures);
-        }
-    }
-    let dragging: Option<CurvePick> = ui.data(|d| d.get_temp::<Option<CurvePick>>(drag_id)).flatten();
-    if response.drag_stopped() {
-        ui.data_mut(|d| d.remove::<Option<CurvePick>>(drag_id));
-        panel.gesture = None;
-    }
-    if response.dragged_by(egui::PointerButton::Primary)
-        && let Some(p) = response.interact_pointer_pos()
-    {
-        let v = view.to_value(p);
-        return match dragging {
-            // The selection follows the key when the drag carries it past a neighbor.
-            Some(CurvePick::Key(i)) => Some(WidgetAction::Edit(KeyEdit::Move {
-                index: panel.selected.unwrap_or(i),
-                time: v.x.max(0.0),
-                value: v.y,
-            })),
-            Some(CurvePick::In(i) | CurvePick::Out(i)) => {
-                let &(t, value) = points.get(i)?;
-                let s = view.to_screen(egui::vec2(t, value));
-                // The handle is dragged on its own side; a pointer across the key flips the side.
-                let outgoing = matches!(dragging, Some(CurvePick::Out(_)));
-                let slope = slope_from_handle(view, s, p);
-                let broken = ui.input(|i| i.modifiers.alt);
-                handle_edit(channel, component, i, outgoing, slope, broken).map(WidgetAction::Edit)
-            }
-            None => Some(WidgetAction::Scrub(v.x.max(0.0))),
-        };
-    }
-    if response.double_clicked()
-        && let Some(p) = response.interact_pointer_pos()
-        && pick(channel, component, view, p).is_none()
-    {
-        let v = view.to_value(p);
-        return Some(WidgetAction::Edit(KeyEdit::Add {
-            time: v.x.max(0.0),
-            value: v.y,
-        }));
-    }
-    if response.clicked()
-        && let Some(p) = response.interact_pointer_pos()
-    {
-        panel.selected = match pick(channel, component, view, p) {
-            Some(CurvePick::Key(i) | CurvePick::In(i) | CurvePick::Out(i)) => Some(i),
-            None => None,
-        };
-    }
-    // Right-click selects: the menu acts on that key whatever the pointer does inside it.
-    if response.secondary_clicked()
-        && let Some(p) = response.interact_pointer_pos()
-    {
-        panel.selected = match pick(channel, component, view, p) {
-            Some(CurvePick::Key(i) | CurvePick::In(i) | CurvePick::Out(i)) => Some(i),
-            None => None,
-        };
-    }
-    let mut action = None;
-    let selected = panel.selected;
-    response.context_menu(|ui| {
-        let Some(i) = selected else {
-            if ui
-                .button(tr!("ed-seq-curve-panel-zoom-to-fit", "Zoom to fit"))
-                .clicked()
-            {
-                panel.view.zoom_to_fit(bounds(points), 0.1);
-                ui.close();
-            }
-            return;
-        };
-        ui.label(tr!("ed-seq-curve-panel-key", "Key { $i }", i = i));
-        ui.separator();
-        ui.label(tr!(
-            "ed-seq-curve-panel-ease-to-the-next-key",
-            "Ease to the next key"
-        ));
-        for (label, ease) in [
-            ("Linear", Ease::Linear),
-            ("Step", Ease::Step),
-            ("Smooth", Ease::Smooth),
-            ("Bezier", Ease::Bezier),
-        ] {
-            if ui.button(label).clicked() {
-                action = Some(WidgetAction::Edit(KeyEdit::Ease { index: i, ease }));
-                ui.close();
-            }
-        }
-        ui.separator();
-        ui.label(tr!("ed-seq-curve-panel-tangent", "Tangent"));
-        let (incoming, outgoing) = channel.tangent_slopes(i, component).unwrap_or((0.0, 0.0));
-        for (label, tangent) in [
-            ("Auto", TangentEdit::Auto),
-            ("Flat", TangentEdit::Flat),
-            ("Linear", TangentEdit::Linear),
-            ("Aligned", TangentEdit::Aligned(0.5 * (incoming + outgoing))),
-            ("Broken", TangentEdit::Broken(incoming, outgoing)),
-        ] {
-            if ui.button(label).clicked() {
-                action = Some(WidgetAction::Edit(KeyEdit::Tangent { index: i, tangent }));
-                ui.close();
-            }
-        }
-        ui.separator();
-        if ui
-            .button(tr!("ed-seq-curve-panel-delete-key", "Delete key"))
-            .clicked()
-        {
-            action = Some(WidgetAction::Edit(KeyEdit::Remove { index: i }));
-            ui.close();
-        }
-    });
-    action
 }
 
 // ---- agent methods ----
@@ -1450,29 +1268,25 @@ fn tangent_name(channel: &Channel, i: usize) -> &'static str {
 }
 
 fn keys_json(channel: &Channel, component: usize) -> Value {
-    let Some(points) = curve_points(channel, component) else {
-        return json!([]);
-    };
-    let eases = eases(channel);
+    let source = SequenceCurve { channel, component };
     let weights = |i: usize| match channel {
         Channel::Float(keys) => keys.get(i).and_then(|k| k.weights),
         Channel::Vec3(keys) => keys.get(i).and_then(|k| k.weights),
         _ => None,
     };
     json!(
-        points
-            .iter()
-            .enumerate()
-            .map(|(i, &(time, value))| {
-                let slopes = channel.tangent_slopes(i, component).unwrap_or((0.0, 0.0));
-                json!({
-                    "time": time,
-                    "value": value,
-                    "ease": format!("{:?}", eases.get(i).copied().unwrap_or_default()),
+        (0..source.len())
+            .filter_map(|i| {
+                let key = source.key(i)?;
+                let (incoming, outgoing) = key.tangent.map_or((0.0, 0.0), |t| t.slopes);
+                Some(json!({
+                    "time": key.time,
+                    "value": key.value,
+                    "ease": format!("{:?}", key.ease),
                     "tangent": tangent_name(channel, i),
-                    "slopes": [slopes.0, slopes.1],
+                    "slopes": [incoming, outgoing],
                     "weights": weights(i).map(|(a, b)| json!([a, b])),
-                })
+                }))
             })
             .collect::<Vec<_>>()
     )
@@ -3276,6 +3090,124 @@ mod tests {
                 .iter()
                 .all(|t| !t.contains("sequence.player") && !t.contains("action:") && !t.contains('{')),
             "no protocol syntax in the panel text: {texts:?}"
+        );
+    }
+
+    #[test]
+    fn seq_curve_cleanup_rewrites_range_after_remove_redundant_and_bake() {
+        use crate::canvas_keys::test_input::{key, tab_to};
+        use egui::{Event, Key, Modifiers, PointerButton};
+
+        let mut world = World::new();
+        world.insert_resource(UndoStack::new());
+        let sequence = Sequence {
+            tracks: vec![Track {
+                name: "fade".into(),
+                target: "ui".into(),
+                property: "opacity".into(),
+                keys: Channel::Float(
+                    [
+                        (0.0, 0.0),
+                        (1.0, 1.0),
+                        (2.0, 2.0),
+                        (3.0, 3.0),
+                        (4.0, 10.0),
+                        (5.0, 0.0),
+                    ]
+                    .into_iter()
+                    .map(|(t, v)| ScalarKey::new(t, v, Ease::Linear))
+                    .collect(),
+                ),
+                enabled: true,
+                locked: false,
+            }],
+            ..Sequence::default()
+        };
+        let player = world.spawn(SequencePlayer::new(sequence)).id();
+        world.insert_resource(SeqCurvePanel::default());
+        let ctx = egui::Context::default();
+        let click = |world: &mut World, pos, modifiers: Modifiers| {
+            keys_frame(
+                &ctx,
+                world,
+                vec![Event::ModifiersChanged(modifiers), Event::PointerMoved(pos)],
+            );
+            keys_frame(
+                &ctx,
+                world,
+                vec![Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers,
+                }],
+            );
+            keys_frame(
+                &ctx,
+                world,
+                vec![Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed: false,
+                    modifiers,
+                }],
+            );
+            keys_frame(&ctx, world, vec![Event::ModifiersChanged(Modifiers::NONE)]);
+        };
+
+        keys_frame(&ctx, &mut world, vec![]);
+        let view = world.resource::<SeqCurvePanel>().view;
+        let k1 = view.to_screen(egui::vec2(1.0, 1.0));
+        let k3 = view.to_screen(egui::vec2(3.0, 3.0));
+        click(&mut world, k1, Modifiers::NONE);
+        click(&mut world, k3, Modifiers::SHIFT);
+
+        let click_cleanup_tool = |world: &mut World, label: &str| {
+            keys_frame(&ctx, world, vec![key(Key::Escape, Modifiers::NONE)]);
+            keys_frame(&ctx, world, vec![]);
+            tab_to(&ctx, [900.0, 600.0], "Clean up", false, 120, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| seq_curve_panel(ui, world));
+            });
+            keys_frame(&ctx, world, vec![key(Key::Enter, Modifiers::NONE)]);
+            keys_frame(&ctx, world, vec![]);
+            tab_to(&ctx, [900.0, 600.0], label, false, 60, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| seq_curve_panel(ui, world));
+            });
+            keys_frame(&ctx, world, vec![key(Key::Enter, Modifiers::NONE)]);
+            keys_frame(&ctx, world, vec![]);
+        };
+
+        // Remove redundant deletes key 2 (t=2.0), shrinking 1..=3 to 1..=2.
+        click_cleanup_tool(&mut world, "Remove redundant keys");
+        let after_remove = fade_keys(&world, player);
+        assert_eq!(after_remove.len(), 5, "{after_remove:?}");
+        assert_eq!(world.resource::<SeqCurvePanel>().selected, Some(1));
+
+        // A second tool on the same selection must not touch key 2 (t=3, v=3) or old key 4 (t=4, v=10).
+        click_cleanup_tool(&mut world, "Smooth");
+        let after_smooth = fade_keys(&world, player);
+        assert_eq!(
+            after_smooth, after_remove,
+            "smooth on rewritten span 1..=2 must not touch old key 4"
+        );
+
+        // Bake on 1..=2 (1.0..=3.0 s at 30 Hz = 61 keys) grows the span to 1..=61; a subsequent
+        // Remove redundant on that grown span collapses all 59 interior linear keys back down.
+        click_cleanup_tool(&mut world, "Bake");
+        let after_bake = fade_keys(&world, player);
+        assert_eq!(after_bake.len(), 64, "3 outside + 61 baked keys");
+        assert_eq!(world.resource::<SeqCurvePanel>().selected, Some(1));
+        click_cleanup_tool(&mut world, "Remove redundant keys");
+        let after_second_remove = fade_keys(&world, player);
+        assert!(
+            after_second_remove.len() < 10,
+            "grown span after bake covers the baked keys (stuck at 1..=2 would keep all 64); got {}",
+            after_second_remove.len()
+        );
+        assert_eq!(
+            after_second_remove[after_second_remove.len() - 2],
+            (4.0, 10.0),
+            "key outside the original selection stays untouched"
         );
     }
 }

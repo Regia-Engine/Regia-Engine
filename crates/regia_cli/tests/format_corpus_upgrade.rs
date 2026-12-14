@@ -67,12 +67,18 @@ const WHOLE_NAME: &[(&str, &str)] = &[
     ("launch-profiles", "launch_profiles.ron"),
     // `config/audio.ron` (ADR-8354): the versionless v0 shape v0.5.0 shipped upgrades to v1.
     ("audio-buses", "audio.ron"),
+    // `config/audio_graph.ron` (dsp-graph, ADR-10313): upgrade-project owns the whole file name `/audio_graph.ron`.
+    ("dsp-graph", "audio_graph.ron"),
     ("release-chunks", "release-chunks.json"),
     ("hub-toml", "hub.toml"),
     // `<kit>/kit.json` (kit-manifest, now v2): upgrade-project owns it by whole name (ADR-10756).
     ("kit-manifest", "kit.json"),
     // `config/source_lint.ron` v1 -> v2 (ADR-13212): upgrade-project owns it by whole name.
     ("source-lint", "source_lint.ron"),
+    // `.regia/editor_view.ron` v1 -> v2 (ADR-12507): upgrade-project owns `/editor_view.ron` by whole name.
+    ("editor-view-state", "editor_view.ron"),
+    // `config/foliage.ron` (foliage-config, spec 141, ADR-10994): upgrade-project owns `/foliage.ron` by whole name.
+    ("foliage-config", "foliage.ron"),
 ];
 
 /// Formats upgrade-project classifies by a compound suffix that a blessed fixture name (`v<N>.ron`, as the corpus
@@ -143,8 +149,6 @@ const SUFFIX: &[(&str, &str)] = &[
     ("fog-sight", "sight.ron"),
     // `.goap.ron` (gap BA-1): the corpus file is `v1.ron`.
     ("ai-goap", "goap.ron"),
-    // `config/audio_graph.ron` (dsp-graph, ADR-10313): only v1 exists, so nothing is placed until a v2.
-    ("dsp-graph", "audio_graph.ron"),
     // `.riggraph.ron` (spec 104, format batch 3): the corpus file is `v1.ron`; a later version makes it an old
     // fixture, placed under the suffix the command reads.
     ("rig-graph", "riggraph.ron"),
@@ -162,6 +166,17 @@ const SUFFIX: &[(&str, &str)] = &[
     // Binary recording fixtures keep `.bin` in the corpus, but project recordings use `.netdemo`.
     // v2 makes v1 an old fixture that must reach the real migrator (ADR-10903).
     ("netdemo", "netdemo"),
+    // `.plantdyn.ron` / `.plantdyn.bin` (spec 141, ADR-10974, format batch 4): only v1 exists, so nothing is placed
+    // until a v2; an older fixture then goes under the suffix the command reads.
+    ("plantdyn-ron", "plantdyn.ron"),
+    ("plantdyn-bin", "plantdyn.bin"),
+    // `.animedit.ron` v2 and `.tilemap.ron` v3 (ADR-12509): older fixtures (`v1.ron`, `v2.ron`)
+    // carry bare `.ron` names and must be placed under the compound suffixes upgrade-project reads.
+    ("animedit", "animedit.ron"),
+    ("tilemap", "tilemap.ron"),
+    // `.variant.ron` and `.levelvariant.ron` v1 -> v2 (ADR-12507 (6a)): older fixtures carry bare `.ron` names.
+    ("prefab-variant", "variant.ron"),
+    ("level-variant", "levelvariant.ron"),
 ];
 
 /// Formats whose corpus fixture is the bare payload of a cooked `.fckd` file (the cook writes no standalone file):
@@ -177,6 +192,8 @@ const COOKED_PAYLOAD: &[(&str, &str)] = &[
     ("terrain-index", regia_terrain::stream::TERRAIN_INDEX_TYPE_PATH),
     // Cooked models v1 (no node table) upgrade to v2; the corpus fixture is the bare `model` payload.
     ("cooked-model", "regia_asset::CookedModel"),
+    // ADR-13582: cooked model prefabs (`prefab/model` sub-asset) are wrapped in `.fckd`.
+    ("model-prefab", regia_asset::MODEL_PREFAB_TYPE_PATH),
 ];
 
 /// `payload` in a cooked file of `type_path`, with a fixed asset id so every run writes the same bytes.
@@ -282,6 +299,33 @@ fn place(project: &Path, format: &str, entry: &format_corpus_support::Entry) -> 
     };
     std::fs::write(&to, bytes).unwrap_or_else(|e| panic!("{}: {e}", to.display()));
     name
+}
+
+/// `dsp-graph` is registered as the whole file name `/audio_graph.ron` (`owns_name` accepts
+/// `audio_graph.ron` and rejects `dsp-graph_v1.audio_graph.ron`). An older corpus fixture has to
+/// land in a folder under that name, the way `audio-buses` lands as `audio.ron`. The SUFFIX row
+/// writes `dsp-graph_v1.audio_graph.ron`, which the upgrade-project walker does not classify, so
+/// the v2 sweep would report the fixture as unrecognized.
+#[test]
+fn an_older_dsp_graph_fixture_lands_on_the_whole_file_name() {
+    let project = unique_temp_dir("dsp-graph-place");
+    let entry = format_corpus_support::Entry {
+        version: 1,
+        file: "v1.ron".into(),
+        origin: "review placement check".into(),
+        exercises: "the whole file name upgrade-project owns".into(),
+    };
+    let name = place(&project, "dsp-graph", &entry);
+    let _ = std::fs::remove_dir_all(&project);
+    let file_name = std::path::Path::new(&name)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    assert_eq!(
+        file_name, "audio_graph.ron",
+        "place wrote {name}; `/audio_graph.ron` owns only the exact file name audio_graph.ron. \
+         Move dsp-graph from SUFFIX to WHOLE_NAME (beside audio-buses)."
+    );
 }
 
 /// Copies the older fixtures into `project` as `<format>_v<N>.<suffix>`; returns project path → (format, version).
@@ -660,6 +704,67 @@ fn historical_test_reports_migrate_through_the_report_loader() {
     }
 }
 
+/// KI-TD-022: the `test-report` 1 → 2 step has its row in the format table of `docs/specs/12-assets.md`
+/// § 4a, and the row says how an old report upgrades: not through `regia upgrade-project` (a report is
+/// a run output, not project content, ADR-8580) but through the report reader, which
+/// `historical_test_reports_migrate_through_the_report_loader` checks and the `NOT_HANDLED` reason above
+/// records. The row said "no row yet" although the reason had landed (ADR-8580).
+#[test]
+fn the_test_report_step_has_its_upgrade_row() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .expect("workspace root");
+    let spec_path = root.join("docs/specs/12-assets.md");
+    let spec = std::fs::read_to_string(&spec_path)
+        .unwrap_or_else(|err| panic!("read {}: {err}", spec_path.display()));
+    let mut section = spec.lines().skip_while(|line| !line.starts_with("## 4a."));
+    let section: Vec<&str> = {
+        let mut out = Vec::new();
+        for line in section.by_ref() {
+            if line.starts_with("## ") && !out.is_empty() {
+                break;
+            }
+            out.push(line);
+        }
+        out
+    };
+    assert!(section.len() > 2, "spec 12 has a § 4a table");
+    let rows: Vec<&str> = section
+        .iter()
+        .copied()
+        .filter(|line| line.starts_with('|') && line.contains("`test-report`"))
+        .collect();
+    assert!(!rows.is_empty(), "spec 12 § 4a has no `test-report` row");
+    // The table is an append log: the newest row is the state of the step.
+    let newest = *rows.last().expect("a `test-report` row");
+    assert!(
+        !newest.contains("no row yet"),
+        "the newest `test-report` row of spec 12 § 4a still says the step has no row:\n{newest}"
+    );
+    assert!(
+        newest.contains("1 → 2")
+            && newest.contains("ADR-8580")
+            && newest.contains("historical_test_reports_migrate_through_the_report_loader"),
+        "the newest `test-report` row does not state the 1 → 2 step and its loader migration (ADR-8580):\n{newest}"
+    );
+    // The row and this file's reason name the same decision, and the code matches them.
+    let (_, reason) = NOT_HANDLED
+        .iter()
+        .find(|(format, _)| *format == "test-report")
+        .expect("test-report is listed in NOT_HANDLED");
+    assert!(
+        reason.contains("ADR-8580")
+            && reason.contains("historical_test_reports_migrate_through_the_report_loader"),
+        "{reason}"
+    );
+    assert_eq!(current_versions()["test-report"], 2);
+    assert_eq!(
+        regia_framework::functional::report::test_report_migration_sources(),
+        vec![1]
+    );
+}
+
 /// The version each format had in a release's frozen table (`docs/formats/format-hashes-<release>.ron`, the
 /// one-step baselines of `cargo xtask check-formats`, ADR-7724).
 fn release_versions(release: &str) -> BTreeMap<String, u32> {
@@ -892,6 +997,67 @@ fn upgrade_project_leaves_gait_v1_files_and_skips_a_newer_one() {
     assert!(
         backups.is_empty(),
         "upgrade-project backed up gait files it did not change: {backups:?}"
+    );
+    let _ = std::fs::remove_dir_all(&project);
+}
+
+/// The `model-prefab` v1 freeze (ADR-13582): the corpus v1 payload wrapped in a cooked `.fckd`
+/// file is reported as `model-prefab` v1 and current, a v2 payload is reported as newer and
+/// skipped, and `--write` changes no byte and writes no backup.
+#[test]
+fn upgrade_project_leaves_model_prefab_v1_and_skips_a_newer_one() {
+    let project = unique_temp_dir("format_corpus_model_prefab");
+    let cooked_dir = project.join("cooked");
+    std::fs::create_dir_all(&cooked_dir).expect("create cooked dir");
+
+    let v1_payload =
+        std::fs::read(corpus_dir().join("model-prefab/v1.bin")).expect("read model-prefab/v1.bin");
+    let v1_fckd = cooked_file(regia_asset::MODEL_PREFAB_TYPE_PATH, &v1_payload);
+    std::fs::write(cooked_dir.join("current.fckd"), &v1_fckd).expect("write v1 cooked file");
+
+    let mut future_payload = v1_payload.clone();
+    future_payload[0] = (regia_asset::MODEL_PREFAB_FORMAT_VERSION + 1) as u8;
+    let future_fckd = cooked_file(regia_asset::MODEL_PREFAB_TYPE_PATH, &future_payload);
+    std::fs::write(cooked_dir.join("future.fckd"), &future_fckd).expect("write v2 cooked file");
+
+    let before = snapshot(&project);
+    let dry = plan(&project, false);
+    let files = dry["files"].as_array().expect("files");
+    let find = |name: &str| {
+        files
+            .iter()
+            .find(|f| f["path"].as_str().is_some_and(|p| p.ends_with(name)))
+            .unwrap_or_else(|| panic!("upgrade-project does not list {name}: {dry}"))
+    };
+    let cur = find("cooked/current.fckd");
+    assert_eq!(cur["format"], "model-prefab", "{cur}");
+    assert_eq!(cur["found"], regia_asset::MODEL_PREFAB_FORMAT_VERSION, "{cur}");
+    assert_eq!(cur["status"], "current", "{cur}");
+    let fut = find("cooked/future.fckd");
+    assert_eq!(fut["format"], "model-prefab", "{fut}");
+    assert_eq!(
+        fut["found"],
+        regia_asset::MODEL_PREFAB_FORMAT_VERSION + 1,
+        "{fut}"
+    );
+    assert_eq!(fut["status"], "newer", "{fut}");
+    assert_eq!(snapshot(&project), before, "the dry run wrote something");
+
+    let _ = plan(&project, true);
+    assert_eq!(
+        snapshot(&project),
+        before,
+        "--write changed a model-prefab cooked file"
+    );
+    let backups: Vec<String> = std::fs::read_dir(&cooked_dir)
+        .expect("read cooked dir")
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.contains(".bak"))
+        .collect();
+    assert!(
+        backups.is_empty(),
+        "upgrade-project backed up model-prefab files it did not change: {backups:?}"
     );
     let _ = std::fs::remove_dir_all(&project);
 }

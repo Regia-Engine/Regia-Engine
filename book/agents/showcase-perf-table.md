@@ -13,12 +13,20 @@ each view of the scene's `perf_views.json`:
 
 1. `camera.set_path` with the view's path and `play: true`;
 2. `render.out_start { frames, warmup_frames, fps: 60, timings: true, hud: false }` at the table's size;
-3. polls `render.out_progress` until the job ends, then reads `render_ms` from `<name>_render_out.json`.
+3. polls `render.out_progress` until the job ends, then reads `render_ms` and `gpu_ms` from
+   `<name>_render_out.json`.
 
 `render_ms` is the wall time of each delivered frame's render and readback (the new `timings` option of
 [render-out](render-out.md)). PNG encoding runs on the writer threads and is not in it. The table reports
 per view: measured frames, minimum fps (the slowest frame), average fps (frames over total time), maximum fps,
-p50 and p99 frame time (nearest rank). The header records date, commit, scene, resolution, adapter, backend,
+p50 and p99 frame time (nearest rank), and the GPU p50 and p99 of `gpu_ms`, each frame's GPU-timestamp frame
+time. The budgets in `docs/perf-budgets.md` are GPU budgets (specs/27 § 2.5), so they are judged on GPU
+time, not wall time. Wall time holds the blocking readback and the host's scheduling: on a loaded host a frame
+can take four times its GPU time. The table's GPU columns come from the same readback-bound job, so a desktop
+card idles between frames, drops to low clocks and reports an upper bound: on an RTX 5080 at 2560x1440 High the
+job read about 11 ms where the same views drawn at working clocks read 4.5-5.2 ms. Check a budget at working
+clocks with `render.headless_draw` (below). Record the host load and the card's clocks with every run. A GPU cell reads `not recorded` when the
+adapter has no `TIMESTAMP_QUERY` or the host predates `gpu_ms`. The header records date, commit, scene, resolution, adapter, backend,
 driver (when `nvidia-smi` can name it), `REGIA_GPU_INDEX` and `REGIA_GPU_UUID`.
 
 ## Run it
@@ -105,15 +113,41 @@ and `TIMESTAMP_QUERY` are optional. The path is off in every preset, so the tier
 ## Agent method
 
 An agent can run one view without the xtask: `camera.set_path`, then `render.out_start` with `timings: true`,
-then read `render_ms` from the manifest. Both methods already exist; `timings` is the only addition.
+then read `render_ms` and `gpu_ms` from the manifest. Both methods already exist; `timings` is the only addition.
 The xtask is that recipe with the pinning, the checks and the report around it.
+
+### GPU time at working clocks: `render.headless_draw`
+
+A render-out job reads every frame back and waits for it, so the GPU idles between frames and a desktop card drops
+to low clocks; its `gpu_ms` then measures the frame at those clocks. `render.headless_draw` makes a headless app draw
+its window views offscreen every app frame, two frames in flight and nothing read back, the way a windowed game's
+swapchain keeps the GPU busy:
+
+```json
+{"method": "loop.set", "params": {"mode": "bench"}}
+{"method": "play.resume", "params": {}}
+{"method": "camera.set_path", "params": {"path": {"keys": [...]}, "play": true}}
+{"method": "render.headless_draw", "params": {"on": true, "width": 2560, "height": 1440}}
+{"method": "play.hitch_report", "params": {"seconds": 4, "warmup_s": 1}}
+{"method": "render.headless_draw", "params": {"on": false}}
+```
+
+`play.hitch_report` then carries the GPU frame time and the per-pass times at working clocks. Resume gameplay
+time and keep the camera moving for the whole report: a headless app under the agent can start paused, and with a
+still camera, sun and draw list the renderer serves the held screen (ADR-2300). SSR, SSGI, TAAU, clouds and the
+cached sun shadows then read about 0 ms, and the frame looks several times cheaper than a moving one. Parameters: `on`
+(true starts or restarts with a new size, false stops, omitted reports), `width` and `height` (1..=16384, default
+1920×1080) and `overlay` (also draw the HUD, default false). The answer is `{ drawing, width, height, overlay,
+frames, error }`, or `{ before, after }` when `on` is given; `error` says why the draw stopped by itself (a failed
+draw or GPU wait). Nothing is persisted. A windowed app answers `F0003`: it draws its views every frame already.
 
 ## Errors
 
 The xtask exits 0 when every row was measured, 1 when any row is `not run` after a launch (the row's note says
 why), and fails before launching on a bad argument. Notes and errors use lowercase codes where they come from
 the protocol: `view_too_short` (path shorter than the run), and the render-out job's own error text.
-`render.out_start` answers `invalid_params` for a `timings` that is not a boolean.
+`render.out_start` answers `invalid_params` for a `timings` that is not a boolean, and `render.headless_draw` for a
+size outside 1..=16384 or a non-boolean `on` or `overlay`.
 
 ## What is not in the table
 

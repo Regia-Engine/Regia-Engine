@@ -35,7 +35,7 @@ device, so they work without consent. A microphone `loopback` or `mic` without c
 | `voice_chat.settings` | play | `{ mode?, quality?, input_gain_db?, output_gain_db?, device? }` | `{ consent, mode, quality, device, input_gain_db, output_gain_db, deafen, muted_accounts, blocked_accounts }` |
 | `voice_chat.talk` | play | `{ pressed }` | `{ pressed }` |
 | `voice_chat.relay` | read | none | `{ peers: [{ peer, slot }], packets_in, bytes_in, forwarded, bytes_out, bad_packets, rate_limited, not_in_channel, server_muted, listener_cap_drops, joins_refused, reports, report_packets_dropped }` |
-| `voice_chat.processing` | play | `{ noise_suppression?: "off" \| "light" \| "strong", echo_cancel?, agc?, echo_reference?: "playout" \| "external", reset_stats? }` | `{ requested, effective, strong_available, echo_reference, reference_attached, rate, nonfinite_samples, frame_mismatches, stages: [{ name, frames, bypassed, mean_us, max_us }], aec, noise_suppression, agc, reset }` |
+| `voice_chat.processing` | play | `{ noise_suppression?: "off" \| "light" \| "strong", echo_cancel?, agc?, echo_reference?: "playout" \| "bus_tap" \| "external", reset_stats? }` | `{ requested, effective, strong_available, echo_reference, reference_attached, rate, nonfinite_samples, frame_mismatches, stages: [{ name, frames, bypassed, mean_us, max_us }], aec, noise_suppression, agc, reset }` |
 
 - `state` is `off`, `idle`, `transmitting`, `hangover`, `muted` or `error` (then `error` holds the
   code). A speaker's `state` is `silent`, `buffering`, `speaking` or `draining`.
@@ -82,14 +82,19 @@ Every optional stage is off by default; `effective` (and `status.effective_proce
 really runs.
 
 - **Echo cancellation** removes what the speakers play from what the microphone hears: a
-  frequency-domain adaptive filter covering 128 ms of room echo, guarded against double talk (the
-  local player talking over the far end). It needs a playback reference: with
+  frequency-domain adaptive filter covering 128 ms of room echo, paired with a bulk delay estimator
+  (up to 400 ms, 10 ms resolution, tracking mid-call latency shifts), a two-path double-talk guard,
+  and a post-convergence residual echo suppressor (ADR-11571). It needs a playback reference: with
   `echo_reference: "playout"` (the default) that is the session's own voice playout, available once
-  an audio output is attached; with `"external"` the game pushes the final mix with
-  `VoiceChatSession::push_echo_reference`, one 20 ms frame per tick. Without a reference the stage
-  stays off and logs a warning once. `aec.erle_db` is the measured echo reduction (about 35 dB once
-  converged on the test fixtures), `aec.double_talk_blocks` counts 10 ms blocks where the detector
-  slowed adaptation, `aec.transfers` and `aec.resets` count the two-filter guard's copies.
+  an audio output is attached; with `"bus_tap"` `voice_chat_output` taps the final mixed game audio
+  after the bus tree on the audio thread (`Audio::drain_echo_reference`) and records its output
+  block latency (`aec.reference_latency_ms`); with `"external"` the game pushes frames manually
+  with `VoiceChatSession::push_echo_reference`. Without a reference the stage stays off and logs a
+  warning once. `aec.erle_db` is the measured echo reduction (about 35 dB once converged on the
+  test fixtures), `aec.estimated_delay_ms` and `aec.delay_changes` report the bulk delay alignment,
+  `aec.residual_suppressed_blocks` counts blocks attenuated by the residual echo suppressor,
+  `aec.double_talk_blocks` counts 10 ms blocks where the detector slowed adaptation, and
+  `aec.transfers` / `aec.resets` count the two-filter guard's copies.
 - **Noise suppression** `light` is a spectral gain with minimum-statistics noise tracking: steady
   noise drops by up to 12 dB, speech keeps its level within about 1 dB, and the stage adds 10 ms of
   delay. `strong` needs a trained network that is not built (`strong_available: false`); it runs as
@@ -237,11 +242,30 @@ speaker state machines, voice activity, push-to-talk and toggle, the server rela
 routing, mute, block, deafen, forced server mute, the report ring, playback on the `Voice` bus, and the
 spatial chat emitter.
 
-Also built (ADR-2608): echo cancellation, `light` noise suppression and automatic gain, and the
-unknown-key round trip of the `voice_chat` user settings (keys a newer build wrote are kept on save).
+Also built (ADR-2608, ADR-11571): echo cancellation (with bulk delay estimation up to 400 ms,
+residual echo suppression, and the lock-free main-track final-mix `bus_tap` reference), `light`
+noise suppression and automatic gain, and the unknown-key round trip of the `voice_chat` user
+settings (keys a newer build wrote are kept on save).
 
-Not built yet: `strong` noise suppression (runs as `light`), HRTF for chat voices (spec 59 § 11 leaves
-it out; chat emitters use the stereo spatial path), echo-path delay estimation (the reference must be
-fed one frame per tick) and the editor panel. `status.effective_processing` lists what is really in
-effect. Hardware checks (a real microphone on each platform, the Android prompt on a device)
-are listed in the report of ADR-1911.
+Not built yet: `strong` noise suppression (runs as `light`), HRTF for chat voices (spec 59 § 11
+leaves it out; chat emitters use the stereo spatial path), and the editor panel (built on the
+`v08-voice-chat-optin` line). `status.effective_processing` lists what is really in effect.
+Hardware checks (a real microphone on each platform, the Android prompt on a device) are listed in
+the report of ADR-1911.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+voice_chat.loopback {"enabled": false}
+voice_chat.mic {"enabled": false}
+voice_chat.mute {"muted": true, "target": "self"}
+voice_chat.relay
+voice_chat.settings {"mode": "push_to_talk"}
+voice_chat.simulate_network {"latency_ms": 0, "loss_pct": 0, "seed": 1}
+voice_chat.stats
+voice_chat.status
+voice_chat.talk {"pressed": false}
+```

@@ -93,3 +93,14 @@ A missing file is the not-found error `F0003`.
 - Basis and Draco have no decoder here, on purpose: neither is linked into the pipeline.
 
 The fuzz targets `import.gltf_ext` and `import.meshopt` (`fuzz.targets`, in the editor) cover these paths.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+Host methods outside the runtime schema (the `agent-examples` check does not read this block):
+
+```text
+asset.gltf_extensions {"path": "<path>"}
+```

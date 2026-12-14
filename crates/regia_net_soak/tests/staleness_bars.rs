@@ -135,42 +135,40 @@ fn groups(r: &ScenarioResult) -> &[StalenessGroup] {
     &r.measures.as_ref().expect("measures").staleness
 }
 
-/// The gate's path-latency rows (high-rtt, rtt-step, wifi-to-cell, rtt-extreme at 8 and 32
-/// clients) pass the bar beyond their floor. Their one-way latency (225-325 ms, 125 ms, 60 ms,
-/// 1,500 ms: 9, 3, 1 and 45 whole ticks at 30 Hz) is in every sample, and a sender that adds
-/// nothing reads a p99 of those ticks plus two (ADR-10096). On high-rtt, rtt-step and rtt-extreme
-/// that alone is over the limit of 4: they read 6 to 47 ticks as the client counts, and only the
-/// floor lets them pass. On wifi-to-cell it is 3: the row reads 4 or 5 as read depending on how
-/// often its cell leg's 3 % loss takes a tick's whole snapshot (any change to the send path can
-/// move that), so it is held to the bar beyond the floor like every row and not to a reading over
-/// the limit. Beyond the floor every row reads 2 to 4: the bar passes.
+/// Every path row passes at four ticks beyond its floor. On high-rtt, rtt-step and rtt-extreme,
+/// one-way latency alone pushes the raw p99 past four. The 60 ms cellular leg of wifi-to-cell
+/// adds only one whole tick at 30 Hz, so its raw p99 can fit within four (ADR-12691).
 #[test]
 fn the_path_rows_pass_beyond_their_floor() {
-    /// The profiles whose latency floor alone is over the limit.
-    const OVER_AS_READ: [&str; 3] = ["high-rtt/", "rtt-step/", "rtt-extreme/"];
     let rows = gate_rows(&["high-rtt/", "rtt-step/", "wifi-to-cell/", "rtt-extreme/"]);
     assert_eq!(rows.len(), 8, "four profiles at 8 and 32 clients");
-    let mut raw_over = 0;
     for s in &rows {
-        let (_, r) = run(s, &Knobs::default());
+        let (rec, r) = run(s, &Knobs::default());
         let b = stale_bar(&r);
         println!("{}: {} ({})", r.label, b.passed, b.detail);
-        assert!(b.passed && b.skipped.is_none(), "{}: {}", r.label, b.detail);
-        let latency_bound = OVER_AS_READ.iter().any(|p| r.label.starts_with(p));
-        for g in groups(&r) {
-            assert!(g.settled_samples > 0, "{}: settled samples", r.label);
-            assert!(g.judged_p99_ticks <= g.limit_ticks, "{}: {g:?}", r.label);
-            if latency_bound {
-                assert!(
-                    g.p99_ticks > g.limit_ticks,
-                    "{}: over the limit as read, the floor is what it needs: {g:?}",
-                    r.label
+        assert!(b.gating && b.passed && b.skipped.is_none(), "{}: {b:?}", r.label);
+        let [g] = groups(&r) else {
+            panic!("{}: expected one staleness limit group", r.label);
+        };
+        assert_eq!(g.limit_ticks, 4, "{}: {g:?}", r.label);
+        assert!(g.settled_samples > 0, "{}: settled samples", r.label);
+        assert!(g.judged_p99_ticks <= g.limit_ticks, "{}: {g:?}", r.label);
+
+        if s.profile.name == "wifi-to-cell" {
+            for c in &rec.clients {
+                let path = &c.staleness_parts;
+                assert_eq!(
+                    (path.path_ticks_min, path.path_ticks_max),
+                    (0, 1),
+                    "{} client {}: samples from both link phases",
+                    r.label,
+                    c.client
                 );
-                raw_over += 1;
             }
+        } else {
+            assert!(g.p99_ticks > g.limit_ticks, "{}: raw p99 {g:?}", r.label);
         }
     }
-    assert_eq!(raw_over, 6, "one group on each latency-bound row");
 }
 
 /// No cross traffic stands on `congested`'s link, so nothing but its 20 ms (under a tick) comes

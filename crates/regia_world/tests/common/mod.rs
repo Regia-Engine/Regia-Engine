@@ -235,6 +235,31 @@ pub fn steps(app: &mut App, n: usize) {
     }
 }
 
+/// Waits until every decode the runtime has running on the shared compute pool has delivered.
+/// Async-timing tests call it after each step so a read lands a fixed number of steps after its
+/// bytes arrive, not whenever the pool (shared with every parallel test) gets to it. The cap only
+/// bounds a hung decode; it is not a timing check.
+pub fn settle(app: &App) {
+    let settled = app
+        .world()
+        .resource::<WorldStreaming>()
+        .wait_for_decodes(std::time::Duration::from_secs(60));
+    assert!(settled, "a cell decode did not finish within 60 s");
+}
+
+/// One step, then [`settle`].
+pub fn settled_update(app: &mut App) {
+    app.update();
+    settle(app);
+}
+
+/// `n` steps, each followed by [`settle`].
+pub fn settled_steps(app: &mut App, n: usize) {
+    for _ in 0..n {
+        settled_update(app);
+    }
+}
+
 pub fn count_members(app: &mut App) -> usize {
     app.world_mut()
         .query::<&regia_scene::streaming::CellMember>()

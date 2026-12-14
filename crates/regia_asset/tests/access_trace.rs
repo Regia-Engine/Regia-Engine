@@ -256,6 +256,38 @@ fn trace_cases() {
             assert!(server.load_mesh_path("assets/a\n\"b\\c").is_err());
             assert!(server.load_mesh_path(&"界".repeat(2000)).is_err());
         }
+        "rotate" => {
+            for _ in 0..8 {
+                assert_eq!(server.read_cooked(id).expect("read").0, b"payload");
+            }
+        }
+        "extra_hooks" => {
+            use regia_asset::{AssetManifest, ManifestEntry};
+            use regia_platform::{DirMount, MountPoint, Vfs, VfsPath};
+
+            let manifest = AssetManifest {
+                entries: vec![ManifestEntry {
+                    path: "assets/cube.glb".into(),
+                    id,
+                    type_path: "regia_asset::CpuMesh".into(),
+                }],
+            };
+            manifest.write_to_cache(&cache).expect("write manifest");
+            let loaded = AssetManifest::read_from_cache(&cache).expect("read manifest");
+            assert!(loaded.is_some());
+
+            let vfs_dir = root.join("vfs_user");
+            std::fs::create_dir_all(&vfs_dir).expect("vfs dir");
+            regia_test_utils::write_atomic(&vfs_dir.join("hello.txt"), b"hello").expect("vfs file");
+            let mut vfs = Vfs::new();
+            vfs.mount(MountPoint::User, DirMount::read_only(&vfs_dir));
+            let present = VfsPath::new(MountPoint::User, "hello.txt").expect("vfs path");
+            let missing = VfsPath::new(MountPoint::User, "missing.txt").expect("vfs path");
+            assert!(vfs.exists(&present));
+            assert!(!vfs.exists(&missing));
+            assert_eq!(&*vfs.read_sync(&present).expect("vfs read"), b"hello");
+            assert!(vfs.read_sync(&missing).is_err());
+        }
         other => panic!("unexpected mode {other}"),
     }
     let snapshot = regia_asset::access_trace::snapshot(usize::MAX);
@@ -296,5 +328,62 @@ fn pak_opens_and_all_payload_entry_points_are_traced_once() {
 #[test]
 fn disabled_trace_adds_no_allocations_to_warm_lookups() {
     let (root, _) = probe("disabled_allocations", None);
+    std::fs::remove_dir_all(root).expect("cleanup");
+}
+
+/// KI-TL-014: the trace log rotates by a byte cap (counter, not a clock) so a second log file
+/// appears once the cap is reached.
+#[test]
+fn trace_rotates_to_a_second_log_file_after_byte_cap() {
+    let root = regia_test_utils::unique_temp_dir("asset-access-trace-rotate");
+    let log = root.join("access.log");
+    let output = Command::new(std::env::current_exe().expect("test executable"))
+        .args(["--exact", "trace_cases", "--ignored", "--nocapture"])
+        .env("REGIA_TRACE_TEST_ROOT", &root)
+        .env("REGIA_TRACE_TEST_MODE", "rotate")
+        .env("REGIA_ASSET_TRACE", &log)
+        .env("REGIA_ASSET_TRACE_MAX_BYTES", "128")
+        .output()
+        .expect("child starts");
+    assert!(output.status.success(), "{output:?}");
+    let rotated = root.join("access.log.1");
+    assert!(
+        rotated.exists(),
+        "expected rotated log file {} after exceeding 128-byte cap",
+        rotated.display()
+    );
+    let current_text = std::fs::read_to_string(&log).expect("current log");
+    let rotated_text = std::fs::read_to_string(&rotated).expect("rotated log");
+    assert!(!current_text.is_empty(), "active log must have rows");
+    assert!(!rotated_text.is_empty(), "rotated log must have rows");
+    std::fs::remove_dir_all(root).expect("cleanup");
+}
+
+/// KI-TL-014: read paths outside the old asset-only hook set (platform VFS reads/probes and
+/// manifest file reads) appear in the access trace.
+#[test]
+fn trace_covers_vfs_and_manifest_hooks_outside_the_old_set() {
+    let (root, snapshot) = probe("extra_hooks", Some("file"));
+    let text = std::fs::read_to_string(root.join("access.log")).expect("log");
+    assert!(
+        text.lines().any(|l| l.starts_with("ok manifest ")),
+        "expected manifest read row in trace; got:\n{text}"
+    );
+    assert!(
+        text.lines()
+            .any(|l| l.starts_with("ok vfs ") && l.contains("hello.txt")),
+        "expected ok vfs row in trace; got:\n{text}"
+    );
+    assert!(
+        text.lines()
+            .any(|l| l.starts_with("miss vfs ") && l.contains("missing.txt")),
+        "expected miss vfs row in trace; got:\n{text}"
+    );
+    assert!(
+        text.lines()
+            .any(|l| l.starts_with("ok stat ") && l.contains("hello.txt")),
+        "expected ok stat row in trace; got:\n{text}"
+    );
+    assert!(snapshot["written"].as_u64().unwrap_or(0) >= 5, "{snapshot}");
     std::fs::remove_dir_all(root).expect("cleanup");
 }

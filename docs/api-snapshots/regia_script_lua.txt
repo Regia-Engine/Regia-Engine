@@ -291,6 +291,8 @@ ModWorld::entities_with	fn entities_with(&mut self, _: &str) -> Vec<u64> { .. }
 ModWorld::find_cost	fn find_cost(&mut self) -> u64 { .. }
 ModWorld::find_except	fn find_except(&mut self, _: &str, _: &[u64]) -> Option<u64> { .. }
 ModWorld::has_component	fn has_component(&mut self, _: u64, _: &str) -> bool { .. }
+ModWorld::metadata	fn metadata(&mut self, _: u64, _: &str) -> Option<crate::ScriptValue> { .. }
+ModWorld::metadata_keys	fn metadata_keys(&mut self, _: u64) -> Vec<String> { .. }
 ModWorld::owned	fn owned(&mut self, _: &str) -> Vec<u64> { .. }
 ModWorld::owned_count	fn owned_count(&mut self, _: &str) -> usize { .. }
 ModWorld::remove_component	fn remove_component(&mut self, _: u64, _: &str) -> bool { .. }

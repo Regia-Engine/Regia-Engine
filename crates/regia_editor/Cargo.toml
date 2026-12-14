@@ -61,6 +61,7 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = ["s
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSApplication", "NSResponder", "NSMenu", "NSMenuItem", "NSEvent"] }
 
 [dependencies]
+regia_project_upgrade = { workspace = true }
 regia = { workspace = true }
 regia_core = { workspace = true }
 regia_ecs = { workspace = true }
@@ -131,6 +132,7 @@ notify = { workspace = true }
 wgpu = { workspace = true }
 winit = { workspace = true }
 serde = { workspace = true }
+regex = { workspace = true }
 serde_json = { workspace = true }
 ron = { workspace = true }
 toml = { workspace = true }
@@ -177,4 +179,16 @@ tracing-subscriber = { workspace = true }
 [[test]]
 name = "monkey"
 path = "tests/monkey.rs"
+harness = false
+
+# The editor soak (ADR-11339) takes `--iterations`/`--plant`, so it runs without libtest.
+[[test]]
+name = "editor_soak"
+path = "tests/editor_soak.rs"
+harness = false
+
+# A portable process fixture and dispatcher acceptance check in one executable (ADR-11360).
+[[test]]
+name = "parity16_process_cancel"
+path = "tests/parity16_process_cancel.rs"
 harness = false

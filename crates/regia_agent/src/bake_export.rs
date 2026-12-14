@@ -178,7 +178,7 @@ pub struct MeshLayerStatics {
     pub id: String,
     /// Every chunk of every layer at LOD 0 (`TerrainMeshLayers::bake_chunks`).
     pub chunks: Vec<regia_terrain::LayerBakeChunk>,
-    /// The open mouths' bands and collars (`TerrainMeshLayers::reference_pieces`), world metres.
+    /// The open mouths' bands and collars (`TerrainMeshLayers::reference_pieces`), world meters.
     pub pieces: Vec<regia_terrain::LayerReferencePiece>,
 }
 
@@ -193,14 +193,14 @@ pub struct ExportFile {
 }
 
 /// The directory of the mesh-layer piece files of the description `desc`:
-/// `<dir>/<stem>.bake.layers/` (`stem` up to the first dot).
+/// `<dir>/<stem>.bake.layers/` (only the `.bake.ron` suffix is removed).
 #[must_use]
 pub fn mesh_layer_files_dir(desc: &Path) -> PathBuf {
     let name = desc
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let stem = file_stem_to_first_dot(&name);
+    let stem = name.strip_suffix(".bake.ron").unwrap_or(&name);
     desc.with_file_name(format!("{stem}.bake.layers"))
 }
 
@@ -974,7 +974,9 @@ fn volume_brick(bounds: ([f32; 3], [f32; 3]), margin: f32) -> BrickOut {
 /// `export_mesh_missing` (a static mesh's file cannot be read; names the entity),
 /// `export_terrain_ambiguous` (a scene terrain and a bundle terrain), `export_read_failed` (a
 /// bundle file), `export_mesh_load` (a mesh does not load for its bounds), `export_no_input`
-/// (nothing to bake), `export_write_failed` (RON serialization).
+/// (nothing to bake), `export_write_failed` (RON serialization),
+/// `export_mesh_layer_missing` (an unreadable cooked chunk), `export_mesh_layer_unresolved`
+/// (no cooked directory), or `export_mesh_layer_piece` (a mouth piece cannot encode).
 pub fn export(
     statics: &SceneStatics,
     settings: &LevelSettings,
@@ -1218,7 +1220,7 @@ struct LayerEntries {
 
 /// Every terrain's chunk LOD 0 files (the cooked sub-assets, read by the bake as cooked meshes)
 /// and its open mouths' bands and collars (cooked mesh files written beside the description), as
-/// `setpiece` mesh entries at the identity: the layers are in world metres. Paths are
+/// `setpiece` mesh entries at the identity: the layers are in world meters. Paths are
 /// project-relative when they are under the project (the description's root), else absolute; with
 /// a bundle (the root) they are absolute, like the scene's meshes. Every file's bytes are hashed.
 fn mesh_layer_entries(
@@ -1261,7 +1263,20 @@ fn mesh_layer_entries(
                     "no cooked directory is known for the layer chunks (no asset server and the layers name none)",
                 ));
             };
+            let source = written(file);
             blake_str(hasher, &c.asset_path);
+            blake_str(hasher, &source);
+            match c.albedo {
+                Some(albedo) => {
+                    hasher.update(&[1]);
+                    for channel in albedo {
+                        hasher.update(&channel.to_bits().to_le_bytes());
+                    }
+                }
+                None => {
+                    hasher.update(&[0]);
+                }
+            }
             blake_file(hasher, file).map_err(|e| {
                 ExportError::new(
                     "export_mesh_layer_missing",
@@ -1273,7 +1288,7 @@ fn mesh_layer_entries(
             out.bounds = Some(union(out.bounds, (c.bounds[0], c.bounds[1])));
             out.meshes.push(MeshOut {
                 id: Some(format!("{}/{}", layers.id, c.asset_path)),
-                source: written(file),
+                source,
                 transform: identity,
                 layer: Some(DEFAULT_LAYER.to_string()),
                 material: c.albedo.map(|a| MaterialOut { albedo: Some(a) }),
@@ -1382,7 +1397,8 @@ pub fn read_stamp(path: &Path) -> Option<Stamp> {
 }
 
 /// Whether the description at `desc` is current for `export`, and why not: `desc_missing`,
-/// `stamp_missing`, `inputs_changed` or `desc_changed` (edited since it was written).
+/// `stamp_missing`, `inputs_changed`, `desc_changed` (edited since it was written), or
+/// `mesh_layer_files_changed` (a generated piece is missing or damaged).
 #[must_use]
 pub fn staleness(export: &Export, desc: &Path) -> Option<&'static str> {
     let Ok(text) = std::fs::read(desc) else {
@@ -1396,6 +1412,13 @@ pub fn staleness(export: &Export, desc: &Path) -> Option<&'static str> {
     }
     if stamp.desc_hash != blake3::hash(&text).to_hex().as_str() {
         return Some("desc_changed");
+    }
+    if export
+        .files
+        .iter()
+        .any(|f| std::fs::read(&f.path).ok().as_deref() != Some(f.bytes.as_slice()))
+    {
+        return Some("mesh_layer_files_changed");
     }
     None
 }
@@ -1610,6 +1633,17 @@ pub(crate) fn export_bake(world: &mut World, params: &Value) -> Result<Value, Rp
     let statics = collect_statics(world).map_err(|e| agent_error(&e))?;
     let export = export(&statics, &settings, &project, &desc, &options, &mut NoMeshInfo)
         .map_err(|e| agent_error(&e))?;
+    // Check every generated destination before writing any of them (ADR-10675). The
+    // description's path check alone cannot see a symlink at `<stem>.bake.layers`.
+    for file in &export.files {
+        if regia_core::project_path::check_under_root(&project, &file.path).is_err() {
+            return Err(agent_error(&ExportError::new(
+                "export_path_invalid",
+                Some(slash(&file.path)),
+                "the mesh-layer piece path leads out of the project",
+            )));
+        }
+    }
     let written = write_export(&export, &desc, &options).map_err(|e| agent_error(&e))?;
     let mut summary = export.summary;
     summary["ok"] = json!(true);
@@ -2233,5 +2267,62 @@ mod tests {
         }
         .toward();
         assert!((east[0] - 1.0).abs() < 1e-6 && east[2].abs() < 1e-6, "{east:?}");
+    }
+
+    /// Review of ADR-10204: agents read `schema()` and `agent.guide`, which still describe
+    /// `level.export_bake` as always writing `.bake.ron` v1 and omit the summary keys the export
+    /// already returns. The book's summary example is the same hole.
+    #[test]
+    fn export_bake_contract_names_v3_and_the_extra_sun_counts() {
+        let method = crate::schema::METHODS
+            .iter()
+            .find(|m| m.name == "level.export_bake")
+            .expect("method");
+        let mut gaps = Vec::new();
+        if !method.result.contains("extra_suns") {
+            gaps.push("result lacks extra_suns");
+        }
+        if !method.result.contains("extra_suns_dropped") {
+            gaps.push("result lacks extra_suns_dropped");
+        }
+        if !method.description.contains("v3") {
+            gaps.push("description never mentions v3");
+        }
+        let topic = crate::discovery::guide(&json!({ "topic": "baked-gi-export" })).expect("guide");
+        let text = topic["text"].as_str().expect("text");
+        if !text.contains("extra_suns") || !text.contains("v3") {
+            gaps.push("guide topic baked-gi-export still describes a v1-only export");
+        }
+        let book = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../book/agents/baked-gi-export.md"
+        ))
+        .expect("book");
+        if !book.contains("\"extra_suns\"") {
+            gaps.push("summary example omits extra_suns");
+        }
+        assert!(gaps.is_empty(), "{}", gaps.join("; "));
+    }
+
+    /// Review of ADR-10204: spec 13 §10 names the frame's suns, but §6 still says the level
+    /// export and the bake panel write one sun.
+    #[test]
+    fn spec_13_shading_section_no_longer_says_the_writers_emit_one_sun() {
+        let spec = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../docs/specs/13-renderer.md"
+        ))
+        .expect("spec 13");
+        let section = spec
+            .split_once("## 6. Shading model")
+            .expect("section 6")
+            .1
+            .split_once("## 7.")
+            .expect("end of section 6")
+            .0;
+        assert!(
+            !section.contains("still one sun: the level export"),
+            "spec 13 §6 still says the level export and the bake panel write one sun; ADR-10204 writes every drawn sun"
+        );
     }
 }

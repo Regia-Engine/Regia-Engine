@@ -79,7 +79,7 @@ true`, `regia cook --quality final` refuses generated assets until they are revi
 rocks: ok (12 file(s))
 canyon-ground: DIFFERS
   canyon-ground: assets/terrain/canyon.r16 differs (first differing byte 100)
-error: gen_verify_failed: 1 file(s) differ, 0 generator(s) failed
+error: gen_verify_mismatch: 1 file(s) differ, 0 generator(s) failed
 ```
 
 | Diff kind | Meaning |
@@ -147,7 +147,9 @@ Error codes (the CLI prints them first; the protocol answers them in `data.code`
 | `gen_output_missing` | the run did not write a declared output (nothing is installed) |
 | `gen_path_denied` | an output is a symlink, or a folder on its way is a symlink leading outside the project (nothing is written or removed) |
 | `gen_io` | a file operation failed |
-| `gen_verify_failed` | `regia gen verify` only: some file differs or some generator failed (exit 1) |
+| `gen_verify_failed` | `regia gen verify` only: at least one generator failed to load or execute (exit 1; its own error is in the report) |
+| `gen_run_missing_name` | `regia gen run` without a name or `--all` (exit 2, checked before opening the project; ADR-11340) |
+| `gen_verify_mismatch` | `regia gen verify` completed all generators but found changed, missing or extra output files (exit 1; ADR-11340) |
 | `no_project` | a `gen.*` call with no project open in the editor |
 
 ## Tests
@@ -156,4 +158,23 @@ Error codes (the CLI prints them first; the protocol answers them in `data.code`
 cargo test -p regia_asset_pipeline --lib generators   # run twice byte-identical, verify catches a hand edit, provenance, command contract, codes
 cargo test -p regia_cli --test gen_cli                # the real `regia gen` binary: run twice, verify exit codes and diff list
 cargo test -p regia_editor --test headless_editor     # gen.list, gen.run, gen.verify through a headless editor
+```
+
+CLI diagnostics (ADR-11340): `gen run` without a name or `--all` prints
+`gen_run_missing_name` on stderr before clap's usage error (exit 2).
+A byte drift prints `gen_verify_mismatch` on stderr, including with `--json`; stdout remains
+the existing JSON report (`ok: false`, `diffs`). Generator execution failures keep
+`gen_verify_failed`, even when other generators also report differences. The `gen.*` agent
+methods retain their existing result and error contract.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+Host methods outside the runtime schema (the `agent-examples` check does not read this block):
+
+```text
+gen.list
+gen.verify
 ```

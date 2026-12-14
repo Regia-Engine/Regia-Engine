@@ -277,3 +277,80 @@ fn recipes_union_and_difference() {
     let tight = RecipeLimits { ops: 0, ..limits };
     assert!(build_recipe(&nested, &tight).is_err());
 }
+
+/// The generalized winding number of a closed triangle mesh at `p` (off the surface): the sum of the
+/// triangles' signed solid angles seen from `p` (van Oosterom and Strackee 1983) over 4π (Jacobson,
+/// Kavan and Sorkine-Hornung 2013). 1 inside an outward-facing closed mesh, 0 outside.
+fn winding(mesh: &CpuMesh, p: [f64; 3]) -> f64 {
+    let at = |i: u32| -> [f64; 3] {
+        let v = mesh.positions[i as usize];
+        std::array::from_fn(|k| f64::from(v[k]) - p[k])
+    };
+    let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let len = |a: [f64; 3]| dot(a, a).sqrt();
+    let (tris, _) = mesh.indices.as_chunks::<3>();
+    let mut total = 0.0;
+    for &[i, j, k] in tris {
+        let (a, b, c) = (at(i), at(j), at(k));
+        let cross = [
+            b[1] * c[2] - b[2] * c[1],
+            b[2] * c[0] - b[0] * c[2],
+            b[0] * c[1] - b[1] * c[0],
+        ];
+        let (la, lb, lc) = (len(a), len(b), len(c));
+        let den = la * lb * lc + dot(a, b) * lc + dot(a, c) * lb + dot(b, c) * la;
+        total += 2.0 * dot(a, cross).atan2(den);
+    }
+    total / (4.0 * std::f64::consts::PI)
+}
+
+/// A named boolean result and the set rule `(in a, in b) -> inside` it must follow.
+type Case = (&'static str, CpuMesh, fn(bool, bool) -> bool);
+
+/// SP-21 grid predicate (ADR-11052, `docs/provenance.md`): every point of a 16^3 grid of step 0.25
+/// over `[-0.375, 3.375]^3` (cell centers, so each sits at least 0.125 from every face of
+/// `a = [0, 2]^3` and `b = [1, 3]^3`) is inside the union, the difference and the intersection
+/// exactly when the set formula on the two boxes says so. Inside means a winding number within
+/// 1e-3 of 1; outside, within 1e-3 of 0; any other value fails the test.
+#[test]
+fn csg_point_membership_matches_the_boxes_on_a_grid() {
+    let a = cuboid(2.0, 2.0, 2.0);
+    let b = translate(&cuboid(2.0, 2.0, 2.0), [1.0, 1.0, 1.0]);
+    let in_box = |p: [f64; 3], lo: f64| p.iter().all(|&x| x > lo && x < lo + 2.0);
+    let cases: [Case; 3] = [
+        ("union", union(&a, &b).expect("union"), |x, y| x || y),
+        ("difference", difference(&a, &b).expect("difference"), |x, y| {
+            x && !y
+        }),
+        (
+            "intersection",
+            intersection(&a, &b).expect("intersection"),
+            |x, y| x && y,
+        ),
+    ];
+    for (name, mesh, rule) in &cases {
+        let mut inside = 0;
+        for i in 0..16 {
+            for j in 0..16 {
+                for k in 0..16 {
+                    let p = [i, j, k].map(|n| -0.375 + 0.25 * f64::from(n));
+                    let want = rule(in_box(p, 0.0), in_box(p, 1.0));
+                    let w = winding(mesh, p);
+                    let target = if want { 1.0 } else { 0.0 };
+                    assert!(
+                        (w - target).abs() < 1.0e-3,
+                        "{name}: winding {w} at {p:?}, the boxes say inside = {want}"
+                    );
+                    inside += usize::from(want);
+                }
+            }
+        }
+        // 64 grid points per unit cube: union 15 cubes, difference 7, intersection 1.
+        let cubes = match *name {
+            "union" => 15,
+            "difference" => 7,
+            _ => 1,
+        };
+        assert_eq!(inside, 64 * cubes, "{name}: grid count");
+    }
+}

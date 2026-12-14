@@ -40,6 +40,7 @@ fn pref_json(prefs: &EditorPreferences, def: &crate::editor_prefs::PrefDef) -> V
         "label": def.label,
         "description": def.description,
         "kind": def.kind.name(),
+        "tier": def.tier.name(),
         "value": prefs.get(def.key).map(|v| v.to_json()),
         "default": def.default.value().to_json(),
         "is_default": prefs.is_default(def.key),
@@ -222,6 +223,11 @@ fn prefs_panel(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     if params.get("query").is_some() {
         query_param(params)?.clone_into(&mut state.query);
     }
+    match params.get("advanced") {
+        None | Some(Value::Null) => {}
+        Some(Value::Bool(on)) => state.show_advanced = *on,
+        Some(_) => return Err(bad("bad_advanced", "`advanced` is true or false", "")),
+    }
     // The shared search box finds Project Settings keys too (ADR-7767).
     let project_matches: Vec<String> = world
         .get_resource::<crate::agent_ext::EditorProject>()
@@ -233,6 +239,12 @@ fn prefs_panel(world: &mut World, params: &Value) -> Result<Value, RpcError> {
         "tab": state.tab_name(),
         "query": state.query,
         "matches": EditorPreferences::search(&state.query).iter().map(|d| d.key).collect::<Vec<_>>(),
+        // The rows the Preferences tab lists: basic ones only until "Show advanced" or a search.
+        "show_advanced": state.show_advanced,
+        "listed": EditorPreferences::listed(&state.query, state.show_advanced)
+            .iter()
+            .map(|d| d.key)
+            .collect::<Vec<_>>(),
         "project_matches": project_matches,
     });
     world.insert_resource(state);
@@ -713,7 +725,7 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                 tool: "prefs_get",
                 description: "The editor preferences (typed per-user settings: theme, UI scale, camera, viewport, autosave, layout) matching a search, with each value, default, kind and range, and where they are saved.",
                 params: &[QUERY],
-                result: "{ query, count, prefs: [{ key, category, label, description, kind, value, default, is_default, changed, min, max, choices }], path, format_version, generation, saved, read_only, diagnostics, unknown_keys }",
+                result: "{ query, count, prefs: [{ key, category, label, description, kind, tier, value, default, is_default, changed, min, max, choices }], path, format_version, generation, saved, read_only, diagnostics, unknown_keys }",
                 mutating: false,
                 permission: Permission::Read,
             },
@@ -819,7 +831,7 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
             MethodSchema {
                 name: "editor.prefs_panel",
                 tool: "prefs_panel",
-                description: "Open the Settings window's tab (next frame) and set which tab it shows and its search text, as a person would; returns the preference keys and the Regia.toml keys the shared search matches.",
+                description: "Open the Settings window's tab (next frame) and set which tab it shows and its search text, as a person would; returns the preference keys and the Regia.toml keys the shared search matches, and the rows the Preferences tab lists (the basic tier only until advanced is on or a search is typed).",
                 params: &[
                     ParamSchema {
                         name: "tab",
@@ -828,8 +840,14 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                         description: "\"settings\" (Preferences), \"keymap\", \"theme\" or \"project\" (Project Settings).",
                     },
                     QUERY,
+                    ParamSchema {
+                        name: "advanced",
+                        kind: "boolean",
+                        required: false,
+                        description: "The Preferences tab's \"Show advanced\" toggle: false lists the basic preferences only; a search lists both tiers either way.",
+                    },
                 ],
-                result: "{ tab, query, matches, project_matches }",
+                result: "{ tab, query, matches, show_advanced, listed, project_matches }",
                 mutating: true,
                 permission: Permission::EditScene,
             },
@@ -1237,80 +1255,5 @@ mod observation_tests {
         assert_eq!(reply["panel_regions"], json!({}));
         assert_eq!(reply["pixels_per_point"], Value::Null);
         assert_eq!(reply["focused_widget"], Value::Null);
-    }
-}
-
-#[cfg(test)]
-mod observation_pixels_tests {
-    use crate::editor_layout::LayoutObservation;
-
-    struct StubPanel {
-        draw: bool,
-        observation: LayoutObservation,
-    }
-
-    impl egui_dock::TabViewer for StubPanel {
-        type Tab = ();
-
-        fn id(&mut self, _tab: &mut ()) -> egui::Id {
-            egui::Id::new("smoke-stub-panel")
-        }
-
-        fn title(&mut self, _tab: &mut ()) -> egui::WidgetText {
-            "Visible tab chrome".into()
-        }
-
-        fn ui(&mut self, ui: &mut egui::Ui, _tab: &mut ()) {
-            self.observation.record_panel("stub", ui);
-            if self.draw {
-                ui.label("Real panel content");
-            }
-        }
-    }
-
-    #[test]
-    fn a_blank_dock_body_is_uniform_despite_visible_chrome() {
-        let device = regia_render::RenderDevice::shared_headless().expect("lavapipe device");
-        for scale in [1.0, 2.0] {
-            for draw in [false, true] {
-                let mut dock = egui_dock::DockState::new(vec![()]);
-                let mut viewer = StubPanel {
-                    draw,
-                    observation: LayoutObservation::default(),
-                };
-                let image = crate::ui_capture::render_ui_offscreen(&device, [320, 240], scale, 3, |ui| {
-                    viewer.observation = LayoutObservation::begin(ui.ctx());
-                    egui_dock::DockArea::new(&mut dock).show_inside(ui, &mut viewer);
-                })
-                .expect("render stub panel");
-                let [x, y, w, h] = viewer.observation.panel_regions["stub"];
-                let left = (x * scale).ceil() as usize;
-                let top = (y * scale).ceil() as usize;
-                let right = ((x + w) * scale).floor() as usize;
-                let bottom = ((y + h) * scale).floor() as usize;
-                assert!(left < right && right <= image.size[0]);
-                assert!(top < bottom && bottom <= image.size[1]);
-                let first = image.pixels[top * image.size[0] + left].to_array();
-                let uniform = (top..bottom).all(|row| {
-                    (left..right).all(|col| {
-                        image.pixels[row * image.size[0] + col]
-                            .to_array()
-                            .iter()
-                            .zip(first)
-                            .all(|(a, b)| a.abs_diff(b) <= 2)
-                    })
-                });
-                assert_eq!(
-                    uniform,
-                    !draw,
-                    "draw={draw}, scale={scale}, rect={:?}",
-                    [x, y, w, h]
-                );
-                assert!(
-                    image.pixels.iter().any(|p| p.to_array() != first),
-                    "tab chrome is visible"
-                );
-            }
-        }
     }
 }

@@ -367,10 +367,13 @@ impl BakeCheckpoint {
         let tmp = temp_path(path);
         let written = (|| {
             use std::io::Write;
-            let mut f = std::fs::File::create(&tmp)?;
-            f.write_all(&bytes)?;
-            f.sync_all()?;
-            drop(f);
+            // The file closes at the end of its block, before the rename (a block, not `drop`: on
+            // wasm32 `File` has no `Drop` impl and clippy's `drop_non_drop` rejects the call).
+            {
+                let mut f = std::fs::File::create(&tmp)?;
+                f.write_all(&bytes)?;
+                f.sync_all()?;
+            }
             std::fs::rename(&tmp, path)
         })();
         if let Err(e) = written {

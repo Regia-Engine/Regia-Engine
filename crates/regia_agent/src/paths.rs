@@ -72,6 +72,7 @@ pub(crate) fn paths(world: &mut World) -> Result<Value, RpcError> {
         regia_core::brand::env_var(regia_render::pipeline_cache::PIPELINE_CACHE_ENV).is_ok_and(|v| v == "0");
     let driver_skipped = device.is_some() && regia_render::pipeline_cache::driver_skipped();
     Ok(json!({
+        "xwayland_preferred": regia_platform::window_backend::xwayland_preferred(),
         "os": std::env::consts::OS,
         "user": path_json(root(world, MountPoint::User)),
         "cache": path_json(root(world, MountPoint::Cache)),
@@ -114,6 +115,7 @@ mod tests {
         let mut world = World::new();
         let v = paths(&mut world).expect("never fails"); // invariant: the handler has no error path
         assert_eq!(v["os"], std::env::consts::OS);
+        assert!(v["xwayland_preferred"].is_boolean());
         assert_eq!(v["user"], Value::Null);
         assert_eq!(v["cache"], Value::Null);
         assert_eq!(v["pipeline_cache"]["backend"], Value::Null);

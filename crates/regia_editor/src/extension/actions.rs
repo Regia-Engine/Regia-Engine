@@ -795,15 +795,37 @@ pub fn command_defs(world: &World) -> Vec<CommandDef> {
 /// a text field has focus, during play and while the palette records a chord). Returns its
 /// status line.
 pub fn dispatch_shortcuts(ctx: &egui::Context, world: &mut World) -> Option<String> {
+    let _span = tracing::trace_span!("editor.extension_shortcuts").entered();
     let (active, _) = resolve(world);
     if active.is_empty() {
         return None;
     }
+    let physical = crate::editor_keymap::physical_keys(world);
     let hit = active
         .iter()
-        .find(|(_, chord)| ctx.input_mut(|i| i.consume_shortcut(&chord.shortcut())))
+        .find(|(_, chord)| ctx.input_mut(|i| crate::editor_keymap::consume_chord(i, *chord, physical)))
         .map(|(id, _)| id.clone())?;
     Some(status_line(run_action(world, &hit)))
+}
+
+/// Extension shortcut candidates for the same press reported by `editor.keymap_match`.
+pub(crate) fn matching_shortcuts(
+    world: &mut World,
+    key: egui::Key,
+    position: Option<egui::Key>,
+    modifiers: egui::Modifiers,
+    physical: bool,
+) -> Vec<(String, bool)> {
+    let (active, _) = resolve(world);
+    let shortcuts = shortcuts(world);
+    active
+        .into_iter()
+        .filter(|(_, chord)| crate::editor_keymap::press_fires(*chord, key, position, modifiers, physical))
+        .map(|(id, _)| {
+            let user = shortcuts.user.contains_key(&id);
+            (id, user)
+        })
+        .collect()
 }
 
 /// Why a shortcut was not bound.

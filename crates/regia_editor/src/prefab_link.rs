@@ -46,7 +46,7 @@ fn edit_error(code: &'static str, message: impl Into<String>) -> EditError {
 
 /// The outermost instance root that `entity` belongs to: itself when it is a root that is not
 /// prefab-internal, else the first ancestor with [`PrefabInstance`] and no [`PrefabLink`].
-fn outer_root(world: &World, entity: Entity) -> Option<Entity> {
+pub(crate) fn outer_root(world: &World, entity: Entity) -> Option<Entity> {
     let mut cursor = entity;
     for _ in 0..256 {
         let internal = world.get::<PrefabLink>(cursor).is_some();

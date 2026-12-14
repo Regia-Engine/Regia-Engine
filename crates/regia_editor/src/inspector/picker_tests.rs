@@ -290,6 +290,30 @@ fn a_shared_asset_shows_its_count_and_makes_unique() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn curve_widget_inspector_key_presses_undo_one_at_a_time() {
+    let mut app = app();
+    let world = app.world_mut();
+    let entity = world.spawn((Name::new("Lamp"), Falloff::default())).id();
+    select(world, entity);
+    let ctx = egui::Context::default();
+    open_header(&ctx, world, "Falloff");
+    tab_and_enter(&ctx, world, "curve curve");
+    tab_and_enter(&ctx, world, "Key 2 of 2: 2.00 s, value 0.00, cubic");
+    let location = |world: &World| world.get::<Falloff>(entity).expect("falloff").curve[1].t;
+    let before = undo_depth(world);
+    let step = crate::anim::curve_view::KEY_TIME_STEP;
+    for _ in 0..2 {
+        frame(&ctx, world, keys(egui::Key::ArrowRight));
+    }
+    assert!((location(world) - (2.0 + 2.0 * step)).abs() < 1e-5);
+    assert_eq!(undo_depth(world), before + 2);
+    for time in [2.0 + step, 2.0] {
+        assert!(crate::command::undo_world(world));
+        assert!((location(world) - time).abs() < 1e-5);
+    }
+}
+
 /// A curve field opens from the keyboard and Add key adds a key as one undo step; a gradient
 /// preset replaces the stops.
 #[test]

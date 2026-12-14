@@ -18,9 +18,10 @@
 //!
 //! Android is the only tick source so far (`platform/android/vsync.rs`, `AChoreographer`).
 
+use regia_core::clock::Instant;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use regia_app::prelude::*;
 
@@ -267,6 +268,11 @@ pub struct FrameSteadyStart {
     /// Held late starts in a row before a frame waits a vsync to drain the display queue (default
     /// [`STEADY_DRAIN_RUN`]; [`PacingModel::set_drain_run`], ADR-5564).
     pub drain_run: u32,
+    /// Add the offset the [`StartOffsetTuner`] finds to `start_offset_ns` (default `true`): it moves
+    /// the start later while frames wait for their swapchain image, and back when they start late.
+    pub auto_offset: bool,
+    /// The offset the tuner added so far, nanoseconds (written by the runner).
+    pub tuned_offset_ns: i64,
     /// Frames so far released on the grid (written by the runner).
     pub grid_releases: u64,
 }
@@ -278,8 +284,82 @@ impl Default for FrameSteadyStart {
             grid_follow: true,
             start_offset_ns: DEFAULT_START_OFFSET_NS,
             drain_run: STEADY_DRAIN_RUN,
+            auto_offset: true,
+            tuned_offset_ns: 0,
             grid_releases: 0,
         }
+    }
+}
+
+/// Grid-released frames the [`StartOffsetTuner`] looks at per decision: 120 (2 s at 60 Hz).
+pub const TUNE_WINDOW: usize = 120;
+
+/// What one decision of the [`StartOffsetTuner`] moves the offset by: 1 ms.
+pub const TUNE_STEP_NS: i64 = 1_000_000;
+
+/// The largest offset the [`StartOffsetTuner`] adds: 4 ms. A later start leaves less of the slot
+/// before the latch after next.
+pub const MAX_TUNED_OFFSET_NS: i64 = 4_000_000;
+
+/// Moves the start of grid-released frames later while they wait for their swapchain image
+/// ([`FrameSteadyStart::auto_offset`]).
+///
+/// The compositor hands the last image back some time after the app's tick, and how long after
+/// depends on the phone. A frame that asks for its image before then blocks in acquire; a slow
+/// compositor cycle makes that block long enough to push the frame past its slot, which is a long
+/// frame interval although every tick arrived. Each window of [`TUNE_WINDOW`] grid-released
+/// frames, the tuner reads the 90th percentile of their swapchain waits: above an eighth of the
+/// period it moves the start [`TUNE_STEP_NS`] later, up to [`MAX_TUNED_OFFSET_NS`]. More than one
+/// late start in 32 frames in a window moves it back one step and lowers the ceiling to there, so it
+/// does not climb into the late starts again.
+#[derive(Debug, Clone)]
+pub struct StartOffsetTuner {
+    offset_ns: i64,
+    ceiling_ns: i64,
+    waits: Vec<u64>,
+    late_at_window_start: Option<u64>,
+}
+
+impl Default for StartOffsetTuner {
+    fn default() -> Self {
+        Self {
+            offset_ns: 0,
+            ceiling_ns: MAX_TUNED_OFFSET_NS,
+            waits: Vec::with_capacity(TUNE_WINDOW),
+            late_at_window_start: None,
+        }
+    }
+}
+
+impl StartOffsetTuner {
+    /// The offset found so far, nanoseconds: 0 to [`MAX_TUNED_OFFSET_NS`].
+    #[must_use]
+    pub fn offset_ns(&self) -> i64 {
+        self.offset_ns
+    }
+
+    /// One frame that started on the grid ended after `swapchain_wait_ns` blocked in the swapchain;
+    /// `late_total` is [`PacingStats::late`] now and `period_ns` the refresh period. Returns the
+    /// offset for the frames from now on.
+    pub fn frame(&mut self, swapchain_wait_ns: u64, late_total: u64, period_ns: u64) -> i64 {
+        let late_start = *self.late_at_window_start.get_or_insert(late_total);
+        self.waits.push(swapchain_wait_ns);
+        if self.waits.len() < TUNE_WINDOW {
+            return self.offset_ns;
+        }
+        self.waits.sort_unstable();
+        // Nearest rank: the smallest wait that at least 90 % of the window is at or under.
+        let p90 = self.waits[(TUNE_WINDOW * 9).div_ceil(10) - 1];
+        let late = late_total.saturating_sub(late_start);
+        self.waits.clear();
+        self.late_at_window_start = Some(late_total);
+        if late.saturating_mul(32) > TUNE_WINDOW as u64 && self.offset_ns > 0 {
+            self.offset_ns -= TUNE_STEP_NS;
+            self.ceiling_ns = self.offset_ns;
+        } else if p90 > period_ns / 8 && self.offset_ns < self.ceiling_ns {
+            self.offset_ns = (self.offset_ns + TUNE_STEP_NS).min(self.ceiling_ns);
+        }
+        self.offset_ns
     }
 }
 
@@ -1644,6 +1724,10 @@ pub struct DisplayPacer {
     /// Where a frame released on the grid starts against its tick's due time
     /// ([`FrameSteadyStart::start_offset_ns`]).
     start_offset_ns: i64,
+    /// Add the [`StartOffsetTuner`]'s offset ([`FrameSteadyStart::auto_offset`]).
+    auto_offset: bool,
+    /// Finds the start offset that keeps frames out of the swapchain's way.
+    tuner: StartOffsetTuner,
     /// Frames released on the grid (`pacing.get`).
     grid_released: u64,
     /// Reads the calling thread's scheduler counters ([`Self::set_sched_probe`]).
@@ -1701,6 +1785,8 @@ impl DisplayPacer {
             grid_phase_ns: DEFAULT_DELIVERY_NS,
             grid_follow: true,
             start_offset_ns: 0,
+            auto_offset: true,
+            tuner: StartOffsetTuner::default(),
             grid_released: 0,
             sched_probe: None,
             sched_at_start: None,
@@ -1726,6 +1812,32 @@ impl DisplayPacer {
     /// [`MAX_START_OFFSET_NS`] either way.
     pub fn set_start_offset(&mut self, offset_ns: i64) {
         self.start_offset_ns = offset_ns.clamp(-MAX_START_OFFSET_NS, MAX_START_OFFSET_NS);
+    }
+
+    /// Whether the [`StartOffsetTuner`]'s offset is added to the start offset
+    /// ([`FrameSteadyStart::auto_offset`]; on for a new pacer). Off, the tuner keeps what it found
+    /// and stops looking.
+    pub fn set_auto_offset(&mut self, on: bool) {
+        self.auto_offset = on;
+    }
+
+    /// The offset the [`StartOffsetTuner`] found so far, nanoseconds
+    /// ([`FrameSteadyStart::tuned_offset_ns`]).
+    #[must_use]
+    pub fn tuned_offset_ns(&self) -> i64 {
+        self.tuner.offset_ns()
+    }
+
+    /// The offset of a grid-released frame's start: the set one plus the tuned one when it is on.
+    fn effective_start_offset_ns(&self) -> i64 {
+        let tuned = if self.auto_offset {
+            self.tuner.offset_ns()
+        } else {
+            0
+        };
+        self.start_offset_ns
+            .saturating_add(tuned)
+            .clamp(-MAX_START_OFFSET_NS, MAX_START_OFFSET_NS)
     }
 
     /// A function that reads the calling thread's scheduler counters ([`SchedSample`]); the trace
@@ -1798,7 +1910,11 @@ impl DisplayPacer {
             return slept(self.ticks.wait_for_delivered(bound, timeout));
         };
         // A frame released on the grid starts `start_offset_ns` off its tick's due time.
-        let offset = if self.grid { self.start_offset_ns } else { 0 };
+        let offset = if self.grid {
+            self.effective_start_offset_ns()
+        } else {
+            0
+        };
         let shifted = |at: u64| at.saturating_add_signed(offset);
         let due = shifted(due);
         let started = Instant::now();
@@ -1941,6 +2057,17 @@ impl DisplayPacer {
             PacingCost::Work => cost.saturating_sub(swapchain_wait),
             PacingCost::Frame => cost,
         };
+        let nanos = |d: Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
+        // The frame that just ended started on the release kept in `last_wait`.
+        let started_on_grid = self.last_wait.release == Some(PacingRelease::Grid);
+        if self.auto_offset
+            && started_on_grid
+            && settings.cost == PacingCost::Work
+            && let Some(period) = self.model.period_ns()
+        {
+            self.tuner
+                .frame(nanos(swapchain_wait), self.model.stats().late, period);
+        }
         self.last_release = None;
         self.last_delivered = None;
         self.last_woke = None;
@@ -1964,7 +2091,6 @@ impl DisplayPacer {
             PacingMode::Auto => None,
             PacingMode::Interval(interval) => Some(interval),
         };
-        let nanos = |d: Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
         self.model.set_probe(settings.cost == PacingCost::Work);
         self.model.set_late_start(settings.cost == PacingCost::Work);
         self.model.set_queue_drain(settings.cost == PacingCost::Work);

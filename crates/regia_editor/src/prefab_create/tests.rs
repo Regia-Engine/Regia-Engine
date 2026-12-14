@@ -555,3 +555,190 @@ fn entity_references_follow_the_members_through_create_undo_and_redo() {
     check_instance(world, "redo");
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// The guid binding of `name` in `player`'s sequence binding table.
+fn bound_guid(world: &World, player: Entity, name: &str) -> Option<Guid> {
+    match world
+        .get::<regia_framework::sequencer::SequenceBindings>(player)?
+        .get(name)?
+    {
+        regia_framework::sequencer::Binding::Guid(guid) => Some(guid),
+        regia_framework::sequencer::Binding::Entity(_) => None,
+    }
+}
+
+/// PFB-02 (KI-ED-032): a sequence binding that names a member by guid names the member's entity
+/// in the instance afterwards (the instance-derived guid), in the open table and in a closed
+/// level file and a render job; the open level's own file is left to the level save. The saved
+/// level's instance spawns that guid again, so the binding survives save and reload. The rewrite
+/// is part of the Create prefab undo step: undo restores the table and the files, redo rewrites
+/// them again.
+#[test]
+fn create_prefab_moves_guid_bindings_to_the_instance_and_they_survive_reload() {
+    use regia_framework::sequencer::{Binding, SequenceBindings};
+    let (mut app, dir) = app_with_project("prefab-create-binding-guids");
+    let world = app.world_mut();
+    build_level(world);
+    let crate_entity = by_guid(world, CRATE);
+    let outside = Guid::from_u128(BARREL);
+    let player = world
+        .spawn((
+            Name::new("Cutscene"),
+            SequenceBindings::default()
+                .with("hero", Binding::Guid(Guid::from_u128(CRATE)))
+                .with("lid", Binding::Guid(Guid::from_u128(LID)))
+                .with("barrel", Binding::Guid(outside)),
+        ))
+        .id();
+    // The open level's file on disk, a closed level and a render job that bind the member.
+    let open_path = dir.join("assets/main.level.ron");
+    let closed_path = dir.join("assets/other.level.ron");
+    let job_path = dir.join("assets/shot.render_job.ron");
+    let crate_text = format!("(binding: Guid(\"{}\"))\n", Guid::from_u128(CRATE));
+    for path in [&open_path, &closed_path, &job_path] {
+        std::fs::write(path, &crate_text).expect("write binding file");
+    }
+    world.resource_mut::<OpenLevel>().path = Some(open_path.clone());
+    let depth_before = world.resource::<UndoStack>().undo_depth();
+
+    let created =
+        create_prefab(world, &[crate_entity], &dir.join("assets/props/crate.prefab.ron")).expect("created");
+    assert_eq!(created.undo_depth, depth_before + 1, "one undo step");
+    let instance_guid = world
+        .get::<EntityGuid>(created.instance)
+        .expect("instance guid")
+        .0;
+    let hero = regia_scene::prefab::derived_guid(instance_guid, CRATE);
+    let lid = regia_scene::prefab::derived_guid(instance_guid, LID);
+    let check_created = |world: &mut World, what: &str| {
+        assert_eq!(bound_guid(world, player, "hero"), Some(hero), "{what}: hero");
+        assert_eq!(bound_guid(world, player, "lid"), Some(lid), "{what}: lid");
+        assert_eq!(
+            bound_guid(world, player, "barrel"),
+            Some(outside),
+            "{what}: outside kept"
+        );
+        let internal_crate = internal(world, instance_guid, CRATE);
+        assert_eq!(
+            crate::seq_tracks::resolve_binding(world, player, "hero"),
+            Some(internal_crate),
+            "{what}: the binding resolves to the instance's Crate"
+        );
+        let moved = format!("(binding: Guid(\"{hero}\"))\n");
+        for path in [&closed_path, &job_path] {
+            assert_eq!(
+                std::fs::read_to_string(path).expect("read"),
+                moved,
+                "{what}: {}",
+                path.display()
+            );
+        }
+        assert_eq!(
+            std::fs::read_to_string(&open_path).expect("read"),
+            crate_text,
+            "{what}: the open level's file is written by the level save"
+        );
+    };
+    check_created(world, "create");
+
+    // Save and reload: the saved instance record spawns the same derived guids.
+    let saved = SceneFile::from_ron_str(&level_bytes(world, &dir, "saved")).expect("level parses");
+    let record = saved
+        .entities
+        .iter()
+        .find(|e| e.prefab_instance.is_some())
+        .expect("an instance record");
+    assert_eq!(record.guid, instance_guid);
+    let prefab_path = dir.join("assets/props/crate.prefab.ron");
+    let prefab_file = SceneFile::from_ron_str(&std::fs::read_to_string(&prefab_path).expect("prefab text"))
+        .expect("parses");
+    let mut runtime = App::new();
+    runtime.add_plugins(regia_scene::ScenePlugin);
+    let registry = runtime.world().resource::<AppTypeRegistry>().clone();
+    let template =
+        PrefabTemplate::from_scene_file(created.asset, &prefab_file, &registry.read()).expect("bake");
+    runtime
+        .world_mut()
+        .resource_mut::<PrefabLibrary>()
+        .insert(template);
+    runtime
+        .world_mut()
+        .spawn_prefab(
+            created.asset,
+            Some(Transform::default()),
+            &SpawnOptions::default(),
+            record.guid,
+        )
+        .expect("reload spawn");
+    let reloaded =
+        hierarchy_ops::guid_entity(runtime.world(), hero).expect("the bound guid exists after reload");
+    assert_eq!(
+        runtime.world().get::<Name>(reloaded).map(Name::as_str),
+        Some("Crate")
+    );
+
+    assert!(undo_world(world), "undo");
+    assert_eq!(bound_guid(world, player, "hero"), Some(Guid::from_u128(CRATE)));
+    assert_eq!(bound_guid(world, player, "lid"), Some(Guid::from_u128(LID)));
+    assert_eq!(
+        crate::seq_tracks::resolve_binding(world, player, "hero"),
+        Some(by_guid(world, CRATE)),
+        "undo: the binding resolves to the restored Crate"
+    );
+    for path in [&open_path, &closed_path, &job_path] {
+        assert_eq!(
+            std::fs::read_to_string(path).expect("read"),
+            crate_text,
+            "undo restores {}",
+            path.display()
+        );
+    }
+    assert!(redo_world(world), "redo");
+    check_created(world, "redo");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_read_only_guid_binding_file_rolls_back_create_without_an_undo_entry() {
+    use regia_framework::sequencer::{Binding, SequenceBindings};
+
+    let (mut app, dir) = app_with_project("prefab-create-binding-readonly");
+    let world = app.world_mut();
+    build_level(world);
+    let member = by_guid(world, CRATE);
+    let guid = Guid::from_u128(CRATE);
+    let player = world
+        .spawn(SequenceBindings::default().with("hero", Binding::Guid(guid)))
+        .id();
+    let before = format!("(binding: Guid(\"{guid}\"))\n");
+    let writable = dir.join("assets/a.level.ron");
+    let readonly = dir.join("assets/z.render_job.ron");
+    for path in [&writable, &readonly] {
+        std::fs::write(path, &before).expect("write binding file");
+    }
+    let permissions = std::fs::metadata(&readonly).expect("metadata").permissions();
+    let mut locked = permissions.clone();
+    locked.set_readonly(true);
+    std::fs::set_permissions(&readonly, locked).expect("make binding file read-only");
+    let depth = world.resource::<UndoStack>().undo_depth();
+    let path = dir.join("assets/props/crate.prefab.ron");
+
+    let result = create_prefab(world, &[member], &path);
+    std::fs::set_permissions(&readonly, permissions).expect("restore binding file permissions");
+
+    assert!(matches!(result, Err(CreatePrefabError::RefsIo(_))));
+    assert_eq!(world.resource::<UndoStack>().undo_depth(), depth);
+    assert_eq!(bound_guid(world, player, "hero"), Some(guid));
+    let restored = by_guid(world, CRATE);
+    assert_eq!(
+        crate::seq_tracks::resolve_binding(world, player, "hero"),
+        Some(restored)
+    );
+    assert!(world.get::<PrefabLink>(restored).is_none());
+    assert!(world.query::<&PrefabInstance>().iter(world).next().is_none());
+    for path in [&writable, &readonly] {
+        assert_eq!(std::fs::read_to_string(path).expect("read binding file"), before);
+    }
+    assert!(path.is_file(), "the authored prefab stays after the refusal");
+    std::fs::remove_dir_all(dir).expect("remove fixture");
+}

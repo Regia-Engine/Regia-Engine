@@ -334,3 +334,77 @@ fn extended_keys_cover_the_number_row_and_punctuation() {
         Some(KeyCode::new("BracketRight"))
     );
 }
+
+/// `book/COVERAGE.md` records the ADR-10238 layout presets (`colemak_dh`, `azerty_be`,
+/// `azerty_afnor`) alongside `extended_keys`, `by_kind.triangle`, and the bidi delete jump in an
+/// appended row (ADR-10238, ADR-13967).
+#[test]
+fn coverage_index_names_the_adr_10238_layouts() {
+    let manifest = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let root = manifest
+        .parent()
+        .and_then(|dir| dir.parent())
+        .expect("workspace root");
+    let coverage = std::fs::read_to_string(root.join("book/COVERAGE.md")).expect("read book/COVERAGE.md");
+    let required = [
+        "colemak_dh",
+        "azerty_be",
+        "azerty_afnor",
+        "ADR-10238",
+        "extended_keys",
+        "by_kind.triangle",
+        "delete_jumps_at_bidi_boundary",
+    ];
+    let missing: Vec<&str> = required
+        .into_iter()
+        .filter(|token| !coverage.contains(token))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "book/COVERAGE.md has no ADR-10238 row; missing {missing:?}"
+    );
+    let row = coverage
+        .lines()
+        .find(|line| line.starts_with('|') && line.contains("ADR-10238"))
+        .expect("book/COVERAGE.md must have a table row naming ADR-10238");
+    let row_missing: Vec<&str> = required
+        .into_iter()
+        .filter(|token| !row.contains(token))
+        .collect();
+    assert!(
+        row_missing.is_empty(),
+        "ADR-10238 row in book/COVERAGE.md is missing {row_missing:?}"
+    );
+}
+
+/// Extract the trimmed body of a `## <heading>` section from a markdown release fragment.
+fn markdown_section<'a>(doc: &'a str, heading: &str) -> &'a str {
+    let needle = format!("## {heading}");
+    let start = doc
+        .find(&needle)
+        .unwrap_or_else(|| panic!("missing heading `{needle}`"))
+        + needle.len();
+    let rest = &doc[start..];
+    let end = rest.find("\n## ").unwrap_or(rest.len());
+    rest[..end].trim()
+}
+
+/// The ADR-10238 follow-up release fragment keeps `- None.` across its sections so release-notes
+/// generation emits no duplicate or non-product bullets (ADR-13967).
+#[test]
+fn adr_10238_followup_release_fragment_has_none_sections() {
+    let manifest = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let root = manifest
+        .parent()
+        .and_then(|dir| dir.parent())
+        .expect("workspace root");
+    let path = root.join("docs/releases/v0.1.28-v08-ki-ui-text-input-review-g.md");
+    let fragment = std::fs::read_to_string(&path).expect("read release fragment");
+    for heading in ["New", "Changed", "Fixed", "Upgrade", "Known issues"] {
+        let body = markdown_section(&fragment, heading);
+        assert_eq!(
+            body, "- None.",
+            "section `## {heading}` must be `- None.`, got:\n{body}"
+        );
+    }
+}

@@ -916,6 +916,84 @@ pub fn analytic_sky(view_dir: [f32; 3]) -> [f32; 3] {
     }
 }
 
+/// Analytic sky gradient and ambient illuminance (lux) for a level's atmosphere preset and ground
+/// haze without running the atmosphere LUT passes (ADR-10191, ADR-13685).
+///
+/// `sun_travel_dir` is the light's travel direction (pointing downward for a sun above the
+/// horizon). Clear Earth matches [`analytic_sky`] scaled by [`crate::SKY_IBL_SCALE`]; Mars tints
+/// the gradient toward butterscotch dust derived from [`AtmosphereParameters::mars`]; Airless
+/// returns a black sky with sunlit ground bounce only.
+#[must_use]
+pub fn atmosphere_preview_sky(
+    preset: AtmospherePreset,
+    haze_density: f32,
+    haze_scale_height_m: f32,
+    sun_travel_dir: [f32; 3],
+) -> (crate::StudioGradient, f32) {
+    let dir = normalize(sun_travel_dir);
+    let sun_elev = (-dir[1]).clamp(0.0, 1.0);
+    let density = if haze_density.is_finite() {
+        haze_density.max(0.0)
+    } else {
+        0.0
+    };
+    let scale_h = if haze_scale_height_m.is_finite() {
+        haze_scale_height_m.max(1.0)
+    } else {
+        120.0
+    };
+    let haze_t = (1.0 - (-density * scale_h * 1.5).exp()).clamp(0.0, 1.0);
+    let params = AtmosphereParameters::from_preset(preset);
+    let scale = |c: [f32; 3], k: f32| [c[0] * k, c[1] * k, c[2] * k];
+    match preset {
+        AtmospherePreset::Airless => {
+            let ground = scale(params.ground_albedo, sun_elev * 0.25 * crate::SKY_IBL_SCALE);
+            (
+                crate::StudioGradient {
+                    zenith: [0.0; 3],
+                    horizon: [0.0; 3],
+                    ground,
+                    falloff: 0.5,
+                },
+                0.0,
+            )
+        }
+        AtmospherePreset::Mars => {
+            let elev_scale = 0.25 + 0.75 * sun_elev;
+            let dust = [0.88, 0.72, 0.58];
+            let zenith = lerp3([0.42, 0.27, 0.17], dust, haze_t * 0.35);
+            let horizon = lerp3([0.78, 0.58, 0.42], dust, haze_t * 0.65);
+            let ground = [0.24, 0.13, 0.07];
+            let k = elev_scale * crate::SKY_IBL_SCALE;
+            (
+                crate::StudioGradient {
+                    zenith: scale(zenith, k),
+                    horizon: scale(horizon, k),
+                    ground: scale(ground, k),
+                    falloff: 0.5,
+                },
+                5_200.0 * elev_scale * (1.0 - 0.15 * haze_t),
+            )
+        }
+        AtmospherePreset::Earth => {
+            let veil = [0.85, 0.84, 0.82];
+            let zenith = lerp3([0.15, 0.25, 0.55], veil, haze_t * 0.35);
+            let horizon = lerp3([0.78, 0.85, 0.95], veil, haze_t * 0.65);
+            let ground = [0.12, 0.10, 0.08];
+            let k = crate::SKY_IBL_SCALE;
+            (
+                crate::StudioGradient {
+                    zenith: scale(zenith, k),
+                    horizon: scale(horizon, k),
+                    ground: scale(ground, k),
+                    falloff: 0.5,
+                },
+                12_000.0 * (1.0 - 0.2 * haze_t),
+            )
+        }
+    }
+}
+
 /// Exposure + AgX + the engine's `pow(1/2.2)` encode, as 8-bit RGBA.
 #[must_use]
 pub fn display_radiance(radiance: [f32; 3], exposure_ev: f32) -> [u8; 4] {
@@ -2625,5 +2703,32 @@ mod tests {
             .filter_map(|rest| rest.split(';').next()?.trim().parse().ok())
             .collect();
         assert_eq!(returns, AERIAL_CLOUD_STEPS);
+    }
+
+    /// KI-ED-052 (ADR-10191, ADR-13685): `atmosphere_preview_sky` returns valid gradients for
+    /// Earth, hazy Earth, Mars and Airless without building LUTs.
+    #[test]
+    fn atmosphere_preview_sky_matches_planet_presets_and_haze() {
+        let sun = [0.3, -0.8, -0.5];
+        let (earth, earth_lux) = atmosphere_preview_sky(AtmospherePreset::Earth, 0.0, 120.0, sun);
+        earth.validate().expect("clear Earth gradient");
+        assert!(earth.zenith[2] > earth.zenith[0], "Earth zenith is blue");
+        assert_eq!(earth_lux, 12_000.0);
+
+        let (hazy, hazy_lux) = atmosphere_preview_sky(AtmospherePreset::Earth, 0.01, 120.0, sun);
+        hazy.validate().expect("hazy Earth gradient");
+        assert!(hazy.zenith[0] > earth.zenith[0], "haze lifts Earth zenith red");
+        assert!(hazy_lux < earth_lux);
+
+        let (mars, mars_lux) = atmosphere_preview_sky(AtmospherePreset::Mars, 0.0, 120.0, sun);
+        mars.validate().expect("Mars gradient");
+        assert!(mars.horizon[0] > mars.horizon[2], "Mars horizon is butterscotch");
+        assert!(mars_lux < earth_lux && mars_lux > 0.0);
+
+        let (airless, airless_lux) = atmosphere_preview_sky(AtmospherePreset::Airless, 0.0, 120.0, sun);
+        airless.validate().expect("Airless gradient");
+        assert_eq!(airless.zenith, [0.0; 3]);
+        assert_eq!(airless.horizon, [0.0; 3]);
+        assert_eq!(airless_lux, 0.0);
     }
 }

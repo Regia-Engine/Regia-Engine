@@ -258,6 +258,9 @@ pub struct WaterFrameStats {
     /// into a private target of `gpu_ms_pixels` pixels with the frame's depth bound, so it costs
     /// the water alone (no scene copy, so a composite tier is timed as a blend).
     pub gpu_ms: f32,
+    /// GPU time of the water's own render pass inside the frame renderer (ms; 0 when frame GPU
+    /// timing is off or no water drew; ADR-11579).
+    pub frame_gpu_ms: f32,
     /// Pixels of the target the last timed draw covered (the viewport clamped to 2048 per side).
     pub gpu_ms_pixels: u32,
     /// Timed draws so far.
@@ -956,26 +959,43 @@ fn ring_cull_reach(ocean: &FftOcean, size: u32, seconds: f64) -> (f32, f32) {
     ocean_reach(ocean, size, seconds)
 }
 
-/// Whether `eye` is under `body`'s plane, and the surface height there.
+/// Whether `eye` is under `body`'s level surface (plane or outline lake), and the surface height
+/// there.
 ///
-/// An eye outside the rectangle widened by the shift bound, or above the rise bound, is not
-/// under water and does not build an ocean frame. An eye that might be under samples the surface.
+/// An eye outside the bounds widened by the shift bound, or above the rise bound, is not under
+/// water and does not build an ocean frame. An eye that might be under samples the surface.
 fn plane_eye_under(body: &WaterBody, eye: [f32; 3], clock: &WaterClock) -> Option<f32> {
-    let WaterShape::Plane {
-        center, half_extent, ..
-    } = &body.shape
-    else {
-        return None;
-    };
-    let (rise, shift) = plane_query_reach(body, clock);
-    let pad = 1.0e-3;
-    let outside = (eye[0] - center[0]).abs() > half_extent[0] + shift + pad
-        || (eye[2] - center[2]).abs() > half_extent[1] + shift + pad;
-    if outside || eye[1] >= center[1] + rise + pad {
-        return None;
+    match &body.shape {
+        WaterShape::Plane {
+            center, half_extent, ..
+        } => {
+            let (rise, shift) = plane_query_reach(body, clock);
+            let pad = 1.0e-3;
+            let outside = (eye[0] - center[0]).abs() > half_extent[0] + shift + pad
+                || (eye[2] - center[2]).abs() > half_extent[1] + shift + pad;
+            if outside || eye[1] >= center[1] + rise + pad {
+                return None;
+            }
+            let height = body.surface(eye[0], eye[2], clock)?.height;
+            (height.is_finite() && eye[1] < height).then_some(height)
+        }
+        WaterShape::Outline {
+            level,
+            outline,
+            holes,
+            ..
+        } => {
+            if !(level.is_finite() && eye[1] < *level) {
+                return None;
+            }
+            let [lo_x, lo_z, hi_x, hi_z] = super::outline::outline_bounds_xz(outline)?;
+            if eye[0] < lo_x || eye[0] > hi_x || eye[2] < lo_z || eye[2] > hi_z {
+                return None;
+            }
+            super::outline::contains(outline, holes, eye[0], eye[2]).then_some(*level)
+        }
+        WaterShape::Ribbon { .. } => None,
     }
-    let height = body.surface(eye[0], eye[2], clock)?.height;
-    (height.is_finite() && eye[1] < height).then_some(height)
 }
 
 /// Upper bound on the height and the horizontal shift [`WaterBody::surface`] can answer, without
@@ -1782,12 +1802,17 @@ impl WaterGpu {
             }
             match underwater {
                 Some((s, _)) if s == *slot => shafts = Some((c.shaft_steps, c.shaft_accumulate, None)),
-                // Seen from above (ADR-3251, opt in): the first plane below the eye that asks.
+                // Seen from above (ADR-3251, opt in): the first level body below the eye that asks.
                 None if shafts.is_none() && c.shafts_from_above => {
-                    if let WaterShape::Plane { center, .. } = &body.shape
-                        && center[1] < camera.eye[1]
+                    let level = match &body.shape {
+                        WaterShape::Plane { center, .. } => Some(center[1]),
+                        WaterShape::Outline { level, .. } => Some(*level),
+                        WaterShape::Ribbon { .. } => None,
+                    };
+                    if let Some(level) = level
+                        && level < camera.eye[1]
                     {
-                        shafts = Some((c.shaft_steps, c.shaft_accumulate, Some((*slot, center[1]))));
+                        shafts = Some((c.shaft_steps, c.shaft_accumulate, Some((*slot, level))));
                     }
                 }
                 _ => {}
@@ -2030,7 +2055,7 @@ impl WaterGpu {
 
     fn plane_flow(body: &WaterBody) -> [f32; 2] {
         match &body.shape {
-            WaterShape::Plane { flow, .. } => *flow,
+            WaterShape::Plane { flow, .. } | WaterShape::Outline { flow, .. } => *flow,
             WaterShape::Ribbon { .. } => [0.0, 0.0],
         }
     }
@@ -2369,7 +2394,7 @@ impl WaterGpu {
         // The authored bodies: an ocean plane answers its FFT surface, not the drawn stand-in.
         self.source.iter().zip(&self.slots).find_map(|(body, slot)| {
             let slot = (*slot)?;
-            if !matches!(body.shape, WaterShape::Plane { .. }) {
+            if !matches!(body.shape, WaterShape::Plane { .. } | WaterShape::Outline { .. }) {
                 return None;
             }
             let height = plane_eye_under(body, eye, &self.clock)?;
@@ -2389,7 +2414,7 @@ impl WaterGpu {
                 let (Some(slot), Some(field)) = (slot, field) else {
                     continue;
                 };
-                if !matches!(body.shape, WaterShape::Plane { .. }) {
+                if !matches!(body.shape, WaterShape::Plane { .. } | WaterShape::Outline { .. }) {
                     continue;
                 }
                 let layer = match layers.iter().position(|f| Arc::ptr_eq(f, field)) {
@@ -2990,6 +3015,14 @@ impl WaterRenderer {
         })
     }
 
+    /// Records the latest GPU duration (ms) of the water's own pass inside the frame renderer
+    /// ([`regia_render::GpuTimings::water_ms`], ADR-11579), reported in `water.state`.
+    pub fn set_frame_gpu_ms(&self, ms: f32) {
+        if let Ok(mut gpu) = self.gpu.lock() {
+            gpu.stats.frame_gpu_ms = if ms.is_finite() && ms >= 0.0 { ms } else { 0.0 };
+        }
+    }
+
     /// The translucent layer to install on the frame renderer.
     #[must_use]
     pub fn layer(&self) -> Arc<dyn TranslucentLayer> {
@@ -3104,6 +3137,10 @@ impl TranslucentLayer for WaterLayer {
         if let Ok(mut gpu) = self.gpu.lock() {
             gpu.receive.take(shadows);
         }
+    }
+
+    fn is_water_pass(&self) -> bool {
+        self.gpu.lock().is_ok_and(|gpu| gpu.armed)
     }
 }
 

@@ -72,7 +72,8 @@ pub fn cooked_kind(type_path: &str) -> &'static str {
         "regia_asset::CookedModel"
         | "regia_asset::LodGroup"
         | "regia_asset::PrefabSocketSet"
-        | regia_asset::PREFAB_INSTANCES_TYPE_PATH => "model",
+        | regia_asset::PREFAB_INSTANCES_TYPE_PATH
+        | regia_asset::MODEL_PREFAB_TYPE_PATH => "model",
         "regia_animation::Skeleton" => "skeleton",
         "regia_animation::AnimationClip" => "clip",
         "regia_asset::Heightfield"
@@ -1329,6 +1330,7 @@ mod tests {
             profile_name: "server".into(),
             profile: crate::commands::package::Profile::Shipping,
             dry_run: true,
+            no_content: false,
             project: p.0.clone(),
             out: Some(out.clone()),
             steam: false,
@@ -1350,6 +1352,7 @@ mod tests {
             sim: false,
             device: None,
             sign: false,
+            skip_wasm_opt: false,
         };
         let report = build_profile::dry_run(&p.0, &server_profile(), &args).expect("report");
         assert!(report.contains("levels/main.level.ron"), "{report}");

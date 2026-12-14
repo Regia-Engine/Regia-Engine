@@ -73,6 +73,7 @@ pub const COVERED_ELSEWHERE: &[&str] = &[
     "provenance-policy",
     "save",
     "saved-searches",
+    "render-layers",
     "session",
     "validation",
     "viewport-snap",
@@ -82,6 +83,8 @@ pub const COVERED_ELSEWHERE: &[&str] = &[
     "launch-profiles",
     "node-tracks",
     "key-track",
+    // ADR-11454: crates/regia_cli/tests/format_corpus.rs.
+    "web-package",
     "source-lint",
     "release-chunks",
     // ADR-8890: crates/regia_net/tests/format_corpus.rs.
@@ -273,6 +276,8 @@ pub const BINARY_VERSION: &[(&str, usize, usize)] = &[
     ("prefab-instances", 0, 1),
     // ADR-13214: the cooked model (postcard, `version` first: one varint byte).
     ("cooked-model", 0, 1),
+    // ADR-12509 (5): the cooked model prefab (postcard, `format_version` first: one varint byte at v1).
+    ("model-prefab", 0, 1),
     // ADR-9070: the `.regiatrace` header (`RGTR` and a little-endian u32).
     ("regiatrace", 4, 4),
     // ADR-8112: the cooked `<map>.meshlayers` (`RGML`, then the header's postcard varint version: one byte at v1).
@@ -287,6 +292,8 @@ pub const BINARY_VERSION: &[(&str, usize, usize)] = &[
     ("detlog", 16, 4),
     // ADR-10494: the `.fgiv` header (`FGIV` and a little-endian u32).
     ("baked-gi", 4, 4),
+    // ADR-10974: the `.plantdyn.bin` header (`RPDY` and a little-endian u32).
+    ("plantdyn-bin", 4, 4),
 ];
 
 /// JSON formats whose version key is named after the format rather than `version` / `format_version`

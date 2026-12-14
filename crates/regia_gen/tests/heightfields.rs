@@ -358,3 +358,29 @@ fn grid_heightfield_is_the_same_type() {
     };
     assert_eq!(cooked.samples.len(), 4);
 }
+
+/// Review (ADR-10620): `TerrainRectExport` is a cooked 16-bit heightfield plus extents.
+/// `TerrainMap::new` takes that heightfield; `TerrainMap::from_heights` takes metre `f32`
+/// samples and does not take `world_depth`. The struct docs and the book page must name
+/// `TerrainMap::new`.
+#[test]
+fn terrain_rect_export_docs_name_terrain_map_new() {
+    let src = include_str!("../src/heightfield.rs");
+    let book = include_str!("../../../book/agents/gen-textures.md");
+    assert!(
+        !src.contains("from_heights"),
+        "heightfield.rs points TerrainRectExport at TerrainMap::from_heights"
+    );
+    assert!(
+        src.contains("TerrainMap::new"),
+        "heightfield.rs must name TerrainMap::new as the constructor for the export"
+    );
+    assert!(
+        !book.contains("from_heights"),
+        "book/agents/gen-textures.md points terrain_rect at TerrainMap::from_heights"
+    );
+    assert!(
+        book.contains("TerrainMap::new"),
+        "book/agents/gen-textures.md must name TerrainMap::new"
+    );
+}

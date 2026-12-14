@@ -5,7 +5,7 @@ members = ["crates/*", "xtask", "samples/*", "samples/*/android"]
 exclude = ["crates/regia_templates/templates", "vendor/lewton", "vendor/kira", "extensions/hello_panel", "vendor/naga", "vendor/wgpu-hal", "vendor/gilrs"]
 
 [workspace.package]
-version = "0.8.3"
+version = "0.9.0"
 edition = "2024"
 rust-version = "1.98"
 license = "MPL-2.0"
@@ -60,6 +60,9 @@ regia_procgen = { path = "crates/regia_procgen" }
 regia_gen = { path = "crates/regia_gen" }
 # Lockstep simulation kit: libm-pinned math, tick constants, FTZ/DAZ guard (ADR-8012 A-4/A-5, ADR-8013).
 regia_detsim = { path = "crates/regia_detsim" }
+# The deterministic physics core: Strict/Fast modes, the DetMath providers, the lockstep math, FTZ/DAZ guard,
+# state codec and state hash (ADR-14144); regia_detsim re-exports its math, float, fpu and state modules.
+regia_phys_core = { path = "crates/regia_phys_core" }
 # GPU-free, ECS-free world geometry for lockstep sims: Stage A compat, the meshlayers formats (spec 121, ADR-8050,
 # ADR-8112); the deterministic tunnel layer reads it (ADR-8195).
 regia_world_geom = { path = "crates/regia_world_geom" }
@@ -71,6 +74,7 @@ regia = { path = "crates/regia" }
 regia_dylib = { path = "crates/regia_dylib" }
 regia_editor = { path = "crates/regia_editor" }
 regia_cli = { path = "crates/regia_cli" }
+regia_project_upgrade = { path = "crates/regia_project_upgrade" }
 regia_release_chunks = { path = "crates/regia_release_chunks" }
 regia_templates = { path = "crates/regia_templates" }
 regia_test_utils = { path = "crates/regia_test_utils" }
@@ -107,6 +111,12 @@ lyon = "1.0.19"
 uuid = { version = "1.27", features = ["v4", "serde"] }
 blake3 = "1.8"
 snow = { version = "0.10.3", default-features = false, features = ["use-chacha20poly1305", "use-blake2", "use-curve25519", "use-getrandom"] }
+# Sealed paks (ADR-13430): ChaCha20-Poly1305 AEAD; no default features (no getrandom, no alloc).
+chacha20poly1305 = { version = "0.11.0", default-features = false }
+# `alloc` for wiping key text held in a `String`.
+zeroize = { version = "1.9", default-features = false, features = ["alloc"] }
+# Content key generation (ADR-13430): OS random source.
+getrandom = { version = "0.3", default-features = false }
 semver = "1.0"   # extension manifests: version ranges (specs/57, ADR-1669)
 smallvec = { version = "1.16", features = ["serde", "union", "const_generics"] }
 parking_lot = "0.12"
@@ -220,6 +230,9 @@ wasm-bindgen = "=0.2.129"
 wasm-bindgen-futures = "0.4.79"
 js-sys = "0.3.106"
 web-sys = "0.3.106"
+# The browser `Instant` behind `regia_core::clock` (wasm32 only; natively it is `std::time::Instant`). Already
+# in the graph through winit/quinn; MIT OR Apache-2.0, pure Rust (spec 141 § 4, ADR-11334).
+web-time = "1.1.0"
 naga_oil = "0.23"
 # Patched copy through [patch.crates-io] below (ADR-10117), so wgpu-hal uses it too.
 naga = "30"
@@ -394,6 +407,12 @@ lto = "fat"
 codegen-units = 1
 panic = "abort"
 strip = "debuginfo"
+
+# The browser games' threaded artifact (spec 141 § 4, ADR-11413): the same settings as `web-release` in its own
+# output directory, so the shared-memory build (atomics, rebuilt std) never overwrites or reuses the single
+# build's artifacts in the one target directory. `regia_web_jobs::recipe` holds the flags.
+[profile.web-release-threaded]
+inherits = "web-release"
 
 [profile.shipping]
 inherits = "release"

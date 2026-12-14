@@ -85,3 +85,13 @@ Error codes (in `error.data.code`):
 Verify a change in a running game the way the runtime sees it: load the file as above and drop a body on one layer
 onto a collider on the other (`crates/regia_editor/tests/physics_matrix.rs` does exactly this), or ask
 `physics.raycast` from a layer.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+editor.physics_layers_edit {"edits": [{}]}
+editor.physics_layers_get
+```

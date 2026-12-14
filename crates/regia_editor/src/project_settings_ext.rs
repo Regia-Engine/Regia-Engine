@@ -598,6 +598,12 @@ pub fn extended_sections(ui: &mut egui::Ui, state: &mut ProjectSettingsState, ro
     .show(ui, |ui| {
         crate::physics_matrix::matrix_section(ui, root, &mut state.physics_undo)
     });
+    egui::CollapsingHeader::new(tr!(
+        "ed-project-settings-ext-render-layers-config-render-layers-ron",
+        "Render layers (config/render_layers.ron)"
+    ))
+    .id_salt("project_settings_render_layers")
+    .show(ui, |ui| crate::render_layers::section(ui, root));
 }
 
 /// The text boxes of the input-map editor (kept in egui memory between frames).
@@ -613,6 +619,9 @@ struct InputDraft {
     context: String,
     bind_action: String,
     input: String,
+    plan: Option<std::sync::Arc<regia_input::BindPlan>>,
+    snapshot: std::sync::Arc<str>,
+    plan_input: String,
 }
 
 impl InputDraft {
@@ -630,6 +639,83 @@ impl InputDraft {
     }
 }
 
+/// Plans replacing `action`'s binding on the device class of `input` (keyboard and mouse, or
+/// gamepad), the same slot a captured runtime bind uses: Replace removes only that slot's
+/// bindings and keeps the action's bindings on the other device. The new source keeps the
+/// modifiers and triggers of the action's binding on the same device.
+fn project_bind_plan(
+    config: &regia_input::InputConfig,
+    context: &str,
+    action: &str,
+    input: regia_input::InputSource,
+) -> Result<regia_input::BindPlan, regia_input::BindPlanError> {
+    let slot = if input.class() == regia_input::DeviceClass::Gamepad {
+        regia_input::RebindSlot::Gamepad
+    } else {
+        regia_input::RebindSlot::KeyboardMouse
+    };
+    let mut binding = config
+        .contexts
+        .get(context)
+        .and_then(|ctx| {
+            ctx.bindings
+                .iter()
+                .find(|b| b.action == action && slot.holds(&b.input))
+        })
+        .cloned()
+        .unwrap_or_else(|| regia_input::Binding::new(action, input.clone()));
+    binding.input = input;
+    regia_input::plan_bind(
+        config,
+        context,
+        action,
+        slot,
+        vec![binding],
+        &regia_input::BindPolicy::default(),
+    )
+}
+
+/// The editor's home-row shift of `context`: every action whose keys all move one column. An
+/// action with a key on the row edge the shift moves toward (Pause on `KeyP` for a right shift)
+/// keeps its keys instead of refusing the whole shift with `rebind_shift_edge`. An action that
+/// would move onto a key a kept action holds (Use on `KeyL` while Chat keeps `Semicolon`) is kept
+/// too, and so, in turn, is every action that would then move onto its key, so the shift never
+/// writes two actions onto one key (`rebind_shift_clash`).
+fn home_row_shift_edit(config: &regia_input::InputConfig, context: &str, right: bool) -> InputEdit {
+    let names: std::collections::BTreeSet<&str> = config
+        .contexts
+        .get(context)
+        .map(|ctx| {
+            ctx.bindings
+                .iter()
+                .map(|b| b.action.as_str())
+                .filter(|action| !regia_input::is_chord_helper(action))
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut actions: Vec<String> = names
+        .into_iter()
+        .map(str::to_owned)
+        // A solo trial only checks row edges: its clash list would count the action's neighbors
+        // as kept, but they move with it.
+        .filter(|action| {
+            regia_input::home_row_shift_clashes(config, context, std::slice::from_ref(action), right).is_ok()
+        })
+        .collect();
+    // Each pass keeps the actions that would land on a kept key; keeping them can block the next
+    // action in the row, so repeat until the shift creates no overlap. The set only shrinks.
+    while let Ok(clashes) = regia_input::home_row_shift_clashes(config, context, &actions, right)
+        && !clashes.is_empty()
+    {
+        actions.retain(|action| !clashes.iter().any(|clash| &clash.moved == action));
+    }
+    InputEdit::ShiftHomeRow {
+        context: context.into(),
+        actions,
+        right,
+    }
+}
+
 /// The input maps: actions and contexts with add and remove (written to `config/input.ron` at once).
 fn input_section(ui: &mut egui::Ui, state: &mut ProjectSettingsState, root: &Path) {
     let summary = match input_summary(root) {
@@ -642,6 +728,7 @@ fn input_section(ui: &mut egui::Ui, state: &mut ProjectSettingsState, root: &Pat
     let id = egui::Id::new("project_settings_input_draft");
     let mut draft: InputDraft = ui.data_mut(|d| d.get_temp(id)).unwrap_or_default();
     let mut edits = Vec::new();
+    let mut shift_error = None;
     match &summary {
         None => {
             ui.weak(tr!(
@@ -683,6 +770,29 @@ fn input_section(ui: &mut egui::Ui, state: &mut ProjectSettingsState, root: &Pat
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         context_priority_row(ui, context, &mut edits);
+                    });
+                    ui.horizontal(|ui| {
+                        for (label, right) in [
+                            (
+                                tr!("ed-project-settings-ext-shift-right-esdf", "Shift right (ESDF)"),
+                                true,
+                            ),
+                            (tr!("ed-project-settings-ext-shift-left", "Shift left"), false),
+                        ] {
+                            if ui.button(label).clicked() {
+                                let config = std::fs::read_to_string(root.join("config/input.ron"))
+                                    .map_err(|e| e.to_string())
+                                    .and_then(|text| {
+                                        regia_input::InputConfig::from_ron(&text).map_err(|e| e.to_string())
+                                    });
+                                match config {
+                                    Ok(config) => {
+                                        edits.push(home_row_shift_edit(&config, &context.name, right));
+                                    }
+                                    Err(e) => shift_error = Some(e),
+                                }
+                            }
+                        }
                     });
                     for (index, (action, input)) in context.bindings.iter().enumerate() {
                         ui.horizontal(|ui| {
@@ -759,6 +869,9 @@ fn input_section(ui: &mut egui::Ui, state: &mut ProjectSettingsState, root: &Pat
             }
         }
     }
+    if let Some(error) = shift_error {
+        state.toast = error;
+    }
     ui.horizontal(|ui| {
         ui.label(tr!("ed-project-settings-ext-add-action", "Add action:"));
         ui.add(egui::TextEdit::singleline(&mut draft.action).desired_width(120.0));
@@ -806,6 +919,84 @@ fn input_section(ui: &mut egui::Ui, state: &mut ProjectSettingsState, root: &Pat
             });
         }
     });
+    if ui
+        .button(tr!(
+            "ed-project-settings-ext-plan-replacement-from-fields-above",
+            "Plan replacement from fields above"
+        ))
+        .clicked()
+    {
+        let planned = (|| -> Result<_, String> {
+            let text = std::fs::read_to_string(root.join("config/input.ron")).map_err(|e| e.to_string())?;
+            let config = regia_input::InputConfig::from_ron(&text).map_err(|e| e.to_string())?;
+            let input = ron::from_str(&draft.input).map_err(|e| e.to_string())?;
+            let context = if draft.context.trim().is_empty() {
+                regia_input::GAMEPLAY_CONTEXT
+            } else {
+                draft.context.trim()
+            };
+            let plan = project_bind_plan(&config, context, draft.bind_action.trim(), input)
+                .map_err(|e| e.to_string())?;
+            Ok((plan, text))
+        })();
+        match planned {
+            Ok((plan, text)) => {
+                draft.plan = Some(std::sync::Arc::new(plan));
+                draft.snapshot = text.into();
+                draft.plan_input = draft.input.clone();
+            }
+            Err(e) => state.toast = e,
+        }
+    }
+    if let Some(plan) = draft.plan.clone() {
+        let proposed = plan
+            .bindings()
+            .first()
+            .map(|b| regia_input::source_label(&b.input))
+            .unwrap_or_default();
+        ui.label(tr!(
+            "ed-project-settings-ext-plan-summary",
+            "{ $action }: { $proposed }; conflicts: { $conflicts }",
+            action = plan.action(),
+            proposed = proposed,
+            conflicts = plan.conflicts().join(", ")
+        ));
+        ui.horizontal(|ui| {
+            for (label, choice) in [
+                (
+                    tr!("ed-project-settings-ext-swap", "Swap"),
+                    regia_input::ConflictChoice::Swap,
+                ),
+                (
+                    tr!("ed-project-settings-ext-replace", "Replace"),
+                    regia_input::ConflictChoice::Replace,
+                ),
+                (
+                    tr!("ed-project-settings-ext-cancel", "Cancel"),
+                    regia_input::ConflictChoice::Cancel,
+                ),
+            ] {
+                if ui
+                    .add_enabled(
+                        choice != regia_input::ConflictChoice::Swap || plan.can_swap(),
+                        egui::Button::new(label),
+                    )
+                    .clicked()
+                {
+                    if choice != regia_input::ConflictChoice::Cancel {
+                        edits.push(InputEdit::ResolveBinding {
+                            context: plan.context().into(),
+                            action: plan.action().into(),
+                            input: draft.plan_input.clone(),
+                            choice,
+                            snapshot: draft.snapshot.to_string(),
+                        });
+                    }
+                    draft.plan = None;
+                }
+            }
+        });
+    }
     if !edits.is_empty() {
         state.toast = match edit_input_command(root, &edits) {
             Ok((_, command)) => {
@@ -868,6 +1059,28 @@ pub const ACTION_KINDS: &[&str] = &["Button", "Axis1D", "Axis2D", "Axis3D"];
 /// One edit of `config/input.ron`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InputEdit {
+    /// Resolve a preview against the exact file text; a stale snapshot refuses the write.
+    ResolveBinding {
+        /// Context being edited.
+        context: String,
+        /// Target action.
+        action: String,
+        /// Proposed source as RON.
+        input: String,
+        /// User's choice.
+        choice: regia_input::ConflictChoice,
+        /// File text used for the preview.
+        snapshot: String,
+    },
+    /// Shift a group of physical key bindings one column, preserving mouse/gamepad bindings.
+    ShiftHomeRow {
+        /// Context being edited.
+        context: String,
+        /// Actions in the group.
+        actions: Vec<String>,
+        /// Right for WASD to ESDF; false for its inverse.
+        right: bool,
+    },
     /// Declare an action.
     AddAction {
         /// Its name.
@@ -981,6 +1194,30 @@ pub fn edit_input_command(
 ) -> Result<(InputSummary, InputConfigEdit), InputEditError> {
     let path = root.join("config/input.ron");
     let before_text = std::fs::read_to_string(&path).ok();
+    if !edits.is_empty()
+        && edits.iter().all(|edit| {
+            matches!(
+                edit,
+                InputEdit::ResolveBinding {
+                    choice: regia_input::ConflictChoice::Cancel,
+                    ..
+                }
+            )
+        })
+    {
+        let summary = input_summary(root)
+            .map_err(|e| input_error("input_config_read", e))?
+            .ok_or_else(|| input_error("input_config_read", "no input config to report"))?;
+        return Ok((
+            summary,
+            InputConfigEdit {
+                path,
+                before: before_text.clone(),
+                after: before_text,
+                label: "0".into(),
+            },
+        ));
+    }
     let mut config = match &before_text {
         Some(text) => {
             regia_input::InputConfig::from_ron(text).map_err(|e| input_error("input_config_read", e))?
@@ -995,6 +1232,59 @@ pub fn edit_input_command(
     };
     for edit in edits {
         match edit {
+            InputEdit::ResolveBinding {
+                context,
+                action,
+                input,
+                choice,
+                snapshot,
+            } => {
+                if *choice == regia_input::ConflictChoice::Cancel {
+                    continue;
+                }
+                if before_text.as_deref() != Some(snapshot.as_str()) {
+                    return Err(input_error(
+                        "rebind_stale_plan",
+                        "input file changed since preview",
+                    ));
+                }
+                if regia_input::InputConfig::from_ron(snapshot).ok().as_ref() != Some(&config) {
+                    return Err(input_error(
+                        "rebind_stale_plan",
+                        "earlier edits changed the preview",
+                    ));
+                }
+                let source =
+                    ron::from_str(input).map_err(|e| input_error("bad_input_edit", e.to_string()))?;
+                let plan = project_bind_plan(&config, context, action, source)
+                    .map_err(|e| input_error(e.0, e.to_string()))?;
+                regia_input::apply_planned_bind(
+                    &mut config,
+                    &mut regia_input::InputOverrides::default(),
+                    &plan,
+                    *choice,
+                )
+                .map_err(|e| input_error(e.0, e.to_string()))?;
+            }
+            InputEdit::ShiftHomeRow {
+                context,
+                actions,
+                right,
+            } => {
+                regia_input::shift_home_row(&mut config, context, actions, *right).map_err(|e| {
+                    let clashes = regia_input::home_row_shift_clashes(&config, context, actions, *right)
+                        .unwrap_or_default();
+                    if clashes.is_empty() {
+                        input_error(e.0, e.to_string())
+                    } else {
+                        let pairs: Vec<String> = clashes
+                            .iter()
+                            .map(|c| format!("{} would move onto a key {} keeps", c.moved, c.held_by))
+                            .collect();
+                        input_error(e.0, pairs.join("; "))
+                    }
+                })?;
+            }
             InputEdit::AddAction { name, kind } => {
                 let name = name.trim();
                 if name.is_empty() {
@@ -1120,7 +1410,7 @@ pub fn edit_input_command(
             }
         }
     }
-    validate_bindings(&config).map_err(|e| input_error("bad_input_edit", e))?;
+    validate_bindings(&config).map_err(|e| input_error("bad_input_edit", e.to_string()))?;
     let text = config
         .try_to_ron()
         .map_err(|e| input_error("input_config_write", e.to_string()))?;
@@ -1239,6 +1529,41 @@ fn input_edit_from_json(value: &Value) -> Result<InputEdit, RpcError> {
             })
     };
     match value.get("op").and_then(Value::as_str) {
+        Some("resolve_binding") => {
+            let choice = match text("choice")?.as_str() {
+                "swap" => regia_input::ConflictChoice::Swap,
+                "replace" => regia_input::ConflictChoice::Replace,
+                "cancel" => regia_input::ConflictChoice::Cancel,
+                _ => {
+                    return Err(bad(
+                        "bad_input_edit",
+                        "choice must be swap, replace or cancel",
+                        "",
+                    ));
+                }
+            };
+            Ok(InputEdit::ResolveBinding {
+                context: text("context")?,
+                action: text("action")?,
+                input: text("input")?,
+                choice,
+                snapshot: text("snapshot")?,
+            })
+        }
+        Some("shift_home_row") => {
+            let actions: Vec<String> =
+                serde_json::from_value(value.get("actions").cloned().unwrap_or(Value::Null))
+                    .map_err(|_| bad("bad_input_edit", "actions must be strings", ""))?;
+            let right = value
+                .get("right")
+                .and_then(Value::as_bool)
+                .ok_or_else(|| bad("bad_input_edit", "right must be boolean", ""))?;
+            Ok(InputEdit::ShiftHomeRow {
+                context: text("context")?,
+                actions,
+                right,
+            })
+        }
         Some("add_action") => Ok(InputEdit::AddAction {
             name: text("name")?,
             kind: text("kind")?,
@@ -1324,6 +1649,18 @@ fn project_input_edit(world: &mut World, params: &Value) -> Result<Value, RpcErr
         .iter()
         .map(input_edit_from_json)
         .collect::<Result<Vec<_>, _>>()?;
+    let edits: Vec<_> = edits
+        .into_iter()
+        .filter(|edit| {
+            !matches!(
+                edit,
+                InputEdit::ResolveBinding {
+                    choice: regia_input::ConflictChoice::Cancel,
+                    ..
+                }
+            )
+        })
+        .collect();
     if edits.is_empty() {
         // Nothing to apply: no rewrite (it would drop the file's comments, or create an empty
         // file), and no "0 change(s)" undo step.
@@ -1394,7 +1731,10 @@ pub fn settings_json(state: &ProjectSettingsState, root: &Path) -> Value {
     let input = input_json(root);
     json!({
         "project": project,
-        "settings": state.manifest().map(settings_metadata).unwrap_or_default(),
+        "settings": state
+            .manifest()
+            .map(|table| settings_metadata_in(table, Some(root)))
+            .unwrap_or_default(),
         "platforms": platforms,
         "content": { "base_url": state.content_base_url() },
         "render_profiles": render_profile_names(),
@@ -1415,6 +1755,7 @@ fn input_json(root: &Path) -> Value {
         Err(err) => json!({ "error": err }),
         Ok(Some(s)) => json!({
             "path": s.path.display().to_string(),
+            "snapshot": std::fs::read_to_string(&s.path).ok(),
             "actions": s.actions.iter().map(|(n, k)| json!({ "name": n, "kind": k })).collect::<Vec<_>>(),
             "contexts": s.contexts.iter().map(|c| json!({
                 "name": c.name,
@@ -1450,7 +1791,7 @@ fn project_settings_set(world: &mut World, params: &Value) -> Result<Value, RpcE
     state
         .load(&root)
         .map_err(|e| bad("project_settings_read", e, "check Regia.toml parses"))?;
-    reset_settings(&mut state, params)?;
+    reset_settings(&mut state, params, Some(&root))?;
     if let Some(project) = params.get("project").filter(|v| !v.is_null()) {
         let object = project.as_object().ok_or_else(|| {
             bad(
@@ -1555,6 +1896,14 @@ fn project_settings_set(world: &mut World, params: &Value) -> Result<Value, RpcE
             .write(&mut state)
             .map_err(|error| error.rpc("see book/agents/editor-preferences.md"))?;
     }
+    if let Some(game) = params.get("game").filter(|value| !value.is_null()) {
+        let mut page = crate::creators::GamePage::read(&state)
+            .map_err(|error| error.rpc("see book/agents/editor-preferences.md"))?;
+        page.apply(game)
+            .map_err(|error| error.rpc("see book/agents/editor-preferences.md"))?;
+        page.write(&mut state)
+            .map_err(|error| error.rpc("see book/agents/editor-preferences.md"))?;
+    }
     let blocking: Vec<String> = state
         .manifest()
         .map(problems)
@@ -1608,7 +1957,7 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                 tool: "project_settings_get",
                 description: "The open project's settings as the Project Settings panel shows them: name, id, version, build number, organization, default level (with the project's levels), platform targets with their quality presets (render_profile), the input maps of config/input.ron (this call does not write them; editor.project_input_edit rewrites the file at once) and the manifest's problems.",
                 params: &[],
-                result: "{ settings: [{ key, value, default, changed, resettable, default_policy: value|unset|identity|unknown }], project: { name, id, version, build_number, organization, startup_level }, platforms: { linux|windows|android|macos: { enabled, render_profile } }, render_profiles, levels, input: { path, actions: [{ name, kind }], contexts: [{ name, priority, consume_lower, bindings: [{ action, input, modifiers, triggers }] }], problems, conflicts } | { error } | null, config_files, problems: [{ key, message, blocks_save }], pages: { physics: { path, layers, collides, queries }, localization: { path, source, locales }, packaging: { android, linux }, package_hygiene: { max_memory_bytes, max_file_bytes, max_total_bytes, max_work, scan_window_bytes, max_matcher_bytes, max_container_depth, strict_containers }, audio: { path, buses } } }",
+                result: "{ settings: [{ key, value, default, changed, resettable, default_policy: value|unset|identity|unknown }] (platforms.targets lists the enabled targets), project: { name, id, version, build_number, organization, startup_level }, platforms: { linux|windows|android|macos: { enabled, render_profile } }, render_profiles, levels, input: { path, actions: [{ name, kind }], contexts: [{ name, priority, consume_lower, bindings: [{ action, input, modifiers, triggers }] }], problems, conflicts } | { error } | null, config_files, problems: [{ key, message, blocks_save }], pages: { physics: { path, layers, collides, queries }, localization: { path, source, locales }, packaging: { android, linux }, package_hygiene: { max_memory_bytes, max_file_bytes, max_total_bytes, max_work, scan_window_bytes, max_matcher_bytes, max_container_depth, strict_containers }, game: { pause, pause_key, pause_gamepad, pause_screen }, audio: { path, buses } } }",
                 mutating: false,
                 permission: Permission::Read,
             },
@@ -1624,7 +1973,13 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                         name: "reset_keys",
                         kind: "array",
                         required: false,
-                        description: "Dotted keys to revert to documented defaults in one undo step. Unknown defaults are refused. Exclusive with reset_category.",
+                        description: "Dotted keys to revert to documented defaults in one undo step. Unknown defaults are refused. platforms.targets enables every default target; project.name and project.id need confirm_identity. Exclusive with reset_category.",
+                    },
+                    ParamSchema {
+                        name: "confirm_identity",
+                        kind: "boolean",
+                        required: false,
+                        description: "Allow reset_keys to reset project.name (to the folder name) or project.id (to com.regiaengine.<crate name>); identity_reset_unconfirmed otherwise. Category resets skip them.",
                     },
                     ParamSchema {
                         name: "reset_category",
@@ -1657,6 +2012,12 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                         description: "{ max_memory_bytes?, max_file_bytes?, max_total_bytes?, max_work?, scan_window_bytes?, max_matcher_bytes?, max_container_depth?, strict_containers? }: positive integers written into [package_hygiene] (max_container_depth is 0 to 16, strict_containers a boolean); other keys in that table are kept. scan_window_bytes must not exceed max_memory_bytes.",
                     },
                     ParamSchema {
+                        name: "game",
+                        kind: "object",
+                        required: false,
+                        description: "{ pause?, pause_key?, pause_gamepad?, pause_screen? }: pause key and pause-screen settings written into [game] (other keys such as [game.pause_policy] are kept).",
+                    },
+                    ParamSchema {
                         name: "save",
                         kind: "boolean",
                         required: false,
@@ -1678,9 +2039,9 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                     name: "edits",
                     kind: "array",
                     required: true,
-                    description: "[{ op: \"add_action\", name, kind: Button|Axis1D|Axis2D|Axis3D } | { op: \"remove_action\", name } | { op: \"add_binding\", context?, action, input: \"Key(\\\"Space\\\")\" } | { op: \"remove_binding\", context, index } | { op: \"set_context\", context, priority?, consume_lower? } | { op: \"set_modifiers\", context, index, modifiers: \"[Scale((2.0, 2.0, 1.0))]\" } | { op: \"set_triggers\", context, index, triggers: \"[Pressed, Hold(0.5)]\" }]",
+                    description: "[{ op: \"add_action\", name, kind: Button|Axis1D|Axis2D|Axis3D } | { op: \"remove_action\", name } | { op: \"add_binding\", context?, action, input: \"Key(\\\"Space\\\")\" } | { op: \"remove_binding\", context, index } | { op: \"set_context\", context, priority?, consume_lower? } | { op: \"set_modifiers\", context, index, modifiers: \"[Scale((2.0, 2.0, 1.0))]\" } | { op: \"set_triggers\", context, index, triggers: \"[Pressed, Hold(0.5)]\" } | { op: \"resolve_binding\", context, action, input, choice: swap|replace|cancel, snapshot: original_file_text } | { op: \"shift_home_row\", context, actions: [names], right: bool }]",
                 }],
-                result: "{ input: { path, actions, contexts: [{ name, priority, consume_lower, bindings: [{ action, input, modifiers, triggers }] }], problems, conflicts } }",
+                result: "{ input: { path, snapshot, actions, contexts: [{ name, priority, consume_lower, bindings: [{ action, input, modifiers, triggers }] }], problems, conflicts } }",
                 mutating: true,
                 permission: Permission::EditScene,
             },
@@ -1730,6 +2091,12 @@ fn manifest_default(key: &str) -> Option<Option<toml::Value>> {
         "project.build_number" => Some(Some(toml::Value::Integer(1))),
         "project.organization" | "project.startup_level" => Some(Some(toml::Value::String(String::new()))),
         "content.base_url" => Some(None),
+        "game.pause" => Some(Some(toml::Value::Boolean(false))),
+        "game.pause_key" => Some(Some(toml::Value::String(
+            regia_framework::game_pause::DEFAULT_PAUSE_KEY.into(),
+        ))),
+        "game.pause_gamepad" => Some(Some(toml::Value::String("none".into()))),
+        "game.pause_screen" => Some(Some(toml::Value::String("default".into()))),
         _ if PLATFORM_TARGETS
             .iter()
             .any(|os| key == format!("platforms.{os}.render_profile")) =>
@@ -1779,23 +2146,108 @@ fn is_platform_packaging_key(key: &str) -> bool {
         .any(|(table, fields)| *table == os && fields.contains(&field))
 }
 
-/// Why a manifest key has the default it has (ADR-10217 (4)): `value` (a concrete default the
-/// key resets to), `unset` (the engine or packager default: Reset removes the key), `identity`
-/// (`project.name` and `project.id` name the project to stores, saves and the content handshake:
-/// never reset), `unknown` (an extension's or an unrecognized key: no default is known, Reset
-/// leaves it).
+/// The settings key of the platform target set: the `[platforms.<os>]` tables present, as a list.
+/// It is not a `Regia.toml` key; Reset adds an empty table for every default target.
+pub const PLATFORM_TARGETS_KEY: &str = "platforms.targets";
+
+/// The platform targets a project ships to by default: every target in [`PLATFORM_TARGETS`]. An
+/// empty `[platforms.<os>]` table takes the packager's defaults; a reset adds the missing tables and
+/// keeps every present one (a target outside [`PLATFORM_TARGETS`] is preserved).
+pub const DEFAULT_PLATFORM_TARGETS: &[&str] = PLATFORM_TARGETS;
+
+/// The identity keys: `project.name` and `project.id` name the project to stores, saves and the
+/// content handshake, so a reset of one needs `confirm_identity` and a category reset skips them.
+pub const IDENTITY_KEYS: &[&str] = &["project.name", "project.id"];
+
+/// The prefix `regia new` and the editor's new-project scaffold give a project id
+/// (`com.regiaengine.<crate name>`).
+pub const PROJECT_ID_PREFIX: &str = "com.regiaengine.";
+
+/// What the derived defaults read: the manifest (the name the id derives from) and the project
+/// folder (the name's default).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DefaultContext<'a> {
+    /// The loaded manifest.
+    pub table: Option<&'a toml::Table>,
+    /// The project folder.
+    pub root: Option<&'a Path>,
+}
+
+/// The identity defaults: `project.name` is the project folder's name, `project.id` is
+/// [`PROJECT_ID_PREFIX`] and the crate name of the current `project.name` (what `regia new`
+/// writes). `None` when the folder or the name is not known.
+fn identity_default(key: &str, ctx: DefaultContext<'_>) -> Option<toml::Value> {
+    match key {
+        "project.name" => {
+            let folder = ctx.root?.file_name()?.to_str()?;
+            Some(toml::Value::String(folder.to_owned()))
+        }
+        "project.id" => {
+            let name = ctx.table?.get("project")?.get("name")?.as_str()?;
+            let crate_name = regia_templates::project_crate_name(name)?;
+            Some(toml::Value::String(format!("{PROJECT_ID_PREFIX}{crate_name}")))
+        }
+        _ => None,
+    }
+}
+
+/// The modeled platform targets the manifest enables, as a TOML array in [`PLATFORM_TARGETS`] order.
+fn platform_targets_value(table: &toml::Table) -> toml::Value {
+    let platforms = table.get("platforms").and_then(toml::Value::as_table);
+    toml::Value::Array(
+        PLATFORM_TARGETS
+            .iter()
+            .filter(|os| platforms.is_some_and(|p| p.contains_key(**os)))
+            .map(|os| toml::Value::String((*os).to_owned()))
+            .collect(),
+    )
+}
+
+fn default_platform_targets_value() -> toml::Value {
+    toml::Value::Array(
+        DEFAULT_PLATFORM_TARGETS
+            .iter()
+            .map(|os| toml::Value::String((*os).to_owned()))
+            .collect(),
+    )
+}
+
+/// [`manifest_default`] with the derived defaults: the identity keys, the platform target set and
+/// the `[extensions]` keys (every one absent by default: the extension, or the extension loader,
+/// applies its own default).
+fn manifest_default_in(key: &str, ctx: DefaultContext<'_>) -> Option<Option<toml::Value>> {
+    if IDENTITY_KEYS.contains(&key) {
+        return identity_default(key, ctx).map(Some);
+    }
+    if key == PLATFORM_TARGETS_KEY {
+        return Some(Some(default_platform_targets_value()));
+    }
+    if key.starts_with("extensions.") {
+        return Some(None);
+    }
+    manifest_default(key)
+}
+
+/// Why a manifest key has the default it has (ADR-10217 (4), ADR-13553): `value` (a concrete
+/// default the key resets to; the platform target set is every target), `unset` (the engine, packager
+/// or extension default: Reset removes the key; every `[extensions]` key), `identity` (`project.name`
+/// defaults to the project folder's name and `project.id` to `com.regiaengine.<crate name>`; a
+/// reset needs `confirm_identity` and a category reset skips them), `unknown` (an unrecognized key:
+/// no default is known, Reset leaves it).
 #[must_use]
 pub fn default_policy(key: &str) -> &'static str {
-    match manifest_default(key) {
+    if IDENTITY_KEYS.contains(&key) {
+        return "identity";
+    }
+    match manifest_default_in(key, DefaultContext::default()) {
         Some(Some(_)) => "value",
         Some(None) => "unset",
-        None if matches!(key, "project.name" | "project.id") => "identity",
         None => "unknown",
     }
 }
 
-fn row_metadata(key: &str, value: &toml::Value) -> (Option<String>, Option<bool>) {
-    match manifest_default(key) {
+fn row_metadata(key: &str, value: &toml::Value, ctx: DefaultContext<'_>) -> (Option<String>, Option<bool>) {
+    match manifest_default_in(key, ctx) {
         Some(Some(default)) => (Some(default.to_string()), Some(value != &default)),
         Some(None) => (Some("(unset)".into()), Some(true)),
         None => (None, None),
@@ -1805,7 +2257,13 @@ fn row_metadata(key: &str, value: &toml::Value) -> (Option<String>, Option<bool>
 /// Metadata for every present manifest key. Unknown defaults are null and never resettable.
 #[must_use]
 pub fn settings_metadata(table: &toml::Table) -> Vec<Value> {
-    manifest_rows(table)
+    settings_metadata_in(table, None)
+}
+
+/// [`settings_metadata`] for the project at `root` (the identity defaults derive from the folder).
+#[must_use]
+pub fn settings_metadata_in(table: &toml::Table, root: Option<&Path>) -> Vec<Value> {
+    manifest_rows_in(table, root)
         .into_iter()
         .map(|row| {
             let policy = default_policy(&row.key);
@@ -1815,7 +2273,11 @@ pub fn settings_metadata(table: &toml::Table) -> Vec<Value> {
         .collect()
 }
 
-fn reset_settings(state: &mut ProjectSettingsState, params: &Value) -> Result<(), RpcError> {
+fn reset_settings(
+    state: &mut ProjectSettingsState,
+    params: &Value,
+    root: Option<&Path>,
+) -> Result<(), RpcError> {
     let keys = params.get("reset_keys").filter(|v| !v.is_null());
     let category = params.get("reset_category").filter(|v| !v.is_null());
     if keys.is_none() && category.is_none() {
@@ -1828,10 +2290,14 @@ fn reset_settings(state: &mut ProjectSettingsState, params: &Value) -> Result<()
             "nothing was written",
         ));
     }
+    let confirm_identity = params
+        .get("confirm_identity")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let table = state
         .manifest()
         .ok_or_else(|| bad("bad_settings", "no manifest", "open a project"))?;
-    let selected: Vec<String> = if let Some(keys) = keys {
+    let mut selected: Vec<String> = if let Some(keys) = keys {
         let keys = keys.as_array().ok_or_else(|| {
             bad(
                 "bad_settings",
@@ -1844,11 +2310,26 @@ fn reset_settings(state: &mut ProjectSettingsState, params: &Value) -> Result<()
                 let key = key
                     .as_str()
                     .ok_or_else(|| bad("bad_settings", "reset key must be a string", "dotted key"))?;
-                if manifest_default(key).is_none() {
+                if manifest_default_in(
+                    key,
+                    DefaultContext {
+                        table: Some(table),
+                        root,
+                    },
+                )
+                .is_none()
+                {
                     return Err(bad(
                         "bad_settings",
                         format!("no documented default for {key}"),
                         "check resettable in editor.project_settings_get",
+                    ));
+                }
+                if IDENTITY_KEYS.contains(&key) && !confirm_identity {
+                    return Err(bad(
+                        "identity_reset_unconfirmed",
+                        format!("{key} names the project to stores, saves and the content handshake"),
+                        "send confirm_identity: true to reset it",
                     ));
                 }
                 Ok(key.to_owned())
@@ -1865,10 +2346,11 @@ fn reset_settings(state: &mut ProjectSettingsState, params: &Value) -> Result<()
                     "for example project or platforms.android",
                 )
             })?;
-        manifest_rows(table)
+        manifest_rows_in(table, root)
             .into_iter()
             .filter(|row| {
                 row.changed.is_some()
+                    && !IDENTITY_KEYS.contains(&row.key.as_str())
                     && row
                         .key
                         .rsplit_once('.')
@@ -1877,14 +2359,34 @@ fn reset_settings(state: &mut ProjectSettingsState, params: &Value) -> Result<()
             .map(|row| row.key)
             .collect()
     };
+    // The id derives from the name: a reset of both takes the reset name.
+    selected.sort_by_key(|key| key.as_str() != "project.name");
     let mut changed = false;
-    if let Some(table) = state.manifest_mut() {
-        for key in selected {
+    for key in selected {
+        if key == PLATFORM_TARGETS_KEY {
+            for os in DEFAULT_PLATFORM_TARGETS {
+                changed |= state
+                    .set_platform_target(os, true)
+                    .map_err(|e| bad("bad_settings", e, "open a project"))?;
+            }
+            continue;
+        }
+        let default = manifest_default_in(
+            &key,
+            DefaultContext {
+                table: state.manifest(),
+                root,
+            },
+        );
+        let Some(table) = state.manifest_mut() else {
+            break;
+        };
+        {
             let mut parts = key.split('.').peekable();
             let mut parent = &mut *table;
             while let Some(part) = parts.next() {
                 if parts.peek().is_none() {
-                    match manifest_default(&key) {
+                    match default {
                         Some(Some(value)) if parent.get(part) != Some(&value) => {
                             parent.insert(part.to_owned(), value);
                             changed = true;
@@ -1938,18 +2440,21 @@ impl crate::command::EditorCommand for ManifestEdit {
 }
 
 /// Resets documented defaults through the same operation as `editor.project_settings_set`.
+/// `confirm_identity` lets `keys` name `project.name` or `project.id` (the panel asks first).
 ///
 /// # Errors
-/// The project cannot be read/written, or a requested key has no documented default.
+/// The project cannot be read/written, a requested key has no documented default, or an identity
+/// key without `confirm_identity`.
 pub fn revert_project_settings(
     world: &mut World,
     keys: &[String],
     category: Option<&str>,
+    confirm_identity: bool,
 ) -> Result<Value, RpcError> {
     let params = if let Some(category) = category {
         json!({"reset_category": category})
     } else {
-        json!({"reset_keys": keys})
+        json!({"reset_keys": keys, "confirm_identity": confirm_identity})
     };
     project_settings_set(world, &params)
 }
@@ -1967,10 +2472,17 @@ pub struct ProjectSettingRow {
     pub changed: Option<bool>,
 }
 
-/// Every leaf key of the manifest (tables flattened to dotted keys), sorted.
+/// Every leaf key of the manifest (tables flattened to dotted keys) and the platform target set
+/// ([`PLATFORM_TARGETS_KEY`]), sorted.
 #[must_use]
 pub fn manifest_rows(table: &toml::Table) -> Vec<ProjectSettingRow> {
-    fn walk(prefix: &str, table: &toml::Table, out: &mut Vec<ProjectSettingRow>) {
+    manifest_rows_in(table, None)
+}
+
+/// [`manifest_rows`] for the project at `root` (the identity defaults derive from the folder).
+#[must_use]
+pub fn manifest_rows_in(table: &toml::Table, root: Option<&Path>) -> Vec<ProjectSettingRow> {
+    fn walk(prefix: &str, table: &toml::Table, ctx: DefaultContext<'_>, out: &mut Vec<ProjectSettingRow>) {
         for (key, value) in table {
             let key = if prefix.is_empty() {
                 key.clone()
@@ -1978,9 +2490,9 @@ pub fn manifest_rows(table: &toml::Table) -> Vec<ProjectSettingRow> {
                 format!("{prefix}.{key}")
             };
             match value {
-                toml::Value::Table(inner) => walk(&key, inner, out),
+                toml::Value::Table(inner) => walk(&key, inner, ctx, out),
                 other => {
-                    let (default, changed) = row_metadata(&key, other);
+                    let (default, changed) = row_metadata(&key, other, ctx);
                     out.push(ProjectSettingRow {
                         key,
                         value: other.to_string(),
@@ -1991,8 +2503,21 @@ pub fn manifest_rows(table: &toml::Table) -> Vec<ProjectSettingRow> {
             }
         }
     }
+    let ctx = DefaultContext {
+        table: Some(table),
+        root,
+    };
     let mut out = Vec::new();
-    walk("", table, &mut out);
+    walk("", table, ctx, &mut out);
+    let targets = platform_targets_value(table);
+    let (default, changed) = row_metadata(PLATFORM_TARGETS_KEY, &targets, ctx);
+    out.retain(|row| row.key != PLATFORM_TARGETS_KEY);
+    out.push(ProjectSettingRow {
+        key: PLATFORM_TARGETS_KEY.to_owned(),
+        value: targets.to_string(),
+        default,
+        changed,
+    });
     out.sort_by(|a, b| a.key.cmp(&b.key));
     out
 }
@@ -2019,7 +2544,10 @@ pub fn search_rows<'a>(rows: &'a [ProjectSettingRow], query: &str) -> Vec<&'a Pr
 pub fn search_project_settings(root: &Path, query: &str) -> Result<Vec<ProjectSettingRow>, String> {
     let mut state = ProjectSettingsState::default();
     state.load(root)?;
-    let rows = state.manifest().map(manifest_rows).unwrap_or_default();
+    let rows = state
+        .manifest()
+        .map(|table| manifest_rows_in(table, Some(root)))
+        .unwrap_or_default();
     Ok(search_rows(&rows, query).into_iter().cloned().collect())
 }
 
@@ -2498,6 +3026,325 @@ mod tests {
     fn read_config(dir: &Path) -> regia_input::InputConfig {
         regia_input::InputConfig::from_ron(&std::fs::read_to_string(dir.join("config/input.ron")).unwrap())
             .unwrap()
+    }
+
+    #[test]
+    fn planned_replacement_refuses_stale_preview_and_is_undoable() {
+        let dir = project_with_input("planned-binding", INPUT_FIXTURE);
+        let snapshot = std::fs::read_to_string(dir.join("config/input.ron")).unwrap();
+        assert_eq!(input_json(&dir)["snapshot"].as_str(), Some(snapshot.as_str()));
+        edit_input_command(
+            &dir,
+            &[InputEdit::ResolveBinding {
+                context: "Gameplay".into(),
+                action: "Jump".into(),
+                input: String::new(),
+                choice: regia_input::ConflictChoice::Cancel,
+                snapshot: String::new(),
+            }],
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.join("config/input.ron")).unwrap(),
+            snapshot
+        );
+        let edit = InputEdit::ResolveBinding {
+            context: "Gameplay".into(),
+            action: "Jump".into(),
+            input: "Key(\"ShiftLeft\")".into(),
+            choice: regia_input::ConflictChoice::Swap,
+            snapshot: snapshot.clone(),
+        };
+        let (_, mut undo) = edit_input_command(&dir, std::slice::from_ref(&edit)).unwrap();
+        assert!(
+            read_config(&dir).contexts["Gameplay"]
+                .bindings
+                .iter()
+                .any(|b| b.action == "Sprint" && b.input == regia_input::InputSource::key("Space"))
+        );
+        assert_eq!(
+            read_config(&dir).contexts["Gameplay"]
+                .bindings
+                .iter()
+                .find(|b| b.action == "Jump")
+                .unwrap()
+                .triggers,
+            vec![regia_input::Trigger::Pressed]
+        );
+        let after = std::fs::read_to_string(dir.join("config/input.ron")).unwrap();
+        assert_eq!(
+            edit_input_command(&dir, &[edit]).unwrap_err().code,
+            "rebind_stale_plan"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("config/input.ron")).unwrap(),
+            after
+        );
+        use crate::command::EditorCommand;
+        undo.revert(&mut World::new());
+        assert_eq!(
+            std::fs::read_to_string(dir.join("config/input.ron")).unwrap(),
+            snapshot
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Jump on a gamepad button (listed first, with its own trigger) and on Space.
+    const TWO_DEVICE_FIXTURE: &str = r#"(
+    actions: { "Jump": Button, "Sprint": Button },
+    contexts: {
+        "Gameplay": (
+            priority: 0,
+            consume_lower: false,
+            bindings: [
+                (action: "Jump", input: GamepadButton(South), triggers: [Hold(0.5)]),
+                (action: "Jump", input: Key("Space"), triggers: [Pressed]),
+                (action: "Sprint", input: Key("ShiftLeft")),
+            ],
+        ),
+    },
+)
+"#;
+
+    #[test]
+    fn planned_key_replacement_keeps_the_gamepad_binding_and_the_key_bindings_triggers() {
+        let dir = project_with_input("planned-binding-two-devices", TWO_DEVICE_FIXTURE);
+        let snapshot = std::fs::read_to_string(dir.join("config/input.ron")).unwrap();
+        edit_input_command(
+            &dir,
+            &[InputEdit::ResolveBinding {
+                context: "Gameplay".into(),
+                action: "Jump".into(),
+                input: "Key(\"KeyJ\")".into(),
+                choice: regia_input::ConflictChoice::Replace,
+                snapshot,
+            }],
+        )
+        .unwrap();
+        let config = read_config(&dir);
+        let jump: Vec<_> = config.contexts["Gameplay"]
+            .bindings
+            .iter()
+            .filter(|b| b.action == "Jump")
+            .collect();
+        assert_eq!(jump.len(), 2, "{jump:?}");
+        let pad = jump
+            .iter()
+            .find(|b| {
+                b.input == regia_input::InputSource::gamepad_button(regia_platform::GamepadButton::South)
+            })
+            .expect("the gamepad binding stays");
+        assert_eq!(pad.triggers, vec![regia_input::Trigger::Hold(0.5)]);
+        let key = jump
+            .iter()
+            .find(|b| b.input == regia_input::InputSource::key("KeyJ"))
+            .expect("the new key binding");
+        assert_eq!(key.triggers, vec![regia_input::Trigger::Pressed]);
+        assert!(
+            !jump
+                .iter()
+                .any(|b| b.input == regia_input::InputSource::key("Space"))
+        );
+        // A gamepad source replaces only the gamepad binding.
+        let plan = project_bind_plan(
+            &config,
+            "Gameplay",
+            "Jump",
+            regia_input::InputSource::gamepad_button(regia_platform::GamepadButton::West),
+        )
+        .unwrap();
+        let mut replaced = config.clone();
+        regia_input::apply_planned_bind(
+            &mut replaced,
+            &mut regia_input::InputOverrides::default(),
+            &plan,
+            regia_input::ConflictChoice::Replace,
+        )
+        .unwrap();
+        let jump: Vec<_> = replaced.contexts["Gameplay"]
+            .bindings
+            .iter()
+            .filter(|b| b.action == "Jump")
+            .map(|b| (b.input.clone(), b.triggers.clone()))
+            .collect();
+        assert_eq!(jump.len(), 2, "{jump:?}");
+        assert!(jump.contains(&(
+            regia_input::InputSource::gamepad_button(regia_platform::GamepadButton::West),
+            vec![regia_input::Trigger::Hold(0.5)]
+        )));
+        assert!(jump.contains(&(
+            regia_input::InputSource::key("KeyJ"),
+            vec![regia_input::Trigger::Pressed]
+        )));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn home_row_shift_buttons_never_move_an_action_onto_a_key_a_kept_action_holds() {
+        const FIXTURE: &str = r#"(
+    actions: {
+        "Forward": Button, "Left": Button, "Back": Button, "Right": Button,
+        "Use": Button, "Chat": Button, "Inspect": Button, "Map": Button,
+        "Strafe": Button, "Pause": Button,
+    },
+    contexts: {
+        "Gameplay": (
+            priority: 0,
+            consume_lower: false,
+            bindings: [
+                (action: "Forward", input: Key("KeyW")),
+                (action: "Left", input: Key("KeyA")),
+                (action: "Back", input: Key("KeyS")),
+                (action: "Right", input: Key("KeyD")),
+                (action: "Use", input: Key("KeyL")),
+                (action: "Chat", input: Key("Semicolon")),
+                (action: "Inspect", input: Key("KeyK")),
+                (action: "Map", input: Key("KeyH")),
+                (action: "Strafe", input: Key("KeyO")),
+                (action: "Pause", input: Key("KeyP")),
+            ],
+        ),
+    },
+)
+"#;
+        let dir = project_with_input("home-row-shift-clash", FIXTURE);
+        let text = || std::fs::read_to_string(dir.join("config/input.ron")).unwrap();
+        let original = text();
+        // Every action that is clear of the row edge, as the buttons passed before: Use would
+        // land on Chat's Semicolon and Strafe on Pause's KeyP. The edit names both and writes
+        // nothing.
+        let edge_clear = InputEdit::ShiftHomeRow {
+            context: "Gameplay".into(),
+            actions: [
+                "Forward", "Left", "Back", "Right", "Use", "Inspect", "Map", "Strafe",
+            ]
+            .map(String::from)
+            .to_vec(),
+            right: true,
+        };
+        let err = edit_input_command(&dir, &[edge_clear]).unwrap_err();
+        assert_eq!(err.code, "rebind_shift_clash");
+        assert!(
+            err.message.contains("Use would move onto a key Chat keeps"),
+            "{}",
+            err.message
+        );
+        assert!(
+            err.message.contains("Strafe would move onto a key Pause keeps"),
+            "{}",
+            err.message
+        );
+        assert_eq!(text(), original);
+        // The button keeps Use (blocked by Chat), then Inspect (blocked by the kept Use), and
+        // Strafe (blocked by Pause); Map lands on the free KeyJ and WASD moves to ESDF.
+        let right = home_row_shift_edit(&read_config(&dir), "Gameplay", true);
+        edit_input_command(&dir, &[right]).unwrap();
+        let config = read_config(&dir);
+        let keys: Vec<(String, regia_input::InputSource)> = config.contexts["Gameplay"]
+            .bindings
+            .iter()
+            .map(|b| (b.action.clone(), b.input.clone()))
+            .collect();
+        for (action, key) in [
+            ("Forward", "KeyE"),
+            ("Left", "KeyS"),
+            ("Back", "KeyD"),
+            ("Right", "KeyF"),
+            ("Use", "KeyL"),
+            ("Chat", "Semicolon"),
+            ("Inspect", "KeyK"),
+            ("Map", "KeyJ"),
+            ("Strafe", "KeyO"),
+            ("Pause", "KeyP"),
+        ] {
+            assert!(
+                keys.contains(&(action.to_owned(), regia_input::InputSource::key(key))),
+                "{action} on {key}: {keys:?}"
+            );
+        }
+        // No two actions share a key after the shift.
+        for (i, (a, ka)) in keys.iter().enumerate() {
+            for (b, kb) in &keys[i + 1..] {
+                assert_ne!(ka, kb, "{a} and {b}");
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn home_row_shift_buttons_move_wasd_and_leave_an_edge_key_action_in_place() {
+        const FIXTURE: &str = r#"(
+    actions: { "Forward": Button, "Left": Button, "Back": Button, "Right": Button, "Pause": Button },
+    contexts: {
+        "Gameplay": (
+            priority: 0,
+            consume_lower: false,
+            bindings: [
+                (action: "Forward", input: Key("KeyW")),
+                (action: "Left", input: Key("KeyA")),
+                (action: "Back", input: Key("KeyS")),
+                (action: "Right", input: Key("KeyD")),
+                (action: "Pause", input: Key("KeyP")),
+            ],
+        ),
+    },
+)
+"#;
+        let dir = project_with_input("home-row-shift-edge", FIXTURE);
+        let key_of = |config: &regia_input::InputConfig, action: &str| {
+            config.contexts["Gameplay"]
+                .bindings
+                .iter()
+                .find(|b| b.action == action)
+                .map(|b| b.input.clone())
+                .unwrap()
+        };
+        // Every action, as the buttons used to pass, is refused because of Pause on KeyP.
+        let every = InputEdit::ShiftHomeRow {
+            context: "Gameplay".into(),
+            actions: ["Forward", "Left", "Back", "Right", "Pause"]
+                .map(String::from)
+                .to_vec(),
+            right: true,
+        };
+        assert_eq!(
+            edit_input_command(&dir, &[every]).unwrap_err().code,
+            "rebind_shift_edge"
+        );
+        let right = home_row_shift_edit(&read_config(&dir), "Gameplay", true);
+        edit_input_command(&dir, &[right]).unwrap();
+        let config = read_config(&dir);
+        for (action, key) in [
+            ("Forward", "KeyE"),
+            ("Left", "KeyS"),
+            ("Back", "KeyD"),
+            ("Right", "KeyF"),
+            ("Pause", "KeyP"),
+        ] {
+            assert_eq!(
+                key_of(&config, action),
+                regia_input::InputSource::key(key),
+                "{action}"
+            );
+        }
+        // Shifting back left moves every action, Pause included (KeyP is not a left edge).
+        let left = home_row_shift_edit(&config, "Gameplay", false);
+        edit_input_command(&dir, &[left]).unwrap();
+        let config = read_config(&dir);
+        for (action, key) in [
+            ("Forward", "KeyW"),
+            ("Left", "KeyA"),
+            ("Back", "KeyS"),
+            ("Right", "KeyD"),
+            ("Pause", "KeyO"),
+        ] {
+            assert_eq!(
+                key_of(&config, action),
+                regia_input::InputSource::key(key),
+                "{action}"
+            );
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -3051,14 +3898,20 @@ mod tests {
             toml::from_str("[project]\nname = 'Demo'\n[platforms.android]\nrender_profile = 'mobile'\n")
                 .expect("toml");
         let rows = manifest_rows(&table);
+        // The platform target set is a row of its own, listing the targets the manifest enables.
         assert_eq!(
             rows.iter().map(|r| r.key.as_str()).collect::<Vec<_>>(),
-            ["platforms.android.render_profile", "project.name"]
+            [
+                "platforms.android.render_profile",
+                PLATFORM_TARGETS_KEY,
+                "project.name"
+            ]
         );
+        assert_eq!(rows[1].value, "[\"android\"]");
         let hits = search_rows(&rows, "android PROFILE");
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].value, "\"mobile\"");
-        assert_eq!(search_rows(&rows, "").len(), 2);
+        assert_eq!(search_rows(&rows, "").len(), 3);
         assert!(search_rows(&rows, "nothing").is_empty());
     }
 }
@@ -3301,11 +4154,12 @@ mod ui_scale_tests {
 mod default_reset_tests {
     use super::*;
 
-    /// ADR-10217 (4): packaging keys reset to the packager's default (the key is removed), the
-    /// project's identity never resets, and an unknown or extension key keeps its value; every
-    /// row names its policy, and the agent's reset of a packaging key removes only that key.
+    /// ADR-10217 (4), ADR-13553: packaging keys reset to the packager's default (the key is
+    /// removed), the project's identity has a derived default but no category reset touches it, and
+    /// an unknown key keeps its value; every row names its policy, and the agent's reset of a
+    /// packaging key removes only that key.
     #[test]
-    fn packaging_keys_reset_to_the_packager_default_and_identity_never_resets() {
+    fn packaging_keys_reset_to_the_packager_default_and_identity_keeps_its_policy() {
         let root = regia_test_utils::unique_temp_dir("project-default-policy");
         std::fs::create_dir_all(&root).expect("root");
         let original = "[project]\nname='Demo'\nid='com.example.demo'\n[platforms.android]\nmin_sdk=31\nabis=['arm64-v8a','x86_64']\nkeystore='env:KS'\n[platforms.linux]\nformats=['appimage']\n[my_extension]\nlevel=3\n";
@@ -3334,16 +4188,15 @@ mod default_reset_tests {
             assert_eq!(r["resettable"], true, "{r}");
             assert_eq!(r["changed"], true, "{r}");
         }
-        for (key, policy) in [
-            ("project.name", "identity"),
-            ("project.id", "identity"),
-            ("my_extension.level", "unknown"),
-        ] {
+        for key in ["project.name", "project.id"] {
             let r = row(key);
-            assert_eq!(r["default_policy"], policy, "{r}");
-            assert_eq!(r["resettable"], false, "{r}");
-            assert!(r["changed"].is_null(), "{r}");
+            assert_eq!(r["default_policy"], "identity", "{r}");
+            assert_eq!(r["changed"], true, "{r}");
         }
+        let r = row("my_extension.level");
+        assert_eq!(r["default_policy"], "unknown", "{r}");
+        assert_eq!(r["resettable"], false, "{r}");
+        assert!(r["changed"].is_null(), "{r}");
         assert_eq!(default_policy("project.version"), "value");
         assert_eq!(default_policy("platforms.android.render_profile"), "unset");
         assert_eq!(default_policy("platforms.android.no_such_key"), "unknown");
@@ -3364,6 +4217,125 @@ mod default_reset_tests {
         assert_eq!(table["project"]["name"].as_str(), Some("Demo"));
         assert_eq!(table["my_extension"]["level"].as_integer(), Some(3));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// HLP-02 (ADR-13553): the project identity, the platform target set and the extension keys
+    /// have documented defaults, and Reset restores them; identity needs `confirm_identity`, a
+    /// category reset never touches it, and a target outside the editor's set is kept.
+    #[test]
+    fn hlp02_reset_restores_identity_platform_target_and_extension_defaults() {
+        let parent = regia_test_utils::unique_temp_dir("hlp02-reset");
+        let root = parent.join("my_game");
+        std::fs::create_dir_all(&root).expect("root");
+        let original = "[project]\nname='Renamed Game'\nid='com.example.other'\n[platforms.linux]\n[platforms.ios]\nteam_id='TEAM'\n[extensions]\nenabled=['foo']\n[extensions.settings.foo]\nlevel=3\n[my_extension]\nlevel=3\n";
+        crate::level_io::write_atomic(&root.join("Regia.toml"), original.as_bytes()).expect("manifest");
+        let mut world = World::new();
+        world.insert_resource(crate::agent_ext::EditorProject {
+            root: Some(root.clone()),
+        });
+        world.insert_resource(crate::command::UndoStack::default());
+        let row = |get: &Value, key: &str| {
+            get["settings"]
+                .as_array()
+                .and_then(|rows| rows.iter().find(|row| row["key"] == key))
+                .cloned()
+                .unwrap_or_else(|| panic!("row {key}: {get}"))
+        };
+        let get = call(&mut world, "editor.project_settings_get", json!({}));
+        let name = row(&get, "project.name");
+        assert_eq!(
+            (
+                name["default"].clone(),
+                name["changed"].clone(),
+                name["resettable"].clone()
+            ),
+            (json!("\"my_game\""), json!(true), json!(true)),
+            "{name}"
+        );
+        assert_eq!(
+            row(&get, "project.id")["default"],
+            "\"com.regiaengine.renamed_game\""
+        );
+        let targets = row(&get, PLATFORM_TARGETS_KEY);
+        assert_eq!(targets["value"], "[\"linux\"]", "{targets}");
+        assert_eq!(targets["default_policy"], "value", "{targets}");
+        assert_eq!(targets["changed"], true, "{targets}");
+        for key in ["extensions.enabled", "extensions.settings.foo.level"] {
+            let r = row(&get, key);
+            assert_eq!(
+                (r["default_policy"].clone(), r["resettable"].clone()),
+                (json!("unset"), json!(true)),
+                "{r}"
+            );
+        }
+        assert_eq!(row(&get, "my_extension.level")["default_policy"], "unknown");
+
+        // Identity needs the confirmation, and a project-category reset leaves it.
+        let extension = world.resource::<regia_agent::extension::AgentExtension>().clone();
+        let (_, handler) = extension
+            .method("editor.project_settings_set")
+            .expect("registered");
+        let error = handler(&mut world, &json!({"reset_keys": ["project.id"]})).expect_err("unconfirmed");
+        assert_eq!(
+            error.data.expect("coded error")["code"],
+            "identity_reset_unconfirmed"
+        );
+        call(
+            &mut world,
+            "editor.project_settings_set",
+            json!({"reset_category": "project"}),
+        );
+        let text = std::fs::read_to_string(root.join("Regia.toml")).expect("text");
+        assert!(text.contains("com.example.other"), "{text}");
+
+        // The id derives from the reset name when both reset together.
+        call(
+            &mut world,
+            "editor.project_settings_set",
+            json!({"reset_keys": ["project.id", "project.name"], "confirm_identity": true}),
+        );
+        call(
+            &mut world,
+            "editor.project_settings_set",
+            json!({"reset_keys": [PLATFORM_TARGETS_KEY, "extensions.enabled"]}),
+        );
+        call(
+            &mut world,
+            "editor.project_settings_set",
+            json!({"reset_category": "extensions.settings.foo"}),
+        );
+        let text = std::fs::read_to_string(root.join("Regia.toml")).expect("text");
+        let table: toml::Table = text.parse().expect("toml");
+        assert_eq!(table["project"]["name"].as_str(), Some("my_game"), "{text}");
+        assert_eq!(
+            table["project"]["id"].as_str(),
+            Some("com.regiaengine.my_game"),
+            "{text}"
+        );
+        let platforms = table["platforms"].as_table().expect("platforms");
+        for os in DEFAULT_PLATFORM_TARGETS {
+            assert!(platforms.contains_key(*os), "{os}: {text}");
+        }
+        assert_eq!(platforms["ios"]["team_id"].as_str(), Some("TEAM"), "{text}");
+        assert!(
+            !table["extensions"]
+                .as_table()
+                .expect("extensions")
+                .contains_key("enabled"),
+            "{text}"
+        );
+        assert!(
+            table["extensions"]["settings"]["foo"]
+                .as_table()
+                .is_some_and(toml::Table::is_empty),
+            "{text}"
+        );
+        assert_eq!(table["my_extension"]["level"].as_integer(), Some(3));
+        let get = call(&mut world, "editor.project_settings_get", json!({}));
+        for key in ["project.name", "project.id", PLATFORM_TARGETS_KEY] {
+            assert_eq!(row(&get, key)["changed"], false, "{key}: {get}");
+        }
+        let _ = std::fs::remove_dir_all(&parent);
     }
 
     fn call(world: &mut World, name: &str, params: Value) -> Value {

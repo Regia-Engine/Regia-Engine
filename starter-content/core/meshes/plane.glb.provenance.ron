@@ -1,0 +1,15 @@
+(
+    format_version: 1,
+    asset: "meshes/plane.glb",
+    origin: Generated(
+        generator: "regia_templates:meshgen/plane",
+        seed: 0,
+        params_hash: "b3:36fa5d9435e65923c5376dd19590eb84891f175ab4a499d64b58a8cd1bee1ed5",
+    ),
+    license: "CC0-1.0",
+    attribution_required: false,
+    attribution_text: None,
+    copyright_holder: Some("Sphenisca Regia LLC"),
+    created: "2026-12-02",
+    content_hash: "b3:b74bd195ecb08e245d0ce3beff962613e6e224dd07cda91a2b1268c17dc2b29e",
+)

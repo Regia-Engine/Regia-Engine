@@ -278,3 +278,177 @@ fn a_ripple_trim_through_the_dispatcher_is_one_undo_entry() {
     assert_eq!(after["cuts"]["cuts"], before["cuts"]["cuts"], "cuts restored");
     let _ = std::fs::remove_dir_all(&project);
 }
+
+/// Exact time text uses the same validated path as the UI and keeps transport off undo.
+#[test]
+fn timeline_exact_time_text_edits_keys_and_sections_with_global_undo() {
+    let project = regia_test_utils::unique_temp_dir("timeline-exact-time");
+    let mut agent = Agent::new(&project);
+    agent.app.world_mut().spawn(SequencePlayer::new(Sequence {
+        fps: 30.0,
+        tracks: vec![float_track("a", &[(0.0, 0.0), (1.0, 1.0), (3.0, 2.0)])],
+        ..Sequence::default()
+    }));
+    let before = agent.call("editor.seq_timeline_state", json!({}));
+    let sought = agent.call("editor.seq_transport", json!({"op":"seek", "text":"00:00:02:15"}));
+    assert_eq!(sought["time"], json!(2.5));
+    assert_eq!(agent.call("editor.history", json!({}))["undo_depth"], json!(0));
+    let moved = agent.call(
+        "editor.seq_keys",
+        json!({"op":"set_time", "text":"45f", "keys":[{"track":0,"index":1}]}),
+    );
+    assert_eq!(moved["selection"][0]["time"], json!(1.5));
+    assert_eq!(agent.call("editor.history", json!({}))["undo_depth"], json!(1));
+    agent.call("editor.undo", json!({}));
+    assert_eq!(
+        agent.call("editor.seq_timeline_state", json!({}))["rows"],
+        before["rows"]
+    );
+    agent.call("editor.seq_track_edit", json!({"op":"add", "kind":"clip", "name":"clip", "binding":"rig", "asset":"walk.clip.ron", "time":1.0, "end":3.0}));
+    let before_section = agent.call("editor.seq_timeline_state", json!({}));
+    let depth = agent.call("editor.history", json!({}))["undo_depth"]
+        .as_u64()
+        .expect("depth");
+    agent.call(
+        "editor.seq_keys",
+        json!({"op":"set_time", "text":"1.25s", "keys":[{"track":"clip","index":0,"end":"start"}]}),
+    );
+    let trimmed_start = agent.call("editor.seq_timeline_state", json!({}));
+    assert_eq!(trimmed_start["rows"][1]["sections"][0]["start"], json!(1.25));
+    assert_eq!(trimmed_start["rows"][1]["sections"][0]["end"], json!(3.0));
+    assert_eq!(
+        agent.call("editor.history", json!({}))["undo_depth"],
+        json!(depth + 1)
+    );
+    agent.call("editor.undo", json!({}));
+    assert_eq!(
+        agent.call("editor.seq_timeline_state", json!({}))["rows"],
+        before_section["rows"]
+    );
+    agent.call(
+        "editor.seq_keys",
+        json!({"op":"set_time", "text":"4.25s", "keys":[{"track":"clip","index":0,"end":"end"}]}),
+    );
+    let after = agent.call("editor.seq_timeline_state", json!({}));
+    assert_eq!(after["rows"][1]["sections"][0]["end"], json!(4.25));
+    assert_eq!(
+        agent.call("editor.history", json!({}))["undo_depth"],
+        json!(depth + 1)
+    );
+    for text in ["NaN", "-1s", "00:61:00:00", "1:2", "1.5f"] {
+        let err = agent
+            .try_call("editor.seq_transport", json!({"op":"seek", "text":text}))
+            .expect_err("invalid time text");
+        assert_eq!(code(&err), "seq_time_bad_text");
+    }
+    let err = agent
+        .try_call(
+            "editor.seq_keys",
+            json!({"op":"set_time", "text":"0.5s", "keys":[{"track":"clip","index":0,"end":"end"}]}),
+        )
+        .expect_err("end before start");
+    assert!(!code(&err).is_empty());
+    assert_eq!(
+        agent.call("editor.seq_timeline_state", json!({}))["rows"],
+        after["rows"]
+    );
+    assert_eq!(
+        agent.call("editor.history", json!({}))["undo_depth"],
+        json!(depth + 1)
+    );
+    agent.call("editor.undo", json!({}));
+    assert_eq!(
+        agent.call("editor.seq_timeline_state", json!({}))["rows"],
+        before_section["rows"]
+    );
+    let _ = std::fs::remove_dir_all(project);
+}
+
+#[test]
+fn track_key_and_rebind_with_integer_selectors_use_real_agent_dispatch() {
+    let project = regia_test_utils::unique_temp_dir("timeline-track-dispatch");
+    let mut agent = Agent::new(&project);
+    let player = agent
+        .app
+        .world_mut()
+        .spawn(SequencePlayer::new(Sequence::default()))
+        .id();
+    let cube = agent.app.world_mut().spawn(Transform::default()).id();
+    agent.call(
+        "editor.seq_binding_edit",
+        json!({"op":"add", "binding":"cube", "entity":cube.to_bits()}),
+    );
+    agent.call(
+        "editor.seq_track_edit",
+        json!({"op":"add", "kind":"transform", "name":"move", "binding":"cube"}),
+    );
+    agent.call("editor.seq_track_edit", json!({"op":"duplicate", "track":"move"}));
+    agent
+        .app
+        .world_mut()
+        .get_mut::<Transform>(cube)
+        .expect("transform")
+        .translation
+        .x = 7.0;
+    agent.call("editor.seq_transport", json!({"op":"seek", "text":"1s"}));
+    let before = agent
+        .app
+        .world()
+        .get::<SequencePlayer>(player)
+        .expect("player")
+        .sequence()
+        .clone();
+    let depth = agent.call("editor.history", json!({}))["undo_depth"]
+        .as_u64()
+        .expect("depth");
+    agent.call("editor.seq_track_edit", json!({"op":"key", "track":1}));
+    let sequence = agent
+        .app
+        .world()
+        .get::<SequencePlayer>(player)
+        .expect("player")
+        .sequence();
+    assert_eq!(sequence.tracks[0].keys, before.tracks[0].keys);
+    assert_eq!(sequence.tracks[1].keys.sample_component(1.0, 0), Some(7.0));
+    assert_eq!(
+        agent.call("editor.history", json!({}))["undo_depth"],
+        json!(depth + 1)
+    );
+    agent.call("editor.undo", json!({}));
+    assert_eq!(
+        agent
+            .app
+            .world()
+            .get::<SequencePlayer>(player)
+            .expect("player")
+            .sequence(),
+        &before
+    );
+    agent.call(
+        "editor.seq_track_edit",
+        json!({"op":"rebind", "track":1, "binding":"other"}),
+    );
+    let sequence = agent
+        .app
+        .world()
+        .get::<SequencePlayer>(player)
+        .expect("player")
+        .sequence();
+    assert_eq!(sequence.tracks[0].target, "cube");
+    assert_eq!(sequence.tracks[1].target, "other");
+    assert_eq!(
+        agent.call("editor.history", json!({}))["undo_depth"],
+        json!(depth + 1)
+    );
+    agent.call("editor.undo", json!({}));
+    assert_eq!(
+        agent
+            .app
+            .world()
+            .get::<SequencePlayer>(player)
+            .expect("player")
+            .sequence(),
+        &before
+    );
+    let _ = std::fs::remove_dir_all(project);
+}

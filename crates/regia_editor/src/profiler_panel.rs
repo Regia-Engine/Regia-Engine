@@ -484,9 +484,11 @@ fn timeline_tab(ui: &mut egui::Ui, world: &mut World, frame_nr: u64) {
         }
     }
     // Marks recorded in the strip's frames (P-318): a line at their own time inside their frame
-    // (KI-ED-100), hover names them.
-    let marks =
-        crate::profiler_modules::timeline_marks_at(&regia::telemetry::counters::marks_since(0), &data.frames);
+    // (KI-ED-100), hover names them. A process source's marks carry its own frame numbers.
+    let marks = crate::profiler_modules::timeline_marks_at(
+        &crate::profiler_modules::shown_marks(world),
+        &data.frames,
+    );
     let mark_color = crate::theme::ui_tokens(ui.ctx()).accents.select;
     let mut mark_hover = Vec::new();
     for (x, label) in crate::thread_timeline::mark_xs_at(&layout, &data.frames, &marks, view.width) {
@@ -1253,8 +1255,8 @@ fn lockstep_row_ui(ui: &mut egui::Ui, row: &crate::profiler_model::LockstepRow) 
 /// Reads the edit world's sim, else the play world's copy the editor loop leaves.
 fn lockstep_tab(ui: &mut egui::Ui, world: &mut World) {
     use crate::agent_parity::{
-        PROFILER_LOCKSTEP_CANDIDATES, PROFILER_LOCKSTEP_CONTACTS, PROFILER_LOCKSTEP_GRID,
-        PROFILER_LOCKSTEP_OCCUPANCY, PROFILER_LOCKSTEP_QUERIES,
+        PROFILER_LOCKSTEP_CANDIDATES, PROFILER_LOCKSTEP_CONTACTS, PROFILER_LOCKSTEP_FLOW,
+        PROFILER_LOCKSTEP_GRID, PROFILER_LOCKSTEP_OCCUPANCY, PROFILER_LOCKSTEP_QUERIES,
     };
     use regia_framework::det_debug::DebugWhat;
     let (report, draw) = crate::profiler_source::lockstep_source(world);
@@ -1320,6 +1322,7 @@ fn lockstep_tab(ui: &mut egui::Ui, world: &mut World) {
             (&PROFILER_LOCKSTEP_CANDIDATES, DebugWhat::CANDIDATES),
             (&PROFILER_LOCKSTEP_CONTACTS, DebugWhat::CONTACTS),
             (&PROFILER_LOCKSTEP_QUERIES, DebugWhat::QUERIES),
+            (&PROFILER_LOCKSTEP_FLOW, DebugWhat::FLOW),
         ] {
             let mut on = what.contains(flag);
             if crate::agent_parity::action_toggle(ui, action, &mut on).changed() {
@@ -1860,6 +1863,73 @@ mod tests {
             Some(oldest.number),
             "the click holds the frame drawn under the pointer"
         );
+    }
+
+    #[test]
+    fn lockstep_tab_has_a_flow_toggle_for_debug_what_flow() {
+        use regia_framework::det_debug::{DebugWhat, DetDebugDraw};
+        assert!(
+            crate::agent_parity::ACTIONS
+                .iter()
+                .any(|a| a.id == "profiler.lockstep_flow"),
+            "Lockstep tab registers a Flow parity action"
+        );
+        let mut world = World::new();
+        world.insert_resource(DetDebugDraw::new(DebugWhat::NONE));
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut flow_rect = None;
+        let mut run = |events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 400.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    lockstep_tab(ui, &mut world);
+                });
+            });
+            out.textures_delta.clear();
+            out
+        };
+        let out = run(Vec::new());
+        let update = out.platform_output.accesskit_update.expect("accesskit tree");
+        for (_, node) in &update.nodes {
+            if node.label() == Some("Flow")
+                && let Some(b) = node.bounds()
+            {
+                flow_rect = Some(egui::Rect::from_min_max(
+                    egui::pos2(b.x0 as f32, b.y0 as f32),
+                    egui::pos2(b.x1 as f32, b.y1 as f32),
+                ));
+            }
+        }
+        let rect = flow_rect.expect("Lockstep tab renders a Flow toggle");
+        let at = rect.center();
+        let press = |pressed: bool| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let _ = run(vec![egui::Event::PointerMoved(at), press(true)]);
+        let _ = run(vec![press(false)]);
+        assert!(
+            world.resource::<DetDebugDraw>().what.contains(DebugWhat::FLOW),
+            "clicking Flow enables DebugWhat::FLOW"
+        );
+        // Every named deterministic debug part has a registered Lockstep toggle.
+        for (name, _) in DebugWhat::NAMED {
+            let id = format!("profiler.lockstep_{name}");
+            assert!(
+                crate::agent_parity::ACTIONS.iter().any(|a| a.id == id),
+                "missing Lockstep toggle action `{id}`"
+            );
+        }
     }
 }
 

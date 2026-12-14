@@ -8,7 +8,7 @@
 use std::sync::Mutex;
 use std::time::Duration;
 
-use regia_render::pipeline_cache::pipelines_created;
+use regia_render::pipeline_cache::pipelines_created_on_this_thread;
 use regia_render::{
     DirectionalLightUniform, FrameQuality, FrameRenderer, LabScene, PipelineWarmQueue, PostSettings,
     RenderDevice, RenderProfile, RenderProfilePreset, SharedPassDraw, WarmTier,
@@ -17,8 +17,26 @@ use regia_terrain::{
     CdlodConfig, HoleEllipse, HolesMask, TerrainLayers, TerrainMap, TerrainSharedDraw, terrain_warm_job,
 };
 
-/// One test at a time (the pipeline counter is process-wide).
+/// One test at a time (each test opens its own fresh device).
 static SERIAL: Mutex<()> = Mutex::new(());
+
+/// Thread-scoped pipeline creation guard (KI-TD-016, ADR-12191): snapshots the calling thread's
+/// pipeline counter so parallel compiles on other threads do not perturb the measurement.
+struct PipelineCounterGuard {
+    start: u64,
+}
+
+impl PipelineCounterGuard {
+    fn start() -> Self {
+        Self {
+            start: pipelines_created_on_this_thread(),
+        }
+    }
+
+    fn created(&self) -> u64 {
+        pipelines_created_on_this_thread().saturating_sub(self.start)
+    }
+}
 
 /// A fresh device per test: its shared pipelines start empty.
 fn device() -> RenderDevice {
@@ -81,12 +99,12 @@ fn after_the_warm_job_a_host_terrain_and_its_holes_compile_nothing() {
     // The host's terrain, made on this thread (outside the queue), like a map loaded behind
     // the menu: construction, prewarm, a hole cut.
     let outside = warm.pipelines_outside;
-    let before = pipelines_created();
+    let guard = PipelineCounterGuard::start();
     let mut draw = terrain(&device, 129);
     draw.prewarm(wgpu::TextureFormat::Rgba16Float);
     draw.set_holes(Some(&hole(10.0)));
     draw.prewarm(wgpu::TextureFormat::Rgba16Float);
-    let created = pipelines_created() - before;
+    let created = guard.created();
     let outside_after = queue.progress().pipelines_outside - outside;
     println!(
         "terrain warm job: {built} pipelines; host terrain + holes after it: {created} creates, {outside_after} outside"
@@ -100,18 +118,18 @@ fn after_the_warm_job_a_host_terrain_and_its_holes_compile_nothing() {
 fn a_second_terrain_on_the_device_compiles_nothing() {
     let _serial = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let device = device();
-    let cold = pipelines_created();
+    let cold = PipelineCounterGuard::start();
     let mut first = terrain(&device, 65);
     first.set_holes(Some(&hole(-20.0)));
     first.prewarm(wgpu::TextureFormat::Rgba16Float);
-    let first_created = pipelines_created() - cold;
+    let first_created = cold.created();
     assert!(first_created > 0, "the first terrain compiles its sets");
 
-    let before = pipelines_created();
+    let second_guard = PipelineCounterGuard::start();
     let mut second = terrain(&device, 257);
     second.prewarm(wgpu::TextureFormat::Rgba16Float);
     second.set_holes(Some(&hole(30.0)));
-    let created = pipelines_created() - before;
+    let created = second_guard.created();
     println!("first terrain: {first_created} creates; second: {created}");
     assert_eq!(created, 0);
 }
@@ -136,11 +154,11 @@ fn the_local_light_switch_after_the_warm_compiles_nothing() {
         "warm job"
     );
     assert!(queue.progress().last_error.is_none());
-    let before = pipelines_created();
+    let guard = PipelineCounterGuard::start();
     let mut off = terrain(&device, 129);
     off.set_local_lights_enabled(false);
     off.prewarm(wgpu::TextureFormat::Rgba16Float);
-    let off_created = pipelines_created() - before;
+    let off_created = guard.created();
     let supported = off.gpu().local_lights_supported();
     assert_eq!(off.gpu().shared_pipelines_lit(), Some(false));
     off.set_local_lights_enabled(true);
@@ -148,7 +166,7 @@ fn the_local_light_switch_after_the_warm_compiles_nothing() {
     off.set_holes(Some(&hole(10.0)));
     off.set_local_lights_enabled(false);
     assert_eq!(off.gpu().shared_pipelines_lit(), Some(false));
-    let created = pipelines_created() - before;
+    let created = guard.created();
     println!(
         "lights off after the warm job: prewarm {off_created} creates; switching on, cutting a hole, off: {created} in all (lights supported: {supported})"
     );
@@ -209,13 +227,13 @@ fn a_hole_cut_after_the_frame_warm_compiles_nothing() {
     frame(&mut renderer, &device, true);
     frame(&mut renderer, &device, false);
     frame(&mut renderer, &device, false);
-    let before = pipelines_created();
+    let guard = PipelineCounterGuard::start();
     // A crater mid-play (the agent protocol's `terrain.set_holes` path: cut on the next prepare).
     holes.request(hole(0.0));
     for _ in 0..3 {
         frame(&mut renderer, &device, false);
     }
-    let created = pipelines_created() - before;
+    let created = guard.created();
     println!("frames with the first hole cut after the warm: {created} creates");
     assert_eq!(created, 0);
 }

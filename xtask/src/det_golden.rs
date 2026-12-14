@@ -3,9 +3,11 @@
 //! row F-03; the harness is ADR-8046).
 //!
 //! The lockstep policy (ADR-8012 A-4) is bit identity across architectures. The golden harness
-//! (`regia_detsim::golden`) proves it one target at a time; this command runs the same test binary
-//! (`regia_detsim --test det_golden`) on several targets and compares what they printed. A *leg* is
-//! one target:
+//! (`regia_detsim::golden`) proves it one target at a time; this command runs the same test binaries
+//! (`regia_detsim --test det_golden`, then the physics core's goldens: `regia_phys_core --test
+//! det_math_golden` for the `DetMath` providers, ADR-14219, and `--test phys_geom_golden` for the
+//! height grid and the displacement field, ADR-14207 and ADR-14319) on several targets and compares
+//! what they printed. A *leg* is one target:
 //!
 //! | Leg | Target | Binary | Where it runs |
 //! |---|---|---|---|
@@ -19,14 +21,18 @@
 //! Three steps, each its own sub-command so a host that may not build can still run a leg:
 //!
 //! 1. `stage` builds what the chosen legs need into `--out` (default `target/det-golden/stage`):
-//!    `goldens/`, `bin/<kind>/det_golden`, `bundle/` (the crate as a standalone package for the
-//!    native Mac and Windows builds) and `scripts/<leg>.sh`, one POSIX shell script per leg that
-//!    needs only `sh`, `tar`, `ssh`, `adb`, `flock` or `qemu-aarch64`. A host that may not build
-//!    runs the script by hand: `sh <out>/scripts/android.sh > <out>/logs/android.log 2>&1`.
+//!    `goldens/`, `bin/<kind>/det_golden`, `bin/<kind>/det_math_golden` and
+//!    `bin/<kind>/phys_geom_golden`, `bundle/` (the crate as a standalone package for the native Mac
+//!    and Windows builds, `regia_phys_core` and its two golden tests vendored) and `scripts/<leg>.sh`,
+//!    one POSIX shell script per leg that needs only `sh`, `tar`, `ssh`, `adb`, `flock` or
+//!    `qemu-aarch64`. A host that may not build runs the script by hand:
+//!    `sh <out>/scripts/android.sh > <out>/logs/android.log 2>&1`.
 //! 2. `run` stages, then runs each leg's script here and writes `logs/<leg>.log`.
 //! 3. `verify <out>` reads `logs/*.log` and writes `summary.json` and `summary.md`: one row per
-//!    scenario, one column per leg. It fails ([`Verdict::ok`]) unless every clean scenario passed
-//!    and hashes equal on every leg, the planted scenario `planted_simd_vec3a` (glam SIMD types, see
+//!    scenario, one column per leg. It fails ([`Verdict::ok`]) unless every clean scenario, both
+//!    provider scenarios ([`PHYS_CORE_SCENARIOS`]) and all twelve geometry scenarios
+//!    ([`PHYS_GEOM_SCENARIOS`]) passed and hash equal on every leg, every binary exited 0 (a failing
+//!    exit line is kept over a later passing one), the planted scenario `planted_simd_vec3a` (glam SIMD types, see
 //!    the test's `planted` module) is reported as differing with a first diverging tick on every
 //!    aarch64 leg and as equal on every x86-64 leg, every `--require`d leg is there, and at least one
 //!    aarch64 and one x86-64 leg ran.
@@ -85,6 +91,46 @@ pub const PLANTED_SCENARIO: &str = "planted_simd_vec3a";
 pub const PACKAGE: &str = "regia_detsim";
 /// The test target.
 pub const TEST_TARGET: &str = "det_golden";
+/// The physics core's package: its goldens are the test targets of [`PHYS_CORE_TESTS`].
+pub const PHYS_CORE_PACKAGE: &str = "regia_phys_core";
+/// The physics core's test targets, in the order a leg runs them after `det_golden`: the `DetMath`
+/// provider goldens (ADR-14219), then the height grid and displacement field goldens (ADR-14207,
+/// ADR-14319).
+pub const PHYS_CORE_TESTS: [&str; 2] = ["det_math_golden", "phys_geom_golden"];
+/// The scenarios of `det_math_golden`, one per `DetMath` provider.
+pub const PHYS_CORE_SCENARIOS: [&str; 2] = ["det_math_pinned_libm", "det_math_portable_trig"];
+/// The scenarios of `phys_geom_golden`, one per locked word: `phys_geom_` and the word's name. The xtask
+/// test `the_geometry_scenarios_are_the_golden_s_word_names` keeps this list equal to the test's.
+pub const PHYS_GEOM_SCENARIOS: [&str; 12] = [
+    "phys_geom_base_height",
+    "phys_geom_base_gradient",
+    "phys_geom_footprint_gradient",
+    "phys_geom_normal",
+    "phys_geom_peaks",
+    "phys_geom_displacement",
+    "phys_geom_displacement_at",
+    "phys_geom_rise_rate",
+    "phys_geom_field_gradient",
+    "phys_geom_wave_at_age",
+    "phys_geom_displaced_grid",
+    "phys_geom_gradient_noise_1d",
+];
+
+/// Every scenario of the physics core's goldens, the providers first. Required on every leg like
+/// [`CLEAN_SCENARIOS`], and held to the same rules: a passing status, one hash across legs.
+pub fn phys_core_scenarios<'a>() -> impl Iterator<Item = &'a str> {
+    PHYS_CORE_SCENARIOS
+        .iter()
+        .chain(PHYS_GEOM_SCENARIOS.iter())
+        .copied()
+}
+
+/// Every test binary a leg runs, in order: (package, test target).
+pub const TEST_BINARIES: [(&str, &str); 1 + PHYS_CORE_TESTS.len()] = [
+    (PACKAGE, TEST_TARGET),
+    (PHYS_CORE_PACKAGE, PHYS_CORE_TESTS[0]),
+    (PHYS_CORE_PACKAGE, PHYS_CORE_TESTS[1]),
+];
 
 /// One target the goldens run on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -311,7 +357,11 @@ pub fn parse_log(leg: Leg, text: &str) -> LegLog {
             log.owed
                 .push((code.trim().to_string(), detail.trim().to_string()));
         } else if let Some(code) = json_payload(line, EXIT_PREFIX) {
-            log.exit = code.parse().ok();
+            // A leg runs one binary per entry of `TEST_BINARIES`, each followed by its exit line: the
+            // first failing exit stays, so a later passing binary cannot hide it.
+            if log.exit.is_none_or(|c| c == 0) {
+                log.exit = code.parse().ok();
+            }
         } else if line.starts_with("test result: ok.") {
             log.results_ok += 1;
         } else if line.starts_with("test result: FAILED.") {
@@ -480,12 +530,15 @@ pub fn verify(logs: &[LegLog], require: &[Leg]) -> Verdict {
     let mut extra: Vec<&str> = reporting
         .iter()
         .flat_map(|l| l.reports.iter().map(|r| r.scenario.as_str()))
-        .filter(|s| *s != PLANTED_SCENARIO && !CLEAN_SCENARIOS.contains(s))
+        .filter(|s| {
+            *s != PLANTED_SCENARIO && !CLEAN_SCENARIOS.contains(s) && !phys_core_scenarios().any(|p| p == *s)
+        })
         .collect();
     extra.sort_unstable();
     extra.dedup();
-    for scenario in CLEAN_SCENARIOS.iter().copied().chain(extra) {
-        let required = CLEAN_SCENARIOS.contains(&scenario);
+    let required_scenarios = || CLEAN_SCENARIOS.iter().copied().chain(phys_core_scenarios());
+    for scenario in required_scenarios().chain(extra) {
+        let required = required_scenarios().any(|s| s == scenario);
         let mut hashes: BTreeMap<&str, Vec<Leg>> = BTreeMap::new();
         for log in &reporting {
             let leg = Some(log.leg);
@@ -748,23 +801,75 @@ pub fn sh_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
 }
 
-const SCRIPT_HEAD: &str = "#!/bin/sh\n# Generated by `cargo xtask det-golden stage` (ADR-8081). Run from anywhere; prints the test\n# binary's output, ending with its exit code.\nset -u\nSTAGE=$(cd \"$(dirname \"$0\")/..\" && pwd)\nARGS='--nocapture --test-threads=1'\n";
+const SCRIPT_HEAD: &str = "#!/bin/sh\n# Generated by `cargo xtask det-golden stage` (ADR-8081, ADR-14219). Run from anywhere; prints each\n# test binary's output, each ending with its exit code.\nset -u\nSTAGE=$(cd \"$(dirname \"$0\")/..\" && pwd)\nARGS='--nocapture --test-threads=1'\n";
+
+/// The shell variable that holds the exit code of the leg's `i`th binary: `rc`, `rc2`, `rc3`, ...
+fn exit_var(i: usize) -> String {
+    if i == 0 {
+        "rc".to_string()
+    } else {
+        format!("rc{}", i + 1)
+    }
+}
+
+/// The lines that run `cmds` in turn on a leg that runs its binaries on this host: each command,
+/// then its exit code in its own variable and its exit line.
+fn local_runs(cmds: &[String]) -> String {
+    let mut s = String::new();
+    for (i, cmd) in cmds.iter().enumerate() {
+        let rc = exit_var(i);
+        let _ = writeln!(s, "{cmd}\n{rc}=$?\necho \"{EXIT_PREFIX}${rc}\"");
+    }
+    s
+}
+
+/// The end of a local leg's script: the leg's exit code is the first failing binary's, else 0.
+fn local_exit(count: usize) -> String {
+    let mut s = String::new();
+    for i in 1..count {
+        let _ = writeln!(s, "if [ \"$rc\" -eq 0 ]; then rc=${}; fi", exit_var(i));
+    }
+    s.push_str("exit $rc\n");
+    s
+}
+
+/// The commands of a leg that runs its staged binaries on this host: `tmp` is the leg's directory
+/// under `$STAGE/tmp`, `payload` the staged binaries and `prefix` what runs a binary here (nothing,
+/// or `"$QEMU" `). `det_golden` also gets the staged goldens directory.
+fn local_commands(tmp: &str, payload: Payload, prefix: &str) -> Vec<String> {
+    let run = |test: &str| {
+        let path = format!("\"$STAGE/bin/{dir}/{test}\"", dir = payload.bin_dir());
+        format!("{prefix}{path} $ARGS")
+    };
+    let mut cmds = vec![format!(
+        "REGIA_DET_GOLDEN_DIR=\"$STAGE/goldens\" TMPDIR=\"$STAGE/tmp/{tmp}\" {}",
+        run(TEST_TARGET)
+    )];
+    cmds.extend(
+        PHYS_CORE_TESTS
+            .iter()
+            .map(|t| format!("TMPDIR=\"$STAGE/tmp/{tmp}\" {}", run(t))),
+    );
+    cmds
+}
 
 /// The shell script of `leg` (see the module docs). Pure, so the commands are unit tested.
 pub fn leg_script(leg: Leg, hosts: &Hosts) -> String {
     let mut s = String::from(SCRIPT_HEAD);
-    let bin = |p: Payload| format!("\"$STAGE/bin/{}/{TEST_TARGET}\"", p.bin_dir());
+    // `"$STAGE/bin/<kind>/<test>"`: a staged binary's path.
+    let bin = |p: Payload, test: &str| format!("\"$STAGE/bin/{dir}/{test}\"", dir = p.bin_dir());
     match leg {
         Leg::Host => {
+            let cmds = local_commands("host", Payload::HostBin, "");
             let _ = write!(
                 s,
-                "mkdir -p \"$STAGE/tmp/host\"\n\
-                 REGIA_DET_GOLDEN_DIR=\"$STAGE/goldens\" TMPDIR=\"$STAGE/tmp/host\" {} $ARGS\n\
-                 rc=$?\necho \"{EXIT_PREFIX}$rc\"\nexit $rc\n",
-                bin(Payload::HostBin)
+                "mkdir -p \"$STAGE/tmp/host\"\n{}{}",
+                local_runs(&cmds),
+                local_exit(cmds.len())
             );
         }
         Leg::Qemu => {
+            let cmds = local_commands("qemu", Payload::StaticAarch64, "\"$QEMU\" ");
             let _ = write!(
                 s,
                 "QEMU=${{QEMU_AARCH64:-qemu-aarch64}}\n\
@@ -772,13 +877,25 @@ pub fn leg_script(leg: Leg, hosts: &Hosts) -> String {
                  \x20 echo \"{LEG_ERROR_PREFIX}qemu_missing: $QEMU is not on PATH (install qemu-user)\"\n\
                  \x20 exit 3\n\
                  fi\n\
-                 mkdir -p \"$STAGE/tmp/qemu\"\n\
-                 REGIA_DET_GOLDEN_DIR=\"$STAGE/goldens\" TMPDIR=\"$STAGE/tmp/qemu\" \"$QEMU\" {} $ARGS\n\
-                 rc=$?\necho \"{EXIT_PREFIX}$rc\"\nexit $rc\n",
-                bin(Payload::StaticAarch64)
+                 mkdir -p \"$STAGE/tmp/qemu\"\n{}{}",
+                local_runs(&cmds),
+                local_exit(cmds.len())
             );
         }
         Leg::Android => {
+            let mut push = String::new();
+            let mut run = String::new();
+            for test in PHYS_CORE_TESTS {
+                let _ = writeln!(
+                    push,
+                    "adb -s \"$SERIAL\" push {} $D/{test} >/dev/null",
+                    bin(Payload::AndroidBin, test)
+                );
+                let _ = writeln!(
+                    run,
+                    "adb -s \"$SERIAL\" shell \"cd $D && chmod 755 {test} && TMPDIR=$D/tmp ./{test} $ARGS; echo {EXIT_PREFIX}\\$?\""
+                );
+            }
             let _ = write!(
                 s,
                 "SERIAL=${{REGIA_ADB_SERIAL:-{serial}}}\n\
@@ -791,24 +908,40 @@ pub fn leg_script(leg: Leg, hosts: &Hosts) -> String {
                  adb -s \"$SERIAL\" shell rm -rf $D\n\
                  adb -s \"$SERIAL\" shell mkdir -p $D/tmp\n\
                  adb -s \"$SERIAL\" push {} $D/{TEST_TARGET} >/dev/null\n\
+                 {push}\
                  adb -s \"$SERIAL\" push \"$STAGE/goldens\" $D/ >/dev/null\n\
                  adb -s \"$SERIAL\" shell \"cd $D && chmod 755 {TEST_TARGET} && REGIA_DET_GOLDEN_DIR=$D/goldens TMPDIR=$D/tmp ./{TEST_TARGET} $ARGS; echo {EXIT_PREFIX}\\$?\"\n\
+                 {run}\
                  adb -s \"$SERIAL\" shell rm -rf $D\n",
-                bin(Payload::AndroidBin),
+                bin(Payload::AndroidBin, TEST_TARGET),
                 serial = hosts.adb_serial,
             );
         }
         Leg::Mac => {
+            let core: String = PHYS_CORE_TESTS
+                .iter()
+                .map(|test| {
+                    format!("nice -n 19 cargo test -p {PHYS_CORE_PACKAGE} --test {test} -- $ARGS; echo {EXIT_PREFIX}\\$?; ")
+                })
+                .collect();
             let _ = write!(
                 s,
                 "HOST=${{REGIA_MAC_HOST:-{host}}}\n\
                  D=${{REGIA_MAC_DIR:-regia-pass/det-golden}}\n\
                  tar -C \"$STAGE/bundle\" -cf - . | ssh -o BatchMode=yes \"$HOST\" \"rm -rf $D && mkdir -p $D && tar -xf - -C $D\" || {{ echo \"{LEG_ERROR_PREFIX}ssh_failed: cannot copy the crate to $HOST\"; exit 3; }}\n\
-                 ssh -o BatchMode=yes \"$HOST\" \"cd $D && export PATH=\\$HOME/.cargo/bin:/opt/homebrew/bin:\\$PATH CARGO_BUILD_JOBS=4 && nice -n 19 cargo test --test {TEST_TARGET} -- $ARGS; echo {EXIT_PREFIX}\\$?; cd && rm -rf $D\"\n",
+                 ssh -o BatchMode=yes \"$HOST\" \"cd $D && export PATH=\\$HOME/.cargo/bin:/opt/homebrew/bin:\\$PATH CARGO_BUILD_JOBS=4 && nice -n 19 cargo test --test {TEST_TARGET} -- $ARGS; echo {EXIT_PREFIX}\\$?; {core}cd && rm -rf $D\"\n",
                 host = hosts.mac,
             );
         }
         Leg::Windows => {
+            let core: String = PHYS_CORE_TESTS
+                .iter()
+                .map(|test| {
+                    format!(
+                        "ssh -o BatchMode=yes \"$HOST\" \"cd /d $W && set CARGO_BUILD_JOBS=4&& cargo test -p {PHYS_CORE_PACKAGE} --test {test} -- $ARGS & call echo {EXIT_PREFIX}%^ERRORLEVEL%\"\n"
+                    )
+                })
+                .collect();
             let _ = write!(
                 s,
                 "HOST=${{REGIA_WINDOWS_HOST:-{host}}}\n\
@@ -823,12 +956,22 @@ pub fn leg_script(leg: Leg, hosts: &Hosts) -> String {
                  ssh -o BatchMode=yes \"$HOST\" \"if exist $W rmdir /s /q $W\" ; ssh -o BatchMode=yes \"$HOST\" \"mkdir $W\"\n\
                  tar -C \"$STAGE/bundle\" -cf - . | ssh -o BatchMode=yes \"$HOST\" \"tar -xf - -C $W\" || echo \"{LEG_ERROR_PREFIX}ssh_failed: cannot copy the crate to $HOST\"\n\
                  ssh -o BatchMode=yes \"$HOST\" \"cd /d $W && set CARGO_BUILD_JOBS=4&& cargo test --test {TEST_TARGET} -- $ARGS & call echo {EXIT_PREFIX}%^ERRORLEVEL%\"\n\
+                 {core}\
                  ssh -o BatchMode=yes \"$HOST\" \"cd /d C:\\regia-work && rmdir /s /q $W\"\n\
                  if [ -n \"$R\" ]; then ssh -o BatchMode=yes \"$HOST\" \"del $R\"; fi\n",
                 host = hosts.windows,
             );
         }
         Leg::Deck => {
+            let hostbin = Payload::HostBin.bin_dir();
+            let bins: String = PHYS_CORE_TESTS
+                .iter()
+                .map(|t| format!("bin/{hostbin}/{t} "))
+                .collect();
+            let core: String = PHYS_CORE_TESTS
+                .iter()
+                .map(|t| format!("TMPDIR=\\$PWD/tmp ./bin/{hostbin}/{t} $ARGS; echo {EXIT_PREFIX}\\$?; "))
+                .collect();
             let _ = write!(
                 s,
                 "HOST=${{REGIA_DECK_HOST:-{host}}}\n\
@@ -836,10 +979,9 @@ pub fn leg_script(leg: Leg, hosts: &Hosts) -> String {
                  # One user of the Deck at a time (REGIA_DECK_LOCK= turns it off).\n\
                  LOCK=${{REGIA_DECK_LOCK-/tmp/regia-deck.lock}}\n\
                  if [ -n \"$LOCK\" ] && command -v flock >/dev/null 2>&1; then exec 9>\"$LOCK\"; flock 9; fi\n\
-                 tar -C \"$STAGE\" -cf - bin/{hostbin}/{TEST_TARGET} goldens | ssh -o BatchMode=yes \"$HOST\" \"rm -rf $D && mkdir -p $D/tmp && tar -xf - -C $D\" || {{ echo \"{LEG_ERROR_PREFIX}ssh_failed: cannot copy the binary to $HOST\"; exit 3; }}\n\
-                 ssh -o BatchMode=yes \"$HOST\" \"cd $D && REGIA_DET_GOLDEN_DIR=\\$PWD/goldens TMPDIR=\\$PWD/tmp ./bin/{hostbin}/{TEST_TARGET} $ARGS; echo {EXIT_PREFIX}\\$?; cd && rm -rf $D\"\n",
+                 tar -C \"$STAGE\" -cf - {bins}bin/{hostbin}/{TEST_TARGET} goldens | ssh -o BatchMode=yes \"$HOST\" \"rm -rf $D && mkdir -p $D/tmp && tar -xf - -C $D\" || {{ echo \"{LEG_ERROR_PREFIX}ssh_failed: cannot copy the binary to $HOST\"; exit 3; }}\n\
+                 ssh -o BatchMode=yes \"$HOST\" \"cd $D && REGIA_DET_GOLDEN_DIR=\\$PWD/goldens TMPDIR=\\$PWD/tmp ./bin/{hostbin}/{TEST_TARGET} $ARGS; echo {EXIT_PREFIX}\\$?; {core}cd && rm -rf $D\"\n",
                 host = hosts.deck,
-                hostbin = Payload::HostBin.bin_dir(),
             );
         }
     }
@@ -915,6 +1057,30 @@ pub fn bundle_manifest(root_manifest: &str, crate_manifest: &str, lock: &str) ->
                     bail!("{PACKAGE} {section} `regia_rules` is not a workspace dependency");
                 }
                 let _ = writeln!(out, "regia_rules = {{ path = \"vendor/regia_rules\" }}");
+                continue;
+            }
+            if name.as_str() == "regia_phys_core" {
+                if spec.get("workspace").and_then(toml::Value::as_bool) != Some(true) {
+                    bail!("{PACKAGE} {section} `regia_phys_core` is not a workspace dependency");
+                }
+                // The dev-dependency edge enables `fp-test-hooks` for the guard tests; keep its features.
+                let features: Vec<String> = spec
+                    .get("features")
+                    .and_then(toml::Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(toml::Value::as_str)
+                    .map(|f| format!("\"{f}\""))
+                    .collect();
+                if features.is_empty() {
+                    let _ = writeln!(out, "regia_phys_core = {{ path = \"vendor/regia_phys_core\" }}");
+                } else {
+                    let _ = writeln!(
+                        out,
+                        "regia_phys_core = {{ path = \"vendor/regia_phys_core\", features = [{}] }}",
+                        features.join(", ")
+                    );
+                }
                 continue;
             }
             // libm (math) and glam (the planted SIMD test); serde, tracing and serde_json joined with the
@@ -1027,21 +1193,35 @@ pub fn bundle_manifest(root_manifest: &str, crate_manifest: &str, lock: &str) ->
     Ok(out)
 }
 
+/// The `Cargo.lock` versions the vendored crates of the Mac and Windows bundles pin exactly.
+pub const VENDOR_PINS: [(&str, &str); 5] = [
+    ("libm", "0.2.16"),
+    ("serde", "1.0.230"),
+    ("thiserror", "2.0.21"),
+    ("tracing", "0.1.44"),
+    ("bevy_tasks", "0.20.0"),
+];
+
+/// The pinned version of `name` in [`VENDOR_PINS`], after checking that `lock` locks exactly it.
+fn vendor_pin(lock: &str, name: &str) -> Result<&'static str> {
+    let Some(&(_, version)) = VENDOR_PINS.iter().find(|(n, _)| *n == name) else {
+        bail!("no vendor pin for {name}");
+    };
+    let needle = format!("name = \"{name}\"\nversion = \"{version}\"");
+    if !lock.contains(&needle) {
+        bail!("Cargo.lock has no {name} {version}");
+    }
+    Ok(version)
+}
+
 /// Standalone manifest for the vendored `regia_rules` the Mac and Windows bundles compile.
 ///
-/// Versions are the ones locked in `Cargo.lock`. `regia_detsim` points at the bundle root.
+/// Versions are [`VENDOR_PINS`], checked against `Cargo.lock`. `regia_detsim` points at the bundle root.
 pub fn rules_vendor_manifest(lock: &str) -> Result<String> {
-    for (name, version) in [
-        ("serde", "1.0.229"),
-        ("thiserror", "2.0.21"),
-        ("tracing", "0.1.44"),
-    ] {
-        let needle = format!("name = \"{name}\"\nversion = \"{version}\"");
-        if !lock.contains(&needle) {
-            bail!("Cargo.lock has no {name} {version}");
-        }
-    }
-    Ok(
+    let serde = vendor_pin(lock, "serde")?;
+    let thiserror = vendor_pin(lock, "thiserror")?;
+    let tracing = vendor_pin(lock, "tracing")?;
+    Ok(format!(
         "# Generated by `cargo xtask det-golden stage` (ADR-8503). Do not edit; restage.\n\
          [package]\n\
          name = \"regia_rules\"\n\
@@ -1050,12 +1230,65 @@ pub fn rules_vendor_manifest(lock: &str) -> Result<String> {
          publish = false\n\
          \n\
          [dependencies]\n\
-         serde = { version = \"=1.0.229\", features = [\"derive\"] }\n\
-         thiserror = \"=2.0.21\"\n\
-         tracing = \"=0.1.44\"\n\
-         regia_detsim = { path = \"../..\" }\n"
-            .to_string(),
-    )
+         serde = {{ version = \"={serde}\", features = [\"derive\"] }}\n\
+         thiserror = \"={thiserror}\"\n\
+         tracing = \"={tracing}\"\n\
+         regia_detsim = {{ path = \"../..\" }}\n"
+    ))
+}
+
+/// Standalone manifest for the vendored `regia_phys_core` (the lockstep math, FP guard, state codec
+/// and word mix `regia_detsim` re-exports, ADR-14144) the Mac and Windows bundles compile.
+///
+/// Versions are [`VENDOR_PINS`], checked against `Cargo.lock`; the feature list is the crate's own.
+pub fn phys_core_vendor_manifest(lock: &str) -> Result<String> {
+    let libm = vendor_pin(lock, "libm")?;
+    let serde = vendor_pin(lock, "serde")?;
+    let tracing = vendor_pin(lock, "tracing")?;
+    let bevy_tasks = vendor_pin(lock, "bevy_tasks")?;
+    Ok(format!(
+        "# Generated by `cargo xtask det-golden stage` (ADR-14144). Do not edit; restage.\n\
+         [package]\n\
+         name = \"regia_phys_core\"\n\
+         version = \"0.0.0\"\n\
+         edition = \"2024\"\n\
+         publish = false\n\
+         \n\
+         [dependencies]\n\
+         libm = \"={libm}\"\n\
+         serde = {{ version = \"={serde}\", features = [\"derive\"] }}\n\
+         tracing = \"={tracing}\"\n\
+         bevy_tasks = {{ version = \"={bevy_tasks}\", optional = true }}\n\
+         \n\
+         [features]\n\
+         fp-test-hooks = []\n\
+         parallel = [\"dep:bevy_tasks\"]\n"
+    ))
+}
+
+fn stage_phys_core_vendor(root: &Path, bundle: &Path) -> Result<()> {
+    let src = root.join("crates").join("regia_phys_core").join("src");
+    let dest = bundle.join("vendor").join("regia_phys_core");
+    copy_dir(&src, &dest.join("src"))?;
+    // The bundle's `cargo test -p regia_phys_core --test <golden>` for each of `PHYS_CORE_TESTS`
+    // (ADR-14219, ADR-14319): the vendor directory is inside the bundle, so cargo makes it a
+    // workspace member. Both goldens use the crate's public API alone, so none needs a dev-dependency.
+    fs::create_dir_all(dest.join("tests"))?;
+    for test in PHYS_CORE_TESTS {
+        let golden = format!("{test}.rs");
+        fs::copy(
+            root.join("crates")
+                .join(PHYS_CORE_PACKAGE)
+                .join("tests")
+                .join(&golden),
+            dest.join("tests").join(&golden),
+        )
+        .with_context(|| format!("copy {golden}"))?;
+    }
+    let lock = fs::read_to_string(root.join("Cargo.lock"))?;
+    fs::write(dest.join("Cargo.toml"), phys_core_vendor_manifest(&lock)?)
+        .with_context(|| format!("write {}", dest.join("Cargo.toml").display()))?;
+    Ok(())
 }
 
 fn stage_rules_vendor(root: &Path, bundle: &Path) -> Result<()> {
@@ -1083,20 +1316,36 @@ fn copy_dir(from: &Path, to: &Path) -> Result<()> {
     Ok(())
 }
 
-/// The test executable from cargo's `--message-format=json` output.
+/// The `det_golden` test executable from cargo's `--message-format=json` output.
 pub fn test_executable(messages: &str) -> Option<PathBuf> {
+    test_executable_named(messages, TEST_TARGET)
+}
+
+/// The executable of test target `test` from cargo's `--message-format=json` output.
+pub fn test_executable_named(messages: &str, test: &str) -> Option<PathBuf> {
     messages
         .lines()
         .filter_map(|l| serde_json::from_str::<Value>(l).ok())
         .filter(|v| v.get("reason").and_then(Value::as_str) == Some("compiler-artifact"))
-        .filter(|v| v.pointer("/target/name").and_then(Value::as_str) == Some(TEST_TARGET))
+        .filter(|v| v.pointer("/target/name").and_then(Value::as_str) == Some(test))
         .filter(|v| v.pointer("/profile/test").and_then(Value::as_bool) == Some(true))
         .filter_map(|v| v.get("executable").and_then(Value::as_str).map(PathBuf::from))
         .next_back()
 }
 
-/// The cargo invocation that builds `payload` (program, arguments, extra environment).
+/// The cargo invocation that builds `payload`'s `det_golden` (program, arguments, extra environment).
 pub fn build_command(payload: Payload, target_dir: &Path) -> (String, Vec<String>, Vec<(String, String)>) {
+    build_command_for(payload, target_dir, PACKAGE, TEST_TARGET)
+}
+
+/// The cargo invocation that builds test target `test` of `package` for `payload` (program,
+/// arguments, extra environment); empty for the source bundle.
+pub fn build_command_for(
+    payload: Payload,
+    target_dir: &Path,
+    package: &str,
+    test: &str,
+) -> (String, Vec<String>, Vec<(String, String)>) {
     let mut args: Vec<String> = Vec::new();
     let mut env = Vec::new();
     match payload {
@@ -1110,9 +1359,9 @@ pub fn build_command(payload: Payload, target_dir: &Path) -> (String, Vec<String
         [
             "test",
             "-p",
-            PACKAGE,
+            package,
             "--test",
-            TEST_TARGET,
+            test,
             "--no-run",
             "--message-format=json",
         ]
@@ -1157,9 +1406,28 @@ fn build_payload(root: &Path, payload: Payload, out: &Path, target_dir: &Path) -
         )?;
         fs::write(bundle.join("Cargo.toml"), manifest)?;
         stage_rules_vendor(root, &bundle)?;
+        stage_phys_core_vendor(root, &bundle)?;
+        // Registry pins already in the lock remain usable after a version is yanked.
+        fs::copy(root.join("Cargo.lock"), bundle.join("Cargo.lock"))
+            .context("copy workspace dependency lock into the standalone bundle")?;
         return Ok(());
     }
-    let (program, args, env) = build_command(payload, target_dir);
+    for (package, test) in TEST_BINARIES {
+        build_test_binary(root, payload, out, target_dir, package, test)?;
+    }
+    Ok(())
+}
+
+/// Build test target `test` of `package` for a binary payload and copy it to `bin/<payload>/<test>`.
+fn build_test_binary(
+    root: &Path,
+    payload: Payload,
+    out: &Path,
+    target_dir: &Path,
+    package: &str,
+    test: &str,
+) -> Result<()> {
+    let (program, args, env) = build_command_for(payload, target_dir, package, test);
     eprintln!("det-golden: building {payload:?}: {program} {}", args.join(" "));
     let output = Command::new(&program)
         .args(&args)
@@ -1184,12 +1452,12 @@ fn build_payload(root: &Path, payload: Payload, out: &Path, target_dir: &Path) -
     .join(ANDROID_TRIPLE)
     .join("debug")
     .join("deps");
-    let exe = test_executable(&String::from_utf8_lossy(&output.stdout))
-        .or_else(|| newest_test_executable(&deps))
-        .with_context(|| format!("cargo printed no {TEST_TARGET} test executable"))?;
+    let exe = test_executable_named(&String::from_utf8_lossy(&output.stdout), test)
+        .or_else(|| newest_test_executable_named(&deps, test))
+        .with_context(|| format!("cargo printed no {test} test executable"))?;
     let dir = out.join("bin").join(payload.bin_dir());
     fs::create_dir_all(&dir)?;
-    fs::copy(&exe, dir.join(TEST_TARGET)).with_context(|| format!("copy {}", exe.display()))?;
+    fs::copy(&exe, dir.join(test)).with_context(|| format!("copy {}", exe.display()))?;
     Ok(())
 }
 
@@ -1199,7 +1467,12 @@ pub const ANDROID_TRIPLE: &str = "aarch64-linux-android";
 /// The newest `det_golden-<hash>` file without an extension in `deps` (a test executable; the
 /// `.d` and `.o` files beside it have extensions).
 pub fn newest_test_executable(deps: &Path) -> Option<PathBuf> {
-    let prefix = format!("{TEST_TARGET}-");
+    newest_test_executable_named(deps, TEST_TARGET)
+}
+
+/// The newest `<test>-<hash>` file without an extension in `deps`.
+pub fn newest_test_executable_named(deps: &Path, test: &str) -> Option<PathBuf> {
+    let prefix = format!("{test}-");
     fs::read_dir(deps)
         .ok()?
         .filter_map(Result::ok)
@@ -1478,6 +1751,8 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::{OsStr, OsString};
+
     use super::*;
 
     fn line(
@@ -1510,7 +1785,8 @@ mod tests {
         )
     }
 
-    /// A clean log for `leg`: every engine scenario with a fixture hash, and the plant.
+    /// A clean log for `leg`: every engine scenario with a fixture hash, the physics core's
+    /// provider scenarios, and the plant.
     fn leg_log(leg: Leg, target: &str) -> String {
         let mut s = String::new();
         for (index, scenario) in CLEAN_SCENARIOS.iter().enumerate() {
@@ -1522,6 +1798,12 @@ mod tests {
                 "unrecorded_target"
             };
             s.push_str(&line(scenario, target, status, hash, None, true));
+            s.push('\n');
+        }
+        // The physics core's goldens lock one hash for every target, so every leg reports `ok`.
+        for (k, scenario) in phys_core_scenarios().enumerate() {
+            let hash = format!("{:016x}", 0x7e57_c0de_0000_0001_u64 + k as u64);
+            s.push_str(&line(scenario, target, "ok", &hash, None, true));
             s.push('\n');
         }
         if leg.arch() == "aarch64" {
@@ -1626,6 +1908,42 @@ mod tests {
         assert_eq!(
             fs::read(out.join("bundle/tests/support/temp.rs")).expect("bundled helper"),
             fs::read(root.join("crates/regia_test_utils/src/temp.rs")).expect("shared helper"),
+        );
+        // The vendored physics core holds exactly the goldens a leg runs, byte for byte: a test that
+        // needs a dev-dependency of the workspace crate would not build in the bundle.
+        let mut bundled: Vec<String> = fs::read_dir(out.join("bundle/vendor/regia_phys_core/tests"))
+            .expect("the vendored tests")
+            .filter_map(|e| e.ok().map(|e| e.file_name().to_string_lossy().into_owned()))
+            .collect();
+        bundled.sort();
+        let mut expected: Vec<String> = PHYS_CORE_TESTS.iter().map(|t| format!("{t}.rs")).collect();
+        expected.sort();
+        assert_eq!(
+            bundled, expected,
+            "the bundle vendors exactly the goldens a leg runs"
+        );
+        for test in PHYS_CORE_TESTS {
+            let golden = format!("{test}.rs");
+            assert_eq!(
+                fs::read(out.join("bundle/vendor/regia_phys_core/tests").join(&golden))
+                    .expect("bundled golden"),
+                fs::read(root.join("crates/regia_phys_core/tests").join(&golden)).expect("golden"),
+            );
+        }
+    }
+
+    /// Exact dependency pins must retain their lock entries even after a registry version is yanked.
+    #[test]
+    fn the_standalone_bundle_keeps_the_workspace_dependency_lock() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("workspace root");
+        let out = regia_test_utils::TempDir::new("det-golden-bundle-lock");
+        build_payload(root, Payload::Bundle, out.path(), &out.join("target")).expect("bundle");
+        assert_eq!(
+            fs::read(out.join("bundle/Cargo.lock")).expect("bundled dependency lock"),
+            fs::read(root.join("Cargo.lock")).expect("workspace dependency lock"),
+            "the standalone resolver must retain the workspace's registry selections"
         );
     }
 
@@ -2029,10 +2347,34 @@ windows-sys = { workspace = true }
         );
         let vendor = rules_vendor_manifest(&read("Cargo.lock")).expect("vendor manifest");
         assert!(
-            vendor.contains("serde = { version = \"=1.0.229\", features = [\"derive\"] }"),
+            vendor.contains("serde = { version = \"=1.0.230\", features = [\"derive\"] }"),
             "{vendor}"
         );
         assert!(vendor.contains("regia_detsim = { path = \"../..\" }"), "{vendor}");
+        assert!(
+            m.contains("regia_phys_core = { path = \"vendor/regia_phys_core\" }"),
+            "{m}"
+        );
+        // The dev-dependency edge keeps `fp-test-hooks`, or the bundle's guard tests do not build.
+        assert_eq!(
+            parsed["dev-dependencies"]["regia_phys_core"]["features"][0].as_str(),
+            Some("fp-test-hooks"),
+            "{m}"
+        );
+        let core = phys_core_vendor_manifest(&read("Cargo.lock")).expect("core vendor manifest");
+        let core_parsed: toml::Value = toml::from_str(&core).expect("valid core manifest");
+        let core_original: toml::Value =
+            toml::from_str(&read("crates/regia_phys_core/Cargo.toml")).expect("core crate manifest");
+        // The vendored crate carries the real crate's features and exactly its dependency names.
+        assert_eq!(core_parsed.get("features"), core_original.get("features"));
+        let names = |v: &toml::Value| -> Vec<String> {
+            v.get("dependencies")
+                .and_then(toml::Value::as_table)
+                .map(|t| t.keys().cloned().collect())
+                .unwrap_or_default()
+        };
+        assert_eq!(names(&core_parsed), names(&core_original), "{core}");
+        assert_eq!(core_parsed["dependencies"]["libm"].as_str(), Some("=0.2.16"));
     }
 
     #[test]
@@ -2114,6 +2456,228 @@ windows-sys = { workspace = true }
         assert_eq!(
             clean, committed,
             "CLEAN_SCENARIOS names a golden that is not committed"
+        );
+    }
+
+    /// A leg that does not report a `DetMath` provider's scenario fails, and a provider hash that
+    /// differs between legs fails as a clean difference (ADR-14219).
+    #[test]
+    fn the_phys_core_provider_scenarios_are_required_on_every_leg() {
+        let host = parse_log(Leg::Host, &leg_log(Leg::Host, "x86_64-linux"));
+        let mac_text: String = leg_log(Leg::Mac, "aarch64-macos")
+            .lines()
+            .filter(|l| !l.contains("\"scenario\":\"det_math_portable_trig\""))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        let v = verify(
+            &[host.clone(), parse_log(Leg::Mac, &mac_text)],
+            &[Leg::Host, Leg::Mac],
+        );
+        assert_eq!(codes(&v), ["scenario_missing"], "{:?}", v.problems);
+        assert!(
+            v.problems[0].detail.contains("det_math_portable_trig"),
+            "{:?}",
+            v.problems
+        );
+
+        let mac_text = leg_log(Leg::Mac, "aarch64-macos").replace(
+            &line(
+                "det_math_pinned_libm",
+                "aarch64-macos",
+                "ok",
+                "7e57c0de00000001",
+                None,
+                true,
+            ),
+            &line(
+                "det_math_pinned_libm",
+                "aarch64-macos",
+                "ok",
+                "7e57c0de000000ff",
+                None,
+                true,
+            ),
+        );
+        let v = verify(&[host, parse_log(Leg::Mac, &mac_text)], &[Leg::Host, Leg::Mac]);
+        assert_eq!(codes(&v), ["clean_differs"], "{:?}", v.problems);
+        assert!(
+            v.problems[0].detail.contains("det_math_pinned_libm"),
+            "{:?}",
+            v.problems
+        );
+    }
+
+    /// A leg runs three binaries; a failing exit is kept over every later passing one, wherever it
+    /// comes.
+    #[test]
+    fn a_failing_binary_exit_is_kept_after_a_passing_one() {
+        let log = parse_log(Leg::Mac, "regia-det-exit=101\nregia-det-exit=0\n");
+        assert_eq!(log.exit, Some(101));
+        let log = parse_log(Leg::Mac, "regia-det-exit=0\nregia-det-exit=3\n");
+        assert_eq!(log.exit, Some(3));
+        let log = parse_log(Leg::Mac, "regia-det-exit=0\nregia-det-exit=0\n");
+        assert_eq!(log.exit, Some(0));
+        let log = parse_log(
+            Leg::Mac,
+            "regia-det-exit=0\nregia-det-exit=101\nregia-det-exit=0\n",
+        );
+        assert_eq!(log.exit, Some(101), "a failing second binary");
+        let log = parse_log(Leg::Mac, "regia-det-exit=0\nregia-det-exit=0\nregia-det-exit=3\n");
+        assert_eq!(log.exit, Some(3), "a failing third binary");
+        let log = parse_log(Leg::Mac, "regia-det-exit=0\nregia-det-exit=0\nregia-det-exit=0\n");
+        assert_eq!(log.exit, Some(0));
+    }
+
+    /// Where `script` runs test target `test` of `package` on `leg`: the start of each run command.
+    /// A push or a copy alone is not a run.
+    fn run_sites(leg: Leg, package: &str, test: &str, script: &str) -> Vec<usize> {
+        let cargo = if package == PACKAGE {
+            format!("cargo test --test {test} -- $ARGS")
+        } else {
+            format!("cargo test -p {package} --test {test} -- $ARGS")
+        };
+        let pattern = match leg {
+            Leg::Host => format!("\"$STAGE/bin/host/{test}\" $ARGS\n"),
+            Leg::Qemu => format!("\"$QEMU\" \"$STAGE/bin/aarch64-static/{test}\" $ARGS\n"),
+            Leg::Android => format!("./{test} $ARGS; echo "),
+            Leg::Mac => format!("{cargo}; echo "),
+            Leg::Windows => format!("{cargo} & call echo "),
+            Leg::Deck => format!("./bin/host/{test} $ARGS; echo "),
+        };
+        script.match_indices(&pattern).map(|(at, _)| at).collect()
+    }
+
+    /// Every leg's script runs every test binary of [`TEST_BINARIES`] exactly once, in that order,
+    /// and prints one exit line per binary, so a golden that joins the list runs on every leg without
+    /// another edit.
+    #[test]
+    fn every_leg_script_runs_every_test_binary_in_order() {
+        let hosts = Hosts::default();
+        for leg in ALL_LEGS {
+            let script = leg_script(leg, &hosts);
+            let mut last = 0;
+            for (package, test) in TEST_BINARIES {
+                let sites = run_sites(leg, package, test, &script);
+                assert_eq!(sites.len(), 1, "{leg:?}: {test}:\n{script}");
+                assert!(
+                    sites[0] > last,
+                    "{leg:?}: {test} runs before an earlier binary:\n{script}"
+                );
+                last = sites[0];
+            }
+            assert_eq!(
+                script.matches(EXIT_PREFIX).count(),
+                TEST_BINARIES.len(),
+                "{leg:?}: one exit line per binary:\n{script}"
+            );
+        }
+    }
+
+    /// `PHYS_GEOM_SCENARIOS` is `phys_geom_` and each name of the geometry golden's `NAMES`, in order,
+    /// and the golden prints its lines under the runner's prefix. A locked word cannot join the test
+    /// without a scenario the legs require, and the two cannot drift apart in spelling.
+    #[test]
+    fn the_geometry_scenarios_are_the_golden_s_word_names() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let path = root
+            .join("crates")
+            .join(PHYS_CORE_PACKAGE)
+            .join("tests")
+            .join(format!("{}.rs", PHYS_CORE_TESTS[1]));
+        let golden = fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        let (_, names) = golden
+            .split_once("const NAMES: [&str; 12] = [")
+            .expect("the golden's word names");
+        let (names, _) = names.split_once("];").expect("the end of the word names");
+        let words: Vec<String> = names
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(|l| l.trim_matches([',', '"']).to_string())
+            .collect();
+        let scenarios: Vec<String> = words.iter().map(|w| format!("phys_geom_{w}")).collect();
+        let listed: Vec<String> = PHYS_GEOM_SCENARIOS.iter().map(|s| (*s).to_string()).collect();
+        assert_eq!(listed, scenarios, "the golden's words:\n{names}");
+        let distinct: std::collections::BTreeSet<&str> = PHYS_GEOM_SCENARIOS.iter().copied().collect();
+        assert_eq!(
+            distinct.len(),
+            listed.len(),
+            "a duplicate would hide a missing word"
+        );
+        assert!(
+            golden.contains(&format!("const REPORT_PREFIX: &str = \"{REPORT_PREFIX}\";")),
+            "the golden must print under the runner's report prefix"
+        );
+    }
+
+    /// A leg that does not report a geometry scenario fails, and a geometry hash that differs between
+    /// legs fails as a clean difference, like a provider's (ADR-14319).
+    #[test]
+    fn the_geometry_scenarios_are_required_on_every_leg() {
+        let host = parse_log(Leg::Host, &leg_log(Leg::Host, "x86_64-linux"));
+        let mac_text: String = leg_log(Leg::Mac, "aarch64-macos")
+            .lines()
+            .filter(|l| !l.contains("\"scenario\":\"phys_geom_rise_rate\""))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        let v = verify(
+            &[host.clone(), parse_log(Leg::Mac, &mac_text)],
+            &[Leg::Host, Leg::Mac],
+        );
+        assert_eq!(codes(&v), ["scenario_missing"], "{:?}", v.problems);
+        assert!(
+            v.problems[0].detail.contains("phys_geom_rise_rate"),
+            "{:?}",
+            v.problems
+        );
+
+        // A leg from before the geometry golden joined the runners: no geometry line at all.
+        let old: String = leg_log(Leg::Mac, "aarch64-macos")
+            .lines()
+            .filter(|l| !l.contains("\"scenario\":\"phys_geom_"))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        let v = verify(&[host.clone(), parse_log(Leg::Mac, &old)], &[Leg::Host, Leg::Mac]);
+        let missing = v.problems.iter().filter(|p| p.code == "scenario_missing").count();
+        assert_eq!(missing, PHYS_GEOM_SCENARIOS.len(), "{:?}", v.problems);
+
+        // The fixture hash of a physics core scenario: providers first, then the geometry words.
+        let fixture = |scenario: &str| {
+            let k = phys_core_scenarios()
+                .position(|s| s == scenario)
+                .expect("a physics core scenario");
+            format!("{:016x}", 0x7e57_c0de_0000_0001_u64 + k as u64)
+        };
+        let same = line(
+            "phys_geom_displaced_grid",
+            "aarch64-macos",
+            "ok",
+            &fixture("phys_geom_displaced_grid"),
+            None,
+            true,
+        );
+        let mac_text = leg_log(Leg::Mac, "aarch64-macos").replace(
+            &same,
+            &line(
+                "phys_geom_displaced_grid",
+                "aarch64-macos",
+                "ok",
+                "7e57c0de000000ff",
+                None,
+                true,
+            ),
+        );
+        assert_ne!(
+            mac_text,
+            leg_log(Leg::Mac, "aarch64-macos"),
+            "the line was replaced"
+        );
+        let v = verify(&[host, parse_log(Leg::Mac, &mac_text)], &[Leg::Host, Leg::Mac]);
+        assert_eq!(codes(&v), ["clean_differs"], "{:?}", v.problems);
+        assert!(
+            v.problems[0].detail.contains("phys_geom_displaced_grid"),
+            "{:?}",
+            v.problems
         );
     }
 
@@ -2336,5 +2900,641 @@ windows-sys = { workspace = true }
         }
         assert!(files >= 21, "only {files} clean goldens found");
         assert!(problems.is_empty(), "{}", problems.join("\n"));
+    }
+
+    /// Golden directories (`*.detgold` files directly inside) under `dir`, repo-relative with `/`.
+    fn golden_dirs(root: &Path, dir: &Path, out: &mut Vec<String>) {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        let mut has_golden = false;
+        for path in entries.filter_map(|e| e.ok().map(|e| e.path())) {
+            if path.is_dir() {
+                if path.file_name().and_then(|n| n.to_str()) != Some("target") {
+                    golden_dirs(root, &path, out);
+                }
+            } else if path.extension().and_then(|e| e.to_str()) == Some("detgold") {
+                has_golden = true;
+            }
+        }
+        if has_golden {
+            let rel = dir.strip_prefix(root).unwrap_or(dir);
+            out.push(rel.to_string_lossy().replace('\\', "/"));
+        }
+    }
+
+    /// Golden directories under `crates/` that are not lockstep code, with the reason. They hold
+    /// cross-architecture pins of a crate whose determinism is not a closure guarantee.
+    const NON_LOCKSTEP_GOLDEN_DIRS: &[(&str, &str)] = &[
+        (
+            "crates/regia_physics/goldens/crossarch",
+            "rigid-body backend pins: the backend is not Strict code and not on the closure",
+        ),
+        (
+            "crates/regia_physics/goldens/crossarch_default",
+            "rigid-body backend pins with default features: not Strict code, not on the closure",
+        ),
+    ];
+
+    /// What is wrong with the golden directories under `root/crates`: each must be the golden
+    /// directory of a `suites.txt` row, and its crate must be a `[[crate]]` row of `closure` (a
+    /// landed `[[planned]]` row counts, as [`crate::det_scan::load_closure`] promotes it) or own a
+    /// `[[module]]` row. `exempt` lists directories that are neither.
+    fn golden_dir_problems(
+        root: &Path,
+        closure: &crate::det_scan::Closure,
+        suites: &str,
+        exempt: &[(&str, &str)],
+    ) -> (Vec<String>, Vec<String>) {
+        let suite_dirs: Vec<&str> = suites
+            .lines()
+            .filter(|l| !l.starts_with('#'))
+            .filter_map(|l| {
+                let fields: Vec<&str> = l.split('|').map(str::trim).collect();
+                (fields.len() >= 5 && fields[2] != "-").then_some(fields[2])
+            })
+            .collect();
+        let mut dirs = Vec::new();
+        golden_dirs(root, &root.join("crates"), &mut dirs);
+        dirs.sort();
+        let mut problems = Vec::new();
+        for dir in &dirs {
+            if exempt.iter().any(|(path, _)| path == dir) {
+                continue;
+            }
+            let owner = dir.split('/').take(2).collect::<Vec<_>>().join("/");
+            let on_closure = closure.crates.iter().any(|c| c.path == owner)
+                || closure
+                    .modules
+                    .iter()
+                    .any(|m| Path::new(&m.path).starts_with(&owner));
+            if !on_closure {
+                problems.push(format!(
+                    "{dir}: `{owner}` is neither a [[crate]] row nor the owner of a [[module]] row of \
+                     the lockstep closure (list it, or exempt the directory with a reason)"
+                ));
+            }
+            if !suite_dirs.contains(&dir.as_str()) {
+                problems.push(format!(
+                    "{dir}: no tools/det-legs/suites.txt row (add a suite row, then owed.txt entries \
+                     for the legs not yet run)"
+                ));
+            }
+        }
+        (dirs, problems)
+    }
+
+    /// Every golden directory under `crates/` is the golden directory of a
+    /// `tools/det-legs/suites.txt` suite whose crate is on the lockstep closure, so the
+    /// per-architecture rule above and every det-legs leg cover it (ADR-14147, ADR-14269). A new
+    /// Strict crate's goldens therefore cannot land as a host-only pin, listed on the closure or not.
+    #[test]
+    fn every_golden_dir_is_a_det_legs_suite_of_a_lockstep_crate() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .canonicalize()
+            .expect("repo root");
+        let closure = crate::det_scan::load_closure(&root).expect("lockstep closure");
+        let suites = fs::read_to_string(root.join("tools/det-legs/suites.txt")).expect("suites.txt");
+        let (dirs, problems) = golden_dir_problems(&root, &closure, &suites, NON_LOCKSTEP_GOLDEN_DIRS);
+        assert!(
+            dirs.iter().any(|d| d == "crates/regia_detsim/goldens"),
+            "the scan found no regia_detsim goldens: {dirs:?}"
+        );
+        for (path, why) in NON_LOCKSTEP_GOLDEN_DIRS {
+            assert!(dirs.iter().any(|d| d == path), "stale exemption {path}");
+            assert!(!why.trim().is_empty());
+        }
+        assert!(problems.is_empty(), "{}", problems.join("\n"));
+    }
+
+    /// The sweep starts at `crates/`: a golden in a crate missing from the closure, a closure
+    /// crate's golden with no suite row, and a module owner's golden are each judged; an exempt
+    /// directory is skipped.
+    #[test]
+    fn golden_dir_sweep_flags_unlisted_crates_and_missing_suites() {
+        let dir = regia_test_utils::TempDir::new("det-golden-sweep");
+        let root: &Path = &dir;
+        for golden in [
+            "crates/strict/goldens/a.detgold",
+            "crates/unlisted/goldens/b.detgold",
+            "crates/host/goldens/c.detgold",
+            "crates/backend/goldens/pins/d.detgold",
+            "crates/nosuite/goldens/e.detgold",
+        ] {
+            let path = root.join(golden);
+            fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+            fs::write(&path, "").expect("write");
+        }
+        let closure: crate::det_scan::Closure = toml::from_str(
+            "math_module = \"crates/strict/src/math.rs\"\n\
+             [[crate]]\npath = \"crates/strict\"\nwhy = \"tick\"\n\
+             [[crate]]\npath = \"crates/nosuite\"\nwhy = \"tick\"\n\
+             [[module]]\npath = \"crates/host/src/tick\"\nwhy = \"tick\"\n",
+        )
+        .expect("closure");
+        let suites = "# comment | x | crates/nosuite/goldens | - | lib\n\
+                      strict | all | crates/strict/goldens | -p strict | lib\n\
+                      host | all | crates/host/goldens | -p host | lib\n\
+                      unlisted | all | crates/unlisted/goldens | -p unlisted | lib\n";
+        let exempt = [("crates/backend/goldens/pins", "not lockstep")];
+        let (dirs, problems) = golden_dir_problems(root, &closure, suites, &exempt);
+        assert_eq!(dirs.len(), 5, "{dirs:?}");
+        assert_eq!(problems.len(), 2, "{problems:?}");
+        assert!(
+            problems[0].starts_with("crates/nosuite/goldens: no tools/det-legs/suites.txt row"),
+            "{problems:?}"
+        );
+        assert!(
+            problems[1].starts_with("crates/unlisted/goldens: `crates/unlisted` is neither"),
+            "{problems:?}"
+        );
+        let (_, problems) = golden_dir_problems(root, &closure, suites, &[]);
+        assert_eq!(
+            problems.len(),
+            4,
+            "the unexempted backend dir is both: {problems:?}"
+        );
+    }
+
+    /// A det-legs script run with `python3 -I`: (exit code, stdout, stderr).
+    fn det_legs_script(script: &str, args: &[impl AsRef<OsStr>]) -> (i32, String, String) {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let output = Command::new("python3")
+            .arg("-I")
+            .arg(root.join("tools/det-legs").join(script))
+            .args(args)
+            .output()
+            .expect("python3 runs the det-legs scripts (docs/06-testing-and-ci.md § 29a)");
+        (
+            output.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&output.stdout).into_owned(),
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        )
+    }
+
+    /// A suite's name, platform selection, golden directory and scenario/hash pairs.
+    type SuiteFixture<'a> = (&'a str, &'a str, &'a str, &'a [(&'a str, &'a str)]);
+
+    /// Writes a `suites.txt` for `summarize.py` under `root/tools/det-legs/<file>`: one row per
+    /// `suite` (name, `where`, golden directory relative to `root`, `-` for none) and, for a suite
+    /// with a directory, one committed golden per `(scenario, reference hash)`. Returns the file.
+    fn write_suites(root: &Path, file: &str, suites: &[SuiteFixture<'_>]) -> PathBuf {
+        let mut text = String::new();
+        for &(name, where_, goldens, scenarios) in suites {
+            text.push_str(&format!("{name} | {where_} | {goldens} | -p {name} | lib\n"));
+            for &(scenario, hash) in scenarios {
+                let path = root.join(goldens).join(format!("{scenario}.detgold"));
+                fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+                fs::write(
+                    &path,
+                    format!("format=regia-det-golden-1\nscenario={scenario}\nhash.x86_64-linux={hash}\n"),
+                )
+                .expect("write");
+            }
+        }
+        let path = root.join("tools/det-legs").join(file);
+        fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+        fs::write(&path, text).expect("write");
+        path
+    }
+
+    fn golden_report(scenario: &str, target: &str, hash: &str, status: &str, tick: Option<u32>) -> String {
+        let tick = tick.map_or_else(|| "null".to_string(), |t| t.to_string());
+        format!(
+            "{REPORT_PREFIX}{{\"scenario\":\"{scenario}\",\"target\":\"{target}\",\"hash\":\"{hash}\",\
+             \"status\":\"{status}\",\"first_diverging_tick\":{tick}}}\n"
+        )
+    }
+
+    /// `summarize.py` fails a pass on each way a leg can drop a golden: a golden absent from a leg
+    /// that ran its suite, a leg that ran none of the suite, a differing hash (with its first
+    /// diverging tick shown), and an executable that exited non-zero without a FAILED line.
+    #[test]
+    fn det_legs_summary_fails_missing_goldens_and_non_zero_exits() {
+        let dir = regia_test_utils::TempDir::new("det-legs-summary");
+        let root: &Path = &dir;
+        let write = |rel: &str, text: &str| {
+            let path = root.join(rel);
+            fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+            fs::write(path, text).expect("write");
+        };
+        let ok = "test t::a ... ok\n";
+        // A native leg: one log per suite.
+        write(
+            "linux/fixsuite.log",
+            &format!(
+                "{}{}{ok}regia-leg-rc fixsuite 0\n",
+                golden_report("fix_a", "x86_64-linux", "aaaa0000aaaa0000", "ok", None),
+                golden_report("fix_b", "x86_64-linux", "bbbb0000bbbb0000", "ok", None),
+            ),
+        );
+        // A staged leg that reports both: the clean pass.
+        let staged = |a: &str, b: &str, rc: u32| {
+            format!(
+                "=== regia-leg-binary fixsuite__det_golden-0123456789abcdef\n{a}{b}{ok}=== regia-leg-rc \
+                 fixsuite__det_golden-0123456789abcdef {rc}\n"
+            )
+        };
+        let a = golden_report(
+            "fix_a",
+            "aarch64-android",
+            "aaaa0000aaaa0000",
+            "unrecorded_target",
+            None,
+        );
+        let b = golden_report(
+            "fix_b",
+            "aarch64-android",
+            "bbbb0000bbbb0000",
+            "unrecorded_target",
+            None,
+        );
+        write("clean/logs/check.log", &staged(&a, &b, 0));
+        // The stage ran the suite but no executable reported `fix_b`.
+        write("missing/logs/check.log", &staged(&a, "", 0));
+        // The stage ran another suite only.
+        write(
+            "other/logs/check.log",
+            &format!("=== regia-leg-binary othersuite__lib-0123456789abcdef\n{ok}"),
+        );
+        // `fix_b` differs from tick 17.
+        let b17 = golden_report(
+            "fix_b",
+            "aarch64-android",
+            "bbbb1111bbbb1111",
+            "diverged",
+            Some(17),
+        );
+        write("differs/logs/check.log", &staged(&a, &b17, 0));
+        // Every golden agrees, but the executable crashed after them.
+        write("crashed/logs/check.log", &staged(&a, &b, 139));
+
+        // The goldens a pass has to report are the committed goldens of the selected suites; this
+        // suites.txt holds the two the legs report, so the repository's own goldens are not expected.
+        let suites = write_suites(
+            root,
+            "suites.txt",
+            &[
+                (
+                    "fixsuite",
+                    "all",
+                    "crates/fix/goldens",
+                    &[("fix_a", "aaaa0000aaaa0000"), ("fix_b", "bbbb0000bbbb0000")],
+                ),
+                ("othersuite", "all", "-", &[]),
+            ],
+        );
+        let summarize = |legs: &[&str]| {
+            let mut args: Vec<OsString> = vec![OsString::from("--suites"), suites.as_os_str().to_owned()];
+            args.extend(legs.iter().map(|n| root.join(n).into_os_string()));
+            det_legs_script("summarize.py", &args[..])
+        };
+        let (rc, out, _) = summarize(&["linux", "clean"]);
+        assert_eq!(rc, 0, "{out}");
+
+        let (rc, out, _) = summarize(&["linux", "missing"]);
+        assert_eq!(rc, 1, "{out}");
+        assert!(
+            out.contains("| fix_b | ") && out.contains("MISSING") && out.contains("**ABSENT**"),
+            "{out}"
+        );
+
+        let (rc, out, _) = summarize(&["linux", "other"]);
+        assert_eq!(rc, 1, "{out}");
+        assert!(out.contains("not run"), "{out}");
+
+        let (rc, out, _) = summarize(&["linux", "differs"]);
+        assert_eq!(rc, 1, "{out}");
+        assert!(
+            out.contains("bbbb1111 diverged @17") && out.contains("**DIFFERS**"),
+            "{out}"
+        );
+
+        let (rc, out, _) = summarize(&["linux", "crashed"]);
+        assert_eq!(rc, 1, "{out}");
+        assert!(
+            out.contains("Non-zero exit on crashed: `fixsuite__det_golden-0123456789abcdef` rc 139"),
+            "{out}"
+        );
+    }
+
+    /// `summarize.py` is fail-closed. The goldens a pass has to report are the committed goldens
+    /// of the selected suites, read before any log, so a golden no leg reports fails the pass
+    /// even when no leg reported anything, and a suite every leg omitted shows as absent. An
+    /// argument that cannot be summarized exits 2 before a table is printed: no leg directory, a
+    /// missing or empty leg directory, a leg whose logs hold no report, result or exit code, an
+    /// unknown `--suite`, a suite without goldens, a missing golden directory, two legs with one
+    /// name.
+    #[test]
+    fn det_legs_summary_fails_closed_without_reports_or_on_unusable_legs() {
+        let dir = regia_test_utils::TempDir::new("det-legs-summary-closed");
+        let root: &Path = &dir;
+        let write = |rel: &str, text: &str| {
+            let path = root.join(rel);
+            fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+            fs::write(path, text).expect("write");
+        };
+        let ok = "test t::a ... ok\n";
+        let suites = write_suites(
+            root,
+            "suites.txt",
+            &[
+                (
+                    "fixsuite",
+                    "all",
+                    "crates/fix/goldens",
+                    &[("fix_a", "aaaa0000aaaa0000"), ("fix_b", "bbbb0000bbbb0000")],
+                ),
+                (
+                    "othersuite",
+                    "all",
+                    "crates/other/goldens",
+                    &[("other_a", "cccc0000cccc0000")],
+                ),
+                ("plain", "native", "-", &[]),
+            ],
+        );
+        let missing_dir = write_suites(
+            root,
+            "suites-missing.txt",
+            &[("gone", "all", "crates/gone/goldens", &[])],
+        );
+        let report =
+            |scenario: &str, target: &str, hash: &str| golden_report(scenario, target, hash, "ok", None);
+        let fix = |target: &str| {
+            format!(
+                "{}{}",
+                report("fix_a", target, "aaaa0000aaaa0000"),
+                report("fix_b", target, "bbbb0000bbbb0000")
+            )
+        };
+        let other = |target: &str| report("other_a", target, "cccc0000cccc0000");
+        // A native leg that ran both golden suites, and a staged leg that did the same.
+        write(
+            "linux/fixsuite.log",
+            &format!("{}{ok}regia-leg-rc fixsuite 0\n", fix("x86_64-linux")),
+        );
+        write(
+            "linux/othersuite.log",
+            &format!("{}{ok}regia-leg-rc othersuite 0\n", other("x86_64-linux")),
+        );
+        let staged = |runs: &[(&str, String)]| {
+            let mut text = String::from("regia-leg-start mode=check\n");
+            for (binary, body) in runs {
+                text.push_str(&format!(
+                    "=== regia-leg-binary {binary}\n{body}=== regia-leg-rc {binary} 0\n"
+                ));
+            }
+            text.push_str("regia-leg-done\n");
+            text
+        };
+        write(
+            "android/logs/check.log",
+            &staged(&[
+                ("fixsuite__det_golden-0123456789abcdef", fix("aarch64-android")),
+                ("othersuite__lib-0123456789abcdef", other("aarch64-android")),
+            ]),
+        );
+        // Two legs that ran the suite and passed one unrelated test, but reported no golden.
+        for leg in ["unrelated-a", "unrelated-b"] {
+            write(
+                &format!("{leg}/fixsuite.log"),
+                &format!("{ok}regia-leg-rc fixsuite 0\n"),
+            );
+        }
+        // Two legs that reported the `fixsuite` goldens only: every leg omitted `othersuite`.
+        for leg in ["fix-only-a", "fix-only-b"] {
+            write(
+                &format!("{leg}/fixsuite.log"),
+                &format!("{}regia-leg-rc fixsuite 0\n", fix("x86_64-linux")),
+            );
+        }
+        // Two legs with a log that holds no report, result or exit code.
+        for leg in ["silent-a", "silent-b"] {
+            write(
+                &format!("{leg}/logs/check.log"),
+                "regia-leg-start mode=check\nregia-leg-done\n",
+            );
+        }
+        for leg in ["empty-a", "empty-b"] {
+            fs::create_dir_all(root.join(leg)).expect("mkdir");
+        }
+        fn arg(s: impl Into<OsString>) -> OsString {
+            s.into()
+        }
+        // `summarize.py --suites <fixture> [args...] <legs>`: the fixture's suites, so the
+        // repository's own goldens are never expected of these legs.
+        let summarize = |args: &[OsString], legs: &[&str]| -> (i32, String, String) {
+            let mut all = vec![arg("--suites"), suites.as_os_str().to_owned()];
+            all.extend_from_slice(args);
+            all.extend(legs.iter().map(|n| root.join(n).into_os_string()));
+            det_legs_script("summarize.py", &all[..])
+        };
+        let (rc, out, err) = summarize(&[], &[]);
+        assert_eq!(rc, 2, "{out}{err}");
+        assert!(
+            err.contains("no leg directory given") && out.is_empty(),
+            "{out}{err}"
+        );
+
+        // Both selections pass: the default (every suite with a golden directory), and `--suite`.
+        let (rc, out, err) = summarize(&[], &["linux", "android"]);
+        assert_eq!(rc, 0, "{out}{err}");
+        assert!(
+            out.contains("| fix_a | = aaaa0000 ok | = aaaa0000 ok |")
+                && out.contains("| other_a | = cccc0000 ok | = cccc0000 ok |"),
+            "{out}"
+        );
+        let (rc, out, err) = summarize(&[arg("--suite"), arg("fixsuite")], &["linux", "android"]);
+        assert_eq!(rc, 0, "{out}{err}");
+
+        let (rc, out, err) = summarize(&[], &["missing-a", "missing-b"]);
+        assert_eq!(rc, 2, "{out}{err}");
+        assert!(
+            err.contains("is not a directory or a log file") && out.is_empty(),
+            "{out}{err}"
+        );
+        let (rc, out, err) = summarize(&[], &["empty-a", "empty-b"]);
+        assert_eq!(rc, 2, "{out}{err}");
+        assert!(err.contains("has no `.log` file") && out.is_empty(), "{out}{err}");
+        let (rc, out, err) = summarize(&[], &["silent-a", "silent-b"]);
+        assert_eq!(rc, 2, "{out}{err}");
+        assert!(
+            err.contains("no golden report, test result or `regia-leg-rc` line") && out.is_empty(),
+            "{out}{err}"
+        );
+
+        // Legs that ran the suite but reported no golden: every expected golden is MISSING.
+        let (rc, out, err) = summarize(&[], &["unrelated-a", "unrelated-b"]);
+        assert_eq!(rc, 1, "{out}{err}");
+        assert!(
+            out.contains("| fix_a | MISSING | MISSING | **ABSENT** |")
+                && out.contains("| fix_b | MISSING | MISSING | **ABSENT** |")
+                && out.contains("Not reported by any leg: `fix_a`, `fix_b`"),
+            "{out}{err}"
+        );
+        // A suite no leg ran: its golden is `not run` on both and named.
+        let (rc, out, err) = summarize(&[], &["fix-only-a", "fix-only-b"]);
+        assert_eq!(rc, 1, "{out}{err}");
+        assert!(
+            out.contains("| other_a | not run | not run | **ABSENT** |")
+                && out.contains("Not reported by any leg: `other_a`")
+                && out.contains("| fix_a | = aaaa0000 ok | = aaaa0000 ok |"),
+            "{out}{err}"
+        );
+        // Selecting `fixsuite` alone is a pass: the other suite was left out on purpose.
+        let (rc, out, err) = summarize(&[arg("--suite"), arg("fixsuite")], &["fix-only-a", "fix-only-b"]);
+        assert_eq!(rc, 0, "{out}{err}");
+        // `--md` gets the table of a failed pass, exactly what was printed; a refused argument
+        // writes no file.
+        let md = root.join("summary.md");
+        let (rc, out, err) = summarize(
+            &[arg("--md"), md.clone().into_os_string()],
+            &["fix-only-a", "fix-only-b"],
+        );
+        assert_eq!(rc, 1, "{out}{err}");
+        assert_eq!(fs::read_to_string(&md).expect("the summary file"), out);
+        fs::remove_file(&md).expect("remove the summary file");
+        let (rc, out, err) = summarize(
+            &[arg("--md"), md.clone().into_os_string()],
+            &["empty-a", "empty-b"],
+        );
+        assert_eq!(rc, 2, "{out}{err}");
+        assert!(!md.exists(), "a refused argument writes no summary file");
+
+        for (args, message) in [
+            (vec![arg("--suite"), arg("nosuch")], "not a row of suites.txt"),
+            (vec![arg("--suite"), arg("plain")], "has no golden directory"),
+            (
+                vec![arg("--suites"), missing_dir.as_os_str().to_owned()],
+                "golden directory `crates/gone/goldens` is missing",
+            ),
+            (vec![arg("--other")], "unknown option"),
+        ] {
+            let (rc, out, err) = summarize(&args, &["linux", "android"]);
+            assert_eq!(rc, 2, "{args:?}: {out}{err}");
+            assert!(err.contains(message) && out.is_empty(), "{args:?}: {out}{err}");
+        }
+        let (rc, out, err) = summarize(&[], &["linux", "linux"]);
+        assert_eq!(rc, 2, "{out}{err}");
+        assert!(
+            err.contains("two legs named `linux`") && out.is_empty(),
+            "{out}{err}"
+        );
+    }
+
+    #[test]
+    fn det_legs_summary_refuses_an_empty_expected_golden_inventory() {
+        let dir = regia_test_utils::TempDir::new("det-legs-empty-inventory");
+        let root: &Path = &dir;
+        fs::create_dir_all(root.join("crates/fix/goldens")).expect("mkdir");
+        let log = root.join("unrelated.log");
+        fs::write(&log, "test unrelated ... ok\nregia-leg-rc fixsuite 0\n").expect("write");
+        for suites in [
+            write_suites(root, "no-suites.txt", &[]),
+            write_suites(root, "no-goldens.txt", &[("plain", "native", "-", &[])]),
+            write_suites(
+                root,
+                "empty-goldens.txt",
+                &[("fixsuite", "all", "crates/fix/goldens", &[])],
+            ),
+        ] {
+            let (rc, out, err) = det_legs_script(
+                "summarize.py",
+                &[
+                    OsString::from("--suites"),
+                    suites.into_os_string(),
+                    log.as_os_str().to_owned(),
+                ],
+            );
+            assert_eq!(rc, 2, "{out}{err}");
+            assert!(
+                err.contains("no expected golden scenario") && out.is_empty(),
+                "{out}{err}"
+            );
+        }
+    }
+
+    /// `accept.py` refuses a leg directory that holds no golden file (a native leg's logs) instead
+    /// of accepting nothing, and `accept .` judges an in-place native bless against the committed
+    /// golden.
+    #[test]
+    fn det_legs_accept_refuses_an_empty_leg_and_checks_an_in_place_bless() {
+        let dir = regia_test_utils::TempDir::new("det-legs-accept");
+        let repo: &Path = &dir;
+        let git = |args: &[&str]| {
+            let st = Command::new("git")
+                .arg("-C")
+                .arg(repo)
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+                .args(args)
+                .output()
+                .expect("git");
+            assert!(
+                st.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&st.stderr)
+            );
+        };
+        let golden = repo.join("crates/fix/goldens/fix_a.detgold");
+        fs::create_dir_all(golden.parent().expect("parent")).expect("mkdir");
+        let body = "format=regia-det-golden-1\nscenario=fix_a\nhash.x86_64-linux=00000000000000aa\nt=1\n";
+        fs::write(&golden, body).expect("write");
+        let suites = repo.join("suites.txt");
+        fs::write(&suites, "fix | all | crates/fix/goldens | -p fix | lib\n").expect("write");
+        fs::create_dir_all(repo.join("legs/linux")).expect("mkdir");
+        fs::write(repo.join("legs/linux/fix.log"), "regia-leg-rc fix 0\n").expect("write");
+        git(&["init", "-q"]);
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "fixture"]);
+
+        let (rc, out, _) = det_legs_script(
+            "accept.py",
+            &[
+                repo.as_os_str().to_owned(),
+                suites.as_os_str().to_owned(),
+                repo.join("legs/linux").into_os_string(),
+            ],
+        );
+        assert_eq!(rc, 1, "{out}");
+        assert!(out.contains("no golden file under"), "{out}");
+
+        // The bless added a target line equal to the reference: accepted.
+        let blessed = body.replace(
+            "hash.x86_64-linux=00000000000000aa\n",
+            "hash.aarch64-macos=00000000000000aa\nhash.x86_64-linux=00000000000000aa\n",
+        );
+        fs::write(&golden, &blessed).expect("write");
+        let (rc, out, _) = det_legs_script(
+            "accept.py",
+            &[
+                repo.as_os_str().to_owned(),
+                suites.as_os_str().to_owned(),
+                repo.as_os_str().to_owned(),
+            ],
+        );
+        assert_eq!(rc, 0, "{out}");
+        assert!(
+            out.contains("ACCEPT crates/fix/goldens/fix_a.detgold hash.aarch64-macos="),
+            "{out}"
+        );
+
+        // A line that differs from the reference is refused.
+        fs::write(
+            &golden,
+            blessed.replace("macos=00000000000000aa", "macos=00000000000000bb"),
+        )
+        .expect("write");
+        let (rc, out, _) = det_legs_script(
+            "accept.py",
+            &[
+                repo.as_os_str().to_owned(),
+                suites.as_os_str().to_owned(),
+                repo.as_os_str().to_owned(),
+            ],
+        );
+        assert_eq!(rc, 1, "{out}");
+        assert!(out.contains("REJECT crates/fix/goldens/fix_a.detgold"), "{out}");
     }
 }

@@ -24,9 +24,11 @@ pub const AGENT_TOML: &str = "agent.toml";
 /// Parsed `.regia/agent.toml` (unknown keys are ignored for forward compatibility).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentConfig {
-    /// Reject every state-changing call.
+    /// Reject every permission class except `read`, whether or not the method is mutating
+    /// (`assets` and `tools` methods that only read are denied too). It never adds a missing
+    /// `read` grant: `read` must still be in `permissions`.
     pub read_only: bool,
-    /// Granted permission names (`read`, `edit_scene`, `play`, `assets`).
+    /// Granted permission names (`read`, `edit_scene`, `play`, `assets`, `tools`, `build`, `review`).
     pub permissions: BTreeSet<String>,
     /// Mutating calls allowed per second.
     pub rate_limit_per_second: u32,
@@ -170,10 +172,11 @@ impl AgentPermissions {
 
     /// The stable error for a denied call (JSON-RPC `PERMISSION_DENIED`, code `F0012`).
     pub fn denied_error(&self, permission: Permission) -> crate::protocol::RpcError {
-        let fix = if self.config.read_only {
+        // A missing `read` grant is the profile's list, not read-only mode: point at the list.
+        let fix = if self.config.read_only && permission != Permission::Read {
             format!(
-                "this app runs with read_only = true in .regia/{AGENT_TOML}; only read-only \
-                 methods are allowed"
+                "this app runs with read_only = true in .regia/{AGENT_TOML}; every permission \
+                 class except \"read\" is denied, whether or not the method changes state"
             )
         } else {
             format!(
@@ -213,9 +216,11 @@ impl Default for AgentSession {
 }
 
 /// One audit entry (`.regia/agent/audit.jsonl`, specs/23 § 5): frame, time, method, params
-/// hash, outcome, error code, duration and client. There is no result summary and no undo id.
+/// hash, outcome, error code, duration, client and an optional host undo-entry id.
 #[derive(Debug)]
 pub struct AuditEntry<'a> {
+    /// Undo entry associated with this call, including a shared transaction entry.
+    pub undo_entry: Option<u64>,
     /// Frame the call was handled in.
     pub frame: u64,
     /// Unix ms of the call.
@@ -422,6 +427,9 @@ impl AuditLog {
             "duration_us": entry.duration_us,
             "client": entry.client,
         });
+        if let Some(entry) = entry.undo_entry {
+            line["undo_entry"] = json!(entry);
+        }
         let (entities, assets) = audit_targets(params);
         if !entities.is_empty() {
             line["entities"] = json!(entities);
@@ -589,8 +597,24 @@ impl AgentConfig {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn audit_row_has_undo_entry() {
+        let root = regia_test_utils::unique_temp_dir("audit-undo-entry");
+        let path = root.join("agent").join("audit.jsonl");
+        let mut log = AuditLog::open(path.clone());
+        let mut entry = audit_entry();
+        entry.undo_entry = Some(17);
+        log.record(&entry);
+        drop(log);
+        let text = std::fs::read_to_string(path).expect("audit row");
+        let row: Value = serde_json::from_str(text.trim()).expect("JSON");
+        assert_eq!(row["undo_entry"], 17);
+        std::fs::remove_dir_all(root).expect("cleanup");
+    }
+
     fn audit_entry() -> AuditEntry<'static> {
         AuditEntry {
+            undo_entry: None,
             frame: 1,
             unix_ms: 2,
             method: "agent.hello",
@@ -1017,6 +1041,7 @@ mod tests {
         let path = dir.join("audit.jsonl");
         let mut log = AuditLog::open(path.clone());
         log.record(&AuditEntry {
+            undo_entry: None,
             frame: 7,
             unix_ms: 1_700_000_000_000,
             method: "scene.spawn",
@@ -1027,6 +1052,7 @@ mod tests {
             client: "test",
         });
         log.record(&AuditEntry {
+            undo_entry: None,
             frame: 8,
             unix_ms: 1_700_000_000_001,
             method: "scene.despawn",
@@ -1163,3 +1189,14 @@ pub struct AuditObserver {
     /// Called after an audit line is recorded, including refused and expired calls.
     pub recorded: fn(&mut regia_ecs::prelude::World, &AuditEntry<'_>, &serde_json::Value),
 }
+
+/// Optional host undo-history probe used to correlate successful scene edits with audit rows.
+#[derive(Resource, Clone, Copy)]
+pub struct AuditUndoSource {
+    /// Undo entry observed for this request, including a pending transaction's reserved id.
+    /// Hosts may clear a per-request mark before handling calls; this probe must not mutate the world.
+    pub current: fn(&World) -> Option<u64>,
+}
+
+#[derive(Resource, Default)]
+pub(crate) struct CreatedUndoEntry(pub Option<u64>);

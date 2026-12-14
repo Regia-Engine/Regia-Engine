@@ -12,6 +12,9 @@ use crate::query_column::{CellList, NearTri};
 use crate::query_index::{Plane, QueryIndex, canonical_mm_key, reported_normal, unit_up, xz_outside};
 use crate::{TriRef, WorldGeom};
 use regia_detsim::float::{det_clamp, det_max, det_min};
+use regia_phys_core::query::floor::{
+    FloorHitId, FloorKind, FloorQuery, FloorRule, FloorSample as PhysFloorSample, GroundRule,
+};
 
 /// The kind of a queried surface.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1039,6 +1042,166 @@ impl WorldGeom {
     #[must_use]
     pub fn place_floor(&self, state: &GeomState, x: f32, z: f32) -> SurfaceHit {
         self.support_for_placement(state, x, z)
+    }
+
+    /// Borrow this cooked geometry and its mutable [`GeomState`] as a unified
+    /// [`regia_phys_core::query::floor::FloorQuery`] with zero heap allocation.
+    #[inline]
+    #[must_use]
+    pub fn as_floor_query<'a>(&'a self, state: &'a GeomState) -> WorldGeomFloor<'a> {
+        WorldGeomFloor { geom: self, state }
+    }
+
+    /// Unified [`FloorQuery::floor_under`] over this cooked geometry and `state`.
+    #[inline]
+    #[must_use]
+    pub fn floor_under(&self, state: &GeomState, xz: [f32; 2], y: f32) -> Option<PhysFloorSample> {
+        self.as_floor_query(state).floor_under(xz, y)
+    }
+
+    /// Unified [`FloorQuery::floor_with_rule`] dispatching [`GroundRule::Layered`] vs
+    /// [`GroundRule::RawGrid`].
+    #[inline]
+    #[must_use]
+    pub fn floor_with_rule(
+        &self,
+        state: &GeomState,
+        xz: [f32; 2],
+        y: f32,
+        rule: GroundRule,
+    ) -> Option<PhysFloorSample> {
+        self.as_floor_query(state).floor_with_rule(xz, y, rule)
+    }
+}
+
+/// Allocation-free [`FloorQuery`] view over a cooked [`WorldGeom`] and [`GeomState`].
+///
+/// Every method uses stack-resident [`SpanBuf`] buffers and calls the exact Stage B column kernel
+/// (`support`, `floors_at`, `ceiling_above`, `fallback`), preserving every Stage B bit.
+#[derive(Clone, Copy, Debug)]
+pub struct WorldGeomFloor<'a> {
+    /// Cooked world geometry.
+    pub geom: &'a WorldGeom,
+    /// Dynamic ground-edit and blocker state.
+    pub state: &'a GeomState,
+}
+
+impl WorldGeomFloor<'_> {
+    #[inline]
+    fn surface_to_phys(hit: SurfaceHit, layer: u32, rule_override: Option<FloorRule>) -> PhysFloorSample {
+        let (kind, hit_id, default_rule) = match hit.kind {
+            SurfaceKind::Ground => (FloorKind::Terrain, FloorHitId::Terrain, FloorRule::TerrainInReach),
+            SurfaceKind::Floor | SurfaceKind::Roof | SurfaceKind::Wall | SurfaceKind::Blocker => {
+                let tri_id = hit.tri.map_or(0, |t| t.triangle);
+                (
+                    FloorKind::Surface,
+                    FloorHitId::Triangle(tri_id),
+                    FloorRule::SurfaceInReach,
+                )
+            }
+        };
+        PhysFloorSample {
+            y: hit.y,
+            normal: hit.normal,
+            kind,
+            layer,
+            hit_id,
+            rule: rule_override.unwrap_or(default_rule),
+        }
+    }
+
+    #[inline]
+    fn count_lids_above(spans: &SpanBuf, y: f32) -> u32 {
+        let mut count = 0u32;
+        for span in spans.spans() {
+            if span.ceiling.is_some_and(|c| c.y > y) {
+                count = count.saturating_add(1);
+            }
+        }
+        count
+    }
+}
+
+impl FloorQuery for WorldGeomFloor<'_> {
+    fn floor_under(&self, xz: [f32; 2], y: f32) -> Option<PhysFloorSample> {
+        let support = self.geom.support(self.state, xz[0], xz[1], y);
+        let mut spans = SpanBuf::default();
+        self.geom.floors_at(self.state, xz[0], xz[1], &mut spans);
+        let layer = Self::count_lids_above(&spans, support.floor.y);
+        Some(Self::surface_to_phys(support.floor, layer, None))
+    }
+
+    fn raw_ground(&self, xz: [f32; 2]) -> Option<PhysFloorSample> {
+        let hit = self
+            .geom
+            .ground_hit(self.state, xz[0], xz[1], true)
+            .unwrap_or_else(|| self.geom.fallback(self.state, xz[0], xz[1]));
+        Some(PhysFloorSample {
+            y: hit.y,
+            normal: hit.normal,
+            kind: FloorKind::Terrain,
+            layer: 0,
+            hit_id: FloorHitId::Terrain,
+            rule: FloorRule::RawGrid,
+        })
+    }
+
+    fn nearest_floor(&self, xz: [f32; 2], y: f32) -> Option<PhysFloorSample> {
+        let mut spans = SpanBuf::default();
+        self.geom.floors_at(self.state, xz[0], xz[1], &mut spans);
+        let list = spans.spans();
+        if list.is_empty() {
+            let hit = self.geom.fallback(self.state, xz[0], xz[1]);
+            return Some(Self::surface_to_phys(hit, 0, Some(FloorRule::NearestBand)));
+        }
+        let mut best = list[0].floor;
+        let mut best_dist = (best.y - y).abs();
+        for span in &list[1..] {
+            let d = (span.floor.y - y).abs();
+            if d < best_dist {
+                best = span.floor;
+                best_dist = d;
+            }
+        }
+        let layer = Self::count_lids_above(&spans, best.y);
+        Some(Self::surface_to_phys(best, layer, Some(FloorRule::NearestBand)))
+    }
+
+    fn rest_floor(&self, xz: [f32; 2], _y: f32, hull_clearance: f32) -> Option<PhysFloorSample> {
+        let clearance = if hull_clearance.is_finite() && hull_clearance > 0.0 {
+            hull_clearance
+        } else {
+            0.0
+        };
+        let mut spans = SpanBuf::default();
+        self.geom.floors_at(self.state, xz[0], xz[1], &mut spans);
+        let found = spans.spans().iter().rev().find(|s| {
+            s.floor.kind == SurfaceKind::Floor && s.ceiling.is_none_or(|c| c.y - s.floor.y >= clearance)
+        });
+        match found {
+            Some(span) => {
+                let layer = Self::count_lids_above(&spans, span.floor.y);
+                Some(Self::surface_to_phys(
+                    span.floor,
+                    layer,
+                    Some(FloorRule::HeadroomFit),
+                ))
+            }
+            None => {
+                let hit = self.geom.fallback(self.state, xz[0], xz[1]);
+                Some(Self::surface_to_phys(hit, 0, Some(FloorRule::TerrainInReach)))
+            }
+        }
+    }
+
+    fn ceiling_over(&self, xz: [f32; 2], y: f32) -> Option<f32> {
+        self.geom.ceiling_above(self.state, xz[0], xz[1], y).map(|h| h.y)
+    }
+
+    fn layer_of_point(&self, pos: [f32; 3]) -> u32 {
+        let mut spans = SpanBuf::default();
+        self.geom.floors_at(self.state, pos[0], pos[2], &mut spans);
+        Self::count_lids_above(&spans, pos[1])
     }
 }
 

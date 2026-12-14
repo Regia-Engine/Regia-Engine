@@ -28,8 +28,9 @@ are the map of terms.
 
 ## What Regia Engine is
 
-Regia Engine is a 3D game engine written entirely in Rust. A game is a Rust crate: you write your
-gameplay as ECS systems and components, author levels, prefabs, materials and UI as text files,
+Regia Engine is a 3D game engine with Rust engine, editor and gameplay APIs. Shaders are WGSL;
+media codecs and the opt-in Lua runtime can use native dependencies. A game is a Rust crate:
+you write gameplay as ECS systems and components, author levels, prefabs, materials and UI as text files,
 and the engine supplies the rest: a window and input on every platform, a physically based
 renderer, physics, animation, audio, runtime UI, navigation, a gameplay framework, an editor with
 play-in-editor and code hot reload, and the tooling to cook and package the result.
@@ -57,8 +58,9 @@ Regia Engine's own `regia_ecs` facade). The pieces you will meet most often:
 - **Agent-native.** Every capability a human has in the editor is also available to an AI agent
   through a typed, documented, testable protocol (JSON-RPC, and MCP through `regia mcp`).
   Agents query and edit the scene, load assets, take screenshots, step the simulation, inject
-  input and assert on the result. Every agent change is undoable, attributed and audited.
-  Everything the engine stores is diffable text, so agent edits review like code. See
+  input and assert on the result. Editor edits that support undo use the shared undo stack;
+  runtime actions such as advancing frames or quitting have their own effects. Authored scene and
+  graph documents use diffable text; cooked meshes, textures and packed assets are binary. See
   [Agent protocol and MCP](user-guide/agent-protocol.md).
 - **Rust first.** Engine, editor, tools and gameplay are all Rust: behavior is Rust code that
   hot reloads into the running editor ([Hot reload](user-guide/hot-reload.md)). The one scripting
@@ -74,10 +76,11 @@ Regia Engine's own `regia_ecs` facade). The pieces you will meet most often:
 - **Physically based by default.** Lights are in lux and candela, the camera is exposed in EV100,
   the display transform is AgX. Get the light levels right and the image follows
   ([The default look](user-guide/default-look.md)).
-- **Deterministic when you need it.** A fixed timestep, manual time stepping and an offscreen
-  renderer make two runs produce byte-identical screenshots, which is how the engine's own
-  golden-image tests and your game's agent tests work.
-- **Ships a real game.** Regia Engine's first title is *Direct Order 27*, which drives a large part of
+- **Reproducible tests.** A fixed timestep, manual time stepping and an offscreen renderer
+  support controlled agent tests. Image goldens use the same scene, inputs, seed, render settings
+  and reference backend (lavapipe); matching the timestep alone does not guarantee identical
+  pixels on different GPU backends. See [Golden images](agents/goldens.md).
+- **Driven by a game project.** *Direct Order 27* drives a large part of
   the feature set and its priorities: terrain, atmosphere and the sim bridge exist because that
   game needs them.
 
@@ -88,11 +91,20 @@ Regia Engine's own `regia_ecs` facade). The pieces you will meet most often:
 | Linux x86_64 (Wayland and X11), including Steam Deck | yes | yes | Vulkan |
 | Windows 10/11 x86_64 | yes | yes | DX12 or Vulkan |
 | Android arm64-v8a | yes | no | Vulkan |
-| macOS | builds and tests on Metal, testing only: no release build ([macOS](user-guide/macos.md)) | not verified | Metal |
+| [macOS](user-guide/macos.md) (Apple Silicon, macOS 13+; a shipping platform, ADR-8821; packaged by `crates/regia_cli/src/commands/package_macos.rs`) | yes | yes | Metal |
 
 The renderer runs on `wgpu`; it never falls back to OpenGL. Every engine change is built for
-Linux, Windows and Android. Packaging produces a Linux `tar.gz`, a Windows `zip`, and an Android
-APK or AAB, plus a Steam depot layout ([Packaging](user-guide/packaging.md)).
+Linux, Windows, Android, and macOS (Apple Silicon, macOS 13+, built and tested on a Mac; ADR-8821,
+`crates/regia_cli/src/commands/package_macos.rs`).
+macOS builds target `aarch64-apple-darwin`; Intel and universal binaries are not supported.
+
+Packaging produces a Linux `tar.gz` or AppImage, a Windows `zip`, an Android APK or AAB, and,
+on a Mac, a macOS `.app` in a `.dmg` (dedicated-server packages stay Linux and Windows), plus a
+Steam depot layout where supported ([Packaging](user-guide/packaging.md)). Mac packages are ad-hoc signed and not notarized until
+Developer ID signing is available; see [macOS](user-guide/macos.md) for packaging and
+[Installing a game on a Mac](user-guide/install-macos.md) for the player's approval steps.
+Platform support does not replace release verification: remaining checks and measured results
+belong to the release's platform reports.
 
 ## How this manual is organized
 
@@ -115,11 +127,16 @@ APK or AAB, plus a Steam depot layout ([Packaging](user-guide/packaging.md)).
 7. **Agent guide**: task-oriented pages for AI agents driving the protocol. The same pages are
    the exact method parameters and examples.
 
-Every code block marked `rust` in this book is compiled against the engine by
-`cargo xtask book-check`, and every RON block that names a format (`ron,material`, `ron,ui`, …)
-is parsed by that format's real loader. The same check runs `agent-coverage`: every method the
-agent dispatcher registers has a schema entry, a bundled guide topic, a row in the coverage map,
-a mention on its guide page, and a test that calls it. Features that are specified but not built yet are marked
+Runnable code blocks marked `rust` in this book are compiled against the engine by
+`cargo xtask book-check`; blocks marked `rust,ignore` are illustrative fragments or require
+the reader's project and are excluded from that compilation. RON blocks that name a format
+(`ron,material`, `ron,ui`, …) are parsed by that format's real loader. The same check runs
+`agent-coverage`: every method the agent dispatcher registers has a schema entry, a bundled guide
+topic, a row in the coverage map, a mention on its guide page, and a test that calls it.
+`cargo xtask agent-examples` checks the
+agent examples' schema shapes separately; it skips editor-only methods and marked fragments.
+It does not execute each example. Clean-machine installs, device passes and owner reviews
+require their recorded sessions. Features that are specified but not built yet are marked
 **planned** with the specification section that describes them.
 
 ## Conventions used here

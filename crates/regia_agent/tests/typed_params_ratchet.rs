@@ -231,6 +231,21 @@ const ALLOWED: &[(&str, usize, &str)] = &[
         1,
         "`height` of an extent is required: a miss or a wrong type is refused through `ok_or_else(bad)`",
     ),
+    (
+        "log_triage/analysis.rs",
+        4,
+        "reads the `frames` array and the `loading`/`hidden`/`visible` flags of a logged `frame_summary` event, not request parameters: a field of another type in a log line is skipped like any malformed entry",
+    ),
+    (
+        "release_tools/crashes.rs",
+        1,
+        "reads the `gpus` list of a crash report's system section, not request parameters: a report without that list falls back to its `gpu` field, then to `unknown`",
+    ),
+    (
+        "ragdoll_v2.rs",
+        2,
+        "`bones[].name` and `id` are required: a miss, a wrong type, an empty name or a zero id is refused through `ok_or_else` after the filter, with `ragdoll_v2_bad_skeleton` or `ragdoll_v2_not_found`",
+    ),
 ];
 
 /// Files under `src/` that read every parameter, required ones too, through `crate::params`, so a

@@ -26,11 +26,16 @@
 //!   the grid and editable; it is written back as `# note:` lines (one undo step) and exports carry it (PO `#.`,
 //!   XLIFF note).
 //! - **Preview language** ([`preview`], ADR-7855): the toolbar's locale picker for the viewport and play.
+//! - **Localized asset variants** ([`variants`], ADR-13389): the assets with per-locale replacements under
+//!   `assets/localized/<L>/`, the locales each one lacks, per-locale coverage, and Make variant (one undo step).
+//! - **Keys in text fields** ([`keys`], ADR-13389): Inspector text fields holding `"loc:<key>"` show the key's
+//!   text in the preview locale, pick keys with search, and turn plain text into a new key.
 //!
 //! The panel does not edit `localization.ron` (the locale list is Project Settings' job).
 //! Agent surface: `editor.loc_table`, `editor.loc_set`, `editor.loc_gather`, `editor.loc_usages`,
 //! `editor.loc_pseudo`, `editor.loc_export`, `editor.loc_import`, `editor.loc_compile`,
-//! `editor.loc_set_comment`, `editor.preview_locale` ([`agent`]).
+//! `editor.loc_set_comment`, `editor.preview_locale`, `editor.loc_variants`, `editor.loc_variant_create`,
+//! `editor.loc_keys`, `editor.loc_key_new`, `editor.loc_key_pick` ([`agent`]).
 
 use std::path::{Path, PathBuf};
 
@@ -42,9 +47,12 @@ use crate::data_panels::PanelError;
 pub mod agent;
 pub mod compile;
 pub mod exchange;
+pub mod keys;
 pub mod model;
 pub mod ops;
 pub mod preview;
+pub mod text_pick;
+pub mod variants;
 
 pub use agent::methods;
 use model::{CellState, Filter, LocProject, LocTable, Query, err};
@@ -153,6 +161,14 @@ pub struct LocPanel {
     pub context_for: Option<String>,
     /// The last link click's status line.
     pub link_status: Option<String>,
+    /// The last localized-variant scan ([`variants::scan_variants`]); `None` until one runs.
+    pub variants: Option<variants::VariantReport>,
+    /// The variant list's path filter (case-insensitive substring).
+    pub variants_search: String,
+    /// The Inspector's key catalog, dropped when the files are read again.
+    keys: Option<keys::CachedKeys>,
+    /// The project whose files the key catalog could not read (not retried until a reload).
+    keys_failed: Option<PathBuf>,
 }
 
 impl Default for LocPanel {
@@ -186,6 +202,10 @@ impl Default for LocPanel {
             context_text: String::new(),
             context_for: None,
             link_status: None,
+            variants: None,
+            variants_search: String::new(),
+            keys: None,
+            keys_failed: None,
         }
     }
 }
@@ -208,6 +228,7 @@ impl LocPanel {
             self.root = Some(root.to_path_buf());
             self.project = None;
             self.table = None;
+            self.keys = None;
             let project = model::read_project(root)?;
             self.table = Some(model::build_table(&project, self.query.long_ratio));
             self.project = Some(project);
@@ -356,7 +377,10 @@ pub fn run_gather(world: &mut World, dry_run: bool) -> Result<GatherOutcome, Pan
             format!("no locales: create {}/<locale>/ first", model::LOCALIZATION_DIR),
         ));
     }
-    let gathered = ops::gather(&root, &project)?;
+    let sources = crate::extension::loc_sources::sources(world);
+    let gathered = crate::extension::loc_sources::with_formats(&sources, |formats| {
+        ops::gather_with(&root, &project, formats)
+    })?;
     let plan = ops::plan_gather(&project, &gathered);
     let mut outcome = GatherOutcome {
         files_scanned: gathered.files_scanned,
@@ -406,7 +430,10 @@ pub fn find_usages(world: &mut World, key: &str) -> Result<(Vec<Usage>, bool), P
             .map(|p| (root.to_path_buf(), p))
             .ok_or_else(|| err("io_failed", "the localization files were not read"))
     })?;
-    let gathered = ops::gather(&root, &project)?;
+    let sources = crate::extension::loc_sources::sources(world);
+    let gathered = crate::extension::loc_sources::with_formats(&sources, |formats| {
+        ops::gather_with(&root, &project, formats)
+    })?;
     let graph = ops::registry_graph(world);
     let found = ops::usages(&gathered, key, graph.as_ref());
     let mut panel = world.remove_resource::<LocPanel>().unwrap_or_default();
@@ -450,6 +477,11 @@ enum Action {
     },
     PreviewImport(PathBuf),
     ApplyImport,
+    ScanVariants,
+    CreateVariant {
+        path: String,
+        locale: String,
+    },
 }
 
 fn state_fill(state: CellState) -> egui::Color32 {
@@ -524,6 +556,10 @@ pub fn loc_panel(ui: &mut egui::Ui, world: &mut World, play: Option<&mut World>)
                 panel.last_import = Some(outcome);
             }
         }),
+        Some(Action::ScanVariants) => variants::scan_variants(world).map(|_| ()),
+        Some(Action::CreateVariant { path, locale }) => {
+            variants::create_variant(world, &path, &locale).map(|_| ())
+        }
     };
     if let Err(e) = result
         && let Some(mut panel) = world.get_resource_mut::<LocPanel>()
@@ -619,6 +655,7 @@ fn draw(ui: &mut egui::Ui, panel: &mut LocPanel) -> Option<Action> {
     });
     exchange_row(ui, panel, &mut action);
     compile_report(ui, panel, &mut action);
+    variants_section(ui, panel, &mut action);
     if let Some(e) = &panel.error {
         e.draw(ui);
     }
@@ -1206,4 +1243,115 @@ fn exchange_row(ui: &mut egui::Ui, panel: &mut LocPanel, action: &mut Option<Act
             n = if i.written { "" } else { " (nothing changed)" }
         ));
     }
+}
+
+/// The Localized asset variants section: Scan, per-locale coverage, and the bases with the locales they
+/// have and lack (a Make button per missing locale). The list draws only its visible rows.
+fn variants_section(ui: &mut egui::Ui, panel: &mut LocPanel, action: &mut Option<Action>) {
+    let _header = egui::CollapsingHeader::new(tr!("ed-loc-panel-localized-asset-variants", "Localized asset variants"))
+        .id_salt("loc_panel_variants")
+        .show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                let scan = ui
+                    .button(tr!("ed-loc-panel-scan-variants", "Scan variants"))
+                    .on_hover_text(tr!(
+                        "ed-loc-panel-scan-variants-hint",
+                        "List the assets under assets/localized/<locale>/ and the target locales each one lacks"
+                    ));
+                #[cfg(test)]
+                tests::record(ui, "scan_variants", scan.rect);
+                if scan.clicked() {
+                    *action = Some(Action::ScanVariants);
+                }
+                let label = ui.label(tr!("ed-loc-panel-filter", "Filter"));
+                ui.text_edit_singleline(&mut panel.variants_search).labelled_by(label.id);
+            });
+            let Some(report) = &panel.variants else {
+                ui.weak(tr!("ed-loc-panel-variants-not-scanned", "Not scanned yet."));
+                return;
+            };
+            if report.rows.is_empty() {
+                ui.weak(tr!(
+                    "ed-loc-panel-no-variants",
+                    "No asset has a localized variant. Make one from an asset's menu in the Content Browser."
+                ));
+            }
+            for c in &report.coverage {
+                ui.horizontal(|ui| {
+                    ui.label(format!("{:>6}", c.locale));
+                    ui.add(
+                        egui::ProgressBar::new((c.percent / 100.0) as f32)
+                            .desired_width(160.0)
+                            .text(format!("{:.0} %", c.percent)),
+                    );
+                    ui.weak(tr!(
+                        "ed-loc-panel-variants-coverage",
+                        "{ $variants }/{ $bases } assets have a variant",
+                        variants = c.variants,
+                        bases = c.bases
+                    ));
+                });
+            }
+            let needle = panel.variants_search.to_lowercase();
+            let rows: Vec<&variants::VariantRow> = report
+                .rows
+                .iter()
+                .filter(|r| needle.is_empty() || r.base.to_lowercase().contains(&needle))
+                .collect();
+            let warn = crate::theme::tone(ui.ctx(), crate::theme::Tone::Warn, egui::Color32::from_rgb(230, 150, 90));
+            let row_height = ui.spacing().interact_size.y;
+            egui::ScrollArea::vertical()
+                .id_salt("loc_panel_variant_rows")
+                .max_height(200.0)
+                .show_rows(ui, row_height, rows.len(), |ui, range| {
+                    for row in &rows[range] {
+                        ui.horizontal(|ui| {
+                            ui.monospace(&row.base);
+                            if !row.base_exists {
+                                ui.weak(tr!("ed-loc-panel-variant-no-base", "(no base asset)"));
+                            }
+                            ui.label(tr!(
+                                "ed-loc-panel-variant-has",
+                                "has: { $locales }",
+                                locales = row.present.join(", ")
+                            ));
+                            if !row.missing.is_empty() {
+                                ui.colored_label(
+                                    warn,
+                                    tr!(
+                                        "ed-loc-panel-variant-lacks",
+                                        "lacks: { $locales }",
+                                        locales = row.missing.join(", ")
+                                    ),
+                                );
+                            }
+                            if row.base_exists {
+                                for locale in &row.missing {
+                                    let make = ui
+                                        .small_button(tr!(
+                                            "ed-loc-panel-make-variant-for",
+                                            "Make { $locale }",
+                                            locale = locale.as_str()
+                                        ))
+                                        .on_hover_text(tr!(
+                                            "ed-loc-panel-make-variant-hint",
+                                            "Copy the asset to assets/localized/{ $locale }/ as its { $locale } variant",
+                                            locale = locale.as_str()
+                                        ));
+                                    #[cfg(test)]
+                                    tests::record(ui, &format!("make_variant:{}:{locale}", row.base), make.rect);
+                                    if make.clicked() {
+                                        *action = Some(Action::CreateVariant {
+                                            path: format!("assets/{}", row.base),
+                                            locale: locale.clone(),
+                                        });
+                                    }
+                                }
+                            }
+                        });
+                    }
+                });
+        });
+    #[cfg(test)]
+    tests::record(ui, "variants_header", _header.header_response.rect);
 }

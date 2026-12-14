@@ -29,6 +29,13 @@ fn edit_app() -> App {
         .init_resource::<EditorCamera>()
         .init_resource::<regia_editor::viewport::GizmoState>()
         .init_resource::<regia_editor::viewport::ViewportSettings>();
+    // `Driver::wheel` sends pixel-delta wheel events. With `camera.trackpad_scroll` at `auto`,
+    // macOS reads those as a two-finger trackpad pan (ADR-10152, tested in `os_input`), so these
+    // tests pin `zoom`, the value `auto` already resolves to on other systems: every host drives
+    // the same wheel path.
+    app.insert_resource(regia_editor::os_input::TrackpadSetting(
+        regia_editor::os_input::TrackpadScroll::Zoom,
+    ));
     let open = level_io::new_level(app.world_mut());
     app.world_mut().insert_resource(open);
     regia_editor::agent_ext::install(app.world_mut());

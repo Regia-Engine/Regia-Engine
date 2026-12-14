@@ -332,7 +332,8 @@ fn device_material_change_round() {
     let source = std::fs::read_to_string(&edit).expect("source");
     assert!(source.contains(&from), "{edit} contains {from:?}");
     let pressed = Instant::now();
-    std::fs::write(&edit, source.replacen(&from, &to, 1)).expect("edit");
+    regia_test_utils::write_atomic(Path::new(&edit), source.replacen(&from, &to, 1).as_bytes())
+        .expect("atomic edit");
     let job = FastIterateJob {
         run: 1,
         launch: 1,
@@ -347,7 +348,11 @@ fn device_material_change_round() {
                 incremental: true,
             })
             .map_err(|e| e.to_string())?;
-            match report.errors.first() {
+            match report
+                .errors
+                .iter()
+                .find(|(_, error)| !error.starts_with("unsupported source extension"))
+            {
                 Some((path, error)) => Err(format!("{path}: {error}")),
                 None => Ok(()),
             }
@@ -375,7 +380,11 @@ fn device_material_change_round() {
         })
     );
     // Put the source back for the next round.
-    let _ = std::fs::write(&edit, source);
+    regia_test_utils::write_atomic(Path::new(&edit), source.as_bytes()).expect("restore source");
     assert!(report.ok(), "{:#}", report.to_json());
     assert!(!report.delta.sent.is_empty(), "the edit cooked to a changed file");
+    assert_ne!(
+        after, before,
+        "the device must visibly reload the edited material"
+    );
 }

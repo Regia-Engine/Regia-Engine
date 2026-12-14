@@ -761,8 +761,10 @@ fn sweep_body(
 /// For a pair already in contact at the start, with `n` the start normal (A toward B): the
 /// first time some point of A passes `depth` beyond B's support plane along `n`, while A and B
 /// really overlap there, with that point. `None` when A never crosses that deep (resting and
-/// sliding contacts, whose penetration stays within the solver's slop) or crosses only beside
-/// B. The separation along the fixed axis `n`, `n · s_B(−n) − n · s_A(n)`, shrinks no faster than
+/// sliding contacts, whose penetration stays within the solver's slop), when A is already
+/// that deep at `t = 0` (the solver owns the contact; a hit there would rewind the pose to
+/// the pre-step transform), or when A crosses only beside B. The separation along the fixed
+/// axis `n`, `n · s_B(−n) − n · s_A(n)`, shrinks no faster than
 /// `max(0, n · v_A) + |n × ω_A| R_A`, so conservative advancement finds the first crossing.
 fn plane_crossing(
     a: &ConvexInput,
@@ -776,6 +778,10 @@ fn plane_crossing(
     let pose_b = motion_b.start;
     let plane = n.dot(b.support_point(pose_b, -n));
     let separation = |t: f32| plane - n.dot(a.support_point(motion_a.pose_at(t), n));
+    let start = separation(0.0);
+    if !start.is_finite() || start <= -depth {
+        return None;
+    }
     let end = separation(1.0);
     if end.is_nan() || end >= -depth {
         return None;
@@ -1064,6 +1070,52 @@ mod tests {
             (hi.x - 2f32.sqrt()).abs() < 1e-5 && (lo.x + 2f32.sqrt()).abs() < 1e-5,
             "{lo} {hi}"
         );
+    }
+
+    /// Two cubes already overlapping along the contact normal are not a crossing this step.
+    /// A hit at `t = 0` would put the swept body back on its pre-step pose.
+    #[test]
+    fn plane_crossing_ignores_a_pair_already_past_the_band() {
+        let a = ConvexInput::cuboid(Vec3::splat(0.5));
+        let b = ConvexInput::cuboid(Vec3::splat(0.5));
+        let motion_a = RigidMotion {
+            start: Isometry::IDENTITY,
+            local_center: Vec3::ZERO,
+            linear: Vec3::new(0.0, -0.001, 0.0),
+            angular: Vec3::ZERO,
+        };
+        let motion_b = RigidMotion::stationary(Isometry::from_translation(Vec3::new(0.2, 0.0, 0.0)));
+        let hit = plane_crossing(&a, &motion_a, &b, &motion_b, Vec3::X, 0.02, 16);
+        assert!(hit.is_none(), "already past the band at t = 0: {hit:?}");
+    }
+
+    /// A bar whose tip starts on the contact plane and swings through it mid-step is a hit
+    /// strictly after `t = 0`.
+    #[test]
+    fn plane_crossing_reports_a_swing_that_starts_inside_the_band() {
+        let bar = ConvexInput::cuboid(Vec3::new(0.05, 0.5, 0.05));
+        let wall = ConvexInput::cuboid(Vec3::new(0.5, 2.0, 2.0));
+        // Tip at the origin, bar along +Y, left face touching the wall's right face.
+        let motion_a = RigidMotion {
+            start: Isometry::from_translation(Vec3::new(0.0, 0.5, 0.0)),
+            local_center: Vec3::new(0.0, -0.5, 0.0),
+            linear: Vec3::ZERO,
+            angular: Vec3::new(0.0, 0.0, 0.8),
+        };
+        let motion_b = RigidMotion::stationary(Isometry::from_translation(Vec3::new(-0.55, 0.5, 0.0)));
+        let hit = plane_crossing(
+            &bar,
+            &motion_a,
+            &wall,
+            &motion_b,
+            Vec3::new(-1.0, 0.0, 0.0),
+            0.02,
+            32,
+        );
+        let Some((t, _)) = hit else {
+            panic!("the bar swings through the wall");
+        };
+        assert!(t > 0.0 && t <= 1.0, "crossing time {t} is inside the step");
     }
 
     /// Pose bits `apply_impact` writes for the impact below, pinned (ADR-4773):

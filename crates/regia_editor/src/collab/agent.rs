@@ -170,6 +170,7 @@ pub(super) fn leave(world: &mut World, params: &Value) -> Result<Value, RpcError
     if let Some(mut session) = world.get_resource_mut::<Session>() {
         session.leave();
     }
+    coedit::session::teardown(world);
     participants(world, &json!({}))
 }
 
@@ -179,6 +180,33 @@ pub(super) fn participants(world: &mut World, params: &Value) -> Result<Value, R
 }
 
 pub(super) fn status(world: &World) -> Value {
+    let mut out = presence_status(world);
+    // The edit channel's fields (spec 127 § 3, § 12; ADR-10744) sit beside the presence ones.
+    let accepted: Vec<u64> = out["participants"]
+        .as_array()
+        .map(|rows| {
+            rows.iter()
+                .filter_map(|p| p["id"].as_u64())
+                .filter(|id| *id != 1)
+                .collect()
+        })
+        .unwrap_or_default();
+    let edit = world
+        .get_resource::<coedit::CoeditSession>()
+        .map_or_else(coedit::CoeditSession::off_status, |c| c.status(&accepted));
+    if let (Some(out), Value::Object(edit)) = (out.as_object_mut(), edit) {
+        out.extend(edit);
+        // Local edits made outside the edit channel and caught by the session hook (host: pushed
+        // as a snapshot; participant: put back by a snapshot resync).
+        let caught = world
+            .get_resource::<coedit::session::LocalState>()
+            .map_or(0, |local| local.caught);
+        out.insert("unreplicated_edits".into(), json!(caught));
+    }
+    out
+}
+
+fn presence_status(world: &World) -> Value {
     let Some(session) = world.get_resource::<Session>() else {
         return json!({"applied":false,"state":"off","address":null,"self_id":null,"participants":[],"pending":[],"error":null,"sent":0,"received":0,"invalid":0});
     };
@@ -282,7 +310,7 @@ fn schema(
     let result = if name == "editor.collab_jump" {
         "{ applied: false, participant, camera }"
     } else {
-        "{ applied: false, state, address, self_id, participants, pending, error, sent, received, invalid }"
+        "{ applied: false, state, address, self_id, participants, pending, error, sent, received, invalid, edit_channel, epoch, sequence, syncing, observers, unreplicated_edits }"
     };
     MethodSchema {
         name,

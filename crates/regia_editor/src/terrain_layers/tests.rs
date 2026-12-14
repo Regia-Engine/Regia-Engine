@@ -56,6 +56,100 @@ fn op(world: &mut World, e: Entity, op: EditLayerOp) {
 }
 
 #[test]
+fn parity_15_p236_weight_brush_writes_the_active_layer_at_the_cursor() {
+    use regia_terrain::{LayerWeightMap, TerrainPaint};
+    let (mut world, e) = world_with_terrain();
+    {
+        let mut terrain = world.get_mut::<Terrain>(e).expect("terrain");
+        terrain.layers.layers[0].albedo = [1.0, 0.0, 0.0];
+        let mut blue = terrain.layers.layers[0].clone();
+        blue.albedo = [0.0, 0.0, 1.0];
+        terrain.layers.layers.push(blue);
+    }
+    world
+        .entity_mut(e)
+        .insert(TerrainPaint(LayerWeightMap::new(129, 129, 2).expect("paint")));
+    world.init_resource::<TerrainTool>();
+    op(
+        &mut world,
+        e,
+        EditLayerOp::Create {
+            name: "Paint".into(),
+            blend: EditLayerBlend::Add,
+        },
+    );
+    let id = world
+        .get::<TerrainEditLayers>(e)
+        .expect("stack")
+        .active()
+        .expect("active");
+    let drawn_color = |world: &World| {
+        crate::terrain_tool::preview_mesh(
+            world.get::<Terrain>(e).expect("terrain"),
+            world.get::<TerrainPaint>(e),
+            129,
+        )
+        .0[72 * 129 + 76]
+            .color
+    };
+    let original_color = drawn_color(&world);
+    {
+        let mut tool = world.resource_mut::<TerrainTool>();
+        tool.brush.target = regia_terrain::brush::BrushTarget::LayerWeight { layer: 1 };
+        tool.select_mode(5);
+    }
+    tool_stroke(&mut world, e, Vec2::new(12.0, 8.0));
+    let painted = world.get::<TerrainPaint>(e).expect("paint").0.clone();
+    assert!(painted.get(1, 76, 72) > 0, "paint follows the cursor");
+    assert_eq!(painted.get(1, 0, 0), 0);
+    assert!(
+        world
+            .get::<TerrainEditLayers>(e)
+            .expect("stack")
+            .folded_weights(72 * 129 + 76)[1]
+            > 0.0,
+        "the brush must write the edit layer, not just TerrainPaint"
+    );
+    let shown = drawn_color(&world);
+    assert!(
+        shown[2] > original_color[2],
+        "the material mix reaches viewport vertex colors"
+    );
+    op(
+        &mut world,
+        e,
+        EditLayerOp::Set {
+            id,
+            patch: EditLayerPatch {
+                enabled: Some(false),
+                ..EditLayerPatch::default()
+            },
+        },
+    );
+    assert_eq!(world.get::<TerrainPaint>(e).expect("paint").0.get(1, 76, 72), 128);
+    assert_eq!(drawn_color(&world), original_color);
+    world.resource_scope::<UndoStack, ()>(|world, mut undo| {
+        assert!(undo.undo(world));
+    });
+    assert_eq!(world.get::<TerrainPaint>(e).expect("paint").0, painted);
+    assert_eq!(drawn_color(&world), shown);
+    world.resource_scope::<UndoStack, ()>(|world, mut undo| {
+        assert!(undo.undo(world));
+    });
+    assert_eq!(drawn_color(&world), original_color);
+    world.resource_scope::<UndoStack, ()>(|world, mut undo| {
+        assert!(undo.undo(world)); // Layer creation.
+    });
+    assert!(world.get::<TerrainEditLayers>(e).is_none());
+    assert_eq!(drawn_color(&world), original_color);
+    world.resource_scope::<UndoStack, ()>(|world, mut undo| {
+        assert!(undo.redo(world));
+        assert!(undo.redo(world));
+    });
+    assert_eq!(world.get::<TerrainPaint>(e).expect("paint").0, painted);
+}
+
+#[test]
 fn tool_strokes_write_the_active_layer_and_undo_bit_exactly() {
     let (mut world, e) = world_with_terrain();
     world.init_resource::<TerrainTool>();
@@ -224,6 +318,58 @@ fn agent_strokes_from_the_stroke_log_land_in_the_active_layer() {
         stack.flatten().iter().map(|h| h.to_bits()).collect::<Vec<_>>(),
         bits(&world, e)
     );
+}
+
+#[test]
+fn parity_15_p236_paint_weight_button_arms_the_cursor_brush() {
+    use crate::canvas_keys::test_input::{frame, key, tab_to};
+    use regia_terrain::brush::BrushTarget;
+    let (mut world, e) = world_with_terrain();
+    {
+        let mut terrain = world.get_mut::<Terrain>(e).expect("terrain");
+        let other = terrain.layers.layers[0].clone();
+        terrain.layers.layers.push(other);
+    }
+    world.init_resource::<TerrainTool>();
+    world.resource_mut::<TerrainTool>().brush.target = BrushTarget::LayerWeight { layer: 1 };
+    op(
+        &mut world,
+        e,
+        EditLayerOp::Create {
+            name: "Paint".into(),
+            blend: EditLayerBlend::Add,
+        },
+    );
+    let ctx = egui::Context::default();
+    let size = [700.0, 1000.0];
+    let mut draw = |ui: &mut egui::Ui| {
+        egui::CentralPanel::default().show(ui, |ui| layers_ui(ui, &mut world, Some(e)));
+    };
+    frame(&ctx, size, vec![], &mut draw);
+    tab_to(&ctx, size, "Paint weight", false, 60, &mut draw);
+    frame(
+        &ctx,
+        size,
+        vec![key(egui::Key::Enter, egui::Modifiers::NONE)],
+        &mut draw,
+    );
+    frame(&ctx, size, vec![], &mut draw);
+    drop(draw);
+    let tool = world.resource::<TerrainTool>();
+    assert!(tool.active, "Paint weight must arm the viewport brush");
+    assert_eq!(tool.brush.target, BrushTarget::LayerWeight { layer: 1 });
+    assert!(matches!(
+        tool.brush.mode,
+        regia_terrain::BrushMode::Assign { value: 1.0 }
+    ));
+    assert!(
+        world.get::<regia_terrain::TerrainPaint>(e).is_none(),
+        "arming must not paint (0, 0)"
+    );
+    tool_stroke(&mut world, e, Vec2::new(12.0, 8.0));
+    let paint = world.get::<regia_terrain::TerrainPaint>(e).expect("cursor paint");
+    assert!(paint.0.get(1, 76, 72) > 0);
+    assert_eq!(paint.0.get(1, 0, 0), 0);
 }
 
 #[test]
@@ -583,5 +729,102 @@ fn a_base_edit_survives_redo_of_the_first_layer_creation() {
             .expect("dirty tracker")
             .unsaved_tiles()
             .is_empty()
+    );
+}
+
+#[test]
+fn unweighted_material_channels_remain_available_to_the_layer_brush() {
+    let (mut world, e) = world_with_terrain();
+    {
+        let mut terrain = world.get_mut::<Terrain>(e).expect("terrain");
+        let other = terrain.layers.layers[0].clone();
+        terrain.layers.layers.push(other);
+    }
+    op(
+        &mut world,
+        e,
+        EditLayerOp::Create {
+            name: "Material".into(),
+            blend: EditLayerBlend::Add,
+        },
+    );
+    let id = world
+        .get::<TerrainEditLayers>(e)
+        .expect("stack")
+        .active()
+        .expect("active");
+    let mut channels = [0.0; regia_terrain::layers::MAX_LAYERS];
+    channels[0] = 1.0;
+    channels[1] = -1.0;
+    op(
+        &mut world,
+        e,
+        EditLayerOp::PaintWeights {
+            layer: Some(id),
+            index: 72 * 129 + 76,
+            channels,
+        },
+    );
+    world.init_resource::<TerrainTool>();
+    {
+        let mut tool = world.resource_mut::<TerrainTool>();
+        tool.brush.target = regia_terrain::brush::BrushTarget::LayerWeight { layer: 1 };
+        tool.select_mode(5);
+    }
+    assert!(
+        begin_stroke(&mut world, e, Vec2::new(12.0, 8.0), false),
+        "a registered material remains paintable when its current weight is zero"
+    );
+    end_stroke(&mut world);
+    pump(&mut world, true);
+    assert!(
+        world
+            .get::<TerrainEditLayers>(e)
+            .expect("stack")
+            .layer(id)
+            .expect("layer")
+            .weight_delta(72 * 129 + 76)[1]
+            > -1.0
+    );
+}
+
+#[test]
+fn a_material_brush_creates_its_painted_map_on_demand() {
+    let (mut world, e) = world_with_terrain();
+    {
+        let mut terrain = world.get_mut::<Terrain>(e).expect("terrain");
+        let other = terrain.layers.layers[0].clone();
+        terrain.layers.layers.push(other);
+    }
+    op(
+        &mut world,
+        e,
+        EditLayerOp::Create {
+            name: "Material".into(),
+            blend: EditLayerBlend::Add,
+        },
+    );
+    assert!(world.get::<regia_terrain::TerrainPaint>(e).is_none());
+    world.init_resource::<TerrainTool>();
+    {
+        let mut tool = world.resource_mut::<TerrainTool>();
+        tool.brush.target = regia_terrain::brush::BrushTarget::LayerWeight { layer: 1 };
+        tool.select_mode(5);
+    }
+    tool_stroke(&mut world, e, Vec2::new(12.0, 8.0));
+    assert_eq!(
+        world
+            .get::<regia_terrain::TerrainPaint>(e)
+            .expect("created map")
+            .0
+            .layers(),
+        2
+    );
+    assert!(
+        world
+            .get::<TerrainEditLayers>(e)
+            .expect("stack")
+            .folded_weights(72 * 129 + 76)[1]
+            > 0.5
     );
 }

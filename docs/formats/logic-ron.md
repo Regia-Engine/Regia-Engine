@@ -85,7 +85,7 @@ run time is checked when the action runs (a bad one fails that action).
   bindings are written into the entity blackboard before each of its ticks.
 
 - **Typed entity and world variables** (v2): a declared variable's type is its default's literal kind. When
-  the graph starts (its first tick, and again after a restart) each declared default is written into the
+  the graph starts (its first tick, after a restart, and on a kept hot reload; ADR-13677) each declared default is written into the
   entity's `Blackboard` (one is added when the entity has none) or the world board, unless the key is already
   there; the seed comes before the `BlackboardChanged` baseline, so it fires no rule. At compile time a
   built-in `logic::SetBlackboard` with a literal `key` naming a declared variable must keep its type: `set`

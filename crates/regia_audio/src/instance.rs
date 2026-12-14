@@ -5,10 +5,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use kira::{
-    sound::static_sound::StaticSoundHandle,
-    sound::{FromFileError, PlaybackState, streaming::StreamingSoundHandle},
-};
+use kira::{sound::PlaybackState, sound::static_sound::StaticSoundHandle};
+
+#[cfg(not(target_arch = "wasm32"))]
+use kira::sound::{FromFileError, streaming::StreamingSoundHandle};
 
 use crate::bus::tween;
 
@@ -90,6 +90,7 @@ pub struct SoundInstance {
 
 enum InstanceKind {
     Static(StaticSoundHandle),
+    #[cfg(not(target_arch = "wasm32"))]
     Streaming(Box<StreamingSoundHandle<FromFileError>>),
 }
 
@@ -105,6 +106,7 @@ impl SoundInstance {
     }
 
     /// Starts a streaming sound from its kira handle.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn from_streaming(handle: StreamingSoundHandle<FromFileError>) -> Self {
         let start_position = handle.position();
         Self {
@@ -148,6 +150,7 @@ impl SoundInstance {
         let fade = self.declicked(fade);
         match &mut self.inner {
             InstanceKind::Static(h) => h.stop(tween(fade)),
+            #[cfg(not(target_arch = "wasm32"))]
             InstanceKind::Streaming(h) => h.stop(tween(fade)),
         }
     }
@@ -158,6 +161,7 @@ impl SoundInstance {
         let fade = crate::sound::equal_power_fade_out(self.declicked(fade));
         match &mut self.inner {
             InstanceKind::Static(h) => h.stop(fade),
+            #[cfg(not(target_arch = "wasm32"))]
             InstanceKind::Streaming(h) => h.stop(fade),
         }
     }
@@ -168,6 +172,7 @@ impl SoundInstance {
         let fade = self.declicked(fade);
         match &mut self.inner {
             InstanceKind::Static(h) => h.pause(tween(fade)),
+            #[cfg(not(target_arch = "wasm32"))]
             InstanceKind::Streaming(h) => h.pause(tween(fade)),
         }
     }
@@ -177,6 +182,7 @@ impl SoundInstance {
         let fade = fade.max(DECLICK_FADE);
         match &mut self.inner {
             InstanceKind::Static(h) => h.resume(tween(fade)),
+            #[cfg(not(target_arch = "wasm32"))]
             InstanceKind::Streaming(h) => h.resume(tween(fade)),
         }
     }
@@ -187,6 +193,7 @@ impl SoundInstance {
         let db = crate::sound::safe_volume_db(db);
         match &mut self.inner {
             InstanceKind::Static(h) => h.set_volume(kira::Decibels(db), tween(fade)),
+            #[cfg(not(target_arch = "wasm32"))]
             InstanceKind::Streaming(h) => h.set_volume(kira::Decibels(db), tween(fade)),
         }
     }
@@ -197,6 +204,7 @@ impl SoundInstance {
         let rate = kira::PlaybackRate(crate::sound::safe_playback_rate(ratio));
         match &mut self.inner {
             InstanceKind::Static(h) => h.set_playback_rate(rate, tween(fade)),
+            #[cfg(not(target_arch = "wasm32"))]
             InstanceKind::Streaming(h) => h.set_playback_rate(rate, tween(fade)),
         }
     }
@@ -207,6 +215,7 @@ impl SoundInstance {
         let pan = kira::Panning(crate::sound::safe_pan(pan));
         match &mut self.inner {
             InstanceKind::Static(h) => h.set_panning(pan, tween(fade)),
+            #[cfg(not(target_arch = "wasm32"))]
             InstanceKind::Streaming(h) => h.set_panning(pan, tween(fade)),
         }
     }
@@ -215,6 +224,7 @@ impl SoundInstance {
     pub fn seek(&mut self, secs: f64) {
         match &mut self.inner {
             InstanceKind::Static(h) => h.seek_to(secs),
+            #[cfg(not(target_arch = "wasm32"))]
             InstanceKind::Streaming(h) => h.seek_to(secs),
         }
     }
@@ -223,6 +233,7 @@ impl SoundInstance {
     pub fn state(&self) -> PlaybackState {
         match &self.inner {
             InstanceKind::Static(h) => h.state(),
+            #[cfg(not(target_arch = "wasm32"))]
             InstanceKind::Streaming(h) => h.state(),
         }
     }
@@ -231,6 +242,7 @@ impl SoundInstance {
     pub fn position(&self) -> f64 {
         match &self.inner {
             InstanceKind::Static(h) => h.position(),
+            #[cfg(not(target_arch = "wasm32"))]
             InstanceKind::Streaming(h) => h.position(),
         }
     }
@@ -244,6 +256,7 @@ impl SoundInstance {
     pub fn pop_error(&mut self) -> Option<String> {
         match &mut self.inner {
             InstanceKind::Static(_) => None,
+            #[cfg(not(target_arch = "wasm32"))]
             InstanceKind::Streaming(h) => h.pop_error().map(|e| e.to_string()),
         }
     }

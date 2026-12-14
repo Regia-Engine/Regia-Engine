@@ -1,0 +1,109 @@
+name: Bug report
+description: Report a confirmed bug in the engine, the editor, the regia CLI or the docs.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for reporting a bug. Please search the [existing issues](https://github.com/Regia-Engine/Regia-Engine/issues) first.
+
+        - A question, or not sure it is a bug? Ask in [Discussions → Q&A](https://github.com/Regia-Engine/Regia-Engine/discussions/categories/q-a).
+        - A security problem? Do not open an issue: follow the [security policy](https://github.com/Regia-Engine/Regia-Engine/security/policy).
+  - type: input
+    id: version
+    attributes:
+      label: Regia version
+      description: The output of `regia --version`. If you built from source, add the commit.
+      placeholder: regia 0.8.0
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      description: Which part of Regia shows the bug?
+      options:
+        - Game runtime (a running or packaged game)
+        - Editor
+        - regia CLI (new, run, cook, doctor, ...)
+        - Rendering
+        - Physics, animation or audio
+        - Networking
+        - Assets and import
+        - Agent protocol or MCP
+        - Documentation
+        - Other
+    validations:
+      required: true
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Platform
+      description: Where does the bug happen? Pick every platform you saw it on.
+      multiple: true
+      options:
+        - Linux
+        - Windows
+        - macOS (Apple Silicon)
+        - Steam Deck
+        - Android
+        - iOS or iPadOS
+        - Web
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: Operating system, GPU and driver
+      description: The OS version, the GPU model and the GPU driver version.
+      placeholder: Fedora 43, AMD Radeon RX 7800 XT, Mesa 26.0.1
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: The smallest set of steps that shows the bug. Attach or link a small project or file if you can.
+      placeholder: |
+        1. regia new my-game --template ...
+        2. ...
+        3. ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+      description: What you expected to happen.
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior
+      description: What happened instead. Screenshots help for rendering and editor bugs.
+    validations:
+      required: true
+  - type: textarea
+    id: doctor
+    attributes:
+      label: regia doctor output
+      description: |
+        Paste the output of `regia doctor --redact` (skip it only for documentation bugs). `--redact` replaces your home directory, your user name and UUID-shaped IDs (such as GPU adapter UUIDs), but not everything private: device IDs in check names (an iOS device's UDID), SDK paths outside your home directory and a remote display host stay. Read it and remove anything you do not want public before you post.
+      render: text
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: Any log lines or error messages around the failure (crash messages, panics, validation errors). Remove anything private.
+      render: text
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before you submit
+      options:
+        - label: I searched the existing issues and this bug is not reported yet.
+          required: true
+        - label: This is not a security vulnerability (those go through the security policy, not an issue).
+          required: true

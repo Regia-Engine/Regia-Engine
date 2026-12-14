@@ -240,3 +240,13 @@ that. Defaults are `regia_fluid::sleep::DEFAULT_EPSILON` (0.001) and `DEFAULT_QU
 | `fluid_sleep_bad_grid` | `speeds` or a nonempty `still` has a length other than `nx * ny * nz`, or that product does not fit. |
 | `fluid_bad_param` | Required inputs are missing, a speed or `epsilon` is not a finite `f32`, or a supplied count does not fit its integer type. |
 | `fluid_too_many_cells` | `nx * ny * nz` is over 64³. |
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+fluid.destroy {"id": 1}
+fluid.stats {"id": 1}
+```

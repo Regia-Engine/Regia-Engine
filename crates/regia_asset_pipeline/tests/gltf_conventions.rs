@@ -64,6 +64,38 @@ fn cook_path_collects_lod_groups_and_sockets() {
     assert!(types.contains(&"regia_asset::PrefabSocketSet"));
 }
 
+/// Every model import writes the read-only `prefab/model` sub-asset (ADR-12509 (5)): its payload
+/// names the `model` sub-asset, depends on it, and has a `.meta` entry.
+#[test]
+fn every_model_import_writes_the_read_only_model_prefab() {
+    let glb = make_lod_socket_glb();
+    let parent = AssetId::new_random();
+    let imported =
+        import_gltf_glb_bytes(&glb, parent, Forward::Keep, "linux", TextureCookQuality::Low).expect("import");
+    let model = imported
+        .sub_assets
+        .iter()
+        .find(|s| s.path == "model")
+        .expect("model sub-asset");
+    let prefab = imported
+        .sub_assets
+        .iter()
+        .find(|s| s.path == regia_asset::MODEL_PREFAB_SUB_PATH)
+        .expect("prefab/model sub-asset");
+    assert_eq!(prefab.id, AssetId::sub_asset(parent, "prefab/model"));
+    assert_eq!(prefab.type_path, regia_asset::MODEL_PREFAB_TYPE_PATH);
+    assert_eq!(prefab.dependencies, vec![model.id]);
+    let decoded = regia_asset::ModelPrefab::from_postcard(&prefab.payload).expect("decode");
+    assert_eq!(decoded, regia_asset::ModelPrefab::new(model.id));
+    assert!(
+        imported
+            .meta_entries
+            .iter()
+            .any(|e| e.path == "prefab/model" && e.id == prefab.id && e.type_path == prefab.type_path),
+        "the .meta lists prefab/model"
+    );
+}
+
 #[test]
 fn rem_a52_and_orm_helpers() {
     let a = AssetId::new_random();

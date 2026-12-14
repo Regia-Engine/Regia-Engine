@@ -140,6 +140,9 @@ pub struct InterpClock {
     newest_tick: Option<u64>,
     /// Measured gaps `(tick before, tick after)` between received state frames (spec 120 § 9.7).
     gaps: VecDeque<(u64, u64)>,
+    /// A multiplayer pause's agreed tick: the clock advances to it and holds (spec 124 § 7.4
+    /// item 3, ADR-11890 item 8).
+    hold_at: Option<f64>,
 }
 
 impl InterpClock {
@@ -165,6 +168,37 @@ impl InterpClock {
             force_resync: false,
             newest_tick: None,
             gaps: VecDeque::new(),
+            hold_at: None,
+        }
+    }
+
+    /// Holds the clock at `tick` (spec 124 § 7.4 item 3: a frozen session's proxies advance until
+    /// their render time reaches the agreed tick, then hold; they never extrapolate past it, and the
+    /// hold is never a counted resync). `None` lifts the hold; call [`Self::rebase_after_hold`]
+    /// when the first state after the pause arrives.
+    pub fn set_hold_at(&mut self, tick: Option<u64>) {
+        self.hold_at = tick.map(|t| t as f64);
+    }
+
+    /// The tick the clock holds at, while a pause holds it.
+    pub fn hold_at(&self) -> Option<f64> {
+        self.hold_at
+    }
+
+    /// After a pause (spec 124 § 7.5 item 2): the arrival estimate is rebuilt from fresh samples
+    /// (those before the pause describe a server that has since stood still), while the playback
+    /// position stays where the hold left it and waits for the new target to catch up, so the
+    /// render time never moves backward and the pause is not a counted resync.
+    pub fn rebase_after_hold(&mut self) {
+        self.clear_samples();
+        self.offset_ms = 0.0;
+        self.late_run = None;
+        self.last_now = None;
+        self.newest_tick = None;
+        self.gaps.clear();
+        if self.interp_tick.is_some() {
+            self.holding = true;
+            self.rate = 0.0;
         }
     }
 
@@ -438,13 +472,20 @@ impl InterpClock {
         let target_ms = self.target_delay_ms();
         let want = est - target_ms / mspt;
         let Some(cur) = self.interp_tick else {
-            self.interp_tick = Some(want);
+            self.interp_tick = Some(self.hold_at.map_or(want, |cap| want.min(cap)));
             self.last_now = Some(now_ms);
             self.rate = 1.0;
             return self.interp_tick;
         };
         let dt = (now_ms - self.last_now.unwrap_or(now_ms)).max(0.0);
         self.last_now = Some(now_ms);
+        if let Some(cap) = self.hold_at {
+            // Paused: real time plays the render time up to the agreed tick, never past it.
+            let next = (cur + dt / mspt).min(cap).max(cur);
+            self.rate = if next >= cap { 0.0 } else { 1.0 };
+            self.interp_tick = Some(next);
+            return Some(next);
+        }
         let limit = self.settings.resync_error_ms;
         if self.holding {
             // Waiting for the target to catch up with a held clock.
@@ -2021,6 +2062,53 @@ impl Plugin for NetInterpolationPlugin {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Spec 124 § 7.4 item 3 and § 7.5 item 2 (ADR-11890 item 8): while a pause holds the clock it
+    /// plays up to the agreed tick and stops there (no extrapolation, no resync) however long the
+    /// pause; after it, the clock rebases on fresh arrivals without moving backward.
+    #[test]
+    fn a_pause_holds_the_proxy_clock_at_the_agreed_tick() {
+        let mspt = 1000.0 / 60.0;
+        let mut c = InterpClock::new(InterpolationSettings::default(), 60.0, 1.0);
+        let mut now = 0.0;
+        let mut last = None;
+        for tick in 0..120u64 {
+            c.on_state(tick, now);
+            last = c.advance(now);
+            now += mspt;
+        }
+        let before = last.expect("running");
+        let agreed = 119u64;
+        assert!(before < agreed as f64, "the render time trails the newest state");
+        let resyncs = c.resyncs();
+        c.set_hold_at(Some(agreed));
+        let mut prev = before;
+        // Ten seconds of frozen real time with no new state.
+        for _ in 0..600 {
+            now += mspt;
+            let t = c.advance(now).expect("held");
+            assert!(t >= prev, "never backward: {t} < {prev}");
+            assert!(t <= agreed as f64, "never past the agreed tick: {t}");
+            prev = t;
+        }
+        assert_eq!(prev, agreed as f64, "the proxies reach the agreed tick");
+        assert_eq!(c.resyncs(), resyncs, "a hold is not a resync");
+        // Resume: the server steps on from the agreed tick; the clock rebases on the first state.
+        c.set_hold_at(None);
+        let mut tick = agreed + 1;
+        c.on_state(tick, now);
+        c.rebase_after_hold();
+        for _ in 0..300 {
+            now += mspt;
+            tick += 1;
+            c.on_state(tick, now);
+            let t = c.advance(now).expect("running again");
+            assert!(t >= prev, "never backward after the resume: {t} < {prev}");
+            prev = t;
+        }
+        assert!(prev > agreed as f64 + 200.0, "the clock runs again: {prev}");
+        assert_eq!(c.resyncs(), resyncs, "the resume is not a resync");
+    }
 
     fn st(tick: u64, x: f32, v: Option<f32>) -> ProxyState {
         ProxyState {

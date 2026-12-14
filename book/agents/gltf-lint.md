@@ -16,7 +16,7 @@ The result includes `ok: true`, `path`, counts `meshes`, `primitives`, `triangle
 | `duplicate_meshes` | `{original, duplicate}` mesh indices. |
 | `coincident_triangles` | `{mesh, primitive, pair: {keeper, suspect}}`, all zero-based source indices. |
 | `rig_channels` | `{code, animation, channel, node}`. |
-| `skipped_primitives` | `{mesh, primitive, mode}` for points, lines, strips and fans. |
+| `skipped_primitives` | `{mesh, primitive, mode}` for points and lines. Strips and fans are compared (KI-TL-019). |
 
 `ok` means the scan completed, even when findings exist. Treat any nonempty finding list
 as requiring author review. A nonempty `skipped_primitives` means geometry coverage is partial.
@@ -29,7 +29,11 @@ ignoring winding, triangle order, primitive grouping, materials, normals, UVs an
 Signed zero compares equal. Distinct meshes with different shading or deformation can be
 intentional: this is an advisory geometry warning, not a safe merge recommendation.
 Multiple nodes referencing one mesh do not produce duplicate-mesh rows. Meshes containing
-unsupported topology are excluded from duplicate-mesh comparison. Unused meshes are inspected.
+points or lines are excluded from duplicate-mesh comparison. Unused meshes are inspected.
+
+Both modes visit triangle strips (mode 5) and fans (mode 6): they are expanded with the glTF 2.0
+§ 3.7.2.1 formulas before comparison, so a strip and the equivalent list are the same geometry.
+Triangle numbers in a strip or fan are positions in the expanded list (KI-TL-019, ADR-11421).
 
 Coincident triangles are compared **within each primitive**, before cook-time cleanup. Positions
 are quantized to a configurable grid using ties-to-even rounding; triangles sharing the same
@@ -51,7 +55,9 @@ is retained. The threshold comparisons are exclusive.
 This preserves the source predicate's **quantization-boundary limitation**: nearby corners in
 different grid cells are not candidates. It does not detect intersecting triangles, coplanar
 partial overlap, overlap across primitives or overlap after node/instance transforms. All
-measurements use glTF source-local meters, before import scale or forward-axis conversion.
+measurements use glTF source-local meters, before import scale or forward-axis conversion, as
+ADR-8068 requires: two meshes that coincide only after their node transforms are not reported in
+either mode (`ki_tl_019_coincidence_uses_the_source_local_space_adr_8068_requires`).
 The report never recommends deleting rigged or morphing data automatically.
 
 ## Settings
@@ -75,7 +81,7 @@ The Rust API takes the same `GltfLintSettings` struct.
 | `geometry.anisotropy_ratio` | 2 |
 | `geometry.anisotropy_floor` | 3 |
 | `max_vertices` | 4,000,000 POSITION elements across primitive uses |
-| `max_triangles` | 2,000,000 triangle-list triangles |
+| `max_triangles` | 2,000,000 triangles after strip and fan expansion |
 | `max_channels` | 100,000 channels |
 | `max_animation_elements` | 4,000,000 input/output elements across channel uses |
 | `max_findings` | 10,000 rows across all four lists |
@@ -143,7 +149,15 @@ failure, `content_lint_cancelled` for cooperative cancellation, and
 operation never returns a successful partial report. `lint_gltf_bounded` and
 `open_gltf_bounded` accept `ContentBudget` with a cancellation probe. The existing
 synchronous agent method has no separate in-flight cancel RPC. A file over the synchronous
-ceiling returns `content_lint_limit` and names `asset.content_lint_start`.
+ceiling returns `content_lint_limit` and names `asset.content_lint_start`. A file over
+`input_limits.max_encoded_bytes` is refused with `content_lint_limit` before its payload is
+allocated; this change did not raise any ceiling (`ki_tl_019_a_file_over_the_64_mib_ceiling_is_refused`
+pins a 64 MiB ceiling).
+
+Cancellation is cooperative: the probe is called before IO and parsing, at each mesh and
+primitive, at each animation channel and after the last unit, and the lint stops at the first
+call that answers true. `ki_tl_018_cancellation_is_observed_between_units_by_a_counter` cancels
+at every probe call with a counter (no sleep, no clock) in both modes.
 
 Acceptance: `cargo test -p regia_editor --test content_lint_budget_agent` calls both
 lint methods through the dispatcher, places their report counters in a reflected
@@ -167,9 +181,6 @@ diagnostic mode that replaces the legacy rows with `robust_coincidences`:
 
 What robust mode does differently:
 
-- Strips (mode 5) and fans (mode 6) are expanded with the glTF 2.0 formulas, so they are
-  compared and take part in duplicate-mesh detection. Points and lines stay in `skipped_primitives`.
-  Triangle numbers in a strip or fan are positions in the expanded list.
 - Triangles are bucketed by centroid in cells one tolerance wide. Each triangle is compared
   with its own cell and the 26 neighbors, so pairs across a cell boundary are found. All
   primitives of one mesh are compared together. Different meshes and instances are not.
@@ -185,15 +196,21 @@ What robust mode does differently:
 | `max_separation_meters`, `tolerance_meters` | Largest matched-corner distance and the effective tolerance for the mesh. |
 | `equivalence` | `equivalent`, `differs` (see `differences`) or `unknown` (only `unavailable` is nonempty). |
 | `differences` | `material`, `texcoord_<n>`, `normal`, `skin`, `morph`. |
-| `unavailable` | `texcoord_<n>_missing`, `khr_texture_transform_unread`, `material_extension_unread`. |
+| `unavailable` | `texcoord_<n>_missing`, `material_extension_unread` (`khr_texture_transform_unread` is no longer emitted: the transform is read). |
 | `uv_sets_compared` | The `texCoord` sets the two materials sample. A material that samples no texture compares no UV set. |
 | `safe_delete_candidate` | `true` only for `exact` agreement with `equivalent` data. A review label; the lint never deletes. |
 | `fingerprint` | BLAKE3 hex of both sorted corner sets. It does not depend on primitive or triangle order. |
 
-UV sets come from the material's base color, metallic-roughness, normal, occlusion, emissive,
-transmission and thickness textures. This build does not read `KHR_texture_transform` or other
-`KHR_materials_*` extensions. When the document uses them, the row says so in `unavailable`
-and is never a safe-delete candidate. Skin influences compare as sorted (joint, weight) pairs
+UV sets come from every texture the material samples, read from the source JSON: base color,
+metallic-roughness, normal, occlusion and emissive, and every `*Texture` of the ratified
+`KHR_materials_anisotropy`, `_clearcoat`, `_diffuse_transmission`, `_iridescence`,
+`_pbrSpecularGlossiness`, `_sheen`, `_specular`, `_transmission` and `_volume` extensions. A
+`KHR_texture_transform` `texCoord` override replaces the texture's own set; offset, rotation and
+scale belong to the material, which both copies share or which already differs. The scalar-only
+`KHR_materials_dispersion`, `_emissive_strength`, `_ior` and `_unlit` are read as part of the
+material index (KI-TL-018, ADR-11421). Any other `KHR_materials_*` extension on the material, or
+a `KHR_materials_variants` mapping on the primitive, is labeled `material_extension_unread`, and
+such a row is never a safe-delete candidate. Skin influences compare as sorted (joint, weight) pairs
 with nonzero weight. Morph targets compare position, normal and tangent deltas per target.
 
 `mesh_evidence` has one row per primitive with excluded triangles: `non_finite`,
@@ -212,9 +229,28 @@ Out-of-range indices and mismatched attribute counts fail in both modes.
 | `robust.max_candidate_pairs` | 1,000,000 | pairs per operation |
 | `robust.max_attribute_elements` | 32,000,000 | decoded non-POSITION elements per operation |
 
-Robust rows and evidence rows count toward `max_findings`. Project policy can set all of these
+Robust rows and evidence rows count toward `max_findings`. The source-lint finding message of a
+robust row ends with `uv_sets_compared [..]`, and `source_lint::gltf_report_from_findings`
+restores `robust_coincidences` and `mesh_evidence` exactly (and `mode: robust`); only the examined
+counts and `robust_work` are not recovered (KI-TL-018). Project policy can set all of these
 (see [Source lint policy (agents)](content-lint.md#robust-geometry-controls)).
 
 Acceptance: `cargo test -p regia_asset_pipeline --test geometry_robust_lint` and
 `cargo test -p regia_editor --test gltf_lint_agent` (robust mode through the dispatcher,
 checked with `play.wait_until` and `play.expect`).
+
+Explicit source repair is separate: editor extension `asset.drop_coincident` and CLI
+`assets lint-geometry --drop-coincident --output NEW.gltf` remove exact attribute-identical,
+same-winding copies into a new document. They preserve the original source and do not alter this
+read-only diagnostic method. Near coincidences still require review; see [Geometry repair](geometry-fix.md).
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+Host methods outside the runtime schema (the `agent-examples` check does not read this block):
+
+```text
+asset.gltf_lint {"path": "<path>"}
+```

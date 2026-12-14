@@ -100,6 +100,9 @@ impl LoadedModel {
     }
 }
 
+/// Embedded material documents the library keeps before it starts over.
+const EMBEDDED_CACHE_MAX: usize = 512;
+
 /// One cache slot: the file stamp it was loaded at and the outcome.
 struct Cached<T> {
     stamp: Option<FileStamp>,
@@ -112,6 +115,9 @@ struct LibraryInner {
     /// Models loaded in the cook's part order ([`load_gltf_model_cooked_order`]).
     cooked_order_models: HashMap<PathBuf, Cached<LoadedModel>>,
     materials: HashMap<PathBuf, Cached<CpuMaterial>>,
+    /// Embedded material documents, keyed by a hash of their project root, name and text:
+    /// an unchanged document returns the same `Arc`, so the resolver sees no change.
+    embedded: HashMap<u64, Result<Arc<CpuMaterial>, String>>,
     builtins: HashMap<String, Arc<LoadedModel>>,
     default_material: Option<Arc<CpuMaterial>>,
 }
@@ -243,6 +249,41 @@ impl MeshLibrary {
                 value: value.clone(),
             },
         );
+        value
+    }
+
+    /// Loads (or returns the cached) material for an embedded document (see
+    /// [`load_embedded_material`]). The cache includes the project root because texture slots
+    /// resolve relative to it.
+    ///
+    /// # Errors
+    ///
+    /// As [`load_embedded_material`].
+    pub fn embedded_material(
+        &self,
+        root: Option<&Path>,
+        name: &str,
+        text: &str,
+    ) -> Result<Arc<CpuMaterial>, String> {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        root.hash(&mut hasher);
+        name.hash(&mut hasher);
+        text.hash(&mut hasher);
+        let key = hasher.finish();
+        if let Some(cached) = self.lock().embedded.get(&key) {
+            return cached.clone();
+        }
+        let value = load_embedded_material(root, name, text).map(Arc::new);
+        if let Err(err) = &value {
+            tracing::warn!(target: "regia_editor", "embedded material {name}: {err}");
+        }
+        let mut inner = self.lock();
+        // Edits make new documents; old ones are not looked up again.
+        if inner.embedded.len() >= EMBEDDED_CACHE_MAX {
+            inner.embedded.clear();
+        }
+        inner.embedded.insert(key, value.clone());
         value
     }
 
@@ -466,6 +507,8 @@ pub fn register_level_types(world: &mut World) {
     registry.register::<regia_framework::functional::FunctionalTest>();
     registry.register::<regia_framework::functional::TestBodyRef>();
     registry.register::<regia_framework::functional::Verdict>();
+    // Player starts are level content (built-in templates, Create menu; ADR-13681).
+    registry.register::<regia_framework::player::PlayerStart>();
     // Smart objects and camera sources are level content (ADR-2030); their systems stay out of the
     // edit world.
     registry.register::<regia_ai::smart_object::SmartObject>();
@@ -480,6 +523,8 @@ pub fn register_level_types(world: &mut World) {
     // Hit shapes are prefab and level content (spec 75 § 3, ADR-5650).
     registry.register::<regia_net::HitShapes>();
     registry.register::<regia_net::NoLagCompensation>();
+    // Per-instance vertex paint is level content.
+    registry.register::<regia_render::MeshPaint>();
 }
 
 /// The project root the resolver loads from (`EditorProject`, else the working directory).
@@ -553,6 +598,14 @@ pub fn resolve_mesh_sources(world: &mut World) -> usize {
         };
         let material = if source.material.is_empty() {
             None
+        } else if let Some(name) = regia_scene::entity_data::embedded_name(&source.material) {
+            // An `embedded:` value reads the document from the entity's own EmbeddedAssets.
+            Some(
+                match regia_scene::entity_data::embedded_text(world, *entity, &source.material) {
+                    Some(text) => library.embedded_material(root.as_deref(), name, text),
+                    None => Err(format!("embedded material {name} is not on the entity")),
+                },
+            )
         } else {
             Some(library.material(root.as_deref(), &source.material))
         };
@@ -678,6 +731,8 @@ pub fn resolve_mesh_sources(world: &mut World) -> usize {
             }
         }
     }
+    // Painted placements draw a painted copy of their parts' meshes; a re-resolved part gets it back.
+    crate::mesh_paint::sync_mesh_paint(world);
     changed
 }
 
@@ -1490,20 +1545,7 @@ pub fn load_material_file(root: Option<&Path>, path: &Path) -> Result<CpuMateria
     let lower = name.to_ascii_lowercase();
     let bytes = std::fs::read(path).map_err(|err| format!("{name}: {err}"))?;
     if lower.ends_with(".material.ron") {
-        let asset = MaterialAssetRon::from_ron(&bytes).map_err(|err| format!("{name}: {err}"))?;
-        let base = ResolvedBaseMaps {
-            albedo: slot_texture(root, &asset.base.base_color_map),
-            normal: slot_texture(root, &asset.base.normal_map),
-            occlusion: slot_texture(root, &asset.base.orm_map),
-            emissive: slot_texture(root, &asset.base.emissive_map),
-        };
-        let film = asset.thin_film.as_ref();
-        let maps = AuthoredSurfaceMaps {
-            thin_film_coverage: film.and_then(|f| slot_texture(root, &f.factor_map)),
-            thin_film_thickness: film.and_then(|f| slot_texture(root, &f.thickness_map)),
-            ..AuthoredSurfaceMaps::default()
-        };
-        return Ok(LabMaterial::from_authored_resolved(&name, &asset, base, maps));
+        return standard_material(root, &name, &bytes);
     }
     let text = String::from_utf8(bytes).map_err(|err| format!("{name}: {err}"))?;
     if lower.ends_with(".matgraph.ron") {
@@ -1523,6 +1565,46 @@ pub fn load_material_file(root: Option<&Path>, path: &Path) -> Result<CpuMateria
     Err(format!(
         "{name}: not a material (.material.ron, .matgraph.ron, .matinst.ron)"
     ))
+}
+
+/// A standard PBR material from `.material.ron` bytes; its texture slots resolve against the
+/// project `root`.
+fn standard_material(root: Option<&Path>, name: &str, bytes: &[u8]) -> Result<CpuMaterial, String> {
+    let asset = MaterialAssetRon::from_ron(bytes).map_err(|err| format!("{name}: {err}"))?;
+    let base = ResolvedBaseMaps {
+        albedo: slot_texture(root, &asset.base.base_color_map),
+        normal: slot_texture(root, &asset.base.normal_map),
+        occlusion: slot_texture(root, &asset.base.orm_map),
+        emissive: slot_texture(root, &asset.base.emissive_map),
+    };
+    let film = asset.thin_film.as_ref();
+    let maps = AuthoredSurfaceMaps {
+        thin_film_coverage: film.and_then(|f| slot_texture(root, &f.factor_map)),
+        thin_film_thickness: film.and_then(|f| slot_texture(root, &f.thickness_map)),
+        ..AuthoredSurfaceMaps::default()
+    };
+    Ok(LabMaterial::from_authored_resolved(name, &asset, base, maps))
+}
+
+/// Loads an embedded material document (`regia_scene::entity_data::EmbeddedAssets`): `name` is
+/// its embedded name, which keeps the asset's extension. Only standard `.material.ron` documents
+/// embed; their texture slots resolve against the project `root` as the file's would.
+///
+/// # Errors
+///
+/// Not a `.material.ron` document, or text that does not parse.
+pub fn load_embedded_material(root: Option<&Path>, name: &str, text: &str) -> Result<CpuMaterial, String> {
+    if !name.to_ascii_lowercase().ends_with(".material.ron") {
+        return Err(format!(
+            "{}{name}: only a standard material (.material.ron) can be embedded",
+            regia_scene::entity_data::EMBEDDED_PREFIX
+        ));
+    }
+    standard_material(
+        root,
+        &format!("{}{name}", regia_scene::entity_data::EMBEDDED_PREFIX),
+        text.as_bytes(),
+    )
 }
 
 /// A path referenced from inside an asset: relative to the referencing file first, then the
@@ -1745,6 +1827,39 @@ mod tests {
         let resolved = world.get::<ResolvedMesh>(entity).expect("bookkeeping");
         assert!(resolved.parts.is_empty(), "nothing to draw");
         assert!(resolved.error.as_deref().is_some_and(|e| e.contains("not found")));
+    }
+
+    #[test]
+    fn embedded_material_cache_resolves_textures_in_each_project_root() {
+        let dir = regia_test_utils::unique_temp_dir("embedded-material-roots");
+        let red_root = dir.join("red");
+        let blue_root = dir.join("blue");
+        for (root, rgba) in [(&red_root, [255, 0, 0, 255]), (&blue_root, [0, 0, 255, 255])] {
+            std::fs::create_dir_all(root.join("assets")).expect("assets");
+            image::RgbaImage::from_pixel(1, 1, image::Rgba(rgba))
+                .save(root.join("assets/color.png"))
+                .expect("texture");
+        }
+        let mut asset = MaterialAssetRon::default_standard();
+        asset.base.base_color_map = Some(TextureSlot::Path("assets/color.png".into()));
+        let text = asset.to_ron_string().expect("material");
+        let library = MeshLibrary::default();
+        let red = library
+            .embedded_material(Some(&red_root), "copy.material.ron", &text)
+            .expect("red");
+        let again = library
+            .embedded_material(Some(&red_root), "copy.material.ron", &text)
+            .expect("cached red");
+        let blue = library
+            .embedded_material(Some(&blue_root), "copy.material.ron", &text)
+            .expect("blue");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            Arc::ptr_eq(&red, &again),
+            "the same document in the same root stays cached"
+        );
+        assert_eq!(red.albedo.as_ref().expect("red texture").rgba, [255, 0, 0, 255]);
+        assert_eq!(blue.albedo.as_ref().expect("blue texture").rgba, [0, 0, 255, 255]);
     }
 
     #[test]

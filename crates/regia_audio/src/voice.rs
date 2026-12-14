@@ -15,11 +15,12 @@
 //! Android: opening a capture stream needs the `RECORD_AUDIO` permission; request it through
 //! the platform layer before calling [`AudioCapture::start`] — Regia Engine never prompts on its own.
 
+use regia_core::clock::Instant;
 use std::collections::VecDeque;
 use std::convert::Infallible;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, fence};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use crossbeam_channel::{Receiver, Sender, bounded};
 use kira::{

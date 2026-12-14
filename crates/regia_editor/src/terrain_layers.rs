@@ -547,26 +547,21 @@ pub fn layers_ui(ui: &mut egui::Ui, world: &mut World, entity: Option<Entity>) {
             n3 = format!("{:.3}", folded[2]),
             n4 = format!("{:.3}", folded.iter().sum::<f32>())
         ));
-        let owned = layer.procgen().is_some();
-        if ap::action_enabled(ui, !owned, &ap::TERRAIN_LAYER_PAINT_WEIGHT, None)
+        let can_paint = stack.check_target(Some(id)).is_ok();
+        if ap::action_enabled(ui, can_paint, &ap::TERRAIN_LAYER_PAINT_WEIGHT, None)
             .on_hover_text(tr!(
                 "ed-terrain-layers-paint-channel-1-at-sample",
-                "Paint channel 1 at sample (0, 0). Detach a procgen target first."
+                "Activate the material brush and paint the active edit layer at the cursor. Detach a procgen target first."
             ))
             .clicked()
         {
-            let mut channels = [0.0; regia_terrain::layers::MAX_LAYERS];
-            channels[1] = 1.0;
-            run(
-                world,
-                entity,
-                EditLayerOp::PaintWeights {
-                    layer: Some(id),
-                    index: 0,
-                    channels,
-                },
-                &mut panel,
-            );
+            world
+                .get_resource_or_insert_with(crate::selection::Selection::default)
+                .select_only(&[entity]);
+            let mut tool = world.get_resource_or_insert_with(crate::terrain_tool::TerrainTool::default);
+            tool.active = true;
+            tool.select_mode(5);
+            panel.message.clear();
         }
     }
     if ap::action_enabled(ui, !stack.layers().is_empty(), &ap::TERRAIN_LAYER_FLATTEN, None)

@@ -166,6 +166,33 @@ pub(crate) fn shader_sources() -> Vec<(&'static str, &'static str, HashMap<Strin
                         crate::forward_lite::lite_defs(tier, alpha_test, encode, weather),
                     );
                 }
+                // A frame that draws a shadow debug view (`frame/forward_lite_gpu.rs`, ADR-12168).
+                let mut views = crate::forward_lite::lite_defs(tier, alpha_test, encode, false);
+                views.insert(
+                    crate::forward_lite::LITE_SHADOW_VIEWS_DEF.to_string(),
+                    ShaderDefValue::Bool(true),
+                );
+                push(
+                    &mut out,
+                    crate::forward_lite::FORWARD_LITE_SHADER_FILE,
+                    include_str!("../shaders/forward_mobile.wgsl"),
+                    views,
+                );
+                // The extra directional light shadow lookup (ADR-12692): Mobile High only, off on
+                // every shipped tier; checked so the day it turns on compiles nothing new.
+                if tier == crate::forward_lite::ForwardLite::High {
+                    let mut extra = crate::forward_lite::lite_defs(tier, alpha_test, encode, false);
+                    extra.insert(
+                        crate::forward_lite::LITE_EXTRA_DIR_SHADOW_DEF.to_string(),
+                        ShaderDefValue::Bool(true),
+                    );
+                    push(
+                        &mut out,
+                        crate::forward_lite::FORWARD_LITE_SHADER_FILE,
+                        include_str!("../shaders/forward_mobile.wgsl"),
+                        extra,
+                    );
+                }
                 // Lightmap receivers on the lite tiers (`frame/lightmap_paths.rs`, ADR-2107).
                 let mut lit = crate::forward_lite::lite_defs(tier, alpha_test, encode, false);
                 lit.insert("LIGHTMAP".to_string(), ShaderDefValue::Bool(true));
@@ -322,6 +349,36 @@ pub(crate) fn shader_sources() -> Vec<(&'static str, &'static str, HashMap<Strin
         &mut out,
         "oit_composite.wgsl",
         include_str!("../shaders/oit_composite.wgsl"),
+        defs(&[]),
+    );
+    // Moment-based OIT's forward variant (`frame/oit_gpu.rs`, ADR-10993), with and without the
+    // traced sun's bindings.
+    push(
+        &mut out,
+        "lab_forward.wgsl",
+        include_str!("../shaders/lab_forward.wgsl"),
+        defs(&[
+            ("OIT_MOMENTS", true),
+            ("ALPHA_TEST", true),
+            ("skip_srgb_encode", true),
+        ]),
+    );
+    push(
+        &mut out,
+        "lab_forward.wgsl",
+        include_str!("../shaders/lab_forward.wgsl"),
+        defs(&[
+            ("OIT_MOMENTS", true),
+            ("ALPHA_TEST", true),
+            ("skip_srgb_encode", true),
+            ("SUN_SHADOW_RT", true),
+        ]),
+    );
+    // Moment-based OIT's passes (`oit_moments::gpu`, the frame's composite; ADR-10993).
+    push(
+        &mut out,
+        "oit_moments.wgsl",
+        include_str!("../shaders/oit_moments.wgsl"),
         defs(&[]),
     );
     // Baked lightmap receivers (`frame/lightmap_forward.rs`, ADR-1623), both encodings.
@@ -690,6 +747,46 @@ pub(crate) fn shader_sources() -> Vec<(&'static str, &'static str, HashMap<Strin
     ] {
         push(&mut out, name, source, HashMap::new());
     }
+    // Browser Low tier (WebGL2) shaders (spec 141 § 3, ADR-11410): also gated for GLSL ES 3.00
+    // by `web_game::shader_gate`.
+    for shader in crate::web_game::LOW_SHADERS {
+        push(&mut out, shader.file, shader.source, HashMap::new());
+    }
+    // The camera wind volumes (spec 141 § 5.2, ADR-11450; `foliage_dynamics`).
+    push(
+        &mut out,
+        "wind_field.wgsl",
+        include_str!("../shaders/wind_field.wgsl"),
+        HashMap::new(),
+    );
+    // The T1 modal step and bone pass (spec 141 § 4, ADR-10994; `foliage_dynamics::gpu`).
+    push(
+        &mut out,
+        "foliage_modal.wgsl",
+        include_str!("../shaders/foliage_modal.wgsl"),
+        HashMap::new(),
+    );
+    // T0's closed forms and their test entry (spec 141 § 4.5, ADR-10994; `foliage_dynamics::t0`).
+    push(
+        &mut out,
+        "foliage_t0.wgsl",
+        include_str!("../shaders/foliage_t0.wgsl"),
+        HashMap::new(),
+    );
+    // The foliage dynamics bounds pass (spec 141 § 8.1, ADR-10997; `foliage_dynamics::bounds_gpu`).
+    push(
+        &mut out,
+        "foliage_bounds.wgsl",
+        include_str!("../shaders/foliage_bounds.wgsl"),
+        HashMap::new(),
+    );
+    // The foliage contact plant test (spec 141 § 6.2, ADR-12339; `foliage_dynamics::contact_gpu`).
+    push(
+        &mut out,
+        "foliage_contact.wgsl",
+        include_str!("../shaders/foliage_contact.wgsl"),
+        HashMap::new(),
+    );
     out
 }
 

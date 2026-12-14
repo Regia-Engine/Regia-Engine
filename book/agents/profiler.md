@@ -18,6 +18,7 @@ window (View → Profiler), writes captures with its Capture button, and reads o
 | `profiler.capture { path, frames?, depth?, max_nodes?, timeline? }` | edit scene | Writes the same data as a capture file (below) to `path`, relative to the asset server's project root and ending in `.rprof.json`; with `timeline` (default: when the profiler's timeline is on) the window's per-thread timeline too, at most 200,000 spans. A symlink that leaves the project is refused before the file is written. |
 | `profiler.compare { a, b, top? }` | read | Compares two capture files (project-relative, `.rprof.json`): per span, matched by its path from the root, the inclusive and self ms of `a` and `b` and `b - a`, largest change first (the first `top` rows, 1–5000, default 50); GPU passes likewise. Deterministic: the same files give the same bytes. |
 | `profiler.timeline { frame?, frames?, threads?, max_spans? }` | read | The per-thread timeline of one retained frame (`frame`, a number from an earlier answer; default the newest): per thread its spans with start and end in ns from the frame's start and the nesting depth. `frames` (1–8, default 1) lays that many consecutive frames, ending at `frame`, on one [time axis](#the-per-thread-timeline): the spans keep their place on the axis and the `frames` list gives each frame's start offset. `threads` keeps the named threads; `max_spans` (1–100,000, default 5,000) cuts the list. Needs the timeline on. |
+| `profiler.counters { names?, since_mark?, modules? }` | read | The telemetry counter listing of this process (every counter name a game reports through `regia::telemetry::counters::counter`, the engine's `core.*` counters, and how many names past the board's cap were dropped), the samples of up to 16 named counters, the marks recorded at or after mark number `since_mark` (trace marks, level loads, a host's own kinds) each with the frame it was noted on, and with `modules` one sample of the audio, physics, ui and rendering module metrics (the [module tabs](#the-editors-profiler-window)' tables). The editor's Profiler window polls it every fourth poll of a PIE process or a dev build (about once a second) for its Monitors, module tabs and History marks. |
 
 Results:
 
@@ -44,6 +45,12 @@ Results:
   still retained; `dropped` counts the spans past the profiler's per-frame cap; `truncated` the spans `max_spans` cut.
   With `frames` > 1 the span times are offsets on the strip's combined axis (frame k's first span starts at or after
   frame k-1's last end) and each `frames` row carries that frame's `start_ns` on it.
+- `profiler.counters`: `{ names, dropped_names, series: [{ name, samples: [{ frame, value }], total }], unknown, marks:
+  [{ seq, name, kind, frame, at_ns }], next_mark, newest_frame, modules? }`. `unknown` lists the asked names that never
+  reported; `next_mark` is the `since_mark` of the next call (a poller passes `0` first). `frame` numbers are this
+  process's frame profiler's (`newest_frame` is its newest); a process without a profiler answers `null` frames.
+  `modules` is `{ audio, physics, ui, rendering }`, each `{ <metric key>: value | null }` keyed like
+  `editor.profiler_modules`' `metrics`, so a reader with more or fewer metrics still maps them.
 - `profiler.compare`: `{ frame_ms_a, frame_ms_b, frame_ms_delta, total_spans, spans: [{ path, inclusive_a,
   inclusive_b, inclusive_delta, self_a, self_b, self_delta, calls_a, calls_b, presence }], gpu: [{ pass, ms_a, ms_b,
   delta }] }`. `path` is the list of span names from the root; `presence` is `both`, `only_a` (the span went away) or
@@ -76,6 +83,9 @@ Times are wall clock and differ between runs: compare shapes and orders of magni
 | `bad_max_spans` | F0002 | `profiler.timeline`: `max_spans` is not an integer in 1–100,000. |
 | `bad_since_frame` | F0002 | `profiler.frame`: `since_frame` is not a non-negative integer. |
 | `bad_entities` | F0002 | `profiler.frame`: `entities` is not an integer in 1–200. |
+| `bad_names` | F0002 | `profiler.counters`: `names` is not an array of at most 16 counter names. |
+| `bad_since_mark` | F0002 | `profiler.counters`: `since_mark` is not a non-negative integer. |
+| `bad_modules` | F0002 | `profiler.counters`: `modules` is not a boolean. |
 
 The stable protocol codes are `F0001` (internal write failure), `F0002` (invalid parameters),
 and `F0003` (missing profiler or project root). The dispatcher's limit check (`frames` in 1..=300)
@@ -176,10 +186,10 @@ twins are editor methods (they need the editor; a game has the `profiler.*` meth
 | `editor.profiler_timeline { frame?, frames?, zoom?, pan?, width?, max_bars? }` | edit_scene | The Timeline tab for its source, laid out in a view (default the tab's own; `zoom` 1–10,000, `pan` 0–1, `width` in points): `{ status, held, frame, frame_ms, dropped, spans, visible_spans, window_ns, frames: [{ number, frame_ns, start_ns, span_ns, dropped }], threads: [{ name, first_row, rows }], rects, merged_rects, bars: [{ label, thread, row, depth, x, width, start_ns, end_ns, count }], layout_cache: { builds, hits } }`. `bars` lists the first `max_bars` (1–100,000, default 200); `held` is the frame a click holds, or null; `frame` holds one (a `frame` outside the history fails `profiler_no_timeline` and leaves the hold as it was). `frames` (1–8, default the tab's, initially 1) lays that many consecutive frames on one strip axis — the answer's `frames` list each with its start offset, the boundary the panel draws. Sub-pixel bars merge within one strip frame only, so no merged bar crosses a boundary. A frame held from a process or dev-build source is read once and stays shown after the process's 300-frame history has moved past it (KI-ED-102). |
 | `editor.profiler_freeze { frame? }` | edit_scene | The History tab's freeze click: freezes history frame `frame` (an index into the shown history, as the bars and hitch rows number them) — the panel highlights the bar and shows that frame's spans, and `editor.profiler_state` reports it as `frozen`. While a frame is frozen the history takes in no new frames (the frozen index and the hitch rows keep naming the same frames); an absent `frame` unfreezes and the history resumes. Answers `{ frozen, history: { frames } }`; out of range is `profiler_bad_frame`. |
 | `editor.profiler_units { percent? }` | edit_scene | The **% of frame** toggle of the Flame and Timeline tabs: `percent: true` shows span times as percent of the frame, `false` as ms; absent keeps it. Answers `{ percent, frame_ms, shares: [{ name, ms, percent }], total_percent }`: the source's top-level spans and `(outside spans)` (the rest of the frame), whose percentages sum to 100. `frame_ms` is the frame time, or the root spans' sum when larger. |
-| `editor.profiler_modules { module, metric? }` | edit_scene | Shows a module tab (`audio`, `physics`, `ui` or `rendering`) and answers `{ module, source, samples, metrics: [{ key, label, source, summary: { last, min, max, avg, count } }], chart: { metric, values, points } }` over its history (one sample per repaint, up to 300). `metric` picks the charted metric by key. |
-| `editor.profiler_monitors { add?, remove?, filter? }` | edit_scene | Shows the Monitors tab: `{ counters: [name], dropped_names, shown: [{ name, summary, samples, total }] }`. `add` charts a counter (at most 8; the oldest leaves), `remove` takes it off, `filter` narrows the list (case-insensitive). |
-| `editor.profiler_loads { sort?, descending?, limit? }` | edit_scene | Shows the Loads tab: `{ sort, descending, recorded, dropped, rows_total, rows: [{ id, path, kind, bytes, read_ms, decode_ms, upload_ms, total_ms, refs, source, ok }] }`, sorted by `asset`, `kind`, `size`, `read`, `decode`, `upload`, `total` (the default) or `refs`; `limit` 1–10,000 (default 100). |
-| `editor.profiler_marks {}` | read | The marks drawn on the History graph: `{ history: { frames }, marks: [{ index, kind, label, frame }] }`, `kind` `trace`, `level_load` or `hitch`, `index` into the shown history. |
+| `editor.profiler_modules { module, metric? }` | edit_scene | Shows a module tab (`audio`, `physics`, `ui` or `rendering`) and answers `{ module, source, counters_error, samples, metrics: [{ key, label, source, summary: { last, min, max, avg, count } }], chart: { metric, values, points } }` over its history (one sample per repaint for `edit` and `pie`, one per `profiler.counters` answer for `process` and `remote`; up to 300). `source` is the source kind the history was sampled from; `counters_error` is why a process refused `profiler.counters`, or null. `metric` picks the charted metric by key. |
+| `editor.profiler_monitors { add?, remove?, filter? }` | edit_scene | Shows the Monitors tab: `{ source, counters: [name], dropped_names, shown: [{ name, summary, samples, total }], counters_error }`, read from this editor's counter listing for `edit` and `pie` and from the process's `profiler.counters` answers for `process` and `remote`. `add` charts a counter (at most 8; the oldest leaves), `remove` takes it off, `filter` narrows the list (case-insensitive). |
+| `editor.profiler_loads { sort?, descending?, limit?, timeline? }` | edit_scene | Shows the Loads tab: `{ sort, descending, timeline, span_ms, recorded, dropped, uploads_applied, rows_total, rows: [{ id, path, kind, bytes, read_ms, decode_ms, upload_ms, total_ms, refs, source, ok, start_ms, end_ms, renderer_upload_ms, uploaded_at_ms }] }`, sorted by `asset`, `kind`, `size`, `read`, `decode`, `upload`, `total` (the default) or `refs`; `limit` 1–10,000 (default 100). `timeline: true` shows the timeline view and lists rows in start order, `false` the table; absent keeps the tab's view. `start_ms`, `end_ms` and `uploaded_at_ms` are ms after the earliest start (`uploaded_at_ms` is null without a renderer upload); `span_ms` is the earliest start to the latest end; `uploads_applied` counts renderer uploads added to rows. |
+| `editor.profiler_marks {}` | read | The marks drawn on the History graph: `{ source, history: { frames }, marks: [{ index, kind, label, frame }] }`, `kind` `trace`, `level_load` or `hitch`, `index` into the shown history. |
 
 Sources (`kind`):
 
@@ -236,14 +246,18 @@ Tabs:
   held by the most entities. A process source shows the same ranking, from `profiler.frame { entities }` (a build
   older than that parameter: the totals only).
 - **Memory**: `memory.report` of the source: every category (subsystem) with its current and peak heap and GPU bytes,
-  owners and `assets_by_type`; named snapshots and their diff; and the GPU resource browser with previews. See
-  [Memory snapshots and the GPU resource browser](#memory-snapshots-and-the-gpu-resource-browser).
+  owners and `assets_by_type`; named snapshots and their diff; allocation queries with expandable logical callstacks
+  between two marks; and the GPU resource browser with previews. See
+  [Memory snapshots and the GPU resource browser](#memory-snapshots-and-the-gpu-resource-browser) and
+  [Allocation queries with callstacks](#allocation-queries-with-callstacks).
 - **Compare**: Set A and Set B open two captures; the table lists every span's change and the flame view of B is colored
   by it (grey unchanged, red slower, green faster).
 - **Audio**, **Physics**, **UI**, **Rendering** (modules, P-307): a chart of one metric over the history (the
   **Chart** buttons pick it; Tab, then Space) and a table of every metric's last, min, max and average. The values
   are counters each subsystem keeps, sampled once per repaint from the shown in-process world (the edit world, or
-  the play world for `pie`; a process or remote source shows no modules):
+  the play world for `pie`). A `process` or `remote` source charts that process's modules: its worker asks
+  `profiler.counters { modules: true }` every fourth poll (about once a second), one sample per answer, read from
+  the process's world by the same tables; a process that refuses the method shows why under the table:
 
   | Module | Metric (key) | Source |
   |---|---|---|
@@ -262,26 +276,39 @@ Tabs:
   | Rendering | `meshes_drawn`, `meshes_culled` | `DrawStats::drawn`, `culled` |
   | Rendering | `graph_pipelines`, `pipelines_created` | `GraphPipelineStats::ready`, the process's pipeline creations |
 
-  Every metric is also listed as the telemetry counter `<module>.<key>` (for example `physics.step_ms`), so
-  Monitors can graph it next to others. Audio has no mix-time counter yet (Known issues).
+  Every metric of an in-process source is also listed as the telemetry counter `<module>.<key>` (for example
+  `physics.step_ms`), so Monitors can graph it next to others.
 - **Monitors** (P-312): every named counter of the telemetry counter listing, filtered by name; Space (or a click) on a
   row puts the counter on the chart or takes it off (up to eight, each in a theme data color), and the table gives
   last, min, max and average. The listing holds the engine's built-in counters and gauges as `core.<name>`, the
   module metrics, and a game's own counters: `regia::telemetry::counters::counter("enemies_alive", n as f64)` keeps
   the newest 300 samples of the name (and records it in a trace's `counters` stream). The listing keeps at most 512
-  names (`dropped_names` counts samples of further names).
+  names (`dropped_names` counts samples of further names). A `process` or `remote` source lists that process's
+  counters instead, from its `profiler.counters` answers (every fourth poll): the charted names (at most 8, within
+  the method's 16) are asked for by name, so their samples carry the process's frame numbers.
 - **Loads** (P-314): the editor asset server's per-asset load times, one row per asset (its newest load): read,
-  decode and upload (the loader's prepare step) ms, cooked bytes, source (`pak` or `cache`), live strong handles.
-  Typed loads (`load_mesh`, `load_texture`, ...) have no upload step there (0 ms; their GPU upload is the
-  renderer's). Each header button sorts by its column (again: the other way). `AssetServer::load_times()` reads the
-  same table (at most 4,096 rows; the oldest load leaves first).
+  decode and upload ms, cooked bytes, source (`pak` or `cache`), live strong handles. Upload is the loader's prepare
+  step for a counted load (`load::<T>`). A typed load (`load_mesh`, `load_texture`, ...) has no prepare step; its GPU
+  upload happens in the renderer when the mesh is first drawn. The renderer reports that upload
+  (`regia_asset::load_times::note_upload`), and the server adds it to the asset's row on its next update. The row's
+  upload then includes it, and `renderer_upload_ms` shows that part alone. A cooked model loaded through `regia_render::load_cooked_models` links
+  its meshes to the load (`regia_render::link_mesh_upload`). Each header button sorts by its column (again: the other
+  way). `AssetServer::load_times()` reads the same table (at most 4,096 rows; the oldest load leaves first).
+
+  The **Table** and **Timeline** buttons switch the view. The timeline draws one row per load in start order, on one
+  clock for the whole process: a bar from the load's start to the server's finish (read, decode and any prepare step;
+  the alert color when the load failed), and under it a second bar for the renderer upload, ending when that upload
+  ended. **Span** is the time from the earliest start to the latest end. Only the visible rows are laid out, and
+  hovering a row (or reading its accessible name) gives its times in ms.
 
 **Marks** (P-318): the History graph draws a line and a marker at the bar of every trace mark
 (`trace.mark`, `regia::telemetry::trace::mark`), level load (`LevelLoaded`) and hitch; hovering the bar names them,
 and the **Marks** list under the graph (Tab, then the arrow keys) reads the same labels. The Timeline tab draws a
-line at the start of the frame a mark was recorded in (a mark has no time inside its frame). Marks are mapped for
-the in-process sources; a process source's graph shows its hitches only. Each mark carries the profiler frame it
-was recorded in (the frame profiler the panel reads, attached when the panel opens; 0 before that).
+line at the mark's `at_ns` offset from the start of the frame it was recorded in, clamped to that frame's span. A `process` or `remote`
+source's marks come from its `profiler.counters` answers (the newest 256, read from the last answer's `next_mark`
+on) and sit on the bar of the process frame they were noted on: the worker keeps the frame number of every history
+bar it read. For an in-process source, each mark carries the profiler frame it was recorded in (the frame profiler the panel reads, attached
+when the panel opens; 0 before that).
 
 The window reads its source once per repaint, inside one `profiler_panel` span.
 
@@ -309,6 +336,7 @@ Editor error codes (`data.code`, invalid parameters):
 | `profiler_unknown_counter` | `editor.profiler_monitors`: `add` names a counter that never reported. |
 | `profiler_bad_sort` | `editor.profiler_loads`: `sort` is not a column key. |
 | `profiler_bad_limit` | `editor.profiler_loads`: `limit` is not an integer in 1–10,000. |
+| `profiler_bad_timeline` | `editor.profiler_loads`: `timeline` is not a boolean. |
 
 ```json
 {"method":"editor.pie_net_config","params":{"mode":"dedicated","clients":1,"separate_processes":true}}
@@ -321,7 +349,7 @@ Editor error codes (`data.code`, invalid parameters):
 
 ## Memory snapshots and the GPU resource browser
 
-The Profiler's **Memory** tab has two halves (ADR-8142), switched at its top.
+The Profiler's **Memory** tab has three views (ADR-8142, ADR-13705), switched at its top: **Categories and snapshots**, **Allocation queries**, and **GPU resources**.
 
 **Categories and snapshots.** One row per category (engine subsystem): live heap bytes and their peak since start-up
 (the `regia_core::memory` ledger; both `-` without the tagging allocator), GPU bytes of the allocations labeled for it
@@ -338,8 +366,10 @@ component rows.
 
 **GPU resources.** Every texture and render target of the renderer's registry (`seeing.list_resources`; a render
 target is one with `RENDER_ATTACHMENT` usage) with its format, usage, size, mips, layers and bytes, and every other live
-GPU allocation of the allocator report by label (`allocation`: buffers and textures the registry does not track, with
-their bytes and count), each with its owner (the engine subsystem of its label) and memory category, largest first.
+GPU allocation of the allocator report by label, with its bytes and count: `buffer` when the renderer's buffer table
+knows the label (`regia_render::list_buffers`; the row shows the newest buffer's usage flags, such as
+`COPY_DST | VERTEX`), otherwise `allocation` (a buffer created outside the renderer's tracked device, or a texture
+created without registering). Each with its owner (the engine subsystem of its label) and memory category, largest first.
 Up and Down step through the list; the selected texture's preview follows: the chosen mip and layer copied back from
 the GPU (`regia_render::read_texels`), point-sampled to at most 256 texels on its longer side, all channels or one as
 gray, values clamped to 0–1 (sRGB formats show as stored). **Previous mip** and **Next mip** step the mip, the channel
@@ -351,7 +381,7 @@ multisampled and depth-stencil targets list without a preview.
 | Method | Permission | What it does |
 |---|---|---|
 | `editor.memory_snapshot { action, name?, a?, b?, path? }` | edit_scene | `take` records a snapshot of the Profiler's source (`name` 1–64 bytes, default `Snapshot <n>`): `{ snapshot }` with `name`, `index`, `source`, `heap_tracked`, `heap_live_bytes`, `heap_peak_bytes`, `gpu_allocated_bytes`, `entities`, `categories: [{ name, heap_bytes, heap_peak_bytes, heap_allocations, gpu_bytes }]`, `archetypes` and `components: [{ name, entities }] \| null`, `assets: [{ kind, loaded, bytes }] \| null`. `list`: `{ snapshots: [{ name, index, source, entities, heap_live_bytes, gpu_allocated_bytes }], diff: { a, b } \| null }`. `diff` compares `a` with `b` (both absent: the tab's sides, else the two newest) and makes them the tab's sides: `{ diff: { a, b, heap_bytes, gpu_bytes, entities, categories: [{ name, heap_bytes, heap_allocations, gpu_bytes }], archetypes, components, assets: [{ name, a, b, delta, bytes }] \| null } }`, only changed rows, most growth first. `export` writes snapshot `name` as JSON to `path` (project-relative, ending in `.json`; default `captures/memory/<name>.json`): `{ path }`. |
-| `editor.gpu_resources { action, top?, label?, mip?, layer?, channel?, max_size?, pixels? }` | read | `list`: `{ backend, total_bytes, count, resources: [{ label, kind, format, usage, width, height, layers, mips, bytes, count, owner, category, previewable }] }`, largest first, the first `top` (1–5000, default 200); `kind` is `texture`, `render_target` or `allocation`. `preview` reads mip `mip`, layer `layer` of texture `label`, point-sampled to at most `max_size` (1–256, default 64) on its longer side, channel `rgba`, `r`, `g`, `b` or `a`, and shows it in the panel: `{ label, mip, layer, channel, width, height, source_width, source_height, pixels: [[r, g, b, a]] \| null }` (`pixels: true` answers the RGBA8 pixels, row-major). |
+| `editor.gpu_resources { action, top?, label?, mip?, layer?, channel?, max_size?, pixels? }` | read | `list`: `{ backend, total_bytes, count, resources: [{ label, kind, format, usage, width, height, layers, mips, bytes, count, owner, category, previewable }] }`, largest first, the first `top` (1–5000, default 200); `kind` is `texture`, `render_target`, `buffer` or `allocation` (`usage` is set for a `buffer` row too). `preview` reads mip `mip`, layer `layer` of texture `label`, point-sampled to at most `max_size` (1–256, default 64) on its longer side, channel `rgba`, `r`, `g`, `b` or `a`, and shows it in the panel: `{ label, mip, layer, channel, width, height, source_width, source_height, pixels: [[r, g, b, a]] \| null }` (`pixels: true` answers the RGBA8 pixels, row-major). |
 
 Error codes (`data.code`):
 
@@ -380,4 +410,102 @@ Error codes (`data.code`):
 {"method":"editor.memory_snapshot","params":{"action":"diff","a":"before load","b":"after unload"}}
 {"method":"editor.gpu_resources","params":{"action":"list","top":20}}
 {"method":"editor.gpu_resources","params":{"action":"preview","label":"hdr color","channel":"a","max_size":32}}
+```
+
+## Allocation queries with callstacks
+
+With the allocation trace on, every memory snapshot of an in-process source (`edit`, `pie`) carries the live traced
+allocations: each one's size, subsystem, owner and callstack, plus the trace's mark when the snapshot was taken. A
+callstack is the allocating thread's open memory scopes and call frames, outermost first: subsystem names (`assets`),
+owner names (`assets.loader`) and call-frame names that code opens with `regia_core::memory::frame` or
+`scoped_frame`. It is a logical path, not a native backtrace (ADR-13385). A query then compares two snapshots:
+
+- `live`: the allocations made after `a` was taken that are still live in `b` (the leak view).
+- `growth`: per group, the live bytes and count in `a` and in `b` and their change; unchanged groups are left out.
+
+Both group by `callstack` (key: the frames joined by ` > `; `unscoped` when no scope was open; a path deeper than 16
+ends in ` > …`), `owner` (`unowned` when none) or `subsystem`, largest first (most bytes for `live`, most growth for
+`growth`), ties by key.
+
+Core bookkeeping can use `regia_core::memory::untraced` to exclude its own allocations. It restores the previous
+suppression state on normal return and during unwinding, including when a caller catches a panic.
+
+Frame keys escape each literal `\`, `>` or `…` with a backslash; a real single frame named `unscoped` has key
+`\unscoped`. The final unescaped ` > …` marks truncation, including `unscoped > …` for an empty truncated path.
+Owner keys prefix a backslash when the real name equals `unowned` or begins with a backslash: real owner
+`\unowned` has key `\\unowned`, and no owner has key `unowned`. Returned `frames` and captured table records
+expose the original names.
+
+The trace needs the tagging allocator (`regia_core::memory::TaggingAllocator`) as the process's global allocator;
+`status` answers `tracking: false` without it, and snapshots then carry an empty table. It records the first
+`capacity` live sampled allocations and counts the rest as `dropped`; a query over a snapshot with dropped records
+answers `incomplete: true`. Turning the trace on again starts an empty table. The snapshot's own work is left out of
+the trace. A `process` or `remote` source carries no table. The `take` answer of `editor.memory_snapshot` leaves the
+table out; `export` writes it as `allocations: { mark, dropped, sample_every, min_bytes, callstacks: [{ frames,
+truncated }], records: [{ seq, bytes, subsystem, owner, callstack }] }`.
+
+**Memory tab query view (ADR-13705).** Switching the Memory tab to **Allocation queries** shows:
+
+- **Trace controls and status**: **Start trace** / **Stop trace** toggles `regia_core::memory::arm_trace` /
+  `disarm_trace` and **Take snapshot** records a mark directly from the view. The status line reports live traced
+  records, capacity, dropped count and current mark; when the tagging allocator is absent, a warning notes that
+  snapshots carry empty tables.
+- **Mark pickers and query controls**: **Mark A** and **Mark B** pick the earlier and later snapshots (shared with the
+  Memory tab's diff sides), **Swap marks** exchanges them, **Mode** switches **Live (leaks)** and **Growth**, and
+  **Group by** switches **Callstack**, **Owner** and **Subsystem**.
+- **Caching and background worker**: results are cached by snapshot session index, shared `Arc<AllocationTable>`
+  identity and query settings without copying records. Queries scanning more than 4,096 records run on a background
+  worker thread with a progress bar and cancel automatically if parameters change. All query and UI cache work runs
+  inside `regia_core::memory::untraced` so inspecting allocations does not pollute an active trace.
+- **Virtualized call-path list and keyboard navigation**: the result list lays out only visible rows (`ScrollArea::show_rows`).
+  `Up` and `Down` move through rows, `Enter` or `Space` selects a group and toggles its call-path frames, `Right`
+  expands a collapsed callstack group, and `Left` collapses an expanded group (or returns focus from a frame row to its
+  parent group). **Expand frames** / **Collapse frames**, **Expand all**, and **Collapse all** provide button controls.
+  Selection and expansion state are keyed by the escaped `group.key` so literal separators or fallback names never
+  collide, while display rows and expanded frames show the raw unescaped names. Query view state is view-only and never
+  pushes onto the editor's undo stack.
+
+| Method | Permission | What it does |
+|---|---|---|
+| `editor.memory_allocations { action, on?, capacity?, min_bytes?, sample_every?, a?, b?, kind?, group_by?, top?, open?, select?, expand?, collapse?, expand_all? }` | edit_scene | `trace` with `on: true` starts the trace (`capacity` 1–1048576 live records, default 65536; `min_bytes`, default 0, skips smaller allocations; `sample_every`, default 1, keeps one in that many of the rest), `on: false` stops it and empties the table. `trace` and `status` answer `{ trace: { armed, tracking, capacity, min_bytes, sample_every, records, dropped, mark } }`. `query` compares `a` with `b` (both absent: the Memory tab's diff sides, else the two newest), `kind` `live` (default) or `growth`, `group_by` `callstack` (default), `owner` or `subsystem`, the first `top` groups (1–1000, default 50): `{ query: { a, b, kind, group_by, group_count, delta_bytes, delta_count, incomplete, groups: [{ key, frames?, a_bytes, a_count, b_bytes, b_count, delta_bytes, delta_count }] } }` (`frames` for `callstack` only; `group_count` before the `top` cut). `view` reads or updates the Memory tab's **Allocation queries** view: `open: true` switches to it, `a`, `b`, `kind`, `group_by`, `top` update its query settings, `select` selects a group by escaped `group.key` (empty clears), `expand` and `collapse` (empty collapses all) toggle call-path frame rows by escaped `group.key`, and `expand_all` expands or collapses every callstack group; answers `{ view: { active, a, b, kind, group_by, top, selected, expanded, running, progress, cache: { builds, hits, worker_runs }, query, error } }`. |
+
+Error codes (`data.code`):
+
+| Code | When |
+|---|---|
+| `memory_bad_action` | `action` is not `trace`, `status`, `query` or `view`. |
+| `memory_bad_trace` | `trace` without a boolean `on`, or `capacity`, `min_bytes` or `sample_every` not an integer in range. |
+| `memory_bad_kind` | `kind` is not `live` or `growth`. |
+| `memory_bad_group` | `group_by` is not `callstack`, `owner` or `subsystem`. |
+| `memory_bad_top` | `top` is not an integer in 1–1000. |
+| `memory_bad_view` | `view` parameter `open`, `select`, `expand`, `collapse` or `expand_all` has the wrong JSON type. |
+| `memory_unknown_snapshot` | No snapshot of that name, only one of `a` and `b` in `query`, or fewer than two snapshots. |
+| `memory_no_allocations` | A snapshot taken with the trace off, or from a `process` or `remote` source. |
+| `memory_bad_order` | `live` with `a` taken after `b`. |
+
+```json
+{"method":"editor.memory_allocations","params":{"action":"trace","on":true,"min_bytes":256}}
+{"method":"editor.memory_snapshot","params":{"action":"take","name":"before load"}}
+{"method":"editor.memory_snapshot","params":{"action":"take","name":"after unload"}}
+{"method":"editor.memory_allocations","params":{"action":"query","a":"before load","b":"after unload","kind":"live","group_by":"callstack","top":20}}
+{"method":"editor.memory_allocations","params":{"action":"query","kind":"growth","group_by":"owner"}}
+{"method":"editor.memory_allocations","params":{"action":"view","open":true,"a":"before load","b":"after unload","kind":"live","group_by":"callstack","select":"assets > assets.loader > decode","expand":"assets > assets.loader > decode"}}
+{"method":"editor.memory_allocations","params":{"action":"trace","on":false}}
+```
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+editor.profiler_freeze
+editor.profiler_loads {"limit": 100}
+editor.profiler_marks
+editor.profiler_modules {"module": "audio"}
+editor.profiler_monitors
+editor.profiler_timeline {"frames": 3}
+editor.profiler_units
+profiler.compare {"a": "captures/before.rprof.json", "b": "captures/after.rprof.json"}
+profiler.counters
 ```

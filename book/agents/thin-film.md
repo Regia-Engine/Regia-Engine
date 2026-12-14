@@ -100,3 +100,13 @@ The closed form is held to a brute-force spectral integral
 (`regia_render::thin_film::spectral_reflectance`). A transmissive filmed pane draws the same pixels
 as the same pane with the film off, and the frame counts that draw in `unsupported`
 (`a_transmissive_film_is_counted_and_draws_without_the_film`).
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+material.set_thin_film {"entity": 4294967301, "factor": 1.0, "thickness_max": 520.0}
+material.thin_film {"entity": 4294967301}
+```

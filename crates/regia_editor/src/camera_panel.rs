@@ -15,13 +15,16 @@
 //! one undo step of the asset's own history ([`history`]); `editor.camera_panel_edit` takes the same
 //! edits as ops.
 
+mod clipboard;
 pub mod edit;
 #[cfg(test)]
 mod edit_tests;
 mod form_ui;
 pub mod history;
 
-use std::collections::BTreeMap;
+pub(crate) use clipboard::clipboard_action;
+
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use regia_agent::protocol::RpcError;
@@ -39,6 +42,7 @@ use crate::camera_graph::{self, GraphLayout, NODE_H, RigGraph};
 use crate::gameplay_panel::{
     CallRecord, LiveSource, PanelCall, entity_param, header, play_running, reason_error,
 };
+use crate::graph_kit::clipboard as clip;
 use crate::pie::PieSession;
 use crate::viewport_agent::Handler;
 
@@ -108,6 +112,8 @@ pub struct CameraPanel {
     pub play_framework: bool,
     /// The selected rig and node path in the graph, for the details under it.
     pub selected_node: Option<(usize, Vec<usize>)>,
+    clipboard_selection: BTreeSet<clipboard::NodeKey>,
+    clipboard_at: clip::Point,
     /// What the last call did.
     pub last_call: Option<CallRecord>,
     /// Snapshots of the play world taken so far.
@@ -485,7 +491,7 @@ impl CameraPanel {
             Some(doc) if working == Some(&doc.last) => {
                 let mut json = doc.json();
                 json["comments_warning"] = Value::Null;
-                if doc.comments && doc.undo.is_dirty() {
+                if doc.comments && doc.dirty() {
                     json["comments_warning"] = (comments_moved(world, name) > 0)
                         .then_some(history::COMMENTS_WARNING)
                         .into();
@@ -648,6 +654,9 @@ fn save_from_panel(panel: &mut CameraPanel, world: &mut World, name: &str) -> Re
     let comments = file_has_comments(world, name);
     if let Some(doc) = sync_doc(panel, world, name) {
         doc.undo.mark_saved();
+        if let Some(saved) = &mut doc.clipboard_saved {
+            saved.clone_from(&doc.last);
+        }
         doc.comments = comments;
     }
     Ok(saved)
@@ -669,6 +678,7 @@ fn settle_selection(panel: &mut CameraPanel, world: &World) {
 }
 
 /// Draws the panel. Its first draw with a project open scans the project for camera files.
+#[tracing::instrument(target = "regia_editor", skip_all, name = "camera_panel")]
 pub fn camera_panel(ui: &mut egui::Ui, world: &mut World) {
     let mut panel = world.remove_resource::<CameraPanel>().unwrap_or_default();
     let root = crate::mesh_source::project_root(world);
@@ -767,7 +777,7 @@ fn asset_picker(ui: &mut egui::Ui, panel: &mut CameraPanel, world: &World) {
             let text = format!("{name} [{}]", status_name(assets, name));
             if ui.selectable_label(selected, text).clicked() {
                 panel.selected_asset = Some(name.to_owned());
-                panel.selected_node = None;
+                clipboard::select(panel, BTreeSet::new());
             }
         }
     });
@@ -1319,19 +1329,53 @@ fn graph_page(ui: &mut egui::Ui, panel: &mut CameraPanel, world: &mut World) {
     };
     let layout = camera_graph::layout_graph(&graph);
     ui.monospace(&graph.director);
-    egui::ScrollArea::both()
-        .id_salt("camera-rig-graph")
+    let controls = clip::toolbar(
+        ui,
+        panel.selected_node.is_some(),
+        !graph.rigs.is_empty(),
+        panel.clipboard_at,
+    );
+    let canvas_action = egui::ScrollArea::both()
+        .id_salt(("camera-rig-graph", &name))
         .max_height((ui.available_height() - 140.0).max(80.0))
-        .show(ui, |ui| paint_graph(ui, panel, &graph, &layout));
-    // FU-5: the keyboard route of the graph canvas (camera_graph::node_list_ui).
+        .show(ui, |ui| paint_graph(ui, panel, &graph, &layout))
+        .inner;
+    // Keep the list and canvas on the same selection.
+    let previous = panel.selected_node.clone();
     camera_graph::node_list_ui(ui, &graph, &mut panel.selected_node);
+    if panel.selected_node != previous {
+        panel.clipboard_selection.clear();
+    }
+    if let Some(action) = controls.or(canvas_action) {
+        match clipboard::run(panel, world, action) {
+            Ok(out) => {
+                if let Some(text) = out.text {
+                    ui.ctx().copy_text(text);
+                }
+            }
+            Err(message) => {
+                panel.last_call = Some(CallRecord::of(
+                    &tr!("ed-camera-panel-clipboard-action", "Graph clipboard"),
+                    LiveSource::Edit,
+                    Err(reason_error("graph_clipboard_refused", message)),
+                ));
+            }
+        }
+        ui.ctx().request_repaint();
+        return;
+    }
     ui.separator();
     node_details(ui, panel, world, &name, &graph);
 }
 
-fn paint_graph(ui: &mut egui::Ui, panel: &mut CameraPanel, graph: &RigGraph, layout: &GraphLayout) {
+fn paint_graph(
+    ui: &mut egui::Ui,
+    panel: &mut CameraPanel,
+    graph: &RigGraph,
+    layout: &GraphLayout,
+) -> Option<clip::Action> {
     let size = egui::vec2(layout.width.max(1.0), layout.height.max(1.0));
-    let (response, painter) = ui.allocate_painter(size, egui::Sense::click());
+    let (response, painter) = ui.allocate_painter(size, egui::Sense::click_and_drag());
     let origin = response.rect.min.to_vec2();
     let to_rect =
         |r: [f32; 4]| egui::Rect::from_min_size(egui::pos2(r[0], r[1]) + origin, egui::vec2(r[2], r[3]));
@@ -1376,31 +1420,47 @@ fn paint_graph(ui: &mut egui::Ui, panel: &mut CameraPanel, graph: &RigGraph, lay
             color,
         );
     }
-    let click = response.interact_pointer_pos().filter(|_| response.clicked());
+    let mut picked = clipboard::picked(panel);
+    let mut boxes = BTreeMap::new();
+    let mut chosen = None;
     let focused = camera_graph::focused_node(ui.ctx(), graph);
     crate::canvas_keys::name_canvas(
         ui.ctx(),
         response.id,
-        &format!("Camera rig graph canvas, {} nodes", layout.nodes.len()),
+        &tr!(
+            "ed-camera-panel-clipboard-camera-canvas",
+            "Camera rig graph canvas, { $count } nodes",
+            count = layout.nodes.len()
+        ),
     );
     for placed in &layout.nodes {
         let rig = &graph.rigs[placed.rig];
         let node = &rig.nodes[placed.node];
         let rect = to_rect(placed.rect);
+        let key = (placed.rig, node.path.clone());
+        if !ui.is_rect_visible(rect) {
+            continue;
+        }
         let state = camera_graph::node_live(live, &rig.name, node.index);
-        painter.rect_filled(rect, 4.0, node_color(node.switched_off, state));
-        let chosen = panel
-            .selected_node
-            .as_ref()
-            .is_some_and(|(r, path)| *r == placed.rig && *path == node.path);
-        if chosen {
+        let widget = &ui.visuals().widgets.inactive;
+        painter.rect_filled(rect, widget.corner_radius, node_color(node.switched_off, state));
+        if picked.contains(&key) {
             painter.rect_stroke(
                 rect,
-                4.0,
-                egui::Stroke::new(2.0, egui::Color32::WHITE),
+                widget.corner_radius,
+                ui.visuals().selection.stroke,
                 egui::StrokeKind::Outside,
             );
         }
+        let hit = ui.interact(rect, response.id.with(&key), egui::Sense::click());
+        let hit = crate::a11y_audit::name(hit, egui::WidgetType::Button, node.kind);
+        if hit.clicked() {
+            chosen = Some(key.clone());
+        }
+        if hit.has_focus() {
+            crate::canvas_keys::focus_ring(&painter, rect);
+        }
+        boxes.insert(key, rect);
         if focused
             .as_ref()
             .is_some_and(|(r, path)| *r == placed.rig && *path == node.path)
@@ -1422,10 +1482,22 @@ fn paint_graph(ui: &mut egui::Ui, panel: &mut CameraPanel, graph: &RigGraph, lay
             font.clone(),
             text,
         );
-        if click.is_some_and(|pos| rect.contains(pos)) {
-            panel.selected_node = Some((placed.rig, node.path.clone()));
-        }
     }
+    let rects = boxes.iter().map(|(key, &rect)| (key, rect)).collect();
+    if let Some(nodes) = clip::marquee(ui, &response, &painter, &rects) {
+        clipboard::select(panel, nodes);
+    } else if let Some(key) = chosen {
+        if ui.input(|input| input.modifiers.shift) {
+            clip::toggle(&mut picked, key);
+        } else {
+            picked = BTreeSet::from([key]);
+        }
+        clipboard::select(panel, picked);
+    }
+    if let Some(at) = clip::cursor(&response, egui::emath::TSTransform::from_translation(origin)) {
+        panel.clipboard_at = at;
+    }
+    clip::shortcut(&response, panel.clipboard_at)
 }
 
 fn node_details(ui: &mut egui::Ui, panel: &mut CameraPanel, world: &mut World, name: &str, graph: &RigGraph) {
@@ -2141,7 +2213,7 @@ fn panel_select(world: &mut World, params: &Value) -> Result<Value, RpcError> {
         if let Some(name) = params.get("asset").and_then(Value::as_str) {
             require_asset(world, name)?;
             panel.selected_asset = Some(name.to_owned());
-            panel.selected_node = None;
+            clipboard::select(panel, BTreeSet::new());
         }
         if !play_running(world) {
             panel.snapshot_drivers(world, LiveSource::Edit);
@@ -2173,6 +2245,7 @@ fn panel_load(world: &mut World, params: &Value) -> Result<Value, RpcError> {
                     .and_then(|files| files.get(&rel))
                     .and_then(|file| file.asset.clone());
                 panel.selected_asset.clone_from(&asset);
+                clipboard::select(panel, BTreeSet::new());
                 json!({ "path": rel, "asset": asset, "status": status.name() })
             }
             None => {

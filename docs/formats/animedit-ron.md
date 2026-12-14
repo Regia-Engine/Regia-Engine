@@ -1,15 +1,15 @@
-# `.animedit.ron` — animation authoring sidecar (format v1)
+# `.animedit.ron` — animation authoring sidecar (format v2)
 
 Loader: `regia_animation::authoring::AnimEditDocument::from_ron_str`. Written by the editor's
 Clip and Skeleton panels (and `editor.anim_clip` / `editor.anim_skeleton`) next to the rig's
 source: `Fox.glb` → `Fox.glb.animedit.ron`. Frozen like every content format
 (`docs/specs/12-assets.md` § 4a): the loader peeks `format_version`, rejects newer versions, runs
-the registered migrators (none yet), and `cargo xtask check-formats` hashes the serde shape
+the registered migrators (1 → 2, below), and `cargo xtask check-formats` hashes the serde shape
 (`animedit` in `docs/formats/format-hashes.ron`). `regia upgrade-project` knows the suffix.
 
 ```ron
 (
-    format_version: 1,
+    format_version: 2,
     // Added or replaced by name on the imported skeleton (joint must exist).
     sockets: [
         (name: "weapon", joint: "hand_r",
@@ -38,14 +38,32 @@ the registered migrators (none yet), and `cargo xtask check-formats` hashes the 
             property_tracks: [],
             // Root-motion extraction override: None | XZ | XYZ | Yaw (None = keep the import's).
             root_motion: Some(XZ),
+            // v2: plays only the first 0.9 s of the import (end crop, imported-clip seconds) ...
+            trim_end: Some(0.9),
+            // ... stretched to 1.25 times as long. Both are optional and omitted when unset.
+            time_scale: Some(1.25),
         ),
     ],
 )
 ```
 
+**Crop and stretch (v2).** `trim_end` and `time_scale` are what dragging the end of a clip in the
+editor's Clip panel writes (ADR-12509): a plain drag crops (`trim_end`, in the imported clip's
+seconds, clamped to its length), an Alt-drag stretches (`time_scale`; 2.0 plays the cropped clip at
+half speed over twice its length). `apply_to_clip` crops the imported clip first, then stretches it
+(`AnimationClip::time_scaled`: every joint, morph, curve, notify and node-track time is multiplied
+by the factor, cubic node-track tangents divided by it), and only then applies the notifies, curves
+and property tracks, which are authored in the edited clip's time. The edited length is
+`min(trim_end, imported length) × time_scale` (`ClipEdits::edited_duration`). A non-finite crop,
+and a non-finite or non-positive stretch, are ignored.
+
+**Migration 1 → 2.** Renumbers only: both fields are optional (`None` when absent) and are omitted
+when unset, so a v1 file loads with no crop and no stretch and re-saves byte-identical apart from
+`format_version`.
+
 Curve key kinds: `Constant` (hold until the next key), `Linear`, `Cubic(left_tangent,
 right_tangent)` — Hermite with slopes in value per second (a cubic key into a constant or linear
-key arrives with slope 0). Applying: `AnimEditDocument::apply_to_clip` (notifies replaced and
+key arrives with slope 0). Applying: `AnimEditDocument::apply_to_clip` (crop and stretch first; notifies replaced and
 sorted; curves and property tracks added or replaced by name/path; root-motion mode set, adding a
 root-joint track for a clip without one) and `apply_to_skeleton` (sockets on unknown joints are
 skipped and reported).

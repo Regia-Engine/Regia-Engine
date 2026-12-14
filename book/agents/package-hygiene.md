@@ -143,12 +143,23 @@ depth is limited to 64. File, total-byte, entry-count and finding limits are con
 raised, up to the memory budget, when a bounded pattern is wider. The window overlap is one
 byte shorter than the widest streamed pattern, so a match that crosses a window edge has the
 same byte offset as a scan of the whole input. Unbounded patterns, including the default
-secret signatures, run on the whole input when that input fits in `max_memory_bytes` and
-otherwise stop with `incomplete_reason` `unbounded_regex`. They are never split across
-windows. A file larger than 32 MiB therefore fails closed while secret scanning stays on,
-unless the project raises `max_memory_bytes` or sets `scan_secrets` to false and keeps only
-streamable rules. `max_matcher_bytes` (default 8 MiB) is reserved before each rule is
-compiled; a rule that would pass the total is refused and is not compiled. `max_work`
+secret signatures, run on the whole input when that input fits in `max_memory_bytes`. A
+larger file streams the built-in secret signatures through bounded forms (ADR-11422,
+KI-TL-031): each form matches at exactly the start offsets of its signature, so a shipping
+binary over 32 MiB packages with the defaults and secret scanning on, in `scan_window_bytes`
+windows inside `max_memory_bytes`, up to `max_file_bytes` (1 GiB by default) per file. Two
+signatures have an unbounded run in the middle (`secret_private_key`'s header words and the
+Slack webhook path); their forms cap that run at 64 bytes per word (and 32 header words), and
+a doubt pattern sees any longer run. Where a form cannot decide, the finding has source
+`not_proven` at the doubt offset: the scan does not call the signature absent, and the package
+fails like any finding. Owner patterns without a bounded width, and the e-mail rule when
+enabled, still stop with `incomplete_reason` `unbounded_regex` over the budget; they are never
+split across windows. A project that set `max_memory_bytes` keeps its value.
+`max_matcher_bytes` (default 8 MiB) is reserved before each rule is compiled; a rule that
+would pass the total is refused and is not compiled. The patterns the engine owns (the
+built-in signatures, their forms and doubt patterns, the e-mail and key-file rules) reserve
+their computed program size: the smallest regex size limit under which each compiles,
+measured once per process. Owner rules reserve a length-based estimate. `max_work`
 (default 1 TiB) counts bytes presented to matchers. Overlap is not charged twice. A mapped
 pak is not charged. An owned pak and a decoded entry are not kept together past the memory
 budget (`nested_limit`). A declared entry larger than `max_memory_bytes` stops with
@@ -195,6 +206,8 @@ before a scan buffer exists. The error object also carries
 | `package_hygiene_path` | Symlink, special entry or unsupported entry name. |
 | `package_hygiene_limit` | A byte, entry, finding, memory or work ceiling stopped the audit. When the scan had started, `hygiene.complete` is false. |
 | `package_hygiene_pak` | A pak or its decoded payload could not be validated. |
+| `package_hygiene_legacy_allowance` | A project's `[package_hygiene]` uses the legacy lists and an allowance names a positional rule (`forbidden_string_<n>`, `forbidden_pattern_<n>`, `deny_term_<n>`) with no `definition` digest, so it would bind by list index (KI-TL-021, ADR-11422). Location `allow_<n>`; no rule text. Move the lists into `[[package_hygiene.rules]]` with the same ids (the allowances then bind by id), or store each `definition`. `hygiene` is null. |
+| `not_proven` | Finding `source`, not a top-level error code. A streamed built-in signature could not be decided at that offset (see `max_memory_bytes` above). The scan still fails. |
 
 The reusable Rust API is `regia_cli::package_hygiene::{Policy, Rule, audit_tree, check_tree,
 check_project_tree, definition_digest}`. `Policy::migrated` and `Policy::effective` are the
@@ -311,8 +324,11 @@ can be recognized.
 
 `location_id` is `location-N`, an ordinal in sorted traversal; root is `location-0`.
 Two locations with identical scrubbed text keep different IDs. IDs contain no encoded path,
-path hash or secret-derived fingerprint. They can reveal traversal order and are only
-stable for the same immutable tree and traversal. Do not compare them across package edits.
+path hash or secret-derived fingerprint. They can reveal traversal order. The order is the
+byte order of each directory's entry paths, not the order the filesystem returns or the order
+the files were written, so the same tree written in another directory order gets the same IDs
+(KI-TL-022, ADR-11422). Adding or removing a file shifts the ordinals after it; do not compare
+IDs across package edits. Final-artifact IDs follow the archive's member order.
 Pak entries append `::<asset-id>` to their container ID, sharing that ID across manifest-name
 and decoded-content findings; neither reports nor local review expose manifest names.
 
@@ -486,13 +502,16 @@ CRC-32, overlap checks; tar ustar, pax `path`/`size` and GNU long names; gzip me
 nested `.fpak` through the pak scan. Entry locations are `<artifact>::<entry>` and nest
 (`game.zip::Game/content/base.fpak::<asset-id>`). Offsets are relative to the decoded entry.
 Bytes outside inspected ZIP payloads (headers, central directory, APK signing block,
-comment, gaps, raw bytes of uninspected entries) and tar headers are content of the
-container location, so owner names in tar headers are checked. Each container counts
+comment, gaps, raw bytes of uninspected entries), tar headers and the optional header fields
+of every gzip member (FEXTRA, FNAME, FCOMMENT, RFC 1952 § 2.3; offset = the field's byte offset
+in the artifact) are content of the container location, so owner names in tar headers and an
+original file name or comment in a `.tar.gz` header are checked (KI-TL-020, ADR-11421). A gzip
+nested inside another container is scanned raw as its parent's payload, headers included. Each container counts
 against `max_entries`; each entry against `max_file_bytes`, `max_total_bytes`,
 `max_memory_bytes` and `max_work`. A nested container too large to hold within the memory
 budget (a big `.fpak` inside a ZIP or tar.gz) is streamed once, scanned as it streams, into a
 generated spool file (`.regia-hygiene-spool-<pid>-<n>`) in the artifact's directory, opened
-from there and removed; entry names never become file names. If the spool cannot be written
+from there, scanned like any other container (a nested `tar.gz`, ZIP or `.fpak`) and removed; entry names never become file names. If the spool cannot be written
 the entry fails with `nested_limit`. A deflate entry that expands past its declared size
 fails with `decompression_bomb`. Allowances match the in-archive path and the path with the
 packager's root prefix removed (`<slug>/` for desktop and server archives, `assets/` and
@@ -501,6 +520,11 @@ packager's root prefix removed (`<slug>/` for desktop and server archives, `asse
 Uninspected `reason` values: `encrypted` and `compression_method` (`kind` `zip_entry`), and
 `unsupported_container` (`kind` `zstd`, `xz`, `bzip2`, `7z`, `rar`, `squashfs`, `lz4`,
 `appimage`, `cab`, `xar` or `ar`). With `strict_containers = true` the audit refuses them.
+Container formats are recognized by their magic bytes. An AppImage's squashfs payload is not
+inspected (no squashfs reader is linked), so a strict project cannot ship an AppImage: the
+final audit answers `package_hygiene_uninspected` and writes no receipt
+(`ki_tl_020_strict_project_refuses_an_appimage`). Ship the tar.gz or directory artifact
+instead, or leave `strict_containers` off and accept the listed coverage gap.
 
 | Code | Meaning |
 |---|---|
@@ -522,3 +546,16 @@ The `hygiene_final_artifact` integration workflow previews `agent.package` with
 local `final_artifact_receipt` host event, then `play.wait_until` on the artifact hash and
 `play.expect` on the schema and the absence of absolute paths. Run it with
 `cargo test -p regia_cli --test hygiene_final_artifact`.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+editor.package_hygiene_audit {"audit_dir": "<audit_dir>", "platform": "linux", "confirm": true}
+editor.package_hygiene_audit_cancel
+editor.package_hygiene_audit_status
+editor.package_hygiene_get
+editor.package_hygiene_set
+```

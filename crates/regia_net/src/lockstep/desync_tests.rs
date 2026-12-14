@@ -948,6 +948,7 @@ impl DesyncReplay for ReplaySim {
             delay_from: 0,
             membership: Vec::new(),
             match_end: false,
+            control: Vec::new(),
         });
         Ok(())
     }

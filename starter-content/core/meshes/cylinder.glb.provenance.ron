@@ -1,0 +1,15 @@
+(
+    format_version: 1,
+    asset: "meshes/cylinder.glb",
+    origin: Generated(
+        generator: "regia_templates:meshgen/cylinder",
+        seed: 0,
+        params_hash: "b3:bbf862b4f7d826f2de7a2d8a1524a1bc353da01a6d1e3baaed6dde4d958018ca",
+    ),
+    license: "CC0-1.0",
+    attribution_required: false,
+    attribution_text: None,
+    copyright_holder: Some("Sphenisca Regia LLC"),
+    created: "2026-12-02",
+    content_hash: "b3:05b15dcaf5174ad705b0e047dcc8f926661b40c88ca4abf91cc1bc0246106f4a",
+)

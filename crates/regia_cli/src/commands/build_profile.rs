@@ -15,8 +15,11 @@
 //!   path, an asset id or a level id pulls that file in, and raw files are read in turn. Every root
 //!   keeps the reason it ships (`Closure::roots`).
 //!
-//! Nothing is obfuscated or encrypted: a profile only decides *which* files ship. Anyone can unpack
-//! a shipped `.fpak` (docs/specs/21 § 4, "Build profiles").
+//! Nothing is obfuscated, and nothing is encrypted unless the profile opts in with
+//! `encrypt_content = true` (ADR-13430): then the staged paks are sealed with the project content
+//! key ([`profile_content_key`], [`seal_staged_paks`]) and the game is built with that key
+//! ([`embed_content_key`]). A key shipped inside the game deters casual extraction; it is not copy
+//! protection (docs/specs/21 § 4, "Build profiles").
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -57,6 +60,81 @@ impl ResolvedProfile {
     pub fn allow_agent(&self) -> bool {
         self.spec.as_ref().is_some_and(|s| s.allow_agent)
     }
+
+    /// Whether this profile seals its pak (`encrypt_content = true` on a client profile; a server
+    /// profile ignores the key, ADR-13430).
+    pub fn encrypts_content(&self) -> bool {
+        !self.server && self.spec.as_ref().is_some_and(|s| s.encrypt_content)
+    }
+}
+
+/// The content key a package of `profile` seals its pak with and builds into its game: `None`
+/// unless the profile encrypts ([`ResolvedProfile::encrypts_content`]). The key is resolved by
+/// `regia_asset_pipeline::content_key::resolve_content_key` for the project's `[project] id` and
+/// is never read from the project directory.
+///
+/// # Errors
+///
+/// `Regia.toml` does not load, or no usable key (`content_encryption_*` codes).
+pub fn profile_content_key(
+    project_dir: &Path,
+    profile: &ResolvedProfile,
+) -> Result<Option<regia_asset::pak_seal::ContentKey>> {
+    if !profile.encrypts_content() {
+        if profile.server && profile.spec.as_ref().is_some_and(|s| s.encrypt_content) {
+            tracing::warn!(
+                target: "regia_cli",
+                profile = %profile.name,
+                "server profile ignores encrypt_content = true; shipping plaintext server pak"
+            );
+        }
+        return Ok(None);
+    }
+    let manifest = Manifest::load(project_dir)?;
+    let resolved = regia_asset_pipeline::content_key::resolve_content_key(project_dir, &manifest.project.id)
+        .map_err(|e| anyhow::anyhow!("[profiles.{}] encrypt_content: {e}", profile.name))?;
+    Ok(Some(resolved.key))
+}
+
+/// Builds `key` into the game compiled by `cmd` through
+/// [`regia_asset::pak_seal::CONTENT_KEY_EMBED_ENV`], or removes that variable when there is no key
+/// so a value left in the shell never reaches a build that does not encrypt. The key travels in
+/// the child's environment only: `process::run` logs the program and arguments, never the
+/// environment.
+pub fn embed_content_key(cmd: &mut std::process::Command, key: Option<&regia_asset::pak_seal::ContentKey>) {
+    let name = regia_asset::pak_seal::CONTENT_KEY_EMBED_ENV;
+    match key {
+        Some(key) => {
+            cmd.env(name, key.reveal_hex().as_str());
+        }
+        None => {
+            cmd.env_remove(name);
+        }
+    }
+}
+
+/// Seals every `.fpak` in `content_dir` with `key` (`regia_asset::pak_seal::seal_file_in_place`),
+/// after `ship_check` has read them in the clear. Returns how many were sealed.
+///
+/// # Errors
+///
+/// A pak does not read, is not a pak, or cannot be replaced.
+pub fn seal_staged_paks(content_dir: &Path, key: &regia_asset::pak_seal::ContentKey) -> Result<usize> {
+    let mut paks = Vec::new();
+    for entry in
+        std::fs::read_dir(content_dir).with_context(|| format!("reading {}", content_dir.display()))?
+    {
+        let path = entry?.path();
+        if path.extension().is_some_and(|e| e == "fpak") && std::fs::metadata(&path)?.is_file() {
+            paks.push(path);
+        }
+    }
+    paks.sort();
+    for pak in &paks {
+        regia_asset::pak_seal::seal_file_in_place(pak, key)
+            .with_context(|| format!("sealing {}", pak.display()))?;
+    }
+    Ok(paks.len())
 }
 
 /// Resolves `name` (`dev`, `shipping` or a `[profiles.<name>]` entry).
@@ -967,7 +1045,15 @@ pub fn stage_content(
         root,
         content_dir,
         chunked.as_deref(),
-    )
+    )?;
+    if let Some(key) = profile_content_key(project_dir, profile)? {
+        let sealed = seal_staged_paks(content_dir, &key)?;
+        eprintln!(
+            "package: {sealed} pak(s) sealed with content key {} (ADR-13430)",
+            key.key_id_hex()
+        );
+    }
+    Ok(())
 }
 
 /// Copies the paks of `pak_dir` and their registries into `content_dir`.
@@ -1135,6 +1221,7 @@ pub fn platform_name(platform: Platform) -> &'static str {
         Platform::Android => "android",
         Platform::Macos => "macos",
         Platform::Ios => "ios",
+        Platform::Web => "web",
     }
 }
 
@@ -1147,8 +1234,7 @@ mod tests {
     struct Fixture(PathBuf);
     impl Fixture {
         fn new(label: &str) -> Self {
-            let dir = std::env::temp_dir().join(format!("regia_cli_profile_{label}_{}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&dir);
+            let dir = regia_test_utils::unique_temp_dir(&format!("regia_cli_profile_{label}"));
             std::fs::create_dir_all(dir.join("assets/levels")).expect("assets dir");
             Fixture(dir)
         }
@@ -1359,6 +1445,302 @@ mod tests {
         expected.sort();
         assert_eq!(in_pak, expected);
         Ok(())
+    }
+
+    #[test]
+    fn content_encryption_seals_staged_paks_and_runtime_reads_the_assets() -> Result<()> {
+        use regia_asset::pak_seal::{ContentKey, is_sealed};
+        let f = project("sealed_stage");
+        let closure = compute_closure(&f.0, "linux", Some(&spec(&["levels/main.level.ron"])))?;
+        let cooked = profile_pak_dir(&f.0, "demo", "linux");
+        write_profile_pak(&f.0, "linux", &closure, &cooked, None)?;
+        let manifest = AssetManifest {
+            entries: closure
+                .assets
+                .iter()
+                .map(|asset| ManifestEntry {
+                    path: asset.path.clone(),
+                    id: asset.id,
+                    type_path: asset.type_path.clone(),
+                })
+                .collect(),
+        };
+        regia_asset_pipeline::registry_build::write_pak_registry(
+            Some(&f.0),
+            &cooked_cache_dir(&f.0, "linux"),
+            &cooked.join("base.fpak"),
+            &manifest,
+        )?;
+        let staged = f.0.join("staged");
+        std::fs::create_dir_all(&staged)?;
+        copy_paks(&cooked, &staged)?;
+        let registry = staged.join("base.registry.bin");
+        let registry_before = std::fs::read(&registry)?;
+        let key = ContentKey::from_bytes([0x71; 32]);
+        assert_eq!(seal_staged_paks(&staged, &key)?, 1);
+        assert!(is_sealed(&std::fs::read(staged.join("base.fpak"))?));
+        assert!(!is_sealed(&std::fs::read(cooked.join("base.fpak"))?));
+        assert_eq!(std::fs::read(&registry)?, registry_before);
+        let reader = regia_asset::PakReader::open_with_key(&staged.join("base.fpak"), Some(&key))?;
+        for asset in &closure.assets {
+            assert!(!reader.read_decompressed(asset.id)?.is_empty(), "{}", asset.path);
+        }
+        assert!(regia_asset::PakReader::open_with_key(&staged.join("base.fpak"), None).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn content_encryption_profile_flag_controls_staged_paks() -> Result<()> {
+        const CHILD: &str = "REGIA_TEST_CONTENT_ENCRYPTION_CHILD";
+        const HEX: &str = "3131313131313131313131313131313131313131313131313131313131313131";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    "commands::build_profile::tests::content_encryption_profile_flag_controls_staged_paks",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env(regia_asset_pipeline::content_key::CONTENT_KEY_ENV, HEX)
+                .env_remove(regia_asset_pipeline::content_key::CONTENT_KEY_FILE_ENV)
+                .output()?;
+            assert!(
+                output.status.success(),
+                "child failed: {}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(
+                String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "the child must run the staging test"
+            );
+            for log in [&output.stdout, &output.stderr] {
+                assert!(
+                    !String::from_utf8_lossy(log).contains(HEX),
+                    "package logs must redact the key"
+                );
+            }
+            return Ok(());
+        }
+        let f = project("profile_encryption");
+        let text = "[project]\nname = \"Sealed\"\nid = \"com.example.sealed\"\n\
+            [profiles.sealed]\nbase = \"dev\"\nentry_levels = [\"levels/main.level.ron\"]\nencrypt_content = true\n\
+            [profiles.plain]\nbase = \"dev\"\nentry_levels = [\"levels/main.level.ron\"]\n";
+        std::fs::write(f.0.join("Regia.toml"), text)?;
+        let manifest = Manifest::parse(text)?;
+        let key = regia_asset::pak_seal::ContentKey::from_hex(HEX)?;
+        for (name, encrypted) in [("sealed", true), ("plain", false)] {
+            let profile = resolve(&manifest, name)?;
+            let root = f.0.join(format!("package-{name}"));
+            stage_content(
+                &f.0,
+                "linux",
+                &profile,
+                &root,
+                &root.join("content"),
+                &root.join("assets"),
+                || Ok(0),
+            )?;
+            let pak = root.join("content/base.fpak");
+            assert_eq!(regia_asset::pak_seal::is_sealed_file(&pak), encrypted);
+            let reader = regia_asset::PakReader::open_with_key(&pak, Some(&key))?;
+            let closure = compute_closure(&f.0, "linux", profile.spec.as_ref())?;
+            for asset in &closure.assets {
+                assert!(!reader.read_decompressed(asset.id)?.is_empty(), "{}", asset.path);
+            }
+            assert!(!std::fs::read_to_string(f.0.join("Regia.toml"))?.contains(HEX));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn shipping_sealed_profile_passes_package_hygiene_and_final_artifact_hook() -> Result<()> {
+        const CHILD: &str = "REGIA_TEST_SEALED_HYGIENE_CHILD";
+        const HEX: &str = "4242424242424242424242424242424242424242424242424242424242424242";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    "commands::build_profile::tests::shipping_sealed_profile_passes_package_hygiene_and_final_artifact_hook",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env(regia_asset_pipeline::content_key::CONTENT_KEY_ENV, HEX)
+                .env_remove(regia_asset_pipeline::content_key::CONTENT_KEY_FILE_ENV)
+                .output()?;
+            assert!(
+                output.status.success(),
+                "child failed: {}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(
+                String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "the child must run the shipping sealed hygiene test"
+            );
+            return Ok(());
+        }
+        let f = project("shipping_sealed_hygiene");
+        let text = "[project]\nname = \"Sealed\"\nid = \"com.example.sealed\"\n\
+            [profiles.release]\nentry_levels = [\"levels/main.level.ron\"]\nencrypt_content = true\n";
+        std::fs::write(f.0.join("Regia.toml"), text)?;
+        let manifest = Manifest::parse(text)?;
+        let profile = resolve(&manifest, "release")?;
+        let key = profile_content_key(&f.0, &profile)?
+            .ok_or_else(|| anyhow::anyhow!("expected content key for encrypting profile"))?;
+        assert_eq!(profile.cargo, Profile::Shipping);
+        assert!(profile.encrypts_content());
+        let root = f.0.join("package-release");
+        stage_content(
+            &f.0,
+            "linux",
+            &profile,
+            &root,
+            &root.join("content"),
+            &root.join("assets"),
+            || Ok(0),
+        )?;
+        assert!(regia_asset::pak_seal::is_sealed_file(
+            &root.join("content/base.fpak")
+        ));
+        // Without the key, staging hygiene fails closed.
+        let no_key_err = crate::commands::package::check_package_hygiene(&f.0, &root, profile.cargo, None)
+            .expect_err("sealed staging pak without key must fail closed");
+        assert_eq!(
+            no_key_err
+                .downcast_ref::<regia_cli::package_hygiene::AuditError>()
+                .map(|e| e.code),
+            Some("package_hygiene_pak")
+        );
+        // With the profile key, both staging hygiene and final-artifact hygiene pass and inspect the pak.
+        crate::commands::package::check_package_hygiene(&f.0, &root, profile.cargo, Some(&key))?;
+        crate::commands::package::final_artifact_hook(&f.0, &root, profile.cargo, &[], Some(&key))?;
+        let receipt_text = std::fs::read_to_string(regia_cli::package_hygiene::receipt_path(&root))?;
+        let receipt: serde_json::Value = serde_json::from_str(&receipt_text)?;
+        assert_eq!(receipt["coverage"]["complete"], true, "{receipt}");
+        assert_eq!(
+            receipt["coverage"]["uninspected"].as_array().map(Vec::len),
+            Some(0),
+            "{receipt}"
+        );
+        assert!(
+            receipt["hygiene"]["pak_entries_scanned"].as_u64().unwrap_or(0) > 0,
+            "sealed pak entries must be audited: {receipt}"
+        );
+        assert!(
+            receipt["coverage"]["containers"]
+                .as_array()
+                .is_some_and(|list| list.iter().any(|c| c["kind"] == "fpak")),
+            "sealed pak must be recorded as an inspected fpak container: {receipt}"
+        );
+
+        // A forbidden string inside the sealed pak must still be caught by both hooks.
+        let dirty = Fixture::new("shipping_sealed_hygiene_dirty");
+        dirty.material("materials/main.mat.ron", "secret-dev-marker-99");
+        dirty.write("levels/main.level.ron", "\"materials/main.mat.ron\"");
+        dirty.cook();
+        let dirty_text = "[project]\nname = \"Sealed\"\nid = \"com.example.sealed\"\n\
+            [package_hygiene]\nforbidden_strings = [\"secret-dev-marker-99\"]\n\
+            [profiles.release]\nentry_levels = [\"levels/main.level.ron\"]\nencrypt_content = true\n";
+        std::fs::write(dirty.0.join("Regia.toml"), dirty_text)?;
+        let dirty_manifest = Manifest::parse(dirty_text)?;
+        let dirty_profile = resolve(&dirty_manifest, "release")?;
+        let dirty_root = dirty.0.join("package-release");
+        stage_content(
+            &dirty.0,
+            "linux",
+            &dirty_profile,
+            &dirty_root,
+            &dirty_root.join("content"),
+            &dirty_root.join("assets"),
+            || Ok(0),
+        )?;
+        assert!(regia_asset::pak_seal::is_sealed_file(
+            &dirty_root.join("content/base.fpak")
+        ));
+        let staging_err = crate::commands::package::check_package_hygiene(
+            &dirty.0,
+            &dirty_root,
+            Profile::Shipping,
+            Some(&key),
+        )
+        .expect_err("forbidden string inside sealed pak must fail staging hygiene");
+        assert_eq!(
+            staging_err
+                .downcast_ref::<regia_cli::package_hygiene::AuditError>()
+                .map(|e| e.code),
+            Some("package_hygiene_failed")
+        );
+        let final_err = crate::commands::package::final_artifact_hook(
+            &dirty.0,
+            &dirty_root,
+            Profile::Shipping,
+            &[],
+            Some(&key),
+        )
+        .expect_err("forbidden string inside sealed pak must fail final-artifact hygiene");
+        assert_eq!(
+            final_err
+                .downcast_ref::<regia_cli::package_hygiene::AuditError>()
+                .map(|e| e.code),
+            Some("package_hygiene_failed")
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn content_encryption_refuses_an_unreadable_staged_pak() -> Result<()> {
+        let f = Fixture::new("sealed_unreadable");
+        let staged = f.0.join("staged");
+        std::fs::create_dir_all(&staged)?;
+        std::os::unix::fs::symlink(staged.join("missing"), staged.join("broken.fpak"))?;
+        let key = regia_asset::pak_seal::ContentKey::from_bytes([0x72; 32]);
+        assert!(
+            seal_staged_paks(&staged, &key).is_err(),
+            "every staged pak must be sealed or refused"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn content_encryption_is_opt_in_and_server_profiles_ignore_it() -> Result<()> {
+        let manifest = Manifest::parse(
+            "[project]\nname = \"x\"\nid = \"a.b\"\n\
+             [profiles.sealed]\nentry_levels = [\"main.level.ron\"]\nencrypt_content = true\n\
+             [profiles.srv]\nentry_levels = [\"main.level.ron\"]\nencrypt_content = true\ntarget = \"server\"\n",
+        )?;
+        assert!(resolve(&manifest, "sealed")?.encrypts_content());
+        for name in ["dev", "shipping", "server", "srv"] {
+            let profile = resolve(&manifest, name)?;
+            assert!(!profile.encrypts_content(), "{name}");
+            assert!(profile_content_key(Path::new("missing-project"), &profile)?.is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn content_encryption_key_only_enters_the_child_environment() {
+        use regia_asset::pak_seal::{CONTENT_KEY_EMBED_ENV, ContentKey};
+        let key = ContentKey::from_bytes([0x61; 32]);
+        let mut cmd = std::process::Command::new("cargo");
+        cmd.args(["build", "-p", "launcher"]);
+        embed_content_key(&mut cmd, Some(&key));
+        let text = key.reveal_hex();
+        assert!(!crate::process::command_line(&cmd).contains(text.as_str()));
+        assert_eq!(
+            cmd.get_envs()
+                .find(|(name, _)| *name == CONTENT_KEY_EMBED_ENV)
+                .and_then(|(_, value)| value),
+            Some(std::ffi::OsStr::new(text.as_str())),
+        );
+        embed_content_key(&mut cmd, None);
+        assert_eq!(
+            cmd.get_envs()
+                .find(|(name, _)| *name == CONTENT_KEY_EMBED_ENV)
+                .map(|(_, value)| value),
+            Some(None),
+        );
     }
 
     /// A texture whose only reference is a startup `.ui.ron` (an `image` by asset path, ADR-3148)

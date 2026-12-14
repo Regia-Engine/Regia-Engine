@@ -10,12 +10,12 @@ for the history panel, touched details, jump-to navigation and transaction metho
 |---|---|
 | `editor.history {}` | `{ undo, redo, undo_depth, redo_depth, dirty, cap, remapped }`: `undo` and `redo` list what each step would do, next first ("Transform gizmo", "Set PointLight.intensity", "Delete 2 entities"); `dirty` is whether the level differs from its last save; `cap` is the history limit (500); `remapped` counts entity ids that an undo or redo changed. Read only. |
 | `editor.spawn { name?, translation?, rotation?, scale?, parent? }` | Creates an entity in the open level (default name "New entity", at the origin, a root). With `parent`, the create and the parenting are one entry. Returns `{ entity, guid, name, parent, undoable }`. |
-| `editor.delete { entities? }` | Deletes entities with their subtrees as one entry (`entities` absent = the selection). Undo brings them back with the same guids, components, level, parent and place among their siblings. Deleted entities leave the selection. An empty list is `F0002` with `data.hierarchy_error` `hierarchy_no_entities`. |
+| `editor.delete { entities?, clear_references? }` | Deletes entities with their subtrees as one entry (`entities` absent = the selection). The result lists `referrers` (entity fields elsewhere that pointed at them) and `cleared`; `clear_references: true` clears those fields in the same entry. Undo brings them back with the same guids, components, level, parent and place among their siblings. Deleted entities leave the selection. An empty list is `F0002` with `data.hierarchy_error` `hierarchy_no_entities`. |
 | `editor.reparent { entity, parent? }` | Moves an entity under `parent`, or to the root when `parent` is absent or `null`, as one entry. It is the outliner's move ([hierarchy drag and drop](editor-hierarchy.md)): `entities` moves several at once and the world pose is kept unless `keep_world: false`. A cycle or the current parent is an `invalid_params` error (`data.reparent_error`), with no entry. |
 | `editor.duplicate { entity }` | Copies the subtree with fresh guids, 1 m along +x, under the same parent. Returns the copy's root as `entity`. `entities` (or the selection) and `offset` duplicate several at once ([Outliner hierarchy edits](hierarchy.md)); the copies become the selection. |
 | `editor.add_component { entity, component, value? }` | Adds a reflected component: its default, or `value` in the JSON form `scene.get_entity` returns, with every field. If the entity already has it, the call is an error: use `editor.set_property`. |
 | `editor.remove_component { entity, component }` | Removes a component; undo restores its value. |
-| `editor.undo {}` / `editor.redo {}` | Step the stack: `{ undone \| redone, remaining, description, dirty }`. `description` is what was undone or redone. |
+| `editor.undo {}` / `editor.redo {}` | Step the stack: `{ undone \| redone, remaining, description, dirty, refused }`. `description` is what was undone or redone. `refused` is `null`, or `"pointer_held"` when the step was refused because a mouse button is held in the editor window (see below); then `undone` / `redone` is false and the stack is unchanged. |
 
 `editor.set_transform` and `editor.set_property` (on the [editor surface](editor.md) page) are
 one entry per call too.
@@ -62,6 +62,20 @@ a text field has focus, since the field has its own undo, or while the game is p
 menu shows the next step's description. A gizmo drag, a slider scrub or a node drag is one entry.
 The entry ends when the mouse button is released, so two drags are two entries.
 
+While a mouse button is held (a drag or scrub in progress), undo and redo are refused: Ctrl+Z,
+Ctrl+Y, the Edit menu, the palette and `editor.undo` / `editor.redo` leave the stack as it is, and
+a notice says to release the button. After the release the same key undoes the whole drag.
+
+A step that runs shows a toast naming the entry ("Undid Set Transform.translation", "Redid …"),
+the same text the Edit menu showed, and writes an `INFO` log line (`undo: <entry>` or
+`redo: <entry>`, target `regia_editor`) that `logs.read` returns. The palette's Edit ▸ Undo and
+Edit ▸ Redo rows report the same text. `editor.menu_invoke` with `Edit/Undo` or `Edit/Redo`
+answers `{ undone | redone, refused }` with the same `refused` values.
+
+| Refusal | When |
+|---|---|
+| `pointer_held` | A mouse button is held in the editor window; release it and step again. Not an error: the call succeeds with `undone` / `redone` false. |
+
 ## Asset panels on the shared stack
 
 The asset panels' edits are entries on the same stack (P-322, ADR-8365): curve, chooser and data
@@ -84,3 +98,13 @@ the start of every frame), so the next `editor.history` lists it. An entry for a
 animation library or UI document that is no longer open changes nothing when stepped (the entry
 stays); a table, car, trailer or aircraft entry opens its file again as it was left.
 
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+editor.redo
+editor.remove_component {"entity": 4294967301, "component": "<component>"}
+```

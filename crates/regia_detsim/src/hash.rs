@@ -78,8 +78,6 @@
 //! assert_eq!(report.last_agreed, Some(6));
 //! ```
 
-mod mix;
-
 #[cfg(test)]
 mod test_sim;
 #[cfg(test)]
@@ -90,7 +88,9 @@ mod test_sim;
 )]
 mod tests;
 
-pub use mix::{
+// The streaming word mix and the canonical float rule live in `regia_phys_core::hash`, beside the
+// state codec and the physics state hash that share them.
+pub use regia_phys_core::hash::{
     CANONICAL_NAN_F32, CANONICAL_NAN_F64, FloatRule, Mix, NeverFails, canonical_f32_bits, canonical_f64_bits,
 };
 

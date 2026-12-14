@@ -3,6 +3,8 @@
 //! binding. Instanced vertex work only, so it runs on every tier (spec 99 § 13).
 
 use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use regia_core::math::Vec3;
 use regia_render::{PrecipOcclusionBinding, RenderDevice};
@@ -142,6 +144,18 @@ pub struct PrecipitationGpu {
     frame_size: (u32, u32),
     /// The reduced-resolution path, built on its first use.
     reduced: Option<Reduced>,
+    /// Background warm jobs queued or compiling pipelines for this context. While non-zero,
+    /// frame-thread draws skip missing formats instead of compiling them (ADR-10990).
+    warm_pending: Arc<AtomicUsize>,
+}
+
+/// Keeps a background precipitation warm marked in flight until dropped (ADR-10990).
+pub(crate) struct PrecipWarmGuard(Arc<AtomicUsize>);
+
+impl Drop for PrecipWarmGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 fn depth_entry(binding: u32, visibility: wgpu::ShaderStages) -> wgpu::BindGroupLayoutEntry {
@@ -226,6 +240,7 @@ impl PrecipitationGpu {
             resolution: PrecipResolution::Full,
             frame_size: (1, 1),
             reduced: None,
+            warm_pending: Arc::new(AtomicUsize::new(0)),
         })
     }
 
@@ -262,6 +277,17 @@ impl PrecipitationGpu {
     /// Installs pipelines a [`PipeBuilder`] built for `format`, unless some are there already.
     pub(crate) fn install_pipes(&mut self, format: wgpu::TextureFormat, pipes: Pipes) {
         self.pipes.entry(format).or_insert(pipes);
+    }
+
+    /// Marks a background warm job pending until the returned guard drops (ADR-10990).
+    pub(crate) fn begin_warm(&self) -> PrecipWarmGuard {
+        self.warm_pending.fetch_add(1, Ordering::AcqRel);
+        PrecipWarmGuard(Arc::clone(&self.warm_pending))
+    }
+
+    /// Whether a background warm job is currently queued or compiling pipelines.
+    fn is_warming(&self) -> bool {
+        self.warm_pending.load(Ordering::Acquire) > 0
     }
 }
 
@@ -493,7 +519,12 @@ impl PrecipitationGpu {
             return;
         }
         let _span = tracing::trace_span!("vfx_precipitation_reduced").entered();
-        self.ensure_reduced();
+        if self.reduced.is_none() {
+            if self.is_warming() {
+                return;
+            }
+            self.ensure_reduced();
+        }
         let Some(bind_group) = self.bind_group() else {
             return;
         };
@@ -746,6 +777,9 @@ impl PrecipitationGpu {
             return;
         }
         if !self.pipes.contains_key(&format) {
+            if self.is_warming() {
+                return;
+            }
             self.warm(&[format]);
         }
         let Some(pipes) = self.pipes.get(&format) else {
@@ -774,6 +808,9 @@ impl PrecipitationGpu {
             .as_ref()
             .is_some_and(|r| !r.composite.contains_key(&format))
         {
+            if self.is_warming() {
+                return;
+            }
             self.warm_reduced(&[format]);
         }
         let Some(reduced) = self.reduced.as_ref() else {
@@ -868,5 +905,129 @@ mod warm_off_lock_tests {
         let again = builder.build(a);
         gpu.install_pipes(a, again);
         assert_eq!(gpu.pipes.len(), 2);
+    }
+
+    /// Holding a warm guard skips frame-thread pipeline compilation on missing formats; once no
+    /// guard is active, direct tool draws still lazily compile on demand.
+    #[test]
+    fn begin_warm_suppresses_frame_thread_compile_until_guard_drops() {
+        let device = match RenderDevice::shared_headless() {
+            Ok(device) => device,
+            Err(err) => panic!("no headless GPU (lavapipe?): {err}"),
+        };
+        let mut gpu =
+            PrecipitationGpu::new(&device, &VfxProfile::desktop_high()).expect("precipitation context");
+        let texture = |format, usage| {
+            device.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("precip warm guard test target"),
+                size: wgpu::Extent3d {
+                    width: 4,
+                    height: 4,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage,
+                view_formats: &[],
+            })
+        };
+        let format = wgpu::TextureFormat::Rgba16Float;
+        let color = texture(format, wgpu::TextureUsages::RENDER_ATTACHMENT)
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let depth = texture(
+            wgpu::TextureFormat::Depth32Float,
+            wgpu::TextureUsages::RENDER_ATTACHMENT,
+        )
+        .create_view(&wgpu::TextureViewDescriptor::default());
+        let scene_depth = texture(
+            wgpu::TextureFormat::Depth32Float,
+            wgpu::TextureUsages::TEXTURE_BINDING,
+        )
+        .create_view(&wgpu::TextureViewDescriptor::default());
+        let mut state = crate::precip::PrecipState {
+            active: true,
+            settings: crate::precip::PrecipitationSettings {
+                enabled: true,
+                occlusion: false,
+                resolution: Some(PrecipResolution::Full),
+                ..Default::default()
+            },
+            rates: crate::weather::WeatherState::STORM.rates(&crate::weather::WeatherConfig::default()),
+            ..Default::default()
+        };
+        let frame = state.frame_at([0.0, 2.0, -10.0], [0.0, 0.0, 1.0]);
+        let view = PrecipView {
+            camera: VfxCamera {
+                eye: Vec3::new(0.0, 2.0, -10.0),
+                target: Vec3::ZERO,
+                fov_y: 1.0,
+                near: 0.1,
+                far: 500.0,
+            },
+            lighting: VfxLighting::default(),
+            target: PrecipTarget {
+                width: 4,
+                height: 4,
+                sky_rows: [[0.0; 4]; 2],
+                target_mode: 2.0,
+                cloud_coverage: 0.0,
+            },
+        };
+        gpu.bind_depth(&scene_depth);
+        gpu.prepare(&device.queue, &frame, &view);
+        assert!(gpu.instances()[0] > 0, "active storm rain must have instances");
+
+        let draw_once = |gpu: &mut PrecipitationGpu| {
+            let mut encoder = device
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+            {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("precip warm guard pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &color,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &depth,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(1.0),
+                            store: wgpu::StoreOp::Store,
+                        }),
+                        stencil_ops: None,
+                    }),
+                    ..Default::default()
+                });
+                gpu.draw(&mut pass, format);
+            }
+            let _ = encoder.finish();
+        };
+
+        let guard = gpu.begin_warm();
+        let before = regia_render::pipeline_cache::pipelines_created_on_this_thread();
+        draw_once(&mut gpu);
+        assert_eq!(
+            regia_render::pipeline_cache::pipelines_created_on_this_thread() - before,
+            0,
+            "missing pipelines must not compile on the frame thread while warming"
+        );
+        assert_eq!(gpu.missing_formats(&[format]), [format]);
+
+        drop(guard);
+        let before_tool = regia_render::pipeline_cache::pipelines_created_on_this_thread();
+        draw_once(&mut gpu);
+        assert_eq!(
+            regia_render::pipeline_cache::pipelines_created_on_this_thread() - before_tool,
+            3,
+            "direct tool draws without an active warm guard still compile lazily"
+        );
+        assert!(gpu.missing_formats(&[format]).is_empty());
     }
 }

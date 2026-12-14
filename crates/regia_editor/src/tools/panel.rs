@@ -25,6 +25,7 @@ enum Action {
 
 /// Draws the Tools panel.
 pub fn tools_panel(ui: &mut egui::Ui, world: &mut World) {
+    crate::generative_asset::entry(ui, world);
     let project = world
         .get_resource::<crate::agent_ext::EditorProject>()
         .and_then(|project| project.root.clone());

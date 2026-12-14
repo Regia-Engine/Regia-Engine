@@ -407,6 +407,23 @@ pub struct DynamicCasterReport {
     pub dynamic_pages: u32,
     /// Local-light atlas tiles redrawn because a dynamic caster reaches them.
     pub dynamic_atlas_tiles: u32,
+    /// Foliage dynamics plants whose shadow drift passed half a texel of the finest refreshed
+    /// cascade: in the class this frame (spec 141 § 8.2; 0 until dynamics plants are drawn).
+    pub foliage_moving: u32,
+    /// Foliage dynamics plants under the drift gate: cached like static casters.
+    pub foliage_still: u32,
+    /// Sun pages the moving dynamics plants made the frame redraw (part of
+    /// [`Self::dynamic_pages`]).
+    pub foliage_pages: u32,
+}
+
+impl DynamicCasterReport {
+    /// Writes the foliage dynamics shadow counts of the frame (spec 141 § 8.2).
+    pub fn set_foliage(&mut self, counts: crate::foliage_dynamics::FoliageShadowCounts) {
+        self.foliage_moving = counts.moving;
+        self.foliage_still = counts.still;
+        self.foliage_pages = counts.pages;
+    }
 }
 
 #[cfg(test)]

@@ -967,6 +967,52 @@ impl FrameRenderer {
         self.mesh_occluder_block.bands()
     }
 
+    /// Replaces the characters whose body capsules darken the indirect light around them
+    /// ([`crate::capsule_occlusion`], ADR-11270) for subsequent frames. The runtime fills it from
+    /// every `regia_scene::character_capsules::CharacterCapsules` each frame; an empty list leaves
+    /// every frame unchanged.
+    pub fn set_occlusion_characters(
+        &mut self,
+        characters: &[regia_scene::character_capsules::CharacterCapsules],
+    ) {
+        let held = &mut self.capsule_occlusion.characters;
+        if held.as_slice() != characters {
+            held.clear();
+            held.extend_from_slice(characters);
+        }
+    }
+
+    /// The characters set with [`Self::set_occlusion_characters`].
+    #[must_use]
+    pub fn occlusion_characters(&self) -> &[regia_scene::character_capsules::CharacterCapsules] {
+        &self.capsule_occlusion.characters
+    }
+
+    /// The capsule occlusion switch alone (the runtime sets it from
+    /// [`crate::RenderProfile::capsule_occlusion`] every frame); the tuning stays.
+    pub fn set_capsule_occlusion_enabled(&mut self, enabled: bool) {
+        self.capsule_occlusion.settings.enabled = enabled;
+    }
+
+    /// The capsule occlusion switch and tuning for subsequent frames (strength clamped to 0..=1,
+    /// an invalid distance replaced by the default). The runtime overwrites `enabled` from the
+    /// profile every frame; set [`crate::RenderProfile::capsule_occlusion`] to keep a switch.
+    pub fn set_capsule_occlusion(&mut self, settings: crate::CapsuleOcclusionSettings) {
+        self.capsule_occlusion.settings = settings.sanitized();
+    }
+
+    /// The capsule occlusion settings in use ([`Self::set_capsule_occlusion`]).
+    #[must_use]
+    pub fn capsule_occlusion(&self) -> crate::CapsuleOcclusionSettings {
+        self.capsule_occlusion.settings
+    }
+
+    /// What the last frame's capsule occlusion uploaded (characters, capsules, drops).
+    #[must_use]
+    pub fn capsule_occlusion_report(&self) -> crate::CapsuleOcclusionReport {
+        self.capsule_occlusion.report
+    }
+
     /// Per fog-light slot ([`crate::OutdoorParams::lights`] order): whether the last frame's froxel
     /// fog shadowed that light from its spot tile in the local shadow atlas (ADR-1365). False for
     /// point lights, spots that cast no shadow or got no tile, and frames without froxel fog.
@@ -1127,6 +1173,7 @@ impl FrameRenderer {
             let cascades = self.csm.as_ref().map_or(1, |(_, count, _)| *count);
             self.sun_pages =
                 crate::paged_shadow::SunPageCache::new(cascades, crate::paged_shadow::SUN_PAGES_PER_AXIS);
+            self.foliage_drift = crate::foliage_dynamics::FoliageShadowDrift::new();
             self.atlas_tiles = crate::paged_shadow::AtlasTileCache::new();
         }
     }
@@ -1163,6 +1210,7 @@ impl FrameRenderer {
             let cascades = self.csm.as_ref().map_or(1, |(_, count, _)| *count);
             self.sun_pages =
                 crate::paged_shadow::SunPageCache::new(cascades, crate::paged_shadow::SUN_PAGES_PER_AXIS);
+            self.foliage_drift = crate::foliage_dynamics::FoliageShadowDrift::new();
             self.atlas_tiles = crate::paged_shadow::AtlasTileCache::new();
         }
     }
@@ -1480,6 +1528,21 @@ impl FrameRenderer {
     #[must_use]
     pub fn render_override_count(&self) -> usize {
         self.render_overrides.len()
+    }
+
+    /// Replaces the instances drawn unlit and fogged ([`crate::UnlitFog`]), by
+    /// [`FrameMesh::object_key`]. Pass [`crate::ExtractedFrame::unlit_fog_keys`] every frame; an
+    /// empty iterator clears them. The flag rides the instance's object data with its render
+    /// override, so the instance draws through the forward pass.
+    pub fn set_unlit_fog(&mut self, keys: impl IntoIterator<Item = u64>) {
+        self.unlit_fog.clear();
+        self.unlit_fog.extend(keys);
+    }
+
+    /// Number of instances drawn unlit and fogged ([`Self::set_unlit_fog`]).
+    #[must_use]
+    pub fn unlit_fog_count(&self) -> usize {
+        self.unlit_fog.len()
     }
 
     /// Whether this renderer holds a GPU texture uploaded from `image` (ADR-10908): `true` once a

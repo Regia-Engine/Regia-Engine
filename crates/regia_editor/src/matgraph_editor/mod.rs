@@ -11,6 +11,8 @@
 
 pub mod agent;
 pub mod agent_s2;
+/// The agent methods of [`tidy`].
+pub mod agent_tidy;
 pub(crate) mod autosave;
 pub mod canvas;
 pub mod clipboard;
@@ -30,10 +32,14 @@ pub mod hierarchy;
 pub mod params_panel;
 /// Compile errors of the open documents as a Problems panel source (P-185).
 pub mod problems;
+/// Graph cleanup, ignored surface outputs and texture-slot defaults (ADR-13418).
+pub mod tidy;
 pub mod usages;
 
 #[cfg(test)]
 mod s2_tests;
+#[cfg(test)]
+mod tidy_tests;
 #[cfg(test)]
 mod w11_tests;
 #[cfg(test)]
@@ -1412,6 +1418,7 @@ pub fn copy_selection(
     let mut editor = world.get_resource_or_insert_with(MatGraphEditor::default);
     let text = clipboard::copy_nodes(&editor.doc, names)?;
     editor.clipboard = Some(text.clone());
+    crate::graph_kit::clipboard::remember(world, &text);
     Ok(text)
 }
 
@@ -1424,14 +1431,12 @@ pub fn cut_selection(
     world: &mut World,
     names: &std::collections::BTreeSet<String>,
 ) -> Result<String, String> {
-    let text = copy_selection(world, names)?;
-    let names = names.clone();
-    edit(world, "cut nodes", None, move |d| {
-        for name in &names {
-            d.remove_node(name)?;
-        }
-        Ok(())
-    })?;
+    use crate::graph_kit::clipboard::Editor as _;
+    let editor = world.get_resource_or_insert_with(MatGraphEditor::default);
+    let text = clipboard::copy_nodes(&editor.doc, names)?;
+    MatGraphEditor::remove(world, names)?;
+    world.resource_mut::<MatGraphEditor>().remember(&text);
+    crate::graph_kit::clipboard::remember(world, &text);
     Ok(text)
 }
 

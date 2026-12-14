@@ -497,3 +497,17 @@ primitive's `targets`) also warms a skinned and a morphed stand-in with its mate
 What the CLI loader does not see: content the game spawns from code, a glTF's own materials (an
 empty `material`), and terrain or effects a level does not carry as components; prepare those
 from the game with `run_on`.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+render.load_budget
+render.set_load_budget {
+                         "late": "defer",
+                         "new_pipelines_per_frame": 8,
+                         "upload_bytes_per_frame": 67108864
+                       }
+```

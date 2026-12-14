@@ -77,6 +77,7 @@ enum Binding<'d> {
 
 /// One translation scope: the document's top level, a compound node graph, or one use of a
 /// custom node.
+#[derive(Clone)]
 struct Frame<'d> {
     graph: Option<&'d NodeGraph>,
     path: String,
@@ -84,6 +85,23 @@ struct Frame<'d> {
 }
 
 type Key = (usize, String, String);
+
+/// Everything a resolve can change, saved by [`Translator::checkpoint`] so a trial resolve whose
+/// value is not used leaves no node, texture, parameter or warning behind (KI-TL-016).
+pub(crate) struct Checkpoint<'d> {
+    graph: MaterialGraph,
+    report: MaterialXReport,
+    frames: Vec<Frame<'d>>,
+    compound: HashMap<String, usize>,
+    memo: HashMap<Key, Option<Val>>,
+    constants: HashMap<String, String>,
+    uv: [Option<String>; 2],
+    textures: HashMap<(String, bool), String>,
+    texture_limit_warned: bool,
+    gaps: BTreeSet<String>,
+    normal_map_placeholders: HashSet<String>,
+    overflow_name: String,
+}
 
 /// The translator state.
 pub(crate) struct Translator<'d> {
@@ -240,6 +258,41 @@ enum Op {
 }
 
 impl<'d> Translator<'d> {
+    /// Saves the translation state (see [`Checkpoint`]). A fatal error raised after it is kept
+    /// by [`Self::rollback`].
+    pub(crate) fn checkpoint(&self) -> Checkpoint<'d> {
+        Checkpoint {
+            graph: self.graph.clone(),
+            report: self.report.clone(),
+            frames: self.frames.clone(),
+            compound: self.compound.clone(),
+            memo: self.memo.clone(),
+            constants: self.constants.clone(),
+            uv: self.uv.clone(),
+            textures: self.textures.clone(),
+            texture_limit_warned: self.texture_limit_warned,
+            gaps: self.gaps.clone(),
+            normal_map_placeholders: self.normal_map_placeholders.clone(),
+            overflow_name: self.overflow_name.clone(),
+        }
+    }
+
+    /// Restores the state [`Self::checkpoint`] saved.
+    pub(crate) fn rollback(&mut self, saved: Checkpoint<'d>) {
+        self.graph = saved.graph;
+        self.report = saved.report;
+        self.frames = saved.frames;
+        self.compound = saved.compound;
+        self.memo = saved.memo;
+        self.constants = saved.constants;
+        self.uv = saved.uv;
+        self.textures = saved.textures;
+        self.texture_limit_warned = saved.texture_limit_warned;
+        self.gaps = saved.gaps;
+        self.normal_map_placeholders = saved.normal_map_placeholders;
+        self.overflow_name = saved.overflow_name;
+    }
+
     // -- diagnostics ------------------------------------------------------------------------
 
     pub(crate) fn warn(
@@ -1542,7 +1595,13 @@ impl<'d> Translator<'d> {
                 let pos = if cat == "noise2d" {
                     match self.opt_input(frame, elem, "texcoord", Vec2) {
                         Some(uv) => uv,
-                        None => self.mesh_uv(0),
+                        // The default is the MaterialX texture coordinate, as an explicit
+                        // `<texcoord>` reads it: the mesh UV flipped into MaterialX space
+                        // (KI-TL-016; the raw UV mirrored the noise between equal documents).
+                        None => {
+                            let raw = self.mesh_uv(0);
+                            self.flip_v(&raw)
+                        }
                     }
                 } else {
                     match self.opt_input(frame, elem, "position", Vec3) {
@@ -1811,11 +1870,12 @@ impl<'d> Translator<'d> {
             let offset = self.input(frame, elem, "uvoffset", ValueType::Vec2, [0.0; 4]);
             match (&uv_in.shape, tiling.constant, offset.constant) {
                 (Shape::MxTexcoord { raw }, Some(s), Some(o)) => {
-                    // v' = v_mx * s + o with v_mx = 1 - v, sampled at 1 - v'.
+                    // MaterialX stdlib `NG_tiledimage_*` subtracts the offset (KI-TL-016):
+                    // v' = v_mx * s - o with v_mx = 1 - v, sampled at 1 - v' = s v + (1 - s + o).
                     let offset = if self.settings.flip_v {
-                        [o[0], 1.0 - s[1] - o[1]]
+                        [-o[0], 1.0 - s[1] + o[1]]
                     } else {
-                        [o[0], o[1]]
+                        [-o[0], -o[1]]
                     };
                     let node = self.add(
                         "tile",
@@ -1837,7 +1897,7 @@ impl<'d> Translator<'d> {
                         _ => uv_in,
                     };
                     let scaled = self.mul(uv_in, tiling);
-                    let mx = self.add_vals(scaled, offset);
+                    let mx = self.sub(scaled, offset);
                     self.flip_v(&mx)
                 }
             }

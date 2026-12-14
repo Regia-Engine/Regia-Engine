@@ -163,6 +163,9 @@ pub struct AudioOcclusion {
     /// Rays of other non-emitter sources by owner (sequence voices, ADR-3197), queued after
     /// `extra` in owner order.
     keyed_extra: std::collections::BTreeMap<String, Vec<OcclusionRay>>,
+    /// Spectral losses by emitter (ADR-11235), replacing the obstacle amount where their fan is
+    /// blocked (a clear fan keeps the obstacle amount, ADR-11825).
+    spectral: HashMap<Entity, crate::acoustics::SpectralLoss>,
 }
 
 impl Default for AudioOcclusion {
@@ -181,6 +184,7 @@ impl Default for AudioOcclusion {
             listed: HashSet::new(),
             merged: Vec::new(),
             keyed_extra: std::collections::BTreeMap::new(),
+            spectral: HashMap::new(),
         }
     }
 }
@@ -247,6 +251,21 @@ impl AudioOcclusion {
     /// The latest reported amount for `emitter` (0 when never reported).
     pub fn reported(&self, emitter: Entity) -> f32 {
         self.reported.get(&emitter).copied().unwrap_or(0.0)
+    }
+
+    /// Replaces every spectral loss (ADR-11235; the acoustics system calls this each frame). An
+    /// emitter with a spectral loss whose fan is blocked (`fraction_blocked > 0`) ignores its
+    /// obstacle amount: the loss's low band is its gain and its high-band excess its low-pass
+    /// ([`crate::acoustics::SpectralLoss::cutoff_hz`]). A clear fan keeps the obstacle amount
+    /// (ADR-11825): the acoustics geometry may not contain every solid the provider sees.
+    pub fn set_spectral(&mut self, losses: Vec<(Entity, crate::acoustics::SpectralLoss)>) {
+        self.spectral.clear();
+        self.spectral.extend(losses);
+    }
+
+    /// The spectral loss of `emitter`, if the acoustics system reported one.
+    pub fn spectral(&self, emitter: Entity) -> Option<crate::acoustics::SpectralLoss> {
+        self.spectral.get(&emitter).copied()
     }
 
     /// Reports the metres of rock between `emitter` and its listener.

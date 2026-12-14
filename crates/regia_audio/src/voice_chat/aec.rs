@@ -30,6 +30,9 @@ use std::sync::Arc;
 
 /// Room response length the filter covers, ms.
 pub const AEC_TAIL_MS: u32 = 128;
+/// Maximum bulk acoustic/buffer delay tracked ahead of the adaptive filter, ms (`spec 59` § 2.7,
+/// ADR-11571).
+pub const AEC_MAX_DELAY_MS: u32 = 400;
 /// Background NLMS step size (normalized; tuned on the synthetic fixtures, ADR-2608).
 pub const AEC_STEP: f32 = 0.7;
 /// Background step multiplier during detected double talk.
@@ -46,6 +49,37 @@ const RESET_RATIO: f32 = 4.0;
 const DOUBLE_TALK_RATIO: f32 = 4.0;
 /// Smoothed foreground ERLE (dB) above which the double-talk detector is armed.
 const DOUBLE_TALK_ARMED_DB: f32 = 6.0;
+/// Number of 10 ms lag slots in the bulk delay estimator (`0..=AEC_MAX_DELAY_MS`).
+const DELAY_SLOTS: usize = (AEC_MAX_DELAY_MS / 10) as usize + 1;
+/// Sub-blocks per 10 ms block (2.5 ms resolution) for mean-removed envelope cross-correlation.
+const DELAY_SUBBLOCKS: usize = 4;
+/// Blocks placed ahead of the detected direct path so causal room build-up sits inside the filter.
+const DELAY_LEAD_BLOCKS: usize = 2;
+/// Minimum detected peak lag (80 ms) before shifting bulk delay away from zero.
+const DELAY_MIN_SHIFT_BLOCKS: usize = 8;
+/// Consecutive active blocks a candidate lag must hold before realigning the filter.
+const DELAY_CONFIRM_BLOCKS: u32 = 10;
+/// Cooldown blocks (500 ms) after a bulk-delay realignment before accepting a new candidate
+/// (prevents filter thrashing while weights reconverge, ADR-11843).
+const DELAY_COOLDOWN_BLOCKS: u32 = 50;
+/// Minimum normalized cross-correlation required to accept a bulk delay estimate.
+const DELAY_MIN_CORR: f32 = 0.50;
+/// Earliest lag at or before the global peak reaching this fraction of peak correlation wins
+/// (eliminates periodic syllable-envelope aliases and late room reflections).
+const DELAY_EARLIEST_RATIO: f32 = 0.72;
+/// Minimum smoothed foreground echo-match ratio (`dot(d, y_fg) / syf`) below which a converged
+/// filter is considered misaligned and eligible for mid-call bulk-delay realignment (ADR-11908).
+const DELAY_FG_MATCH_MIN: f32 = 0.35;
+/// Over-subtraction factor for the residual echo Wiener post-filter.
+const RESIDUAL_OVER_SUBTRACT: f32 = 2.2;
+/// Maximum tracked residual-to-echo leakage ratio (strictly below `1 / RESIDUAL_OVER_SUBTRACT`,
+/// ADR-11843).
+const RESIDUAL_MAX_LEAK: f32 = 0.44;
+/// Smoothed echo-to-mic squared coherence below which excess mic energy (`sd > syf`) releases the
+/// residual suppressor during double talk (ADR-11843).
+const RESIDUAL_SINGLE_TALK_COH: f32 = 0.65;
+/// Gain floor of the residual echo suppressor (~ -26 dB).
+const RESIDUAL_GAIN_FLOOR: f32 = 0.05;
 
 /// Counters of an [`EchoCanceller`].
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -66,9 +100,16 @@ pub struct AecStats {
     pub ffts: u64,
     /// Complex multiply-accumulates in filtering and adaptation, a deterministic cost counter.
     pub complex_macs: u64,
+    /// Current bulk delay applied ahead of the adaptive filter, ms (ADR-11571).
+    pub estimated_delay_ms: u32,
+    /// Number of times the bulk delay estimator realigned the filter (ADR-11571).
+    pub delay_changes: u64,
+    /// Blocks where the residual echo suppressor attenuated leftover echo (ADR-11571).
+    pub residual_suppressed_blocks: u64,
 }
 
-/// A partitioned-block frequency-domain NLMS echo canceller with a two-path double-talk guard.
+/// A partitioned-block frequency-domain NLMS echo canceller with bulk delay estimation, a two-path
+/// double-talk guard, and a residual echo suppressor.
 pub struct EchoCanceller {
     block: usize,
     bins: usize,
@@ -91,9 +132,36 @@ pub struct EchoCanceller {
     y_fg: Vec<f32>,
     time: Vec<f32>,
     constrain_next: usize,
+    see_d: f32,
     see_bg: f32,
     see_fg: f32,
+    see_yf: f32,
+    see_dy: f32,
     good_blocks: u32,
+    /// Pre-allocated far-end delay ring (`DELAY_SLOTS` blocks of `block` samples).
+    far_ring: Vec<f32>,
+    far_ring_head: usize,
+    far_delayed: Vec<f32>,
+    /// Mean-removed 2.5 ms sub-block envelopes for bulk delay cross-correlation.
+    far_env_ring: [[f32; DELAY_SUBBLOCKS]; DELAY_SLOTS],
+    far_env_ema: f32,
+    mic_env_ema: f32,
+    corr_xy: [f32; DELAY_SLOTS],
+    corr_xx: [f32; DELAY_SLOTS],
+    corr_yy: f32,
+    applied_delay: usize,
+    cand_delay: usize,
+    cand_streak: u32,
+    delay_cooldown: u32,
+    last_double_talk: bool,
+    /// Whether `w_fg` has received a transfer since construction or the last bulk-delay reset.
+    fg_valid: bool,
+    /// Smoothed foreground echo-match ratio `dot(d, y_fg) / syf` (stays ~1 during double talk,
+    /// drops toward 0 on a true mid-call delay jump, ADR-11908).
+    fg_match: f32,
+    /// Residual echo suppressor state (smoothed leakage ratio and current gain).
+    res_leak: f32,
+    res_gain: f32,
     stats: AecStats,
 }
 
@@ -141,9 +209,30 @@ impl EchoCanceller {
             y_fg: vec![0.0; block],
             time: vec![0.0; n],
             constrain_next: 0,
+            see_d: 0.0,
             see_bg: 0.0,
             see_fg: 0.0,
+            see_yf: 0.0,
+            see_dy: 0.0,
             good_blocks: 0,
+            far_ring: vec![0.0; DELAY_SLOTS * block],
+            far_ring_head: 0,
+            far_delayed: vec![0.0; block],
+            far_env_ring: [[0.0; DELAY_SUBBLOCKS]; DELAY_SLOTS],
+            far_env_ema: 0.0,
+            mic_env_ema: 0.0,
+            corr_xy: [0.0; DELAY_SLOTS],
+            corr_xx: [0.0; DELAY_SLOTS],
+            corr_yy: 0.0,
+            applied_delay: 0,
+            cand_delay: 0,
+            cand_streak: 0,
+            delay_cooldown: 0,
+            last_double_talk: false,
+            fg_valid: false,
+            fg_match: 0.0,
+            res_leak: 0.0,
+            res_gain: 1.0,
             stats: AecStats::default(),
         }
     }
@@ -169,10 +258,168 @@ impl EchoCanceller {
     /// Clears the counters (the filter keeps what it learned).
     pub fn reset_stats(&mut self) {
         let erle = self.stats.erle_db;
+        let delay = self.stats.estimated_delay_ms;
         self.stats = AecStats {
             erle_db: erle,
+            estimated_delay_ms: delay,
             ..AecStats::default()
         };
+    }
+
+    /// Clears the adaptive filter weights and history when the bulk delay realigns.
+    fn reset_filter_weights(&mut self) {
+        let zero = Complex::new(0.0, 0.0);
+        self.hist.fill(zero);
+        self.w_bg.fill(zero);
+        self.w_fg.fill(zero);
+        self.power.fill(0.0);
+        self.head = 0;
+        self.constrain_next = 0;
+        self.see_bg = 0.0;
+        self.see_fg = 0.0;
+        self.see_yf = 0.0;
+        self.see_dy = 0.0;
+        self.good_blocks = 0;
+        self.fg_valid = false;
+        self.fg_match = 0.0;
+        self.res_leak = 0.0;
+        self.res_gain = 1.0;
+        self.stats.erle_db = 0.0;
+        // Seed `x_prev` from one block before `applied_delay` so overlap-save begins cleanly.
+        let prev_lag = (self.applied_delay + 1).min(DELAY_SLOTS - 1);
+        let prev_slot = (self.far_ring_head + DELAY_SLOTS - prev_lag) % DELAY_SLOTS;
+        let b = self.block;
+        self.x_prev
+            .copy_from_slice(&self.far_ring[prev_slot * b..(prev_slot + 1) * b]);
+    }
+
+    /// Computes mean-removed 2.5 ms sub-block RMS features for `samples`.
+    fn subblock_features(samples: &[f32], ema: &mut f32) -> [f32; DELAY_SUBBLOCKS] {
+        let mut out = [0.0f32; DELAY_SUBBLOCKS];
+        let sub = (samples.len() / DELAY_SUBBLOCKS).max(1);
+        for (k, feat) in out.iter_mut().enumerate() {
+            let start = k * sub;
+            let end = if k + 1 == DELAY_SUBBLOCKS {
+                samples.len()
+            } else {
+                (start + sub).min(samples.len())
+            };
+            let slice = &samples[start..end];
+            let rms = if slice.is_empty() {
+                0.0
+            } else {
+                let e: f32 = slice.iter().map(|s| s * s).sum();
+                (e / slice.len() as f32).sqrt()
+            };
+            *ema = 0.96 * *ema + 0.04 * rms;
+            *feat = rms - *ema;
+        }
+        out
+    }
+
+    /// Updates the candidate hysteresis state for `target` (in 10 ms blocks). Treats a target
+    /// within one block of `applied_delay` as already aligned, freezes `cand_delay` at the first
+    /// lag in the streak so 1-bin jitter cannot walk, and enforces a post-reset cooldown
+    /// (`DELAY_COOLDOWN_BLOCKS`, ADR-11843).
+    fn consider_delay_target(&mut self, target: usize) {
+        if self.delay_cooldown > 0 || target.abs_diff(self.applied_delay) <= 1 {
+            self.cand_streak = 0;
+            return;
+        }
+        if self.cand_streak > 0 && target.abs_diff(self.cand_delay) <= 1 {
+            self.cand_streak += 1;
+        } else {
+            self.cand_delay = target;
+            self.cand_streak = 1;
+        }
+        if self.cand_streak >= DELAY_CONFIRM_BLOCKS {
+            self.applied_delay = self.cand_delay;
+            self.cand_streak = 0;
+            self.delay_cooldown = DELAY_COOLDOWN_BLOCKS;
+            self.stats.estimated_delay_ms = (self.applied_delay as u32) * 10;
+            self.stats.delay_changes += 1;
+            self.reset_filter_weights();
+        }
+    }
+
+    /// Updates the far-end delay line and cross-correlation bulk delay estimator, writing the
+    /// aligned far-end block into `self.far_delayed`.
+    fn update_delay_and_fetch_far(&mut self, mic: &[f32], far: &[f32]) {
+        let b = self.block;
+        let head = self.far_ring_head;
+        self.far_ring[head * b..(head + 1) * b].copy_from_slice(far);
+
+        let far_power: f32 = far.iter().map(|s| s * s).sum();
+        let mic_power: f32 = mic.iter().map(|s| s * s).sum();
+        let thresh = FAR_ACTIVE_POWER * b as f32;
+
+        let far_feat = Self::subblock_features(far, &mut self.far_env_ema);
+        self.far_env_ring[head] = far_feat;
+
+        if far_power > thresh || mic_power > thresh {
+            let mic_feat = Self::subblock_features(mic, &mut self.mic_env_ema);
+            let decay = 0.975f32;
+            let gain = 1.0 - decay;
+            for (k, &mf) in mic_feat.iter().enumerate() {
+                self.corr_yy = decay * self.corr_yy + gain * mf * mf;
+                for lag in 0..DELAY_SLOTS {
+                    let slot = (head + DELAY_SLOTS - lag) % DELAY_SLOTS;
+                    let ff = self.far_env_ring[slot][k];
+                    self.corr_xy[lag] = decay * self.corr_xy[lag] + gain * ff * mf;
+                    self.corr_xx[lag] = decay * self.corr_xx[lag] + gain * ff * ff;
+                }
+            }
+        }
+
+        if self.delay_cooldown > 0 {
+            self.delay_cooldown -= 1;
+            self.cand_streak = 0;
+        }
+
+        // Only consider realigning when out of post-reset cooldown, the microphone is active, not
+        // in double talk, and the foreground filter is either unconverged or no longer matches the
+        // echo path (`fg_match < DELAY_FG_MATCH_MIN` distinguishes a true mid-call delay jump from
+        // double talk where `E[dot(d, y_fg) / syf] = 1`, ADR-11908).
+        let need_align = !self.fg_valid || self.fg_match < DELAY_FG_MATCH_MIN;
+        if !need_align {
+            self.cand_streak = 0;
+        }
+        if self.delay_cooldown == 0 && mic_power > thresh && !self.last_double_talk && need_align {
+            let mut scores = [0.0f32; DELAY_SLOTS];
+            let mut best_lag = 0usize;
+            let mut best_score = 0.0f32;
+            for (lag, score_slot) in scores.iter_mut().enumerate() {
+                let denom = (self.corr_xx[lag] * self.corr_yy + 1e-12).sqrt();
+                let s = self.corr_xy[lag] / denom;
+                *score_slot = s;
+                if s > best_score {
+                    best_score = s;
+                    best_lag = lag;
+                }
+            }
+            if best_score >= DELAY_MIN_CORR {
+                // Pick the earliest lag in 0..=best_lag reaching 72% of the peak score: prevents
+                // locking onto late room reflections or periodic syllable-envelope aliases.
+                let mut peak_lag = best_lag;
+                for (lag, &s) in scores.iter().enumerate().take(best_lag + 1) {
+                    if s >= DELAY_EARLIEST_RATIO * best_score {
+                        peak_lag = lag;
+                        break;
+                    }
+                }
+                let target = if peak_lag < DELAY_MIN_SHIFT_BLOCKS {
+                    0
+                } else {
+                    peak_lag.saturating_sub(DELAY_LEAD_BLOCKS)
+                };
+                self.consider_delay_target(target);
+            }
+        }
+
+        let delayed_slot = (head + DELAY_SLOTS - self.applied_delay) % DELAY_SLOTS;
+        self.far_delayed
+            .copy_from_slice(&self.far_ring[delayed_slot * b..(delayed_slot + 1) * b]);
+        self.far_ring_head = (head + 1) % DELAY_SLOTS;
     }
 
     /// Cancels the echo of `far` in `mic`, in place. Both slices hold the same number of samples;
@@ -246,12 +493,13 @@ impl EchoCanceller {
         let b = self.block;
         let bins = self.bins;
         self.stats.blocks += 1;
-        // New far-end spectrum from [previous block, this block].
+        self.update_delay_and_fetch_far(mic, far);
+        // New far-end spectrum from [previous block, this block] (delay-aligned).
         self.head = (self.head + self.parts - 1) % self.parts;
         let oldest = self.head;
         self.time[..b].copy_from_slice(&self.x_prev);
-        self.time[b..].copy_from_slice(far);
-        self.x_prev.copy_from_slice(far);
+        self.time[b..].copy_from_slice(&self.far_delayed);
+        self.x_prev.copy_from_slice(&self.far_delayed);
         self.forward_real(Spectrum::History(oldest));
         // The NLMS normalization, summed afresh every block (a running sum drifts in f32 after
         // loud passages and would stall adaptation on quiet ones).
@@ -274,7 +522,13 @@ impl EchoCanceller {
         let mut sef = 0.0f32;
         let mut syf = 0.0f32;
         let mut sx = 0.0f32;
-        for (((m, yb), yf), x) in mic.iter_mut().zip(&mut self.y_bg).zip(&self.y_fg).zip(far) {
+        let mut dot = 0.0f32;
+        for (((m, yb), yf), x) in mic
+            .iter_mut()
+            .zip(&mut self.y_bg)
+            .zip(&self.y_fg)
+            .zip(&self.far_delayed)
+        {
             let d = *m;
             let eb = d - *yb;
             let ef = d - yf;
@@ -283,20 +537,42 @@ impl EchoCanceller {
             sef += ef * ef;
             syf += yf * yf;
             sx += x * x;
+            dot += d * yf;
             // `y_bg` now holds the background error for the update below.
             *yb = eb;
             *m = ef;
         }
+        self.see_d = 0.7 * self.see_d + 0.3 * sd;
         self.see_bg = 0.7 * self.see_bg + 0.3 * seb;
         self.see_fg = 0.7 * self.see_fg + 0.3 * sef;
-        if sx <= FAR_ACTIVE_POWER * b as f32 {
+        self.see_yf = 0.7 * self.see_yf + 0.3 * syf;
+        self.see_dy = 0.7 * self.see_dy + 0.3 * dot.max(0.0);
+        let active_thresh = FAR_ACTIVE_POWER * b as f32;
+        if self.fg_valid {
+            if syf > active_thresh {
+                let inst_match = (dot / (syf + 1e-12)).clamp(-0.5, 2.0);
+                self.fg_match = 0.90 * self.fg_match + 0.10 * inst_match;
+            } else if sx > active_thresh && sd > active_thresh {
+                // Far-end and mic are both active, yet `w_fg` predicts near-zero echo.
+                self.fg_match *= 0.90;
+            }
+        }
+        if sx <= active_thresh {
+            self.last_double_talk = false;
+            // Do not adapt while the far end is silent, but keep suppressing any residual echo
+            // tail still ringing through the room while `syf` remains active (ADR-11843).
+            self.apply_residual_suppressor(mic, sd, sef, syf, dot, false);
             return;
         }
         self.stats.adapted_blocks += 1;
-        let erle = 10.0 * ((sd + 1e-12) / (sef + 1e-12)).log10();
-        self.stats.erle_db = 0.95 * self.stats.erle_db + 0.05 * erle;
+        if sd > FAR_ACTIVE_POWER * b as f32 {
+            let erle = (10.0 * ((sd + 1e-12) / (sef + 1e-12)).log10()).clamp(-10.0, 60.0);
+            self.stats.erle_db = 0.95 * self.stats.erle_db + 0.05 * erle;
+        }
+        let double_talk = self.stats.erle_db > DOUBLE_TALK_ARMED_DB && sd > DOUBLE_TALK_RATIO * (syf + 1e-9);
+        self.last_double_talk = double_talk;
         let mut step = AEC_STEP;
-        if self.stats.erle_db > DOUBLE_TALK_ARMED_DB && sd > DOUBLE_TALK_RATIO * (syf + 1e-9) {
+        if double_talk {
             step *= AEC_DOUBLE_TALK_STEP_SCALE;
             self.stats.double_talk_blocks += 1;
         }
@@ -329,6 +605,10 @@ impl EchoCanceller {
             if self.good_blocks >= TRANSFER_BLOCKS {
                 self.w_fg.copy_from_slice(&self.w_bg);
                 self.stats.transfers += 1;
+                if !self.fg_valid {
+                    self.fg_valid = true;
+                    self.fg_match = 1.0;
+                }
             }
         } else {
             self.good_blocks = 0;
@@ -337,6 +617,84 @@ impl EchoCanceller {
             self.w_bg.copy_from_slice(&self.w_fg);
             self.see_bg = self.see_fg;
             self.stats.resets += 1;
+        }
+        // Residual echo suppressor (spec 59 § 2.7, ADR-11571, ADR-11843): attenuates unmodelled
+        // nonlinear or tail-truncated echo after foreground convergence while leaving near-end
+        // speech (including equal-level double talk) intact.
+        self.apply_residual_suppressor(mic, sd, sef, syf, dot, double_talk);
+    }
+
+    fn apply_residual_suppressor(
+        &mut self,
+        mic: &mut [f32],
+        sd: f32,
+        sef: f32,
+        syf: f32,
+        dot: f32,
+        double_talk: bool,
+    ) {
+        let b = self.block;
+        if syf <= FAR_ACTIVE_POWER * b as f32 {
+            self.res_gain = 1.0;
+            return;
+        }
+        let converged = self.stats.transfers > 0 && self.stats.erle_db > 3.0;
+        let coh_smooth = (self.see_dy * self.see_dy) / (self.see_d * self.see_yf + 1e-18);
+        let pos_dot = dot.max(0.0);
+        let coh_inst = (pos_dot * pos_dot) / (sd * syf + 1e-18);
+
+        // Track single-talk residual leakage only when mic energy does not exceed the linear echo
+        // estimate (`sd <= 1.05 * syf`) and echo-to-mic coherence is high: double talk raises
+        // `sd > syf`, so near-end speech cannot poison `res_leak` (ADR-11843).
+        if converged && !double_talk && sd <= 1.05 * (syf + 1e-9) && coh_inst >= RESIDUAL_SINGLE_TALK_COH {
+            let inst_leak = (sef / (syf + 1e-12)).clamp(0.0, RESIDUAL_MAX_LEAK);
+            self.res_leak = if self.res_leak == 0.0 {
+                inst_leak
+            } else if inst_leak < self.res_leak {
+                0.80 * self.res_leak + 0.20 * inst_leak
+            } else {
+                0.88 * self.res_leak + 0.12 * inst_leak
+            };
+        }
+
+        let echo_ref = syf.max(sd);
+        let est_res_unscaled = self.res_leak * echo_ref;
+        // Release immediately during double talk (including equal-level double talk where
+        // `sd ~ 2 * syf` and coherence drops below `RESIDUAL_SINGLE_TALK_COH`, or on a converged
+        // linear echo path where `sd > 1.05 * syf` and `sef` far exceeds tracked leakage).
+        let near_present = double_talk
+            || (sd > syf && coh_smooth < RESIDUAL_SINGLE_TALK_COH)
+            || (sd > 1.05 * syf && sef > 4.0 * est_res_unscaled + 1e-9 && self.res_leak < 0.05);
+
+        let target_gain = if !converged || near_present {
+            1.0
+        } else {
+            let est_res = if sd <= 0.75 * syf {
+                // Mic energy sits well below the linear echo estimate (over-predicted peak or
+                // ringing tail): leftover error is residual echo.
+                sef
+            } else {
+                est_res_unscaled * RESIDUAL_OVER_SUBTRACT
+            };
+            let floor_sq = RESIDUAL_GAIN_FLOOR * RESIDUAL_GAIN_FLOOR;
+            let power_gain = ((sef - est_res) / (sef + 1e-12)).clamp(floor_sq, 1.0);
+            power_gain.sqrt()
+        };
+        let prev = self.res_gain;
+        let alpha = if target_gain > prev { 0.92 } else { 0.90 };
+        let next = prev + alpha * (target_gain - prev);
+        self.res_gain = next;
+        if next < 0.99 || prev < 0.99 {
+            let inv_n = 1.0 / b.max(1) as f32;
+            let step = (next - prev) * inv_n;
+            let mut g = prev;
+            for sample in mic.iter_mut() {
+                g += step;
+                *sample *= g;
+            }
+            if next < 0.95 {
+                self.stats.residual_suppressed_blocks += 1;
+            }
         }
     }
 }
@@ -393,6 +751,10 @@ mod tests {
             );
             let s = aec.stats();
             assert!(s.transfers > 0 && s.erle_db > 20.0, "{s:?}");
+            assert_eq!(
+                s.delay_changes, 0,
+                "{rate} Hz short-room fixture must not realign: {s:?}"
+            );
         }
     }
 
@@ -469,6 +831,10 @@ mod tests {
         assert!(erle >= 20.0, "ERLE during double talk {erle:.1} dB, {s:?}");
         assert!(near_snr >= 15.0, "near-end SNR {near_snr:.1} dB, {s:?}");
         assert!(s.double_talk_blocks > 0, "the detector never fired: {s:?}");
+        assert_eq!(
+            s.delay_changes, 0,
+            "short-room double-talk fixture must not realign: {s:?}"
+        );
     }
 
     /// The deterministic cost counters per 20 ms frame: at most 12 FFTs (per 10 ms block: one
@@ -490,5 +856,52 @@ mod tests {
         let per_block = (3 * aec.partitions() * (aec.block_samples() + 1)) as u64;
         assert!(s.complex_macs <= per_block * 20, "{s:?}");
         assert_eq!(aec.partitions(), 13);
+    }
+
+    /// ADR-11843: a candidate lag is frozen at the first block of its streak so
+    /// a walking peak cannot accumulate confirmations, a 1-bin offset from `applied_delay` is
+    /// treated as already aligned, and a post-reset cooldown ignores new candidates while weights
+    /// reconverge.
+    #[test]
+    fn delay_candidate_freezes_and_post_reset_cooldown_blocks_thrashing() {
+        let mut aec = EchoCanceller::new(16_000);
+        // Walking lag sequence (each step within 1 of the previous, drifting across bins):
+        // because `cand_delay` stays frozen at the streak start, it resets whenever the lag
+        // moves more than 1 bin away and never confirms.
+        for lag in 10..25 {
+            aec.consider_delay_target(lag);
+        }
+        assert_eq!(aec.stats().delay_changes, 0, "walking lag must not confirm");
+
+        // Confirm a real shift to lag 20.
+        for _ in 0..DELAY_CONFIRM_BLOCKS {
+            aec.consider_delay_target(20);
+        }
+        assert_eq!(aec.stats().delay_changes, 1);
+        assert_eq!(aec.stats().estimated_delay_ms, 200);
+        assert_eq!(aec.delay_cooldown, DELAY_COOLDOWN_BLOCKS);
+
+        // During cooldown, even a far-away lag must be ignored.
+        for _ in 0..DELAY_CONFIRM_BLOCKS {
+            aec.consider_delay_target(30);
+        }
+        assert_eq!(
+            aec.stats().delay_changes,
+            1,
+            "cooldown must block realignment right after a reset"
+        );
+
+        // Once cooldown expires, 1-bin jitter around applied_delay (20 <-> 21 <-> 19) is already
+        // aligned and must never confirm.
+        aec.delay_cooldown = 0;
+        for step in 0..(DELAY_CONFIRM_BLOCKS * 3) {
+            let jittered = if step.is_multiple_of(2) { 21 } else { 19 };
+            aec.consider_delay_target(jittered);
+        }
+        assert_eq!(
+            aec.stats().delay_changes,
+            1,
+            "1-bin jitter around applied_delay must be treated as aligned"
+        );
     }
 }

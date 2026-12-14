@@ -103,3 +103,13 @@ error: method call failed: `asset` (an asset id or a project-relative path) is r
 
 `regia assets query --tag biome=forest --json` and `regia assets query --refs textures/moss.png
 --transitive` answer the same questions from the project's cooked cache, with the app not running.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+registry.dependencies {"asset": "assets/props/tree.glb", "transitive": true}
+registry.tags {"key": "biome"}
+```

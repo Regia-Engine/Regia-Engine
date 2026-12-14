@@ -136,3 +136,13 @@ warnings }`; PSD `{ width, height, bits_per_channel, grayscale, has_alpha, layer
 
 `import.ply`, `import.stl` and `import.psd` are in `fuzz.targets` in the editor (convert or decode, then for the meshes the
 whole glTF import of the result; the PSD target decodes the composite and the named layer).
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+editor.ply_inspect
+editor.psd_inspect
+```

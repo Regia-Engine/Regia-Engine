@@ -18,7 +18,14 @@ struct Agent {
 impl Agent {
     /// The edit world as `main.rs` builds it, without the window or the renderer.
     fn new() -> Self {
+        Self::with_project(None)
+    }
+
+    fn with_project(project: Option<&std::path::Path>) -> Self {
         let mut app = App::new();
+        app.insert_resource(regia_agent::AgentSettings {
+            project_dir: project.map(std::path::Path::to_path_buf),
+        });
         app.add_plugins(MinimalPlugins);
         app.add_plugins(regia_scene::ScenePlugin);
         app.add_plugins(regia_agent::AgentPlugin);
@@ -264,4 +271,62 @@ fn quit_request_reaches_the_editor_event_loop() {
         .world_mut()
         .resource_mut::<regia_editor::quit::EditorQuit>();
     assert!(quit.take(), "the quit flag is set for main.rs");
+}
+
+#[test]
+fn window_session_methods_are_discoverable_and_dispatch_with_typed_choices() {
+    let root = regia_test_utils::unique_temp_dir("window-session-schema");
+    std::fs::create_dir_all(&root).expect("project");
+    let mut agent = Agent::with_project(Some(&root));
+    let schema = agent.method_schema("editor.reopen_session");
+    assert_eq!(schema["params"]["properties"]["choice"]["type"], "string");
+    assert_eq!(
+        schema["params"]["properties"]["choice"]["enum"],
+        json!(["reopen", "skip"])
+    );
+    let guide = agent
+        .call("agent.guide", json!({"topic": "window-session"}))
+        .expect("guide");
+    let text = guide["text"].as_str().expect("guide text");
+    for method in ["editor.window_state", "editor.reopen_session"] {
+        assert!(regia_agent::mentions_token(text, method));
+    }
+    let title = agent.call("editor.window_state", json!({})).expect("read title");
+    assert!(
+        title["title"]
+            .as_str()
+            .expect("title")
+            .contains("Regia Engine Editor")
+    );
+    assert_eq!(title["unsaved"], false);
+    agent
+        .app
+        .world_mut()
+        .resource_mut::<regia_agent::AgentPermissions>()
+        .config
+        .permissions
+        .insert("tools".into());
+    assert_eq!(
+        agent.call("editor.reopen_session", json!({})).expect("offer")["offered"],
+        false
+    );
+    let error = agent
+        .call("editor.reopen_session", json!({"choice": "skip"}))
+        .expect_err("no pending offer");
+    assert_eq!(error.data.expect("code")["code"], "session_restore_unavailable");
+    assert!(agent.call("editor.reopen_session", json!({"choice": 7})).is_err());
+    for code in [
+        "session_restore_dirty",
+        "session_restore_safe_mode",
+        "session_restore_unavailable",
+    ] {
+        assert_eq!(
+            agent
+                .call("errors.explain", json!({"code": code}))
+                .expect("explanation")["code"],
+            code
+        );
+    }
+    drop(agent);
+    std::fs::remove_dir_all(root).expect("cleanup");
 }

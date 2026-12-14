@@ -144,7 +144,12 @@ Light that is not in the lightmap stays live at runtime. By default the direct s
 `--unwrap atlas` (the default, `build_atlas_layout`, ADR-2024) uses the UV atlas generator
 (`book/agents/atlas.md`) for the charts and packs each mesh by the charts' footprints, cropped to its rectangle; rules
 2 to 5 below hold, with the chart's size coming from its flattened outline. `--unwrap charts`
-(`build_lightmap_layout`, ADR-860) uses rule 1.
+(`build_lightmap_layout`, ADR-860) uses rule 1. `--unwrap uv2` (ADR-12171) generates nothing: a receiver takes its
+glTF `TEXCOORD_1` as its chart. One receiver takes the whole atlas (`--atlas-size N`, else rule 2's square for its
+area, through `mesh_layout`); several receivers get one rectangle each, sized by rule 2 from the receiver's area in
+the aspect ratio of its authored coordinates' bounding box, and shelf-packed into one atlas. The UV2 is stored
+rectangle-local with the entry's `scale_offset`, and `.flmap` holds it like any other unwrap (cooked meshes carry no
+UV2; `lightmap_uv_missing` when the glTF has none).
 
 1. **Charts.** Triangles are grouped over shared edges, with positions welded so that UV0 or normal seams in the
    source do not cut a chart. A triangle joins while its normal stays within `--chart-angle` (default 60°) of the

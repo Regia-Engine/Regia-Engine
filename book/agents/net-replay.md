@@ -55,18 +55,57 @@ A keyframe is what a client joining at that tick receives. A `SpawnOnly` or `Spa
 
 A level-bound entity the recording removed cannot come back from a keyframe: host code that reloads the level passes `ReplayOptions::level_restore` to `regia_framework::net_replay::open_replay`. Without it such a copy spawns bare and logs `net.level_entity_missing`.
 
+### The local player and the scrub bar
+
+`local_player` (on `net.replay_open` or `net.replay_play`) plays one copy, by `NetId`, as the local player (spec 103 § 15, ADR-11213). Between
+recorded snapshots the player runs the world's predicted schedule (`regia_net::predict`) on that copy once per tick, so it moves on the playhead's
+tick instead of waiting for the next snapshot, as the recorded player's own client showed it. At each snapshot the prediction for that tick is
+checked against the recorded values with the registered tolerances: `prediction.matched` or `prediction.corrections` counts it, and the copy takes
+the recorded values. Every other copy stays a proxy.
+
+```json
+{ "method": "net.replay_play", "params": { "local_player": 12, "scrub_bar": true } }
+{ "method": "net.replay_state" }
+```
+
+- A recording holds no input (its connection owns nothing), so predicted systems read whatever `InputCommand` the world holds. Motion that follows from
+  replicated state (a speed, a path, a mover) predicts exactly; a change of input shows as one correction at the next snapshot. `max_error_m` is the
+  largest correction.
+- The copy carries `NetOwnedLocally` while it is the local player, so interpolation leaves it to the prediction. Its `NetRole` stays `Proxy` outside
+  the predicted run, so the live prediction pipeline never sees it. `local_player: null` makes it a proxy again.
+- A seek, a restart and a different copy start the prediction over at the next snapshot. `predicted_tick` is the tick the copy is at; `snapshot_tick`
+  is the newest recorded snapshot applied to it. A fast play predicts several ticks per step and re-runs from each snapshot that applies after it
+  (`prediction.resimulated`).
+
+`scrub_bar: true` shows the replay scrub bar (`regia_framework::net_replay_scrub::NetReplayScrubPlugin`, with `NetReplayPlugin` and the runtime UI):
+a play/pause button, a slider over the recording's ticks with a mark at every keyframe, a Seek button and a label. Moving the slider chooses a
+tick and moves nothing; committing seeks there once:
+
+| Input | Does |
+|---|---|
+| Pointer | Releasing the slider (a click or the end of a drag) seeks to the chosen tick |
+| Tab / Shift+Tab | Moves the focus through the play button, the slider and the Seek button |
+| Arrow keys on the slider | Choose one tick back or forward |
+| Page Up / Page Down on the slider | Choose one second back or forward |
+| Home / End on the slider | Choose the first or the last tick |
+| Enter on the slider, or on the Seek button | Seeks to the chosen tick |
+| Enter on the play button | Runs or pauses |
+
+`net.replay_state` gives `player.scrub_bar: { open, chosen_tick, seeks }`, or `null` in an app without the bar. An agent can also drive the bar through
+the UI methods (`ui.type` with `Tab` and `Enter`).
+
 ## Methods
 
 | Method | Mode | Params | Returns |
 |---|---|---|---|
-| `net.replay_record_start` | play (server) | `{ path?, ring_seconds?, ring_bytes?, view?, keyframe_s?, max_bytes?, max_seconds?, level?, overwrite? }` | the recorder's state, as `net.replay_state`'s `recorder` |
-| `net.replay_record_stop` | play (server) | `{ target? }`: `file`, `ring` or `both` | `{ file?: { path, bytes, ticks, keyframes, first_tick, last_tick, reason }, ring? }` |
+| `net.replay_record_start` | play (server; client with `view: "own"`) | `{ path?, ring_seconds?, ring_bytes?, view?, keyframe_s?, max_bytes?, max_seconds?, level?, overwrite?, set? }` | the recorder's state, as `net.replay_state`'s `recorder` |
+| `net.replay_record_stop` | play (server; client recording its own stream) | `{ target? }`: `file`, `ring` or `both` | `{ file?: { path, bytes, ticks, keyframes, first_tick, last_tick, reason }, ring? }` (a demo set: `path` is the manifest, the counts are its segments' sums) |
 | `net.replay_ring_export` | play (server) | `{ path, seconds?, overwrite? }` | `{ path, bytes, ticks, keyframes, first_tick, last_tick, reason }` |
-| `net.replay_open` | play | `{ path, paused?, interpolate? }` | `{ header: { protocol_hash, level, engine_version, view, send_every_ticks, keyframe_every_ticks, components, messages }, player }` |
+| `net.replay_open` | play | `{ path, paused?, interpolate?, local_player? }` | `{ header: { protocol_hash, level, engine_version, view, send_every_ticks, keyframe_every_ticks, components, messages }, player }` |
 | `net.replay_seek` | play | exactly one of `{ tick }`, `{ seconds }`, `{ fraction }` | the player's state |
-| `net.replay_play` | play | `{ playing?, speed?, follow? }` | the player's state |
+| `net.replay_play` | play | `{ playing?, speed?, follow?, local_player?, scrub_bar? }` | the player's state |
 | `net.replay_close` | play | none | `{ closed }` |
-| `net.replay_state` | read | none | `{ recorder: { running, view, view_peer_gone, file?, ring?, keyframes_skipped, ticks_skipped, scratch_grows, ticks }, player: null \| { tick, first_tick, last_tick, tick_hz, seconds, total_seconds, playing, ended, seeking, speed, generation, camera, follow_entity, keyframes, resync_unanswered, error } }` |
+| `net.replay_state` | read | none | `{ recorder: { running, view, view_peer_gone, file?, ring?, keyframes_skipped, ticks_skipped, scratch_grows, ticks }, player: null \| { tick, first_tick, last_tick, tick_hz, seconds, total_seconds, playing, ended, seeking, speed, generation, camera, follow_entity, keyframes, resync_unanswered, error, level, segment, segments, local_player, local_entity, predicted_tick, snapshot_tick, prediction: { ticks, resimulated, checked, matched, corrections, max_error_m, last_checked_tick }, scrub_bar: null \| { open, chosen_tick, seeks } } }` |
 
 `scratch_grows` counts how often a working buffer of the tick path grew (the chunk buffers and the compression buffer): flat after warm-up. Files are `.netdemo` version 2: a keyframe or tick chunk of 64 bytes or more is stored lz4-compressed when that is smaller, and playback reads it decompressed (SP-43, ADR-10748). Version 1 recordings still play; `regia upgrade-project --write` stamps them version 2 without touching their frames. `keyframes_skipped` counts keyframes over the 64 MiB chunk limit; a seek falls back to the one before. `ticks_skipped` counts ticks over that limit: a keyframe follows at once and playback jumps to it. `file` holds `ended` once a cap, a slow disk or a level change ended it, and `error` once a write failed.
 
@@ -77,7 +116,7 @@ A level-bound entity the recording removed cannot come back from a keyframe: hos
 | Code | When | Do |
 |---|---|---|
 | `net_not_running` | The app has no net runtime | Add `NetPlugin` |
-| `net_not_server` | Recording on a client | Record on the server's world |
+| `net_not_server` | Recording on a client with a view other than `own`, or a ring on a client | Record on the server's world, or use `view: "own"` |
 | `recorder_busy` | That kind already runs, or a recording that ended by itself waits to be collected | `net.replay_record_stop` |
 | `recorder_idle` | No file recording runs | `net.replay_record_start` |
 | `recorder_view_conflict` | The file and the ring share a connection and a view | Use the running view, or stop it |
@@ -97,25 +136,45 @@ A level-bound entity the recording removed cannot come back from a keyframe: hos
 | `replay_closed` | No replay is open | `net.replay_open` |
 | `replay_seek_range` | The target is outside the recording | `net.replay_state` gives the range |
 | `replay_already_open` | A `NetReplayPlayer` of this world is open: a second `NetReplayPlayer::open` is refused (ADR-8762). `net.replay_open` replaces the running replay instead | Close the open player first |
+| `replay_scrub_bar_missing` | `scrub_bar` was given in an app without the replay scrub bar; nothing changed | Add `NetReplayScrubPlugin` (with `NetReplayPlugin` and the runtime UI) |
 
 ## Own-stream recordings and cross-level demos (frozen formats, ADR-10868)
 
-Two shapes are frozen in format batch 3 for features that build in v0.9 (spec 103 § 15). No method writes them yet.
+Two shapes are frozen in format batch 3 (spec 103 § 15); v0.9 records and plays both (ADR-11212).
 
 - **Own view.** A `.netdemo` version 2 header may carry view kind `2`, an own stream: what one client was delivered,
   its owner-only values and the messages addressed to it included. `net.replay_open` reports its `view` as
   `own:<peer>`. Its frames are stored in delivery order, so a frame's tick may be older than its chunk's (never
-  newer). The server recorder refuses an own view: `net.replay_record_start` takes `everything` or `player:<peer>`
-  only, and a Rust caller of `start_recording` with `RecorderView::Own` gets `recorder_view_invalid`.
+  newer). The server recorder refuses an own view (`recorder_view_invalid`).
+- **Recording your own stream.** On a client world, `net.replay_record_start { path, view: "own" }` (Rust:
+  `start_recording` with `RecorderView::Own(<this client's peer>)`) records every frame the client is delivered,
+  before the client path reads it. Start it before the client joins: the join frame is the file's keyframe, so a
+  client that has already applied a frame gets `recorder_config_invalid`. Lines the client sends come into its file
+  as the server returns them (a chat relay, a command's result); what the client sends is not stored, because a
+  `.netdemo` plays by feeding a client inbox. The stream wire only: a connection on the state channel ends the
+  recording with `recorder_config_invalid`. No ring on a client (`net_not_server`). `net.replay_record_stop` closes it.
+  Frames delivered before the join frame are held for the first chunk up to the chunk limit: past it, the recording
+  fails at once and `net.replay_record_stop` returns `recorder_config_invalid`. A later tick chunk past the limit ends
+  the file cleanly before that tick (`size_cap`).
 - **Demo set.** A `<name>.netdemoset.ron` file lists the per-level `.netdemo` recordings of one session in play
-  order (one `.netdemo` still holds one level). Codes of its loader `NetDemoSet::from_ron_str`:
+  order (one `.netdemo` still holds one level). `net.replay_record_start { path: "demos/match.netdemoset.ron", set: true }`
+  records one on a server: each level goes to `demos/match/001.netdemo`, `002.netdemo`, ...; session travel closes a
+  segment with `level_changed` and opens the next from a keyframe; a cap or a slow disk ends the set; the caps apply
+  per segment; `net.replay_record_stop` writes the manifest. Each segment's level is the session's (`level` names it
+  only while no session names one; a set with no level name at all is `recorder_config_invalid`).
+- **Playing a demo set.** `net.replay_open` with a `.netdemoset.ron` path checks every segment against its row (level,
+  header checksum, first and last tick, `level_changed` on all but the last, one view kind, rising ticks) and plays
+  them as one timeline: `first_tick` and `last_tick` span the set, `level` and `segment` follow the playhead, the
+  world resets between segments and `ReplayOptions::level_restore` runs with the next level. A seek may cross
+  segments; a tick between two segments (the travel's load) lands on the next one's first tick. A segment that does
+  not match its row is `netdemo_set_invalid`. Codes of the set's loader `NetDemoSet::from_ron_str`:
 
 | Code | When | Do |
 |---|---|---|
 | `netdemo_set_version` | `format_version` is missing or not 1; the message names the version | `docs/formats/netdemoset-ron.md` |
 | `netdemo_set_parse` | The text is not RON of the set's shape, or holds a field the format does not define | Fix the named field |
 | `netdemo_set_invalid` | A rule is broken (no segment, a path that leaves the folder or does not end in `.netdemo`, a file listed twice, an empty level, `first_tick` after `last_tick`, more than 4,096 segments, more than 1 MiB) | Fix the named segment |
-| `netdemo_set_write` | Writing the canonical text failed | Report it |
+| `netdemo_set_write` | Writing the canonical text failed (not produced by the methods: the recorder writes a set it built) | Report it |
 
 ## See also
 
@@ -126,3 +185,12 @@ files (ADR-10903). A current valid set stays byte for byte, with no backup neede
 an unsupported version stops the command; newer demo sets receive the documented `no migrator`
 diagnostic. A directory named `.netdemo` is allowed, but the final recording filename must have a
 name before `.netdemo`.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+net.replay_close
+```

@@ -343,6 +343,11 @@ distance, theme-colored, mirror partners tinted). Interaction:
   editor-view state, not the document).
 - The working pose is never written into level entities; it lives in the panel (and undo stack)
   until saved as a preset, mirrored, reset to the source, or exported (§ 9 `riggraph.pose`).
+- Keying (ANI-05, ADR-13254): the working pose keys into a clip of the preview rig at one time,
+  one undo entry restoring the whole clip: by default the clip and time it was seeded from (else
+  the Clip panel's) and the joints that differ from the clip there; or the joints of named
+  controls; or every joint (`riggraph.key`). The gizmo list and the pick are `riggraph.viewport`
+  and `riggraph.pick`.
 
 **Undo.** One entry per: control add/remove/rename/re-bind, mode switch (per selection), drag
 (release), constraint add/remove/edit, chain edit, preset save/apply/rename/delete, source
@@ -491,6 +496,8 @@ untouched — no CLI subcommand).
 | `rig-graph` (`.riggraph.ron`, spec 104) | new v1 (controls, chains, constraints, mirror, pose presets) | none (first version); any other version is `no migrator from riggraph.ron vN` | yes (parses and checks v1, refuses other versions) | spec ready (ADR-10312); work items R-01-R-05 (8170-8174); corpus `rig-graph/v1.ron`, fuzz `riggraph` |
 
 ## 14. Out of scope / follow-ups (each needs its own spec or an owner call)
+
+Each row below is parked under O-SPECOUT (ADR-10625) unless it names a lane or says it is built:
 
 - **Runtime Rig Graphs** (posing during play through this document): the anim graph's IK nodes
   and drivers are the runtime path; revisiting this is a vNext decision with a netcode-impact

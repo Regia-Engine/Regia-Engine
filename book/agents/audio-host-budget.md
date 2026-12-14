@@ -60,3 +60,12 @@ request a nonzero fade; mute/unmute and voice pause/stop retain their existing d
 Live filter cutoffs follow edited or deleted active saved snapshots too; unchanged
 cutoffs keep their fades. `errors.explain { code }` explains each voice-budget refusal
 and suggests recovery.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One minimal call per method on this page that is not already shown in a fence above:
+
+```json
+audio.voice_budget
+```

@@ -39,7 +39,7 @@ pub struct LayerBakeChunk {
     pub mesh: AssetId,
     /// The cooked file (`<dir>/<id>.fckd`), or `None` when no cooked directory is known.
     pub file: Option<PathBuf>,
-    /// The chunk's world bounds, metres (`[min, max]`).
+    /// The chunk's world bounds, meters (`[min, max]`).
     pub bounds: [[f32; 3]; 2],
     /// LOD 0 triangles.
     pub triangles: u32,
@@ -106,7 +106,7 @@ fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
 }
 
 /// The cooked `CookedMesh` file of one reference piece (an open mouth's band and throat, or its
-/// collar), as a bake input (ADR-10060): three vertices per triangle in world metres with the
+/// collar), as a bake input (ADR-10060): three vertices per triangle in world meters with the
 /// triangle's flat normal (its winding's), zero UVs, one LOD and one submesh, under `id`. The
 /// bytes depend only on the triangles and `id`, so an unchanged piece writes the same file.
 ///

@@ -1,0 +1,59 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>regia_web_jobs threads fixture</title>
+<script type="module">
+// Test fixture (spec 141 § 4 acceptance). Fixture-only injections: block_sab, fail_worker. Review regression
+// modes: early_shutdown=1 (shut down while workers still bootstrap), fault=N (a job that traps on its worker,
+// then N plain jobs, instead of the game).
+const q = new URLSearchParams(location.search);
+if (q.has("block_sab")) {
+  const M = WebAssembly.Memory;
+  WebAssembly.Memory = function (d) { if (d && d.shared) throw new TypeError("shared memory blocked by fixture"); return new M(d); };
+}
+let mainWaits = 0;
+const W = Atomics.wait;
+Atomics.wait = function (...a) { mainWaits++; return W.apply(this, a); };
+{{PROBE}}
+const frame = () => new Promise((r) => setTimeout(r, 0));
+const out = { caps, first: variant, steps: [] };
+async function run(dir, reason) {
+  const m = await import(`./${dir}/game.js`);
+  await m.default();
+  const worker = q.has("fail_worker") ? `./${dir}/missing-worker.js` : `./${dir}/worker.js`;
+  let ph = m.fixture_boot(JSON.stringify(caps), worker, reason);
+  if (q.has("early_shutdown") && ph === "starting") {
+    out.early_shutdown_first = m.fixture_shutdown();
+    let i = 0;
+    for (; !m.fixture_shutdown() && i < 5000; i++) await frame();
+    out.early_shutdown_frames = i;
+    out.steps.push([dir, "early_shutdown"]);
+    return m.fixture_report();
+  }
+  for (let i = 0; ph === "starting" && i < 200000; i++) { await frame(); ph = m.fixture_poll(); }
+  out.steps.push([dir, ph]);
+  // Reports stay raw strings: JSON.parse would round the 64-bit state hashes.
+  if (ph !== "ready") { out.threaded_instance = m.fixture_report(); return null; }
+  if (q.has("fault")) {
+    out.fault_started = m.fixture_fault_start(Number(q.get("fault")));
+    for (let i = 0; !m.fixture_fault_frame() && i < 3000; i++) await frame();
+    for (let i = 0; !m.fixture_shutdown() && i < 5000; i++) await frame();
+    return m.fixture_report();
+  }
+  out.first_init = m.fixture_init_game(Number(q.get("seed") || "7"));
+  out.second_init_refused = !m.fixture_init_game(1);
+  for (let i = 0; !m.fixture_frame() && i < 200000; i++) await frame();
+  for (let i = 0; !m.fixture_shutdown() && i < 200000; i++) await frame();
+  return m.fixture_report();
+}
+try {
+  let r = await run(variant, "");
+  if (r === null) r = await run("single", "web_threads_worker_bootstrap_failed");
+  out.result = r;
+} catch (e) { out.error = String((e && e.stack) || e); }
+out.single_starts = self.__regiaSingleStarts || 0;
+out.game_inits = self.__regiaGameInits || 0;
+out.main_atomics_wait_calls = mainWaits;
+out.cross_origin_isolated = self.crossOriginIsolated === true;
+out.user_agent = navigator.userAgent;
+await fetch("/result", { method: "POST", body: JSON.stringify(out) });
+</script>

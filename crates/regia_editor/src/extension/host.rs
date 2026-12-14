@@ -108,6 +108,7 @@ fn record(loaded: &LoadedExtension) -> DynamicRecord {
     DynamicRecord {
         library: loaded.library.display().to_string(),
         stamp: loaded.stamp.describe(),
+        identity: loaded.identity.describe(),
     }
 }
 
@@ -195,6 +196,10 @@ impl Plugin for EditorExtensionPlugin {
             engine_dir: self.engine_dir.clone(),
         });
         install_reload(world);
+        // Editor events to extension handlers, startup entries, and the UI kit's rows and
+        // answers (ADR-13288).
+        super::events::enable_dispatch(world);
+        app.add_systems(Last, (super::events::dispatch, super::ui_kit::sync).chain());
     }
 
     fn name(&self) -> &str {
@@ -308,6 +313,8 @@ pub fn run_importers(
             }
         }
     }
+    // Every caller (Content Browser, OS drop, agent imports) gets the event from here.
+    super::events::note_imported(world, &report.imported);
     (rest, report)
 }
 
@@ -346,6 +353,8 @@ pub fn import_with_extensions(
     } else {
         crate::content::import_files(project, folder, &rest, client)?
     };
+    // `run_importers` already announced the extension importers' files.
+    super::events::note_imported(world, &report.imported);
     report.imported.extend(from_extensions.imported);
     report.errors.extend(from_extensions.errors);
     Ok(report)

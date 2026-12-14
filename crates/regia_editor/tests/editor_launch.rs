@@ -133,7 +133,11 @@ fn fakes(root: &Path, devices: &str, cargo_fails: bool) -> PathBuf {
 if [ "$1" = "-s" ]; then shift; shift; fi
 case "$1" in
   devices) printf 'List of devices attached\n{devices}\n' ;;
-  install) hold install; echo "Performing Streamed Install"; echo "Success" ;;
+  install)
+    hold install
+    if [ -e "{root_s}/install-fail" ]; then echo "Failure [INSTALL_FAILED_TEST]"; exit 1; fi
+    echo "Performing Streamed Install"; echo "Success" ;;
+  reverse) if [ "$2" != "--remove" ]; then echo "41998"; fi ;;
   forward)
     if [ "$2" != "--remove" ]; then
       hold forward
@@ -172,6 +176,7 @@ echo '{{"ok":true,"artifact":"{root_s}/app-debug.apk","platform":"android","prof
         &game,
         &format!(
             r#"echo $$ > "{root_s}/game.pid"
+echo "start $$" >> "{root_s}/order.log"
 sleep 100000 &
 echo $! > "{root_s}/grandchild.pid"
 echo "fake game: hello"
@@ -194,8 +199,17 @@ exit 101
     } else {
         format!(
             r#"{hold_sh}echo "cargo $*" >> "{log}"
+if [ -e "{root_s}/game.pid" ] && kill -0 "$(cat "{root_s}/game.pid")" 2>/dev/null; then
+  echo "cargo game-running" >> "{root_s}/order.log"
+else
+  echo "cargo game-gone" >> "{root_s}/order.log"
+fi
 hold cargo
 echo "   Compiling launch-launcher v0.1.0" >&2
+if [ -e "{root_s}/cargo-fail" ]; then
+  echo "error: could not compile \`launch-launcher\` (bin \"launch-launcher\") due to 1 previous error" >&2
+  exit 101
+fi
 echo '{{"reason":"compiler-artifact","package_id":"path+file:///p/launcher#launch-launcher@0.1.0","target":{{"kind":["bin"],"name":"launch-launcher"}},"executable":"{game}"}}'
 echo '{{"reason":"build-finished","success":true}}'
 "#,
@@ -940,6 +954,51 @@ fn named_profile_launch_preserves_level_and_passes_argument_tokens() {
     std::fs::remove_dir_all(root).expect("cleanup");
 }
 
+/// PIE-12: the launch's debug overlays reach the game as one `--debug-overlays` argument, sorted,
+/// after the profile's own arguments; the choice stays for the next launch.
+#[test]
+fn a_launch_passes_the_debug_overlays_to_the_game() {
+    let root = regia_test_utils::unique_temp_dir("launch-debug-overlays");
+    let project = project(&root);
+    let bin = fakes(&root, "A device", false);
+    script(
+        &bin.join("fake-game"),
+        &format!(
+            "printf '%s\\n' \"$@\" > '{}'\necho \"fake game: overlays\"\nexec sleep 100000\n",
+            root.join("game-args").display()
+        ),
+    );
+    let mut world = editor_world(&project, &bin);
+    call(
+        &mut world,
+        "editor.launch",
+        json!({"target":"standalone", "debug_overlays":["avoidance", "colliders"]}),
+    )
+    .expect("launch");
+    assert!(wait_line(&world, "fake game: overlays"));
+    assert_eq!(
+        std::fs::read_to_string(root.join("game-args")).expect("arguments"),
+        "--debug-overlays=colliders,avoidance\n"
+    );
+    call(&mut world, "editor.launch_stop", json!({})).expect("stop");
+    assert_eq!(
+        regia_editor::launch_overlays_ui::selected(&world),
+        vec![
+            regia_framework::launch_overlays::LaunchOverlay::Colliders,
+            regia_framework::launch_overlays::LaunchOverlay::Avoidance
+        ]
+    );
+    let error = call(
+        &mut world,
+        "editor.launch",
+        json!({"target":"standalone", "debug_overlays":["redraw"]}),
+    )
+    .expect_err("unknown overlay");
+    assert_eq!(code(&error), "launch_bad_overlay");
+    drop(world);
+    std::fs::remove_dir_all(root).expect("cleanup");
+}
+
 #[test]
 fn android_profile_selects_build_profile_and_refuses_package_off_before_adb() {
     let root = regia_test_utils::unique_temp_dir("android-profile-launch");
@@ -976,6 +1035,340 @@ fn android_profile_selects_build_profile_and_refuses_package_off_before_adb() {
             .any(|line| line.contains("package --platform android --profile shipping"))
     );
     call(&mut world, "editor.launch_stop", json!({})).expect("stop");
+    drop(world);
+    std::fs::remove_dir_all(root).expect("cleanup");
+}
+
+struct DevSourceAck(&'static str);
+
+impl regia_editor::launch::PushTransport for DevSourceAck {
+    fn call(&mut self, method: &str, _params: Value) -> Result<Value, String> {
+        assert_eq!(
+            method, "assets.list",
+            "startup asks the runtime to confirm its source"
+        );
+        Ok(json!({ "assets": [], "count": 0, "dev_source": self.0 }))
+    }
+}
+
+fn dev_source_ack(world: &mut World, source: &'static str) {
+    world.resource_mut::<Launcher>().push_connector = Some(std::sync::Arc::new(move |_: &Path| {
+        Ok(Box::new(DevSourceAck(source)) as Box<dyn regia_editor::launch::PushTransport>)
+    }));
+}
+
+/// A package-off recipe uses the opted-in dev cache and cleans up its reverse mapping.
+#[test]
+fn parity_16_p342_package_off_serves_host_bytes_and_removes_its_mapping() {
+    use std::io::{Read as _, Write as _};
+    let root = regia_test_utils::unique_temp_dir("android-package-off");
+    let project = project(&root);
+    let bin = fakes(&root, "A device", false);
+    let cache = regia_asset::cooked_cache_dir(&project, "android");
+    std::fs::create_dir_all(&cache).expect("cache");
+    regia_asset::AssetManifest::default()
+        .write_to_cache(&cache)
+        .expect("manifest");
+    let id = regia_asset::AssetId::new_random();
+    std::fs::write(
+        cache.join(regia_asset::cooked_file_name(id)),
+        b"served cooked bytes",
+    )
+    .expect("cooked");
+    let mut world = editor_world(&project, &bin);
+    dev_source_ack(&mut world, "remote");
+    call(
+        &mut world,
+        "editor.launch_profiles",
+        json!({"op":"save", "profile": {
+            "name":"Reuse", "target":"android", "build_profile":"dev", "cook":"skip",
+            "package":false, "device":"A", "start_level":null, "extra_arguments":["--seed", "7"]
+        }}),
+    )
+    .expect("save");
+    call(&mut world, "editor.launch", json!({"profile":"Reuse"})).expect("launch installed dev APK");
+    assert!(wait_line(&world, "fake logcat line one"));
+    let commands = argv(&root);
+    assert!(
+        !commands
+            .iter()
+            .any(|line| line.starts_with("regia package") || line.contains(" install "))
+    );
+    let reverse = commands
+        .iter()
+        .find(|line| line.contains("reverse tcp:0 tcp:"))
+        .expect("reverse");
+    let host_port: u16 = reverse
+        .rsplit("tcp:")
+        .next()
+        .expect("port")
+        .parse()
+        .expect("numeric port");
+    let start = commands
+        .iter()
+        .find(|line| line.contains("am start"))
+        .expect("start");
+    assert!(
+        start.contains("am start -S -n"),
+        "the installed APK starts a fresh process"
+    );
+    let encoded = start.split_whitespace().last().expect("intent extra");
+    assert!(encoded.contains(".r41998.k"), "explicit remote cache opt-in");
+    let token = encoded.rsplit(".k").next().expect("token");
+    let mut stream = std::net::TcpStream::connect(("127.0.0.1", host_port)).expect("host server");
+    stream.set_read_timeout(Some(HANG_GUARD)).expect("hang guard");
+    writeln!(stream, "{token} {id}").expect("request");
+    let mut len = [0; 8];
+    stream.read_exact(&mut len).expect("length");
+    assert_eq!(u64::from_be_bytes(len), 19);
+    let mut bytes = [0; 19];
+    stream.read_exact(&mut bytes).expect("bytes");
+    assert_eq!(&bytes, b"served cooked bytes");
+    call(&mut world, "editor.launch_stop", json!({})).expect("stop");
+    assert!(
+        argv(&root)
+            .iter()
+            .any(|line| line.contains("reverse --remove tcp:41998"))
+    );
+    assert!(
+        std::net::TcpStream::connect(("127.0.0.1", host_port)).is_err(),
+        "host joined before Stop returns"
+    );
+    drop(world);
+    std::fs::remove_dir_all(root).expect("cleanup");
+}
+
+/// Package-off incremental cook skips raw `.level.ron` files (matching `regia cook`) while still
+/// failing on a real cook error such as a malformed material.
+#[test]
+fn parity_16_p342_package_off_cook_skips_raw_level_and_fails_real_cook_errors() {
+    let root = regia_test_utils::unique_temp_dir("android-package-off-raw-level");
+    let project = project(&root);
+    let bin = fakes(&root, "A device", false);
+    std::fs::create_dir_all(project.join("assets/levels")).expect("levels dir");
+    std::fs::create_dir_all(project.join("assets/materials")).expect("materials dir");
+    std::fs::write(
+        project.join("assets/levels/start.level.ron"),
+        "(format_version: 1, entities: [])\n",
+    )
+    .expect("level");
+    std::fs::write(
+        project.join("assets/materials/swatch.material.ron"),
+        "(format_version: 7, shader: Standard, base: (base_color: (0.9, 0.05, 0.05, 1.0), metallic: 0.0, roughness: 0.6))\n",
+    )
+    .expect("material");
+    let mut world = editor_world(&project, &bin);
+    dev_source_ack(&mut world, "remote");
+    call(
+        &mut world,
+        "editor.launch_profiles",
+        json!({"op":"save", "profile": {
+            "name":"ReuseCook", "target":"android", "build_profile":"dev", "cook":"incremental",
+            "package":false, "device":"A", "start_level":"levels/start.level.ron", "extra_arguments":[]
+        }}),
+    )
+    .expect("save");
+    call(&mut world, "editor.launch", json!({"profile":"ReuseCook"})).expect("launch");
+    assert!(wait_line(&world, "fake logcat line one"));
+    call(&mut world, "editor.launch_stop", json!({})).expect("stop");
+
+    // Real cook errors stay fatal.
+    std::fs::write(
+        project.join("assets/materials/broken.material.ron"),
+        "not valid ron (((",
+    )
+    .expect("broken material");
+    let failed = call(
+        &mut world,
+        "editor.launch",
+        json!({"profile":"ReuseCook", "wait": true}),
+    )
+    .expect_err("broken material must fail cook");
+    assert_eq!(code(&failed), "launch_build_failed");
+    drop(world);
+    std::fs::remove_dir_all(root).expect("cleanup");
+}
+
+/// Stop kills the client and removes a daemon mapping whose allocation reply was lost.
+#[test]
+fn parity_16_p342_package_off_stop_during_reverse_cleans_the_new_mapping() {
+    use std::io::Write as _;
+    use std::sync::mpsc;
+
+    type PipeReceiver = mpsc::Receiver<std::io::Result<Vec<u8>>>;
+
+    fn read_pipe(path: PathBuf) -> (PipeReceiver, std::thread::JoinHandle<()>) {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let reader = std::thread::spawn(move || {
+            let _ = tx.send(std::fs::read(path));
+        });
+        (rx, reader)
+    }
+
+    let root = regia_test_utils::unique_temp_dir("android-stop-reverse-reply");
+    let project = project(&root);
+    let bin = fakes(&root, "A device", false);
+    let cache = regia_asset::cooked_cache_dir(&project, "android");
+    std::fs::create_dir_all(&cache).expect("cache");
+    regia_asset::AssetManifest::default()
+        .write_to_cache(&cache)
+        .expect("manifest");
+    let ready = root.join("reverse-ready.pipe");
+    let reply = root.join("reverse-reply.pipe");
+    let removed = root.join("reverse-removed.pipe");
+    for path in [&ready, &reply, &removed] {
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(path)
+                .status()
+                .expect("POSIX named pipe")
+                .success()
+        );
+    }
+    let mapping = root.join("reverse-mapping");
+    let adb = bin.join("adb");
+    let original = std::fs::read_to_string(&adb).expect("fake adb");
+    let arm = "  reverse) if [ \"$2\" != \"--remove\" ]; then echo \"41998\"; fi ;;";
+    assert!(original.contains(arm), "replace only the fake reverse arm");
+    let delayed = format!(
+        r#"  reverse)
+    if [ "$2" = "--list" ]; then
+      if [ -f "{mapping}" ]; then
+        printf 'host-0 tcp:41998 '
+        cat "{mapping}"
+      fi
+    elif [ "$2" = "--remove" ]; then
+      rm -f "{mapping}"
+      printf 'removed\n' > "{removed}"
+    else
+      printf '%s\n' "$3" > "{mapping}.next"
+      mv "{mapping}.next" "{mapping}"
+      printf 'ready\n' > "{ready}"
+      read -r cache_reply < "{reply}"
+      printf '41998\n'
+    fi ;;"#,
+        mapping = mapping.display(),
+        removed = removed.display(),
+        ready = ready.display(),
+        reply = reply.display(),
+    );
+    script(
+        &adb,
+        &original
+            .strip_prefix("#!/bin/sh\n")
+            .expect("fake shell header")
+            .replacen(arm, &delayed, 1),
+    );
+    let (ready_rx, ready_reader) = read_pipe(ready);
+    let (removed_rx, removed_reader) = read_pipe(removed);
+    let mut world = editor_world(&project, &bin);
+    call(
+        &mut world,
+        "editor.launch_profiles",
+        json!({"op":"save", "profile": {
+            "name":"Reuse", "target":"android", "build_profile":"dev", "cook":"skip",
+            "package":false, "device":"A", "start_level":null, "extra_arguments":[]
+        }}),
+    )
+    .expect("save");
+    call(&mut world, "editor.launch", json!({"profile":"Reuse"})).expect("launch installed dev APK");
+    assert_eq!(
+        ready_rx
+            .recv_timeout(HANG_GUARD)
+            .expect("reverse readiness")
+            .expect("ready pipe"),
+        b"ready\n"
+    );
+    // Opening the writer synchronizes with the fake daemon's pending allocation reply.
+    let mut release = std::fs::OpenOptions::new()
+        .write(true)
+        .open(reply)
+        .expect("reverse reply gate");
+    assert!(mapping.is_file(), "the daemon allocated its mapping before Stop");
+    let host_port: u16 = std::fs::read_to_string(&mapping)
+        .expect("allocated host endpoint")
+        .trim()
+        .strip_prefix("tcp:")
+        .expect("TCP endpoint")
+        .parse()
+        .expect("host port");
+    call(&mut world, "editor.launch_stop", json!({})).expect("stop during reverse");
+    assert!(
+        std::net::TcpStream::connect(("127.0.0.1", host_port)).is_err(),
+        "Stop joins the host still owned by the startup worker"
+    );
+    assert!(
+        release.write_all(b"reply\n").is_err(),
+        "Stop reaps the allocation client even when its reply has not arrived"
+    );
+    drop(release);
+    assert_eq!(
+        removed_rx
+            .recv_timeout(HANG_GUARD)
+            .expect("reverse cleanup")
+            .expect("removed pipe"),
+        b"removed\n"
+    );
+    ready_reader.join().expect("ready reader");
+    removed_reader.join().expect("removed reader");
+    assert!(!mapping.exists());
+    assert_eq!(status(&mut world)["state"], "stopped");
+    let commands = argv(&root);
+    assert!(
+        commands
+            .iter()
+            .any(|line| line.contains("reverse --remove tcp:41998"))
+    );
+    assert!(!commands.iter().any(|line| line.contains("am start")));
+    drop(world);
+    std::fs::remove_dir_all(root).expect("cleanup");
+}
+
+#[test]
+fn package_off_refuses_an_apk_that_does_not_confirm_the_remote_source() {
+    let root = regia_test_utils::unique_temp_dir("android-package-off-refusal");
+    let project = project(&root);
+    let bin = fakes(&root, "A device", false);
+    let cache = regia_asset::cooked_cache_dir(&project, "android");
+    std::fs::create_dir_all(&cache).expect("cache");
+    regia_asset::AssetManifest::default()
+        .write_to_cache(&cache)
+        .expect("manifest");
+    let mut world = editor_world(&project, &bin);
+    dev_source_ack(&mut world, "local");
+    call(
+        &mut world,
+        "editor.launch_profiles",
+        json!({"op":"save", "profile": {
+            "name":"Reuse", "target":"android", "build_profile":"dev", "cook":"skip",
+            "package":false, "device":"A", "start_level":null, "extra_arguments":[]
+        }}),
+    )
+    .expect("save");
+    call(&mut world, "editor.launch", json!({"profile":"Reuse"})).expect("launch scheduled");
+    assert!(world.resource::<Launcher>().wait_for(
+        |status| status.state == regia_editor::launch::LaunchState::Failed,
+        HANG_GUARD
+    ));
+    let status = call(&mut world, "editor.launch_status", json!({})).expect("status");
+    assert_eq!(status["error"]["code"], "launch_start_failed");
+    let commands = argv(&root);
+    assert!(
+        commands
+            .iter()
+            .any(|line| line.contains("am force-stop dev.regia.launchtest"))
+    );
+    assert!(
+        commands
+            .iter()
+            .any(|line| line.contains("reverse --remove tcp:41998"))
+    );
+    assert!(
+        commands
+            .iter()
+            .any(|line| line.contains("forward --remove tcp:41999"))
+    );
+    assert!(!commands.iter().any(|line| line.contains(" logcat ")));
     drop(world);
     std::fs::remove_dir_all(root).expect("cleanup");
 }
@@ -1291,6 +1684,12 @@ fn android_launch_without_a_published_endpoint_does_not_claim_a_transport() {
     assert!(tail_has(&state, "agent transport not advertised in"), "{state:#}");
     assert!(state["agent"].is_null(), "{state:#}");
     assert!(state["transport"].is_null(), "{state:#}");
+    assert!(
+        argv(&root)
+            .iter()
+            .any(|line| line.contains("forward --remove tcp:41999")),
+        "an unpublished endpoint must not retain its adb forward"
+    );
 
     let sources = call(&mut world, "editor.remote_sources", json!({})).expect("sources");
     assert!(
@@ -1587,6 +1986,812 @@ fn editor_fast_iterate_push_sends_only_the_changed_cooked_files_to_the_device_la
     call(&mut world, "editor.launch_stop", json!({})).expect("stop");
     let refused = call(&mut world, "editor.fast_iterate_push", json!({})).expect_err("stopped");
     assert_eq!(code(&refused), "fast_iterate_no_launch");
+    drop(world);
+    std::fs::remove_dir_all(root).expect("cleanup");
+}
+
+/// ADR-11634 / ADR-11360: on a package-off Android launch, `open_transport`
+/// opens the adb forward and writes the on-disk endpoint so `confirm_remote_cache` can verify
+/// `dev_source: "remote"`, but `editor.launch_status.agent`, `transport`, `pid` and the
+/// `agent transport:` log line stay withheld while `state` is `starting`, and appear atomically
+/// with `state == "running"` once confirmed.
+#[test]
+fn package_off_withholds_agent_transport_until_remote_cache_is_confirmed_and_running() {
+    use std::sync::{Arc, Mutex, mpsc};
+
+    struct GatedAck {
+        entered: Arc<Mutex<Option<mpsc::SyncSender<()>>>>,
+        release: Arc<Mutex<Option<mpsc::Receiver<()>>>>,
+    }
+
+    impl regia_editor::launch::PushTransport for GatedAck {
+        fn call(&mut self, method: &str, _params: Value) -> Result<Value, String> {
+            assert_eq!(method, "assets.list");
+            if let Some(tx) = self.entered.lock().expect("entered lock").take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = self.release.lock().expect("release lock").take() {
+                let _ = rx.recv_timeout(HANG_GUARD);
+            }
+            Ok(json!({ "assets": [], "count": 0, "dev_source": "remote" }))
+        }
+    }
+
+    let root = regia_test_utils::unique_temp_dir("android-package-off-agent-order");
+    let project = project(&root);
+    let bin = fakes(&root, "A device", false);
+    let cache = regia_asset::cooked_cache_dir(&project, "android");
+    std::fs::create_dir_all(&cache).expect("cache");
+    regia_asset::AssetManifest::default()
+        .write_to_cache(&cache)
+        .expect("manifest");
+
+    let (entered_tx, entered_rx) = mpsc::sync_channel(1);
+    let (release_tx, release_rx) = mpsc::sync_channel(1);
+    let entered = Arc::new(Mutex::new(Some(entered_tx)));
+    let release = Arc::new(Mutex::new(Some(release_rx)));
+
+    let mut world = editor_world(&project, &bin);
+    world.resource_mut::<Launcher>().push_connector = Some(Arc::new(move |dir: &Path| {
+        // The on-disk endpoint must already exist so `confirm_remote_cache` can connect.
+        assert!(
+            regia_agent::endpoint::read(dir).is_ok(),
+            "on-disk endpoint exists during remote cache confirmation"
+        );
+        Ok(Box::new(GatedAck {
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+        }) as Box<dyn regia_editor::launch::PushTransport>)
+    }));
+
+    call(
+        &mut world,
+        "editor.launch_profiles",
+        json!({"op":"save", "profile": {
+            "name":"ReuseGate", "target":"android", "build_profile":"dev", "cook":"skip",
+            "package":false, "device":"A", "start_level":null, "extra_arguments":[]
+        }}),
+    )
+    .expect("save");
+    let started = call(&mut world, "editor.launch", json!({"profile":"ReuseGate"})).expect("launch");
+    let id = started["id"].as_u64().expect("id") as u32;
+
+    // Wait until the worker is inside `confirm_remote_cache` (after `open_transport`, before `Running`).
+    entered_rx
+        .recv_timeout(HANG_GUARD)
+        .expect("entered confirm_remote_cache");
+
+    let starting = status(&mut world);
+    assert_eq!(starting["state"], "starting", "{starting:#}");
+    assert!(
+        starting["agent"].is_null(),
+        "agent must stay null while state is starting: {starting:#}"
+    );
+    assert!(
+        starting["transport"].is_null(),
+        "transport must stay null while state is starting: {starting:#}"
+    );
+    assert!(
+        !tail_has(&starting, "agent transport:"),
+        "agent transport log line must stay withheld while state is starting: {starting:#}"
+    );
+    assert_eq!(regia_editor::launch::device_agent_dir(&world), None);
+    let fast_starting = call(&mut world, "editor.fast_iterate_status", json!({})).expect("fast status");
+    assert!(fast_starting["launch"].is_null(), "{fast_starting:#}");
+
+    // Allow `confirm_remote_cache` to acknowledge `dev_source: "remote"`.
+    release_tx.send(()).expect("release confirm_remote_cache");
+
+    // Wait only on `agent.is_some()`, not on logcat: `agent: Some` must imply `state == Running`.
+    assert!(
+        world
+            .resource::<Launcher>()
+            .wait_for(|s| s.agent.is_some() || !s.state.is_active(), HANG_GUARD),
+        "agent never became visible"
+    );
+    let running = status(&mut world);
+    assert_eq!(
+        running["state"], "running",
+        "agent: Some must imply state == running: {running:#}"
+    );
+    assert_eq!(running["pid"], 4242, "{running:#}");
+    assert_eq!(running["agent"], "ws://127.0.0.1:41999", "{running:#}");
+    assert_eq!(running["transport"]["host_port"], 41999, "{running:#}");
+    assert!(tail_has(&running, "agent transport:"), "{running:#}");
+    assert!(regia_editor::launch::device_agent_dir(&world).is_some());
+    let fast_running = call(&mut world, "editor.fast_iterate_status", json!({})).expect("fast status");
+    assert_eq!(fast_running["launch"], id, "{fast_running:#}");
+
+    call(&mut world, "editor.launch_stop", json!({})).expect("stop");
+    drop(world);
+    std::fs::remove_dir_all(root).expect("cleanup");
+}
+
+/// Clicking Stop on the launch bar must not block the egui frame waiting for
+/// `am force-stop` or killed process groups to finish exiting.
+#[test]
+fn launch_bar_stop_click_runs_off_the_ui_frame() {
+    use std::io::Write as _;
+    use std::sync::mpsc;
+
+    let root = regia_test_utils::unique_temp_dir("launch-bar-stop-nonblocking");
+    let project = project(&root);
+    let bin = fakes(&root, "A device", false);
+    let entered = root.join("stop-entered.pipe");
+    let gate = root.join("stop-gate.pipe");
+    let finished = root.join("stop-finished.pipe");
+    for path in [&entered, &gate, &finished] {
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(path)
+                .status()
+                .expect("mkfifo")
+                .success()
+        );
+    }
+    let adb = bin.join("adb");
+    let original = std::fs::read_to_string(&adb).expect("fake adb");
+    let arm = r#"      "am force-stop") : ;;"#;
+    assert!(original.contains(arm), "replace only the fake am force-stop arm");
+    let gated = format!(
+        r#"      "am force-stop")
+        printf 'entered\n' > "{entered}"
+        read -r _ < "{gate}"
+        printf 'finished\n' > "{finished}" ;;"#,
+        entered = entered.display(),
+        gate = gate.display(),
+        finished = finished.display(),
+    );
+    script(
+        &adb,
+        &original
+            .strip_prefix("#!/bin/sh\n")
+            .expect("fake shell header")
+            .replacen(arm, &gated, 1),
+    );
+
+    let (entered_tx, entered_rx) = mpsc::sync_channel(1);
+    let entered_path = entered.clone();
+    let entered_reader = std::thread::spawn(move || {
+        let _ = entered_tx.send(std::fs::read(entered_path));
+    });
+    let (finished_tx, finished_rx) = mpsc::sync_channel(1);
+    let finished_path = finished.clone();
+    let finished_reader = std::thread::spawn(move || {
+        let _ = finished_tx.send(std::fs::read(finished_path));
+    });
+
+    let mut world = editor_world(&project, &bin);
+    launch_phone(&mut world);
+    assert!(wait_line(&world, "fake logcat line one"));
+
+    let ctx = egui::Context::default();
+    let mut time = 0.0_f64;
+    let mut run_frame = |world: &mut World, events: Vec<egui::Event>| -> Vec<(String, egui::Rect)> {
+        time += 1.0 / 60.0;
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1200.0, 400.0),
+            )),
+            events,
+            time: Some(time),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(raw, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                regia_editor::launch::launch_bar(ui, world);
+            });
+        });
+        output.textures_delta.clear();
+        fn walk(shape: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
+            match shape {
+                egui::Shape::Text(text) => out.push((
+                    text.galley.text().to_owned(),
+                    egui::Rect::from_min_size(text.pos, text.galley.size()),
+                )),
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| walk(s, out)),
+                _ => {}
+            }
+        }
+        let mut texts = Vec::new();
+        for clipped in &output.shapes {
+            walk(&clipped.shape, &mut texts);
+        }
+        texts
+    };
+
+    run_frame(&mut world, vec![]);
+    let texts = run_frame(&mut world, vec![]);
+    let stop_pos = texts
+        .iter()
+        .find(|(text, _)| text == "Stop launch")
+        .map(|(_, rect)| rect.center())
+        .unwrap_or_else(|| panic!("Stop launch button in {texts:?}"));
+    let button = |pressed| egui::Event::PointerButton {
+        pos: stop_pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    run_frame(&mut world, vec![egui::Event::PointerMoved(stop_pos)]);
+    run_frame(&mut world, vec![button(true)]);
+    // This frame triggers the Stop click handler: it must return while `am force-stop` is still
+    // blocked on `stop-gate.pipe`, rather than stalling the UI frame until Stop finishes.
+    run_frame(&mut world, vec![button(false)]);
+
+    assert_eq!(
+        entered_rx
+            .recv_timeout(HANG_GUARD)
+            .expect("stop worker reached am force-stop")
+            .expect("read entered pipe"),
+        b"entered\n"
+    );
+    let mid_stop = status(&mut world);
+    assert_ne!(
+        mid_stop["state"], "stopped",
+        "launch_bar returned before the background stop completed: {mid_stop:#}"
+    );
+    let mut gate_writer = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&gate)
+        .expect("open stop gate");
+    gate_writer.write_all(b"go\n").expect("release stop gate");
+    drop(gate_writer);
+
+    assert_eq!(
+        finished_rx
+            .recv_timeout(HANG_GUARD)
+            .expect("am force-stop completed after gate opened")
+            .expect("read finished pipe"),
+        b"finished\n"
+    );
+    assert!(
+        world.resource::<Launcher>().wait_for(
+            |s| s.state == regia_editor::launch::LaunchState::Stopped,
+            HANG_GUARD,
+        ),
+        "background stop finishes cleanly"
+    );
+    entered_reader.join().expect("entered reader");
+    finished_reader.join().expect("finished reader");
+    drop(world);
+    std::fs::remove_dir_all(root).expect("cleanup");
+}
+
+// ---------------------------------------------------------------------------
+// Code reload into the launched game (spec 20 § 7, ADR-12506)
+// ---------------------------------------------------------------------------
+
+/// The launch's code-reload counters (`editor.launch_status.code_reload`).
+fn code_reload(world: &mut World) -> Value {
+    status(world)["code_reload"].clone()
+}
+
+/// Lines of `<root>/order.log`: `cargo game-running|game-gone` per build, `start <pid>` per game.
+fn order(root: &Path) -> Vec<String> {
+    std::fs::read_to_string(root.join("order.log"))
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
+/// A loopback agent server advertised in `dir` as the game's endpoint. It answers one call per
+/// entry of `answers` (`Ok` result or `Err` not-found message) and returns the calls it saw.
+fn serve_game_agent(
+    dir: &Path,
+    token: &str,
+    answers: Vec<Result<Value, String>>,
+) -> std::thread::JoinHandle<Vec<(String, Value)>> {
+    let server = regia_agent::server::start(token.to_owned()).expect("server starts");
+    regia_agent::endpoint::write(
+        dir,
+        &regia_agent::protocol::Endpoint {
+            url: format!("ws://{}", server.addr),
+            pid: std::process::id(),
+            protocol: regia_agent::protocol::PROTOCOL_VERSION.to_owned(),
+            token_file: dir.join("token").display().to_string(),
+            app: "fake-game".to_owned(),
+        },
+        token,
+    )
+    .expect("endpoint");
+    std::thread::spawn(move || {
+        let mut seen = Vec::new();
+        for answer in answers {
+            let inbound = server
+                .inbox
+                .recv_timeout(HANG_GUARD)
+                .expect("a call reached the game");
+            let id = inbound.request.id.clone().unwrap_or(Value::Null);
+            let reply = match answer {
+                Ok(result) => regia_agent::protocol::Response::ok(id, result),
+                Err(message) => regia_agent::protocol::Response::err(
+                    id,
+                    regia_agent::protocol::RpcError::not_found(message, "add SavePlugin"),
+                ),
+            };
+            let _ = inbound.reply.send(reply);
+            seen.push((inbound.request.method.clone(), inbound.request.params.clone()));
+        }
+        seen
+    })
+}
+
+/// Launches standalone and waits until the game runs; returns the launch's agent directory and the
+/// game's pid.
+fn launch_standalone_game(world: &mut World, project: &Path, root: &Path) -> (PathBuf, u32) {
+    let started = call(world, "editor.launch", json!({ "target": "standalone" })).expect("launch");
+    let id = u32::try_from(started["id"].as_u64().expect("a launch id")).expect("u32 id");
+    assert!(
+        world.resource::<Launcher>().wait_for(
+            |s| (s.state == regia_editor::launch::LaunchState::Running && s.tail_contains("agent dir="))
+                || !s.state.is_active(),
+            HANG_GUARD
+        ),
+        "the game did not run"
+    );
+    let agent_dir = regia_editor::launch::agent_dir_in(project, id);
+    std::fs::create_dir_all(&agent_dir).expect("agent dir");
+    (agent_dir, read_pid(&root.join("game.pid")))
+}
+
+fn wait_reload(world: &World, done: impl Fn(&regia_editor::launch::CodeReloadStatus) -> bool) -> bool {
+    world.resource::<Launcher>().wait_for(
+        |s| {
+            (s.code_reload.phase == regia_editor::launch::CodeReloadPhase::Idle && done(&s.code_reload))
+                || !s.state.is_active()
+        },
+        HANG_GUARD,
+    )
+}
+
+/// Waits for the spawned fixture's PID file; its stdout wakes the launcher's condition variable
+/// after the file is written. A running status alone only guarantees that spawning succeeded.
+fn ready_game_pid(world: &World, root: &Path) -> u32 {
+    let expected = world
+        .resource::<Launcher>()
+        .status()
+        .and_then(|status| status.pid)
+        .expect("a spawned game pid");
+    let path = root.join("game.pid");
+    assert!(
+        world.resource::<Launcher>().wait_for(
+            |_| {
+                std::fs::read_to_string(&path)
+                    .ok()
+                    .and_then(|text| text.trim().parse::<u32>().ok())
+                    == Some(expected)
+            },
+            HANG_GUARD,
+        ),
+        "the new game did not publish its pid"
+    );
+    read_pid(&path)
+}
+
+/// Spec 20 § 7: `editor.launch_reload_code` rebuilds while the old game runs, saves its state to the
+/// `code-reload` slot through the game's agent, stops it, starts the new build and loads the slot
+/// into it, then deletes the slot. Before: the method did not exist and a launched game could only
+/// be stopped and launched again, losing its state.
+#[test]
+fn code_reload_rebuilds_saves_restarts_and_restores_the_standalone_game() {
+    let root = regia_test_utils::unique_temp_dir("launch-code-reload");
+    let project = project(&root);
+    let bin = fakes(&root, "", false);
+    let mut world = editor_world(&project, &bin);
+    world.resource_mut::<Launcher>().tools.stop_before_rebuild = Some(false);
+    let (agent_dir, old_pid) = launch_standalone_game(&mut world, &project, &root);
+    assert_eq!(code_reload(&mut world)["reloads"], 0);
+
+    let old_game = serve_game_agent(
+        &agent_dir,
+        "old-token",
+        vec![Ok(json!({ "slot": "code-reload", "bytes": 12 }))],
+    );
+    let queued = call(&mut world, "editor.launch_reload_code", json!({})).expect("reload_code");
+    assert_eq!(queued["queued"], true, "{queued:#}");
+    assert_eq!(queued["state"], "running", "{queued:#}");
+
+    // The new build's game starts once the old one is saved and stopped.
+    assert!(
+        world.resource::<Launcher>().wait_for(
+            |s| s.pid.is_some_and(|pid| pid != old_pid) || !s.state.is_active(),
+            HANG_GUARD
+        ),
+        "the new game never started"
+    );
+    let saved = old_game.join().expect("old game");
+    assert_eq!(
+        saved,
+        vec![("save.save".to_owned(), json!({ "slot": "code-reload" }))]
+    );
+    let new_game = serve_game_agent(
+        &agent_dir,
+        "new-token",
+        vec![
+            Ok(json!({ "slot": "code-reload", "loaded": true })),
+            Ok(json!({ "slot": "code-reload", "deleted": true })),
+        ],
+    );
+    assert!(wait_reload(&world, |r| r.reloads == 1), "the reload never ended");
+    let restored = new_game.join().expect("new game");
+    assert_eq!(
+        restored,
+        vec![
+            ("save.load".to_owned(), json!({ "slot": "code-reload" })),
+            ("save.delete".to_owned(), json!({ "slot": "code-reload" })),
+        ]
+    );
+
+    let state = status(&mut world);
+    assert_eq!(state["state"], "running", "{state:#}");
+    let reload = &state["code_reload"];
+    assert_eq!(reload["phase"], "idle", "{state:#}");
+    assert_eq!(reload["reloads"], 1, "{state:#}");
+    assert_eq!(reload["failed"], 0, "{state:#}");
+    assert_eq!(reload["carried"], true, "{state:#}");
+    assert!(reload["ms"].is_u64(), "{state:#}");
+    assert_eq!(reload["error"], Value::Null, "{state:#}");
+    let new_pid = ready_game_pid(&world, &root);
+    assert_eq!(state["pid"], new_pid, "{state:#}");
+    assert!(!alive(old_pid), "the old game {old_pid} still runs");
+    assert!(alive(new_pid), "the new game {new_pid} is not running");
+    // Built while the old game ran, then the new game started.
+    assert_eq!(
+        order(&root),
+        vec![
+            "cargo game-gone".to_owned(),
+            format!("start {old_pid}"),
+            "cargo game-running".to_owned(),
+            format!("start {new_pid}"),
+        ]
+    );
+    assert!(tail_has(&state, "code reload 1:"), "{state:#}");
+
+    assert!(regia_editor::launch::stop(&mut world));
+    assert!(!alive(new_pid));
+    drop(world);
+    std::fs::remove_dir_all(root).expect("cleanup");
+}
+
+/// A failed restore keeps the new game running and the saved slot intact, but reports the reload
+/// failure instead of counting it as a successful reload.
+#[test]
+fn code_reload_restore_failure_is_reported_without_stopping_the_new_game() {
+    let root = regia_test_utils::unique_temp_dir("launch-code-reload-restore-fail");
+    let project = project(&root);
+    let bin = fakes(&root, "", false);
+    let mut world = editor_world(&project, &bin);
+    world.resource_mut::<Launcher>().tools.stop_before_rebuild = Some(false);
+    let (agent_dir, old_pid) = launch_standalone_game(&mut world, &project, &root);
+    let old_game = serve_game_agent(
+        &agent_dir,
+        "old-token",
+        vec![Ok(json!({ "slot": "code-reload", "bytes": 12 }))],
+    );
+    call(&mut world, "editor.launch_reload_code", json!({})).expect("reload_code");
+    assert!(world.resource::<Launcher>().wait_for(
+        |s| s.pid.is_some_and(|pid| pid != old_pid) || !s.state.is_active(),
+        HANG_GUARD,
+    ));
+    assert_eq!(old_game.join().expect("old game").len(), 1);
+    let new_game = serve_game_agent(
+        &agent_dir,
+        "new-token",
+        vec![Err("saved state is incompatible".to_owned())],
+    );
+    assert!(wait_reload(&world, |r| r.failed + r.reloads == 1));
+    assert_eq!(
+        new_game.join().expect("new game"),
+        vec![("save.load".to_owned(), json!({ "slot": "code-reload" }))],
+        "a failed load must not delete the saved slot"
+    );
+    let state = status(&mut world);
+    assert_eq!(state["state"], "running", "{state:#}");
+    assert_eq!(state["error"], Value::Null, "the launch stays healthy: {state:#}");
+    let reload = &state["code_reload"];
+    assert_eq!(reload["carried"], false, "{state:#}");
+    assert_eq!(reload["reloads"], 0, "{state:#}");
+    assert_eq!(reload["failed"], 1, "{state:#}");
+    assert!(
+        reload["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("saved state is incompatible")),
+        "{state:#}"
+    );
+    let new_pid = u32::try_from(state["pid"].as_u64().expect("new process pid")).expect("u32 pid");
+    assert_ne!(new_pid, old_pid);
+    assert!(alive(new_pid));
+    assert!(!alive(old_pid));
+    assert!(regia_editor::launch::stop(&mut world));
+    drop(world);
+    std::fs::remove_dir_all(root).expect("cleanup");
+}
+
+/// A reload whose build fails keeps the old game running untouched (nothing reaches its agent) and
+/// says why; a game without the agent restarts without its state (`carried: false`). Without a
+/// running launch the method answers `launch_reload_not_running`.
+#[test]
+fn code_reload_build_failure_keeps_the_old_game_and_a_game_without_agent_restarts_uncarried() {
+    let root = regia_test_utils::unique_temp_dir("launch-code-reload-fail");
+    let project = project(&root);
+    let bin = fakes(&root, "", false);
+    let mut world = editor_world(&project, &bin);
+    world.resource_mut::<Launcher>().tools.stop_before_rebuild = Some(false);
+
+    let err = call(&mut world, "editor.launch_reload_code", json!({})).expect_err("nothing runs");
+    assert_eq!(code(&err), "launch_reload_not_running", "{err:?}");
+
+    let (_agent_dir, old_pid) = launch_standalone_game(&mut world, &project, &root);
+    std::fs::write(root.join("cargo-fail"), b"").expect("cargo-fail");
+    call(&mut world, "editor.launch_reload_code", json!({})).expect("reload_code");
+    assert!(
+        wait_reload(&world, |r| r.failed == 1),
+        "the failed reload never ended"
+    );
+    let state = status(&mut world);
+    assert_eq!(state["state"], "running", "{state:#}");
+    assert_eq!(state["pid"], old_pid, "{state:#}");
+    assert!(alive(old_pid), "the old game must keep running");
+    let reload = &state["code_reload"];
+    assert_eq!(reload["reloads"], 0, "{state:#}");
+    assert_eq!(reload["carried"], Value::Null, "{state:#}");
+    assert!(
+        reload["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("cargo build failed")),
+        "{state:#}"
+    );
+    assert!(tail_has(&state, "could not compile"), "{state:#}");
+    assert_eq!(
+        state["error"],
+        Value::Null,
+        "the launch itself did not fail: {state:#}"
+    );
+
+    // The fixed build: the game has no agent endpoint, so it restarts without its state.
+    std::fs::remove_file(root.join("cargo-fail")).expect("fixed");
+    call(&mut world, "editor.launch_reload_code", json!({})).expect("reload_code");
+    assert!(wait_reload(&world, |r| r.reloads == 1), "the reload never ended");
+    let state = status(&mut world);
+    let reload = &state["code_reload"];
+    assert_eq!(reload["carried"], false, "{state:#}");
+    assert_eq!(reload["failed"], 1, "{state:#}");
+    assert_eq!(reload["error"], Value::Null, "{state:#}");
+    let new_pid = ready_game_pid(&world, &root);
+    assert_ne!(new_pid, old_pid);
+    assert_eq!(state["pid"], new_pid, "{state:#}");
+    assert!(!alive(old_pid));
+
+    assert!(regia_editor::launch::stop(&mut world));
+    let err = call(&mut world, "editor.launch_reload_code", json!({})).expect_err("stopped");
+    assert_eq!(code(&err), "launch_reload_not_running", "{err:?}");
+    drop(world);
+    std::fs::remove_dir_all(root).expect("cleanup");
+}
+
+/// Windows order (`stop_before_rebuild`, a running executable cannot be overwritten there): save,
+/// stop, then build; a failed build restarts the previous binary so the session goes on.
+#[test]
+fn code_reload_stop_before_rebuild_restarts_the_previous_binary_when_the_build_fails() {
+    let root = regia_test_utils::unique_temp_dir("launch-code-reload-win");
+    let project = project(&root);
+    let bin = fakes(&root, "", false);
+    let mut world = editor_world(&project, &bin);
+    world.resource_mut::<Launcher>().tools.stop_before_rebuild = Some(true);
+    let (agent_dir, first_pid) = launch_standalone_game(&mut world, &project, &root);
+
+    let old_game = serve_game_agent(
+        &agent_dir,
+        "old-token",
+        vec![Ok(json!({ "slot": "code-reload", "bytes": 3 }))],
+    );
+    std::fs::write(root.join("cargo-fail"), b"").expect("cargo-fail");
+    call(&mut world, "editor.launch_reload_code", json!({})).expect("reload_code");
+    // The previous binary restarts after the failed build and gets its state back.
+    assert!(
+        world.resource::<Launcher>().wait_for(
+            |s| s.pid.is_some_and(|pid| pid != first_pid) || !s.state.is_active(),
+            HANG_GUARD
+        ),
+        "the previous binary never restarted"
+    );
+    assert_eq!(
+        old_game.join().expect("old game"),
+        vec![("save.save".to_owned(), json!({ "slot": "code-reload" }))]
+    );
+    let restarted = serve_game_agent(
+        &agent_dir,
+        "restart-token",
+        vec![
+            Ok(json!({ "slot": "code-reload", "loaded": true })),
+            Ok(json!({ "slot": "code-reload", "deleted": true })),
+        ],
+    );
+    assert!(
+        wait_reload(&world, |r| r.failed == 1),
+        "the failed reload never ended"
+    );
+    assert_eq!(restarted.join().expect("restarted game").len(), 2);
+    let state = status(&mut world);
+    assert_eq!(state["state"], "running", "{state:#}");
+    let reload = &state["code_reload"];
+    assert_eq!(reload["reloads"], 0, "{state:#}");
+    assert_eq!(reload["carried"], true, "{state:#}");
+    assert!(
+        reload["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("cargo build failed")),
+        "{state:#}"
+    );
+    let second_pid = ready_game_pid(&world, &root);
+    assert!(alive(second_pid));
+    assert!(!alive(first_pid));
+    assert_eq!(
+        order(&root),
+        vec![
+            "cargo game-gone".to_owned(),
+            format!("start {first_pid}"),
+            "cargo game-gone".to_owned(),
+            format!("start {second_pid}"),
+        ],
+        "save and stop come before the build"
+    );
+
+    assert!(regia_editor::launch::stop(&mut world));
+    drop(world);
+    std::fs::remove_dir_all(root).expect("cleanup");
+}
+
+/// Android (spec 20 § 7 step 4): the reload packages the new APK while the app runs, force-stops
+/// the app, installs over it and starts it again with the launch's agent transport, and logcat
+/// follows the new app.
+#[test]
+fn code_reload_on_android_repackages_reinstalls_and_restarts_the_app() {
+    let root = regia_test_utils::unique_temp_dir("launch-code-reload-android");
+    let project = project(&root);
+    let bin = fakes(
+        &root,
+        "FAKE123\tdevice product:fake model:Fake_Phone device:fake transport_id:1",
+        false,
+    );
+    let mut world = editor_world(&project, &bin);
+    call(&mut world, "editor.launch", json!({ "target": "android" })).expect("launch");
+    assert!(
+        wait_line(&world, "fake logcat line two"),
+        "the launch ended early"
+    );
+    let first_logcat = read_pid(&root.join("logcat.pid"));
+    let before = argv(&root).len();
+
+    call(&mut world, "editor.launch_reload_code", json!({})).expect("reload_code");
+    assert!(wait_reload(&world, |r| r.reloads == 1), "the reload never ended");
+    // The new logcat child is spawned before the reload ends but writes its argv line and pid file
+    // on its own; its first output line (written after both) wakes the launcher's waiters.
+    let relogged = || {
+        argv(&root)[before..].iter().any(|c| c.contains("logcat --pid"))
+            && std::fs::read_to_string(root.join("logcat.pid"))
+                .ok()
+                .and_then(|pid| pid.trim().parse::<u32>().ok())
+                .is_some_and(|pid| pid != first_logcat)
+    };
+    assert!(
+        world
+            .resource::<Launcher>()
+            .wait_for(|s| relogged() || !s.state.is_active(), HANG_GUARD),
+        "the new logcat never started"
+    );
+    let state = status(&mut world);
+    assert_eq!(state["state"], "running", "{state:#}");
+    assert_eq!(
+        state["code_reload"]["carried"], false,
+        "no agent answered: {state:#}"
+    );
+    assert!(
+        state["agent"].is_string(),
+        "the transport is open again: {state:#}"
+    );
+    let calls: Vec<String> = argv(&root)[before..].to_vec();
+    let at = |needle: &str| {
+        calls
+            .iter()
+            .position(|c| c.contains(needle))
+            .unwrap_or_else(|| panic!("{needle} in {calls:#?}"))
+    };
+    let package = at("regia package --platform android");
+    let force_stop = at("shell am force-stop dev.regia.launchtest");
+    let install = at("install -r");
+    let start = at("shell am start -n dev.regia.launchtest/.RegiaActivity");
+    let logcat = calls
+        .iter()
+        .rposition(|c| c.contains("logcat --pid"))
+        .unwrap_or_else(|| panic!("logcat in {calls:#?}"));
+    assert!(
+        package < force_stop && force_stop < install && install < start && start < logcat,
+        "{calls:#?}"
+    );
+    let second_logcat = read_pid(&root.join("logcat.pid"));
+    assert_ne!(second_logcat, first_logcat);
+    assert!(!alive(first_logcat), "the old logcat still runs");
+
+    assert!(regia_editor::launch::stop(&mut world));
+    assert!(!alive(second_logcat));
+    drop(world);
+    std::fs::remove_dir_all(root).expect("cleanup");
+}
+
+/// Android reload uses the launch's agent transport to save before restarting and restore and
+/// delete the slot after restarting, reporting that the state was carried.
+#[test]
+fn code_reload_on_android_carries_state_through_the_launch_transport() {
+    let root = regia_test_utils::unique_temp_dir("launch-code-reload-android-state");
+    let project = project(&root);
+    let bin = fakes(&root, "A device", false);
+    let mut world = editor_world(&project, &bin);
+    let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let record = std::sync::Arc::clone(&calls);
+    world.resource_mut::<Launcher>().push_connector = Some(std::sync::Arc::new(move |dir: &Path| {
+        Ok(
+            Box::new(Recorder(std::sync::Arc::clone(&record), dir.to_path_buf()))
+                as Box<dyn regia_editor::launch::PushTransport>,
+        )
+    }));
+    call(&mut world, "editor.launch", json!({ "target": "android" })).expect("launch");
+    assert!(wait_line(&world, "fake logcat line two"));
+    call(&mut world, "editor.launch_reload_code", json!({})).expect("reload_code");
+    assert!(wait_reload(&world, |r| r.reloads + r.failed == 1));
+    let state = status(&mut world);
+    assert_eq!(state["state"], "running", "{state:#}");
+    assert_eq!(state["code_reload"]["carried"], true, "{state:#}");
+    assert_eq!(state["code_reload"]["reloads"], 1, "{state:#}");
+    assert_eq!(state["code_reload"]["failed"], 0, "{state:#}");
+    assert_eq!(state["code_reload"]["error"], Value::Null, "{state:#}");
+    let seen = calls.lock().expect("calls").clone();
+    assert_eq!(seen.len(), 3, "{seen:#?}");
+    for ((dir, method, params), expected) in seen.iter().zip(["save.save", "save.load", "save.delete"]) {
+        assert_eq!(method, expected);
+        assert_eq!(params, &json!({ "slot": "code-reload" }));
+        assert_eq!(dir, &seen[0].0, "one launch transport across the restart");
+    }
+    assert!(regia_editor::launch::stop(&mut world));
+    drop(world);
+    std::fs::remove_dir_all(root).expect("cleanup");
+}
+
+/// A failed reinstall ends the launch and records the failure in the reload counters as well as
+/// the launch error; the old logcat child is reaped.
+#[test]
+fn code_reload_android_install_failure_is_counted_and_reported() {
+    let root = regia_test_utils::unique_temp_dir("launch-code-reload-install-fail");
+    let project = project(&root);
+    let bin = fakes(&root, "A device", false);
+    let mut world = editor_world(&project, &bin);
+    world.resource_mut::<Launcher>().push_connector = Some(std::sync::Arc::new(|_: &Path| {
+        Err("no save transport in the reinstall-failure fixture".to_owned())
+    }));
+    call(&mut world, "editor.launch", json!({ "target": "android" })).expect("launch");
+    assert!(wait_line(&world, "fake logcat line two"));
+    let old_logcat = read_pid(&root.join("logcat.pid"));
+    std::fs::write(root.join("install-fail"), b"").expect("fail the next install");
+    call(&mut world, "editor.launch_reload_code", json!({})).expect("reload_code");
+    assert!(world.resource::<Launcher>().wait_for(
+        |status| {
+            status.state == regia_editor::launch::LaunchState::Failed
+                && status.code_reload.phase == regia_editor::launch::CodeReloadPhase::Idle
+        },
+        HANG_GUARD,
+    ));
+    let state = status(&mut world);
+    assert_eq!(state["error"]["code"], "launch_install_failed", "{state:#}");
+    assert_eq!(state["code_reload"]["reloads"], 0, "{state:#}");
+    assert_eq!(state["code_reload"]["failed"], 1, "{state:#}");
+    assert_eq!(
+        state["code_reload"]["error"], state["error"]["message"],
+        "{state:#}"
+    );
+    assert!(!alive(old_logcat));
     drop(world);
     std::fs::remove_dir_all(root).expect("cleanup");
 }

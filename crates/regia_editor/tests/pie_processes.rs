@@ -262,6 +262,48 @@ fn a_client_that_exits_with_code_70_is_reported_with_its_code_and_last_lines() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// ADR-13225: the launch bar's debug overlays reach every separate process as
+/// `REGIA_DEBUG_OVERLAYS`; without a choice the variable is not set.
+#[test]
+fn separate_processes_pass_the_launch_debug_overlays() {
+    use regia_editor::launch_overlays_ui::LaunchDebugOverlays;
+    use regia_framework::launch_overlays::LaunchOverlay;
+
+    let dir = project("pie-proc-overlays");
+    let mut app = edit_app(&dir);
+    let world = app.world_mut();
+    world.insert_resource(LaunchDebugOverlays {
+        overlays: vec![LaunchOverlay::Colliders, LaunchOverlay::Avoidance],
+    });
+    call(
+        world,
+        "editor.pie_net_config",
+        json!({ "mode": "dedicated", "clients": 1, "separate_processes": true }),
+    );
+    call(world, "editor.pie_net_run", json!({ "action": "start" }));
+    let state = wait_for(world, "the server and the client printed their env", |s| {
+        find(s, "[server]").is_some_and(|p| tail_has(p, "server pie mode"))
+            && find(s, "[client 0]").is_some_and(|p| tail_has(p, "client0 pie mode"))
+    });
+    for label in ["[server]", "[client 0]"] {
+        let p = process(&state, label);
+        assert!(tail_has(p, "overlays colliders,avoidance"), "{p:#}");
+    }
+    call(world, "editor.pie_net_run", json!({ "action": "stop" }));
+
+    // An empty choice sets no variable.
+    world.insert_resource(LaunchDebugOverlays::default());
+    call(world, "editor.pie_net_run", json!({ "action": "start" }));
+    let state = wait_for(world, "the client printed its env again", |s| {
+        find(s, "[client 0]").is_some_and(|p| tail_has(p, "client0 pie mode"))
+    });
+    let client = process(&state, "[client 0]");
+    assert!(tail_has(client, "overlays -"), "{client:#}");
+    assert!(!tail_has(client, "overlays colliders"), "{client:#}");
+    call(world, "editor.pie_net_run", json!({ "action": "stop" }));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Listen mode through play: starting play hosts the editor's PIE session on an ephemeral UDP port
 /// and two windowed client processes ("PIE client k") join it; ending play stops them. Dropping the
 /// resource (the editor exiting) kills a session that was never stopped.

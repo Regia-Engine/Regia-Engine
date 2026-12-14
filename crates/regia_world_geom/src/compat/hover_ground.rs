@@ -1,13 +1,4 @@
 // SPDX-License-Identifier: MPL-2.0
-// Portions copied from Direct Order 27 (ir-core/src/hover_ground.rs, commit e6c84ba6d, tag regia-absorb-2), ADR-8012.
-// Lines 1-214 (162 code, 163-214 its tests), mark: adapt (Stage A: unchanged). With it, at the same tag:
-// ir-sim/src/attitude.rs 108-111 (`ground_tilt`, as-is) and ir-sim/src/ruins.rs 79-100 (`crater`,
-// `height_delta`, as-is, in the fixture crater book).
-// Edits: module paths, doc comments (DO27 file, lane and engine names dropped, missing docs added); the
-// spec 121 § 4.2 seams (`HoverGroundBody` for the runtime entity, `GroundDelta` for the ruin book,
-// `TiltParams` for the three handling constants, `regia_detsim::math` for the trig, the source's
-// canonical `atan2` steps in `compat::source_math`); float min/max/clamp
-// through `regia_detsim::float::det_*` (ADR-8166).
 
 //! The hover-hull ground rules, one implementation for host and client.
 //!
@@ -27,10 +18,11 @@
 
 use regia_detsim::float::{det_clamp, det_max};
 use regia_detsim::math;
+use regia_phys_core::query::floor::{FloorKind, FloorQuery, GroundRule};
 
 use crate::compat::sampler::{FloorSurface, TerrainSampler, sample_floor};
 use crate::compat::source_math;
-use crate::compat::state::{TunnelsState, tunnels_arm_active};
+use crate::compat::state::{BODY_REACH_M, TunnelsState, passage_hold_xz, tunnels_arm_active};
 
 /// A change of floor under a body bigger than this in one tick is a ledge: the body keeps its height.
 pub const LEDGE_M: f32 = 0.75;
@@ -97,13 +89,46 @@ pub struct TiltParams {
     pub ledge_m: f32,
 }
 
+/// Floor Y under a body whose origin (a hull's hover point, a pilot's feet) is at `body_y`,
+/// dispatched through [`FloorQuery::floor_with_rule`] using `rule`.
+///
+/// With [`GroundRule::Layered`] when tunnels are armed, asks the layered column at the body's
+/// waist (`body_y + BODY_REACH_M`) and applies `ruins.height_delta` only on terrain floors. With
+/// [`GroundRule::RawGrid`] (or disarmed tunnels), reads the raw heightfield plus `ruins`.
+pub fn sample_move_floor_with_rule<N>(
+    terrain: Option<&TerrainSampler>,
+    tunnels: &TunnelsState<N>,
+    ruins: &impl GroundDelta,
+    x: f32,
+    z: f32,
+    body_y: f32,
+    rule: GroundRule,
+) -> f32 {
+    let effective_rule = if tunnels_arm_active(tunnels.enabled, tunnels.mesh.as_ref()) {
+        rule
+    } else {
+        GroundRule::RawGrid
+    };
+    match tunnels
+        .floor_query(terrain)
+        .floor_with_rule([x, z], body_y + BODY_REACH_M, effective_rule)
+    {
+        Some(sample) => match sample.kind {
+            FloorKind::Terrain | FloorKind::Recovered => sample.y + ruins.height_delta(x, z),
+            FloorKind::Surface | FloorKind::Support | FloorKind::Body => sample.y,
+        },
+        None => {
+            sample_floor(terrain, x, z, body_y, FloorSurface::Heightfield).point[1] + ruins.height_delta(x, z)
+        }
+    }
+}
+
 /// Floor Y under a body whose origin (a hull's hover point, a pilot's feet) is at `body_y`, for host
 /// movement and client prediction.
 ///
-/// T3: the one surface query, asked at the body's waist ([`TunnelsState::move_floor`]). Flag off or
-/// no mesh: the heightfield, bit-identical to `sample_floor`. No last floor goes in: the answer is a
-/// pure function of where the body is. Craters deform the terrain layer only, so a crater on the
-/// canyon floor does not dip the tube under it.
+/// Routed through [`sample_move_floor_with_rule`] with [`GroundRule::Layered`] (which falls back
+/// to [`GroundRule::RawGrid`] when tunnels are disarmed), keeping every bit unchanged. Craters
+/// deform the terrain layer only, so a crater on the canyon floor does not dip the tube under it.
 ///
 /// Lives here so the predictor samples exactly the floor the host judges a hull against.
 pub fn sample_move_floor<N>(
@@ -114,15 +139,7 @@ pub fn sample_move_floor<N>(
     z: f32,
     body_y: f32,
 ) -> f32 {
-    if tunnels_arm_active(tunnels.enabled, tunnels.mesh.as_ref()) {
-        let floor = tunnels.move_floor(terrain, x, z, body_y);
-        match floor.surface {
-            FloorSurface::Heightfield => floor.point[1] + ruins.height_delta(x, z),
-            FloorSurface::TunnelFloor => floor.point[1],
-        }
-    } else {
-        sample_floor(terrain, x, z, body_y, FloorSurface::Heightfield).point[1] + ruins.height_delta(x, z)
-    }
+    sample_move_floor_with_rule(terrain, tunnels, ruins, x, z, body_y, GroundRule::Layered)
 }
 
 /// One ground step for a hull the hover chain moved this tick: the rules the host's ground pass
@@ -172,6 +189,110 @@ pub fn ground_hover_hull<N>(
         position[2] = last[2];
         entity.set_position(position);
         entity.stop_horizontal();
+    }
+    if (floor_y - prev_floor).abs() > LEDGE_M {
+        // The ledge rule on any map. Re-grounding at the old altitude once carried a hull 11 m up
+        // the far wall of a shaft in one tick (68 m over the pit floor). The body keeps its world
+        // height and falls (or is lifted by a floor over it), as the hover step does with ground
+        // that drops away.
+        let lifted = det_max(hint_y - floor_y, 0.0);
+        entity.set_altitude(lifted);
+        entity.set_prev_terrain(Some(floor_y));
+        if lifted == 0.0 {
+            entity.set_vertical_vel(det_max(entity.vertical_vel(), 0.0));
+        }
+        let mut position = entity.position();
+        position[1] = floor_y + lifted;
+        entity.set_position(position);
+    } else {
+        let mut position = entity.position();
+        position[1] = floor_y + entity.altitude();
+        entity.set_position(position);
+    }
+    if !on_foot {
+        let (pitch, roll) = ground_tilt_under(entity, floor_y, terrain, tunnels, ruins, tilt);
+        entity.set_ground_tilt(pitch, roll);
+    }
+    floor_y
+}
+
+/// The passage-mouth hold of [`ground_hover_hull_held`]: the hull's collision radius and the widest
+/// passage the host's maps author, both host values passed in (never engine constants). Both obey
+/// the size contract of [`crate::compat::state::validate_hull_size`]; a pair outside it acts as a
+/// hull that never fits.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PassageHold {
+    /// The hull's collision disc radius, metres: finite and positive.
+    pub radius_m: f32,
+    /// The widest passage a hull may enter, metres: finite and non-negative
+    /// ([`crate::compat::state::hull_fits_passage`]).
+    pub passage_max_m: f32,
+}
+
+/// One ground step with the passage-mouth hold ([`PassageHold`]): [`ground_hover_hull`] with one
+/// rule more. After the wall rule and before the ledge rule, a hull too wide for the passage
+/// ([`crate::compat::state::hull_fits_passage`]) whose position is over a tunnel floor goes back to
+/// `last_pos` in plan (its current position on a first tick), loses its horizontal speed and is
+/// grounded on the floor there: it stops at the mouth instead of being dragged in. `hold: None` runs
+/// the same statements as [`ground_hover_hull`]; so does a hull that fits, a body on foot or a world
+/// with the tunnels off. The two steps are kept one text apart: the held step is this step with the
+/// hold block inserted, and a test pins that.
+pub fn ground_hover_hull_held<N>(
+    entity: &mut impl HoverGroundBody,
+    last_pos: Option<[f32; 3]>,
+    terrain: Option<&TerrainSampler>,
+    tunnels: &TunnelsState<N>,
+    ruins: &impl GroundDelta,
+    tilt: &TiltParams,
+    hold: Option<PassageHold>,
+) -> f32 {
+    let on_foot = entity.on_foot();
+    let hint_y = entity.position()[1];
+    let altitude = entity.altitude();
+    let prev_floor = hint_y - altitude;
+    let mut floor_y = sample_move_floor(
+        terrain,
+        tunnels,
+        ruins,
+        entity.position()[0],
+        entity.position()[2],
+        hint_y,
+    );
+    // The wall rule: a hull whose body meets a face rising over HULL_WALL_M stops against it.
+    if !on_foot
+        && floor_y - hint_y > HULL_WALL_M
+        && let Some(last) = last_pos
+    {
+        floor_y = sample_move_floor(terrain, tunnels, ruins, last[0], last[2], hint_y);
+        let mut position = entity.position();
+        position[0] = last[0];
+        position[2] = last[2];
+        entity.set_position(position);
+        entity.stop_horizontal();
+    }
+    // The passage-mouth hold: a hull wider than the widest passage never enters a tunnel floor.
+    if let Some(hold) = hold
+        && !on_foot
+        && tunnels_arm_active(tunnels.enabled, tunnels.mesh.as_ref())
+    {
+        let pos = entity.position();
+        let on_tunnel = tunnels.move_floor(terrain, pos[0], pos[2], hint_y).surface
+            == crate::compat::sampler::FloorSurface::TunnelFloor;
+        let last_xz = last_pos.map(|p| [p[0], p[2]]);
+        if let Some(held) = passage_hold_xz(
+            hold.radius_m,
+            hold.passage_max_m,
+            on_tunnel,
+            [pos[0], pos[2]],
+            last_xz,
+        ) {
+            let mut position = pos;
+            position[0] = held[0];
+            position[2] = held[1];
+            entity.set_position(position);
+            entity.stop_horizontal();
+            floor_y = sample_move_floor(terrain, tunnels, ruins, held[0], held[1], hint_y);
+        }
     }
     if (floor_y - prev_floor).abs() > LEDGE_M {
         // The ledge rule on any map. Re-grounding at the old altitude once carried a hull 11 m up
@@ -321,7 +442,7 @@ impl GroundDelta for CraterBook {
 mod tests {
     #![expect(
         clippy::disallowed_methods,
-        reason = "test reference values; DO27's asserts are kept as copied (ADR-8167)"
+        reason = "test reference values; the asserts are kept bit for bit (ADR-8167)"
     )]
     use super::*;
     use crate::compat::sampler::HeightGrid;

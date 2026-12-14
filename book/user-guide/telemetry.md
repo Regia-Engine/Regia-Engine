@@ -46,7 +46,7 @@ with no setup.
 | `TelemetryOptions::level = Verbose` (default) | Everything below. |
 | `TelemetryOptions::level = Normal` | The session header, summaries and warnings/errors only. Hitches under 250 ms and boot events are not emitted. |
 | `TelemetryLevel::Ship` (v0.5.1) | What `Normal` emits, safe to upload from a player build: see [Ship level](#ship-level). |
-| `REGIA_TELEMETRY=off\|normal\|verbose\|ship` | Overrides `enabled` and `level` at startup. With `ship`, the engine's own JSON log (`REGIA_JSON_LOG`) is filtered at `Ship` too. |
+| `REGIA_TELEMETRY=off\|normal\|verbose\|ship` | Overrides `enabled` and `level` at startup. For `normal`, `verbose`, and `ship`, the engine's own JSON log (`REGIA_JSON_LOG`) is filtered at the same level (`JsonLayerOptions::with_env`). |
 | `JsonLayerOptions::level` | The same `Normal`/`Verbose`/`Ship` filter, applied by the JSON writer to every event it receives (the game's own included). |
 
 To change the options, add `TelemetryPlugin { options }` before `DefaultPlugins`, or replace
@@ -91,8 +91,8 @@ device ids, driver, features, limits, fallbacks, monitors, window, `settings_ron
 - `regia::boot` is not written (as at `Normal`).
 - `regia::problems` carries `[{code}]`, without the message text.
 - Warnings and errors (`regia::gpu_error`, `regia::surface`, `regia::stream` and the game's own)
-  are written as at `Normal`. Their text has the home folder scrubbed (see below). It can still
-  name assets by their project path.
+  carry a safe diagnostic `code` (and numeric/boolean fields), dropping free-text messages and
+  project-relative asset paths (`assets/...`) at `Ship` (ADR-11557).
 
 **`summary.json`.** `system` and `display` come from the Ship header: `system.os` is
 `<family> <arch>`, `ram_gb` and `vram_gb` are tiers, `vendor` is the family. `cpu`,

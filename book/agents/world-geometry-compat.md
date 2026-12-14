@@ -16,8 +16,8 @@ ground, blockers and ground edits) comes later behind the `stage_b` feature, and
 | `compat::mesh` | `TunnelCollisionMesh` (`new`, `welded`, `with_layer`, `support_floors`, `floors_at`, `sample_floor_at`, `ceiling_above`, `segment_blocker`, `is_portal_at`, ...), `MeshLayers`, `clamp_altitude_under_ceiling`, `separate_disc_from_walls`, `separate_disc_from_walls_band`, `TunnelNavOverlay` | The triangle mesh with its 16 m XZ index and its support floors (trim left out, welded to the ground); the ceiling clamp; the disc wall push; the deck-aware nav overlay |
 | `compat::surface` | `column`, `Column` (`spans`, `span_at`, `highest_mesh_span`), `Span`, `surface_under`, `ceiling_over`, `BODY_REACH_M`, `MAX_SPANS`, `WELD_M`, `TRIM_M`, `TRIM_WIDTH_M` | The one "what is under me, what is over me" query: the free spans of a column, bottom up, and the span a point is in |
 | `compat::ground` | `query_ground`, `sample_floor_with_tunnels`, `SampleFloorTunnels`, `GroundSupport`, `STEP_BOUND_MM`, `step_ok`, `HoleMask` | The query as one call (`column(..).span_at(y)`), and the floor a placed body gets: a tunnel floor with room for the hull, else the heightfield |
-| `compat::state` | `TunnelsState<N = ()>` (`support`, `body_support`, `move_floor`, `place_floor`, `nearest_floor`, `confine`, `underground`, `below_ground_at`, `rock_between`, `rock_hidden`, `rock_hidden_lit`, `separate_from_walls`, `clamp_altitude`, `next_waypoint`, `depth_at`, the camera's `camera_floor`, `mesh_spans`, `camera_clip`), `TunnelNavBake`, `NoNavBake`, `sample_place_floor`, `nav_floor_y`, `floor_with_skylight_prop` | The sim's tunnel arm: the flag, every body's floor and lid, the walls that confine it, the rock between two points, the nav overlay; the host's navmesh plugs in through `TunnelNavBake` |
-| `compat::hover_ground` | `sample_move_floor`, `ground_hover_hull`, `ground_tilt_under`, `ground_tilt_at`, `ground_tilt`, `HoverGroundBody`, `GroundDelta`, `NoGroundDelta`, `TiltParams`, `LEDGE_M`, `HULL_WALL_M` | The hover-hull ground rules (wall rule, ledge rule, ground tilt), one implementation for host and client; the host's body, crater book and tilt tuning come in through the three seams |
+| `compat::state` | `TunnelsState<N = ()>` (`support`, `body_support`, `move_floor`, `place_floor`, `nearest_floor`, `confine`, `confine_passage`, `underground`, `below_ground_at`, `rock_between`, `rock_hidden`, `rock_hidden_lit`, `separate_from_walls`, `clamp_altitude`, `next_waypoint`, `depth_at`, the camera's `camera_floor`, `mesh_spans`, `camera_clip`), `TunnelNavBake`, `NoNavBake`, `sample_place_floor`, `nav_floor_y`, `floor_with_skylight_prop`, `hull_fits_passage`, `passage_hold_xz`, `validate_hull_size`, `HullSizeErrorKind` | The sim's tunnel arm: the flag, every body's floor and lid, the walls that confine it, the passage-mouth hold for a hull too wide for the passage, the rock between two points, the nav overlay; the host's navmesh plugs in through `TunnelNavBake` |
+| `compat::hover_ground` | `sample_move_floor`, `ground_hover_hull`, `ground_hover_hull_held`, `PassageHold`, `ground_tilt_under`, `ground_tilt_at`, `ground_tilt`, `HoverGroundBody`, `GroundDelta`, `NoGroundDelta`, `TiltParams`, `LEDGE_M`, `HULL_WALL_M` | The hover-hull ground rules (wall rule, ledge rule, ground tilt), one implementation for host and client, and the same step with the passage-mouth hold; the host's body, crater book and tilt tuning come in through the three seams |
 | `compat::sense` | `hear_range_m`, `satellite_shows`, `can_salvage`, `InsideStructure`, `may_build_inside`, `UNDERGROUND_HEAR_MULT` | Who hears, sees and takes what underground |
 | `compat::sampler`, `compat::terrain_patch` | `HeightGrid`, `TerrainSampler` (`shaft_at`), `FloorSample`, `FloorSurface`, `TerrainPatch` | The heightfield the query reads (5 m cells, `i / n` index: the Stage A convention) |
 | `compat::pack` | `parse_tunnels`, `load_tunnels_file`, `load_tunnels`, `TunnelsFile`, `tunnel_mouth_issues`, `MouthCheckMap`, `baked_holes` | The baked tunnel file (`do27-tunnels/1`), the runtime loader and the mouth checks |
@@ -204,6 +204,10 @@ source sim used, with its arithmetic unchanged:
   or a box top within one step up or 0.55 m down. `pilot_floor_y` is the floor a walker stands on: the grid deck,
   the skylight rubble prop (`compat::state::floor_with_skylight_prop`), the host's building floors and its box
   tops within one step.
+- **A hull's box.** `push_out_of_hull_box(feet_xz, center, yaw, half, radius)` stops a walker capsule off a
+  large hull's box in the hull's own frame (`half[0]` across, `half[1]` nose to tail), a whole stand-off
+  `radius + PILOT_SKIN_M` off the nearest face or corner. A disc around a hull much longer than wide would hold
+  the walker far out past its flanks. See [Passage-mouth hold and hull-box push-out](#passage-mouth-hold-and-hull-box-push-out).
 
 The game data is the host's (spec 121 § 4.2):
 
@@ -219,6 +223,78 @@ The game data is the host's (spec 121 § 4.2):
 Every float `min`, `max` and `clamp` goes through `regia_detsim::float::det_*` and every `sqrt`, `sin` and `cos`
 through `regia_detsim::math`; `tests/mesh_bits.rs` `onfoot_bit_table_is_pinned_on_every_arch` pins the stamped
 grid, `resolve_feet`, `slide_move` and `pilot_floor_y` over a fixed walk on the gallery and the Switchbacks fixture.
+
+## Passage-mouth hold and hull-box push-out
+
+Two rules a host opts into (ADR-14255, ADR-14351). Both take the hull's size from the host: the engine has no
+default for it (the tests use a widest passage of 22 m and hull radii of 3.9, 25.5 and 33 m as fixture values).
+
+**The hold.** A hover hull wider than the widest passage of the host's maps must not enter a tunnel. Confined
+like a hull that fits, its disc was clamped to 6 m and its centre pushed into the rock.
+
+| Item | What it does |
+|---|---|
+| `compat::state::hull_fits_passage(radius, passage_max_m)` | `true` when the hull's diameter (`radius * 2.0`) is no wider than the passage. |
+| `compat::state::passage_hold_xz(radius, passage_max_m, on_passage_floor, pos_xz, last_xz)` | `None` when the hull fits or stands on open ground. Otherwise `Some` of the position to hold: the last plan position, or the current one on a first tick (`last_xz: None`), so the hull is never dragged further in. |
+| `TunnelsState::confine_passage(terrain, pos, floor_y, radius, passage_max_m)` | `TunnelsState::confine` with a passage size: `None` for a hull that does not fit (unconfined; the caller holds it with `passage_hold_xz`), otherwise exactly what `confine` returns. |
+| `compat::hover_ground::ground_hover_hull_held(entity, last_pos, terrain, tunnels, ruins, tilt, hold)` | The ground step with the hold. With `hold: Some(PassageHold { radius_m, passage_max_m })`, between the wall rule and the ledge rule, a hull that does not fit and stands over a tunnel floor goes back to `last_pos` in plan, loses its horizontal speed and is grounded on the floor there. `hold: None` runs the plain step. Bodies on foot and a world with the tunnels off are never held. |
+
+**The input contract.** A size that is not a usable length is treated as a hull too wide for every passage,
+so it is never dragged into a tunnel, and a hull box that is not usable never pushes a walker.
+
+| Rule | Broken | `HullSizeErrorKind::code()` |
+|---|---|---|
+| The radius, the widest passage, and for the box every centre component, the yaw and both half extents are finite | a NaN or an infinity | `not_finite` |
+| The hull radius is positive | zero or negative | `radius_not_positive` |
+| A half extent, or the widest passage, is non-negative (a passage of width 0 admits no hull) | negative | `negative_size` |
+
+In the tick functions the contract is a clamp: `hull_fits_passage` is `false`, `passage_hold_xz` holds,
+`confine_passage` returns `None`, and `push_out_of_hull_box` returns the feet as they are (a non-finite
+component of the feet is replaced by the hull centre's, then by zero). `push_out_of_hull_box` also returns the
+feet when its arithmetic leaves the `f32` range, so its result is always finite. To name the broken rule a host
+calls `compat::state::validate_hull_size(radius, passage_max_m)` or
+`compat::onfoot::validate_hull_box(center, yaw, half, radius)` when a hull's size or shape is loaded, never
+per tick: `Ok(())`, or the first kind broken in the order of the table above. The contract stands on the new
+entry points only: `confine` and `ground_hover_hull` read their arguments as they always did.
+
+**The push-out at any distance.** The push is the offset from the box's closest point, taken to the whole
+stand-off however small the offset is: a capsule 2^-22 m off a unit box's face (radius 0.5) ends at 1.54 m from
+the box's centre line, past the face widened by the radius (1.5 m). An offset of exactly zero, or one whose
+squared length underflows to zero, leaves through the nearest face (`+X` or `+Z` on a centre line), as feet
+inside the box do. Feet already clear of the box come back unchanged.
+
+**The old routes run their own code.** `confine` is the body it had before the passage fit and `confine_passage`
+is one fit test in front of that call; `ground_hover_hull` is the body it had before the hold and
+`ground_hover_hull_held` is that body with the hold block inserted. Neither old route holds an `Option` of the
+new rules, so its output cannot move: `stage_a_bit_table_is_pinned_on_every_arch` pins it. A test reads the two
+source files and fails when an old route names a new rule, or when the held step minus its hold block is not
+the old step.
+
+For nonzero subnormal squared offsets, the hull-box helper first scales the offset by its
+largest absolute component before measuring its length (ADR-14466). This preserves a full
+stand-off without moving capsules that are already clear. A squared offset that rounds to zero
+still uses the nearest-face fallback. The exact f32 operation order is documented on
+`push_out_of_hull_box`.
+
+Checks (`cargo test -p regia_world_geom --test passage_hold`):
+
+- `passage_sizes_outside_the_contract_never_fit`, `validate_hull_size_names_the_first_broken_rule_in_order`,
+  `validate_hull_box_names_the_first_broken_rule_in_order`: the contract and its codes.
+- `push_out_of_hull_box_takes_a_capsule_a_hair_off_a_face_to_the_whole_stand_off`,
+  `push_out_of_hull_box_clears_face_corner_and_unmeasurable_points`,
+  `push_out_of_hull_box_clears_the_faces_and_corners_of_a_turned_hull`: the exact inputs above, every face,
+  corners, turned hulls and an offset too small to measure.
+- `push_out_of_hull_box_clears_nonzero_subnormal_squared_offsets`: signed face clearance,
+  unchanged tiny capsules already clear, and radial corner pushes.
+- `function_body_stops_at_the_methods_closing_brace`: the source test isolates each method.
+- `push_out_of_hull_box_leaves_every_capsule_clear_of_the_box`: 100 000 seeded capsules against an `f64`
+  clearance oracle that shares no code with the push.
+- `push_out_of_hull_box_is_finite_for_every_bit_pattern`,
+  `push_out_of_hull_box_refuses_invalid_inputs_and_never_makes_a_nan`: no NaN or infinity comes out.
+- `the_old_routes_run_their_own_code`, `a_hull_that_fits_takes_the_unheld_step_bit_for_bit`,
+  `ground_hover_hull_without_a_hold_is_unchanged`, `confine_keeps_its_radius_clamp`.
+- `passage_hold_stops_a_too_wide_hull_at_the_mouth`, `confine_passage_leaves_a_too_wide_hull_unconfined_and_confines_one_that_fits`,
+  and the seeded comparisons against reference copies of the arithmetic (100 000 inputs each).
 
 ## Proving a swap
 
@@ -237,7 +313,7 @@ swap is checked against. A failure is a moved bit or a blocked route. The counts
 | `stage_a_layers_hold_on_the_canyon_fixture` | Same XZ window under `(-407.8, 72.4)`. The tube body is underground every tick, stays under the lid (`tube floor + 12 m`) and above the floor, hop at most 0.05 m. The canyon body, placed on the heightfield with no tunnel hint, is never underground and stays above that lid. |
 | `stage_a_bits_are_the_same_with_and_without_stage_b` | `tests/fixtures/stage_a_bits.ron` matches a live recompute of the mesh, query and on-foot tables. The fold of those words with `QUERY_BITS_VERSION` and the navmesh ids is `0x9678bcc22e3e02c7` (`QUERY_BITS_VERSION` 7). The test builds the crate with and without `--features stage_b` (the feature is empty) and compares. Child builds use a sibling of `CARGO_TARGET_DIR`. |
 | `stage_a_mouth_hop_at_full_speed_le_5cm_per_tick` | Mouth and passage hops at most 0.05 m (measured about 0.001 m). The meter is `tests/support/hop_meter.rs` (`HOP_LIMIT_M` 0.05, 17 samples, ten halvings), shared with the layer test and later rows. |
-| `gallery_floor`, `mesh_bits`, `t3_vectors`, `onfoot_grid`, `det_tunnel_nav` | The W-01..W-04 pins. Unchanged by this change. |
+| `compat_contract` (C6 gallery floor), `mesh_bits`, `t3_vectors`, `onfoot_grid`, `det_tunnel_nav` | The W-01..W-04 pins. Unchanged by this change. |
 
 `stage_b` is an empty feature. Nothing in `compat` is `cfg`-gated on it. A later Stage B change that moves a pinned word bumps `QUERY_BITS_VERSION` in the same commit (spec 121 § 14 rules 1-2).
 
@@ -264,13 +340,15 @@ The swap is not done until those match.
 ## Agent protocol
 
 No method yet: the crate holds no engine or ECS state, so there is nothing for an agent to query at
-runtime. Work item W-28 adds the `terrain.*` geometry methods with Stage B (spec 121 § 12). An agent checks Stage
-A with the crate's tests:
+runtime. The passage-mouth hold, the hull-box push-out and their input contract are host-called functions in
+the same case: they add no agent method, and what a host reports from them is the codes under
+[Errors](#errors). Work item W-28 adds the `terrain.*` geometry methods with Stage B (spec 121 § 12). An agent
+checks Stage A with the crate's tests:
 
 ```text
 cargo test -p regia_world_geom
   compat::layout::tests::switchbacks_mesh_is_byte_identical_from_the_baked_description
-  tests/gallery_floor.rs (5 tests)
+  tests/compat_contract/gallery_floor.rs (5 `gallery_floor_*` tests, compat contract C6)
   tests/runtime_loader.rs::the_runtime_loader_arms_every_map_byte_identically
   tests/runtime_loader.rs::a_baked_file_with_a_far_coordinate_is_refused
   tests/mesh_bits.rs::fixture_meshes_hash_to_the_pinned_bits_on_every_arch (mesh, holes, queries; every arch)
@@ -278,6 +356,7 @@ cargo test -p regia_world_geom
   tests/t3_vectors.rs::t3_vectors_match_the_compat_query (the four T3 vector files)
   tests/stage_a_hop.rs::stage_a_mouth_hop_at_full_speed_le_5cm_per_tick (0.001 m; the bar is 0.05 m)
   tests/hover_ground_seams.rs (the body accessors, the crater on the ground only)
+  tests/passage_hold.rs (the passage-mouth hold, the hull-box push-out and their input contract)
   tests/tunnels_switchbacks.rs::switchbacks_baked_file_builds_the_byte_identical_sim
   tests/onfoot_grid.rs (span-cap report, the 0.30 m drawn-floor drop, the skylight prop)
   tests/mesh_bits.rs::onfoot_bit_table_is_pinned_on_every_arch (the on-foot grid and walk; every arch)
@@ -294,6 +373,11 @@ cargo xtask det-scan --json
 sampled`, `non-finite number (NaN)`, `truncated JSON`, `tunnels.json sampled.passages[0].samples[3].p: ... m is
 outside the map`, `tunnels.json sampled.passages[0].covered has 9 entries for 10 segments`). `tunnel_mouth_issues` returns `MapIssue` rows with
 the check names `tunnel_mouth`, `inside_map`, `on_heightfield` and `unique_id`.
+
+`validate_hull_size` and `validate_hull_box` return `HullSizeErrorKind`; no agent method returns it. Its
+`code()` is `not_finite` (a NaN or infinite radius, widest passage, box centre component, yaw or half extent),
+`radius_not_positive` (a zero or negative hull radius) or `negative_size` (a negative half extent or widest
+passage).
 
 ## Rerunning the original tunnel text pin
 

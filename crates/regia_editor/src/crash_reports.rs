@@ -96,7 +96,7 @@ pub fn default_log_dir() -> PathBuf {
     user_data_base().join("logs")
 }
 
-fn user_data_base() -> PathBuf {
+pub(crate) fn user_data_base() -> PathBuf {
     #[cfg(not(target_os = "android"))]
     {
         regia_platform::paths::user_dir().unwrap_or_else(|| std::env::temp_dir().join("regia-editor"))

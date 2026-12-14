@@ -421,7 +421,7 @@ files use `regia_test_utils::unique_temp_dir`. No golden images.
   `Breadcrumbs::note_resumed` on every `Resumed` (ADR-5640; before it nothing called it). Trace files go to the external files directory;
   agents reach the device through `adb forward`. Native crash capture is a no-op on Android today; nothing here
   depends on it.
-- **macOS** (testing only): same core path; do not gate on it.
+- **macOS** (a shipping platform, ADR-8821; `crates/regia_platform/src/platform/macos.rs`): same core path; the Mac pass gates (ADR-8821 item 6).
 - **Native crashes** (Linux, Windows): the ring is plain data in static memory and is therefore inside the
   minidump; a reader in `cargo xtask minidump` is a follow-up (§ 11). No signal handler touches the ring.
 - No new dependency (`lz4_flex` and `png` are already in the workspace; CRC is hand-written).
@@ -449,6 +449,8 @@ the total exceeds 0.05 ms the Mobile Low default becomes off. `BreadcrumbConfig.
 settings, and the play-class methods change them in dev builds.
 
 ## 11. Out of scope and follow-ups
+
+Each row below is parked under O-SPECOUT (ADR-10625) unless it names a lane or says it is built:
 
 - Vendor post-mortem SDKs and GPU dump files (a separate ADR if wanted; licences differ per vendor).
 - Fault-address resolution against live and recently freed allocations (needs a resource-lifetime tracker).
@@ -571,10 +573,9 @@ URLs were transcribed from the external set.
   compile interns no node ids (the frame path does not run through `RenderGraph`, so plugin graph nodes appear
   only under their caller's scope); there is no `TracePlugin` and no `--record-trace` launch argument (hosts
   call `trace::configure` / `recorder().start`); the default trace folder is the relative `profiling` directory
-  on every platform (the Android external files directory is the host's to configure); `gpu-breadcrumbs` and
-  `regiatrace` are not registered with `cargo xtask check-formats` (§ 4.4); test 20 (destroy injection end to
-  end) has no automated test (test 9 with a running recording is `regia_telemetry/tests/trace_output_invariance.rs`);
-  tests 19 and 21 count allocations and list writes but not atomic stores.
+  on every platform (the Android external files directory is the host's to configure). The `check-formats`
+  registration, test 20 and the atomic-store counts of tests 19 and 21 were built later (ADR-9070, ADR-11077;
+  see "As built (ADR-11077)" below).
 - **Agent surface (§ 5).** `AgentPlugin` installs every method but `render.fault_inject`;
   `telemetry.screenshot_mark` is a deferred method; `render.fault_inject` takes `pass` (scripted loss inside a
   named pass, `unknown_pass` when it has not run).
@@ -586,3 +587,21 @@ URLs were transcribed from the external set.
   launch for `--record-trace[=<name>]`, `REGIA_RECORD_TRACE`, or on Android a `record-trace` file in the internal
   files directory, moves the trace folder to `<external files dir>/profiling` on Android
   (`trace::default_trace_dir`), and stops a running recording in the clean exit.
+- **As built (ADR-11077).** `gpu-breadcrumbs` and `regiatrace` are `cargo xtask check-formats` rows (§ 4.4,
+  registered with ADR-9070: `LiveFormat` rows, `format-hashes.ron`, corpus fixtures, fuzz targets). Test 20 is
+  `crates/regia/tests/breadcrumb_test_20_destroy_injection.rs`: a running app renders a fixed number of frames, the test
+  arms `breadcrumbs::fault::arm(Fault { kind: FaultKind::Destroy(device), at_frame })` a few frames ahead (the call
+  `render.fault_inject { mode: "destroy" }` makes), and the child process takes the loss path; the parent checks exit
+  code 3, one bundle whose `gpu_breadcrumbs.json` has level `recorded` or better and `lost.frame` equal to the armed
+  frame. Tests 19 and 21 (`regia_render/tests/breadcrumbs_cost.rs`) also count atomic stores:
+  `breadcrumbs::thread_atomic_stores` (`test-hooks` builds) counts every atomic write the module issues on the
+  calling thread (one per `store` or read-modify-write, two per mutex acquisition), so the store counter lives in the
+  breadcrumb code rather than in `ScriptedProgress` (the marker path never reaches the progress source). The
+  instance path `Breadcrumbs::pass` takes the name-table lock on each open (2 stores, within the budget); the cached
+  frame path stores nothing.
+- **Test-20 callback delivery (ADR-11159, ADR-11564).** The harness renders through `begin_offscreen` without pixel
+  readback and waits for each submitted frame to settle via `device.wait_idle()` before the app update. A
+  screenshot map on an already destroyed device would instead raise a validation panic before loss delivery, and a
+  non-blocking poll can return before loaded lavapipe completes the armed frame's submission and delivers the loss
+  callback. The real destroy callback, fixed-step bound, exit code 3, exact-one-bundle assertion and
+  armed-frame/evidence assertions remain unchanged.

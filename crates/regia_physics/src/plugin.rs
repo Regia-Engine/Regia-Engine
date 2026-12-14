@@ -5,10 +5,12 @@
 //! | Schedule | System | Purpose |
 //! |---|---|---|
 //! | `FixedUpdate` | `sync_parked` → `sync_removed` → … → `flush_physics_events` | The sync chain of `specs/15` § 1 (see [`crate::step`]) |
-//! | `PostUpdate` | `init_debris_spawn_times` → `despawn_expired_debris` → `enforce_body_budget` | M14 debris lifecycle |
+//! | `PostUpdate/PhysicsPostUpdateWriters` | `init_debris_spawn_times` → `despawn_expired_debris` → `enforce_body_budget` | M14 debris lifecycle |
 //! | `PostUpdate/PhysicsSync` | `interpolate_transforms` | Fixed-step pose interpolation |
 //! | `PreUpdate` | `attach_authored_colliders` | Colliders from cooked `collision_*` proxies ([`crate::authored_collision`]) |
 //! | `PreUpdate` | `attach_mesh_colliders` | Triangle-mesh colliders from mesh assets ([`crate::mesh_collider`]) |
+//! | `PreUpdate` | `apply_step_policy` | [`PhysicsSettings::step_policy`] into `FixedTime` before the frame's steps |
+//! | `Last` | `close_physics_event_frame` | Rolls the frame's event count into `PhysicsStats::events_last_frame` |
 //!
 //! Collision layers come from `config/physics.ron` when the project inserts a
 //! [`PhysicsLayers`](crate::layers::PhysicsLayers) resource loaded with
@@ -23,7 +25,9 @@ use crate::components::{
     CombineRule, DebrisTag, ExternalForce, ExternalImpulse, Joint, JointKind, JointMotorConfig,
     JointNoContacts, LockedAxes, Mass, NoInterpolation, RigidBody, ShapeAxis, Teleport, Velocity,
 };
-use crate::events::{CollisionEnded, CollisionStarted, ContactForce, JointBroken, TriggerEnter, TriggerExit};
+use crate::events::{
+    CollisionEnded, CollisionStarted, ContactForce, JointBroken, PhysicsEvent, TriggerEnter, TriggerExit,
+};
 use crate::joints::{check_joint_breaks, sync_joints};
 use crate::step::{
     flush_physics_events, record_body_handle_removal, record_body_removal, record_collider_handle_removal,
@@ -55,6 +59,18 @@ use regia_scene::streaming::StreamSet;
 /// (plugin absent): ordering against it is then a no-op.
 #[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PhysicsStep;
+
+/// System set in `PostUpdate` containing every `regia_physics` system that mutates
+/// [`PhysicsWorld`] (the M14 debris lifecycle: [`despawn_expired_debris`] and
+/// [`enforce_body_budget`], preceded by [`init_debris_spawn_times`]).
+///
+/// Ordered before [`PostUpdateSet::AnimationApply`] so `PostUpdate` readers that publish a
+/// shared [`PhysicsWorld`] pointer for animation (ADR-8388, ADR-13676) can order
+/// `.after(PhysicsPostUpdateWriters)` instead of naming individual debris systems. Any host or
+/// framework `PostUpdate` system that takes `ResMut<PhysicsWorld>` should join this set so it
+/// finishes before the probe window opens.
+#[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PhysicsPostUpdateWriters;
 
 /// The physics plugin (specs/15). The step runs in `FixedUpdate` at `FixedTime::hz`; add
 /// this plugin after the scene plugin so `LevelSettings` gravity is available.
@@ -153,6 +169,10 @@ impl Plugin for PhysicsPlugin {
             .add_message::<TriggerExit>()
             .add_message::<ContactForce>()
             .add_message::<JointBroken>()
+            .add_message::<PhysicsEvent>()
+            .add_message::<crate::events::BodySlept>()
+            .add_message::<crate::events::BodyWoke>()
+            .init_resource::<crate::events::SleepEventLog>()
             .register_type::<RigidBody>()
             .register_type::<BodyKind>()
             .register_type::<LockedAxes>()
@@ -164,6 +184,8 @@ impl Plugin for PhysicsPlugin {
             .register_type::<NoInterpolation>()
             .register_type::<Collider>()
             .register_type::<ColliderShape>()
+            .register_type::<crate::components::ColliderRole>()
+            .register_type::<Option<ColliderShape>>()
             .register_type::<ShapeAxis>()
             .register_type::<CombineRule>()
             .register_type::<CollisionLayer>()
@@ -207,6 +229,24 @@ impl Plugin for PhysicsPlugin {
             .add_observer(record_joint_removal)
             .add_observer(record_joint_no_contacts_removal)
             .add_observer(record_force_removal);
+        // The capture hook (spec 15 "Capture hook"): its handle, and the two systems that bracket
+        // `step_physics` (attach, detach and the frame boundary before; the report after).
+        #[cfg(feature = "capture")]
+        {
+            app.init_resource::<crate::capture::PhysicsCapture>();
+            app.add_systems(
+                FixedUpdate,
+                (
+                    crate::capture::sync_capture
+                        .after(sync_velocity_and_forces)
+                        .before(step_physics),
+                    crate::capture::report_capture
+                        .after(step_physics)
+                        .before(check_joint_breaks),
+                )
+                    .in_set(PhysicsStep),
+            );
+        }
 
         // The fixed-step sync chain (spec 15 § 1): removals first so re-created components
         // on the same frame behave, then additions, joints, inputs, the step, breaks and
@@ -259,6 +299,12 @@ impl Plugin for PhysicsPlugin {
         );
 
         // M14 debris lifecycle: init → despawn → budget (spawn time before despawn checks).
+        // Grouped into `PhysicsPostUpdateWriters` and ordered before `AnimationApply` so
+        // `PostUpdate` physics-probe publishers wait on one set (ADR-13676).
+        app.configure_sets(
+            PostUpdate,
+            PhysicsPostUpdateWriters.before(PostUpdateSet::AnimationApply),
+        );
         app.add_systems(
             PostUpdate,
             (
@@ -266,7 +312,8 @@ impl Plugin for PhysicsPlugin {
                 despawn_expired_debris,
                 enforce_body_budget,
             )
-                .chain(),
+                .chain()
+                .in_set(PhysicsPostUpdateWriters),
         );
 
         // Authored collision proxies (ADR-2341): opt-in per entity, outside the fixed chain so the
@@ -278,8 +325,13 @@ impl Plugin for PhysicsPlugin {
         // count it for the editor warning and the agent counter. Play worlds only: the
         // edit world has no PhysicsPlugin.
         app.add_systems(PostUpdate, crate::parent_warning::warn_parented_bodies);
+        // The frame's fixed steps have all run by `Last`: close the event count there so
+        // `physics.stats` reports whole frames.
+        app.add_systems(Last, crate::events::close_physics_event_frame);
         // Named physics materials (ADR-2424): only colliders carrying a `PhysicsMaterialRef` are touched.
         app.add_systems(PreUpdate, crate::material::apply_physics_materials);
+        // Step policy (ADR-14717): `PreUpdate` runs before the app schedules the frame's fixed steps.
+        app.add_systems(PreUpdate, crate::world::apply_step_policy);
 
         // Debug draw lines (ADR-2424): outside the fixed chain, read-only on the rapier world, and the
         // system does not run while the draw is off.

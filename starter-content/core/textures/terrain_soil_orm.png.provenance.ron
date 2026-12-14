@@ -1,0 +1,15 @@
+(
+    format_version: 1,
+    asset: "textures/terrain_soil_orm.png",
+    origin: Generated(
+        generator: "regia_templates:texgen/terrain_soil",
+        seed: 32257,
+        params_hash: "b3:caa7b820c53233061539fda1f66db02a4fd31bf5cb59b440ce7ccb36894d72fb",
+    ),
+    license: "CC0-1.0",
+    attribution_required: false,
+    attribution_text: None,
+    copyright_holder: Some("Sphenisca Regia LLC"),
+    created: "2026-12-02",
+    content_hash: "b3:dd663b06699b7d3ab8604dc79b98e0cea5d746dc936681d86382b76acfecd6b3",
+)

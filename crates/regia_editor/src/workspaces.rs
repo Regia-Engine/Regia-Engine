@@ -2271,6 +2271,22 @@ pub struct TabStrips {
     pub hidden: BTreeMap<(usize, usize), Vec<Panel>>,
     /// The tab bar height the dock drew with.
     pub bar_height: f32,
+    /// The main window's tab groups as the dock drew them last, for the spoken names of the dock's
+    /// own separators, scroll bars and tab bar buttons (`a11y_bridge`).
+    pub groups: Vec<GroupChrome>,
+}
+
+/// One tab group as the dock drew it: where it is and what a screen reader calls it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GroupChrome {
+    /// The dock surface the group is on (0 is the main area, others are floating windows).
+    pub surface: usize,
+    /// The group's rect: its tab bar and its body.
+    pub rect: egui::Rect,
+    /// The group's tab bar.
+    pub bar: egui::Rect,
+    /// The title of the group's active tab.
+    pub name: String,
 }
 
 impl TabStrips {
@@ -2383,7 +2399,21 @@ fn tab_buttons(
         strips.hidden.clear();
     }
     strips.bar_height = bar_height;
+    if window_surface.is_none() {
+        strips.groups.clear();
+    }
     for (path, leaf) in dock.iter_leaves() {
+        // The main window's groups, which the screen-reader bridge names the dock's controls by.
+        if window_surface.is_none()
+            && let Some(active) = leaf.tabs.get(leaf.active.0).or_else(|| leaf.tabs.first())
+        {
+            strips.groups.push(GroupChrome {
+                surface: path.surface.0,
+                rect: leaf.rect,
+                bar: tab_bar_rect(leaf.rect, bar_height),
+                name: active.display_title(),
+            });
+        }
         if leaf.tabs.is_empty() || leaf.rect.width() < OVERFLOW_BUTTON_WIDTH + ADD_BUTTON_WIDTH {
             continue;
         }
@@ -2407,7 +2437,27 @@ fn tab_buttons(
                 _ => continue,
             }
         };
-        let mut child = ui.new_child(
+        let add_rect = button_rect.translate(egui::vec2(-ADD_BUTTON_WIDTH, 0.0));
+        // The two buttons are a toolbar named after the group, so a screen reader tells each
+        // group's "Hidden tabs" and "Add panel" apart as focus enters the group.
+        let mut controls = ui.new_child(
+            egui::UiBuilder::new()
+                .layer_id(layer)
+                .max_rect(add_rect.union(button_rect))
+                .id_salt(("tab_controls", address.0, path.node.0)),
+        );
+        let group = leaf
+            .tabs
+            .get(leaf.active.0)
+            .or_else(|| leaf.tabs.first())
+            .map(|tab| tab.display_title())
+            .unwrap_or_default();
+        crate::a11y_bridge::region(
+            &controls,
+            egui::accesskit::Role::Toolbar,
+            &tr!("ed-workspaces-tab-group", "{ $group } tab group", group = group),
+        );
+        let mut child = controls.new_child(
             egui::UiBuilder::new()
                 .layer_id(layer)
                 .max_rect(button_rect)
@@ -2415,8 +2465,7 @@ fn tab_buttons(
                 .layout(egui::Layout::left_to_right(egui::Align::Center)),
         );
         overflow_menu(&mut child, world, &hidden);
-        let add_rect = button_rect.translate(egui::vec2(-ADD_BUTTON_WIDTH, 0.0));
-        let mut add = ui.new_child(
+        let mut add = controls.new_child(
             egui::UiBuilder::new()
                 .layer_id(layer)
                 .max_rect(add_rect)

@@ -369,3 +369,12 @@ REGIA_VIS_BENCH_FRAMES=16 cargo test --release -p regia_render --test visbuffer_
     forest_voxel_far_bench -- --ignored --nocapture
 # one tier, fewer trees: REGIA_FOREST_TIERS=desktop_high REGIA_FOREST_INSTANCES=20000
 ```
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+render.voxel_far_stats
+```

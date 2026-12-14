@@ -779,6 +779,63 @@ mod tests {
         assert_eq!(steps_for_height(0), MIN_STEPS);
     }
 
+    /// The shader's fade weight of a hit at step `i` of a `steps`-step march (`cs_main`).
+    fn fade_weight(i: u32, steps: u32, hard: f32) -> f32 {
+        let fade_span = (steps as f32 - hard).max(1.0);
+        if i as f32 <= hard {
+            1.0
+        } else {
+            ((steps as f32 - i as f32) / fade_span).clamp(0.0, 1.0)
+        }
+    }
+
+    #[test]
+    fn early_exit_march_matches_the_full_march() {
+        // The shader stops once the occlusion reaches the current step's weight. That gives the
+        // full march's result only while the weight never rises along the march; check both the
+        // ordering and the result over every step count the pass dispatches and many hit patterns.
+        let src = include_str!("../shaders/contact_shadows.wgsl");
+        assert!(src.contains("let fade_span = max(f32(steps) - hard, 1.0);"));
+        assert!(src.contains(
+            "let weight = select(clamp((f32(steps) - fi) / fade_span, 0.0, 1.0), 1.0, fi <= hard);"
+        ));
+        assert!(src.contains("if (occlusion >= weight) {"));
+        let mut seed = 0x9e37_79b9_u32;
+        for steps in MIN_STEPS..=STEPS {
+            let hard = (steps as f32 * HARD_FRACTION).max(1.0);
+            for i in 1..steps {
+                assert!(
+                    fade_weight(i + 1, steps, hard) <= fade_weight(i, steps, hard),
+                    "steps {steps}: weight rises at step {i}"
+                );
+            }
+            for _ in 0..256 {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                // About one step in eight is a hit; the pattern bits repeat past 32 steps.
+                let hit = |i: u32| (seed.rotate_left(i) & 0x7) == 0 && (seed >> (i % 32)) & 1 == 1;
+                let mut full = 0.0f32;
+                for i in 1..=steps {
+                    if hit(i) {
+                        full = full.max(fade_weight(i, steps, hard));
+                    }
+                }
+                let mut early = 0.0f32;
+                for i in 1..=steps {
+                    let weight = fade_weight(i, steps, hard);
+                    if early >= weight {
+                        break;
+                    }
+                    if hit(i) {
+                        early = early.max(weight);
+                    }
+                }
+                assert_eq!(early.to_bits(), full.to_bits(), "steps {steps} pattern {seed:#x}");
+            }
+        }
+    }
+
     #[test]
     fn steps_match_the_shader() {
         let src = include_str!("../shaders/contact_shadows.wgsl");

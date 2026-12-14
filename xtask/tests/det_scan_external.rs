@@ -54,10 +54,13 @@ fn external_scan_finds_every_rule_and_preserves_lines() {
     let findings = report["findings"].as_array().expect("findings");
     assert_eq!(findings.len(), 18, "{report}");
     for rule in xtask::det_scan::RULES {
-        assert!(
-            findings.iter().any(|f| f["rule"] == *rule),
-            "missing {rule}: {report}"
-        );
+        // A closure-only rule needs the repository's closure keys, which an external scan never has.
+        let found = findings.iter().any(|f| f["rule"] == *rule);
+        if xtask::det_scan::CLOSURE_ONLY_RULES.contains(rule) {
+            assert!(!found, "closure-only {rule} in an external scan: {report}");
+        } else {
+            assert!(found, "missing {rule}: {report}");
+        }
     }
     for (index, finding) in findings.iter().enumerate() {
         assert_eq!(finding["line"], index + 3);
@@ -236,6 +239,51 @@ fn with_closure_is_opt_in_and_checks_clippy_dependencies_and_pins() {
     let (output, report) = scan(&dir, &["--crate", "game-tick", "--with-closure"]);
     assert_eq!(output.status.code(), Some(1));
     assert!(report["problems"].to_string().contains("matched 0"), "{report}");
+}
+
+/// `--with-closure` treats a `[[planned]]` row whose crate has landed like the in-repo scan: the
+/// crate is a closure member (no "not listed" problem), and the unmoved row is a problem.
+#[test]
+fn with_closure_promotes_a_landed_planned_crate_and_reports_the_row() {
+    let dir = workspace();
+    let methods = xtask::det_scan::clippy_paths()
+        .iter()
+        .map(|p| format!("\"{p}\""))
+        .collect::<Vec<_>>()
+        .join(",");
+    write(
+        &dir,
+        "crates/tick/clippy.toml",
+        &format!(
+            "disallowed-methods = [{methods}]\ndisallowed-types = [\"std::collections::hash_map::RandomState\", \"std::thread::Builder\"]\n"
+        ),
+    );
+    write(
+        &dir,
+        "docs/ci/lockstep-closure.toml",
+        "math_module = \"crates/tick/src/lib.rs\"\n[[planned]]\npath = \"crates/tick\"\nwhy = \"tick\"\n",
+    );
+    let (output, report) = scan(&dir, &["--crate", "game-tick", "--with-closure"]);
+    assert_eq!(output.status.code(), Some(1), "{report}");
+    let problems = report["problems"].to_string();
+    assert!(!problems.contains("is not listed"), "{report}");
+    assert!(
+        problems.contains("planned crate `crates/tick` has landed"),
+        "{report}"
+    );
+    assert_eq!(
+        report["problems"].as_array().expect("problems").len(),
+        1,
+        "{report}"
+    );
+
+    write(
+        &dir,
+        "docs/ci/lockstep-closure.toml",
+        "math_module = \"crates/tick/src/lib.rs\"\n[[crate]]\npath = \"crates/tick\"\nwhy = \"tick\"\n",
+    );
+    let (output, report) = scan(&dir, &["--crate", "game-tick", "--with-closure"]);
+    assert!(output.status.success(), "{report}");
 }
 
 #[test]
@@ -439,7 +487,10 @@ fn book_rule_table_is_generated_from_the_scanner_catalog() {
         .iter()
         .map(|rule| rule["rule"].as_str().expect("name"))
         .collect();
-    assert_eq!(names, xtask::det_scan::RULES);
+    // The closure rules, then the opt-in rule for crates outside the closure.
+    let mut expected = xtask::det_scan::RULES.to_vec();
+    expected.push(xtask::det_scan::OPT_IN_RULE);
+    assert_eq!(names, expected);
 }
 
 #[test]

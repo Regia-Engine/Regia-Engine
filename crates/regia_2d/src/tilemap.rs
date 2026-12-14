@@ -29,11 +29,12 @@ use regia_core::version::{self, VersionStep};
 use crate::atlas::RgbaImage;
 
 /// Current `.tilemap.ron` version (v2 adds the isometric, staggered and hexagonal orientations,
-/// ADR-2597).
-pub const TILEMAP_FORMAT_VERSION: u32 = 2;
+/// ADR-2597; v3 adds scene tiles, [`TileDef::scene`], ADR-12509).
+pub const TILEMAP_FORMAT_VERSION: u32 = 3;
 
-/// Current cooked [`CookedTileMap`] payload version.
-pub const COOKED_TILEMAP_VERSION: u32 = 1;
+/// Current cooked [`CookedTileMap`] payload version (v2 writes [`TileDef::scene`] for every
+/// tile def; a v1 payload has no such field and must be re-cooked).
+pub const COOKED_TILEMAP_VERSION: u32 = 2;
 
 /// Type path of the cooked tilemap payload (the cooked-file type tag).
 pub const TILEMAP_TYPE_PATH: &str = "regia_2d::CookedTileMap";
@@ -161,7 +162,11 @@ pub struct TileFrame {
 }
 
 /// Per-tile data of a tileset (only tiles that have any).
-#[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
+///
+/// `Serialize` is written by hand: text formats (RON, JSON) leave out an image-only tile's
+/// `scene`, while binary formats (the cooked postcard payload) always write it, because postcard
+/// is not self-describing and a skipped field would shift every later byte.
+#[derive(Clone, Debug, PartialEq, Default, Deserialize)]
 pub struct TileDef {
     /// Local tile id.
     pub id: u32,
@@ -177,6 +182,31 @@ pub struct TileDef {
     /// Custom properties.
     #[serde(default)]
     pub properties: BTreeMap<String, PropertyValue>,
+    /// A scene tile (v3): the scene or prefab placed once per painted cell, relative to the map
+    /// file. The cell's flip bits orient it ([`TileFlags::orientation`]); the tile image still
+    /// draws and is the tile's icon in the palette. `None` for an image-only tile (text formats
+    /// then write no `scene` field).
+    #[serde(default)]
+    pub scene: Option<String>,
+}
+
+impl Serialize for TileDef {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let skip_scene = self.scene.is_none() && serializer.is_human_readable();
+        let mut s = serializer.serialize_struct("TileDef", if skip_scene { 5 } else { 6 })?;
+        s.serialize_field("id", &self.id)?;
+        s.serialize_field("class", &self.class)?;
+        s.serialize_field("collision", &self.collision)?;
+        s.serialize_field("animation", &self.animation)?;
+        s.serialize_field("properties", &self.properties)?;
+        if skip_scene {
+            s.skip_field("scene")?;
+        } else {
+            s.serialize_field("scene", &self.scene)?;
+        }
+        s.end()
+    }
 }
 
 /// A tileset: one image cut into a grid.
@@ -501,6 +531,110 @@ pub struct TileFlags {
     pub diagonal: bool,
 }
 
+impl TileFlags {
+    /// The flips as a quarter-turn count and a mirror: the tile is first mirrored left to right
+    /// when `mirrored`, then turned `quarter_turns` times 90° clockwise on screen. Each of the
+    /// eight flip combinations is exactly one of the eight results.
+    #[must_use]
+    pub const fn orientation(self) -> TileOrientation {
+        // The flips as a 2x2 matrix on (x, y) with +Y down: transpose, then flip X, then flip Y.
+        let (mut a, mut b, mut c, mut d) = (1i8, 0i8, 0i8, 1i8);
+        if self.diagonal {
+            (a, b, c, d) = (c, d, a, b);
+        }
+        if self.flip_x {
+            (a, b) = (-a, -b);
+        }
+        if self.flip_y {
+            (c, d) = (-c, -d);
+        }
+        let mirrored = a * d - b * c < 0;
+        if mirrored {
+            // Undo the mirror on the right: M = R^k * Fx, so R^k = M * Fx.
+            (a, c) = (-a, -c);
+        }
+        // R^k with +Y down: k = 0 identity, 1 (x, y) -> (-y, x), 2 negation, 3 (x, y) -> (y, -x).
+        let quarter_turns = match (a, b, c) {
+            (1, _, _) => 0,
+            (0, -1, 1) => 1,
+            (-1, _, _) => 2,
+            _ => 3,
+        };
+        TileOrientation {
+            quarter_turns,
+            mirrored,
+        }
+    }
+
+    /// The flip bits that give `orientation` (the inverse of [`TileFlags::orientation`]).
+    #[must_use]
+    pub const fn from_orientation(orientation: TileOrientation) -> Self {
+        // Tiled's table: rotate 90° clockwise = diagonal + flip X, 180° = flip X + flip Y,
+        // 270° = diagonal + flip Y; a mirror first toggles flip X of the unturned tile.
+        let (flip_x, flip_y, diagonal) = match (orientation.quarter_turns % 4, orientation.mirrored) {
+            (0, false) => (false, false, false),
+            (1, false) => (true, false, true),
+            (2, false) => (true, true, false),
+            (3, false) => (false, true, true),
+            (0, true) => (true, false, false),
+            (1, true) => (true, true, true),
+            (2, true) => (false, true, false),
+            _ => (false, false, true),
+        };
+        Self {
+            flip_x,
+            flip_y,
+            diagonal,
+        }
+    }
+
+    /// The GID flag bits of these flips.
+    #[must_use]
+    pub const fn bits(self) -> u32 {
+        (if self.flip_x { FLIP_X_BIT } else { 0 })
+            | (if self.flip_y { FLIP_Y_BIT } else { 0 })
+            | (if self.diagonal { FLIP_DIAGONAL_BIT } else { 0 })
+    }
+}
+
+/// A tile's orientation: one of the eight quarter-turn and mirror combinations its flip bits
+/// encode ([`TileFlags::orientation`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct TileOrientation {
+    /// Quarter turns clockwise on screen, 0 to 3, applied after the mirror.
+    pub quarter_turns: u8,
+    /// Mirrored left to right before the turn.
+    pub mirrored: bool,
+}
+
+impl TileOrientation {
+    /// The turn as a counter-clockwise angle in radians in map-local world space (+Y up), the
+    /// rotation a scene tile's instance gets.
+    #[must_use]
+    pub fn world_rotation(self) -> f32 {
+        -f32::from(self.quarter_turns % 4) * std::f32::consts::FRAC_PI_2
+    }
+}
+
+/// One scene tile placement ([`TileMapAsset::scene_tiles`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SceneTilePlacement {
+    /// Layer index.
+    pub layer: usize,
+    /// Column.
+    pub x: u32,
+    /// Row (0 = top).
+    pub y: u32,
+    /// The raw GID, flip bits included.
+    pub raw_gid: u32,
+    /// The scene path, relative to the map file ([`TileDef::scene`]).
+    pub scene: String,
+    /// The orientation from the flip bits.
+    pub orientation: TileOrientation,
+    /// The cell center in map-local world space (+Y up): where the instance's origin goes.
+    pub center: [f32; 2],
+}
+
 /// GID flag bits.
 pub const FLIP_X_BIT: u32 = 0x8000_0000;
 /// GID flag bit: vertical flip.
@@ -729,6 +863,18 @@ impl TileMapAsset {
                     }
                 }
                 check_properties(&def.properties)?;
+                if let Some(scene) = &def.scene
+                    && (scene.is_empty()
+                        || scene.len() > MAX_PROPERTY_STRING
+                        || scene.starts_with('/')
+                        || scene.starts_with('\\')
+                        || scene.contains(':'))
+                {
+                    return invalid(format!(
+                        "tileset `{}` tile {} has a scene path that is empty, too long or not relative",
+                        set.name, def.id
+                    ));
+                }
             }
             next_gid = set.first_gid.saturating_add(set.tile_count);
         }
@@ -938,6 +1084,50 @@ impl TileMapAsset {
         outline.points[..outline.len].to_vec()
     }
 
+    /// Every scene tile of the visible tile layers (bottom layer first, then row by row from the
+    /// top): where to place an instance of its scene, mirrored then turned by
+    /// [`TileOrientation::world_rotation`] about the cell center. The tile image still draws.
+    #[must_use]
+    pub fn scene_tiles(&self) -> Vec<SceneTilePlacement> {
+        let mut out = Vec::new();
+        for (layer, map_layer) in self.layers.iter().enumerate() {
+            let MapLayer::Tiles(tiles) = map_layer else {
+                continue;
+            };
+            if !tiles.visible
+                || !self
+                    .tilesets
+                    .iter()
+                    .any(|s| s.tiles.iter().any(|t| t.scene.is_some()))
+            {
+                continue;
+            }
+            for (i, &raw) in tiles.data.iter().enumerate() {
+                let (gid, flags) = split_gid(raw);
+                let Some((set, local)) = self.tileset_for(gid) else {
+                    continue;
+                };
+                let Some(scene) = self.tilesets[set].tile(local).and_then(|d| d.scene.as_ref()) else {
+                    continue;
+                };
+                let (x, y) = (
+                    (i as u64 % u64::from(self.width)) as u32,
+                    (i as u64 / u64::from(self.width)) as u32,
+                );
+                out.push(SceneTilePlacement {
+                    layer,
+                    x,
+                    y,
+                    raw_gid: raw,
+                    scene: scene.clone(),
+                    orientation: flags.orientation(),
+                    center: self.tile_world_center(x, y),
+                });
+            }
+        }
+        out
+    }
+
     /// The center of tile `(x, y)` in map-local world space (+Y up).
     #[must_use]
     pub fn tile_world_center(&self, x: u32, y: u32) -> [f32; 2] {
@@ -1026,15 +1216,22 @@ const MAX_CELLS: u64 = 64 * 1024 * 1024;
 /// Most layers a map may have.
 const MAX_LAYERS: usize = 256;
 
-/// The `.tilemap.ron` migration chain. v1 → v2 only adds `Orientation` variants, so every v1
-/// file already reads as a v2 map and the step changes nothing but the version
-/// (`regia upgrade-project` rewrites the number).
+/// The `.tilemap.ron` migration chain. v1 → v2 only adds `Orientation` variants and v2 → v3 only
+/// the optional `TileDef::scene`, so every older file already reads as a v3 map and each step
+/// changes nothing but the version (`regia upgrade-project` rewrites the number).
 fn tilemap_migrations() -> &'static [VersionStep<TileMapAsset>] {
-    &[VersionStep {
-        from: 1,
-        to: 2,
-        migrate: |_map| Ok(()),
-    }]
+    &[
+        VersionStep {
+            from: 1,
+            to: 2,
+            migrate: |_map| Ok(()),
+        },
+        VersionStep {
+            from: 2,
+            to: 3,
+            migrate: |_map| Ok(()),
+        },
+    ]
 }
 
 /// The `from` versions of the `.tilemap.ron` migration steps (for `cargo xtask check-formats`).
@@ -1084,14 +1281,19 @@ impl CookedTileMap {
     }
 
     /// Decodes and validates a cooked payload.
+    ///
+    /// The version (the payload's first field) is read and checked before the rest: another
+    /// version's layout does not decode as this one, so the full decode would only report garbage.
     pub fn from_postcard(bytes: &[u8]) -> Result<Self, TileMapError> {
-        let cooked: Self = postcard::from_bytes(bytes).map_err(|e| TileMapError::Decode(e.to_string()))?;
-        if cooked.version != COOKED_TILEMAP_VERSION {
+        let (version, _) =
+            postcard::take_from_bytes::<u32>(bytes).map_err(|e| TileMapError::Decode(e.to_string()))?;
+        if version != COOKED_TILEMAP_VERSION {
             return Err(TileMapError::Version {
-                found: cooked.version,
+                found: version,
                 expected: COOKED_TILEMAP_VERSION,
             });
         }
+        let cooked: Self = postcard::from_bytes(bytes).map_err(|e| TileMapError::Decode(e.to_string()))?;
         cooked.validate()?;
         Ok(cooked)
     }
@@ -1698,8 +1900,8 @@ mod tests {
         assert!(matches!(old.migrate_to_latest(), Err(TileMapError::Migration(_))));
         assert_eq!(
             tilemap_migration_sources(),
-            vec![1],
-            "v1 -> v2 (orientations) is the only step"
+            vec![1, 2],
+            "v1 -> v2 (orientations) and v2 -> v3 (scene tiles)"
         );
 
         let mut cooked = CookedTileMap {
@@ -1725,19 +1927,27 @@ mod tests {
                 expected: COOKED_TILEMAP_VERSION
             })
         ));
-        cooked.version = 2;
+        cooked.version = COOKED_TILEMAP_VERSION + 1;
         assert!(matches!(
             CookedTileMap::from_postcard(&cooked.to_postcard().expect("encodes")),
             Err(TileMapError::Version {
-                found: 2,
+                found,
                 expected: COOKED_TILEMAP_VERSION
-            })
+            }) if found == COOKED_TILEMAP_VERSION + 1
         ));
         cooked.version = COOKED_TILEMAP_VERSION;
         cooked.images.pop();
         assert!(matches!(cooked.validate(), Err(TileMapError::Invalid(_))));
+        // A lone version varint: a foreign version is refused by number, the current version
+        // with no body fails to decode.
         assert!(matches!(
             CookedTileMap::from_postcard(&[0]),
+            Err(TileMapError::Version { found: 0, .. })
+        ));
+        let current = u8::try_from(COOKED_TILEMAP_VERSION).expect("a one-byte varint");
+        assert!(current < 0x80);
+        assert!(matches!(
+            CookedTileMap::from_postcard(&[current]),
             Err(TileMapError::Decode(_))
         ));
     }
@@ -1758,6 +1968,19 @@ mod format_doc_tests {
         assert_eq!(
             map.tile_at(0, 1, 1).map(|t| t.collision()),
             Some(TileCollision::OneWay)
+        );
+        let scenes = map.scene_tiles();
+        assert_eq!(scenes.len(), 1, "{scenes:?}");
+        assert_eq!(
+            (scenes[0].x, scenes[0].y, scenes[0].scene.as_str()),
+            (2, 0, "props/torch.prefab.ron")
+        );
+        assert_eq!(
+            scenes[0].orientation,
+            TileOrientation {
+                quarter_turns: 1,
+                mirrored: false
+            }
         );
     }
 }
@@ -1815,7 +2038,7 @@ mod orientation_tests {
         let map = TileMapAsset::from_ron(text).expect("v1 reads");
         assert_eq!(map.version, TILEMAP_FORMAT_VERSION);
         assert_eq!(map.orientation, Orientation::Orthogonal);
-        assert_eq!(tilemap_migration_sources(), vec![1]);
+        assert_eq!(tilemap_migration_sources(), vec![1, 2]);
         // A v2 file with an orientation the v1 format never had.
         let iso = "(version: 2, orientation: Isometric, width: 1, height: 1, tile_width: 8, tile_height: 8, tilesets: [], layers: [Tiles((name: \"g\", data: [0]))])";
         assert_eq!(
@@ -2165,5 +2388,216 @@ mod layer_edit_tests {
             assert_eq!(layer_index_after_move(index, 2, 0), after);
         }
         assert_eq!(layer_index_after_move(1, 1, 1), 1);
+    }
+}
+
+#[cfg(test)]
+mod scene_tile_tests {
+    use super::*;
+    use crate::stamp::{Stamp, StampOp};
+
+    /// A v2 map: two cells, tile 1 has data (a class) but no scene.
+    const V2: &str = "(version: 2, width: 2, height: 1, tile_width: 8, tile_height: 8, tilesets: [(name: \"t\", \
+        first_gid: 1, image: \"t.png\", image_width: 16, image_height: 8, tile_width: 8, tile_height: 8, \
+        columns: 2, tile_count: 2, tiles: [(id: 1, class: \"door\")])], layers: [Tiles((name: \"g\", data: [1, 2]))])";
+
+    fn with_scene(scene: &str) -> TileMapAsset {
+        let mut map = TileMapAsset::from_ron(V2).expect("v2 loads");
+        map.tilesets[0].tiles[0].scene = Some(scene.into());
+        map
+    }
+
+    #[test]
+    fn v2_files_migrate_to_v3_unchanged_and_resave_without_scenes() {
+        let map = TileMapAsset::from_ron(V2).expect("v2 loads");
+        assert_eq!(map.version, 3);
+        assert_eq!(map.tilesets[0].tiles[0].scene, None);
+        let text = map.to_ron().expect("writes");
+        assert!(text.contains("version: 3"), "{text}");
+        assert!(
+            !text.contains("scene"),
+            "an image-only tile writes no scene field: {text}"
+        );
+        assert_eq!(TileMapAsset::from_ron(&text).expect("reloads"), map);
+        assert!(map.scene_tiles().is_empty());
+        let newer = text.replacen("version: 3", "version: 4", 1);
+        assert!(matches!(
+            TileMapAsset::from_ron(&newer),
+            Err(TileMapError::Version {
+                found: 4,
+                expected: 3
+            })
+        ));
+    }
+
+    #[test]
+    fn scene_tiles_place_one_instance_per_cell_oriented_by_the_flip_bits() {
+        let mut map = with_scene("props/door.prefab.ron");
+        // Cell 1 holds tile 1 (GID 2) turned 90° clockwise: diagonal + flip X.
+        if let MapLayer::Tiles(layer) = &mut map.layers[0] {
+            layer.data[1] = 2 | FLIP_X_BIT | FLIP_DIAGONAL_BIT;
+        }
+        let text = map.to_ron().expect("writes");
+        assert!(text.contains("props/door.prefab.ron"), "{text}");
+        let reloaded = TileMapAsset::from_ron(&text).expect("reloads");
+        assert_eq!(reloaded, map);
+        let placed = reloaded.scene_tiles();
+        assert_eq!(placed.len(), 1, "only the scene tile's cell: {placed:?}");
+        let p = &placed[0];
+        assert_eq!((p.layer, p.x, p.y), (0, 1, 0));
+        assert_eq!(p.scene, "props/door.prefab.ron");
+        assert_eq!(
+            p.orientation,
+            TileOrientation {
+                quarter_turns: 1,
+                mirrored: false
+            }
+        );
+        assert_eq!(p.center, [12.0, 4.0]);
+        assert!((p.orientation.world_rotation() + std::f32::consts::FRAC_PI_2).abs() < 1e-6);
+
+        if let MapLayer::Tiles(layer) = &mut map.layers[0] {
+            layer.visible = false;
+        }
+        assert!(map.scene_tiles().is_empty(), "a hidden layer places nothing");
+    }
+
+    #[test]
+    fn the_eight_flip_combinations_are_the_eight_orientations() {
+        let mut seen = Vec::new();
+        for bits in 0..8u32 {
+            let flags = TileFlags {
+                flip_x: bits & 1 != 0,
+                flip_y: bits & 2 != 0,
+                diagonal: bits & 4 != 0,
+            };
+            let orientation = flags.orientation();
+            assert!(orientation.quarter_turns < 4);
+            assert_eq!(TileFlags::from_orientation(orientation), flags, "{bits}");
+            assert!(!seen.contains(&orientation), "{orientation:?} twice");
+            seen.push(orientation);
+            assert_eq!(split_gid(7 | flags.bits()).1, flags);
+        }
+    }
+
+    #[test]
+    fn orientation_agrees_with_the_stamp_transforms() {
+        let turned = |ops: &[StampOp]| {
+            let mut stamp = Stamp::new(1, 1, vec![5]).expect("stamp");
+            for &op in ops {
+                stamp = stamp.transformed(op);
+            }
+            split_gid(stamp.cells[0]).1.orientation()
+        };
+        let o = |quarter_turns, mirrored| TileOrientation {
+            quarter_turns,
+            mirrored,
+        };
+        assert_eq!(turned(&[]), o(0, false));
+        assert_eq!(turned(&[StampOp::RotateCw]), o(1, false));
+        assert_eq!(turned(&[StampOp::Rotate180]), o(2, false));
+        assert_eq!(turned(&[StampOp::RotateCcw]), o(3, false));
+        assert_eq!(turned(&[StampOp::FlipX]), o(0, true));
+        assert_eq!(turned(&[StampOp::FlipX, StampOp::RotateCw]), o(1, true));
+        assert_eq!(turned(&[StampOp::FlipY]), o(2, true));
+    }
+
+    #[test]
+    fn scene_paths_must_be_relative_and_not_empty() {
+        for bad in [
+            "",
+            "/abs/door.prefab.ron",
+            "C:\\door.prefab.ron",
+            "\\\\share\\door.prefab.ron",
+        ] {
+            let map = with_scene(bad);
+            assert!(matches!(map.validate(), Err(TileMapError::Invalid(_))), "{bad:?}");
+        }
+        assert!(with_scene("door.prefab.ron").validate().is_ok());
+    }
+
+    fn cooked(map: TileMapAsset) -> CookedTileMap {
+        CookedTileMap {
+            version: COOKED_TILEMAP_VERSION,
+            map,
+            images: vec![RgbaImage {
+                width: 16,
+                height: 8,
+                rgba8: vec![0; 16 * 8 * 4],
+            }],
+        }
+    }
+
+    #[test]
+    fn cooked_maps_round_trip_with_and_without_scene_tiles() {
+        // An image-only def followed by a scene def: if the binary payload skipped the first def's
+        // `scene`, the second def would decode from shifted bytes.
+        let mut map = with_scene("props/door.prefab.ron");
+        map.tilesets[0].tiles.insert(
+            0,
+            TileDef {
+                id: 0,
+                class: "floor".into(),
+                ..TileDef::default()
+            },
+        );
+        map.validate().expect("valid map");
+        for m in [TileMapAsset::from_ron(V2).expect("v2 loads"), map] {
+            let c = cooked(m);
+            let back = CookedTileMap::from_postcard(&c.to_postcard().expect("encodes")).expect("decodes");
+            assert_eq!(back, c);
+        }
+    }
+
+    #[test]
+    fn text_formats_skip_an_empty_scene_and_binary_formats_always_write_it() {
+        let image_only = TileDef {
+            id: 3,
+            ..TileDef::default()
+        };
+        let ron_text = ron::to_string(&image_only).expect("ron");
+        assert!(!ron_text.contains("scene"), "{ron_text}");
+        let without = postcard::to_allocvec(&image_only).expect("postcard");
+        let with = postcard::to_allocvec(&TileDef {
+            scene: Some("a.prefab.ron".into()),
+            ..image_only.clone()
+        })
+        .expect("postcard");
+        assert_eq!(
+            without.last(),
+            Some(&0),
+            "a `None` scene is written as its 0 tag: {without:?}"
+        );
+        assert_eq!(
+            postcard::from_bytes::<TileDef>(&without).expect("decodes"),
+            image_only
+        );
+        assert_eq!(
+            postcard::from_bytes::<TileDef>(&with)
+                .expect("decodes")
+                .scene
+                .as_deref(),
+            Some("a.prefab.ron")
+        );
+    }
+
+    #[test]
+    fn a_version_1_cooked_payload_is_refused_by_version_not_misread() {
+        // A v1 payload had no `scene` in its tile defs; its version is read before the body.
+        let mut old = cooked(TileMapAsset::from_ron(V2).expect("v2 loads"));
+        old.version = 1;
+        let mut bytes = old.to_postcard().expect("encodes");
+        bytes.truncate(bytes.len() / 2);
+        assert!(matches!(
+            CookedTileMap::from_postcard(&bytes),
+            Err(TileMapError::Version {
+                found: 1,
+                expected: COOKED_TILEMAP_VERSION
+            })
+        ));
+        assert!(matches!(
+            CookedTileMap::from_postcard(&[]),
+            Err(TileMapError::Decode(_))
+        ));
     }
 }

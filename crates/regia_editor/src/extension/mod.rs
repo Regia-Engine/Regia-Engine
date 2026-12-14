@@ -15,6 +15,15 @@
 //! - [`settings`]: typed extension settings in Preferences and Project Settings (ADR-7791).
 //! - [`viewport_tools`]: viewport tools with handles and undo, and viewport overlays (ADR-7791).
 //! - [`hooks`]: before-cook, after-package and before-launch hooks (ADR-7791).
+//! - [`events`]: editor events for extension handlers and agent subscriptions, and startup
+//!   entries (ADR-13288).
+//! - [`ui_kit`]: progress rows with cancel, message and confirm boxes, parameter forms and the
+//!   asset picker for extension tools (ADR-13288).
+//! - [`loc_sources`]: localization gather sources for extensions' own file formats (ADR-13147).
+//! - [`new_dialog`]: the Extensions panel's New extension form and `editor.extension_new`.
+//! - [`presets`]: named presets of extension settings, per user or per project (ADR-13147).
+//! - [`validators`]: asset validators extensions register, each with a Project Settings switch
+//!   (ADR-13370).
 //!
 //! In-process extension code is trusted native code with the editor's full privileges. Nothing
 //! here is a sandbox (spec § 2.7).
@@ -22,11 +31,17 @@
 pub mod actions;
 pub mod code_signature;
 pub mod context;
+pub mod events;
 pub mod hooks;
 pub mod host;
 pub mod load;
+pub mod loc_sources;
+pub mod new_dialog;
 pub mod panel;
+pub mod presets;
 pub mod settings;
+pub mod ui_kit;
+pub mod validators;
 pub mod viewport_tools;
 
 pub use actions::{ActionDesc, ActionRun, AssetToolDesc, AssetToolInput, AssetToolRun};

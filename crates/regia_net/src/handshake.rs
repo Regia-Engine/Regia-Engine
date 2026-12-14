@@ -1014,11 +1014,18 @@ pub fn fresh_secret() -> [u8; 32] {
         s.write_u64(i);
         h.update(&s.finish().to_le_bytes());
     }
-    h.update(&u64::from(std::process::id()).to_le_bytes());
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    h.update(&nanos.to_le_bytes());
+    // A browser (wasm32-unknown-unknown) has no process id and no `SystemTime`: std panics on
+    // both there, and `NetClient::connect` draws its nonce from here (spec 141 § 7, ADR-11331).
+    // The browser's seed is `crypto.getRandomValues` above; when the page denies it, snow's Noise
+    // handshake fails to draw its ephemeral key, so the session still fails closed.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    {
+        h.update(&u64::from(std::process::id()).to_le_bytes());
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        h.update(&nanos.to_le_bytes());
+    }
     h.update(&COUNTER.fetch_add(1, Ordering::Relaxed).to_le_bytes());
     *h.finalize().as_bytes()
 }

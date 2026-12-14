@@ -55,6 +55,11 @@ pub struct GltfImporterSettings {
     /// a `Raw` `cooked-clip` v3 body, bit-exact to the imported clip, instead of the compressed
     /// one. Off by default. FBX and USD sources read it from their `.meta` too.
     pub lossless_clips: bool,
+    /// Clip names cooked lossless even when [`Self::lossless_clips`] is false (`.meta` v3,
+    /// ADR-13933). Empty by default. The source-wide bool still cooks every clip lossless and does
+    /// not, by itself, skip import-time key reduction.
+    #[serde(default)]
+    pub lossless_clip_names: Vec<String>,
     /// Per-animation clip options (the import dialog, ADR-7904): skip an animation, rename its
     /// clip, or split one take into several clips by time range. An animation no entry names
     /// imports as one clip under its own name. Empty by default.
@@ -160,6 +165,7 @@ const KNOWN_GLTF_SETTING_KEYS: &[&str] = &[
     "forward",
     "scale",
     "lossless_clips",
+    "lossless_clip_names",
     "clips",
     "contact_curves",
     "meshes",
@@ -221,6 +227,7 @@ impl Default for GltfImporterSettings {
             forward: GltfForward::Convert,
             scale: 1.0,
             lossless_clips: false,
+            lossless_clip_names: Vec::new(),
             clips: Vec::new(),
             contact_curves: None,
             meshes: Vec::new(),
@@ -423,6 +430,11 @@ pub struct MeshImportSettings {
     pub mesh: String,
     /// Leave the node's mesh out of the import: no mesh sub-asset, no model part.
     pub skip: bool,
+    /// Preserved `(sub_asset_path, id)` pairs carried across a skip when an id differs from the
+    /// derived id (for example after a rename, ADR-10191). Re-enabling the mesh restores these
+    /// ids during cooking.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ids: Vec<(String, regia_asset::AssetId)>,
 }
 
 /// One glTF material's option in the `.meta` settings (`materials: [(material: "paint", mode:
@@ -507,6 +519,147 @@ pub(crate) fn skipped_mesh_keys(settings: Option<&str>) -> std::collections::BTr
     GltfImporterSettings::try_from_meta_string(settings)
         .map(|s| s.part_options().skip_meshes)
         .unwrap_or_default()
+}
+
+/// Preserved sub-asset `(path, id)` entries stored in a `.meta` settings string's `meshes`
+/// entries (ADR-10191), read quietly.
+#[must_use]
+pub(crate) fn preserved_mesh_sub_ids(settings: Option<&str>) -> Vec<(String, regia_asset::AssetId)> {
+    GltfImporterSettings::try_from_meta_string(settings)
+        .map(|s| s.meshes.into_iter().flat_map(|m| m.ids).collect())
+        .unwrap_or_default()
+}
+
+/// Formats `meshes` as compact RON, omitting empty `ids` fields so default skip entries stay
+/// compact.
+fn format_meshes_ron(meshes: &[MeshImportSettings]) -> String {
+    let quote = |s: &str| ron::ser::to_string(&s).unwrap_or_else(|_| format!("{s:?}"));
+    let entries: Vec<String> = meshes
+        .iter()
+        .map(|m| {
+            if m.ids.is_empty() {
+                format!("(mesh: {}, skip: {})", quote(&m.mesh), m.skip)
+            } else {
+                let ids: Vec<String> = m
+                    .ids
+                    .iter()
+                    .map(|(p, id)| format!("({}, {})", quote(p), quote(&id.to_string())))
+                    .collect();
+                format!(
+                    "(mesh: {}, skip: {}, ids: [{}])",
+                    quote(&m.mesh),
+                    m.skip,
+                    ids.join(", ")
+                )
+            }
+        })
+        .collect();
+    format!("[{}]", entries.join(", "))
+}
+
+/// Folds non-derived mesh sub-asset ids from `meta` into `next_settings`'s `meshes` entries so a
+/// mesh whose id was kept across a rename recovers its old id when un-skipped (ADR-10191).
+///
+/// When a mesh is skipped, any `meta.sub_assets` id for that mesh differing from
+/// [`regia_asset::AssetId::sub_asset`] is recorded on its `MeshImportSettings.ids` entry. When a
+/// previously skipped mesh with preserved `ids` is un-skipped (either with `skip: false`, by
+/// dropping its entry from `meshes`, or by clearing `settings`), its entry is kept with
+/// `skip: false` and the preserved `ids` so the next cook restores them.
+#[must_use]
+pub fn fold_preserved_mesh_ids(
+    meta: &regia_asset::MetaSidecar,
+    next_settings: Option<&str>,
+) -> Option<String> {
+    let mut old_preserved: std::collections::BTreeMap<String, Vec<(String, regia_asset::AssetId)>> =
+        std::collections::BTreeMap::new();
+    if let Ok(old) = GltfImporterSettings::try_from_meta_string(meta.settings.as_deref()) {
+        for entry in old.meshes {
+            if !entry.ids.is_empty() {
+                old_preserved.insert(entry.mesh, entry.ids);
+            }
+        }
+    }
+    let mut live_non_derived: std::collections::BTreeMap<String, Vec<(String, regia_asset::AssetId)>> =
+        std::collections::BTreeMap::new();
+    for entry in &meta.sub_assets {
+        if let Some(key) = mesh_key_of(&entry.path)
+            && entry.id != regia_asset::AssetId::sub_asset(meta.id, &entry.path)
+        {
+            live_non_derived
+                .entry(key.to_owned())
+                .or_default()
+                .push((entry.path.clone(), entry.id));
+        }
+    }
+    if old_preserved.is_empty() && live_non_derived.is_empty() {
+        return next_settings.map(str::to_owned);
+    }
+
+    let mut object = match next_settings {
+        Some(text) => match regia_asset::import_rules::SettingsObject::parse(text) {
+            Ok(obj) => obj,
+            Err(_) => return next_settings.map(str::to_owned),
+        },
+        None => regia_asset::import_rules::SettingsObject::default(),
+    };
+    let mut next_meshes: Vec<MeshImportSettings> = object
+        .get("meshes")
+        .and_then(|text| ron::from_str::<Vec<MeshImportSettings>>(text).ok())
+        .unwrap_or_default();
+
+    let mut changed = false;
+    let merge_into =
+        |dst: &mut Vec<(String, regia_asset::AssetId)>, src: &[(String, regia_asset::AssetId)]| -> bool {
+            let mut added = false;
+            for (path, id) in src {
+                if !dst.iter().any(|(existing, _)| existing == path) {
+                    dst.push((path.clone(), *id));
+                    added = true;
+                }
+            }
+            added
+        };
+
+    for m in &mut next_meshes {
+        if m.skip
+            && let Some(live) = live_non_derived.get(&m.mesh)
+        {
+            changed |= merge_into(&mut m.ids, live);
+        }
+        if let Some(prev) = old_preserved.get(&m.mesh) {
+            changed |= merge_into(&mut m.ids, prev);
+        }
+    }
+
+    for (mesh, ids) in &old_preserved {
+        if next_meshes.iter().any(|m| m.mesh == *mesh) {
+            continue;
+        }
+        // Only inject a carry-forward entry when at least one preserved sub-asset is currently
+        // missing from `meta.sub_assets` (i.e. it is transitioning from skipped to un-skipped).
+        let needs_restore = ids
+            .iter()
+            .any(|(path, _)| !meta.sub_assets.iter().any(|e| e.path == *path));
+        if needs_restore {
+            next_meshes.push(MeshImportSettings {
+                mesh: mesh.clone(),
+                skip: false,
+                ids: ids.clone(),
+            });
+            changed = true;
+        }
+    }
+
+    if !changed {
+        return next_settings.map(str::to_owned);
+    }
+    let ron = format_meshes_ron(&next_meshes);
+    if let Some((_, slot)) = object.fields.iter_mut().find(|(k, _)| k == "meshes") {
+        *slot = ron;
+    } else {
+        object.fields.push(("meshes".to_owned(), ron));
+    }
+    Some(object.to_ron())
 }
 
 /// The mesh sub-asset key of a `mesh/<key>/primitive_<i>` path (`None` for any other path).

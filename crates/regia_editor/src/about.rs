@@ -45,15 +45,18 @@ pub enum HelpTopic {
     Documentation,
     /// Help ▸ Agent guide: the agent protocol pages.
     AgentGuide,
+    /// Help ▸ Glossary: common tool-neutral terms and the Regia Engine names for them.
+    Glossary,
 }
 
 impl HelpTopic {
-    /// The protocol name (`documentation`, `agent_guide`).
+    /// The protocol name (`documentation`, `agent_guide`, `glossary`).
     #[must_use]
     pub fn name(self) -> &'static str {
         match self {
             Self::Documentation => "documentation",
             Self::AgentGuide => "agent_guide",
+            Self::Glossary => "glossary",
         }
     }
 
@@ -63,6 +66,7 @@ impl HelpTopic {
         match name {
             "documentation" => Some(Self::Documentation),
             "agent_guide" => Some(Self::AgentGuide),
+            "glossary" => Some(Self::Glossary),
             _ => None,
         }
     }
@@ -77,6 +81,7 @@ impl HelpTopic {
                 "book/introduction.md",
             ],
             Self::AgentGuide => &["book/build/agents/protocol.html", "book/agents/protocol.md"],
+            Self::Glossary => &["book/build/start/glossary.html", "book/start/glossary.md"],
         }
     }
 }
@@ -481,6 +486,15 @@ pub fn panel_help(panel: crate::shell::Panel) -> Result<PanelHelp, &'static str>
         P::Goap => ("user-guide/goap.md", "agents/goap-editor.md"),
         P::RigGraph => ("user-guide/animation.md", "agents/rig-graph.md"),
         P::DspGraph => ("user-guide/audio.md", "agents/dsp-graph.md"),
+        P::ConsoleVars => (
+            "user-guide/editor-guide/console-variables.md",
+            "agents/editor-console.md",
+        ),
+        P::ApiReference => (
+            "user-guide/editor-guide/api-reference.md",
+            "agents/api-reference.md",
+        ),
+        P::SpriteClip => ("user-guide/2d.md", "agents/sprite-clips.md"),
         P::Agent => ("user-guide/editor.md", "agents/agent-panel.md"),
         P::ExtensionPanel(..) => {
             return Err("an extension's panel is documented by the extension, not the engine book");
@@ -574,8 +588,12 @@ pub struct ContextHelp {
     pub page: String,
     /// The heading anchor on the page (a component's section), when one matched.
     pub anchor: Option<String>,
-    /// The local file to open (the rendered page, else its Markdown), `None` without a local book.
+    /// The local file to open (the rendered page, else the one-file manual, else the page's
+    /// Markdown), `None` without a local book.
     pub path: Option<PathBuf>,
+    /// The URL fragment the viewer scrolls to: the section anchor on a rendered page, the page's
+    /// (and section's) id in the one-file manual, `None` for Markdown (a file viewer drops it).
+    pub fragment: Option<String>,
 }
 
 impl ContextHelp {
@@ -587,11 +605,17 @@ impl ContextHelp {
             "page": self.page,
             "anchor": self.anchor,
             "path": self.path.as_ref().map(|p| p.display().to_string()),
+            "fragment": self.fragment,
         })
     }
 }
 
-/// An mdBook heading anchor: lowercase, spaces to `-`, other punctuation dropped.
+/// The one-file HTML manual (`cargo xtask manual`), the anchored fallback when the rendered book is
+/// missing.
+pub const MANUAL_HTML: &str = "docs/manual/manual.html";
+
+/// A heading anchor as the rendered book and the one-file manual write it: alphanumerics (lowercase),
+/// `_` and `-` kept, whitespace to `-`, other characters dropped.
 #[must_use]
 pub fn heading_anchor(heading: &str) -> String {
     heading
@@ -599,8 +623,8 @@ pub fn heading_anchor(heading: &str) -> String {
         .chars()
         .filter_map(|c| {
             if c.is_alphanumeric() || c == '-' || c == '_' {
-                Some(c.to_ascii_lowercase())
-            } else if c == ' ' {
+                Some(c.to_lowercase().next().unwrap_or(c))
+            } else if c.is_whitespace() {
                 Some('-')
             } else {
                 None
@@ -609,8 +633,62 @@ pub fn heading_anchor(heading: &str) -> String {
         .collect()
 }
 
-/// The first agent page section (in file-name order) whose heading names `component` as a whole
-/// word, under `book/agents` of `book_root`: the page (`agents/<file>.md`) and the heading anchor.
+/// The one-file manual's id of book page `page`: `p-` and the page path without `.md`, every
+/// character other than an ASCII letter or digit folded to `-` (`agents/utility-ai.md` →
+/// `p-agents-utility-ai`).
+#[must_use]
+pub fn manual_page_id(page: &str) -> String {
+    let stem = page.strip_suffix(".md").unwrap_or(page);
+    let mut id = String::from("p-");
+    id.extend(stem.chars().map(|c| {
+        if c.is_ascii_alphanumeric() {
+            c.to_ascii_lowercase()
+        } else {
+            '-'
+        }
+    }));
+    id
+}
+
+/// The anchors of every heading on a Markdown page, in order, with a repeated anchor numbered
+/// (`-1`, `-2`) the way the rendered book numbers it. Lines inside code fences are skipped.
+#[must_use]
+pub fn page_headings(text: &str) -> Vec<(String, String)> {
+    let mut used: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut fence: Option<&str> = None;
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        let marker = ["```", "~~~"].into_iter().find(|m| trimmed.starts_with(m));
+        if let Some(marker) = marker {
+            match fence {
+                Some(open) if open == marker => fence = None,
+                None => fence = Some(marker),
+                Some(_) => {}
+            }
+            continue;
+        }
+        if fence.is_some() || !line.starts_with('#') {
+            continue;
+        }
+        let level = line.chars().take_while(|c| *c == '#').count();
+        let rest = &line[level..];
+        if level > 6 || !(rest.is_empty() || rest.starts_with(' ')) {
+            continue;
+        }
+        let heading = rest.trim().trim_end_matches('#').trim();
+        let base = heading_anchor(heading);
+        let n = used.entry(base.clone()).or_insert(0);
+        let anchor = if *n == 0 { base } else { format!("{base}-{n}") };
+        *n += 1;
+        out.push((line[..level].to_owned() + " " + heading, anchor));
+    }
+    out
+}
+
+/// The first agent page section (in file-name order) whose `##`-or-deeper heading names
+/// `component` as a whole word, under `book/agents` of `book_root`: the page (`agents/<file>.md`)
+/// and the heading anchor (numbered when the page repeats the heading).
 #[must_use]
 pub fn component_section(book_root: &Path, component: &str) -> Option<(String, String)> {
     if component.is_empty() {
@@ -632,13 +710,10 @@ pub fn component_section(book_root: &Path, component: &str) -> Option<(String, S
         let Ok(text) = std::fs::read_to_string(&file) else {
             continue;
         };
-        for line in text.lines() {
-            let Some(heading) = line.strip_prefix('#').map(|h| h.trim_start_matches('#')) else {
-                continue;
-            };
-            if line.starts_with("##") && names_component(heading) {
+        for (line, anchor) in page_headings(&text) {
+            if line.starts_with("##") && names_component(line.trim_start_matches('#')) {
                 let name = file.file_name()?.to_str()?;
-                return Some((format!("agents/{name}"), heading_anchor(heading)));
+                return Some((format!("agents/{name}"), anchor));
             }
         }
     }
@@ -658,6 +733,29 @@ pub fn book_page_path(roots: &[PathBuf], page: &str) -> Option<PathBuf> {
     })
 }
 
+/// Where help for book page `page` (and its section `anchor`) opens under the first root that holds
+/// a copy, and the URL fragment: the rendered page with the anchor, else the one-file manual with
+/// the page's id (`p-agents-x--<anchor>`), else the Markdown source without a fragment.
+#[must_use]
+pub fn help_target(roots: &[PathBuf], page: &str, anchor: Option<&str>) -> Option<(PathBuf, Option<String>)> {
+    let html = format!("book/build/{}", page.trim_end_matches(".md")) + ".html";
+    let md = format!("book/{page}");
+    roots.iter().find_map(|root| {
+        let rendered = root.join(&html);
+        if rendered.is_file() {
+            return Some((rendered, anchor.map(str::to_owned)));
+        }
+        let manual = root.join(MANUAL_HTML);
+        if manual.is_file() {
+            let id = manual_page_id(page);
+            let fragment = anchor.map_or_else(|| id.clone(), |a| format!("{id}--{a}"));
+            return Some((manual, Some(fragment)));
+        }
+        let source = root.join(&md);
+        source.is_file().then_some((source, None))
+    })
+}
+
 /// What F1 opens for `panel` and the hovered `field`, searching the book under `roots`: the agent
 /// page section of the field's component when one exists, else the panel's user-guide page, else
 /// the editor guide index.
@@ -670,9 +768,12 @@ pub fn context_help_in(
     if let Some(field) = field {
         for root in roots {
             if let Some((page, anchor)) = component_section(root, &field.component) {
+                let target = help_target(std::slice::from_ref(root), &page, Some(&anchor));
+                let (path, fragment) = target.map_or((None, None), |(p, f)| (Some(p), f));
                 return ContextHelp {
                     panel: panel.map(crate::shell::Panel::id),
-                    path: book_page_path(std::slice::from_ref(root), &page),
+                    path,
+                    fragment,
                     page,
                     anchor: Some(anchor),
                 };
@@ -682,12 +783,34 @@ pub fn context_help_in(
     let page = panel
         .and_then(|p| panel_help(p).ok())
         .map_or("user-guide/editor-guide/index.md", |h| h.guide);
+    let (path, fragment) = help_target(roots, page, None).map_or((None, None), |(p, f)| (Some(p), f));
     ContextHelp {
         panel: panel.map(crate::shell::Panel::id),
         page: page.to_owned(),
         anchor: None,
-        path: book_page_path(roots, page),
+        path,
+        fragment,
     }
+}
+
+/// Queues the manual section of Inspector component `component` (a short or full type name) for the
+/// next frame: its agent page section when one exists, else the Inspector's page. Returns the help
+/// it queued (`path` is `None`, and nothing is queued, without a local book).
+pub fn open_component_manual(world: &mut World, component: &str) -> ContextHelp {
+    let base = component.split('<').next().unwrap_or(component);
+    let field = HoveredField {
+        component: base.rsplit("::").next().unwrap_or(base).to_owned(),
+        path: String::new(),
+    };
+    let help = context_help_in(
+        &search_roots(),
+        Some(crate::shell::Panel::Inspector),
+        Some(&field),
+    );
+    if help.path.is_some() {
+        world.insert_resource(PendingHelp(help.clone()));
+    }
+    help
 }
 
 /// Help the next frame opens (queued by `help.context`, opened by [`show`]).
@@ -732,7 +855,7 @@ fn open_pending_help(ctx: &egui::Context, world: &mut World) {
     {
         if path.extension().is_some_and(|ext| ext == "html") {
             match path.canonicalize() {
-                Ok(path) => ctx.open_url(egui::OpenUrl::new_tab(help_url(&path, help.anchor.as_deref()))),
+                Ok(path) => ctx.open_url(egui::OpenUrl::new_tab(help_url(&path, help.fragment.as_deref()))),
                 Err(error) => tracing::warn!(target: "regia_editor", "help: {}: {error}", path.display()),
             }
         } else if let Err(error) = crate::package_job::open_path(path) {
@@ -850,12 +973,13 @@ fn about(world: &mut World, params: &Value) -> Result<Value, RpcError> {
 
 /// `editor.help_open`.
 fn help_open(_world: &mut World, params: &Value) -> Result<Value, RpcError> {
-    let name = params
-        .get("topic")
-        .and_then(Value::as_str)
-        .ok_or_else(|| RpcError::invalid_params("`topic` is required: documentation or agent_guide"))?;
+    let name = params.get("topic").and_then(Value::as_str).ok_or_else(|| {
+        RpcError::invalid_params("`topic` is required: documentation, agent_guide or glossary")
+    })?;
     let topic = HelpTopic::parse(name).ok_or_else(|| {
-        RpcError::invalid_params(format!("unknown topic {name:?} (documentation or agent_guide)"))
+        RpcError::invalid_params(format!(
+            "unknown topic {name:?} (documentation, agent_guide or glossary)"
+        ))
     })?;
     let dry_run = params.get("dry_run").and_then(Value::as_bool).unwrap_or(false);
     let path = open_help(topic, dry_run).map_err(|e| e.rpc())?;
@@ -891,7 +1015,7 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
             MethodSchema {
                 name: "editor.help_open",
                 tool: "help_open",
-                description: "Help ▸ Documentation or Help ▸ Agent guide: open the local book page (the rendered \
+                description: "Help ▸ Documentation, Help ▸ Agent guide or Help ▸ Glossary: open the local book page (the rendered \
                     book, else the generated manual, else the Markdown sources; $REGIA_BOOK first) in the OS \
                     viewer. help_docs_missing when no local copy exists; help_open_failed when the viewer \
                     cannot start. `dry_run` answers the file without opening it.",
@@ -900,7 +1024,7 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                         name: "topic",
                         kind: "string",
                         required: true,
-                        description: "documentation or agent_guide.",
+                        description: "documentation, agent_guide or glossary (common terms and their Regia Engine names).",
                     },
                     ParamSchema {
                         name: "dry_run",
@@ -920,7 +1044,7 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
             MethodSchema {
                 name: "editor.help_context",
                 tool: "help_context",
-                description: "Contextual help (F1, the help.context command): the book page for a panel (the focused one by default) and, for an Inspector field, the agent page section of its component when one exists. `open: true` opens it in the OS viewer on the next frame. unknown_panel, help_no_page (an extension's panel), bad_field.",
+                description: "Contextual help (F1, the help.context command, an Inspector component's Manual button): the book page for a panel (the focused one by default) and, for an Inspector field or component, the agent page section of its component when one exists. `path` is the local file (the rendered book, else the generated manual, else the Markdown source) and `fragment` the anchor the viewer lands on (the manual's `p-<page>--<anchor>` id; null for a Markdown source). `open: true` opens it in the OS viewer on the next frame. unknown_panel, help_no_page (an extension's panel), bad_field.",
                 params: &[
                     ParamSchema {
                         name: "panel",
@@ -941,7 +1065,7 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                         description: "Open the page (default false: answer only).",
                     },
                 ],
-                result: "{ panel, page, anchor, path, agent_page, queued }",
+                result: "{ panel, page, anchor, path, fragment, agent_page, queued }",
                 mutating: true,
                 permission: Permission::EditScene,
             },
@@ -1118,6 +1242,7 @@ mod tests {
             page: "a page.md".into(),
             anchor: Some("component".into()),
             path: Some(path),
+            fragment: Some("component".into()),
         }));
         let ctx = egui::Context::default();
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
@@ -1169,6 +1294,68 @@ mod tests {
             context_help_in(&roots, None, None).page,
             "user-guide/editor-guide/index.md"
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn hlp02_context_help_lands_on_the_manual_anchor() {
+        let root = regia_test_utils::unique_temp_dir("help_manual_anchor");
+        std::fs::create_dir_all(root.join("book/agents")).expect("agents");
+        std::fs::create_dir_all(root.join("docs/manual")).expect("manual");
+        // The page repeats a heading and shows a `#` comment inside a code fence: the anchor is
+        // numbered the way the rendered pages number it, and the fence is not a heading.
+        std::fs::write(
+            root.join("book/agents/lamps.md"),
+            "# Lamps\n\n## Fields\n\n```toml\n# Lamp settings\n```\n\n## Fields\n\n### The Lamp\tcomponent\n",
+        )
+        .expect("page");
+        std::fs::write(root.join(MANUAL_HTML), "<html>").expect("manual");
+        let roots = vec![root.clone()];
+        let field = HoveredField {
+            component: "Lamp".into(),
+            path: String::new(),
+        };
+        let help = context_help_in(&roots, Some(crate::shell::Panel::Inspector), Some(&field));
+        assert_eq!(help.anchor.as_deref(), Some("the-lamp-component"));
+        assert_eq!(help.path, Some(root.join(MANUAL_HTML)));
+        assert_eq!(
+            help.fragment.as_deref(),
+            Some("p-agents-lamps--the-lamp-component")
+        );
+        // The manual answers the page id for a page without a section.
+        let (path, fragment) =
+            help_target(&roots, "user-guide/editor-guide/inspector.md", None).expect("manual");
+        assert_eq!(path, root.join(MANUAL_HTML));
+        assert_eq!(fragment.as_deref(), Some("p-user-guide-editor-guide-inspector"));
+        let headings =
+            page_headings(&std::fs::read_to_string(root.join("book/agents/lamps.md")).expect("read"));
+        let anchors: Vec<&str> = headings.iter().map(|(_, a)| a.as_str()).collect();
+        assert_eq!(anchors, ["lamps", "fields", "fields-1", "the-lamp-component"]);
+        // The queued help carries the fragment into the URL the viewer opens.
+        let mut world = World::new();
+        world.insert_resource(PendingHelp(help));
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            open_pending_help(ui.ctx(), &mut world)
+        });
+        output.textures_delta.clear();
+        assert!(output.platform_output.commands.iter().any(|command| {
+            matches!(command, egui::OutputCommand::OpenUrl(url)
+                if url.url.ends_with("manual.html#p-agents-lamps--the-lamp-component"))
+        }));
+        // A rendered page wins and keeps the plain section anchor.
+        std::fs::create_dir_all(root.join("book/build/agents")).expect("build");
+        std::fs::write(root.join("book/build/agents/lamps.html"), "<html>").expect("rendered");
+        let help = context_help_in(&roots, Some(crate::shell::Panel::Inspector), Some(&field));
+        assert_eq!(help.path, Some(root.join("book/build/agents/lamps.html")));
+        assert_eq!(help.fragment.as_deref(), Some("the-lamp-component"));
+        // The shipped manual holds the anchor F1 computes for a shipped section.
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        if let Ok(manual) = std::fs::read_to_string(repo.join(MANUAL_HTML)) {
+            let (page, anchor) = component_section(&repo, "UtilityReasoner").expect("section");
+            let id = format!("id=\"{}--{anchor}\"", manual_page_id(&page));
+            assert!(manual.contains(&id), "manual lacks {id}");
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 

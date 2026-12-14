@@ -13,7 +13,7 @@ use super::packet::{
     FRAME_TIMESTAMP_STEP, MAX_PAYLOAD, MAX_PCM_PAYLOAD, VoiceCodecId, VoiceFlags, VoicePacket, VoiceQuality,
     write_multi,
 };
-use super::processing::{EchoReference, ProcessingChain, ProcessingStats, mix_into};
+use super::processing::{BusTapQueue, EchoReference, ProcessingChain, ProcessingStats, mix_into};
 use super::routing::{Candidate, RANK_STAY_IN_MARGIN_DB, rank_speakers_sticky_into};
 use super::settings::{
     LOOPBACK_MAX_FRAMES, LOOPBACK_SENDER, ProcessingSettings, VoiceChannel, VoiceChannelId,
@@ -450,6 +450,8 @@ pub struct VoiceChatSession {
     warned_devices: BTreeSet<String>,
     /// `code -> (count, last frame)` of the errors the session met (spec § 5).
     errors: BTreeMap<&'static str, (u64, u64)>,
+    /// Stateful streaming resampler and staging queue for [`EchoReference::BusTap`] (ADR-11843).
+    bus_tap: BusTapQueue,
 }
 
 impl VoiceChatSession {
@@ -487,6 +489,7 @@ impl VoiceChatSession {
             report_ring: ReportRing::new(settings.report_buffer_seconds),
             processing: ProcessingChain::new(settings.processing, settings.quality.sample_rate()),
             reference_frame: vec![0.0; settings.quality.frame_samples()],
+            bus_tap: BusTapQueue::new(settings.quality.sample_rate()),
             settings,
             user,
             local_sender: 0,
@@ -1442,6 +1445,16 @@ impl VoiceChatSession {
             }
         }
         // Echo cancellation, noise suppression and gain (each off unless set, ADR-2608).
+        // For `EchoReference::BusTap`, pull one capture-aligned 20 ms frame from the staging queue
+        // right before AEC runs so 30/60 fps audio drains never overflow or splice silence into
+        // the adaptive filter's far end (ADR-11843).
+        if self.processing.reference_source() == EchoReference::BusTap
+            && self.processing.echo_cancel_effective()
+            && self.bus_tap.pop_frame(&mut self.reference_frame)
+        {
+            self.processing
+                .push_aligned_reference_frame(&self.reference_frame);
+        }
         self.processing.process(&mut frame);
         let wants = self.gate.wants_talk(&frame, talk_pressed);
         let out = self.tx.step(wants);
@@ -1951,11 +1964,15 @@ impl VoiceChatSession {
     /// turns it on, so a session with no output keeps nothing.
     pub fn set_output_tap(&mut self, on: bool) {
         self.output_tap = on;
-        if self.processing.reference_source() == EchoReference::Playout {
+        if matches!(
+            self.processing.reference_source(),
+            EchoReference::Playout | EchoReference::BusTap
+        ) {
             self.processing.set_reference_attached(on);
         }
         if !on {
             self.output.clear();
+            self.bus_tap.clear();
         }
     }
 
@@ -2022,11 +2039,15 @@ impl VoiceChatSession {
         let source = self.processing.reference_source();
         let mut chain = ProcessingChain::new(self.settings.processing, quality.sample_rate());
         chain.set_reference_source(source);
-        if source == EchoReference::Playout {
+        if matches!(source, EchoReference::Playout | EchoReference::BusTap) {
             chain.set_reference_attached(self.output_tap);
         }
         self.processing = chain;
         self.reference_frame = vec![0.0; quality.frame_samples()];
+        self.bus_tap = BusTapQueue::new(quality.sample_rate());
+        if source == EchoReference::BusTap {
+            self.bus_tap.prepare();
+        }
     }
 
     // ----- processing (spec § 2.7, ADR-2608) ----------------------------------------------
@@ -2035,6 +2056,9 @@ impl VoiceChatSession {
     /// on starts fresh; one that stays on keeps what it learned. The project settings follow, so
     /// [`settings`](Self::settings) reports the change.
     pub fn set_processing(&mut self, processing: ProcessingSettings) {
+        if processing.echo_cancel != self.settings.processing.echo_cancel {
+            self.bus_tap.clear();
+        }
         self.settings.processing = processing;
         self.processing.configure(processing);
     }
@@ -2057,11 +2081,18 @@ impl VoiceChatSession {
     }
 
     /// Chooses where echo cancellation's far-end reference comes from: the session's own
-    /// playout (default) or frames the host pushes with
+    /// playout (default), the final mixed output tapped after the bus tree
+    /// ([`EchoReference::BusTap`]), or frames the host pushes with
     /// [`push_echo_reference`](Self::push_echo_reference).
     pub fn set_echo_reference(&mut self, source: EchoReference) {
+        if source != self.processing.reference_source() {
+            self.bus_tap.clear();
+        }
+        if source == EchoReference::BusTap {
+            self.bus_tap.prepare();
+        }
         self.processing.set_reference_source(source);
-        if source == EchoReference::Playout {
+        if matches!(source, EchoReference::Playout | EchoReference::BusTap) {
             self.processing.set_reference_attached(self.output_tap);
         } else {
             self.processing.set_reference_attached(false);
@@ -2069,12 +2100,31 @@ impl VoiceChatSession {
     }
 
     /// Pushes far-end reference samples (mono, at the capture rate, about one 20 ms frame per
-    /// tick) when the source is [`EchoReference::External`]: for instance the final game mix
-    /// tapped after the bus tree. Ignored for the `Playout` source.
+    /// tick) when the source is [`EchoReference::External`]. Ignored for other sources.
     pub fn push_echo_reference(&mut self, samples: &[f32]) {
         if self.processing.reference_source() == EchoReference::External {
             self.processing.push_reference(samples);
         }
+    }
+
+    /// Pushes a batch of mono final-mix samples drained from the audio engine's main-track bus
+    /// tap (`Audio::drain_echo_reference`) at `src_rate` Hz with recorded output block latency
+    /// `latency_ms` (spec 59 § 2.7, ADR-11571, ADR-11843). Ignored unless the reference source is
+    /// [`EchoReference::BusTap`]. Samples are resampled statefully into a staging queue and
+    /// consumed one exact 20 ms capture frame per voice tick.
+    pub fn push_bus_tap_reference(&mut self, samples: &[f32], src_rate: u32, latency_ms: f32) {
+        if self.processing.reference_source() != EchoReference::BusTap {
+            return;
+        }
+        self.processing.set_reference_latency_ms(latency_ms);
+        if !self.settings.processing.echo_cancel || samples.is_empty() || src_rate == 0 {
+            return;
+        }
+        if !self.processing.reference_attached() {
+            self.processing.set_reference_attached(true);
+        }
+        let (frames, dropped) = self.bus_tap.push(samples, src_rate);
+        self.processing.record_bus_tap_stats(frames, dropped);
     }
 
     // ----- observation ---------------------------------------------------------------------

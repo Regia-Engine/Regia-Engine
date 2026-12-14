@@ -458,8 +458,46 @@ fn handler_of(world: &World, name: &str) -> Option<Handler> {
 /// `asset_kind_unknown`; `F0003` when the file does not exist; the panel method's own codes.
 pub fn open(world: &mut World, path: &str) -> Result<Opened, RpcError> {
     let _span = tracing::info_span!(target: "regia_editor", "asset_open", path).entered();
+    let opened = open_inner(world, path)?;
+    crate::content_unused::note_opened(world, &project_relative(path));
+    Ok(opened)
+}
+
+/// The open kind used when a `.data.ron` file holds a `regia_2d::SpriteClip` (sniffed from the
+/// data asset header on disk, ADR-13688).
+pub const SPRITE_CLIP_KIND: OpenKind = OpenKind {
+    name: "sprite_clip",
+    suffixes: &[".data.ron"],
+    panel: Some(Panel::SpriteClip),
+    route: method("editor.sprite_clip_edit"),
+    state: Some(("editor.sprite_clip_edit", "path")),
+};
+
+/// Maximum size of a `.data.ron` file read while sniffing its type header (4 MiB).
+const MAX_SNIFF_BYTES: u64 = 4 << 20;
+
+/// Returns `true` when `full` is a readable data asset file whose `type` is
+/// `regia_2d::frame_clip::SpriteClip`. Any read or parse failure returns `false` so the normal
+/// data asset route handles malformed files.
+fn is_sprite_clip_data_asset(full: &std::path::Path) -> bool {
+    let Ok(meta) = std::fs::metadata(full) else {
+        return false;
+    };
+    if meta.len() > MAX_SNIFF_BYTES {
+        return false;
+    }
+    let Ok(text) = std::fs::read_to_string(full) else {
+        return false;
+    };
+    let Ok(header) = regia_asset::data_asset::DataAssetFile::header(&text) else {
+        return false;
+    };
+    header.type_path == <regia_2d::SpriteClip as regia_ecs::reflect::TypePath>::type_path()
+}
+
+fn open_inner(world: &mut World, path: &str) -> Result<Opened, RpcError> {
     let rel = project_relative(path);
-    let kind = kind_of(&rel).ok_or_else(|| unknown_kind(&rel))?;
+    let mut kind = kind_of(&rel).ok_or_else(|| unknown_kind(&rel))?;
     let root = crate::agent_ext::agent_root(world);
     if !rel.starts_with("builtin:") {
         let full = regia_agent::req_path::project_path_in(&root, "path", &rel)?;
@@ -468,6 +506,9 @@ pub fn open(world: &mut World, path: &str) -> Result<Opened, RpcError> {
                 format!("no file {rel}"),
                 "the path is project-relative (assets/…); see editor.list_assets",
             ));
+        }
+        if kind.name == "data_asset" && is_sprite_clip_data_asset(&full) {
+            kind = &SPRITE_CLIP_KIND;
         }
     }
     let reply = match kind.route {
@@ -487,6 +528,7 @@ pub fn open(world: &mut World, path: &str) -> Result<Opened, RpcError> {
                     "see editor.open_prefab",
                 )
             })?;
+            crate::missing_refs::check_after_open(world, &root.join(&rel));
             Some(json!({ "editing": rel }))
         }
         OpenRoute::Method {
@@ -589,6 +631,7 @@ pub fn open_level_guarded(world: &mut World, rel: &str) -> Result<(), RpcError> 
         .map_err(|message| refuse("asset_open_failed", message))?;
     world.insert_resource(level);
     crate::level_io::reset_edit_state(world);
+    crate::missing_refs::check_after_open(world, &full);
     Ok(())
 }
 
@@ -624,6 +667,20 @@ pub fn open_from_browser(
     open_level: &mut crate::level_io::OpenLevel,
     rel: &str,
 ) -> Option<String> {
+    let known = kind_of(rel).is_some() && state.project_root.is_some();
+    let refusal = open_from_browser_inner(world, state, open_level, rel);
+    if known && refusal.is_none() {
+        crate::content_unused::note_opened(world, rel);
+    }
+    refusal
+}
+
+fn open_from_browser_inner(
+    world: &mut World,
+    state: &mut crate::content::ContentBrowserState,
+    open_level: &mut crate::level_io::OpenLevel,
+    rel: &str,
+) -> Option<String> {
     let kind = kind_of(rel)?;
     let root = state.project_root.clone()?;
     match kind.route {
@@ -648,6 +705,7 @@ pub fn open_from_browser(
                 Ok(level) => {
                     *open_level = level;
                     crate::level_io::reset_edit_state(world);
+                    crate::missing_refs::check_after_open(world, &full);
                     None
                 }
                 Err(err) => Some(err),

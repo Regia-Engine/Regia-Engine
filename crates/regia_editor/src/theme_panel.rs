@@ -12,19 +12,20 @@
 //! The panel never touches the running game's theme; the file it saves is what a game loads.
 //! The editor chrome stays on the ADR-229 tokens (`crate::theme`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use regia_ecs::prelude::*;
 use regia_ui::UiColor;
 use regia_ui::theme_file::{
-    BUILTIN_THEME_SOURCES, Density, FontDef, PropMap, PropValue, ResolvedTheme, StyleRule, ThemeFile,
+    BUILTIN_THEME_SOURCES, Density, FontDef, PropMap, PropValue, ResolvedTheme, Scheme, StyleRule, ThemeFile,
     ThemeSet, TokenValue, TypeDef, parse_theme_ron,
 };
 use regia_ui::theme_resolve::builtin_theme_set;
 use regia_ui::theme_tokens::{Easing, Value};
 
 use crate::shared_panel_history::{SharedDoc, SharedHistory, StepKind};
+use crate::theme_recipe::ThemeRecipe;
 
 /// A failed panel operation: a stable lowercase `code` (documented in `book/agents/ui-theme-panel.md`)
 /// and a message that names the key path.
@@ -178,6 +179,31 @@ pub struct ThemePanel {
     pub new_name: String,
     /// Text buffer: save path.
     pub save_path: String,
+    /// The Generate section's inputs.
+    pub recipe: ThemeRecipe,
+    /// Token keys a generation leaves alone: the ones set by hand since the draft was opened
+    /// (view state, not saved and not on the undo stack).
+    kept: BTreeSet<String>,
+    /// The Generate section's preview, for the recipe, keep set and revision it was built from.
+    recipe_cache: Option<(ThemeRecipe, u64, RecipePreview)>,
+}
+
+/// What [`ThemePanel::generate`] changed.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct GenerateReport {
+    /// Keys the recipe wrote, sorted.
+    pub generated: Vec<String>,
+    /// Recipe keys left at their hand-set values, sorted.
+    pub kept: Vec<String>,
+}
+
+/// A recipe's result measured without touching the draft.
+#[derive(Debug, Clone, Default)]
+pub struct RecipePreview {
+    /// Swatches as [`ThemePanel::preview`] returns them.
+    pub swatches: Vec<(&'static str, [u8; 4], [u8; 4])>,
+    /// The lint of the would-be draft.
+    pub findings: Vec<LintFinding>,
 }
 
 impl Default for ThemePanel {
@@ -210,6 +236,9 @@ impl Default for ThemePanel {
             error: None,
             new_name: String::new(),
             save_path: String::new(),
+            recipe: ThemeRecipe::default(),
+            kept: BTreeSet::new(),
+            recipe_cache: None,
         }
     }
 }
@@ -324,7 +353,10 @@ impl ThemePanel {
 
     /// Switches the density the rows and the lint resolve for.
     pub fn set_density(&mut self, density: Density) {
-        self.density = density;
+        if self.density != density {
+            self.density = density;
+            self.recipe_cache = None;
+        }
     }
 
     /// True when the draft differs from what was last saved (or loaded).
@@ -370,6 +402,7 @@ impl ThemePanel {
         self.undo.clear();
         self.redo.clear();
         self.serial = next_serial();
+        self.kept.clear();
         self.selection = StyleSelection::default();
         self.pin = None;
         self.saved = file.to_ron_string().ok();
@@ -395,6 +428,7 @@ impl ThemePanel {
         self.undo.clear();
         self.redo.clear();
         self.serial = next_serial();
+        self.kept.clear();
         self.selection = StyleSelection::default();
         self.pin = None;
         self.saved = file.to_ron_string().ok();
@@ -442,6 +476,7 @@ impl ThemePanel {
         self.undo.clear();
         self.redo.clear();
         self.serial = next_serial();
+        self.kept.clear();
         self.selection = StyleSelection::default();
         self.pin = None;
         self.draft = Some(file);
@@ -535,7 +570,9 @@ impl ThemePanel {
             .map_err(|m| PanelError::new("invalid_token", format!("tokens.{key}: {m}")))
             .map_err(|e| self.fail(e))?;
         file.tokens.insert(key.to_owned(), value);
-        self.commit(file)
+        self.commit(file)?;
+        self.kept.insert(key.to_owned());
+        Ok(())
     }
 
     /// Sets a colour token from sRGB bytes.
@@ -552,7 +589,9 @@ impl ThemePanel {
                 format!("the draft does not set `{key}`"),
             )));
         }
-        self.commit(file)
+        self.commit(file)?;
+        self.kept.remove(key);
+        Ok(())
     }
 
     /// Puts back a draft taken earlier with [`ThemePanel::draft`] and its
@@ -604,67 +643,80 @@ impl ThemePanel {
     /// Lints the draft: contrast pairs, touch size, keys the built-in theme does not define and
     /// resolve errors. An empty list means a clean theme.
     pub fn lint(&self) -> Result<Vec<LintFinding>, PanelError> {
-        let draft = self.require_draft()?;
-        let mut out = Vec::new();
-        let theme = match self.set.resolve(&draft.name, Some(self.density)) {
-            Ok(t) => t,
-            Err(e) => {
-                out.push(LintFinding {
-                    code: "resolve_error",
-                    severity: Severity::Error,
-                    key: draft.name.clone(),
-                    message: e.to_string(),
-                });
-                return Ok(out);
-            }
-        };
-        for (fg, bg, required) in CONTRAST_PAIRS {
-            if let (Some(f), Some(b)) = (theme.color(fg), theme.color(bg)) {
-                let ratio = contrast_ratio(f, b);
-                if ratio < required {
-                    out.push(LintFinding {
-                        code: "contrast",
-                        severity: Severity::Error,
-                        key: fg.to_owned(),
-                        message: format!("`{fg}` on `{bg}` is {ratio:.2}:1, needs {required}:1"),
-                    });
-                }
-            }
-        }
-        if let (Some(touch), Some(control)) =
-            (theme.number("size.touch-min"), theme.number("size.control.md"))
-            && control < touch
-        {
-            out.push(LintFinding {
-                code: "touch_target",
-                severity: Severity::Warning,
-                key: "size.control.md".to_owned(),
-                message: format!("`size.control.md` is {control} UI px, below `size.touch-min` {touch}"),
-            });
-        }
-        for key in self.set.unknown_token_keys(&draft.name) {
-            out.push(LintFinding {
-                code: "unknown_key",
-                severity: Severity::Warning,
-                key: key.clone(),
-                message: format!("`{key}` is not a token the built-in theme defines"),
-            });
-        }
-        Ok(out)
+        Ok(lint_in(&self.set, self.require_draft()?, self.density))
     }
 
     /// The preview swatches: label, foreground and background as sRGB bytes. Roles the theme does
     /// not resolve are skipped.
     pub fn preview(&self) -> Vec<(&'static str, [u8; 4], [u8; 4])> {
-        let Ok(theme) = self.resolved() else {
-            return Vec::new();
+        self.draft
+            .as_ref()
+            .map(|draft| preview_in(&self.set, &draft.name, self.density))
+            .unwrap_or_default()
+    }
+
+    /// Token keys a generation leaves alone: the ones set by hand (or kept) since the draft was
+    /// opened, sorted.
+    pub fn kept_tokens(&self) -> Vec<String> {
+        self.kept.iter().cloned().collect()
+    }
+
+    /// Adds `key` to (or with `keep` false removes it from) the keys a generation leaves alone.
+    /// View state: no undo step and no revision change.
+    pub fn keep_token(&mut self, key: &str, keep: bool) {
+        let key = key.trim();
+        let changed = if keep {
+            self.kept.insert(key.to_owned())
+        } else {
+            self.kept.remove(key)
         };
-        PREVIEW_ROLES
-            .iter()
-            .filter_map(|(label, fg, bg)| {
-                Some((*label, to_srgb8(theme.color(fg)?), to_srgb8(theme.color(bg)?)))
-            })
-            .collect()
+        if changed {
+            self.recipe_cache = None;
+        }
+    }
+
+    /// Builds the whole theme from `recipe` into the draft as one undo step: the color roles, the
+    /// border widths, the corner radii and the scheme. Keys set by hand since the draft was opened
+    /// and the keys in `keep` (added to the kept set) keep their values.
+    ///
+    /// # Errors
+    /// `no_draft` when nothing is open, `invalid_recipe` when an input is out of range, or
+    /// `invalid_token` when the theme set refuses the result.
+    pub fn generate(&mut self, recipe: &ThemeRecipe, keep: &[String]) -> Result<GenerateReport, PanelError> {
+        let _span = tracing::info_span!("theme_panel_generate").entered();
+        recipe
+            .validate()
+            .map_err(|m| PanelError::new("invalid_recipe", m))
+            .map_err(|e| self.fail(e))?;
+        let mut file = self.draft_clone()?;
+        let mut kept = self.kept.clone();
+        kept.extend(keep.iter().map(|k| k.trim().to_owned()));
+        let report = apply_recipe(&mut file, recipe, &kept);
+        self.commit(file)?;
+        self.kept = kept;
+        Ok(report)
+    }
+
+    /// What [`ThemePanel::generate`] would give, measured on a copy: the swatches and the lint.
+    /// The draft, the history and the revision are untouched.
+    ///
+    /// # Errors
+    /// `no_draft` when nothing is open, `invalid_recipe` when an input is out of range, or
+    /// `invalid_token` when the theme set refuses the result.
+    pub fn recipe_preview(&self, recipe: &ThemeRecipe) -> Result<RecipePreview, PanelError> {
+        let _span = tracing::info_span!("theme_panel_recipe_preview").entered();
+        recipe
+            .validate()
+            .map_err(|m| PanelError::new("invalid_recipe", m))?;
+        let mut file = self.require_draft()?.clone();
+        apply_recipe(&mut file, recipe, &self.kept);
+        let mut set = self.set.clone();
+        set.insert(file.clone())
+            .map_err(|e| PanelError::new("invalid_token", e.to_string()))?;
+        Ok(RecipePreview {
+            swatches: preview_in(&set, &file.name, self.density),
+            findings: lint_in(&set, &file, self.density),
+        })
     }
 
     /// The draft as `.theme.ron` text.
@@ -710,6 +762,85 @@ impl ThemePanel {
     }
 }
 
+/// The lint of `draft` inside `set` for `density` (see [`ThemePanel::lint`]).
+fn lint_in(set: &ThemeSet, draft: &ThemeFile, density: Density) -> Vec<LintFinding> {
+    let mut out = Vec::new();
+    let theme = match set.resolve(&draft.name, Some(density)) {
+        Ok(t) => t,
+        Err(e) => {
+            out.push(LintFinding {
+                code: "resolve_error",
+                severity: Severity::Error,
+                key: draft.name.clone(),
+                message: e.to_string(),
+            });
+            return out;
+        }
+    };
+    for (fg, bg, required) in CONTRAST_PAIRS {
+        if let (Some(f), Some(b)) = (theme.color(fg), theme.color(bg)) {
+            let ratio = contrast_ratio(f, b);
+            if ratio < required {
+                out.push(LintFinding {
+                    code: "contrast",
+                    severity: Severity::Error,
+                    key: fg.to_owned(),
+                    message: format!("`{fg}` on `{bg}` is {ratio:.2}:1, needs {required}:1"),
+                });
+            }
+        }
+    }
+    if let (Some(touch), Some(control)) = (theme.number("size.touch-min"), theme.number("size.control.md"))
+        && control < touch
+    {
+        out.push(LintFinding {
+            code: "touch_target",
+            severity: Severity::Warning,
+            key: "size.control.md".to_owned(),
+            message: format!("`size.control.md` is {control} UI px, below `size.touch-min` {touch}"),
+        });
+    }
+    for key in set.unknown_token_keys(&draft.name) {
+        out.push(LintFinding {
+            code: "unknown_key",
+            severity: Severity::Warning,
+            key: key.clone(),
+            message: format!("`{key}` is not a token the built-in theme defines"),
+        });
+    }
+    out
+}
+
+/// The swatches of `name` inside `set` for `density` (see [`ThemePanel::preview`]).
+fn preview_in(set: &ThemeSet, name: &str, density: Density) -> Vec<(&'static str, [u8; 4], [u8; 4])> {
+    let Ok(theme) = set.resolve(name, Some(density)) else {
+        return Vec::new();
+    };
+    PREVIEW_ROLES
+        .iter()
+        .filter_map(|(label, fg, bg)| Some((*label, to_srgb8(theme.color(fg)?), to_srgb8(theme.color(bg)?))))
+        .collect()
+}
+
+/// Writes `recipe`'s tokens and scheme into `file`, leaving the keys in `kept` alone.
+fn apply_recipe(file: &mut ThemeFile, recipe: &ThemeRecipe, kept: &BTreeSet<String>) -> GenerateReport {
+    let mut report = GenerateReport::default();
+    file.scheme = Some(if recipe.is_dark() {
+        Scheme::Dark
+    } else {
+        Scheme::Light
+    });
+    for (key, value) in crate::theme_recipe::generate(recipe) {
+        if kept.contains(&key) {
+            report.kept.push(key);
+        } else {
+            file.tokens.insert(key.clone(), value);
+            report.generated.push(key);
+        }
+    }
+    report
+}
+
 fn color32(rgba: [u8; 4]) -> egui::Color32 {
     egui::Color32::from_rgba_unmultiplied(rgba[0], rgba[1], rgba[2], rgba[3])
 }
@@ -726,6 +857,7 @@ pub fn theme_panel(ui: &mut egui::Ui, world: &mut World) {
         .show(ui, |ui| {
             draw(ui, &mut panel);
             if panel.draft().is_some() {
+                draw_generate(ui, &mut panel, apply, None);
                 crate::theme_gallery::draw_gallery(ui, world, &mut panel);
                 draw_styles(ui, &mut panel, &editor_source, apply);
             }
@@ -865,17 +997,116 @@ fn draw_row(ui: &mut egui::Ui, panel: &mut ThemePanel, row: &TokenRow) {
     });
 }
 
+/// The Generate section: the recipe inputs, a preview of the result with its lint count, and
+/// Apply (one undo step). The preview is rebuilt when the recipe, kept keys, density or draft
+/// change. `open` controls the expanded state for offscreen captures.
+fn draw_generate(ui: &mut egui::Ui, panel: &mut ThemePanel, apply: bool, open: Option<bool>) {
+    egui::CollapsingHeader::new(tr!("ed-theme-panel-generate", "Generate"))
+        .id_salt("theme_panel_generate")
+        .open(open)
+        .show(ui, |ui| {
+            let mut recipe = panel.recipe;
+            egui::Grid::new("theme_panel_generate_grid").num_columns(2).show(ui, |ui| {
+                for (label, color) in [
+                    (tr!("ed-theme-panel-generate-base", "Base color"), &mut recipe.base),
+                    (tr!("ed-theme-panel-generate-accent", "Accent"), &mut recipe.accent),
+                ] {
+                    ui.label(&label);
+                    let mut rgba = color.to_srgba_unmultiplied();
+                    let response = ui.color_edit_button_srgba_unmultiplied(&mut rgba);
+                    response.widget_info(|| {
+                        egui::WidgetInfo::labeled(egui::WidgetType::ColorButton, ui.is_enabled(), &label)
+                    });
+                    if response.changed() {
+                        *color = egui::Color32::from_rgb(rgba[0], rgba[1], rgba[2]);
+                    }
+                    ui.end_row();
+                }
+                for (label, value, range, speed) in [
+                    (
+                        tr!("ed-theme-panel-generate-contrast", "Contrast"),
+                        &mut recipe.contrast,
+                        crate::theme_recipe::CONTRAST_RANGE,
+                        0.002,
+                    ),
+                    (
+                        tr!("ed-theme-panel-generate-border-width", "Border width"),
+                        &mut recipe.border_width,
+                        crate::theme_recipe::BORDER_WIDTH_RANGE,
+                        0.1,
+                    ),
+                    (
+                        tr!("ed-theme-panel-generate-corner-radius", "Corner radius"),
+                        &mut recipe.corner_radius,
+                        crate::theme_recipe::CORNER_RADIUS_RANGE,
+                        0.25,
+                    ),
+                ] {
+                    ui.label(&label);
+                    let response =
+                        ui.add(egui::DragValue::new(value).range(range.0..=range.1).speed(speed));
+                    response.widget_info(|| {
+                        egui::WidgetInfo::labeled(egui::WidgetType::DragValue, ui.is_enabled(), &label)
+                    });
+                    ui.end_row();
+                }
+            });
+            panel.recipe = recipe;
+            let fresh = panel
+                .recipe_cache
+                .as_ref()
+                .is_some_and(|(r, rev, _)| *r == recipe && *rev == panel.revision());
+            if !fresh {
+                let preview = panel.recipe_preview(&recipe).unwrap_or_default();
+                panel.recipe_cache = Some((recipe, panel.revision(), preview));
+            }
+            if let Some((_, _, preview)) = &panel.recipe_cache {
+                draw_swatches(ui, &preview.swatches);
+                let errors = preview
+                    .findings
+                    .iter()
+                    .filter(|f| f.severity == Severity::Error)
+                    .count();
+                if errors == 0 {
+                    ui.weak(tr!("ed-theme-panel-generate-lint-clean", "Result lint: clean"));
+                } else {
+                    ui.label(tr!(
+                        "ed-theme-panel-generate-lint-errors",
+                        "Result lint: { $errors ->\n    [one] { $errors } error\n   *[other] { $errors } errors\n}",
+                        errors = errors
+                    ));
+                }
+            }
+            let kept = panel.kept_tokens();
+            if !kept.is_empty() {
+                ui.weak(tr!(
+                    "ed-theme-panel-generate-kept",
+                    "Kept as set by hand: { $keys }",
+                    keys = kept.join(", ")
+                ));
+            }
+            let response = ui.button(tr!("ed-theme-panel-generate-apply", "Apply to draft"));
+            if response.clicked() && apply {
+                let _ = panel.generate(&recipe, &[]);
+            }
+        });
+}
+
 fn draw_preview(ui: &mut egui::Ui, panel: &ThemePanel) {
+    draw_swatches(ui, &panel.preview());
+}
+
+fn draw_swatches(ui: &mut egui::Ui, swatches: &[(&'static str, [u8; 4], [u8; 4])]) {
     ui.horizontal_wrapped(|ui| {
-        for (label, fg, bg) in panel.preview() {
+        for (label, fg, bg) in swatches {
             let (rect, _) = ui.allocate_exact_size(egui::vec2(96.0, 34.0), egui::Sense::hover());
-            ui.painter().rect_filled(rect, 4.0, color32(bg));
+            ui.painter().rect_filled(rect, 4.0, color32(*bg));
             ui.painter().text(
                 rect.center(),
                 egui::Align2::CENTER_CENTER,
-                label,
+                *label,
                 egui::FontId::proportional(13.0),
-                color32(fg),
+                color32(*fg),
             );
         }
     });
@@ -1199,6 +1430,249 @@ mod tests {
             "no temp file left behind"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// VIS-02: a theme generated from any base color passes the lint and saves as a `.theme.ron`
+    /// that loads back; hand-set tokens survive regeneration and a generation is one undo step.
+    #[test]
+    fn generated_themes_from_changed_base_colors_lint_clean_and_save() {
+        use crate::theme_recipe::{RECIPE_KEYS, ThemeRecipe};
+        let dir = regia_test_utils::unique_temp_dir("theme-panel-generate");
+        let rgb = egui::Color32::from_rgb;
+        let bases = [
+            rgb(0x10, 0x1a, 0x33),
+            rgb(0x76, 0x76, 0x76),
+            rgb(0x80, 0x80, 0x80),
+            rgb(0xf4, 0xf1, 0xe8),
+            rgb(0xc0, 0x10, 0x10),
+            rgb(0x00, 0xa0, 0xa0),
+            egui::Color32::BLACK,
+            egui::Color32::WHITE,
+        ];
+        let accents = [
+            rgb(0x3d, 0x9d, 0xf0),
+            rgb(0xff, 0xd0, 0x00),
+            rgb(0x20, 0x20, 0x60),
+        ];
+        for (i, base) in bases.into_iter().enumerate() {
+            for (j, accent) in accents.into_iter().enumerate() {
+                for contrast in [0.0, 0.035, 0.2] {
+                    let mut p = child();
+                    let recipe = ThemeRecipe {
+                        base,
+                        accent,
+                        contrast,
+                        border_width: 2.0,
+                        corner_radius: 6.0,
+                    };
+                    let report = p.generate(&recipe, &[]).expect("generate");
+                    assert_eq!(report.generated.len(), RECIPE_KEYS.len());
+                    let findings = p.lint().expect("lint");
+                    assert!(
+                        findings.is_empty(),
+                        "{base:?} {accent:?} {contrast}: {findings:?}"
+                    );
+                    let preview = p.recipe_preview(&recipe).expect("preview");
+                    assert!(preview.findings.is_empty(), "the preview measures the same theme");
+                    let path = dir.join(format!("gen-{i}-{j}-{}.theme.ron", (contrast * 1000.0) as u32));
+                    p.save_to(&path).expect("save");
+                    let mut q = ThemePanel::new();
+                    q.open_path(&path).expect("reopen");
+                    assert_eq!(
+                        q.draft(),
+                        p.draft(),
+                        "the saved file loads back to the same draft"
+                    );
+                    assert!(q.lint().expect("lint").is_empty());
+                }
+            }
+        }
+
+        let mut p = child();
+        let before = p.draft().cloned();
+        p.set_token("radius.md", "3").expect("hand-set");
+        let recipe = ThemeRecipe::default();
+        let report = p
+            .generate(&recipe, &["color.text-disabled".to_owned()])
+            .expect("generate");
+        assert_eq!(report.kept, ["color.text-disabled", "radius.md"]);
+        assert_eq!(
+            p.draft().and_then(|d| d.tokens.get("radius.md")),
+            Some(&TokenValue::Number(3.0)),
+            "a hand-set token keeps its value"
+        );
+        assert!(
+            p.draft()
+                .is_some_and(|d| !d.tokens.contains_key("color.text-disabled"))
+        );
+        let after_set = p.draft().cloned();
+        p.history(false).expect("undo");
+        assert_ne!(p.draft().cloned(), after_set);
+        assert_eq!(
+            p.draft().and_then(|d| d.tokens.get("radius.md")),
+            Some(&TokenValue::Number(3.0)),
+            "one undo takes back the whole generation and nothing before it"
+        );
+        p.history(false).expect("undo the hand-set token");
+        assert_eq!(p.draft().cloned(), before);
+        let bad = ThemeRecipe {
+            contrast: 0.5,
+            ..recipe
+        };
+        assert_eq!(p.generate(&bad, &[]).expect_err("range").code, "invalid_recipe");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn generate_preview_refreshes_when_a_token_is_no_longer_kept() {
+        let mut panel = open("regia-dark");
+        panel
+            .set_token("color.accent", "#ff0000")
+            .expect("hand-set accent");
+        let revision = panel.revision();
+        let before = panel.to_ron().expect("draft");
+        let ctx = egui::Context::default();
+        let frame = |panel: &mut ThemePanel| {
+            let _ = crate::canvas_keys::test_input::frame(&ctx, [1800.0, 1400.0], vec![], |ui| {
+                draw_generate(ui, panel, false, Some(true));
+            });
+        };
+        frame(&mut panel);
+        let kept = panel
+            .recipe_cache
+            .as_ref()
+            .expect("preview drawn")
+            .2
+            .swatches
+            .clone();
+        panel.keep_token("color.accent", false);
+        frame(&mut panel);
+        let regenerated = &panel.recipe_cache.as_ref().expect("preview refreshed").2.swatches;
+        assert_ne!(
+            *regenerated, kept,
+            "unkeeping the accent changes the live preview"
+        );
+        assert_eq!(
+            *regenerated,
+            panel
+                .recipe_preview(&panel.recipe)
+                .expect("fresh preview")
+                .swatches
+        );
+        assert_eq!(panel.revision(), revision, "keep is view state");
+        assert_eq!(panel.to_ron().expect("same draft"), before);
+    }
+
+    #[test]
+    fn generate_preview_refreshes_when_the_density_changes() {
+        let mut panel = open("regia-dark");
+        let mut file = panel.draft().expect("draft").clone();
+        file.densities
+            .entry("compact".into())
+            .or_default()
+            .insert("color.accent".into(), TokenValue::Text("#ff0000".into()));
+        panel.commit(file).expect("density overlay");
+        let before = panel.to_ron().expect("draft");
+        let revision = panel.revision();
+        let ctx = egui::Context::default();
+        let frame = |panel: &mut ThemePanel| {
+            let _ = crate::canvas_keys::test_input::frame(&ctx, [1800.0, 1400.0], vec![], |ui| {
+                draw_generate(ui, panel, false, Some(true));
+            });
+        };
+        frame(&mut panel);
+        let comfortable = panel
+            .recipe_cache
+            .as_ref()
+            .expect("preview drawn")
+            .2
+            .swatches
+            .clone();
+        panel.set_density(Density::Compact);
+        frame(&mut panel);
+        let compact = &panel.recipe_cache.as_ref().expect("compact preview").2.swatches;
+        assert_ne!(*compact, comfortable, "density-specific roles change the preview");
+        assert_eq!(
+            *compact,
+            panel
+                .recipe_preview(&panel.recipe)
+                .expect("fresh preview")
+                .swatches
+        );
+        assert_eq!(panel.revision(), revision, "density is view state");
+        assert_eq!(panel.to_ron().expect("unchanged draft"), before);
+    }
+
+    #[test]
+    fn generate_contrast_boundaries_keep_lint_and_preview_readable() {
+        for base in [
+            egui::Color32::from_rgb(0x50, 0x50, 0x50),
+            egui::Color32::from_rgb(0x59, 0x59, 0x59),
+            egui::Color32::from_rgb(0x77, 0x77, 0x77),
+            egui::Color32::from_rgb(0x33, 0x44, 0x55),
+        ] {
+            for contrast in [0.0, crate::theme_recipe::CONTRAST_RANGE.1] {
+                let mut panel = open("regia-dark");
+                let recipe = ThemeRecipe {
+                    base,
+                    contrast,
+                    ..ThemeRecipe::default()
+                };
+                panel.generate(&recipe, &[]).expect("valid recipe");
+                let findings = panel.lint().expect("lint");
+                assert!(findings.is_empty(), "{base:?}, {contrast}: {findings:?}");
+                for (label, fg, bg) in panel.preview() {
+                    let ratio = crate::a11y_audit::contrast_ratio(color32(fg), color32(bg));
+                    assert!(ratio >= 4.5, "{base:?}, {contrast}, {label}: {ratio}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn generate_section_preview_changes_without_editing_the_draft() {
+        let device = regia_render::RenderDevice::shared_headless().expect("offscreen adapter");
+        let mut panel = open("regia-dark");
+        let before = panel.to_ron().expect("draft");
+        let revision = panel.revision();
+        let render = |panel: &mut ThemePanel| {
+            crate::anim::capture::render_ui_offscreen(&device, [900, 550], 2, |ui| {
+                draw_generate(ui, panel, false, Some(true));
+            })
+            .expect("Generate section capture")
+        };
+        let dark = render(&mut panel);
+        panel.recipe.base = egui::Color32::from_rgb(0xf4, 0xf1, 0xe8);
+        panel.recipe.accent = egui::Color32::from_rgb(0x8c, 0xd8, 0xff);
+        let light = render(&mut panel);
+        assert_eq!([dark.width(), dark.height()], [900, 550]);
+        assert_eq!([light.width(), light.height()], [900, 550]);
+        assert!(
+            dark.pixels != light.pixels,
+            "recipe inputs change the drawn preview"
+        );
+        assert_eq!(panel.revision(), revision);
+        assert_eq!(panel.to_ron().expect("unchanged draft"), before);
+        assert!(
+            panel
+                .recipe_preview(&panel.recipe)
+                .expect("preview")
+                .findings
+                .is_empty()
+        );
+        if std::env::var_os("REGIA_KEEP_THEME_EVIDENCE").is_some() {
+            let dir = regia_test_utils::unique_temp_dir("theme-generate-section");
+            let evidence = serde_json::json!({
+                "width": 900, "height": 550, "mime": "image/png",
+                "dark": crate::render::viewport_png_base64(&dark).expect("dark PNG"),
+                "light": crate::render::viewport_png_base64(&light).expect("light PNG"),
+            });
+            let tmp = dir.join("generate-section.json.tmp");
+            std::fs::write(&tmp, serde_json::to_vec_pretty(&evidence).expect("JSON"))
+                .expect("write evidence");
+            std::fs::rename(&tmp, dir.join("generate-section.json")).expect("publish evidence");
+            println!("theme generation section evidence: {}", dir.display());
+        }
     }
 
     /// Every theme the engine ships is a built-in name here, so none can be overwritten by a draft
@@ -1554,7 +2028,17 @@ impl ThemePanel {
             }
             file.name = name.into();
         }
-        self.commit(file)
+        self.commit(file)?;
+        if let Some(tokens) = patch.get("tokens").and_then(serde_json::Value::as_object) {
+            for (key, value) in tokens {
+                if value.is_null() {
+                    self.kept.remove(key);
+                } else {
+                    self.kept.insert(key.clone());
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Undo or redo a whole draft operation, including a selective import.

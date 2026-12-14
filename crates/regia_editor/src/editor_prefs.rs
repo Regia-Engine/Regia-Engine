@@ -45,6 +45,8 @@ pub const KEYMAP_FILE: &str = "editor_keymap.ron";
 /// The user's default dock layout inside the user config directory (`crate::editor_layout`).
 pub const USER_LAYOUT_FILE: &str = "editor_layout.ron";
 
+pub(crate) const SHOW_ADVANCED_PREF: &str = "inspector.show_advanced";
+
 /// One stored value.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum PrefValue {
@@ -165,6 +167,29 @@ pub struct PrefDef {
     pub kind: PrefKind,
     /// The value with no preference set.
     pub default: PrefDefault,
+    /// Whether the Preferences window lists the setting by default or behind "Show advanced"
+    /// (ADR-13317). Search finds both tiers.
+    pub tier: PrefTier,
+}
+
+/// Which list a setting belongs to in the Preferences window (ADR-13317).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PrefTier {
+    /// Listed by default: the settings most people change.
+    Basic,
+    /// Listed when "Show advanced" is on, or when a search matches it.
+    Advanced,
+}
+
+impl PrefTier {
+    /// The stable name: `basic` or `advanced` (agent JSON).
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Basic => "basic",
+            Self::Advanced => "advanced",
+        }
+    }
 }
 
 impl PrefDef {
@@ -250,11 +275,15 @@ impl PrefDef {
         }
     }
 
-    /// The text the search matches: `Category: Label key description`.
+    /// The text the search matches: `Category: Label key description tier`.
     fn haystack(&self) -> String {
         format!(
-            "{}: {} {} {}",
-            self.category, self.label, self.key, self.description
+            "{}: {} {} {} {}",
+            self.category,
+            self.label,
+            self.key,
+            self.description,
+            self.tier.name()
         )
     }
 }
@@ -301,6 +330,11 @@ fn check_text_value(key: &str, text: &str) -> Result<(), String> {
             ));
         }
     }
+    if key == crate::l10n::runtime::LANGUAGE_PREF && !crate::l10n::runtime::valid_language_pref(text) {
+        return Err(format!(
+            "{key} takes \"system\" or a language tag such as \"fr\" or \"pt-BR\""
+        ));
+    }
     if key == CUSTOM_THEME_PREF && !text.is_empty() && !crate::theme::valid_theme_name(text) {
         return Err(format!(
             "{key} takes a saved theme name (letters, digits, spaces, - and _), or \"\" for none"
@@ -312,12 +346,40 @@ fn check_text_value(key: &str, text: &str) -> Result<(), String> {
 /// Every editor preference, in the Preferences window's order.
 pub const PREFS: &[PrefDef] = &[
     PrefDef {
+        key: "window.start_monitor",
+        category: "Appearance",
+        label: "Startup display",
+        description: "Open on the last used, primary or fixed display at the next start.",
+        kind: PrefKind::Choice(&["last_used", "primary", "fixed"]),
+        default: PrefDefault::Text("last_used"),
+        tier: PrefTier::Advanced,
+    },
+    PrefDef {
+        key: "window.fixed_monitor",
+        category: "Appearance",
+        label: "Fixed display name",
+        description: "Exact OS display name used by the fixed startup display choice. A missing display falls back to the primary display.",
+        kind: PrefKind::Text { max: 256 },
+        default: PrefDefault::Text(""),
+        tier: PrefTier::Advanced,
+    },
+    PrefDef {
+        key: "ui.dialog_button_order",
+        category: "Appearance",
+        label: "Dialog button order",
+        description: "Use the platform order, or put the accepting action before or after the other confirmation buttons. Applies to the next editor confirmation.",
+        kind: PrefKind::Choice(&["platform", "accept_first", "accept_last"]),
+        default: PrefDefault::Text("platform"),
+        tier: PrefTier::Advanced,
+    },
+    PrefDef {
         key: "appearance.theme",
         category: "Appearance",
         label: "Theme",
         description: "The editor's colors: Piercing Graphite (default), AMOLED Night, Paper, high contrast, or one of the built-in UI themes.",
         kind: PrefKind::Choice(THEME_CHOICES),
         default: PrefDefault::Text("default"),
+        tier: PrefTier::Basic,
     },
     PrefDef {
         key: "appearance.ui_scale",
@@ -326,6 +388,7 @@ pub const PREFS: &[PrefDef] = &[
         description: "Zoom of the whole editor interface, on top of the display's scale.",
         kind: PrefKind::Float { min: 0.5, max: 3.0 },
         default: PrefDefault::Float(1.0),
+        tier: PrefTier::Basic,
     },
     // Appearance: text scale, saved theme and diagnostic colors (spec addendum § 21, ADR-7838).
     PrefDef {
@@ -335,6 +398,28 @@ pub const PREFS: &[PrefDef] = &[
         description: "Size of the editor's text, separate from the UI scale (which also grows spacing and icons).",
         kind: PrefKind::Float { min: 0.8, max: 2.0 },
         default: PrefDefault::Float(1.0),
+        tier: PrefTier::Basic,
+    },
+    // Editor language (spec 126 § 7.4, § 8).
+    PrefDef {
+        key: crate::l10n::runtime::LANGUAGE_PREF,
+        category: "Appearance",
+        label: "Language",
+        description: "The editor's interface language: system follows the operating system, or a language tag such as fr. The --editor-language flag and REGIA_EDITOR_LANGUAGE win over it.",
+        kind: PrefKind::Text {
+            max: crate::l10n::runtime::MAX_TAG_LEN,
+        },
+        default: PrefDefault::Text(crate::l10n::runtime::SYSTEM_LANGUAGE),
+        tier: PrefTier::Basic,
+    },
+    PrefDef {
+        key: crate::l10n::runtime::TEST_LOCALES_PREF,
+        category: "Appearance",
+        label: "Show test languages",
+        description: "List the test languages in the language picker: en-XA (accented and longer), en-XD (keys) and ar-XB (right to left).",
+        kind: PrefKind::Bool,
+        default: PrefDefault::Bool(false),
+        tier: PrefTier::Advanced,
     },
     // Motion and density (BRAND-GUIDE 9, ADR-8705; `crate::brand_motion`).
     PrefDef {
@@ -344,6 +429,7 @@ pub const PREFS: &[PrefDef] = &[
         description: "No overlay fades, a static … instead of the spinner, and a parked progress block.",
         kind: PrefKind::Bool,
         default: PrefDefault::Bool(false),
+        tier: PrefTier::Basic,
     },
     PrefDef {
         key: crate::brand_motion::DENSITY_PREF,
@@ -352,6 +438,25 @@ pub const PREFS: &[PrefDef] = &[
         description: "compact (the desktop default: controls 24 points tall) or comfortable (44-point targets).",
         kind: PrefKind::Choice(crate::brand_motion::DENSITY_CHOICES),
         default: PrefDefault::Text("compact"),
+        tier: PrefTier::Basic,
+    },
+    PrefDef {
+        key: crate::brand_motion::TOOLTIP_DELAY_PREF,
+        category: "Appearance",
+        label: "Tooltip delay",
+        description: "How long the pointer rests on a control before its tooltip shows: short (0.25 s), normal (0.5 s), long (1.5 s) or off.",
+        kind: PrefKind::Choice(crate::brand_motion::TOOLTIP_DELAY_CHOICES),
+        default: PrefDefault::Text("normal"),
+        tier: PrefTier::Basic,
+    },
+    PrefDef {
+        key: crate::overlay_backdrop::OVERLAY_BLUR_PREF,
+        category: "Appearance",
+        label: "Blur behind overlays",
+        description: "Windows, menus, popups and tooltips show the editor behind them blurred, through a translucent fill. Off under Reduce motion.",
+        kind: PrefKind::Bool,
+        default: PrefDefault::Bool(false),
+        tier: PrefTier::Basic,
     },
     PrefDef {
         key: CUSTOM_THEME_PREF,
@@ -360,6 +465,7 @@ pub const PREFS: &[PrefDef] = &[
         description: "A theme saved from the Theme page (themes/<name>.editor_theme.ron in the user config directory); empty uses the Theme choice.",
         kind: PrefKind::Text { max: 64 },
         default: PrefDefault::Text(""),
+        tier: PrefTier::Advanced,
     },
     PrefDef {
         key: "appearance.color_error",
@@ -368,6 +474,7 @@ pub const PREFS: &[PrefDef] = &[
         description: "Color of errors in the Output Log, the Problems panel, status lines and badges, as #rrggbb; empty uses the theme's.",
         kind: PrefKind::Text { max: 7 },
         default: PrefDefault::Text(""),
+        tier: PrefTier::Advanced,
     },
     PrefDef {
         key: "appearance.color_warning",
@@ -376,6 +483,7 @@ pub const PREFS: &[PrefDef] = &[
         description: "Color of warnings in the Output Log, the Problems panel, status lines and badges, as #rrggbb; empty uses the theme's.",
         kind: PrefKind::Text { max: 7 },
         default: PrefDefault::Text(""),
+        tier: PrefTier::Advanced,
     },
     PrefDef {
         key: "appearance.color_info",
@@ -384,6 +492,7 @@ pub const PREFS: &[PrefDef] = &[
         description: "Color of information lines in the Output Log and the Problems panel, as #rrggbb; empty uses the theme's.",
         kind: PrefKind::Text { max: 7 },
         default: PrefDefault::Text(""),
+        tier: PrefTier::Advanced,
     },
     PrefDef {
         key: "appearance.color_success",
@@ -392,6 +501,7 @@ pub const PREFS: &[PrefDef] = &[
         description: "Color of passing checks and valid items, as #rrggbb; empty uses the theme's.",
         kind: PrefKind::Text { max: 7 },
         default: PrefDefault::Text(""),
+        tier: PrefTier::Advanced,
     },
     PrefDef {
         key: crate::chrome_color_vision::PREF_KEY,
@@ -400,6 +510,19 @@ pub const PREFS: &[PrefDef] = &[
         description: "Simulate or compensate a color-vision deficiency on the editor chrome and the viewport (View > Color Vision sets it too, and it is kept for the next session).",
         kind: PrefKind::Choice(crate::chrome_color_vision::PREF_CHOICES),
         default: PrefDefault::Text("off"),
+        tier: PrefTier::Basic,
+    },
+    PrefDef {
+        key: crate::icon_set::SATURATION_PREF,
+        category: "Appearance",
+        label: "Icon saturation",
+        description: "How vivid the editor's colored icons are: 0 gray, 1 as designed, 2 twice as vivid. Icons stay readable on light themes at every value.",
+        kind: PrefKind::Float {
+            min: crate::icon_set::SATURATION_RANGE.0,
+            max: crate::icon_set::SATURATION_RANGE.1,
+        },
+        default: PrefDefault::Float(1.0),
+        tier: PrefTier::Basic,
     },
     PrefDef {
         key: "camera.fly_speed",
@@ -408,6 +531,7 @@ pub const PREFS: &[PrefDef] = &[
         description: "The viewport camera's fly speed in meters per second when a session starts (the scroll wheel still changes it).",
         kind: PrefKind::Float { min: 0.1, max: 500.0 },
         default: PrefDefault::Float(6.0),
+        tier: PrefTier::Basic,
     },
     PrefDef {
         key: "camera.field_of_view",
@@ -419,6 +543,7 @@ pub const PREFS: &[PrefDef] = &[
             max: 120.0,
         },
         default: PrefDefault::Float(60.0),
+        tier: PrefTier::Basic,
     },
     PrefDef {
         key: "viewport.grid",
@@ -427,6 +552,7 @@ pub const PREFS: &[PrefDef] = &[
         description: "Whether the viewport grid shows when the editor starts.",
         kind: PrefKind::Bool,
         default: PrefDefault::Bool(true),
+        tier: PrefTier::Basic,
     },
     PrefDef {
         key: "viewport.realtime",
@@ -436,6 +562,7 @@ pub const PREFS: &[PrefDef] = &[
             on change and the editor idles (ADR-10809).",
         kind: PrefKind::Bool,
         default: PrefDefault::Bool(false),
+        tier: PrefTier::Basic,
     },
     PrefDef {
         key: "autosave.interval_minutes",
@@ -444,6 +571,7 @@ pub const PREFS: &[PrefDef] = &[
         description: "How often a level with unsaved edits is autosaved for crash recovery; 0 turns autosave off.",
         kind: PrefKind::Int { min: 0, max: 120 },
         default: PrefDefault::Int(5),
+        tier: PrefTier::Basic,
     },
     PrefDef {
         key: "history.keep_autosaves",
@@ -452,6 +580,7 @@ pub const PREFS: &[PrefDef] = &[
         description: "How many autosave versions File ▸ Version History keeps per level and document; 0 keeps none.",
         kind: PrefKind::Int { min: 0, max: 100 },
         default: PrefDefault::Int(10),
+        tier: PrefTier::Advanced,
     },
     PrefDef {
         key: "history.keep_saves",
@@ -460,6 +589,7 @@ pub const PREFS: &[PrefDef] = &[
         description: "How many manual-save versions File ▸ Version History keeps per level and document; 0 keeps none.",
         kind: PrefKind::Int { min: 0, max: 100 },
         default: PrefDefault::Int(10),
+        tier: PrefTier::Advanced,
     },
     PrefDef {
         key: "history.max_mb",
@@ -468,6 +598,7 @@ pub const PREFS: &[PrefDef] = &[
         description: "The most disk space the project's version history may use; the oldest versions go first.",
         kind: PrefKind::Int { min: 1, max: 100_000 },
         default: PrefDefault::Int(512),
+        tier: PrefTier::Advanced,
     },
     PrefDef {
         key: "layout.restore",
@@ -476,6 +607,7 @@ pub const PREFS: &[PrefDef] = &[
         description: "Open a project with its saved dock layout (or your default layout) instead of the built-in one.",
         kind: PrefKind::Bool,
         default: PrefDefault::Bool(true),
+        tier: PrefTier::Basic,
     },
     PrefDef {
         key: "layout.save_on_exit",
@@ -484,6 +616,35 @@ pub const PREFS: &[PrefDef] = &[
         description: "Save the dock layout into the project when the editor closes.",
         kind: PrefKind::Bool,
         default: PrefDefault::Bool(true),
+        tier: PrefTier::Basic,
+    },
+    // Tab appearance (`crate::tab_appearance`, ADR-13317): read every frame, so a change applies live.
+    PrefDef {
+        key: crate::tab_appearance::TINT_PREF,
+        category: "Layout",
+        label: "Tint tabs by asset kind",
+        description: "Color each editor tab by the kind of asset it edits (materials, animation, audio, effects, interface, logic, data, terrain); tool tabs stay plain.",
+        kind: PrefKind::Bool,
+        default: PrefDefault::Bool(false),
+        tier: PrefTier::Basic,
+    },
+    PrefDef {
+        key: crate::tab_appearance::CLOSE_PREF,
+        category: "Layout",
+        label: "Tab close buttons",
+        description: "Where tabs show a close button: on every tab, only on each group's active tab, or never (tabs still close from their menu).",
+        kind: PrefKind::Choice(crate::tab_appearance::CLOSE_CHOICES),
+        default: PrefDefault::Text("always"),
+        tier: PrefTier::Basic,
+    },
+    PrefDef {
+        key: crate::tab_appearance::LABEL_PREF,
+        category: "Layout",
+        label: "Tab labels",
+        description: "What a tab shows: its name, its kind icon, or both. An icon-only tab keeps its full name for screen readers and its tooltip.",
+        kind: PrefKind::Choice(crate::tab_appearance::LABEL_CHOICES),
+        default: PrefDefault::Text("text"),
+        tier: PrefTier::Basic,
     },
     PrefDef {
         key: "code.editor_command",
@@ -492,6 +653,7 @@ pub const PREFS: &[PrefDef] = &[
         description: "What a click on file:line in the Output Log runs: code, zed, $EDITOR, or a command with {file}, {line} and {col}. Empty uses [editor] code_editor of .regia/agent.toml, then $VISUAL and $EDITOR. Agents cannot change it.",
         kind: PrefKind::Text { max: 1024 },
         default: PrefDefault::Text(""),
+        tier: PrefTier::Basic,
     },
     PrefDef {
         key: "procgen.hit.path.terrain",
@@ -500,6 +662,7 @@ pub const PREFS: &[PrefDef] = &[
         description: "Whether the procedural Path tool's cursor ray may hit terrain (spec 67 § 5.3).",
         kind: PrefKind::Bool,
         default: PrefDefault::Bool(true),
+        tier: PrefTier::Advanced,
     },
     PrefDef {
         key: "procgen.hit.path.meshes",
@@ -508,6 +671,7 @@ pub const PREFS: &[PrefDef] = &[
         description: "Whether the procedural Path tool's cursor ray may hit meshes.",
         kind: PrefKind::Bool,
         default: PrefDefault::Bool(true),
+        tier: PrefTier::Advanced,
     },
     PrefDef {
         key: "procgen.hit.path.skip_generated",
@@ -516,6 +680,7 @@ pub const PREFS: &[PrefDef] = &[
         description: "Whether the procedural Path tool ignores entities a generator made, so it never builds on its own output.",
         kind: PrefKind::Bool,
         default: PrefDefault::Bool(true),
+        tier: PrefTier::Advanced,
     },
     PrefDef {
         key: "procgen.hit.path.physics_mask",
@@ -527,6 +692,7 @@ pub const PREFS: &[PrefDef] = &[
             max: 4_294_967_295,
         },
         default: PrefDefault::Int(4_294_967_295),
+        tier: PrefTier::Advanced,
     },
     PrefDef {
         key: "procgen.hit.area.terrain",
@@ -535,6 +701,7 @@ pub const PREFS: &[PrefDef] = &[
         description: "Whether the procedural Area tool's cursor ray may hit terrain (spec 67 § 5.3).",
         kind: PrefKind::Bool,
         default: PrefDefault::Bool(true),
+        tier: PrefTier::Advanced,
     },
     PrefDef {
         key: "procgen.hit.area.meshes",
@@ -543,6 +710,7 @@ pub const PREFS: &[PrefDef] = &[
         description: "Whether the procedural Area tool's cursor ray may hit meshes.",
         kind: PrefKind::Bool,
         default: PrefDefault::Bool(true),
+        tier: PrefTier::Advanced,
     },
     PrefDef {
         key: "procgen.hit.area.skip_generated",
@@ -551,6 +719,7 @@ pub const PREFS: &[PrefDef] = &[
         description: "Whether the procedural Area tool ignores entities a generator made, so it never builds on its own output.",
         kind: PrefKind::Bool,
         default: PrefDefault::Bool(true),
+        tier: PrefTier::Advanced,
     },
     PrefDef {
         key: "procgen.hit.area.physics_mask",
@@ -562,6 +731,7 @@ pub const PREFS: &[PrefDef] = &[
             max: 4_294_967_295,
         },
         default: PrefDefault::Int(4_294_967_295),
+        tier: PrefTier::Advanced,
     },
     PrefDef {
         key: "procgen.hit.paint.terrain",
@@ -570,6 +740,7 @@ pub const PREFS: &[PrefDef] = &[
         description: "Whether the procedural Paint tool's cursor ray may hit terrain (spec 67 § 5.3).",
         kind: PrefKind::Bool,
         default: PrefDefault::Bool(true),
+        tier: PrefTier::Advanced,
     },
     PrefDef {
         key: "procgen.hit.paint.meshes",
@@ -578,6 +749,7 @@ pub const PREFS: &[PrefDef] = &[
         description: "Whether the procedural Paint tool's cursor ray may hit meshes.",
         kind: PrefKind::Bool,
         default: PrefDefault::Bool(true),
+        tier: PrefTier::Advanced,
     },
     PrefDef {
         key: "procgen.hit.paint.skip_generated",
@@ -586,6 +758,7 @@ pub const PREFS: &[PrefDef] = &[
         description: "Whether the procedural Paint tool ignores entities a generator made, so it never builds on its own output.",
         kind: PrefKind::Bool,
         default: PrefDefault::Bool(true),
+        tier: PrefTier::Advanced,
     },
     PrefDef {
         key: "procgen.hit.paint.physics_mask",
@@ -597,6 +770,7 @@ pub const PREFS: &[PrefDef] = &[
             max: 4_294_967_295,
         },
         default: PrefDefault::Int(4_294_967_295),
+        tier: PrefTier::Advanced,
     },
     PrefDef {
         key: "procgen.hit.box.terrain",
@@ -605,6 +779,7 @@ pub const PREFS: &[PrefDef] = &[
         description: "Whether the procedural Box tool's cursor ray may hit terrain (spec 67 § 5.3).",
         kind: PrefKind::Bool,
         default: PrefDefault::Bool(true),
+        tier: PrefTier::Advanced,
     },
     PrefDef {
         key: "procgen.hit.box.meshes",
@@ -613,6 +788,7 @@ pub const PREFS: &[PrefDef] = &[
         description: "Whether the procedural Box tool's cursor ray may hit meshes.",
         kind: PrefKind::Bool,
         default: PrefDefault::Bool(true),
+        tier: PrefTier::Advanced,
     },
     PrefDef {
         key: "procgen.hit.box.skip_generated",
@@ -621,6 +797,7 @@ pub const PREFS: &[PrefDef] = &[
         description: "Whether the procedural Box tool ignores entities a generator made, so it never builds on its own output.",
         kind: PrefKind::Bool,
         default: PrefDefault::Bool(true),
+        tier: PrefTier::Advanced,
     },
     PrefDef {
         key: "procgen.hit.box.physics_mask",
@@ -632,6 +809,7 @@ pub const PREFS: &[PrefDef] = &[
             max: 4_294_967_295,
         },
         default: PrefDefault::Int(4_294_967_295),
+        tier: PrefTier::Advanced,
     },
     // The separate play window (`crate::play_window`, ADR-7272): written when the window closes.
     PrefDef {
@@ -641,6 +819,7 @@ pub const PREFS: &[PrefDef] = &[
         description: "Width of the separate play window in physical pixels (remembered from the last one).",
         kind: PrefKind::Int { min: 160, max: 16384 },
         default: PrefDefault::Int(1280),
+        tier: PrefTier::Advanced,
     },
     PrefDef {
         key: "play.window_height",
@@ -649,6 +828,7 @@ pub const PREFS: &[PrefDef] = &[
         description: "Height of the separate play window in physical pixels (remembered from the last one).",
         kind: PrefKind::Int { min: 120, max: 16384 },
         default: PrefDefault::Int(720),
+        tier: PrefTier::Advanced,
     },
     PrefDef {
         key: "play.window_placed",
@@ -657,6 +837,7 @@ pub const PREFS: &[PrefDef] = &[
         description: "Open the play window where the last one was; off lets the window system place it (Wayland always does).",
         kind: PrefKind::Bool,
         default: PrefDefault::Bool(false),
+        tier: PrefTier::Advanced,
     },
     PrefDef {
         key: "play.window_x",
@@ -668,6 +849,7 @@ pub const PREFS: &[PrefDef] = &[
             max: 65536,
         },
         default: PrefDefault::Int(0),
+        tier: PrefTier::Advanced,
     },
     PrefDef {
         key: "play.window_y",
@@ -679,6 +861,7 @@ pub const PREFS: &[PrefDef] = &[
             max: 65536,
         },
         default: PrefDefault::Int(0),
+        tier: PrefTier::Advanced,
     },
     // The play window's chosen resolution (`crate::play_window::PlayResolution`, ADR-7283).
     PrefDef {
@@ -688,6 +871,7 @@ pub const PREFS: &[PrefDef] = &[
         description: "Size the play world renders at in the play window, scaled to fit with bars: the window's own size, a preset (720p, 1080p, phone 9:16 or 9:19.5, tablet 3:4) or custom.",
         kind: PrefKind::Choice(crate::play_window::RESOLUTION_CHOICES),
         default: PrefDefault::Text("window"),
+        tier: PrefTier::Basic,
     },
     PrefDef {
         key: "play.resolution_width",
@@ -696,6 +880,7 @@ pub const PREFS: &[PrefDef] = &[
         description: "Width of the custom play resolution, pixels (used when the play resolution is custom).",
         kind: PrefKind::Int { min: 16, max: 16384 },
         default: PrefDefault::Int(1280),
+        tier: PrefTier::Advanced,
     },
     PrefDef {
         key: "play.resolution_height",
@@ -704,6 +889,17 @@ pub const PREFS: &[PrefDef] = &[
         description: "Height of the custom play resolution, pixels (used when the play resolution is custom).",
         kind: PrefKind::Int { min: 16, max: 16384 },
         default: PrefDefault::Int(720),
+        tier: PrefTier::Advanced,
+    },
+    // The Play button's mode before any session starts (`crate::play_memory`, ADR-13366).
+    PrefDef {
+        key: "play.default_mode",
+        category: "Play",
+        label: "Play button default",
+        description: "How the Play button starts play until a session has started (after that it repeats the last play mode): in the viewport, in a separate window or as Simulate.",
+        kind: PrefKind::Choice(crate::play_memory::PLAY_LAUNCH_CHOICES),
+        default: PrefDefault::Text("viewport"),
+        tier: PrefTier::Basic,
     },
     // Viewport navigation (ADR-7755): the session defaults of `camera_nav::CameraNav` and the clip planes.
     PrefDef {
@@ -713,6 +909,7 @@ pub const PREFS: &[PrefDef] = &[
         description: "Horizontal orbit drags turn the camera the other way.",
         kind: PrefKind::Bool,
         default: PrefDefault::Bool(false),
+        tier: PrefTier::Basic,
     },
     PrefDef {
         key: "camera.invert_orbit_y",
@@ -721,6 +918,7 @@ pub const PREFS: &[PrefDef] = &[
         description: "Vertical orbit drags tilt the camera the other way.",
         kind: PrefKind::Bool,
         default: PrefDefault::Bool(false),
+        tier: PrefTier::Basic,
     },
     PrefDef {
         key: "camera.invert_pan_x",
@@ -729,6 +927,7 @@ pub const PREFS: &[PrefDef] = &[
         description: "Horizontal pan drags move the view the other way.",
         kind: PrefKind::Bool,
         default: PrefDefault::Bool(false),
+        tier: PrefTier::Advanced,
     },
     PrefDef {
         key: "camera.invert_pan_y",
@@ -737,6 +936,7 @@ pub const PREFS: &[PrefDef] = &[
         description: "Vertical pan drags move the view the other way.",
         kind: PrefKind::Bool,
         default: PrefDefault::Bool(false),
+        tier: PrefTier::Advanced,
     },
     PrefDef {
         key: "camera.invert_fly_y",
@@ -745,6 +945,7 @@ pub const PREFS: &[PrefDef] = &[
         description: "Vertical look drags while flying (secondary button) tilt the other way.",
         kind: PrefKind::Bool,
         default: PrefDefault::Bool(false),
+        tier: PrefTier::Advanced,
     },
     PrefDef {
         key: "camera.invert_wheel",
@@ -753,6 +954,7 @@ pub const PREFS: &[PrefDef] = &[
         description: "The wheel zooms (and changes the fly speed) the other way.",
         kind: PrefKind::Bool,
         default: PrefDefault::Bool(false),
+        tier: PrefTier::Advanced,
     },
     PrefDef {
         key: "camera.speed_with_distance",
@@ -761,6 +963,7 @@ pub const PREFS: &[PrefDef] = &[
         description: "The fly speed grows with the distance to the orbit target (the set speed at 8 m).",
         kind: PrefKind::Bool,
         default: PrefDefault::Bool(false),
+        tier: PrefTier::Advanced,
     },
     PrefDef {
         key: "camera.orbit_selection",
@@ -769,6 +972,7 @@ pub const PREFS: &[PrefDef] = &[
         description: "Orbit drags turn around the selection's center without framing it first (the target when nothing is selected).",
         kind: PrefKind::Bool,
         default: PrefDefault::Bool(false),
+        tier: PrefTier::Basic,
     },
     PrefDef {
         key: "camera.zoom_to_cursor",
@@ -777,6 +981,7 @@ pub const PREFS: &[PrefDef] = &[
         description: "The wheel zooms toward the point under the pointer instead of the view center.",
         kind: PrefKind::Bool,
         default: PrefDefault::Bool(true),
+        tier: PrefTier::Basic,
     },
     PrefDef {
         key: "camera.trackpad_scroll",
@@ -785,6 +990,7 @@ pub const PREFS: &[PrefDef] = &[
         description: "What two-finger trackpad scrolling does in the viewport: auto (pans on macOS, zooms like a wheel elsewhere), pan (pinch zooms), or zoom. A mouse wheel always zooms.",
         kind: PrefKind::Choice(crate::os_input::TRACKPAD_SCROLL_NAMES),
         default: PrefDefault::Text("auto"),
+        tier: PrefTier::Basic,
     },
     PrefDef {
         key: "camera.navigation_preset",
@@ -793,6 +999,7 @@ pub const PREFS: &[PrefDef] = &[
         description: "Mouse chords and view keys: Regia default, three-button mouse emulation (Alt+Shift+left pans), or numpad emulation (the number row as a keypad for views).",
         kind: PrefKind::Choice(crate::camera_nav::NAV_PRESET_NAMES),
         default: PrefDefault::Text("regia_default"),
+        tier: PrefTier::Basic,
     },
     PrefDef {
         key: "camera.near_clip",
@@ -804,6 +1011,7 @@ pub const PREFS: &[PrefDef] = &[
             max: 100.0,
         },
         default: PrefDefault::Float(0.1),
+        tier: PrefTier::Advanced,
     },
     PrefDef {
         key: "camera.far_clip",
@@ -815,6 +1023,7 @@ pub const PREFS: &[PrefDef] = &[
             max: 100000.0,
         },
         default: PrefDefault::Float(4000.0),
+        tier: PrefTier::Advanced,
     },
     // The selected camera's picture-in-picture preview size (`crate::camera_preview`, ADR-7768).
     PrefDef {
@@ -824,6 +1033,37 @@ pub const PREFS: &[PrefDef] = &[
         description: "Size of the selected scene camera's picture-in-picture preview in the viewport: off, small, medium or large.",
         kind: PrefKind::Choice(crate::camera_preview::SIZE_CHOICES),
         default: PrefDefault::Text("medium"),
+        tier: PrefTier::Basic,
+    },
+    PrefDef {
+        key: SHOW_ADVANCED_PREF,
+        category: "Inspector",
+        label: "Always show advanced fields",
+        description: "Show advanced fields directly in each Inspector category.",
+        kind: PrefKind::Bool,
+        default: PrefDefault::Bool(false),
+        tier: PrefTier::Basic,
+    },
+    // Box and lasso selection rules (`crate::region_select`, ADR-13223); read where they act.
+    PrefDef {
+        key: "viewport.box_select_mode",
+        category: "Viewport",
+        label: "Box select mode",
+        description: "Which objects a box or lasso drag selects: touching (any visible part inside), enclosed \
+            (the whole object inside) or direction (a drag to the right encloses, a drag to the left touches).",
+        kind: PrefKind::Choice(crate::region_select::MODE_CHOICES),
+        default: PrefDefault::Text("touching"),
+        tier: PrefTier::Basic,
+    },
+    PrefDef {
+        key: "viewport.box_select_occluded",
+        category: "Viewport",
+        label: "Box select includes hidden-behind objects",
+        description: "Whether a box or lasso drag also selects objects hidden behind others (by their bounds), \
+            not only the objects it can see.",
+        kind: PrefKind::Bool,
+        default: PrefDefault::Bool(false),
+        tier: PrefTier::Basic,
     },
     PrefDef {
         key: "inspector.linked_vectors",
@@ -832,6 +1072,7 @@ pub const PREFS: &[PrefDef] = &[
         description: "Vector fields whose components the inspector edits together (the chain toggle beside the field), as Component.field separated by commas: editing one axis scales the others by the same ratio.",
         kind: PrefKind::Text { max: 1024 },
         default: PrefDefault::Text(""),
+        tier: PrefTier::Advanced,
     },
     PrefDef {
         key: "color.swatches",
@@ -840,6 +1081,7 @@ pub const PREFS: &[PrefDef] = &[
         description: "The color picker's saved swatches: #rrggbbaa colors separated by commas (Save swatch in any color field adds one).",
         kind: PrefKind::Text { max: 32 * 10 },
         default: PrefDefault::Text(""),
+        tier: PrefTier::Advanced,
     },
     PrefDef {
         key: "color.recent",
@@ -848,6 +1090,16 @@ pub const PREFS: &[PrefDef] = &[
         description: "The color picker's recent colors, newest first: #rrggbbaa colors separated by commas.",
         kind: PrefKind::Text { max: 12 * 10 },
         default: PrefDefault::Text(""),
+        tier: PrefTier::Advanced,
+    },
+    PrefDef {
+        key: "content.filter_chips",
+        category: "Content Browser",
+        label: "Filter chips",
+        description: "The Content Browser's own filter chips: a JSON list of { name, query, color } (Filter > Save search as chip adds one; color is signal, warn, error, strong or muted).",
+        kind: PrefKind::Text { max: 16384 },
+        default: PrefDefault::Text(""),
+        tier: PrefTier::Advanced,
     },
     PrefDef {
         key: "vcs.git_command",
@@ -856,6 +1108,7 @@ pub const PREFS: &[PrefDef] = &[
         description: "The git program the Revision Control window runs (a path or a name on PATH). Empty uses git from PATH. Agents cannot change it.",
         kind: PrefKind::Text { max: 1024 },
         default: PrefDefault::Text(""),
+        tier: PrefTier::Advanced,
     },
     PrefDef {
         key: "review.author",
@@ -864,6 +1117,7 @@ pub const PREFS: &[PrefDef] = &[
         description: "Review note author when git user.name is unavailable.",
         kind: PrefKind::Text { max: 256 },
         default: PrefDefault::Text("Reviewer"),
+        tier: PrefTier::Basic,
     },
     // Floated panels as OS windows or inside the main window (ADR-7821).
     PrefDef {
@@ -873,6 +1127,7 @@ pub const PREFS: &[PrefDef] = &[
         description: "Where a floated panel goes: os gives it its own window (it can move to another monitor); in_window keeps every panel inside the editor's one window.",
         kind: PrefKind::Choice(crate::os_windows::FLOAT_MODE_CHOICES),
         default: PrefDefault::Text(crate::os_windows::DEFAULT_FLOAT_MODE),
+        tier: PrefTier::Basic,
     },
     // The play-mode tint (`crate::pie_controls::PREF_TINT`, ADR-7829).
     PrefDef {
@@ -882,6 +1137,7 @@ pub const PREFS: &[PrefDef] = &[
         description: "While a play session runs, border the play viewport and tint the play toolbar with the theme's play color (accents.play_mode; per network role with client worlds), so edits made in play are obvious.",
         kind: PrefKind::Bool,
         default: PrefDefault::Bool(true),
+        tier: PrefTier::Basic,
     },
     PrefDef {
         key: "agents.commands",
@@ -890,6 +1146,7 @@ pub const PREFS: &[PrefDef] = &[
         description: "JSON list of named commands: [{\"name\":\"Local\",\"command\":[\"agent\",\"--stdio\"]}]. No shell expansion. Keep credentials in the external agent's environment, never in this setting.",
         kind: PrefKind::Text { max: 16384 },
         default: PrefDefault::Text(""),
+        tier: PrefTier::Advanced,
     },
     PrefDef {
         key: "vcs.lock_on_edit",
@@ -898,6 +1155,7 @@ pub const PREFS: &[PrefDef] = &[
         description: "What the first edit of a lockable file (git LFS) does: ask whether to lock it, always lock it, or never lock it.",
         kind: PrefKind::Choice(crate::vcs::locks::LOCK_ON_EDIT_CHOICES),
         default: PrefDefault::Text("ask"),
+        tier: PrefTier::Advanced,
     },
     PrefDef {
         key: "vcs.lockable_read_only",
@@ -906,12 +1164,93 @@ pub const PREFS: &[PrefDef] = &[
         description: "Show lockable files (git LFS) that you do not lock with a read-only badge in the Content Browser.",
         kind: PrefKind::Bool,
         default: PrefDefault::Bool(false),
+        tier: PrefTier::Advanced,
+    },
+    // Shortcut keys by position (`crate::editor_keymap::PHYSICAL_KEYS_PREF`, ADR-13317).
+    PrefDef {
+        key: crate::editor_keymap::PHYSICAL_KEYS_PREF,
+        category: "Keyboard",
+        label: "Match shortcuts by key position",
+        description: "Record and match shortcuts by where a key sits on the keyboard, not by the letter the layout prints on it, so a binding fires on the same keys on any layout. Stored shortcuts name the key at that position on a US layout.",
+        kind: PrefKind::Bool,
+        default: PrefDefault::Bool(false),
+        tier: PrefTier::Advanced,
+    },
+    PrefDef {
+        key: "nav.auto_rebuild",
+        category: "Navigation",
+        label: "Rebuild navigation while editing",
+        description: "While the navigation preview is shown, moving, adding or deleting static collision, terrain or a nav area volume marks the nav tiles it covers dirty and rebuilds the preview after the delay below, without pressing Bake.",
+        kind: PrefKind::Bool,
+        default: PrefDefault::Bool(true),
+        tier: PrefTier::Basic,
+    },
+    PrefDef {
+        key: "nav.rebuild_delay_ms",
+        category: "Navigation",
+        label: "Navigation rebuild delay (ms)",
+        description: "How long the level must stay unedited before dirty nav tiles rebuild, in milliseconds. Each edit restarts the wait.",
+        kind: PrefKind::Int { min: 0, max: 10_000 },
+        default: PrefDefault::Int(500),
+        tier: PrefTier::Advanced,
+    },
+    PrefDef {
+        key: "bake.lightmap_budget_mb",
+        category: "Baking",
+        label: "Lightmap memory budget (MiB)",
+        description: "A lightmap bake of the open level whose estimated texel memory is above this many MiB is refused, with advice on the density that fits. Lay out (a dry run) is never refused.",
+        kind: PrefKind::Int { min: 1, max: 65_536 },
+        default: PrefDefault::Int(256),
+        tier: PrefTier::Advanced,
+    },
+    PrefDef {
+        key: "bake.gi_budget_mb",
+        category: "Baking",
+        label: "GI volume memory budget (MiB)",
+        description: "A GI bake whose probe volume is estimated above this many MiB is refused, with advice on the probe spacing that fits. A dry run is never refused.",
+        kind: PrefKind::Int { min: 1, max: 4096 },
+        default: PrefDefault::Int(256),
+        tier: PrefTier::Advanced,
+    },
+    PrefDef {
+        key: crate::meaning_search::ENABLED_PREF,
+        category: "Search",
+        label: "Meaning search",
+        description: "Rank assets by what you describe in words (universal search d:, editor.meaning_search). The local provider runs on this machine and sends nothing anywhere.",
+        kind: PrefKind::Bool,
+        default: PrefDefault::Bool(false),
+        tier: PrefTier::Basic,
+    },
+    PrefDef {
+        key: crate::meaning_search::PROVIDER_PREF,
+        category: "Search",
+        label: "Meaning search provider",
+        description: "What turns descriptions and asset names into meaning: local (built in, runs on this machine) or command (the program in Meaning search command, which receives asset paths and tags).",
+        kind: PrefKind::Choice(crate::meaning_search::PROVIDER_CHOICES),
+        default: PrefDefault::Text(crate::meaning_search::LOCAL_PROVIDER),
+        tier: PrefTier::Advanced,
+    },
+    PrefDef {
+        key: crate::meaning_search::COMMAND_PREF,
+        category: "Search",
+        label: "Meaning search command",
+        description: "The program the command provider runs, with its arguments (quote an argument that holds spaces). It reads a JSON request of texts on its input and writes one vector per text (book page Meaning search).",
+        kind: PrefKind::Text { max: 1024 },
+        default: PrefDefault::Text(""),
+        tier: PrefTier::Advanced,
     },
 ];
 
 /// Preferences only the owner sets: `editor.prefs_set` refuses them. The code editor command names a
-/// program the editor runs, and a request must never pick the program.
-pub const OWNER_ONLY_PREFS: &[&str] = &["code.editor_command", "vcs.git_command", "agents.commands"];
+/// program the editor runs, and a request must never pick the program; the meaning search provider
+/// and its command decide where asset names may go and which program receives them.
+pub const OWNER_ONLY_PREFS: &[&str] = &[
+    "code.editor_command",
+    "vcs.git_command",
+    "agents.commands",
+    crate::meaning_search::PROVIDER_PREF,
+    crate::meaning_search::COMMAND_PREF,
+];
 
 /// The setting called `key`.
 #[must_use]
@@ -1028,6 +1367,22 @@ impl EditorPreferences {
         match self.get(key) {
             Some(PrefValue::Text(t)) => t,
             _ => String::new(),
+        }
+    }
+
+    /// Borrows text or its registered default (empty for an unknown key or another kind).
+    #[must_use]
+    pub(crate) fn text_ref(&self, key: &str) -> &str {
+        let Some(def) = find_pref(key) else {
+            return "";
+        };
+        match self.values.get(def.key) {
+            Some(PrefValue::Text(value)) => value,
+            Some(_) => "",
+            None => match def.default {
+                PrefDefault::Text(value) => value,
+                _ => "",
+            },
         }
     }
 
@@ -1238,6 +1593,20 @@ impl EditorPreferences {
             .collect();
         rows.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
         rows.into_iter().map(|(_, _, def)| def).collect()
+    }
+
+    /// The rows the Preferences window lists (ADR-13317): with an empty query, the basic settings
+    /// (and the advanced ones when `show_advanced`); with a query, every match of
+    /// [`Self::search`] whatever its tier, so search finds advanced settings with the toggle off.
+    #[must_use]
+    pub fn listed(query: &str, show_advanced: bool) -> Vec<&'static PrefDef> {
+        let rows = Self::search(query);
+        if show_advanced || !query.trim().is_empty() {
+            return rows;
+        }
+        rows.into_iter()
+            .filter(|def| def.tier == PrefTier::Basic)
+            .collect()
     }
 
     /// Reads `editor_prefs.ron` text: migrates, validates and returns the preferences with the
@@ -1858,6 +2227,9 @@ fn apply_one(ctx: Option<&egui::Context>, world: &mut World, key: &str, value: &
         (crate::chrome_color_vision::PREF_KEY, PrefValue::Text(name)) => {
             crate::chrome_color_vision::apply_pref(world, name);
         }
+        (crate::l10n::runtime::LANGUAGE_PREF, PrefValue::Text(language)) => {
+            crate::l10n::runtime::apply_pref(world, language);
+        }
         ("camera.fly_speed", PrefValue::Float(speed)) => {
             world
                 .get_resource_or_insert_with(crate::viewport::EditorCamera::default)
@@ -2334,6 +2706,46 @@ mod tests {
                 .expect_err("parse")
                 .code(),
             "prefs_parse"
+        );
+    }
+
+    /// CMD-07 (ADR-13317): every setting is basic or advanced, both tiers hold settings, the
+    /// window's default list hides the advanced ones and shows them with the toggle, and search
+    /// finds both tiers with the toggle off.
+    #[test]
+    fn prefs_are_tiered_and_search_finds_both_tiers() {
+        let basic: Vec<_> = PREFS.iter().filter(|d| d.tier == PrefTier::Basic).collect();
+        let advanced: Vec<_> = PREFS.iter().filter(|d| d.tier == PrefTier::Advanced).collect();
+        assert_eq!(basic.len() + advanced.len(), PREFS.len(), "every pref has a tier");
+        assert!(
+            !basic.is_empty() && !advanced.is_empty(),
+            "both tiers hold settings"
+        );
+        let default_list = EditorPreferences::listed("", false);
+        assert_eq!(
+            default_list.len(),
+            basic.len(),
+            "the default list is the basic set"
+        );
+        assert!(default_list.iter().all(|d| d.tier == PrefTier::Basic));
+        assert_eq!(
+            EditorPreferences::listed("", true).len(),
+            PREFS.len(),
+            "the toggle shows all"
+        );
+        for def in PREFS {
+            let found = EditorPreferences::listed(def.key, false);
+            assert!(
+                found.iter().any(|d| d.key == def.key),
+                "search finds the {} setting {}",
+                def.tier.name(),
+                def.key
+            );
+        }
+        let by_word = EditorPreferences::listed("advanced", false);
+        assert!(
+            by_word.iter().any(|d| d.tier == PrefTier::Advanced),
+            "the tier name is searchable"
         );
     }
 }

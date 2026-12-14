@@ -1,0 +1,139 @@
+{
+  "schema": "regia.web_package/1",
+  "format_version": 1,
+  "build_id": "4f1c2a9d0e7b65a3c8d1f0e2b9a47c13",
+  "profile": "shipping",
+  "development": false,
+  "game": {
+    "package": "hello_window",
+    "cdylib": "hello_window",
+    "export": "start_web"
+  },
+  "toolchain": {
+    "rustc": "rustc 1.99.0",
+    "cargo_profile": "web-release",
+    "rustflags": "",
+    "wasm_bindgen": "wasm-bindgen 0.2.129",
+    "optimizer": {
+      "applied": {
+        "version": "wasm-opt version 133 (version_133)",
+        "args": [
+          "-Oz",
+          "--strip-debug"
+        ]
+      }
+    },
+    "brotli": "brotli 1.2.1"
+  },
+  "capabilities": [
+    "webassembly",
+    "webgpu|webgl2"
+  ],
+  "variants": [
+    {
+      "name": "single",
+      "state": {
+        "present": {
+          "wasm": "single/game.wasm",
+          "glue": "single/game.js",
+          "initial_memory": 1114112,
+          "maximum_memory": 536870912
+        }
+      }
+    },
+    {
+      "name": "threaded",
+      "state": {
+        "absent": {
+          "reason": "the threaded artifact is built by the threads phase (spec 141 § 4, plan W07), not yet implemented"
+        }
+      }
+    }
+  ],
+  "files": [
+    {
+      "path": "index.html",
+      "role": "bootstrap",
+      "bytes": 1203,
+      "gzip_bytes": 640,
+      "brotli_bytes": 512,
+      "blake3": "0b9f1c4e5d3a2b1c0f9e8d7c6b5a49382716051f0e1d2c3b4a5968778695a4b3"
+    },
+    {
+      "path": "single/game.js",
+      "role": {
+        "glue": "single"
+      },
+      "bytes": 48211,
+      "gzip_bytes": 9876,
+      "brotli_bytes": 8456,
+      "blake3": "1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d"
+    },
+    {
+      "path": "single/game.wasm",
+      "role": {
+        "wasm": "single"
+      },
+      "bytes": 6291456,
+      "gzip_bytes": 2097152,
+      "brotli_bytes": 1572864,
+      "blake3": "2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d3e"
+    },
+    {
+      "path": "single/game.wasm.br",
+      "role": {
+        "encoded": {
+          "of": "single/game.wasm",
+          "encoding": "br"
+        }
+      },
+      "bytes": 1572864,
+      "gzip_bytes": 1572900,
+      "brotli_bytes": 1572870,
+      "blake3": "3e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f"
+    },
+    {
+      "path": "host/_headers",
+      "role": "host",
+      "bytes": 900,
+      "gzip_bytes": 400,
+      "brotli_bytes": 350,
+      "blake3": "4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a"
+    }
+  ],
+  "packs": [],
+  "budgets": {
+    "limits": [
+      {
+        "item": "startup_wasm",
+        "target": 8388608,
+        "limit": 16777216,
+        "source": "default"
+      },
+      {
+        "item": "first_playable",
+        "target": 25165824,
+        "limit": 41943040,
+        "source": "Regia.toml [web.budgets] first_playable_mib = 40"
+      }
+    ],
+    "measures": [
+      {
+        "item": "first_playable",
+        "variant": "single",
+        "measured": 1581832,
+        "limit": 41943040,
+        "within_target": true,
+        "within_limit": true,
+        "files": [
+          "index.html",
+          "single/game.js",
+          "single/game.wasm"
+        ]
+      }
+    ]
+  },
+  "endpoints": [
+    "wss://relay.example.com:4433"
+  ]
+}

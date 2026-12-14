@@ -207,6 +207,37 @@ streamed cache keeps its cooked layout, so growth is refused, as are a non-finit
 and a -X or -Z shift whose cell count is not exactly representable as f32 (ADR-5007)
 (`NavTileCacheError::GridGrowth`, `nav_grid_growth`). Nothing changes on any of those errors.
 
+### 3.8 Editor tools, per-triangle paint and air control (ADR-11424, refined by ADR-11915)
+
+- **Editor** (`regia_editor::nav_link_tools`): `editor.nav_place_link` appends a link to a `.navlinks.ron` (atomic
+  rewrite, one undo step), `editor.nav_place_anchor` places a `NavLinkAnchor` entity from a take-off and a landing point
+  (the landing stored relative to the entity), `editor.nav_paint_triangle` adds a `NavTrianglePaint` row to an entity
+  that carries a static `RigidBody` and a non-sensor box, mesh or heightfield `Collider` (matching the streaming cook's
+  filter; other entities are refused with `nav_tool_no_collider`), and `editor.nav_links` reads the links and anchors
+  back (`book/agents/navigation-editor-tools.md`).
+- **Paint** (`regia_framework::nav_world::NavTrianglePaint`): rows of `(triangle, area)` by the collider's own triangle
+  numbers. The streaming cook applies them over the collider's `NavSurface` area and builds with
+  `build_with_triangle_areas`, so the cooked nav cells keep each painted triangle's id; a malformed `NavTrianglePaint`,
+  a triangle past the collider's count, or an area past 63 fails the cook. The nav cell format does not change.
+- **Air control** (`NavAirControl`, `NavCrowd::set_air_control`, `set_air_input`, `CrowdAgent::flight`; off by
+  default): the mode latches when each crossing starts (enabling air control mid-crossing lets a fixed-arc crossing
+  finish without restarting at `arc.start`; turning it off lets an in-progress flight finish with no input; a walk
+  whose remainder is zero places the body at `arc.start` and starts integrating on the next step). A crossing with an
+  arc is integrated per fixed step. Lateral input accelerates the horizontal velocity (capped at
+  `max(max_speed, take-off speed)`). Moving into the footprint of a polygon whose top is more than 1 mm above the body
+  is a wall collision unless the remaining rising ballistic segment reaches that surface height inside the
+  polygon or inside a polygon reached from it by same-height portals (within 1 cm), or a descending step crosses the
+  polygon's top from above inside its footprint. A polygon at the take-off height (within 1 cm) is not a wall while
+  the body is less than `max_climb` (5 cm when `max_climb` is 0) below it, so a level drop crosses polygon borders on
+  its take-off floor (ADR-12323); moving into a standing agent's cylinder is also a collision. Either
+  collision zeroes the horizontal velocity for the rest of the flight. The crossing ends on the highest polygon top the
+  descending body passes through — including a tangent apex landing within 1 mm on the apex-crossing step (with exact
+  downward-crossing interpolation) so speed-limited jumps land on the upper surface — or on the nearest polygon after a
+  fall of `max_fall` below the link (a replan when off the planned polygon or after a collision). No input and nothing
+  in the way follows the arc to its end. Deterministic: fixed steps, closed-form kinematics and deterministic polygon
+  traversal (no random-state hashing, no wall clock, no threads). Agent methods `nav.crowd_set_air_control`,
+  `nav.crowd_set_air_input`. Test `crates/regia_nav/tests/crowd_air.rs`.
+
 ## 4. Agent protocol (`book/agents/navigation-links.md`)
 
 | Method | Params | Result |
@@ -297,7 +328,7 @@ Built since v1 and now in scope:
   partial paths to an unreachable goal (`NavQuery::find_path_partial`), and stuck detection with a recovery ladder in
   `NavCrowd` and `NavAgent` (re-path, nudge, report; off by default) (NM-1/NM-2, ADR-8380; agent methods
   `nav.raycast`, `nav.random_point`, `nav.crowd_set_stuck`, `nav.find_path` `partial`).
+- editor placement tools for links and anchors, the streaming cook's per-triangle area paint (`NavTrianglePaint`), and
+  crowd air control with collisions during a flight (§ 3.8, ADR-11424; the 2026-11-23 ruling, ADR-10625).
 
-Still out of scope: editor placement tools for links and anchors, per-polygon flags on the walkable surface, and the
-streaming cook's per-triangle area paint (`regia_asset_pipeline` still paints `NavAreaZone`s per cell). The crowd does
-not model air control or collisions during a flight: the arc is fixed at take-off.
+Still out of scope here: per-polygon flags on the walkable surface (the v0.8 nav format row, `v08-level-nav-settings`).

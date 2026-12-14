@@ -29,9 +29,13 @@
 //!   verbatim in the note. A mismatch prints an error and fails the command.
 //! - **`--check`** lints the fragments in the working tree (required headings, a `# ` title, an empty Upgrade
 //!   claim next to a `docs/api-snapshots/*.txt` change in the commit that brought the fragment in, and the naming
-//!   rule). Findings listed in the baseline (`xtask/release-notes-baseline.txt`, one `file<TAB>rule` per line)
+//!   rule; a root fragment named for a release before `v0.5.1` is history and is checked for its slug
+//!   only, ADR-11166). Findings listed in the baseline (`xtask/release-notes-baseline.txt`, one `file<TAB>rule` per line)
 //!   are old and only counted; any other finding is an error. `--write-baseline` rewrites the baseline from the
-//!   current findings (once per release, never to hide a new fragment).
+//!   current findings (for old fragments only, never to hide a new one). The commit that brought a
+//!   fragment in is the one adding its file name with the fewest fragment additions ([`attribute_snapshots`],
+//!   ADR-12355). The rule needs the full history: without git, in a shallow clone or on a squashed history the
+//!   check fails, unless `--no-snapshot-rule` turns the rule off, which the summary line then says.
 //! - **`--archive`** (with `--tag`) moves the selected fragments from the working tree into
 //!   `docs/releases/fragments/<tag>/`. It runs once per release; `adr-index` reads that folder.
 
@@ -52,8 +56,44 @@ pub const LEGACY_PREFIX: &str = "v0.1.28-";
 
 /// The first release whose fragments may carry their version in the name (ADR-7624, ADR-7684): a root fragment
 /// `v<major>.<minor>.<patch>-<lane>.md` is valid from `v0.5.1` on. An older version prefix other than
-/// [`LEGACY_PREFIX`] is a stale lane template (`v0.1.21-open-kit.md`) and stays a finding.
+/// [`LEGACY_PREFIX`] is a stale prefix (`v0.1.21-open-kit.md`): [`naming_problem`] still reports it,
+/// and the `--check` lint reports it only when the fragment slug is wrong ([`old_root_problem`], ADR-11166).
 pub const FIRST_VERSIONED: (u32, u32, u32) = (0, 5, 1);
+
+/// The start of the finding [`naming_problem`] gives a root fragment whose version prefix it does not
+/// accept. The baseline keys on this text (`xtask/release-notes-baseline.txt`): keep it as it was.
+const ROOT_NAME_FINDING: &str = "a root fragment is named";
+
+/// Whether a root fragment (not under `unreleased/` or `fragments/`) carries a well-formed release version
+/// older than [`FIRST_VERSIONED`] (ADR-11166): `v0.1.19-eyes-bind-poses.md` to `v0.2.3-red-rouge.md`, the
+/// lane-template names of the releases before fragments were versioned. These files are history, so the
+/// `--check` lint no longer counts their names ([`old_root_problem`]).
+pub fn is_old_root_version(path: &str) -> bool {
+    old_root_lane(path).is_some()
+}
+
+/// The lane of a root fragment named for a release older than [`FIRST_VERSIONED`], if it is one.
+fn old_root_lane(path: &str) -> Option<&str> {
+    let rest = path.strip_prefix("docs/releases/")?;
+    if rest.contains('/') || release_version(rest).is_some() {
+        return None;
+    }
+    let stem = rest.strip_suffix(".md")?;
+    // The legacy prefix is an accepted name, whatever version it spells.
+    if stem.starts_with(LEGACY_PREFIX) {
+        return None;
+    }
+    let (version, lane) = split_version_prefix(stem)?;
+    (version < FIRST_VERSIONED).then_some(lane)
+}
+
+/// The naming finding of a root fragment named for a release older than [`FIRST_VERSIONED`]
+/// ([`is_old_root_version`]): nothing when its fragment slug is well formed, the slug finding otherwise.
+/// [`naming_problem`] reports every such name as a stale version; the lint reports only this (ADR-11166).
+pub fn old_root_problem(path: &str) -> Option<String> {
+    let lane = old_root_lane(path)?;
+    (!lane_ok(lane)).then(|| format!("lane name `{lane}` must be lowercase ascii, digits, `-`, `_`, `.`"))
+}
 
 /// `name` split into its `v<major>.<minor>.<patch>-` release prefix and the rest, if it has such a prefix
 /// (ADR-7624, such as `v0.5.1-`). Each of the three parts is one or more ASCII digits that fit in a `u32`.
@@ -105,6 +145,10 @@ pub struct Args {
     /// With `--check`: rewrite the baseline from the current findings.
     #[arg(long)]
     pub write_baseline: bool,
+    /// With `--check`: lint without the git history, so without the empty-upgrade rule. Without this flag a
+    /// tree with no git history, a shallow clone or a squashed history fails the check.
+    #[arg(long)]
+    pub no_snapshot_rule: bool,
     /// Move the selected fragments into `docs/releases/fragments/<tag>/` (needs `--tag`).
     #[arg(long)]
     pub archive: bool,
@@ -128,11 +172,29 @@ pub fn is_fragment_path(path: &str) -> bool {
     if let Some(inner) = rest.strip_prefix("fragments/") {
         return inner.matches('/').count() == 1 && !inner.ends_with("/README.md");
     }
-    if rest.contains('/') || release_version(rest).is_some() || rest.ends_with("-draft.md") {
+    if rest.contains('/')
+        || release_version(rest).is_some()
+        || rest.ends_with("-draft.md")
+        || is_release_companion(rest)
+    {
         return false;
     }
     let mut chars = rest.chars();
     chars.next() == Some('v') && chars.next().is_some_and(|c| c.is_ascii_digit())
+}
+
+/// Suffixes of the documents that sit next to a release note `v<version>.md` and are not fragments: the section
+/// map that records the note's sources and the tag-day runbook (ADR-12355).
+pub const RELEASE_COMPANION_SUFFIXES: [&str; 2] = ["-section-map.md", "-runbook.md"];
+
+/// Whether a root file name is a release companion: a release version followed by one of
+/// [`RELEASE_COMPANION_SUFFIXES`] (`v0.6.0-section-map.md`). A release fragment whose name only ends the same way,
+/// such as `v0.1.28-tag-runbook.md`, is not one, because `v0.1.28-tag` is not a release version.
+fn is_release_companion(name: &str) -> bool {
+    RELEASE_COMPANION_SUFFIXES.iter().any(|suffix| {
+        name.strip_suffix(suffix)
+            .is_some_and(|stem| release_version(&format!("{stem}.md")).is_some())
+    })
 }
 
 /// The fragment name used in attributions: the file name without `.md`.
@@ -171,19 +233,24 @@ pub fn select_fragments(name_status: &str, include_modified: bool) -> Vec<String
     taken.into_values().collect()
 }
 
-/// The naming-rule problem of a fragment path, if any (ADR-2312, ADR-2767).
+/// A fragment slug a release-note file may carry: lowercase ascii, digits, `-`, `_` and `.`, starting with a
+/// lowercase letter or a digit.
+fn lane_ok(lane: &str) -> bool {
+    !lane.is_empty()
+        && lane
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+        && lane
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '_' | '.'))
+}
+
+/// The naming-rule problem of a fragment path, if any (ADR-2312, ADR-2767). A root fragment named for a
+/// release older than [`FIRST_VERSIONED`] is reported here whatever its slug; the `--check` lint reports
+/// only a wrong fragment slug for it ([`old_root_problem`], ADR-11166).
 pub fn naming_problem(path: &str) -> Option<String> {
     let rest = path.strip_prefix("docs/releases/")?;
-    let lane_ok = |lane: &str| {
-        !lane.is_empty()
-            && lane
-                .chars()
-                .next()
-                .is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
-            && lane
-                .chars()
-                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '_' | '.'))
-    };
     if let Some(name) = rest.strip_prefix("unreleased/") {
         let lane = name.strip_suffix(".md")?;
         if !lane_ok(lane) {
@@ -212,8 +279,7 @@ pub fn naming_problem(path: &str) -> Option<String> {
             "lane name `{l}` must be lowercase ascii, digits, `-`, `_`, `.`"
         )),
         None => Some(format!(
-            // The baseline keys on this text (`xtask/release-notes-baseline.txt`): keep it as it was.
-            "a root fragment is named `{LEGACY_PREFIX}<lane>.md`; new ones go to `unreleased/<lane>.md`"
+            "{ROOT_NAME_FINDING} `{LEGACY_PREFIX}<lane>.md`; new ones go to `unreleased/<lane>.md`"
         )),
     }
 }
@@ -756,7 +822,14 @@ pub fn count_attributions(note: &str, names: &BTreeSet<String>) -> usize {
 /// `snapshot_changed` is true when the commit that brought the fragment in changed a `docs/api-snapshots/*.txt`.
 pub fn lint_fragment(path: &str, frag: &Fragment, snapshot_changed: bool) -> Vec<String> {
     let mut out = Vec::new();
-    if let Some(p) = naming_problem(path) {
+    // A root fragment named for a release before `v0.5.1` is history: only a wrong fragment slug is
+    // reported for it (ADR-11166). Every other path takes the full name rule.
+    let naming = if is_old_root_version(path) {
+        old_root_problem(path)
+    } else {
+        naming_problem(path)
+    };
+    if let Some(p) = naming {
         out.push(format!("naming: {p}"));
     }
     if frag.title.is_none() {
@@ -855,44 +928,112 @@ fn working_tree_fragments(root: &Path) -> Result<Vec<String>> {
     Ok(out)
 }
 
-/// For each fragment path: whether the commit that brought it onto the first-parent line changed a snapshot.
-fn snapshot_changes(root: &Path, paths: &[String]) -> Result<BTreeMap<String, bool>> {
+/// One commit of the history the empty-upgrade rule reads (see [`parse_history`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistoryCommit {
+    /// Number of parents: 0 for a root commit, 2 or more for a merge.
+    pub parents: usize,
+    /// The commit changed a `docs/api-snapshots/*.txt` (a merge: in its diff against the first parent).
+    pub snapshot_changed: bool,
+    /// File names (`v0.1.28-lane.md`) of the fragments the commit adds (a merge: against the first parent).
+    pub added: Vec<String>,
+}
+
+/// The file name of a repository-relative path.
+fn file_name(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
+/// Parse the output of `git log --full-history --diff-merges=first-parent --name-status --no-renames
+/// --format=@@%H %P` into commits, newest first.
+pub fn parse_history(log: &str) -> Vec<HistoryCommit> {
+    let mut out: Vec<HistoryCommit> = Vec::new();
+    for line in log.lines() {
+        if let Some(head) = line.strip_prefix("@@") {
+            out.push(HistoryCommit {
+                parents: head.split_whitespace().count().saturating_sub(1),
+                snapshot_changed: false,
+                added: Vec::new(),
+            });
+        } else if let (Some(commit), Some((status, path))) = (out.last_mut(), line.split_once('\t')) {
+            if path.starts_with("docs/api-snapshots/") && path.ends_with(".txt") {
+                commit.snapshot_changed = true;
+            }
+            if status == "A" && is_fragment_path(path) {
+                commit.added.push(file_name(path).to_string());
+            }
+        }
+    }
+    out
+}
+
+/// For each fragment file name: whether the commit that brought the fragment in changed an API snapshot.
+///
+/// That commit is the one adding the file name with the fewest fragment additions: a lane commit, or the merge
+/// of one lane. A roll-up merge or an archive move also adds the file, but together with many other fragments,
+/// so their snapshot changes are not charged to every fragment they carry. On a tie a merge wins, because its
+/// first-parent diff holds every commit of the merged lane, including a snapshot change made in a commit other
+/// than the one that wrote the fragment. File names, not paths, are compared, so a fragment archived into
+/// `fragments/<tag>/` keeps the commit that wrote it. A fragment that only a root commit adds means the history
+/// was squashed or cut, so the rule cannot be applied and the result is an error.
+pub fn attribute_snapshots(history: &[HistoryCommit]) -> Result<BTreeMap<String, bool>> {
+    // File name -> (fragment additions of the commit, commit is not a merge, snapshot changed).
+    let mut best: BTreeMap<&str, (usize, bool, bool)> = BTreeMap::new();
+    let mut from_root: BTreeSet<&str> = BTreeSet::new();
+    for commit in history {
+        for name in &commit.added {
+            if commit.parents == 0 {
+                from_root.insert(name.as_str());
+                continue;
+            }
+            let candidate = (commit.added.len(), commit.parents < 2, commit.snapshot_changed);
+            best.entry(name.as_str())
+                .and_modify(|b| {
+                    // History is newest-first: on an equal `(added, !is_merge)` tie, prefer the
+                    // older commit so a single-fragment `--archive` move does not overwrite the
+                    // commit that introduced the fragment.
+                    if (candidate.0, candidate.1) <= (b.0, b.1) {
+                        *b = candidate;
+                    }
+                })
+                .or_insert(candidate);
+        }
+    }
+    let truncated: Vec<&str> = from_root.into_iter().filter(|n| !best.contains_key(n)).collect();
+    if let Some(first) = truncated.first() {
+        bail!(
+            "{} fragments (such as {first}) are only added by a root commit: the history is squashed or cut, \
+             so the commit that brought each fragment in is unknown",
+            truncated.len()
+        );
+    }
+    Ok(best
+        .into_iter()
+        .map(|(name, (_, _, snap))| (name.to_string(), snap))
+        .collect())
+}
+
+/// For each fragment file name: whether the commit that brought it in changed an API snapshot
+/// ([`attribute_snapshots`]). Fails without git, in a shallow clone and on a squashed history.
+fn snapshot_changes(root: &Path) -> Result<BTreeMap<String, bool>> {
+    if git(root, &["rev-parse", "--is-shallow-repository"])?.trim() == "true" {
+        bail!("the clone is shallow (`git fetch --unshallow` gives the full history)");
+    }
     let log = git(
         root,
         &[
             "log",
-            "--first-parent",
+            "--full-history",
             "--diff-merges=first-parent",
             "--name-status",
             "--no-renames",
-            "--format=@@%H",
+            "--format=@@%H %P",
             "--",
             "docs/releases",
             "docs/api-snapshots",
         ],
     )?;
-    // Newest commit first. For each path keep the last (oldest) commit that added it.
-    let mut adder: BTreeMap<String, usize> = BTreeMap::new();
-    let mut snap: Vec<bool> = Vec::new();
-    for line in log.lines() {
-        if line.starts_with("@@") {
-            snap.push(false);
-        } else if let Some((s, p)) = line.split_once('\t') {
-            let Some(idx) = snap.len().checked_sub(1) else {
-                continue;
-            };
-            if p.starts_with("docs/api-snapshots/") && p.ends_with(".txt") {
-                snap[idx] = true;
-            }
-            if s == "A" {
-                adder.insert(p.to_string(), idx);
-            }
-        }
-    }
-    Ok(paths
-        .iter()
-        .map(|p| (p.clone(), adder.get(p).is_some_and(|&i| snap[i])))
-        .collect())
+    attribute_snapshots(&parse_history(&log))
 }
 
 fn read_baseline(root: &Path) -> BTreeSet<(String, String)> {
@@ -903,19 +1044,22 @@ fn read_baseline(root: &Path) -> BTreeSet<(String, String)> {
 
 fn run_check(root: &Path, args: &Args) -> Result<ExitCode> {
     let paths = working_tree_fragments(root)?;
-    let snaps = match snapshot_changes(root, &paths) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("release-notes: snapshot rule skipped: {e:#}");
-            BTreeMap::new()
-        }
+    // The empty-upgrade rule needs the history. Without it the check fails rather than passing with one rule
+    // missing; `--no-snapshot-rule` turns the rule off on purpose and says so in the summary line.
+    let snaps = if args.no_snapshot_rule {
+        BTreeMap::new()
+    } else {
+        snapshot_changes(root).context(
+            "the empty-upgrade rule needs the full git history (pass --no-snapshot-rule to lint without it)",
+        )?
     };
     let mut findings: Vec<(String, String)> = Vec::new();
     for path in &paths {
         let text = std::fs::read_to_string(root.join(path)).with_context(|| format!("reading {path}"))?;
         let frag = parse_fragment(&fragment_name(path), &text);
         let file = path.trim_start_matches("docs/releases/").to_string();
-        for rule in lint_fragment(path, &frag, snaps.get(path).copied().unwrap_or(false)) {
+        let snapshot_changed = snaps.get(file_name(path)).copied().unwrap_or(false);
+        for rule in lint_fragment(path, &frag, snapshot_changed) {
             findings.push((file.clone(), rule));
         }
     }
@@ -934,10 +1078,15 @@ fn run_check(root: &Path, args: &Args) -> Result<ExitCode> {
     }
     let (old, new) = split_findings(&findings, &read_baseline(root));
     println!(
-        "release-notes: {} fragments checked, {} old findings in the baseline, {} new",
+        "release-notes: {} fragments checked, {} old findings in the baseline, {} new{}",
         paths.len(),
         old.len(),
-        new.len()
+        new.len(),
+        if args.no_snapshot_rule {
+            " (empty-upgrade rule off: --no-snapshot-rule)"
+        } else {
+            ""
+        }
     );
     for (f, r) in &new {
         eprintln!("release-notes: {f}: {r}");
@@ -1807,6 +1956,126 @@ mod tests {
         assert!(!is_fragment_path("docs/releases/LAUNCH-template.md"));
     }
 
+    /// ADR-12355: the section map and the runbook next to a release note are not fragments, so the lint does
+    /// not ask them for release-note sections; a release fragment that only ends the same way still is one.
+    #[test]
+    fn release_companions_are_not_fragments() {
+        assert!(!is_fragment_path("docs/releases/v0.5.0-section-map.md"));
+        assert!(!is_fragment_path("docs/releases/v0.6.0-section-map.md"));
+        assert!(!is_fragment_path("docs/releases/v0.5.0-runbook.md"));
+        assert!(!is_fragment_path("docs/releases/v0.6.0-upgrade-draft.md"));
+        assert!(is_fragment_path("docs/releases/v0.1.28-tag-runbook.md"));
+        assert!(is_fragment_path("docs/releases/v0.9.0-v09-section-map.md"));
+        assert!(is_fragment_path("docs/releases/v0.6.0-lane.md"));
+        let diff = "A\tdocs/releases/v0.6.0-section-map.md\nA\tdocs/releases/v0.6.0-lane.md\n";
+        assert_eq!(
+            select_fragments(diff, false),
+            vec!["docs/releases/v0.6.0-lane.md"]
+        );
+    }
+
+    /// One `git log --full-history --diff-merges=first-parent --name-status --no-renames --format=@@%H %P`
+    /// listing, newest first: an archive move, a roll-up merge of two lanes, the merge of lane `a` (whose
+    /// snapshot change sits in a commit other than the fragment's), lane `a`'s two commits and lane `b`'s
+    /// commit, and the root commit.
+    const HISTORY: &str = "@@a1 r9\n\
+        A\tdocs/releases/fragments/v0.2.14/v0.1.28-a.md\n\
+        A\tdocs/releases/fragments/v0.2.14/v0.1.28-b.md\n\
+        D\tdocs/releases/v0.1.28-a.md\n\
+        D\tdocs/releases/v0.1.28-b.md\n\
+        @@r9 i8 l7\n\
+        A\tdocs/releases/v0.1.28-a.md\n\
+        A\tdocs/releases/v0.1.28-b.md\n\
+        M\tdocs/api-snapshots/regia_core.txt\n\
+        @@m6 i5 a4\n\
+        A\tdocs/releases/v0.1.28-a.md\n\
+        M\tdocs/api-snapshots/regia_core.txt\n\
+        @@a4 a3\n\
+        A\tdocs/releases/v0.1.28-a.md\n\
+        @@a3 i5\n\
+        M\tdocs/api-snapshots/regia_core.txt\n\
+        @@b2 i1\n\
+        A\tdocs/releases/v0.1.28-b.md\n\
+        A\tdocs/releases/README.md\n\
+        @@i1\n\
+        A\tdocs/releases/README.md\n\
+        A\tdocs/api-snapshots/regia_core.txt\n";
+
+    #[test]
+    fn history_parses_parents_snapshots_and_fragment_additions() {
+        let commits = parse_history(HISTORY);
+        assert_eq!(commits.len(), 7);
+        assert_eq!(commits[0].parents, 1);
+        assert_eq!(commits[0].added, vec!["v0.1.28-a.md", "v0.1.28-b.md"]);
+        assert!(!commits[0].snapshot_changed);
+        assert_eq!(commits[1].parents, 2);
+        assert!(commits[1].snapshot_changed);
+        assert!(commits[4].snapshot_changed && commits[4].added.is_empty());
+        // README.md is not a fragment.
+        assert_eq!(commits[5].added, vec!["v0.1.28-b.md"]);
+        assert_eq!(commits[6].parents, 0);
+        assert!(commits[6].added.is_empty());
+    }
+
+    /// ADR-12355: the roll-up merge changed a snapshot, but only lane `a` did. Lane `b`'s fragment is charged to
+    /// its own commit (no snapshot change), lane `a`'s to its merge (whose first-parent diff holds the snapshot
+    /// change made in another commit of the lane), and the archive copies keep the same answers.
+    #[test]
+    fn snapshot_changes_are_charged_to_the_lane_not_the_roll_up() {
+        let snaps = attribute_snapshots(&parse_history(HISTORY)).expect("full history");
+        assert_eq!(snaps.get("v0.1.28-a.md"), Some(&true));
+        assert_eq!(snaps.get("v0.1.28-b.md"), Some(&false));
+        assert_eq!(snaps.len(), 2);
+    }
+
+    /// ADR-12355: a squashed or cut history (a root commit adds the fragments) is an error, not a pass.
+    #[test]
+    fn a_squashed_history_is_an_error() {
+        let squashed = "@@s1\nA\tdocs/releases/v0.1.28-a.md\nA\tdocs/api-snapshots/regia_core.txt\n";
+        let err = attribute_snapshots(&parse_history(squashed)).expect_err("squashed history");
+        assert!(err.to_string().contains("root commit"), "{err}");
+        // A root commit that adds a fragment some later commit also adds is fine: the later one answers.
+        let readded = "@@c2 c1\nA\tdocs/releases/v0.1.28-a.md\n@@c1\nA\tdocs/releases/v0.1.28-a.md\n\
+                       A\tdocs/api-snapshots/regia_core.txt\n";
+        let snaps = attribute_snapshots(&parse_history(readded)).expect("re-added");
+        assert_eq!(snaps.get("v0.1.28-a.md"), Some(&false));
+    }
+
+    /// ADR-12355: `--check` in a tree without git history fails instead of skipping the empty-upgrade rule, and
+    /// passes with `--no-snapshot-rule`, which names the rule as off.
+    #[test]
+    fn check_without_history_fails_unless_the_rule_is_turned_off() {
+        let root = regia_test_utils::unique_temp_dir("release-notes-nogit");
+        std::fs::create_dir_all(root.join(RELEASES)).expect("fixture dir");
+        std::fs::write(
+            root.join(RELEASES).join("v0.1.28-a.md"),
+            "# A\n\n## Fixed\n\n- One.\n\n## Upgrade\n\n- No API changes.\n\n## Known issues\n\n- None.\n",
+        )
+        .expect("fixture fragment");
+        let mut args = Args {
+            from: None,
+            to: None,
+            tag: None,
+            out: None,
+            include_modified: false,
+            check: true,
+            write_baseline: false,
+            no_snapshot_rule: false,
+            archive: false,
+        };
+        // The temp dir is normally outside any repository; if a host puts it inside one, git finds that history
+        // and the no-history half of the test does not apply.
+        let in_repo = git(&root, &["rev-parse", "--git-dir"]).is_ok();
+        if !in_repo {
+            let err = run(&root, &args).expect_err("no history");
+            assert!(format!("{err:#}").contains("--no-snapshot-rule"), "{err:#}");
+        }
+        args.no_snapshot_rule = true;
+        let code = run(&root, &args).expect("rule off");
+        assert_eq!(format!("{code:?}"), format!("{:?}", ExitCode::SUCCESS));
+        std::fs::remove_dir_all(&root).expect("remove fixture");
+    }
+
     fn two_fragments() -> Vec<Fragment> {
         vec![
             parse_fragment(
@@ -1881,6 +2150,132 @@ mod tests {
         let (old, new) = split_findings(&found, &base);
         assert_eq!(old.len(), 1);
         assert_eq!(new, vec![("new.md".to_string(), "missing-title".to_string())]);
+    }
+
+    /// A fragment with every section, for a workspace with no git repository.
+    const WHOLE: &str =
+        "# Lane\n\n## New\n\n- One.\n\n## Upgrade\n\n- No API change.\n\n## Known issues\n\n- None.\n";
+
+    /// The workspace root: the xtask manifest sits one level below it.
+    fn workspace_root() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("..")
+    }
+
+    /// `--check` for a temp workspace: it has no git history, so the empty-upgrade rule (which reads the
+    /// history) is off, as `--no-snapshot-rule` sets it; the name and section rules still run.
+    fn check_args() -> Args {
+        Args {
+            from: None,
+            to: None,
+            tag: None,
+            out: None,
+            include_modified: false,
+            check: true,
+            write_baseline: false,
+            archive: false,
+            no_snapshot_rule: true,
+        }
+    }
+
+    /// Writes `text` to `<root>/docs/releases/<name>` (the folders are created), atomically.
+    fn fragment(root: &Path, name: &str, text: &str) {
+        let dir = root.join(RELEASES);
+        std::fs::create_dir_all(&dir).expect("docs/releases");
+        let path = dir.join(name);
+        let temp = dir.join(format!("{name}.tmp"));
+        std::fs::write(&temp, text).expect("write fragment");
+        std::fs::rename(&temp, &path).expect("publish fragment");
+    }
+
+    /// KI-TD-023 (ADR-11166): a root fragment named for a release before [`FIRST_VERSIONED`] is quiet
+    /// in `--check`. The name rule still tells it from the accepted names, the lint no longer counts
+    /// it: the eight files are historical (`v0.1.19-eyes-bind-poses.md` to `v0.2.3-red-rouge.md`) and
+    /// their finding sat in the baseline as noise.
+    #[test]
+    fn an_old_root_fragment_is_quiet() {
+        // The name rule itself is unchanged (ADR-7684): the old prefix is not an accepted name.
+        assert!(naming_problem("docs/releases/v0.1.24-lane.md").is_some());
+        // A release note is not a fragment at all.
+        assert!(!is_fragment_path("docs/releases/v0.1.24.md"));
+        let f = parse_fragment("v0.1.24-lane", WHOLE);
+        assert!(lint_fragment("docs/releases/v0.1.24-lane.md", &f, false).is_empty());
+        let root = regia_test_utils::unique_temp_dir("release-notes-old-root");
+        fragment(&root, "v0.1.24-lane.md", WHOLE);
+        assert_eq!(
+            run(&root, &check_args()).expect("--check runs"),
+            ExitCode::SUCCESS
+        );
+        // The committed old fragments are quiet about their names too.
+        for name in [
+            "v0.1.19-eyes-bind-poses.md",
+            "v0.1.20-lod-tiers.md",
+            "v0.1.21-open-kit.md",
+        ] {
+            assert!(is_old_root_version(&format!("docs/releases/{name}")), "{name}");
+            assert!(
+                old_root_problem(&format!("docs/releases/{name}")).is_none(),
+                "{name}"
+            );
+        }
+        assert!(!is_old_root_version("docs/releases/v0.5.1-lane.md"));
+        assert!(!is_old_root_version("docs/releases/v0.1.28-lane.md"));
+        assert!(!is_old_root_version("docs/releases/unreleased/lane.md"));
+        // A bad fragment slug under an old version is still a finding.
+        let bad = old_root_problem("docs/releases/v0.1.24-My_Lane.md").expect("a bad lane is named");
+        assert!(bad.contains("lane name"), "{bad}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// KI-TD-023: a fragment named for the version under test is still checked, section by section.
+    #[test]
+    fn a_current_fragment_with_a_missing_section_still_fails() {
+        let name = format!("v{}-lane.md", env!("CARGO_PKG_VERSION"));
+        let path = format!("docs/releases/{name}");
+        assert!(naming_problem(&path).is_none(), "{path}");
+        assert!(is_fragment_path(&path));
+        let text = "# Lane\n\n## New\n\n- One.\n";
+        let f = parse_fragment(&name, text);
+        let rules = lint_fragment(&path, &f, false);
+        assert!(
+            rules.contains(&"missing-heading: ## Upgrade".to_string()),
+            "{rules:?}"
+        );
+        assert!(
+            rules.contains(&"missing-heading: ## Known issues".to_string()),
+            "{rules:?}"
+        );
+        let root = regia_test_utils::unique_temp_dir("release-notes-current");
+        fragment(&root, &name, text);
+        assert_eq!(
+            run(&root, &check_args()).expect("--check runs"),
+            ExitCode::FAILURE
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// KI-TD-023: the baseline holds no stale-version naming line any more; each of its lines is a finding
+    /// the lint still produces for a committed fragment.
+    #[test]
+    fn the_baseline_no_longer_lists_the_old_root_names() {
+        let root = workspace_root();
+        let text = std::fs::read_to_string(root.join(BASELINE)).expect("read the baseline");
+        let stale: Vec<&str> = text
+            .lines()
+            .filter(|line| line.contains("naming: a root fragment is named"))
+            .collect();
+        assert!(stale.is_empty(), "{stale:#?}");
+        let baseline = parse_baseline(&text);
+        assert!(!baseline.is_empty());
+        for (file, rule) in &baseline {
+            let path = format!("docs/releases/{file}");
+            let fragment_text =
+                std::fs::read_to_string(root.join(&path)).unwrap_or_else(|err| panic!("read {path}: {err}"));
+            let frag = parse_fragment(&fragment_name(&path), &fragment_text);
+            assert!(
+                lint_fragment(&path, &frag, false).contains(rule),
+                "the baseline lists `{file}: {rule}`, which the lint no longer reports"
+            );
+        }
     }
 }
 

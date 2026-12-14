@@ -62,7 +62,7 @@ pub fn open_url(url: &str) -> Result<(), ServiceError> {
 /// `/usr/bin/open` on macOS, `explorer` on Windows. Returns once the request has been handed to
 /// the OS; the file manager's exit status is not reported (`explorer` exits non-zero even when it
 /// worked). Not available on Android.
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
 pub fn open_path(path: &std::path::Path) -> Result<(), ServiceError> {
     use std::process::{Command, Stdio};
 
@@ -95,8 +95,16 @@ pub fn open_path(path: &std::path::Path) -> Result<(), ServiceError> {
     Ok(())
 }
 
+/// Browser pages cannot hand local filesystem paths to a native file manager.
+#[cfg(target_arch = "wasm32")]
+pub fn open_path(_path: &std::path::Path) -> Result<(), ServiceError> {
+    Err(ServiceError::Unsupported(
+        "native file manager unavailable in a browser",
+    ))
+}
+
 /// The program [`open_path`] hands a path to.
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
 fn file_manager_program() -> &'static str {
     if cfg!(windows) {
         "explorer"
@@ -320,6 +328,63 @@ impl SafeArea {
     }
 }
 
+/// A forced safe-area inset override for desktop testing (and notched-layout tests on any
+/// platform): while `Some`, [`SafeArea`] takes this value (clamped to the primary window size)
+/// instead of the OS display-cutout / system-bars reading, so notch layouts can be exercised
+/// without a phone (`safe_area.set_override`, or `REGIA_SAFE_AREA=left,top,right,bottom` at
+/// startup). Present by default with `None`.
+#[derive(Resource, Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SafeAreaOverride(pub Option<SafeArea>);
+
+impl SafeAreaOverride {
+    /// Parses a comma-separated `"left,top,right,bottom"` string of non-negative physical pixel
+    /// insets into a [`SafeArea`], or `None` when empty or malformed.
+    #[must_use]
+    pub fn parse_env_str(raw: &str) -> Option<SafeArea> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let mut parts = trimmed.split(',');
+        let left = parts.next()?.trim().parse::<u32>().ok()?;
+        let top = parts.next()?.trim().parse::<u32>().ok()?;
+        let right = parts.next()?.trim().parse::<u32>().ok()?;
+        let bottom = parts.next()?.trim().parse::<u32>().ok()?;
+        if parts.next().is_some() {
+            return None;
+        }
+        Some(SafeArea {
+            left,
+            top,
+            right,
+            bottom,
+        })
+    }
+
+    /// Reads the `REGIA_SAFE_AREA` environment variable (`"left,top,right,bottom"` in physical
+    /// pixels). Unset or malformed values leave the override at `None` (a warning is logged when
+    /// set to an unparseable value).
+    #[must_use]
+    pub fn from_env() -> Self {
+        let Ok(raw) = std::env::var("REGIA_SAFE_AREA") else {
+            return Self(None);
+        };
+        if raw.trim().is_empty() {
+            return Self(None);
+        }
+        match Self::parse_env_str(&raw) {
+            Some(area) => Self(Some(area)),
+            None => {
+                tracing::warn!(
+                    target: "regia_platform",
+                    "ignoring malformed REGIA_SAFE_AREA={raw:?} (expected left,top,right,bottom)"
+                );
+                Self(None)
+            }
+        }
+    }
+}
+
 /// Vibration (Android `VibratorManager`, or `Vibrator` before API 31). A no-op on desktop.
 /// Android apps need the `android.permission.VIBRATE` permission in their manifest.
 #[derive(Resource, Debug, Default)]
@@ -439,31 +504,67 @@ pub(crate) fn pause_on_focus_loss(
     }
 }
 
-/// `Lifecycle`: re-query the safe area on every resume.
+/// `Lifecycle`: re-query the safe area on every resume (or keep [`SafeAreaOverride`] active).
 pub(crate) fn refresh_safe_area_on_resume(
     lifecycle: Res<AppLifecycle>,
     area: ResMut<SafeArea>,
+    forced: Option<Res<SafeAreaOverride>>,
     windows: Query<&Window, With<PrimaryWindow>>,
 ) {
     if lifecycle.last_event == Some(LifecycleEvent::Resumed) {
-        refresh_safe_area(area, windows);
+        if let Some(insets) = forced.as_ref().and_then(|f| f.0) {
+            apply_safe_area(area, insets, &windows, "override");
+        } else {
+            refresh_safe_area(area, &windows);
+        }
     }
 }
 
-/// `PreUpdate`: re-query the safe area after a resize (rotation) or focus change.
+/// `PreUpdate`: apply [`SafeAreaOverride`] when set (or restore the OS insets when cleared), and
+/// re-query the OS safe area after a resize (rotation) or focus change.
+///
+/// Clearing the override re-queries the OS. When that query has no answer (always on desktop; on
+/// Android when the inset query fails) the insets in effect before the override return, so a
+/// failed query neither leaves the override's insets in place nor drops a real cutout to zero.
 pub(crate) fn refresh_safe_area_on_change(
     mut resized: MessageReader<WindowResized>,
     mut focused: MessageReader<WindowFocused>,
     area: ResMut<SafeArea>,
+    forced: Option<Res<SafeAreaOverride>>,
     windows: Query<&Window, With<PrimaryWindow>>,
+    mut before_override: Local<Option<SafeArea>>,
 ) {
     let changed = resized.read().count() + focused.read().count() > 0;
+    if let Some(insets) = forced.as_ref().and_then(|f| f.0) {
+        before_override.get_or_insert(*area);
+        apply_safe_area(area, insets, &windows, "override");
+        return;
+    }
+    if let Some(before) = before_override.take() {
+        let restored = crate::platform::query_safe_area().unwrap_or(before);
+        apply_safe_area(area, restored, &windows, "override cleared");
+        return;
+    }
     if changed {
-        refresh_safe_area(area, windows);
+        refresh_safe_area(area, &windows);
     }
 }
 
-fn refresh_safe_area(mut area: ResMut<SafeArea>, windows: Query<&Window, With<PrimaryWindow>>) {
+fn apply_safe_area(
+    mut area: ResMut<SafeArea>,
+    insets: SafeArea,
+    windows: &Query<&Window, With<PrimaryWindow>>,
+    note: &str,
+) {
+    let (w, h) = windows.iter().next().map(|w| w.physical_size).unwrap_or((0, 0));
+    let new = insets.clamped_to(w, h);
+    if *area != new {
+        tracing::info!(target: "regia_platform", "safe area {new:?} (window {w}x{h}, {note})");
+        *area = new;
+    }
+}
+
+fn refresh_safe_area(mut area: ResMut<SafeArea>, windows: &Query<&Window, With<PrimaryWindow>>) {
     let Some(insets) = crate::platform::query_safe_area() else {
         return;
     };
@@ -637,7 +738,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(not(target_os = "android"))]
+    #[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
     fn open_path_rejects_a_missing_path_before_spawning() {
         let missing = std::env::temp_dir().join(format!("regia-no-such-dir-{}", std::process::id()));
         assert!(matches!(
@@ -650,7 +751,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(not(target_os = "android"))]
+    #[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
     fn file_manager_program_is_a_bare_name_or_absolute_tool() {
         let program = file_manager_program();
         assert!(!program.is_empty() && !program.contains(' '));
@@ -664,5 +765,138 @@ mod tests {
         if let Some(tag) = system_locale() {
             assert!(!tag.contains('_') && !tag.contains('.'), "{tag}");
         }
+    }
+
+    #[test]
+    fn safe_area_override_parses_env_string() {
+        assert_eq!(
+            SafeAreaOverride::parse_env_str("0,118,0,64"),
+            Some(SafeArea {
+                left: 0,
+                top: 118,
+                right: 0,
+                bottom: 64,
+            })
+        );
+        assert_eq!(
+            SafeAreaOverride::parse_env_str(" 120 , 0 , 48 , 0 "),
+            Some(SafeArea {
+                left: 120,
+                top: 0,
+                right: 48,
+                bottom: 0,
+            })
+        );
+        for bad in ["", "   ", "1,2,3", "1,2,3,4,5", "-1,0,0,0", "1,a,3,4"] {
+            assert_eq!(SafeAreaOverride::parse_env_str(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn safe_area_override_replaces_os_and_restores_on_clear() {
+        let mut app = App::new();
+        app.add_message::<WindowResized>()
+            .add_message::<WindowFocused>()
+            .init_resource::<AppLifecycle>()
+            .init_resource::<SafeArea>()
+            .init_resource::<SafeAreaOverride>()
+            .add_systems(PreUpdate, refresh_safe_area_on_change)
+            .add_systems(Lifecycle, refresh_safe_area_on_resume);
+        let win = app
+            .world_mut()
+            .spawn((
+                PrimaryWindow,
+                Window {
+                    physical_size: (1080, 2400),
+                    ..Default::default()
+                },
+            ))
+            .id();
+
+        app.update();
+        assert_eq!(*app.world().resource::<SafeArea>(), SafeArea::default());
+
+        // Set a portrait cutout + nav bar override; it applies and clamps to the window size.
+        let notch = SafeArea {
+            left: 0,
+            top: 118,
+            right: 0,
+            bottom: 64,
+        };
+        app.world_mut().resource_mut::<SafeAreaOverride>().0 = Some(notch);
+        app.update();
+        assert_eq!(*app.world().resource::<SafeArea>(), notch);
+
+        // Survives resize, focus and resume, re-clamping to a smaller window.
+        app.world_mut()
+            .get_mut::<Window>(win)
+            .expect("primary window")
+            .physical_size = (200, 100);
+        app.world_mut().write_message(WindowResized {
+            window: win,
+            width: 200,
+            height: 100,
+        });
+        app.world_mut().write_message(WindowFocused {
+            window: win,
+            focused: true,
+        });
+        app.world_mut().resource_mut::<AppLifecycle>().last_event = Some(LifecycleEvent::Resumed);
+        app.update();
+        assert_eq!(*app.world().resource::<SafeArea>(), notch.clamped_to(200, 100));
+
+        // Clearing the override restores desktop zeros (or the OS reading on Android).
+        app.world_mut().resource_mut::<SafeAreaOverride>().0 = None;
+        app.update();
+        let expected = crate::platform::query_safe_area()
+            .unwrap_or_default()
+            .clamped_to(200, 100);
+        assert_eq!(*app.world().resource::<SafeArea>(), expected);
+    }
+
+    /// Clearing the override while the OS query has no answer (desktop always; Android when the
+    /// inset query fails) brings back the insets in effect before the override, not zeros and not
+    /// the override's insets.
+    #[test]
+    fn clearing_the_override_without_an_os_reading_keeps_the_last_insets() {
+        let mut app = App::new();
+        app.add_message::<WindowResized>()
+            .add_message::<WindowFocused>()
+            .init_resource::<AppLifecycle>()
+            .init_resource::<SafeArea>()
+            .init_resource::<SafeAreaOverride>()
+            .add_systems(PreUpdate, refresh_safe_area_on_change);
+        app.world_mut().spawn((
+            PrimaryWindow,
+            Window {
+                physical_size: (1080, 2400),
+                ..Default::default()
+            },
+        ));
+        // The last OS reading: a cutout and a navigation bar.
+        let os = SafeArea::from_insets(0, 120, 0, 48);
+        *app.world_mut().resource_mut::<SafeArea>() = os;
+        app.update();
+        assert_eq!(*app.world().resource::<SafeArea>(), os);
+
+        let first = SafeArea::from_insets(30, 0, 30, 0);
+        app.world_mut().resource_mut::<SafeAreaOverride>().0 = Some(first);
+        app.update();
+        assert_eq!(*app.world().resource::<SafeArea>(), first);
+        // A second override value while one is active: the saved reading stays the OS one.
+        let second = SafeArea::from_insets(0, 200, 0, 0);
+        app.world_mut().resource_mut::<SafeAreaOverride>().0 = Some(second);
+        app.update();
+        assert_eq!(*app.world().resource::<SafeArea>(), second);
+
+        app.world_mut().resource_mut::<SafeAreaOverride>().0 = None;
+        app.update();
+        let expected = crate::platform::query_safe_area()
+            .unwrap_or(os)
+            .clamped_to(1080, 2400);
+        assert_eq!(*app.world().resource::<SafeArea>(), expected);
+        // Cleared once: later frames without a resize or focus change leave it alone.
+        app.update();
+        assert_eq!(*app.world().resource::<SafeArea>(), expected);
     }
 }

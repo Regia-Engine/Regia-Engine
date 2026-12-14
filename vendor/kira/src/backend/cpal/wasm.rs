@@ -76,3 +76,16 @@ impl Backend for CpalBackend {
 		Ok(())
 	}
 }
+
+impl CpalBackend {
+	/// The initialized output stream, for platform activation/lifecycle controls.
+	///
+	/// Regia extension (ADR-11302): the SendWrapper retains its creating-thread checks.
+	/// The reference is absent before initialization and never transfers stream ownership.
+	pub fn output_stream(&self) -> Option<&Stream> {
+		match &*self.state {
+			State::Initialized { _stream } => Some(_stream),
+			_ => None,
+		}
+	}
+}

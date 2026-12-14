@@ -28,8 +28,9 @@ also show as flags on the sheet's last row (`events`). **Add event** puts one na
 selects it; each row (`Event <i>: <name> at <t> s`, plus the payload when there is one) selects an event for its
 fields: time (0 to the animation's length), name and payload (committed when the field loses focus), and **Remove
 event**. Each commit is one undo step (`editor.ui_anim_edit` ops `set_event` and `remove_event`). At run time each
-event fires `UiAnimEventFired` exactly once per crossing ([UI timeline animations](ui-timeline.md)); the scrub here
-samples values and fires nothing.
+event fires `UiAnimEventFired` exactly once per crossing ([UI timeline animations](ui-timeline.md)); scrubbing or
+preview playback in the panel and `editor.ui_anim_scrub` evaluate the same compiled timeline and fire each crossed
+event into `UiAnimEventFired` and `UiAnimEventLog` once per forward crossing.
 
 ## Binding an animation to a node
 
@@ -84,7 +85,7 @@ entity}` then plays them.
   each animation's `events: [{ time, name, payload }]`.
 - `editor.ui_anim_set_key { animation?, property, time, value, ease? }`: replace or insert the key at `time`. Mutating.
 - `editor.ui_anim_remove_key { animation?, property, time }`. Mutating.
-- `editor.ui_anim_scrub { animation?, time, reverse?, speed?, preview?, node? }`: `{ values, duration, preview? }`. Read.
+- `editor.ui_anim_scrub { animation?, time, reverse?, speed?, preview?, node? }`: `{ values, events, fired, duration, preview? }`. Read.
 - `editor.ui_anim_validate {}`: `{ ok, errors, findings }`. Read.
 - `editor.ui_anim_save { path? }`: atomic write. Mutating. Paths follow the document rule of
   [Request paths](safety.md#request-paths) (ADR-7388); a save path (and a `new` library's `path`) must end in
@@ -110,3 +111,16 @@ entity}` then plays them.
 | `ui_anim_io` | the file could not be read or written |
 | `ui_anim_nothing_to_undo`, `ui_anim_nothing_to_redo` | the stack is empty |
 | `ui_anim_unknown_node` | `scrub` with `preview` named a node the document does not have |
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+editor.ui_anim_list
+editor.ui_anim_open
+editor.ui_anim_remove_key {"property": "<property>", "time": 0.5}
+editor.ui_anim_save
+editor.ui_anim_validate
+```

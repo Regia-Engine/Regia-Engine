@@ -184,3 +184,18 @@ stores, `shared = "duplicate"` copies included, so its `total_bytes` is the chun
 measure?, platform? }` writes one budget key per param (an empty string or `null` removes it), validates it
 (`content_budget_policy`), saves it as one undo entry and returns the recomputed budget. Precedence, codes and the
 verification recipe: [Chunk size budgets](content-budgets.md).
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+editor.content_chunks_preview {"delivery": "install", "limit": 100}
+editor.content_chunks_references {"asset": "<asset>"}
+editor.content_chunks_set_rule
+editor.content_chunks_size_map {"chunk": "<chunk>", "limit": 100}
+editor.content_chunks_state
+editor.content_chunks_unshipped {"limit": 100}
+editor.content_chunks_why {"asset": "<asset>"}
+```

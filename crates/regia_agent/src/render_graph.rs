@@ -21,6 +21,7 @@ fn no_renderer() -> RpcError {
 
 fn report_json(report: &FrameGraphReport) -> Value {
     let timings = report.gpu.passes();
+    let node_passes = report.gpu.node_passes();
     let gpu_ms = |label: &str| {
         timings
             .iter()
@@ -38,15 +39,26 @@ fn report_json(report: &FrameGraphReport) -> Value {
                 writes,
                 timing,
                 pipelines,
-            } => json!({
-                "kind": "pass",
-                "name": name,
-                "module": module,
-                "reads": reads,
-                "writes": writes,
-                "pipelines": pipelines,
-                "gpu_ms": timing.and_then(gpu_ms).filter(|_| report.gpu_timing),
-            }),
+            } => {
+                let step_gpu_ms = timing
+                    .and_then(gpu_ms)
+                    .or_else(|| {
+                        node_passes
+                            .iter()
+                            .find(|p| p.node == *name && p.pass == "water")
+                            .map(|p| f64::from(p.ms))
+                    })
+                    .filter(|_| report.gpu_timing);
+                json!({
+                    "kind": "pass",
+                    "name": name,
+                    "module": module,
+                    "reads": reads,
+                    "writes": writes,
+                    "pipelines": pipelines,
+                    "gpu_ms": step_gpu_ms,
+                })
+            }
             FrameStep::Slot(slot) => {
                 let passes: Vec<&str> = report
                     .extensions

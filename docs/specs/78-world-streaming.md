@@ -85,13 +85,14 @@ Built and used:
 - Spec 66's anchor scheduler (`regia_procgen::tiles`) is **not** on this base: it is on an unmerged work branch (b20).
   § 7.4 is a contract for when it merges.
 
-Not built (this spec): the runtime crate, streaming sources, cooked cells, the partitioner, residency states, gates,
+When this spec was written none of this was built: the runtime crate, streaming sources, cooked cells, the partitioner, residency states, gates,
 the physics guard, the HLOD draw handoff and proxies, the rebase system and every subsystem's rebase handling, the
-terrain and nav hooks, the `stream.*` agent methods, the sample and the bench. Also missing from existing code and
-needed here: a **batched, remapping spawn** of a cooked scene (`CookedScene::spawn` spawns everything in one call on
-`&mut World` and decodes payloads during the spawn; § 10.1 needs a range spawn with a root-transform remap), a
-`StreamPlanner` way to hold failed cells back (§ 8.6), and a `Resource` wrapper for `FloatingOrigin` (it is a plain
-struct today).
+terrain and nav hooks, the `stream.*` agent methods, the sample and the bench. Three gaps that existed when this spec
+was written were also closed when `regia_world` landed: batched range spawning with a root-transform remap
+(`CookedScene::spawn_range`), holding failed cells back on the runtime (the runtime's failed-cell set, § 8.6), and the
+`WorldOrigin` `Resource` wrapper around `FloatingOrigin`. All of it is built since (`regia_world`, the `stream.*`
+methods, `samples/stream_world`, `cargo xtask stream-bench`); ADR-1888 and ADR-2022 record how the build refined this
+spec.
 
 ## 4. Architecture
 
@@ -1066,7 +1067,7 @@ the view `Visible` and texture mips at full residency (target ≤ 2.0 s ★) and
 
 - **All platforms:** the runtime is portable Rust with no `cfg(target_os)` code; platform IO stays in `regia_asset`
   (mapped paks, storage paths). It builds for Linux, Windows and Android aarch64 from its first commit (`cargo ndk -t
-  arm64-v8a check -p regia`), and on the Mac where the workspace already builds (testing only).
+  arm64-v8a check -p regia`), and on the Mac where the workspace already builds (a shipping platform, ADR-8821; `crates/regia_platform/src/platform/macos.rs`).
 - **Linux:** mapped pak reads with read-ahead (existing). The IO pool is sized by `regia_core::tasks`.
 - **Windows:** the same mapped-read path. Antivirus scanning can add latency to first reads of a pak: async mode
   absorbs it; lockstep tests use the memory source. Cooked paths are forward-slash asset paths, never OS paths.
@@ -1103,6 +1104,8 @@ The entity budget follows from the cooked-scene spawn budget of spec 14 (10 000 
 entities per millisecond on the desktop reference, so 400 per frame fits 2 ms.
 
 ## 21. Out of scope
+
+Each row below is parked under O-SPECOUT (ADR-10625) unless it names a lane or says it is built:
 
 - Vertical (3D) cell addressing; multiple grid sizes per level (a coarse grid for large entities); the always-loaded
   set covers large entities in v1.

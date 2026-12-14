@@ -4,19 +4,23 @@
 name: ci
 
 on:
-  # Only the evidence images, release notes and the progress log are skipped: crates compile files under
-  # docs/formats/ and docs/ported-sources.toml in (include_str!), and the format tests parse them.
+  # Evidence images, the progress log and repository guidance files can skip CI.
+  # Release fragments and format/provenance documentation are compiled test inputs (ADR-11269).
   push:
     branches: [main]
-    paths-ignore: [docs/evidence/**, docs/releases/**, docs/progress.md, README.md, AGENTS.md, CLAUDE.md]
+    paths-ignore: [docs/evidence/**, docs/progress.md, README.md, AGENTS.md, CLAUDE.md]
   pull_request:
-    paths-ignore: [docs/evidence/**, docs/releases/**, docs/progress.md, README.md, AGENTS.md, CLAUDE.md]
+    paths-ignore: [docs/evidence/**, docs/progress.md, README.md, AGENTS.md, CLAUDE.md]
   workflow_dispatch:
 
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+# CARGO_BUILD_JOBS=2 on the self-hosted linux jobs: the runner that takes them has
+# 4 cores, 11 GB of RAM, a per-job memory cap of about 10 GB and no swap, and two rustc processes keep
+# the peak under the cap while regia_render compiles. It is set per job so the Windows VM, GPU and
+# GitHub-hosted runners keep cargo's default.
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
@@ -26,6 +30,8 @@ jobs:
   linux:
     name: linux (fmt, clippy, test, doc, layers)
     runs-on: ubuntu-24.04
+    env:
+      CARGO_BUILD_JOBS: "2" # 4-core, no-swap runner: see the note above `env:` at the top
     steps:
       - uses: actions/checkout@v4
       - name: Free disk space (GitHub-hosted runners only)
@@ -75,6 +81,10 @@ jobs:
       - run: cargo xtask demo-notices --check
       - run: cargo xtask spdx --check
       - run: cargo xtask book-check
+      # The documentation checks that were green on the v0.9 base (ADR-11269): the generated ADR index and the
+      # generated manual are current.
+      - run: cargo xtask adr-index --check
+      - run: cargo xtask manual --check
       # The AI readme's index is current and the onboarding files agree with their contract and the CLI (ADR-10230).
       - run: cargo xtask llms-txt --check
       - run: cargo xtask onboarding-lint
@@ -157,6 +167,8 @@ jobs:
     # binary independently with objdump.
     name: linux package glibc floor (Steam runtime)
     runs-on: ubuntu-24.04
+    env:
+      CARGO_BUILD_JOBS: "2" # 4-core, no-swap runner: see the note above `env:` at the top
     steps:
       - uses: actions/checkout@v4
       - name: Free disk space (GitHub-hosted runners only)
@@ -189,6 +201,8 @@ jobs:
   deny:
     name: cargo-deny
     runs-on: ubuntu-24.04
+    env:
+      CARGO_BUILD_JOBS: "2" # 4-core, no-swap runner: see the note above `env:` at the top
     steps:
       - uses: actions/checkout@v4
       # Not EmbarkStudios/cargo-deny-action: it is a Docker action, and the self-hosted runners have no Docker.
@@ -203,6 +217,8 @@ jobs:
   android:
     name: android (arm64-v8a, x86_64)
     runs-on: ubuntu-24.04
+    env:
+      CARGO_BUILD_JOBS: "2" # 4-core, no-swap runner: see the note above `env:` at the top
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/android-sdk
@@ -227,6 +243,8 @@ jobs:
     # job compiles.
     name: web player (wasm32)
     runs-on: ubuntu-24.04
+    env:
+      CARGO_BUILD_JOBS: "2" # 4-core, no-swap runner: see the note above `env:` at the top
     steps:
       - uses: actions/checkout@v4
       - name: Toolchain
@@ -246,15 +264,17 @@ jobs:
     # `av1-nasm` is not here: it needs NASM, which this job keeps out on purpose.
     name: media-feature (codecs on linux, android, windows-msvc)
     runs-on: ubuntu-24.04
+    env:
+      CARGO_BUILD_JOBS: "2" # 4-core, no-swap runner: see the note above `env:` at the top
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/android-sdk
-      - name: Install system libraries and clang (clang-cl, lld-link, llvm-lib)
+      - name: Install system libraries
         # libdbus-1-dev: the Linux build links libdbus-sys (v0.7.2's public run failed without it).
-        run: |
-          sudo apt-get update && sudo apt-get install -y --no-install-recommends pkg-config libasound2-dev libudev-dev libdbus-1-dev clang lld llvm
-          llvm_bin=$(ls -d /usr/lib/llvm-*/bin 2>/dev/null | sort -V | tail -n 1)
-          if ! command -v clang-cl >/dev/null && [ -n "$llvm_bin" ]; then echo "$llvm_bin" >> "$GITHUB_PATH"; fi
+        # mesa-vulkan-drivers = lavapipe (software Vulkan): tests/overlay.rs draws through a wgpu adapter.
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends pkg-config libasound2-dev libudev-dev libdbus-1-dev clang lld llvm mesa-vulkan-drivers
+      - name: clang-cl 19 (clang-cl, lld-link, llvm-lib)
+        uses: ./.github/actions/clang-cl
       - name: Toolchain
         run: |
           rustup show active-toolchain || rustup toolchain install
@@ -291,6 +311,8 @@ jobs:
     # here (docs/06 § 5, ADR-2046).
     name: templates (new, build, smoke)
     runs-on: ubuntu-24.04
+    env:
+      CARGO_BUILD_JOBS: "2" # 4-core, no-swap runner: see the note above `env:` at the top
     steps:
       - uses: actions/checkout@v4
       - name: Install system libraries
@@ -309,31 +331,22 @@ jobs:
     # continue-on-error until the clang-cl SSE4.1 workaround below has been seen green once.
     name: windows (cross clippy, msvc)
     runs-on: ubuntu-24.04
+    env:
+      CARGO_BUILD_JOBS: "2" # 4-core, no-swap runner: see the note above `env:` at the top
     continue-on-error: true
     steps:
       - uses: actions/checkout@v4
-      - name: Install clang (clang-cl, lld-link, llvm-lib)
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends clang lld llvm
       - name: Toolchain
         run: |
           rustup show active-toolchain || rustup toolchain install
           rustup target add x86_64-pc-windows-msvc
-      - name: clang-cl with SSE4.1 flags
-        # ctt-astcenc 0.6 builds its SSE4.1 variant with no MSVC flags; cl.exe accepts the
-        # intrinsics, clang-cl rejects them. A same-named wrapper first on PATH adds the GNU ISA
-        # flags (clang-cl accepts them) for every C++ compile, with no vendored copy of the crate.
-        # Put them before "$@": cc-rs puts -- before assembly inputs, after which flags are filenames.
-        # Ubuntu's clang package installs clang-cl only as /usr/lib/llvm-N/bin/clang-cl (no unversioned
-        # name on PATH; v0.7.2's public run failed here), so fall back to the newest LLVM's bin dir.
-        run: |
-          llvm_bin=$(ls -d /usr/lib/llvm-*/bin 2>/dev/null | sort -V | tail -n 1)
-          real=$(command -v clang-cl || echo "$llvm_bin/clang-cl")
-          test -x "$real"
-          if [ -n "$llvm_bin" ]; then echo "$llvm_bin" >> "$GITHUB_PATH"; fi
-          mkdir -p "$HOME/clang-cl-wrap"
-          printf '#!/bin/sh\nexec %s -msse4.1 -mpopcnt -mf16c "$@"\n' "$real" > "$HOME/clang-cl-wrap/clang-cl"
-          chmod +x "$HOME/clang-cl-wrap/clang-cl"
-          echo "$HOME/clang-cl-wrap" >> "$GITHUB_PATH"
+      - name: clang-cl 19 with SSE4.1 flags
+        # Clang 19 or newer for the xwin MSVC CRT headers (STL1000), plus the ISA-flag wrapper that
+        # ctt-astcenc's SSE4.1 variant needs under clang-cl, with no vendored copy of the crate
+        # (.github/actions/clang-cl).
+        uses: ./.github/actions/clang-cl
+        with:
+          isa-wrapper: "true"
       - name: Install cargo-xwin
         run: |
           curl -sSfL -o /tmp/cargo-xwin.tar.gz https://github.com/rust-cross/cargo-xwin/releases/download/v0.23.1/cargo-xwin-v0.23.1.x86_64-unknown-linux-musl.tar.gz
@@ -355,6 +368,8 @@ jobs:
     # mdbook is on the runner (rustdoc -D warnings is a step of the `linux` job).
     name: docs (book-check, mdbook)
     runs-on: ubuntu-24.04
+    env:
+      CARGO_BUILD_JOBS: "2" # 4-core, no-swap runner: see the note above `env:` at the top
     steps:
       - uses: actions/checkout@v4
       - name: Install system libraries
@@ -380,6 +395,8 @@ jobs:
     # scripted input playback. The game exits itself so summary.json is written. Shipping uses zig 0.14.1.
     name: package (linux, packaged smoke)
     runs-on: ubuntu-24.04
+    env:
+      CARGO_BUILD_JOBS: "2" # 4-core, no-swap runner: see the note above `env:` at the top
     timeout-minutes: 360
     steps:
       - uses: actions/checkout@v4
@@ -424,6 +441,8 @@ jobs:
     # CLI's protocol tests; the MCP conformance test runs once its file exists.
     name: agent protocol (mcp)
     runs-on: ubuntu-24.04
+    env:
+      CARGO_BUILD_JOBS: "2" # 4-core, no-swap runner: see the note above `env:` at the top
     steps:
       - uses: actions/checkout@v4
       - name: Install system libraries
@@ -459,6 +478,8 @@ jobs:
     name: android-smoke (x86_64 emulator, API 35)
     # `kvm`: only a self-hosted machine that passes /dev/kvm into jobs (selfhost-ci JOB_KVM=yes) takes this.
     runs-on: ubuntu-24.04
+    env:
+      CARGO_BUILD_JOBS: "2" # 4-core, no-swap runner: see the note above `env:` at the top
     timeout-minutes: 360
     steps:
       - uses: actions/checkout@v4

@@ -26,9 +26,9 @@ yes.
 | Linux x86_64, including Steam Deck | yes | yes | Vulkan | The Deck uses the `Deck` quality tier. |
 | Windows 10/11 x86_64 | yes | yes | DX12 or Vulkan | |
 | Android arm64-v8a | yes | no | Vulkan | Surface drop on suspend is specified. `docs/versions.md` (2026-11-08) still listed failed lifecycle acceptance. Not re-run for this manual. |
-| macOS | builds and tests | not verified | Metal | Testing only (ADR-009, ADR-264). Not a dedicated-server package target. |
+| macOS (Apple Silicon, macOS 13+) | yes | yes | Metal | Shipping on Apple Silicon (`aarch64-apple-darwin`, macOS 13+; runtime, editor, and CLI; ADR-8821). No Intel or universal binary. Not a dedicated-server package target. No Developer ID signing or notarization yet (ad-hoc; see `docs/releases/v0.8.0.md` lines 466-467 for the unsigned `.dmg` limit). |
 | Product viewer (`regia_web`) | browser | no | WebGPU, WebGL2 fallback | Not a general web game. |
-| Parked targets | no | no | | Consoles, a general web game, and an iOS release. See the ladder below. |
+| Parked targets | no | no | | Consoles, a general web game, and an iOS release through the App Store or TestFlight (iOS itself is a supported game platform, ADR-10926). See the ladder below. |
 
 Pages: [Linux packages in the install chapter](../start/install.md), [Windows](../user-guide/windows.md),
 [Android](../user-guide/android.md), [macOS](../user-guide/macos.md),
@@ -80,8 +80,11 @@ Mobile Low reference image is waiting on an owner re-bless.
 
 <!-- index: macOS -->
 
-Testing only, on Metal (ADR-009, ADR-264). Not a package target for the dedicated server. The
-editor is not verified on macOS. Cursor grab follows the platform limit below.
+Shipping on Apple Silicon (`aarch64-apple-darwin`, macOS 13+) on Metal (ADR-8821, superseding
+ADR-009 and ADR-264): runtime, editor, and CLI ship; no Intel or universal binary; not a
+package target for the dedicated server. Packages are ad-hoc signed with no Developer ID
+signing or notarization yet (see `docs/releases/v0.8.0.md` lines 466-467 for the unsigned
+`.dmg` limit). Cursor grab follows the platform limit below.
 [macOS](../user-guide/macos.md).
 
 ## Input and windows
@@ -136,6 +139,11 @@ has no lobby backend.
 
 Voxel terrain is partial. Dual contouring and volume-mesh layers work when the host supplies a
 field. `regia_voxel_core`, the operation log, and `.voxfield` are not in this version (spec 122).
+A canonical Volume layer does not load a `.voxfield` file; that reader is parked until the
+voxel-core sign-off (ADR-13978). A render-only Volume layer already passes `sdf` to `read_file`;
+a missing path is `input_missing`. The shipping contract for a canonical layer is the
+host-supplied field. This park is the reader only. It is not the O-VOXEL park. V-01 through V-08
+still wait on spec 122 § 18.
 [Volume meshes](../user-guide/volume-mesh.md).
 
 Outline-shaped lakes are not built. Swell does not refract over the bed and does not run up the
@@ -210,7 +218,9 @@ These are not part of this version. The catalog lists them as `deferred`.
 - Visual-graph code generation.
 - Google Play services.
 - A WASM mod SDK. Sandboxed Lua mods are a separate, opt-in feature; they are not this row.
-- An iOS release.
+- An iOS release, meaning App Store or TestFlight submission, which is owner-gated (ADR-10926). iOS itself is a
+  supported game platform: games are built, signed with the developer's own Apple team and installed on iPhone and
+  iPad ([iOS](../user-guide/ios.md)).
 - Destruction and fracture level 3.
 
 ## Sample game and starter content

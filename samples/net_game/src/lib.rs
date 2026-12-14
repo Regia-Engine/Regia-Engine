@@ -371,10 +371,14 @@ pub struct Bot {
     pub phase: f32,
     /// Fire every this many ticks (0 never fires).
     pub fire_every: u32,
-    /// Fixed steps run so far.
+    /// Commands made so far.
     pub step: u32,
     /// Stop moving and firing after this many steps (`u32::MAX` never stops).
     pub stop_after: u32,
+    /// The newest command and the tick its `InputCommand` carried when the command was made. While
+    /// that tick is unchanged no predicted tick has taken the command yet, so the bot writes it
+    /// again instead of making the next one.
+    pub held: Option<(regia_net::NetTick, Pad)>,
 }
 
 impl Bot {
@@ -385,6 +389,7 @@ impl Bot {
             fire_every,
             step: 0,
             stop_after,
+            held: None,
         }
     }
 
@@ -425,6 +430,7 @@ fn feed_pad(
     mode: Res<NetMode>,
     mut commands: Query<&mut InputCommand<Pad>>,
     others: AvatarQuery,
+    prediction: Option<Res<regia_net::predict::ClientPrediction>>,
 ) {
     // No command to write yet (still joining): the bot's clock does not run. Its path then starts at
     // the first tick it can steer, so a join that takes one tick more (asynchronous loopback on
@@ -432,21 +438,42 @@ fn feed_pad(
     if mode.is_server() || commands.is_empty() {
         return;
     }
+    // Until the prediction clock starts no predicted tick latches a command, so a command made now
+    // never reaches the server. The clock starts once the first round trip is measured, which takes
+    // one frame or two depending on when loopback datagrams arrive (ADR-12396).
+    if prediction.is_some_and(|p| !p.started) {
+        for mut command in &mut commands {
+            command.value = Pad::default();
+        }
+        return;
+    }
+    // The tick of the newest command a predicted tick took. A fixed step that runs no predicted
+    // tick (the clock waits for its first round trip, or lead control skips a tick) leaves it
+    // unchanged, and the input latch would merge this step's command into the next one, newest
+    // value first, so the step's movement would never reach the server. How many such steps occur
+    // depends on when loopback datagrams arrive, so the bot advances one step per command taken,
+    // not per fixed step (ADR-12396).
+    let taken = commands.iter().next().map(|c| c.tick);
     let pad = match &mut *source {
         PadSource::Idle => Pad::default(),
         PadSource::Manual(pad) => pad.clone(),
-        PadSource::Bot(bot) => {
-            let here = others
-                .iter()
-                .find(|(_, _, mine)| mine.is_some())
-                .map_or(Vec3::ZERO, |(t, _, _)| t.translation);
-            // The nearest other avatar, as the documentation of `Bot` says.
-            let proxies = others
-                .iter()
-                .filter(|(_, role, _)| matches!(role, Some(NetRole::Proxy)))
-                .map(|(t, _, _)| t.translation);
-            bot.next(nearest_center(here, proxies))
-        }
+        PadSource::Bot(bot) => match &bot.held {
+            Some((at, pad)) if Some(*at) == taken => pad.clone(),
+            _ => {
+                let here = others
+                    .iter()
+                    .find(|(_, _, mine)| mine.is_some())
+                    .map_or(Vec3::ZERO, |(t, _, _)| t.translation);
+                // The nearest other avatar, as the documentation of `Bot` says.
+                let proxies = others
+                    .iter()
+                    .filter(|(_, role, _)| matches!(role, Some(NetRole::Proxy)))
+                    .map(|(t, _, _)| t.translation);
+                let pad = bot.next(nearest_center(here, proxies));
+                bot.held = taken.map(|at| (at, pad.clone()));
+                pad
+            }
+        },
     };
     for mut command in &mut commands {
         command.value = pad.clone();
@@ -951,6 +978,102 @@ mod tests {
         let mut commands = world.query::<&InputCommand<Pad>>();
         let pad = commands.single(&world).expect("one command").value.clone();
         assert_eq!(pad, Bot::new(0.0, 1, u32::MAX).next(None), "step 0's command");
+    }
+
+    /// A fixed step that runs no predicted tick leaves the command's tick unchanged: the bot writes
+    /// the command it holds again, even over a rollback's rewrite, and makes its next one only after
+    /// a tick took it, so no step's movement is merged away (ADR-12396).
+    #[test]
+    fn a_bot_steps_once_per_command_a_tick_takes() {
+        use regia::ecs::ecs::system::RunSystemOnce;
+        let mut world = World::new();
+        world.insert_resource(NetMode::Client);
+        world.insert_resource(PadSource::Bot(Bot::new(0.0, 2, u32::MAX)));
+        let me = world
+            .spawn((
+                Avatar { slot: 0 },
+                Transform::from_translation(spawn_point(0)),
+                NetRole::Predicted,
+                NetOwnedLocally,
+                InputCommand::<Pad> {
+                    tick: regia_net::NetTick(0),
+                    value: Pad::default(),
+                },
+            ))
+            .id();
+        let mut script = Bot::new(0.0, 2, u32::MAX);
+        let steps: Vec<Pad> = (0..3).map(|_| script.next(None)).collect();
+        let step = |world: &World| match world.resource::<PadSource>() {
+            PadSource::Bot(bot) => bot.step,
+            _ => unreachable!("a bot source"),
+        };
+        let command = |world: &World| world.get::<InputCommand<Pad>>(me).expect("command").value.clone();
+        world.run_system_once(feed_pad).expect("feed_pad runs");
+        assert_eq!((step(&world), command(&world)), (1, steps[0].clone()));
+        // The clock waits for its first round trip: no tick, and a rollback rewrites the value.
+        for _ in 0..3 {
+            world.get_mut::<InputCommand<Pad>>(me).expect("command").value = Pad::default();
+            world.run_system_once(feed_pad).expect("feed_pad runs");
+            assert_eq!(
+                (step(&world), command(&world)),
+                (1, steps[0].clone()),
+                "a step no tick took is held"
+            );
+        }
+        // Tick 14 takes it; the next fixed step makes step 1, which a skipped tick holds again.
+        world.get_mut::<InputCommand<Pad>>(me).expect("command").tick = regia_net::NetTick(14);
+        world.run_system_once(feed_pad).expect("feed_pad runs");
+        world.run_system_once(feed_pad).expect("feed_pad runs");
+        assert_eq!((step(&world), command(&world)), (2, steps[1].clone()));
+        world.get_mut::<InputCommand<Pad>>(me).expect("command").tick = regia_net::NetTick(15);
+        world.run_system_once(feed_pad).expect("feed_pad runs");
+        assert_eq!((step(&world), command(&world)), (3, steps[2].clone()));
+    }
+
+    #[test]
+    fn a_bot_waits_for_the_prediction_clock() {
+        use regia::ecs::ecs::system::RunSystemOnce;
+        let mut world = World::new();
+        world.insert_resource(NetMode::Client);
+        world.insert_resource(PadSource::Bot(Bot::new(0.0, 2, u32::MAX)));
+        world.insert_resource(regia_net::predict::ClientPrediction::default());
+        let me = world
+            .spawn((
+                Avatar { slot: 0 },
+                Transform::from_translation(spawn_point(0)),
+                NetRole::Predicted,
+                NetOwnedLocally,
+                InputCommand::<Pad> {
+                    tick: regia_net::NetTick(0),
+                    value: Pad::default(),
+                },
+            ))
+            .id();
+        let first = Bot::new(0.0, 2, u32::MAX).next(None);
+        let step = |world: &World| match world.resource::<PadSource>() {
+            PadSource::Bot(bot) => bot.step,
+            _ => unreachable!("a bot source"),
+        };
+        let command = |world: &World| world.get::<InputCommand<Pad>>(me).expect("command").value.clone();
+        // The clock waits for its first round trip; the start rewrites the command's tick.
+        for tick in [0, 0, 17] {
+            world.get_mut::<InputCommand<Pad>>(me).expect("command").tick = regia_net::NetTick(tick);
+            world.run_system_once(feed_pad).expect("feed_pad runs");
+            assert_eq!(
+                (step(&world), command(&world)),
+                (0, Pad::default()),
+                "no step before the clock starts"
+            );
+        }
+        world
+            .resource_mut::<regia_net::predict::ClientPrediction>()
+            .started = true;
+        world.run_system_once(feed_pad).expect("feed_pad runs");
+        assert_eq!(
+            (step(&world), command(&world)),
+            (1, first),
+            "step 0 on the first tick that latches"
+        );
     }
 
     #[test]

@@ -401,8 +401,8 @@ pub fn request_summary(world: &mut World, reason: &'static str) {
     }
 }
 
-/// Pass keys of `gpu_pass_ms` (`forward_glass` included).
-const PASS_COUNT: usize = 19;
+/// Pass keys of `gpu_pass_ms` (`forward_glass` and `water` included, ADR-11579).
+const PASS_COUNT: usize = 20;
 
 const PASS_NAMES: [&str; PASS_COUNT] = [
     "shadows",
@@ -421,6 +421,7 @@ const PASS_NAMES: [&str; PASS_COUNT] = [
     "clouds",
     "fog",
     "upscale",
+    "water",
     "post",
     "scene",
     "frame",
@@ -444,6 +445,7 @@ fn pass_values(t: &GpuTimings) -> [f32; PASS_COUNT] {
         t.clouds_ms,
         t.fog_ms,
         t.taau_ms,
+        t.water_ms,
         t.post_ms,
         t.scene_ms,
         t.frame_ms,
@@ -955,6 +957,7 @@ fn telemetry_gpu_timing(
         renderer.is_some(),
         device.adapter.features(),
         device.device.features(),
+        device.capabilities.timestamp_mode,
     );
     if t.gpu_timing_unavailable.is_none()
         && let Some(renderer) = renderer.as_mut()
@@ -965,11 +968,15 @@ fn telemetry_gpu_timing(
     }
 }
 
+// `mode` is the device's timer mode: an adapter can expose `TIMESTAMP_QUERY` and still run no timer
+// (Metal on Apple GPUs, ADR-10943). Reporting that as `timing_disabled` would say a consumer could
+// turn the timer on, and the activation below would ask the renderer every frame and be refused.
 fn gpu_timing_unavailable(
     requested: bool,
     renderer: bool,
     adapter: wgpu::Features,
     device: wgpu::Features,
+    mode: regia_render::GpuTimestampMode,
 ) -> Option<&'static str> {
     if !renderer {
         Some("no_renderer")
@@ -977,6 +984,8 @@ fn gpu_timing_unavailable(
         Some("timestamp_query_unsupported")
     } else if !device.contains(wgpu::Features::TIMESTAMP_QUERY) {
         Some("timestamp_query_not_enabled")
+    } else if !mode.is_timed() {
+        Some("timestamp_query_unsupported")
     } else if !requested {
         Some("timing_disabled")
     } else {
@@ -2780,17 +2789,32 @@ fn drain_notes(t: &mut Telemetry) {
         ) else {
             continue;
         };
-        let (value_name, message) = match note.kind {
-            taps::NoteKind::SlowAssetLoad => (
-                "ms",
-                format!("slow asset load: {} took {:.0} ms", note.label(), note.value),
-            ),
-            taps::NoteKind::PakCorrupt => ("offset", format!("pak corruption: {}", note.label())),
+        let (value_name, message) = if t.ship() {
+            let value_name = match note.kind {
+                taps::NoteKind::SlowAssetLoad => "ms",
+                taps::NoteKind::PakCorrupt => "offset",
+            };
+            (value_name, kind.to_owned())
+        } else {
+            match note.kind {
+                taps::NoteKind::SlowAssetLoad => (
+                    "ms",
+                    format!("slow asset load: {} took {:.0} ms", note.label(), note.value),
+                ),
+                taps::NoteKind::PakCorrupt => ("offset", format!("pak corruption: {}", note.label())),
+            }
         };
-        let data = json!({
-            "kind": kind, "frame": t.frame, "label": note.label(), (value_name): note.value, "repeated": repeated,
-        })
-        .to_string();
+        let data = if t.ship() {
+            json!({
+                "code": kind, "kind": kind, "frame": t.frame, (value_name): note.value, "repeated": repeated,
+            })
+            .to_string()
+        } else {
+            json!({
+                "kind": kind, "frame": t.frame, "label": note.label(), (value_name): note.value, "repeated": repeated,
+            })
+            .to_string()
+        };
         stream_event(t, kind, &data, &message);
     }
 }

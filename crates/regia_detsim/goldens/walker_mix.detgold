@@ -6,6 +6,7 @@ ticks=600
 rate_hz=60
 hash.aarch64-macos=6ac16df7fdb723f0
 hash.x86_64-linux=6ac16df7fdb723f0
+hash.x86_64-windows=6ac16df7fdb723f0
 trace_target=x86_64-linux
 t=b07ee6e05aede4f2
 t=237767868556c525

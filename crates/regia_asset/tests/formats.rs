@@ -31,22 +31,26 @@ fn meta_round_trips() {
     assert_eq!(back, meta);
 }
 
-/// A newer `.meta` version is rejected with a clear error. (v3 is current since ADR-10569: v4 is the newer one.)
+/// A newer `.meta` version is rejected with a clear error (v4 is current since ADR-13956: v5 is the newer one).
 #[test]
 fn meta_rejects_newer_version() {
+    let next = regia_asset::META_FORMAT_VERSION + 1;
     let newer = String::from_utf8_lossy(include_bytes!("fixtures/meta.example.ron"))
-        .replace("format_version: 1", "format_version: 4");
-    let err = MetaSidecar::from_ron(newer.as_bytes()).expect_err("v4 must be rejected");
-    assert!(err.to_string().contains("version 4"), "{err}");
+        .replace("format_version: 1", &format!("format_version: {next}"));
+    let err = MetaSidecar::from_ron(newer.as_bytes()).expect_err("newer version must be rejected");
+    assert!(err.to_string().contains(&format!("version {next}")), "{err}");
 }
 
 /// A newer `.meta` version whose body no longer matches the v1 struct is still a *version* error,
-/// not a RON error (the version is peeked before the full deserialise).
+/// not a RON error (the version is peeked before the full deserialize).
 #[test]
 fn meta_rejects_newer_version_even_when_body_changed() {
-    let newer = "(format_version: 4, id: \"67e55044-10b1-426f-9247-bb680e5fe0c8\", importer: \"gltf\", future_field: 1)";
-    let err = MetaSidecar::from_ron(newer.as_bytes()).expect_err("v4 must be rejected");
-    assert!(err.to_string().contains("version 4"), "{err}");
+    let next = regia_asset::META_FORMAT_VERSION + 1;
+    let newer = format!(
+        "(format_version: {next}, id: \"67e55044-10b1-426f-9247-bb680e5fe0c8\", importer: \"gltf\", future_field: 1)"
+    );
+    let err = MetaSidecar::from_ron(newer.as_bytes()).expect_err("newer version must be rejected");
+    assert!(err.to_string().contains(&format!("version {next}")), "{err}");
     assert!(!err.to_string().contains("future_field"), "{err}");
 }
 

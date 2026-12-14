@@ -461,6 +461,12 @@ impl UserData for EntityHandle {
         methods.add_method("position", |lua, this, ()| {
             world_call(lua, WorldOp::Position, this.0, Value::Nil)
         });
+        methods.add_method("metadata", |lua, this, key: Value| {
+            world_call(lua, WorldOp::Metadata, this.0, key)
+        });
+        methods.add_method("metadata_keys", |lua, this, ()| {
+            world_call(lua, WorldOp::MetadataKeys, this.0, Value::Nil)
+        });
         methods.add_method("set_position", |lua, this, v: Value| {
             vec3_arg(&v)?;
             world_call(lua, WorldOp::SetPosition, this.0, v)

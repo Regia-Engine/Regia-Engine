@@ -162,3 +162,64 @@ fn follow_tier_queries_allocate_nothing_for_the_drawn_bodies() {
         "the changed body was not rebuilt"
     );
 }
+
+/// Outline lakes (ADR-11579) answer `probe`, `surface_on` and `raycast` without allocating: the
+/// raycast marches up to 128 surface samples plus a bisection, and each sample previously built a
+/// point ring for the outer outline and another for every island hole. Counted per thread over
+/// fixed points; no wall clock.
+#[test]
+fn outline_lake_queries_allocate_nothing() {
+    // Concave L-shaped lake with two islands; the queries hit the wet arm, the concave bay, an
+    // island and the open water beside it.
+    let outline = vec![
+        [0.0, 0.0],
+        [40.0, 0.0],
+        [40.0, 20.0],
+        [20.0, 20.0],
+        [20.0, 40.0],
+        [0.0, 40.0],
+    ];
+    let holes = vec![
+        vec![[4.0, 4.0], [10.0, 4.0], [10.0, 10.0], [4.0, 10.0]],
+        vec![[24.0, 6.0], [32.0, 6.0], [32.0, 14.0], [24.0, 14.0]],
+    ];
+    let body = WaterBody::outline_with_holes(5.0, outline, holes, WaterLook::lake());
+    body.validate().expect("valid outline lake");
+    let clock = WaterClock::default();
+    let points: [(f32, f32); 5] = [(15.0, 15.0), (30.0, 30.0), (7.0, 7.0), (28.0, 10.0), (36.0, 3.0)];
+    let round = || {
+        let mut sum = 0.0;
+        let mut wet = 0usize;
+        for &(x, z) in &points {
+            if let Some(p) = body.probe(x, z) {
+                sum += p.surface_height;
+                wet += 1;
+            }
+            if let Some(s) = body.surface_on(x, z, &clock, None) {
+                sum += s.height;
+            }
+            // Slanted rays march the surface, so every step samples the outline.
+            if let Some(hit) = body.raycast([x - 6.0, 30.0, z], [0.2, -1.0, 0.0], 200.0, &clock) {
+                sum += 0.5 * hit.distance;
+            }
+            if body.raycast([x, 3.0, z], [1.0, 0.0, 0.3], 60.0, &clock).is_some() {
+                sum += 1.0;
+            }
+        }
+        (sum, wet)
+    };
+    let (_, wet) = round();
+    assert_eq!(
+        wet, 2,
+        "only the arm and the open water beside the island are wet"
+    );
+    let before = allocations();
+    for _ in 0..50 {
+        let _ = std::hint::black_box(round());
+    }
+    let spent = allocations() - before;
+    assert_eq!(
+        spent, 0,
+        "50 rounds of outline-lake queries allocated {spent} times"
+    );
+}

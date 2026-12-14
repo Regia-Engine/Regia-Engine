@@ -12,10 +12,13 @@
 //! - a line that loses its place is hidden (preempted) and returns when a place frees up while it
 //!   is still active; a line whose time has passed is dropped for good.
 //!
-//! The queue holds no clock: [`SubtitleQueue::advance_to`] takes the time, so a game can drive it
-//! from game time, audio time or a replay, and the result depends only on the pushes and the
-//! times. [`SubtitleQueue::advance_to`] reports what changed as [`SubtitleEvent`]s, in a fixed
-//! order (hidden lines by id, then shown lines in display order).
+//! The queue holds no clock: [`SubtitleQueue::advance_to`] takes the time and
+//! [`SubtitleQueue::advance`] advances by a non-negative delta, so a game can drive it from game
+//! time, audio time or a replay, and the result depends only on the pushes and the times.
+//! [`tick_subtitles`] (`FixedUpdate`, installed by [`crate::UiPlugin`]) drives the queue from
+//! gameplay [`Time`] (pausing and scaling with [`Time`]). [`SubtitleQueue::advance_to`] reports
+//! what changed as [`SubtitleEvent`]s, in a fixed order (hidden lines by id, then shown lines in
+//! display order).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -293,6 +296,17 @@ impl SubtitleQueue {
         ids.len()
     }
 
+    /// Advances the clock by `dt` seconds (`self.now() + dt`) and returns what changed on screen.
+    ///
+    /// `dt` must be finite and non-negative (otherwise [`SubtitleError::BadTime`], and nothing
+    /// changes). Zero `dt` evaluates at the current time without moving the clock.
+    pub fn advance(&mut self, dt: f64) -> Result<Vec<SubtitleEvent>, SubtitleError> {
+        if !dt.is_finite() || dt < 0.0 {
+            return Err(SubtitleError::BadTime);
+        }
+        self.advance_to(self.now + dt)
+    }
+
     /// Advances the clock to `now` and returns what changed on screen. `now` must be finite and
     /// not earlier than the previous call (otherwise [`SubtitleError::BadTime`], and nothing
     /// changes). Lines whose end is at or before `now` are dropped.
@@ -302,6 +316,9 @@ impl SubtitleQueue {
         }
         let _span = tracing::trace_span!("subtitle_advance", lines = self.lines.len()).entered();
         self.now = now;
+        if self.lines.is_empty() && self.removed_shown.is_empty() && self.shown.is_empty() {
+            return Ok(Vec::new());
+        }
         let mut hidden: Vec<(SubtitleId, HideReason)> = self
             .removed_shown
             .drain(..)
@@ -376,6 +393,22 @@ impl SubtitleQueue {
             .iter()
             .map(|(id, l)| (*id, l, self.shown.contains(id)))
             .collect()
+    }
+}
+
+/// `FixedUpdate` system (spec 36 § 8.2): advances [`SubtitleQueue`] by the fixed-step simulation
+/// delta from [`Time`]. Does nothing when [`Time`] is absent, paused, suspended, or has a zero
+/// delta; `Time::time_scale` applies automatically through the fixed-step loop.
+pub fn tick_subtitles(mut queue: ResMut<SubtitleQueue>, time: Option<Res<Time>>) {
+    let Some(time) = time else {
+        return;
+    };
+    if time.paused || time.is_suspended() {
+        return;
+    }
+    let dt = time.sim_delta().as_secs_f64();
+    if dt > 0.0 && dt.is_finite() {
+        let _ = queue.advance(dt);
     }
 }
 
@@ -683,5 +716,24 @@ mod tests {
         assert_eq!(HideReason::Expired.name(), "expired");
         assert_eq!(HideReason::Preempted.name(), "preempted");
         assert_eq!(HideReason::Removed.name(), "removed");
+    }
+
+    #[test]
+    fn advance_by_delta_moves_clock_and_rejects_negative_or_nan() {
+        let mut q = SubtitleQueue::default();
+        let id = q.push(line("A", "hello", 0.5, 1.0)).expect("push");
+        assert!(q.advance(0.0).expect("zero dt").is_empty());
+        assert_eq!(q.now(), 0.0);
+        assert_eq!(q.advance(0.5).expect("show"), [SubtitleEvent::Shown(id)]);
+        assert_eq!(q.now(), 0.5);
+        for bad in [-0.1, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(q.advance(bad).expect_err("bad dt").code(), "subtitle_bad_time");
+            assert_eq!(q.now(), 0.5, "failed advance must not move the clock");
+        }
+        assert_eq!(
+            q.advance(1.0).expect("expire"),
+            [SubtitleEvent::Hidden(id, HideReason::Expired)]
+        );
+        assert_eq!(q.now(), 1.5);
     }
 }

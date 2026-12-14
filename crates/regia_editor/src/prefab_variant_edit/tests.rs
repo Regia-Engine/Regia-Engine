@@ -146,6 +146,7 @@ fn an_instance_saved_as_a_variant_keeps_its_overrides() {
             component: TAGS.into(),
             path: ".".into(),
             value: r#"(["mossy"])"#.into(),
+            via: Vec::new(),
         });
     let variant = dir.join("assets/mossy.variant.ron");
     let asset = create_prefab_variant(world, &base, &variant, Some(instance)).expect("from instance");
@@ -689,6 +690,7 @@ fn instance_project(tag: &str) -> (PathBuf, App, Entity) {
             component: TAGS.into(),
             path: ".".into(),
             value: r#"(["mossy"])"#.into(),
+            via: Vec::new(),
         });
     (dir, app, instance)
 }

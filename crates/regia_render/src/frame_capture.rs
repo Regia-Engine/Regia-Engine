@@ -99,6 +99,10 @@ pub struct PassCaptureRequest {
     /// Staging bytes this capture may use; a copy that does not fit is skipped
     /// (`capture_budget`) and the capture keeps going with what fits.
     pub budget_bytes: u64,
+    /// Stable identity ([`crate::DrawRecord::identity`]) of one draw to replay alone into a
+    /// scratch target on the captured frame (ADR-12474), or `None`. The result is
+    /// [`CapturedFrame::replay`]; the replay's copy counts against `budget_bytes`.
+    pub replay: Option<u64>,
 }
 
 impl Default for PassCaptureRequest {
@@ -106,6 +110,7 @@ impl Default for PassCaptureRequest {
         Self {
             passes: Vec::new(),
             budget_bytes: DEFAULT_PASS_CAPTURE_BYTES,
+            replay: None,
         }
     }
 }
@@ -219,11 +224,17 @@ pub(crate) struct PassCopies {
     skipped: Vec<SkippedCopy>,
     /// The draw records of the copied frame (ADR-8224), once it ended.
     draws: Option<Vec<crate::DrawRecord>>,
+    /// The identity of the draw to replay (ADR-12474).
+    replay: Option<u64>,
+    /// Draw-log index ranges of the copied frame's draws that a pass can replay.
+    replayable: Vec<std::ops::Range<usize>>,
+    /// The replayed draw's index and staged image, once replayed.
+    replayed: Option<(usize, PendingTarget)>,
 }
 
 impl PassCopies {
     /// Arms `request` (names already resolved).
-    pub(crate) fn new(filter: Vec<&'static str>, budget: u64) -> Self {
+    pub(crate) fn new(filter: Vec<&'static str>, budget: u64, replay: Option<u64>) -> Self {
         Self {
             filter,
             budget,
@@ -234,7 +245,75 @@ impl PassCopies {
             targets: Vec::new(),
             skipped: Vec::new(),
             draws: None,
+            replay,
+            replayable: Vec::new(),
+            replayed: None,
         }
+    }
+
+    /// Whether main-view frame `frame` is the copied frame (or no frame was copied yet).
+    fn copies_frame(&self, frame: u64) -> bool {
+        self.frame.is_none_or(|copied| copied == frame)
+    }
+
+    /// Notes that the draws of draw-log indices `records` on frame `frame` can be replayed.
+    pub(crate) fn note_replayable(&mut self, frame: u64, records: std::ops::Range<usize>) {
+        if self.draws.is_none() && self.copies_frame(frame) {
+            self.replayable.push(records);
+        }
+    }
+
+    /// The identity of the draw to replay on frame `frame`, while it is not replayed yet.
+    pub(crate) fn replay_wanted(&self, frame: u64) -> Option<u64> {
+        self.replay
+            .filter(|_| self.replayed.is_none() && self.draws.is_none() && self.copies_frame(frame))
+    }
+
+    /// Stages the copy of `scratch`, the replay of draw-log index `record` in graph pass `pass`
+    /// of frame `frame`, within what is left of the budget.
+    pub(crate) fn stage_replay(
+        &mut self,
+        device: &TrackedDevice,
+        encoder: &mut wgpu::CommandEncoder,
+        scratch: &wgpu::Texture,
+        pass: &'static str,
+        record: usize,
+        frame: u64,
+    ) {
+        let staged = stage(
+            device,
+            encoder,
+            scratch,
+            "depth",
+            self.budget.saturating_sub(self.bytes),
+        );
+        if staged.unavailable.is_none() {
+            self.bytes += staged.bytes;
+            self.copies += 1;
+            HOOK_COPIES.fetch_add(1, Ordering::Relaxed);
+            HOOK_BUFFERS.fetch_add(1, Ordering::Relaxed);
+        }
+        self.frame = Some(frame);
+        self.replayed = Some((
+            record,
+            PendingTarget {
+                target: CapturedTarget {
+                    checkpoint: pass,
+                    after_pass: Some(pass.to_string()),
+                    version: None,
+                    resource: "depth",
+                    frame,
+                    size: staged.size,
+                    format: staged.format,
+                    encoding: "depth_ramp",
+                    pixels: None,
+                    unavailable: staged.unavailable,
+                },
+                buffer: staged.buffer,
+                padded: staged.padded,
+                scale: 1.0,
+            },
+        ));
     }
 
     /// Whether main-view frame `frame` is the one this request copies and records draws of: no
@@ -396,9 +475,63 @@ pub struct CapturedFrame {
     pub skipped: Vec<SkippedCopy>,
     /// Pass-boundary copies were requested for this capture ([`CaptureSession::arm_with_passes`]).
     pub pass_copies: bool,
-    /// The captured frame's draws in recording order (ADR-8224): one record per draw of the draw
-    /// loops in [`crate::DRAW_RECORD_PASSES`]. Empty without pass copies.
+    /// The captured frame's draws in recording order (ADR-8224, ADR-11559): one record per draw
+    /// of the draw loops in [`crate::DRAW_RECORD_PASSES`]. Empty without pass copies.
     pub draws: Vec<crate::DrawRecord>,
+    /// The single-draw replay [`PassCaptureRequest::replay`] asked for (ADR-12474), or `None`
+    /// when none was requested.
+    pub replay: Option<DrawReplay>,
+    /// Index ranges into [`Self::draws`] of the draws whose pass can replay them alone
+    /// (ADR-12474). Empty without pass copies.
+    pub replayable: Vec<std::ops::Range<usize>>,
+}
+
+/// The result of a single-draw replay (ADR-12474): the target of the draw's pass after the
+/// pass's draws up to and including this one, starting from the pass's clear.
+#[derive(Clone, Debug)]
+pub struct DrawReplay {
+    /// The requested draw identity.
+    pub identity: u64,
+    /// The draw's index in [`CapturedFrame::draws`], when the frame has a draw of that identity.
+    pub draw: Option<usize>,
+    /// The partial image (a depth target, `depth_ramp` encoded), when the replay ran. Its own
+    /// `unavailable` is set when the copy did not fit (`capture_budget`).
+    pub image: Option<CapturedTarget>,
+    /// Why there are no partial-image pixels: `draw_replay_not_found` (no draw of the identity
+    /// in the frame), `draw_replay_unsupported` (the draw's pass cannot replay a draw), or the
+    /// image's copy code. `None` with pixels.
+    pub unavailable: Option<&'static str>,
+}
+
+impl CapturedFrame {
+    /// The partial image of draw `index` of [`Self::draws`] (ADR-12474).
+    ///
+    /// # Errors
+    /// `draw_replay_unsupported` when the draw's pass cannot replay it,
+    /// `draw_replay_not_requested` when it can but the capture asked for another draw (or none),
+    /// or the replay's copy code (`capture_budget`).
+    pub fn partial_image(&self, index: usize) -> Result<&CapturedTarget, &'static str> {
+        if !self.replayable.iter().any(|range| range.contains(&index)) {
+            return Err("draw_replay_unsupported");
+        }
+        match &self.replay {
+            Some(replay) if replay.draw == Some(index) => match (&replay.image, replay.unavailable) {
+                (Some(image), None) => Ok(image),
+                (_, code) => Err(code.unwrap_or("draw_replay_unsupported")),
+            },
+            _ => Err("draw_replay_not_requested"),
+        }
+    }
+
+    /// Looks up a recorded draw by its stable 64-bit identity ([`crate::DrawRecord::identity`],
+    /// ADR-11559), returning its zero-based index in [`Self::draws`] and its record.
+    #[must_use]
+    pub fn draw_by_identity(&self, identity: u64) -> Option<(usize, &crate::DrawRecord)> {
+        self.draws
+            .iter()
+            .enumerate()
+            .find(|(_, draw)| draw.identity == identity)
+    }
 }
 
 #[derive(Default)]
@@ -563,6 +696,7 @@ impl CaptureSession {
         }
         let (mut copies, mut staging_bytes, mut skipped) = (pending.copies, pending.bytes, Vec::new());
         let mut draws = Vec::new();
+        let (mut replay, mut replayable) = (None, Vec::new());
         if let Some(mut passes) = passes {
             if passes.frame.is_some() && passes.frame != graph.dispatch.last_frame {
                 return Err(RenderError::Readback(
@@ -591,6 +725,11 @@ impl CaptureSession {
             staging_bytes += passes.bytes;
             skipped = std::mem::take(&mut passes.skipped);
             draws = passes.draws.take().unwrap_or_default();
+            replayable = std::mem::take(&mut passes.replayable);
+            replay = match passes.replay {
+                Some(identity) => Some(resolve_replay(identity, &draws, passes.replayed.take(), device)?),
+                None => None,
+            };
         }
         // Graph order: a pass's copies sit with the checkpoints after the same pass.
         let rank = |target: &CapturedTarget| {
@@ -621,8 +760,43 @@ impl CaptureSession {
             skipped,
             pass_copies: self.passes,
             draws,
+            replay,
+            replayable,
         })
     }
+}
+
+/// The [`DrawReplay`] of requested `identity`: reads the replayed image when the frame replayed
+/// that draw, else names why it did not.
+fn resolve_replay(
+    identity: u64,
+    draws: &[crate::DrawRecord],
+    replayed: Option<(usize, PendingTarget)>,
+    device: &RenderDevice,
+) -> Result<DrawReplay, RenderError> {
+    let draw = draws.iter().position(|record| record.identity == identity);
+    let mut result = DrawReplay {
+        identity,
+        draw,
+        image: None,
+        unavailable: None,
+    };
+    let Some(index) = draw else {
+        result.unavailable = Some("draw_replay_not_found");
+        return Ok(result);
+    };
+    match replayed {
+        Some((record, mut copy)) if record == index => {
+            if let Some(buffer) = copy.buffer.take() {
+                copy.target.pixels = Some(read(&buffer, device, &copy)?);
+            }
+            result.unavailable = copy.target.unavailable;
+            result.image = Some(copy.target);
+        }
+        // Not replayable, or the pass's log ended before the draw.
+        _ => result.unavailable = Some("draw_replay_unsupported"),
+    }
+    Ok(result)
 }
 
 /// Why [`CaptureSession::arm_with_passes`] armed nothing.

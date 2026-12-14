@@ -2,7 +2,8 @@
 //! Horizontal distance to water for the `WaterDistance` filter (spec 65 § 3.3).
 //!
 //! A texel of the captured heightfield is underwater when it lies below the level of a water plane
-//! covering it, or inside a ribbon outline. The distance field is the exact Euclidean distance
+//! covering it, inside a ribbon outline, or below the level of an outline lake inside its outer
+//! ring and outside every island hole. The distance field is the exact Euclidean distance
 //! transform of that mask (Felzenszwalb and Huttenlocher, "Distance Transforms of Sampled
 //! Functions", 2012): one pass over columns, one over rows, on squared integer texel distances, so
 //! it is the same on every platform. Dry texels get the distance to the nearest wet texel; wet
@@ -20,6 +21,25 @@ pub struct WaterLevel {
     pub rect: Option<[f32; 4]>,
 }
 
+/// A level lake bounded by a closed outline with island holes (a `WaterBody` outline, ADR-11579).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct WaterOutlineLake {
+    /// World Y of the surface: ground at or above it is dry.
+    pub level: f32,
+    /// Outer ring, closed XZ polygon.
+    pub outline: Vec<[f32; 2]>,
+    /// Island holes (closed XZ polygons): dry.
+    pub holes: Vec<Vec<[f32; 2]>>,
+}
+
+impl WaterOutlineLake {
+    /// Whether ground at height `y` and world `(x, z)` is under this lake: below the level, inside
+    /// the outer ring and outside every hole (the same test as `WaterBody::probe`).
+    pub fn covers(&self, x: f32, y: f32, z: f32) -> bool {
+        y < self.level && regia_terrain::water_body::outline::contains(&self.outline, &self.holes, x, z)
+    }
+}
+
 /// The water a biome run reads.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct WaterSnap {
@@ -27,12 +47,14 @@ pub struct WaterSnap {
     pub levels: Vec<WaterLevel>,
     /// Ribbon outlines (closed XZ polygons): inside is water.
     pub ribbons: Vec<Vec<[f32; 2]>>,
+    /// Outline lakes: water below their level, inside the outer ring, outside the islands.
+    pub lakes: Vec<WaterOutlineLake>,
 }
 
 impl WaterSnap {
     /// Whether there is any water.
     pub fn is_empty(&self) -> bool {
-        self.levels.is_empty() && self.ribbons.is_empty()
+        self.levels.is_empty() && self.ribbons.is_empty() && self.lakes.is_empty()
     }
 }
 
@@ -143,7 +165,8 @@ impl WaterField {
                     y < l.level
                         && l.rect
                             .is_none_or(|b| x >= b[0] && x <= b[2] && z >= b[1] && z <= b[3])
-                }) || water.ribbons.iter().any(|p| polygon_depth(p, x, z) > 0.0);
+                }) || water.ribbons.iter().any(|p| polygon_depth(p, x, z) > 0.0)
+                    || water.lakes.iter().any(|l| l.covers(x, y, z));
                 wet[r * w + c] = under;
             }
         }

@@ -119,7 +119,7 @@ impl fmt::Display for StampError {
 
 impl std::error::Error for StampError {}
 
-const fn padded<const N: usize>(text: &str) -> [u8; N] {
+pub(crate) const fn padded<const N: usize>(text: &str) -> [u8; N] {
     let bytes = text.as_bytes();
     let mut out = [0u8; N];
     let mut i = 0;

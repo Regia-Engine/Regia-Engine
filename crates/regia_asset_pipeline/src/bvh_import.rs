@@ -155,6 +155,11 @@ pub struct BvhImportSettings {
     /// `cooked-clip` v3 body, bit-exact to the imported clip, instead of the compressed one. Key
     /// reduction by the two tolerances above still runs at import. Off by default.
     pub lossless_clips: bool,
+    /// Clip names that cook lossless even when [`Self::lossless_clips`] is false, and that skip
+    /// import-time key reduction (tolerances treated as 0). `.meta` v3, ADR-13933. Empty by
+    /// default. The source-wide bool does not skip reduction.
+    #[serde(default)]
+    pub lossless_clip_names: Vec<String>,
     /// Foot contact curves cooked onto the clip and its retargeted copy (ADR-8308, ADR-10433).
     /// Omitted settings stay the v0.7 cook: the key is additive, like the glTF importer's, and
     /// it is not part of the `.meta` schema hash.
@@ -177,6 +182,7 @@ impl Default for BvhImportSettings {
             retarget: None,
             limits: BvhLimits::default(),
             lossless_clips: false,
+            lossless_clip_names: Vec::new(),
             contact_curves: None,
         }
     }
@@ -215,6 +221,11 @@ impl BvhImportSettings {
         {
             return Err(BvhError::Settings("retarget.target is empty".to_string()));
         }
+        if self.lossless_clip_names.iter().any(|name| name.is_empty()) {
+            return Err(BvhError::Settings(
+                "lossless_clip_names must not contain an empty name".to_string(),
+            ));
+        }
         Ok(())
     }
 
@@ -229,6 +240,12 @@ impl BvhImportSettings {
     /// key it had before the field existed. A set option is part of the digest.
     pub fn fingerprint(&self) -> String {
         let debug = format!("{self:?}");
+        // An empty name list is not part of the key a source had before the field existed.
+        let debug = if self.lossless_clip_names.is_empty() {
+            debug.replace(", lossless_clip_names: []", "")
+        } else {
+            debug
+        };
         if self.contact_curves.is_none() {
             // Derived Debug closes the struct after the last field, so the omitted
             // option is the suffix `, contact_curves: None }`.
@@ -830,17 +847,26 @@ pub fn import_bvh(
         next += j.channels.len();
     }
 
-    let tol_rot = settings.rotation_tolerance_degrees.to_radians();
-    let tol_pos = settings.translation_tolerance;
+    let clip_name = if settings.clip_name.is_empty() {
+        name_hint.to_string()
+    } else {
+        settings.clip_name.clone()
+    };
+    // A named clip skips import-time reduction (ADR-13933). Zero tolerance still drops keys that
+    // sit exactly on the segment between their neighbors; it keeps every key that does not.
+    let skip_reduction = settings.lossless_clip_names.iter().any(|name| name == &clip_name);
+    let tol_rot = if skip_reduction {
+        0.0
+    } else {
+        settings.rotation_tolerance_degrees.to_radians()
+    };
+    let tol_pos = if skip_reduction {
+        0.0
+    } else {
+        settings.translation_tolerance
+    };
     let times: Vec<f32> = (0..file.frames).map(|f| f as f32 * file.frame_time).collect();
-    let mut clip = AnimationClip::empty(
-        if settings.clip_name.is_empty() {
-            name_hint.to_string()
-        } else {
-            settings.clip_name.clone()
-        },
-        times.last().copied().unwrap_or(0.0),
-    );
+    let mut clip = AnimationClip::empty(clip_name, times.last().copied().unwrap_or(0.0));
     clip.sample_rate = 1.0 / file.frame_time;
     let (mut before, mut after) = (0usize, 0usize);
     for &i in &keep {
@@ -1357,7 +1383,43 @@ mod tests {
             !plain.contains("contact_curves"),
             "an omitted option must keep the old cook key: {plain}"
         );
+        assert!(
+            !plain.contains("lossless_clip_names"),
+            "an empty name list must keep the old cook key: {plain}"
+        );
         assert!(curves.fingerprint().contains("contact_curves"));
+        let named = BvhImportSettings {
+            lossless_clip_names: vec!["take".into()],
+            ..BvhImportSettings::default()
+        };
+        assert!(named.fingerprint().contains("lossless_clip_names"));
+    }
+
+    #[test]
+    fn a_named_clip_skips_key_reduction() {
+        let mut bvh = String::from(
+            "HIERARCHY\nROOT A\n{\nOFFSET 0 0 0\nCHANNELS 3 Yrotation Xrotation Zrotation\n}\nMOTION\nFrames: 11\nFrame Time: 0.1\n",
+        );
+        for f in 0..11 {
+            let y = (f * f) as f32;
+            bvh.push_str(&format!("{y} 0 0\n"));
+        }
+        let loose = BvhImportSettings {
+            rotation_tolerance_degrees: 1.0,
+            clip_name: "take".into(),
+            ..exact()
+        };
+        let named = BvhImportSettings {
+            lossless_clip_names: vec!["take".into()],
+            ..loose.clone()
+        };
+        let reduced = convert_bvh(bvh.as_bytes(), "t", &loose).expect("import");
+        let kept = convert_bvh(bvh.as_bytes(), "t", &named).expect("import");
+        assert!(
+            kept.clip.tracks[0].rotations.key_count() > reduced.clip.tracks[0].rotations.key_count(),
+            "naming the clip keeps keys the tolerance would drop"
+        );
+        assert!(BvhImportSettings::try_from_meta_string(Some("(lossless_clip_names: [\"\"])")).is_err());
     }
 
     #[test]

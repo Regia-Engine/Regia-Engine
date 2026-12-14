@@ -340,3 +340,333 @@ fn the_nodes_list_focus_follows_its_node_when_rows_move() {
     canvas::follow_anchor(&mut keys, Some(&"gone"), &after);
     assert_eq!(keys.list.current, Some(2));
 }
+
+#[test]
+fn log_01_tree_box_select_uses_the_visible_node_bounds_on_release() {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use super::clipboard;
+
+    let ctx = egui::Context::default();
+    let positions = BTreeMap::from([(1, [14.0, 18.0]), (2, [65.0, 39.0]), (3, [250.0, 18.0])]);
+    let draw = |events| {
+        let mut result = None;
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 600.0))),
+                events: std::iter::once(egui::Event::ModifiersChanged(Modifiers::SHIFT))
+                    .chain(events)
+                    .collect(),
+                ..Default::default()
+            },
+            |ui| {
+                let (response, painter, rects, xform) =
+                    clipboard::tree_canvas(ui, &positions, vec2(30.0, 20.0));
+                let picked = clipboard::marquee(ui, &response, &painter, &rects);
+                result = Some((xform, picked));
+            },
+        );
+        output.textures_delta.clear();
+        result.expect("canvas drawn")
+    };
+
+    let (transform, initial) = draw(Vec::new());
+    assert_eq!(initial, None);
+    let start = transform * pos2(0.0, 0.0);
+    let end = transform * pos2(72.0, 47.0);
+    let button = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::SHIFT,
+    };
+    assert_eq!(
+        draw(vec![egui::Event::PointerMoved(start), button(start, true)]).1,
+        None
+    );
+    assert_eq!(draw(vec![egui::Event::PointerMoved(end)]).1, None);
+    assert_eq!(draw(vec![button(end, false)]).1, Some(BTreeSet::from([1, 2])));
+}
+
+#[test]
+fn log_01_paste_uses_the_cursor_on_a_transformed_canvas() {
+    use super::clipboard::{Action, cursor, shortcut};
+
+    let ctx = egui::Context::default();
+    let transform = egui::emath::TSTransform::from_translation(vec2(400.0, 230.0));
+    let draw = |events| {
+        let mut output = None;
+        let _ = frame(&ctx, SIZE, events, |ui| {
+            ctx.set_transform_layer(ui.layer_id(), transform);
+            let response = ui.allocate_response(vec2(200.0, 120.0), egui::Sense::click());
+            let center = response.rect.center();
+            let at = cursor(&response, transform);
+            output = Some((center, at.and_then(|at| shortcut(&response, at))));
+        });
+        output.expect("canvas drawn")
+    };
+    let (center, _) = draw(Vec::new());
+    let (_, action) = draw(vec![
+        egui::Event::PointerMoved(transform * center),
+        egui::Event::Paste("fragment".into()),
+    ]);
+    assert!(matches!(
+        action,
+        Some(Action::Paste { text: Some(text), at })
+            if text == "fragment" && at == [center.x, center.y]
+    ));
+}
+
+#[test]
+fn log_01_fragment_rejects_overflowing_relative_positions() {
+    use std::collections::BTreeMap;
+
+    let nodes = BTreeMap::from([(1, ()), (2, ())]);
+    let positions = BTreeMap::from([(1, [f32::MIN, 0.0]), (2, [f32::MAX, 0.0])]);
+    assert!(super::clipboard::Fragment::capture(nodes, &positions).is_err());
+}
+
+#[test]
+fn canvas_layout_retains_valid_geometry_and_uses_stable_ids() {
+    use super::layout::{CanvasLayout, CommentFrame, LayoutError};
+
+    let mut canvas = CanvasLayout::default();
+    let frame = CommentFrame {
+        title: "Group".into(),
+        min: [-100.0, 0.0],
+        max: [80.0, 80.0],
+    };
+    let first = canvas.add_frame(frame.clone()).expect("valid frame");
+    let second = canvas.add_frame(frame.clone()).expect("valid frame");
+    let invalid = CommentFrame {
+        max: [f32::NAN, 50.0],
+        ..frame.clone()
+    };
+    assert_eq!(canvas.add_frame(invalid.clone()), Err(LayoutError::InvalidBounds));
+    assert_eq!(canvas.set_frame(first, invalid), Err(LayoutError::InvalidBounds));
+    assert_eq!(canvas.frame(first), Some(&frame));
+    assert!(canvas.remove_frame(first));
+    let third = canvas.add_frame(frame).expect("valid frame");
+    assert_eq!(
+        canvas.frames().map(|(id, _)| id).collect::<Vec<_>>(),
+        [second, third]
+    );
+    assert!(third > second);
+
+    let points = [[100.0, -2.0], [0.0, 2.0]];
+    canvas
+        .set_points(("out", "in"), points.to_vec())
+        .expect("valid points");
+    assert_eq!(canvas.points(&("out", "in")), &points);
+    assert_eq!(
+        canvas.set_points(("out", "in"), vec![[0.0, f32::INFINITY]]),
+        Err(LayoutError::InvalidPoint)
+    );
+    assert_eq!(canvas.points(&("out", "in")), &points);
+    canvas
+        .set_points(("other", "in"), points.to_vec())
+        .expect("valid points");
+    canvas.retain_wires(|wire| *wire == ("out", "in"));
+    assert_eq!(canvas.reroutes().count(), 1);
+    canvas
+        .set_points(("out", "in"), Vec::new())
+        .expect("clear points");
+    assert_eq!(canvas.reroutes().count(), 0);
+}
+
+#[test]
+fn log_05_a_frame_fits_the_nodes_with_padding_and_header_room() {
+    use super::frames::{COMMENT_HEADER, COMMENT_MIN_SIZE};
+    use super::overlay::{FRAME_PAD, frame_around};
+
+    let rects = [
+        egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(100.0, 50.0)),
+        egui::Rect::from_min_size(pos2(200.0, 80.0), vec2(100.0, 50.0)),
+    ];
+    let frame = frame_around(rects, "Locomotion").expect("two rects");
+    assert_eq!(frame.title, "Locomotion");
+    assert_eq!(frame.min, [-FRAME_PAD, -FRAME_PAD - COMMENT_HEADER]);
+    assert_eq!(frame.max, [300.0 + FRAME_PAD, 130.0 + FRAME_PAD]);
+    assert!(frame_around(std::iter::empty(), "none").is_none());
+    // A point-sized node still gets a frame the layout accepts.
+    let tiny =
+        frame_around([egui::Rect::from_min_size(pos2(5.0, 5.0), vec2(0.0, 0.0))], "t").expect("one rect");
+    assert!(tiny.max[0] - tiny.min[0] >= COMMENT_MIN_SIZE);
+    assert!(tiny.max[1] - tiny.min[1] >= COMMENT_MIN_SIZE);
+    let mut layout = super::layout::CanvasLayout::<u8>::default();
+    assert!(layout.add_frame(tiny).is_ok());
+}
+
+#[test]
+fn log_05_a_nudge_moves_both_corners_and_keeps_the_title() {
+    use super::layout::CommentFrame;
+    use super::overlay::{midpoint, mix, nudged};
+
+    let frame = CommentFrame {
+        title: "Aim".into(),
+        min: [10.0, 20.0],
+        max: [110.0, 120.0],
+    };
+    let moved = nudged(&frame, [5.0, -20.0]);
+    assert_eq!(moved.title, "Aim");
+    assert_eq!((moved.min, moved.max), ([15.0, 0.0], [115.0, 100.0]));
+    assert_eq!(midpoint(pos2(0.0, 0.0), pos2(100.0, 40.0)), [50.0, 20.0]);
+    assert_eq!(
+        mix(
+            egui::Color32::from_rgb(200, 0, 100),
+            egui::Color32::from_rgb(0, 100, 100)
+        ),
+        egui::Color32::from_rgb(100, 50, 100)
+    );
+}
+
+#[test]
+fn log_05_rerouted_wires_are_drawn_through_their_points_between_found_pins() {
+    use super::layout::CanvasLayout;
+    use super::overlay::{WireEnds, draw_rerouted};
+
+    let mut layout = CanvasLayout::<u8>::default();
+    layout.set_points(1, vec![[50.0, 80.0]]).expect("finite point");
+    layout.set_points(2, vec![[10.0, 10.0]]).expect("finite point");
+    let (from, to) = (pos2(0.0, 0.0), pos2(100.0, 0.0));
+    let red = egui::Color32::RED;
+    // Wire 2's pins were not drawn this frame (scrolled away): it is skipped, never drawn wrong.
+    let ends = |wire: &u8| -> Option<WireEnds> { (*wire == 1).then_some((from, red, to, red)) };
+    let drawn = draw_rerouted(None, &layout, ends, 2.0);
+    assert_eq!(drawn.len(), 1);
+    let (wire, path) = &drawn[0];
+    assert_eq!(**wire, 1);
+    assert_eq!(*path, reroute::reroute_path(from, &[pos2(50.0, 80.0)], to));
+    assert!(path.contains(&pos2(50.0, 80.0)));
+    assert_eq!((path.first(), path.last()), (Some(&from), Some(&to)));
+}
+
+#[test]
+fn log_05_recorded_pins_note_their_center_and_wire_color() {
+    use super::overlay::{PinKey, RecordedPin, SharedPins, lock};
+    use egui_snarl::ui::SnarlStyle;
+    use egui_snarl::{InPinId, NodeId, OutPinId};
+
+    let ctx = egui::Context::default();
+    let pins = SharedPins::default();
+    let input = InPinId {
+        node: NodeId(3),
+        input: 1,
+    };
+    let output = OutPinId {
+        node: NodeId(4),
+        output: 0,
+    };
+    let _ = frame(&ctx, SIZE, Vec::new(), |ui| {
+        let painter = ui.painter().clone();
+        let style = SnarlStyle::new();
+        let at = egui::Rect::from_center_size(pos2(40.0, 60.0), vec2(10.0, 10.0));
+        let info = || PinInfo::circle().with_wire_color(egui::Color32::GOLD);
+        let _ =
+            RecordedPin::new(info(), PinKey::In(input), pins.clone()).draw(&style, ui.style(), at, &painter);
+        let other = at.translate(vec2(100.0, 0.0));
+        let _ = RecordedPin::new(info(), PinKey::Out(output), pins.clone()).draw(
+            &style,
+            ui.style(),
+            other,
+            &painter,
+        );
+    });
+    let map = lock(&pins);
+    assert_eq!(map.input(input), Some((pos2(40.0, 60.0), egui::Color32::GOLD)));
+    assert_eq!(map.output(output), Some((pos2(140.0, 60.0), egui::Color32::GOLD)));
+    assert_eq!(
+        map.input(InPinId {
+            node: NodeId(9),
+            input: 0
+        }),
+        None
+    );
+}
+
+#[test]
+fn log_05_a_point_grip_drag_moves_only_the_layout() {
+    use super::layout::CanvasLayout;
+    use super::overlay::{GripCanvas, LayoutDrag, layout_grips};
+
+    let ctx = egui::Context::default();
+    let mut layout = CanvasLayout::<u8>::default();
+    layout
+        .set_points(7, vec![[200.0, 200.0], [300.0, 200.0]])
+        .expect("finite points");
+    let mut drag: Option<LayoutDrag<u8>> = None;
+    let mut draw = |events: Vec<egui::Event>| {
+        let _ = frame(&ctx, SIZE, events, |ui| {
+            let painter = ui.painter().clone();
+            let canvas = GripCanvas {
+                painter: &painter,
+                to_global: egui::emath::TSTransform::IDENTITY,
+                salt: egui::Id::new("log-05-grips"),
+                read_only: false,
+                point_hint: "Drag to move",
+                point_color: egui::Color32::WHITE,
+            };
+            let events = layout_grips(canvas, &mut layout, &mut drag, |_| true);
+            assert!(events.is_empty(), "point grips report no frame events");
+        });
+    };
+    let button = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    let (start, end) = (pos2(200.0, 200.0), pos2(230.0, 250.0));
+    draw(Vec::new());
+    draw(vec![egui::Event::PointerMoved(start), button(start, true)]);
+    draw(vec![egui::Event::PointerMoved(pos2(215.0, 225.0))]);
+    draw(vec![egui::Event::PointerMoved(end)]);
+    draw(vec![button(end, false)]);
+    draw(Vec::new());
+    assert_eq!(layout.points(&7), &[[230.0, 250.0], [300.0, 200.0]]);
+    assert!(drag.is_none(), "the release ends the drag");
+}
+
+#[test]
+fn log_05_read_only_layout_grips_ignores_frame_drags() {
+    use super::layout::{CanvasLayout, CommentFrame};
+    use super::overlay::{GripCanvas, LayoutDrag, layout_grips};
+
+    let ctx = egui::Context::default();
+    let mut layout = CanvasLayout::<u8>::default();
+    let original = CommentFrame {
+        title: "Locked".into(),
+        min: [100.0, 100.0],
+        max: [300.0, 200.0],
+    };
+    let id = layout.add_frame(original.clone()).expect("frame");
+    let mut drag: Option<LayoutDrag<u8>> = None;
+    let mut draw = |events: Vec<egui::Event>| {
+        let _ = frame(&ctx, SIZE, events, |ui| {
+            let painter = ui.painter().clone();
+            let canvas = GripCanvas {
+                painter: &painter,
+                to_global: egui::emath::TSTransform::IDENTITY,
+                salt: egui::Id::new("log-05-read-only-grips"),
+                read_only: true,
+                point_hint: "Drag to move",
+                point_color: egui::Color32::WHITE,
+            };
+            let events = layout_grips(canvas, &mut layout, &mut drag, |_| true);
+            assert!(events.is_empty(), "read-only grips emit no events");
+        });
+    };
+    let button = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    let (start, end) = (pos2(150.0, 114.0), pos2(210.0, 154.0));
+    draw(Vec::new());
+    draw(vec![egui::Event::PointerMoved(start), button(start, true)]);
+    draw(vec![egui::Event::PointerMoved(end)]);
+    draw(vec![button(end, false)]);
+    assert_eq!(layout.frame(id), Some(&original));
+    assert!(drag.is_none());
+}

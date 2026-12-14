@@ -1,10 +1,10 @@
 # Editor menus, packaging and Help (agents)
 
-The editor's menu bar (spec 19 § 2, ADR-7475) has **File**, **Create**, **Edit**, **View**, **Tools**, **Sequence**,
-**Play** and **Help**. Every item is a registered UI action with an agent call that does what clicking it does, and
+The editor's menu bar (spec 19 § 2, ADR-7475) has **File**, **Create**, **Edit**, **View**, **Tools**, **Prefab**
+(ADR-13419), **Sequence**, **Play** and **Help**. Every item is a registered UI action with an agent call that does what clicking it does, and
 `editor.menu_list` answers the whole tree, so an agent can find and run any menu item. This page also covers
 File ▸ **Package for platform…**, Tools ▸ **Rebuild asset database**, **Clear caches…** and **Bake reflection captures**, Help ▸ **Documentation**,
-**Agent guide** and **About**, and the Project Settings **Icon** picker. All of it is desktop-editor only.
+**Agent guide**, **Glossary** and **About**, and the Project Settings **Icon** picker. All of it is desktop-editor only.
 
 Errors are `invalid_params` (or `not_found` / `unsupported` where noted) with a lowercase `data.reason` and a hint.
 
@@ -34,9 +34,10 @@ listed ones, in order (ADR-7496). Create ▸ Shape has one item per primitive ki
 | Edit | Undo, Redo (`editor.command`), Cut, Copy, Paste, Duplicate, Delete, Select all (`editor.menu_invoke`), Preferences…, Project settings…, World settings… (`editor.command window.*`), Prefab overrides…, Edit prefab in place (`editor.command prefab.*`, [Prefab overrides](prefabs.md)) |
 | View | Grid, Selection labels, Realtime viewport, Profiler, Diagnostics, Frame selection, layouts (`editor.command`) |
 | Tools | Rebuild asset database (`editor.rebuild_asset_db`), Clear caches… (`editor.clear_caches { confirm: true }`), Open code editor (`editor.open_code_editor`), Bake reflection captures (`editor.bake_captures`) |
+| Prefab | Create prefab from selection…, Open prefab, Apply all overrides, Revert all overrides, Break prefab link, Create variant… (`editor.command { run: "prefab.create" \| "prefab.open" \| "prefab.apply_all" \| "prefab.revert_all" \| "prefab.break_link" \| "prefab.create_variant" }`, ADR-13419; [Prefab menu](prefabs.md#prefab-menu)) |
 | Sequence | Render movie… (`editor.render_movie { sequence }`, ADR-7726; the dialog and its job: [Render movie](render-movie.md)) |
 | Play | Play, Simulate (`editor.play { mode: "simulate" }`), Pause, Resume, Stop, Step, Compile (`agent.hot_reload`), Players ▸ 1–4 (`editor.play { players }`) |
-| Help | Documentation, Agent guide (`editor.help_open { topic }`), About Regia Engine (`editor.about { open: true }`) |
+| Help | Documentation, Agent guide, Glossary (`editor.help_open { topic }`), Copy system information (`editor.system_info`), Report a bug… (`editor.bug_report`), About Regia Engine (`editor.about { open: true }`) |
 
 ## Package for platform (`editor.package_start`, `editor.package_status`)
 
@@ -157,16 +158,18 @@ window's Cancel) writes nothing. Poll `editor.bake_captures_status`. Codes and d
 
 ## Help (`editor.help_open`, `editor.about`)
 
-Documentation and Agent guide open a local file in the OS viewer: the rendered book (`book/build/index.html`,
-`book/build/agents/protocol.html`), else the generated manual (`docs/manual/manual.html`, Documentation only), else the
-book's Markdown (`book/introduction.md`, `book/agents/protocol.md`). The search tries `$REGIA_BOOK` (the book, or a
+Documentation, Agent guide and Glossary open a local file in the OS viewer: the rendered book (`book/build/index.html`,
+`book/build/agents/protocol.html`, `book/build/start/glossary.html`), else the generated manual
+(`docs/manual/manual.html`, Documentation only), else the book's Markdown (`book/introduction.md`,
+`book/agents/protocol.md`, `book/start/glossary.md`). The glossary maps common tool-neutral terms to Regia Engine names
+([Glossary](../start/glossary.md)). The search tries `$REGIA_BOOK` (the book, or a
 folder holding `book/`), then the editor executable's folder and the working directory and up to eight of their parents.
 
 ```json
 {"method": "editor.help_open", "params": {"topic": "agent_guide", "dry_run": true}}
 ```
 
-`topic` is `documentation` or `agent_guide`; `dry_run` finds the file and opens nothing. The method starts an OS
+`topic` is `documentation`, `agent_guide` or `glossary`; `dry_run` finds the file and opens nothing. The method starts an OS
 viewer, so it is declared mutating and needs the `edit_scene` permission (as does `editor.about`, whose `open: true`
 opens the About window). Answers
 `{ topic, path, opened }`. Codes: `help_docs_missing` (`not_found`, no local copy; set `REGIA_BOOK`),
@@ -178,6 +181,41 @@ About shows the editor version, the git revision baked at build time, the engine
 `{ name, version, git_revision, license_title, license_spdx, license_url, license_path, notices_path, open }`
 (`license_title` is the first line of `LICENSE`; paths are `null` when not found);
 `open: true` opens the window too.
+
+### System information and bug reports (`editor.system_info`, `editor.bug_report`)
+
+Help ▸ **Copy system information** copies a plain-text block to the clipboard and posts a notification: the editor
+version and build profile, the git revision, the GPU adapter (name, backend, driver), the OS and its version, the CPU
+architecture, and the display scale (the display's native pixels per point and the UI-scale preference). The same
+block, field by field, comes from `editor.system_info`:
+
+```json
+{"method": "editor.system_info", "params": {}}
+```
+
+Answers `{ editor_version, git_revision, profile, gpu, os, os_version, arch, display_scale, ui_scale, text }`.
+`gpu` is `{ name, backend, driver, driver_info }`, or `null` when the editor has no render device (a headless run);
+`display_scale` is `null` until the editor has drawn a frame; `text` is the block the menu item copies. The method reads
+only and needs the `read` permission. It has no error codes.
+
+Help ▸ **Report a bug…** writes a local Markdown file and opens it in the OS viewer: a short template (what happened,
+steps to reproduce), the system information block and the newest log lines. The file is
+`<user data>/bug-reports/bug-report-<unix seconds>.md` (a `-1`, `-2`, ... suffix when that name exists; a report never
+overwrites another). **Nothing is sent anywhere**: the user reads the file and decides what to share. A notification
+names the file, or why it was not written.
+
+```json
+{"method": "editor.bug_report", "params": {"log_lines": 50, "dry_run": true}}
+```
+
+`log_lines` is how many of the newest log records to include, 0 to 500 (default 200); `dry_run` answers the text and
+writes nothing. Answers `{ path, text, log_lines, written, sent }`; `path` is `null` on a dry run, `log_lines` counts the
+lines included, and `sent` is always `false`. It writes a file, so it is declared mutating and needs the `edit_scene`
+permission; the report is not a document edit and does not go on the undo stack. Codes: `bad_log_lines` (not a whole
+number from 0 to 500), `bad_dry_run` (not a boolean), `bug_report_write_failed` (the folder could not be created or the
+file written; the message names the path).
+
+The log lines are the editor's log records as written (`LEVEL target: message`); they are not translated.
 
 ## Project icon (`editor.project_icon`, `editor.project_icon_info`)
 
@@ -201,3 +239,15 @@ changed.
 Here `set` says whether the project has an icon (`false`: packages use the default); in `editor.project_icon` it says
 whether that call wrote one, so a read through it always answers `set: false`. It needs no Assets permission; the
 write half, `editor.project_icon { path }`, does.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+editor.about
+editor.open_code_editor
+editor.project_icon_info
+editor.rebuild_asset_db
+```

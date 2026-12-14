@@ -21,8 +21,12 @@ Mutating (`Permission::Assets`). Params:
 { "method": "editor.rename_asset", "params": { "from": "assets/props/barrel.prefab.ron", "to": "assets/models/barrel.prefab.ron" } }
 ```
 
-Returns `{ from, to, fixed_referencers }` — `fixed_referencers` lists the project-relative paths
-whose text was rewritten (guid-only referencers need no edit and are not listed). The move also
+Returns `{ from, to, fixed_referencers, moved_variants }` — `fixed_referencers` lists the
+project-relative paths whose text was rewritten (guid-only referencers need no edit and are not
+listed); `moved_variants` lists the localized variants that moved with the asset as
+`[{ locale, path }]` (ADR-13389: `assets/localized/<locale>/<from>` moves to
+`assets/localized/<locale>/<to>` in the same step, and a taken variant destination refuses the
+whole move with `asset_move_destination_exists`). The move also
 lands on the editor's undo stack as one `Move …` entry, so `editor.undo` reverts it.
 
 Errors (JSON-RPC `data.code`, and `data.reason` where one is listed):
@@ -31,7 +35,7 @@ Errors (JSON-RPC `data.code`, and `data.reason` where one is listed):
 |---|---|---|
 | `from` does not exist | `F0003` (`not_found`; hint: check the path with `editor.list_assets`) | — |
 | `from` or `to` is absolute, climbs out with `..`, or resolves (through a symlink under `assets/`) outside the project; the check runs on the `assets/<p>` path that is actually moved | `F0002` | `path_outside_project` (`data.path_reason` names the rule) |
-| `to`, or the place its `.meta` sidecar would go, already exists | `F0002` | `asset_move_destination_exists` |
+| `to`, the place its `.meta` sidecar would go, or a localized variant's destination already exists | `F0002` | `asset_move_destination_exists` |
 | an empty segment (`a//b`), `.`, a backslash, or a folder moved into itself (`props` to `props/sub`) | `F0002` | `asset_move_invalid_path` |
 | a filesystem step failed | `F0001` (`internal`); the move was rolled back, and the message says so or names what the rollback could not restore | — |
 
@@ -47,6 +51,12 @@ file systems.
 
 The Content Browser panel offers the same operation as the **Rename / Move…** row action, with a
 destination field prefilled with the current path.
+
+Moving the open level (ADR-13301): when `from` is the open level's file (a `.level.ron`, or a
+`.level.d` folder), or a folder that holds it, the editor's open-level path follows the move, so
+the next save writes the new path and nothing is written back at the old one; undo and redo of
+the move follow it as well. While a prefab is open in prefab edit mode, the level waiting behind
+it follows the move the same way.
 
 ## Select by asset (`editor.select_by_asset`)
 
@@ -208,9 +218,12 @@ and a breadcrumb bar sits above the asset list.
   *Modified* (an open document with unsaved edits, or a source or `.meta` newer than its cooked file), *Unreferenced*
   (no `.ron` asset of the project names it by path or asset id: the delete check's rule), *Has problems* (a finding
   in the last validator run) and *Review pending* (agent- or generator-made and not reviewed, or the provenance
-  policy asks for a review). Chips widen within a group and narrow across groups; they combine with the typed
-  search, and a chip row under the toolbar removes one with a click.
-- **Search words.** `tag:<key>` or `tag:<key>=<value>`, `is:modified|unreferenced|problem|review`,
+  policy asks for a review), *Unused* (the orphan validator's answer: nothing references it and it is not an entry
+  level or a package root; see [Unused and recently opened assets](content-unused.md)) and *Recently opened* (the
+  last 20 assets opened this session). Chips widen within a group and narrow across groups; they combine with the
+  typed search, and a chip row under the toolbar removes one with a click. Your own chips (a saved search with a name
+  and a color) sit beside them: [Filter chips](content-chips.md).
+- **Search words.** `tag:<key>` or `tag:<key>=<value>`, `is:modified|unreferenced|problem|review|unused|recent`,
   `meta:<key>=<value>` (the `.meta` field contains the value; `meta:<key>` alone: the field is set). `.meta` fields:
   `id`, `importer`, `tool`, `origin`, `generator`, `client`, `model`, `created`, `reviewer` and every provenance
   extension field. A plain word also matches tag and `.meta` values (after every path match). The index reads each
@@ -565,3 +578,83 @@ The library has no editing, deletion or cross-project linking operation.
 Typed search and the Filter menu's kind, tag and state chips also narrow the shown
 collection. Blank search with no chips shows all members in all folders. A saved
 collection's query defines membership independently of the current browser filters.
+
+## Duplicate and drop onto folders (ADR-12736)
+
+**Duplicate** (the asset menu, the selection menu, or Ctrl+D / Cmd+D with the pointer over the asset list) copies
+each selected asset into its own folder under the first free name: `rock.png` becomes `rock-2.png`, and a copy of
+`rock-2.png` becomes `rock-3.png`. Each copy gets a new asset id and its own `.meta`, which keeps the importer and
+its import settings; sub-asset ids are derived again from the new id. The copies are selected, and the whole
+duplicate is one undo step.
+
+**Dropping assets on a folder** in the folder tree opens a small menu at the drop point: **Move here** or
+**Copy here**. The focused choice is Move, or Copy when Ctrl (Cmd) was held during the drop; Enter takes it and
+Escape cancels. If the dragged asset is part of the selection, the whole selection travels. A move rewrites path
+mentions in other assets exactly as Rename / Move does. When a name is already taken in the folder, a second
+prompt lists the names and asks **Replace**, **Keep both** (the default; the incoming asset takes the next free
+name) or **Skip**; nothing is written until you choose. The whole drop is one undo step.
+
+### `editor.duplicate_assets`
+
+```json
+{"paths": ["assets/props/rock.png", "assets/props/crate.prefab.ron"]}
+```
+
+Returns `{results: [{from, to, outcome, note}], fixed_referencers: [], selected: [...]}`. `outcome` is `copied`
+or `failed` (with a `note`). The copies are selected in the browser.
+
+### `editor.transfer_assets`
+
+```json
+{"paths": ["assets/props/rock.png"], "to": "assets/archive", "mode": "move", "clash": "keep_both"}
+```
+
+- `to` is an existing folder: `assets` or a folder under it.
+- `mode` is `move` (the default) or `copy`.
+- `clash` is optional. Without it, a name already taken in the folder refuses the call with `transfer_clash` and
+  `data.clashes` lists `{from, to}` for each one; nothing is written. With it, `replace` overwrites the existing
+  asset (restored by undo), `keep_both` gives the incoming asset the next free name, `skip` leaves that asset where
+  it is.
+- An asset already in the folder is not a clash: a move skips it and a copy takes the next free name.
+- Two assets of one call with the same file name are both kept: the second takes the next free name, whatever
+  `clash` says.
+
+Returns `{results: [{from, to, outcome, note}], fixed_referencers, selected, mode, to}`. `outcome` is one of
+`moved`, `copied`, `replaced`, `skipped` or `failed`. `fixed_referencers` lists the files whose references a move
+rewrote.
+
+| Error code | Meaning |
+|---|---|
+| `duplicate_empty` | `paths` is empty. |
+| `duplicate_failed` | No asset could be copied; `results` says why for each one. |
+| `transfer_empty` | `paths` is empty. |
+| `transfer_bad_folder` | `to` is not an existing folder under `assets/`. |
+| `transfer_bad_mode` | `mode` is not `move` or `copy`. |
+| `transfer_bad_clash` | `clash` is not `replace`, `keep_both` or `skip`. |
+| `transfer_clash` | A name is taken in the folder and no `clash` choice was given; `data.clashes` lists them. Nothing was written. |
+| `transfer_failed` | Nothing changed and at least one asset failed; `results` says why. |
+| `path_outside_project` | A path or `to` escapes the project. |
+| `F0002` (`invalid_params`) | `paths` is not an array of strings, or `to` is missing or empty. |
+| `F0003` (`not_found`) | No project is open. |
+
+The reason codes above are in the error's `data.reason`.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+editor.asset_details {"path": "<path>"}
+editor.asset_jobs
+editor.asset_kinds
+editor.collection_add {"name": "<name>", "paths": ["assets/models/crate.glb"]}
+editor.collection_delete {"name": "<name>"}
+editor.collection_list
+editor.collection_remove {"name": "<name>", "paths": ["assets/models/crate.glb"]}
+editor.content_favorites
+editor.thumbnail_capture {"path": "<path>"}
+editor.thumbnail_refresh {"paths": ["assets/models/crate.glb"]}
+editor.duplicate_assets {"paths": []}
+editor.transfer_assets {"paths": [], "to": "<to>"}
+```

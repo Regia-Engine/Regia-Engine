@@ -356,6 +356,7 @@ Streaming-aware registration (needs layer/streaming work, spec 37). Network auth
 state machines (consumers use behavior payloads). Viewport gizmo placement of definition slots (editor work item). A
 state-tree or behavior-tree task wrapping search + claim + use (game or template code; the handle's `Int` packing is
 the blackboard pattern). Weighted or random choice among hits. More than five priority levels.
+Parked (O-SPECOUT, ADR-10625).
 
 ### Project decisions
 

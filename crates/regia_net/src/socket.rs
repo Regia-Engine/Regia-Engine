@@ -123,6 +123,38 @@ pub trait DatagramSocket {
     fn send_to(&mut self, bytes: &[u8], dest: SocketAddr) -> io::Result<()>;
     /// Receives one datagram into `buf`: `Ok(None)` when nothing is waiting.
     fn recv_from(&mut self, buf: &mut [u8]) -> io::Result<Option<(usize, SocketAddr)>>;
+    /// True when [`DatagramSocket::recv_batch`] reads several datagrams for about the cost of one
+    /// (`recvmmsg` on Linux and Android, or a socket without system calls). The server then reads
+    /// up to `server::MAX_DATAGRAMS_READ_PER_BATCHED_RECEIVE` datagrams per receive instead of
+    /// `MAX_DATAGRAMS_READ_PER_RECEIVE` (KI-NT-020, ADR-10562). The default is false.
+    fn batches_receive(&self) -> bool {
+        false
+    }
+    /// Receives up to `out.len()` datagrams: datagram `i` into `buf[i * stride..][..stride]`
+    /// (truncated to `stride` bytes, like UDP), its length and source in `out[i]`. Returns how
+    /// many arrived, `Ok(0)` when nothing is waiting; fewer than asked means the queue is empty.
+    /// An error after some datagrams arrived returns those, and the next call reports it if it
+    /// persists. The default reads one datagram at a time with [`DatagramSocket::recv_from`].
+    fn recv_batch(
+        &mut self,
+        buf: &mut [u8],
+        stride: usize,
+        out: &mut [(usize, SocketAddr)],
+    ) -> io::Result<usize> {
+        let mut n = 0;
+        for (slot, chunk) in out.iter_mut().zip(buf.chunks_mut(stride.max(1))) {
+            match self.recv_from(chunk) {
+                Ok(Some(got)) => {
+                    *slot = got;
+                    n += 1;
+                }
+                Ok(None) => break,
+                Err(e) if n == 0 => return Err(e),
+                Err(_) => break,
+            }
+        }
+        Ok(n)
+    }
     /// Payload budget for packets framed for `dest`, including Regia's endpoint header.
     /// The default is the receive-buffer ceiling. A transport with encapsulation or a peer
     /// limit overrides it; a conservative budget may be smaller than a discovered path MTU.
@@ -247,6 +279,19 @@ impl<T: DatagramSocket + ?Sized> DatagramSocket for Box<T> {
 
     fn recv_from(&mut self, buf: &mut [u8]) -> io::Result<Option<(usize, SocketAddr)>> {
         (**self).recv_from(buf)
+    }
+
+    fn batches_receive(&self) -> bool {
+        (**self).batches_receive()
+    }
+
+    fn recv_batch(
+        &mut self,
+        buf: &mut [u8],
+        stride: usize,
+        out: &mut [(usize, SocketAddr)],
+    ) -> io::Result<usize> {
+        (**self).recv_batch(buf, stride, out)
     }
 
     fn max_datagram_size(&self, dest: SocketAddr) -> usize {
@@ -492,6 +537,32 @@ impl DatagramSocket for UdpTransport {
         }
     }
 
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn batches_receive(&self) -> bool {
+        true
+    }
+
+    /// `recvmmsg(2)` on Linux and Android: up to `out.len()` datagrams in one system call.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn recv_batch(
+        &mut self,
+        buf: &mut [u8],
+        stride: usize,
+        out: &mut [(usize, SocketAddr)],
+    ) -> io::Result<usize> {
+        loop {
+            match platform::recv_batch(&self.socket, buf, stride, out) {
+                Ok(n) => return Ok(n),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(0),
+                // As `recv_from`: an ICMP error for an earlier send says nothing about these.
+                Err(e) if e.kind() == io::ErrorKind::ConnectionReset => {}
+                Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => {}
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
     fn local_addr(&self) -> io::Result<SocketAddr> {
         self.socket.local_addr()
     }
@@ -586,6 +657,34 @@ impl DatagramSocket for LoopbackSocket {
         let n = bytes.len().min(buf.len());
         buf[..n].copy_from_slice(&bytes[..n]);
         Ok(Some((n, from)))
+    }
+
+    /// An in-memory queue has no system call to save: every batch is one lock.
+    fn batches_receive(&self) -> bool {
+        true
+    }
+
+    fn recv_batch(
+        &mut self,
+        buf: &mut [u8],
+        stride: usize,
+        out: &mut [(usize, SocketAddr)],
+    ) -> io::Result<usize> {
+        let mut state = self.net.lock();
+        let Some(queue) = state.queues.get_mut(&self.addr) else {
+            return Ok(0);
+        };
+        let mut n = 0;
+        for (slot, chunk) in out.iter_mut().zip(buf.chunks_mut(stride.max(1))) {
+            let Some((bytes, from)) = queue.pop_front() else {
+                break;
+            };
+            let len = bytes.len().min(chunk.len());
+            chunk[..len].copy_from_slice(&bytes[..len]);
+            *slot = (len, from);
+            n += 1;
+        }
+        Ok(n)
     }
 
     fn local_addr(&self) -> io::Result<SocketAddr> {

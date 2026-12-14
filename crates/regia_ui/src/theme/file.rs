@@ -473,9 +473,36 @@ pub enum ThemeError {
         /// What is wrong.
         message: String,
     },
+    /// A structural key is not in the theme schema. The loader does not emit this: only
+    /// [`crate::check_theme_schema`] does. Token and property keys are not structural.
+    #[error("theme file {path}: unknown key `{key}`")]
+    UnknownKey {
+        /// File the text came from.
+        path: String,
+        /// The key the schema refused.
+        key: String,
+    },
 }
 
-fn ron_options() -> ron::Options {
+impl ThemeError {
+    /// Protocol code: lowercase ascii, digits and `_`.
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::Parse { .. } => "theme_parse",
+            Self::UnsupportedVersion { .. } => "theme_unsupported_version",
+            Self::Value { .. } => "theme_value",
+            Self::UnknownReference { .. } => "theme_unknown_reference",
+            Self::Cycle { .. } => "theme_cycle",
+            Self::UnknownTheme { .. } => "theme_unknown",
+            Self::UnknownParent { .. } => "theme_unknown_parent",
+            Self::ExtendsCycle { .. } => "theme_extends_cycle",
+            Self::Variation { .. } => "theme_variation",
+            Self::UnknownKey { .. } => "theme_unknown_key",
+        }
+    }
+}
+
+pub(crate) fn ron_options() -> ron::Options {
     ron::Options::default().with_default_extension(ron::extensions::Extensions::IMPLICIT_SOME)
 }
 

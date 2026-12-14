@@ -48,6 +48,28 @@ fn number(object: &Value, key: &str, fallback: f32) -> Result<f32, RpcError> {
     }
 }
 
+/// Two numbers in `object[key]`, `fallback` when absent.
+fn vec2(object: &Value, key: &str, fallback: [f32; 2]) -> Result<[f32; 2], RpcError> {
+    let Some(value) = object.get(key) else {
+        return Ok(fallback);
+    };
+    let Some(list) = value.as_array().filter(|l| l.len() == 2) else {
+        return Err(refusal(
+            "viewer_bad_value",
+            format!("`{key}` must be two numbers"),
+        ));
+    };
+    let mut out = [0.0; 2];
+    for (slot, v) in out.iter_mut().zip(list) {
+        *slot = v
+            .as_f64()
+            .map(|v| v as f32)
+            .filter(|v| v.is_finite())
+            .ok_or_else(|| refusal("viewer_bad_value", format!("`{key}` must be two finite numbers")))?;
+    }
+    Ok(out)
+}
+
 /// Three numbers in `object[key]`, `fallback` when absent.
 fn color(object: &Value, key: &str, fallback: [f32; 3]) -> Result<[f32; 3], RpcError> {
     let Some(value) = object.get(key) else {
@@ -189,6 +211,7 @@ pub fn capabilities(_world: &mut World, _params: &Value) -> Result<Value, RpcErr
         "pipelines": ShaderFamily::ALL.len() * 2 + 1,
         "lookup_rows": regia_viewer::LUT_ROWS,
         "lookup_width": regia_viewer::LUT_WIDTH,
+        "max_uniform_buffer_bytes": regia_viewer::MAX_UNIFORM_BUFFER_BYTES,
         "env_format_version": regia_viewer::ENV_FORMAT_VERSION,
         "default_env": { "face_size": env.face_size(), "mips": env.mip_count() },
         "limits": "webgl2",
@@ -211,6 +234,8 @@ pub fn env_info(world: &mut World, params: &Value) -> Result<Value, RpcError> {
             "face_size": env.face_size(),
             "mips": env.mip_count(),
             "bytes": bytes.len(),
+            "studio_budget_bytes": regia_viewer::STUDIO_BUDGET_BYTES,
+            "within_studio_budget": (bytes.len() as u64) <= regia_viewer::STUDIO_BUDGET_BYTES,
         }),
         Err(e) => json!({ "ok": false, "error": e.to_string(), "bytes": bytes.len() }),
     })
@@ -236,8 +261,9 @@ fn viewer_error(e: &ViewerError) -> RpcError {
     refusal("viewer_render_failed", e.to_string())
 }
 
-/// `viewer.render_still { width?, height?, materials?, view?, exposure?, contact_shadow?, env?, path? }`:
-/// the stand-in piece through the viewer's forward pass on its own headless device.
+/// `viewer.render_still { width?, height?, materials?, package?, picks?, view?, exposure?, contact_shadow?, env?, path? }`:
+/// the stand-in piece (or a cooked product package when `package` is given) through the viewer's
+/// forward pass on its own headless device.
 pub fn render_still(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     let _span = tracing::info_span!("viewer_render_still").entered();
     check_fields(
@@ -246,6 +272,8 @@ pub fn render_still(world: &mut World, params: &Value) -> Result<Value, RpcError
             "width",
             "height",
             "materials",
+            "package",
+            "picks",
             "view",
             "exposure",
             "contact_shadow",
@@ -270,6 +298,21 @@ pub fn render_still(world: &mut World, params: &Value) -> Result<Value, RpcError
             Some(opacity)
         }
     };
+    let view = params.get("view").cloned().unwrap_or(Value::Null);
+    if !view.is_null() {
+        check_fields(&view, &["tilt_deg", "turn_deg", "distance_mm", "pan_mm", "zoom"])?;
+    }
+    let tilt_deg = number(&view, "tilt_deg", 0.0)?;
+    let turn_deg = number(&view, "turn_deg", 0.0)?;
+    let distance_override = match view.get("distance_mm") {
+        Some(_) => Some(number(&view, "distance_mm", 36.0)?.max(1.0)),
+        None => None,
+    };
+    let pan_mm = vec2(&view, "pan_mm", [0.0, 0.0])?;
+    let zoom = number(&view, "zoom", 1.0)?;
+    if zoom <= 0.0 {
+        return Err(refusal("viewer_bad_value", "`zoom` must be positive"));
+    }
     // Paths are checked first: a refused path renders nothing.
     let out = params
         .get("path")
@@ -292,6 +335,63 @@ pub fn render_still(world: &mut World, params: &Value) -> Result<Value, RpcError
             BakedEnv::parse(&bytes).map_err(|e| refusal("viewer_bad_env", format!("`{path}`: {e}")))
         })
         .transpose()?;
+    let package_dir = params
+        .get("package")
+        .map(|v| {
+            let path = v
+                .as_str()
+                .ok_or_else(|| RpcError::invalid_params("`package` is a string"))?;
+            crate::req_path::allowed_path(world, "package", path)
+        })
+        .transpose()?;
+    let picks_map = match params.get("picks") {
+        None | Some(Value::Null) => None,
+        Some(Value::Object(m)) => Some(m),
+        Some(_) => {
+            return Err(refusal(
+                "viewer_bad_value",
+                "`picks` must be an object mapping group names to values",
+            ));
+        }
+    };
+    if picks_map.is_some() && package_dir.is_none() {
+        return Err(refusal("viewer_bad_value", "`picks` requires `package`"));
+    }
+
+    // Load and plan the packaged product before touching a GPU device so bad packages or picks fail early.
+    let loaded_package = match &package_dir {
+        Some(dir) => {
+            use regia_web::seams::{ProductModel, ViewModel, ViewValues};
+            let pkg = regia_viewer_pack::read_dir(dir)
+                .map_err(|e| refusal("viewer_bad_package", format!("`package`: {e}")))?;
+            let mut product = regia_web::product::PackageProduct::open(pkg, "studio-default")
+                .map_err(|e| refusal("viewer_bad_package", format!("`package`: {e}")))?;
+            if let Some(picks) = picks_map {
+                for (group, value) in picks {
+                    product
+                        .set_pick(group, value, true)
+                        .map_err(|e| refusal("viewer_bad_value", format!("pick `{group}`: {e}")))?;
+                }
+            }
+            let mut product_view = regia_web::capture::view_at_size(&mut product, [width, height])
+                .map_err(|e| refusal("viewer_bad_package", format!("`package` view: {e}")))?;
+            let shown = product_view.set_view(
+                ViewValues {
+                    tilt: [turn_deg, tilt_deg],
+                    spin: 0.0,
+                    pan: pan_mm,
+                    zoom,
+                },
+                true,
+            );
+            let plan = product
+                .plan()
+                .map_err(|e| refusal("viewer_bad_package", format!("`package` plan: {e}")))?;
+            let pose = product_view.pose();
+            Some((product, plan, shown, pose))
+        }
+        None => None,
+    };
 
     // A host that opened no GPU on purpose keeps it that way (ADR-5180).
     crate::seeing::GpuDisabled::refuse(world)?;
@@ -312,63 +412,156 @@ pub fn render_still(world: &mut World, params: &Value) -> Result<Value, RpcError
     })?;
     let info = adapter.get_info();
     let format = wgpu::TextureFormat::Rgba8UnormSrgb;
-    let mut config = ViewerConfig::new(format);
-    config.sample_count = sample_count_for(&adapter, format);
+    let sample_count = sample_count_for(&adapter, format);
+    let config = if loaded_package.is_some() {
+        regia_web::scene::player_config(format, sample_count)
+    } else {
+        let mut c = ViewerConfig::new(format);
+        c.sample_count = sample_count;
+        c
+    };
     let mut viewer = ViewerRenderer::new(device, queue, config).map_err(|e| viewer_error(&e))?;
     if let Some(env) = &env {
         viewer.set_environment(env);
     }
 
-    let overrides = params.get("materials").cloned().unwrap_or(Value::Null);
-    if !overrides.is_null() {
-        check_fields(&overrides, &["metal", "stone"])?;
-    }
-    let metal = overrides
-        .get("metal")
-        .map(|v| material(v, &mut viewer))
-        .transpose()?;
-    let stone = overrides
-        .get("stone")
-        .map(|v| material(v, &mut viewer))
-        .transpose()?;
-    for part in stud() {
-        let chosen = match (part.name, metal, stone) {
-            ("stone", _, Some(stone)) => stone,
-            ("stone", _, None) => part.material,
-            (_, Some(metal), _) => metal,
-            (_, None, _) => part.material,
-        };
-        let mesh = viewer.upload_mesh(&part.mesh).map_err(|e| viewer_error(&e))?;
-        let handle = viewer.create_material(&chosen);
-        let transforms: Vec<Affine3A> = part.transforms;
+    let mut shown_view_json = None;
+    let mut clamped_params_json = None;
+    if let Some((product, plan, shown, pose)) = loaded_package {
+        use regia_web::seams::ProductModel;
+        let mut luts: std::collections::BTreeMap<Vec<[u32; 3]>, regia_viewer::LutHandle> =
+            std::collections::BTreeMap::new();
+        let mut mat_handles: std::collections::BTreeMap<String, regia_viewer::MaterialHandle> =
+            std::collections::BTreeMap::new();
+        for (zone, planned) in &plan.materials {
+            let lut = match planned.look.anodize_lut() {
+                Some(entries) => {
+                    let bits: Vec<[u32; 3]> = entries.iter().map(|e| e.map(f32::to_bits)).collect();
+                    let h = match luts.get(&bits) {
+                        Some(&h) => h,
+                        None => {
+                            let h = viewer.add_lut(entries).map_err(|e| viewer_error(&e))?;
+                            luts.insert(bits, h);
+                            h
+                        }
+                    };
+                    Some(h)
+                }
+                None => None,
+            };
+            let vm = regia_web::scene::viewer_material(planned, lut);
+            let h = viewer.create_material(&vm).map_err(|e| viewer_error(&e))?;
+            mat_handles.insert(zone.clone(), h);
+        }
+        let meshes_by_name: std::collections::BTreeMap<&str, &regia_viewer_pack::MeshData> =
+            product.meshes().iter().map(|m| (m.name.as_str(), m)).collect();
+        for draw in &plan.draws {
+            let base = meshes_by_name.get(draw.mesh.as_str()).copied().ok_or_else(|| {
+                refusal(
+                    "viewer_bad_package",
+                    format!("mesh `{}` missing from package", draw.mesh),
+                )
+            })?;
+            let mat = *mat_handles.get(&draw.zone).ok_or_else(|| {
+                refusal(
+                    "viewer_bad_package",
+                    format!("material for zone `{}` missing", draw.zone),
+                )
+            })?;
+            let uploaded = if draw.morph_weights.is_empty() || base.morph_targets.is_empty() {
+                viewer
+                    .upload_mesh(&regia_web::scene::viewer_mesh(base))
+                    .map_err(|e| viewer_error(&e))?
+            } else {
+                let weights: Vec<(&str, f32)> =
+                    draw.morph_weights.iter().map(|(k, &v)| (k.as_str(), v)).collect();
+                let morphed = base.apply_morphs(&weights);
+                viewer
+                    .upload_mesh(&regia_web::scene::viewer_mesh(&morphed))
+                    .map_err(|e| viewer_error(&e))?
+            };
+            viewer
+                .add_draw(uploaded, mat, &draw.transforms)
+                .map_err(|e| viewer_error(&e))?;
+        }
+        let mut cam = regia_web::scene::viewer_camera(&pose);
+        if let Some(d) = distance_override {
+            let dir = (Vec3::from(cam.eye) - Vec3::from(cam.target)).normalize_or(Vec3::Z);
+            cam.eye = (Vec3::from(cam.target) + dir * d).to_array();
+        }
         viewer
-            .add_draw(mesh, handle, &transforms)
-            .map_err(|e| viewer_error(&e))?;
-    }
+            .set_camera(&cam)
+            .map_err(|e| refusal("viewer_bad_value", format!("`view`: {e}")))?;
+        let shadow =
+            contact_opacity.and_then(|opacity| viewer.bounds().map(|b| ContactShadow::under(&b, opacity)));
+        viewer.set_style(&ViewerStyle {
+            exposure,
+            contact_shadow: shadow,
+            key_lights: regia_looks::viewer::key_lights(&regia_looks::Studio::default()),
+            ..ViewerStyle::default()
+        });
+        shown_view_json = Some(json!(shown));
+        if !plan.clamped_params.is_empty() {
+            clamped_params_json = Some(json!(plan.clamped_params));
+        }
+    } else {
+        let overrides = params.get("materials").cloned().unwrap_or(Value::Null);
+        if !overrides.is_null() {
+            check_fields(&overrides, &["metal", "stone"])?;
+        }
+        let metal = overrides
+            .get("metal")
+            .map(|v| material(v, &mut viewer))
+            .transpose()?;
+        let stone = overrides
+            .get("stone")
+            .map(|v| material(v, &mut viewer))
+            .transpose()?;
+        for part in stud() {
+            let chosen = match (part.name, metal, stone) {
+                ("stone", _, Some(stone)) => stone,
+                ("stone", _, None) => part.material,
+                (_, Some(metal), _) => metal,
+                (_, None, _) => part.material,
+            };
+            let mesh = viewer.upload_mesh(&part.mesh).map_err(|e| viewer_error(&e))?;
+            let handle = viewer.create_material(&chosen).map_err(|e| viewer_error(&e))?;
+            let transforms: Vec<Affine3A> = part.transforms;
+            viewer
+                .add_draw(mesh, handle, &transforms)
+                .map_err(|e| viewer_error(&e))?;
+        }
 
-    let view = params.get("view").cloned().unwrap_or(Value::Null);
-    if !view.is_null() {
-        check_fields(&view, &["tilt_deg", "turn_deg", "distance_mm"])?;
-    }
-    let tilt = number(&view, "tilt_deg", 0.0)?.to_radians();
-    let turn = number(&view, "turn_deg", 0.0)?.to_radians();
-    let distance = number(&view, "distance_mm", 36.0)?.max(1.0);
-    let base = ViewerCamera::front(distance, 100.0, 36.0);
-    let eye = Vec3::new(turn.sin() * tilt.cos(), tilt.sin(), turn.cos() * tilt.cos()) * distance;
-    viewer
-        .set_camera(&ViewerCamera {
-            eye: eye.to_array(),
-            ..base
-        })
-        .map_err(|e| refusal("viewer_bad_value", format!("`view`: {e}")))?;
+        let tilt = tilt_deg.to_radians();
+        let turn = turn_deg.to_radians();
+        let distance = distance_override.unwrap_or(36.0);
+        let eff_zoom = zoom.max(1.0);
+        let eff_pan = if eff_zoom > 1.0 {
+            Vec3::new(pan_mm[0], pan_mm[1], 0.0)
+        } else {
+            Vec3::ZERO
+        };
+        let mut base = ViewerCamera::front(distance, 100.0, 36.0);
+        base.fov_deg /= eff_zoom;
+        let eye =
+            Vec3::new(turn.sin() * tilt.cos(), tilt.sin(), turn.cos() * tilt.cos()) * distance + eff_pan;
+        viewer
+            .set_camera(&ViewerCamera {
+                eye: eye.to_array(),
+                target: eff_pan.to_array(),
+                ..base
+            })
+            .map_err(|e| refusal("viewer_bad_value", format!("`view`: {e}")))?;
 
-    // The post is hidden: the shadow falls on the surface behind the visible parts.
-    let contact_shadow = contact_opacity.map(|opacity| ContactShadow::under(&stud_visible_bounds(), opacity));
-    viewer.set_style(&ViewerStyle {
-        exposure,
-        contact_shadow,
-        ..ViewerStyle::default()
-    });
+        // The post is hidden: the shadow falls on the surface behind the visible parts.
+        let contact_shadow =
+            contact_opacity.map(|opacity| ContactShadow::under(&stud_visible_bounds(), opacity));
+        viewer.set_style(&ViewerStyle {
+            exposure,
+            contact_shadow,
+            ..ViewerStyle::default()
+        });
+    }
 
     let still = capture_still(&mut viewer, width, height).map_err(|e| viewer_error(&e))?;
     let mut bytes = None;
@@ -379,7 +572,7 @@ pub fn render_still(world: &mut World, params: &Value) -> Result<Value, RpcError
         bytes = Some(encoded.len());
     }
     let stats = viewer.stats();
-    Ok(json!({
+    let mut result = json!({
         "width": still.width,
         "height": still.height,
         "hash": format!("{:016x}", still.hash()),
@@ -396,7 +589,14 @@ pub fn render_still(world: &mut World, params: &Value) -> Result<Value, RpcError
         },
         "path": params.get("path"),
         "bytes": bytes,
-    }))
+    });
+    if let Some(shown) = shown_view_json {
+        result["shown_view"] = shown;
+    }
+    if let Some(clamped) = clamped_params_json {
+        result["clamped_params"] = clamped;
+    }
+    Ok(result)
 }
 
 pub(crate) fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
@@ -441,6 +641,10 @@ mod tests {
         assert_eq!(result["families"][1], "gem");
         assert_eq!(result["pipelines"], 11);
         assert_eq!(result["env_format_version"], 1);
+        assert_eq!(
+            result["max_uniform_buffer_bytes"],
+            regia_viewer::MAX_UNIFORM_BUFFER_BYTES
+        );
     }
 
     #[test]
@@ -574,6 +778,8 @@ mod tests {
             .unwrap_or_else(|e| panic!("{e:?}"));
         assert_eq!(info["ok"], true);
         assert_eq!(info["face_size"], 4);
+        assert_eq!(info["studio_budget_bytes"], regia_viewer::STUDIO_BUDGET_BYTES);
+        assert_eq!(info["within_studio_budget"], true);
 
         let bad = dir.join("bad.renv");
         std::fs::write(&bad, b"nope").unwrap_or_else(|e| panic!("{e}"));
@@ -657,6 +863,188 @@ mod tests {
             dest.is_file() && !dest.is_symlink(),
             "the still must be a regular file"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn render_still_renders_packaged_product_with_morph_and_panned_camera() {
+        let dir = regia_test_utils::unique_temp_dir("viewer-morph-pan");
+        let set = regia_viewer_pack::standin::write(&dir.join("in")).expect("stand-ins");
+        let mut part =
+            regia_viewer_pack::geom::ball("morph_stud", 3.0, regia_viewer_pack::geom::Detail::Fine);
+        let vertices: Vec<u32> = (0..part.positions.len() as u32).collect();
+        let position_deltas: Vec<[f32; 3]> = part.positions.iter().map(|p| [0.0, p[1] * 0.9, 0.0]).collect();
+        part.morph_targets.push(regia_viewer_pack::MorphTarget {
+            name: "elongate".into(),
+            vertices,
+            position_deltas,
+        });
+        let glb = regia_viewer_pack::glb::write(std::slice::from_ref(&part), "test").expect("glb");
+        std::fs::write(set.kit_dir.join("morph.glb"), glb).expect("write glb");
+
+        let kit_path = set.kit_dir.join("kit.json");
+        let mut kit: Value =
+            serde_json::from_slice(&std::fs::read(&kit_path).expect("kit")).expect("kit json");
+        kit["parts"].as_array_mut().expect("parts").push(json!({
+            "part_id": "morph_stud",
+            "kind": "end_base",
+            "glb": "morph.glb",
+            "node": "morph_stud",
+            "material_slots": ["body"],
+            "params": [{
+                "name": "height_mm",
+                "default": 3.0,
+                "min": 2.0,
+                "max": 6.0,
+                "realized_by": "morph",
+                "target": "elongate"
+            }]
+        }));
+        std::fs::write(&kit_path, serde_json::to_vec(&kit).expect("json")).expect("write kit");
+
+        let og_path = dir.join("og.json");
+        std::fs::write(
+            &og_path,
+            serde_json::to_vec(&json!({
+                "schema": "jewelry.option_graph/1",
+                "product_key": "shared/morph_stud",
+                "title": "Morph Stud",
+                "status": "orderable",
+                "snapshot_id": "2026-11-29-000000000000",
+                "cart": {"platform": "test", "mode": "shopify_lines"},
+                "axes": [
+                    {
+                        "group": "Material",
+                        "kind": "metal",
+                        "values": [{"value_key": "Material=14K Yellow Gold", "label": "14K Yellow Gold", "available": true}]
+                    },
+                    {
+                        "group": "Height",
+                        "kind": "size",
+                        "values": [
+                            {"value_key": "Height=Standard", "label": "Standard", "available": true},
+                            {"value_key": "Height=Elongated", "label": "Elongated", "available": true}
+                        ]
+                    }
+                ],
+                "variants": [
+                    {"variant_key": "1000", "sku": "MS0", "picks": {"Material": "14K Yellow Gold", "Height": "Standard"}},
+                    {"variant_key": "1001", "sku": "MS1", "picks": {"Material": "14K Yellow Gold", "Height": "Elongated"}}
+                ],
+                "addons": []
+            }))
+            .expect("og"),
+        )
+        .expect("write og");
+
+        let recipe_path = dir.join("recipe.json");
+        std::fs::write(
+            &recipe_path,
+            serde_json::to_vec(&json!({
+                "schema": "jewelry.piece_recipe/1",
+                "house": "shared",
+                "design_key": "shared/morph_stud",
+                "product_keys": ["shared/morph_stud"],
+                "recipe_version": 1,
+                "values": {"h": 3.0},
+                "parts": [{
+                    "instance_id": "head",
+                    "part_ref": "shared/morph_stud@1",
+                    "at": {"origin_mm": [0.0, 0.0, 0.0]},
+                    "params": {"height_mm": "$h"}
+                }],
+                "material_zones": [{"zone": "body", "kind": "metal"}],
+                "drives": [
+                    {"group": "Material", "to": {"material_zone": "body"}},
+                    {"group": "Height", "to": {"value": "h", "map": {"Standard": 3.0, "Elongated": 6.0}}}
+                ],
+                "view_range": {
+                    "front_axis": [0.0, 0.0, 1.0],
+                    "tilt_max_deg": 30.0,
+                    "spin": "none",
+                    "pan_bounds_mm": [[-4.0, 4.0], [-4.0, 4.0]]
+                }
+            }))
+            .expect("recipe"),
+        )
+        .expect("write recipe");
+
+        let pkg_dir = dir.join("pkg");
+        let opts = regia_viewer_pack::cook::CookOptions {
+            option_graph: Some(og_path),
+            materials: Some(set.library),
+            ..Default::default()
+        };
+        regia_viewer_pack::cook::pack(&set.kit_dir, &recipe_path, &pkg_dir, &opts).expect("cook");
+
+        let mut world = World::new();
+        let pkg_str = pkg_dir.to_string_lossy().to_string();
+        let base_still = match render_still(
+            &mut world,
+            &json!({
+                "width": 256,
+                "height": 256,
+                "package": pkg_str,
+                "picks": {"Height": "Standard"},
+                "view": {"zoom": 1.0, "pan_mm": [2.0, 0.0]}
+            }),
+        ) {
+            Ok(res) => res,
+            Err(error) => {
+                assert_eq!(reason(&error), Some("viewer_no_adapter"), "{error:?}");
+                let _ = std::fs::remove_dir_all(&dir);
+                return;
+            }
+        };
+        // At zoom 1.0, pan must be forced to [0, 0].
+        assert_eq!(base_still["shown_view"]["pan"], json!([0.0, 0.0]));
+
+        let morphed_still = render_still(
+            &mut world,
+            &json!({
+                "width": 256,
+                "height": 256,
+                "package": pkg_str,
+                "picks": {"Height": "Elongated"},
+                "view": {"zoom": 1.0}
+            }),
+        )
+        .expect("morphed");
+        assert_ne!(
+            base_still["hash"], morphed_still["hash"],
+            "morph target must change the rendered still"
+        );
+
+        let shot_path = dir.join("morph_panned.png");
+        let panned_still = render_still(
+            &mut world,
+            &json!({
+                "width": 512,
+                "height": 512,
+                "package": pkg_str,
+                "picks": {"Height": "Elongated"},
+                "view": {"tilt_deg": 12.0, "turn_deg": 15.0, "zoom": 1.6, "pan_mm": [1.5, -0.75]},
+                "contact_shadow": 0.3,
+                "path": shot_path.to_string_lossy()
+            }),
+        )
+        .expect("morphed + panned");
+        assert_ne!(
+            morphed_still["hash"], panned_still["hash"],
+            "panning past zoom 1.0 must change the rendered still"
+        );
+        let pan = panned_still["shown_view"]["pan"].as_array().expect("pan array");
+        assert!((pan[0].as_f64().unwrap_or(0.0) - 1.5).abs() < 1e-4);
+        assert!((pan[1].as_f64().unwrap_or(0.0) + 0.75).abs() < 1e-4);
+        let bytes = std::fs::read(&shot_path).expect("read png");
+        assert_eq!(&bytes[1..4], b"PNG");
+        if let Ok(dest) = std::env::var("REGIA_MORPH_PAN_SCREENSHOT") {
+            let dest = std::path::PathBuf::from(dest);
+            if let Some(parent) = dest.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            std::fs::write(&dest, &bytes).expect("export morph+pan screenshot");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -245,3 +245,150 @@ fn a_group_columns_through_a_door_and_reforms() {
         lead.velocity(),
     );
 }
+
+/// Runs a leader and one follower of the same top speed, the follower 6 m behind its slot, for
+/// 900 fixed steps with the given leader slack. Answers the follower's final distance to its slot
+/// and the leader's highest horizontal speed.
+fn equal_speed_gap(slack: Option<f32>) -> (f32, f32) {
+    let mesh = flat_mesh(60.0);
+    let mut crowd = crowd();
+    let leader = crowd
+        .add_agent(&mesh, Vec3::ZERO, params(0.25, 3.0, 8.0))
+        .expect("leader");
+    crowd
+        .set_target(&mesh, leader, Vec3::new(50.0, 0.0, 0.0))
+        .expect("target");
+    let offset = Vec3::new(0.0, 0.0, 2.0);
+    let heading = formation_heading(Vec3::ZERO, Vec3::ZERO, Some(Vec3::new(50.0, 0.0, 0.0)));
+    let slot = formation_offset_world(Vec3::ZERO, heading, offset);
+    let follower = crowd
+        .add_agent(&mesh, slot - heading * 6.0, params(0.25, 3.0, 8.0))
+        .expect("follower");
+    crowd
+        .set_agent_group(follower, CrowdGroup { leader, offset })
+        .expect("group");
+    crowd.set_formation_leader_slack(leader, slack).expect("slack");
+    let mut top = 0.0f32;
+    for _ in 0..900 {
+        crowd.step(&mesh);
+        let v = crowd.agent(leader).expect("leader").velocity();
+        top = top.max(Vec3::new(v.x, 0.0, v.z).length());
+    }
+    let lead = crowd.agent(leader).expect("leader");
+    let face = formation_heading(lead.velocity(), lead.position(), lead.corners().first().copied());
+    let slot = formation_offset_world(lead.position(), face, offset);
+    let gap = xz(crowd.agent(follower).expect("follower").position(), slot);
+    (gap, top)
+}
+
+/// KI-GP-015b: a follower as fast as its leader never closes a gap; with a leader slack of 0.2 the
+/// leader walks at most 80 % of the follower's top speed and the follower reaches its slot.
+#[test]
+fn a_leader_slack_lets_an_equal_speed_follower_close_its_gap() {
+    let (gap_off, top_off) = equal_speed_gap(None);
+    assert!(
+        gap_off > 4.0,
+        "without slack the gap must stay open, got {gap_off} m"
+    );
+    assert!(
+        top_off > 2.9,
+        "without slack the leader walks at its top speed, got {top_off}"
+    );
+    let (gap_on, top_on) = equal_speed_gap(Some(0.2));
+    assert!(
+        top_on <= 2.4 + 1e-3,
+        "the leader must stay at or under 2.4 m/s, got {top_on}"
+    );
+    assert!(
+        gap_on < 0.5,
+        "with slack the follower must reach its slot, got {gap_on} m"
+    );
+}
+
+/// The slack setter refuses values outside 0..1, non-finite values and unknown agents, and reads back.
+#[test]
+fn leader_slack_rejects_bad_values_and_reads_back() {
+    let mesh = flat_mesh(10.0);
+    let mut crowd = crowd();
+    let leader = crowd
+        .add_agent(&mesh, Vec3::ZERO, params(0.25, 3.0, 8.0))
+        .expect("leader");
+    assert_eq!(crowd.formation_leader_slack(leader).expect("read"), None);
+    for bad in [-0.1, 1.0, f32::NAN, f32::INFINITY] {
+        assert!(
+            crowd.set_formation_leader_slack(leader, Some(bad)).is_err(),
+            "{bad} must be refused"
+        );
+    }
+    crowd.set_formation_leader_slack(leader, Some(0.25)).expect("set");
+    assert_eq!(crowd.formation_leader_slack(leader).expect("read"), Some(0.25));
+    crowd.remove_agent(leader).expect("remove");
+    assert!(
+        crowd.set_formation_leader_slack(leader, None).is_err(),
+        "unknown agent"
+    );
+    assert!(crowd.formation_leader_slack(leader).is_err(), "unknown agent");
+}
+
+#[test]
+fn leader_slack_tracks_the_slowest_current_follower_and_can_be_disabled() {
+    let mesh = flat_mesh(100.0);
+    let mut crowd = crowd();
+    let leader = crowd
+        .add_agent(&mesh, Vec3::ZERO, params(0.25, 3.0, 100.0))
+        .expect("leader");
+    crowd
+        .set_target(&mesh, leader, Vec3::new(90.0, 0.0, 0.0))
+        .expect("target");
+    crowd
+        .set_formation_leader_slack(leader, Some(0.2))
+        .expect("slack");
+    let speed_after_steps = |crowd: &mut NavCrowd| {
+        for _ in 0..30 {
+            crowd.step(&mesh);
+        }
+        let v = crowd.agent(leader).expect("leader").velocity();
+        Vec3::new(v.x, 0.0, v.z).length()
+    };
+    let assert_speed = |actual: f32, expected: f32| {
+        assert!(
+            (actual - expected).abs() < 1e-3,
+            "expected {expected}, got {actual}"
+        );
+    };
+    assert_speed(speed_after_steps(&mut crowd), 3.0);
+    let fast = crowd
+        .add_agent(&mesh, Vec3::new(-10.0, 0.0, 0.0), params(0.25, 5.0, 100.0))
+        .expect("fast follower");
+    crowd
+        .set_agent_group(
+            fast,
+            CrowdGroup {
+                leader,
+                offset: Vec3::new(0.0, 0.0, 2.0),
+            },
+        )
+        .expect("fast group");
+    assert_speed(speed_after_steps(&mut crowd), 3.0);
+    let slow = crowd
+        .add_agent(&mesh, Vec3::new(-20.0, 0.0, 0.0), params(0.25, 2.0, 100.0))
+        .expect("slow follower");
+    crowd
+        .set_agent_group(
+            slow,
+            CrowdGroup {
+                leader,
+                offset: Vec3::new(0.0, 0.0, 4.0),
+            },
+        )
+        .expect("slow group");
+    assert_speed(speed_after_steps(&mut crowd), 1.6);
+    crowd.set_formation_leader_slack(leader, None).expect("disable");
+    assert_speed(speed_after_steps(&mut crowd), 3.0);
+    crowd
+        .set_formation_leader_slack(leader, Some(0.2))
+        .expect("enable");
+    assert_speed(speed_after_steps(&mut crowd), 1.6);
+    crowd.remove_agent(slow).expect("remove slow follower");
+    assert_speed(speed_after_steps(&mut crowd), 3.0);
+}

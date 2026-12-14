@@ -17,6 +17,7 @@ use regia_procgen::world::{ProcGenRegistry, ProcGenSettings, ProcGraphOverlay, P
 use regia_procgen::{AttrType, Edge, KindSet, NodeEntry, ProcGraph, ProcNodeRegistry, SettingValue};
 
 use crate::command::{EditorCommand, UndoStack};
+use crate::graph_kit::clipboard as kit;
 
 /// A document error: a stable lowercase code (the agent's `data.reason`) and a message.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1170,19 +1171,45 @@ pub fn copy_fragment(g: &ProcGraph, ids: &BTreeSet<u32>) -> String {
 ///
 /// # Errors
 ///
-/// `procgen_paste_invalid` when the text is not a graph fragment.
+/// `procgen_paste_invalid` for malformed or empty text, nonfinite placement, or exhausted node IDs.
 pub fn paste_fragment(g: &mut ProcGraph, text: &str, offset: (f64, f64)) -> Result<Vec<u32>, DocError> {
     let frag = ProcGraph::from_ron(text)
         .map_err(|e| DocError::new("procgen_paste_invalid", format!("not a graph fragment: {e}")))?;
+    paste_graph_fragment(g, frag, offset)
+}
+
+fn paste_graph_fragment(
+    g: &mut ProcGraph,
+    frag: ProcGraph,
+    offset: (f64, f64),
+) -> Result<Vec<u32>, DocError> {
+    let first = g.next_node_id();
+    let count = u32::try_from(frag.nodes.len()).ok().filter(|&count| count > 0);
+    if count.and_then(|n| first.checked_add(n)).is_none() {
+        return Err(DocError::new(
+            "procgen_paste_invalid",
+            "the fragment is empty or exceeds the node ID range",
+        ));
+    }
+    if frag
+        .nodes
+        .values()
+        .any(|node| !(node.at.0 + offset.0).is_finite() || !(node.at.1 + offset.1).is_finite())
+    {
+        return Err(DocError::new(
+            "procgen_paste_invalid",
+            "the fragment has a nonfinite canvas position",
+        ));
+    }
     let mut map = BTreeMap::new();
     let mut out = Vec::new();
-    for (old, n) in &frag.nodes {
+    for (old, n) in frag.nodes {
         let id = g.next_node_id();
-        let mut n = n.clone();
+        let mut n = n;
         n.at = (n.at.0 + offset.0, n.at.1 + offset.1);
         // A pasted node keeps its random stream (seed salt) only when it had an explicit one.
         g.nodes.insert(id, n);
-        map.insert(*old, id);
+        map.insert(old, id);
         out.push(id);
     }
     for e in &frag.edges {
@@ -1191,6 +1218,81 @@ pub fn paste_fragment(g: &mut ProcGraph, text: &str, offset: (f64, f64)) -> Resu
         }
     }
     Ok(out)
+}
+
+impl kit::Editor for ProcGraphDoc {
+    type Id = u32;
+    type Clip = String;
+    const KIND: &'static str = "procedural";
+
+    fn encode(clip: String) -> Result<String, String> {
+        Ok(clip)
+    }
+
+    fn decode(text: &str) -> Result<String, String> {
+        Ok(text.to_owned())
+    }
+
+    fn remember(&mut self, text: &str) {
+        self.clipboard = Some(text.to_owned());
+    }
+
+    fn is_open(&self) -> bool {
+        self.path.is_some()
+    }
+
+    fn positions(&self) -> BTreeMap<u32, kit::Point> {
+        self.graph
+            .nodes
+            .iter()
+            .map(|(&id, node)| (id, [node.at.0 as f32, node.at.1 as f32]))
+            .collect()
+    }
+
+    fn selected(&self) -> BTreeSet<u32> {
+        self.selection.clone()
+    }
+
+    fn select(&mut self, nodes: BTreeSet<u32>) {
+        self.selection = nodes;
+    }
+
+    fn capture(&self, nodes: &BTreeSet<u32>) -> Result<(String, kit::Point), String> {
+        kit::check_node_count(nodes.len())?;
+        let points = nodes
+            .iter()
+            .filter_map(|id| self.graph.nodes.get(id))
+            .map(|node| [node.at.0 as f32, node.at.1 as f32]);
+        if points.clone().next().is_none() {
+            return Err(kit::empty_selection());
+        }
+        Ok((copy_fragment(&self.graph, nodes), kit::origin(points)))
+    }
+
+    fn remove(world: &mut World, nodes: &BTreeSet<u32>) -> Result<(), String> {
+        edit(world, &kit::cut_label(), None, |ctx| {
+            remove_nodes(ctx.graph, nodes);
+            Ok(())
+        })
+        .map_err(|err| err.message)
+    }
+
+    fn insert(world: &mut World, label: &str, text: String, at: kit::Point) -> Result<BTreeSet<u32>, String> {
+        let fragment = ProcGraph::from_ron(&text).map_err(|_| kit::invalid_fragment())?;
+        kit::check_node_count(fragment.nodes.len())?;
+        let anchor = fragment
+            .nodes
+            .values()
+            .map(|node| node.at)
+            .reduce(|a, b| (a.0.min(b.0), a.1.min(b.1)))
+            .unwrap_or_default();
+        let shift = (f64::from(at[0]) - anchor.0, f64::from(at[1]) - anchor.1);
+        edit(world, label, None, |ctx| {
+            paste_graph_fragment(ctx.graph, fragment, shift)
+        })
+        .map(|ids| ids.into_iter().collect())
+        .map_err(|err| err.message)
+    }
 }
 
 /// Lines selected nodes up: `vertical` aligns their x to the first node's, else their y.

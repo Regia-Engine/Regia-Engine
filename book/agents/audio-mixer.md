@@ -223,3 +223,12 @@ Chain, send and snapshot errors (`F0002` invalid params unless noted):
 10..=20000 Hz; EQ gains -24..=24 dB; EQ quality 0.1..=10; filter resonance, reverb feedback, damping, stereo width and
 every `mix` 0..=1; delay time 0.001..=2 s; delay feedback and compressor threshold -60..=0 dB; compressor ratio
 1..=20, attack and release 0..=2 s, makeup 0..=24 dB; distortion drive 0..=48 dB; convolution predelay 0..=0.5 s.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+editor.cue_edit {"index": 0.0, "weight": 1.0}
+```

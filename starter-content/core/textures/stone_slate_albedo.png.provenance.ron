@@ -1,0 +1,15 @@
+(
+    format_version: 1,
+    asset: "textures/stone_slate_albedo.png",
+    origin: Generated(
+        generator: "regia_templates:texgen/stone_slate",
+        seed: 24066,
+        params_hash: "b3:09335d2065338b63b39ed8b3970ca8a9898665c894b5f9eeba39788844bb3faa",
+    ),
+    license: "CC0-1.0",
+    attribution_required: false,
+    attribution_text: None,
+    copyright_holder: Some("Sphenisca Regia LLC"),
+    created: "2026-12-02",
+    content_hash: "b3:2a25ad0c6d777d3d2bd3ab3e347c489a3a10e13e37076ef184794b751358a666",
+)

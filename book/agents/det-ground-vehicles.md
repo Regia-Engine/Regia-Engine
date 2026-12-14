@@ -24,7 +24,11 @@ now steps through `tracked` with its default parameters on a flat floor.
 
 ## Conventions
 
-Y is up. Yaw is radians about +Y, wrapped to (-π, π] after every step. The nose at yaw 0 points along −Z: the nose is
+Y is up. Yaw is radians about +Y, wrapped after every step by `ground_vehicle::wrap_yaw` (a step
+that starts inside [−π, π] publishes inside it; one shot of a much larger host-written yaw can sit
+radians outside and a second shot brings any yaw within ±1e9 into [−π, π]; the dynamic model wraps
+to (−π, π]).
+The nose at yaw 0 points along −Z: the nose is
 `(-sin(yaw), -cos(yaw))`, and positive yaw turns the nose left (toward −X). This is the convention
 of `vehicle_track`; the hover step's nose is `(sin(yaw), cos(yaw))` instead. A positive wheeled
 `steer` input turns right (negative yaw), as a stick pushed right. A faster left track also turns

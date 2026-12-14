@@ -38,6 +38,9 @@
   As built (ADR-7819): a source whose `.meta` settings say `lossless_clips: true` (`.meta` v2; glTF, FBX, USD
   and BVH) cooks every clip as a `Raw` v3 body, bit-exact to the imported clip; a v1 `.meta` migrates with
   the switch off. Set per source with `editor.set_import_settings` or by an import rule.
+  A `.meta` v3 settings string may also name `lossless_clip_names` (ADR-13933): each named clip cooks lossless
+  even when the source-wide bool is false, and that clip skips import-time key reduction. A missing list leaves
+  the source-wide bool and still runs key reduction. A v2 file upgrades without the list.
 
 ## 2. Runtime components
 - `SkinnedMesh { skeleton: Arc<Skeleton>, joints: Vec<Entity> }` (Tincal C1, ADR-242) — joint entities
@@ -87,7 +90,7 @@ Node types (Tier 1):
   ground normal, a world-space plant lock (a planted foot never slides over 1 cm while the clip skates) and
   dead-band, ease and slew smoothing of ground, pelvis and tilt; `apply_foot_plant` poses a skeleton with it,
   `FootPlant::ik_plan` feeds the same `TwoBoneIK` nodes, and the reflected `FootPlantReport` is the agent anchor.
-  `FootPlacement` (ADR-8388) is that planter as a component: a `GroundProbe` resource supplies the hit, pose output runs after the ragdoll blend and before eye gaze (§ 4a), and graph output (`FootPlacementOutput::GraphParams`) is written in `Update` before `evaluate_animators` because `TwoBoneIK` reads its parameters during evaluation (a missing weight float is 0). Graph targets drop the bind tip height so the tip joint meets the contact; pose output keeps it so the sole does. The engine inserts `FootPlantReport` and `FootPlacementStatus`. Graph output steps by the time the coming evaluation covers (this frame's delta at the animator's update-gate rate), not by the previous evaluation's, so the paused frames between two `play.step` calls do not hold it (ADR-11475).
+  `FootPlacement` (ADR-8388) is that planter as a component: a `GroundProbe` resource supplies the hit, pose output runs after the ragdoll blend and before eye gaze (§ 4a), and graph output (`FootPlacementOutput::GraphParams`) is written in `Update` before `evaluate_animators` because `TwoBoneIK` reads its parameters during evaluation (a missing weight float is 0). Graph targets drop the bind tip height so the tip joint meets the contact; pose output keeps it so the sole does. The engine inserts `FootPlantReport` and `FootPlacementStatus`. Graph output steps by the time the coming evaluation covers (this frame's delta at the animator's update-gate rate), not by the previous evaluation's, so a plan covers the same time as the pose it feeds and a paused frame does not advance it (ADR-11475).
 - `RootMotion { mode }` output for the character controller.
 - `ChainIK { inner, root, tip, solver: Fabrik | Ccd, target: param|socket, pole, limits, iterations, tolerance,
   weight_param }` (format v4, ADR-8475): iterative IK over the chain from `root` down to `tip`, any length (tails,
@@ -176,9 +179,9 @@ volumes only (spec 14 § B2); footsteps read `AnimNotify` directly.
 ## 4a. Eye gaze and per-instance bind poses (batch v020, Tincal C6/C9)
 - **Eye gaze** (`regia_animation::gaze`): a `Gaze { rig: GazeRig, target, weight, morphs }` component on a
   rig turns the two eye joints at a `GazeTarget` (world point or entity) inside `apply_animation`, on
-  the working pose after the ragdoll blend and foot placement and before the rig drivers, the spring bones, the joint
-  writes and the palette (order: animator pose → ragdoll → foot placement → gait rig → eye gaze → twist/helpers/drivers → spring
-  bones → instance retarget → joint write; ADR-244 gaze order, ADR-8388 foot placement, ADR-8707 gait rig), so drivers and head-rooted springs see
+  the working pose after the ragdoll blend, dynamics layers and foot placement and before the rig drivers, the spring bones, the joint
+  writes and the palette (order: animator pose → ragdoll → dynamics layers → foot placement → gait rig → eye gaze → twist/helpers/drivers → spring
+  bones → instance retarget → joint write; ADR-244 gaze order, ADR-8388 foot placement, ADR-8707 gait rig, ADR-14316 dynamics layers), so drivers and head-rooted springs see
   the gazed head and eyes. A rig with an `InstanceBindPose` is gazed in its own proportions (solved on
   the instance rest pose, rotations mapped back to the shared pose). Per-eye limits
   (`EyeLimits`: in/out/up/down, default 35/40/26/31°), a saccade speed limit (9 rad/s), convergence
@@ -532,3 +535,174 @@ same frame as the reload), and legs with a hip offset in the file keep it instea
 `anim.gait_validate {path | text}`. Acceptance: every test of `regia_animation --test gait_asset`;
 `gait_files_are_validated_through_dispatcher` in `regia_agent --test gait_asset`; fuzz target `anim.gait`; corpus
 `gait/v1.ron`.
+
+## Notify binding tables (ADR-11403)
+
+The framework's `notify_bindings` consumes existing `AnimNotify` clip messages
+(including clips played by montages) and authored montage `Notify`/`WindowBegin`
+records from `MontageEvent` after transform propagation, without a second clock or
+crossing algorithm. Authored records are consumed privately: they are not republished
+into the legacy clip-notify stream. Window ends and control-flow markers do not
+trigger one-shot actions. Each stream retains its delivery order; clip messages
+precede authored montage records in a presentation frame and share the same budgets. `NotifyBindings` selects a separate `.notifymap.ron`; `NotifyMaps::default`
+applies to characters without a selection. Rows match exact names or a trailing `*`.
+Several matching rows dispatch in authored order. Cosmetic sound, pooled VFX, pooled
+projected decal and spatial camera shake actions never publish simulation inputs.
+Event rows preserve the original payload and queue for the next authoritative
+FixedUpdate; network clients and predicted/proxy roles cannot deliver them. They
+reject view-dependent filters. Cosmetic rows can filter distance, crowd LOD and
+cooldown. Per-kind frame budgets count drops, as does the bounded diagnostic log.
+The bank remains available; `Sound(event: "footstep_bank", bus: None)` delegates to
+its existing consumer and takes ownership of matching legacy footsteps on that entity.
+See [agent and authoring guide](../../book/agents/notify-bindings.md).
+
+## Skinned animation previews (ANI-01)
+
+The clip, montage, animation graph, blend-space inspector, and each side of the
+retarget editor show the character's weighted triangle geometry using the pose
+already evaluated by that editor. The graph preview shows the selected blend
+space's output when the node is inspected, including a node outside the graph's
+output path. Each view has a Bones overlay for the joint hierarchy. If a rig
+has no drawable mesh, or the renderer is unavailable, show the joint hierarchy
+so the pose can still be inspected.
+
+Use the rig's mesh by default when the rig comes from a skinned glTF asset or a
+mesh entity. The built-in demo rigs have procedural skinned geometry. An artist
+can use a compatible `.glb` or `.gltf` as the preview mesh, or restore the rig's
+mesh. Match joints by name, parent, and bind transform so array order can
+differ. Mesh choice follows the skeleton across views in the current project for the editor session.
+The source and target of a retarget have independent overlay controls and can
+choose meshes separately when their skeletons differ. These controls are view
+state and do not edit or serialize the animation documents.
+
+Asset preparation and offscreen rendering run on the preview worker, with
+loading and error status in the viewport. A failed replacement preserves the
+last accepted choice. Bounds include the character surface so the framing
+works for meshes that extend past the joints. Source assets use a neutral
+surface for pose inspection.
+
+## 5.10 Blend space authoring aids (ADR-13599)
+
+The Inspector's blend field for a 1D or 2D blend space node (`regia_editor::anim::blend_tools`,
+`anim::blendspace_view`) adds four aids. None changes `.animgraph.ron`.
+
+- **Smoothed preview point.** The value the user picks (crosshair) and the value the preview samples
+  (filled dot) are separate. Each frame the dot moves toward the pick by exponential decay with a
+  half-life `h` seconds: the remaining distance is multiplied by `0.5^(dt / h)`. `h = 0` jumps, the
+  default is 0.12 s and the control stops at 2 s. Within 1e-4 on both axes the dot lands on the pick, so
+  it settles in a bounded number of frames. A parameter moved by something else (the parameter list, an
+  agent) moves the dot with it. The dot's position is written to the graph's preview parameters. It is
+  view state in `AnimUi` and is never an undo step.
+- **Invalid samples.** Each sample is checked in this order:
+  1. a non-finite position (`non_finite`);
+  2. no clip named (`no_clip`);
+  3. a clip the preview rig lacks (`missing_clip`);
+  4. another sample within 1e-6 on both axes (`duplicate_point`, every sample after the first at that point);
+  5. (2D, with at least three otherwise valid samples) in no triangle of the triangulation
+     (`not_triangulated`).
+
+  An invalid sample is drawn with the theme's error color and its reason. The field's accessible name
+  counts the invalid samples, and each sample row names its reason.
+- **Auto-place.** The sample's clip is measured by its root-motion delta over the whole clip, divided
+  by the clip's duration, on the ground plane (+Z forward, +X sideways). A clip without a root-motion
+  track measures as standing still.
+  - A 1D space places the sample at the speed in m/s.
+  - A 2D space places it at either the velocity (X sideways, Y forward) or the heading in degrees
+    (0 along +Z, 90 along +X) and the speed. By default a 2D space whose X parameter's name contains
+    `dir`, `angle`, `heading` or `yaw` uses heading and speed.
+  - Placing a sample or adding one for a named clip is one `anim::edit` command (one undo step).
+- **Drop clips.** The field is a Content Browser drop target filtered to `*.cooked`. The field
+  outlines in the accent color when it accepts the dragged file and in the error color when it refuses
+  it. A drop at the pointer adds a sample there for the clip named by the clip: one undo step.
+  - If the preview rig lacks the clip, it is loaded into the rig; that load is not part of the undo step.
+  - A file the drop filter refuses fails with `drop_asset_filter`.
+  - An unreadable file fails with `clip_unreadable`.
+  - A clip that animates joints the preview skeleton lacks fails with `clip_skeleton_mismatch`.
+
+Per-frame work is one decay step and one check over the samples, which is linear in the sample count
+(the triangulation is already cached). It runs under the `anim_blend_ease` tracing span.
+The agent method is `editor.anim_blend_space` (`book/agents/animation-editor.md`).
+
+## 5.11 New clips from the preview (ADR-13599)
+
+`regia_editor::anim::new_clip` writes a cooked clip from what the preview shows and opens it.
+
+- **From the pose.** The pose the preview evaluated last becomes a clip of static keys, one 30 Hz
+  frame long so playback and looping have a non-zero duration.
+- **From a recording.** Recorder frames `first..=last` (0 = the oldest kept) are keyed at their play
+  frame numbers divided by `fps` (default 60, the play world's fixed step), measured from the first
+  frame of the range. When a frame lacks a play frame number or the numbers do not rise, the
+  recording's frame indices are used instead. One frame gives the pose clip above.
+  - Each joint's translation, rotation and scale track that does not change over the stretch becomes
+    one static key.
+  - Each rotation key is flipped onto the hemisphere of the key before it, so interpolation takes the
+    short way.
+- **Writing.** The clip is encoded with the engine's existing cooked clip format and importer version.
+  - The default path is `assets/clips/<name>.cooked` under the project root. Characters other than
+    ASCII letters, digits, `-`, `_` and `.` become `_` in the file name.
+  - A given path must stay inside the project and end in `.cooked`.
+  - An existing file or rig clip is replaced only when `overwrite` is set.
+  - Names must be 1–64 bytes with no surrounding spaces and no control characters.
+- **Opening.** The clip joins the preview rig, becomes the Clip panel's clip, and the editor brings
+  the Clip tab forward.
+- **Undo.** Writing an asset file changes no open document, so it is not an undo step.
+
+The UI is the New clip form in the Parameters panel's recorder section. The agent method is
+`editor.anim_new_clip` (`book/agents/animation-editor.md`). No format changes.
+
+## 5.12 Dynamics animation layer (ADR-14316)
+
+Secondary-motion rigid-body dynamics inside an animation layer stack (`regia_animation::dynamics_layer`,
+editor UI in `regia_editor::anim::dynamics_panel`, agent methods in `regia_agent::anim_dynamics` and
+`book/agents/anim-dynamics-layer.md`):
+
+- **Layer stack and isolation.** An `AnimLayerStack` holds ordered keyframe (`KeyframeLayer`) and
+  dynamics (`DynamicsLayer`) layers from bottom to top (`Blend`, `Additive`, or `Subtractive` with
+  per-layer `weight` and `enabled`). Layers below a dynamics layer evaluate first to feed its
+  kinematic controllers, anchored pivots, and articulation FK targets; layers above polish its
+  output. Each enabled dynamics layer owns one independent `regia_phys_core::World` instance; separate
+  dynamics layers never collide or interact. A disabled dynamics layer drops its world (`None`) and
+  incurs zero evaluation cost.
+- **One solver, no new core kinds.** Every rigid body, hinged anchor, articulation chain, and world
+  attractor runs on `regia_phys_core` (no second solver or position-based chain solver). `SpringBones`
+  remain intact in their existing post-driver slot.
+  - `Dynamic`: free `BodyType::Dynamic` rigid body.
+  - `Kinematic`: `BodyType::Kinematic` body driven by `World::set_target_transform`.
+  - `Anchored`: dynamic body attached to a hidden kinematic controller anchor via a `SixDofJoint`
+    (all six axes start `Locked`, optional center-of-mass offset and linear/angular drives).
+  - `Articulation`: ordered FK chain of dynamic links joined by `SwingTwistJoint` drives tracking
+    the animated relative orientation per step, with auto-guessed capsule shapes from the bind pose
+    (extendable from the trailing link) and bottom-up principal-moment inertia conditioning via
+    `regia_phys_core::ragdoll::inertia`.
+  - `Joint`: explicit `SixDofJoint` between two bodies, or a world-space attractor when `actor0` is
+    omitted, with per-axis `Locked` / `Limited` / `Free` motion across all six DOFs and linear/angular
+    spring-damper drives (`stiffness`, `damping`, `max_force`).
+  - `Wind`: directional force along local `+Z` applied via `World::apply_linear_impulse` before each
+    step, with turbulence sampled from `regia_phys_core::field::gradient_noise_1d` over a permutation
+    table shuffled by `regia_core::math::Rng`.
+- **Shapes and gizmos.** `Sphere`, `Box`, and `Capsule` collision shapes with per-body density,
+  linear/angular damping, linear/angular velocity caps, restitution, friction, gravity toggle, and
+  collision enable/disable (negative collision group `-1` for non-colliding pairs and
+  `World::create_filter_joint` against colliding bodies). Viewport gizmos (shapes,
+  wind arrows, joint frames) draw in the Clip preview viewport when `show_gizmos` is on.
+- **Runtime pose order.** The `DynamicsLayers` ECS component steps immediately after `PhysicsPoseBlend`
+  (ragdoll blend) and before foot placement, gait rig, eye gaze, rig drivers, and `SpringBones`
+  (`§ 4a`).
+- **Deterministic bake and flatten.** Bakes run in `Mode::Strict` with `PinnedLibm` at the layer's
+  fixed `step_hz` (never frame time) and pure scalar FK (`strict_rig_transforms`), producing ordinary
+  `AnimationClip` keys (`AllFrames`, `OnTwos`, `InDestKeys`, `UnionKeys`) whose canonical key bytes
+  (`clip_canonical_key_bytes`) match bit-for-bit across `x86_64` and `aarch64`. Editor bake and
+  flatten push one stack-and-clip undo entry (ADR-14419). Authoring edits are atomic and undoable;
+  rejected edits restore the previous stack. Bake-in-place records the composite pose as full-weight
+  Blend keys. Fixed steps run chronologically across layers, with lower layers first at equal times,
+  independently of the recording interval. Scalar FK accumulates ancestor scales. Viewport wireframes
+  share geometry with picking and include capsule caps and authored constraint pivots.
+
+Baking rejects non-finite times, ranges spanning more than 1000000 seconds, and more than 1000000 total physics steps across enabled layers before constructing worlds (`bad_range`). The dynamics module is included in the determinism scan. Animation quaternion storage at the boundary is converted component by component; all quaternion arithmetic uses scalar physics types.
+Articulation swing limits must be symmetric about zero (`low == -high`); asymmetric swing ranges are refused with `bad_setting` because the public swing-twist constraint stores half-cone angles. Anchored bodies and explicit six-DOF joints support asymmetric swing limits in Pyramid mode; Cone mode requires symmetric swing ranges. Linear and twist limits may be asymmetric in either mode.
+With non-uniform scale, scalar FK composes parent linear matrices as `parent * (local_rotation * local_scale)` and applies that matrix to each child translation before adding the parent position. Simulated translation writeback uses the inverse parent linear matrix; a singular parent retains the authored local translation. Rigid orientations remain normalized quaternion products and shapes remain rigid, without scale or shear deformation.
+Bake-in-place stores full-weight Blend keys only for affected joints. Flatten-down stores the union of the enabled source/destination joint sets. Unowned lower tracks remain live. The returned `BakeResult` keeps the full evaluated prefix for preview playback and composite metrics.
+
+Within one dynamics layer, body, articulation, wind, and explicit-joint names are unique in their respective lookup namespaces. Duplicate names return `bad_setting`, preserving consistent references and gizmo selection.
+
+Disabled layers and layers with zero effective weight contribute no stored joint tracks when baking or flattening; live lower keys remain editable.

@@ -513,6 +513,16 @@ impl CompiledRigGraph {
         Ok(frames.control_world(c))
     }
 
+    /// Every control's world transform on `pose` (rig space), in document order, written into
+    /// `out`: one forward-kinematics pass for all of them, where [`Self::control_world`] runs one
+    /// per control.
+    pub fn controls_world(&self, pose: &Pose, out: &mut Vec<(Vec3, Quat)>) {
+        let mut frames = Frames::default();
+        frames.refresh(&self.skeleton, pose);
+        out.clear();
+        out.extend(self.controls.iter().map(|c| frames.control_world(c)));
+    }
+
     /// Switch a control between FK and IK without moving the pose (spec 104 § 6). The pose is
     /// read, never written: FK → IK returns the current control transform (an effector's
     /// target seed); IK → FK keeps the bound joint or chain's solved rotations as FK values.

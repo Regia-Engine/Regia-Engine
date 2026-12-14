@@ -271,6 +271,10 @@ writes `dist/linux/<id>-linux.tar.gz`, a self-contained build that runs from any
 `--platform windows` and `--platform android` work the same way. See
 [Running and iterating](start/running.md) and [Packaging](user-guide/packaging.md).
 
+On a Mac, use `regia package --platform macos` to create an Apple Silicon `.app` and `.dmg`.
+That build needs the Mac's native tools; see [Package a Mac game](user-guide/macos.md#package-a-game)
+and [Installing a game on a Mac](user-guide/install-macos.md) for signing and player approval.
+
 ## Where next
 
 - [Editor tour](start/editor-tour.md) and [Running and iterating](start/running.md) finish the

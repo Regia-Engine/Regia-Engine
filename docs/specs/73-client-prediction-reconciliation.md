@@ -391,7 +391,12 @@ Loopback hub with a conditioner in ticks (spec 70 § 10). "Latency 6 ticks" = 10
 
 Predicting proxies (spec 74 extrapolates them instead); rolling back the whole world; client-side hit decisions (the server decides with
 spec 75); deterministic lockstep for RTS-style games; prediction of physics-simulated rigid bodies other than characters (a later spec may
-add predicted rigid bodies; until then they are proxies).
+add predicted rigid bodies; until then they are proxies). Parked (O-SPECOUT, ADR-10625).
+
+Core-level rigid-body prediction exists below this spec: `regia_phys_core::predict` (checkpoints, rewind, re-simulation and
+correction smoothing over a Physics v2 world) and its ECS facade `regia_physics::prediction::PhysicsPrediction` (spec 15 § 9). A host
+can drive them directly. Wiring them to networked ECS entities through this spec's history and reconcile systems stays out of scope
+until after the v1 alpha (ADR-14720).
 
 ## 16. Provenance
 

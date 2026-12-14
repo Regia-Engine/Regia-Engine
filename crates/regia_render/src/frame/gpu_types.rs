@@ -85,6 +85,14 @@ pub(super) struct LabFrame {
     pub(super) ambient_box: [[f32; 4]; 3 * crate::MAX_AMBIENT_VOLUMES],
     /// Ambient volumes: rotation from the world into each box's frame (quaternion `xyzw`).
     pub(super) ambient_rot: [[f32; 4]; crate::MAX_AMBIENT_VOLUMES],
+    /// Capsule occlusion (ADR-11270, [`crate::capsule_occlusion`]): `x` = capsules, `y` =
+    /// characters (0 = off: the forward passes skip the term), `z` = strength, `w` = 1 for the
+    /// debug view.
+    pub(super) capsule_head: [f32; 4],
+    /// Per character: bounding centre (`w` = reach), then first capsule and capsule count.
+    pub(super) capsule_chars: [[f32; 4]; 2 * crate::MAX_OCCLUSION_CHARACTERS],
+    /// Per capsule: one end (`w` = radius), the other end.
+    pub(super) capsules: [[f32; 4]; 2 * crate::MAX_OCCLUSION_CAPSULES],
 }
 
 /// `(time, previous time, wind x, wind z)` for [`LabFrame::clock`] and the shadow and velocity

@@ -447,3 +447,39 @@ Cook warnings, in `regia assets stream-report` and the cook log: `stream_setting
 `load_radius_m`: clients then receive binds for cells they have not loaded, which they keep until the cell spawns),
 `stream_priority_volume_invalid` (a `StreamPriorityVolume` whose half extents are not finite and strictly positive; the
 volume is ignored).
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+stream.budget_set {"budgets": {"max_inflight": 4}}
+stream.cells {"limit": 100, "near": [0.0, 0.0, 0.0], "radius_m": 512.0, "state": "loading"}
+stream.collision_tiles
+stream.hlod
+stream.open {"level": "6b1c2f60-0000-4000-8000-000000000001", "mode": "replace"}
+stream.origin
+stream.overlay {"on": true}
+stream.pin {
+             "center": [
+               2048.0,
+               0.0,
+               512.0
+             ],
+             "name": "next stop",
+             "wait": {
+               "radius_m": 128.0,
+               "readiness": "sim_ready"
+             }
+           }
+stream.ready {"center": [2048.0, 0.0, 512.0], "radius_m": 128.0, "readiness": "sim_ready"}
+stream.rebase {"cell": [2, 0, 0]}
+stream.retry {"cell": "3_-2"}
+stream.sources
+stream.status
+stream.teleport {"target": [2048.0, 0.0, 512.0], "wait": "sim_ready"}
+stream.timing_set {"latency_steps": 2, "mode": "lockstep"}
+stream.trace {"limit": 500, "since_step": 100}
+stream.unpin {"pin": 1}
+```

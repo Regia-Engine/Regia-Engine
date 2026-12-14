@@ -94,3 +94,13 @@ Log codes (not protocol errors): `match_result_write_failed`, `match_result_drop
 2. Call `rules.match_results` again on later frames until `total` is 1 (the write runs on the IO pool; `pending` shows a write in flight).
 3. `rules.match_result { match_id }` with the listed id: check `end_reason`, `winner`, `teams` and `players`; check no player row has a `name` key.
 4. `regia server results --dir <root>` shows the same record.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+rules.match_result {"match_id": "6d617463-682d-7265-7375-6c7400000001"}
+rules.match_results {"limit": 5, "since": "2026-11-18"}
+```

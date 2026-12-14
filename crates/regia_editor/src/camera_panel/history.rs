@@ -34,6 +34,7 @@ pub struct CameraDoc {
     pub last: CameraAsset,
     /// The file on disk had `//` or `/* */` comments when the doc opened (a save keeps them).
     pub comments: bool,
+    pub(super) clipboard_saved: Option<CameraAsset>,
 }
 
 impl std::fmt::Debug for CameraDoc {
@@ -41,7 +42,7 @@ impl std::fmt::Debug for CameraDoc {
         f.debug_struct("CameraDoc")
             .field("undo_depth", &self.undo.undo_depth())
             .field("redo_depth", &self.undo.redo_depth())
-            .field("dirty", &self.undo.is_dirty())
+            .field("dirty", &self.dirty())
             .field("comments", &self.comments)
             .finish_non_exhaustive()
     }
@@ -55,14 +56,23 @@ impl CameraDoc {
             undo: UndoStack::new(),
             last: working,
             comments,
+            clipboard_saved: None,
         }
+    }
+
+    pub(super) fn dirty(&self) -> bool {
+        self.undo.is_dirty()
+            || self
+                .clipboard_saved
+                .as_ref()
+                .is_some_and(|saved| saved != &self.last)
     }
 
     /// The history as the agent reads it.
     #[must_use]
     pub fn json(&self) -> serde_json::Value {
         serde_json::json!({
-            "dirty": self.undo.is_dirty(),
+            "dirty": self.dirty(),
             "undo_depth": self.undo.undo_depth(),
             "redo_depth": self.undo.redo_depth(),
             "next_undo": self.undo.next_undo(),
@@ -153,7 +163,7 @@ fn unsaved(world: &World) -> Vec<(String, Option<String>, CameraAsset)> {
     panel
         .docs
         .iter()
-        .filter(|(_, doc)| doc.undo.is_dirty())
+        .filter(|(_, doc)| doc.dirty())
         .filter_map(|(name, doc)| {
             let working = assets.working(name)?;
             // A copy reloaded from disk since is not this history's any more.

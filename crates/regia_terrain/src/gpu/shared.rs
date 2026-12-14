@@ -1591,6 +1591,17 @@ impl TerrainSharedDraw {
         self.gpu.set_splat_weights(packs)
     }
 
+    /// Installs authored material coverage on the band-color and photoreal paths.
+    /// See [`TerrainGpu::set_painted_weights`] for blending and sample alignment.
+    /// `None` removes the map; this replaces cooked splat packs.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TerrainError::Gpu`] if the map exceeds the texture limit.
+    pub fn set_painted_weights(&mut self, paint: Option<&crate::LayerWeightMap>) -> Result<(), TerrainError> {
+        self.gpu.set_painted_weights(paint)
+    }
+
     /// Installs or removes the map's own per-tile surface (ADR-11442): one albedo atlas
     /// rectangle per heightfield tile in one of eight orientations, plus optional normal and
     /// parameter atlases in the same layout. See [`TerrainGpu::set_tile_atlas`].
@@ -2109,6 +2120,9 @@ impl SharedPassDraw for TerrainSharedDraw {
         )
         .ok()?;
         draw.set_holes(TerrainSharedDraw::holes(self).cloned().as_ref());
+        if let Some(paint) = self.gpu.painted_weights.as_deref() {
+            draw.set_painted_weights(Some(paint)).ok()?;
+        }
         draw.set_screen_space_reflections(self.screen_space_reflections);
         draw.set_ground_look(self.ground_look.get().1);
         draw.bounce_strength = self.bounce_strength;

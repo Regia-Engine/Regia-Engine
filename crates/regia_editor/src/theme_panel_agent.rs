@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! The Theme panel's agent-protocol surface (`book/agents/ui-theme-panel.md`): open a UI theme or
-//! a `.theme.ron` file as the draft, read its tokens, set and reset tokens, lint and save it.
+//! a `.theme.ron` file as the draft, read its tokens, set and reset tokens, generate a whole theme
+//! from a recipe, lint and save it.
 //! The panel's model is [`ThemePanel`]; the same resource backs the egui panel, so a human and an
 //! agent see one draft. Nothing here changes a running game's theme.
 
@@ -12,7 +13,8 @@ use regia_ecs::prelude::*;
 use regia_ui::theme_file::{Density, StyleRule};
 use serde_json::{Map, Value, json};
 
-use crate::theme_panel::{GROUPS, ImportItem, LintFinding, PanelError, StyleSelection, ThemePanel};
+use crate::theme_panel::{GROUPS, ImportItem, LintFinding, PanelError, StyleSelection, ThemePanel, to_hex};
+use crate::theme_recipe::ThemeRecipe;
 use crate::viewport_agent::Handler;
 
 /// The `density` parameter shared by the open and set methods.
@@ -470,6 +472,99 @@ fn theme_panel_save(world: &mut World, params: &Value) -> Result<Value, RpcError
     Ok(out)
 }
 
+/// A number parameter within `range`, or `default` when absent.
+fn recipe_number(params: &Value, key: &str, default: f32) -> Result<f32, RpcError> {
+    match params.get(key).filter(|v| !v.is_null()) {
+        None => Ok(default),
+        Some(v) => v.as_f64().map(|n| n as f32).ok_or_else(|| {
+            RpcError::new(
+                INVALID_PARAMS,
+                "theme_panel_invalid_recipe",
+                format!("`{key}` is a number"),
+                "contrast is 0 to 0.2; border_width 0 to 8; corner_radius 0 to 32",
+            )
+        }),
+    }
+}
+
+/// A `#rrggbb` color parameter.
+fn recipe_color(params: &Value, key: &str) -> Result<egui::Color32, RpcError> {
+    let invalid = |message: String| {
+        RpcError::new(
+            INVALID_PARAMS,
+            "theme_panel_invalid_recipe",
+            message,
+            "colors are `#rrggbb` text",
+        )
+    };
+    let text = params
+        .get(key)
+        .and_then(Value::as_str)
+        .ok_or_else(|| invalid(format!("`{key}` is a required `#rrggbb` color")))?;
+    crate::theme_recipe::parse_hex(text).map_err(|m| invalid(format!("`{key}`: {m}")))
+}
+
+/// `editor.theme_panel_generate`: builds the draft's color roles, border widths, corner radii and
+/// scheme from a recipe as one undo step, or with `dry_run` reports what it would give.
+fn theme_panel_generate(world: &mut World, params: &Value) -> Result<Value, RpcError> {
+    let defaults = ThemeRecipe::default();
+    let recipe = ThemeRecipe {
+        base: recipe_color(params, "base")?,
+        accent: recipe_color(params, "accent")?,
+        contrast: recipe_number(params, "contrast", defaults.contrast)?,
+        border_width: recipe_number(params, "border_width", defaults.border_width)?,
+        corner_radius: recipe_number(params, "corner_radius", defaults.corner_radius)?,
+    };
+    let keep: Vec<String> = match params.get("keep").filter(|v| !v.is_null()) {
+        None => Vec::new(),
+        Some(Value::Array(items)) => items
+            .iter()
+            .map(|v| v.as_str().map(str::to_owned))
+            .collect::<Option<_>>()
+            .ok_or_else(|| RpcError::invalid_params("`keep` is an array of token keys"))?,
+        Some(_) => return Err(RpcError::invalid_params("`keep` is an array of token keys")),
+    };
+    let dry_run = match params.get("dry_run") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(value)) => *value,
+        Some(_) => {
+            return Err(RpcError::new(
+                INVALID_PARAMS,
+                "theme_panel_invalid_recipe",
+                "`dry_run` is boolean",
+                "use true to preview or false to apply the recipe",
+            ));
+        }
+    };
+    let mut panel = world.get_resource_or_insert_with(ThemePanel::default);
+    if dry_run {
+        let mut probe = panel.clone();
+        for key in &keep {
+            probe.keep_token(key, true);
+        }
+        let preview = probe.recipe_preview(&recipe).map_err(rpc)?;
+        let mut out = summary(&panel);
+        out["dry_run"] = json!(true);
+        out["warnings"] = Value::Array(preview.findings.iter().map(finding_json).collect());
+        out["swatches"] = Value::Array(
+            preview
+                .swatches
+                .iter()
+                .map(|(label, fg, bg)| json!({ "label": label, "fg": to_hex(*fg), "bg": to_hex(*bg) }))
+                .collect(),
+        );
+        return Ok(out);
+    }
+    let report = panel.generate(&recipe, &keep).map_err(rpc)?;
+    panel.recipe = recipe;
+    let findings = panel.lint().map_err(rpc)?;
+    let mut out = summary(&panel);
+    out["generated"] = json!(report.generated);
+    out["kept"] = json!(report.kept);
+    out["warnings"] = Value::Array(findings.iter().map(finding_json).collect());
+    Ok(out)
+}
+
 /// The Theme panel methods.
 #[must_use]
 pub fn methods() -> Vec<(MethodSchema, Handler)> {
@@ -691,6 +786,66 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
             },
             theme_panel_save as Handler,
         ),
+        (
+            MethodSchema {
+                name: "editor.theme_panel_generate",
+                tool: "theme_panel_generate",
+                description: "Build the draft's color roles, border widths, corner radii and scheme from a \
+                    base color, an accent, a contrast step, a border width and a corner radius, as one undo \
+                    step. Generated foregrounds fit their contrast pairs in lightness, blending toward black \
+                    or white when gamut clipping prevents a pass. Tokens set by hand since the draft was \
+                    opened, and the ones in `keep`, keep their values and may still produce lint findings.",
+                params: &[
+                    ParamSchema {
+                        name: "base",
+                        kind: "string",
+                        required: true,
+                        description: "`#rrggbb`: the surface color; the other surfaces step from it.",
+                    },
+                    ParamSchema {
+                        name: "accent",
+                        kind: "string",
+                        required: true,
+                        description: "`#rrggbb`: the accent hue (its lightness is fitted).",
+                    },
+                    ParamSchema {
+                        name: "contrast",
+                        kind: "number",
+                        required: false,
+                        description: "OKLab lightness between surface levels, 0 to 0.2. Default 0.035.",
+                    },
+                    ParamSchema {
+                        name: "border_width",
+                        kind: "number",
+                        required: false,
+                        description: "border.width.hairline in UI px, 0 to 8. Default 1.",
+                    },
+                    ParamSchema {
+                        name: "corner_radius",
+                        kind: "number",
+                        required: false,
+                        description: "radius.md in UI px, 0 to 32. Default 8.",
+                    },
+                    ParamSchema {
+                        name: "keep",
+                        kind: "array",
+                        required: false,
+                        description: "Token keys to leave at their current values (added to the kept set).",
+                    },
+                    ParamSchema {
+                        name: "dry_run",
+                        kind: "boolean",
+                        required: false,
+                        description: "Report the swatches and lint of the result without changing the draft.",
+                    },
+                ],
+                result: "{ ...state summary, generated: [keys], kept: [keys], warnings: [lint findings] } \
+                    or with dry_run { ...state summary, dry_run, swatches: [{ label, fg, bg }], warnings }",
+                mutating: true,
+                permission: Permission::EditScene,
+            },
+            theme_panel_generate as Handler,
+        ),
     ]
 }
 
@@ -814,9 +969,68 @@ mod tests {
     }
 
     #[test]
+    fn generate_builds_a_lint_clean_theme_and_dry_run_changes_nothing() {
+        let mut app = world();
+        let w = app.world_mut();
+        let err =
+            theme_panel_generate(w, &json!({"base": "#202830", "accent": "#3d9df0"})).expect_err("no draft");
+        assert_eq!(code(&err), "theme_panel_no_draft");
+        theme_panel_open(w, &json!({"new": {"name": "gen", "extends": "regia-dark"}})).expect("open");
+        let revision = w.resource::<ThemePanel>().revision();
+        let dry = theme_panel_generate(
+            w,
+            &json!({"base": "#f4f1e8", "accent": "#8cd8ff", "dry_run": true}),
+        )
+        .expect("dry run");
+        assert_eq!(dry["dry_run"], true);
+        assert_eq!(dry["warnings"], json!([]));
+        assert_eq!(dry["swatches"].as_array().map(Vec::len), Some(7));
+        assert_eq!(
+            w.resource::<ThemePanel>().revision(),
+            revision,
+            "a dry run changes nothing"
+        );
+        let out = theme_panel_generate(
+            w,
+            &json!({"base": "#f4f1e8", "accent": "#8cd8ff", "corner_radius": 4, "keep": ["radius.lg"]}),
+        )
+        .expect("generate");
+        assert_eq!(out["warnings"], json!([]));
+        assert_eq!(out["kept"], json!(["radius.lg"]));
+        assert!(out["revision"].as_u64() > Some(revision));
+        let lint = theme_panel_lint(w, &json!({})).expect("lint");
+        assert_eq!(lint["clean"], true);
+        for bad in [
+            json!({"base": "navy", "accent": "#3d9df0"}),
+            json!({"accent": "#3d9df0"}),
+            json!({"base": "#000000", "accent": "#3d9df0", "border_width": 9}),
+            json!({"base": "#000000", "accent": "#3d9df0", "contrast": "high"}),
+        ] {
+            let err = theme_panel_generate(w, &bad).expect_err("invalid");
+            assert_eq!(code(&err), "theme_panel_invalid_recipe", "{bad}");
+        }
+    }
+
+    #[test]
+    fn generate_refuses_a_wrong_typed_dry_run_without_editing() {
+        let mut app = world();
+        let w = app.world_mut();
+        theme_panel_open(w, &json!({"new":{"name":"dry-run","extends":"regia-dark"}})).expect("open");
+        let before = w.resource::<ThemePanel>().to_ron().expect("before");
+        let revision = w.resource::<ThemePanel>().revision();
+        for value in [json!("true"), json!(1), json!([]), json!({})] {
+            let err = theme_panel_generate(w, &json!({"base":"#202830","accent":"#3d9df0","dry_run":value}))
+                .expect_err("dry_run must be boolean");
+            assert_eq!(code(&err), "theme_panel_invalid_recipe");
+            assert_eq!(w.resource::<ThemePanel>().revision(), revision);
+            assert_eq!(w.resource::<ThemePanel>().to_ron().expect("unchanged"), before);
+        }
+    }
+
+    #[test]
     fn every_method_has_a_schema_and_valid_error_codes() {
         let methods = methods();
-        assert_eq!(methods.len(), 6);
+        assert_eq!(methods.len(), 7);
         for (schema, _) in &methods {
             assert!(schema.name.starts_with("editor.theme_panel_"));
             assert_eq!(schema.mutating, schema.permission != Permission::Read);
@@ -832,6 +1046,7 @@ mod tests {
             "theme_panel_invalid_name",
             "theme_panel_unknown_token",
             "theme_panel_no_path",
+            "theme_panel_invalid_recipe",
         ] {
             assert!(
                 c.bytes()
@@ -1147,6 +1362,40 @@ mod tests {
         );
     }
 
+    /// `group` and `limit` limit the token page the same way `filter` does
+    /// (`book/agents/ui-theme-panel.md`). A key they hide is still that token.
+    /// A key that is not a token still answers `theme_panel_binding_theme_token`
+    /// when a filter and a group are set.
+    #[test]
+    fn theme_panel_state_binding_is_independent_of_group_and_limit() {
+        let mut app = open_child("binding-group");
+        let w = app.world_mut();
+        theme_panel_set(w, &json!({"tokens":{"color.accent":"#ff00aa"}})).expect("set accent");
+        let state = theme_panel_state(w, &json!({"binding":"color.accent","group":"Motion","limit":1}))
+            .expect("a token outside the group page is still a known binding");
+        let tokens = state["tokens"].as_array().expect("tokens");
+        assert!(tokens.len() <= 1, "limit still caps the token page");
+        assert!(
+            tokens.iter().all(|row| row["group"] == "Motion"),
+            "group still limits the token page: {tokens:?}"
+        );
+        assert!(
+            tokens.iter().all(|row| row["key"] != "color.accent"),
+            "color.accent is not a Motion token"
+        );
+        let text = state["binding"].as_str().expect("binding text");
+        assert!(
+            text.to_ascii_lowercase().contains("ff00aa"),
+            "binding preview is `{text}`"
+        );
+        let missing = theme_panel_state(
+            w,
+            &json!({"binding":"color.not-a-real-token","filter":"motion","group":"Color"}),
+        )
+        .expect_err("unknown key");
+        assert_eq!(code(&missing), "theme_panel_binding_theme_token");
+    }
+
     #[test]
     fn theme_panel_palette_import_copies_gizmo_colors() {
         palette_import_gap();
@@ -1231,6 +1480,58 @@ mod dispatcher_tests {
                 "editor.theme_panel_open",
                 json!({"new":{"name":"dispatch","extends":"regia-dark"}}),
             );
+            let before = call("editor.theme_panel_state", json!({}));
+            let dry = call(
+                "editor.theme_panel_generate",
+                json!({"base":"#c01010","accent":"#8cd8ff","dry_run":true}),
+            );
+            assert_eq!(dry["dry_run"], true);
+            assert_eq!(dry["warnings"], json!([]));
+            assert_eq!(call("editor.theme_panel_state", json!({})), before);
+            let generated = call(
+                "editor.theme_panel_generate",
+                json!({"base":"#c01010","accent":"#8cd8ff"}),
+            );
+            assert_eq!(generated["warnings"], json!([]));
+            assert_eq!(
+                generated["generated"].as_array().expect("generated keys").len(),
+                crate::theme_recipe::RECIPE_KEYS.len()
+            );
+            let generated_preview = call("editor.theme_panel_state", json!({"preview":true}));
+            assert_eq!(generated_preview["preview"]["mime"], "image/png");
+            assert!(generated_preview["preview"]["width"].as_u64().expect("width") > 0);
+            assert!(generated_preview["preview"]["height"].as_u64().expect("height") > 0);
+            assert!(
+                !generated_preview["preview"]["png_base64"]
+                    .as_str()
+                    .expect("PNG")
+                    .is_empty()
+            );
+            call("editor.theme_panel_set", json!({"history":"undo"}));
+            assert_eq!(
+                call("editor.theme_panel_state", json!({}))["tokens"],
+                before["tokens"]
+            );
+            call("editor.theme_panel_set", json!({"history":"redo"}));
+            assert_eq!(
+                call("editor.theme_panel_state", json!({}))["tokens"],
+                generated_preview["tokens"]
+            );
+            let generated_path = dir.join("generated.theme.ron");
+            call("editor.theme_panel_save", json!({"path":generated_path}));
+            call("editor.theme_panel_open", json!({"path":generated_path}));
+            let reopened = call("editor.theme_panel_state", json!({}));
+            assert_eq!(reopened["tokens"], generated_preview["tokens"]);
+            assert_eq!(call("editor.theme_panel_lint", json!({}))["findings"], json!([]));
+            if keep_evidence {
+                let tmp = dir.join("generated-preview.json.tmp");
+                std::fs::write(
+                    &tmp,
+                    serde_json::to_vec_pretty(&generated_preview).expect("response"),
+                )
+                .expect("write generated preview");
+                std::fs::rename(&tmp, dir.join("generated-preview.json")).expect("publish preview");
+            }
             call(
                 "editor.theme_panel_set",
                 json!({"variations":{"Button.alert":{"extends":"Button","props":{"background":"#ca1234"}}},"selection":{"type":"Button.alert","state":"normal"}}),

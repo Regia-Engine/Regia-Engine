@@ -9,20 +9,24 @@
 //!   widths and sort in the per-user view state `.regia/outliner_view.ron`.
 //! - Row colors: a user color per entity (editor-only, the same view state, keyed by entity guid),
 //!   one of the theme's palette tokens ([`ROW_COLORS`]), tinting the row.
-//! - Sort: by name (the default) or by creation order. Creation order is entity id order (the
-//!   allocator's generation, then index): a freshly opened level's entities in the order the loader
-//!   spawned them, then the entities made in this session in the order they were made. A level file
-//!   lists its entities by guid and stores no creation stamp, so the order of entities made in an
-//!   earlier session is not kept across a save and reload.
+//! - Sort: by name (the default) or by creation order. Creation order is the saved
+//!   [`CreationOrdinal`] first (scene format v16, ADR-12507), then entity id order (the
+//!   allocator's generation, then index) for the entities that have none yet: the ones made in this
+//!   session in the order they were made, or a level saved before v16 in the order the loader
+//!   spawned it. A save stamps every entity of the level that has no ordinal
+//!   ([`stamp_creation_ordinals`]), numbered after the level's highest one in that order, so the
+//!   order is kept across a save and reload.
 //! - Tags: "Add tag to selection…" and "Remove tag" act on every selected entity as one undo step.
 //! - Unique name: the context toggle adds the saved [`regia_scene::unique_name::UniqueName`]
 //!   marker; a second marked entity with the same name is refused (`unique_name_taken`) on toggle
 //!   and rename, and a new copy (duplicate, paste) is given the next free name in the same undo step.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use regia_ecs::prelude::*;
+use regia_scene::components::CreationOrdinal;
+use regia_scene::level::{LevelId, LevelMember};
 use regia_scene::prelude::{EntityGuid, Name};
 use regia_scene::unique_name::UniqueName;
 use serde::{Deserialize, Serialize};
@@ -122,6 +126,10 @@ pub enum RowSort {
     Name,
     /// By creation order (spawn order; see the module docs).
     Creation,
+    /// By hierarchy order: each parent's children in their saved sibling order (the order UI
+    /// layout and equal-depth 2D drawing follow), top-level rows in creation order. Rows can be
+    /// reordered by dropping between them and with the move keys only in this order.
+    Hierarchy,
 }
 
 /// One tree instance's columns.
@@ -459,10 +467,7 @@ pub fn cell_text(world: &World, entity: Entity, column: Column) -> String {
             }
             "0".to_string()
         }
-        Column::PrefabSource => world
-            .get::<regia_scene::prefab::PrefabInstance>(entity)
-            .map(|instance| instance.prefab_guid().to_string())
-            .unwrap_or_default(),
+        Column::PrefabSource => crate::outliner_prefab_source::source_cell(world, entity),
         Column::Tags => tags_of(world, entity).join(", "),
         Column::VisibleLocked => {
             let visible = crate::viewport_ops::is_visible(world, entity);
@@ -628,7 +633,9 @@ pub fn badges(world: &World, entity: Entity) -> Vec<Badge> {
     if world.get::<regia_script_lua::LuaComponent>(entity).is_some() {
         out.push(Badge::Script);
     }
-    if world.get::<regia_ai::LogicGraph>(entity).is_some() {
+    // The edit world holds the authored reference; the compiled graph exists only once a play
+    // session or the logic plugin attached it.
+    if world.get::<regia_ai::LogicGraph>(entity).is_some() || logic_ref_path(world, entity).is_some() {
         out.push(Badge::LogicGraph);
     }
     if world
@@ -644,6 +651,47 @@ pub fn badges(world: &World, entity: Entity) -> Vec<Badge> {
         out.push(Badge::UniqueName);
     }
     out
+}
+
+/// The `.logic.ron` an entity's [`regia_ai::logic::LogicGraphRef`] names, as authored (`None`: no
+/// reference, or one that names no file).
+#[must_use]
+pub fn logic_ref_path(world: &World, entity: Entity) -> Option<&str> {
+    world
+        .get::<regia_ai::logic::LogicGraphRef>(entity)
+        .map(|reference| reference.graph.trim())
+        .filter(|graph| !graph.is_empty())
+}
+
+/// The file of `entity`'s logic-graph reference under the open project (or the root the logic
+/// plugin resolves references under).
+fn logic_ref_file(world: &World, entity: Entity) -> Result<Option<PathBuf>, BadgeError> {
+    let Some(reference) = world.get::<regia_ai::logic::LogicGraphRef>(entity) else {
+        return Ok(None);
+    };
+    if reference.graph.trim().is_empty() {
+        return Ok(None);
+    }
+    let root = crate::vcs::project_root(world)
+        .or_else(|| {
+            world
+                .get_resource::<regia_ai::logic::LogicGraphRefLoads>()
+                .and_then(|loads| loads.root.clone())
+        })
+        .ok_or_else(|| {
+            BadgeError::new(
+                "logic_graph_unreadable",
+                format!("no project is open to resolve `{}` under", reference.graph),
+                "open the project that holds the graph file",
+            )
+        })?;
+    reference.file(&root).map(Some).map_err(|e| {
+        BadgeError::new(
+            "logic_graph_unreadable",
+            e.to_string(),
+            "the reference names a project-relative .logic.ron (Inspector: Logic Graph Ref)",
+        )
+    })
 }
 
 /// What a sequence badge does: selects the entity and brings the Sequence Curves panel forward.
@@ -675,7 +723,8 @@ pub enum BadgeOpened {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BadgeError {
     /// `no_script`, `no_logic_graph`, `no_sequence`, `script_path_unknown`, `no_code_editor`,
-    /// `code_editor_failed`, `logic_graph_unsaved` or `badge_not_openable`.
+    /// `code_editor_failed`, `logic_graph_unsaved`, `logic_graph_unreadable` or
+    /// `badge_not_openable`.
     pub code: &'static str,
     /// What happened.
     pub message: String,
@@ -854,10 +903,15 @@ pub fn open_badge(
                 world,
                 crate::editor_layout::LayoutRequest::Open(crate::shell::Panel::LogicGraph),
             );
-            let def = world
-                .get::<regia_ai::LogicGraph>(entity)
-                .map(|graph| graph.def().clone())
-                .ok_or_else(|| BadgeError::new("no_logic_graph", "the graph left the entity", ""))?;
+            // An authored reference opens its file, so the panel's Save writes the graph back; a
+            // compiled graph without one opens as an unsaved document.
+            let file = logic_ref_file(world, entity)?;
+            let def = match file {
+                Some(_) => None,
+                None => world
+                    .get::<regia_ai::LogicGraph>(entity)
+                    .map(|graph| graph.def().clone()),
+            };
             let mut editor =
                 world.get_resource_or_insert_with(crate::logic_graph_editor::LogicEditor::default);
             if editor.has_unsaved_work() {
@@ -867,7 +921,19 @@ pub fn open_badge(
                     "save or discard them (editor.logic_open discards), then open the badge again",
                 ));
             }
-            editor.open_def(&def);
+            match (file, def) {
+                (Some(file), _) => editor.open(&file).map_err(|message| {
+                    BadgeError::new(
+                        "logic_graph_unreadable",
+                        message,
+                        "check that the referenced .logic.ron exists and parses",
+                    )
+                })?,
+                (None, Some(def)) => editor.open_def(&def),
+                (None, None) => {
+                    return Err(BadgeError::new("no_logic_graph", "the graph left the entity", ""));
+                }
+            }
             Ok(BadgeOpened::Panel("logic_graph"))
         }
         Badge::Script => {
@@ -1164,6 +1230,14 @@ pub fn header(ui: &mut egui::Ui, world: &mut World) {
                     "Sort by creation order"
                 ),
             );
+            ui.radio_value(
+                &mut next.sort,
+                RowSort::Hierarchy,
+                tr!(
+                    "ed-outliner-columns-sort-by-hierarchy-order",
+                    "Sort by hierarchy order"
+                ),
+            );
         });
         for column in &next.shown {
             if *column != Column::VisibleLocked {
@@ -1267,13 +1341,46 @@ pub fn draw_row_extras(ui: &mut egui::Ui, world: &World, entity: Entity) {
             )
             .small()
         } else {
-            egui::RichText::new(text).weak()
+            egui::RichText::new(text.clone()).weak()
         };
-        ui.add_sized(
-            [columns.width(column), ui.spacing().interact_size.y],
-            egui::Label::new(label).truncate(),
-        );
+        // A cell with a hover is focusable (Tab) and shows the same text while focused, so the
+        // hover is not pointer-only; the shell's focus ring marks the focused cell.
+        let hoverable = cell_has_hover(column) && !text.is_empty();
+        let mut cell = egui::Label::new(label).truncate();
+        if hoverable {
+            cell = cell.sense(egui::Sense::focusable_noninteractive());
+        }
+        let response = ui.add_sized([columns.width(column), ui.spacing().interact_size.y], cell);
+        let focused = hoverable && response.has_focus();
+        // The hover is built only while the pointer rests on the cell or the cell has focus.
+        if (response.hovered() || focused)
+            && let Some(hover) = cell_hover(world, entity, column, &text)
+        {
+            if response.hovered() {
+                response.on_hover_text(hover);
+            } else {
+                response.show_tooltip_text(hover);
+            }
+        }
     }
+}
+
+/// The hover text of one cell of `entity`'s row (`text` is the cell's text): the Prefab source
+/// cell gives the prefab file's project path and id; the Revision cell gives the state of the file
+/// the row is saved in and, for a prefab instance, the state of the prefab asset. `None` for the
+/// other columns.
+#[must_use]
+pub fn cell_hover(world: &World, entity: Entity, column: Column, text: &str) -> Option<String> {
+    match column {
+        Column::PrefabSource => crate::outliner_prefab_source::source_hover(world, entity),
+        Column::Revision => crate::outliner_prefab_source::revision_hover(world, entity, text),
+        _ => None,
+    }
+}
+
+/// Whether [`cell_hover`] can give `column` a hover (its non-empty cells take keyboard focus).
+fn cell_has_hover(column: Column) -> bool {
+    matches!(column, Column::PrefabSource | Column::Revision)
 }
 
 /// Whether the eye and lock buttons are shown (the Visible/Locked column).
@@ -1290,12 +1397,38 @@ pub fn shows_visible_locked(world: &World) -> bool {
 /// asks for it.
 #[must_use]
 pub fn sort_by_creation(world: &World) -> bool {
-    current_view_state(world).is_some_and(|state| {
+    row_sort(world) == RowSort::Creation
+}
+
+/// The main tree's row order.
+#[must_use]
+pub fn row_sort(world: &World) -> RowSort {
+    current_view_state(world).map_or(RowSort::Name, |state| {
         state
             .columns_ref(crate::panel_instances::outliner_tree(world))
             .sort
-            == RowSort::Creation
     })
+}
+
+/// Re-sorts a hierarchy tree into hierarchy order: each node's children by their place in the
+/// parent's `Children`, the top-level rows by creation order.
+pub fn sort_tree_by_hierarchy(world: &World, nodes: &mut [crate::outliner::HierarchyNode]) {
+    nodes.sort_by_key(|n| creation_key(n.entity));
+    fn children_in_order(world: &World, node: &mut crate::outliner::HierarchyNode) {
+        if let Some(children) = world.get::<Children>(node.entity) {
+            let order: &[Entity] = children;
+            let place: std::collections::HashMap<Entity, usize> =
+                order.iter().enumerate().map(|(i, e)| (*e, i)).collect();
+            node.children
+                .sort_by_key(|c| place.get(&c.entity).copied().unwrap_or(usize::MAX));
+        }
+        for child in &mut node.children {
+            children_in_order(world, child);
+        }
+    }
+    for node in nodes {
+        children_in_order(world, node);
+    }
 }
 
 /// The creation-order key of an entity: its generation, then its index (`Entity::to_bits` does not
@@ -1305,13 +1438,69 @@ pub fn creation_key(entity: Entity) -> (u32, u32) {
     (entity.generation().to_bits(), entity.index_u32())
 }
 
-/// Re-sorts a hierarchy tree's siblings by creation order: entity id order (generation, then
-/// index), the allocator's spawn order.
-pub fn sort_tree_by_creation(nodes: &mut [crate::outliner::HierarchyNode]) {
-    nodes.sort_by_key(|n| creation_key(n.entity));
+/// The creation-order sort key of an entity: a saved [`CreationOrdinal`] first (lower is older),
+/// then the entities without one by [`creation_key`].
+#[must_use]
+pub fn creation_sort_key(world: &World, entity: Entity) -> (bool, u64, (u32, u32)) {
+    let ordinal = world.get::<CreationOrdinal>(entity).map(|o| o.0);
+    (ordinal.is_none(), ordinal.unwrap_or(0), creation_key(entity))
+}
+
+/// Re-sorts a hierarchy tree's siblings by creation order ([`creation_sort_key`]).
+pub fn sort_tree_by_creation(world: &World, nodes: &mut [crate::outliner::HierarchyNode]) {
+    nodes.sort_by_key(|n| creation_sort_key(world, n.entity));
     for node in nodes {
-        sort_tree_by_creation(&mut node.children);
+        sort_tree_by_creation(world, &mut node.children);
     }
+}
+
+/// Guids of `level` members that have no [`CreationOrdinal`] yet.
+///
+/// [`stamp_creation_ordinals`] inserts one on each of these. A tracked directory save
+/// captures its dirty set before that stamp, so the caller adds these guids or the new
+/// ordinal never reaches the entity file.
+pub(crate) fn guids_missing_creation_ordinal(
+    world: &mut World,
+    level: LevelId,
+) -> BTreeSet<regia_core::id::Guid> {
+    let member = LevelMember::from_level(level);
+    let mut guids = BTreeSet::new();
+    let mut query = world.query::<(&LevelMember, Option<&CreationOrdinal>, Option<&EntityGuid>)>();
+    for (of, ordinal, guid) in query.iter(world) {
+        if *of != member || ordinal.is_some() {
+            continue;
+        }
+        if let Some(guid) = guid {
+            guids.insert(guid.0);
+        }
+    }
+    guids
+}
+
+/// Gives every entity of `level` that has no [`CreationOrdinal`] the next one after the level's
+/// highest, in [`creation_key`] order, so a save keeps the creation-order sort. Entities that
+/// already have one keep it. Returns how many were stamped.
+pub fn stamp_creation_ordinals(world: &mut World, level: LevelId) -> usize {
+    let member = LevelMember::from_level(level);
+    let mut next = 0u64;
+    let mut unstamped = Vec::new();
+    let mut query = world.query::<(Entity, &LevelMember, Option<&CreationOrdinal>)>();
+    for (entity, of, ordinal) in query.iter(world) {
+        if *of != member {
+            continue;
+        }
+        match ordinal {
+            Some(ordinal) => next = next.max(ordinal.0.saturating_add(1)),
+            None => unstamped.push(entity),
+        }
+    }
+    unstamped.sort_by_key(|entity| creation_key(*entity));
+    for (offset, entity) in (0u64..).zip(&unstamped) {
+        world
+            .entity_mut(*entity)
+            .insert(CreationOrdinal(next.saturating_add(offset)));
+    }
+    unstamped.len()
 }
 
 /// The context-menu entries of a row: Add tag to selection…, Remove tag ▸, Unique name, Change
@@ -1508,7 +1697,7 @@ fn columns_json(columns: &ColumnSet) -> serde_json::Value {
     serde_json::json!({
         "shown": columns.shown.iter().map(|c| c.name()).collect::<Vec<_>>(),
         "widths": Column::ALL.iter().map(|c| (c.name().to_string(), serde_json::json!(columns.width(*c)))).collect::<serde_json::Map<_, _>>(),
-        "sort": match columns.sort { RowSort::Name => "name", RowSort::Creation => "creation" },
+        "sort": match columns.sort { RowSort::Name => "name", RowSort::Creation => "creation", RowSort::Hierarchy => "hierarchy" },
     })
 }
 
@@ -1570,11 +1759,12 @@ fn outliner_columns_method(
         columns.sort = match sort.as_str() {
             Some("name") => RowSort::Name,
             Some("creation") => RowSort::Creation,
+            Some("hierarchy") => RowSort::Hierarchy,
             _ => {
                 return Err(lane_error(
                     "unknown_sort",
-                    "`sort` must be name or creation",
-                    "sort: name or creation",
+                    "`sort` must be name, creation or hierarchy",
+                    "sort: name, creation or hierarchy",
                 ));
             }
         };
@@ -1589,7 +1779,8 @@ fn outliner_columns_method(
 }
 
 /// The reply of `editor.outliner_columns` and `editor.outliner_view`: the tree's columns, with
-/// `entity` that row's cells and badges, the view file and why it is not saved (if it is not).
+/// `entity` that row's cells, badges and cell hovers, the view file and why it is not saved (if it
+/// is not).
 fn columns_reply(
     world: &mut World,
     tree: &str,
@@ -1621,6 +1812,14 @@ fn columns_reply(
             .into();
         reply["badges"] =
             serde_json::json!(badges(world, entity).iter().map(|b| b.name()).collect::<Vec<_>>());
+        reply["hovers"] = row_cells(world, entity, columns)
+            .into_iter()
+            .filter_map(|(c, text)| {
+                cell_hover(world, entity, c, &text)
+                    .map(|hover| (c.name().to_string(), serde_json::json!(hover)))
+            })
+            .collect::<serde_json::Map<_, _>>()
+            .into();
     }
     let state = current_view_state(world);
     reply["file"] = serde_json::json!(
@@ -1829,10 +2028,10 @@ pub fn methods() -> Vec<(regia_agent::schema::MethodSchema, crate::viewport_agen
                 name: "editor.outliner_columns",
                 tool: "outliner_columns",
                 description: "Change the Outliner's columns per tree instance (type, layer, prefab_source, tags, \
-                    visible_locked, revision), their widths and the row sort (name or creation order). `set`, \
+                    visible_locked, revision), their widths and the row sort (name, creation, or hierarchy order). `set`, \
                     `widths` and `sort` write the per-user view file .regia/outliner_view.ron (never the level; \
                     a view file that does not parse is left as it is and `file_error` says why). With `entity`, \
-                    that row's cells and badges. To read without writing, use editor.outliner_view.",
+                    that row's cells, badges and cell hovers. To read without writing, use editor.outliner_view.",
                 params: &[
                     ParamSchema {
                         name: "set",
@@ -1850,7 +2049,7 @@ pub fn methods() -> Vec<(regia_agent::schema::MethodSchema, crate::viewport_agen
                         name: "sort",
                         kind: "string",
                         required: false,
-                        description: "name or creation.",
+                        description: "name, creation, or hierarchy.",
                     },
                     ParamSchema {
                         name: "tree",
@@ -1862,10 +2061,10 @@ pub fn methods() -> Vec<(regia_agent::schema::MethodSchema, crate::viewport_agen
                         name: "entity",
                         kind: "integer",
                         required: false,
-                        description: "An entity id: return its row's cells and badges.",
+                        description: "An entity id: return its row's cells, badges and cell hovers.",
                     },
                 ],
-                result: "{ tree, shown, widths, sort, cells?, badges?, file, file_error }",
+                result: "{ tree, shown, widths, sort, cells?, badges?, hovers?, file, file_error }",
                 mutating: true,
                 permission: Permission::EditScene,
             },
@@ -1908,7 +2107,7 @@ pub fn methods() -> Vec<(regia_agent::schema::MethodSchema, crate::viewport_agen
                 name: "editor.outliner_view",
                 tool: "outliner_view",
                 description: "Read the Outliner's columns of a tree instance, their widths and the row sort, and with \
-                    `entity` that row's cells and badges. Writes nothing (change columns with \
+                    `entity` that row's cells, badges and cell hovers. Writes nothing (change columns with \
                     editor.outliner_columns).",
                 params: &[
                     ParamSchema {
@@ -1921,10 +2120,10 @@ pub fn methods() -> Vec<(regia_agent::schema::MethodSchema, crate::viewport_agen
                         name: "entity",
                         kind: "integer",
                         required: false,
-                        description: "An entity id: return its row's cells and badges.",
+                        description: "An entity id: return its row's cells, badges and cell hovers.",
                     },
                 ],
-                result: "{ tree, shown, widths, sort, cells?, badges?, file, file_error }",
+                result: "{ tree, shown, widths, sort, cells?, badges?, hovers?, file, file_error }",
                 mutating: false,
                 permission: Permission::Read,
             },
@@ -1954,7 +2153,8 @@ pub fn methods() -> Vec<(regia_agent::schema::MethodSchema, crate::viewport_agen
                 tool: "open_badge",
                 description: "What clicking one of an Outliner row's badges does: select the entity, then bring \
                     forward the Sequence Curves panel (`sequence`), show the entity's graph in the Logic Graph \
-                    panel (`logic_graph`; refused while that panel holds unsaved edits), or open the declaration \
+                    panel (`logic_graph`: the .logic.ron its LogicGraphRef names, else its compiled graph; \
+                    refused while that panel holds unsaved edits), or open the declaration \
                     of its script component in the configured code editor (`script`; needs the declaring mod's \
                     folder under the project's mods/). The panels come forward next frame.",
                 params: &[
@@ -1995,6 +2195,240 @@ mod tests {
         let mut app = regia_app::App::new();
         app.add_plugins(regia_scene::ScenePlugin);
         app
+    }
+
+    /// A project with `assets/prefabs/door.prefab.ron` whose `.meta` id is `id`.
+    fn project_with_prefab(tag: &str, id: regia_core::id::Guid) -> PathBuf {
+        let root = regia_test_utils::unique_temp_dir(tag);
+        let prefab = root.join("assets/prefabs/door.prefab.ron");
+        std::fs::create_dir_all(prefab.parent().expect("parent")).expect("dirs");
+        std::fs::write(&prefab, "()").expect("prefab");
+        let meta = regia_asset::MetaSidecar::new("prefab_ron", regia_asset::AssetId(id));
+        std::fs::write(
+            regia_asset::meta_path_for(&prefab),
+            meta.to_ron_string().expect("meta"),
+        )
+        .expect("meta");
+        root
+    }
+
+    /// P-094: the Prefab source cell names the prefab file, not its id; the Revision cell keeps the
+    /// level's state and its hover adds the prefab asset's state (`editor.outliner_view` `hovers`).
+    #[test]
+    fn parity_14_p094() {
+        let mut app = app();
+        let world = app.world_mut();
+        let id = regia_core::id::Guid::from_u128(0x5eed_0000_0000_4000_8000_0000_0000_0094);
+        let root = project_with_prefab("parity-14-p094", id);
+        world.insert_resource(crate::agent_ext::EditorProject {
+            root: Some(root.clone()),
+        });
+        let door = world
+            .spawn((
+                Name::new("Door"),
+                EntityGuid::new_random(),
+                regia_scene::prefab::PrefabInstance {
+                    prefab: id.as_u128(),
+                    ..Default::default()
+                },
+            ))
+            .id();
+        assert_eq!(
+            cell_text(world, door, Column::PrefabSource),
+            "door.prefab.ron",
+            "the cell names the prefab file"
+        );
+        fn level_modified(_: &World, _: Entity) -> Option<String> {
+            Some("modified".into())
+        }
+        world.insert_resource(RevisionColumn(Some(level_modified)));
+        let mut states = std::collections::BTreeMap::new();
+        states.insert("assets/prefabs/door.prefab.ron".to_string(), "added".to_string());
+        world.insert_resource(crate::content_actions::AssetRevisionStates(states));
+        assert_eq!(
+            cell_text(world, door, Column::Revision),
+            "modified",
+            "the level's state"
+        );
+        let mut columns = ColumnSet::default();
+        columns.set_shown(Column::PrefabSource, true);
+        columns.set_shown(Column::Revision, true);
+        let reply = columns_reply(
+            world,
+            MAIN_TREE,
+            &columns,
+            &serde_json::json!({ "entity": door.to_bits() }),
+        )
+        .expect("reply");
+        let source = reply["hovers"]["prefab_source"].as_str().unwrap_or_default();
+        assert!(
+            source.contains("assets/prefabs/door.prefab.ron") && source.contains(&id.to_string()),
+            "the source hover gives the path and id: {reply}"
+        );
+        let revision = reply["hovers"]["revision"].as_str().unwrap_or_default();
+        assert!(
+            revision.contains("modified") && revision.contains("door.prefab.ron: added"),
+            "the revision hover gives the level's and the prefab's states: {reply}"
+        );
+        // An id no file has falls back to the id itself.
+        let stray = regia_core::id::Guid::from_u128(0x5eed_0000_0000_4000_8000_0000_0000_9999);
+        let other = world
+            .spawn(regia_scene::prefab::PrefabInstance {
+                prefab: stray.as_u128(),
+                ..Default::default()
+            })
+            .id();
+        assert_eq!(cell_text(world, other, Column::PrefabSource), stray.to_string());
+        // Drawing rows again reads no files: the map is built once per index generation.
+        let walks = crate::outliner_prefab_source::walks(&root);
+        for _ in 0..5 {
+            let _ = cell_text(world, door, Column::PrefabSource);
+            let _ = cell_text(world, other, Column::PrefabSource);
+        }
+        assert_eq!(crate::outliner_prefab_source::walks(&root), walks);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Every text a frame painted, tooltips included.
+    fn painted_texts(shapes: &[egui::epaint::ClippedShape]) -> Vec<String> {
+        fn walk(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(text) => out.push(text.galley.text().to_owned()),
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| walk(s, out)),
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for clipped in shapes {
+            walk(&clipped.shape, &mut out);
+        }
+        out
+    }
+
+    /// P-094 keyboard path: Tab focuses the Prefab source cell and its hover (path and id) shows
+    /// with no pointer on screen; a row whose cell is empty adds no Tab stop.
+    #[test]
+    fn parity_14_p094_hover_follows_keyboard_focus() {
+        let mut app = app();
+        let world = app.world_mut();
+        let id = regia_core::id::Guid::from_u128(0x5eed_0000_0000_4000_8000_0000_0000_0095);
+        let root = project_with_prefab("parity-14-p094-focus", id);
+        world.insert_resource(crate::agent_ext::EditorProject {
+            root: Some(root.clone()),
+        });
+        let mut columns = ColumnSet::default();
+        columns.set_shown(Column::PrefabSource, true);
+        world.insert_resource(OutlinerViewState {
+            trees: BTreeMap::from([(MAIN_TREE.to_string(), columns)]),
+            root: Some(root.clone()),
+            ..Default::default()
+        });
+        let plain = world.spawn(Name::new("Plain")).id();
+        let door = world
+            .spawn((
+                Name::new("Door"),
+                EntityGuid::new_random(),
+                regia_scene::prefab::PrefabInstance {
+                    prefab: id.as_u128(),
+                    ..Default::default()
+                },
+            ))
+            .id();
+        let ctx = egui::Context::default();
+        let frame = |events: Vec<egui::Event>| {
+            let raw = egui::RawInput {
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(raw, |ui| {
+                draw_row_extras(ui, world, plain);
+                draw_row_extras(ui, world, door);
+            });
+            output.textures_delta.clear();
+            painted_texts(&output.shapes)
+        };
+        let path = "assets/prefabs/door.prefab.ron";
+        let idle = frame(Vec::new());
+        assert!(
+            !idle.iter().any(|t| t.contains(path)),
+            "no hover without pointer or focus: {idle:?}"
+        );
+        let tab = egui::Event::Key {
+            key: egui::Key::Tab,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let mut seen = frame(vec![tab]);
+        for _ in 0..3 {
+            seen.extend(frame(Vec::new()));
+        }
+        assert!(ctx.memory(|m| m.focused()).is_some(), "Tab focused a cell");
+        assert!(
+            seen.iter()
+                .any(|t| t.contains(path) && t.contains(&id.to_string())),
+            "the focused cell shows its hover: {seen:?}"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// P-107: an authored `LogicGraphRef` (the edit world never compiles a `LogicGraph`) shows the
+    /// logic-graph badge, and opening the badge opens the referenced `.logic.ron` with its path, so
+    /// the panel's Save writes it back.
+    #[test]
+    fn parity_14_p107() {
+        let mut app = app();
+        let world = app.world_mut();
+        let root = regia_test_utils::unique_temp_dir("parity-14-p107");
+        let file = root.join("assets/logic/gate.logic.ron");
+        std::fs::create_dir_all(file.parent().expect("parent")).expect("dirs");
+        let text = regia_ai::LogicGraphDef::default().to_ron().expect("graph text");
+        std::fs::write(&file, text).expect("graph");
+        world.insert_resource(crate::agent_ext::EditorProject {
+            root: Some(root.clone()),
+        });
+        world.insert_resource(crate::selection::Selection::default());
+        let gate = world
+            .spawn((
+                Name::new("Gate"),
+                EntityGuid::new_random(),
+                regia_ai::logic::LogicGraphRef::new("assets/logic/gate.logic.ron"),
+            ))
+            .id();
+        let bare = world
+            .spawn((
+                Name::new("Bare"),
+                EntityGuid::new_random(),
+                regia_ai::logic::LogicGraphRef::default(),
+            ))
+            .id();
+        assert_eq!(
+            badges(world, gate),
+            [Badge::LogicGraph],
+            "the reference shows the badge"
+        );
+        assert!(
+            badges(world, bare).is_empty(),
+            "a reference naming no file has no badge"
+        );
+        assert_eq!(
+            open_badge(world, gate, Badge::LogicGraph, false),
+            Ok(BadgeOpened::Panel("logic_graph"))
+        );
+        let editor = world.resource::<crate::logic_graph_editor::LogicEditor>();
+        assert_eq!(editor.path.as_deref(), Some(file.as_path()), "the file is open");
+        assert!(!editor.dirty(), "opening is not an edit");
+        // A reference to a file that is not there says why.
+        world.entity_mut(gate).insert(regia_ai::logic::LogicGraphRef::new(
+            "assets/logic/missing.logic.ron",
+        ));
+        world.insert_resource(crate::logic_graph_editor::LogicEditor::default());
+        assert_eq!(
+            open_badge(world, gate, Badge::LogicGraph, false).map_err(|e| e.code),
+            Err("logic_graph_unreadable")
+        );
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
@@ -2498,7 +2932,69 @@ mod tests {
             .filter(|n| n.entity == zed || n.entity == alpha)
             .collect();
         assert_eq!(tree.iter().map(|n| n.entity).collect::<Vec<_>>(), [alpha, zed]);
-        sort_tree_by_creation(&mut tree);
+        sort_tree_by_creation(world, &mut tree);
         assert_eq!(tree.iter().map(|n| n.entity).collect::<Vec<_>>(), [zed, alpha]);
+    }
+
+    #[test]
+    fn creation_ordinals_order_before_spawn_order_and_stamp_after_the_highest() {
+        let mut app = app();
+        let world = app.world_mut();
+        let level = LevelId(regia_core::id::Guid::from_u128(0xC0FFEE));
+        let member = LevelMember::from_level(level);
+        // Spawned in reverse of the saved order: a reloaded level's spawn order is not its
+        // creation order, the saved ordinals are.
+        let late = world
+            .spawn((
+                Name::new("Late"),
+                EntityGuid::new_random(),
+                member,
+                CreationOrdinal(7),
+            ))
+            .id();
+        let early = world
+            .spawn((
+                Name::new("Early"),
+                EntityGuid::new_random(),
+                member,
+                CreationOrdinal(3),
+            ))
+            .id();
+        let fresh_a = world
+            .spawn((Name::new("FreshA"), EntityGuid::new_random(), member))
+            .id();
+        let fresh_b = world
+            .spawn((Name::new("FreshB"), EntityGuid::new_random(), member))
+            .id();
+        let other = world
+            .spawn((
+                Name::new("Other"),
+                EntityGuid::new_random(),
+                LevelMember::from_level(LevelId(regia_core::id::Guid::from_u128(9))),
+            ))
+            .id();
+        let mut tree: Vec<crate::outliner::HierarchyNode> = crate::outliner::hierarchy_tree(world)
+            .into_iter()
+            .filter(|n| [late, early, fresh_a, fresh_b].contains(&n.entity))
+            .collect();
+        sort_tree_by_creation(world, &mut tree);
+        assert_eq!(
+            tree.iter().map(|n| n.entity).collect::<Vec<_>>(),
+            [early, late, fresh_a, fresh_b]
+        );
+        assert_eq!(stamp_creation_ordinals(world, level), 2);
+        assert_eq!(world.get::<CreationOrdinal>(fresh_a), Some(&CreationOrdinal(8)));
+        assert_eq!(world.get::<CreationOrdinal>(fresh_b), Some(&CreationOrdinal(9)));
+        assert_eq!(world.get::<CreationOrdinal>(early), Some(&CreationOrdinal(3)));
+        assert_eq!(
+            world.get::<CreationOrdinal>(other),
+            None,
+            "another level is not stamped"
+        );
+        assert_eq!(
+            stamp_creation_ordinals(world, level),
+            0,
+            "a second save stamps nothing"
+        );
     }
 }

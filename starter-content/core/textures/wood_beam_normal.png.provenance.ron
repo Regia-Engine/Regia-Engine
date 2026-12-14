@@ -1,0 +1,15 @@
+(
+    format_version: 1,
+    asset: "textures/wood_beam_normal.png",
+    origin: Generated(
+        generator: "regia_templates:texgen/wood_beam",
+        seed: 24071,
+        params_hash: "b3:1baf5d2a21f2fe540aafa728ccfd5ce7974c8c0ac8ec452390cbcbebe182385f",
+    ),
+    license: "CC0-1.0",
+    attribution_required: false,
+    attribution_text: None,
+    copyright_holder: Some("Sphenisca Regia LLC"),
+    created: "2026-12-02",
+    content_hash: "b3:88a9f00c1ceee27e417ce818a7b282da7f66a2572b521ce121a0b441584a4964",
+)

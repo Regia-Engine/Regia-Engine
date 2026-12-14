@@ -31,8 +31,11 @@ Errors are `invalid_params` with a lowercase `data.code` and a hint naming this 
 | `window` | The main window's scale, or `null` before its first frame: `scale_factor` (2 on a Retina display), `pixels_per_point` (the scale factor times the UI-scale preference), `size_px`, `size_points`, `scale_changes` (how often the scale factor changed, e.g. the window moved between displays of different scale). |
 
 Shortcut tables, the keymap file and every protocol field keep the `Ctrl+…` spelling (`Ctrl` means Cmd on macOS,
-as `KeyChord` always has): only what the editor draws changes. Quit and Close go through the window's close request,
-so unsaved changes ask first. Refusal: `os_unknown`.
+as `KeyChord` always has): only what the editor draws changes. Quit (including Dock Quit and logout via
+`applicationShouldTerminate:`) goes through the window's close request, so unsaved changes ask first; `Cmd+W` closes
+a focused floated panel or pinned Inspector OS window before closing the main editor; floated OS windows apply the
+same `Control+click` and `⌫` remaps; disabled native menu items appear grayed via `NSMenuItemValidation`; and
+binding a command to a macOS app chord reports a keymap conflict on macOS (ADR-13682). Refusal: `os_unknown`.
 
 ## Trackpad and wheel input (`editor.viewport_gesture`)
 

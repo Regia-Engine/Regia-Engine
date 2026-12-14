@@ -138,6 +138,10 @@ two-bone arm chains, IK hand effectors (`hand_l_ik`, `hand_r_ik`), an FK chest c
   hash. An entry made before another document was opened does nothing.
 - **Screenshot.** `editor.capture_panel { panel: "rig_graph", width?, height? }` renders the panel
   offscreen.
+- **Animation tools** (ADR-11447). A row above the panel holds the **Motion trail** box (the selected
+  control's tip joint traced over the clip the pose was seeded from, a dot per frame and a larger dot
+  per key), the tween slider and **Tween** button, and the selection sets. See
+  [Animator viewport tools](anim-viewport-tools.md).
 
 The panel's status line reports refusals by code: the loader's and compile codes above, and
 `rig_not_open`, `invalid_document` (also a rig that opened but does not compile against the preview
@@ -294,6 +298,67 @@ Params: `path` (save as; default where the document was opened). Writes the cano
 the format's writer, atomically; an unchanged document re-saves byte for byte. Returns `{ path, bytes,
 dirty }`.
 
+### Posing in the level viewport (ANI-05)
+
+Spec 104 § 7, ADR-13254. The Rig Graph's controls are pickable gizmos in the level viewport, the
+pose a drag or turn makes is one undo entry, and the result keys into a clip. The three methods
+below serve it headless; the viewport's drawing reads the same gizmo list.
+
+#### `riggraph.viewport`
+
+Params: `active` (turn the posing tool on or off), `rig_to_world` (where the rig stands in the
+level: a 4×4 matrix as 16 numbers, column-major; it must be finite and invertible). Returns
+`{ active, rig_to_world, gizmos }`, one gizmo per visible control (a control whose **Show** box is off
+is not listed) in document order: `{ control, position, rotation, shape, half_size, handle, selected,
+partner }`. `position` and `rotation` are level space (an IK control sits on its target);
+`shape` is `null`, `box`, `sphere`, `circle` or `arrow`; `half_size` is the pick bounds in level meters
+(a box's half edge, a sphere around every other shape; `size / 2`, an arrow's `size`, times the
+placement's largest scale); `handle` is the transform handle a selected control shows: `translate`
+(an IK effector in IK mode, a pole), `rotate` (an FK control) or `both` (an FK control that may also
+move its joint); `partner` marks the selected control's mirror partner. View state: no undo entry.
+
+#### `riggraph.pick`
+
+Params: `origin`, `direction` (a level-space ray; any non-zero length), `through` (pick-through),
+`select` (default `true`). Casts the ray at every visible control's pick bounds (a box against its
+rotated box, every other shape against its sphere) and returns `{ hits, picked, selected }`: `hits`
+nearest first `[{ control, distance }]` (distance to the bounds' entry in level meters, 0 from
+inside), `picked` the control the click takes (the nearest; with `through`, the hit behind the
+selected control, wrapping to the nearest), `selected` the selection afterwards. With `select` the
+pick becomes the selection; a miss leaves the selection as it was. View state: no undo entry.
+
+#### `riggraph.key`
+
+Params: `clip`, `time` (seconds, `0..=` the clip's duration), `controls` (control or joint names),
+`all`. Keys the working pose into clip `clip` of the Animation editor's preview rig at `time`.
+Defaults: the clip and time the working pose was seeded from (`riggraph.pose { op: "clip" }` or the
+panel's **Seed** button), else the Clip panel's clip and playhead. Which joints: by default each joint
+whose working-pose transform differs from the clip sampled there over the bind pose; with `controls`
+the joints those controls drive (an FK control's joint, an IK control's chain, a joint by name); with
+`all` every joint (`controls` and `all` together are refused). Each chosen joint gets a key on each
+channel whose value differs from the clip there (a static track becomes keyed, holding its old
+value at the clip's ends). Returns `{ clip, time, keys, pushed }`: `keys` one entry per joint that
+gained a key, `{ joint, translation, rotation, scale }` with `null` for a channel left alone;
+`pushed` is `false` when every chosen joint already matched (no undo entry). Otherwise one undo
+entry: `editor.undo` restores the whole clip. The Clip panel, motion trails and the Anim Graph
+preview read the keyed clip at once; the working pose and the document do not change.
+
+Keys live in the editor session's preview rig, as the Animation editor's tween keys do: the clip's
+source file is not rewritten.
+
+Example, after `riggraph.open` and `riggraph.pose { "op": "clip", "clip": "Walk", "time": 0.3 }`:
+
+```
+riggraph.viewport { "active": true }
+  -> gizmos: hand_l_ik box translate, hand_r_ik box translate, chest_fk circle rotate
+riggraph.pick { "origin": [0.2, 1.0, 2.0], "direction": [0, 0, -1] }
+  -> picked "hand_l_ik", selected "hand_l_ik"
+riggraph.solve { "control": "hand_l_ik", "translation": [0.25, 1.15, -0.1] }
+riggraph.key {}
+  -> clip "Walk", time 0.3, keys for upperarm_l, forearm_l, hand_l, pushed true
+editor.undo {}        (puts Walk back as it was)
+```
+
 ### Agent error codes
 
 Every refusal is `F0002` with `data.reason` set to one of these (lowercase ascii, `_`). The format's
@@ -319,6 +384,8 @@ codes keep the meaning of the [Error codes](#error-codes) table above.
 | `open_failed` | the file cannot be read |
 | `save_failed` | the write failed |
 | `unknown_clip` | a clip the preview rig does not have |
+| `no_rig` | `riggraph.key` with no preview rig loaded in the Animation editor (its clips are the ones keyed): `editor.anim_rig` first |
+| `rig_mismatch` | `riggraph.key` when the open document was posed on another rig than the Animation editor's preview rig: reopen it with that rig loaded |
 
 ### Example: build an arm rig and pose it
 
@@ -355,6 +422,13 @@ preset restoring the solved hash), `riggraph_error_codes_fire_through_the_dispat
 table once), `riggraph_undo_reverts_each_edit_class` and `riggraph_graph_seed_matches_the_anim_graph_preview`
 (the seeded pose hash equals the Anim Graph preview's evaluated pose for the same params and steps, in
 a second world that never saw the Rig Graph, with the preview's speed slider at 0.5 left untouched).
+`riggraph_viewport_pick_and_key_through_the_dispatcher` (gizmos at the rig's placement, a pick
+and a miss with no undo entry, a solve, then a key into `Walk` as one entry that `editor.undo`
+reverts). The library-level posing tests are `cargo test -p regia_editor --lib rig_graph_panel::viewport`:
+`riggraph_gizmos_follow_the_controls_and_the_placement`, `riggraph_pick_selects_the_nearest_control`,
+`riggraph_viewport_drag_and_turn_are_one_undo_entry_each`, `riggraph_key_lands_in_the_clip` and
+`riggraph_key_refusals_change_nothing`; the key writer's is `regia_animation --lib
+key_joint_keys_changed_channels_and_keeps_the_rest_of_the_clip`.
 Review regressions pin refused-solve state preservation, clearing an unsaved document's Save path,
 and unchanged-write revision/undo behavior. Additional checks cover repeated values across document
 edits, the panel New helper, and an active drag plus the next solve after a refusal (ADR-10858).
@@ -367,3 +441,19 @@ edits, the panel New helper, and an active drag plus the next solve after a refu
   parameter (a graph path) is not taken: open the graph with `editor.anim_open` first.
 - `rig: "gltf"` is not a value of `riggraph.open`: load the glTF rig in the Animation editor
   (`editor.anim_rig`) and open with `"selected"`.
+- Keys from `riggraph.key` (and the viewport's key) live in the editor session's preview rig: the
+  clip's source file is not rewritten, as for the Animation editor's tween.
+- The level viewport does not draw the gizmos or take a click on them yet: `riggraph.viewport` and
+  `riggraph.pick` serve the same gizmo list and pick the viewport will use.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+Host methods outside the runtime schema (the `agent-examples` check does not read this block):
+
+```text
+riggraph.constraint {"op": "add", "name": "<name>", "kind": "point", "weight": 1.0}
+riggraph.mirror {"axis": "x"}
+```

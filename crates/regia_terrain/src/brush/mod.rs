@@ -54,6 +54,7 @@
 
 pub mod chunks;
 pub mod raster;
+pub mod source;
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;

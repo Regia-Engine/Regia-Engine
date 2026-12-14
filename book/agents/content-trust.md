@@ -137,3 +137,12 @@ machine. Details on [Shared cook cache](cook-cache.md).
 - Freshness: an attacker who serves an older signed manifest that the game still accepts (`compatible_with`) is not
   detected; signed manifests stop forged content, not rollback to an older signed build.
 - A private certificate authority for the `https://` cook cache (web PKI roots only).
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+content.update {"base_url": "http://127.0.0.1:9/game"}
+```

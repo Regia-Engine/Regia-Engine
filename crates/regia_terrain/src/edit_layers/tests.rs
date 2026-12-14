@@ -12,6 +12,141 @@ use crate::layers::TerrainLayers;
 
 const N: u32 = 129;
 
+#[test]
+fn weight_publication_preserves_unrelated_paint_and_skips_unchanged_uploads() {
+    let mut world = World::new();
+    let mut paint = crate::LayerWeightMap::new(N, N, 2).expect("paint");
+    paint.set(1, 3, 8, 42);
+    let entity = world.spawn((terrain(), crate::TerrainPaint(paint))).id();
+    let id = apply_op(
+        &mut world,
+        entity,
+        &EditLayerOp::Create {
+            name: "Material".into(),
+            blend: EditLayerBlend::Add,
+        },
+    )
+    .expect("create")
+    .layer
+    .expect("layer");
+    let mut channels = [0.0; MAX_LAYERS];
+    channels[1] = 1.0;
+    apply_op(
+        &mut world,
+        entity,
+        &EditLayerOp::PaintWeights {
+            layer: Some(id),
+            index: 65 * N + 71,
+            channels,
+        },
+    )
+    .expect("paint");
+    let paint = world.get::<crate::TerrainPaint>(entity).expect("paint");
+    assert_eq!(paint.0.layers(), 2, "unused planes are not allocated");
+    assert_eq!(paint.0.get(1, 3, 8), 42, "unrelated painted samples survive");
+    assert_eq!(paint.0.get(1, 71, 65), 128);
+    assert_eq!(paint.0.get(0, 71, 65), 128);
+    assert!(
+        world
+            .get_mut::<TerrainEdits>(entity)
+            .expect("edits")
+            .take_paint_dirty()
+            .is_some()
+    );
+    apply_op(
+        &mut world,
+        entity,
+        &EditLayerOp::Set {
+            id,
+            patch: EditLayerPatch {
+                name: Some("Material".into()),
+                ..EditLayerPatch::default()
+            },
+        },
+    )
+    .expect("publish unchanged");
+    assert!(
+        world
+            .get_mut::<TerrainEdits>(entity)
+            .expect("edits")
+            .take_paint_dirty()
+            .is_none(),
+        "unchanged weights do not trigger another upload"
+    );
+}
+
+#[test]
+fn parity_15_p236_weights_reach_the_material_mix_and_cooked_blob() {
+    let mut world = World::new();
+    let entity = world.spawn(terrain()).id();
+    let create = apply_op(
+        &mut world,
+        entity,
+        &EditLayerOp::Create {
+            name: "Material".into(),
+            blend: EditLayerBlend::Add,
+        },
+    )
+    .expect("create");
+    let id = create.layer.expect("layer");
+    let mut channels = [0.0; MAX_LAYERS];
+    channels[0] = -1.0;
+    channels[1] = 1.0;
+    apply_op(
+        &mut world,
+        entity,
+        &EditLayerOp::PaintWeights {
+            layer: Some(id),
+            index: 65 * N + 71,
+            channels,
+        },
+    )
+    .expect("paint");
+    let paint = world
+        .get::<crate::TerrainPaint>(entity)
+        .expect("published material weights");
+    assert_eq!(paint.0.get(1, 71, 65), 255);
+    assert_eq!(paint.0.get(0, 71, 65), 0);
+    assert_eq!(paint.0.get(1, 0, 0), 0, "only the authored sample changes");
+    let cooked = crate::LayerWeightMap::from_bytes(&paint.0.to_bytes().expect("cook")).expect("load");
+    assert_eq!(cooked, paint.0, "runtime weights use the published flattened mix");
+    assert!(
+        world
+            .get_mut::<TerrainEdits>(entity)
+            .expect("edits")
+            .take_paint_dirty()
+            .is_some()
+    );
+    apply_op(
+        &mut world,
+        entity,
+        &EditLayerOp::Set {
+            id,
+            patch: EditLayerPatch {
+                enabled: Some(false),
+                ..EditLayerPatch::default()
+            },
+        },
+    )
+    .expect("hide");
+    let paint = world.get::<crate::TerrainPaint>(entity).expect("paint");
+    assert_eq!(paint.0.get(1, 71, 65), 0);
+    assert_eq!(paint.0.get(0, 71, 65), 255);
+    apply_op(
+        &mut world,
+        entity,
+        &EditLayerOp::Set {
+            id,
+            patch: EditLayerPatch {
+                enabled: Some(true),
+                ..EditLayerPatch::default()
+            },
+        },
+    )
+    .expect("show");
+    assert_eq!(world.get::<crate::TerrainPaint>(entity).expect("paint").0, cooked);
+}
+
 fn terrain() -> Terrain {
     let heights = (0..N * N)
         .map(|i| 100.0 + ((i % N) as f32 * 0.07).sin() * 4.0 + ((i / N) as f32 * 0.05).cos() * 3.0)
@@ -1182,4 +1317,104 @@ fn a_stroke_allocates_only_the_tiles_under_it() {
         tiles,
         "undo allocates nothing new"
     );
+}
+
+#[test]
+fn fill_weight_sample_compensates_opacity_and_other_layers() {
+    let terrain = terrain();
+    let mut stack = TerrainEditLayers::new(&terrain.map);
+    let active = stack.create("fill", EditLayerBlend::Add).expect("active layer");
+    let other = stack.create("other", EditLayerBlend::Add).expect("other layer");
+    let mut weights = [0.0; MAX_LAYERS];
+    weights[0] = 0.5;
+    weights[1] = 0.25;
+    stack
+        .paint_weights(Some(other), 0, &weights)
+        .expect("other weights");
+    stack
+        .set(
+            active,
+            &EditLayerPatch {
+                opacity: Some(0.25),
+                ..Default::default()
+            },
+        )
+        .expect("opacity");
+    stack.set_active(Some(active)).expect("active layer");
+    let folded = stack.fill_weight_sample(&terrain, None, 0, 1).expect("fill");
+    assert_eq!(folded[1], 1.0);
+    assert!(
+        folded
+            .iter()
+            .enumerate()
+            .all(|(channel, weight)| channel == 1 || *weight == 0.0)
+    );
+    assert_eq!(stack.layer(other).expect("other layer").weight_delta(0), weights);
+}
+
+#[test]
+fn fill_weight_sample_refuses_before_capturing_or_editing() {
+    let terrain = terrain();
+    let mut stack = TerrainEditLayers::new(&terrain.map);
+    let id = stack.create("locked", EditLayerBlend::Add).expect("layer");
+    stack
+        .set(
+            id,
+            &EditLayerPatch {
+                locked: Some(true),
+                ..Default::default()
+            },
+        )
+        .expect("lock");
+    let captures = Arc::clone(&stack.weight_captures);
+    let weights = Arc::clone(&stack.layer(id).expect("layer").weights);
+    assert!(matches!(
+        stack.fill_weight_sample(&terrain, None, 0, 1),
+        Err(EditLayerError::Locked(_))
+    ));
+    assert!(Arc::ptr_eq(&captures, &stack.weight_captures));
+    assert!(Arc::ptr_eq(&weights, &stack.layer(id).expect("layer").weights));
+    stack
+        .set(
+            id,
+            &EditLayerPatch {
+                locked: Some(false),
+                ..Default::default()
+            },
+        )
+        .expect("unlock");
+    assert!(matches!(
+        stack.fill_weight_sample(&terrain, None, stack.samples(), 1),
+        Err(EditLayerError::File(_))
+    ));
+    assert!(matches!(
+        stack.fill_weight_sample(&terrain, None, 0, MAX_LAYERS),
+        Err(EditLayerError::BadWeight)
+    ));
+    assert!(Arc::ptr_eq(&captures, &stack.weight_captures));
+    assert!(Arc::ptr_eq(&weights, &stack.layer(id).expect("layer").weights));
+}
+
+#[test]
+fn fill_weight_sample_base_target_preserves_named_layers() {
+    let terrain = terrain();
+    let mut stack = TerrainEditLayers::new(&terrain.map);
+    let layer = stack.create("other", EditLayerBlend::Add).expect("layer");
+    let mut weights = [0.0; MAX_LAYERS];
+    weights[0] = 0.5;
+    weights[1] = 0.25;
+    stack
+        .paint_weights(Some(layer), 0, &weights)
+        .expect("named weights");
+    stack.set_active(None).expect("base target");
+    let folded = stack.fill_weight_sample(&terrain, None, 0, 1).expect("fill base");
+    assert_eq!(folded[1], 1.0);
+    assert!(
+        folded
+            .iter()
+            .enumerate()
+            .all(|(channel, weight)| channel == 1 || *weight == 0.0)
+    );
+    assert_eq!(stack.layer(layer).expect("layer").weight_delta(0), weights);
+    assert_eq!(stack.active(), None);
 }

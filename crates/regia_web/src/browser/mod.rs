@@ -6,6 +6,7 @@ mod dom;
 mod fetch;
 mod gpu;
 mod js;
+mod startup;
 
 use wasm_bindgen::prelude::wasm_bindgen;
 

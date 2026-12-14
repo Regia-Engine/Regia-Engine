@@ -220,10 +220,13 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     name.push(format!(".{}-{n}.tmp", std::process::id()));
     let temp = parent.join(name);
     let result = (|| {
-        let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&temp)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        drop(file);
+        // The file closes at the end of its block, before the rename (a block, not `drop`: on wasm32
+        // `File` has no `Drop` impl and clippy's `drop_non_drop` rejects the call, ADR-11334).
+        {
+            let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&temp)?;
+            file.write_all(bytes)?;
+            file.sync_all()?;
+        }
         fs::rename(&temp, path)?;
         Ok(())
     })();

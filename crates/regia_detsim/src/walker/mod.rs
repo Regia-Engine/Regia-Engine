@@ -48,6 +48,9 @@ use crate::hover::jump_gravity;
 use crate::lowg;
 use crate::math;
 use crate::site_physics::WorldPhysics;
+use crate::state::{DetReader, DetState, DetStateError, DetWriter};
+use regia_phys_core::character::CharacterStep;
+use regia_phys_core::hash::{Mix, StateHash};
 
 /// Below this input length the stick counts as released (the framework character's 1e-3).
 pub const INPUT_DEADZONE: f32 = 1.0e-3;
@@ -904,4 +907,128 @@ pub fn wrap_angle(a: f32) -> f32 {
         a += 2.0 * PI;
     }
     a
+}
+
+impl StateHash for WalkerState {
+    /// Every word, in field order (the order [`hash_walker`] reads them).
+    fn hash_into(&self, mix: &mut Mix) {
+        self.pos.hash_into(mix);
+        self.vel.hash_into(mix);
+        self.yaw.hash_into(mix);
+        self.grounded.hash_into(mix);
+        self.ground_normal.hash_into(mix);
+        self.ground_velocity.hash_into(mix);
+        self.crouched.hash_into(mix);
+        self.jumps_used.hash_into(mix);
+        self.coyote_left.hash_into(mix);
+        self.buffer_left.hash_into(mix);
+        self.fuel_left.hash_into(mix);
+        self.landed_speed.hash_into(mix);
+        self.jumping.hash_into(mix);
+        (self.mode as u8).hash_into(mix);
+    }
+}
+
+fn save_f3(w: &mut DetWriter, v: [f32; 3]) {
+    for x in v {
+        w.f32(x);
+    }
+}
+
+fn load_f3(r: &mut DetReader<'_>) -> Result<[f32; 3], DetStateError> {
+    Ok([r.f32()?, r.f32()?, r.f32()?])
+}
+
+impl DetState for WalkerState {
+    const STATE_TAG: [u8; 8] = *b"dswalkst";
+    const STATE_VERSION: u32 = 1;
+
+    fn save(&self, w: &mut DetWriter) {
+        save_f3(w, self.pos);
+        save_f3(w, self.vel);
+        w.f32(self.yaw);
+        w.bool(self.grounded);
+        save_f3(w, self.ground_normal);
+        save_f3(w, self.ground_velocity);
+        w.bool(self.crouched);
+        w.u8(self.jumps_used);
+        w.f32(self.coyote_left);
+        w.f32(self.buffer_left);
+        w.f32(self.fuel_left);
+        w.f32(self.landed_speed);
+        w.bool(self.jumping);
+        w.u8(self.mode as u8);
+    }
+
+    fn load(r: &mut DetReader<'_>) -> Result<Self, DetStateError> {
+        Ok(WalkerState {
+            pos: load_f3(r)?,
+            vel: load_f3(r)?,
+            yaw: r.f32()?,
+            grounded: r.bool()?,
+            ground_normal: load_f3(r)?,
+            ground_velocity: load_f3(r)?,
+            crouched: r.bool()?,
+            jumps_used: r.u8()?,
+            coyote_left: r.f32()?,
+            buffer_left: r.f32()?,
+            fuel_left: r.f32()?,
+            landed_speed: r.f32()?,
+            jumping: r.bool()?,
+            mode: match r.u8()? {
+                0 => WalkerMode::Walking,
+                1 => WalkerMode::Falling,
+                2 => WalkerMode::Flying,
+                t => return Err(DetStateError::bad_value(format_args!("walker mode {t}"))),
+            },
+        })
+    }
+}
+
+/// The world a [`WalkerStep`] reads: the match's site physics and the collision mover.
+pub struct WalkerWorld<'a, M: DetMover + ?Sized> {
+    /// The match's world (gravity, air, vacuum, low-g mode).
+    pub physics: &'a WorldPhysics,
+    /// The collision mover.
+    pub mover: &'a M,
+}
+
+impl<M: DetMover + ?Sized> Clone for WalkerWorld<'_, M> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<M: DetMover + ?Sized> Copy for WalkerWorld<'_, M> {}
+
+impl<M: DetMover + ?Sized> fmt::Debug for WalkerWorld<'_, M> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WalkerWorld")
+            .field("physics", self.physics)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The walker as a member of the character controller family
+/// ([`regia_phys_core::character::CharacterStep`]): [`step`] behind the family's trait, the same
+/// arithmetic and so the same bits as calling [`step`] directly.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WalkerStep;
+
+impl<M: DetMover + ?Sized> CharacterStep<WalkerWorld<'_, M>> for WalkerStep {
+    type Params = WalkerParams;
+    type State = WalkerState;
+    type Input = WalkerInput;
+    type Report = WalkerReport;
+
+    fn step(
+        &mut self,
+        params: &WalkerParams,
+        world: &WalkerWorld<'_, M>,
+        state: &mut WalkerState,
+        input: &WalkerInput,
+        dt: f32,
+    ) -> WalkerReport {
+        step(params, world.physics, world.mover, state, input, dt)
+    }
 }

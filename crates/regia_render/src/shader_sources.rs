@@ -184,6 +184,7 @@ mod tests {
         for must in [
             // The core library ADR-161 hashed first, and the WGSL outside it that it missed.
             "regia_render/shaders/pbr_lighting.wgsl",
+            "regia_render/shaders/forward_capsules.wgsl",
             "regia_render/shaders/post.wgsl",
             "regia_render/shaders/ddgi_trace.wgsl",
             "regia_render/src/tsr/tsr_resolve.wgsl",

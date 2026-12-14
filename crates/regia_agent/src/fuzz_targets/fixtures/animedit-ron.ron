@@ -1,5 +1,5 @@
 (
-    format_version: 1,
+    format_version: 2,
     // Added or replaced by name on the imported skeleton (joint must exist).
     sockets: [
         (name: "weapon", joint: "hand_r",
@@ -28,6 +28,10 @@
             property_tracks: [],
             // Root-motion extraction override: None | XZ | XYZ | Yaw (None = keep the import's).
             root_motion: Some(XZ),
+            // v2: plays only the first 0.9 s of the import (end crop, imported-clip seconds) ...
+            trim_end: Some(0.9),
+            // ... stretched to 1.25 times as long. Both are optional and omitted when unset.
+            time_scale: Some(1.25),
         ),
     ],
 )

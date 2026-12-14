@@ -51,3 +51,12 @@ Errors (`F0002`, `data.reason`):
 length prefix included. The harness measurements behind the defaults are in spec 72 § 18: on the measured workloads
 the stage saves 2-9 % of state-frame bytes, median per frame; more when frames pack many entities, less on tiny
 frames (model warmup dominates).
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+net.entropy_stats {"peer": 1}
+```

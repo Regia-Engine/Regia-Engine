@@ -417,6 +417,7 @@ fn statetree_edit_method(world: &mut World, params: &Value) -> Result<Value, Rpc
     }
     let mut editor = world.resource_mut::<StEditor>();
     if let Some(name) = select {
+        editor.ui.clipboard_selection.clear();
         editor.selected = (!name.is_empty()).then_some(name);
     }
     if let Some(bits) = watch {

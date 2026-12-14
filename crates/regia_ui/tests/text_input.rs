@@ -1643,3 +1643,92 @@ fn ime_written_at_frame_end_is_committed_once_on_the_next_frame() {
     app.update();
     assert_eq!(field(&app, e).text, "é");
 }
+
+/// While a composition is open, Backspace and Delete edit that composition. The committed
+/// text, including the characters on either side of the caret, stays as it is.
+#[test]
+fn a11_backspace_and_delete_while_composing_leave_the_committed_text() {
+    let clip = MemoryClipboard::default();
+    let mut app = app(&clip);
+    let parent = row(&mut app);
+    let end = input(&mut app, parent, 300.0, "ab", false);
+    let mid = input(&mut app, parent, 300.0, "abcd", false);
+    settle(&mut app);
+
+    app.world_mut().resource_mut::<FocusState>().focused = Some(end);
+    app.world_mut()
+        .write_message(ImeEvent::Preedit(Entity::PLACEHOLDER, "ni".into()));
+    settle(&mut app);
+    assert_eq!(field(&app, end).preedit, "ni");
+    chord(&mut app, &["Backspace"]);
+    settle(&mut app);
+    assert_eq!(
+        field(&app, end).text,
+        "ab",
+        "Backspace must not delete committed text"
+    );
+    assert_eq!(
+        field(&app, end).preedit,
+        "n",
+        "Backspace removes one composition grapheme"
+    );
+    chord(&mut app, &["Delete"]);
+    settle(&mut app);
+    assert_eq!(
+        field(&app, end).text,
+        "ab",
+        "Delete at the end of the composition deletes nothing committed"
+    );
+    assert_eq!(field(&app, end).preedit, "n");
+
+    app.world_mut()
+        .write_message(ImeEvent::Preedit(Entity::PLACEHOLDER, "ni".into()));
+    app.world_mut()
+        .write_message(ImeEvent::PreeditCursor(Entity::PLACEHOLDER, Some((0, 0))));
+    settle(&mut app);
+    chord(&mut app, &["Delete"]);
+    settle(&mut app);
+    assert_eq!(field(&app, end).text, "ab");
+    assert_eq!(
+        field(&app, end).preedit,
+        "i",
+        "Delete removes the composition grapheme after the cursor"
+    );
+
+    app.world_mut()
+        .write_message(ImeEvent::Preedit(Entity::PLACEHOLDER, "日本".into()));
+    settle(&mut app);
+    chord(&mut app, &["Control", "Backspace"]);
+    settle(&mut app);
+    assert_eq!(field(&app, end).text, "ab");
+    assert_eq!(
+        field(&app, end).preedit,
+        "",
+        "a word Backspace clears the composition"
+    );
+
+    // The caret sits between b and c. Composition keys must not eat either neighbor.
+    app.world_mut().resource_mut::<FocusState>().focused = Some(mid);
+    chord(&mut app, &["Home"]);
+    chord(&mut app, &["ArrowRight"]);
+    chord(&mut app, &["ArrowRight"]);
+    settle(&mut app);
+    assert_eq!(field(&app, mid).caret, 2);
+    app.world_mut()
+        .write_message(ImeEvent::Preedit(Entity::PLACEHOLDER, "ni".into()));
+    settle(&mut app);
+    chord(&mut app, &["Backspace"]);
+    chord(&mut app, &["Delete"]);
+    settle(&mut app);
+    assert_eq!(field(&app, mid).text, "abcd");
+    assert_eq!(field(&app, mid).caret, 2);
+
+    // With no composition, Backspace still deletes the committed character before the caret.
+    app.world_mut()
+        .write_message(ImeEvent::Preedit(Entity::PLACEHOLDER, String::new()));
+    settle(&mut app);
+    assert_eq!(field(&app, mid).preedit, "");
+    chord(&mut app, &["Backspace"]);
+    settle(&mut app);
+    assert_eq!(field(&app, mid).text, "acd");
+}

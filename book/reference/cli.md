@@ -44,6 +44,7 @@ never runs administrator commands: it prints those for you to run.
 | `regia setup run [--steps a,b] [--yes] [--json] [--answer KEY=VALUE]` | Run the named steps in plan order (without `--steps`: only steps that need no consent); `--yes` says you agreed to their downloads and writes; `--json` prints one line per step event |
 | `regia setup status [--json]` | Print the state file (`setup-state.json` in the editor's configuration folder) |
 | `regia setup answers set KEY=VALUE ...` / `regia setup answers get [KEY] [--json]` | Save or read the answers (`install_from`, `engine_dir`, `targets`, `mode`, `client`, `template`, `projects_dir`, `project_name`) |
+| `regia setup connect [--project DIR] [--client C] [--mode M] [--remove] [--yes] [--json]` | Write or remove the project's MCP client configuration (`.mcp.json` for `claude-code`, keeping sibling servers byte-for-byte; printed snippet for `generic-stdio` / `generic-http`) and `.regia/agent.toml` permissions profile (`copilot` or `orchestrate`) |
 
 Exit codes: `0` done (or the plan printed), `1` a step failed, `2` usage error, `3` stopped at a step that needs you
 (an administrator command, or a release licence that asks for acceptance).
@@ -118,7 +119,7 @@ Cook, build the launcher and assemble a distributable ([Packaging](../user-guide
 | Option | Default | Meaning |
 |---|---|---|
 | `--platform linux\|windows\|android\|macos\|ios` | (required) | Target platform |
-| `--format apk\|aab\|dir\|tar\|zip` | `tar` (Linux), `zip` (Windows), `apk` (Android) | Output format; `dir` is a plain directory for inspection. `app` (macOS) is reserved and deferred |
+| `--format apk\|aab\|dir\|tar\|appimage\|zip\|app\|dmg\|ipa` | `tar` (Linux), `zip` (Windows), `apk` (Android), `dmg` (macOS), `app` (iOS) | Output format; `dir` is a plain directory for inspection. Linux: `tar`, `dir` or `appimage`; Windows: `zip` or `dir`; Android: `apk` or `aab`; macOS: `dmg` or `app` (the ad-hoc signed `.app` bundle alone, ADR-8827); iOS: `app` or `ipa` (spec 140 § 5) |
 | `--profile NAME` | `dev` (`server` with `--server`) | `dev`: cargo `dev` profile, debug-signed. `shipping`: optimized, stripped, release-signed, symbols written separately. Any `[profiles.<name>]` entry of `Regia.toml` also works: the package ships only that profile's levels and their dependencies |
 | `--out DIR` | `<project>/dist/<platform>` | Output directory |
 | `--steam` | off | Also stage the Steam depot layout and steamcmd VDFs under `<out>/steam` |
@@ -327,6 +328,7 @@ that one file in place. `regia upgrade-project` does not rewrite saves.
 | `regia atlas` | Unwrap and pack a `.obj` mesh into a lightmap UV atlas |
 | `regia import` | Inspect an `.fbx` or `.obj` with its importer; `--out` writes the converted `.glb` |
 | `regia fracture` | Pre-fracture a closed mesh into Voronoi chunks and cook the destruction chunk asset |
+| `regia foliage` | Foliage dynamics: `adopt <mesh>` auto-rigs a static plant mesh, picks the preset that matches its sway and writes `<stem>.plantdyn.ron` and `<stem>.plantdyn.bin`; `auto-rig <mesh>` prints the skeleton it finds; see [Foliage auto-rig and adopt](../agents/foliage-auto-rig.md) |
 | `regia tiled-autotile` | Import the Wang sets and terrains of a Tiled `.tsx`, `.tsj`, `.tmx` or `.tmj` file as `.autotile.ron` sets; `--out-dir`, `--json`; see [2D](../user-guide/2d.md) |
 | `regia plugin` | The project's extensions: `list`, `info`, `check`, `enable`, `disable`, `sync`, `build`, `new` |
 | `regia level` | Convert a level between `.level.ron` and the directory form: `split`, `merge` |
@@ -346,6 +348,7 @@ that one file in place. `regia upgrade-project` does not rewrite saves.
 | `regia contact-sheet` | A labeled JPEG grid and a luma CSV: `--frames`, `--dirs` or `--pairs BEFORE AFTER`, `--out`, `--cols`, `--max-width`, `--quality`, `--label`, `--roi`, `--no-metrics`. Exit 0 wrote the files. Exit 2 is `contact_sheet_usage`, `contact_sheet_io` or `contact_sheet_format`. See [Contact sheet, install tier and grounded placement](../agents/content-smalls.md) |
 | `regia rules` | Rule sets (`.rules.ron`, a match mode as data): `rules check <file>...` parses, checks and resolves each file and prints errors with their codes and field paths |
 | `regia nav` | `nav bake <project> [--level NAME] [--check]` cooks a streamed level's navigation cells, or compares them with the cooked cache and exits 1 when a file differs; see [Navigation authoring](../agents/navigation-authoring.md) |
+| `regia anim` | `anim synth <project> --database PATH --request FILE.json [--out PATH] [--preview] [--json]` composes a clip from the motion database that follows a root path and key poses, writes a cooked clip and prints the report; see [Motion synthesis](../agents/motion-synthesis.md) |
 
 ## `regia-editor`
 

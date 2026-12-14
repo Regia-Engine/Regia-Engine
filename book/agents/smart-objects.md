@@ -210,3 +210,16 @@ The Smart Objects panel lists every object and slot with its claim state, holder
 viewport. `smartobject.*` reach the world that serves the agent, which in the editor is the edit world;
 `editor.smart_object_panel_*` reach the play world. See [gameplay panels](editor-gameplay-panels.md). A changed
 `.smartobject.ron` now reaches its objects through the editor's watcher (ADR-2030).
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+smartobject.begin_use {"handle": {"generation": 0, "slot": 4294967301}}
+smartobject.list
+smartobject.messages {"last": 16}
+smartobject.set_enabled {"enabled": false, "entity": 4294967301, "reason": "locked"}
+smartobject.tags {"add": ["Activity.Sit"], "entity": 4294967301}
+```

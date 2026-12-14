@@ -401,6 +401,10 @@ fn cancellation_before_commit_changes_no_asset() {
     );
     assert!(!state.join(tsi::RECORDS_FILE).exists(), "no import was recorded");
     assert!(
+        !tsi::project_records_path(&client.root).exists(),
+        "no import was recorded in the project"
+    );
+    assert!(
         !state.join("terrain_source_backups").exists(),
         "no backup was written"
     );
@@ -1001,4 +1005,94 @@ fn cli_source_import_publishes_a_tile_set_beside_the_destination() {
     .expect_err("ambiguous");
     assert_eq!(code(&refused), "terrain_tiles_ambiguous");
     assert_eq!(tree(&root), before, "nothing is written");
+}
+
+/// Tags `e` as the terrain of a level whose layer file is `layers` (relative to `assets/`).
+fn tag_level_terrain(world: &mut World, e: Entity, layers: &str) {
+    let dir = PathBuf::from("maps");
+    let side = |ext: &str| dir.join(format!("hills.{ext}"));
+    world.entity_mut(e).insert(regia_terrain::LevelTerrainSource {
+        level: "maps/hills.level.ron".to_string(),
+        terrain: Some(regia_scene::level::LevelTerrain {
+            layers: layers.to_string(),
+            ..Default::default()
+        }),
+        files: regia_terrain::LevelTerrainFiles {
+            layers: None,
+            map: dir.join("hills"),
+            holes: side("holes.ron"),
+            weights: side("weights.bin"),
+            scatter_paint: side("scatterpaint.bin"),
+            grass_density: side("grassdensity.bin"),
+            meshlayers: side("meshlayers"),
+        },
+        map_id: None,
+        cooked_heightfield: None,
+        digest: 0,
+        source_mapping: None,
+    });
+}
+
+fn records_in(path: &Path) -> Value {
+    let bytes = std::fs::read(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    serde_json::from_slice::<Value>(&bytes).expect("records json")["terrains"].clone()
+}
+
+#[test]
+fn a_level_terrain_import_is_recorded_in_the_project_and_a_state_record_still_reimports() {
+    const LAYERS: &str = "maps/hills.terrain.layers.ron";
+    let mut client = Client::new("tsw_record_project");
+    let e = spawn_terrain(client.world());
+    tag_level_terrain(client.world(), e, LAYERS);
+    let project = tsi::project_records_path(&client.root);
+    let state = tsi::state_records_path(&client.root);
+    assert_eq!(project, client.root.join("config").join(tsi::RECORDS_FILE));
+
+    // A record written to the state directory (where every record used to be kept) still reimports.
+    write_atomic(
+        &state,
+        json!({ "version": 1, "terrains": { LAYERS: {
+            "source": { "path": "assets/src.json" }, "conversion": ["registration"] } } })
+        .to_string()
+        .as_bytes(),
+    );
+    write_atomic(&client.root.join("assets/src.json"), &source_json(gentle, false));
+    let started = client.call("editor.terrain_source_reimport", json!({ "entity": e.to_bits() }));
+    assert_eq!(started["source"]["path"], "assets/src.json", "{started}");
+    let job = started["job"].as_str().expect("job").to_owned();
+    client.wait_for(&job, "staged");
+    client.call("editor.terrain_source_apply", json!({ "job": job }));
+
+    // The apply records the level terrain in the project file and drops the state entry.
+    let recorded = records_in(&project);
+    assert_eq!(
+        recorded[LAYERS]["source"]["path"], "assets/src.json",
+        "{recorded}"
+    );
+    assert_eq!(recorded[LAYERS]["conversion"], json!(["registration"]));
+    assert!(
+        records_in(&state).get(LAYERS).is_none(),
+        "the state directory no longer holds the level terrain's record"
+    );
+    let again = client.call("editor.terrain_source_reimport", json!({ "entity": e.to_bits() }));
+    assert_eq!(again["conversion"], json!(["registration"]), "{again}");
+    let again_job = again["job"].as_str().expect("reimport job");
+    client.wait_for(again_job, "staged");
+    client.expect_event(again_job, "staged");
+    client.call("editor.terrain_source_apply", json!({ "job": again_job }));
+
+    // A terrain with no level file is keyed by its entity: a session record in the state directory.
+    let loose = spawn_terrain(client.world());
+    write_atomic(&client.root.join("assets/src.json"), &source_json(gentle, true));
+    let (job, _) = client.stage(json!({ "path": "assets/src.json", "entity": loose.to_bits() }));
+    client.call("editor.terrain_source_apply", json!({ "job": job }));
+    let key = format!("entity:{}", loose.to_bits());
+    assert!(
+        records_in(&state).get(&key).is_some(),
+        "entity records stay in the state directory"
+    );
+    assert!(
+        records_in(&project).get(&key).is_none(),
+        "the project file holds level terrains only"
+    );
 }

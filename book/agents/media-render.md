@@ -178,3 +178,14 @@ bindings report `video_material_missing_video_slot`.
   fullscreen player stays in the frame-graph pass. `BootMoviesPlugin` plays `[boot] movies` and binds
   `skip_video` (Escape, Space, Enter, gamepad South and Start) when the project has not bound the action.
   See [Boot movies, cues and the decode pool](video-boot-and-cues.md).
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+media.pause {"player": "intro"}
+media.play {"player": "intro"}
+media.set_loop {"loop": true, "player": "intro"}
+```

@@ -36,9 +36,11 @@ use regia_core::math::{Quat, Vec3};
 use regia_ecs::prelude::*;
 use regia_render::RenderDevice;
 
-use super::curve_view::{CurveAction, apply_action, curve_editor};
+use super::curve_view::{CurveAction, action_of, apply_action_report};
+use super::preview_mesh::{self, MeshSource, View};
 use super::view2d::{STANDARD_GRID_SIZE, View2d};
 use super::{AnimDocs, AnimEditor, PendingEdit, PreviewRig, apply_pending, edited_clip};
+use crate::curve_widget;
 
 /// The clip's edits, created from the imported clip when absent (so its imported notifies are
 /// kept when the first edit replaces the list).
@@ -88,12 +90,13 @@ pub fn anim_clip_panel(ui: &mut egui::Ui, world: &mut World, device: Option<&Ren
     crate::spacemouse_panes::PaneNav::publish(ui.ctx(), world);
     let mut pending = Vec::new();
     let mut save: Option<Option<String>> = None;
-    world.resource_scope(|_world, mut editor: Mut<AnimEditor>| {
+    world.resource_scope(|world, mut editor: Mut<AnimEditor>| {
         let editor = &mut *editor;
         let rig = editor.rig_or_demo().clone();
-        save = draw(ui, editor, &rig, device, dt, &mut pending);
+        save = draw(ui, editor, &rig, device, dt, &mut pending, world);
     });
     apply_pending(world, pending);
+    super::dynamics_panel::finish_pending_ui(world);
     if let Some(path) = save {
         super::graph_panel::perform(world, super::graph_panel::PanelAction::SaveEdits(path));
     }
@@ -109,6 +112,7 @@ fn draw(
     device: Option<&RenderDevice>,
     dt: f32,
     pending: &mut Vec<PendingEdit>,
+    world: &mut World,
 ) -> Option<Option<String>> {
     let mut save = None;
     let names = rig.clip_names();
@@ -270,9 +274,6 @@ fn draw(
         }
         ui.data_mut(|d| d.insert_temp(path_id, path));
     });
-    if !editor.toast.is_empty() {
-        ui.weak(&editor.toast);
-    }
     playback_ui(ui, editor, &clip);
 
     egui::Panel::right("anim-clip-preview")
@@ -282,23 +283,38 @@ fn draw(
             let skeleton = rig.edited_skeleton(&editor.docs.edits);
             let globals = editor.preview.globals(&skeleton);
             let mut orbit = editor.preview.orbit;
-            let height = ui.available_height() * 0.6;
-            let shown = ui.allocate_ui(egui::vec2(ui.available_width(), height), |ui| {
-                if let Some(j) = super::preview::preview_widget(
-                    ui,
-                    "anim-clip-preview",
-                    &skeleton,
-                    &globals,
-                    &mut orbit,
-                    editor.ui.selected_joint,
-                    device,
-                ) {
-                    editor.ui.selected_joint = Some(j);
-                }
-            });
-            // Onion skins and the root-motion floor over the preview (P-211, P-215).
+            let source = MeshSource::for_rig(world, rig);
+            let mut appearance = preview_mesh::controls(ui, world, View::Clip, &rig.skeleton, source);
             let options = &editor.ui.clip_preview;
             let ghosts = super::clip_preview::ghost_globals(options, &clip, &skeleton, editor.ui.scrub);
+            // Onion skins render as translucent copies of the skinned mesh (P-211).
+            appearance.ghosts =
+                super::clip_preview::ghost_meshes(&crate::theme::ui_tokens(ui.ctx()), options, &ghosts);
+            let height = ui.available_height() * 0.6;
+            let viewport = ui
+                .allocate_ui(egui::vec2(ui.available_width(), height), |ui| {
+                    super::preview::skinned_widget(
+                        ui,
+                        "anim-clip-preview",
+                        (&skeleton, &globals),
+                        &mut orbit,
+                        editor.ui.selected_joint,
+                        &appearance,
+                        device,
+                    )
+                })
+                .inner;
+            if viewport.joint.is_some() {
+                editor.ui.selected_joint = viewport.joint;
+            }
+            // The root-motion floor over the preview (P-215), and the onion skins as bone lines
+            // when no surface rendered them or the bones are shown.
+            let options = &editor.ui.clip_preview;
+            let ghost_lines: &[(i32, Vec<_>)] = if viewport.surface && !appearance.bones {
+                &[]
+            } else {
+                &ghosts
+            };
             let floor = options.root_floor.then(|| {
                 let (_, radius) = super::preview::rig_bounds(&globals);
                 let spacing = (radius * 0.5).max(0.05);
@@ -310,15 +326,22 @@ fn draw(
                     6,
                 )
             });
-            super::clip_preview::paint_overlays(
-                &ui.painter_at(shown.response.rect),
-                shown.response.rect,
+            super::clip_preview::paint_overlays_projected(
+                &ui.painter_at(viewport.rect),
+                (viewport.rect, viewport.projection),
                 &skeleton,
                 &globals,
-                orbit,
                 options,
                 floor.as_ref(),
-                &ghosts,
+                ghost_lines,
+            );
+            super::dynamics_panel::paint_gizmos_projected(
+                ui,
+                (viewport.rect, viewport.projection),
+                world,
+                rig,
+                &clip,
+                editor.ui.scrub,
             );
             editor.preview.orbit = orbit;
             ui.separator();
@@ -332,6 +355,15 @@ fn draw(
         }
         ui.separator();
         notify_inspector(ui, editor, &clip, &imported, pending);
+        super::notify_bindings_panel::show(ui, world);
+        ui.separator();
+        super::dynamics_panel::show(
+            ui,
+            world,
+            rig,
+            &clip_name,
+            editor.ui.selected_joint.map(|j| j as usize),
+        );
         ui.separator();
         curves_ui(ui, editor, &clip, &imported, pending);
     });
@@ -592,6 +624,9 @@ fn timeline(
         [egui::pos2(re, rect.top()), egui::pos2(re, rect.bottom())],
         egui::Stroke::new(3.0, tokens.accents.active),
     );
+    // The clip-end tab (P-213): drag it to crop the clip, Alt+drag to stretch it.
+    let end_tab = clip_end_tab(rect, x1);
+    painter.rect_filled(end_tab, 2.0, tokens.accents.select);
     let playhead = view.to_screen(egui::vec2(editor.ui.scrub, 0.0)).x;
     painter.line_segment(
         [
@@ -600,11 +635,13 @@ fn timeline(
         ],
         egui::Stroke::new(2.0, crate::theme::ui_tokens(painter.ctx()).accents.alert),
     );
-    if response.hovered() {
+    if response.hovered()
+        && let Some(anchor) = response.hover_pos()
+    {
+        let (pans, _) =
+            crate::os_input::view2d_gesture_from_ui(ui, view, anchor, egui::vec2(1.0, 0.0), false);
         let scroll = ui.input(|i| i.smooth_scroll_delta.y);
-        if scroll != 0.0
-            && let Some(anchor) = response.hover_pos()
-        {
+        if !pans && scroll != 0.0 {
             view.zoom_about(anchor, egui::vec2((1.0 + scroll * 0.002).clamp(0.5, 2.0), 1.0));
         }
     }
@@ -612,6 +649,26 @@ fn timeline(
     notify_list(ui, editor, clip, imported, pending);
     let view = &mut editor.ui.timeline_view;
     let to_time = |p: egui::Pos2| view.to_value(p).x.clamp(0.0, clip.duration);
+    // Dragging the clip-end tab moves the clip's end: a crop, or with Alt a stretch. One drag
+    // is one undo step (the edits share a merge key).
+    let clip_end_id = egui::Id::new("anim-clip-end-drag");
+    if response.drag_started()
+        && ui
+            .input(|i| i.pointer.press_origin())
+            .is_some_and(|p| end_tab.expand(3.0).contains(p))
+    {
+        ui.data_mut(|d| d.insert_temp(clip_end_id, true));
+    }
+    if ui.data(|d| d.get_temp::<bool>(clip_end_id)).unwrap_or(false) {
+        if response.drag_stopped() || !response.dragged() {
+            ui.data_mut(|d| d.remove::<bool>(clip_end_id));
+        }
+        if let Some(p) = response.interact_pointer_pos() {
+            let stretch = ui.input(|i| i.modifiers.alt);
+            pending.push(clip_end_edit(imported, view.to_value(p).x, stretch));
+        }
+        return None;
+    }
     // Dragging the end handle trims the preview range, not the clip.
     let end_drag_id = egui::Id::new("anim-range-end-drag");
     if response.drag_started()
@@ -697,6 +754,31 @@ fn timeline(
 
 /// How far Left / Right move a notify, seconds (Shift: ten times).
 pub const NOTIFY_STEP: f32 = 1.0 / 30.0;
+
+/// The clip-end tab on the timeline `rect` for a clip ending at screen x `end_x`: a small grip
+/// on the top edge, apart from the full-height preview-range end line.
+fn clip_end_tab(rect: egui::Rect, end_x: f32) -> egui::Rect {
+    egui::Rect::from_min_max(
+        egui::pos2(end_x - 5.0, rect.top()),
+        egui::pos2(end_x + 5.0, rect.top() + 12.0),
+    )
+}
+
+/// The pending edit of a clip-end drag to `end` seconds of the edited clip: a crop, or with
+/// `stretch` a time scale ([`ClipEdits::resize_end`]). Edits of one clip share a merge key, so
+/// a drag is one undo step.
+pub fn clip_end_edit(imported: &AnimationClip, end: f32, stretch: bool) -> PendingEdit {
+    let imported = imported.clone();
+    let label = if stretch { "stretch clip" } else { "crop clip" };
+    PendingEdit::new(
+        label,
+        Some(format!("clip-end:{}:{stretch}", imported.name)),
+        move |d| {
+            clip_edits_mut(d, &imported).resize_end(imported.duration, end, stretch);
+            Ok(())
+        },
+    )
+}
 
 /// The pending edit of a notify move: the marker drag's, merge key included.
 fn move_notify_edit(imported: &AnimationClip, i: usize, t: f32) -> PendingEdit {
@@ -876,17 +958,18 @@ fn curves_ui(
     imported: &std::sync::Arc<AnimationClip>,
     pending: &mut Vec<PendingEdit>,
 ) {
-    let edits = editor.docs.edits.clip(&clip.name).cloned().unwrap_or_default();
+    let empty = ClipEdits::default();
+    let edits = editor.docs.edits.clip(&clip.name).unwrap_or(&empty);
     // Every curve and property track of the clip, in palette order (the multi-curve view, P-208).
-    let all: Vec<(bool, String, Curve)> = edits
+    let all: Vec<(bool, &str, &Curve)> = edits
         .curves
         .iter()
-        .map(|c| (false, c.name.clone(), c.curve.clone()))
+        .map(|c| (false, c.name.as_str(), &c.curve))
         .chain(
             edits
                 .property_tracks
                 .iter()
-                .map(|t| (true, t.path.clone(), t.curve.clone())),
+                .map(|t| (true, t.path.as_str(), &t.curve)),
         )
         .collect();
     let tokens = crate::theme::ui_tokens(ui.ctx());
@@ -895,15 +978,19 @@ fn curves_ui(
         for (i, (property, name, _)) in all.iter().enumerate() {
             let key = multi_curve_key(*property, name);
             let color = super::curve_view::curve_color(&tokens, i);
-            let open = editor.ui.curve.as_ref() == Some(&(*property, name.clone()));
+            let open = editor
+                .ui
+                .curve
+                .as_ref()
+                .is_some_and(|(p, n)| p == property && n == name);
             let label = egui::RichText::new(if *property {
-                format!("{name} (property)")
+                tr!("ed-anim-curve-property-name", "{ $name } (property)", name = name)
             } else {
-                name.clone()
+                (*name).to_owned()
             })
             .color(color);
             if ui.selectable_label(open, label).clicked() {
-                editor.ui.curve = Some((*property, name.clone()));
+                editor.ui.curve = Some((*property, (*name).to_owned()));
                 editor.ui.selected_key = None;
             }
             let mut visible = editor.ui.curves.visible(&key);
@@ -954,8 +1041,11 @@ fn curves_ui(
                 .hint_text(tr!("ed-anim-name-or-comp-path", "name or Comp.path"))
                 .desired_width(130.0),
         );
-        for (property, label) in [(false, "+ curve"), (true, "+ property track")] {
-            if ui.button(label).clicked() && !name.is_empty() {
+        for (property, label) in [
+            (false, tr!("ed-anim-curve-new-curve", "+ curve")),
+            (true, tr!("ed-anim-curve-new-property-track", "+ property track")),
+        ] {
+            if ui.button(&label).clicked() && !name.is_empty() {
                 let imported = (**imported).clone();
                 let n = name.clone();
                 let duration = clip.duration;
@@ -991,13 +1081,9 @@ fn curves_ui(
             .property_tracks
             .iter()
             .find(|t| t.path == name)
-            .map(|t| t.curve.clone())
+            .map(|t| &t.curve)
     } else {
-        edits
-            .curves
-            .iter()
-            .find(|c| c.name == name)
-            .map(|c| c.curve.clone())
+        edits.curves.iter().find(|c| c.name == name).map(|c| &c.curve)
     };
     let Some(curve) = curve else {
         return;
@@ -1016,46 +1102,67 @@ fn curves_ui(
             }));
         }
     });
-    let id = egui::Id::new(("anim-curve", property, name.clone()));
-    let mut selected = editor.ui.selected_key;
+    let id = egui::Id::new(("anim-curve", &clip.name, property, &name));
     let key = multi_curve_key(property, &name);
-    let action = curve_editor(
+    let others: Vec<_> = all
+        .iter()
+        .enumerate()
+        .filter_map(|(i, (p, n, c))| {
+            let other = multi_curve_key(*p, n);
+            if other == key || !editor.ui.curves.visible(&other) {
+                return None;
+            }
+            Some(curve_widget::Background {
+                source: *c,
+                color: curve_widget::curve_color(&tokens, i),
+                locked: editor.ui.curves.is_locked(&other),
+            })
+        })
+        .collect();
+    let output = curve_widget::show(
         ui,
         id,
-        &curve,
+        curve,
         &mut editor.ui.curve_view,
-        &mut selected,
-        Some(editor.ui.scrub),
+        &mut editor.ui.selected_key,
+        curve_widget::Options {
+            playhead: Some(editor.ui.scrub),
+            background: &others,
+            list: curve_widget::KeyList::Animation,
+            color: tokens.accents.select,
+            display: Some(&mut editor.ui.curves.display),
+            cleanup: true,
+        },
     );
-    // The other visible curves, drawn over the grid in their palette colors.
-    let view = &editor.ui.curve_view;
-    let painter = ui.painter_at(view.rect);
-    for (i, (p, n, c)) in all.iter().enumerate() {
-        let other = multi_curve_key(*p, n);
-        if other == key || !editor.ui.curves.visible(&other) {
-            continue;
-        }
-        super::curve_view::paint_background_curve(
-            &painter,
-            view,
-            &|t| Some(c.value_at(t)),
-            &super::curve_view::key_points(c),
-            super::curve_view::curve_color(&tokens, i),
-            editor.ui.curves.is_locked(&other),
-        );
-    }
-    // A locked curve scrubs but does not edit.
-    let action = editor.ui.curves.filter(&key, action);
-    editor.ui.selected_key = selected;
+    let action = editor.ui.curves.filter(&key, output.action.and_then(action_of));
     match action {
         Some(CurveAction::Scrub(t)) => editor.ui.scrub = t.clamp(0.0, clip.duration),
         Some(action) => {
-            let imported = (**imported).clone();
-            let merge = match &action {
-                CurveAction::Move(i, ..) | CurveAction::SetKind(i, _) => Some(format!("curve:{name}:{i}")),
-                _ => None,
+            let mut after = curve.clone();
+            let (selected, report) = match apply_action_report(&mut after, &action) {
+                Ok(out) => out,
+                Err(err) => {
+                    editor.toast = err;
+                    return;
+                }
             };
-            pending.push(PendingEdit::new("edit curve", merge, move |d| {
+            if let (CurveAction::Cleanup { tool, span }, Some(report)) = (&action, report) {
+                curve_widget::record_cleanup(ui.ctx(), id, *tool, *span, report);
+            }
+            if after == *curve {
+                return;
+            }
+            editor.ui.selected_key = selected;
+            let imported = (**imported).clone();
+            let merge = output
+                .gesture
+                .map(|gesture| format!("curve:{}:{key}:{gesture}", clip.name));
+            let label = match action {
+                CurveAction::Cleanup { .. } => "clean up curve",
+                CurveAction::Retime(_) => "retime keys",
+                _ => "edit curve",
+            };
+            pending.push(PendingEdit::new(label, merge, move |d| {
                 let edits = clip_edits_mut(d, &imported);
                 let curve = if property {
                     edits
@@ -1071,7 +1178,8 @@ fn curves_ui(
                         .map(|c| &mut c.curve)
                 }
                 .ok_or_else(|| format!("no curve {name}"))?;
-                apply_action(curve, &action).map(|_| ())
+                *curve = after;
+                Ok(())
             }));
         }
         None => {}
@@ -1240,6 +1348,91 @@ mod tests {
         );
     }
 
+    /// One pointer drag across the clip timeline's top edge from `from` to `to` seconds,
+    /// holding `modifiers`.
+    fn drag_timeline_top(
+        ctx: &egui::Context,
+        world: &mut World,
+        from: f32,
+        to: f32,
+        modifiers: egui::Modifiers,
+    ) {
+        use crate::canvas_keys::test_input::frame;
+        use egui::{Event, PointerButton};
+        const SIZE: [f32; 2] = [1100.0, 900.0];
+        let at = |world: &World, t: f32| {
+            let view = &world.resource::<AnimEditor>().ui.timeline_view;
+            egui::pos2(view.to_screen(egui::vec2(t, 0.0)).x, view.rect.top() + 6.0)
+        };
+        let (a, b) = (at(world, from), at(world, to));
+        let button = |pos, pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers,
+        };
+        for events in [
+            vec![Event::ModifiersChanged(modifiers), Event::PointerMoved(a)],
+            vec![button(a, true)],
+            vec![Event::PointerMoved(a + (b - a) * 0.5)],
+            vec![Event::PointerMoved(b)],
+            vec![button(b, false)],
+            vec![Event::ModifiersChanged(egui::Modifiers::NONE)],
+        ] {
+            frame(ctx, SIZE, events, |ui| anim_clip_panel(ui, world, None));
+        }
+    }
+
+    /// P-213: dragging the clip-end tab crops the clip (plain) or stretches it (Alt); each drag
+    /// is one undo step, and the preview range is not what moves.
+    #[test]
+    fn dragging_the_clip_end_tab_crops_and_alt_drag_stretches_the_clip() {
+        use crate::canvas_keys::test_input::frame;
+        const SIZE: [f32; 2] = [1100.0, 900.0];
+        let walk = PreviewRig::demo().clip("Walk").expect("walk").clone();
+        let mut world = World::new();
+        world.init_resource::<crate::command::UndoStack>();
+        let mut editor = AnimEditor::default();
+        editor.ui.clip = Some("Walk".into());
+        world.insert_resource(editor);
+        let ctx = egui::Context::default();
+        for _ in 0..3 {
+            frame(&ctx, SIZE, vec![], |ui| anim_clip_panel(ui, &mut world, None));
+        }
+        let edits = |world: &World| {
+            world
+                .resource::<AnimEditor>()
+                .docs
+                .edits
+                .clip("Walk")
+                .cloned()
+                .unwrap_or_default()
+        };
+        let d = walk.duration;
+        drag_timeline_top(&ctx, &mut world, d, d * 0.5, egui::Modifiers::NONE);
+        let cropped = edits(&world);
+        let crop = cropped.trim_end.expect("the drag cropped the clip");
+        assert!((crop - d * 0.5).abs() < d * 0.02, "crop {crop} of {d}");
+        assert_eq!(cropped.time_scale, None, "a plain drag does not stretch");
+        assert_eq!(
+            world.resource::<AnimEditor>().ui.clip_preview.range,
+            None,
+            "the clip end moved, not the preview range"
+        );
+        // The edited clip now ends at the crop: Alt-drag its end out to the old length.
+        frame(&ctx, SIZE, vec![], |ui| anim_clip_panel(ui, &mut world, None));
+        drag_timeline_top(&ctx, &mut world, crop, d, egui::Modifiers::ALT);
+        let stretched = edits(&world);
+        assert_eq!(stretched.trim_end, Some(crop), "a stretch keeps the crop");
+        let scale = stretched.effective_time_scale();
+        assert!((scale * crop - d).abs() < d * 0.02, "scale {scale}");
+        assert_eq!(
+            world.resource::<crate::command::UndoStack>().undo_descriptions(),
+            vec!["Anim: stretch clip".to_string(), "Anim: crop clip".to_string()],
+            "one undo step per drag"
+        );
+    }
+
     fn panel_world() -> World {
         let mut world = World::new();
         world.init_resource::<AnimEditor>();
@@ -1260,6 +1453,99 @@ mod tests {
         }
         editor.ui.curve = Some((false, "Lean".into()));
         world
+    }
+
+    #[test]
+    fn curve_widget_clip_key_presses_undo_one_at_a_time() {
+        use crate::canvas_keys::test_input::{frame, key, tab_to};
+        use egui::{Key, Modifiers};
+
+        let mut world = panel_world();
+        let ctx = egui::Context::default();
+        let size = [1400.0, 900.0];
+        let location = |world: &World| {
+            world
+                .resource::<AnimEditor>()
+                .docs
+                .edits
+                .clip("Walk")
+                .expect("clip edits")
+                .curves[0]
+                .curve
+                .keys[1]
+                .location
+        };
+        frame(&ctx, size, vec![], |ui| anim_clip_panel(ui, &mut world, None));
+        tab_to(
+            &ctx,
+            size,
+            "Key 2 of 2: 1.00 s, value 1.00, linear",
+            false,
+            100,
+            |ui| anim_clip_panel(ui, &mut world, None),
+        );
+        let step = super::super::curve_view::KEY_TIME_STEP;
+        for _ in 0..2 {
+            frame(&ctx, size, vec![key(Key::ArrowRight, Modifiers::NONE)], |ui| {
+                anim_clip_panel(ui, &mut world, None);
+            });
+        }
+        assert!((location(&world) - (1.0 + 2.0 * step)).abs() < 1e-5);
+        assert_eq!(world.resource::<crate::command::UndoStack>().undo_depth(), 2);
+        for time in [1.0 + step, 1.0] {
+            assert!(crate::command::undo_world(&mut world));
+            assert!((location(&world) - time).abs() < 1e-5);
+        }
+    }
+
+    #[test]
+    fn curve_widget_clip_drag_follows_a_key_past_its_neighbor() {
+        use crate::canvas_keys::test_input::frame;
+        use egui::{Event, Modifiers, PointerButton};
+
+        let mut world = panel_world();
+        let ctx = egui::Context::default();
+        let size = [1400.0, 900.0];
+        let draw = |world: &mut World, events| {
+            frame(&ctx, size, events, |ui| anim_clip_panel(ui, world, None));
+        };
+        let keys = |world: &World| {
+            world
+                .resource::<AnimEditor>()
+                .docs
+                .edits
+                .clip("Walk")
+                .expect("clip edits")
+                .curves[0]
+                .curve
+                .keys
+                .clone()
+        };
+        let before = keys(&world);
+        draw(&mut world, vec![]);
+        let view = world.resource::<AnimEditor>().ui.curve_view;
+        let from = view.to_screen(egui::vec2(0.0, 0.0));
+        let to = |t, v| view.to_screen(egui::vec2(t, v));
+        let button = |pos, pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        draw(&mut world, vec![Event::PointerMoved(from)]);
+        draw(&mut world, vec![button(from, true)]);
+        for at in [to(0.5, 0.25), to(1.05, 0.5), to(0.75, 0.25)] {
+            draw(&mut world, vec![Event::PointerMoved(at)]);
+        }
+        draw(&mut world, vec![button(to(0.75, 0.25), false)]);
+
+        let actual = keys(&world);
+        assert!((actual[0].location - 0.75).abs() < 0.01, "{actual:?}");
+        assert!((actual[0].value - 0.25).abs() < 0.01, "{actual:?}");
+        assert_eq!(actual[1], before[1]);
+        assert_eq!(world.resource::<crate::command::UndoStack>().undo_depth(), 1);
+        assert!(crate::command::undo_world(&mut world));
+        assert_eq!(keys(&world), before);
     }
 
     /// P-207, P-208, P-211, P-213, P-216 keyboard path: every new clip-panel control is reached by
@@ -1335,5 +1621,133 @@ mod tests {
             anim_clip_panel(ui, &mut world, None)
         });
         assert_eq!(world.resource::<AnimEditor>().ui.clip_list.filter, "ru");
+    }
+
+    #[test]
+    fn curve_cleanup_rewrites_range_after_remove_redundant_and_bake() {
+        use crate::canvas_keys::test_input::{frame, key, tab_to};
+        use egui::{Event, Key, Modifiers, PointerButton};
+
+        let mut world = panel_world();
+        world
+            .resource_mut::<AnimEditor>()
+            .docs
+            .edits
+            .clip_mut("Walk")
+            .curves[0]
+            .curve = Curve::from(
+            [
+                (0.0, 0.0),
+                (1.0, 1.0),
+                (2.0, 2.0),
+                (3.0, 3.0),
+                (4.0, 10.0),
+                (5.0, 0.0),
+            ]
+            .into_iter()
+            .map(|(t, v)| CurveKey::new(t, v, CurveKeyKind::Linear))
+            .collect::<Vec<_>>(),
+        );
+        let ctx = egui::Context::default();
+        let size = [1400.0, 900.0];
+        let draw = |world: &mut World, events| {
+            frame(&ctx, size, events, |ui| anim_clip_panel(ui, world, None));
+        };
+        let keys = |world: &World| {
+            world
+                .resource::<AnimEditor>()
+                .docs
+                .edits
+                .clip("Walk")
+                .expect("clip edits")
+                .curves[0]
+                .curve
+                .keys
+                .clone()
+        };
+        let click = |world: &mut World, pos, modifiers: Modifiers| {
+            draw(
+                world,
+                vec![Event::ModifiersChanged(modifiers), Event::PointerMoved(pos)],
+            );
+            draw(
+                world,
+                vec![Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers,
+                }],
+            );
+            draw(
+                world,
+                vec![Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed: false,
+                    modifiers,
+                }],
+            );
+            draw(world, vec![Event::ModifiersChanged(Modifiers::NONE)]);
+        };
+
+        // Initial layout so the canvas fits and knows key screen positions.
+        draw(&mut world, vec![]);
+        let view = world.resource::<AnimEditor>().ui.curve_view;
+        let k1 = view.to_screen(egui::vec2(1.0, 1.0));
+        let k3 = view.to_screen(egui::vec2(3.0, 3.0));
+        // Pick range 1..=3 with click + Shift+click.
+        click(&mut world, k1, Modifiers::NONE);
+        click(&mut world, k3, Modifiers::SHIFT);
+        let widget_id = egui::Id::new(("anim-curve", "Walk", false, "Lean"));
+        assert_eq!(
+            ctx.data(|d| d.get_temp::<(usize, usize)>(widget_id.with("span"))),
+            Some((1, 3))
+        );
+
+        let click_cleanup_tool = |world: &mut World, label: &str| {
+            draw(world, vec![key(Key::Escape, Modifiers::NONE)]);
+            draw(world, vec![]);
+            tab_to(&ctx, size, "Clean up", false, 120, |ui| {
+                anim_clip_panel(ui, world, None);
+            });
+            draw(world, vec![key(Key::Enter, Modifiers::NONE)]);
+            draw(world, vec![]);
+            tab_to(&ctx, size, label, false, 60, |ui| {
+                anim_clip_panel(ui, world, None);
+            });
+            draw(world, vec![key(Key::Enter, Modifiers::NONE)]);
+            draw(world, vec![]);
+        };
+
+        // Remove redundant deletes key 2, shrinking span 1..=3 to 1..=2.
+        click_cleanup_tool(&mut world, "Remove redundant keys");
+        let after_remove = keys(&world);
+        assert_eq!(after_remove.len(), 5, "{after_remove:?}");
+        assert_eq!(
+            ctx.data(|d| d.get_temp::<(usize, usize)>(widget_id.with("span"))),
+            Some((1, 2)),
+            "span must track the post-edit range"
+        );
+        assert_eq!(world.resource::<AnimEditor>().ui.selected_key, Some(1));
+
+        // A second tool on the same selection must not touch key 3 (old key 4, outside 1..=3).
+        click_cleanup_tool(&mut world, "Smooth");
+        let after_smooth = keys(&world);
+        assert_eq!(
+            after_smooth, after_remove,
+            "smooth on rewritten span 1..=2 must not edit key 2 or old key 4"
+        );
+
+        // Bake on 1..=2 (1.0..=3.0 s at 30 Hz = 61 keys) grows the stored span to 1..=61.
+        click_cleanup_tool(&mut world, "Bake");
+        let after_bake = keys(&world);
+        assert_eq!(after_bake.len(), 64, "3 outside + 61 baked keys");
+        assert_eq!(
+            ctx.data(|d| d.get_temp::<(usize, usize)>(widget_id.with("span"))),
+            Some((1, 61)),
+            "span must grow to cover the baked keys"
+        );
+        assert_eq!(world.resource::<AnimEditor>().ui.selected_key, Some(1));
     }
 }

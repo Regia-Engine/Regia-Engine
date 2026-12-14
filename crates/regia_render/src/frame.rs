@@ -196,6 +196,7 @@ mod graph_buffers;
 mod hdr_scratch;
 // The dynamic caster overlay's static layer and depth blit (ADR-10118).
 mod caster_overlay_gpu;
+mod menu_upload_hook;
 pub use capture::{CaptureGate, CaptureHookRefusal, CaptureHookSet};
 pub(crate) use culling::mesh_bounds;
 pub use culling::{Frustum, MeshBounds};
@@ -1342,6 +1343,9 @@ struct Draw {
     alpha_mode: u32,
     /// Transmissive (`LabMaterial::transmission` > 0): drawn in two blends.
     transmissive: bool,
+    /// A blended, non-transmissive draw of a sky-layer material (`LabMaterial::sky_layer`,
+    /// ADR-10908): never in the blended list, the forward pass draws it in its sky layer.
+    sky_layer: bool,
     /// Transmissive with a volume thickness: bends the background when screen-space
     /// refraction is on (a third blend between the two).
     refracts: bool,
@@ -1360,6 +1364,8 @@ struct Draw {
     /// the shadow caches' caster bound (ADR-5418; a rigid draw's is its mesh entry's). `None`
     /// for rigid draws, compute twins and unbounded skins (those redraw whole cascades).
     skin_bound: Option<MeshBounds>,
+    /// Foliage dynamics shadow track when this draw is a dynamics plant (spec 141 § 8.1, § 8.2).
+    foliage: Option<std::sync::Arc<crate::foliage_dynamics::shadow_drift::FoliageShadowTrack>>,
     /// Explicit decal receiver layer. `0` infers static vs character from [`Self::rigid`].
     receiver_layer: u32,
     /// Shadow policy of the mesh.
@@ -1559,6 +1565,7 @@ struct InstalledSince {
 /// stop appearing stay resident while the caches fit their budget ([`CacheResidency`]).
 #[derive(Default)]
 pub struct FrameRenderer {
+    pub(crate) sparse_volumes: crate::sparse_volumes::gpu::VolumeRenderer,
     weather: weather::FrameWeather,
     frame_index: u64,
     /// Process-unique identity ([`Self::instance_id`]); a shader-epoch rebuild keeps it.
@@ -1707,6 +1714,10 @@ pub struct FrameRenderer {
     rigid_skin_fold_off: bool,
     /// The per-frame load budget, its plan and counters ([`Self::set_load_budget`], ADR-7884).
     load_budget: crate::load_budget::LoadBudgetState,
+    /// Opt-in live-menu admission at prepare (ADR-11293).
+    menu_upload: Option<menu_upload_hook::MenuUploadState>,
+    /// A host explicitly configured or disabled admission (carried through warm handoffs).
+    menu_upload_set: bool,
     /// Morphed instances and their deformed copies ([`Self::set_morph_instances`]).
     morph: morph_gpu::MorphState,
     targets: HashMap<(u32, u32), TargetPair>,
@@ -1835,6 +1846,8 @@ pub struct FrameRenderer {
     ao_sampler: Option<wgpu::Sampler>,
     /// Cached sun shadow pages. Used when [`FrameQuality::paged_sun_shadows`] is on.
     sun_pages: crate::paged_shadow::SunPageCache,
+    /// Foliage dynamics shadow drift gate (spec 141 § 8.2, ADR-10997, ADR-11748).
+    foliage_drift: crate::foliage_dynamics::FoliageShadowDrift,
     atlas_tiles: crate::paged_shadow::AtlasTileCache,
     /// The CSM textures hold a complete draw. False forces a full clear.
     csm_valid: bool,
@@ -1891,6 +1904,8 @@ pub struct FrameRenderer {
     ground_bounce_bytes: Vec<u8>,
     /// Large meshes' occlusion and bounce proxies ([`Self::set_mesh_occluders`]).
     mesh_occluders: Vec<crate::MeshOccluder>,
+    /// Capsule occlusion by characters: switch, tuning, characters, last report (ADR-11270).
+    capsule_occlusion: crate::capsule_occlusion::CapsuleOcclusionState,
     /// The last frame's packed proxies (`lab_forward.wgsl` binding 23, the shared draw's
     /// [`crate::SharedFrameInfo::mesh_occluders`]).
     mesh_occluder_block: Box<crate::MeshOccluderBlock>,
@@ -2058,6 +2073,8 @@ pub struct FrameRenderer {
     /// Per-instance render overrides by object key, packed for the object block's `skin.zw`
     /// ([`Self::set_render_overrides`]).
     render_overrides: HashMap<u64, crate::RenderOverride>,
+    /// Object keys of the instances drawn unlit and fogged ([`Self::set_unlit_fog`]).
+    unlit_fog: std::collections::HashSet<u64>,
     /// Material shading models by material key, packed for the material uniform
     /// ([`Self::set_material_shading`]).
     material_shading: HashMap<u64, [[f32; 4]; crate::shading_model::SHADING_VEC4S]>,
@@ -2275,6 +2292,7 @@ impl FrameRenderer {
         fresh.shared_draw_set = self.shared_draw_set;
         fresh.interior_scene = self.interior_scene.take();
         fresh.gi_field = self.gi_field.take();
+        fresh.sparse_volumes = std::mem::take(&mut self.sparse_volumes);
         fresh.gi_auto = self.gi_auto.take();
         fresh.gi_fallback = self.gi_fallback;
         fresh.baked_gi = self.baked_gi.share();
@@ -2308,6 +2326,7 @@ impl FrameRenderer {
         fresh.glass = std::mem::take(&mut self.glass);
         fresh.glass_key = self.glass_key;
         fresh.render_overrides = std::mem::take(&mut self.render_overrides);
+        fresh.unlit_fog = std::mem::take(&mut self.unlit_fog);
         fresh.mask_decals = self.mask_decals.carry_instances();
         fresh.material_shading = std::mem::take(&mut self.material_shading);
         fresh.skin_compute = std::mem::take(&mut self.skin_compute);
@@ -2323,6 +2342,9 @@ impl FrameRenderer {
         fresh.cache_stats = self.cache_stats;
         fresh.rigid_skin_fold_off = self.rigid_skin_fold_off;
         fresh.load_budget.absorb(&self.load_budget);
+        fresh.menu_upload = self.menu_upload.take();
+        fresh.menu_upload_set = self.menu_upload_set;
+        fresh.reset_menu_uploads();
         fresh.morph = self.morph.carry();
         fresh.cache_trim_pending = self.cache_trim_pending;
         fresh.adapter_vram_mib = self.adapter_vram_mib;
@@ -2347,6 +2369,8 @@ impl FrameRenderer {
         fresh.set_two_phase_occlusion(self.prepass_occlusion.enabled);
         // The CPU masked cull's switch (ADR-10072); its culler is rebuilt on the next frame.
         fresh.set_masked_occlusion(self.masked_cull.enabled());
+        // Capsule occlusion: the agent-set tuning and the host's characters (ADR-11270).
+        fresh.capsule_occlusion = std::mem::take(&mut self.capsule_occlusion);
         fresh.hiz_occlusion_off = self.hiz_occlusion_off;
         // The installed lightmap (its receivers stay; the host sets them only on a change) and
         // the agent-set switches the runtime does not push every frame.
@@ -2392,6 +2416,8 @@ impl FrameRenderer {
     /// The shared pass draw (terrain) cannot be copied; it goes with the warm and an abandoned
     /// warm hands it back when it returns ([`Self::salvage_shared_draw`]).
     pub(crate) fn share_installs_with(&self, stand_in: &mut FrameRenderer) {
+        self.sparse_volumes.copy_settings_to(&mut stand_in.sparse_volumes);
+        stand_in.inherit_menu_upload_config(self);
         stand_in.translucent.clone_from(&self.translucent);
         stand_in.gi_field.clone_from(&self.gi_field);
         stand_in.gi_auto = self.gi_auto;
@@ -2465,6 +2491,7 @@ impl FrameRenderer {
     pub(crate) fn absorb_stand_in(&mut self, stand_in: &mut FrameRenderer) {
         // A load budget the host set on the stand-in during the warm (ADR-7884).
         self.load_budget.absorb(&stand_in.load_budget);
+        self.inherit_menu_upload_config(stand_in);
         if self.translucent.is_empty() && !stand_in.translucent.is_empty() {
             self.translucent = std::mem::take(&mut stand_in.translucent);
         }
@@ -2590,6 +2617,7 @@ impl FrameRenderer {
         let cascades = self.csm.as_ref().map_or(1, |(_, count, _)| *count);
         self.sun_pages =
             crate::paged_shadow::SunPageCache::new(cascades, crate::paged_shadow::SUN_PAGES_PER_AXIS);
+        self.foliage_drift = crate::foliage_dynamics::FoliageShadowDrift::new();
         self.atlas_tiles = crate::paged_shadow::AtlasTileCache::new();
         self.caster_list_cache = CasterListCache::default();
         self.caster_overlay.forget();
@@ -2716,6 +2744,8 @@ impl FrameRenderer {
         let _mem = regia_core::memory::enter(regia_core::memory::Subsystem::Render);
         crate::pipeline_warm::warm_checkpoint()?;
         self.sync_shader_epoch();
+        let admitted_scene = self.prepare_menu_uploads(scene);
+        let scene = admitted_scene.as_ref().unwrap_or(scene);
         // Every matrix below is built from these; a degenerate camera is replaced first.
         let fixed_camera = usable_camera(scene);
         let scene = fixed_camera.as_ref().unwrap_or(scene);
@@ -2852,7 +2882,6 @@ impl FrameRenderer {
             mask_unsupported,
             opaque_ix,
             mut blend_ix,
-            sky_ix,
             shadow_ix,
             texture_table_group,
         } = self.build_draw_list(
@@ -3631,7 +3660,7 @@ impl FrameRenderer {
                             texture_table_group: &texture_table_group,
                             color_format,
                             encode: key.encode,
-                            pre_exposure: cx.modes.pre_exposure,
+                            clear_color: cx.modes.clear_color,
                             single_pass: scene.quality.visibility_path.single_pass_resolve,
                             lightmap: lightmap_frame.paths.vis_resolve(),
                         },
@@ -3670,7 +3699,7 @@ impl FrameRenderer {
                             view_proj: cx.modes.view_proj,
                             internal_w: cx.modes.internal_w,
                             internal_h: cx.modes.internal_h,
-                            pre_exposure: cx.modes.pre_exposure,
+                            clear_color: cx.modes.clear_color,
                             noise_index: temporal_noise_index(cx.modes.taau_on, cx.open.temporal_index),
                             trims: rec.trims,
                             main_view: !cx.open.view_pass,
@@ -3746,7 +3775,6 @@ impl FrameRenderer {
                             draws: &draws,
                             opaque_ix: &opaque_ix,
                             blend_ix: &blend_ix,
-                            sky_ix: &sky_ix,
                             graph_sets: &graph_sets,
                             gpu_color,
                             glass_pipes: &frame_pipes.glass_pipes,
@@ -3772,7 +3800,8 @@ impl FrameRenderer {
                             internal_w: cx.modes.internal_w,
                             internal_h: cx.modes.internal_h,
                             samples,
-                            pre_exposure: cx.modes.pre_exposure,
+                            clear_color: cx.modes.clear_color,
+                            solid_clear: cx.modes.solid_clear,
                             airless: cx.modes.airless,
                             canopy_cheap,
                             in_pass_stamps: rec.in_pass_stamps,
@@ -3892,6 +3921,7 @@ impl FrameRenderer {
                             prepared_sky: prepared_sky.as_ref(),
                             taau_frozen: screen.taau_frozen,
                             screen_keyed: screen.screen_key.is_some(),
+                            viewport: cx.modes.viewport,
                         },
                     )?;
                     // The interval after this cut is the velocity and TAA resolve.
@@ -4035,6 +4065,7 @@ impl FrameRenderer {
                                 samples,
                                 keep_source: screen.screen_key.is_some() || upscaled.is_some(),
                                 double_sided: scene.double_sided,
+                                timer: &rec.timer,
                             },
                         )?;
                         if upscaled.is_some() {
@@ -4135,6 +4166,7 @@ impl FrameRenderer {
                                 view_proj: cx.modes.view_proj,
                                 viewport: cx.modes.viewport,
                                 samples,
+                                timer: &rec.timer,
                             },
                         )?;
                     }
@@ -4533,13 +4565,14 @@ mod tests {
         // transmittance map parameters (16) to 496; the image light's ground plane, view and
         // background rows plus the local capture boxes (224) to 720; the surface weather rows
         // (32) to 752; the graph clock (16) to 768; the lights-and-views block (304, ADR-7211)
-        // to 1072; the ambient volumes' rotations (64, ADR-7275) to 1136.
+        // to 1072; the ambient volumes' rotations (64, ADR-7275) to 1136; the capsule occlusion
+        // rows (16 + 32 × 16 + 512 × 16, ADR-11270) to 9856.
         // `cluster_build.wgsl` keeps the prefix through `extra`; a larger buffer bound
         // to that smaller uniform is legal.
         // The hard-surface block on `GpuMaterial` is seven extra vec4s (112 bytes)
         // past the four-vec4 base, 176; the volume transmittance vec4 makes 192; the shading
         // model block (five vec4s) 272; the five hair vec4s after it make 352.
-        assert_eq!(size_of::<LabFrame>(), 1136);
+        assert_eq!(size_of::<LabFrame>(), 9856);
         assert_eq!(size_of::<GpuMaterial>(), 352);
         assert_eq!(size_of::<LabVertex>(), 96);
         assert_eq!(size_of::<ObjectData>(), 80);

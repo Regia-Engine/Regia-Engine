@@ -772,6 +772,94 @@ fn non_finite_posture_fields_do_not_stay_in_the_pose() {
     assert!(failed.is_empty(), "{failed}");
 }
 
+/// A non-finite `body_height_target` must not pull `expected_floor` onto a lagging visual body:
+/// planted feet stay down on the floor and the healed target matches the floor plus clearance.
+#[test]
+fn a_non_finite_height_target_keeps_planted_feet_when_the_body_lags() {
+    let mut settings = params(following());
+    settings.clearance = 0.7;
+    settings.ground_band = 0.35;
+    let floor = |_: f32, _: f32| 1.0;
+
+    let body = GaitBody {
+        position: [0.0, 1.7, 0.0],
+        yaw: 0.0,
+        velocity: [0.0; 3],
+    };
+    for poison in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let mut state = GaitState::at_rest_driven(&settings, body, floor).expect("valid gait fixture");
+        assert_eq!(state.feet().iter().filter(|f| f.planted).count(), 6);
+        assert!((state.body_height_target - 1.7).abs() < 1e-6);
+
+        state.position[1] = 0.7;
+        state.body_height_target = poison;
+
+        step_gait_driven(&settings, &mut state, body, DT, floor).expect("valid gait fixture");
+        let planted = state.feet().iter().filter(|f| f.planted).count();
+        assert_eq!(
+            planted, 6,
+            "poison {poison}: planted feet must stay down (planted {planted}, refused {}, target {}, y {})",
+            state.refused, state.body_height_target, state.position[1]
+        );
+        assert_eq!(state.refused, 0, "poison {poison}: no foothold should be refused");
+        assert!(
+            (state.body_height_target - 1.7).abs() < 1e-5,
+            "poison {poison}: target should stay at 1.7, got {}",
+            state.body_height_target
+        );
+        assert!(
+            state.position[1] > 0.7,
+            "poison {poison}: lagging body should ease toward 1.7, got {}",
+            state.position[1]
+        );
+    }
+
+    // Integrating mode has no host body Y: healing must still recover from the planted feet.
+    let mut integrating =
+        GaitState::at_rest(&settings, [0.0, 1.7, 0.0], 0.0, floor).expect("valid gait fixture");
+    integrating.position[1] = 0.7;
+    integrating.body_height_target = f32::NAN;
+    step_gait(&settings, &mut integrating, [0.0; 3], DT, floor).expect("valid gait fixture");
+    let planted = integrating.feet().iter().filter(|f| f.planted).count();
+    assert_eq!(
+        planted, 6,
+        "integrating: planted feet must stay down (planted {planted}, refused {}, target {})",
+        integrating.refused, integrating.body_height_target
+    );
+    assert_eq!(integrating.refused, 0);
+    assert!(
+        (integrating.body_height_target - 1.7).abs() < 1e-5,
+        "integrating: target should stay at 1.7, got {}",
+        integrating.body_height_target
+    );
+
+    // Driven mode with every foot hanging falls back to host body Y, not the lagging visual body:
+    // with no ground in band the target holds 1.7; with ground at y = 1.0 the hanging feet find it
+    // instead of staying stuck at the lagging body's floor.
+    let mut hanging = GaitState::at_rest_driven(&settings, body, |_, _| 10.0).expect("valid gait fixture");
+    assert_eq!(hanging.feet().iter().filter(|f| f.planted).count(), 0);
+    hanging.position[1] = 0.7;
+    hanging.body_height_target = f32::NAN;
+    step_gait_driven(&settings, &mut hanging, body, DT, |_, _| 10.0).expect("valid gait fixture");
+    assert!(
+        (hanging.body_height_target - 1.7).abs() < 1e-5,
+        "all-hanging driven fallback should use host body Y 1.7, got {}",
+        hanging.body_height_target
+    );
+    hanging.position[1] = 0.7;
+    hanging.body_height_target = f32::NAN;
+    step_gait_driven(&settings, &mut hanging, body, DT, floor).expect("valid gait fixture");
+    assert!(
+        (0..6).any(|leg| hanging.is_swinging(leg)),
+        "healed target near host body Y must let hanging feet find ground at y = 1.0"
+    );
+    for _ in 0..60 {
+        step_gait_driven(&settings, &mut hanging, body, DT, floor).expect("valid gait fixture");
+    }
+    assert_eq!(hanging.feet().iter().filter(|f| f.planted).count(), 6);
+    assert!((hanging.body_height_target - 1.7).abs() < 1e-5);
+}
+
 /// A finite zero-length attitude is not a NaN. The next step rebuilds it from pitch and roll.
 #[test]
 fn zero_length_attitude_is_rebuilt() {

@@ -248,6 +248,12 @@ fn a_floated_inspector_is_its_own_os_window_listed_by_egui_and_docks_back() {
     assert_eq!(after.root.viewport_output[id].parent, egui::ViewportId::ROOT);
     let title = builder.title.clone().unwrap_or_default();
     assert!(title.starts_with("Inspector"), "{title}");
+    assert!(
+        title.contains(" — W — "),
+        "the floating title includes its project: {title}"
+    );
+    let identity = call(world, "editor.window_state", json!({})).expect("window identity");
+    assert_eq!(identity["floating_windows"][0]["title"], title);
     assert_eq!(builder.app_id.as_deref(), Some("regia.editor-panel"));
     // Opened beside the main window: the position is on the desktop, relative to the main window.
     let at = builder.position.expect("a position (the main window's is known)");

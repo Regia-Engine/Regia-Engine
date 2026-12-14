@@ -264,8 +264,82 @@ fn unsaved_edits_are_rendered_from_a_snapshot_not_the_saved_file() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// If Render movie fails before any run starts, it must not leave the editor's shot player
-/// paused: the job pauses it before asking the render host, so the error path must restore it.
+/// `editor.render_movie` with `dry_run: true` reports `unsaved: true` when the open sequence has
+/// unsaved edits and writes no snapshot file (ADR-10257), so callers know `job_text` names a
+/// snapshot that is not on disk yet.
+#[test]
+fn dry_run_of_unsaved_edits_reports_unsaved() {
+    let root = project("dry-unsaved");
+    let saved = Sequence::from_ron(SEQUENCE).expect("saved sequence");
+    let mut live = saved;
+    live.markers.push(regia_framework::sequencer::Marker {
+        name: "unsaved".into(),
+        time: 1.0,
+        payload: String::new(),
+    });
+    let mut world = world_with_open_sequence(&root, live);
+    let dry = render_movie(
+        &mut world,
+        &json!({
+            "sequence": SEQ,
+            "out": "renders/editor",
+            "width": 48,
+            "height": 32,
+            "fps": 10,
+            "end": 4,
+            "dry_run": true
+        }),
+    )
+    .expect("dry run");
+    assert_eq!(
+        dry.get("unsaved").and_then(Value::as_bool),
+        Some(true),
+        "a dry run of unsaved edits must set unsaved, got {dry}"
+    );
+    assert!(
+        !root.join(".regia/render_movie/intro.seq.ron").exists(),
+        "a dry run writes no snapshot"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The discovered method schema for `editor.render_movie` and `editor.render_movie_status`
+/// describes unsaved-edit snapshots and includes `unsaved` and `rendered_sequence`.
+#[test]
+fn render_movie_schema_describes_unsaved_edits() {
+    let (movie, _) = methods()
+        .into_iter()
+        .find(|(schema, _)| schema.name == "editor.render_movie")
+        .expect("editor.render_movie");
+    let sequence = movie
+        .params
+        .iter()
+        .find(|param| param.name == "sequence")
+        .expect("sequence param");
+    assert!(
+        !sequence.description.contains("the saved file is rendered"),
+        "sequence param still says the saved file is rendered: {}",
+        sequence.description
+    );
+    assert!(
+        movie.result.contains("unsaved"),
+        "editor.render_movie result omits unsaved: {}",
+        movie.result
+    );
+    let (status, _) = methods()
+        .into_iter()
+        .find(|(schema, _)| schema.name == "editor.render_movie_status")
+        .expect("editor.render_movie_status");
+    assert!(
+        status.result.contains("rendered_sequence") && status.result.contains("unsaved"),
+        "status result omits the unsaved fields: {}",
+        status.result
+    );
+}
+
+/// A refused start (no render-out host) leaves the editor's shot player
+/// playing and its list loaded. The pause runs only after a job id comes back, so this error
+/// path never touches playback.
 #[test]
 fn render_movie_failure_keeps_the_editors_shot_player_playing() {
     let root = project("shots");

@@ -61,8 +61,16 @@ to the new one (the rewritten files are in `fixed_referencers`), files that refe
 id (`asset:<guid>`) need no edit and are listed in `id_referencers`, the whole move is
 all-or-nothing, and it is one undo step (`undoable: true`). An existing destination is
 `asset_move_destination_exists`; nothing is moved on a refusal. Returns
-`{ from, to, fixed_referencers, id_referencers, undoable }`. (Before ADR-7822 a path mention made
-the call fail with `asset_move_referenced`; that refusal is gone.)
+`{ from, to, fixed_referencers, id_referencers, moved_variants, undoable }`. (Before ADR-7822 a
+path mention made the call fail with `asset_move_referenced`; that refusal is gone.)
+
+Localized variants follow their base (ADR-13389): when `assets/localized/<locale>/<from>` exists
+for a locale, it moves to `assets/localized/<locale>/<to>` in the same step, with its `.meta`,
+and path mentions of it are rewritten too. `moved_variants` lists them as `[{ locale, path }]`
+(the paths after the move; empty when the asset has none). A variant whose destination already
+exists refuses the whole move with `asset_move_destination_exists`. Moving a variant itself (a
+path under `assets/localized/`) moves only that file. The Localization panel's variant list is in
+[Editor Localization panel (agents)](editor-localization.md).
 
 ## `editor.delete_asset`
 
@@ -106,7 +114,8 @@ On success the content index is invalidated. One write runs at a time
 holder has the project cook lock, where an `async` job waits for it.
 
 `"(lossless_clips: true)"` on a glTF, FBX, USD or BVH source cooks its animation clips bit-exact
-instead of compressed ([lossless animation clips](lossless-clips.md), ADR-7819).
+instead of compressed, and `.meta` v4 also accepts `lossless_clip_names: ["take"]` for individual clips
+([lossless animation clips](lossless-clips.md), ADR-7819, ADR-13933, ADR-13956).
 
 ## Errors
 
@@ -130,3 +139,18 @@ instead of compressed ([lossless animation clips](lossless-clips.md), ADR-7819).
 | `tools_busy` | `set_import_settings` without `async` while another holder has the project cook lock. |
 | `import_settings_cancelled` / `import_settings_cook_failed` / `import_settings_io` | A blocking `set_import_settings` whose job was cancelled, whose cook failed (an internal error carrying this reason) or whose `.meta` could not be written; see [Import settings panel](import-settings.md). |
 | `F0002` / `F0003` / `F0001` | Malformed parameters / a missing file or no open project / an IO or cook failure (see `logs.read`). |
+
+Automatically moved variant paths and sidecars are confined to the project before the move writes anything.
+A nested symlink leading outside the project refuses the whole move with `asset_bad_destination`.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+editor.delete_asset {"path": "<path>"}
+editor.move_asset {"from": "<from>", "to": "<to>"}
+editor.reimport {"path": "<path>"}
+editor.set_import_settings {"path": "<path>"}
+```

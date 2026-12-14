@@ -728,3 +728,137 @@ fn anim_preview_sets_the_preview_speed() {
     );
     let _ = std::fs::remove_dir_all(&project);
 }
+
+#[test]
+fn outliner_batch_rename_previews_then_applies_as_one_agent_undo() {
+    let project = regia_test_utils::unique_temp_dir("outliner-rename-agent");
+    let mut agent = Agent::new(&project);
+    let a = agent.call("editor.spawn", json!({"name": "crate_1"}))["entity"].clone();
+    let b = agent.call("editor.spawn", json!({"name": "crate_2"}))["entity"].clone();
+    agent.call("editor.select", json!({"entities": [a, b]}));
+    let depth = agent.app.world().resource::<UndoStack>().undo_depth();
+    let mut params = json!({
+        "search": "^crate_(\\d+)$", "regex": true, "replace": "${1}_{n}",
+        "counter_start": 3, "counter_step": 2, "counter_padding": 2, "preview": true
+    });
+    let preview = agent.call("editor.outliner_rename_many", params.clone());
+    assert_eq!(preview["renamed"], 0);
+    assert_eq!(preview["rows"][0]["new"], "1_03");
+    assert_eq!(preview["rows"][1]["new"], "2_05");
+    assert_eq!(agent.app.world().resource::<UndoStack>().undo_depth(), depth);
+    assert!(agent.names().contains(&"crate_1".to_string()));
+    params["preview"] = json!(false);
+    let applied = agent.call("editor.outliner_rename_many", params);
+    assert_eq!(applied["renamed"], 2);
+    assert_eq!(agent.app.world().resource::<UndoStack>().undo_depth(), depth + 1);
+    assert!(agent.names().contains(&"1_03".to_string()));
+    agent.call("editor.undo", json!({}));
+    assert!(agent.names().contains(&"crate_1".to_string()));
+    assert!(agent.names().contains(&"crate_2".to_string()));
+    agent.call("editor.redo", json!({}));
+    assert!(agent.names().contains(&"2_05".to_string()));
+    let error = agent
+        .try_call(
+            "editor.outliner_rename_many",
+            json!({"replace": " ", "entities": [a, b]}),
+        )
+        .expect_err("blank names refuse the whole batch");
+    assert_eq!(
+        error.data.as_ref().expect("error data")["outliner_error"],
+        "rename_many_rows_invalid"
+    );
+    assert!(agent.names().contains(&"1_03".to_string()));
+}
+
+#[test]
+fn rename_many_empty_and_missing_entities_use_hierarchy_errors() {
+    let project = regia_test_utils::unique_temp_dir("rename-entity-errors");
+    let mut agent = Agent::new(&project);
+    let stale = agent.call("editor.spawn", json!({"name": "Removed"}))["entity"].clone();
+    agent.call("editor.delete", json!({"entities": [stale]}));
+    for (entities, expected) in [
+        (json!([]), "hierarchy_no_entities"),
+        (json!([stale]), "hierarchy_entity_missing"),
+    ] {
+        let error = agent
+            .try_call("editor.outliner_rename_many", json!({"entities": entities}))
+            .expect_err("invalid entities are refused with the hierarchy contract");
+        assert_eq!(
+            error.data.as_ref().expect("error data")["hierarchy_error"],
+            expected
+        );
+    }
+}
+
+#[derive(Component, Reflect, Clone, Debug, Default)]
+#[reflect(Component, Default)]
+struct BatchEditLink {
+    target: Option<Entity>,
+}
+
+#[test]
+fn delete_referrers_agent_query_and_clear_round_trip_through_undo_redo() {
+    let project = regia_test_utils::unique_temp_dir("delete-referrers-agent");
+    let mut agent = Agent::with(&project, |app| {
+        app.register_type::<BatchEditLink>();
+    });
+    let door = agent.call("editor.spawn", json!({"name": "Door"}))["entity"]
+        .as_u64()
+        .expect("id");
+    let guard = agent.call("editor.spawn", json!({"name": "Guard"}))["entity"]
+        .as_u64()
+        .expect("id");
+    let guard_entity = Entity::try_from_bits(guard).expect("entity bits");
+    agent
+        .app
+        .world_mut()
+        .entity_mut(guard_entity)
+        .insert(BatchEditLink {
+            target: Entity::try_from_bits(door),
+        });
+    agent.call("editor.select", json!({"entities": [door]}));
+    let depth = agent.app.world().resource::<UndoStack>().undo_depth();
+    let found = agent.call("editor.delete_referrers", json!({}));
+    assert_eq!(found["referrers"].as_array().expect("referrers").len(), 1);
+    assert_eq!(found["referrers"][0]["entity"], guard);
+    assert_eq!(found["referrers"][0]["target"], door);
+    assert_eq!(found["referrers"][0]["field"], "target");
+    assert_eq!(agent.app.world().resource::<UndoStack>().undo_depth(), depth);
+    let deleted = agent.call("editor.delete", json!({"clear_references": true}));
+    assert_eq!(deleted["referrers"], found["referrers"]);
+    assert_eq!(deleted["cleared"], 1);
+    assert_eq!(agent.app.world().resource::<UndoStack>().undo_depth(), depth + 1);
+    assert_eq!(
+        agent
+            .app
+            .world()
+            .get::<BatchEditLink>(guard_entity)
+            .expect("link")
+            .target,
+        None
+    );
+    for _ in 0..2 {
+        agent.call("editor.undo", json!({}));
+        let restored = regia_editor::command::resolve_entity(agent.app.world(), door).expect("restored door");
+        assert_eq!(
+            agent
+                .app
+                .world()
+                .get::<BatchEditLink>(guard_entity)
+                .expect("link")
+                .target,
+            Some(restored)
+        );
+        agent.call("editor.redo", json!({}));
+        assert!(regia_editor::command::resolve_entity(agent.app.world(), door).is_none());
+        assert_eq!(
+            agent
+                .app
+                .world()
+                .get::<BatchEditLink>(guard_entity)
+                .expect("link")
+                .target,
+            None
+        );
+    }
+}

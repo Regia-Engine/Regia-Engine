@@ -845,6 +845,7 @@ VfxScene::budget_stats	pub fn budget_stats(&self) -> VfxBudgetStats
 VfxScene::capture_instances	pub fn capture_instances(&self) -> VfxSceneCapture
 VfxScene::container_sizes	pub fn container_sizes(&self) -> VfxSceneSizes
 VfxScene::estimated_live	pub fn estimated_live(&self) -> u32
+VfxScene::flash_window_frames	pub fn flash_window_frames(&self) -> Option<NonZeroU32>
 VfxScene::gather_lights	pub fn gather_lights(&self, _: &mut crate::lights::VfxFrameLights, _: u32)
 VfxScene::gpu_emitter_run	pub fn gpu_emitter_run(&self, _: u64) -> Option<(u32, u32)>
 VfxScene::instance	pub fn instance(&self, _: u64) -> Option<&VfxInstance>
@@ -863,6 +864,7 @@ VfxScene::restart_idle_slots	pub fn restart_idle_slots(&mut self)
 VfxScene::restore_instances	pub fn restore_instances(&mut self, _: VfxSceneCapture) -> bool
 VfxScene::ribbon_stats	pub fn ribbon_stats(&self) -> RibbonStats
 VfxScene::ribbon_vertices	pub fn ribbon_vertices(&self) -> &[TrailVertex]
+VfxScene::set_flash_window_frames	pub fn set_flash_window_frames(&mut self, _: Option<NonZeroU32>)
 VfxScene::set_medium	pub fn set_medium(&mut self, _: crate::medium::VfxMedium)
 VfxScene::set_skin_palette	pub fn set_skin_palette(&mut self, _: u64, _: &[regia_core::math::Mat4]) -> bool
 VfxScene::set_wind	pub fn set_wind(&mut self, _: Vec3)
@@ -3008,6 +3010,9 @@ vfx_schema_fingerprint	pub fn vfx_schema_fingerprint() -> String
 vfx_warm_job	pub fn vfx_warm_job(_: Arc<Mutex<VfxGpu>>, _: Vec<wgpu::TextureFormat>) -> WarmJob
 weather	pub mod weather
 weather::CloudLookOverride	pub use CloudLookOverride
+weather::GUST_BASE_RATE_PER_S	pub const GUST_BASE_RATE_PER_S: f32
+weather::GUST_MIN_MEAN_M_PER_S	pub const GUST_MIN_MEAN_M_PER_S: f32
+weather::GUST_SPAWN_UPWIND_M	pub const GUST_SPAWN_UPWIND_M: f32
 weather::PrecipitationConfig	pub struct PrecipitationConfig { pub max_rain_mm_per_h: f32, pub max_snow_we_mm_per_h: f32, pub snow_all_below_c: f32, pub rain_all_above_c: f32, pub snow_ratio: f32, pub visible_drop_mm: f32, pub density_scale: f32, pub streak_exposure_s: f32, pub splashes: bool }
 weather::PrecipitationConfig impl Clone	derive(Clone)
 weather::PrecipitationConfig impl Copy	derive(Copy)
@@ -3084,11 +3089,18 @@ weather::WindCoupling impl Default	impl Default for WindCoupling
 weather::WindCoupling impl Deserialize	derive(Deserialize)
 weather::WindCoupling impl PartialEq	derive(PartialEq)
 weather::WindCoupling impl Serialize	derive(Serialize)
+weather::WindFieldWeatherPlugin	pub struct WindFieldWeatherPlugin;
+weather::WindFieldWeatherPlugin impl Default	derive(Default)
+weather::WindFieldWeatherPlugin impl Plugin	impl Plugin for WindFieldWeatherPlugin
+weather::blast_fronts_to_wind_sources	pub fn blast_fronts_to_wind_sources(_: Option<Res<BlastGusts>>, _: Option<Res<WindField>>, _: Local<BTreeSet<Entity>>, _: Commands)
+weather::draw_gust_front	pub fn draw_gust_front(_: u64, _: u64, _: f32, _: [f32; 2], _: f32, _: [f32; 3]) -> Option<GustFront>
 weather::drive_cloud_weather	pub use drive_cloud_weather
 weather::drive_scene_wind	pub fn drive_scene_wind(_: Option<Res<Weather>>, _: Option<Res<WeatherConfig>>, _: Option<Res<CloudSettings>>, _: Option<ResMut<SceneWind>>, _: Local<bool>, _: Commands)
 weather::drive_surface_weather	pub fn drive_surface_weather(_: Option<Res<Time>>, _: Option<Res<Weather>>, _: Option<Res<WeatherConfig>>, _: Option<Res<TimeOfDay>>, _: Option<Res<SceneWind>>, _: Option<Res<CloudSettings>>, _: Option<Res<LevelSettings>>, _: Option<ResMut<SurfaceWeather>>, _: Local<bool>, _: Commands)
 weather::drive_weather_air	pub fn drive_weather_air(_: Option<Res<Weather>>, _: Option<Res<WeatherConfig>>, _: Option<Res<PrecipitationSettings>>, _: Option<Res<LevelSettings>>, _: Option<ResMut<WeatherAir>>, _: Local<bool>, _: Commands)
+weather::drive_wind_gusts	pub fn drive_wind_gusts(_: Option<Res<Weather>>, _: Option<Res<WeatherConfig>>, _: Option<ResMut<WindField>>)
 weather::gust_factor	pub fn gust_factor(_: f64, _: f32) -> f32
+weather::gust_peak_vector	pub fn gust_peak_vector(_: &GustFront) -> Vec3
 weather::gust_turn_rad	pub fn gust_turn_rad(_: f64, _: f32) -> f32
 weather::level_clouds	pub use level_clouds
 weather::load_weather_config	pub fn load_weather_config(_: &mut World)

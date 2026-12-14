@@ -30,7 +30,7 @@ pub const MAX_MARKS: usize = 512;
 pub const MAX_NAME_BYTES: usize = 120;
 
 /// One counter sample: the frame it was taken in and its value.
-#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct CounterSample {
     /// The frame profiler's frame in progress when sampled (0 with no profiler attached).
     pub frame: u64,
@@ -39,7 +39,7 @@ pub struct CounterSample {
 }
 
 /// A counter's samples, oldest first, and their summary.
-#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct CounterSeries {
     /// The counter's name.
     pub name: String,
@@ -104,7 +104,7 @@ impl CounterSeries {
 }
 
 /// A recorded mark: a named instant.
-#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct MarkEntry {
     /// Marks recorded before this one since the process started.
     pub seq: u64,
@@ -237,18 +237,32 @@ pub fn series(name: &str) -> Option<CounterSeries> {
 pub fn note_mark(name: &str, kind: &str) {
     let mut b = board();
     let (frame, at_ns) = b.frame_and_offset();
-    let seq = b.marks_total;
-    b.marks_total += 1;
-    if b.marks.len() >= MAX_MARKS {
-        b.marks.pop_front();
+    b.push_mark(name, kind, frame, at_ns);
+}
+
+/// [`note_mark`] tagged with `profiler`'s frame in progress instead of the attached one (and
+/// without attaching it): a host running more than one frame profiler in a process (an embedded
+/// runtime next to the editor) marks its own frames.
+pub fn note_mark_on(profiler: &regia_core::profiling::FrameProfiler, name: &str, kind: &str) {
+    let (frame, at_ns) = profiler.frame_in_progress();
+    board().push_mark(name, kind, frame, at_ns);
+}
+
+impl Board {
+    fn push_mark(&mut self, name: &str, kind: &str, frame: u64, at_ns: u64) {
+        let seq = self.marks_total;
+        self.marks_total += 1;
+        if self.marks.len() >= MAX_MARKS {
+            self.marks.pop_front();
+        }
+        self.marks.push_back(MarkEntry {
+            seq,
+            name: cut(name).to_owned(),
+            kind: cut(kind).to_owned(),
+            frame,
+            at_ns,
+        });
     }
-    b.marks.push_back(MarkEntry {
-        seq,
-        name: cut(name).to_owned(),
-        kind: cut(kind).to_owned(),
-        frame,
-        at_ns,
-    });
 }
 
 /// The kept marks recorded at or after `since_seq`, oldest first.
@@ -375,6 +389,24 @@ mod tests {
         if !frame_profiler_attached() {
             assert_eq!(mark.at_ns, 0);
         }
+    }
+
+    /// ADR-12505: a mark noted on a given profiler carries that profiler's frame in progress,
+    /// whatever profiler the listing has attached, and does not attach it.
+    #[test]
+    fn a_mark_noted_on_a_profiler_carries_its_frame() {
+        let profiler = regia_core::profiling::FrameProfiler::new();
+        for _ in 0..5 {
+            profiler.end_frame();
+        }
+        let before = marks_since(0).last().map_or(0, |m| m.seq + 1);
+        note_mark_on(&profiler, "note_on_test.wave", "wave");
+        let mark = marks_since(before)
+            .into_iter()
+            .find(|m| m.name == "note_on_test.wave")
+            .expect("kept");
+        assert_eq!((mark.frame, mark.kind.as_str()), (5, "wave"));
+        assert_eq!(Some(mark.frame), profiler.newest_frame_number().map(|n| n + 1));
     }
 
     #[test]

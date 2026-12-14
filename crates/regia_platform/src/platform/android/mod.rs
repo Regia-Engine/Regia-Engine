@@ -472,3 +472,21 @@ pub(crate) fn raise_instance_window(_pid: u32) -> bool {
 pub(crate) fn hide_window_now(_window: &winit::window::Window) -> &'static str {
     "android: left to the process end"
 }
+
+/// Cursor-grab backend on Android (ADR-11565).
+#[cfg(has_window)]
+pub(crate) fn cursor_grab_backend(_window: &winit::window::Window) -> crate::cursor_grab::CursorGrabBackend {
+    crate::cursor_grab::CursorGrabBackend::Android
+}
+
+/// Applies `requested` cursor grab on Android (ADR-11565): `None` succeeds with free cursor;
+/// `Confined` and `Locked` return a typed `CursorGrabErrorKind::NotSupported` error.
+#[cfg(has_window)]
+pub(crate) fn apply_cursor_grab(
+    _window: &winit::window::Window,
+    requested: crate::CursorGrab,
+) -> Result<crate::cursor_grab::CursorGrabApplied, crate::cursor_grab::CursorGrabError> {
+    crate::cursor_grab::resolve_cursor_grab(requested, crate::cursor_grab::CursorGrabBackend::Android, |_| {
+        Ok(())
+    })
+}

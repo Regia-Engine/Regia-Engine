@@ -382,6 +382,12 @@ pub const MATRIX: &[FeatureSet] = &[
         .tests()
         .why("QUIC datagrams (RFC 9221) under the existing reliability layer (ADR-3970)"),
     set("regia-net-quic", "regia", &["net-quic"]).why("regia::net QUIC datagram socket (ADR-3970)"),
+    set("net-web-gateway", "regia_net", &["web-gateway"])
+        .tests()
+        .why("the browser gateway's WebSocket endpoint and its real-TCP interop test (ADR-11331)"),
+    set("net-web-transport", "regia_net", &["web-gateway", "web-transport"])
+        .tests()
+        .why("the browser gateway's HTTP/3 WebTransport endpoint and its real-QUIC interop tests (ADR-11350)"),
 
     set("configurator-core", "regia_configurator", &[])
         .bare()
@@ -432,6 +438,15 @@ pub const MATRIX: &[FeatureSet] = &[
     set("detsim-serde", "regia_detsim", &["serde"])
         .tests()
         .why("serde derives on the lockstep hover parameters and state (ADR-8079); nothing in the workspace turns it on"),
+    set("phys-core-parallel", "regia_phys_core", &["parallel"])
+        .tests()
+        .why("the threaded Mode::Fast session over bevy_tasks and the wide_threads determinism tests (ADR-14317, ADR-14579); lockstep crates build the off side"),
+    set("physics-capture", "regia_physics", &["capture"])
+        .tests()
+        .why("the per-step capture hook, PhysicsCapture and the facade test (ADR-14718); regia_agent turns it on, a default physics build leaves it off"),
+    set("physics-phys-v2", "regia_physics", &["phys_v2"])
+        .tests()
+        .why("the 3D world stepped on regia_phys_core instead of rapier's pipeline, and the phys_v2 tests (ADR-14796); a default physics build stays on rapier"),
     set("net-soak-desync-inject", "regia_net_soak", &["desync-inject"])
         .tests()
         .why("the lockstep fault hook (LockSim::perturb, the planted drift, the bot's --inject-desync-at) and the tests that plant a divergence: in a build exactly when the feature is named (ADR-8209)"),
@@ -457,6 +472,9 @@ pub const MATRIX: &[FeatureSet] = &[
     set("xr-openxr-loader", "regia_xr", &["openxr-loader"])
         .tests()
         .why("the dynamic OpenXR loader binding, desktop only (ADR-10428); a default build leaves it off"),
+    set("web-test-hooks", "regia_web", &["test-hooks"])
+        .tests()
+        .why("PlayerOptions::test_allocation_failure for the OOM acceptance harness; the browser half builds with the wasm32 player, a shipping player leaves it off"),
 ];
 
 /// Features deliberately not in [`MATRIX`], as `(package, feature, reason)`; `*` is every feature of
@@ -496,6 +514,16 @@ pub const OUTSIDE: &[(&str, &str, &str)] = &[
         "regia_detsim",
         "fp-test-hooks",
         "a dev-only test hook: regia_framework's dev-dependency turns it on in every workspace test build (ADR-8526); every non-test build compiles the off side",
+    ),
+    (
+        "regia_phys_core",
+        "fp-test-hooks",
+        "the same dev-only test hook, forwarded from regia_detsim's `fp-test-hooks` and turned on by regia_detsim's dev-dependency (ADR-8526, ADR-14144); every non-test build compiles the off side",
+    ),
+    (
+        "regia_net",
+        "browser-webtransport",
+        "a wasm32-only module (web::browser_wt is cfg'd to wasm32-unknown-unknown): a native row would compile nothing; wasm32 clippy (`cargo clippy -p regia_net --no-default-features --features browser-webtransport --target wasm32-unknown-unknown`) builds it (ADR-11806)",
     ),
 ];
 

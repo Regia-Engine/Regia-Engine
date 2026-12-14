@@ -88,3 +88,48 @@ are `F0002` errors. An `entity` that does not exist, or has no `Collider` or
   split a long interval into steps for a ballistic arc.
 - `SweptCcd` bodies run the same sweep inside the physics step. See
   [Continuous collision detection](../systems/physics-ccd.md).
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+physics.time_of_impact {
+                         "a": {
+                           "shape": {
+                             "half_extents": [
+                               1.0,
+                               0.02,
+                               0.02
+                             ],
+                             "kind": "box"
+                           }
+                         },
+                         "b": {
+                           "position": [
+                             0,
+                             0.5,
+                             0
+                           ],
+                           "shape": {
+                             "half_extents": [
+                               2.0,
+                               0.01,
+                               2.0
+                             ],
+                             "kind": "box"
+                           }
+                         },
+                         "motion": {
+                           "a": {
+                             "angular": [
+                               0,
+                               0,
+                               60
+                             ]
+                           },
+                           "duration": 0.1
+                         }
+                       }
+```

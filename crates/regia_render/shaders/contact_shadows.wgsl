@@ -258,8 +258,16 @@ fn cs_main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index
             has_plane = true;
         }
         var occlusion = 0.0;
+        // Hard near the caster, fading toward the end of the march: the weight a hit at step i
+        // gives never rises with i, so once the occlusion reaches this step's weight no later
+        // step can raise it and the march stops (the result is the same as marching on).
+        let fade_span = max(f32(steps) - hard, 1.0);
         for (var i = 1u; i <= steps; i++) {
             let fi = f32(i);
+            let weight = select(clamp((f32(steps) - fi) / fade_span, 0.0, 1.0), 1.0, fi <= hard);
+            if (occlusion >= weight) {
+                break;
+            }
             var zr: f32;
             if (toward) {
                 if (fi >= m) {
@@ -278,26 +286,28 @@ fn cs_main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index
             // What the strip depths of the sample and the receiver may be off by (grazing
             // ground, silhouettes), on top of the bias.
             let slack = params.tune.x * zr + strip_err[si] + err0;
-            // An occluder rises off the receiver's surface toward the camera: a sample on
-            // that surface (or behind it) is the receiver itself, however the thickness
-            // heuristic places it relative to the ray. A sunlit surface facing away from the
-            // camera (inside-out meshes, smoothed normals past a silhouette) otherwise darkens
-            // itself, because its nearer part lies in front of every ray leaving it.
-            var off_surface = true;
-            if (has_plane) {
-                let inv_p = inv0 + g * fi;
-                // A plane receding past the horizon (1/z <= 0) is behind everything.
-                if (inv_p > 0.0) {
-                    let zp = 1.0 / inv_p;
-                    off_surface = zp - zs > params.tune.x * zp + strip_err[si] + err0;
+            // The sample must be in front of the ray by more than the slack and closer than the
+            // assumed occluder thickness.
+            if (gap > slack && gap < thickness) {
+                // ... and off the receiver's own surface: an occluder rises off the receiver's
+                // surface toward the camera, so a sample on that surface (or behind it) is the
+                // receiver itself, however the thickness heuristic places it relative to the
+                // ray. A sunlit surface facing away from the camera (inside-out meshes, smoothed
+                // normals past a silhouette) otherwise darkens itself, because its nearer part
+                // lies in front of every ray leaving it. Tested only for candidate samples, so
+                // the plane's reciprocal is not paid on every step.
+                var off_surface = true;
+                if (has_plane) {
+                    let inv_p = inv0 + g * fi;
+                    // A plane receding past the horizon (1/z <= 0) is behind everything.
+                    if (inv_p > 0.0) {
+                        let zp = 1.0 / inv_p;
+                        off_surface = zp - zs > params.tune.x * zp + strip_err[si] + err0;
+                    }
                 }
-            }
-            // The sample must be in front of the ray by more than the slack, closer than the
-            // assumed occluder thickness, and off the receiver's own surface.
-            if (gap > slack && gap < thickness && off_surface) {
-                // Hard near the caster, fading toward the end of the march.
-                let weight = clamp((f32(steps) - fi) / max(f32(steps) - hard, 1.0), 0.0, 1.0);
-                occlusion = max(occlusion, select(weight, 1.0, fi <= hard));
+                if (off_surface) {
+                    occlusion = max(occlusion, weight);
+                }
             }
         }
         let fade = 1.0 - smoothstep(params.tune2.x, params.tune2.y, z0);

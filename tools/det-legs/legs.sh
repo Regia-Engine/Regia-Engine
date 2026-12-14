@@ -13,13 +13,15 @@
 #   legs.sh timing <native|android|windows-gnu> <out-or-stage-dir>
 #       R3: the broadphase cost example (release). native runs it here; the others stage it under timing/, and
 #       `sh run-stage.sh timing` runs it on the device (pin one quiet core where the host allows it).
-#   legs.sh summarize <leg-dir>...
-#       one table of every golden line and test result across the legs (the leg name is the directory name).
+#   legs.sh summarize [--suite name]... <leg-dir>...
+#       one table of every golden line and test result across the legs (the leg name is the directory name). The
+#       expected goldens are the committed goldens of the selected suites (--suite, else every suite with goldens).
 #   legs.sh accept <leg-dir> [--apply]
 #       merge the target lines a bless run added (each equal to the reference line) into this tree's goldens.
 #
 # Environment: CARGO (default `cargo`; on the test machine run legs.sh itself under ~/bin/rig-slot.sh), THREADS (default 8),
-# ANDROID_NDK_HOME (android: r27 or r28; qemu: r27, whose libdl.a links statically), CARGO_TARGET_DIR.
+# ANDROID_NDK_HOME (android: r27 or r28; qemu: r27, whose libdl.a links statically), CARGO_TARGET_DIR, RUSTC (qemu:
+# builds the no-op liblog, default `rustc`).
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
 REPO=$(cd "$HERE/../.." && pwd)
@@ -38,8 +40,23 @@ suite_names() {
   awk -F' *\\| *' -v w="$1" '$0 !~ /^#/ && NF >= 5 { gsub(/^ +| +$/, "", $1); if (w == "native" || $2 == "all") print $1 }' "$SUITES"
 }
 
+# qemu_liblog <dir>: build qemu-liblog-stub.rs into <dir>/liblog.a and print <dir>. The NDK has no static liblog, and a
+# +crt-static executable that reaches regia_core (android_logger) links -llog; a qemu run reads no logcat.
+qemu_liblog() {
+  out="$1"
+  mkdir -p "$out" || return 1
+  ar=$(ls "${ANDROID_NDK_HOME:-/nonexistent}"/toolchains/llvm/prebuilt/*/bin/llvm-ar 2>/dev/null | head -n 1)
+  [ -n "$ar" ] && [ -x "$ar" ] || { echo "no llvm-ar under ANDROID_NDK_HOME" >&2; return 1; }
+  "${RUSTC:-rustc}" --edition 2024 --crate-type lib --crate-name regia_qemu_liblog --emit obj -C panic=abort \
+    -C codegen-units=1 -C opt-level=1 --target aarch64-linux-android -o "$out/liblog.o" "$HERE/qemu-liblog-stub.rs" \
+    || return 1
+  rm -f "$out/liblog.a"
+  "$ar" rcs "$out/liblog.a" "$out/liblog.o" || return 1
+  echo "$out"
+}
+
 cmd=${1:-}
-[ -n "$cmd" ] || { sed -n '2,22p' "$0"; exit 2; }
+[ -n "$cmd" ] || { sed -n '2,23p' "$0"; exit 2; }
 shift
 
 case "$cmd" in
@@ -68,6 +85,13 @@ build)
   for s in $names; do
     [ "$(suite_field "$s" 2)" = all ] || { echo "skip $s: native only"; continue; }
     args=$(suite_field "$s" 4)
+    # A stage holds only library and integration-test executables. Without an explicit target selection,
+    # `cargo test --no-run` also builds examples, and a cdylib example cannot link as a +crt-static Android
+    # executable (the qemu leg), so a row that selects no targets builds `--lib --tests` here.
+    case " $args " in
+      *" --lib "*|*" --test "*|*" --tests "*) ;;
+      *) args="$args --lib --tests" ;;
+    esac
     echo "== $(date +%T) build $leg $s"
     case "$leg" in
       android)
@@ -75,9 +99,11 @@ build)
         $CARGO ndk -t arm64-v8a --platform 26 test $args --no-run || die "build $leg $s failed"
         deps="$tdir/aarch64-linux-android/debug/deps" ;;
       qemu)
-        # A static Android executable, so qemu-aarch64 user mode needs no bionic sysroot (det-golden-runners).
+        # A static Android executable, so qemu-aarch64 user mode needs no bionic sysroot (det-golden-runners), with
+        # the no-op liblog on the search path (qemu_liblog).
+        liblog=$(qemu_liblog "$tdir/static/qemu-liblog") || die "build the qemu liblog stub failed"
         # shellcheck disable=SC2086
-        RUSTFLAGS="${RUSTFLAGS:-} -C target-feature=+crt-static" CARGO_TARGET_DIR="$tdir/static" \
+        RUSTFLAGS="${RUSTFLAGS:-} -C target-feature=+crt-static -L native=$liblog" CARGO_TARGET_DIR="$tdir/static" \
           $CARGO ndk -t arm64-v8a --platform 26 test $args --no-run || die "build $leg $s failed"
         deps="$tdir/static/aarch64-linux-android/debug/deps" ;;
       windows-gnu)

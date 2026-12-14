@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Linux, Windows and macOS. OS-specific services live in `linux.rs`, `windows.rs` and
-//! `macos.rs`; this module holds what the desktop platforms share.
+//! Linux, Windows and macOS, and for now browsers (`wasm32`). OS-specific services live in `linux.rs`,
+//! `windows.rs`, `macos.rs` and `web.rs`; this module holds what they share.
 
 use std::time::Duration;
 
@@ -23,6 +23,9 @@ pub(crate) use super::linux::{open_url, os_info, system_locale};
 pub(crate) use super::macos::{open_url, os_info, system_locale};
 #[cfg(windows)]
 pub(crate) use super::windows::{open_url, os_info, system_captions, system_locale};
+// Browsers (spec 141, ADR-11334): explicit, never the Unix or Windows branch.
+#[cfg(target_arch = "wasm32")]
+pub(crate) use super::web::{open_url, os_info, system_locale};
 
 /// Desktop Linux and macOS have no setting for it.
 #[cfg(not(windows))]
@@ -43,6 +46,8 @@ pub(crate) fn build_event_loop(_world: &mut World) -> Result<EventLoop<()>, Even
     if regia_core::brand::env_var_os("REGIA_WINIT_ANY_THREAD").is_some() {
         apply_winit_any_thread(&mut builder);
     }
+    #[cfg(target_os = "linux")]
+    super::linux::apply_window_backend(&mut builder);
     Ok(builder.build()?)
 }
 

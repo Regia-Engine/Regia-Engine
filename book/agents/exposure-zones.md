@@ -308,3 +308,13 @@ The acceptance drive walks each Switchbacks mouth at 2 m and a frame step of 0.2
 change per sample is at most 0.5 EV. The outdoor and interior floors in that test are the caller's
 (11.5 and 9.0). They are not engine defaults. The Switchbacks cook has 37 sections (the plan's name
 for the test says 35; the count is the cook's, spec 121 § 5.6).
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+render.exposure_log {"action": "start"}
+render.get_exposure
+```

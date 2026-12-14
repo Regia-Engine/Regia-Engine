@@ -1864,7 +1864,7 @@ fn a_nav_surface_paints_its_colliders_triangles_into_the_cooked_tiles() {
         &[(SURFACE, "(area: 5)".to_owned())],
     );
     let scene = level(&[floor, strip], "");
-    let (triangles, areas) = static_collider_surface(&scene, &registry());
+    let (triangles, areas) = static_collider_surface(&scene, &registry()).expect("surface");
     assert_eq!(triangles.len(), areas.len());
     assert!(areas.contains(&5) && areas.contains(&0));
     assert_eq!(
@@ -1962,6 +1962,127 @@ fn a_nav_surface_past_the_last_area_id_fails_the_cook() {
     );
     let err = cook_nav_cells(&scene).err().expect("fails");
     assert!(err.to_string().contains("nav surface"), "{err}");
+}
+
+/// Per-triangle area paint (ADR-11424, `book/agents/navigation-editor-tools.md`): one painted triangle
+/// of a collider keeps its area id through the streaming cook and comes back from the cooked cells,
+/// while the collider's other top triangle stays the collider's own `NavSurface` area.
+#[test]
+fn area_paint_reaches_the_streaming_cook() {
+    const SURFACE: &str = "regia_framework::nav_world::NavSurface";
+    const PAINT: &str = "regia_framework::nav_world::NavTrianglePaint";
+    const MUD: u8 = 7;
+    const ROAD: u8 = 2;
+    // Find the floor's two top triangles (a box has 12; its top face is y = 0).
+    let probe = level(&[static_box(1, at(0.0, -0.5, 0.0), "(12.0, 0.5, 12.0)", &[])], "");
+    let (triangles, _) = static_collider_surface(&probe, &registry()).expect("surface");
+    let top: Vec<usize> = (0..triangles.len())
+        .filter(|&i| triangles[i].iter().all(|v| v.y.abs() < 1e-5))
+        .collect();
+    assert_eq!(top.len(), 2, "two top triangles: {triangles:?}");
+    let (painted, other) = (top[0], top[1]);
+    let centroid = |i: usize| (triangles[i][0] + triangles[i][1] + triangles[i][2]) / 3.0;
+
+    let scene = level(
+        &[static_box(
+            1,
+            at(0.0, -0.5, 0.0),
+            "(12.0, 0.5, 12.0)",
+            &[
+                (SURFACE, format!("(area: {ROAD})")),
+                (
+                    PAINT,
+                    format!("(triangles: [(triangle: {painted}, area: {MUD})])"),
+                ),
+            ],
+        )],
+        "",
+    );
+    let (_, areas) = static_collider_surface(&scene, &registry()).expect("surface");
+    assert_eq!(areas[painted], MUD);
+    assert_eq!(
+        areas.iter().filter(|&&a| a == MUD).count(),
+        1,
+        "one triangle painted"
+    );
+    assert_eq!(areas[other], ROAD, "the rest keep the collider's area");
+
+    let cooked = cook_nav_cells(&scene).expect("cooks");
+    let cache = load_cooked_cache(&cooked);
+    let lift = Vec3::new(0.0, 0.2, 0.0);
+    assert_eq!(
+        nav_area_at(&cache, centroid(painted) + lift),
+        MUD,
+        "the painted triangle"
+    );
+    assert_eq!(
+        nav_area_at(&cache, centroid(other) + lift),
+        ROAD,
+        "the unpainted one"
+    );
+    let again = cook_nav_cells(&scene).expect("cooks");
+    assert_eq!(cooked.cells, again.cells, "cook twice is byte-identical");
+}
+
+/// A painted triangle number past the collider's triangles fails the cook with a message, and a
+/// paint row past area 63 fails it as a `NavSurface` id would.
+#[test]
+fn a_triangle_paint_out_of_range_fails_the_cook() {
+    const PAINT: &str = "regia_framework::nav_world::NavTrianglePaint";
+    let past = level(
+        &[static_box(
+            1,
+            at(0.0, -0.5, 0.0),
+            "(12.0, 0.5, 12.0)",
+            &[(PAINT, "(triangles: [(triangle: 12, area: 3)])".to_owned())],
+        )],
+        "",
+    );
+    let err = cook_nav_cells(&past).err().expect("fails");
+    assert!(
+        err.to_string()
+            .contains("triangle 12 is past the collider's 12 triangles"),
+        "{err}"
+    );
+    let big = level(
+        &[static_box(
+            1,
+            at(0.0, -0.5, 0.0),
+            "(12.0, 0.5, 12.0)",
+            &[(PAINT, "(triangles: [(triangle: 0, area: 64)])".to_owned())],
+        )],
+        "",
+    );
+    let err = cook_nav_cells(&big).err().expect("fails");
+    assert!(err.to_string().contains("nav surface"), "{err}");
+}
+
+/// A `NavTrianglePaint` component whose RON does not decode fails the cook with a
+/// `StreamCookError::Settings` naming the entity guid instead of silently dropping the paint.
+#[test]
+fn malformed_triangle_paint_fails_the_cook() {
+    const PAINT: &str = "regia_framework::nav_world::NavTrianglePaint";
+    let scene = level(
+        &[static_box(
+            1,
+            at(0.0, -0.5, 0.0),
+            "(12.0, 0.5, 12.0)",
+            &[(PAINT, "(triangles: [(triangle: \"bad\", area: 3)])".to_owned())],
+        )],
+        "",
+    );
+    let guid = scene.entities[0].guid.to_string();
+    let err = cook_nav_cells(&scene)
+        .err()
+        .expect("malformed NavTrianglePaint must fail the cook");
+    assert!(
+        matches!(&err, StreamCookError::Settings(_)),
+        "expected StreamCookError::Settings, got {err:?}"
+    );
+    assert!(
+        err.to_string().contains(&guid),
+        "error must name entity guid {guid}: {err}"
+    );
 }
 
 /// One cooked blob of `len` bytes, named for `id`.

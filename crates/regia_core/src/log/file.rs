@@ -27,7 +27,10 @@ impl FileSink {
     /// Creates `dir/<YYYY-MM-DD_HH-MM-SS>.log` and deletes the oldest session logs so that at most
     /// `max_files` remain (including the new one). Only regular files named exactly like the ones
     /// this sink creates (`<YYYY-MM-DD_HH-MM-SS>.log` or `<YYYY-MM-DD_HH-MM-SS>_<N>.log`) are
-    /// counted or deleted: another program's `.log`, a symlink or a directory is never touched.
+    /// counted or deleted. Archived `.log.zst` sessions and leftover `.log.zst.pending` archive
+    /// staging files also count (unleased `.log.zst.pending` files are reclaimed before published
+    /// logs). A leased live session or active staging file, another program's `.log`, a symlink or
+    /// a directory is never touched; live sessions may keep the directory above the requested cap.
     pub fn create(dir: &Path, max_files: usize) -> io::Result<Self> {
         fs::create_dir_all(dir)?;
         let secs = SystemTime::now()
@@ -41,7 +44,7 @@ impl FileSink {
         let mut path = dir.join(format!("{stem}.log"));
         let mut n = 1u32;
         let file = loop {
-            match fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+            match super::platform::create(&path) {
                 Ok(file) => break file,
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists && n < 10_000 => {
                     path = dir.join(format!("{stem}_{n}.log"));
@@ -67,6 +70,15 @@ impl FileSink {
         Ok(sink)
     }
 
+    pub(super) fn into_worker(self) -> io::Result<(PathBuf, File)> {
+        let path = (*self.path).clone();
+        let writer = Arc::try_unwrap(self.file)
+            .map_err(|_| io::Error::other("session file already shared"))?
+            .into_inner();
+        let file = writer.into_inner().map_err(|error| error.into_error())?;
+        Ok((path, file))
+    }
+
     /// Path of the session file.
     pub fn path(&self) -> &Path {
         &self.path
@@ -88,17 +100,30 @@ impl FileSink {
     }
 }
 
-/// Whether `path` is a session log this sink could have created: a regular file (a symlink is
-/// not followed and not owned) whose name is exactly `YYYY-MM-DD_HH-MM-SS.log` or
-/// `YYYY-MM-DD_HH-MM-SS_N.log` with `N` of one to four digits (the collision counter of
-/// `FileSink::create`). Every other name, `.log` or not, belongs to someone else and is kept.
-fn is_owned_log(path: &Path) -> bool {
+/// Strips an owned session log suffix (`.log`, `.log.zst`, or `.log.zst.pending`), returning
+/// `(stem, is_pending)`.
+fn owned_stem(path: &Path) -> Option<(&str, bool)> {
+    let name = path.file_name()?.to_str()?;
+    if let Some(stem) = name.strip_suffix(".log.zst.pending") {
+        Some((stem, true))
+    } else if let Some(stem) = name
+        .strip_suffix(".log.zst")
+        .or_else(|| name.strip_suffix(".log"))
+    {
+        Some((stem, false))
+    } else {
+        None
+    }
+}
+
+/// Whether `path` is a session log (or archive staging file) this sink could have created: a
+/// regular file (a symlink is not followed and not owned) whose name is exactly
+/// `YYYY-MM-DD_HH-MM-SS.log` or `YYYY-MM-DD_HH-MM-SS_N.log` with `N` of one to four digits (the
+/// collision counter of `FileSink::create`), optionally followed by `.zst` or `.zst.pending`.
+/// Every other name belongs to someone else.
+pub(super) fn is_owned_log(path: &Path) -> bool {
     const STAMP: &[u8; 19] = b"dddd-dd-dd_dd-dd-dd";
-    let Some(stem) = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .and_then(|name| name.strip_suffix(".log"))
-    else {
+    let Some((stem, _)) = owned_stem(path) else {
         return false;
     };
     let Some((stamp, rest)) = stem.as_bytes().split_at_checked(STAMP.len()) else {
@@ -119,35 +144,68 @@ fn is_owned_log(path: &Path) -> bool {
     stamp_ok && counter_ok && fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_file())
 }
 
-/// Chronological sort key of a session log name: the start-time stem, then the same-second
-/// collision counter (`<stem>.log` is 0, `<stem>_N.log` is N), so `_10` sorts after `_2`.
-fn log_sort_key(path: &Path) -> (String, u32) {
-    let stem = path
-        .file_stem()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    match stem.rsplit_once('_') {
+/// Retention sort key of a session log name: leftover `.log.zst.pending` staging files sort before
+/// published `.log`/`.log.zst` sessions so incomplete or duplicate staging entries are reclaimed
+/// first, then chronologically by the start-time stem and same-second collision counter
+/// (`<stem>.log` is 0, `<stem>_N.log` is N), so `_10` sorts after `_2`.
+fn log_sort_key(path: &Path) -> (bool, String, u32) {
+    let (stem, pending) = owned_stem(path)
+        .map(|(stem, pending)| (stem.to_owned(), pending))
+        .unwrap_or_else(|| {
+            let stem = path
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            (stem, false)
+        });
+    let (base, counter) = match stem.rsplit_once('_') {
         Some((base, n)) if n.bytes().all(|b| b.is_ascii_digit()) && !n.is_empty() => {
             (base.to_owned(), n.parse().unwrap_or(u32::MAX))
         }
         _ => (stem, 0),
+    };
+    (!pending, base, counter)
+}
+
+/// Removes `path` only after acquiring an exclusive lease on it (dropping the lease immediately
+/// after unlinking so a sibling hard link, such as a leftover `.log.zst.pending` linked to
+/// `.log.zst`, is not blocked by our own lock).
+fn remove_if_unleased(path: &Path) -> io::Result<()> {
+    let Some(lease) = (match super::platform::try_open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    }) else {
+        return Ok(());
+    };
+    let result = fs::remove_file(path);
+    drop(lease);
+    match result {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
     }
 }
 
 /// Removes the oldest session logs this sink owns (see `is_owned_log`) in `dir` until at most
 /// `keep` remain and their bytes, including `live`, are at most `max_total_bytes`. Names sort
-/// chronologically (see `log_sort_key`). `live` is never removed, even when a clock step backward
-/// makes its name the oldest. Every other entry is left in place and is not counted.
+/// by `log_sort_key` (stale `.log.zst.pending` first, then chronologically). `live` is never
+/// removed, even when a clock step backward makes its name the oldest. Every other entry is left
+/// in place and is not counted.
 fn prune(dir: &Path, keep: usize, live: &Path, max_total_bytes: u64) -> io::Result<()> {
+    // Probe each candidate individually and release the probe lease immediately: holding all
+    // leases at once would self-block when a leftover `.log.zst.pending` is hard-linked to
+    // `.log.zst` (both Unix flock and Windows sharing modes are per-inode/file).
     let mut logs: Vec<PathBuf> = fs::read_dir(dir)?
         .filter_map(|e| e.ok().map(|e| e.path()))
         .filter(|p| p != live && is_owned_log(p))
+        .filter(|path| matches!(super::platform::try_open(path), Ok(Some(_))))
         .collect();
     logs.sort_by_key(|p| log_sort_key(p));
     // The live file counts toward `keep`.
     let excess = logs.len().saturating_sub(keep.saturating_sub(1));
     for old in &logs[..excess] {
-        fs::remove_file(old)?;
+        remove_if_unleased(old)?;
     }
     let mut index = excess;
     loop {
@@ -158,14 +216,18 @@ fn prune(dir: &Path, keep: usize, live: &Path, max_total_bytes: u64) -> io::Resu
         if total <= max_total_bytes || index >= logs.len() {
             break;
         }
-        fs::remove_file(&logs[index])?;
+        remove_if_unleased(&logs[index])?;
         index += 1;
     }
     Ok(())
 }
 
 fn file_len(path: &Path) -> io::Result<u64> {
-    Ok(fs::symlink_metadata(path)?.len())
+    match fs::symlink_metadata(path) {
+        Ok(meta) => Ok(meta.len()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(0),
+        Err(error) => Err(error),
+    }
 }
 
 /// Writer handed to `tracing-subscriber` for one event.
@@ -504,6 +566,23 @@ mod tests {
         }
     }
 
+    /// Sets a file's or directory's modification time. Windows needs a handle with
+    /// `FILE_WRITE_ATTRIBUTES` (0x100) and, for a directory, `FILE_FLAG_BACKUP_SEMANTICS`
+    /// (0x0200_0000); a read-only `File::open` handle is refused there with `Access is denied`.
+    fn set_mtime(path: &Path, time: SystemTime) -> io::Result<()> {
+        #[cfg(windows)]
+        let file = {
+            use std::os::windows::fs::OpenOptionsExt;
+            fs::OpenOptions::new()
+                .access_mode(0x100)
+                .custom_flags(0x0200_0000)
+                .open(path)?
+        };
+        #[cfg(not(windows))]
+        let file = fs::File::open(path)?;
+        file.set_modified(time)
+    }
+
     /// A far-future or epoch mtime does not choose the victim and does not remove a non-log file.
     #[test]
     fn mtime_does_not_reorder_logs_or_wipe_other_files() {
@@ -512,18 +591,9 @@ mod tests {
         plant(&dir, "2020-01-02_00-00-00.log", 50);
         fs::write(dir.join("notes.txt"), b"keep").expect("notes");
         let future = UNIX_EPOCH + std::time::Duration::from_secs(4_102_444_799);
-        File::open(dir.join("2020-01-01_00-00-00.log"))
-            .expect("open")
-            .set_modified(future)
-            .expect("mtime");
-        File::open(dir.join("2020-01-02_00-00-00.log"))
-            .expect("open")
-            .set_modified(UNIX_EPOCH)
-            .expect("mtime");
-        File::open(dir.join("notes.txt"))
-            .expect("open")
-            .set_modified(UNIX_EPOCH)
-            .expect("mtime");
+        set_mtime(&dir.join("2020-01-01_00-00-00.log"), future).expect("mtime");
+        set_mtime(&dir.join("2020-01-02_00-00-00.log"), UNIX_EPOCH).expect("mtime");
+        set_mtime(&dir.join("notes.txt"), UNIX_EPOCH).expect("mtime");
         let _sink = FileSink::create(&dir, 2).expect("sink");
         assert!(
             !dir.join("2020-01-01_00-00-00.log").exists(),
@@ -629,5 +699,80 @@ mod tests {
         assert_eq!(fs::read(real.join("src.txt")).expect("src"), b"keep");
         let _ = fs::remove_dir_all(&real);
         let _ = fs::remove_dir_all(&parent);
+    }
+
+    #[test]
+    fn retention_owns_and_prunes_stale_pending_files_including_hard_links() {
+        // Count cap owns `.log.zst.pending`, reclaims stale pending files before published
+        // logs, and ignores foreign near-misses.
+        let dir = regia_test_utils::unique_temp_dir("pending-count-cap");
+        plant(&dir, "2020-01-01_00-00-00.log", 100);
+        plant(&dir, "2020-01-02_00-00-00.log.zst.pending", 100);
+        plant(&dir, "2020-01-01_00-00-00.log.pending", 100);
+        plant(&dir, "foreign.log.zst.pending", 100);
+        let _sink = FileSink::create(&dir, 2).expect("sink");
+        assert!(
+            !dir.join("2020-01-02_00-00-00.log.zst.pending").exists(),
+            "retention must own and prune stale .log.zst.pending files"
+        );
+        assert!(
+            dir.join("2020-01-01_00-00-00.log").is_file(),
+            "stale .pending must be reclaimed before an older published session log"
+        );
+        assert!(dir.join("2020-01-01_00-00-00.log.pending").is_file());
+        assert!(dir.join("foreign.log.zst.pending").is_file());
+
+        // Hard-linked `.log.zst` + `.log.zst.pending` (crash after hard_link, before unlink):
+        // byte cap below one file deletes BOTH links so disk space is actually freed.
+        let dir_both = regia_test_utils::unique_temp_dir("pending-hardlink-both");
+        let archive = dir_both.join("2020-01-01_00-00-00.log.zst");
+        let pending = dir_both.join("2020-01-01_00-00-00.log.zst.pending");
+        fs::write(&archive, vec![b'z'; 200]).expect("archive");
+        fs::hard_link(&archive, &pending).expect("hard_link");
+        let _sink = FileSink::create_bounded(&dir_both, 10, 50).expect("sink");
+        assert!(
+            !archive.exists(),
+            "published archive over byte cap must be removed"
+        );
+        assert!(
+            !pending.exists(),
+            "hard-linked .pending must also be removed so bytes are freed"
+        );
+
+        // Byte cap that fits one copy drops `.log.zst.pending` first and keeps `.log.zst`.
+        let dir_one = regia_test_utils::unique_temp_dir("pending-hardlink-one");
+        let archive = dir_one.join("2020-01-01_00-00-00.log.zst");
+        let pending = dir_one.join("2020-01-01_00-00-00.log.zst.pending");
+        fs::write(&archive, vec![b'z'; 100]).expect("archive");
+        fs::hard_link(&archive, &pending).expect("hard_link");
+        let _sink = FileSink::create_bounded(&dir_one, 10, 150).expect("sink");
+        assert!(
+            !pending.exists(),
+            "duplicate .pending link must be reclaimed first under byte cap"
+        );
+        assert!(
+            archive.is_file(),
+            "published archive should survive when it fits the cap"
+        );
+
+        // An actively leased `.log.zst.pending` stays protected until its archiver finishes.
+        let dir_live = regia_test_utils::unique_temp_dir("pending-live-lease");
+        let active_pending = dir_live.join("2020-01-01_00-00-00.log.zst.pending");
+        let lease = super::super::platform::create(&active_pending).expect("lease pending");
+        let _first = FileSink::create(&dir_live, 1).expect("first");
+        assert!(
+            active_pending.is_file(),
+            "actively leased staging file must not be pruned mid-archive"
+        );
+        drop(lease);
+        let _second = FileSink::create(&dir_live, 1).expect("second");
+        assert!(
+            !active_pending.exists(),
+            "unleased stale staging file must be pruned"
+        );
+
+        for tmp in [dir, dir_both, dir_one, dir_live] {
+            let _ = fs::remove_dir_all(tmp);
+        }
     }
 }

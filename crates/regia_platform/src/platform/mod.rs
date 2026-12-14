@@ -11,16 +11,21 @@
 
 #[cfg(target_os = "android")]
 mod android;
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
 mod desktop;
 #[cfg(any(all(target_os = "ios", has_window), test))]
 mod display_rate;
 #[cfg(target_os = "ios")]
 mod ios;
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+#[path = "unix/lifeline.rs"]
+pub(crate) mod lifeline;
 #[cfg(all(unix, not(any(target_os = "android", target_os = "macos", target_os = "ios"))))]
 mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(target_arch = "wasm32")]
+mod web;
 #[cfg(windows)]
 mod windows;
 
@@ -71,20 +76,20 @@ pub(crate) use android::{PerfHintSession, current_thread_id};
 /// Store asset packs (`crate::asset_packs`); Android only.
 #[cfg(target_os = "android")]
 pub(crate) use android::{asset_pack_call, asset_pack_location, asset_pack_state};
-#[cfg(all(not(target_os = "android"), has_window))]
+#[cfg(all(not(any(target_os = "android", target_arch = "wasm32")), has_window))]
 pub(crate) use desktop::FIXED_WINDOW;
 /// Linux and Windows read nothing back at startup (their crash monitor writes the bundle).
-#[cfg(not(any(target_os = "android", target_os = "macos")))]
+#[cfg(not(any(target_os = "android", target_os = "macos", target_arch = "wasm32")))]
 pub(crate) use desktop::log_previous_exits;
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
 pub(crate) use desktop::{
     ClipboardBackend, activity_state, default_vfs, display_luminance, init, microphone_permission, open_url,
     os_info, query_safe_area, request_microphone_permission, set_keep_screen_on, system_captions,
     system_locale, thermal_state, vibrate,
 };
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
 pub use desktop::{GamepadDeviceInfo, enumerate_gamepads, gamepad_rumble};
-#[cfg(all(not(target_os = "android"), has_window))]
+#[cfg(all(not(any(target_os = "android", target_arch = "wasm32")), has_window))]
 pub(crate) use desktop::{
     PerfHintSession, VsyncThread, build_event_loop, current_thread_id, monotonic_ns, set_frame_rate_hint,
     set_ime_cursor_area, set_soft_input_visible, start_vsync_thread, system_dark_appearance,
@@ -96,6 +101,8 @@ pub(crate) use ios::exit_immediately;
 pub(crate) use linux::exit_immediately;
 #[cfg(target_os = "macos")]
 pub(crate) use macos::{exit_immediately, log_previous_exits};
+#[cfg(target_arch = "wasm32")]
+pub(crate) use web::exit_immediately;
 #[cfg(windows)]
 pub(crate) use windows::{cpu_model, exit_immediately, saved_games_dir};
 
@@ -116,7 +123,15 @@ pub(crate) fn with_app_id(
     attrs: winit::window::WindowAttributes,
     _app_id: &str,
 ) -> winit::window::WindowAttributes {
-    attrs
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        attrs
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        use winit::platform::web::WindowAttributesExtWebSys;
+        web::with_canvas(attrs).with_append(true)
+    }
 }
 
 /// TalkBack (ADR-3454). rustfmt sorts this `use` ahead of the desktop adapters.
@@ -234,6 +249,8 @@ pub(crate) use linux::{instance_lock_dir, process_alive, raise_instance_window};
 pub(crate) use macos::hide_window_now;
 #[cfg(target_os = "macos")]
 pub(crate) use macos::{instance_lock_dir, process_alive, raise_instance_window};
+#[cfg(target_arch = "wasm32")]
+pub(crate) use web::{instance_lock_dir, process_alive, raise_instance_window};
 #[cfg(all(windows, has_window))]
 pub(crate) use windows::hide_window_now;
 #[cfg(windows)]
@@ -242,6 +259,38 @@ pub(crate) use windows::{instance_lock_dir, process_alive, raise_instance_window
 /// Scoped Windows timer resolution used by display pacing.
 #[cfg(windows)]
 pub(crate) use windows::FrameTimerResolution;
+// Cursor-grab backend classification and platform fallback seam (ADR-11565).
+#[cfg(all(target_os = "android", has_window))]
+pub(crate) use android::{apply_cursor_grab, cursor_grab_backend};
+#[cfg(all(
+    has_window,
+    unix,
+    not(any(target_os = "android", target_os = "macos", target_os = "ios"))
+))]
+pub(crate) use linux::{apply_cursor_grab, cursor_grab_backend};
+#[cfg(all(target_os = "macos", has_window))]
+pub(crate) use macos::{apply_cursor_grab, cursor_grab_backend};
+#[cfg(all(windows, has_window))]
+pub(crate) use windows::{apply_cursor_grab, cursor_grab_backend};
+
+/// Generic cursor-grab fallback for other OSes with a winit window, iOS included (ADR-11565).
+#[cfg(all(has_window, any(target_os = "ios", not(any(unix, windows)))))]
+pub(crate) fn cursor_grab_backend(_window: &winit::window::Window) -> crate::cursor_grab::CursorGrabBackend {
+    crate::cursor_grab::CursorGrabBackend::Other
+}
+
+/// Generic cursor-grab application for other OSes with a winit window, iOS included (ADR-11565).
+#[cfg(all(has_window, any(target_os = "ios", not(any(unix, windows)))))]
+pub(crate) fn apply_cursor_grab(
+    window: &winit::window::Window,
+    requested: crate::CursorGrab,
+) -> Result<crate::cursor_grab::CursorGrabApplied, crate::cursor_grab::CursorGrabError> {
+    crate::cursor_grab::apply_winit_cursor_grab(
+        window,
+        requested,
+        crate::cursor_grab::CursorGrabBackend::Other,
+    )
+}
 
 /// Returns freed stage-world pages to the OS where the allocator supports it (ADR-11304).
 /// Other targets retain their allocator's normal reclamation policy.
@@ -273,3 +322,40 @@ pub(crate) use windows::process_memory_limit_bytes;
 pub(crate) fn process_memory_limit_bytes() -> Option<u64> {
     None
 }
+
+#[cfg(target_os = "linux")]
+pub use linux::WaylandPhysicalKeyboard;
+
+// Browser services never fall through to the native desktop implementation (ADR-11302).
+#[cfg(target_arch = "wasm32")]
+pub(crate) use web::{
+    ClipboardBackend, activity_state, default_vfs, display_luminance, init, log_previous_exits,
+    microphone_permission, open_url, os_info, query_safe_area, request_microphone_permission,
+    set_keep_screen_on, system_captions, system_locale, thermal_state, vibrate,
+};
+#[cfg(all(target_arch = "wasm32", has_window))]
+pub(crate) use web::{
+    FIXED_WINDOW, PerfHintSession, VsyncThread, build_event_loop, current_thread_id, hide_window_now,
+    monotonic_ns, set_frame_rate_hint, set_ime_cursor_area, set_soft_input_visible, start_vsync_thread,
+    system_dark_appearance, thread_sched_sample,
+};
+#[cfg(target_arch = "wasm32")]
+pub use web::{GamepadDeviceInfo, enumerate_gamepads, gamepad_rumble};
+
+#[cfg(target_arch = "wasm32")]
+pub use web::set_web_canvas;
+
+#[cfg(all(target_arch = "wasm32", has_window))]
+pub(crate) use web::notify_web_loop_stopped;
+
+#[cfg(target_arch = "wasm32")]
+pub use web::{WebFetchError, preload_web_assets};
+
+#[cfg(target_arch = "wasm32")]
+pub use web::{
+    install_web_page_listeners, push_web_page_event, remove_web_page_listeners, take_web_page_events,
+    web_page_hidden,
+};
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) use web::unix_millis;

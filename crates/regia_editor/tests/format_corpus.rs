@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! The editor's own file formats against the old-bytes corpus (ADR-2743, ADR-7902): `editor-prefs`,
 //! `editor-keymap`, `editor-layout`, `editor-window-state`, `inspector-pins`, `editor-profile`,
-//! `editor-view-state`, `viewport-snap`, `saved-searches`, `editor-theme` and `editor-panel` in `crates/regia_agent/tests/fixtures/format-corpus/`.
+//! `editor-view-state`, `viewport-snap`, `saved-searches`, `render-layers`, `editor-theme` and `editor-panel` in `crates/regia_agent/tests/fixtures/format-corpus/`.
 //! `regia_editor` is desktop-only and not a dependency of `regia_agent` (`COVERED_ELSEWHERE`), so the
 //! four checks run here: every fixture loads, the re-encoding reads back equal, migrating is
 //! idempotent, and a copy patched to the next version is refused with an error naming the version.
@@ -79,11 +79,16 @@ fn saved_searches(bytes: &[u8]) -> Result<Vec<u8>, String> {
     Ok(regia_editor::saved_searches::to_text(&read.searches, &read.favorites).into_bytes())
 }
 
+fn render_layers(bytes: &[u8]) -> Result<Vec<u8>, String> {
+    let read = regia_editor::render_layers::parse(text(bytes)?).map_err(|e| e.to_string())?;
+    Ok(regia_editor::render_layers::to_text(&read).into_bytes())
+}
+
 /// `(format, current version, loader)` for every editor format.
 type Row = (&'static str, u32, format_corpus_support::Loader<'static>);
 
 fn formats() -> Vec<Row> {
-    let rows: [Row; 11] = [
+    let rows: [Row; 12] = [
         ("editor-prefs", EDITOR_PREFS_FORMAT_VERSION, &prefs),
         ("editor-keymap", EDITOR_KEYMAP_FORMAT_VERSION, &keymap),
         ("editor-layout", EDITOR_LAYOUT_FORMAT_VERSION, &layout),
@@ -93,6 +98,11 @@ fn formats() -> Vec<Row> {
         ("editor-view-state", VIEW_STATE_FORMAT_VERSION, &view_state),
         ("viewport-snap", SNAP_STEPS_FORMAT_VERSION, &snap),
         ("saved-searches", SAVED_SEARCHES_FORMAT_VERSION, &saved_searches),
+        (
+            "render-layers",
+            regia_editor::render_layers::RENDER_LAYERS_FORMAT_VERSION,
+            &render_layers,
+        ),
         ("editor-theme", EDITOR_THEME_FORMAT_VERSION, &editor_theme),
         (
             "editor-panel",

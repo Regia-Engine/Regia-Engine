@@ -112,7 +112,7 @@ pub use influence::{
     line_of_fire, los_clear,
 };
 pub use los::{
-    HeightfieldLos, LOS_CLEARANCE_M, LOS_STEP_M, LineOfSight, LosFn, MouthWall, OpenField,
+    HeightfieldLos, LOS_CLEARANCE_M, LOS_STEP_M, LineOfSight, LosFn, MouthWall, OpenField, SampledLos,
     heightfield_los_clear,
 };
 pub use perception::{

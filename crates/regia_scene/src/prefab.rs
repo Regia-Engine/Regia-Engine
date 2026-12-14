@@ -274,6 +274,7 @@ impl PrefabInstance {
                     component: entry.component.clone(),
                     path: entry.path.clone(),
                     value: raw.to_owned(),
+                    via: entry.via.iter().copied().map(Guid::from_u128).collect(),
                 }),
                 Err(err) => {
                     tracing::warn!(
@@ -340,6 +341,9 @@ pub struct OverrideEntry {
     pub path: String,
     /// The value as RON text.
     pub value: String,
+    /// Local ids of the target's ancestors that pick one copy of a nested prefab, outermost
+    /// first (`crate::format::PrefabOverride::via`); empty targets every copy.
+    pub via: Vec<u128>,
 }
 
 /// One component a live [`PrefabInstance`] added to a prefab-internal entity.
@@ -937,6 +941,7 @@ fn instantiate_prefab_body(
                 component: o.component.clone(),
                 path: o.path.clone(),
                 value: o.value.get_ron().to_owned(),
+                via: o.via.iter().map(|g| g.as_u128()).collect(),
             })
             .collect(),
         added_components: instance
@@ -1001,7 +1006,10 @@ fn apply_record_overrides(
     ctx: &mut OverrideCtx<'_>,
 ) {
     for entry in &record.overrides {
-        let targets: Vec<Entity> = targets_of(all_locals, entry.target).collect();
+        let mut targets: Vec<Entity> = targets_of(all_locals, entry.target).collect();
+        if !entry.via.is_empty() {
+            targets.retain(|&target| reached_via(world, all_locals, target, &entry.via));
+        }
         if targets.is_empty() {
             ctx.warnings.push(format!(
                 "prefab {asset}: override target {} not found in the instantiated subtree",
@@ -1023,6 +1031,36 @@ fn apply_record_overrides(
             }
         }
     }
+}
+
+/// Whether `target`'s ancestors carry the local ids of `via` in order, outermost first (other
+/// ancestors may sit between them): the [`crate::format::PrefabOverride::via`] path that picks
+/// one copy of a prefab a template nests more than once.
+fn reached_via(world: &World, all_locals: &[(Guid, Entity)], target: Entity, via: &[Guid]) -> bool {
+    let local_of: HashMap<Entity, Guid> = all_locals
+        .iter()
+        .map(|(local, entity)| (*entity, *local))
+        .collect();
+    // Walk up from the target, matching `via` from its innermost id outward.
+    let mut wanted = via.iter().rev().peekable();
+    let mut seen: HashSet<Entity> = HashSet::new();
+    let mut at = target;
+    while let Some(parent) = world.get::<ChildOf>(at).map(ChildOf::parent) {
+        // `ChildOf` does not reject cycles: stop at an entity already walked.
+        if !seen.insert(parent) {
+            break;
+        }
+        if let (Some(&&next), Some(local)) = (wanted.peek(), local_of.get(&parent))
+            && next == *local
+        {
+            wanted.next();
+        }
+        if wanted.peek().is_none() {
+            return true;
+        }
+        at = parent;
+    }
+    false
 }
 
 /// Every live entity spawned for local id `target` (more than one when a template nests the
@@ -1992,6 +2030,7 @@ mod tests {
             value: ron::value::RawValue::from_ron("\"Desk Lamp\"")
                 .expect("raw")
                 .to_owned(),
+            via: Vec::new(),
         });
         let result = instantiate_prefab(&mut world, &instance, instance_root, &SpawnOptions::default(), 0)
             .expect("instantiate with override");
@@ -2019,6 +2058,7 @@ mod tests {
                     component: "regia_scene::prefab::tests::test_components::PointLight".into(),
                     path: ".intensity".into(),
                     value: ron::value::RawValue::from_ron("800.0").expect("ron").to_owned(),
+                    via: Vec::new(),
                 },
                 // Whole-component replacement.
                 crate::format::PrefabOverride {
@@ -2028,6 +2068,7 @@ mod tests {
                     value: ron::value::RawValue::from_ron(r#"(["bonus"])"#)
                         .expect("ron")
                         .to_owned(),
+                    via: Vec::new(),
                 },
                 // Target that does not exist in the prefab.
                 crate::format::PrefabOverride {
@@ -2037,6 +2078,7 @@ mod tests {
                     value: ron::value::RawValue::from_ron(r#"(["x"])"#)
                         .expect("ron")
                         .to_owned(),
+                    via: Vec::new(),
                 },
             ],
             ..PrefabInstanceData::plain(crate::format::SceneAssetRef(asset))
@@ -2084,6 +2126,12 @@ mod tests {
     /// Registers a lamp prefab and an outer "room" prefab that nests it twice; returns the world,
     /// the outer asset and the lamp's light local id.
     fn room_with_two_lamps() -> (World, crate::format::SceneAssetRef, Guid) {
+        let (world, outer, light, _) = room_with_two_lamps_and_ids();
+        (world, outer, light)
+    }
+
+    /// [`room_with_two_lamps`] plus the local ids of the two nested lamp instances (LampA, LampB).
+    fn room_with_two_lamps_and_ids() -> (World, crate::format::SceneAssetRef, Guid, [Guid; 2]) {
         let (mut world, inner_root, inner_light, inner_knob) = registry_with();
         let inner_file =
             SceneFile::from_ron_str(&lamp_prefab(inner_root, inner_light, inner_knob)).expect("parse");
@@ -2113,7 +2161,12 @@ mod tests {
         let outer_template =
             PrefabTemplate::from_scene_file(outer_asset, &outer_file, &registry.read()).expect("bake");
         world.resource_mut::<PrefabLibrary>().insert(outer_template);
-        (world, crate::format::SceneAssetRef(outer_asset), inner_light)
+        (
+            world,
+            crate::format::SceneAssetRef(outer_asset),
+            inner_light,
+            [first, second],
+        )
     }
 
     fn point_light_intensities(world: &mut World) -> Vec<f32> {
@@ -2133,6 +2186,7 @@ mod tests {
                 component: "regia_scene::prefab::tests::test_components::PointLight".to_owned(),
                 path: ".intensity".to_owned(),
                 value: ron::value::RawValue::from_ron("7.0").expect("raw").to_owned(),
+                via: Vec::new(),
             }],
             ..PrefabInstanceData::plain(outer)
         };
@@ -2141,6 +2195,99 @@ mod tests {
             .expect("instantiate");
         assert!(result.warnings.is_empty(), "{:?}", result.warnings);
         assert_eq!(point_light_intensities(&mut world), vec![7.0, 7.0]);
+    }
+
+    /// KI-ED-035 / KI-ED-033 (scene format 16): an override whose `via` names one nested copy sets
+    /// only that copy, and `via` survives the live component and a RON round trip.
+    #[test]
+    fn an_override_via_one_nested_copy_sets_only_that_copy_and_round_trips() {
+        let (mut world, outer, light_id, [first, second]) = room_with_two_lamps_and_ids();
+        let instance = PrefabInstanceData {
+            overrides: vec![PrefabOverride {
+                target: light_id,
+                component: "regia_scene::prefab::tests::test_components::PointLight".to_owned(),
+                path: ".intensity".to_owned(),
+                value: ron::value::RawValue::from_ron("7.0").expect("raw").to_owned(),
+                via: vec![second],
+            }],
+            ..PrefabInstanceData::plain(outer)
+        };
+        let lit_copy = |world: &mut World, result: &Instantiation| -> Vec<Guid> {
+            let lamps = [first, second].map(|lamp| result.locals.get(&lamp).copied());
+            let mut lit = Vec::new();
+            let mut query = world.query::<(Entity, &test_components::PointLight)>();
+            for (entity, light) in query.iter(world) {
+                if light.intensity != 7.0 {
+                    continue;
+                }
+                let mut at = entity;
+                while let Some(parent) = world.get::<ChildOf>(at).map(ChildOf::parent) {
+                    if let Some(index) = lamps.iter().position(|lamp| *lamp == Some(parent)) {
+                        lit.push([first, second][index]);
+                        break;
+                    }
+                    at = parent;
+                }
+            }
+            lit
+        };
+
+        let root = world.spawn(EntityGuid(Guid::new_random())).id();
+        let result = instantiate_prefab(&mut world, &instance, root, &SpawnOptions::default(), 0)
+            .expect("instantiate");
+        assert!(result.warnings.is_empty(), "{:?}", result.warnings);
+        assert_eq!(point_light_intensities(&mut world).len(), 2);
+        assert_eq!(
+            lit_copy(&mut world, &result),
+            vec![second],
+            "only LampB's light is set"
+        );
+
+        // The live record keeps `via`, and the file form written from it does too.
+        let live = world
+            .get::<PrefabInstance>(root)
+            .cloned()
+            .expect("instance record");
+        assert_eq!(live.overrides[0].via, vec![second.as_u128()]);
+        let data = live.to_data();
+        assert_eq!(data.overrides[0].via, vec![second]);
+        let text = ron::to_string(&data.overrides[0]).expect("serialize");
+        assert!(text.contains("via"), "{text}");
+        let back: PrefabOverride = ron::from_str(&text).expect("parse");
+        assert_eq!(back.via, vec![second]);
+
+        // An empty `via` is omitted from the file and reads back empty (scene 15 files).
+        let plain = PrefabOverride {
+            via: Vec::new(),
+            ..back.clone()
+        };
+        let plain_text = ron::to_string(&plain).expect("serialize");
+        assert!(!plain_text.contains("via"), "{plain_text}");
+        let plain_back: PrefabOverride = ron::from_str(&plain_text).expect("parse");
+        assert!(plain_back.via.is_empty());
+
+        // A fresh instance from the round-tripped record still sets only LampB's light.
+        let mut fresh = PrefabInstanceData::plain(outer);
+        fresh.overrides.push(back);
+        let root2 = world.spawn(EntityGuid(Guid::new_random())).id();
+        let result2 = instantiate_prefab(&mut world, &fresh, root2, &SpawnOptions::default(), 0)
+            .expect("instantiate again");
+        assert!(result2.warnings.is_empty(), "{:?}", result2.warnings);
+        assert_eq!(lit_copy(&mut world, &result2), vec![second]);
+
+        // A `via` naming no ancestor of the target is a warning, not a silent change.
+        let mut miss = PrefabInstanceData::plain(outer);
+        let mut wrong = fresh.overrides[0].clone();
+        wrong.via = vec![Guid::new_random()];
+        miss.overrides.push(wrong);
+        let root3 = world.spawn(EntityGuid(Guid::new_random())).id();
+        let result3 = instantiate_prefab(&mut world, &miss, root3, &SpawnOptions::default(), 0)
+            .expect("instantiate with a missing via");
+        assert!(
+            result3.warnings.iter().any(|w| w.contains("not found")),
+            "{:?}",
+            result3.warnings
+        );
     }
 
     #[test]

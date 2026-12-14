@@ -117,7 +117,7 @@ pub struct AuditError {
     /// `package_hygiene_config`, `package_hygiene_io`, `package_hygiene_path`,
     /// `package_hygiene_limit`, `package_hygiene_pak`, or `package_hygiene_failed`. Final-artifact
     /// audits add `package_hygiene_archive`, `package_hygiene_uninspected` and
-    /// `package_hygiene_receipt`.
+    /// `package_hygiene_receipt`. A project load adds `package_hygiene_legacy_allowance`.
     pub code: &'static str,
     /// Privacy-scrubbed display path or a fixed policy field identifying the failure.
     pub location: String,
@@ -133,6 +133,10 @@ pub struct AuditError {
     /// Matchers compiled before this error.
     pub matchers_compiled: u32,
 }
+
+/// [`Policy::from_project`] refuses a legacy allowance that would bind a positional rule by its
+/// list index because it stores no `definition` digest (KI-TL-021, ADR-11422).
+pub const LEGACY_ALLOWANCE_CODE: &str = "package_hygiene_legacy_allowance";
 
 impl fmt::Display for AuditError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -179,8 +183,36 @@ impl Policy {
     ///
     /// # Errors
     /// Missing/unreadable manifest, invalid encoding, excessive size, or invalid policy.
+    ///
+    /// A legacy `[package_hygiene]` that names a positional rule (`forbidden_string_N`,
+    /// `forbidden_pattern_N`, `deny_term_N`) in an allowance without a `definition` digest would
+    /// bind that allowance by list index. A project load refuses it with
+    /// [`LEGACY_ALLOWANCE_CODE`] (KI-TL-021, ADR-11422); move the lists into
+    /// `[[package_hygiene.rules]]` with the same ids, or store the digests. [`Policy::from_manifest`]
+    /// still accepts the legacy shape for [`Policy::migrated`].
     pub fn from_project(project: &Path) -> Result<Self, AuditError> {
-        Self::from_manifest(&policy::read_manifest(project)?)
+        let text = policy::read_manifest(project)?;
+        if let Some(index) = policy::index_bound_allowance(&Self::parse_unbound(&text)?) {
+            return Err(AuditError::new(
+                LEGACY_ALLOWANCE_CODE,
+                format!("allow_{}", index + 1),
+            ));
+        }
+        Self::from_manifest(&text)
+    }
+
+    fn parse_unbound(text: &str) -> Result<Self, AuditError> {
+        if text.len() > 1 << 20 {
+            return Err(AuditError::config("manifest_size"));
+        }
+        #[derive(Deserialize)]
+        struct Manifest {
+            #[serde(default)]
+            package_hygiene: Policy,
+        }
+        Ok(toml::from_str::<Manifest>(text)
+            .map_err(|_| AuditError::config("Regia.toml [package_hygiene]"))?
+            .package_hygiene)
     }
 
     /// Parse the optional `[package_hygiene]` table of a project manifest and validate it.
@@ -190,17 +222,7 @@ impl Policy {
     /// Invalid TOML, unknown policy fields, invalid rules, exceptions, or limits. Parse errors
     /// are redacted because a forbidden pattern may itself contain sensitive material.
     pub fn from_manifest(text: &str) -> Result<Self, AuditError> {
-        if text.len() > 1 << 20 {
-            return Err(AuditError::config("manifest_size"));
-        }
-        #[derive(Deserialize)]
-        struct Manifest {
-            #[serde(default)]
-            package_hygiene: Policy,
-        }
-        let mut policy = toml::from_str::<Manifest>(text)
-            .map_err(|_| AuditError::config("Regia.toml [package_hygiene]"))?
-            .package_hygiene;
+        let mut policy = Self::parse_unbound(text)?;
         policy.bind_loaded()?;
         policy.validate()?;
         Ok(policy)
@@ -224,7 +246,24 @@ impl Policy {
 /// # Errors
 /// Policy invalid, root unavailable, unsafe entry, read/decode failure or resource limit.
 pub fn audit_tree(root: &Path, policy: &Policy) -> Result<Report, AuditError> {
-    scan::tree(root, policy, &mut |_, _| {})
+    audit_tree_with_key(root, policy, None)
+}
+
+/// [`audit_tree`] with an optional project content key for sealed `.fpak` files (ADR-13703).
+///
+/// When `content_key` is `Some`, sealed `.fpak` files are authenticated and unsealed in memory
+/// (charged against `max_memory_bytes`) so every manifest name and decompressed entry is audited.
+/// When `None`, a sealed `.fpak` fails closed with `package_hygiene_pak`.
+///
+/// # Errors
+/// The same errors as [`audit_tree`], plus `package_hygiene_pak` when a sealed pak has no key,
+/// a wrong key, or fails authentication.
+pub fn audit_tree_with_key(
+    root: &Path,
+    policy: &Policy,
+    content_key: Option<&regia_asset::pak_seal::ContentKey>,
+) -> Result<Report, AuditError> {
+    scan::tree(root, policy, content_key, &mut |_, _| {})
 }
 
 /// Audit with an explicitly authorized local review callback receiving `(location_id, path)`.
@@ -245,7 +284,7 @@ pub fn audit_tree_with_locations(
     policy: &Policy,
     local_review: &mut dyn FnMut(&str, &str),
 ) -> Result<Report, AuditError> {
-    scan::tree(root, policy, local_review)
+    scan::tree(root, policy, None, local_review)
 }
 
 /// Validate a staged package before it is archived.
@@ -277,11 +316,23 @@ pub fn check_tree(root: &Path, policy: &Policy) -> Result<Report, AuditError> {
 /// # Errors
 /// Cannot read the manifest, invalid policy or stage rules, incomplete scan, or a rejected finding.
 pub fn check_project_tree(project: &Path, staging: &Path) -> Result<Report, AuditError> {
+    check_project_tree_with_key(project, staging, None)
+}
+
+/// [`check_project_tree`] with an optional project content key for sealed `.fpak` files (ADR-13703).
+///
+/// # Errors
+/// The same errors as [`check_project_tree`].
+pub fn check_project_tree_with_key(
+    project: &Path,
+    staging: &Path,
+    content_key: Option<&regia_asset::pak_seal::ContentKey>,
+) -> Result<Report, AuditError> {
     let policy = Policy::from_project(project)?;
     let stage = StageRules::from_project(project)?;
     let allow_file = host_strings::project_allow_file(project)?;
     let hosts = host_strings::Scanner::new(allow_file.as_deref())?;
-    let mut report = audit_tree(staging, &policy)?;
+    let mut report = audit_tree_with_key(staging, &policy, content_key)?;
     stage::review(staging, &policy, &stage, &mut report)?;
     stage::review_hosts(staging, &policy, &hosts, &mut report)?;
     if report.findings.is_empty() {

@@ -105,17 +105,22 @@ fn cross2(a: [f32; 2], b: [f32; 2]) -> f32 {
 }
 
 /// Signed distance from `p` to the triangle `a b c` of either winding (negative inside), as
-/// `triangle_distance` in `draw2d.wgsl`.
+/// `triangle_distance` in `draw2d.wgsl`. A degenerate or non-finite triangle (`!area.is_finite()
+/// || area.abs() <= 1e-6`) returns a positive distance outside the anti-aliasing band so coverage
+/// clamps to zero.
 fn triangle_distance(p: [f32; 2], a: [f32; 2], b: [f32; 2], c: [f32; 2]) -> f32 {
+    let sub = |u: [f32; 2], v: [f32; 2]| [u[0] - v[0], u[1] - v[1]];
+    let area = cross2(sub(b, a), sub(c, a));
+    if !area.is_finite() || area.abs() <= 1e-6 {
+        return 1.0;
+    }
     let d = segment_distance(p, a, b)
         .min(segment_distance(p, b, c))
         .min(segment_distance(p, c, a));
-    let sub = |u: [f32; 2], v: [f32; 2]| [u[0] - v[0], u[1] - v[1]];
-    let area = cross2(sub(b, a), sub(c, a));
     let s0 = cross2(sub(b, a), sub(p, a)) * area;
     let s1 = cross2(sub(c, b), sub(p, b)) * area;
     let s2 = cross2(sub(a, c), sub(p, c)) * area;
-    let inside = area.abs() > 1e-6 && s0 >= 0.0 && s1 >= 0.0 && s2 >= 0.0;
+    let inside = s0 >= 0.0 && s1 >= 0.0 && s2 >= 0.0;
     if inside { -d } else { d }
 }
 
@@ -444,6 +449,55 @@ mod tests {
         assert!(
             (0..w).all(|x| a(x, 30) == 0 && a(x, 29) == 0),
             "a degenerate triangle draws nothing"
+        );
+    }
+
+    /// `Draw2dList::push_triangle` and `book/agents/quick-draw2d.md` specify that collinear
+    /// corners draw nothing, including when the collapsed edge crosses pixel centres
+    /// (ADR-10238, ADR-13967).
+    #[test]
+    fn a_degenerate_triangle_through_pixel_centers_draws_nothing() {
+        let mut list = Draw2dList::new();
+        list.begin_frame();
+        // Horizontal stroke through pixel centres of row 10.
+        list.push_triangle(
+            Vec2::new(2.0, 10.5),
+            Vec2::new(20.0, 10.5),
+            Vec2::new(40.0, 10.5),
+            Color::WHITE,
+        );
+        // A single point on the centre of pixel (10, 30).
+        list.push_triangle(
+            Vec2::new(10.5, 30.5),
+            Vec2::new(10.5, 30.5),
+            Vec2::new(10.5, 30.5),
+            Color::WHITE,
+        );
+        // Diagonal through pixel centres; (10.5, 50.5) is the middle corner.
+        list.push_triangle(
+            Vec2::new(2.5, 42.5),
+            Vec2::new(10.5, 50.5),
+            Vec2::new(18.5, 58.5),
+            Color::WHITE,
+        );
+        list.end_frame();
+        let (w, h) = (48, 64);
+        let mut px = vec![0u8; w * h * 4];
+        rasterize(&list, &[], &mut px, w as u32, h as u32, false);
+        let a = |x: usize, y: usize| px[(y * w + x) * 4 + 3];
+        let samples = [
+            (10, 10, "horizontal"),
+            (10, 30, "coincident"),
+            (10, 50, "diagonal"),
+        ];
+        let painted: Vec<_> = samples
+            .iter()
+            .filter(|s| a(s.0, s.1) != 0)
+            .map(|s| (s.2, a(s.0, s.1)))
+            .collect();
+        assert!(
+            painted.is_empty(),
+            "collinear corners draw nothing, painted {painted:?}"
         );
     }
 

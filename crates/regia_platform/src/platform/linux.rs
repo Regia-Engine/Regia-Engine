@@ -292,6 +292,30 @@ fn wayland_unmap(_display: *mut std::ffi::c_void, _surface: *mut std::ffi::c_voi
     Err("no Wayland unmap on this platform".into())
 }
 
+/// Identifies whether `window` is connected over X11/Xwayland or Wayland (ADR-11565).
+#[cfg(has_window)]
+pub(crate) fn cursor_grab_backend(window: &winit::window::Window) -> crate::cursor_grab::CursorGrabBackend {
+    use winit::raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
+    match window.display_handle().map(|handle| handle.as_raw()) {
+        Ok(RawDisplayHandle::Xlib(_) | RawDisplayHandle::Xcb(_)) => {
+            crate::cursor_grab::CursorGrabBackend::X11
+        }
+        Ok(RawDisplayHandle::Wayland(_)) => crate::cursor_grab::CursorGrabBackend::Wayland,
+        _ => crate::cursor_grab::CursorGrabBackend::Other,
+    }
+}
+
+/// Applies `requested` cursor grab on Linux/desktop Unix (ADR-11565): X11/Xwayland applies
+/// `Locked` as `Confined`; Wayland tries `Locked` and steps to `Confined` only on `NotSupported`.
+#[cfg(has_window)]
+pub(crate) fn apply_cursor_grab(
+    window: &winit::window::Window,
+    requested: crate::CursorGrab,
+) -> Result<crate::cursor_grab::CursorGrabApplied, crate::cursor_grab::CursorGrabError> {
+    let backend = cursor_grab_backend(window);
+    crate::cursor_grab::apply_winit_cursor_grab(window, requested, backend)
+}
+
 /// Releases whole free glibc arena pages after a stage's resource destructors (ADR-11304).
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[allow(unsafe_code)] // ADR-11304: documented MT-Safe libc allocator reclamation, no pointers.
@@ -326,3 +350,16 @@ pub(crate) fn pin_stage_allocator(policy: crate::stages::StageAllocatorPolicy) -
 mod cgroup;
 #[cfg(target_os = "linux")]
 pub(crate) use cgroup::process_memory_limit_bytes;
+
+/// Applies the configured Linux window policy before the event loop is built.
+#[cfg(all(has_window, target_os = "linux"))]
+pub(crate) fn apply_window_backend<T>(builder: &mut winit::event_loop::EventLoopBuilder<T>) {
+    use winit::platform::x11::EventLoopBuilderExtX11;
+    if crate::window_backend::xwayland_preferred() {
+        builder.with_x11();
+    }
+}
+
+// Fixed-code virtual keyboard for isolated physical play proofs (ADR-12145).
+pub(crate) mod virtual_keyboard;
+pub use virtual_keyboard::WaylandPhysicalKeyboard;

@@ -35,8 +35,8 @@
 //!
 //! Each step updates the track speeds first, then moves the pose with the average of the speeds
 //! at the start and the end of the step (and the yaw rate of those averages). From rest, while
-//! both accelerations stay constant, the yaw after `T` seconds (until it wraps past PI; the step
-//! publishes it wrapped to (-PI, PI], ADR-10062) is
+//! both accelerations stay constant, the yaw after `T` seconds (until it leaves [-PI, PI]; the step
+//! publishes it wrapped to [-PI, PI] by `regia_detsim::ground_vehicle::wrap_yaw`, ADR-10139 § 2) is
 //!
 //! ```text
 //! yaw(T) = (accel_right - accel_left) * T² / (2 * TRACK_SEPARATION_M)
@@ -132,7 +132,9 @@ pub struct TrackState {
     pub left_speed: f32,
     /// Right track speed, meters per second.
     pub right_speed: f32,
-    /// Heading about +Y, radians, wrapped to (-PI, PI] after every step (ADR-10062).
+    /// Heading about +Y, radians, wrapped after every step by
+    /// `regia_detsim::ground_vehicle::wrap_yaw` (ADR-10139 § 2; inside `[-PI, PI]` for steps
+    /// starting in range).
     pub yaw: f32,
     /// World X, meters.
     pub x: f32,
@@ -555,17 +557,6 @@ mod tests {
         }
     }
 
-    /// Wrap an angle to (-PI, PI] by whole turns, as the lockstep step does (ADR-10062).
-    fn wrap_turns(mut a: f32) -> f32 {
-        while a > core::f32::consts::PI {
-            a -= core::f32::consts::TAU;
-        }
-        while a <= -core::f32::consts::PI {
-            a += core::f32::consts::TAU;
-        }
-        a
-    }
-
     /// ADR-8551: the delegate (the lockstep tracked step with the default parameters) against the
     /// pre-ADR-8551 step over 10 000 seeded steps. Speeds and yaw are the same arithmetic in the same
     /// order: equal (`==`; only a zero's sign may differ, from `det_clamp`'s `+0`). X and Z take
@@ -589,10 +580,10 @@ mod tests {
             }
             det = step(&det, command, DT).expect("finite");
             legacy = legacy_advance(legacy, command, DT);
-            // ADR-10062: the lockstep step publishes its yaw wrapped to (-PI, PI] by whole turns
-            // (the same loop as the hover step's `wrap_pi`); the reference wraps its result the same
-            // way, so the yaw stays an exact comparison.
-            legacy.yaw = wrap_turns(legacy.yaw);
+            // The lockstep step publishes its yaw wrapped to [-PI, PI] by `wrap_yaw` (ADR-10139
+            // § 2); the reference wraps its result with the same function, so the yaw stays an exact
+            // comparison.
+            legacy.yaw = regia_detsim::ground_vehicle::wrap_yaw(legacy.yaw);
             assert!(
                 det.left_speed == legacy.left_speed
                     && det.right_speed == legacy.right_speed
@@ -663,6 +654,54 @@ mod tests {
                 state.yaw
             );
         }
+    }
+
+    /// ADR-10139 § 2 (KI-GP-007): 100 000 steps of a full-throttle pivot (about 26 minutes at
+    /// 64 Hz; the unwrapped heading would reach about -12 500 rad) publish a yaw inside [-PI, PI]
+    /// on every step, that yaw is already wrapped (`wrap_yaw` leaves it as it is), and `forward` is
+    /// the nose of that wrapped yaw, bit for bit.
+    #[test]
+    fn a_100k_step_spin_publishes_a_wrapped_yaw_and_its_nose() {
+        use core::f32::consts::PI;
+        use regia_detsim::ground_vehicle::wrap_yaw;
+        let command = TrackCommand {
+            left_throttle: 1.0,
+            right_throttle: -1.0,
+        };
+        let mut state = TrackState::default();
+        let mut wraps = 0_u32;
+        for step_index in 0..100_000_u32 {
+            let before = state.yaw;
+            state = match step(&state, command, DT) {
+                Ok(next) => next,
+                Err(error) => panic!("step {step_index} failed with {}", error.code()),
+            };
+            let yaw = state.yaw;
+            assert!(
+                (-PI..=PI).contains(&yaw),
+                "step {step_index}: yaw {yaw} outside [-PI, PI]"
+            );
+            assert_eq!(
+                wrap_yaw(yaw).to_bits(),
+                yaw.to_bits(),
+                "step {step_index}: the published yaw {yaw} is not wrapped"
+            );
+            let nose = state.forward();
+            assert_eq!(
+                [nose.x.to_bits(), nose.y.to_bits(), nose.z.to_bits()],
+                [
+                    (-det_math::sin(wrap_yaw(yaw))).to_bits(),
+                    0.0_f32.to_bits(),
+                    (-det_math::cos(wrap_yaw(yaw))).to_bits()
+                ],
+                "step {step_index}: forward is not the nose of the wrapped yaw {yaw}"
+            );
+            // The pivot turns right: the yaw falls, so a rise is a wrap from -PI back to PI.
+            wraps += u32::from(yaw > before);
+            assert_eq!((state.x, state.z), (0.0, 0.0), "a pivot stays in place");
+        }
+        // 8 rad/s for about 1 560 s is about 1 990 turns.
+        assert!(wraps > 1_900, "the pivot kept turning: {wraps} wraps");
     }
 
     /// ADR-8638: the lockstep step now rests a vehicle whose step overflows (`recovered`) instead

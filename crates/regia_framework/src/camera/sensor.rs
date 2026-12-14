@@ -2117,6 +2117,8 @@ mod tests {
             entity_a: a,
             entity_b: b,
             total_force,
+            step: 1,
+            seq: 0,
         };
         app.world_mut().write_message(contact(wall, body, 5_000.0));
         app.world_mut().write_message(contact(body, ground, 50.0));

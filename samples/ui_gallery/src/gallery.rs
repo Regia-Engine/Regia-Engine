@@ -181,9 +181,10 @@ fn spawn_gallery(mut commands: Commands, loc: Res<Localization>) {
         .entity(text_btn)
         .insert(GalleryAction::Page(GalleryPage::Text));
     let list_btn = spawn_button(&mut commands, toolbar, &loc.resolve("gallery-list", &[]), &[]);
-    commands
-        .entity(list_btn)
-        .insert(GalleryAction::Page(GalleryPage::List));
+    commands.entity(list_btn).insert((
+        GalleryAction::Page(GalleryPage::List),
+        NodeName("gallery.page.list".into()),
+    ));
 
     spawn_widgets_page(&mut commands, root, &loc);
     spawn_text_page(&mut commands, root);
@@ -915,6 +916,7 @@ fn spawn_list_page(commands: &mut Commands, parent: Entity) {
     let list = commands
         .spawn((
             UiNode,
+            NodeName("gallery.list".into()),
             NodeStyle::new(Style {
                 size: [Dimension::Percent(100.0), Dimension::Percent(100.0)],
                 min_size: [Dimension::Points(200.0), Dimension::Points(320.0)],

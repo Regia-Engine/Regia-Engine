@@ -95,7 +95,13 @@
             version: 15,
             file: "v15.ron",
             origin: "handwritten scene format 15 (ADR-10404): grid_origin_m, world_depth_m and band_bounds_final_exposure",
-            exercises: "the current version: a saved grid origin, terrain depth and band switch reload",
+            exercises: "a saved grid origin, terrain depth and band switch reload",
+        ),
+        (
+            version: 16,
+            file: "v16.ron",
+            origin: "handwritten scene format 16 (ADR-12507): LevelFolders resource, CreationOrdinal and LightLayers components, a prefab override `via` path",
+            exercises: "the current version: an empty Outliner folder, a creation ordinal, a light's render-layer mask and an override that picks one nested prefab copy reload",
         ),
     ],
 )

@@ -95,8 +95,29 @@ async function run() {
   await mod.default();
   const { RegiaViewer } = mod;
 
+  if (q.has("oom")) {
+    const errors = [];
+    canvas.addEventListener("regia-error", e => errors.push(e.detail));
+    const got = await rejected(RegiaViewer.create(canvas, {testAllocationFailure:true}));
+    check("viewer_oom_code", got === "out_of_memory", got);
+    check("viewer_oom_event_once", errors.length === 1 && errors[0].code === "out_of_memory", errors);
+    check("viewer_oom_overlay", canvas.parentElement.querySelector('[data-regia-startup-error]')?.dataset.regiaStartupError === "out_of_memory");
+    return;
+  }
   if (expect === "none") {
-    check("no_backend_rejects", (await rejected(RegiaViewer.create(canvas, { backend: want }))) === "backend_unavailable");
+    const errors = [];
+    canvas.addEventListener("regia-error", e => errors.push(e.detail));
+    const overlayEnabled = !q.has("noOverlay");
+    const messages = q.has("translated") ? {"viewer-startup-no-gpu":"Translated graphics <b>literal</b>","viewer-startup-retry":"Try again"} : {};
+    const options = {backend: want};
+    if (!overlayEnabled) options.overlay = false;
+    if (q.has("translated")) options.messages = messages;
+    const got = await rejected(RegiaViewer.create(canvas, options));
+    check("no_backend_rejects", got === "no_webgpu_or_webgl2", got);
+    const overlay = canvas.parentElement.querySelector('[data-regia-startup-error]');
+    check("viewer_overlay_no_gpu", overlayEnabled ? overlay?.dataset.regiaStartupError === "no_webgpu_or_webgl2" && overlay.textContent.includes("graphics") : !overlay, overlay?.textContent);
+    if (q.has("translated")) check("viewer_overlay_translation_is_text", overlay?.textContent.includes("<b>literal</b>") && !overlay.querySelector("b") && overlay.querySelector("button").textContent === "Try again");
+    check("viewer_overlay_no_gpu_event_once", errors.length === 1 && errors[0].code === "no_webgpu_or_webgl2", errors);
     return;
   }
 
@@ -124,12 +145,18 @@ async function run() {
   check("error_event", events.some((e) => e.type === "error" && e.code === "package_fetch_failed"), events);
   drop();
   check("damaged_package", (await rejected(viewer.open("/packages-damaged/"))) === "package_hash_mismatch");
+  const overlay = canvas.parentElement.querySelector('[data-regia-startup-error]');
+  check("viewer_overlay_damaged_package", overlay?.dataset.regiaStartupError === "package_damaged", overlay?.textContent);
+  const retry = overlay?.querySelector("button");
+  check("viewer_overlay_touch_target", retry?.getBoundingClientRect().height >= 44 && retry?.getBoundingClientRect().width >= 44);
   drop();
 
+  if (q.has("damageOnly")) { viewer.destroy(); return; }
   const product = q.get("product");
   const t0 = performance.now();
   await viewer.open(product);
   const openMs = performance.now() - t0;
+  check("viewer_overlay_clears_on_ready", !canvas.parentElement.querySelector('[data-regia-startup-error]'));
   check("ready_event", events.some((e) => e.type === "ready" && e.backend === expect), events);
   check("regia_ready_on_canvas", customReady === 1, customReady);
   check("drew_on_open", stats().draws >= 1, stats());
@@ -392,6 +419,7 @@ async function run() {
       const d3 = stats().draws;
       ext.restoreContext();
       for (let i = 0; i < 300 && stats().draws === d3; i++) await frames(1);
+      check("viewer_overlay_clears_on_restore", !canvas.parentElement.querySelector('[data-regia-startup-error]'));
       check("restored_draws", stats().draws > d3, stats());
       check("restored_keeps_picks", JSON.stringify(viewer.build().picks) === buildBefore);
       viewer.setDeterministic(true);

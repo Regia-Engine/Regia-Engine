@@ -1,0 +1,17 @@
+(
+    format: "phys-state-container",
+    entries: [
+        (
+            version: 1,
+            file: "v1.bin",
+            origin: "original v1 fixture with three sphere poses and raw negative-zero bits",
+            exercises: "current layout round trip and future-version rejection",
+        ),
+        (
+            version: 1,
+            file: "v1-oriented.bin",
+            origin: "original v1 fixture with Y-axis entity rotation and Z-axis part rotation",
+            exercises: "semantic field order and raw quaternion component bits",
+        ),
+    ],
+)

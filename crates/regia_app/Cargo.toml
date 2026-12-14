@@ -21,7 +21,7 @@ default = ["debug_names"]
 # crate's `debug_names` feature (on by default; a shipping build may turn both off).
 debug_names = ["regia_ecs/debug_names"]
 
-[dev-dependencies]
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 criterion = { workspace = true }
 # The shared counting allocator of the allocation tests (ADR-3291).
 regia_test_utils = { workspace = true }
@@ -29,3 +29,8 @@ regia_test_utils = { workspace = true }
 [[bench]]
 name = "schedule"
 harness = false
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+# The browser_frames verification fixture uses the existing pinned browser bindings (ADR-11302).
+wasm-bindgen = { workspace = true }
+wasm-bindgen-futures = { workspace = true }

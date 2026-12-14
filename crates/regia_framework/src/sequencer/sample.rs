@@ -1058,15 +1058,18 @@ fn renamed<'a>(target: &'a str, renames: &[&'a BTreeMap<String, String>]) -> &'a
 }
 
 impl Sequence {
-    /// Length in seconds: the latest key time, section end, marker time or spawnable start or end,
-    /// zero when there is none. A sequence has no explicit end; its last key, section or marker is it.
+    /// Length in seconds: [`Sequence::length`] when set (v7); otherwise the latest key time,
+    /// section end, marker time or spawnable start or end, zero when there is none.
     ///
-    /// The result is cached. The stamp is the track count, each channel's key count and its
+    /// The derived length is cached. The stamp is the track count, each channel's key count and its
     /// first and last time, every marker time and every spawnable range: validated keys are strictly increasing, so
     /// the last key is the end, and editing a middle key's value does not change the length.
     /// A miss still folds every key, so an unsorted channel stays correct until its stamp changes.
     #[must_use]
     pub fn duration(&self) -> f64 {
+        if let Some(length) = self.length.filter(|l| l.is_finite()) {
+            return f64::from(length.max(0.0));
+        }
         let stamp = duration_stamp(self);
         if let Some(cached) = self.duration_cache.load(stamp) {
             return cached;

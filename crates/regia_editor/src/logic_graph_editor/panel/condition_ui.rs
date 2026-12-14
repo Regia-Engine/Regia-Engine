@@ -110,7 +110,7 @@ fn into_kind(condition: &Condition, kind: Kind) -> Condition {
 
 /// A text field over `current` that commits on Enter or focus loss: the draft is kept per
 /// `(node, field)` while it is edited. Returns the committed text.
-fn text_field(
+pub(super) fn text_field(
     ui: &mut egui::Ui,
     state: &mut PanelState,
     node: NodeId,

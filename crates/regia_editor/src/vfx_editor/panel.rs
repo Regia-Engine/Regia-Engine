@@ -14,7 +14,7 @@ use std::collections::BTreeSet;
 
 use super::curves::{CURVES, CurveRef, GRADIENTS, GradientRef, KeyEdit};
 use super::modules::{self, ModuleKind, ParamKind, ParamValue};
-use super::preview::{MAX_TIME, PreviewRequest, render_at};
+use super::preview::{MAX_TIME, PreviewRequest, render_with_meshes};
 use super::sim::{EmitterCost, emitter_costs, steps_for};
 use super::{VfxChange, VfxEditorPanel, edit_effect, open_effect, redo, save_effect, undo};
 use crate::data_panels::PanelError;
@@ -75,6 +75,9 @@ pub struct PanelUi {
     /// The fixed-bounds gizmo handle being dragged: `(local axis, max face, box at drag start,
     /// accumulated local metres)`.
     pub gizmo_drag: Option<(usize, bool, regia_vfx::format::FixedBoundsDef, f32)>,
+    /// Draw the selected emitter's emission shape at the level selection with resize handles
+    /// (FX-03, [`crate::vfx_shape_handles`]); view state, off by default.
+    pub shape_handles_on: bool,
 }
 
 impl std::fmt::Debug for PanelUi {
@@ -124,7 +127,32 @@ pub fn vfx_editor_panel(ui: &mut egui::Ui, world: &mut World, device: Option<&Re
             actions.redo = true;
         }
     });
-    if panel.doc.is_some() {
+    let debug_open = world
+        .get_resource::<super::debug::VfxDebug>()
+        .is_some_and(|d| d.open);
+    let mut show_debug = debug_open;
+    ui.horizontal(|ui| {
+        if ui
+            .selectable_label(!show_debug, tr!("ed-vfx-editor-tab-edit", "Edit"))
+            .clicked()
+        {
+            show_debug = false;
+        }
+        if ui
+            .selectable_label(show_debug, tr!("ed-vfx-editor-tab-debug", "Debug"))
+            .clicked()
+        {
+            show_debug = true;
+        }
+    });
+    if show_debug != debug_open {
+        world
+            .get_resource_or_insert_with(super::debug::VfxDebug::default)
+            .open = show_debug;
+    }
+    if show_debug {
+        super::debug::debug_tab(ui, world, &mut panel);
+    } else if panel.doc.is_some() {
         draw_doc(ui, &mut panel, &mut actions, device);
     } else {
         ui.weak(tr!(
@@ -155,6 +183,10 @@ pub fn vfx_editor_panel_no_gpu(ui: &mut egui::Ui, world: &mut World) {
 struct Actions {
     open: Option<String>,
     change: Option<VfxChange>,
+    /// Copy module `(emitter, kind)` to the clipboard (not an edit).
+    copy: Option<(usize, ModuleKind)>,
+    /// Paste the clipboard into this emitter (one undo step).
+    paste: Option<usize>,
     save: bool,
     undo: bool,
     redo: bool,
@@ -167,6 +199,12 @@ fn run_actions(world: &mut World, actions: Actions) {
     }
     if let Some(change) = actions.change {
         result = result.and_then(|()| edit_effect(world, &change).map(|_| ()));
+    }
+    if let Some((emitter, kind)) = actions.copy {
+        result = result.and_then(|()| super::copy_module(world, emitter, kind));
+    }
+    if let Some(emitter) = actions.paste {
+        result = result.and_then(|()| super::paste_module(world, emitter).map(|_| ()));
     }
     if actions.save {
         result = result.and_then(|()| save_effect(world).map(|_| ()));
@@ -194,6 +232,9 @@ fn draw_doc(
     let def = &doc.state.def;
     if panel.ui.selected >= def.emitters.len() {
         panel.ui.selected = 0;
+    }
+    if let Some(change) = super::mesh_drop::controls(ui, panel) {
+        actions.change = Some(change);
     }
     ui.horizontal(|ui| {
         ui.strong(&def.name);
@@ -273,6 +314,21 @@ fn emitter_list(
             {
                 actions.change = Some(VfxChange::RemoveEmitter(i));
             }
+            if ui
+                .add_enabled(
+                    n < super::MAX_EMITTERS,
+                    egui::Button::new(tr!("ed-vfx-editor-duplicate", "Duplicate")).small(),
+                )
+                .on_hover_text(tr!(
+                    "ed-vfx-editor-duplicate-emitter-hint",
+                    "Insert a copy of { $name } after it",
+                    name = e.name
+                ))
+                .clicked()
+            {
+                actions.change = Some(VfxChange::DuplicateEmitter(i));
+                panel.ui.selected = i + 1;
+            }
         });
     }
     ui.horizontal(|ui| {
@@ -300,6 +356,14 @@ fn module_stack(ui: &mut egui::Ui, panel: &mut VfxEditorPanel, doc: &super::VfxD
         "ed-vfx-editor-module-stack",
         "Module stack: { $name }",
         name = e.name
+    ));
+    ui.checkbox(
+        &mut panel.ui.shape_handles_on,
+        tr!("ed-vfx-editor-shape-handles", "Shape handles in the viewport"),
+    )
+    .on_hover_text(tr!(
+        "ed-vfx-editor-shape-handles-hint",
+        "Draws this emitter's emission shape at the selected object in the level viewport, with handles that resize it."
     ));
     let stack = doc.stack(i);
     for (kind, enabled) in &stack {
@@ -329,6 +393,17 @@ fn module_stack(ui: &mut egui::Ui, panel: &mut VfxEditorPanel, doc: &super::VfxD
                 }
                 if !kind.required() && ui.small_button(tr!("ed-vfx-editor-remove", "Remove")).clicked() {
                     actions.change = Some(VfxChange::RemoveModule(i, *kind));
+                }
+                if *kind != ModuleKind::Events
+                    && ui
+                        .small_button(tr!("ed-vfx-editor-copy", "Copy"))
+                        .on_hover_text(tr!(
+                            "ed-vfx-editor-copy-module-hint",
+                            "Copy this module's values; Paste writes them into any emitter of any effect"
+                        ))
+                        .clicked()
+                {
+                    actions.copy = Some((i, *kind));
                 }
             })
             .body(|ui| {
@@ -367,6 +442,24 @@ fn module_stack(ui: &mut egui::Ui, panel: &mut VfxEditorPanel, doc: &super::VfxD
             && let Some(k) = panel.ui.palette_pick
         {
             actions.change = Some(VfxChange::AddModule(i, k));
+        }
+        let clip = panel.clipboard.as_ref().map(|c| c.values.kind().name());
+        if ui
+            .add_enabled(
+                clip.is_some(),
+                egui::Button::new(tr!(
+                    "ed-vfx-editor-paste-module",
+                    "Paste { $module }",
+                    module = clip.unwrap_or("module")
+                )),
+            )
+            .on_hover_text(tr!(
+                "ed-vfx-editor-paste-module-hint",
+                "Write the copied module into this emitter (one undo step)"
+            ))
+            .clicked()
+        {
+            actions.paste = Some(i);
         }
     });
 }
@@ -792,7 +885,13 @@ fn preview_ui(
             width: PREVIEW_W,
             height: PREVIEW_H,
         };
-        match render_at(&mut panel.preview, device, &doc.state.def, &request) {
+        match render_with_meshes(
+            &mut panel.preview,
+            device,
+            &doc.state.def,
+            &request,
+            &panel.meshes,
+        ) {
             Ok(frame) => {
                 let image = egui::ColorImage::from_rgba_unmultiplied(
                     [frame.width as usize, frame.height as usize],
@@ -853,6 +952,16 @@ fn measure_costs(panel: &mut VfxEditorPanel, doc: &super::VfxDoc) {
         let rows = emitter_costs(&doc.state.def, panel.ui.seed, bucket as f32 * 0.5, gpu_ms);
         panel.ui.costs = Some((key, rows));
     }
+}
+
+/// The open effect's live particles at the cost table's time: its emitters' alive counts summed
+/// (the preview's isolation applied). Cached like the cost table. `None` with no effect open.
+pub(crate) fn measured_alive(panel: &mut VfxEditorPanel) -> Option<u32> {
+    let mut doc = panel.doc.clone()?;
+    doc.state.def = preview_definition(panel, &doc.state.def);
+    measure_costs(panel, &doc);
+    let (_, rows) = panel.ui.costs.as_ref()?;
+    Some(rows.iter().map(|r| r.alive).fold(0u32, u32::saturating_add))
 }
 
 fn cost_table(ui: &mut egui::Ui, panel: &mut VfxEditorPanel, doc: &super::VfxDoc) {
@@ -1962,6 +2071,129 @@ mod w13_bounds_tests {
                 f("max", &fixed["fixed_world"]) >= f("max", &fixed["system"]) - 1e-4,
                 "{fixed}"
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod fx02_keyboard_tests {
+    use super::*;
+
+    fn doc() -> super::super::VfxDoc {
+        let def = regia_vfx::format::VfxSystemDef::from_ron(r#"(version:8,name:"test",system:(),emitters:[
+            (name:"burst",spawn:(mode:Burst(4),lifetime:(min:1.0,max:2.0)),
+            init:(shape:Point,velocity:(mode:Directional(dir:(0.0,0.0,1.0),spread:0.0,speed:(min:1.0,max:1.0))),size:(min:0.1,max:0.1)),
+            update:(drag:0.5),render:(mode:Billboard,blend:Additive,sprite:SoftDisc))])"#)
+        .expect("definition");
+        super::super::VfxDoc {
+            path: "test.vfx.ron".into(),
+            opened_text: String::new(),
+            opened_def: def.clone(),
+            saved_text: String::new(),
+            saved_def: def.clone(),
+            state: super::super::DocState {
+                def,
+                disabled: Vec::new(),
+            },
+            revision: 1,
+        }
+    }
+
+    fn key(key: egui::Key) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    /// One frame of the emitter list and the module stack: the actions taken and the widgets that
+    /// gained focus.
+    fn frame(
+        ctx: &egui::Context,
+        events: Vec<egui::Event>,
+        panel: &mut VfxEditorPanel,
+        doc: &super::super::VfxDoc,
+    ) -> (Actions, Vec<egui::WidgetInfo>) {
+        let mut actions = Actions::default();
+        let raw = egui::RawInput {
+            events,
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(900.0, 700.0),
+            )),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(raw, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                emitter_list(ui, panel, &doc.state.def, &mut actions);
+                module_stack(ui, panel, doc, &mut actions);
+            });
+        });
+        // No painter here: the font atlas upload is dropped on purpose.
+        output.textures_delta.clear();
+        let focused = output
+            .platform_output
+            .events
+            .iter()
+            .filter_map(|e| match e {
+                egui::output::OutputEvent::FocusGained(info) => Some(info.clone()),
+                _ => None,
+            })
+            .collect();
+        (actions, focused)
+    }
+
+    /// Presses Tab until a widget whose label starts with `label` gains focus, then Space; returns
+    /// that frame's actions.
+    fn press(
+        ctx: &egui::Context,
+        panel: &mut VfxEditorPanel,
+        doc: &super::super::VfxDoc,
+        label: &str,
+    ) -> Actions {
+        for _ in 0..32 {
+            let (_, focused) = frame(ctx, vec![key(egui::Key::Tab)], panel, doc);
+            if focused
+                .iter()
+                .any(|i| i.label.as_deref().is_some_and(|l| l.starts_with(label)))
+            {
+                return frame(ctx, vec![key(egui::Key::Space)], panel, doc).0;
+            }
+        }
+        panic!("no focusable widget labeled {label}");
+    }
+
+    /// FX-02: Duplicate, Copy and Paste are buttons with accessible names that work from the
+    /// keyboard alone at two UI scales.
+    #[test]
+    fn fx02_duplicate_copy_and_paste_operate_by_keyboard_at_two_scales() {
+        let doc = doc();
+        for scale in [1.0, 1.75] {
+            let ctx = egui::Context::default();
+            ctx.set_zoom_factor(scale);
+            ctx.all_styles_mut(|style| style.animation_time = 0.0);
+            let mut panel = VfxEditorPanel::default();
+            frame(&ctx, vec![], &mut panel, &doc);
+            let a = press(&ctx, &mut panel, &doc, "Duplicate");
+            assert_eq!(
+                a.change,
+                Some(VfxChange::DuplicateEmitter(0)),
+                "Duplicate at {scale}"
+            );
+            panel.ui.selected = 0;
+            let a = press(&ctx, &mut panel, &doc, "Copy");
+            let (emitter, kind) = a.copy.unwrap_or_else(|| panic!("Copy at {scale}"));
+            assert_eq!(emitter, 0);
+            panel.clipboard = Some(super::super::ModuleClip {
+                path: doc.path.clone(),
+                emitter: "burst".into(),
+                values: super::super::clip_of(&doc.state, emitter, kind).expect("clip"),
+            });
+            let a = press(&ctx, &mut panel, &doc, "Paste");
+            assert_eq!(a.paste, Some(0), "Paste at {scale}");
         }
     }
 }

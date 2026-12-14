@@ -24,11 +24,12 @@
 //!
 //! # Conventions
 //!
-//! Y is up. Yaw is radians about +Y, right-handed, published wrapped to (-PI, PI] (ADR-10062). The nose at yaw 0 points
-//! along −Z, so the nose is `(-sin(yaw), -cos(yaw))` in XZ and positive yaw turns the nose left
-//! (toward −X): the convention of `regia_physics::vehicle_track`. A vehicle's right is
-//! `(cos(yaw), -sin(yaw))`. Note that the hover step's nose is `(sin(yaw), cos(yaw))`: the two
-//! families do not share a heading convention.
+//! Y is up. Yaw is radians about +Y, right-handed. The tracked and wheeled steps publish it
+//! wrapped to [-PI, PI] by [`wrap_yaw`] (ADR-10139 § 2); the dynamic model wraps it to (-PI, PI].
+//! The nose at yaw 0 points along −Z, so the nose is `(-sin(yaw), -cos(yaw))` in XZ and positive
+//! yaw turns the nose left (toward −X): the convention of `regia_physics::vehicle_track`. A
+//! vehicle's right is `(cos(yaw), -sin(yaw))`. Note that the hover step's nose is
+//! `(sin(yaw), cos(yaw))`: the two families do not share a heading convention.
 //!
 //! # Slope
 //!
@@ -288,6 +289,31 @@ pub(crate) fn attitude<S: FloorSampler + ?Sized>(
 #[inline]
 pub(crate) fn nose(yaw: f32) -> (f32, f32) {
     (-math::sin(yaw), -math::cos(yaw))
+}
+
+/// A heading wrapped by whole turns to `[-PI, PI]`: `yaw - TAU * (yaw / TAU).round_ties_even()`
+/// in `f32` (ADR-10139 § 2). The tracked and wheeled steps publish their yaw through it.
+///
+/// - A yaw already inside `(-PI, PI)` comes back with the same bits, except that `-0.0` comes back
+///   as `0.0`.
+/// - An odd multiple of `PI` is a tie of the rounding: `yaw / TAU` lands on a half, and
+///   round-ties-to-even picks the end. `PI` stays `PI` and `-PI` stays `-PI` (both round to 0),
+///   while `3 * PI` rounds to 2 turns and lands near `-PI`.
+/// - A step that starts inside `[-PI, PI]` publishes inside `[-PI, PI]` (for `|yaw| <= TAU`,
+///   subtracting one whole turn is exact by Sterbenz). One shot of a larger finite yaw can sit
+///   many radians outside the interval (`13_762_560.0` → `-4.0`, `1.0e9` → `-64.0`); a second shot
+///   brings every yaw inside `±1e9` into `[-PI, PI]`. The result tracks `yaw - n * TAU` in `f32`,
+///   and its error against the real angle `mod 2π` is already ~0.04 rad at `1e6` and tens of
+///   radians at `1e9`.
+/// - A NaN or infinite yaw gives NaN; the steps publish no non-finite word (see the module's
+///   `# Bad input`), so a host never sees it.
+///
+/// Lockstep: one IEEE divide, one round-to-integral (exact), one multiply and one subtract, in
+/// that order, on every target.
+#[inline]
+#[must_use]
+pub fn wrap_yaw(yaw: f32) -> f32 {
+    yaw - core::f32::consts::TAU * (yaw / core::f32::consts::TAU).round_ties_even()
 }
 
 /// The floor under `(x, z)` when it is finite, otherwise `previous`.

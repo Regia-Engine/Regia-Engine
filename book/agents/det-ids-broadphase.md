@@ -423,3 +423,51 @@ Tests: `cargo test -p regia_detsim --test det_debug` (`debug_emit_lists_every_co
 `capture_on_and_off_step_the_same_bits`), `cargo test -p regia_detsim --test debug_alloc`
 (`debug_emit_is_off_by_default_and_allocates_nothing`), `cargo test -p regia_agent --lib
 sim_det_debug_draw_agent_method_round_trip`.
+
+## Pressed stacks are outside the contact promise
+
+ADR-10584. One pass and a per-contact `max_push_m` do not hold a rigid stack. Lockstep games are not
+promised rigid-body stacking. This is documented behavior of the contact solver, not a defect.
+
+A static disc of radius 1 m at the origin, four discs of radius 0.5 m starting at `1.48 + i * 0.98`,
+masses 1, 100, 1, 100 kg, push cap 0.25 m, restitution 0, friction 0, bounce floor 0.5 m/s, pulled at
+4 m/s² toward −X and resolved once per 1/60 s step, crosses at tick 60. The centres are
+`[0.5012444, 1.5042899, 1.2512444, 2.5042899]` m. The third disc has passed through the second. The
+normal then points the other way, so later passes keep the crossed order. Masses 100, 1, 100, 1 kg
+stay in spawn order for 200 ticks of the same press. A single pair still splits by inverse mass.
+
+`pressed_stack_100_to_1_does_not_invert` asserts that both orders keep spawn order for 200 ticks. It
+is `#[ignore]`d, with this ADR in the attribute, because the one-pass solver does not meet it; it is
+the condition a rigid-stack contract would have to pass. `pressed_stack_100_to_1_crosses_by_tick_60` pins the tick-60 centres,
+and `pressed_stack_100_1_100_1_keeps_spawn_order_for_200_ticks` pins the order that holds.
+
+Alternatives for a lockstep game, and the `regia_physics` promise that a 100:1 stack does not sink
+outside lockstep, are on the book page
+[Lockstep discs are not a rigid stack](../user-guide/movement-models.md#lockstep-discs-are-not-a-rigid-stack).
+Promising stacking would be a contract change: one sim-version step in the contact solver, not a
+change to this measurement.
+
+## Physics v2: the lockstep disc broadphase and the 900-body budget (ADR-14209)
+
+The broadphase, the range and nearest index and the debug sink now live in `regia_phys_core`
+(`regia_phys_core::{broadphase, spatial, debug}`). The `regia_detsim` paths above are re-exports of
+the same modules, so old code keeps compiling and every golden keeps its bits.
+
+- **Ordered pairs.** `Broadphase` is the contract: `for_each_contact` visits each touching pair
+  `(a, b)`, `a < b`, in ascending order, each tested after the pushes before it; `pairs` collects
+  the same list. `AllPairs` is the all-pairs reference loop; `DetBroadphase` gives the same pairs.
+- **Grids are caches.** No grid enters a `Snapshot` or a `StateHash`. A restored world starts
+  with an empty grid and steps to the same bits as a warm one.
+- **The budget fixture.** `regia_phys_core::crowd::MixedCrowd` is a Strict 900-body crowd: 40
+  players, infantry, vehicles, a deck band and a tunnel band, buildings in the large list, and a
+  parked pool outside the bounds that swaps in every 30 ticks.
+
+To check a broadphase change, run `cargo test -p regia_phys_core --test broadphase_scale`:
+`grid_step_matches_the_all_pairs_oracle_bit_for_bit` steps the grid and the reference loop side
+by side and names the first tick that differs, and `crowd_step_goldens` checks the Strict hashes.
+To check the budget, run
+`cargo run --release -p regia_phys_core --example broadphase_scale -- --verify --slow 8`. It
+prints the step and the broadphase pass at p50, p99 and max, and exits 1 when the step's p99 is
+over `--line-ms` (default 5). If a few ticks are slow but their counters are ordinary, the host
+preempted the process; if the slow ticks share a phase of the 30-tick recycle and the counters
+jump, the step itself is slow.

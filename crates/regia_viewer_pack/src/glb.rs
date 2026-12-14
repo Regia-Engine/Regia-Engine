@@ -7,7 +7,7 @@ use glam::{Mat3, Mat4, Vec3};
 use serde_json::json;
 
 use crate::PackError;
-use crate::mesh::MeshData;
+use crate::mesh::{MAX_MORPH_TARGETS, MeshData, MorphTarget};
 
 /// Largest GLB the cook reads.
 pub const MAX_GLB_BYTES: usize = 256 << 20;
@@ -69,6 +69,32 @@ pub fn write(meshes: &[MeshData], generator: &str) -> Result<Vec<u8>, PackError>
         accessors.push(
             json!({"bufferView": vi, "componentType": 5125, "count": m.indices.len(), "type": "SCALAR"}),
         );
+        let mut targets = Vec::with_capacity(m.morph_targets.len());
+        for t in &m.morph_targets {
+            let mut dense = vec![[0.0_f32; 3]; m.positions.len()];
+            let mut t_lo = Vec3::ZERO;
+            let mut t_hi = Vec3::ZERO;
+            for (&vi, &delta) in t.vertices.iter().zip(&t.position_deltas) {
+                if let Some(slot) = dense.get_mut(vi as usize) {
+                    *slot = delta;
+                    let v = Vec3::from(delta);
+                    t_lo = t_lo.min(v);
+                    t_hi = t_hi.max(v);
+                }
+            }
+            let data: Vec<u8> = dense.iter().flatten().flat_map(|f| f.to_le_bytes()).collect();
+            let vt = add(data, 34962);
+            let at = accessors.len();
+            accessors.push(json!({
+                "bufferView": vt,
+                "componentType": 5126,
+                "count": dense.len(),
+                "type": "VEC3",
+                "min": t_lo.to_array(),
+                "max": t_hi.to_array(),
+            }));
+            targets.push(json!({"POSITION": at}));
+        }
         let mat = match materials.iter().position(|s| *s == m.material_slot) {
             Some(k) => k,
             None => {
@@ -76,13 +102,24 @@ pub fn write(meshes: &[MeshData], generator: &str) -> Result<Vec<u8>, PackError>
                 materials.len() - 1
             }
         };
-        let primitive = if vu.is_some() {
+        let mut primitive = if vu.is_some() {
             json!({"attributes": {"POSITION": a0, "NORMAL": a0 + 1, "TEXCOORD_0": a0 + 2},
                    "indices": a0 + 3, "material": mat})
         } else {
             json!({"attributes": {"POSITION": a0, "NORMAL": a0 + 1}, "indices": a0 + 2, "material": mat})
         };
-        gl_meshes.push(json!({"name": m.name, "primitives": [primitive]}));
+        if !targets.is_empty()
+            && let Some(obj) = primitive.as_object_mut()
+        {
+            obj.insert("targets".into(), serde_json::Value::Array(targets));
+        }
+        let mesh_json = if m.morph_targets.is_empty() {
+            json!({"name": m.name, "primitives": [primitive]})
+        } else {
+            let names: Vec<&str> = m.morph_targets.iter().map(|t| t.name.as_str()).collect();
+            json!({"name": m.name, "primitives": [primitive], "extras": {"targetNames": names}})
+        };
+        gl_meshes.push(mesh_json);
         nodes.push(json!({"name": m.name, "mesh": i}));
     }
     let doc = json!({
@@ -212,6 +249,14 @@ fn checked_gltf(glb: &[u8]) -> Result<gltf::Gltf, String> {
             if let Some(indices) = primitive.indices {
                 uses.push((indices.value(), &[Type::Scalar], &[C::U8, C::U16, C::U32]));
             }
+            for target in primitive.targets.iter().flatten() {
+                for index in [target.positions, target.normals, target.tangents]
+                    .into_iter()
+                    .flatten()
+                {
+                    uses.push((index.value(), &[Type::Vec3], &[C::F32]));
+                }
+            }
             for (index, types, components) in uses {
                 // Sparse values are not read by this reader's callers' kits; their index and value
                 // views go unchecked by the readers, and without a base view their `count` zeros
@@ -278,8 +323,20 @@ pub fn read_node(glb: &[u8], node: &str, name: &str, slot: &str) -> Result<MeshD
         }
         seen[n.index()] = true;
         let m = to_part * world[n.index()].unwrap_or(Mat4::IDENTITY);
-        let nm = Mat3::from_mat4(m).inverse().transpose();
+        let lin = Mat3::from_mat4(m);
+        let nm = lin.inverse().transpose();
         if let Some(mesh) = n.mesh() {
+            let target_names: Vec<String> = mesh
+                .extras()
+                .as_ref()
+                .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw.get()).ok())
+                .and_then(|v| v.get("targetNames")?.as_array().cloned())
+                .map(|arr| {
+                    arr.into_iter()
+                        .map(|s| s.as_str().unwrap_or("").to_string())
+                        .collect()
+                })
+                .unwrap_or_default();
             for p in mesh.primitives() {
                 if p.mode() != gltf::mesh::Mode::Triangles {
                     return Err(PackError::new(
@@ -328,6 +385,56 @@ pub fn read_node(glb: &[u8], node: &str, name: &str, slot: &str) -> Result<MeshD
                     None => None,
                 };
                 let base = out.positions.len() as u32;
+                for (t_idx, (t_pos, _, _)) in reader.read_morph_targets().enumerate() {
+                    let Some(t_pos) = t_pos else {
+                        continue;
+                    };
+                    if t_idx >= MAX_MORPH_TARGETS {
+                        return Err(PackError::new(
+                            "pack_bad_kit",
+                            format!("node {node:?}: more than {MAX_MORPH_TARGETS} morph targets"),
+                        ));
+                    }
+                    let t_name = target_names
+                        .get(t_idx)
+                        .filter(|s| !s.is_empty())
+                        .cloned()
+                        .unwrap_or_else(|| format!("target_{t_idx}"));
+                    let target = match out.morph_targets.iter().position(|t| t.name == t_name) {
+                        Some(k) => &mut out.morph_targets[k],
+                        None => {
+                            if out.morph_targets.len() >= MAX_MORPH_TARGETS {
+                                return Err(PackError::new(
+                                    "pack_bad_kit",
+                                    format!("node {node:?}: more than {MAX_MORPH_TARGETS} morph targets"),
+                                ));
+                            }
+                            let idx = out.morph_targets.len();
+                            out.morph_targets.push(MorphTarget {
+                                name: t_name,
+                                vertices: Vec::new(),
+                                position_deltas: Vec::new(),
+                            });
+                            &mut out.morph_targets[idx]
+                        }
+                    };
+                    for (vi, delta) in t_pos.enumerate() {
+                        if vi >= pos.len() {
+                            break;
+                        }
+                        let d = (lin * Vec3::from(delta)).to_array();
+                        if !d.iter().all(|c| c.is_finite()) {
+                            return Err(PackError::new(
+                                "pack_bad_kit",
+                                format!("node {node:?}: non-finite morph delta"),
+                            ));
+                        }
+                        if d != [0.0, 0.0, 0.0] {
+                            target.vertices.push(base + vi as u32);
+                            target.position_deltas.push(d);
+                        }
+                    }
+                }
                 match (&mut out.uvs, uvs) {
                     (slot, Some(uvs)) => {
                         let dst = slot.get_or_insert_with(|| vec![[0.0, 0.0]; out.positions.len()]);
@@ -435,6 +542,39 @@ mod tests {
                 "{a:?} {b:?}"
             );
         }
+    }
+
+    #[test]
+    fn morph_targets_round_trip_through_glb() {
+        let mut part = geom::post("post", 1.2, 8.0, geom::Detail::Cheap);
+        let n = part.positions.len();
+        part.morph_targets.push(MorphTarget {
+            name: "flare".into(),
+            vertices: vec![0, (n / 2) as u32, (n - 1) as u32],
+            position_deltas: vec![[0.25, 0.0, 0.0], [0.0, 0.5, 0.0], [0.0, 0.0, -0.75]],
+        });
+        let glb = write(std::slice::from_ref(&part), "test").expect("glb");
+        let back = read_node(&glb, "post", "part:post", "body").expect("read");
+        assert_eq!(back.morph_targets.len(), 1);
+        let t = &back.morph_targets[0];
+        assert_eq!(t.name, "flare");
+        assert_eq!(t.vertices, vec![0, (n / 2) as u32, (n - 1) as u32]);
+        for (a, b) in t
+            .position_deltas
+            .iter()
+            .zip(&part.morph_targets[0].position_deltas)
+        {
+            assert!((Vec3::from(*a) - Vec3::from(*b)).length() < 1e-5);
+        }
+        // Hostile morph target accessor type is refused cleanly.
+        let bad = repack(&glb, |doc| {
+            let acc_idx = doc["meshes"][0]["primitives"][0]["targets"][0]["POSITION"]
+                .as_u64()
+                .expect("pos acc") as usize;
+            doc["accessors"][acc_idx]["type"] = serde_json::json!("VEC2");
+        });
+        let err = read_node(&bad, "post", "part:post", "body").expect_err("refused");
+        assert_eq!(err.code, "pack_bad_kit");
     }
 
     /// sec-review-assets-agent (ADR-5869): a kit GLB was parsed with gltf 1.4's `from_slice`, whose

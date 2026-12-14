@@ -410,3 +410,69 @@ fn rt_reflections_cutoff_has_no_seam() {
         "the composite adds a seam at the cutoff: step {step_on:.4} on vs {step_off:.4} off"
     );
 }
+
+/// Regression (ADR-13955): a bright reflection whose pre-exposed luma exceeds 256 (so `lum1^2`
+/// exceeds f16 max 65504) must keep finite luminance moments and finite denoised radiance once
+/// history length reaches 4 or more.
+#[test]
+fn rt_reflections_bright_highlight_history_moments_stay_finite() {
+    let Some(device) = regia_test_utils::hwrt::ray_query_device() else {
+        return;
+    };
+    let bright_box = LabMaterial {
+        base_color: [0.9, 0.9, 0.9, 1.0],
+        roughness: 0.9,
+        emissive: [1.0, 1.0, 1.0],
+        emissive_intensity: 4_000_000.0,
+        ..LabMaterial::default()
+    };
+    // Roughness 0.08 keeps `dn_max_history` above 10 (>= 4) while keeping GGX rays concentrated
+    // on the bright box so its reflection stays above luma 256 across frames.
+    let lab = base_scene(
+        vec![floor_material(0.08), bright_box],
+        vec![floor_mesh(-40.0, 40.0, 0), box_at(0.0, 1)],
+    );
+    let mut renderer = FrameRenderer::new();
+    renderer.set_rt_reflections(on(0.6)).expect("valid settings");
+    for _ in 0..6 {
+        draw(&device, &mut renderer, &lab);
+    }
+    let report = renderer.rt_reflections_report();
+    assert!(report.active, "{report:?}");
+    assert_eq!(report.history_frames, 5, "{report:?}");
+
+    let history = read(&device, &renderer, RtReflectionsStage::History);
+    let denoised = read(&device, &renderer, RtReflectionsStage::Denoised);
+    let mirror = mirrored_box(0.0);
+    let center = (mirror.0 / 2, mirror.1 / 2);
+
+    let mut bright_count = 0usize;
+    let mut non_finite_moments = Vec::new();
+    for y in center.1.saturating_sub(6)..(center.1 + 6).min(history.height) {
+        for x in center.0.saturating_sub(8)..(center.0 + 8).min(history.width) {
+            let h = history.texel(x, y).unwrap_or_default();
+            let d = denoised.texel(x, y).unwrap_or_default();
+            assert!(
+                d.iter().all(|c| c.is_finite()),
+                "denoised texel ({x}, {y}) must be finite: {d:?}"
+            );
+            // h = [dist, lum1, lum2, len]
+            if h[1] > 256.0 && h[3] >= 4.0 {
+                bright_count += 1;
+                if !h[2].is_finite() || h[2] <= 65_504.0 || h[2] < h[1] * h[1] * 0.99 {
+                    non_finite_moments.push(((x, y), h));
+                }
+            }
+        }
+    }
+    assert!(
+        bright_count >= 10,
+        "expected at least 10 bright reflection texels with lum1 > 256 and len >= 4, found {bright_count}"
+    );
+    assert!(
+        non_finite_moments.is_empty(),
+        "bright highlight second moment lum2 must stay finite and above 65504 in Rgba32Float \
+         history_meta: {:?}",
+        &non_finite_moments[..non_finite_moments.len().min(8)]
+    );
+}

@@ -770,16 +770,46 @@ fn paint_overlay(ui: &mut egui::Ui, frame: &OverlayFrame<'_>) {
         )
     };
     if let Some(layout) = frame.sim.layout() {
+        // A fixed-size presentation mask leaves the simulation's render size and input mapping intact.
+        let inset = (6.0 * stroke_scale).min(picture.width().min(picture.height()) * 0.1);
+        let screen = picture.shrink(inset);
+        for strip in [
+            Rect::from_min_max(picture.min, pos2(picture.max.x, screen.min.y)),
+            Rect::from_min_max(pos2(picture.min.x, screen.max.y), picture.max),
+            Rect::from_min_max(picture.min, pos2(screen.min.x, picture.max.y)),
+            Rect::from_min_max(pos2(screen.max.x, picture.min.y), picture.max),
+        ] {
+            painter.rect_filled(strip, 0.0, tokens.strong);
+        }
+        let radius = (18.0 * stroke_scale).min(screen.width().min(screen.height()) * 0.25);
+        let mut mesh = egui::Mesh::default();
+        for (corner, sign) in [
+            (picture.left_top(), vec2(1.0, 1.0)),
+            (picture.right_top(), vec2(-1.0, 1.0)),
+            (picture.right_bottom(), vec2(-1.0, -1.0)),
+            (picture.left_bottom(), vec2(1.0, -1.0)),
+        ] {
+            let center = corner + sign * (inset + radius);
+            let start = mesh.vertices.len() as u32;
+            mesh.colored_vertex(corner, tokens.strong);
+            for step in 0..=12 {
+                let angle = step as f32 * std::f32::consts::FRAC_PI_2 / 12.0;
+                mesh.colored_vertex(
+                    center - sign * vec2(angle.cos(), angle.sin()) * radius,
+                    tokens.strong,
+                );
+                if step > 0 {
+                    mesh.add_triangle(start, start + step, start + step + 1);
+                }
+            }
+        }
+        painter.add(egui::Shape::mesh(mesh));
+        // The cutout goes above the bezel: a notch shallower than the bezel inset would otherwise
+        // be hidden under the bezel strips.
         let [x, y, w, h] = layout.cutout.map(f64::from);
         if w > 0.0 && h > 0.0 {
             painter.rect_filled(rect_of([x, y, w, h], layout.size), 0.0, tokens.well);
         }
-        painter.rect_stroke(
-            picture,
-            0.0,
-            Stroke::new(3.0 * stroke_scale, tokens.strong),
-            StrokeKind::Inside,
-        );
         if frame.sim.safe_area_outline {
             let [left, top, right, bottom] = layout.safe_area;
             let safe = rect_of(
@@ -959,6 +989,81 @@ mod tests {
         bytes[..512 * 256 * 4].to_vec()
     }
 
+    #[test]
+    fn parity_08_p_298() {
+        let sim = DeviceSim {
+            preset: preset("phone"),
+            landscape: true,
+            ..DeviceSim::default()
+        };
+        let rect = crate::play_window::Letterbox::fit(sim.layout().expect("phone").size, [512, 256]);
+        let bytes = composed_pixels(sim, None, 1.0);
+        let game = [200u8, 10, 10, 255];
+        let pixel = |x: usize, y: usize| &bytes[(y * 512 + x) * 4..(y * 512 + x + 1) * 4];
+        assert_ne!(
+            pixel(rect.x as usize + 8, rect.y as usize + 8),
+            game,
+            "rounded screen corner is covered by the bezel"
+        );
+        assert_ne!(
+            pixel(256, rect.y as usize + 4),
+            game,
+            "bezel has visible thickness"
+        );
+        assert_eq!(pixel(256, 128), game, "screen interior is preserved");
+        let plain = composed_pixels(DeviceSim::default(), None, 1.0);
+        assert_eq!(
+            &plain[(5 * 512 + 5) * 4..(5 * 512 + 6) * 4],
+            &game,
+            "no device leaves the picture square and unobstructed"
+        );
+        save_bezel_shot(&bytes);
+    }
+
+    fn save_bezel_shot(bytes: &[u8]) {
+        if std::env::var_os("REGIA_PARITY_08_SHOTS").is_none() {
+            return;
+        }
+        let image = egui::ColorImage::from_rgba_unmultiplied([512, 256], bytes);
+        let png = crate::render::viewport_png_base64(&image).expect("screenshot PNG");
+        let png = crate::reference::base64_decode(&png).expect("screenshot bytes");
+        let dir = regia_test_utils::unique_temp_dir("parity-08-bezel-shot");
+        std::fs::create_dir_all(&dir).expect("screenshot directory");
+        let path = dir.join("device-bezel.png");
+        regia_test_utils::write_atomic(&path, &png).expect("screenshot artifact");
+        eprintln!("PARITY_08_SHOT={}", path.display());
+    }
+
+    #[test]
+    fn device_bezel_preserves_the_center_across_presets_orientations_and_scales() {
+        for name in ["phone", "handheld"] {
+            for landscape in [false, true] {
+                for scale in [1.0, 2.0] {
+                    let sim = DeviceSim {
+                        preset: preset(name),
+                        landscape,
+                        ..DeviceSim::default()
+                    };
+                    let rect =
+                        crate::play_window::Letterbox::fit(sim.layout().expect("device").size, [512, 256]);
+                    let bytes = composed_pixels(sim, None, scale);
+                    let pixel = |x: usize, y: usize| &bytes[(y * 512 + x) * 4..(y * 512 + x + 1) * 4];
+                    let offset = (8.0 * scale) as usize;
+                    assert_ne!(
+                        pixel(rect.x as usize + offset, rect.y as usize + offset),
+                        [200, 10, 10, 255],
+                        "{name}, landscape={landscape}, scale={scale}: rounded corner"
+                    );
+                    assert_eq!(
+                        pixel(256, 128),
+                        [200, 10, 10, 255],
+                        "{name}, landscape={landscape}, scale={scale}: screen center"
+                    );
+                }
+            }
+        }
+    }
+
     /// Read the composed window, not the game's render target. No golden image is used.
     #[test]
     fn the_cutout_and_safe_area_are_drawn_over_the_picture() {
@@ -1017,6 +1122,24 @@ mod tests {
             &portrait[(128 * 512 + 256) * 4..(128 * 512 + 257) * 4],
             game_color
         );
+        // The portrait notch (about 7 px deep here) is shallower than the bezel at UI scale 2
+        // (inset 11.5 px), so it shows only when it is painted above the bezel.
+        let well = crate::theme::ThemeTokens::regia_default().well.to_array();
+        for scale in [1.0, 2.0] {
+            let portrait = composed_pixels(
+                DeviceSim {
+                    landscape: false,
+                    ..sim
+                },
+                None,
+                scale,
+            );
+            assert_eq!(
+                &portrait[(3 * 512 + 256) * 4..(3 * 512 + 257) * 4],
+                well,
+                "scale {scale}: the portrait notch is drawn in the cutout color above the bezel"
+            );
+        }
     }
 
     #[test]

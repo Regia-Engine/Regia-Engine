@@ -5,6 +5,24 @@ use regia_terrain::{CdlodConfig, TerrainGroundLook, TerrainLayers, TerrainMap, T
 
 static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// Thread-scoped pipeline creation guard (KI-TD-016, ADR-12191): snapshots the calling thread's
+/// pipeline counter so parallel compiles on other threads do not perturb the measurement.
+struct PipelineCounterGuard {
+    start: u64,
+}
+
+impl PipelineCounterGuard {
+    fn start() -> Self {
+        Self {
+            start: regia_render::pipeline_cache::pipelines_created_on_this_thread(),
+        }
+    }
+
+    fn created(&self) -> u64 {
+        regia_render::pipeline_cache::pipelines_created_on_this_thread().saturating_sub(self.start)
+    }
+}
+
 #[test]
 fn prewarm_applies_the_pending_ground_look_before_compiling() {
     let _serial = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -157,15 +175,79 @@ fn weather_prewarm_covers_the_virtual_texture_compute_rebuild() {
     let mut renderer = regia_render::FrameRenderer::new();
     renderer.set_shared_draw(Some(Box::new(draw)));
     frame(&device, &mut renderer);
-    let before = regia_render::pipeline_cache::pipelines_created();
+    let guard = PipelineCounterGuard::start();
     renderer.set_surface_weather(regia_render::SurfaceWeatherFrame {
         wetness: 0.5,
         ..regia_render::SurfaceWeatherFrame::DRY
     });
     frame(&device, &mut renderer);
     assert_eq!(
-        regia_render::pipeline_cache::pipelines_created(),
-        before,
+        guard.created(),
+        0,
         "weather prewarm must build the VT compute variant too"
     );
+}
+
+/// KI-TD-016 (ADR-12191): a parallel dummy pipeline compile on another thread must not change the
+/// terrain prewarm assertion. Synchronized with a barrier (no sleeps).
+#[test]
+fn parallel_dummy_compile_does_not_perturb_terrain_prewarm_counter() {
+    let _serial = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let device = RenderDevice::headless().expect("lavapipe device");
+    let map = TerrainMap::from_heights(17, 17, vec![0.0; 17 * 17], 32.0, 8.0, 0.0).expect("valid flat map");
+    let mut draw = TerrainSharedDraw::new(&device, map, &TerrainLayers::default(), CdlodConfig::default(), 0)
+        .expect("terrain construction");
+    draw.set_virtual_texture(Some(regia_terrain::VirtualTextureSettings {
+        atlas_slots: 2,
+        page_texels: 14,
+        lod0_texel_m: 0.5,
+        bakes_per_frame: 1,
+        rebakes_per_frame: 1,
+        late_depth_fallback: true,
+        ..regia_terrain::VirtualTextureSettings::default()
+    }))
+    .expect("valid VT settings");
+    draw.gpu_mut().set_warm_surface_weather(true);
+    draw.prewarm(wgpu::TextureFormat::Rgba16Float);
+    let mut renderer = regia_render::FrameRenderer::new();
+    renderer.set_shared_draw(Some(Box::new(draw)));
+    frame(&device, &mut renderer);
+
+    let start = std::sync::Barrier::new(2);
+    let done = std::sync::Barrier::new(2);
+    let dev = &device;
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            start.wait();
+            let module = dev.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("ki_td_016_parallel_dummy"),
+                source: wgpu::ShaderSource::Wgsl("@compute @workgroup_size(1) fn main() {}".into()),
+            });
+            let _pipeline = dev
+                .device
+                .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                    label: Some("ki_td_016_parallel_dummy"),
+                    layout: None,
+                    module: &module,
+                    entry_point: Some("main"),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    cache: regia_render::pipeline_cache::cache_for(dev).as_deref(),
+                });
+            done.wait();
+        });
+
+        let guard = PipelineCounterGuard::start();
+        start.wait();
+        renderer.set_surface_weather(regia_render::SurfaceWeatherFrame {
+            wetness: 0.5,
+            ..regia_render::SurfaceWeatherFrame::DRY
+        });
+        frame(dev, &mut renderer);
+        done.wait();
+        let created = guard.created();
+        assert_eq!(
+            created, 0,
+            "a parallel dummy compile must not perturb the terrain prewarm assertion"
+        );
+    });
 }

@@ -97,15 +97,56 @@ joints, the character controller over a course, the ray-cast car over a bump str
 - not measured yet: Android and the Steam Deck; no scene covers multibody joints, continuous collision detection,
   rapier's `parallel` feature, other shapes or other joint kinds.
 
-Until the maintainers rule (by 2026-12-01), Regia **does not promise** rigid bodies on a lockstep simulation: rapier is
-presentation-only in a lockstep game. A game that still puts the measured subset on its simulation does so outside
-that promise: it turns the feature on for every player (the feature changes the bits on one machine too, so put the
-setting in your content handshake), stays within the measured shapes and joints, and runs its own determinism check
-on every target it ships. The feature also switches the whole build to glam's scalar math (the renderer included),
-which is slower.
+Regia **does not promise** rigid bodies on a lockstep simulation (ADR-10584). `regia_physics` is presentation-only
+in a lockstep game. A game that still puts the measured subset on its simulation does so outside that promise: it
+turns the feature on for every player (the feature changes the bits on one machine too, so put the setting in your
+content handshake), stays within the measured shapes and joints, and runs its own determinism check on every target
+it ships. The feature also switches the whole build to glam's scalar math (the renderer included), which is slower.
 
 ## Planned, not available
 
 - Hover client prediction in the netcode (net-sota 1306).
 - A feel-parity test between the physical and the lockstep hover.
 - Lockstep aircraft beyond suit flight; gravity directions, gravity volumes and spherical gravity.
+
+## Lockstep discs are not a rigid stack
+
+`regia_detsim::contact` (ADR-8563) is the lockstep way for discs to push each other. It is one pass: each pair is
+visited once, and `max_push_m` caps that contact, not the body's move for the tick. That is enough for a bump.
+It is not a rigid-body stack (ADR-10584).
+
+This is documented behavior, not a defect scheduled for a fix. The test `pressed_stack_100_to_1_does_not_invert`
+asserts that a 100:1 pressed stack keeps spawn order, and it is ignored because the solver does not meet it.
+Promising stacking would be a contract change of the contact solver (one sim-version step), not a tolerance on
+this measurement.
+
+Measured on this setup (static disc, radius 1 m, at the origin; four discs, radius 0.5 m, centres
+`1.48 + i * 0.98`; pull 4 m/s² toward −X; step 1/60 s; then one contact pass; push cap 0.25 m; restitution 0;
+friction 0; bounce floor 0.5 m/s):
+
+| Masses (kg), slot 0 to 3 | 200 ticks | What happened |
+|---|---|---|
+| 1, 100, 1, 100 | crossed at tick 60 | Centres `[0.5012444, 1.5042899, 1.2512444, 2.5042899]` m. The third disc has passed through the second, and later passes keep the crossed order because the normal has flipped. |
+| 100, 1, 100, 1 | held | Still in spawn order after 200 ticks. |
+
+The same solver splits one pair by inverse mass, including a heavy body of 1000 kg against a light body of 3 kg.
+An equal-mass pressed stack of this shape reaches a fixed point. The inversion is the light disc between two
+much heavier discs, under a push that does not let up.
+
+What to do instead, in a lockstep game:
+
+- Bump units of similar mass with `regia_detsim::contact`. Do not rest a 1 kg disc between 100 kg discs against
+  a static body for many ticks.
+- Give a body the solver must not move `inv_mass` 0 (static or kinematic). The solver then never moves that
+  body, and the other body takes the whole push. That push is still capped at the moving body's `max_push_m`
+  per contact, so a deep overlap can take several passes to clear, and later contacts in the same pass can
+  push the body back in. Static status guarantees only that the static body does not move.
+- Treat a stack the game cares about as one body. Contact then runs between those bodies, not between the
+  parts of the stack.
+- For a tower, a pyramid or a 100:1 stack that must not sink, use `regia_physics` on a server or in
+  single-player. Spec 15 § 6 is that promise (a 100:1 mass-ratio stack does not sink). Beside a lockstep
+  simulation the same bodies are presentation only: the simulation never reads a pose, velocity or contact
+  back. Two players may see different debris. That is not a desync.
+
+The contact page states the same limit next to the solver:
+[Contact response](../agents/det-ids-broadphase.md#pressed-stacks-are-outside-the-contact-promise).

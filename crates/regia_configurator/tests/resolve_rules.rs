@@ -637,3 +637,60 @@ fn incomplete_is_a_build_caveat_not_a_refusal_code() {
         "`incomplete` must not be advertised as a refusal code: {codes:?}"
     );
 }
+
+/// KI-TL-024: an incomplete listing records `incomplete` through the additive caveats side
+/// channel (and in `to_build_json().reasons`) while keeping `RESOLVE_REASONS` and the shared
+/// option-graph `to_json()` wire format untouched so old strict readers and fixtures still load.
+#[test]
+fn incomplete_listing_records_incomplete_caveat_without_breaking_shared_schema() {
+    let mut p = product(record("shopify_lines"));
+    p.status = "incomplete".to_owned();
+    let r = resolve(&p, &picks(json!({"Metal": "Red", "Size": "S", "Stone": "Clear"})));
+    assert!(r.orderable, "{:?}", r.reasons);
+    // Shared option-graph `to_json()` keeps `reasons` strictly inside the frozen schema enum
+    // and adds no unknown keys.
+    let shared = r.to_json();
+    assert_eq!(shared["reasons"], json!([]), "{shared}");
+    assert!(
+        shared.get("caveats").is_none(),
+        "shared schema resolution must stay untouched: {shared}"
+    );
+    // Side channel carries `incomplete` on the agent view and in the build resolution.
+    let agent = r.to_agent_json();
+    assert_eq!(
+        agent["caveats"],
+        json!(["incomplete"]),
+        "agent side channel must record incomplete caveat: {agent}"
+    );
+    let build_res = r.to_build_json();
+    assert_eq!(
+        build_res["reasons"],
+        json!([{ "code": "incomplete" }]),
+        "build resolution must carry incomplete caveat: {build_res}"
+    );
+    // Old frozen build fixtures still validate cleanly.
+    let fixture = include_str!("fixtures/jewelry-build/build-house-a.json");
+    let doc: Value = serde_json::from_str(fixture).expect("old fixture json");
+    assert!(
+        regia_configurator::check(&doc, Some(regia_configurator::Interface::Build), None).is_ok(),
+        "old build fixture must still load and validate"
+    );
+}
+
+/// KI-TL-024: callers can explicitly record `incomplete` on a `Resolution` via the side channel
+/// without altering `RESOLVE_REASONS` or the frozen shared option-graph `to_json()` shape.
+#[test]
+fn record_incomplete_records_caveat_for_explicit_callers() {
+    let p = product(record("shopify_lines"));
+    let mut r = resolve(&p, &picks(json!({"Metal": "Red", "Size": "S", "Stone": "Clear"})));
+    assert!(!r.is_incomplete());
+    assert_eq!(r.to_agent_json()["caveats"], json!([]));
+    r.record_incomplete();
+    r.record_incomplete(); // deduplicated
+    assert!(r.is_incomplete());
+    assert_eq!(r.caveats, vec!["incomplete"]);
+    assert_eq!(r.to_agent_json()["caveats"], json!(["incomplete"]));
+    assert_eq!(r.to_build_json()["reasons"], json!([{ "code": "incomplete" }]));
+    assert_eq!(r.to_json()["reasons"], json!([]));
+    assert!(r.to_json().get("caveats").is_none());
+}

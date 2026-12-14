@@ -68,3 +68,12 @@ handler returned `F0003` before it validated `enabled`.
 Take `seeing.screenshot` with `enabled` false and true: a surface with an alpha ramp darkens
 smoothly where the vertex alpha falls, with no step at triangle or material boundaries, and a sunlit
 patch keeps its brightness.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+material.vertex_ao {"entity": 4294967301}
+```

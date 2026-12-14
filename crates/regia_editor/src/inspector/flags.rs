@@ -105,14 +105,23 @@ pub fn paint_stroke(mask: u64, first: u32, crossed: &[u32]) -> u64 {
 
 /// The names of the layers of `domain`: the project's collision layers for `"physics"` (the
 /// engine default without a project or a readable `config/physics.ron`), indexed by layer id with
-/// `Layer <id>` for an id no layer has (a removed layer, ADR-10531), `Layer 0` … for any other
-/// domain, `count` of them. Physics names are cached per file modification time.
+/// `Layer <id>` for an id no layer has (a removed layer, ADR-10531); the project's render layer
+/// names (`config/render_layers.ron`, ADR-13580) for `"render"`, `count` of them; `Layer 0` … for
+/// any other domain, `count` of them. Both files' names are cached per file modification time.
 #[must_use]
 pub fn layer_names(domain: &str, root: Option<&Path>, count: u32) -> Vec<String> {
     if domain.eq_ignore_ascii_case("physics") {
         return physics_layer_names(root);
     }
-    (0..count).map(|bit| format!("Layer {bit}")).collect()
+    let mut names = if domain.eq_ignore_ascii_case("render") {
+        crate::render_layers::layer_names(root)
+    } else {
+        Vec::new()
+    };
+    names.truncate(count as usize);
+    let named = names.len() as u32;
+    names.extend((named..count).map(|bit| format!("Layer {bit}")));
+    names
 }
 
 /// Layer names per config path, with the file's modification time when read.
@@ -286,6 +295,77 @@ mod tests {
         assert_eq!(paint_stroke(0b1111, 1, &[2, 3]), 0b0001);
         assert_eq!(set_bit(5, 64, true), 5);
         assert!(!bit_on(u64::MAX, 64));
+    }
+
+    /// P-132: a render mask's grid names its bits from `config/render_layers.ron` (unnamed bits stay
+    /// numbered), the names follow a change to the file, and the agent methods read and edit the
+    /// same names.
+    #[test]
+    fn parity_14_p132() {
+        let root = regia_test_utils::unique_temp_dir("parity-14-p132");
+        let file = root.join("config/render_layers.ron");
+        std::fs::create_dir_all(file.parent().expect("parent")).expect("dirs");
+        std::fs::write(
+            &file,
+            "(format_version: 1, layers: [(bit: 0, name: \"World\"), (bit: 3, name: \"Interior\")])",
+        )
+        .expect("file");
+        let names = layer_names("render", Some(&root), 32);
+        assert_eq!(names.len(), 32);
+        assert_eq!(names[0], "World");
+        assert_eq!(names[1], "Layer 1");
+        assert_eq!(names[3], "Interior");
+        assert_eq!(layer_names("render", Some(&root), 2), vec!["World", "Layer 1"]);
+        let wide = layer_names("render", Some(&root), 40);
+        assert_eq!(wide[39], "Layer 39", "bits past 31 of a u64 mask stay numbered");
+        // The masks the grid draws for are `@LayerMask("render")` fields.
+        let camera =
+            regia_ecs::describe::field_attrs::<regia_render::Camera>("layer_mask").unwrap_or_default();
+        let light = regia_ecs::describe::field_attrs::<regia_render::LightLayers>("mask").unwrap_or_default();
+        assert_eq!(camera.layer_mask, Some("render"));
+        assert_eq!(light.layer_mask, Some("render"));
+
+        let mut world = regia_ecs::prelude::World::new();
+        world.insert_resource(crate::agent_ext::EditorProject {
+            root: Some(root.clone()),
+        });
+        let methods = crate::render_layers::methods();
+        let call = |world: &mut regia_ecs::prelude::World, name: &str, params: serde_json::Value| {
+            let handler = methods
+                .iter()
+                .find(|(schema, _)| schema.name == name)
+                .map(|(_, handler)| *handler)
+                .expect("method");
+            handler(world, &params)
+        };
+        let got = call(&mut world, "editor.render_layers_get", serde_json::json!({})).expect("get");
+        assert_eq!(got["layers"][3]["name"], "Interior");
+        assert_eq!(got["layers"][3]["named"], true);
+        assert_eq!(got["layers"][4]["named"], false);
+        let edited = call(
+            &mut world,
+            "editor.render_layers_edit",
+            serde_json::json!({ "edits": [{ "bit": 4, "name": "Sky" }, { "bit": 0, "name": "" }] }),
+        )
+        .expect("edit");
+        assert_eq!(edited["layers"][4]["name"], "Sky");
+        let names = layer_names("render", Some(&root), 32);
+        assert_eq!(names[4], "Sky", "the grid follows the edit");
+        assert_eq!(names[0], "Layer 0");
+        let clash = call(
+            &mut world,
+            "editor.render_layers_edit",
+            serde_json::json!({ "edits": [{ "bit": 5, "name": "Sky" }] }),
+        )
+        .expect_err("a taken name");
+        assert_eq!(
+            clash
+                .data
+                .as_ref()
+                .and_then(|d| d.get("code"))
+                .and_then(|c| c.as_str()),
+            Some("render_layers_bad_edit")
+        );
     }
 
     #[test]

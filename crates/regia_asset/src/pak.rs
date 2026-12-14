@@ -393,6 +393,11 @@ pub enum PakError {
         /// Total file length.
         file_len: u64,
     },
+
+    /// The pak is sealed (encrypted, [`crate::pak_seal`]) and could not be unsealed: no content
+    /// key, another project's key, or a corrupt or modified file.
+    #[error("sealed pak: {0}")]
+    Sealed(#[from] crate::pak_seal::SealError),
 }
 
 /// Parsed header of a pak file (memory-mapped or read from an Android asset).
@@ -578,7 +583,26 @@ impl PakReader {
     ///
     /// On Android, prefer [`PakReader::from_bytes`] which is fed by
     /// `regia_platform` AAsset reads.
+    ///
+    /// A sealed pak ([`crate::pak_seal`]) is read whole and unsealed in memory with the active
+    /// content key ([`crate::pak_seal::active_content_key`]); it is then served from owned bytes,
+    /// not a mapping.
     pub fn open(path: &Path) -> Result<Self, PakError> {
+        Self::open_keyed(path, None)
+    }
+
+    /// [`Self::open`] with an explicit content key for a sealed pak (`None`: a sealed pak fails
+    /// with [`crate::pak_seal::SealError::NoKey`]). A plain pak opens as with [`Self::open`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::open`].
+    pub fn open_with_key(path: &Path, key: Option<&crate::pak_seal::ContentKey>) -> Result<Self, PakError> {
+        Self::open_keyed(path, Some(key))
+    }
+
+    /// `key`: `None` uses the active key, `Some(k)` uses `k` (which may be none).
+    fn open_keyed(path: &Path, key: Option<Option<&crate::pak_seal::ContentKey>>) -> Result<Self, PakError> {
         let _span = tracing::info_span!("pak_open").entered();
         let opened = open_for_mapping(path);
         crate::access_trace::note_io(path, &opened);
@@ -586,6 +610,16 @@ impl PakReader {
         let file_len = file.metadata()?.len();
         if file_len < 60 {
             return Err(PakError::BadMagic);
+        }
+        if crate::pak_seal::is_sealed(&read_file_at(&file, 0, 8)?) {
+            let len = usize::try_from(file_len).map_err(|_| crate::pak_seal::SealError::TooLarge)?;
+            let sealed = read_file_at(&file, 0, len)?;
+            let plain = match key {
+                None => unseal_active(&sealed)?,
+                Some(Some(k)) => crate::pak_seal::unseal(&sealed, k)?,
+                Some(None) => return Err(crate::pak_seal::SealError::NoKey.into()),
+            };
+            return Self::parse(PakBytes::Owned(plain), &path.display().to_string());
         }
 
         // SAFETY: `memmap2::Mmap::map` is sound as long as nothing modifies or truncates the file
@@ -662,7 +696,13 @@ impl PakReader {
 
     /// Parse a pak from in-memory bytes (used on Android where the asset is
     /// read into memory by `regia_platform`).
+    ///
+    /// Sealed bytes ([`crate::pak_seal`]) are unsealed first with the active content key.
     pub fn from_bytes(data: Vec<u8>, path: &str, _file_len: u64) -> Result<Self, PakError> {
+        if crate::pak_seal::is_sealed(&data) {
+            let plain = unseal_active(&data)?;
+            return Self::parse(PakBytes::Owned(plain), path);
+        }
         Self::parse(PakBytes::Owned(data), path)
     }
 
@@ -1277,6 +1317,12 @@ fn decompress_block_into(compressed: &[u8], block_index: usize, dst: &mut [u8]) 
 /// rename or delete a mapped pak, but not open it for writing.
 #[cfg(windows)]
 const PAK_SHARE_MODE: u32 = 0x1 | 0x4;
+
+/// Unseals with [`crate::pak_seal::active_content_key`].
+fn unseal_active(sealed: &[u8]) -> Result<Vec<u8>, PakError> {
+    let key = crate::pak_seal::active_content_key().ok_or(crate::pak_seal::SealError::NoKey)?;
+    Ok(crate::pak_seal::unseal(sealed, &key)?)
+}
 
 /// Opens a pak read-only for [`PakReader::open`]. On Windows the handle withholds
 /// `FILE_SHARE_WRITE`, so no other process can open the file for writing while it is mapped (the
@@ -2257,6 +2303,7 @@ mod tests {
             PakError::Corrupt { .. } => "corrupt",
             PakError::TocOutOfBounds { .. } => "toc_bounds",
             PakError::OutOfBounds { .. } => "entry_bounds",
+            PakError::Sealed(_) => "sealed",
         })
     }
 
@@ -3077,5 +3124,78 @@ mod tests {
         prefix.copy_from_slice(&digest.as_bytes()[..8]);
         assert_eq!(pak_entry_hash(b"regia"), u64::from_le_bytes(prefix));
         assert_ne!(pak_entry_hash(&[]), 0, "an empty entry still records a hash");
+    }
+
+    /// A sealed pak (ADR-13430) opens with its key, serves the same entries as the plain pak, and
+    /// is refused without a key or with another project's key.
+    #[test]
+    fn sealed_pak_opens_with_its_key_and_refuses_others() {
+        use crate::pak_seal::{ContentKey, SealError, seal};
+        let id = AssetId::new_random();
+        let payload = randomish_bytes(150_000);
+        let plain = make_hashed_test_pak(vec![(id, payload.clone())], true);
+        let key = ContentKey::from_bytes([0x11; 32]);
+        let dir = regia_test_utils::unique_temp_dir("pak-sealed-open");
+        let path = dir.join("base.fpak");
+        std::fs::write(&path, seal(&plain, &key).expect("seal")).expect("write");
+
+        let reader = PakReader::open_with_key(&path, Some(&key)).expect("open sealed");
+        assert!(!reader.is_mapped(), "a sealed pak is served from owned bytes");
+        assert_eq!(reader.read_decompressed(id).expect("entry"), payload);
+        assert_eq!(reader.len_bytes(), plain.len() as u64);
+
+        let none = PakReader::open_with_key(&path, None).err().expect("no key");
+        assert!(matches!(none, PakError::Sealed(SealError::NoKey)), "{none}");
+        let other = ContentKey::from_bytes([0x22; 32]);
+        let wrong = PakReader::open_with_key(&path, Some(&other))
+            .err()
+            .expect("wrong key");
+        assert!(
+            matches!(wrong, PakError::Sealed(SealError::WrongKey { .. })),
+            "{wrong}"
+        );
+
+        let mut bytes = std::fs::read(&path).expect("read");
+        let last = bytes.len() - 1;
+        bytes[last] ^= 1;
+        std::fs::write(&path, &bytes).expect("write");
+        let tampered = PakReader::open_with_key(&path, Some(&key))
+            .err()
+            .expect("tampered");
+        assert!(
+            matches!(tampered, PakError::Sealed(SealError::Tampered { .. })),
+            "{tampered}"
+        );
+
+        // A plain pak still opens (mapped) whatever key is given.
+        let plain_path = dir.join("plain.fpak");
+        std::fs::write(&plain_path, &plain).expect("write");
+        assert!(
+            PakReader::open_with_key(&plain_path, Some(&key))
+                .expect("plain")
+                .is_mapped()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `PakReader::open` and `from_bytes` (the Android path) unseal with the installed key. Every
+    /// test that installs a key installs this same one, so parallel tests never race on it.
+    #[test]
+    fn sealed_pak_opens_with_the_installed_key() {
+        use crate::pak_seal::{ContentKey, install_content_key, seal};
+        let key = ContentKey::from_bytes(crate::pak_seal::tests_shared_key());
+        install_content_key(key.clone());
+        let id = AssetId::new_random();
+        let payload = randomish_bytes(5_000);
+        let sealed = seal(&make_test_pak(vec![(id, payload.clone())], false), &key).expect("seal");
+        let dir = regia_test_utils::unique_temp_dir("pak-sealed-installed");
+        let path = dir.join("base.fpak");
+        std::fs::write(&path, &sealed).expect("write");
+        let reader = PakReader::open(&path).expect("open with the installed key");
+        assert_eq!(reader.read_decompressed(id).expect("entry"), payload);
+        let len = sealed.len() as u64;
+        let reader = PakReader::from_bytes(sealed, "base.fpak", len).expect("from_bytes");
+        assert_eq!(reader.read_decompressed(id).expect("entry"), payload);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

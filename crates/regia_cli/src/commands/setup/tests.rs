@@ -1540,3 +1540,567 @@ fn every_verify_exit_stops_the_game_it_started() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// Setup follow-ups (ADR-13679): Windows user Path, connect, editor_prefs, engine_archive unpack,
+// and Android sdkmanager installs.
+
+#[test]
+fn windows_path_step_updates_user_path_via_powershell_and_is_idempotent() {
+    let mut fake = Fake::new("win_path", "windows");
+    let engine = fake.engine();
+    let bin_dir = engine.join("target").join("release");
+    let get_cmd = "powershell -NoProfile -Command \"[Environment]::GetEnvironmentVariable('Path', 'User')\"";
+    fake.tools
+        .insert(get_cmd.to_string(), r"C:\Users\dev\bin".to_string());
+
+    let plan = plan_doc(&fake, &[]);
+    assert_eq!(row(&plan, "path")["state"], "todo");
+    assert!(
+        row(&plan, "path").get("code").is_none(),
+        "Windows path step should not report path_profile_unknown: {}",
+        row(&plan, "path")
+    );
+
+    let (code, out) = setup(&fake, &["run", "--steps", "path", "--yes", "--json"]);
+    assert_eq!(code, EXIT_OK, "{out}");
+    let actions = fake.actions();
+    let set_call = actions
+        .iter()
+        .find(|c| c.program == "powershell")
+        .expect("powershell SetEnvironmentVariable call");
+    let new_path = set_call
+        .env
+        .iter()
+        .find(|(k, _)| k == "REGIA_SETUP_NEW_PATH")
+        .map(|(_, v)| v.as_str())
+        .expect("REGIA_SETUP_NEW_PATH env");
+    assert!(
+        new_path.contains(&bin_dir.display().to_string()) && new_path.contains(r"C:\Users\dev\bin"),
+        "expected existing + engine bin dir, got {new_path}"
+    );
+    let state = SetupState::load(&fake.config_dir()).expect("state");
+    assert!(
+        state.installed.iter().any(|i| i.kind == "windows_user_path"),
+        "{:?}",
+        state.installed
+    );
+
+    // Once user Path contains the dir, re-planning marks `path` done without needing a new shell.
+    fake.tools.insert(get_cmd.to_string(), new_path.to_string());
+    let plan2 = plan_doc(&fake, &[]);
+    assert_eq!(row(&plan2, "path")["state"], "done");
+}
+
+#[test]
+fn connect_command_merges_mcp_json_byte_for_byte_writes_agent_toml_and_removes() {
+    let fake = Fake::ready_linux("connect_cmd");
+    fake.engine();
+    let project = fake.root.join("my_game");
+    std::fs::create_dir_all(&project).expect("mkdir project");
+    std::fs::write(project.join("Regia.toml"), "[project]\n").expect("write Regia.toml");
+
+    // Pre-existing .mcp.json with two other servers in non-alphabetical order and bespoke spacing.
+    let sibling_a = "    \"zeta\":   { \"command\": \"zeta-bin\", \"args\": [\"--fast\"] }";
+    let sibling_b = "    \"alpha\": {\"command\":\"alpha-bin\",\"args\":[]}";
+    let original = format!("{{\n  \"mcpServers\": {{\n{sibling_a},\n{sibling_b}\n  }}\n}}\n");
+    let mcp_path = project.join(".mcp.json");
+    std::fs::write(&mcp_path, &original).expect("write .mcp.json");
+
+    // Without --yes off a terminal: exit 3, file untouched.
+    let proj_str = project.display().to_string();
+    let (code, out) = setup(
+        &fake,
+        &[
+            "connect",
+            "--project",
+            &proj_str,
+            "--client",
+            "claude-code",
+            "--mode",
+            "copilot",
+            "--json",
+        ],
+    );
+    assert_eq!(code, EXIT_NEEDS_USER, "{out}");
+    assert_eq!(std::fs::read_to_string(&mcp_path).expect("read"), original);
+
+    // Connect copilot with --yes: preserves sibling bytes and order verbatim.
+    let (code, out) = setup(
+        &fake,
+        &[
+            "connect",
+            "--project",
+            &proj_str,
+            "--client",
+            "claude-code",
+            "--mode",
+            "copilot",
+            "--yes",
+            "--json",
+        ],
+    );
+    assert_eq!(code, EXIT_OK, "{out}");
+    let merged = std::fs::read_to_string(&mcp_path).expect("read merged");
+    let pos_a = merged.find(sibling_a).expect("sibling zeta bytes preserved");
+    let pos_b = merged.find(sibling_b).expect("sibling alpha bytes preserved");
+    assert!(pos_a < pos_b, "sibling order preserved:\n{merged}");
+    let parsed: Value = serde_json::from_str(&merged).expect("valid json");
+    assert_eq!(
+        parsed["mcpServers"]["regia"]["command"],
+        fake.regia_exe().display().to_string()
+    );
+    let cfg = regia_agent::AgentConfig::load(&project);
+    assert!(!cfg.read_only);
+    assert!(cfg.permissions.contains("read"));
+    assert!(cfg.permissions.contains("play"));
+    assert!(cfg.permissions.contains("edit_scene"));
+    assert!(!cfg.permissions.contains("build"));
+
+    // Switch to orchestrate: siblings stay byte-identical; build + assets granted.
+    let (code, out) = setup(
+        &fake,
+        &[
+            "connect",
+            "--project",
+            &proj_str,
+            "--client",
+            "claude-code",
+            "--mode",
+            "orchestrate",
+            "--yes",
+            "--json",
+        ],
+    );
+    assert_eq!(code, EXIT_OK, "{out}");
+    let merged2 = std::fs::read_to_string(&mcp_path).expect("read merged2");
+    assert!(merged2.contains(sibling_a));
+    assert!(merged2.contains(sibling_b));
+    let cfg2 = regia_agent::AgentConfig::load(&project);
+    assert!(cfg2.permissions.contains("build"));
+    assert!(cfg2.permissions.contains("assets"));
+
+    // Remove: deletes only "regia", preserves siblings byte-for-byte, resets agent.toml.
+    let (code, out) = setup(
+        &fake,
+        &["connect", "--project", &proj_str, "--remove", "--yes", "--json"],
+    );
+    assert_eq!(code, EXIT_OK, "{out}");
+    let after_rm = std::fs::read_to_string(&mcp_path).expect("read after remove");
+    assert_eq!(after_rm, original, "remove restores original siblings verbatim");
+    let cfg_rm = regia_agent::AgentConfig::load(&project);
+    assert!(!cfg_rm.permissions.contains("build"));
+    assert!(cfg_rm.permissions.contains("read"));
+
+    // Unknown client -> exit 2 with connect_client_unknown.
+    let (code, out) = setup(
+        &fake,
+        &[
+            "connect",
+            "--project",
+            &proj_str,
+            "--client",
+            "bogus",
+            "--yes",
+            "--json",
+        ],
+    );
+    assert_eq!(code, EXIT_USAGE, "{out}");
+    assert!(out.contains("connect_client_unknown"), "{out}");
+
+    // Unparsable .mcp.json -> exit 1 with connect_config_unparsable, bytes untouched.
+    let broken = "{ not json";
+    std::fs::write(&mcp_path, broken).expect("write broken");
+    let (code, out) = setup(
+        &fake,
+        &[
+            "connect",
+            "--project",
+            &proj_str,
+            "--client",
+            "claude-code",
+            "--yes",
+            "--json",
+        ],
+    );
+    assert_eq!(code, EXIT_FAILED, "{out}");
+    assert!(out.contains("connect_config_unparsable"), "{out}");
+    assert_eq!(std::fs::read_to_string(&mcp_path).expect("read"), broken);
+
+    // generic-stdio and generic-http print commands/snippets and do not touch .mcp.json.
+    let (code, out) = setup(
+        &fake,
+        &[
+            "connect",
+            "--project",
+            &proj_str,
+            "--client",
+            "generic-stdio",
+            "--mode",
+            "copilot",
+            "--json",
+        ],
+    );
+    assert_eq!(code, EXIT_OK, "{out}");
+    assert!(out.contains("mcp --project"), "{out}");
+    assert_eq!(std::fs::read_to_string(&mcp_path).expect("read"), broken);
+
+    let (code, out) = setup(
+        &fake,
+        &[
+            "connect",
+            "--project",
+            &proj_str,
+            "--client",
+            "generic-http",
+            "--mode",
+            "copilot",
+            "--json",
+        ],
+    );
+    assert_eq!(code, EXIT_OK, "{out}");
+    assert!(out.contains("--http") && out.contains("mcp token"), "{out}");
+}
+
+#[test]
+fn connect_step_is_skipped_in_local_mode_and_runs_in_copilot_mode() {
+    let fake = Fake::ready_linux("connect_step");
+    fake.engine();
+    let local = plan_doc(&fake, &[]);
+    assert_eq!(row(&local, "connect")["state"], "skipped");
+
+    let copilot = plan_doc(
+        &fake,
+        &["--answer", "mode=copilot", "--answer", "client=claude-code"],
+    );
+    assert_eq!(row(&copilot, "connect")["state"], "blocked");
+    assert_eq!(row(&copilot, "connect")["blocked_by"], "project");
+
+    let (code, out) = setup(
+        &fake,
+        &[
+            "run",
+            "--steps",
+            "project,connect",
+            "--yes",
+            "--json",
+            "--answer",
+            "mode=copilot",
+            "--answer",
+            "client=claude-code",
+        ],
+    );
+    assert_eq!(code, EXIT_OK, "{out}");
+    let after = plan_doc(
+        &fake,
+        &["--answer", "mode=copilot", "--answer", "client=claude-code"],
+    );
+    assert_eq!(row(&after, "connect")["state"], "done");
+}
+
+#[test]
+fn editor_prefs_step_defaults_to_done_and_resets_invalid_quality_tier() {
+    let fake = Fake::ready_linux("editor_prefs");
+    fake.engine();
+    let plan = plan_doc(&fake, &[]);
+    assert_eq!(row(&plan, "editor_prefs")["state"], "done");
+    assert!(
+        row(&plan, "editor_prefs")["summary"]
+            .as_str()
+            .is_some_and(|s| s.contains("auto")),
+        "{}",
+        row(&plan, "editor_prefs")
+    );
+
+    let prefs_path = fake.config_dir().join("editor_prefs.ron");
+    std::fs::create_dir_all(fake.config_dir()).expect("mkdir cfg");
+    std::fs::write(
+        &prefs_path,
+        "(\n    format_version: 1,\n    values: {\n        \"camera.fly_speed\": Float(12.0),\n        \"render.quality_tier\": Text(\"bogus\"),\n    },\n)\n",
+    )
+    .expect("write bad prefs");
+    let bad_plan = plan_doc(&fake, &[]);
+    assert_eq!(row(&bad_plan, "editor_prefs")["state"], "todo");
+
+    let (code, out) = setup(&fake, &["run", "--steps", "editor_prefs", "--json"]);
+    assert_eq!(code, EXIT_OK, "{out}");
+    let fixed = std::fs::read_to_string(&prefs_path).expect("read fixed prefs");
+    assert!(
+        fixed.contains("camera.fly_speed"),
+        "other keys preserved:\n{fixed}"
+    );
+    assert!(!fixed.contains("bogus"), "invalid tier removed:\n{fixed}");
+    assert_eq!(row(&plan_doc(&fake, &[]), "editor_prefs")["state"], "done");
+}
+
+/// Builds an uncompressed POSIX ustar `.tar.gz` in memory for testing `engine_archive`.
+fn build_test_tar_gz(entries: &[(&str, &[u8], u32)]) -> Vec<u8> {
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+    use std::io::Write;
+
+    let mut tar = Vec::new();
+    for (name, data, mode) in entries {
+        let mut header = [0u8; 512];
+        let nb = name.as_bytes();
+        header[..nb.len()].copy_from_slice(nb);
+        let mode_s = format!("{mode:07o}\0");
+        header[100..108].copy_from_slice(mode_s.as_bytes());
+        header[108..116].copy_from_slice(b"0000000\0");
+        header[116..124].copy_from_slice(b"0000000\0");
+        let size_s = format!("{:011o}\0", data.len());
+        header[124..136].copy_from_slice(size_s.as_bytes());
+        header[136..148].copy_from_slice(b"00000000000\0");
+        header[148..156].fill(b' ');
+        header[156] = b'0';
+        header[257..263].copy_from_slice(b"ustar\0");
+        header[263..265].copy_from_slice(b"00");
+        let sum: u32 = header.iter().map(|&b| u32::from(b)).sum();
+        let sum_s = format!("{sum:06o}\0 ");
+        header[148..156].copy_from_slice(sum_s.as_bytes());
+        tar.extend_from_slice(&header);
+        tar.extend_from_slice(data);
+        if !data.len().is_multiple_of(512) {
+            tar.resize(tar.len() + (512 - (data.len() % 512)), 0);
+        }
+    }
+    tar.resize(tar.len() + 1024, 0);
+    let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+    enc.write_all(&tar).expect("gz write");
+    enc.finish().expect("gz finish")
+}
+
+/// Builds a valid `.zip` (stored entries) in memory for testing Windows `engine_archive` unpack.
+fn build_test_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut cd = Vec::new();
+    for (name, data) in entries {
+        let off = u32::try_from(out.len()).expect("zip offset");
+        let mut crc = flate2::Crc::new();
+        crc.update(data);
+        let crc_val = crc.sum();
+        let len = u32::try_from(data.len()).expect("zip size");
+        let nb = name.as_bytes();
+        let nlen = u16::try_from(nb.len()).expect("name len");
+
+        // Local file header.
+        out.extend_from_slice(&[0x50, 0x4b, 0x03, 0x04]);
+        out.extend_from_slice(&20u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes()); // stored
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&crc_val.to_le_bytes());
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&nlen.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(nb);
+        out.extend_from_slice(data);
+
+        // Central directory header.
+        cd.extend_from_slice(&[0x50, 0x4b, 0x01, 0x02]);
+        cd.extend_from_slice(&20u16.to_le_bytes());
+        cd.extend_from_slice(&20u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&crc_val.to_le_bytes());
+        cd.extend_from_slice(&len.to_le_bytes());
+        cd.extend_from_slice(&len.to_le_bytes());
+        cd.extend_from_slice(&nlen.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u32.to_le_bytes());
+        cd.extend_from_slice(&off.to_le_bytes());
+        cd.extend_from_slice(nb);
+    }
+    let cd_off = u32::try_from(out.len()).expect("cd offset");
+    let cd_len = u32::try_from(cd.len()).expect("cd len");
+    let count = u16::try_from(entries.len()).expect("count");
+    out.extend_from_slice(&cd);
+    out.extend_from_slice(&[0x50, 0x4b, 0x05, 0x06]);
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(&cd_len.to_le_bytes());
+    out.extend_from_slice(&cd_off.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out
+}
+
+#[test]
+fn engine_archive_downloads_verifies_and_unpacks_tar_gz_and_zip() {
+    let version = regia_core::engine_version::CURRENT.to_string();
+    let served = regia_test_utils::unique_temp_dir("setup_release_served");
+    let source_name = format!("regia-engine-{version}.tar.gz");
+    let tools_linux = steps::tools_archive_name(&version, "x86_64-unknown-linux-gnu", "linux");
+    let tools_win = steps::tools_archive_name(&version, "x86_64-pc-windows-msvc", "windows");
+
+    let source_bytes = build_test_tar_gz(&[
+        (
+            &format!("regia-engine-{version}/Cargo.toml"),
+            b"[workspace]\n",
+            0o644,
+        ),
+        (
+            &format!("regia-engine-{version}/crates/regia/Cargo.toml"),
+            b"[package]\nname = \"regia\"\n",
+            0o644,
+        ),
+    ]);
+    let tools_linux_bytes = build_test_tar_gz(&[
+        ("regia-tools/bin/regia", b"#!/bin/sh\n", 0o755),
+        ("regia-tools/bin/VERSION", version.as_bytes(), 0o644),
+    ]);
+    let tools_win_bytes = build_test_zip(&[("bin/regia.exe", b"MZ"), ("bin/VERSION", version.as_bytes())]);
+
+    std::fs::write(served.join(&source_name), &source_bytes).expect("write source");
+    std::fs::write(served.join(&tools_linux), &tools_linux_bytes).expect("write tools linux");
+    std::fs::write(served.join(&tools_win), &tools_win_bytes).expect("write tools win");
+
+    let index_line = |name: &str, bytes: &[u8]| {
+        format!(
+            "{} {} {} {name}\n",
+            bytes.len(),
+            "0".repeat(64),
+            blake3::hash(bytes).to_hex()
+        )
+    };
+    let index_text = format!(
+        "{}{}{}",
+        index_line(&source_name, &source_bytes),
+        index_line(&tools_linux, &tools_linux_bytes),
+        index_line(&tools_win, &tools_win_bytes),
+    );
+
+    // Linux (.tar.gz + .tar.gz) download + unpack.
+    let fake = Fake::ready_linux("engine_archive_linux").var(
+        steps::RELEASE_BASE_URL_ENV,
+        &format!("file://{}", served.display()),
+    );
+    let engine_dir = fake.home().join(format!(".local/share/regia/engine-{version}"));
+    std::fs::create_dir_all(&engine_dir).expect("mkdir engine");
+    std::fs::write(engine_dir.join(steps::RELEASE_INDEX), &index_text).expect("write index");
+
+    let (code, out) = setup(&fake, &["run", "--steps", "engine_archive", "--yes", "--json"]);
+    assert_eq!(code, EXIT_OK, "{out}");
+    assert!(regia_cli::new_project::is_engine_dir(&engine_dir));
+    assert!(engine_dir.join("bin/regia").is_file());
+    assert_eq!(row(&plan_doc(&fake, &[]), "engine_archive")["state"], "done");
+
+    // Windows (.tar.gz + .zip) download + unpack.
+    let fake_w = Fake::new("engine_archive_win", "windows").var(
+        steps::RELEASE_BASE_URL_ENV,
+        &format!("file://{}", served.display()),
+    );
+    let engine_w = fake_w.home().join(format!("AppData/Local/Regia/e{version}"));
+    std::fs::create_dir_all(&engine_w).expect("mkdir engine_w");
+    std::fs::write(engine_w.join(steps::RELEASE_INDEX), &index_text).expect("write index");
+    let (code, out) = setup(&fake_w, &["run", "--steps", "engine_archive", "--yes", "--json"]);
+    assert_eq!(code, EXIT_OK, "{out}");
+    assert!(regia_cli::new_project::is_engine_dir(&engine_w));
+    assert!(engine_w.join("bin/regia.exe").is_file());
+
+    // Non-empty unrelated folder is refused with engine_dir_not_empty.
+    let fake_dirty = Fake::ready_linux("engine_archive_dirty").var(
+        steps::RELEASE_BASE_URL_ENV,
+        &format!("file://{}", served.display()),
+    );
+    let dirty_dir = fake_dirty
+        .home()
+        .join(format!(".local/share/regia/engine-{version}"));
+    std::fs::create_dir_all(&dirty_dir).expect("mkdir dirty");
+    std::fs::write(dirty_dir.join(steps::RELEASE_INDEX), &index_text).expect("write index");
+    std::fs::write(dirty_dir.join("stray.txt"), b"keep out").expect("write stray");
+    let (code, out) = setup(
+        &fake_dirty,
+        &["run", "--steps", "engine_archive", "--yes", "--json"],
+    );
+    assert_eq!(code, EXIT_FAILED, "{out}");
+    assert!(out.contains("engine_dir_not_empty"), "{out}");
+
+    // Path traversal inside archive is refused.
+    let evil_tar = build_test_tar_gz(&[("../escape.txt", b"nope", 0o644)]);
+    let evil_path = served.join("evil.tar.gz");
+    std::fs::write(&evil_path, &evil_tar).expect("write evil");
+    let err = super::archive::unpack_archive(&evil_path, &served.join("out"), false, None)
+        .expect_err("traversal refused");
+    assert_eq!(err.code, "setup_step_failed");
+
+    let _ = std::fs::remove_dir_all(&served);
+}
+
+#[test]
+fn android_platform_tools_and_ndk_install_through_sdkmanager_when_present() {
+    let fake = Fake::ready_linux("android_sdkmgr");
+    fake.engine();
+    let sdk = fake.root.join("Android/Sdk");
+    let sdkmgr = sdk.join("cmdline-tools/latest/bin/sdkmanager");
+    std::fs::create_dir_all(sdkmgr.parent().expect("parent")).expect("mkdir");
+    std::fs::write(&sdkmgr, b"#!/bin/sh\n").expect("write sdkmanager");
+    let fake = fake.var("ANDROID_HOME", &sdk.display().to_string());
+
+    let (code, out) = setup(
+        &fake,
+        &[
+            "run",
+            "--steps",
+            "platform_tools,android_ndk",
+            "--yes",
+            "--json",
+            "--answer",
+            "targets=android",
+        ],
+    );
+    assert_eq!(code, EXIT_OK, "{out}");
+    let actions = fake.actions();
+    assert!(
+        actions.iter().any(
+            |c| c.program == sdkmgr.display().to_string() && c.args.iter().any(|a| a == "platform-tools")
+        ),
+        "{actions:?}"
+    );
+    assert!(
+        actions.iter().any(|c| {
+            c.program == sdkmgr.display().to_string()
+                && c.args.iter().any(|a| a == steps::ANDROID_NDK_PACKAGE)
+        }),
+        "{actions:?}"
+    );
+    let state = SetupState::load(&fake.config_dir()).expect("state");
+    assert!(
+        state
+            .installed
+            .iter()
+            .any(|i| i.kind == "android_package" && i.value.as_deref() == Some("platform-tools"))
+    );
+    assert!(
+        state
+            .installed
+            .iter()
+            .any(|i| i.kind == "android_package" && i.value.as_deref() == Some(steps::ANDROID_NDK_PACKAGE))
+    );
+
+    // Without sdkmanager, platform_tools falls back to setup_step_manual.
+    let fake_no_sdk = Fake::ready_linux("android_no_sdkmgr");
+    fake_no_sdk.engine();
+    let (code, out) = setup(
+        &fake_no_sdk,
+        &[
+            "run",
+            "--steps",
+            "platform_tools",
+            "--yes",
+            "--json",
+            "--answer",
+            "targets=android",
+        ],
+    );
+    assert_eq!(code, EXIT_FAILED, "{out}");
+    assert!(out.contains("setup_step_manual"), "{out}");
+}

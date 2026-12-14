@@ -1,13 +1,20 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Windows time zone rules evaluated at an instant (KI-ED-070). Windows keeps the zone as a bias
-//! plus two `SYSTEMTIME` transition rules (`TIME_ZONE_INFORMATION`); this evaluates them for any
-//! instant, so a wall time on the other side of a daylight-saving change gets that period's
-//! offset. Pure arithmetic, no registry: `windows.rs` reads the values, tests run everywhere.
+//! plus two transition rules; this evaluates them for any instant, so a wall time on the other
+//! side of a daylight-saving change gets that period's offset. Pure arithmetic, no registry:
+//! `windows.rs` reads the values, tests run everywhere.
 //!
-//! Source: the public `TIME_ZONE_INFORMATION` and `SYSTEMTIME` documentation (a transition rule
-//! with `wYear == 0` is "the `wDay`-th `wDayOfWeek` of `wMonth`, 5 meaning the last"; the
+//! The `StandardStart`/`DaylightStart` values under `Control\TimeZoneInformation` are
+//! `TIME_FIELDS` (Year, Month, Day, Hour, Minute, Second, Milliseconds, Weekday), not the
+//! `SYSTEMTIME` order of `TIME_ZONE_INFORMATION` (Year, Month, DayOfWeek, Day, Hour, ...): read as
+//! `SYSTEMTIME`, US Pacific's `DaylightStart` became "the 2nd Tuesday of March at 00:00", 46 hours
+//! late (v08-po-tz-registry-field-order, ADR-10912).
+//!
+//! Source: the public `TIME_ZONE_INFORMATION`, `SYSTEMTIME` and `TIME_FIELDS` documentation (a
+//! transition rule with year 0 is "the day-th weekday of the month, 5 meaning the last"; the
 //! daylight rule is given in the local standard time, the standard rule in the local daylight
-//! time) and the public-domain civil-calendar day-count algorithms (H. Hinnant,
+//! time), the registry bytes of a Windows 11 host (build 26300) checked against .NET
+//! `TimeZoneInfo.Local`, and the public-domain civil-calendar day-count algorithms (H. Hinnant,
 //! "chrono-Compatible Low-Level Date Algorithms").
 
 /// One transition rule: the `week`-th (1 to 5, 5 = last) `day_of_week` (0 = Sunday) of `month`
@@ -22,16 +29,18 @@ pub(crate) struct Transition {
 }
 
 impl Transition {
-    /// Reads a 16-byte registry `SYSTEMTIME`. `None` for an absolute date (`wYear != 0`), an
+    /// Reads a 16-byte registry `TIME_FIELDS` rule (the `StandardStart`/`DaylightStart` values of
+    /// `Control\TimeZoneInformation`): words Year, Month, Day (the week, 1 to 5), Hour, Minute,
+    /// Second, Milliseconds, Weekday (0 = Sunday). `None` for an absolute date (`Year != 0`), an
     /// all-zero value (no transition) or fields out of range.
-    pub(crate) fn from_systemtime(bytes: &[u8]) -> Option<Self> {
+    pub(crate) fn from_time_fields(bytes: &[u8]) -> Option<Self> {
         let word = |i: usize| {
             bytes
                 .get(i * 2..i * 2 + 2)
                 .map(|b| u16::from_le_bytes([b[0], b[1]]))
         };
-        let (year, month, dow, week, hour, minute) =
-            (word(0)?, word(1)?, word(2)?, word(3)?, word(4)?, word(5)?);
+        let (year, month, week, hour, minute, dow) =
+            (word(0)?, word(1)?, word(2)?, word(3)?, word(4)?, word(7)?);
         let valid = year == 0
             && (1..=12).contains(&month)
             && dow <= 6
@@ -275,14 +284,22 @@ mod tests {
         assert_eq!(zone.offset_seconds(at(2026, 7, 1, 0)), 19_800);
     }
 
+    /// Hex text of a registry binary value, as `reg query` prints it.
+    fn hex(text: &str) -> Vec<u8> {
+        (0..text.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&text[i..i + 2], 16).expect("hex"))
+            .collect()
+    }
+
     #[test]
-    fn systemtime_bytes_decode_and_refuse_absolute_dates() {
-        let mut bytes = [0u8; 16];
-        for (i, v) in [0u16, 3, 0, 2, 2, 0, 0, 0].iter().enumerate() {
-            bytes[i * 2..i * 2 + 2].copy_from_slice(&v.to_le_bytes());
-        }
+    fn registry_time_fields_decode_and_refuse_absolute_dates() {
+        // US Pacific on a Windows 11 host (v08-po-tz-registry-field-order): DaylightStart is the
+        // second Sunday of March 02:00, StandardStart the first Sunday of November 02:00.
+        // Read in SYSTEMTIME order these became "2nd Tuesday of March 00:00" and "2nd Monday of
+        // November 00:00".
         assert_eq!(
-            Transition::from_systemtime(&bytes),
+            Transition::from_time_fields(&hex("00000300020002000000000000000000")),
             Some(Transition {
                 month: 3,
                 week: 2,
@@ -291,10 +308,54 @@ mod tests {
                 minute: 0
             })
         );
-        assert_eq!(Transition::from_systemtime(&[0u8; 16]), None);
+        assert_eq!(
+            Transition::from_time_fields(&hex("00000B00010002000000000000000000")),
+            Some(Transition {
+                month: 11,
+                week: 1,
+                day_of_week: 0,
+                hour: 2,
+                minute: 0
+            })
+        );
+        // Weekday is the last word: a Saturday rule (6) at 23:59.
+        let mut bytes = [0u8; 16];
+        for (i, v) in [0u16, 10, 5, 23, 59, 0, 0, 6].iter().enumerate() {
+            bytes[i * 2..i * 2 + 2].copy_from_slice(&v.to_le_bytes());
+        }
+        assert_eq!(
+            Transition::from_time_fields(&bytes),
+            Some(Transition {
+                month: 10,
+                week: 5,
+                day_of_week: 6,
+                hour: 23,
+                minute: 59
+            })
+        );
+        assert_eq!(Transition::from_time_fields(&[0u8; 16]), None);
         bytes[0] = 0xEA;
-        bytes[1] = 0x07; // wYear 2026: an absolute date is not a recurring rule
-        assert_eq!(Transition::from_systemtime(&bytes), None);
-        assert_eq!(Transition::from_systemtime(&bytes[..8]), None);
+        bytes[1] = 0x07; // Year 2026: an absolute date is not a recurring rule
+        assert_eq!(Transition::from_time_fields(&bytes), None);
+        assert_eq!(Transition::from_time_fields(&bytes[..8]), None);
+    }
+
+    #[test]
+    fn pacific_from_the_registry_bytes_changes_on_the_2026_rule_instants() {
+        // The host check of v08-po-tz-registry-field-order: .NET's TimeZoneInfo.Local flips to
+        // PDT at 2026-03-08T10:00Z and back to PST at 2026-11-01T09:00Z.
+        let zone = ZoneRules {
+            bias: 480,
+            standard_bias: 0,
+            daylight_bias: -60,
+            standard: Transition::from_time_fields(&hex("00000B00010002000000000000000000")),
+            daylight: Transition::from_time_fields(&hex("00000300020002000000000000000000")),
+        };
+        let start = at(2026, 3, 8, 10);
+        assert_eq!(zone.offset_seconds(start - 1), -8 * 3600);
+        assert_eq!(zone.offset_seconds(start), -7 * 3600);
+        let end = at(2026, 11, 1, 9);
+        assert_eq!(zone.offset_seconds(end - 1), -7 * 3600);
+        assert_eq!(zone.offset_seconds(end), -8 * 3600);
     }
 }

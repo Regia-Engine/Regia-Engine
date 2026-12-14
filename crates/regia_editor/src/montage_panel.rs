@@ -135,6 +135,12 @@ pub struct MontagePanel {
     /// The last pose preview (refreshed when the playhead, the rig or the montage changes).
     pub pose: Option<Result<PosePreview, PanelError>>,
     pose_key: Option<(Option<u64>, u32, u64)>,
+    pose_layout: Option<(
+        Entity,
+        u64,
+        Result<regia_animation::montage::MontageLayout, PanelError>,
+    )>,
+    pose_globals: Vec<regia_core::math::Mat4>,
     reads: u64,
     path_input: String,
     add_clip: String,
@@ -484,6 +490,8 @@ impl Default for MontagePanel {
             rig: None,
             pose: None,
             pose_key: None,
+            pose_layout: None,
+            pose_globals: Vec::new(),
             reads: 0,
             path_input: String::new(),
             add_clip: String::new(),
@@ -1107,10 +1115,21 @@ pub fn pose_preview(
     rig: Entity,
     playhead: f32,
 ) -> Result<PosePreview, PanelError> {
-    let _span = tracing::debug_span!(target: "regia_editor", "montage_panel_pose").entered();
-    let mesh = world
-        .get::<regia_animation::SkinnedMesh>(rig)
-        .ok_or_else(|| err("no_rig", format!("entity {} has no SkinnedMesh", rig.to_bits())))?;
+    let layout = pose_layout(world, asset, rig)?;
+    sample_preview(world, rig, playhead, &layout).map(|(pose, _)| pose)
+}
+
+fn pose_layout(
+    world: &World,
+    asset: &str,
+    rig: Entity,
+) -> Result<regia_animation::montage::MontageLayout, PanelError> {
+    if world.get::<regia_animation::SkinnedMesh>(rig).is_none() {
+        return Err(err(
+            "no_rig",
+            format!("entity {} has no SkinnedMesh", rig.to_bits()),
+        ));
+    }
     if !asset.to_ascii_lowercase().ends_with(".montage.ron") {
         return Err(err(
             "preview_variant",
@@ -1130,25 +1149,40 @@ pub fn pose_preview(
     {
         libraries.push(clips.clone());
     }
-    let layout = montage
+    montage
         .layout(|name| libraries.iter().find_map(|l| l.get(name).cloned()))
-        .map_err(|e| err("missing_clip", e.to_string()))?;
+        .map_err(|e| err("missing_clip", e.to_string()))
+}
+
+#[tracing::instrument(target = "regia_editor", skip_all, name = "montage_panel_pose")]
+fn sample_preview(
+    world: &World,
+    rig: Entity,
+    playhead: f32,
+    layout: &regia_animation::montage::MontageLayout,
+) -> Result<(PosePreview, Vec<regia_core::math::Mat4>), PanelError> {
+    let mesh = world
+        .get::<regia_animation::SkinnedMesh>(rig)
+        .ok_or_else(|| err("no_rig", format!("entity {} has no SkinnedMesh", rig.to_bits())))?;
     let skeleton = &mesh.skeleton;
     let bind = skeleton.bind_pose_pose();
     let mut pose = bind.clone();
     let sampled = layout.sample(0, playhead, &bind, true, &mut pose);
     let base = crate::ragdoll_panel::rig_matrix(world, rig).unwrap_or(regia_core::math::Mat4::IDENTITY);
-    let joints = skeleton
-        .globals(&pose, Some(base))
+    let globals = skeleton.globals(&pose, None);
+    let joints = globals
         .iter()
-        .map(|g| g.w_axis.truncate())
+        .map(|g| base.transform_point3(g.w_axis.truncate()))
         .collect();
-    Ok(PosePreview {
-        rig,
-        joints,
-        parents: skeleton.parents.clone(),
-        sampled,
-    })
+    Ok((
+        PosePreview {
+            rig,
+            joints,
+            parents: skeleton.parents.clone(),
+            sampled,
+        },
+        globals,
+    ))
 }
 
 impl MontagePanel {
@@ -1159,9 +1193,30 @@ impl MontagePanel {
             return;
         }
         self.pose_key = Some(key);
+        self.pose_globals.clear();
         self.pose = match (self.rig, &self.asset) {
-            (Some(rig), Some(asset)) => Some(pose_preview(world, asset, rig, self.playhead)),
-            _ => None,
+            (Some(rig), Some(asset)) => {
+                if force
+                    || self
+                        .pose_layout
+                        .as_ref()
+                        .is_none_or(|(cached_rig, reads, layout)| {
+                            *cached_rig != rig || *reads != self.reads || layout.is_err()
+                        })
+                {
+                    self.pose_layout = Some((rig, self.reads, pose_layout(world, asset, rig)));
+                }
+                self.pose_layout.as_ref().map(|(_, _, layout)| {
+                    let layout = layout.as_ref().map_err(Clone::clone)?;
+                    let (pose, globals) = sample_preview(world, rig, self.playhead, layout)?;
+                    self.pose_globals = globals;
+                    Ok(pose)
+                })
+            }
+            _ => {
+                self.pose_layout = None;
+                None
+            }
         };
     }
 }
@@ -1206,10 +1261,20 @@ fn segment_color(track: usize) -> egui::Color32 {
 
 /// Draws the panel.
 pub fn montage_panel(ui: &mut egui::Ui, world: &mut World) {
+    let device = world.get_resource::<regia_render::RenderDevice>().cloned();
+    montage_panel_with_device(ui, world, device.as_ref());
+}
+
+#[tracing::instrument(target = "regia_editor", skip_all, name = "montage_panel")]
+pub(crate) fn montage_panel_with_device(
+    ui: &mut egui::Ui,
+    world: &mut World,
+    device: Option<&regia_render::RenderDevice>,
+) {
     let mut panel = world.remove_resource::<MontagePanel>().unwrap_or_default();
     panel.absorb_direct_slot_edits(world);
     let mut edits: Vec<Value> = Vec::new();
-    draw(ui, &mut panel, &mut edits);
+    draw(ui, &mut panel, &mut edits, (world, device));
     if std::mem::take(&mut panel.open_requested) {
         let asset = panel.path_input.trim().to_owned();
         if let Err(e) = panel.open(world, &asset) {
@@ -1497,7 +1562,12 @@ fn items_list(
     }
 }
 
-fn draw(ui: &mut egui::Ui, panel: &mut MontagePanel, edits: &mut Vec<Value>) {
+fn draw(
+    ui: &mut egui::Ui,
+    panel: &mut MontagePanel,
+    edits: &mut Vec<Value>,
+    (world, device): (&mut World, Option<&regia_render::RenderDevice>),
+) {
     crate::data_panels::header(ui, "Montage", "slot tracks · sections · notifies · warps");
     ui.horizontal(|ui| {
         ui.add(egui::TextEdit::singleline(&mut panel.path_input).hint_text(tr!(
@@ -1568,6 +1638,38 @@ fn draw(ui: &mut egui::Ui, panel: &mut MontagePanel, edits: &mut Vec<Value>) {
             n2 = if loops { " ↺" } else { "" }
         ));
     });
+    panel.refresh_pose(world, false);
+    if let Some(entity) = panel.rig
+        && let Some(binding) = world.get::<regia_animation::SkinnedMesh>(entity)
+    {
+        use crate::anim::preview::{orbit_state, save_orbit, skinned_widget};
+        use crate::anim::preview_mesh::{self, MeshSource, View};
+        let skeleton = binding.skeleton.clone();
+        let source = MeshSource::for_entity(world, entity);
+        let appearance = preview_mesh::controls(ui, world, View::Montage, &skeleton, source);
+        let id = "anim-montage-preview";
+        let mut orbit = orbit_state(ui, id, [0.7, 0.35, 1.0]);
+        let bind_globals;
+        let globals = if panel.pose_globals.is_empty() {
+            bind_globals = skeleton.globals(&skeleton.bind_pose_pose(), None);
+            &bind_globals
+        } else {
+            &panel.pose_globals
+        };
+        let height = ui.spacing().interact_size.y * 10.0;
+        ui.allocate_ui(egui::vec2(ui.available_width(), height), |ui| {
+            skinned_widget(
+                ui,
+                id,
+                (&skeleton, globals),
+                &mut orbit,
+                None,
+                &appearance,
+                device,
+            );
+        });
+        save_orbit(ui, id, orbit);
+    }
     let tracks = described["tracks"].as_array().cloned().unwrap_or_default();
     let lanes = tracks.len() + 3;
     let width = (LABEL + length * panel.zoom + 20.0).max(ui.available_width());

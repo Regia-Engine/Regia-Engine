@@ -32,7 +32,7 @@ use crate::actions::{Actions, clear_mouse_delta, evaluate_actions, evaluate_acti
 use crate::config::{GAMEPLAY_CONTEXT, InputConfig};
 use crate::device::{Keyboard, LastUsedDevice, Mouse, update_keyboard, update_mouse};
 use crate::gamepad::{Gamepads, update_gamepads};
-use crate::rebind::{InputOverrides, InputRebinder, OVERRIDES_PATH, apply_rebinding};
+use crate::rebind::{InputOverrides, InputRebinder, OVERRIDES_PATH, apply_rebinding_with_policy};
 use crate::touch::{TouchMouseEmulation, Touches, update_touches};
 
 /// System sets of [`InputPlugin`]. `Backends`, `Devices` and `Rebinding` run inside `PreUpdate`,
@@ -152,6 +152,7 @@ impl Plugin for InputPlugin {
             .init_resource::<Gamepads>()
             .init_resource::<Actions>()
             .init_resource::<crate::actions::MouseDeltaSchedule>()
+            .init_resource::<crate::BindPolicy>()
             .init_resource::<crate::InputAssists>()
             .init_resource::<crate::InputInjection>()
             .init_resource::<crate::UiPointerGate>()
@@ -200,7 +201,7 @@ impl Plugin for InputPlugin {
                     .in_set(InputSet::Evaluation)
                     .before(crate::actions::plan_mouse_delta),
             )
-            .add_systems(PreUpdate, apply_rebinding.in_set(InputSet::Rebinding))
+            .add_systems(PreUpdate, apply_rebinding_with_policy.in_set(InputSet::Rebinding))
             // Action evaluation advances the simulation's action state one *fixed step* at a
             // time (see `evaluate_actions`): the evaluation lives in `FixedUpdate`. On frames
             // whose fixed loop runs no step — a fast display banking less than one step, a
@@ -258,7 +259,7 @@ impl Plugin for InputPlugin {
 
         // Desktop: the SpaceMouse (spec 29); a no-op until a device appears. Added only when
         // the app did not add it first (with its own backend).
-        #[cfg(all(feature = "devices", not(target_os = "android")))]
+        #[cfg(all(feature = "devices", not(any(target_os = "android", target_arch = "wasm32"))))]
         if !app.has_plugin(std::any::type_name::<crate::spacemouse::SpaceMousePlugin>()) {
             app.add_plugins(crate::spacemouse::SpaceMousePlugin::default());
         }
@@ -266,19 +267,38 @@ impl Plugin for InputPlugin {
         // A stage change keeps the pads' state and the gilrs context (ADR-11184): the device
         // handles stay open and a held button is still held in the next stage.
         regia_app::stage::carry_resource::<crate::gamepad::Gamepads>(app);
-        #[cfg(all(feature = "devices", not(target_os = "android")))]
+        #[cfg(all(feature = "devices", not(any(target_os = "android", target_arch = "wasm32"))))]
         app.world_mut()
             .get_resource_or_init::<regia_app::stage::StageCarry>()
             .non_send::<crate::gamepad::GilrsContext>();
 
+        // Browser: the Gamepad API backend replaces gilrs (standard mapping, remaps for unknown
+        // layouts, neutral values while hidden; ADR-11330). The gilrs poll stays registered with
+        // an empty context, so it only drains the rumble queue.
+        #[cfg(target_arch = "wasm32")]
+        {
+            crate::web::install(app);
+            app.add_systems(PreUpdate, crate::web::poll_web_input.in_set(InputSet::Backends))
+                .add_systems(
+                    PreUpdate,
+                    crate::web_input::apply_web_input_guard
+                        .in_set(InputSet::Devices)
+                        .after(update_keyboard)
+                        .after(update_mouse)
+                        .after(update_touches),
+                );
+            #[cfg(feature = "devices")]
+            crate::gamepad::install_context(app.world_mut(), crate::gamepad::GilrsContext::new(None));
+        }
+
         // Desktop: create the gilrs context up front (a machine without udev — containers,
         // headless CI — simply reports no gamepads), unless a stage change carried one in.
-        #[cfg(all(feature = "devices", not(target_os = "android")))]
+        #[cfg(all(feature = "devices", not(any(target_os = "android", target_arch = "wasm32"))))]
         let carried_gilrs = app
             .world()
             .get_non_send::<crate::gamepad::GilrsContext>()
             .is_some();
-        #[cfg(all(feature = "devices", not(target_os = "android")))]
+        #[cfg(all(feature = "devices", not(any(target_os = "android", target_arch = "wasm32"))))]
         if carried_gilrs {
             tracing::debug!(target: "regia_input", "gamepads: the stage change kept the gilrs context");
         } else {
@@ -289,8 +309,15 @@ impl Plugin for InputPlugin {
 
 impl InputPlugin {
     /// Opens the gilrs context and stores it for [`crate::gamepad::poll_gilrs`].
-    #[cfg(all(feature = "devices", not(target_os = "android")))]
+    /// `REGIA_GAMEPADS=off` skips the OS pads: a process whose pads arrive another way (the
+    /// editor's Game tab forwards them through `play.inject_input`) must not also read them itself.
+    #[cfg(all(feature = "devices", not(any(target_os = "android", target_arch = "wasm32"))))]
     fn open_gilrs(app: &mut App) {
+        if gamepads_off(regia_core::brand::env_var(GAMEPADS_ENV).ok().as_deref()) {
+            tracing::info!(target: "regia_input", "gamepads: OS pads not read ({GAMEPADS_ENV}=off)");
+            crate::gamepad::install_context(app.world_mut(), crate::gamepad::GilrsContext::default());
+            return;
+        }
         match gilrs::Gilrs::new() {
             Ok(gilrs) => {
                 crate::gamepad::install_context(
@@ -304,6 +331,19 @@ impl InputPlugin {
             }
         }
     }
+}
+
+/// Environment variable that, set to `off` (or `0`), keeps [`InputPlugin`] from opening the
+/// desktop OS gamepads; pads can still arrive as injected platform messages.
+pub const GAMEPADS_ENV: &str = "REGIA_GAMEPADS";
+
+/// Whether a [`GAMEPADS_ENV`] value turns the OS pads off.
+#[must_use]
+pub fn gamepads_off(value: Option<&str>) -> bool {
+    value.is_some_and(|v| {
+        let v = v.trim();
+        v.eq_ignore_ascii_case("off") || v == "0"
+    })
 }
 
 /// The platform gamepad backend poll of this build: gilrs on desktop, the android-activity
@@ -323,4 +363,20 @@ fn no_fixed_step_this_frame(time: Res<Time>, fixed: Option<Res<FixedTime>>) -> b
 #[cfg(target_os = "android")]
 fn backend_poll() -> crate::gamepad::AndroidPoll {
     crate::gamepad::poll_android_gamepads
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn regia_gamepads_off_values_turn_the_os_pads_off() {
+        assert!(gamepads_off(Some("off")));
+        assert!(gamepads_off(Some(" OFF ")));
+        assert!(gamepads_off(Some("0")));
+        assert!(!gamepads_off(None));
+        assert!(!gamepads_off(Some("")));
+        assert!(!gamepads_off(Some("on")));
+        assert!(!gamepads_off(Some("1")));
+    }
 }

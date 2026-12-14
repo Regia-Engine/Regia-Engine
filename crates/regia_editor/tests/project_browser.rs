@@ -7,6 +7,8 @@
 //! - Each row shows its thumbnail source, path, last opened and engine version.
 //! - Up, Down and Enter operate the list; every control has a spoken name; Remove from list
 //!   leaves the project folder alone.
+//! - A project whose folder is gone stays listed as missing; a pinned project stays on top; quick
+//!   settings shown before any project opens write the user preferences (ADR-13622).
 
 use std::path::{Path, PathBuf};
 
@@ -578,5 +580,413 @@ fn a_corrupt_sidecar_is_never_overwritten() {
     let listed = call("editor.recent_projects", json!({})).expect("the list still reads");
     assert_eq!(listed["entries"].as_array().map(Vec::len), Some(3), "{listed}");
     assert_eq!(listed["tags"], json!([]), "{listed}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// When the sidecar is unreadable, `remember_recent` does not know which entries are pinned and
+/// keeps the reordered list uncapped instead of evicting pinned projects past the unpinned cap.
+#[test]
+fn a_corrupt_sidecar_keeps_pinned_projects_past_the_cap() {
+    let (dir, roots) = three_projects("pb-corrupt-pin");
+    call(
+        "editor.recent_projects_edit",
+        json!({ "path": roots[0].display().to_string(), "pinned": true }),
+    )
+    .expect("pin oldest");
+    let more: Vec<PathBuf> = (0..10)
+        .map(|i| make_project(&dir, &format!("extra-{i}")))
+        .collect();
+    for root in &more {
+        project::remember_recent(root);
+    }
+    let sidecar = project::recent_file().with_file_name("recent_projects_meta.ron");
+    let torn = "(version: 1, projects: {\n    \"/home/me/forest\": (pinned: tru";
+    std::fs::write(&sidecar, torn).expect("torn sidecar");
+
+    project::remember_recent(&more[0]);
+    let raw_list = std::fs::read_to_string(project::recent_file()).expect("recent list");
+    assert!(
+        raw_list
+            .lines()
+            .any(|line| line == roots[0].display().to_string()),
+        "pinned project must survive remember_recent with a torn sidecar:\n{raw_list}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&sidecar).expect("sidecar"),
+        torn,
+        "torn sidecar stays untouched"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Missing projects, pins and first-run quick settings
+// ---------------------------------------------------------------------------------------------
+
+fn entry_of<'a>(listed: &'a Value, root: &Path) -> Option<&'a Value> {
+    listed["entries"]
+        .as_array()?
+        .iter()
+        .find(|e| e["path"] == json!(root.display().to_string()))
+}
+
+/// A project whose folder was deleted stays on the list marked missing: its row says so, it does
+/// not open, and Remove missing projects (or Remove from list) takes it off.
+#[test]
+fn a_deleted_project_folder_shows_as_missing_and_can_be_removed() {
+    let (dir, roots) = three_projects("pb-missing");
+    std::fs::remove_dir_all(&roots[0]).expect("delete alpha's folder");
+    let listed = call("editor.recent_projects", json!({})).expect("list");
+    let alpha = entry_of(&listed, &roots[0]).unwrap_or_else(|| panic!("alpha is still listed: {listed}"));
+    assert_eq!(alpha["missing"], true, "{listed}");
+    assert_eq!(entry_of(&listed, &roots[1]).expect("beta")["missing"], false);
+    assert!(
+        !project::load_recents().contains(&roots[0]),
+        "the openable list still leaves it out"
+    );
+
+    // The panel marks the row, and neither its path nor Enter opens it.
+    let mut ui = Harness::new();
+    ui.frame(vec![]);
+    ui.frame(vec![]);
+    assert!(ui.drawn("Missing"), "{:?}", ui.texts);
+    assert!(ui.drawn("Remove missing projects"), "{:?}", ui.texts);
+    assert_eq!(
+        ui.click(&roots[0].display().to_string()),
+        None,
+        "a missing project does not open"
+    );
+    for _ in 0..3 {
+        ui.key(Key::ArrowDown);
+    }
+    assert_eq!(ui.key(Key::Enter), None, "Enter on a missing row opens nothing");
+
+    // Remove missing projects clears it and leaves the others.
+    ui.click("Remove missing projects");
+    ui.frame(vec![]);
+    assert!(!ui.drawn("Missing"), "{:?}", ui.texts);
+    let listed = call("editor.recent_projects", json!({})).expect("list");
+    assert!(entry_of(&listed, &roots[0]).is_none(), "{listed}");
+    assert_eq!(listed["entries"].as_array().map(Vec::len), Some(2), "{listed}");
+
+    // The agent's Remove from list works on a missing project too.
+    std::fs::remove_dir_all(&roots[1]).expect("delete beta's folder");
+    let removed = call(
+        "editor.recent_projects_edit",
+        json!({ "path": roots[1].display().to_string(), "remove": true }),
+    )
+    .expect("remove a missing project");
+    assert_eq!(removed["removed"], true);
+    let listed = call("editor.recent_projects", json!({})).expect("list");
+    assert_eq!(
+        listed["projects"],
+        json!([roots[2].display().to_string()]),
+        "{listed}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A pinned project is listed first whatever was opened since, survives the recent-list cap, and
+/// its pin is kept in the sidecar across sessions; the row's Pin button does the same.
+#[test]
+fn a_pinned_project_stays_on_top_and_the_pin_persists() {
+    let (dir, roots) = three_projects("pb-pin");
+    let pinned = call(
+        "editor.recent_projects_edit",
+        json!({ "path": roots[0].display().to_string(), "pinned": true }),
+    )
+    .expect("pin alpha");
+    assert_eq!(pinned["pinned"], true, "{pinned}");
+    let path = |root: &PathBuf| root.display().to_string();
+    let listed = call("editor.recent_projects", json!({})).expect("list");
+    assert_eq!(
+        listed["projects"],
+        json!([path(&roots[0]), path(&roots[2]), path(&roots[1])]),
+        "pinned first, then newest first"
+    );
+    assert_eq!(listed["entries"][0]["pinned"], true);
+    assert_eq!(listed["entries"][1]["pinned"], false);
+
+    // Opening other projects never pushes it down or off the list.
+    project::remember_recent(&roots[1]);
+    let more: Vec<PathBuf> = (0..12)
+        .map(|i| make_project(&dir, &format!("more-{i}")))
+        .collect();
+    for root in &more {
+        project::remember_recent(root);
+    }
+    let listed = call("editor.recent_projects", json!({})).expect("list");
+    assert_eq!(listed["projects"][0], json!(path(&roots[0])), "{listed}");
+    assert_eq!(listed["entries"][0]["pinned"], true);
+    let sidecar = std::fs::read_to_string(project::recent_file().with_file_name("recent_projects_meta.ron"))
+        .expect("sidecar");
+    assert!(sidecar.contains("pinned: true"), "{sidecar}");
+
+    // The row's Pin button: the first unpinned row is the newest project.
+    let mut ui = Harness::new();
+    ui.frame(vec![]);
+    ui.frame(vec![]);
+    assert!(ui.drawn("Unpin"), "{:?}", ui.texts);
+    ui.click("Pin");
+    let listed = call("editor.recent_projects", json!({})).expect("list");
+    let pins: Vec<&Value> = listed["entries"]
+        .as_array()
+        .expect("entries")
+        .iter()
+        .filter(|e| e["pinned"] == true)
+        .collect();
+    assert_eq!(pins.len(), 2, "{listed}");
+    // Both pinned projects sit above the unpinned ones, newest first within the pinned group.
+    assert_eq!(listed["projects"][0], json!(path(&more[11])), "{listed}");
+    assert_eq!(listed["projects"][1], json!(path(&roots[0])), "{listed}");
+
+    // Unpinned, alpha goes back to its place by date while more-11 stays pinned on top.
+    call(
+        "editor.recent_projects_edit",
+        json!({ "path": path(&roots[0]), "pinned": false }),
+    )
+    .expect("unpin");
+    let listed = call("editor.recent_projects", json!({})).expect("list");
+    assert_eq!(listed["projects"][0], json!(path(&more[11])), "{listed}");
+    assert_ne!(listed["projects"][1], json!(path(&roots[0])), "{listed}");
+    assert_eq!(entry_of(&listed, &roots[0]).expect("alpha")["pinned"], false);
+    let both = call(
+        "editor.recent_projects_edit",
+        json!({ "path": path(&roots[1]), "pinned": true, "remove": true }),
+    )
+    .expect_err("pin and remove");
+    assert_eq!(both.code, regia_agent::protocol::INVALID_PARAMS);
+    let bad = call(
+        "editor.recent_projects_edit",
+        json!({ "path": path(&roots[1]), "pinned": "yes" }),
+    )
+    .expect_err("not a boolean");
+    assert_eq!(bad.code, regia_agent::protocol::INVALID_PARAMS);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Draws the browser with the editor world, as the shell does.
+struct WorldHarness {
+    ctx: egui::Context,
+    time: f64,
+    state: ProjectBrowserState,
+    world: World,
+    rects: Vec<(String, Rect)>,
+}
+
+impl WorldHarness {
+    fn new(world: World) -> Self {
+        Self {
+            ctx: egui::Context::default(),
+            time: 0.0,
+            state: ProjectBrowserState {
+                parent: String::new(),
+                ..Default::default()
+            },
+            world,
+            rects: Vec::new(),
+        }
+    }
+
+    fn frame(&mut self, events: Vec<Event>) {
+        fn walk(shape: &egui::Shape, out: &mut Vec<(String, Rect)>) {
+            match shape {
+                egui::Shape::Text(text) => out.push((
+                    text.galley.text().to_owned(),
+                    Rect::from_min_size(text.pos, text.galley.size()),
+                )),
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| walk(s, out)),
+                _ => {}
+            }
+        }
+        self.time += 0.05;
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 2400.0))),
+            events,
+            time: Some(self.time),
+            ..Default::default()
+        };
+        let (state, world) = (&mut self.state, &mut self.world);
+        let mut output = self.ctx.run_ui(raw, |ui| {
+            project::browser_panel_with_world(ui, state, world);
+        });
+        output.textures_delta.clear();
+        let mut found = Vec::new();
+        for clipped in &output.shapes {
+            walk(&clipped.shape, &mut found);
+        }
+        self.rects = found;
+    }
+
+    fn drawn(&self, text: &str) -> bool {
+        self.rects.iter().any(|(t, _)| t == text)
+    }
+
+    fn click(&mut self, text: &str) {
+        self.frame(vec![]);
+        let at = self
+            .rects
+            .iter()
+            .find(|(t, _)| t == text)
+            .map(|(_, r)| r.center())
+            .unwrap_or_else(|| {
+                let drawn: Vec<&String> = self.rects.iter().map(|(t, _)| t).collect();
+                panic!("`{text}` is drawn; drawn: {drawn:?}")
+            });
+        let button = |pressed| Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        self.frame(vec![Event::PointerMoved(at)]);
+        self.frame(vec![button(true)]);
+        self.frame(vec![button(false)]);
+        self.frame(vec![]);
+    }
+}
+
+/// Before any project opens, the browser offers language, theme, UI scale and default layout; on
+/// a first run (no preferences file yet) the section starts open. A choice is written to the user
+/// preferences at once and applied in the same frame.
+#[test]
+fn first_run_quick_settings_save_to_prefs_and_apply_at_once() {
+    use regia_editor::editor_prefs::{AppearanceBase, EditorConfigPaths, EditorPreferences};
+    let dir = regia_test_utils::unique_temp_dir("pb-quick");
+    project::set_recent_file_for_tests(dir.join("config/recent_projects.txt"));
+    let config = dir.join("config");
+    let mut world = World::new();
+    world.insert_resource(EditorConfigPaths::at(&config));
+    let prefs_file = EditorConfigPaths::at(&config).prefs_file().expect("prefs file");
+    assert!(!prefs_file.exists(), "a first run");
+
+    let mut ui = WorldHarness::new(world);
+    ui.frame(vec![]);
+    ui.frame(vec![]);
+    for label in [
+        "Quick settings",
+        "Language",
+        "Theme",
+        "UI scale",
+        "Default layout",
+    ] {
+        assert!(ui.drawn(label), "{label} on a first run");
+    }
+
+    ui.click("Paper");
+    let prefs = ui.world.resource::<EditorPreferences>();
+    assert_eq!(prefs.text("appearance.theme"), "paper");
+    let paper = regia_editor::theme::builtin_editor_theme("paper")
+        .expect("paper")
+        .0;
+    assert_eq!(
+        ui.world.resource::<AppearanceBase>().0,
+        paper,
+        "the theme applies at once"
+    );
+    let saved = std::fs::read_to_string(&prefs_file).expect("written to the user preferences");
+    assert!(saved.contains("paper"), "{saved}");
+
+    ui.click("125%");
+    assert_eq!(
+        ui.world
+            .resource::<EditorPreferences>()
+            .float("appearance.ui_scale"),
+        1.25
+    );
+    assert!(
+        (ui.ctx.zoom_factor() - 1.25).abs() < 1e-6,
+        "the scale applies at once"
+    );
+
+    ui.click("Built-in layout");
+    assert!(!ui.world.resource::<EditorPreferences>().bool("layout.restore"));
+
+    let (_, german) = regia_editor::prefs_panel::language_choices(false)
+        .into_iter()
+        .find(|(value, _)| value == "de")
+        .expect("German ships");
+    let (_, system) = regia_editor::prefs_panel::language_choices(false)
+        .into_iter()
+        .next()
+        .expect("system first");
+    ui.click(&system);
+    ui.click(&german);
+    assert_eq!(
+        ui.world
+            .resource::<EditorPreferences>()
+            .text("appearance.language"),
+        "de"
+    );
+
+    // The next session reads the choices back, and the section starts folded.
+    let saved = std::fs::read_to_string(&prefs_file).expect("prefs");
+    for want in ["paper", "1.25", "layout.restore", "\"de\""] {
+        assert!(saved.contains(want), "{want} in {saved}");
+    }
+    let mut world = World::new();
+    world.insert_resource(EditorConfigPaths::at(&config));
+    regia_editor::editor_prefs::load_prefs(&mut world);
+    assert_eq!(
+        world.resource::<EditorPreferences>().text("appearance.theme"),
+        "paper"
+    );
+    let mut again = WorldHarness::new(world);
+    again.frame(vec![]);
+    again.frame(vec![]);
+    assert!(again.drawn("Quick settings"));
+    assert!(!again.drawn("Default layout"), "folded once preferences exist");
+
+    // Settings are not document edits: nothing went on an undo stack.
+    assert!(
+        again
+            .world
+            .get_resource::<regia_editor::command::UndoStack>()
+            .is_none_or(|undo| undo.undo_depth() == 0),
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Every quick-settings control has a spoken name.
+#[test]
+fn every_quick_settings_control_has_a_spoken_name() {
+    let dir = regia_test_utils::unique_temp_dir("pb-quick-a11y");
+    project::set_recent_file_for_tests(dir.join("config/recent_projects.txt"));
+    let mut world = World::new();
+    world.insert_resource(regia_editor::editor_prefs::EditorConfigPaths::at(
+        dir.join("config"),
+    ));
+    let mut ui = WorldHarness::new(world);
+    ui.ctx.enable_accesskit();
+    let mut update = None;
+    for _ in 0..3 {
+        ui.time += 0.05;
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 2400.0))),
+            time: Some(ui.time),
+            ..Default::default()
+        };
+        let (state, world) = (&mut ui.state, &mut ui.world);
+        let mut output = ui.ctx.run_ui(raw, |ui| {
+            project::browser_panel_with_world(ui, state, world);
+        });
+        output.textures_delta.clear();
+        update = output.platform_output.accesskit_update;
+    }
+    let update = update.expect("accesskit is on");
+    let names = regia_editor::a11y_audit::widget_names(&update);
+    assert_eq!(
+        regia_editor::a11y_audit::unnamed_widgets(&update),
+        Vec::<String>::new(),
+        "{names:?}"
+    );
+    for want in [
+        "Editor language",
+        "Theme Paper",
+        "UI scale 125%",
+        "Default layout Built-in layout",
+    ] {
+        assert!(names.iter().any(|(_, n)| n == want), "{want} in {names:?}");
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }

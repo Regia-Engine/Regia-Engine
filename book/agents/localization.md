@@ -253,3 +253,18 @@ Errors: `loc_not_loaded`, `loc_unknown_locale` (`loc.status`), `fit_bad_size` (a
 (no `.ui.ron` under `assets/` and no `document` given), `fit_failed` (the layout engine refused a document; report
 as an engine bug). Agent error codes are lowercase ascii with underscores; `size` of the wrong JSON type is refused
 with JSON-RPC `invalid_params`. A `document` outside the allowed roots is `path_outside_project` (`F0002`).
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+localization.coverage {"locale": "fr"}
+localization.set_audio_locale {"locale": "ja"}
+localization.set_key_display {"on": true}
+localization.set_pseudo {"on": true}
+localization.validate {"strict": true}
+loc.check_fit {"size": "1920x1080"}
+loc.status
+```

@@ -367,3 +367,75 @@ fn every_catalog_defines_its_own_name() {
         );
     }
 }
+
+/// `target` with a `# regia-source:` line (spec 126 § 6.3) directly above each message, holding the
+/// hash of the English pattern it was translated from; earlier hash lines are replaced.
+fn stamp_sources(english: &str, target: &str) -> String {
+    use regia_ui::loc_po::{SOURCE_HASH_PREFIX, ftl_blocks, source_hash};
+    let en: BTreeMap<String, String> = ftl_blocks(english)
+        .into_iter()
+        .map(|b| (b.key, source_hash(&b.pattern)))
+        .collect();
+    let key_lines: BTreeMap<usize, String> = ftl_blocks(target)
+        .into_iter()
+        .map(|b| (b.line as usize - 1, b.key))
+        .collect();
+    let mut out = String::with_capacity(target.len() + key_lines.len() * 36);
+    for (n, line) in target.lines().enumerate() {
+        if line.starts_with(SOURCE_HASH_PREFIX) {
+            continue;
+        }
+        if let Some(hash) = key_lines.get(&n).and_then(|key| en.get(key)) {
+            out.push_str(&format!("{SOURCE_HASH_PREFIX} {hash}\n"));
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
+/// Every shipped translation covers the English catalog: no missing, unknown, stale, duplicated
+/// or placeholder-changed message, and each message records the English it was translated from.
+/// `REGIA_L10N_RESTAMP=1` refreshes the recorded hashes (after the translations were reviewed).
+#[test]
+fn shipped_translations_track_english() {
+    let english = std::fs::read_to_string(catalog_path()).expect("read the English catalog");
+    let translations: Vec<&str> = SHIPPED_CATALOGS
+        .iter()
+        .map(|(tag, _)| *tag)
+        .filter(|tag| *tag != l10n::SOURCE_LOCALE)
+        .collect();
+    assert!(
+        !translations.is_empty(),
+        "at least one translation ships with the editor"
+    );
+    for tag in translations {
+        let path = crate_dir().join("l10n").join(tag).join("editor.ftl");
+        let have = std::fs::read_to_string(&path).expect("read a translation");
+        let want = stamp_sources(&english, &have);
+        if std::env::var_os("REGIA_L10N_RESTAMP").is_some() {
+            write_atomic(&path, &want);
+            continue;
+        }
+        let report = regia_editor::l10n::runtime::missing_keys(tag, &english, &have, &[]);
+        for (what, keys) in [
+            ("missing", &report.missing),
+            ("unknown", &report.unknown),
+            ("stale", &report.stale),
+            ("duplicated", &report.duplicates),
+            ("placeholder-changed", &report.placeholder_mismatch),
+        ] {
+            assert!(
+                keys.is_empty(),
+                "{tag}: {} {what} message(s), first: {:?}",
+                keys.len(),
+                keys.iter().take(8).collect::<Vec<_>>()
+            );
+        }
+        assert!(
+            want == have,
+            "l10n/{tag}/editor.ftl lacks source hashes: {}\nrefresh them with `REGIA_L10N_RESTAMP=1 cargo test -p regia_editor --test l10n_catalog`",
+            first_difference(&want, &have)
+        );
+    }
+}

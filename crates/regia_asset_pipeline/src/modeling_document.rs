@@ -20,6 +20,11 @@
 //! refused with [`codes::SKINNED_REFUSED`]). The "from blockout" seed runs the editor's brush bake
 //! and belongs to the editor document.
 //!
+//! The § 10 export writes the mesh as a GLB with [`model_glb`] (one primitive per material slot,
+//! the glTF material index equal to the slot, flat normals, UV0 when present), and
+//! [`ModelWeldedForm`] is what an export and a re-import through [`seed_from_gltf`] keep
+//! (§ 10.4: vertex sharing and normals are not part of it).
+//!
 //! ```
 //! use regia_asset_pipeline::modeling_document::{ModelingDocumentFile, PrimitiveShape, seed_primitive};
 //!
@@ -37,6 +42,8 @@ use regia_core::math::{Mat4, Vec3};
 use regia_gen::edit::{EditMesh, MAX_MATERIAL};
 use regia_gen::{AnnulusOptions, CylinderOptions, Frame, GenError, MAX_VERTICES, SweepRect, TubeOptions};
 use serde::{Deserialize, Serialize};
+
+use crate::gltf_write::{GlbMaterial, GlbMesh, GlbNode, GlbPrimitive, GlbScene};
 
 /// The format's name in `check-formats`, `format-hashes.ron` and `regia upgrade-project`.
 pub const MODELING_DOCUMENT_FORMAT: &str = "modeling-document";
@@ -623,7 +630,8 @@ pub fn seed_primitive(
 ///
 /// Every triangle primitive of the default scene (or the first scene; every root node when the
 /// file has no scene) is read with its node's world transform baked in (winding flipped under a
-/// mirroring transform), in node order then primitive order. A triangle's material slot is its
+/// mirroring transform; positions under an identity transform are kept bit for bit), in node order
+/// then primitive order. A triangle's material slot is its
 /// primitive's glTF material index (0 when the primitive has none). UV0 is kept when any primitive
 /// has it (zeros on the others). Normals, tangents and colors are dropped (normals are derived,
 /// spec 127 § 4). The file is opened with the importer's checks (a hostile file is an error, not
@@ -728,11 +736,17 @@ pub fn seed_from_gltf(asset: &str, source: &Path) -> Result<ModelingDocumentFile
                     "the asset has more than {MAX_VERTICES} vertices"
                 )));
             }
-            mesh.positions.extend(
-                positions
-                    .into_iter()
-                    .map(|p| world.transform_point3(Vec3::from_array(p)).to_array()),
-            );
+            // An identity transform still adds `0.0 * x` terms, which turn `-0.0` into `0.0`; skip it so
+            // positions under an untransformed node come back bit for bit (spec 127 § 10.4).
+            if *world == Mat4::IDENTITY {
+                mesh.positions.extend(positions);
+            } else {
+                mesh.positions.extend(
+                    positions
+                        .into_iter()
+                        .map(|p| world.transform_point3(Vec3::from_array(p)).to_array()),
+                );
+            }
             uv_parts.push((
                 count,
                 reader
@@ -785,4 +799,185 @@ pub fn seed_from_gltf(asset: &str, source: &Path) -> Result<ModelingDocumentFile
         None,
         mesh,
     ))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Export (spec 127 § 10).
+
+/// The `asset.generator` string of a model export.
+pub const MODEL_GLB_GENERATOR: &str = "regia modeling";
+
+/// Checks an export path by the document rule (spec 127 § 10.1): project-relative, under
+/// `assets/`, `/`-separated with no empty, `.` or `..` part, ending in `.glb`.
+///
+/// # Errors
+///
+/// [`codes::INVALID_INPUT`] naming the broken rule.
+pub fn check_export_path(path: &str) -> Result<(), ModelingDocumentError> {
+    check_export(path)
+}
+
+/// The material name a model export gives slot `slot` (a neutral name; the glTF material index is
+/// the slot).
+#[must_use]
+pub fn model_material_name(slot: u32) -> String {
+    format!("slot {slot}")
+}
+
+/// A model export corner's (position, UV, normal) bits; equal keys share one vertex in a primitive.
+type CornerBits = ([u32; 3], [u32; 2], [u32; 3]);
+
+/// The document mesh as a GLB (spec 127 § 10.1), one node named `name` with an identity
+/// transform and one mesh.
+///
+/// The mesh has one primitive per material slot a triangle uses, in ascending slot order, each
+/// holding that slot's triangles in document order. Every primitive refers to the glTF material
+/// whose index is its slot: the file has one neutral material per slot from 0 to the highest slot
+/// used ([`model_material_name`]), so [`seed_from_gltf`] reads every triangle back into its slot.
+/// Vertices carry the position, a flat normal (the triangle's face normal, so the importer keeps
+/// hard edges instead of smoothing them) and UV0 when the document has UVs; corners that agree
+/// in all three by bits share one vertex within a primitive. Positions and UVs are written bit for
+/// bit; vertices no triangle uses are dropped.
+///
+/// # Errors
+///
+/// [`codes::INVALID_INPUT`] when the mesh breaks a document rule or has no triangles (a glTF mesh
+/// needs a primitive); [`codes::LIMIT_REACHED`] above a document limit;
+/// [`ModelingDocumentError::Write`] when the GLB writer refuses.
+pub fn model_glb(name: &str, mesh: &EditMesh) -> Result<Vec<u8>, ModelingDocumentError> {
+    let _span = tracing::debug_span!("regia_asset_pipeline::modeling_document::model_glb").entered();
+    mesh.validate()?;
+    let Some(&top) = mesh.materials.iter().max() else {
+        return Err(ModelingDocumentError::invalid(
+            "the document has no triangles to export",
+        ));
+    };
+    let has_uvs = !mesh.uvs.is_empty();
+    let mut by_slot: std::collections::BTreeMap<u32, Vec<usize>> = std::collections::BTreeMap::new();
+    for (t, &slot) in mesh.materials.iter().enumerate() {
+        by_slot.entry(slot).or_default().push(t);
+    }
+    let mut primitives = Vec::with_capacity(by_slot.len());
+    for (slot, triangles) in &by_slot {
+        let mut primitive = GlbPrimitive {
+            material: Some(*slot as usize),
+            ..GlbPrimitive::default()
+        };
+        let mut uvs: Vec<[f32; 2]> = Vec::new();
+        // Corner bits -> vertex index in this primitive.
+        let mut corners: std::collections::BTreeMap<CornerBits, u32> = std::collections::BTreeMap::new();
+        primitive.indices.reserve(triangles.len() * 3);
+        for &t in triangles {
+            let tri = mesh.triangles[t];
+            let [a, b, c] = tri.map(|i| Vec3::from_array(mesh.positions[i as usize]));
+            let normal = (b - a).cross(c - a).try_normalize().unwrap_or(Vec3::Z).to_array();
+            for i in tri {
+                let position = mesh.positions[i as usize];
+                let uv = if has_uvs { mesh.uvs[i as usize] } else { [0.0; 2] };
+                let key = (
+                    position.map(f32::to_bits),
+                    uv.map(f32::to_bits),
+                    normal.map(f32::to_bits),
+                );
+                let next = primitive.positions.len() as u32;
+                let index = *corners.entry(key).or_insert_with(|| {
+                    primitive.positions.push(position);
+                    primitive.normals.push(normal);
+                    uvs.push(uv);
+                    next
+                });
+                primitive.indices.push(index);
+            }
+        }
+        if has_uvs {
+            primitive.uvs = vec![uvs];
+        }
+        primitives.push(primitive);
+    }
+    let scene = GlbScene {
+        generator: MODEL_GLB_GENERATOR.to_owned(),
+        nodes: vec![GlbNode {
+            name: name.to_owned(),
+            mesh: Some(0),
+            ..GlbNode::default()
+        }],
+        roots: vec![0],
+        meshes: vec![GlbMesh {
+            name: name.to_owned(),
+            primitives,
+            ..GlbMesh::default()
+        }],
+        materials: (0..=top)
+            .map(|slot| GlbMaterial {
+                name: model_material_name(slot),
+                ..GlbMaterial::default()
+            })
+            .collect(),
+        ..GlbScene::default()
+    };
+    scene
+        .to_glb()
+        .map_err(|e| ModelingDocumentError::Write(e.to_string()))
+}
+
+/// One triangle of a [`ModelWeldedForm`]: its material slot and its three corners, each the
+/// position's and the UV's `f32` bits (`[x, y, z, u, v]`; the UV is zeros when the mesh has none).
+pub type WeldedTriangle = (u32, [[u32; 5]; 3]);
+
+/// A mesh with its vertex sharing taken out (spec 127 § 10.4): what an export and re-import keep.
+///
+/// Two meshes have equal welded forms when they draw the same triangles, corner for corner by
+/// bits, in the same material slots, in the same order once triangles are grouped by slot
+/// (ascending, document order within a slot), and both have UVs or neither has. Vertex indices,
+/// vertices no triangle uses, and normals do not count.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModelWeldedForm {
+    /// Whether the mesh has UV0.
+    pub has_uvs: bool,
+    /// The triangles, grouped by slot.
+    pub triangles: Vec<WeldedTriangle>,
+}
+
+impl ModelWeldedForm {
+    /// The welded form of `mesh` (which should pass [`EditMesh::validate`]; an index out of range
+    /// reads as a zero corner).
+    #[must_use]
+    pub fn of(mesh: &EditMesh) -> Self {
+        let has_uvs = !mesh.uvs.is_empty();
+        let corner = |i: u32| -> [u32; 5] {
+            let p = mesh.positions.get(i as usize).copied().unwrap_or([0.0; 3]);
+            let uv = mesh.uvs.get(i as usize).copied().unwrap_or([0.0; 2]);
+            [p[0], p[1], p[2], uv[0], uv[1]].map(f32::to_bits)
+        };
+        let mut order: Vec<usize> = (0..mesh.triangles.len()).collect();
+        order.sort_by_key(|&t| mesh.materials.get(t).copied().unwrap_or(0));
+        Self {
+            has_uvs,
+            triangles: order
+                .into_iter()
+                .map(|t| {
+                    (
+                        mesh.materials.get(t).copied().unwrap_or(0),
+                        mesh.triangles[t].map(corner),
+                    )
+                })
+                .collect(),
+        }
+    }
+
+    /// A BLAKE3 hash (hex) of the form, for reports and quick comparison.
+    #[must_use]
+    pub fn hash(&self) -> String {
+        let mut h = blake3::Hasher::new();
+        h.update(b"regia.model_welded_form.v1");
+        h.update(&[u8::from(self.has_uvs)]);
+        h.update(&(self.triangles.len() as u64).to_le_bytes());
+        for (slot, corners) in &self.triangles {
+            h.update(&slot.to_le_bytes());
+            for value in corners.as_flattened() {
+                h.update(&value.to_le_bytes());
+            }
+        }
+        h.finalize().to_hex().to_string()
+    }
 }

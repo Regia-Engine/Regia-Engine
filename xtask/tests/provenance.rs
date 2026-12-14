@@ -92,3 +92,35 @@ fn repository_log_has_only_allowed_source_declarations() {
     );
     assert_eq!(report.classes.values().sum::<usize>(), report.rows);
 }
+
+/// `crates/regia_phys_core/src/portable.rs` carries the workspace MPL-2.0 header with no
+/// third-party attribution block, no `docs/ported-sources.toml` row and no `comment-lint.toml`
+/// allow row.
+#[test]
+fn portable_trig_carries_no_third_party_attribution() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("workspace root");
+    let portable = std::fs::read_to_string(root.join("crates/regia_phys_core/src/portable.rs"))
+        .expect("read portable.rs");
+    let first = portable.lines().next().unwrap_or_default();
+    assert_eq!(
+        first, "// SPDX-License-Identifier: MPL-2.0",
+        "portable.rs must carry the workspace SPDX header"
+    );
+    assert!(
+        !portable.contains("Portions ported from") && !portable.contains("Permission is hereby granted"),
+        "portable.rs must not carry a third-party attribution or license block"
+    );
+    let ported = std::fs::read_to_string(root.join("docs/ported-sources.toml")).expect("read ported-sources");
+    assert!(
+        !ported.contains("crates/regia_phys_core/src/portable.rs"),
+        "portable.rs must not have a docs/ported-sources.toml row"
+    );
+    let comment_lint =
+        std::fs::read_to_string(root.join("docs/ci/comment-lint.toml")).expect("read comment-lint.toml");
+    assert!(
+        !comment_lint.contains("crates/regia_phys_core/src/portable.rs"),
+        "portable.rs must not need a comment-lint allow row"
+    );
+}

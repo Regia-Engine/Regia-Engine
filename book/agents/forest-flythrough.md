@@ -116,3 +116,16 @@ Any of:
 `step_extracted`, `apply_extracted`), `PopMeter`, and the stress kit `synthetic_forest` / `standin_tree` /
 `run_flythrough`. A host without the ECS frame calls `SwayField::step` and `apply_frame` on the draws `collect`
 returns, each frame, with `1 / fps`.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+terrain.forest_carve {"clearance_m": 2.0, "points": [[-100, 60, 0], [100, 60, 0]]}
+terrain.forest_corridor {"clearance_m": 2.0, "points": [[-100, 60, 0], [100, 60, 0]]}
+terrain.forest_flight {"speed_m_s": 100.0}
+terrain.forest_query {"box_max": [20, 200, 20], "box_min": [-20, 0, -20]}
+terrain.set_forest_flight {"motion": true, "sway": true}
+```

@@ -204,8 +204,8 @@ may change until DO27 agrees.
 | 7 | Steam | `Steam::client() -> Option<steamworks::Client>`, `SteamStatus`; `steamworks` 0.13.x | main (work item `v020j-steam-core`, merged) |
 | 8 | Object keys | `FrameMesh::object_key` | main |
 | 9 | Voxel boundary | `regia_voxel_core` (integer-only API, `.voxfield` v1; spec 122, ADR-8116; `.fvox` is the cooked voxel far proxy, ADR-2445) | proposed (no crate) |
-| 10 | Deterministic sim kit | `regia_detsim` (`math` on `libm =0.2.16`, tick constants, desync hash, deterministic ids and broadphase, hover step); `cargo xtask det-scan` | proposed (ADR-8012 A-4, A-5; § 7.12) |
-| 11 | World geometry for the sim | `regia_world_geom` (GPU-free, ECS-free query DO27's sim links; shape in work item D-03's spec) | proposed (ADR-8012 A-5; § 7.12) |
+| 10 | Deterministic sim kit | `regia_detsim` (`math` on `libm =0.2.16`, tick constants, desync hash, deterministic ids and broadphase, hover step); `cargo xtask det-scan` | built (`crates/regia_detsim/src/lib.rs`, `xtask/src/det_scan.rs`; ADR-8012 A-4, A-5, ADR-8013; § 7.12); API changes need DO27's sign-off |
+| 11 | World geometry for the sim | `regia_world_geom` (GPU-free, ECS-free query DO27's sim links; shape in spec 121) | built (`crates/regia_world_geom/src/lib.rs`; ADR-8012 A-5, ADR-8050; § 7.12); API changes need DO27's sign-off |
 
 ### 7.1 Rules that apply to every interface
 - A data file has an integer `version` (absent = 1). A newer version than the engine's is refused, never
@@ -427,7 +427,7 @@ storey's, measured against never-switched renderers at the same frame, must stay
 three standard deviations of its noise plus 0.005. A sixth test holds the camera's storey among the four interior volumes
 the fog and the aerial perspective read when there are more. Not covered: the lightmap path, real-card timings.
 
-### 7.12 `regia_detsim` and `regia_world_geom` (proposed, ADR-8012)
+### 7.12 `regia_detsim` and `regia_world_geom` (built, ADR-8012)
 Two pure-Rust crates that DO27's simulation links directly, so DO27 can retire its own copies (owner 2026-11-16).
 Neither depends on an ECS, GPU or platform crate; a headless server and DO27's sim link them alone. Public API is
 semver-versioned and, as for `regia_voxel_core`, **DO27 signs off on every API change**. Lockstep code follows the

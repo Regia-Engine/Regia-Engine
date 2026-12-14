@@ -2,7 +2,7 @@
 
 # Feature catalog
 
-The rows below are the inventory's features, specifications, commands, editor panels, and version ladder. Status is `built`, `partial`, or `deferred`. A partial row works with the limit named in [Known issues and limits](known-issues.md). Module rows, crate rows, and per-flag rows stay in the inventory and are not listed here.
+The rows below are the inventory's features, specifications, commands, editor panels, and version ladder. Status is `built`, `partial`, or `parked`. A partial row works with the limit named in [Known issues and limits](known-issues.md). Module rows, crate rows, and per-flag rows stay in the inventory and are not listed here.
 
 Content formats are listed in [Formats](../reference/formats.md). Agent methods are listed in [Agent methods](../reference/agent-methods.md).
 
@@ -36,7 +36,7 @@ Content formats are listed in [Formats](../reference/formats.md). Agent methods 
 | Feature | Status | Guide |
 |---|---|---|
 | Accessibility | built | [accessibility](../user-guide/accessibility.md) |
-| DCC scene feed | partial | [dcc feed](../user-guide/editor-guide/dcc-feed.md) |
+| DCC scene feed | built | [dcc feed](../user-guide/editor-guide/dcc-feed.md), [dcc feed](../agents/dcc-feed.md) |
 | Functional tests and session harness | built | [functional tests](../agents/functional-tests.md) |
 | GPU breadcrumbs and trace | built | [gpu breadcrumbs and trace](../agents/gpu-breadcrumbs-and-trace.md) |
 | Hot reload | built | [hot reload](../user-guide/hot-reload.md) |
@@ -99,7 +99,7 @@ Content formats are listed in [Formats](../reference/formats.md). Agent methods 
 
 | Feature | Status | Guide |
 |---|---|---|
-| Video playback | partial | [video playback](../agents/video-playback.md) |
+| Video playback | built | [video playback](../agents/video-playback.md), [video codecs](../agents/video-codecs.md) |
 
 ### Net
 
@@ -170,13 +170,13 @@ Content formats are listed in [Formats](../reference/formats.md). Agent methods 
 
 | Feature | Status | Guide |
 |---|---|---|
-| Android lifecycle | partial | [android](../user-guide/android.md) |
-| Cursor grab and confinement | partial | [input](../user-guide/input.md) |
+| Android lifecycle | built | [android](../user-guide/android.md) |
+| Cursor grab and confinement | built | [app and plugins](../fundamentals/app-and-plugins.md), [window and vfs](../agents/window-and-vfs.md) |
 | Graphics backend DX12 | built | [windows](../user-guide/windows.md) |
-| Graphics backend Metal | partial | [macos](../user-guide/macos.md) |
+| Graphics backend Metal | built | [macos](../user-guide/macos.md) |
 | Graphics backend Vulkan | built | [rendering](../user-guide/rendering.md) |
-| Graphics backend WebGL2 | partial | [web player](../agents/web-player.md) |
-| Graphics backend WebGPU | partial | [web player](../agents/web-player.md) |
+| Graphics backend WebGL2 | parked | [web player](../agents/web-player.md) |
+| Graphics backend WebGPU | parked | [web player](../agents/web-player.md) |
 | Input gamepad | built | [input](../user-guide/input.md) |
 | Input IME | built | [input](../user-guide/input.md) |
 | Input keyboard and mouse | built | [input](../user-guide/input.md) |
@@ -185,7 +185,7 @@ Content formats are listed in [Formats](../reference/formats.md). Agent methods 
 | Multiple OS windows | partial | [editor](../user-guide/editor.md) |
 | Platform Android aarch64 | built | [android](../user-guide/android.md) |
 | Platform Linux | built | [install](../start/install.md) |
-| Platform macOS | partial | [macos](../user-guide/macos.md) |
+| Platform macOS | built | [macos](../user-guide/macos.md) |
 | Platform Steam Deck | built | [steam deck](../user-guide/steam-deck.md) |
 | Platform Windows | built | [windows](../user-guide/windows.md) |
 | Product viewer Android | built | [web player](../agents/web-player.md) |
@@ -220,8 +220,8 @@ Content formats are listed in [Formats](../reference/formats.md). Agent methods 
 | Upscale quality Performance | built | [render profiles](../reference/render-profiles.md) |
 | Upscale quality Quality | built | [render profiles](../reference/render-profiles.md) |
 | Upscale quality Ultra Performance | built | [render profiles](../reference/render-profiles.md) |
-| Vendor upscaler DLSS | partial | [rendering](../user-guide/rendering.md) |
-| Vendor upscaler XeSS | partial | [rendering](../user-guide/rendering.md) |
+| Vendor upscaler DLSS | partial | [upscalers](../agents/upscalers.md), [dlss proof](../agents/dlss-proof.md), [vendor sdk packaging](../agents/vendor-sdk-packaging.md) |
+| Vendor upscaler XeSS | partial | [upscalers](../agents/upscalers.md), [xess](../agents/xess.md), [vendor sdk packaging](../agents/vendor-sdk-packaging.md) |
 
 ### Render
 
@@ -324,8 +324,8 @@ Content formats are listed in [Formats](../reference/formats.md). Agent methods 
 | Spec 54: GPU breadcrumbs and trace markers | built | [editor diagnostics](../agents/editor-diagnostics.md), [gpu breadcrumbs and trace](../agents/gpu-breadcrumbs-and-trace.md) |
 | Spec 55: Cloth, skinned cloth and soft bodies | built | [cloth](../agents/cloth.md), [soft bodies](../agents/soft-bodies.md), [cloth](../user-guide/cloth.md) |
 | Spec 56: Conversations (dialogue), captions and subtitles | built | — |
-| Spec 57: Plugin and extension API | partial | [editor extensions](../agents/editor-extensions.md) |
-| Spec 58: OpenXR (`regia_xr`) | partial | [xr](../agents/xr.md) |
+| Spec 57: Plugin and extension API | partial | [plugins](../agents/plugins.md), [editor extensions](../agents/editor-extensions.md) |
+| Spec 58: OpenXR (`regia_xr`) | parked | [xr](../agents/xr.md) |
 | Spec 59: Voice chat | built | [voice chat](../agents/voice-chat.md) |
 | Spec 60: DCC scene feed | built | — |
 | Spec 61: Starter content, the sample game and the project templates | partial | [known issues](known-issues.md) |
@@ -628,12 +628,12 @@ These rows are parked. They are not part of this version. The same list, with th
 
 | Feature | Status | Guide |
 |---|---|---|
-| Consoles | deferred | [known issues](known-issues.md) |
-| Destruction and fracture level 3 | deferred | [known issues](known-issues.md) |
-| Digital humans | deferred | [known issues](known-issues.md) |
-| General web game target | deferred | [known issues](known-issues.md) |
-| Google Play services | deferred | [known issues](known-issues.md) |
-| iOS release | deferred | [known issues](known-issues.md) |
-| Mod SDK (WASM) | deferred | [known issues](known-issues.md) |
-| Visual-graph code generation | deferred | [known issues](known-issues.md) |
+| Consoles | parked | [known issues](known-issues.md) |
+| Destruction and fracture level 3 | parked | [known issues](known-issues.md) |
+| Digital humans | parked | [known issues](known-issues.md) |
+| General web game target | parked | [known issues](known-issues.md) |
+| Google Play services | parked | [known issues](known-issues.md) |
+| iOS release | parked | [known issues](known-issues.md) |
+| Mod SDK (WASM) | parked | [known issues](known-issues.md) |
+| Visual-graph code generation | parked | [known issues](known-issues.md) |
 

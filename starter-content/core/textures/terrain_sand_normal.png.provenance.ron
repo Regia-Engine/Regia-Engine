@@ -1,0 +1,15 @@
+(
+    format_version: 1,
+    asset: "textures/terrain_sand_normal.png",
+    origin: Generated(
+        generator: "regia_templates:texgen/terrain_sand",
+        seed: 32260,
+        params_hash: "b3:16acbdee7e047c7c9a3ba846b12c6306128a9c161ebb03e0a82ffb1ed6ae8067",
+    ),
+    license: "CC0-1.0",
+    attribution_required: false,
+    attribution_text: None,
+    copyright_holder: Some("Sphenisca Regia LLC"),
+    created: "2026-12-02",
+    content_hash: "b3:eb3666c4468b2ee70bced03d22f2c124f31b77d3e2771a6a505c486d8d712344",
+)

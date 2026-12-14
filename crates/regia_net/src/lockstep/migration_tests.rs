@@ -112,6 +112,8 @@ struct Proc {
     connected_on: Vec<(u16, u16)>,
     /// `(ms, seat, present)` of seat 0's entry in the frames this process stepped.
     seat0_entries: Vec<(u64, bool)>,
+    /// `tick -> (world ran, ledger digest)` of every frame stepped with a pause policy set.
+    pause: BTreeMap<u64, (bool, u64)>,
 }
 
 struct World {
@@ -197,6 +199,7 @@ impl World {
                     refused: Vec::new(),
                     connected_on: Vec::new(),
                     seat0_entries: Vec::new(),
+                    pause: BTreeMap::new(),
                 },
             );
         }
@@ -380,10 +383,19 @@ impl World {
         }
         let _ = p.seat.submit_input(&input_of(id, p.seat.tick()));
         while let Some(frame) = p.seat.next_frame() {
-            p.state = mix(p.state, frame.tick);
+            // The world steps only while the pause ledger runs (always, without a policy).
+            let ran = p.seat.world_ran();
+            if let Some(ledger) = p.seat.pause_ledger() {
+                p.pause.insert(frame.tick, (ran, ledger.digest()));
+            }
+            if ran {
+                p.state = mix(p.state, frame.tick);
+            }
             for (seat, input) in &frame.inputs {
-                p.state = mix(p.state, u64::from(seat.0));
-                p.state = mix(p.state, input.as_ref().map_or(0xab5e, |i| u64::from(i.0) + 1));
+                if ran {
+                    p.state = mix(p.state, u64::from(seat.0));
+                    p.state = mix(p.state, input.as_ref().map_or(0xab5e, |i| u64::from(i.0) + 1));
+                }
                 if seat.0 == 0 {
                     p.seat0_entries.push((frame.tick, input.is_present()));
                 }
@@ -1042,4 +1054,141 @@ fn the_seat_cache_holds_the_last_frames_with_their_base() {
     for (i, body) in bodies.iter().enumerate() {
         super::wire::decode_frame_body(body, front + i as u64, &mut base, 1024).expect("decodes");
     }
+}
+
+impl World {
+    /// Turns the multiplayer pause on for the match (spec 124 § 8): the same policy on the host
+    /// and on every seat, process 0's seat the host's.
+    fn set_pause_policy(&mut self, policy: &regia_rules::pause::PausePolicy) {
+        let roles = regia_rules::pause::PauseRoles {
+            host: Some(0),
+            ..regia_rules::pause::PauseRoles::default()
+        };
+        for p in self.procs.values_mut() {
+            p.seat.set_pause_policy(Some(policy), roles.clone());
+            if let Some(host) = &mut p.host {
+                host.set_pause_policy(Some(policy), roles.clone());
+            }
+        }
+    }
+
+    /// The live host's pause input.
+    fn host_pause_ctl(&mut self, ctl: regia_rules::pause::PauseCtl) {
+        let host = self
+            .procs
+            .values_mut()
+            .filter(|p| p.alive)
+            .find_map(|p| p.host.as_mut())
+            .expect("a live host");
+        host.pause_ctl(ctl).expect("the host may");
+    }
+}
+
+/// Acceptance (spec 124 § 8.5, N301 harness): the host dies while the match is paused. The winner
+/// resumes the match still paused, every survivor's ledger digest agrees, the election's time is
+/// not charged to the pause; a resume countdown the host loss interrupted restarts in full on the
+/// new host.
+#[test]
+fn lockstep_rehost_while_paused() {
+    use regia_rules::pause::{PauseCtl, PausePhase, PausePolicy};
+    let policy = PausePolicy::network_default();
+    let resume_ticks = policy
+        .resolve(lockstep_config().tick_rate_hz)
+        .countdown
+        .resume_ticks;
+    assert_eq!(resume_ticks, 180);
+    let access = [5u64, 20, 35, 8];
+
+    // A: paused when the host dies.
+    let mut w = World::new(&access, Impair::default(), 0x8501, MigrationConfig::default());
+    w.set_pause_policy(&policy);
+    // Past the policy's `min_running_s` (5 s) since the start.
+    w.run_until(6_000);
+    w.host_pause_ctl(PauseCtl::Pause { name: "host".into() });
+    w.run_until(7_000);
+    w.kill(0);
+    w.run_until(16_000);
+    let winner = w.host_seat().expect("a new host");
+    assert_ne!(winner, 0);
+    let mut digests: BTreeMap<u64, (u16, (bool, u64))> = BTreeMap::new();
+    let mut frozen_on = None;
+    for (id, p) in w.alive() {
+        let events: Vec<MigrationEvent> = p.events.iter().map(|(_, e)| *e).collect();
+        let resumed = resuming_tick(&events).expect("the match resumed");
+        assert!(
+            p.stepped.last().is_some_and(|t| *t > resumed + 60),
+            "process {id} kept stepping after the re-host"
+        );
+        let ledger = p.seat.pause_ledger().expect("policy set");
+        let PausePhase::Paused { pause } = &ledger.phase else {
+            panic!("process {id} is not paused after the re-host: {:?}", ledger.phase);
+        };
+        let last = *p.stepped.last().expect("stepped");
+        assert_eq!(
+            pause.paused_ticks,
+            last - pause.since_ctl + 1,
+            "process {id}: one charge per frame stepped, none for the election"
+        );
+        let first_frozen = p.pause.iter().find(|(_, (ran, _))| !ran).map(|(t, _)| *t);
+        assert!(first_frozen.is_some());
+        assert!(
+            frozen_on.is_none_or(|f| Some(f) == first_frozen),
+            "one agreed pause step"
+        );
+        frozen_on = first_frozen;
+        assert!(
+            p.pause
+                .range(first_frozen.unwrap_or(0)..)
+                .all(|(_, (ran, _))| !ran),
+            "process {id} ran while paused"
+        );
+        for (tick, row) in &p.pause {
+            match digests.get(tick) {
+                Some((other, theirs)) => {
+                    assert_eq!(row, theirs, "processes {id} and {other} differ on tick {tick}")
+                }
+                None => {
+                    digests.insert(*tick, (*id, *row));
+                }
+            }
+        }
+    }
+    w.assert_in_step();
+
+    // B: the host dies in the resume countdown; the countdown restarts in full on the new host.
+    let mut w = World::new(&access, Impair::default(), 0x8502, MigrationConfig::default());
+    w.set_pause_policy(&policy);
+    w.run_until(6_000);
+    w.host_pause_ctl(PauseCtl::Pause { name: "host".into() });
+    w.run_until(7_000);
+    w.host_pause_ctl(PauseCtl::Resume);
+    w.run_until(8_000);
+    let interrupted = w.alive().all(|(_, p)| {
+        p.seat
+            .pause_ledger()
+            .is_some_and(|l| matches!(l.phase, PausePhase::Countdown { .. }))
+    });
+    assert!(interrupted, "the countdown runs when the host dies");
+    w.kill(0);
+    w.run_until(20_000);
+    for (id, p) in w.alive() {
+        let events: Vec<MigrationEvent> = p.events.iter().map(|(_, e)| *e).collect();
+        let resumed = resuming_tick(&events).expect("the match resumed");
+        let restart = p
+            .pause
+            .range(resumed..)
+            .find(|(_, (ran, _))| *ran)
+            .map(|(t, _)| *t)
+            .expect("the world restarted");
+        assert_eq!(
+            restart,
+            resumed + resume_ticks,
+            "process {id}: the interrupted countdown restarts in full on the new host"
+        );
+        assert!(
+            p.pause.range(..resumed).filter(|(_, (ran, _))| !ran).count() > 0,
+            "process {id} was frozen before the re-host"
+        );
+    }
+    w.assert_in_step();
 }

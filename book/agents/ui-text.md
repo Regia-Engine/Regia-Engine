@@ -23,6 +23,9 @@ font fallback). This page covers the edge cases it handles, what the shaped resu
   zero-width space is a break opportunity.
 - **Color edits.** Changing a span's `color` recolors the shaped glyphs on the next frame without reshaping.
   Before, a color edit did not show until something else forced a reshape.
+- **Mobile sub-pixel snapping.** `TextSystem::subpixel_positioning` defaults to `false` on Android and `true` on
+  desktop. When `false`, baselines are rounded and every glyph's `x_bin`/`y_bin` are snapped to `SubpixelBin::Zero`
+  at the nearest integer pen position, reducing atlas cache keys (`subpixel_bins == 1` for non-empty text).
 
 ## What a shaped text reports
 
@@ -43,13 +46,16 @@ normalized), and `text_paragraphs` splits it the way `ShapedLine::paragraph` cou
 `ui.text_shape` is read-only (permission `read`).
 
 - `{ entity }`: a text node's current shape, the one on screen. `node` is an alias of `entity`.
-- `{ text, font_px?, width?, wrap?, overflow?, family?, bold? }`: shapes a string now, touching no node. `font_px`
-  defaults to 18 and `width` to unlimited (both in UI px, at most 512 and 16384). `wrap` is `word` (default),
-  `glyph` or `none`. `overflow` is `visible` (default), `clip`, `ellipsis` or `scale_to_fit`. `text` is at most
-  4096 characters.
+- `{ text, font_px?, width?, wrap?, overflow?, family?, bold?, subpixel_positioning? }`: shapes a string now,
+  touching no node. `font_px` defaults to 18 and `width` to unlimited (both in UI px, at most 512 and 16384).
+  `wrap` is `word` (default), `glyph` or `none`. `overflow` is `visible` (default), `clip`, `ellipsis` or
+  `scale_to_fit`. `subpixel_positioning` temporarily overrides `TextSystem::subpixel_positioning` for the probe
+  call without mutating live text nodes. `text` is at most 4096 characters.
 
 Result: `{ text, size: [w, h], lines: [{ text, rtl, width, baseline, glyphs, ellipsized }], glyphs, missing_glyphs,
-truncated, fonts, entity?, scale? }`. `fonts` lists the faces the glyphs came from, in first-use order.
+truncated, fonts, default_family, subpixel_positioning, subpixel_bins, entity?, scale? }`. `fonts` lists the faces
+the glyphs came from, in first-use order. `subpixel_bins` counts distinct `(x_bin, y_bin)` sub-pixel bins used
+(`1` for non-empty integer-snapped mobile text).
 
 Entity reports require the current content/locale digest written by the UI shaping pass. Hosts
 that attach `TextSystem::shape` results manually must run the public `regia_ui::text::shape_text`
@@ -57,6 +63,7 @@ system before querying the entity. The regular UI plugin runs that system each f
 
 ```json
 {"method": "ui.text_shape", "params": {"text": "Démarrer la partie", "width": 120, "wrap": "none", "overflow": "ellipsis"}}
+{"method": "ui.text_shape", "params": {"text": "Mobile label", "font_px": 17, "subpixel_positioning": false}}
 {"method": "ui.text_shape", "params": {"entity": 4294967321}}
 ```
 
@@ -76,6 +83,7 @@ face when `missing_glyphs` is 0.
 | `bad_overflow` | `overflow` is not `visible`, `clip`, `ellipsis` or `scale_to_fit` |
 | `bad_family` | `family` is not a non-empty string |
 | `bad_bold` | `bold` is not a boolean |
+| `bad_subpixel_positioning` | `subpixel_positioning` is not a boolean |
 | `bad_entity` | `entity` is not a node id |
 | `unknown_entity` | the entity does not exist |
 | `not_a_text` | the entity has no `Text` |

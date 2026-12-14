@@ -1,0 +1,15 @@
+(
+    format_version: 1,
+    asset: "textures/metal_rusted_orm.png",
+    origin: Generated(
+        generator: "regia_templates:texgen/metal_rusted",
+        seed: 24073,
+        params_hash: "b3:5009d1f5061bec603984753ee04f79d5b41ef74644825f41082249e54c9da24c",
+    ),
+    license: "CC0-1.0",
+    attribution_required: false,
+    attribution_text: None,
+    copyright_holder: Some("Sphenisca Regia LLC"),
+    created: "2026-12-02",
+    content_hash: "b3:2b733265ddba8eebe2575c99c123b0c875e259086e8994696507c85d0af46784",
+)

@@ -597,7 +597,8 @@ pub(super) struct SubsurfaceInputs<'a> {
     pub(super) view_proj: regia_core::glam::Mat4,
     pub(super) internal_w: u32,
     pub(super) internal_h: u32,
-    pub(super) pre_exposure: f32,
+    /// The color attachment's clear value (`FrameModes::clear_color`).
+    pub(super) clear_color: wgpu::Color,
     /// The blur's noise frame ([`super::temporal_noise_index`]): 0 without TAA.
     pub(super) noise_index: f32,
     pub(super) trims: bool,
@@ -638,7 +639,7 @@ pub(super) fn record_subsurface(
         view_proj,
         internal_w,
         internal_h,
-        pre_exposure,
+        clear_color,
         noise_index,
         trims,
         main_view,
@@ -693,7 +694,7 @@ pub(super) fn record_subsurface(
         let color_load = if load_color {
             wgpu::LoadOp::Load
         } else {
-            wgpu::LoadOp::Clear(super::forward_pass::forward_clear(pre_exposure))
+            wgpu::LoadOp::Clear(clear_color)
         };
         let mut pass = encoder.segmented_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("subsurface draws"),
@@ -717,7 +718,13 @@ pub(super) fn record_subsurface(
             timestamp_writes: None,
             ..Default::default()
         });
-        let mut tally = crate::frame_stats::DrawTally::with_texture_table(texture_table_group.as_ref());
+        let mut tally = crate::frame_stats::DrawTally::with_texture_table(texture_table_group.as_ref())
+            .recording_targets(
+                "subsurface_draws",
+                "opaque",
+                "hdr_color",
+                &["hdr_color", "subsurface_light", "subsurface_albedo", "depth"],
+            );
         tally.set_bind_group(&mut pass, 0, view_bg, &[]);
         pass.set_viewport(0.0, 0.0, internal_w as f32, internal_h as f32, 0.0, 1.0);
         pass.set_scissor_rect(
@@ -750,10 +757,19 @@ pub(super) fn record_subsurface(
                 missing_draw_entry(&entries.skips, "material", draw.material);
                 continue;
             };
-            tally.set_pipeline(&mut pass, pipeline);
+            tally.set_pipeline_named(
+                &mut pass,
+                pipeline,
+                if draw.cull_off {
+                    "subsurface_double_sided"
+                } else {
+                    "subsurface"
+                },
+            );
             tally.set_bind_group(&mut pass, 1, &object.bg, &[]);
             tally.set_bind_group(&mut pass, 2, &material.bg, material.offsets());
             mesh_binds.mesh(&mut pass, &mesh.vb, &mesh.ib);
+            tally.identify(|| super::forward_pass::draw_identity(draw));
             tally.draw_indexed(&mut pass, mesh.indices(), mesh.base_vertex, 0..1);
         }
         binds.add(mesh_binds.counts());

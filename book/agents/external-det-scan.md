@@ -8,7 +8,9 @@ cargo xtask det-scan --external /path/to/game --crate game-sim --crate game-phys
 ```
 
 Use Cargo **package names**, not folder names. Repeat `--crate` for every tick crate. Duplicate names
-are scanned once. Without `--external`, the existing Regia closure scan is unchanged.
+are scanned once. Without `--external`, the Regia closure scan runs: this text pass, then the typed
+pass of [The typed pass of `cargo xtask det-scan`](det-scan-typed.md), which lints rustc's typed tree.
+The external scan is the text pass alone, because it never runs Cargo in the game's tree.
 You can also run the built `xtask` executable directly; the external scan does not need a Regia
 checkout at runtime. A relative root is relative to the process working directory.
 
@@ -45,6 +47,7 @@ rule names and reasons for tools.
 |---|---|
 | `std_float_fn` | Platform float math, fusion, and min/max/clamp zero or NaN signs can change bits; includes function values. Use the deterministic math and float wrappers. |
 | `direct_libm` | Direct libm calls bypass the audited math boundary; only the selected math module is exempt. |
+| `math_bypass` | Strict code takes its transcendentals from the world's DetMath provider; in the math module's crate only the provider file and the math module itself call the pinned math module. |
 | `fast_math` | Fast intrinsics and algebraic methods permit reassociation or contraction, changing rounding. |
 | `f64_parse` | Parsing f64 before narrowing to f32 can round twice; parse the simulation's precision directly. |
 | `hash_iteration` | Hash container order can differ per process; use ordered containers or justify lookup-only use. |
@@ -58,6 +61,7 @@ rule names and reasons for tools.
 | `thread_spawn` | Thread/task scheduling can change update order; create workers outside the tick and merge results in a fixed order. |
 | `arch_cfg` | Architecture and CPU-feature branches can select different arithmetic; only reviewed equivalence boundaries may waive them. |
 | `float_sort` | partial_cmp sort comparators can panic on NaNs or give inconsistent ordering; use total_cmp with a defined NaN policy or an integer key. |
+| `platform_transcendental` | In a crate that opts in with `[package.metadata.det-scan] transcendentals = true` (code outside the closure whose results still reach the tick, such as bot steering): a std transcendental, whose bits come from the platform libm. Use the deterministic math. |
 | `allow_without_reason` | A waiver needs a nonempty reason so its safety can be reviewed. |
 <!-- det-scan-rules:end -->
 

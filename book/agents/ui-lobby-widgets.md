@@ -105,3 +105,12 @@ the default US English Fluent source: add it to the game's bundle, or translate 
 |---|---|
 | `no_game_widget` | The app, or the named node, has no such widget. |
 | `bad_entity`, `unknown_entity` | `entity` is not entity bits, or names no entity. |
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+ui.lobby_chat
+```

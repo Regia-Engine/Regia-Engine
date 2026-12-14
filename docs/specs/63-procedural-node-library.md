@@ -304,6 +304,7 @@ against 10 000 boxes ≤ 150 ms. Android aarch64: ≤ 4× desktop. Measured by `
 User-defined expression strings (an `attr.expr` node with a small expression language is a candidate for a later spec;
 `attr.math` chains cover the need today); image-based skeleton or mesh extraction; external point-cloud file import;
 saving data items to arbitrary files from a graph (the agent's `procgen.inspect` and the CLI cover inspection).
+Parked (O-SPECOUT, ADR-10625).
 
 ## 17. Provenance
 
@@ -397,7 +398,7 @@ octave's last cell, so its cost depends on point order; its output does not.
   point boxes against collider shapes; height fields and very large meshes by their bounds); `in.entities` mesh bounds;
   a tile-set asset for `wfc.solve` as a data table on its `tileset` input; `points.project` `attributes`, `list`,
   `color` and `tags` (attributes and color from point targets; tags from every target kind).
-- **Not built:** none of the gap-audit D node settings remain.
+- **Gap-audit D node settings:** every one is built; none remains open.
 - `graph_from` reads `sel` as an item-scope Asset or Name (`item.graph` or `graph`) on the items of the first input
   pin; the graphs it may name are listed in `graphs` so the host can capture them before the run.
 

@@ -815,3 +815,13 @@ fn the_server_caps_a_report_to_the_projects_window() {
         assert_eq!(relay.stats().reports, 1);
     }
 }
+
+/// SP-32 acceptance: a client report invokes `VoiceChatModeration::on_report` once on the server.
+#[test]
+fn on_report_is_called_once() {
+    let (reports, sink, reporter, talker) = report_round(1);
+    assert_eq!(reports.len(), 1, "on_report must be called exactly once");
+    assert_eq!(reports[0].reporter, reporter);
+    assert_eq!(reports[0].report.sender, talker);
+    assert_eq!(reports[0].report.packets, sink[0].packets);
+}

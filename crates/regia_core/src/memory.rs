@@ -29,6 +29,7 @@ mod alloc_failure;
 mod owners;
 mod reporting;
 mod tagging;
+mod trace;
 
 pub use alloc_failure::{
     AllocFailureHook, AllocFailureStats, alloc_failure_hook_set, alloc_failures, capturing_backtrace,
@@ -41,6 +42,11 @@ pub use owners::{
 };
 pub use reporting::ReportingAllocator;
 pub use tagging::TaggingAllocator;
+pub use trace::{
+    AllocationTrace, CallFrame, CallPath, FrameScope, MAX_FRAMES, MAX_PATH_DEPTH, MAX_TRACE_CAPACITY,
+    TraceConfig, TraceStatus, TracedAllocation, arm_trace, disarm_trace, frame, scoped_frame, trace_mark,
+    trace_snapshot, trace_status, untraced,
+};
 
 /// What part of the engine a heap allocation was made for.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -167,9 +173,23 @@ static INSTALLED: AtomicBool = AtomicBool::new(false);
 thread_local! {
     /// The running thread's subsystem, as its `u8` tag. Const-initialized with no destructor,
     /// so the allocator may read it at any time (including during thread teardown).
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static CURRENT: Cell<u8> = const { Cell::new(0) };
     /// The running thread's [`MemoryOwner`] row (0: none), set with [`enter_owner`]. Same rules as
     /// `CURRENT`.
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static CURRENT_OWNER: Cell<u8> = const { Cell::new(0) };
 }
 
@@ -257,6 +277,7 @@ fn record_resize(tag: u8, owner: u8, old: usize, new: usize) {
 pub struct MemoryScope {
     previous: u8,
     previous_owner: u8,
+    previous_depth: u8,
     _thread_bound: PhantomData<*const ()>,
 }
 
@@ -266,6 +287,7 @@ impl Drop for MemoryScope {
         let _ = CURRENT.try_with(|c| c.set(previous));
         let previous_owner = self.previous_owner;
         let _ = CURRENT_OWNER.try_with(|c| c.set(previous_owner));
+        trace::pop_to(self.previous_depth);
     }
 }
 
@@ -282,13 +304,20 @@ pub fn enter(subsystem: Subsystem) -> MemoryScope {
     enter_tagged(subsystem, if keep { owner } else { 0 })
 }
 
-/// Sets the thread's subsystem and owner row; the guard restores both.
+/// Sets the thread's subsystem and owner row and pushes the scope onto its call path (the owner
+/// when there is one, else the subsystem); the guard restores all three.
 fn enter_tagged(subsystem: Subsystem, owner: u8) -> MemoryScope {
     let previous = CURRENT.try_with(|c| c.replace(subsystem as u8)).unwrap_or(0);
     let previous_owner = CURRENT_OWNER.try_with(|c| c.replace(owner)).unwrap_or(0);
+    let entry = if owner == 0 {
+        trace::subsystem_entry(subsystem)
+    } else {
+        trace::owner_entry(owner)
+    };
     MemoryScope {
         previous,
         previous_owner,
+        previous_depth: trace::push(entry),
         _thread_bound: PhantomData,
     }
 }

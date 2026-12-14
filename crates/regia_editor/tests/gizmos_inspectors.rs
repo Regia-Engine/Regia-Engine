@@ -19,6 +19,7 @@ use regia_editor::{mm_panel, smart_object_panel};
 use regia_framework::camera::CameraPlugin;
 use regia_framework::camera::director::CameraHooks;
 use regia_framework::camera::driver::{CameraAssets, CameraDriver};
+#[cfg(not(target_os = "android"))]
 use regia_input::spacemouse::{FakeSpaceMouse, SpaceMousePlugin};
 use regia_scene::prelude::{EntityGuid, Name, Transform};
 use serde_json::{Value, json};
@@ -40,6 +41,7 @@ impl Client {
         });
         app.add_plugins(regia_agent::AgentPlugin);
         app.add_plugins(CameraPlugin);
+        #[cfg(not(target_os = "android"))]
         app.add_plugins(SpaceMousePlugin::with_backend(
             FakeSpaceMouse::default().backend(),
         ));
@@ -119,6 +121,7 @@ fn project(tag: &str) -> PathBuf {
 
 /// Spec 29 § 2.3: the editor lists the panes that read the SpaceMouse and their modes; `fly`
 /// switches the perspective panes to Fly; an injected deflection shows as `deflected`.
+#[cfg(not(target_os = "android"))]
 #[test]
 fn spacemouse_panes_list_their_modes_and_fly_switches() {
     let dir = project("gizmos-inspectors-spacemouse");

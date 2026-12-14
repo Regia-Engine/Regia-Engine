@@ -57,7 +57,7 @@ These appear in `refused`, in `HubLobbyBackend::last_error`, in `HubLinkState::E
 | `hub_key_mismatch` | The hub answered under another key than the pinned one (Noise IK); no session is allocated. |
 | `hub_handle_invalid`, `hub_handle_taken` | The handle is empty, too long (`handle_max_bytes`, 24) or has a control character; another session holds it (case-insensitive). |
 | `hub_session_cap`, `hub_lobby_cap` | The hub holds `session_cap` (1024) sessions or `lobby_cap` (256) lobbies. |
-| `hub_no_session` | A request before the hello, or after the session expired. |
+| `hub_no_session` | A request before the hello (`HubEvent::Refused` on `HubHost`), or a `HubServer` call for a member id with no session row (after `HubServer::disconnect` or `HubServer::expire`). |
 | `hub_presence_invalid` | `lobby` without a lobby, `in_game` without a confirmed session, `menu` while in a lobby. |
 | `hub_too_many_friends` | More than `friend_cap` (64) friends. |
 | `hub_invite_only`, `hub_friends_only` | Counted in `lobby.hub_status` `refused` only, never sent to the joiner: a private lobby without a matching, unexpired invite token; a friends-only lobby whose owner does not list the joiner's player key and no invite bound to that key, or a joiner with no player key (its hello carried no proof: refused, fail closed; ADR-8633). Friends are player keys, never handles. The joiner is answered `lobby_not_found`, as for a missing id, so nobody can probe which private lobbies exist (KI-NT-046, ADR-10069). |
@@ -95,3 +95,49 @@ the game must reconnect its session explicitly after an address changes.
 
 Codec generation 2 (ADR-10378) adds `hub_needs_wire_v2` and `hub_not_ready` to this `refused` map.
 See [Delegated hub sessions](net-delegated-sessions.md). The handshake protocol stays 1.
+
+## Join refusal contract
+
+`HubServer::join` returns the following complete state-core refusal vocabulary.
+Checks run in table order; a retry into the same lobby succeeds and returns the
+room again. Joining a different lobby while already in one is refused before the
+target is looked up.
+
+| Code | When |
+|---|---|
+| `hub_no_session` | No session row exists for this member id. `HubServer::join` does not check idle time; a session row disappears only on `HubServer::disconnect` (for example after `PeerLeft` once any dormant grace ends) or `HubServer::expire` (default `idle_ms`, 30 s, or unrecoverable outbox overflow). A link that dropped inside `resume_grace_ms` keeps its session alive on `HubHost`; resuming the link or reconnecting under the same player key keeps that session and `join` returns the normal lobby result. |
+| `already_in_lobby` | The member is in a different lobby. Leave it before joining another. |
+| `lobby_not_found` | The id is missing, or a private/friends-only lobby does not admit this member. Invalid, expired, spent, or another member's invite does not grant access. Visibility is checked before capacity, so closing or filling a hidden room does not change this answer. |
+| `lobby_full` | An accessible lobby is full or its joinable flag is false. |
+
+On `HubHost`, a peer that already has a session receives `HubEvent::Reply` for
+`HubRequest::Join`, carrying `already_in_lobby`, `lobby_not_found`, or `lobby_full`
+on refusal. A pre-hello `HubRequest::Join` from a peer with no session never calls
+`HubServer::join` and never emits `HubEvent::Reply`: `HubHost` counts `hub_no_session`
+in `refused` and sends `HubEvent::Refused { code: "hub_no_session" }`. When
+`HubLobbyBackend` receives `HubEvent::Refused` before `Welcome`, it disconnects
+(`HubLinkState::Ended("hub_no_session")`), completes any pending join with
+`LobbyEvent::Entered` carrying `lobby_unavailable`, and records `hub_no_session` in
+`HubLobbyBackend::last_error`. A backend join is asynchronous: inspect both the
+entered event and `HubLobbyBackend::last_error`; a returned request id means the
+request was queued. Link setup, admission throttling, and agent parameter validation
+can fail before the core join runs; their codes are listed above and on
+[Lobbies (agents)](net-lobbies.md).
+
+`hub_invite_only` and `hub_friends_only` remain operator refusal counters in
+`lobby.hub_status`, not join replies (ADR-10069). Keep operator reports behind the
+operator's access boundary. The collapsed reply prevents the error-code existence
+oracle (a refusal that would tell a hidden lobby from a missing one); it makes no timing or traffic-analysis guarantee.
+
+Verification: `cargo test -p regia_net --no-default-features --test lobby_join_error_codes`
+and `cargo test -p regia_net --no-default-features --lib join_does_not_tell_a_missing_lobby_from_a_closed_one`.
+The named acceptance test `lobby_join_error_codes_are_documented` checks the four
+core codes, lowercase code grammar, hidden rooms before and after closure, operator
+counters, successful same-room retry, and the guide contract. Accompanying tests in
+`lobby_join_error_codes` pin `HubServer::join` session-row semantics (idle before
+`HubServer::expire`, removed by `disconnect`/`expire`, preserved on player-key
+reconnect), `HubHost` dormant-grace retention, `HubHost` pre-hello `Join` returning
+`HubEvent::Refused { code: "hub_no_session" }` without a `HubEvent::Reply`, and
+`HubLobbyBackend` turning a pre-`Welcome` `Refused` into `lobby_unavailable` on the
+entered event with `last_error == Some("hub_no_session")`. Existing invite,
+friends-only, and capacity tests cover authorized access and invite expiry.

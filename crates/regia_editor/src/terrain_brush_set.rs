@@ -8,11 +8,18 @@
 //! allowlist. This module reads and writes the same [`TerrainTool`] fields the
 //! sliders write. Everything is a plain function over the `World`, so tests drive it without a
 //! display.
+//!
+//! The brush source (shape, image stamp or world-aligned pattern), the pen pressure response and
+//! the Flatten options of the same section are fields of this method too (ADR-13638).
 
 use regia_agent::protocol::{INVALID_PARAMS, RpcError};
 use regia_agent::schema::{MethodSchema, ParamSchema, Permission};
 use regia_ecs::prelude::*;
 use regia_terrain::brush::BrushFalloff;
+use regia_terrain::brush::source::{
+    BrushSourceKind, FlattenDirection, MAX_PATTERN_SCALE, MAX_TERRACE_STEP, MAX_TILING, MIN_PATTERN_SCALE,
+    MaskChannel,
+};
 use regia_terrain::{BrushMode, BrushShape, MAX_PAINT_DENSITY};
 use serde_json::{Value, json};
 
@@ -60,7 +67,9 @@ fn strength(tool: &TerrainTool) -> f32 {
     }
 }
 
-/// The brush's state: `{ shape, size, length, strength, strength_kind, falloff, curve }`.
+/// The brush's state: `{ shape, size, length, strength, strength_kind, falloff, curve, source,
+/// image, channel, rotation, tiling, pattern_scale, pressure_size, pressure_strength,
+/// pen_pressure, flatten_direction, flatten_slope, terrace_step }`.
 #[must_use]
 pub fn state(world: &World) -> Value {
     let fresh;
@@ -87,6 +96,18 @@ pub fn state(world: &World) -> Value {
         "strength_kind": kind,
         "falloff": tool.brush.hardness,
         "curve": curve,
+        "source": tool.source.kind.name(),
+        "image": tool.source_image.as_ref().map(|p| p.to_string_lossy().into_owned()),
+        "channel": tool.source_channel.name(),
+        "rotation": tool.source.rotation_deg,
+        "tiling": tool.source.tiling,
+        "pattern_scale": tool.source.pattern_scale,
+        "pressure_size": tool.pressure.size,
+        "pressure_strength": tool.pressure.strength,
+        "pen_pressure": tool.pen_pressure,
+        "flatten_direction": tool.flatten.direction.name(),
+        "flatten_slope": tool.flatten.slope,
+        "terrace_step": tool.flatten.terrace_step,
     })
 }
 
@@ -113,6 +134,189 @@ fn number(params: &Value, name: &str, reason: &str, lo: f32, hi: f32) -> Result<
         .filter(|n| n.is_finite() && (lo..=hi).contains(n))
         .ok_or_else(|| refuse(reason, format!("`{name}` is a number from {lo} to {hi}")))?;
     Ok(Some(n))
+}
+
+/// A boolean parameter, or the lowercase reason it was refused.
+fn flag(params: &Value, name: &str, reason: &str) -> Result<Option<bool>, RpcError> {
+    params
+        .get(name)
+        .map(|v| {
+            v.as_bool()
+                .ok_or_else(|| refuse(reason, format!("`{name}` is true or false")))
+        })
+        .transpose()
+}
+
+/// A name parameter read by `from_name`, or the lowercase reason it was refused.
+fn named<T>(
+    params: &Value,
+    name: &str,
+    reason: &str,
+    names: &str,
+    from_name: impl Fn(&str) -> Option<T>,
+) -> Result<Option<T>, RpcError> {
+    params
+        .get(name)
+        .map(|v| {
+            v.as_str()
+                .and_then(&from_name)
+                .ok_or_else(|| refuse(reason, format!("`{name}` is {names}")))
+        })
+        .transpose()
+}
+
+/// The brush source, pressure and Flatten fields of one call, validated and not yet written.
+struct SourceEdits {
+    kind: Option<BrushSourceKind>,
+    /// `Some(None)` clears the image; `Some(Some(..))` is the path and the mask read from it.
+    image: Option<Option<(std::path::PathBuf, regia_terrain::brush::source::StampMask)>>,
+    channel: Option<MaskChannel>,
+    rotation: Option<f32>,
+    tiling: Option<f32>,
+    pattern_scale: Option<f32>,
+    pressure_size: Option<bool>,
+    pressure_strength: Option<bool>,
+    /// `Some(None)` clears the held pen pressure.
+    pen_pressure: Option<Option<f32>>,
+    flatten_direction: Option<FlattenDirection>,
+    flatten_slope: Option<bool>,
+    terrace_step: Option<f32>,
+}
+
+fn source_edits(world: &World, params: &Value) -> Result<SourceEdits, RpcError> {
+    let kind = named(
+        params,
+        "source",
+        "terrain_brush_bad_source",
+        "shape, image or pattern",
+        BrushSourceKind::from_name,
+    )?;
+    let channel = named(
+        params,
+        "channel",
+        "terrain_brush_bad_channel",
+        "luminance, red, green, blue or alpha",
+        MaskChannel::from_name,
+    )?;
+    let (held_image, held_channel) = {
+        let tool = world.resource::<TerrainTool>();
+        (tool.source_image.clone(), tool.source_channel)
+    };
+    // A new image, or a new channel of the held one, is read now so a bad file refuses the call.
+    let read_channel = channel.unwrap_or(held_channel);
+    let image = match params.get("image") {
+        None => match (channel, held_image) {
+            (Some(c), Some(path)) if c != held_channel => Some(Some(read_mask(path, c)?)),
+            _ => None,
+        },
+        Some(Value::Null) => Some(None),
+        Some(Value::String(text)) => {
+            let path = crate::agent_ext::document_request_path(world, "image", text)?;
+            Some(Some(read_mask(path, read_channel)?))
+        }
+        Some(_) => {
+            return Err(refuse(
+                "terrain_brush_bad_image",
+                "`image` is a path to an image file, or null to clear it".into(),
+            ));
+        }
+    };
+    let pen_pressure = match params.get("pen_pressure") {
+        None => None,
+        Some(Value::Null) => Some(None),
+        Some(_) => Some(number(
+            params,
+            "pen_pressure",
+            "terrain_brush_bad_pen_pressure",
+            0.0,
+            1.0,
+        )?),
+    };
+    Ok(SourceEdits {
+        kind,
+        image,
+        channel,
+        rotation: number(params, "rotation", "terrain_brush_bad_rotation", -360.0, 360.0)?,
+        tiling: number(params, "tiling", "terrain_brush_bad_tiling", 1.0, MAX_TILING)?,
+        pattern_scale: number(
+            params,
+            "pattern_scale",
+            "terrain_brush_bad_pattern_scale",
+            MIN_PATTERN_SCALE,
+            MAX_PATTERN_SCALE,
+        )?,
+        pressure_size: flag(params, "pressure_size", "terrain_brush_bad_pressure")?,
+        pressure_strength: flag(params, "pressure_strength", "terrain_brush_bad_pressure")?,
+        pen_pressure,
+        flatten_direction: named(
+            params,
+            "flatten_direction",
+            "terrain_brush_bad_flatten_direction",
+            "both, raise_only or lower_only",
+            FlattenDirection::from_name,
+        )?,
+        flatten_slope: flag(params, "flatten_slope", "terrain_brush_bad_flatten_slope")?,
+        terrace_step: number(
+            params,
+            "terrace_step",
+            "terrain_brush_bad_terrace_step",
+            0.0,
+            MAX_TERRACE_STEP,
+        )?,
+    })
+}
+
+fn read_mask(
+    path: std::path::PathBuf,
+    channel: MaskChannel,
+) -> Result<(std::path::PathBuf, regia_terrain::brush::source::StampMask), RpcError> {
+    let mask = crate::terrain_tool::load_stamp_mask(&path, channel)
+        .map_err(|e| refuse("terrain_brush_bad_image", format!("`image` cannot be read: {e}")))?;
+    Ok((path, mask))
+}
+
+fn apply_source_edits(tool: &mut TerrainTool, edits: SourceEdits) {
+    if let Some(kind) = edits.kind {
+        tool.source.kind = kind;
+    }
+    if let Some(c) = edits.channel {
+        tool.source_channel = c;
+    }
+    match edits.image {
+        Some(Some((path, mask))) => {
+            tool.source.mask = Some(mask);
+            tool.source_image = Some(path);
+        }
+        Some(None) => tool.clear_source_image(),
+        None => {}
+    }
+    if let Some(v) = edits.rotation {
+        tool.source.rotation_deg = v;
+    }
+    if let Some(v) = edits.tiling {
+        tool.source.tiling = v;
+    }
+    if let Some(v) = edits.pattern_scale {
+        tool.source.pattern_scale = v;
+    }
+    if let Some(v) = edits.pressure_size {
+        tool.pressure.size = v;
+    }
+    if let Some(v) = edits.pressure_strength {
+        tool.pressure.strength = v;
+    }
+    if let Some(v) = edits.pen_pressure {
+        tool.set_pen_pressure(v);
+    }
+    if let Some(v) = edits.flatten_direction {
+        tool.flatten.direction = v;
+    }
+    if let Some(v) = edits.flatten_slope {
+        tool.flatten.slope = v;
+    }
+    if let Some(v) = edits.terrace_step {
+        tool.flatten.terrace_step = v;
+    }
 }
 
 fn handler(world: &mut World, params: &Value) -> Result<Value, RpcError> {
@@ -147,7 +351,9 @@ fn handler(world: &mut World, params: &Value) -> Result<Value, RpcError> {
             "a circle brush has no `length`: only a rectangle brush does".into(),
         ));
     }
+    let edits = source_edits(world, params)?;
     let mut tool = world.resource_mut::<TerrainTool>();
+    apply_source_edits(&mut tool, edits);
     match &mut tool.brush.shape {
         BrushShape::Circle { radius } => {
             if let Some(s) = size {
@@ -193,7 +399,8 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
             name: "editor.terrain_brush_set",
             tool: "terrain_brush_set",
             description: "The Terrain panel's Brush section: reads the brush the next stroke uses and optionally \
-                sets its size, strength, falloff and falloff curve, as the sliders do.",
+                sets its size, strength, falloff and falloff curve, the brush source (an image stamp or a \
+                world-aligned pattern), the pen pressure response and the Flatten options, as the panel does.",
             params: &[
                 ParamSchema {
                     name: "size",
@@ -226,8 +433,85 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                     required: false,
                     description: "Falloff curve: smooth, linear, sphere or tip.",
                 },
+                ParamSchema {
+                    name: "source",
+                    kind: "string",
+                    required: false,
+                    description: "Brush source: shape (the plain shape), image (a stamp that follows the brush) \
+                        or pattern (a tiling image fixed to world space). Needs an `image` to mask the stroke.",
+                },
+                ParamSchema {
+                    name: "image",
+                    kind: "string|null",
+                    required: false,
+                    description: "Image file read as the source mask (downscaled to 1024 texels), under the \
+                        project or the temp directory; null clears it.",
+                },
+                ParamSchema {
+                    name: "channel",
+                    kind: "string",
+                    required: false,
+                    description: "Image channel read as the mask: luminance, red, green, blue or alpha.",
+                },
+                ParamSchema {
+                    name: "rotation",
+                    kind: "number",
+                    required: false,
+                    description: "Mask rotation in degrees, -360 to 360.",
+                },
+                ParamSchema {
+                    name: "tiling",
+                    kind: "number",
+                    required: false,
+                    description: "Image stamp repeats across the brush, 1 to 16.",
+                },
+                ParamSchema {
+                    name: "pattern_scale",
+                    kind: "number",
+                    required: false,
+                    description: "Meters one pattern repeat covers, 0.01 to 65536.",
+                },
+                ParamSchema {
+                    name: "pressure_size",
+                    kind: "boolean",
+                    required: false,
+                    description: "Pen pressure scales the brush size.",
+                },
+                ParamSchema {
+                    name: "pressure_strength",
+                    kind: "boolean",
+                    required: false,
+                    description: "Pen pressure scales the brush strength.",
+                },
+                ParamSchema {
+                    name: "pen_pressure",
+                    kind: "number|null",
+                    required: false,
+                    description: "The pen pressure the next stroke uses, 0 to 1, as a tablet reports it; null \
+                        means no pen (full size and strength).",
+                },
+                ParamSchema {
+                    name: "flatten_direction",
+                    kind: "string",
+                    required: false,
+                    description: "Flatten moves samples both ways, raise_only or lower_only.",
+                },
+                ParamSchema {
+                    name: "flatten_slope",
+                    kind: "boolean",
+                    required: false,
+                    description: "Flatten to the slope under the stroke start instead of a level plane.",
+                },
+                ParamSchema {
+                    name: "terrace_step",
+                    kind: "number",
+                    required: false,
+                    description: "Flatten in terraces this many meters apart, 0 (off) to 10000.",
+                },
             ],
-            result: "{ shape, size, length, strength, strength_kind, falloff, curve }",
+            result: "{ shape, size, length, strength, strength_kind, falloff, curve, source, image, channel, \
+                rotation, tiling, pattern_scale, pressure_size, pressure_strength, pen_pressure, \
+                flatten_direction, flatten_slope, terrace_step }",
             mutating: true,
             permission: Permission::EditScene,
         },
@@ -323,5 +607,118 @@ mod tests {
             assert_eq!(err.data.as_ref().and_then(|d| d["reason"].as_str()), Some(reason));
             assert_eq!(state(&world), before, "{params}");
         }
+    }
+
+    /// WLD-04 / WLD-09: the brush source, pen pressure and Flatten options read back and write
+    /// the fields the panel writes; a bad image or value refuses the whole call.
+    #[test]
+    fn wld04_wld09_source_pressure_and_flatten_fields_read_and_write() {
+        let mut extension = regia_agent::extension::AgentExtension::default();
+        for (schema, handler) in methods() {
+            extension.register(schema, handler);
+        }
+        let (_, handler) = extension
+            .method("editor.terrain_brush_set")
+            .expect("registered method");
+        let dir = regia_test_utils::unique_temp_dir("terrain-brush-set-source");
+        let mut world = World::new();
+        world.insert_resource(crate::agent_ext::EditorProject {
+            root: Some(dir.clone()),
+        });
+        // Red bright on the left texel, green bright on the right one.
+        let png = dir.join("stamp.png");
+        image::RgbaImage::from_raw(2, 1, vec![255, 0, 0, 255, 0, 255, 0, 255])
+            .expect("pixels")
+            .save(&png)
+            .expect("png");
+        let read = state(&world);
+        assert_eq!(read["source"], "shape");
+        assert_eq!(read["image"], Value::Null);
+        assert_eq!(read["pen_pressure"], Value::Null);
+        assert_eq!(read["flatten_direction"], "both");
+
+        let out = handler(
+            &mut world,
+            &json!({
+                "source": "image", "image": "stamp.png", "channel": "red", "rotation": 90.0,
+                "tiling": 2.0, "pattern_scale": 16.0, "pressure_size": true, "pen_pressure": 0.4,
+                "flatten_direction": "raise_only", "flatten_slope": true, "terrace_step": 0.5,
+            }),
+        )
+        .expect("set");
+        assert_eq!(out["source"], "image");
+        assert_eq!(out["channel"], "red");
+        assert_eq!(out["rotation"], json!(90.0));
+        assert_eq!(out["tiling"], json!(2.0));
+        assert_eq!(out["pattern_scale"], json!(16.0));
+        assert_eq!(out["pressure_size"], true);
+        assert_eq!(out["pressure_strength"], false);
+        assert_eq!(out["flatten_direction"], "raise_only");
+        assert_eq!(out["flatten_slope"], true);
+        assert_eq!(out["terrace_step"], json!(0.5));
+        assert!(
+            out["image"].as_str().is_some_and(|p| p.ends_with("stamp.png")),
+            "{out}"
+        );
+        {
+            let tool = world.resource::<TerrainTool>();
+            assert!(tool.source.is_masked());
+            let mask = tool.source.mask.as_ref().expect("mask");
+            assert_eq!(mask.size(), (2, 1));
+            assert_eq!(tool.pen_pressure, Some(0.4));
+            assert!(tool.flatten.is_active());
+        }
+        let red_left = |world: &World| {
+            let mask = world.resource::<TerrainTool>().source.mask.clone().expect("mask");
+            mask.sample(regia_core::math::Vec2::new(0.25, 0.5), false)
+        };
+        assert!((red_left(&world) - 1.0).abs() < 1e-4);
+        // A new channel re-reads the held image.
+        handler(&mut world, &json!({ "channel": "green" })).expect("channel");
+        assert!(red_left(&world) < 1e-4, "green is dark on the left texel");
+
+        // Refusals change nothing, the image included.
+        let before = state(&world);
+        for (params, reason) in [
+            (
+                json!({ "source": "brush", "size": 3.0 }),
+                "terrain_brush_bad_source",
+            ),
+            (
+                json!({ "image": "missing.png", "size": 3.0 }),
+                "terrain_brush_bad_image",
+            ),
+            (json!({ "image": 5, "size": 3.0 }), "terrain_brush_bad_image"),
+            (json!({ "channel": "cyan" }), "terrain_brush_bad_channel"),
+            (json!({ "tiling": 0.5 }), "terrain_brush_bad_tiling"),
+            (json!({ "pattern_scale": 0.0 }), "terrain_brush_bad_pattern_scale"),
+            (json!({ "rotation": 720.0 }), "terrain_brush_bad_rotation"),
+            (json!({ "pressure_size": "yes" }), "terrain_brush_bad_pressure"),
+            (json!({ "pen_pressure": 1.5 }), "terrain_brush_bad_pen_pressure"),
+            (
+                json!({ "flatten_direction": "up" }),
+                "terrain_brush_bad_flatten_direction",
+            ),
+            (json!({ "flatten_slope": 1 }), "terrain_brush_bad_flatten_slope"),
+            (json!({ "terrace_step": -1.0 }), "terrain_brush_bad_terrace_step"),
+        ] {
+            let err = handler(&mut world, &params).expect_err("refused");
+            assert_eq!(
+                err.data.as_ref().and_then(|d| d["reason"].as_str()),
+                Some(reason),
+                "{params}"
+            );
+            assert_eq!(state(&world), before, "{params}");
+        }
+        let err = handler(&mut world, &json!({ "image": "/etc/hostname" })).expect_err("outside");
+        assert_eq!(err.code, INVALID_PARAMS);
+        assert_eq!(state(&world), before);
+
+        // Null clears the image and the pen.
+        let out = handler(&mut world, &json!({ "image": null, "pen_pressure": null })).expect("clear");
+        assert_eq!(out["image"], Value::Null);
+        assert_eq!(out["pen_pressure"], Value::Null);
+        assert!(!world.resource::<TerrainTool>().source.is_masked());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -575,6 +575,197 @@ fn data_tables_export_and_import_csv_json_and_ron_with_undo() {
     assert_eq!(ron_in["data"]["row_type"], "Weapon");
 }
 
+/// A data table remembers the file it was imported from (ADR-13148). After the file is edited the panel
+/// reports the source changed; Re-import replaces the rows from it as one entry of the shared undo history,
+/// keeping the row type and the schema checks, and one undo restores the rows. A re-import that would add a
+/// schema error is refused, changes nothing and keeps the link; a table never imported has no source.
+#[test]
+fn reimport_replaces_rows_from_the_edited_source_as_one_undo_step() {
+    let dir = project("tables-panel-data-reimport");
+    let mut world = world_with(&dir);
+    world.insert_resource(crate::command::UndoStack::new());
+    with_loaded_table(&mut world);
+    let shared = |world: &World| world.resource::<crate::command::UndoStack>().undo_depth();
+    call(&mut world, "editor.tables_panel_open", json!({ "path": PATH })).expect("open");
+    let opened = call(&mut world, "editor.tables_panel_get", json!({})).expect("get");
+    assert_eq!(
+        opened["data"]["source"],
+        Value::Null,
+        "a table never imported has no source"
+    );
+    let e = call(&mut world, "editor.tables_panel_reimport", json!({})).expect_err("no source");
+    assert_eq!(reason(&e), "tables_panel_no_source", "{e:?}");
+
+    edit(&mut world, json!({ "op": "remove_row", "key": "odd" })).expect("remove odd");
+    call(
+        &mut world,
+        "editor.tables_panel_export",
+        json!({ "path": "sheets/weapons.csv" }),
+    )
+    .expect("export");
+    let source = dir.join("assets/sheets/weapons.csv");
+    let csv = std::fs::read_to_string(&source).expect("csv");
+    call(
+        &mut world,
+        "editor.tables_panel_import",
+        json!({ "path": "sheets/weapons.csv" }),
+    )
+    .expect("import");
+    let linked = call(&mut world, "editor.tables_panel_get", json!({})).expect("get");
+    assert_eq!(
+        linked["data"]["source"]["format"], "csv",
+        "{}",
+        linked["data"]["source"]
+    );
+    assert_eq!(linked["data"]["source"]["changed"], false);
+    assert_eq!(linked["data"]["source"]["missing"], false);
+    assert!(
+        linked["data"]["source"]["file"]
+            .as_str()
+            .is_some_and(|f| f.ends_with("weapons.csv")),
+        "{}",
+        linked["data"]["source"]
+    );
+
+    // The spreadsheet is edited outside the editor: a new row and a changed damage.
+    std::fs::write(
+        &source,
+        format!("{}smg,9,Pistol,smg,,\r\n", csv.replace("rifle,30,", "rifle,33,")),
+    )
+    .expect("edit source");
+    let stale = call(&mut world, "editor.tables_panel_get", json!({})).expect("get");
+    assert_eq!(
+        stale["data"]["source"]["changed"], true,
+        "the edited file is noticed"
+    );
+    let before_rows = stale["data"]["rows"].clone();
+    let depth = shared(&world);
+    let done = call(&mut world, "editor.tables_panel_reimport", json!({})).expect("reimport");
+    assert_eq!(done["imported"], true);
+    assert_eq!(done["format"], "csv");
+    assert_eq!(done["rows"], 3);
+    assert_eq!(shared(&world), depth + 1, "one entry on the shared undo history");
+    let after = call(&mut world, "editor.tables_panel_get", json!({})).expect("get");
+    assert_eq!(keys(&after), ["rifle", "pistol", "smg"]);
+    assert_eq!(cell(&after, "rifle", "damage")["ron"], "33");
+    assert_eq!(after["data"]["row_type"], "Weapon", "the row type is kept");
+    assert_eq!(
+        cell(&after, "smg", "label")["ron"],
+        "\"smg\"",
+        "a text column stays a string"
+    );
+    assert_eq!(
+        after["data"]["source"]["changed"], false,
+        "the re-import read the current file"
+    );
+    assert_eq!(after["data"]["dirty"], true);
+    call(&mut world, "editor.tables_panel_undo", json!({})).expect("undo");
+    let undone = call(&mut world, "editor.tables_panel_get", json!({})).expect("get");
+    assert_eq!(undone["data"]["rows"], before_rows, "one undo restores the rows");
+    assert_eq!(shared(&world), depth);
+
+    // A source edit the row struct rejects: refused, nothing changes, the link stays.
+    std::fs::write(&source, "key,damage,kind,label\r\nrifle,lots,Rifle,Rifle\r\n").expect("bad edit");
+    let e = call(
+        &mut world,
+        "editor.tables_panel_reimport",
+        json!({ "tab": "data" }),
+    )
+    .expect_err("refused");
+    assert!(!reason(&e).is_empty(), "{e:?}");
+    let kept = call(&mut world, "editor.tables_panel_get", json!({})).expect("get");
+    assert_eq!(
+        kept["data"]["rows"], before_rows,
+        "a refused re-import changes nothing"
+    );
+    assert_eq!(shared(&world), depth);
+    assert_eq!(kept["data"]["source"]["changed"], true, "the link is kept");
+
+    // A source that is gone is reported missing, and re-importing it is a file error.
+    std::fs::remove_file(&source).expect("remove source");
+    let gone = call(&mut world, "editor.tables_panel_get", json!({})).expect("get");
+    assert_eq!(gone["data"]["source"]["missing"], true);
+    let e = call(&mut world, "editor.tables_panel_reimport", json!({})).expect_err("missing");
+    assert_eq!(reason(&e), "tables_panel_file_not_found", "{e:?}");
+
+    // The link belongs to the table: closing and opening it again in the session keeps it.
+    std::fs::write(&source, &csv).expect("restore source");
+    call(&mut world, "editor.tables_panel_open", json!({ "path": PATH })).expect("reopen");
+    let reopened = call(&mut world, "editor.tables_panel_get", json!({})).expect("get");
+    assert_eq!(reopened["data"]["source"]["format"], "csv");
+}
+
+/// The Re-import button is focusable and a key press runs it; the panel offers it when the source changed.
+#[test]
+fn the_reimport_button_is_operable_from_the_keyboard() {
+    let dir = project("tables-panel-reimport-keys");
+    let mut world = world_with(&dir);
+    with_loaded_table(&mut world);
+    call(&mut world, "editor.tables_panel_open", json!({ "path": PATH })).expect("open");
+    edit(&mut world, json!({ "op": "remove_row", "key": "odd" })).expect("remove odd");
+    call(
+        &mut world,
+        "editor.tables_panel_export",
+        json!({ "path": "out/keys.json" }),
+    )
+    .expect("export");
+    call(
+        &mut world,
+        "editor.tables_panel_import",
+        json!({ "path": "out/keys.json" }),
+    )
+    .expect("import");
+    let file = dir.join("assets/out/keys.json");
+    let text = std::fs::read_to_string(&file).expect("json");
+    std::fs::write(&file, text.replace("\"rifle\"", "\"carbine\"")).expect("edit");
+    let ctx = egui::Context::default();
+    let frame = |world: &mut World, events: Vec<egui::Event>| {
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1400.0, 900.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(raw, |ui| tables_panel(ui, world));
+        output.textures_delta.clear();
+    };
+    frame(&mut world, Vec::new());
+    frame(&mut world, Vec::new());
+    assert_eq!(
+        ctx.data_mut(|d| d.get_temp::<bool>(egui::Id::new("tables-exchange-test-source-changed"))),
+        Some(true),
+        "the panel offers the re-import"
+    );
+    let id = ctx
+        .data_mut(|d| d.get_temp::<egui::Id>(egui::Id::new("tables-exchange-test-reimport")))
+        .expect("button id");
+    ctx.memory_mut(|m| m.request_focus(id));
+    frame(&mut world, Vec::new());
+    for pressed in [true, false] {
+        frame(
+            &mut world,
+            vec![egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+    }
+    frame(&mut world, Vec::new());
+    let panel = world.resource::<TablesPanel>();
+    assert!(panel.error.is_none(), "{:?}", panel.error);
+    let data = panel.data.as_ref().expect("open");
+    assert!(
+        data.raw.rows.iter().any(|r| r.key == "carbine"),
+        "the keyboard ran Re-import"
+    );
+    assert_eq!(data.undo_depth(), 3, "the remove, the import and the re-import");
+}
+
 /// The Exchange row's buttons are focusable and a key press runs them: Export… with the keyboard writes the
 /// file, Import… reads it back as an undo step.
 #[test]

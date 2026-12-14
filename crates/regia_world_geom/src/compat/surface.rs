@@ -1,8 +1,4 @@
 // SPDX-License-Identifier: MPL-2.0
-// Portions copied from Direct Order 27 (ir-content/src/surface.rs, commit e6c84ba6d, tag regia-absorb-2), ADR-8012.
-// Lines 1-571 (368 kernel, 370-571 its nine tests), mark: as-is (Stage A: unchanged).
-// Edits: module paths, doc comments (DO27 file names dropped, missing docs added), float max through
-// `regia_detsim::float::det_max` (ADR-8166; the operands are non-negative lengths, so the bits are std's).
 
 //! T3: the one "what is under me / over me" query.
 //!
@@ -38,7 +34,7 @@ use crate::compat::mesh::{
 };
 use crate::compat::sampler::{FloorSample, FloorSurface, TerrainSampler};
 
-/// Most spans one column holds. The Cinder Steps plans five levels.
+/// Most spans one column holds (five stacked levels and their lids fit with room to spare).
 pub const MAX_SPANS: usize = 12;
 /// Most ceilings read in one column.
 const MAX_CEILINGS: usize = 16;
@@ -191,18 +187,35 @@ pub fn column(
     x: f32,
     z: f32,
 ) -> Column {
+    let Some(mesh) = mesh.filter(|m| !m.is_empty()) else {
+        return Column::single(Span {
+            floor: outdoor_sample(terrain, x, z),
+            ceiling: None,
+        });
+    };
+    column_from(terrain, x, z, mesh.near(x, z), mesh.support_near(x, z))
+}
+
+/// The column at `(x, z)` of the terrain and a non-empty mesh, given the mesh triangles that can
+/// matter there (`near`, read for lids) and the support floors that can (`support`), each in
+/// ascending triangle order. [`column`] passes its cell index's buckets; any superset of the
+/// triangles under the point, in the same order, answers the same column.
+pub(crate) fn column_from<'t>(
+    terrain: Option<&TerrainSampler>,
+    x: f32,
+    z: f32,
+    near: impl Iterator<Item = &'t TunnelTriangle>,
+    support: impl Iterator<Item = &'t TunnelTriangle>,
+) -> Column {
     let outdoor = outdoor_sample(terrain, x, z);
     let open = Span {
         floor: outdoor,
         ceiling: None,
     };
-    let Some(mesh) = mesh.filter(|m| !m.is_empty()) else {
-        return Column::single(open);
-    };
     // The lids over this XZ, in triangle order.
     let mut lids = [0.0f32; MAX_CEILINGS];
     let mut lid_count = 0usize;
-    for tri in mesh.near(x, z) {
+    for tri in near {
         if tri.kind != TunnelFaceKind::Ceiling || lid_count >= MAX_CEILINGS {
             continue;
         }
@@ -227,7 +240,7 @@ pub fn column(
     };
     // An open mesh floor under the terrain cuts it: the trench floor is the ground there.
     let mut cut = false;
-    for tri in mesh.support_near(x, z) {
+    for tri in support {
         let Some((y, normal)) = intersect_floor_xz(tri, x, z) else {
             continue;
         };
@@ -329,19 +342,24 @@ pub fn ceiling_over(
 }
 
 /// The floor triangles of `triangles` that carry bodies, in triangle order: every floor that is
-/// not trim. A floor triangle is trim when it is a narrow strip (under [`TRIM_WIDTH_M`] across in
-/// plan) and, at its centre and at three points inside it, another floor that is not trim lies
-/// within [`TRIM_M`] of it, and at one of them the two are not the same height. Triangles are
-/// judged in order and a trimmed one no longer counts for the ones after it, so two strips cannot
-/// trim each other away.
-pub(crate) fn support_floors(triangles: &[TunnelTriangle], index: &TriIndex) -> Vec<TunnelTriangle> {
+/// not trim. A floor triangle is trim when it is a narrow strip (under `trim_width_m` across in
+/// plan; the mesh's own build passes [`TRIM_WIDTH_M`]) and, at its centre and at three points inside
+/// it, another floor that is not trim lies within `trim_m` ([`TRIM_M`]) of it, and at one of them
+/// the two are not the same height. Triangles are judged in order and a trimmed one no longer counts
+/// for the ones after it, so two strips cannot trim each other away.
+pub(crate) fn support_floors(
+    triangles: &[TunnelTriangle],
+    index: &TriIndex,
+    trim_m: f32,
+    trim_width_m: f32,
+) -> Vec<TunnelTriangle> {
     let mut trimmed = vec![false; triangles.len()];
     let all: Vec<u32> = (0..triangles.len() as u32).collect();
     for (i, tri) in triangles.iter().enumerate() {
         if tri.kind != TunnelFaceKind::Floor {
             continue;
         }
-        if !narrow_in_plan(tri) {
+        if !narrow_in_plan(tri, trim_width_m) {
             continue;
         }
         let cx = (tri.a[0] + tri.b[0] + tri.c[0]) / 3.0;
@@ -367,7 +385,7 @@ pub(crate) fn support_floors(triangles: &[TunnelTriangle], index: &TriIndex) -> 
                     continue;
                 };
                 let gap = (own - y).abs();
-                if gap <= TRIM_M {
+                if gap <= trim_m {
                     near = true;
                     if gap > EPS_M {
                         differs = true;
@@ -389,9 +407,9 @@ pub(crate) fn support_floors(triangles: &[TunnelTriangle], index: &TriIndex) -> 
         .collect()
 }
 
-/// True when the triangle is a strip under [`TRIM_WIDTH_M`] across in plan: its height over its
-/// longest side (twice its area over that side's length), compared squared so no root is taken.
-fn narrow_in_plan(tri: &TunnelTriangle) -> bool {
+/// True when the triangle is a strip under `width` across in plan: its height over its longest side
+/// (twice its area over that side's length), compared squared so no root is taken.
+fn narrow_in_plan(tri: &TunnelTriangle, width: f32) -> bool {
     let (ax, az) = (tri.a[0], tri.a[2]);
     let (bx, bz) = (tri.b[0], tri.b[2]);
     let (cx, cz) = (tri.c[0], tri.c[2]);
@@ -401,14 +419,15 @@ fn narrow_in_plan(tri: &TunnelTriangle) -> bool {
         det_max(side2(ax, az, bx, bz), side2(bx, bz, cx, cz)),
         side2(cx, cz, ax, az),
     );
-    doubled_area * doubled_area < TRIM_WIDTH_M * TRIM_WIDTH_M * longest2
+    doubled_area * doubled_area < width * width * longest2
 }
 
-/// Put every support-floor vertex that is up to [`WELD_M`] proud of `terrain` onto it.
-pub(crate) fn weld_to_terrain(support: &mut [TunnelTriangle], terrain: &TerrainSampler) {
+/// Put every support-floor vertex that is up to `weld_m` ([`WELD_M`] for the mesh's own build) proud
+/// of `terrain` onto it.
+pub(crate) fn weld_to_terrain(support: &mut [TunnelTriangle], terrain: &TerrainSampler, weld_m: f32) {
     let weld = |v: &mut [f32; 3]| {
         let ground = terrain.height_at_world(v[0], v[2]);
-        if v[1] > ground && v[1] - ground <= WELD_M {
+        if v[1] > ground && v[1] - ground <= weld_m {
             v[1] = ground;
         }
     };

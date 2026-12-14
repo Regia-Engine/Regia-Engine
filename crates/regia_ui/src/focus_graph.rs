@@ -30,7 +30,8 @@ use regia_app::prelude::*;
 use regia_ecs::ecs::system::SystemParam;
 
 use crate::focus::{
-    DefaultFocus, FocusState, Focusable, NavDirection, NavLinks, UiInputMode, in_scope, nav_score, set_focus,
+    DefaultFocus, FocusMode, FocusState, Focusable, NavDirection, NavLinks, UiInputMode, in_scope, nav_score,
+    set_focus,
 };
 use crate::interaction::{UiEvent, UiEventKind};
 use crate::node::{ComputedNode, Disabled, Focused};
@@ -905,11 +906,17 @@ pub struct NavWorld<'w, 's> {
     defaults: Query<'w, 's, Entity, With<DefaultFocus>>,
     memory: Option<Res<'w, FocusMemory>>,
     disabled_subtrees: Query<'w, 's, (), With<crate::node::DisabledSubtree>>,
+    modes: Query<'w, 's, &'static FocusMode>,
 }
 
 impl NavWorld<'_, '_> {
     pub(crate) fn subtree_disabled(&self, entity: Entity) -> bool {
         crate::node::subtree_disabled(entity, &self.parents, &self.disabled_subtrees)
+    }
+
+    /// `Click` and `None` are not navigation destinations. A missing [`FocusMode`] still is.
+    fn mode_allows_nav(&self, entity: Entity) -> bool {
+        !matches!(self.modes.get(entity), Ok(FocusMode::Click | FocusMode::None))
     }
 
     /// The graph of `focusables` inside `scope` (all of them when `None`).
@@ -918,7 +925,7 @@ impl NavWorld<'_, '_> {
         NavGraph::new(collect_inputs(
             focusables
                 .iter()
-                .filter(|(entity, ..)| !self.subtree_disabled(*entity))
+                .filter(|(entity, ..)| !self.subtree_disabled(*entity) && self.mode_allows_nav(*entity))
                 .map(|(e, c, f)| (e, c.rect, f.nav, self.tab_indices.get(e).ok().map(|t| t.0))),
             |e| self.parents.get(e).ok().map(|p| p.0),
             |e| self.groups.get(e).ok().map(|(g, c)| (*g, c.map(|c| c.rect))),

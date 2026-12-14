@@ -12,13 +12,15 @@ The capability is always present in a build with the agent. There is no marker t
 { "method": "viewer.capabilities", "params": {} }
 ```
 
-Answers the shader families, the material kinds, the fixed pipeline count, the lookup atlas size and the
-environment format version. It touches no GPU.
+Answers the shader families, the material kinds, the fixed pipeline count, the lookup atlas size, the
+16 KB material uniform buffer cap (`max_uniform_buffer_bytes`) and the environment format version. It
+touches no GPU.
 
 ## `viewer.render_still`
 
-Renders the stand-in piece (a stud with a bezel, a post, a ring of beads and one round cut stone) on a
-headless device and answers its hash, adapter, sample count, pipeline count and counters.
+Renders the stand-in piece (a stud with a bezel, a post, a ring of beads and one round cut stone) — or
+a cooked product package when `package` is given — on a headless device and answers its hash, adapter,
+sample count, pipeline count and counters.
 
 Requires `play` and is mutating because optional `path` writes a PNG (ADR-4760).
 A read-only token is refused even when `path` is omitted; the default profile permits it.
@@ -33,7 +35,7 @@ A read-only token is refused even when `path` is omitted; the default profile pe
       "metal": { "kind": "metal", "base_color": [1.0, 0.77, 0.34], "roughness": 0.14 },
       "stone": { "kind": "gem", "tint": [0.2, 0.3, 0.9], "ior": 1.77, "sparkle": 0.6 }
     },
-    "view": { "tilt_deg": 10.0, "turn_deg": 0.0, "distance_mm": 36.0 },
+    "view": { "tilt_deg": 10.0, "turn_deg": 0.0, "distance_mm": 36.0, "zoom": 1.5, "pan_mm": [1.0, 0.0] },
     "exposure": 1.0,
     "contact_shadow": 0.4,
     "path": "stills/stud.png"
@@ -43,10 +45,16 @@ A read-only token is refused even when `path` is omitted; the default profile pe
 
 - Every parameter is optional. `width` and `height` default to 512 and may be at most 4096, or the device's largest texture when that is
   smaller (`viewer_render_failed`).
-- `materials.metal` replaces the metal parts, `materials.stone` the stone. A material is an object with a
+- `package` renders a cooked product package directory (output-root rule) instead of the stand-in stud,
+  applying `picks` (`{ group: label | [labels] }`), CPU-blended morph targets, `bone_scale`, and the
+  recipe's `view_range`. The result includes `shown_view` (and `clamped_params` when any kit parameter
+  was clamped to its declared range).
+- `materials.metal` replaces the metal parts, `materials.stone` the stone (stand-in mode). A material is an object with a
   `kind` (`metal`, `anodized`, `gem`, `opal`, `cabochon`, `frosted`) and that kind's fields, which are the
   fields of the `regia_viewer` params structs; an `anodized` material takes `color` or `lut`, a list of
   cos(theta) colors.
+- `view` accepts `tilt_deg`, `turn_deg`, `distance_mm`, `zoom` (positive, default `1.0`) and `pan_mm`
+  (`[x, y]` in mm; pan is only applied when `zoom > 1.0`, and is forced to `[0, 0]` at `zoom <= 1.0`).
 - `contact_shadow` is the shadow's opacity, a number from 0 to 1 (anything else is `viewer_bad_value`, before a
   device is made). Without it there is no shadow.
 - `env` is a `.renv` file to light with instead of the default studio.
@@ -62,7 +70,8 @@ always equals `pipelines`. Compare hashes to prove a change moved no pixel.
 { "method": "viewer.env_info", "params": { "path": "studio.renv" } }
 ```
 
-Answers `{ ok: true, format_version, face_size, mips, bytes }`, or `{ ok: false, error, bytes }` for a file that
+Answers `{ ok: true, format_version, face_size, mips, bytes, studio_budget_bytes, within_studio_budget }`
+(where `studio_budget_bytes` is 1,500,000 bytes), or `{ ok: false, error, bytes }` for a file that
 fails to parse. The format is [`docs/formats/viewer-env.md`](../../docs/formats/viewer-env.md).
 
 ## Errors
@@ -72,12 +81,13 @@ All refusals are `F0002` with `data.reason`, except a machine without an adapter
 | `data.reason` | When |
 |---|---|
 | `viewer_bad_size` | `width` or `height` is not a whole number from 1 to 4096. |
-| `viewer_bad_value` | A parameter has the wrong type or is not finite, or `contact_shadow` is outside 0 to 1. |
+| `viewer_bad_value` | A parameter has the wrong type or is not finite, or `contact_shadow` is outside 0 to 1, or `zoom <= 0`, or `picks` is invalid. |
 | `viewer_unknown_field` | A field no version of the method knows. |
 | `viewer_bad_material` | A material without a `kind`, or with an unknown one. |
+| `viewer_bad_package` | The `package` directory cannot be opened, fails verification, or cannot plan. |
 | `viewer_bad_env` | The `env` file fails to parse; the message says why. |
 | `viewer_env_unreadable` | The `env` or `path` file cannot be read. |
-| `viewer_render_failed` | The renderer refused a value or the read-back failed. |
+| `viewer_render_failed` | The renderer refused a value (including exceeding the 16 KB material uniform cap) or the read-back failed. |
 | `viewer_write_failed` | The PNG cannot be written. |
 | `viewer_no_adapter` | No GPU adapter (`F0003`). Install the lavapipe driver on a headless machine. |
 | `path_outside_project` | A path breaks the output-root rule. |
@@ -91,7 +101,7 @@ cannot hold fails in native tests too) and a `ViewerRenderer` on it.
 | Call | What it does |
 |---|---|
 | `upload_mesh`, `remove_mesh` | A `ViewerMeshData`: position, normal, uv and facet number per vertex, in millimeters. |
-| `create_material`, `set_material`, `remove_material` | A material slot. `set_material` writes one uniform block and builds nothing. |
+| `create_material`, `set_material`, `remove_material` | A material slot. `create_material` returns `Err(ViewerError::MaterialBufferFull)` when allocating another slot would exceed `MAX_UNIFORM_BUFFER_BYTES` (16 KB, WebGL2 minimum). `set_material` writes one uniform block and builds nothing. |
 | `add_lut` | One row of the lookup atlas, for an anodize film's cos(theta) table. |
 | `set_look_texture` | `look_tex0` or `look_tex1` for a look's own noise or sparkle table. |
 | `add_draw`, `set_draw_material`, `set_draw_mesh`, `set_draw_transforms`, `remove_draw` | One mesh under one material at one or more transforms. Many transforms are one draw call. A mirrored transform is drawn with the other winding. |

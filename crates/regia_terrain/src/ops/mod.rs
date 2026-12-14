@@ -327,3 +327,9 @@ pub fn changed_rect(frame: &GridFrame, before: &[f32], after: &[f32]) -> Option<
     }
     rect
 }
+
+// Offline grid comparison, resampling and pad ranking (ADR-12145).
+pub mod tools;
+
+// Open rough-walled tube mesh generator (ADR-12145).
+pub mod tube;

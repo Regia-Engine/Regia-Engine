@@ -476,7 +476,14 @@ pub(crate) fn with_stable_sub_ids<T, E>(
     };
     let before_bytes = std::fs::read(&meta_path).unwrap_or_default();
     let parent = before.id;
-    let table = SubAssetIds::from_entries(parent, &before.sub_assets);
+    let mut table = SubAssetIds::from_entries(parent, &before.sub_assets);
+    // Preserved ids carried on `meshes` entries restore a previously-renamed mesh's id when
+    // un-skipped without overriding any live `sub_assets` entry (ADR-10191).
+    for (path, id) in crate::gltf_settings::preserved_mesh_sub_ids(before.settings.as_deref()) {
+        if table.get(&path).is_none() {
+            table.insert(path, id);
+        }
+    }
     let first = with_ids(table.clone(), &mut cook)?;
     let Some(after) = read_meta().filter(|m| m.id == parent) else {
         return Ok(first);

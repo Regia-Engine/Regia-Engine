@@ -164,3 +164,57 @@ fn real_jobs_hold_and_restore_the_shot_clock_on_completion_and_cancel() {
         }
     }
 }
+
+// `ShotPlayer::seek` leaves a playing non-looping list on its last frame until `advance`
+// stops it. Resume must put that clock back where `start` paused it.
+#[test]
+fn resume_keeps_a_playing_shot_list_parked_on_its_last_frame() {
+    for state in [MovieState::Done, MovieState::Cancelled, MovieState::Failed] {
+        let mut world = World::new();
+        let mut shots = shot_player(true);
+        // Kept as `Option` so the assertion below can call `list.as_ref()`, the same comparison
+        // as the other playback tests. `ShotSequence` itself has no `as_ref`.
+        let list = shots.sequence().cloned();
+        let duration = list.as_ref().expect("list").duration();
+        shots.seek(duration);
+        assert!(shots.is_playing());
+        assert!(shots.is_finished());
+        assert!(!shots.is_looping());
+        assert_eq!(shots.time(), duration);
+        // `start` records the playing bit, then pauses in place.
+        shots.pause();
+        world.insert_resource(shots);
+        let run = RenderMovieJob {
+            job: 1,
+            job_text: String::new(),
+            settings: small(Some(4)),
+            state: MovieState::Running,
+            frame: 0,
+            frames: 4,
+            first_hash: None,
+            manifest: None,
+            error: None,
+            snapshot: None,
+            resume_shots: true,
+            cancel: CancelToken::new(),
+            cancel_sent: false,
+            reported: None,
+        };
+        publish_row(&mut world, &run);
+        world.insert_resource(run.clone());
+        if state == MovieState::Failed {
+            tick(&mut world);
+        } else {
+            end(&mut world, RenderMovieJob { state, ..run });
+        }
+        let shots = world.resource::<ShotPlayer>();
+        assert_eq!(
+            shots.time(),
+            duration,
+            "{state:?}: resume must keep a playing list parked on its last frame"
+        );
+        assert!(shots.is_playing(), "{state:?}");
+        assert_eq!(shots.sequence(), list.as_ref());
+        assert!(!world.resource::<RenderMovieJob>().resume_shots);
+    }
+}

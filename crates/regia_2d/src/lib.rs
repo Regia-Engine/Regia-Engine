@@ -28,11 +28,13 @@ pub mod atlas;
 pub mod autotile;
 pub mod batch;
 pub mod camera;
+pub mod frame_clip;
 pub mod grid;
 mod plugin;
 pub mod render;
 pub mod sprite;
 pub mod stamp;
+pub mod tile_data;
 pub mod tilemap;
 pub mod tilepatterns;
 
@@ -46,6 +48,9 @@ pub use autotile::{
     CookedAutoTileSet, autotile_migration_sources, autotile_schema_fingerprint,
 };
 pub use camera::{Camera2dView, Letterbox, OrthoCamera, PixelPerfect, Rect2};
+pub use frame_clip::{
+    ClipFrame, SpriteClip, SpriteClipError, SpriteClipPlayer, play_sprite_clips, resolve_sprite_clips,
+};
 pub use plugin::{
     Frame2dStats, SPRITE_OVERLAY_ORDER, Sprite2dPlugin, SpritePass, SpritePassState, decode_atlas,
     decode_tilemap, extract_2d_frame, load_2d_assets, sprite_overlay,

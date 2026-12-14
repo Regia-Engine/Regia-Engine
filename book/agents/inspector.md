@@ -119,8 +119,29 @@ the undo stack or marks a document dirty, except adding a component.
   entity while the selection changes; the lock drops when the entity is despawned. Agent path:
   `editor.inspector_lock`.
 - **Pinned inspectors.** The ⧉ button (`Open pinned inspector`) opens a floating Inspector window locked to the
-  inspected entity, titled `Inspector: <name>`. Several may be open; each closes when its entity is despawned. The
-  windows float inside the editor window. Agent path: `editor.inspector_open_pinned`.
+  inspected entity, titled `Inspector: <name>`. Several may be open; each closes when its entity is despawned. When
+  floating windows are OS windows (**Edit ▸ Preferences ▸ Appearance ▸ Floating windows** `os`, the default on Linux
+  and Windows) each pinned Inspector opens as its own OS window, titled `Inspector: <name> - Regia Engine Editor`, that
+  can sit on another monitor; its close button closes the pinned Inspector. **Move into the editor window** at the
+  top of that window keeps it inside the editor window instead, and **Move to own window** at the top of an inside
+  window takes it out again (both are buttons, reachable with Tab). In single-window mode every pinned Inspector
+  floats inside the editor window. A pinned Inspector's OS window reopens where it last was, at its last size, after
+  it is closed or moved inside and out again (for the session). A new one opens wholly inside the editor window's
+  monitor; one left off every monitor (its monitor was unplugged) comes back onto the editor window's monitor, at its
+  size. The palette command **Move every pinned Inspector into the editor window**
+  (`view.pinned_inspectors_into_editor`) brings them all inside from the keyboard. Placement is view state: not on
+  the undo stack, not saved with the layout. Agent path: `editor.inspector_open_pinned` (`os_window`, `rect`).
+- **Compare two pinned inspectors** (INS-15, ADR-13690). When two or more pinned Inspector windows are open (inside
+  the editor window or as separate OS windows), toggling **Compare** on either window pairs them with aligned rows:
+  both windows show the union of the two entities' components (plus any free-form **Metadata**) in identical sorted
+  order with shared collapse/expand state, synchronized vertical scroll offsets, and synchronized row heights (each
+  row reserves the larger height of the two sides). A component present on only one entity draws aligned placeholder
+  rows (`—`) on the other side so every component after it stays lined up. Differing values are highlighted with
+  theme-token accent fills, left accent bars, and non-color markers (`≠`, `+`, `·`); **Differences only** hides
+  matching rows and sections. With three or more pinned Inspectors open, a partner selector lets you switch which
+  other pinned window is compared. Editing a field in either compared window writes one `SetProperty` entry onto the
+  editor's single global undo stack; comparison state itself is view state and never touches the undo stack. Agent
+  path: `editor.inspector_compare`.
 - **Add component.** **Add component…** opens a search box (focused) over every reflected component type, grouped
   by category (a type-level `@Category`, else the type's crate: `regia_render::…` is **Render**), recent picks first.
   Types already on every selected entity, or without a reflected `Default`, stay listed but grayed with the reason.
@@ -137,6 +158,11 @@ the undo stack or marks a document dirty, except adding a component.
 {"method": "editor.inspector_pin", "params": {"type": "PointLight", "path": "intensity", "on": true}}
 {"method": "editor.inspector_lock", "params": {"on": true, "entity": 4294967296}}
 {"method": "editor.inspector_open_pinned", "params": {"entity": 4294967296}}
+{"method": "editor.inspector_open_pinned", "params": {"entity": 4294967296, "os_window": false}}
+{"method": "editor.inspector_open_pinned", "params": {"entity": 4294967296, "rect": [40, 60, 420, 560]}}
+{"method": "editor.inspector_compare", "params": {"on": true}}
+{"method": "editor.inspector_compare", "params": {"left": 4294967296, "right": 4294967297, "diffs_only": true}}
+{"method": "editor.command", "params": {"run": "view.pinned_inspectors_into_editor"}}
 {"method": "editor.component_types", "params": {"query": "collid"}}
 ```
 
@@ -144,10 +170,25 @@ the undo stack or marks a document dirty, except adding a component.
   `filter: { search, modified_only }`.
 - `editor.inspector_pin` answers `{ type, path, pinned, changed, pins: [path] }` (`type` is the full type path).
 - `editor.inspector_lock` answers `{ locked, entity }`; without `entity` it locks on the selection's primary.
-- `editor.inspector_open_pinned` answers `{ entity, open, opened, windows: [entity] }`; `close: true` closes the
-  entity's window.
+- `editor.inspector_open_pinned` answers `{ entity, open, opened, os_window, os_mode, windows: [entity],
+  os_windows: [entity], rect: { x, y, width, height } | null }`; `close: true` closes the entity's window. `os_mode`
+  says whether floating windows are OS windows; `os_window` whether this entity's window is its own OS window, and
+  `os_windows` lists the windows that are. `os_window: false` keeps the window inside the editor window,
+  `os_window: true` takes it out again (it opens the window first when it is closed). `rect` (`[x, y, width,
+  height]`, points, the position relative to the editor window's top-left corner) places the entity's OS window: now
+  when it is open, else when it next opens; sizes below 160 x 120 are raised, and a place off every monitor comes
+  back onto the editor window's monitor. The answer's `rect` is where the OS window last was or was asked to go (same
+  units), `null` before either; it is kept for the session only.
 - `editor.component_types` answers `{ count, types: [{ type_path, name, category, addable, reason?, recent }] }`;
   `entities` (default: the selection) decides which types are grayed.
+- `editor.inspector_compare` compares two pinned Inspector windows with aligned component and field rows, or reads the
+  current comparison state when called with `{}`. Params (all optional): `on` (boolean), `left` (entity id), `right`
+  (entity id), `diffs_only` (boolean). Passing `left` and `right` opens their pinned Inspector windows when closed and
+  starts comparing them; `on: true` without entities pairs the first two open pinned windows; `on: false` stops
+  comparing (leaving the pinned windows open). Answers `{ comparing, left, right, diffs_only, difference_count,
+  row_count, sections: [{ component, name, presence, has_differences, collapsed, rows: [{ path, label, status,
+  differs, left, right, differing_lanes }] }] }`, where `presence` is `"both" | "only_left" | "only_right"` and
+  `status` is `"same" | "different" | "only_left" | "only_right"`. View state: not undoable.
 
 Errors carry a lowercase `data.reason`:
 
@@ -162,9 +203,15 @@ Errors carry a lowercase `data.reason`:
 | `nothing_selected` | `editor.inspector_lock { on: true }` with no `entity` and an empty selection. |
 | `entity_required` | `editor.inspector_open_pinned` without an `entity` id. |
 | `entity_gone` | The entity does not exist (`not_found`). |
+| `float_mode_mismatch` | `editor.inspector_open_pinned { os_window: true }` while floating windows are inside the editor window (single-window mode, or no runner that opens OS windows) (`invalid_params`). |
+| `bad_rect` | `editor.inspector_open_pinned { rect }` that is not four finite numbers with a width and height above 0 (`invalid_params`). |
+| `bad_entity` | `editor.inspector_compare` with a non-integer `left` or `right` (`invalid_params`). |
+| `same_entity` | `editor.inspector_compare` where `left` and `right` name the same entity (`invalid_params`). |
+| `need_two_pinned` | `editor.inspector_compare { on: true }` without two distinct entities and fewer than two open pinned Inspectors (`invalid_params`). |
+| `bad_param` | `editor.inspector_compare` with a non-boolean `on` or `diffs_only` (`invalid_params`). |
 
-Agent-parity rows: `inspector.lock`, `inspector.open_pinned`, `inspector.modified_only`, `inspector.pin_field`,
-`inspector.add_component`.
+Agent-parity rows: `inspector.lock`, `inspector.open_pinned`, `inspector.pinned_os_window`, `inspector.pinned_compare`,
+`inspector.modified_only`, `inspector.pin_field`, `inspector.add_component`.
 
 ### Tests
 
@@ -175,6 +222,20 @@ Agent-parity rows: `inspector.lock`, `inspector.open_pinned`, `inspector.modifie
 - `regia_editor --lib inspector::search`, `inspector::defaults`, `inspector::categories`, `inspector::pinned`: the
   matcher, the path sets, the baseline comparison, the grouping and the pins file.
 - `regia_editor --test inspector_panel_agent`: every method through the agent inbox.
+- `regia_editor --test inspector_pinned_os_windows`: a pinned Inspector as its own OS window through the headless
+  shell and egui's viewport output (title, app id, its own pass, moved inside and out, closed from its window and by
+  the runner, closed with its entity), one OS window each for several, and single-window mode keeping them inside
+  and refusing `os_window: true`; a window reopening where it was at its size (closed, and moved inside and out),
+  a new window fitted inside the editor's monitor and an open or remembered one brought back when its monitor is
+  unplugged, `rect` placing and moving a window (`bad_rect`), and the palette command bringing every one inside.
+- `regia_editor --lib inspector::pinned`: fitting into a monitor, the place memory (cascade, remember, rescue, the
+  cap of 64 closed places), `rect` and the palette command.
+- `regia_editor --lib inspector::compare`: quaternion sign-invariant equality, per-lane vector diffing, asymmetric
+  component and metadata alignment, partner switching and pruning on close/despawn, and `editor.inspector_compare`
+  error codes.
+- `regia_editor --test inspector_pinned_compare`: Compare toggle on pinned OS windows and single-window floating
+  windows, sub-pixel vertical row alignment across asymmetric components, theme-token difference highlights and
+  non-color markers, Differences only filtering, closing/despawning cleanup, and live edits with single-stack undo.
 
 ## Field tools: copy/paste, reset, conditions, toggles, raw view, lists (ADR-7773)
 
@@ -306,8 +367,8 @@ way against the current value; `after` in the answer is the number written:
 
 ### Linked vector components
 
-A `Vec2`, `Vec3` (and their `f64` forms) field has a chain toggle (spoken name `Link components (scale together)`,
-or `Unlink components` while linked). While linked, editing one axis scales the others by the same ratio (from zero,
+A `Vec2`, `Vec3` (and their `f64` forms) field has a chain toggle (spoken name `Link <field> components (scale together)`,
+or `Unlink <field> components` while linked, e.g. `Link scale components (scale together)`). While linked, editing one axis scales the others by the same ratio (from zero,
 they move by the same amount), which makes `Transform.scale` a uniform scale. The toggle is remembered per field
 (`Component.field`) in the user preference `inspector.linked_vectors` ([Editor preferences](editor-preferences.md));
 agents set it with `editor.prefs_set`.
@@ -317,7 +378,7 @@ agents set it with `editor.prefs_set`.
 | Attribute | On | Draws |
 |---|---|---|
 | `@Flags("a, b, c")` | an integer field | one checkbox per named bit (bit 0 first; an empty name skips a bit); spoken names `field: name` |
-| `@LayerMask("physics")` | an integer field | the bit-layer grid: a toggle cell per layer, named from the project's collision layers (`config/physics.ron`) for `physics`, numbered (`Layer 3`) for any other domain; the scene's `Layers` component draws it too |
+| `@LayerMask("physics")` | an integer field | the bit-layer grid: a toggle cell per layer, named from the project's collision layers (`config/physics.ron`) for `physics` and its render layer names (`config/render_layers.ron`, [Render layer names](render-layers.md)) for `render`, numbered (`Layer 3`) for any other domain or an unnamed bit; the scene's `Layers` component draws it too |
 | `@FilePicker("*.png;*.jpg")` | a `String` or `PathBuf` field | a browse button whose picker lists the project's matching files (hidden folders and `target` skipped, links not followed) with a search |
 | `@DirPicker` | a `String` or `PathBuf` field | the same for the project's folders |
 | `@Button("Bake")` | any field (usually `bake: ()`) | a button instead of the value; it runs the component action named after the field |
@@ -384,6 +445,13 @@ Every asset field (`@AssetFilter`) has, after its search picker:
   `<name>_unique.<extensions>` (then `_unique2`, ...) next to the open level when it is saved under `assets/`, else
   next to the asset, without the `.meta` (the copy gets its own asset id), and points the field at the copy. One undo
   step; undo points the field back and leaves the copy on disk.
+- **Embed a copy** (`Embed a copy of MeshSource.material in this entity`, on a mesh's material override naming a
+  standard `.material.ron`): stores a copy of the material's text inside the entity (its `EmbeddedAssets` component)
+  and sets the field to `embedded:<name>` (`rock.material.ron`, then `rock_2.material.ron`, ... while the entity
+  already holds the name). No file is written; the copy is saved with the level and no other entity or file uses it.
+  One undo step; undo removes the copy and points the field back. A field holding an embedded copy shows **embedded
+  copy** (spoken `rock.material.ron is a copy stored in this entity`) instead of the file buttons. The editor
+  viewport, `regia prepare` and the scene export read the copy from the entity.
 
 Entity reference fields (`Entity`) show the entity, an eyedropper **Pick** (`Eyedropper for Falloff.target`) and
 **Clear**. After **Pick**, the next entity picked in the viewport or the Outliner goes into the field as one undo step
@@ -402,8 +470,14 @@ checked against the field's filter as a drop is. Result `{ filter, before, after
 
 ### `editor.make_unique`
 
-`{ entity, component, path }` (the field's reflect path) → `{ from, to, value, undoable }`; `value` keeps the old
-value's form (with or without `assets/`).
+`{ entity, component, path, embed? }` (the field's reflect path) → `{ from, to, value, embedded, undoable }`; `value`
+keeps the old value's form (with or without `assets/`). With `embed: true` the copy is embedded in the entity (see
+**Embed a copy** above): `to` is the embedded name, `value` is `embedded:<name>` and `embedded` is `true`.
+
+```json
+{"method": "editor.make_unique",
+ "params": {"entity": 4294967301, "component": "MeshSource", "path": "material", "embed": true}}
+```
 
 ### `editor.asset_referencer_count`
 
@@ -420,6 +494,9 @@ value's form (with or without `assets/`).
 | `make_unique_no_project` | No project is open. |
 | `make_unique_missing` | The asset file is not in the project. |
 | `make_unique_io` | The copy could not be written. |
+| `make_unique_embedded` | The field already holds a copy embedded in the entity. |
+| `make_unique_embed_unsupported` | `embed` on a field that does not read embedded copies (only a mesh's material override does), or on an asset that is not a standard `.material.ron`. |
+| `make_unique_unreadable` | `embed` on a file that is not UTF-8 text. |
 
 `asset_field_unknown` and `asset_field_no_filter` are as for `editor.asset_field_choices`.
 
@@ -583,3 +660,98 @@ Tests (`regia_editor --lib inspector::inline_asset`): the material field expande
 undo step, level clean, Save all row, saved by Save all, undo dirty again, inline Save); make unique repointing in one
 undo step with undo and redo; both methods through the editor's method table with every refusal, saved by
 `editor.save_all`; path and field-path rules.
+
+## Entity metadata (ADR-13349)
+
+The Inspector's last section, **Metadata (N)**, lists the entity's free-form metadata: typed key and value entries
+kept in its `EntityMetadata` component, saved with the level and readable from scripts (`e:metadata(key)`,
+`e:metadata_keys()`; see `lua-mods.md`). The component itself is not drawn as a component section.
+
+- Each row: the key (a text field; Enter or leaving it renames the entry), the type menu (`bool`, `int`, `float`,
+  `text`, `vec3`; changing it converts the value), the value editor (a checkbox, a number, a text field, or three
+  numbers), and **Remove**. Spoken names: `Metadata key weight`, `Type of metadata weight`, `Value of metadata weight`,
+  `X of metadata offset`, `Remove metadata weight`.
+- The last row adds an entry: a key field (empty picks a free `key`, `key_2`, ...), a type menu and **Add** (Enter in
+  the key field adds too). **Add** is off at 256 entries.
+- A refused edit shows its reason under the section.
+
+Every add, value change, type change, rename and removal is one undo step on the global undo stack; the first entry
+adds the component in the same step. Keys are 1 to 128 bytes, without control characters or leading or trailing
+spaces, and unique within the entity; a text value is at most 16 KiB; a number must be finite.
+
+### `editor.metadata_list`
+
+`{ entity }` → `{ count, entries: [{ key, type, value }] }`, in order. `value` is a boolean, a number, a string, or
+`[x, y, z]` for `vec3`. An entity without metadata gives `count: 0`.
+
+### `editor.metadata_set`
+
+```json
+{"method": "editor.metadata_set",
+ "params": {"entity": 4294967301, "key": "weight", "value": 3}}
+```
+
+`{ entity, key }` plus exactly one of:
+
+- `value` (with an optional `type`): sets the entry, appending a new key. Without `type` the JSON kind picks the type: a
+  boolean is `bool`, an integer `int`, another number `float`, a string `text`, a 3-number array `vec3`.
+- `type` alone: converts the existing entry's value (as the row's type menu does).
+- `rename`: a new key for the existing entry, keeping its value and place.
+
+Result `{ key, entry: { type, value }, previous, changed, undoable }`: `key` is the key after the edit, `previous` the
+value before (`null` for a new key), `changed` is `false` when the value was already equal (nothing written, no undo
+entry).
+
+### `editor.metadata_remove`
+
+`{ entity, key }` → `{ key, previous, undoable }`.
+
+| Code | When |
+|---|---|
+| `not_found` | The entity does not exist. |
+| `feed_owned` | The entity is owned by a live DCC feed; bake it to edit it. |
+| `metadata_key_invalid` | The key (or `rename`) is empty, longer than 128 bytes, has control characters, or leading or trailing spaces. |
+| `metadata_value_invalid` | The value does not fit its type, is a non-finite number, or is text longer than 16 KiB. |
+| `metadata_type_unknown` | `type` is not `bool`, `int`, `float`, `text` or `vec3`. |
+| `metadata_full` | A new key on an entity that already holds 256 entries. |
+| `metadata_missing` | `remove`, `rename` or a type conversion names a key the entity does not have. |
+| `metadata_key_taken` | `rename` to a key another entry has (the Inspector's add row refuses a key the entity already has the same way). |
+| `metadata_bad_params` | `metadata_set` with none, or more than one, of `value`, `type` alone and `rename`. |
+| `metadata_unavailable` | The component could not be added (its type is not registered). |
+
+### Tests
+
+- `regia_scene --lib entity_data`: key and value rules, conversions, free names, and
+  `metadata_and_embedded_copies_round_trip_through_a_level_file` (both components saved and loaded with a level).
+- `regia_editor --lib inspector::metadata`: `metadata_edits_are_one_undo_step_each_through_the_methods` (add,
+  change, type change, rename and remove through the methods, each one undo step, undo and redo restoring the entries,
+  and every refusal), `adding_a_taken_key_is_refused_and_keeps_the_old_value` (the add row never overwrites an
+  entry), `metadata_limits_refuse_without_changing_values_or_undo` (entry and text limits refuse without edits;
+  replacement at capacity remains undoable), and `the_metadata_section_names_every_control` (accessible names of
+  every row and add-row control).
+- `regia_editor --lib inspector::inline_asset`: `make_unique_embedded_keeps_the_copy_in_the_entity_as_one_undo_step`.
+- `regia_script_lua --test ecs`: `scripts_read_entity_metadata_by_key_and_list_its_keys`.
+- `regia_asset_pipeline --lib scene_export`: `an_embedded_material_exports_from_its_own_entity`.
+
+- `regia_editor --test entity_metadata_agent`: `metadata_dispatch_conditions_and_undo_use_the_same_component`
+  sends metadata edits through the real inbox dispatcher, checks reflected state with `play.wait_until` and
+  `play.expect`, and restores the entries through global undo and redo.
+
+- `regia_editor --lib mesh_source::tests::embedded_material_cache_resolves_textures_in_each_project_root`: identical
+  embedded documents in two project roots load their own texture pixels; repeated reads in one root reuse its cache.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+editor.asset_inline_set {"path": "<path>", "field": "<field>", "value": "<value>"}
+editor.asset_referencer_count {"path": "<path>"}
+editor.color_eyedropper
+editor.color_swatches
+editor.component_actions {"entity": 4294967301}
+editor.make_unique {"entity": 4294967301, "component": "<component>", "path": "<path>"}
+editor.metadata_list {"entity": 1.0}
+editor.metadata_remove {"entity": 1.0, "key": "<key>"}
+```

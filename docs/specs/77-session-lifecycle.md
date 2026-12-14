@@ -581,6 +581,7 @@ Loopback hub with simulated time.
 
 Lobbies, matchmaking, invites and parties (D6, using `JoinRequested` from `regia_steam`); host migration; travel that keeps the old level
 running while the new one loads; voice; spectator-only connections (a later spec; they would be a player kind without a character).
+Lobbies, matchmaking and invites are built since (spec 89, ADR-1877), and voice (spec 59, ADR-1911); the rest are parked (O-SPECOUT, ADR-10625).
 
 ## 18. Provenance
 

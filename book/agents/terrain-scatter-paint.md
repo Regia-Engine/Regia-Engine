@@ -165,3 +165,14 @@ A game loads the store with `load_scatter_paint(&scatter_paint_path(&map))`, or
 `terrain.scatter_stroke` with `wind: false` stores `PAINTED_FLAG_STILL` (flags bit 0) on every new
 instance, and the field draws that mesh's swaying material at rest. Omitting `wind` leaves the
 default `true`: flags stay 0 and the instance sways. The other flag bits stay 0. Spec 88.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+terrain.load_scatter_paint {"path": "maps/arena.scatterpaint.bin"}
+terrain.save_scatter_paint {"path": "maps/arena.level.ron"}
+terrain.scatter_paint
+```

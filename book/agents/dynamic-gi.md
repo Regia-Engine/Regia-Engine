@@ -382,3 +382,15 @@ after reading the lavapipe scores (`crates/regia_pt/tests/ssgi_quarter_gather.rs
 | `F0002` | `step` is missing, null, or not a non-negative integer. |
 | `F0003` | The app has no `RenderSettings` (no runtime renderer). |
 | `ssgi_gather_bad_step` | `step` is a non-negative integer other than 1, 2 or 4. |
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+render.get_dynamic_gi
+render.get_ssgi_gather
+render.set_dynamic_gi {"enabled": true, "tier": "low"}
+render.set_ssgi_gather {"step": 2}
+```

@@ -1,7 +1,17 @@
-# Session-summary performance gate (ADR-8429).
+# Session-summary and trace-capture performance gate (ADR-8429, ADR-11556).
 #
-# One default row per resolution class and tier. A map name that has no row of its own
-# uses that default. Operator files may add map rows; this shipped file has none.
+# Percentile definition (shared by summary mode and trace mode):
+#   Nearest-rank on the ascending sorted sample slice of length N:
+#     p_rank = pct / 100.0 * N   (snapped to round(p_rank) when within 1e-8)
+#     index  = clamp(ceil(p_rank) - 1, 0, N - 1)
+#     value  = sorted[index]
+#
+# Summary mode reads `[classes.<res>.<tier>.<map|default>]`. A map name without its own
+# row uses `default`; operator files may add per-map rows under any class/tier.
+# Trace mode (`--run` / `logs.perf_gate { run, thresholds }`) reads
+# `[trace_budgets.<tier>.<width_class>]` (`width_class`: "1080", "1440", "4k", or "default").
+# Old readers that inspect only `[classes]` ignore `[trace_budgets]`.
+#
 # Frame-time numbers are the class/tier defaults the gate was specified with.
 # Hitch, RSS and VRAM caps are settings (the brief requires them). They are loose
 # enough that a quiet 16.6 ms window is not a hitch and a missing memory sample is skipped.
@@ -122,3 +132,31 @@ gpu_ms_p50_max = 28.0
 hitches_per_minute_max = 30.0
 rss_peak_mb_max = 16384.0
 vram_peak_mb_max = 12288.0
+
+# Trace-capture budgets (`--run DIR --thresholds perf-gate.toml`, ADR-11556).
+# Keys per table: avg_ms_max, p50_ms_max, p95_ms_max, p99_ms_max (all optional).
+# Width classes: "1080" (<= 1920 px), "1440" (<= 2560 px), "4k" (> 2560 px), or "default".
+
+[trace_budgets.low."1080"]
+avg_ms_max = 6.0
+p99_ms_max = 8.0
+
+[trace_budgets.medium."1080"]
+avg_ms_max = 6.0
+p99_ms_max = 8.0
+
+[trace_budgets.high."1080"]
+avg_ms_max = 5.7
+p99_ms_max = 7.5
+
+[trace_budgets.high."1440"]
+avg_ms_max = 11.5
+p99_ms_max = 14.5
+
+[trace_budgets.ultra."4k"]
+avg_ms_max = 16.7
+p99_ms_max = 20.0
+
+[trace_budgets.max."4k"]
+avg_ms_max = 33.3
+p99_ms_max = 40.0

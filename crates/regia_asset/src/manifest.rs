@@ -108,6 +108,30 @@ fn manifest_lookup() -> &'static Mutex<ManifestLookup> {
     })
 }
 
+impl ManifestLookup {
+    /// At the cap, drop the least-recently-used indexes to make room for one more index.
+    /// Clearing the whole process-wide map instead (the old behaviour) dropped every
+    /// other live manifest's remembered misses and rebuilt them O(N) on their next
+    /// lookup, which landed between the two exact-count lookups of a test on another
+    /// thread.
+    fn evict_lru_to_cap(&mut self) {
+        if self.by_entries.len() < MAX_INDEXED_MANIFESTS {
+            return;
+        }
+        let mut lru: Vec<(u64, usize)> = self
+            .by_entries
+            .iter()
+            .map(|(&entries_ptr, index)| (index.last_used, entries_ptr))
+            .collect();
+        lru.sort_unstable();
+        let excess = self.by_entries.len() + 1 - MAX_INDEXED_MANIFESTS;
+        for (_, victim) in lru.into_iter().take(excess) {
+            self.by_entries.remove(&victim);
+            self.owners.retain(|_, owner| *owner != victim);
+        }
+    }
+}
+
 /// Most `entries` allocations the global path index keeps. A manifest is never told when it is
 /// dropped, so the index of every dropped manifest stayed until another manifest took its address;
 /// past this many the least-recently-used index is evicted (never the whole process-wide index —
@@ -317,23 +341,7 @@ impl AssetManifest {
         let mut lookup = manifest_lookup()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if lookup.by_entries.len() >= MAX_INDEXED_MANIFESTS {
-            // At the cap: evict the least-recently-used indexes. Clearing the whole
-            // process-wide index instead (the old behaviour) dropped every other live
-            // manifest's remembered misses, rebuilt them O(N) on their next lookup, and
-            // landed between the two exact-count lookups of a test on another thread.
-            let mut lru: Vec<(u64, usize)> = lookup
-                .by_entries
-                .iter()
-                .map(|(&entries_ptr, index)| (index.last_used, entries_ptr))
-                .collect();
-            lru.sort_unstable();
-            let excess = lookup.by_entries.len() + 1 - MAX_INDEXED_MANIFESTS;
-            for (_, victim) in lru.into_iter().take(excess) {
-                lookup.by_entries.remove(&victim);
-                lookup.owners.retain(|_, owner| *owner != victim);
-            }
-        }
+        lookup.evict_lru_to_cap();
         lookup.tick += 1;
         index.last_used = lookup.tick;
         if lookup.owners.len() >= 4 * MAX_INDEXED_MANIFESTS {
@@ -343,6 +351,14 @@ impl AssetManifest {
             } = &mut *lookup;
             owners.retain(|_, owner| by_entries.contains_key(owner));
         }
+        // A live `entries` allocation has exactly one owning manifest (empty `Vec`s share
+        // one dangling pointer, and dropping their owner entry only costs their next
+        // lookup a rebuild). Without this, a manifest that keeps moving — a
+        // `Vec<AssetManifest>` reallocating gives every element a new address with the
+        // same allocation — adds a permanent owner entry per address: the backstop
+        // retain above only drops owners whose index is gone, and a moved manifest's
+        // index stays live, so the map grew without bound.
+        lookup.owners.retain(|_, owner| *owner != ptr);
         if let Some(old) = lookup.owners.insert(addr, ptr)
             && old != ptr
         {
@@ -393,7 +409,9 @@ impl AssetManifest {
         if !path.is_file() {
             return Ok(None);
         }
-        let bytes = std::fs::read(path)?;
+        let read = std::fs::read(&path);
+        crate::access_trace::note_manifest(&path, &read);
+        let bytes = read?;
         Ok(Some(Self::from_postcard(&bytes)?))
     }
 }
@@ -572,37 +590,94 @@ mod tests {
         assert!(lookup.owners.len() <= 4 * MAX_INDEXED_MANIFESTS);
     }
 
-    /// Reaching `MAX_INDEXED_MANIFESTS` evicts the least-recently-used index;
-    /// it must not clear the whole process-wide index. The manifest touched last is still
-    /// indexed right after the cap is crossed; the old `clear()` wiped every index there and
-    /// rebuilt it O(N) on the next lookup, which landed between the two exact-count lookups
-    /// of a test on another thread.
+    /// A manifest that keeps moving — a new address each time, the same `entries` allocation —
+    /// must not grow the global owners map without bound. The backstop retain in
+    /// `rebuild_path_index` only drops owners whose index is gone, and a moved manifest's index
+    /// stays live, so every move used to add a permanent owner entry (a `Vec<AssetManifest>`
+    /// reallocating its storage does exactly this).
+    #[test]
+    fn fixrev4_asset_owners_k_moved_manifest_owner_entries_stay_bounded() {
+        let _index = index_filling_test();
+        let mut manifest = Box::new(AssetManifest {
+            entries: vec![entry("a")],
+        });
+        assert!(manifest.id_for_path("x").is_none());
+        // Move the manifest to a fresh address each round, keeping every old address
+        // occupied (what a growing `Vec<AssetManifest>` does while its storage moves).
+        let mut graves: Vec<Box<AssetManifest>> = Vec::new();
+        for _ in 0..(4 * MAX_INDEXED_MANIFESTS) {
+            let mut moved = Box::new(AssetManifest { entries: Vec::new() });
+            std::mem::swap(&mut *moved, &mut *manifest);
+            graves.push(manifest);
+            manifest = moved;
+            assert!(manifest.id_for_path("x").is_none());
+        }
+        let lookup = manifest_lookup()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(
+            lookup.owners.len() <= 4 * MAX_INDEXED_MANIFESTS,
+            "{} owner entries kept (bound {})",
+            lookup.owners.len(),
+            4 * MAX_INDEXED_MANIFESTS
+        );
+    }
+
+    /// Reaching `MAX_INDEXED_MANIFESTS` evicts the least-recently-used index; it must not clear
+    /// the whole map. The eviction step runs on a local [`ManifestLookup`], so the check does not
+    /// depend on how many indexes the process-wide map already holds.
     #[test]
     fn fixrev2_asset_k_index_cap_evicts_lru_instead_of_clearing() {
-        let _index = index_filling_test();
-        let mut manifests: Vec<Box<AssetManifest>> = Vec::new();
-        for i in 0..MAX_INDEXED_MANIFESTS {
-            manifests.push(Box::new(AssetManifest {
-                entries: vec![entry(&format!("p{i}"))],
-            }));
-            assert!(manifests[i].id_for_path("x").is_none());
+        let mut lookup = ManifestLookup {
+            by_entries: HashMap::new(),
+            owners: HashMap::new(),
+            tick: 0,
+        };
+        // Distinct fake `entries` allocations, oldest first.
+        let ptrs: Vec<usize> = (0..MAX_INDEXED_MANIFESTS).map(|i| 0x1000 + i).collect();
+        for (i, &ptr) in ptrs.iter().enumerate() {
+            lookup.by_entries.insert(
+                ptr,
+                PathIndex {
+                    len: 0,
+                    stamp: i as u64,
+                    identity: i as u64,
+                    by_path: HashMap::new(),
+                    missing: HashSet::new(),
+                    last_used: i as u64,
+                },
+            );
         }
-        // Make the oldest the most recently used, then cross the cap with one more manifest:
-        // under `clear()` every index above is wiped; under LRU only an older one is evicted.
-        assert!(manifests[0].id_for_path("x").is_none());
-        let extra = Box::new(AssetManifest {
-            entries: vec![entry("extra")],
-        });
-        assert!(extra.id_for_path("x").is_none());
-        // The most recently used manifest still has its index: no rebuild, no compares.
-        reset_manifest_lookup_counts();
-        assert!(manifests[0].id_for_path("x").is_none());
+        let most_recent = *ptrs.last().expect("one index");
+        lookup.evict_lru_to_cap();
         assert_eq!(
-            manifest_path_compares(),
-            0,
+            lookup.by_entries.len(),
+            MAX_INDEXED_MANIFESTS - 1,
+            "exactly one index made room for the insert"
+        );
+        assert!(
+            lookup.by_entries.contains_key(&most_recent),
             "the most recently used index survived the cap"
         );
-        drop(extra);
+        // A no-op when below the cap.
+        let mut small = ManifestLookup {
+            by_entries: HashMap::new(),
+            owners: HashMap::new(),
+            tick: 0,
+        };
+        small.by_entries.insert(
+            0x2000,
+            PathIndex {
+                len: 0,
+                stamp: 0,
+                identity: 0,
+                by_path: HashMap::new(),
+                missing: HashSet::new(),
+                last_used: 0,
+            },
+        );
+        small.evict_lru_to_cap();
+        assert_eq!(small.by_entries.len(), 1, "below the cap nothing is evicted");
     }
 
     #[test]

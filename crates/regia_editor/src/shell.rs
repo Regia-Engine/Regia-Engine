@@ -202,6 +202,16 @@ pub enum Panel {
     /// The DSP Graph panel: `config/audio_graph.ron` modulators and modulations over the mixer and
     /// patches, compile and Write targets (spec 130 § 5, ADR-10788).
     DspGraph,
+    /// The Console Variables panel: the project's console variable registry in list order, with
+    /// park and value source (ADR-13366).
+    ConsoleVars,
+    /// The API Reference panel: the offline index of the agent and scripting API, searched by
+    /// kind, with pages, in-page find and example copy (HLP-05, ADR-13621).
+    ApiReference,
+    /// The Sprite Clip panel: 2D sprite frame animations (`*.data.ron` holding
+    /// `regia_2d::SpriteClip`) with a sheet grid picker, frame strip, duration timeline and
+    /// playback preview (ADR-13688).
+    SpriteClip,
 }
 
 /// The highest instance number of an instanced panel (`outliner#7`): instance 0 and seven more.
@@ -451,6 +461,9 @@ impl Panel {
             Self::Goap => "GOAP",
             Self::RigGraph => "Rig Graph",
             Self::DspGraph => "DSP Graph",
+            Self::ConsoleVars => "Console Variables",
+            Self::ApiReference => "API Reference",
+            Self::SpriteClip => "Sprite Clip",
         }
     }
 
@@ -520,6 +533,7 @@ pub struct EditorShell {
     settings: ProjectSettingsState,
     viewport: crate::viewport::ViewportPanelState,
     asset_viewer: crate::asset_viewer::AssetViewerState,
+    /// The shell's pending status line, posted to the notification center each frame.
     toast: String,
     device: Option<RenderDevice>,
     /// Crash-recovery autosaves to offer, one at a time (`specs/19` § 7).
@@ -1184,6 +1198,24 @@ impl EditorShell {
         }
     }
 
+    /// Opens or closes the API Reference tab as `editor.api_reference`, the Help menu or the
+    /// Inspector asked, and keeps the panel's open flag true to the dock.
+    pub fn sync_api_reference_tab(&mut self, ctx: &egui::Context, world: &mut World) {
+        let shell = std::cell::RefCell::new(self);
+        crate::api_reference_panel::sync_dock(
+            ctx,
+            world,
+            &mut || shell.borrow().dock.find_tab(&Panel::ApiReference).is_some(),
+            &mut || shell.borrow_mut().open_panel(Panel::ApiReference),
+            &mut || {
+                let mut shell = shell.borrow_mut();
+                if let Some(path) = shell.dock.find_tab(&Panel::ApiReference) {
+                    let _ = shell.dock.remove_tab(path);
+                }
+            },
+        );
+    }
+
     /// The shown layout as a [`crate::editor_layout::LayoutDoc`].
     #[must_use]
     pub fn layout(&self) -> crate::editor_layout::LayoutDoc {
@@ -1437,6 +1469,7 @@ impl EditorShell {
         crate::editor_prefs::load_prefs(world);
         crate::editor_keymap::load_keymap(world);
         crate::editor_prefs::apply_prefs(Some(ctx), world);
+        crate::window_session::sync_dialog_order(ctx, world);
         if let Some(prefs) = world.get_resource::<crate::editor_prefs::EditorPreferences>() {
             let generation = prefs.generation();
             // Only a preference that is set moves the interval (tests shrink it directly).
@@ -1486,7 +1519,10 @@ impl EditorShell {
             return;
         };
         match doc.to_dock() {
-            Ok((dock, report)) => {
+            Ok((mut dock, mut report)) => {
+                // Utility panel tabs load their panels now (layout version 4).
+                let gone = crate::utility_panel::resolve_restored_tabs(world, &mut dock, &report.utility);
+                report.dropped.extend(gone);
                 self.set_layout(dock, source);
                 self.layout_report = report;
                 // The instances' own state comes back with their tabs (ADR-8105 (a)).
@@ -1508,7 +1544,10 @@ impl EditorShell {
                     self.set_layout(crate::editor_layout::default_dock(), LayoutSource::Default)
                 }
                 LayoutRequest::Apply(doc) => match doc.to_dock() {
-                    Ok((dock, report)) => {
+                    Ok((mut dock, mut report)) => {
+                        let gone =
+                            crate::utility_panel::resolve_restored_tabs(world, &mut dock, &report.utility);
+                        report.dropped.extend(gone);
                         self.set_layout(dock, LayoutSource::Session);
                         self.layout_report = report;
                         // The instances' own state comes back with their tabs (ADR-8105 (a)).
@@ -1535,19 +1574,23 @@ impl EditorShell {
                         self.toast = tr!("ed-shell-no-autosave-to-discard", "No autosave to discard");
                     }
                 }
+                // On the shared history the step runs at the panel's next sync, which names the
+                // entry it changed; the panel's own snapshot history has no entry names.
                 LayoutRequest::MaterialUndo => {
-                    self.material.toast = if self.material.undo() {
-                        tr!("ed-shell-undone", "Undone")
-                    } else {
-                        tr!("ed-shell-nothing-to-undo", "Nothing to undo")
-                    };
+                    let stepped = self.material.undo();
+                    if !stepped {
+                        self.material.toast = tr!("ed-shell-nothing-to-undo", "Nothing to undo");
+                    } else if !self.material.uses_shared_history() {
+                        self.material.toast = tr!("ed-shell-undone", "Undone");
+                    }
                 }
                 LayoutRequest::MaterialRedo => {
-                    self.material.toast = if self.material.redo() {
-                        tr!("ed-shell-redone", "Redone")
-                    } else {
-                        tr!("ed-shell-nothing-to-redo", "Nothing to redo")
-                    };
+                    let stepped = self.material.redo();
+                    if !stepped {
+                        self.material.toast = tr!("ed-shell-nothing-to-redo", "Nothing to redo");
+                    } else if !self.material.uses_shared_history() {
+                        self.material.toast = tr!("ed-shell-redone", "Redone");
+                    }
                 }
                 LayoutRequest::MaterialReload => match self.material.path.clone() {
                     Some(path) => {
@@ -1655,6 +1698,7 @@ impl EditorShell {
 
     /// Reloads a clean Project Settings panel after an agent saved `Regia.toml`.
     fn reload_project_settings(&mut self, world: &mut World) {
+        crate::viewport::drag_readout::sync_project_units(world, self.content.project_root.as_deref());
         if world
             .remove_resource::<crate::project_settings_ext::ProjectSettingsSaved>()
             .is_some()
@@ -1684,10 +1728,27 @@ impl EditorShell {
         self.content.project_root.clone()
     }
 
-    /// Replaces the status-bar toast (hot-reload reports, panel actions).
+    /// Replaces the status-bar toast (hot-reload reports, panel actions). The status bar posts
+    /// it to the notification center on the next frame.
     pub fn set_toast(&mut self, toast: String) {
         if !toast.is_empty() {
             self.toast = toast;
+        }
+    }
+
+    /// Posts the shell's, the material editor's and the project settings' status lines to the
+    /// notification center and clears them (their level is read from the text).
+    fn post_toasts(&mut self, world: &mut World) {
+        for (source, line) in [
+            ("editor", &mut self.toast),
+            ("material_editor", &mut self.material.toast),
+            ("project_settings", &mut self.settings.toast),
+        ] {
+            let text = std::mem::take(line);
+            if !text.is_empty() {
+                let level = crate::notifications::NotificationLevel::infer(&text);
+                crate::notifications::post(world, level, source, &text);
+            }
         }
     }
 
@@ -1700,15 +1761,28 @@ impl EditorShell {
     pub fn ui(&mut self, ui: &mut egui::Ui, world: &mut World, play: Option<&mut World>) {
         // The viewport writes a fresh aim only while the pointer is over a pane this frame.
         world.remove_resource::<crate::content::ViewportDropAim>();
+        // A held pointer button (a drag, a scrub) refuses undo and redo until its release seals
+        // the gesture's entry; panels that step the history read this flag.
+        crate::command::set_pointer_held(world, ui.ctx().input(|i| i.pointer.any_down()));
         // Preferences and the keymap: read once, applied when they change (ADR-2321).
         self.sync_preferences(ui.ctx(), world);
+        // A pending language switch applies before any label is drawn (spec 126 § 7.1).
+        crate::l10n::begin_pass(world);
         // The theme tokens in the world style the egui context (a change shows next frame).
         crate::theme::sync(ui.ctx(), world);
+        crate::radial_menu::frame(ui.ctx(), world);
         // Motion and density: instant state changes, the control and text floors (ADR-8705).
         crate::brand_motion::sync(ui.ctx(), world);
         crate::safe_mode::banner(ui, world);
-        // The toolbar's preview language follows into the play world (ADR-7855).
+        crate::window_session::recovery_dialog(ui.ctx(), world);
+        if let Some(status) = crate::window_session::take_notice(world) {
+            self.toast = status;
+        }
+        // The toolbar's preview language follows into the play world (ADR-7855). The viewport's UI
+        // preview picks and the text picker are applied first (ADR-13377).
         let mut play = play;
+        crate::ui_theme_preview::sync_frame(world, play.as_deref_mut());
+        crate::loc_panel::text_pick::sync_frame(world, play.as_deref_mut());
         crate::loc_panel::preview::sync_frame(ui.ctx(), world, play.as_deref_mut());
         // Observations belong to one UI pass, including a pass with no project/dock.
         world.insert_resource(crate::editor_layout::LayoutObservation::begin(ui.ctx()));
@@ -1737,17 +1811,29 @@ impl EditorShell {
             .get_resource::<crate::kit_view::KitView>()
             .is_some_and(crate::kit_view::KitView::is_open);
         if self.project_root().is_none() && !kit_open {
+            crate::viewport::gizmo_drag::LevelGizmoDrag::cancel_hidden(ui.ctx(), world);
             self.draw_project_browser(ui, world);
+            if let Some(opened) = crate::project_upgrade::window(ui.ctx(), world) {
+                self.browser.status = opened.warning.unwrap_or_default();
+                self.note_project_opened(opened.root);
+            }
+            // The project browser's controls get the keyboard focus ring as the dock's do.
+            let ring = crate::focus_visible::paint(ui.ctx());
+            crate::focus_visible::publish(world, ring);
             return;
         }
 
         let ctx = ui.ctx().clone();
+        // Prepare the single-target highlight tracker before menus, toolbars and panels draw.
+        crate::first_hour_guide::begin_frame(&ctx, world);
+        let gizmo_input = crate::viewport::gizmo_drag::LevelGizmoDrag::capture_input(&ctx, world);
         // The full-screen viewport hides the menus, toolbars and status bar (ADR-7753).
         let chrome = !self.views.chrome_hidden();
         if chrome {
             self.menu_bar(&ctx, ui, world);
         }
         crate::collab::show_window(&ctx, world);
+        crate::generative_asset::show_window(&ctx, world);
         // The focused tab's panel picks the shortcut scope; F1 opens its help (ADR-7767).
         let focused = self.dock.find_active_focused().map(|(_, tab)| *tab);
         if world
@@ -1758,7 +1844,9 @@ impl EditorShell {
             world.insert_resource(crate::editor_keymap::FocusedPanel(focused));
         }
         // The standard macOS app shortcuts (Cmd+Q, Cmd+W, Cmd+, ...) before the palette's, and the
-        // native menu bar's clicks (ADR-10152); neither exists on Linux and Windows.
+        // native menu bar's clicks and enabled states (ADR-10152, ADR-13682); neither exists on
+        // Linux and Windows.
+        crate::os_input::sync_trackpad_ctx(&ctx, world);
         crate::os_input::app_shortcuts_frame(&ctx, world, crate::os_input::KeyOs::host());
         for path in crate::os_input::take_native_clicks() {
             let status = crate::os_input::run_native_click(world, &path);
@@ -1766,7 +1854,8 @@ impl EditorShell {
                 self.toast = status;
             }
         }
-        if let Some(status) = crate::command_palette::show(&ctx, world, play.is_some()) {
+        crate::os_input::sync_native_menu_enabled(world);
+        if !gizmo_input && let Some(status) = crate::command_palette::show(&ctx, world, play.is_some()) {
             self.toast = status;
         }
         // The Create prefab variant dialog, drawn here so it shows with the Content Browser and the
@@ -1804,6 +1893,9 @@ impl EditorShell {
         let os_active = crate::os_windows::os_mode_active(&ctx, world);
         self.apply_os_window_requests(&ctx, world);
         self.os.sync(&self.dock, os_active, &ctx);
+        crate::viewport::gizmo_drag::LevelGizmoDrag::retain_window(world, |id| {
+            id == egui::ViewportId::ROOT || self.os.serial_of_viewport(id).is_some()
+        });
         // Asset documents reopening from the last session, one per frame (ADR-7753).
         if self.content.open_request.is_none()
             && let Some(path) = crate::window_state::next_reopen(world)
@@ -1820,6 +1912,7 @@ impl EditorShell {
         self.mode2d_focus(world);
         self.sync_extension_tabs(world);
         self.sync_game_tabs(world);
+        self.sync_api_reference_tab(&ctx, world);
         self.sync_material_panel(world);
         // The asset editors' preview scenes: agent patches in, the panels' settings out (ADR-7771).
         crate::preview_scene::sync(
@@ -1903,6 +1996,7 @@ impl EditorShell {
             // Reborrow `world` so the modals can use it after this block. `play` is moved
             // in; the dock is the only user.
             let world = &mut *world;
+            let tabs = crate::tab_appearance::TabFrame::new(world, ui.ctx(), dock);
             let mut viewer = PanelViewer {
                 world,
                 play,
@@ -1915,6 +2009,7 @@ impl EditorShell {
                 device: device.as_ref(),
                 in_os_window: false,
                 instances,
+                tabs,
             };
             let mut dock_style = crate::theme::dock_style(ui.style().as_ref());
             if dock_has_window(dock) {
@@ -1935,7 +2030,11 @@ impl EditorShell {
             }
             dock_rect = egui::CentralPanel::default()
                 .show(ui, |ui| {
-                    DockArea::new(dock).style(dock_style).show_inside(ui, &mut viewer);
+                    let close_buttons = viewer.tabs.show_close_buttons();
+                    DockArea::new(dock)
+                        .style(dock_style)
+                        .show_close_buttons(close_buttons)
+                        .show_inside(ui, &mut viewer);
                     crate::workspaces::tab_overflow_buttons(ui, viewer.world, dock, bar_height);
                 })
                 .response
@@ -1976,17 +2075,26 @@ impl EditorShell {
         if let Some(link) = link {
             self.log.status = crate::log_links::open_clicked(world, &link);
         }
+        // Status lines set this frame become notifications; then the toast stack and the history
+        // window draw over the dock, above the status bar (LAY-03).
+        self.post_toasts(world);
+        crate::notifications::frame_ui(&ctx, world, status_rect.height());
         // A tab torn off this frame is a new OS window; every OS window is announced to egui
         // (its `viewport_output` lists them for the runner).
         if os_active {
             self.os.sync(&self.dock, true, &ctx);
-            self.os.announce(&ctx, &self.dock);
+            let project = crate::window_session::project_name(world);
+            self.os.announce_for_project(&ctx, &self.dock, &project);
+            crate::inspector::pinned::announce_os_windows(&ctx, world);
         }
         let supported = world.contains_resource::<crate::os_windows::OsWindowSupport>();
         self.os.publish(world, &self.dock, supported);
         // A sequence preview ends when its panel closes (ADR-9710).
         crate::seq_tracks::end_preview_when_hidden(world, ctx.cumulative_frame_nr());
+        crate::viewport::gizmo_drag::LevelGizmoDrag::cancel_hidden(&ctx, world);
         crate::xr_simulator::xr_simulator_panel(&ctx, world);
+        // The localization text picker's floating panel (ADR-13377).
+        crate::loc_panel::text_pick::floating_panel(&ctx, world);
         // Input-map writes made on the Project Settings page become undo entries (ADR-2771).
         for command in std::mem::take(&mut self.settings.input_undo) {
             crate::project_settings_ext::push_input_undo(world, command);
@@ -2005,10 +2113,19 @@ impl EditorShell {
         // Tool windows open in a cascade inside the dock area, below the toolbars (ADR-8589).
         crate::tool_windows::set_work_area(&ctx, dock_rect);
         self.modals(&ctx, world);
-        // The brand looks' 2 px focus ring around a focused text field (ADR-8585), on top of it.
-        crate::theme::paint_focus_ring(&ctx);
-        // Overlays opened by the pointer this pass fade in, 100 ms linear (ADR-8705).
+        // The guided walk-through step panel and highlighted control outline (ADR-13689); drawn
+        // after the menus, toolbars and dock so this frame's target rectangle is known, and before
+        // the focus ring so focused guide buttons receive the keyboard ring too.
+        crate::first_hour_guide::show(&ctx, world);
+        // The 2 px keyboard focus ring around the focused widget, in every look, shown only
+        // when focus came from the keyboard (ADR-12734); drawn after the modals so a focused
+        // modal control gets it too.
+        let ring = crate::focus_visible::paint(&ctx);
+        crate::focus_visible::publish(world, ring);
+        // Overlays opened by the pointer this pass fade in, 100 ms linear (ADR-8705); menus and
+        // popups closed by it fade out (ADR-12877).
         crate::brand_motion::fade_overlays(&ctx);
+        crate::brand_motion::publish_status(&ctx, world);
         if let Some(mut observation) = world.get_resource_mut::<crate::editor_layout::LayoutObservation>() {
             observation.finish(&ctx);
         }
@@ -2019,8 +2136,14 @@ impl EditorShell {
     }
 
     /// Brings the Kit tab forward when a kit is opening (re-adding it when it was closed), and
-    /// the Clip tab when the kit viewer played a clip.
+    /// the Clip tab when the kit viewer played a clip or the animation editor wrote a new clip.
     fn kit_focus(&mut self, world: &mut World) {
+        let new_clip = world
+            .get_resource_mut::<crate::anim::AnimEditor>()
+            .is_some_and(|mut e| std::mem::take(&mut e.ui.focus_clip_panel));
+        if new_clip {
+            self.open_panel(Panel::AnimClip);
+        }
         let Some(mut kit) = world.get_resource_mut::<crate::kit_view::KitView>() else {
             return;
         };
@@ -2192,7 +2315,7 @@ impl EditorShell {
             self.browser.status = self.open_kit(world, &dir);
             return;
         }
-        let action = crate::project::browser_panel(ui, &mut self.browser);
+        let action = crate::project::browser_panel_with_world(ui, &mut self.browser, world);
         let opened = match action {
             Some(crate::project::BrowserAction::Open(path)) => crate::project::open_project(world, &path),
             Some(crate::project::BrowserAction::Create) => {
@@ -2210,12 +2333,22 @@ impl EditorShell {
                 self.browser.status = opened.warning.unwrap_or_default();
                 self.note_project_opened(opened.root);
             }
-            Err(err) => self.browser.status = err,
+            Err(err) => {
+                self.browser.status = if crate::project_upgrade::prompt(world).is_some() {
+                    String::new()
+                } else {
+                    err
+                };
+            }
         }
     }
 
     /// Crash-recovery and unsaved-changes modals (`specs/19` § 7), drawn over the dock.
     fn modals(&mut self, ctx: &egui::Context, world: &mut World) {
+        if let Some(opened) = crate::project_upgrade::window(ctx, world) {
+            self.browser.status = opened.warning.unwrap_or_default();
+            self.note_project_opened(opened.root);
+        }
         crate::creators::script_wizard_window(ctx, world);
         crate::level_templates::dialog_window(ctx, world);
         if let Some(created) = world
@@ -2248,6 +2381,14 @@ impl EditorShell {
         crate::vcs::locks::window(ctx, world);
         // File ▸ Version History (ADR-7928).
         crate::version_history::window(ctx, world);
+        // Extension message, confirm and form dialogs (ADR-13288).
+        crate::extension::ui_kit::window(ctx, world);
+        // View ▸ Go to position (ADR-12771).
+        crate::go_to_position::window(ctx, world);
+        // The default-level dialog of the play toolbar's Level menu (ADR-13224).
+        crate::play_target::default_level_dialog(ctx, world);
+        crate::delete_refs::window(ctx, world);
+        crate::rename_many::window(ctx, world);
         let report = self.pending_reports.last().cloned();
         // Every level autosave and document a crashed session left behind (ADR-9770).
         let rows = crate::doc_autosave::RecoveryOffers {
@@ -2305,6 +2446,10 @@ impl EditorShell {
         }
         let extra = self.sync_save_all_rows(world);
         crate::save_all_dialog::dialog_window(ctx, world, &extra);
+        // The missing-references dialog an open raised (ADR-13301).
+        if let Some(toast) = crate::missing_refs::dialog_window(ctx, world) {
+            self.toast = toast;
+        }
         let decision = world
             .get_resource_mut::<crate::save_all_dialog::SaveAllDialog>()
             .and_then(|mut dialog| dialog.take_decision());
@@ -2324,7 +2469,7 @@ impl EditorShell {
         };
         let path = mode.editing().expect("checked").display().to_string();
         egui::Panel::top("editor-prefab-mode").show(ui, |ui| {
-            ui.horizontal(|ui| {
+            crate::l10n::horizontal(ui, |ui| {
                 ui.colored_label(
                     crate::theme::tone(
                         ui.ctx(),
@@ -2334,11 +2479,35 @@ impl EditorShell {
                     tr!("ed-shell-prefab-edit-mode", "⬛ prefab edit mode"),
                 );
                 ui.weak(path);
-                if !mode.toast.is_empty() {
-                    ui.weak(format!("· {}", mode.toast));
+                if mode.read_only() {
+                    ui.weak(tr!(
+                        "ed-shell-prefab-read-only",
+                        "· read-only: the model's import generates it"
+                    ));
                 }
                 crate::budget::prefab_budget_ui(ui, world);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.with_layout(crate::l10n::trailing_layout(), |ui| {
+                    // A model's generated prefab is read-only (P-166): no save, no logic graph;
+                    // Create prefab from opens an editable copy instead.
+                    if mode.read_only() {
+                        if crate::agent_parity::action_button(ui, &crate::agent_parity::PREFAB_CLOSE_READ_ONLY)
+                            .clicked()
+                        {
+                            match crate::prefab_edit::exit_prefab_edit(world, false) {
+                                Ok(()) => self.toast = tr!("ed-shell-back-to-the-level", "back to the level"),
+                                Err(err) => self.toast = err,
+                            }
+                        }
+                        if crate::agent_parity::action_button(ui, &crate::agent_parity::PREFAB_CREATE_FROM_MODEL)
+                            .clicked()
+                        {
+                            match crate::model_prefab::create_from_open(world) {
+                                Ok(path) => self.toast = format!("editing {}", path.display()),
+                                Err(err) => self.toast = err,
+                            }
+                        }
+                        return;
+                    }
                     if crate::agent_parity::action_button(ui, &crate::agent_parity::PREFAB_SAVE).clicked() {
                         match crate::prefab_edit::save_prefab(world) {
                             Ok(updated) => {
@@ -2407,7 +2576,7 @@ impl EditorShell {
                 // toolbar inside, text scale 2 passes 64 points on a large window (ADR-8705).
                 .min_scrolled_height(max_rows)
                 .show(ui, |ui| {
-                    ui.horizontal_wrapped(|ui| {
+                    crate::l10n::horizontal_wrapped(ui, |ui| {
                         let paused = status.mode == Some(crate::pie::PlayMode::Paused);
                         let playing = status.mode == Some(crate::pie::PlayMode::Playing);
                         let active = playing || paused;
@@ -2417,11 +2586,22 @@ impl EditorShell {
                                 .push(request);
                         };
                         // Play, Simulate, Pause or Resume, Stop, Step (ADR-9810 E-1, ADR-7381).
-                        if let Some(request) = play_buttons(ui, status.mode) {
-                            queue(world, request);
+                        // Play repeats the last play mode (ADR-13366).
+                        let launch = crate::play_memory::button_launch(world);
+                        if let Some(request) = play_buttons_for(ui, status.mode, launch) {
+                            // A window start goes through the once-per-frame guard: egui runs the
+                            // toolbar twice in some frames, and a second start would restart the
+                            // session the first one opened.
+                            if matches!(&request, crate::pie::PieRequest::PlayWith(o) if o.window) {
+                                crate::play_window::queue_play_in_window(world, ui.ctx().cumulative_frame_nr());
+                            } else {
+                                queue(world, request);
+                            }
                         }
                         // Start option, speed and mute (ADR-7829); the network view switch with client worlds.
                         crate::pie_controls::toolbar_controls(ui, world, &status);
+                        // The level play starts from: open, default or picked (ADR-13224).
+                        crate::play_target::toolbar_menu(ui, world);
                         crate::pie_worlds::view_switch(ui, world);
                         crate::loc_panel::preview::preview_locale_picker(ui, world);
                         // The separate play window (ADR-7272), where the host has a window system.
@@ -2517,7 +2697,7 @@ impl EditorShell {
                             }
                         }
                         // The workspace switcher at the toolbar's right end (ADR-7753).
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.with_layout(crate::l10n::trailing_layout(), |ui| {
                             crate::workspaces::workspace_switcher(ui, world);
                         });
                     });
@@ -2571,6 +2751,7 @@ impl EditorShell {
                     world.insert_resource(open);
                     level_io::reset_edit_state(world);
                     crate::viewport_ops::note_recent_level(world);
+                    crate::missing_refs::check_after_open(world, path);
                     format!("Opened {}", path.display())
                 }
                 Err(err) => format!("Open failed: {err}"),
@@ -2588,7 +2769,7 @@ impl EditorShell {
             self.set_toast(queued);
         }
         egui::Panel::top("editor-menu").show(ui, |ui| {
-            ui.horizontal(|ui| {
+            crate::l10n::horizontal(ui, |ui| {
                 ui.strong(tr!("ed-shell-regia-engine", "Regia Engine"));
                 let mut toast = String::new();
                 // The File and Edit items shared with `editor.menu_invoke` (ADR-7204).
@@ -2786,10 +2967,26 @@ impl EditorShell {
                         (
                             undo.undo_depth() > 0,
                             undo.redo_depth() > 0,
-                            undo.next_undo()
-                                .map_or_else(|| "Undo".to_string(), |d| format!("Undo — {d}")),
-                            undo.next_redo()
-                                .map_or_else(|| "Redo".to_string(), |d| format!("Redo — {d}")),
+                            undo.next_undo().map_or_else(
+                                || crate::agent_parity::EDIT_UNDO.label_text(),
+                                |d| {
+                                    tr!(
+                                        "ed-shell-undo-description",
+                                        "Undo — { $description }",
+                                        description = d
+                                    )
+                                },
+                            ),
+                            undo.next_redo().map_or_else(
+                                || crate::agent_parity::EDIT_REDO.label_text(),
+                                |d| {
+                                    tr!(
+                                        "ed-shell-redo-description",
+                                        "Redo — { $description }",
+                                        description = d
+                                    )
+                                },
+                            ),
                         )
                     };
                     if crate::agent_parity::action_enabled(
@@ -2800,7 +2997,10 @@ impl EditorShell {
                     )
                     .clicked()
                     {
-                        crate::command::undo_world(world);
+                        crate::command::step_world_with_feedback(
+                            world,
+                            crate::command::HistoryDirection::Undo,
+                        );
                         ui.close();
                     }
                     if crate::agent_parity::action_enabled(
@@ -2811,7 +3011,10 @@ impl EditorShell {
                     )
                     .clicked()
                     {
-                        crate::command::redo_world(world);
+                        crate::command::step_world_with_feedback(
+                            world,
+                            crate::command::HistoryDirection::Redo,
+                        );
                         ui.close();
                     }
                     ui.separator();
@@ -2840,13 +3043,23 @@ impl EditorShell {
                         (&crate::agent_parity::EDIT_SELECT_ALL, "Edit/Select all", true),
                     ] {
                         if crate::agent_parity::action_enabled(ui, enabled, action, None).clicked() {
-                            toast = menu(world, path);
+                            // Delete from the menu warns about referrers first (ADR-13300).
+                            toast = if path == "Edit/Delete" {
+                                crate::delete_refs::request_delete_selection(world)
+                            } else {
+                                menu(world, path)
+                            };
                             ui.close();
                         }
                     }
                     // Edit ▸ Select ▸ select similar (ADR-7769).
                     crate::agent_parity::menu(ui, "Select", |ui| {
                         if let Some(status) = crate::selection::similar_menu_items(ui, world) {
+                            toast = status;
+                        }
+                        // Invert, descendants and the keyboard box select (ADR-13223).
+                        ui.separator();
+                        if let Some(status) = crate::region_select::select_menu_items(ui, world) {
                             toast = status;
                         }
                     });
@@ -3079,6 +3292,12 @@ impl EditorShell {
                         toast = message;
                     }
                 });
+                // Prefab: the prefab actions on the selection (ADR-13419).
+                crate::agent_parity::menu(ui, "Prefab", |ui| {
+                    if let Some(message) = crate::prefab_menu::menu(ui, world) {
+                        toast = message;
+                    }
+                });
                 // Sequence ▸ Render movie… (ADR-7726).
                 crate::agent_parity::menu(ui, "Sequence", |ui| {
                     if let Some(message) = crate::menus::sequence_menu(ui, world) {
@@ -3164,6 +3383,14 @@ impl EditorShell {
                     {
                         world
                             .get_resource_or_insert_with(crate::size_report_panel::SizeReportPanel::default)
+                            .open = true;
+                        ui.close();
+                    }
+                    if crate::agent_parity::action_menu_item(ui, &crate::agent_parity::SCENE_STATS_OPEN)
+                        .clicked()
+                    {
+                        world
+                            .get_resource_or_insert_with(crate::scene_stats::SceneStatsPanel::default)
                             .open = true;
                         ui.close();
                     }
@@ -3404,7 +3631,7 @@ impl EditorShell {
         let shell = self;
         let mut save_all = false;
         let rect = egui::Panel::bottom("editor-status").show(ui, |ui| {
-            ui.horizontal(|ui| {
+            crate::l10n::horizontal(ui, |ui| {
                 let (undo_depth, redo_depth, dirty, selected, gizmo) = {
                     let undo = world.get_resource_or_insert_with::<UndoStack>(UndoStack::new);
                     let depths = (undo.undo_depth(), undo.redo_depth(), undo.is_dirty());
@@ -3419,13 +3646,28 @@ impl EditorShell {
                         .name();
                     (depths.0, depths.1, depths.2, selected, gizmo)
                 };
-                if !shell.toast.is_empty() {
-                    ui.label(&shell.toast);
-                    if ui.small_button("×").clicked() {
-                        shell.toast.clear();
-                    }
-                    ui.separator();
+                if let Some(notification) = crate::agent_sessions::take_notification(world) {
+                    crate::notifications::post(
+                        world,
+                        crate::notifications::NotificationLevel::Warning,
+                        "agent_sessions",
+                        &notification,
+                    );
                 }
+                let attention = crate::agent_sessions::attention_count(world);
+                if attention > 0 {
+                    ui.colored_label(
+                        crate::theme::ui_tokens(ui.ctx()).accents.unsaved,
+                        tr!(
+                            "ed-shell-agent-attention",
+                            "Agent attention: { $count }",
+                            count = attention
+                        ),
+                    );
+                }
+                // The notification center's history button (LAY-03).
+                crate::notifications::status_button(ui, world);
+                ui.separator();
                 // Live asset reload (specs/12 § 8): the latest "reloaded X in N ms" /
                 // "cook error in Y: …".
                 if let Some(status) = world.get_resource::<regia_asset::AssetWatchStatus>()
@@ -3490,13 +3732,17 @@ impl EditorShell {
                         "· no GPU device (viewport cleared, gizmos active)"
                     ));
                 }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    match crate::shell_status::indicators(ui, world) {
+                ui.with_layout(
+                    crate::l10n::trailing_layout(),
+                    |ui| match crate::shell_status::indicators(ui, world) {
                         Some(crate::shell_status::StatusClick::SaveAll) => save_all = true,
-                        Some(crate::shell_status::StatusClick::Toast(toast)) => shell.toast = toast,
+                        Some(crate::shell_status::StatusClick::Toast(toast)) => {
+                            let level = crate::notifications::NotificationLevel::infer(&toast);
+                            crate::notifications::post(world, level, "status_bar", &toast);
+                        }
                         None => {}
-                    }
-                });
+                    },
+                );
                 // The revision-control slot (spec 19 § 1.6, ADR-7837): branch and changed files.
                 crate::vcs::status_bar_slot(ui, world);
             });
@@ -3513,6 +3759,8 @@ impl EditorShell {
     /// the autosave tick).
     pub fn frame_effects(&mut self, ctx: &egui::Context, world: &mut World) {
         crate::collab::frame_tick(world, ctx);
+        crate::extension_http::frame_tick(world, ctx);
+        crate::generative_asset::tick(world);
         // Bookkeeping entities that appeared since the last frame (protocol, platform) join
         // the hidden set; user content is never affected (it always has name/guid/transform).
         crate::visibility::mark_internal_entities(world);
@@ -3522,6 +3770,8 @@ impl EditorShell {
         // Terrain strokes: brush-thread batches into the terrain, finished strokes and agent
         // strokes onto the undo stack, the gizmo brush preview.
         crate::terrain_tool::frame_effects(world);
+        // Terrain splines whose spline or transform changed re-deform their terrain.
+        crate::terrain_spline::frame_effects(world);
         // Polygon modeling (ADR-10879): the frame's preview rebuild; nothing while the mode is off.
         crate::modeling::frame_effects(world);
         // Procedural graphs: hot-reload poll, preview quiet period, visualization, tool re-runs.
@@ -3558,8 +3808,11 @@ impl EditorShell {
             .clone();
         selection.retain_alive(world);
         world.insert_resource(selection);
-        edit_shortcuts(ctx, world, playing);
-        play_shortcuts(ctx, world, playing);
+        let gizmo_preview = crate::viewport::gizmo_drag::LevelGizmoDrag::previewing(world);
+        if !gizmo_preview {
+            edit_shortcuts(ctx, world, playing);
+            play_shortcuts(ctx, world, playing);
+        }
         // Auto key with the Sequence Curves panel closed: an edit that ended this frame (the
         // pointer release above sealed it) is keyed here, once (ADR-8730).
         crate::seq_tracks::auto_key_frame(world);
@@ -3649,8 +3902,11 @@ fn dock_has_window(dock: &DockState<Panel>) -> bool {
 
 /// The undo side of a frame, after the panels drew: Ctrl+Z undoes, Ctrl+Shift+Z and Ctrl+Y redo
 /// (Cmd on macOS; not while a text field has focus, which keeps its own undo, nor during play),
-/// and a released pointer seals the stack so the next drag or scrub starts its own entry.
+/// and a released pointer seals the stack so the next drag or scrub starts its own entry. While a
+/// pointer button is held the step is refused with a notice
+/// ([`crate::command::PointerGesture`]); a step that runs shows a toast naming the entry.
 pub fn edit_shortcuts(ctx: &egui::Context, world: &mut World, playing: bool) {
+    crate::command::set_pointer_held(world, ctx.input(|i| i.pointer.any_down()));
     if !playing && !ctx.text_edit_focused() {
         let redo = ctx.input_mut(|i| {
             i.consume_shortcut(&egui::KeyboardShortcut::new(
@@ -3669,9 +3925,9 @@ pub fn edit_shortcuts(ctx: &egui::Context, world: &mut World, playing: bool) {
                 ))
             });
         if redo {
-            crate::command::redo_world(world);
+            crate::command::step_world_with_feedback(world, crate::command::HistoryDirection::Redo);
         } else if undo {
-            crate::command::undo_world(world);
+            crate::command::step_world_with_feedback(world, crate::command::HistoryDirection::Undo);
         }
     }
     if ctx.input(|i| i.pointer.any_released()) {
@@ -3681,9 +3937,10 @@ pub fn edit_shortcuts(ctx: &egui::Context, world: &mut World, playing: bool) {
     }
 }
 
-/// The play shortcut (`specs/19` § 4): Alt+P while no session runs queues
-/// [`crate::pie::PieRequest::Play`], like the toolbar's Play button. It does nothing while a session
-/// runs (so a stray press cannot restart one) or while a text field has focus.
+/// The play shortcut (`specs/19` § 4): Alt+P while no session runs queues what the toolbar's Play
+/// button would ([`crate::play_memory::button_request`]: the last play mode, else the default). It
+/// does nothing while a session runs (so a stray press cannot restart one) or while a text field
+/// has focus.
 pub fn play_shortcuts(ctx: &egui::Context, world: &mut World, session_active: bool) {
     if session_active || ctx.text_edit_focused() {
         return;
@@ -3691,9 +3948,7 @@ pub fn play_shortcuts(ctx: &egui::Context, world: &mut World, session_active: bo
     let play = ctx
         .input_mut(|i| i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::ALT, egui::Key::P)));
     if play {
-        world
-            .get_resource_or_insert_with::<crate::pie::PieRequests>(Default::default)
-            .push(crate::pie::PieRequest::Play);
+        crate::play_memory::queue_button_play(world);
     }
 }
 
@@ -3713,22 +3968,37 @@ pub fn pause_button(mode: Option<crate::pie::PlayMode>) -> (&'static str, crate:
 /// The play toolbar's buttons for a session in `mode` (`None`: stopped): **▶ Play**, **▶ Simulate**,
 /// **⏸ Pause** or **▶ Resume** ([`pause_button`]), **⏹ Stop**, and **⏭ Step** while paused. Answers
 /// the request of the button pressed this frame. The buttons are the registered editor actions
-/// (`crate::agent_parity`), so `editor.actions` maps each to its agent method.
+/// (`crate::agent_parity`), so `editor.actions` maps each to its agent method. Play plays in the
+/// viewport; [`play_buttons_for`] draws it for another mode.
 pub fn play_buttons(ui: &mut egui::Ui, mode: Option<crate::pie::PlayMode>) -> Option<crate::pie::PieRequest> {
+    play_buttons_for(ui, mode, crate::play_memory::PlayLaunch::Viewport)
+}
+
+/// [`play_buttons`] with **▶ Play** starting `launch` (the toolbar passes
+/// [`crate::play_memory::button_launch`]: the last play mode, else the default). A mode other than
+/// the viewport is named beside the button and in its hover text.
+pub fn play_buttons_for(
+    ui: &mut egui::Ui,
+    mode: Option<crate::pie::PlayMode>,
+    launch: crate::play_memory::PlayLaunch,
+) -> Option<crate::pie::PieRequest> {
     use crate::agent_parity::{
         PLAY_PAUSE, PLAY_PLAY, PLAY_RESUME, PLAY_STEP, PLAY_STOP, action_button, action_enabled,
     };
     let active = mode.is_some();
     let paused = mode == Some(crate::pie::PlayMode::Paused);
     let mut pressed = None;
-    if action_button(ui, &PLAY_PLAY)
-        .on_hover_text(tr!(
+    let hover = crate::play_memory::button_hover(launch).unwrap_or_else(|| {
+        tr!(
             "ed-shell-play-the-level-in-the",
             "Play the level in the editor (Alt+P)"
-        ))
-        .clicked()
-    {
-        pressed = Some(crate::pie::PieRequest::Play);
+        )
+    });
+    if action_button(ui, &PLAY_PLAY).on_hover_text(hover).clicked() {
+        pressed = Some(launch.request());
+    }
+    if launch != crate::play_memory::PlayLaunch::Viewport {
+        ui.weak(launch.label());
     }
     if crate::agent_parity::action_button(ui, &crate::agent_parity::PLAY_SIMULATE)
         .on_hover_text(tr!(
@@ -3905,7 +4175,9 @@ impl EditorShell {
     /// Draws OS window `id`'s panels: the editor binary runs one egui pass per child viewport the
     /// root pass's output lists and calls this inside it (ADR-7821). The window's surface is drawn
     /// as the main surface of a temporary dock and put back; tabs torn off inside it become new
-    /// windows. Nothing draws for an id this shell does not know (a window that is closing).
+    /// windows. A pinned Inspector's OS window draws its entity's Inspector
+    /// ([`crate::inspector::pinned::os_window_ui`]). Nothing draws for an id this shell does not
+    /// know (a window that is closing).
     #[tracing::instrument(target = "regia_editor", skip_all, name = "editor_os_window_ui")]
     pub fn os_window_ui(
         &mut self,
@@ -3915,6 +4187,10 @@ impl EditorShell {
         play: Option<&mut World>,
     ) {
         use egui_dock::{Surface, SurfaceIndex};
+        crate::os_input::os_window_app_shortcuts_frame(ui.ctx(), id, world, crate::os_input::KeyOs::host());
+        if crate::inspector::pinned::os_window_ui(ui, id, world) {
+            return;
+        }
         let Some(serial) = self.os.serial_of_viewport(id) else {
             return;
         };
@@ -3947,6 +4223,7 @@ impl EditorShell {
                 instances,
                 ..
             } = self;
+            let tabs = crate::tab_appearance::TabFrame::new(world, ui.ctx(), &temp);
             let mut viewer = PanelViewer {
                 world: &mut *world,
                 play,
@@ -3959,18 +4236,22 @@ impl EditorShell {
                 device: device.as_ref(),
                 in_os_window: true,
                 instances,
+                tabs,
             };
             let mut dock_style = crate::theme::dock_style(ui.style().as_ref());
             crate::workspaces::reserve_tab_buttons(&mut dock_style);
             let bar_height = dock_style.tab_bar.height;
             egui::CentralPanel::default().show(ui, |ui| {
+                let close_buttons = viewer.tabs.show_close_buttons();
                 DockArea::new(&mut temp)
                     .id(egui::Id::new(("regia.os_window_dock", serial)))
                     .style(dock_style)
+                    .show_close_buttons(close_buttons)
                     .show_inside(ui, &mut viewer);
                 crate::workspaces::window_tab_buttons(ui, viewer.world, &temp, bar_height, index);
             });
         }
+        crate::viewport::gizmo_drag::LevelGizmoDrag::cancel_hidden(&ctx, world);
         let tree = std::mem::take(temp.main_surface_mut());
         if tree.num_tabs() == 0 {
             self.dock.remove_surface(index);
@@ -4007,6 +4288,8 @@ struct PanelViewer<'a> {
     in_os_window: bool,
     /// The Content Browser instances past the first (P-003).
     instances: &'a mut crate::panel_instances::ShellInstances,
+    /// Tab tint, close buttons and labels for this draw (ADR-13317).
+    tabs: crate::tab_appearance::TabFrame,
 }
 
 impl PanelViewer<'_> {
@@ -4169,6 +4452,41 @@ fn play_resolution_menu(ui: &mut egui::Ui, world: &mut World) {
     ));
 }
 
+/// Whether a dock panel mirrors under a right-to-left language (spec 126 § 9.2). Viewports, node
+/// graphs, timelines, curve editors and maps keep their left-to-right geometry (§ 9.3 item 9):
+/// their axes and wires carry meaning that a flip would reverse.
+fn mirrors_panel(panel: &Panel) -> bool {
+    !matches!(
+        panel,
+        Panel::Viewport
+            | Panel::Material
+            | Panel::AssetViewer
+            | Panel::AnimGraph
+            | Panel::AnimClip
+            | Panel::Shots
+            | Panel::ProcGraph
+            | Panel::GameView(..)
+            | Panel::Instance(..)
+            | Panel::SeqCurves
+            | Panel::UiDesigner
+            | Panel::Montage
+            | Panel::ReferenceGraph
+            | Panel::SizeMap
+            | Panel::MaterialGraph
+            | Panel::BehaviorTree
+            | Panel::VfxEditor
+            | Panel::StateTreeEditor
+            | Panel::LookDev
+            | Panel::LogicGraph
+            | Panel::WorldMap
+            | Panel::UtilityAi
+            | Panel::Goap
+            | Panel::RigGraph
+            | Panel::DspGraph
+            | Panel::SpriteClip
+    )
+}
+
 impl TabViewer for PanelViewer<'_> {
     type Tab = Panel;
 
@@ -4177,7 +4495,21 @@ impl TabViewer for PanelViewer<'_> {
     }
 
     fn title(&mut self, tab: &mut Self::Tab) -> egui::WidgetText {
-        tab.display_title().into()
+        self.tabs.appearance.title(*tab).into()
+    }
+
+    // Close buttons follow the tab preference; see `TabFrame` for why the answer depends on the
+    // tab just styled (ADR-13317).
+    fn is_closeable(&self, tab: &Self::Tab) -> bool {
+        self.tabs.is_closeable(*tab)
+    }
+
+    fn tab_style_override(
+        &self,
+        tab: &Self::Tab,
+        global_style: &egui_dock::TabStyle,
+    ) -> Option<egui_dock::TabStyle> {
+        self.tabs.style(*tab, global_style)
     }
 
     fn on_close(&mut self, tab: &mut Self::Tab) -> egui_dock::tab_viewer::OnCloseResponse {
@@ -4207,12 +4539,22 @@ impl TabViewer for PanelViewer<'_> {
     fn on_tab_button(&mut self, tab: &mut Self::Tab, response: &egui::Response) {
         crate::workspaces::tab_drag_dwell(self.world, *tab, response);
         crate::workspaces::note_tab_rect(self.world, *tab, response);
-        // Screen readers: the tab and its close area get a role and a name (KI-ED-108).
+        // Screen readers: the tab and its close area get a role and a name (KI-ED-108). The name
+        // is the panel's full name even when the label shows only its icon.
         let panel = *tab;
-        crate::a11y_bridge::name_dock_tab(response, || panel.display_title(), self.is_closeable(tab));
+        crate::a11y_bridge::name_dock_tab(
+            response,
+            || panel.display_title(),
+            self.tabs.shows_close_button(*tab),
+        );
+        if self.tabs.appearance.label == crate::tab_appearance::TabLabel::Icon {
+            response.clone().on_hover_text(panel.display_title());
+        }
+        self.tabs.drawn();
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, tab: &mut Self::Tab) {
+        self.tabs.drawn();
         // Each dock panel is a named pane for screen readers (ADR-7746).
         crate::a11y_bridge::region(ui, egui::accesskit::Role::Pane, &tab.display_title());
         // Every panel's draw time, for `editor.panel_timings` (ADR-7306).
@@ -4223,6 +4565,25 @@ impl TabViewer for PanelViewer<'_> {
         {
             observation.record_panel(tab.id(), ui);
         }
+        crate::first_hour_guide::note_panel_rect(
+            ui.ctx(),
+            tab.id(),
+            ui.max_rect().intersect(ui.clip_rect()),
+            ui.layer_id(),
+        );
+        // Text panels lay out from the trailing edge under a right-to-left language (spec 126 § 9.2);
+        // the canvases `mirrors_panel` excludes keep their left-to-right geometry (§ 9.3).
+        if crate::l10n::mirrored() && mirrors_panel(tab) {
+            ui.with_layout(crate::l10n::panel_layout(), |ui| self.panel_body(ui, tab));
+        } else {
+            self.panel_body(ui, tab);
+        }
+    }
+}
+
+impl PanelViewer<'_> {
+    /// Draws one dock panel's contents.
+    fn panel_body(&mut self, ui: &mut egui::Ui, tab: &mut Panel) {
         match tab {
             Panel::Viewport => {
                 // The play window shows the play world (ADR-7283): the viewport draws a placeholder
@@ -4375,7 +4736,7 @@ impl TabViewer for PanelViewer<'_> {
             Panel::UndoHistory => crate::history_panel::history_panel(ui, self.world),
             Panel::Tables => crate::tables_panel::tables_panel(ui, self.world),
             Panel::Abilities => crate::abilities_panel::abilities_panel(ui, self.world),
-            Panel::Montage => crate::montage_panel::montage_panel(ui, self.world),
+            Panel::Montage => crate::montage_panel::montage_panel_with_device(ui, self.world, self.device),
             Panel::Ragdoll => crate::ragdoll_panel::ragdoll_panel(ui, self.world),
             Panel::Problems => crate::asset_panels::problems_panel(ui, self.world),
             Panel::ReferenceGraph => crate::asset_panels::reference_graph_panel(ui, self.world),
@@ -4416,7 +4777,9 @@ impl TabViewer for PanelViewer<'_> {
             Panel::Biome => crate::biome_panel::biome_panel(ui, self.world),
             Panel::BulkEdit => crate::bulk_edit_panel::bulk_edit_panel(ui, self.world),
             Panel::ProjectHealth => crate::project_health::project_health_panel(ui, self.world),
-            Panel::Retarget => crate::anim::retarget_panel::retarget_panel(ui, self.world),
+            Panel::Retarget => {
+                crate::anim::retarget_panel::retarget_panel_with_device(ui, self.world, self.device)
+            }
             Panel::WorldMap => crate::world_panel::world_map_panel(ui, self.world),
             Panel::SelectedDebug => crate::debug_overlay_selected::show(ui, self.world),
             Panel::VisualLog => crate::visual_log_panel::show(ui, self.world),
@@ -4428,6 +4791,9 @@ impl TabViewer for PanelViewer<'_> {
             Panel::Goap => crate::goap_editor::panel::goap_editor_panel(ui, self.world),
             Panel::RigGraph => crate::rig_graph_panel::panel::rig_graph_panel(ui, self.world),
             Panel::DspGraph => crate::dsp::dsp_graph_panel(ui, self.world),
+            Panel::ConsoleVars => crate::console_vars_panel::console_vars_panel(ui, self.world),
+            Panel::ApiReference => crate::api_reference_panel::api_reference_panel(ui, self.world),
+            Panel::SpriteClip => crate::sprite_clip_editor::panel::sprite_clip_panel(ui, self.world),
         }
     }
 }
@@ -5666,6 +6032,220 @@ mod tests {
             vec![key(egui::Key::Z, command | egui::Modifiers::SHIFT)],
         );
         assert_eq!(x(&world, entity), 2.0, "Ctrl+Shift+Z redoes, it does not undo");
+    }
+
+    /// Frames, a pointer button and edits for the history-feedback tests: a world with one entity,
+    /// `edit_shortcuts` run as the shell runs it after the panels.
+    mod history_rig {
+        use super::*;
+        use crate::command::SetTransform;
+        use regia_core::math::Vec3;
+        use regia_scene::prelude::Transform;
+
+        pub(super) const POS: egui::Pos2 = egui::Pos2::new(10.0, 10.0);
+
+        pub(super) fn frame(ctx: &egui::Context, world: &mut World, events: Vec<egui::Event>) {
+            let raw = egui::RawInput {
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(raw, |ui| edit_shortcuts(ui.ctx(), world, false));
+            output.textures_delta.clear();
+        }
+        pub(super) fn ctrl(key: egui::Key) -> egui::Event {
+            egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::COMMAND,
+            }
+        }
+        pub(super) fn button(pressed: bool) -> egui::Event {
+            egui::Event::PointerButton {
+                pos: POS,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            }
+        }
+        /// One frame of a drag gesture: the edit is pushed, merging into the open entry.
+        pub(super) fn drag(world: &mut World, entity: Entity, x: f32) {
+            let mut command =
+                SetTransform::capture(world, entity, Transform::from_translation(Vec3::new(x, 0.0, 0.0)));
+            command.apply(world);
+            world
+                .get_resource_or_insert_with::<UndoStack>(UndoStack::new)
+                .push(Box::new(command));
+        }
+        pub(super) fn x(world: &World, entity: Entity) -> f32 {
+            world
+                .get::<Transform>(entity)
+                .map_or(f32::NAN, |t| t.translation.x)
+        }
+        pub(super) fn depth(world: &World) -> (usize, usize) {
+            let stack = world.resource::<UndoStack>();
+            (stack.undo_depth(), stack.redo_depth())
+        }
+        pub(super) fn world() -> (World, Entity) {
+            let mut world = World::new();
+            world.insert_resource(UndoStack::new());
+            let entity = world.spawn(Transform::IDENTITY).id();
+            (world, entity)
+        }
+        /// Every notification text posted so far, oldest first (`history()` answers newest first).
+        pub(super) fn notices(world: &World) -> Vec<String> {
+            world
+                .get_resource::<crate::notifications::Notifications>()
+                .map(|center| center.history().rev().map(|n| n.text.clone()).collect())
+                .unwrap_or_default()
+        }
+    }
+
+    /// UND-02: Ctrl+Z and Ctrl+Y pressed while a pointer button is held (a gizmo or slider drag in
+    /// progress) do nothing and say why; after the release the same key undoes the whole drag.
+    #[test]
+    fn undo_and_redo_wait_for_the_pointer_release() {
+        use history_rig::{POS, button, ctrl, depth, drag, frame, notices, world, x};
+
+        let (mut world, entity) = world();
+        let ctx = egui::Context::default();
+        // An earlier, finished edit gives redo something to step after an undo.
+        drag(&mut world, entity, 5.0);
+        world.resource_mut::<UndoStack>().seal();
+        frame(&ctx, &mut world, vec![ctrl(egui::Key::Z)]);
+        assert_eq!(depth(&world), (0, 1), "a free undo still runs");
+
+        // Press, then two frames of drag that merge into one open entry.
+        frame(
+            &ctx,
+            &mut world,
+            vec![egui::Event::PointerMoved(POS), button(true)],
+        );
+        drag(&mut world, entity, 1.0);
+        drag(&mut world, entity, 2.0);
+        assert_eq!(depth(&world), (1, 0), "the drag is one entry");
+
+        let before = notices(&world).len();
+        frame(&ctx, &mut world, vec![ctrl(egui::Key::Z)]);
+        assert_eq!(
+            x(&world, entity),
+            2.0,
+            "Ctrl+Z while held leaves the drag in place"
+        );
+        assert_eq!(depth(&world), (1, 0), "Ctrl+Z while held leaves the stack alone");
+        let notice = notices(&world);
+        assert!(
+            notice.len() > before && notice.last().is_some_and(|t| t.contains("Release")),
+            "the refusal says to release the button: {notice:?}"
+        );
+        frame(&ctx, &mut world, vec![ctrl(egui::Key::Y)]);
+        assert_eq!(depth(&world), (1, 0), "Ctrl+Y while held leaves the stack alone");
+
+        // The drag goes on after the refused key: still the same entry.
+        drag(&mut world, entity, 3.0);
+        assert_eq!(depth(&world), (1, 0), "the drag stays one entry");
+
+        frame(&ctx, &mut world, vec![button(false)]);
+        frame(&ctx, &mut world, vec![ctrl(egui::Key::Z)]);
+        assert_eq!(
+            x(&world, entity),
+            0.0,
+            "after the release Ctrl+Z undoes the whole drag"
+        );
+        assert_eq!(depth(&world), (0, 1));
+    }
+
+    /// UND-03: the undo and redo feedback names the entry the Edit menu shows ("Undo — …") in
+    /// the toast, in the log, and in the palette's status line.
+    #[test]
+    fn undo_and_redo_feedback_names_the_action() {
+        use history_rig::{ctrl, drag, frame, notices, world};
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone, Default)]
+        struct Capture(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Capture {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                if let Ok(mut log) = self.0.lock() {
+                    log.extend_from_slice(bytes);
+                }
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl Capture {
+            fn text(&self) -> String {
+                self.0
+                    .lock()
+                    .map(|log| String::from_utf8_lossy(&log).into_owned())
+                    .unwrap_or_default()
+            }
+        }
+
+        let (mut world, entity) = world();
+        let ctx = egui::Context::default();
+        drag(&mut world, entity, 1.0);
+        world.resource_mut::<UndoStack>().seal();
+        let entry = world
+            .resource::<UndoStack>()
+            .next_undo()
+            .expect("the edit is an entry");
+        assert!(!entry.is_empty());
+
+        let log = Capture::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::INFO)
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        // With a single scoped dispatcher alive, tracing caches a callsite's interest from the
+        // default of whichever thread reaches it first, so a parallel test reaching the history
+        // log line with no subscriber could disable it for this one. A second live dispatcher
+        // makes the interest a union over every dispatcher (re-checked per event), and creating
+        // it rebuilds any interest already cached.
+        let _union = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+        tracing::subscriber::with_default(subscriber, || {
+            frame(&ctx, &mut world, vec![ctrl(egui::Key::Z)]);
+            assert_eq!(world.resource::<UndoStack>().redo_depth(), 1, "Ctrl+Z undid");
+            let undo_toast = notices(&world);
+            assert!(
+                undo_toast
+                    .iter()
+                    .any(|t| t.contains("Undid") && t.contains(&entry)),
+                "the undo toast names the entry `{entry}`: {undo_toast:?}"
+            );
+            frame(&ctx, &mut world, vec![ctrl(egui::Key::Y)]);
+            assert_eq!(world.resource::<UndoStack>().undo_depth(), 1, "Ctrl+Y redid");
+            let redo_toast = notices(&world);
+            assert!(
+                redo_toast
+                    .iter()
+                    .any(|t| t.contains("Redid") && t.contains(&entry)),
+                "the redo toast names the entry `{entry}`: {redo_toast:?}"
+            );
+        });
+        let text = log.text();
+        let lines: Vec<&str> = text.lines().filter(|l| l.contains(&entry)).collect();
+        assert!(
+            lines.iter().any(|l| l.contains("undo")) && lines.iter().any(|l| l.contains("redo")),
+            "the log names the undone and the redone entry `{entry}`:\n{text}"
+        );
+
+        // The palette's Edit ▸ Undo and Edit ▸ Redo rows report the entry too.
+        let undo = crate::command_palette::run(&mut world, "edit.undo").unwrap_or_default();
+        assert!(
+            undo.contains("Undid") && undo.contains(&entry),
+            "palette undo status `{undo}` names `{entry}`"
+        );
+        let redo = crate::command_palette::run(&mut world, "edit.redo").unwrap_or_default();
+        assert!(
+            redo.contains("Redid") && redo.contains(&entry),
+            "palette redo status `{redo}` names `{entry}`"
+        );
     }
 
     /// ADR-7496: `editor.menu_list` answers `crate::menus::menu_tree`, and

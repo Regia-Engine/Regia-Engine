@@ -119,6 +119,7 @@ pub use ambience::{
     call_position, foliage_flutter, next_interval, pick_variant, spot_hearing, stop_bed_voices,
     test_tone_loopgens,
 };
+pub use ambience::{RUSTLE_SAMPLE_MIN_M, canopy_wind_at};
 pub use announcer::{AnnounceOutcome, AnnouncePriority, Announcer, AnnouncerBank, QueuedLine};
 pub use audio::BusStatus;
 pub use audio::{AmbienceFileInfo, ConvolutionReport, ImpulseResponseInfo, TimeStretchVoiceInfo};
@@ -130,6 +131,7 @@ pub use audio::{MAX_MIXDOWN_STEMS, MIXDOWN_SAMPLE_RATES, MixdownBlock, MixdownSe
 pub use audio::{PatchInfo, PatchLayerInfo, PatchParamInfo};
 // The gameplay pause of the mixer (ADR-10105).
 pub use audio::{DEFAULT_PAUSE_EXEMPT_BUSES, GAME_PAUSE_FADE};
+pub use audio::{VoiceInfo, voice_kind_name};
 pub use audio_zone::{
     ArmedZone, AudioRockField, AudioZonePortals, FieldRoute, FnRockField, PlacedZone, PortalRoute, RockField,
     RockTuning, ZoneField, ZoneHearing, ZonePortal, rock_thickness, scaled_range,
@@ -297,6 +299,30 @@ pub mod dsp_graph;
 pub mod dsp;
 pub use dsp::{DspGraphPlugin, DspLoad, DspSetError, DspState};
 
+// Lock-free main-track final-mix echo reference tap (spec 59 § 2.7, ADR-11571).
+mod echo_tap;
+pub use echo_tap::{ECHO_TAP_CAPACITY, EchoTapBatch};
+
+// Spatial acoustics from the world: extended sources, spectral occlusion with diffraction,
+// geometry-derived rooms and early reflections, per-tier budgets (ADR-11235).
+pub mod acoustics;
+pub use acoustics::{AcousticsPlugin, AcousticsTier, AudioAcoustics, AudioExtendedSource};
+
 // Audio stream-thread lifecycle counts, a test diagnostic for the reopen handle tests (ADR-12504).
 #[doc(hidden)]
 pub use platform::{StreamThreadCounts, stream_thread_counts};
+
+// Offline checks and finite seeded SFX (ADR-12145).
+pub mod offline_tools;
+
+/// Activation/lifecycle controls for the non-atomic browser output (ADR-11302).
+#[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+#[path = "platform/web.rs"]
+pub mod web;
+
+// Browser audio activation: the unlock state machine and the one-shot hold (spec 141 § 6, ADR-11330).
+mod web_unlock;
+pub use web_unlock::{
+    ActivationKind, ActivationRefusal, AudioUnlock, AudioUnlockStatus, OneShotHold, OneShotHoldBounds,
+    UnlockAction, UnlockPhase,
+};

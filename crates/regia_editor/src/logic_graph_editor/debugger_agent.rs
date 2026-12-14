@@ -2,8 +2,8 @@
 //! The agent surface of the Logic Graph panel's debugger and authoring helpers (ADR-8021,
 //! `book/agents/logic-graph.md`): `editor.logic_palette_search`, `editor.logic_variables`,
 //! `editor.logic_variable_set`, `editor.logic_variable_remove`, `editor.logic_breakpoint_set`,
-//! `editor.logic_breakpoint_list`, `editor.logic_watch`, `editor.logic_evaluate` and
-//! `editor.logic_goto_node`. Each calls the same function as the panel control it mirrors. Errors are
+//! `editor.logic_breakpoint_list`, `editor.logic_watch`, `editor.logic_evaluate`,
+//! `editor.logic_goto_node`, `editor.logic_debug_target` and `editor.logic_hover`. Each calls the same function as the panel control it mirrors. Errors are
 //! `F0002` with `data.reason`.
 
 use serde_json::{Value, json};
@@ -168,7 +168,7 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                 "logic_breakpoint_set",
                 "Set, enable, disable or remove a rule or event breakpoint of the open graph (saved per \
                  user in .regia/logic_breakpoints.ron, never in the asset; applied to running graphs of \
-                 the file in development builds). A rule breakpoint pauses at the end of a tick the \
+                 the file in every build profile, in play-in-editor or in a launched game). A rule breakpoint pauses at the end of a tick the \
                  rule fires in, an event breakpoint at the end of the tick its inbox event arrives in.",
                 &const {
                     [
@@ -200,7 +200,7 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                 "logic_breakpoint_list",
                 "The open graph's breakpoints (rule and event, enabled or not, with the node Go to \
                  selects), the breakpoints that paused the watched graph on its newest tick, the \
-                 breakpoint file and whether this build applies them.",
+                 breakpoint file and `applies` (true: breakpoints apply in every build profile).",
                 &[],
                 "{ graph, file, applies, rules, events, hits, step_to_fire }",
                 false,
@@ -273,7 +273,220 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
             ),
             goto_node as Handler,
         ),
+        (
+            m(
+                "editor.logic_debug_target",
+                "logic_debug_target",
+                "Where the Logic Graph debugger looks for running graphs: `auto` (play-in-editor while it \
+                 runs, else the game the editor launched), `play` (play-in-editor only) or `launch` (the \
+                 launched game, release builds included, through its agent server). `dir` names a game's \
+                 agent directory to attach to instead of the launcher's (empty clears it). Breakpoints, \
+                 pause / step / resume, the Watch list and pin values then work on that game. Answers \
+                 the connection and the game's graphs (`runs_open_file`: its definition is the open \
+                 file's, saved or as edited).",
+                &const {
+                    [
+                        p("target", "string", false, "auto, play or launch."),
+                        p(
+                            "dir",
+                            "string",
+                            false,
+                            "A running game's agent directory (empty: the launcher's).",
+                        ),
+                    ]
+                },
+                "{ target, dir, dir_override, attached, connected, error, answers, watched, graphs: \
+                 [{ entity, fingerprint, rules, running, paused, ticks, runs_open_file }] }",
+                false,
+            ),
+            debug_target as Handler,
+        ),
+        (
+            m(
+                "editor.logic_hover",
+                "logic_hover",
+                "What hovering a pin or a wire of the open graph shows while a graph is watched (paused \
+                 at a breakpoint, or Live): for `node` + `pin` (in or out) or `wire` ([from, to]), \
+                 whether the rule's flow passed it on the newest traced tick, the rule's activity and \
+                 fires, the rule guard up to it evaluated now, and for an action's in pin each \
+                 parameter's value now. Works for play-in-editor and launched games alike.",
+                &const {
+                    [
+                        p("node", "number", false, "The node whose pin to read."),
+                        p("pin", "string", false, "in or out (default out)."),
+                        p("wire", "array", false, "[from, to]: a wire of the open graph."),
+                    ]
+                },
+                "{ node, pin, wire?, kind, rule, tick, flow, activity, fires, guard, guard_error?, \
+                 bindings: [{ name, value?, error? }], snapshot_tick, paused, lines }",
+                false,
+            ),
+            hover as Handler,
+        ),
     ]
+}
+
+fn hover(world: &mut World, params: &Value) -> Result<Value, RpcError> {
+    use super::watch::{PinSide, pin_value, wire_value};
+    require_open(world)?;
+    let wire = match params.get("wire") {
+        None | Some(Value::Null) => None,
+        Some(Value::Array(ends)) if ends.len() == 2 => {
+            let end = |v: &Value| v.as_u64().and_then(|n| NodeId::try_from(n).ok());
+            match (end(&ends[0]), end(&ends[1])) {
+                (Some(a), Some(b)) => Some((a, b)),
+                _ => {
+                    return Err(refused(
+                        "bad_value",
+                        "`wire` must be [from, to] node ids",
+                        "see editor.logic_state wires",
+                    ));
+                }
+            }
+        }
+        Some(_) => {
+            return Err(refused(
+                "bad_value",
+                "`wire` must be [from, to] node ids",
+                "see editor.logic_state wires",
+            ));
+        }
+    };
+    let node = node_param(params, "node")?;
+    let side = match params.get("pin") {
+        None | Some(Value::Null) => PinSide::Out,
+        Some(v) => v.as_str().and_then(PinSide::parse).ok_or_else(|| {
+            refused(
+                "bad_value",
+                "`pin` must be in or out",
+                "see book/agents/logic-graph.md",
+            )
+        })?,
+    };
+    let editor = world.resource::<LogicEditor>();
+    let (doc, live, snapshot) = (
+        &editor.doc,
+        editor.live.as_ref(),
+        editor.watches.snapshot.as_ref(),
+    );
+    let value = match (wire, node) {
+        (Some((from, to)), _) => wire_value(doc, live, snapshot, from, to).ok_or_else(|| {
+            refused(
+                "no_such_wire",
+                format!("the open graph has no wire {from} → {to}"),
+                "see editor.logic_state wires",
+            )
+        })?,
+        (None, Some(id)) => pin_value(doc, live, snapshot, id, side).ok_or_else(|| {
+            refused(
+                "no_such_pin",
+                format!("node {id} has no {} pin", side.name()),
+                "an event node has only an out pin; see editor.logic_state nodes",
+            )
+        })?,
+        (None, None) => {
+            return Err(refused(
+                "missing_param",
+                "pass `node` (and `pin`) or `wire`",
+                "see book/agents/logic-graph.md",
+            ));
+        }
+    };
+    let bindings: Vec<Value> = value
+        .bindings
+        .iter()
+        .map(|(name, v)| match v {
+            Ok(v) => json!({ "name": name, "value": v }),
+            Err(e) => json!({ "name": name, "error": e }),
+        })
+        .collect();
+    let mut out = json!({
+        "node": value.node,
+        "pin": value.side.name(),
+        "kind": value.kind,
+        "rule": value.rule,
+        "tick": value.tick,
+        "flow": value.flow,
+        "activity": value.activity,
+        "fires": value.fires,
+        "guard": value.guard.as_ref().and_then(|g| g.as_ref().ok().copied()),
+        "bindings": bindings,
+        "snapshot_tick": value.snapshot_tick,
+        "paused": value.paused,
+        "lines": value.lines(),
+    });
+    if let Some((from, to)) = wire {
+        out["wire"] = json!([from, to]);
+    }
+    if let Some(Err(e)) = &value.guard {
+        out["guard_error"] = json!(e);
+    }
+    Ok(out)
+}
+
+fn debug_target(world: &mut World, params: &Value) -> Result<Value, RpcError> {
+    let target = match params.get("target") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(
+            v.as_str()
+                .and_then(super::remote::DebugTarget::parse)
+                .ok_or_else(|| {
+                    refused(
+                        "bad_target",
+                        "`target` must be auto, play or launch",
+                        "see book/agents/logic-graph.md",
+                    )
+                })?,
+        ),
+    };
+    let dir = match params.get("dir") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if s.trim().is_empty() => Some(None),
+        Some(Value::String(s)) => Some(Some(std::path::PathBuf::from(s.trim()))),
+        Some(_) => {
+            return Err(refused(
+                "bad_value",
+                "`dir` must be a string",
+                "pass a game's agent directory, or an empty string",
+            ));
+        }
+    };
+    let mut editor = world.get_resource_or_insert_with(LogicEditor::default);
+    let editor = &mut *editor;
+    if let Some(target) = target {
+        editor.remote.target = target;
+    }
+    if let Some(dir) = dir {
+        editor.remote.dir_override = dir;
+    }
+    let prints = super::remote::fingerprints(editor);
+    let remote = &editor.remote;
+    let graphs: Vec<Value> = remote
+        .graphs
+        .iter()
+        .map(|g| {
+            json!({
+                "entity": g.entity,
+                "fingerprint": g.fingerprint,
+                "rules": g.rules,
+                "running": g.running,
+                "paused": g.paused,
+                "ticks": g.ticks,
+                "runs_open_file": prints.contains(&g.fingerprint),
+            })
+        })
+        .collect();
+    Ok(json!({
+        "target": remote.target.name(),
+        "dir": remote.dir.as_ref().map(|d| d.display().to_string()),
+        "dir_override": remote.dir_override.as_ref().map(|d| d.display().to_string()),
+        "attached": remote.attached(),
+        "connected": remote.connected,
+        "error": remote.error,
+        "answers": remote.answers,
+        "watched": if remote.attached() { editor.live.as_ref().map(|l| l.entity) } else { None },
+        "graphs": graphs,
+    }))
 }
 
 /// `F0002` with `data.reason`.
@@ -544,7 +757,7 @@ fn breakpoint_list(world: &mut World, _params: &Value) -> Result<Value, RpcError
     Ok(json!({
         "graph": key,
         "file": root.join(super::breakpoints::BREAKPOINTS_FILE).display().to_string(),
-        "applies": cfg!(debug_assertions),
+        "applies": true,
         "rules": rules,
         "events": events,
         "hits": editor.breakpoints.hits,

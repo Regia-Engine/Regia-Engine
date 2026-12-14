@@ -211,6 +211,44 @@ fn the_dropdown_choice_applies_to_the_plain_play_request() {
     );
 }
 
+/// PIE-05 (ADR-13225): Play from here starts the player on the clicked point, leaves the edit
+/// world's starts alone and never changes the dropdown's choice; the session reports the point.
+#[test]
+fn from_a_clicked_point_spawns_the_player_on_the_point() {
+    let mut app = edit_app();
+    two_starts(&mut app);
+    let at = Vec3::new(-6.0, 0.5, 7.0);
+    assert!(regia_editor::viewport_context_menu::play_from_here(
+        app.world_mut(),
+        at
+    ));
+    let request = app
+        .world_mut()
+        .resource_mut::<regia_editor::pie::PieRequests>()
+        .queue
+        .pop()
+        .expect("queued");
+    let mut session = start(&mut app, request, Some(game(spawn_pawn)));
+    assert!(
+        near(named(session.app.world_mut(), "Pawn"), at),
+        "the pawn spawns on the point {at:?}"
+    );
+    assert_eq!(edit_starts(&mut app), 2, "the edit world keeps both starts");
+    assert_eq!(
+        app.world()
+            .get_resource::<PlayStartChoice>()
+            .copied()
+            .unwrap_or_default(),
+        PlayStartChoice::default()
+    );
+    sync_status(app.world_mut(), Some(&session));
+    let started = app.world().resource::<PieStatus>().start;
+    assert!(
+        matches!(started, Some(PlayStart::Point(p)) if near(p.get(), at)),
+        "{started:?}"
+    );
+}
+
 #[test]
 fn from_editor_camera_without_a_player_places_the_play_camera() {
     let mut app = edit_app();
@@ -878,4 +916,101 @@ fn device_controls_through_the_dispatcher_share_pad_input_and_do_not_restart_pla
     );
     window.sync(app.world_mut(), session.as_mut(), &mut platform);
     assert!(messages::<GamepadButtonChanged>(&session).is_empty());
+}
+
+fn has_named(world: &mut World, name: &str) -> bool {
+    world.query::<&Name>().iter(world).any(|n| n.as_str() == name)
+}
+
+/// The play target (ADR-13224): a picked or default level plays from its file on disk, the open
+/// level from the edit world, and a missing default is refused before anything is queued.
+#[test]
+fn play_starts_from_a_picked_or_default_level_file_and_refuses_a_missing_default() {
+    let root = regia_test_utils::unique_temp_dir("pie-play-target");
+    std::fs::create_dir_all(root.join("assets/levels")).expect("dirs");
+    let manifest = "[project]\nname = \"t\"\nid = \"com.example.t\"\n";
+    std::fs::write(root.join("Regia.toml"), manifest).expect("manifest");
+    let mut app = edit_app();
+    app.world_mut()
+        .insert_resource(regia_editor::agent_ext::EditorProject {
+            root: Some(root.clone()),
+        });
+    // The file on disk holds "Disk rock"; the edit world then moves on to "Edit rock".
+    let disk = create(&mut app, "Disk rock", Vec3::new(5.0, 0.0, 0.0), false);
+    let open = app.world().resource::<level_io::OpenLevel>().clone();
+    level_io::save_level_file(app.world_mut(), &open, &root.join("assets/levels/disk.level.ron"))
+        .expect("save");
+    let entity = find(app.world_mut(), disk).expect("disk rock");
+    app.world_mut().despawn(entity);
+    create(&mut app, "Edit rock", Vec3::ZERO, false);
+
+    let world = app.world_mut();
+    assert_eq!(
+        reason(call(world, "editor.play", json!({ "level": "default" }))),
+        "play_level_no_default"
+    );
+    assert_eq!(
+        reason(call(
+            world,
+            "editor.play",
+            json!({ "level": "../disk.level.ron" })
+        )),
+        "play_level_invalid"
+    );
+    assert_eq!(
+        reason(call(
+            world,
+            "editor.play",
+            json!({ "level": "levels/gone.level.ron" })
+        )),
+        "play_level_not_found"
+    );
+    assert!(
+        world
+            .resource::<regia_editor::pie::PieRequests>()
+            .queue
+            .is_empty(),
+        "a refused target queues nothing"
+    );
+
+    // A picked level plays its file; the edit world is not touched.
+    let answer = call(world, "editor.play", json!({ "level": "levels/disk.level.ron" })).expect("play");
+    assert_eq!(
+        answer["level"],
+        json!({ "target": "picked", "path": "levels/disk.level.ron" })
+    );
+    let mut session = None;
+    drain(&mut app, &mut session, None);
+    let sess = session.as_mut().expect("session");
+    assert!(has_named(sess.app.world_mut(), "Disk rock"));
+    assert!(!has_named(sess.app.world_mut(), "Edit rock"));
+    let _ = apply_request(app.world_mut(), &mut session, PieRequest::Stop, None);
+    assert!(has_named(app.world_mut(), "Edit rock"));
+    assert!(!has_named(app.world_mut(), "Disk rock"));
+
+    // The open level plays the edit world.
+    let answer = call(app.world_mut(), "editor.play", json!({ "level": "open" })).expect("play");
+    assert_eq!(answer["level"], json!({ "target": "open", "path": null }));
+    drain(&mut app, &mut session, None);
+    let sess = session.as_mut().expect("session");
+    assert!(has_named(sess.app.world_mut(), "Edit rock"));
+    assert!(!has_named(sess.app.world_mut(), "Disk rock"));
+    let _ = apply_request(app.world_mut(), &mut session, PieRequest::Stop, None);
+
+    // The toolbar's Default level, once the project has one, applies to the plain Play request.
+    std::fs::write(
+        root.join("Regia.toml"),
+        format!("{manifest}startup_level = \"levels/disk.level.ron\"\n"),
+    )
+    .expect("manifest");
+    app.world_mut()
+        .insert_resource(regia_editor::play_target::PlayTargetChoice {
+            level: regia_editor::play_target::PlayLevel::Default,
+            picked: None,
+        });
+    let mut sess = start(&mut app, PieRequest::Play, None);
+    assert!(has_named(sess.app.world_mut(), "Disk rock"));
+    assert!(!has_named(sess.app.world_mut(), "Edit rock"));
+    let _ = apply_request(app.world_mut(), &mut Some(sess), PieRequest::Stop, None);
+    let _ = std::fs::remove_dir_all(&root);
 }

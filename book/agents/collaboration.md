@@ -4,8 +4,10 @@ Collaboration is off by default. Open **Collaboration** through the command pale
 (`editor.command { "run": "window.collaboration" }`). Tab reaches its named fields and
 buttons; Enter/Space activates buttons. UI scale and theme tokens apply.
 Closing the window keeps the session active; use Leave to end it. This is a trusted
-LAN feature: names are self-reported and traffic is unencrypted. Open the same saved level
-in each editor. Presence never transfers assets or edits; graph documents remain single-user.
+LAN feature: names are self-reported and traffic is unencrypted. The UDP presence
+layer carries cameras and selections only; level edits replicate over the accompanying
+TCP edit channel described in [Live co-editing: the edit channel](co-editing.md).
+Asset replication and graph documents remain single-user.
 
 ## Host, join, accept, leave
 
@@ -44,19 +46,15 @@ be jumped to. Independent additional viewport windows are not published in this 
 
 ## Design limits
 
-Collaboration is presence only (KI-ED-118, ADR-10216). These are the shape of the
-feature, not missing pieces of it:
+The UDP presence layer carries cameras and selections only (ADR-7842, ADR-10216). Level
+edits travel over the separate TCP edit channel ([Live co-editing: the edit channel](co-editing.md)).
+These presence-layer limits still apply:
 
-- No edit or asset replication: presence never changes another editor's level, assets or undo history.
-- No encryption and no account identity: names are self-reported and traffic is plain UDP on a trusted LAN.
+- No asset replication: asset files and graph documents are not replicated over presence or the edit channel yet.
+- No encryption and no account identity: names are self-reported and traffic is plain UDP/TCP on a trusted LAN.
 - No discovery, relay or reconnect: you give the host's address, and a lost session is joined again by hand.
 - Only the main viewport's active pane is shared; a selection snapshot holds at most 64 entities.
-- A stall of more than five seconds ends the session.
-
-Editing the same level together would need an ordering model for edits, conflict
-rules and identity, which presence deliberately has none of. That is a separate
-design (`v08-spec-live-coediting`, conditional); until it is built, work on one
-level together through version control (the VCS panel).
+- A presence stall of more than five seconds ends the session.
 
 ## Contract and limits
 
@@ -99,9 +97,21 @@ user pending until accepted, jump, leaving, loss, ordering, validation, bounded 
 theme-based indicators and keyboard operation. The dispatcher integration test uses real
 loopback sockets and `regia_agent` request/reply dispatch. No GPU or golden is needed.
 
-P-333 edit replication is designed only (ADR-7842): future commands must pass through host
-dispatch in sequence with atomic per-entity soft locks and revision checks. This wave builds
-presence and P-334 jump only.
+For host-ordered level edit replication over the edit channel, see
+[Live co-editing: the edit channel](co-editing.md).
 
 When selections overlap, the remote silhouette's outer ring alternates participant colors;
 the local selection keeps its inner outline. This preserves both local and remote indicators.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+editor.collab_host
+editor.collab_join {"address": "<address>", "name": "<name>"}
+editor.collab_jump {"participant": 1}
+editor.collab_leave
+editor.collab_participants
+```

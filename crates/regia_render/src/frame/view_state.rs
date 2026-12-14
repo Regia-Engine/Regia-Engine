@@ -60,6 +60,7 @@ pub(crate) struct ViewState {
     vendor_upscaler: crate::upscaler::vendor::dlss::FrameVendor,
     texture_lod_bias: f32,
     sun_pages: crate::paged_shadow::SunPageCache,
+    foliage_drift: crate::foliage_dynamics::FoliageShadowDrift,
     atlas_tiles: crate::paged_shadow::AtlasTileCache,
     csm_valid: bool,
     atlas_valid: bool,
@@ -168,6 +169,7 @@ impl ViewState {
             vendor_upscaler: Default::default(),
             texture_lod_bias: 0.0,
             sun_pages: Default::default(),
+            foliage_drift: Default::default(),
             atlas_tiles: Default::default(),
             csm_valid: false,
             atlas_valid: false,
@@ -296,6 +298,7 @@ impl FrameRenderer {
         swap(&mut self.vendor_upscaler, &mut view.vendor_upscaler);
         swap(&mut self.texture_lod_bias, &mut view.texture_lod_bias);
         swap(&mut self.sun_pages, &mut view.sun_pages);
+        swap(&mut self.foliage_drift, &mut view.foliage_drift);
         swap(&mut self.atlas_tiles, &mut view.atlas_tiles);
         swap(&mut self.csm_valid, &mut view.csm_valid);
         swap(&mut self.atlas_valid, &mut view.atlas_valid);

@@ -577,7 +577,10 @@ impl MatchSession {
         self.win_rule.evaluate(view)
     }
 
-    /// Record a kill on the ledger. Teams outside the ledger cap are ignored.
+    /// Record an explicit historical kill on the ledger. Teams outside the ledger cap are ignored.
+    ///
+    /// This host-side note supports backfilling end statistics, including after match end.
+    /// Gameplay damage uses [`Self::credit_kill`], which checks for live play.
     pub fn note_kill(&mut self, tick: u64, killer_team: u8, victim_team: u8) {
         self.ledger.note_kill(tick, killer_team, victim_team);
     }
@@ -742,6 +745,9 @@ impl MatchSession {
         }
         if plan.reset_play {
             self.board.reset_play();
+            // Round scores and assist contributions restart with play. The end ledger is
+            // per match: keep its first kill and start tick until launch_row (ADR-10211).
+            self.ledgers.reset_match_stats();
             self.respawns.clear();
             self.waves.reset();
             self.race.reset();

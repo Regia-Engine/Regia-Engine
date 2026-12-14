@@ -1,0 +1,32 @@
+[package]
+name = "regia_phys_core"
+description = "Deterministic physics core: Strict/Fast modes, the DetMath providers (pinned libm, portable trig), the lockstep math, the FTZ/DAZ guard, the raw-bits state codec, the state hash and the deterministic broadphase and spatial index (ADR-14144, ADR-14209)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+# Pure-Rust transcendentals for the `PinnedLibm` provider and `math`. The workspace pins it exactly (`=0.2.16`):
+# a patch release could move a transcendental by one ulp and desync a lockstep match between builds, so a bump
+# is a sim-version change (ADR-8012 A-4).
+libm = { workspace = true }
+# The state hash's `Mix` is a hashing `serde::Serializer` (ADR-8047), the state codec reports errors through
+# serde's error traits, and `Mode` derives serde for settings files.
+serde = { workspace = true }
+# A warning when the FTZ/DAZ watch finds a changed environment, and trace spans on snapshot and restore.
+tracing = { workspace = true }
+# Optional scoped multi-threaded task pool for `Mode::Fast` (`parallel` feature, off by default so
+# lockstep crates never link any `bevy_*` dependency).
+bevy_tasks = { workspace = true, optional = true }
+
+[features]
+# `fpu::set_flush_to_zero_for_tests`: plants FTZ on the calling thread so a test can prove a guard resets it
+# (ADR-8526). Dev-dependencies only; never a runtime feature.
+fp-test-hooks = []
+# Multi-threaded `Mode::Fast` execution using scoped `bevy_tasks::TaskPool` tasks (off by default).
+parallel = ["dep:bevy_tasks"]

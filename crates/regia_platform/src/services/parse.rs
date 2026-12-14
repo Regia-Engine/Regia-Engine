@@ -71,7 +71,10 @@ pub(crate) fn first_apple_language(output: &str) -> Option<String> {
 }
 
 /// `MemTotal` from `/proc/meminfo`, in bytes.
-#[cfg_attr(any(windows, target_os = "macos", target_os = "ios"), allow(dead_code))]
+#[cfg_attr(
+    any(windows, target_os = "macos", target_os = "ios", target_arch = "wasm32"),
+    allow(dead_code)
+)]
 pub(crate) fn meminfo_total_bytes(meminfo: &str) -> Option<u64> {
     let line = meminfo.lines().find(|l| l.starts_with("MemTotal:"))?;
     let mut fields = line["MemTotal:".len()..].split_whitespace();

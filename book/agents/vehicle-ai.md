@@ -94,3 +94,14 @@ The driver system runs in `FixedUpdate` inside `PhysicsStep`, after the velocity
 No lane changes or overtaking, and no junction priority: two routes that cross do not yield to each other. The
 leader must be on the driver's own path; a car merging from the side counts once it is on it. A recovery reverses
 without looking behind.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+vehicle_ai.set_params {"entity": 4294967310, "max_speed": 12.0, "time_headway": 1.5}
+vehicle_ai.status {"entity": 4294967310}
+vehicle_ai.stop {"entity": 4294967310}
+```

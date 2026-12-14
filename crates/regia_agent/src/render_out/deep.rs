@@ -62,6 +62,9 @@ pub(crate) fn offscreen_pixels_deep(
             .unwrap_or(0);
         runtime.0.set_glass(extracted.glass.clone());
         runtime.0.set_valley_mist(extracted.valley_mist.clone());
+        runtime
+            .0
+            .set_sparse_volumes(&extracted.sparse_volumes, extracted.volume_quality);
         runtime.0.set_mask_decals(&extracted.mask_decals);
         runtime.0.set_morph_instances(&extracted.morphs);
         let scene = extracted.frame_scene(view_index, width, height);

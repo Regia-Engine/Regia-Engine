@@ -43,7 +43,8 @@ pub fn new_launch_token() -> String {
 }
 
 /// The `adb -s <serial>` arguments that start `component` with `launch`'s options: `shell am start
-/// -n <component>`, plus `--es <EXTRA> <value>` when the launch carries any option. The value is one
+/// -n <component>` (`-S` for a remote-cache launch), plus `--es <EXTRA> <value>` when the launch
+/// carries any option. The value is one
 /// word of `0-9`, `a-z` and `.`, so the device shell (which `adb shell` joins the arguments for)
 /// needs no quoting.
 ///
@@ -55,6 +56,11 @@ pub fn am_start_args(component: &str, launch: &DevLaunch) -> Result<Vec<String>,
         .into_iter()
         .map(str::to_owned)
         .collect();
+    if launch.remote_assets.is_some() {
+        // The runtime reads the capability at startup. A singleTask activity already running
+        // would receive a new intent without rebuilding its asset server.
+        args.insert(3, "-S".into());
+    }
     if !launch.is_empty() {
         args.extend(["--es".to_owned(), dev_launch::EXTRA.to_owned(), launch.encode()?]);
     }
@@ -162,6 +168,30 @@ mod tests {
     use regia_framework::dev_launch::DevAgent;
 
     #[test]
+    fn a_remote_cache_launch_starts_a_fresh_process_for_its_capability() {
+        let launch = DevLaunch {
+            remote_assets: Some(DevAgent {
+                port: 47812,
+                token: new_launch_token(),
+                host: None,
+            }),
+            ..Default::default()
+        };
+        let args = am_start_args("dev.regia.test/.RegiaActivity", &launch).expect("encodes");
+        assert_eq!(
+            &args[..6],
+            [
+                "shell",
+                "am",
+                "start",
+                "-S",
+                "-n",
+                "dev.regia.test/.RegiaActivity"
+            ]
+        );
+    }
+
+    #[test]
     fn am_start_carries_the_options_as_one_plain_extra() {
         let token = new_launch_token();
         assert!(dev_launch::check_token(&token).is_ok(), "{token}");
@@ -173,6 +203,7 @@ mod tests {
                 token: token.clone(),
                 host: None,
             }),
+            remote_assets: None,
         };
         let args = am_start_args("com.example.game/.RegiaActivity", &launch).expect("encodes");
         assert_eq!(

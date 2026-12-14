@@ -124,3 +124,13 @@ emitter. A missing `GlassPressure` is treated as 101.3 kPa. `GlassPressure { out
 on the pane sets the vent direction and the inside pressure. Games can send `GlassBreach`
 themselves and override the presets in `GlassEffectSettings`; `GlassBreachFired` reports what
 played and the sound emitter entity. `audio.propagation` on that emitter shows the paths.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+render.canopy_glass
+render.glass_view {"entity": 4294967321}
+```

@@ -2,7 +2,7 @@
 //! Sound assets and playback parameters (`docs/specs/16-audio.md` § 2).
 //!
 //! A [`SoundAsset`] is either [`Static`](SoundSource::Static) (decoded PCM in memory, for short
-//! SFX) or [`Streaming`](SoundSource::Streaming) (decoded on the fly, for music/ambience/long
+//! SFX) or `Streaming` (native decode on the fly, for music/ambience/long
 //! VO). Streaming sources are stored as factories because a kira streaming decoder is single-use:
 //! the factory re-opens the underlying bytes for every instance.
 
@@ -11,20 +11,24 @@ use std::time::Duration;
 
 use kira::{
     Decibels, Panning, PlaySoundError, PlaybackRate,
-    sound::{
-        FromFileError,
-        static_sound::{StaticSoundData, StaticSoundSettings},
-        streaming::StreamingSoundData,
-    },
+    sound::static_sound::{StaticSoundData, StaticSoundSettings},
 };
+
+#[cfg(not(target_arch = "wasm32"))]
+use kira::sound::{FromFileError, streaming::StreamingSoundData};
 
 use crate::clip::SoundClip;
 use crate::decode::{SoundDecodeLimits, decode_static_bytes, decode_static_file};
 use crate::error::AudioError;
 
 /// Creates a fresh streaming decoder each call.
+#[cfg(not(target_arch = "wasm32"))]
 pub type StreamingFactory =
     Arc<dyn Fn() -> Result<StreamingSoundData<FromFileError>, AudioError> + Send + Sync>;
+
+/// Browser streaming is unavailable: a factory can refuse, but cannot return a native decoder.
+#[cfg(target_arch = "wasm32")]
+pub type StreamingFactory = Arc<dyn Fn() -> Result<std::convert::Infallible, AudioError> + Send + Sync>;
 
 /// Decodes a whole streaming source into memory within the limits
 /// (`SoundAsset::decode_to_memory_with_limits`).
@@ -139,6 +143,7 @@ pub(crate) enum PlayData {
     /// In-memory sound.
     Static(StaticSoundData),
     /// Streaming sound.
+    #[cfg(not(target_arch = "wasm32"))]
     Streaming(StreamingSoundData<FromFileError>),
 }
 
@@ -172,6 +177,7 @@ impl PlayData {
     pub(crate) fn with_fade_in(self, tween: kira::Tween) -> Self {
         match self {
             Self::Static(data) => Self::Static(data.fade_in_tween(tween)),
+            #[cfg(not(target_arch = "wasm32"))]
             Self::Streaming(data) => Self::Streaming(data.fade_in_tween(tween)),
         }
     }
@@ -269,6 +275,7 @@ impl SoundAsset {
     }
 
     /// Opens a file for streaming (music, ambience, long VO). Each play re-opens the file.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn from_file_streaming(path: impl Into<String>) -> Result<Self, AudioError> {
         let path = path.into();
         let probe = StreamingSoundData::from_file(&path).map_err(|e| AudioError::load(&path, e))?;
@@ -296,6 +303,7 @@ impl SoundAsset {
 
     /// A streaming sound over in-memory bytes (tests and procedurally-generated music: the
     /// decoder walks a clone of the cursor each play).
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn streaming_from_bytes(bytes: Arc<Vec<u8>>, label: &str) -> Result<Self, AudioError> {
         let probe = StreamingSoundData::from_cursor(std::io::Cursor::new((*bytes).clone()))
             .map_err(|e| AudioError::load(label, e))?;
@@ -323,12 +331,25 @@ impl SoundAsset {
         })
     }
 
+    /// Browser streaming is not available in the single-thread bring-up (ADR-11302).
+    #[cfg(target_arch = "wasm32")]
+    pub fn from_file_streaming(path: impl Into<String>) -> Result<Self, AudioError> {
+        Err(AudioError::load(path.into(), "web_streaming_unsupported"))
+    }
+
+    /// Browser streaming refuses encoded bytes rather than decoding an unbounded long stream.
+    #[cfg(target_arch = "wasm32")]
+    pub fn streaming_from_bytes(_bytes: Arc<Vec<u8>>, label: &str) -> Result<Self, AudioError> {
+        Err(AudioError::load(label, "web_streaming_unsupported"))
+    }
+
     /// A streaming sound from a caller's decoder: `factory` builds a fresh kira
     /// `StreamingSoundData` for every play (a decoder is single-use), typically
     /// `StreamingSoundData::from_decoder` over a procedural or custom source. `duration_secs` is
     /// the stream's length (NaN when unknown; 0 means empty), used to check loop regions and by
     /// the underrun watch. Such a sound has no in-memory form:
     /// [`SoundAsset::decode_to_memory`] returns an error for it.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn from_streaming_factory(
         factory: impl Fn() -> Result<StreamingSoundData<FromFileError>, AudioError> + Send + Sync + 'static,
         duration_secs: f64,
@@ -608,6 +629,9 @@ impl SoundAsset {
                     settings,
                 }))
             }
+            #[cfg(target_arch = "wasm32")]
+            SoundSource::Streaming(factory) => match factory()? {},
+            #[cfg(not(target_arch = "wasm32"))]
             SoundSource::Streaming(factory) => {
                 let mut data = factory()?;
                 data.settings = streaming_settings(&params);
@@ -800,6 +824,7 @@ pub(crate) fn static_settings(params: &PlaybackParams) -> StaticSoundSettings {
     settings
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn streaming_settings(params: &PlaybackParams) -> kira::sound::streaming::StreamingSoundSettings {
     use kira::sound::streaming::StreamingSoundSettings;
     let mut settings = StreamingSoundSettings::new()

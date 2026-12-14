@@ -19,7 +19,7 @@
   Changes to the component apply to the OS window in `PostUpdate` (`apply_window_changes`), which is
   pinned to the main thread with `NonSendMarker`: winit's window setters post to the event-loop
   thread and block off it, so a task-pool thread would deadlock the frame loop on Windows.
-  `CursorGrab::Locked` is not supported by winit on Windows or on X11 (including Xwayland) and falls back to `Confined` there. `CursorGrab::Confined` is not supported on macOS and falls back to `Locked` there. A grab the OS rejects is left unapplied and retried on a later frame.
+  `CursorGrab::Locked` is not supported by winit 0.30.13 on X11 (including Xwayland) and is applied as `Confined` there. On Windows (winit clips the cursor to a 1×1 rect) and Wayland, `Locked` is tried first and the plan steps to `Confined` only when `Locked` returns `NotSupported`; a transient refusal (`Os`, `Ignored`, for example an unfocused window) is returned as-is and the original mode is retried. winit 0.30.13 answers `Locked` and `Confined` alike on Wayland (both `NotSupported` without `zwp_pointer_constraints_v1`, both `Ok` with it) and returns before the compositor accepts the lock, so a compositor refusal of the lock alone is not reported: `cursor_grab_effective=locked` means the lock was requested from the compositor. `CursorGrab::Confined` is not supported on macOS and is applied as `Locked` there. The fallback seam lives behind `platform/<os>.rs` (`plan_cursor_grab`, `resolve_cursor_grab`, `apply_cursor_grab`; ADR-11565). Every grab request ends in a working mode or a typed `CursorGrabError` (`cursor_grab_not_supported`, `cursor_grab_os_error`, `cursor_grab_ignored`), never a silent no-op. `CursorGrabState` on the window entity (and `window.get` / `window.set` in the agent protocol) exposes the effective mode (`cursor_grab_effective`), backend (`cursor_grab_backend`), fallback code (`locked_fallback_confined` / `confined_fallback_locked`), typed error (`cursor_grab_error`) and release-hold flag (`cursor_grab_held`). Transient OS refusals stay pending and are retried on a later frame; final `NotSupported` refusals (such as Android) record the error without retrying every frame.
 - `CursorRelease` (resource, ADR-7349): while true, `apply_window_changes` asks the OS for a free,
   visible cursor on every window whatever its `Window` component says — the hold is applied once and
   a game that re-writes its grab (every frame, or on focus churn) makes no OS call while it is on.
@@ -365,3 +365,45 @@ stage runners. It is infallible, returns no status, and uses the normal allocato
 other platforms. It frees no live allocation or diagnostic history. Stage memory acceptance
 continues to use the existing fifty-change RSS/GPU limits; the agent guide is
 [stages](../../book/agents/stages.md).
+
+### v0.9 user-cache and Hyprland policy (ADR-11296)
+
+On Linux, before event-loop creation, a Hyprland XDG_CURRENT_DESKTOP and a nonempty DISPLAY
+prefer X11 (XWayland). `REGIA_WINDOW_BACKEND=native` or `wayland` disables the preference;
+`x11` requests X11 when DISPLAY exists. No environment is modified. `platform.paths` reports
+`xwayland_preferred` as policy, not proof of the active backend.
+
+P-20's existing user-cache cap (ADR-8011) now records successful VFS whole-file/stream reads
+and validated local pipeline hits as recent. Shipped/corrupt pipeline blobs are not touched.
+The DXIL directory's existing LRU uses the resolved user cap when a DX12 device is created.
+Pins can exceed the soft user-root cap; project caches and outside-root directory overrides
+are not silently walked. No content format or dependency changes.
+
+## Planned conflicts and group controls (ADR-11295)
+
+`plan_bind` previews an edit; `apply_planned_bind` applies Swap, Replace or Cancel against the same context snapshot. `BindPolicy` holds symmetric overlap exceptions. Runtime panel captures wait on conflicting proposals; direct API captures opt in with `InputRebinder::confirm_conflicts`. `reset_group` restores explicit actions atomically and `shift_home_row` moves physical letter-block bindings one column (WASD to ESDF or inverse), refusing row edges, and keys that would land on a key still bound to an action outside the group (`rebind_shift_clash`, ADR-12381), before changing anything. Agent/UI contracts: `book/agents/input-conflict-choices.md`. Existing v2 override slots store whole-action vectors, including empty vectors; no schema/version changes.
+
+## 10. Live hang diagnostics (ADR-11292)
+
+`regia_platform::lifeline::LifelinePlugin` is opt-in, separate from `PlatformPlugin`. A frame/host
+heartbeat and an independent watchdog detect a live stall after 3 seconds, with a 45-second loading
+allowance and a deeper dump at 30 seconds of the same stall (loading suppresses both until 45).
+Progress rearms each stage. Intentional OS suspension and lazy/frozen event waits pause stall
+reporting; transition work itself remains watched. With lifeline installed, idle event sleeps
+poll signal quits within 100 ms without forcing ordinary render frames.
+
+A separate bounded diagnostic worker uses `stack_sampling` and the standard scrubbed hang-report
+store; it cannot block the quit watch. On Linux GNU/Android, watchdog threads mask the installed
+sampling signal so unwinding cannot stop their deadline. Install the sampler before watchdogs.
+One sticky atomic quit flag serves signals and host requests. SIGINT/SIGTERM installation is
+opt-in on Linux, Android and macOS; Windows console hosts share the flag through `ConsoleFlags`.
+Accepted window-close/quit requests retain `ClosePolicy`. Fast/clean exit entry points supply their
+existing configured budgets; clean exit has no implicit destructive deadline, and the v0.8
+world-drop deadline remains with the teardown watch. Custom hosts explicitly mark loading and
+intentional pauses. `diagnostics.lifeline` reads status; `diagnostics.crash_reports` reads saved
+reports. Contract and platform limits: `book/agents/lifeline.md`.
+
+Acceptance: injected monotonic durations cover stall/loading/deep/recovery/pause and quit decisions;
+channel-synchronized subprocess tests cover signal wiring, crash-store publication, sampling
+protection and hard exit while the diagnostic worker is blocked. No sleeps or elapsed-time
+performance assertions are used. The agent dispatcher exercises the status surface.

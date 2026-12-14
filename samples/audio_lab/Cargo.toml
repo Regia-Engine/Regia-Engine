@@ -17,3 +17,14 @@ regia_asset = { workspace = true }
 regia_scene = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
+
+# The DSP page's end-to-end test drives the editor's DSP graph methods through the real agent
+# dispatcher (an in-process inbox), then loads the saved graph in the lab: the editor is a
+# test-only dependency, never a dependency of the sample's binary. All are workspace crates or
+# approved workspace utilities already in the graph (docs/03).
+[dev-dependencies]
+regia_agent = { workspace = true }
+regia_editor = { workspace = true }
+regia_test_utils = { workspace = true }
+crossbeam-channel = { workspace = true }
+serde_json = { workspace = true }

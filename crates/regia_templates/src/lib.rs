@@ -956,6 +956,8 @@ fn empty_dir(dir: &std::path::Path) -> std::io::Result<()> {
     Ok(())
 }
 
+pub mod starter;
+
 /// The game executables' Windows build script, compiled here so its helpers are tested
 /// (`main` and the `winresource` call are left out of test builds).
 #[cfg(test)]

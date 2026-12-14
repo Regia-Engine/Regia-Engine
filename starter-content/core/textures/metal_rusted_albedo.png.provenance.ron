@@ -1,0 +1,15 @@
+(
+    format_version: 1,
+    asset: "textures/metal_rusted_albedo.png",
+    origin: Generated(
+        generator: "regia_templates:texgen/metal_rusted",
+        seed: 24073,
+        params_hash: "b3:6145d900a35311685f471454c4bc28796a3672e4f97522d7c53377164ca2fade",
+    ),
+    license: "CC0-1.0",
+    attribution_required: false,
+    attribution_text: None,
+    copyright_holder: Some("Sphenisca Regia LLC"),
+    created: "2026-12-02",
+    content_hash: "b3:19a25cd7453e676fd2191181e88e2bde56f2d944a2c77c35d16c4a9721440190",
+)

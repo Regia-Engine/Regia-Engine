@@ -157,3 +157,13 @@ A bad parameter shape (a missing `position`, `steps` outside 1..=3600, a `shape`
 `cylinder`, `box` or `oriented_box`) is the usual F0002 without a `reason`. So is a `position`
 or `target` that is not three finite f32 numbers. `oriented_box` takes `center`, `half_extents`
 and an optional `yaw` (default 0).
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+nav.crowd_status
+nav.tile_cache_status
+```

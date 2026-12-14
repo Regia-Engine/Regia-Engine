@@ -91,6 +91,13 @@ impl Keyboard {
     pub fn just_released(&self, key: &str) -> bool {
         self.just_released.contains(key)
     }
+
+    /// Releases every held key (they read just-released this frame): a browser lock loss or
+    /// hidden page swallowed their up events (ADR-11330).
+    pub(crate) fn release_all(&mut self) {
+        let held: Vec<KeyCode> = self.held.drain().collect();
+        self.just_released.extend(held);
+    }
 }
 
 /// What this frame's `WindowFocused` messages say. Reads every message (no short circuit), so
@@ -190,6 +197,13 @@ pub struct Mouse {
 pub const PIXELS_PER_WHEEL_LINE: f32 = 40.0;
 
 impl Mouse {
+    /// Releases every held button and drops this frame's relative motion (ADR-11330).
+    pub(crate) fn release_all(&mut self) {
+        let held: Vec<MouseButton> = self.held.drain().collect();
+        self.just_released.extend(held);
+        self.delta = Vec2::ZERO;
+    }
+
     /// True while `button` is held down.
     pub fn pressed(&self, button: MouseButton) -> bool {
         self.held.contains(&button)

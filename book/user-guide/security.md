@@ -30,6 +30,6 @@ This page says what the engine defends against and what it trusts. It lists what
 
 ## Reporting
 
-Report a security problem privately to the project owner rather than in a public issue.
+Report a security problem privately, never in a public issue: email contact@regiaengine.com with a subject that starts with `Security:`, or use GitHub private vulnerability reporting on the public repository (<https://github.com/Regia-Engine/Regia-Engine/security/advisories/new>) once it is turned on there. Include the engine version (`regia --version`), the platform, what an attacker controls and the steps to reproduce. We aim to acknowledge a report within 7 days. `SECURITY.md` in the repository has the full policy and the versions that receive fixes.
 
 Agents: paths refused for these reasons answer `F0002` with `data.path_reason`; see [Safety](../agents/safety.md).

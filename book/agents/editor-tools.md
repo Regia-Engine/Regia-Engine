@@ -250,3 +250,20 @@ Text over 4096 bytes is cut. A bad item answers `F0002` naming its index (`items
 | `tool_unknown_call` | -32001 | `editor.tool_reply` names a call that is not open. |
 
 Bad parameters answer `F0002`; a missing permission `F0012`.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+editor.tool_click {"tool": "<tool>", "item": "<item>"}
+editor.tool_launch {"tool": "<tool>"}
+editor.tool_list
+editor.tool_methods
+editor.tool_panel
+editor.tool_poll {"timeout_ms": 5000}
+editor.tool_reply {"call": 1}
+editor.tool_status {"tool": "<tool>", "log_lines": 200}
+editor.tool_stop {"tool": "<tool>"}
+```

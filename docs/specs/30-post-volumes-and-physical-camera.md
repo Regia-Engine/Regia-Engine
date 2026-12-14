@@ -237,6 +237,8 @@ Error reasons (`data.reason`) are listed in `book/agents/post-volumes.md`.
 
 ## 8. Not in scope (v0.1.28)
 
+Each row below is parked under O-SPECOUT (ADR-10625) unless it names a lane or says it is built:
+
 - Post materials and arbitrary user passes in volumes. (Per-volume LUT blending arrived with ADR-2323, § 10.2.)
 - Overrides of the lens effects (motion blur, depth of field) by volumes: they belong to the camera.
 - A bloom threshold (Regia's bloom has none). Chromatic aberration, lens flares and dirt were out of scope here;

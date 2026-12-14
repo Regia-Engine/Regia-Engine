@@ -1,11 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
-// Portions copied from Direct Order 27 (ir-sim/src/ai/influence.rs lines 14-17 and 28-52, commit c9513623f, tag
-// regia-absorb-4), ADR-8012. Mark: adapt (plan row S-10, ADR-8395). `heightfield_los_clear` is DO27's `los_clear`
-// byte for byte apart from rustfmt, doc comments and its height source: DO27 read `TerrainSampler::height_at_world`
-// directly, here the caller passes that function in, and the "no terrain is open ground" branch moved to
-// `OpenField` and `Option<L>`. Named change: line of sight goes through the `LineOfSight` trait so a
-// world-geometry query (tunnel mouths, lids, blockers) can plug in. `LineOfSight`, `OpenField`, `LosFn` and
-// `MouthWall` are new.
+// Plan row S-10, ADR-8395: line of sight goes through the `LineOfSight` trait so a world-geometry query
+// (passage mouths, lids, blockers) can plug in. ADR-14919: the heightfield rule's step and clearance are
+// `SampledLos` parameters, and the ground under each sample may depend on the sample's height.
 
 //! The line-of-sight seam of the deterministic AI (plan row S-10, ADR-8395).
 //!
@@ -14,7 +10,8 @@
 //!
 //! - [`OpenField`]: nothing blocks (a map with no terrain, or a test).
 //! - [`HeightfieldLos`]: a heightfield, sampled every [`LOS_STEP_M`] along the line; the ground blocks when it
-//!   rises more than [`LOS_CLEARANCE_M`] over the line. These are Direct Order 27's bits.
+//!   rises more than [`LOS_CLEARANCE_M`] over the line ([`SampledLos::compat_fixture`]). [`SampledLos`] runs
+//!   the same rule with a host's own step and clearance, over a ground that may depend on the sample's height.
 //! - A world-geometry query: `regia_world_geom` implements the trait for its terrain sampler (the heightfield
 //!   rule above) and for its tunnel collision mesh (rock between two points), so sight follows a tunnel mouth.
 //! - [`LosFn`]: any closure, for a host's own query.
@@ -26,10 +23,75 @@
 //! An implementation must be a pure function of the sim state and its two points, with lockstep math only
 //! (`crate::math`, `crate::float`; see `cargo xtask det-scan`), so every peer gets the same answer.
 
-/// Step between line-of-sight samples against a heightfield (metres).
+/// Step between line-of-sight samples against a heightfield (metres). A fixture value: the step of
+/// [`SampledLos::compat_fixture`], used by [`HeightfieldLos`] and [`heightfield_los_clear`].
 pub const LOS_STEP_M: f32 = 4.0;
-/// How far above the straight sight line the ground may rise before it blocks (metres).
+/// How far above the straight sight line the ground may rise before it blocks (metres). A fixture value:
+/// the clearance of [`SampledLos::compat_fixture`].
 pub const LOS_CLEARANCE_M: f32 = 2.0;
+
+/// A sampled line of sight against the ground: the line is cut into equal steps no longer than `step_m` in
+/// plan, and an inner sample is blocked when the ground there is more than `clearance_m` over the line.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SampledLos {
+    /// Longest plan-view step between samples, metres. Must be positive.
+    pub step_m: f32,
+    /// How far the ground may rise over the line before it blocks, metres.
+    pub clearance_m: f32,
+}
+
+impl SampledLos {
+    /// Fixture values: [`LOS_STEP_M`] (4 m) and [`LOS_CLEARANCE_M`] (2 m). One partner game's numbers; not a
+    /// default.
+    #[must_use]
+    pub const fn compat_fixture() -> Self {
+        Self {
+            step_m: LOS_STEP_M,
+            clearance_m: LOS_CLEARANCE_M,
+        }
+    }
+
+    /// True when the straight line from `from` to `to` is not occluded by `ground(x, z, line_y)`.
+    ///
+    /// `ground` gets the sample's plan position and the line's height there, and answers the ground
+    /// height or `None` where nothing is under the line (never blocks). Order: `dx`, `dz`, `dist =
+    /// sqrt(dx * dx + dz * dz)`; a line no longer than `step_m` in plan is clear; `steps = ceil(dist /
+    /// step_m)`, `inv = 1 / steps`; for `i` in `1..steps`, `f = i * inv`, `x = from.x + dx * f`, `z = from.z
+    /// + dz * f`, `line_y = from.y + (to.y - from.y) * f`, blocked when `ground > line_y + clearance_m`.
+    /// No allocation; `steps - 1` ground reads.
+    pub fn clear_over(
+        &self,
+        ground: impl Fn(f32, f32, f32) -> Option<f32>,
+        from: [f32; 3],
+        to: [f32; 3],
+    ) -> bool {
+        let dx = to[0] - from[0];
+        let dz = to[2] - from[2];
+        let dist = crate::math::sqrt(dx * dx + dz * dz);
+        if dist <= self.step_m {
+            return true;
+        }
+        let steps = (dist / self.step_m).ceil() as usize;
+        let inv = 1.0 / steps as f32;
+        for i in 1..steps {
+            let f = i as f32 * inv;
+            let x = from[0] + dx * f;
+            let z = from[2] + dz * f;
+            let line_y = from[1] + (to[1] - from[1]) * f;
+            if let Some(ground) = ground(x, z, line_y)
+                && ground > line_y + self.clearance_m
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// [`SampledLos::clear_over`] against a plain heightfield `height_at(x, z)`.
+    pub fn clear(&self, height_at: impl Fn(f32, f32) -> f32, from: [f32; 3], to: [f32; 3]) -> bool {
+        self.clear_over(|x, z, _| Some(height_at(x, z)), from, to)
+    }
+}
 
 /// Whether a straight line between two points is unobstructed (positions in sim metres, `y` up).
 ///
@@ -46,7 +108,7 @@ impl<L: LineOfSight + ?Sized> LineOfSight for &L {
     }
 }
 
-/// `None` is open field (Direct Order 27's "no heightfield == open ground"); `Some(l)` is `l`.
+/// `None` is open field (no heightfield is open ground); `Some(l)` is `l`.
 impl<L: LineOfSight> LineOfSight for Option<L> {
     fn clear(&self, from: [f32; 3], to: [f32; 3]) -> bool {
         match self {
@@ -92,25 +154,7 @@ impl<F: Fn(f32, f32) -> f32> LineOfSight for HeightfieldLos<F> {
 /// and each inner sample is blocked when the ground there is more than [`LOS_CLEARANCE_M`] above the line.
 /// A line no longer than one step in plan is always clear.
 pub fn heightfield_los_clear(height_at: impl Fn(f32, f32) -> f32, from: [f32; 3], to: [f32; 3]) -> bool {
-    let dx = to[0] - from[0];
-    let dz = to[2] - from[2];
-    let dist = crate::math::sqrt(dx * dx + dz * dz);
-    if dist <= LOS_STEP_M {
-        return true;
-    }
-    let steps = (dist / LOS_STEP_M).ceil() as usize;
-    let inv = 1.0 / steps as f32;
-    for i in 1..steps {
-        let f = i as f32 * inv;
-        let x = from[0] + dx * f;
-        let z = from[2] + dz * f;
-        let line_y = from[1] + (to[1] - from[1]) * f;
-        let ground = height_at(x, z);
-        if ground > line_y + LOS_CLEARANCE_M {
-            return false;
-        }
-    }
-    true
+    SampledLos::compat_fixture().clear(height_at, from, to)
 }
 
 /// A test double: an infinite vertical cliff face across `z = wall_z` with one rectangular tunnel mouth in it.

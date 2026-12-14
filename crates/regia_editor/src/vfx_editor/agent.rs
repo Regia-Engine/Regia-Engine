@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 
 use super::curves::{CURVES, CurveRef, GRADIENTS, GradientRef, KeyEdit};
 use super::modules::{self, ModuleKind, ParamValue};
-use super::preview::{PreviewError, PreviewRequest, render_at};
+use super::preview::{PreviewError, PreviewRequest, render_with_meshes};
 use super::sim::{emitter_costs, sim_hash};
 use super::{
     HINT, VfxChange, VfxDoc, VfxEditorPanel, edit_effect, err, open_effect, redo, save_effect, undo,
@@ -54,7 +54,7 @@ fn param_json(p: &modules::Param) -> Value {
 }
 
 /// The open effect as JSON (`editor.vfx_state`'s result without the optional parts).
-fn state_json(world: &World) -> Value {
+pub(crate) fn state_json(world: &World) -> Value {
     let Some(doc) = world
         .get_resource::<VfxEditorPanel>()
         .and_then(VfxEditorPanel::doc)
@@ -107,6 +107,7 @@ fn state_json(world: &World) -> Value {
                 "index": i,
                 "name": e.name,
                 "draw_list": modules::draw_list(e),
+                "mesh": e.render.mesh,
                 "modules": modules,
                 "curves": curves,
                 "gradients": gradients,
@@ -128,6 +129,10 @@ fn state_json(world: &World) -> Value {
         "overview": world.get_resource::<VfxEditorPanel>().map(|p| super::panel::overview_json(p, def)),
         "preview_time": world.get_resource::<VfxEditorPanel>().map_or(0.0, |p| p.ui.time),
         "palette": modules::palette().iter().map(|k| k.name()).collect::<Vec<_>>(),
+        "clipboard": world
+            .get_resource::<VfxEditorPanel>()
+            .and_then(VfxEditorPanel::clipboard)
+            .map(|c| json!({ "path": c.path, "emitter": c.emitter, "module": c.values.kind().name() })),
         "undo_depth": world.get_resource::<UndoStack>().map_or(0, UndoStack::undo_depth),
         "redo_depth": world.get_resource::<UndoStack>().map_or(0, UndoStack::redo_depth),
     })
@@ -343,6 +348,7 @@ fn change_of(world: &World, op: &str, params: &Value) -> Result<VfxChange, RpcEr
                 .to_owned(),
         ),
         "remove_emitter" => VfxChange::RemoveEmitter(emitter_index(world, params)?),
+        "duplicate_emitter" => VfxChange::DuplicateEmitter(emitter_index(world, params)?),
         "move_emitter" => {
             let to = u64_param(params, "to")?
                 .ok_or_else(|| RpcError::invalid_params("`to` (the new position) is required"))?;
@@ -388,6 +394,8 @@ fn change_of(world: &World, op: &str, params: &Value) -> Result<VfxChange, RpcEr
 
 /// Every `op` of `editor.vfx_edit`.
 pub const EDIT_OPS: &[&str] = &[
+    "assign_mesh",
+    "clear_mesh",
     "preview_emitter",
     "scrub",
     "add_module",
@@ -408,6 +416,9 @@ pub const EDIT_OPS: &[&str] = &[
     "set_fixed_bounds",
     "clear_fixed_bounds",
     "fixed_bounds_from_measured",
+    "duplicate_emitter",
+    "copy_module",
+    "paste_module",
     "save",
     "undo",
     "redo",
@@ -474,6 +485,18 @@ fn cost_json(c: &super::sim::EmitterCost) -> Value {
 fn vfx_edit(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     let op = str_param(params, "op").ok_or_else(|| RpcError::invalid_params("`op` is required"))?;
     let extra = match op {
+        "clear_mesh" => {
+            let index = emitter_index(world, params)?;
+            let changed = edit_effect(world, &VfxChange::ClearMesh(index)).map_err(|e| rpc(&e))?;
+            json!({"changed":changed})
+        }
+        "assign_mesh" => {
+            let index = emitter_index(world, params)?;
+            let path = str_param(params, "path").ok_or_else(|| RpcError::invalid_params("path required"))?;
+            let changed =
+                edit_effect(world, &VfxChange::AssignMesh(index, path.to_string())).map_err(|e| rpc(&e))?;
+            json!({"changed":changed})
+        }
         "preview_emitter" => {
             let index = emitter_index(world, params)?;
             let name = doc(world)?.state.def.emitters[index].name.clone();
@@ -506,6 +529,17 @@ fn vfx_edit(world: &mut World, params: &Value) -> Result<Value, RpcError> {
         }
         "undo" => json!({ "undone": undo(world) }),
         "redo" => json!({ "redone": redo(world) }),
+        "copy_module" => {
+            let emitter = emitter_index(world, params)?;
+            let kind = module_param(params)?;
+            super::copy_module(world, emitter, kind).map_err(|e| rpc(&e))?;
+            json!({})
+        }
+        "paste_module" => {
+            let emitter = emitter_index(world, params)?;
+            let changed = super::paste_module(world, emitter).map_err(|e| rpc(&e))?;
+            json!({ "changed": changed })
+        }
         _ => {
             doc(world)?;
             let change = change_of(world, op, params)?;
@@ -547,7 +581,7 @@ fn vfx_preview(world: &mut World, params: &Value) -> Result<Value, RpcError> {
         height,
     };
     let def = super::panel::preview_definition(&panel, &doc.state.def);
-    let result = render_at(&mut panel.preview, &device, &def, &request).cloned();
+    let result = render_with_meshes(&mut panel.preview, &device, &def, &request, &panel.meshes).cloned();
     // Opt-in GPU bounds (P-225): one blocking reduction of the session's pool after the frame.
     let gpu_bounds = if want_bounds && result.is_ok() {
         panel
@@ -638,6 +672,12 @@ const STATE_PARAMS: &[ParamSchema] = &[
 
 const EDIT_PARAMS: &[ParamSchema] = &[
     ParamSchema {
+        name: "path",
+        kind: "string",
+        required: false,
+        description: "assign_mesh: project-relative .gltf/.glb asset; switches renderer to mesh mode and loads preview geometry.",
+    },
+    ParamSchema {
         name: "enabled",
         kind: "boolean",
         required: false,
@@ -660,10 +700,10 @@ const EDIT_PARAMS: &[ParamSchema] = &[
         name: "op",
         kind: "string",
         required: true,
-        description: "add_module, remove_module, enable_module, disable_module, set_param, curve_add_key, curve_move_key, \
+        description: "assign_mesh, clear_mesh, add_module, remove_module, enable_module, disable_module, set_param, curve_add_key, curve_move_key, \
             curve_delete_key, gradient_add_key, gradient_move_key, gradient_delete_key, add_emitter, remove_emitter, \
-            move_emitter, set_budget, set_fixed_bounds, clear_fixed_bounds, fixed_bounds_from_measured, preview_emitter, \
-            scrub, save, undo or redo.",
+            move_emitter, set_budget, set_fixed_bounds, clear_fixed_bounds, fixed_bounds_from_measured, \
+            duplicate_emitter, copy_module, paste_module, preview_emitter, scrub, save, undo or redo.",
     },
     ParamSchema {
         name: "emitter",
@@ -675,7 +715,7 @@ const EDIT_PARAMS: &[ParamSchema] = &[
         name: "module",
         kind: "string",
         required: false,
-        description: "Module kind (the `palette` names plus spawn, init, render, events).",
+        description: "Module kind (the `palette` names plus spawn, init, render, events); copy_module: the module to copy.",
     },
     ParamSchema {
         name: "param",
@@ -806,9 +846,10 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                 tool: "vfx_open",
                 description: "Open a .vfx.ron in the VFX editor (spec 26 § 3) and return its emitters and module stacks.",
                 params: OPEN_PARAMS,
-                result: "{ open, path, dirty, revision, name, version, budget, fixed_bounds, emitters: [{ index, name, draw_list, \
+                result: "{ open, path, dirty, revision, name, version, budget, fixed_bounds, emitters: [{ index, name, draw_list, mesh, \
                     modules: [{ kind, stage, enabled, required, params: [{ name, kind, value, min?, max?, choices? }] }], \
-                    curves: { name: [[t, v]] }, gradients: { name: [[t, color]] } }], disabled, palette, undo_depth, redo_depth }",
+                    curves: { name: [[t, v]] }, gradients: { name: [[t, color]] } }], disabled, palette, clipboard: { path, emitter, module } | null, \
+                    undo_depth, redo_depth }",
                 mutating: true,
                 permission: Permission::Assets,
             },
@@ -833,8 +874,9 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                 name: "editor.vfx_edit",
                 tool: "vfx_edit",
                 description: "Edit the open effect in the VFX editor: add, remove, enable or disable a module (the A/B \
-                    toggle), set a parameter, edit curve and gradient keys, add, remove or move emitters (each one undo \
-                    step, validated by the .vfx.ron validator; a refused edit changes nothing), save, undo or redo. Preview-only preview_emitter and scrub do not dirty the asset or enter undo.",
+                    toggle), set a parameter, edit curve and gradient keys, add, remove, move or duplicate emitters, paste a \
+                    copied module from any effect (each one undo step, validated by the .vfx.ron validator; a refused edit \
+                    changes nothing), save, undo or redo. copy_module fills the editor's module clipboard (not an edit). Preview-only preview_emitter and scrub do not dirty the asset or enter undo.",
                 params: EDIT_PARAMS,
                 result: "editor.vfx_open's result, plus changed? (bool), written? and disabled_not_saved? (save), \
                     undone?/redone?",

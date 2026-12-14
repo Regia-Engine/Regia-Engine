@@ -37,6 +37,8 @@ async fn request_device_with(
     adapter: &wgpu::Adapter,
     features: wgpu::Features,
 ) -> Result<(wgpu::Device, wgpu::Queue), ViewerError> {
+    #[cfg(not(target_arch = "wasm32"))]
+    check_required_adapter(adapter);
     adapter
         .request_device(&wgpu::DeviceDescriptor {
             label: Some("regia viewer"),
@@ -107,6 +109,87 @@ pub fn headless_device() -> Result<(wgpu::Adapter, wgpu::Device, wgpu::Queue), V
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RequireAdapterMode {
+    Off,
+    Any,
+    Hardware,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn parse_require_adapter(
+    regia: Option<&std::ffi::OsStr>,
+    viewer: Option<&std::ffi::OsStr>,
+) -> RequireAdapterMode {
+    if let Some(value) = regia
+        && !value.is_empty()
+        && value != "0"
+    {
+        if value
+            .to_str()
+            .is_some_and(|s| s.eq_ignore_ascii_case("any") || s.eq_ignore_ascii_case("software"))
+        {
+            return RequireAdapterMode::Any;
+        }
+        return RequireAdapterMode::Hardware;
+    }
+    if viewer.is_some_and(|v| !v.is_empty() && v != "0") {
+        return RequireAdapterMode::Any;
+    }
+    RequireAdapterMode::Off
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn require_adapter_mode() -> RequireAdapterMode {
+    let regia =
+        std::env::var_os("REGIA_REQUIRE_ADAPTER").or_else(|| std::env::var_os("FERRITE_REQUIRE_ADAPTER")); // rename-keep: legacy env var
+    let viewer = std::env::var_os("REGIA_VIEWER_REQUIRE_ADAPTER");
+    parse_require_adapter(regia.as_deref(), viewer.as_deref())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn gpu_name_requests_software(name: Option<&str>) -> bool {
+    let Some(name) = name else {
+        return false;
+    };
+    let lower = name.to_ascii_lowercase();
+    ["llvmpipe", "lavapipe", "swiftshader", "software", "basic render"]
+        .iter()
+        .any(|needle| lower.contains(needle))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn check_required_adapter_with(
+    mode: RequireAdapterMode,
+    requested_name: Option<&str>,
+    info: &wgpu::AdapterInfo,
+) {
+    if mode == RequireAdapterMode::Hardware
+        && info.device_type == wgpu::DeviceType::Cpu
+        && !gpu_name_requests_software(requested_name)
+    {
+        panic!(
+            "REGIA_REQUIRE_ADAPTER is set (this run expects a hardware GPU) but regia_viewer \
+             adapter selection fell back to CPU/software adapter `{}` ({:?}, driver {} {}). \
+             Set REGIA_REQUIRE_ADAPTER=any to allow software adapters such as lavapipe.",
+            info.name, info.backend, info.driver, info.driver_info
+        );
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn check_required_adapter(adapter: &wgpu::Adapter) {
+    let requested_name = std::env::var("REGIA_GPU_NAME")
+        .or_else(|_| std::env::var("FERRITE_GPU_NAME")) // rename-keep: legacy env var
+        .ok();
+    check_required_adapter_with(
+        require_adapter_mode(),
+        requested_name.as_deref(),
+        &adapter.get_info(),
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn open_headless_device() -> Result<(wgpu::Adapter, wgpu::Device, wgpu::Queue), ViewerError> {
     let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
     descriptor.backends = wgpu::Backends::from_env()
@@ -118,7 +201,16 @@ fn open_headless_device() -> Result<(wgpu::Adapter, wgpu::Device, wgpu::Queue), 
         compatible_surface: None,
         apply_limit_buckets: false,
     }))
-    .map_err(|e| ViewerError::NoAdapter(e.to_string()))?;
+    .map_err(|e| {
+        if require_adapter_mode() != RequireAdapterMode::Off {
+            panic!(
+                "REGIA_REQUIRE_ADAPTER is set (this run expects a GPU) and regia_viewer could \
+                 not open an adapter: {e}"
+            );
+        }
+        ViewerError::NoAdapter(e.to_string())
+    })?;
+    check_required_adapter(&adapter);
     let (device, queue) = block_on(request_viewer_device(&adapter))?;
     Ok((adapter, device, queue))
 }
@@ -165,5 +257,52 @@ mod tests {
         assert!(super::stem_is_cargo_test_hash("render-0123456789abcdef"));
         assert!(!super::stem_is_cargo_test_hash("regia-viewer"));
         assert!(!super::stem_is_cargo_test_hash("render-0123456789abcdeg"));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn viewer_require_adapter_policy_rejects_cpu_fallback_when_hardware_requested() {
+        use std::ffi::OsStr;
+
+        use super::{RequireAdapterMode, check_required_adapter_with, parse_require_adapter};
+
+        assert_eq!(parse_require_adapter(None, None), RequireAdapterMode::Off);
+        assert_eq!(
+            parse_require_adapter(Some(OsStr::new("0")), None),
+            RequireAdapterMode::Off
+        );
+        assert_eq!(
+            parse_require_adapter(Some(OsStr::new("any")), None),
+            RequireAdapterMode::Any
+        );
+        assert_eq!(
+            parse_require_adapter(None, Some(OsStr::new("1"))),
+            RequireAdapterMode::Any
+        );
+        assert_eq!(
+            parse_require_adapter(Some(OsStr::new("1")), None),
+            RequireAdapterMode::Hardware
+        );
+
+        let cpu = wgpu::AdapterInfo {
+            name: "llvmpipe".into(),
+            device_type: wgpu::DeviceType::Cpu,
+            ..wgpu::AdapterInfo::new(wgpu::DeviceType::Cpu, wgpu::Backend::Vulkan)
+        };
+        let gpu = wgpu::AdapterInfo {
+            name: "RTX 5080".into(),
+            device_type: wgpu::DeviceType::DiscreteGpu,
+            ..wgpu::AdapterInfo::new(wgpu::DeviceType::DiscreteGpu, wgpu::Backend::Vulkan)
+        };
+        check_required_adapter_with(RequireAdapterMode::Hardware, None, &gpu);
+        check_required_adapter_with(RequireAdapterMode::Any, None, &cpu);
+        check_required_adapter_with(RequireAdapterMode::Off, None, &cpu);
+        assert!(
+            std::panic::catch_unwind(|| {
+                check_required_adapter_with(RequireAdapterMode::Hardware, None, &cpu);
+            })
+            .is_err(),
+            "regia_viewer must reject CPU fallback under RequireAdapterMode::Hardware"
+        );
     }
 }

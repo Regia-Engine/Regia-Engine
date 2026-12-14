@@ -75,6 +75,7 @@ is the first version, so there is no migrator yet.
 | `regia.find(name)` | The entity with that `Name` (among several, the same one every time), or `nil`. |
 | `regia.spawn(name, pos)` | Spawn a named entity (at most 64 per call); the mod owns it. |
 | `e:alive()`, `e:name()`, `e:position()`, `e:set_position(v)`, `e:despawn()`, `e:id()` | Entity handle methods. `e:id()` is `"{index}v{generation}"` (the low 32 bits, `v`, the high 32 bits) and is not a liveness test (use `e:alive()`). Lua 5.1 numbers cannot hold every entity's bits, so the decimal bits stay the agent `entity` integer. A handle to a despawned entity, or to a slot a new entity reuses, answers `false`/`nil`. `despawn` works only on the mod's own entities. |
+| `e:metadata(key)`, `e:metadata_keys()` | The entity's metadata (the Inspector's **Metadata** section, saved with the level; ADR-13349). `e:metadata(key)` gives the entry's value: a boolean, a number (`int` and `float` entries are both Lua numbers; an `int` past 2^53 loses precision), a string, or a `vec3` value; `nil` when the entity has no such key. `e:metadata_keys()` lists the keys in order (an empty list without metadata). Read-only: scripts do not change metadata. |
 | `regia.vec3(x, y, z)` | A vector: `.x .y .z`, `+ - * /` (a number on either side of `*`), unary `-`, `==`, `:length()`, `:dot(v)`, `:cross(v)`, `:normalized()`. |
 | `math.random`, `math.randomseed`, `regia.random` | Deterministic random numbers (below). |
 | `require(name)` | A module from the mod's own files: `require("lib.util")` loads `lib/util.lua`. |
@@ -396,3 +397,22 @@ drain order, not drained), and per mod its side, waiting commands, refusals and 
 ```
 
 Requirements came from the owner's game's script bridge (requirements only, nothing copied; `docs/provenance.md`).
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+Host methods outside the runtime schema (the `agent-examples` check does not read this block):
+
+```text
+lua.authority
+lua.errors
+lua.globals {"mod": "<mod>"}
+lua.list
+lua.reload {"mod": "<mod>"}
+lua.restart {"mod": "<mod>"}
+lua.run {"chunk": "<chunk>"}
+lua.state {"mod": "<mod>"}
+lua.watch
+```

@@ -551,6 +551,17 @@ pub fn duplicate_entities(
     entities: &[Entity],
     offset: Vec3,
 ) -> Result<Vec<Entity>, HierarchyError> {
+    let (copies, batch) = preview_duplicate(world, entities, offset)?;
+    push_undo(world, Box::new(batch));
+    Ok(copies)
+}
+
+/// Applies a duplicate and hands its command to the caller for commit or rollback.
+pub(crate) fn preview_duplicate(
+    world: &mut World,
+    entities: &[Entity],
+    offset: Vec3,
+) -> Result<(Vec<Entity>, CommandBatch), HierarchyError> {
     validate_entities(world, entities)?;
     refuse_parent_cycles(world, entities)?;
     let top = top_level(world, entities);
@@ -662,9 +673,8 @@ pub fn duplicate_entities(
         },
         commands: vec![Box::new(spawn), Box::new(relink)],
     };
-    push_undo(world, Box::new(batch));
     select_exactly(world, &copies);
-    Ok(copies)
+    Ok((copies, batch))
 }
 
 /// The duplicate naming rule (ADR-7757): a name splits into a stem and an optional trailing

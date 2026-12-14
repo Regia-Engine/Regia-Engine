@@ -63,7 +63,7 @@ mod memory_probe;
 #[cfg(target_os = "android")]
 mod android;
 
-#[cfg(any(target_os = "macos", all(test, target_os = "linux")))]
+#[cfg(any(target_os = "macos", target_os = "android", all(test, target_os = "linux")))]
 mod inproc;
 #[cfg(any(target_os = "macos", test))]
 mod mach;

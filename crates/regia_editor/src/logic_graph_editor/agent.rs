@@ -315,6 +315,7 @@ fn logic_open(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     let nodes = editor.doc.nodes.len();
     let revision = editor.revision;
     let shown = editor.path.as_ref().map(|p| p.display().to_string());
+    super::bindings::ensure(world);
     let valid = logic_edit::is_valid(&diagnose(world));
     Ok(json!({
         "path": shown,
@@ -355,6 +356,7 @@ fn live_json(editor: &LogicEditor) -> Value {
 
 fn logic_state(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     require_open(world)?;
+    super::bindings::ensure(world);
     let issues = diagnose(world);
     let editor = world.resource::<LogicEditor>();
     let (nodes, wires, rules) = doc_json(&editor.doc);
@@ -487,6 +489,7 @@ fn logic_edit_method(world: &mut World, params: &Value) -> Result<Value, RpcErro
                 "see editor.logic_state nodes",
             ));
         }
+        editor.ui.clipboard_selection.clear();
         editor.selected = u32::try_from(id).ok().filter(|id| *id != 0);
     }
     if let Some(bits) = watch {
@@ -498,6 +501,7 @@ fn logic_edit_method(world: &mut World, params: &Value) -> Result<Value, RpcErro
     let revision = editor.revision;
     let selected = editor.selected;
     let watching = editor.watch;
+    super::bindings::ensure(world);
     let issues = diagnose(world);
     Ok(json!({
         "revision": revision,
@@ -569,14 +573,13 @@ fn logic_validate(world: &mut World, params: &Value) -> Result<Value, RpcError> 
                     "the text is not a version-1 .logic.ron",
                 )
             })?;
-            let registry = world
-                .get_resource::<regia_ai::BtTaskRegistry>()
-                .filter(|r| !r.is_empty());
-            let issues = logic_edit::validate(&doc, registry);
+            super::bindings::ensure(world);
+            let issues = super::validate_doc(world, &doc);
             (issues, doc.rules.len())
         }
         None => {
             require_open(world)?;
+            super::bindings::ensure(world);
             (diagnose(world), world.resource::<LogicEditor>().doc.rules.len())
         }
     };

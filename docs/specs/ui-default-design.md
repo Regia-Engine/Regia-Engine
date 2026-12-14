@@ -219,7 +219,7 @@ Status: P present today, Pt partial, A absent (from the inventory); Gap names th
 |---|---|---|---|---|---|---|---|---|---|
 | **Button** | `primary`, `secondary` (default), `ghost`, `danger`, `icon` (square); sm/md/lg | primary: fill `accent`, text `on-accent`; secondary: fill `surface-raised`, 1 px `border`, text `text`; ghost: no fill, text `text`; danger: fill `danger`, text `on-danger` | primary `accent-hover`; secondary fill `lighten(surface-raised,.04)`, border `border-strong`; ghost fill `alpha(text,.08)` | primary `accent-pressed`; secondary `surface-sunken`; translate y +1 px (T03) | ring | common rule | toggle-button: fill `selection`, border `accent` | danger outline 1 px `danger` | P (variants via classes) / W07 for toggle-button, I01 for repeat-on-hold |
 | **Toggle (switch)** | sm/md | track 40×24 (`md`), fill `surface-sunken`, border `border-strong`; knob 18 px `text-muted` | border `text-muted` | knob widens 2 px | ring around track | common | on: track `accent`, knob `on-accent`, knob slides `motion.base` | track border `danger` | P / tri-state W07 |
-| **Checkbox** | sm/md | 20×20 box, `radius.sm`, fill `surface-sunken`, border `border-strong` | border `text-muted` | fill `surface-raised` | ring | common | checked: fill `accent`, check glyph `on-accent`; indeterminate: dash | border `danger` + message below | A (no checkbox widget or class; the theme lint names the type only) / W07 |
+| **Checkbox** | sm/md | 20×20 box, `radius.sm`, fill `surface-sunken`, border `border-strong` | border `text-muted` | fill `surface-raised` | ring | common | checked: fill `accent`, check glyph `on-accent`; indeterminate: dash | border `danger` + message below | P behavior (`Checkbox`, `widgets.rs`; click toggles `checked`, `Selected` follows; no `Checkbox` theme type yet) / W07 |
 | **Radio** | sm/md, group | 20 px circle, same fills as checkbox | as checkbox | as checkbox | ring | common | dot 8 px `on-accent` on `accent` | border `danger` | P behavior (`RadioButton`, `default_widgets.rs`; drawn as a button, no `Radio` theme type) / W07 |
 | **Slider** | horizontal, vertical; with ticks; range | track 4 px `surface-sunken`, fill `accent`, thumb 20 px `text` with `elevation.1` | thumb grows to 22 | thumb `accent-pressed` ring 6 px `alpha(accent,.25)` | ring around thumb | common | - | track fill `danger` | P horizontal / W08 vertical, range, ticks |
 | **Spin box / number field** | with unit suffix, drag-to-scrub | field look + stepper buttons (ghost icon buttons) | stepper hover as ghost | stepper pressed | field ring | common | - | field error | P behavior (`SpinBox`, `default_widgets.rs`) / W06 |
@@ -279,7 +279,8 @@ Title-safe margin from `UiDevicePolicy`. Designer and `ui.theme_preview` simulat
   in `Touch`. Device glyphs in hint bars follow the mode (I07).
 - **Focusable by default:** buttons, toggles, checkboxes, radios, sliders, inputs, dropdowns, tabs, list/tree rows,
   menu items, fold headers, split dividers. Not focusable: labels, images, panels. Per-node `focus_mode`
-  (`all`, `click`, `none`) overrides (I04).
+  (`all`, `click`, `none`; component `FocusMode`) overrides (I04). A node without `FocusMode` keeps
+  keyboard and gamepad navigation on every `Focusable`, and a click focuses a text field but not a button.
 - **Directional neighbors:** geometric search (existing `nav_score`) with optional explicit `NavLinks` per direction,
   and per-direction rules `escape` (leave the container), `stop`, `wrap`, `target(node)` (I04). Containers default to
   `escape`; lists and menus default to `stop` at ends; tab strips `wrap`.
@@ -316,7 +317,9 @@ Title-safe margin from `UiDevicePolicy`. Designer and `ui.theme_preview` simulat
     per § 2.1, `radius` → `radius.md`, `font_px` → `type.body.size`, each class becomes a variation of the widget type
     it styles (`button` → `Button`, `primary` → `Button.primary`, unknown names → a variation of `Panel`).
   - Adding a token key or widget property is **additive**: no version bump; old files keep defaults for new keys.
-  - Unknown keys are kept on load and save (round trip), reported as warnings by the linter, never an error.
+  - Unknown keys are kept on load and save (round trip), reported as warnings by the linter, never a load error.
+    `check_theme_schema` (`docs/formats/theme.schema.json`) rejects an unknown structural key (`theme_unknown_key`).
+    Token maps and property maps stay open.
   - Renaming or changing the meaning or unit of a key bumps `format_version` and requires a migrator in
     `ThemeMigrators` (same mechanism as `UiMigrators`), run by `regia upgrade-project`, tested on DO27 content.
   - Removing a key is a rename to nothing: same rule.
@@ -544,12 +547,24 @@ bridge (`regia_editor/src/ui_roles.rs`). Built differently, each with its ADR:
 - High contrast has a light variant, `regia-light-high-contrast` (ADR-1309), with the same overrides as § 2.1's dark one,
   including `border.width.focus-inset` -3 (the inset was missing until ADR-5664).
 
-Not built (v0.5.x gaps, none blocks the shipped themes): a JetBrains Mono TTF in `regia_ui/assets/fonts` (§ 2.3; `font.mono` names
-it with no files, so the platform monospace draws); the ~60-glyph default icon set and an inline `<icon=name>` glyph (§ 2.7; the
-atlas mechanism exists, ADR-865, and `<icon=name>` selects the font family `icon-<name>`); a Checkbox widget; theme types for
+Not built (gaps that do not block the shipped themes): a JetBrains Mono TTF in `regia_ui/assets/fonts` (§ 2.3; `font.mono` names
+it with no files, so the platform monospace draws); the ~60-glyph default icon set (§ 2.7; the atlas mechanism exists, ADR-865,
+and `<icon=name>` resolves through `resolve_markup_icons` when that name is loaded); theme types for
 Radio, SpinBox, Foldable, Split, Tabs, Toast, Progress and Scroll (they draw with button or panel looks); toast role bars and hover
-pause; the compact tree indent; the split's 5 % keyboard step; `focus_mode` (`all`, `click`, `none`; an ADR-372 follow-up);
-default edge rules for lists, menus and tab strips (§ 5; `FocusGroup` rules work when set); gamepad-cursor snapping
-(`soft_cursor.rs`); elevation drawn as a `Shadow` (the tokens resolve into `Themed.elevation`, nothing draws them yet); a JSON
-Schema for `.theme.ron`; `Regia.toml` `[ui] theme` (§ 6.7; select a theme with `ActiveTheme` or `ui.theme_select`).
+pause; the compact tree indent; the split's 5 % keyboard step; default edge rules for lists, menus and tab strips
+(§ 5; `FocusGroup` rules work when set); gamepad-cursor snapping to focusables (`soft_cursor.rs` moves a free cursor and does not
+snap); elevation drawn as a `Shadow` (the tokens resolve into `Themed.elevation`, nothing draws them yet);
+`Regia.toml` `[ui] theme` (§ 6.7; select a theme with `ActiveTheme` or `ui.theme_select`). No project-format bump for that key.
 
+Built from that remainder list: a `Checkbox` component; per-node `FocusMode` (`All`, `Click`, `None`);
+`<icon=name>` lookup in the icon atlas; `check_theme_schema` and `docs/formats/theme.schema.json`
+(the loader still ignores unknown top-level fields, ADR-277).
+
+
+### Theme panel recipe surface bounds (ADR-13299)
+
+The Theme panel generator uses the requested contrast as a nominal OKLab surface step. Derived surfaces
+are bounded to remain readable with the base's chosen black-or-white ink; the base itself is preserved.
+Text, muted text, status, accent, focus and control-outline roles fit all five generated surfaces.
+Hand-kept tokens and authored density overlays remain overrides and can still produce lint findings.
+This changes generated values only; it adds no saved field, expression or format version.

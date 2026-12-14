@@ -228,6 +228,7 @@ pub fn record_bundle_input(
 ) -> BundleInput {
     let r = &collected.record;
     let mut input = BundleInput::new(FeedbackCategory::Crash, "");
+    input.pipeline_cache_disk_only = true;
     if r.unix_ms != 0 {
         input.unix_ms = r.unix_ms;
     }
@@ -315,7 +316,16 @@ pub fn write_record_bundle(collected: &CollectedRecord) -> Option<BundleInfo> {
     let log_tail = regia_platform::crash::crash_dir()
         .map(|logs| previous_log_tail(&logs, collected.record.unix_ms, ctx.log_lines))
         .unwrap_or_default();
-    let input = record_bundle_input(collected, std::env::consts::OS, log_tail);
+    let mut input = record_bundle_input(collected, std::env::consts::OS, log_tail);
+    input.pipeline_cache_max_bytes = ctx.pipeline_cache_max_bytes;
+    if ctx.pipeline_cache_max_bytes > 0 {
+        input.pipeline_cache = ctx.pipeline_cache.or_else(|| {
+            regia_render::pipeline_cache::installed().map(|cache| super::PipelineCacheAttachment {
+                path: cache.path().to_path_buf(),
+                key: cache.key().clone(),
+            })
+        });
+    }
     write_bundle(&dir, &input, ctx.keep).ok()
 }
 
@@ -602,6 +612,9 @@ mod imp {
             "log_lines": ctx.log_lines,
             "keep": ctx.keep,
             "gpu": gpu,
+            "pipeline_cache_path": ctx.pipeline_cache.as_ref().map(|c| &c.path),
+            "pipeline_cache_key": ctx.pipeline_cache.as_ref().map(|c| c.key.canonical()),
+            "pipeline_cache_max_bytes": ctx.pipeline_cache_max_bytes,
         });
         // Writing a `Value` into a `Vec` cannot fail (no IO, string keys only).
         let _ = serde_json::to_writer(&mut *out, &value);
@@ -1165,6 +1178,22 @@ mod imp {
         input.gpu_errors = None;
         if let Some(gpu) = ctx["gpu"].as_str() {
             input.system.gpu = gpu.to_owned();
+        }
+        let cache_max = ctx["pipeline_cache_max_bytes"]
+            .as_u64()
+            .unwrap_or(input.pipeline_cache_max_bytes);
+        input.pipeline_cache_max_bytes = cache_max;
+        if cache_max > 0
+            && let (Some(path), Some(key_text)) = (
+                ctx["pipeline_cache_path"].as_str(),
+                ctx["pipeline_cache_key"].as_str(),
+            )
+            && let Some(key) = regia_render::pipeline_cache::PipelineCacheKey::parse_canonical(key_text)
+        {
+            input.pipeline_cache = Some(super::super::PipelineCacheAttachment {
+                path: std::path::PathBuf::from(path),
+                key,
+            });
         }
         input.log_tail = decode_log(&lock(&monitor.log));
         input.native_crash = Some(NativeCrash {

@@ -171,8 +171,24 @@ impl View2d {
 
     /// Paints the grid lines and their labels into `painter`.
     pub fn paint_grid(&self, painter: &egui::Painter, label_x: impl Fn(f32) -> String, horizontal: bool) {
-        let line = egui::Stroke::new(1.0, egui::Color32::from_gray(52));
-        let text = egui::Color32::from_gray(150);
+        self.paint_grid_with(
+            painter,
+            label_x,
+            horizontal,
+            egui::Color32::from_gray(52),
+            egui::Color32::from_gray(150),
+        );
+    }
+
+    pub(crate) fn paint_grid_with(
+        &self,
+        painter: &egui::Painter,
+        label_x: impl Fn(f32) -> String,
+        horizontal: bool,
+        line: egui::Color32,
+        text: egui::Color32,
+    ) {
+        let line = egui::Stroke::new(1.0, line);
         let font = egui::FontId::monospace(crate::brand_motion::MIN_TEXT_POINTS);
         for x in self.x_steps(STANDARD_GRID_SIZE) {
             let sx = self.to_screen(egui::vec2(x, 0.0)).x;

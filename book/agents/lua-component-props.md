@@ -106,3 +106,17 @@ The editor loads a project's Lua mods from `mods/<id>/` next to `Regia.toml` whe
 directory watch on, so editing a script reloads it (and reconciles the edited values) while the level stays
 open. The inspector shows the component only while its mod is loaded; without the `LuaModsPlugin` the
 component is not registered and scenes containing it skip it with the scene's unknown-type policy.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+Host methods outside the runtime schema (the `agent-examples` check does not read this block):
+
+```text
+lua.components
+lua.props.get {"entity": 4294967301, "component": "<component>"}
+lua.props.list {"entity": 4294967301}
+lua.props.set {"entity": 4294967301, "component": "<component>", "props": {}}
+```

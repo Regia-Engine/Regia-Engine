@@ -249,7 +249,7 @@ fn fresh_percentiles(
 }
 
 /// The runtime renderer's newest CPU and GPU publications (defaults without a renderer).
-fn renderer_timings(world: &World) -> (regia_render::FrameCpuTimings, regia_render::GpuTimings) {
+pub(crate) fn renderer_timings(world: &World) -> (regia_render::FrameCpuTimings, regia_render::GpuTimings) {
     world
         .get_resource::<regia_render::RuntimeRenderer>()
         .map_or_else(Default::default, |r| (r.0.cpu_timings(), r.0.gpu_timings()))
@@ -257,7 +257,7 @@ fn renderer_timings(world: &World) -> (regia_render::FrameCpuTimings, regia_rend
 
 /// Turns the runtime renderer's GPU timing on or off; returns whether it was on before
 /// (`None` without a renderer or device).
-fn set_runtime_gpu_timing(world: &mut World, enabled: bool) -> Option<bool> {
+pub(crate) fn set_runtime_gpu_timing(world: &mut World, enabled: bool) -> Option<bool> {
     if !world.contains_resource::<regia_render::RenderDevice>()
         || !world.contains_resource::<regia_render::RuntimeRenderer>()
     {
@@ -522,6 +522,7 @@ pub fn advance_hitch_report(world: &mut World) {
                 "atmosphere_ms": g.atmosphere_ms,
                 "fog_ms": g.fog_ms,
                 "scene_ms": g.scene_ms,
+                "water_ms": g.water_ms,
                 "post_ms": g.post_ms,
                 "frame_ms": g.frame_ms,
                 "nodes": gpu_nodes_json(&g),

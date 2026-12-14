@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Widgets (`specs/18` § 1): Button, Toggle, Slider, ProgressBar, TextInput, Dropdown, TabBar,
+//! Widgets (`specs/18` § 1): Button, Toggle, Checkbox, Slider, ProgressBar, TextInput, Dropdown, TabBar,
 //! Modal, Tooltip, VirtualStick and VirtualButton — components + the systems that react to
 //! interaction and focus events. Dropdown lists, tooltips and menus ([`crate::menu`]) open on the
 //! popup layer ([`crate::popup`]).
@@ -9,7 +9,7 @@ use regia_ecs::query_cache::with_query;
 
 use crate::interaction::{UiEvent, UiEventKind, UiPointer, UiValue};
 use crate::layout::LayoutDirty;
-use crate::node::{Classes, ComputedNode, Interactable, NodeStyle, UiNode};
+use crate::node::{Classes, ComputedNode, Interactable, NodeStyle, Selected, UiNode};
 use crate::style::{Align, Dimension, Display, Edges, FlexDirection, JustifyContent, Style};
 use crate::text::{Text, TextSpan};
 use crate::theme::Themed;
@@ -26,6 +26,19 @@ pub struct Button;
 pub struct Toggle {
     /// Current state.
     pub checked: bool,
+}
+
+/// A checkbox. A click toggles `checked` and emits `ValueChanged(Bool)`.
+///
+/// An indeterminate box becomes checked and clears `indeterminate`. [`Selected`] follows
+/// `checked`, so the theme's selected layer is the checked look. A box with no theme type
+/// still toggles; the drawn check glyph is theme artwork and is not added here.
+#[derive(Component, Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Checkbox {
+    /// Current checked state.
+    pub checked: bool,
+    /// Drawn as a dash until the next click, which checks the box and clears this.
+    pub indeterminate: bool,
 }
 
 /// A draggable value slider. Emits `ValueChanged(Number)`.
@@ -243,6 +256,7 @@ pub fn ui_widgets(world: &mut World) {
     sync_tab_bar_children(world);
     sync_dropdown_labels(world);
     widget_buttons_toggles(world);
+    sync_checkbox_selected(world);
     widget_sliders(world);
     crate::text_input::ui_text_inputs(world);
     widget_dropdowns(world, &input);
@@ -428,6 +442,7 @@ fn widget_buttons_toggles(world: &mut World) {
         .cloned()
         .collect();
     let mut toggled: Vec<(Entity, bool)> = Vec::new();
+    let mut checks: Vec<(Entity, bool)> = Vec::new();
     for event in &events {
         if event.kind != UiEventKind::Click {
             continue;
@@ -440,6 +455,10 @@ fn widget_buttons_toggles(world: &mut World) {
         if let Some(toggle) = world.get::<Toggle>(target).cloned() {
             toggled.push((target, !toggle.checked));
         }
+        if let Some(checkbox) = world.get::<Checkbox>(target).cloned() {
+            let next = checkbox.indeterminate || !checkbox.checked;
+            checks.push((target, next));
+        }
     }
     for (entity, checked) in toggled {
         if let Some(mut toggle) = world.get_mut::<Toggle>(entity) {
@@ -449,6 +468,35 @@ fn widget_buttons_toggles(world: &mut World) {
             entity,
             UiEventKind::ValueChanged(UiValue::Bool(checked)),
         ));
+    }
+    for (entity, checked) in checks {
+        if let Some(mut checkbox) = world.get_mut::<Checkbox>(entity) {
+            checkbox.checked = checked;
+            checkbox.indeterminate = false;
+        }
+        world.write_message(UiEvent::new(
+            entity,
+            UiEventKind::ValueChanged(UiValue::Bool(checked)),
+        ));
+    }
+}
+
+/// [`Selected`] tracks [`Checkbox::checked`]. Writes only when they disagree, so a steady frame
+/// does not mark the marker changed. An indeterminate box is not selected.
+fn sync_checkbox_selected(world: &mut World) {
+    let rows: Vec<(Entity, bool)> = with_query::<(Entity, &Checkbox), (), _>(world, |world, q| {
+        q.iter(world).map(|(e, c)| (e, c.checked)).collect()
+    });
+    for (entity, checked) in rows {
+        let selected = world.get::<Selected>(entity).is_some();
+        if checked == selected {
+            continue;
+        }
+        if checked {
+            world.entity_mut(entity).insert(Selected);
+        } else {
+            world.entity_mut(entity).remove::<Selected>();
+        }
     }
 }
 

@@ -83,3 +83,12 @@ easing run in the presentation profile, on the frame clock. Defaults are present
 margin 0.35 m, cover 3 m, exterior boom 4.5 m, interior boom 2.5 m, mouth blend 0.5 s, sphere 0.5 m,
 floor reach 12 m. A floor farther below the caller than that reach is ignored, so a chase on the
 plain does not pick a tube 30 m down. The profile is not a simulation input.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+camera.interior_state
+```

@@ -1,0 +1,15 @@
+(
+    format_version: 1,
+    asset: "materials/flat_dark.material.ron",
+    origin: Generated(
+        generator: "regia_templates:material",
+        seed: 0,
+        params_hash: "b3:59bdd4d80eacedfdcebd256afaee861ea19fc2b986a57176d96ff0a33d877f60",
+    ),
+    license: "CC0-1.0",
+    attribution_required: false,
+    attribution_text: None,
+    copyright_holder: Some("Sphenisca Regia LLC"),
+    created: "2026-12-02",
+    content_hash: "b3:da6f7abc5738ae544b95787e9b6e13304e524530a2d816197d5c464d60eb93d4",
+)

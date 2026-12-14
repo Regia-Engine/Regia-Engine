@@ -163,7 +163,9 @@ pub struct WheeledState {
     /// World position `[x, y, z]` of the reference point (the rear axle's center), meters. Y is
     /// the floor under XZ after a step.
     pub pos: [f32; 3],
-    /// Heading about +Y, radians, wrapped to (-PI, PI] after every step (ADR-10062). The nose is
+    /// Heading about +Y, radians, wrapped after every step by [`wrap_yaw`](super::wrap_yaw)
+    /// (ADR-10139 § 2): a step starting in `[-PI, PI]` publishes in `[-PI, PI]`; a larger finite
+    /// host-written yaw takes up to two wraps to land in `[-PI, PI]`. The nose is
     /// `(-sin(yaw), -cos(yaw))`.
     pub yaw: f32,
     /// Speed along the nose, m/s (negative in reverse).
@@ -333,8 +335,8 @@ pub fn step<S: FloorSampler + ?Sized>(
     let z = state.pos[2] + fz * travel;
     let next = WheeledState {
         pos: [x, floor_or(floor, x, z, state.pos[1]), z],
-        // Wrapped to (-PI, PI] (ADR-10062); the mid-step nose above used the unwrapped sum.
-        yaw: crate::hover::wrap_pi(yaw_after),
+        // Wrapped to [-PI, PI] (ADR-10139 § 2); the mid-step nose above used the unwrapped sum.
+        yaw: super::wrap_yaw(yaw_after),
         speed: v1,
         steer,
         slip,

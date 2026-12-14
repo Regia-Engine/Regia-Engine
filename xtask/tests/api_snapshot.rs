@@ -523,6 +523,7 @@ fn a_missing_module_file_is_an_error() {
 
 fn args(update: bool, breaking: Option<&str>) -> Args {
     Args {
+        check: false,
         update,
         breaking: breaking.map(str::to_owned),
         only: Some("regia_app".to_owned()),
@@ -948,4 +949,45 @@ fn a_crate_reexported_whole_lists_like_the_module_it_replaced() {
     assert!(!keys(&after).contains(&"det::grid::inner"), "{:?}", keys(&after));
     assert_eq!(signature(&after, "ecs"), ["pub use bevy_ecs"]);
     assert_eq!(before, after);
+}
+
+// ---- the repository's own snapshots (ADR-2527, ADR-12409) ----
+
+/// The committed snapshots are the compatibility baseline: every removed or changed public item of
+/// the stable crates in this tree is recorded in `docs/api-snapshots/` (and its reason in
+/// `BREAKING.md`). Additions pass without a snapshot update, as in the gate's check.
+#[test]
+fn api_snapshot_matches_the_tree() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().expect("repo root");
+    let check = Args {
+        check: true,
+        ..Args::default()
+    };
+    assert!(
+        is_success(run(root, &check).expect("runs")),
+        "cargo xtask api-snapshot --check fails on this tree: see the removed and changed items printed above"
+    );
+}
+
+#[derive(clap::Parser, Debug)]
+struct Cli {
+    #[command(flatten)]
+    args: Args,
+}
+
+/// `--check` names the default mode and cannot be combined with a writing mode.
+#[test]
+fn the_check_flag_parses_and_excludes_the_writing_modes() {
+    use clap::Parser as _;
+    let cli = Cli::try_parse_from(["api-snapshot", "--check"]).expect("parses");
+    assert!(cli.args.check && !cli.args.update && cli.args.rotate.is_none());
+    let scoped = Cli::try_parse_from(["api-snapshot", "--check", "--crate", "regia_app"]).expect("parses");
+    assert_eq!(scoped.args.only.as_deref(), Some("regia_app"));
+    for writing in [
+        &["api-snapshot", "--check", "--update"][..],
+        &["api-snapshot", "--check", "--update", "--breaking", "why"][..],
+        &["api-snapshot", "--check", "--rotate", "0.8.0"][..],
+    ] {
+        assert!(Cli::try_parse_from(writing).is_err(), "{writing:?}");
+    }
 }

@@ -498,7 +498,9 @@ fn under(path: &str, parent: &str) -> bool {
 /// Adds the conditional state to an `editor.inspect_selection` answer: a field whose
 /// `@EditCondition` is false (on the primary entity, or the first holder) gets `enabled: false`
 /// and `condition`; with `raw`, `@Hidden` fields get `hidden: true` and structural components
-/// `structural: true` (the Inspector's raw view).
+/// `structural: true` (the Inspector's raw view). Marks rows under an `@Advanced` field with
+/// `advanced: true` and its category, when set. A component or field marked `@EditorStatus`
+/// gets `status: "experimental" | "deprecated"`.
 pub fn annotate_inspection(world: &regia_ecs::prelude::World, inspected: &mut serde_json::Value, raw: bool) {
     use serde_json::Value;
     let entities: Vec<regia_ecs::ecs::entity::Entity> = inspected
@@ -535,7 +537,25 @@ pub fn annotate_inspection(world: &regia_ecs::prelude::World, inspected: &mut se
             .into_iter()
             .filter(|c| !c.holds)
             .collect();
-        let hidden = if raw {
+        let mut advanced = Vec::new();
+        let mut statuses = Vec::new();
+        walk(value.as_ref(), "", 0, &mut |path, attrs, _| {
+            if attrs.advanced {
+                advanced.push((path.to_owned(), attrs.category));
+            }
+            if let Some(status) = attrs.editor_status {
+                statuses.push((path.to_owned(), status));
+            }
+        });
+        // `@EditorStatus` on the type: the banner the Inspector draws under the header.
+        if let Some(status) = value
+            .as_ref()
+            .get_represented_type_info()
+            .and_then(super::status::type_status)
+        {
+            component["status"] = Value::String(super::status::status_name(status).to_owned());
+        }
+        let hidden = if raw || !advanced.is_empty() {
             hidden_paths(value.as_ref())
         } else {
             Vec::new()
@@ -546,18 +566,32 @@ pub fn annotate_inspection(world: &regia_ecs::prelude::World, inspected: &mut se
         let Some(fields) = component.get_mut("fields").and_then(Value::as_array_mut) else {
             continue;
         };
-        for field in fields {
+        fields.retain_mut(|field| {
             let Some(path) = field.get("path").and_then(Value::as_str).map(str::to_owned) else {
-                continue;
+                return true;
             };
+            let is_hidden = hidden.iter().any(|parent| under(&path, parent));
+            if let Some((_, category)) = advanced.iter().rev().find(|(parent, _)| under(&path, parent)) {
+                if !raw && (is_hidden || blocked.iter().any(|c| c.hides && under(&path, &c.path))) {
+                    return false;
+                }
+                field["advanced"] = Value::Bool(true);
+                if let Some(category) = category {
+                    field["advanced_category"] = Value::String((*category).to_owned());
+                }
+            }
             if let Some(condition) = blocked.iter().find(|c| under(&path, &c.path)) {
                 field["enabled"] = Value::Bool(false);
                 field["condition"] = Value::String(condition.source.to_owned());
             }
-            if hidden.iter().any(|h| under(&path, h)) {
+            if raw && is_hidden {
                 field["hidden"] = Value::Bool(true);
             }
-        }
+            if let Some((_, status)) = statuses.iter().find(|(at, _)| *at == path) {
+                field["status"] = Value::String(super::status::status_name(*status).to_owned());
+            }
+            true
+        });
     }
 }
 

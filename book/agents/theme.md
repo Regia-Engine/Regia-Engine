@@ -32,8 +32,11 @@ inside `colors` and at the top level uses the top-level value.
 Top level: `ground`, `raised`, `panel`, `well`, `line`, `shade`, `muted`, `strong`, `text`,
 `signal` (the accent: the selection fill), `on_signal` (text on it), `warn`, `error`, `lit_edge`
 (a 1 px line of this color along the top of windows and menus; fully transparent draws none), `flat`
-(no window or popup shadows; corner radius 2 on controls and 4 on windows). The brand names `ink`, `graphite` and `slate` are accepted for
-`ground`, `panel` and `well`, and the colors may sit under a `"colors"` object, so a brand
+(no window or popup shadows; corner radius 2 on controls and 4 on windows). In theme JSON
+(`editor.set_theme` / `editor.theme_import`), the brand token-key aliases `ink`, `graphite` and
+`slate` are accepted for `ground`, `panel` and `well` (these are color-token keys, not
+`appearance.theme` preset names — Piercing Graphite is `appearance.theme: "default"`; see
+[Built-in looks](#built-in-looks)), and the colors may sit under a `"colors"` object, so a brand
 `colors.json` loads directly.
 
 Sections:
@@ -236,3 +239,14 @@ $ regia agent call editor.color_vision '{"mode":"off"}'
 The answer is `{ mode, deficiency, severity, active, chrome, viewport, choices }`. Codes: `color_vision_bad_params`
 (not an object, or an unknown key), `color_vision_bad_mode`, `color_vision_bad_deficiency`,
 `color_vision_bad_severity` (outside 0 to 1).
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+editor.get_theme
+editor.theme_import
+editor.theme_list
+```

@@ -101,6 +101,8 @@ pub(crate) fn structural_type_paths() -> &'static HashSet<&'static str> {
             "regia_nav::agent::NavAgentState",
             "bevy_ecs::hierarchy::ChildOf",
             "bevy_ecs::hierarchy::Children",
+            // Written from the live `Children` order by the snapshot itself, consumed on load.
+            crate::hierarchy::CHILD_ORDER_PATH,
         ])
     })
 }
@@ -142,6 +144,7 @@ impl SceneResourceHooks {
         hooks.register::<crate::level::LevelSettings>();
         hooks.register::<crate::layers::LevelLayers>();
         hooks.register::<crate::streaming::LevelStreaming>();
+        hooks.register::<crate::level_folders::LevelFolders>();
         hooks
     }
 
@@ -326,9 +329,13 @@ pub(crate) fn spawn_scene_adopting(
         }
     }
 
-    // Pass 4: parenting. Parents may be scene entities or prefab-internal local ids (added
-    // children attach inside an instantiated subtree).
-    for (entity, record) in &rows {
+    // Pass 4: parenting. Link in guid order so a scene without `ChildOrder` restores deterministic
+    // guid-ordered `Children` regardless of entity list / archetype order (ADR-13586); explicit
+    // `ChildOrder` entries then apply on top. Parents may be scene entities or prefab-internal
+    // local ids (added children attach inside an instantiated subtree).
+    let mut parent_links: Vec<(Entity, &SceneEntity)> = rows.to_vec();
+    parent_links.sort_by_key(|(_, record)| record.guid);
+    for (entity, record) in parent_links {
         let Some(parent_guid) = record.parent else {
             continue;
         };
@@ -341,7 +348,7 @@ pub(crate) fn spawn_scene_adopting(
         };
         match parent {
             Some(parent) => {
-                if let Ok(mut entity_mut) = world.get_entity_mut(*entity) {
+                if let Ok(mut entity_mut) = world.get_entity_mut(entity) {
                     entity_mut.insert(ChildOf(parent));
                 }
             }
@@ -353,6 +360,9 @@ pub(crate) fn spawn_scene_adopting(
             }
         }
     }
+
+    // Saved sibling order, now that every child is linked.
+    crate::hierarchy::apply_child_orders(world);
 
     // Roots for the report.
     for (entity, _) in &rows {
@@ -722,6 +732,7 @@ pub fn snapshot_scene_cached(
         }
         records.insert(*entity, record);
     }
+    write_child_orders(world, &placement, &mut records, &mut codec);
     for entity in top_level {
         if let Some(record) = assemble_record(entity, &mut records, &added_under) {
             file.entities.push(record);
@@ -743,6 +754,54 @@ pub fn snapshot_scene_cached(
     drop(registry_handle);
     file.validate()?;
     Ok(file)
+}
+
+/// Adds a [`crate::hierarchy::ChildOrder`] entry to every record whose top-level child records do
+/// not sit in guid order in its live `Children` (a load without the entry gives guid order, so a
+/// parent whose children were never reordered gets no entry). Added children of prefab instances
+/// are not listed: they are spawned by their instance, under parents that have no record.
+fn write_child_orders(
+    world: &World,
+    placement: &HashMap<Entity, Option<AddedPlacement>>,
+    records: &mut HashMap<Entity, SceneEntity>,
+    codec: &mut ReflectCodec,
+) {
+    let parents: Vec<Entity> = records.keys().copied().collect();
+    for parent in parents {
+        let Some(children) = world.get::<Children>(parent) else {
+            continue;
+        };
+        let children: &[Entity] = children;
+        let guids: Vec<Guid> = children
+            .iter()
+            .filter(|child| records.contains_key(*child) && matches!(placement.get(*child), Some(None)))
+            .filter_map(|child| world.get::<EntityGuid>(*child).map(|guid| guid.0))
+            .collect();
+        if guids.windows(2).all(|pair| pair[0] <= pair[1]) {
+            continue;
+        }
+        let order = crate::hierarchy::ChildOrder(guids.iter().map(Guid::to_string).collect());
+        let raw = codec
+            .to_ron_typed(&order)
+            .map_err(|err| err.to_string())
+            .and_then(|text| {
+                ron::value::RawValue::from_ron(text.trim_end())
+                    .map(|raw| raw.to_owned())
+                    .map_err(|err| err.to_string())
+            });
+        match raw {
+            Ok(raw) => {
+                if let Some(record) = records.get_mut(&parent) {
+                    record
+                        .components
+                        .insert(crate::hierarchy::CHILD_ORDER_PATH.to_owned(), raw);
+                }
+            }
+            Err(err) => {
+                tracing::warn!(target: "regia_scene", "snapshot: child order of {} not written: {err}", guid_of(world, parent));
+            }
+        }
+    }
 }
 
 /// Where an added child sits: the instance root whose record lists it, and the parent reference
@@ -1315,5 +1374,147 @@ mod tests {
         assert!(spawned.warnings.is_empty(), "{:?}", spawned.warnings);
         let settings = world.resource::<LevelSettings>();
         assert_eq!(settings.gravity, Vec3::new(0.0, -20.0, 0.0));
+    }
+
+    /// A world with `ScenePlugin`'s types, a parent (guid 1) and children spawned in the order of
+    /// `child_guids`.
+    fn ordered_family(child_guids: &[u128]) -> (regia_app::App, Entity) {
+        let mut app = regia_app::App::new();
+        app.add_plugins(crate::ScenePlugin);
+        let world = app.world_mut();
+        let parent = world
+            .spawn((EntityGuid(Guid::from_u128(1)), Transform::default()))
+            .id();
+        for guid in child_guids {
+            world.spawn((
+                EntityGuid(Guid::from_u128(*guid)),
+                Transform::default(),
+                ChildOf(parent),
+            ));
+        }
+        (app, parent)
+    }
+
+    /// The guids of `parent`'s children in `Children` order.
+    fn child_guids(world: &World, parent: Entity) -> Vec<u128> {
+        world
+            .get::<Children>(parent)
+            .map(|children| {
+                let children: &[Entity] = children;
+                children
+                    .iter()
+                    .filter_map(|child| world.get::<EntityGuid>(*child).map(|g| g.0.as_u128()))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Spawns `file` into a fresh `ScenePlugin` world; returns the world and the entity with guid 1.
+    fn respawn(file: &SceneFile) -> (regia_app::App, Entity) {
+        let mut app = regia_app::App::new();
+        app.add_plugins(crate::ScenePlugin);
+        let spawned = spawn_scene(app.world_mut(), file, &SpawnOptions::default()).expect("spawn");
+        assert!(spawned.warnings.is_empty(), "{:?}", spawned.warnings);
+        let world = app.world_mut();
+        let parent = world
+            .query::<(Entity, &EntityGuid)>()
+            .iter(world)
+            .find(|(_, guid)| guid.0 == Guid::from_u128(1))
+            .map(|(entity, _)| entity)
+            .expect("parent spawned");
+        (app, parent)
+    }
+
+    /// OUT-02: a sibling order that is not guid order survives save and load of a level file,
+    /// and the reloaded world resaves the same text.
+    #[test]
+    fn sibling_order_survives_save_and_load() {
+        let (mut app, parent) = ordered_family(&[4, 2, 3]);
+        assert_eq!(child_guids(app.world(), parent), vec![4, 2, 3]);
+        let file = snapshot_scene(app.world_mut(), &SnapshotFilter::default()).expect("snapshot");
+        let text = file.to_ron_string().expect("ron");
+        let parsed = SceneFile::from_ron_str(&text).expect("parse");
+        let (mut loaded, loaded_parent) = respawn(&parsed);
+        assert_eq!(child_guids(loaded.world(), loaded_parent), vec![4, 2, 3]);
+        assert!(
+            loaded
+                .world()
+                .get::<crate::hierarchy::ChildOrder>(loaded_parent)
+                .is_none(),
+            "the saved order is applied, not kept live"
+        );
+        let resaved = snapshot_scene(loaded.world_mut(), &SnapshotFilter::default())
+            .expect("snapshot")
+            .to_ron_string()
+            .expect("ron");
+        assert_eq!(resaved, text);
+    }
+
+    /// OUT-02: children already in guid order write no order entry, so files whose children were
+    /// never reordered save exactly as before.
+    #[test]
+    fn guid_ordered_children_write_no_child_order() {
+        let (mut app, _) = ordered_family(&[2, 3, 4]);
+        let file = snapshot_scene(app.world_mut(), &SnapshotFilter::default()).expect("snapshot");
+        assert!(
+            file.entities
+                .iter()
+                .all(|record| !record.components.contains_key(crate::hierarchy::CHILD_ORDER_PATH))
+        );
+    }
+
+    /// OUT-02: the directory form (one file per entity, read back in guid order) keeps the order.
+    #[test]
+    fn sibling_order_survives_the_level_directory_form() {
+        let (mut app, parent) = ordered_family(&[9, 5, 7, 6]);
+        assert_eq!(child_guids(app.world(), parent), vec![9, 5, 7, 6]);
+        let file = snapshot_scene(app.world_mut(), &SnapshotFilter::default()).expect("snapshot");
+        let root = regia_test_utils::unique_temp_dir("sibling-order-dir");
+        let level = root.join("order.level.d");
+        crate::level_dir::write_level_dir(&level, &file).expect("write dir");
+        let read = crate::level_dir::read_level_as_stored(&level).expect("read dir");
+        let (loaded, loaded_parent) = respawn(&read);
+        assert_eq!(child_guids(loaded.world(), loaded_parent), vec![9, 5, 7, 6]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// OUT-02: the cooked form keeps the order too.
+    #[test]
+    fn sibling_order_survives_cooking() {
+        let (mut app, parent) = ordered_family(&[8, 2, 5]);
+        assert_eq!(child_guids(app.world(), parent), vec![8, 2, 5]);
+        let file = snapshot_scene(app.world_mut(), &SnapshotFilter::default()).expect("snapshot");
+        let mut loaded = regia_app::App::new();
+        loaded.add_plugins(crate::ScenePlugin);
+        let registry = loaded.world().resource::<AppTypeRegistry>().0.clone();
+        let (cooked, warnings) = crate::cooked::CookedScene::cook(&file, &registry.read()).expect("cook");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let world = loaded.world_mut();
+        cooked
+            .spawn(world, &SpawnOptions::default())
+            .expect("spawn cooked");
+        let parent = world
+            .query::<(Entity, &EntityGuid)>()
+            .iter(world)
+            .find(|(_, guid)| guid.0 == Guid::from_u128(1))
+            .map(|(entity, _)| entity)
+            .expect("parent spawned");
+        assert_eq!(child_guids(world, parent), vec![8, 2, 5]);
+    }
+
+    /// Children an order list does not name keep their places; the named ones refill theirs.
+    #[test]
+    fn child_order_leaves_unlisted_children_in_place() {
+        let mut world = World::new();
+        let ids: Vec<Entity> = (0..5).map(|_| world.spawn_empty().id()).collect();
+        // Ranks for ids 1, 3 and 4 only: they swap among positions 1, 3 and 4.
+        let rank = |entity: Entity| match ids.iter().position(|e| *e == entity) {
+            Some(1) => Some(2),
+            Some(3) => Some(0),
+            Some(4) => Some(1),
+            _ => None,
+        };
+        let out = crate::hierarchy::reorder_ranked(&ids, rank);
+        assert_eq!(out, vec![ids[0], ids[3], ids[2], ids[4], ids[1]]);
     }
 }

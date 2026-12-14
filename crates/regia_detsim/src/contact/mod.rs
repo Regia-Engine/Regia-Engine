@@ -6,7 +6,8 @@
 //! module answers each one: it pushes the two discs apart, split by inverse mass, and exchanges an
 //! impulse along the contact normal (with restitution) and along the tangent (capped by Coulomb
 //! friction). A pair that closes faster than [`ContactConfig::ram_threshold_m_s`] is reported as a
-//! [`Ram`] for the game's damage rules.
+//! [`Ram`] for the game's damage rules. [`push_rams`] adds a pass's rams to the tick's event
+//! stream ([`regia_phys_core::event::TickEvents`]), next to the other contact pipelines' events.
 //!
 //! Per body the solver reads a [`ContactBody`] (inverse mass, restitution, friction, the push cap),
 //! a slice parallel to the broadphase bodies, and a velocity `[x, y, z]`. A body with
@@ -20,6 +21,11 @@
 //!
 //! The order rule of the reference loop holds: each pair sees the pushes and impulses of the pairs
 //! before it. Velocities are not integrated here; the host moves its bodies before or after the pass.
+//!
+//! A resting stack is outside this contract (ADR-10584). One pass, with the push cap applied per
+//! contact, can carry a light disc through its heavier neighbour when a sustained push holds a
+//! 100:1 stack against a static body. Lockstep games are not promised rigid-body stacking. The
+//! measured centres and the alternatives are on the book page "Movement models".
 //!
 //! ```
 //! use regia_detsim::broadphase::{BroadBody, BroadphaseConfig, DetBroadphase};
@@ -54,9 +60,13 @@
 
 use std::fmt;
 
-use crate::broadphase::{BroadBody, Contact, DetBroadphase, FloorRule, for_each_contact_n2};
+use crate::broadphase::{BroadBody, DetBroadphase, DiscContact, FloorRule, for_each_contact_n2};
 use crate::float::{det_clamp, det_max, det_min};
 use crate::math;
+use regia_phys_core::arena::EntityId;
+use regia_phys_core::collide::ContactRecord;
+use regia_phys_core::event::{EventKind, EventSource, TickEvents};
+use regia_phys_core::linalg::Vec3;
 
 mod pile;
 
@@ -338,7 +348,7 @@ pub fn resolve(
     bodies: &mut [BroadBody],
     props: &[ContactBody],
     vel: &mut [[f32; 3]],
-    c: Contact,
+    c: DiscContact,
     cfg: &ContactConfig,
 ) -> Option<Ram> {
     resolve_counted(bodies, props, vel, c, cfg, &mut ContactStats::default())
@@ -349,7 +359,7 @@ pub fn resolve_counted(
     bodies: &mut [BroadBody],
     props: &[ContactBody],
     vel: &mut [[f32; 3]],
-    c: Contact,
+    c: DiscContact,
     cfg: &ContactConfig,
     stats: &mut ContactStats,
 ) -> Option<Ram> {
@@ -525,6 +535,106 @@ pub fn resolve_all_n2(
     Ok(stats)
 }
 
+/// Push the rams of one pass into the tick's event stream as [`EventKind::Hit`] events from
+/// [`EventSource::Disc`], for the game's damage hook.
+///
+/// Call it after [`resolve_all`] (or [`resolve_all_n2`]) with the same `bodies`; it reads the
+/// rams and the moved discs and changes neither, so the pass's bits are the same with or without
+/// it. `entity` maps a body slot to the stream's entity id. Each record holds:
+/// - `closing_speed`: [`Ram::closing_speed_m_s`], the approach speed along the normal from the
+///   velocities before the ram's impulse (every ram is over
+///   [`ContactConfig::ram_threshold_m_s`]);
+/// - `normal_impulse`: [`Ram::impulse`] (`0` for a ram between two static or kinematic bodies,
+///   which is still pushed: a hook that wants pushed-apart hits only filters on it);
+/// - `normal`: [`Ram::normal`], from the lower entity to the higher;
+/// - `point`: on XZ, halfway between the two disc surfaces along the normal after the pass's push;
+///   on Y, halfway between the two centres;
+/// - `penetration`: the overlap left along the normal after the pass's push (`0` when the push
+///   separated the pair, more when a push cap held it).
+pub fn push_rams(
+    events: &mut TickEvents,
+    rams: &[Ram],
+    bodies: &[BroadBody],
+    mut entity: impl FnMut(usize) -> EntityId,
+) {
+    for ram in rams {
+        let (Some(ba), Some(bb)) = (bodies.get(ram.a), bodies.get(ram.b)) else {
+            continue;
+        };
+        let (nx, nz) = (ram.normal[0], ram.normal[2]);
+        let along = (bb.pos[0] - ba.pos[0]) * nx + (bb.pos[2] - ba.pos[2]) * nz;
+        let surface_a = [ba.pos[0] + nx * ba.radius, ba.pos[2] + nz * ba.radius];
+        let surface_b = [bb.pos[0] - nx * bb.radius, bb.pos[2] - nz * bb.radius];
+        let record = ContactRecord {
+            a: entity(ram.a),
+            b: entity(ram.b),
+            normal: Vec3::new(nx, ram.normal[1], nz),
+            point: Vec3::new(
+                (surface_a[0] + surface_b[0]) * 0.5,
+                (ba.pos[1] + bb.pos[1]) * 0.5,
+                (surface_a[1] + surface_b[1]) * 0.5,
+            ),
+            penetration: det_max(ba.radius + bb.radius - along, 0.0),
+            closing_speed: ram.closing_speed_m_s,
+            normal_impulse: ram.impulse,
+        };
+        events.push_pair(EventKind::Hit, EventSource::Disc, 0, record);
+    }
+}
+
+/// The bodies one [`DiscPushSolver`] solve works on: the broadphase discs, their contact numbers
+/// and their velocities (parallel slices).
+#[derive(Debug)]
+pub struct DiscWorld<'w> {
+    /// Discs moved in place.
+    pub bodies: &'w mut [BroadBody],
+    /// Per-body contact numbers.
+    pub props: &'w [ContactBody],
+    /// Per-body velocities `[x, y, z]`, changed in place.
+    pub vel: &'w mut [[f32; 3]],
+}
+
+/// [`resolve_all`] as a [`regia_phys_core::collide::ContactSolver`]: the disc push variant of the
+/// collision response, with its own arithmetic (per-body push caps, the larger restitution of the
+/// pair, the geometric-mean friction). Its events are [`Ram`]s.
+#[derive(Debug, Default)]
+pub struct DiscPushSolver {
+    /// The broadphase the solves run through.
+    pub broadphase: DetBroadphase,
+}
+
+impl DiscPushSolver {
+    /// A solver over `broadphase`.
+    #[must_use]
+    pub fn new(broadphase: DetBroadphase) -> Self {
+        Self { broadphase }
+    }
+}
+
+impl regia_phys_core::collide::ContactSolver for DiscPushSolver {
+    type World<'w> = DiscWorld<'w>;
+    type Settings = ContactConfig;
+    type Event = Ram;
+    type Stats = ContactStats;
+    type Error = ContactError;
+
+    fn solve<'w>(
+        &mut self,
+        world: Self::World<'w>,
+        settings: &Self::Settings,
+        events: &mut Vec<Self::Event>,
+    ) -> Result<Self::Stats, Self::Error> {
+        resolve_all(
+            &mut self.broadphase,
+            world.bodies,
+            world.props,
+            world.vel,
+            settings,
+            events,
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -634,5 +744,53 @@ mod tests {
         assert!(!ContactBody::with_mass(0.0).is_dynamic());
         assert!(!ContactBody::with_mass(f32::NAN).is_dynamic());
         assert!(!ContactBody::with_mass(-2.0).is_dynamic());
+    }
+    #[test]
+    fn disc_push_solver_matches_resolve_all_bit_for_bit() {
+        use regia_phys_core::collide::ContactSolver as _;
+        let make = || {
+            let mut bodies = Vec::new();
+            let mut vel = Vec::new();
+            for i in 0..24u32 {
+                let x = (i % 6) as f32 * 0.9 + (i as f32) * 0.013;
+                let z = (i / 6) as f32 * 0.95 - (i as f32) * 0.007;
+                bodies.push(BroadBody::new([x, 0.0, z], 0.5, [-1.0, 1.0]));
+                vel.push([(i as f32 * 0.37) % 2.0 - 1.0, 0.0, (i as f32 * 0.61) % 2.0 - 1.0]);
+            }
+            (bodies, vel)
+        };
+        let props: Vec<ContactBody> = (0..24u32)
+            .map(|i| {
+                if i % 7 == 0 {
+                    ContactBody::STATIC
+                } else {
+                    ContactBody::with_mass(1.0 + i as f32)
+                }
+            })
+            .collect();
+        let cfg = ContactConfig::default();
+        let (mut b1, mut v1) = make();
+        let (mut b2, mut v2) = make();
+        let mut grid = DetBroadphase::default();
+        let mut rams1 = Vec::new();
+        let s1 = resolve_all(&mut grid, &mut b1, &props, &mut v1, &cfg, &mut rams1).expect("valid input");
+        let mut solver = DiscPushSolver::default();
+        let mut rams2 = Vec::new();
+        let world = DiscWorld {
+            bodies: &mut b2,
+            props: &props,
+            vel: &mut v2,
+        };
+        let s2 = solver.solve(world, &cfg, &mut rams2).expect("valid input");
+        assert!(s1.pairs > 0);
+        assert_eq!(s1, s2);
+        assert_eq!(rams1, rams2);
+        let bits = |b: &[BroadBody], v: &[[f32; 3]]| {
+            b.iter()
+                .flat_map(|b| b.pos.map(f32::to_bits))
+                .chain(v.iter().flat_map(|v| v.map(f32::to_bits)))
+                .collect::<Vec<u32>>()
+        };
+        assert_eq!(bits(&b1, &v1), bits(&b2, &v2));
     }
 }

@@ -2730,6 +2730,8 @@ pub(crate) enum WorldOp {
     RemoveComponent = 9,
     GetProps = 10,
     SetProps = 11,
+    Metadata = 12,
+    MetadataKeys = 13,
 }
 
 impl WorldOp {
@@ -2747,6 +2749,8 @@ impl WorldOp {
             9 => WorldOp::RemoveComponent,
             10 => WorldOp::GetProps,
             11 => WorldOp::SetProps,
+            12 => WorldOp::Metadata,
+            13 => WorldOp::MetadataKeys,
             _ => return None,
         })
     }
@@ -2932,6 +2936,17 @@ fn dispatch(
             Ok(Value::Boolean(
                 world.set_component_prop(entity, &decl_name, &key, coerced),
             ))
+        }
+        WorldOp::Metadata => {
+            let key = string_arg(a)?;
+            match world.metadata(entity, &key) {
+                Some(value) => value.to_lua(lua),
+                None => Ok(Value::Nil),
+            }
+        }
+        WorldOp::MetadataKeys => {
+            let keys = world.metadata_keys(entity);
+            ScriptValue::List(keys.into_iter().map(ScriptValue::String).collect()).to_lua(lua)
         }
     }
 }

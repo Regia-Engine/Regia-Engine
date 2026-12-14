@@ -370,15 +370,19 @@ fn main() {
             .collect::<Vec<_>>()
             .join(" ")
     );
+    let total_runs = runs.len();
     let queue = std::sync::Mutex::new(runs.into_iter());
     let failures = std::sync::Mutex::new(Vec::<String>::new());
+    let steps_per_run = std::sync::Mutex::new(Vec::<u32>::with_capacity(total_runs));
+    // The crash counter (ADR-11339): failed runs that panicked, apart from failed checks.
+    let crashes = std::sync::atomic::AtomicUsize::new(0);
     std::thread::scope(|scope| {
         for _ in 0..threads {
             scope.spawn(|| {
                 loop {
                     let next = queue.lock().ok().and_then(|mut q| q.next());
                     let Some((seed, steps)) = next else { break };
-                    let result = run_seed_deep(seed, steps, plan.plant);
+                    let (steps_run, result) = run_seed_deep(seed, steps, plan.plant);
                     if let Some(plant) = plan.plant {
                         // A planted run passes when the planted fault is what failed it.
                         if planted_caught(plant, &result) {
@@ -397,10 +401,16 @@ fn main() {
                         }
                         continue;
                     }
+                    if let Ok(mut recorded) = steps_per_run.lock() {
+                        recorded.push(steps_run);
+                    }
                     match result {
                         Ok(stats) => println!("monkey: seed {seed:#x} x {steps}: ok ({stats})"),
                         Err(report) => {
                             eprintln!("{report}");
+                            if is_crash(&report) {
+                                crashes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            }
                             if let Ok(mut f) = failures.lock() {
                                 f.push(format!("seed {seed:#x} x {steps}"));
                             }
@@ -411,6 +421,14 @@ fn main() {
         }
     });
     let failures = failures.into_inner().unwrap_or_default();
+    let steps_per_run = steps_per_run.into_inner().unwrap_or_default();
+    if plan.plant.is_none() {
+        let crashes = crashes.into_inner();
+        println!(
+            "{}",
+            format_result_line(crashes, failures.len().saturating_sub(crashes), &steps_per_run)
+        );
+    }
     if failures.is_empty() {
         println!("monkey: test result: ok");
     } else {
@@ -477,12 +495,310 @@ fn self_checks() {
     assert!(denied("Import…") && denied("Bake all") && denied("Show in file manager"));
     assert!(!denied("Undo") && !denied("Add component"));
     assert!(is_undo_label("⟲ Undo") && is_undo_label("Redo") && !is_undo_label("Add"));
+    assert!(is_crash(
+        "monkey: seed 0x7 FAILED at step 3 of 9: panic: index out of bounds\n  last actions:"
+    ));
+    assert!(is_crash("monkey: seed 0x7: setup panicked: no project"));
+    assert!(is_crash("driver panicked: stack overflow"));
+    assert!(!is_crash(
+        "monkey: seed 0x7 FAILED at step 3 of 9: non-finite transform: edit 4v1 Transform"
+    ));
+    assert!(!is_crash(
+        "monkey: seed 0x7 FAILED at step 3 of 9: egui ID clash: label \"panic: \" twice"
+    ));
+    assert!(!is_crash("monkey: seed 0x7: panels that never drew: Profiler"));
     let mut a = Rng::new(9);
     let mut b = Rng::new(9);
     assert_eq!(
         (0..8).map(|_| a.next()).collect::<Vec<_>>(),
         (0..8).map(|_| b.next()).collect::<Vec<_>>()
     );
+    let checks: &[(&str, fn())] = &[
+        (
+            "regression_monkey_result_line_counts_actual_steps",
+            regression_monkey_result_line_counts_actual_steps,
+        ),
+        (
+            "regression_monkey_cleanup_drains_autosave_and_fails_on_leftover",
+            regression_monkey_cleanup_drains_autosave_and_fails_on_leftover,
+        ),
+    ];
+    let mut failed = Vec::new();
+    for &(name, check) in checks {
+        let outcome = std::thread::Builder::new()
+            .name(format!("monkey-check-{name}"))
+            .stack_size(64 << 20)
+            .spawn(move || std::panic::catch_unwind(AssertUnwindSafe(check)))
+            .map_err(|e| format!("cannot spawn {name}: {e}"))
+            .and_then(|handle| {
+                handle
+                    .join()
+                    .map_err(|p| format!("thread panicked: {}", panic_text(&*p)))
+            });
+        match outcome {
+            Ok(Ok(())) => println!("monkey: self-check {name}: PASS"),
+            Ok(Err(p)) => {
+                let msg = panic_text(&*p);
+                eprintln!("monkey: self-check {name}: FAIL: {msg}");
+                failed.push(format!("{name}: {msg}"));
+            }
+            Err(err) => {
+                eprintln!("monkey: self-check {name}: FAIL: {err}");
+                failed.push(format!("{name}: {err}"));
+            }
+        }
+    }
+    assert!(
+        failed.is_empty(),
+        "monkey self-checks failed:\n  {}",
+        failed.join("\n  ")
+    );
+}
+
+/// Formats the `monkey: result:` line.
+///
+/// Always prints `total_steps=` (the sum of steps actually run). Prints a single `steps=` field
+/// only when at least one run executed and every run executed that same step count, so
+/// mixed-length runs (such as the gate run with `REGRESSION_SEEDS`) never overstate the work.
+fn format_result_line(crashes: usize, invariant_failures: usize, steps_per_run: &[u32]) -> String {
+    let runs = steps_per_run.len();
+    let total_steps: u64 = steps_per_run.iter().map(|&s| u64::from(s)).sum();
+    if let Some(&first) = steps_per_run.first()
+        && steps_per_run.iter().all(|&s| s == first)
+    {
+        format!(
+            "monkey: result: crashes={crashes} invariant_failures={invariant_failures} runs={runs} steps={first} total_steps={total_steps}"
+        )
+    } else {
+        format!(
+            "monkey: result: crashes={crashes} invariant_failures={invariant_failures} runs={runs} total_steps={total_steps}"
+        )
+    }
+}
+
+/// Removes a temporary directory when dropped, even if a check panics.
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Whether a read-only mode on `dir` stops this process from writing in it (it does not for
+/// root), so a check that needs an undeletable folder can tell whether it can make one.
+#[cfg(unix)]
+fn read_only_enforced(dir: &Path) -> bool {
+    let probe = dir.join(".regia-permission-probe");
+    match std::fs::write(&probe, b"probe") {
+        Ok(()) => {
+            let _ = std::fs::remove_file(&probe);
+            false
+        }
+        Err(_) => true,
+    }
+}
+
+#[cfg(unix)]
+struct DirRestoreGuard {
+    unlock: PathBuf,
+    remove: Vec<PathBuf>,
+}
+
+#[cfg(unix)]
+impl Drop for DirRestoreGuard {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&self.unlock, std::fs::Permissions::from_mode(0o755));
+        for path in &self.remove {
+            let _ = std::fs::remove_dir_all(path);
+        }
+    }
+}
+
+/// Mixed-step gate runs must report the sum of steps actually run and
+/// only emit a single `steps=` field when every run executed that same count.
+fn regression_monkey_result_line_counts_actual_steps() {
+    assert_eq!(
+        format_result_line(0, 0, &[5000, 5000]),
+        "monkey: result: crashes=0 invariant_failures=0 runs=2 steps=5000 total_steps=10000"
+    );
+    let mut gate_steps = vec![GATE_STEPS; GATE_SEEDS.len()];
+    gate_steps.extend(REGRESSION_SEEDS.iter().map(|&(_, s)| s));
+    let expected_total: u64 = gate_steps.iter().map(|&s| u64::from(s)).sum();
+    assert_eq!(expected_total, 1980);
+    let gate_line = format_result_line(0, 0, &gate_steps);
+    assert_eq!(
+        gate_line,
+        format!(
+            "monkey: result: crashes=0 invariant_failures=0 runs={} total_steps={expected_total}",
+            gate_steps.len()
+        )
+    );
+    assert!(
+        !gate_line.contains(" steps="),
+        "mixed-length runs must not print a single `steps=` field: {gate_line}"
+    );
+    let partial_line = format_result_line(1, 0, &[4, 10]);
+    assert_eq!(
+        partial_line,
+        "monkey: result: crashes=1 invariant_failures=0 runs=2 total_steps=14"
+    );
+    assert!(!partial_line.contains(" steps="));
+    let empty_line = format_result_line(0, 0, &[]);
+    assert_eq!(
+        empty_line,
+        "monkey: result: crashes=0 invariant_failures=0 runs=0 total_steps=0"
+    );
+    assert!(!empty_line.contains(" steps="));
+}
+
+/// `Monkey::cleanup` must drain queued autosave/history writes and drop
+/// the editor before removing temp folders, fail when jobs stay in flight or folders remain, and
+/// clean up planted runs.
+fn regression_monkey_cleanup_drains_autosave_and_fails_on_leftover() {
+    use regia_editor::version_history::{
+        HistoryPolicy, VersionBytes, VersionSource, VersionTarget, VersionWrite,
+    };
+
+    // 1. Queued history writes must finish before `cleanup` removes `root` and returns.
+    let mut monkey = Monkey::new(0xC1EA_0001);
+    let root = monkey.root.clone();
+    let config = monkey.config.clone();
+    let marker_dir = regia_test_utils::unique_temp_dir("monkey-cleanup-marker");
+    let _marker_guard = TempDirGuard(marker_dir.clone());
+    let _root_guard = TempDirGuard(root.clone());
+    let _config_guard = TempDirGuard(config.clone());
+    let level_path = root.join("assets/levels/main.level.ron");
+    let level_target = VersionTarget::level(&root, Some(&level_path));
+    let marker_target = VersionTarget::level(&marker_dir, None);
+    let policy = HistoryPolicy::default();
+    {
+        let mut state = monkey
+            .app
+            .world_mut()
+            .resource_mut::<regia_editor::doc_autosave::AutosaveState>();
+        let writes: Vec<VersionWrite> = (0..32_u32)
+            .map(|i| VersionWrite {
+                target: level_target.clone(),
+                source: VersionSource::Save,
+                bytes: VersionBytes::Bytes(format!("version {i:02} {}", "x".repeat(4096)).into_bytes()),
+            })
+            .collect();
+        state.queue_history(&root, writes, policy);
+        state.queue_history(
+            &marker_dir,
+            vec![VersionWrite {
+                target: marker_target,
+                source: VersionSource::Save,
+                bytes: VersionBytes::Bytes(b"drained".to_vec()),
+            }],
+            policy,
+        );
+    }
+    let cleanup_result = monkey.cleanup();
+    assert!(
+        cleanup_result.is_ok(),
+        "normal monkey cleanup must succeed: {cleanup_result:?}"
+    );
+    assert!(
+        !regia_editor::version_history::all_versions(&marker_dir).is_empty(),
+        "monkey cleanup returned before queued autosave/history writes drained"
+    );
+    assert!(
+        !root.exists() && !config.exists(),
+        "monkey cleanup left directories behind: root={} config={}",
+        root.exists(),
+        config.exists()
+    );
+
+    // 2. An autosave job still in flight after flush must fail cleanup.
+    let inflight_root = regia_test_utils::unique_temp_dir("monkey-inflight");
+    let inflight_config = regia_test_utils::unique_temp_dir("monkey-inflight-config");
+    let _inflight_root_guard = TempDirGuard(inflight_root.clone());
+    let _inflight_config_guard = TempDirGuard(inflight_config.clone());
+    if let Err(err) = std::fs::create_dir_all(&inflight_root) {
+        panic!("cannot create temp root: {err}");
+    }
+    if let Err(err) = std::fs::create_dir_all(&inflight_config) {
+        panic!("cannot create temp config: {err}");
+    }
+    assert!(
+        finalize_cleanup(1, &inflight_root, &inflight_config).is_err(),
+        "monkey cleanup must fail when autosave jobs remain in flight"
+    );
+
+    // 3. A leftover directory that cannot be removed must fail cleanup (and count as an
+    //    invariant failure, not a crash).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let locked = Monkey::new(0xC1EA_0002);
+        let locked_root = locked.root.clone();
+        let locked_config = locked.config.clone();
+        let _guard = DirRestoreGuard {
+            unlock: locked_root.clone(),
+            remove: vec![locked_root.clone(), locked_config.clone()],
+        };
+        if let Err(err) = std::fs::set_permissions(&locked_root, std::fs::Permissions::from_mode(0o555)) {
+            panic!("cannot chmod temp root read-only: {err}");
+        }
+        if read_only_enforced(&locked_root) {
+            let res = locked.cleanup();
+            let Err(err) = res else {
+                panic!(
+                    "monkey cleanup succeeded despite leftover directory {}",
+                    locked_root.display()
+                );
+            };
+            assert!(
+                !is_crash(&format!("monkey: seed 0x1: {err}")),
+                "cleanup failure must count as an invariant failure, not a crash: {err}"
+            );
+        } else {
+            // Root (or a filesystem without modes) ignores the read-only mode, so no folder can
+            // be made undeletable here; the in-flight case above still proves the failure path.
+            println!("monkey: self-check: read-only folder not enforced here (root?); leftover case skipped");
+            let _ = locked.cleanup();
+        }
+    }
+
+    // 4. Planted-fault runs must clean up their temp project directory.
+    let (_, planted_outcome) = run_seed(
+        GATE_SEEDS[0],
+        3,
+        Some(Plant {
+            kind: PlantKind::Panic,
+            step: 1,
+        }),
+    );
+    let Err(report) = planted_outcome else {
+        panic!("planted panic did not fail");
+    };
+    let project_path = report
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("project: "))
+        .unwrap_or_else(|| panic!("planted failure report missing project path: {report}"));
+    let leftover = PathBuf::from(project_path);
+    let _planted_guard = TempDirGuard(leftover.clone());
+    assert!(
+        !leftover.exists(),
+        "planted monkey run leaked project directory {}",
+        leftover.display()
+    );
+}
+
+/// Whether a failed run's report is a crash (a panic in a step, in setup or in the driver) rather
+/// than a failed check. The patterns are the ones `run_seed` and `run_seed_deep` write.
+fn is_crash(report: &str) -> bool {
+    let step_failure = report
+        .split_once(" FAILED at step ")
+        .and_then(|(_, rest)| rest.split_once(": "))
+        .is_some_and(|(_, failure)| failure.starts_with("panic: "));
+    step_failure
+        || report.contains(": setup panicked: ")
+        || report.starts_with("driver panicked: ")
+        || report.starts_with("cannot spawn: ")
 }
 
 fn panic_text(payload: &(dyn std::any::Any + Send)) -> String {
@@ -1530,12 +1846,64 @@ impl Monkey {
         }
     }
 
-    fn cleanup(self) {
-        if let Some(session) = self.session {
+    /// Closes the editor, drains autosave writes, removes its project and configuration folders,
+    /// and fails if any autosave job remained in flight or either folder still exists.
+    fn cleanup(self) -> Result<(), String> {
+        let Self {
+            mut app,
+            shell,
+            ctx,
+            session,
+            root,
+            config,
+            ..
+        } = self;
+        if let Some(session) = session {
             regia_editor::pie::stop_play(session);
         }
-        let _ = std::fs::remove_dir_all(&self.root);
-        let _ = std::fs::remove_dir_all(&self.config);
+        let _ = regia_editor::doc_autosave::flush(app.world_mut(), std::time::Duration::from_secs(10));
+        let in_flight = app
+            .world()
+            .get_resource::<regia_editor::doc_autosave::AutosaveState>()
+            .map_or(0, |state| state.worker.in_flight());
+        drop(shell);
+        drop(ctx);
+        drop(app);
+        finalize_cleanup(in_flight, &root, &config)
+    }
+}
+
+/// Checks that no autosave jobs remained in flight, removes `root` and `config`, and fails if
+/// removal errored (other than `NotFound`) or either path still exists.
+fn finalize_cleanup(in_flight: u64, root: &Path, config: &Path) -> Result<(), String> {
+    let mut problems = Vec::new();
+    if in_flight > 0 {
+        problems.push(format!(
+            "autosave worker still had {in_flight} job(s) in flight after flush"
+        ));
+    }
+    for (label, path) in [("project", root), ("config", config)] {
+        if let Err(err) = std::fs::remove_dir_all(path)
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            problems.push(format!("cannot remove {label} {}: {err}", path.display()));
+        }
+        match std::fs::symlink_metadata(path) {
+            Ok(_) => problems.push(format!(
+                "{label} folder still exists after cleanup: {}",
+                path.display()
+            )),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => problems.push(format!(
+                "cannot verify removal of {label} {}: {err}",
+                path.display()
+            )),
+        }
+    }
+    if problems.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("cleanup failed: {}", problems.join("; ")))
     }
 }
 
@@ -1548,17 +1916,17 @@ fn planted_message(kind: PlantKind) -> &'static str {
 }
 
 /// Runs one seed on its own thread with a deep stack (debug egui frames are deep).
-fn run_seed_deep(seed: u64, steps: u32, plant: Option<Plant>) -> Result<String, String> {
-    std::thread::Builder::new()
+fn run_seed_deep(seed: u64, steps: u32, plant: Option<Plant>) -> (u32, Result<String, String>) {
+    match std::thread::Builder::new()
         .name(format!("monkey-{seed:#x}"))
         .stack_size(64 << 20)
         .spawn(move || run_seed(seed, steps, plant))
-        .map_err(|e| format!("cannot spawn: {e}"))
-        .and_then(|handle| {
-            handle
-                .join()
-                .unwrap_or_else(|p| Err(format!("driver panicked: {}", panic_text(&*p))))
-        })
+    {
+        Ok(handle) => handle
+            .join()
+            .unwrap_or_else(|p| (0, Err(format!("driver panicked: {}", panic_text(&*p))))),
+        Err(e) => (0, Err(format!("cannot spawn: {e}"))),
+    }
 }
 
 /// Whether a planted run's outcome is the planted fault, caught: the run failed at the planted
@@ -1576,7 +1944,7 @@ fn plant_checks() -> Result<(), String> {
     for kind in [PlantKind::Panic, PlantKind::NonFinite] {
         let plant = Plant { kind, step: 1 };
         println!("monkey: planted-fault check {kind:?} at step 1 (expected to be caught)");
-        let outcome = run_seed_deep(GATE_SEEDS[0], 3, Some(plant));
+        let (_, outcome) = run_seed_deep(GATE_SEEDS[0], 3, Some(plant));
         if !planted_caught(plant, &outcome) {
             return Err(format!(
                 "monkey: the planted {kind:?} fault was not caught: {}",
@@ -1590,18 +1958,22 @@ fn plant_checks() -> Result<(), String> {
     Ok(())
 }
 
-/// Runs one seed; the error is the full failure report. `plant` breaks one step on purpose.
-fn run_seed(seed: u64, steps: u32, plant: Option<Plant>) -> Result<String, String> {
+/// Runs one seed; returns the steps actually executed and the outcome. `plant` breaks one step
+/// on purpose.
+fn run_seed(seed: u64, steps: u32, plant: Option<Plant>) -> (u32, Result<String, String>) {
     let replay = format!(
         "replay: cargo test -p regia_editor --test monkey -- --seed {seed:#x} --steps {steps}   (or REGIA_MONKEY_SEED={seed:#x} REGIA_MONKEY_STEPS={steps})"
     );
     let mut monkey = match std::panic::catch_unwind(AssertUnwindSafe(|| Monkey::new(seed))) {
         Ok(monkey) => monkey,
         Err(p) => {
-            return Err(format!(
-                "monkey: seed {seed:#x}: setup panicked: {}\n{replay}",
-                panic_text(&*p)
-            ));
+            return (
+                0,
+                Err(format!(
+                    "monkey: seed {seed:#x}: setup panicked: {}\n{replay}",
+                    panic_text(&*p)
+                )),
+            );
         }
     };
     // Every built-in panel drew during the opening sweep.
@@ -1611,10 +1983,16 @@ fn run_seed(seed: u64, steps: u32, plant: Option<Plant>) -> Result<String, Strin
         .filter(|t| !monkey.stats.panels_drawn.contains(t))
         .collect();
     if !missing.is_empty() {
-        return Err(format!(
+        let report = format!(
             "monkey: seed {seed:#x}: panels that never drew: {}\n{replay}",
             missing.join(", ")
-        ));
+        );
+        if plant.is_some()
+            && let Err(err) = monkey.cleanup()
+        {
+            return (0, Err(format!("monkey: seed {seed:#x}: {err}\n{replay}")));
+        }
+        return (0, Err(report));
     }
     for step in 0..steps {
         let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| {
@@ -1634,13 +2012,38 @@ fn run_seed(seed: u64, steps: u32, plant: Option<Plant>) -> Result<String, Strin
             Err(p) => format!("panic: {}", panic_text(&*p)),
         };
         let history: Vec<String> = monkey.history.iter().cloned().collect();
-        return Err(format!(
+        let report = format!(
             "monkey: seed {seed:#x} FAILED at step {step} of {steps}: {failure}\n  last actions:\n    {}\n  project: {}\n{replay}",
             history.join("\n    "),
             monkey.root.display()
-        ));
+        );
+        if plant.is_some() {
+            if let Err(err) = monkey.cleanup() {
+                return (step + 1, Err(format!("monkey: seed {seed:#x}: {err}\n{replay}")));
+            }
+        } else {
+            let Monkey {
+                mut app,
+                shell,
+                ctx,
+                session,
+                config,
+                ..
+            } = monkey;
+            if let Some(session) = session {
+                regia_editor::pie::stop_play(session);
+            }
+            let _ = regia_editor::doc_autosave::flush(app.world_mut(), std::time::Duration::from_secs(10));
+            drop(shell);
+            drop(ctx);
+            drop(app);
+            let _ = std::fs::remove_dir_all(&config);
+        }
+        return (step + 1, Err(report));
     }
     let stats = monkey.stats.to_string();
-    monkey.cleanup();
-    Ok(stats)
+    if let Err(err) = monkey.cleanup() {
+        return (steps, Err(format!("monkey: seed {seed:#x}: {err}\n{replay}")));
+    }
+    (steps, Ok(stats))
 }

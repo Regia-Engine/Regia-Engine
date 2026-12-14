@@ -732,19 +732,21 @@ impl Timeline {
         }
         let mut events = Vec::new();
 
-        let (pressed, secondary, released, double, shift, delete, scroll, zoom_mod, hover) = ui.input(|i| {
-            (
-                i.pointer.primary_pressed(),
-                i.pointer.secondary_pressed(),
-                i.pointer.primary_released(),
-                i.pointer.button_double_clicked(egui::PointerButton::Primary),
-                i.modifiers.shift,
-                i.key_pressed(egui::Key::Delete),
-                i.smooth_scroll_delta,
-                i.modifiers.command,
-                i.pointer.hover_pos(),
-            )
-        });
+        let (pressed, secondary, released, double, shift, delete, scroll, pinch, zoom_mod, hover) =
+            ui.input(|i| {
+                (
+                    i.pointer.primary_pressed(),
+                    i.pointer.secondary_pressed(),
+                    i.pointer.primary_released(),
+                    i.pointer.button_double_clicked(egui::PointerButton::Primary),
+                    i.modifiers.shift,
+                    i.key_pressed(egui::Key::Delete),
+                    i.smooth_scroll_delta,
+                    i.zoom_delta(),
+                    i.modifiers.command,
+                    i.pointer.hover_pos(),
+                )
+            });
         let latest = ui.input(|i| i.pointer.latest_pos());
         let over = hover.filter(|p| rect.contains(*p));
         if let Some(pos) = over {
@@ -766,6 +768,10 @@ impl Timeline {
                         shift,
                     },
                 ));
+            }
+            if pinch.is_finite() && pinch > 0.0 && (pinch - 1.0).abs() > f32::EPSILON {
+                let anchor = self.time_at(&layout, pos.x);
+                self.zoom_at(pinch, anchor);
             }
             if scroll != egui::Vec2::ZERO {
                 if zoom_mod {

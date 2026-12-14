@@ -194,3 +194,42 @@ Automated test (`regia_editor/tests/hot_reload.rs`, Linux and Windows CI): build
 spawn entities, mutate state, rebuild v2 with the metadata salt (a field added, a field removed, a
 field retyped, a system renamed), reload, assert preserved and defaulted values and that v2 systems
 run. The identity check refuses an unsalted retype. Repeat 20 reloads.
+
+## 7. Code reload into a launched game (ADR-12506)
+
+A launched standalone game and an Android game are separate processes that link `regia` statically with the game
+as an rlib (§ 1), so § 3's swap cannot reach them. Their code reload is a relaunch that carries state through the
+save system. One request runs it on the launch worker: `editor.launch_reload_code`, the launch bar's
+**Reload code** button, the palette command `launch.reload_code` (Ctrl+Alt+R). The request queues the reload
+(`phase: "queued"`) and returns; the worker picks it up while it serves the running game. iOS launches and Android
+launches with `package: false` (no APK to rebuild) refuse it with `launch_reload_unsupported`; a launch that is not
+running a game answers `launch_reload_not_running`, and a second request while one is queued or running answers
+`launch_reload_busy`.
+
+1. **Rebuild while the old game runs.** Standalone: the launch's own `cargo build` of the launcher (same profile,
+   same arguments). Android: the launch's `regia package --platform android` of the dev APK (same profile and ABI).
+   A failed build ends the reload with `code_reload.error` set and nothing else changed; the old game keeps running.
+2. **Save.** Over the launch's agent transport (the game's own `REGIA_AGENT_DIR` endpoint; on Android the
+   forwarded endpoint, ADR-8472): `save.save { slot: "code-reload" }`. A game without `SavePlugin`, without the
+   agent feature, or whose save fails carries nothing (`code_reload.carried: false` and the reason); the reload
+   goes on and step 5 is skipped.
+3. **Stop the old process.** Standalone: kill its process tree and reap it. Android: stop the logcat reader,
+   `am force-stop`, remove the old forward, `adb install -r` the new APK (the app's data directory, and so the slot,
+   survives `-r`). A failed install is a launch failure: the old app is already stopped.
+4. **Start the new build** with the same environment: standalone the same `REGIA_AGENT_DIR`, `REGIA_START_LEVEL`
+   and arguments (the old endpoint file is removed first, so step 5 never reaches the old process); Android the
+   intent options and the launch's agent token with a new device port probe and a new forward.
+5. **Restore.** Wait (at most 60 s) for the new game's agent endpoint, `save.load { slot: "code-reload" }`, then
+   `save.delete` the slot. A restore error is reported in `code_reload.error`; the new game keeps running.
+6. **On-reload hook.** `SavePlugin` writes the message `regia_framework::save_game::CodeReloaded { slot }` on the
+   update after a load of the `code-reload` slot. Game code that restarts threads or rebuilds caches after a
+   reload reads it, as it uses `on_load` in the editor host (§ 3 step 10).
+
+Windows: cargo cannot replace a running `.exe`, so steps 2 and 3 run before step 1. A failed build then starts the
+previous binary again and restores the slot into it; `code_reload.error` names the build failure.
+
+`editor.launch_status.code_reload` reports `{ phase, reloads, failed, carried, ms, error }`; `phase` is `idle`,
+`queued`, `building`, `saving`, `restarting` or `restoring`. Stop during a reload stops the launch as at any other time.
+The same constraints as § 4 apply, with "reflected" read as "saved": state the save system does not write is
+built again by the new process as on a normal start. The in-process swap of § 3 into a launched game needs the
+facade split (§ 1, ADR-7206) and a dynamic `std` beside the launcher and in the APK; it is not built.

@@ -31,7 +31,100 @@ argument vector, so to confine a child you configure a sandbox launcher of your
 platform as the executable and the agent as its argument; the launcher must let the
 child reach the editor's loopback connection (`REGIA_TOOL_ENDPOINT`) and keep the
 `REGIA_*` environment. The editor cannot verify such a wrapper, so Ask, Propose and
-Act remain the guarantee about what the agent can do **through Regia**, nothing more.
+Act remain the guarantee about what the agent can do **through this Regia session**, nothing more.
+
+## Confining the agent process
+
+Hosted sessions are not sandboxed by design (X-05, ADR-11306). This section says
+what the editor does enforce, what it does not, and what a sandbox launcher you
+configure must keep so the session still works.
+
+**What Regia enforces.** Calls on the session's connection use a per-session
+token on a private loopback listener. The session's mode is intersected with the
+project's permissions, a pending plan closes the mutation gate, Propose stages live
+edits for your approval, and every call keeps the normal audit and change
+provenance. Stop revokes the token before it ends the process group (Unix) or job
+object (Windows).
+
+**What it does not.** The child is an ordinary program running as you, in the
+project directory. Outside the agent protocol it can read and write any file your
+account can, use the network, and start other programs. It also **inherits the
+editor's whole environment**: a credential variable set for the editor (an API key,
+a cloud token) is visible to the agent. For displayed and stored messages, the session redacts its token and the values
+of environment variables whose names contain `token`, `secret`, `password` or
+`api_key` (case-insensitive). This name-based filter does not cover credentials
+under other names or values the child transforms before printing.
+
+**What a launcher must keep.** Configure the launcher as the executable and the
+agent as its arguments. The launcher must:
+
+- pass standard input and standard output through to the agent (standard error is
+  discarded);
+- leave the agent able to connect to the loopback address in `REGIA_TOOL_ENDPOINT`,
+  so do not give it a separate network namespace;
+- pass these four variables through unchanged: `REGIA_AGENT_LINE_PROTOCOL`,
+  `REGIA_TOOL_ENDPOINT`, `REGIA_TOOL_TOKEN` and `REGIA_TOOL_ID` (on Windows also
+  `SystemRoot`, which the socket stack needs);
+- stay in the process group (Unix) or job (Windows) the editor starts it in, or end
+  the agent when it ends itself. A launcher that detaches into its own session
+  survives Stop; the token is still revoked, so it can no longer reach Regia.
+
+Those four variables are all the agent needs from the editor. The test
+`x05_a_launcher_that_clears_the_environment_keeps_the_connection_and_the_modes`
+configures a launcher that clears every other variable: the agent connects, Ask
+still refuses an edit with `F0012`, Act runs it, and Stop revokes the token.
+The fixture checks every environment-variable name and rejects a canary inserted
+before clearing. Its macOS process also has the CoreFoundation startup variable
+`__CF_USER_TEXT_ENCODING`; that name is checked explicitly, as is `SystemRoot`
+on Windows. The launcher does not forward the CoreFoundation variable.
+
+**Example for Linux (bubblewrap).** Regia's tests do not run this example; adapt it
+to your system. Save it as a script outside the project, for example
+`~/bin/regia-agent-confined`, make it executable, and configure
+`{"name":"Confined assistant","command":["/home/me/bin/regia-agent-confined","/opt/my-agent/agent","--regia-stdio"]}`:
+
+```sh
+#!/bin/sh
+# Only the session variables and a minimal PATH reach the agent. The home folder and
+# /run/user (keyring, gpg-agent, ssh-agent, D-Bus session bus) are replaced by empty
+# tmpfs mounts, the project (the current directory) stays writable, and the rest of
+# the file system is read-only. --dir "$PWD" creates the mountpoint and any missing
+# parent directories before --bind "$PWD" "$PWD" (required when the project lives
+# under $HOME, because --tmpfs "$HOME" removes its path inside the sandbox).
+# Limit: --ro-bind / / keeps the same uid (no user namespace) and does not hide
+# other readable paths or sockets outside $HOME and /run/user (for example under
+# /var or /run). The network namespace stays shared so the editor's loopback
+# endpoint remains reachable, which also leaves abstract Unix sockets (such as an
+# abstract D-Bus session bus or X11 socket) reachable. For stricter confinement,
+# replace --ro-bind / / with a minimal root or run the editor under a separate
+# standard user account or in a VM.
+exec env -i \
+  REGIA_AGENT_LINE_PROTOCOL="$REGIA_AGENT_LINE_PROTOCOL" \
+  REGIA_TOOL_ENDPOINT="$REGIA_TOOL_ENDPOINT" \
+  REGIA_TOOL_TOKEN="$REGIA_TOOL_TOKEN" \
+  REGIA_TOOL_ID="$REGIA_TOOL_ID" \
+  PATH=/usr/bin:/bin \
+  bwrap --ro-bind / / --dev /dev --proc /proc --tmpfs /tmp \
+    --tmpfs /run/user --tmpfs "$HOME" \
+    --dir "$PWD" --bind "$PWD" "$PWD" --chdir "$PWD" \
+    --unshare-pid --die-with-parent -- "$@"
+```
+
+A project under `$HOME` needs `--dir "$PWD"` after `--tmpfs "$HOME"` (or binding
+the project at a mountpoint outside `$HOME`, such as `/work`, when starting from
+a minimal root), because the empty home tmpfs removes the destination path before
+`--bind` runs. An agent installed under your home folder is hidden by
+`--tmpfs "$HOME"` in the same way: add
+`--dir <its folder> --ro-bind <its folder> <its folder>` after that option so
+bubblewrap creates the destination directory (and any missing parents) before
+binding it. If your system does not have `/run/user`, omit `--tmpfs /run/user`
+or start from a minimal root instead of `--ro-bind / /`. An agent that needs its
+own credentials needs them added back explicitly, which is the point: you choose
+what it sees.
+
+**macOS and Windows.** Regia does not provide a tested sandbox launcher for these
+platforms. To keep an untrusted agent away from your files there, run the whole
+editor under a separate standard user account or in a virtual machine.
 
 ## Session operations
 
@@ -42,9 +135,9 @@ its own work through this method.
 
 | Parameter | Meaning |
 |---|---|
-| `action` | `list` (default), `start`, `stop`, `send`, `mode`, or `staged` |
+| `action` | `list` (default), `start`, `stop`, `send`, `mode`, `staged`, or `acknowledge` |
 | `command` | Configured display name, required for `start` |
-| `session` | Numeric session id, required for `stop`, `send`, `mode`, and `staged` |
+| `session` | Numeric session id, required for `stop`, `send`, `mode`, `staged`, and `acknowledge` |
 | `mode` | `ask` (default for start), `propose`, or `act` |
 | `text` | `send` message, 1–8192 bytes |
 | `approve_plan` | `send` a boolean plan decision instead of `text` |
@@ -58,11 +151,12 @@ its own work through this method.
 {"action":"send","session":1,"approve_plan":true}
 {"action":"staged","session":1,"approve":true,"items":[2]}
 {"action":"staged","session":1,"approve":false}
+{"action":"acknowledge","session":1}
 {"action":"stop","session":1}
 ```
 
 `list` returns `{commands,sessions}`. Other actions return the affected session:
-`{id,name,mode,running,messages,plan,history,history_error,staged}`. A message has
+`{id,name,mode,running,attention,messages,plan,history,history_error,staged}`. A message has
 `{mode,role,text}`; every entry keeps its reception-time mode. A plan has
 `{steps,approved,revision}`. A staged call has `{id,method,params,preview}`; see
 [Propose and staged calls](#propose-and-staged-calls). No response includes tokens, environment variables or command
@@ -259,7 +353,46 @@ file review, history redaction, working directory, token revocation and idle wor
 `rejecting_leaves_the_world_unchanged` compare scene snapshots around staging,
 approval with one Undo, and rejection; further tests cover per-item decisions and a
 failing call reverting the group.
+`x05_a_launcher_that_clears_the_environment_keeps_the_connection_and_the_modes`
+runs the fixture behind a launcher that clears the environment down to the four
+session variables and checks the agent's environment, Ask refusal, Act selection and
+token revocation (X-05, ADR-11306).
 `cargo test -p regia_editor --lib agent_panel` checks keyboard Enter at 1.5x scale
 and approving a checked staged call from the keyboard in a two-pass frame.
 `cargo test -p regia_editor --test agent_sessions` pins the disabled default and
 registered panel/preferences surface.
+
+## Attention and undo audit links
+
+`agent.panel` aliases `editor.agent_sessions` with the same permissions and owner
+checks. Both return `attention: bool` on each session snapshot. A finished session,
+a child `{"kind":"question","text":"Which level?"}` line, or calls staged for
+Propose approval raise an editor toast and a status-bar attention count. No OS
+notification service is used. Questions use the message size and redaction rules; blank or whitespace-only questions are ignored.
+`action: "acknowledge"` with `session` dismisses completion/question attention;
+staged calls keep attention until the owner approves or rejects them.
+
+Successful `edit_scene` calls that create an undo entry write `undo_entry` into
+their audit row. `editor.history` entries carry a stable session-local `entry` id;
+`editor.undo_to {"entry":17}` undoes that applied entry and all later entries.
+It refuses missing, pruned or already-undone ids. Ids survive undo/redo and history
+pruning, but do not survive closing the document's history. Calls inside an open
+transaction share its reserved entry id, which commit retains. Aborted groups are
+not retained undo targets. This also links approved Propose calls to their group.
+Runtime hosts without undo history omit `undo_entry`, as do calls that create no entry.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+editor.agent_sessions
+editor.undo_to {"entry": 1}
+```
+
+Host methods outside the runtime schema:
+
+```text
+agent.panel
+```

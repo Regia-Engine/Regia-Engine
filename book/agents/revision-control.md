@@ -202,3 +202,15 @@ Besides `no_project`, `no_revision_control`, `git_not_found` and `invalid_path` 
 | `locked_by_other` | lock of a file someone else holds, or a save (`editor.save_level`, File ▸ Save, Save all) to it |
 | `not_locked_by_you` | unlock of a file you do not lock (other users' locks are never forced) |
 | `lfs_failed` | git LFS exited with an error (its message is included), or answered unreadable JSON |
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+editor.vcs_diff {"path": "<path>"}
+editor.vcs_discard {"paths": ["assets/models/crate.glb"], "confirm": true}
+editor.vcs_status
+editor.vcs_unstage {"paths": ["assets/models/crate.glb"]}
+```

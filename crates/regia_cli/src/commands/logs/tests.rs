@@ -360,6 +360,59 @@ fn perf_gate_p99_exits_one() {
 }
 
 #[test]
+fn crash_directories_and_standalone_json_are_grouped_without_upload() {
+    let root = regia_test_utils::unique_temp_dir("crash-triage-cli");
+    for name in ["a", "b"] {
+        let dir = root.join(name);
+        fs::create_dir_all(&dir).expect("dir");
+        fs::write(dir.join("panic.txt"), "called Option::unwrap() on None").expect("panic");
+        fs::write(dir.join("backtrace.txt"), "0: regia_game::tick").expect("stack");
+    }
+    let args = Parse::try_parse_from(["logs-triage", root.to_str().expect("path")])
+        .expect("parse")
+        .args;
+    let report = execute_mode(&args, true).expect("triage");
+    assert_eq!(report["reports"].as_array().expect("reports").len(), 2);
+    assert_eq!(report["groups"][0]["count"], 2);
+    fs::remove_dir_all(root).expect("cleanup");
+}
+
+#[test]
+fn crash_zip_reads_text_members_and_standalone_jsons_stay_separate() {
+    let root = regia_test_utils::unique_temp_dir("crash-zip-cli");
+    let archive = root.join("crash.zip");
+    fs::write(
+        &archive,
+        zip(&[
+            ("PANIC.TXT", b"stack overflow"),
+            ("BACKTRACE.TXT", b"1: regia_game::tick"),
+            ("build.toml", b"version = 'v1'"),
+        ]),
+    )
+    .expect("zip");
+    let args = Parse::parse_from(["test", archive.to_str().expect("path")]).args;
+    let report = execute_mode(&args, true).expect("triage zip");
+    assert_eq!(report["reports"][0]["panic_kind"], "stack-overflow");
+    assert_eq!(report["reports"][0]["version"], "v1");
+    for name in ["one.json", "two.json"] {
+        fs::write(
+            root.join(name),
+            r#"{"panic":"stack overflow","backtrace":["regia_game::tick"]}"#,
+        )
+        .expect("json");
+    }
+    let args = Parse::parse_from([
+        "test",
+        root.join("one.json").to_str().expect("path"),
+        root.join("two.json").to_str().expect("path"),
+    ])
+    .args;
+    let report = execute_mode(&args, true).expect("triage json");
+    assert_eq!(report["groups"][0]["count"], 2);
+    fs::remove_dir_all(root).expect("cleanup");
+}
+
+#[test]
 fn perf_gate_target_and_mark_alias_read_game_logs() {
     #[derive(Parser)]
     struct PerfParse {

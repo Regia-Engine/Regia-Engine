@@ -157,7 +157,7 @@ the earlier "out of scope" note, which predates the shipped policy.
 
 Linux, Windows: the editor builds as today. Android aarch64: the editor is not built; `regia_matgraph`'s new
 `Node` helpers are plain Rust and build everywhere (the Android check `cargo ndk -t arm64-v8a check -p regia`
-covers `regia` and does not include the editor). macOS: testing only, no change.
+covers `regia` and does not include the editor). macOS: a shipping platform (ADR-8821; `crates/regia_platform/src/platform/macos.rs`), no change.
 
 ## 9. Performance budget
 
@@ -282,3 +282,37 @@ As built (2026-11-14), editor only except item 3, no format change:
 4. **WGSL view and Function users** in the side column, the panel twins of `editor.matgraph_compile { include_wgsl }`
    and `editor.matgraph_function_users`.
 5. **Visible swatches** are pinned: § 12.4's cap evicts only swatches of off-screen nodes.
+
+## 13. Graph cleanup, ignored outputs and texture defaults (ADR-13418)
+
+Editor only, no format change. Code: `crates/regia_editor/src/matgraph_editor/tidy.rs` (world commands and pure
+helpers) and `agent_tidy.rs` (agent methods).
+
+1. **Graph cleanup.** A node is *reachable* when a sink slot (a surface output of a graph, a named output of a
+   function) reads it, directly or through the inputs of other reachable nodes. Clean up removes every other node,
+   with its canvas position and reroute points, as one undo step ("clean up graph"). A function keeps its `Input`
+   nodes, which show the signature on the canvas even while nothing reads them. Refused: an instance (read-only),
+   and a document with nodes whose sink reads nothing (cleanup would empty it; wire an output first). Nothing to
+   remove pushes no undo entry. Surfaces: the toolbar's **Clean up** button (after Redo; the status line answers
+   "Removed N unused nodes") and `editor.matgraph_cleanup { dry_run? }`.
+2. **Ignored outputs.** The surface outputs that the shading does not read are dimmed on the canvas sink (weak text
+   color for the pin and its label), and a tooltip on the pin gives the reason:
+   - `unlit: true`: metallic, roughness, normal, occlusion and emissive (the unlit path writes base color only;
+     alpha and world position offset still apply);
+   - `alpha_mode: Opaque`: alpha (Mask, Blend, Premultiplied and Additive read it).
+   A dimmed pin still accepts a wire, so switching the mode back does not lose work. A function tab has no surface
+   outputs and dims nothing; an instance tab follows its parent's shading. The list is computed from the shading
+   alone (eight slots, no graph walk) once per canvas draw, in the `matgraph_ignored_outputs` trace span. Agent
+   twin: `editor.matgraph_ignored_outputs`, which also says whether each ignored output is wired.
+3. **Texture defaults.** A data output takes one channel of a texture: occlusion R, roughness G, metallic B (the
+   packed occlusion-roughness-metallic layout; a grayscale map has the same value in all three), and normal through
+   `UnpackNormal`. When a wire into the sink makes a data output read a `Sample` or `Triplanar` node, the editor:
+   - inserts a `Swizzle { channels: "<c>" }` (or `UnpackNormal`) between the sample and the output, placed 180
+     canvas points right of the sample;
+   - switches the texture declaration to `Linear`, unless base color or emissive also samples the same texture (it
+     keeps its current color space; if that is `Srgb`, the status line says which output keeps it).
+   An output that already reads one channel of a sample (a one-channel `Swizzle`) or its decode only gets the color
+   space. The wire and the defaults are two undo steps, so one undo keeps the raw wire. Base color, emissive, alpha
+   and world position offset are never changed. Instances are refused (read-only); functions are left alone (their
+   textures are the caller's). Surfaces: every sink wire on the canvas (drag, node menu "Drive output", keyboard
+   connect), and `editor.matgraph_texture_defaults { slot }` after a raw `matgraph_edit { op: "output" }`.

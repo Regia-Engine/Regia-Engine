@@ -1,0 +1,15 @@
+(
+    format_version: 1,
+    asset: "textures/fabric_velvet_orm.png",
+    origin: Generated(
+        generator: "regia_templates:texgen/fabric_velvet",
+        seed: 24079,
+        params_hash: "b3:5a8e842991146ce61c80c457981ffb04a558e584d62e716fc6aaa2a99f8155cf",
+    ),
+    license: "CC0-1.0",
+    attribution_required: false,
+    attribution_text: None,
+    copyright_holder: Some("Sphenisca Regia LLC"),
+    created: "2026-12-02",
+    content_hash: "b3:7aef1242e866f06ca4ee379cc5421a8f82eb7b6ac13383b1113ca7ebb3ea9cdc",
+)

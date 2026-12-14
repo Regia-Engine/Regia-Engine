@@ -19,6 +19,7 @@ agent run the same code (`command_palette::run`), so they cannot disagree.
 | `selection.drop_to_floor` | drop the selection onto the surface below (built-in key End in the viewport) |
 | `placement.toggle_align_normal` | flip "align to surface normal" for drops |
 | `collider.toggle_handles` | flip the viewport's collider tool (built-in key C) |
+| `mode2d.layer_next`, `mode2d.layer_prev`, `mode2d.toggle_dim_layers`, `mode2d.toggle_grid` | the 2D mode's layer focus: next or previous tile layer (built-in keys `.` and `,` in the viewport), dim the other tile layers, the tile grid ([2D editing](editor-2d.md#layer-focus)) |
 | `gizmo.vertex_snap` | hold command (V while translating); run from the palette it toggles vertex snap on |
 | `camera.fly_forward`, `camera.fly_back`, `camera.fly_left`, `camera.fly_right`, `camera.fly_up`, `camera.fly_down` | hold commands: W, S, A, D, E, Q with the right mouse button; binding one moves the key |
 | `outliner.delete`, `outliner.duplicate`, `outliner.group` | the outliner's Delete, Ctrl+D and Ctrl+G on the selection |
@@ -38,10 +39,12 @@ agent run the same code (`command_palette::run`), so they cannot disagree.
 | `lightmap.discard_checkpoint` | the Lightmaps panel's checkpoint Discard: delete the checkpoint of the bake it would start |
 | `window.open_<panel id>` for every built-in panel (`viewport`, `outliner`, `inspector`, `content`, `output_log`, `material_graph`, `seq_curves`, `ui_designer`, `fracture`, ...; the palette generates one per built-in panel, so a new panel has its command at once, ADR-7744) | bring that tab forward, adding it when closed (next frame); the ids after `window.open_` are `editor.layout_apply`'s `open` ids. With Ctrl+Shift+P they are the keyboard route to the [editor guide](../user-guide/editor-guide/index.md)'s panels (ADR-9810) |
 | `gizmo.select`, `gizmo.toggle_space`, `gizmo.toggle_snap`, `gizmo.rotate_step`, `gizmo.rotate_step_back`, `gizmo.pivot_offset`, `placement.toggle_surface_snap`, `placement.toggle_surface_align` | the select tool (Q), the next reference space (Ctrl+Backtick), the Snap toggle, turning the selection by the angle step (U, Shift+U), clearing the pivot offset (P is its hold key), and surface snap with its alignment ([viewport tools](viewport-tools.md), ADR-7756) |
+| `gizmo.cycle_tool`, `gizmo.modal_translate`, `gizmo.modal_rotate`, `gizmo.modal_scale`, `gizmo.toggle_pane` | the next transform tool (Space), the keyboard transforms (Shift+W, Shift+E, Shift+R; they start in the active pane on its next frame, see [`editor.modal_transform`](gizmo-drag-session.md#editormodal_transform)), and hiding the active pane's transform gizmo ([viewport tools](viewport-tools.md), ADR-13596) |
 | `view.toggle_motion_database` | show or hide the Motion database editor window ([Motion database editor](motion-database-editor.md), ADR-7740) |
 | `view.content_drawer`, `view.log_drawer`, `view.dock_drawer` | toggle the content drawer (built-in Ctrl+Shift+Space) or the log drawer, dock the open drawer as a tab ([drawers](editor-console.md), ADR-7754) |
 | `help.context` | F1: open the book page of the focused panel, or over an Inspector field its component's agent page section (next frame; ADR-7767, [Editor preferences](editor-preferences.md#tooltips-and-contextual-help)) |
 | `prefab.overrides`, `prefab.edit_in_place` | the Overrides window and Edit in place for the selected prefab instance ([Prefab overrides and Edit in place](prefabs.md), ADR-7790) |
+| `prefab.create`, `prefab.open`, `prefab.apply_all`, `prefab.revert_all`, `prefab.break_link` (and `prefab.create_variant`) | the menu bar's Prefab menu on the selection: open the Create prefab dialog, open the instance's prefab in prefab edit mode, apply or revert every override row of the instance as one undo step, break the instance's link as one undo step ([Prefab menu](prefabs.md#prefab-menu), ADR-13419) |
 
 ## Rebinding (ADR-2045)
 

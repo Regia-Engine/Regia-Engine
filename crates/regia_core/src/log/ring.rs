@@ -182,6 +182,13 @@ fn level_rank(level: &str) -> u8 {
 
 thread_local! {
     /// [`recent`]'s `Arc` clones while the ring lock was held, on this thread.
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static RECENT_LOCKED_CLONES: Cell<u64> = const { Cell::new(0) };
 }
 
@@ -396,7 +403,8 @@ pub fn push(level: &str, target: &str, message: String) {
 
 /// Appends a record with correlation and completeness captured by the caller.
 ///
-/// `context` is stored as given. This function does not read `message` or the process tick.
+/// `context` is stored as given. Local network identifiers in `message` are redacted;
+/// this function does not read the process tick.
 pub fn push_with(
     level: &str,
     target: &str,
@@ -404,10 +412,14 @@ pub fn push_with(
     context: LogContext,
     completeness: Option<LogCompleteness>,
 ) {
+    #[cfg(target_arch = "wasm32")]
+    let unix_ms = crate::platform::web::unix_millis();
+    #[cfg(not(target_arch = "wasm32"))]
     let unix_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0);
+    let message = crate::privacy::redact_local_network(&message);
     let mut ring = ring().lock();
     let seq = ring.next_seq;
     ring.next_seq += 1;

@@ -317,8 +317,11 @@ impl ViewportQuality {
 /// Which editor helpers draw on top of the picture (`specs/19` § 2 show flags).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ShowFlags {
-    /// Reference grid.
+    /// Reference grid: adaptive levels following the snap step ([`crate::grid_display`]).
     pub grid: bool,
+    /// The world-origin marker: short X, Y and Z arms at the origin (VPD-01); off by default and
+    /// independent of [`Self::grid`]. Game view hides it.
+    pub origin: bool,
     /// Icons for lights, cameras, decals and audio emitters.
     pub icons: bool,
     /// Bounds of the selection; light ranges, spot cones and camera frustums of selected entities.
@@ -338,6 +341,9 @@ pub struct ShowFlags {
     /// Every collider's outline ([`regia_agent::seeing_overlays::collider_segments`], ADR-7217);
     /// off by default.
     pub colliders: bool,
+    /// With [`Self::colliders`] on, outline only the colliders of the selected entities and their
+    /// descendants, and leave out the physics contact lines; off by default (every collider).
+    pub colliders_selected: bool,
     /// Every point light's radius and spot light's cone
     /// ([`regia_agent::seeing_overlays::light_radius_segments`], ADR-7217); off by default.
     pub light_radii: bool,
@@ -379,6 +385,7 @@ impl Default for ShowFlags {
     fn default() -> Self {
         Self {
             grid: true,
+            origin: false,
             icons: true,
             bounds: true,
             outline: true,
@@ -387,6 +394,7 @@ impl Default for ShowFlags {
             preview_light: true,
             audio: true,
             colliders: false,
+            colliders_selected: false,
             light_radii: false,
             navigation: false,
             paths: false,
@@ -439,7 +447,7 @@ pub enum PlainSurface {
 }
 
 /// The buffer views the View mode menu offers, by the renderer's stable name and the menu label.
-pub const BUFFER_VIEWS: [(&str, &str); 18] = [
+pub const BUFFER_VIEWS: [(&str, &str); 23] = [
     ("base_color", "Base color"),
     ("normals", "Normals"),
     ("roughness", "Roughness"),
@@ -458,6 +466,12 @@ pub const BUFFER_VIEWS: [(&str, &str); 18] = [
     ("image_light", "Image light only"),
     ("image_light_occlusion", "Image light occlusion"),
     ("cloud_shadow_map", "Cloud shadow map"),
+    // ADR-10977.
+    ("shadow_texel_density", "Shadow texel density"),
+    ("shadow_cascade_seams", "Shadow cascade seams"),
+    ("shadow_bias_check", "Shadow bias check"),
+    ("shadow_pages", "Shadow pages"),
+    ("shadow_depth", "Shadow depth"),
 ];
 
 impl ViewMode {
@@ -751,9 +765,9 @@ impl ViewportExposure {
     }
 }
 
-/// One pane's display settings (view mode, icons, exposure, screen percentage; ADR-7770). Every
-/// field's default is the pane's default look; [`crate::viewport_badges`] lists the ones that
-/// differ.
+/// One pane's display settings (view mode, icons, exposure, screen percentage, ADR-7770; level
+/// audio, ADR-12904). Every field's default is the pane's default look;
+/// [`crate::viewport_badges`] lists the ones that differ.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PaneDisplay {
     /// What the picture shows.
@@ -765,6 +779,16 @@ pub struct PaneDisplay {
     /// Internal render scale, percent of the pane's pixels ([`Self::SCREEN_PERCENTAGE_RANGE`]);
     /// the renderer's upscaler brings the picture to the pane size.
     pub screen_percentage: u16,
+    /// The pane's camera is the listener of the level's sound emitters in edit mode
+    /// ([`crate::viewport_audio`]). Off by default.
+    pub level_audio: bool,
+    /// Level audio heard from this pane shifts pitch with the camera's and the emitters' motion
+    /// (each emitter's own `doppler_factor`). Off by default; it has no effect without
+    /// [`Self::level_audio`].
+    pub level_doppler: bool,
+    /// The pane draws no transform gizmo (`gizmo.toggle_pane`); the pane shows a badge while it is
+    /// hidden. View state: off by default and not saved. Keyboard transforms still run.
+    pub gizmo_hidden: bool,
 }
 
 impl Default for PaneDisplay {
@@ -774,6 +798,9 @@ impl Default for PaneDisplay {
             icons: IconFilters::default(),
             exposure: ViewportExposure::Auto,
             screen_percentage: 100,
+            level_audio: false,
+            level_doppler: false,
+            gizmo_hidden: false,
         }
     }
 }
@@ -988,6 +1015,7 @@ impl ViewportLayout {
         if self.game_view {
             ShowFlags {
                 grid: false,
+                origin: false,
                 icons: false,
                 bounds: false,
                 outline: false,

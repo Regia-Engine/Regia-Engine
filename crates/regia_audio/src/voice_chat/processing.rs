@@ -13,13 +13,13 @@
 //! stage keeps a deterministic cost counter (FFTs, multiply-accumulates) and the measured time
 //! per frame for `voice_chat.processing`; tests assert the counters, never the time.
 
-use super::aec::{AecStats, EchoCanceller};
+use super::aec::{AEC_MAX_DELAY_MS, AecStats, EchoCanceller};
 use super::agc::{AgcStats, AutoGain};
 use super::capture::HighPass;
 use super::denoise::{NoiseSuppressor, NoiseSuppressorStats};
 use super::settings::{NoiseSuppression, ProcessingSettings};
+use regia_core::clock::Instant;
 use std::collections::VecDeque;
-use std::time::Instant;
 
 /// Cut-off of the always-on high-pass, Hz.
 pub const HIGH_PASS_HZ: f32 = 90.0;
@@ -28,6 +28,10 @@ pub const HIGH_PASS_HZ: f32 = 90.0;
 /// frame, or a host pushing in uneven chunks, costs at most one frame of alignment, which the
 /// 128 ms filter tail absorbs.
 pub const REFERENCE_MAX_FRAMES: usize = 2;
+/// Capacity of the `BusTap` staging queue in 20 ms frames: covers `AEC_MAX_DELAY_MS` (400 ms = 20
+/// frames) plus 6 frames (120 ms) of scheduling headroom so 30 fps / 60 fps push-consume jitter
+/// never drops or underruns in steady state (ADR-11843).
+const BUS_TAP_MAX_FRAMES: usize = (AEC_MAX_DELAY_MS as usize / 20) + 6;
 
 /// Stage names, as `voice_chat.status` `effective_processing` and `voice_chat.processing` report
 /// them, in chain order.
@@ -40,8 +44,11 @@ pub enum EchoReference {
     /// audio output is attached. The default.
     #[default]
     Playout,
+    /// The final mixed game output tapped after the bus tree on the audio thread
+    /// (`Audio::drain_echo_reference`, spec 59 § 2.7, ADR-11571).
+    BusTap,
     /// The host pushes the final game mix through `VoiceChatSession::push_echo_reference`, one
-    /// 20 ms frame per tick at the capture rate (a bus-tree tap).
+    /// 20 ms frame per tick at the capture rate.
     External,
 }
 
@@ -94,6 +101,9 @@ pub struct ProcessingStats {
     pub reference_underruns: u64,
     /// Reference samples dropped because the ring was full.
     pub reference_dropped: u64,
+    /// Recorded audio output block latency for the reference tap, ms (0.0 when unavailable;
+    /// ADR-11571).
+    pub reference_latency_ms: f32,
     /// Non-finite input samples replaced by silence before the chain (they would poison the
     /// filters' state for good).
     pub nonfinite_samples: u64,
@@ -224,10 +234,44 @@ impl ProcessingChain {
         if self.aec.is_none() {
             return;
         }
-        if self.reference_source == EchoReference::External {
+        if matches!(
+            self.reference_source,
+            EchoReference::External | EchoReference::BusTap
+        ) {
             self.reference_attached = true;
         }
         self.stats.reference_frames += 1;
+        for s in samples {
+            if self.reference.len() == self.reference_cap {
+                self.reference.pop_front();
+                self.stats.reference_dropped += 1;
+            }
+            self.reference.push_back(if s.is_finite() { *s } else { 0.0 });
+        }
+    }
+
+    /// Records the audio output tap's block latency in milliseconds (`spec 59` § 2.7, ADR-11571).
+    pub fn set_reference_latency_ms(&mut self, latency_ms: f32) {
+        self.stats.reference_latency_ms = if latency_ms.is_finite() && latency_ms >= 0.0 {
+            latency_ms
+        } else {
+            0.0
+        };
+    }
+
+    /// Records completed 20 ms reference frames and dropped samples produced by the `BusTap`
+    /// staging queue (ADR-11843).
+    pub(super) fn record_bus_tap_stats(&mut self, frames: u64, dropped: u64) {
+        self.stats.reference_frames += frames;
+        self.stats.reference_dropped += dropped;
+    }
+
+    /// Loads one capture-aligned 20 ms far-end frame pulled from the `BusTap` staging queue for
+    /// the current voice tick without double-counting `reference_frames` (ADR-11843).
+    pub(super) fn push_aligned_reference_frame(&mut self, samples: &[f32]) {
+        if self.aec.is_none() {
+            return;
+        }
         for s in samples {
             if self.reference.len() == self.reference_cap {
                 self.reference.pop_front();
@@ -276,7 +320,11 @@ impl ProcessingChain {
 
     /// Clears every counter (what the stages learned stays).
     pub fn reset_stats(&mut self) {
-        self.stats = ProcessingStats::default();
+        let latency_ms = self.stats.reference_latency_ms;
+        self.stats = ProcessingStats {
+            reference_latency_ms: latency_ms,
+            ..ProcessingStats::default()
+        };
         if let Some(a) = &mut self.aec {
             a.reset_stats();
         }
@@ -424,6 +472,194 @@ pub fn mix_into(dst: &mut [f32], src: &[f32], src_rate: u32, dst_rate: u32) {
         let a = src[j];
         let b = src[(j + 1).min(last)];
         *d += a + (b - a) * frac;
+    }
+}
+
+fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a.max(1)
+}
+
+/// Stateful streaming staging queue and exact-rational resampler for [`EchoReference::BusTap`]
+/// (ADR-11843).
+///
+/// Audio drains arrive on the render/update cadence (e.g. 30 fps or 60 fps in 64-frame kira
+/// blocks) while voice capture consumes exact 20 ms frames on the 50 Hz voice clock. Carrying the
+/// rational resampler phase and input remainder across drains eliminates sample-rate drift, and
+/// staging at least `AEC_MAX_DELAY_MS` plus scheduling headroom (520 ms) while pulling one whole
+/// capture frame per voice tick prevents drops and steady-state underruns.
+#[derive(Debug)]
+pub(super) struct BusTapQueue {
+    dst_rate: u32,
+    frame_samples: usize,
+    cap: usize,
+    queue: VecDeque<f32>,
+    src_rate: u32,
+    step_num: u64,
+    step_den: u64,
+    /// Weighted sum of input samples accumulated toward the current downsampled output sample.
+    down_acc: f64,
+    /// Remaining `1 / step_den` input units required to finish the current downsampled output.
+    down_rem: u64,
+    /// Previous input sample for upsampling linear interpolation.
+    up_prev: f32,
+    up_has_prev: bool,
+    /// Fractional position in `1..=step_num` (units of `1 / step_den`) for upsampling.
+    up_phase: u64,
+    /// Sub-frame output sample remainder for counting whole received capture frames.
+    received_rem: usize,
+}
+
+impl BusTapQueue {
+    /// Creates an empty staging queue for capture rate `dst_rate` Hz. Storage is reserved on
+    /// [`prepare`](Self::prepare) or the first [`push`](Self::push) so sessions not using `BusTap`
+    /// allocate nothing.
+    pub(super) fn new(dst_rate: u32) -> Self {
+        let frame_samples = (dst_rate / 50).max(1) as usize;
+        let cap = BUS_TAP_MAX_FRAMES * frame_samples;
+        Self {
+            dst_rate: dst_rate.max(1),
+            frame_samples,
+            cap,
+            queue: VecDeque::new(),
+            src_rate: 0,
+            step_num: 1,
+            step_den: 1,
+            down_acc: 0.0,
+            down_rem: 1,
+            up_prev: 0.0,
+            up_has_prev: false,
+            up_phase: 0,
+            received_rem: 0,
+        }
+    }
+
+    /// Pre-allocates the full staging ring so steady-state drains and voice ticks allocate nothing.
+    pub(super) fn prepare(&mut self) {
+        if self.queue.capacity() < self.cap {
+            let need = self.cap.saturating_sub(self.queue.len());
+            self.queue.reserve(need);
+        }
+    }
+
+    /// Discards queued samples and resets resampler phase while retaining the ring allocation.
+    pub(super) fn clear(&mut self) {
+        self.queue.clear();
+        self.src_rate = 0;
+        self.step_num = 1;
+        self.step_den = 1;
+        self.down_acc = 0.0;
+        self.down_rem = 1;
+        self.up_prev = 0.0;
+        self.up_has_prev = false;
+        self.up_phase = 0;
+        self.received_rem = 0;
+    }
+
+    fn push_sample(&mut self, sample: f32, emitted: &mut usize, dropped: &mut u64) {
+        let clean = if sample.is_finite() { sample } else { 0.0 };
+        if self.queue.len() == self.cap {
+            self.queue.pop_front();
+            *dropped += 1;
+        }
+        self.queue.push_back(clean);
+        *emitted += 1;
+    }
+
+    /// Resamples `samples` (at `src_rate` Hz) into the staging queue at `dst_rate` Hz, carrying
+    /// exact rational phase and remainder across calls. Returns `(whole_frames_completed, dropped)`.
+    pub(super) fn push(&mut self, samples: &[f32], src_rate: u32) -> (u64, u64) {
+        if samples.is_empty() || src_rate == 0 {
+            return (0, 0);
+        }
+        self.prepare();
+        if src_rate != self.src_rate {
+            let g = gcd_u64(u64::from(src_rate), u64::from(self.dst_rate));
+            self.src_rate = src_rate;
+            self.step_num = u64::from(src_rate) / g;
+            self.step_den = u64::from(self.dst_rate) / g;
+            self.down_acc = 0.0;
+            self.down_rem = self.step_num;
+            self.up_prev = 0.0;
+            self.up_has_prev = false;
+            self.up_phase = 0;
+        }
+
+        let mut emitted = 0usize;
+        let mut dropped = 0u64;
+        if self.src_rate == self.dst_rate {
+            for &s in samples {
+                self.push_sample(s, &mut emitted, &mut dropped);
+            }
+        } else if self.src_rate > self.dst_rate {
+            let step_num = self.step_num;
+            let step_den = self.step_den;
+            let inv_num = 1.0 / step_num as f64;
+            for &raw in samples {
+                let x = if raw.is_finite() { f64::from(raw) } else { 0.0 };
+                let mut avail = step_den;
+                while avail > 0 {
+                    if avail >= self.down_rem {
+                        self.down_acc += x * self.down_rem as f64;
+                        let out = (self.down_acc * inv_num) as f32;
+                        self.push_sample(out, &mut emitted, &mut dropped);
+                        avail -= self.down_rem;
+                        self.down_acc = 0.0;
+                        self.down_rem = step_num;
+                    } else {
+                        self.down_acc += x * avail as f64;
+                        self.down_rem -= avail;
+                        avail = 0;
+                    }
+                }
+            }
+        } else {
+            let step_num = self.step_num;
+            let step_den = self.step_den;
+            let inv_den = 1.0 / step_den as f32;
+            for &raw in samples {
+                let x = if raw.is_finite() { raw } else { 0.0 };
+                if !self.up_has_prev {
+                    self.up_has_prev = true;
+                    self.up_prev = x;
+                    self.up_phase = step_num;
+                    self.push_sample(x, &mut emitted, &mut dropped);
+                    continue;
+                }
+                while self.up_phase <= step_den {
+                    let frac = self.up_phase as f32 * inv_den;
+                    let out = self.up_prev + (x - self.up_prev) * frac;
+                    self.push_sample(out, &mut emitted, &mut dropped);
+                    self.up_phase += step_num;
+                }
+                self.up_phase -= step_den;
+                self.up_prev = x;
+            }
+        }
+
+        let total = self.received_rem + emitted;
+        let frames = (total / self.frame_samples) as u64;
+        self.received_rem = total % self.frame_samples;
+        (frames, dropped)
+    }
+
+    /// Pops one exact capture frame into `dst`. When fewer than `dst.len()` samples are queued,
+    /// returns `false` and leaves the partial samples intact so silence is never spliced between
+    /// real samples.
+    pub(super) fn pop_frame(&mut self, dst: &mut [f32]) -> bool {
+        if self.queue.len() < dst.len() {
+            return false;
+        }
+        for slot in dst.iter_mut() {
+            if let Some(s) = self.queue.pop_front() {
+                *slot = s;
+            }
+        }
+        true
     }
 }
 
@@ -714,5 +950,67 @@ mod tests {
         let mut dst = vec![0.0f32; 320];
         mix_into(&mut dst, &src, 48_000, 16_000);
         assert!(dst.iter().all(|v| v.abs() <= 1.0 / 3.0 + 1e-6), "{:?}", &dst[..4]);
+    }
+
+    /// ADR-11843: `BusTapQueue` carries exact rational resampler phase and
+    /// remainder across uneven drains (768/832 samples at 48 kHz -> 16 kHz, 44.1 kHz -> 16 kHz,
+    /// 16 kHz -> 48 kHz) with zero drift and buffers at least `AEC_MAX_DELAY_MS` plus headroom.
+    #[test]
+    fn bus_tap_queue_preserves_phase_and_capacity_across_drains() {
+        // 48 kHz -> 16 kHz across 30 s of alternating 768/832-sample drains (60 fps): zero drift.
+        let mut q = BusTapQueue::new(16_000);
+        assert!(q.cap >= (AEC_MAX_DELAY_MS as usize / 20 + 4) * 320);
+        let mut frame = vec![0.0f32; 320];
+        let mut popped = 0usize;
+        let mut acc = 0u32;
+        let mut steady_underruns = 0u32;
+        let mut total_dropped = 0u64;
+        let chunk_a = [0.5f32; 768];
+        let chunk_b = [0.5f32; 832];
+        for u in 0u32..(60 * 30) {
+            acc += 50;
+            while acc >= 60 {
+                acc -= 60;
+                if q.pop_frame(&mut frame) {
+                    popped += frame.len();
+                    assert!(frame.iter().all(|&v| (v - 0.5).abs() < 1e-5));
+                } else if u >= 4 {
+                    steady_underruns += 1;
+                }
+            }
+            let chunk: &[f32] = if u.is_multiple_of(2) { &chunk_a } else { &chunk_b };
+            let (_, dropped) = q.push(chunk, 48_000);
+            total_dropped += dropped;
+        }
+        assert_eq!(total_dropped, 0);
+        assert_eq!(steady_underruns, 0);
+        assert_eq!(popped + q.queue.len(), 30 * 16_000);
+
+        // 44.1 kHz -> 16 kHz (non-integer ratio 441:160) over 1 s in 735-sample chunks: exact.
+        let mut q44 = BusTapQueue::new(16_000);
+        let mut out44 = 0usize;
+        for _ in 0..60 {
+            let (_, dropped) = q44.push(&[0.25f32; 735], 44_100);
+            assert_eq!(dropped, 0);
+            while q44.pop_frame(&mut frame) {
+                out44 += frame.len();
+                assert!(frame.iter().all(|&v| (v - 0.25).abs() < 1e-5));
+            }
+        }
+        assert_eq!(out44 + q44.queue.len(), 16_000);
+
+        // 16 kHz -> 48 kHz upsampling: constant stays constant and no samples drop.
+        let mut qup = BusTapQueue::new(48_000);
+        let mut frame48 = vec![0.0f32; 960];
+        let mut out48 = 0usize;
+        for _ in 0..50 {
+            let (_, dropped) = qup.push(&[0.75f32; 320], 16_000);
+            assert_eq!(dropped, 0);
+            while qup.pop_frame(&mut frame48) {
+                out48 += frame48.len();
+                assert!(frame48.iter().all(|&v| (v - 0.75).abs() < 1e-5));
+            }
+        }
+        assert_eq!(out48 + qup.queue.len(), 48_000 - 2);
     }
 }

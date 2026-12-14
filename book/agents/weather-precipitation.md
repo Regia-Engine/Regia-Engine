@@ -265,3 +265,17 @@ The tile costs 1 MB of atlas at 512² and 4 MB at 1024². Lavapipe measures corr
 Lightning, lens drops, streaks running down walls, snow deformation, hail, regional weather, and rain
 on water bodies are out of scope (spec 99 § 16). The path tracer and the baked GI stay dry, and local
 lights do not light rain and snow.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+render.precipitation
+render.scene_wind
+render.set_precipitation {"enabled": true}
+render.set_scene_wind {"mode": "manual", "wind_m_per_s": [4.0, 1.0]}
+render.surface_exposure {"points": [[0.0, 0.0, 0.0]]}
+render.surface_weather
+```

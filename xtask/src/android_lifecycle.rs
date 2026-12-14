@@ -21,9 +21,15 @@
 //!    request fails the run. Device settings are restored even on failure.
 //! 5. Final PSS: median of three samples after a settle; leak if it grew past the tolerance.
 //!
+//! 6. With `--start-stop-cycles N` (ADR-11363): N cycles of a cold start, a pause, a resume and
+//!    a stop (BACK, or `am force-stop` with `--stop-with force-stop`), each on a fresh process,
+//!    counting completed cycles and crashes (the `start_stop` submodule). A crash ends only its
+//!    own cycle; the verdict needs every cycle complete and a crash counter of zero.
+//!
 //! Any crash line attributed to the app, a pid change, or a missing marker fails the run.
 
 pub(crate) mod logic;
+pub(crate) mod start_stop;
 
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader};
@@ -41,6 +47,7 @@ use self::logic::{
     parse_fixed_to_user_rotation, parse_meminfo_categories, parse_meminfo_total_pss, parse_pidof,
     parse_setting, poll_display_rotation, rotation_outcome, rotation_sequence, wakefulness_awake,
 };
+use self::start_stop::{CrashLine, CycleDevice, StepWatch, StopWith};
 
 /// How long a cycle waits for `Suspended` after `KEYCODE_SLEEP` before it asks whether the device
 /// woke itself up (ADR-3210).
@@ -62,6 +69,11 @@ const ROTATION_POLL: Duration = Duration::from_millis(100);
 const RECENT_LINES: usize = 40;
 /// Pause after each settings write when restoring, before reading the values back.
 const RESTORE_SETTLE: Duration = Duration::from_millis(500);
+/// How often the start/stop phase asks whether the app's process is gone.
+const PID_POLL: Duration = Duration::from_millis(250);
+/// How long the start/stop phase keeps reading logcat after the process is gone, so a crash in
+/// the exit path (its tombstone lands after the pid disappears) is counted in its own cycle.
+const STOP_GRACE: Duration = Duration::from_secs(1);
 
 /// Command-line options of `cargo xtask android-lifecycle`.
 #[derive(clap::Args)]
@@ -85,6 +97,15 @@ pub struct Args {
     /// Rotation changes (0 skips the rotation phase).
     #[arg(long, default_value_t = 10)]
     rotations: u32,
+    /// Start/stop cycles after the rotations (0 skips the phase): each is a cold start, a pause,
+    /// a resume and a stop of a fresh process, and the phase counts completed cycles and crashes
+    /// (the M18 50-cycle row, ADR-11363). The phase ends the app's process, so it runs last.
+    #[arg(long, default_value_t = 0)]
+    start_stop_cycles: u32,
+    /// How each start/stop cycle ends the process: `back` (BACK key: the activity finishes and the
+    /// engine ends its process) or `force-stop` (`am force-stop`).
+    #[arg(long, value_enum, default_value_t = StopWith::Back)]
+    stop_with: StopWith,
     /// Allowed PSS growth as a fraction of the baseline (0.05 = 5 %).
     #[arg(long, default_value_t = 0.05)]
     leak_tolerance: f64,
@@ -195,6 +216,9 @@ fn drive(adb: &Adb, args: &Args, logcat: &mut Logcat, report: &mut Report) -> Re
 
     println!("launching {}", launch.component);
     launch.start(true)?;
+    if let Some(pid) = adb.pid(&args.package)? {
+        logcat.tracker.add_app_pid(pid);
+    }
     logcat.wait_for(
         &[Marker::Resumed, Marker::FirstFrame],
         timeout,
@@ -243,7 +267,174 @@ fn drive(adb: &Adb, args: &Args, logcat: &mut Logcat, report: &mut Report) -> Re
         report.final_pss_kb.unwrap_or_default(),
         report.final_samples_kb
     );
+
+    if args.start_stop_cycles > 0 {
+        println!(
+            "start/stop phase: {} cycles (start, pause, resume, stop with {:?})",
+            args.start_stop_cycles, args.stop_with
+        );
+        let mut device = AdbCycleDevice {
+            adb,
+            launch: &launch,
+            logcat,
+            package: &args.package,
+            stop_with: args.stop_with,
+            timeout,
+            clock: Instant::now(),
+        };
+        let counter = start_stop::run_phase(&mut device, args.start_stop_cycles, args.stop_with, |c| {
+            print_cycle(c, args.start_stop_cycles)
+        })
+        .map_err(|e| anyhow!("start/stop phase: {e}"))?;
+        report.start_stop = Some(counter);
+    }
     Ok(())
+}
+
+/// One progress line per start/stop cycle.
+fn print_cycle(c: &start_stop::CycleRecord, of: u32) {
+    let ms = |v: Option<u64>| v.map_or_else(|| "-".to_owned(), |v| format!("{v} ms"));
+    match &c.failure {
+        None => println!(
+            "start/stop cycle {}/{of}: pid {}, start {}, resume {}, stop {}{}",
+            c.cycle,
+            c.pid.unwrap_or_default(),
+            ms(c.start_ms),
+            ms(c.resume_ms),
+            ms(c.stop_ms),
+            if c.graceful_stop { " (WillTerminate)" } else { "" }
+        ),
+        Some(f) => println!(
+            "start/stop cycle {}/{of}: FAILED ({} crash line(s)): {f}",
+            c.cycle,
+            c.crash_lines.len()
+        ),
+    }
+}
+
+/// [`CycleDevice`] over adb and the streamed logcat, for the start/stop phase.
+struct AdbCycleDevice<'a, 'b> {
+    adb: &'a Adb,
+    launch: &'a Launch<'b>,
+    logcat: &'a mut Logcat,
+    package: &'a str,
+    stop_with: StopWith,
+    timeout: Duration,
+    clock: Instant,
+}
+
+impl AdbCycleDevice<'_, '_> {
+    /// Feeds lines into `watch` until `until`.
+    fn feed_until(&mut self, watch: &mut StepWatch, until: Instant) -> Result<(), String> {
+        while let Some((line, app_crash, crash_pid)) =
+            self.logcat.next_line(until).map_err(|e| format!("{e:#}"))?
+        {
+            watch.feed(&line, app_crash, crash_pid);
+        }
+        Ok(())
+    }
+
+    /// Reads lines until `until`, recording any app crash lines with their crashed pids.
+    fn collect_crashes_until(&mut self, out: &mut Vec<CrashLine>, until: Instant) -> Result<(), String> {
+        while let Some((line, app_crash, crash_pid)) =
+            self.logcat.next_line(until).map_err(|e| format!("{e:#}"))?
+        {
+            if app_crash {
+                out.push(CrashLine { line, pid: crash_pid });
+            }
+        }
+        Ok(())
+    }
+
+    /// Polls until the app's process is gone or `until`; whether it is gone.
+    fn wait_gone(&mut self, watch: &mut StepWatch, until: Instant) -> Result<bool, String> {
+        loop {
+            if self.pid()?.is_none() {
+                return Ok(true);
+            }
+            let now = Instant::now();
+            if now >= until {
+                return Ok(false);
+            }
+            self.feed_until(watch, (now + PID_POLL).min(until))?;
+        }
+    }
+}
+
+impl CycleDevice for AdbCycleDevice<'_, '_> {
+    fn pid(&mut self) -> Result<Option<u32>, String> {
+        self.adb.pid(self.package).map_err(|e| format!("{e:#}"))
+    }
+
+    fn track_pid(&mut self, pid: u32) {
+        self.logcat.tracker.add_app_pid(pid);
+    }
+
+    fn drain(&mut self) -> Result<Vec<CrashLine>, String> {
+        self.logcat.drain_lines().map_err(|e| format!("{e:#}"))
+    }
+
+    fn act(&mut self, step: start_stop::Step) -> Result<(), String> {
+        use start_stop::Step;
+        let key = |k: &str| self.adb.shell(&["input", "keyevent", k]).map(drop);
+        match (step, self.launch.suspend_with, self.stop_with) {
+            (Step::Start, ..) => self.launch.start(true),
+            (Step::Pause, SuspendWith::Home, _) => key("KEYCODE_HOME"),
+            (Step::Pause, SuspendWith::Screen, _) => key("KEYCODE_SLEEP"),
+            (Step::Resume, SuspendWith::Home, _) => self.launch.start(false),
+            (Step::Resume, SuspendWith::Screen, _) => key("KEYCODE_WAKEUP"),
+            (Step::Stop, _, StopWith::Back) => key("KEYCODE_BACK"),
+            (Step::Stop, _, StopWith::ForceStop) => {
+                self.adb.shell(&["am", "force-stop", self.package]).map(drop)
+            }
+        }
+        .map_err(|e| format!("{}: {e:#}", step.name()))
+    }
+
+    fn watch(&mut self, step: start_stop::Step, watch: &mut StepWatch) -> Result<(), String> {
+        let until = Instant::now() + self.timeout;
+        if step == start_stop::Step::Stop {
+            watch.gone = self.wait_gone(watch, until)?;
+            if watch.gone {
+                self.feed_until(watch, Instant::now() + STOP_GRACE)?;
+            }
+            return Ok(());
+        }
+        while !watch.settled(step) {
+            match self.logcat.next_line(until).map_err(|e| format!("{e:#}"))? {
+                Some((line, app_crash, crash_pid)) => watch.feed(&line, app_crash, crash_pid),
+                None => break,
+            }
+        }
+        Ok(())
+    }
+
+    fn clear(&mut self) -> Result<Vec<CrashLine>, String> {
+        self.adb
+            .shell(&["am", "force-stop", self.package])
+            .map_err(|e| format!("am force-stop: {e:#}"))?;
+        let mut crashes = Vec::new();
+        let until = Instant::now() + self.timeout;
+        loop {
+            if self.pid()?.is_none() {
+                break;
+            }
+            let now = Instant::now();
+            if now >= until {
+                return Err(format!(
+                    "the app's process was still running {:?} after am force-stop",
+                    self.timeout
+                ));
+            }
+            self.collect_crashes_until(&mut crashes, (now + PID_POLL).min(until))?;
+        }
+        self.collect_crashes_until(&mut crashes, Instant::now() + STOP_GRACE)?;
+        Ok(crashes)
+    }
+
+    fn now_ms(&mut self) -> u64 {
+        u64::try_from(self.clock.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
 }
 
 /// The rotation phase. Auto-rotate is turned off and both settings are restored on exit.
@@ -728,7 +919,7 @@ struct Logcat {
     crash_lines: Vec<String>,
     foreign_crash_lines: Vec<String>,
     recent: VecDeque<String>,
-    /// The last `regia surface audit:` line seen (ADR-527).
+    /// The latest surface audit with the highest violation count (ADR-11363).
     surface_audit: Option<logic::SurfaceAuditLine>,
 }
 
@@ -771,29 +962,73 @@ impl Logcat {
         })
     }
 
-    /// Records one line; fails on a crash attributed to the app.
-    fn handle(&mut self, line: String) -> Result<Option<Marker>> {
-        let found = logic::marker(&line);
-        if let Some(audit) = logic::parse_surface_audit(&line) {
-            self.surface_audit = Some(audit);
+    /// Records one line (surface audit, recent lines, crash lines) without failing; returns the
+    /// crash attribution and, for an app crash, the crashed app pid when known.
+    fn record(&mut self, line: &str) -> Option<(Crash, Option<u32>)> {
+        if let Some(audit) = logic::parse_surface_audit(line) {
+            logic::record_surface_audit(&mut self.surface_audit, audit);
         }
-        let crash = self.tracker.check(&line);
+        let hit = self.tracker.check_with_pid(line);
         if self.recent.len() == RECENT_LINES {
             self.recent.pop_front();
         }
-        self.recent.push_back(line.clone());
-        match crash {
-            Some(Crash::App) => {
-                self.crash_lines.push(line.clone());
-                if let Some((_, status)) = logic::parse_process_exit(logic::parse_log_line(&line).message) {
-                    bail!("the app exited (status {status}): {line}");
-                }
-                bail!("crash: {line}");
-            }
-            Some(Crash::Foreign) => self.foreign_crash_lines.push(line),
+        self.recent.push_back(line.to_owned());
+        match hit {
+            Some((Crash::App, _)) => self.crash_lines.push(line.to_owned()),
+            Some((Crash::Foreign, _)) => self.foreign_crash_lines.push(line.to_owned()),
             None => {}
         }
+        hit
+    }
+
+    /// Records one line; fails on a crash attributed to the app.
+    fn handle(&mut self, line: String) -> Result<Option<Marker>> {
+        let found = logic::marker(&line);
+        if matches!(self.record(&line), Some((Crash::App, _))) {
+            if let Some((_, status)) = logic::parse_process_exit(logic::parse_log_line(&line).message) {
+                bail!("the app exited (status {status}): {line}");
+            }
+            bail!("crash: {line}");
+        }
         Ok(found)
+    }
+
+    /// The next line before `until`, whether it carries a crash signal from the app (recorded,
+    /// not fatal: the start/stop phase counts crashes), and the crashed app pid when known;
+    /// `None` at the deadline.
+    fn next_line(&mut self, until: Instant) -> Result<Option<(String, bool, Option<u32>)>> {
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Ok(None);
+        }
+        match self.lines.recv_timeout(left) {
+            Ok(line) => {
+                let (app_crash, crash_pid) = match self.record(&line) {
+                    Some((Crash::App, pid)) => (true, pid),
+                    _ => (false, None),
+                };
+                Ok(Some((line, app_crash, crash_pid)))
+            }
+            Err(RecvTimeoutError::Timeout) => Ok(None),
+            Err(RecvTimeoutError::Disconnected) => bail!("adb logcat stopped (device disconnected?)"),
+        }
+    }
+
+    /// Records the lines already received without failing; returns those with a crash signal
+    /// from the app paired with the crashed app pid when known.
+    fn drain_lines(&mut self) -> Result<Vec<CrashLine>> {
+        let mut crashes = Vec::new();
+        loop {
+            match self.lines.try_recv() {
+                Ok(line) => {
+                    if let Some((Crash::App, pid)) = self.record(&line) {
+                        crashes.push(CrashLine { line, pid });
+                    }
+                }
+                Err(TryRecvError::Empty) => return Ok(crashes),
+                Err(TryRecvError::Disconnected) => bail!("adb logcat stopped (device disconnected?)"),
+            }
+        }
     }
 
     /// The next marker before `until`, or `None` at the deadline.
@@ -884,5 +1119,54 @@ impl Drop for Logcat {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser;
+
+    use super::{Args, StopWith};
+
+    #[derive(Parser)]
+    struct Cli {
+        #[command(flatten)]
+        args: Args,
+    }
+
+    #[test]
+    fn start_stop_phase_is_opt_in() {
+        let cli = Cli::try_parse_from(["android-lifecycle", "--package", "com.example.test"])
+            .expect("existing invocation");
+        assert_eq!(cli.args.start_stop_cycles, 0);
+        assert_eq!(cli.args.stop_with, StopWith::Back);
+        assert_eq!(cli.args.cycles, 50);
+        assert_eq!(cli.args.rotations, 10);
+    }
+
+    #[test]
+    fn start_stop_flags_parse_and_reject_unknown_stop_actions() {
+        let cli = Cli::try_parse_from([
+            "android-lifecycle",
+            "--package",
+            "com.example.test",
+            "--start-stop-cycles",
+            "50",
+            "--stop-with",
+            "force-stop",
+        ])
+        .expect("force-stop invocation");
+        assert_eq!(cli.args.start_stop_cycles, 50);
+        assert_eq!(cli.args.stop_with, StopWith::ForceStop);
+        assert!(
+            Cli::try_parse_from([
+                "android-lifecycle",
+                "--package",
+                "com.example.test",
+                "--stop-with",
+                "kill-all",
+            ])
+            .is_err()
+        );
     }
 }

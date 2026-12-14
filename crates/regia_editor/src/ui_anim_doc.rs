@@ -6,7 +6,7 @@
 //! atomically (a temp file and a rename). Every edit is checked with the format's own validation on a
 //! scratch copy first, so the document is always one the runtime would load; an edit that would break
 //! an animation is refused with the existing [`regia_ui::anim_timeline::AnimError`] text. Scrubbing
-//! compiles the animation with [`UiAnimDef::compile`] and samples the [`TweenPlan`](regia_ui::tween::TweenPlan)
+//! compiles the animation with [`UiAnimDef::compile`] and samples the [`TweenPlan`]
 //! and never touches the document or the designer's `.ui.ron`.
 //!
 //! An animation named `"<node>::<label>"` targets the node named `<node>`
@@ -15,13 +15,15 @@
 use std::path::{Path, PathBuf};
 
 use regia_asset_pipeline::ui_anim_validate::{UiNodeFact, target_of};
-use regia_ecs::prelude::{Resource, World, bevy_ecs};
+use regia_ecs::prelude::{Entity, Messages, Resource, World, bevy_ecs};
 use regia_ui::anim_timeline::{
     AnimEvent, AnimKey, AnimTrack, AnimValue, LoopMode, MAX_LOOPS, SPEED_RANGE, UiAnimDef, UiAnimLibrary,
 };
 use regia_ui::authoring::{BackgroundDef, UiFile, UiNodeDef};
 use regia_ui::style::Dimension;
-use regia_ui::tween::{Ease, TweenProperty, TweenValue};
+use regia_ui::tween::{
+    Ease, TweenEvent, TweenPlan, TweenProperty, TweenValue, UiAnimEventFired, UiAnimEventLog, UiTween,
+};
 use serde_json::{Value, json};
 
 use crate::shared_panel_history::{SharedDoc, SharedHistory, StepKind};
@@ -671,6 +673,101 @@ pub fn values_json(values: &[(TweenProperty, TweenValue)]) -> Value {
     Value::Object(map)
 }
 
+/// Every frame event crossed by `time` seconds when playing `def` from 0, using the runtime's
+/// [`UiAnimDef::compile_events`] and [`UiTween::take_crossed_events`] (matching `ui.play_anim
+/// { action: "sample" }`, ADR-13682).
+pub fn sample_events(
+    def: &UiAnimDef,
+    time: f32,
+    reverse: bool,
+    speed: Option<f32>,
+) -> Result<Vec<TweenEvent>, UiAnimError> {
+    crossed_events(def, None, time, reverse, speed)
+}
+
+/// Frame events crossed when advancing a scrub playhead to `to` seconds (`from = None` starts from
+/// 0 and includes events at `0.0`; `from = Some(prev)` returns only events newly crossed in
+/// `(prev, to]`, and nothing when `to <= prev`).
+pub fn crossed_events(
+    def: &UiAnimDef,
+    from: Option<f32>,
+    to: f32,
+    reverse: bool,
+    speed: Option<f32>,
+) -> Result<Vec<TweenEvent>, UiAnimError> {
+    if !to.is_finite() || to < 0.0 {
+        return Err(UiAnimError::new(
+            "bad_value",
+            "`time` must be a non-negative number of seconds",
+        ));
+    }
+    if let Some(prev) = from {
+        if !prev.is_finite() || prev < 0.0 {
+            return Err(UiAnimError::new(
+                "bad_value",
+                "`time` must be a non-negative number of seconds",
+            ));
+        }
+        if to <= prev {
+            return Ok(Vec::new());
+        }
+    }
+    let events = def
+        .compile_events(reverse, speed)
+        .map_err(|e| UiAnimError::new("invalid", e.to_string()))?;
+    if events.is_empty() {
+        return Ok(Vec::new());
+    }
+    let duration = def.playback_duration(speed);
+    let mut cursor = UiTween::new(TweenPlan::Sequence(Vec::new())).with_events(events);
+    if let Some(prev) = from {
+        let clamped = prev.min(duration);
+        let _ = cursor.take_crossed_events(clamped, clamped >= duration);
+    }
+    let clamped = to.min(duration);
+    let range = cursor.take_crossed_events(clamped, clamped >= duration);
+    Ok(cursor.events[range].to_vec())
+}
+
+/// Frame events as JSON: `[{ name, payload, at }]` (matching `ui.play_anim`).
+#[must_use]
+pub fn events_json(events: &[TweenEvent]) -> Value {
+    Value::Array(
+        events
+            .iter()
+            .map(|e| json!({ "name": e.name, "payload": e.payload, "at": e.at }))
+            .collect(),
+    )
+}
+
+/// Fires crossed scrub events into the editor world's [`Messages<UiAnimEventFired>`] and
+/// [`UiAnimEventLog`] so preview listeners and `ui.play_anim { action: "events" }` observe them
+/// (ADR-13682).
+pub fn emit_scrub_events(world: &mut World, events: &[TweenEvent]) {
+    if events.is_empty() {
+        return;
+    }
+    let fired: Vec<UiAnimEventFired> = events
+        .iter()
+        .map(|e| UiAnimEventFired {
+            entity: Entity::PLACEHOLDER,
+            name: e.name.clone(),
+            payload: e.payload.clone(),
+            at: e.at,
+        })
+        .collect();
+    {
+        let mut messages = world.get_resource_or_insert_with(Messages::<UiAnimEventFired>::default);
+        for event in &fired {
+            messages.write(event.clone());
+        }
+    }
+    let mut log = world.get_resource_or_insert_with(UiAnimEventLog::default);
+    for event in fired {
+        log.push(event);
+    }
+}
+
 /// The node facts the validator checks a library against: every named node of `file`.
 #[must_use]
 pub fn node_facts(file: &UiFile) -> Vec<UiNodeFact> {
@@ -767,6 +864,12 @@ pub struct UiAnimEditor {
     pub reverse: bool,
     /// Scrub is playing in the panel (advanced by the panel's frame clock).
     pub playing: bool,
+    /// The last scrubbed `(animation, reverse, speed, time)` so forward scrubbing fires each frame
+    /// event once per crossing without re-firing on unchanged frames.
+    scrub_cursor: Option<(String, bool, Option<f32>, f32)>,
+    /// Recent frame events fired by scrubbing or preview playback (newest last, capped at
+    /// [`UiAnimEventLog::CAPACITY`]).
+    fired_events: Vec<TweenEvent>,
 }
 
 impl UiAnimEditor {
@@ -789,6 +892,56 @@ impl UiAnimEditor {
         self.error = None;
         self.time = 0.0;
         self.playing = false;
+        self.scrub_cursor = None;
+        self.fired_events.clear();
+    }
+
+    /// Frame events fired during the current scrub or preview playback session, oldest first.
+    #[must_use]
+    pub fn fired_events(&self) -> &[TweenEvent] {
+        &self.fired_events
+    }
+
+    /// Clears the recorded scrub events.
+    pub fn clear_fired_events(&mut self) {
+        self.fired_events.clear();
+    }
+
+    /// Resets the scrub event cursor so the next forward scrub fires events from the start again.
+    pub fn reset_scrub_cursor(&mut self) {
+        self.scrub_cursor = None;
+    }
+
+    /// Advances the scrub playhead for `animation` to `time` and returns the frame events newly
+    /// crossed by this move (none when holding the same time or scrubbing backward). Records the
+    /// fired events in [`Self::fired_events`] and updates `self.time` / `self.reverse`.
+    pub fn advance_scrub(
+        &mut self,
+        animation: &str,
+        def: &UiAnimDef,
+        time: f32,
+        reverse: bool,
+        speed: Option<f32>,
+    ) -> Result<Vec<TweenEvent>, UiAnimError> {
+        let from = match &self.scrub_cursor {
+            Some((prev_anim, prev_rev, prev_speed, prev_time))
+                if prev_anim == animation && *prev_rev == reverse && *prev_speed == speed =>
+            {
+                Some(*prev_time)
+            }
+            _ => None,
+        };
+        let newly_fired = crossed_events(def, from, time, reverse, speed)?;
+        self.time = time;
+        self.reverse = reverse;
+        self.scrub_cursor = Some((animation.to_owned(), reverse, speed, time));
+        for event in &newly_fired {
+            if self.fired_events.len() >= UiAnimEventLog::CAPACITY {
+                self.fired_events.remove(0);
+            }
+            self.fired_events.push(event.clone());
+        }
+        Ok(newly_fired)
     }
 }
 

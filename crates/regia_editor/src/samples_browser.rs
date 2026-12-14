@@ -465,7 +465,7 @@ pub fn create(sample: &Sample, parent: &Path, name: Option<&str>) -> Result<Crea
         && let Some(engine) = source.parent().and_then(Path::parent)
         && engine.join("crates/regia/Cargo.toml").is_file()
     {
-        match crate::sample_manifest::standalone_tree(&root, engine) {
+        match crate::sample_manifest::standalone_tree_from(&root, &source, engine) {
             Ok(files) if !files.is_empty() => {
                 tracing::info!(target: "regia_editor", "sample {} manifests made standalone: {files:?}", sample.id);
             }
@@ -648,6 +648,7 @@ pub fn window(ctx: &egui::Context, world: &mut World) {
     let frame = ctx.cumulative_frame_nr();
     let mut open = true;
     let mut pressed_open = false;
+    let mut pressed_guide = false;
     egui::Window::new(tr!("ed-samples-browser-samples", "Samples"))
         .open(&mut open)
         .default_width(560.0)
@@ -736,9 +737,25 @@ pub fn window(ctx: &egui::Context, world: &mut World) {
                     pressed_open = true;
                 }
             });
-            if crate::agent_parity::action_button(ui, &crate::agent_parity::SAMPLES_OPEN).clicked() {
-                pressed_open = true;
-            }
+            ui.horizontal(|ui| {
+                if crate::agent_parity::action_button(ui, &crate::agent_parity::SAMPLES_OPEN).clicked() {
+                    pressed_open = true;
+                }
+                let guide_btn =
+                    crate::agent_parity::action_button(ui, &crate::agent_parity::SAMPLES_FIRST_HOUR);
+                if crate::a11y_audit::name(
+                    guide_btn,
+                    egui::WidgetType::Button,
+                    &tr!(
+                        "ed-samples-browser-start-guided-walkthrough-tip",
+                        "Start guided walk-through: build a small level step by step"
+                    ),
+                )
+                .clicked()
+                {
+                    pressed_guide = true;
+                }
+            });
             if !state.status.is_empty() {
                 ui.label(&state.status);
             }
@@ -762,6 +779,11 @@ pub fn window(ctx: &egui::Context, world: &mut World) {
             }
             None => "Select a sample first.".to_owned(),
         };
+    }
+    if pressed_guide && state.handled_frame != frame {
+        state.handled_frame = frame;
+        open = false;
+        crate::first_hour_guide::start(world, crate::first_hour_guide::GuideSource::Samples);
     }
     state.open = open;
     world.insert_resource(state);

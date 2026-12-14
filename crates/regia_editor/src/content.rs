@@ -19,7 +19,7 @@ use regia_scene::prelude::{EntityGuid, PrefabLibrary, PrefabWorldExt, SpawnOptio
 
 use crate::asset_panels::AssetAction;
 use crate::command::{EditorCommand, SpawnEntities, SpawnedRoots, UndoStack};
-use crate::dnd::{ContentDrag, ContentKind, kind_of_path};
+use crate::dnd::{ChildAsset, ContentDrag, ContentKind, kind_of_path};
 use crate::level_io::{self, OpenLevel};
 
 /// A project-relative path as the editor lists, stores and reports it: `/`-separated on every OS
@@ -1301,23 +1301,35 @@ impl MoveAsset {
         }
     }
 
-    fn do_move(&self, from: &str, to: &str) {
-        if let Err(e) = regia_asset::project_ops::move_asset(&self.root, from, to) {
-            tracing::warn!(target: "regia_editor", "move {from} -> {to}: {e}");
+    /// Moves `from` to `to`, tells the editor event bus (`asset_moved`), and points the open
+    /// level's save path at the new place when its file moved.
+    fn do_move(&self, world: &mut World, from: &str, to: &str) {
+        match regia_asset::project_ops::move_asset(&self.root, from, to) {
+            Ok(_) => {
+                crate::extension::events::emit(
+                    world,
+                    crate::extension::events::EditorEvent::AssetMoved {
+                        from: from.replace('\\', "/"),
+                        to: to.replace('\\', "/"),
+                    },
+                );
+                crate::content_actions::follow_moved_level(world, &self.root, from, to);
+            }
+            Err(e) => tracing::warn!(target: "regia_editor", "move {from} -> {to}: {e}"),
         }
     }
 }
 
 impl EditorCommand for MoveAsset {
-    fn apply(&mut self, _world: &mut World) {
+    fn apply(&mut self, world: &mut World) {
         if !self.applied {
-            self.do_move(&self.from.clone(), &self.to.clone());
+            self.do_move(world, &self.from.clone(), &self.to.clone());
             self.applied = true;
         }
     }
-    fn revert(&mut self, _world: &mut World) {
+    fn revert(&mut self, world: &mut World) {
         if self.applied {
-            self.do_move(&self.to.clone(), &self.from.clone());
+            self.do_move(world, &self.to.clone(), &self.from.clone());
             self.applied = false;
         }
     }
@@ -1335,8 +1347,20 @@ impl EditorCommand for MoveAsset {
 }
 
 /// Pushes a finished move's undo entry on the editor's undo stack (creating the stack resource
-/// when the host did not, the same as the undo/redo handlers do).
+/// when the host did not, the same as the undo/redo handlers do). Every move path calls it after
+/// the move, so it is also where the open level's save path follows a move of the level's own
+/// file ([`crate::content_actions::follow_moved_level`]).
 pub fn push_move_undo(world: &mut World, root: PathBuf, from: String, to: String) {
+    // Every finished move comes through here: the editor event bus hears it (ADR-13288) and the
+    // open level's save path follows its file (ADR-13301).
+    crate::extension::events::emit(
+        world,
+        crate::extension::events::EditorEvent::AssetMoved {
+            from: from.replace('\\', "/"),
+            to: to.replace('\\', "/"),
+        },
+    );
+    crate::content_actions::follow_moved_level(world, &root, &from, &to);
     let mut stack = world.get_resource_or_insert_with::<UndoStack>(UndoStack::new);
     stack.seal();
     stack.push(Box::new(MoveAsset::applied(root, from, to)));
@@ -1495,7 +1519,7 @@ pub fn select_by_asset(world: &mut World, path: &str) -> Vec<Entity> {
 /// is `Err` with an empty list: nothing is deleted and there is no message. An IO failure is
 /// `Err` with one entry, the message.
 pub fn delete_asset(project_root: &Path, rel: &str) -> Result<(), Vec<String>> {
-    let rel = rel.trim_start_matches("assets/");
+    let rel = rel.strip_prefix("assets/").unwrap_or(rel);
     let full = project_root.join("assets").join(rel);
     if !full.exists() {
         return Err(Vec::new());
@@ -1526,7 +1550,7 @@ pub fn delete_asset(project_root: &Path, rel: &str) -> Result<(), Vec<String>> {
 pub fn delete_asset_force(project_root: &Path, rel: &str) -> Result<(), String> {
     let full = project_root
         .join("assets")
-        .join(rel.trim_start_matches("assets/"));
+        .join(rel.strip_prefix("assets/").unwrap_or(rel));
     let _ = std::fs::remove_file(regia_asset::meta_path_for(&full));
     if full.is_dir() {
         std::fs::remove_dir_all(&full).map_err(|e| format!("cannot delete {}: {e}", full.display()))
@@ -1849,10 +1873,12 @@ pub fn content_browser_panel(
             );
         }
         ui.separator();
-        filter_menu(ui, world);
+        filter_menu(ui, world, &state.search);
         crate::content_favorites::settings_menu(ui, world, state);
+        // The browser's status line goes to the notification center (LAY-03).
         if let Some(toast) = state.toast.take() {
-            ui.weak(toast);
+            let level = crate::notifications::NotificationLevel::infer(&toast);
+            crate::notifications::post(world, level, "content_browser", &toast);
         }
     });
     if !search_candidates.is_empty() {
@@ -1863,6 +1889,7 @@ pub fn content_browser_panel(
         ));
     }
     filter_chips(ui, world);
+    crate::content_chips::chip_row(ui, world);
     crate::content_index::engine_chip_row(ui, world);
     ui.separator();
 
@@ -1887,6 +1914,13 @@ pub fn content_browser_panel(
         Some(name) => crate::content_collections::panel_view(world, state, name),
         None => crate::content_index::panel_view(world, state),
     };
+    let full_search = world
+        .get_resource::<crate::content_index::ContentFilter>()
+        .map_or_else(
+            || state.search.clone(),
+            |filter| filter.search_text(&state.search),
+        );
+    crate::content_unused::unused_bar(ui, world, &full_search, &visible);
     let query_error = world
         .get_resource::<crate::content_index::ContentIndex>()
         .and_then(|index| index.query_error().cloned());
@@ -1939,6 +1973,8 @@ pub fn content_browser_panel(
     let mut badges = world
         .remove_resource::<crate::content_provenance::ProvenanceBadges>()
         .unwrap_or_default();
+    // The `.meta` reads happen on a worker; rows show their badge once it delivers.
+    badges.defer_reads = true;
     badges.begin(state.project_root.as_deref(), generation);
 
     let mut bar_focus = false;
@@ -1970,33 +2006,47 @@ pub fn content_browser_panel(
                     ui.weak(format!("· {referencer}"));
                 }
                 ui.horizontal(|ui| {
-                    if ui.button(tr!("ed-content-cancel", "Cancel")).clicked() {
-                        state.pending_delete = None;
-                    }
-                    if ui
-                        .button(tr!("ed-content-delete-anyway", "Delete anyway"))
-                        .clicked()
-                    {
-                        match state.project_root.clone() {
-                            Some(root) => match delete_asset_force(&root, &rel) {
-                                Ok(()) => state.toast = Some(format!("Deleted {rel}")),
-                                Err(err) => state.toast = Some(err),
-                            },
-                            None => state.toast = Some("no project open".to_string()),
+                    for choice in if crate::window_session::accept_first(world) {
+                        [1, 2, 0]
+                    } else {
+                        [0, 1, 2]
+                    } {
+                        if choice == 0 && ui.button(tr!("ed-content-cancel", "Cancel")).clicked() {
+                            state.pending_delete = None;
                         }
-                        state.pending_delete = None;
-                    }
-                    // Point every referencer at another asset of the same kind, then delete: one
-                    // undo step (ADR-7822).
-                    if crate::agent_parity::action_button(ui, &crate::agent_parity::CONTENT_DELETE_REPLACE)
-                        .clicked()
-                    {
-                        crate::content_actions::open_picker(
-                            world,
-                            crate::content_actions::PickerPurpose::DeleteReplace,
-                            &rel,
-                        );
-                        state.pending_delete = None;
+                        if choice == 1
+                            && ui
+                                .button(tr!("ed-content-delete-anyway", "Delete anyway"))
+                                .clicked()
+                        {
+                            match state.project_root.clone() {
+                                Some(root) => match delete_asset_force(&root, &rel) {
+                                    Ok(()) => {
+                                        crate::extension::events::asset_deleted(world, &rel);
+                                        state.toast = Some(format!("Deleted {rel}"));
+                                    }
+                                    Err(err) => state.toast = Some(err),
+                                },
+                                None => state.toast = Some("no project open".to_string()),
+                            }
+                            state.pending_delete = None;
+                        }
+                        // Point every referencer at another asset of the same kind, then delete: one
+                        // undo step (ADR-7822).
+                        if choice == 2
+                            && crate::agent_parity::action_button(
+                                ui,
+                                &crate::agent_parity::CONTENT_DELETE_REPLACE,
+                            )
+                            .clicked()
+                        {
+                            crate::content_actions::open_picker(
+                                world,
+                                crate::content_actions::PickerPurpose::DeleteReplace,
+                                &rel,
+                            );
+                            state.pending_delete = None;
+                        }
                     }
                 });
             });
@@ -2015,34 +2065,42 @@ pub fn content_browser_panel(
                 ));
                 ui.add(egui::TextEdit::singleline(&mut state.rename_target).desired_width(320.0));
                 ui.horizontal(|ui| {
-                    if ui.button(tr!("ed-content-cancel", "Cancel")).clicked() {
-                        state.pending_rename = None;
-                    }
-                    if ui.button(tr!("ed-content-move", "Move")).clicked() {
-                        let target = state.rename_target.trim().to_string();
-                        state.pending_rename = None;
-                        if target.is_empty() || target == rel {
-                            state.toast = Some("move cancelled: empty or unchanged path".to_string());
-                            return;
+                    for accepting in if crate::window_session::accept_first(world) {
+                        [true, false]
+                    } else {
+                        [false, true]
+                    } {
+                        if !accepting && ui.button(tr!("ed-content-cancel", "Cancel")).clicked() {
+                            state.pending_rename = None;
                         }
-                        match state.project_root.clone() {
-                            Some(root) => match regia_asset::project_ops::move_asset(&root, &rel, &target) {
-                                Ok(outcome) => {
-                                    crate::content_actions::follow_rewritten_files(
-                                        world,
-                                        &root,
-                                        &outcome.fixed_referencers,
-                                    );
-                                    push_move_undo(world, root, rel.clone(), target.clone());
-                                    crate::content_index::invalidate(world);
-                                    state.toast = Some(format!(
-                                        "Moved {rel} to {target} ({} reference(s) updated)",
-                                        outcome.fixed_referencers.len()
-                                    ));
+                        if accepting && ui.button(tr!("ed-content-move", "Move")).clicked() {
+                            let target = state.rename_target.trim().to_string();
+                            state.pending_rename = None;
+                            if target.is_empty() || target == rel {
+                                state.toast = Some("move cancelled: empty or unchanged path".to_string());
+                                return;
+                            }
+                            match state.project_root.clone() {
+                                Some(root) => {
+                                    match regia_asset::project_ops::move_asset(&root, &rel, &target) {
+                                        Ok(outcome) => {
+                                            crate::content_actions::follow_rewritten_files(
+                                                world,
+                                                &root,
+                                                &outcome.fixed_referencers,
+                                            );
+                                            push_move_undo(world, root, rel.clone(), target.clone());
+                                            crate::content_index::invalidate(world);
+                                            state.toast = Some(format!(
+                                                "Moved {rel} to {target} ({} reference(s) updated)",
+                                                outcome.fixed_referencers.len()
+                                            ));
+                                        }
+                                        Err(e) => state.toast = Some(format!("Move failed: {e}")),
+                                    }
                                 }
-                                Err(e) => state.toast = Some(format!("Move failed: {e}")),
-                            },
-                            None => state.toast = Some("no project open".to_string()),
+                                None => state.toast = Some("no project open".to_string()),
+                            }
                         }
                     }
                 });
@@ -2111,6 +2169,11 @@ pub fn content_browser_panel(
         ui.ctx()
             .data_mut(|d| d.insert_temp(offset_id, output.state.offset.y));
     });
+    badges.dispatch();
+    if badges.pending() {
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(50));
+    }
     world.insert_resource(badges);
     // Thumbnail refresh and capture, package export and import, asked for by the menus above (ADR-7788).
     if let Some(line) =
@@ -2156,9 +2219,15 @@ pub fn content_browser_panel(
         if moved.is_some() {
             world.insert_resource(ContentKeyed(moved));
         }
+        // Ctrl+D duplicates the selection (ADR-12736).
+        if let Some(line) = crate::content_copy::duplicate_key(&ctx, world, over && !focus_elsewhere) {
+            state.toast = Some(line);
+        }
     }
     // Retarget… and Replace references with… (ADR-7822).
     crate::content_actions::picker_window(ui.ctx(), world, &mut state.toast);
+    // The Move here / Copy here menu of a drop onto a folder, and its name clash prompt (ADR-12736).
+    crate::content_copy::transfer_window(ui.ctx(), world, &mut state.toast);
     // Content ▸ Import settings… (ADR-7469): the window floats over the editor.
     crate::import_settings_panel::import_settings_window(ui.ctx(), world);
     // The import dialog (ADR-7904) floats over the editor too.
@@ -2212,10 +2281,12 @@ fn content_history_keys(ui: &egui::Ui, world: &mut World, state: &mut ContentBro
 
 /// The toolbar's Filter menu: kind, tag and state chips (ADR-7759). The choices come from the
 /// content index (kinds present, tags from `config/asset_tags.ron`).
-fn filter_menu(ui: &mut egui::Ui, world: &mut World) {
+fn filter_menu(ui: &mut egui::Ui, world: &mut World, typed: &str) {
     let active = world
         .get_resource::<crate::content_index::ContentFilter>()
-        .map_or(0, |f| f.kinds.len() + f.tags.len() + f.states.len());
+        .map_or(0, |f| {
+            f.kinds.len() + f.tags.len() + f.states.len() + f.custom.len()
+        });
     let label = if active == 0 {
         "Filter".to_string()
     } else {
@@ -2272,6 +2343,14 @@ fn filter_menu(ui: &mut egui::Ui, world: &mut World) {
         ui.separator();
         crate::content_index::engine_filter_item(ui, world);
         ui.separator();
+        // The own chips read and edit the filter resource themselves.
+        world.insert_resource(filter);
+        crate::content_chips::menu_items(ui, world);
+        crate::content_chips::save_form(ui, world, typed);
+        filter = world
+            .remove_resource::<crate::content_index::ContentFilter>()
+            .unwrap_or_default();
+        ui.separator();
         if ui
             .button(tr!("ed-content-clear-filters", "Clear filters"))
             .clicked()
@@ -2311,6 +2390,12 @@ fn filter_chips(ui: &mut egui::Ui, world: &mut World) {
         for asset_state in states {
             if chip(ui, asset_state.label()).clicked() {
                 filter.toggle_state(asset_state);
+            }
+        }
+        let custom = filter.custom.clone();
+        for own in custom {
+            if chip(ui, &own.name).clicked() {
+                filter.toggle_custom(own);
             }
         }
     });
@@ -2656,10 +2741,12 @@ impl BoxHits {
     /// Senses the visible background; rows and tiles laid out after it win their own clicks.
     fn begin(ui: &mut egui::Ui) -> Self {
         let rect = ui.max_rect().intersect(ui.clip_rect());
+        // Clicks and drags only, no keyboard focus: box selection is a pointer gesture, and the
+        // keyboard selects through the rows and tiles.
         let background = ui.interact(
             rect,
             ui.id().with("content-box-select"),
-            egui::Sense::click_and_drag(),
+            egui::Sense::CLICK | egui::Sense::DRAG,
         );
         Self {
             background,
@@ -2750,6 +2837,12 @@ fn bulk_menu(ui: &mut egui::Ui, world: &mut World, state: &mut ContentBrowserSta
     }
     if crate::agent_parity::action_menu_item(ui, &crate::agent_parity::CONTENT_BULK_SAVE).clicked() {
         run(world, BulkAction::Save);
+        ui.close();
+    }
+    if crate::agent_parity::action_menu_item(ui, &crate::agent_parity::CONTENT_DUPLICATE).clicked()
+        && crate::asset_package::first_click_in_frame(world, ui.ctx().cumulative_frame_nr())
+    {
+        state.toast = crate::content_copy::duplicate_from_menu(world, selected);
         ui.close();
     }
     if crate::agent_parity::action_menu_item(ui, &crate::agent_parity::CONTENT_BULK_MOVE).clicked() {
@@ -2966,21 +3059,32 @@ fn bulk_confirmations(ui: &mut egui::Ui, world: &mut World, state: &mut ContentB
                 }
             }
             ui.horizontal(|ui| {
-                if crate::agent_parity::action_button(ui, &crate::agent_parity::CONTENT_ACTION_CANCEL)
-                    .clicked()
-                {
-                    state.pending_bulk_delete = None;
-                }
-                let delete =
-                    crate::agent_parity::action_button(ui, &crate::agent_parity::CONTENT_BULK_DELETE_CONFIRM);
-                if delete.clicked() {
-                    state.toast = Some(
-                        match run_bulk(world, &root, &paths, &BulkAction::Delete { confirm: true }) {
-                            Ok(outcome) => outcome.summary,
-                            Err(error) => error.to_string(),
-                        },
-                    );
-                    state.pending_bulk_delete = None;
+                for accepting in if crate::window_session::accept_first(world) {
+                    [true, false]
+                } else {
+                    [false, true]
+                } {
+                    if !accepting
+                        && crate::agent_parity::action_button(ui, &crate::agent_parity::CONTENT_ACTION_CANCEL)
+                            .clicked()
+                    {
+                        state.pending_bulk_delete = None;
+                    }
+                    if accepting
+                        && crate::agent_parity::action_button(
+                            ui,
+                            &crate::agent_parity::CONTENT_BULK_DELETE_CONFIRM,
+                        )
+                        .clicked()
+                    {
+                        state.toast = Some(
+                            match run_bulk(world, &root, &paths, &BulkAction::Delete { confirm: true }) {
+                                Ok(outcome) => outcome.summary,
+                                Err(error) => error.to_string(),
+                            },
+                        );
+                        state.pending_bulk_delete = None;
+                    }
                 }
             });
         });
@@ -3000,28 +3104,39 @@ fn bulk_confirmations(ui: &mut egui::Ui, world: &mut World, state: &mut ContentB
             ui.add(egui::TextEdit::singleline(&mut folder).desired_width(320.0))
                 .labelled_by(label.id);
             ui.horizontal(|ui| {
-                if crate::agent_parity::action_button(ui, &crate::agent_parity::CONTENT_ACTION_CANCEL)
-                    .clicked()
-                {
-                    state.pending_bulk_move = None;
-                    return;
-                }
-                if crate::agent_parity::action_button(ui, &crate::agent_parity::CONTENT_BULK_MOVE_CONFIRM)
-                    .clicked()
-                {
-                    state.toast = Some(
-                        match run_bulk(
-                            world,
-                            &root,
-                            &paths,
-                            &BulkAction::MoveTo(folder.trim().to_string()),
-                        ) {
-                            Ok(outcome) => outcome.summary,
-                            Err(error) => error.to_string(),
-                        },
-                    );
-                    state.pending_bulk_move = None;
-                    return;
+                for accepting in if crate::window_session::accept_first(world) {
+                    [true, false]
+                } else {
+                    [false, true]
+                } {
+                    if !accepting
+                        && crate::agent_parity::action_button(ui, &crate::agent_parity::CONTENT_ACTION_CANCEL)
+                            .clicked()
+                    {
+                        state.pending_bulk_move = None;
+                        return;
+                    }
+                    if accepting
+                        && crate::agent_parity::action_button(
+                            ui,
+                            &crate::agent_parity::CONTENT_BULK_MOVE_CONFIRM,
+                        )
+                        .clicked()
+                    {
+                        state.toast = Some(
+                            match run_bulk(
+                                world,
+                                &root,
+                                &paths,
+                                &BulkAction::MoveTo(folder.trim().to_string()),
+                            ) {
+                                Ok(outcome) => outcome.summary,
+                                Err(error) => error.to_string(),
+                            },
+                        );
+                        state.pending_bulk_move = None;
+                        return;
+                    }
                 }
                 state.pending_bulk_move = Some((paths.clone(), folder.clone()));
             });
@@ -3202,6 +3317,37 @@ fn asset_item(
             crate::prefab_variant_edit::open_variant_dialog(ui.ctx(), base, None);
             ui.close();
         }
+        // A model's generated prefab (P-166): open it read-only, or derive an editable copy.
+        if crate::model_prefab::is_model_source(rel) {
+            if crate::agent_parity::action_menu_item(ui, &crate::agent_parity::CONTENT_OPEN_MODEL_PREFAB)
+                .clicked()
+            {
+                if let Some(root) = state.project_root.clone() {
+                    let full = root.join(rel);
+                    state.toast = Some(
+                        match crate::model_prefab::open_model_prefab(world, &root, &full) {
+                            Ok(()) => format!("viewing {rel}'s generated prefab (read-only)"),
+                            Err(error) => error,
+                        },
+                    );
+                }
+                ui.close();
+            }
+            if crate::agent_parity::action_menu_item(ui, &crate::agent_parity::CONTENT_PREFAB_FROM_MODEL)
+                .clicked()
+            {
+                if let Some(root) = state.project_root.clone() {
+                    let created = crate::model_prefab::free_prefab_path_for(&root, rel).and_then(|dest| {
+                        crate::model_prefab::create_prefab_from_model(&root, &root.join(rel), &dest)
+                    });
+                    state.toast = Some(match created {
+                        Ok(created) => format!("created {}", created.path.display()),
+                        Err(error) => error,
+                    });
+                }
+                ui.close();
+            }
+        }
         // Mesh helpers on a glTF source (v0.6 UI parity P-088, ADR-7771): the collision request, the
         // lightmap UV (opens the mesh viewer on it) and the nav preview.
         if crate::asset_viewer::is_gltf_source(rel) {
@@ -3270,10 +3416,24 @@ fn asset_item(
             state.rename_target = rel.to_string();
             ui.close();
         }
+        // Duplicate (Ctrl+D): the selection when this row is part of it (ADR-12736). egui may
+        // run the frame's UI twice: one click copies once.
+        if crate::agent_parity::action_menu_item(ui, &crate::agent_parity::CONTENT_DUPLICATE).clicked()
+            && crate::asset_package::first_click_in_frame(world, ui.ctx().cumulative_frame_nr())
+        {
+            let paths = crate::content_copy::menu_paths(world, rel);
+            if let Some(line) = crate::content_copy::duplicate_from_menu(world, &paths) {
+                state.toast = Some(line);
+            }
+            ui.close();
+        }
         if ui.button(tr!("ed-content-delete-2", "Delete…")).clicked() {
             if let Some(root) = state.project_root.clone() {
                 match delete_asset(&root, rel) {
-                    Ok(()) => state.toast = Some(format!("Deleted {rel}")),
+                    Ok(()) => {
+                        crate::extension::events::asset_deleted(world, rel);
+                        state.toast = Some(format!("Deleted {rel}"));
+                    }
                     Err(referencers) if !referencers.is_empty() => {
                         state.pending_delete = Some((rel.to_string(), referencers));
                     }
@@ -3288,6 +3448,10 @@ fn asset_item(
         crate::asset_package::export_menu_item(ui, world, rel);
         // Diff against HEAD… / Diff against revision… on a RON asset (P-182, ADR-7799).
         crate::diff_view::content_menu_items(ui, state.project_root.as_deref(), rel);
+        // Per-locale replacements of this asset (ADR-13389).
+        if let Some(toast) = crate::loc_panel::variants::content_menu_items(ui, world, rel) {
+            state.toast = Some(toast);
+        }
     });
     // One dispatcher for every kind (ADR-7725): the same route as a log link and editor.open_asset.
     if response.double_clicked()
@@ -3395,6 +3559,7 @@ pub fn apply_content_drop(
             Ok(level) => {
                 *open = level;
                 level_io::reset_edit_state(world);
+                crate::missing_refs::check_after_open(world, &full);
                 format!("Opened {path}")
             }
             Err(err) => {
@@ -3419,7 +3584,7 @@ fn is_material_path(path: &str) -> bool {
     path.ends_with(".material.ron") || path.ends_with(".matgraph.ron") || path.ends_with(".matinst.ron")
 }
 
-fn is_sound_path(path: &str) -> bool {
+pub(crate) fn is_sound_path(path: &str) -> bool {
     let path = path.to_ascii_lowercase();
     path.ends_with(".wav") || path.ends_with(".ogg") || path.ends_with(".flac") || path.ends_with(".mp3")
 }
@@ -3578,18 +3743,8 @@ fn push_command(world: &mut World, command: impl EditorCommand) {
 fn place_mesh(world: &mut World, path: &str, full: &Path) -> String {
     let name = file_stem_name(path, "Mesh");
     let (position, _) = drop_position(world);
-    let mesh = MeshSource::new(path, "");
-    let collider = collider_for_import(full);
     let guid = Guid::new_random();
-    let built = SpawnEntities::new_entity(world, guid, &name, Transform::from_translation(position))
-        .and_then(|command| command.with_component(world, mesh.as_partial_reflect()));
-    let built = match collider {
-        Some(collider) => {
-            built.and_then(|command| command.with_component(world, collider.as_partial_reflect()))
-        }
-        None => built,
-    };
-    match built {
+    match mesh_spawn_command(world, guid, &name, position, path, full) {
         Ok(mut command) => {
             command.apply(world);
             push_command(world, command);
@@ -3605,6 +3760,23 @@ fn place_mesh(world: &mut World, path: &str, full: &Path) -> String {
             tracing::warn!(target: "regia_editor", "mesh drop: {err}");
             format!("Spawn failed: {err}")
         }
+    }
+}
+
+fn mesh_spawn_command(
+    world: &World,
+    guid: Guid,
+    name: &str,
+    position: Vec3,
+    path: &str,
+    full: &Path,
+) -> Result<SpawnEntities, crate::command::CommandError> {
+    let mesh = MeshSource::new(path, "");
+    let command = SpawnEntities::new_entity(world, guid, name, Transform::from_translation(position))?
+        .with_component(world, mesh.as_partial_reflect())?;
+    match collider_for_import(full) {
+        Some(collider) => command.with_component(world, collider.as_partial_reflect()),
+        None => Ok(command),
     }
 }
 
@@ -3685,14 +3857,7 @@ fn assign_dropped_material(world: &mut World, path: &str) -> String {
 fn place_sound(world: &mut World, path: &str) -> String {
     let name = file_stem_name(path, "Sound");
     let (position, _) = drop_position(world);
-    let emitter = regia_audio::AudioEmitter {
-        sound_name: path.to_string(),
-        ..regia_audio::AudioEmitter::default()
-    };
-    let guid = Guid::new_random();
-    match SpawnEntities::new_entity(world, guid, &name, Transform::from_translation(position))
-        .and_then(|command| command.with_component(world, emitter.as_partial_reflect()))
-    {
+    match sound_spawn_command(world, Guid::new_random(), &name, position, path) {
         Ok(mut command) => {
             command.apply(world);
             push_command(world, command);
@@ -3703,6 +3868,56 @@ fn place_sound(world: &mut World, path: &str) -> String {
             format!("Spawn failed: {err}")
         }
     }
+}
+
+fn sound_spawn_command(
+    world: &World,
+    guid: Guid,
+    name: &str,
+    position: Vec3,
+    path: &str,
+) -> Result<SpawnEntities, crate::command::CommandError> {
+    let emitter = regia_audio::AudioEmitter {
+        sound_name: path.to_string(),
+        ..regia_audio::AudioEmitter::default()
+    };
+    SpawnEntities::new_entity(world, guid, name, Transform::from_translation(position))?
+        .with_component(world, emitter.as_partial_reflect())
+}
+
+/// Spawns under a validated Outliner parent. Undo records the parent and level with the child.
+pub(crate) fn spawn_child_asset(
+    world: &mut World,
+    parent: Entity,
+    kind: ChildAsset,
+    path: &str,
+    full: &Path,
+) -> Result<Entity, String> {
+    let guid = Guid::new_random();
+    let command = match kind {
+        ChildAsset::Prefab => return spawn_prefab_at(world, full, Vec3::ZERO, Some(parent)),
+        ChildAsset::Mesh => {
+            mesh_spawn_command(world, guid, &file_stem_name(path, "Mesh"), Vec3::ZERO, path, full)
+        }
+        ChildAsset::Sound => {
+            sound_spawn_command(world, guid, &file_stem_name(path, "Sound"), Vec3::ZERO, path)
+        }
+    };
+    let mut command = command.map_err(|err| err.to_string())?;
+    let level = world
+        .get::<regia_scene::level::LevelMember>(parent)
+        .map(|member| member.level());
+    command
+        .try_apply_in_level(world, level)
+        .map_err(|err| err.to_string())?;
+    let child = command
+        .spawned_entities
+        .first()
+        .and_then(|bits| crate::command::entity_from_bits(*bits))
+        .ok_or_else(|| tr!("ed-content-child-missing", "The spawned child was unavailable."))?;
+    world.entity_mut(child).insert(ChildOf(parent));
+    crate::undo_agent::push_discrete(world, Box::new(command));
+    Ok(child)
 }
 
 /// The stable asset id of a `.prefab.ron` file: the `.meta`'s id, created on first use (the
@@ -3742,6 +3957,15 @@ pub fn spawn_prefab_asset(
     path: &Path,
     translation: regia_core::math::Vec3,
 ) -> Result<Entity, String> {
+    spawn_prefab_at(world, path, translation, None)
+}
+
+fn spawn_prefab_at(
+    world: &mut World,
+    path: &Path,
+    translation: Vec3,
+    parent: Option<Entity>,
+) -> Result<Entity, String> {
     // A variant registers itself and its base chain (ADR-2323); a prefab is baked here.
     let asset = if crate::prefab_variant_edit::is_variant_path(path) {
         crate::prefab_variant_edit::register_prefab_file(world, path).map_err(|e| e.to_string())?
@@ -3762,7 +3986,12 @@ pub fn spawn_prefab_asset(
         asset
     };
     // The active level while several are open (P-097, ADR-7792), else the open one.
-    let level = crate::level_io::spawn_target_level(world);
+    let level = match parent {
+        Some(parent) => world
+            .get::<regia_scene::level::LevelMember>(parent)
+            .map(|member| member.level()),
+        None => crate::level_io::spawn_target_level(world),
+    };
     let opts = SpawnOptions {
         level,
         persistent: false,
@@ -3796,6 +4025,9 @@ pub fn spawn_prefab_asset(
         .to_string();
     if let Ok(mut entry) = world.get_entity_mut(root) {
         entry.insert(regia_scene::prelude::Name::new(stem));
+        if let Some(parent) = parent {
+            entry.insert(ChildOf(parent));
+        }
     }
     // A capture the template holds starts with the template's id in every instance: give this
     // instance's its own, in the instance's overrides, before the undo entry snapshots it

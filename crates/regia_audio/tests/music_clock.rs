@@ -609,7 +609,7 @@ fn play_music_replaces_a_transition_on_its_way() {
 }
 
 #[test]
-fn a_suspend_drops_what_was_on_its_way() {
+fn a_suspend_drops_pending_work_and_resume_restores_bar_synchronization() {
     let mut audio = headless();
     audio.register_music(track("calm", 0.4));
     let mut asset = track("combat", 0.2);
@@ -637,12 +637,15 @@ fn a_suspend_drops_what_was_on_its_way() {
         .expect("schedules on the fresh clock");
     assert_eq!(schedule.sync, MusicSync::NextBar);
     assert_eq!(schedule.at_frame, BAR as u64);
+    assert_eq!(audio.music_state().pending.map(|p| p.to).as_deref(), Some("calm"));
     assert_eq!(audio.current_music(), Some("combat"));
     let heard = render(&mut audio, 2 * BAR, 800);
+    assert_near(heard[BAR / 2], 0.2, "restored combat before the boundary");
     assert_near(heard[BAR - 1], 0.2, "restarted track until the new bar");
     assert_near(heard[BAR + 480], 0.4, "new track without the discarded stinger");
     assert_eq!(audio.current_music(), Some("calm"));
     assert_eq!(audio.music_state().pending, None);
+    assert_near(*heard.last().expect("samples"), 0.4, "calm after the boundary");
 }
 
 #[test]

@@ -14,7 +14,7 @@ use regia_scene::{GlobalTransform, Transform};
 
 use crate::biome::area::{AreaOutline, BiomeAreaSnap, KeyImage, KeyTables};
 use crate::biome::def::BiomeDef;
-use crate::biome::water::{WaterLevel, WaterSnap};
+use crate::biome::water::{WaterLevel, WaterOutlineLake, WaterSnap};
 use crate::biome::{BiomeWorld, EXCLUDE_TAG, ExclusionRegion};
 use crate::data::{ShapeData, ShapeForm};
 use crate::world::{
@@ -507,6 +507,20 @@ pub fn capture_biomes_with(
                 let outline = ribbon_outline(&points);
                 if outline.len() >= 3 {
                     water.ribbons.push(outline);
+                }
+            }
+            regia_terrain::water_body::WaterShape::Outline {
+                level,
+                outline,
+                holes,
+                ..
+            } => {
+                if outline.len() >= 3 {
+                    water.lakes.push(WaterOutlineLake {
+                        level,
+                        outline,
+                        holes,
+                    });
                 }
             }
         }

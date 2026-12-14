@@ -420,11 +420,15 @@ pub fn update_pointer(
     // Left/right/middle releases deferred from last frame's batch (a whole click inside one
     // frame is kept down for that frame and lifted in the next).
     mut lift_buttons: Local<[bool; 3]>,
+    // Touch events of a finger id that landed again while its lift was deferred, replayed next
+    // frame after that lift.
+    mut carry_touches: Local<Vec<(u64, regia_platform::TouchPhase, [f32; 2])>>,
 ) {
     let _span = tracing::debug_span!("update_pointer").entered();
     // A finger that went down and up within the last frame was held down for that frame (see
     // below); it lifts now, before this frame's touches.
-    if let Some((id, pos)) = lift_next_frame.take() {
+    let lifted = lift_next_frame.take();
+    if let Some((id, pos)) = lifted {
         lift_touch(&mut pointer, id, pos, true);
     }
     // A mouse button whose press and release landed in one batch was kept down for that frame;
@@ -478,46 +482,61 @@ pub fn update_pointer(
             None => {}
         }
     }
-    // Fingers that went down in this frame's batch.
+    // Fingers that went down or moved in this frame's batch.
     let mut started_now: Vec<u64> = Vec::new();
-    for e in touches.read() {
-        let pos = [e.position.0 as f32, e.position.1 as f32];
-        match e.phase {
+    let mut moved_now: Vec<u64> = Vec::new();
+    // Carried touches replay one frame after the deferred lift, before this frame's batch: the
+    // interaction pass then sees the old gesture's release with the pointer up before the new
+    // touch-down. While the lift runs (this frame), they and later events of their ids wait.
+    let carried = if lifted.is_some() {
+        Vec::new()
+    } else {
+        std::mem::take(&mut *carry_touches)
+    };
+    let batch = touches
+        .read()
+        .map(|e| (e.id, e.phase, [e.position.0 as f32, e.position.1 as f32]));
+    for (id, phase, pos) in carried.into_iter().chain(batch) {
+        // Once a finger id lands again while its lift is deferred, this and every later event of
+        // that id are carried (replayed as above). Applying the new touch-down now would cancel the lift,
+        // so the old gesture would never see its release and the interaction pass would read the
+        // jump to the new touch-down point as one drag delta from the old drag origin.
+        let relands = phase == regia_platform::TouchPhase::Started
+            && lift_next_frame.is_some_and(|(held, _)| held == id);
+        if relands || carry_touches.iter().any(|&(c, _, _)| c == id) {
+            carry_touches.push((id, phase, pos));
+            continue;
+        }
+        match phase {
             regia_platform::TouchPhase::Started => {
-                if lift_next_frame.is_some_and(|(id, _)| id == e.id) {
-                    // The same finger id came down again in this batch: the new touch wins.
-                    *lift_next_frame = None;
-                }
                 // A finger already down (a repeated start) is not a new press this frame.
-                if !pointer.touches.contains_key(&e.id) {
-                    started_now.push(e.id);
+                if !pointer.touches.contains_key(&id) {
+                    started_now.push(id);
                 }
-                pointer.touches.insert(e.id, pos);
+                pointer.touches.insert(id, pos);
                 if pointer.active_touch.is_none() {
-                    pointer.active_touch = Some(e.id);
+                    pointer.active_touch = Some(id);
                 }
             }
             regia_platform::TouchPhase::Moved => {
-                pointer.touches.insert(e.id, pos);
+                moved_now.push(id);
+                pointer.touches.insert(id, pos);
             }
-            // A whole tap inside one frame (a low frame rate, or `adb shell input tap`): the
-            // interaction pass would never see the finger down, so the tap would click nothing
-            // (ADR-4932). Keep it down at its lift point for this frame and lift it in the next.
+            // A whole tap inside one frame (a low frame rate, or `adb shell input tap`), or a
+            // final drag move + lift arriving in the same frame batch (high-rate touch digitizer
+            // at 60 fps): without deferring the lift, the interaction pass would never see the
+            // press or final move delta, losing clicks and quick touch flings (ADR-4932). Keep it
+            // down at its final point for this frame and lift it in the next.
             regia_platform::TouchPhase::Ended
-                if started_now.contains(&e.id)
-                    && pointer.active_touch == Some(e.id)
+                if (started_now.contains(&id) || moved_now.contains(&id))
+                    && pointer.active_touch == Some(id)
                     && lift_next_frame.is_none() =>
             {
-                pointer.touches.insert(e.id, pos);
-                *lift_next_frame = Some((e.id, pos));
+                pointer.touches.insert(id, pos);
+                *lift_next_frame = Some((id, pos));
             }
             regia_platform::TouchPhase::Ended | regia_platform::TouchPhase::Cancelled => {
-                lift_touch(
-                    &mut pointer,
-                    e.id,
-                    pos,
-                    e.phase == regia_platform::TouchPhase::Ended,
-                );
+                lift_touch(&mut pointer, id, pos, phase == regia_platform::TouchPhase::Ended);
             }
         }
     }
@@ -1522,6 +1541,146 @@ mod tests {
         let p = world.resource::<UiPointer>();
         assert!(!p.down());
         assert_eq!(p.position(), Some([3.0, 4.0]));
+
+        // A finger that moves and lifts in the same frame batch stays down at the final move
+        // position for one frame so the interaction pass emits the final drag delta before lifting.
+        frame(&mut world, &[(6, TouchPhase::Started, [10.0, 100.0])]);
+        frame(
+            &mut world,
+            &[
+                (6, TouchPhase::Moved, [10.0, 40.0]),
+                (6, TouchPhase::Ended, [10.0, 40.0]),
+            ],
+        );
+        let p = world.resource::<UiPointer>();
+        assert!(
+            p.down(),
+            "same-frame move+end keeps the finger down for the drag frame"
+        );
+        assert_eq!(p.position(), Some([10.0, 40.0]));
+        frame(&mut world, &[]);
+        let p = world.resource::<UiPointer>();
+        assert!(!p.down(), "deferred lift runs on the next frame");
+        assert_eq!(p.position(), Some([10.0, 40.0]));
+    }
+
+    /// A drag whose last move and lift share a frame batch with the same finger id landing again
+    /// (Android reuses id 0 for the first finger; two quick flings across a frame hitch) must not
+    /// carry the lifted gesture's drag origin into the new touch. If the new start cancelled the
+    /// deferred lift, `last_pos` would keep the old origin while the position jumped to the new
+    /// touch-down point, and the next interaction pass would emit one `Drag` across the gap.
+    #[test]
+    fn a_finger_landing_again_in_its_lift_batch_does_not_continue_the_old_drag() {
+        use regia_platform::TouchPhase;
+        let mut world = World::new();
+        world.init_resource::<UiPointer>();
+        world.init_resource::<crate::focus::UiInputMode>();
+        world.init_resource::<Messages<regia_platform::CursorMoved>>();
+        world.init_resource::<Messages<regia_platform::MouseButtonInput>>();
+        world.init_resource::<Messages<regia_platform::TouchInput>>();
+        world.init_resource::<Messages<regia_platform::MouseWheel>>();
+        world.init_resource::<Messages<regia_platform::KeyboardInput>>();
+        let mut schedule = bevy_ecs::schedule::Schedule::default();
+        schedule.add_systems(update_pointer);
+        let mut frame = |world: &mut World, touches: &[(u64, TouchPhase, [f64; 2])]| {
+            for (id, phase, at) in touches {
+                world.write_message(regia_platform::TouchInput {
+                    window: Entity::PLACEHOLDER,
+                    id: *id,
+                    phase: *phase,
+                    position: (at[0], at[1]),
+                    timestamp: Default::default(),
+                });
+            }
+            schedule.run(world);
+            world
+                .resource_mut::<Messages<regia_platform::TouchInput>>()
+                .update();
+        };
+        frame(&mut world, &[(0, TouchPhase::Started, [10.0, 100.0])]);
+        // What the interaction pass records for a finger that is down.
+        world.resource_mut::<UiPointer>().last_pos = Some([10.0, 100.0]);
+        frame(
+            &mut world,
+            &[
+                (0, TouchPhase::Moved, [10.0, 40.0]),
+                (0, TouchPhase::Ended, [10.0, 40.0]),
+                (0, TouchPhase::Started, [10.0, 300.0]),
+            ],
+        );
+        let p = world.resource::<UiPointer>();
+        assert!(
+            p.last_pos.is_none() || p.position() == Some([10.0, 40.0]),
+            "the old drag origin {:?} is carried into the new touch at {:?}: one Drag across the gap",
+            p.last_pos,
+            p.position()
+        );
+    }
+
+    /// A finger id landing again in its lift batch: the old gesture holds its final point for one
+    /// frame, is released (pointer up, cursor at the lift point) in the next, and only the frame
+    /// after that sees the new touch, with every later event of that id from the same batches.
+    #[test]
+    fn a_relanded_finger_waits_for_the_old_release_then_replays_its_events() {
+        use regia_platform::TouchPhase;
+        let mut world = World::new();
+        world.init_resource::<UiPointer>();
+        world.init_resource::<crate::focus::UiInputMode>();
+        world.init_resource::<Messages<regia_platform::CursorMoved>>();
+        world.init_resource::<Messages<regia_platform::MouseButtonInput>>();
+        world.init_resource::<Messages<regia_platform::TouchInput>>();
+        world.init_resource::<Messages<regia_platform::MouseWheel>>();
+        world.init_resource::<Messages<regia_platform::KeyboardInput>>();
+        let mut schedule = bevy_ecs::schedule::Schedule::default();
+        schedule.add_systems(update_pointer);
+        let mut frame = |world: &mut World, touches: &[(u64, TouchPhase, [f64; 2])]| {
+            for (id, phase, at) in touches {
+                world.write_message(regia_platform::TouchInput {
+                    window: Entity::PLACEHOLDER,
+                    id: *id,
+                    phase: *phase,
+                    position: (at[0], at[1]),
+                    timestamp: Default::default(),
+                });
+            }
+            schedule.run(world);
+            world
+                .resource_mut::<Messages<regia_platform::TouchInput>>()
+                .update();
+        };
+        frame(&mut world, &[(0, TouchPhase::Started, [10.0, 100.0])]);
+        world.resource_mut::<UiPointer>().last_pos = Some([10.0, 100.0]);
+        frame(
+            &mut world,
+            &[
+                (0, TouchPhase::Moved, [10.0, 40.0]),
+                (0, TouchPhase::Ended, [10.0, 40.0]),
+                (0, TouchPhase::Started, [10.0, 300.0]),
+                (0, TouchPhase::Moved, [10.0, 310.0]),
+            ],
+        );
+        {
+            let p = world.resource::<UiPointer>();
+            assert_eq!(p.active_touch, Some(0));
+            assert_eq!(p.position(), Some([10.0, 40.0]), "the old gesture's final point");
+        }
+        // The release frame: the new touch's events and a move arriving now all wait.
+        frame(&mut world, &[(0, TouchPhase::Moved, [10.0, 320.0])]);
+        {
+            let p = world.resource::<UiPointer>();
+            assert!(!p.down(), "the old gesture is released with the pointer up");
+            assert_eq!(p.last_pos, None);
+            assert_eq!(p.position(), Some([10.0, 40.0]), "released where it lifted");
+        }
+        frame(&mut world, &[]);
+        let p = world.resource::<UiPointer>();
+        assert_eq!(p.active_touch, Some(0), "the new touch is down");
+        assert_eq!(
+            p.position(),
+            Some([10.0, 320.0]),
+            "its carried events replayed in order"
+        );
+        assert_eq!(p.last_pos, None, "no drag origin carried over");
     }
 
     #[test]

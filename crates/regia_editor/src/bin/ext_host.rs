@@ -9,7 +9,8 @@
 //! - `run --project P --target-dir T --first A --second B` loads the extension at
 //!   `P/extensions/ext_fixture`, flips each stamp field of a copy of `A`, truncates one, then
 //!   reloads `B` twice and once more with a failing build. After each step one frame runs and
-//!   reports which build's system ran. Each result is a line `obs <key> <value>`.
+//!   reports which build's system ran. It also reads the library's identity record and refuses
+//!   copies whose identity is damaged (ADR-12189). Each result is a line `obs <key> <value>`.
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -17,7 +18,7 @@ use std::process::ExitCode;
 use regia_agent::schema::METHODS;
 use regia_editor::engine::app::prelude::*;
 use regia_editor::extension::host::{self, library_path};
-use regia_editor::extension::load::{self, check_library_file, entry_calls, expected_stamp};
+use regia_editor::extension::load::{self, check_library, check_library_file, entry_calls, expected_stamp};
 use regia_editor::extension::{EditorExtensionPlugin, ExtensionLoadError, load_extension};
 use regia_framework::extension::discover::MANIFEST_FILE;
 use regia_framework::extension::stamp::STAMP_FIELDS;
@@ -105,7 +106,50 @@ fn stamp_refusals(
     let hot = scratch.join("refused-short");
     obs("truncated", code(load_extension(&short, expected, &hot, ID, 901)));
     obs("truncated_copied", hot.is_dir());
+    identity_refusals(&bytes, expected, scratch)?;
     obs("entry_calls_after_refusals", entry_calls() - calls);
+    Ok(())
+}
+
+/// ADR-12189 on the real library: its identity is read from the file, and a copy whose identity
+/// record is damaged or names another extension is refused before any copy.
+fn identity_refusals(
+    bytes: &[u8],
+    expected: &regia_framework::extension::stamp::ExtensionStamp,
+    scratch: &Path,
+) -> Result<(), String> {
+    use regia_framework::extension::identity::{IDENTITY_DATA_SYMBOL, IDENTITY_FIELDS, IDENTITY_SIZE};
+    use regia_framework::extension::objfile::ObjFile;
+    let path = scratch.join("identity-good.so");
+    std::fs::write(&path, bytes).map_err(|e| e.to_string())?;
+    obs(
+        "identity",
+        match check_library(&path, expected, ID) {
+            Ok((_, identity)) => identity.identity_string(),
+            Err(error) => error.code().to_owned(),
+        },
+    );
+    let offset = {
+        let object = ObjFile::parse(bytes).map_err(|e| e.to_string())?;
+        let record = object
+            .exported_data(IDENTITY_DATA_SYMBOL, IDENTITY_SIZE)
+            .map_err(|e| e.to_string())?;
+        record.as_ptr() as usize - bytes.as_ptr() as usize
+    };
+    // The magic, then the first byte of the id.
+    for (case, field) in [("identity_magic", "magic"), ("identity_id", "id")] {
+        let at = IDENTITY_FIELDS
+            .iter()
+            .find(|(name, _, _)| *name == field)
+            .map_or(0, |(_, at, _)| *at);
+        let mut copy = bytes.to_vec();
+        copy[offset + at] ^= 0x41;
+        let path = scratch.join(format!("{case}.so"));
+        std::fs::write(&path, copy).map_err(|e| e.to_string())?;
+        let hot = scratch.join(format!("refused-{case}"));
+        obs(case, code(load_extension(&path, expected, &hot, ID, 903)));
+        obs(&format!("{case}_copied"), hot.is_dir());
+    }
     Ok(())
 }
 
@@ -194,6 +238,11 @@ fn run(args: &Args) -> Result<(), String> {
         obs("start_state", registry.state(ID).map_or("none", |s| s.name()));
         obs("start_kind", &registry.list_json(None)["extensions"][0]["kind"]);
         obs("start_codes", registry.codes_for(ID).join(","));
+        let info = registry.info_json(ID).unwrap_or_default();
+        obs(
+            "start_identity",
+            info["dynamic"]["identity"]["identity"].as_str().unwrap_or("none"),
+        );
     }
     let first = marker(&mut app)?;
     obs("start_marker", first["marker"].as_str().unwrap_or("none"));

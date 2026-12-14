@@ -10,7 +10,7 @@
 //!
 //! State lives in the [`AnimEditor`] world resource so the panels and the agent protocol
 //! (`editor.anim_*`, [`agent`]) edit the same documents. Every document edit is an
-//! [`AnimEdit`] snapshot command on the editor's shared [`UndoStack`], so `editor.undo` /
+//! [`AnimEdit`] snapshot command on the editor's shared [`UndoStack`](crate::command::UndoStack), so `editor.undo` /
 //! Ctrl+Z undo graph edits in order with level edits. Two documents are open at a time: the
 //! graph ([`GraphModel`], saved as `.animgraph.ron` plus an editor-only
 //! `.animgraph.layout.ron` of canvas positions) and the rig's authoring sidecar
@@ -40,6 +40,20 @@ pub mod live;
 pub mod recorder;
 // GaitRig / FootPlacement Inspector sections and the locomotion test bed (ADR-8806).
 pub mod locomotion_panel;
+pub(crate) mod preview_mesh;
+// Motion trails, the tween key and selection sets over the preview rig's clips (ADR-11447).
+pub mod viewport_tools;
+// The pose library: copy, paste, save, apply and mirror poses on the preview rig's clips (ADR-13590).
+pub mod pose_library;
+
+mod clipboard;
+
+pub(crate) mod canvas_layout;
+// Blend space authoring aids and new clips from the preview (ADR-13599).
+pub mod blend_tools;
+pub mod new_clip;
+// Animation dynamics layers UI, viewport gizmos, and agent surface (ADR-14316).
+pub mod dynamics_panel;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -55,7 +69,9 @@ use regia_animation::graph::AnimGraph;
 use regia_animation::skeleton::Skeleton;
 use regia_ecs::prelude::*;
 
-use crate::command::{EditorCommand, UndoStack};
+#[cfg(test)]
+use crate::command::UndoStack;
+use crate::command::{EditorCommand, apply_and_push};
 
 pub use model::{GraphModel, NodeId, NodeKind, Scope};
 
@@ -113,8 +129,12 @@ impl PreviewRig {
     pub fn from_gltf(path: &Path) -> Result<Self, String> {
         let bytes = std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
         let settings = regia_asset_pipeline::gltf_anim::GltfAnimSettings::default();
-        let imported = regia_asset_pipeline::gltf_anim::import_gltf_animation(&bytes, &settings)
-            .map_err(|e| format!("cannot import animation from {}: {e}", path.display()))?;
+        let imported = regia_asset_pipeline::gltf_anim::import_gltf_animation_with_base(
+            &bytes,
+            path.parent(),
+            &settings,
+        )
+        .map_err(|e| format!("cannot import animation from {}: {e}", path.display()))?;
         let skin = imported
             .skins
             .into_iter()
@@ -216,6 +236,13 @@ pub struct AnimUi {
     pub(crate) keys: crate::canvas_keys::GraphKeys,
     /// The node the Nodes list focus belongs to (the focus follows it when rows move).
     pub(crate) keys_node: Option<NodeId>,
+    pub(crate) clipboard_selection: std::collections::BTreeSet<NodeId>,
+    clipboard_box: std::collections::BTreeSet<NodeId>,
+    clipboard_at: [f32; 2],
+    /// A node to pan the canvas to once the canvas of its scope holds it (a Find usages hit).
+    pub(crate) frame_node: Option<NodeId>,
+    /// A parameter whose **Find usages** button was pressed (searched by the panel after the draw).
+    pub(crate) find_param: Option<String>,
     /// The keyboard route of the state machine canvas: its States list (FU-5).
     pub(crate) state_keys: crate::canvas_keys::GraphKeys,
     /// The row the States list focus belongs to.
@@ -228,6 +255,34 @@ pub struct AnimUi {
     pub clip_list: clip_preview::ClipListOptions,
     /// The multi-curve view of the clip's curves (visibility, locks).
     pub curves: curve_view::MultiCurve,
+    /// Layout annotations for the current graph, indexed by pose canvas.
+    pub(crate) canvas_layout:
+        BTreeMap<Scope, crate::graph_kit::layout::CanvasLayout<canvas_layout::CanvasWire>>,
+    /// The blend space preview point easing toward the picked input.
+    pub blend_preview: blend_tools::SmoothedPoint,
+    /// How the Inspector's Auto-place maps a clip's motion onto a 2D blend space (`None` = by
+    /// the X parameter's name).
+    pub(crate) blend_axes: Option<blend_tools::PlaceAxes>,
+    /// A content-browser clip dropped on a blend space canvas (handled by the panel after the draw).
+    pub(crate) blend_drop: Option<blend_tools::BlendDrop>,
+    /// A new clip asked for in the recorder (handled by the panel after the draw).
+    pub(crate) new_clip_request: Option<new_clip::NewClipRequest>,
+    /// The recorder's New clip form.
+    pub(crate) new_clip_form: new_clip::NewClipForm,
+    /// Bring the Clip tab forward (set when a new clip opens).
+    pub(crate) focus_clip_panel: bool,
+    /// The frame or reroute point grip held on the node canvas.
+    pub(crate) layout_drag: Option<crate::graph_kit::overlay::LayoutDrag<canvas_layout::CanvasWire>>,
+    /// The nodes (and their positions at the press) a held frame header carries.
+    pub(crate) frame_carry: Vec<(NodeId, [f32; 2])>,
+    /// The frame whose title is being edited, with the text so far.
+    pub(crate) frame_title: Option<(u32, String)>,
+    /// The canvas graph menu's search text.
+    pub(crate) menu_query: String,
+    /// The Frames list row with the keyboard focus.
+    pub(crate) frame_row: Option<u32>,
+    /// The wires drawn through guide points when the canvas was last built (left out of snarl).
+    pub(crate) snarl_rerouted: std::collections::BTreeSet<canvas_layout::CanvasWire>,
 }
 
 /// The animation editor's world resource.
@@ -241,6 +296,7 @@ pub struct AnimEditor {
     pub edits_path: Option<PathBuf>,
     /// Graph as last saved/opened (dirty tracking).
     saved_graph: Option<GraphModel>,
+    graph_session: u64,
     /// Sidecar as last saved/opened.
     saved_edits: Option<AnimEditDocument>,
     /// The preview character.
@@ -326,11 +382,20 @@ impl AnimEditor {
     /// Starts a new, empty graph to be saved at `path`.
     pub fn new_graph(&mut self, path: Option<PathBuf>) {
         self.docs.graph = GraphModel::default();
+        self.ui.canvas_layout.clear();
+        self.ui.layout_drag = None;
+        self.ui.frame_carry.clear();
+        self.ui.frame_title = None;
+        self.ui.frame_row = None;
         self.graph_path = path;
         self.saved_graph = None;
         self.ui.scope = Some(Scope::Root);
         self.ui.machine_view = None;
         self.ui.selected_node = None;
+        self.ui.clipboard_selection.clear();
+        self.ui.clipboard_box.clear();
+        self.ui.clipboard_at = [0.0, 0.0];
+        self.graph_session = crate::graph_kit::tabs::new_session();
         self.revision += 1;
         self.toast = "new graph".into();
     }
@@ -351,11 +416,20 @@ impl AnimEditor {
             .map(|l| l.positions)
             .unwrap_or_default();
         self.docs.graph = GraphModel::from_graph(&graph, &layout);
+        self.ui.canvas_layout.clear();
+        self.ui.layout_drag = None;
+        self.ui.frame_carry.clear();
+        self.ui.frame_title = None;
+        self.ui.frame_row = None;
         self.saved_graph = Some(self.docs.graph.clone());
         self.graph_path = Some(path.to_path_buf());
         self.ui.scope = Some(Scope::Root);
         self.ui.machine_view = None;
         self.ui.selected_node = None;
+        self.ui.clipboard_selection.clear();
+        self.ui.clipboard_box.clear();
+        self.ui.clipboard_at = [0.0, 0.0];
+        self.graph_session = crate::graph_kit::tabs::new_session();
         self.revision += 1;
         self.toast = format!("opened {}", path.display());
         Ok(())
@@ -459,6 +533,8 @@ impl AnimEditor {
 
 /// A snapshot edit of [`AnimDocs`] on the shared undo stack.
 pub struct AnimEdit {
+    session: u64,
+    edits_path: Option<PathBuf>,
     label: String,
     merge_key: Option<String>,
     before: AnimDocs,
@@ -466,27 +542,70 @@ pub struct AnimEdit {
 }
 
 impl AnimEdit {
-    fn set(world: &mut World, docs: &AnimDocs) {
-        let mut editor = world.get_resource_or_insert_with(AnimEditor::default);
-        editor.docs = docs.clone();
-        editor.revision += 1;
+    fn set(world: &mut World, session: u64, edits_path: Option<&Path>, docs: &AnimDocs, other: &AnimDocs) {
+        let graph_changed = docs.graph != other.graph;
+        let graph_active = world
+            .get_resource::<AnimEditor>()
+            .is_some_and(|editor| editor.graph_session == session);
+        if graph_changed {
+            crate::graph_kit::tabs::update::<AnimEditor>(world, session, |editor| {
+                editor.docs.graph.clone_from(&docs.graph);
+                let graph = &editor.docs.graph;
+                editor.ui.canvas_layout.retain(|scope, layout| {
+                    if graph.check_scope(scope).is_err() {
+                        return false;
+                    }
+                    layout.retain_wires(|wire| wire.exists(graph, scope));
+                    true
+                });
+                let nodes = &editor.docs.graph.nodes;
+                editor.ui.clipboard_selection.retain(|id| nodes.contains_key(id));
+                editor.revision += 1;
+            });
+        }
+        if docs.edits != other.edits
+            && let Some(mut editor) = world.get_resource_mut::<AnimEditor>()
+            && editor.edits_path.as_deref() == edits_path
+            && editor.docs.edits == other.edits
+        {
+            editor.docs.edits.clone_from(&docs.edits);
+            if !(graph_changed && graph_active) {
+                editor.revision += 1;
+            }
+        }
     }
 }
 
 impl EditorCommand for AnimEdit {
     fn apply(&mut self, world: &mut World) {
-        Self::set(world, &self.after);
+        Self::set(
+            world,
+            self.session,
+            self.edits_path.as_deref(),
+            &self.after,
+            &self.before,
+        );
     }
 
     fn revert(&mut self, world: &mut World) {
-        Self::set(world, &self.before);
+        Self::set(
+            world,
+            self.session,
+            self.edits_path.as_deref(),
+            &self.before,
+            &self.after,
+        );
     }
 
     fn merge(&mut self, next: &dyn EditorCommand) -> bool {
         let Some(next) = (next as &dyn std::any::Any).downcast_ref::<AnimEdit>() else {
             return false;
         };
-        if self.merge_key.is_some() && self.merge_key == next.merge_key {
+        if self.merge_key.is_some()
+            && self.merge_key == next.merge_key
+            && self.session == next.session
+            && self.edits_path == next.edits_path
+        {
             self.after = next.after.clone();
             true
         } else {
@@ -512,25 +631,33 @@ pub fn edit<R>(
     merge_key: Option<String>,
     change: impl FnOnce(&mut AnimDocs) -> Result<R, String>,
 ) -> Result<R, String> {
-    let before = world
-        .get_resource_or_insert_with(AnimEditor::default)
-        .docs
-        .clone();
+    let editor = world.get_resource_or_insert_with(AnimEditor::default);
+    let session = editor.graph_session;
+    let edits_path = editor.edits_path.clone();
+    let before = editor.docs.clone();
     let mut after = before.clone();
     let result = change(&mut after)?;
     if after == before {
         return Ok(result);
     }
-    let mut command = AnimEdit {
-        label: label.to_string(),
-        merge_key,
-        before,
-        after,
+    let session = if session == 0 && before.graph != after.graph {
+        let new = crate::graph_kit::tabs::new_session();
+        world.resource_mut::<AnimEditor>().graph_session = new;
+        new
+    } else {
+        session
     };
-    command.apply(world);
-    world
-        .get_resource_or_insert_with(UndoStack::new)
-        .push(Box::new(command));
+    apply_and_push(
+        world,
+        AnimEdit {
+            session,
+            edits_path,
+            label: label.to_string(),
+            merge_key,
+            before,
+            after,
+        },
+    );
     Ok(result)
 }
 
@@ -833,4 +960,65 @@ mod tests {
             .collect();
         assert!(residue.is_empty(), "temp file left behind: {residue:?}");
     }
+
+    #[test]
+    fn log_05_new_and_open_graph_clear_layout_session_fields() {
+        use crate::graph_kit::frames::FrameGrip;
+        use crate::graph_kit::overlay::LayoutDrag;
+        let dir = regia_test_utils::unique_temp_dir("anim-layout-session-clear");
+        let path = dir.join("hero.animgraph.ron");
+        let mut editor = AnimEditor::default();
+        let id = editor
+            .docs
+            .graph
+            .add_node(
+                NodeKind::Clip(regia_animation::graph::ClipNode {
+                    clip: "Walk".into(),
+                    looping: true,
+                    speed: 1.0,
+                    sync_group: None,
+                }),
+                Scope::Root,
+                [0.0, 0.0],
+            )
+            .expect("node");
+        editor
+            .docs
+            .graph
+            .set_output(&Scope::Root, Some(id))
+            .expect("output");
+        editor.save_graph(Some(&path)).expect("save");
+
+        let seed = |ed: &mut AnimEditor| {
+            ed.ui.layout_drag = Some(LayoutDrag::Frame {
+                id: 1,
+                grip: FrameGrip::Move,
+                min: [0.0, 0.0],
+                max: [100.0, 100.0],
+                origin: egui::pos2(10.0, 10.0),
+            });
+            ed.ui.frame_carry = vec![(id, [0.0, 0.0])];
+            ed.ui.frame_title = Some((1, "Draft".into()));
+            ed.ui.frame_row = Some(1);
+        };
+
+        seed(&mut editor);
+        editor.new_graph(None);
+        assert!(editor.ui.layout_drag.is_none());
+        assert!(editor.ui.frame_carry.is_empty());
+        assert!(editor.ui.frame_title.is_none());
+        assert!(editor.ui.frame_row.is_none());
+
+        seed(&mut editor);
+        editor.open_graph(&path).expect("open");
+        assert!(editor.ui.layout_drag.is_none());
+        assert!(editor.ui.frame_carry.is_empty());
+        assert!(editor.ui.frame_title.is_none());
+        assert!(editor.ui.frame_row.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
+
+// Inline notify binding rows (ADR-11403).
+mod notify_bindings_panel;

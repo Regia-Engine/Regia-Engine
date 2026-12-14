@@ -126,3 +126,152 @@ mod release_ops_tests;
 mod sign_tests;
 #[cfg(test)]
 mod tests;
+
+/// Writes the listed regular source files to a streaming POSIX tar archive.
+///
+/// Paths are relative to `root`; symlinks and special files are refused. The caller owns
+/// `output` and should publish it by renaming or linking a completed staging file.
+/// File permissions retain the execute bit; archive timestamps and ownership are normalized.
+///
+/// # Errors
+///
+/// Returns `path_rejected` for an unsafe relative name, or an IO/archive error when a source
+/// is not a regular file, cannot be read, or the archive cannot be written.
+pub fn write_source_archive(
+    root: &std::path::Path,
+    paths: &[String],
+    output: &std::path::Path,
+) -> Result<(), ChunkError> {
+    let _span = tracing::info_span!("write_source_archive").entered();
+    let mut names = paths.to_vec();
+    names.sort();
+    names.dedup();
+    let mut units = Vec::with_capacity(names.len());
+    for rel in names {
+        scan::check_rel(&rel)?;
+        if rel.contains(':')
+            || rel.split('/').any(|part| part.ends_with([' ', '.']))
+            || std::path::Path::new(&rel)
+                .components()
+                .any(|part| !matches!(part, std::path::Component::Normal(_)))
+        {
+            return Err(ChunkError::new(
+                "path_rejected",
+                format!("{rel:?} is not a portable relative source path"),
+            ));
+        }
+        let abs = root.join(&rel);
+        let mut ancestor = root.to_path_buf();
+        for component in std::path::Path::new(&rel).components() {
+            ancestor.push(component);
+            let meta = std::fs::symlink_metadata(&ancestor).map_err(|err| ChunkError::io(&ancestor, &err))?;
+            if meta.file_type().is_symlink() {
+                return Err(ChunkError::new(
+                    "path_rejected",
+                    format!("{} is a symbolic link", ancestor.display()),
+                ));
+            }
+        }
+        let metadata = std::fs::symlink_metadata(&abs).map_err(|err| ChunkError::io(&abs, &err))?;
+        if !metadata.is_file() {
+            return Err(ChunkError::new(
+                "path_rejected",
+                format!("{} is not a regular source file", abs.display()),
+            ));
+        }
+        if metadata.len() >= (1u64 << 33) {
+            return Err(ChunkError::new(
+                "tar_invalid",
+                format!(
+                    "{} exceeds the tar writer's single-file size limit",
+                    abs.display()
+                ),
+            ));
+        }
+        units.push(scan::Unit {
+            stored: scan::Node {
+                rel,
+                abs,
+                size: metadata.len(),
+                mode: scan::file_mode(&metadata, true),
+                kind: scan::NodeKind::File,
+                link_target: None,
+            },
+            links: Vec::new(),
+        });
+    }
+    tar::write_units(output, &units)
+}
+
+#[cfg(test)]
+mod source_archive_tests {
+    use super::*;
+
+    #[test]
+    fn oversized_source_is_refused_before_output_is_created() {
+        let dir = regia_test_utils::unique_temp_dir("source-archive-oversized");
+        let source = std::fs::File::create(dir.join("large.bin")).expect("sparse source");
+        source.set_len(1u64 << 33).expect("sparse length");
+        let output = dir.join("backup.tar");
+        let error =
+            write_source_archive(&dir, &["large.bin".into()], &output).expect_err("ustar size ceiling");
+        assert_eq!(error.code, "tar_invalid");
+        assert!(!output.exists(), "validation precedes archive creation");
+        drop(source);
+        std::fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn source_symlink_and_symlink_ancestor_are_refused() {
+        let dir = regia_test_utils::unique_temp_dir("source-archive-symlinks");
+        std::fs::create_dir(dir.join("data")).expect("source directory");
+        std::fs::write(dir.join("data/source.txt"), b"source").expect("source");
+        std::os::unix::fs::symlink("data/source.txt", dir.join("link.txt")).expect("file link");
+        std::os::unix::fs::symlink("data", dir.join("alias")).expect("directory link");
+        for name in ["link.txt", "alias/source.txt"] {
+            let output = dir.join("backup.tar");
+            let error = write_source_archive(&dir, &[name.into()], &output)
+                .expect_err("do not traverse symbolic links");
+            assert_eq!(error.code, "path_rejected");
+            assert!(!output.exists());
+        }
+        std::fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    #[test]
+    fn source_archive_preserves_bytes_and_rejects_parent_paths() {
+        let dir = regia_test_utils::unique_temp_dir("source-archive");
+        std::fs::create_dir_all(dir.join("source/assets")).expect("source");
+        std::fs::write(dir.join("source/Regia.toml"), "original manifest").expect("manifest");
+        std::fs::write(dir.join("source/assets/data.bin"), [0, 1, 255]).expect("bytes");
+        let path = dir.join("sources.tar");
+        write_source_archive(
+            &dir.join("source"),
+            &["assets/data.bin".into(), "Regia.toml".into()],
+            &path,
+        )
+        .expect("archive");
+        let members = tar::read_members(&path).expect("valid archive");
+        assert_eq!(
+            members.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(),
+            ["Regia.toml", "assets/data.bin"]
+        );
+        assert_eq!(
+            members[0].file_sha256.as_deref(),
+            Some(hash::sha256_hex(b"original manifest").as_str())
+        );
+        assert_eq!(
+            members[1].file_sha256.as_deref(),
+            Some(hash::sha256_hex(&[0, 1, 255]).as_str())
+        );
+        for path in ["../escape", "/absolute", "C:/escape", ".. /escape", "file:stream"] {
+            assert!(
+                write_source_archive(&dir.join("source"), &[path.into()], &dir.join("bad.tar")).is_err(),
+                "{path}"
+            );
+        }
+        assert!(!dir.join("bad.tar").exists());
+        std::fs::remove_dir_all(dir).expect("cleanup");
+    }
+}

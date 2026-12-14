@@ -7,7 +7,7 @@ types.
 
 | Method | Params | Result |
 |---|---|---|
-| `net.status` | — | `{ bridge, endpoints: [{ label, role, state, local_addr, remote_addr, peer_id, tick, tick_rate_hz, peer_count, max_peers, conditioner, conditioner_stats, totals, link, crypto, version_mismatch?, resume_refusals?, quality }], rejections?: { total, dropped, recent: [{ peer, kind, detail, tick }] } }` (`rejections` on a server only: what the replication runtime refused and from whom, spec 120 § 11.2) |
+| `net.status` | — | `{ bridge, endpoints: [{ label, role, state, local_addr, remote_addr, peer_id, tick, tick_rate_hz, peer_count, max_peers, conditioner, conditioner_stats, totals, link, crypto, version_mismatch?, resume_refusals?, quality, spectators?: { connected, max_spectators, delay_ticks, refused_full, held_messages, held_bytes, released, shed, refused } }], rejections?: { total, dropped, recent: [{ peer, kind, detail, tick }] } }` (`rejections` on a server only: what the replication runtime refused and from whom, spec 120 § 11.2) |
 | `net.peers` | `endpoint?` | `{ endpoints: [{ label, role, peers: [{ id, name, role, addr, rtt_ms, jitter_ms, loss_fraction, silent_ms, flagged, missed_input_ticks, grade, interrupted, quality, link, sealed, rebinds, rebinds_refused, path_probes, path_mirrored, path_candidate }] }] }` |
 | `net.quality` | `endpoint?`, `peer?` | `{ limits, endpoints: [{ label, role, grade, interrupted, quality, peers: [{ id, name, grade, interrupted, quality }] }] }`, see [Net quality](net-quality.md) |
 | `net.conditioner_set` | `endpoint?`, `profile?` or `spec?`, `config?` | `{ queued_for, conditioner, conditions }` |
@@ -76,6 +76,11 @@ types.
   which the cap held a new message back). A growing `msgs_capped` names the class a game is flooding.
 - `crypto` (and each peer's `sealed`) is the transport encryption status: see [Net transport encryption](net-crypto.md)
   and `net.crypto`.
+- `spectators` (servers): the spectator slots (`connected`, `max_spectators`), the anti-ghosting delay in server
+  ticks (`delay_ticks`), joins turned away because the spectator slots were full (`refused_full`), what the delay
+  queues hold (`held_messages`, `held_bytes`), and the messages `released`, `shed` (unreliable messages dropped
+  over a spectator's 8 MiB hold) and `refused` (reliable sends refused there as `SendError::Backpressure`). Spectators have their own cap apart from `max_peers` (wire 7,
+  ADR-11576); see [Networking: spectators](../user-guide/networking.md#spectators-wire-7-adr-11576).
 - A lockstep match (`regia_net::lockstep`) has its own method, `net.lockstep`: the input delay, frame lag and input
   timing per seat, desync verdicts and resyncs. See [Net lockstep (agents)](net-lockstep.md).
 - `flagged` means loss or round-trip time is above the server's health policy. Flagged peers are never removed for
@@ -341,3 +346,13 @@ signals behind it); a client's `net.status` endpoint carries `quality` for its l
 client's own reconnect the grade is reported back from `interrupted` (ADR-8889).
 `net.quality` answers the same per endpoint and peer, with the grade limits; [Net quality](net-quality.md) explains each
 signal and how to tell an upload problem from a download problem.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+net.peers {"endpoint": "server"}
+net.status
+```

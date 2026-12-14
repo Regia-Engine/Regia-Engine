@@ -47,8 +47,8 @@ pub const EDITOR_FORMATS: &[EditorFormat] = &[
     EditorFormat {
         name: "editor-layout",
         files: &["/editor_layout.ron", ".editor_layout.ron"],
-        version: 3,
-        migration_sources: &[1, 2],
+        version: 4,
+        migration_sources: &[1, 2, 3],
         fingerprint: "format_version,root,known_panels,floating,instances;tabs,active,rect;filter,folder,columns,locked;Tabs,Split;0:{tabs,active},1:{axis,fraction,first,second};Horizontal,Vertical",
     },
     EditorFormat {
@@ -82,9 +82,9 @@ pub const EDITOR_FORMATS: &[EditorFormat] = &[
     EditorFormat {
         name: "editor-view-state",
         files: &["/editor_view.ron"],
-        version: 1,
-        migration_sources: &[],
-        fingerprint: "format_version,recent_levels,levels,ui_designer;camera,bookmarks,locked,hidden,isolated,locked_layers,guides_2d;target,distance,yaw,pitch,speed,fov_deg;size,safe_area,theme",
+        version: 2,
+        migration_sources: &[1],
+        fingerprint: "format_version,recent_levels,levels,ui_designer;camera,bookmarks,locked,hidden,isolated,locked_layers,guides_2d,panes;target,distance,yaw,pitch,speed,fov_deg;kind,camera;size,safe_area,theme",
     },
     EditorFormat {
         name: "editor-window-state",
@@ -99,6 +99,13 @@ pub const EDITOR_FORMATS: &[EditorFormat] = &[
         version: 1,
         migration_sources: &[],
         fingerprint: "format_version,pins",
+    },
+    EditorFormat {
+        name: "render-layers",
+        files: &["/render_layers.ron"],
+        version: 1,
+        migration_sources: &[],
+        fingerprint: "format_version,layers;bit,name",
     },
     EditorFormat {
         name: "saved-searches",

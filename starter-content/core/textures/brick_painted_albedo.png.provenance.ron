@@ -1,0 +1,15 @@
+(
+    format_version: 1,
+    asset: "textures/brick_painted_albedo.png",
+    origin: Generated(
+        generator: "regia_templates:texgen/brick_painted",
+        seed: 24069,
+        params_hash: "b3:89b81ca5ee7b346305ab157bf1becfdc5779f098640fa39bf0ef401293a9563e",
+    ),
+    license: "CC0-1.0",
+    attribution_required: false,
+    attribution_text: None,
+    copyright_holder: Some("Sphenisca Regia LLC"),
+    created: "2026-12-02",
+    content_hash: "b3:1081caafdd31e3866be12e038c30883e0076ed4b97a26a76883362a842906b64",
+)

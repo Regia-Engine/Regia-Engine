@@ -88,6 +88,17 @@ impl WgpuResources {
 /// window occluded (a locked console, a sleeping display) or gave no texture in time. The UI, the
 /// viewport panes and agent screenshots keep working; nothing is presented (ADR-7335). Before, the
 /// whole frame was skipped and `seeing.screenshot` waited until it timed out (F0006).
+/// Updates `config` to `(width, height)` when both dimensions are non-zero and differ from the
+/// current swapchain size, returning whether the surface must be reconfigured (ADR-13681).
+fn sync_surface_size(config: &mut wgpu::SurfaceConfiguration, width: u32, height: u32) -> bool {
+    if width == 0 || height == 0 || (config.width == width && config.height == height) {
+        return false;
+    }
+    config.width = width;
+    config.height = height;
+    true
+}
+
 fn draws_into_stand_in(acquired: &wgpu::CurrentSurfaceTexture) -> bool {
     matches!(
         acquired,
@@ -228,6 +239,8 @@ fn editor_redraw_due(
 struct EditorState {
     app: AppState,
     window: Option<Arc<Window>>,
+    /// Last main title sent to the OS; some window systems cannot read it back.
+    window_title: String,
     /// The main window's state has not been recorded since it was created (ADR-7753).
     observe_pending: bool,
     wgpu: Option<WgpuResources>,
@@ -245,6 +258,8 @@ struct EditorState {
     /// The editor's GPU device (instance, adapter, device, queue): the play window's surface is
     /// made on it.
     render_device: Option<regia_render::RenderDevice>,
+    /// Blurs the frame behind the main window's overlays (`appearance.overlay_blur`, ADR-12879).
+    overlay_blur: regia_editor::overlay_backdrop::BackdropBlur,
     /// The separate play window's state machine (`regia_editor::play_window`, ADR-7272).
     play_window: PlayWindow,
     /// The play window's OS window, surface and blit while it is open.
@@ -530,6 +545,7 @@ impl EditorState {
         Self {
             app,
             window: None,
+            window_title: String::new(),
             observe_pending: false,
             wgpu: None,
             egui_ctx,
@@ -538,6 +554,7 @@ impl EditorState {
             settle_until: None,
             egui_wake,
             render_device: None,
+            overlay_blur: regia_editor::overlay_backdrop::BackdropBlur::default(),
             play_window: PlayWindow::default(),
             play_gpu: None,
             play_modifiers: winit::keyboard::ModifiersState::empty(),
@@ -712,18 +729,54 @@ impl EditorState {
         self.play_window.presented(self.app.app.world_mut());
     }
 
+    /// Docks a floated panel OS window back into the main dock, or closes a pinned Inspector OS
+    /// window (the action of its close button and Cmd+W while focused, ADR-13682).
+    fn close_os_window_viewport(&mut self, viewport: egui::ViewportId) {
+        if let Some(serial) = self.app.shell.os_window_serial(viewport) {
+            regia_editor::os_windows::OsWindowRequests::push(
+                self.app.app.world_mut(),
+                regia_editor::os_windows::OsWindowRequest::DockWindow(serial),
+            );
+        } else {
+            // A pinned Inspector's OS window: closing it closes the pinned Inspector.
+            regia_editor::inspector::pinned::close_os_viewport(self.app.app.world_mut(), viewport);
+        }
+    }
+
     /// Runs the standard app actions the frame queued (Cmd+Q, Cmd+W, Cmd+H, Cmd+M and the native
-    /// menu bar's app menu; ADR-10152). Quit and Close go through the close request, so unsaved
-    /// changes ask first; Hide and Hide Others are macOS window-system calls.
+    /// menu bar's app menu; ADR-10152, ADR-13682). Quit goes through the close request so unsaved
+    /// changes ask first; CloseWindow closes a focused floated OS window instead of the whole
+    /// editor; Hide and Hide Others are macOS window-system calls.
     fn run_app_actions(&mut self, event_loop: &ActiveEventLoop) {
-        use regia_editor::os_input::{AppAction, AppActionRequests};
+        use regia_editor::os_input::{AppAction, AppActionRequests, OsWindowCloseRequests};
         #[cfg(not(target_os = "macos"))]
         let _ = event_loop;
+        for viewport in OsWindowCloseRequests::take(self.app.app.world_mut()) {
+            self.close_os_window_viewport(viewport);
+        }
         for action in AppActionRequests::take(self.app.app.world_mut()) {
             match action {
-                AppAction::Quit | AppAction::CloseWindow => self.app.request_close(),
+                AppAction::Quit => self.app.request_close(),
+                AppAction::CloseWindow => {
+                    if let Some(viewport) = self
+                        .os_windows
+                        .iter()
+                        .find(|w| w.window.has_focus())
+                        .map(|w| w.viewport)
+                    {
+                        self.close_os_window_viewport(viewport);
+                    } else {
+                        self.app.request_close();
+                    }
+                }
                 AppAction::Minimize => {
-                    if let Some(window) = &self.window {
+                    if let Some(window) = self
+                        .os_windows
+                        .iter()
+                        .find(|w| w.window.has_focus())
+                        .map(|w| &w.window)
+                        .or(self.window.as_ref())
+                    {
                         window.set_minimized(true);
                     }
                 }
@@ -752,12 +805,13 @@ impl EditorState {
         // (`class = "^(regia\..*)$"`), so the editor always lands on the dedicated dev workspace,
         // never the active one, and equals the desktop entry's name, so docks show its icon
         // (ADR-20000). The window and taskbar icon come from the editor's icon set.
+        self.window_title = regia_editor::window_session::main_title(self.app.app.world_mut());
         let mut attributes = regia_editor::app_icon::with_app_identity(
-            Window::default_attributes().with_title("Regia Engine Editor"),
+            Window::default_attributes().with_title(&self.window_title),
         );
         // The project's saved window state (ADR-7753): monitor, size, position, full screen; a
         // monitor that is gone falls back to the primary display.
-        if let Some((placement, monitors)) = saved_placement(event_loop, &self.app) {
+        if let Some((placement, monitors)) = saved_placement(event_loop, &mut self.app) {
             attributes = attributes
                 .with_inner_size(winit::dpi::PhysicalSize::new(placement.size.0, placement.size.1))
                 .with_maximized(placement.maximized);
@@ -1042,10 +1096,14 @@ impl EditorState {
         // Every path out of this scope must put the resources back; the inner function returns
         // `Result<(), ()>` only so `?` cannot skip the restore below.
         let _ = (|| -> Result<(), ()> {
-            // The current surface texture is the frame's source of truth for the window size:
-            // wgpu auto-resizes the surface to the window, so the texture — not the stale
-            // creation-time config — tells egui how big the screen is (round-2 fix for panels
-            // covering only part of tall/resized windows).
+            // Wayland WSI does not report `Outdated` when the compositor resizes the window, so
+            // ensure the swapchain matches the current inner size before acquiring (ADR-13681).
+            if let Some(window) = &self.window {
+                let size = window.inner_size();
+                if sync_surface_size(&mut wgpu.config, size.width, size.height) {
+                    wgpu.surface.configure(&wgpu.device, &wgpu.config);
+                }
+            }
             let acquired = wgpu.surface.get_current_texture();
             self.occluded = draws_into_stand_in(&acquired);
             let (target, output) = match acquired {
@@ -1056,8 +1114,10 @@ impl EditorState {
                 wgpu::CurrentSurfaceTexture::Outdated => {
                     if let Some(window) = &self.window {
                         let size = window.inner_size();
-                        wgpu.config.width = size.width.max(1);
-                        wgpu.config.height = size.height.max(1);
+                        if size.width > 0 && size.height > 0 {
+                            wgpu.config.width = size.width;
+                            wgpu.config.height = size.height;
+                        }
                     }
                     wgpu.surface.configure(&wgpu.device, &wgpu.config);
                     return Ok(());
@@ -1066,8 +1126,6 @@ impl EditorState {
             };
             let width = target.width();
             let height = target.height();
-            // Bookkeeping only: wgpu auto-resizes the surface with the window, so the config
-            // just records what the surface already is (used when re-establishing after loss).
             wgpu.config.width = width;
             wgpu.config.height = height;
 
@@ -1094,6 +1152,15 @@ impl EditorState {
                     world.insert_resource(scale);
                 }
             }
+
+            // The overlay backdrop blur copies the target, so it needs a single-sample COPY_SRC
+            // texture and the GPU device (ADR-12879); without them overlays keep opaque fills.
+            regia_editor::overlay_backdrop::set_supported(
+                &self.egui_ctx,
+                self.render_device.is_some()
+                    && target.usage().contains(wgpu::TextureUsages::COPY_SRC)
+                    && target.sample_count() == 1,
+            );
 
             // Phase 1: the editor UI over the edit world (and, while playing, the play world).
             // The requests of this pass (and egui's own follow-up frame) record the next wake.
@@ -1132,6 +1199,14 @@ impl EditorState {
                 output
             };
 
+            if let Some(window) = &self.window {
+                let title = regia_editor::window_session::main_title(self.app.app.world_mut());
+                if self.window_title != title {
+                    window.set_title(&title);
+                    self.window_title = title;
+                }
+            }
+
             // Snapshot only the root pass; floated windows paint their own passes below.
             let viewport_painted = regia_editor::last_viewport_frame::take_presentation(&self.egui_ctx);
 
@@ -1146,7 +1221,14 @@ impl EditorState {
 
             // Handle platform output.
             if let (Some(window), Some(egui_winit)) = (&self.window, &mut self.egui_winit) {
+                let ime = egui_output.platform_output.ime;
+                let pixels_per_point = egui_output.pixels_per_point;
                 egui_winit.handle_platform_output(window, egui_output.platform_output.clone());
+                // The window integration anchors the candidate window on the whole field.
+                // Place it on the caret instead (ADR-13934).
+                if let Some(ime) = ime {
+                    place_ime_candidate(window, pixels_per_point, &ime);
+                }
             }
             // Each OS window's pass, before any texture is applied or freed (ADR-7821).
             let os_frames = self.run_os_window_passes();
@@ -1202,20 +1284,6 @@ impl EditorState {
 
             let view = target.create_view(&wgpu::TextureViewDescriptor::default());
 
-            let mut encoder = wgpu
-                .device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("egui encoder"),
-                });
-
-            wgpu.egui_renderer.update_buffers(
-                &wgpu.device,
-                &wgpu.queue,
-                &mut encoder,
-                &paint_jobs,
-                &screen_descriptor,
-            );
-
             // Agent screenshot requests are served from this present: copy the frame out before
             // presenting, read it back, hand it to the callbacks (specs/23 § 3.4).
             let callbacks = {
@@ -1241,69 +1309,116 @@ impl EditorState {
                     usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
                     mapped_at_creation: false,
                 });
-                // The copy itself is encoded after the render pass below, so it captures the
+                // The copy itself is encoded after the last render pass below, so it captures the
                 // finished frame (commands in one encoder run in order).
                 readbacks.push((buffer, width, height, padded_row));
             }
 
-            // The render pass borrows encoder; forget the lifetime for egui's 'static
-            // requirement, then drop the pass before encoder.finish().
-            {
-                let mut rp = encoder
-                    .begin_render_pass(&wgpu::RenderPassDescriptor {
-                        label: Some("egui render pass"),
-                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                            view: &view,
-                            resolve_target: None,
-                            ops: wgpu::Operations {
-                                load: wgpu::LoadOp::Clear(wgpu::Color {
-                                    r: 0.02,
-                                    g: 0.02,
-                                    b: 0.025,
-                                    a: 1.0,
-                                }),
-                                store: wgpu::StoreOp::Store,
-                            },
-                            depth_slice: None,
-                        })],
-                        depth_stencil_attachment: None,
-                        occlusion_query_set: None,
-                        timestamp_writes: None,
-                        multiview_mask: None,
-                    })
-                    .forget_lifetime();
+            // The paint list cut at the overlays that blur what is behind them (ADR-12879): one
+            // segment, the whole list, when the blur is off. Each segment is its own submit: egui's
+            // renderer holds one frame's vertex buffers, and a blur reads what the earlier
+            // segments drew.
+            let segments = regia_editor::overlay_backdrop::split_at_backdrops(paint_jobs);
+            let last_segment = segments.len().saturating_sub(1);
+            let mut backdrops_drawn = 0;
+            for (index, segment) in segments.into_iter().enumerate() {
+                let mut encoder = wgpu
+                    .device
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("egui encoder"),
+                    });
+                if !segment.backdrops.is_empty()
+                    && let Some(device) = self.render_device.as_ref()
+                {
+                    let quads = regia_editor::overlay_backdrop::backdrop_quads(
+                        &segment.backdrops,
+                        egui_output.pixels_per_point,
+                    );
+                    backdrops_drawn += self
+                        .overlay_blur
+                        .draw(device, &mut encoder, &target, &view, quads);
+                }
 
-                wgpu.egui_renderer
-                    .render(&mut rp, &paint_jobs, &screen_descriptor);
-            }
-
-            // The frame is drawn: encode the screenshot copies now (after the pass, before
-            // submit) so they capture the finished pixels.
-            for (buffer, width, height, padded_row) in &readbacks {
-                encoder.copy_texture_to_buffer(
-                    wgpu::TexelCopyTextureInfo {
-                        texture: &target,
-                        mip_level: 0,
-                        origin: wgpu::Origin3d::ZERO,
-                        aspect: wgpu::TextureAspect::All,
-                    },
-                    wgpu::TexelCopyBufferInfo {
-                        buffer,
-                        layout: wgpu::TexelCopyBufferLayout {
-                            offset: 0,
-                            bytes_per_row: Some(*padded_row),
-                            rows_per_image: Some(*height),
-                        },
-                    },
-                    wgpu::Extent3d {
-                        width: *width,
-                        height: *height,
-                        depth_or_array_layers: 1,
-                    },
+                wgpu.egui_renderer.update_buffers(
+                    &wgpu.device,
+                    &wgpu.queue,
+                    &mut encoder,
+                    &segment.jobs,
+                    &screen_descriptor,
                 );
-            }
 
-            wgpu.queue.submit([encoder.finish()]);
+                // The render pass borrows encoder; forget the lifetime for egui's 'static
+                // requirement, then drop the pass before encoder.finish().
+                {
+                    let load = if index == 0 {
+                        wgpu::LoadOp::Clear(wgpu::Color {
+                            r: 0.02,
+                            g: 0.02,
+                            b: 0.025,
+                            a: 1.0,
+                        })
+                    } else {
+                        wgpu::LoadOp::Load
+                    };
+                    let mut rp = encoder
+                        .begin_render_pass(&wgpu::RenderPassDescriptor {
+                            label: Some("egui render pass"),
+                            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                view: &view,
+                                resolve_target: None,
+                                ops: wgpu::Operations {
+                                    load,
+                                    store: wgpu::StoreOp::Store,
+                                },
+                                depth_slice: None,
+                            })],
+                            depth_stencil_attachment: None,
+                            occlusion_query_set: None,
+                            timestamp_writes: None,
+                            multiview_mask: None,
+                        })
+                        .forget_lifetime();
+
+                    wgpu.egui_renderer
+                        .render(&mut rp, &segment.jobs, &screen_descriptor);
+                }
+
+                // The frame is drawn: encode the screenshot copies now (after the last pass,
+                // before submit) so they capture the finished pixels.
+                if index == last_segment {
+                    for (buffer, width, height, padded_row) in &readbacks {
+                        encoder.copy_texture_to_buffer(
+                            wgpu::TexelCopyTextureInfo {
+                                texture: &target,
+                                mip_level: 0,
+                                origin: wgpu::Origin3d::ZERO,
+                                aspect: wgpu::TextureAspect::All,
+                            },
+                            wgpu::TexelCopyBufferInfo {
+                                buffer,
+                                layout: wgpu::TexelCopyBufferLayout {
+                                    offset: 0,
+                                    bytes_per_row: Some(*padded_row),
+                                    rows_per_image: Some(*height),
+                                },
+                            },
+                            wgpu::Extent3d {
+                                width: *width,
+                                height: *height,
+                                depth_or_array_layers: 1,
+                            },
+                        );
+                    }
+                }
+
+                wgpu.queue.submit([encoder.finish()]);
+            }
+            self.overlay_blur.end_frame(backdrops_drawn > 0);
+            regia_editor::overlay_backdrop::record_drawn(
+                &self.egui_ctx,
+                self.app.app.world_mut(),
+                backdrops_drawn,
+            );
             if let Some(output) = output {
                 wgpu.queue.present(output);
                 regia_render::boot::mark(regia_render::BootMark::FirstPresent);
@@ -1351,6 +1466,9 @@ fn carried_release(device_id: DeviceId) -> WindowEvent {
     }
 }
 
+/// How many frames pass between refreshes of the monitor list the OS windows' placement reads.
+const MONITOR_REFRESH_FRAMES: u64 = 120;
+
 /// The monitors' rectangles `(x, y, width, height)`, physical pixels.
 fn os_monitor_rects(event_loop: &ActiveEventLoop) -> Vec<[i32; 4]> {
     event_loop
@@ -1377,8 +1495,16 @@ struct OsWindowGpu {
     egui_winit: egui_winit::State,
     viewport: egui::ViewportId,
     title: Option<String>,
+    /// The desktop position (points) the window was last opened or moved at, from its builder.
+    position: Option<egui::Pos2>,
+    /// The inner size (points) the window was last opened or resized at, from its builder.
+    size: Option<egui::Vec2>,
     /// The pointer over this window, window pixels.
     cursor: Option<[f64; 2]>,
+    /// macOS Control+click → secondary click and Backspace → Delete outside text fields (ADR-13682).
+    mac_remap: regia_editor::os_input::MacEventRemap,
+    /// Whether this child viewport wanted keyboard input at the end of its last `run_ui` pass.
+    text_focused: bool,
 }
 
 impl OsWindowGpu {
@@ -1426,7 +1552,11 @@ impl OsWindowGpu {
             egui_winit,
             viewport,
             title: builder.title.clone(),
+            position: builder.position,
+            size: builder.inner_size,
             cursor: None,
+            mac_remap: regia_editor::os_input::MacEventRemap::default(),
+            text_focused: false,
         })
     }
 
@@ -1452,6 +1582,19 @@ impl EditorState {
     /// Opens a window for every child viewport the last root pass listed and closes the rest. A
     /// restored window whose monitor is gone, or one that cannot open, docks back instead.
     fn sync_os_windows(&mut self, event_loop: &ActiveEventLoop) {
+        let _span = tracing::trace_span!(target: "regia_editor", "os_window_sync").entered();
+        // Monitors come and go while the editor runs: the pinned Inspectors' placement reads this
+        // list to bring a window whose monitor is gone back onto one, so it is refreshed about
+        // every two seconds instead of only at start.
+        if self.app.frame_count.is_multiple_of(MONITOR_REFRESH_FRAMES) {
+            let monitors = os_monitor_rects(event_loop);
+            let world = self.app.app.world_mut();
+            if let Some(mut support) = world.get_resource_mut::<regia_editor::os_windows::OsWindowSupport>()
+                && support.monitors != monitors
+            {
+                support.monitors = monitors;
+            }
+        }
         let wanted = std::mem::take(&mut self.os_viewports);
         self.os_windows
             .retain(|window| wanted.iter().any(|(id, _)| *id == window.viewport));
@@ -1470,6 +1613,31 @@ impl EditorState {
                         open.window.set_title(title);
                     }
                     open.title = builder.title.clone();
+                }
+                // A pinned Inspector's window keeps one announced rectangle while it is open and
+                // changes it only to move the window (back onto a monitor, or an agent `rect`);
+                // floated panels re-announce where the user dragged them, so only pinned windows
+                // follow a changed position or size.
+                if (builder.position != open.position || builder.inner_size != open.size)
+                    && regia_editor::inspector::pinned::entity_of_viewport(self.app.app.world(), *id)
+                        .is_some()
+                {
+                    let ppp = egui_winit::pixels_per_point(&self.egui_ctx, &open.window);
+                    if builder.position != open.position
+                        && let Some(pos) = builder.position
+                    {
+                        open.window
+                            .set_outer_position(winit::dpi::PhysicalPosition::new(ppp * pos.x, ppp * pos.y));
+                    }
+                    if builder.inner_size != open.size
+                        && let Some(size) = builder.inner_size
+                    {
+                        let _ = open
+                            .window
+                            .request_inner_size(winit::dpi::PhysicalSize::new(ppp * size.x, ppp * size.y));
+                    }
+                    open.position = builder.position;
+                    open.size = builder.inner_size;
                 }
                 continue;
             }
@@ -1504,8 +1672,21 @@ impl EditorState {
                             self.app.app.world_mut(),
                             regia_editor::os_windows::OsWindowRequest::DockWindow(serial),
                         );
+                        self.app.shell.set_toast(format!("{err}: the panels docked back"));
+                    } else if let Some(entity) =
+                        regia_editor::inspector::pinned::entity_of_viewport(self.app.app.world(), *id)
+                    {
+                        regia_editor::inspector::pinned::set_os_window(
+                            self.app.app.world_mut(),
+                            entity,
+                            false,
+                        );
+                        self.app
+                            .shell
+                            .set_toast(format!("{err}: pinned Inspector moved into the editor window"));
+                    } else {
+                        self.app.shell.set_toast(format!("{err}: the panels docked back"));
                     }
-                    self.app.shell.set_toast(format!("{err}: the panels docked back"));
                 }
             }
         }
@@ -1551,6 +1732,12 @@ impl EditorState {
             let size = [texture.texture.width(), texture.texture.height()];
             let ppp = egui_winit::pixels_per_point(egui_ctx, &window.window);
             let mut raw = window.egui_winit.take_egui_input(&window.window);
+            // macOS: Control+click is a secondary click and ⌫ deletes outside text fields (ADR-13682).
+            window.mac_remap.apply(
+                &mut raw.events,
+                regia_editor::os_input::KeyOs::host(),
+                window.text_focused,
+            );
             let info = raw.viewports.entry(window.viewport).or_default();
             info.parent = Some(egui::ViewportId::ROOT);
             egui_winit::update_viewport_info(info, egui_ctx, &window.window, false);
@@ -1567,14 +1754,22 @@ impl EditorState {
             let world = edit.world_mut();
             let mut play = pie.as_mut().map(|session| session.app.world_mut());
             let viewport = window.viewport;
+            let mut text_focused = false;
             let mut output = egui_ctx.run_ui(raw, |ui| {
                 regia_editor::last_viewport_frame::begin_presentation(egui_ctx);
                 shell.os_window_ui(ui, viewport, world, play.as_deref_mut());
+                text_focused = ui.ctx().egui_wants_keyboard_input();
             });
+            window.text_focused = text_focused;
             let viewport_painted = regia_editor::last_viewport_frame::take_presentation(egui_ctx);
+            let ime = output.platform_output.ime;
+            let pixels_per_point = output.pixels_per_point;
             window
                 .egui_winit
                 .handle_platform_output(&window.window, std::mem::take(&mut output.platform_output));
+            if let Some(ime) = ime {
+                place_ime_candidate(&window.window, pixels_per_point, &ime);
+            }
             frames.push(OsFrame {
                 at,
                 viewport_painted,
@@ -1651,7 +1846,8 @@ impl EditorState {
     }
 
     /// One event of a floated panel's OS window: input goes to its egui state (with the drop carry
-    /// between windows), the close button docks its panels back, and the main frame redraws.
+    /// between windows), the close button docks its panels back (or closes a pinned Inspector),
+    /// and the main frame redraws.
     fn on_os_window_event(&mut self, at: usize, event: &WindowEvent) {
         let frame = self.app.frame_count;
         let Some(window) = self.os_windows.get_mut(at) else {
@@ -1660,12 +1856,8 @@ impl EditorState {
         let key = window.key();
         match event {
             WindowEvent::CloseRequested => {
-                if let Some(serial) = self.app.shell.os_window_serial(window.viewport) {
-                    regia_editor::os_windows::OsWindowRequests::push(
-                        self.app.app.world_mut(),
-                        regia_editor::os_windows::OsWindowRequest::DockWindow(serial),
-                    );
-                }
+                let viewport = window.viewport;
+                self.close_os_window_viewport(viewport);
             }
             WindowEvent::Resized(size) => {
                 if let Some(device) = self.render_device.as_ref() {
@@ -2011,6 +2203,7 @@ impl ApplicationHandler<Wake> for EditorState {
         regia_render::pipeline_cache::uninstall();
         // The last viewport frame (the exit thumbnail's source) holds a target on the device.
         regia_editor::last_viewport_frame::clear(self.app.app.world_mut());
+        self.overlay_blur = regia_editor::overlay_backdrop::BackdropBlur::default();
         self.play_gpu = None;
         // Floated panels' windows: each surface drops before its window (field order).
         self.os_windows.clear();
@@ -2163,6 +2356,7 @@ impl ApplicationHandler<Wake> for EditorState {
                 match regia_editor::workspaces::escape_action_full(
                     self.app.pie.is_some(),
                     regia_editor::drawers::drawer_open(self.app.app.world())
+                        || regia_editor::first_hour_guide::wants_escape(self.app.app.world())
                         || self.egui_ctx.egui_wants_keyboard_input(),
                     regia_editor::workspaces::fullscreen_in(self.app.app.world()),
                 ) {
@@ -2269,6 +2463,10 @@ impl ApplicationHandler<Wake> for EditorState {
                 regia_editor::pie_net::step_frame(self.app.app.world_mut(), paused);
                 regia_editor::abilities_panel::pump(self.app.app.world_mut(), self.app.pie.as_mut());
                 regia_editor::audio_mixer_panel::pump(self.app.app.world_mut(), self.app.pie.as_mut());
+                regia_editor::vfx_editor::debug::pump(
+                    self.app.app.world_mut(),
+                    self.app.pie.as_mut().map(|s| s.app.world_mut()),
+                );
                 regia_editor::xr_simulator::pump(self.app.app.world_mut(), self.app.pie.as_mut());
                 regia_editor::tests_panel::pump(self.app.app.world_mut(), self.app.pie.as_mut());
                 regia_editor::state_tree_panel::pump(self.app.app.world_mut(), self.app.pie.as_mut());
@@ -2352,9 +2550,14 @@ impl ApplicationHandler<Wake> for EditorState {
                     event_loop.exit();
                 }
             }
-            WindowEvent::Resized(_) => {
-                // The next frame re-syncs egui's screen to the new surface size; ask for it
-                // now so the window never shows a stale layout (round-2 fix).
+            WindowEvent::Resized(size) => {
+                // Reconfigure the main swapchain immediately so compositors that never signal
+                // `Outdated` (Wayland WSI) follow the window's inner size (ADR-13681).
+                if let Some(wgpu) = &mut self.wgpu
+                    && sync_surface_size(&mut wgpu.config, size.width, size.height)
+                {
+                    wgpu.surface.configure(&wgpu.device, &wgpu.config);
+                }
                 if let Some(window) = &self.window {
                     window.request_redraw();
                     observe_main_window(window, self.app.app.world_mut());
@@ -2494,6 +2697,12 @@ fn parse_args() -> Args {
             i += 2;
             continue;
         }
+        // `--editor-language <tag>` is read by `EditorLanguageHints::from_process`; its value is
+        // not a launcher path.
+        if args[i] == regia_editor::l10n::runtime::LANGUAGE_FLAG {
+            i += 2;
+            continue;
+        }
         if args[i] == "--game" && i + 1 < args.len() {
             game = Some(args[i + 1].clone());
             i += 2;
@@ -2530,10 +2739,14 @@ fn edit_app(
     project: Option<&std::path::Path>,
     spacemouse_waker: Option<regia_editor::spacemouse::SpaceMouseWaker>,
     safe_mode: regia_editor::safe_mode::SafeMode,
+    previous_unclean: bool,
 ) -> (App, Entity) {
     let mut app = App::new();
     let safe = safe_mode.enabled;
     app.insert_resource(safe_mode);
+    app.insert_resource(regia_editor::window_session::PreviousSession {
+        unclean: previous_unclean,
+    });
     app.add_plugins(MinimalPlugins);
     // The editor has a minimal app rather than DefaultPlugins. Share the logging profiler
     // with both the Profiler panel and the existing profiler.* agent methods.
@@ -2585,6 +2798,11 @@ fn edit_app(
         write: regia_asset_pipeline::plant_export::host_write,
         load_mesh: regia_asset_pipeline::plant_export::host_load_mesh,
     });
+    // `foliage.auto_rig` and `foliage.adopt` rig and cook through the asset pipeline (spec 141, ADR-10995).
+    app.insert_resource(regia_agent::FoliageRigHook {
+        auto_rig: regia_asset_pipeline::plant_dynamics::host::auto_rig_answer,
+        adopt: regia_asset_pipeline::plant_dynamics::host::adopt_answer,
+    });
     // `import.gltf` and `import.obj` in `fuzz.targets` (ADR-2084).
     regia_editor::import_fuzz::install(app.world_mut());
     // `editor.prefs`, `editor.keymap`, `editor.layout` (ADR-2321).
@@ -2597,6 +2815,11 @@ fn edit_app(
         .insert_resource(regia_editor::editor_prefs::EditorConfigPaths::user());
     regia_editor::editor_prefs::load_prefs(app.world_mut());
     regia_editor::editor_keymap::load_keymap(app.world_mut());
+    // The start-up language hints (spec 126 § 7.4): flag, environment, operating system.
+    app.world_mut()
+        .insert_resource(regia_editor::l10n::EditorLanguageHints::from_process(
+            &std::env::args().collect::<Vec<_>>(),
+        ));
     // Extensions: `editor` audience, dynamic libraries behind the ABI stamp (specs/57).
     if !safe {
         app.add_plugins(regia_editor::extension::EditorExtensionPlugin {
@@ -2665,18 +2888,22 @@ fn edit_app(
         .resource_mut::<regia_framework::camera::director::CameraHooks>()
         .accept_any_name();
     // `--project` opens the folder and, when Regia.toml names one, the startup level.
-    // A missing manifest keeps the empty project inserted above (the browser can replace it).
+    // A refused or unconfirmed startup project leaves the project browser visible.
     if let Some(project) = project {
-        match regia_editor::project::open_project(app.world_mut(), project) {
+        let opened = match regia_editor::project_upgrade::open_initial_project(app.world_mut(), project) {
             Ok(opened) => {
                 if let Some(warning) = opened.warning {
                     tracing::warn!(target: "regia_editor", "{warning}");
                 }
+                true
             }
-            Err(err) => tracing::warn!(target: "regia_editor", "did not open project: {err}"),
-        }
+            Err(err) => {
+                tracing::warn!(target: "regia_editor", "did not open project: {err}");
+                false
+            }
+        };
         // The project's Lua mods (ADR-3356): declarations for the inspector, hot reload on save.
-        if !safe {
+        if !safe && opened {
             regia_editor::lua_mods::load_project_mods(app.world_mut(), project);
         }
     }
@@ -2708,6 +2935,8 @@ fn edit_app(
     app.add_systems(Last, regia_editor::save_validation::tick_save_validation_system);
     // Editor worker jobs end on the editor thread: Import settings Apply, navigation preview (ADR-7664).
     app.add_systems(Last, regia_editor::editor_jobs::tick_system);
+    // Level audio heard from a viewport pane's camera in edit mode (ADR-12904).
+    app.add_systems(Last, regia_editor::viewport_audio::tick);
     // Revision-control status: a background `git status` when a change notification moved its key (ADR-7837).
     app.add_systems(Last, regia_editor::vcs::tick_vcs_status_system);
 
@@ -2734,12 +2963,25 @@ fn main() {
     // Before the window: the same panic hook games use, aimed at this editor's log folder.
     regia_editor::crash_reports::install(regia_editor::crash_reports::default_log_dir());
 
-    let (startup, repeated_failure) = match regia_editor::safe_mode::StartupAttempt::begin(
-        &regia_editor::editor_prefs::user_config_dir(),
-    ) {
-        Ok((attempt, repeated)) => (Some(attempt), repeated && !args.normal_mode),
+    let config_dir = regia_editor::editor_prefs::user_config_dir();
+    let (startup, repeated_failure) = match regia_editor::safe_mode::StartupAttempt::begin(&config_dir) {
+        Ok((attempt, repeated)) => (
+            Some(attempt),
+            regia_editor::safe_mode::resolve_startup_safe_mode(
+                &config_dir,
+                args.safe_mode,
+                args.normal_mode,
+                repeated,
+            ),
+        ),
         Err(error) => {
             tracing::warn!(target: "regia_editor", %error, "startup attempt tracking unavailable");
+            if args.safe_mode {
+                tracing::info!(
+                    target: "regia_editor",
+                    "starting in safe mode (--safe-mode; agent listener disabled)"
+                );
+            }
             (None, false)
         }
     };
@@ -2783,6 +3025,9 @@ fn main() {
         project,
         Some(waker),
         regia_editor::safe_mode::SafeMode::new(args.safe_mode, repeated_failure),
+        startup
+            .as_ref()
+            .is_some_and(regia_editor::safe_mode::StartupAttempt::previous_unclean),
     );
     if let Some(startup) = startup {
         app.insert_resource(startup);
@@ -2804,7 +3049,11 @@ fn main() {
         }
     }
 
-    let mut shell = EditorShell::new(None, project.map(std::path::Path::to_path_buf));
+    let opened_root = app
+        .world()
+        .get_resource::<regia_editor::agent_ext::EditorProject>()
+        .and_then(|project| project.root.clone());
+    let mut shell = EditorShell::new(None, opened_root);
     shell.set_pending_reports(regia_editor::crash_reports::list());
     let mut app_state = AppState {
         shell,
@@ -2859,6 +3108,10 @@ fn main() {
     });
 }
 
+/// The headless exit status when the `--project` given at startup did not open (it needs an
+/// upgrade, needs a newer engine, or was refused).
+const HEADLESS_PROJECT_REFUSED: i32 = 2;
+
 /// `--headless` (ADR-2412): the edit world and the agent server without a window or an event
 /// loop, until `agent.shutdown`, `quit.request` or a signal. Returns the exit status; the app, its
 /// renderers and the game host are dropped before it returns, so the caller can wait for the GPU
@@ -2872,7 +3125,29 @@ fn run_headless(
         project,
         None,
         regia_editor::safe_mode::SafeMode::new(args.safe_mode, false),
+        startup
+            .as_ref()
+            .is_some_and(regia_editor::safe_mode::StartupAttempt::previous_unclean),
     );
+    // No dialog can confirm an upgrade or show a refusal here: a `--project` that did not open
+    // ends the run before the ready line instead of serving an empty editor with status 0.
+    if project.is_some()
+        && let Some(refusal) = regia_editor::project_upgrade::startup_refusal(app.world()).map(str::to_owned)
+    {
+        eprintln!(
+            "regia-editor: --project did not open: {refusal}; run `regia upgrade-project` or open it in the windowed editor"
+        );
+        // The agent server already listens: withdraw its advertisement so clients find no app
+        // instead of a refused connection (as a headless exit does, ADR-5131).
+        if let Some(endpoint) = app.world().get_resource::<regia_agent::AgentEndpoint>() {
+            regia_agent::endpoint::remove_if_advertising(&endpoint.dir, &endpoint.url);
+            regia_agent::endpoint::remove_socket_if_ours(&endpoint.dir);
+        }
+        drop(app);
+        // A deliberate refusal is not a crashed startup: it must not count toward safe mode.
+        regia_editor::safe_mode::clean_exit(startup);
+        return HEADLESS_PROJECT_REFUSED;
+    }
     regia_editor::headless::prepare(app.world_mut(), !args.no_gpu);
     let mut host = None;
     if !args.safe_mode
@@ -2917,19 +3192,31 @@ type UnusedProxy = EventLoopProxy<Wake>;
 /// The open project's saved window placement and the monitors it indexes (ADR-7753).
 fn saved_placement(
     event_loop: &ActiveEventLoop,
-    app: &AppState,
+    app: &mut AppState,
 ) -> Option<(
     regia_editor::window_state::Placement,
     Vec<winit::monitor::MonitorHandle>,
 )> {
-    let root = app.shell.project_root()?;
-    let config = app
+    let root = app.shell.project_root();
+    let saved = app
         .app
         .world()
-        .get_resource::<regia_editor::editor_prefs::EditorConfigPaths>()?
-        .dir
-        .clone()?;
-    let record = regia_editor::window_state::read_record(&config, &root)?;
+        .get_resource::<regia_editor::editor_prefs::EditorConfigPaths>()
+        .and_then(|paths| paths.dir.as_deref())
+        .and_then(|config| regia_editor::window_state::read_record(config, root.as_deref()?));
+    let override_requested = app.app.world().get_resource::<regia_editor::editor_prefs::EditorPreferences>()
+        .and_then(|prefs| prefs.get("window.start_monitor"))
+        .is_some_and(|value| matches!(value, regia_editor::editor_prefs::PrefValue::Text(value) if value != "last_used"));
+    let restore = saved.is_some() || override_requested;
+    let record = saved.unwrap_or(regia_editor::window_state::WindowRecord {
+        monitor: None,
+        position: None,
+        size: (1600, 900),
+        fullscreen: false,
+        maximized: false,
+        level: None,
+        asset_tabs: Vec::new(),
+    });
     let monitors: Vec<winit::monitor::MonitorHandle> = event_loop.available_monitors().collect();
     let primary = event_loop.primary_monitor();
     let infos: Vec<regia_editor::window_state::MonitorInfo> = monitors
@@ -2941,7 +3228,11 @@ fn saved_placement(
             primary: primary.as_ref() == Some(m),
         })
         .collect();
-    Some((regia_editor::window_state::place(&record, &infos), monitors))
+    let placement = regia_editor::window_session::preferred_placement(app.app.world(), &record, &infos);
+    app.app
+        .world_mut()
+        .insert_resource(regia_editor::window_session::AvailableMonitors { monitors: infos });
+    restore.then_some((placement, monitors))
 }
 
 /// Records the main window's monitor, position, size and full-screen state for the exit's window
@@ -3191,6 +3482,36 @@ mod tests {
         ));
     }
 
+    /// ADR-13681: main-window resize updates the swapchain configuration for non-zero size
+    /// changes and skips zero-sized (minimized) or unchanged events.
+    #[test]
+    fn main_surface_resize_reconfigures_only_for_nonzero_size_changes() {
+        let mut config = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format: wgpu::TextureFormat::Bgra8UnormSrgb,
+            color_space: wgpu::SurfaceColorSpace::Auto,
+            width: 800,
+            height: 600,
+            present_mode: wgpu::PresentMode::AutoVsync,
+            desired_maximum_frame_latency: 2,
+            alpha_mode: wgpu::CompositeAlphaMode::Auto,
+            view_formats: vec![],
+        };
+        assert!(!super::sync_surface_size(&mut config, 800, 600), "same size");
+        assert!(!super::sync_surface_size(&mut config, 0, 600), "minimized width");
+        assert!(!super::sync_surface_size(&mut config, 800, 0), "minimized height");
+        assert_eq!((config.width, config.height), (800, 600));
+        assert!(
+            super::sync_surface_size(&mut config, 2560, 1440),
+            "new non-zero size reconfigures"
+        );
+        assert_eq!((config.width, config.height), (2560, 1440));
+        assert!(
+            !super::sync_surface_size(&mut config, 2560, 1440),
+            "subsequent frame at same size does not reconfigure"
+        );
+    }
+
     #[test]
     fn an_occluded_editor_redraws_at_the_keep_alive_rate_even_in_realtime() {
         use std::time::Duration;
@@ -3218,6 +3539,16 @@ mod tests {
     }
 }
 
+/// Anchors the input-method candidate window on the caret, in physical pixels (ADR-13934).
+/// The window integration has already placed it on the field rectangle; this call replaces that.
+fn place_ime_candidate(window: &Window, pixels_per_point: f32, ime: &egui::output::IMEOutput) {
+    let [x, y, w, h] = regia_editor::ime_place::candidate_rect_px(ime, pixels_per_point);
+    window.set_ime_cursor_area(
+        winit::dpi::PhysicalPosition::new(f64::from(x), f64::from(y)),
+        winit::dpi::PhysicalSize::new(f64::from(w), f64::from(h)),
+    );
+}
+
 #[cfg(test)]
 mod safe_startup_tests {
     #[test]
@@ -3228,6 +3559,7 @@ mod safe_startup_tests {
             Some(&project),
             None,
             regia_editor::safe_mode::SafeMode::new(true, false),
+            false,
         );
         let world = app.world();
         assert!(regia_editor::safe_mode::enabled(world));

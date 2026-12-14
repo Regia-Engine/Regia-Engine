@@ -1012,3 +1012,94 @@ fn a_kill_during_the_round_end_hold_is_not_the_matchs_first_kill() {
         "a kill while the round-end hold skips objectives is not first blood"
     );
 }
+
+#[test]
+fn hit_and_kill_credits_only_change_live_or_overtime_play() {
+    let killer = SeatId::new(1, 0);
+    let victim = SeatId::new(2, 0);
+    for phase in MatchPhase::ALL {
+        let mut session = koth(PhaseSettings::default(), false);
+        session.flow.phases.phase = phase;
+        let before = session.ledgers.clone();
+        session.note_hit(victim, killer);
+        session.credit_kill(killer, victim);
+        if phase.is_play() {
+            assert_eq!(session.ledgers.row(killer).expect("killer").kills, 1);
+            assert!(session.ledger.first_kill.is_some());
+        } else {
+            assert_eq!(session.ledgers, before, "{phase:?}: no stats or assists");
+            assert!(session.ledger.first_kill.is_none(), "{phase:?}");
+        }
+    }
+    for (paused, between, over) in [(true, false, false), (false, true, false), (false, false, true)] {
+        let mut session = koth(PhaseSettings::default(), false);
+        session.flow.paused = paused;
+        session.flow.between = between;
+        session.board.match_over = over;
+        let before = session.ledgers.clone();
+        session.note_hit(victim, killer);
+        session.credit_kill(killer, victim);
+        assert_eq!(session.ledgers, before);
+        assert!(session.ledger.first_kill.is_none());
+    }
+}
+
+#[test]
+fn round_scores_reset_but_the_match_first_kill_survives_until_the_next_match() {
+    let mut session = koth(
+        PhaseSettings {
+            time_limit_ticks: Some(2),
+            rounds: Some(RoundSettings {
+                rounds_to_win: 2,
+                max_rounds: 3,
+                round_end_ticks: 1,
+                ..RoundSettings::default()
+            }),
+            ..PhaseSettings::default()
+        },
+        true,
+    );
+    let (killer, victim, helper) = (SeatId::new(1, 0), SeatId::new(2, 0), SeatId::new(3, 0));
+    session.ledgers.bind_unit(killer, 101).expect("bind");
+    let row_id = session.ledgers.row(killer).expect("killer").id;
+    session.credit_kill(killer, victim);
+    session.add_counter(killer, "round_stat", 7).expect("counter");
+    session.note_hit(victim, helper);
+    let first = session.ledger.clone();
+    let mut events = session.drain_events();
+    hold(&mut session, 1, &mut events);
+    hold(&mut session, 1, &mut events);
+    assert_eq!(session.flow.phases.phase, MatchPhase::RoundEnd);
+    assert_eq!(session.flow.phases.round_wins_of(1), 1);
+    hold(&mut session, 0, &mut events);
+    assert_eq!(session.flow.phases.phase, MatchPhase::Live);
+    assert_eq!(session.flow.phases.round, 2);
+    assert!(session.ledgers.contributions.is_empty(), "no cross-round assists");
+    for row in &session.ledgers.rows {
+        assert_eq!(
+            (
+                row.kills,
+                row.deaths,
+                row.assists,
+                row.objective_points,
+                row.score
+            ),
+            (0, 0, 0, 0, 0)
+        );
+        assert!(row.counters.is_empty());
+    }
+    let row = session.ledgers.row(killer).expect("same seat");
+    assert_eq!((row.id, row.unit), (row_id, Some(101)));
+    assert_eq!(session.ledger, first, "the end ledger is per match");
+    session.credit_kill(victim, killer);
+    assert_eq!(session.ledger, first, "round two cannot replace first blood");
+    session.start_now();
+    assert!(session.ledger.first_kill.is_none());
+    assert!(session.ledger.timeline.is_empty());
+    assert!(session.ledger.over_tick.is_none());
+    session.credit_kill(victim, killer);
+    assert_eq!(
+        session.ledger.first_kill.as_ref().map(|kill| kill.foe_team),
+        Some(2)
+    );
+}

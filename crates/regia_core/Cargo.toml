@@ -33,6 +33,14 @@ libc = { workspace = true }
 android_logger = { workspace = true }
 log = { workspace = true }
 
+# Browser builds (spec 141 § 4, ADR-11334): `uuid`'s v4 ids draw from `crypto.getRandomValues` (`js`), and
+# `clock::Instant` reads `performance.now()` through `web-time` (std's `Instant` panics on wasm32).
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+uuid = { workspace = true, features = ["js"] }
+web-time = { workspace = true }
+# Existing workspace bindings for wasm32; no native feature changes (ADR-11302).
+wasm-bindgen = { workspace = true }
+
 [dev-dependencies]
 regia_test_utils = { workspace = true }
 ron = { workspace = true }

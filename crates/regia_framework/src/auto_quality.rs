@@ -269,6 +269,7 @@ pub struct AutoQualityPlugin;
 impl Plugin for AutoQualityPlugin {
     fn build(&self, app: &mut App) {
         crate::settings::apply_packaged_startup(app.world_mut());
+        menu_runtime::install(app);
         app.init_resource::<AutoQuality>()
             .add_systems(Update, auto_detect_quality.before(SettingsSystems::Apply));
     }
@@ -302,6 +303,24 @@ fn auto_detect_quality(world: &mut World) {
         return;
     }
     let length = Duration::try_from_secs_f32(auto.probe_seconds.max(0.0)).unwrap_or(Duration::from_secs(3));
+    // Switching to live-menu policy at runtime must not leave an older offscreen probe able
+    // to change the preset (including after the host has entered a match).
+    if world.contains_resource::<menu_runtime::MenuQuality>() {
+        // A completed offscreen run can also have queued a retry at monitor size.
+        world.resource_mut::<AutoQuality>().reprobe = None;
+        if world
+            .get_resource::<regia_render::QualityProbe>()
+            .is_some_and(regia_render::QualityProbe::is_active)
+            && let Some(mut probe) = world.get_resource_mut::<regia_render::QualityProbe>()
+        {
+            probe.abort();
+            let _ = probe.take_result();
+        }
+        if matches!(phase, Phase::Probing { .. }) {
+            world.resource_mut::<AutoQuality>().phase = Phase::Done;
+            return;
+        }
+    }
     if let Phase::Probing {
         tier,
         since,
@@ -340,11 +359,27 @@ fn auto_detect_quality(world: &mut World) {
     let Some(adapter) = current_adapter(world) else {
         return;
     };
-    let detection = world.resource::<AutoQuality>().detect(&adapter);
+    let mut detection = world.resource::<AutoQuality>().detect(&adapter);
+    if let Some(menu) = world.get_resource::<menu_runtime::MenuQuality>() {
+        let capped = menu::cap_installed(detection.tier, menu.installed_ceiling);
+        if capped != detection.tier {
+            detection
+                .caps
+                .push(format!("installed content: {} → {capped}", detection.tier));
+            detection.tier = capped;
+            detection
+                .reason
+                .push_str(&format!("; installed content ceiling: {capped}"));
+        }
+    }
+    let fresh_menu_plan = redetect && world.contains_resource::<menu_runtime::MenuQuality>();
     tracing::info!(target: "regia_framework", "quality detected: {}", detection.reason);
     {
         let mut settings = world.resource_mut::<GameSettings>();
         let graphics = &mut settings.graphics;
+        if fresh_menu_plan {
+            graphics.render_scale = None;
+        }
         graphics.preset = GraphicsPreset::from_tier(detection.tier);
         graphics.preset_source = Some(PresetSource::Detected);
         graphics.detected = Some(DetectedQuality {
@@ -367,7 +402,10 @@ fn auto_detect_quality(world: &mut World) {
     // stall the lobby. Low is probed since ADR-7882 (its step is Very Low, below 30 fps only).
     let probe = {
         let auto = world.resource::<AutoQuality>();
-        (auto.confirm && detection.tier.step_down().is_some() && adapter.class != DeviceClass::Cpu)
+        (auto.confirm
+            && !world.contains_resource::<menu_runtime::MenuQuality>()
+            && detection.tier.step_down().is_some()
+            && adapter.class != DeviceClass::Cpu)
             .then(|| ProbeConfig::with_seconds(auto.probe_seconds))
     };
     let probing = match (probe, world.get_resource_mut::<regia_render::QualityProbe>()) {
@@ -499,6 +537,11 @@ fn finish_probe(world: &mut World, tier: QualityTier, result: &ProbeResult) {
     auto.phase = Phase::Done;
     auto.verdict = Some(verdict);
 }
+
+/// Live-menu median decisions and deferred match reductions.
+pub mod menu;
+/// Opt-in menu scene sampling and match boundaries.
+pub mod menu_runtime;
 
 #[cfg(test)]
 mod tests;

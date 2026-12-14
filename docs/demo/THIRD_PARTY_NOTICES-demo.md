@@ -16,13 +16,14 @@ next to the font files in the engine's source (see the fonts README for the full
 third-party file compiled into the demo is listed with its copyright lines under "Bundled fonts and
 assets" below, followed by the licence text.
 
-413 crates under 29 licence expressions.
+425 crates under 29 licence expressions.
 
 | Crate | Version | Licence | Source |
 |---|---|---|---|
-| ab_glyph | 0.2.32 | Apache-2.0 | https://github.com/alexheretic/ab-glyph |
+| ab_glyph | 0.2.33 | Apache-2.0 | https://github.com/alexheretic/ab-glyph |
 | ab_glyph_rasterizer | 0.1.10 | Apache-2.0 | https://github.com/alexheretic/ab-glyph |
 | adler2 | 2.0.1 | 0BSD OR MIT OR Apache-2.0 | https://github.com/oyvindln/adler2 |
+| aead | 0.6.1 | MIT OR Apache-2.0 | https://github.com/RustCrypto/traits |
 | ahash | 0.8.12 | MIT OR Apache-2.0 | https://github.com/tkaitchuck/ahash |
 | aho-corasick | 1.1.5 | Unlicense OR MIT | https://github.com/BurntSushi/aho-corasick |
 | allocator-api2 | 0.2.21 | MIT OR Apache-2.0 | https://github.com/zakarumych/allocator-api2 |
@@ -64,6 +65,7 @@ assets" below, followed by the licence text.
 | bit_field | 0.10.3 | Apache-2.0/MIT | https://github.com/phil-opp/rust-bit-field |
 | bitflags | 2.13.2 | MIT OR Apache-2.0 | https://github.com/bitflags/bitflags |
 | blake3 | 1.8.7 | CC0-1.0 OR Apache-2.0 OR Apache-2.0 WITH LLVM-exception | https://github.com/BLAKE3-team/BLAKE3 |
+| block-buffer | 0.12.1 | MIT OR Apache-2.0 | https://github.com/RustCrypto/utils |
 | bumpalo | 3.20.3 | MIT OR Apache-2.0 | https://github.com/fitzgen/bumpalo |
 | bytemuck | 1.25.2 | Zlib OR Apache-2.0 OR MIT | https://github.com/Lokathor/bytemuck |
 | bytemuck_derive | 1.12.1 | Zlib OR Apache-2.0 OR MIT | https://github.com/Lokathor/bytemuck |
@@ -73,7 +75,11 @@ assets" below, followed by the licence text.
 | calloop | 0.13.0 | MIT | https://github.com/Smithay/calloop |
 | calloop-wayland-source | 0.3.0 | MIT | https://github.com/smithay/calloop-wayland-source |
 | cfg-if | 1.0.5 | MIT OR Apache-2.0 | https://github.com/rust-lang/cfg-if |
+| chacha20 | 0.10.2 | MIT OR Apache-2.0 | https://github.com/RustCrypto/stream-ciphers |
+| chacha20poly1305 | 0.11.0 | Apache-2.0 OR MIT | https://github.com/RustCrypto/AEADs |
+| cipher | 0.5.2 | MIT OR Apache-2.0 | https://github.com/RustCrypto/traits |
 | clipboard-win | 5.4.3 | BSL-1.0 | https://github.com/DoumanAsh/clipboard-win |
+| cmov | 0.5.4 | Apache-2.0 OR MIT | https://github.com/RustCrypto/utils |
 | cobs | 0.3.0 | MIT OR Apache-2.0 | https://github.com/jamesmunns/cobs.rs |
 | codespan-reporting | 0.12.0 | Apache-2.0 | https://github.com/brendanzab/codespan |
 | codespan-reporting | 0.13.1 | Apache-2.0 | https://github.com/brendanzab/codespan |
@@ -91,6 +97,8 @@ assets" below, followed by the licence text.
 | crossbeam-channel | 0.5.17 | MIT OR Apache-2.0 | https://github.com/crossbeam-rs/crossbeam |
 | crossbeam-queue | 0.3.14 | MIT OR Apache-2.0 | https://github.com/crossbeam-rs/crossbeam |
 | crossbeam-utils | 0.8.23 | MIT OR Apache-2.0 | https://github.com/crossbeam-rs/crossbeam |
+| crypto-common | 0.2.2 | MIT OR Apache-2.0 | https://github.com/RustCrypto/traits |
+| ctutils | 0.4.9 | Apache-2.0 OR MIT | https://github.com/RustCrypto/utils |
 | cursor-icon | 1.2.0 | MIT OR Apache-2.0 OR Zlib | https://github.com/rust-windowing/cursor-icon |
 | dasp_sample | 0.11.0 | MIT OR Apache-2.0 | https://github.com/rustaudio/sample.git |
 | data-encoding | 2.11.1 | MIT | https://github.com/ia0/data-encoding |
@@ -154,6 +162,7 @@ assets" below, followed by the licence text.
 | heapless | 0.7.17 | MIT OR Apache-2.0 | https://github.com/japaric/heapless |
 | heapless | 0.8.0 | MIT OR Apache-2.0 | https://github.com/rust-embedded/heapless |
 | hex | 0.4.3 | MIT OR Apache-2.0 | https://github.com/KokaKiwi/rust-hex |
+| hybrid-array | 0.4.15 | MIT OR Apache-2.0 | https://github.com/RustCrypto/hybrid-array |
 | icu_collections | 2.3.0 | Unicode-3.0 | https://github.com/unicode-org/icu4x |
 | icu_locale_core | 2.3.0 | Unicode-3.0 | https://github.com/unicode-org/icu4x |
 | icu_locale_fallback | 2.3.0 | Unicode-3.0 | https://github.com/unicode-org/icu4x |
@@ -166,6 +175,7 @@ assets" below, followed by the licence text.
 | indexmap | 2.14.2 | Apache-2.0 OR MIT | https://github.com/indexmap-rs/indexmap |
 | inotify | 0.11.5 | ISC | https://github.com/hannobraun/inotify-rs |
 | inotify-sys | 0.1.8 | ISC | https://github.com/hannobraun/inotify-sys |
+| inout | 0.2.6 | MIT OR Apache-2.0 | https://github.com/RustCrypto/utils |
 | intl-memoizer | 0.5.3 | Apache-2.0 OR MIT | https://github.com/projectfluent/fluent-rs |
 | intl_pluralrules | 7.0.2 | Apache-2.0/MIT | https://github.com/zbraniecki/pluralrules |
 | itoa | 1.0.18 | MIT OR Apache-2.0 | https://github.com/dtolnay/itoa |
@@ -224,7 +234,7 @@ assets" below, followed by the licence text.
 | once_cell | 1.21.4 | MIT OR Apache-2.0 | https://github.com/matklad/once_cell |
 | option-ext | 0.2.0 | MPL-2.0 | https://github.com/soc/option-ext.git |
 | ordered-float | 5.5.0 | MIT | https://github.com/reem/rust-ordered-float |
-| owned_ttf_parser | 0.25.1 | Apache-2.0 | https://github.com/alexheretic/owned-ttf-parser |
+| owned_ttf_parser | 0.25.3 | Apache-2.0 | https://github.com/alexheretic/owned-ttf-parser |
 | parking | 2.2.1 | Apache-2.0 OR MIT | https://github.com/smol-rs/parking |
 | parking_lot | 0.12.5 | MIT OR Apache-2.0 | https://github.com/Amanieu/parking_lot |
 | parking_lot_core | 0.9.12 | MIT OR Apache-2.0 | https://github.com/Amanieu/parking_lot |
@@ -236,6 +246,7 @@ assets" below, followed by the licence text.
 | plain | 0.2.3 | MIT/Apache-2.0 | https://github.com/randomites/plain |
 | png | 0.18.1 | MIT OR Apache-2.0 | https://github.com/image-rs/image-png |
 | polling | 3.11.0 | Apache-2.0 OR MIT | https://github.com/smol-rs/polling |
+| poly1305 | 0.9.1 | Apache-2.0 OR MIT | https://github.com/RustCrypto/universal-hashes |
 | postcard | 1.1.3 | MIT OR Apache-2.0 | https://github.com/jamesmunns/postcard |
 | potential_utf | 0.1.6 | Unicode-3.0 | https://github.com/unicode-org/icu4x |
 | pp-rs | 0.2.1 | BSD-3-Clause | https://github.com/Kangz/glslpp-rs |
@@ -289,10 +300,10 @@ assets" below, followed by the licence text.
 | sctk-adwaita | 0.10.1 | MIT | https://github.com/PolyMeilex/sctk-adwaita |
 | self_cell | 1.3.0 | Apache-2.0 OR GPL-2.0-only | https://github.com/Voultapher/self_cell |
 | semver | 1.0.28 | MIT OR Apache-2.0 | https://github.com/dtolnay/semver |
-| serde | 1.0.229 | MIT OR Apache-2.0 | https://github.com/serde-rs/serde |
+| serde | 1.0.230 | MIT OR Apache-2.0 | https://github.com/serde-rs/serde |
 | serde_arrays | 0.2.0 | MIT OR Apache-2.0 | https://github.com/Kromey/serde_arrays |
-| serde_core | 1.0.229 | MIT OR Apache-2.0 | https://github.com/serde-rs/serde |
-| serde_derive | 1.0.229 | MIT OR Apache-2.0 | https://github.com/serde-rs/serde |
+| serde_core | 1.0.230 | MIT OR Apache-2.0 | https://github.com/serde-rs/serde |
+| serde_derive | 1.0.230 | MIT OR Apache-2.0 | https://github.com/serde-rs/serde |
 | serde_json | 1.0.157 | MIT OR Apache-2.0 | https://github.com/serde-rs/json |
 | serde_spanned | 1.1.1 | MIT OR Apache-2.0 | https://github.com/toml-rs/toml |
 | sharded-slab | 0.1.7 | MIT | https://github.com/hawkw/sharded-slab |
@@ -369,6 +380,7 @@ assets" below, followed by the licence text.
 | unicode-segmentation | 1.13.3 | MIT OR Apache-2.0 | https://github.com/unicode-rs/unicode-segmentation |
 | unicode-width | 0.2.2 | MIT OR Apache-2.0 | https://github.com/unicode-rs/unicode-width |
 | unicode-xid | 0.2.6 | MIT OR Apache-2.0 | https://github.com/unicode-rs/unicode-xid |
+| universal-hash | 0.6.1 | MIT OR Apache-2.0 | https://github.com/RustCrypto/traits |
 | unsynn | 0.3.0 | MIT OR Apache-2.0 | https://seed.pipapo.org/nodes/seed.pipapo.org/rad:z39WbeupErKS8TwbDS5yU8eZSa3C |
 | utf8_iter | 1.0.4 | Apache-2.0 OR MIT | https://github.com/hsivonen/utf8_iter |
 | uuid | 1.27.0 | Apache-2.0 OR MIT | https://github.com/uuid-rs/uuid |
@@ -401,7 +413,6 @@ assets" below, followed by the licence text.
 | windows-result | 0.4.1 | MIT OR Apache-2.0 | https://github.com/microsoft/windows-rs |
 | windows-strings | 0.5.1 | MIT OR Apache-2.0 | https://github.com/microsoft/windows-rs |
 | windows-sys | 0.52.0 | MIT OR Apache-2.0 | https://github.com/microsoft/windows-rs |
-| windows-sys | 0.59.0 | MIT OR Apache-2.0 | https://github.com/microsoft/windows-rs |
 | windows-sys | 0.60.2 | MIT OR Apache-2.0 | https://github.com/microsoft/windows-rs |
 | windows-sys | 0.61.2 | MIT OR Apache-2.0 | https://github.com/microsoft/windows-rs |
 | windows-targets | 0.52.6 | MIT OR Apache-2.0 | https://github.com/microsoft/windows-rs |
@@ -426,6 +437,7 @@ assets" below, followed by the licence text.
 | zerocopy-derive | 0.8.59 | BSD-2-Clause OR Apache-2.0 OR MIT | https://github.com/google/zerocopy |
 | zerofrom | 0.1.8 | Unicode-3.0 | https://github.com/unicode-org/icu4x |
 | zerofrom-derive | 0.1.8 | Unicode-3.0 | https://github.com/unicode-org/icu4x |
+| zeroize | 1.9.1 | Apache-2.0 OR MIT | https://github.com/RustCrypto/utils |
 | zerotrie | 0.2.5 | Unicode-3.0 | https://github.com/unicode-org/icu4x |
 | zerovec | 0.11.8 | Unicode-3.0 | https://github.com/unicode-org/icu4x |
 | zerovec-derive | 0.11.6 | Unicode-3.0 | https://github.com/unicode-org/icu4x |
@@ -650,6 +662,233 @@ file keeps the original copyright and licence notice in its header.
   - into `crates/regia_render/src/primitives/tetrahedron.rs`
   - into `crates/regia_render/src/primitives/extrusion.rs`
 
+### Box3D (c49bcc63b0a4adabab43042cdcafd6cf9d5cedf3)
+
+- Source: https://github.com/erincatto/box3d at commit `c49bcc63b0a4adabab43042cdcafd6cf9d5cedf3`
+- Licence: MIT
+- Copyright (c) 2026 Erin Catto
+- Files:
+  - from `include/box3d/math_functions.h`
+  - from `src/math_functions.c`
+  - from `src/math_internal.h`
+  - from `include/box3d/constants.h`
+  - from `src/core.h`
+  - from `src/core.c`
+  - from `include/box3d/collision.h`
+  - from `src/contact.c`
+  - from `src/contact.h`
+  - from `src/body.c`
+  - from `src/body.h`
+  - from `src/shape.c`
+  - from `src/sphere.c`
+  - from `src/capsule.c`
+  - from `src/convex_manifold.c`
+  - from `src/distance.c`
+  - from `src/constraint_graph.c`
+  - from `src/constraint_graph.h`
+  - from `src/island.c`
+  - from `src/island.h`
+  - from `src/solver_set.c`
+  - from `src/solver_set.h`
+  - from `src/solver.c`
+  - from `src/solver.h`
+  - from `src/contact_solver.c`
+  - from `src/contact_solver.h`
+  - from `src/world.c`
+  - from `include/box3d/types.h`
+  - from `src/hull.c`
+  - from `src/manifold.c`
+  - from `src/manifold.h`
+  - from `src/convex_manifold_wide.inl`
+  - from `src/physics_world.c`
+  - from `src/mesh.c`
+  - from `src/simd.c`
+  - from `src/height_field.c`
+  - from `src/triangle_manifold.c`
+  - from `src/mesh_contact.c`
+  - from `src/compound.c`
+  - from `src/types.c`
+  - from `src/aabb.h`
+  - from `src/shape.h`
+  - from `src/broad_phase.c`
+  - from `src/joint.c`
+  - from `src/joint.h`
+  - from `src/revolute_joint.c`
+  - from `src/prismatic_joint.c`
+  - from `src/spherical_joint.c`
+  - from `src/weld_joint.c`
+  - from `src/distance_joint.c`
+  - from `src/motor_joint.c`
+  - from `src/wheel_joint.c`
+  - from `shared/human.c`
+  - from `src/tire_joint.c`
+  - from `src/parallel_joint.c`
+  - from `src/motion_lock_joint.c`
+  - from `shared/wagon.h`
+  - from `shared/wagon.c`
+  - from `test/test_vehicle.c`
+  - from `src/simd.h`
+  - from `src/simd_wide.h`
+  - from `src/simd_scalar.h`
+  - from `src/simd_sse2.h`
+  - from `src/simd_avx2.h`
+  - from `src/simd_neon.h`
+  - from `src/wide4.c`
+  - from `src/wide8.c`
+  - from `src/contact_solver_wide.inl`
+  - from `src/parallel_for.c`
+  - from `src/scheduler.c`
+  - from `src/sensor.c`
+  - from `src/sensor.h`
+  - into `crates/regia_phys_core/src/linalg.rs`
+  - into `crates/regia_phys_core/src/constants.rs`
+  - into `crates/regia_phys_core/src/body.rs`
+  - into `crates/regia_phys_core/src/ccd.rs`
+  - into `crates/regia_phys_core/src/geom/shape.rs`
+  - into `crates/regia_phys_core/src/geom/mesh.rs`
+  - into `crates/regia_phys_core/src/geom/tri_source.rs`
+  - into `crates/regia_phys_core/src/geom/compound.rs`
+  - into `crates/regia_phys_core/src/contact/mod.rs`
+  - into `crates/regia_phys_core/src/contact/sim.rs`
+  - into `crates/regia_phys_core/src/narrow/half_space.rs`
+  - into `crates/regia_phys_core/src/narrow/vec_math.rs`
+  - into `crates/regia_phys_core/src/narrow/hull.rs`
+  - into `crates/regia_phys_core/src/narrow/manifold.rs`
+  - into `crates/regia_phys_core/src/narrow/distance.rs`
+  - into `crates/regia_phys_core/src/narrow/convex.rs`
+  - into `crates/regia_phys_core/src/narrow/triangle.rs`
+  - into `crates/regia_phys_core/src/narrow/mesh_contact.rs`
+  - into `crates/regia_phys_core/src/graph.rs`
+  - into `crates/regia_phys_core/src/island.rs`
+  - into `crates/regia_phys_core/src/solver/mod.rs`
+  - into `crates/regia_phys_core/src/solver/contact.rs`
+  - into `crates/regia_phys_core/src/world.rs`
+  - into `crates/regia_phys_core/src/joint/mod.rs`
+  - into `crates/regia_phys_core/src/joint/harness.rs`
+  - into `crates/regia_phys_core/src/joint/revolute.rs`
+  - into `crates/regia_phys_core/src/joint/prismatic.rs`
+  - into `crates/regia_phys_core/src/joint/spherical.rs`
+  - into `crates/regia_phys_core/src/joint/weld.rs`
+  - into `crates/regia_phys_core/src/joint/distance.rs`
+  - into `crates/regia_phys_core/src/joint/motor.rs`
+  - into `crates/regia_phys_core/src/joint/wheel.rs`
+  - into `crates/regia_phys_core/src/joint/tests.rs`
+  - into `crates/regia_phys_core/src/vehicle/tire.rs`
+  - into `crates/regia_phys_core/src/vehicle/wagon.rs`
+  - into `crates/regia_phys_core/tests/vehicle_s7a.rs`
+  - into `crates/regia_phys_core/src/vehicle/collision_tester.rs`
+  - into `crates/regia_phys_core/src/sensor.rs`
+  - into `crates/regia_phys_core/src/event.rs`
+
+### Box3D (c49bcc63b0a4adabab43042cdcafd6cf9d5cedf3)
+
+- Source: https://github.com/erincatto/box3d at commit `c49bcc63b0a4adabab43042cdcafd6cf9d5cedf3`
+- Licence: MIT
+- Copyright (c) 2026 Erin Catto
+- Files:
+  - from `src/dynamic_tree.c`
+  - from `src/dynamic_tree.h`
+  - from `src/aabb.h`
+  - from `src/simd.h`
+  - from `src/broad_phase.c`
+  - from `src/broad_phase.h`
+  - from `src/shape.c`
+  - from `src/solver.c`
+  - from `src/physics_world.c`
+  - from `include/box3d/collision.h`
+  - into `crates/regia_phys_core/src/aabb_tree.rs`
+  - into `crates/regia_phys_core/src/pairs.rs`
+  - into `crates/regia_phys_core/src/query/world.rs`
+
+### Box3D (c49bcc63b0a4adabab43042cdcafd6cf9d5cedf3)
+
+- Source: https://github.com/erincatto/box3d at commit `c49bcc63b0a4adabab43042cdcafd6cf9d5cedf3`
+- Licence: MIT
+- Copyright (c) 2026 Erin Catto
+- Files:
+  - from `src/mover.c`
+  - from `include/box3d/collision.h`
+  - into `crates/regia_phys_core/src/motion/plane_solver.rs`
+
+### Box3D (c49bcc63b0a4adabab43042cdcafd6cf9d5cedf3)
+
+- Source: https://github.com/erincatto/box3d at commit `c49bcc63b0a4adabab43042cdcafd6cf9d5cedf3`
+- Licence: MIT
+- Copyright (c) 2026 Erin Catto
+- Files:
+  - from `test/test_distance.c`
+  - from `test/test_hull.c`
+  - from `test/test_sat.c`
+  - from `test/test_manifold.c`
+  - into `crates/regia_phys_core/tests/upstream_distance.rs`
+  - into `crates/regia_phys_core/tests/upstream_hull.rs`
+  - into `crates/regia_phys_core/tests/upstream_sat.rs`
+  - into `crates/regia_phys_core/tests/upstream_manifold.rs`
+
+### Box3D (c49bcc63b0a4adabab43042cdcafd6cf9d5cedf3)
+
+- Source: https://github.com/erincatto/box3d at commit `c49bcc63b0a4adabab43042cdcafd6cf9d5cedf3`
+- Licence: MIT
+- Copyright (c) 2026 Erin Catto
+- Files:
+  - from `src/physics_world.c`
+  - into `crates/regia_phys_core/src/radial.rs`
+  - into `crates/regia_phys_core/src/linalg.rs`
+  - into `crates/regia_phys_core/src/constants.rs`
+  - into `crates/regia_phys_core/src/body.rs`
+  - into `crates/regia_phys_core/src/geom/shape.rs`
+  - into `crates/regia_phys_core/src/contact/mod.rs`
+  - into `crates/regia_phys_core/src/contact/sim.rs`
+  - into `crates/regia_phys_core/src/narrow/half_space.rs`
+  - into `crates/regia_phys_core/src/narrow/vec_math.rs`
+  - into `crates/regia_phys_core/src/narrow/hull.rs`
+  - into `crates/regia_phys_core/src/narrow/manifold.rs`
+  - into `crates/regia_phys_core/src/narrow/distance.rs`
+  - into `crates/regia_phys_core/src/narrow/convex.rs`
+  - into `crates/regia_phys_core/src/narrow/wide.rs`
+  - into `crates/regia_phys_core/src/graph.rs`
+  - into `crates/regia_phys_core/src/island.rs`
+  - into `crates/regia_phys_core/src/solver/mod.rs`
+  - into `crates/regia_phys_core/src/solver/contact.rs`
+  - into `crates/regia_phys_core/src/solver/tasks.rs`
+  - into `crates/regia_phys_core/src/solver/wide/mod.rs`
+  - into `crates/regia_phys_core/src/solver/wide/contact.rs`
+  - into `crates/regia_phys_core/src/solver/wide/dispatch.rs`
+  - into `crates/regia_phys_core/src/solver/wide/lanes/mod.rs`
+  - into `crates/regia_phys_core/src/solver/wide/lanes/scalar.rs`
+  - into `crates/regia_phys_core/src/solver/wide/lanes/sse2.rs`
+  - into `crates/regia_phys_core/src/solver/wide/lanes/avx2.rs`
+  - into `crates/regia_phys_core/src/solver/wide/lanes/neon.rs`
+  - into `crates/regia_phys_core/src/world.rs`
+
+### Box3D (c49bcc63b0a4adabab43042cdcafd6cf9d5cedf3)
+
+- Source: https://github.com/erincatto/box3d at commit `c49bcc63b0a4adabab43042cdcafd6cf9d5cedf3`
+- Licence: MIT
+- Copyright (c) 2025-2026 Erin Catto
+- Files:
+  - from `include/box3d/math_functions.h`
+  - from `src/math_functions.c`
+  - from `src/timer.c`
+  - from `test/test_restitution.c`
+  - from `test/test_determinism.c`
+  - from `shared/determinism.h`
+  - from `test/test_world.c`
+  - from `test/test_step.c`
+  - from `test/test_joint.c`
+  - from `test/test_mover.c`
+  - from `test/test_vehicle.c`
+  - from `shared/stability.c`
+  - from `shared/overflow_color.c`
+  - from `shared/ghost_collisions.c`
+  - from `shared/benchmarks.c`
+  - into `crates/regia_phys_core/tests/ref_trace/upstream.rs`
+  - into `crates/regia_phys_core/tests/ref_trace/pins.rs`
+  - into `crates/regia_phys_core/tests/upstream_restitution.rs`
+  - into `crates/regia_phys_core/tests/upstream_determinism.rs`
+  - into `crates/regia_phys_core/tests/upstream_world.rs`
+  - into `crates/regia_phys_core/tests/upstream_pending.rs`
+
 ### CORE-MATH (567e1efc10401e672029eeab01a295471324ad3a)
 
 - Source: https://gitlab.inria.fr/core-math/core-math at commit `567e1efc10401e672029eeab01a295471324ad3a`
@@ -658,7 +897,7 @@ file keeps the original copyright and licence notice in its header.
 - Files:
   - from `src/binary32/atan2/atan2f.c`
   - from `src/binary32/atan2/atan2f.wc`
-  - into `crates/regia_detsim/src/math/cr_atan2f.rs`
+  - into `crates/regia_phys_core/src/math/cr_atan2f.rs`
   - into `crates/regia_detsim/tests/fixtures/atan2/hard_vectors.txt`
 
 ### FidelityFX SDK (c6efa6b)
@@ -721,6 +960,91 @@ file keeps the original copyright and licence notice in its header.
   - into `crates/regia_terrain/src/brush/mod.rs`
   - into `crates/regia_terrain/src/brush/raster.rs`
   - into `crates/regia_terrain/src/brush/chunks.rs`
+
+### Jolt Physics (879106b09be5a88bc68a6316ee5acabd5d28934b)
+
+- Source: https://github.com/jrouwe/JoltPhysics at commit `879106b09be5a88bc68a6316ee5acabd5d28934b`
+- Licence: MIT
+- Copyright (c) 2021-2023 Jorrit Rouwe
+- Files:
+  - from `Jolt/Geometry/Ellipse.h`
+  - from `Jolt/Math/EigenValueSymmetric.h`
+  - from `Jolt/Math/Quat.inl`
+  - from `Jolt/Physics/Body/MassProperties.cpp`
+  - from `Jolt/Physics/Constraints/SpringSettings.h`
+  - from `Jolt/Physics/Constraints/MotorSettings.h`
+  - from `Jolt/Physics/Constraints/ConstraintPart/SpringPart.h`
+  - from `Jolt/Physics/Constraints/ConstraintPart/PointConstraintPart.h`
+  - from `Jolt/Physics/Constraints/ConstraintPart/AxisConstraintPart.h`
+  - from `Jolt/Physics/Constraints/ConstraintPart/AngleConstraintPart.h`
+  - from `Jolt/Physics/Constraints/ConstraintPart/RotationEulerConstraintPart.h`
+  - from `Jolt/Physics/Constraints/ConstraintPart/SwingTwistConstraintPart.h`
+  - from `Jolt/Physics/Constraints/ConeConstraint.h`
+  - from `Jolt/Physics/Constraints/ConeConstraint.cpp`
+  - from `Jolt/Physics/Constraints/SwingTwistConstraint.h`
+  - from `Jolt/Physics/Constraints/SwingTwistConstraint.cpp`
+  - from `Jolt/Physics/Constraints/SixDOFConstraint.h`
+  - from `Jolt/Physics/Constraints/SixDOFConstraint.cpp`
+  - from `Jolt/Physics/Ragdoll/Ragdoll.h`
+  - from `Jolt/Physics/Ragdoll/Ragdoll.cpp`
+  - from `Jolt/Skeleton/Skeleton.h`
+  - from `Jolt/Skeleton/Skeleton.cpp`
+  - from `Jolt/Skeleton/SkeletonPose.h`
+  - from `Jolt/Skeleton/SkeletonPose.cpp`
+  - from `Jolt/Skeleton/SkeletonMapper.h`
+  - from `Jolt/Skeleton/SkeletonMapper.cpp`
+  - from `Jolt/Physics/Constraints/Constraint.h`
+  - from `Jolt/Physics/Constraints/CalculateSolverSteps.h`
+  - into `crates/regia_phys_core/src/joint/motor_settings.rs`
+  - into `crates/regia_phys_core/src/joint/part.rs`
+  - into `crates/regia_phys_core/src/joint/cone.rs`
+  - into `crates/regia_phys_core/src/joint/swing_twist.rs`
+  - into `crates/regia_phys_core/src/joint/six_dof.rs`
+  - into `crates/regia_phys_core/src/ragdoll/inertia.rs`
+  - into `crates/regia_phys_core/src/ragdoll/skeleton.rs`
+  - into `crates/regia_phys_core/src/ragdoll/mod.rs`
+  - into `crates/regia_phys_core/src/solver/schedule.rs`
+
+### Jolt Physics (879106b09be5a88bc68a6316ee5acabd5d28934b)
+
+- Source: https://github.com/jrouwe/JoltPhysics at commit `879106b09be5a88bc68a6316ee5acabd5d28934b`
+- Licence: MIT
+- Copyright (c) 2021 Jorrit Rouwe
+- Files:
+  - from `Jolt/Physics/Vehicle/VehicleCollisionTester.h`
+  - from `Jolt/Physics/Vehicle/VehicleCollisionTester.cpp`
+  - from `Jolt/Physics/Vehicle/VehicleEngine.h`
+  - from `Jolt/Physics/Vehicle/VehicleEngine.cpp`
+  - from `Jolt/Physics/Vehicle/VehicleTransmission.h`
+  - from `Jolt/Physics/Vehicle/VehicleTransmission.cpp`
+  - from `Jolt/Physics/Vehicle/VehicleDifferential.h`
+  - from `Jolt/Physics/Vehicle/VehicleDifferential.cpp`
+  - from `Jolt/Physics/Vehicle/VehicleAntiRollBar.h`
+  - from `Jolt/Physics/Vehicle/VehicleTrack.h`
+  - from `Jolt/Physics/Vehicle/WheeledVehicleController.h`
+  - from `Jolt/Physics/Vehicle/WheeledVehicleController.cpp`
+  - from `Jolt/Physics/Vehicle/TrackedVehicleController.h`
+  - from `Jolt/Physics/Vehicle/TrackedVehicleController.cpp`
+  - from `Jolt/Physics/Vehicle/VehicleConstraint.h`
+  - from `Jolt/Physics/Vehicle/VehicleConstraint.cpp`
+  - from `Jolt/Core/LinearCurve.h`
+  - from `Jolt/Core/LinearCurve.cpp`
+  - from `Jolt/Math/GaussianElimination.h`
+  - into `crates/regia_phys_core/src/vehicle/collision_tester.rs`
+  - into `crates/regia_phys_core/src/vehicle/drivetrain.rs`
+  - into `crates/regia_phys_core/src/vehicle/wheeled.rs`
+  - into `crates/regia_phys_core/src/vehicle/tracked.rs`
+
+### Jolt Physics (879106b09be5a88bc68a6316ee5acabd5d28934b)
+
+- Source: https://github.com/jrouwe/JoltPhysics at commit `879106b09be5a88bc68a6316ee5acabd5d28934b`
+- Licence: MIT
+- Copyright (c) 2021 Jorrit Rouwe
+- Files:
+  - from `Jolt/Physics/Body/MotionProperties.inl`
+  - into `crates/regia_phys_core/src/body.rs`
+  - into `crates/regia_phys_core/src/solver/mod.rs`
+  - into `crates/regia_phys_core/src/solver/contact.rs`
 
 ### Piston graphics (13dadef)
 

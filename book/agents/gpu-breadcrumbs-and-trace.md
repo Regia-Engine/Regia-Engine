@@ -389,3 +389,24 @@ telemetry.trace {"action": "start", "file": "boss"}
 6. Leave `render.fault_inject` to a `test-hooks` build. It is not registered on a normal editor or game.
 
 <!-- /depth-2:method-reference -->
+
+## Count-based marker checks (ADR-11077)
+
+`cargo test -p regia_render --test breadcrumbs_cost` checks spec 54 tests 19 and 21.
+In a `test-hooks` build, `regia_render::breadcrumbs::thread_atomic_stores()` reads the
+calling thread's instrumentation counter: each explicit atomic write counts one,
+and each mutex acquisition is modeled as two writes (acquire and release). This is
+a source-level budget counter, not a measurement of platform mutex contention.
+Capture a before/after difference around marker calls after interning their names.
+The disabled path must allocate and store nothing; the warmed enabled path must
+allocate nothing and stay within two stores per marker. The counter adds no atomic
+write and is absent from normal builds.
+
+`cargo test -p regia --test breadcrumb_test_20_destroy_injection` exercises the
+existing `render.fault_inject` destroy operation through the same Rust fault seam.
+It checks the real loss callback, exit code 3 and exactly one crash bundle with
+recorded-or-better evidence naming the armed frame. It uses fixed update steps,
+needs a GPU device (lavapipe counts), and creates no golden images.
+The destroy test renders without pixel readback and waits for each submitted frame to settle
+via `device.wait_idle()` before the app update (ADR-11159, ADR-11564); it does not request
+screenshot pixels from the destroyed device and delivers the real loss callback on the armed frame.

@@ -601,6 +601,7 @@ mod tests {
                 socket: None,
                 resume_refusals: Default::default(),
                 quality: None,
+                spectators: None,
             },
             peers: Vec::new(),
             rejections: Vec::new(),

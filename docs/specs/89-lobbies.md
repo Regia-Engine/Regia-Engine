@@ -360,7 +360,7 @@ conditioner on (master plan v0.5.0 definition of done).
 - **Linux, Windows:** both backends. Steam needs the `steamworks` feature and a running client.
 - **Android aarch64:** the local backend and the matchmaker build and run; `regia_steam` compiles to the no-op
   (`lobby_unavailable`), as for every Steam call.
-- **macOS (testing only):** as Linux.
+- **macOS (a shipping platform, ADR-8821; `crates/regia_platform/src/platform/macos.rs`):** as Linux.
 
 ## 13. Performance budget
 
@@ -375,6 +375,7 @@ matchmaking (games add a number filter or near filter on their own key); server 
 (ISteamMatchmakingServers); Steam game-server login (spec 76 follow-up); host migration; console and mobile platform
 lobbies; lobby UI widgets. The Steam dedicated-server browser stays out. A hub directory row that only adds a
 listen-or-dedicated kind, with no address, is § 16.
+Voice chat is built since (spec 59, ADR-1911); the rest are parked (O-SPECOUT, ADR-10625).
 
 ## 15. Self-hosted lobby hub (ADR-8559, NL-04)
 

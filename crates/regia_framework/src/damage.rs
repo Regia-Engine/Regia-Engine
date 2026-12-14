@@ -829,6 +829,20 @@ mod tests {
             app.world().get::<crate::rules::TeamId>(killer).copied(),
             Some(crate::rules::TeamId(3))
         );
+        assert!(
+            app.world()
+                .resource::<crate::rules::MatchRules>()
+                .session
+                .seat_moves
+                .is_empty(),
+            "retag drains the moves"
+        );
+        // Combat credits book only in live play (`MatchSession::credits_combat`), so the next
+        // match starts before the hit lands.
+        app.world_mut()
+            .resource_mut::<crate::rules::MatchRules>()
+            .session
+            .start_now();
         app.world_mut().write_message(DamageEvent {
             target: victim,
             amount: 10.0,
@@ -850,7 +864,6 @@ mod tests {
             rules.session.ledgers.row(SeatId::new(1, 0)).is_none(),
             "a hit after the move opened a second row on the seat the player left"
         );
-        assert!(rules.session.seat_moves.is_empty(), "retag drains the moves");
     }
 
     /// A swap in one assign call retags both sides.

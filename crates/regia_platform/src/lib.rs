@@ -97,8 +97,15 @@ mod single_instance;
 mod fast_exit;
 // Monitors, video modes and exclusive fullscreen (ADR-10274).
 mod display_modes;
+// Cursor-grab fallback table, typed errors and effective state (ADR-11565).
+mod cursor_grab;
 // Close-on-exec for backend handles before spawn and exec (ADR-11031).
+pub mod lifeline;
 pub mod process;
+/// Linux window-backend preference before event-loop creation.
+pub mod window_backend;
+// Browser page lifecycle: hidden tabs, freeze, pagehide and the back/forward cache (spec 141 § 8, ADR-11335).
+pub mod web_lifecycle;
 
 pub use process_memory::{
     MemoryFootprint, ProcessMemory, VmAccounting, memory_footprint, private_commit_bytes, process_memory,
@@ -174,6 +181,9 @@ pub use platform::open_file_identity;
 /// Windows way to publish a new file atomically without a hard link (ADR-8504).
 #[cfg(windows)]
 pub use platform::rename_no_replace;
+// Linux-only physical-key transport; no runtime dependency on the CLI or agent (ADR-12145).
+#[cfg(target_os = "linux")]
+pub use platform::WaylandPhysicalKeyboard;
 #[cfg(target_os = "android")]
 pub use platform::{AndroidApp, AndroidAppHandle, ApkAssetMount, exit_process};
 /// Gamepad device discovery and rumble through the platform seam (Android: `InputManager` JNI;
@@ -188,9 +198,9 @@ pub use services::local_utc_offset_seconds;
 pub use services::open_path;
 pub use services::{
     ActivityState, Clipboard, DisplayLuminance, Haptics, KeepScreenOn, LINUX_POWER_SUPPLY_CLASS,
-    LOW_POWER_BELOW_PERCENT, OsInfo, PauseOnFocusLoss, PowerSource, PowerState, SafeArea, ServiceError,
-    SystemTextScale, ThermalOverride, ThermalState, ThermalStatus, display_luminance, locale_from_env,
-    open_url, power_state, read_power_supply_dir, system_captions, system_locale,
+    LOW_POWER_BELOW_PERCENT, OsInfo, PauseOnFocusLoss, PowerSource, PowerState, SafeArea, SafeAreaOverride,
+    ServiceError, SystemTextScale, ThermalOverride, ThermalState, ThermalStatus, display_luminance,
+    locale_from_env, open_url, power_state, read_power_supply_dir, system_captions, system_locale,
 };
 pub use services::{
     MicrophonePermission, microphone_permission, request_microphone_permission, resolve_microphone_permission,
@@ -201,6 +211,8 @@ pub use vfs::{
 };
 // `.fpak` mounts: the opener `regia_asset` installs (ADR-7232).
 pub use vfs::{PakMountOpener, install_pak_mount_opener, pak_mounts_available};
+// VFS access trace observer installed by `regia_asset::access_trace` (ADR-11555).
+pub use vfs::{VfsAccessObserver, set_access_observer};
 // File work through the VFS, read by `app.startup_work` (ADR-2987).
 pub use vfs::{VfsStats, stats::stats as vfs_stats};
 pub use window::{
@@ -229,6 +241,15 @@ pub use display_modes::{
     EXCLUSIVE_UNAVAILABLE_FIXED_WINDOW, EXCLUSIVE_UNAVAILABLE_WAYLAND, FullscreenPlan, MONITOR_NOT_FOUND,
     MonitorInfo, Monitors, VideoModeInfo, VideoModeRequest, choose_video_mode, choose_video_mode_on,
     exclusive_yields_on_focus_loss, plan_fullscreen,
+};
+// Cursor-grab fallback table, typed errors and effective state (ADR-11565).
+#[cfg(has_window)]
+pub use cursor_grab::apply_cursor_grab;
+pub use cursor_grab::{
+    CURSOR_GRAB_CONFINED_FALLBACK_LOCKED, CURSOR_GRAB_IGNORED, CURSOR_GRAB_LOCKED_FALLBACK_CONFINED,
+    CURSOR_GRAB_NOT_SUPPORTED, CURSOR_GRAB_OS_ERROR, CursorGrabApplied, CursorGrabBackend, CursorGrabError,
+    CursorGrabErrorKind, CursorGrabPlan, CursorGrabState, cursor_grab_fallback_code, plan_cursor_grab,
+    resolve_cursor_grab,
 };
 
 /// Installs the winit runner, lifecycle handling, window/input messages, the [`Vfs`] and the
@@ -295,6 +316,8 @@ impl Plugin for PlatformPlugin {
             registry.register::<PrimaryWindow>();
             registry.register::<Name>();
         }
+        let initial_safe_area_override = SafeAreaOverride::from_env();
+        let initial_safe_area = initial_safe_area_override.0.unwrap_or_default();
         app.add_message::<LifecycleEvent>()
             .insert_resource(os_info)
             .init_resource::<AppLifecycle>()
@@ -307,7 +330,8 @@ impl Plugin for PlatformPlugin {
             .init_resource::<CursorCalls>()
             .init_resource::<Monitors>()
             .init_resource::<Clipboard>()
-            .init_resource::<SafeArea>()
+            .insert_resource(initial_safe_area)
+            .insert_resource(initial_safe_area_override)
             .init_resource::<Haptics>()
             .init_resource::<KeepScreenOn>()
             .init_resource::<PauseOnFocusLoss>()
@@ -382,6 +406,24 @@ pub fn reclaim_stage_memory() {
 pub fn process_memory_limit_bytes() -> Option<u64> {
     platform::process_memory_limit_bytes()
 }
+
+/// Chooses the canvas for the next browser window (ADR-11302).
+#[cfg(target_arch = "wasm32")]
+pub use platform::set_web_canvas;
+
+/// Asynchronous browser platform sources (ADR-11302).
+#[cfg(target_arch = "wasm32")]
+pub mod web {
+    pub use crate::platform::{WebFetchError, preload_web_assets};
+    // Page lifecycle listeners (ADR-11335).
+    pub use crate::platform::{
+        install_web_page_listeners, push_web_page_event, remove_web_page_listeners, take_web_page_events,
+        web_page_hidden,
+    };
+}
+
+/// Read-only preloaded bytes for asynchronous platform sources (ADR-11302).
+pub use vfs::PreloadedMount;
 
 #[cfg(test)]
 mod tests {

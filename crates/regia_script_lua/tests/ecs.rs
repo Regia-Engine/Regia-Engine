@@ -873,3 +873,45 @@ fn an_owned_entity_without_a_name_or_transform_is_counted_out_of_the_save() {
     });
     assert_eq!(state.expect("the mod saves").entities.len(), 0);
 }
+
+#[test]
+fn scripts_read_entity_metadata_by_key_and_list_its_keys() {
+    use regia_scene::entity_data::{EntityMetadata, MetadataValue};
+    let (mut app, crate_entity) = app_with(vec![mod_files("reader", "")]);
+    let mut metadata = EntityMetadata::default();
+    metadata.set("quest", MetadataValue::Text("q7".to_owned()));
+    metadata.set("weight", MetadataValue::Int(3));
+    metadata.set("scale", MetadataValue::Float(0.5));
+    metadata.set("locked", MetadataValue::Bool(true));
+    metadata.set("offset", MetadataValue::Vec3(Vec3::new(1.0, 2.0, 3.0)));
+    app.world_mut().entity_mut(crate_entity).insert(metadata);
+    let r = call(
+        &mut app,
+        "lua.run",
+        json!({ "mod": "reader", "chunk": "local e = regia.find('crate') return e:metadata('quest'), e:metadata('weight'), e:metadata('scale'), e:metadata('locked'), e:metadata('offset'), e:metadata('missing'), e:metadata_keys()" }),
+    );
+    assert_eq!(r["ok"], json!(true), "{r}");
+    assert_eq!(
+        r["results"],
+        json!([
+            "q7",
+            3.0,
+            0.5,
+            true,
+            { "vec3": [1.0, 2.0, 3.0] },
+            null,
+            ["quest", "weight", "scale", "locked", "offset"]
+        ]),
+        "{r}"
+    );
+    // An entity without metadata answers nil and an empty list.
+    app.world_mut()
+        .entity_mut(crate_entity)
+        .remove::<EntityMetadata>();
+    let r = call(
+        &mut app,
+        "lua.run",
+        json!({ "mod": "reader", "chunk": "local e = regia.find('crate') return e:metadata('quest'), #e:metadata_keys()" }),
+    );
+    assert_eq!(r["results"], json!([null, 0.0]), "{r}");
+}

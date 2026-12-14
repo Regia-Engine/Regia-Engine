@@ -29,6 +29,58 @@ pub(crate) fn call(params: &Value) -> Result<Value, RpcError> {
             "report_only": ["drift", "dieted", "cooked", "never_touched"],
         }));
     }
+    match opt_str(params, "mode")? {
+        Some("pixels") => {
+            return crate::release_tools::compare_stills(
+                Path::new(required(params, "dev_stills")?),
+                Path::new(required(params, "package_stills")?),
+                params
+                    .get("threshold")
+                    .map(|v| v.as_f64().ok_or_else(|| bad_params("threshold must be a number")))
+                    .transpose()?
+                    .unwrap_or(0.03),
+            )
+            .map_err(|code| {
+                RpcError::new(
+                    protocol::INVALID_PARAMS,
+                    code,
+                    "cannot compare stills",
+                    "see package-parity guide",
+                )
+            });
+        }
+        Some("player") => {
+            let read = |key| -> Result<Vec<u8>, RpcError> {
+                use std::io::Read;
+                let path = required(params, key)?;
+                let meta = std::fs::symlink_metadata(path).map_err(|_| bad_params("cannot stat binary"))?;
+                if !meta.is_file() || meta.len() > 512 * 1024 * 1024 {
+                    return Err(bad_params("binary must be a regular file of at most 512 MiB"));
+                }
+                let mut bytes = Vec::new();
+                std::fs::File::open(path)
+                    .and_then(|f| f.take(512 * 1024 * 1024 + 1).read_to_end(&mut bytes))
+                    .map_err(|_| bad_params("cannot read binary"))?;
+                if bytes.len() > 512 * 1024 * 1024 || bytes.len() as u64 != meta.len() {
+                    return Err(bad_params("binary exceeds 512 MiB"));
+                }
+                Ok(bytes)
+            };
+            let rules: Vec<String> = serde_json::from_value(params["rules"].clone())
+                .map_err(|_| bad_params("rules must be a string array"))?;
+            return crate::release_tools::player_bytes(&read("player_bin")?, &read("dev_bin")?, &rules)
+                .map_err(|code| {
+                    RpcError::new(
+                        protocol::INVALID_PARAMS,
+                        code,
+                        "invalid forbidden rules",
+                        "use nonempty distinct literals",
+                    )
+                });
+        }
+        Some(_) => return Err(bad_params("mode must be pixels or player, or omitted")),
+        None => {}
+    }
     let dev_trace = required(params, "dev_trace")?;
     let dev_root = required(params, "dev_root")?;
     let package_trace = required(params, "package_trace")?;

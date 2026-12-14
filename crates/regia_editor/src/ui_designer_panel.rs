@@ -25,8 +25,8 @@ use crate::ui_designer_canvas::{
     device_frame, plan_group_move, plan_group_reorder, plan_transform, rect_of, ruler_step,
 };
 use crate::ui_designer_component::{
-    Exposed, assets_root, instance_node, load_component, make_component, palette_components,
-    set_instance_param, set_instance_slot,
+    CopyGeneratedRequest, Exposed, assets_root, copy_generated_to_document, instance_node, load_component,
+    make_component, palette_components, set_instance_param, set_instance_slot,
 };
 use crate::ui_designer_gpu::{ThemeChoice, preview_device, project_theme_files, theme_names, themed_preview};
 use crate::ui_designer_multi::{copy_text, parse_clipboard, paste_target, shared_fields};
@@ -78,6 +78,8 @@ pub struct UiDesignerPanelState {
     components: Option<(Option<PathBuf>, Vec<regia_ui::ui_component::ComponentInfo>)>,
     /// Each instance's inherited rows, for one document revision.
     inherited: Option<(u64, Vec<InheritedRows>)>,
+    /// Each instance's inherited child relative paths, parallel to `inherited` for one revision.
+    inherited_paths: Option<(u64, std::collections::HashMap<NodePath, Vec<NodePath>>)>,
     /// The hierarchy rows, for one (document serial, revision).
     tree: Option<TreeCache>,
     /// Make component: the new component's path under `assets/`.
@@ -127,6 +129,25 @@ pub struct UiDesignerPanelState {
     /// The Navigation section's armed Pick: the next preview click names that direction's neighbor
     /// of the selected node instead of selecting.
     nav_pick: Option<&'static str>,
+}
+
+impl UiDesignerPanelState {
+    /// Whether the panel draws the GPU-rendered themed preview instead of the schematic view.
+    #[must_use]
+    pub(crate) fn themed(&self) -> bool {
+        self.themed
+    }
+
+    /// Switches the panel's Themed preview toggle (ADR-13681).
+    pub(crate) fn set_themed(&mut self, themed: bool) {
+        if self.themed != themed {
+            self.themed = themed;
+            if !themed {
+                self.themed_cache = None;
+                self.themed_error = None;
+            }
+        }
+    }
 }
 
 /// A move or resize in the preview: what was held and the document and layout it started from.
@@ -236,6 +257,7 @@ fn canvas_nudge_keys(ui: &egui::Ui) -> Option<[f32; 2]> {
 /// Draws the UI designer tab.
 pub fn ui_designer_panel(ui: &mut egui::Ui, world: &mut World) {
     let _span = tracing::trace_span!("ui_designer_panel").entered();
+    crate::spacemouse_panes::PaneNav::publish(ui.ctx(), world);
     let mut designer = world.remove_resource::<UiDesigner>().unwrap_or_default();
     let mut state = world
         .remove_resource::<UiDesignerPanelState>()
@@ -382,6 +404,10 @@ fn draw(
         report(&mut error, apply_edit_keys(ui.ctx(), doc, &mut clipboard, keys));
     }
     ui.columns(3, |cols| {
+        for col in cols.iter_mut() {
+            let clip = col.clip_rect().intersect(col.max_rect());
+            col.set_clip_rect(clip);
+        }
         cols[0].add_enabled_ui(!runtime.interactive, |ui| {
             hierarchy(ui, doc, state, &mut clipboard, &mut error)
         });
@@ -752,6 +778,7 @@ fn hierarchy(
     }
     let tree = tree_rows(doc, state);
     let mut dropped = None;
+    let mut copy_generated: Option<CopyGeneratedRequest> = None;
     #[cfg(test)]
     tests::TREE_ROWS.with(|rows| rows.borrow_mut().clear());
     let chosen = doc.selected_nodes();
@@ -824,14 +851,41 @@ fn hierarchy(
                     let _ = doc.select(Some(path.clone()));
                 }
             }
-            // An instance's own nodes come from its component: listed dimmed, not editable.
-            for text in inherited {
-                ui.add_enabled(false, egui::Label::new(text.as_str()));
+            // An instance's own nodes come from its component: listed dimmed with Copy to document (SP-37).
+            for (text, child_path) in inherited {
+                ui.horizontal(|ui| {
+                    ui.add_enabled(false, egui::Label::new(text.as_str()));
+                    let btn = ui
+                        .small_button(tr!(
+                            "ed-ui-designer-panel-copy-to-document",
+                            "Copy to document"
+                        ))
+                        .on_hover_text(tr!(
+                            "ed-ui-designer-panel-copy-inherited-child-hint",
+                            "Copy this component into the document as ordinary editable nodes and select this child (one undo step)"
+                        ));
+                    #[cfg(test)]
+                    test_rect(
+                        ui,
+                        &format!("copy-inherited:{}:{}", path_string(path), path_string(child_path)),
+                        btn.rect,
+                    );
+                    if btn.clicked() {
+                        copy_generated = Some(CopyGeneratedRequest {
+                            node: path.clone(),
+                            child: Some(path_string(child_path)),
+                            ..CopyGeneratedRequest::default()
+                        });
+                    }
+                });
             }
         },
     );
     if let Some(op) = dropped {
         report(error, doc.apply(op));
+    }
+    if let Some(req) = copy_generated {
+        report(error, copy_generated_to_document(doc, &req));
     }
 }
 
@@ -917,7 +971,7 @@ fn preview_view(
     error: &mut Option<String>,
 ) {
     ui.heading(tr!("ed-ui-designer-panel-preview", "Preview"));
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         let current = SIZE_PRESETS
             .iter()
             .find(|(_, size, safe)| *size == doc.preview.size && *safe == doc.preview.safe_area)
@@ -1129,6 +1183,16 @@ fn preview_view(
         }
         state.view.pan[0] += d.x;
         state.view.pan[1] += d.y;
+    }
+    if state.fresh_input
+        && let Some(motion) = crate::spacemouse_panes::CanvasMotion::from_published(
+            ui,
+            egui::Id::new("regia_editor.ui_designer_canvas"),
+            rect,
+            false,
+        )
+    {
+        motion.apply_designer_view(&mut state.view, avail, frame.size);
     }
     let k = state.view.scale(avail, frame.size);
     let origin = state.view.origin(avail, frame.size);
@@ -1523,7 +1587,7 @@ fn canvas_toolbar(
     state: &mut UiDesignerPanelState,
     runtime: &mut crate::ui_designer_interactive::DesignerRuntime,
 ) {
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         let mut playing = runtime.interactive;
         let play = ui
             .checkbox(&mut playing, tr!("ed-ui-designer-panel-play", "Play"))
@@ -2613,6 +2677,33 @@ fn repeat_rows(
                 "ed-ui-designer-panel-add-a-child-it-is",
                 "Add a child: it is the template spawned per item."
             ));
+        } else {
+            let copy_btn = ui
+                .button(tr!(
+                    "ed-ui-designer-panel-copy-to-document",
+                    "Copy to document"
+                ))
+                .on_hover_text(tr!(
+                    "ed-ui-designer-panel-copy-repeat-hint",
+                    "Copy the generated repeat items into the document as ordinary editable nodes (one undo step)"
+                ));
+            #[cfg(test)]
+            {
+                test_rect(ui, "repeat-copy-to-document", copy_btn.rect);
+                test_id(ui, "repeat-copy-to-document", copy_btn.id);
+            }
+            if copy_btn.clicked() {
+                report(
+                    error,
+                    copy_generated_to_document(
+                        doc,
+                        &CopyGeneratedRequest {
+                            node: path.to_vec(),
+                            ..CopyGeneratedRequest::default()
+                        },
+                    ),
+                );
+            }
         }
     }
     let lists: Vec<String> = models.map_or(Vec::new(), |m| {
@@ -3422,12 +3513,13 @@ fn component_palette(ui: &mut egui::Ui, doc: &UiDesign, state: &mut UiDesignerPa
     clicked
 }
 
-/// One hierarchy row: the node, its label and, for an instance, its inherited nodes' lines.
+/// One hierarchy row: the node, its label and, for an instance, its inherited nodes' lines and
+/// relative paths inside the expanded component.
 #[derive(Debug, Clone)]
 struct TreeRow {
     path: NodePath,
     label: String,
-    inherited: Vec<String>,
+    inherited: Vec<(String, NodePath)>,
 }
 
 /// The hierarchy's rows, built once per document state (ADR-7326; the walk and the labels used
@@ -3439,13 +3531,27 @@ fn tree_rows(doc: &UiDesign, state: &mut UiDesignerPanelState) -> std::sync::Arc
     {
         return std::sync::Arc::clone(rows);
     }
-    let mut inherited: std::collections::HashMap<NodePath, Vec<String>> = inherited_rows(doc, state)
+    let inherited_list = inherited_rows(doc, state);
+    let paths_map = state
+        .inherited_paths
+        .as_ref()
+        .map(|(_, m)| m.clone())
+        .unwrap_or_default();
+    let mut inherited: std::collections::HashMap<NodePath, Vec<(String, NodePath)>> = inherited_list
         .into_iter()
         .map(|(path, nodes, _)| {
+            let rels = paths_map.get(&path).cloned().unwrap_or_default();
             let lines = nodes
                 .iter()
                 .skip(1)
-                .map(|(depth, label)| format!("{}{label} (inherited)", "  ".repeat(path.len() + depth)))
+                .enumerate()
+                .map(|(idx, (depth, label))| {
+                    let rel = rels.get(idx + 1).cloned().unwrap_or_default();
+                    (
+                        format!("{}{label} (inherited)", "  ".repeat(path.len() + depth)),
+                        rel,
+                    )
+                })
                 .collect();
             (path, lines)
         })
@@ -3481,14 +3587,17 @@ fn inherited_rows(doc: &UiDesign, state: &mut UiDesignerPanelState) -> Vec<Inher
     if state.inherited.as_ref().is_none_or(|(r, _)| *r != rev) {
         let assets = assets_root(doc);
         let mut out = Vec::new();
+        let mut rel_paths = std::collections::HashMap::new();
         walk(&doc.file().root, &mut Vec::new(), &mut |n, p| {
             if n.use_component.is_none() {
                 return;
             }
             let expansion = crate::ui_designer_preview::expand_instance(n, assets.as_deref());
             let mut nodes = Vec::new();
+            let mut paths = Vec::new();
             walk(&expansion.root, &mut Vec::new(), &mut |c, cp| {
                 nodes.push((cp.len(), crate::ui_designer::node_label(c)));
+                paths.push(cp.to_vec());
             });
             let problems = expansion
                 .diagnostics
@@ -3496,8 +3605,10 @@ fn inherited_rows(doc: &UiDesign, state: &mut UiDesignerPanelState) -> Vec<Inher
                 .map(|d| format!("{} {}: {}", d.code, d.node, d.message))
                 .collect();
             out.push((p.to_vec(), nodes, problems));
+            rel_paths.insert(p.to_vec(), paths);
         });
         state.inherited = Some((rev, out));
+        state.inherited_paths = Some((rev, rel_paths));
     }
     state
         .inherited
@@ -3506,7 +3617,7 @@ fn inherited_rows(doc: &UiDesign, state: &mut UiDesignerPanelState) -> Vec<Inher
         .unwrap_or_default()
 }
 
-/// An instance's inspector rows: its component (enter), bind root, parameters and problems.
+/// An instance's inspector rows: its component (enter), copy-to-document, bind root, parameters and problems.
 fn instance_rows(
     ui: &mut egui::Ui,
     doc: &mut UiDesign,
@@ -3533,6 +3644,32 @@ fn instance_rows(
                 .clicked()
         {
             state.enter = Some(root.join(&use_path));
+        }
+        let copy_btn = ui
+            .button(tr!(
+                "ed-ui-designer-panel-copy-to-document",
+                "Copy to document"
+            ))
+            .on_hover_text(tr!(
+                "ed-ui-designer-panel-copy-component-hint",
+                "Copy this component's generated nodes into the document as ordinary editable nodes (one undo step)"
+            ));
+        #[cfg(test)]
+        {
+            test_rect(ui, "instance-copy-to-document", copy_btn.rect);
+            test_id(ui, "instance-copy-to-document", copy_btn.id);
+        }
+        if copy_btn.clicked() {
+            report(
+                error,
+                copy_generated_to_document(
+                    doc,
+                    &CopyGeneratedRequest {
+                        node: path.to_vec(),
+                        ..CopyGeneratedRequest::default()
+                    },
+                ),
+            );
         }
     });
     text_row(ui, "bind_root", node.bind_root.clone().unwrap_or_default(), |v| {
@@ -5849,6 +5986,53 @@ mod tests {
         assert_eq!(panel.doc().revision(), revision, "the view is not the document");
     }
 
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn spacemouse_recorded_report_navigates_designer_without_editing() {
+        use regia_input::spacemouse::report::DeviceDecoder;
+        let panel = Panel::with_text(ABSOLUTE_DOC);
+        let ctx = egui::Context::default();
+        let mut world = World::new();
+        world.insert_resource(panel.designer);
+        let draw_frame = |world: &mut World, events| {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, WINDOW)),
+                events,
+                predicted_dt: 0.1,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| ui_designer_panel(ui, world));
+            out.textures_delta.clear();
+        };
+        draw_frame(&mut world, vec![]);
+        let rect = ctx
+            .data(|d| d.get_temp::<egui::Rect>(egui::Id::new(("ui-designer-test-rect", "canvas"))))
+            .expect("canvas rectangle");
+        let before = world.resource::<UiDesignerPanelState>().view;
+        let text = world
+            .resource::<UiDesigner>()
+            .doc()
+            .expect("open UI designer doc")
+            .text()
+            .expect("UI designer doc text");
+        let mut decoder = DeviceDecoder::new(None, 0xC635);
+        decoder.feed(&[1, 0x5e, 1, 0xa2, 0xfe, 0xa2, 0xfe]);
+        world.insert_resource(decoder.state());
+        draw_frame(&mut world, vec![egui::Event::PointerMoved(rect.center())]);
+        let after = world.resource::<UiDesignerPanelState>().view;
+        assert_ne!(after.pan, before.pan, "the HID report pans the designer");
+        assert!(after.zoom.is_some(), "the HID report zooms the designer");
+        assert_eq!(
+            world
+                .resource::<UiDesigner>()
+                .doc()
+                .expect("open UI designer doc")
+                .text()
+                .expect("UI designer doc text"),
+            text
+        );
+    }
+
     // ------------------------------------------------------------ ADR-7677
 
     /// Calls the designer agent method `name` (the main table or the component table) on a world
@@ -6549,5 +6733,130 @@ mod tests {
             !panel.doc().text().expect("text").contains("markup: false"),
             "off is not written"
         );
+    }
+
+    /// SP-37: clicking Copy to document on a generated component child row in the hierarchy or on
+    /// a repeat host in the inspector converts the generated nodes into ordinary editable nodes,
+    /// writes the exact same bytes as `editor.ui_designer_copy_to_document`, supports keyboard
+    /// activation, and restores the generated state on undo.
+    #[test]
+    fn copy_to_document_controls_materialize_inherited_and_repeat_with_agent_bytes() {
+        let dir = regia_test_utils::unique_temp_dir("ui-designer-panel-copy-doc");
+        let ui_dir = dir.join("assets/ui");
+        std::fs::create_dir_all(&ui_dir).expect("mkdir");
+        std::fs::write(
+            ui_dir.join("bar.ui.ron"),
+            r#"(version: 12, component: (params: [(name: "label", type: string, default: "HP", targets: [(node: "Label", property: text)])]), root: (name: "Bar", children: [(name: "Label", text: (spans: ["HP"]))]))"#,
+        )
+        .expect("write component");
+        let hud = ui_dir.join("hud.ui.ron");
+        std::fs::write(
+            &hud,
+            r#"(
+    version: 12,
+    root: (
+        name: "Hud",
+        children: [
+            (use: "ui/bar.ui.ron", name: "P1", params: {"label": "Hero"}),
+            (
+                name: "Rows",
+                repeat: (source: "InventoryVm.items", key: "id"),
+                children: [
+                    (name: "Row", children: [(name: "Title", text: (spans: ["-"]), bindings: [(source: ".name")])]),
+                ],
+            ),
+        ],
+    ),
+)
+"#,
+        )
+        .expect("write hud");
+        let open = || {
+            let mut designer = UiDesigner::default();
+            designer.open(&hud).expect("open");
+            {
+                let d = designer.doc_mut().expect("doc");
+                d.preview.repeat_count = 2;
+                d.preview
+                    .samples
+                    .insert("InventoryVm.items[0].name".into(), "Sword".into());
+                d.preview
+                    .samples
+                    .insert("InventoryVm.items[1].name".into(), "Shield".into());
+            }
+            designer
+        };
+        let mut panel = Panel {
+            ctx: egui::Context::default(),
+            designer: open(),
+            state: UiDesignerPanelState::default(),
+            runtime: Default::default(),
+        };
+        let original = write_ui_ron(panel.doc().file()).expect("write original");
+        panel.frame(Vec::new());
+
+        // Click inline "Copy to document" on the inherited Label row in the hierarchy.
+        let undo = panel.doc().undo_len();
+        panel.click(panel.rect("copy-inherited:/0:/0").center());
+        assert!(panel.designer.error.is_none(), "{:?}", panel.designer.error);
+        assert_eq!(panel.doc().undo_len(), undo + 1, "one undo step");
+        assert_eq!(panel.doc().selection.as_deref(), Some(&[0, 0][..]));
+        assert!(panel.doc().file().root.children[0].use_component.is_none());
+        let ours_comp = write_ui_ron(panel.doc().file()).expect("write ours");
+        let (mut twin, out) = agent(
+            open(),
+            "editor.ui_designer_copy_to_document",
+            json!({ "node": "#P1", "child": "/0" }),
+        );
+        assert_eq!(out["kind"], "component");
+        assert_eq!(out["node"], "/0/0");
+        assert_eq!(
+            write_ui_ron(twin.doc_mut().expect("doc").file()).expect("write twin"),
+            ours_comp,
+            "panel hierarchy copy-to-document matches agent bytes"
+        );
+
+        // Undo restores the component instance, then test keyboard Enter on the inspector's Copy to document button.
+        panel.doc().undo().expect("undo comp");
+        assert_eq!(write_ui_ron(panel.doc().file()).expect("write"), original);
+        panel.doc().select(Some(vec![0])).expect("select instance");
+        panel.frame(Vec::new());
+        panel.focus("instance-copy-to-document");
+        panel.key(egui::Key::Enter, egui::Modifiers::NONE);
+        panel.frame(Vec::new());
+        assert!(
+            panel.doc().file().root.children[0].use_component.is_none(),
+            "Enter on focused Copy to document button materializes the component"
+        );
+
+        // Select the repeat host and activate Copy to document in the Repeat inspector.
+        panel.doc().select(Some(vec![1])).expect("select repeat");
+        panel.frame(Vec::new());
+        let undo_rep = panel.doc().undo_len();
+        panel.focus("repeat-copy-to-document");
+        panel.key(egui::Key::Enter, egui::Modifiers::NONE);
+        panel.frame(Vec::new());
+        assert!(panel.designer.error.is_none(), "{:?}", panel.designer.error);
+        assert_eq!(panel.doc().undo_len(), undo_rep + 1);
+        assert!(panel.doc().file().root.children[1].repeat.is_none());
+        assert_eq!(panel.doc().file().root.children[1].children.len(), 2);
+        let ours_both = write_ui_ron(panel.doc().file()).expect("write both");
+        let (mut twin, rep_out) = agent(
+            twin,
+            "editor.ui_designer_copy_to_document",
+            json!({ "node": "#Rows" }),
+        );
+        assert_eq!(rep_out["kind"], "repeat");
+        assert_eq!(
+            write_ui_ron(twin.doc_mut().expect("doc").file()).expect("write twin both"),
+            ours_both,
+            "panel repeat copy-to-document matches agent bytes"
+        );
+
+        // Undoing both restores the original generated document byte-for-byte.
+        panel.doc().undo().expect("undo repeat");
+        panel.doc().undo().expect("undo instance");
+        assert_eq!(write_ui_ron(panel.doc().file()).expect("write"), original);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

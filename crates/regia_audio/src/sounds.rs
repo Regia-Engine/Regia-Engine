@@ -343,7 +343,7 @@ pub fn reload_sound_files(
         if change.kind != regia_asset::SourceKind::Audio {
             continue;
         }
-        let started = std::time::Instant::now();
+        let started = regia_core::clock::Instant::now();
         let outcome = match sounds.reload_file(&change.path) {
             Ok(0) => continue,
             Ok(_) => regia_asset::WatchOutcome::Reloaded,

@@ -584,7 +584,7 @@ impl GraphModel {
         }
     }
 
-    fn check_scope(&self, scope: &Scope) -> Result<(), String> {
+    pub(super) fn check_scope(&self, scope: &Scope) -> Result<(), String> {
         match scope {
             Scope::Root => Ok(()),
             Scope::State { machine, state } => {
@@ -643,23 +643,23 @@ impl GraphModel {
         for d in &doomed {
             self.nodes.remove(d);
         }
-        self.clear_references(&doomed);
+        self.clear_references(|id| doomed.contains(&id));
         Ok(())
     }
 
-    fn clear_references(&mut self, ids: &[NodeId]) {
-        if self.output.is_some_and(|o| ids.contains(&o)) {
+    pub(super) fn clear_references(&mut self, contains: impl Fn(NodeId) -> bool) {
+        if self.output.is_some_and(&contains) {
             self.output = None;
         }
         for node in self.nodes.values_mut() {
             for input in &mut node.inputs {
-                if input.is_some_and(|c| ids.contains(&c)) {
+                if input.is_some_and(&contains) {
                     *input = None;
                 }
             }
             if let NodeKind::StateMachine(m) = &mut node.kind {
                 for state in &mut m.states {
-                    if state.output.is_some_and(|o| ids.contains(&o)) {
+                    if state.output.is_some_and(&contains) {
                         state.output = None;
                     }
                 }
@@ -669,7 +669,7 @@ impl GraphModel {
 
     /// Detaches `id` from whatever consumes it (a parent input or a scope output).
     fn detach(&mut self, id: NodeId) {
-        self.clear_references(&[id]);
+        self.clear_references(|other| other == id);
     }
 
     /// Whether `ancestor` is reachable from `id` through inputs (cycle check).

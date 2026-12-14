@@ -210,8 +210,9 @@ same output); a second `upgrade-project --write` with the same `--engine` change
 - `upgrade-project`: on every template, a project pinned to a previous release directory and line `0.1` upgrades to
   this engine's release directory: pins rewritten, line stamped, backups written, a second run is a no-op;
   `engine_too_old` and `upgrade_unsupported` refuse without writing.
-- Every template compiles against this engine: `regia new`, then `cargo check` (the `--ignored` test
-  `every_template_compiles_against_this_engine`, nightly). Its first run found the First Person template broken on
+- Every template compiles against this engine: `regia new`, then `cargo check` (the test
+  `every_template_compiles_against_this_engine`; in the default test set since ADR-12416, so the merge gate runs it,
+  plus the nightly `templates-compile` job). Its first run found the First Person template broken on
   v0.2.5 (`Vec3` not imported), a defect no job caught because `docs/06`'s `templates` row had no job behind it.
 - **Acceptance at v1.0** (§ 3.7a item 3, not runnable in a lane): CI runs, for two consecutive tags `vA` and `vB` and
   every template, `regia new` with `vA`'s CLI and release, `regia upgrade-project --write --engine path:<vB release>`
@@ -237,9 +238,12 @@ No per-frame work. `engine package` hashes the tree once (BLAKE3, I/O bound: the
 
 ## 11. Out of scope
 
+Each row below is parked under O-SPECOUT (ADR-10625) unless it names a lane or says it is built:
+
 - Running a private registry, publishing crates, licensing or access control (owner, § 8 Q15).
 - Prebuilt engine binaries in the release (the `cargo xtask dist` test bundles stay separate) and a release archive
   (`.tar`/`.zip`); the directory is the unit, archived with standard tools.
 - Rewriting host source code for API changes (the release notes list them).
 - The CI job across two real tags (§ 9 gives the command; it needs two tags that carry this spec).
+  Work item `v09-freeze-upgrade-ci`.
 - Build budgets (§ 3.7a item 2: `cargo xtask build-times` exists) and the support channel (item 4, owner).

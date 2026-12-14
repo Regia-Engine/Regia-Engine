@@ -136,6 +136,8 @@ pub struct PlannedDraw {
     pub zone: String,
     /// Where each instance goes.
     pub transforms: Vec<glam::Affine3A>,
+    /// Morph target weights to blend on the CPU when the pick changes (spec 42 § 5.3).
+    pub morph_weights: std::collections::BTreeMap<String, f32>,
 }
 
 /// What a zone looks like now. Keyed so the renderer can tell a real change from a repeat.
@@ -158,6 +160,8 @@ pub struct ScenePlan {
     pub materials: std::collections::BTreeMap<String, PlannedMaterial>,
     /// What had to fall back to a neutral look: a zone with no usable library entry. Empty on a good package.
     pub problems: Vec<String>,
+    /// Part parameters clamped to their kit ranges (spec 42 § 5.3).
+    pub clamped_params: Vec<regia_configurator::runtime::ClampedParam>,
 }
 
 /// The configurator: picks, availability, the build.

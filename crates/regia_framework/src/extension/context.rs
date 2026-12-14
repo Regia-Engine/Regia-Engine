@@ -313,6 +313,14 @@ impl<'a> ExtensionContext<'a> {
         }
     }
 
+    /// The extension that owns the registration `(kind, name)`, if claimed.
+    ///
+    /// Hosts can check related claims before adding descriptors, without changing the registry.
+    #[must_use]
+    pub fn registration_owner(&self, kind: RegistrationKind, name: &str) -> Option<&str> {
+        self.registry.owner_of(kind, name)
+    }
+
     /// Records `(this extension, kind, name)` for a registration a host keeps itself: importers,
     /// panels and inspectors. The kinds this context registers go through their own calls, which
     /// hold the naming rules, so claiming one here would squat on another extension's name.
@@ -331,7 +339,11 @@ impl<'a> ExtensionContext<'a> {
             | RegistrationKind::Overlay
             | RegistrationKind::EditorSetting
             | RegistrationKind::BuildHook
-            | RegistrationKind::EditorWorkspace => "editor_panel",
+            | RegistrationKind::EditorWorkspace
+            | RegistrationKind::EditorEventHandler
+            | RegistrationKind::EditorStartup
+            | RegistrationKind::LocGatherSource
+            | RegistrationKind::AssetValidator => "editor_panel",
             other => {
                 return Err(ExtensionError::NotSupported(format!(
                     "`{}` registrations go through their own call",

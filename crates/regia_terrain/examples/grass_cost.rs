@@ -14,6 +14,10 @@
 //! `GRASS_COST_SAMPLES` (the heightfield side, default 4097). Frames render with three in
 //! flight and no readback; the medians cover the last three quarters of each burst. The eye
 //! creeps forward so no held-view reuse applies (the grass regenerates every frame).
+//! `GRASS_COST_TRAMPLE=1` drives the trample field (spec 141 § 7.2, ADR-11174) every frame: 64
+//! walkers and one 2000 kg vehicle around the eye stamp it, and 8 gust fronts cross the field, so
+//! the shared-forward and frame times include the stamp pass and the blades' lean (compare with a
+//! run without it).
 //! `GRASS_COST_PNG=<dir/stem>` also writes one frame per tier, `<dir/stem>_<tier>.png` (read back
 //! after each burst).
 
@@ -83,11 +87,90 @@ struct Sample {
 /// The bench's knobs (environment, see the module docs).
 #[derive(Clone, Copy)]
 struct Knobs {
+    trample: bool,
     width: u32,
     height: u32,
     preset: RenderProfilePreset,
     frames: usize,
     eye_height: f32,
+}
+
+/// One frame of the trample load: 64 walkers on an 8 × 8 grid 2 m apart in front of the eye,
+/// each walking at 1.5 m/s on its own heading, one 2000 kg body at 15 m/s, 8 gust fronts.
+fn trample_frame(
+    handle: &regia_terrain::TerrainGrassHandle,
+    field: &mut regia_terrain::grass::trample::TrampleField,
+    classes: &[(String, regia_terrain::grass::trample::TrampleRecovery)],
+    tick: u64,
+    eye: [f32; 2],
+) {
+    use regia_terrain::grass::blade_response::BladeFront;
+    use regia_terrain::grass::trample::{TrampleCapsule, TramplePusher};
+    let t = tick as f32 / 60.0;
+    let mut pushers = Vec::new();
+    for i in 0..64u64 {
+        let a = i as f32 * 0.7;
+        let v = [1.5 * a.cos(), 1.5 * a.sin()];
+        let base = [
+            eye[0] - 7.0 + 2.0 * (i % 8) as f32,
+            eye[1] - 24.0 + 2.0 * (i / 8) as f32,
+        ];
+        let x = base[0] + v[0] * (t % 4.0);
+        let z = base[1] + v[1] * (t % 4.0);
+        pushers.push(TramplePusher {
+            key: i,
+            capsules: vec![TrampleCapsule {
+                a: [x, 0.3, z],
+                b: [x, 1.5, z],
+                radius: 0.3,
+            }],
+            velocity: [v[0], 0.0, v[1]],
+            mass_kg: 70.0,
+            strength: 1.0,
+            ground_y: 0.0,
+        });
+    }
+    let vx = eye[0] - 20.0 + 15.0 * (t % 3.0);
+    pushers.push(TramplePusher {
+        key: 1000,
+        capsules: vec![TrampleCapsule {
+            a: [vx - 2.0, 1.0, eye[1] - 30.0],
+            b: [vx + 2.0, 1.0, eye[1] - 30.0],
+            radius: 1.0,
+        }],
+        velocity: [15.0, 0.0, 0.0],
+        mass_kg: 2000.0,
+        strength: 1.0,
+        ground_y: 0.0,
+    });
+    field.rebase_for(tick);
+    field.recenter(eye);
+    field.stamp_tick(tick, 60.0, &pushers);
+    let epoch = field.epoch();
+    let fronts = (0..8)
+        .map(|i| BladeFront {
+            origin: [eye[0] - 200.0, eye[1] - 50.0 * i as f32],
+            direction: [1.0, 0.0],
+            spawn_s: 0.0,
+            speed: 12.0,
+            strength: 4.0,
+            lateral: 300.0,
+            rise: 15.0,
+            decay: 60.0,
+        })
+        .collect();
+    let now = (tick - epoch) as f32;
+    handle.set_trample(regia_terrain::grass::trample_run::GrassTrampleUpload {
+        frame: field.take_frame(),
+        side: 512,
+        texel_m: 0.125,
+        epoch,
+        now_ticks: now,
+        prev_ticks: now - 1.0,
+        hz: 60.0,
+        classes: classes.to_vec(),
+        fronts,
+    });
 }
 
 fn burst(
@@ -99,6 +182,7 @@ fn burst(
     png: Option<&str>,
 ) -> Sample {
     let Knobs {
+        trample,
         width,
         height,
         preset,
@@ -172,7 +256,20 @@ fn burst(
     let mut in_flight = std::collections::VecDeque::new();
     let mut samples = Vec::new();
     let mut last = Instant::now();
+    let trample_classes = regia_terrain::grass::trample_run::GrassTrample::default()
+        .classes()
+        .to_vec();
+    let mut field = regia_terrain::grass::trample::TrampleField::new(512, 0.125, 400.0, 60.0);
     for k in 0..frames {
+        if trample {
+            trample_frame(
+                &handle,
+                &mut field,
+                &trample_classes,
+                k as u64 + 1,
+                [eye[0], eye[2] - 0.02 * k as f32],
+            );
+        }
         // The eye creeps 2 cm a frame toward −Z.
         let dz = -0.02 * k as f32;
         frame.eye = [eye[0], eye[1], eye[2] + dz];
@@ -260,7 +357,9 @@ fn main() {
     let eye_height = env_or("GRASS_COST_EYE", 1.6f32);
     let samples = env_or("GRASS_COST_SAMPLES", 4097u32).clamp(65, 4097);
     let png = regia_core::brand::env_var("GRASS_COST_PNG").ok();
+    let trample = regia_core::brand::env_var("GRASS_COST_TRAMPLE").is_ok_and(|v| v == "1");
     let knobs = Knobs {
+        trample,
         width,
         height,
         preset,

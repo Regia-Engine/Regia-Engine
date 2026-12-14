@@ -21,6 +21,11 @@ postcard = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 
+# Browser builds (spec 141 § 4, ADR-11334): Bevy's platform layer takes its `Instant` from `web-time` and
+# `uuid` its randomness from the browser. Scoped to wasm32, so no native build sees the feature.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+bevy_reflect = { workspace = true, features = ["web"] }
+
 [dev-dependencies]
 glam = { workspace = true }
 

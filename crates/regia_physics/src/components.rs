@@ -210,6 +210,13 @@ pub struct RigidBody {
     pub locked_axes: LockedAxes,
     /// Dominance group: a body never gets pushed by a body in a lower group (rapier dominance).
     pub dominance_group: i8,
+    /// Create the body asleep (ADR-14785): it spawns at rest, counts as asleep from creation and
+    /// reports no [`BodySlept`](crate::BodySlept). On the rapier backend its first step settles it
+    /// (on a support by the contact solver's settling; a free body drops one step of gravity)
+    /// and it then stays asleep until something wakes it (ADR-14877). Applies only to a `Dynamic` body
+    /// with `can_sleep`; on any other body it is ignored. Read when the body is created; a
+    /// later edit has no effect.
+    pub start_asleep: bool,
 }
 
 impl Default for RigidBody {
@@ -223,6 +230,7 @@ impl Default for RigidBody {
             can_sleep: true,
             locked_axes: LockedAxes::FREE,
             dominance_group: 0,
+            start_asleep: false,
         }
     }
 }
@@ -542,6 +550,22 @@ impl ActiveEvents {
     };
 }
 
+/// What a collider takes part in (spec 15 § 3, ADR-14719).
+#[derive(Reflect, Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ColliderRole {
+    /// Collides, pushes, raises contact events and is found by queries.
+    #[default]
+    Solid,
+    /// Overlaps without pushing and raises trigger events (the same as [`Collider::sensor`]).
+    Sensor,
+    /// Found by raycasts, shape casts, overlaps and closest-point queries only: never in a
+    /// contact pair, no mass, no contact, collision or trigger events. A query accepts it when
+    /// the collider's own layer bit is in the query's layer mask (its layer row's collision
+    /// mask is ignored, so a query-only collider on a layer that collides with nothing is still
+    /// found).
+    QueryOnly,
+}
+
 /// A collider (spec 15 § 2): a shape at an offset from its body, with a physical material,
 /// a collision layer and event flags. On a child entity without a [`RigidBody`] it attaches
 /// to the nearest ancestor body (compound, spec 15 § 2).
@@ -552,8 +576,18 @@ pub struct Collider {
     pub shape: ColliderShape,
     /// Pose of the shape relative to its body (spec 15 § 2 `offset`).
     pub offset: Transform,
-    /// Sensor colliders overlap but never push (trigger volumes).
+    /// Sensor colliders overlap but never push (trigger volumes). `true` is the same as
+    /// [`ColliderRole::Sensor`]; together with [`ColliderRole::QueryOnly`] the collider is
+    /// invalid and is not built.
     pub sensor: bool,
+    /// What the collider takes part in ([`ColliderRole`]); see [`Collider::effective_role`].
+    pub role: ColliderRole,
+    /// A second, detailed shape that only queries with `QueryGeometry::Complex` test (a window
+    /// frame for a box wall, a mesh for a hull). Same offset as `shape`; it never collides and
+    /// adds no mass. Its bounds must lie within `shape`'s bounds grown by
+    /// `regia_phys_core::body::MAX_QUERY_GEOMETRY_OVERHANG`, otherwise it is skipped with a
+    /// warning and complex queries fall back to `shape`.
+    pub query_shape: Option<ColliderShape>,
     /// Friction coefficient (0 = ice, 1 = rough).
     #[reflect(@Range(0.0..=2.0))]
     pub friction: f32,
@@ -582,6 +616,8 @@ impl Default for Collider {
             shape: ColliderShape::default(),
             offset: Transform::IDENTITY,
             sensor: false,
+            role: ColliderRole::Solid,
+            query_shape: None,
             friction: 0.5,
             restitution: 0.0,
             density: 1.0,
@@ -591,6 +627,62 @@ impl Default for Collider {
             active_events: ActiveEvents::default(),
             contact_force_threshold: 0.0,
         }
+    }
+}
+
+impl Collider {
+    /// The role the backend builds: `role`, except that `sensor = true` on a
+    /// [`ColliderRole::Solid`] collider makes it a sensor. `None` for `sensor = true` together
+    /// with [`ColliderRole::QueryOnly`], which is invalid (a query-only collider raises no
+    /// trigger events).
+    pub fn effective_role(&self) -> Option<ColliderRole> {
+        match (self.sensor, self.role) {
+            (true, ColliderRole::QueryOnly) => None,
+            (true, _) => Some(ColliderRole::Sensor),
+            (false, role) => Some(role),
+        }
+    }
+
+    /// A heightfield collider in sim-grid placement: sample `(ix, iz)` sits at
+    /// `(ix * spacing, iz * spacing)` from the collider's body origin, so the grid starts at the
+    /// origin and runs towards `+X` and `+Z`. This is the layout of a simulation height grid that
+    /// spaces `n` samples `width / n` apart from its corner. [`ColliderShape::HeightField`] on its
+    /// own is centred on the collider and stretched over `scale`, which spaces the samples
+    /// `scale / (n - 1)` apart (the engine terrain's layout).
+    ///
+    /// `heights` uses the [`ColliderShape::HeightField`] layout: sample `(ix, iz)` is
+    /// `heights[iz + ix * samples_z]` (Z runs fastest), and a NaN height is a hole. The result is
+    /// a [`ColliderShape::HeightField`] spanning `spacing * (samples - 1)` on each axis with
+    /// [`Collider::offset`] moving its centre to half that span, so the surface passes through
+    /// every sample exactly where the grid puts it. Every other field is the default.
+    ///
+    /// `None` when either axis has fewer than two samples, `heights` does not hold
+    /// `samples_x * samples_z` values, or `spacing` is not a positive finite number.
+    pub fn sim_grid_heightfield(
+        samples_x: usize,
+        samples_z: usize,
+        heights: Vec<f32>,
+        spacing: f32,
+    ) -> Option<Self> {
+        if samples_x < 2
+            || samples_z < 2
+            || samples_x.checked_mul(samples_z) != Some(heights.len())
+            || !(spacing.is_finite() && spacing > 0.0)
+        {
+            return None;
+        }
+        let span_x = spacing * (samples_x - 1) as f32;
+        let span_z = spacing * (samples_z - 1) as f32;
+        Some(Self {
+            shape: ColliderShape::HeightField {
+                nx: samples_z,
+                nz: samples_x,
+                heights,
+                scale: Vec3::new(span_x, 1.0, span_z),
+            },
+            offset: Transform::from_translation(Vec3::new(span_x * 0.5, 0.0, span_z * 0.5)),
+            ..Self::default()
+        })
     }
 }
 
@@ -843,6 +935,28 @@ mod tests {
             }
             _ => panic!("expected Box"),
         }
+    }
+
+    #[test]
+    fn sim_grid_heightfield_starts_at_the_origin() {
+        let collider = Collider::sim_grid_heightfield(4, 3, vec![0.0; 12], 2.0).expect("valid grid");
+        match &collider.shape {
+            ColliderShape::HeightField { nx, nz, scale, .. } => {
+                assert_eq!((*nx, *nz), (3, 4), "nx counts Z samples, nz counts X samples");
+                assert_eq!(*scale, Vec3::new(6.0, 1.0, 4.0));
+            }
+            _ => panic!("expected HeightField"),
+        }
+        // The field spans [-0.5, 0.5] * scale around the offset: [0, 6] x [0, 4].
+        assert_eq!(collider.offset.translation, Vec3::new(3.0, 0.0, 2.0));
+    }
+
+    #[test]
+    fn sim_grid_heightfield_rejects_bad_grids() {
+        assert!(Collider::sim_grid_heightfield(1, 3, vec![0.0; 3], 1.0).is_none());
+        assert!(Collider::sim_grid_heightfield(3, 3, vec![0.0; 8], 1.0).is_none());
+        assert!(Collider::sim_grid_heightfield(3, 3, vec![0.0; 9], 0.0).is_none());
+        assert!(Collider::sim_grid_heightfield(3, 3, vec![0.0; 9], f32::NAN).is_none());
     }
 
     #[test]

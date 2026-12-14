@@ -721,7 +721,13 @@ fn texture_pushes(
                         eprintln!("regia dcc-feed: texture URI is not UTF-8");
                         continue;
                     };
-                    let file = path.parent().unwrap_or_else(|| Path::new(".")).join(&decoded);
+                    let folder = path.parent().unwrap_or_else(|| Path::new("."));
+                    let Some(file) = texture_inside_folder(folder, &decoded) else {
+                        eprintln!(
+                            "regia dcc-feed: texture URI `{decoded}` leaves the glTF's folder; skipped"
+                        );
+                        continue;
+                    };
                     let Ok(bytes) = std::fs::read(&file) else {
                         eprintln!("regia dcc-feed: cannot read texture {}", file.display());
                         continue;
@@ -743,6 +749,20 @@ fn texture_pushes(
         });
     }
     out
+}
+
+/// The file a decoded texture URI names inside `folder` (the glTF's folder), or `None` when it
+/// would leave it (KI-TL-016): the shared lexical rule (no `..`, absolute, drive or device
+/// name; a backslash separates), and, when the file exists, its resolved path (symbolic links
+/// followed) still inside the resolved folder. A missing file is returned for the read to report.
+fn texture_inside_folder(folder: &Path, decoded: &str) -> Option<std::path::PathBuf> {
+    let relative = regia_core::project_path::check_relative(decoded).ok()?;
+    let file = folder.join(relative);
+    match (file.canonicalize(), folder.canonicalize()) {
+        (Ok(real), Ok(root)) => real.starts_with(&root).then_some(file),
+        (Err(_), _) => Some(file),
+        (Ok(_), Err(_)) => None,
+    }
 }
 
 /// The MIME type a texture file extension names (unknown extensions stay JPEG, the old default).
@@ -2120,6 +2140,53 @@ mod edge_tests {
             assert_eq!(bytes, expected);
         }
         std::fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    /// KI-TL-016: an external texture URI must name a file inside the glTF's folder. A `..`
+    /// segment (also percent-encoded or backslash-separated), an absolute path, a drive name
+    /// and a symbolic link that resolves outside the folder are refused (the texture is skipped
+    /// with a stderr line); a file in a subfolder still arrives.
+    #[test]
+    fn ki_tl_016_dcc_feed_texture_uris_stay_inside_the_gltf_folder() {
+        let root = regia_test_utils::unique_temp_dir("dcc-uri-confine");
+        let model = root.join("model");
+        std::fs::create_dir_all(model.join("tex")).expect("model folder");
+        std::fs::write(root.join("secret.png"), b"outside").expect("outside file");
+        std::fs::write(model.join("tex/in.png"), b"inside").expect("inside file");
+        let outside = root.join("secret.png");
+        let absolute = outside.to_string_lossy().replace('\\', "/");
+        // The link exists on Unix only; elsewhere the name is a missing file, skipped too.
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, model.join("link.png")).expect("symlink");
+        let uris = [
+            "tex/in.png".to_owned(),
+            "../secret.png".to_owned(),
+            "tex/..%2F..%2Fsecret.png".to_owned(),
+            "..\\secret.png".to_owned(),
+            absolute,
+            "C:secret.png".to_owned(),
+            "link.png".to_owned(),
+        ];
+        let images: Vec<serde_json::Value> =
+            uris.iter().map(|uri| serde_json::json!({ "uri": uri })).collect();
+        let json = serde_json::json!({ "asset": { "version": "2.0" }, "images": images });
+        let document = gltf::Gltf::from_slice(json.to_string().as_bytes())
+            .expect("glTF image references")
+            .document;
+        let textures = texture_pushes(&model.join("scene.gltf"), &document, &[]);
+        let arrived: Vec<Vec<u8>> = textures
+            .iter()
+            .map(|t| match &t.source {
+                TextureSource::Encoded { bytes, .. } => bytes.clone(),
+                other => panic!("unexpected source {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            arrived,
+            vec![b"inside".to_vec()],
+            "only the texture inside the folder is read"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

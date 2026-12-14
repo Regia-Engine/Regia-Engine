@@ -1,7 +1,9 @@
 # 41 — In-level functional tests and the multi-process session harness
 
-Status: proposed (ADR-1581); built (ADR-1673, ADR-1953, ADR-2137, ADR-2755; conformance audit ADR-5637, § 13). Plan item G10, target v0.3.x (b); the multi-client part of the harness waits for `regia_net`
-(v0.5.0) but its single-process and server-plus-client-stub forms ship first. Crates: `regia_framework::functional`
+Status: built (`crates/regia_framework/src/functional/mod.rs`, `crates/regia_test_utils/src/functional.rs`, `crates/regia_cli/src/commands/test.rs`; proposed in ADR-1581, built in ADR-1673, ADR-1953, ADR-2137, ADR-2755; conformance audit ADR-5637, § 13).
+Plan item G10, target v0.3.x (b). The single-process, non-networked multi-instance, remote and device forms of the
+harness are built (`crates/regia_cli/tests/session_harness.rs`); the server-plus-networked-clients check of § 8 item 21
+is not built: no session test drives `regia_net`. Crates: `regia_framework::functional`
 (runtime), `regia_agent` (surface), `regia_cli` (`regia test`), `regia_test_utils::functional` (helpers for `cargo test`).
 Reviewed: integ/specs (ADR-1585), 2026-10-28.
 Builders read this file plus the ambient rule docs (`docs/06-testing-and-ci.md`, spec 23, spec 28 for the log markers).
@@ -25,8 +27,9 @@ Regia has cargo unit tests, golden images, `play.expect` / `play.wait_until` dri
 **Baseline (implemented):** the agent protocol with `play.expect` and `play.wait_until` (`regia_agent`, spec 23 § 3.5); the agent server
 binds `127.0.0.1` on a random port and advertises itself in `<project>/.regia/agent/endpoint.json` plus a `token` file
 (`regia_agent::endpoint::{agent_dir, write, read}`); the soak/replay helpers and `unique_temp_dir` in `regia_test_utils`; the log
-contract with panic/assert/fatal markers (spec 28); the settings registry behind the agent's settings methods. Not built: everything
-in this spec (no `functional` module, no `regia test`, no session library).
+contract with panic/assert/fatal markers (spec 28); the settings registry behind the agent's settings methods. When this spec was written,
+nothing in it was built (no `functional` module, no `regia test`, no session library); § 13 (ADR-5637) records it as
+built.
 
 Not in scope: unit-test and golden machinery (spec 06), network simulation (`regia_net`), hardware-farm scheduling, building the game
 (the harness takes a finished build or a cargo target), visual scripting of tests, an editor test browser beyond a list panel.
@@ -341,7 +344,7 @@ Harness:
 18. Agent directory override: `REGIA_AGENT_DIR` makes `endpoint::agent_dir` return that path; unset keeps today's behavior (unit test in `regia_agent`). With no project the running app still advertises there (ADR-10933: `regia_agent` test `agent_dir_without_project`).
 19. Real game (lead's rigs): the arena sample's smoke session on Linux and Windows. *Status (ADR-2755):* `samples/arena/smoke.session.ron` starts `arena --smoke`. `render` is unset, so the harness sets `REGIA_SESSION_RENDER=0`, and the desktop binary still opens a window (§ 2.8). The in-process test `samples/arena/tests/smoke_test.rs` uses `MinimalPlugins` and opens no window. The Linux command is `regia test session samples/arena/smoke.session.ron`; the Windows run is the same command on the Windows rig (lead).
 20. Android (needs a device): `regia test --platform android` over `adb` (agent port forwarded) runs the smoke level; commands recorded in the book page after the lead verifies.
-21. Server plus clients: testable once `regia_net` exists; until then `count: 4` of a non-networked role proves launch, directories and ordering only.
+21. Server plus clients: not built: no session-harness test drives `regia_net`. `count: 4` of a non-networked role is what proves launch, directories and ordering.
 
 Acceptance: a team places a test in a level, runs `regia test` in CI with exit codes and a JUnit report, repeats a body across levels, and runs a
 multi-process session where one failing process fails the whole session with its logs kept.
@@ -351,7 +354,7 @@ multi-process session where one failing process fails the whole session with its
 - Linux, Windows: `std::process::Command`; on Windows children are stopped with `Child::kill` after a graceful quit request through the agent; no POSIX signals assumed; arguments with spaces and non-ASCII pass as separate strings.
 - Android aarch64: no launching other roles on device; a device role is one game instance reached over `adb` port forwarding (`Remote(address)` in the session file, `address` being `127.0.0.1:<port>` or `attached`, the endpoint `regia install-android --attach` wrote; ADR-1953); functional tests run in-process on device as on desktop. The runner is dev-build only. As built (ADR-2137): one role of a session with a local build may carry `remote: Some(address)` (format v2), so a desktop server and a device client run as one session; `regia test --platform android [--address A]` runs the tests of the game already on the device without a session file.
 - Shipping: `FunctionalTestPlugin` and `functest.*` exist only with cargo feature `functional-tests` (on through `regia`'s defaults and `agent`, off in a shipping profile with `no_default_features`, as for `agent`; ADR-1953); `regia package` strips `FunctionalTest` entities in the `shipping` profile (warning count, not an error) and leaves out `.functest.ron`, `.expected.ron` and `.session.ron`.
-- macOS: testing-only, as Linux.
+- macOS: a shipping platform (ADR-8821; `crates/regia_platform/src/platform/macos.rs`), as Linux.
 
 ## 10. Budgets (informational; tests assert counts, not time)
 
@@ -367,6 +370,7 @@ count all agree on 1,000). Wall-time budgets stay informational, per this sectio
 
 Rendering-comparison assertions (use goldens), network fault injection (`regia_net`), a long-lived test server for fleets, parallel tests in one
 process, a visual graph for test bodies, a fuller editor UI. Follow-ups: `repeat`/`parallel` in scripts, per-test counters in the report, sharding.
+Parked (O-SPECOUT, ADR-10625).
 
 ## 12. Provenance
 

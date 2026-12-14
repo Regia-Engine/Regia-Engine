@@ -453,9 +453,11 @@ rows; a mismatch is `CorruptDatabase`.
 `format_version` 1 and 2. Version 1 is stamped to 2 (`migrate_motiondb` only rewrites the version;
 the database a v1 file builds is unchanged). A source version above 2 returns
 `UnsupportedFormatVersion { found, supported: 2 }`. A cooked payload of version 1 still loads (its
-schema has no contacts); versions 1 and 2 load without the optional arrays. A cooked version above 3 returns
-`UnsupportedFormatVersion { supported: 3 }`. `regia upgrade-project` runs the source migrator over `.motiondb.ron`
-files and the cooked migrator over cooked databases (version 1 or 2 to 3, header kept, the clip speeds added).
+schema has no contacts); versions 1 and 2 load without the optional arrays. Version 3 loads with those
+arrays and an empty host distance-clip list. A cooked version above 4 returns
+`UnsupportedFormatVersion { supported: 4 }`. `regia upgrade-project` runs the source migrator over `.motiondb.ron`
+files and the cooked migrator over cooked databases (version 1, 2 or 3 to 4, header kept; clip speeds added
+when missing; a version-3 file keeps its arc lengths).
 
 *As built (ADR-7817):* cooked version 3 stores the optional arrays. The clip-speed array holds each frame's
 `sqrt(vx·vx + vz·vz)` of the raw root velocity. For each distance-matched clip, the arc-length entry holds the
@@ -465,6 +467,12 @@ computes the same values, bit for bit, when absent: the loader computes missing 
 features, and the player samples the clip for missing arc lengths on first use. A source build stores both, and
 `MotionDatabase::bake_arc_lengths` completes a migrated database. The cooked migrator adds only the clip speeds,
 because the arc lengths need the clips; the next cook adds them.
+
+*As built (ADR-13933):* cooked version 4 adds `host_distance_clips`, the indices of clips a cook was asked to
+store arc lengths for even when `distance_matched` is false. A version-3 payload loads as version 4 with that
+list empty. A name the cook does not know is `UnknownClip`. The source format stays version 2; the names are a
+cook argument, not a `.motiondb.ron` field. `MotionDatabase::bake_named_distance_clips` adds those arrays
+without clearing the flagged ones. The player still samples a clip whose array is absent.
 
 **Cook step**: runs in `regia_asset_pipeline` (desktop-only), calls `MotionDatabase::build`, writes
 the `.fckd`. The runtime crates only read it. Android and Windows read the same bytes.
@@ -621,7 +629,7 @@ helper's doc, direction `(sin ωt, cos ωt)`.
     round trip yields the same normalized rows and search answers; a flipped byte gives
     `CorruptDatabase`; a source `format_version` of 2 builds, and a source `format_version` of 3
     gives `UnsupportedFormatVersion { supported: 2 }`; a cooked payload one version newer than
-    `COOKED_MOTIONDB_VERSION` gives `UnsupportedFormatVersion { supported: 2 }`; a version-1 source
+    `COOKED_MOTIONDB_VERSION` gives `UnsupportedFormatVersion { supported: COOKED_MOTIONDB_VERSION }`; a version-1 source
     is read and rewritten to version 2; schema validation
     errors each have a test; a build with no mirror table and a mirrored entry fails.
 13. Agent (`cargo test -p regia_agent`): `anim.motion_match` old calls are unchanged (golden JSON
@@ -642,7 +650,7 @@ helper's doc, direction `(sin ωt, cos ωt)`.
 | Linux x86_64 | Safe lane code, vectorized by the compiler for the target baseline (SSE2); the canonical lane layout is the same everywhere |
 | Windows x86_64 | Same as Linux; MSVC fused-multiply-add contraction is off by default for Rust, keep it that way |
 | Android aarch64 | Compiler-vectorized NEON (two registers per 8-lane vector); same canonical distance; memory ceiling matters more (§ 10) |
-| macOS (testing only) | Same safe module; no gating |
+| macOS (a shipping platform, ADR-8821; `crates/regia_platform/src/platform/macos.rs`) | Same safe module; the Mac pass gates (ADR-8821 item 6) |
 
 Decision (ADR-1585): no intrinsics and no new dependency. `unsafe_code = "deny"` rules out `core::arch` in
 `regia_animation` (the crate is not in `docs/04` § 5), so `lanes.rs` is safe Rust over `[f32; 8]` accumulators in
@@ -675,6 +683,8 @@ read: searches, jumps, tree nodes visited (last search), frames scanned (last se
 
 ## 11. Out of scope / follow-ups
 
+Each row below is parked under O-SPECOUT (ADR-10625) unless it names a lane or says it is built:
+
 - Learned motion matching (a network that replaces the database), PCA-projected or product-quantized
   approximate search, vantage-point trees; they need their own exactness statement.
 - Built since (ADR-2858): phase channels and contact-labeled features (§ 2.2a), trajectory prediction with
@@ -683,7 +693,7 @@ read: searches, jumps, tree nodes visited (last search), frames scanned (last se
   (context pools can be done with tags).
 - Slope/floor-normal foot placement beyond the existing foot IK.
 - GPU search for very large databases.
-- Gizmo golden images (TODO for the lead).
+- Gizmo golden images: waiting on a bless, not parked; none is blessed yet, and the maintainers bless them when a lane renders the gizmo.
 
 ## 12. Provenance rows
 

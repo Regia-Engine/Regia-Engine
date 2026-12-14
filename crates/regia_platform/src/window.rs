@@ -187,21 +187,37 @@ pub enum PresentMode {
 
 /// Cursor grab mode.
 ///
-/// winit 0.30 does not implement every mode on every backend. The window layer rewrites the
-/// request before it reaches the OS: [`Locked`](Self::Locked) becomes [`Confined`](Self::Confined)
-/// on Windows and on X11 (including Xwayland), and [`Confined`](Self::Confined) becomes
-/// [`Locked`](Self::Locked) on macOS. A grab the OS rejects stays pending and is retried on a
-/// later frame (`docs/specs/11-platform-and-input.md` § 1).
+/// winit 0.30 does not implement every mode on every backend. The platform seam rewrites or falls
+/// back before failing: [`Locked`](Self::Locked) is applied as [`Confined`](Self::Confined) on X11
+/// (including Xwayland), and steps to `Confined` on Windows and Wayland only when the toolkit
+/// returns `NotSupported` for `Locked`; [`Confined`](Self::Confined) is applied as
+/// [`Locked`](Self::Locked) on macOS.
+/// [`CursorGrabState`](crate::CursorGrabState) reports the effective mode in effect and any typed
+/// [`CursorGrabError`](crate::CursorGrabError). A transient OS refusal stays pending and is
+/// retried on a later frame (`docs/specs/11-platform-and-input.md` § 1, ADR-11565).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Reflect)]
 #[reflect(Default)]
 pub enum CursorGrab {
     /// Free cursor.
     #[default]
     None,
-    /// Kept inside the window. On macOS this is requested as [`Locked`](Self::Locked).
+    /// Kept inside the window. On macOS this falls back to [`Locked`](Self::Locked).
     Confined,
-    /// Locked in place (mouse-look). Falls back to [`Confined`](Self::Confined) on Windows and X11.
+    /// Locked in place (mouse-look). Falls back to [`Confined`](Self::Confined) on X11, and on
+    /// other desktop backends only when the toolkit reports `Locked` as not supported.
     Locked,
+}
+
+impl CursorGrab {
+    /// Stable lowercase grab mode name (`none`, `confined` or `locked`).
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Confined => "confined",
+            Self::Locked => "locked",
+        }
+    }
 }
 
 /// While `true`, every OS window gets a visible, free cursor, whatever its [`Window`] component

@@ -43,6 +43,7 @@ use regia_agent::protocol::{INVALID_PARAMS, NOT_FOUND, RpcError};
 use regia_agent::schema::{MethodSchema, ParamSchema, Permission};
 use regia_net::bridge::NetFrame;
 use regia_net::link::{LinkClock, LinkOptions, NetLink, NetLinkPlugin};
+use regia_net::packet_view::PacketJournalPlugin;
 use regia_net::runtime::NetNode;
 use regia_net::{CryptoMode, LoopbackNet, NetGame, NetId, NetMode, NetOwnedLocally, NetPlugin, Replicated};
 use regia_scene::prelude::{SpawnOptions, snapshot_scene, spawn_scene};
@@ -416,14 +417,14 @@ pub fn pump(world: &mut World, mut pie: Option<&mut PieSession>) {
     if current != Some(true) {
         start_session(world, session);
     }
-    let Some(mut worlds) = world.remove_non_send::<PieWorlds>() else {
-        return;
-    };
-    if !std::mem::take(&mut worlds.view_drawn) {
-        worlds.release_held(|h| h.from_view);
+    if let Some(mut worlds) = world.remove_non_send::<PieWorlds>() {
+        if !std::mem::take(&mut worlds.view_drawn) {
+            worlds.release_held(|h| h.from_view);
+        }
+        worlds.advance(session);
+        world.insert_non_send(worlds);
     }
-    worlds.advance(session);
-    world.insert_non_send(worlds);
+    crate::pie_packets::sync(world, session.app.world_mut());
 }
 
 /// A paused step of `frames` (`editor.step`, the toolbar): one turn of the play world and then the
@@ -442,6 +443,8 @@ pub fn step_play(world: &mut World, session: &mut PieSession, frames: u32) -> Op
                 break;
             }
             worlds.advance(session);
+            // The journal keeps fewer frames than a long step sends: copy them every frame.
+            crate::pie_packets::sync(world, session.app.world_mut());
         }
     } else {
         panic = session.step(frames);
@@ -466,6 +469,7 @@ fn start_session(world: &mut World, session: &mut PieSession) {
         return;
     }
     world.insert_resource(PieWorldsAttempt(Some(session.started)));
+    crate::pie_packets::reset(world);
     let (mode, clients) = world
         .get_resource::<PieNet>()
         .map_or((PieNetMode::Offline, 0), |n| (n.mode, n.clients));
@@ -617,6 +621,9 @@ fn install(
     if !server.has_plugin(std::any::type_name::<NetLinkPlugin>()) {
         server.add_plugins(NetLinkPlugin);
     }
+    if !server.has_plugin(std::any::type_name::<PacketJournalPlugin>()) {
+        server.add_plugins(PacketJournalPlugin);
+    }
     server.insert_resource(net_mode);
     let opts = link_options(hz, "pie-server".to_owned(), "server".to_owned());
     let hosted = server
@@ -682,6 +689,8 @@ fn build_client(
         copy_resource::<crate::agent_ext::EditorProject>,
         copy_resource::<crate::views::ViewportLayout>,
         copy_resource::<crate::viewport::ViewportSettings>,
+        copy_resource::<crate::editor_prefs::EditorConfigPaths>,
+        copy_resource::<crate::editor_prefs::EditorPreferences>,
     ] {
         copy(edit, app.world_mut());
     }

@@ -231,3 +231,13 @@ It reads `move_target`, `move_acceptance_radius` and `move_provider` from the bl
 on the tick the agent arrives; it fails with a lowercase code (`unreachable`, `partial_path`, `path_ended`, ...), which
 a `Failed` transition can act on. Leaving the state resets the task: a queued plan is cancelled and a crowd target is
 cleared. Which path provider to name: [Choosing a navigation stack](../user-guide/choosing-navigation.md).
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+statetree.debug {"disabled": ["Idle"], "entity": 4294967301}
+statetree.reload {"entity": 4294967301, "path": "ai/guard.statetree.ron"}
+```

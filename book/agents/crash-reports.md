@@ -179,6 +179,9 @@ The next launch gives the same three things as Android, in the same order and wi
 | thread, tid | the thread's name (cut to 15 characters; empty for a libdispatch or Metal worker thread) and the low 32 bits of its system-wide thread id |
 | stack | Apple silicon: PC, LR, then up to 32 frames, as on Android. Each line names the image and the offset from its Mach-O header: resolve it with `atos -o <binary> -l <start> <address>`, where `<start>` is the image's first address in the report's maps lines |
 
+macOS ships for Apple silicon only (ADR-8821). An Intel (`x86_64`) build compiles, but its records have the signal,
+code and address and no registers or frames (ADR-12692).
+
 `kill -SEGV <pid>` is recorded (code 0) and the process dies of `SIGSEGV` at once, as on Linux. After a deliberate
 exit has begun (a lost GPU device, ADR-276), a fault ends the process with the deliberate exit code and records
 nothing.
@@ -242,8 +245,10 @@ without a signal. Occupied signals are refused. No periodic task or automatic
 fatal-signal/panic capture is installed. Unwinding is
 best effort and is not promised async-signal-safe by libc; a self-sample on the
 calling thread cannot time out its own unwinder. This is a live-hang diagnostic,
-not a reliable fatal-crash handler. Linux musl, Windows, macOS and Android return
-`Unsupported`; their existing native crash mechanisms are unchanged.
+not a reliable fatal-crash handler. Linux musl, Windows and macOS return
+`Unsupported`; their existing native crash mechanisms are unchanged. Android runs the
+Linux backend (ADR-10244). The Windows and macOS backends are designed, not built
+(KI-PL-007, ADR-12692).
 
 Saved reports use the existing privacy scrubber, retention and opt-in upload
 policy. Raw `StackDump` data is local diagnostic data and is not scrubbed until

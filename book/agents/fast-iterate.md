@@ -92,9 +92,8 @@ pushes ran in this session, the launch whose game is tracked, the baseline state
   hash-checked, timed path.
 - A file over 16 MiB is not pushed (it fails with the reason). Relaunch to see it.
 - Levels are not pushed: relaunch for a level change.
-- The APK without packaged content that reads every asset from the editor host (P-300 part 2) is
-  not built yet. Until then a device launch installs the full APK once, and fast iterate pushes the
-  changes on top of it.
+- A normal device launch installs the full APK, then fast iterate pushes changes on top of it.
+  For host-served cooked ids with a content-less dev APK, use the opt-in profile below.
 
 ## Testing it
 
@@ -108,3 +107,71 @@ pushes ran in this session, the launch whose game is tracked, the baseline state
 - `cargo test -p regia_editor --test editor_launch editor_fast_iterate_push`: an Android launch on a
   fake adb device. The push cooks for `android`, sends the changed and new files through the
   forwarded agent directory, and a push with nothing changed sends nothing.
+
+## Host-served cooked assets (ADR-11360, P-300/P-342)
+
+An Android dev launch profile with `package: false` reuses an installed dev APK and reads cooked
+ids from the editor. Prepare that APK explicitly, once per native-code or raw bootstrap change:
+
+```sh
+regia package --platform android --profile dev --format apk --no-content --abi arm64-v8a --json
+adb -s <test-device> install -r <artifact>
+```
+
+`--no-content` removes cooked paks and store asset packs from staging, including paks from a
+previous package. Raw bootstrap assets (levels, UI documents and configuration), notices and build
+facts remain in the APK. The switch is refused for shipping, non-Android and AAB packages. It
+enables the runtime's `regia/dev-assets` and `regia/agent` features and adds the Android Internet permission
+to APK staging (loopback TCP requires it), without editing the project manifest. Install an APK built by this engine version;
+an older app cannot decode the remote-cache intent fields.
+
+Save an Android launch profile with `build_profile: "dev"`, `package: false` and `cook:
+"incremental"`, then use the selected profile in the Launch bar, the launch command, or
+`editor.launch { "profile": "Phone" }`. These share the same launcher. `cook: "full"` rebuilds
+the Android cache; `cook: "skip"` requires an existing valid cache manifest. The profile's start
+level and extra arguments still travel through the launch intent. The launcher starts a fresh
+process (`am start -S`) so an existing activity cannot keep an earlier cache capability. Shipping package-off profiles
+answer `launch_profile_unsupported`.
+
+The launcher owns a loopback listener over the Android cooked cache. It serves the manifest and
+canonical cooked ids, checks a per-launch token, rejects paths and files outside the cache, and
+limits responses to 256 MiB. Each connection has 5-second read/write timeouts. `adb reverse`
+exposes that host port on device loopback; the `regia.dev_launch` intent opts in with `r<port>`
+and `k<token>`. Shipping runtimes ignore dev-launch intents. The port and token are never stored
+in a project or frozen content file. `dev_launch_remote_incomplete` means one of the remote port
+and token fields was absent; existing bad-port, bad-token and repeated-field errors also apply.
+
+New loads and payload readers fetch current host bytes. A failed fetch never falls back to a
+previous install's cooked cache or extracted paks. `assets.push` retains precedence for ids it
+already replaced, so Ctrl+Alt+U / `editor.fast_iterate_push` still refresh loaded content. The
+runtime's existing `assets.list`, `assets.load` and `assets.status` methods inspect remote assets;
+`assets.list` adds `dev_source: "remote"` in this mode. Before reporting Running, the launcher
+requires that acknowledgment through the handed-over agent transport (up to 60 seconds on its
+worker). An APK that answers without it is stopped with `launch_start_failed`; transport/startup
+failures also refuse the launch and release both mappings. This prevents an older or differently
+built APK from silently using packaged assets. The staged dev APK enables the agent even when
+the game disabled default features.
+
+For remote assets,
+`cooked_bytes` is unknown (`null`) until a local pushed override exists. Stop removes the reverse
+mapping and joins the host worker. Startup failure and normal exit also release them.
+
+Raw bootstrap assets still require a new APK when changed; host serving covers cooked ids.
+Native-code reload, a deployment time bar, and device/Windows acceptance evidence are separate
+from the deterministic tests. See the batch-16 work report for measured checks.
+
+Startup cancellation also handles a lost reverse-allocation reply: the launcher snapshots
+mappings for its host endpoint and removes newly added device ports after canceling the
+client. Preexisting mappings are retained. A failed cleanup inspection is reported in the
+launch log; removal failures are logged even when adb exits unsuccessfully.
+
+The env-gated `device_material_change_round` test in `fast_iterate_reload` requires `REGIA_FAST_ITERATE_PROJECT`, `REGIA_FAST_ITERATE_AGENT_DIR`, `REGIA_FAST_ITERATE_EDIT`, `REGIA_FAST_ITERATE_FROM`, and `REGIA_FAST_ITERATE_TO`. It atomically edits and restores the fixture source, sends the delta to the device, and requires the captured center pixel to change. It records cook/push/visible timings without a time-limit assertion. For an isolated explicit-push measurement, start the editor with `REGIA_ASSET_WATCH=0`; this keeps the live cooker from racing the test's explicit cook and restore. Use a dedicated installed fixture and its launch-owned agent endpoint.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+editor.fast_iterate_status
+```

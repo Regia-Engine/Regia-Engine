@@ -131,3 +131,12 @@ Pushes through `Draw2d` that do not name a window stay on the unscoped list. Tha
 `quick.draw2d_stats` reports. `Draw2d::draw_for_window(window)` returns a separate list.
 Nothing copied from one window's list appears on another, and an unscoped push is not copied
 onto those lists. See [per-window 2D draw lists](draw2d-windows.md) (ADR-10470).
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+quick.draw2d_stats
+```

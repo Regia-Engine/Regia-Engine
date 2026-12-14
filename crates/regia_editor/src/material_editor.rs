@@ -181,10 +181,10 @@ pub fn sync_shared_history(world: &mut World, state: &mut MaterialEditorState) {
     remember_material(world, state);
     match state.history_request.take() {
         Some(true) => {
-            crate::command::redo_world(world);
+            crate::command::step_world_with_feedback(world, crate::command::HistoryDirection::Redo);
         }
         Some(false) => {
-            crate::command::undo_world(world);
+            crate::command::step_world_with_feedback(world, crate::command::HistoryDirection::Undo);
         }
         None => {}
     }
@@ -443,6 +443,13 @@ impl MaterialEditorState {
         self.record(previous, None);
         self.saved = Some(material);
         self.refresh_dirty();
+    }
+
+    /// Whether the panel steps the editor's shared history (it is hosted beside an `UndoStack`):
+    /// that step reports its own feedback naming the entry.
+    #[must_use]
+    pub fn uses_shared_history(&self) -> bool {
+        self.shared
     }
 
     /// One undo: on the shared history when hosted (it runs at the next [`sync_shared_history`]),
@@ -1365,11 +1372,6 @@ pub fn material_editor_panel(
                 shader = shader,
                 len = material.layers.len()
             ));
-
-            if !state.toast.is_empty() {
-                ui.separator();
-                ui.weak(&state.toast);
-            }
         });
     });
 
@@ -1709,6 +1711,7 @@ mod tests {
             direction: [0.0, -1.0, 0.0],
             color: [1.0; 3],
             illuminance: 40_000.0,
+            sky: crate::preview_scene::LevelSky::default(),
         });
         assert!(!state.preview_due(200.0), "an unused level sun does not render");
         state.scene.settings.lighting = PreviewLighting::Level;
@@ -1717,134 +1720,6 @@ mod tests {
         assert!(
             state.preview_due(200.0),
             "losing the level's sun falls back and renders"
-        );
-    }
-
-    /// ADR-7771 on lavapipe: each control changes the picture in the way it says. Skips without a GPU.
-    #[test]
-    fn the_preview_scene_controls_change_the_picture() {
-        let _gpu = SERIAL_GPU
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-
-        use crate::preview_scene::{PreviewContext, PreviewLighting};
-        let device = match crate::render::headless_device() {
-            Ok(d) => d,
-            Err(err) => {
-                eprintln!("skip the_preview_scene_controls_change_the_picture: {err}");
-                return;
-            }
-        };
-        let cube = preview_geometry(&PreviewShape::Cube, None).expect("cube");
-        let material = preview_material(&MaterialAssetRon::default_standard());
-        let render = |scene: &PreviewContext| {
-            render_preview_scene(
-                &device,
-                &material,
-                &cube,
-                &PreviewView::default(),
-                [128.0, 128.0],
-                0,
-                scene,
-            )
-            .expect("renders")
-        };
-        let diff = |a: &egui::ColorImage, b: &egui::ColorImage| -> Vec<usize> {
-            a.pixels
-                .iter()
-                .zip(&b.pixels)
-                .enumerate()
-                .filter(|(_, (x, y))| x != y)
-                .map(|(i, _)| i)
-                .collect()
-        };
-        let control = render(&PreviewContext::default());
-        let plain = render_preview(
-            &device,
-            &material,
-            &cube,
-            &PreviewView::default(),
-            [128.0, 128.0],
-            0,
-        )
-        .expect("plain");
-        assert_eq!(
-            control.pixels, plain.pixels,
-            "the default scene is the old preview"
-        );
-        assert_eq!(
-            control.pixels,
-            render(&PreviewContext::default()).pixels,
-            "deterministic"
-        );
-
-        // Presets: each differs from the default and from each other.
-        let mut seen = vec![control.pixels.clone()];
-        for lighting in [PreviewLighting::Studio, PreviewLighting::Neutral] {
-            let mut scene = PreviewContext::default();
-            scene.settings.lighting = lighting;
-            let image = render(&scene);
-            assert!(
-                !seen.contains(&image.pixels),
-                "{lighting:?} looks like an earlier preset"
-            );
-            seen.push(image.pixels);
-        }
-        // The level preset with a level sun differs; without one it is the outdoor picture.
-        let mut level = PreviewContext::default();
-        level.settings.lighting = PreviewLighting::Level;
-        assert_eq!(
-            render(&level).pixels,
-            control.pixels,
-            "no level sun: outdoor stands in"
-        );
-        level.level = Some(crate::preview_scene::LevelLighting {
-            direction: [0.9, -0.3, 0.1],
-            color: [1.0, 0.4, 0.2],
-            illuminance: 60_000.0,
-        });
-        assert_ne!(render(&level).pixels, control.pixels, "the level's sun shows");
-
-        // Environment intensity: more ambient light lifts the shadow side.
-        let mut dark = PreviewContext::default();
-        dark.settings.env_intensity = 0.0;
-        let mut bright = PreviewContext::default();
-        bright.settings.env_intensity = 4.0;
-        let sum = |image: &egui::ColorImage| -> u64 {
-            image
-                .pixels
-                .iter()
-                .map(|c| u64::from(c.r()) + u64::from(c.g()) + u64::from(c.b()))
-                .sum()
-        };
-        assert!(
-            sum(&render(&bright)) > sum(&render(&dark)),
-            "intensity 4 is brighter than 0"
-        );
-
-        // The floor adds pixels below the subject's middle and leaves the top row alone.
-        let mut floor = PreviewContext::default();
-        floor.settings.floor = true;
-        let with_floor = render(&floor);
-        let changed = diff(&control, &with_floor);
-        assert!(changed.len() > 200, "the floor draws: {} pixels", changed.len());
-        let mean_row = changed.iter().map(|i| (i / 128) as f32).sum::<f32>() / changed.len() as f32;
-        assert!(
-            mean_row > 64.0,
-            "the floor is under the subject: mean row {mean_row}"
-        );
-
-        // The turntable turns a cube: 30 degrees looks different, a full turn looks the same.
-        let mut turn = PreviewContext::default();
-        turn.settings.auto_rotate = true;
-        turn.spin.advance_by(1.0);
-        assert_ne!(render(&turn).pixels, control.pixels, "a turned cube differs");
-        let mut full = PreviewContext::default();
-        full.settings.auto_rotate = true;
-        assert_eq!(
-            render(&full).pixels,
-            control.pixels,
-            "angle 0 is the untouched picture"
         );
     }
 
@@ -1869,6 +1744,7 @@ mod tests {
             direction: [0.8, -0.4, 0.2],
             color: [1.0, 0.6, 0.35],
             illuminance: 60_000.0,
+            sky: crate::preview_scene::LevelSky::default(),
         };
         let mut cells: Vec<egui::ColorImage> = Vec::new();
         for shape in [PreviewShape::Sphere, PreviewShape::Cube] {

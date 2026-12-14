@@ -1,0 +1,15 @@
+(
+    format_version: 1,
+    asset: "textures/stone_cobble_albedo.png",
+    origin: Generated(
+        generator: "regia_templates:texgen/stone_cobble",
+        seed: 24065,
+        params_hash: "b3:6afd2e15164fd0d1134957ed3ba9a670760989547d5b752ad00c578270c695c7",
+    ),
+    license: "CC0-1.0",
+    attribution_required: false,
+    attribution_text: None,
+    copyright_holder: Some("Sphenisca Regia LLC"),
+    created: "2026-12-02",
+    content_hash: "b3:7fa846fcbe564e050cb6c95dcdd67cfa2429f15875d657efc88dbccfdf9fc723",
+)

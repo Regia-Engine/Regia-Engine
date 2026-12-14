@@ -3,31 +3,24 @@
 v0.1.19-eyes-bind-poses.md	missing-heading: ## Known issues
 v0.1.19-eyes-bind-poses.md	missing-heading: ## New, ## Changed or ## Fixed
 v0.1.19-eyes-bind-poses.md	missing-heading: ## Upgrade
-v0.1.19-eyes-bind-poses.md	naming: a root fragment is named `v0.1.28-<lane>.md`; new ones go to `unreleased/<lane>.md`
 v0.1.19-hair-cards.md	missing-heading: ## Known issues
 v0.1.19-hair-cards.md	missing-heading: ## New, ## Changed or ## Fixed
 v0.1.19-hair-cards.md	missing-heading: ## Upgrade
-v0.1.19-hair-cards.md	naming: a root fragment is named `v0.1.28-<lane>.md`; new ones go to `unreleased/<lane>.md`
 v0.1.20-lod-tiers.md	missing-heading: ## Known issues
 v0.1.20-lod-tiers.md	missing-heading: ## New, ## Changed or ## Fixed
 v0.1.20-lod-tiers.md	missing-heading: ## Upgrade
-v0.1.20-lod-tiers.md	naming: a root fragment is named `v0.1.28-<lane>.md`; new ones go to `unreleased/<lane>.md`
 v0.1.20-unit-budget-bench.md	missing-heading: ## Known issues
 v0.1.20-unit-budget-bench.md	missing-heading: ## New, ## Changed or ## Fixed
 v0.1.20-unit-budget-bench.md	missing-heading: ## Upgrade
-v0.1.20-unit-budget-bench.md	naming: a root fragment is named `v0.1.28-<lane>.md`; new ones go to `unreleased/<lane>.md`
 v0.1.21-canopy-hardening.md	missing-heading: ## Known issues
 v0.1.21-canopy-hardening.md	missing-heading: ## New, ## Changed or ## Fixed
 v0.1.21-canopy-hardening.md	missing-heading: ## Upgrade
-v0.1.21-canopy-hardening.md	naming: a root fragment is named `v0.1.28-<lane>.md`; new ones go to `unreleased/<lane>.md`
 v0.1.21-oom-hardening.md	missing-heading: ## Known issues
 v0.1.21-oom-hardening.md	missing-heading: ## New, ## Changed or ## Fixed
 v0.1.21-oom-hardening.md	missing-heading: ## Upgrade
-v0.1.21-oom-hardening.md	naming: a root fragment is named `v0.1.28-<lane>.md`; new ones go to `unreleased/<lane>.md`
 v0.1.21-open-kit.md	missing-heading: ## Known issues
 v0.1.21-open-kit.md	missing-heading: ## New, ## Changed or ## Fixed
 v0.1.21-open-kit.md	missing-heading: ## Upgrade
-v0.1.21-open-kit.md	naming: a root fragment is named `v0.1.28-<lane>.md`; new ones go to `unreleased/<lane>.md`
 v0.1.28-fix-auto-ferrite_asset_pipeline-17926261737.md	missing-heading: ## Known issues
 v0.1.28-fix-auto-ferrite_audio-17926261738.md	missing-heading: ## Known issues
 v0.1.28-fix-auto-ferrite_telemetry-179262617328.md	missing-heading: ## Known issues
@@ -66,4 +59,3 @@ v0.1.28-rr-render-clock-replay.md	missing-heading: ## Known issues
 v0.1.28-rr-render-clock-replay.md	missing-heading: ## New, ## Changed or ## Fixed
 v0.1.28-rr-render-clock-replay.md	missing-heading: ## Upgrade
 v0.1.28-v022c-gatefix.md	missing-heading: ## Known issues
-v0.2.3-red-rouge.md	naming: a root fragment is named `v0.1.28-<lane>.md`; new ones go to `unreleased/<lane>.md`

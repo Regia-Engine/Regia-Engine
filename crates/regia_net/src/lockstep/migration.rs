@@ -662,6 +662,8 @@ pub(crate) struct Resume {
     pub(crate) stamper: Stamper,
     pub(crate) resume_at_ms: u64,
     pub(crate) now_ms: u64,
+    /// The winner's pause ledger at `log_base` (spec 124 § 8.5), while a policy is set.
+    pub(crate) pause: Option<super::pause::LockstepPause>,
 }
 
 #[derive(Debug, Clone)]
@@ -1307,6 +1309,7 @@ impl HostMigration {
             stamper: seat.stamper_clone(),
             resume_at_ms: now_ms + self.config.resume_lead_ms,
             now_ms,
+            pause: seat.pause_cache_clone(),
         });
         for to in hellos.keys().copied().collect::<Vec<_>>() {
             self.send(

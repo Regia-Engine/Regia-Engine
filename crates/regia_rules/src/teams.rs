@@ -524,10 +524,16 @@ struct Placement {
 }
 
 impl MatchSession {
+    /// Whether a combat credit belongs to active match play.
+    pub(crate) fn credits_combat(&self) -> bool {
+        !self.board.match_over && !self.flow.paused && !self.flow.between && self.flow.phases.phase.is_play()
+    }
+
     /// Remember that `source` hit `victim` on the current match tick. A hit on one's own seat is
     /// ignored, and so is a hit on or by a vacated coordinate ([`MatchSession::vacated`]).
+    /// Hits outside unpaused live/overtime play are ignored.
     pub fn note_hit(&mut self, victim: SeatId, source: SeatId) {
-        if !self.credits_seat(victim) || !self.credits_seat(source) {
+        if !self.credits_combat() || !self.credits_seat(victim) || !self.credits_seat(source) {
             return;
         }
         let tick = self.flow.match_tick;
@@ -539,7 +545,11 @@ impl MatchSession {
     /// A vacated coordinate ([`MatchSession::vacated`]) gets nothing and opens no row: a departed
     /// killer's kill is not booked (the victim's death still is), and a departed victim's death is
     /// not booked (the killer's kill still is). Assists go to credited contributors only.
+    /// Outside unpaused live/overtime play, no kill, death, assist, score or timeline entry is booked.
     pub fn credit_kill(&mut self, killer: SeatId, victim: SeatId) {
+        if !self.credits_combat() {
+            return;
+        }
         let tick = self.flow.match_tick;
         let window = self.teams.assist_window_ticks;
         let credited =

@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use regia_ai::logic_edit::{self, LogicGraphDoc, LogicIssue, LogicSeverity, NodeId};
+use regia_ai::logic_edit::{LogicGraphDoc, LogicIssue, LogicSeverity, NodeId};
 use regia_ecs::prelude::*;
 use serde_json::{Value, json};
 
@@ -47,11 +47,16 @@ impl LogicProblemRow {
     }
 }
 
+/// What a file was validated under: the task registry's task count and the binding catalog's
+/// revision.
+type ScanKey = (usize, u64);
+
 /// The scan state of the project's other logic graphs (the Problems panel's second logic section).
 #[derive(Resource, Default)]
 pub struct ProjectLogicProblems {
-    /// Per file: the content hash and task count it was validated under, and its rows.
-    files: BTreeMap<PathBuf, (u64, usize, Arc<Vec<LogicProblemRow>>)>,
+    /// Per file: the content hash, the task count and binding-catalog revision it was validated
+    /// under, and its rows.
+    files: BTreeMap<PathBuf, (u64, ScanKey, Arc<Vec<LogicProblemRow>>)>,
     /// The rows of the last scan, sorted by file then node.
     pub rows: Vec<LogicProblemRow>,
     /// Whether a scan has run.
@@ -79,8 +84,9 @@ fn row_of(path: &str, issue: &LogicIssue) -> LogicProblemRow {
 
 /// Validates every `.logic.ron` under the project except the open graph's file, from disk, and
 /// keeps the rows ([`ProjectLogicProblems::rows`]). A file that does not read or parse is one
-/// `unreadable_graph` row. Files whose bytes and task registry are unchanged since the last scan
-/// are not parsed again. Returns the number of graphs looked at.
+/// `unreadable_graph` row. Tasks are checked as [`super::validate_doc`] does. Files whose bytes,
+/// task registry and binding catalog are unchanged since the last scan are not parsed again.
+/// Returns the number of graphs looked at.
 pub fn scan_project(world: &mut World) -> usize {
     let _span = tracing::info_span!(target: "regia_editor", "logic_problems_scan").entered();
     let root = crate::agent_ext::agent_root(world);
@@ -91,6 +97,7 @@ pub fn scan_project(world: &mut World) -> usize {
     let tasks = world
         .get_resource::<regia_ai::BtTaskRegistry>()
         .map_or(0, |r| r.task_paths().count());
+    let tasks = (tasks, super::catalog_revision(world));
     let mut state = world
         .remove_resource::<ProjectLogicProblems>()
         .unwrap_or_default();
@@ -115,7 +122,7 @@ pub fn scan_project(world: &mut World) -> usize {
                 let shown = path.display().to_string();
                 let text = String::from_utf8_lossy(&bytes);
                 Arc::new(match LogicGraphDoc::from_ron(&text, &BTreeMap::new()) {
-                    Ok(doc) => logic_edit::validate(&doc, super::registry(world))
+                    Ok(doc) => super::validate_doc(world, &doc)
                         .iter()
                         .map(|i| row_of(&shown, i))
                         .collect(),
@@ -221,6 +228,7 @@ pub fn go_to_node(world: &mut World, node: NodeId) -> Result<(), (&'static str, 
         if !editor.doc.nodes.contains_key(&node) {
             return Err(("unknown_node", format!("no node {node}")));
         }
+        editor.ui.clipboard_selection.clear();
         editor.selected = Some(node);
         editor.ui.frame_node(node);
         editor.toast = format!("node #{node}");

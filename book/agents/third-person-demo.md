@@ -84,13 +84,14 @@ There are no error codes of its own: the protocol's errors apply.
 
 ## Guide, cape, soft ball and demo recording
 
-Three framework systems that no sample used before are shown in the level. All of them are driven and checked with
+Framework systems that no sample used before are shown in the level. All of them are driven and checked with
 existing methods; `samples/third_person/tests/systems_agent.rs` is the worked script.
 
 | Part | Keys | What an agent reads |
 |---|---|---|
 | The guide (`npc-guide`, west of the start) | `T` talk (within 4 m), `1` / `2` answer, `L` English / German | `TalkState` on `npc-guide`: `talking`, `choice_pending`, `options`, `lines_seen` (`guide#greet`, `guide#ask`, then `guide#yes` or `guide#no`), `answer` (-1 until chosen), `last_event` (`quest_given`), `finished`, `locale`; `captions.state` for the subtitles on screen |
 | The cape (`cape-0`) and the ball (`soft-ball`) | none | `physics.cloth_inspect { "target": { "entity": E } }` (`kind`, `particles`, `pinned`, `bounds_min` / `bounds_max`, `max_stretch`, `volume`, `contacts`, `digest`); `physics.cloth_wind`, `cloth_step`, `cloth_reset` move and replay them |
+| The shrub row (`shrub-0` to `shrub-4`, 3.5 m ahead of the start) | walk through it | `foliage.contacts` (`contacts[]` with `pusher` = the character's entity, `plant` = a shrub, `depth_m`, `force_n`, `tier`; `counts.t2`); `foliage.dynamics` for the tiers; `foliage.push` brushes a shrub without the character |
 | Demo recording | `F6` record / stop (saves `<data dir>/demos/run.frec`), `F7` play / pause, `[` `]` scrub one second, `F8` scrub bar | `demo.status` (`mode`, `tick`, `steps`, `keyframes`, `last_seek`, `diverged_at`); `demo.record_start`, `demo.record_stop`, `demo.play`, `demo.pause`, `demo.seek` |
 
 - **Conversation.** `guide.conv.ron` has four lines, one `Choice` and an `Event`. The run is started with the framework
@@ -101,6 +102,13 @@ existing methods; `samples/third_person/tests/systems_agent.rs` is the worked sc
   character at shoulder height; one torso capsule proxy (`colliders` 1). Wind from `physics.cloth_wind` moves it; with
   the wind cleared it settles back (bounds drift under 1 cm over half a second).
 - **Soft ball.** A pressure octahedron dropped from 2.5 m; it rests on the ground with its volume near the rest volume.
+- **Shrubs.** Five shrubs of five stems each, built in code as the exact rigid-stem modal model (no cooked plant
+  file) with a stem-and-leaf-card mesh bound to the stems ([foliage dynamics](foliage-dynamics.md)). The start's walk
+  line (x = -4) runs between `shrub-1` and `shrub-2`: walking forward with `W` parts their inner stems, which spring
+  back after the character has passed. The character has no foliage component; `FoliageContactPlugin` makes every
+  character and moving body a pusher. The shrubs have no colliders, so walking, the demo pins and combat are
+  unchanged. `samples/third_person/tests/foliage_agent.rs` is the worked script (with
+  `REGIA_FOLIAGE_CAPTURE_DIR` set it writes a frame sequence of the walk).
 - **Demo.** Each player character is demo state (`DemoTracked`, named `player-N`); its input is part of it. Seeking
   restores the nearest keyframe (every 60 fixed steps for the keys) and replays, so a run recorded with the same keys
   held scrubs back to the recorded positions. The sample test pins the position at ticks 0, 30, 45, 75, 100 and 120 of

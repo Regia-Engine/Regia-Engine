@@ -71,3 +71,12 @@ state.publish_rollback(log.counters());
 | `too_old` | Times `reconcile` or `amend_inputs` returned `rollback_too_old`. |
 
 Before a publish, and with no resource, every count is 0 and `published` is false.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+net.rollback
+```

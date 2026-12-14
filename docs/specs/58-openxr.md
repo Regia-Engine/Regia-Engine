@@ -616,7 +616,7 @@ assertions anywhere; use counters and fixed steps.
 | Linux | Dynamic loader (`libopenxr_loader.so.1`); runtime chosen by the loader's active-runtime config or manifest override; a monado-compatible open runtime is the reference; Vulkan only; X11 and Wayland mirror window both fine. |
 | Windows | Dynamic `openxr_loader.dll`; active runtime from the registry via the loader; Vulkan binding (D3D is not used since the renderer is Vulkan-first on this target when XR is on). |
 | Android aarch64 | Standalone headsets: the loader ships in the APK/AAB; needs the loader-init call with the activity/JVM before instance creation and the Android instance-create struct; Vulkan binding; pause/resume: end the session on pause, **drop the wgpu Surface but keep `Device`**, recreate the surface on resume, and create a new session on `READY`. The Gradle shim (`specs/21`) gains the headset manifest category and the OpenXR permission/feature entries. No mirror. Frame budget is the tightest target (§ 10). |
-| macOS | Testing-only: Simulator backend and pure tests only; no runtime exists, no Vulkan; `xr` feature must still type-check. |
+| macOS | Simulator backend and pure tests only (macOS is a shipping platform, ADR-8821; `crates/regia_platform/src/platform/macos.rs`), but no XR runtime exists there; no Vulkan; `xr` feature must still type-check. |
 
 Dependencies (Decision ADR-1585): `openxr` crate, behind the `openxr` cargo feature of `regia_xr`, off by default.
 Licence MIT OR Apache-2.0 (on the `docs/03` § 4 allow list). It is Rust bindings (`openxr-sys` is generated FFI
@@ -670,6 +670,8 @@ system. GPU time is not measured (no timestamp queries on the eye passes yet).
 As built (ADR-10502): on a real backend the watched frame time is that CPU time plus the sum of the per-eye pass-timer samples (`EyeFrameReport::gpu_ms`, each `GpuTimings::frame_ms` of that eye, two frames late; a missing or non-positive sample adds nothing). The simulator stays script-only. A scripted `xr.drive frame_time` still replaces both.
 
 ## 11. Out of scope / follow-ups
+
+Each row below is parked under O-SPECOUT (ADR-10625) unless it names a lane or says it is built:
 
 - AR (passthrough, planes, anchors, scene understanding), alpha/additive blend modes.
 - Quad-view / foveated multi-viewport, eye-tracked foveation, hand mesh and gesture recognition, body

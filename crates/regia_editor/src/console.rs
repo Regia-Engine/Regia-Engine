@@ -54,23 +54,104 @@ pub struct ConsoleVar {
     pub help: String,
 }
 
+/// Where a console variable's current value came from (ADR-13366).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum VarSource {
+    /// The value it was registered with (its default).
+    #[default]
+    Registered,
+    /// Set on the console line (`name value`).
+    Console,
+    /// Set in the Console Variables panel.
+    Panel,
+    /// Set by an agent through `editor.console_var_edit`.
+    Agent,
+}
+
+impl VarSource {
+    /// The protocol name (`registered`, `console`, `panel`, `agent`).
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Registered => "registered",
+            Self::Console => "console",
+            Self::Panel => "panel",
+            Self::Agent => "agent",
+        }
+    }
+}
+
+/// What the registry keeps beside a [`ConsoleVar`]: its default, the source of its current
+/// value and, while it is parked, the value it had.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+struct VarState {
+    default: String,
+    source: VarSource,
+    parked: Option<(String, VarSource)>,
+}
+
+/// One variable as the Console Variables panel and `editor.console_vars` list it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VarRow {
+    /// The variable name.
+    pub name: String,
+    /// The current value (the default while parked).
+    pub value: String,
+    /// The value it was registered with.
+    pub default: String,
+    /// Where the current value came from.
+    pub source: VarSource,
+    /// The value set aside while the variable is parked (`None`: not parked).
+    pub parked: Option<String>,
+    /// What the variable does.
+    pub help: String,
+}
+
+/// Why a registry edit was refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VarEditError {
+    /// No variable has that name.
+    Unknown,
+    /// The list position is past the end of the list.
+    IndexOutOfRange,
+}
+
 /// The console variables a project registers (ADR-7754). Empty unless something registers one:
 /// an editor extension or the project's editor-side code calls [`ConsoleVars::register`]. A
 /// variable is read with `name` and set with `name value` on the console line.
+///
+/// The registry also keeps a list order (registration order until something moves a variable),
+/// each variable's registered default, where its current value came from ([`VarSource`]) and a
+/// parked value: parking sets a value aside and puts the default in force without removing the
+/// variable; unparking puts the set-aside value back (ADR-13366). This is session state: nothing
+/// here is written to disk.
 #[derive(Resource, Debug, Clone, Default, PartialEq, Eq)]
 pub struct ConsoleVars {
     vars: BTreeMap<String, ConsoleVar>,
+    order: Vec<String>,
+    state: BTreeMap<String, VarState>,
 }
 
 impl ConsoleVars {
     /// Registers (or replaces) `name` with its starting value and help text. A name that is a
-    /// command id or a method name is shadowed by those.
+    /// command id or a method name is shadowed by those. A new name goes to the end of the list;
+    /// a replaced one keeps its place, its value source resets to registered and it is unparked.
     pub fn register(&mut self, name: &str, value: &str, help: &str) {
         self.vars.insert(
             name.to_string(),
             ConsoleVar {
                 value: value.to_string(),
                 help: help.to_string(),
+            },
+        );
+        if !self.order.iter().any(|n| n == name) {
+            self.order.push(name.to_string());
+        }
+        self.state.insert(
+            name.to_string(),
+            VarState {
+                default: value.to_string(),
+                ..VarState::default()
             },
         );
     }
@@ -81,11 +162,105 @@ impl ConsoleVars {
         self.vars.get(name)
     }
 
-    /// Sets a registered variable; the previous value. `None` for an unknown name.
+    /// Sets a registered variable from the console line; the previous value. `None` for an
+    /// unknown name. Same as [`ConsoleVars::set_from`] with [`VarSource::Console`].
     pub fn set(&mut self, name: &str, value: &str) -> Option<String> {
-        self.vars
-            .get_mut(name)
-            .map(|var| std::mem::replace(&mut var.value, value.to_string()))
+        self.set_from(name, value, VarSource::Console)
+    }
+
+    /// Sets a registered variable and records where the value came from; the previous value.
+    /// `None` for an unknown name. Setting a parked variable unparks it: the new value is in
+    /// force and the set-aside value is dropped.
+    pub fn set_from(&mut self, name: &str, value: &str, source: VarSource) -> Option<String> {
+        let var = self.vars.get_mut(name)?;
+        let previous = std::mem::replace(&mut var.value, value.to_string());
+        let state = self.state.entry(name.to_string()).or_default();
+        state.source = source;
+        state.parked = None;
+        Some(previous)
+    }
+
+    /// Parks (`true`) or unparks (`false`) `name`. Parking sets the current value and its source
+    /// aside and puts the registered default in force; unparking restores them. Parking a parked
+    /// variable or unparking one that is not parked changes nothing. Whether anything changed.
+    ///
+    /// # Errors
+    /// [`VarEditError::Unknown`] for a name that is not registered.
+    pub fn set_parked(&mut self, name: &str, parked: bool) -> Result<bool, VarEditError> {
+        let var = self.vars.get_mut(name).ok_or(VarEditError::Unknown)?;
+        let state = self.state.entry(name.to_string()).or_default();
+        match (parked, state.parked.take()) {
+            (true, None) => {
+                let value = std::mem::replace(&mut var.value, state.default.clone());
+                state.parked = Some((value, state.source));
+                state.source = VarSource::Registered;
+                Ok(true)
+            }
+            (false, Some((value, source))) => {
+                var.value = value;
+                state.source = source;
+                Ok(true)
+            }
+            (_, kept) => {
+                state.parked = kept;
+                Ok(false)
+            }
+        }
+    }
+
+    /// Moves `name` to list position `index` (0 = first); the others keep their order.
+    ///
+    /// # Errors
+    /// [`VarEditError::Unknown`] for a name that is not registered,
+    /// [`VarEditError::IndexOutOfRange`] for `index >= len()`.
+    pub fn move_to(&mut self, name: &str, index: usize) -> Result<(), VarEditError> {
+        let from = self.position(name).ok_or(VarEditError::Unknown)?;
+        if index >= self.order.len() {
+            return Err(VarEditError::IndexOutOfRange);
+        }
+        let moved = self.order.remove(from);
+        self.order.insert(index, moved);
+        Ok(())
+    }
+
+    /// `name`'s list position.
+    #[must_use]
+    pub fn position(&self, name: &str) -> Option<usize> {
+        self.order.iter().position(|n| n == name)
+    }
+
+    /// How many variables are registered.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.order.len()
+    }
+
+    /// Whether no variable is registered.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.order.is_empty()
+    }
+
+    /// The variable at list position `index`, with its default, source and parked value.
+    #[must_use]
+    pub fn row(&self, index: usize) -> Option<VarRow> {
+        let name = self.order.get(index)?;
+        self.row_named(name)
+    }
+
+    /// The variable `name`, with its default, source and parked value.
+    #[must_use]
+    pub fn row_named(&self, name: &str) -> Option<VarRow> {
+        let var = self.vars.get(name)?;
+        let state = self.state.get(name).cloned().unwrap_or_default();
+        Some(VarRow {
+            name: name.to_string(),
+            value: var.value.clone(),
+            default: state.default,
+            source: state.source,
+            parked: state.parked.map(|(value, _)| value),
+            help: var.help.clone(),
+        })
     }
 
     /// Every variable, by name.
@@ -378,9 +553,9 @@ pub fn run_line(world: &mut World, line: &str, client: Option<&str>) -> LocalRep
         ConsoleLine::Var { name, value } => {
             let mut vars = world.get_resource_or_insert_with(ConsoleVars::default);
             let result = match value {
-                None => vars
-                    .get(&name)
-                    .map(|var| json!({ "var": name, "value": var.value })),
+                None => vars.row_named(&name).map(|row| {
+                    json!({ "var": name, "value": row.value, "source": row.source.as_str(), "parked": row.parked.is_some() })
+                }),
                 Some(value) => vars
                     .set(&name, &value)
                     .map(|previous| json!({ "var": name, "value": value, "previous": previous })),
@@ -834,7 +1009,7 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                     required: true,
                     description: "The console line.",
                 }],
-                result: "{ line, reply (the called method's own reply, or { var, value, previous? }), printed, pending }",
+                result: "{ line, reply (the called method's own reply, or { var, value, source?, parked?, previous? }: a read also returns where the value came from and whether it is parked), printed, pending }",
                 mutating: true,
                 permission: Permission::EditScene,
             },
@@ -939,8 +1114,17 @@ mod tests {
         assert_eq!(line, "editor.select {\"entities\": []}");
         assert_eq!(hint.len(), 1);
         assert!(hint[0].hint.contains("entities"), "{hint:?}");
-        // The console's own methods are not offered.
-        assert!(complete(&world, "editor.console").is_empty());
+        // Variable panel methods are offered; recursive console entry points stay hidden.
+        let offered = complete(&world, "editor.console");
+        assert_eq!(
+            offered
+                .iter()
+                .map(|candidate| candidate.text.as_str())
+                .collect::<Vec<_>>(),
+            ["editor.console_var_edit", "editor.console_vars"]
+        );
+        assert!(complete(&world, "editor.console_run").is_empty());
+        assert!(complete(&world, "editor.console_complete").is_empty());
     }
 
     #[test]
@@ -995,7 +1179,10 @@ mod tests {
             .get_resource_or_insert_with(ConsoleVars::default)
             .register("game.speed", "1.0", "time scale");
         let read = submit(&mut world, "game.speed").unwrap().result.unwrap();
-        assert_eq!(read, json!({ "var": "game.speed", "value": "1.0" }));
+        assert_eq!(
+            read,
+            json!({ "var": "game.speed", "value": "1.0", "source": "registered", "parked": false })
+        );
         let set = submit(&mut world, "game.speed 2.5").unwrap().result.unwrap();
         assert_eq!(set["previous"], "1.0");
         assert_eq!(

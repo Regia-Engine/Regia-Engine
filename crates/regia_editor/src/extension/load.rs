@@ -8,6 +8,9 @@
 //! dynamic loader caches by path), opened, and its exported `regia_extension_stamp` and
 //! `REGIA_ABI_HASH` are compared again; only then is `regia_extension_entry` resolved and called.
 //! The library is never unloaded (thread-local destructors make `dlclose` unsafe).
+//! Next to the stamp the file carries the extension's identity record (`specs/57` § 2.8.1,
+//! ADR-12189): it must name the extension the manifest names and the manifest the stamp was built
+//! from, in the source file and again in the copy, or the library is refused before it is opened.
 
 #![allow(unsafe_code)] // `libloading` symbol lookup (docs/04-conventions.md § 5); see each SAFETY note
 
@@ -18,6 +21,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use libloading::Library;
 use regia_framework::extension::RegiaExtension;
+use regia_framework::extension::identity::ExtensionIdentity;
 use regia_framework::extension::stamp::{
     ENTRY_SYMBOL, ExtensionStamp, STAMP_SIZE, STAMP_SYMBOL, StampError, manifest_hash,
 };
@@ -89,6 +93,8 @@ pub struct LoadedExtension {
     pub extension: Arc<dyn RegiaExtension>,
     /// Its stamp.
     pub stamp: ExtensionStamp,
+    /// Its identity record, read from the file that was opened (ADR-12189).
+    pub identity: ExtensionIdentity,
     /// The unique copy that was loaded.
     pub library: PathBuf,
 }
@@ -125,16 +131,45 @@ pub fn check_library_file(
     path: &Path,
     expected: &ExtensionStamp,
 ) -> Result<ExtensionStamp, ExtensionLoadError> {
+    let bytes = read_library(path, expected)?;
+    check_stamp_bytes(&bytes, expected)
+}
+
+/// The whole file check of a library for extension `id`: the stamp ([`check_library_file`]), then
+/// the identity record, which must name `id` and the manifest the stamp names (ADR-12189). Reads
+/// the file once and loads nothing.
+///
+/// # Errors
+///
+/// As [`check_library_file`]; then `not_an_extension` when the identity record is missing,
+/// damaged, empty, or names another extension or manifest.
+pub fn check_library(
+    path: &Path,
+    expected: &ExtensionStamp,
+    id: &str,
+) -> Result<(ExtensionStamp, ExtensionIdentity), ExtensionLoadError> {
+    let bytes = read_library(path, expected)?;
+    let stamp = check_stamp_bytes(&bytes, expected)?;
+    let identity = ExtensionIdentity::from_object_bytes(&bytes)?;
+    identity.verify(id, &stamp)?;
+    Ok((stamp, identity))
+}
+
+/// The library's bytes, once this host has an engine fingerprint to compare against.
+fn read_library(path: &Path, expected: &ExtensionStamp) -> Result<Vec<u8>, ExtensionLoadError> {
     if expected.fingerprint() == 0 {
         return Err(ExtensionLoadError::LoadFailed(
             "no engine library was found to fingerprint, so no extension can be proven to match".into(),
         ));
     }
-    let bytes = std::fs::read(path)
-        .map_err(|error| ExtensionLoadError::LoadFailed(format!("{}: {error}", path.display())))?;
+    std::fs::read(path)
+        .map_err(|error| ExtensionLoadError::LoadFailed(format!("{}: {error}", path.display())))
+}
+
+fn check_stamp_bytes(bytes: &[u8], expected: &ExtensionStamp) -> Result<ExtensionStamp, ExtensionLoadError> {
     // The record is read from the exported `REGIA_EXTENSION_STAMP` symbol, never found by position
     // (ADR-2844); the loader compares the record the opened copy returns once more.
-    let record = ExtensionStamp::from_object_bytes(&bytes)?;
+    let record = ExtensionStamp::from_object_bytes(bytes)?;
     record.check_against(expected)?;
     Ok(record)
 }
@@ -320,7 +355,7 @@ pub fn load_extension(
     generation: u64,
 ) -> Result<LoadedExtension, ExtensionLoadError> {
     let _span = tracing::info_span!("extension_load_dynamic", id).entered();
-    check_library_file(path, expected)?;
+    check_library(path, expected, id)?;
     if cfg!(panic = "abort") {
         return Err(ExtensionLoadError::LoadFailed(
             "this editor was built with panic=abort, so a panic in an extension would end it".into(),
@@ -333,6 +368,14 @@ pub fn load_extension(
         .map_err(|error| ExtensionLoadError::LoadFailed(format!("{}: {error}", hot_dir.display())))?;
     let copy = hot_dir.join(copy_name(id, generation));
     copy_and_recheck(path, &copy, expected)?;
+    // The identity of the file the loader opens, not of the file checked before the copy.
+    let identity = match check_library(&copy, expected, id) {
+        Ok((_, identity)) => identity,
+        Err(error) => {
+            let _ = std::fs::remove_file(&copy);
+            return Err(error);
+        }
+    };
     let library = open(&copy)?;
     let stamp = exported_stamp(&library)?;
     stamp.check_against(expected)?;
@@ -350,10 +393,11 @@ pub fn load_extension(
     }
     // `ManuallyDrop` skips `dlclose`; the mapping lives for the process (specs/20 § 3).
     let _leaked = library;
-    tracing::info!(id, library = %copy.display(), generation, "loaded dynamic extension");
+    tracing::info!(id, identity = %identity, library = %copy.display(), generation, "loaded dynamic extension");
     Ok(LoadedExtension {
         extension: Arc::from(extension),
         stamp,
+        identity,
         library: copy,
     })
 }
@@ -627,6 +671,137 @@ mod tests {
         let dir = regia_test_utils::unique_temp_dir("ext-missing");
         let error = check_library_file(&dir.join("nope.so"), &expected).expect_err("refused");
         assert_eq!(error.code(), "load_failed");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A synthetic ELF library exporting `stamp` and `identity`, each only when given.
+    fn library_with(
+        tag: &str,
+        stamp: Option<&ExtensionStamp>,
+        identity: Option<&ExtensionIdentity>,
+    ) -> (PathBuf, PathBuf) {
+        use regia_framework::extension::identity::IDENTITY_DATA_SYMBOL;
+        use regia_framework::extension::stamp::STAMP_DATA_SYMBOL;
+        let stamp = stamp.map(ExtensionStamp::to_bytes);
+        let identity = identity.map(ExtensionIdentity::to_bytes);
+        let mut exports: Vec<(&str, &[u8])> = Vec::new();
+        if let Some(bytes) = &stamp {
+            exports.push((STAMP_DATA_SYMBOL, bytes));
+        }
+        if let Some(bytes) = &identity {
+            exports.push((IDENTITY_DATA_SYMBOL, bytes));
+        }
+        let dir = regia_test_utils::unique_temp_dir(tag);
+        let file = dir.join("libfixture.so");
+        std::fs::write(
+            &file,
+            regia_framework::extension::objfile::synth::elf64(&exports, &[]),
+        )
+        .expect("write");
+        (dir, file)
+    }
+
+    const ALPHA: &[u8] = b"format_version = 1\nid = \"alpha\"\nversion = \"1.0.0\"\n";
+    const BETA: &[u8] =
+        b"format_version = 1\nid        = \"beta\"\nversion   = \"2.1.0\"\n\n[[code]]\ncrate = \"beta\"\n";
+
+    /// ADR-12189 acceptance: two extensions' libraries carry two identities, read back from the
+    /// files exactly as written; a library whose identity names another extension, or that has
+    /// none, is refused before anything is copied or called.
+    #[test]
+    fn ext_identity_round_trips() {
+        let mut identities = Vec::new();
+        for (id, manifest) in [("alpha", ALPHA), ("beta", BETA)] {
+            let expected = expected_stamp_for(manifest, 2);
+            let identity = ExtensionIdentity::from_manifest(manifest);
+            let (dir, file) = library_with(&format!("ext-identity-{id}"), Some(&expected), Some(&identity));
+            let (stamp, read) = check_library(&file, &expected, id).expect("both records match");
+            assert_eq!(stamp, expected);
+            assert_eq!(read, identity, "the record round-trips through the file");
+            assert_eq!(read.id(), id);
+            identities.push(read.identity_string());
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        assert!(identities[0].starts_with("alpha@1.0.0#"), "{identities:?}");
+        assert!(identities[1].starts_with("beta@2.1.0#"), "{identities:?}");
+        assert_ne!(identities[0], identities[1]);
+
+        let expected = expected_stamp_for(ALPHA, 2);
+        let calls = entry_calls();
+        // The stamp matches alpha's manifest, the identity says beta.
+        let impostor = ExtensionIdentity::new("beta", "2.1.0", expected.manifest_hash);
+        let (dir, file) = library_with("ext-identity-impostor", Some(&expected), Some(&impostor));
+        let error = load_extension(&file, &expected, &dir.join("hot"), "alpha", 0)
+            .err()
+            .expect("refused");
+        assert_eq!(error.code(), "not_an_extension", "{error}");
+        assert!(error.to_string().contains("beta@2.1.0#"), "{error}");
+        assert!(!dir.join("hot").exists(), "nothing was copied");
+        // The identity of another manifest than the stamp's.
+        let (dir2, file) = library_with(
+            "ext-identity-other-manifest",
+            Some(&expected),
+            Some(&ExtensionIdentity::new("alpha", "1.0.0", [9; 32])),
+        );
+        let error = check_library(&file, &expected, "alpha").expect_err("refused");
+        assert_eq!(error.code(), "not_an_extension", "{error}");
+        // A stamped library with no identity record.
+        let (dir3, file) = library_with("ext-identity-none", Some(&expected), None);
+        let error = load_extension(&file, &expected, &dir3.join("hot"), "alpha", 0)
+            .err()
+            .expect("refused");
+        assert_eq!(error.code(), "not_an_extension", "{error}");
+        assert!(error.to_string().contains("REGIA_EXTENSION_IDENTITY"), "{error}");
+        assert!(!dir3.join("hot").exists(), "nothing was copied");
+        assert_eq!(entry_calls(), calls, "no entry was called");
+        for dir in [dir, dir2, dir3] {
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// ADR-12189 acceptance: a library with an identity but no stamp is refused from the file with
+    /// `not_an_extension` (`specs/57` § 5.3), before any copy or entry call.
+    #[test]
+    fn ext_stamp_required() {
+        let expected = expected_stamp_for(ALPHA, 2);
+        let identity = ExtensionIdentity::from_manifest(ALPHA);
+        let (dir, file) = library_with("ext-stamp-required", None, Some(&identity));
+        let calls = entry_calls();
+        let error = load_extension(&file, &expected, &dir.join("hot"), "alpha", 0)
+            .err()
+            .expect("refused");
+        assert_eq!(error.code(), "not_an_extension", "{error}");
+        assert!(error.to_string().contains("REGIA_EXTENSION_STAMP"), "{error}");
+        let error = check_library(&file, &expected, "alpha").expect_err("refused");
+        assert_eq!(error.code(), "not_an_extension", "{error}");
+        assert_eq!(entry_calls(), calls, "no entry was called");
+        assert!(!dir.join("hot").exists(), "nothing was copied");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// ADR-12189 acceptance: a stamp whose ABI hash is not this editor's `REGIA_ABI_HASH` is refused
+    /// with `abi_mismatch` naming `abi_hash`, although its identity is right, before any copy or
+    /// entry call.
+    #[test]
+    fn ext_abi_mismatch_refuses() {
+        let expected = expected_stamp_for(ALPHA, 2);
+        assert_eq!(
+            expected.abi_hash,
+            host_abi_hash(),
+            "the host expects its own REGIA_ABI_HASH"
+        );
+        let foreign = ExtensionStamp::for_build(expected.abi_hash ^ 1, 2, expected.manifest_hash);
+        let identity = ExtensionIdentity::from_manifest(ALPHA);
+        let (dir, file) = library_with("ext-abi-mismatch", Some(&foreign), Some(&identity));
+        let calls = entry_calls();
+        let error = load_extension(&file, &expected, &dir.join("hot"), "alpha", 0)
+            .err()
+            .expect("refused");
+        assert_eq!(error, ExtensionLoadError::AbiMismatch { field: "abi_hash" });
+        assert_eq!(error.code(), "abi_mismatch");
+        assert!(error.to_string().contains("abi_hash"), "{error}");
+        assert_eq!(entry_calls(), calls, "no entry was called");
+        assert!(!dir.join("hot").exists(), "nothing was copied");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

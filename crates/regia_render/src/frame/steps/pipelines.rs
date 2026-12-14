@@ -151,12 +151,29 @@ impl FrameRenderer {
         let lite_ds =
             any_cull_off || (crate::pipeline_warm::may_block() && !crate::pipeline_warm::first_scene_warm());
         let lite_keys = (key.plain(), if lite_ds { key_ds.plain() } else { key.plain() });
+        // A shadow debug view composes the lite views variant (ADR-12168); a lit frame never does.
+        let lite_views = crate::forward_lite::lite_shadow_views(self.lights_views.view_mode[0]);
+        // The extra directional light shadow lookup (ADR-12692): off on every shipped tier.
+        let lite_extra = crate::forward_lite::lite_extra_dir_shadows(
+            crate::forward_lite::LITE_EXTRA_DIR_SHADOW_LOOKUP,
+            forward_tier,
+            scene.quality.extra_directional_shadows,
+        );
+        let lite_variant = forward_lite_gpu::LiteVariant {
+            weather: lite_weather,
+            shadow_views: lite_views,
+            extra_dir_shadow: lite_extra,
+        };
         let lite_colors =
-            forward_lite_gpu::frame_lite_colors(&mut *pipes, d, lite_keys, forward_tier, lite_weather)?;
+            forward_lite_gpu::frame_lite_colors(&mut *pipes, d, lite_keys, forward_tier, lite_variant)?;
         if self.weather.warm_lite && !lite_weather {
             // The project uses the surface weather: build the wet variant with the dry one (a
             // cache hit after the first lite frame of this key), so going wet compiles nothing.
-            forward_lite_gpu::frame_lite_colors(&mut *pipes, d, lite_keys, forward_tier, true)?;
+            let wet = forward_lite_gpu::LiteVariant {
+                weather: true,
+                ..lite_variant
+            };
+            forward_lite_gpu::frame_lite_colors(&mut *pipes, d, lite_keys, forward_tier, wet)?;
         }
         let set = pipes.sets.get(&key).expect("just inserted");
         // Pipelines of a double-sided draw (`Draw::cull_off`); the frame's own set otherwise.
@@ -222,17 +239,21 @@ impl FrameRenderer {
             d,
             (key.plain(), key_ds.plain()),
             (draws, blend_ix, graph_sets),
-            &oit_gpu::OitAsk {
-                requested: scene.quality.order_independent_transparency,
-                blocked: oit_gpu::blocked_reason(
-                    device,
-                    scene.quality.order_independent_transparency,
-                    linear_hdr,
-                    samples,
-                    forward_tier != crate::forward_lite::ForwardLite::Off,
-                ),
-                main_view: !view_pass,
-            },
+            (
+                &oit_gpu::OitAsk {
+                    requested: scene.quality.order_independent_transparency,
+                    mode: scene.quality.oit_mode,
+                    blocked: oit_gpu::blocked_reason(
+                        device,
+                        scene.quality.order_independent_transparency,
+                        linear_hdr,
+                        samples,
+                        forward_tier != crate::forward_lite::ForwardLite::Off,
+                    ),
+                    main_view: !view_pass,
+                },
+                [&pipes.view_bgl, &pipes.object_bgl, &pipes.mat_bgl],
+            ),
         );
 
         Ok(FramePipelines {

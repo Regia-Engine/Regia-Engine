@@ -4,7 +4,7 @@
 
 use crate::broadphase::{BandExtent, BroadBody, BroadphaseConfig, DetBroadphase, body_band};
 use crate::golden::scenarios::SplitMix64;
-use crate::golden::{DetRun, DetScenario, StateHasher, TickRate};
+use crate::golden::{DetRun, DetScenario, FieldReader, StateHasher, TickRate};
 use crate::math;
 
 use super::{ContactBody, ContactConfig, ContactStats, Ram, resolve_all, resolve_all_n2};
@@ -240,6 +240,41 @@ impl DetScenario for ContactPile {
             h.f32("ram_impulse", r.impulse);
         }
         h.u32("errors", self.errors);
+    }
+
+    // The grid holds no state between ticks (it matches the all-pairs loop bit for bit), the
+    // per-body contact settings, heights and radii come from the seed in `reset`, and `last` is
+    // an output no tick reads. The ram list is rebuilt every step; its hashed words are restored
+    // so the restored tick hashes the same.
+    fn restore_state(&mut self, r: &mut FieldReader<'_>) -> bool {
+        for (i, (b, v)) in self.bodies.iter_mut().zip(&mut self.vel).enumerate() {
+            r.item("body", i as u32);
+            b.pos[0] = r.f32("pos_x");
+            b.pos[2] = r.f32("pos_z");
+            v[0] = r.f32("vel_x");
+            v[2] = r.f32("vel_z");
+        }
+        self.totals = ContactStats {
+            pairs: r.u64("pairs"),
+            pushes: r.u64("pushes"),
+            capped_pushes: r.u64("capped_pushes"),
+            rams: r.u64("rams"),
+        };
+        self.rams.clear();
+        while r.next_is("ram_a") {
+            let a = r.u32("ram_a") as usize;
+            let b = r.u32("ram_b") as usize;
+            let impulse = r.f32("ram_impulse");
+            self.rams.push(Ram {
+                a,
+                b,
+                normal: [0.0; 3],
+                closing_speed_m_s: 0.0,
+                impulse,
+            });
+        }
+        self.errors = r.u32("errors");
+        true
     }
 
     fn flip_bit(&mut self, bit: u32) -> bool {

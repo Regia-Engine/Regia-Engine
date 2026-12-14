@@ -7,6 +7,8 @@
 //! sidecar next to it: `recent_projects_meta.ron`, version 1, keyed by project path. A missing,
 //! unreadable or newer-than-known sidecar reads as empty; a newer one is never overwritten. The
 //! browser filters the list by a text search (`tag:name` terms match tags) and by chosen tags.
+//! A project whose folder has gone stays listed and is marked missing until the user removes it;
+//! a pinned project is listed above the others and is never dropped by the list's cap.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -17,7 +19,7 @@ use regia_ecs::prelude::World;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::project::{load_recents, recent_file};
+use crate::project::{load_recent_list, recent_file};
 
 /// File name of the sidecar, next to `recent_projects.txt`.
 pub const META_FILE: &str = "recent_projects_meta.ron";
@@ -41,6 +43,10 @@ pub struct ProjectMeta {
     pub last_opened: u64,
     /// The engine version of the editor that last opened it (empty = unknown).
     pub engine_version: String,
+    /// Listed above the unpinned projects and kept past the recent list's cap. Written only when
+    /// set, so a file without pins reads the same in an editor that predates them.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub pinned: bool,
 }
 
 /// The sidecar file.
@@ -175,7 +181,10 @@ pub fn touch_opened(root: &Path) {
             return;
         }
     };
-    let keep: Vec<String> = load_recents().iter().map(|p| p.display().to_string()).collect();
+    let keep: Vec<String> = load_recent_list()
+        .iter()
+        .map(|p| p.display().to_string())
+        .collect();
     meta.projects.retain(|path, _| keep.contains(path));
     let entry = meta.projects.entry(root.display().to_string()).or_default();
     entry.last_opened = now_secs();
@@ -237,9 +246,9 @@ pub fn normalize_tags(raw: &[String]) -> Result<Vec<String>, MetaError> {
     Ok(tags.into_iter().collect())
 }
 
-/// The listed recent project at `path` (as written, or canonicalized).
+/// The listed recent project at `path` (as written, or canonicalized), missing ones included.
 fn find_recent(path: &Path) -> Option<PathBuf> {
-    let recents = load_recents();
+    let recents = load_recent_list();
     let canonical = path.canonicalize().ok();
     recents
         .into_iter()
@@ -282,10 +291,60 @@ pub fn remove_recent(path: &Path) -> Result<bool, MetaError> {
     };
     let mut meta = load_meta()?;
     meta.projects.remove(&recent.display().to_string());
-    let list: Vec<PathBuf> = load_recents().into_iter().filter(|p| *p != recent).collect();
+    let list: Vec<PathBuf> = load_recent_list().into_iter().filter(|p| *p != recent).collect();
     crate::project::write_recents(&list).map_err(|err| MetaError::new("recent_write_failed", err))?;
     save_meta(&meta)?;
     Ok(true)
+}
+
+/// Pins or unpins the recent project `path`. Returns the new state.
+///
+/// # Errors
+///
+/// `recent_not_found` (not in the recent list), `recent_meta_unsupported`, `recent_meta_unreadable`
+/// or `recent_write_failed`.
+pub fn set_pinned(path: &Path, pinned: bool) -> Result<bool, MetaError> {
+    let recent = find_recent(path).ok_or_else(|| {
+        MetaError::new(
+            "recent_not_found",
+            format!("{} is not a recent project", path.display()),
+        )
+    })?;
+    let mut meta = load_meta()?;
+    meta.projects
+        .entry(recent.display().to_string())
+        .or_default()
+        .pinned = pinned;
+    save_meta(&meta)?;
+    Ok(pinned)
+}
+
+/// The paths of the pinned projects, as written in the recent list. An unreadable sidecar has none.
+#[must_use]
+pub fn pinned_paths() -> Vec<String> {
+    load_meta()
+        .unwrap_or_default()
+        .projects
+        .into_iter()
+        .filter(|(_, meta)| meta.pinned)
+        .map(|(path, _)| path)
+        .collect()
+}
+
+/// Takes every project whose folder is gone off the recent list (the browser's Remove missing
+/// projects). Returns the removed paths.
+///
+/// # Errors
+///
+/// As [`remove_recent`]; projects removed before the failure stay removed.
+pub fn remove_missing() -> Result<Vec<PathBuf>, MetaError> {
+    let mut removed = Vec::new();
+    for path in load_recent_list() {
+        if !regia_core::brand::is_project_root(&path) && remove_recent(&path)? {
+            removed.push(path);
+        }
+    }
+    Ok(removed)
 }
 
 /// One row of the browser's list.
@@ -303,6 +362,10 @@ pub struct RecentEntry {
     pub engine_version: Option<String>,
     /// The picture the row shows ([`thumbnail_source`]).
     pub thumbnail: Option<PathBuf>,
+    /// The folder is gone or holds no project manifest: the row is marked and does not open.
+    pub missing: bool,
+    /// Pinned: listed above the unpinned projects.
+    pub pinned: bool,
 }
 
 /// `[project] name` of a project's manifest.
@@ -317,11 +380,13 @@ fn manifest_name(root: &Path) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// The recent projects with their metadata, newest first.
+/// The recent projects with their metadata: pinned ones first, each group newest first. Projects
+/// whose folder is gone are included and marked [`RecentEntry::missing`].
 #[must_use]
 pub fn entries() -> Vec<RecentEntry> {
+    let _span = tracing::debug_span!("recent_entries").entered();
     let meta = load_meta().unwrap_or_default();
-    load_recents()
+    let mut rows: Vec<RecentEntry> = load_recent_list()
         .into_iter()
         .map(|path| {
             let kept = meta.projects.get(&path.display().to_string());
@@ -337,10 +402,15 @@ pub fn entries() -> Vec<RecentEntry> {
                 last_opened: kept.map(|m| m.last_opened).filter(|t| *t > 0),
                 engine_version: kept.map(|m| m.engine_version.clone()).filter(|v| !v.is_empty()),
                 thumbnail: thumbnail_source(&path),
+                missing: !regia_core::brand::is_project_root(&path),
+                pinned: kept.is_some_and(|m| m.pinned),
                 path,
             }
         })
-        .collect()
+        .collect();
+    // A stable sort: the pinned rows move up and both groups keep the list's newest-first order.
+    rows.sort_by_key(|row| !row.pinned);
+    rows
 }
 
 /// Every tag in use, sorted.
@@ -524,6 +594,9 @@ struct ListUi {
     toggled_frame: u64,
     /// The frame whose Show in file manager click already ran.
     revealed_frame: u64,
+    /// The frame whose Pin or Unpin click was already applied: the second pass of a frame reads the
+    /// new pin state, so applying its click again would undo the first.
+    pinned_frame: u64,
     status: String,
 }
 
@@ -553,10 +626,13 @@ fn thumbnail_texture(ctx: &egui::Context, source: &Path) -> Option<egui::Texture
 }
 
 /// The browser's Recent section: search box, tag chips and one row per project (thumbnail, name,
-/// path, last opened and engine version, tags, Show in file manager, Remove from list). Returns the
-/// project to open. Keys: Up and Down move the highlighted row, Enter opens it (from the search box
-/// or when nothing else has focus); every control is also reachable with Tab.
+/// path, last opened and engine version, tags, Pin or Unpin, Show in file manager, Remove from
+/// list). A project whose folder is gone is marked Missing and does not open; Remove missing
+/// projects takes all of them off the list. Returns the project to open. Keys: Up and Down move the
+/// highlighted row, Enter opens it (from the search box or when nothing else has focus); every
+/// control is also reachable with Tab.
 pub fn recent_section(ui: &mut egui::Ui) -> Option<PathBuf> {
+    let _span = tracing::debug_span!("recent_section").entered();
     let id = egui::Id::new("project-browser-list");
     let mut state = ui.ctx().data(|d| d.get_temp::<ListUi>(id)).unwrap_or_default();
     let frame = ui.ctx().cumulative_frame_nr();
@@ -567,6 +643,22 @@ pub fn recent_section(ui: &mut egui::Ui) -> Option<PathBuf> {
         return None;
     }
     ui.label(tr!("ed-recent-meta-recent", "Recent"));
+    let mut clear_missing = false;
+    if all.iter().any(|entry| entry.missing) {
+        let sweep = ui.button(tr!(
+            "ed-recent-meta-remove-missing-projects",
+            "Remove missing projects"
+        ));
+        let sweep = crate::a11y_audit::name(
+            sweep,
+            egui::WidgetType::Button,
+            &tr!(
+                "ed-recent-meta-remove-missing-projects-spoken",
+                "Remove every missing project from the recent list"
+            ),
+        );
+        clear_missing = sweep.clicked();
+    }
     let search = ui.add(egui::TextEdit::singleline(&mut state.query).hint_text(tr!(
         "ed-recent-meta-search-projects-or-tag-name",
         "Search projects, or tag:name"
@@ -632,10 +724,14 @@ pub fn recent_section(ui: &mut egui::Ui) -> Option<PathBuf> {
         && let Some(entry) = shown
             .iter()
             .find(|entry| state.selected.as_ref() == Some(&entry.path))
+        && !entry.missing
     {
+        // The Enter is used up here: the upgrade dialog an older project opens must not see it.
+        ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
         open = Some(entry.path.clone());
     }
     let mut remove = None;
+    let mut pin: Option<(PathBuf, bool)> = None;
     let mut retag: Option<(PathBuf, Vec<String>)> = None;
     for entry in &shown {
         let selected = state.selected.as_ref() == Some(&entry.path);
@@ -675,7 +771,17 @@ pub fn recent_section(ui: &mut egui::Ui) -> Option<PathBuf> {
                     if ui.selectable_label(selected, &entry.name).clicked() {
                         state.selected = Some(entry.path.clone());
                     }
-                    if ui.button(entry.path.display().to_string()).clicked() {
+                    if entry.missing {
+                        ui.colored_label(
+                            crate::theme::ui_tokens(ui.ctx()).warn,
+                            tr!("ed-recent-meta-missing", "Missing"),
+                        );
+                    }
+                    let path_button = ui.add_enabled(
+                        !entry.missing,
+                        egui::Button::new(entry.path.display().to_string()),
+                    );
+                    if path_button.clicked() {
                         open = Some(entry.path.clone());
                     }
                     let mut facts = Vec::new();
@@ -708,6 +814,31 @@ pub fn recent_section(ui: &mut egui::Ui) -> Option<PathBuf> {
                         }
                     });
                     ui.horizontal(|ui| {
+                        let (label, spoken) = if entry.pinned {
+                            (
+                                tr!("ed-recent-meta-unpin", "Unpin"),
+                                tr!(
+                                    "ed-recent-meta-unpin-spoken",
+                                    "Unpin { $name }",
+                                    name = entry.name
+                                ),
+                            )
+                        } else {
+                            (
+                                tr!("ed-recent-meta-pin", "Pin"),
+                                tr!(
+                                    "ed-recent-meta-pin-spoken",
+                                    "Pin { $name } to the top",
+                                    name = entry.name
+                                ),
+                            )
+                        };
+                        let toggle = ui.button(label);
+                        let toggle = crate::a11y_audit::name(toggle, egui::WidgetType::Button, &spoken);
+                        if toggle.clicked() && state.pinned_frame != frame {
+                            state.pinned_frame = frame;
+                            pin = Some((entry.path.clone(), !entry.pinned));
+                        }
                         let reveal =
                             ui.button(tr!("ed-recent-meta-show-in-file-manager", "Show in file manager"));
                         let reveal = crate::a11y_audit::name(
@@ -771,6 +902,23 @@ pub fn recent_section(ui: &mut egui::Ui) -> Option<PathBuf> {
             Err(err) => state.status = err.message,
         }
     }
+    if let Some((path, on)) = pin {
+        match set_pinned(&path, on) {
+            Ok(_) => state.status.clear(),
+            Err(err) => state.status = err.message,
+        }
+    }
+    if clear_missing {
+        match remove_missing() {
+            Ok(removed) => {
+                if state.selected.as_ref().is_some_and(|sel| removed.contains(sel)) {
+                    state.selected = None;
+                }
+                state.status.clear();
+            }
+            Err(err) => state.status = err.message,
+        }
+    }
     if let Some(path) = remove {
         match remove_recent(&path) {
             Ok(_) => {
@@ -803,6 +951,8 @@ fn entry_json(entry: &RecentEntry) -> Value {
         "last_opened": entry.last_opened,
         "engine_version": entry.engine_version,
         "thumbnail": entry.thumbnail.as_ref().map(|p| p.display().to_string()),
+        "missing": entry.missing,
+        "pinned": entry.pinned,
     })
 }
 
@@ -830,7 +980,7 @@ pub fn recent_projects_json(params: &Value) -> Result<Value, RpcError> {
     }))
 }
 
-/// `editor.recent_projects_edit { path, tags?, remove? }`.
+/// `editor.recent_projects_edit { path, tags?, remove?, pinned? }`.
 fn editor_recent_projects_edit(_world: &mut World, params: &Value) -> Result<Value, RpcError> {
     let path = params
         .get("path")
@@ -856,10 +1006,26 @@ fn editor_recent_projects_edit(_world: &mut World, params: &Value) -> Result<Val
         ),
         Some(_) => return Err(RpcError::invalid_params("`tags` must be an array of strings")),
     };
-    if remove && tags.is_some() {
-        return Err(RpcError::invalid_params("pass `tags` or `remove`, not both"));
+    let pinned = match params.get("pinned") {
+        None | Some(Value::Null) => None,
+        Some(Value::Bool(flag)) => Some(*flag),
+        Some(_) => return Err(RpcError::invalid_params("`pinned` must be a boolean")),
+    };
+    if [remove, tags.is_some(), pinned.is_some()]
+        .iter()
+        .filter(|set| **set)
+        .count()
+        > 1
+    {
+        return Err(RpcError::invalid_params(
+            "pass one of `tags`, `remove` or `pinned`",
+        ));
     }
     let path = Path::new(path);
+    if let Some(pinned) = pinned {
+        let pinned = set_pinned(path, pinned).map_err(|e| e.rpc())?;
+        return Ok(json!({ "pinned": pinned }));
+    }
     if remove {
         let removed = remove_recent(path).map_err(|e| e.rpc())?;
         if !removed {
@@ -871,7 +1037,7 @@ fn editor_recent_projects_edit(_world: &mut World, params: &Value) -> Result<Val
         }
         return Ok(json!({ "removed": true }));
     }
-    let tags = tags.ok_or_else(|| RpcError::invalid_params("pass `tags` or `remove: true`"))?;
+    let tags = tags.ok_or_else(|| RpcError::invalid_params("pass `tags`, `remove: true` or `pinned`"))?;
     let tags = set_tags(path, &tags).map_err(|e| e.rpc())?;
     Ok(json!({ "tags": tags }))
 }
@@ -884,7 +1050,7 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
         MethodSchema {
             name: "editor.recent_projects_edit",
             tool: "recent_projects_edit",
-            description: "Set the tags of a recent project, or take it off the recent list (the folder is untouched), as the project browser does.",
+            description: "Set the tags of a recent project, pin or unpin it, or take it off the recent list (the folder is untouched), as the project browser does.",
             params: &[
                 ParamSchema {
                     name: "path",
@@ -902,10 +1068,16 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                     name: "remove",
                     kind: "boolean",
                     required: false,
-                    description: "true takes the project off the list (not with tags).",
+                    description: "true takes the project off the list (not with tags or pinned).",
+                },
+                ParamSchema {
+                    name: "pinned",
+                    kind: "boolean",
+                    required: false,
+                    description: "true lists the project above the unpinned ones and keeps it past the list's cap; false unpins it (not with tags or remove).",
                 },
             ],
-            result: "{ tags } or { removed }",
+            result: "{ tags }, { removed } or { pinned }",
             mutating: true,
             permission: Permission::EditScene,
         },

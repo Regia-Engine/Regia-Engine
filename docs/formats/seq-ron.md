@@ -1,4 +1,4 @@
-# .seq.ron: the sequencer timeline (v5)
+# .seq.ron: the sequencer timeline (v7)
 
 Spec: `docs/specs/12-assets.md` § 4a (versioning). Code: `regia_framework::sequencer`
 (`Sequence`). Example: [`seq.example.ron`](seq.example.ron). Decisions: ADR-1507, ADR-1614 (player),
@@ -11,7 +11,8 @@ moves stay in [`.shots.ron`](shots-ron.md) (ADR-268); the sequencer is the timel
 
 Everything is plain keyed data (seconds on the master clock; each property means whatever the
 host's target says it means), so a hand-written file, an agent and the editor's Sequence Curves
-panel edit the same thing. Version **6** (v6: event tracks and the track lock, [below](#version-6-adr-8105)); a newer version is rejected before the body is parsed
+panel edit the same thing. Version **7** (v6: event tracks and the track lock, [below](#version-6-adr-8105); v7: an explicit
+length, [below](#version-7-adr-12509)); a newer version is rejected before the body is parsed
 and the loader runs the migration chain on older files. v1 → v2 (ADR-1880) only added enum
 variants and optional fields, v2 → v3 (ADR-2405) only optional fields and v3 → v4 (ADR-2862) only an
 enum variant, so such a file loads
@@ -28,11 +29,12 @@ file is byte-identical (`Sequence::to_ron`).
 
 ```
 Sequence {
-    version: u32,                    // 5
+    version: u32,                    // 7
     name: String = "",
     fps: f32 = 30.0,                 // authoring rate; playback is by time
     tracks: [Track] = [],
     markers: [Marker] = [],
+    length: Option<f32> = None,      // v7, seconds; omitted when None (derived length)
 }
 Track {
     name: String,                    // unique, non-empty
@@ -319,6 +321,20 @@ of a sub-sequence do not (a known limit of v6).
 `editor.seq_*` edits refuse to change a locked track's keys, sections, name, binding or position
 (agent code `seq_track_locked`); playback ignores it. Mute stays `enabled: false`. Solo is not in the
 file: it is editor session state.
+
+## Version 7 (ADR-12509)
+
+v7 adds an optional root `length` (seconds, finite, zero or more; left out of the file when `None`).
+Without it the sequence lasts until its last key, section end or marker, as before. With it the
+sequence lasts exactly `length`: shorter crops playback (keys past the end never play and the
+player finishes at `length`), longer holds the last values until `length`. Dragging the sequence's
+end in the editor's timeline writes `length`; holding Alt while dragging instead stretches every
+key, section and marker time by the same factor and writes the stretched length. v6 → v7 changes
+nothing in a v6 file (it has no `length`): the step only rewrites the version number.
+
+```ron
+(version: 7, name: "intro", tracks: [...], markers: [(name: "end", time: 4.0)], length: Some(4.5))
+```
 
 ## Changing the format
 

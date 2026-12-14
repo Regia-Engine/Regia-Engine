@@ -165,8 +165,27 @@ post05w4-ui-input-followups): the gate hit-tests the current frame's pointer bef
 make no gameplay gestures (`UiPointerGate::ui_touches`, `Touches::ui_owned`, `Touches::gameplay`); agent
 `ui.pointer_gate`.
 
-Not built yet; each is a v0.5.x gap, not a change of intent:
-- Sub-pixel positioning is off on Android only. As built (ADR-7208): the mono and color atlases (up to 8 pages each)
+As built (ADR-11566):
+- Sub-pixel positioning (`TextSystem::subpixel_positioning`, `set_subpixel_positioning`,
+  `shape_with_subpixel`): defaults to `false` on Android and `true` on desktop. When `false`,
+  baselines are rounded and every glyph's `x_bin`/`y_bin` are snapped to `SubpixelBin::Zero` at the
+  nearest integer pen position (previously only `run.line_y` was rounded while fractional `x_bin`
+  variants still entered the atlas). `ui.text_shape` reports `subpixel_positioning` and
+  `subpixel_bins` and accepts a non-mutating `subpixel_positioning` probe parameter.
+- Safe-area insets: Android `WindowInsets` (`systemBars()` | `displayCutout()`) feed
+  `regia_platform::SafeArea`, now paired with a desktop test override
+  `regia_platform::SafeAreaOverride` (`REGIA_SAFE_AREA=l,t,r,b` at startup or `safe_area.get` /
+  `safe_area.set_override` in `regia_agent`) honoured by `SafeAreaPadding` layout.
+- Touch inertia scrolling: `update_pointer` now defers a same-frame `TouchPhase::Moved` +
+  `TouchPhase::Ended` lift by one frame so high-rate touch digitizers do not drop the final drag
+  delta or quick two-frame flicks; `samples/ui_gallery` gains an Android entry point
+  (`samples/ui_gallery/Regia.toml`, `samples/ui_gallery/android/`).
+- Still awaiting lead bless: `samples/ui_gallery/tests/goldens/theme_sheet_{dark,light}.png`
+  (candidates generated and verified for determinism and dark/light luminance separation; bless
+  command recorded in the work report).
+
+The v0.5.x gaps the audit listed, and where each stands:
+- As built (ADR-7208): the mono and color atlases (up to 8 pages each)
   tag every page with a font size bucket (up to 16, 32, 64 px, larger; `atlas::size_bucket`) and pack a glyph only into
   pages of its bucket; the buckets share the kind's texture array (separate pages, not separate textures).
   As built (ADR-8832): the UI extract pins every page it draws from until the frame ends, so LRU recycling never
@@ -176,9 +195,8 @@ Not built yet; each is a v0.5.x gap, not a change of intent:
   As built (ADR-8930): `regia_quick` brackets each `QuickRenderer::build` the same way; its shape-cache hits pin their
   pages (`GlyphAtlases::use_page`), and a text that lost glyphs to a full atlas is not cached
   (`QuickRenderer::glyph_atlas_thrash`). Only callers that use no frame (tests) keep the plain LRU recycle.
-- § 7: the widget-gallery golden (`samples/ui_gallery/tests/goldens/theme_sheet_{dark,light}.png`) is not blessed, so
-  that comparison is skipped; the 60 fps mobile list, Android touch inertia and the notched safe area have no automated
-  check.
+- § 7: `samples/ui_gallery/tests/goldens/theme_sheet_{dark,light}.png` awaits lead blessing (ADR-11566) on the
+  lavapipe reference (`REGIA_BLESS=1 cargo test -p ui_gallery --test theme_sheet`).
 
 ## 9. Game widgets (ADR-2958)
 

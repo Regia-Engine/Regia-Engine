@@ -359,3 +359,37 @@ and 5 with `--cancel-first`, all `RESULT PASS` on both sides): see ADR-10155 and
 | 3 | `--cancel-first` | pass | pass | pass (`cf_t2_cancel_is_auth_ticket_cancelled` ok) |
 | 4 | default | pass | pass | pass |
 | 5 | `--cancel-first` | pass | pass | pass (`cf_t2_cancel_is_auth_ticket_cancelled` ok) |
+
+## 7. Store proofs script (ADR-11314)
+
+`tools/store-proofs/store-proofs.sh` collects the store proofs that need the owner in one place, from the repository
+root. `store-proofs.sh plan` prints each proof, who runs it and what it records; `store-proofs.sh summary` prints the
+last result line of each. Everything goes to `$REGIA_SESSION_DIR` (default `target/store-proofs`).
+
+| Step | Who | Command | Records |
+|---|---|---|---|
+| Two-account session (KI-NT-049) | owner, two machines | `session build`, `session smoke` on both; `session host` on A; `session guest <id>` on B; `session verdict` on A | `host.log`, `guest.log`, lobby create / join / leave counts, each account's tag, `session.txt` |
+| Overlay (KI-NT-052) | owner | `overlay`, launch from Steam, Shift+Tab once, then `overlay-result open`, `closed` or `none` | `overlay.txt` |
+| Steam relay soak (KI-TD-011) | owner, two machines on different networks | `relay-soak host <round>` on A, `relay-soak guest <round> <id>` on B for rounds `1..=REGIA_RELAY_SOAK_ROUNDS` (default 5; rerunning round `<round>` overwrites that round's pair), then `relay-soak verdict` on A after copying B's `net-guest-r1..rN.log` | `relay-soak.txt` |
+| Upload dry run (FI-27, FI-29) | anyone | `upload-dry-run <project> [branch]` or `upload-dry-run --fixture` | `upload.txt`: `not sent` |
+| Upload send | owner at the keyboard | `upload-send <project> <branch>`; type `SEND <branch>` | `upload.txt` and `upload-send.txt`: one-line `sent` or `not sent` record (never raw steamcmd output) |
+| GOG (KI-NT-052) | anyone | `gog` | `gog.txt`: `NOT RUN (o_gog_absent)` until the GOG SDK and account exist |
+
+The script never asks for, reads, prints or stores a password, Steam Guard code, token or account name: sign in to the
+Steam client yourself, and set `STEAM_USERNAME`, `STEAM_PASSWORD` (and `STEAM_TOTP`) only in the shell of a real
+send. The dry run removes them from its own environment, so its steamcmd line reads `+login [STEAM_USERNAME unset]`.
+A real send redacts the username, password and TOTP in `regia steam upload`'s own logs and errors, and writes only the
+one-line `sent` / `not sent` record to `upload-send.txt` instead of capturing steamcmd's terminal stream.
+The default branch is never sent from the script. Steam picks the relay soak's route and the logs do not record it;
+the soak is a separate proof from the net-soak profile `relay-path`, which stays skipped until relay v2.
+`cargo test -p regia_steam --test store_proofs_script` checks that both session scripts carry no credential.
+
+`REGIA_RELAY_SOAK_ROUNDS` and each explicit `<round>` argument must be positive decimal integers without leading zeros.
+`relay-soak host <round>` and `relay-soak guest <round> <id>` require a git checkout (`git rev-parse HEAD` must succeed;
+the placeholder `unknown` is rejected). `relay-soak verdict` judges exactly rounds `1..=REGIA_RELAY_SOAK_ROUNDS`, counts
+a round only when both logs start with `regia_steam_net_leg version=1` (section-2 echo logs never pass), and fails when
+logs are missing. `gog` records the absent SDK status even if its hooks test fails, and returns the test failure
+so an offline check sequence stops instead of reporting success.
+
+A passing Steam soak proves the logged connectivity rounds. Different networks alone do not prove
+that Steam selected a relay; the route remains unrecorded. Keep relay routing evidence pending.

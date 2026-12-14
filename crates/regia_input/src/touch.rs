@@ -153,6 +153,18 @@ pub struct Touches {
 }
 
 impl Touches {
+    /// Cancels every live touch and ends any pinch or pan (ADR-11330: a browser lock loss or
+    /// hidden page swallowed the finger-up events).
+    pub(crate) fn cancel_all(&mut self) {
+        for point in self.points.values_mut() {
+            if point.phase != TouchPhase::Ended {
+                point.phase = TouchPhase::Cancelled;
+            }
+        }
+        self.gestures.pinch = None;
+        self.gestures.pan_center = None;
+    }
+
     /// The touch with the given finger id, if tracked.
     pub fn get(&self, id: u64) -> Option<&TouchPoint> {
         self.points.get(&id)

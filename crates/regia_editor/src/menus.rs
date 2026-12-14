@@ -68,7 +68,7 @@ impl MenuItem {
 
 /// The menus, in menu-bar order.
 pub const MENUS: &[&str] = &[
-    "File", "Create", "Edit", "View", "Tools", "Sequence", "Play", "Help", "Window",
+    "File", "Create", "Edit", "View", "Tools", "Prefab", "Sequence", "Play", "Help", "Window",
 ];
 
 /// The submenu titles the editor draws besides [`MENUS`] and the labels of registered actions
@@ -274,6 +274,25 @@ pub fn menu_tree() -> Vec<MenuItem> {
             "Select/All in the same layer",
             json!({ "run": "selection.similar_layer" }),
         ),
+        // Edit ▸ Select ▸ invert, descendants and keyboard box select (ADR-13223).
+        item_with(
+            "Edit",
+            &EDIT_SELECT_INVERT,
+            "Select/Invert selection",
+            json!({ "run": "selection.invert" }),
+        ),
+        item_with(
+            "Edit",
+            &EDIT_SELECT_DESCENDANTS,
+            "Select/Select descendants",
+            json!({ "run": "selection.descendants" }),
+        ),
+        item_with(
+            "Edit",
+            &EDIT_SELECT_KEYBOARD_BOX,
+            "Select/Box select with the keyboard",
+            json!({ "run": "selection.keyboard_box" }),
+        ),
         item("Edit", &EDIT_PREFERENCES),
         item("Edit", &EDIT_PROJECT_SETTINGS),
         item("Edit", &EDIT_WORLD_SETTINGS),
@@ -352,6 +371,13 @@ pub fn menu_tree() -> Vec<MenuItem> {
         item("Tools", &TOOLS_BAKE_CAPTURES),
         item("Tools", &TOOLS_PROJECT_HEALTH),
         item("Tools", &TOOLS_NAV_BAKE),
+        // Prefab ▸ the prefab actions on the selection (ADR-13419); each is a palette command.
+        item("Prefab", &PREFAB_MENU_CREATE),
+        item("Prefab", &PREFAB_MENU_OPEN),
+        item("Prefab", &PREFAB_MENU_APPLY_ALL),
+        item("Prefab", &PREFAB_MENU_REVERT_ALL),
+        item("Prefab", &PREFAB_MENU_BREAK_LINK),
+        item("Prefab", &PREFAB_MENU_CREATE_VARIANT),
         // Sequence ▸ Render movie… (ADR-7726): the dialog's Render is `editor.render_movie`.
         item_with(
             "Sequence",
@@ -359,7 +385,7 @@ pub fn menu_tree() -> Vec<MenuItem> {
             SEQUENCE_RENDER_MOVIE.label,
             json!({ "sequence": "<file.seq.ron>" }),
         ),
-        item("Play", &PLAY_PLAY),
+        item_with("Play", &PLAY_PLAY, PLAY_PLAY.label, json!({ "play": true })),
         item_with(
             "Play",
             &PLAY_SIMULATE,
@@ -395,9 +421,39 @@ pub fn menu_tree() -> Vec<MenuItem> {
         ),
         item_with(
             "Help",
+            &HELP_GLOSSARY,
+            HELP_GLOSSARY.label,
+            json!({ "topic": "glossary" }),
+        ),
+        item_with(
+            "Help",
+            &HELP_API_REFERENCE,
+            HELP_API_REFERENCE.label,
+            json!({ "open": true }),
+        ),
+        item_with(
+            "Help",
             &HELP_SAMPLES,
             HELP_SAMPLES.label,
             json!({ "action": "list" }),
+        ),
+        item_with(
+            "Help",
+            &HELP_COPY_SYSTEM_INFO,
+            HELP_COPY_SYSTEM_INFO.label,
+            json!({}),
+        ),
+        item_with(
+            "Help",
+            &HELP_REPORT_BUG,
+            HELP_REPORT_BUG.label,
+            json!({ "dry_run": true }),
+        ),
+        item_with(
+            "Help",
+            &HELP_FIRST_HOUR,
+            HELP_FIRST_HOUR.label,
+            json!({ "action": "start", "from": "help_menu" }),
         ),
         item_with("Help", &HELP_ABOUT, HELP_ABOUT.label, json!({ "open": true })),
     ]);
@@ -439,6 +495,12 @@ pub fn menu_tree() -> Vec<MenuItem> {
         ),
         item_with(
             "Window",
+            &SCENE_STATS_OPEN,
+            SCENE_STATS_OPEN.label,
+            json!({"open":true}),
+        ),
+        item_with(
+            "Window",
             &PLATFORMS_OPEN,
             PLATFORMS_OPEN.label,
             json!({"open":true}),
@@ -474,9 +536,13 @@ pub fn players_label(n: u8) -> String {
     }
 }
 
-/// Whether an item can run now (a disabled item draws greyed out).
+/// Whether an item can run now (a disabled item draws grayed out).
 #[must_use]
 pub fn item_enabled(world: &World, item: &MenuItem) -> bool {
+    action_enabled(world, item.action)
+}
+
+pub(crate) fn action_enabled(world: &World, action: &EditorAction) -> bool {
     let mode = world.get_resource::<crate::pie::PieStatus>().and_then(|s| s.mode);
     let selection = world
         .get_resource::<crate::selection::Selection>()
@@ -484,7 +550,10 @@ pub fn item_enabled(world: &World, item: &MenuItem) -> bool {
     let project = crate::mesh_source::project_root(world).is_some();
     let busy = crate::package_job::busy_reason(world).is_some();
     let undo = world.get_resource::<crate::command::UndoStack>();
-    match item.action.id {
+    let prefab_mode = world
+        .get_resource::<crate::prefab_edit::PrefabEditMode>()
+        .is_some_and(|mode| mode.editing().is_some());
+    match action.id {
         "blockout.bake" => world
             .get_resource::<crate::selection::Selection>()
             .and_then(crate::selection::Selection::primary)
@@ -504,6 +573,8 @@ pub fn item_enabled(world: &World, item: &MenuItem) -> bool {
                     .get_resource::<crate::viewport_ops::EditorClipboard>()
                     .is_some_and(|c| c.file.is_some())
         }
+        "file.open_level" | "file.new_level_variant" => !prefab_mode,
+        "file.export_glb" => selection,
         "file.recent" => world
             .get_resource::<crate::viewport_ops::RecentLevels>()
             .is_some_and(|r| !r.paths.is_empty()),
@@ -523,6 +594,7 @@ pub fn item_enabled(world: &World, item: &MenuItem) -> bool {
                     .is_some_and(crate::capture_bake::CaptureBakeJob::running)
         }
         "sequence.render_movie" => project,
+        id if id.starts_with("prefab_menu.") => crate::prefab_menu::enabled(world, id),
         _ => true,
     }
 }
@@ -831,7 +903,8 @@ pub fn play_menu(ui: &mut egui::Ui, world: &mut World) -> Option<crate::pie::Pie
     let stopped = mode.is_none();
     let mut request = None;
     if parity::action_enabled(ui, stopped, &parity::PLAY_PLAY, None).clicked() {
-        request = Some(PieRequest::Play);
+        // The Play button's request: the last play mode, else the default (ADR-13366).
+        request = Some(crate::play_memory::button_request(world));
     }
     if parity::action_enabled(ui, stopped, &parity::PLAY_SIMULATE, None).clicked() {
         request = Some(PieRequest::PlayWith(PlayOptions {
@@ -866,8 +939,11 @@ pub fn play_menu(ui: &mut egui::Ui, world: &mut World) -> Option<crate::pie::Pie
     ui.add_enabled_ui(stopped, |ui| {
         parity::menu(ui, parity::PLAY_PLAYERS.label, |ui| {
             for players in 1..=MENU_PLAYERS {
-                let label = players_label(players);
-                let text = label.trim_start_matches("Players/").to_string();
+                let text = if players == 1 {
+                    crate::tr!("ed-menus-one-player", "1 player")
+                } else {
+                    crate::tr!("ed-menus-many-players", "{ $count } players", count = players)
+                };
                 if parity::action_button_text(ui, &parity::PLAY_PLAYERS, text).clicked() {
                     request = Some(PieRequest::PlayWith(PlayOptions {
                         players,
@@ -899,10 +975,14 @@ pub fn help_menu(ui: &mut egui::Ui, world: &mut World) -> Option<String> {
             crate::about::HelpTopic::Documentation,
         ),
         (&parity::HELP_AGENT_GUIDE, crate::about::HelpTopic::AgentGuide),
+        (&parity::HELP_GLOSSARY, crate::about::HelpTopic::Glossary),
     ] {
         let what = match topic {
             crate::about::HelpTopic::Documentation => "Open the local book in the OS viewer",
             crate::about::HelpTopic::AgentGuide => "Open the agent protocol pages of the local book",
+            crate::about::HelpTopic::Glossary => {
+                "Open the glossary: common terms and the Regia Engine names for them"
+            }
         };
         if parity::action_menu_item(ui, action)
             .on_hover_ui(|ui| rich_tip(action, what).show(ui))
@@ -914,6 +994,17 @@ pub fn help_menu(ui: &mut egui::Ui, world: &mut World) -> Option<String> {
             });
             ui.close();
         }
+    }
+    let tip = crate::tr!(
+        "ed-menus-api-reference-tip",
+        "Search the agent methods, reflected types and Lua API built into the editor (works offline)"
+    );
+    if parity::action_menu_item(ui, &parity::HELP_API_REFERENCE)
+        .on_hover_ui(|ui| rich_tip(&parity::HELP_API_REFERENCE, &tip).show(ui))
+        .clicked()
+    {
+        crate::api_reference_panel::open(world, None);
+        ui.close();
     }
     ui.separator();
     if parity::action_menu_item(ui, &parity::HELP_SAMPLES)
@@ -927,6 +1018,52 @@ pub fn help_menu(ui: &mut egui::Ui, world: &mut World) -> Option<String> {
         .clicked()
     {
         crate::samples_browser::open_window(world, None);
+        ui.close();
+    }
+    ui.separator();
+    if parity::action_menu_item(ui, &parity::HELP_COPY_SYSTEM_INFO)
+        .on_hover_ui(|ui| {
+            rich_tip(
+                &parity::HELP_COPY_SYSTEM_INFO,
+                &tr!(
+                    "ed-menus-copy-system-info-tip",
+                    "Copy the editor version, GPU, driver, OS and display scale to the clipboard"
+                ),
+            )
+            .show(ui);
+        })
+        .clicked()
+    {
+        crate::system_info::copy_system_info(ui.ctx(), world);
+        ui.close();
+    }
+    if parity::action_menu_item(ui, &parity::HELP_REPORT_BUG)
+        .on_hover_ui(|ui| {
+            rich_tip(
+                &parity::HELP_REPORT_BUG,
+                &tr!(
+                    "ed-menus-report-bug-tip",
+                    "Write a bug report with the system information and the recent log to a local file and open it; nothing is sent"
+                ),
+            )
+            .show(ui);
+        })
+        .clicked()
+    {
+        crate::system_info::report_bug(ui.ctx(), world);
+        ui.close();
+    }
+    if parity::action_menu_item(ui, &parity::HELP_FIRST_HOUR)
+        .on_hover_ui(|ui| {
+            rich_tip(
+                &parity::HELP_FIRST_HOUR,
+                "Build a small level step by step with highlighted controls",
+            )
+            .show(ui);
+        })
+        .clicked()
+    {
+        crate::first_hour_guide::start(world, crate::first_hour_guide::GuideSource::HelpMenu);
         ui.close();
     }
     if parity::action_menu_item(ui, &parity::HELP_ABOUT)
@@ -953,13 +1090,20 @@ pub fn windows(ctx: &egui::Context, world: &mut World) -> Option<String> {
     crate::platforms_panel::show(ctx, world);
     crate::launch_profiles::show(ctx, world);
     crate::size_report_panel::show(ctx, world);
+    crate::scene_stats::show(ctx, world);
     crate::about::show(ctx, world);
+    // The display scale `editor.system_info` reports (written only when it changes).
+    crate::system_info::note_display_scale(ctx, world);
     // Help ▸ Samples…
     crate::samples_browser::window(ctx, world);
+    // The guided walk-through follows the level edits (a signature read on an idle frame).
+    crate::first_hour_guide::tick(world);
     // The reflection capture bake's progress window and Cancel (ADR-7592).
     crate::capture_bake::window(ctx, world);
     // Sequence ▸ Render movie…: the dialog, its progress and Cancel (ADR-7726).
     crate::render_out_job::window(ctx, world);
+    // The Create prefab dialog (Outliner row menu and Prefab ▸ Create prefab from selection…).
+    crate::outliner::create_prefab_dialog(ctx, world);
     let confirm = world
         .get_resource::<ClearCachesConfirm>()
         .copied()
@@ -978,15 +1122,22 @@ pub fn windows(ctx: &egui::Context, world: &mut World) -> Option<String> {
                 tr!("ed-menus-delete-the-cook-cache-the", "Delete the cook cache, the asset database and the shader and pipeline caches of this project? Sources and assets/ are kept; the next cook and launch rebuild the caches."),
             );
             ui.horizontal(|ui| {
-                if parity::action_button(ui, &parity::TOOLS_CLEAR_CACHES_CONFIRM).clicked() {
-                    toast = Some(match crate::package_job::start_clear_caches(world) {
-                        Ok(job) => format!("Clearing caches ({})", job.id),
-                        Err(error) => error.to_string(),
-                    });
-                    close = true;
-                }
-                if parity::action_button(ui, &parity::TOOLS_CLEAR_CACHES_CANCEL).clicked() {
-                    close = true;
+                let actions = if crate::window_session::accept_first(world) {
+                    [true, false]
+                } else {
+                    [false, true]
+                };
+                for accept in actions {
+                    let action = if accept { &parity::TOOLS_CLEAR_CACHES_CONFIRM } else { &parity::TOOLS_CLEAR_CACHES_CANCEL };
+                    if parity::action_button(ui, action).clicked() {
+                        if accept {
+                            toast = Some(match crate::package_job::start_clear_caches(world) {
+                                Ok(job) => format!("Clearing caches ({})", job.id),
+                                Err(error) => error.to_string(),
+                            });
+                        }
+                        close = true;
+                    }
                 }
             });
         });
@@ -1186,6 +1337,13 @@ mod tests {
             "play.device_gamepad",
             // Safe-area outline is a play-toolbar toggle (ADR-8205), same as the other device controls.
             "play.device_safe_area",
+            // The play toolbar's level menu and default-level dialog (`play_target`): which level Play starts.
+            "play.target_open",
+            "play.target_default",
+            "play.target_picked",
+            "play.default_level_pick",
+            "play.default_level_save",
+            "play.default_level_cancel",
         ];
         let items = menu_tree();
         for action in parity::ACTIONS.iter().filter(|a| {
@@ -1197,6 +1355,7 @@ mod tests {
                     | "shell.view"
                     | "shell.window"
                     | "shell.tools"
+                    | "shell.prefab_menu"
                     | "shell.play"
                     | "shell.help"
             )
@@ -1381,5 +1540,38 @@ mod tests {
         let err = open_code_editor(&mut world_at(&root), &|_| None).expect_err("no editor");
         assert_eq!(reason(&err), "open_in_editor_no_code_editor", "{err:?}");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `item_enabled` mirrors the File menu's gating for selection-dependent glTF export and
+    /// prefab-mode level switching.
+    #[test]
+    fn item_enabled_gates_export_and_prefab_level_switch() {
+        let items = menu_tree();
+        let by_id = |id: &str| {
+            items
+                .iter()
+                .find(|item| item.action.id == id)
+                .unwrap_or_else(|| panic!("missing menu item {id}"))
+        };
+        let export = by_id("file.export_glb");
+        let open_level = by_id("file.open_level");
+        let new_variant = by_id("file.new_level_variant");
+
+        let mut world = World::new();
+        assert!(!item_enabled(&world, export));
+        assert!(item_enabled(&world, open_level));
+        assert!(item_enabled(&world, new_variant));
+
+        let entity = world.spawn_empty().id();
+        let mut selection = crate::selection::Selection::default();
+        selection.select(entity, crate::selection::SelectMode::Replace);
+        world.insert_resource(selection);
+        assert!(item_enabled(&world, export));
+
+        let mut prefab = crate::prefab_edit::PrefabEditMode::default();
+        prefab.path = Some(std::path::PathBuf::from("assets/hero.prefab.ron"));
+        world.insert_resource(prefab);
+        assert!(!item_enabled(&world, open_level));
+        assert!(!item_enabled(&world, new_variant));
     }
 }

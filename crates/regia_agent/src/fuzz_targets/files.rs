@@ -140,13 +140,16 @@ fn stamp_load(b: &[u8]) -> Result<Vec<u8>, String> {
     Ok(first.to_bytes().to_vec())
 }
 
-/// A synthetic library of one object format exporting the stamp record and needing the dynamic `std`.
+/// A synthetic library of one object format exporting the stamp and identity records and needing the
+/// dynamic `std`.
 fn object_fixture(format: regia_framework::extension::objfile::ObjFormat) -> Vec<u8> {
+    use regia_framework::extension::identity::{ExtensionIdentity, IDENTITY_DATA_SYMBOL};
     use regia_framework::extension::objfile::{ObjFormat, synth};
     use regia_framework::extension::stamp::{ExtensionStamp, STAMP_DATA_SYMBOL, manifest_hash};
     let stamp = ExtensionStamp::for_build(0x5EED_AB1E, 0xF1A6, manifest_hash(b"id = \"fixture_dyn\""));
     let record = stamp.to_bytes();
-    let exports: [(&str, &[u8]); 1] = [(STAMP_DATA_SYMBOL, &record)];
+    let identity = ExtensionIdentity::from_manifest(b"id = \"fixture_dyn\"").to_bytes();
+    let exports: [(&str, &[u8]); 2] = [(STAMP_DATA_SYMBOL, &record), (IDENTITY_DATA_SYMBOL, &identity)];
     match format {
         ObjFormat::Elf64 => synth::elf64(&exports, &["libregia_dylib.so", "libstd-0123abcd.so"]),
         ObjFormat::Pe64 => synth::pe64(&exports, &["regia_dylib.dll", "std-0123abcd.dll"]),
@@ -158,8 +161,9 @@ fn object_fixture(format: regia_framework::extension::objfile::ObjFormat) -> Vec
 }
 
 /// What the host does with a library's bytes before the loader maps it (ADR-2844): read the exported
-/// stamp and list the libraries it needs. Both answers must lie inside the input.
+/// stamp and identity (ADR-12189) and list the libraries it needs. Every answer must lie inside the input.
 fn object_load(b: &[u8]) -> Result<Vec<u8>, String> {
+    use regia_framework::extension::identity::ExtensionIdentity;
     use regia_framework::extension::objfile::{ObjFile, links_dynamic_std};
     use regia_framework::extension::stamp::{ExtensionStamp, STAMP_DATA_SYMBOL, STAMP_SIZE};
     let file = ObjFile::parse(b).map_err(|e| e.to_string())?;
@@ -175,6 +179,10 @@ fn object_load(b: &[u8]) -> Result<Vec<u8>, String> {
             "{}the symbol's bytes are not inside the file",
             super::BUG_PREFIX
         ));
+    }
+    if let Ok(identity) = ExtensionIdentity::from_object_bytes(b) {
+        let _ = identity.identity_string();
+        let _ = identity.describe();
     }
     ExtensionStamp::from_object_bytes(b).map_err(|e| e.to_string())?;
     Ok(Vec::new())

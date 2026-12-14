@@ -35,6 +35,68 @@ use serde_json::{Value, json};
 
 const ID: &str = "points";
 
+#[test]
+fn extension_shortcuts_follow_physical_key_preferences() {
+    let p = project("ext-points-physical");
+    let mut app = editor(&p);
+    call(
+        &mut app,
+        "editor.prefs_set",
+        json!({ "values": { "keymap.physical_keys": true } }),
+    )
+    .expect("physical preference");
+    call(
+        &mut app,
+        "editor.extension_shortcut",
+        json!({ "id": "points.greet", "keys": "Ctrl+Alt+H" }),
+    )
+    .expect("bind");
+    let modifiers = egui::Modifiers {
+        command: true,
+        ctrl: true,
+        alt: true,
+        ..Default::default()
+    };
+    let input = egui::RawInput {
+        events: vec![egui::Event::Key {
+            key: egui::Key::A,
+            physical_key: Some(egui::Key::H),
+            modifiers,
+            pressed: true,
+            repeat: false,
+        }],
+        ..Default::default()
+    };
+    let mut status = None;
+    frame(&egui::Context::default(), input.clone(), |ui| {
+        status = actions::dispatch_shortcuts(ui.ctx(), app.world_mut());
+    });
+    assert_eq!(status.as_deref(), Some("Greeted 1"));
+    let matched = call(
+        &mut app,
+        "editor.keymap_match",
+        json!({ "press": "Ctrl+Alt+A", "position": "H" }),
+    )
+    .expect("matching extensions");
+    assert!(
+        matched["fires"]
+            .as_array()
+            .expect("commands")
+            .iter()
+            .any(|row| { row["id"] == "points.greet" && row["scope"] == "global" && row["user"] == true })
+    );
+    call(
+        &mut app,
+        "editor.prefs_set",
+        json!({ "values": { "keymap.physical_keys": false } }),
+    )
+    .expect("logical preference");
+    frame(&egui::Context::default(), input, |ui| {
+        status = actions::dispatch_shortcuts(ui.ctx(), app.world_mut());
+    });
+    assert_eq!(status, None);
+}
+
 /// Where the test tool's one handle sits.
 #[derive(Resource, Debug, Clone, Copy, PartialEq, Default)]
 struct Lift(Vec3);

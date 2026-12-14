@@ -108,10 +108,11 @@ fn a_300_node_panel_frame_draws_each_node_once_and_allocations_stay_flat() {
         "steady-state allocations per frame are flat (within 8) and no more than the first warm frame: {allocs:?}"
     );
     // Absolute ceiling on a steady frame. Measured (debug, line tables only, 1600×900,
-    // 1:1 view of the origin): 49 of 300 nodes drawn every frame, steady allocations 7 796–7 797.
-    // Frame 0 was 41 122 because the first `run_ui` can run twice and builds the snarl; it is not
+    // 1:1 view of the origin), with the clipboard toolbar and the collapsed Find usages header above
+    // the canvas: 39 of 300 nodes drawn every frame, steady allocations 8 031–8 033 (ADR-13588).
+    // Frame 0 is far higher because the first `run_ui` can run twice and builds the snarl; it is not
     // in `steady`. Before the cull, the same graph allocated about 19 167 times a frame (about 64
-    // per node). 8 000 is the measured high-water plus a small pad: drawing the whole graph, or
+    // per node). 8 250 is the measured high-water plus a small pad: drawing the whole graph, or
     // doubling the visible-set cost, fails it. Counts only; the 2 ms figure in the spec is not asserted.
-    assert!(hi <= 8_000, "allocations per frame: {allocs:?}");
+    assert!(hi <= 8_250, "allocations per frame: {allocs:?}");
 }

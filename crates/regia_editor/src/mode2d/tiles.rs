@@ -210,7 +210,29 @@ fn clamp_cell(v: f64, n: u32) -> u32 {
     v.clamp(0.0, f64::from(n)) as u32
 }
 
+/// The opacity factor of a tile layer that is not the painted one while [`Mode2d::dim_others`]
+/// is on: low enough that the painted layer reads as the one in front, high enough that the
+/// other layers still give the context to paint against.
+pub const DIM_OTHER_LAYERS: f32 = 0.35;
+
+/// The opacity factor the view applies to layer `index`: [`DIM_OTHER_LAYERS`] for a tile layer
+/// other than the painted one while [`Mode2d::dim_others`] is on, else 1. Nothing dims while the
+/// layer tree targets an object layer or the selected layer is not a tile layer, since no tile
+/// layer is being painted then.
+#[must_use]
+pub fn layer_dim(mode: &Mode2d, index: usize) -> f32 {
+    let Some(doc) = &mode.doc else { return 1.0 };
+    let painting_tiles =
+        mode.object_layer.is_none() && matches!(doc.map.layers.get(mode.layer), Some(MapLayer::Tiles(_)));
+    if mode.dim_others && painting_tiles && index != mode.layer {
+        DIM_OTHER_LAYERS
+    } else {
+        1.0
+    }
+}
+
 /// The visible tiles of the document in a front pane of `size` pixels. Bottom layer first.
+/// Tile layers other than the painted one are dimmed by [`layer_dim`].
 #[must_use]
 pub fn view_quads(mode: &Mode2d, view: &ViewCamera, size: Vec2) -> ViewQuads {
     let mut out = ViewQuads {
@@ -260,6 +282,7 @@ pub fn view_quads(mode: &Mode2d, view: &ViewCamera, size: Vec2) -> ViewQuads {
         let up1 = clamp_cell((f64::from(hi.y) / th).ceil(), map.height);
         (x0, x1, map.height - up1, map.height - up0)
     };
+    let dim = |index: usize| layer_dim(mode, index);
     let shown = || {
         map.layers
             .iter()
@@ -306,7 +329,7 @@ pub fn view_quads(mode: &Mode2d, view: &ViewCamera, size: Vec2) -> ViewQuads {
                     min: pane(at.x, at.y + qh),
                     max: pane(at.x + qw, at.y),
                     uv,
-                    opacity: layer.opacity.min(1.0),
+                    opacity: layer.opacity.min(1.0) * dim(index),
                 });
                 full = out.quads.len() >= MAX_VIEW_QUADS as usize;
                 !full
@@ -357,7 +380,7 @@ pub fn view_quads(mode: &Mode2d, view: &ViewCamera, size: Vec2) -> ViewQuads {
                     min: pane(at.x, at.y + qh),
                     max: pane(at.x + qw, at.y),
                     uv,
-                    opacity: layer.opacity.min(1.0),
+                    opacity: layer.opacity.min(1.0) * dim(index),
                 });
             }
         }

@@ -431,3 +431,27 @@ Agent surface (no new method):
   the terrain is `size * cell_size` wide). A bad value is `terrain_create_bad_params`. The New
   terrain dialog has a "Samples at cell centers" box, and World Settings shows the field as
   Sample Layout.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+terrain.get {"at": [[0, 0], [12.5, -40]]}
+terrain.patch_heights {"col": 512, "fill": 41.5, "height": 16, "row": 640, "width": 32}
+terrain.set_hole {
+                   "id": "tunnel_3",
+                   "segment": {
+                     "from": [
+                       -142.8,
+                       -286.0
+                     ],
+                     "to": [
+                       -170.0,
+                       -256.0
+                     ],
+                     "width_m": 20.0
+                   }
+                 }
+```

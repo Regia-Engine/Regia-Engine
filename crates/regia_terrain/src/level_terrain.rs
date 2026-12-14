@@ -731,6 +731,9 @@ pub fn apply_block_extent(
     Ok(map)
 }
 
+/// Reserved [`LevelTerrainSource::level`] key for an unsaved (untitled) level (ADR-10191).
+pub const UNTITLED_LEVEL_KEY: &str = "__untitled__.level.ron";
+
 /// Tags the terrain entity [`spawn_level_terrain`] made, with what it was made from.
 #[derive(Component, Clone, Debug, PartialEq)]
 pub struct LevelTerrainSource {

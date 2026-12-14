@@ -94,3 +94,14 @@ it. A bad call leaves the previous drawing alone.
   hosts that install one.
 - `render.get_gi_probes` walks every probe of the volume per call, which costs a few milliseconds on
   a large bake. It is not a per-frame call.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+render.explain_gi {"p": [0.0, 1.0, 0.0]}
+render.get_gi_probes
+render.set_gi_debug_overlay {"mode": "validity"}
+```

@@ -2253,6 +2253,17 @@ pub enum SettingsError {
     Io(#[from] std::io::Error),
 }
 
+/// A raw preset assignment not yet classified by `SettingsSystems::Apply` belongs to the
+/// player. Automatic policies that run before Apply must not consume or overwrite it.
+pub(crate) fn pending_player_preset_edit(world: &World) -> bool {
+    !world.contains_resource::<DetectorWrote>()
+        && world.get_resource::<SettingsLastSeen>().is_some_and(|before| {
+            world
+                .get_resource::<GameSettings>()
+                .is_some_and(|now| before.0.graphics.preset != now.graphics.preset)
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

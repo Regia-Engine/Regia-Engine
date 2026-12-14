@@ -796,9 +796,22 @@ pub struct ServerRecord {
     /// joined, link up (unlike `ticks_with_input`, a client whose input never arrives counts).
     #[serde(default)]
     pub input_ticks_judged: BTreeMap<usize, u64>,
-    /// Per client: of those, ticks that had its input.
+    /// Per client: of those, ticks that had its on-time input (late-merged ticks do not count as
+    /// on-time, KI-TD-012 / ADR-12191).
     #[serde(default)]
     pub input_ticks_arrived: BTreeMap<usize, u64>,
+    /// Per client: of the judged ticks, ticks whose own input missed and was absorbed by the
+    /// late-input merge (KI-TD-012, ADR-12191).
+    #[serde(default)]
+    pub input_ticks_late_merged: BTreeMap<usize, u64>,
+    /// Per client: [`Self::input_ticks_judged`] by second of virtual time (index `now / 1000`), so
+    /// a reader can judge a window of the run, such as the thin-link bars' settle after each
+    /// connect (ADR-15141).
+    #[serde(default)]
+    pub input_ticks_judged_per_s: BTreeMap<usize, Vec<u32>>,
+    /// Per client: [`Self::input_ticks_arrived`] by second of virtual time.
+    #[serde(default)]
+    pub input_ticks_arrived_per_s: BTreeMap<usize, Vec<u32>>,
     /// Allocations the server made in each iteration that ran a tick (same order as `tick_us`),
     /// the impairment network's own copies excluded; empty when the binary installed no counter
     /// ([`super::probe`], ADR-8454).
@@ -1908,13 +1921,22 @@ struct PeerState {
 impl PeerState {
     /// The client's open input gap at `now_ms`, `(start, end)`, when it is at least [`WEDGE_MS`]
     /// long: from its last input, or, before the first one ever arrived, from the input grace
-    /// after its join (the moment `missed_input` starts judging it, ADR-8424). A peer that is
-    /// removed, or still there at the end of the run, closes its gap this way (ADR-8887).
-    fn open_gap(&self, now_ms: u64) -> Option<(u64, u64)> {
+    /// after its join (the moment `missed_input` starts judging it, ADR-8424), raised past the
+    /// recovery window of any outage that started before the grace ended and ended after the join
+    /// (ADR-13821). A peer that is removed, or still there at the end of the run, closes its gap
+    /// this way (ADR-8887).
+    fn open_gap(&self, now_ms: u64, outages: &[(u64, u64)]) -> Option<(u64, u64)> {
         let since = if self.first_input {
             self.last_input_ms
         } else {
-            self.joined_ms + INPUT_GRACE_MS
+            let grace_end = self.joined_ms + INPUT_GRACE_MS;
+            let mut start = grace_end;
+            for &(out_start, out_end) in outages {
+                if out_start < grace_end && out_end > self.joined_ms {
+                    start = start.max(out_end.saturating_add(INPUT_GRACE_MS));
+                }
+            }
+            start
         };
         (now_ms.saturating_sub(since) >= WEDGE_MS).then_some((since, now_ms))
     }
@@ -2186,7 +2208,8 @@ impl Server {
                         // The gap the peer was in when it went: before ADR-8887 a peer removed
                         // while its input was missing was never judged (the gap closed only on
                         // the next input or at the end of the run).
-                        if let Some((s, e)) = p.open_gap(now) {
+                        let outages = links.get(client).map_or(&[][..], |l| l.outages.as_slice());
+                        if let Some((s, e)) = p.open_gap(now, outages) {
                             self.rec.input_gaps.push((client, u64::from(peer.0), s, e));
                         }
                         run.ends.push(EndRecord {
@@ -2252,19 +2275,39 @@ impl Server {
     }
 
     fn tick(&mut self, now: u64, links: &[LinkSpec]) {
+        let missed_before: Vec<(PeerId, u64)> = super::probe::harness(|| {
+            self.peers
+                .iter()
+                .filter(|(_, p)| !p.dormant)
+                .map(|(peer, _)| (*peer, self.server.driver().missed(*peer)))
+                .collect()
+        });
         let peers = &mut self.peers;
         let rec = &mut self.rec;
         let inputs = self.server.advance_tick(|_, _| {});
         rec.ticks += 1;
+        let mut before_iter = missed_before.into_iter();
         for (peer, p) in peers.iter_mut().filter(|(_, p)| !p.dormant) {
+            let before = before_iter
+                .next()
+                .filter(|(id, _)| id == peer)
+                .map_or(0, |(_, count)| count);
+            let missed_own = self.server.driver().missed(*peer) > before;
             let has = inputs.contains_key(peer);
+            let on_time = has && !missed_own;
+            let late_absorbed = has && missed_own;
             if let Some(c) = p.client
                 && !links[c].in_outage(now)
                 && (p.first_input || has || now >= p.joined_ms + INPUT_GRACE_MS)
             {
                 *rec.input_ticks_judged.entry(c).or_insert(0) += 1;
-                if has {
+                count_in_second(&mut rec.input_ticks_judged_per_s, c, now);
+                if on_time {
                     *rec.input_ticks_arrived.entry(c).or_insert(0) += 1;
+                    count_in_second(&mut rec.input_ticks_arrived_per_s, c, now);
+                }
+                if late_absorbed {
+                    *rec.input_ticks_late_merged.entry(c).or_insert(0) += 1;
                 }
             }
             match inputs.get(peer) {
@@ -2279,7 +2322,8 @@ impl Server {
                         // judges the rest (ADR-8887). Closed like a removal or the run's end, so
                         // a never-heard peer's gap starts at its join grace, not at the join
                         // (ADR-8424, ADR-10107).
-                        if let Some((s, e)) = p.open_gap(now) {
+                        let outages = links.get(c).map_or(&[][..], |l| l.outages.as_slice());
+                        if let Some((s, e)) = p.open_gap(now, outages) {
                             rec.input_gaps.push((c, u64::from(peer.0), s, e));
                         }
                     }
@@ -2360,13 +2404,13 @@ impl Server {
         }
     }
 
-    fn finish(&mut self, now: u64) {
+    fn finish(&mut self, now: u64, links: &[LinkSpec]) {
         for (peer, p) in self.peers.iter().filter(|(_, p)| !p.dormant) {
             // A peer none of whose inputs ever reached the server is wedged from the grace after
             // its join (ADR-8424): the client is connected by then on any link the plans run, and
             // `missed_input` judges its ticks from the same moment.
             if let Some(c) = p.client
-                && let Some((s, e)) = p.open_gap(now)
+                && let Some((s, e)) = p.open_gap(now, links.get(c).map_or(&[][..], |l| l.outages.as_slice()))
             {
                 self.rec.input_gaps.push((c, u64::from(peer.0), s, e));
             }
@@ -2777,7 +2821,7 @@ fn run_inner(s: &Scenario, knobs: &Knobs, taps: &[CaptureTap]) -> std::io::Resul
     for c in clients.iter_mut() {
         c.finish(end);
     }
-    server.finish(end);
+    server.finish(end, &links);
     let client_gaps = CLIENT_GAPS.with(|g| std::mem::take(&mut *g.borrow_mut()));
     Ok(RunRecord {
         scenario: s.clone(),
@@ -2795,6 +2839,18 @@ fn run_inner(s: &Scenario, knobs: &Knobs, taps: &[CaptureTap]) -> std::io::Resul
         wire: net.wire_stats(),
         rss_kib: process_rss_kib(),
     })
+}
+
+/// Adds one to `client`'s count for the second of virtual time `now_ms` falls in.
+fn count_in_second(per_s: &mut BTreeMap<usize, Vec<u32>>, client: usize, now_ms: u64) {
+    let counts = per_s.entry(client).or_default();
+    let sec = usize::try_from(now_ms / 1_000).unwrap_or(usize::MAX);
+    if counts.len() <= sec {
+        counts.resize(sec.saturating_add(1), 0);
+    }
+    if let Some(n) = counts.get_mut(sec) {
+        *n = n.saturating_add(1);
+    }
 }
 
 /// `VmRSS` and `VmHWM` of this process, KiB (Linux only).

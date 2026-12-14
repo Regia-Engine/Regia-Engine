@@ -317,3 +317,77 @@ fn interrupted_scan_returns_one_json_error() {
     assert_eq!(report["error"]["code"], "content_lint_cancelled");
     assert!(report["report"].is_null());
 }
+
+/// KI-TL-017 (ADR-8390, ADR-11421): a material missing its metallic/roughness factor fails strict
+/// validate, `cook: Fail` and package with the same `content_lint_failed` code, before publication.
+/// `cook: Warn` still records the warning and continues.
+#[test]
+fn ki_tl_017_factor_missing_fails_cook_fail_and_package_like_strict_validate() {
+    let root = unique_temp_dir("ki-tl-017-factor-missing");
+    material_gltf(&root);
+    clean_registry(&root);
+
+    // The reference: strict validate fails on the unsuppressed `factor_missing` warning.
+    let validate = regia()
+        .args([
+            "assets",
+            "validate",
+            "--strict",
+            "--json",
+            "--platform",
+            "linux",
+            "--project",
+        ])
+        .arg(&root)
+        .output()
+        .expect("validate");
+    assert!(
+        !validate.status.success(),
+        "strict validate must fail: {}",
+        String::from_utf8_lossy(&validate.stderr)
+    );
+    let report = json_stdout(&validate);
+    let ids = report["source_lint"]["rule_ids"].as_array().expect("rule ids");
+    assert!(ids.iter().any(|id| id == "factor_missing"), "rule ids: {ids:?}");
+    assert!(
+        !ids.iter()
+            .any(|id| id.as_str().is_some_and(|id| id.starts_with("gltf_"))),
+        "the fixture has no geometry finding, only the material one: {ids:?}"
+    );
+
+    let gate = |package: bool| {
+        let mut published = false;
+        let result = run_publish_gate(
+            &PublishRequest {
+                project: root.clone(),
+                target: "default".to_owned(),
+                package,
+            },
+            || {
+                published = true;
+                Ok::<(), String>(())
+            },
+        );
+        (result.map(|(status, ())| status.status), published)
+    };
+
+    // `cook: Fail`.
+    write_bytes(&root.join("config/validation.ron"), b"(cook: Fail)\n");
+    let (cook, published) = gate(false);
+    let message = cook.expect_err("cook: Fail must stop on factor_missing");
+    assert!(message.starts_with("content_lint_failed"), "{message}");
+    assert!(!published, "cook published past a blocking material warning");
+
+    // Package, whose validation file does not name `cook`.
+    std::fs::remove_file(root.join("config/validation.ron")).expect("remove validation.ron");
+    let (package, published) = gate(true);
+    let message = package.expect_err("package must stop on factor_missing");
+    assert!(message.starts_with("content_lint_failed"), "{message}");
+    assert!(!published, "package published past a blocking material warning");
+
+    // `cook: Warn` keeps going and reports the warning.
+    write_bytes(&root.join("config/validation.ron"), b"(cook: Warn)\n");
+    let (warn, published) = gate(false);
+    assert_eq!(warn.expect("cook: Warn continues"), "warnings");
+    assert!(published);
+}

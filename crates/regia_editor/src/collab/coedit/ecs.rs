@@ -1,0 +1,336 @@
+// SPDX-License-Identifier: MPL-2.0
+//! The editor's edit world behind the [`EditWorld`] seam: committed commands become the same
+//! `EditorCommand`s a local edit uses, one undo entry per commit, remote entries labeled with
+//! their author (spec 127 § 6.1, § 6.5).
+
+use regia_core::id::Guid;
+use regia_core::math::{Quat, Vec3};
+use regia_ecs::ecs::entity::Entity;
+use regia_ecs::prelude::*;
+use regia_ecs::reflect::std_traits::ReflectDefault;
+use regia_ecs::reflect::{AppTypeRegistry, PartialReflect, ReflectComponent};
+use regia_scene::format::SceneFile;
+use regia_scene::prelude::{EntityGuid, Transform};
+use regia_scene::spawn::{SnapshotFilter, SpawnOptions, snapshot_scene, spawn_scene};
+use serde::de::DeserializeSeed;
+use serde_json::Value;
+
+use super::frame::{Document, EditCommand, SCHEMA_MISMATCH};
+use super::{Author, EditWorld, Refusal, TARGET_GONE};
+use crate::command::{
+    AddComponent, CommandGroup, CommandTouch, DespawnEntities, EditorCommand, RemoveComponent, Reparent,
+    SetProperty, SpawnEntities, UndoStack, read_property,
+};
+
+/// An undo entry applied from a commit, carrying its author: the Undo History panel shows remote
+/// entries as `"<what> — by <author>"`.
+pub struct AuthoredEntry {
+    /// The author.
+    pub author: Author,
+    /// The command it wraps.
+    pub inner: Box<dyn EditorCommand>,
+}
+
+impl EditorCommand for AuthoredEntry {
+    fn apply(&mut self, world: &mut World) {
+        self.inner.apply(world);
+    }
+
+    fn revert(&mut self, world: &mut World) {
+        self.inner.revert(world);
+    }
+
+    fn merge(&mut self, _next: &dyn EditorCommand) -> bool {
+        false
+    }
+
+    fn changes_level_state(&self) -> bool {
+        self.inner.changes_level_state()
+    }
+
+    fn touched(&self) -> Vec<CommandTouch> {
+        self.inner.touched()
+    }
+
+    fn description(&self) -> String {
+        if self.author.remote {
+            format!("{} — by {}", self.inner.description(), self.author.label)
+        } else {
+            self.inner.description()
+        }
+    }
+
+    fn activity_targets(&self) -> (Vec<u64>, Vec<String>) {
+        self.inner.activity_targets()
+    }
+}
+
+fn schema(message: impl Into<String>) -> Refusal {
+    Refusal::new(SCHEMA_MISMATCH, message)
+}
+
+/// A validated undo command, plus the `(spawned guid, parent)` to attach after a spawn applied.
+type Built = (Box<dyn EditorCommand>, Option<(Guid, Entity)>);
+
+/// The editor edit world as a co-editing target.
+pub struct EcsEditWorld<'w>(pub &'w mut World);
+
+impl EcsEditWorld<'_> {
+    fn entity(&mut self, guid: Guid) -> Result<Entity, Refusal> {
+        self.0
+            .query::<(Entity, &EntityGuid)>()
+            .iter(self.0)
+            .find(|(_, g)| g.0 == guid)
+            .map(|(e, _)| e)
+            .ok_or_else(|| {
+                Refusal::with_data(
+                    TARGET_GONE,
+                    format!("entity {guid} does not exist"),
+                    serde_json::json!({ "entity": guid }),
+                )
+            })
+    }
+
+    /// A reflected value of the registered type `type_id` from its JSON form.
+    fn reflect_value(
+        &self,
+        registration_of: &dyn PartialReflect,
+        value: &Value,
+        what: &str,
+    ) -> Result<Box<dyn PartialReflect>, Refusal> {
+        let registry = self.0.resource::<AppTypeRegistry>().clone();
+        let registry = registry.read();
+        let info = registration_of
+            .get_represented_type_info()
+            .ok_or_else(|| schema(format!("{what} has no reflected type")))?;
+        let registration = registry
+            .get(info.type_id())
+            .ok_or_else(|| schema(format!("{what} is not registered")))?;
+        regia_ecs::reflect::serde::TypedReflectDeserializer::new(registration, &registry)
+            .deserialize(value)
+            .map_err(|e| schema(format!("value does not fit {what}: {e}")))
+    }
+
+    fn component_value(
+        &self,
+        component: &str,
+        value: Option<&Value>,
+    ) -> Result<(String, Box<dyn PartialReflect>), Refusal> {
+        let registry = self.0.resource::<AppTypeRegistry>().clone();
+        let registry = registry.read();
+        let registration = registry
+            .get_with_short_type_path(component)
+            .or_else(|| regia_core::brand::lookup_type_path(component, |p| registry.get_with_type_path(p)))
+            .filter(|r| r.data::<ReflectComponent>().is_some())
+            .ok_or_else(|| schema(format!("no reflected component `{component}`")))?;
+        let short = registration
+            .type_info()
+            .type_path_table()
+            .short_path()
+            .to_string();
+        let value = match value {
+            None | Some(Value::Null) => registration
+                .data::<ReflectDefault>()
+                .map(|d| d.default().into_partial_reflect())
+                .ok_or_else(|| schema(format!("{short} has no reflected default; pass `value`")))?,
+            Some(value) => regia_ecs::reflect::serde::TypedReflectDeserializer::new(registration, &registry)
+                .deserialize(value)
+                .map_err(|e| schema(format!("value does not fit {short}: {e}")))?,
+        };
+        Ok((short, value))
+    }
+
+    fn descendants(&mut self, root: Entity) -> Vec<Entity> {
+        let mut out = vec![];
+        let mut stack = vec![root];
+        while let Some(e) = stack.pop() {
+            if let Some(children) = self.0.get::<Children>(e) {
+                stack.extend(children.iter());
+            }
+            out.push(e);
+        }
+        out
+    }
+
+    /// Validates `command` and builds its undo command without mutating the world. A spawn under a
+    /// parent is built in two steps (the reparent captures the spawned entity), so it returns the
+    /// parent to attach after the spawn applied.
+    fn build(&mut self, command: &EditCommand) -> Result<Built, Refusal> {
+        match command {
+            EditCommand::Spawn {
+                guid,
+                name,
+                parent,
+                translation,
+            } => {
+                if self.entity(*guid).is_ok() {
+                    return Err(schema(format!("entity {guid} already exists")));
+                }
+                let parent = parent.map(|p| self.entity(p)).transpose()?;
+                let transform = Transform {
+                    translation: Vec3::from_array(*translation),
+                    rotation: Quat::IDENTITY,
+                    scale: Vec3::ONE,
+                };
+                let mut spawn = SpawnEntities::new_entity(self.0, *guid, name, transform)
+                    .map_err(|e| schema(format!("spawn: {e}")))?;
+                // Known spawned guids skip the stamp of the applying machine's current layer set,
+                // which differs per machine; a replicated spawn carries its membership as its own
+                // `add_component` request.
+                spawn.spawned_guids = vec![*guid];
+                Ok((Box::new(spawn), parent.map(|p| (*guid, p))))
+            }
+            EditCommand::SetProperty {
+                guid,
+                component,
+                path,
+                value,
+            } => {
+                let entity = self.entity(*guid)?;
+                let old =
+                    read_property(self.0, entity, component, path).map_err(|e| schema(e.to_string()))?;
+                let new = self.reflect_value(old.as_ref(), value, &format!("{component}.{path}"))?;
+                let mut command = SetProperty::capture(self.0, entity, component, path, new)
+                    .map_err(|e| schema(e.to_string()))?;
+                command.coalesce = false;
+                Ok((Box::new(command), None))
+            }
+            EditCommand::Delete { guids } => {
+                let mut entities = Vec::with_capacity(guids.len());
+                for guid in guids {
+                    let bits = self.entity(*guid)?.to_bits();
+                    if !entities.contains(&bits) {
+                        entities.push(bits);
+                    }
+                }
+                Ok((
+                    Box::new(DespawnEntities {
+                        entities,
+                        snapshot: None,
+                    }),
+                    None,
+                ))
+            }
+            EditCommand::Reparent { guid, parent } => {
+                let entity = self.entity(*guid)?;
+                let parent = parent.map(|p| self.entity(p)).transpose()?;
+                if let Some(parent) = parent
+                    && self.descendants(entity).contains(&parent)
+                {
+                    return Err(schema("an entity cannot move under its own subtree"));
+                }
+                Ok((Box::new(Reparent::capture(self.0, entity, parent)), None))
+            }
+            EditCommand::AddComponent {
+                guid,
+                component,
+                value,
+            } => {
+                let entity = self.entity(*guid)?;
+                let (short, value) = self.component_value(component, value.as_ref())?;
+                if read_property(self.0, entity, &short, "").is_ok() {
+                    return Err(schema(format!("entity {guid} already has {short}")));
+                }
+                let command = AddComponent::capture(self.0, entity, &short, value)
+                    .map_err(|e| schema(e.to_string()))?;
+                Ok((Box::new(command), None))
+            }
+            EditCommand::RemoveComponent { guid, component } => {
+                let entity = self.entity(*guid)?;
+                let command =
+                    RemoveComponent::capture(self.0, entity, component).map_err(|e| schema(e.to_string()))?;
+                Ok((Box::new(command), None))
+            }
+        }
+    }
+}
+
+impl EditWorld for EcsEditWorld<'_> {
+    fn exists(&mut self, guid: Guid) -> bool {
+        self.entity(guid).is_ok()
+    }
+
+    fn apply(&mut self, command: &EditCommand, author: &Author) -> Result<(), Refusal> {
+        let (mut built, attach) = self.build(command)?;
+        // Everything below is validated: no refusal after the first mutation.
+        built.apply(self.0);
+        let inner: Box<dyn EditorCommand> = match attach {
+            Some((guid, parent)) => {
+                let child = self.entity(guid)?;
+                let mut reparent = Reparent::capture(self.0, child, Some(parent));
+                reparent.apply(self.0);
+                let mut group = CommandGroup::new(built.description());
+                group.push(built);
+                group.push(Box::new(reparent));
+                Box::new(group)
+            }
+            None => built,
+        };
+        crate::undo_agent::push_discrete(
+            self.0,
+            Box::new(AuthoredEntry {
+                author: author.clone(),
+                inner,
+            }),
+        );
+        Ok(())
+    }
+
+    fn snapshot(&mut self) -> Result<Value, Refusal> {
+        let file = snapshot_scene(self.0, &SnapshotFilter::default())
+            .map_err(|e| schema(format!("snapshot: {e}")))?;
+        let text = file
+            .to_ron_string()
+            .map_err(|e| schema(format!("snapshot: {e}")))?;
+        Ok(Value::String(text))
+    }
+
+    fn restore(&mut self, scene: &Value, document: &Document) -> Result<(), Refusal> {
+        let Value::String(text) = scene else {
+            return Err(schema("a snapshot scene is RON text"));
+        };
+        let file = SceneFile::from_ron_str(text).map_err(|e| schema(format!("snapshot: {e}")))?;
+        let doomed: Vec<Entity> = self
+            .0
+            .query_filtered::<Entity, With<EntityGuid>>()
+            .iter(self.0)
+            .collect();
+        for entity in doomed {
+            if self.0.get_entity(entity).is_ok() {
+                let _ = self.0.despawn(entity);
+            }
+        }
+        spawn_scene(self.0, &file, &SpawnOptions::default()).map_err(|e| schema(format!("snapshot: {e}")))?;
+        // Keep `OpenLevel` aligned with the restored document; clear the old file path when the
+        // level identity changes so saving cannot overwrite the previous level's file.
+        if let Ok(guid) = document.level.parse::<Guid>() {
+            let id = regia_scene::prelude::LevelId(guid);
+            let same_id = self
+                .0
+                .get_resource::<crate::level_io::OpenLevel>()
+                .is_some_and(|open| open.id == id);
+            if !same_id {
+                self.0
+                    .insert_resource(crate::level_io::OpenLevel { id, path: None });
+            }
+        }
+        // Remote history beyond the buffer is not recoverable (§ 6.6): the undo stack starts over.
+        self.0.insert_resource(UndoStack::new());
+        Ok(())
+    }
+
+    fn digest(&mut self) -> String {
+        let text = snapshot_scene(self.0, &SnapshotFilter::default())
+            .ok()
+            .and_then(|file| file.to_ron_string().ok())
+            .unwrap_or_default();
+        blake3::hash(text.as_bytes()).to_hex().to_string()
+    }
+}
+
+/// Whether `entity` is parented (used by tests and the panel).
+#[must_use]
+pub fn parent_guid(world: &World, entity: Entity) -> Option<Guid> {
+    let parent = world.get::<ChildOf>(entity)?.parent();
+    world.get::<EntityGuid>(parent).map(|g| g.0)
+}

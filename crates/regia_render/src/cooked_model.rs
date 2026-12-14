@@ -168,6 +168,8 @@ pub fn load_cooked_models(
             let (mut mesh, source) = result?;
             mesh.material = index;
             server.note_external_load(mesh_id, source);
+            // The model's load-time row gains its parts' GPU uploads (the parts have no rows).
+            crate::upload_attribution::link_mesh_upload(&mesh, id);
             draws.meshes.push(mesh);
         }
         out.push(draws);

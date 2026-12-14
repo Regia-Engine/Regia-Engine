@@ -86,6 +86,12 @@ pub fn build_mesh(bodies: &[&WaterBody]) -> (WaterMesh, Vec<Option<u32>>) {
                 flow,
             } => push_plane(&mut mesh, next, *center, *half_extent, *flow),
             WaterShape::Ribbon { .. } => push_ribbon(&mut mesh, next, body),
+            WaterShape::Outline {
+                level,
+                outline,
+                holes,
+                flow,
+            } => push_outline(&mut mesh, next, *level, outline, holes, *flow),
         }
         slots.push(Some(next));
         next += 1;
@@ -113,6 +119,31 @@ fn push_plane(mesh: &mut WaterMesh, body: u32, center: [f32; 3], half: [f32; 2],
         }
     }
     push_grid_indices(mesh, base, n + 1, n + 1);
+}
+
+fn push_outline(
+    mesh: &mut WaterMesh,
+    body: u32,
+    level: f32,
+    outline: &[[f32; 2]],
+    holes: &[Vec<[f32; 2]>],
+    flow: [f32; 2],
+) {
+    let Ok(tri) = super::outline::triangulate_outline(outline, holes) else {
+        return;
+    };
+    let base = mesh.vertices.len() as u32;
+    mesh.vertices
+        .extend(tri.vertices.iter().map(|&[x, z]| WaterVertex {
+            position: [x, level, z],
+            body,
+            flow,
+            right: [1.0, 0.0],
+            lateral: 0.0,
+            half_width: PLANE_HALF_WIDTH,
+            ripple: [-z, x],
+        }));
+    mesh.indices.extend(tri.indices.iter().map(|i| base + i));
 }
 
 /// Lateral positions of a ribbon's seven columns, as multiples of the half width; the outer two
@@ -535,5 +566,41 @@ mod tests {
         assert_eq!(lateral_profile(1.0), 0.0);
         assert_eq!(lateral_profile(-1.5), 0.0);
         assert!(lateral_profile(0.5) > 0.9);
+    }
+
+    #[test]
+    fn outline_mesh_matches_triangulation_and_winding() {
+        let outer = vec![
+            [0.0, 0.0],
+            [10.0, 0.0],
+            [10.0, 5.0],
+            [5.0, 5.0],
+            [5.0, 10.0],
+            [0.0, 10.0],
+        ];
+        let hole = vec![[1.0, 1.0], [3.0, 1.0], [3.0, 3.0], [1.0, 3.0]];
+        let body = WaterBody::outline_with_holes(2.5, outer, vec![hole], WaterLook::lake());
+        let (mesh, slots) = build_mesh(&[&body]);
+        assert_eq!(slots, vec![Some(0)]);
+        assert_eq!(mesh.vertices.len(), 10);
+        assert!(mesh.indices.len().is_multiple_of(3));
+        assert!(!mesh.indices.is_empty());
+        let mut area = 0.0f64;
+        for tri in mesh.indices.as_chunks::<3>().0 {
+            let a = mesh.vertices[tri[0] as usize].position;
+            let b = mesh.vertices[tri[1] as usize].position;
+            let c = mesh.vertices[tri[2] as usize].position;
+            assert_eq!(a[1], 2.5);
+            assert_eq!(b[1], 2.5);
+            assert_eq!(c[1], 2.5);
+            // (b - a) × (c - a) y-component must be strictly positive (+Y upward normal).
+            let ab = [f64::from(b[0] - a[0]), f64::from(b[2] - a[2])];
+            let ac = [f64::from(c[0] - a[0]), f64::from(c[2] - a[2])];
+            let ny = ab[1] * ac[0] - ab[0] * ac[1];
+            assert!(ny > 0.0, "outline triangle must face +Y, got ny={ny}");
+            area += 0.5 * ny;
+        }
+        // L-shape area 75 - hole area 4 = 71 m².
+        assert!((area - 71.0).abs() < 1.0e-4, "mesh area {area} vs 71");
     }
 }

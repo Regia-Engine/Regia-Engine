@@ -60,7 +60,8 @@ regia_viewer = { workspace = true, features = ["tools"] }
 # `looks.*` answers from the product looks and renders the look board through the viewer (ADR-2538).
 regia_looks = { workspace = true, features = ["viewer"] }
 regia_animation = { workspace = true }
-regia_physics = { workspace = true }
+# `capture` compiles in the per-step capture hook behind `physics.stats` capture keys (ADR-14718).
+regia_physics = { workspace = true, features = ["capture"] }
 regia_nav = { workspace = true }
 regia_vfx = { workspace = true }
 regia_2d = { workspace = true }
@@ -106,6 +107,9 @@ tracing = { workspace = true }
 # The `hover_params_step` fuzz target reads hover hulls as RON (the crate's `serde` derives); the
 # `det_state_snapshot` fuzz target (DC-3.7a) reads lockstep state snapshots.
 regia_detsim = { workspace = true, features = ["serde"] }
+# The `collision_model` fuzz target reads the convex collision model codec (`regia_phys_core::geom`,
+# ADR-14206), and `detsim.mount_step` steps the deterministic articulated mount (ADR-14257).
+regia_phys_core = { workspace = true }
 
 # `bake_export`: the input hash of a level's bake (ADR-310) and the `.bake.ron` writer.
 blake3 = { workspace = true }

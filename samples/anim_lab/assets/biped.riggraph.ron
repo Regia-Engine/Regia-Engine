@@ -1,0 +1,268 @@
+(
+    format_version: 1,
+    mirror: Some((
+        axis: X,
+        pairs: [
+            ("_l", "_r"),
+        ],
+    )),
+    chains: [
+        (
+            name: "Spine",
+            root: "pelvis",
+            tip: "head",
+            solver: Fabrik,
+            iterations: Some(24),
+            tolerance: Some(0.0005),
+            limits: None,
+        ),
+        (
+            name: "ArmL",
+            root: "upperarm_l",
+            tip: "hand_l",
+            solver: TwoBone,
+            iterations: None,
+            tolerance: None,
+            limits: None,
+        ),
+        (
+            name: "ArmR",
+            root: "upperarm_r",
+            tip: "hand_r",
+            solver: TwoBone,
+            iterations: None,
+            tolerance: None,
+            limits: None,
+        ),
+        (
+            name: "LegL",
+            root: "thigh_l",
+            tip: "foot_l",
+            solver: TwoBone,
+            iterations: None,
+            tolerance: None,
+            limits: None,
+        ),
+        (
+            name: "LegR",
+            root: "thigh_r",
+            tip: "foot_r",
+            solver: TwoBone,
+            iterations: None,
+            tolerance: None,
+            limits: None,
+        ),
+    ],
+    controls: [
+        (
+            name: "head_ik",
+            shape: Sphere,
+            size: 0.08,
+            color: None,
+            space: Joint(
+                joint: "head",
+                offset: (
+                    translation: (0.0, 0.0, 0.0),
+                    rotation: (0.0, 0.0, 0.0, 1.0),
+                    scale: (1.0, 1.0, 1.0),
+                ),
+            ),
+            binding: IkEffector(
+                chain: "Spine",
+            ),
+            mode: Ik,
+            mirror_of: None,
+        ),
+        (
+            name: "hand_l",
+            shape: Box,
+            size: 0.06,
+            color: None,
+            space: Joint(
+                joint: "hand_l",
+                offset: (
+                    translation: (0.0, 0.0, 0.0),
+                    rotation: (0.0, 0.0, 0.0, 1.0),
+                    scale: (1.0, 1.0, 1.0),
+                ),
+            ),
+            binding: IkEffector(
+                chain: "ArmL",
+            ),
+            mode: Ik,
+            mirror_of: Some("hand_r"),
+        ),
+        (
+            name: "hand_r",
+            shape: Box,
+            size: 0.06,
+            color: None,
+            space: Joint(
+                joint: "hand_r",
+                offset: (
+                    translation: (0.0, 0.0, 0.0),
+                    rotation: (0.0, 0.0, 0.0, 1.0),
+                    scale: (1.0, 1.0, 1.0),
+                ),
+            ),
+            binding: IkEffector(
+                chain: "ArmR",
+            ),
+            mode: Ik,
+            mirror_of: Some("hand_l"),
+        ),
+        (
+            name: "arm_pole_l",
+            shape: Sphere,
+            size: 0.04,
+            color: Some((1.0, 0.5, 0.0)),
+            space: Joint(
+                joint: "lowerarm_l",
+                offset: (
+                    translation: (0.0, 0.0, 0.0),
+                    rotation: (0.0, 0.0, 0.0, 1.0),
+                    scale: (1.0, 1.0, 1.0),
+                ),
+            ),
+            binding: IkPole(
+                chain: "ArmL",
+            ),
+            mode: Ik,
+            mirror_of: Some("arm_pole_r"),
+        ),
+        (
+            name: "arm_pole_r",
+            shape: Sphere,
+            size: 0.04,
+            color: Some((1.0, 0.5, 0.0)),
+            space: Joint(
+                joint: "lowerarm_r",
+                offset: (
+                    translation: (0.0, 0.0, 0.0),
+                    rotation: (0.0, 0.0, 0.0, 1.0),
+                    scale: (1.0, 1.0, 1.0),
+                ),
+            ),
+            binding: IkPole(
+                chain: "ArmR",
+            ),
+            mode: Ik,
+            mirror_of: Some("arm_pole_l"),
+        ),
+        (
+            name: "foot_l",
+            shape: Box,
+            size: 0.08,
+            color: None,
+            space: Joint(
+                joint: "foot_l",
+                offset: (
+                    translation: (0.0, 0.0, 0.0),
+                    rotation: (0.0, 0.0, 0.0, 1.0),
+                    scale: (1.0, 1.0, 1.0),
+                ),
+            ),
+            binding: IkEffector(
+                chain: "LegL",
+            ),
+            mode: Ik,
+            mirror_of: Some("foot_r"),
+        ),
+        (
+            name: "foot_r",
+            shape: Box,
+            size: 0.08,
+            color: None,
+            space: Joint(
+                joint: "foot_r",
+                offset: (
+                    translation: (0.0, 0.0, 0.0),
+                    rotation: (0.0, 0.0, 0.0, 1.0),
+                    scale: (1.0, 1.0, 1.0),
+                ),
+            ),
+            binding: IkEffector(
+                chain: "LegR",
+            ),
+            mode: Ik,
+            mirror_of: Some("foot_l"),
+        ),
+        (
+            name: "knee_pole_l",
+            shape: Sphere,
+            size: 0.04,
+            color: Some((1.0, 0.5, 0.0)),
+            space: Joint(
+                joint: "calf_l",
+                offset: (
+                    translation: (0.0, 0.0, 0.0),
+                    rotation: (0.0, 0.0, 0.0, 1.0),
+                    scale: (1.0, 1.0, 1.0),
+                ),
+            ),
+            binding: IkPole(
+                chain: "LegL",
+            ),
+            mode: Ik,
+            mirror_of: Some("knee_pole_r"),
+        ),
+        (
+            name: "knee_pole_r",
+            shape: Sphere,
+            size: 0.04,
+            color: Some((1.0, 0.5, 0.0)),
+            space: Joint(
+                joint: "calf_r",
+                offset: (
+                    translation: (0.0, 0.0, 0.0),
+                    rotation: (0.0, 0.0, 0.0, 1.0),
+                    scale: (1.0, 1.0, 1.0),
+                ),
+            ),
+            binding: IkPole(
+                chain: "LegR",
+            ),
+            mode: Ik,
+            mirror_of: Some("knee_pole_l"),
+        ),
+        (
+            name: "pelvis_ctrl",
+            shape: Arrow,
+            size: 0.3,
+            color: None,
+            space: World((
+                translation: (0.0, 0.0, 0.0),
+                rotation: (0.0, 0.0, 0.0, 1.0),
+                scale: (1.0, 1.0, 1.0),
+            )),
+            binding: Fk(
+                joint: "pelvis",
+                translate: true,
+            ),
+            mode: Fk,
+            mirror_of: None,
+        ),
+        (
+            name: "spine_fk",
+            shape: Circle,
+            size: 0.12,
+            color: None,
+            space: Joint(
+                joint: "spine_01",
+                offset: (
+                    translation: (0.0, 0.0, 0.0),
+                    rotation: (0.0, 0.0, 0.0, 1.0),
+                    scale: (1.0, 1.0, 1.0),
+                ),
+            ),
+            binding: Fk(
+                joint: "spine_01",
+                translate: false,
+            ),
+            mode: Fk,
+            mirror_of: None,
+        ),
+    ],
+    constraints: [],
+    poses: [],
+)

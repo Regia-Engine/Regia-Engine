@@ -596,6 +596,7 @@ fn flag_duplicate_ids<'a>(
     for id in ids {
         *seen.entry(id).or_insert(0) += 1;
     }
+    // det-scan: allow(hash_iteration): validation issues only, never sim state; the issue order follows the map (ADR-8050)
     for (id, count) in seen {
         if count > 1 {
             issues.push(MapIssue::new(

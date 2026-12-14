@@ -29,7 +29,7 @@ The frame runs on the graphics API the platform opens (`regia_render::backend_po
 | Platform | APIs the instance opens | What the default pick uses |
 |---|---|---|
 | Windows | Vulkan and DX12 | A Vulkan hardware adapter when one exists. DX12 is the fallback, or the adapter `REGIA_GPU_INDEX` or `REGIA_GPU_NAME` names. |
-| macOS (testing builds) | Metal | wgpu's adapter pick. Metal is the testing backend (ADR-009, ADR-264). macOS is not a dedicated-server package target. |
+| macOS (Apple Silicon, macOS 13+) | Metal | wgpu's adapter pick. Metal is a shipping backend (ADR-8821, which supersedes the ADR-009 deferral and the ADR-264 bring-up). macOS is not a dedicated-server package target. |
 | Linux, Android | Vulkan | Vulkan. |
 
 GL is never opened. A persistent pipeline cache (`.fpc`) applies on Vulkan. DX12 and Metal rely
@@ -297,6 +297,46 @@ fn configure(app: &mut App) {
 
 See the [agent guide's fog page](../agents/fog.md) for the formula and how goldens verify it.
 
+### Unlit surfaces in fog
+
+An unlit material ignores fog, which suits a HUD marker or a sky card. A distant billboard,
+impostor or baked-light prop wants the opposite: no lighting, but it should fade into the haze
+like the lit world around it. Put the `UnlitFog` marker on its mesh entity:
+
+```rust
+use std::sync::Arc;
+
+use regia::prelude::*;
+use regia::render::{CpuMaterial, CpuMesh, MeshRenderer, UnlitFog};
+use regia_scene::Transform;
+
+fn spawn_card(commands: &mut Commands, mesh: Arc<CpuMesh>, material: Arc<CpuMaterial>) {
+    commands.spawn((MeshRenderer::new(mesh, material), Transform::default(), UnlitFog));
+}
+```
+
+The surface draws base color × vertex color × texture with no lighting, then takes the view's
+media: height fog, aerial perspective, under-cloud haze and weather extinction. Near the camera it
+reads like an unlit material; far away it reads the same as a lit surface in that fog, and the
+same as a `ClearMode::Color` of the fog color, so a fogged card meets a fog-colored background
+without a seam.
+
+Limits:
+
+- The marker applies to its own entity, not to children.
+- It combines with `RenderOverride` (a tint still multiplies the base color).
+- A material with `fog: false` stays unfogged.
+- On Desktop High and Ultra HDR frames the outdoor composite (the physical atmosphere's aerial
+  perspective and froxel volumetric fog) runs after the forward pass and hazes the surface by its
+  depth, as it hazes a lit one. It leaves a `ClearMode::Color` background alone, so there a far
+  card reads bluer than a clear of the fog color.
+- The entity draws in the forward pass (not the visibility buffer) and without subsurface.
+- On an HDR frame the near end goes through exposure and the tonemapper, as every unlit
+  material does there.
+- On Adreno GPUs the trimmed forward shader leaves the fog out: the surface draws as a plain
+  unlit one, because the fogged version does not fit the shader size that links on those
+  drivers. The lite forward shader of the Mobile tiers keeps the fog.
+
 Desktop High and Ultra also run a physically based atmosphere, froxel fog and a volumetric
 cloud layer. Mobile, Desktop Low and Deck stay on the analytic sky plus this height fog.
 Put a `TimeOfDay` resource in the world for the sun, `VolumetricFogSettings` and `FogVolumes`
@@ -359,6 +399,18 @@ Auto exposure reads a luminance histogram on the GPU and applies it two frames l
 in log space, so a frame never waits for that read. The image adapts over a few frames instead
 of stepping. Goldens and byte-identical captures leave auto exposure off. Metering, the EV100
 clamp and the default grade are described in [The default look](default-look.md).
+
+### Clear color
+
+`Camera::clear` picks what the frame shows where no geometry draws. `ClearMode::Skybox` (the
+default) shows the sky; `ClearMode::Color(c)` fills the background with one solid color and
+skips the sky, the environment map and the physical atmosphere for that view.
+
+The color is linear and display-referred, in the same domain as `FogSettings::color`: it is
+not divided by the exposure, so `[0.2, 0.4, 0.8]` reads the same under any `exposure_ev` or
+auto exposure. The pixel you get is the default display transform of `c` (the frame's tonemap
+and look), the same value a lit surface in fog of color `c` reaches far away. Lighting,
+reflections and ambient light still come from the scene's sky; only the background changes.
 
 ### Lens effects and bloom
 

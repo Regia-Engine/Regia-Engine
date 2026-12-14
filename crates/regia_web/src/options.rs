@@ -36,6 +36,10 @@ impl BackendChoice {
     }
 }
 
+fn default_overlay() -> bool {
+    true
+}
+
 fn default_ratio() -> f32 {
     2.0
 }
@@ -52,6 +56,16 @@ pub struct PlayerOptions {
     /// URL of the shared studio package folder; the built-in studio when absent.
     #[serde(default)]
     pub studio: Option<String>,
+    /// Force a fallible allocation refusal in acceptance builds; absent from shipping builds.
+    #[cfg(feature = "test-hooks")]
+    #[serde(default)]
+    pub test_allocation_failure: bool,
+    /// Show the built-in startup error overlay (default true).
+    #[serde(default = "default_overlay")]
+    pub overlay: bool,
+    /// Resolved localization strings keyed by `viewer-startup-*` (plain text).
+    #[serde(default)]
+    pub messages: std::collections::BTreeMap<String, String>,
     /// Which graphics API.
     #[serde(default)]
     pub backend: BackendChoice,
@@ -67,6 +81,10 @@ impl Default for PlayerOptions {
     fn default() -> Self {
         PlayerOptions {
             studio: None,
+            #[cfg(feature = "test-hooks")]
+            test_allocation_failure: false,
+            overlay: true,
+            messages: Default::default(),
             backend: BackendChoice::Auto,
             max_pixel_ratio: default_ratio(),
             msaa: default_msaa(),
@@ -151,12 +169,38 @@ mod tests {
     }
 
     #[test]
+    fn viewer_overlay_can_be_disabled() {
+        assert!(
+            !PlayerOptions::parse(r#"{"overlay":false}"#)
+                .expect("overlay option")
+                .overlay
+        );
+    }
+
+    #[test]
+    fn viewer_oom_code() {
+        assert_eq!(
+            crate::error::download_buffer(usize::MAX)
+                .expect_err("forced capacity failure")
+                .code,
+            "out_of_memory"
+        );
+        assert!(
+            crate::ERROR_CODES
+                .iter()
+                .any(|(code, _)| *code == "out_of_memory")
+        );
+    }
+
+    #[test]
     fn defaults_are_the_spec_values() {
         let o = PlayerOptions::parse("{}").expect("empty is fine");
         assert_eq!(o.backend, BackendChoice::Auto);
         assert_eq!(o.max_pixel_ratio, 2.0);
         assert_eq!(o.msaa, 4);
         assert_eq!(o.studio, None);
+        assert!(o.overlay);
+        assert!(o.messages.is_empty());
     }
 
     #[test]

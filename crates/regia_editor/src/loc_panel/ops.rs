@@ -143,8 +143,21 @@ impl EditorCommand for LocFilesEdit {
 /// `loc_panel_io_failed` when a gather root cannot be listed, `loc_panel_gather_failed` when a conversation
 /// does not parse.
 pub fn gather(root: &Path, project: &LocProject) -> Result<Gathered, PanelError> {
+    gather_with(root, project, &[])
+}
+
+/// [`gather`], with extension gather sources scanning the files their suffixes name (ADR-13147).
+///
+/// # Errors
+///
+/// As [`gather`].
+pub fn gather_with(
+    root: &Path,
+    project: &LocProject,
+    formats: &[loc_gather::GatherFormat<'_>],
+) -> Result<Gathered, PanelError> {
     let _span = tracing::info_span!(target: "regia_editor", "loc_panel_gather").entered();
-    let mut gathered = loc_gather::gather_project(root, &project.config.gather)
+    let mut gathered = loc_gather::gather_project_with(root, &project.config.gather, formats)
         .map_err(|e| err("io_failed", format!("gather: {e}")))?;
     let assets = root.join("assets");
     if assets.join("conversations").is_dir() {

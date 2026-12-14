@@ -51,9 +51,17 @@ core	pub use regia_core
 crash	#[cfg(feature = "crash")] pub use regia_crash
 dev_client	#[cfg(all(feature = "net", feature = "client"))] pub mod dev_client
 dev_client::CONNECT_ENV	#[cfg(all(feature = "net", feature = "client"))] pub const CONNECT_ENV: &str
+dev_client::DEV_CONSOLE_PENDING	#[cfg(all(feature = "net", feature = "client"))] pub const DEV_CONSOLE_PENDING: usize
+dev_client::DevConsole	#[cfg(all(feature = "net", feature = "client"))] pub struct DevConsole { .. }
+dev_client::DevConsole impl Debug	#[cfg(all(feature = "net", feature = "client"))] derive(Debug)
+dev_client::DevConsole impl Resource	#[cfg(all(feature = "net", feature = "client"))] derive(Resource)
+dev_client::DevConsole::take	#[cfg(all(feature = "net", feature = "client"))] pub fn take(&mut self) -> Vec<String>
+dev_client::FIXED_FPS_ENV	#[cfg(all(feature = "net", feature = "client"))] pub const FIXED_FPS_ENV: &str
 dev_client::NAME_ENV	#[cfg(all(feature = "net", feature = "client"))] pub const NAME_ENV: &str
 dev_client::OFFSCREEN_ENV	#[cfg(all(feature = "net", feature = "client"))] pub const OFFSCREEN_ENV: &str
+dev_client::PIE_CONSOLE_ENV	#[cfg(all(feature = "net", feature = "client"))] pub const PIE_CONSOLE_ENV: &str
 dev_client::TITLE_ENV	#[cfg(all(feature = "net", feature = "client"))] pub const TITLE_ENV: &str
+dev_client::WINDOW_SIZE_ENV	#[cfg(all(feature = "net", feature = "client"))] pub const WINDOW_SIZE_ENV: &str
 dev_client::install	#[cfg(all(feature = "net", feature = "client"))] pub fn install(_: &mut App)
 ecs	pub use regia_ecs
 extension	#[cfg(feature = "client")] pub use regia_framework::extension
@@ -61,6 +69,7 @@ fluid	#[cfg(feature = "fluid")] pub use regia_fluid
 frame_profiler	pub fn frame_profiler() -> regia_core::profiling::FrameProfiler
 framework	pub use regia_framework
 init_logging	pub fn init_logging() -> Option<regia_core::log::LogGuard>
+input	pub use regia_input
 is_packaged_media_name	pub fn is_packaged_media_name(_: &str) -> bool
 is_safe_packaged_media_path	pub fn is_safe_packaged_media_path(_: &str) -> bool
 lagcomp_bridge	#[cfg(feature = "net")] pub mod lagcomp_bridge

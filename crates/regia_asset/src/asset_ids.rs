@@ -23,6 +23,9 @@ use thiserror::Error;
 use crate::id::AssetId;
 use crate::meta::{MetaSidecar, meta_path_for};
 
+#[path = "asset_ids_nfc.rs"]
+mod nfc;
+
 /// Current `.assetids.ron` format version (v1, ADR-8460).
 pub const ASSET_IDS_FORMAT_VERSION: u32 = 1;
 
@@ -222,7 +225,9 @@ impl AssetIdsManifest {
     ///
     /// [`AssetIdsError::Unreadable`] when the file does not read, else as [`Self::from_ron`].
     pub fn read(path: &Path) -> Result<Self, AssetIdsError> {
-        let bytes = std::fs::read(path).map_err(|source| AssetIdsError::Unreadable {
+        let read = std::fs::read(path);
+        crate::access_trace::note_manifest(path, &read);
+        let bytes = read.map_err(|source| AssetIdsError::Unreadable {
             path: path.to_path_buf(),
             source,
         })?;
@@ -267,8 +272,9 @@ impl AssetIdsManifest {
             }
             if let Some(other) = folded.insert(fold_case(&entry.path), entry.path.as_str()) {
                 return Err(AssetIdsError::Invalid(format!(
-                    "paths {other:?} and {:?} differ only in letter case: a case-insensitive checkout \
-                     (Windows, macOS) holds one file for both; rename one",
+                    "paths {other:?} and {:?} differ only in letter case or Unicode normalization (NFC): \
+                     a case-insensitive or normalizing checkout (Windows, macOS) holds one file for both; \
+                     rename one",
                     entry.path
                 )));
             }
@@ -330,21 +336,26 @@ fn ron_string(text: &str) -> String {
     out
 }
 
-/// `path` with every character case-folded, for the duplicate check of
-/// [`AssetIdsManifest::validate`] (paths stay case-preserving and case-sensitive on disk).
+/// `path` normalized to Unicode NFC (UAX #15) and case-folded, for the duplicate check of
+/// [`AssetIdsManifest::validate`] (paths stay case-preserving and byte-preserving on disk).
 ///
-/// ASCII letters fold to lowercase. Any other character folds to the lowercase of its uppercase
-/// when each step maps to one character (Rust's Unicode tables), else to itself; three pairs that
-/// Unicode simple case folding equates and that round trip misses are mapped by hand. This
-/// equates every pair Unicode simple case folding (`CaseFolding.txt` status C and S) equates, and
-/// also dotless `ı` with `i` (an uppercase compare equates those), which errs toward refusing.
-/// Unicode normalization (NFC/NFD) is not applied.
+/// ASCII paths fold straight to ASCII lowercase. Non-ASCII paths normalize to NFC, fold every
+/// character (ASCII lowercase, else lowercase of uppercase when each step maps to one character,
+/// plus the three Unicode simple-folding status-S pairs that round trip misses: U+1FD3, U+1FE3,
+/// U+FB05), and normalize to NFC again so composed and decomposed spellings (for example `é` vs
+/// `e` + U+0301, `Å` vs U+212B vs `A` + U+030A, and Hangul syllables vs Jamo) resolve to the
+/// same folded key (ADR-8553, ADR-11555).
 fn fold_case(path: &str) -> String {
+    if path.is_ascii() {
+        return path.to_ascii_lowercase();
+    }
     fn single(mut chars: impl Iterator<Item = char>) -> Option<char> {
         let first = chars.next()?;
         chars.next().is_none().then_some(first)
     }
-    path.chars()
+    let normalized = nfc::to_nfc(path);
+    let folded: String = normalized
+        .chars()
         .map(|c| {
             if c.is_ascii() {
                 return c.to_ascii_lowercase();
@@ -359,7 +370,8 @@ fn fold_case(path: &str) -> String {
             let upper = single(c.to_uppercase()).unwrap_or(c);
             single(upper.to_lowercase()).unwrap_or(upper)
         })
-        .collect()
+        .collect();
+    nfc::to_nfc(&folded)
 }
 
 /// Why `path` is not a safe manifest path, if it is not.
@@ -718,9 +730,15 @@ fn write_new_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<bool> {
                 .create_new(true)
                 .open(path)
             {
-                Ok(mut file) => {
-                    if let Err(e) = file.write_all(bytes) {
-                        drop(file);
+                Ok(file) => {
+                    // The file closes at the end of its block, before the cleanup (a block, not
+                    // `drop`: on wasm32 `File` has no `Drop` impl and clippy's `drop_non_drop`
+                    // rejects the call).
+                    let written = {
+                        let mut file = file;
+                        file.write_all(bytes)
+                    };
+                    if let Err(e) = written {
                         let _ = std::fs::remove_file(path);
                         return Err(e);
                     }
@@ -1214,5 +1232,47 @@ mod tests {
         assert!(ok.to_ron().contains("Textures/Rock.png"));
         assert_eq!(fold_case("ABCxyz/É"), "abcxyz/é");
         assert_eq!(fold_case("\u{1FD3}"), fold_case("\u{0390}"));
+    }
+
+    /// KI-TL-026: asset-id case fold applies Unicode NFC normalization so two paths differing
+    /// only by composed vs decomposed characters fold to the same key and are refused.
+    #[test]
+    fn rows_equal_under_nfc_normalization_and_case_folding_are_refused() {
+        let row = |path: &str, id: u128| {
+            format!(
+                "        (path: \"{path}\", id: \"{}\", importer: \"png\"),\n",
+                AssetId(regia_core::id::Guid::from_u128(id))
+            )
+        };
+        let manifest = |rows: &[(&str, u128)]| {
+            let mut text = String::from("(\n    format_version: 1,\n    entries: [\n");
+            for (path, id) in rows {
+                text.push_str(&row(path, *id));
+            }
+            text.push_str("    ],\n)\n");
+            AssetIdsManifest::from_ron(&text)
+        };
+        let a = 0x2b6e_91f4_07ad_4e35_8c19_d4a2_6b03_e85f;
+        let b = 0x1111_1111_1111_4111_8111_1111_1111_1111;
+        for (composed, decomposed) in [
+            ("textures/caf\u{00E9}.png", "textures/cafe\u{0301}.png"),
+            ("textures/CAF\u{00C9}.png", "textures/cafe\u{0301}.png"),
+            ("textures/\u{212B}ng.png", "textures/a\u{030A}ng.png"),
+            ("textures/vi\u{1EC7}t.png", "textures/vie\u{0323}\u{0302}t.png"),
+            ("textures/\u{D55C}.png", "textures/\u{1112}\u{1161}\u{11AB}.png"),
+        ] {
+            assert_eq!(
+                fold_case(composed),
+                fold_case(decomposed),
+                "composed {composed:?} and decomposed {decomposed:?} must fold identically"
+            );
+            let err = manifest(&[(composed, a), (decomposed, b)]).expect_err(decomposed);
+            assert_eq!(err.code(), CODE_ASSET_IDS_INVALID);
+            let text = err.to_string();
+            assert!(
+                text.contains(&format!("{composed:?}")) && text.contains(&format!("{decomposed:?}")),
+                "{text}"
+            );
+        }
     }
 }

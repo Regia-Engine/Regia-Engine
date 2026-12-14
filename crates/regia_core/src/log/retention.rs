@@ -213,6 +213,13 @@ impl Drop for MetadataFaultGuard {
 }
 
 thread_local! {
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
     static META_FAULTS: Cell<u64> = const { Cell::new(0) };
 }
 
@@ -649,29 +656,33 @@ fn try_remove(session: &OwnedSession, observer: &RetentionObserver) -> io::Resul
         }
         return Ok(RemoveOutcome::SkipUnknown);
     }
-    let lease = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(session.path.join("active.lock"))?;
-    match lease.try_lock() {
-        Ok(()) => {}
-        Err(std::fs::TryLockError::WouldBlock) => return Ok(RemoveOutcome::SkipLive),
-        Err(std::fs::TryLockError::Error(error)) => return Err(error),
+    // Each lease is released when its scope ends (a block, not `drop`: on wasm32 `File` has no `Drop`
+    // impl and clippy's `drop_non_drop` rejects the call, ADR-11334).
+    {
+        let lease = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(session.path.join("active.lock"))?;
+        match lease.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => return Ok(RemoveOutcome::SkipLive),
+            Err(std::fs::TryLockError::Error(error)) => return Err(error),
+        }
+        if let Some(callback) = &observer.before_unlink {
+            callback(&session.name);
+        }
     }
-    if let Some(callback) = &observer.before_unlink {
-        callback(&session.name);
+    {
+        let lease = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(session.path.join("active.lock"))?;
+        match lease.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => return Ok(RemoveOutcome::SkipLive),
+            Err(std::fs::TryLockError::Error(error)) => return Err(error),
+        }
     }
-    drop(lease);
-    let lease = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(session.path.join("active.lock"))?;
-    match lease.try_lock() {
-        Ok(()) => {}
-        Err(std::fs::TryLockError::WouldBlock) => return Ok(RemoveOutcome::SkipLive),
-        Err(std::fs::TryLockError::Error(error)) => return Err(error),
-    }
-    drop(lease);
     let bytes = session.bytes;
     fs::remove_dir_all(&session.path)?;
     Ok(RemoveOutcome::Removed(bytes))
@@ -1121,10 +1132,11 @@ pub(super) fn publish_atomic(dir: &Path, name: &str, bytes: &[u8]) -> io::Result
     );
     let tmp = dir.join(&tmp_name);
     let result = (|| {
-        let mut file = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        drop(file);
+        {
+            let mut file = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+            file.write_all(bytes)?;
+            file.sync_all()?;
+        }
         fs::rename(&tmp, dir.join(name))?;
         sync_dir(dir)
     })();

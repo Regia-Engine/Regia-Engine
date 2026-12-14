@@ -101,3 +101,13 @@ Errors are `invalid_params` (`not_found` for `biome_panel_file_not_found`) with 
 a 50-op random sequence keeps every state loadable and a full undo restores the original bytes; renames,
 refusals, the comment warning) and `cargo test -p regia_editor --test panels_over_agent biome` (the methods
 through the real dispatcher, from `editor.create_asset { kind: "biome" }` to a saved file the loader reads).
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+editor.biome_panel_get
+editor.biome_panel_open {"path": "<path>"}
+```

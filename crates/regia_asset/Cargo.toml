@@ -27,6 +27,9 @@ memmap2 = { workspace = true }
 uuid = { workspace = true }
 blake3 = { workspace = true }
 thiserror = { workspace = true }
+# Sealed paks (ADR-13430): XChaCha20-Poly1305 and key wiping, both already in the graph through snow.
+chacha20poly1305 = { workspace = true }
+zeroize = { workspace = true }
 tracing = { workspace = true }
 parking_lot = { workspace = true }
 ktx2 = { workspace = true }
@@ -62,3 +65,13 @@ ktx2 = { workspace = true }
 # that only the test's ureq agent trusts (same pins as regia_crash's TLS test).
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rcgen = "0.14"
+# The pak IO bench writes a v2 fixture. All three are already runtime dependencies of this
+# crate (see above); listed again so the external bench can call them. No new crate.
+blake3 = { workspace = true }
+postcard = { workspace = true }
+lz4_flex = { workspace = true }
+
+# Warm-cache timings of the pak read path (`benches/pak_io_hot.rs`). Not part of `cargo test`.
+[[bench]]
+name = "pak_io_hot"
+harness = false

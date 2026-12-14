@@ -220,3 +220,18 @@ into a wedge-shaped convex-hull volume (a slanted roof, a 2 m band, a warm LUT a
 prints one line per step: `post_volumes: step <i> eye_z <z> weight <w> mean_red <r> mean_blue <b>`. The weight
 is 0 outside the band and 1 inside, and the frames warm with it; `samples/render_lab/tests/post_volumes_walk.rs`
 checks exactly that, comparing the frames with each other (no golden image).
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+render.get_physical_camera
+render.set_physical_camera {
+                             "aperture": 8.0,
+                             "exposure_mode": "physical",
+                             "iso": 200.0,
+                             "shutter_seconds": 0.004
+                           }
+```

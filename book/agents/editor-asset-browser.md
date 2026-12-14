@@ -58,8 +58,9 @@ their icon.
   therefore gets a new picture, and an old picture is never shown as current. When the folder holds
   more than 256 MiB, the oldest pictures are removed until it holds three quarters of that. The folder
   is a cache: deleting it is always safe.
-- **Off the frame.** A background thread reads stored pictures and makes texture pictures. Model and
-  material pictures are rendered on the GPU, one per frame. A tile that scrolls out of view before
+- **Off the frame.** A background thread reads stored pictures, makes texture pictures, and evaluates
+  procedural plant graphs (`.pgraph.ron`). Model, material, and plant graph pictures are rendered on
+  the GPU, one per frame. A tile that scrolls out of view before
   its request is handled drops the request.
 - **Changes.** The live asset watcher tells the cache which files changed. With the watcher off
   (`REGIA_ASSET_WATCH=0`), an edited texture keeps its old picture until the editor restarts.
@@ -126,3 +127,12 @@ A wrong type or a tile outside 48..192 is an `invalid_params` error with
   grows by one (the folder), and `scans` is unchanged.
 - `editor.asset_thumbnails` twice on the same textures: the first reply has `origin: "made"` (or
   `"disk"` when the cache already had them), and the second adds only `memory_hits`.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+editor.list_assets
+```

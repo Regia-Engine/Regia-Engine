@@ -31,8 +31,8 @@
 //! the speeds at the start and the end of the step, along the heading at mid-step, by
 //! `center * dt * cos(pitch)` horizontally; Y is the floor under the new position. From rest with
 //! constant track accelerations, the yaw after `T` seconds is
-//! `(accel_right - accel_left) * T² / (2 * separation_m)` ([`yaw_closed_form`]) until it passes PI: the
-//! published yaw is wrapped to (-PI, PI] (ADR-10062).
+//! `(accel_right - accel_left) * T² / (2 * separation_m)` ([`yaw_closed_form`]) until it leaves
+//! [-PI, PI]: the published yaw is wrapped to [-PI, PI] by [`super::wrap_yaw`] (ADR-10139 § 2).
 //!
 //! [`TrackedParams::DEFAULT`] is `regia_physics::vehicle_track`'s model (2 m separation, 8 m/s,
 //! 4 m/s² friction, 1 m/s² coast drag, pivot turns): that module's `step` is this step on a flat
@@ -139,7 +139,9 @@ pub struct TrackedInput {
 pub struct TrackedState {
     /// World position `[x, y, z]`, meters. Y is the floor under XZ after a step.
     pub pos: [f32; 3],
-    /// Heading about +Y, radians, wrapped to (-PI, PI] after every step (ADR-10062). The nose is
+    /// Heading about +Y, radians, wrapped after every step by [`wrap_yaw`](super::wrap_yaw)
+    /// (ADR-10139 § 2): a step starting in `[-PI, PI]` publishes in `[-PI, PI]`; a larger finite
+    /// host-written yaw takes up to two wraps to land in `[-PI, PI]`. The nose is
     /// `(-sin(yaw), -cos(yaw))`.
     pub yaw: f32,
     /// Left track speed, m/s, positive forward.
@@ -289,8 +291,8 @@ pub fn step<S: FloorSampler + ?Sized>(
     let z = state.pos[2] + fz * travel;
     let next = TrackedState {
         pos: [x, floor_or(floor, x, z, state.pos[1]), z],
-        // Wrapped to (-PI, PI] (ADR-10062); the mid-step nose above used the unwrapped sum.
-        yaw: crate::hover::wrap_pi(yaw_after),
+        // Wrapped to [-PI, PI] (ADR-10139 § 2); the mid-step nose above used the unwrapped sum.
+        yaw: super::wrap_yaw(yaw_after),
         left_speed: left_after,
         right_speed: right_after,
         pitch,

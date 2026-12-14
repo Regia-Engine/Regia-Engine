@@ -1,0 +1,15 @@
+(
+    format_version: 1,
+    asset: "meshes/capsule.glb",
+    origin: Generated(
+        generator: "regia_templates:meshgen/capsule",
+        seed: 0,
+        params_hash: "b3:b8badb7d4fcaf3bd1b7c290d4a9f5d45130a31ead70090dcc64b9fbf76f4dceb",
+    ),
+    license: "CC0-1.0",
+    attribution_required: false,
+    attribution_text: None,
+    copyright_holder: Some("Sphenisca Regia LLC"),
+    created: "2026-12-02",
+    content_hash: "b3:6acbdb21d20dd04f98032183619e93e73db93c46bc37697e5315a486c71ccef7",
+)

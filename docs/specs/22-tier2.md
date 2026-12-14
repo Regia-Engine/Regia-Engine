@@ -238,6 +238,7 @@ asset moves only the chunks from its bytes through the end of the pak.
 Consoles, hardware-RT-only paths, Google Play services (accessibility via AccessKit left this list: the bridge shipped, `regia_ui::a11y_platform`), web, modding SDK
 (load user paks + sandboxed logic is hard in Rust-only — would need WASM), visual graph → Rust codegen.
 (Steam is in the v1.0 core, `specs/24`; macOS and iOS are v0.4.0, above.)
+O-PARK keeps consoles, the web target and Google Play services parked until after v1.0-alpha (ADR-10625); the rest stay parked under O-SPECOUT.
 
 ## T2.3 addendum: connectionless server bots (ADR-3346)
 

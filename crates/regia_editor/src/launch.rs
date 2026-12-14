@@ -111,8 +111,15 @@ pub mod codes {
     pub const HOOK_ABORTED: &str = "launch_hook_aborted";
     /// A saved profile is invalid or cannot be executed by this launcher.
     pub const PROFILE_INVALID: &str = "launch_profile_invalid";
-    /// A package-off Android profile: there is no artifact-reuse policy to start (ADR-8472).
+    /// A package-off Android profile with a build profile other than dev (ADR-11360).
     pub const PROFILE_UNSUPPORTED: &str = "launch_profile_unsupported";
+    /// `editor.launch_reload_code`: no launched game is running (spec 20 § 7).
+    pub const RELOAD_NOT_RUNNING: &str = "launch_reload_not_running";
+    /// `editor.launch_reload_code`: a code reload of this launch is already queued or running.
+    pub const RELOAD_BUSY: &str = "launch_reload_busy";
+    /// `editor.launch_reload_code`: this launch cannot reload code (an iOS launch, or a package-off
+    /// Android launch that runs the installed APK's code).
+    pub const RELOAD_UNSUPPORTED: &str = "launch_reload_unsupported";
 
     /// Every code, for the book page and its test.
     pub const ALL: &[&str] = &[
@@ -132,6 +139,9 @@ pub mod codes {
         HOOK_ABORTED,
         PROFILE_INVALID,
         PROFILE_UNSUPPORTED,
+        RELOAD_NOT_RUNNING,
+        RELOAD_BUSY,
+        RELOAD_UNSUPPORTED,
     ];
 }
 
@@ -258,6 +268,9 @@ impl LaunchError {
             codes::BAD_APP_ID => "set [project] id in Regia.toml to a package name like com.example.mygame",
             codes::BUILD_FAILED => "fix the build errors in log_tail and launch again",
             codes::INSTALL_FAILED => "see log_tail; uninstall an APK signed with another key first",
+            codes::RELOAD_NOT_RUNNING => "start the game with editor.launch first",
+            codes::RELOAD_BUSY => "wait until editor.launch_status code_reload.phase is idle",
+            codes::RELOAD_UNSUPPORTED => "stop the launch and launch again",
             _ => "see book/agents/editor-launch.md",
         };
         let mut error = RpcError::new(INVALID_PARAMS, self.code, self.message.clone(), hint);
@@ -446,6 +459,9 @@ pub struct LaunchTools {
     pub release: bool,
     /// `xcrun` for iOS launches (default: `xcrun` on the launch `PATH`).
     pub xcrun: Option<PathBuf>,
+    /// A standalone code reload saves and stops the game before it rebuilds (default: on Windows
+    /// only, where the running executable cannot be overwritten; spec 20 § 7).
+    pub stop_before_rebuild: Option<bool>,
 }
 
 fn env_path(name: &str) -> Option<PathBuf> {
@@ -455,6 +471,10 @@ fn env_path(name: &str) -> Option<PathBuf> {
 }
 
 impl LaunchTools {
+    fn stops_before_rebuild(&self) -> bool {
+        self.stop_before_rebuild.unwrap_or(cfg!(windows))
+    }
+
     fn path_var(&self) -> Option<OsString> {
         self.path_env.clone().or_else(|| std::env::var_os("PATH"))
     }
@@ -559,6 +579,26 @@ fn kill_tree(child: &mut Child) {
         let _ = regia_platform::child_bind::kill_process_group(child.id());
     }
     let _ = child.kill();
+}
+
+/// How long Stop waits for a killed process group's last member to die (ADR-11634).
+#[cfg(unix)]
+const GROUP_GRACE: Duration = Duration::from_secs(2);
+
+/// Waits, at most [`GROUP_GRACE`], until the process group `pgid` (an unreaped child's, killed
+/// with [`kill_tree`]) has no live member left: `SIGKILL` is delivered at once, but a grandchild
+/// is still dying while the leader is already a zombie, so Stop would return with the tree half
+/// gone (ADR-11634). Called **before** `child.wait()` so the OS cannot reuse `pgid` while we poll.
+#[cfg(unix)]
+fn wait_group_gone(pgid: u32) {
+    let deadline = Instant::now() + GROUP_GRACE;
+    while regia_platform::child_bind::process_group_has_live_members(pgid) {
+        if Instant::now() >= deadline {
+            tracing::warn!(target: LOG_TARGET, "launch: process group {pgid} outlived Stop's grace");
+            return;
+        }
+        std::thread::sleep(POLL);
+    }
 }
 
 /// What a pipe reader does with each line.
@@ -696,11 +736,19 @@ struct Inner {
     forward: Option<u16>,
     /// iOS: the started app and a device app's agent URL.
     ios: ios::IosState,
+    /// Android Package-off: the launch's cooked-cache host and, once `adb reverse` gave it, the
+    /// device port mapped to it (ADR-11360). Published as soon as the host exists, so Stop always
+    /// owns and closes it; removed when the launch ends.
+    remote_cache: Option<(regia_asset::dev_source::CacheHost, Option<u16>)>,
+    /// The launch's code reloads (spec 20 § 7); `Queued` is the editor's request to the worker.
+    code_reload: CodeReloadStatus,
 }
 
 struct Shared {
     inner: Mutex<Inner>,
     changed: Condvar,
+    /// Serializes completed cache teardown without holding up ordinary status reads.
+    cache_teardown: Mutex<()>,
     /// Set by Stop: the in-process cook reads it between sources and returns (KI-ED-009).
     cancel: AtomicBool,
 }
@@ -722,8 +770,15 @@ struct LineLog {
 
 impl LineLog {
     fn line(&self, line: &str) {
-        tracing::info!(target: LOG_TARGET, "[launch {}] {line}", self.id);
         let mut inner = self.shared.lock();
+        self.record(&mut inner, line);
+        drop(inner);
+        self.shared.changed.notify_all();
+    }
+
+    /// Appends `line` under a lock the caller already holds (the caller notifies waiters).
+    fn record(&self, inner: &mut Inner, line: &str) {
+        tracing::info!(target: LOG_TARGET, "[launch {}] {line}", self.id);
         inner.tail.push_back(line.to_owned());
         while inner.tail.len() > TAIL_LINES {
             inner.tail.pop_front();
@@ -733,8 +788,6 @@ impl LineLog {
             inner.step_tail.pop_front();
         }
         inner.lines += 1;
-        drop(inner);
-        self.shared.changed.notify_all();
     }
 }
 
@@ -766,10 +819,75 @@ pub struct LaunchStatus {
     /// Lines written so far.
     pub lines: u64,
     /// Android: the host URL of the device game's agent server (`ws://127.0.0.1:<forwarded
-    /// port>`) once the launch's transport forward is open (ADR-8472, reported per ADR-8594); its
-    /// endpoint and token are in the launch's agent directory ([`agent_dir_in`]). `None` for a
-    /// standalone launch (the game writes its own endpoint there) and before the forward opens.
+    /// port>`) once the launch is `Running` with its transport forward open (ADR-8472, ADR-8594,
+    /// ADR-11634); its endpoint and token are in the launch's agent directory ([`agent_dir_in`]).
+    /// `None` for a standalone launch (the game writes its own endpoint there) and before `Running`.
     pub agent: Option<String>,
+    /// The launch's code reloads (spec 20 § 7, ADR-12506).
+    pub code_reload: CodeReloadStatus,
+}
+
+/// Where a code reload into the launched game is (spec 20 § 7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CodeReloadPhase {
+    /// No reload is queued or running.
+    #[default]
+    Idle,
+    /// Requested; the worker starts it at once.
+    Queued,
+    /// The new code builds (cargo, or the APK packaging).
+    Building,
+    /// The running game saves its state to the `code-reload` slot.
+    Saving,
+    /// The old game stops and the new build starts.
+    Restarting,
+    /// The new game loads the `code-reload` slot.
+    Restoring,
+}
+
+impl CodeReloadPhase {
+    /// The name `editor.launch_status` reports.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Queued => "queued",
+            Self::Building => "building",
+            Self::Saving => "saving",
+            Self::Restarting => "restarting",
+            Self::Restoring => "restoring",
+        }
+    }
+}
+
+/// The code reloads of one launch (`editor.launch_status.code_reload`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CodeReloadStatus {
+    /// Where the current reload is.
+    pub phase: CodeReloadPhase,
+    /// Reloads that started the new build.
+    pub reloads: u64,
+    /// Reloads whose build failed (the game kept running the previous code).
+    pub failed: u64,
+    /// Whether the last reload carried the game's state (`None` until a reload restarted the game).
+    pub carried: Option<bool>,
+    /// How long the last reload took, in milliseconds.
+    pub ms: Option<u64>,
+    /// Why the last reload's build failed.
+    pub error: Option<String>,
+}
+
+impl CodeReloadStatus {
+    fn to_json(&self) -> Value {
+        json!({
+            "phase": self.phase.as_str(),
+            "reloads": self.reloads,
+            "failed": self.failed,
+            "carried": self.carried,
+            "ms": self.ms,
+            "error": self.error,
+        })
+    }
 }
 
 impl LaunchStatus {
@@ -793,9 +911,17 @@ struct Run {
     agent_dir: Option<PathBuf>,
     /// Standalone: the asset pusher (`assets.push` into the game, ADR-7836).
     push: Option<PushLink>,
+    /// Why this launch cannot reload code (`None`: it can).
+    reload_refusal: Option<&'static str>,
 }
 
 impl Run {
+    fn visible_forward(inner: &Inner) -> Option<u16> {
+        (inner.state == LaunchState::Running)
+            .then_some(inner.forward)
+            .flatten()
+    }
+
     fn status(&self) -> LaunchStatus {
         let inner = self.shared.lock();
         self.snapshot(&inner)
@@ -815,10 +941,10 @@ impl Run {
             error: inner.error.clone(),
             tail: inner.tail.iter().cloned().collect(),
             lines: inner.lines,
-            agent: inner
-                .forward
+            agent: Self::visible_forward(inner)
                 .map(|host_port| format!("ws://127.0.0.1:{host_port}"))
                 .or_else(|| inner.ios.agent.clone()),
+            code_reload: inner.code_reload.clone(),
         }
     }
 }
@@ -835,16 +961,38 @@ enum Halt {
 
 type StepResult<T> = Result<T, Halt>;
 
+/// How the wait for a long-running child ended.
+enum GameWait {
+    /// It exited.
+    Exited(ExitStatus),
+    /// Stop took it.
+    Stopped,
+    /// A code reload is queued.
+    Reload,
+}
+
+/// What one code reload left behind.
+struct ReloadOutcome {
+    /// The long-running child afterwards (the old one when the build failed in the normal order).
+    token: u64,
+    /// Whether the state was carried (`None`: the game was not restarted).
+    carried: Option<bool>,
+    /// Why the build failed (the game runs the previous code).
+    error: Option<String>,
+}
+
+/// How long a restarted game's agent has to answer before the reload goes on without its state.
+const RESTORE_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// A finished step child.
 struct StepOutput {
     status: ExitStatus,
     stdout: Vec<String>,
 }
 
-/// A child the worker started: its token, pid and pipe readers.
+/// A child the worker started: its token and pipe readers (its pid goes to the `publish` step).
 struct Spawned {
     token: u64,
-    pid: u32,
     /// stdout: the collected lines (or only the end of the stream).
     out: Option<Receiver<String>>,
     /// stderr: the end of the stream (its lines are logged).
@@ -866,11 +1014,25 @@ struct Worker {
     agent_dir: Option<PathBuf>,
     /// Android: the device agent port and one-time token the launch hands the game (ADR-8472).
     transport: Option<regia_framework::dev_launch::DevAgent>,
+    connector: Option<PushConnector>,
+    /// The debug-overlay arguments the launch adds after the profile's (ADR-13225).
+    overlay_args: Vec<String>,
 }
 
 impl Worker {
     fn shared(&self) -> &Shared {
         &self.log.shared
+    }
+
+    /// The game's application arguments: the profile's, then the debug-overlay list.
+    fn app_arguments(&self) -> Vec<String> {
+        let mut args = self
+            .profile
+            .as_ref()
+            .map(|p| p.extra_arguments.clone())
+            .unwrap_or_default();
+        args.extend(self.overlay_args.iter().cloned());
+        args
     }
 
     fn note(&self, text: impl AsRef<str>) {
@@ -901,8 +1063,22 @@ impl Worker {
         })
     }
 
-    /// Spawns a child of the launch (refused once Stop came); returns its token and pid.
-    fn spawn(&self, role: &'static str, mut cmd: Command, sink: Sink) -> StepResult<Spawned> {
+    /// Spawns a child of the launch (refused once Stop came); returns its token and pipe readers.
+    fn spawn(&self, role: &'static str, cmd: Command, sink: Sink) -> StepResult<Spawned> {
+        self.spawn_publishing(role, cmd, sink, |_, _| {})
+    }
+
+    /// [`Self::spawn`], then `publish` on the shared state (given the child's pid) before the
+    /// state lock is released. The child's pipe readers log through that lock, so its first output
+    /// line is only seen in the state `publish` set: a launch whose game already printed is never
+    /// still `starting` or without its pid (ADR-11634).
+    fn spawn_publishing(
+        &self,
+        role: &'static str,
+        mut cmd: Command,
+        sink: Sink,
+        publish: impl FnOnce(&mut Inner, u32),
+    ) -> StepResult<Spawned> {
         prepare_child(&mut cmd);
         let mut inner = self.shared().lock();
         if inner.stop {
@@ -944,7 +1120,10 @@ impl Worker {
         let token = inner.next_token;
         inner.next_token += 1;
         inner.children.push(Tracked { token, role, child });
-        Ok(Spawned { token, pid, out, err })
+        publish(&mut inner, pid);
+        drop(inner);
+        self.shared().changed.notify_all();
+        Ok(Spawned { token, out, err })
     }
 
     /// Waits for the child `token` to exit; `None` when Stop took it.
@@ -1006,19 +1185,27 @@ impl Worker {
         }
         match report {
             Err(e) => return Err(self.fail(codes::BUILD_FAILED, format!("the cook failed: {e}"))),
-            Ok(report) if !report.errors.is_empty() => {
+            Ok(report) => {
+                let mut fatal = 0usize;
                 for (path, error) in &report.errors {
-                    self.note(format!("cook error in {path}: {error}"));
+                    if is_benign_cook_error(error) {
+                        self.note(format!("skip {path}: {error} (not a cookable asset)"));
+                    } else {
+                        fatal += 1;
+                        self.note(format!("cook error in {path}: {error}"));
+                    }
                 }
-                return Err(self.fail(
-                    codes::BUILD_FAILED,
-                    format!("the cook failed with {} errors", report.errors.len()),
+                if fatal > 0 {
+                    return Err(self.fail(
+                        codes::BUILD_FAILED,
+                        format!("the cook failed with {fatal} errors"),
+                    ));
+                }
+                self.note(format!(
+                    "cooked {} assets ({} unchanged) in {} ms",
+                    report.cooked, report.skipped, report.elapsed_ms
                 ));
             }
-            Ok(report) => self.note(format!(
-                "cooked {} assets ({} unchanged) in {} ms",
-                report.cooked, report.skipped, report.elapsed_ms
-            )),
         }
 
         Ok(())
@@ -1026,16 +1213,33 @@ impl Worker {
 
     fn run_standalone(&self) -> StepResult<()> {
         if self.profile.as_ref().is_some_and(|p| p.package) {
-            return self.run_packaged_standalone();
-        }
-        if self.profile.as_ref().is_none_or(|p| p.cook != "skip") {
+            let profile = self
+                .profile
+                .as_ref()
+                .ok_or_else(|| self.fail(codes::PROFILE_INVALID, "No profile"))?;
+            if profile.cook == "full" {
+                self.cook(regia_asset_pipeline::host_platform(), false)?;
+            }
+        } else if self.profile.as_ref().is_none_or(|p| p.cook != "skip") {
             self.cook(
                 regia_asset_pipeline::host_platform(),
                 self.profile.as_ref().is_none_or(|p| p.cook != "full"),
             )?;
         }
+        let built = self.build_standalone(true)?;
+        self.run_game(built)
+    }
 
-        self.enter(LaunchState::Building, "cargo build")?;
+    /// Builds the standalone game: the profile's package, else `cargo build` of the launcher.
+    /// Returns the executable and its working directory. `first`: the launch's own build (it
+    /// enters the build step); a code reload builds inside the running launch.
+    fn build_standalone(&self, first: bool) -> StepResult<(PathBuf, PathBuf)> {
+        if self.profile.as_ref().is_some_and(|p| p.package) {
+            return self.package_standalone(first);
+        }
+        if first {
+            self.enter(LaunchState::Building, "cargo build")?;
+        }
         let package = launcher_package(&self.project).map_err(|e| self.fail(codes::BUILD_FAILED, e))?;
         let manifest = if self.project.join("Cargo.toml").is_file() {
             self.project.join("Cargo.toml")
@@ -1072,85 +1276,19 @@ impl Worker {
             ));
         };
         self.shared().lock().artifact = Some(exe.clone());
-
-        self.run_game(&exe, &self.project)
+        Ok((exe, self.project.clone()))
     }
 
-    fn run_game(&self, exe: &Path, cwd: &Path) -> StepResult<()> {
-        self.enter(LaunchState::Starting, "run")?;
-        let mut cmd = self.tools.command(exe);
-        cmd.current_dir(cwd).env("REGIA_ASSET_WATCH", "0");
-        if let Some(profile) = &self.profile {
-            cmd.args(&profile.extra_arguments);
-        }
-        // The game's own agent directory: the editor's remote Outliner and Inspector reach it there
-        // (ADR-7833), apart from the editor's endpoint.
-        cmd.env("REGIA_AGENT_DIR", agent_dir_in(&self.project, self.log.id));
-        // The game advertises its agent endpoint in the launch's own directory, never over the
-        // editor's (`<project>/.regia/agent`); the asset pusher connects there (ADR-7836).
-        if let Some(dir) = &self.agent_dir {
-            cmd.env("REGIA_AGENT_DIR", dir);
-        }
-        if let Some(level) = &self.level {
-            cmd.env("REGIA_START_LEVEL", level);
-        } else {
-            cmd.env_remove("REGIA_START_LEVEL");
-        }
-        let Spawned { token, pid, .. } = match self.spawn("game", cmd, Sink::Log) {
-            Err(Halt::Failed(e)) => {
-                return Err(Halt::Failed(LaunchError {
-                    code: codes::START_FAILED,
-                    ..e
-                }));
-            }
-            other => other?,
-        };
-        self.note(format!("{} started, pid {pid}", exe.display()));
-        {
-            let mut inner = self.shared().lock();
-            inner.pid = Some(pid);
-        }
-        self.enter_running("game")?;
-        self.finish(token, "the game")
-    }
-
-    fn enter_running(&self, step: &str) -> StepResult<()> {
-        let mut inner = self.shared().lock();
-        if inner.stop {
-            return Err(Halt::Stopped);
-        }
-        inner.state = LaunchState::Running;
-        inner.step = step.to_owned();
-        drop(inner);
-        self.shared().changed.notify_all();
-        Ok(())
-    }
-
-    /// Waits for the long-running child and records how it ended.
-    fn finish(&self, token: u64, what: &str) -> StepResult<()> {
-        let Some(status) = self.wait(token) else {
-            return Err(Halt::Stopped);
-        };
-        self.note(format!("{what} exited with {status}"));
-        let mut inner = self.shared().lock();
-        if !inner.stop {
-            inner.state = LaunchState::Exited;
-            inner.exit_code = status.code();
-        }
-        drop(inner);
-        self.shared().changed.notify_all();
-        Ok(())
-    }
-
-    fn run_packaged_standalone(&self) -> StepResult<()> {
+    /// The profile's desktop package (`regia package --format dir`); returns the packaged binary
+    /// and the package directory.
+    fn package_standalone(&self, first: bool) -> StepResult<(PathBuf, PathBuf)> {
         let profile = self
             .profile
             .as_ref()
             .ok_or_else(|| self.fail(codes::PROFILE_INVALID, "No profile"))?;
-        if profile.cook == "full" {
-            self.cook(regia_asset_pipeline::host_platform(), false)?;
+        if first {
+            self.enter(LaunchState::Building, "package")?;
         }
-        self.enter(LaunchState::Building, "package")?;
         let mut cmd = self.tools.command(self.tools.cli_program());
         cmd.args([
             "package",
@@ -1172,7 +1310,378 @@ impl Worker {
         let binary =
             packaged_binary(&self.project, &artifact).map_err(|e| self.fail(codes::BUILD_FAILED, e))?;
         self.shared().lock().artifact = Some(artifact.clone());
-        self.run_game(&binary, &artifact)
+        Ok((binary, artifact))
+    }
+
+    /// Runs the standalone game until it exits, carrying out the code reloads asked of it.
+    fn run_game(&self, built: (PathBuf, PathBuf)) -> StepResult<()> {
+        let mut current = built;
+        let token = self.start_game(&current.0, &current.1, true)?;
+        self.serve(token, "the game", |worker, token| {
+            worker.reload_standalone(token, &mut current)
+        })
+    }
+
+    /// Starts the game executable `exe` in `cwd`; returns its child token. `first`: the launch's
+    /// own start (it enters the run step); a code reload restarts inside the running launch.
+    fn start_game(&self, exe: &Path, cwd: &Path, first: bool) -> StepResult<u64> {
+        if first {
+            self.enter(LaunchState::Starting, "run")?;
+        }
+        let mut cmd = self.tools.command(exe);
+        cmd.current_dir(cwd).env("REGIA_ASSET_WATCH", "0");
+        cmd.args(self.app_arguments());
+        // The game's own agent directory: the editor's remote Outliner and Inspector reach it there
+        // (ADR-7833), apart from the editor's endpoint.
+        cmd.env("REGIA_AGENT_DIR", agent_dir_in(&self.project, self.log.id));
+        // The game advertises its agent endpoint in the launch's own directory, never over the
+        // editor's (`<project>/.regia/agent`); the asset pusher connects there (ADR-7836).
+        if let Some(dir) = &self.agent_dir {
+            cmd.env("REGIA_AGENT_DIR", dir);
+        }
+        if let Some(level) = &self.level {
+            cmd.env("REGIA_START_LEVEL", level);
+        } else {
+            cmd.env_remove("REGIA_START_LEVEL");
+        }
+        // The pid, the "started" line and Running are published before the game's first line.
+        let spawned = self.spawn_publishing("game", cmd, Sink::Log, |inner, pid| {
+            inner.pid = Some(pid);
+            self.log
+                .record(inner, &format!("{} started, pid {pid}", exe.display()));
+            Self::running(inner, "game");
+        });
+        match spawned {
+            Ok(Spawned { token, .. }) => Ok(token),
+            Err(Halt::Failed(e)) => Err(Halt::Failed(LaunchError {
+                code: codes::START_FAILED,
+                ..e
+            })),
+            Err(Halt::Stopped) => Err(Halt::Stopped),
+        }
+    }
+
+    /// Marks the launch Running at `step`; the caller holds the lock (and has checked Stop).
+    fn running(inner: &mut Inner, step: &str) {
+        inner.state = LaunchState::Running;
+        inner.step = step.to_owned();
+    }
+
+    /// Records that the long-running child `what` ended with `status`.
+    fn exited(&self, what: &str, status: ExitStatus) {
+        self.note(format!("{what} exited with {status}"));
+        let mut inner = self.shared().lock();
+        if !inner.stop {
+            inner.state = LaunchState::Exited;
+            inner.exit_code = status.code();
+        }
+        drop(inner);
+        self.shared().changed.notify_all();
+    }
+
+    /// Waits for the long-running child `token` until it exits, Stop takes it, or a code reload
+    /// is queued (spec 20 § 7).
+    fn wait_game(&self, token: u64) -> GameWait {
+        let mut inner = self.shared().lock();
+        loop {
+            let Some(pos) = inner.children.iter().position(|t| t.token == token) else {
+                return GameWait::Stopped;
+            };
+            match inner.children[pos].child.try_wait() {
+                Ok(Some(status)) => {
+                    inner.children.remove(pos);
+                    return GameWait::Exited(status);
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    let mut tracked = inner.children.remove(pos);
+                    tracing::warn!(target: LOG_TARGET, "launch: cannot wait for {}: {e}", tracked.role);
+                    kill_tree(&mut tracked.child);
+                    let _ = tracked.child.wait();
+                    return GameWait::Stopped;
+                }
+            }
+            if inner.code_reload.phase == CodeReloadPhase::Queued && !inner.stop {
+                return GameWait::Reload;
+            }
+            inner = match self.shared().changed.wait_timeout(inner, POLL) {
+                Ok((guard, _)) => guard,
+                Err(poisoned) => poisoned.into_inner().0,
+            };
+        }
+    }
+
+    /// Serves the long-running child `token` (`what` in the log): records how it ends, and runs
+    /// `reload` for each queued code reload; `reload` returns the child that replaced it.
+    fn serve(
+        &self,
+        mut token: u64,
+        what: &str,
+        mut reload: impl FnMut(&Self, u64) -> StepResult<ReloadOutcome>,
+    ) -> StepResult<()> {
+        loop {
+            match self.wait_game(token) {
+                GameWait::Stopped => return Err(Halt::Stopped),
+                GameWait::Exited(status) => {
+                    self.exited(what, status);
+                    self.set_reload_phase(CodeReloadPhase::Idle);
+                    return Ok(());
+                }
+                GameWait::Reload => token = self.code_reload(|| reload(self, token))?,
+            }
+        }
+    }
+
+    fn set_reload_phase(&self, phase: CodeReloadPhase) {
+        self.shared().lock().code_reload.phase = phase;
+        self.shared().changed.notify_all();
+    }
+
+    /// One code reload (spec 20 § 7): the counters, the timing and the log lines around `attempt`.
+    /// Returns the token of the game that runs afterwards.
+    fn code_reload(&self, attempt: impl FnOnce() -> StepResult<ReloadOutcome>) -> StepResult<u64> {
+        let started = Instant::now();
+        let n = {
+            let mut inner = self.shared().lock();
+            let reload = &mut inner.code_reload;
+            reload.phase = CodeReloadPhase::Building;
+            reload.carried = None;
+            reload.error = None;
+            reload.ms = None;
+            let n = reload.reloads + reload.failed + 1;
+            inner.step_tail.clear();
+            n
+        };
+        self.shared().changed.notify_all();
+        self.note(format!("code reload {n}: rebuilding"));
+        let result = attempt();
+        let ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        {
+            let mut inner = self.shared().lock();
+            let reload = &mut inner.code_reload;
+            reload.phase = CodeReloadPhase::Idle;
+            reload.ms = Some(ms);
+            match &result {
+                Ok(outcome) => {
+                    reload.carried = outcome.carried;
+                    reload.error.clone_from(&outcome.error);
+                    if outcome.error.is_some() {
+                        reload.failed += 1;
+                    } else {
+                        reload.reloads += 1;
+                    }
+                }
+                Err(Halt::Failed(error)) => {
+                    reload.failed += 1;
+                    reload.error = Some(error.message.clone());
+                }
+                Err(Halt::Stopped) => {}
+            }
+        }
+        self.shared().changed.notify_all();
+        match &result {
+            Ok(ReloadOutcome {
+                error: Some(error), ..
+            }) => {
+                self.note(format!("code reload {n}: failed in {ms} ms: {error}"));
+            }
+            Ok(ReloadOutcome { carried, .. }) => self.note(format!(
+                "code reload {n}: done in {ms} ms ({})",
+                match carried {
+                    Some(true) => "state carried",
+                    _ => "state not carried",
+                }
+            )),
+            Err(_) => {}
+        }
+        result.map(|outcome| outcome.token)
+    }
+
+    /// Standalone code reload (spec 20 § 7, ADR-12506). Normal order: build while the old game
+    /// runs, save, stop, start the new build, restore; a failed build leaves the old game alone.
+    /// `stop_before_rebuild` (Windows: a running executable cannot be overwritten): save, stop,
+    /// build, then start the new build (or the previous one when the build failed) and restore.
+    fn reload_standalone(&self, token: u64, current: &mut (PathBuf, PathBuf)) -> StepResult<ReloadOutcome> {
+        if self.tools.stops_before_rebuild() {
+            self.set_reload_phase(CodeReloadPhase::Saving);
+            let saved = self.save_for_reload();
+            self.stop_game(token)?;
+            self.set_reload_phase(CodeReloadPhase::Building);
+            let error = match self.build_standalone(false) {
+                Ok(built) => {
+                    *current = built;
+                    None
+                }
+                Err(Halt::Failed(e)) => {
+                    self.note(format!(
+                        "code reload: the build failed; restarting {}",
+                        current.0.display()
+                    ));
+                    Some(e.message)
+                }
+                Err(Halt::Stopped) => return Err(Halt::Stopped),
+            };
+            self.set_reload_phase(CodeReloadPhase::Restarting);
+            let token = self.start_game(&current.0, &current.1, false)?;
+            return self.finish_reload(token, saved, error);
+        }
+        match self.build_standalone(false) {
+            Ok(built) => *current = built,
+            Err(Halt::Failed(e)) => {
+                return Ok(ReloadOutcome {
+                    token,
+                    carried: None,
+                    error: Some(e.message),
+                });
+            }
+            Err(Halt::Stopped) => return Err(Halt::Stopped),
+        }
+        self.set_reload_phase(CodeReloadPhase::Saving);
+        let saved = self.save_for_reload();
+        self.stop_game(token)?;
+        let token = self.start_game(&current.0, &current.1, false)?;
+        self.finish_reload(token, saved, None)
+    }
+
+    /// Restores saved state and keeps restore failures in the reload result, without failing the
+    /// launch or discarding an earlier build error.
+    fn finish_reload(
+        &self,
+        token: u64,
+        saved: bool,
+        build_error: Option<String>,
+    ) -> StepResult<ReloadOutcome> {
+        let restore_error = if saved {
+            self.restore_after_reload(token)?
+        } else {
+            None
+        };
+        Ok(ReloadOutcome {
+            token,
+            carried: Some(saved && restore_error.is_none()),
+            error: build_error.or(restore_error),
+        })
+    }
+
+    /// Saves the running game's state to the code-reload slot through its agent; `false` when the
+    /// game has no reachable agent or no save support (it then restarts without its state).
+    fn save_for_reload(&self) -> bool {
+        let Some(dir) = &self.agent_dir else {
+            return false;
+        };
+        let connector = self.connector.clone().unwrap_or_else(default_push_connector);
+        let slot = regia_framework::save_game::CODE_RELOAD_SLOT;
+        match connector(dir).and_then(|mut client| client.call("save.save", json!({ "slot": slot }))) {
+            Ok(_) => {
+                self.note(format!("code reload: game state saved to slot {slot}"));
+                true
+            }
+            Err(error) => {
+                self.note(format!(
+                    "code reload: the game's state is not carried (save.save: {error})"
+                ));
+                false
+            }
+        }
+    }
+
+    /// Stops the long-running child `token` (the standalone game, or Android's logcat) with its
+    /// process tree, and removes the stale agent endpoint it advertised.
+    fn stop_game(&self, token: u64) -> StepResult<()> {
+        self.set_reload_phase(CodeReloadPhase::Restarting);
+        let tracked = {
+            let mut inner = self.shared().lock();
+            if inner.stop {
+                return Err(Halt::Stopped);
+            }
+            let pos = inner.children.iter().position(|t| t.token == token);
+            pos.map(|pos| inner.children.remove(pos))
+        };
+        let Some(mut tracked) = tracked else {
+            return Err(Halt::Stopped);
+        };
+        #[cfg(unix)]
+        let pgid = tracked.child.id();
+        kill_tree(&mut tracked.child);
+        // As Stop does: sample the group while the leader is unreaped, then reap it (ADR-11634).
+        #[cfg(unix)]
+        wait_group_gone(pgid);
+        let status = tracked.child.wait();
+        self.note(format!(
+            "code reload: {} stopped{}",
+            tracked.role,
+            status.map(|s| format!(" ({s})")).unwrap_or_default()
+        ));
+        if let Some(dir) = &self.agent_dir {
+            regia_agent::endpoint::remove(dir);
+        }
+        Ok(())
+    }
+
+    /// Whether the long-running child `token` has exited (it stays tracked for [`Self::serve`]).
+    fn child_exited(&self, token: u64) -> bool {
+        let mut inner = self.shared().lock();
+        inner
+            .children
+            .iter_mut()
+            .find(|t| t.token == token)
+            .is_none_or(|t| !matches!(t.child.try_wait(), Ok(None)))
+    }
+
+    /// Loads the code-reload slot into the restarted game `token` once its agent answers, then
+    /// deletes the slot. Returns an error message when the game never answers or the load fails.
+    fn restore_after_reload(&self, token: u64) -> StepResult<Option<String>> {
+        self.set_reload_phase(CodeReloadPhase::Restoring);
+        let Some(dir) = &self.agent_dir else {
+            return Ok(Some("the restarted game has no agent directory".to_owned()));
+        };
+        let connector = self.connector.clone().unwrap_or_else(default_push_connector);
+        let slot = regia_framework::save_game::CODE_RELOAD_SLOT;
+        let deadline = Instant::now() + RESTORE_TIMEOUT;
+        loop {
+            if self.shared().lock().stop {
+                return Err(Halt::Stopped);
+            }
+            if self.child_exited(token) {
+                let error = "the restarted game exited before its state was restored".to_owned();
+                self.note(format!("code reload: {error}"));
+                return Ok(Some(error));
+            }
+            match connector(dir) {
+                Ok(mut client) => {
+                    return Ok(match client.call("save.load", json!({ "slot": slot })) {
+                        Ok(_) => {
+                            if let Err(error) = client.call("save.delete", json!({ "slot": slot })) {
+                                self.note(format!("code reload: save.delete {slot}: {error}"));
+                            }
+                            self.note("code reload: game state restored");
+                            None
+                        }
+                        Err(error) => {
+                            let error = format!("state not restored (save.load: {error})");
+                            self.note(format!("code reload: {error}"));
+                            Some(error)
+                        }
+                    });
+                }
+                Err(error) => {
+                    if Instant::now() >= deadline {
+                        let error = format!("state not restored, the game's agent did not answer: {error}");
+                        self.note(format!("code reload: {error}"));
+                        return Ok(Some(error));
+                    }
+                    let inner = self.shared().lock();
+                    if inner.stop {
+                        return Err(Halt::Stopped);
+                    }
+                    drop(
+                        self.shared()
+                            .changed
+                            .wait_timeout(inner, Duration::from_millis(100)),
+                    );
+                }
+            }
+        }
     }
 
     fn run_android(&self) -> StepResult<()> {
@@ -1182,10 +1691,44 @@ impl Worker {
                 "no device was chosen",
             )));
         };
-        if self.profile.as_ref().is_some_and(|p| p.cook == "full") {
-            self.cook("android", false)?;
+        let reuse = self.profile.as_ref().is_some_and(|p| !p.package);
+        if reuse {
+            if self.profile.as_ref().is_none_or(|p| p.cook != "skip") {
+                self.cook("android", self.profile.as_ref().is_none_or(|p| p.cook != "full"))?;
+            }
+        } else {
+            if self.profile.as_ref().is_some_and(|p| p.cook == "full") {
+                self.cook("android", false)?;
+            }
+            let apk = self.package_apk(adb, device, true)?;
+            self.install_apk(adb, device, &apk, true)?;
         }
-        self.enter(LaunchState::Building, "package")?;
+        let remote_assets = if reuse {
+            Some(self.open_cache(adb, device)?)
+        } else {
+            None
+        };
+        let token = self.start_app(adb, device, app_id, remote_assets, true)?;
+        let finished = self.serve(token, "logcat", |worker, token| {
+            worker.reload_android(token, adb, device, app_id)
+        });
+        // The app ended on its own: its forward goes with it. After Stop (`Err`), Stop removes it
+        // before it returns, so the worker leaves it alone.
+        if finished.is_ok() {
+            let forward = self.shared().lock().forward.take();
+            if let Some(host_port) = forward {
+                remove_forward(&self.tools, adb, device, host_port);
+            }
+        }
+        finished
+    }
+
+    /// Packages the APK (`regia package --platform android`) for the device's ABI. `first`: the
+    /// launch's own package step; a code reload packages inside the running launch.
+    fn package_apk(&self, adb: &Path, device: &str, first: bool) -> StepResult<PathBuf> {
+        if first {
+            self.enter(LaunchState::Building, "package")?;
+        }
         // Build only the device's ABI when the manifest lists it (as `regia install-android` does).
         let abi = run_short(
             {
@@ -1230,10 +1773,16 @@ impl Worker {
             }
         };
         self.shared().lock().artifact = Some(apk.clone());
+        Ok(apk)
+    }
 
-        self.enter(LaunchState::Installing, "install")?;
+    /// `adb install -r` of `apk`. `first`: the launch's own install step.
+    fn install_apk(&self, adb: &Path, device: &str, apk: &Path, first: bool) -> StepResult<()> {
+        if first {
+            self.enter(LaunchState::Installing, "install")?;
+        }
         let mut cmd = self.tools.adb(adb, device);
-        cmd.arg("install").arg("-r").arg(&apk);
+        cmd.arg("install").arg("-r").arg(apk);
         let installed = self.run("adb install", cmd, Sink::LogAndCollect)?;
         if !installed.status.success() || installed.stdout.iter().any(|l| l.contains("Failure")) {
             return Err(self.fail(
@@ -1241,8 +1790,23 @@ impl Worker {
                 format!("adb install failed ({})", installed.status),
             ));
         }
+        Ok(())
+    }
 
-        self.enter(LaunchState::Starting, "start")?;
+    /// Starts the installed app with the launch's agent transport and follows it with logcat;
+    /// returns logcat's child token. `first`: the launch's own start step.
+    fn start_app(
+        &self,
+        adb: &Path,
+        device: &str,
+        app_id: &AndroidAppId,
+        remote_assets: Option<regia_framework::dev_launch::DevAgent>,
+        first: bool,
+    ) -> StepResult<u64> {
+        let reuse = remote_assets.is_some();
+        if first {
+            self.enter(LaunchState::Starting, "start")?;
+        }
         let component = format!("{app_id}/.{ANDROID_ACTIVITY}");
         // ADR-10244: the agent port moves off a port something on the device already listens on.
         let transport = self.free_transport(adb, device)?;
@@ -1250,12 +1814,9 @@ impl Worker {
         // extra (ADR-8472); a launch without any sends the plain `am start`.
         let options = regia_framework::dev_launch::DevLaunch {
             start_level: self.profile.as_ref().and_then(|p| p.start_level.clone()),
-            args: self
-                .profile
-                .as_ref()
-                .map(|p| p.extra_arguments.clone())
-                .unwrap_or_default(),
+            args: self.app_arguments(),
             agent: transport.clone(),
+            remote_assets,
         };
         let am_start = crate::device_transport::am_start_args(&component, &options)
             .map_err(|e| self.fail(codes::PROFILE_INVALID, format!("launch options: {e}")))?;
@@ -1283,24 +1844,190 @@ impl Worker {
             }
             drop(self.shared().changed.wait_timeout(inner, POLL * 8));
         };
-        self.shared().lock().pid = Some(pid);
-        self.note(format!("{app_id} running on {device} as pid {pid}"));
-        self.open_transport(adb, device, app_id, pid, transport.as_ref())?;
+        let transport_note = self.open_transport(adb, device, app_id, pid, transport.as_ref())?;
+        if reuse {
+            self.confirm_remote_cache()?;
+        }
 
         let mut cmd = self.tools.adb(adb, device);
         cmd.args(["logcat", "--pid", &pid.to_string()]);
-        let Spawned { token, .. } = self.spawn("logcat", cmd, Sink::Log)?;
-        self.enter_running("logcat")?;
-        let finished = self.finish(token, "logcat");
-        // The app ended on its own: its forward goes with it. After Stop (`Err`), Stop removes it
-        // before it returns, so the worker leaves it alone.
-        if finished.is_ok() {
-            let forward = self.shared().lock().forward.take();
-            if let Some(host_port) = forward {
-                remove_forward(&self.tools, adb, device, host_port);
+        // Pid, the running/transport lines, agent visibility and Running are published together
+        // before logcat's first line (ADR-11634).
+        let Spawned { token, .. } = self.spawn_publishing("logcat", cmd, Sink::Log, |inner, _| {
+            inner.pid = Some(pid);
+            self.log
+                .record(inner, &format!("{app_id} running on {device} as pid {pid}"));
+            if let Some(note) = &transport_note {
+                self.log.record(inner, note);
+            }
+            Self::running(inner, "logcat");
+        })?;
+        Ok(token)
+    }
+
+    /// Android code reload (spec 20 § 7): package the new APK while the app runs (a failure
+    /// leaves it alone), save, force-stop, remove the old forward, install over it, start it with
+    /// the launch's agent token on a fresh port probe and forward, then restore.
+    fn reload_android(
+        &self,
+        token: u64,
+        adb: &Path,
+        device: &str,
+        app_id: &AndroidAppId,
+    ) -> StepResult<ReloadOutcome> {
+        let apk = match self.package_apk(adb, device, false) {
+            Ok(apk) => apk,
+            Err(Halt::Failed(e)) => {
+                return Ok(ReloadOutcome {
+                    token,
+                    carried: None,
+                    error: Some(e.message),
+                });
+            }
+            Err(Halt::Stopped) => return Err(Halt::Stopped),
+        };
+        self.set_reload_phase(CodeReloadPhase::Saving);
+        let saved = self.save_for_reload();
+        self.stop_game(token)?;
+        let mut cmd = self.tools.adb(adb, device);
+        cmd.args(["shell", "am", "force-stop", app_id.as_str()]);
+        self.run("am force-stop", cmd, Sink::Log)?;
+        let forward = self.shared().lock().forward.take();
+        if let Some(host_port) = forward {
+            remove_forward(&self.tools, adb, device, host_port);
+        }
+        self.install_apk(adb, device, &apk, false)?;
+        let token = self.start_app(adb, device, app_id, None, false)?;
+        self.finish_reload(token, saved, None)
+    }
+
+    fn confirm_remote_cache(&self) -> StepResult<()> {
+        let Some(dir) = &self.agent_dir else {
+            return Err(self.fail(codes::START_FAILED, "a reused dev APK needs an agent transport"));
+        };
+        let connector = self.connector.clone().unwrap_or_else(default_push_connector);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            if self.shared().lock().stop {
+                return Err(Halt::Stopped);
+            }
+            let answer =
+                connector(dir).and_then(|mut client| client.call("assets.list", json!({ "limit": 1 })));
+            match answer {
+                Ok(answer) if answer["dev_source"] == "remote" => {
+                    self.note("dev assets: runtime confirmed the host-served cache");
+                    return Ok(());
+                }
+                Ok(_) => return Err(self.fail(
+                    codes::START_FAILED,
+                    "the installed APK did not confirm host-served assets; install a dev --no-content APK",
+                )),
+                Err(error) => {
+                    if Instant::now() >= deadline {
+                        return Err(self.fail(codes::START_FAILED, format!(
+                            "the installed APK did not confirm host-served assets; install a dev --no-content APK: {error}")));
+                    }
+                    let inner = self.shared().lock();
+                    if inner.stop {
+                        return Err(Halt::Stopped);
+                    }
+                    drop(
+                        self.shared()
+                            .changed
+                            .wait_timeout(inner, Duration::from_millis(250)),
+                    );
+                }
             }
         }
-        finished
+    }
+
+    fn open_cache(&self, adb: &Path, device: &str) -> StepResult<regia_framework::dev_launch::DevAgent> {
+        let token = crate::device_transport::new_launch_token();
+        let cache = regia_asset::cooked_cache_dir(&self.project, "android");
+        // The host starts (path lookup, bind and thread; no round trip) and is published under the
+        // state lock: either Stop has already been asked and no host exists, or Stop finds and
+        // closes it before it returns. A worker-local host would outlive Stop until the worker
+        // noticed.
+        let started = {
+            let mut inner = self.shared().lock();
+            if inner.stop {
+                return Err(Halt::Stopped);
+            }
+            regia_asset::dev_source::CacheHost::start(&cache, token.clone()).map(|host| {
+                let remote = host.remote();
+                inner.remote_cache = Some((host, None));
+                remote
+            })
+        };
+        // `fail` reads the state, so the error is built after the lock is released.
+        let remote = started.map_err(|e| self.fail(codes::BUILD_FAILED, format!("dev cache: {e}")))?;
+        // Refuse a missing or malformed manifest before starting an installed app.
+        remote
+            .manifest()
+            .map_err(|e| self.fail(codes::BUILD_FAILED, format!("dev cache manifest: {e}")))?;
+        let host_port = remote.port();
+        let before = self
+            .reverse_ports(adb, device, host_port)
+            .map_err(|e| self.fail(codes::START_FAILED, format!("dev cache mappings: {e}")))?;
+        if self.shared().lock().stop {
+            return Err(Halt::Stopped);
+        }
+        let mut cmd = self.tools.adb(adb, device);
+        cmd.args(["reverse", "tcp:0", &format!("tcp:{host_port}")]);
+        let reversed = match self.run("adb reverse", cmd, Sink::Collect) {
+            Ok(output) => output,
+            Err(error) => {
+                self.remove_new_reverse_ports(adb, device, host_port, &before);
+                return Err(error);
+            }
+        };
+        let port = crate::device_transport::parse_forward_port(&reversed.stdout.join("\n"))
+            .filter(|_| reversed.status.success());
+        let Some(port) = port else {
+            self.remove_new_reverse_ports(adb, device, host_port, &before);
+            return Err(self.fail(codes::START_FAILED, "adb reverse did not return a device port"));
+        };
+        let mut inner = self.shared().lock();
+        let mut recorded = false;
+        if !inner.stop
+            && let Some((_, mapped)) = inner.remote_cache.as_mut()
+        {
+            *mapped = Some(port);
+            recorded = true;
+        }
+        drop(inner);
+        if !recorded {
+            // Stop took (and closed) the host first; the new mapping is still this worker's.
+            remove_reverse(&self.tools, adb, device, port);
+            return Err(Halt::Stopped);
+        }
+        self.note("dev assets: loopback cooked-cache host connected through adb reverse");
+        Ok(regia_framework::dev_launch::DevAgent {
+            port,
+            token,
+            host: None,
+        })
+    }
+
+    fn reverse_ports(&self, adb: &Path, device: &str, host_port: u16) -> Result<Vec<u16>, String> {
+        let mut cmd = self.tools.adb(adb, device);
+        cmd.args(["reverse", "--list"]);
+        let (status, output, error) = run_short(cmd, SHORT_CALL).map_err(|e| e.to_string())?;
+        if !status.is_some_and(|status| status.success()) {
+            return Err(format!("adb reverse --list failed: {error}"));
+        }
+        Ok(reverse_ports_for_host(&output, host_port))
+    }
+
+    fn remove_new_reverse_ports(&self, adb: &Path, device: &str, host_port: u16, before: &[u16]) {
+        match self.reverse_ports(adb, device, host_port) {
+            Ok(after) => {
+                for port in after.into_iter().filter(|port| !before.contains(port)) {
+                    remove_reverse(&self.tools, adb, device, port);
+                }
+            }
+            Err(error) => self.note(format!("cannot inspect the canceled dev cache mapping: {error}")),
+        }
     }
 
     /// ADR-10244 (KI-PL-008): the launch's agent transport with its device port moved to the first
@@ -1348,8 +2075,10 @@ impl Worker {
     }
 
     /// ADR-8472: forwards a host loopback port to the device game's agent port and writes the host
-    /// endpoint into the launch's agent directory, so the asset pusher and the remote panels reach
-    /// the device. A failure is logged and the launch goes on without the transport.
+    /// endpoint into the launch's agent directory, so `confirm_remote_cache`, the asset pusher and
+    /// the remote panels reach the device. Returns the `agent transport:` log line for the caller
+    /// to publish atomically with `Running` (ADR-11634). A failure is logged and the launch goes
+    /// on without the transport.
     fn open_transport(
         &self,
         adb: &Path,
@@ -1357,9 +2086,9 @@ impl Worker {
         app_id: &AndroidAppId,
         pid: u32,
         transport: Option<&regia_framework::dev_launch::DevAgent>,
-    ) -> StepResult<()> {
+    ) -> StepResult<Option<String>> {
         let (Some(transport), Some(dir)) = (transport, &self.agent_dir) else {
-            return Ok(());
+            return Ok(None);
         };
         let mut cmd = self.tools.adb(adb, device);
         cmd.args(crate::device_transport::forward_args(transport.port));
@@ -1371,9 +2100,17 @@ impl Worker {
                 "agent transport not opened: adb forward tcp:0 tcp:{} failed ({}); no asset push or remote panels for this launch",
                 transport.port, forwarded.status
             ));
-            return Ok(());
+            return Ok(None);
         };
-        self.shared().lock().forward = Some(host_port);
+        {
+            let mut inner = self.shared().lock();
+            if inner.stop {
+                drop(inner);
+                remove_forward(&self.tools, adb, device, host_port);
+                return Err(Halt::Stopped);
+            }
+            inner.forward = Some(host_port);
+        }
         match crate::device_transport::write_host_endpoint(
             dir,
             host_port,
@@ -1381,10 +2118,10 @@ impl Worker {
             app_id.as_str(),
             &transport.token,
         ) {
-            Ok(()) => self.note(format!(
+            Ok(()) => Ok(Some(format!(
                 "agent transport: 127.0.0.1:{host_port} -> {device} port {} (asset push and remote panels)",
                 transport.port
-            )),
+            ))),
             Err(e) => {
                 // An endpoint nobody can find is no transport: drop the recorded forward (status
                 // `agent`/`transport`, the `device` remote source) and remove it from adb. Stop
@@ -1397,9 +2134,9 @@ impl Worker {
                 if let Some(host_port) = forward {
                     remove_forward(&self.tools, adb, device, host_port);
                 }
+                Ok(None)
             }
         }
-        Ok(())
     }
 
     fn run_target(&self, target: LaunchTarget) {
@@ -1410,9 +2147,29 @@ impl Worker {
             LaunchTarget::IosSimulator => self.run_ios(true),
             LaunchTarget::IosDevice => self.run_ios(false),
         };
+        if let (Some(adb), Some(device)) = (&self.adb, &self.device) {
+            if matches!(&result, Err(Halt::Failed(_))) {
+                if self.profile.as_ref().is_some_and(|p| !p.package)
+                    && self.shared().lock().app_started
+                    && let Some(app_id) = &self.app_id
+                {
+                    let mut cmd = self.tools.adb(adb, device);
+                    cmd.args(["shell", "am", "force-stop", app_id.as_str()]);
+                    if let Err(error) = run_short(cmd, SHORT_CALL) {
+                        self.note(format!("cannot stop the refused dev launch: {error}"));
+                    }
+                }
+                let forward = self.shared().lock().forward.take();
+                if let Some(port) = forward {
+                    remove_forward(&self.tools, adb, device, port);
+                }
+            }
+            close_cache(self.shared(), &self.tools, adb, device);
+        }
         if let Err(Halt::Failed(error)) = result {
             self.note(format!("{}: {}", error.code, error.message));
             let mut inner = self.shared().lock();
+            inner.code_reload.phase = CodeReloadPhase::Idle;
             if !inner.stop {
                 inner.state = LaunchState::Failed;
                 inner.error = Some(error);
@@ -1428,16 +2185,30 @@ fn validate_profile_launch(profile: &crate::launch_profiles::LaunchProfile) -> R
     profile
         .validate()
         .map_err(|e| LaunchError::new(codes::PROFILE_INVALID, e))?;
-    // The start level and arguments reach the device in the launch intent's extra (ADR-8472). A
-    // package-off launch would start whatever APK the device has, which may not hold the project's
-    // current content: refused until the fast-iterate dev APK (P-300) defines what it reuses.
-    if profile.target == "android" && !profile.package {
+    // Reusing an installed APK requires the dev-only remote-cache intent (ADR-11360).
+    // Shipping apps ignore that intent, so their package-off profiles stay refused.
+    if profile.target == "android" && !profile.package && profile.build_profile != "dev" {
         return Err(LaunchError::new(
             codes::PROFILE_UNSUPPORTED,
-            "Android launches always package and install the APK: set package to true (a package-off launch needs the fast-iterate dev APK, not built yet; ADR-8472)",
+            "Package-off Android launches require build_profile dev and an installed --no-content dev APK",
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn parity_16_p342() {
+    let profile = crate::launch_profiles::LaunchProfile {
+        target: "android".into(),
+        build_profile: "dev".into(),
+        package: false,
+        ..Default::default()
+    };
+    assert!(
+        validate_profile_launch(&profile).is_ok(),
+        "a dev profile can reuse its content-less APK"
+    );
 }
 
 // Mirrors the existing project build-profile interpretation, using only the project's manifest.
@@ -1663,6 +2434,8 @@ pub struct Launcher {
     pub tools: LaunchTools,
     next_id: u32,
     current: Option<Run>,
+    /// In-flight stop worker started by the UI launch bar so stopping never blocks the egui frame.
+    stopping: Option<std::thread::JoinHandle<()>>,
     /// The launch bar's choices and device list.
     ui: LaunchBar,
     /// How the asset pusher reaches a launched game (default: the agent endpoint the game wrote in
@@ -1671,6 +2444,93 @@ pub struct Launcher {
     /// How an Android launch's pusher cooks for the device before a push (default: an incremental
     /// `android` cook of the project). Tests replace it.
     pub push_cooker: Option<PushCooker>,
+}
+
+/// Owned teardown work for one launch Stop, runnable inline (`Launcher::stop`) or on a worker
+/// thread (`Launcher::request_stop`, so the launch bar click handler never stalls the egui frame).
+struct StopWork {
+    id: u32,
+    target: LaunchTarget,
+    adb: Option<PathBuf>,
+    device: Option<String>,
+    app_id: Option<AndroidAppId>,
+    shared: Arc<Shared>,
+    tools: LaunchTools,
+    children: Vec<Tracked>,
+    app_started: bool,
+    level_copy: Option<PathBuf>,
+    agent_dir: Option<PathBuf>,
+}
+
+fn finish_stop(work: StopWork) {
+    // Only an app this launch started is force-stopped: during the build or the install an app
+    // with the id on the device is an earlier install's (ADR-7548).
+    if let (LaunchTarget::Android, true, Some(adb), Some(device), Some(app_id)) = (
+        work.target,
+        work.app_started,
+        &work.adb,
+        &work.device,
+        &work.app_id,
+    ) {
+        let mut cmd = work.tools.adb(adb, device);
+        cmd.args(["shell", "am", "force-stop", app_id.as_str()]);
+        if let Err(e) = run_short(cmd, SHORT_CALL) {
+            tracing::warn!(target: LOG_TARGET, "launch: force-stop of {app_id}: {e}");
+        }
+    }
+    // ADR-10926: an iOS app this launch started is terminated with xcrun.
+    if work.target.is_ios()
+        && work.app_started
+        && let Some(udid) = &work.device
+    {
+        let app = work.shared.lock().ios.app.clone();
+        if let Some(app) = app {
+            work.tools
+                .terminate_ios_app(work.target == LaunchTarget::IosSimulator, udid, &app);
+        }
+    }
+    // ADR-8472: the device game's forward goes with the launch.
+    let forward = work.shared.lock().forward.take();
+    if let (Some(host_port), Some(adb), Some(device)) = (forward, &work.adb, &work.device) {
+        remove_forward(&work.tools, adb, device, host_port);
+    }
+    if let (Some(adb), Some(device)) = (&work.adb, &work.device) {
+        close_cache(&work.shared, &work.tools, adb, device);
+    }
+    // Windows: closing the job ends every child's tree (KILL_ON_JOB_CLOSE).
+    work.shared.lock().group = None;
+    let log = LineLog {
+        id: work.id,
+        shared: Arc::clone(&work.shared),
+    };
+    for mut tracked in work.children {
+        #[cfg(unix)]
+        let pgid = tracked.child.id();
+        kill_tree(&mut tracked.child);
+        // Sample the process group while the leader is still unreaped (ignoring the zombie
+        // leader), so the OS cannot reuse `pgid`, then reap the leader (ADR-11634).
+        #[cfg(unix)]
+        wait_group_gone(pgid);
+        let status = tracked.child.wait();
+        log.line(&format!(
+            "{} stopped by the editor{}",
+            tracked.role,
+            status.map(|s| format!(" ({s})")).unwrap_or_default()
+        ));
+    }
+    {
+        let mut inner = work.shared.lock();
+        inner.state = LaunchState::Stopped;
+        inner.step = "stopped".to_owned();
+        inner.code_reload.phase = CodeReloadPhase::Idle;
+    }
+    work.shared.changed.notify_all();
+    if let Some(copy) = work.level_copy {
+        let _ = std::fs::remove_file(copy);
+    }
+    if let Some(dir) = work.agent_dir {
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }
 
 /// The launch bar's state.
@@ -1746,13 +2606,14 @@ impl Launcher {
     ///
     /// See [`codes`].
     pub fn launch(&mut self, request: LaunchRequest) -> Result<u32, LaunchError> {
-        self.launch_with_profile(request, None)
+        self.launch_with_profile(request, None, &[])
     }
 
     fn launch_with_profile(
         &mut self,
         request: LaunchRequest,
         profile: Option<crate::launch_profiles::LaunchProfile>,
+        overlays: &[regia_framework::launch_overlays::LaunchOverlay],
     ) -> Result<u32, LaunchError> {
         if let Some(profile) = &profile {
             validate_profile_launch(profile)?;
@@ -1841,11 +2702,15 @@ impl Launcher {
                 group: Some(regia_platform::child_bind::ChildGroup::new()),
                 forward: None,
                 ios: ios::IosState::default(),
+                remote_cache: None,
+                code_reload: CodeReloadStatus::default(),
             }),
             changed: Condvar::new(),
+            cache_teardown: Mutex::new(()),
             cancel: AtomicBool::new(false),
         });
         let keeps_level = profile.as_ref().is_some_and(|p| p.start_level.is_some());
+        let profile_package = profile.as_ref().is_none_or(|p| p.package);
         let worker = Worker {
             profile,
             log: LineLog {
@@ -1860,6 +2725,8 @@ impl Launcher {
             adb: adb.clone(),
             agent_dir: agent_dir.clone(),
             transport,
+            connector: self.push_connector.clone(),
+            overlay_args: regia_framework::launch_overlays::launch_args(overlays),
         };
         worker.note(format!(
             "launch {id}: {}{} of {}",
@@ -1901,6 +2768,7 @@ impl Launcher {
                 )
             }),
             agent_dir,
+            reload_refusal: reload_refusal(target, profile_package),
         });
         Ok(id)
     }
@@ -1910,6 +2778,12 @@ impl Launcher {
         if let Some(run) = &mut self.current
             && !run.status().state.is_active()
         {
+            if let Some(handle) = self.stopping.take() {
+                let _ = handle.join();
+            }
+            if let (Some(adb), Some(device)) = (&run.adb, &run.device) {
+                close_cache(&run.shared, &self.tools, adb, device);
+            }
             if let Some(copy) = run.level_copy.take() {
                 let _ = std::fs::remove_file(copy);
             }
@@ -1919,79 +2793,113 @@ impl Launcher {
         }
     }
 
-    /// Stops the current launch: an Android app is force-stopped, every child is killed with its
-    /// process tree and reaped before this returns. `false` when nothing was building or running.
-    pub fn stop(&mut self) -> bool {
-        let Some(run) = &mut self.current else {
-            return false;
-        };
+    fn reap_finished_stop(&mut self) {
+        if self
+            .stopping
+            .as_ref()
+            .is_some_and(std::thread::JoinHandle::is_finished)
+            && let Some(handle) = self.stopping.take()
+        {
+            let _ = handle.join();
+        }
+    }
+
+    fn is_stopping(&self) -> bool {
+        self.current.as_ref().is_some_and(|run| {
+            let inner = run.shared.lock();
+            inner.state.is_active() && inner.stop
+        })
+    }
+
+    fn begin_stop(&mut self) -> Option<StopWork> {
+        let run = self.current.as_mut()?;
         let (children, app_started) = {
             let mut inner = run.shared.lock();
-            if !inner.state.is_active() {
-                drop(inner);
-                self.clear_finished();
-                return false;
+            if !inner.state.is_active() || inner.stop {
+                return None;
             }
             inner.stop = true;
             // The in-process cook has no child to kill: it reads this flag between sources.
             run.shared.cancel.store(true, Ordering::Relaxed);
+            inner.step = "stopping".to_owned();
             (std::mem::take(&mut inner.children), inner.app_started)
         };
-        // Only an app this launch started is force-stopped: during the build or the install an app
-        // with the id on the device is an earlier install's (ADR-7548).
-        if let (LaunchTarget::Android, true, Some(adb), Some(device), Some(app_id)) =
-            (run.target, app_started, &run.adb, &run.device, &run.app_id)
-        {
-            let mut cmd = self.tools.adb(adb, device);
-            cmd.args(["shell", "am", "force-stop", app_id.as_str()]);
-            if let Err(e) = run_short(cmd, SHORT_CALL) {
-                tracing::warn!(target: LOG_TARGET, "launch: force-stop of {app_id}: {e}");
-            }
-        }
-        // ADR-10926: an iOS app this launch started is terminated with xcrun.
-        if run.target.is_ios()
-            && app_started
-            && let Some(udid) = &run.device
-        {
-            let app = run.shared.lock().ios.app.clone();
-            if let Some(app) = app {
-                self.tools
-                    .terminate_ios_app(run.target == LaunchTarget::IosSimulator, udid, &app);
-            }
-        }
-        // ADR-8472: the device game's forward goes with the launch.
-        let forward = run.shared.lock().forward.take();
-        if let (Some(host_port), Some(adb), Some(device)) = (forward, &run.adb, &run.device) {
-            remove_forward(&self.tools, adb, device, host_port);
-        }
-        // Windows: closing the job ends every child's tree (KILL_ON_JOB_CLOSE).
-        run.shared.lock().group = None;
-        let log = LineLog {
-            id: run.id,
-            shared: Arc::clone(&run.shared),
-        };
-        for mut tracked in children {
-            kill_tree(&mut tracked.child);
-            let status = tracked.child.wait();
-            log.line(&format!(
-                "{} stopped by the editor{}",
-                tracked.role,
-                status.map(|s| format!(" ({s})")).unwrap_or_default()
-            ));
-        }
-        {
-            let mut inner = run.shared.lock();
-            inner.state = LaunchState::Stopped;
-            inner.step = "stopped".to_owned();
-        }
         run.shared.changed.notify_all();
-        if let Some(copy) = run.level_copy.take() {
-            let _ = std::fs::remove_file(copy);
+        Some(StopWork {
+            id: run.id,
+            target: run.target,
+            adb: run.adb.clone(),
+            device: run.device.clone(),
+            app_id: run.app_id.clone(),
+            shared: Arc::clone(&run.shared),
+            tools: self.tools.clone(),
+            children,
+            app_started,
+            level_copy: run.level_copy.take(),
+            agent_dir: run.agent_dir.take(),
+        })
+    }
+
+    /// Starts stopping the current launch on a background thread so the UI frame does not block
+    /// on `am force-stop`, adb teardown or process-group exit (ADR-11634). `false` when nothing
+    /// was active or a stop is already in progress.
+    fn request_stop(&mut self) -> bool {
+        self.reap_finished_stop();
+        let Some(work) = self.begin_stop() else {
+            return false;
+        };
+        if let Some(prev) = self.stopping.take() {
+            let _ = prev.join();
         }
-        if let Some(dir) = run.agent_dir.take() {
-            let _ = std::fs::remove_dir_all(dir);
+        let id = work.id;
+        let slot = Arc::new(Mutex::new(Some(work)));
+        let worker_slot = Arc::clone(&slot);
+        match std::thread::Builder::new()
+            .name(format!("launch-{id}-stop"))
+            .spawn(move || {
+                if let Some(work) = worker_slot
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take()
+                {
+                    finish_stop(work);
+                }
+            }) {
+            Ok(handle) => {
+                self.stopping = Some(handle);
+            }
+            Err(e) => {
+                tracing::warn!(target: LOG_TARGET, "launch {id}: cannot start stop thread ({e}); stopping inline");
+                if let Some(work) = slot
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take()
+                {
+                    finish_stop(work);
+                }
+            }
         }
         true
+    }
+
+    /// Stops the current launch: an Android app is force-stopped, every child is killed with its
+    /// process tree and reaped before this returns. `false` when nothing was building or running.
+    pub fn stop(&mut self) -> bool {
+        if let Some(work) = self.begin_stop() {
+            if let Some(prev) = self.stopping.take() {
+                let _ = prev.join();
+            }
+            finish_stop(work);
+            return true;
+        }
+        if let Some(handle) = self.stopping.take() {
+            let was_active = self.active();
+            let _ = handle.join();
+            self.clear_finished();
+            return was_active;
+        }
+        self.clear_finished();
+        false
     }
 
     /// Blocks until `ready` holds for the current launch (re-checked on every line and state
@@ -2017,19 +2925,71 @@ impl Launcher {
         }
     }
 
+    /// Queues a code reload into the running game (spec 20 § 7, ADR-12506): the worker rebuilds,
+    /// saves the game's state to the `code-reload` slot, restarts the game on the new build and
+    /// loads the slot. Follow it with [`LaunchStatus::code_reload`].
+    ///
+    /// # Errors
+    ///
+    /// [`codes::RELOAD_NOT_RUNNING`] when no launched game runs, [`codes::RELOAD_UNSUPPORTED`] for
+    /// a launch that cannot rebuild its code, [`codes::RELOAD_BUSY`] while a reload is queued or
+    /// running.
+    pub fn reload_code(&self) -> Result<(), LaunchError> {
+        let not_running = || {
+            LaunchError::new(
+                codes::RELOAD_NOT_RUNNING,
+                "no launched game is running; start one with editor.launch",
+            )
+        };
+        let Some(run) = &self.current else {
+            return Err(not_running());
+        };
+        let mut inner = run.shared.lock();
+        if inner.state != LaunchState::Running || inner.stop {
+            return Err(not_running());
+        }
+        if let Some(reason) = run.reload_refusal {
+            return Err(LaunchError::new(codes::RELOAD_UNSUPPORTED, reason));
+        }
+        if inner.code_reload.phase != CodeReloadPhase::Idle {
+            return Err(LaunchError::new(
+                codes::RELOAD_BUSY,
+                format!("a code reload is already {}", inner.code_reload.phase.as_str()),
+            ));
+        }
+        inner.code_reload.phase = CodeReloadPhase::Queued;
+        drop(inner);
+        run.shared.changed.notify_all();
+        Ok(())
+    }
+
+    /// Whether the launch bar offers Reload code: a running launch that can rebuild, no reload
+    /// in progress.
+    fn can_reload_code(&self) -> bool {
+        self.current.as_ref().is_some_and(|run| {
+            let inner = run.shared.lock();
+            run.reload_refusal.is_none()
+                && inner.state == LaunchState::Running
+                && !inner.stop
+                && inner.code_reload.phase == CodeReloadPhase::Idle
+        })
+    }
+
     /// The `editor.launch_status` view with the newest `tail` lines.
     #[must_use]
     pub fn status_json(&self, tail: usize) -> Value {
-        let Some(status) = self.status() else {
+        let Some((status, forward)) = self.current.as_ref().map(|run| {
+            let inner = run.shared.lock();
+            (run.snapshot(&inner), Run::visible_forward(&inner))
+        }) else {
             return json!({
                 "id": null, "target": null, "device": null, "state": "idle", "running": false,
                 "step": null, "steps": [], "pid": null, "exit_code": null, "artifact": null, "agent": null,
                 "error": null, "lines": 0, "log_tail": [], "pushed": 0, "push_failed": 0, "push_error": null,
-                "transport": null,
+                "transport": null, "code_reload": null,
             });
         };
         let push = self.push_counts();
-        let forward = self.current.as_ref().and_then(|run| run.shared.lock().forward);
         let skip = status.tail.len().saturating_sub(tail);
         json!({
             "id": status.id,
@@ -2050,7 +3010,23 @@ impl Launcher {
             "push_failed": push.failed,
             "push_error": push.last_error,
             "transport": forward.map(|host_port| json!({ "host_port": host_port })),
+            "code_reload": status.code_reload.to_json(),
         })
+    }
+}
+
+/// Why a launch of `target` cannot reload code (`package`: the launch builds its package; a
+/// package-off Android launch runs the installed APK's code). `None`: it can.
+fn reload_refusal(target: LaunchTarget, package: bool) -> Option<&'static str> {
+    match target {
+        LaunchTarget::Standalone => None,
+        LaunchTarget::Android if package => None,
+        LaunchTarget::Android => Some(
+            "a package-off Android launch runs the installed APK's code; launch with a packaging profile to reload code",
+        ),
+        LaunchTarget::IosSimulator | LaunchTarget::IosDevice => {
+            Some("an iOS launch cannot reload code yet; stop it and launch again")
+        }
     }
 }
 
@@ -2126,6 +3102,7 @@ fn launch_selected(
         None
     };
     let remove_on_error = explicit_level.is_none();
+    let overlays = crate::launch_overlays_ui::selected(world);
     let request = LaunchRequest {
         target,
         device,
@@ -2134,7 +3111,7 @@ fn launch_selected(
     };
     let result = world
         .get_resource_or_insert_with(Launcher::default)
-        .launch_with_profile(request, profile);
+        .launch_with_profile(request, profile, &overlays);
     if result.is_err()
         && remove_on_error
         && let Some(copy) = level
@@ -2147,6 +3124,37 @@ fn launch_selected(
 /// Stops the editor's launch; `false` when none was building or running.
 pub fn stop(world: &mut World) -> bool {
     world.get_resource_mut::<Launcher>().is_some_and(|mut l| l.stop())
+}
+
+/// Queues a code reload into the editor's launched game (spec 20 § 7); see
+/// [`Launcher::reload_code`].
+///
+/// # Errors
+///
+/// [`codes::RELOAD_NOT_RUNNING`], [`codes::RELOAD_UNSUPPORTED`], [`codes::RELOAD_BUSY`].
+pub fn reload_code(world: &mut World) -> Result<(), LaunchError> {
+    world.get_resource::<Launcher>().map_or_else(
+        || {
+            Err(LaunchError::new(
+                codes::RELOAD_NOT_RUNNING,
+                "no launched game is running; start one with editor.launch",
+            ))
+        },
+        Launcher::reload_code,
+    )
+}
+
+/// The launch bar, palette and shortcut's Reload code: queues the reload and returns the note
+/// to show.
+pub fn run_reload_command(world: &mut World) -> String {
+    let note = match reload_code(world) {
+        Ok(()) => "code reload queued".to_owned(),
+        Err(e) => format!("{}: {}", e.code, e.message),
+    };
+    if let Some(mut launcher) = world.get_resource_mut::<Launcher>() {
+        launcher.ui.note.clone_from(&note);
+    }
+    note
 }
 
 // ---------------------------------------------------------------------------
@@ -2167,11 +3175,15 @@ pub fn launch_bar(ui: &mut egui::Ui, world: &mut World) {
         launcher.ui.target = LaunchTarget::parse(&profile.target).unwrap_or_default();
         launcher.ui.device = profile.device.clone();
     }
+    launcher.reap_finished_stop();
     let status = launcher.status();
     let active = status.as_ref().is_some_and(|s| s.state.is_active());
+    let stopping = launcher.is_stopping();
     let mut clicked_launch = false;
     let mut clicked_stop = false;
+    let mut clicked_reload = false;
     let mut clicked_refresh = false;
+    let can_reload = launcher.can_reload_code();
     ui.horizontal(|ui| {
         ui.label(tr!("ed-launch-launch", "Launch:"));
         let bar = &mut launcher.ui;
@@ -2300,9 +3312,30 @@ pub fn launch_bar(ui: &mut egui::Ui, world: &mut World) {
             }
         };
         clicked_launch = crate::agent_parity::action_enabled(ui, !active, action, None).clicked();
-        clicked_stop =
-            crate::agent_parity::action_enabled(ui, active, &crate::agent_parity::LAUNCH_STOP, None)
-                .clicked();
+        clicked_stop = crate::agent_parity::action_enabled(
+            ui,
+            active && !stopping,
+            &crate::agent_parity::LAUNCH_STOP,
+            None,
+        )
+        .clicked();
+        crate::launch_overlays_ui::toggles(ui, world);
+        clicked_reload = crate::agent_parity::action_enabled(
+            ui,
+            can_reload,
+            &crate::agent_parity::LAUNCH_RELOAD_CODE,
+            None,
+        )
+        .clicked();
+        if let Some(status) = &status
+            && status.code_reload.phase != CodeReloadPhase::Idle
+        {
+            ui.label(tr!(
+                "ed-launch-code-reload",
+                "code reload: { $phase }",
+                phase = status.code_reload.phase.as_str()
+            ));
+        }
         if let Some(status) = &status {
             let text = format!(
                 "launch {}: {} {}{}",
@@ -2342,7 +3375,7 @@ pub fn launch_bar(ui: &mut egui::Ui, world: &mut World) {
         }
     });
     let fresh = launcher.ui.handled_frame != Some(frame);
-    if fresh && (clicked_launch || clicked_stop || clicked_refresh) {
+    if fresh && (clicked_launch || clicked_stop || clicked_reload || clicked_refresh) {
         launcher.ui.handled_frame = Some(frame);
     }
     if fresh && clicked_refresh && launcher.ui.target.is_ios() {
@@ -2366,7 +3399,13 @@ pub fn launch_bar(ui: &mut egui::Ui, world: &mut World) {
         };
     }
     if fresh && clicked_stop {
-        launcher.stop();
+        launcher.request_stop();
+    }
+    if fresh && clicked_reload {
+        launcher.ui.note = match launcher.reload_code() {
+            Ok(()) => "code reload queued".to_owned(),
+            Err(e) => format!("{}: {}", e.code, e.message),
+        };
     }
     let request = (fresh && clicked_launch).then(|| (launcher.ui.target, launcher.ui.device.clone()));
     let android = launcher.ui.target == LaunchTarget::Android;
@@ -2447,6 +3486,7 @@ fn editor_launch(world: &mut World, params: &Value) -> Result<Value, RpcError> {
             .and_then(Value::as_u64)
             .map_or(WAIT_BOUND_MS, |ms| ms.min(WAIT_BOUND_MS)),
     );
+    crate::launch_overlays_ui::apply_param(world, params)?;
     if let Some(name) = params.get("profile") {
         let name = name.as_str().ok_or_else(|| {
             LaunchError::new(codes::PROFILE_INVALID, "profile must be a saved profile name").rpc()
@@ -2515,6 +3555,16 @@ fn editor_launch_stop(world: &mut World, _params: &Value) -> Result<Value, RpcEr
     Ok(out)
 }
 
+/// `editor.launch_reload_code`: queues a code reload into the running game (spec 20 § 7).
+fn editor_launch_reload_code(world: &mut World, _params: &Value) -> Result<Value, RpcError> {
+    reload_code(world).map_err(|e| e.rpc())?;
+    let mut out = world.resource::<Launcher>().status_json(20);
+    if let Value::Object(map) = &mut out {
+        map.insert("queued".into(), json!(true));
+    }
+    Ok(out)
+}
+
 /// `editor.launch_devices { target? }`.
 fn editor_launch_devices(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     let target = match params.get("target") {
@@ -2549,7 +3599,8 @@ fn editor_launch_devices(world: &mut World, params: &Value) -> Result<Value, Rpc
 }
 
 const STATUS_RESULT: &str = "{ id, target, device, state, running, step, steps, pid, exit_code, artifact, \
-    agent: string | null, error: { code, message, log_tail } | null, lines, log_tail, pushed, push_failed, push_error, transport: { host_port } | null }";
+    agent: string | null, error: { code, message, log_tail } | null, lines, log_tail, pushed, push_failed, push_error, transport: { host_port } | null, \
+    code_reload: { phase, reloads, failed, carried: bool | null, ms: integer | null, error: string | null } | null }";
 
 /// The launch methods.
 #[must_use]
@@ -2575,7 +3626,7 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                         name: "profile",
                         kind: "string",
                         required: false,
-                        description: "Saved launch profile name (editor.launch_profiles); omit target and device when supplied. On Android the start level and extra arguments reach the game in the launch intent (ADR-8472); package: false returns launch_profile_unsupported.",
+                        description: "Saved launch profile name (editor.launch_profiles); omit target and device when supplied. On Android the start level and extra arguments reach the game in the launch intent; a dev package-off profile serves cooked ids from the editor to an installed --no-content APK (ADR-11360).",
                     },
                     ParamSchema {
                         name: "target",
@@ -2611,6 +3662,15 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                         required: false,
                         description: "Android: also mirror the device's screen in the editor \
                             (editor.device_mirror; mirror_android_only on other targets).",
+                    },
+                    ParamSchema {
+                        name: "debug_overlays",
+                        kind: "array",
+                        required: false,
+                        description: "Runtime debug overlays the game draws: any of \"colliders\", \"nav_paths\", \
+                            \"avoidance\", \"redraw_regions\" (passed as `--debug-overlays`; separate-process play \
+                            sets REGIA_DEBUG_OVERLAYS). Replaces the launch bar's choice, which later launches keep; \
+                            [] clears it. launch_bad_overlay for anything else (ADR-13225, ADR-13273).",
                     },
                 ],
                 result: "{ pending, mirror?, mirror_error?, ...editor.launch_status }",
@@ -2651,6 +3711,27 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                 permission: Permission::Build,
             },
             editor_launch_stop as Handler,
+        ),
+        (
+            MethodSchema {
+                name: "editor.launch_reload_code",
+                tool: "launch_reload_code",
+                description: "Reload the running game's code (spec 20 § 7): the editor rebuilds the game (cargo, or \
+                    the profile's package; Android repackages the APK) while it runs, saves its state through the \
+                    game's agent (`save.save` to slot `code-reload`), stops it, starts the new build and loads the \
+                    slot (`save.load`, then `save.delete`); the game sees `CodeReloaded`. A failed build leaves the \
+                    old game running and sets `code_reload.error`. A game without the agent or SavePlugin restarts \
+                    without its state (`carried: false`). Windows saves and stops before the build (a running \
+                    executable cannot be overwritten) and restarts the previous build when it fails. The answer is \
+                    immediate (`queued: true`): follow `code_reload` in editor.launch_status until its phase is \
+                    idle. Refusals: launch_reload_not_running, launch_reload_busy, launch_reload_unsupported (iOS, \
+                    package-off Android).",
+                params: &[],
+                result: "{ queued, ...editor.launch_status }",
+                mutating: true,
+                permission: Permission::Build,
+            },
+            editor_launch_reload_code as Handler,
         ),
         (
             MethodSchema {
@@ -2713,8 +3794,10 @@ pub fn device_agent_dir(world: &World) -> Option<(u32, String, PathBuf)> {
         .and_then(|p| p.root.clone())?;
     let launcher = world.get_resource::<Launcher>()?;
     let run = launcher.current.as_ref()?;
-    let forwarded = run.shared.lock().forward.is_some();
-    let status = run.status();
+    let (status, forwarded) = {
+        let inner = run.shared.lock();
+        (run.snapshot(&inner), Run::visible_forward(&inner).is_some())
+    };
     (status.target == LaunchTarget::Android && status.state == LaunchState::Running && forwarded).then(|| {
         (
             status.id,
@@ -2792,6 +3875,12 @@ pub type PushCooker = Arc<dyn Fn(&Path, &str) -> Result<(), String> + Send + Syn
 /// The cooked-cache platform of an Android launch.
 const ANDROID_PLATFORM: &str = "android";
 
+/// Non-cookable raw files under `assets/` (levels, prefabs, notes) report this error in
+/// `CookReport::errors` and ship raw rather than in the pak, matching `regia cook`.
+fn is_benign_cook_error(error: &str) -> bool {
+    error.starts_with("unsupported source extension")
+}
+
 /// The default [`PushCooker`]: an incremental cook of the project for the platform (only the sources
 /// that changed since the last cook are cooked again). Fast iterate uses it too (ADR-10223).
 pub(crate) fn default_push_cooker() -> PushCooker {
@@ -2802,11 +3891,70 @@ pub(crate) fn default_push_cooker() -> PushCooker {
             incremental: true,
         })
         .map_err(|e| e.to_string())?;
-        match report.errors.first() {
+        match report
+            .errors
+            .iter()
+            .find(|(_, error)| !is_benign_cook_error(error))
+        {
             Some((path, error)) => Err(format!("{path}: {error}")),
             None => Ok(()),
         }
     })
+}
+
+fn reverse_ports_for_host(text: &str, host_port: u16) -> Vec<u16> {
+    let mut ports: Vec<_> = text
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace().rev();
+            let host = fields.next()?.strip_prefix("tcp:")?.parse::<u16>().ok()?;
+            let device = crate::device_transport::parse_forward_port(fields.next()?.strip_prefix("tcp:")?)?;
+            (host == host_port).then_some(device)
+        })
+        .collect();
+    ports.sort_unstable();
+    ports.dedup();
+    ports
+}
+
+#[cfg(test)]
+#[test]
+fn parity_16_p342_reverse_mapping_rows_select_the_owned_host_endpoint() {
+    let rows = "host-20 tcp:43477 tcp:41987\nhost-20 tcp:43478 tcp:41988\n\
+                host-20 localabstract:other tcp:41987\nmalformed\n\
+                host-20 tcp:43477 tcp:41987\n";
+    assert_eq!(reverse_ports_for_host(rows, 41987), vec![43477]);
+}
+
+/// Removes this launch's device-side cooked-cache reverse mapping; a failure is logged.
+fn remove_reverse(tools: &LaunchTools, adb: &Path, device: &str, port: u16) {
+    let mut cmd = tools.adb(adb, device);
+    cmd.args(["reverse", "--remove", &format!("tcp:{port}")]);
+    match run_short(cmd, SHORT_CALL) {
+        Ok((Some(status), _, _)) if status.success() => {}
+        Ok((status, _, error)) => {
+            tracing::warn!(target: LOG_TARGET, ?status, %error, "cannot remove dev cache reverse mapping");
+        }
+        Err(error) => {
+            tracing::warn!(target: LOG_TARGET, %error, "cannot remove dev cache reverse mapping");
+        }
+    }
+}
+
+fn close_cache(shared: &Shared, tools: &LaunchTools, adb: &Path, device: &str) {
+    // Worker exit and Stop can arrive together. An empty slot must mean cleanup finished, not
+    // that another caller merely took ownership. Keep slow IO/join off the status mutex.
+    let _teardown = shared
+        .cache_teardown
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let cache = shared.lock().remote_cache.take();
+    if let Some((host, port)) = cache {
+        if let Some(port) = port {
+            remove_reverse(tools, adb, device, port);
+        }
+        drop(host);
+    }
 }
 
 /// Removes the `adb forward` of `host_port` on `device` (ADR-8472); a failure is logged.
@@ -3162,8 +4310,11 @@ mod tests {
                 group: None,
                 forward: None,
                 ios: ios::IosState::default(),
+                remote_cache: None,
+                code_reload: CodeReloadStatus::default(),
             }),
             changed: Condvar::new(),
+            cache_teardown: Mutex::new(()),
             cancel: AtomicBool::new(false),
         });
         let worker = Worker {
@@ -3180,6 +4331,8 @@ mod tests {
             adb: None,
             agent_dir: None,
             transport: None,
+            connector: None,
+            overlay_args: Vec::new(),
         };
         // Stop was pressed (the flag `Launcher::stop` sets) before the cook reached its sources.
         shared.cancel.store(true, Ordering::Relaxed);

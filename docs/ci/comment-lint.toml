@@ -281,7 +281,7 @@ text = "holds its entity wherever it is (owner rule)"
 reason = "the spec 72 § 5.1 entity-owner relevance rule: the owning client always holds its entity"
 
 [[allow]]
-path = "crates/regia_detsim/src/math/cr_atan2f.rs"
+path = "crates/regia_phys_core/src/math/cr_atan2f.rs"
 rule = "sha"
 text = "commit 567e1efc10401e672029eeab01a295471324ad3a"
 reason = "upstream CORE-MATH source citation in the MIT attribution header (the licence is named on the next line)"
@@ -327,3 +327,45 @@ path = "crates/regia_framework/tests/match_results.rs"
 rule = "date"
 text = "2026-11-18 00:00:00 UTC."
 reason = "the instant the DAY test timestamp encodes"
+
+[[allow]]
+path = "xtask/tests/plan_text_current.rs"
+rule = "date"
+text = "the v0.8 freeze, Sat 2026-12-19"
+reason = "the freeze date the checked plan pages state; the test's fixtures carry the same sentence"
+
+[[allow]]
+path = "xtask/tests/plan_text_current.rs"
+rule = "release"
+text = "the v0.8 freeze, Sat 2026-12-19"
+reason = "the release whose freeze date the checked plan pages state"
+
+[[allow]]
+path = "xtask/tests/plan_text_current.rs"
+rule = "date"
+text = "batch-3 row due date Wed 2026-12-16"
+reason = "the stale date the test's fixture sentence carries and the check must report"
+
+[[allow]]
+path = "xtask/tests/plan_text_current.rs"
+rule = "person"
+text = "the ADR-264 owner-gated"
+reason = "names the superseded ADR-264 rule the checked pages must no longer state"
+
+[[allow]]
+path = "xtask/tests/plan_text_current.rs"
+rule = "release"
+text = "since v0.7.0 and v0.8.0 are tagged"
+reason = "the released versions whose rows the checked caveat must no longer cover"
+
+[[allow]]
+path = "xtask/tests/platform_scope_wording.rs"
+rule = "release"
+text = "since v0.8.0"
+reason = "the release macOS support shipped in, which the checked wording states"
+
+[[allow]]
+path = "xtask/tests/versions_ladder.rs"
+rule = "release"
+text = "no row for v0.7"
+reason = "the release lines whose ladder rows the test requires"

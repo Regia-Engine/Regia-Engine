@@ -1,0 +1,15 @@
+(
+    format_version: 1,
+    asset: "textures/plaster_white_albedo.png",
+    origin: Generated(
+        generator: "regia_templates:texgen/plaster_white",
+        seed: 24075,
+        params_hash: "b3:67644d89c9304c0d7713833ab8ba284d8c501ab65162263ae5ec192654a11e66",
+    ),
+    license: "CC0-1.0",
+    attribution_required: false,
+    attribution_text: None,
+    copyright_holder: Some("Sphenisca Regia LLC"),
+    created: "2026-12-02",
+    content_hash: "b3:e4058ffee1c652ef7b2da079ce12cbdcc543875b6cc96af825728746d12dd3f6",
+)

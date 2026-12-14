@@ -18,3 +18,7 @@ keep_screen_on = false
 The table and both keys are optional, so manifests without them read as before: no version bump. A `false` key leaves a
 value the game set in code alone. Unknown keys are ignored. A key of the wrong type logs `runtime_settings_invalid` and
 the defaults apply. The agent's `settings.get` reports the live values under `runtime`.
+
+A packaged game has no loose `Regia.toml`: `regia package` copies the table as the `runtime` object of `build_info.json`
+(beside the executable; the APK assets root on Android), and `ProjectRuntimePlugin` reads it from there when no manifest
+is found, the way `[boot]` and `[game]` travel (ADR-7893, ADR-13677).

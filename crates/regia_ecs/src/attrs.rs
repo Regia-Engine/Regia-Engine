@@ -57,6 +57,23 @@ pub struct DisplayName(pub &'static str);
 #[derive(Reflect, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Category(pub &'static str);
 
+/// Put a named struct field in its category's advanced disclosure in the Inspector.
+#[derive(Reflect, Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Advanced;
+
+/// Lifecycle metadata for a reflected component type or field.
+#[derive(Reflect, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EditorStatus {
+    /// The type or field is experimental.
+    Experimental,
+    /// The type or field is deprecated.
+    Deprecated,
+}
+
+/// Mark a reflected `Vec3` field for a viewport handle.
+#[derive(Reflect, Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct VectorHandle;
+
 /// Not shown in the inspector (still serialized).
 #[derive(Reflect, Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Hidden;
@@ -157,6 +174,12 @@ pub struct EditorAttrs {
     pub display_name: Option<&'static str>,
     /// [`Category`].
     pub category: Option<&'static str>,
+    /// [`Advanced`].
+    pub advanced: bool,
+    /// [`EditorStatus`].
+    pub editor_status: Option<EditorStatus>,
+    /// [`VectorHandle`].
+    pub vector_handle: bool,
     /// [`Hidden`].
     pub hidden: bool,
     /// [`ReadOnly`].
@@ -202,6 +225,9 @@ impl EditorAttrs {
             tooltip: attrs.get::<Tooltip>().map(|t| t.0),
             display_name: attrs.get::<DisplayName>().map(|d| d.0),
             category: attrs.get::<Category>().map(|c| c.0),
+            advanced: attrs.contains::<Advanced>(),
+            editor_status: attrs.get::<EditorStatus>().copied(),
+            vector_handle: attrs.contains::<VectorHandle>(),
             hidden: attrs.contains::<Hidden>(),
             read_only: attrs.contains::<ReadOnly>(),
             multiline: attrs.contains::<Multiline>(),
@@ -292,6 +318,32 @@ mod tests {
             EditorAttrs::from_custom(info.custom_attributes()).category,
             Some("Gameplay")
         );
+    }
+
+    #[derive(Reflect, Default)]
+    #[reflect(@EditorStatus::Experimental)]
+    struct Marker {
+        #[reflect(@Category("Motion"), @Advanced, @EditorStatus::Deprecated, @VectorHandle)]
+        offset: regia_core::math::Vec3,
+        plain: bool,
+    }
+
+    #[test]
+    fn f7_editor_attributes_round_trip_through_type_description() {
+        use crate::describe::{TypeShape, describe_info};
+
+        let described = describe_info(Marker::type_info());
+        assert_eq!(described.attrs.editor_status, Some(EditorStatus::Experimental));
+        assert!(!described.attrs.advanced);
+        assert!(!described.attrs.vector_handle);
+        let TypeShape::Struct(fields) = described.shape else {
+            panic!("Marker is a struct");
+        };
+        let attrs = &fields[0].attrs;
+        assert_eq!(attrs.category, Some("Motion"));
+        assert_eq!(attrs.editor_status, Some(EditorStatus::Deprecated));
+        assert!(attrs.advanced && attrs.vector_handle);
+        assert!(fields[1].attrs.is_empty());
     }
 
     #[derive(Reflect, Default)]

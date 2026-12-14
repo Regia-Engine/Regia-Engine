@@ -218,7 +218,11 @@ fn two_outliners_keep_their_own_filters_across_a_restart() {
     .expect("columns");
     frames(&mut shell, &ctx, world, 2);
     let saved = layout(world);
-    assert_eq!(saved["format_version"], 3, "{saved}");
+    assert_eq!(
+        saved["format_version"],
+        regia_editor::editor_layout::EDITOR_LAYOUT_FORMAT_VERSION,
+        "{saved}"
+    );
     assert_eq!(saved["instances"]["outliner"]["filter"], "kind:light", "{saved}");
     assert_eq!(saved["instances"]["outliner#1"]["filter"], "tag:enemy", "{saved}");
     let columns = saved["instances"]["outliner#1"]["columns"].clone();
@@ -236,7 +240,13 @@ fn two_outliners_keep_their_own_filters_across_a_restart() {
     // Exit (the layout is saved into the project) and start again.
     let written = shell.save_layout_on_exit(world).expect("saved on exit");
     let text = std::fs::read_to_string(&written).expect("layout file");
-    assert!(text.contains("format_version: 3"), "{text}");
+    assert!(
+        text.contains(&format!(
+            "format_version: {}",
+            regia_editor::editor_layout::EDITOR_LAYOUT_FORMAT_VERSION
+        )),
+        "{text}"
+    );
     assert!(text.contains("outliner#1"), "{text}");
     drop(app);
 

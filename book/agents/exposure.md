@@ -68,3 +68,12 @@ Captured on lavapipe (llvmpipe Vulkan): an unsupported tonemap name is rejected 
 
 Judge a change by eye with `seeing.screenshot` (target `offscreen`) after a few frames, and pin
 `auto_exposure` off and `film_grain` to 0 for goldens.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+render.get_exposure_settings
+```

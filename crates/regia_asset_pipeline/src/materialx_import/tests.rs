@@ -2,6 +2,8 @@
 //! Unit tests of the MaterialX importer: value parsing, path resolution, error codes, static
 //! switches and their varying fallback, swizzles, custom-node parameters and the limits.
 
+use std::collections::BTreeMap;
+
 use regia_matgraph::{
     ColorSpace, GraphAlphaMode, Node, NormalSpace, ParamValue, compile, compile_unvalidated,
 };
@@ -363,8 +365,9 @@ fn texture_coordinates_flip_v_between_conventions() {
         .expect("a sample");
     assert_eq!(i.graph.nodes[&sample], Node::TexCoord);
 
-    // A tiled image with constant tiling becomes one UV transform with the flipped offset:
-    // v' = (1 - v) * 3 + 0.25 sampled at 1 - v' = 3v - 2.25.
+    // A tiled image with constant tiling becomes one UV transform with the flipped offset
+    // (MaterialX stdlib subtracts `uvoffset`, KI-TL-016):
+    // v' = (1 - v) * 3 - 0.25 sampled at 1 - v' = 3v - 1.75; u' = 2u - 0.5.
     let text = wrap(
         r#"<tiledimage name="img" type="color3">
              <input name="file" type="filename" value="a.png"/>
@@ -385,7 +388,7 @@ fn texture_coordinates_flip_v_between_conventions() {
         &Node::UvTransform {
             uv: "uv0".into(),
             scale: [2.0, 3.0],
-            offset: [0.5, -2.25],
+            offset: [-0.5, -1.75],
             rotation: 0.0,
         }
     );
@@ -870,4 +873,184 @@ fn an_opaque_policy_declares_no_coverage_texture() {
     assert_eq!(auto.graph.textures.len(), 1);
     assert_eq!(auto.graph.shading.alpha_mode, GraphAlphaMode::Blend);
     compile(&i.graph).expect("compiles");
+}
+
+/// KI-TL-016: MaterialX stdlib `NG_tiledimage_*` (Apache-2.0, `libraries/stdlib/stdlib_ng.mtlx`)
+/// computes `texcoord * uvtiling - uvoffset`: the offset is SUBTRACTED. Constant tiling folds into
+/// one UV transform: `v' = (1 - v) * 3 - 0.25` sampled at `1 - v' = 3v - 1.75`, `u' = 2u - 0.5`.
+/// A varying tiling subtracts the offset in the graph (no `add`).
+#[test]
+fn ki_tl_016_tiledimage_uvoffset_subtracts() {
+    let text = wrap(
+        r#"<tiledimage name="img" type="color3">
+             <input name="file" type="filename" value="a.png"/>
+             <input name="uvtiling" type="vector2" value="2, 3"/>
+             <input name="uvoffset" type="vector2" value="0.5, 0.25"/>
+           </tiledimage>
+           <standard_surface name="SR" type="surfaceshader"><input name="base_color" type="color3" nodename="img"/></standard_surface>"#,
+    );
+    let i = import(&text);
+    let transform = i
+        .graph
+        .nodes
+        .values()
+        .find(|n| matches!(n, Node::UvTransform { .. }))
+        .expect("uv transform");
+    assert_eq!(
+        transform,
+        &Node::UvTransform {
+            uv: "uv0".into(),
+            scale: [2.0, 3.0],
+            offset: [-0.5, -1.75],
+            rotation: 0.0,
+        }
+    );
+    let settings = MaterialXSettings {
+        flip_v: false,
+        ..MaterialXSettings::default()
+    };
+    let unflipped = import_materialx_str(&text, "assets/materials", &settings).expect("imports");
+    let transform = unflipped
+        .graph
+        .nodes
+        .values()
+        .find(|n| matches!(n, Node::UvTransform { .. }))
+        .expect("uv transform");
+    assert!(
+        matches!(transform, Node::UvTransform { offset, .. } if *offset == [-0.5, -0.25]),
+        "{transform:?}"
+    );
+
+    let varying = wrap(
+        r#"<nodegraph name="NG">
+             <input name="tiling" type="vector2" value="1, 1"/>
+             <tiledimage name="img" type="color3">
+               <input name="file" type="filename" value="a.png"/>
+               <input name="uvtiling" type="vector2" interfacename="tiling"/>
+               <input name="uvoffset" type="vector2" value="0.5, 0.25"/>
+             </tiledimage>
+             <output name="out" type="color3" nodename="img"/>
+           </nodegraph>
+           <standard_surface name="SR" type="surfaceshader"><input name="base_color" type="color3" nodegraph="NG" output="out"/></standard_surface>"#,
+    );
+    let i = import(&varying);
+    let count = |pred: fn(&Node) -> bool| i.graph.nodes.values().filter(|n| pred(n)).count();
+    assert_eq!(count(|n| matches!(n, Node::Add(..))), 0, "{:?}", i.graph.nodes);
+    assert_eq!(count(|n| matches!(n, Node::Sub(..))), 1, "{:?}", i.graph.nodes);
+    compile(&i.graph).expect("compiles");
+}
+
+/// KI-TL-016: a `noise2d` with no `texcoord` reads the default MaterialX texture coordinate, the
+/// same value an explicit `<texcoord>` gives it (the mesh UV flipped into MaterialX space).
+/// Before, the default read the raw mesh UV, so two equivalent documents drew mirrored noise.
+#[test]
+fn ki_tl_016_noise2d_default_texcoord_matches_an_explicit_texcoord() {
+    let default_uv = wrap(
+        r#"<noise2d name="n" type="float"/>
+           <standard_surface name="SR" type="surfaceshader"><input name="specular_roughness" type="float" nodename="n"/></standard_surface>"#,
+    );
+    let explicit_uv = wrap(
+        r#"<texcoord name="tc" type="vector2"/>
+           <noise2d name="n" type="float"><input name="texcoord" type="vector2" nodename="tc"/></noise2d>
+           <standard_surface name="SR" type="surfaceshader"><input name="specular_roughness" type="float" nodename="n"/></standard_surface>"#,
+    );
+    let noise_input = |i: &MaterialXImport| {
+        let input = i
+            .graph
+            .nodes
+            .values()
+            .find_map(|n| match n {
+                Node::Noise { input, .. } => Some(input.clone()),
+                _ => None,
+            })
+            .expect("a noise node");
+        i.graph.nodes[&input].clone()
+    };
+    let a = import(&default_uv);
+    let b = import(&explicit_uv);
+    assert_eq!(noise_input(&a), noise_input(&b));
+    assert!(
+        matches!(noise_input(&a), Node::Append(..)),
+        "the default texcoord is flipped: {:?}",
+        noise_input(&a)
+    );
+    // The whole graph matches too, up to the names constants get in allocation order (the
+    // explicit `<texcoord>` reads its `index` 0.0 before the noise reads its 2.0 amplitude).
+    let shape = |i: &MaterialXImport| {
+        let constants: BTreeMap<&String, String> = i
+            .graph
+            .nodes
+            .iter()
+            .filter(|(_, n)| matches!(n, Node::Float(_)))
+            .map(|(name, n)| (name, format!("{n:?}")))
+            .collect();
+        let mut values: Vec<&String> = constants.values().collect();
+        values.sort();
+        let nodes: BTreeMap<&String, String> = i
+            .graph
+            .nodes
+            .iter()
+            .filter(|(name, _)| !constants.contains_key(name))
+            .map(|(name, n)| {
+                let mut text = format!("{n:?}");
+                for (constant, value) in &constants {
+                    text = text.replace(&format!("{constant:?}"), value);
+                }
+                (name, text)
+            })
+            .collect();
+        format!("{nodes:?} {values:?}")
+    };
+    assert_eq!(shape(&a), shape(&b));
+    compile(&a.graph).expect("compiles");
+}
+
+/// KI-TL-016: a varying clearcoat or anisotropy input falls back to the constant default
+/// (the shading block holds constants), and the trial resolve leaves nothing behind: its image
+/// is not declared (so the material neither cooks nor binds it, and a missing file cannot fail
+/// the cook) and no parameter is added. A connection that folds to a constant still applies.
+#[test]
+fn ki_tl_016_varying_coat_and_anisotropy_resolve_without_side_effects() {
+    let text = wrap(
+        r#"<image name="coatmap" type="float"><input name="file" type="filename" value="coat.png"/></image>
+           <image name="anisomap" type="float"><input name="file" type="filename" value="aniso.png"/></image>
+           <standard_surface name="SR" type="surfaceshader">
+             <input name="coat" type="float" nodename="coatmap"/>
+             <input name="specular_anisotropy" type="float" nodename="anisomap"/>
+           </standard_surface>"#,
+    );
+    let i = import(&text);
+    // The same surface without the two connections: the surface's own parameters only.
+    let plain = import(&wrap(r#"<standard_surface name="SR" type="surfaceshader"/>"#));
+    assert!(i.graph.textures.is_empty(), "{:?}", i.graph.textures);
+    assert_eq!(i.report.params, plain.report.params);
+    // Nothing the trial resolve declared is left behind: every node is one the plain surface has
+    // too (the plain one also keeps an unused constant for the unconnected inputs' default).
+    for (name, node) in &i.graph.nodes {
+        assert_eq!(
+            plain.graph.nodes.get(name),
+            Some(node),
+            "{name}: {:?}",
+            i.graph.nodes
+        );
+    }
+    assert_eq!(i.graph.shading.clearcoat, 0.0);
+    assert_eq!(i.graph.shading.anisotropy, 0.0);
+    let lossy: Vec<&str> = i
+        .report
+        .warnings
+        .iter()
+        .filter(|w| w.code == WARN_LOSSY_INPUT)
+        .map(|w| w.node.as_str())
+        .collect();
+    assert!(lossy.contains(&"SR.coat"), "{lossy:?}");
+    assert!(lossy.contains(&"SR.specular_anisotropy"), "{lossy:?}");
+    compile(&i.graph).expect("compiles");
+
+    let folded = wrap(
+        r#"<constant name="half" type="float"><input name="value" type="float" value="0.5"/></constant>
+           <standard_surface name="SR" type="surfaceshader"><input name="coat" type="float" nodename="half"/></standard_surface>"#,
+    );
+    let i = import(&folded);
+    assert_eq!(i.graph.shading.clearcoat, 0.5);
 }

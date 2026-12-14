@@ -120,7 +120,11 @@ impl Session {
             .expect("join fits")
         };
         let a = connect("a", PeerRole::Player);
-        let b = connect("b", b_role);
+        let mut b = connect("b", b_role);
+        // These tests are the server's defence against a client that sends a spectator's input
+        // anyway (another build, or a modified one); a Regia client holds it back unless told not
+        // to (N-27, ADR-11576).
+        b.set_spectator_input_withheld(false);
         let mut s = Self {
             server,
             a,

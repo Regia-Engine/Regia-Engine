@@ -601,6 +601,10 @@ pub fn stroke(world: &mut World, params: &Value) -> Result<Value, RpcError> {
         }
         _ => {}
     }
+    if let BrushTarget::LayerWeight { layer } = brush.target {
+        regia_terrain::edit_layers::prepare_weight_stroke(world, entity, layer)
+            .map_err(|e| crate::terrain_edit_layers::layer_error(&e))?;
+    }
     let mut query = world.query::<(&mut Terrain, Option<&mut TerrainPaint>, &mut TerrainEdits)>();
     let Ok((mut terrain, paint, mut edits)) = query.get_mut(world, entity) else {
         return Err(RpcError::internal("terrain components vanished mid-call"));

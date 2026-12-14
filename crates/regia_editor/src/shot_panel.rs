@@ -346,7 +346,8 @@ pub fn edit_of_action(action: &CurveAction) -> Option<KeyEdit> {
                 CurveKeyKind::Cubic { .. } => Ease::Smooth,
             },
         },
-        CurveAction::Scrub(_) => return None,
+        // `curve_editor` offers no clean-up tools, so these never arrive here.
+        CurveAction::Scrub(_) | CurveAction::Cleanup { .. } | CurveAction::Retime(_) => return None,
     })
 }
 

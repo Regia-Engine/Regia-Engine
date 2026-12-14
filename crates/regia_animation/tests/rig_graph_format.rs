@@ -614,3 +614,28 @@ fn loads_the_published_format_example() {
         .compile(&skeleton())
         .expect("the example compiles against the page's skeleton");
 }
+
+/// `riggraph_schema_fingerprint` documents the payload shape of every enum reachable from
+/// `RigGraphDocument`. Unit enums are part of that set. A payload added to `ControlMode`,
+/// `MirrorAxis`, `RigSolverKind` or `ControlShape` must change the string `check-formats` hashes.
+#[test]
+fn fingerprint_lists_every_enum_payload_shape() {
+    let fingerprint = riggraph_schema_fingerprint();
+    let parts: Vec<&str> = fingerprint.split(';').collect();
+    assert!(
+        parts.contains(&"0:unit,1:unit"),
+        "ControlMode payload shapes missing from {fingerprint}"
+    );
+    assert_eq!(
+        parts
+            .iter()
+            .filter(|part| **part == "0:unit,1:unit,2:unit")
+            .count(),
+        2,
+        "MirrorAxis and RigSolverKind payload shapes missing from {fingerprint}"
+    );
+    assert!(
+        parts.contains(&"0:unit,1:unit,2:unit,3:unit,4:unit"),
+        "ControlShape payload shapes missing from {fingerprint}"
+    );
+}

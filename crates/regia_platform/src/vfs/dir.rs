@@ -236,10 +236,13 @@ impl VfsMount for DirMount {
         let temp = dir.join(temp_name);
         let result = (|| {
             // `create_new`: never opens an existing file or follows a link planted on the name.
-            let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&temp)?;
-            file.write_all(data)?;
-            file.sync_all()?;
-            drop(file);
+            // The file closes at the end of its block, before the rename (a block, not `drop`: on wasm32
+            // `File` has no `Drop` impl and clippy's `drop_non_drop` rejects the call, ADR-11334).
+            {
+                let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&temp)?;
+                file.write_all(data)?;
+                file.sync_all()?;
+            }
             // `rename_replace` replaces an existing target atomically on Linux/Android and Windows.
             rename_replace(&temp, &target)?;
             // Make the new directory entry durable too (Unix; Windows cannot open a directory

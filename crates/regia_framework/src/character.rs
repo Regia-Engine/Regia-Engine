@@ -775,11 +775,11 @@ impl Plugin for CharacterPlugin {
                     .after(regia_physics::PhysicsStep)
                     .before(regia_scene::streaming::StreamSet::Sources),
             )
-            // Foot placement (ADR-8388). The probe is installed only when the host has not
-            // supplied one. Grounded is copied before both the graph pass (Update) and the pose
-            // pass (PostUpdate). The physics pointer is published around each pass and cleared
-            // after it; the PostUpdate publish waits until the debris systems have finished
-            // mutating the physics world.
+            // Foot placement (ADR-8388, ADR-13676). The probe is installed only when the host has
+            // not supplied one. Grounded is copied before both the graph pass (Update) and the
+            // exclusive pose-planning pass (PostUpdate). The physics pointer is published around
+            // each exclusive pass and cleared before non-exclusive `apply_animation`; the
+            // PostUpdate publish waits on `PhysicsPostUpdateWriters`.
             .add_systems(Startup, crate::foot_probe::install_physics_ground_probe)
             .add_systems(
                 Update,
@@ -797,18 +797,21 @@ impl Plugin for CharacterPlugin {
             )
             .add_systems(
                 PostUpdate,
-                crate::foot_probe::sync_foot_grounded.before(regia_animation::systems::apply_animation),
+                crate::foot_probe::sync_foot_grounded
+                    .before(regia_animation::systems::prepare_pose_foot_placement),
             )
             .add_systems(
                 PostUpdate,
                 crate::foot_probe::publish_physics_probe
-                    .after(regia_physics::despawn_expired_debris)
-                    .after(regia_physics::enforce_body_budget)
-                    .before(regia_animation::systems::apply_animation),
+                    .after(regia_physics::PhysicsPostUpdateWriters)
+                    .before(regia_animation::gait_rig::step_gait_rigs)
+                    .before(regia_animation::systems::prepare_pose_foot_placement),
             )
             .add_systems(
                 PostUpdate,
-                crate::foot_probe::clear_physics_probe.after(regia_animation::systems::apply_animation),
+                crate::foot_probe::clear_physics_probe
+                    .after(regia_animation::systems::prepare_pose_foot_placement)
+                    .before(regia_animation::systems::apply_animation),
             );
     }
 }
@@ -1078,7 +1081,8 @@ pub(crate) fn write_step(
 ///
 /// Returns the sweep's result with the character's final position; an entity without
 /// [`CharacterMovement`] and [`Transform`] gets the default result and no step, and a limp
-/// ragdoll reports where it waits.
+/// ragdoll (on the character, or on the link of a promoted crowd character's body) reports
+/// where it waits.
 ///
 /// The step runs on [`CharacterMovement::sanitized`] settings. A `dt` that is not finite and
 /// positive moves nothing and returns the current position; a move that comes out non-finite
@@ -1120,12 +1124,7 @@ pub fn step_character(
     let root_motion = world.get::<RootMotionDriven>(entity).cloned();
 
     // --- Ragdoll hand-off: a limp or active ragdoll owns the rig; the capsule waits (spec 93 § 10) --
-    if world.get::<crate::ragdoll::Ragdoll>(entity).is_some_and(|r| {
-        matches!(
-            r.mode,
-            crate::ragdoll::RagdollMode::Limp | crate::ragdoll::RagdollMode::Active
-        )
-    }) {
+    if ragdoll_owns_rig(world, entity) {
         state.velocity = Vec3::ZERO;
         state.ground_velocity = Vec3::ZERO;
         state.landed_this_frame = false;
@@ -1584,6 +1583,24 @@ fn tag_streamed_characters(world: &mut World) {
             .entity_mut(entity)
             .insert(regia_scene::streaming::StreamGuarded);
     }
+}
+
+/// Whether a limp or active ragdoll owns the character's rig: a `Ragdoll` on the character
+/// itself, or on the crowd link whose capsule this entity carries
+/// (`crate::crowd_promotion::CrowdBodyOf`), where the rig stays.
+fn ragdoll_owns_rig(world: &World, entity: Entity) -> bool {
+    let owns = |e: Entity| {
+        world.get::<crate::ragdoll::Ragdoll>(e).is_some_and(|r| {
+            matches!(
+                r.mode,
+                crate::ragdoll::RagdollMode::Limp | crate::ragdoll::RagdollMode::Active
+            )
+        })
+    };
+    owns(entity)
+        || world
+            .get::<crate::crowd_promotion::CrowdBodyOf>(entity)
+            .is_some_and(|b| owns(b.link))
 }
 
 /// `FixedUpdate`: steps every character with [`step_character`], except those marked

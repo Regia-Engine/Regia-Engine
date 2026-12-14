@@ -343,3 +343,16 @@ clips made in code: no files. The database is built from the same `.motiondb.ron
    `run`. `samples/mm_locomotion/tests/agent_dogfood.rs` runs exactly this over the real protocol.
 5. `anim.mm_predict { entity }`: the course sets only a desired velocity; the hero's predictor makes the path
    (`drives_matcher: true`).
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+anim.mm_predict {"entity": 4294967310}
+anim.motion_match_databases
+editor.mm_panel_freeze {"frozen": true}
+editor.mm_panel_get
+editor.mm_panel_select {"entity": 4294967301}
+```

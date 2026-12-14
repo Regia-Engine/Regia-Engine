@@ -18,6 +18,9 @@ The editor window itself stays on the [editor theme](theme.md) tokens. This pane
 - **Swatches**: the main color roles drawn as foreground on background, so a change is visible at once. This is not
   the full widget sheet, and the panel does not embed it: render the sheet with `ui.theme_preview` ([UI
   themes](ui-theme.md)), passing the same token edits as `tokens` overrides.
+- **Generate**: builds a whole theme from five inputs (base color, accent, contrast, border width, corner
+  radius), with swatches and the lint count of the result before you apply it. See [Generate a
+  theme](#generate-a-theme).
 - **Lint**: contrast pairs against WCAG 2.x, touch target size, unknown token keys, resolve errors.
 - **Save**: writes the draft through a temp file and a rename. Built-in names (`regia-dark`, `regia-light`,
   `regia-high-contrast`, `regia-light-high-contrast`) are refused; copy a built-in by renaming the draft first.
@@ -37,6 +40,7 @@ root; `..` is refused.
 | `editor.theme_panel_set { tokens?, rename?, density?, rules? }` | `tokens` is `{ key: value }` with a number or an expression string (`"#e8793a"`, `"80ms"`, `"@color.accent"`, `"lighten(@color.accent, 0.06)"`); `null` resets a key. `tokens` and `rename` are restored together when either fails (the draft text and `revision` go back). `density` is applied first and is not restored, including when no draft is open (`theme_panel_no_draft`). `rules` replaces the draft's style rules (one undo step). Returns `changed` and lint `warnings`. |
 | `editor.theme_panel_lint {}` | `{ clean, findings: [{ code, severity, key, message }] }`. Codes: `contrast`, `touch_target`, `unknown_key`, `resolve_error`. |
 | `editor.theme_panel_save { path? }` | Writes the draft. Without `path`, saves back to the file it was opened from. |
+| `editor.theme_panel_generate { base, accent, contrast?, border_width?, corner_radius?, keep?, dry_run? }` | Builds the draft's color roles, border widths, corner radii and scheme from a recipe, as one undo step. Returns `generated` and `kept` keys and lint `warnings`. `dry_run: true` returns `swatches` and `warnings` and changes nothing. See [Generate a theme](#generate-a-theme). |
 
 `revision` increases on every accepted change; a client can poll `editor.theme_panel_state` until it passes the value
 it saw before.
@@ -56,6 +60,7 @@ Error `data.code` values are lowercase and stable:
 | `theme_panel_parse_error` | A file failed to load, or the text to save did not parse back. |
 | `theme_panel_io_error` | A file could not be read or written. |
 | `theme_panel_no_path` | `editor.theme_panel_save` without `path` and the draft has no file yet. |
+| `theme_panel_invalid_recipe` | `editor.theme_panel_generate`: `base` or `accent` is missing or not `#rrggbb`, or a number is out of range (`contrast` 0 to 0.2, `border_width` 0 to 8, `corner_radius` 0 to 32), or `dry_run` has a non-boolean, non-null value. Nothing changed. |
 
 ## Example
 
@@ -68,6 +73,42 @@ Error `data.code` values are lowercase and stable:
 
 Check it worked: `editor.theme_panel_state { "filter": "color.accent" }` shows the new value with `inherited: false`
 and `dirty: true`; after the save, `dirty` is `false` and the file loads again with `editor.theme_panel_open { path }`.
+
+## Generate a theme
+
+The **Generate** section and `editor.theme_panel_generate` write these tokens into the draft from a recipe:
+
+| Input | Tokens |
+|---|---|
+| `base` | `color.surface` is the base. `color.surface-raised` and `color.surface-overlay` step one and two `contrast` steps lighter; `color.bg` and `color.surface-sunken` step one and 1.5 steps darker (on a mid-tone dark base the raised surfaces step darker, away from the text). The scheme is dark when white text reads better on the base than black. |
+| `base` (text) | `color.text` aims for 7:1 on every surface and keeps at least 4.5:1 on the surface and the raised surface. `color.text-muted` gets 4.5:1, `color.border-strong` 3:1. `color.text-disabled` and `color.border` are fixed lightness steps toward the text. |
+| `accent` | `color.accent` keeps its hue and moves in lightness to 3:1 on the surfaces; `color.focus-ring` is a lighter (dark scheme) or darker (light scheme) accent at 3:1 on `color.bg`. `color.on-accent` is black or white, whichever reads better. `color.info`, `color.selection` and `color.accent-hover` are expressions of `@color.accent`. |
+| scheme | `color.danger`, `color.warning` and `color.success` start from the scheme's red, amber and green and move in lightness to 4.5:1 on the surface; `color.on-danger` is black or white. |
+| `contrast` | OKLab lightness between surface levels, 0 to 0.2 (default 0.035). `0` gives flat surfaces. |
+| `border_width` | `border.width.hairline`; `thick` is twice it, `focus` is the larger of 2 and the width plus 1, `focus-inset` is minus `focus`. 0 to 8 UI px, default 1. |
+| `corner_radius` | `radius.md`; `radius.sm`, `radius.lg` and `radius.xl` are half, 1.5 and 2 times it. 0 to 32 UI px, default 8. |
+
+The surface offsets are nominal: a derived surface is bounded when it would stop reading with the
+base's black-or-white ink (the lesser of 4.6:1 and that ink's contrast on the base). The base stays
+unchanged. Text, status, accent, focus and control-outline roles fit all five resulting surfaces.
+
+Each foreground first moves in OKLab lightness. If gamut clipping still leaves it below its contrast
+requirement, it blends toward black or white until it passes. Without kept or density-specific overrides, a base color of any
+hue or lightness gives a theme with no `contrast` lint findings. Kept overrides retain their values and may
+still produce findings. Generating is one undo step. A generation leaves some tokens alone: the ones you set by hand since
+you opened the draft (a token row, `editor.theme_panel_set { tokens }`), and the ones in `keep`. The kept set is
+editor state: it is not saved in the file and starts empty on every open. A `reset` takes a key out of it.
+
+```json
+{ "method": "editor.theme_panel_open", "params": { "new": { "name": "my-game", "extends": "regia-dark" } } }
+{ "method": "editor.theme_panel_generate", "params": { "base": "#f4f1e8", "accent": "#8cd8ff", "dry_run": true } }
+{ "method": "editor.theme_panel_generate", "params": { "base": "#f4f1e8", "accent": "#8cd8ff", "corner_radius": 4, "keep": ["radius.lg"] } }
+→ { "name": "my-game", "revision": 3, "generated": ["border.width.focus", "..."], "kept": ["radius.lg"], "warnings": [] }
+{ "method": "editor.theme_panel_save", "params": { "path": "assets/ui/themes/my-game.theme.ron" } }
+```
+
+Check it worked: `editor.theme_panel_lint {}` answers `clean: true`, and `editor.theme_panel_state { "filter":
+"color.surface" }` shows `#f4f1e8` with `inherited: false`.
 
 ## Types, states and variations (v0.6 UI parity)
 
@@ -192,3 +233,12 @@ The import host-extension contract is synchronous: success commits one draft/his
 the exact sorted copied paths; rejection commits nothing. It uses the dispatcher’s default rate class and
 host-extension parameter caps (65,536 array items and 1 MiB per string), plus the schema’s `assets` permission.
 The runtime contract table intentionally covers built-in methods; editor extensions use these default caps.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+editor.theme_panel_state
+```

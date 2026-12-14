@@ -20,11 +20,13 @@ mod debug_tests;
 mod def;
 #[cfg(test)]
 mod p3_tests;
+#[cfg(test)]
+mod release_debug_tests;
 mod reload;
 mod runtime;
 #[cfg(test)]
 mod tests;
-#[cfg(all(test, debug_assertions))]
+#[cfg(test)]
 mod trace_tests;
 #[cfg(test)]
 mod v2_tests;
@@ -51,8 +53,8 @@ pub use graph_ref::{
 // The sequencer and audio actions' palette templates (spec 102 § 13 P3, ADR-10294).
 mod integrations;
 pub(crate) use graph_ref::{attach_logic_graph_refs, reload_changed_logic_files};
-pub(crate) use integrations::integration_stub_registry;
-pub use integrations::{INTEGRATION_ACTIONS, LogicActionTemplate, integration_action};
+pub use integrations::{ENGINE_TASKS, INTEGRATION_ACTIONS, LogicActionTemplate, integration_action};
+pub(crate) use integrations::{integration_stub_registry, known_task_registry};
 
 use regia_app::prelude::*;
 use regia_scene::layers::LayerParked;
@@ -123,12 +125,12 @@ impl std::fmt::Debug for LogicAuthority {
     }
 }
 
-/// Development debug controls for a [`LogicGraph`] (spec 102 § 9, phase 4): rules named in
-/// `disabled` never match; a fire of a rule in `pause_on_rule`, or an inbox event named in
-/// `pause_on_event`, pauses the graph at the end of that tick (resume with `logic.control resume`,
-/// advance one tick with `step`). Applied by the tick system; never part of the asset. Compiled out
-/// of shipping builds (`cfg(debug_assertions)`), the `StateTreeDebug` pattern.
-#[cfg(debug_assertions)]
+/// Debug controls for a [`LogicGraph`] (spec 102 § 9, phase 4): rules named in `disabled` never
+/// match; a fire of a rule in `pause_on_rule`, or an inbox event named in `pause_on_event`, pauses
+/// the graph at the end of that tick (resume with `logic.control resume`, advance one tick with
+/// `step`). Applied by the tick system; never part of the asset. Present in every build profile, so
+/// breakpoints pause a release-built game the editor launched (ADR-13195); a graph without the
+/// component runs with empty lists.
 #[derive(Component, Reflect, Debug, Clone, Default, PartialEq)]
 #[reflect(Component, Default)]
 pub struct LogicGraphDebug {
@@ -411,12 +413,9 @@ fn tick_logic_graphs_with(
         } else {
             1
         };
-        #[cfg(debug_assertions)]
-        {
-            match host.get::<LogicGraphDebug>() {
-                Some(debug) => graph.set_debug(&debug.disabled, &debug.pause_on_rule, &debug.pause_on_event),
-                None => graph.set_debug(&[], &[], &[]),
-            }
+        match host.get::<LogicGraphDebug>() {
+            Some(debug) => graph.set_debug(&debug.disabled, &debug.pause_on_rule, &debug.pause_on_event),
+            None => graph.set_debug(&[], &[], &[]),
         }
         if (!graph.is_paused() || graph.is_stepping())
             && let Some(mut inbox) = host.get_mut::<LogicInbox>()

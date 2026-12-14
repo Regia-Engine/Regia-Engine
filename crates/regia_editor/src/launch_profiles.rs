@@ -260,7 +260,7 @@ fn controls(ui: &mut egui::Ui, panel: &mut ProfilesPanel) -> (egui::Response, bo
     }
     if draft.target == "android" {
         ui.weak(
-            tr!("ed-launch-profiles-android-always-packages-the-apk", "Android always packages the APK; the start level and arguments reach the device game in the launch intent."),
+            tr!("ed-launch-profiles-android-dev-apk-reuse", "Dev profiles can turn Package off to reuse an installed --no-content APK with host-served cooked assets. Other build profiles require Package."),
         );
     }
     let save = crate::agent_parity::action_button(ui, &crate::agent_parity::LAUNCH_PROFILE_SAVE);
@@ -287,7 +287,10 @@ pub fn show(ctx: &egui::Context, world: &mut World) {
     let mut panel = world.remove_resource::<ProfilesPanel>().unwrap_or_default();
     let mut open = panel.open;
     let mut request = None;
+    // Foreground, the viewport overlay toolbars' layer, so they cannot cover the dialog; the
+    // layer last opened or clicked draws on top (ADR-11795).
     egui::Window::new(tr!("ed-launch-profiles-launch-profiles", "Launch Profiles"))
+        .order(egui::Order::Foreground)
         .open(&mut open)
         .show(ctx, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| {
@@ -426,28 +429,71 @@ mod tests {
     #[test]
     fn launch_profiles_save_is_keyboard_operable() {
         use crate::canvas_keys::test_input::{frame, key, tab_to};
-        for scale in [1.0, 1.5] {
-            let ctx = egui::Context::default();
-            ctx.set_zoom_factor(scale);
-            let mut panel = ProfilesPanel::default();
-            let mut activated = false;
-            let mut draw = |ui: &mut egui::Ui| {
-                egui::CentralPanel::default().show(ui, |ui| {
-                    activated |= controls(ui, &mut panel).0.clicked();
-                });
-            };
-            frame(&ctx, [1000.0, 1200.0], vec![], &mut draw);
-            tab_to(&ctx, [1000.0, 1200.0], "Save profile", false, 60, &mut draw);
-            frame(
-                &ctx,
-                [1000.0, 1200.0],
-                vec![key(egui::Key::Enter, egui::Modifiers::NONE)],
-                &mut draw,
-            );
-            assert!(
-                activated,
-                "Tab reaches and Enter activates Save profile at scale {scale}"
-            );
+        for target in ["standalone", "android"] {
+            for scale in [1.0, 1.5] {
+                let ctx = egui::Context::default();
+                ctx.set_zoom_factor(scale);
+                let mut panel = ProfilesPanel::default();
+                panel.draft.target = target.into();
+                if target == "android" {
+                    panel.draft.package = false;
+                }
+                let mut activated = false;
+                let mut draw = |ui: &mut egui::Ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        activated |= controls(ui, &mut panel).0.clicked();
+                    });
+                };
+                frame(&ctx, [1000.0, 1200.0], vec![], &mut draw);
+                tab_to(&ctx, [1000.0, 1200.0], "Save profile", false, 60, &mut draw);
+                frame(
+                    &ctx,
+                    [1000.0, 1200.0],
+                    vec![key(egui::Key::Enter, egui::Modifiers::NONE)],
+                    &mut draw,
+                );
+                assert!(
+                    activated,
+                    "Tab reaches and Enter activates Save profile for {target} at scale {scale}"
+                );
+            }
         }
+    }
+
+    #[test]
+    fn launch_profiles_window_draws_above_viewport_overlay_toolbars() {
+        use crate::canvas_keys::test_input::frame;
+        let ctx = egui::Context::default();
+        let mut world = World::new();
+        world.insert_resource(ProfilesPanel {
+            open: true,
+            ..ProfilesPanel::default()
+        });
+        // Stands in for a viewport overlay toolbar (`viewport_overlays`: a Foreground area) that
+        // covers the whole screen and existed before the dialog opened.
+        let overlay = egui::Id::new("test-viewport-overlay");
+        let size = [1000.0, 800.0];
+        for _ in 0..3 {
+            frame(&ctx, size, vec![], |ui| {
+                egui::Area::new(overlay)
+                    .order(egui::Order::Foreground)
+                    .fixed_pos(egui::Pos2::ZERO)
+                    .show(ui.ctx(), |ui| {
+                        ui.allocate_exact_size(egui::vec2(size[0], size[1]), egui::Sense::click());
+                    });
+                show(ui.ctx(), &mut world);
+            });
+        }
+        let title = tr!("ed-launch-profiles-launch-profiles", "Launch Profiles");
+        let window = egui::Id::new(egui::IntoAtoms::into_atoms(title.as_str()).text());
+        let rect = ctx
+            .memory(|m| m.area_rect(window))
+            .unwrap_or_else(|| panic!("the Launch Profiles window is shown"));
+        let top = ctx.memory(|m| m.layer_id_at(rect.center()));
+        assert_eq!(
+            top.map(|layer| layer.id),
+            Some(window),
+            "the dialog, not the overlay toolbar, is on top at its center {rect:?}"
+        );
     }
 }

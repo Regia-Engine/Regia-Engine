@@ -517,7 +517,7 @@ Visual scripting of arbitrary code (no loops, functions or custom node authoring
 reach for Lua mods or Rust); per-rule `Any`-of-events (compose with two rules); replication of the
 graph asset itself (content distribution already handles assets); event payloads beyond the
 blackboard convention (a v2 field with a migrator if a real need appears); migration of graphs from
-other engines; replacing behavior trees, state trees or Lua mods (a graph *calls* them).
+other engines; replacing behavior trees, state trees or Lua mods (a graph *calls* them). Parked (O-SPECOUT, ADR-10625).
 
 ## 13. Phased plan and acceptance tests
 

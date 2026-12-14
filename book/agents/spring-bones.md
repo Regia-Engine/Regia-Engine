@@ -71,3 +71,12 @@ Example calls (`regia agent call <method> '<params json>'`; entity ids come from
 ```text
 anim.spring_reset {"entity": 4294967310}   # re-seed the chains from the animated pose next frame
 ```
+
+<!-- example-calls (ADR-12468) -->
+## More example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+anim.spring_list
+```

@@ -29,7 +29,7 @@ use crate::format::{
 };
 
 /// The `.levelvariant.ron` format version this build reads and writes.
-pub const LEVEL_VARIANT_FORMAT_VERSION: u32 = 1;
+pub const LEVEL_VARIANT_FORMAT_VERSION: u32 = 2;
 
 /// File name suffix of a level variant (`arena_night.levelvariant.ron`).
 pub const LEVEL_VARIANT_SUFFIX: &str = ".levelvariant.ron";
@@ -239,8 +239,10 @@ impl LevelVariantFile {
     /// A version newer than this build's.
     pub fn migrate(&mut self) -> Result<(), LevelVariantError> {
         match self.format_version {
-            0 => {
-                self.format_version = 1;
+            // A file without a version (the v1 shape), or v1: v2 added the optional override `via`
+            // path, which reads as empty when left out, so neither needs a data change.
+            0 | 1 => {
+                self.format_version = LEVEL_VARIANT_FORMAT_VERSION;
                 Ok(())
             }
             LEVEL_VARIANT_FORMAT_VERSION => Ok(()),
@@ -679,6 +681,7 @@ pub fn diff_levels(base_id: Guid, base: &SceneFile, edited: &SceneFile) -> Level
                                 component: component.clone(),
                                 path,
                                 value,
+                                via: Vec::new(),
                             });
                         }
                     }
@@ -794,11 +797,11 @@ pub fn level_variant_schema_fingerprint() -> String {
     ])
 }
 
-/// The `from` versions of the registered migration steps (`0 → 1`: a file without
-/// `format_version`).
+/// The `from` versions of the registered migration steps (`0 → 2`: a file without
+/// `format_version`; `1 → 2`: the override `via` path, empty when left out).
 #[must_use]
 pub fn level_variant_migration_sources() -> Vec<u32> {
-    vec![0]
+    vec![0, 1]
 }
 
 /// Reads a level variant source text: a `LevelVariant(…)` document, or a level the cook already

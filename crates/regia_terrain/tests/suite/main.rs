@@ -12,4 +12,6 @@ mod grid_origin;
 mod noise_ramp;
 mod padded_span;
 mod rect_extent;
+mod scatter_resit_cost;
+mod starter_core_layers;
 mod terrain_parity;

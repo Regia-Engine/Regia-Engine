@@ -88,3 +88,12 @@ client tries the host's address only, then the relay). `NetSession::join_route` 
 
 See [Dedicated server (agents)](net-dedicated-server.md) and the operator page
 [Dedicated server](../user-guide/dedicated-server.md#5-join-codes-and-a-relay).
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+net.relay_status
+```

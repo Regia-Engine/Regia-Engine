@@ -213,16 +213,28 @@ impl ConfigChecks {
     }
 }
 
-/// The entities whose `T` was added or changed after `since`.
+/// The entities whose `T` was added or changed after `since`. Walks the archetypes holding `T` and reads each
+/// entity's change tick rather than building a `QueryState`: this runs for every watched type on every update, and
+/// a fresh query state allocates its access sets each time while an empty result allocates nothing.
 fn changed_entities<T: Component>(world: &mut World, since: Tick) -> Vec<Entity> {
-    use regia_ecs::ecs::change_detection::{DetectChanges as _, Ref};
+    let Some(id) = world.component_id::<T>() else {
+        return Vec::new();
+    };
     let now = world.change_tick();
-    let mut query = world.query::<(Entity, Ref<T>)>();
-    query
-        .iter(world)
-        .filter(|(_, value)| value.last_changed().is_newer_than(since, now))
-        .map(|(entity, _)| entity)
-        .collect()
+    let mut out = Vec::new();
+    for archetype in world.archetypes().iter().filter(|a| a.contains(id)) {
+        for entity in archetype.entities() {
+            let changed = world
+                .get_entity(entity.id())
+                .ok()
+                .and_then(|e| e.get_change_ticks::<T>())
+                .is_some_and(|ticks| ticks.changed.is_newer_than(since, now));
+            if changed {
+                out.push(entity.id());
+            }
+        }
+    }
+    out
 }
 
 /// The archetype signature (ids and sizes, resources left out): a spawn, despawn, insert or
@@ -290,7 +302,7 @@ fn update_with(world: &mut World, checks: &mut ConfigChecks) -> usize {
         checks.archetypes = placed;
     }
     if let Some(since) = checks.since {
-        for (_, finder) in checks.watched.clone() {
+        for (_, finder) in &checks.watched {
             dirty.extend(finder(world, since));
         }
     }

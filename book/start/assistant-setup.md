@@ -50,8 +50,10 @@ question and the assistant takes the default and tells you which. If you stop pa
 | 2 Co-pilot | you | also connects to your running editor over MCP to look, take screenshots, play-test and make the edits you ask for |
 | 3 Assistant builds | the assistant | builds the game through the editor (code, content, tests, screenshots) and asks you only for decisions; keeps a short decision log in your project |
 
-In modes 2 and 3 every edit the assistant makes goes onto the editor's undo stack and shows in the Agent Changes
-panel, so you can see and revert it. Golden images stay yours: only you accept one, with `regia golden accept` at a
+In modes 2 and 3, supported editor edits use the shared undo stack and the Agent Changes panel lets you review
+agent changes. Runtime actions such as advancing frames or quitting are not reversed by editor undo; see
+[Shared undo history](../agents/undo.md) for the supported edits and external-side-effect limits.
+Golden images stay yours: only you accept one, with `regia golden accept` at a
 terminal. Switch modes at any time by saying so ("connect to my editor", "take over", "stop touching my project").
 
 Connecting (modes 2 and 3) writes one entry into your project's MCP file (for Claude Code, `<project>/.mcp.json`)

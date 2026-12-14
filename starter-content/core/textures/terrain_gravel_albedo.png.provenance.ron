@@ -1,0 +1,15 @@
+(
+    format_version: 1,
+    asset: "textures/terrain_gravel_albedo.png",
+    origin: Generated(
+        generator: "regia_templates:texgen/terrain_gravel",
+        seed: 32261,
+        params_hash: "b3:73146752a7373dbb72fcfcdf09549bbed1711d38e424fabe918c716167a3c634",
+    ),
+    license: "CC0-1.0",
+    attribution_required: false,
+    attribution_text: None,
+    copyright_holder: Some("Sphenisca Regia LLC"),
+    created: "2026-12-02",
+    content_hash: "b3:1d0d6ad82aea9ed5ccd5b91d2e97eaa0e9c07d6a15c4cb9edf49eb31a182c7d4",
+)

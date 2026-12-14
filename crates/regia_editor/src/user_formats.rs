@@ -96,6 +96,14 @@ pub fn user_format_fingerprints() -> Vec<LiveEditorFormat> {
             fingerprint: crate::inspector::pinned::pins_schema_fingerprint(),
         },
         LiveEditorFormat {
+            name: "render-layers",
+            files: &["/render_layers.ron"],
+            version_const: "RENDER_LAYERS_FORMAT_VERSION",
+            version: crate::render_layers::RENDER_LAYERS_FORMAT_VERSION,
+            migration_sources: crate::render_layers::render_layers_migration_sources(),
+            fingerprint: crate::render_layers::render_layers_schema_fingerprint(),
+        },
+        LiveEditorFormat {
             name: "saved-searches",
             files: &["/saved_searches.ron"],
             version_const: "SAVED_SEARCHES_FORMAT_VERSION",
@@ -162,6 +170,10 @@ pub const NOT_EDITOR_FORMATS: &[(&str, &str)] = &[
     (
         "BREAKPOINTS_VERSION",
         ".regia/logic_breakpoints.ron: per-user logic debugger state under the ignored .regia/ folder, never shipped; an unreadable or unknown version is reported and never overwritten (ADR-8021, review 3616 L1/L3)",
+    ),
+    (
+        "INSTANCES_VERSION",
+        ".regia/pie_instances.ron: per-user play-in-editor instance settings under the ignored .regia/ folder, never shipped; an unreadable or unknown version is reported and never overwritten (ADR-13432)",
     ),
 ];
 
@@ -312,6 +324,7 @@ mod tests {
             crate::viewport_ops::SNAP_STEPS_FILE,
             crate::saved_searches::PERSONAL_FILE,
             crate::saved_searches::PROJECT_FILE,
+            crate::render_layers::RENDER_LAYERS_FILE,
             "layouts/arena.editor_layout.ron",
             "layouts/arena.workspace.editor_layout.ron",
             "profiles/ui.editor_profile.ron",

@@ -206,6 +206,11 @@ mod tests {
     fn app_with_object() -> (App, Entity, Entity) {
         let mut app = App::new();
         app.add_plugins((MinimalPlugins, SmartObjectPlugin));
+        // Pin the frame clock so host scheduling stalls cannot advance `FixedUpdate` mid-test and
+        // trigger an extra index rebuild.
+        app.insert_resource(regia_app::TimeUpdateStrategy::ManualDuration(
+            std::time::Duration::ZERO,
+        ));
         let object = app.world_mut().spawn(SmartObject::default()).id();
         let slot = app
             .world_mut()
@@ -249,6 +254,21 @@ mod tests {
         .expect("claims");
         app.update();
         assert_eq!(rebuilds(&mut app), Some(settled + 1));
+    }
+
+    /// `app_with_object` pins the frame clock so host scheduling stalls cannot advance
+    /// `FixedUpdate` mid-test and trigger an extra index rebuild.
+    #[test]
+    fn app_with_object_uses_a_manual_clock() {
+        let (app, _object, _slot) = app_with_object();
+        assert!(
+            matches!(
+                app.world().get_resource::<regia_app::TimeUpdateStrategy>(),
+                Some(regia_app::TimeUpdateStrategy::ManualDuration(_))
+            ),
+            "MinimalPlugins defaults to wall-clock Automatic time, which lets host stalls fire \
+             FixedUpdate mid-test and add an unexpected index rebuild"
+        );
     }
 
     #[test]

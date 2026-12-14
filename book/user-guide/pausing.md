@@ -106,9 +106,11 @@ fn on_pause_menu(mut events: MessageReader<PauseScreenEvent>, mut switch: ResMut
 
 ## Multiplayer
 
-In a networked session the pause is refused: one player cannot freeze everyone else's game. The
-refusal sends `PauseRefused` with the reason `networked_session`, so you can tell the player. A pause
-where the host freezes the game for everyone is planned for later.
+In a networked session without the multiplayer pause plugin, a local pause is refused: one player cannot freeze
+everyone else's game. The refusal sends `PauseRefused` with the reason `networked_session`, so you can tell the
+player. With `regia_net::pause::NetPausePlugin` and a `NetPause` resource installed, the pause key sends a pause
+or resume request to the session's authority, which freezes or resumes every peer on the same agreed tick per the
+match's `[game.pause_policy]` settings (see [The pause key and the Paused screen (agents)](../agents/game-pause.md)).
 
 ## Agents
 

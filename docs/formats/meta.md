@@ -1,4 +1,4 @@
-# `.meta` sidecar (`meta`, v3)
+# `.meta` sidecar (`meta`, v4)
 
 Every source under `assets/` has a `<file>.meta` next to it: its asset id, importer, importer settings,
 sub-asset ids and provenance (`docs/specs/12-assets.md` § 1, `docs/specs/23-agent-native.md` § 5). The
@@ -11,7 +11,8 @@ example [`meta.example.ron`](meta.example.ron).
 |---|---|---|
 | 1 | Frozen at M4. | — |
 | 2 | The importer setting `lossless_clips` (ADR-7819). | v1 → v2 drops a `lossless_clips` field from `settings` (a v1 glTF importer ignored it, a v1 BVH importer refused it), so the switch is off; every other field keeps its value text and order. `regia upgrade-project --write` rewrites only the version number of a file whose settings never named the key (comments kept). |
-| 3 | One v2 → v3 step for two fracture additions: fracture bias and clustering inside `settings` (ADR-10405: optional `bias`, `impact_at`, `clusters`, `spread`) and the glTF importer's `fracture` block's `support_box` and `sites` (ADR-10569; `sites` wins over `bias`/`clusters` when both are named, ADR-10705). | v2 → v3 stamps `format_version`, leaves the ADR-10405 keys as they are, and drops `support_box` and `sites` from a `fracture` block that named them (a v2 glTF importer ignored both), so the cook stays what it was; every other field keeps its value text and order. `regia upgrade-project --write` rewrites only the version number of a file whose block never named them (comments kept). The example below is a version-2 file; the loader stamps it to 3. |
+| 3 | One v2 → v3 step for two fracture additions (shipped in v0.8.1): fracture bias and clustering inside `settings` (ADR-10405: optional `bias`, `impact_at`, `clusters`, `spread`) and the glTF importer's `fracture` block's `support_box` and `sites` (ADR-10569; `sites` wins over `bias`/`clusters` when both are named, ADR-10705). | v2 → v3 stamps `format_version`, leaves the ADR-10405 keys as they are, and drops `support_box` and `sites` from a `fracture` block that named them (a v2 glTF importer ignored both), so the cook stays what it was. |
+| 4 | Per-clip `lossless_clip_names` list inside `settings` (ADR-13933, ADR-13956: one step from v0.8.1's shipped v3). | v3 → v4 drops `lossless_clip_names` from a v3 file (a v3 importer ignored that key), so an upgraded file keeps the cook it had. A v4 file keeps the list. Every other field keeps its value text and order. `regia upgrade-project --write` rewrites only the version number of a file whose settings never named the dropped key (comments kept). |
 
 A file with a newer `format_version` is refused with `unsupported meta format version`.
 
@@ -35,6 +36,23 @@ decoded. Off (the default, or `false`) the clip's joint tracks are compressed (A
 authored key. A value other than `true` or `false` is a malformed setting, handled as each importer handles one (BVH: a cook error; glTF, FBX and USD: a warning and the default settings, so the clips compress). Flipping the switch recooks the
 source on the next incremental cook; a source that leaves it off keeps its cache key.
 
+## `lossless_clip_names`
+
+```ron
+(
+    format_version: 4,
+    id: "67e55044-10b1-426f-9247-bb680e5fe0c8",
+    importer: "gltf",
+    settings: "(lossless_clip_names: [\"take\"])",
+)
+```
+
+When the key is present, each named clip cooks lossless even if `lossless_clips` is false, and the BVH importer
+skips key reduction for that clip (its rotation and translation tolerances are treated as 0, which still drops
+keys that sit on the line between their neighbors). A missing key keeps the source-wide bool and still runs key
+reduction. The source-wide bool still cooks every clip lossless and does not skip reduction. An empty name, or a
+value that is not a list of strings, is a malformed setting. A v2 file that named the key upgrades without it.
+
 ## `fracture`: box supports and the site choice (v3)
 
 ```ron
@@ -53,3 +71,17 @@ or `free: true` the cook fails with `fracture_meta_support_conflict`, and a box 
 `explicit([(x, y, z), ...])` (the mesh's space; `chunks` is ignored), `impact(at: (x, y, z), bias: 0.0 | 1.0 | 2.0)`
 or `clusters(clusters: N, spread: F)`, each with the block's `chunks` and `seed`; absent is the seeded
 best-candidate default. Both are omitted when unset, so a block without them keeps its text and its cook cache key.
+
+## Terrain `georeference` (v3, spec 137)
+
+A terrain layer sidecar may carry
+`settings: "(georeference:(latitude_deg:45.0,longitude_deg:-73.0,altitude_m:20.0))"`.
+This WGS84 ellipsoidal anchor identifies the center of an already-generated local
+meter-spaced terrain; it does not request sample reordering on reimport.
+The setting is validated and included in the terrain settings hash. An absent
+anchor keeps the previous cache key. The key is additive: earlier releases read no
+terrain sidecar settings, the v2→v3 step leaves settings text unchanged, and the v3
+schema fingerprint does not include it (like the other per-importer keys no migration
+rewrites). Settings text that does not parse as a RON object carries no anchor; a present
+`georeference` value with bad fields or out-of-range coordinates fails the cook. No
+additional version step is added.

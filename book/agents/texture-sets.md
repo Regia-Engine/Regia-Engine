@@ -87,3 +87,12 @@ same material group, so the opaque pass's `material_batches` in `render.get_fram
 whatever the census says. The census still counts by texture set: it measures what groups shared by
 texture set would save on devices that cannot carry the table (tier `material_ssbo`), which is the
 open question of ADR-356 step 2b.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+render.texture_sets
+```

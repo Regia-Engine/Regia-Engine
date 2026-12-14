@@ -633,3 +633,97 @@ fn a_component_filter_narrows_a_long_component_list() {
     assert!(!has(&tree, "PointLight"), "{:?}", texts(&tree));
     assert!(!has(&tree, "Collider"));
 }
+
+/// A component under trial: experimental as a whole, one field already deprecated.
+#[derive(Component, Reflect, Clone, Debug, Default, PartialEq)]
+#[reflect(Component, Default, @regia_ecs::attrs::EditorStatus::Experimental)]
+struct Trial {
+    #[reflect(@regia_ecs::attrs::EditorStatus::Deprecated)]
+    old_rate: f32,
+    speed: f32,
+}
+
+/// INS-09: an experimental component draws its banner and its deprecated field a tag (named for
+/// a screen reader); `editor.inspect_selection` reports both; the header's manual button queues
+/// the same manual page and section `editor.help_context` answers for the component.
+#[test]
+fn ins09_component_header_opens_manual_and_status_banner_draws() {
+    let mut app = app();
+    app.register_type::<Trial>();
+    let entity = app
+        .world_mut()
+        .spawn((
+            Name::new("Rig"),
+            Transform::default(),
+            PointLight::default(),
+            Trial::default(),
+        ))
+        .id();
+    select(app.world_mut(), entity);
+    let ctx = egui::Context::default();
+    let world = app.world_mut();
+    let tree = frame(&ctx, world, Vec::new());
+    let header = find(&tree, "Trial").unwrap_or_else(|| panic!("{:?}", texts(&tree)));
+    click(&ctx, world, header, egui::PointerButton::Primary);
+    let tree = frame(&ctx, world, Vec::new());
+    assert!(
+        has(
+            &tree,
+            "Trial is experimental: its fields and behavior may change."
+        ),
+        "{:?}",
+        texts(&tree)
+    );
+    assert!(has(&tree, "old_rate is deprecated"), "{:?}", texts(&tree));
+    assert!(!has(&tree, "speed is deprecated"));
+
+    let out =
+        crate::agent_ext::test_support::inspect_selection(world, &serde_json::json!({})).expect("inspect");
+    let components = out["components"].as_array().expect("components");
+    let trial = components
+        .iter()
+        .find(|c| c["component"] == "Trial")
+        .unwrap_or_else(|| panic!("{out}"));
+    assert_eq!(trial["status"], "experimental", "{trial}");
+    let field = |path: &str| {
+        trial["fields"]
+            .as_array()
+            .and_then(|fields| fields.iter().find(|f| f["path"] == path))
+            .cloned()
+            .unwrap_or_else(|| panic!("{path}: {trial}"))
+    };
+    assert_eq!(field("old_rate")["status"], "deprecated");
+    assert!(field("speed").get("status").is_none());
+    let light = components
+        .iter()
+        .find(|c| c["component"] == "PointLight")
+        .unwrap_or_else(|| panic!("{out}"));
+    assert!(light.get("status").is_none(), "{light}");
+
+    // The PointLight header's manual button.
+    world.remove_resource::<crate::about::PendingHelp>();
+    let tree = frame(&ctx, world, Vec::new());
+    let header = find(&tree, "PointLight").unwrap_or_else(|| panic!("{:?}", texts(&tree)));
+    click(&ctx, world, header, egui::PointerButton::Primary);
+    let tree = frame(&ctx, world, Vec::new());
+    let button =
+        find(&tree, "Open the manual for PointLight").unwrap_or_else(|| panic!("{:?}", texts(&tree)));
+    click(&ctx, world, button, egui::PointerButton::Primary);
+    let expected = crate::about::context_help_in(
+        &crate::about::search_roots(),
+        Some(crate::shell::Panel::Inspector),
+        Some(&crate::about::HoveredField {
+            component: "PointLight".into(),
+            path: String::new(),
+        }),
+    );
+    assert_eq!(expected.panel, Some("inspector"));
+    assert!(
+        expected.path.is_some(),
+        "the repository's book is found: {expected:?}"
+    );
+    let queued = world
+        .get_resource::<crate::about::PendingHelp>()
+        .map(|pending| pending.0.clone());
+    assert_eq!(queued, Some(expected));
+}

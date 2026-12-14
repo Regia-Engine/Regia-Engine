@@ -4,11 +4,32 @@
 convex-hull and heightfield colliders — no events, joints, queries or character controller). Everything
 else, and the acceptance in § 6, is M20.
 
+**Physics v2 (ADR-14144):** the deterministic core that replaces this backend lives in
+[spec 142](142-physics-v2.md): `Mode::Strict` / `Mode::Fast`, the `DetMath` providers and the
+`regia_phys_core` crate. This spec stays the contract for the shipping `regia_physics` API, which
+spec 142 § 9 keeps.
+
 ## 1. Integration model
 - `PhysicsWorld` resource owns rapier's sets (`RigidBodySet`, `ColliderSet`, `ImpulseJointSet`,
   `MultibodyJointSet`), pipeline, broad/narrow phase, island manager, CCD solver, query pipeline.
   Rapier handles are stored in `RigidBodyHandle`/`ColliderHandle` components (internal, not saved).
 - Steps run in `FixedUpdate` (default 60 Hz; project setting). Gravity from `LevelSettings`.
+- **Stepping (ADR-14717):** before `Update`, the frame's simulation time becomes zero or more fixed steps under
+  `FixedTime::policy`. `StepPolicy::Fixed` (default, the only policy lockstep builds accept: the
+  `physics-cross-platform-determinism` feature forces it back with a logged error) runs whole steps of `1 / hz` and banks the
+  remainder. `StepPolicy::EvenSplit { max_step }` (Fast-mode physics and presentation only) runs
+  `n = min(ceil(delta / max_step), max_substeps)` steps of `delta / n` in integer nanoseconds, the remainder spread a
+  nanosecond each over the last steps so no step passes `max_step` and the steps sum to the frame; nothing is banked,
+  so `FixedTime::overstep_fraction()` is 1 and interpolation renders the last stepped pose (ADR-14793).
+  Under either policy time past `max_substeps` steps is dropped (`FixedTime::dropped_time_total`), and
+  `FixedTime::step()` is the running step's length, so the physics `dt` follows it. `PhysicsSettings::step_policy`
+  sets the policy each `PreUpdate`; agent `physics.settings` reads and sets it, `physics.stats` reports the last
+  frame's steps.
+- **One frame, several steps:** gameplay sees a frame as one step. `ExternalForce` acts on every step;
+  `ExternalImpulse` and `Teleport` apply once, before the first step, and are consumed only by a frame that stepped
+  (a frame with no step keeps them). Physics v2 (`regia_phys_core`) follows the same rules through
+  `World::step_frame(&mut FrameInput, &[dt])`: one-shots wait in the caller's `FrameInput` across a zero-step frame,
+  while forces and torques, which act over the frame's time, are dropped by it.
 - Sync each fixed step:
   1. ECS → rapier: create/remove bodies and colliders for added/removed components; push changed
      `Transform` for `Kinematic` bodies (as next kinematic position) and for teleported bodies (the `Teleport`
@@ -25,11 +46,23 @@ else, and the acceptance in § 6, is M20.
 - **Interpolation:** `PostUpdate/PhysicsSync` interpolates rendered transforms of dynamic bodies between
   previous and current fixed-step poses using `FixedTime::overstep_fraction()` (per-body opt-out).
 - Conversion between glam and rapier's `glamx`/nalgebra types centralised in `convert.rs`.
+- **Sleep, start asleep, mass source and scale (Regia Physics core, ADR-14785).** `regia_phys_core` reports every
+  island that falls asleep and every body actually woken (`EventKind::Sleep`/`Wake` in the tick stream,
+  `World::sleep_events()`), in body-id order, once per body; an awake body asked to wake reports nothing, and a wake
+  requested between steps is delivered with the next step. `BodyDef::start_asleep` creates a dynamic, sleep-enabled body
+  asleep with zero velocity and no event; touching start-asleep bodies join one sleeping island at the first contact
+  update without waking. Each body's mass is `MassSource::Derived` (shape × density, recomputed on shape or density
+  change) or `MassSource::Override { data, rescale }` (`set_mass_data`, `set_mass_override`, `clear_mass_override`).
+  `World::set_body_scale` scales the body's kept base geometry (spheres and capsules uniformly only); a derived mass is
+  recomputed from the scaled shape, an override with `rescale` is scaled by k = sx·sy·sz (center by S, inertia through
+  the second-moment tensor), and one without `rescale` is kept exactly. All of it lives in the optional `SLMS` snapshot
+  section, written only when used, so existing snapshots and state hashes are unchanged.
 
 ## 2. Components (all `Reflect`, editable)
 | Component | Fields |
 |---|---|
-| `RigidBody` | `kind: Dynamic|Kinematic|Static`, linear/angular damping, gravity scale, `ccd`, `can_sleep`, `locked_axes` (translation/rotation per axis), dominance group |
+| `RigidBody` | `kind: Dynamic|Kinematic|Static`, linear/angular damping, gravity scale, `ccd`, `can_sleep`, `locked_axes` (translation/rotation per axis), dominance group, `start_asleep` (dynamic and `can_sleep` only; spawns asleep, ADR-14785) |
+| `ColliderScale` (planned, not yet in `regia_physics`) | `Ignore` (default: `Transform` scale does not reach the collider) or `FromTransform { rescale_explicit_mass }` (the collider takes the entity's scale; an explicit `Mass` is scaled by volume when `rescale_explicit_mass` is set and kept otherwise, ADR-14785). Until it lands, `Transform` scale does not reach colliders and `physics.body_mass` reports `rescale: false` |
 | `Mass` | `Auto` (from density) or explicit mass + center of mass + principal inertia |
 | `Collider` | `shape`, `offset: Transform`, `sensor: bool`, inline friction/restitution/density + combine rules; a `PhysicsMaterialRef(name)` beside it takes the values of a `.physmat.ron` `PhysicsMaterial` from the `PhysicsMaterials` registry (ADR-2424, `docs/formats/physmat.md`), `layer: CollisionLayer`, `active_events` |
 | `ColliderShape` | `Box{half_extents}`, `Sphere{radius}`, `Capsule{half_height, radius, axis}`, `Cylinder{half_height, radius, axis}`, `Cone{half_height, radius, axis}`, `ConvexHull{points}`, `TriMesh{vertices, indices}` (static/kinematic only; a `MeshCollider { mesh }` beside a body builds it from a cooked mesh asset, every part of a glTF's model or one mesh by id, LOD 0, with a `MeshColliderStatus`; on a dynamic body the vertices' convex hull, ADR-10569), `HeightField` (terrain, M13/M14), `Compound{shapes: Vec<(Transform, Shape)>}` |
@@ -56,12 +89,33 @@ A child entity with a `Collider` and no `RigidBody` attaches to the nearest ance
 - Events (ECS events + routed to scripts as `ScriptEvent`): `CollisionStarted{entity_a,entity_b}`, `CollisionEnded`,
   `TriggerEnter{trigger, other}`, `TriggerExit`, `ContactForce{entity_a,entity_b,total_force}` (threshold per
   collider; routed to both participants' scripts as `ScriptEvent::ContactForce{entity, other, total_force}`, ADR-7233).
+  Every event also carries `step` (the fixed step that raised it, `PhysicsStats::steps` after that step) and `seq`
+  (its index among that step's physics messages); `PhysicsEvent` carries all six kinds (with `JointBroken`) in one
+  channel in `(step, seq)` order, and each typed channel is in that order too (ADR-14783).
+  **Delivery guarantee:** a frame that runs N fixed steps delivers every event of all N steps to its `Update`
+  readers, in step order; several events for one pair in one frame are all delivered (begin, end, begin), none merged
+  or dropped. The frame's fixed steps run back to back before `Update` and message buffers swap once per frame in
+  `First`, so step 1's events of a three-step frame are still readable in `Update`. A frame that runs no fixed step
+  delivers none; no event is lost to it, events arrive with the frame whose steps raise them. A reader that skips a
+  whole frame loses that frame's events (the usual two-frame message lifetime). Agent: `physics.events` (bounded
+  log, `since_step`, `kinds`) and `physics.stats` `events_last_frame`. The physics core keeps the same order for a
+  host that steps it directly: `World::set_frame_events` collects each step's `TickEvent`s (each with its `step`)
+  into one frame list.
+  `BodySlept{entity, step}` and `BodyWoke{entity, step}` report a body falling asleep and a sleeping body woken
+  (once each, in body order; an awake body woken again reports nothing, ADR-14785).
 - Queries (`PhysicsQuery` system param + `ScriptCtx::physics()`): `raycast`, `raycast_all`,
   `shapecast(shape, from, dir, max)`, `overlap(shape, pose)`, `closest_point`, with `QueryFilter
   { layers, exclude_entities, exclude_sensors, predicate }` (set through builder methods). Results return
   `Entity`, point, normal, distance/toi; `closest_point` returns the point, whether the query point is inside, the
   outward surface normal and the signed distance (negative inside; the nearest surface point is
   `query - normal * distance`, ADR-7233).
+- *As built (ADR-14719):* `Collider.role` is `ColliderRole::{Solid, Sensor, QueryOnly}` (`sensor: true` still means
+  `Sensor`; `sensor` with `QueryOnly` is refused). A query-only collider is found by every query but never pairs, so it
+  raises no contact or trigger event and has no mass; a query tests only its layer bit against the query mask.
+  `Collider.query_shape` is an optional second shape for queries only, within 1 m of the collider's bounds;
+  `QueryFilter::geometry(QueryGeometry::Complex)` tests it where present (the collider's shape elsewhere), the default
+  `Simple` never does. Both fields are optional in saved scenes; `regia_phys_core` carries the same as `ShapeDef.role`
+  and `ShapeDef.query_geometry`, saved in an optional `QGEO` snapshot section.
 - Debug draw: colliders (`physics` gizmo group), contacts, joints and center of mass (`regia_physics::debug_draw`, agent `physics.debug_draw {on, kinds}`; free while off, ADR-2424); AABBs are not drawn.
 
 ## 4. Character controller
@@ -85,12 +139,15 @@ A child entity with a `Collider` and no `RigidBody` attaches to the nearest ance
   by default; costs speed) makes a measured subset of rapier bit-identical across the targets measured
   (ADR-8511). It is not a lockstep promise (ADR-8841).
 - Lockstep games (ADR-8841): a lockstep simulation reads only the steps and queries of the lockstep closure
-  (`docs/ci/lockstep-closure.toml`: `regia_detsim`, `regia_world_geom`, `regia_nav::det`, `regia_rules`,
+  (`docs/ci/lockstep-closure.toml`: `regia_phys_core`, `regia_detsim`, `regia_world_geom`, `regia_nav::det`, `regia_rules`,
   `regia_net::lockstep`). Rapier output never feeds back: the simulation reads no rapier pose, velocity, contact,
   query hit or event. Hover, ground vehicles, projectiles, body contacts and world gravity have lockstep forms in
   `regia_detsim`; rigid bodies (stacking, joints, ragdolls, cloth, destruction) are presentation-only in a lockstep
-  game and not promised there until the maintainers rule otherwise. The table per model and genre is in the book page
-  "Movement models".
+  game and are not promised there (ADR-10584).
+  `regia_detsim::contact` still pushes discs apart in one pass. It does not promise a resting stack: masses
+  1 kg, 100 kg, 1 kg, 100 kg pressed into a static disc at 4 m/s² and 60 Hz have crossed by tick 60, with
+  centres `[0.5012444, 1.5042899, 1.2512444, 2.5042899]` m. Masses 100, 1, 100, 1 kg stayed in spawn order
+  for 200 ticks of the same press. The alternatives are on the book page "Movement models".
 - Measured cross-platform (ADR-8511): with `physics-cross-platform-determinism` five rapier scenarios (stack,
   ramp, revolute chain with limits, character controller, ray-cast car) hash equal per step on the measured
   targets; without it they differ from the first steps. The subset is evidence, not a promise (ADR-8841 (4)): a lockstep game
@@ -173,3 +230,151 @@ A child entity with a `Collider` and no `RigidBody` attaches to the nearest ance
   are dropped first) and looked up by binary search; wheel settings are capped at `MAX_VEHICLE_SETTING` (1e9); a static
   collider resized in place forces one rebuild of a vehicle's private world; `vehicle_track::step_for` refuses more than
   `MAX_TRACK_STEPS` steps.
+
+## 8. Backends (ADR-14239)
+
+The public API stays rapier-typed; the seam is internal to `regia_physics` (`src/backend/`, private module):
+
+- **Traits.** `WorldBackend` (wake, step), `BodyOps` (insert, remove, state, kinematic pose, velocity, force,
+  impulse), `ShapeOps` (collider insert and remove, parent), `QueryOps` (closest and all ray hits, shape cast,
+  shape and box overlap, closest point), `EventSource` (drain the step's events, resolve a pair participant) and
+  `JointOps` (insert a core joint from `Joint`, liveness, contacts on or off, last-substep force and torque).
+  They are implemented for `PhysicsWorld`; every call site names that type, so dispatch is static and nothing
+  is a trait object per body or per contact. A second backend brings its own world type with the same traits.
+- **What crosses the seam.** Regia plain types only: the handle components (`RigidBodyHandle`,
+  `ColliderHandle`, `JointHandle`: an index and a generation), `ColliderShape`, `Collider`, `RigidBody`, `Mass`, `Joint`,
+  `PhysicsLayers`, `(Vec3, Quat)` poses, and the seam's own records (`BodyState`, `RayHitRecord`,
+  `ShapeHitRecord`, `PointHitRecord`, `StepParams`, `StepOutcome`). A query's filter crosses as a `QueryScope`
+  (layer table, query layer, mask, sensor exclusion, an entity predicate).
+- **`backend::rapier`** is the one implementation. The step systems, the body and collider sync, the impulse and
+  force writes, `WorldQueries`, the event flush, `sync_joints` and `check_joint_breaks` go through the traits
+  (`backend::rapier_joints` builds the rapier joints).
+- **Rapier-only capabilities.** These parts of the public API or of the internals reach rapier directly. A second
+  backend reports each as unsupported until it implements it; the conformance list's `rapier-only` rows need them.
+
+  | Capability | What reaches rapier |
+  |---|---|
+  | `world-sets` | `PhysicsWorld`'s public rapier sets (bodies, colliders, joints, islands, phases, pipeline) |
+  | `query-pipeline` | `PhysicsWorld::query_pipeline` |
+  | `rapier-handle-conversions` | `RigidBodyHandle::from_rapier`/`to_handle`, the collider and joint handle equivalents, `convert` |
+  | `shared-shape-conversion` | `shape_to_shared_shape` |
+  | `gravity-vector` | the `Gravity` resource's rapier vector |
+  | `joints` | `JointHandle::from_rapier`/`to_handle` and the public impulse joint set (core joints go through `JointOps`) |
+  | `multibody-joints` | the multibody joint set |
+  | `joints-d6` | the per-axis ball joint and joint drives |
+  | `character-controller` | `move_character` and the ground probes |
+  | `vehicles` | `vehicle`, `vehicle_tire`, `vehicle_trailer`, `vehicle_snapshot`, `vehicle_proving` |
+  | `hover`, `aero`, `force-fields`, `pd-controller` | the hover, aerodynamics, force-field and PD body writers |
+  | `swept-ccd` | `SweptCcd` and `ccd_step` |
+  | `destruction` | the destruction bridge and impact reader |
+  | `cloth-colliders` | cloth collision against world colliders |
+  | `terrain-tiles` | terrain tile colliders (they use the backend's collider builder) |
+  | `contact-query` | contact manifold reads |
+  | `debug-draw` | the physics debug-draw collector |
+  | `state-digest` | `stream_hooks` state hashing |
+
+- **Conformance list.** `crates/regia_physics/tests/conformance.toml` lists every regia_physics test file, the
+  physics tests of dependent crates and the samples that use physics, each tagged `alpha`, `later`, `rapier-only`
+  or `2d` with the capabilities it needs. `cargo xtask phys-conformance --check` validates the list (every test file
+  listed, `alpha` rows need only alpha capabilities); the default mode runs the `alpha` rows and prints
+  `N of M alpha files green (backend <name>)`. A row whose file is behind `#![cfg(feature = ..)]` names those features
+  in its `features` field, and a row is green only when `cargo test` succeeds and runs at least one test: libtest
+  exits 0 when a filter matches nothing or a feature-gated file compiles empty.
+- **Parity harness.** `tests/backend_parity.rs` builds 13 scenes through the public facade on a reference and a
+  candidate backend and compares query hits (same entity, distance within 1 mm + 0.1 %, normal within 1°, multi-hit
+  lists ordered by distance then entity), events as a set per tick (the facade documents no order between pairs within
+  a step), and rest poses (5 mm, 1°). Until a second backend exists the candidate is rapier.
+
+## 9. Prediction with rewind (ADR-14720)
+
+A predicting peer runs its Physics v2 world ahead of the authority and corrects it when an authoritative
+state for a past tick arrives. `regia_phys_core::predict` holds the driver; `regia_physics::prediction` wraps it
+for the ECS.
+
+- **Time.** The state at tick `N` is the world after `N` steps (`World::step_count() == N`). The commands stored
+  for tick `N` are the ones applied before the step from `N` to `N + 1`.
+- **`PredictionSettings`.** `dt`; `window_ticks` (default 32): ticks of history kept; `checkpoint_every`
+  (default 1, at most `window_ticks`): ticks between whole-world checkpoints; `max_resim_ticks_per_frame`
+  (default 64): steps re-run between two `Predictor::step` calls; `thresholds` (default 1 cm, 0.01 rad,
+  5 cm/s, 0.05 rad/s) and per-body `overrides`, kept sorted by `BodyId`; `strict_check` (on in debug builds).
+- **`Predictor::step`** applies the tick's `WorldCommand`s, steps the world and records the tracked bodies'
+  pose and velocities. On a checkpoint tick it saves the world into a ring of `window_ticks + 1` slots, each
+  reusing its byte buffer (`state::snapshot_into`). Once the buffers have grown it allocates nothing beyond
+  `World::step` itself.
+- **`Predictor::reconcile(tick, authority)`.** The authority is a list of `(BodyId, BodyState)` or a whole-world
+  snapshot taken at the tick. Outcomes:
+  - every tracked error under its threshold: `Within`, nothing moves;
+  - past threshold: restore the newest checkpoint at or before the tick, replay the stored commands to the
+    tick, write the authority there, replay to the present while re-recording the history: `Resimulated`
+    (with the ticks re-run and the corrected bodies);
+  - older than the history: `TooOld`, nothing moves;
+  - a rewind that would pass `max_resim_ticks_per_frame`: the error at the tick (authority minus history) is
+    applied to the present state and the history restarts at the present: `BudgetExceeded`;
+  - a tick after the present is an error (`future_tick`).
+  Errors compare squared lengths; orientation compares the squared vector part of `q_auth · conj(q_hist)` (the
+  squared sine of half the relative angle, exactly zero for an exact prediction) against a precomputed
+  `sin²(θ / 2)`, which keeps sub-milliradian thresholds meaningful in `f32`; the reported angles and lengths go
+  through `PinnedLibm`. A re-simulation that fails part-way (a stored command that no longer applies after the
+  authority, or an authority snapshot that does not decode) skips what failed, still steps the world back to the
+  present, restarts the history at the next `step` and returns the first error.
+- **Events while re-simulating are not live.** They already happened (or did not) when the ticks first ran.
+  The continuous-collision hits and sensor crossings of re-run steps go to `Predictor::replayed_events`.
+  Contact begin/end, sleep and wake events are not exposed per step by `World` yet, so a re-simulation drops
+  them.
+- **Strict check.** Re-running the ticks before the authority must reproduce the recorded history bit for bit;
+  a mismatch (the host changed the world outside the command store) is counted in
+  `PredictionStats::history_mismatches`, and with `strict_check` set it is also a debug assertion.
+- **Presentation.** `Resimulated` and `BudgetExceeded` list each corrected body's pose before and after;
+  the facade hands those to a `CorrectionSmoother`, so the drawn pose blends from what was shown toward the
+  corrected simulation while the simulation itself stays exact.
+- **Facade.** `PhysicsPrediction` (resource) owns a `World`, the predictor, the smoother and sorted
+  entity-to-body bindings. It needs the Physics v2 backend: the rapier backend has no bit-exact save and
+  restore, so `PhysicsPrediction::new` answers `unsupported_backend` for it. Agent methods:
+  `physics.prediction_stats`, and `physics.prediction_inject` (development builds only), which adds an error at
+  a past tick and reconciles (`book/agents/physics-prediction.md`).
+- **Determinism.** Plain Rust on the deterministic path; no hash-map iteration, entity and body order
+  throughout. `tests/predict_rewind.rs` pins the `StateHash` after 600 ticks with 10 authorities (three past
+  threshold, one too old, one over budget).
+- **Scope.** Rigid-body prediction for networked ECS entities (spec 73 § 15) stays out of scope until after the
+  v1 alpha; this section is the core-level driver a host can use directly.
+
+## 10. Capture hook (ADR-14718)
+
+A narrow per-step hook a physics recorder, a debugger or an agent probe reads the simulation through. It reports;
+it never changes the simulation.
+
+- **Contract.** A `StepObserver` (`regia_phys_core::capture`) names its `CaptureChannels` and is called with a
+  `StepInfo` (the world's step count after the step, the fixed `dt`, the step's index within the current frame and,
+  for sub-step calls, the solver sub-step index) and a `StepView` after every fixed step. When `solver_substeps()`
+  is true it is also called after every solver sub-step. The view lends read-only records for the enabled channels
+  only: a disabled channel's accessor returns `None`, and records are visited through callbacks, so nothing is
+  copied unless the observer copies it.
+- **Channels.** `BODIES` (pose, velocities, awake, type, mass), `SHAPES` (bounds, material, filter bits and a
+  revision; `changed_since(step)` visits only the shapes changed at or after a step), `CONTACTS` (pair, normal, up
+  to four points), `QUERIES` (every query run through a tapped query world, with its hits), `JOINTS` (type, bodies,
+  error, impulse, broken), `CHARACTERS` (every tapped swept move), `BROADPHASE` (proxy bounds) and `USER` (gameplay
+  debug draws: sphere, box, line, arrow, text, each with a tag, a color and an optional entity). The default set is
+  bodies, shapes, contacts and user. `StepView::supported()` says what the backend fills; a supported-but-empty
+  channel returns an empty set, not `None`.
+- **Core world.** `World::set_observer`, `take_observer`, `has_observer`, `capture_channels`, `begin_frame` (resets
+  the frame index) and `capture_user_draw`. Sub-step calls carry `BODIES` only and come from the reference
+  solver's base-rate batch: islands on a 2x or 4x priority rate solve in a later batch of the same step, and the
+  Fast-mode wide solver makes no sub-step calls. Query and character taps report
+  only when their bit is set: `UnifiedQueryWorld` picks up the world's tap (`with_capture` overrides it) and
+  `SweptSlide::set_capture` names the mover.
+- **Facade.** The `capture` feature of `regia_physics` adds `capture::PhysicsCapture` (a resource: `attach`,
+  `detach`, `is_attached`, `channels`; changes apply in a system just before the next `step_physics`, which also starts a
+  new frame when the app's frame count moved; a system just after `step_physics` reports the step, so its signature
+  is unchanged) and `capture::draw_{sphere,box,line,arrow,text}`, which queue a USER draw
+  for the next captured step and return at once when no attached observer has USER enabled. `WorldBackend` gains
+  `set_step_observer` and `capture_begin_frame`. The rapier backend fills bodies (ids are entity bits), shapes,
+  contacts, joints (never `broken`) and user (`RAPIER_SUPPORTED`); it makes no sub-step, query, character or
+  broadphase calls, and BROADPHASE returns an empty set. The phys_core backend forwards to `World::set_observer`.
+- **Cost.** With no observer the step pays one branch and allocates nothing. Without the `capture` feature the
+  facade module, the resource and the step-side call are compiled out; `regia_agent` enables the feature.
+- **Determinism.** The observer is not part of the world's `Snapshot` or `StateHash`, a cloned world carries none,
+  and Strict worlds accept one: a Strict world steps to the same hash with an all-channels observer attached as
+  without (`strict_hash_unchanged_by_capture`, 600 steps).
+- **Agent protocol.** `physics.capture_probe` runs a fixed scene with a counting observer and returns per-channel
+  record counts and bytes; `physics.stats` reports `capture_attached` and `capture_channels`
+  (`book/agents/physics-capture.md`).

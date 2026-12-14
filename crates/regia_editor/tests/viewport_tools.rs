@@ -3642,6 +3642,59 @@ fn snap_steps_are_saved_with_the_project_and_read_back() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// The grid step's double and halve keys walk the power-of-two ladder and save the step with the
+/// project; the per-tool switches and the master switch read back through `editor.set_snap`.
+#[test]
+fn giz_11_grid_step_double_and_halve_are_saved_with_the_project() {
+    let mut app = edit_app();
+    let world = app.world_mut();
+    let (_shell, root) = shell_in_project(world);
+    let out = call(
+        world,
+        "editor.set_snap",
+        json!({ "distance": 0.3, "power_of_two": true, "angle_snap": false }),
+    )
+    .expect("set");
+    assert_eq!(
+        out["distance"],
+        json!(0.3f32),
+        "an explicit step after the ladder switch: {out}"
+    );
+    assert_eq!(out["power_of_two"], json!(true), "{out}");
+    assert_eq!(out["angle_snap"], json!(false), "{out}");
+    assert_eq!(out["grid_snap"], json!(true), "{out}");
+    let out = call(world, "editor.set_snap", json!({ "grid_step": "double" })).expect("double");
+    assert_eq!(
+        out["distance"],
+        json!(0.5),
+        "0.3 doubles to the next power of two: {out}"
+    );
+    assert!(
+        out["saved"]
+            .as_str()
+            .is_some_and(|p| p.ends_with("viewport_snap.ron")),
+        "{out}"
+    );
+    assert_eq!(
+        regia_editor::command_palette::run(world, "gizmo.grid_step_halve").as_deref(),
+        Some("Grid step 0.25 m")
+    );
+    assert_eq!(gizmo_state(world).snap_distance, 0.25);
+    let err = call(world, "editor.set_snap", json!({ "grid_step": "triple" })).expect_err("refused");
+    assert_eq!(err, "grid_step_unknown");
+    assert!(regia_editor::command_palette::run(world, "gizmo.toggle_grid_snap").is_some());
+    assert!(!gizmo_state(world).grid_snap);
+
+    let mut other = edit_app();
+    let fresh = other.world_mut();
+    fresh.insert_resource(regia_editor::agent_ext::EditorProject {
+        root: Some(root.clone()),
+    });
+    let out = call(fresh, "editor.set_snap", json!({})).expect("read");
+    assert_eq!(out["distance"], json!(0.25), "the halved step was saved: {out}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// The toolbar's step menus: opening the Grid menu and picking a preset sets the step and saves it.
 #[test]
 fn picking_a_grid_step_in_the_toolbar_sets_and_saves_it() {
@@ -3652,9 +3705,7 @@ fn picking_a_grid_step_in_the_toolbar_sets_and_saves_it() {
     let mut panel = PanelDriver::new();
     let mut draw = |ui: &mut egui::Ui| regia_editor::viewport::viewport_panel(ui, world, None, &mut state);
     panel.frame(Vec::new(), &mut draw);
-    let menu = panel
-        .text_at(&|t| t.starts_with("Grid: "))
-        .expect("the Grid step menu");
+    let menu = panel.text_at(&|t| t == "0.5 m").expect("the Grid step menu");
     panel.click(menu, &mut draw);
     let preset = panel.text_at(&|t| t == "0.25 m").expect("the 0.25 m preset");
     panel.click(preset, &mut draw);
@@ -4262,4 +4313,237 @@ fn a_parent_space_scale_runs_along_the_parents_axes() {
     .expect("own scale");
     let s = world.get::<Transform>(turned).expect("t").scale;
     assert!(close(s, Vec3::new(2.0, 1.0, 2.0), 1e-5), "own X: {s}");
+}
+
+#[test]
+fn giz_01_agent_drag_session_commits_or_restores_without_changing_redo() {
+    let mut app = edit_app();
+    let world = app.world_mut();
+    let start = Transform {
+        rotation: Quat::from_rotation_z(std::f32::consts::FRAC_PI_2),
+        ..Transform::IDENTITY
+    };
+    let entity = world
+        .spawn((
+            start,
+            regia_scene::prelude::EntityGuid(regia_core::id::Guid::new_random()),
+        ))
+        .id();
+    world.resource_mut::<Selection>().select_only(&[entity]);
+    let method = "editor.gizmo_drag_session";
+    let moved = call(
+        world,
+        method,
+        json!({
+            "mode": "translate",
+            "constraints": [{"axis": "x"}, {"axis": "x"}],
+            "amount": 2,
+        }),
+    )
+    .expect("translate along local X");
+    assert_eq!(
+        moved["constraint"],
+        json!({"axis": "x", "plane": false, "space": "local"})
+    );
+    assert_eq!(moved["committed"], true);
+    assert!((world.get::<Transform>(entity).expect("pose").translation - Vec3::Y * 2.0).length() < 1e-5);
+    assert_eq!(world.resource::<UndoStack>().undo_depth(), 1);
+    assert!(undo_world(world));
+    let revision = world.resource::<UndoStack>().revision();
+    let canceled = call(
+        world,
+        method,
+        json!({
+            "mode": "scale",
+            "constraints": [{"axis": "z", "plane": true}],
+            "amount": 2,
+            "duplicate": true,
+            "cancel": true,
+        }),
+    )
+    .expect("scale a copy's XY plane and cancel");
+    assert_eq!(canceled["canceled"], true);
+    assert_eq!(canceled["committed"], false);
+    let scale: [f32; 3] = serde_json::from_value(canceled["preview"][0]["scale"].clone()).expect("scale");
+    assert!((Vec3::from_array(scale) - Vec3::new(2.0, 2.0, 1.0)).length() < 1e-5);
+    assert_eq!(*world.get::<Transform>(entity).expect("original pose"), start);
+    let copy = canceled["preview"][0]["entity"].as_u64().expect("copy id");
+    assert_ne!(copy, entity.to_bits());
+    assert!(regia_editor::command::resolve_entity(world, copy).is_none());
+    assert_eq!(world.resource::<Selection>().entities(), &[entity]);
+    assert_eq!(world.resource::<UndoStack>().revision(), revision);
+    assert_eq!(world.resource::<UndoStack>().redo_depth(), 1);
+    assert!(redo_world(world));
+
+    let before = *world.get::<Transform>(entity).expect("pose after redo");
+    let rotated = call(
+        world,
+        method,
+        json!({
+            "mode": "rotate", "constraints": [{"axis": "y", "plane": true}],
+            "motion": [3, 8, 4], "amount": 90,
+        }),
+    )
+    .expect("rotate about an axis in XZ");
+    assert_eq!(rotated["committed"], true);
+    let expected = Quat::from_axis_angle(Vec3::new(0.6, 0.0, 0.8), std::f32::consts::FRAC_PI_2);
+    let after = world.get::<Transform>(entity).expect("rotated pose");
+    assert!(turn_between(after.rotation, expected * before.rotation) < 1e-5);
+    assert_eq!(world.resource::<UndoStack>().undo_depth(), 2);
+    let unchanged = world.resource::<UndoStack>().revision();
+    assert!(call(world, method, json!({"mode": "scale", "amount": -1})).is_err());
+    assert_eq!(world.resource::<UndoStack>().revision(), unchanged);
+}
+
+/// GIZ-02 through the agent protocol: the session reports the step it showed beside the gizmo,
+/// in the project's length unit, with snapped steps marked.
+#[test]
+fn giz_02_agent_drag_session_readout() {
+    use regia_editor::viewport::drag_readout::{DisplayUnits, LengthUnit};
+
+    let mut app = edit_app();
+    let world = app.world_mut();
+    let entity = world
+        .spawn((
+            Transform::IDENTITY,
+            regia_scene::prelude::EntityGuid(regia_core::id::Guid::new_random()),
+        ))
+        .id();
+    world.resource_mut::<Selection>().select_only(&[entity]);
+    let method = "editor.gizmo_drag_session";
+    let readout = |world: &mut World, params: Value| {
+        let mut params = params;
+        params["cancel"] = json!(true);
+        call(world, method, params).expect("drag session")["readout"].clone()
+    };
+
+    let snapped = readout(
+        world,
+        json!({ "mode": "translate", "motion": [0.3, 0, 0], "snap": true }),
+    );
+    assert_eq!(snapped["kind"], "distance");
+    assert_eq!(snapped["unit"], "m", "meters without a project unit");
+    assert_eq!(snapped["snapped"], true);
+    assert_eq!(snapped["text"], "Moved 0.500 m (snapped)");
+    let free = readout(world, json!({ "mode": "translate", "motion": [0.3, 0, 0] }));
+    assert_eq!(free["snapped"], false);
+    assert_eq!(free["text"], "Moved 0.300 m");
+
+    world.insert_resource(DisplayUnits::with_length(LengthUnit::Centimeters));
+    let moved = readout(
+        world,
+        json!({ "mode": "translate", "constraints": [{"axis": "x"}], "amount": 2 }),
+    );
+    assert_eq!(moved["kind"], "distance");
+    assert_eq!(moved["unit"], "cm");
+    assert_eq!(moved["snapped"], false);
+    assert!(
+        (moved["value"].as_f64().expect("value") - 200.0).abs() < 1e-6,
+        "{moved}"
+    );
+    assert_eq!(moved["text"], "Moved 200.00 cm");
+    let turned = readout(
+        world,
+        json!({ "mode": "rotate", "constraints": [{"axis": "z"}], "amount": 90 }),
+    );
+    assert_eq!(turned["kind"], "angle");
+    assert_eq!(turned["text"], "Turned 90.0°");
+    let scaled = readout(
+        world,
+        json!({ "mode": "scale", "constraints": [{"axis": "x"}], "amount": 2 }),
+    );
+    assert_eq!(scaled["kind"], "factor");
+    assert_eq!(scaled["text"], "Scale ×2.000");
+    assert_eq!(
+        *world.get::<Transform>(entity).expect("pose"),
+        Transform::IDENTITY
+    );
+    assert_eq!(world.resource::<UndoStack>().undo_depth(), 0);
+}
+
+/// GIZ-13 through the agent protocol: each stamp leaves the dragged copies in place and the drag
+/// continues with new ones; the whole drag is one undo step, and a canceled drag leaves nothing.
+#[test]
+fn giz_13_agent_stamps_leave_copies_in_one_undo() {
+    let mut app = edit_app();
+    let world = app.world_mut();
+    let entity = world
+        .spawn((
+            Transform::IDENTITY,
+            regia_scene::prelude::EntityGuid(regia_core::id::Guid::new_random()),
+        ))
+        .id();
+    world.resource_mut::<Selection>().select_only(&[entity]);
+    let method = "editor.gizmo_drag_session";
+    let guids = |world: &mut World| {
+        world
+            .query::<&regia_scene::prelude::EntityGuid>()
+            .iter(world)
+            .count()
+    };
+    let spots = |world: &mut World| {
+        let mut spots: Vec<[i32; 3]> = world
+            .query::<(&regia_scene::prelude::EntityGuid, &Transform)>()
+            .iter(world)
+            .map(|(_, transform)| (transform.translation * 1000.0).round().as_ivec3().to_array())
+            .collect();
+        spots.sort_unstable();
+        spots
+    };
+    let row = vec![[0, 0, 0], [1000, 0, 0], [2000, 0, 0], [3000, 0, 0]];
+
+    let revision = world.resource::<UndoStack>().revision();
+    assert!(
+        call(
+            world,
+            method,
+            json!({ "mode": "translate", "stamps": [[1, 0, 0]], "motion": [3, 0, 0] })
+        )
+        .is_err(),
+        "stamps need a duplicate drag"
+    );
+    let canceled = call(
+        world,
+        method,
+        json!({
+            "mode": "translate", "duplicate": true, "cancel": true,
+            "stamps": [[1, 0, 0], [2, 0, 0]], "motion": [3, 0, 0],
+        }),
+    )
+    .expect("canceled stamped drag");
+    assert_eq!(canceled["left"].as_array().map(Vec::len), Some(2));
+    assert_eq!(guids(world), 1, "a canceled drag leaves no copies");
+    assert_eq!(world.resource::<UndoStack>().revision(), revision);
+
+    let laid = call(
+        world,
+        method,
+        json!({
+            "mode": "translate", "duplicate": true,
+            "stamps": [[1, 0, 0], [2, 0, 0]], "motion": [3, 0, 0],
+        }),
+    )
+    .expect("stamped drag");
+    assert_eq!(laid["committed"], true);
+    let left = laid["left"].as_array().expect("left copies");
+    assert_eq!(left.len(), 2, "one copy per stamp");
+    let dragged = laid["preview"][0]["entity"].as_u64().expect("dragged copy");
+    assert!(left.iter().all(|copy| copy.as_u64() != Some(dragged)));
+    assert!(left.iter().all(|copy| copy.as_u64() != Some(entity.to_bits())));
+    assert_eq!(spots(world), row, "copies at 1, 2 and 3 m beside the original");
+    assert_eq!(world.resource::<UndoStack>().undo_depth(), 1, "one undo step");
+    assert_eq!(
+        world.resource::<Selection>().entities().len(),
+        1,
+        "the dragged copy is selected"
+    );
+
+    assert!(undo_world(world));
+    assert_eq!(guids(world), 1, "one undo removes every copy");
+    assert_eq!(
+        *world.get::<Transform>(entity).expect("pose"),
+        Transform::IDENTITY
+    );
+    assert!(redo_world(world));
+    assert_eq!(spots(world), row, "redo lays the row again");
 }

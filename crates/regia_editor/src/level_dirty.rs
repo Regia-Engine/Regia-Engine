@@ -403,9 +403,9 @@ mod tests {
     fn level_dir(root: &std::path::Path) -> std::path::PathBuf {
         let text = format!(
             r#"SceneFile(format_version: {v}, entities: [
-                (guid: "{a}", name: "a", components: {{ "regia_scene::transform::Transform": () }}),
-                (guid: "{b}", name: "b", components: {{ "regia_scene::transform::Transform": () }}),
-                (guid: "{c}", name: "c", components: {{ "regia_scene::transform::Transform": () }}),
+                (guid: "{a}", name: "a", components: {{ "regia_scene::transform::Transform": (), "regia_scene::components::CreationOrdinal": (1) }}),
+                (guid: "{b}", name: "b", components: {{ "regia_scene::transform::Transform": (), "regia_scene::components::CreationOrdinal": (2) }}),
+                (guid: "{c}", name: "c", components: {{ "regia_scene::transform::Transform": (), "regia_scene::components::CreationOrdinal": (3) }}),
             ], resources: {{}})"#,
             v = regia_scene::format::SCENE_FORMAT_VERSION,
             a = Guid::from_u128(A),

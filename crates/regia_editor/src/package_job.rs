@@ -2024,7 +2024,7 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                     required: false,
                     description: "A job id (package:<n>, clean:<n>); default the newest package job.",
                 }],
-                result: "{ job, task, state, message, lines, line_count, out, staging, log, command, result } | { job: null, state: idle }",
+                result: "{ job, task, state, message, lines, line_count, out, staging, log, command, result } | { job: null, state: idle, cli: { program, found, searched } }",
                 mutating: false,
                 permission: Permission::Read,
             },
@@ -2174,6 +2174,28 @@ mod tests {
         let status = package_status(&mut world, &json!({})).expect("status");
         assert_eq!(status["cli"]["found"], json!(true), "{status}");
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// `editor.package_status`'s result contract is what `agent.schema` and the manual publish.
+    /// The idle answer carries `cli`, so the idle alternative of the contract must name it.
+    #[test]
+    fn package_status_result_names_the_idle_cli_object() {
+        let result = methods()
+            .into_iter()
+            .find(|(schema, _)| schema.name == "editor.package_status")
+            .map(|(schema, _)| schema.result)
+            .expect("editor.package_status");
+        let idle = result
+            .split('|')
+            .map(str::trim)
+            .find(|alt| alt.contains("state: idle"))
+            .unwrap_or_else(|| panic!("no idle alternative in published contract: {result}"));
+        for field in ["cli:", "program", "found", "searched"] {
+            assert!(
+                idle.contains(field),
+                "the idle alternative must name `cli: {{ program, found, searched }}` (missing `{field}`); idle contract is: {idle}"
+            );
+        }
     }
 
     #[test]

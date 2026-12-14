@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 //! `gen.mesh` (`book/agents/gen-mesh.md`, ADR-7240): builds a `regia_gen` recipe (a base shape
 //! plus operations: extrude with bevel, lathe, box, plane clip, convex intersection, planar or box
-//! UVs, translate, scale, merge) and reports the mesh's counts, closedness, bounds, UV range,
+//! UVs, translate, scale, merge, and the union and difference of overlapping solids, ADR-10235)
+//! and reports the mesh's counts, closedness, bounds, UV range,
 //! volume and byte hash; with `mesh: true` it returns the arrays too. Pure: needs no world, no
 //! renderer and no project, and the same recipe gives the same bits on every platform.
 //!
@@ -255,5 +256,110 @@ mod tests {
             json!({ "recipe": { "shape": { "box": { "size": [1, 1, 1] } } }, "mesh": "yes" }),
         );
         assert_eq!(code(&bad.error.expect("mesh not a boolean")), "F0002");
+    }
+
+    /// The generalized winding number of the closed triangle mesh `gen.mesh { mesh: true }` returned,
+    /// at `p`: the sum of the triangles' signed solid angles seen from `p` (A. van Oosterom and
+    /// J. Strackee, "The Solid Angle of a Plane Triangle", IEEE Trans. Biomed. Eng. 30(2), 1983),
+    /// over 4π (A. Jacobson, L. Kavan and O. Sorkine-Hornung, "Robust Inside-Outside Segmentation
+    /// using Generalized Winding Numbers", SIGGRAPH 2013). 1 inside an outward-facing closed mesh,
+    /// 0 outside, for a point off the surface.
+    fn winding(out: &Value, p: [f64; 3]) -> f64 {
+        let vertex = |i: &Value| -> [f64; 3] {
+            let i = i.as_u64().expect("index") as usize;
+            let v = &out["mesh"]["positions"][i];
+            std::array::from_fn(|k| v[k].as_f64().expect("coordinate") - p[k])
+        };
+        let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        let len = |a: [f64; 3]| dot(a, a).sqrt();
+        let indices = out["mesh"]["indices"].as_array().expect("indices");
+        let mut total = 0.0;
+        let (tris, _) = indices.as_chunks::<3>();
+        for tri in tris {
+            let (a, b, c) = (vertex(&tri[0]), vertex(&tri[1]), vertex(&tri[2]));
+            let cross = [
+                b[1] * c[2] - b[2] * c[1],
+                b[2] * c[0] - b[0] * c[2],
+                b[0] * c[1] - b[1] * c[0],
+            ];
+            let (la, lb, lc) = (len(a), len(b), len(c));
+            let den = la * lb * lc + dot(a, b) * lc + dot(a, c) * lb + dot(b, c) * la;
+            total += 2.0 * dot(a, cross).atan2(den);
+        }
+        total / (4.0 * std::f64::consts::PI)
+    }
+
+    /// Point membership with the predicate the CSG acceptance tests document (`docs/provenance.md`,
+    /// ADR-11052): the winding number is within 1e-3 of 0 or of 1 (every probe is at least 0.5 from
+    /// every face, so anything else is a broken mesh), and inside means 1.
+    fn contains(out: &Value, p: [f64; 3]) -> bool {
+        let w = winding(out, p);
+        assert!(
+            w.abs() < 1.0e-3 || (w - 1.0).abs() < 1.0e-3,
+            "winding number {w} at {p:?} is neither 0 nor 1"
+        );
+        w > 0.5
+    }
+
+    /// `a` is the box recipe of size 2 centered on the origin, `[-1, 1]^3`; `b` is the same box moved
+    /// by `[1, 1, 1]`, `[0, 2]^3`. The probes sit 0.5 from every face of both.
+    const ONLY_A: [f64; 3] = [-0.5, -0.5, -0.5];
+    const ONLY_B: [f64; 3] = [1.5, 1.5, 1.5];
+    const BOTH: [f64; 3] = [0.5, 0.5, 0.5];
+    /// Inside the union's bounding box but in neither box.
+    const NEITHER: [f64; 3] = [1.5, -0.5, -0.5];
+
+    fn boolean_of_the_boxes(op: &str) -> Value {
+        let b = json!({ "shape": { "box": { "size": [2, 2, 2] } }, "ops": [{ "translate": { "by": [1, 1, 1] } }] });
+        let mut step = serde_json::Map::new();
+        step.insert(op.to_string(), json!({ "recipe": b }));
+        let params = json!({ "recipe": { "shape": { "box": { "size": [2, 2, 2] } },
+            "ops": [step] }, "mesh": true });
+        gen_mesh(&params).unwrap_or_else(|e| panic!("gen.mesh {op}: {e:?}"))
+    }
+
+    /// SP-21: `gen.mesh` with `op.union` of two overlapping boxes keeps a point only in A, a point
+    /// only in B and a point in both, and not a point in neither. The predicate is not vacuous: the
+    /// first operand alone (what a no-op union would return) fails it at the B-only point.
+    #[test]
+    fn csg_union_of_two_overlapping_boxes() {
+        let out = boolean_of_the_boxes("union");
+        assert_eq!(out["watertight"], true, "{}", out["watertight"]);
+        assert!(contains(&out, ONLY_A), "union lost the A-only point");
+        assert!(contains(&out, ONLY_B), "union lost the B-only point");
+        assert!(contains(&out, BOTH), "union lost the shared point");
+        assert!(!contains(&out, NEITHER), "union holds a point in neither box");
+        assert!(!contains(&out, [5.0, 5.0, 5.0]), "union holds a far point");
+        let a_alone =
+            gen_mesh(&json!({ "recipe": { "shape": { "box": { "size": [2, 2, 2] } } }, "mesh": true }))
+                .expect("box");
+        assert!(
+            !contains(&a_alone, ONLY_B),
+            "the predicate must tell A from A ∪ B"
+        );
+    }
+
+    /// SP-21: `gen.mesh` with `op.difference` removes the subtracted box: a point only in B and a
+    /// point in both are absent, a point only in A stays, a point in neither stays out. Not vacuous: a
+    /// plain `op.merge` of the two boxes (concatenation, no boolean) fails it at the B-only point.
+    #[test]
+    fn csg_difference_removes_the_overlap() {
+        let out = boolean_of_the_boxes("difference");
+        assert_eq!(out["watertight"], true, "{}", out["watertight"]);
+        assert!(
+            !contains(&out, ONLY_B),
+            "difference holds a point only in the subtracted box"
+        );
+        assert!(!contains(&out, BOTH), "difference kept the overlap");
+        assert!(contains(&out, ONLY_A), "difference lost the A-only point");
+        assert!(
+            !contains(&out, NEITHER),
+            "difference holds a point in neither box"
+        );
+        let merged = boolean_of_the_boxes("merge");
+        assert!(
+            contains(&merged, ONLY_B),
+            "the predicate must tell A - B from A + B"
+        );
     }
 }

@@ -317,6 +317,17 @@ pub struct FootPlacement {
     /// Whether `timed_globals` and `timed_animated` hold a snapshot for the next timed plan.
     #[reflect(ignore)]
     timed_snapshot: bool,
+    /// Pose-mode scratch pose built in `prepare_pose_foot_placement`, reused across frames.
+    #[reflect(ignore)]
+    pose_scratch: Pose,
+    /// Pose-mode ragdoll blend scratch buffers, reused across frames.
+    #[reflect(ignore)]
+    pose_physics_animated: Vec<Mat4>,
+    #[reflect(ignore)]
+    pose_physics_blended: Vec<Mat4>,
+    /// Set by `prepare_pose_foot_placement` (`Some(planned)`) and consumed by `apply_animation`.
+    #[reflect(ignore)]
+    pose_planned: Option<bool>,
 }
 
 /// Planter inputs of the legs past the eight-slot stack, kept across frames.
@@ -408,6 +419,10 @@ impl Default for FootPlacement {
             timed_globals: Vec::new(),
             timed_animated: Vec::new(),
             timed_snapshot: false,
+            pose_scratch: Pose::default(),
+            pose_physics_animated: Vec::new(),
+            pose_physics_blended: Vec::new(),
+            pose_planned: None,
         }
     }
 }
@@ -436,6 +451,11 @@ impl FootPlacement {
     #[must_use]
     pub fn current_lod(&self) -> IkLod {
         self.current_lod
+    }
+
+    /// Consumes the flag written by `prepare_pose_foot_placement` for this frame.
+    pub(crate) fn take_pose_planned(&mut self) -> Option<bool> {
+        self.pose_planned.take()
     }
 }
 
@@ -706,6 +726,163 @@ pub fn prepare_foot_placement(
     for entity in clear_respawn {
         world.entity_mut(entity).remove::<FootPlacementRespawn>();
     }
+}
+
+/// What the exclusive pose-output pass reads and writes on each rig.
+pub type FootPlacementPoseRig = (
+    Entity,
+    &'static mut FootPlacement,
+    &'static SkinnedMesh,
+    &'static Animator,
+    Option<&'static crate::physics_blend::PhysicsPoseBlend>,
+    Option<&'static Transform>,
+    Option<&'static MontagePlayer>,
+    Option<&'static mut FootPlantReport>,
+    Option<&'static mut FootPlacementStatus>,
+    Has<FootPlacementRespawn>,
+);
+
+/// Pose output planning in `PostUpdate`, before `apply_animation` (ADR-13676).
+///
+/// Exclusive (`&mut World`): `GroundProbes` may read a published `PhysicsWorld` pointer
+/// (ADR-8388), so running the probe in an exclusive system guarantees no unordered
+/// `ResMut<PhysicsWorld>` `PostUpdate` system can execute concurrently with it. The stored plan
+/// is then applied to the working pose inside `apply_animation` without probing again.
+pub fn prepare_pose_foot_placement(
+    world: &mut World,
+    scan: &mut QueryState<&FootPlacement, Without<regia_scene::layers::LayerParked>>,
+    query: &mut QueryState<FootPlacementPoseRig, Without<regia_scene::layers::LayerParked>>,
+) {
+    let _span = tracing::debug_span!("pose_foot_placement").entered();
+    let mut any_pose = false;
+    for placement in scan.iter(world) {
+        if placement.is_pose() {
+            any_pose = true;
+            break;
+        }
+    }
+    if !any_pose {
+        return;
+    }
+    let probes = world.remove_resource::<GroundProbes>();
+    let camera = world.get_resource::<crate::AnimLodCamera>().map(|c| c.position);
+    let mut insert_report = Vec::new();
+    let mut insert_status = Vec::new();
+    let mut clear_respawn = Vec::new();
+    {
+        for (
+            entity,
+            mut placement,
+            binding,
+            animator,
+            physics,
+            rig_transform,
+            montage,
+            mut report,
+            mut status_slot,
+            respawn,
+        ) in query.iter_mut(world)
+        {
+            if !placement.is_pose() {
+                continue;
+            }
+            if animator.pose.len() != binding.skeleton.len() || !animator.pose_dirty {
+                placement.pose_planned = None;
+                continue;
+            }
+            let mut scratch = std::mem::take(&mut placement.pose_scratch);
+            scratch.clone_from(&animator.pose);
+            if let Some(physics) = physics.filter(|p| p.max_weight() > 0.0) {
+                let mut phys_anim = std::mem::take(&mut placement.pose_physics_animated);
+                let mut phys_blend = std::mem::take(&mut placement.pose_physics_blended);
+                crate::physics_blend::blend_physics_pose_reuse(
+                    &binding.skeleton,
+                    &mut scratch,
+                    physics,
+                    &mut phys_anim,
+                    &mut phys_blend,
+                );
+                placement.pose_physics_animated = phys_anim;
+                placement.pose_physics_blended = phys_blend;
+            }
+            let rig = rig_transform.copied().unwrap_or_default();
+            let ignore = placement.character.unwrap_or(entity);
+            let goal = weight_goal(&placement, animator, montage);
+            let dt = animator.last_eval_delta;
+            let advance = advance(
+                &mut placement,
+                AdvanceIn {
+                    skeleton: &binding.skeleton,
+                    pose: Some(&scratch),
+                    globals: None,
+                    transform: &rig,
+                    dt,
+                    goal,
+                    probe: probes.as_ref(),
+                    ignore,
+                    respawn,
+                    camera,
+                    phase: entity.index_u32(),
+                },
+            );
+            placement.pose_scratch = scratch;
+            placement.pose_planned = Some(advance.planned);
+            let plan = std::mem::take(&mut placement.plan);
+            if let Some(report) = report.as_deref_mut() {
+                placement.planter.report_into(&plan, report);
+            } else {
+                let mut fresh = FootPlantReport::default();
+                placement.planter.report_into(&plan, &mut fresh);
+                placement.pending_report = Some(fresh);
+                insert_report.push(entity);
+            }
+            placement.plan = plan;
+            let status = advance.status();
+            if let Some(slot) = status_slot.as_deref_mut() {
+                *slot = status;
+            } else {
+                placement.pending_status = Some(status);
+                insert_status.push(entity);
+            }
+            if respawn {
+                clear_respawn.push(entity);
+            }
+        }
+    }
+    if let Some(probes) = probes {
+        world.insert_resource(probes);
+    }
+    for entity in insert_report {
+        let fresh = world
+            .get_mut::<FootPlacement>(entity)
+            .and_then(|mut placement| placement.pending_report.take());
+        if let Some(fresh) = fresh {
+            world.entity_mut(entity).insert(fresh);
+        }
+    }
+    for entity in insert_status {
+        let flags = world
+            .get_mut::<FootPlacement>(entity)
+            .and_then(|mut placement| placement.pending_status.take());
+        if let Some(flags) = flags {
+            world.entity_mut(entity).insert(flags);
+        }
+    }
+    for entity in clear_respawn {
+        world.entity_mut(entity).remove::<FootPlacementRespawn>();
+    }
+}
+
+/// Apply the pose-mode plan already computed by [`prepare_pose_foot_placement`], without probing.
+pub(crate) fn apply_prepared_pose_plan(
+    placement: &mut FootPlacement,
+    skeleton: &Skeleton,
+    pose: &mut Pose,
+    scale: Vec3,
+) {
+    let plan = std::mem::take(&mut placement.plan);
+    apply_plan_to_pose(placement, skeleton, pose, &plan, scale);
+    placement.plan = plan;
 }
 
 /// Pose output, on the working pose inside `apply_animation` (after ragdoll, before gaze).

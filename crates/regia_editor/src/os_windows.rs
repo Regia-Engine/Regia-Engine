@@ -126,7 +126,7 @@ pub fn visible_on_monitors(pos: [i32; 2], size: [i32; 2], monitors: &[[i32; 4]])
         let top = pos[1].max(my);
         let right = (pos[0].saturating_add(size[0])).min(mx.saturating_add(mw));
         let bottom = (pos[1].saturating_add(size[1])).min(my.saturating_add(mh));
-        right - left >= MIN_VISIBLE[0] && bottom - top >= MIN_VISIBLE[1]
+        right.saturating_sub(left) >= MIN_VISIBLE[0] && bottom.saturating_sub(top) >= MIN_VISIBLE[1]
     })
 }
 
@@ -428,6 +428,32 @@ impl OsWindows {
                 self.builder(slot.serial, dock),
                 |_, _| {},
             );
+        }
+    }
+
+    /// Announces floating windows with their panel names and the current project name.
+    pub fn announce_for_project(&self, ctx: &egui::Context, dock: &DockState<Panel>, project: &str) {
+        if !self.active {
+            return;
+        }
+        for slot in &self.slots {
+            let panels = self
+                .surface_of(slot.serial)
+                .and_then(|index| dock.get_surface(index))
+                .map(|surface| {
+                    surface
+                        .iter_nodes()
+                        .filter_map(|node| node.tabs())
+                        .flatten()
+                        .map(|panel| panel.display_title())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                })
+                .unwrap_or_default();
+            let builder = self
+                .builder(slot.serial, dock)
+                .with_title(crate::window_session::floating_title(&panels, project));
+            ctx.show_viewport_deferred(viewport_id(slot.serial), builder, |_, _| {});
         }
     }
 

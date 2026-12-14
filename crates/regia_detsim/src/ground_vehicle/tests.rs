@@ -332,7 +332,7 @@ fn bicycle_turn_radius_is_wheelbase_over_tan_steer() {
         let steps = (2.2 * core::f32::consts::PI * expected / (2.0 * DT)) as u32;
         let start = car.pos;
         let mut widest = 0.0_f32;
-        // The published yaw is wrapped to (-PI, PI] (ADR-10062): sum the per-tick turn instead.
+        // The published yaw is wrapped to [-PI, PI] (ADR-10139 § 2): sum the per-tick turn instead.
         let mut turned = 0.0_f32;
         for _ in 0..steps {
             let before = car.yaw;
@@ -944,8 +944,8 @@ fn an_overflowing_step_rests_on_the_same_tick() {
     );
 }
 
-/// Yaw wrap follow-up (ADR-8638 known issue, ADR-10062): a vehicle that keeps turning publishes a
-/// yaw in `(-PI, PI]` on every tick, and the heading it integrates still turns at the step's own
+/// Yaw wrap follow-up (ADR-8638 known issue, ADR-10062, ADR-10139 § 2): a vehicle that keeps
+/// turning publishes a yaw in `[-PI, PI]` on every tick, and the heading it integrates still turns at the step's own
 /// rate (the sum of the wrapped per-tick changes matches the unwrapped sum a long pivot builds up).
 /// Before the fix the yaw grew without bound (about -30 rad after 60 s of pivot here), losing f32
 /// precision as it grew.
@@ -966,8 +966,8 @@ fn a_long_turn_keeps_the_yaw_wrapped() {
         );
         assert!(!report.recovered);
         assert!(
-            tank.yaw > -PI && tank.yaw <= PI,
-            "tracked tick {tick}: yaw {} outside (-PI, PI]",
+            (-PI..=PI).contains(&tank.yaw),
+            "tracked tick {tick}: yaw {} outside [-PI, PI]",
             tank.yaw
         );
         turned += wrap_delta(tank.yaw, before);
@@ -994,8 +994,8 @@ fn a_long_turn_keeps_the_yaw_wrapped() {
             DT,
         );
         assert!(
-            car.yaw > -PI && car.yaw <= PI,
-            "wheeled tick {tick}: yaw {} outside (-PI, PI]",
+            (-PI..=PI).contains(&car.yaw),
+            "wheeled tick {tick}: yaw {} outside [-PI, PI]",
             car.yaw
         );
         car_turned += wrap_delta(car.yaw, before);
@@ -1003,7 +1003,7 @@ fn a_long_turn_keeps_the_yaw_wrapped() {
     assert!(car_turned < -4.0 * TAU, "the car kept circling: {car_turned} rad");
 }
 
-/// The change from `before` to `after` of a yaw wrapped to (-PI, PI], as a turn in (-PI, PI].
+/// The change from `before` to `after` of a yaw wrapped to [-PI, PI], as a turn in (-PI, PI].
 fn wrap_delta(after: f32, before: f32) -> f32 {
     use core::f32::consts::{PI, TAU};
     let mut d = after - before;
@@ -1013,4 +1013,153 @@ fn wrap_delta(after: f32, before: f32) -> f32 {
         d += TAU;
     }
     d
+}
+
+/// ADR-10139 § 2 (KI-GP-007): a tracked vehicle at full throttle for 100 000 steps (about 26
+/// minutes at 64 Hz) publishes a yaw inside `[-PI, PI]` on every step and drives the path of a run
+/// whose host writes the unwrapped heading back before every step, within 1e-3 m. Two spins: a
+/// pivot (tracks opposite; the unwrapped heading reaches about -12 500 rad and the center stays
+/// put) and a one-track turn (a 1 m circle; about -6 250 rad). The wrapped heading differs from the
+/// unwrapped one by the whole turns `wrap_yaw` subtracted, each `TAU` rounded to f32 (about 1.7e-7
+/// rad from 2 * pi), about 1.7e-4 m over the run.
+#[test]
+fn a_100k_step_full_throttle_spin_keeps_a_wrapped_yaw_on_the_unwrapped_path() {
+    use core::f32::consts::PI;
+    let params = TrackedParams::DEFAULT;
+    for (left, right, least_turn) in [(1.0, -1.0, 12_000.0_f32), (1.0, 0.0, 6_000.0)] {
+        let input = tracks(left, right);
+        let mut wrapped = TrackedState::default();
+        let mut unwrapped = TrackedState::default();
+        // The step's own `yaw + yaw_rate * dt`, never wrapped.
+        let mut heading = 0.0_f32;
+        let mut worst = 0.0_f32;
+        for tick in 0..100_000_u32 {
+            let report = tracked::step(&params, &EARTH, &FlatFloor(0.0), &mut wrapped, &input, DT);
+            assert!(!report.recovered, "({left}, {right}) tick {tick}");
+            assert!(
+                (-PI..=PI).contains(&wrapped.yaw),
+                "({left}, {right}) tick {tick}: yaw {} outside [-PI, PI]",
+                wrapped.yaw
+            );
+
+            unwrapped.yaw = heading;
+            let (left_before, right_before) = (unwrapped.left_speed, unwrapped.right_speed);
+            let report = tracked::step(&params, &EARTH, &FlatFloor(0.0), &mut unwrapped, &input, DT);
+            assert!(!report.recovered, "({left}, {right}) unwrapped tick {tick}");
+            // The step's yaw rate and heading update, in the step's order.
+            let left_avg = 0.5 * (left_before + unwrapped.left_speed);
+            let right_avg = 0.5 * (right_before + unwrapped.right_speed);
+            heading += (right_avg - left_avg) / params.separation_m * DT;
+            assert_eq!(
+                unwrapped.yaw.to_bits(),
+                wrap_yaw(heading).to_bits(),
+                "({left}, {right}) tick {tick}: the test's heading is not the step's"
+            );
+
+            let d = distance(wrapped.pos, unwrapped.pos);
+            if d > worst {
+                worst = d;
+            }
+            assert!(
+                d <= 1.0e-3,
+                "({left}, {right}) tick {tick}: {:?} is {d} m from the unwrapped run's {:?}",
+                wrapped.pos,
+                unwrapped.pos
+            );
+        }
+        assert!(
+            heading < -least_turn,
+            "({left}, {right}): the spin kept turning, unwrapped heading {heading} rad"
+        );
+        println!("({left}, {right}): unwrapped heading {heading} rad, worst distance {worst} m");
+    }
+}
+
+/// ADR-10139 § 2: an odd multiple of PI is a tie of `round_ties_even`, and the tie picks the even
+/// number of turns. `PI` and `-PI` are the halves `0.5` and `-0.5`, which round to 0, so both ends
+/// come back as they are (rounding half away from zero would map `-PI` to `PI` and `PI` to `-PI`;
+/// the loop the step used before published `-PI` as `PI`). `3 * PI` and `5 * PI` in f32 are the
+/// halves `1.5` and `2.5`, which both round to 2 turns: `3 * PI` lands on the -PI side and `5 * PI`
+/// on the +PI side, one ulp past the end (beyond `TAU` the result is only near the range).
+#[test]
+fn wrap_yaw_odd_multiple_of_pi_follows_round_ties_even() {
+    use core::f32::consts::{PI, TAU};
+    assert_eq!(PI / TAU, 0.5);
+    assert_eq!(wrap_yaw(PI).to_bits(), PI.to_bits());
+    assert_eq!(-PI / TAU, -0.5);
+    assert_eq!(wrap_yaw(-PI).to_bits(), (-PI).to_bits());
+
+    let three = 3.0 * PI;
+    assert_eq!(three / TAU, 1.5);
+    assert_eq!(wrap_yaw(three).to_bits(), (three - 2.0 * TAU).to_bits());
+    assert_eq!(wrap_yaw(three).to_bits(), (-PI).next_down().to_bits());
+    let five = 5.0 * PI;
+    assert_eq!(five / TAU, 2.5);
+    assert_eq!(wrap_yaw(five).to_bits(), (five - 2.0 * TAU).to_bits());
+    assert_eq!(wrap_yaw(five).to_bits(), PI.next_up().to_bits());
+    assert_eq!(wrap_yaw(-three).to_bits(), PI.next_up().to_bits());
+    assert_eq!(wrap_yaw(-five).to_bits(), (-PI).next_down().to_bits());
+}
+
+/// ADR-10139 § 2: inside the range `wrap_yaw` changes nothing (but the sign of a zero), and for
+/// `|yaw| <= TAU` the result is exactly inside `[-PI, PI]`: every f32 within 2^16 ulp of 0,
+/// `±PI` and `±TAU`, plus 2^20 evenly spaced yaws across `[-TAU, TAU]`.
+#[test]
+fn wrap_yaw_is_exactly_in_range_up_to_one_turn() {
+    use core::f32::consts::{PI, TAU};
+    let check = |yaw: f32| {
+        if !(-TAU..=TAU).contains(&yaw) {
+            return;
+        }
+        let w = wrap_yaw(yaw);
+        assert!((-PI..=PI).contains(&w), "wrap_yaw({yaw}) = {w}");
+        if (-PI..=PI).contains(&yaw) {
+            assert_eq!(w, yaw, "wrap_yaw({yaw}) moved an in-range yaw to {w}");
+        } else {
+            let turn = if yaw > 0.0 { TAU } else { -TAU };
+            assert_eq!(w.to_bits(), (yaw - turn).to_bits(), "wrap_yaw({yaw}) = {w}");
+        }
+    };
+    for center in [0.0_f32, PI, -PI, TAU, -TAU] {
+        let (mut up, mut down) = (center, center);
+        for _ in 0..(1 << 16) {
+            check(up);
+            check(down);
+            up = up.next_up();
+            down = down.next_down();
+        }
+    }
+    let n = 1_u32 << 20;
+    for i in 0..=n {
+        check(-TAU + 2.0 * TAU * (i as f32 / n as f32));
+    }
+    assert_eq!(wrap_yaw(-0.0).to_bits(), 0.0_f32.to_bits());
+}
+
+/// ADR-10139 § 2: one shot tracks `yaw - n * f32::consts::TAU` (in f32, within half an ulp of
+/// `yaw`) and a second wrap brings every yaw inside `±1e9` into `[-PI, PI]` (note that because
+/// `f32::consts::TAU` differs from `2π`, the error against the real angle is already ~0.04 rad at
+/// `1e6` and tens of radians at `1e9`). A non-finite yaw gives NaN.
+#[test]
+fn wrap_yaw_keeps_the_heading_of_a_large_yaw() {
+    use core::f32::consts::{PI, TAU};
+    for yaw in [7.0_f32, -20.0, 1.0e4 + 0.25, -2.0e4 - 0.5, 123_456.7, -1.0e6] {
+        let w = wrap_yaw(yaw);
+        let turns = (f64::from(yaw) / f64::from(TAU)).round_ties_even();
+        let exact = f64::from(yaw) - turns * f64::from(TAU);
+        let half_ulp = f64::from(yaw.abs().next_up() - yaw.abs()) * 0.5;
+        assert!(
+            (f64::from(w) - exact).abs() <= half_ulp,
+            "wrap_yaw({yaw}) = {w}, {exact} by f64"
+        );
+        let again = wrap_yaw(w);
+        assert!((-PI..=PI).contains(&again), "wrap_yaw(wrap_yaw({yaw})) = {again}");
+        if yaw.abs() > 1.0e4 {
+            assert_eq!(crate::hover::wrap_pi(yaw), 0.0, "{yaw}");
+            assert_ne!(w, 0.0, "{yaw}");
+        }
+    }
+    assert!(wrap_yaw(f32::INFINITY).is_nan());
+    assert!(wrap_yaw(f32::NEG_INFINITY).is_nan());
+    assert!(wrap_yaw(f32::NAN).is_nan());
 }

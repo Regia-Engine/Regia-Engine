@@ -646,7 +646,7 @@ spawns from them.
 | `unknown_tier` | `tier` is not a quality tier name or `off`. |
 | `unknown_cap` | `caps` holds a field that is not a cap. |
 | `unknown_steal_policy` | `system_cap.steal` is not `reject`, `oldest` or `least_significant`. |
-| `refused_by_cap` | `vfx.spawn` of a loaded system that its per-system cap refused. |
+| `refused_by_cap` | `vfx.spawn` of a loaded system that its per-system cap or opt-in scene-wide flash-start gate refused. |
 | `value_out_of_range` | A number out of its range, or a field of the wrong type. |
 | `missing_param` | Nothing to apply, or a required field of `system_cap` / `priority` is absent. |
 | `bad_source` | `priority` names both or neither of `system` and `instance`. |
@@ -737,3 +737,170 @@ Check it: `editor.vfx_open`, `editor.vfx_edit { op: "fixed_bounds_from_measured"
 Tests: `measured_bounds_include_particle_extent`, `an_effect_with_fixed_bounds_culls_by_them`,
 `gpu_bounds_contain_every_particle`, `w13_fixed_bounds_set_from_measured_saved_and_reported`,
 `w13_fixed_bounds_operate_by_keyboard_at_two_scales`, `w13_fixed_box_gizmo_drags_one_face_with_theme_tokens`.
+
+## Frame-counted flash starts
+
+`vfx.set_param` also accepts scene parameter `flash_window_frames` with neither
+`instance` nor `system`: positive u32 enables a three-start rolling frame window;
+`null` disables it. See [the limiter guide](photosensitivity.md) for clock
+requirements, the deterministic fixture, errors and the remaining review gaps.
+
+## Duplicate, copy and paste (FX-02)
+
+Three more `editor.vfx_edit` ops, each one undo step (ADR-13331):
+
+| `op` | Parameters | Result |
+|---|---|---|
+| `duplicate_emitter` | `emitter` | Inserts a copy right after it, named `<name>_copy` (then `_copy2`, ...). The copy keeps the emitter's disabled modules. When the emitter is an event child, every event link to it gets a twin link to the copy, so the copy spawns on the same events. |
+| `copy_module` | `emitter`, `module` | Copies the module's values to the editor's clipboard (not an edit, nothing on the undo stack). `events` cannot be copied (`vfx_editor_not_addable`). |
+| `paste_module` | `emitter` | Writes the clipboard's values into that emitter: an optional module is added or overwritten; `spawn`, `init` and `render` overwrite only their own block (an `init` paste keeps the target's `init_color`; a `render` paste keeps its flipbook, softness, light and heat haze, which are modules of their own). Returns `changed: false` when the target already holds those values. |
+
+The clipboard survives opening another effect, so a module pastes across effects. Every state carries
+`clipboard: { path, emitter, module }` (or `null`). Pasting into a disabled module is
+`vfx_editor_module_disabled`; the validator still checks the result (`vfx_editor_invalid`).
+
+In the panel: **Duplicate** on each emitter row, **Copy** in each module header, and **Paste <module>**
+next to the palette. Tab reaches each button and Space presses it.
+
+Check it: `editor.vfx_edit { op: "copy_module", emitter: 0, module: "drag" }`, open another effect,
+`editor.vfx_edit { op: "paste_module", emitter: 0 }`, then `editor.undo` removes the pasted module.
+Tests: `fx02_duplicate_emitter_is_one_undo_step`, `fx02_duplicate_event_child_links_the_copy`,
+`fx02_paste_module_across_effects_is_one_undo_step`, `fx02_paste_into_a_disabled_module_is_refused`,
+`fx02_duplicate_copy_and_paste_operate_by_keyboard_at_two_scales`.
+
+## Emission-shape handles in the viewport (FX-03)
+
+With an effect open, the VFX editor's **Shape handles in the viewport** switch (view state, off by
+default) draws the selected emitter's init shape as a wireframe at the selected object in the level
+viewport (in the object's frame: its position, rotation and scale) in the theme's bounds color. A
+sphere shows its outer and inner radius, a box its extents, a cone its apex lines and the discs at its
+two lengths; a mesh shape shows the mesh name. While they show, the handles replace the transform
+gizmo on that object. The handles:
+
+| Shape | Handle | Where | Drag |
+|---|---|---|---|
+| sphere | `radius_max` | local +X at the outer radius | the local X of the point, not below `radius_min` |
+| sphere | `radius_min` | local +Y at the inner radius | the local Y of the point, `0..=radius_max` |
+| box | `half_x`, `half_y`, `half_z` | the +X, +Y and +Z faces | the point's local coordinate on that axis, not below 0 |
+| cone | `length_max` | local +Z at the far length | the local Z of the point, not below `length_min` |
+| cone | `length_min` | local +Z at the near length | the local Z of the point, `0..=length_max` |
+| cone | `angle` | the far disc's rim (at least 0.25 m out) | the angle between local +Z and the point, `0..=88.9` degrees |
+
+Each frame of a drag is a `set_param` on the init module; the undo stack is sealed when the drag
+starts and ends, so a drag is one undo step and never merges with an edit before or after it.
+
+`editor.vfx_shape_handles { entity?, enabled? }` sets the switch (`enabled`) and returns
+`{ enabled, open, emitter, shape, entity?, handles?: [{ name, position }] }`: `shape` is `point`,
+`sphere`, `box`, `cone`, `mesh_surface` or `skinned_mesh`; with `entity` it lists the handles in world
+space at that entity's transform.
+
+`editor.vfx_shape_handle_drag { entity, handle, to, steps? }` drags handle `handle` from where it is
+to the world point `to` (`[x, y, z]`) in `steps` frames (default 4, at most 240) through the viewport's
+drag code. It returns the `editor.vfx_open` state plus `{ entity, changed }`.
+
+Errors (with the table above):
+
+| Code | When |
+|---|---|
+| `vfx_editor_clipboard_empty` | `paste_module` before any `copy_module`. |
+| `vfx_editor_shape_handles_not_shown` | The handles do not show on that entity: the switch is off, the selected emitter's shape is a point or a mesh, or the DCC feed owns the entity. |
+| `vfx_editor_shape_handle_unknown` | The selected emitter's shape has no handle by that name. |
+
+Check it: `editor.vfx_open`, select an object, `editor.vfx_shape_handles { entity, enabled: true }`,
+then `editor.vfx_shape_handle_drag { entity, handle: "radius_max", to }` and `editor.undo`.
+Tests: `fx03_shape_handle_drag_resizes_the_sphere_in_one_undo_step`,
+`fx03_sphere_box_and_cone_handles_resize_in_the_object_frame`, `fx03_wireframe_follows_the_shape`,
+`fx03_handles_show_only_with_the_switch_and_a_sized_shape`, `fx03_handle_names_round_trip`.
+
+## VFX debugging (`editor.vfx_debug`)
+
+The VFX Editor dock has two tabs, **Edit** (the effect editor above) and **Debug** (ADR-13425). The Debug tab watches
+the effects running in the scene: the play world's `VfxScene` while you play in the editor, otherwise the edit
+world's. It reads the scene once per editor frame while the tab is open (or while an agent watches) and never changes
+it; the tab and its filter are view state, never an undo step.
+
+- **Totals.** Live particles against the pool capacity, alpha (smoke) particles against the smoke budget, mesh
+  particles, the spawn jobs scheduled last update and still pending, and the scene's significance counts (full,
+  reduced, paused, culled, finishing; see "Scene budget and significance" above), or a note that ranking is off
+  without caps.
+- **Cost per system.** One row per effect system: instances (and how many still spawn), live particles and their
+  share of the scene, the largest single instance, the system's budget, and how many instances sit at it. Rows are
+  sorted by live particles, most first; an instance at its budget is drawn in the warning color.
+- **Running instances.** One row per instance: id, effect, significance state (`full`, `reduced`, `paused`,
+  `culled`, `finishing`, or none without caps), live particles against its budget, spawning or ending, and age. The
+  **Filter** field narrows the rows: whitespace-separated terms, any term, ASCII case-insensitive, over the effect name
+  and the state.
+- **Quality tiers side by side.** One column per tier (MobileLow, MobileHigh, Deck, VeryLow, Low, Medium, High,
+  Ultra) with its significance caps (`regia_vfx::quality::significance_caps`): instances, full-rate instances, spawns
+  per update and live particles; then whether the current scene fits that tier (its instances and live particles both
+  under the caps) and how many copies of the effect open in the Edit tab fit (its measured live particles from the cost
+  table, limited by the live cap and then the instance cap). The columns of the tiers whose caps equal the scene's are
+  highlighted (tiers that share caps, such as VeryLow and Low, are all highlighted); a note says when the scene's caps
+  match no tier exactly.
+- **Pause** freezes the snapshot so you can read it while the scene runs on.
+
+Both lists are virtualized, so a scene with thousands of instances draws only the visible rows. The snapshot covers
+the scene; an agent response returns at most 4096 instance rows.
+
+Keyboard: Tab reaches the **Edit** and **Debug** tabs, **Pause** and the filter; Space selects a tab and toggles
+**Pause**. Controls follow `appearance.ui_scale`.
+
+`editor.vfx_debug { instances?, filter?, watch?, paused? }` returns the same snapshot. `instances` is how many
+instance rows to return (default 200, at most 4096); `filter` (at most 256 bytes) narrows them for this call (default
+the tab's filter); `watch: true` keeps the snapshot following the play world with the tab closed (a read while playing
+turns it on); `paused` freezes or resumes the snapshot. Outside play it reads the edit world before answering; while
+playing the editor frame refreshes it. It returns `{ source, watching, paused, frames, filter, scene: { capacity,
+smoke_budget, live, live_alpha, live_mesh, last_scheduled, pending_jobs, tiers, significance: { enabled, full,
+reduced, paused, culled, finishing } } | null, systems: [{ effect, instances, active, live, share, peak, budget,
+over_budget }], instances_total, instances: [{ id, effect, state, live, budget, active, age }], tiers: [{ tier,
+max_instances, full_instances, max_spawns_per_update, max_live, scene_fits, effect_copies }], effect: { name, budget,
+live } | null }`. `source` is `play`, `edit` or `none` (no scene); `frames` counts the snapshots taken;
+`instances_total` counts the rows the filter keeps; a tier's missing cap is `null`; `scene_fits` is `null` without a
+scene and `effect_copies` without an open effect; `scene.tiers` lists every tier whose caps equal the scene's.
+
+```json
+{ "method": "editor.vfx_debug", "params": { "filter": "explosion", "instances": 10 } }
+→ { "source": "play", "watching": true, "instances_total": 2,
+    "systems": [ { "effect": "explosion", "instances": 2, "active": 1, "live": 1840, "share": 0.82, "peak": 1100, "budget": 2000, "over_budget": 0 } ],
+    "tiers": [ { "tier": "MobileLow", "max_instances": 16, "full_instances": 6, "max_spawns_per_update": 256, "max_live": 4000, "scene_fits": true, "effect_copies": 3 } ] }
+```
+
+Check it: play a level with effects, `editor.vfx_debug {}` shows `source: "play"` and one `systems` row per running
+effect whose `live` values sum to `scene.live`, and `scene.tiers` names the tiers whose caps equal the ones the host
+applied (`["VeryLow", "Low"]` for either of those two, which share caps; empty for custom caps or none).
+
+Errors (`data.reason`, with `data.hint` pointing here):
+
+| Code | When |
+|---|---|
+| `vfx_debug_bad_value` | `instances` is not a whole number, or `filter` is not a string or is longer than 256 bytes. |
+
+Tests: `cargo test -p regia_editor --lib vfx_editor::debug` (`aggregate_sums_instances_per_system_most_live_first`,
+`tier_rows_list_every_tier_side_by_side_with_scene_fit_and_effect_copies`,
+`pump_watches_the_play_world_and_reports_the_scene_tier`, `agent_vfx_debug_reports_instances_systems_and_tiers`,
+`debug_tab_draws_with_and_without_a_scene`).
+
+## Assigning an effect mesh
+
+The effect editor supports a Content Browser mesh drop or a typed Mesh asset path with an Assign mesh button.
+`editor.vfx_edit` operations `assign_mesh` (`emitter`, project-relative `path`) and `clear_mesh` (`emitter`)
+share the UI operation; `editor.vfx_state` reports the assigned path in `emitters[].mesh`. Each is one undo
+step. Assigned visible geometry is registered with the live preview and `editor.vfx_preview`. Missing mesh
+references remain openable for repair. See [Editor NICE parity](editor-nice-parity.md) for keyboard paths,
+path validation, errors and screenshot acceptance.
+
+<!-- example-calls (ADR-12468) -->
+## More example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+editor.vfx_edit {"time": 0.5, "op": "<op>", "index": 0.0, "to": 4294967301}
+editor.vfx_open {"path": "<path>"}
+editor.vfx_preview {"time": 0.5}
+editor.vfx_state
+vfx.hover_washes
+vfx.plumes
+editor.vfx_shape_handle_drag {"entity": 1.0, "handle": "<handle>", "to": []}
+editor.vfx_shape_handles
+```

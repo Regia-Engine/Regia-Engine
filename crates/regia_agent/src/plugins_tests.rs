@@ -119,6 +119,12 @@ fn app(project: &Path, permissions: &[&str]) -> App {
 }
 
 fn app_with(project: &Path, permissions: &[&str], linked: Vec<Arc<dyn RegiaExtension>>) -> App {
+    let mut plugin = ExtensionPlugin::for_project(project.to_path_buf(), linked);
+    plugin.reserved_ids = Some(crate::plugins::reserved_namespaces());
+    app_from(plugin, permissions)
+}
+
+fn app_from(plugin: ExtensionPlugin, permissions: &[&str]) -> App {
     let config = AgentConfig {
         permissions: permissions.iter().map(|p| (*p).to_owned()).collect(),
         ..AgentConfig::default()
@@ -130,8 +136,6 @@ fn app_with(project: &Path, permissions: &[&str], linked: Vec<Arc<dyn RegiaExten
         .init_resource::<AgentSession>()
         .init_resource::<crate::playtest::AgentTimeControl>()
         .init_resource::<RateLimit>();
-    let mut plugin = ExtensionPlugin::for_project(project.to_path_buf(), linked);
-    plugin.reserved_ids = Some(crate::plugins::reserved_namespaces());
     app.add_plugins(plugin);
     app.update();
     app
@@ -876,4 +880,49 @@ fn list_shows_the_phase_build_order() {
         list["build_order"],
         json!([{ "id": "fixture_basic", "phase": "default" }])
     );
+}
+
+/// Ids and states `plugin.list` answers.
+fn listed(app: &mut App) -> Vec<(String, String)> {
+    ok(app, "plugin.list", json!({}))["extensions"]
+        .as_array()
+        .expect("list")
+        .iter()
+        .map(|e| {
+            (
+                e["id"].as_str().expect("id").to_owned(),
+                e["state"].as_str().expect("state").to_owned(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn the_agent_session_lists_the_engine_extensions_of_a_dev_run() {
+    let base = Project(regia_test_utils::unique_temp_dir("plugin-dev-engine"));
+    let engine = base.0.join("engine");
+    write(
+        &engine.join("extensions/engine_tools").join(MANIFEST_FILE),
+        "format_version = 1\nid = \"engine_tools\"\nversion = \"1.0.0\"\npublisher = \"Engine\"\n[[content]]\nroot = \"content\"\n",
+    );
+    write(&engine.join("extensions/engine_tools/content/a.txt"), "a");
+    let game = base.0.join("game");
+    write(
+        &game.join("Regia.toml"),
+        "[project]\nname = \"dev\"\n\n[extensions]\nenabled = [\"engine_tools\"]\n",
+    );
+    write(
+        &game.join("Cargo.toml"),
+        "[package]\nname = \"dev\"\nversion = \"0.1.0\"\n\n[dependencies]\nregia = { path = \"../engine/crates/regia\" }\n",
+    );
+
+    let mut session = app_from(crate::plugins::project_extension_plugin(&game), &["read"]);
+    assert_eq!(
+        listed(&mut session),
+        [("engine_tools".to_owned(), "active".to_owned())]
+    );
+
+    // Without the engine root the same project finds nothing to load.
+    let mut bare = app_with(&game, &["read"], Vec::new());
+    assert!(listed(&mut bare).is_empty());
 }

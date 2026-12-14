@@ -283,7 +283,11 @@ pub fn selection_keys(
 
 /// Consumes one press of `key` whose modifiers are exactly `modifiers` (Ctrl and Cmd both count
 /// as `COMMAND`; Shift or Alt on top do not match).
-fn consume_exact(input: &mut egui::InputState, modifiers: egui::Modifiers, key: egui::Key) -> bool {
+pub(crate) fn consume_exact(
+    input: &mut egui::InputState,
+    modifiers: egui::Modifiers,
+    key: egui::Key,
+) -> bool {
     let mut hit = false;
     input.events.retain(|event| {
         let matches = !hit
@@ -310,7 +314,7 @@ pub struct ActionError {
 }
 
 impl ActionError {
-    fn new(code: &'static str, message: impl Into<String>) -> Self {
+    pub(crate) fn new(code: &'static str, message: impl Into<String>) -> Self {
         Self {
             code,
             message: message.into(),
@@ -429,14 +433,7 @@ pub fn plan_retarget(root: &Path, from: &str, to: &str) -> Vec<FileRewrite> {
         let Ok(text) = std::fs::read_to_string(&full) else {
             continue;
         };
-        let mut next = regia_asset::project_ops::rewrite_path_references(&text, &from, &to);
-        if let Some((old_id, new_id)) = &ids {
-            let current = next.as_deref().unwrap_or(&text);
-            if current.contains(old_id.as_str()) {
-                next = Some(current.replace(old_id.as_str(), new_id));
-            }
-        }
-        if let Some(after) = next {
+        if let Some(after) = rewrite_pair(&text, &from, &to, ids.as_ref()) {
             out.push(FileRewrite {
                 full,
                 rel,
@@ -446,6 +443,19 @@ pub fn plan_retarget(root: &Path, from: &str, to: &str) -> Vec<FileRewrite> {
         }
     }
     out
+}
+
+/// `text` with the references to `from` pointed at `to` (both project-relative): the path
+/// mentions, then the asset id text when `ids` holds both ids. `None` when nothing changed.
+fn rewrite_pair(text: &str, from: &str, to: &str, ids: Option<&(String, String)>) -> Option<String> {
+    let mut next = regia_asset::project_ops::rewrite_path_references(text, from, to);
+    if let Some((old_id, new_id)) = ids {
+        let current = next.as_deref().unwrap_or(text);
+        if current.contains(old_id.as_str()) {
+            next = Some(current.replace(old_id.as_str(), new_id));
+        }
+    }
+    next
 }
 
 /// Writes `bytes` to `path` atomically (temp file + rename).
@@ -479,21 +489,21 @@ fn write_all(files: &[FileRewrite], back: bool) -> Result<(), ActionError> {
 
 /// A deleted file and its `.meta`, kept so undo can put them back.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct DeletedFile {
-    full: PathBuf,
-    bytes: Vec<u8>,
-    meta: Option<Vec<u8>>,
+pub(crate) struct DeletedFile {
+    pub(crate) full: PathBuf,
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) meta: Option<Vec<u8>>,
 }
 
 impl DeletedFile {
-    fn delete(&self) -> std::io::Result<()> {
+    pub(crate) fn delete(&self) -> std::io::Result<()> {
         if self.meta.is_some() {
             let _ = std::fs::remove_file(regia_asset::meta_path_for(&self.full));
         }
         std::fs::remove_file(&self.full)
     }
 
-    fn restore(&self) -> std::io::Result<()> {
+    pub(crate) fn restore(&self) -> std::io::Result<()> {
         if let Some(parent) = self.full.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -512,6 +522,26 @@ pub struct RewriteFiles {
     files: Vec<FileRewrite>,
     deleted: Option<DeletedFile>,
     applied: bool,
+    /// The prefab open in prefab edit mode that the forward step reloaded from its rewritten
+    /// file: undo and redo reload it again, so the session shows the file each leg wrote.
+    session: Option<PathBuf>,
+}
+
+impl RewriteFiles {
+    /// Reloads the prefab session this step followed, when that prefab is still the one open.
+    fn follow_session(&self, world: &mut World) {
+        let Some(session) = &self.session else {
+            return;
+        };
+        let editing = world
+            .get_resource::<crate::prefab_edit::PrefabEditMode>()
+            .and_then(|mode| mode.editing().map(Path::to_path_buf));
+        if editing.as_deref() == Some(session.as_path())
+            && let Err(e) = crate::prefab_edit::reload_session_from_disk(world)
+        {
+            tracing::warn!(target: "regia_editor", "{}: prefab reload: {e}", self.label);
+        }
+    }
 }
 
 impl EditorCommand for RewriteFiles {
@@ -528,6 +558,7 @@ impl EditorCommand for RewriteFiles {
             tracing::warn!(target: "regia_editor", "redo {}: {e}", self.label);
         }
         self.applied = true;
+        self.follow_session(world);
         crate::content_index::invalidate(world);
     }
 
@@ -544,6 +575,7 @@ impl EditorCommand for RewriteFiles {
             tracing::warn!(target: "regia_editor", "undo {}: {e}", self.label);
         }
         self.applied = false;
+        self.follow_session(world);
         crate::content_index::invalidate(world);
     }
 
@@ -648,6 +680,7 @@ pub fn retarget(
     write_all(&files, false)?;
     let rewritten: Vec<String> = files.iter().map(|f| f.rel.clone()).collect();
     follow_rewritten_files(world, root, &rewritten);
+    let session = follow_prefab_session(world, &files);
     push_undo(
         world,
         RewriteFiles {
@@ -655,6 +688,7 @@ pub fn retarget(
             files,
             deleted: None,
             applied: true,
+            session,
         },
     );
     crate::content_index::invalidate(world);
@@ -711,8 +745,10 @@ pub fn delete_with_replace(
             files,
             deleted: Some(deleted),
             applied: true,
+            session: None,
         },
     );
+    crate::extension::events::asset_deleted(world, &from);
     crate::content_index::invalidate(world);
     Ok(RetargetOutcome {
         from,
@@ -720,6 +756,211 @@ pub fn delete_with_replace(
         rewritten,
         deleted: true,
     })
+}
+
+/// Reloads the prefab open in prefab edit mode from disk when `files` rewrote it and the session
+/// has no unsaved edits (unsaved edits win until saved, as on a live reload). Returns the prefab
+/// the session follows, for the undo entry.
+fn follow_prefab_session(world: &mut World, files: &[FileRewrite]) -> Option<PathBuf> {
+    let editing = world
+        .get_resource::<crate::prefab_edit::PrefabEditMode>()
+        .and_then(|mode| mode.editing().map(Path::to_path_buf))?;
+    if !files.iter().any(|file| file.full == editing) || crate::prefab_edit::is_dirty(world) {
+        return None;
+    }
+    match crate::prefab_edit::reload_session_from_disk(world) {
+        Ok(true) => Some(editing),
+        Ok(false) => None,
+        Err(e) => {
+            tracing::warn!(target: "regia_editor", "prefab reload after a rewrite: {e}");
+            None
+        }
+    }
+}
+
+/// One reference [`retarget_many`] points elsewhere.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RetargetPair {
+    /// A project-relative path (`assets/` optional), or an asset id reference `asset:<id>`.
+    pub from: String,
+    /// The asset the references point at now (project-relative, an existing file). For an
+    /// `asset:<id>` reference it must have a `.meta`, whose id replaces the old one.
+    pub to: String,
+}
+
+/// What a [`retarget_many`] changed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RetargetManyOutcome {
+    /// The pairs as applied: `from` as given for an id reference, else project-relative.
+    pub pairs: Vec<RetargetPair>,
+    /// The rewritten files (project-relative), sorted.
+    pub rewritten: Vec<String>,
+}
+
+impl RetargetManyOutcome {
+    /// The agent's answer.
+    #[must_use]
+    pub fn to_json(&self) -> Value {
+        json!({
+            "pairs": self
+                .pairs
+                .iter()
+                .map(|pair| json!({ "from": pair.from, "to": pair.to }))
+                .collect::<Vec<_>>(),
+            "rewritten": self.rewritten,
+        })
+    }
+}
+
+/// A checked [`RetargetPair`]: the text forms the rewrite uses.
+enum CheckedPair {
+    /// A path reference: `from`, `to`, and both asset ids when both files have a `.meta`.
+    Path {
+        from: String,
+        to: String,
+        ids: Option<(String, String)>,
+    },
+    /// An `asset:<id>` reference: the old and the new reference text.
+    Id { from: String, to: String },
+}
+
+/// Checks one pair of a [`retarget_many`].
+fn check_many_pair(root: &Path, pair: &RetargetPair) -> Result<CheckedPair, ActionError> {
+    let Some(id) = pair.from.trim().strip_prefix("asset:") else {
+        let (from, to) = check_pair(root, &pair.from, &pair.to)?;
+        let ids = meta_id(root, &from).zip(meta_id(root, &to));
+        return Ok(CheckedPair::Path { from, to, ids });
+    };
+    if id.parse::<regia_core::id::Guid>().is_err() {
+        return Err(ActionError::new(
+            "retarget_bad_reference",
+            format!("{:?} is not an asset id reference (asset:<id>)", pair.from),
+        ));
+    }
+    let bare = pair.to.trim().replace('\\', "/");
+    let bare = bare.strip_prefix("assets/").unwrap_or(&bare).to_string();
+    if bare.is_empty() || regia_core::project_path::check_relative(&bare).is_err() {
+        return Err(ActionError::new(
+            "path_outside_project",
+            format!("`to` {:?} is not a path under assets/", pair.to),
+        ));
+    }
+    let to = project_rel(&bare);
+    if !root.join(&to).is_file() {
+        return Err(ActionError::new(
+            "retarget_target_missing",
+            format!("{to} is not a file in the project"),
+        ));
+    }
+    let Some(new_id) = meta_id(root, &to) else {
+        return Err(ActionError::new(
+            "retarget_target_no_id",
+            format!("{to} has no .meta, so it has no asset id to reference"),
+        ));
+    };
+    Ok(CheckedPair::Id {
+        from: format!("asset:{id}"),
+        to: format!("asset:{new_id}"),
+    })
+}
+
+/// Points the references of every pair at its replacement in one pass over the project's text
+/// assets, as **one** undo step (the missing-references dialog's Fix all). A path pair follows
+/// the [`retarget`] rules; an `asset:<id>` pair replaces that reference text with the
+/// replacement's own `asset:<id>`. Nothing is deleted, and nothing is written when a pair is
+/// refused.
+///
+/// # Errors
+/// [`retarget`]'s refusals for a path pair; `retarget_bad_reference` (an `asset:` reference that
+/// is not an id), `retarget_target_no_id` (the replacement of an id reference has no `.meta`);
+/// `retarget_nothing` when no file references any `from`.
+pub fn retarget_many(
+    world: &mut World,
+    root: &Path,
+    pairs: &[RetargetPair],
+) -> Result<RetargetManyOutcome, ActionError> {
+    let checked = pairs
+        .iter()
+        .map(|pair| check_many_pair(root, pair))
+        .collect::<Result<Vec<_>, _>>()?;
+    let skip: Vec<&str> = checked
+        .iter()
+        .flat_map(|pair| match pair {
+            CheckedPair::Path { from, to, .. } => vec![from.as_str(), to.as_str()],
+            CheckedPair::Id { .. } => Vec::new(),
+        })
+        .collect();
+    let mut files = Vec::new();
+    for full in ron_files(root) {
+        let rel = crate::content::slash_path(full.strip_prefix(root).unwrap_or(&full));
+        if skip.contains(&rel.as_str()) {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(&full) else {
+            continue;
+        };
+        let mut current = text.clone();
+        for pair in &checked {
+            let next = match pair {
+                CheckedPair::Path { from, to, ids } => rewrite_pair(&current, from, to, ids.as_ref()),
+                CheckedPair::Id { from, to } => current
+                    .contains(from.as_str())
+                    .then(|| current.replace(from.as_str(), to)),
+            };
+            if let Some(next) = next {
+                current = next;
+            }
+        }
+        if current != text {
+            files.push(FileRewrite {
+                full,
+                rel,
+                before: text.into_bytes(),
+                after: current.into_bytes(),
+            });
+        }
+    }
+    let pairs: Vec<RetargetPair> = checked
+        .iter()
+        .zip(pairs)
+        .map(|(checked, given)| match checked {
+            CheckedPair::Path { from, to, .. } => RetargetPair {
+                from: from.clone(),
+                to: to.clone(),
+            },
+            CheckedPair::Id { from, .. } => RetargetPair {
+                from: from.clone(),
+                to: project_rel(&given.to),
+            },
+        })
+        .collect();
+    if files.is_empty() {
+        let names: Vec<&str> = pairs.iter().map(|pair| pair.from.as_str()).collect();
+        return Err(ActionError::new(
+            "retarget_nothing",
+            format!("no project file references {}", names.join(", ")),
+        ));
+    }
+    write_all(&files, false)?;
+    let rewritten: Vec<String> = files.iter().map(|f| f.rel.clone()).collect();
+    follow_rewritten_files(world, root, &rewritten);
+    let session = follow_prefab_session(world, &files);
+    let label = match pairs.as_slice() {
+        [one] => format!("Retarget {} to {}", one.from, one.to),
+        many => format!("Retarget {} references", many.len()),
+    };
+    push_undo(
+        world,
+        RewriteFiles {
+            label,
+            files,
+            deleted: None,
+            applied: true,
+            session,
+        },
+    );
+    crate::content_index::invalidate(world);
+    Ok(RetargetManyOutcome { pairs, rewritten })
 }
 
 /// Makes the open level follow a rewrite of its file by a move, a retarget or a delete with
@@ -740,7 +981,51 @@ pub fn follow_rewritten_files(world: &mut World, root: &Path, rewritten: &[Strin
     }
 }
 
-fn push_undo(world: &mut World, command: impl EditorCommand + 'static) {
+/// `path` after a move of `from` to `to` (full paths): `to` when `path` is `from`, the same place
+/// under `to` when `from` is a folder above it (a `.level.d` directory, or any folder holding the
+/// level), else `None`.
+pub(crate) fn moved_path(path: &Path, from: &Path, to: &Path) -> Option<PathBuf> {
+    let rest = path.strip_prefix(from).ok()?;
+    Some(if rest.as_os_str().is_empty() {
+        to.to_path_buf()
+    } else {
+        to.join(rest)
+    })
+}
+
+/// Makes the open level's save path follow a move or rename of its own file, its `.level.d`
+/// directory or a folder holding it (`from` and `to` project-relative, `assets/` optional), so the
+/// next save writes at the new place and nothing is written back at the old one. A level stashed
+/// by prefab edit mode follows too. The dirty-record feed keeps the old path, so the first save
+/// after the move writes the whole level. Returns whether a path changed.
+pub fn follow_moved_level(world: &mut World, root: &Path, from: &str, to: &str) -> bool {
+    let (Ok(from), Ok(to)) = (
+        regia_asset::project_ops::asset_project_path(from),
+        regia_asset::project_ops::asset_project_path(to),
+    ) else {
+        return false;
+    };
+    let (from, to) = (root.join(from), root.join(to));
+    let mut changed = false;
+    if let Some(mut open) = world.get_resource_mut::<crate::level_io::OpenLevel>()
+        && let Some(next) = open.path.as_deref().and_then(|path| moved_path(path, &from, &to))
+    {
+        tracing::info!(
+            target: "regia_editor",
+            from = %from.display(),
+            to = %to.display(),
+            "open level moved: saves follow"
+        );
+        open.path = Some(next);
+        changed = true;
+    }
+    if let Some(mut mode) = world.get_resource_mut::<crate::prefab_edit::PrefabEditMode>() {
+        changed |= mode.follow_moved_stash(&from, &to);
+    }
+    changed
+}
+
+pub(crate) fn push_undo(world: &mut World, command: impl EditorCommand + 'static) {
     let mut stack = world.get_resource_or_insert_with::<UndoStack>(UndoStack::new);
     stack.seal();
     stack.push(Box::new(command));
@@ -1027,6 +1312,9 @@ pub fn run_bulk(
             }
             for path in &paths {
                 let result = crate::content::delete_asset_force(root, path).map(|()| "deleted".to_string());
+                if result.is_ok() {
+                    crate::extension::events::asset_deleted(world, path);
+                }
                 out.rows.push(row(path, result));
             }
             world
@@ -1453,7 +1741,7 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
     ]
 }
 
-fn project_root(world: &World) -> Result<PathBuf, RpcError> {
+pub(crate) fn project_root(world: &World) -> Result<PathBuf, RpcError> {
     world
         .get_resource::<crate::agent_ext::EditorProject>()
         .and_then(|p| p.root.clone())
@@ -1466,7 +1754,7 @@ fn project_root(world: &World) -> Result<PathBuf, RpcError> {
 }
 
 /// The `paths` parameter, each confined to the project's `assets/` folder.
-fn request_paths(root: &Path, params: &Value) -> Result<Vec<String>, RpcError> {
+pub(crate) fn request_paths(root: &Path, params: &Value) -> Result<Vec<String>, RpcError> {
     let list = params.get("paths").and_then(Value::as_array).ok_or_else(|| {
         RpcError::invalid_params("`paths` (an array of project-relative paths) is required")
     })?;

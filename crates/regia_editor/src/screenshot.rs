@@ -391,22 +391,20 @@ fn paint_if_helpers(
     helpers: bool,
     view: crate::views::ViewCamera,
     info: crate::render::PaneInfo,
+    ids: Option<crate::picking::IdBuffer>,
     layout: &crate::views::ViewportLayout,
 ) {
     if !helpers {
         return;
     }
-    let audio = world
-        .get_resource::<crate::viewport::ViewportSettings>()
-        .is_some_and(|settings| settings.audio);
     crate::render::paint_stitched_helpers(
         image,
         world,
         view,
         info,
+        ids,
         crate::views::ViewKind::Perspective,
         layout,
-        audio,
     );
 }
 
@@ -515,8 +513,41 @@ fn render_tiles(
         Err(_) => return Err(ShotError::RenderFailed),
     };
     let mut image = color_image(&tiled.pixels, [tiled.width, tiled.height])?;
-    paint_if_helpers(&mut image, world, helpers, view, info, &layout_paint);
+    paint_if_helpers(&mut image, world, helpers, view, info, tiled.ids, &layout_paint);
     Ok(image)
+}
+
+/// Renders the main viewport's perspective view at `size` through the stitch path, in tiles of
+/// at most `tile` pixels a side (capped by [`device_limit`]), and returns the image and the tile
+/// count.
+///
+/// Unlike [`render`], one tile also takes the stitch path: the same still policy
+/// ([`regia_render::FrameRenderer::render_camera_window`]) over the whole image, with the same
+/// proxies, backdrop sky, studio exposure and id buffer. That one-window capture is what a
+/// stitched capture of the same size matches (ADR-12776).
+///
+/// # Errors
+///
+/// The same errors as [`render`].
+pub fn render_stitched(
+    device: &regia_render::RenderDevice,
+    world: &mut World,
+    size: [u32; 2],
+    helpers: bool,
+    tile: u32,
+) -> Result<(egui::ColorImage, u32), ShotError> {
+    let _span = tracing::info_span!(target: "regia_editor", "screenshot_render_stitched", width = size[0], height = size[1])
+        .entered();
+    let plan = plan_tiles(size, tile.max(1).min(device_limit(device)));
+    let image = render_tiles(
+        device,
+        world,
+        size,
+        helpers,
+        plan,
+        regia_render::DebugViewMode::Lit,
+    )?;
+    Ok((image, plan.count()))
 }
 
 /// Stitches `request` and returns the image plus the tile count. One tile stays on the live
@@ -572,7 +603,7 @@ pub(crate) fn render_pane_tiles(
                 Err(_) => return Err(ShotError::RenderFailed),
             };
             let mut image = color_image(&tiled.pixels, [tiled.width, tiled.height])?;
-            paint_if_helpers(&mut image, world, helpers, view, info.clone(), &layout);
+            paint_if_helpers(&mut image, world, helpers, view, info.clone(), tiled.ids, &layout);
             Ok((image, tiles, info))
         }
     }
@@ -811,7 +842,15 @@ fn finish_async_shot(
         .get_resource::<crate::views::ViewportLayout>()
         .cloned()
         .unwrap_or_default();
-    paint_if_helpers(&mut image, world, job.helpers, tiled.view, tiled.info, &layout);
+    paint_if_helpers(
+        &mut image,
+        world,
+        job.helpers,
+        tiled.view,
+        tiled.info,
+        tiled.ids,
+        &layout,
+    );
     let dir = screenshots_dir(&job.root);
     if let Err(err) = std::fs::create_dir_all(&dir) {
         return (ShotError::Write(err.to_string()).message(), None);

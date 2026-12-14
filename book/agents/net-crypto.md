@@ -136,3 +136,12 @@ A sealed peer whose address changes keeps its session once the new address answe
 another address never moves it, and a client follows a server whose address changes the same way. The rules, counters
 (`rebinds`, `rebinds_refused`, `path_probes`, `path_mirrored`, `net.peers` `path_candidate`) and limits are in
 [net trust](net-trust.md#nat-rebinding).
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+net.crypto {"endpoint": "server"}
+```

@@ -366,3 +366,14 @@ solve overflowed (its loads are dropped).
 - Debris hitting another destructible does no damage unless impact damage is on for the struck
   structure with `debris_hits` (see "Impact damage"). Impact damage reads rapier's contact impulses,
   so it is as deterministic as the rapier step on one platform; clients never convert contacts.
+
+<!-- example-calls (ADR-12468) -->
+## Example calls
+
+One line per method, in the `method.name { params }` form of the guide (the `params` of a JSON-RPC call; on the command line, `regia agent call <method> '<params json>'`). The values are illustrative: the method's row above says what each param takes.
+
+```json
+physics.destruction_budget {"max_active_chunks": 128}
+physics.destruction_define {"sample": "wall_bridge"}
+physics.destruction_state {"events": 16}
+```

@@ -231,6 +231,18 @@ pub const CONTRACTS: &[MethodContract] = &[
         &[],
         &[],
     ),
+    c(
+        "agent.toolsets",
+        r#"{"action":"list"}"#,
+        &["tool_scope_denied", "unknown_toolset"],
+        &[items("names", 256), bytes("check_method", 1024)],
+    ),
+    c(
+        "agent.find_methods",
+        r#"{"query":"shadow","limit":20}"#,
+        &[],
+        &[bytes("query", 1024)],
+    ),
     c("agent.guide", r#"{ "topic": "testing" }"#, &["F0003"], &[]),
     c("agent.schema", r#"{ "method": "scene.spawn" }"#, &["F0003"], &[]),
     c("agent.changes", r#"{ "since": 0, "limit": 200 }"#, &[], &[]),
@@ -488,7 +500,7 @@ pub const CONTRACTS: &[MethodContract] = &[
     c(
         "play.inject_input",
         r#"{"events": [{"type": "key", "key": "KeyW", "text": "w", "state": "pressed"}, {"type": "cursor", "x": 400, "y": 300}], "actions": [{"action": "Jump", "value": 1.0}] }"#,
-        &["F0003", "F0013", "play_gate_text"],
+        &["F0003", "F0013", "play_gate_text", "play_inject_no_gamepads"],
         &[items("events", 1024), items("actions", 1024)],
     ),
     c("input.spacemouse_status", r#"{}"#, &["F0013"], &[]),
@@ -550,6 +562,12 @@ pub const CONTRACTS: &[MethodContract] = &[
             "F0013",
             "input_not_installed",
             "rebind_bad_mode",
+            "rebind_bad_plan",
+            "rebind_not_pending",
+            "rebind_shift_clash",
+            "rebind_shift_edge",
+            "rebind_stale_plan",
+            "rebind_swap_ambiguous",
             "rebind_unknown_action",
             "rebind_unknown_context",
         ],
@@ -1429,6 +1447,30 @@ pub const CONTRACTS: &[MethodContract] = &[
     ),
     c("anim.motion_match_databases", r#"{}"#, &[], &[]),
     c(
+        "anim.trail",
+        r#"{ "entity": 4294967301, "bones": ["hand_l"], "from": 0, "to": 59 }"#,
+        &["F0003"],
+        &[items("bones", 64)],
+    ),
+    c(
+        "anim.dynamics_list",
+        r#"{ "entity": 4294967301 }"#,
+        &["F0003"],
+        &[],
+    ),
+    c(
+        "anim.dynamics_set_enabled",
+        r#"{ "entity": 4294967301, "layer": "secondary", "enabled": false }"#,
+        &["F0003"],
+        &[],
+    ),
+    c(
+        "anim.dynamics_bake",
+        r#"{ "entity": 4294967301, "from": 0, "to": 60, "mode": "all_frames" }"#,
+        &["F0003"],
+        &[],
+    ),
+    c(
         "anim.mm_predict",
         r#"{ "entity": 4294967310 }"#,
         &["F0003"],
@@ -1453,6 +1495,21 @@ pub const CONTRACTS: &[MethodContract] = &[
         &[],
     ),
     c("physics.stats", r#"{}"#, &["F0003"], &[]),
+    // Step policy (ADR-14717): lockstep builds refuse even_split with F0011.
+    c(
+        "physics.settings",
+        r#"{ "step_policy": { "even_split": { "max_step_ms": 20 } }, "max_substeps": 4 }"#,
+        &["F0003", "F0011"],
+        &[],
+    ),
+    c("physics.events", r#"{ "since_step": 0 }"#, &["F0003"], &[]),
+    c("physics.sleep_events", r#"{ "since_step": 0 }"#, &["F0003"], &[]),
+    c(
+        "physics.body_mass",
+        r#"{ "entity": 4294967296 }"#,
+        &["F0003"],
+        &[],
+    ),
     // Convex decomposition: F0003 when the entity or its Collider is missing.
     heavy(
         "physics.convex_decompose",
@@ -1674,6 +1731,7 @@ pub const CONTRACTS: &[MethodContract] = &[
         &[],
     ),
     c("logic.status", r#"{ "entity": 4294967301 }"#, &[], &[]),
+    c("logic.list", r#"{ "defs": false }"#, &[], &[]),
     c(
         "logic.debug",
         r#"{ "entity": 4294967301, "pause_on_rule": ["open_door"] }"#,
@@ -1824,6 +1882,20 @@ pub const CONTRACTS: &[MethodContract] = &[
             "unknown_squad",
         ],
         &[bytes("asset", 4096), bytes("shape", 64)],
+    ),
+    // Wingman plans and mode-bot orders, stateless (ADR-12576). No range limits: the handler answers
+    // `bad_params` with the field named.
+    c(
+        "ai.wingman_plan",
+        r#"{ "world": { "units": [ { "id": 1, "team": 1, "pos": [0.0, 0.0, 0.0], "is_commander": true }, { "id": 2, "team": 1, "pos": [4.0, 0.0, -12.0] }, { "id": 3, "team": 1, "pos": [-4.0, 0.0, -12.0] } ] }, "command": { "kind": "follow", "leader": 1, "formation": "wedge" }, "units": [2, 3] }"#,
+        &["bad_params", "unknown_command"],
+        &[],
+    ),
+    c(
+        "ai.mode_orders",
+        r#"{ "mode": "koth", "bots": [ { "id": 1, "team": 1, "pos": [0.0, 0.0, 0.0] }, { "id": 2, "team": 2, "pos": [60.0, 0.0, 0.0] } ], "hill": { "min": [25.0, -2.0, -5.0], "max": [35.0, 4.0, 5.0] } }"#,
+        &["bad_params"],
+        &[],
     ),
     c("nav.region_status", r#"{}"#, &["F0003"], &[]),
     c("nav.area_table", r#"{}"#, &[], &[]),
@@ -2425,6 +2497,41 @@ pub const CONTRACTS: &[MethodContract] = &[
         &[
             range("min_distance", 0.0, 100000.0),
             range("max_distance", 0.001, 100000.0),
+        ],
+    ),
+    c("audio.acoustics_info", r#"{}"#, &["F0013"], &[]),
+    c(
+        "audio.acoustics_set",
+        r#"{ "tier": "desktop", "primitives": [{ "kind": "ground", "material": "earth" }, { "kind": "sphere", "center": [0, 1, 2.5], "radius": 1.5, "material": "rock" }] }"#,
+        &["F0013"],
+        &[
+            range("queries_per_frame", 0.0, 100000.0),
+            range("room_rays_per_frame", 0.0, 4096.0),
+            items("primitives", 512),
+        ],
+    ),
+    c(
+        "audio.acoustics_probe",
+        r#"{ "listener": [0, 1.7, 5], "line": [[-30, 0.2, 0], [30, 0.2, 0]], "primitives": [{ "kind": "sphere", "center": [0, 1, 2.5], "radius": 1.5 }] }"#,
+        &["F0013"],
+        &[
+            range("max_distance", 0.001, 100000.0),
+            items("line", 4096),
+            items("area", 1024),
+            items("primitives", 512),
+        ],
+    ),
+    c(
+        "audio.set_extended_source",
+        r#"{ "entity": 4294967310, "line": [[-30, 0.2, 0], [0, 0.2, 1], [30, 0.2, 0]] }"#,
+        &["F0003", "F0013"],
+        &[
+            range("reference_m", 0.01, 1000.0),
+            range("variation_db", 0.0, 24.0),
+            range("variation_cell_m", 0.1, 1000.0),
+            range("seed", 0.0, 4294967295.0),
+            items("line", 4096),
+            items("area", 1024),
         ],
     ),
     c("loop.get", r#"{}"#, &[], &[]),
@@ -3444,6 +3551,12 @@ pub const CONTRACTS: &[MethodContract] = &[
     c("render.texture_residency", r#"{}"#, &["F0003"], &[]),
     c("render.bindless_report", r#"{}"#, &["F0003"], &[]),
     c("render.hwrt", r#"{}"#, &[], &[]),
+    c(
+        "render.headless_draw",
+        r#"{"on": true, "width": 2560, "height": 1440}"#,
+        &["F0003"],
+        &[],
+    ),
     c("render.blue_noise", r#"{}"#, &[], &[]),
     c(
         "render.set_blue_noise",
@@ -3475,6 +3588,12 @@ pub const CONTRACTS: &[MethodContract] = &[
     c("seeing.gi_denoise_check", r#"{}"#, &[], &[]),
     c("render.material_clock", r#"{}"#, &["F0003"], &[]),
     c("render.shadow_stability", r#"{}"#, &["F0003"], &[]),
+    c(
+        "render.shadow_diagnose",
+        r#"{ "eye": [0, 2, 0], "target": [0, 0, -4], "sun": [0.3, -1, 0.2] }"#,
+        &["F0003"],
+        &[],
+    ),
     c("render.frame_gen", r#"{}"#, &["F0003", "F0013"], &[]),
     c("render.set_frame_gen", r#"{}"#, &["F0003", "F0013"], &[]),
     c("render.get_upscalers", r#"{}"#, &["F0003"], &[]),
@@ -4981,6 +5100,27 @@ pub const CONTRACTS: &[MethodContract] = &[
         &[],
     ),
     c("net.bandwidth", r#"{ "peer": 1, "by": "component" }"#, &[], &[]),
+    // Bandwidth profiler (book/agents/net-bandwidth-profiler.md, ADR-3258): F0002 with
+    // data.reason (net_not_running, net_not_server, peer_unknown, profile_off,
+    // window_out_of_range, top_out_of_range).
+    c(
+        "net.profile_bytes",
+        r#"{ "on": true, "window_ticks": 300 }"#,
+        &[],
+        &[range("window_ticks", 1.0, 3600.0)],
+    ),
+    c(
+        "net.bandwidth_entities",
+        r#"{ "connection": 1, "top": 10, "window_ticks": 60 }"#,
+        &[],
+        &[range("top", 1.0, 1000.0), range("window_ticks", 1.0, 3600.0)],
+    ),
+    c(
+        "net.bandwidth_components",
+        r#"{ "connection": 1, "window_ticks": 60 }"#,
+        &[],
+        &[range("window_ticks", 1.0, 3600.0)],
+    ),
     c("net.state_channel", r#"{ "peer": 1 }"#, &[], &[]),
     c("net.entropy_stats", r#"{ "peer": 1 }"#, &[], &[]),
     c(
@@ -5665,6 +5805,13 @@ pub const CONTRACTS: &[MethodContract] = &[
         &["F0003"],
         &[],
     ),
+    c("render.capsule_occlusion", r#"{}"#, &["F0003"], &[]),
+    c(
+        "render.set_capsule_occlusion",
+        r#"{ "mode": "on", "strength": 1.0, "max_distance": 40.0 }"#,
+        &["F0003"],
+        &[],
+    ),
     c("render.get_radiance_cache", r#"{}"#, &["F0003"], &[]),
     c(
         "render.set_radiance_cache",
@@ -6041,6 +6188,14 @@ pub const CONTRACTS: &[MethodContract] = &[
         r#"{ "max_spans": 1000 }"#,
         &["F0003"],
         &[range("max_spans", 1.0, 100000.0), range("frames", 1.0, 8.0)],
+    ),
+    // Answers without a profiler (frame numbers read 0); F0002 bad_names, bad_since_mark and
+    // bad_modules are universal.
+    c(
+        "profiler.counters",
+        r#"{ "names": ["enemies_alive"], "since_mark": 0, "modules": true }"#,
+        &[],
+        &[],
     ),
     c(
         "world.hlod_proxy",
@@ -6628,6 +6783,7 @@ pub const CONTRACTS: &[MethodContract] = &[
             "F0003",
             "viewer_bad_env",
             "viewer_bad_material",
+            "viewer_bad_package",
             "viewer_bad_size",
             "viewer_bad_value",
             "viewer_env_unreadable",
@@ -7203,6 +7359,8 @@ pub const CONTRACTS: &[MethodContract] = &[
         &[],
     ),
     c("physics.bike_state", r#"{}"#, &[], &[]),
+    // Physics backend selection (book/agents/physics-backend.md, ADR-14796).
+    c("physics.backend", r#"{}"#, &[], &[]),
     // Start-up work and the idle ledger (ADR-2987).
     c("app.startup_work", r#"{}"#, &[], &[]),
     c(
@@ -7631,6 +7789,9 @@ pub const CONTRACTS: &[MethodContract] = &[
             "net_not_running",
             "netdemo_exists",
             "netdemo_io",
+            "netdemo_set_invalid",
+            "netdemo_set_write",
+            "recorder_config_invalid",
             "recorder_idle",
             "ring_idle",
         ],
@@ -7659,6 +7820,9 @@ pub const CONTRACTS: &[MethodContract] = &[
             "netdemo_not_a_demo",
             "netdemo_protocol_mismatch",
             "netdemo_session_active",
+            "netdemo_set_invalid",
+            "netdemo_set_parse",
+            "netdemo_set_version",
             "netdemo_truncated",
             "netdemo_version",
         ],
@@ -7672,8 +7836,8 @@ pub const CONTRACTS: &[MethodContract] = &[
     ),
     c(
         "net.replay_play",
-        r#"{ "playing": true, "speed": 2.0, "follow": 12 }"#,
-        &["net_not_running", "replay_closed"],
+        r#"{ "playing": true, "speed": 2.0, "follow": 12, "local_player": 12, "scrub_bar": true }"#,
+        &["net_not_running", "replay_closed", "replay_scrub_bar_missing"],
         &[],
     ),
     c(
@@ -8017,6 +8181,20 @@ pub const CONTRACTS: &[MethodContract] = &[
         &["F0013", "dsp_bad_value", "dsp_unknown_modulator"],
         &[bytes("name", 64)],
     ),
+    // Motion synthesis from a motion database (book/agents/motion-synthesis.md, ADR-10991): every
+    // refusal is F0002 with a bracketed reason.
+    c(
+        "anim.synthesize",
+        r#"{ "database": "anim/hero.motiondb.ron", "path": [{ "t": 0, "position": [0, 0] }, { "t": 4, "position": [0, 6] }], "name": "walk_line" }"#,
+        &[],
+        &[items("path", 4096), items("poses", 256), bytes("name", 128)],
+    ),
+    heavy(
+        "anim.synthesize_preview",
+        r#"{ "database": "anim/hero.motiondb.ron", "path": [{ "t": 0, "position": [0, 0] }, { "t": 4, "position": [0, 6] }], "poses": [{ "t": 2, "tag": "crouch" }] }"#,
+        &[],
+        &[items("path", 4096), items("poses", 256), bytes("name", 128)],
+    ),
     // What the last frame drew on screen (ADR-7200): F0003 when the camera entity is not a camera
     // (a bad limit or camera id is the universal F0002).
     c("render.visible_entities", r#"{ "limit": 16 }"#, &["F0003"], &[]),
@@ -8191,6 +8369,18 @@ pub const CONTRACTS: &[MethodContract] = &[
         r#"{ "window_steps": 60, "min_progress_m": 0.5 }"#,
         &["F0003"],
         &[range("window_steps", 0.0, 4_294_967_295.0)],
+    ),
+    c(
+        "nav.crowd_set_air_control",
+        r#"{ "enabled": true, "acceleration": 6, "max_speed": 6 }"#,
+        &["F0003"],
+        &[],
+    ),
+    c(
+        "nav.crowd_set_air_input",
+        r#"{ "id": 0, "input": [0, 0, 1] }"#,
+        &["F0003"],
+        &[],
     ),
     // Match rules core (ADR-8102, book/agents/match-rules.md): `match_rules_unavailable` without the
     // MatchRules resource, the rules' own `match_*` codes for a refused input or objective, F0002 for
@@ -8405,7 +8595,12 @@ pub const CONTRACTS: &[MethodContract] = &[
             range("send_bytes", 1.0, regia_net::MAX_SOCKET_BUFFER_BYTES as f64),
         ],
     ),
-    heavy("diagnostics.report_sources", r#"{}"#, &[], &[]),
+    heavy(
+        "diagnostics.report_sources",
+        r#"{}"#,
+        &["report_sources_invalid_payload", "report_sources_unauthorized"],
+        &[],
+    ),
     c(
         "terrain.unit_view",
         r#"{ "team": 1, "viewer": [0.0, 2.0, 0.0], "viewer_underground": false, "units": [{ "id": 2, "team": 2, "pos": [1.0, 2.0, 0.0], "underground": true, "entrance": false }] }"#,
@@ -8487,19 +8682,29 @@ pub const CONTRACTS: &[MethodContract] = &[
         &[],
         &[range("limit", 0.0, 4096.0)],
     ),
-    c(
+    heavy(
         "package.parity",
         r#"{"dev_trace":"D","dev_root":"DR","package_trace":"P","package_root":"PR"}"#,
         &[
             "parity_bad_params",
+            "parity_image_invalid",
+            "parity_image_missing",
+            "parity_image_size",
             "parity_not_a_directory",
             "parity_trace_missing",
+            "player_rules_invalid",
         ],
         &[
             bytes("dev_trace", 4096),
             bytes("dev_root", 4096),
             bytes("package_root", 4096),
             bytes("package_trace", 4096),
+            bytes("dev_stills", 4096),
+            bytes("package_stills", 4096),
+            bytes("player_bin", 4096),
+            bytes("dev_bin", 4096),
+            items("rules", 4096),
+            range("threshold", 0.0, 1.0),
         ],
     ),
     heavy(
@@ -8528,7 +8733,7 @@ pub const CONTRACTS: &[MethodContract] = &[
             "logs_triage_range",
             "logs_triage_settings",
         ],
-        &[items("bundles", 4096)],
+        &[items("bundles", 4096), items("project_markers", 64)],
     ),
     // Vertex-cluster far LOD (ADR-8464, book/agents/cluster-lod.md): F0003 for a missing entity,
     // the `cluster_lod_*` codes for a piece the grid cannot use or a switch size out of order.
@@ -9117,6 +9322,13 @@ pub const CONTRACTS: &[MethodContract] = &[
         &["hover_bad_input", "hover_bad_params", "hover_steps_limit"],
         &[],
     ),
+    // The deterministic articulated mount (ADR-14257, book/agents/phys-mount.md).
+    c(
+        "detsim.mount_step",
+        r#"{ "settings": { "yaw": { "max_rate": 1.5 }, "pitch": { "limit": { "min": -0.2, "max": 1.0 } }, "stabilization": "world" }, "parent": { "angular_velocity": [0.0, 0.5, 0.0] }, "aim": { "point": [20.0, 5.0, -40.0] }, "steps": 120 }"#,
+        &["mount_bad_params", "mount_steps_limit"],
+        &[],
+    ),
     // Opt-in log sharing (ADR-10631). The examples write nothing: `dry_run`, and a send preview.
     c("logs.sharing_status", r#"{}"#, &["logs_no_config_dir"], &[]),
     c(
@@ -9149,6 +9361,105 @@ pub const CONTRACTS: &[MethodContract] = &[
             "hdr_check_render_failed",
         ],
         &[range("width", 16.0, 4096.0), range("height", 16.0, 4096.0)],
+    ),
+    // A plant's dynamics model (spec 141 § 12, ADR-10974, book/agents/foliage-dynamics.md).
+    c(
+        "foliage.plant",
+        r#"{ "asset": "plants/oak.plantdyn.bin" }"#,
+        &[
+            "F0003",
+            "foliage_not_a_plant",
+            "foliage_rig_too_large",
+            "foliage_unknown_preset",
+            "plantdyn_invalid",
+            "plantdyn_parse",
+            "plantdyn_version",
+        ],
+        &[bytes("asset", 4096)],
+    ),
+    c("safe_area.get", r#"{}"#, &[], &[]),
+    c("safe_area.set_override", r#"{ "clear": true }"#, &[], &[]),
+    // Crowd promotion (book/agents/crowd-promotion.md, ADR-10992).
+    c(
+        "crowd.promote",
+        r#"{ "agent": 12 }"#,
+        &[
+            "bad_agent",
+            "crowd_already_promoted",
+            "crowd_cap_reached",
+            "crowd_client_side",
+            "crowd_not_agent",
+            "crowd_not_running",
+        ],
+        &[range("agent", 0.0, 4294967295.0)],
+    ),
+    c(
+        "crowd.demote",
+        r#"{ "entity": 4294967310 }"#,
+        &["bad_entity", "crowd_client_side", "crowd_not_promoted"],
+        &[],
+    ),
+    c("crowd.promotion_status", r#"{}"#, &["crowd_not_running"], &[]),
+    // The wind field (ADR-11450, book/agents/wind-field.md). The handlers check their ranges.
+    c("wind.field", r#"{}"#, &["F0003"], &[]),
+    c(
+        "wind.sample",
+        r#"{ "points": [[0.0, 10.0, 0.0], [25.0, 2.0, -5.0]] }"#,
+        &["F0003"],
+        &[items("points", 4096)],
+    ),
+    c(
+        "wind.set_field",
+        r#"{ "turbulence": 0.2, "gustiness": 0.3, "seed": 7 }"#,
+        &[],
+        &[],
+    ),
+    c(
+        "wind.gust",
+        r#"{ "amplitude": 4.0, "direction": [1.0, 0.0], "extent": 200.0 }"#,
+        &["F0003", "wind_gust_limit"],
+        &[],
+    ),
+    c(
+        "wind.add_source",
+        r#"{ "kind": "radial", "position": [0.0, 2.0, 0.0], "strength_m_per_s": 6.0, "radius_m": 8.0 }"#,
+        &["F0003", "wind_source_limit"],
+        &[],
+    ),
+    c("wind.remove_source", r#"{ "id": 4294967310 }"#, &["F0003"], &[]),
+    // Shadow filter mode and stochastic PCSS (book/agents/stochastic-soft-shadows.md, ADR-10976):
+    // F0003 without RenderSettings; F0002 with data.reason (shadow_filter_mode_unknown,
+    // shadow_filter_mode_unavailable, shadow_taps_out_of_range, shadow_taps_need_mode_5). The
+    // handler answers the ranges itself, so each keeps its own reason.
+    c("render.get_shadow_filter", r#"{}"#, &["F0003"], &[]),
+    c(
+        "render.set_shadow_filter",
+        r#"{ "mode": 5, "sun_taps": 8, "local_taps": 8 }"#,
+        &["F0003"],
+        &[],
+    ),
+    c(
+        "anim.notify_map_get",
+        r#"{}"#,
+        &["notify_map_invalid", "notify_map_io", "notify_map_missing"],
+        &[],
+    ),
+    c(
+        "anim.notify_map_edit",
+        r#"{"asset":"anim/walk.notifymap.ron","edit":{"op":"load"}}"#,
+        &[
+            "notify_map_invalid",
+            "notify_map_io",
+            "notify_map_missing",
+            "notify_map_no_undo",
+        ],
+        &[],
+    ),
+    c(
+        "anim.notify_log",
+        r#"{"frames":60}"#,
+        &["notify_map_invalid"],
+        &[range("frames", 0.0, 120.0)],
     ),
     c("render.looks", r#"{ "entity": 4294967301 }"#, &["F0003"], &[]),
     c(
@@ -9201,6 +9512,197 @@ pub const CONTRACTS: &[MethodContract] = &[
         r#"{ "entity": 4294967301, "policy": "skip" }"#,
         &["F0003"],
         &[],
+    ),
+    c("ui.last_click", "{}", &[], &[]),
+    c(
+        "ui.layout_invalidations",
+        r#"{ "record": true, "frames": 10 }"#,
+        &[],
+        &[],
+    ),
+    c("render.volumes", r#"{}"#, &[], &[]),
+    c(
+        "render.set_volume_quality",
+        r#"{ "steps": 256, "shadow_res": 16 }"#,
+        &[],
+        &[range("steps", 1.0, 8192.0), range("shadow_res", 1.0, 64.0)],
+    ),
+    heavy(
+        "scene.volume_from_fluid",
+        r#"{ "fluid_entity": 1, "frame": 0 }"#,
+        &[],
+        &[
+            range("fluid_entity", 1.0, 4294967295.0),
+            range("frame", 0.0, 99999.0),
+        ],
+    ),
+    heavy(
+        "audio.offline_tools",
+        r#"{ "operation": "levels", "samples": [0, 0.5, -1], "channels": 1 }"#,
+        &["F0003"],
+        &[items("samples", 65536)],
+    ),
+    heavy(
+        "terrain.offline_tools",
+        r#"{ "operation":"diff", "frame":{"cols":2,"rows":2,"cell_m":[1,1],"origin":[0,0]}, "heights":[0,0,0,0], "after":[0,1,0,0] }"#,
+        &["op_bad_grid", "op_bad_param", "op_non_finite"],
+        &[items("heights", 65536), items("after", 65536)],
+    ),
+    c(
+        "play.physical_plan",
+        r#"{ "executable":"build/player", "track":"tests/menu.track.ron", "out":"build/play-proof" }"#,
+        &["F0003"],
+        &[range("max_millis", 1.0, 3600000.0), items("walkto", 2)],
+    ),
+    c("diagnostics.lifeline", r#"{}"#, &[], &[]),
+    // The foliage dynamics run time (ADR-10994, book/agents/foliage-dynamics.md).
+    c("foliage.dynamics", r#"{}"#, &["F0003"], &[]),
+    c(
+        "foliage.set_dynamics",
+        r#"{ "tier": "steam_deck", "budgets": { "t1_plants": 4096 } }"#,
+        &["foliage_unknown_tier"],
+        &[],
+    ),
+    // The auto-rig and the adopt migrator (spec 141 § 9.1, § 11.2, ADR-10995).
+    heavy(
+        "foliage.auto_rig",
+        r#"{ "mesh": "plants/shrub.glb", "bone_budget": 64 }"#,
+        &[
+            "F0003",
+            "foliage_no_rig",
+            "foliage_not_a_plant",
+            "plantdyn_cook_input",
+        ],
+        &[bytes("mesh", 4096), range("bone_budget", 1.0, 256.0)],
+    ),
+    heavy(
+        "foliage.adopt",
+        r#"{ "mesh": "plants/shrub.glb", "entity": 4294967297 }"#,
+        &[
+            "F0003",
+            "foliage_no_rig",
+            "foliage_not_a_plant",
+            "foliage_unknown_preset",
+            "plantdyn_cook_eigen",
+            "plantdyn_cook_input",
+            "plantdyn_cook_meshlets",
+            "plantdyn_cook_write",
+        ],
+        &[
+            bytes("mesh", 4096),
+            bytes("out_dir", 4096),
+            bytes("preset", 64),
+            range("bone_budget", 1.0, 256.0),
+        ],
+    ),
+    // Contact with plants (spec 141 § 6, ADR-11019).
+    c("foliage.contacts", r#"{ "debug": true }"#, &["F0003"], &[]),
+    c(
+        "foliage.push",
+        r#"{ "position": [0.0, 1.0, 0.0], "radius": 0.3, "velocity": [1.5, 0.0, 0.0], "ticks": 90 }"#,
+        &["F0003", "foliage_push_limit"],
+        &[
+            range("radius", 0.01, 10.0),
+            range("half_height", 0.0, 10.0),
+            range("mass", 0.01, 1.0e6),
+            range("ticks", 1.0, 3600.0),
+            range("strength", 0.0, 10.0),
+        ],
+    ),
+    // The grass trample field (spec 141 § 6.4, § 7.2, ADR-11174).
+    c(
+        "foliage.trample",
+        r#"{ "center": [0.0, 0.0], "radius": 2.0 }"#,
+        &["F0003"],
+        &[
+            range("radius", 0.0, 64.0),
+            range("step", 0.01, 64.0),
+            range("limit", 1.0, 16384.0),
+        ],
+    ),
+    c("foliage.clear_trample", "{}", &["F0003"], &[]),
+    c(
+        "foliage.break",
+        r#"{ "entity": 4294967297, "bone": 3 }"#,
+        &["F0003", "foliage_not_a_plant", "foliage_unknown_bone"],
+        &[],
+    ),
+    c(
+        "physics.debris_replay",
+        r#"{"origin":[0,1,0],"velocity":[0,-2,0],"gravity":[0,0,0],"age":1,"tick_hz":1,"floor_point":[0,0,0],"floor_normal":[0,1,0],"restitution":0,"rest_speed":1,"max_ticks":10,"max_impacts":4,"normal_tolerance":0.001}"#,
+        &[
+            "debris_collision_budget",
+            "debris_invalid_input",
+            "debris_overflow",
+            "debris_tick_budget",
+            "debris_unsupported_sweep",
+        ],
+        &[],
+    ),
+    c(
+        "physics.capture_probe",
+        r#"{ "steps": 60, "channels": ["bodies", "contacts"] }"#,
+        &["capture_probe_bad_input"],
+        &[range("steps", 1.0, 600.0)],
+    ),
+    // Deterministic debris (book/agents/det-debris.md, ADR-14320).
+    c(
+        "physics.det_debris_step",
+        r#"{ "reset": true, "mode": "strict", "quantize": false, "steps": 1 }"#,
+        &["det_debris_bad_input"],
+        &[],
+    ),
+    c("physics.det_debris_state", r#"{}"#, &[], &[]),
+    // Client-side prediction with rewind (book/agents/physics-prediction.md, ADR-14720).
+    c("physics.prediction_stats", r#"{}"#, &[], &[]),
+    c(
+        "physics.prediction_inject",
+        r#"{ "entity": 4294967297, "ticks_ago": 4, "position_offset": [0.5, 0.0, 0.0] }"#,
+        &[
+            "prediction_bad_input",
+            "prediction_dev_only",
+            "prediction_off",
+            "prediction_refused",
+        ],
+        &[],
+    ),
+    // Physics v2 ragdolls (book/agents/ragdoll-v2.md, ADR-14307).
+    c(
+        "ragdoll.spawn_from_skeleton",
+        r#"{ "position": [0.0, 2.0, 0.0], "stabilize": true }"#,
+        &[
+            "ragdoll_v2_bad_asset",
+            "ragdoll_v2_bad_position",
+            "ragdoll_v2_bad_skeleton",
+            "ragdoll_v2_spawn_failed",
+        ],
+        &[items("position", 3), bytes("asset_ron", 262_144)],
+    ),
+    c(
+        "ragdoll.set_strength",
+        r#"{ "id": 1, "strength": 0.75, "mode": "powered", "steps": 10 }"#,
+        &[
+            "F0003",
+            "ragdoll_v2_bad_mode",
+            "ragdoll_v2_bad_solver",
+            "ragdoll_v2_bad_steps",
+            "ragdoll_v2_bad_strength",
+            "ragdoll_v2_not_found",
+            "ragdoll_v2_unknown_bone",
+        ],
+        &[range("steps", 0.0, 600.0)],
+    ),
+    c(
+        "ragdoll.part_poses",
+        r#"{ "id": 1 }"#,
+        &["F0003", "ragdoll_v2_bad_solver", "ragdoll_v2_not_found"],
+        &[],
+    ),
+    heavy(
+        "physics.v2_vehicle_simulate",
+        r#"{ "kind": "wheeled", "maneuver": "launch", "steps": 60 }"#,
+        &[],
+        &[items("inputs", 3_600)],
     ),
 ];
 
@@ -9750,6 +10252,7 @@ const FRAME_DEBUGGER_CONTRACTS: &[MethodContract] = &[
             "capture_unknown_pass",
             "frame_capture_action",
             "frame_capture_budget",
+            "frame_draw_identity",
         ],
         &[],
     ),
@@ -9759,11 +10262,11 @@ const FRAME_DEBUGGER_CONTRACTS: &[MethodContract] = &[
         &["frame_capture_missing", "frame_image_encode", "frame_pass_index"],
         &[],
     ),
-    // Draw records of a capture (ADR-8224).
+    // Draw records of a capture (ADR-8224, ADR-11559).
     c(
         "editor.frame_draw",
         r#"{"index":0}"#,
-        &["frame_capture_missing", "frame_draw_index"],
+        &["frame_capture_missing", "frame_draw_identity", "frame_draw_index"],
         &[],
     ),
 ];
@@ -9896,6 +10399,12 @@ pub const RELEASE_HOST_CONTRACTS: &[MethodContract] = &[
 /// [`EXTENSION_CONTRACTS`], then [`WORLD_TOOL_HOST_CONTRACTS`], the editor history, frame debugger and
 /// review host contracts, [`REVIEW_EDITOR_CONTRACTS`], then [`RELEASE_HOST_CONTRACTS`]).
 pub fn contract(method: &str) -> Option<&'static MethodContract> {
+    if method == "agent.panel" {
+        return Some(&HOSTED_PANEL_CONTRACT);
+    }
+    if method == "asset.drop_coincident" {
+        return Some(&GEOMETRY_FIX_HOST_CONTRACT);
+    }
     if method == "editor.agent_sessions" {
         return Some(&HOSTED_AGENT_CONTRACT);
     }
@@ -9918,6 +10427,22 @@ pub const WORLD_TOOL_HOST_CONTRACTS: &[MethodContract] = &[
         r#"{"op":"copy","rect":[0,0,16,16]}"#,
         &["terrain_region_invalid"],
         &[items("rect", 4), items("at", 2), bytes("path", 4096)],
+    ),
+    heavy(
+        "editor.terrain_spline",
+        r#"{"op":"attach","entity":4294967296,"points":[[-8.0,0.0,0.0],[8.0,0.0,0.0]],"width":6.0,"falloff":4.0}"#,
+        &["terrain_spline_invalid"],
+        &[
+            items("points", 4096),
+            items("position", 3),
+            range("width", 0.0, 1000.0),
+            range("falloff", 0.0, 1000.0),
+            range("layer", -1.0, 65535.0),
+            range("strength", 0.0, 1.0),
+            range("spacing", 0.5, 1000.0),
+            range("offset", -1000.0, 1000.0),
+            bytes("prefab", 64),
+        ],
     ),
     heavy(
         "editor.kit_paint",
@@ -9960,6 +10485,62 @@ pub const WORLD_TOOL_HOST_CONTRACTS: &[MethodContract] = &[
             bytes("probe", 4096),
             bytes("bus", 4096),
         ],
+    ),
+    heavy(
+        "editor.surface_snap_stroke",
+        r#"{"points":[[280,240],[320,240],[360,240]],"view":"front"}"#,
+        &[
+            "surface_snap_no_entity",
+            "surface_snap_no_transform",
+            "surface_snap_bad_parent",
+        ],
+        &[items("points", 4096)],
+    ),
+    heavy(
+        "editor.cloth_paint_stroke",
+        r#"{"points":[[0,-0.1,0],[0.2,-0.1,0]],"pressures":[0,1],"radius":0.05}"#,
+        &[
+            "cloth_panel_no_doc",
+            "cloth_panel_no_sim_mesh",
+            "cloth_panel_bad_value",
+            "cloth_bad_param",
+            "cloth_particle_out_of_range",
+        ],
+        &[
+            items("pixels", 4096),
+            items("pressures", 4096),
+            range("pressures", 0.0, 1.0),
+        ],
+    ),
+    heavy(
+        "editor.mesh_paint_stroke",
+        r#"{"pixels":[[300,240],[340,240]],"view":"front","color":[1,0,0],"channels":"r","radius":0.5}"#,
+        &[
+            "mesh_paint_no_entity",
+            "mesh_paint_no_mesh",
+            "mesh_paint_bad_settings",
+            "mesh_paint_bad_stroke",
+        ],
+        &[
+            items("pixels", 4096),
+            items("points", 4096),
+            items("pressures", 4096),
+            range("pressures", 0.0, 1.0),
+            range("strength", 0.0, 1.0),
+            range("flow", 0.0, 1.0),
+        ],
+    ),
+    c(
+        "editor.mesh_paint_state",
+        r#"{"vertices":[0,1,2]}"#,
+        &["mesh_paint_no_entity"],
+        &[items("vertices", 256)],
+    ),
+    c(
+        "editor.mesh_paint_clear",
+        "{}",
+        &["mesh_paint_no_entity", "mesh_paint_none"],
+        &[],
     ),
 ];
 
@@ -10111,6 +10692,12 @@ pub fn is_error_code(code: &str) -> bool {
 pub const EDITOR_HISTORY_CONTRACTS: &[MethodContract] = &[
     c("editor.history", "{}", &[], &[]),
     c(
+        "editor.undo_to",
+        r#"{"entry":1}"#,
+        &["F0003", "transaction_active", "transaction_owner"],
+        &[],
+    ),
+    c(
         "editor.history_jump",
         r#"{"index":0}"#,
         &["history_index", "transaction_active", "transaction_owner"],
@@ -10138,6 +10725,17 @@ pub const EDITOR_HISTORY_CONTRACTS: &[MethodContract] = &[
         &[],
     ),
     c("editor.safe_mode_state", "{}", &[], &[]),
+    c("editor.window_state", "{}", &[], &[]),
+    c(
+        "editor.reopen_session",
+        r#"{"choice":"skip"}"#,
+        &[
+            "session_restore_dirty",
+            "session_restore_safe_mode",
+            "session_restore_unavailable",
+        ],
+        &[],
+    ),
     c(
         "editor.safe_mode_restart",
         "{}",
@@ -10182,6 +10780,21 @@ const EDITOR_COLLAB_CONTRACTS: &[MethodContract] = &[
         &[],
     ),
 ];
+
+/// Alias contract for the hosted panel's `agent.panel` surface.
+pub const HOSTED_PANEL_CONTRACT: MethodContract = MethodContract {
+    method: "agent.panel",
+    ..HOSTED_AGENT_CONTRACT
+};
+
+/// Editor-owned source repair's heavy request class and bounded path parameters (ADR-12145).
+/// Its implementation stays in regia_editor; runtime crates have no asset-pipeline dependency.
+pub const GEOMETRY_FIX_HOST_CONTRACT: MethodContract = heavy(
+    "asset.drop_coincident",
+    r#"{ "path":"assets/model.glb" }"#,
+    &["F0003"],
+    &[bytes("path", 4096), bytes("output", 4096)],
+);
 
 #[cfg(test)]
 mod tests {
@@ -10366,6 +10979,8 @@ mod tests {
             "seeing.capture_sequence",
             "seeing.contact_sheet",
             "scene.serialize",
+            "package.parity",
+            "physics.v2_vehicle_simulate",
         ] {
             assert_eq!(contract(name).map(|c| c.cost), Some(Cost::Heavy), "{name}");
         }

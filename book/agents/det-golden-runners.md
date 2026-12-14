@@ -33,7 +33,9 @@ same as the device's, and the golden keeps one hash per target key.
 - `goldens/`: the committed `.detgold` files (the binaries read them through `REGIA_DET_GOLDEN_DIR`);
 - `bin/host`, `bin/aarch64-static`, `bin/aarch64-android`: the test binaries;
 - `bundle/`: `regia_detsim` as a standalone package (generated `Cargo.toml` with the exact versions
-  in `Cargo.lock` and the workspace dev profile) for the native Mac and Windows builds;
+  in `Cargo.lock` and the workspace dev profile) for the native Mac and Windows builds; the
+  workspace lockfile is included so Cargo retains those registry selections even if a version is
+  subsequently yanked;
 - `scripts/<leg>.sh`: one POSIX script per leg that needs only `sh`, `tar`, `ssh`, `adb`, `flock`
   or `qemu-aarch64`.
 
@@ -151,6 +153,20 @@ each, so every leg must report all 17 (`scenario_missing` otherwise) and their h
 The xtask test `every_committed_engine_golden_is_a_clean_scenario` fails when a golden is committed
 without joining the list.
 
+Every leg also runs the physics core's two goldens after `det_golden`:
+`regia_phys_core --test det_math_golden` (ADR-14219), with one report line for each `DetMath`
+provider, `det_math_pinned_libm` and `det_math_portable_trig` (`PHYS_CORE_SCENARIOS`); and
+`regia_phys_core --test phys_geom_golden` (ADR-14207, ADR-14319), the height grid and displacement
+field goldens, with one report line per locked word, `phys_geom_base_height` ...
+`phys_geom_gradient_noise_1d` (`PHYS_GEOM_SCENARIOS`). The word itself is the line's hash, so two
+legs' words are compared directly. Every one of these scenarios is required on every leg like the
+clean scenarios, must be `ok`, and must hash equal across legs. Host, qemu, Android and the Deck
+run two more binaries, `bin/<kind>/det_math_golden` and `bin/<kind>/phys_geom_golden`; the Mac and
+Windows bundles vendor both tests under `vendor/regia_phys_core/tests` and run
+`cargo test -p regia_phys_core --test <golden>` for each. Each binary ends with its own
+`regia-det-exit=` line, and a failing exit is kept over a later passing one, so `tests_failed`
+names a leg whose first binary failed.
+
 `--qemu-when-present` (on `run` and `gate`) runs the qemu leg only where `qemu-aarch64` is on `PATH`
 (or `$QEMU_AARCH64` names it). Without it, the qemu leg is not staged; `logs/qemu.log` holds one
 `regia-det-leg-owed qemu_missing: ...` line, and the summary says `OWED` and lists the leg, plus
@@ -181,7 +197,15 @@ digest) with `tools/det-legs/` (see its README):
 tools/det-legs/legs.sh native out/mac                   # a native host: every suite through cargo test
 tools/det-legs/legs.sh build android stage-android      # a device: cross-build and stage, then run-stage.sh there
 tools/det-legs/legs.sh summarize out/linux out/mac stage-android/logs
+tools/det-legs/legs.sh summarize --suite detsim out/linux stage-qemu/logs
 ```
+
+The summary is fail-closed. The goldens it expects are the committed goldens of the selected suites: the `--suite`
+names, or every suite with a golden directory when there is none. A golden that no leg reported fails the pass, so
+legs that ran one suite only are summarized with `--suite <name>`. Exit 1 is a failed pass (a differing hash, a
+`MISSING` or `not run` golden, a failed test, a non-zero `regia-leg-rc`). Exit 2 means an argument could not be
+summarized: a leg directory that is missing or empty, a leg whose logs hold no report, result or exit code, an
+unknown `--suite`, two legs with one name, or a selected inventory with no expected golden scenario.
 
 Each clean golden carries a line for `x86_64-linux`, `x86_64-windows`, `aarch64-macos` and `aarch64-android`, or
 an entry in `tools/det-legs/owed.txt` with the reason. The xtask test

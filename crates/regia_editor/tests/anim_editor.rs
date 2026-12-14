@@ -303,7 +303,12 @@ fn build_locomotion(project: &Path, app_up: &AtomicBool) -> Result<Value, String
         json!({ "params": { "Speed": 4.0 }, "advance": 0.5 }),
     );
     let saved = call(c, "editor.anim_save", json!({}));
-    Ok(json!({ "saved": saved, "preview": preview }))
+    let surface = call(
+        c,
+        "editor.anim_preview_mesh",
+        json!({ "view": "graph", "bones": true }),
+    );
+    Ok(json!({ "saved": saved, "preview": preview, "surface": surface }))
 }
 
 /// Serialises device creation and teardown across this binary's test threads: concurrent
@@ -361,6 +366,7 @@ fn third_person_locomotion_graph_built_through_editor_calls() {
         "{report}"
     );
     assert_eq!(report["preview"]["state"], "Locomote", "{report}");
+    assert_eq!(report["surface"]["bones"], true, "{report}");
 
     let path = project.join("assets/anim/locomotion.animgraph.ron");
     // The saved path is absolute and OS-native; compare it as a path (component by component), so
@@ -382,7 +388,9 @@ fn third_person_locomotion_graph_built_through_editor_calls() {
 
     // The committed copy in the sample is exactly this editor output.
     if regia_core::brand::env_var_os("REGIA_ANIM_BLESS").is_some() {
-        let _ = std::fs::write(shot_dir().join("locomotion.animgraph.ron"), &text);
+        let dir = shot_dir();
+        let _ = std::fs::write(dir.join("locomotion.animgraph.ron"), &text);
+        eprintln!("blessed output in {}", dir.display());
     }
     let committed = include_str!("../../../samples/third_person/assets/locomotion.animgraph.ron");
     assert_eq!(
@@ -395,7 +403,7 @@ fn third_person_locomotion_graph_built_through_editor_calls() {
 fn shot_dir() -> PathBuf {
     let dir = regia_core::brand::env_var_os("REGIA_ANIM_SHOTS")
         .map(PathBuf::from)
-        .unwrap_or_else(|| std::env::temp_dir().join("regia-anim-shots"));
+        .unwrap_or_else(|| regia_test_utils::unique_temp_dir("anim-shots"));
     std::fs::create_dir_all(&dir).expect("shot dir");
     dir
 }
@@ -1018,6 +1026,23 @@ fn clip_preview_options_and_the_clip_list_through_the_dispatcher() {
             .is_some_and(|t| !t.is_empty() && t.len() <= 4),
         "{out}"
     );
+    let ghosts = out["onion_ghosts"].as_array().expect("onion_ghosts array");
+    assert_eq!(
+        ghosts.len(),
+        out["onion_times"].as_array().map_or(0, Vec::len),
+        "{out}"
+    );
+    for ghost in ghosts {
+        let offset = ghost["offset"].as_i64().expect("ghost offset");
+        assert_ne!(offset, 0);
+        assert_eq!(
+            ghost["side"].as_str(),
+            Some(if offset < 0 { "before" } else { "after" }),
+            "{ghost}"
+        );
+        let alpha = ghost["alpha"].as_f64().expect("ghost alpha");
+        assert!(alpha > 0.0 && alpha <= 1.0, "ghost alpha in (0, 1]: {ghost}");
+    }
     let travel = h(
         &mut edit,
         "editor.anim_clip",
@@ -1062,6 +1087,48 @@ fn clip_preview_options_and_the_clip_list_through_the_dispatcher() {
                 .as_str()
                 .is_some_and(|n| n.to_lowercase().contains("walk")))),
         "{filtered}"
+    );
+}
+
+/// P-213 (ADR-12509): `editor.anim_clip` `resize` crops the clip end, and with `stretch`
+/// time-scales the cropped clip; each call is one undo step and the result reports the edit.
+#[test]
+fn clip_resize_crops_and_stretches_through_the_dispatcher() {
+    let mut edit = handler_world();
+    h(&mut edit, "editor.anim_rig", json!({ "source": "demo" }));
+    let full = h(&mut edit, "editor.anim_clip", json!({ "op": "list" }))["clips"]
+        .as_array()
+        .and_then(|c| c.iter().find(|c| c["name"] == "Walk"))
+        .and_then(|c| c["duration"].as_f64())
+        .unwrap_or(0.0) as f32;
+    assert!(full > 0.2, "the demo walk has a length: {full}");
+    let undo = |w: &World| w.resource::<regia_editor::command::UndoStack>().undo_depth();
+    let before = undo(&edit);
+    let crop = h(
+        &mut edit,
+        "editor.anim_clip",
+        json!({ "clip": "Walk", "op": "resize", "end": full * 0.5 }),
+    );
+    let num = |v: &Value| v.as_f64().unwrap_or(f64::NAN) as f32;
+    assert!((num(&crop["duration"]) - full * 0.5).abs() < 1e-4, "{crop}");
+    assert!((num(&crop["trim_end"]) - full * 0.5).abs() < 1e-4, "{crop}");
+    assert!(crop["time_scale"].is_null(), "{crop}");
+    let stretch = h(
+        &mut edit,
+        "editor.anim_clip",
+        json!({ "clip": "Walk", "op": "resize", "end": full * 1.5, "stretch": true }),
+    );
+    assert!((num(&stretch["duration"]) - full * 1.5).abs() < 1e-3, "{stretch}");
+    assert!((num(&stretch["time_scale"]) - 3.0).abs() < 1e-3, "{stretch}");
+    assert!(
+        (num(&stretch["trim_end"]) - full * 0.5).abs() < 1e-4,
+        "the crop stays: {stretch}"
+    );
+    assert_eq!(undo(&edit), before + 2, "one undo step per call");
+    h_err(
+        &mut edit,
+        "editor.anim_clip",
+        json!({ "clip": "Walk", "op": "resize" }),
     );
 }
 
@@ -1142,4 +1209,299 @@ fn the_recorder_fills_without_the_anim_graph_panel_open() {
         "the shell frame fed the recorder with no Anim Graph panel: {state}"
     );
     let _ = std::fs::remove_dir_all(&root);
+}
+
+fn preview_skin_fixture(tip_name: &str, width: f32, reverse_slots: bool) -> Vec<u8> {
+    use regia_core::math::{Mat4, Vec3};
+    let mut bin = Vec::new();
+    let mut views = Vec::new();
+    let mut append = |bytes: Vec<u8>| {
+        views.push(json!({ "buffer": 0, "byteOffset": bin.len(), "byteLength": bytes.len() }));
+        bin.extend(bytes);
+    };
+    let floats = |values: &[f32]| values.iter().flat_map(|value| value.to_le_bytes()).collect();
+    append(floats(&[-width, 0.0, 0.0, width, 0.0, 0.0, 0.0, 1.0, 0.0]));
+    let root_slot = u8::from(reverse_slots);
+    let tip_slot = 1 - root_slot;
+    append(vec![root_slot, 0, 0, 0, root_slot, 0, 0, 0, tip_slot, 0, 0, 0]);
+    append(floats(&[1.0, 0.0, 0.0, 0.0].repeat(3)));
+    let inverse_root = Mat4::IDENTITY.to_cols_array();
+    let inverse_tip = Mat4::from_translation(-Vec3::Y).to_cols_array();
+    let (first, second) = if reverse_slots {
+        (inverse_tip, inverse_root)
+    } else {
+        (inverse_root, inverse_tip)
+    };
+    append(floats(&[first, second].concat()));
+    append(floats(&[0.0, 1.0]));
+    append(floats(&[0.0, 1.0, 0.0, 0.8, 1.0, 0.0]));
+    let nodes = if reverse_slots { [1, 0] } else { [0, 1] };
+    let document = json!({
+        "asset": { "version": "2.0" },
+        "scene": 0,
+        "scenes": [{ "nodes": [0, 2] }],
+        "nodes": [
+            { "name": "root", "children": [1] },
+            { "name": tip_name, "translation": [0.0, 1.0, 0.0] },
+            { "mesh": 0, "skin": 0, "translation": [3.0, 0.0, 0.0] }
+        ],
+        "skins": [{ "joints": nodes, "skeleton": 0, "inverseBindMatrices": 3 }],
+        "meshes": [{ "primitives": [{ "attributes": { "POSITION": 0, "JOINTS_0": 1, "WEIGHTS_0": 2 } }] }],
+        "animations": [{
+            "name": "Bend",
+            "channels": [{ "sampler": 0, "target": { "node": 1, "path": "translation" } }],
+            "samplers": [{ "input": 4, "output": 5 }]
+        }],
+        "accessors": [
+            { "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [-width, 0, 0], "max": [width, 1, 0] },
+            { "bufferView": 1, "componentType": 5121, "count": 3, "type": "VEC4" },
+            { "bufferView": 2, "componentType": 5126, "count": 3, "type": "VEC4" },
+            { "bufferView": 3, "componentType": 5126, "count": 2, "type": "MAT4" },
+            { "bufferView": 4, "componentType": 5126, "count": 2, "type": "SCALAR", "min": [0], "max": [1] },
+            { "bufferView": 5, "componentType": 5126, "count": 2, "type": "VEC3" }
+        ],
+        "bufferViews": views,
+        "buffers": [{ "byteLength": bin.len() }]
+    });
+    regia_asset_pipeline::content_scale::generate::glb(&document, bin)
+}
+
+fn publish_preview_fixture(path: &Path, bytes: &[u8]) {
+    let pending = path.with_extension("pending");
+    std::fs::write(&pending, bytes).expect("write fixture");
+    std::fs::rename(pending, path).expect("publish fixture");
+}
+
+fn preview_mesh_world() -> (PathBuf, World) {
+    let root = regia_test_utils::unique_temp_dir("ani-01-mesh");
+    let assets = root.join("assets");
+    std::fs::create_dir_all(&assets).expect("assets");
+    publish_preview_fixture(&assets.join("rig.glb"), &preview_skin_fixture("tip", 0.2, false));
+    publish_preview_fixture(
+        &assets.join("alternate.glb"),
+        &preview_skin_fixture("tip", 0.55, true),
+    );
+    publish_preview_fixture(
+        &assets.join("incompatible.glb"),
+        &preview_skin_fixture("other", 0.55, true),
+    );
+    let montage_file =
+        br#"(format_version:2,name:"bend",tracks:[(slot:"full",segments:[(clip:"Bend",end:Some(1.0))])])"#;
+    publish_preview_fixture(&assets.join("bend.montage.ron"), montage_file);
+    let mut world = handler_world();
+    world.insert_resource(EditorProject {
+        root: Some(root.clone()),
+    });
+    h(
+        &mut world,
+        "editor.anim_rig",
+        json!({ "source": "gltf", "path": "rig.glb" }),
+    );
+    let rig = world.resource::<AnimEditor>().rig.as_ref().expect("rig");
+    let mut clips = regia_animation::ClipLibrary::new();
+    for clip in &rig.clips {
+        clips.insert((**clip).clone());
+    }
+    let skeleton = rig.skeleton.clone();
+    let binding = regia_animation::components::spawn_skeleton(&mut world, skeleton);
+    let actor = world
+        .spawn((binding, regia_animation::MontagePlayer::new(Vec::new(), clips)))
+        .id();
+    let server = regia_asset::AssetServer::open(regia_asset::AssetServerSettings {
+        project_root: root.clone(),
+        platform: regia_asset_pipeline::host_platform().to_string(),
+        content_dir: None,
+    })
+    .expect("asset server");
+    world.insert_resource(server);
+    h(
+        &mut world,
+        "editor.montage_panel_open",
+        json!({ "asset": "assets/bend.montage.ron" }),
+    );
+    h(
+        &mut world,
+        "editor.montage_panel_preview",
+        json!({ "rig": actor.to_bits(), "playhead": 0.5 }),
+    );
+    h(
+        &mut world,
+        "editor.retarget_open",
+        json!({ "source": "assets/rig.glb", "target": "fixture:target" }),
+    );
+    (root, world)
+}
+
+#[test]
+fn ani_01_skinned_preview_shares_mesh_choice_and_overlays() {
+    let (root, mut world) = preview_mesh_world();
+    let undo = world.resource::<regia_editor::command::UndoStack>().undo_depth();
+
+    let method = "editor.anim_preview_mesh";
+    let graph = h(
+        &mut world,
+        "editor.anim_preview_mesh",
+        json!({ "view": "graph", "bones": true }),
+    );
+    assert_eq!(graph["mesh"], "rig");
+    assert_eq!(graph["bones"], true);
+
+    h(
+        &mut world,
+        method,
+        json!({ "view": "graph", "path": "alternate.glb" }),
+    );
+    regia_editor::preview_worker::wait_idle();
+    for view in ["clip", "blend_space", "montage", "retarget_source"] {
+        let state = h(&mut world, method, json!({ "view": view }));
+        assert_eq!(state["mesh"], "alternate.glb", "{view}: {state}");
+        assert_eq!(state["bones"], false, "{view}");
+        assert_eq!(state["loading"], false, "{view}");
+        assert!(state["error"].is_null(), "{view}");
+    }
+    let target = h(
+        &mut world,
+        method,
+        json!({ "view": "retarget_target", "bones": true }),
+    );
+    assert_eq!(target["mesh"], "rig");
+    assert_eq!(target["bones"], true);
+
+    h(
+        &mut world,
+        method,
+        json!({ "view": "retarget_source", "path": "incompatible.glb" }),
+    );
+    regia_editor::preview_worker::wait_idle();
+    let rejected = h(&mut world, method, json!({ "view": "graph" }));
+    assert_eq!(rejected["mesh"], "alternate.glb");
+    assert!(rejected["error"].is_string(), "{rejected}");
+    assert_eq!(rejected["bones"], true);
+    h(&mut world, method, json!({ "view": "clip", "path": "" }));
+    let reverted = h(&mut world, method, json!({ "view": "retarget_source" }));
+    assert_eq!(reverted["mesh"], "rig");
+    assert!(reverted["error"].is_null());
+
+    use regia_asset_pipeline::gltf_anim::{GltfAnimSettings, import_gltf_animation};
+    let scene_rig = import_gltf_animation(
+        &preview_skin_fixture("tip", 0.2, false),
+        &GltfAnimSettings {
+            forward: regia_asset_pipeline::Forward::Keep,
+            ..Default::default()
+        },
+    )
+    .expect("scene skeleton")
+    .skins
+    .remove(0)
+    .skeleton;
+    let actor = world
+        .resource::<regia_editor::montage_panel::MontagePanel>()
+        .rig
+        .expect("montage actor");
+    world
+        .get_mut::<regia_animation::SkinnedMesh>(actor)
+        .expect("binding")
+        .skeleton = Arc::new(scene_rig);
+    h(
+        &mut world,
+        method,
+        json!({ "view": "montage", "path": "alternate.glb" }),
+    );
+    regia_editor::preview_worker::wait_idle();
+    let remapped = h(&mut world, method, json!({ "view": "montage" }));
+    assert_eq!(remapped["mesh"], "alternate.glb");
+    assert!(remapped["error"].is_null());
+    assert_eq!(h(&mut world, method, json!({ "view": "graph" }))["mesh"], "rig");
+    world.insert_resource(EditorProject { root: None });
+    assert_eq!(h(&mut world, method, json!({ "view": "montage" }))["mesh"], "rig");
+
+    assert_eq!(
+        world.resource::<regia_editor::command::UndoStack>().undo_depth(),
+        undo
+    );
+    std::fs::remove_dir_all(root).expect("remove fixtures");
+}
+
+#[test]
+fn ani_01_skinned_preview_draws_all_animation_viewports() {
+    use regia_editor::anim::{
+        capture::{AnimPanel, render_ui_offscreen},
+        preview::rig_preview_texture,
+    };
+
+    let _gpu = SERIAL_GPU
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let device = match regia_render::RenderDevice::shared_headless() {
+        Ok(device) => device,
+        Err(error) => {
+            eprintln!("skipped animation viewport rendering: {error}");
+            return;
+        }
+    };
+    let (root, mut world) = preview_mesh_world();
+    world.insert_resource(device.clone());
+    h(
+        &mut world,
+        "editor.anim_preview_mesh",
+        json!({ "view": "graph", "path": "alternate.glb" }),
+    );
+    regia_editor::preview_worker::wait_idle();
+    let _ = h(&mut world, "editor.anim_preview_mesh", json!({ "view": "graph" }));
+    let clip_node = h(
+        &mut world,
+        "editor.anim_add_node",
+        json!({ "kind": "clip", "data": { "clip": "Bend" } }),
+    )["node"]
+        .as_u64()
+        .expect("clip node");
+    h(&mut world, "editor.anim_connect", json!({ "child": clip_node }));
+    let blend = h(
+        &mut world,
+        "editor.anim_add_node",
+        json!({
+            "kind": "blend_space_1d",
+            "data": { "space": { "param": "Blend", "samples": [{ "value": 0.0, "clip": "Bend" }] } }
+        }),
+    )["node"]
+        .as_u64()
+        .expect("blend node");
+    for (view, ids) in [
+        ("graph", &["anim-graph-preview"][..]),
+        ("clip", &["anim-clip-preview"][..]),
+        ("blend_space", &["anim-graph-preview"][..]),
+        ("montage", &["anim-montage-preview"][..]),
+        (
+            "retarget",
+            &["anim-retarget-source-preview", "anim-retarget-target-preview"][..],
+        ),
+    ] {
+        world.resource_mut::<AnimEditor>().ui.selected_node = (view == "blend_space").then_some(blend as u32);
+        let mut seen = Vec::new();
+        let image = render_ui_offscreen(&device, [1120, 700], 4, |ui| {
+            AnimPanel::parse(view)
+                .expect("capture panel")
+                .draw(ui, &mut world, Some(&device));
+            seen = ids
+                .iter()
+                .map(|id| rig_preview_texture(ui.ctx(), id).is_some())
+                .collect();
+        })
+        .expect("render editor viewport");
+        assert!(seen.iter().all(|present| *present), "{view}: {ids:?} -> {seen:?}");
+        if let Some(dir) = std::env::var_os("REGIA_ANI_01_SHOTS") {
+            let path = PathBuf::from(dir).join(format!("{view}.png"));
+            let pending = path.with_extension("pending");
+            write_png(&image, &pending);
+            std::fs::rename(pending, path).expect("publish screenshot");
+        }
+    }
+    let capture = h(
+        &mut world,
+        "editor.capture_panel",
+        json!({ "panel": "anim_retarget", "width": 1120, "height": 700 }),
+    );
+    assert_eq!(capture["mime"], "image/png");
+    assert!(capture["png_base64"].as_str().is_some_and(|png| png.len() > 1000));
+    std::fs::remove_dir_all(root).expect("remove fixtures");
 }

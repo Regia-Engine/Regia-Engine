@@ -1,0 +1,15 @@
+(
+    format_version: 1,
+    asset: "textures/stone_rough_orm.png",
+    origin: Generated(
+        generator: "regia_templates:texgen/stone_rough",
+        seed: 24067,
+        params_hash: "b3:27d9c8cfa788e165f33f33d92798d321ed6847cc6fd9064ba74102f27e8187db",
+    ),
+    license: "CC0-1.0",
+    attribution_required: false,
+    attribution_text: None,
+    copyright_holder: Some("Sphenisca Regia LLC"),
+    created: "2026-12-02",
+    content_hash: "b3:4dac0c42d1302bcee41c9128c1796fc91bd0bd1253890c1cf7285abe5633581e",
+)

@@ -258,6 +258,7 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
     out.extend(function_methods());
     out.extend(super::agent_s2::methods());
     out.extend(super::agent_w12::methods());
+    out.extend(super::agent_tidy::methods());
     out.extend(super::code_editor::methods());
     out
 }

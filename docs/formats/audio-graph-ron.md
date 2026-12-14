@@ -126,7 +126,7 @@ optional kinds `Some((...))` and the targets `BusVolume(bus: "...")`; in JSON a 
     "layout": { "$ref": "#/$defs/layout" }
   },
   "$defs": {
-    "name": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[^\\u0000-\\u001f\\u007f]*\\S[^\\u0000-\\u001f\\u007f]*$" },
+    "name": { "type": "string", "minLength": 1, "description": "non-blank UTF-8 name, at most 64 UTF-8 bytes, no control characters", "pattern": "^[^\\u0000-\\u001f\\u007f\\u0080-\\u009f]*\\S[^\\u0000-\\u001f\\u007f\\u0080-\\u009f]*$" },
     "rate": { "type": "number", "exclusiveMinimum": 0, "maximum": 20 },
     "secs": { "type": "number", "minimum": 0, "maximum": 5 },
     "pos": {

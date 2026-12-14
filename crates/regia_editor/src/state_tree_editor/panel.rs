@@ -16,19 +16,15 @@ use regia_ai::state_tree_edit::{self, StIssue, StOp, StSeverity};
 use regia_ecs::prelude::*;
 
 use super::{StEditor, diagnose, edit, palette_tasks, resolve_path, save};
-
-/// Width of a state box in the node view.
-const NODE_W: f32 = 132.0;
-/// Height of a state box.
-const NODE_H: f32 = 24.0;
-/// Horizontal step per hierarchy level.
-const LEVEL_DX: f32 = 168.0;
-/// Vertical step per row.
-const ROW_DY: f32 = 34.0;
+use crate::graph_kit::{clipboard as clip, tabs};
+use clip::Editor as _;
 
 /// The panel's own state (not part of the document; not undone).
 #[derive(Default)]
 pub struct PanelState {
+    pub(super) clipboard_selection: BTreeSet<String>,
+    pub(super) clipboard_layout: BTreeMap<String, clip::Point>,
+    pub(super) clipboard_at: clip::Point,
     /// Open / save-as path field.
     path_field: String,
     /// The revision at which New or Open warned about unsaved work.
@@ -65,6 +61,8 @@ pub struct PanelState {
     pub(crate) keys_state: Option<String>,
     /// Ctrl+Shift+A on a row: focus the palette's new-state field on the next draw.
     pub(crate) focus_new_state: bool,
+    /// Scroll the node view to the selected state on the next draw (a Find usages hit).
+    pub(crate) reveal: bool,
     /// A new include: prefix and path.
     pub(crate) include_prefix: String,
     pub(crate) include_path: String,
@@ -190,6 +188,9 @@ enum Action {
         ops: Vec<StOp>,
     },
     Select(Option<String>),
+    SelectNodes(BTreeSet<String>),
+    ToggleNode(String),
+    Clipboard(clip::Action),
     Watch(u64),
     /// List the root of the include `prefix` (read from `path`) under state `parent`, before its child
     /// `index` (`None` = at the end).
@@ -223,10 +224,12 @@ pub fn target_text(target: &Target) -> String {
 }
 
 /// Draws the panel.
+#[tracing::instrument(target = "regia_editor", skip_all, name = "state_tree_editor_panel")]
 pub fn state_tree_editor_panel(ui: &mut egui::Ui, world: &mut World) {
     if !world.contains_resource::<StEditor>() {
         world.init_resource::<StEditor>();
     }
+    let tab_action = tabs::toolbar::<StEditor>(ui, world);
     let (undo, redo) = world
         .get_resource::<crate::command::UndoStack>()
         .map(|s| (s.next_undo(), s.next_redo()))
@@ -238,8 +241,25 @@ pub fn state_tree_editor_panel(ui: &mut egui::Ui, world: &mut World) {
         draw(ui, &mut editor, &issues, &tasks, (undo, redo), &mut actions);
     });
     for action in actions {
-        perform(world, action);
+        if let Action::Clipboard(action) = action {
+            if let Err(err) = clip::perform::<StEditor>(ui.ctx(), world, action) {
+                world.resource_mut::<StEditor>().toast = err;
+            }
+        } else {
+            perform(world, action);
+        }
     }
+    if let Some(action) = tab_action
+        && let Err(err) = tabs::run::<StEditor>(world, action)
+    {
+        world.resource_mut::<StEditor>().toast = err;
+    }
+    ui.separator();
+    egui::CollapsingHeader::new(tr!("ed-state-tree-editor-find-usages", "Find usages"))
+        .id_salt("statetree-find-usages")
+        .show(ui, |ui| {
+            crate::graph_usages::find_bar(ui, world, crate::graph_usages::GraphKind::StateTree);
+        });
 }
 
 fn may_replace_document(editor: &mut StEditor) -> bool {
@@ -286,9 +306,23 @@ fn perform(world: &mut World, action: Action) {
             ops,
         } => edit(world, &label, merge_key, &ops).map_err(|e| format!("op {}: {}", e.op_index, e.error)),
         Action::Select(name) => {
-            world.resource_mut::<StEditor>().selected = name;
+            world
+                .resource_mut::<StEditor>()
+                .select(name.into_iter().collect());
             Ok(())
         }
+        Action::SelectNodes(nodes) => {
+            world.resource_mut::<StEditor>().select(nodes);
+            Ok(())
+        }
+        Action::ToggleNode(node) => {
+            let mut editor = world.resource_mut::<StEditor>();
+            let mut picked = editor.selected();
+            clip::toggle(&mut picked, node);
+            editor.select(picked);
+            Ok(())
+        }
+        Action::Clipboard(_) => Ok(()),
         Action::Watch(entity) => {
             world.resource_mut::<StEditor>().watch = Some(entity);
             Ok(())
@@ -364,6 +398,9 @@ fn draw(
         );
         return;
     }
+    if let Some(action) = clip::toolbar(ui, editor.selected.is_some(), true, editor.ui.clipboard_at) {
+        actions.push(Action::Clipboard(action));
+    }
     let by_state = issues_by_state(issues);
     egui::ScrollArea::vertical()
         .id_salt("statetree-editor-scroll")
@@ -371,7 +408,9 @@ fn draw(
             egui::CollapsingHeader::new(tr!("ed-state-tree-editor-node-view", "Node view"))
                 .default_open(true)
                 .show(ui, |ui| {
-                    node_view(ui, editor, &by_state, actions);
+                    if node_view(ui, editor, &by_state, actions) {
+                        editor.ui.reveal = false;
+                    }
                     states_list(ui, editor, actions);
                 });
             ui.separator();
@@ -493,9 +532,6 @@ fn toolbar(
             );
         }
     });
-    if !editor.toast.is_empty() {
-        ui.weak(editor.toast.as_str());
-    }
 }
 
 fn issues_by_state(issues: &[StIssue]) -> BTreeMap<String, Vec<&StIssue>> {
@@ -510,48 +546,39 @@ fn issues_by_state(issues: &[StIssue]) -> BTreeMap<String, Vec<&StIssue>> {
 
 /// The node view: states laid out by hierarchy (level to the right, rows down), parent links as
 /// thin lines, transitions as arrows; the active path filled, the selection outlined, states with
-/// errors outlined red. Clicking a state selects it.
+/// errors outlined red. Clicking a state selects it. When `ui.reveal` is set, the enclosing
+/// scroll area scrolls to center the selected state; returns whether it did.
 fn node_view(
     ui: &mut egui::Ui,
-    editor: &StEditor,
+    editor: &mut StEditor,
     by_state: &BTreeMap<String, Vec<&StIssue>>,
     actions: &mut Vec<Action>,
-) {
+) -> bool {
+    let mut revealed = false;
     let def = &editor.doc;
     let rows = state_tree_edit::hierarchy(def);
-    let depth = rows.iter().map(|(_, d)| *d).max().unwrap_or(0);
-    let size = egui::vec2(
-        LEVEL_DX * (depth as f32 + 1.0) + 40.0,
-        ROW_DY * rows.len().max(1) as f32 + 12.0,
-    );
-    let (response, painter) = ui.allocate_painter(size, egui::Sense::hover());
-    let origin = response.rect.min + egui::vec2(8.0, 6.0);
-    // The States list's keyboard focus draws the focus ring (FU-5).
     let focused = editor
         .ui
         .keys
         .focused()
-        .and_then(|row| rows.get(row).map(|(index, _)| def.states[*index].name.clone()));
-    let mut rects: BTreeMap<&str, egui::Rect> = BTreeMap::new();
-    for (row, (index, d)) in rows.iter().enumerate() {
-        let min = origin + egui::vec2(*d as f32 * LEVEL_DX, row as f32 * ROW_DY);
-        rects.insert(
-            def.states[*index].name.as_str(),
-            egui::Rect::from_min_size(min, egui::vec2(NODE_W, NODE_H)),
-        );
-    }
+        .and_then(|row| rows.get(row).map(|(index, _)| &def.states[*index].name));
+    let positions = editor.positions();
+    let node_size = ui.spacing().interact_size * egui::vec2(3.0, 1.0);
+    let (response, painter, rects, transform) = clip::tree_canvas(ui, &positions, node_size);
+    let tokens = crate::theme::ui_tokens(ui.ctx());
+    let picked = editor.selected();
     let active: BTreeSet<&str> = editor
         .live
         .as_ref()
         .map(|l| l.active_path.iter().map(String::as_str).collect())
         .unwrap_or_default();
-    let link = egui::Stroke::new(1.0, egui::Color32::from_gray(110));
+    let link = egui::Stroke::new(ui.visuals().widgets.noninteractive.bg_stroke.width, tokens.line);
     for s in &def.states {
-        let Some(from) = rects.get(s.name.as_str()) else {
+        let Some(from) = rects.get(&s.name) else {
             continue;
         };
         for c in &s.children {
-            if let Some(to) = rects.get(c.as_str()) {
+            if let Some(to) = rects.get(c) {
                 let a = egui::pos2(from.min.x + 10.0, from.max.y);
                 let b = egui::pos2(a.x, to.center().y);
                 painter.line_segment([a, b], link);
@@ -559,14 +586,14 @@ fn node_view(
             }
         }
     }
-    let arrow = egui::Stroke::new(1.5, egui::Color32::from_rgb(90, 140, 220));
+    let arrow = egui::Stroke::new(link.width, tokens.signal);
     for s in &def.states {
-        let Some(from) = rects.get(s.name.as_str()) else {
+        let Some(from) = rects.get(&s.name) else {
             continue;
         };
         for (k, t) in s.transitions.iter().enumerate() {
             if let Target::State(target) = &t.target
-                && let Some(to) = rects.get(target.as_str())
+                && let Some(to) = rects.get(target)
             {
                 let lane = 6.0 + 5.0 * k as f32;
                 let a = egui::pos2(from.max.x, from.center().y);
@@ -578,50 +605,79 @@ fn node_view(
             }
         }
     }
-    for (name, rect) in &rects {
-        let selected = editor.selected.as_deref() == Some(*name);
+    for (&name, rect) in &rects {
+        if editor.ui.reveal && editor.selected.as_deref() == Some(name) {
+            ui.scroll_to_rect(*rect, Some(egui::Align::Center));
+            revealed = true;
+        }
+        if !ui.is_rect_visible(*rect) {
+            continue;
+        }
+        let selected = picked.contains(name);
         let has_error = by_state
-            .get(*name)
-            .is_some_and(|list| list.iter().any(|i| i.severity == StSeverity::Error));
-        let fill = if active.contains(name) {
-            egui::Color32::from_rgb(52, 110, 60)
-        } else {
-            egui::Color32::from_gray(48)
-        };
-        painter.rect_filled(*rect, 4.0, fill);
+            .get(name)
+            .is_some_and(|list| list.iter().any(|issue| issue.severity == StSeverity::Error));
+        let widget = &ui.visuals().widgets.inactive;
         let stroke = if has_error {
-            egui::Stroke::new(2.0, egui::Color32::from_rgb(220, 80, 70))
+            egui::Stroke::new(widget.bg_stroke.width, tokens.error)
         } else if selected {
-            egui::Stroke::new(2.0, egui::Color32::from_rgb(230, 200, 90))
+            ui.visuals().selection.stroke
         } else {
-            egui::Stroke::new(1.0, egui::Color32::from_gray(120))
+            widget.bg_stroke
         };
-        painter.rect_stroke(*rect, 4.0, stroke, egui::StrokeKind::Inside);
-        let label = if *name == def.root.as_str() {
-            format!("{name} (root)")
+        let (fill, foreground) = if active.contains(name.as_str()) {
+            (tokens.signal, tokens.on_signal)
         } else {
-            (*name).to_string()
+            (tokens.ground, tokens.text)
         };
+        painter.rect_filled(*rect, widget.corner_radius, fill);
+        painter.rect_stroke(*rect, widget.corner_radius, stroke, egui::StrokeKind::Inside);
+        let label = if name == &def.root {
+            tr!(
+                "ed-state-tree-editor-clipboard-root-state",
+                "{ $name } (root)",
+                name = name
+            )
+        } else {
+            name.clone()
+        };
+        let id = ui.id().with(("statetree-node", name));
+        let node = ui.interact(*rect, id, egui::Sense::click());
+        let node = crate::a11y_audit::name(node, egui::WidgetType::Button, &label);
         painter.text(
-            rect.left_center() + egui::vec2(6.0, 0.0),
+            rect.left_center() + egui::vec2(ui.spacing().button_padding.x, 0.0),
             egui::Align2::LEFT_CENTER,
             label,
-            egui::FontId::proportional(12.0),
-            egui::Color32::from_gray(230),
+            egui::TextStyle::Body.resolve(ui.style()),
+            foreground,
         );
-        let id = ui.id().with(("statetree-node", *name));
-        if ui.interact(*rect, id, egui::Sense::click()).clicked() {
-            actions.push(Action::Select(Some((*name).to_string())));
+        if node.clicked() {
+            actions.push(if ui.input(|input| input.modifiers.shift) {
+                Action::ToggleNode(name.clone())
+            } else {
+                Action::Select(Some(name.clone()))
+            });
         }
-        if focused.as_deref() == Some(*name) {
+        if focused == Some(name) || node.has_focus() {
             crate::canvas_keys::focus_ring(&painter, *rect);
         }
     }
-    crate::canvas_keys::name_canvas(
-        ui.ctx(),
-        response.id,
-        &format!("State tree canvas, {} states", def.states.len()),
+    if let Some(nodes) = clip::marquee(ui, &response, &painter, &rects) {
+        actions.push(Action::SelectNodes(nodes));
+    }
+    if let Some(at) = clip::cursor(&response, transform) {
+        editor.ui.clipboard_at = at;
+    }
+    if let Some(action) = clip::shortcut(&response, editor.ui.clipboard_at) {
+        actions.push(Action::Clipboard(action));
+    }
+    let name = tr!(
+        "ed-state-tree-editor-clipboard-state-tree-canvas",
+        "State tree canvas, { $count } states",
+        count = def.states.len()
     );
+    crate::canvas_keys::name_canvas(ui.ctx(), response.id, &name);
+    revealed
 }
 
 /// The States list under the node view: the keyboard route of the canvas (FU-5, the convention
@@ -676,7 +732,11 @@ fn states_list(ui: &mut egui::Ui, editor: &mut StEditor, actions: &mut Vec<Actio
         match event {
             RowKey::Activate(row) => {
                 if let Some(name) = names.get(row) {
-                    actions.push(Action::Select(Some(name.clone())));
+                    actions.push(if ui.input(|input| input.modifiers.shift) {
+                        Action::ToggleNode(name.clone())
+                    } else {
+                        Action::Select(Some(name.clone()))
+                    });
                 }
             }
             RowKey::Delete(row) => {

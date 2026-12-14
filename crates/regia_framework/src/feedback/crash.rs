@@ -37,6 +37,8 @@ pub(crate) struct CrashContext {
     pub log_lines: usize,
     pub keep: usize,
     pub enabled: bool,
+    pub pipeline_cache: Option<super::PipelineCacheAttachment>,
+    pub pipeline_cache_max_bytes: u64,
 }
 
 impl Default for CrashContext {
@@ -50,6 +52,8 @@ impl Default for CrashContext {
             log_lines: 400,
             keep: 50,
             enabled: true,
+            pipeline_cache: None,
+            pipeline_cache_max_bytes: 32 * 1024 * 1024,
         }
     }
 }
@@ -292,6 +296,9 @@ pub fn write_validation_breadcrumb_bundle(kind: &str) -> Option<BundleInfo> {
         return None;
     }
     let mut input = BundleInput::new(FeedbackCategory::Bug, format!("uncaptured {kind} error"));
+    // Synchronous GPU error callback (spec 54 § 4.1): never re-enter the driver for a live cache
+    // snapshot (ADR-11555).
+    input.pipeline_cache_disk_only = true;
     input.unix_ms = now;
     input.window_s = ctx.window_s;
     input.frames = FRAMES
@@ -304,6 +311,15 @@ pub fn write_validation_breadcrumb_bundle(kind: &str) -> Option<BundleInfo> {
     input.host = ctx.host;
     input.log_tail = log_tail(ctx.log_lines);
     input.gpu_breadcrumbs = Some(super::bundle::GpuBreadcrumbs { json, text });
+    input.pipeline_cache_max_bytes = ctx.pipeline_cache_max_bytes;
+    if ctx.pipeline_cache_max_bytes > 0 {
+        input.pipeline_cache = ctx.pipeline_cache.or_else(|| {
+            regia_render::pipeline_cache::installed().map(|cache| super::PipelineCacheAttachment {
+                path: cache.path().to_path_buf(),
+                key: cache.key().clone(),
+            })
+        });
+    }
     write_bundle(&dir, &input, ctx.keep).ok()
 }
 
@@ -319,6 +335,7 @@ fn write_crash_bundle_with(
         return None;
     }
     let mut input = BundleInput::new(FeedbackCategory::Crash, "");
+    input.pipeline_cache_disk_only = true;
     input.unix_ms = now;
     input.screenshot_missing =
         Some("crash bundles carry no screenshot (the GPU state is unknown after a panic)".into());
@@ -335,6 +352,17 @@ fn write_crash_bundle_with(
     input.log_tail = log_tail(ctx.log_lines);
     input.crash = Some(details);
     input.gpu_breadcrumbs = gpu_breadcrumbs;
+    input.pipeline_cache_max_bytes = ctx.pipeline_cache_max_bytes;
+    if ctx.pipeline_cache_max_bytes > 0 {
+        // Disk-only read inside build_bundle_limited (allow_live_snapshot = false): never calls
+        // the GPU driver during a crash (ADR-8162, ADR-11555).
+        input.pipeline_cache = ctx.pipeline_cache.or_else(|| {
+            regia_render::pipeline_cache::installed().map(|cache| super::PipelineCacheAttachment {
+                path: cache.path().to_path_buf(),
+                key: cache.key().clone(),
+            })
+        });
+    }
     let written = write_bundle(&dir, &input, ctx.keep).ok();
     record_crash_written(&LAST_CRASH_MS, unix_ms_now());
     written

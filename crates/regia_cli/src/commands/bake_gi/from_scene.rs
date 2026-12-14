@@ -292,31 +292,36 @@ pub fn find_project(start: &Path) -> PathBuf {
 /// Spawns the level's cooked mesh layers into the headless `world` (ADR-10060): the
 /// `<map>.meshlayers` of the terrain the level names (else of the level itself), its chunks read
 /// from this platform's cooked cache, as the level loader reads them. A level outside the
-/// project's `assets/`, or a terrain block that does not resolve, adds a warning and no layers; a
-/// level without the file adds nothing. Mouths are host-built (the loader builds none), so the
-/// headless export carries the chunks only.
+/// project's `assets/` adds no layers; an invalid terrain block or an authored/cooked layers
+/// file that needs a recook is an error. A level with neither file adds nothing. Mouths are
+/// host-built (the loader builds none), so the headless export carries the chunks only.
 fn spawn_level_mesh_layers(
     world: &mut regia_app::prelude::World,
     project: &Path,
     level: &Path,
     settings: &LevelSettings,
-    warnings: &mut Vec<String>,
-) {
+) -> Result<(), FromSceneError> {
     let assets = project.join("assets");
     let Ok(rel) = absolute(level).strip_prefix(&assets).map(slash) else {
-        return;
+        return Ok(());
     };
-    let files = match regia_terrain::LevelTerrainFiles::resolve(&assets, &rel, settings.terrain.as_ref()) {
-        Ok(files) => files,
-        Err(e) => {
-            warnings.push(format!("mesh layers not exported: {e}"));
-            return;
-        }
-    };
+    let files = regia_terrain::LevelTerrainFiles::resolve(&assets, &rel, settings.terrain.as_ref())
+        .map_err(|e| FromSceneError::new("export_path_invalid", Some(rel), e.to_string()))?;
     let cooked = regia_asset::cooked_cache_dir(project, &regia_asset::current_platform());
     if let Some(layers) = regia_terrain::load_mesh_layers(&files.meshlayers, &cooked) {
         world.spawn(layers);
+    } else if files.meshlayers.try_exists().unwrap_or(true)
+        || regia_terrain::meshlayers_source_path(&files.map)
+            .try_exists()
+            .unwrap_or(true)
+    {
+        return Err(FromSceneError::new(
+            "export_mesh_layer_missing",
+            Some(slash(&files.meshlayers)),
+            "the level's mesh layers are missing or do not decode; cook the level again",
+        ));
     }
+    Ok(())
 }
 
 /// Reads and parses the level at `path`, a `.level.ron` or a `.level.d` directory.
@@ -438,13 +443,7 @@ pub fn prepare(args: &BakeGiArgs, mesh_info: &mut dyn MeshInfoSource) -> Result<
             })
             .map_err(|e| FromSceneError::new("export_level_parse", Some(slash(&l.path)), e.to_string()))?;
             warnings.append(&mut headless.warnings);
-            spawn_level_mesh_layers(
-                &mut headless.world,
-                &project,
-                &l.path,
-                &l.level.settings,
-                &mut warnings,
-            );
+            spawn_level_mesh_layers(&mut headless.world, &project, &l.path, &l.level.settings)?;
             let statics = bake_export::collect_statics(&mut headless.world)?;
             (statics, l.level.settings.clone())
         }
@@ -670,6 +669,71 @@ pub fn run(args: &BakeGiArgs) -> Result<()> {
     }
 }
 
+/// Deepest existing ancestor of `path` (or `path` itself when it exists; symlinks are not
+/// followed when testing existence so a dangling link stays the probe and fails canonicalization).
+fn existing_ancestor(path: &Path) -> &Path {
+    let mut probe = path;
+    while probe.symlink_metadata().is_err() {
+        match probe.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => probe = parent,
+            _ => break,
+        }
+    }
+    probe
+}
+
+/// Checks that the export's destinations stay under the export root before anything is written
+/// (ADR-10675).
+///
+/// When `--desc` is omitted, or the description path lexically starts with `prepared.project`
+/// (`Path::starts_with`; symlinks are not resolved), a description whose resolved path leaves
+/// the project is `export_path_invalid` and nothing is written. Only a description that does not
+/// lexically start with the project uses `prepared.desc`'s parent (or its deepest existing
+/// ancestor when that directory does not exist yet) as the export root, so an explicit external
+/// description still works while a symlink beside it cannot escape that directory.
+fn check_export_destinations(args: &BakeGiArgs, prepared: &Prepared) -> Result<(), FromSceneError> {
+    let under_project = regia_core::project_path::check_under_root(&prepared.project, &prepared.desc).is_ok();
+    // Lexical, not canonical: a directory symlink inside the project still starts with the
+    // project spelling, and must not be treated as an intentional external description.
+    let lexical_in_project = prepared.desc.starts_with(&prepared.project);
+    let root: &Path = if args.from_scene.desc.is_none() || lexical_in_project {
+        if !under_project {
+            return Err(FromSceneError::new(
+                "export_path_invalid",
+                Some(slash(&prepared.desc)),
+                "the description path leads out of the project",
+            ));
+        }
+        &prepared.project
+    } else {
+        let parent = prepared
+            .desc
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        existing_ancestor(parent)
+    };
+
+    let pieces_dir = bake_export::mesh_layer_files_dir(&prepared.desc);
+    if regia_core::project_path::check_under_root(root, &pieces_dir).is_err() {
+        return Err(FromSceneError::new(
+            "export_path_invalid",
+            Some(slash(&pieces_dir)),
+            "the mesh-layer piece directory leads out of the export root",
+        ));
+    }
+    for file in &prepared.export.files {
+        if regia_core::project_path::check_under_root(root, &file.path).is_err() {
+            return Err(FromSceneError::new(
+                "export_path_invalid",
+                Some(slash(&file.path)),
+                "the mesh-layer piece path leads out of the export root",
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// [`run`] with the mesh bounds from `mesh_info`; returns the summary line.
 ///
 /// # Errors
@@ -681,26 +745,32 @@ pub fn run_inner(
     started: Instant,
 ) -> Result<Value, FromSceneError> {
     let prepared = prepare(args, mesh_info)?;
+    run_prepared(args, &prepared, started)
+}
+
+/// Executes the write, bake and level-update stages for an already-prepared export.
+fn run_prepared(args: &BakeGiArgs, prepared: &Prepared, started: Instant) -> Result<Value, FromSceneError> {
     let mut summary = prepared.export.summary.clone();
     summary["ok"] = json!(true);
     summary["desc"] = json!(slash(&prepared.desc));
     summary["warnings"] = json!(prepared.warnings);
     if args.dry_run {
         // Validate and lay out the exported description without writing or tracing.
-        let job = build_job(args, &prepared)?;
+        let job = build_job(args, prepared)?;
         summary["dry_run"] = json!(true);
         summary["stale"] = json!(bake_export::staleness(&prepared.export, &prepared.desc).is_some());
         summary["layers"] = super::layer_summary(&job, None);
         summary["plan"] = serde_json::to_value(&job.plan).unwrap_or(Value::Null);
         return Ok(summary);
     }
+    check_export_destinations(args, prepared)?;
     let written = bake_export::write_export(&prepared.export, &prepared.desc, &prepared.options)?;
     summary["stale"] = json!(written);
-    let (volume_file, volume_rel) = volume_target(args, &prepared)?;
+    let (volume_file, volume_rel) = volume_target(args, prepared)?;
     // Bake before naming the volume in the level: a failed bake leaves the level as it was, not
     // naming a file that does not exist (ADR-365).
     if args.from_scene.bake {
-        let job = build_job(args, &prepared)?;
+        let job = build_job(args, prepared)?;
         let built = started.elapsed().as_secs_f64();
         let label = slash(&prepared.desc);
         let bake = super::incremental::bake_for(args, &job, &volume_file, &label, started, built)
@@ -889,6 +959,25 @@ mod tests {
             ..FromSceneArgs::default()
         };
         args
+    }
+
+    #[test]
+    fn mesh_layers_that_need_a_recook_cannot_silently_disappear_from_the_bake() {
+        for corrupt in [false, true] {
+            let (root, level) = project("bake-export-invalid-layers");
+            let source = regia_terrain::meshlayers_source_path(&level);
+            write(&source, b"(version: 1, layers: [])");
+            let cooked = regia_terrain::meshlayers_cooked_path(&level);
+            if corrupt {
+                write(&cooked, b"invalid cooked layers");
+            }
+            let error = prepare(&args_for(&level), &mut NoMeshInfo)
+                .expect_err("authored layers must be cooked and decodable before exporting");
+            assert_eq!(error.code, "export_mesh_layer_missing", "{error}");
+            assert_eq!(error.entity.as_deref(), Some(slash(&cooked).as_str()));
+            assert!(!root.join("bake/yard.bake.ron").exists());
+            std::fs::remove_dir_all(root).expect("cleanup");
+        }
     }
 
     fn export_once(args: &BakeGiArgs) -> Value {
@@ -1239,5 +1328,159 @@ mod tests {
         assert_eq!(find_project(&assets_level), absolute(&loose.join("game")));
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&loose);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cli_refuses_a_piece_directory_symlink_outside_the_project() {
+        let (dir, level) = project("bake_export_piece_dir_link");
+        let outside = regia_test_utils::unique_temp_dir("bake_export_piece_dir_outside");
+        std::fs::create_dir_all(&outside).expect("outside");
+        let desc = dir.join("bake/yard.bake.ron");
+        std::fs::create_dir_all(desc.parent().expect("bake dir")).expect("bake dir");
+        std::os::unix::fs::symlink(&outside, bake_export::mesh_layer_files_dir(&desc)).expect("link");
+
+        let err = run_inner(&args_for(&level), &mut UnitBoxes, Instant::now())
+            .expect_err("must refuse the escaped piece directory");
+        assert_eq!(err.code, "export_path_invalid", "{err}");
+        assert_eq!(std::fs::read_dir(&outside).expect("outside").count(), 0);
+        assert!(
+            !desc.exists(),
+            "refusal happens before publishing the description"
+        );
+        assert!(!dir.join("bake/yard.bake.stamp.json").exists());
+
+        // An explicit external `--desc` still works, while a symlinked piece directory beside it
+        // cannot escape that directory.
+        let external = regia_test_utils::unique_temp_dir("bake_export_ext_desc");
+        std::fs::create_dir_all(&external).expect("external");
+        let ext_desc = external.join("yard.bake.ron");
+        std::os::unix::fs::symlink(&outside, bake_export::mesh_layer_files_dir(&ext_desc)).expect("ext link");
+        let mut ext_args = args_for(&level);
+        ext_args.from_scene.desc = Some(ext_desc.clone());
+        let err = run_inner(&ext_args, &mut UnitBoxes, Instant::now())
+            .expect_err("must refuse symlink beside an external description");
+        assert_eq!(err.code, "export_path_invalid", "{err}");
+        assert_eq!(std::fs::read_dir(&outside).expect("outside").count(), 0);
+        assert!(!ext_desc.exists());
+
+        // Without the symlink, an explicit external `--desc` (even in a not-yet-created subdir) works.
+        let clean_ext = external.join("sub/yard.bake.ron");
+        ext_args.from_scene.desc = Some(clean_ext.clone());
+        let line = run_inner(&ext_args, &mut UnitBoxes, Instant::now())
+            .expect("explicit external description succeeds");
+        assert_eq!(line["ok"], true);
+        assert!(clean_ext.is_file());
+
+        // A symlinked default `bake/` directory cannot escape the project either.
+        let (dir2, level2) = project("bake_export_bake_dir_link");
+        std::os::unix::fs::symlink(&outside, dir2.join("bake")).expect("bake link");
+        let err = run_inner(&args_for(&level2), &mut UnitBoxes, Instant::now())
+            .expect_err("must refuse a symlinked default bake directory");
+        assert_eq!(err.code, "export_path_invalid", "{err}");
+        assert_eq!(std::fs::read_dir(&outside).expect("outside").count(), 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir2);
+        let _ = std::fs::remove_dir_all(&external);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    /// An explicit `--desc` naming the default in-project path must not follow a `bake/`
+    /// directory symlink out of the project. The path lexically starts with the project, so a
+    /// failed project check is `export_path_invalid` and writes nothing (ADR-10675).
+    #[cfg(unix)]
+    #[test]
+    fn cli_refuses_an_explicit_in_project_desc_through_a_symlinked_bake_dir() {
+        let (dir, level) = project("bake_export_explicit_desc_bake_link");
+        let outside = regia_test_utils::unique_temp_dir("bake_export_explicit_desc_outside");
+        std::os::unix::fs::symlink(&outside, dir.join("bake")).expect("bake link");
+        let desc = dir.join("bake/yard.bake.ron");
+        let mut args = args_for(&level);
+        args.from_scene.desc = Some(desc.clone());
+
+        let err = run_inner(&args, &mut UnitBoxes, Instant::now())
+            .expect_err("explicit in-project --desc through a bake symlink");
+        assert_eq!(err.code, "export_path_invalid", "{err}");
+        assert_eq!(
+            std::fs::read_dir(&outside).expect("outside").count(),
+            0,
+            "the outside directory stays empty"
+        );
+        assert!(
+            !desc.exists(),
+            "the description is not created through the symlink"
+        );
+        assert!(!outside.join("yard.bake.ron").exists());
+        assert!(!outside.join("yard.bake.stamp.json").exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cli_refuses_generated_piece_files_escaping_the_export_root() {
+        let (dir, level) = project("bake_export_piece_files_escape");
+        let outside = regia_test_utils::unique_temp_dir("bake_export_piece_files_outside");
+        std::fs::create_dir_all(&outside).expect("outside");
+
+        let args = args_for(&level);
+        let mut prepared = prepare(&args, &mut UnitBoxes).expect("prepare");
+        let pieces_dir = bake_export::mesh_layer_files_dir(&prepared.desc);
+        prepared.export.files = vec![
+            bake_export::ExportFile {
+                path: pieces_dir.join("0_0_band.fckd"),
+                bytes: b"band bytes".to_vec(),
+            },
+            bake_export::ExportFile {
+                path: pieces_dir.join("0_0_collar.fckd"),
+                bytes: b"collar bytes".to_vec(),
+            },
+        ];
+
+        // 1. Symlinked `<stem>.bake.layers` directory outside the project.
+        std::fs::create_dir_all(prepared.desc.parent().expect("bake dir")).expect("bake dir");
+        std::os::unix::fs::symlink(&outside, &pieces_dir).expect("dir link");
+        let err = run_prepared(&args, &prepared, Instant::now())
+            .expect_err("must refuse piece files through symlinked layers directory");
+        assert_eq!(err.code, "export_path_invalid", "{err}");
+        assert_eq!(std::fs::read_dir(&outside).expect("outside").count(), 0);
+        assert!(!prepared.desc.exists());
+
+        // 2. Real layers directory with a symlinked piece file pointing outside the project.
+        std::fs::remove_file(&pieces_dir).expect("remove dir link");
+        std::fs::create_dir_all(&pieces_dir).expect("real pieces dir");
+        std::os::unix::fs::symlink(outside.join("0_0_band.fckd"), pieces_dir.join("0_0_band.fckd"))
+            .expect("file link");
+        let err = run_prepared(&args, &prepared, Instant::now())
+            .expect_err("must refuse symlinked piece file outside the project");
+        assert_eq!(err.code, "export_path_invalid", "{err}");
+        assert_eq!(std::fs::read_dir(&outside).expect("outside").count(), 0);
+        assert!(!prepared.desc.exists());
+
+        // 3. Explicit external `--desc` with pieces succeeds when nothing escapes its directory.
+        let external = regia_test_utils::unique_temp_dir("bake_export_piece_files_ext");
+        let ext_desc = external.join("out/yard.bake.ron");
+        let ext_pieces = bake_export::mesh_layer_files_dir(&ext_desc);
+        let mut ext_args = args_for(&level);
+        ext_args.from_scene.desc = Some(ext_desc.clone());
+        let mut ext_prepared = prepare(&ext_args, &mut UnitBoxes).expect("prepare ext");
+        ext_prepared.export.files = vec![bake_export::ExportFile {
+            path: ext_pieces.join("0_0_band.fckd"),
+            bytes: b"band bytes".to_vec(),
+        }];
+        let line = run_prepared(&ext_args, &ext_prepared, Instant::now())
+            .expect("external description with pieces succeeds");
+        assert_eq!(line["ok"], true);
+        assert_eq!(
+            std::fs::read(ext_pieces.join("0_0_band.fckd")).expect("band"),
+            b"band bytes"
+        );
+        assert!(ext_desc.is_file());
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&external);
+        let _ = std::fs::remove_dir_all(&outside);
     }
 }

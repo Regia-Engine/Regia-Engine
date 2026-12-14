@@ -59,7 +59,7 @@ pub struct ClientPlay {
     pub orders_lost: u64,
     /// The p95 of their round trips, milliseconds.
     pub order_ack_p95_ms: u64,
-    /// Input ticks judged at the server.
+    /// Input ticks judged at the server, from [`THIN_SETTLE_MS`] after each connect.
     pub input_ticks: u64,
     /// Of those, the share that had the client's input.
     pub input_arrived: f64,
@@ -196,8 +196,29 @@ pub fn playability(r: &RunRecord) -> Vec<ClientPlay> {
             }
             play.orders = rtts.len() as u64;
             play.order_ack_p95_ms = p95(&mut rtts);
-            play.input_ticks = r.server.input_ticks_judged.get(&c.client).copied().unwrap_or(0);
-            let arrived = r.server.input_ticks_arrived.get(&c.client).copied().unwrap_or(0);
+            // Input ticks over the same settled seconds as the stalls (ADR-15141): the join's
+            // first seconds, before the input lead has a measured arrival margin, are not judged.
+            // A record without the per-second counts is judged whole.
+            let (input_ticks, arrived) = match (
+                r.server.input_ticks_judged_per_s.get(&c.client),
+                r.server.input_ticks_arrived_per_s.get(&c.client),
+            ) {
+                (Some(judged_per_s), arrived_per_s) => {
+                    let mut sums = (0u64, 0u64);
+                    for (sec, &n) in judged_per_s.iter().enumerate() {
+                        if judged(sec as u64) {
+                            sums.0 += u64::from(n);
+                            sums.1 += u64::from(arrived_per_s.and_then(|a| a.get(sec)).copied().unwrap_or(0));
+                        }
+                    }
+                    sums
+                }
+                (None, _) => (
+                    r.server.input_ticks_judged.get(&c.client).copied().unwrap_or(0),
+                    r.server.input_ticks_arrived.get(&c.client).copied().unwrap_or(0),
+                ),
+            };
+            play.input_ticks = input_ticks;
             play.input_arrived = if play.input_ticks == 0 {
                 0.0
             } else {

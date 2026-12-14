@@ -38,6 +38,7 @@
 #[cfg(test)]
 use std::cell::Cell;
 
+use regia_app::prelude::{Reflect, bevy_reflect};
 use serde::{Deserialize, Serialize};
 
 use super::{GRAVITY, WaterBodyError, range};
@@ -102,7 +103,7 @@ fn default_steepness() -> f32 {
 }
 
 /// One trochoidal wave of a [`Swell`].
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Reflect)]
 pub struct SwellWave {
     /// Crest-to-crest length (m), 0.25..=2000.
     pub wavelength: f32,
@@ -170,7 +171,7 @@ impl SwellWave {
 }
 
 /// Trochoidal swell on a plane body ([`super::WaterShape::Plane`]): the waves plus the crest foam.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Reflect)]
 #[serde(default)]
 pub struct Swell {
     /// The waves, largest first: a tier that draws fewer ([`super::WaterTier::swell_waves`]) keeps

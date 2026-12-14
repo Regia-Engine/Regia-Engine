@@ -247,6 +247,7 @@ pub fn snapshot_saved_level(world: &mut World, level: LevelId) -> Result<Level, 
     let result = crate::seq_tracks::with_preview_lifted(world, |world| {
         snapshot_level_through(world, level, &mut cache).map(|mut snapshot| {
             crate::editor_only::strip_scene(world, &mut snapshot.scene);
+            crate::outliner_folders::keep_saved_folders(world, &mut snapshot.scene);
             snapshot
         })
     });

@@ -2,7 +2,7 @@
 //! Cook `.motiondb.ron` (`docs/specs/52-motion-matching.md` § 4, ADR-2409): resolve the skeleton
 //! and clip dependencies, refuse clips with non-finite values, build the feature set and the k-d
 //! index once at cook time and store the cooked payload
-//! (`regia_animation::motion_matching::MotionDatabase::to_cooked_payload`, `motiondb-cooked` v3, ADR-2858, ADR-7817)
+//! (`regia_animation::motion_matching::MotionDatabase::to_cooked_payload`, `motiondb-cooked` v4, ADR-2858, ADR-7817, ADR-13933)
 //! in a `.fckd` of type `regia_animation::MotionDatabase`.
 //!
 //! The header's dependency list has a fixed order the runtime loader relies on
@@ -306,6 +306,22 @@ pub fn cook_motiondb_source(
     source: &MotionDatabaseSource,
     inputs: &mut dyn MotionDbInputs,
 ) -> Result<CookedMotionDb, MotionDbCookError> {
+    cook_motiondb_source_with_distance_names(source, inputs, &[])
+}
+
+/// [`cook_motiondb_source`] that also stores arc lengths for clips named in
+/// `distance_clip_names`, even when those entries are not `distance_matched` (ADR-13933).
+/// An empty list is [`cook_motiondb_source`]. Names are clip names (`ClipRange::name`), not
+/// paths. An unknown or empty name is `motiondb_unknown_clip`.
+///
+/// # Errors
+///
+/// As [`cook_motiondb`], plus `motiondb_unknown_clip` when a name is empty or matches no clip.
+pub fn cook_motiondb_source_with_distance_names(
+    source: &MotionDatabaseSource,
+    inputs: &mut dyn MotionDbInputs,
+    distance_clip_names: &[String],
+) -> Result<CookedMotionDb, MotionDbCookError> {
     let (skeleton_id, skeleton) = inputs
         .skeleton(&source.skeleton)
         .map_err(|e| MotionDbCookError::new("motiondb_unknown_skeleton", e))?;
@@ -337,9 +353,24 @@ pub fn cook_motiondb_source(
         ids.insert(entry.clip.clone(), id);
         clips.insert(entry.clip.clone(), clip);
     }
-    let database = source
+    let mut database = source
         .build(&skeleton, |path| clips.get(path))
         .map_err(|e| MotionDbCookError::new("motiondb_build", e.to_string()))?;
+    if !distance_clip_names.is_empty() {
+        let mut ordered = Vec::with_capacity(source.entries.len());
+        for (index, entry) in source.entries.iter().enumerate() {
+            let Some(clip) = clips.get(&entry.clip) else {
+                return Err(MotionDbCookError::new(
+                    "motiondb_build",
+                    format!("entry {index}: clip {:?} was not loaded", entry.clip),
+                ));
+            };
+            ordered.push(clip.clone());
+        }
+        database
+            .bake_named_distance_clips(&skeleton, &ordered, distance_clip_names)
+            .map_err(|e| MotionDbCookError::new("motiondb_unknown_clip", e.to_string()))?;
+    }
     let payload = database
         .to_cooked_payload()
         .map_err(|e| MotionDbCookError::new("motiondb_write", e.to_string()))?;

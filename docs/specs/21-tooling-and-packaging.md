@@ -18,9 +18,10 @@ regia doctor [--platform p]           # checks toolchains and prints fixes
 regia prepare --cache-dir DIR [--shipped-dir DIR] [--salt S] [--profile NAME] [--threads N] [--timeout-secs N] [--no-nice] [--force | --check | --status]   # headless shader warm + stamp; stdout is JSON lines (exit 2 from --check when a prepare is still needed)
 regia clean [--cache|--all] [--dry-run] [--json]   # default: cook + asset-db caches; --cache adds shader/pipeline caches; --all adds build/, dist/, target/ (ADR-2631)
 regia upgrade-project                 # migrates project files to the current engine version
-regia mcp [--project DIR]   # (--attach is accepted but ignored; --headless and --http are planned) MCP server for AI agents (specs/23)
+regia mcp [--project DIR] [--attach|--headless [--no-gpu]] [--http [ADDR]]   # MCP server for AI agents (specs/23 § 2): --attach (the default) attaches to a running app; --headless starts a headless editor when none answers (ADR-2821); --http serves Streamable HTTP with a bearer token (ADR-2346)
+regia mcp token [--url]               # print the running `regia mcp --http` bearer token or URL
 regia agent call <method> [json]      # one-off agent-protocol call (scripts, CI)
-regia gen run <name> | verify         # PLANNED, not built; run / verify generators (specs/23 § 6)
+regia gen run <name> | verify [<name>] # run / verify generators (specs/23 § 6, ADR-2412; diagnostics ADR-11340)
 regia steam upload --branch <b> [--live]   # steamcmd upload of a --steam package (specs/24)
 ```
 - Pure Rust; uses `std::process::Command` for cargo, gradle, adb, codesign. Human output by default,
@@ -169,7 +170,12 @@ chunk `entry` globs go through the same resolver, so equivalent profile and chun
 `--dry-run`, `regia assets chunks --json` (`roots`) and `regia assets why` (`root`) show why each root exists (`kind`,
 `declared_by`, `via`, `boot`). The profile gets its own pak (`build/profiles/<name>/paks/<platform>/base.fpak`) and only
 its raw files are copied. `--dry-run` cooks if needed, prints the closure file by file with sizes, the totals and what was left
-out, then stops. **Nothing is obfuscated or encrypted**: a profile decides which files ship, and anyone can unpack a `.fpak`.
+out, then stops. **Nothing is obfuscated, and nothing is encrypted unless the profile opts in**: a profile decides which
+files ship, and anyone can unpack a plain `.fpak`. With `encrypt_content = true` (ADR-13430, book
+`agents/content-encryption.md`) the staged paks are sealed with the project content key (XChaCha20-Poly1305, 64 KiB
+chunks) and the game is built with that key; the key comes from `REGIA_CONTENT_KEY`, `REGIA_CONTENT_KEY_FILE` or the
+per-user `content-keys/<project id>.key`, never from a file inside the project. A key shipped inside the game deters
+casual extraction; it is not copy protection. Server profiles ignore the flag.
 Built-in `dev` and `shipping` ship every asset, as before.
 
 **Cook diet** (ADR-8461, as built; book `agents/cook-diet.md`): `[content.diet]` (and `[profiles.<name>.diet]`, whose keys
@@ -573,3 +579,14 @@ tool version; the artifact itself is never modified. `regia package --json` repo
 `final_audit`. `regia package --audit-artifact FILE [--verify-receipt RECEIPT]` and
 `agent.package {audit_artifact}` audit or verify without building or writing. The receipt is a
 tool output, not a frozen content format.
+
+### Crash and package proof extensions (ADR-11298)
+
+`regia logs crash-triage` and `logs.triage {mode: "crashes"}` classify and group supplied
+crash bundles by normalized project frame, panic kind and build version. `package.parity`
+adds read-only `pixels` and `player` modes. `regia package parity --pixels` can capture six
+camera stills and one chase still through a game-specific agent call plan, and compare
+mean absolute RGB error / 255 against 0.03. Optional Linux syscall tracing observes opens
+outside AssetServer without a preload library. Every forbidden literal absent from the
+provided dev binary is reported as a dead rule and fails the player proof. Contracts,
+limits and platform requirements: `book/agents/crash-triage.md`, `book/agents/package-parity.md`.
